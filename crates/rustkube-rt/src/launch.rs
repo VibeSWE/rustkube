@@ -65,6 +65,22 @@
 //!   back `SCM_RIGHTS[pidfd, stdin_w, stdout_r, stderr_r]` (or `[pidfd, pty_master]`)
 //!   with [`EXEC_NONDUMPABLE_VERIFIED`] in `aux`, and wait for the same commit ACK (EOF
 //!   ⇒ `SIGKILL` + reap the session).
+//!
+//!   **Exit-status relay** (rt sets [`EXEC_RELAY_REQUEST`] in `Entry.aux` only
+//!   without a trusted `PIDFD_INFO_EXIT`: `< 6.15`, or `--exit-info fallback`).
+//!   The launcher rt spawned then becomes a trampoline ([`run_exec_trampoline`]):
+//!   before joining anything it spawns `/proc/self/exe exec-relay` (same image)
+//!   with rt's socket as stdin and a private control socket as stdout, hands it
+//!   the `Entry` + target pidfd, and exits `0` only once the relay reports that
+//!   rt's commit ACK reached it (so rt's bounded wait for the launcher's exit
+//!   keeps its meaning). The relay ([`run_exec_relay`]) runs everything above
+//!   and sets [`EXEC_STATUS_RELAY`] in `Launched.aux`; rt then attaches the
+//!   write end of a fresh `SOCK_SEQPACKET` exit-status socket to the commit ACK
+//!   and hands the read end to the client. The relay, reparented to the anchor
+//!   (subreaper) when the trampoline exits, stays the session's parent,
+//!   `waitpid`s it (its own unwaited child: no pid lookup, no reuse window) and
+//!   sends the raw status as one non-blocking `MSG_NOSIGNAL` record
+//!   ([`relay_exit_status`]) before exiting.
 //! * `sandbox` — `unshare(NET|IPC|UTS)`, brings loopback `lo` UP via `NETLINK_ROUTE`,
 //!   `sethostname`, and bind-mounts `/proc/self/ns/{net,ipc,uts}` onto
 //!   `<dir>/{net,ipc,uts}` (`nsfs` pins: zero pause processes), then exits.
@@ -256,6 +272,21 @@ pub const NSFS_MAGIC: i64 = 0x6e73_6673;
 /// right before the user command's `execve` (set only once std reported that `execve`
 /// succeeded, which implies the final post-identity check passed).
 pub const EXEC_NONDUMPABLE_VERIFIED: u32 = 1 << 1;
+/// `Entry.aux` bit rt sets on an `exec` launch to ask for the exit-status
+/// relay: this host has no trusted `PIDFD_INFO_EXIT` (`< 6.15`, or
+/// `--exit-info fallback`), so the session's `waitpid` status must come from
+/// its parent. A launcher that predates the relay ignores `Entry.aux` and never
+/// sets [`EXEC_STATUS_RELAY`]: rt then commits it the classic way (no status fd).
+pub const EXEC_RELAY_REQUEST: u32 = 1 << 0;
+/// `Launched.aux` bit (bit 0 is `tty`, bit 1 [`EXEC_NONDUMPABLE_VERIFIED`]):
+/// the session's parent is a relay launcher ([`run_exec_relay`]) that stays
+/// alive after the commit, reaps the session and sends its raw `wait(2)` status
+/// as one [`EXEC_STATUS_RECORD`] on the status socket that rt attaches
+/// (`SCM_RIGHTS`, exactly one fd) to the commit ACK.
+pub const EXEC_STATUS_RELAY: u32 = 1 << 2;
+/// Op of the single record a relay launcher writes on the status socket
+/// (`id`, session `pid`, `status: Some(raw wait status)`).
+pub const EXEC_STATUS_RECORD: wire::Op = wire::Op::Reaped;
 /// How long the launcher waits for `init` to report setup success.
 const INIT_STATUS_TIMEOUT_SECS: i64 = 15;
 /// How long a launcher holds an uncommitted payload waiting for rt's commit ACK.
@@ -905,6 +936,15 @@ fn read_init_status(st_r: &OwnedFd) -> io::Result<()> {
 /// # Errors
 /// EOF (rt died or rolled back), a foreign record, or [`COMMIT_TIMEOUT_MS`].
 fn await_commit(sock: BorrowedFd<'_>, id: ContainerId, pid: i32) -> io::Result<()> {
+    await_commit_fds(sock, id, pid).map(drop)
+}
+
+/// [`await_commit`] that returns the fds attached to the ACK (the exec status
+/// socket of a relayed session; none otherwise).
+///
+/// # Errors
+/// As [`await_commit`].
+fn await_commit_fds(sock: BorrowedFd<'_>, id: ContainerId, pid: i32) -> io::Result<wire::Fds> {
     if !wait_readable(Some(sock), COMMIT_TIMEOUT_MS) {
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
@@ -912,7 +952,7 @@ fn await_commit(sock: BorrowedFd<'_>, id: ContainerId, pid: i32) -> io::Result<(
         ));
     }
     match wire::recv(sock)? {
-        Some((m, _)) if m.op == COMMIT && m.id == id && m.pid == pid => Ok(()),
+        Some((m, fds)) if m.op == COMMIT && m.id == id && m.pid == pid => Ok(fds),
         Some(_) => Err(bad("unexpected record instead of commit ack")),
         None => Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
@@ -6514,9 +6554,123 @@ fn exec_spawn_error(report_r: &OwnedFd, e: io::Error) -> io::Error {
 /// Setup failure (rt sees EOF without `Launched`), or no commit ACK (the session is
 /// `SIGKILL`ed and reaped).
 pub fn run_exec(sock: BorrowedFd<'_>, spec: &LaunchSpec) -> io::Result<()> {
-    let id = spec.id.ok_or_else(|| bad("missing --id"))?;
     let (target_msg, mut fds) = wire::recv(sock)?.ok_or_else(|| bad("no target pidfd"))?;
     let target = fds.take1().ok_or_else(|| bad("target pidfd"))?;
+    if target_msg.aux & EXEC_RELAY_REQUEST != 0 {
+        return run_exec_trampoline(sock, spec, &target_msg, target);
+    }
+    exec_session(sock, spec, &target_msg, target, None)
+}
+
+/// `exec` with [`EXEC_RELAY_REQUEST`]: this launcher (rt's child, whose exit
+/// status rt reads within [`crate::rt::LAUNCHER_EXIT_TIMEOUT`] of the commit)
+/// becomes a trampoline. Before joining anything it `execve`s
+/// `/proc/self/exe exec-relay` (its own image, so the relay can never be a
+/// different launcher version) with rt's socket as stdin and a private
+/// `SOCK_SEQPACKET` control socket as stdout, forwards the `Entry` record +
+/// target pidfd over that control socket, and then only waits:
+///
+/// * the relay ([`run_exec_relay`]) does the whole classic exec handshake with
+///   rt itself (`Launched` on rt's socket, commit ACK back), forks the session
+///   as **its own** child, and reports the commit on the control socket;
+/// * on that report the trampoline exits `0` (rt's commit check is unchanged:
+///   exit `0` still proves the matching ACK reached the session's owner). The
+///   relay is reparented to the nearest subreaper (the anchor, whose sweep
+///   reaps it), stays the session's parent and relays its `waitpid` status;
+/// * on EOF (the relay failed or died, and rolled the session back) the
+///   trampoline fails, so rt treats the commit as failed.
+///
+/// No timeout of its own: rt bounds this process (`LAUNCH_TIMEOUT` before
+/// `Launched`, `LAUNCHER_EXIT_TIMEOUT` after the commit), and the relay always
+/// ends (or rolls back) on rt's socket EOF, which closes the control socket.
+///
+/// # Errors
+/// Spawn / handoff failure, or the relay ended without committing.
+fn run_exec_trampoline(
+    sock: BorrowedFd<'_>,
+    spec: &LaunchSpec,
+    entry: &Msg,
+    target: OwnedFd,
+) -> io::Result<()> {
+    use rustix::net::{AddressFamily, SocketFlags, SocketType};
+    let id = spec.id.ok_or_else(|| bad("missing --id"))?;
+    let (ctl, ctl_relay) = rustix::net::socketpair(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )?;
+    let mut cmd = Command::new("/proc/self/exe");
+    cmd.arg0(crate::LAUNCH_ARGV0)
+        .arg("exec-relay")
+        .args(spec.to_args())
+        .env_clear()
+        .stdin(Stdio::from(sock.try_clone_to_owned()?))
+        .stdout(Stdio::from(ctl_relay));
+    let relay = step("spawn exec relay", cmd.spawn())?;
+    drop(cmd); // our copies of the relay's stdin/stdout
+    // Never `wait`ed: the relay outlives us and is reaped by the subreaper.
+    drop(relay);
+    wire::send(&ctl, entry, &[target.as_fd()])?;
+    drop(target);
+    match wire::recv(&ctl)? {
+        Some((m, _)) if m.op == COMMIT && m.id == id => Ok(()),
+        Some(_) => Err(bad("exec relay: unexpected control record")),
+        None => Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            "exec relay ended without committing the session",
+        )),
+    }
+}
+
+/// `exec-relay` (internal; spawned by [`run_exec_trampoline`]): stdin is rt's
+/// launcher socket, stdout the trampoline's control socket carrying the
+/// `Entry` record + target pidfd. Runs the classic exec handshake, then stays
+/// the session's parent and relays its exit status (see [`exec_session`]).
+///
+/// # Errors
+/// As [`run_exec`].
+pub fn run_exec_relay(
+    sock: BorrowedFd<'_>,
+    ctl: BorrowedFd<'_>,
+    spec: &LaunchSpec,
+) -> io::Result<()> {
+    let (target_msg, mut fds) = wire::recv(ctl)?.ok_or_else(|| bad("no target pidfd"))?;
+    let target = fds.take1().ok_or_else(|| bad("target pidfd"))?;
+    exec_session(sock, spec, &target_msg, target, Some(ctl))
+}
+
+/// Sends the relayed session's raw `wait(2)` status as one
+/// [`EXEC_STATUS_RECORD`]. Never blocks and never raises `SIGPIPE`: the socket
+/// is made non-blocking and `sendmsg` uses `MSG_NOSIGNAL`, so a reader that is
+/// gone (`EPIPE`/`ECONNRESET`) or — impossible for one record on a fresh
+/// `SOCK_SEQPACKET` socket — a full buffer (`EAGAIN`) just drops the status.
+/// Returns whether the record was queued.
+pub fn relay_exit_status(status: BorrowedFd<'_>, id: ContainerId, pid: i32, raw: i32) -> bool {
+    if crate::util::set_nonblocking(status).is_err() {
+        return false;
+    }
+    let msg = Msg {
+        status: Some(raw),
+        ..Msg::for_id(EXEC_STATUS_RECORD, id, pid)
+    };
+    wire::send(status, &msg, &[]).is_ok()
+}
+
+/// The exec session proper (classic `exec`, or the relay launcher when `relay`
+/// holds the trampoline's control socket).
+///
+/// # Errors
+/// As [`run_exec`].
+#[allow(clippy::too_many_lines)]
+fn exec_session(
+    sock: BorrowedFd<'_>,
+    spec: &LaunchSpec,
+    target_msg: &Msg,
+    target: OwnedFd,
+    relay: Option<BorrowedFd<'_>>,
+) -> io::Result<()> {
+    let id = spec.id.ok_or_else(|| bad("missing --id"))?;
     let full = spec.iso() == Isolation::Full;
     let ns = if full {
         Some(open_target_ns(
@@ -6527,6 +6681,7 @@ pub fn run_exec(sock: BorrowedFd<'_>, spec: &LaunchSpec) -> io::Result<()> {
     } else {
         None
     };
+    drop(target); // the namespaces are pinned by their own fds now
     let cloexec = rustix::pipe::PipeFlags::CLOEXEC;
     let mut keep: Vec<OwnedFd> = Vec::with_capacity(3);
     // Built (argv, env, `PATH`) in the parent; the program is resolved by `execvp` in
@@ -6619,8 +6774,13 @@ pub fn run_exec(sock: BorrowedFd<'_>, spec: &LaunchSpec) -> io::Result<()> {
         Ok(fd) => fd,
         Err(e) => return Err(kill_child(&mut child, e.into())),
     };
+    let relay_bit = if relay.is_some() {
+        EXEC_STATUS_RELAY
+    } else {
+        0
+    };
     let msg = Msg {
-        aux: u32::from(spec.tty) | EXEC_NONDUMPABLE_VERIFIED,
+        aux: u32::from(spec.tty) | EXEC_NONDUMPABLE_VERIFIED | relay_bit,
         ..Msg::for_id(Op::Launched, id, raw_pid)
     };
     let mut out: Vec<BorrowedFd<'_>> = vec![pidfd.as_fd()];
@@ -6629,11 +6789,35 @@ pub fn run_exec(sock: BorrowedFd<'_>, spec: &LaunchSpec) -> io::Result<()> {
         return Err(kill_child(&mut child, e));
     }
     drop(out);
+    // Our copies of the client's ends: the session's stdio must reach EOF
+    // exactly when the session (and the client) close theirs, never be held
+    // open by a relay that lives as long as the session.
     drop(keep);
-    if let Err(e) = await_commit(sock, id, raw_pid) {
+    drop(pidfd);
+    let mut acked = match await_commit_fds(sock, id, raw_pid) {
+        Ok(fds) => fds,
+        Err(e) => return Err(kill_child(&mut child, e)),
+    };
+    let Some(ctl) = relay else {
+        drop(child);
+        return Ok(());
+    };
+    // rt attaches the status socket only when it asked for the relay; an ACK
+    // without one still commits (the status is then simply not relayed).
+    let status = acked.take1();
+    // Report the commit to the trampoline, whose exit 0 is what rt checks.
+    // If it is gone, rt never saw the commit succeed and kills the session.
+    if let Err(e) = wire::send(ctl, &Msg::for_id(COMMIT, id, raw_pid), &[]) {
         return Err(kill_child(&mut child, e));
     }
-    drop(child);
+    // The session is our own unwaited child: its pid cannot be recycled before
+    // this `waitpid` returns, and nothing else can reap it.
+    let raw = child
+        .wait()
+        .map(std::os::unix::process::ExitStatusExt::into_raw)?;
+    if let Some(st) = status {
+        relay_exit_status(st.as_fd(), id, raw_pid, raw);
+    }
     Ok(())
 }
 
@@ -7921,6 +8105,7 @@ pub fn main_with_args(mut args: impl Iterator<Item = OsString>) -> u8 {
     let res = match mode.to_str() {
         Some("container") => run_container(io::stdin().as_fd(), &spec),
         Some("exec") => run_exec(io::stdin().as_fd(), &spec),
+        Some("exec-relay") => run_exec_relay(io::stdin().as_fd(), io::stdout().as_fd(), &spec),
         Some("init") => return run_init(&spec),
         Some("sandbox") => match &spec.sandbox {
             Some(d) => run_sandbox_mode(d, &spec),
@@ -7948,7 +8133,7 @@ pub fn main_with_args(mut args: impl Iterator<Item = OsString>) -> u8 {
             // P1-7: rt reads this structured report instead of a bare EOF.
             if matches!(
                 mode.to_str(),
-                Some("container" | "exec" | "clone-proc" | "pidns-init")
+                Some("container" | "exec" | "exec-relay" | "clone-proc" | "pidns-init")
             ) {
                 report_launch_error(io::stdin().as_fd(), &e);
             }
@@ -7962,6 +8147,55 @@ pub fn main_with_args(mut args: impl Iterator<Item = OsString>) -> u8 {
 mod tests {
     use super::*;
     use proptest::prelude::*;
+
+    fn status_pair() -> (OwnedFd, OwnedFd) {
+        rustix::net::socketpair(
+            rustix::net::AddressFamily::UNIX,
+            rustix::net::SocketType::SEQPACKET,
+            rustix::net::SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap()
+    }
+
+    /// The relay's one status send never blocks and never raises `SIGPIPE`:
+    /// a reader that is gone (`EPIPE`) or a full socket (`EAGAIN`) only
+    /// drops the status (this test process would die of `SIGPIPE`, or hang,
+    /// otherwise); a live reader gets exactly one record.
+    #[test]
+    fn exit_status_relay_never_blocks_or_raises_sigpipe() {
+        let id = ContainerId::new("c-relay").unwrap();
+        let (r, w) = status_pair();
+        assert!(relay_exit_status(w.as_fd(), id, 42, 7 << 8));
+        let (m, fds) = wire::recv(&r).unwrap().unwrap();
+        assert_eq!(fds.count(), 0);
+        assert_eq!(
+            (m.op, m.id, m.pid, m.status),
+            (EXEC_STATUS_RECORD, id, 42, Some(7 << 8))
+        );
+
+        // Reader gone: EPIPE, MSG_NOSIGNAL.
+        let (r, w) = status_pair();
+        drop(r);
+        assert!(!relay_exit_status(w.as_fd(), id, 42, 0));
+
+        // Reader alive but never reading, socket full: EAGAIN, not a hang.
+        let (r, w) = status_pair();
+        crate::util::set_nonblocking(&w).unwrap();
+        let filler = Msg::for_id(EXEC_STATUS_RECORD, id, 1);
+        while wire::send(&w, &filler, &[]).is_ok() {}
+        assert!(!relay_exit_status(w.as_fd(), id, 42, 0));
+        drop(r);
+    }
+
+    /// The relay bits never collide with the existing `Launched.aux` /
+    /// `Entry.aux` meanings (bit 0 `tty`, bit 1 nondumpable-verified).
+    #[test]
+    fn exit_relay_bits_are_distinct() {
+        assert_eq!(EXEC_STATUS_RELAY & (1 | EXEC_NONDUMPABLE_VERIFIED), 0);
+        assert_eq!(EXEC_RELAY_REQUEST, 1);
+        assert_ne!(EXEC_STATUS_RECORD, COMMIT);
+    }
 
     fn os(v: &[&str]) -> Vec<OsString> {
         v.iter().map(OsString::from).collect()
