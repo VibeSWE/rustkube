@@ -2277,7 +2277,9 @@ pub fn launcher_committed(
 /// client's `PIDFD_INFO_EXIT` read stay exactly as they were.
 #[must_use]
 pub fn exec_wants_relay(support: crate::exitinfo::ExitInfoSupport) -> bool {
-    support != crate::exitinfo::ExitInfoSupport::Supported
+    // DO-NOT-LAND negative control: the relay is never selected.
+    let _ = support;
+    false
 }
 
 /// `(read, write)` ends of an exec session's exit-status socket:
