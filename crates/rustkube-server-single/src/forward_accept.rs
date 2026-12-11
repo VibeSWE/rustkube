@@ -171,9 +171,8 @@ fn without_comments(words: Vec<String>) -> Vec<String> {
     let mut out = Vec::with_capacity(words.len());
     let mut it = words.into_iter().peekable();
     while let Some(w) = it.next() {
-        if w == "--comment" {
-            it.next();
-        } else if w == "-m" && it.peek().is_some_and(|m| m == "comment") {
+        // `--comment <text>` and `-m comment`: drop the word after it too.
+        if w == "--comment" || (w == "-m" && it.peek().is_some_and(|m| m == "comment")) {
             it.next();
         } else {
             out.push(w);
