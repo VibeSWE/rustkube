@@ -1381,6 +1381,77 @@ mod tests {
         assert_eq!(loaded.key_pkcs8_der(), ca.key_pkcs8_der());
     }
 
+    /// A key file that exists but cannot be read is an error, never "no CA
+    /// yet": only a missing file may lead to bootstrapping a new CA.
+    #[test]
+    fn unreadable_ca_key_is_an_error_not_a_missing_ca() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cert_path = dir.path().join("ca.crt");
+        let key_path = dir.path().join("ca.key");
+        let clock = FixedClock::new(TEST_NOW);
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &clock).expect("gen ca");
+        fs::write(&cert_path, ca.cert_pem()).expect("write ca.crt");
+        assert!(
+            try_load_existing_ca(&cert_path, &key_path)
+                .expect("missing ca.key")
+                .is_none()
+        );
+        fs::create_dir(&key_path).expect("ca.key as a directory");
+        let err = try_load_existing_ca(&cert_path, &key_path)
+            .expect_err("a ca.key that cannot be read must fail");
+        assert_eq!(err.kind(), AuthErrorKind::Io);
+
+        // The same for ca.crt.
+        let cert_dir = dir.path().join("crt-dir");
+        fs::create_dir(&cert_dir).expect("ca.crt as a directory");
+        let err = try_load_existing_ca(&cert_dir, &key_path)
+            .expect_err("a ca.crt that cannot be read must fail");
+        assert_eq!(err.kind(), AuthErrorKind::Io);
+    }
+
+    /// The issuing CA may sign from the first second of its validity.
+    #[test]
+    fn intermediate_can_be_signed_at_the_root_not_before() {
+        let root = ClusterCa::generate(&CaBootstrapConfig::default(), &FixedClock::new(TEST_NOW))
+            .expect("root");
+        let cfg = CaBootstrapConfig {
+            common_name: "rustkube-intermediate".to_owned(),
+            organization: None,
+            ..CaBootstrapConfig::default()
+        };
+        let start = root.not_before_unix();
+        root.sign_intermediate_ca(&cfg, &FixedClock::new(start))
+            .expect("signing at not_before");
+        let err = root
+            .sign_intermediate_ca(&cfg, &FixedClock::new(start - 1))
+            .expect_err("signing before not_before");
+        assert_eq!(err.kind(), AuthErrorKind::ExpiredToken);
+    }
+
+    /// SKI is the first 20 bytes of SHA-256(key) and differs per key, so
+    /// AKI-based issuer selection cannot confuse two CAs.
+    #[test]
+    fn subject_key_identifier_is_a_per_key_digest() {
+        let a = compute_ski(b"key-a");
+        let b = compute_ski(b"key-b");
+        assert_ne!(a, b);
+        assert_eq!(
+            a.as_slice(),
+            digest(&SHA256, b"key-a").as_ref().get(..20).expect("20")
+        );
+    }
+
+    #[test]
+    fn validity_defaults_and_key_usage_bit_positions() {
+        assert_eq!(DEFAULT_CA_VALIDITY_SECS, 315_360_000);
+        assert_eq!(DEFAULT_LEAF_VALIDITY_SECS, 31_536_000);
+        let bits = [
+            KeyUsageBits::DIGITAL_SIGNATURE,
+            KeyUsageBits::CONTENT_COMMITMENT,
+        ];
+        assert_eq!(bits.map(|b| b.0), [1, 2]);
+    }
+
     #[test]
     fn r3a_p2_2_key_usage_bits_maps_all_k8s_csr_usages_and_encodes_canonically() {
         let all = KeyUsageBits::from_csr_usages(&[
