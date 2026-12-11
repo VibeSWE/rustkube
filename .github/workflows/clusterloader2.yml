@@ -46,7 +46,7 @@ on:
       ceiling_max:
         description: "Ceiling search: stop at this many nodes"
         type: string
-        default: "400"
+        default: "1000"
       perf:
         description: "Record a 60 s perf CPU profile of the RustKube server during each run (unstripped build)"
         type: boolean
@@ -277,6 +277,8 @@ jobs:
           cp "$RUNNER_TEMP/w/cluster.json" "$RUNNER_TEMP/w/scrape.json" "results/rk-$CONFIG/" 2>/dev/null || true
           tar -C "$RUNNER_TEMP/w" -cJf "results/rk-$CONFIG/logs.tar.xz" logs 2>/dev/null || true
           tar -C "results/rk-$CONFIG/prom" -cJf "results/rk-$CONFIG/prom-tsdb.tar.xz" data 2>/dev/null && rm -rf "results/rk-$CONFIG/prom/data" || true
+          # clusterloader2 report names carry ':' timestamps, which upload-artifact refuses.
+          tar -C "results/rk-$CONFIG" -cJf "results/rk-$CONFIG/cl2-report.tar.xz" cl2 2>/dev/null && rm -rf "results/rk-$CONFIG/cl2" || true
 
       - name: Upload
         if: always()
@@ -342,6 +344,8 @@ jobs:
           sudo chown -R "$(id -u)" "$RUNNER_TEMP/w/logs" 2>/dev/null || true
           tar -C "$RUNNER_TEMP/w" -cJf "results/up-$CONFIG/logs.tar.xz" logs 2>/dev/null || true
           tar -C "results/up-$CONFIG/prom" -cJf "results/up-$CONFIG/prom-tsdb.tar.xz" data 2>/dev/null && rm -rf "results/up-$CONFIG/prom/data" || true
+          # clusterloader2 report names carry ':' timestamps, which upload-artifact refuses.
+          tar -C "results/up-$CONFIG" -cJf "results/up-$CONFIG/cl2-report.tar.xz" cl2 2>/dev/null && rm -rf "results/up-$CONFIG/cl2" || true
 
       - name: Upload
         if: always()
@@ -382,7 +386,7 @@ jobs:
 
       - name: Add agents in steps of 25 until they stop joining
         env:
-          MAX: ${{ inputs.ceiling_max || '400' }}
+          MAX: ${{ inputs.ceiling_max || '1000' }}
         run: |
           [[ "$MAX" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "ceiling_max must be a number"; exit 2; }
           mkdir -p results
