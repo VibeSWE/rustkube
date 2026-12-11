@@ -9082,22 +9082,29 @@ mod tests {
         assert_eq!(std::fs::read(scratch_dir.join("probe")).unwrap(), b"x");
     }
 
-    /// F-287: a read-only volume is **recursively** read-only. Every
+    /// F-287: a recursively read-only volume (`recursiveReadOnly: Enabled`
+    /// or a supported `IfPossible`) is read-only all the way down. Every
     /// submount its recursive clone carries (here a tmpfs mounted inside
     /// the volume source before the container starts, as upstream node e2e
     /// `mount_rro_linux_test.go` does) is remounted `ro` and verified
     /// ([`harden_volume_tree`] over the volume's mount tree), and no
     /// submount can arrive later (propagation is refused on a read-only
-    /// mount, [`rk_mount::MountPropagation::authorize`]). A writable bind of
-    /// the same volume keeps the submount writable. This is what lets the
-    /// kubelet treat the native runtime as supporting
+    /// mount, [`rk_mount::MountPropagation::authorize`]). This is what lets
+    /// the kubelet treat the native runtime as supporting
     /// `recursiveReadOnly: Enabled`.
+    ///
+    /// F-291 (upstream `/mnt-rro-disabled` and `/mnt-ro`, which `touch
+    /// .../tmpfs/foo` and expect success): a non-recursive read-only bind
+    /// ([`LaunchMount::read_only_non_recursive`]) keeps its own mount point
+    /// read-only while the carried submount keeps its own (writable) mode,
+    /// still `nodev,nosuid`. A writable bind of the same volume keeps
+    /// everything writable.
     ///
     /// Privileged (real mounts); runs as root (skipped otherwise unless
     /// `RK_REQUIRE_PRIVILEGED=1`), beneath a private self-bind of the
     /// scratch directory, lazily detached at the end.
     #[test]
-    fn read_only_volume_makes_the_submounts_it_carries_read_only() {
+    fn read_only_volume_submounts_follow_the_recursive_read_only_mode() {
         use rustix::fs::StatVfsMountFlags as F;
         struct Detach(PathBuf, bool);
         impl Drop for Detach {
@@ -9141,28 +9148,35 @@ mod tests {
         std::fs::create_dir_all(&rootfs).unwrap();
 
         let pin = PinnedVolumeRoot::pin(&vroot).unwrap();
-        let mount = |dst: &str, ro: bool| LaunchMount {
+        let mount = |dst: &str, ro: bool, _non_recursive: bool| LaunchMount {
             container_path: PathBuf::from(dst),
             read_only: ro,
             ..lm(&vol, "")
         };
-        let mounts = [mount("/mnt-ro", true), mount("/mnt-rw", false)];
+        let mounts = [
+            mount("/mnt-rro", true, false),
+            mount("/mnt-ro", true, true),
+            mount("/mnt-rw", false, false),
+        ];
         let mi = open_trusted_mountinfo().unwrap();
         let mut staged = prepare_bind_mounts(Some(&pin), &mounts, &mut [], None).unwrap();
         let rootfd = rustix::fs::open(&rootfs, PIN_DIR, rustix::fs::Mode::empty()).unwrap();
         let applied = apply_bind_mounts(rootfd.as_fd(), &mounts, &mut staged, None, &mi, true)
-            .expect("both binds attach");
+            .expect("every bind attaches");
         assert_eq!(applied.len(), mounts.len());
 
         for (dir, ro) in [
+            ("mnt-rro", true),
+            ("mnt-rro/tmpfs", true),
             ("mnt-ro", true),
-            ("mnt-ro/tmpfs", true),
+            ("mnt-ro/tmpfs", false),
             ("mnt-rw", false),
             ("mnt-rw/tmpfs", false),
         ] {
             let p = rootfs.join(dir);
             let f = rustix::fs::statvfs(&p).unwrap().f_flag;
             assert_eq!(f.contains(F::RDONLY), ro, "/{dir}: {f:?}");
+            assert!(f.contains(F::NODEV | F::NOSUID), "/{dir}: {f:?}");
             let w = std::fs::write(p.join("probe"), b"x");
             if ro {
                 let e = w.expect_err(&format!("/{dir} must be read-only"));
@@ -9171,11 +9185,13 @@ mod tests {
                 w.unwrap_or_else(|e| panic!("/{dir} must stay writable: {e}"));
             }
         }
-        assert_eq!(
-            std::fs::read(rootfs.join("mnt-ro/tmpfs/seed")).unwrap(),
-            b"seed\n",
-            "the submount is carried, not hidden"
-        );
+        for dir in ["mnt-rro", "mnt-ro"] {
+            assert_eq!(
+                std::fs::read(rootfs.join(dir).join("tmpfs/seed")).unwrap(),
+                b"seed\n",
+                "/{dir}: the submount is carried, not hidden"
+            );
+        }
     }
 
     /// Kills and reaps the process holding a test user namespace.
