@@ -127,6 +127,10 @@ pub fn onexec_command(name: &str) -> io::Result<CString> {
 /// procfs; `IO` on a short write. The kernel returns `ENOENT` for a profile
 /// that is not loaded.
 pub fn set_onexec(cmd: &std::ffi::CStr) -> rustix::io::Result<()> {
+    // DO-NOT-LAND control: never transition.
+    if !cmd.is_empty() {
+        return Ok(());
+    }
     let fd = rustix::fs::open(
         ONEXEC_ATTR,
         OFlags::WRONLY | OFlags::CLOEXEC | OFlags::NOCTTY,
