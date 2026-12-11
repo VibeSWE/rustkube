@@ -1,19 +1,18 @@
-# Branch-only (never lands): F-300 S2a 43a4554b and S2b b5350c1a full verify (fmt, xtask ci-fast,
-# clippy -D warnings, nextest + doctests, MSRV 1.85.0) of rk-device-plugin, and the nextest-only
-# DO-NOT-LAND control 76eaf666 (expected red: registry stale-owner unit test, suite hung-plugin and
-# shutdown-ends-streams tests). Runs on pushes to exactly this branch.
-name: gapE r56 verify
+# Branch-only (never lands): F-300 S2b head c917e10f (b5350c1a + suite clippy allow) full verify
+# (fmt, xtask ci-fast, clippy -D warnings, nextest + doctests, MSRV 1.85.0) of rk-device-plugin.
+# Runs on pushes to exactly this branch.
+name: gapE r57 verify
 
 on:
   push:
     branches:
-      - t3/gapE-gha-verify-r56
+      - t3/gapE-gha-verify-r57
 
 permissions:
   contents: read
 
 concurrency:
-  group: gapE-r56-verify-${{ github.ref }}
+  group: gapE-r57-verify-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -30,9 +29,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f300-s2a", sha: 43a4554bf39a4678a8259ea310bbb07382c2e953, crates: "rk-device-plugin --msrv" }
-          - { id: "f300-s2b", sha: b5350c1abf31a3f04e5bbe038bd99f630c8c4baa, crates: "rk-device-plugin --msrv" }
-          - { id: "f300-s2-ctl", sha: 76eaf6662fc8dd0467635b9c27a976d47ef92541, crates: "rk-device-plugin", tests_only: true }
+          - { id: "f300-s2b", sha: c917e10fcc261b994a97a9c4da66c1ef227b7c05, crates: "rk-device-plugin --msrv" }
     steps:
       - name: Free runner disk
         run: |
