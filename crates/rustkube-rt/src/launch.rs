@@ -4059,7 +4059,8 @@ fn apply_bind_mounts(
     // `readOnly` hostPath parent therefore gets the mount points of volumes
     // nested inside it created **on the host**, in its source directory,
     // while it is still writable (before anything in the container runs).
-    for a in applied.iter().filter(|a| a.read_only) {
+    // DO-NOT-LAND control: the read-only-last pass skips idmapped binds.
+    for a in applied.iter().filter(|a| a.read_only && userns.is_none()) {
         let mode = VolumeMode {
             read_only: true,
             harden_kernel_fs,
