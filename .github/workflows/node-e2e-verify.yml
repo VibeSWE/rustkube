@@ -1,0 +1,156 @@
+# Branch-only verify runner (DO NOT LAND) for the node e2e hostname / ProbeWarning fixes:
+#   verify-*  verify-crate on the fix branch (fmt, xtask ci-fast, clippy --all-targets -D warnings,
+#             nextest, MSRV); the named tests must PASS
+#   nc-*      the fix's tests on the plain wave5 base must FAIL for the documented reason
+name: node-e2e verify
+
+on:
+  push:
+    branches: ["t3/node-e2e-verify*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_BUILD_JOBS: 2
+  CARGO_TERM_COLOR: never
+
+jobs:
+  verify-probe-warning:
+    name: verify rk-kubelet @ t3/node-e2e-fix-probe-warning-r2
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
+      - uses: actions/checkout@v4
+        with:
+          ref: t3/node-e2e-fix-probe-warning-r2
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: verify-crate.sh rk-kubelet
+        run: |
+          git log -1 --format='%H %s'
+          ./scripts/verify-crate.sh rk-kubelet 2>&1 | tee verify.log
+          for t in probes::non_local_redirect_is_a_probe_warning_event probes::https_probes_skip_verification_and_follow_same_host_redirects; do
+            grep -E "^\s+PASS \[.*$t$" verify.log || { echo "missing PASS: $t"; exit 1; }
+          done
+          grep -E 'Summary \[' verify.log
+
+  verify-pod-hostname:
+    name: verify rk-kubelet @ t3/node-e2e-fix-pod-hostname
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
+      - uses: actions/checkout@v4
+        with:
+          ref: t3/node-e2e-fix-pod-hostname
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: verify-crate.sh rk-kubelet
+        run: |
+          git log -1 --format='%H %s'
+          ./scripts/verify-crate.sh rk-kubelet 2>&1 | tee verify.log
+          for t in lifecycle::sandbox_hostname_follows_hostname_override_and_set_hostname_as_fqdn pod_worker::tests::kernel_hostname_honours_override_and_set_hostname_as_fqdn dns::tests::render_pod_hosts_uses_the_hostname_override_without_a_domain; do
+            grep -E "^\s+PASS \[.*$t$" verify.log || { echo "missing PASS: $t"; exit 1; }
+          done
+          grep -E 'Summary \[' verify.log
+
+  nc-pod-hostname:
+    name: negative control (sandbox hostname ignores hostnameOverride; must FAIL without the fix)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
+      - uses: actions/checkout@v4
+        with:
+          ref: t3/node-e2e-fix-pod-hostname-negative-control
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: The test FAILS without the fix
+        run: |
+          set +e
+          git log -1 --format='%H %s'
+          cargo nextest run --locked -p rk-kubelet --no-fail-fast -E 'test(=lifecycle::sandbox_hostname_follows_hostname_override_and_set_hostname_as_fqdn)' > nc.log 2>&1
+          grep -E '^\s+(PASS|FAIL) \[|panicked at|left:|right:|missing|Summary' nc.log | head -30
+          grep -qE '^\s+FAIL \[.*lifecycle::sandbox_hostname_follows_hostname_override_and_set_hostname_as_fqdn$' nc.log             && grep -qE 'Summary .* 1 test run' nc.log             && grep -qE 'left: "custom-host"' nc.log             && { echo "NEGATIVE CONTROL OK"; exit 0; }
+          tail -80 nc.log; echo "NEGATIVE CONTROL BROKEN"; exit 1
+
+  verify-hostname-validation:
+    name: verify rk-api-core @ t3/node-e2e-fix-hostname-override-validation
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
+      - uses: actions/checkout@v4
+        with:
+          ref: t3/node-e2e-fix-hostname-override-validation
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: verify-crate.sh rk-api-core
+        run: |
+          git log -1 --format='%H %s'
+          ./scripts/verify-crate.sh rk-api-core 2>&1 | tee verify.log
+          for t in hostname_override_rules; do
+            grep -E "^\s+PASS \[.*$t$" verify.log || { echo "missing PASS: $t"; exit 1; }
+          done
+          grep -E 'Summary \[' verify.log
+
+  nc-hostname-validation:
+    name: negative control (hostnameOverride accepted with setHostnameAsFQDN; must FAIL without the fix)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
+      - uses: actions/checkout@v4
+        with:
+          ref: t3/node-e2e-fix-hostname-override-validation-negative-control
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: The test FAILS without the fix
+        run: |
+          set +e
+          git log -1 --format='%H %s'
+          cargo nextest run --locked -p rk-api-core --no-fail-fast -E 'test(=hostname_override_rules)' > nc.log 2>&1
+          grep -E '^\s+(PASS|FAIL) \[|panicked at|left:|right:|missing|Summary' nc.log | head -30
+          grep -qE '^\s+FAIL \[.*hostname_override_rules$' nc.log             && grep -qE 'Summary .* 1 test run' nc.log             && grep -qE 'missing Forbidden spec.hostnameOverride' nc.log             && { echo "NEGATIVE CONTROL OK"; exit 0; }
+          tail -80 nc.log; echo "NEGATIVE CONTROL BROKEN"; exit 1
+
