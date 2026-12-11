@@ -293,6 +293,9 @@ fn kept_decision(conf_dir: &Path, dir: &str, found: &[FoundConfig]) -> (&'static
         })
         .map(|c| c.file.as_str())
         .collect();
+    // DO-NOT-LAND control: the pre-F-281 report, nothing shadowed.
+    drop(shadowed);
+    let shadowed: Vec<&str> = Vec::new();
     let ignored: Vec<&str> = found
         .iter()
         .filter(|c| c.role != ConfigRole::PodNetwork && c.file != file)
