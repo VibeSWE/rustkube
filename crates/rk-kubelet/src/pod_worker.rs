@@ -869,6 +869,23 @@ impl<E: KubeletEnv> Worker<E> {
     /// `Failed` with the rejection reason (upstream `rejectPod`). A transient
     /// checkpoint persistence failure leaves `alloc = None` so the sync loop
     /// retries admission without acknowledging uncheckpointed state.
+    /// Resource fit, then upstream `appArmorAdmitHandler` (F-286). A pod
+    /// that fits but fails `AppArmor` admission never counts against other
+    /// pods: its allocation is deactivated here.
+    fn admit_fit_and_apparmor(&self) -> std::result::Result<PodAlloc, AdmitError> {
+        let alloc = self.sh.alloc.add_pod(&self.api_pod)?;
+        match crate::apparmor::admit(&self.api_pod, self.sh.apparmor_host) {
+            Ok(()) => Ok(alloc),
+            Err((reason, message)) => {
+                self.sh.alloc.deactivate(&self.uid);
+                Err(AdmitError::Rejected(crate::allocation::Rejection {
+                    reason,
+                    message,
+                }))
+            }
+        }
+    }
+
     async fn admit(&mut self) {
         if self.should_terminate() {
             return;
@@ -885,7 +902,7 @@ impl<E: KubeletEnv> Worker<E> {
                 .eviction
                 .admit_with_source(&self.api_pod, self.source)
             {
-                Ok(()) => self.sh.alloc.add_pod(&self.api_pod),
+                Ok(()) => self.admit_fit_and_apparmor(),
                 Err(r) => Err(AdmitError::Rejected(r)),
             }
         };
@@ -4417,6 +4434,7 @@ impl<E: KubeletEnv> Worker<E> {
             mounts,
             security: {
                 let sec = security_config(pod, c, image)?;
+                self.check_apparmor(pod, c, &sec.apparmor_profile)?;
                 if !self
                     .sh
                     .deps
@@ -4441,6 +4459,35 @@ impl<E: KubeletEnv> Worker<E> {
             pid_target: self.st.pid_targets.get(&c.name).cloned(),
             pod_namespaces: Some(pod_namespace_modes(pod)),
         })
+    }
+
+    /// F-286: refuses an `AppArmor` profile the runtime cannot enforce and,
+    /// on an `AppArmor` host whose runtime runs `RuntimeDefault` unconfined
+    /// (the built-in runtime until F-289), logs that once per pod.
+    fn check_apparmor(
+        &self,
+        pod: &v1::Pod,
+        c: &v1::Container,
+        profile: &crate::runtime::AppArmorProfile,
+    ) -> Result<()> {
+        let rt = &self.sh.deps.runtime;
+        if !rt.supports_apparmor_profile(profile) {
+            return Err(err(
+                ErrorKind::Unsupported,
+                format!(
+                    "container {:?}: AppArmor profile {profile:?} is not supported by the container runtime",
+                    c.name
+                ),
+            ));
+        }
+        if *profile == crate::runtime::AppArmorProfile::RuntimeDefault
+            && self.sh.apparmor_host
+            && rt.apparmor_runtime_default_is_unconfined()
+        {
+            let ns_name = format!("{}/{}", pod.metadata.namespace, pod.metadata.name);
+            crate::apparmor::log_runtime_default_once(&self.uid, &ns_name, &c.name);
+        }
+        Ok(())
     }
 
     fn set_waiting(&mut self, c: &v1::Container, why: &str, msg: String) {

@@ -297,6 +297,9 @@ pub(crate) struct Shared<E: KubeletEnv> {
     /// has persisted the ownership records (the GC roots); image GC holds
     /// it EXCLUSIVELY across collecting its roots and sweeping the store.
     pub(crate) image_gc_gate: tokio::sync::RwLock<()>,
+    /// The host runs `AppArmor` (F-286; detected once at kubelet start
+    /// unless [`KubeletConfig::apparmor_enabled`] says).
+    pub(crate) apparmor_host: bool,
     /// Graceful node shutdown: admission gate + pending terminations.
     pub(crate) node_shutdown: crate::node_shutdown::ShutdownGate,
     /// The drain / rejoin cordon this node wants ([`crate::node_drain`]).

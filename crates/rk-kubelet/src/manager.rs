@@ -509,6 +509,9 @@ impl<E: KubeletEnv> Kubelet<E> {
             volumes_changed: tokio::sync::Notify::new(),
             sweep_lock: tokio::sync::Mutex::new(()),
             image_gc_gate: tokio::sync::RwLock::new(()),
+            apparmor_host: config
+                .apparmor_enabled
+                .unwrap_or_else(crate::apparmor::host_enabled),
             node_shutdown: crate::node_shutdown::ShutdownGate::default(),
             drain_cordon: crate::node_drain::CordonSlot::default(),
             eviction_ckpt: crate::eviction_checkpoint::EvictionCheckpoint::new(checkpoints)?,

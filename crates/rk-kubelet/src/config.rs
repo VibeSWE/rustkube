@@ -178,6 +178,10 @@ pub struct KubeletConfig {
     /// Graceful node shutdown (KEP-2000; default off, as upstream). Armed
     /// by [`crate::Kubelet::start_node_shutdown`].
     pub node_shutdown: crate::node_shutdown::NodeShutdownConfig,
+    /// Whether the host runs `AppArmor` for admission (F-286). `None` (the
+    /// default) detects it once when the kubelet is built
+    /// ([`crate::apparmor::host_enabled`]), as upstream does at start.
+    pub apparmor_enabled: Option<bool>,
 }
 
 impl KubeletConfig {
@@ -225,6 +229,7 @@ impl KubeletConfig {
             eviction: crate::eviction::EvictionConfig::default(),
             node_shutdown: crate::node_shutdown::NodeShutdownConfig::default(),
             allowed_unsafe_sysctls: Vec::new(),
+            apparmor_enabled: None,
         }
     }
 
