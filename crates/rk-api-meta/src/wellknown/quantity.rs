@@ -306,7 +306,7 @@ fn binary_suffix(e: i32) -> &'static str {
 fn base1024(v: i128) -> (String, bool) {
     let mut a = v.unsigned_abs();
     let mut e = 0;
-    while a >= 1024 && a % 1024 == 0 {
+    while a >= 1024 && a.is_multiple_of(1024) {
         a /= 1024;
         e += 1;
     }

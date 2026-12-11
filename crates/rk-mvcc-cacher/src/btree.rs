@@ -547,7 +547,7 @@ mod tests {
             let mut snaps: Vec<(Tree, BTreeMap<String, u64>)> = Vec::new();
             for step in 0..4000u64 {
                 let k = format!("/k/{:05}", mix(&mut s) % 1500);
-                if mix(&mut s) % 3 == 0 {
+                if mix(&mut s).is_multiple_of(3) {
                     assert_eq!(
                         t.remove(k.as_bytes()).map(|e| e.mod_rev.0),
                         model.remove(&k)

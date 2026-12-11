@@ -86,9 +86,9 @@ fn wal_round(wal: &Wal<MemStore>, i: u32, small: &[u8], big: &[u8]) {
         (WalRecordKind::HardState, &small[..100]),
         (WalRecordKind::Checkpoint, &small[..10]),
     ];
-    let idx = if i % 16 == 0 {
+    let idx = if i.is_multiple_of(16) {
         wal.append(WalRecordKind::Entry, big)
-    } else if i % 5 == 0 {
+    } else if i.is_multiple_of(5) {
         wal.append_many(&group).map(|(_, last)| last)
     } else {
         wal.append(WalRecordKind::Entry, small)
@@ -105,7 +105,7 @@ fn wal_ring_full_cycle(wal: &Wal<MemStore>, small: &[u8], big: &[u8]) -> (usize,
     let (n, ()) = allocs_during(|| {
         let mut i = 0u32;
         let rejected = loop {
-            let rec = if i % 16 == 0 { big } else { small };
+            let rec = if i.is_multiple_of(16) { big } else { small };
             i += 1;
             match wal.append(WalRecordKind::Entry, rec) {
                 Ok(_) => {}

@@ -470,6 +470,7 @@ fn apply(cfg: &NodeNetworkConfig, own_cidr: &str, peers: &[PeerNode]) -> Applied
         if let Err(e) = crate::pod_masq::ensure(&ranges) {
             out.errors.push(e);
         }
+        crate::forward_accept::ensure_logged(&ranges);
     }
     if cfg.write_conflist && !own_cidr.is_empty() {
         out.conflist = Some(match own {

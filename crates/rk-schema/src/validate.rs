@@ -1204,14 +1204,14 @@ fn is_int_multiple_of(u: u128, multiple: f64) -> bool {
             return false;
         }
         let denom = u128::from(m_odd) << shift;
-        return u % denom == 0;
+        return u.is_multiple_of(denom);
     }
 
     // 2. Exact dyadic fraction (`m_odd <= 2^32`, or small binary denominator `-eff_e <= 10`,
     //    covering e.g. `0.5`, `1.5`, `0.25`, `0.125`, `2^-50`, and `1000000000000000.125`).
     // Since `m_odd` is odd and `gcd(2^k, m_odd) == 1`, `(u * 2^k) % m_odd == 0` iff `u % m_odd == 0`.
     if m_odd <= (1u64 << 32) || eff_e >= -10 {
-        return u % u128::from(m_odd) == 0;
+        return u.is_multiple_of(u128::from(m_odd));
     }
 
     // 3. Non-dyadic decimal fraction (e.g. `0.1`, `0.01`, `0.3`, `1.2`).
@@ -1234,11 +1234,11 @@ fn is_int_multiple_of(u: u128, multiple: f64) -> bool {
         let Some(denom) = p.checked_mul(10u128.pow(shift10)) else {
             return false;
         };
-        return u % denom == 0;
+        return u.is_multiple_of(denom);
     }
     let s = exp10.unsigned_abs();
     let pow10_mod = mod_pow_u128(10, s, p);
-    ((u % p) * pow10_mod) % p == 0
+    ((u % p) * pow10_mod).is_multiple_of(p)
 }
 
 fn parse_sci_decimal(bytes: &[u8]) -> Option<(u128, i32)> {
@@ -1474,7 +1474,7 @@ fn is_valid_base64(s: &str) -> bool {
             return false;
         }
     }
-    non_ws % 4 == 0
+    non_ws.is_multiple_of(4)
 }
 
 /// Validates RFC 3339 full-date `YYYY-MM-DD`.
@@ -1823,7 +1823,7 @@ fn parse_digits(slice: Option<&[u8]>) -> Option<u32> {
 fn days_in_month(year: u32, month: u32) -> u32 {
     match month {
         2 => {
-            if (year % 4 == 0 && year % 100 != 0) || year % 400 == 0 {
+            if (year.is_multiple_of(4) && !year.is_multiple_of(100)) || year.is_multiple_of(400) {
                 29
             } else {
                 28

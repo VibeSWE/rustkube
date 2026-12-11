@@ -1317,7 +1317,7 @@ mod tests {
             let ns = format!("ns-{}", (x >> 40) % 7);
             let name = format!("obj-{}", (x >> 20) % 500);
             let key = (gvk, ns.clone(), name.clone());
-            if (x >> 8) % 4 == 0 {
+            if (x >> 8).is_multiple_of(4) {
                 let removed = t.remove(&syms, gvk, &ns, &name).map(|r| r.mod_rev);
                 assert_eq!(removed, model.remove(&key), "remove at step {step}");
             } else {

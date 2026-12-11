@@ -99,7 +99,7 @@ impl SimWalStore {
 
     /// The `BlockStore` alignment contract (every offset and length a multiple of `BLOCK`).
     fn aligned(offset: u64, len: usize) -> rk_wal::Result<()> {
-        if offset % BLOCK as u64 != 0 || len % BLOCK != 0 {
+        if !offset.is_multiple_of(BLOCK as u64) || !len.is_multiple_of(BLOCK) {
             return Err(err(
                 WalErrorKind::InvalidConfig,
                 "misaligned transfer reached the block store",

@@ -589,7 +589,7 @@ mod perf_probe {
     /// (`PodTopologySpread` Filter) and required hostname anti-affinity
     /// (`InterPodAffinity` PreFilter over every pod, both namespaces).
     fn workload(i: usize) -> PodInput {
-        let ns = if i % 3 == 0 { "dev" } else { "prod" };
+        let ns = if i.is_multiple_of(3) { "dev" } else { "prod" };
         let app = format!("web-{}", i % 5);
         let mut p = PodInput::new(ns, &format!("w-{i}"))
             .label("app", &app)

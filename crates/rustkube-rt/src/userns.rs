@@ -44,13 +44,13 @@ pub const USERNS_MAP_FILE: &str = "userns.map";
 /// # Errors
 /// Description of the violated invariant.
 pub fn validate_mapping(m: UserNsMapping) -> Result<(), &'static str> {
-    if m.length == 0 || m.length % USERNS_UNIT_LEN != 0 {
+    if m.length == 0 || !m.length.is_multiple_of(USERNS_UNIT_LEN) {
         return Err("user_ns length must be a positive multiple of 65536");
     }
     if m.host_start < USERNS_MIN_HOST_ID {
         return Err("user_ns host_start must be >= 65536 (host 0..65535 cannot be mapped)");
     }
-    if m.host_start % m.length != 0 {
+    if !m.host_start.is_multiple_of(m.length) {
         return Err("user_ns host_start must be a multiple of length");
     }
     if u64::from(m.host_start) + u64::from(m.length) > u64::from(u32::MAX) {

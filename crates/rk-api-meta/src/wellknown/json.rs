@@ -1435,7 +1435,7 @@ fn round_tie_to_even(f: f64, digits: &mut [u8], exp: i32) {
     let Some(last) = digits.last().copied() else {
         return;
     };
-    if (last - b'0') % 2 == 0 {
+    if (last - b'0').is_multiple_of(2) {
         return;
     }
     let Ok(digits_len) = i64::try_from(digits.len()) else {

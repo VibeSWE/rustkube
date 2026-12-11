@@ -16,10 +16,10 @@ rustfmt and xtask ci-fast only once):
   3. cargo clippy --locked -p <pkg1> [-p <pkg2> ...] --no-deps --all-targets -- -D warnings
   4. cargo nextest run --locked -p <pkg1> ... + cargo test --doc --locked -p <pkg1> ...
      (falls back to `cargo test --locked -p <pkg1> ...` if cargo-nextest is absent)
-  5. [--msrv] rustup run 1.85.0 cargo check --locked -p <pkg1> ... --all-targets
+  5. [--msrv] rustup run 1.87.0 cargo check --locked -p <pkg1> ... --all-targets
 
 Options:
-  --msrv      Also verify MSRV 1.85.0 compilation for the packages (--all-targets)
+  --msrv      Also verify MSRV 1.87.0 compilation for the packages (--all-targets)
   -h, --help  Show this help
 EOF
 }
@@ -147,11 +147,11 @@ fi
 
 if [[ "$check_msrv" == "1" ]]; then
     if command -v rustup >/dev/null 2>&1; then
-        run_step "MSRV 1.85.0 check (${pkg_flags[*]} --all-targets)" \
-            rustup run 1.85.0 cargo check --locked "${pkg_flags[@]}" --all-targets
+        run_step "MSRV 1.87.0 check (${pkg_flags[*]} --all-targets)" \
+            rustup run 1.87.0 cargo check --locked "${pkg_flags[@]}" --all-targets
     else
-        run_step "MSRV 1.85.0 check (${pkg_flags[*]} --all-targets)" \
-            cargo +1.85.0 check --locked "${pkg_flags[@]}" --all-targets
+        run_step "MSRV 1.87.0 check (${pkg_flags[*]} --all-targets)" \
+            cargo +1.87.0 check --locked "${pkg_flags[@]}" --all-targets
     fi
 fi
 

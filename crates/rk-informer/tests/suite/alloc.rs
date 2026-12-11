@@ -87,7 +87,11 @@ fn counting_stop() -> (usize, usize) {
 }
 
 fn pod(i: usize, rv: usize, phase: &str) -> TestPod {
-    let ns = if i % 2 == 0 { "default" } else { "kube-system" };
+    let ns = if i.is_multiple_of(2) {
+        "default"
+    } else {
+        "kube-system"
+    };
     TestPod::new(ns, &format!("pod-{i:04}"), &rv.to_string())
         .with_label("app", "web")
         .with_owner("rs-1")

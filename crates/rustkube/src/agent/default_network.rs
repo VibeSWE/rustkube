@@ -50,39 +50,41 @@ pub fn plan(cfg: &AgentConfig) -> Option<NetworkPlan> {
         bin_dirs: vec![cni_bin_dir.clone()],
         default_network: false,
     };
-    Some(
-        match default_cni::plan_dirs(
-            cfg.default_cni,
-            cni_conf_dir,
-            core::slice::from_ref(cni_bin_dir),
-            &cfg.data_dir,
-        ) {
-            Plan::Write(s) => NetworkPlan {
-                conf_dir: s.conf_dir,
-                bin_dirs: s.bin_dirs,
-                default_network: true,
-            },
-            Plan::Keep => keep(),
-            Plan::MissingPlugins(missing) => {
-                rustkube_server_single::log::warn(
-                    "agent",
-                    "default_cni_unavailable",
-                    format!(
-                        "dir={} missing_plugins={} hint={}",
-                        rustkube_server_single::log::quote_value(
-                            &cni_conf_dir.display().to_string()
-                        ),
-                        missing.join(","),
-                        rustkube_server_single::log::quote_value(&format!(
-                            "no CNI config: install the CNI plugins ({PLUGIN_PACKAGES}) for the \
-                             default pod network, or pass --cni-conf-dir / --cni-bin-dir"
-                        )),
-                    ),
-                );
-                keep()
-            }
+    let plan = default_cni::plan_dirs(
+        cfg.default_cni,
+        cni_conf_dir,
+        core::slice::from_ref(cni_bin_dir),
+        &cfg.data_dir,
+    );
+    if let Some((event, detail)) =
+        default_cni::conf_dir_decision(cfg.default_cni, cni_conf_dir, &plan)
+    {
+        rustkube_server_single::log::info("agent", event, detail);
+    }
+    Some(match plan {
+        Plan::Write(s) => NetworkPlan {
+            conf_dir: s.conf_dir,
+            bin_dirs: s.bin_dirs,
+            default_network: true,
         },
-    )
+        Plan::Keep => keep(),
+        Plan::MissingPlugins(missing) => {
+            rustkube_server_single::log::warn(
+                "agent",
+                "default_cni_unavailable",
+                format!(
+                    "dir={} missing_plugins={} hint={}",
+                    rustkube_server_single::log::quote_value(&cni_conf_dir.display().to_string()),
+                    missing.join(","),
+                    rustkube_server_single::log::quote_value(&format!(
+                        "no CNI config: install the CNI plugins ({PLUGIN_PACKAGES}) for the \
+                             default pod network, or pass --cni-conf-dir / --cni-bin-dir"
+                    )),
+                ),
+            );
+            keep()
+        }
+    })
 }
 
 /// Starts [`node_network::run`] for a plan with the default network.

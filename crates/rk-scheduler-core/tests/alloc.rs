@@ -157,11 +157,18 @@ fn cluster() -> ClusterSnapshot {
 }
 
 fn workload(i: usize) -> PodInput {
-    let ns = if i % 2 == 0 { "prod" } else { "dev" };
+    let ns = if i.is_multiple_of(2) { "prod" } else { "dev" };
     let app = format!("web-{}", i % 8);
     let mut p = PodInput::new(ns, &format!("w-{i}"))
         .label("app", &app)
-        .label("tier", if i % 3 == 0 { "cache" } else { "front" })
+        .label(
+            "tier",
+            if i.is_multiple_of(3) {
+                "cache"
+            } else {
+                "front"
+            },
+        )
         .request(100 + i64::try_from(i % 7).unwrap() * 50, GI / 4)
         .priority(i32::try_from(i % 3).unwrap());
     match i % 8 {

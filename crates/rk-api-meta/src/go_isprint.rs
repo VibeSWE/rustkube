@@ -162,7 +162,7 @@ fn in_ranges<T: Copy + Ord>(ranges: &[T], x: T) -> bool {
     }
 }
 
-const _: () = assert!(IS_PRINT16.len() % 2 == 0 && IS_PRINT32.len() % 2 == 0);
+const _: () = assert!(IS_PRINT16.len().is_multiple_of(2) && IS_PRINT32.len().is_multiple_of(2));
 
 #[cfg(test)]
 mod tests {

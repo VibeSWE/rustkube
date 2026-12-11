@@ -57,7 +57,7 @@ fn run_host_preflight(cfg: &ServerConfig, opts: OutputOptions) -> Result<(), Exi
     if opts.skip_preflight {
         return Ok(());
     }
-    let findings = diagnose::preflight(cfg, HostFacts::probe());
+    let findings = diagnose::preflight(cfg, HostFacts::probe().with_forward_probe(cfg));
     if findings.is_empty() {
         return Ok(());
     }

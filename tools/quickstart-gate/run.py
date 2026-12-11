@@ -136,6 +136,29 @@ def pod_phase(kc: str, kubeconfig: str, name: str) -> str:
     return r.stdout.strip() if r.returncode == 0 else ""
 
 
+# Run against the live server when the gate fails before DNS works (the server is
+# stopped right after, so the workflow's own diagnostics step would be too late).
+FAILURE_DUMP = (
+    ("pods,endpointslices -A -o wide", ("get", "pods,endpointslices", "-A", "-o", "wide")),
+    ("events -A", ("get", "events", "-A", "--sort-by=.lastTimestamp")),
+    ("coredns logs", ("-n", "kube-system", "logs", "deployment/coredns", "--tail=100", "--all-containers")),
+)
+
+
+def dump_cluster(kc: str, kubeconfig: str, pod: str, out: pathlib.Path) -> None:
+    """Writes the cluster state a DNS / pod failure needs to `out` (and stderr)."""
+    cmds = [*FAILURE_DUMP, (f"pod {pod} logs", ("logs", pod)), (f"pod {pod}", ("describe", "pod", pod))]
+    with out.open("w") as f:
+        for title, args in cmds:
+            try:
+                r = kubectl(kc, kubeconfig, *args, timeout=20)
+                body = r.stdout + r.stderr
+            except subprocess.TimeoutExpired:
+                body = "(timed out)\n"
+            f.write(f"===== kubectl {title}\n{body}\n")
+    sys.stderr.write(out.read_text())
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--rustkube", required=True, help="release rustkube binary")
@@ -220,6 +243,8 @@ def main() -> int:
         return finish(False, str(e))
     finally:
         summary["timings_secs"] = {k: round(v, 2) for k, v in timings.items()}
+        if kubeconfig and "dns_ok" not in timings and srv.poll() is None:
+            dump_cluster(a.kubectl, kubeconfig, pod, work / "cluster-state.txt")
         if srv.poll() is None:
             srv.send_signal(signal.SIGTERM)
             try:

@@ -975,6 +975,73 @@ fn multi_frame_zstd_with_skippable_frame_extracts_all_frames_and_matches_diff_id
     drop(std::fs::remove_dir_all(&work));
 }
 
+/// Encodes `payload` as a multi-segment zstd frame whose header declares a window of
+/// `1 << window_log` bytes (Window_Descriptor exponent = `window_log - 10`, mantissa 0).
+fn encode_zstd_frame_with_window(window_log: u8, payload: &[u8]) -> Vec<u8> {
+    assert!((10..=41).contains(&window_log));
+    let mut out = Vec::with_capacity(payload.len() + 16);
+    out.extend_from_slice(&0xFD2F_B528u32.to_le_bytes());
+    // Frame_Header_Descriptor: FCS_Flag=0, Single_Segment=0, no checksum, no dictionary.
+    out.push(0x00);
+    out.push((window_log - 10) << 3);
+    let hdr = 1u32 | ((payload.len() as u32) << 3); // Last_Block=1, Raw block.
+    out.extend_from_slice(&hdr.to_le_bytes()[..3]);
+    out.extend_from_slice(payload);
+    out
+}
+
+fn unpack_zstd_with_window(label: &str, window_log: u8) -> rustkube_oci::Result<()> {
+    let mut tb = TarBuilder::new();
+    tb.add_file("w.txt", 0o644, b"window");
+    let raw_tar = tb.finish();
+    let work = make_temp_dir(label);
+    let blob = work.join("layer.tar.zst");
+    std::fs::write(&blob, encode_zstd_frame_with_window(window_log, &raw_tar)).unwrap();
+    let out = work.join("unpacked");
+    std::fs::create_dir_all(&out).unwrap();
+    let res = unpack_layer_file(
+        &blob,
+        LayerCompression::Zstd,
+        Some(Digest::sha256(&raw_tar)),
+        &out,
+        &UnpackOptions::default(),
+    )
+    .map(|_| ());
+    drop(std::fs::remove_dir_all(&work));
+    res
+}
+
+/// RUSTSEC-2026-0344 / allocation bound: a 30-byte frame that declares a huge window
+/// must be rejected from its header, before the decoder sizes its buffer for it.
+/// 128 MiB is the case that pins the cap: ruzstd 0.9's own default (128 MiB) would
+/// accept it, so this fails unless `MAX_ZSTD_WINDOW_BYTES` (100 MiB) is applied.
+#[test]
+fn zstd_frame_declaring_huge_window_is_rejected_without_allocating() {
+    assert_eq!(
+        rustkube_oci::unpack::MAX_ZSTD_WINDOW_BYTES,
+        100 * 1024 * 1024
+    );
+    for window_log in [27u8, 32, 41] {
+        let label = format!("zstd-window-{window_log}");
+        let (res, _calls, bytes) = count_allocs(|| unpack_zstd_with_window(&label, window_log));
+        let msg = res
+            .expect_err("a frame declaring a window above 100 MiB must be rejected")
+            .to_string();
+        assert!(
+            msg.contains("window"),
+            "window_log {window_log}: unexpected error {msg}"
+        );
+        // Everything this thread allocated (tar fixture, paths, buffered reader) stays
+        // far below the declared window: nothing was sized from the header.
+        assert!(
+            bytes < 8 * 1024 * 1024,
+            "window_log {window_log}: {bytes} B allocated before rejecting"
+        );
+    }
+    // A 64 MiB window (`zstd --long=26`) stays accepted.
+    unpack_zstd_with_window("zstd-window-26", 26).expect("64 MiB window is within the cap");
+}
+
 #[test]
 fn readonly_file_and_dir_preserve_user_xattr_unprivileged() {
     let mut tb = TarBuilder::new();
