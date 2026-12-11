@@ -1,22 +1,18 @@
-# Branch-only (never lands): F-300 S3c (device manager wired into rk-kubelet admission and container
-# creation + audit2 P2 registered-resource fix) full verify of 81f984b1 (fmt, xtask ci-fast, clippy
-# -D warnings, nextest + doctests, MSRV 1.85.0), and the nextest-only DO-NOT-LAND control 6585ad79 on
-# every devices test (expected red: exactly devices::a_failed_start_recreates_the_container_with_the_checkpointed_devices,
-# devices::devices_need_a_runtime_that_can_create_them, devices::a_pod_whose_devices_cannot_be_allocated_is_rejected,
-# devices::tests::a_registered_resource_without_its_plugin_has_no_devices).
-# Runs on pushes to exactly this branch.
-name: gapE r60 verify
+# Branch-only (never lands): F-300 S3c head 85b2ff61 (r61 clippy fix: build_config under 120 lines) full
+# verify of rk-kubelet (fmt, xtask ci-fast, clippy -D warnings, nextest + doctests, MSRV 1.85.0).
+# The r61 DO-NOT-LAND control 6585ad79 already proved the devices tests. Runs on pushes to this branch.
+name: gapE r61 verify
 
 on:
   push:
     branches:
-      - t3/gapE-gha-verify-r60
+      - t3/gapE-gha-verify-r61
 
 permissions:
   contents: read
 
 concurrency:
-  group: gapE-r60-verify-${{ github.ref }}
+  group: gapE-r61-verify-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -33,8 +29,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f300-s3c", sha: 81f984b118a2229a9aba3f4efb8d3419671ebe10, crates: "rk-kubelet --msrv" }
-          - { id: "f300-s3c-ctl", sha: 6585ad79c875edc789bdff9ce406b14479d95e0f, crates: "rk-kubelet", tests_only: true, filter: "-E 'test(/devices/)'" }
+          - { id: "f300-s3c", sha: 85b2ff6116c39c3369aca318a98d35f0eb08ac50, crates: "rk-kubelet --msrv" }
     steps:
       - name: Free runner disk
         run: |
