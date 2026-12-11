@@ -81,6 +81,8 @@ pub type DeviceCall<'a, T> =
 pub struct PluginResource {
     /// Healthy device ids, in id order.
     pub healthy: Vec<String>,
+    /// Every listed device, healthy or not (node capacity).
+    pub capacity: usize,
     /// The plugin is connected and answers (new allocations allowed).
     pub usable: bool,
     /// `GetPreferredAllocation` is served.
@@ -117,6 +119,18 @@ pub trait DevicePlugins: Send + Sync + 'static {
 /// device nodes ([`PluginSwitch`]).
 #[derive(Clone)]
 pub struct DevicePluginsHandle(pub Arc<dyn DevicePluginHost>);
+
+/// Upstream's device-plugin directory (`--device-plugin-dir` default).
+pub const DEFAULT_PLUGIN_DIR: &str = rk_device_plugin::api::DEFAULT_DEVICE_PLUGIN_DIR;
+
+impl DevicePluginsHandle {
+    /// Serves `kubelet.sock` in `dir` (created 0750) while the runtime can
+    /// create device nodes.
+    #[must_use]
+    pub fn serve_dir(dir: impl Into<std::path::PathBuf>) -> Self {
+        Self(Arc::new(rk_device_plugin::DevicePluginConfig::new(dir)))
+    }
+}
 
 impl core::fmt::Debug for DevicePluginsHandle {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -256,6 +270,27 @@ impl DeviceManager {
         }
     }
 
+    /// With device plugins off: every resource this node served before
+    /// (the checkpointed names), reported `0` / `0` like
+    /// [`Self::node_resources`] does for one no longer served, so a node
+    /// that dropped `--device-plugin-dir` stops advertising devices it
+    /// cannot give. None when the checkpoint is absent or unreadable.
+    #[must_use]
+    pub fn former_node_resources(store: &CheckpointDir) -> Vec<(String, usize, usize)> {
+        let Ok(Some(raw)) = store.load(CHECKPOINT_FILE) else {
+            return Vec::new();
+        };
+        let Ok(saved) = decode(&raw) else {
+            return Vec::new();
+        };
+        saved
+            .registered
+            .into_iter()
+            .filter(|n| is_extended_resource_name(n))
+            .map(|n| (n, 0, 0))
+            .collect()
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -278,10 +313,34 @@ impl DeviceManager {
         self.lock().pods.keys().cloned().collect()
     }
 
-    /// Devices of `resource` held by active pods (S4: node allocatable).
+    /// Devices of `resource` held by active pods.
     #[must_use]
     pub fn in_use(&self, resource: &str) -> usize {
         self.lock().in_use(resource).len()
+    }
+
+    /// `(resource, capacity, allocatable)` of every device resource for
+    /// `Node.status` (upstream `GetCapacity`): a served resource reports
+    /// every listed device, allocatable its healthy ones while the plugin
+    /// is usable (none while it is disconnected or unresponsive); one
+    /// served before but not now (its plugin gone, or the service stopped
+    /// for a runtime that cannot create device nodes) reports `0` / `0`,
+    /// so the scheduler stops placing pods that need it.
+    #[must_use]
+    pub fn node_resources(&self) -> Vec<(String, usize, usize)> {
+        let mut names = self.lock().registered.clone();
+        names.extend(self.plugins.resource_names());
+        names
+            .into_iter()
+            .filter(|n| is_extended_resource_name(n))
+            .map(|n| match self.plugins.resource(&n) {
+                Some(r) => {
+                    let alloc = if r.usable { r.healthy.len() } else { 0 };
+                    (n, r.capacity.max(alloc), alloc)
+                }
+                None => (n, 0, 0),
+            })
+            .collect()
     }
 
     fn is_device_resource(&self, st: &State, name: &str) -> bool {

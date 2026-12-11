@@ -20,7 +20,7 @@ use rk_kubelet::devices::{
 };
 use rk_kubelet::runtime::DeviceMapping;
 
-use crate::harness::{Harness, config, container, pod, wait_until, waiting_reason};
+use crate::harness::{Harness, NODE, config, container, pod, wait_until, waiting_reason};
 
 const GPU: &str = "example.com/gpu";
 
@@ -44,6 +44,7 @@ impl DevicePlugins for Plugin {
     fn resource(&self, name: &str) -> Option<PluginResource> {
         (name == GPU).then(|| PluginResource {
             healthy: self.healthy.lock().expect("healthy").clone(),
+            capacity: 2,
             usable: true,
             preferred_allocation: false,
             pre_start_required: true,
@@ -114,6 +115,18 @@ impl DevicePluginHost for Host {
 
 fn running(plugin: &Arc<Plugin>) -> bool {
     Arc::strong_count(plugin) == 3
+}
+
+/// The Node's `(capacity, allocatable)` of [`GPU`].
+fn node_gpus(h: &Harness) -> Option<(Quantity, Quantity)> {
+    let n = h.api.get::<v1::Node>("", NODE)?;
+    let get = |m: Option<BTreeMap<String, Quantity>>| m?.remove(GPU);
+    Some((get(n.status.capacity)?, get(n.status.allocatable)?))
+}
+
+fn gpus(n: i64) -> Option<(Quantity, Quantity)> {
+    let q = Quantity::new(n, rk_api_meta::wellknown::Format::DecimalSI);
+    Some((q.clone(), q))
 }
 
 fn with_plugin(plugin: &Arc<Plugin>) -> rk_kubelet::KubeletConfig {
@@ -224,6 +237,11 @@ async fn the_plugin_service_follows_the_runtime() {
     })
     .await;
     assert!(h.has_event("DevicePluginService", "service started"));
+    // S4: the Node advertises the served devices.
+    wait_until("node capacity", Duration::from_secs(60), || {
+        node_gpus(&h) == gpus(2)
+    })
+    .await;
     let uid = h.create_pod(&pod("gpu", vec![gpu_app()])).metadata.uid;
     wait_until("running", Duration::from_secs(60), || {
         h.pod("gpu").is_some_and(|p| p.status.phase == "Running")
@@ -237,6 +255,11 @@ async fn the_plugin_service_follows_the_runtime() {
     })
     .await;
     assert!(h.has_event("DevicePluginService", "service stopped"));
+    // ... and none once they cannot be used.
+    wait_until("node capacity 0", Duration::from_secs(60), || {
+        node_gpus(&h) == gpus(0)
+    })
+    .await;
     h.create_pod(&pod("gpu2", vec![gpu_app()]));
     wait_until("gpu2 rejected", Duration::from_secs(30), || {
         h.pod("gpu2").is_some_and(|p| {
@@ -250,4 +273,22 @@ async fn the_plugin_service_follows_the_runtime() {
         Some("Running")
     );
     assert_eq!(h.containers_named(&uid, "app").len(), 1);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_node_that_turned_device_plugins_off_stops_advertising_them() {
+    let plugin = Plugin::new(&["g0", "g1"]);
+    let mut h = Harness::start_with(with_plugin(&plugin)).await;
+    wait_until("node capacity", Duration::from_secs(60), || {
+        node_gpus(&h) == gpus(2)
+    })
+    .await;
+    // Restarted without --device-plugin-dir: the checkpointed names are
+    // still reported, as zero.
+    h.config.device_plugins = None;
+    h.restart_kubelet().await;
+    wait_until("node capacity 0", Duration::from_secs(60), || {
+        node_gpus(&h) == gpus(0)
+    })
+    .await;
 }
