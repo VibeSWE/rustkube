@@ -142,6 +142,19 @@ Options:
                                + Service kube-dns at --cluster-dns), e.g. to deploy your own DNS
   --network-policy <MODE>      NetworkPolicy enforcement: native (default; built-in
                                nftables) or off (the CNI enforces, e.g. Cilium/Calico)
+  --lb-mode <MODE>             LoadBalancer Services: off (default; they stay <pending>),
+                               l2 (addresses from --lb-pool, answered on the LAN by one
+                               node each, moved when it fails) or node-ip (the nodes' own
+                               addresses; one Service per port)
+  --lb-pool <[NAME=]RANGE[,RANGE]>
+                               l2 address pool (repeatable): CIDR, A-B or one IP, unused on
+                               the nodes' LAN; pick one with the lb.rustkube.io/address-pool
+                               (or metallb.io/address-pool) annotation (unnamed: default)
+  --lb-interface <IFACE>       l2: interface answering ARP/NDP (default: the one routing to
+                               the first pool)
+  --lb-failover-timeout <DUR>  l2: how long a node may go silent before its addresses move
+                               (default: 10s; 4s-40s; node leases renew every quarter)
+  --lb-avoid-buggy-ips         l2: never hand out IPv4 .0 / .255 addresses
   --proxy-mode <MODE>          rk-proxy dataplane: nftables (default) or hybrid (cgroup
                                socket-LB fast path over nftables; falls back to nftables
                                when BPF is unavailable)
@@ -832,6 +845,7 @@ fn apply_extra_flag(
         "--event-ttl" => Some(parse_duration(flag, value).map(|d| {
             cfg.event_ttl = d;
         })),
+        flag if flag.starts_with("--lb-") => crate::lb::apply_flag(&mut cfg.lb, flag, value),
         "--network-policy" => Some(
             rk_proxy::NetworkPolicyMode::parse(value)
                 .map(|m| cfg.network_policy = m)
@@ -1027,6 +1041,7 @@ fn cfg_switch(flag: &str) -> Option<fn(&mut ServerConfig, bool)> {
         "--allow-insecure-apiservice-tls" => |c, on| c.allow_insecure_apiservice_tls = on,
         "--no-local-csi" => |c, on| c.local_csi = !on,
         "--adopt-k3s-local-path" => |c, on| c.adopt_k3s_local_path = on,
+        "--lb-avoid-buggy-ips" => |c, on| c.lb.avoid_buggy_ips = on,
         _ => return None,
     };
     Some(set)
@@ -1181,7 +1196,7 @@ fn apply_ux_flag(state: &mut ParseState, flag: &str, value: &str) -> Result<bool
 /// Parses a non-negative duration: `0`, bare seconds (`300`), or one or more
 /// `<digits><unit>` segments with units `ms`, `s`, `m`, `h` (e.g. `5m`, `300s`,
 /// `1m30s`, `1h`, `500ms`).
-fn parse_duration(flag: &str, raw: &str) -> Result<Duration, ServerError> {
+pub(crate) fn parse_duration(flag: &str, raw: &str) -> Result<Duration, ServerError> {
     let bad = || {
         err_config(format!(
             "invalid {flag} {raw:?} (expected e.g. `5m`, `300s`, `300`, `1h`, `500ms`, or `0`)"

@@ -2824,6 +2824,7 @@ dependencies = [
  "rk-informer",
  "rk-kubelet",
  "rk-kubelet-streaming",
+ "rk-lb",
  "rk-metrics",
  "rk-metrics-api",
  "rk-mvcc-cacher",

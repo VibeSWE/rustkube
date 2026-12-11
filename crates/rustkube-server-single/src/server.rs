@@ -4609,6 +4609,12 @@ where
                 RequestContext::new(crate::authz::clusterrole_aggregation_controller_identity())
                     .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER),
             ),
+            // `service-lb-controller` (V18 grant).
+            (
+                ControllerName::ServiceLb,
+                RequestContext::new(crate::authz::service_lb_controller_identity())
+                    .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER),
+            ),
         ],
         registry,
         // Match upstream `kube-controller-manager` default `GCIgnoredResources`
@@ -4620,6 +4626,7 @@ where
         node_lifecycle: node_lifecycle_config(config),
         hpa_metrics,
         sa_token_issuer,
+        service_lb: crate::lb::controller_config(config)?,
         ..ControllerManagerConfig::default()
     };
     ControllerManager::new(loopback.clone(), cfg)
@@ -4662,6 +4669,11 @@ fn build_kubelet_config(config: &ServerConfig, kubelet_port: Option<u16>) -> Kub
     }
     kcfg.root_dir = config.data_dir.join("kubelet");
     kcfg.log_root = config.data_dir.join("logs");
+    // `--lb-mode=l2`: the lease is the liveness signal layer-2 failover
+    // waits on, so it renews faster than the 10 s default.
+    if let Some(every) = config.lb.lease_renew_interval() {
+        kcfg.lease_renew_interval = kcfg.lease_renew_interval.min(every);
+    }
     let mut resources = rk_kubelet::allocation::detect_host_resources(
         &config.data_dir,
         config.rt_pod_cgroup_parent.as_deref(),

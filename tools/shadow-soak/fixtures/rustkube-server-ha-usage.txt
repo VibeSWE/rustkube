@@ -56,6 +56,19 @@ Options:
                                + Service kube-dns at --cluster-dns), e.g. to deploy your own DNS
   --network-policy <MODE>      NetworkPolicy enforcement: native (default; built-in
                                nftables) or off (the CNI enforces, e.g. Cilium/Calico)
+  --lb-mode <MODE>             LoadBalancer Services: off (default; they stay <pending>),
+                               l2 (addresses from --lb-pool, answered on the LAN by one
+                               node each, moved when it fails) or node-ip (the nodes' own
+                               addresses; one Service per port)
+  --lb-pool <[NAME=]RANGE[,RANGE]>
+                               l2 address pool (repeatable): CIDR, A-B or one IP, unused on
+                               the nodes' LAN; pick one with the lb.rustkube.io/address-pool
+                               (or metallb.io/address-pool) annotation (unnamed: default)
+  --lb-interface <IFACE>       l2: interface answering ARP/NDP (default: the one routing to
+                               the first pool)
+  --lb-failover-timeout <DUR>  l2: how long a node may go silent before its addresses move
+                               (default: 10s; 4s-40s; node leases renew every quarter)
+  --lb-avoid-buggy-ips         l2: never hand out IPv4 .0 / .255 addresses
   --proxy-mode <MODE>          rk-proxy dataplane: nftables (default) or hybrid (cgroup
                                socket-LB fast path over nftables; falls back to nftables
                                when BPF is unavailable)
