@@ -1,0 +1,9 @@
+[
+  {
+    "id": "rc13",
+    "sha": "a19fd62383eb184c15cdb36e6fe4724ffd6399d1",
+    "sha256": "b09bf8022534b026cf5f5ca9f13a87695db37390fcc1c5010e085db17f26f1fb",
+    "expect_fail": "",
+    "backends": "nft,legacy"
+  }
+]
