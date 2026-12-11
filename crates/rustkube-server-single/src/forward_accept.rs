@@ -788,6 +788,62 @@ mod tests {
         assert!(!drifted(&covered, &ranges));
     }
 
+    /// F-275: a catch-all DROP/REJECT that only carries a comment
+    /// (`iptables -A FORWARD -m comment --comment "..." -j DROP`, as
+    /// `iptables -S` prints it, quotes included) is still unconditional: on
+    /// a FORWARD-ACCEPT host it drops pod traffic, so the jump must go right
+    /// before it. A drop with a packet match stays conditional, and a
+    /// comment never hides or fakes a target.
+    #[test]
+    fn f275_commented_catch_all_drop_is_unconditional() {
+        let ranges = [cidr("10.244.0.0/16")];
+        for catch_all in [
+            "-A FORWARD -m comment --comment \"default deny\" -j DROP",
+            "-A FORWARD -m comment --comment deny -j DROP",
+            "-A FORWARD -m comment --comment \"say \\\"no\\\" -j ACCEPT\" -j REJECT \
+             --reject-with icmp-host-prohibited",
+        ] {
+            let text = format!("-P FORWARD ACCEPT\n-A FORWARD -j DOCKER-USER\n{catch_all}\n");
+            let fwd = parse_forward(&text);
+            assert_eq!(fwd.first_drop_at, Some(2), "{catch_all}");
+            assert!(fwd.unconditional_drop, "{catch_all}");
+            assert_eq!(fwd.last_guard_at, Some(1), "{catch_all}");
+            assert!(fwd.blocking_reason().is_some(), "{catch_all}");
+            let Plan::Apply { cmds, .. } = plan(&fwd, None, &ranges) else {
+                panic!("{catch_all}: {:?}", plan(&fwd, None, &ranges));
+            };
+            assert_eq!(
+                cmds.last().map(|c| c.join(" ")).as_deref(),
+                Some("-I FORWARD 2 -j RUSTKUBE-FORWARD"),
+                "{catch_all}"
+            );
+            // Placed there, the next pass leaves it alone.
+            let placed = parse_forward(&format!(
+                "-P FORWARD ACCEPT\n-A FORWARD -j DOCKER-USER\n-A FORWARD -j {CHILD_CHAIN}\n\
+                 {catch_all}\n"
+            ));
+            assert!(placed.jump_well_placed(), "{catch_all}");
+            assert!(!drifted(&placed, &ranges), "{catch_all}");
+        }
+        // A packet match keeps a commented drop conditional: it is a filter
+        // the jump must stay behind, not a catch-all.
+        let conditional = parse_forward(
+            "-P FORWARD ACCEPT\n-A FORWARD -s 10.244.0.0/16 -m comment --comment x -j DROP\n\
+             -A FORWARD -m comment --comment \"no -j DROP here\" -i eth9 -j REJECT\n",
+        );
+        assert_eq!(conditional.first_drop_at, None);
+        assert!(!conditional.unconditional_drop);
+        assert_eq!(conditional.last_guard_at, Some(2));
+        assert_eq!(conditional.blocking_reason(), None);
+        // A commented accept still covers its range.
+        let covered = parse_forward(
+            "-P FORWARD DROP\n\
+             -A FORWARD -s 10.244.0.0/16 -m comment --comment \"pods out\" -j ACCEPT\n\
+             -A FORWARD -d 10.244.0.0/16 -m comment --comment \"pods in\" -j ACCEPT\n",
+        );
+        assert!(covered.covers(&ranges));
+    }
+
     #[test]
     fn removal_deletes_every_jump_then_the_chain() {
         let fwd = parse_forward(&format!(
