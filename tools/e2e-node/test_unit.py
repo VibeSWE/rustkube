@@ -93,7 +93,7 @@ var _ = SIGDescribe("Outer", func() {
 class ListTest(unittest.TestCase):
     def test_checked_in_list(self):
         rows = plan.read_list(LIST)
-        self.assertEqual(len(rows), 617)
+        self.assertEqual(len(rows), 623)  # 617 + 6 "with AppArmor" (host variants)
         self.assertTrue(all("[NodeConformance]" in n for n, _ in rows))
         # Every spec that restarts or reconfigures the kubelet, or dials CRI / podresources, is out of
         # phase 1, whatever its tags.
@@ -106,10 +106,24 @@ class ListTest(unittest.TestCase):
         d = plan.build_plan(rows, "default", 3)
         s = plan.build_plan(rows, "slow", 3)
         a = plan.build_plan(rows, "all", 3)
-        self.assertEqual(d["selected"], 432)
+        self.assertEqual(d["selected"], 438)
         self.assertEqual(d["selected"] + s["selected"], a["selected"])
         names = {x for sh in d["shards"] for x in sh["names"]}
         self.assertFalse(any("[Slow]" in x or "[Serial]" in x for x in names))
+
+    def test_host_variants(self):
+        # An AppArmor host registers the "with AppArmor" specs, not the "without" ones: the host's
+        # dry-run (host_registered) decides, and the other variant is recorded as excluded.
+        rows = plan.read_list(LIST)
+        registered = {plan.norm(n) for n, _ in rows if "without AppArmor" not in n}
+        d = plan.build_plan(rows, "default", 3, registered=registered)
+        self.assertEqual(d["selected"], 436)
+        names = {x for sh in d["shards"] for x in sh["names"]}
+        self.assertFalse(any("without AppArmor" in x for x in names))
+        self.assertEqual(plan.excluded_summary(rows, registered)[plan.NOT_REGISTERED], 2)
+        # Empty-container double spaces in the list still match the host's names.
+        sigkill = next(n for n, _ in rows if "  " in n)
+        self.assertIsNone(plan.exclusion_reason(sigkill, (), {plan.norm(sigkill)}))
 
 
 class PlanTest(unittest.TestCase):
@@ -148,7 +162,7 @@ class PlanTest(unittest.TestCase):
                 self.assertEqual(json.load(f), ["s00", "s01"])
             with open(os.path.join(d, "plan.json")) as f:
                 j = json.load(f)
-            self.assertEqual(j["selected"], 432)
+            self.assertEqual(j["selected"], 438)
             self.assertNotIn("focus", j["shards"][0])
             with open(os.path.join(d, "s00.focus")) as f:
                 self.assertTrue(f.read().startswith("(?:^|\\s)(?:"))
