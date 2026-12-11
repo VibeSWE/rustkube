@@ -32,8 +32,8 @@ concurrency:
 
 env:
   RUNS: >-
-    [{"id":"rc11","sha":"df0d8190256496f118d1f74a16c243f8c81e7b68","sha256":"e92364c1691ce15cf3282a5b785cdea341e8672f18a1819abd427beb3115a55e","expect_fail":"c,d_below","from_run":""},
-     {"id":"rc10","sha":"857b7849cf7ac8ac0361283346ea2341fcf7fda3","sha256":"a50160a94f5b1d864120f3345d5ac924185f1849536a68e0d82e7cc967df9a55","expect_fail":"report","from_run":""}]
+    [{"id":"rc11","sha":"df0d8190256496f118d1f74a16c243f8c81e7b68","sha256":"e92364c1691ce15cf3282a5b785cdea341e8672f18a1819abd427beb3115a55e","expect_fail":"c,d_below","from_run":"48732208873"},
+     {"id":"rc10","sha":"857b7849cf7ac8ac0361283346ea2341fcf7fda3","sha256":"a50160a94f5b1d864120f3345d5ac924185f1849536a68e0d82e7cc967df9a55","expect_fail":"report","from_run":"48732208873"}]
 
 jobs:
   plan:
@@ -129,7 +129,10 @@ jobs:
           sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
           sudo apt-get update -qq
           sudo apt-get install -y -qq containernetworking-plugins iptables >/dev/null
-          ls /usr/lib/cni | tr '\n' ' '; echo; iptables --version; uname -r
+          # Ubuntu 24.04 does not ship the plugins in a dir the server searches: link them into /opt/cni/bin.
+          ptp=$(dpkg -L containernetworking-plugins | grep -E '/ptp$' | head -1); [ -n "$ptp" ]
+          sudo mkdir -p /opt/cni/bin && sudo ln -sf "$(dirname "$ptp")"/* /opt/cni/bin/
+          ls /opt/cni/bin | tr '\n' ' '; echo; iptables --version; uname -r
       - name: Run the fixture
         run: |
           sudo python3 tools/f285-forward-fixture/fixture.py run --bin "$PWD/kit/rustkube" \
