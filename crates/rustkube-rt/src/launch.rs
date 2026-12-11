@@ -4054,6 +4054,11 @@ fn apply_bind_mounts(
     // each read-only volume's own mounts (`tree_ids`: its root and the
     // submounts its recursive clone carried, never a later bind attached
     // beneath it) are remounted `ro` and verified through the pinned fd.
+    // Plain and idmapped (`hostUsers: false`) trees alike: neither is cloned
+    // read-only any more (F-267 covers the idmapped path). runc parity: a
+    // `readOnly` hostPath parent therefore gets the mount points of volumes
+    // nested inside it created **on the host**, in its source directory,
+    // while it is still writable (before anything in the container runs).
     for a in applied.iter().filter(|a| a.read_only) {
         let mode = VolumeMode {
             read_only: true,
@@ -8761,6 +8766,166 @@ mod tests {
             Some(30),
             "mkdir in the read-only parent: {e}"
         );
+        assert_eq!(std::fs::read(scratch_dir.join("probe")).unwrap(), b"x");
+    }
+
+    /// F-267 (audit2 on F-265): the read-only-last pass also covers
+    /// **idmapped** volume binds (`hostUsers: false`), which are no longer
+    /// cloned read-only: a read-only ConfigMap with a nested read-only
+    /// ConfigMap and a nested writable emptyDir, all idmapped `0 -> 100000`
+    /// through a real user namespace, attach; the parent and the read-only
+    /// child end up `ro` to the container, the emptyDir stays writable.
+    ///
+    /// Privileged (real mounts and a user namespace); runs as root (skipped
+    /// otherwise unless `RK_REQUIRE_PRIVILEGED=1`), beneath a private
+    /// self-bind of the scratch directory, lazily detached at the end.
+    #[test]
+    fn idmapped_volumes_nested_in_a_read_only_volume_end_up_read_only() {
+        use rustix::fs::StatVfsMountFlags as F;
+        use std::os::unix::fs::MetadataExt;
+        struct Detach(PathBuf, bool);
+        impl Drop for Detach {
+            fn drop(&mut self) {
+                if self.1 && rustix::mount::unmount(&self.0, UnmountFlags::DETACH).is_err() {
+                    return; // never recurse into a still-mounted tree
+                }
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        struct Reap(std::process::Child);
+        impl Drop for Reap {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+        if !rustix::process::geteuid().is_root() {
+            assert_ne!(
+                std::env::var("RK_REQUIRE_PRIVILEGED").as_deref(),
+                Ok("1"),
+                "requires root (mounts)"
+            );
+            println!("skipped: requires root (real mounts)");
+            return;
+        }
+        const HOST_START: u32 = 100_000;
+        let mapping = crate::api::UserNsMapping {
+            host_start: HOST_START,
+            length: 65_536,
+        };
+        // A real target user namespace: `unshare -U` (no maps of its own),
+        // mapped `0 -> HOST_START` by us (root) once it has unshared.
+        let holder = Reap(
+            std::process::Command::new("unshare")
+                .args(["-U", "--", "sleep", "120"])
+                .stdin(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn unshare -U"),
+        );
+        let ns_ident = |p: &str| {
+            let m = std::fs::metadata(p).unwrap();
+            (m.dev(), m.ino())
+        };
+        let ours = ns_ident("/proc/self/ns/user");
+        let proc_dir = PathBuf::from(format!("/proc/{}", holder.0.id()));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while ns_ident(proc_dir.join("ns/user").to_str().unwrap()) == ours {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "unshare -U never left our user namespace"
+            );
+            std::thread::yield_now();
+        }
+        let map = format!("0 {HOST_START} 65536\n");
+        std::fs::write(proc_dir.join("uid_map"), &map).unwrap();
+        std::fs::write(proc_dir.join("gid_map"), &map).unwrap();
+        let userns = std::fs::File::open(proc_dir.join("ns/user")).unwrap();
+
+        let mut base = Detach(scratch("idmap-ro-last"), false);
+        rustix::mount::mount_bind(&base.0, &base.0).unwrap();
+        base.1 = true;
+        rustix::mount::mount_change(
+            &base.0,
+            MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
+        )
+        .unwrap();
+        let vroot = base.0.join("pods");
+        let vol = |name: &str, file: &str| {
+            let d = vroot.join("u1/volumes").join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            if !file.is_empty() {
+                std::fs::write(d.join(file), name.as_bytes()).unwrap();
+            }
+            d
+        };
+        let coredns = vol("coredns", "Corefile");
+        let custom = vol("coredns-custom", "a.server");
+        let scratch_dir = vol("scratch", "");
+        let rootfs = base.0.join("rootfs");
+        std::fs::create_dir_all(rootfs.join("etc")).unwrap();
+
+        let pin = PinnedVolumeRoot::pin(&vroot).unwrap();
+        let mount = |src: &Path, dst: &str, ro: bool| LaunchMount {
+            container_path: PathBuf::from(dst),
+            read_only: ro,
+            ..lm(src, "")
+        };
+        let mounts = [
+            mount(&custom, "/etc/coredns/custom", true),
+            mount(&scratch_dir, "/etc/coredns/scratch", false),
+            mount(&coredns, "/etc/coredns", true),
+        ];
+        let mi = open_trusted_mountinfo().unwrap();
+        let mut staged =
+            prepare_bind_mounts(Some(&pin), &mounts, &mut [], Some(userns.as_fd())).unwrap();
+        assert!(
+            staged
+                .iter()
+                .all(|s| matches!(s.as_ref().map(|s| &s.tree), Some(StagedTree::Idmapped(_))))
+        );
+        let rootfd = rustix::fs::open(&rootfs, PIN_DIR, rustix::fs::Mode::empty()).unwrap();
+        let applied = apply_bind_mounts(
+            rootfd.as_fd(),
+            &mounts,
+            &mut staged,
+            Some(mapping),
+            &mi,
+            true,
+        )
+        .expect("idmapped volumes nested inside a read-only volume must attach");
+        assert_eq!(applied.len(), mounts.len());
+
+        let etc = rootfs.join("etc/coredns");
+        // Idmapped: on-disk root shows as HOST_START through the binds.
+        let corefile = std::fs::metadata(etc.join("Corefile")).unwrap();
+        assert_eq!(corefile.uid(), HOST_START, "Corefile is not idmapped");
+        assert_eq!(
+            std::fs::read(etc.join("custom/a.server")).unwrap(),
+            b"coredns-custom"
+        );
+        // Writes go through the mapped fsuid, as the container's root would.
+        let ids = MappedFsIdGuard::enter(Some(mapping));
+        for (rel, ro) in [("", true), ("custom", true), ("scratch", false)] {
+            let p = etc.join(rel);
+            let f = rustix::fs::statvfs(&p).unwrap().f_flag;
+            assert!(
+                f.contains(F::NODEV | F::NOSUID),
+                "/etc/coredns/{rel}: {f:?}"
+            );
+            assert_eq!(
+                f.contains(F::RDONLY),
+                ro,
+                "F-267: idmapped /etc/coredns/{rel} read-only must be {ro}: {f:?}"
+            );
+            let w = std::fs::write(p.join("probe"), b"x");
+            if ro {
+                let e = w.expect_err(&format!("idmapped /etc/coredns/{rel} must be read-only"));
+                assert_eq!(e.raw_os_error(), Some(30), "/etc/coredns/{rel}: {e}");
+            } else {
+                w.unwrap();
+            }
+        }
+        drop(ids);
         assert_eq!(std::fs::read(scratch_dir.join("probe")).unwrap(), b"x");
     }
 
