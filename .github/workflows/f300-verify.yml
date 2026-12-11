@@ -1,0 +1,63 @@
+# Branch-only verify runner for F-300 (device plugins) slices. Non-landing: lives only on its own t3/*
+# branch and runs on pushes to exactly that branch.
+name: F-300 verify
+
+on:
+  push:
+    branches:
+      - t3/f300-gha-verify
+
+permissions:
+  contents: read
+
+concurrency:
+  group: f300-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NEXTEST_NO_TESTS: pass
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  s1:
+    name: S1 grpc streaming @ 8a3aa6bc
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
+      - uses: actions/checkout@v4
+        with:
+          ref: 8a3aa6bcd96bb9dffa23d927101a4e19948c8911
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: verify-crate.sh rk-csi-node
+        env:
+          CARGO_BUILD_JOBS: "4"
+        run: |
+          test "$(git rev-parse HEAD)" = 8a3aa6bcd96bb9dffa23d927101a4e19948c8911
+          ./scripts/verify-crate.sh rk-csi-node
+      - name: Dependents still build (clippy, all targets)
+        env:
+          CARGO_BUILD_JOBS: "4"
+        run: cargo clippy --locked -p rk-csi-local -p rk-volume-manager --all-targets --no-deps -- -D warnings
+      - name: New streaming tests ran, 20x
+        env:
+          CARGO_BUILD_JOBS: "4"
+        run: |
+          for i in $(seq 1 20); do
+            cargo nextest run --locked -p rk-csi-node --lib --no-fail-fast \
+              -E 'test(server_streaming) | test(dropping_the_stream) | test(a_dead_server) | test(frame_decoder) | test(frame_roundtrip)' > s.log 2>&1 \
+              || { cat s.log; exit 1; }
+            n=$(grep -cE '^\s+PASS \[' s.log); echo "iteration $i: $n passed"; test "$n" = 6
+          done
+          grep -E '^\s+PASS \[' s.log
