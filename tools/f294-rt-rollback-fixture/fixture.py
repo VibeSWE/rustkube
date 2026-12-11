@@ -475,6 +475,8 @@ def exec_probe(v, case):
                                    f"exec ran with the field in force (pid={pids[0]})")
             if p.poll() is not None:
                 err = (p.stderr.read() or "").strip().replace("\n", " ")[-300:]
+                if re.search(r"(?i)connection to the server .* was refused|unable to connect", err):
+                    return False, f"exec not answered (the API server is down): {err}"
                 if p.returncode != 0:
                     return True, f"exec refused rc={p.returncode}: {err}"
                 return False, f"exec exited 0 without its process being seen: {err}"
@@ -642,7 +644,7 @@ def detach_and_adopt(v, results):
         reasons.append(f"rt changed {rp['rt']} -> {now['rt']} (not adopted)")
     results["adopt"] = (not reasons, reasons or [
         f"anchor pid {rp['anchor'][0]} (and rt {rp['rt'][0]}) adopted by server N; "
-        + "; ".join(v.tail(v.server_log, 1, r"(?i)adopt"))])
+        + "; ".join(v.tail(v.server_log, 1, r"adopted the running runtime"))])
     return rp, server_err
 
 
