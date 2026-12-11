@@ -80,10 +80,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use rk_kubelet::runtime::{
-    AppArmorConfinement, ContainerConfig, ContainerExit, ContainerInfo, ContainerRunState,
-    DEFAULT_RUN_DIR, ExecResult, LeakedRootfsInventory, LocalhostAppArmorSupport, Mount,
-    PodRuntime, PrivateDir, ResourceLimits, RuntimeEvent, RuntimeEventKind, SandboxConfig,
-    SandboxInfo, SandboxNetworkMode, TeardownHold, parse_attempt,
+    APPARMOR_RESTART_HINT, AppArmorConfinement, ContainerConfig, ContainerExit, ContainerInfo,
+    ContainerRunState, DEFAULT_RUN_DIR, ExecResult, LeakedRootfsInventory,
+    LocalhostAppArmorSupport, Mount, PodRuntime, PrivateDir, ResourceLimits, RuntimeEvent,
+    RuntimeEventKind, SandboxConfig, SandboxInfo, SandboxNetworkMode, TeardownHold, parse_attempt,
 };
 use rk_kubelet::{Error, ErrorKind, Result};
 use rustkube_rt::api::{
@@ -1719,6 +1719,52 @@ pub fn rt_apparmor_profile(
             Err("failed to generate apparmor spec opts: apparmor is not supported".to_owned())
         }
         P::Unset | P::Unconfined => Ok(None),
+    }
+}
+
+/// [`rt_apparmor_profile`] gated on the connected runtime's `AppArmor`
+/// support (F-289 over an adopted older rt; F-303's probe, `probe`). The
+/// probe runs only when the runtime default profile would be sent: an
+/// `AppArmor` host (`supported`), a non-privileged container, unset or
+/// `RuntimeDefault`. Otherwise nothing is probed or blocked: `Localhost` is
+/// gated by the kubelet before the create (F-303).
+///
+/// * `Applies`: the default profile, as [`rt_apparmor_profile`];
+/// * `Missing` (an adopted rt that predates `AppArmor`, e.g. rc11, would drop
+///   the create): unset runs unconfined as it did there (`None`); an explicit
+///   `RuntimeDefault` is refused with [`APPARMOR_RESTART_HINT`], like
+///   `Localhost`;
+/// * `Unknown` (the probe failed, e.g. the rt is restarting): a retryable
+///   error, so no container starts unconfined by mistake.
+///
+/// # Errors
+/// The error kind and message of the create error.
+pub fn rt_apparmor_profile_gated(
+    p: &rk_kubelet::runtime::AppArmorProfile,
+    privileged: bool,
+    supported: bool,
+    probe: impl FnOnce() -> LocalhostAppArmorSupport,
+) -> std::result::Result<Option<String>, (ErrorKind, String)> {
+    use rk_kubelet::runtime::AppArmorProfile as P;
+    let mapped =
+        rt_apparmor_profile(p, privileged, supported).map_err(|m| (ErrorKind::Unsupported, m))?;
+    if mapped.is_none() || matches!(p, P::Localhost(_)) {
+        return Ok(mapped);
+    }
+    match probe() {
+        LocalhostAppArmorSupport::Applies => Ok(mapped),
+        LocalhostAppArmorSupport::Missing if *p == P::Unset => Ok(None),
+        LocalhostAppArmorSupport::Missing => Err((
+            ErrorKind::Unsupported,
+            format!("AppArmor profile RuntimeDefault cannot be applied: {APPARMOR_RESTART_HINT}"),
+        )),
+        LocalhostAppArmorSupport::Unknown(why) => Err((
+            ErrorKind::Runtime,
+            format!(
+                "whether the runtime applies AppArmor profiles is not known yet ({why}); \
+                 the create is retried"
+            ),
+        )),
     }
 }
 
@@ -3671,15 +3717,34 @@ impl PodRuntime for RtPodRuntime {
     }
 
     async fn create_container(&self, cfg: &ContainerConfig) -> Result<()> {
-        let spec = container_spec(cfg)?;
+        let mut spec = container_spec(cfg)?;
         require_layers(&cfg.image.layers)?;
         let layers = cfg.image.layers.clone();
         let mounts = cfg.mounts.clone();
+        let profile = cfg.security.apparmor_profile.clone();
+        let privileged = cfg.security.privileged;
+        let cname = cfg.name.clone();
         self.blocking(move |i| {
+            // F-289: the default profile only for an rt that applies it
+            // (an adopted rc11 rt drops the create): [`rt_apparmor_profile_gated`].
+            spec.apparmor_profile = rt_apparmor_profile_gated(
+                &profile,
+                privileged,
+                rustkube_rt::apparmor::host_supports(),
+                || i.localhost_apparmor_support(),
+            )
+            .map_err(|(kind, m)| {
+                err(
+                    kind,
+                    "appArmorProfile",
+                    &format!("container {cname:?}: {m}"),
+                )
+            })?;
             // F-289: the default profile is loaded before its name is sent:
             // an adopted older rt (a server upgrade never restarts it) only
             // applies an already loaded profile (F-286) and would refuse
-            // every container otherwise. A no-op for any other profile.
+            // every container otherwise. A no-op for any other profile, and
+            // skipped when no profile is sent.
             if let Some(name) = spec.apparmor_profile.as_deref() {
                 rustkube_rt::apparmor::ensure_default_loaded(name)
                     .map_err(|m| err(ErrorKind::Unsupported, "appArmorProfile", &m))?;
@@ -4202,6 +4267,67 @@ mod tests {
                 got, want,
                 "{p:?} privileged={privileged} supported={supported}"
             );
+        }
+    }
+
+    /// F-289 r7 (failing before: an adopted rc11 rt, `Missing`, got the
+    /// default profile for every unset container and dropped the create):
+    /// every (probe state x profile) cell, and no probe outside the scope.
+    #[test]
+    fn apparmor_default_profile_follows_rt_support() {
+        use LocalhostAppArmorSupport as S;
+        use rk_kubelet::runtime::AppArmorProfile as P;
+        const D: Option<&str> = Some(rustkube_rt::apparmor::DEFAULT_PROFILE);
+        let lh = || P::Localhost("deny-write".into());
+        let unknown = || S::Unknown("connect: refused".into());
+        for state in [S::Applies, S::Missing, unknown()] {
+            for (p, privileged) in [
+                (P::Unset, false),
+                (P::RuntimeDefault, false),
+                (lh(), false),
+                (P::Unconfined, false),
+                (P::Unset, true),
+                (P::RuntimeDefault, true),
+                (lh(), true),
+            ] {
+                for supported in [true, false] {
+                    let probed = std::cell::Cell::new(false);
+                    let got = rt_apparmor_profile_gated(&p, privileged, supported, || {
+                        probed.set(true);
+                        state.clone()
+                    });
+                    let in_scope =
+                        supported && !privileged && matches!(p, P::Unset | P::RuntimeDefault);
+                    let ctx =
+                        format!("{state:?} {p:?} privileged={privileged} supported={supported}");
+                    assert_eq!(probed.get(), in_scope, "probe only in scope: {ctx}");
+                    let got = got.as_ref().map(Option::as_deref);
+                    if !in_scope {
+                        let plain = rt_apparmor_profile(&p, privileged, supported);
+                        let plain = plain.as_ref().map(Option::as_deref);
+                        assert_eq!(
+                            got.map_err(|e| e.1.as_str()),
+                            plain.map_err(String::as_str),
+                            "{ctx}"
+                        );
+                        continue;
+                    }
+                    match (&state, &p) {
+                        (S::Applies, _) => assert_eq!(got, Ok(D), "{ctx}"),
+                        (S::Missing, P::Unset) => assert_eq!(got, Ok(None), "{ctx}"),
+                        (S::Missing, _) => {
+                            let e = got.expect_err(&ctx);
+                            assert_eq!(e.0, ErrorKind::Unsupported, "{ctx}");
+                            assert!(e.1.contains(APPARMOR_RESTART_HINT), "{ctx}: {}", e.1);
+                        }
+                        (S::Unknown(_), _) => {
+                            let e = got.expect_err(&ctx);
+                            assert_eq!(e.0, ErrorKind::Runtime, "{ctx}");
+                            assert!(e.1.contains("not known yet"), "{ctx}: {}", e.1);
+                        }
+                    }
+                }
+            }
         }
     }
 
