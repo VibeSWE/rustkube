@@ -90,7 +90,7 @@ jobs:
         id: ref
         env:
           IN_REF: ${{ inputs.ref }}
-          NODES: ${{ inputs.nodes || '50' }}
+          NODES: ${{ inputs.nodes || (contains(github.ref_name, 'n100') && '100') || '50' }}
           CONFIGS: ${{ inputs.configs || 'both' }}
         run: |
           set -euo pipefail
@@ -170,7 +170,7 @@ jobs:
     timeout-minutes: 120
     env:
       PROFILE: ${{ inputs.profile || 'gate' }}
-      STRIP: ${{ inputs.perf && 'none' || 'symbols' }}
+      STRIP: ${{ (inputs.perf || contains(github.ref_name, 'perf')) && 'none' || 'symbols' }}
     steps:
       - name: Free runner disk
         run: |
@@ -250,7 +250,7 @@ jobs:
           (cd "$RUNNER_TEMP/rk/bin" && sha256sum -c --quiet SHA256SUMS)
 
       - name: Install perf
-        if: inputs.perf
+        if: (inputs.perf || contains(github.ref_name, 'perf'))
         run: sudo apt-get install -y -qq "linux-tools-$(uname -r)" linux-tools-common >/dev/null || echo "::warning::no perf"
 
       - name: Bring up RustKube (1 voter + ${{ env.NODES }} fake-runtime agents)
@@ -260,7 +260,7 @@ jobs:
 
       - name: clusterloader2 ${{ matrix.config }}
         env:
-          PERF: ${{ inputs.perf }}
+          PERF: ${{ (inputs.perf || contains(github.ref_name, 'perf')) }}
         run: |
           set -uo pipefail
           perf=()
@@ -294,7 +294,7 @@ jobs:
   upstream:
     name: Upstream ${{ matrix.config }}
     needs: [resolve, tools]
-    if: needs.resolve.outputs.ok == 'true' && (github.event_name != 'workflow_dispatch' || inputs.upstream)
+    if: needs.resolve.outputs.ok == 'true' && ((github.event_name != 'workflow_dispatch' && !contains(github.ref_name, '-ab-')) || inputs.upstream)
     runs-on: ubuntu-24.04
     timeout-minutes: 200
     strategy:
@@ -361,7 +361,7 @@ jobs:
   ceiling:
     name: RustKube node ceiling
     needs: [resolve, tools, build]
-    if: needs.resolve.outputs.ok == 'true' && (github.event_name != 'workflow_dispatch' || inputs.ceiling)
+    if: needs.resolve.outputs.ok == 'true' && ((github.event_name != 'workflow_dispatch' && !contains(github.ref_name, '-ab-')) || inputs.ceiling)
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
