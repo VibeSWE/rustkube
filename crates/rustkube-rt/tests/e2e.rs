@@ -1088,6 +1088,8 @@ fn apparmor_profile_enforced() {
     assert!(!Path::new("/tmp/rk-aa-exec-probe").exists());
     assert_eq!(x.wait(Duration::from_secs(10)), Some(0));
 
+    default_profile_applied(&mut s, &mut c, &mut ev, &pod);
+
     c.stop_sandbox(&pod, 0).unwrap();
     c.remove_sandbox(&pod).unwrap();
     apparmor_parser("-R", &profile);
@@ -1316,6 +1318,41 @@ fn journal_rollback_quarantine() {
         apparmor_parser("-R", &profile);
     }
     println!("RK e2e journal_rollback_quarantine ok");
+}
+
+/// F-289: the runtime's default profile (what the kubelet sends for
+/// `RuntimeDefault` and an unset profile) is generated and loaded at create
+/// on first use, and the payload runs in it from its first instruction while
+/// still writing its own files.
+fn default_profile_applied(s: &mut Stack, c: &mut Client, ev: &mut Client, pod: &PodUid) {
+    let d = rustkube_rt::apparmor::DEFAULT_PROFILE;
+    if !rustkube_rt::apparmor::host_supports() {
+        assert_ne!(
+            std::env::var("RK_REQUIRE_APPARMOR").as_deref(),
+            Ok("1"),
+            "RK_REQUIRE_APPARMOR=1 without containerd's hostSupports (apparmor_parser)"
+        );
+        println!("RK e2e default_profile skipped (no AppArmor support)");
+        return;
+    }
+    let probe = "read -r cur < /proc/self/attr/apparmor/current; echo \"label=$cur\"; \
+                 echo x > \"$RK_DIR/aa-$RK_ID\" && echo wrote";
+    let id = s.run_sh(c, pod, "aa-default", probe, |sp| {
+        sp.apparmor_profile = Some(d.into());
+    });
+    let e = exit_of(&wait_exit(ev, id, Duration::from_secs(10)));
+    assert_eq!(
+        e.code, 0,
+        "the default profile allows the container's own writes"
+    );
+    Stack::wait_log(c, id, &format!("label={d} (enforce)"));
+    assert!(s.dir.join("aa-aa-default").exists());
+    let list = std::fs::read_to_string(rustkube_rt::apparmor::PROFILES_LIST).unwrap();
+    assert!(
+        rustkube_rt::apparmor::profile_listed(&list, d),
+        "{d} loaded on first use"
+    );
+    println!("RK e2e default_profile ok: {d} (enforce)");
 }
 
 /// P0-2: a writable root (and its writable submount) is `nodev` on every
