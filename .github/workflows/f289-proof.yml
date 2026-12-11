@@ -1,0 +1,96 @@
+# F-289 verify r7 (branch-only, never lands): the F-294 fixture only, at FIX's fixture.py
+# (late_pod NUL fix), on the gate bytes r5 built from the same Rust tree (run BYTES_RUN:
+# f289-bin-fix / -nopreload, and rc12 33a3e91c reused from the verifier's run). The other
+# r5 legs (lint/test/msrv/uctl/root e2e fix+ctl/parity) ran on the identical Rust tree.
+name: F-289 fixture
+
+on:
+  push:
+    branches: ["t3/f289-gha-verify*"]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  FIX: 7fc0a54c089bacbfff686a0621190bef76b7d86a
+  BYTES_RUN: "48770183753"
+  RC12_SHA256: 33a3e91c112b83bd07e37768814e42e59358a7fe8130f03af374c79de5c4f62d
+
+jobs:
+  fixture:
+    name: fixture ${{ matrix.id }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {id: rollback-selfexe, mode: selfexe, new: fix, old: rc12, plain: "rustkube-default (enforce)", late: "unconfined", expect: ""}
+          - {id: upgrade-selfexe, mode: selfexe, new: rc12, old: fix, plain: "unconfined", late: "rustkube-default (enforce)", expect: ""}
+          - {id: rollback-siblings, mode: siblings, new: fix, old: rc12, plain: "rustkube-default (enforce)", late: "unconfined", expect: ""}
+          - {id: upgrade-siblings, mode: siblings, new: rc12, old: fix, plain: "unconfined", late: "rustkube-default (enforce)", expect: ""}
+          - {id: upgrade-nopreload-ctl, mode: selfexe, new: rc12, old: nopreload, plain: "unconfined", late: "rustkube-default (enforce)", expect: "report"}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.FIX }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: f289-bin-${{ matrix.new }}
+          path: kit/new
+          run-id: ${{ env.BYTES_RUN }}
+          github-token: ${{ github.token }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: f289-bin-${{ matrix.old }}
+          path: kit/old
+          run-id: ${{ env.BYTES_RUN }}
+          github-token: ${{ github.token }}
+      - run: |
+          set -euo pipefail
+          for s in new old; do (cd kit/$s && sha256sum -c SHA256SUMS); chmod 0755 kit/$s/rustkube; done
+          [ "${{ matrix.new }}" != rc12 ] || [ "$(cut -c1-64 kit/new/SHA256SUMS)" = "$RC12_SHA256" ]
+          [ "${{ matrix.old }}" != rc12 ] || [ "$(cut -c1-64 kit/old/SHA256SUMS)" = "$RC12_SHA256" ]
+      - name: Venue (AppArmor on, docker off, CNI plugins, static busybox)
+        run: |
+          set -euo pipefail
+          sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq containernetworking-plugins apparmor busybox-static >/dev/null
+          [ ! -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] || sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo swapoff -a
+          [ "$(cat /sys/module/apparmor/parameters/enabled)" = Y ]
+          br=$(dpkg -L containernetworking-plugins | grep -E '/bridge$' | head -1); [ -n "$br" ]
+          echo "CNI_BIN_DIR=$(dirname "$br")" >> "$GITHUB_ENV"
+          read -r url sum < <(jq -r '.kubectl["1.37"].artifacts["linux/amd64"] | "\(.url) \(.sha256)"' tools/kubectl-skew-harness/versions.json)
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/kubectl" "$url"
+          echo "$sum  $RUNNER_TEMP/kubectl" | sha256sum -c --quiet
+          chmod 0755 "$RUNNER_TEMP/kubectl"
+      - name: Run the fixture
+        run: |
+          set +e
+          sudo python3 tools/f294-rt-rollback-fixture/fixture.py run --mode "${{ matrix.mode }}" \
+            --kubectl "$RUNNER_TEMP/kubectl" --new "$PWD/kit/new/rustkube" \
+            --old "$PWD/kit/old/rustkube" --work /var/lib/rk-f294 --cni-bin-dir "$CNI_BIN_DIR" \
+            --late-pod-label "${{ matrix.late }}" --plain-label "${{ matrix.plain }}" --expect-fail "${{ matrix.expect }}" 2>&1 | tee report.txt
+          rc="${PIPESTATUS[0]}"
+          sed -n '/==== F-294 report ====/,/^---- /p' report.txt
+          tail -n 1 report.txt
+          if [ "${{ matrix.expect }}" = report ]; then
+            grep -q '^CASE late_pod FAIL' report.txt && grep -A1 '^CASE late_pod FAIL' report.txt | grep -q 'not Running' \
+              && echo "control: late_pod refused without the kubelet preload" || { echo "control did not fail late_pod for the right reason"; exit 1; }
+          else
+            exit "$rc"
+          fi
+      - name: Logs
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/logs"; cp report.txt "$RUNNER_TEMP/logs/" || true
+          sudo sh -c "cp /var/lib/rk-f294/server-*.log /var/lib/rk-f294/data/rustkube-rt.log $RUNNER_TEMP/logs/ 2>/dev/null; chmod -R a+r $RUNNER_TEMP/logs" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: f289-report-${{ matrix.id }}
+          path: ${{ runner.temp }}/logs
+          retention-days: 7
