@@ -379,7 +379,8 @@ async fn resolve_imports<C: RkClient>(
     for imported in added {
         cf.extend(imported);
     }
-    for (bi, arg) in cf.block_imports() {
+    // DO-NOT-LAND negctl: in-block imports not followed (pre-F-272).
+    for (bi, arg) in cf.block_imports().into_iter().filter(|_| false) {
         let cm = match source_data(c, ctx, cf, pod, &arg).await? {
             Ok(Some(cm)) => cm,
             Ok(None) => continue,

@@ -100,7 +100,7 @@ impl Ahead {
         match &self.fallthrough {
             None => true,
             Some(zones) if !zones.is_empty() && !zones.iter().any(|z| in_zone(name, z)) => true,
-            Some(_) => !self.file_read || self.names.iter().any(|n| n == name),
+            Some(_) => false, // DO-NOT-LAND negctl: pre-F-272 semantics
         }
     }
 }
