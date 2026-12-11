@@ -1,0 +1,54 @@
+# F-295 repro (DO NOT LAND): hostUsers:false pods across a server restart / an rt respawn.
+name: F-295 userns restart repro
+on:
+  push:
+    branches: [t3/f295-gha-*]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  repro:
+    name: repro ${{ matrix.mode }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [server, rt, both]
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bytes (F-286 r4 release, reused from run 48750493567)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download 48750493567 -R "$GITHUB_REPOSITORY" -n f294-bin-44322ee606acc268 -D kit
+          (cd kit && sha256sum -c --quiet SHA256SUMS); chmod 0755 kit/rustkube
+      - name: Venue
+        run: |
+          set -euo pipefail
+          sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq containernetworking-plugins busybox-static >/dev/null
+          [ ! -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] || sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo swapoff -a
+          br=$(dpkg -L containernetworking-plugins | grep -E '/bridge$' | head -1); [ -n "$br" ]
+          echo "CNI_BIN_DIR=$(dirname "$br")" >> "$GITHUB_ENV"
+      - name: Repro
+        run: |
+          sudo python3 tools/f295-userns-restart-repro/repro.py --bin "$PWD/kit/rustkube" --mode ${{ matrix.mode }} \
+            --work /var/lib/rk-f294 --cni-bin-dir "$CNI_BIN_DIR" 2>&1 | tee "$RUNNER_TEMP/report.txt"
+          exit "${PIPESTATUS[0]}"
+      - name: Logs
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/logs"
+          sudo sh -c "cp /var/lib/rk-f294/server-*.log /var/lib/rk-f294/data/rustkube-rt.log $RUNNER_TEMP/logs/ 2>/dev/null; chmod -R a+r $RUNNER_TEMP/logs" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: f295-${{ matrix.mode }}
+          path: |
+            ${{ runner.temp }}/report.txt
+            ${{ runner.temp }}/logs
+          retention-days: 5
