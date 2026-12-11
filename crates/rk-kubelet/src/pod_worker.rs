@@ -4489,18 +4489,14 @@ impl<E: KubeletEnv> Worker<E> {
                 .supports_recursive_read_only_for_handler(h)
         });
         crate::volumes::check_recursive_read_only(c, supports_rro)?;
-        let mut mounts = container_mounts(
+        let volumes = container_mounts(
             c,
             vols,
             &forced_read_only(pod),
             pod.spec.host_users == Some(false),
             &|s| expand(s, &lookup),
         )?;
-        // Upstream lists the device plugins' mounts before the volumes; a
-        // volume at the same path is stacked on top (it wins).
-        let mut all = crate::devices::plugin_mounts(&devices.mounts, &mounts)?;
-        all.append(&mut mounts);
-        let mut mounts = all;
+        let mut mounts = crate::devices::with_plugin_mounts(&devices.mounts, volumes)?;
         if let Some((host_path, handle)) = &self.st.resolv_conf {
             if !mounts
                 .iter()

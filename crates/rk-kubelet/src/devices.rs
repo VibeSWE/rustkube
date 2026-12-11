@@ -55,7 +55,7 @@ use crate::status::is_sidecar;
 mod options;
 mod plugins;
 pub use options::{
-    DeviceRunOptions, MAX_DEVICES_PER_CONTAINER, PluginMount, plugin_mounts, with_plugin_env,
+    DeviceRunOptions, MAX_DEVICES_PER_CONTAINER, PluginMount, with_plugin_env, with_plugin_mounts,
 };
 
 /// Checkpoint file name.
