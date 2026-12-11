@@ -38,6 +38,9 @@ env:
   CARGO_BUILD_JOBS: "4"
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
+  # Outside /home/runner (0750): tests that re-exec themselves inside a user
+  # namespace run as an unmapped uid and must be able to reach the binary.
+  CARGO_TARGET_DIR: /mnt/rk-target
 
 jobs:
   root:
@@ -54,21 +57,27 @@ jobs:
             pkg: rustkube-rt
             select: --lib
             lister: crates/rustkube-rt src/
+            nsprivate: "1"
             floor: 11
           - leg: rustkube-rt-e2e
             pkg: rustkube-rt
             select: --test e2e
             lister: ""
+            nsprivate: "1"
             floor: 25
           - leg: rustkube-kubelet-rt
             pkg: rustkube-kubelet-rt
             select: ""
             lister: crates/rustkube-kubelet-rt
+            # pins namespaces with `unshare --user=<file>`: run in the host
+            # mount namespace, as on a node
+            nsprivate: ""
             floor: 3
           - leg: rk-csi-local
             pkg: rk-csi-local
             select: ""
             lister: crates/rk-csi-local
+            nsprivate: "1"
             floor: 8
     steps:
       - uses: actions/checkout@v4
@@ -85,6 +94,8 @@ jobs:
           sudo apt-get update -q
           sudo apt-get install -y -q busybox-static
           sudo modprobe erofs || true
+          sudo install -d -m 0755 -o "$(id -u)" -g "$(id -g)" "$CARGO_TARGET_DIR"
+          cat /sys/module/overlay/parameters/redirect_dir /sys/module/overlay/parameters/metacopy || true
           git log --oneline -1; uname -r; id -u
       - name: Expected root tests
         env:
@@ -103,8 +114,8 @@ jobs:
             python3 scripts/root-gated-tests.py --nextest-filter $LISTER > filter.txt
           else
             # shellcheck disable=SC2086
-            cargo nextest list --locked -p "$PKG" $SELECT 2>/dev/null \
-              | sed -n 's/^ *\([A-Za-z0-9_]*\)$/\1/p' > expected.txt
+            cargo nextest list --locked -p "$PKG" $SELECT --message-format json 2>/dev/null \
+              | jq -r '."rust-suites"[].testcases | keys[]' | sort -u > expected.txt
             echo 'all()' > filter.txt
           fi
           echo "expected root tests: $(wc -l < expected.txt)"
@@ -114,12 +125,16 @@ jobs:
           PKG: ${{ matrix.pkg }}
           SELECT: ${{ matrix.select }}
           FLOOR: ${{ matrix.floor }}
+          NSPRIVATE: ${{ matrix.nsprivate }}
         run: |
           set +e
+          ns=()
+          [ -n "$NSPRIVATE" ] && ns=(unshare -m --propagation private)
           # shellcheck disable=SC2086
           sudo -E env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
-            "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" RK_REQUIRE_PRIVILEGED=1 RK_RT_REQUIRE_E2E=1 \
-            unshare -m --propagation private \
+            "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" \
+            RK_REQUIRE_PRIVILEGED=1 RK_RT_REQUIRE_E2E=1 \
+            "${ns[@]}" \
             cargo nextest run --locked --offline -p "$PKG" $SELECT --no-fail-fast --no-capture \
               --test-threads 1 -E "$(cat filter.txt)" > root.raw 2>&1
           rc=$?
