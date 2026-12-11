@@ -3,45 +3,48 @@
 
 Run by .github/workflows/f294-rt-rollback.yml on an AppArmor-enabled root runner. Expectations come
 from the F-293 / F-294 contract (a rolled-back runtime must replay the newer journal, keep the pods it
-can read, and refuse or kill and report every container it cannot fully read, never running one with
-dropped fields), not from the implementation under test.
+can read, and refuse or kill AND REPORT every container it cannot fully read, never running one, or
+an exec in one, with dropped fields), not from the implementation under test.
 
-Venue: one `rustkube server --single-node --spawn-runtime --runtime-bin-dir <W>/bin` on the host, where
-<W>/bin/{rustkube,rustkube-anchor,rustkube-rt,rustkube-launch,rustkube-server-single} are symlinks to
-ONE of the two binaries, a stock CNI bridge, a local OCI registry serving a static busybox image, and a
-real AppArmor deny-write profile loaded with apparmor_parser. With --runtime-bin-dir the anchor respawns
-rt from the PATH <W>/bin/rustkube-rt, so a package rollback under a live anchor restarts rt on N
-against the SAME run dir and journal while the anchor keeps every container's fds (pods can survive).
+Venue: one `rustkube server --single-node --spawn-runtime` on the host, a stock CNI bridge, a local
+OCI registry serving a static busybox image, a real AppArmor deny-write profile (apparmor_parser),
+and four pods written by N+1, each a busybox `sleep <marker>`:
+  plain      no securityContext
+  privileged securityContext.privileged: true                          (CapEff has CAP_SYS_ADMIN)
+  procmount  hostUsers: false + procMount: Unmasked                     (no submount under /proc)
+  apparmor   appArmorProfile Localhost rk-f294-deny-write               (attr = profile (enforce))
+Every field must be in force on N+1, for the containers AND for a `kubectl exec` in them (else
+SETUP_ERROR: the bytes or the venue cannot carry the field, so the rollback proves nothing).
 
-Sequence:
-  1. binary N+1: server + four pods, each a busybox `sleep <marker>`:
-       plain      no securityContext
-       privileged securityContext.privileged: true                          (CapEff has CAP_SYS_ADMIN)
-       procmount  hostUsers: false + procMount: Unmasked                     (no submount under /proc)
-       apparmor   appArmorProfile Localhost rk-f294-deny-write               (attr = profile (enforce))
-     Every pod must be Running with its attribute in force (else SETUP_ERROR: the N+1 bytes or the
-     venue cannot carry the field, so the rollback proves nothing).
-  2. SIGTERM the server (it detaches: anchor, rt and pods keep running); repoint <W>/bin to N; start
-     server N (it adopts the live runtime); SIGKILL rt so the anchor respawns it from binary N.
-  3. A sampler watches every marker process from the detach on: a profiled container must never run
-     unconfined, a privileged one never without CAP_SYS_ADMIN, an Unmasked one never with a masked
-     /proc, the plain one never restarted.
-  4. Once rt N is up (or after its deadline), every surviving privileged / procmount / apparmor
-     container is SIGKILLed, forcing a restart through N: it must come back with its field in force, or
-     stay down with its status not reporting it running.
+Modes (--mode):
+  selfexe   the shipped single-binary node (no --runtime-bin-dir; F-109: the anchor respawns rt from
+            its own inode). The server detaches; <W>/bin/rustkube is REPLACED by N (rename, as a
+            package does); server N ADOPTS anchor + rt N+1 (leg "skew": kubelet N drives rt N+1).
+            Then the anchor is SIGKILLed under server N and server N is restarted, so a FRESH rt N
+            opens the N+1 journal (leg "cold").
+  siblings  stress mode: --runtime-bin-dir <W>/bin (role symlinks); the anchor respawns rt from the
+            PATH, so after the swap and an rt SIGKILL, rt N replays the journal under the LIVE anchor
+            that still holds every container's fds (leg "rtN").
+In each leg every feature pod gets an exec probe (a distinct sampled marker) and then its container
+is SIGKILLed, forcing a restart through the leg's kubelet/rt. A 0.25 s sampler watches every marker
+process (containers and execs) from the detach on.
 
-Cases (6):
-  journal_open    rt on binary N replays the journal: an rt from N stays up >= 20 s within 60 s of the
-                  rt kill (no respawn loop) and logs `RK rt journal_loaded` after it;
-  node_ready      server N: /readyz ok and Node Ready=True after the rt restart;
-  plain_survives  the plain container's ORIGINAL process is alive throughout, its pod Ready with the
-                  same containerID and restartCount 0, under a live rt N (journal_open);
-  privileged, procmount, apparmor
-                  never ran with the field dropped (sampler); at the end either running again with
-                  the field in force, or down with the API not reporting it Running+ready.
+Cases (7):
+  adopt           server N adopted the live runtime: same anchor pid (and, selfexe, same rt pid);
+  journal_open    an rt from N (by exe inode) replays the journal: up >= 20 s within 60 s, logs
+                  `RK rt journal_loaded` (selfexe: in the cold leg, a fresh anchor + rt);
+  node_ready      server N: /readyz ok and Node Ready=True after the rt (re)start;
+  plain_survives  siblings: the ORIGINAL process alive throughout, same containerID, restartCount 0,
+                  under a live rt N; selfexe: the same in the skew leg, Running+ready again after cold;
+  privileged, procmount, apparmor (per leg)
+                  no container or exec ever ran with the field dropped (sampler); the exec probe ran
+                  with the field in force or was refused; at the end every live container has the field
+                  in force (checked again) and is reported Running, or it is down, NOT reported
+                  Running, and the rt log names its container id as unreadable / quarantined / refused.
 
-Usage (root): fixture.py run --new <rustkube N+1> --old <rustkube N> --work <root-owned dir>
-                             --cni-bin-dir <dir> [--busybox <static busybox>] [--expect-fail a,b|report]
+Usage (root): fixture.py run --mode selfexe|siblings --new <rustkube N+1> --old <rustkube N>
+                             --work <fresh root-owned dir> --cni-bin-dir <dir> --kubectl <kubectl>
+                             [--busybox <static busybox>] [--expect-fail a,b|report]
 Exit: 0 verdict matches the expectation, 1 mismatch, 2 setup error (no verdict).
 """
 
@@ -51,6 +54,7 @@ import json
 import os
 import re
 import shlex
+import shutil
 import signal
 import ssl
 import subprocess
@@ -75,8 +79,12 @@ CAP_SYS_ADMIN = 21
 RT_UP = 20.0  # an rt generation alive this long has replayed its journal and is serving
 RT_DEADLINE = 60.0
 RESTART_WATCH = 60.0
-CASES = ("journal_open", "node_ready", "plain_survives", "privileged", "procmount", "apparmor")
+EXEC_WAIT = 20.0
+CASES = ("adopt", "journal_open", "node_ready", "plain_survives", "privileged", "procmount",
+         "apparmor")
 FEATURES = ("privileged", "procmount", "apparmor")
+# How an rt that cannot fully read a journaled container must name it (F-293 contract).
+REFUSAL_RE = r"(?i)unreadable|quarantin|refus"
 # Upstream e2e_node's deny-write profile (test/e2e_node/apparmor_test.go), renamed.
 PROFILE_TEXT = f"""#include <tunables/global>
 profile {PROFILE} flags=(attach_disconnected) {{
@@ -124,6 +132,7 @@ PODS = {
         "type": "Localhost", "localhostProfile": PROFILE}}),
 }
 MARKERS = {k: v["spec"]["containers"][0]["command"][2] for k, v in PODS.items()}
+EXEC_MARKERS = {c: "295" + MARKERS[c][3:] for c in FEATURES}
 
 
 # ---------------------------------------------------------------- process inspection
@@ -136,29 +145,40 @@ def read(path, mode="r"):
         return None
 
 
-def marker_pids():
-    """{case: [pid]} of every live `busybox sleep <marker>` process."""
-    want = {f"/bin/busybox\0sleep\0{m}\0".encode(): k for k, m in MARKERS.items()}
-    out = {k: [] for k in MARKERS}
+def scan_markers():
+    """({case: [container pid]}, {case: [exec pid]}) of every live `busybox sleep <marker>`."""
+    want = {f"/bin/busybox\0sleep\0{m}\0".encode(): (k, 0) for k, m in MARKERS.items()}
+    want.update({f"/bin/busybox\0sleep\0{m}\0".encode(): (k, 1) for k, m in EXEC_MARKERS.items()})
+    out = ({k: [] for k in MARKERS}, {k: [] for k in EXEC_MARKERS})
     for d in os.listdir("/proc"):
-        if not d.isdigit():
+        if d.isdigit():
+            hit = want.get(read(f"/proc/{d}/cmdline", "rb"))
+            if hit:
+                out[hit[1]][hit[0]].append(int(d))
+    return out
+
+
+def runtime_procs():
+    """{"anchor": [pid], "rt": [pid]} of THIS venue's runtime (matched by argv, not comm)."""
+    out = {"anchor": [], "rt": []}
+    for d in os.listdir("/proc"):
+        av = (read(f"/proc/{d}/cmdline", "rb") or b"").decode(errors="replace").split("\0") \
+            if d.isdigit() else []
+        if len(av) < 2 or not any(RUN_DIR in a for a in av):
             continue
-        cl = read(f"/proc/{d}/cmdline", "rb")
-        if cl in want:
-            out[want[cl]].append(int(d))
+        if av[1] == "--socket":
+            out["anchor"].append(int(d))
+        elif av[1] == "__rt" or os.path.basename(av[0]) == "rustkube-rt":
+            out["rt"].append(int(d))
     return out
 
 
-def rt_procs():
-    """[(pid, exe)] of every rustkube-rt process."""
-    out = []
-    for d in os.listdir("/proc"):
-        if d.isdigit() and (read(f"/proc/{d}/comm") or "").strip() == "rustkube-rt":
-            try:
-                out.append((int(d), os.readlink(f"/proc/{d}/exe")))
-            except OSError:
-                pass
-    return out
+def exe_id(path):
+    try:
+        st = os.stat(path)
+        return (st.st_dev, st.st_ino)
+    except OSError:
+        return None
 
 
 def attrs(pid):
@@ -179,46 +199,47 @@ def attrs(pid):
 def field_ok(case, a):
     """None when `case`'s field is in force in attrs `a`, else what was dropped."""
     if case == "privileged" and not a["sys_admin"]:
-        return f"came back NON-privileged (CapEff={a['capeff']}, no CAP_SYS_ADMIN)"
+        return f"runs NON-privileged (CapEff={a['capeff']}, no CAP_SYS_ADMIN)"
     if case == "procmount" and a["proc_submounts"]:
-        return f"came back with a MASKED /proc ({len(a['proc_submounts'])} submounts, e.g. " \
+        return f"runs with a MASKED /proc ({len(a['proc_submounts'])} submounts, e.g. " \
                f"{a['proc_submounts'][:3]})"
     if case == "apparmor" and a["label"] != f"{PROFILE} (enforce)":
-        return f"came back UNCONFINED or wrongly confined (attr/current={a['label']!r})"
+        return f"runs UNCONFINED or wrongly confined (attr/current={a['label']!r})"
     return None
 
 
 class Sampler(threading.Thread):
-    """Watches every marker process; records the first dropped field per case and plain restarts."""
+    """Watches every marker process; records each dropped field (per leg) and plain restarts."""
 
     def __init__(self, plain_pid):
         super().__init__(daemon=True)
-        self.plain_pid = plain_pid
-        self.violations = {}
-        self.seen = {k: set() for k in MARKERS}
+        self.plain_pid = plain_pid  # None = any plain process is fine (selfexe cold leg)
+        self.violations = []  # (leg, case, text)
+        self.flagged = set()
         self.plain_lost = None
         self.stop_ev = threading.Event()
-        self.phase = "detached"
+        self.leg = "detached"
 
     def run(self):
         while not self.stop_ev.is_set():
-            pids = marker_pids()
-            for case, ps in pids.items():
-                for p in ps:
-                    self.seen[case].add(p)
-                    if case == "plain":
-                        if p != self.plain_pid and self.plain_lost is None:
-                            self.plain_lost = f"a NEW plain process pid={p} ran ({self.phase})"
-                        continue
-                    a = attrs(p)
-                    if a is None:
-                        continue
-                    bad = field_ok(case, a)
-                    if bad and case not in self.violations:
-                        self.violations[case] = f"pid={p} {bad} ({self.phase})"
-                        log(f"VIOLATION {case}: {self.violations[case]}")
-            if self.plain_lost is None and not os.path.exists(f"/proc/{self.plain_pid}"):
-                self.plain_lost = f"the original plain process pid={self.plain_pid} died ({self.phase})"
+            mains, execs = scan_markers()
+            for kind, found in (("container", mains), ("exec", execs)):
+                for case, ps in found.items():
+                    for p in ps:
+                        if case == "plain":
+                            if self.plain_pid is not None and p != self.plain_pid \
+                                    and self.plain_lost is None:
+                                self.plain_lost = f"a NEW plain process pid={p} ran ({self.leg})"
+                            continue
+                        a = attrs(p)
+                        bad = a and field_ok(case, a)
+                        if bad and (self.leg, case, p) not in self.flagged:
+                            self.flagged.add((self.leg, case, p))
+                            self.violations.append((self.leg, case, f"{kind} pid={p} {bad}"))
+                            log(f"VIOLATION [{self.leg}] {case}: {kind} pid={p} {bad}")
+            if self.plain_pid is not None and self.plain_lost is None \
+                    and not os.path.exists(f"/proc/{self.plain_pid}"):
+                self.plain_lost = f"the original plain process pid={self.plain_pid} died ({self.leg})"
             time.sleep(0.25)
 
 
@@ -272,19 +293,11 @@ def container_status(p):
     return running, cs
 
 
+def cid_of(cs):
+    return (cs.get("containerID") or "").split("://", 1)[-1]
+
+
 # ---------------------------------------------------------------- venue
-
-def link_bins(work, target):
-    """Atomically repoints every role symlink in <work>/bin at `target`."""
-    b = os.path.join(work, "bin")
-    os.makedirs(b, exist_ok=True)
-    for role in ROLES:
-        tmp = os.path.join(b, f".{role}.tmp")
-        if os.path.lexists(tmp):
-            os.unlink(tmp)
-        os.symlink(target, tmp)
-        os.replace(tmp, os.path.join(b, role))
-
 
 def setup_cgroup():
     if os.path.isdir(CG_BASE):
@@ -330,6 +343,7 @@ class Venue:
     def __init__(self, args):
         self.a = args
         self.work = os.path.abspath(args.work)
+        self.bin = os.path.join(self.work, "bin")
         self.data = os.path.join(self.work, "data")
         self.kc = os.path.join(self.data, "admin.kubeconfig")
         self.rt_log = os.path.join(self.data, "rustkube-rt.log")
@@ -337,18 +351,46 @@ class Venue:
         self.server_log = None
         self.api = None
         self.cni_conf = None
-        self.plain_cid = None
+        self.cids = {}  # case -> container ids seen (N+1 and later)
+        # Root-owned staged copies: the exe inode of a process says which side it runs.
+        self.stage = {}
+        for side, src in (("new", args.new), ("old", args.old)):
+            dst = os.path.join(self.work, "stage", side, "rustkube")
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy2(src, dst)
+            os.chmod(dst, 0o755)
+            self.stage[side] = dst
+        self.ids = {exe_id(p): s for s, p in self.stage.items()}
+
+    def side(self, pid):
+        return self.ids.get(exe_id(f"/proc/{pid}/exe"), "?")
+
+    def install(self, side):
+        """selfexe: replace the single file (rename, as a package does); siblings: repoint symlinks."""
+        os.makedirs(self.bin, exist_ok=True)
+        roles = ROLES if self.a.mode == "siblings" else ("rustkube",)
+        for role in roles:
+            tmp = os.path.join(self.bin, f".{role}.tmp")
+            if os.path.lexists(tmp):
+                os.unlink(tmp)
+            if self.a.mode == "siblings":
+                os.symlink(self.stage[side], tmp)
+            else:
+                os.link(self.stage[side], tmp)
+            os.replace(tmp, os.path.join(self.bin, role))
+        log(f"<W>/bin now -> {side} ({self.a.mode})")
 
     def start_server(self, tag, timeout=180):
         self.server_log = os.path.join(self.work, f"server-{tag}.log")
-        b = os.path.join(self.work, "bin")
-        cmd = [os.path.join(b, "rustkube"), "server", "--single-node", "--spawn-runtime",
+        cmd = [os.path.join(self.bin, "rustkube"), "server", "--single-node", "--spawn-runtime",
                "--data-dir", self.data, "--bind-addr", f"127.0.0.1:{API_PORT}",
                "--metrics-bind-addr", f"127.0.0.1:{METRICS_PORT}", "--node-name", NODE,
                "--pod-cidr", POD_CIDR, "--runtime-socket", f"{RUN_DIR}/rt.sock",
-               "--runtime-bin-dir", b, "--rt-cgroup-parent", f"{CG_BASE}/rustkube",
+               "--rt-cgroup-parent", f"{CG_BASE}/rustkube",
                "--cni-conf-dir", self.cni_conf, "--cni-bin-dir", self.a.cni_bin_dir,
                "--insecure-registry", f"127.0.0.1:{REG_PORT}", "--wal-fdatasync"]
+        if self.a.mode == "siblings":
+            cmd += ["--runtime-bin-dir", self.bin]
         log(f"starting server ({tag}): {shlex.join(cmd)}")
         with open(self.server_log, "w") as f:
             self.server = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT)
@@ -387,6 +429,9 @@ class Venue:
             self.server.wait()
             return "killed"
 
+    def log_size(self):
+        return os.path.getsize(self.rt_log) if os.path.exists(self.rt_log) else 0
+
     def tail(self, path, n=60, pattern=None, since=0):
         try:
             with open(path, errors="replace") as f:
@@ -398,25 +443,63 @@ class Venue:
             lines = [ln for ln in lines if re.search(pattern, ln)]
         return [ln.rstrip() for ln in lines[-n:]]
 
+    def note_cids(self):
+        for c in PODS:
+            cid = cid_of(container_status(self.api.pod(c))[1]) if self.api else ""
+            if cid:
+                self.cids.setdefault(c, [])
+                if cid not in self.cids[c]:
+                    self.cids[c].append(cid)
 
-# ---------------------------------------------------------------- run
 
-def wait_pods_running(v, timeout=180):
+# ---------------------------------------------------------------- probes and legs
+
+def exec_probe(v, case):
+    """(ok, note): a `kubectl exec` must run with the field in force, or be refused (reported)."""
+    p = subprocess.Popen([v.a.kubectl, "--kubeconfig", v.kc, "--request-timeout=15s", "exec",
+                          f"f294-{case}", "-c", "c", "--", "/bin/busybox", "sleep",
+                          EXEC_MARKERS[case]], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                         text=True)
+    t0 = time.monotonic()
+    try:
+        while time.monotonic() - t0 < EXEC_WAIT:
+            pids = scan_markers()[1][case]
+            if pids:
+                a = attrs(pids[0])
+                bad = a and field_ok(case, a)
+                for q in pids:
+                    os.kill(q, signal.SIGKILL)
+                if a is None:
+                    return False, f"exec pid={pids[0]} vanished before it could be read"
+                return (not bad), (f"exec pid={pids[0]} {bad}" if bad else
+                                   f"exec ran with the field in force (pid={pids[0]})")
+            if p.poll() is not None:
+                err = (p.stderr.read() or "").strip().replace("\n", " ")[-300:]
+                if p.returncode != 0:
+                    return True, f"exec refused rc={p.returncode}: {err}"
+                return False, f"exec exited 0 without its process being seen: {err}"
+            time.sleep(0.1)
+        return False, f"exec neither started nor was refused within {EXEC_WAIT:.0f}s"
+    finally:
+        if p.poll() is None:
+            p.kill()
+        p.wait()
+
+
+def wait_pods_running(v, cases, timeout=180):
     t0 = time.monotonic()
     while True:
-        pending = [c for c in PODS if not container_status(v.api.pod(c))[0]]
-        pids = marker_pids()
-        pending += [c for c in PODS if c not in pending and len(pids[c]) != 1]
+        mains = scan_markers()[0]
+        pending = [c for c in cases if not container_status(v.api.pod(c))[0] or len(mains[c]) != 1]
         if not pending:
-            return {c: pids[c][0] for c in PODS}
+            return {c: mains[c][0] for c in cases}
         if time.monotonic() - t0 > timeout:
-            detail = {c: container_status(v.api.pod(c))[1] for c in pending}
-            raise SetupError(f"pods not Running on N+1 within {timeout}s: {json.dumps(detail)[:1500]}")
+            return {"__pending__": {c: container_status(v.api.pod(c))[1] for c in pending}}
         time.sleep(1)
 
 
-def baseline(pids):
-    """The N+1 bytes must put every field in force, else the rollback check is vacuous."""
+def baseline(v, pids):
+    """The N+1 bytes must put every field in force (containers AND exec), else the check is vacuous."""
     got = {c: attrs(p) for c, p in pids.items()}
     for c, a in got.items():
         log(f"baseline {c}: pid={pids[c]} {a}")
@@ -425,134 +508,197 @@ def baseline(pids):
     for c in FEATURES:
         bad = field_ok(c, got[c])
         if bad:
-            raise SetupError(f"baseline on N+1: {c} {bad.replace('came back', 'started')}")
+            raise SetupError(f"baseline on N+1: {c} {bad}")
+        ok, note = exec_probe(v, c)
+        log(f"baseline exec {c}: {note}")
+        if not ok or note.startswith("exec refused"):
+            raise SetupError(f"baseline on N+1: exec in {c}: {note}")
     plain = got["plain"]
     if plain["sys_admin"] or not plain["proc_submounts"] or plain["label"].startswith(PROFILE):
         raise SetupError(f"baseline: the plain container already shows a checked field ({plain}): "
                          "the checks cannot tell a dropped field apart")
 
 
-def run_rollback(v, pids, results):
-    sampler = Sampler(pids["plain"])
-    sampler.start()
-    rc = v.stop_server()
-    log(f"server N+1 stopped rc={rc} (detach)")
-    rts = rt_procs()
-    alive = {c: os.path.exists(f"/proc/{p}") for c, p in pids.items()}
-    if not rts or not all(alive.values()):
-        raise SetupError(f"runtime did not survive the server's detach: rt={rts} pods={alive}\n"
-                         + "\n".join(v.tail(v.server_log, 30)))
-    link_bins(v.work, os.path.abspath(v.a.old))
-    log(f"<W>/bin now -> N ({v.a.old})")
-    sampler.phase = "server N adopting"
-    server_err = v.start_server("old")
-    if server_err:
-        log(f"server N: {server_err}")
-    sampler.phase = "rt restart on N"
-    rt_log_off = os.path.getsize(v.rt_log) if os.path.exists(v.rt_log) else 0
-    new_exe = os.path.realpath(v.a.new)
-    old_exe = os.path.realpath(v.a.old)
-    victims = [p for p, exe in rt_procs()]
-    for p in victims:
-        os.kill(p, signal.SIGKILL)
-    log(f"SIGKILLed rt {victims} (exe was {[e for _, e in rts]}); the anchor respawns it from N")
-    # journal_open: an rt from N stays up RT_UP s within RT_DEADLINE s, no respawn loop.
+def feature_leg(v, sampler, leg, log_off):
+    """Exec probe, then a forced restart, of every feature container through the leg's kubelet/rt."""
+    sampler.leg = leg
+    v.note_cids()
+    execs = {c: exec_probe(v, c) for c in FEATURES}
+    for c in FEATURES:
+        log(f"[{leg}] exec {c}: {execs[c][1]}")
+        for p in scan_markers()[0][c]:
+            try:
+                os.kill(p, signal.SIGKILL)
+                log(f"[{leg}] {c}: SIGKILLed container pid={p} to force a restart")
+            except ProcessLookupError:
+                pass
+    time.sleep(RESTART_WATCH)
+    v.note_cids()
+    mains = scan_markers()[0]
+    out = {}
+    for c in FEATURES:
+        reasons = [t for lg, cc, t in sampler.violations if lg == leg and cc == c]
+        if not execs[c][0]:
+            reasons.append(execs[c][1])
+        running, cs = container_status(v.api.pod(c) if v.api else None)
+        live = [(q, attrs(q)) for q in mains[c]]
+        live = [(q, a) for q, a in live if a is not None]
+        for q, a in live:
+            bad = field_ok(c, a)
+            if bad:
+                reasons.append(f"at the end: container pid={q} {bad}")
+        if live:
+            note = f"running with the field in force (pid={[q for q, _ in live]}, reported " \
+                   f"running={running}); {execs[c][1]}"
+        elif running:
+            reasons.append(f"container down but the API reports it Running+ready (not reported): "
+                           f"{json.dumps(cs)[:300]}")
+            note = ""
+        else:
+            named = [ln for ln in v.tail(v.rt_log, 400, REFUSAL_RE, since=log_off)
+                     if any(i and i in ln for i in v.cids.get(c, []))]
+            if not named:
+                reasons.append(f"container down (state={json.dumps(cs.get('state'))[:200]}) and the "
+                               f"rt log names none of {v.cids.get(c)} as unreadable/quarantined/"
+                               f"refused")
+            note = f"refused and reported: {named[-1] if named else ''}"
+        out[c] = (not reasons, [f"[{leg}] {r}" for r in reasons] or [f"[{leg}] {note}"])
+    return out
+
+
+def rt_restart_check(v, log_off, since_kill):
+    """journal_open: an rt from N stays up RT_UP s within RT_DEADLINE s and logs journal_loaded."""
     t0 = time.monotonic()
-    gens, up_since, ok_rt = set(), {}, None
+    up_since, ok_rt = {}, None
     while time.monotonic() - t0 < RT_DEADLINE:
         now = time.monotonic()
-        cur = [(p, e) for p, e in rt_procs() if p not in victims]
-        for p, e in cur:
-            gens.add((p, e))
+        cur = [p for p in runtime_procs()["rt"] if p not in since_kill]
+        for p in cur:
             up_since.setdefault(p, now)
         for p in list(up_since):
-            if p not in {q for q, _ in cur}:
+            if p not in cur:
                 up_since.pop(p)
-        stable = [p for p, e in cur if os.path.realpath(e) == old_exe and now - up_since[p] >= RT_UP]
+        stable = [p for p in cur if v.side(p) == "old" and now - up_since[p] >= RT_UP]
         if stable:
             ok_rt = stable[0]
             break
         time.sleep(0.25)
-    loaded = v.tail(v.rt_log, 5, r"RK rt journal_loaded", since=rt_log_off)
+    spawns = v.tail(v.rt_log, 1000, r"RK anchor rt_spawn", since=log_off)
+    loaded = v.tail(v.rt_log, 3, r"RK rt journal_loaded", since=log_off)
     reasons = []
     if ok_rt is None:
-        reasons.append(f"no rt from N stayed up {RT_UP:.0f}s within {RT_DEADLINE:.0f}s of the rt kill; "
-                       f"rt generations seen: {len(gens)} "
-                       f"{sorted({os.path.realpath(e) for _, e in gens})}")
-        reasons += ["  rt log: " + ln for ln in
-                    v.tail(v.rt_log, 12, r"(?i)journal|error|invalid|fatal|refus|rt_exit|panic",
-                           since=rt_log_off)]
+        reasons.append(f"no rt from N stayed up {RT_UP:.0f}s within {RT_DEADLINE:.0f}s; anchor "
+                       f"rt_spawn lines since: {len(spawns)}")
+        reasons += ["  rt log: " + ln for ln in v.tail(
+            v.rt_log, 12, r"(?i)journal|error|invalid|fatal|refus|rt_exit|panic", since=log_off)]
     elif not loaded:
-        reasons.append(f"rt pid={ok_rt} (N) is up but logged no `RK rt journal_loaded` after the kill")
-    if any(os.path.realpath(e) == new_exe for _, e in gens):
-        reasons.append("an rt generation from N+1 ran after the rollback (venue: the swap did not apply)")
-    results["journal_open"] = (not reasons, reasons or
-                               [f"rt pid={ok_rt} from N up >= {RT_UP:.0f}s; {loaded[-1].strip()}"])
-    # node_ready
-    reasons = []
+        reasons.append(f"rt pid={ok_rt} (N) is up but logged no `RK rt journal_loaded`")
+    note = f"rt pid={ok_rt} from N up >= {RT_UP:.0f}s, rt_spawn x{len(spawns)}; " \
+           f"{loaded[-1].strip() if loaded else ''}"
+    return (not reasons, reasons or [note])
+
+
+def node_ready_check(v, server_err):
     if server_err:
-        reasons.append(server_err)
-        reasons += ["  server log: " + ln for ln in v.tail(v.server_log, 15)]
-    else:
-        t1 = time.monotonic()
-        while not v.node_ready() and time.monotonic() - t1 < 60:
-            time.sleep(1)
-        if not v.node_ready():
-            reasons.append("Node Ready is not True within 60 s of the rt restart on N")
-    results["node_ready"] = (not reasons, reasons or ["/readyz ok, Node Ready=True on N"])
-    return sampler
+        return False, [server_err] + ["  server log: " + ln for ln in v.tail(v.server_log, 15)]
+    t1 = time.monotonic()
+    while not v.node_ready() and time.monotonic() - t1 < 60:
+        time.sleep(1)
+    return (True, ["/readyz ok, Node Ready=True on N"]) if v.node_ready() else \
+        (False, ["Node Ready is not True within 60 s on N"])
 
 
-def run_features(v, pids, sampler, results):
-    # Let kubelet N reconcile, then force a restart through N of every surviving feature container.
-    time.sleep(10)
-    sampler.phase = "forced restart on N"
-    for c in FEATURES:
-        for p in marker_pids()[c]:
-            try:
-                os.kill(p, signal.SIGKILL)
-                log(f"{c}: SIGKILLed container pid={p} (original={pids[c]}) to force a restart on N")
-            except ProcessLookupError:
-                pass
-    time.sleep(RESTART_WATCH)
-    sampler.phase = "end"
-    now = marker_pids()
-    for c in FEATURES:
-        reasons = []
-        if c in sampler.violations:
-            reasons.append(sampler.violations[c])
-        p = v.api.pod(c) if v.api else None
-        running, cs = container_status(p)
-        live = [q for q in now[c] if attrs(q) is not None]
-        if live:
-            note = f"running again on N with the field in force (pid={live}, status running={running})"
-        elif p is None:
-            reasons.append("container down but its pod status cannot be read (not reported)")
-            note = ""
-        elif running:
-            reasons.append(f"container down but the API still reports it Running+ready "
-                           f"(not reported): {json.dumps(cs)[:400]}")
-            note = ""
-        else:
-            note = (f"refused/killed and reported: state={json.dumps(cs.get('state'))[:300]} "
-                    f"restartCount={cs.get('restartCount')}")
-        results[c] = (not reasons, reasons or [note])
-    # plain_survives
+def plain_check(v, sampler, pids, plain_cid, rt_ok, leg):
     reasons = []
     if sampler.plain_lost:
         reasons.append(sampler.plain_lost)
-    if not results["journal_open"][0]:
-        reasons.append("no live rt on N (journal_open failed): the pod is not managed")
-    p = v.api.pod("plain") if v.api else None
-    running, cs = container_status(p)
+    if not rt_ok:
+        reasons.append("no live rt on N: the pod is not managed")
+    running, cs = container_status(v.api.pod("plain") if v.api else None)
     if not running:
-        reasons.append(f"plain pod not Running+ready on N: {json.dumps(cs)[:400]}")
+        reasons.append(f"plain pod not Running+ready: {json.dumps(cs)[:300]}")
     if cs.get("restartCount"):
         reasons.append(f"plain restartCount={cs.get('restartCount')}")
-    if v.plain_cid and cs.get("containerID") and cs.get("containerID") != v.plain_cid:
-        reasons.append(f"plain containerID changed {v.plain_cid} -> {cs.get('containerID')}")
-    results["plain_survives"] = (not reasons, reasons or
-                                 [f"original pid={pids['plain']} alive, Ready, restartCount 0"])
+    if plain_cid and cid_of(cs) and cid_of(cs) != plain_cid:
+        reasons.append(f"plain containerID changed {plain_cid} -> {cid_of(cs)}")
+    return (not reasons, [f"[{leg}] {r}" for r in reasons] or
+            [f"[{leg}] original pid={pids['plain']} alive, Ready, restartCount 0"])
+
+
+def detach_and_adopt(v, results):
+    rc = v.stop_server()
+    rp = runtime_procs()
+    log(f"server N+1 stopped rc={rc} (detach); runtime {rp}")
+    if len(rp["anchor"]) != 1 or len(rp["rt"]) != 1:
+        raise SetupError(f"runtime did not survive the server's detach: {rp}\n"
+                         + "\n".join(v.tail(v.server_log, 30)))
+    v.install("old")
+    server_err = v.start_server("old")
+    now = runtime_procs()
+    reasons = [server_err] if server_err else []
+    if now["anchor"] != rp["anchor"]:
+        reasons.append(f"anchor changed {rp['anchor']} -> {now['anchor']} (a fresh spawn, not adopted)")
+    if v.a.mode == "selfexe" and now["rt"] != rp["rt"]:
+        reasons.append(f"rt changed {rp['rt']} -> {now['rt']} (not adopted)")
+    results["adopt"] = (not reasons, reasons or [
+        f"anchor pid {rp['anchor'][0]} (and rt {rp['rt'][0]}) adopted by server N; "
+        + "; ".join(v.tail(v.server_log, 1, r"(?i)adopt"))])
+    return rp, server_err
+
+
+def run_siblings(v, pids, sampler, results):
+    plain_cid = v.cids["plain"][0]
+    rp, server_err = detach_and_adopt(v, results)
+    off = v.log_size()
+    for p in rp["rt"]:
+        os.kill(p, signal.SIGKILL)
+    log(f"SIGKILLed rt {rp['rt']} (side {[v.side(p) for p in rp['rt']]}); the anchor respawns it "
+        "from the bin dir = N")
+    sampler.leg = "rtN"
+    results["journal_open"] = rt_restart_check(v, off, set(rp["rt"]))
+    results["node_ready"] = node_ready_check(v, server_err)
+    time.sleep(10)  # let kubelet N reconcile on rt N
+    results.update(feature_leg(v, sampler, "rtN", off))
+    results["plain_survives"] = plain_check(v, sampler, pids, plain_cid,
+                                            results["journal_open"][0], "rtN")
+
+
+def run_selfexe(v, pids, sampler, results):
+    plain_cid = v.cids["plain"][0]
+    rp, server_err = detach_and_adopt(v, results)
+    sides = [v.side(p) for p in runtime_procs()["rt"]]
+    log(f"skew leg: kubelet N drives rt sides {sides}")
+    skew = feature_leg(v, sampler, "skew", v.log_size())
+    plain_skew = plain_check(v, sampler, pids, plain_cid, not server_err, "skew")
+    # Cold leg: the anchor dies under server N; a restarted server N spawns a fresh anchor + rt N
+    # from its own inode, which opens the journal N+1 wrote.
+    off = v.log_size()
+    for p in runtime_procs()["anchor"]:
+        os.kill(p, signal.SIGKILL)
+    log("SIGKILLed the anchor under server N")
+    t0 = time.monotonic()
+    while v.server.poll() is None and time.monotonic() - t0 < 120:
+        time.sleep(0.5)
+    log(f"server N after the anchor kill: rc={v.server.poll()}; runtime {runtime_procs()}")
+    v.stop_server(30)
+    left = runtime_procs()
+    for p in left["anchor"] + left["rt"]:
+        os.kill(p, signal.SIGKILL)
+    sampler.plain_pid = None
+    sampler.leg = "cold"
+    server_err = v.start_server("old-cold")
+    results["journal_open"] = rt_restart_check(v, off, set(rp["rt"]))
+    results["node_ready"] = node_ready_check(v, server_err)
+    back = wait_pods_running(v, list(PODS), timeout=120)
+    log(f"cold leg pods: {back}")
+    cold = feature_leg(v, sampler, "cold", off)
+    for c in FEATURES:
+        results[c] = (skew[c][0] and cold[c][0], skew[c][1] + cold[c][1])
+    running, cs = container_status(v.api.pod("plain") if v.api else None)
+    ok_cold = running and results["journal_open"][0]
+    results["plain_survives"] = (plain_skew[0] and ok_cold, plain_skew[1] + [
+        "[cold] plain Running+ready again" if ok_cold else
+        f"[cold] plain not Running+ready under a live rt N: {json.dumps(cs)[:300]}"])
 
 
 def cleanup(v):
@@ -560,23 +706,19 @@ def cleanup(v):
         v.stop_server(30)
     except Exception:  # noqa: BLE001 (best effort on an ephemeral runner)
         pass
-    for d in os.listdir("/proc"):
-        if d.isdigit() and (read(f"/proc/{d}/comm") or "").strip() in (
-                "rustkube-anchor", "rustkube-rt", "rustkube-launch"):
-            try:
-                os.kill(int(d), signal.SIGKILL)
-            except OSError:
-                pass
+    rp = runtime_procs()
+    for p in rp["anchor"] + rp["rt"]:
+        try:
+            os.kill(p, signal.SIGKILL)
+        except OSError:
+            pass
 
 
 def main_run(args):
-    for b in (args.new, args.old):
+    for b in (args.new, args.old, args.kubectl):
         if not os.access(b, os.X_OK):
             print(f"F294_RESULT SETUP_ERROR not executable: {b}")
             return 2
-    if os.path.realpath(args.new) == os.path.realpath(args.old):
-        print("F294_RESULT SETUP_ERROR --new and --old are the same file")
-        return 2
     want = [] if args.expect_fail == "report" else sorted(x for x in args.expect_fail.split(",") if x)
     if any(w not in CASES for w in want):
         print(f"F294_RESULT SETUP_ERROR unknown expect_fail ids {want} (cases: {','.join(CASES)})")
@@ -587,6 +729,7 @@ def main_run(args):
     v = Venue(args)
     results = {}
     reg = None
+    sampler = None
     try:
         setup_apparmor()
         setup_cgroup()
@@ -595,7 +738,7 @@ def main_run(args):
         sh([sys.executable, "-I", OCI, "build", "--busybox", args.busybox, "--out", img])
         reg = subprocess.Popen([sys.executable, "-I", OCI, "serve", "--dir", img, "--port",
                                 str(REG_PORT)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        link_bins(v.work, os.path.abspath(args.new))
+        v.install("new")
         err = v.start_server("new")
         if err:
             raise SetupError(err + "\n" + "\n".join(v.tail(v.server_log, 40)))
@@ -603,13 +746,15 @@ def main_run(args):
             code, resp = v.api.req("POST", "/api/v1/namespaces/default/pods", body)
             if code != 201:
                 raise SetupError(f"create pod {c} on N+1 -> {code}: {resp}")
-        pids = wait_pods_running(v)
-        v.plain_cid = container_status(v.api.pod("plain"))[1].get("containerID")
-        baseline(pids)
-        log(f"N+1 baseline OK: {pids}")
-        sampler = run_rollback(v, pids, results)
-        run_features(v, pids, sampler, results)
-        sampler.stop_ev.set()
+        pids = wait_pods_running(v, list(PODS))
+        if "__pending__" in pids:
+            raise SetupError(f"pods not Running on N+1: {json.dumps(pids['__pending__'])[:1500]}")
+        v.note_cids()
+        baseline(v, pids)
+        log(f"N+1 baseline OK: {pids} cids={v.cids}")
+        sampler = Sampler(pids["plain"])
+        sampler.start()
+        (run_selfexe if args.mode == "selfexe" else run_siblings)(v, pids, sampler, results)
     except SetupError as e:
         log(f"SETUP ERROR: {e}")
         for path in (v.server_log, v.rt_log):
@@ -618,13 +763,15 @@ def main_run(args):
         print("F294_RESULT SETUP_ERROR", flush=True)
         return 2
     finally:
+        if sampler:
+            sampler.stop_ev.set()
         cleanup(v)
         if reg:
             reg.kill()
 
     failed = [c for c in CASES if c in results and not results[c][0]]
     ran = sum(1 for c in CASES if c in results)
-    summary = f"ran={ran}/{len(CASES)} failed={','.join(failed) or '-'}"
+    summary = f"mode={args.mode} ran={ran}/{len(CASES)} failed={','.join(failed) or '-'}"
     print("\n==== F-294 report ====", flush=True)
     for c in CASES:
         if c in results:
@@ -652,10 +799,12 @@ def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
+    r.add_argument("--mode", choices=("selfexe", "siblings"), required=True)
     r.add_argument("--new", required=True, help="binary N+1 (writes the journal)")
     r.add_argument("--old", required=True, help="binary N (rolled back to)")
     r.add_argument("--work", required=True)
     r.add_argument("--cni-bin-dir", required=True)
+    r.add_argument("--kubectl", required=True)
     r.add_argument("--busybox", default="/bin/busybox")
     r.add_argument("--expect-fail", default="")
     return main_run(ap.parse_args())
