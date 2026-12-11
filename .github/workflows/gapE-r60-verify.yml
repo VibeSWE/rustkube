@@ -1,22 +1,22 @@
-# Branch-only (never lands): F-300 S3 (rk-kubelet device manager) full verify (fmt, xtask ci-fast,
-# clippy -D warnings, nextest + doctests) of slice S3a 51e188e1 alone and S3b 4c8a1a3c (+ MSRV 1.85.0),
-# and the nextest-only DO-NOT-LAND control 5cdc2ce7 on the devices tests (expected red: exactly
-# re_admission_never_allocates_again, an_unreadable_checkpoint_closes_device_admission_until_old_pods_are_gone,
-# container_recreation_rebuilds_the_checkpointed_options_without_allocate,
-# a_suspect_pods_containers_cannot_get_devices, responses_become_device_mappings_mounts_and_envs).
+# Branch-only (never lands): F-300 S3c (device manager wired into rk-kubelet admission and container
+# creation + audit2 P2 registered-resource fix) full verify of 81f984b1 (fmt, xtask ci-fast, clippy
+# -D warnings, nextest + doctests, MSRV 1.85.0), and the nextest-only DO-NOT-LAND control 6585ad79 on
+# every devices test (expected red: exactly devices::a_failed_start_recreates_the_container_with_the_checkpointed_devices,
+# devices::devices_need_a_runtime_that_can_create_them, devices::a_pod_whose_devices_cannot_be_allocated_is_rejected,
+# devices::tests::a_registered_resource_without_its_plugin_has_no_devices).
 # Runs on pushes to exactly this branch.
-name: gapE r59 verify
+name: gapE r60 verify
 
 on:
   push:
     branches:
-      - t3/gapE-gha-verify-r59
+      - t3/gapE-gha-verify-r60
 
 permissions:
   contents: read
 
 concurrency:
-  group: gapE-r59-verify-${{ github.ref }}
+  group: gapE-r60-verify-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -33,9 +33,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f300-s3a", sha: 51e188e1fec4357499c38c89c358cbdffcd908a6, crates: "rk-kubelet" }
-          - { id: "f300-s3b", sha: 4c8a1a3c5f40081c889f350de7d0283196a45f65, crates: "rk-kubelet --msrv" }
-          - { id: "f300-s3-ctl", sha: 5cdc2ce71065289b9fdf6e3c47637733bba1b7a5, crates: "rk-kubelet", tests_only: true, filter: "--lib -E 'test(/devices::/)'" }
+          - { id: "f300-s3c", sha: 81f984b118a2229a9aba3f4efb8d3419671ebe10, crates: "rk-kubelet --msrv" }
+          - { id: "f300-s3c-ctl", sha: 6585ad79c875edc789bdff9ce406b14479d95e0f, crates: "rk-kubelet", tests_only: true, filter: "-E 'test(/devices/)'" }
     steps:
       - name: Free runner disk
         run: |
