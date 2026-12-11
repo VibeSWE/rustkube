@@ -94,7 +94,7 @@ jobs:
         id: ref
         env:
           IN_REF: ${{ inputs.ref }}
-          NODES: ${{ inputs.nodes || '50' }}
+          NODES: ${{ inputs.nodes || (contains(github.ref_name, 'n100') && '100') || '50' }}
           CONFIGS: ${{ inputs.configs || 'both' }}
         run: |
           set -euo pipefail
