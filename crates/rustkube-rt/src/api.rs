@@ -362,9 +362,11 @@ pub struct ContainerSpec {
     pub unmasked_proc_mount: bool,
     /// Name of a loaded `AppArmor` profile the payload (and every exec
     /// session) starts in ([`APPARMOR_WIRE_TAG`]; `localhost/<name>` /
-    /// `type: Localhost`). `None` = no profile is applied, which the kubelet
-    /// sends for `Unconfined`, `RuntimeDefault` and no profile (F-286; the
-    /// built-in runtime has no default profile yet, F-289). Validated at
+    /// `type: Localhost`), or the runtime's default profile
+    /// [`crate::apparmor::DEFAULT_PROFILE`] the kubelet sends for
+    /// `RuntimeDefault` and an unset profile (F-289, loaded at create on
+    /// first use). `None` = no profile is applied (`Unconfined`, privileged,
+    /// or a host without `AppArmor` support). Validated at
     /// create ([`apparmor_profile_name_ok`]; the host must have `AppArmor`
     /// enabled and the profile loaded) and applied fail-closed through
     /// `/proc/thread-self/attr/apparmor/exec` before the payload's `execve`.
