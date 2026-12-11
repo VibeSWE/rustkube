@@ -39,8 +39,8 @@ mod token;
 mod writer;
 
 pub use emptydir::{
-    EMPTY_DIR_MODE, EmptyDirMedium, EmptyDirVolume, setup_empty_dir, setup_memory_backed_dir,
-    setup_volume_dir, validate_volume_name,
+    EMPTY_DIR_MODE, EMPTY_DIR_TMPFS_MODE, EmptyDirMedium, EmptyDirVolume, empty_dir_mode,
+    setup_empty_dir, setup_memory_backed_dir, setup_volume_dir, validate_volume_name,
 };
 pub use error::{Error, Result};
 pub use hostpath::{
