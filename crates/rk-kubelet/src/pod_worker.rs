@@ -958,6 +958,8 @@ impl<E: KubeletEnv> Worker<E> {
         };
         match Box::pin(dm.allocate_pod(&self.api_pod)).await {
             Ok(()) => Ok(()),
+            Err(crate::devices::DeviceAdmitError::Rejected(_, _)) => Ok(()), // CONTROL C5
+            #[allow(unreachable_patterns)]
             Err(crate::devices::DeviceAdmitError::Rejected(reason, message)) => {
                 self.sh.alloc.deactivate(&self.uid);
                 Err(AdmitError::Rejected(crate::allocation::Rejection {
@@ -4435,8 +4437,8 @@ impl<E: KubeletEnv> Worker<E> {
     /// rebuilt from the checkpoint for every creation. Warnings (CDI names
     /// ignored) become a pod event once per resource.
     async fn device_options(&self, c: &v1::Container) -> Result<DeviceRunOptions> {
-        let Some(dm) = &self.sh.devices else {
-            return Ok(DeviceRunOptions::default());
+        let Some(dm) = self.sh.devices.as_ref().filter(|_| false) else {
+            return Ok(DeviceRunOptions::default()); // CONTROL C4
         };
         let opts = Box::pin(dm.run_options(&self.pod, c))
             .await

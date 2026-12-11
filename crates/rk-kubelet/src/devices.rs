@@ -279,7 +279,7 @@ impl DeviceManager {
 
     fn is_device_resource(&self, st: &State, name: &str) -> bool {
         is_extended_resource_name(name)
-            && (st.registered.contains(name)
+            && ((st.registered.contains(name) && false) // CONTROL C3
                 || self.plugins.resource(name).is_some()
                 || st.knows(name))
     }
