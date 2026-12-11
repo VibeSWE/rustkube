@@ -36,8 +36,8 @@ use crate::admission::{Admit, BindingRoute};
 use crate::error::{ApiError, ApiResult, gr};
 use crate::kind::{ApiKind, label_lookup};
 use crate::pipeline::{
-    ApiPipeline, MAX_RETRIES, UpdateMode, WriteOpts, check_preconditions, encode_stored, qr,
-    rv_string,
+    ApiPipeline, MAX_RETRIES, PatchRetry, UpdateMode, WriteOpts, check_preconditions,
+    encode_stored, qr, rv_string,
 };
 use crate::registry;
 
@@ -520,7 +520,8 @@ impl<S: KvStore> ApiPipeline<S> {
         w: &WriteOpts<'_>,
     ) -> ApiResult<(Scale, Vec<String>)> {
         crate::pipeline::check_item_scope::<K>(ns)?;
-        for _ in 0..MAX_RETRIES {
+        let mut budget = PatchRetry::new();
+        while budget.next_round().await {
             let (entry, mut obj) = self.fetch_obj::<K>(ns, name).await?;
             obj.stamp_type_meta();
             let live_scale = scale_of(&obj)?;
@@ -547,7 +548,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 Err(e) => return Err(e),
             }
         }
-        Err(ApiError::conflict_modified(qr::<K>(), name))
+        Err(ApiError::patch_retry_timeout())
     }
 
     /// Mutating admission phase of a `/scale` write (`autoscaling/v1 Scale`,

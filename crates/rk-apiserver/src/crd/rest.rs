@@ -55,7 +55,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::patch::{self, PatchKind};
 use crate::pipeline::{
     ApiPipeline, CONTINUE_EXPIRED, FRESH_LIST_RETRIES, ListParams, MAX_RETRIES, NS_FENCE_ATTEMPTS,
-    NamespaceFence, REMAINING_COUNT_BUDGET, WriteOpts, apply_gc_finalizers,
+    NamespaceFence, PatchRetry, REMAINING_COUNT_BUDGET, WriteOpts, apply_gc_finalizers,
     check_delete_collection_options, dedup_owner_references, encode_continue,
     encode_inconsistent_continue, grow_list_fetch_limit, mark_as_deleting, parse_rv, rel_key,
     rv_string, validate_delete_options, validate_list_params,
@@ -2701,7 +2701,8 @@ where
             identity: Some(c.req.identity),
         };
         let pinned = patch_pinned_rv(kind, c.req.body);
-        for _ in 0..MAX_RETRIES {
+        let mut budget = PatchRetry::new();
+        while budget.next_round().await {
             let (entry, cur) = self.cr_fetch(r, ns, c.name()).await?;
             let cur_json = json(&cur, false)?;
             let (patched, mut warnings) = patch::apply_untyped(kind, &cur_json, c.req.body, fv)?;
@@ -2767,7 +2768,7 @@ where
                 Err(e) => return Err(e),
             }
         }
-        Err(ApiError::conflict_modified(r.gr(), c.name()))
+        Err(ApiError::patch_retry_timeout())
     }
 
     /// Server-side apply (`application/apply-patch+yaml`).
@@ -2782,7 +2783,8 @@ where
             identity: Some(c.req.identity),
         };
         let mut create_ok = false;
-        for _ in 0..MAX_RETRIES {
+        let mut budget = PatchRetry::new();
+        while budget.next_round().await {
             let key = r.key(ns, name);
             let live = match self.cr_entry(r, &key, name).await? {
                 Some(e) => {
@@ -2862,7 +2864,7 @@ where
                 Err(e) => return Err(e),
             }
         }
-        Err(ApiError::conflict_modified(r.gr(), name))
+        Err(ApiError::patch_retry_timeout())
     }
 
     // -----------------------------------------------------------------------
@@ -2890,7 +2892,8 @@ where
         let fv = c.q().field_validation;
         let opts = rk_wire::DecodeOptions::with_validation(fv);
         let pinned = patch_pinned_rv(kind, c.req.body);
-        for _ in 0..MAX_RETRIES {
+        let mut budget = PatchRetry::new();
+        while budget.next_round().await {
             let (entry, obj) = self.cr_fetch(r, c.ns, c.name()).await?;
             let cur = scale_of(r, &obj, false)?;
             let cur_json = encode_msg(&cur, WireFormat::Json, false)?;
@@ -2914,7 +2917,7 @@ where
                 Err(e) => return Err(e),
             }
         }
-        Err(ApiError::conflict_modified(r.gr(), c.name()))
+        Err(ApiError::patch_retry_timeout())
     }
 
     /// Writes `scale.spec.replicas` through the `specReplicasPath` (onto
@@ -3106,7 +3109,8 @@ where
             tracking: Tracking::Applied,
             identity: Some(c.req.identity),
         };
-        for _ in 0..MAX_RETRIES {
+        let mut budget = PatchRetry::new();
+        while budget.next_round().await {
             let (entry, mut obj) = self.cr_fetch(r, c.ns, name).await?;
             let mut meta = stored_meta(&obj)?;
             let mut live = scale_of(r, &obj, false)?;
@@ -3167,7 +3171,7 @@ where
                 Err(e) => return Err(e),
             }
         }
-        Err(ApiError::conflict_modified(r.gr(), name))
+        Err(ApiError::patch_retry_timeout())
     }
 
     // -----------------------------------------------------------------------

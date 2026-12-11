@@ -67,6 +67,50 @@ pub const DEFAULT_EVENT_TTL: Duration = Duration::from_secs(3600);
 pub const DEFAULT_EVENT_TTL_SECS: u32 = 3600;
 /// Bounded `GuaranteedUpdate` retries for unconditional writes.
 pub(crate) const MAX_RETRIES: usize = 16;
+/// How long a PATCH keeps re-reading after lost write races. Upstream
+/// `etcd3/store.go` `GuaranteedUpdate` retries every lost CAS with no
+/// count limit; only the request deadline ends it (`--request-timeout`,
+/// default `1m`, then `504` from `endpoints/handlers/finisher/finisher.go:146`).
+pub(crate) const PATCH_RETRY_DEADLINE: Duration = Duration::from_secs(60);
+/// Backstop on PATCH re-read rounds, so a store that reports a lost race
+/// on every write still ends long before [`PATCH_RETRY_DEADLINE`].
+pub(crate) const PATCH_MAX_ROUNDS: usize = 1024;
+
+/// The re-read budget of one PATCH: JSON, merge, strategic merge and
+/// server-side apply, main resource and `/scale`, built-in and custom
+/// resources. When a patch WITHOUT a resourceVersion precondition loses
+/// the write race, the caller re-reads the latest object and re-applies the
+/// patch to it (admission and webhooks run again on the result). It stops
+/// only at the deadline or the backstop, then answers upstream's `504`.
+/// A patch that carries a resourceVersion still gets its `409` on the
+/// first mismatch: callers never retry a pinned patch.
+pub(crate) struct PatchRetry {
+    started: Instant,
+    rounds: usize,
+}
+
+impl PatchRetry {
+    pub(crate) fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            rounds: 0,
+        }
+    }
+
+    /// `true` when another round may run. A retry first yields, so the
+    /// writer that won the race (or any other contender sharing the
+    /// executor) can make progress.
+    pub(crate) async fn next_round(&mut self) -> bool {
+        if self.rounds > 0 {
+            if self.rounds >= PATCH_MAX_ROUNDS || self.started.elapsed() >= PATCH_RETRY_DEADLINE {
+                return false;
+            }
+            tokio::task::yield_now().await;
+        }
+        self.rounds += 1;
+        true
+    }
+}
 /// `RetryGenerateName` attempts.
 const GENERATE_NAME_ATTEMPTS: usize = 8;
 /// Attempts of a namespaced create whose namespace kept changing between

@@ -511,6 +511,24 @@ impl ApiError {
         boxed(s)
     }
 
+    /// `errors.NewTimeoutError("request did not complete within requested
+    /// timeout - context deadline exceeded", 0)` (504, upstream
+    /// `endpoints/handlers/finisher/finisher.go:146`): a PATCH that kept
+    /// losing write races until its re-read budget ran out.
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub(crate) fn patch_retry_timeout() -> Self {
+        let mut s = Status::failure(
+            504,
+            "Timeout",
+            "Timeout: request did not complete within requested timeout - context deadline exceeded",
+        );
+        // `NewTimeoutError` always sets `Details{RetryAfterSeconds: 0}` (`"details": {}`).
+        s.details = Some(Box::new(StatusDetails::default()));
+        boxed(s)
+    }
+
     /// Eviction blocked by a `PodDisruptionBudget` (429 `TooManyRequests`, one
     /// `DisruptionBudget` cause).
     #[cold]
