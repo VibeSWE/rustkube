@@ -1,0 +1,75 @@
+# DO-NOT-LAND: branch-only F-298(a) verify (non-privileged device hostPath under the device program).
+name: f298a-verify-s2
+on:
+  push:
+    branches: [t3/f298a-gha-verify-s2-*]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  FIX: 5ba8e90ccc0d935ce637d002d3b85b0784fd4961
+  CTL: 52664c50364484bea42eb669e39c2b7be995b1e5
+  CARGO_TERM_COLOR: never
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [lint, test, msrv]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select the revision
+        run: |
+          case "${{ matrix.leg }}" in rtctl) r=$CTL ;; *) r=$FIX ;; esac
+          git checkout -q "$r" && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.leg == 'msrv'
+        with:
+          toolchain: "1.85.0"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: toolchain + host
+        run: |
+          rustup default 1.100.1; rustc --version; uname -r; findmnt -no OPTIONS --target /tmp
+      - name: rustfmt
+        if: matrix.leg == 'lint'
+        run: cargo fmt --all -- --check
+      - name: xtask ci-fast
+        if: matrix.leg == 'lint'
+        run: cargo --locked xtask ci-fast --ledger conformance/ledger.toml
+      - name: clippy (all targets, -D warnings)
+        if: matrix.leg == 'lint'
+        run: cargo clippy --locked -p rustkube-rt -p rustkube-kubelet-rt --no-deps --all-targets -- -D warnings
+      - name: tests
+        if: matrix.leg == 'test'
+        run: |
+          cargo nextest run --locked -p rustkube-kubelet-rt --no-fail-fast 2>&1 | tee gate.txt
+          rc="${PIPESTATUS[0]}"
+          grep -hE '^\s+FAIL \[' gate.txt | sort -u || true
+          grep -h Summary gate.txt
+          for t in tests::device_sources_follow_the_pinned_inode tests::host_path_devices_only_for_privileged_non_userns; do
+            grep -qE "^\s+PASS .*$t\$" gate.txt || { echo "MISSING PASS: $t"; rc=1; }
+          done
+          test "$rc" -eq 0
+      - name: MSRV 1.85.0 check
+        if: matrix.leg == 'msrv'
+        run: |
+          cargo +1.85.0 check --locked -p rustkube-kubelet-rt --all-targets
+          cargo +1.85.0 check --locked -p rustkube --bin rustkube
