@@ -4457,6 +4457,28 @@ impl<E: KubeletEnv> Worker<E> {
         Ok(opts)
     }
 
+    /// The pod's kubelet-rendered `/etc/hosts`, unless a mount already
+    /// covers that path.
+    fn etc_hosts_mount(&self, mounts: &[Mount]) -> Option<Mount> {
+        let (host_path, handle) = self.st.etc_hosts.as_ref()?;
+        if mounts.iter().any(|m| m.container_path == "/etc/hosts") {
+            return None;
+        }
+        Some(Mount {
+            host_path: host_path.clone(),
+            root: Some(handle.clone()),
+            sub_path: String::new(),
+            container_path: "/etc/hosts".to_owned(),
+            read_only: false,
+            atomic_writer: false,
+            // Rendered by the kubelet into its pod directory.
+            kubelet_managed: true,
+            create_missing_sub_path: false,
+            is_host_path: false,
+            propagation: rk_mount::MountPropagation::None,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_config(
         &self,
@@ -4541,23 +4563,7 @@ impl<E: KubeletEnv> Worker<E> {
                 propagation: rk_mount::MountPropagation::None,
             });
         }
-        if let Some((host_path, handle)) = &self.st.etc_hosts {
-            if !mounts.iter().any(|m| m.container_path == "/etc/hosts") {
-                mounts.push(Mount {
-                    host_path: host_path.clone(),
-                    root: Some(handle.clone()),
-                    sub_path: String::new(),
-                    container_path: "/etc/hosts".to_owned(),
-                    read_only: false,
-                    atomic_writer: false,
-                    // Rendered by the kubelet into its pod directory.
-                    kubelet_managed: true,
-                    create_missing_sub_path: false,
-                    is_host_path: false,
-                    propagation: rk_mount::MountPropagation::None,
-                });
-            }
-        }
+        mounts.extend(self.etc_hosts_mount(&mounts));
         Ok(ContainerConfig {
             pod_uid: self.uid.clone(),
             pod_name: pod.metadata.name.clone(),
