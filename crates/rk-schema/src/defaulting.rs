@@ -3,8 +3,11 @@
 //! Matches upstream `k8s.io/apiextensions-apiserver/pkg/apiserver/schema/defaulting`:
 //! - Missing object properties with schema `default` are inserted.
 //! - Present `null` values on non-nullable fields with schema `default` are replaced.
-//! - Optional non-nullable object properties whose value is `null` with NO default are
-//!   pruned (matching upstream `defaulting/prunenulls.go`).
+//! - Non-nullable object properties and `additionalProperties` values whose value is
+//!   `null` with NO default are pruned whatever their schema type (typeless
+//!   `x-kubernetes-preserve-unknown-fields` schemas included) and whether or not they are
+//!   `required` — validation then reports a missing required field as `Required value`
+//!   (upstream `defaulting/prunenulls.go`, `PruneNonNullableNullsWithoutDefaults`).
 //! - Applies recursively across objects, `additionalProperties`, array `items`, and
 //!   embedded resources, including inside newly inserted default objects/arrays,
 //!   guaranteeing strict idempotence (`apply_defaults(apply_defaults(x)) == apply_defaults(x)`).
@@ -47,17 +50,10 @@ fn map_arena_err(e: &rk_dyndoc::Error) -> SchemaError {
     schema_err(kind, "", format!("arena error during defaulting: {e}"))
 }
 
-fn is_required_key(schema: &CompiledSchema, sn: &SchemaNode, key: &str) -> bool {
-    schema
-        .required_slice(sn.required)
-        .iter()
-        .any(|&idx| schema.str_by_idx(idx) == key)
-}
-
+/// `isNonNullableNonDefaultableNull` (upstream `prunenulls.go`): any schema that is
+/// not `nullable` and has no `default`, typed or not; `required` is not consulted.
 fn should_prune_null_for_node(child_sn: &SchemaNode) -> bool {
-    !child_sn.is_nullable()
-        && child_sn.default_idx.is_none()
-        && (child_sn.schema_type.is_some() || child_sn.is_int_or_string())
+    !child_sn.is_nullable() && child_sn.default_idx.is_none()
 }
 
 fn apply_rec(
@@ -140,10 +136,7 @@ fn apply_object_defaults(
                         doc.replace_node_with_subtree(val.node_id(), def_doc, def_doc.root())
                             .map_err(|e| map_arena_err(&e))?;
                     }
-                } else if prune_nulls
-                    && should_prune_null_for_node(child_sn)
-                    && !is_required_key(schema, sn, key)
-                {
+                } else if prune_nulls && should_prune_null_for_node(child_sn) {
                     removals.push(key);
                 }
             }
