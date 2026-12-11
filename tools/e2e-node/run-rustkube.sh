@@ -38,7 +38,9 @@ OUT=$(cd "$OUT" && pwd)
 fetch_suite "$W"
 
 say "starting rustkube server"
-"$RK" server > "$OUT/server.stdout" 2> "$OUT/server.log" &
+# The suite's helpers reach the kubelet as nodes/<node>:10250/proxy/... (framework.KubeletPort, upstream's
+# fixed port); RustKube binds an ephemeral kubelet port unless told otherwise.
+"$RK" server --kubelet-port 10250 > "$OUT/server.stdout" 2> "$OUT/server.log" &
 SRV=$!
 cleanup() {
   kill -TERM "$SRV" 2>/dev/null || true

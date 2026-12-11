@@ -125,8 +125,30 @@ def excluded_summary(rows):
     return dict(sorted(counts.items(), key=lambda kv: (-kv[1], kv[0])))
 
 
+def dry_run_names(e2e_node, focus):
+    """FullText of every spec a dry-run with `focus` selects (from its JSON report)."""
+    import tempfile
+    with tempfile.TemporaryDirectory() as d:
+        report = os.path.join(d, "dry.json")
+        subprocess.run([e2e_node, "--ginkgo.dry-run", "--ginkgo.no-color", f"--ginkgo.focus={focus}",
+                        f"--ginkgo.json-report={report}"],
+                       capture_output=True, text=True, timeout=600, cwd=os.environ.get("RUNNER_TEMP"))
+        try:
+            with open(report, encoding="utf-8") as f:
+                suites = json.load(f)
+        except (OSError, ValueError):
+            return None
+    names = set()
+    for suite in suites:
+        for spec in suite.get("SpecReports") or []:
+            if spec.get("LeafNodeType") == "It" and spec.get("State") != "skipped":
+                names.add(" ".join(list(spec.get("ContainerHierarchyTexts") or []) + [spec.get("LeafNodeText", "")]))
+    return names
+
+
 def verify(plan, e2e_node):
-    """Dry-run each shard's focus through the real e2e_node.test; exact count or fail."""
+    """Dry-run each shard's focus through the real e2e_node.test; exact count or fail, naming the
+    planned specs this binary on this host does not select (and any it selects unplanned)."""
     bad = []
     for s in plan["shards"]:
         r = subprocess.run([e2e_node, "--ginkgo.dry-run", "--ginkgo.no-color", f"--ginkgo.focus={s['focus']}"],
@@ -136,6 +158,15 @@ def verify(plan, e2e_node):
         print(f"{s['id']}: planned {s['count']}, ginkgo dry-run selects {got}")
         if got != s["count"]:
             bad.append(s["id"])
+            names = dry_run_names(e2e_node, s["focus"])
+            if names is not None:
+                norm = {re.sub(" +", " ", n) for n in names}
+                for n in s["names"]:
+                    if re.sub(" +", " ", n) not in norm:
+                        print(f"  planned, not selected: {n}")
+                planned = {re.sub(" +", " ", n) for n in s["names"]}
+                for n in sorted(norm - planned):
+                    print(f"  selected, not planned: {n}")
     if bad:
         raise SystemExit(f"focus verification failed for {', '.join(bad)}")
 
