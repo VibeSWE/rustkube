@@ -27,6 +27,9 @@ rk-crilog.workspace = true
 # `termios`: the initial `TIOCSWINSZ` of an exec pty (`--tty-size`).
 # `mm`: `MADV_DONTNEED` of clean executable pages (F-096, `sys::release_clean_exe_pages`).
 rustix = { workspace = true, features = ["event", "mm", "pipe", "system", "pty", "stdio", "termios"] }
+# `syscall(SYS_bpf)` only: the per-container device cgroup (F-301, `sys::bpf_*`);
+# rustix has no `bpf(2)` wrapper.
+libc = "0.2"
 
 [dev-dependencies]
 proptest.workspace = true

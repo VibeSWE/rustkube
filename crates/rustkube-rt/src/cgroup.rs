@@ -435,6 +435,8 @@ pub mod applied {
     pub const CPU_MAX: u32 = 1 << 10;
     /// `cpu.weight` written.
     pub const CPU_WEIGHT: u32 = 1 << 11;
+    /// Default-deny device program attached (F-301, [`crate::devcg`]).
+    pub const DEVICES: u32 = 1 << 19;
 }
 
 /// Minimum cgroup v2 `cpu.max` period / quota in microseconds (kernel `1ms`).
