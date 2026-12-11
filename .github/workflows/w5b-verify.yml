@@ -1,6 +1,8 @@
 # W5b verify (branch-only, never lands): property + DST tests for the
 # scheduler kernel and workload controllers. Toolchain 1.100.1.
 name: W5b verify
+# NEGATIVE CONTROL (t3/w5b-verify-ctl): each leg mutates the code under test
+# and requires the W5b test aimed at that behaviour to FAIL.
 
 on:
   push:
@@ -22,7 +24,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        leg: [lint, sched, ctrl, kubelet, apiserver]
+        leg: [sched, ctrl, kubelet, apiserver]
     name: ${{ matrix.leg }}
     steps:
       - name: Free runner disk and add swap
@@ -44,54 +46,61 @@ jobs:
           tool: cargo-nextest@0.9.152
       - name: toolchain
         run: git log --oneline -6; rustup default 1.100.1; rustc --version
-      - name: rustfmt + xtask ci-fast
-        if: matrix.leg == 'lint'
+      - name: apply mutations
         run: |
-          cargo fmt --all -- --check
-          cargo --locked xtask ci-fast --ledger conformance/ledger.toml
-      - name: clippy (all targets, -D warnings)
-        if: matrix.leg == 'lint'
-        run: cargo clippy --locked -p rk-scheduler-core -p rk-controller-manager -p rk-kubelet -p rk-apiserver --no-deps --all-targets -- -D warnings
-      - name: rk-scheduler-core tests
-        if: matrix.leg == 'sched'
-        run: |
-          cargo nextest run --locked -p rk-scheduler-core --no-fail-fast 2>&1 | tee out.txt
-          rc=${PIPESTATUS[0]}
-          grep -hE '^\s+(FAIL|SIGABRT|SIGSEGV) \[' out.txt | sort -u
-          grep -hE 'PASS .*prop_invariants::' out.txt
-          grep -h Summary out.txt
-          test "$rc" -eq 0
-      - name: rk-controller-manager tests (dst + props, then the whole suite)
-        if: matrix.leg == 'ctrl'
-        run: |
-          set +e
-          cargo nextest run --locked -p rk-controller-manager --no-fail-fast -E 'test(/dst_|prop_w5b/)' 2>&1 | tee dst.txt
-          rc1=${PIPESTATUS[0]}
-          grep -hE '^\s+(PASS|FAIL|SIGABRT) \[' dst.txt | sort -u
-          grep -hE -A30 'panicked' dst.txt | head -400
-          cargo nextest run --locked -p rk-controller-manager --no-fail-fast 2>&1 | tee all.txt
-          rc2=${PIPESTATUS[0]}
-          grep -hE '^\s+(FAIL|SIGABRT|SIGSEGV) \[' all.txt | sort -u
-          grep -h Summary all.txt
-          test "$rc1" -eq 0 && test "$rc2" -eq 0
-      - name: rk-kubelet tests (pod-phase property, then the whole suite)
-        if: matrix.leg == 'kubelet'
-        run: |
-          set +e
-          cargo nextest run --locked -p rk-kubelet --no-fail-fast 2>&1 | tee out.txt
-          rc=${PIPESTATUS[0]}
-          grep -hE '^\s+(FAIL|SIGABRT|SIGSEGV) \[' out.txt | sort -u
-          grep -hE -A30 'prop_phase.*panicked|minimal failing input' out.txt | head -80
-          grep -hE 'PASS .*prop_phase::' out.txt
-          grep -h Summary out.txt
-          test "$rc" -eq 0
-      - name: rk-apiserver concurrent eviction test
-        if: matrix.leg == 'apiserver'
+          cat > mut.py <<'PY'
+          import sys
+          M = {
+            "sched": [("crates/rk-scheduler-core/src/preemption.rs",
+                       "        if !fits {\n            removed.push(p);",
+                       "        if true {\n            removed.push(p);")],
+            "ctrl": [
+              ("crates/rk-controller-manager/src/deployment/util.rs",
+               "let max_total = d_replicas(d).saturating_add(max_surge(d));",
+               "let max_total = d_replicas(d).saturating_add(max_surge(d) + 1);"),
+              ("crates/rk-controller-manager/src/workloads/job.rs",
+               "st.succeeded = st.succeeded.saturating_add(1);",
+               "st.succeeded = st.succeeded.saturating_add(2);"),
+              ("crates/rk-controller-manager/src/workloads/disruption.rs",
+               "healthy.saturating_sub(desired).max(0)",
+               "healthy.saturating_sub(desired).max(0) + 1"),
+              ("crates/rk-controller-manager/src/workloads/statefulset.rs",
+               "        if v.monotonic\n            && (is_terminating(&pod)",
+               "        if false\n            && (is_terminating(&pod)"),
+              ("crates/rk-controller-manager/src/workloads/nodelifecycle.rs",
+               "let s = s.max(0);", "let s = s.max(1);"),
+            ],
+            "kubelet": [("crates/rk-kubelet/src/status.rs",
+                         '        "Succeeded" => return "Succeeded",\n', "")],
+            "apiserver": [("crates/rk-apiserver/src/subresource.rs",
+                           "ExpectRev::Exact(entry.mod_rev),\n                crate::pipeline::put_value::<PodDisruptionBudget>(value),",
+                           "ExpectRev::Any,\n                crate::pipeline::put_value::<PodDisruptionBudget>(value),")],
+          }
+          for path, a, b in M[sys.argv[1]]:
+              s = open(path).read()
+              assert s.count(a) == 1, (path, a, s.count(a))
+              open(path, "w").write(s.replace(a, b))
+              print("mutated", path)
+          PY
+          python3 mut.py ${{ matrix.leg }}
+          git diff --stat
+      - name: run targeted tests; every one must FAIL
         run: |
           set +e
-          RK_DST_ITERS=10 cargo nextest run --locked -p rk-apiserver --test suite --no-fail-fast -E 'test(/evictions_w5b::/)' 2>&1 | tee out.txt
-          rc=${PIPESTATUS[0]}
-          grep -hE '^\s+(PASS|FAIL|SIGABRT) \[' out.txt | sort -u
-          grep -hE -A20 'panicked' out.txt | head -80
-          grep -h Summary out.txt
-          test "$rc" -eq 0
+          case "${{ matrix.leg }}" in
+            sched) cargo nextest run --locked -p rk-scheduler-core --no-fail-fast -E 'test(/prop_invariants::preemption/)' 2>&1 | tee out.txt
+                   want="preemption_matches_reference_reprieve_and_pick_one_node preemption_with_pdbs_stays_valid_minimal_and_counts_violations" ;;
+            ctrl)  cargo nextest run --locked -p rk-controller-manager --no-fail-fast -E 'test(/dst_|prop_w5b/)' 2>&1 | tee out.txt
+                   want="dst_deployment_rollout_bounds_hold_under_chaos_and_converge prop_w5b_rollout_fenceposts_and_new_rs_scale_up_respect_max_surge dst_job_non_indexed_counts_each_success_once_under_chaos dst_pdb_status_matches_model_under_chaos dst_statefulset_ordered_ready_identity_and_claims_under_chaos prop_w5b_taint_eviction_respects_toleration_seconds" ;;
+            kubelet) cargo nextest run --locked -p rk-kubelet --test suite --no-fail-fast -E 'test(/prop_phase::/)' 2>&1 | tee out.txt
+                   want="prop_w5b_pod_phase_matches_get_phase_and_terminal_phases_stick" ;;
+            apiserver) RK_DST_ITERS=10 cargo nextest run --locked -p rk-apiserver --test suite --no-fail-fast -E 'test(/evictions_w5b::/)' 2>&1 | tee out.txt
+                   want="concurrent_evictions_never_overspend_or_double_charge_a_budget" ;;
+          esac
+          echo "=== status lines"; grep -hE '^\s+(PASS|FAIL|SIGABRT) \[' out.txt | sort -u
+          echo "=== panic heads"; grep -hE -A6 'panicked at' out.txt | grep -vE '^\s*(STATE|##)' | cut -c1-400 | head -150
+          bad=0
+          for t in $want; do
+            if grep -qE "FAIL \[.*${t}" out.txt; then echo "CONTROL OK (red): $t"; else echo "CONTROL MISSED (not red): $t"; bad=1; fi
+          done
+          test "$bad" -eq 0
