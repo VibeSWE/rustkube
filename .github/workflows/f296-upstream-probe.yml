@@ -52,3 +52,18 @@ jobs:
           step r3s1 crt u0 r3 "$A2"; show r3s1 r3
           step r3s2 upd u0 r3 ""; show r3s2 r3
           step r3s3 app m0 r3 "$A"; show r3s3 r3
+          clr() { kubectl patch cm "$1" --type=merge -p '{"metadata":{"managedFields":[{}]}}'; }
+          echo "=== R4 (before-first-apply): Update u0 {a:2}; clear managedFields; Apply m0 {b:1}"
+          step r4s1 crt u0 r4 "$A2"; show r4s1 r4
+          step r4s2 clr r4; show r4s2 r4
+          step r4s3 app m0 r4 "$B"; show r4s3 r4
+          echo "=== R5 (before-first-apply conflict): Update u0 {a:2}; clear managedFields; Apply m0 {a:1}; Apply m0 {}; Apply m1 {a:1}"
+          step r5s1 crt u0 r5 "$A2"
+          step r5s2 clr r5; show r5s2 r5
+          step r5s3 app m0 r5 "$A"; show r5s3 r5
+          echo "=== R6 (bfa owns . -> re-adding data conflicts): Update u0 {a:2}; clear; force Apply m0 {a:1}; Apply m0 {}; Apply m1 {a:1}"
+          step r6s1 crt u0 r6 "$A2"
+          step r6s2 clr r6
+          step r6s3 frc m0 r6 "$A"; show r6s3 r6
+          step r6s4 app m0 r6 ""; show r6s4 r6
+          step r6s5 app m1 r6 "$A"; show r6s5 r6
