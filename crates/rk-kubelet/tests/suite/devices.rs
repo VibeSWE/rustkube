@@ -1,7 +1,8 @@
 //! F-300 device plugins through the kubelet: admission allocates and
 //! checkpoints, every container creation rebuilds the same devices from the
 //! checkpoint (a failed start, as when the runtime lost a created
-//! container's device fds, recreates it without a new `Allocate`).
+//! container's device fds, recreates it without a new `Allocate`), and the
+//! plugin service runs only while the runtime can create device nodes.
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -14,7 +15,9 @@ use rk_device_plugin::api::{
     ContainerAllocateResponse, ContainerPreferredAllocationRequest, DeviceSpec,
 };
 use rk_kubelet::checkpoint::CheckpointDir;
-use rk_kubelet::devices::{DeviceCall, DevicePlugins, DevicePluginsHandle, PluginResource};
+use rk_kubelet::devices::{
+    DeviceCall, DevicePluginHost, DevicePlugins, DevicePluginsHandle, PluginResource,
+};
 use rk_kubelet::runtime::DeviceMapping;
 
 use crate::harness::{Harness, config, container, pod, wait_until, waiting_reason};
@@ -99,11 +102,24 @@ fn gpu_app() -> v1::Container {
     c
 }
 
+/// Serves `plugin` on every start: the service runs while the kubelet holds
+/// a third reference (the test's, the host's, the running service's).
+struct Host(Arc<Plugin>);
+
+impl DevicePluginHost for Host {
+    fn start(&self) -> Result<Arc<dyn DevicePlugins>, String> {
+        Ok(self.0.clone())
+    }
+}
+
+fn running(plugin: &Arc<Plugin>) -> bool {
+    Arc::strong_count(plugin) == 3
+}
+
 fn with_plugin(plugin: &Arc<Plugin>) -> rk_kubelet::KubeletConfig {
     let mut c = config();
     c.checkpoints = Some(Arc::new(CheckpointDir::in_memory()));
-    let p: Arc<dyn DevicePlugins> = plugin.clone();
-    c.device_plugins = Some(DevicePluginsHandle(p));
+    c.device_plugins = Some(DevicePluginsHandle(Arc::new(Host(plugin.clone()))));
     c
 }
 
@@ -153,9 +169,11 @@ async fn a_failed_start_recreates_the_container_with_the_checkpointed_devices() 
 #[tokio::test(start_paused = true)]
 async fn devices_need_a_runtime_that_can_create_them() {
     let plugin = Plugin::new(&["g0"]);
-    let h = Harness::build(with_plugin(&plugin));
+    let h = Harness::start_with(with_plugin(&plugin)).await;
+    assert!(running(&plugin));
+    // Rolled back since the last health check: the create-time probe
+    // refuses the container.
     h.rt.set_device_mappings(false);
-    h.kubelet.start().await.expect("start");
     h.create_pod(&pod("gpu", vec![gpu_app()]));
     wait_until(
         "CreateContainerConfigError",
@@ -186,4 +204,50 @@ async fn a_pod_whose_devices_cannot_be_allocated_is_rejected() {
         "requested number of devices unavailable for example.com/gpu"
     ));
     assert_eq!(plugin.allocs.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_plugin_service_follows_the_runtime() {
+    let plugin = Plugin::new(&["g0", "g1"]);
+    let h = Harness::build(with_plugin(&plugin));
+    h.rt.set_device_mappings(false);
+    h.kubelet.start().await.expect("start");
+    assert_eq!(
+        Arc::strong_count(&plugin),
+        2,
+        "started for an incapable runtime"
+    );
+    // The runtime restarted onto newer bytes: a health check starts it.
+    h.rt.set_device_mappings(true);
+    wait_until("service started", Duration::from_secs(60), || {
+        running(&plugin)
+    })
+    .await;
+    assert!(h.has_event("DevicePluginService", "service started"));
+    let uid = h.create_pod(&pod("gpu", vec![gpu_app()])).metadata.uid;
+    wait_until("running", Duration::from_secs(60), || {
+        h.pod("gpu").is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    // Rolled back: the service stops, new device pods are refused, the
+    // running one keeps its devices.
+    h.rt.set_device_mappings(false);
+    wait_until("service stopped", Duration::from_secs(60), || {
+        Arc::strong_count(&plugin) == 2
+    })
+    .await;
+    assert!(h.has_event("DevicePluginService", "service stopped"));
+    h.create_pod(&pod("gpu2", vec![gpu_app()]));
+    wait_until("gpu2 rejected", Duration::from_secs(30), || {
+        h.pod("gpu2").is_some_and(|p| {
+            p.status.phase == "Failed" && p.status.reason == "UnexpectedAdmissionError"
+        })
+    })
+    .await;
+    assert_eq!(plugin.allocs.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        h.pod("gpu").map(|p| p.status.phase).as_deref(),
+        Some("Running")
+    );
+    assert_eq!(h.containers_named(&uid, "app").len(), 1);
 }

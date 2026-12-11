@@ -1243,8 +1243,8 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
         }
     }
 
-    fn supports_device_mappings(&self) -> bool {
-        self.default.supports_device_mappings()
+    fn device_mappings_support(&self) -> impl Future<Output = Option<bool>> + Send {
+        self.default.device_mappings_support()
     }
 
     fn supports_user_namespaces(&self) -> bool {

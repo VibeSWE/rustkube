@@ -171,7 +171,9 @@ pub struct KubeletConfig {
     pub checkpoints: Option<std::sync::Arc<crate::checkpoint::CheckpointDir>>,
     /// Device plugins (F-300): plugin-served extended resources are
     /// allocated at admission and their device nodes, mounts and envs given
-    /// to the containers. `None` = no device plugin support.
+    /// to the containers. The service runs while the runtime can create
+    /// device nodes ([`crate::devices::PluginSwitch`]). `None` = no device
+    /// plugin support.
     pub device_plugins: Option<crate::devices::DevicePluginsHandle>,
     /// Node-pressure eviction thresholds and timing.
     pub eviction: crate::eviction::EvictionConfig,
