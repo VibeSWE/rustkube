@@ -855,22 +855,18 @@ impl StreamingExec {
         self.session.pidfd.as_fd()
     }
 
-    /// Never blocks: the Kubernetes exit code once the kernel published it
-    /// (`PIDFD_INFO_EXIT`, `>= 6.15`), else `None` (still running, not
-    /// published yet, or unsupported).
+    /// Never blocks: the Kubernetes exit code once it is known — published by
+    /// the kernel (`PIDFD_INFO_EXIT`, `>= 6.15`) or, on an rt without it,
+    /// relayed by the session's launcher — else `None` (still running, not
+    /// published yet, or unavailable).
     #[must_use]
     pub fn try_exit_code(&self) -> Option<i32> {
-        match rustkube_rt::exitinfo::query_exit(&self.session.pidfd) {
-            rustkube_rt::exitinfo::IoctlOutcome::Exit(raw) => {
-                Some(rustkube_rt::exitinfo::WaitStatus::from_raw(raw).k8s_exit_code())
-            }
-            _ => None,
-        }
+        self.session.try_exit_code()
     }
 
     /// Blocks until the process exits: its Kubernetes exit code (`128 +
-    /// signal` for signals), or `None` when the kernel publishes no exit
-    /// status (`< 6.15`).
+    /// signal` for signals), or `None` when no exit status is available
+    /// (`< 6.15` against an rt or launcher without the exit-status relay).
     #[must_use]
     pub fn wait(&self) -> Option<i32> {
         loop {

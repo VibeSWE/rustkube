@@ -642,6 +642,29 @@ pub enum Request {
         /// Initial terminal columns.
         cols: u16,
     },
+    /// [`Request::ExecOwned`] (sized like [`Request::ExecOwnedTty`] when
+    /// `tty` and both `rows` and `cols` are non-zero; `0` = no initial size)
+    /// whose answer, [`Response::ExecWithStatus`], may carry the session's
+    /// **exit-status socket** as the last fd: on a host without a trusted
+    /// `PIDFD_INFO_EXIT` (`< 6.15`, or rt `--exit-info fallback`) the
+    /// session's parent launcher relays its `waitpid` status there as one
+    /// `wire` record (`op` = `launch::EXEC_STATUS_RECORD`, `status` = the raw
+    /// `wait(2)` status). Same [`Request::ExecAck`] contract as `ExecOwned`.
+    /// An rt that predates it cannot decode it and drops the connection, so
+    /// clients probe support first with an empty `argv` (refused with
+    /// `InvalidArgument`, nothing runs).
+    ExecWithStatus {
+        /// Target container.
+        id: ContainerId,
+        /// argv.
+        argv: Vec<String>,
+        /// Allocate a pty.
+        tty: bool,
+        /// Initial terminal rows (`tty` only; `0` = unsized).
+        rows: u16,
+        /// Initial terminal columns (`tty` only; `0` = unsized).
+        cols: u16,
+    },
     /// Client acknowledgement that it received the fds for an earlier
     /// [`Request::ExecOwned`] (`exec_req_id`) and took over kill ownership;
     /// answered with `Response::Ok`, or `Error{NotFound}` when no such
@@ -741,6 +764,16 @@ pub enum Response {
         pid: i32,
         /// pty mode (`[pidfd, master]`) vs pipes (`[pidfd, stdin, stdout, stderr]`).
         tty: bool,
+    },
+    /// [`Request::ExecWithStatus`] started: fds as [`Self::Exec`], followed by
+    /// the exit-status socket iff `exit_relay`.
+    ExecWithStatus {
+        /// pid of the exec'd process.
+        pid: i32,
+        /// pty mode (`[pidfd, master]`) vs pipes (`[pidfd, stdin, stdout, stderr]`).
+        tty: bool,
+        /// The last fd is the session's exit-status socket.
+        exit_relay: bool,
     },
     /// Subscription active; replay of `(from_seq, head_seq]` follows, then live events.
     Subscribed {
@@ -1520,6 +1553,8 @@ pub fn enc_event(w: &mut Writer<'_>, ev: &Event) {
     }
 }
 
+// One flat arm per request op (the wire table); splitting it would only hide it.
+#[allow(clippy::too_many_lines)]
 fn enc_request(w: &mut Writer<'_>, r: &Request) {
     match r {
         Request::Version => w.u8(1),
@@ -1635,6 +1670,20 @@ fn enc_request(w: &mut Writer<'_>, r: &Request) {
             w.u16(*rows);
             w.u16(*cols);
         }
+        Request::ExecWithStatus {
+            id,
+            argv,
+            tty,
+            rows,
+            cols,
+        } => {
+            w.u8(25);
+            enc_id(w, id);
+            enc_strs(w, argv);
+            w.bool(*tty);
+            w.u16(*rows);
+            w.u16(*cols);
+        }
     }
 }
 
@@ -1686,6 +1735,16 @@ fn enc_response(w: &mut Writer<'_>, r: &Response, version: u8) {
             w.u8(7);
             w.i32(*pid);
             w.bool(*tty);
+        }
+        Response::ExecWithStatus {
+            pid,
+            tty,
+            exit_relay,
+        } => {
+            w.u8(15);
+            w.i32(*pid);
+            w.bool(*tty);
+            w.bool(*exit_relay);
         }
         Response::Subscribed { from_seq, head_seq } => {
             w.u8(8);
@@ -2357,6 +2416,13 @@ fn dec_request(r: &mut Reader<'_>) -> Result<Request, DecodeError> {
             rows: r.u16()?,
             cols: r.u16()?,
         },
+        25 => Request::ExecWithStatus {
+            id: dec_id(r)?,
+            argv: dec_strs(r)?,
+            tty: r.bool()?,
+            rows: r.u16()?,
+            cols: r.u16()?,
+        },
         _ => return Err(DecodeError("request op")),
     })
 }
@@ -2436,6 +2502,11 @@ fn dec_response(r: &mut Reader<'_>, version: u8) -> Result<Response, DecodeError
         14 => Response::SnapshotChunkV2 {
             sandboxes: dec_list(r, dec_sandbox_status_v2)?,
             containers: dec_list(r, dec_st)?,
+        },
+        15 => Response::ExecWithStatus {
+            pid: r.i32()?,
+            tty: r.bool()?,
+            exit_relay: r.bool()?,
         },
         _ => return Err(DecodeError("response op")),
     })
@@ -2660,6 +2731,20 @@ pub(crate) mod strategies {
                     rows,
                     cols
                 }),
+            (
+                id(),
+                proptest::collection::vec(".{0,6}", 0..3),
+                any::<bool>(),
+                any::<u16>(),
+                any::<u16>()
+            )
+                .prop_map(|(id, argv, tty, rows, cols)| Request::ExecWithStatus {
+                    id,
+                    argv,
+                    tty,
+                    rows,
+                    cols
+                }),
             any::<u32>().prop_map(|exec_req_id| Request::ExecAck { exec_req_id }),
             any::<u64>().prop_map(|from_seq| Request::SubscribeEvents { from_seq }),
             (pod(), any::<u32>())
@@ -2679,6 +2764,13 @@ pub(crate) mod strategies {
                 .prop_map(|(list, more)| Response::Containers { list, more }),
             status().prop_map(|s| Response::Status(Box::new(s))),
             (any::<i32>(), any::<bool>()).prop_map(|(pid, tty)| Response::Exec { pid, tty }),
+            (any::<i32>(), any::<bool>(), any::<bool>()).prop_map(|(pid, tty, exit_relay)| {
+                Response::ExecWithStatus {
+                    pid,
+                    tty,
+                    exit_relay,
+                }
+            }),
             (any::<u64>(), any::<u64>()).prop_map(|(a, b)| Response::Subscribed {
                 from_seq: a,
                 head_seq: b
