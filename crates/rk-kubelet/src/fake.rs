@@ -1390,6 +1390,9 @@ struct RtState {
     /// Remaining injected transient `list_sandboxes` failures.
     fail_list_sandboxes: u32,
     fail_list_containers: u32,
+    /// Pods whose `list_containers(Some(uid))` keeps failing (see
+    /// [`FakeRuntime::fail_container_listing_of`]).
+    fail_listing_of: BTreeSet<String>,
     list_containers_failures: u32,
     arm_fail_list_containers_on_stop: HashMap<String, u32>,
     /// Like `RtPodRuntime`: `hostUsers: false` sandboxes are refused by
@@ -1583,6 +1586,7 @@ impl FakeRuntime {
                     race_modes: BTreeMap::new(),
                     fail_list_sandboxes: 0,
                     fail_list_containers: 0,
+                    fail_listing_of: BTreeSet::new(),
                     list_containers_failures: 0,
                     arm_fail_list_containers_on_stop: HashMap::new(),
                     reject_user_namespaces: false,
@@ -1864,6 +1868,18 @@ impl FakeRuntime {
     /// observation error).
     pub fn fail_list_sandboxes(&self, n: u32) {
         lock(&self.inner.state).fail_list_sandboxes = n;
+    }
+
+    /// While `fail` is set, `list_containers(Some(pod_uid))` fails (the
+    /// runtime cannot confirm that pod's containers are stopped); listings
+    /// of other pods and of all pods are unaffected.
+    pub fn fail_container_listing_of(&self, pod_uid: &str, fail: bool) {
+        let mut st = lock(&self.inner.state);
+        if fail {
+            st.fail_listing_of.insert(pod_uid.to_owned());
+        } else {
+            st.fail_listing_of.remove(pod_uid);
+        }
     }
 
     /// Fails the next `n` `list_containers` calls (a transient runtime
@@ -3125,6 +3141,14 @@ impl PodRuntime for FakeRuntime {
     ) -> impl Future<Output = Result<Vec<ContainerInfo>>> + Send {
         let mut st = lock(&self.inner.state);
         st.list_calls += 1;
+        if pod_uid.is_some_and(|u| st.fail_listing_of.contains(u)) {
+            st.list_containers_failures += 1;
+            drop(st);
+            return ready(Err(err(
+                ErrorKind::Runtime,
+                "injected list_containers failure for this pod",
+            )));
+        }
         if st.fail_list_containers > 0 {
             st.fail_list_containers -= 1;
             st.list_containers_failures += 1;
