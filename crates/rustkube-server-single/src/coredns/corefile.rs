@@ -138,6 +138,71 @@ pub(super) struct Corefile {
     snippets: Vec<String>,
 }
 
+/// The words of one Corefile line.
+type Words<'a> = std::iter::Peekable<std::str::SplitWhitespace<'a>>;
+
+/// The arguments of a directive, up to a brace.
+fn args<'a>(words: &mut Words<'a>) -> Vec<&'a str> {
+    let mut out = Vec::new();
+    while let Some(a) = words.next_if(|a| *a != "{" && *a != "}") {
+        out.push(a);
+    }
+    out
+}
+
+impl Block {
+    /// Plugin directive `w` of the block; `true` for `hosts` (a `{` after it
+    /// opens its settings).
+    fn plugin(&mut self, w: &str, words: &mut Words<'_>) -> bool {
+        match w {
+            "kubernetes" => {
+                let zones = args(words);
+                self.kube.push((!zones.is_empty()).then(|| {
+                    zones
+                        .into_iter()
+                        .filter_map(rk_kubelet::dns::normalize_cluster_domain)
+                        .collect()
+                }));
+            }
+            // F-272: K3s's `import /etc/coredns/custom/*.override`.
+            "import" => self
+                .imports
+                .extend(args(words).into_iter().map(str::to_owned)),
+            "hosts" => {
+                let file = args(words).first().copied().unwrap_or("/etc/hosts");
+                self.ahead.push(Ahead {
+                    file: file.to_owned(),
+                    ..Ahead::new("hosts")
+                });
+                return true;
+            }
+            "template" => self.ahead.push(Ahead::new("template")),
+            "rewrite" => self.ahead.push(Ahead::new("rewrite")),
+            "bind" => self.bind = true,
+            _ => {}
+        }
+        false
+    }
+
+    /// Setting `w` of the block's last `hosts` plugin: its `fallthrough`, or
+    /// an inline `IP name...` entry (F-272).
+    fn hosts_setting(&mut self, w: &str, words: &mut Words<'_>) {
+        let Some(h) = self.ahead.last_mut() else {
+            return;
+        };
+        if w == "fallthrough" {
+            h.fallthrough = Some(
+                args(words)
+                    .into_iter()
+                    .filter_map(rk_kubelet::dns::normalize_cluster_domain)
+                    .collect(),
+            );
+        } else if w.parse::<std::net::IpAddr>().is_ok() {
+            h.names.extend(args(words).into_iter().map(host_name));
+        }
+    }
+}
+
 /// Parses the text of a file imported inside a server block (its plugins),
 /// as the body of one root block; `None` on unbalanced braces.
 pub(super) fn parse_block_body(text: &str) -> Option<Corefile> {
@@ -200,81 +265,14 @@ pub(super) fn parse(corefile: &str) -> Option<Corefile> {
                 _ if depth == 0 => {
                     keys.extend(w.split(',').filter(|k| !k.is_empty()).map(str::to_owned));
                 }
-                "kubernetes" if depth == 1 && directive => {
-                    let mut args = Vec::new();
-                    while let Some(a) = words.next_if(|a| *a != "{" && *a != "}") {
-                        args.push(a);
-                    }
-                    if let Some(b) = block.as_mut() {
-                        b.kube.push((!args.is_empty()).then(|| {
-                            args.into_iter()
-                                .filter_map(rk_kubelet::dns::normalize_cluster_domain)
-                                .collect()
-                        }));
-                    }
-                    opens_hosts = false;
-                    directive = false;
-                }
-                "import" if depth == 1 && directive => {
-                    let args = words.by_ref().map(str::to_owned);
-                    if let Some(b) = block.as_mut() {
-                        b.imports.extend(args);
-                    }
-                    opens_hosts = false;
-                    directive = false;
-                }
-                "hosts" if depth == 1 && directive => {
-                    let file = words
-                        .next_if(|a| *a != "{" && *a != "}")
-                        .unwrap_or("/etc/hosts")
-                        .to_owned();
-                    if let Some(b) = block.as_mut() {
-                        b.ahead.push(Ahead {
-                            file,
-                            ..Ahead::new("hosts")
-                        });
-                    }
-                    opens_hosts = true;
-                    directive = false;
-                }
-                "template" | "rewrite" | "bind" if depth == 1 && directive => {
-                    if let Some(b) = block.as_mut() {
-                        match w {
-                            "bind" => b.bind = true,
-                            "template" => b.ahead.push(Ahead::new("template")),
-                            _ => b.ahead.push(Ahead::new("rewrite")),
-                        }
-                    }
-                    opens_hosts = false;
-                    directive = false;
-                }
-                "fallthrough" if depth == 2 && in_hosts && directive => {
-                    let mut zones = Vec::new();
-                    while let Some(a) = words.next_if(|a| *a != "{" && *a != "}") {
-                        zones.extend(rk_kubelet::dns::normalize_cluster_domain(a));
-                    }
-                    if let Some(h) = block.as_mut().and_then(|b| b.ahead.last_mut()) {
-                        h.fallthrough = Some(zones);
-                    }
-                    directive = false;
-                }
-                // An inline `IP name...` entry of a `hosts` block (F-272).
-                ip if depth == 2
-                    && in_hosts
-                    && directive
-                    && ip.parse::<std::net::IpAddr>().is_ok() =>
-                {
-                    let mut names = Vec::new();
-                    while let Some(a) = words.next_if(|a| *a != "{" && *a != "}") {
-                        names.push(host_name(a));
-                    }
-                    if let Some(h) = block.as_mut().and_then(|b| b.ahead.last_mut()) {
-                        h.names.extend(names);
-                    }
-                    directive = false;
-                }
                 _ if depth == 1 && directive => {
-                    opens_hosts = false;
+                    opens_hosts = block.as_mut().is_some_and(|b| b.plugin(w, &mut words));
+                    directive = false;
+                }
+                _ if depth == 2 && in_hosts && directive => {
+                    if let Some(b) = block.as_mut() {
+                        b.hosts_setting(w, &mut words);
+                    }
                     directive = false;
                 }
                 _ => directive = false,
