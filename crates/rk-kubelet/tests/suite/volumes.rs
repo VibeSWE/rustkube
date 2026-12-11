@@ -298,8 +298,13 @@ async fn mounts_sub_path_read_only_and_missing_sources() {
     ];
     let created = h.create_pod(&p);
     let uid = created.metadata.uid.clone();
+    // Upstream `VolumeToMount.GenerateError` text, which node e2e
+    // pod_conditions waits for ("MountVolume.SetUp failed for volume").
     wait_until("FailedMount", Duration::from_secs(10), || {
-        h.has_event("FailedMount", "late-config")
+        h.has_event(
+            "FailedMount",
+            "MountVolume.SetUp failed for volume \"config\" : ConfigMap \"late-config\" not found",
+        )
     })
     .await;
     let pending = h.pod("web").expect("pod");
