@@ -54,6 +54,7 @@ pub mod checkpoint;
 pub mod clock;
 pub mod config;
 pub mod context;
+pub mod devices;
 pub mod dns;
 pub mod downward;
 pub mod error;

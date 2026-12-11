@@ -1,0 +1,299 @@
+#![allow(clippy::unwrap_used, clippy::panic)]
+
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+use rk_api_meta::Quantity;
+use rk_device_plugin::api::DeviceSpec;
+
+use super::*;
+
+pub(super) const GPU: &str = "example.com/gpu";
+
+#[derive(Default)]
+pub(super) struct Fake {
+    pub(super) resources: Mutex<BTreeMap<String, PluginResource>>,
+    pub(super) preferred: Mutex<Vec<String>>,
+    pub(super) allocs: AtomicUsize,
+    pub(super) pre_starts: AtomicUsize,
+    pub(super) fail_allocate: AtomicBool,
+    /// Extra fields of every response.
+    pub(super) shape: Mutex<ContainerAllocateResponse>,
+}
+
+impl Fake {
+    pub(super) fn with(ids: &[&str]) -> Arc<Self> {
+        let f = Self::default();
+        f.resources.lock().unwrap().insert(
+            GPU.to_owned(),
+            PluginResource {
+                healthy: ids.iter().map(|s| (*s).to_owned()).collect(),
+                usable: true,
+                preferred_allocation: false,
+                pre_start_required: false,
+            },
+        );
+        Arc::new(f)
+    }
+
+    pub(super) fn edit(&self, f: impl FnOnce(&mut PluginResource)) {
+        f(self.resources.lock().unwrap().get_mut(GPU).unwrap());
+    }
+}
+
+impl DevicePlugins for Fake {
+    fn resource(&self, name: &str) -> Option<PluginResource> {
+        self.resources.lock().unwrap().get(name).cloned()
+    }
+
+    fn preferred<'a>(
+        &'a self,
+        _resource: &'a str,
+        _req: ContainerPreferredAllocationRequest,
+    ) -> DeviceCall<'a, Vec<String>> {
+        let ids = self.preferred.lock().unwrap().clone();
+        Box::pin(async move { Ok(ids) })
+    }
+
+    fn allocate<'a>(
+        &'a self,
+        _resource: &'a str,
+        ids: Vec<String>,
+    ) -> DeviceCall<'a, ContainerAllocateResponse> {
+        self.allocs.fetch_add(1, Ordering::SeqCst);
+        let fail = self.fail_allocate.load(Ordering::SeqCst);
+        let mut resp = self.shape.lock().unwrap().clone();
+        for id in &ids {
+            resp.devices.push(DeviceSpec {
+                container_path: format!("/dev/{id}"),
+                host_path: format!("/dev/{id}"),
+                permissions: "rw".to_owned(),
+            });
+        }
+        Box::pin(async move {
+            if fail {
+                return Err("plugin said no".to_owned());
+            }
+            Ok(resp)
+        })
+    }
+
+    fn pre_start<'a>(&'a self, _resource: &'a str, _ids: Vec<String>) -> DeviceCall<'a, ()> {
+        self.pre_starts.fetch_add(1, Ordering::SeqCst);
+        Box::pin(async { Ok(()) })
+    }
+}
+
+pub(super) fn ctr(name: &str, gpus: &str) -> v1::Container {
+    let mut c = v1::Container {
+        name: name.to_owned(),
+        ..v1::Container::default()
+    };
+    let mut limits = BTreeMap::new();
+    limits.insert(GPU.to_owned(), Quantity::parse(gpus).unwrap());
+    c.resources.limits = Some(limits);
+    c
+}
+
+pub(super) fn pod(uid: &str, init: Vec<v1::Container>, main: Vec<v1::Container>) -> v1::Pod {
+    let mut p = v1::Pod::default();
+    p.metadata.uid = uid.to_owned();
+    p.spec.init_containers = init;
+    p.spec.containers = Some(main);
+    p
+}
+
+pub(super) fn mgr(plugins: &Arc<Fake>, store: &Arc<CheckpointDir>) -> DeviceManager {
+    let plugins: Arc<dyn DevicePlugins> = plugins.clone();
+    DeviceManager::new(plugins, Arc::clone(store), Vec::new())
+}
+
+fn ids(m: &DeviceManager, uid: &str, c: &str) -> Vec<String> {
+    m.lock().pods[uid][c][GPU].ids.clone()
+}
+
+fn rejection(r: std::result::Result<(), DeviceAdmitError>) -> String {
+    match r {
+        Err(DeviceAdmitError::Rejected(reason, msg)) => {
+            assert_eq!(reason, REASON_UNEXPECTED_ADMISSION);
+            msg
+        }
+        other => panic!("expected a rejection, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn admission_allocates_free_healthy_devices_and_checkpoints_them() {
+    let f = Fake::with(&["g0", "g1", "g2"]);
+    f.edit(|r| r.healthy.retain(|id| id != "g0"));
+    let store = Arc::new(CheckpointDir::in_memory());
+    let m = mgr(&f, &store);
+    m.allocate_pod(&pod("a", vec![], vec![ctr("c", "1")]))
+        .await
+        .unwrap();
+    m.allocate_pod(&pod("b", vec![], vec![ctr("c", "1")]))
+        .await
+        .unwrap();
+    assert_eq!(ids(&m, "a", "c"), ["g1"]);
+    assert_eq!(ids(&m, "b", "c"), ["g2"]);
+    assert_eq!(f.allocs.load(Ordering::SeqCst), 2);
+    assert_eq!(m.in_use(GPU), 2);
+    let msg = rejection(m.allocate_pod(&pod("x", vec![], vec![ctr("c", "1")])).await);
+    assert_eq!(
+        msg,
+        "Allocate failed due to requested number of devices unavailable for example.com/gpu. \
+         Requested: 1, Available: 0, which is unexpected"
+    );
+    // Durable before admission returned: a new manager over the same store
+    // sees both allocations.
+    let again = mgr(&f, &store);
+    assert_eq!(ids(&again, "a", "c"), ["g1"]);
+    assert_eq!(ids(&again, "b", "c"), ["g2"]);
+    // A terminated pod's devices are free for others.
+    m.deactivate("a");
+    m.allocate_pod(&pod("x", vec![], vec![ctr("c", "1")]))
+        .await
+        .unwrap();
+    assert_eq!(ids(&m, "x", "c"), ["g1"]);
+}
+
+#[tokio::test]
+async fn preferred_allocation_and_init_container_reuse_follow_upstream() {
+    let f = Fake::with(&["g0", "g1", "g2", "g3"]);
+    f.edit(|r| r.preferred_allocation = true);
+    *f.preferred.lock().unwrap() = vec!["g3".to_owned(), "nope".to_owned(), "g1".to_owned()];
+    let m = mgr(&f, &Arc::new(CheckpointDir::in_memory()));
+    m.allocate_pod(&pod("p", vec![], vec![ctr("c", "2")]))
+        .await
+        .unwrap();
+    assert_eq!(ids(&m, "p", "c"), ["g3", "g1"]);
+    // A finished init container's device is reused by the next container;
+    // a sidecar keeps what it takes (upstream `devicesToReuse`).
+    let mut sidecar = ctr("side", "1");
+    sidecar.restart_policy = Some("Always".to_owned());
+    *f.preferred.lock().unwrap() = Vec::new();
+    let p = pod("q", vec![ctr("init", "1"), sidecar], vec![ctr("app", "1")]);
+    m.allocate_pod(&p).await.unwrap();
+    assert_eq!(ids(&m, "q", "init"), ["g0"]);
+    assert_eq!(ids(&m, "q", "side"), ["g0"]);
+    assert_eq!(ids(&m, "q", "app"), ["g2"]);
+    // One device serves an init container and then the app container.
+    let one = Fake::with(&["g0"]);
+    let m = mgr(&one, &Arc::new(CheckpointDir::in_memory()));
+    let p = pod("r", vec![ctr("init", "1")], vec![ctr("app", "1")]);
+    m.allocate_pod(&p).await.unwrap();
+    assert_eq!(ids(&m, "r", "init"), ["g0"]);
+    assert_eq!(ids(&m, "r", "app"), ["g0"]);
+    assert_eq!(one.allocs.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn re_admission_never_allocates_again() {
+    let f = Fake::with(&["g0", "g1"]);
+    f.edit(|r| r.pre_start_required = true);
+    let store = Arc::new(CheckpointDir::in_memory());
+    let p = pod("p", vec![], vec![ctr("c", "1")]);
+    mgr(&f, &store).allocate_pod(&p).await.unwrap();
+    // Kubelet restart: the pod is re-admitted from the checkpoint.
+    let m = mgr(&f, &store);
+    m.allocate_pod(&p).await.unwrap();
+    assert_eq!(f.allocs.load(Ordering::SeqCst), 1);
+    // A changed request is refused, as upstream.
+    let msg = rejection(m.allocate_pod(&pod("p", vec![], vec![ctr("c", "2")])).await);
+    assert!(
+        msg.contains("changed request for resource example.com/gpu from 1 to 2"),
+        "{msg}"
+    );
+}
+
+#[tokio::test]
+async fn failures_reject_or_retry_without_recording_anything() {
+    let f = Fake::with(&["g0"]);
+    let store = Arc::new(CheckpointDir::in_memory());
+    let m = mgr(&f, &store);
+    let mut userns = pod("u", vec![], vec![ctr("c", "1")]);
+    userns.spec.host_users = Some(false);
+    let msg = rejection(m.allocate_pod(&userns).await);
+    assert!(
+        msg.contains("not supported in a pod with hostUsers: false"),
+        "{msg}"
+    );
+    f.fail_allocate.store(true, Ordering::SeqCst);
+    let msg = rejection(m.allocate_pod(&pod("a", vec![], vec![ctr("c", "1")])).await);
+    assert_eq!(
+        msg,
+        "Allocate failed due to plugin said no, which is unexpected"
+    );
+    f.fail_allocate.store(false, Ordering::SeqCst);
+    store.set_fail_writes(true);
+    let r = m.allocate_pod(&pod("a", vec![], vec![ctr("c", "1")])).await;
+    assert!(matches!(r, Err(DeviceAdmitError::Persist(_))), "{r:?}");
+    assert_eq!(m.in_use(GPU), 0);
+    store.set_fail_writes(false);
+    m.allocate_pod(&pod("a", vec![], vec![ctr("c", "1")]))
+        .await
+        .unwrap();
+    assert_eq!(ids(&m, "a", "c"), ["g0"]);
+    // A pod without device requests never needs the plugins.
+    m.allocate_pod(&pod("plain", vec![], vec![v1::Container::default()]))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn an_unreadable_checkpoint_closes_device_admission_until_old_pods_are_gone() {
+    let f = Fake::with(&["g0", "g1"]);
+    let store = Arc::new(CheckpointDir::in_memory());
+    store.store(CHECKPOINT_FILE, b"v9\n").unwrap();
+    let plugins: Arc<dyn DevicePlugins> = f.clone();
+    let m = DeviceManager::new(
+        plugins,
+        Arc::clone(&store),
+        ["old".to_owned(), "plain".to_owned()],
+    );
+    assert!(m.load_error().unwrap().contains("unknown version"));
+    assert!(m.is_closed());
+    let msg = rejection(
+        m.allocate_pod(&pod("new", vec![], vec![ctr("c", "1")]))
+            .await,
+    );
+    assert!(msg.contains("device allocations are unknown"), "{msg}");
+    // The old device pod is re-admitted without an allocation.
+    let old = pod("old", vec![], vec![ctr("c", "1")]);
+    m.allocate_pod(&old).await.unwrap();
+    // A re-admitted pod without extended resources holds no devices.
+    m.allocate_pod(&pod("plain", vec![], vec![v1::Container::default()]))
+        .await
+        .unwrap();
+    assert!(m.is_closed());
+    m.remove_pod("old").unwrap();
+    assert!(!m.is_closed());
+    m.allocate_pod(&pod("new", vec![], vec![ctr("c", "1")]))
+        .await
+        .unwrap();
+    assert_eq!(f.allocs.load(Ordering::SeqCst), 1);
+    assert!(mgr(&f, &store).load_error().is_none());
+    // A torn file is corrupt too.
+    store.store(CHECKPOINT_FILE, b"v1\nA\tzz\n").unwrap();
+    assert!(mgr(&f, &store).load_error().is_some());
+}
+
+#[test]
+fn checkpoint_records_round_trip_any_bytes() {
+    let mut pods: BTreeMap<String, PodDevices> = BTreeMap::new();
+    pods.entry("u\t1".to_owned())
+        .or_default()
+        .entry("c".to_owned())
+        .or_default()
+        .insert(
+            GPU.to_owned(),
+            Entry {
+                ids: vec!["a,b".to_owned(), "c\nd".to_owned()],
+                resp: vec![0, 1, 255],
+            },
+        );
+    let text = encode(&pods);
+    assert!(text.starts_with("v1\nA\t"));
+    assert_eq!(decode(text.as_bytes()).unwrap(), pods);
+    assert!(decode(b"v1\nB\t\t\t\t\t\n").is_err());
+    assert!(decode(b"").is_err());
+}
