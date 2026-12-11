@@ -1527,7 +1527,7 @@ pub fn run_container(sock: BorrowedFd<'_>, spec: &LaunchSpec) -> io::Result<()> 
         Some(p) => {
             let rules: Vec<crate::devcg::DeviceRule> =
                 spec.devices.iter().map(LaunchDevice::rule).collect();
-            let (g, bits) = LeafGuard::join(p, &spec.limits, DevicePolicy::of(spec, &rules))?;
+            let (g, bits) = LeafGuard::join(p, &spec.limits, DevicePolicy::of(spec, &[]))?;
             f |= bits;
             Some(g)
         }
