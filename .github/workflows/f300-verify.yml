@@ -1,0 +1,46 @@
+# F-300 S5 verify (branch-only, never lands), toolchain 1.100.1; product head pinned.
+name: F-300 verify
+on:
+  push:
+    branches: ["t3/f300-gha-verify*"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "4"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_TARGET_DIR: /mnt/rk-target
+  HEAD_SHA: 2b3917de6ac2355bbdb26f3514790576ddd74648
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [clippy, msrv, cifast, rt]
+    name: ${{ matrix.leg }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 2b3917de6ac2355bbdb26f3514790576ddd74648
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.leg == 'msrv' && '1.85.0' || '1.100.1' }}
+          components: clippy, rustfmt
+      - run: sudo install -d -m 0755 -o "$(id -u)" -g "$(id -g)" "$CARGO_TARGET_DIR"
+      - if: matrix.leg == 'clippy'
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked -p rustkube-rt -p rustkube-kubelet-rt -p rk-kubelet -p rustkube-server-node-stream --all-targets -- -D warnings
+      - if: matrix.leg == 'msrv'
+        run: cargo check --locked -p rustkube-rt -p rustkube-kubelet-rt --all-targets
+      - if: matrix.leg == 'cifast'
+        run: cargo --locked xtask ci-fast --ledger conformance/ledger.toml --base-ref origin/t3/wave5-batch
+      - if: matrix.leg == 'rt'
+        run: |
+          cargo test --locked -p rustkube-rt --lib
+          cargo test --locked -p rustkube-rt --test lifecycle
+          cargo test --locked -p rustkube-kubelet-rt --lib
