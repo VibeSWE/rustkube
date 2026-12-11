@@ -79,6 +79,7 @@ use rk_informer::{
     FactoryHandle, InformerConfig, ObjectKey, SharedIndexInformer, SharedInformerFactory,
     ShutdownController, ShutdownSignal,
 };
+use rk_lb::LbMode;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
 
@@ -106,6 +107,7 @@ use crate::resourcequota::{QuotaInformers, ResourceQuotaController};
 use crate::rootca::RootCaPublisher;
 use crate::satoken::ServiceAccountTokenController;
 use crate::serviceaccount::ServiceAccountController;
+use crate::servicelb::{ServiceLbConfig, ServiceLbController};
 use crate::sink::{FencedCollectionWriteClient, ManagerWriteSink, NoFencing, TermSlot};
 use crate::storage::{
     AttachDetachController, AttachDetachInformers, DEFAULT_AMBIGUOUS_CREATE_FENCE,
@@ -263,11 +265,16 @@ pub enum ControllerName {
     /// Secrets; [`crate::satoken`]). Runs only when the embedding server
     /// passes [`ControllerManagerConfig::sa_token_issuer`].
     ServiceAccountToken,
+    /// `service-lb` (`status.loadBalancer` of `type: LoadBalancer`
+    /// Services; [`crate::servicelb`]). On by default: with
+    /// [`ControllerManagerConfig::service_lb`] in `off` mode it only
+    /// releases Services it served earlier.
+    ServiceLb,
 }
 
 impl ControllerName {
     /// Every controller, in start order.
-    pub const ALL: [Self; 30] = [
+    pub const ALL: [Self; 31] = [
         Self::ReplicaSet,
         Self::Deployment,
         Self::EndpointSlice,
@@ -298,6 +305,7 @@ impl ControllerName {
         Self::ClusterRoleAggregation,
         Self::PersistentVolumeExpander,
         Self::ServiceAccountToken,
+        Self::ServiceLb,
     ];
 
     /// Controllers enabled by default and by `--controllers=*`. The Track 09
@@ -305,7 +313,7 @@ impl ControllerName {
     /// attach/detach controller watch `storage.k8s.io/v1` kinds, which an API
     /// server without the storage group cannot serve (their caches would
     /// never sync).
-    pub const DEFAULT: [Self; 23] = [
+    pub const DEFAULT: [Self; 24] = [
         Self::ReplicaSet,
         Self::Deployment,
         Self::EndpointSlice,
@@ -329,6 +337,7 @@ impl ControllerName {
         Self::ClusterRoleAggregation,
         Self::PersistentVolumeExpander,
         Self::ServiceAccountToken,
+        Self::ServiceLb,
     ];
 
     /// `true` for the Track 09 storage controllers.
@@ -378,6 +387,7 @@ impl ControllerName {
             Self::ClusterRoleAggregation => crate::clusterroleaggregation::CONTROLLER_NAME,
             Self::PersistentVolumeExpander => crate::storage::expand::CONTROLLER_NAME,
             Self::ServiceAccountToken => crate::satoken::CONTROLLER_NAME,
+            Self::ServiceLb => crate::servicelb::CONTROLLER_NAME,
         }
     }
 
@@ -465,6 +475,8 @@ pub struct ControllerManagerConfig {
     /// (the controller is skipped when `None`; key material the manager's
     /// own flags never carry). `ca.crt` comes from [`Self::root_ca_pem`].
     pub sa_token_issuer: Option<Arc<ServiceAccountTokenAuthenticator>>,
+    /// `service-lb-controller`: mode, pools, failover timeout.
+    pub service_lb: ServiceLbConfig,
 }
 
 /// Default [`ControllerManagerConfig::lease_shutdown_grace`].
@@ -494,6 +506,7 @@ impl Default for ControllerManagerConfig {
             hpa_metrics: None,
             pod_gc: PodGcConfig::default(),
             sa_token_issuer: None,
+            service_lb: ServiceLbConfig::default(),
         }
     }
 }
@@ -940,6 +953,7 @@ impl WorkloadInformers {
         let rc = on(ControllerName::ReplicationController);
         let ep = on(ControllerName::Endpoints) || on(ControllerName::EndpointSliceMirroring);
         let opt = |want: bool| want.then_some(());
+        let lb_leases = on(ControllerName::ServiceLb) && cfg.service_lb.mode == LbMode::L2;
         Ok(Self {
             revisions: opt(ds || sts).map(|()| f.informer()).transpose()?,
             daemonsets: opt(ds).map(|()| f.informer()).transpose()?,
@@ -963,11 +977,18 @@ impl WorkloadInformers {
             pdbs: opt(pdb).map(|()| f.informer()).transpose()?,
             rcs: opt(pdb || quota || rc).map(|()| f.informer()).transpose()?,
             endpoints: opt(ep).map(|()| f.informer()).transpose()?,
-            node_leases: opt(on(ControllerName::NodeLifecycle))
+            node_leases: opt(on(ControllerName::NodeLifecycle) || lb_leases)
                 .map(|()| {
+                    // Listed as node-lifecycle when it runs, else as the
+                    // load-balancer controller (both may read node Leases).
+                    let reader = if on(ControllerName::NodeLifecycle) {
+                        ControllerName::NodeLifecycle
+                    } else {
+                        ControllerName::ServiceLb
+                    };
                     f.informer_with(
                         InformerConfig::default()
-                            .with_request_context(cfg.request_for(ControllerName::NodeLifecycle))
+                            .with_request_context(cfg.request_for(reader))
                             .with_scope(NamespaceScope::namespaced(
                                 NODE_LEASE_NAMESPACE.to_owned(),
                             )),
@@ -1310,6 +1331,7 @@ where
                     build_conformance(name, &ctrl_ctx, config, inf, cfg)?
                 }
                 ControllerName::PodGarbageCollector => build_pod_gc(ctrl_ctx, config, inf, cfg)?,
+                ControllerName::ServiceLb => build_service_lb(ctrl_ctx, config, inf, cfg)?,
                 ControllerName::StorageVersionMigrator => {
                     let svms = inf.svms.as_ref().ok_or_else(|| missing_informer(name))?;
                     let m = StorageVersionMigrator::new(ctrl_ctx, svms, cfg.registry.clone());
@@ -1750,6 +1772,45 @@ where
     let mut e = entry_arc(ControllerName::PodGarbageCollector, ctrl);
     e.kick = Some(Arc::new(move || {
         kick.enqueue(ObjectKey::cluster(crate::podgc::PASS_KEY));
+    }));
+    Ok(e)
+}
+
+fn build_service_lb<C, F>(
+    ctx: ControllerContext<C, ManagerWriteSink<C, F>>,
+    config: ControllerConfig,
+    inf: &Informers,
+    cfg: &ControllerManagerConfig,
+) -> Result<Entry, ControllerError>
+where
+    C: RkClient + Clone + 'static,
+    F: FencedCollectionWriteClient + Clone + 'static,
+{
+    let leases = if cfg.service_lb.mode == LbMode::L2 {
+        Some(
+            inf.workloads
+                .node_leases
+                .as_ref()
+                .ok_or_else(|| missing_informer(ControllerName::ServiceLb))?,
+        )
+    } else {
+        None
+    };
+    let r = ServiceLbController::new(
+        ctx,
+        cfg.service_lb.clone(),
+        &inf.svcs,
+        &inf.nodes,
+        &inf.slices,
+        leases,
+    );
+    let reprime = r.reprime_hook();
+    let ctrl = r.into_controller(config, &inf.svcs, &inf.nodes, &inf.slices, leases)?;
+    let kick = Arc::clone(&ctrl);
+    let mut e = entry_arc(ControllerName::ServiceLb, ctrl);
+    e.pre_term = Some(reprime);
+    e.kick = Some(Arc::new(move || {
+        kick.enqueue(ObjectKey::cluster(crate::servicelb::PASS_KEY));
     }));
     Ok(e)
 }

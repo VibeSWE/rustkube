@@ -96,6 +96,7 @@ pub mod resourcequota;
 pub mod rootca;
 pub mod satoken;
 pub mod serviceaccount;
+pub mod servicelb;
 pub mod shadow;
 pub mod sink;
 pub mod storage;
@@ -134,6 +135,7 @@ pub use resource::{ApiKind, Kube};
 pub use resourceclaim::{ResourceClaimController, ResourceClaimInformers, ResourceClaimKey};
 pub use rootca::RootCaPublisher;
 pub use serviceaccount::ServiceAccountController;
+pub use servicelb::{ServiceLbConfig, ServiceLbController};
 pub use sink::{DeleteCollectionSink, FencedCollectionWriteClient, ManagerWriteSink, NoFencing};
 pub use storage::{
     AttachDetachController, PersistentVolumeController, PvProtectionController,
