@@ -1,11 +1,7 @@
-# Branch-only verify runner (DO NOT LAND) for the W1 storage fixes:
-#   A t3/storage-fix-missing-class-binding (rk-controller-manager PV binder: object-less class -> Immediate)
-#   B t3/storage-fix-local-pv-source (rk-kubelet: hostPath / local PVs bound as host paths)
-#   E t3/storage-fix-emptydir-fsgroup (rk-kubelet: emptyDir root takes the pod fsGroup + setgid)
-# Each push runs only the fixes listed in the matrices (A and B were proven by runs 48716044487 /
-# 48717135556; A again at its pvexpand flake fix 7aee1bef).
-# verify-crate (fmt, xtask ci-fast, clippy --all-targets -D warnings, nextest + doctests) at each fix,
-# and a negative control per fix whose new assertions must FAIL without the behaviour change.
+# Branch-only verify runner (DO NOT LAND) for t3/storage-fix-fsgroup-ready-window (rk-kubelet:
+# an emptyDir's ready marker never outlives an unfinished setup; reuse needs the fsGroup root).
+# verify-crate rk-kubelet, the root-only memory test in a private mount namespace, and three
+# negative controls whose new assertions must FAIL without the behaviour change.
 name: storage fixes verify
 
 on:
@@ -25,23 +21,18 @@ env:
   CARGO_TERM_COLOR: never
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
-  FIX_A: 7aee1bef1c3defd540015dc185eb7c44ff2727c6
-  FIX_B: 1be1a801d0c3af975b28817a2f83b85c6f3f5a09
-  FIX_E: 4808c45862a8451c71eebd27143e090ec3ba03d2
+  FIX: 7ece13835ec8cb5f83aa246793972ac04799870b
+  ROOT_TESTS: >-
+    volumes::memory_empty_dir_ready_window_is_walked_again_as_root
+    volumes::empty_dir_reuse_requires_the_fs_group_on_the_root
+    volumes::empty_dir_ready_marker_goes_before_a_setup_that_is_not_a_reuse
+    volumes::empty_dir_ownership_is_applied_once_across_kubelet_restarts
 
 jobs:
   verify:
-    name: verify ${{ matrix.fix }} (${{ matrix.pkg }})
+    name: verify rk-kubelet (+ root tests)
     runs-on: ubuntu-24.04
     timeout-minutes: 170
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - fix: F
-            pkg: rk-kubelet
-          - fix: F
-            pkg: rk-projected
     steps:
       - name: Free runner disk and add swap
         run: |
@@ -49,7 +40,7 @@ jobs:
           sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
       - uses: actions/checkout@v4
         with:
-          ref: ${{ matrix.fix == 'A' && env.FIX_A || startsWith(matrix.fix, 'B') && env.FIX_B || env.FIX_E }}
+          ref: ${{ env.FIX }}
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -57,37 +48,45 @@ jobs:
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-      - name: verify-crate.sh
+      - name: verify-crate.sh rk-kubelet
         env:
           CARGO_BUILD_JOBS: "2"
-          PKG: ${{ matrix.pkg }}
         run: |
           git log --oneline -1
-          ./scripts/verify-crate.sh "$PKG"
-      - name: privileged tmpfs emptyDir tests (as root, must not skip)
-        if: matrix.pkg == 'rk-projected'
+          ./scripts/verify-crate.sh rk-kubelet
+      - name: fsGroup emptyDir tests as root in a private mount namespace (must not skip)
         env:
           CARGO_BUILD_JOBS: "2"
         run: |
-          set -eux
-          cargo test --locked -p rk-projected --test suite --no-run --message-format=json \
+          set -euxo pipefail
+          cargo test --locked -p rk-kubelet --test suite --no-run --message-format=json \
             | jq -r 'select(.reason == "compiler-artifact" and .target.kind == ["test"]) | .executable' > bin.txt
           bin=$(head -1 bin.txt); test -x "$bin"
-          sudo env RK_REQUIRE_PRIVILEGED=1 "$bin" --exact volumes::empty_dir_memory_is_size_capped_tmpfs volumes::empty_dir_root_mode_follows_the_medium --test-threads 1 | tee priv.log
-          grep -q "2 passed" priv.log
+          sudo unshare -m --propagation private env RK_REQUIRE_PRIVILEGED=1 "$bin" --exact $ROOT_TESTS --test-threads 1 2>&1 | tee priv.log
+          grep -q "test result: ok. 4 passed" priv.log
+          if grep -q SKIP priv.log; then exit 1; fi
 
   negative-control:
-    name: negative control ${{ matrix.fix }} (new assertions must FAIL)
+    name: negative control ${{ matrix.control }} (new assertions must FAIL)
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     strategy:
       fail-fast: false
+      max-parallel: 3
       matrix:
         include:
-          - fix: F
-            pkg: rk-kubelet
-            test: empty_dir_ownership_is_applied_once_across_kubelet_restarts
-            expect: "a restart does not walk fsGroup ownership again"
+          - control: a
+            test: empty_dir_ready_marker_goes_before_a_setup_that_is_not_a_reuse
+            root: "0"
+            expect: "the ready marker went before the failed setup"
+          - control: b
+            test: empty_dir_reuse_requires_the_fs_group_on_the_root
+            root: "0"
+            expect: "a root without setgid is not reused"
+          - control: b
+            test: memory_empty_dir_ready_window_is_walked_again_as_root
+            root: "1"
+            expect: "a ready tmpfs whose root lacks the fsGroup is walked again"
     steps:
       - name: Free runner disk and add swap
         run: |
@@ -95,79 +94,43 @@ jobs:
           sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
       - uses: actions/checkout@v4
         with:
-          ref: ${{ matrix.fix == 'A' && env.FIX_A || startsWith(matrix.fix, 'B') && env.FIX_B || env.FIX_E }}
-          fetch-depth: 0
+          ref: ${{ env.FIX }}
       - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
       - name: Revert the behaviour, keep the new tests
         env:
-          FIX: ${{ matrix.fix }}
+          CONTROL: ${{ matrix.control }}
         run: |
           set -eux
-          if [ "$FIX" = F ]; then
-            # Keep the marker writes, never honour them: every restart sets up again.
-            f=crates/rk-kubelet/src/volumes.rs
-            grep -q '^ *let ready = volume_marked(markers.empty_dir_ready, name)?;$' "$f"
-            sed -i 's#^\( *\)let ready = volume_marked(markers.empty_dir_ready, name)?;$#\1let ready = volume_marked(markers.empty_dir_ready, name)? \&\& false;#' "$f"
-            grep -n 'let ready = ' "$f"
-          elif [ "$FIX" = B-ro ]; then
-            # Keep classification and plans, drop only the claim's readOnly at the mounts.
-            f=crates/rk-kubelet/src/volumes.rs
-            grep -q '^ *|| vols\.read_only\.contains(&vm\.name);$' "$f"
-            sed -i 's#^\( *\)|| vols\.read_only\.contains(&vm\.name);$#\1;#' "$f"
-            if grep -q 'vols\.read_only\.contains(&vm\.name)' "$f"; then exit 1; fi
-            git diff -- "$f"
-          elif [ "$FIX" = E2 ]; then
-            # The memory root goes back to mode=0777; the new const fn stays for the test.
-            f=crates/rk-projected/src/emptydir.rs
-            grep -q 'setup_volume_dir(parent, name, medium, empty_dir_mode(medium))' "$f"
-            sed -i 's|setup_volume_dir(parent, name, medium, empty_dir_mode(medium))|setup_volume_dir(parent, name, medium, EMPTY_DIR_MODE)|' "$f"
-          elif [ "$FIX" = E ]; then
-            # Keep the new field (the test needs it), drop only the ownership walk.
-            f=crates/rk-kubelet/src/volumes.rs
-            grep -q 'if let Some(gid) = \*fs_group {' "$f"
-            sed -i 's|if let Some(gid) = \*fs_group {|if let Some(gid) = fs_group.filter(\|_\| false) {|' "$f"
-          elif [ "$FIX" = A ]; then
-            # The whole production change goes; the test only uses the fake API server.
-            git checkout HEAD~1 -- crates/rk-controller-manager/src
+          f=crates/rk-kubelet/src/volumes.rs
+          if [ "$CONTROL" = a ]; then
+            # (a) the ready marker is never removed before / after a setup that is not a reuse.
+            test "$(grep -c '^ *unmark_volume(markers.empty_dir_ready, name)?;$' "$f")" = 2
+            sed -i '/^ *unmark_volume(markers.empty_dir_ready, name)?;$/d' "$f"
           else
-            # Keep the new types (the test needs them), drop only the behaviour: a plain
-            # hostPath / local PV is Unsupported again, as before the fix.
-            f=crates/rk-kubelet/src/volumes.rs
-            grep -q 'Ok(None) => host_path_claim(pv_name, pv),' "$f"
-            sed -i 's|Ok(None) => host_path_claim(pv_name, pv),|Ok(None) => ClaimSource::Unsupported(format!("persistentvolume {pv_name} is not a CSI or local-path volume")),|' "$f"
-            sed -i 's|^fn host_path_claim(|#[allow(dead_code)]\nfn host_path_claim(|' "$f"
+            # (b) reuse no longer checks the fsGroup root.
+            grep -q '^    let Some(gid) = fs_group else {$' "$f"
+            sed -i 's#^    let Some(gid) = fs_group else {$#    let Some(gid) = fs_group.filter(|_| false) else {#' "$f"
           fi
-          git diff --stat
+          git diff -- "$f"
       - name: The new test fails
         env:
-          CARGO_TERM_COLOR: never
-          FIX: ${{ matrix.fix }}
           CARGO_BUILD_JOBS: "2"
-          PKG: ${{ matrix.pkg }}
           TEST: ${{ matrix.test }}
+          ROOT: ${{ matrix.root }}
           EXPECT: ${{ matrix.expect }}
         run: |
           set +e
-          if [ "$FIX" = E2 ]; then
-            # The tmpfs test needs root: run the suite binary itself, as root.
-            cargo test --locked -p rk-projected --test suite --no-run --message-format=json \
-              | jq -r 'select(.reason == "compiler-artifact" and .target.kind == ["test"]) | .executable' > bin.txt
-            bin=$(head -1 bin.txt); test -x "$bin"
-            sudo env RK_REQUIRE_PRIVILEGED=1 "$bin" --exact "volumes::$TEST" > raw.log 2>&1
-            # libtest output in nextest's line shape, for the counting below.
-            sed -e "s|^test volumes::$TEST \.\.\. ok|        PASS [ libtest ] $TEST|" \
-                -e "s|^test volumes::$TEST \.\.\. FAILED|        FAIL [ libtest ] $TEST|" raw.log > nc.log
+          cargo test --locked -p rk-kubelet --test suite --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.kind == ["test"]) | .executable' > bin.txt
+          bin=$(head -1 bin.txt); test -x "$bin" || { echo "no test binary"; exit 1; }
+          if [ "$ROOT" = 1 ]; then
+            sudo unshare -m --propagation private env RK_REQUIRE_PRIVILEGED=1 "$bin" --exact "volumes::$TEST" > nc.log 2>&1
           else
-            cargo nextest run --locked -p "$PKG" --no-fail-fast -E "test(/$TEST/)" > nc.log 2>&1
+            "$bin" --exact "volumes::$TEST" > nc.log 2>&1
           fi
-          grep -E '^\s+(PASS|FAIL) \[|panicked at|assertion|timed out|left:|right:' nc.log | sort -u | head -40
-          passed=$(grep -cE '^\s+PASS \[' nc.log)
-          failed=$(grep -E '^\s+FAIL \[' nc.log | awk '{print $NF}' | sort -u | wc -l)
-          echo "passed=$passed failed_distinct=$failed"
-          if [ "$passed" = 0 ] && [ "$failed" = 1 ] && grep -Eq "$EXPECT" nc.log; then
+          grep -E '^test |panicked at|left|right|assertion|SKIP|test result' nc.log | head -20
+          if grep -q "^test volumes::$TEST ... FAILED" nc.log && grep -q "test result: FAILED. 0 passed; 1 failed" nc.log \
+             && grep -qF "$EXPECT" nc.log; then
             echo "NEGATIVE CONTROL OK"; exit 0
           fi
           tail -60 nc.log; echo "NEGATIVE CONTROL BROKEN"; exit 1
