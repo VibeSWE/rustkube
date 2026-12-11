@@ -1098,6 +1098,7 @@ fn mount_spec_with_fd_as(m: &Mount, pass_fd: bool) -> Result<(MountSpec, Option<
                 propagation: m.propagation,
                 devices: false,
                 source_fd: true,
+                read_only_non_recursive: m.read_only && m.read_only_non_recursive,
             },
             Some(verified),
         ));
@@ -1129,6 +1130,7 @@ fn mount_spec_with_fd_as(m: &Mount, pass_fd: bool) -> Result<(MountSpec, Option<
             propagation: m.propagation,
             devices: false,
             source_fd: false,
+            read_only_non_recursive: m.read_only && m.read_only_non_recursive,
         },
         None,
     ))
@@ -3590,12 +3592,14 @@ impl PodRuntime for RtPodRuntime {
         is_native_handler(runtime_handler)
     }
 
-    /// F-287: every read-only volume `rustkube-rt` binds is recursively
+    /// F-287: every read-only volume `rustkube-rt` binds without
+    /// [`rk_kubelet::runtime::Mount::read_only_non_recursive`] (F-291: set
+    /// only for `recursiveReadOnly` unset / `Disabled`) is recursively
     /// read-only. The recursive clone's root and each submount it carries
     /// are remounted `ro` and verified from the trusted mountinfo (fail
     /// closed, `launch::harden_volume_tree`), and propagation is refused
-    /// on a read-only mount, so no submount arrives later
-    /// (`launch` test `read_only_volume_makes_the_submounts_it_carries_read_only`).
+    /// on a read-only mount, so no submount arrives later (`launch` test
+    /// `read_only_volume_submounts_follow_the_recursive_read_only_mode`).
     fn supports_recursive_read_only_for_handler(&self, runtime_handler: &str) -> bool {
         is_native_handler(runtime_handler)
     }
@@ -4096,6 +4100,7 @@ mod tests {
             create_missing_sub_path: false,
             is_host_path: true,
             propagation: Default::default(),
+            read_only_non_recursive: false,
         };
         let e = mount_spec(&m).expect_err("missing hostPath subPath");
         assert_eq!(e.kind(), ErrorKind::Config);
@@ -4125,6 +4130,7 @@ mod tests {
             create_missing_sub_path: false,
             is_host_path: false,
             propagation,
+            read_only_non_recursive: false,
         };
         for p in [P::None, P::HostToContainer, P::Bidirectional] {
             assert_eq!(
@@ -4223,6 +4229,7 @@ mod tests {
             create_missing_sub_path: false,
             is_host_path: false,
             propagation: P::HostToContainer,
+            read_only_non_recursive: false,
         }];
         let e = rt
             .create_container(&cfg)
@@ -4287,6 +4294,7 @@ mod tests {
             create_missing_sub_path: false,
             is_host_path: false,
             propagation: Default::default(),
+            read_only_non_recursive: false,
         };
         let (specs, fds) =
             prepare_mounts(Some(vroot.as_path()), std::slice::from_ref(&m)).expect("passed");
@@ -4296,11 +4304,30 @@ mod tests {
         };
         assert_eq!(Path::new(&spec.source_root), vol);
         assert!(spec.read_only && !spec.host_path && !spec.source_fd && !spec.devices);
+        assert!(!spec.read_only_non_recursive);
         assert_eq!(spec.root_identity, Some((meta.dev(), meta.ino())));
         assert!(
             !vroot.join(pod.as_str()).join(LEGACY_STAGING_DIR).exists(),
             "nothing staged"
         );
+        // F-291: the kubelet's non-recursive read-only bind reaches rt as
+        // asked, and never on a writable bind.
+        for (read_only, want) in [(true, true), (false, false)] {
+            let nr = Mount {
+                read_only,
+                read_only_non_recursive: true,
+                ..m.clone()
+            };
+            let (specs, _) =
+                prepare_mounts(Some(vroot.as_path()), std::slice::from_ref(&nr)).expect("passed");
+            let [spec] = specs.as_slice() else {
+                panic!("one mount: {specs:?}");
+            };
+            assert_eq!(
+                (spec.read_only, spec.read_only_non_recursive),
+                (read_only, want)
+            );
+        }
         std::fs::remove_dir_all(&base).ok();
     }
 
@@ -4332,6 +4359,7 @@ mod tests {
             create_missing_sub_path: false,
             is_host_path,
             propagation,
+            read_only_non_recursive: false,
         };
         let mountinfo_before = std::fs::read_to_string("/proc/self/mountinfo").expect("mountinfo");
         for p in [P::None, P::HostToContainer, P::Bidirectional] {
@@ -4398,6 +4426,7 @@ mod tests {
             create_missing_sub_path: false,
             is_host_path: false,
             propagation: Default::default(),
+            read_only_non_recursive: false,
         };
         let roots = (Some(vroot.as_path()), Some(csi.as_path()));
 
@@ -4490,6 +4519,7 @@ mod tests {
             create_missing_sub_path: false,
             is_host_path,
             propagation: Default::default(),
+            read_only_non_recursive: false,
         };
         let dev = mount("/dev", true);
         let cache = mount("/var/cache/seaweedfs", false);
@@ -4582,6 +4612,7 @@ mod tests {
                 create_missing_sub_path: false,
                 is_host_path: true,
                 propagation: Default::default(),
+                read_only_non_recursive: false,
             },
             Mount {
                 host_path: results.clone(),
@@ -4594,6 +4625,7 @@ mod tests {
                 create_missing_sub_path: true,
                 is_host_path: false,
                 propagation: Default::default(),
+                read_only_non_recursive: false,
             },
             Mount {
                 host_path: sym_host.clone(),
@@ -4606,6 +4638,7 @@ mod tests {
                 create_missing_sub_path: false,
                 is_host_path: true,
                 propagation: Default::default(),
+                read_only_non_recursive: false,
             },
         ];
 
@@ -5241,6 +5274,7 @@ mod tests {
             create_missing_sub_path: false,
             is_host_path: false,
             propagation: Default::default(),
+            read_only_non_recursive: false,
         });
         let e = container_spec(&cfg).expect_err("unpinned mount");
         assert_eq!(e.kind(), ErrorKind::Volume, "unpinned mounts fail closed");
@@ -5647,6 +5681,7 @@ mod tests {
             create_missing_sub_path: false,
             is_host_path: false,
             propagation: P::HostToContainer,
+            read_only_non_recursive: false,
         }];
         let e = rt
             .create_container(&cfg)

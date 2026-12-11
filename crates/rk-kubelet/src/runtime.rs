@@ -407,6 +407,15 @@ pub struct Mount {
     /// A propagating mount is never staged ([`Self::stage_host_path`]
     /// refuses it): runtimes clone it from the pinned source itself.
     pub propagation: MountPropagation,
+    /// F-291 (upstream parity for `recursiveReadOnly` unset or `Disabled`,
+    /// [`crate::volumes::container_mounts`]): a [`Self::read_only`] bind
+    /// whose own mount point is read-only while the submounts it carries
+    /// keep their own flags. `false` (and always for `Enabled` or a
+    /// supported `IfPossible`, [`crate::volumes::resolve_recursive_read_only`])
+    /// keeps the recursively read-only bind. Never set without `read_only`.
+    /// A runtime that cannot bind non-recursively keeps the recursive (stronger)
+    /// bind, so the requested `ro` is never weakened on the mount point.
+    pub read_only_non_recursive: bool,
 }
 
 /// Permission bits a created `subPath` component inherits from its volume

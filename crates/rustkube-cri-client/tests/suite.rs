@@ -1017,6 +1017,7 @@ fn container(uid: &str, name: &str, log_root: &Path) -> ContainerConfig {
             create_missing_sub_path: true,
             is_host_path: false,
             propagation: Default::default(),
+            read_only_non_recursive: false,
         }],
         security: SecurityConfig {
             uid: 1000,

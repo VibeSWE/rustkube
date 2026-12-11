@@ -2013,6 +2013,7 @@ mod tests {
             propagation: Default::default(),
             devices: false,
             source_fd: false,
+            read_only_non_recursive: false,
         };
         let mut s = spec();
         s.rootfs = "/rootfs".into();
@@ -2075,6 +2076,7 @@ mod tests {
             propagation: p,
             devices: false,
             source_fd: false,
+            read_only_non_recursive: false,
         };
         let mut s = spec();
         s.rootfs = "/rootfs".into();
@@ -2153,6 +2155,7 @@ mod tests {
             propagation: rk_mount::MountPropagation::None,
             devices,
             source_fd: false,
+            read_only_non_recursive: false,
         };
         let all = crate::launch::PRIVILEGED_CAPS;
         let mut s = spec();
@@ -2290,6 +2293,7 @@ mod tests {
             propagation: Default::default(),
             devices: false,
             source_fd: false,
+            read_only_non_recursive: false,
         }];
         let vr = Some(Path::new("/var/lib/rk/kubelet/pods"));
         // Path-based hostPath without a passed fd is ALWAYS rejected (no exemption).

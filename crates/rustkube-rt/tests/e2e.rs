@@ -569,6 +569,7 @@ fn vol_mount(src: &Path, sub: &str, dst: &str, ro: bool) -> rustkube_rt::api::Mo
         propagation: Default::default(),
         devices: false,
         source_fd: false,
+        read_only_non_recursive: false,
     }
 }
 

@@ -509,8 +509,25 @@ impl Client {
     ///
     /// # Errors
     /// See [`Self::call`].
-    pub fn create_container(&mut self, spec: ContainerSpec) -> io::Result<()> {
+    pub fn create_container(&mut self, mut spec: ContainerSpec) -> io::Result<()> {
+        self.fit_mounts_to_peer(&mut spec)?;
         self.call_ok(Request::CreateContainer(Box::new(spec)))
+    }
+
+    /// F-291: a pre-v4 `rustkube-rt` refuses
+    /// [`api::MountSpec::read_only_non_recursive`] (an unknown mount flag
+    /// bit), so against one the bit is cleared and the bind stays
+    /// recursively read-only: the stronger mode, never a weaker one.
+    fn fit_mounts_to_peer(&mut self, spec: &mut ContainerSpec) -> io::Result<()> {
+        if spec.mounts.iter().any(|m| m.read_only_non_recursive) {
+            self.ensure_negotiated()?;
+            if self.proto < api::API_VERSION_V4 {
+                for m in &mut spec.mounts {
+                    m.read_only_non_recursive = false;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// `CreateContainer` carrying pinned mount source fds over `SCM_RIGHTS`
@@ -524,9 +541,10 @@ impl Client {
     /// [`io::ErrorKind::Unsupported`] against a pre-v3 runtime, or as [`Self::call`].
     pub fn create_container_with_fds(
         &mut self,
-        spec: ContainerSpec,
+        mut spec: ContainerSpec,
         fds: &[BorrowedFd<'_>],
     ) -> io::Result<()> {
+        self.fit_mounts_to_peer(&mut spec)?;
         let needs_v3 = !fds.is_empty() || spec.mounts.iter().any(|m| m.source_fd);
         if needs_v3 {
             self.ensure_negotiated()?;
@@ -2118,5 +2136,91 @@ mod tests {
         assert_eq!(client.proto_version(), API_VERSION_V3);
         drop(client);
         assert_eq!(srv_v3.join().unwrap(), 1);
+    }
+
+    /// F-291: a v4 runtime receives the non-recursive read-only bit as
+    /// sent; against a v3 runtime (which would refuse the unknown bit) the
+    /// client clears it, so the bind stays recursively read-only.
+    #[test]
+    fn create_container_keeps_non_recursive_read_only_only_for_v4_peers() {
+        use crate::api::{API_VERSION_V3, API_VERSION_V4, MountSpec};
+
+        let peer = |api_version: u8| {
+            let (a, b) = socketpair(
+                AddressFamily::UNIX,
+                SocketType::SEQPACKET,
+                SocketFlags::CLOEXEC,
+                None,
+            )
+            .unwrap();
+            let srv = std::thread::spawn(move || {
+                let mut rbuf = Vec::new();
+                let mut wbuf = Vec::new();
+                let mut got = Vec::new();
+                while let Ok(Some((n, _))) = transport::recv_frame(&b, &mut rbuf) {
+                    let (_, Frame::Request { req_id, req }) =
+                        api::decode_frame_version(&rbuf[..n]).unwrap()
+                    else {
+                        panic!("expected request");
+                    };
+                    let resp = match req {
+                        Request::Version => Response::Version {
+                            api: api_version,
+                            anchor_proto: 1,
+                            generation: 1,
+                            pid: 1,
+                            exit_info: String::new(),
+                            resource_update: false,
+                        },
+                        Request::CreateContainer(spec) => {
+                            got = spec
+                                .mounts
+                                .iter()
+                                .map(|m| (m.read_only, m.read_only_non_recursive))
+                                .collect();
+                            Response::Ok
+                        }
+                        other => panic!("unexpected req: {other:?}"),
+                    };
+                    assert!(api::encode_frame_version(
+                        &mut wbuf,
+                        API_VERSION_V1,
+                        &Frame::Response { req_id, resp }
+                    ));
+                    transport::send_frame(&b, &wbuf, &[]).unwrap();
+                }
+                got
+            });
+            (client_from_fd(a), srv)
+        };
+        let mount = |non_recursive: bool| MountSpec {
+            source_root: "/v/pods/p/volumes/x".into(),
+            container_path: "/mnt".into(),
+            read_only: true,
+            root_identity: Some((1, 2)),
+            read_only_non_recursive: non_recursive,
+            ..MountSpec::default()
+        };
+        let spec = ContainerSpec {
+            id: Some(ContainerId::new("c-rro").unwrap()),
+            pod_uid: Some(PodUid::new("p-rro").unwrap()),
+            argv: vec!["/bin/true".into()],
+            rootfs: "/r".into(),
+            mounts: vec![mount(true), mount(false)],
+            ..ContainerSpec::default()
+        };
+        for (api_version, want) in [
+            (API_VERSION_V4, vec![(true, true), (true, false)]),
+            (API_VERSION_V3, vec![(true, false), (true, false)]),
+        ] {
+            let (mut client, srv) = peer(api_version);
+            client.create_container(spec.clone()).unwrap();
+            drop(client);
+            assert_eq!(srv.join().unwrap(), want, "peer api v{api_version}");
+            let (mut client, srv) = peer(api_version);
+            client.create_container_with_fds(spec.clone(), &[]).unwrap();
+            drop(client);
+            assert_eq!(srv.join().unwrap(), want, "peer api v{api_version}, fds");
+        }
     }
 }

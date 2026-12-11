@@ -377,6 +377,7 @@ pub fn launch_spec(
                     propagation: m.propagation,
                     devices: m.devices,
                     source_fd: m.source_fd,
+                    read_only_non_recursive: m.read_only_non_recursive,
                 })
                 .collect()
         } else {
@@ -2594,6 +2595,7 @@ mod tests {
                 propagation: Default::default(),
                 devices: false,
                 source_fd: false,
+                read_only_non_recursive: false,
             },
             crate::api::MountSpec {
                 source_root: "/v/pods/u/volumes/kubernetes.io~empty-dir/d".into(),
@@ -2606,6 +2608,7 @@ mod tests {
                 propagation: Default::default(),
                 devices: false,
                 source_fd: false,
+                read_only_non_recursive: false,
             },
         ];
         let mut ls = launch_spec(&with_mounts, id, Isolation::Full, None, None);
@@ -2650,6 +2653,7 @@ mod tests {
                 propagation: Default::default(),
                 devices: false,
                 source_fd: false,
+                read_only_non_recursive: false,
             }],
             ..ContainerSpec::default()
         };

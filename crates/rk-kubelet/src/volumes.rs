@@ -2191,7 +2191,9 @@ pub fn check_recursive_read_only(c: &v1::Container, supports_rro: bool) -> Resul
 }
 
 /// Maps a container's `volumeMounts` onto runtime [`Mount`]s. Volumes in
-/// `read_only` ([`forced_read_only`]) are always bound read-only.
+/// `read_only` ([`forced_read_only`]) are always bound read-only; a
+/// read-only bind is non-recursive ([`Mount::read_only_non_recursive`])
+/// unless the mount asks for `recursiveReadOnly` (F-291).
 /// `user_namespaced` is the pod's `hostUsers: false`
 /// ([`validate_mount_propagation`]).
 ///
@@ -2249,6 +2251,12 @@ pub fn container_mounts(
                 create_missing_sub_path: vols.kubelet_managed.contains(&vm.name) && !image,
                 is_host_path: vols.host_paths.contains(&vm.name),
                 propagation,
+                // F-291: upstream binds `recursiveReadOnly` unset / `Disabled`
+                // read-only on the mount point only (`Enabled` / `IfPossible`
+                // were resolved by `check_recursive_read_only` and stay
+                // recursive on the native runtime, which supports both).
+                read_only_non_recursive: effective_ro
+                    && matches!(vm.recursive_read_only.as_deref(), None | Some("Disabled")),
             })
         })
         .collect()

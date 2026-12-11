@@ -420,6 +420,7 @@ fn whole_file_host_path_binds_with_an_empty_sub_path() {
         create_missing_sub_path: false,
         is_host_path: true,
         propagation: Default::default(),
+        read_only_non_recursive: false,
     };
     let fd = mount("").open_source().expect("whole-file bind source");
     let got = std::fs::File::from(fd).metadata().expect("fstat");
@@ -472,6 +473,7 @@ fn sub_paths_resolve_beneath_the_pinned_volume_root_only() {
         create_missing_sub_path: vols.kubelet_managed.contains("data"),
         is_host_path: false,
         propagation: Default::default(),
+        read_only_non_recursive: false,
     };
     assert!(
         vols.kubelet_managed.contains("data"),
@@ -641,6 +643,7 @@ fn writable_sub_path_is_never_created_beneath_a_host_path_root() {
         create_missing_sub_path: false,
         is_host_path: true,
         propagation: Default::default(),
+        read_only_non_recursive: false,
     };
     assert_eq!(
         hand.open_source().map_err(|e| e.kind()).err(),
@@ -708,6 +711,7 @@ fn nested_writable_sub_path_creation_preserves_setgid() {
         create_missing_sub_path: true,
         is_host_path: false,
         propagation: Default::default(),
+        read_only_non_recursive: false,
     };
     m.open_source().expect("nested subPath auto-mkdir");
     for p in ["a", "a/b", "a/b/c"] {
@@ -2571,4 +2575,76 @@ fn recursive_read_only_resolves_like_upstream() {
         let got = resolve(&m, supported).map_err(|e| e.detail().to_owned());
         assert_eq!(got, want, "{m:?} supported={supported}");
     }
+}
+
+/// F-291 (upstream node e2e `mount_rro_linux_test.go` `/mnt-rro-disabled`
+/// and `/mnt-ro`, whose submounts stay writable): a read-only mount with
+/// `recursiveReadOnly` unset or `Disabled` (also a volume the kubelet
+/// forces read-only) asks the runtime for a non-recursive read-only bind;
+/// `Enabled` / `IfPossible` keep the recursive one, and a writable mount
+/// never carries the flag.
+#[test]
+fn container_mounts_bind_read_only_non_recursively_unless_rro_is_requested() {
+    use rk_kubelet::volumes::{VolumeKind, VolumePlan, container_mounts};
+    let root = scratch("rro-mode");
+    let names = [
+        "rro",
+        "rro-if-possible",
+        "rro-disabled",
+        "ro",
+        "rw",
+        "forced",
+    ];
+    let plans = names
+        .iter()
+        .map(|n| VolumePlan {
+            name: (*n).to_owned(),
+            kind: VolumeKind::EmptyDir {
+                memory: false,
+                size_limit: None,
+            },
+        })
+        .collect::<Vec<_>>();
+    let mgr = HostVolumeManager::new(&root, false);
+    let vols = mgr.setup("pod-rro-mode", &plans).expect("setup");
+    let vm = |name: &str, ro: bool, rro: Option<&str>| v1::VolumeMount {
+        name: name.to_owned(),
+        mount_path: format!("/mnt-{name}"),
+        read_only: ro,
+        recursive_read_only: rro.map(str::to_owned),
+        ..v1::VolumeMount::default()
+    };
+    let mut c = container("test");
+    c.volume_mounts = vec![
+        vm("rro", true, Some("Enabled")),
+        vm("rro-if-possible", true, Some("IfPossible")),
+        vm("rro-disabled", true, Some("Disabled")),
+        vm("ro", true, None),
+        vm("rw", false, None),
+        vm("forced", false, None),
+    ];
+    let forced = std::collections::BTreeSet::from(["forced".to_owned()]);
+    let mounts = container_mounts(&c, &vols, &forced, false, &str::to_owned).expect("mounts");
+    let got = mounts
+        .iter()
+        .map(|m| {
+            (
+                m.container_path.as_str(),
+                m.read_only,
+                m.read_only_non_recursive,
+            )
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        got,
+        [
+            ("/mnt-rro", true, false),
+            ("/mnt-rro-if-possible", true, false),
+            ("/mnt-rro-disabled", true, true),
+            ("/mnt-ro", true, true),
+            ("/mnt-rw", false, false),
+            ("/mnt-forced", true, true),
+        ]
+    );
+    std::fs::remove_dir_all(&root).ok();
 }

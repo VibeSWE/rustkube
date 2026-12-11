@@ -28,8 +28,12 @@ pub const API_VERSION_V2: u8 = 2;
 /// Wire protocol version 3 (supports `SCM_RIGHTS` pinned mount source fds on
 /// `CreateContainer` via [`MountSpec::source_fd`] / [`MOUNT_FLAG_SOURCE_FD`]).
 pub const API_VERSION_V3: u8 = 3;
+/// Wire protocol version 4 (F-291: accepts [`MountSpec::read_only_non_recursive`]
+/// / [`MOUNT_FLAG_RO_NON_RECURSIVE`]; the client clears that bit, keeping the
+/// recursive read-only bind, against an older runtime).
+pub const API_VERSION_V4: u8 = 4;
 /// Highest API version supported by this build.
-pub const API_VERSION: u8 = API_VERSION_V3;
+pub const API_VERSION: u8 = API_VERSION_V4;
 /// Max frame size (header + body).
 pub const MAX_FRAME: usize = 128 * 1024;
 /// Header size.
@@ -205,8 +209,8 @@ pub struct MountSpec {
     pub container_path: String,
     /// Remount the bind target read-only (`MS_BIND | MS_REMOUNT | MS_RDONLY`,
     /// inherited `nosuid`/`nodev`/`noexec` preserved), always enforced on
-    /// the pinned mount itself and every nested submount it carries (also
-    /// under `/dev` and `/proc`).
+    /// the pinned mount itself and, unless [`Self::read_only_non_recursive`],
+    /// every nested submount it carries (also under `/dev` and `/proc`).
     pub read_only: bool,
     /// `sub_path` may traverse symlinks that stay beneath `source_root`
     /// (kubelet-owned atomic-writer volumes only).
@@ -260,6 +264,18 @@ pub struct MountSpec {
     /// [`API_VERSION_V3`] on the control socket. Pre-v3 journal records have
     /// bit 5 clear (`source_fd: false`).
     pub source_fd: bool,
+    /// F-291 (upstream `recursiveReadOnly` unset or `Disabled` on a
+    /// `readOnly` mount): the requested `ro` is enforced on the bind's own
+    /// mount only, while the submounts its recursive clone carries keep their
+    /// own read-write state (still `nodev,nosuid`). Meaningless without
+    /// [`Self::read_only`]: a writable bind ignores it. `false` (every
+    /// released spec) keeps the recursive read-only bind, the stronger mode.
+    ///
+    /// Wire: bit 6 ([`MOUNT_FLAG_RO_NON_RECURSIVE`]) of [`mount_flags`]. An
+    /// older runtime refuses the bit, so [`crate::client::Client`] clears it
+    /// (falling back to the recursive bind) unless the peer speaks
+    /// [`API_VERSION_V4`].
+    pub read_only_non_recursive: bool,
 }
 
 impl MountSpec {
@@ -874,11 +890,11 @@ pub fn encode_frame(out: &mut Vec<u8>, frame: &Frame) -> bool {
 }
 
 /// Encodes a frame into `out` (cleared first) using wire protocol `version`
-/// ([`API_VERSION_V1`]..=[`API_VERSION_V3`]). Returns `false` if `version` is
+/// ([`API_VERSION_V1`]..=[`API_VERSION_V4`]). Returns `false` if `version` is
 /// unsupported, any field was clamped, or the encoded frame exceeds [`MAX_FRAME`].
 pub fn encode_frame_version(out: &mut Vec<u8>, version: u8, frame: &Frame) -> bool {
     out.clear();
-    if !matches!(version, API_VERSION_V1..=API_VERSION_V3) {
+    if !matches!(version, API_VERSION_V1..=API_VERSION_V4) {
         return false;
     }
     let (kind, req_id) = match frame {
@@ -1199,6 +1215,7 @@ pub fn is_legacy_mount_table(mounts: &[MountSpec]) -> bool {
                 && !m.source_fd
                 && m.propagation == rk_mount::MountPropagation::None
                 && !m.devices
+                && !m.read_only_non_recursive
         })
 }
 
@@ -1436,6 +1453,9 @@ fn enc_mounts_body(w: &mut Writer<'_>, mounts: &[MountSpec]) {
 /// passed over `SCM_RIGHTS` with [`Request::CreateContainer`]).
 pub const MOUNT_FLAG_SOURCE_FD: u8 = 1 << 5;
 
+/// Per-mount flags byte bit 6: [`MountSpec::read_only_non_recursive`] (F-291).
+pub const MOUNT_FLAG_RO_NON_RECURSIVE: u8 = 1 << 6;
+
 /// Per-mount flags byte of the tagged mount table: bit 0 =
 /// `subpath_symlinks_beneath` (so `0` / `1` stay byte-identical to the
 /// released bool), bit 1 = [`MountSpec::host_path`] (a strict-bool decoder
@@ -1446,17 +1466,20 @@ pub const MOUNT_FLAG_SOURCE_FD: u8 = 1 << 5;
 /// [`MountSpec::devices`] (`false` keeps every released byte unchanged; an
 /// older runtime refuses the bit instead of silently binding `nodev`), bit 5 =
 /// [`MountSpec::source_fd`] ([`MOUNT_FLAG_SOURCE_FD`]: an older runtime
-/// refuses it instead of opening any host path).
+/// refuses it instead of opening any host path), bit 6 =
+/// [`MountSpec::read_only_non_recursive`] ([`MOUNT_FLAG_RO_NON_RECURSIVE`]:
+/// an older runtime refuses it, never silently weakening anything).
 fn mount_flags(m: &MountSpec) -> u8 {
     u8::from(m.subpath_symlinks_beneath)
         | (u8::from(m.host_path) << 1)
         | (m.propagation.code() << 2)
         | (u8::from(m.devices) << 4)
         | (u8::from(m.source_fd) << 5)
+        | (u8::from(m.read_only_non_recursive) << 6)
 }
 
 /// Mask of every defined [`mount_flags`] bit.
-const MOUNT_FLAGS_MASK: u8 = 0b11_1111;
+const MOUNT_FLAGS_MASK: u8 = 0b111_1111;
 
 /// Encodes exit info (also used by the journal).
 pub fn enc_exit(w: &mut Writer<'_>, e: &ExitInfo) {
@@ -1810,7 +1833,7 @@ fn enc_response(w: &mut Writer<'_>, r: &Response, version: u8) {
 // Decoding
 // ---------------------------------------------------------------------------
 
-/// Decodes one frame (accepting [`API_VERSION_V1`]..=[`API_VERSION_V3`]).
+/// Decodes one frame (accepting [`API_VERSION_V1`]..=[`API_VERSION_V4`]).
 ///
 /// # Errors
 /// Bad magic/version/kind, truncated or malformed body, trailing bytes, oversize.
@@ -1835,7 +1858,7 @@ pub fn decode_frame_version(buf: &[u8]) -> Result<(u8, Frame), DecodeError> {
     if [m0, m1, m2] != FRAME_MAGIC {
         return Err(DecodeError("magic"));
     }
-    if !matches!(ver, API_VERSION_V1..=API_VERSION_V3) {
+    if !matches!(ver, API_VERSION_V1..=API_VERSION_V4) {
         return Err(DecodeError("api version"));
     }
     let req_id = u32::from_le_bytes([r0, r1, r2, r3]);
@@ -2137,6 +2160,7 @@ pub fn dec_mounts_legacy(r: &mut Reader<'_>) -> Result<Vec<MountSpec>, DecodeErr
             propagation: Default::default(),
             devices: false,
             source_fd: false,
+            read_only_non_recursive: false,
         });
     }
     Ok(mounts)
@@ -2218,6 +2242,11 @@ fn dec_mounts_body(r: &mut Reader<'_>) -> Result<Vec<MountSpec>, DecodeError> {
         if flags & !MOUNT_FLAGS_MASK != 0 {
             return Err(DecodeError("mount flags"));
         }
+        // F-291: a non-recursive read-only bind without `read_only` is
+        // never a spec the kubelet sends; refuse it instead of guessing.
+        if flags & MOUNT_FLAG_RO_NON_RECURSIVE != 0 && !read_only {
+            return Err(DecodeError("mount flags"));
+        }
         let propagation = rk_mount::MountPropagation::from_code((flags >> 2) & 0b11)
             .ok_or(DecodeError("mount propagation"))?;
         mounts.push(MountSpec {
@@ -2231,6 +2260,7 @@ fn dec_mounts_body(r: &mut Reader<'_>) -> Result<Vec<MountSpec>, DecodeError> {
             propagation,
             devices: (flags & 0b1_0000) != 0,
             source_fd: (flags & MOUNT_FLAG_SOURCE_FD) != 0,
+            read_only_non_recursive: (flags & MOUNT_FLAG_RO_NON_RECURSIVE) != 0,
         });
     }
     Ok(mounts)
@@ -2912,6 +2942,7 @@ pub(crate) mod pre_mount_fixtures {
             propagation: Default::default(),
             devices: false,
             source_fd: false,
+            read_only_non_recursive: false,
         }
     }
 
@@ -3164,6 +3195,7 @@ mod tests {
                 propagation: Default::default(),
                 devices: false,
                 source_fd: false,
+                read_only_non_recursive: false,
             },
             MountSpec {
                 source_root: "/var/lib/rk/kubelet/pods/u/volumes/kubernetes.io~empty-dir/d".into(),
@@ -3494,6 +3526,7 @@ mod tests {
             propagation: Default::default(),
             devices: false,
             source_fd: false,
+            read_only_non_recursive: false,
         });
         let c_req2 = Frame::Request {
             req_id: 4,
@@ -3527,7 +3560,7 @@ mod tests {
         /// canonically at their wire version.
         #[test]
         fn decode_arbitrary_never_panics(
-            ver in API_VERSION_V1..=API_VERSION_V3,
+            ver in API_VERSION_V1..=API_VERSION_V4,
             kind in 1u8..=3,
             body in proptest::collection::vec(any::<u8>(), 0..256),
         ) {
@@ -3575,6 +3608,7 @@ mod tests {
                     propagation: Default::default(),
                     devices: false,
                     source_fd: false,
+                    read_only_non_recursive: false,
                 }];
             }
             let frame = Frame::Request {
@@ -3783,6 +3817,7 @@ mod tests {
                 propagation: Default::default(),
                 devices: false,
                 source_fd: true,
+                read_only_non_recursive: false,
             },
             MountSpec {
                 source_root: "/var/lib/rk/kubelet/pods/p/volumes/v".into(),
@@ -3795,6 +3830,7 @@ mod tests {
                 propagation: Default::default(),
                 devices: false,
                 source_fd: false,
+                read_only_non_recursive: false,
             },
         ];
         let req = Frame::Request {
@@ -3852,6 +3888,7 @@ mod tests {
             propagation: p,
             devices: false,
             source_fd,
+            read_only_non_recursive: false,
         };
         let mut spec = ContainerSpec {
             id: Some(ContainerId::new("c-prop").unwrap()),
@@ -3908,6 +3945,71 @@ mod tests {
         }
     }
 
+    /// F-291: `read_only_non_recursive` rides bit 6 of the mount flags byte:
+    /// `false` keeps every released byte, `true` round-trips through requests
+    /// and the tagged table (never collapsed into the legacy `127db85`
+    /// table), and is refused on a writable bind; bit 7 is still rejected.
+    #[test]
+    fn mount_read_only_non_recursive_wire_roundtrip_and_strict_decode() {
+        let mount = |read_only: bool, non_recursive: bool| MountSpec {
+            source_root: "/v/pods/p/volumes/mnt".into(),
+            container_path: "/mnt-ro".into(),
+            read_only,
+            read_only_non_recursive: non_recursive,
+            ..MountSpec::default()
+        };
+        let spec = ContainerSpec {
+            id: Some(ContainerId::new("c-nr").unwrap()),
+            pod_uid: Some(PodUid::new("p-nr").unwrap()),
+            argv: vec!["/bin/true".into()],
+            rootfs: "/r".into(),
+            mounts: vec![mount(true, true), mount(true, false), mount(false, false)],
+            ..ContainerSpec::default()
+        };
+        let req = Frame::Request {
+            req_id: 11,
+            req: Request::CreateContainer(Box::new(spec)),
+        };
+        assert_eq!(rt(&req), req);
+        let byte = |m: &MountSpec| {
+            let mut buf = Vec::new();
+            enc_mounts(&mut Writer::new(&mut buf), std::slice::from_ref(m));
+            let at = 1 + 4 + (4 + m.source_root.len()) + 4 + (4 + m.container_path.len()) + 1;
+            (buf.get(at).copied(), buf, at)
+        };
+        assert_eq!(byte(&mount(true, false)).0, Some(0), "released byte");
+        let (flag, buf, at) = byte(&mount(true, true));
+        assert_eq!(flag, Some(MOUNT_FLAG_RO_NON_RECURSIVE));
+        assert_eq!(
+            dec_mounts(&mut Reader::new(&buf)).unwrap(),
+            vec![mount(true, true)]
+        );
+        let legacy = MountSpec {
+            root_identity: None,
+            ..mount(true, true)
+        };
+        assert!(!is_legacy_mount_table(std::slice::from_ref(&legacy)));
+        let mut tail = Vec::new();
+        enc_mounts_tail(&mut Writer::new(&mut tail), std::slice::from_ref(&legacy));
+        assert_eq!(
+            dec_mounts(&mut Reader::new(&tail)).unwrap(),
+            vec![legacy],
+            "never collapsed into the legacy table"
+        );
+        // A writable bind with the bit, or an unknown bit 7: refused.
+        let (_, rw, rw_at) = byte(&mount(false, false));
+        let mut b = rw.clone();
+        if let Some(f) = b.get_mut(rw_at) {
+            *f = MOUNT_FLAG_RO_NON_RECURSIVE;
+        }
+        assert!(dec_mounts(&mut Reader::new(&b)).is_err());
+        let mut b = buf.clone();
+        if let Some(f) = b.get_mut(at) {
+            *f = 0x80 | MOUNT_FLAG_RO_NON_RECURSIVE;
+        }
+        assert!(dec_mounts(&mut Reader::new(&b)).is_err());
+    }
+
     /// `devices` rides bit 4 of the mount flags byte: `false` keeps every
     /// released byte, `true` round-trips through requests and every
     /// mount-table layout (never collapsed into the legacy `127db85` table),
@@ -3925,6 +4027,7 @@ mod tests {
             propagation: rk_mount::MountPropagation::None,
             devices,
             source_fd,
+            read_only_non_recursive: false,
         };
         let spec = ContainerSpec {
             id: Some(ContainerId::new("c-dev").unwrap()),
@@ -3959,7 +4062,7 @@ mod tests {
         assert_eq!(byte(true, true).0, Some(0b11_0010));
         let mut b = buf.clone();
         if let Some(f) = b.get_mut(at) {
-            *f = 0b101_0000;
+            *f = 0b1001_0000;
         }
         assert!(dec_mounts(&mut Reader::new(&b)).is_err());
         let legacy = MountSpec {

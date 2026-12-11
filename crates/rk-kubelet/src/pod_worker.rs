@@ -4353,6 +4353,7 @@ impl<E: KubeletEnv> Worker<E> {
                     create_missing_sub_path: false,
                     is_host_path: false,
                     propagation: rk_mount::MountPropagation::None,
+                    read_only_non_recursive: false,
                 });
             }
         }
@@ -4378,6 +4379,7 @@ impl<E: KubeletEnv> Worker<E> {
                 create_missing_sub_path: false,
                 is_host_path: false,
                 propagation: rk_mount::MountPropagation::None,
+                read_only_non_recursive: false,
             });
         }
         if let Some((host_path, handle)) = &self.st.etc_hosts {
@@ -4394,6 +4396,7 @@ impl<E: KubeletEnv> Worker<E> {
                     create_missing_sub_path: false,
                     is_host_path: false,
                     propagation: rk_mount::MountPropagation::None,
+                    read_only_non_recursive: false,
                 });
             }
         }

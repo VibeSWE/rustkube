@@ -1346,6 +1346,7 @@ mod tests {
             propagation: Default::default(),
             devices: false,
             source_fd: false,
+            read_only_non_recursive: false,
         }];
         let mut buf = Vec::new();
         assert!(encode_record(

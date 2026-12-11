@@ -395,7 +395,8 @@ pub struct LaunchMount {
     pub sub_path: String,
     /// Absolute destination inside the rootfs (resolved `RESOLVE_IN_ROOT`).
     pub container_path: PathBuf,
-    /// Read-only bind (enforced on the pinned mount itself).
+    /// Read-only bind (enforced on the pinned mount itself and, unless
+    /// [`Self::read_only_non_recursive`], on every submount it carries).
     pub read_only: bool,
     /// `sub_path` may follow symlinks that stay beneath `source_root`.
     pub subpath_symlinks_beneath: bool,
@@ -421,6 +422,11 @@ pub struct LaunchMount {
     /// [`MOUNT_SOURCE_HANDOFF`] (`SCM_RIGHTS`); the launcher never opens
     /// `source_root` by pathname.
     pub source_fd: bool,
+    /// F-291 ([`crate::api::MountSpec::read_only_non_recursive`]): the
+    /// read-only-last pass of [`apply_bind_mounts`] remounts only the bind's
+    /// own mount `ro`; the submounts it carries keep their own mode (still
+    /// `nodev,nosuid`). Only valid together with [`Self::read_only`].
+    pub read_only_non_recursive: bool,
 }
 
 /// `--mount` option token of a non-default [`LaunchMount::propagation`].
@@ -434,8 +440,9 @@ const fn propagation_opt(p: rk_mount::MountPropagation) -> Option<&'static str> 
 
 impl LaunchMount {
     /// `ro`/`rw`, then (in this fixed order) `symlinks-beneath`,
-    /// `host-path`, `source-fd`, the propagation token and `devices`;
-    /// `None` / `false` add nothing, so every released spelling is unchanged.
+    /// `host-path`, `source-fd`, the propagation token, `devices` and
+    /// `non-recursive`; `None` / `false` add nothing, so every released
+    /// spelling is unchanged.
     fn opts_arg(&self) -> String {
         let mut o = String::from(if self.read_only { "ro" } else { "rw" });
         if self.subpath_symlinks_beneath {
@@ -454,6 +461,9 @@ impl LaunchMount {
         if self.devices {
             o.push_str(",devices");
         }
+        if self.read_only_non_recursive {
+            o.push_str(",non-recursive");
+        }
         o
     }
 
@@ -467,8 +477,8 @@ impl LaunchMount {
             "rw" => false,
             _ => return None,
         };
-        let (mut symlinks, mut host, mut source_fd, mut prop, mut devices) =
-            (false, false, false, P::None, false);
+        let (mut symlinks, mut host, mut source_fd, mut prop, mut devices, mut non_recursive) =
+            (false, false, false, P::None, false, false);
         for tok in it {
             match tok {
                 "symlinks-beneath" => symlinks = true,
@@ -477,6 +487,7 @@ impl LaunchMount {
                 "host-to-container" => prop = P::HostToContainer,
                 "bidirectional" => prop = P::Bidirectional,
                 "devices" => devices = true,
+                "non-recursive" if read_only => non_recursive = true,
                 _ => return None,
             }
         }
@@ -487,6 +498,7 @@ impl LaunchMount {
             propagation: prop,
             devices,
             source_fd,
+            read_only_non_recursive: non_recursive,
             ..Self::default()
         };
         (parsed.opts_arg() == opts).then_some(parsed)
@@ -4099,13 +4111,25 @@ fn apply_bind_mounts(
     // `readOnly` hostPath parent therefore gets the mount points of volumes
     // nested inside it created **on the host**, in its source directory,
     // while it is still writable (before anything in the container runs).
+    // F-291 (upstream `recursiveReadOnly` unset / `Disabled`): a
+    // non-recursive read-only bind remounts only its own mount `ro`; the
+    // submounts it carries keep the mode they were attached with.
     for a in applied.iter().filter(|a| a.read_only) {
         let mode = VolumeMode {
             read_only: true,
             harden_kernel_fs,
             devices: a.devices,
         };
-        harden_volume_tree(a.fd.as_fd(), a.mount_id, mi, mode, Some(&a.tree_ids))?;
+        let non_recursive = mounts
+            .get(a.index)
+            .ok_or_else(|| bad("mount index"))?
+            .read_only_non_recursive;
+        let only = if non_recursive {
+            std::slice::from_ref(&a.mount_id)
+        } else {
+            a.tree_ids.as_slice()
+        };
+        harden_volume_tree(a.fd.as_fd(), a.mount_id, mi, mode, Some(only))?;
         verify_volume_flags(&a.fd, true, a.devices)?;
     }
     for a in &applied {
@@ -8343,6 +8367,7 @@ mod tests {
             propagation: Default::default(),
             devices: false,
             source_fd: false,
+            read_only_non_recursive: false,
         }
     }
 
@@ -9082,22 +9107,29 @@ mod tests {
         assert_eq!(std::fs::read(scratch_dir.join("probe")).unwrap(), b"x");
     }
 
-    /// F-287: a read-only volume is **recursively** read-only. Every
+    /// F-287: a recursively read-only volume (`recursiveReadOnly: Enabled`
+    /// or a supported `IfPossible`) is read-only all the way down. Every
     /// submount its recursive clone carries (here a tmpfs mounted inside
     /// the volume source before the container starts, as upstream node e2e
     /// `mount_rro_linux_test.go` does) is remounted `ro` and verified
     /// ([`harden_volume_tree`] over the volume's mount tree), and no
     /// submount can arrive later (propagation is refused on a read-only
-    /// mount, [`rk_mount::MountPropagation::authorize`]). A writable bind of
-    /// the same volume keeps the submount writable. This is what lets the
-    /// kubelet treat the native runtime as supporting
+    /// mount, [`rk_mount::MountPropagation::authorize`]). This is what lets
+    /// the kubelet treat the native runtime as supporting
     /// `recursiveReadOnly: Enabled`.
+    ///
+    /// F-291 (upstream `/mnt-rro-disabled` and `/mnt-ro`, which `touch
+    /// .../tmpfs/foo` and expect success): a non-recursive read-only bind
+    /// ([`LaunchMount::read_only_non_recursive`]) keeps its own mount point
+    /// read-only while the carried submount keeps its own (writable) mode,
+    /// still `nodev,nosuid`. A writable bind of the same volume keeps
+    /// everything writable.
     ///
     /// Privileged (real mounts); runs as root (skipped otherwise unless
     /// `RK_REQUIRE_PRIVILEGED=1`), beneath a private self-bind of the
     /// scratch directory, lazily detached at the end.
     #[test]
-    fn read_only_volume_makes_the_submounts_it_carries_read_only() {
+    fn read_only_volume_submounts_follow_the_recursive_read_only_mode() {
         use rustix::fs::StatVfsMountFlags as F;
         struct Detach(PathBuf, bool);
         impl Drop for Detach {
@@ -9141,28 +9173,36 @@ mod tests {
         std::fs::create_dir_all(&rootfs).unwrap();
 
         let pin = PinnedVolumeRoot::pin(&vroot).unwrap();
-        let mount = |dst: &str, ro: bool| LaunchMount {
+        let mount = |dst: &str, ro: bool, non_recursive: bool| LaunchMount {
             container_path: PathBuf::from(dst),
             read_only: ro,
+            read_only_non_recursive: non_recursive,
             ..lm(&vol, "")
         };
-        let mounts = [mount("/mnt-ro", true), mount("/mnt-rw", false)];
+        let mounts = [
+            mount("/mnt-rro", true, false),
+            mount("/mnt-ro", true, true),
+            mount("/mnt-rw", false, false),
+        ];
         let mi = open_trusted_mountinfo().unwrap();
         let mut staged = prepare_bind_mounts(Some(&pin), &mounts, &mut [], None).unwrap();
         let rootfd = rustix::fs::open(&rootfs, PIN_DIR, rustix::fs::Mode::empty()).unwrap();
         let applied = apply_bind_mounts(rootfd.as_fd(), &mounts, &mut staged, None, &mi, true)
-            .expect("both binds attach");
+            .expect("every bind attaches");
         assert_eq!(applied.len(), mounts.len());
 
         for (dir, ro) in [
+            ("mnt-rro", true),
+            ("mnt-rro/tmpfs", true),
             ("mnt-ro", true),
-            ("mnt-ro/tmpfs", true),
+            ("mnt-ro/tmpfs", false),
             ("mnt-rw", false),
             ("mnt-rw/tmpfs", false),
         ] {
             let p = rootfs.join(dir);
             let f = rustix::fs::statvfs(&p).unwrap().f_flag;
             assert_eq!(f.contains(F::RDONLY), ro, "/{dir}: {f:?}");
+            assert!(f.contains(F::NODEV | F::NOSUID), "/{dir}: {f:?}");
             let w = std::fs::write(p.join("probe"), b"x");
             if ro {
                 let e = w.expect_err(&format!("/{dir} must be read-only"));
@@ -9171,11 +9211,13 @@ mod tests {
                 w.unwrap_or_else(|e| panic!("/{dir} must stay writable: {e}"));
             }
         }
-        assert_eq!(
-            std::fs::read(rootfs.join("mnt-ro/tmpfs/seed")).unwrap(),
-            b"seed\n",
-            "the submount is carried, not hidden"
-        );
+        for dir in ["mnt-rro", "mnt-ro"] {
+            assert_eq!(
+                std::fs::read(rootfs.join(dir).join("tmpfs/seed")).unwrap(),
+                b"seed\n",
+                "/{dir}: the submount is carried, not hidden"
+            );
+        }
     }
 
     /// Kills and reaps the process holding a test user namespace.
@@ -9412,9 +9454,34 @@ mod tests {
             "rw,devices,host-path",
             "ro,devices,bidirectional",
             "devices",
+            // F-291: `non-recursive` only on `ro`, last, once.
+            "rw,non-recursive",
+            "ro,non-recursive,devices",
+            "ro,non-recursive,non-recursive",
+            "non-recursive",
         ] {
             assert!(LaunchMount::parse_opts(bad).is_none(), "{bad}");
         }
+        let plain_ro = LaunchMount {
+            read_only_non_recursive: true,
+            host_path: true,
+            ..lm(&dir, "")
+        };
+        assert_eq!(opts(&plain_ro), "ro,host-path,non-recursive");
+        assert_eq!(
+            LaunchMount::parse_opts("ro,host-path,non-recursive"),
+            Some(LaunchMount {
+                source_root: PathBuf::new(),
+                container_path: PathBuf::new(),
+                root_identity: None,
+                ..plain_ro.clone()
+            })
+        );
+        let spec = LaunchSpec {
+            mounts: vec![plain_ro, lm(&dir, "")],
+            ..LaunchSpec::default()
+        };
+        assert_eq!(LaunchSpec::parse(spec.to_args()).unwrap(), spec);
         for bad in [
             "rw,bidirectional,host-path",
             "rw,host-path,host-path",
@@ -10301,6 +10368,7 @@ mod tests {
             propagation: Default::default(),
             devices: false,
             source_fd: false,
+            read_only_non_recursive: false,
         };
         let e = prepare_bind_mounts(None, std::slice::from_ref(&m), &mut [], None).unwrap_err();
         assert!(e.to_string().contains("--volume-root"), "{e}");
@@ -10342,6 +10410,7 @@ mod tests {
             propagation: Default::default(),
             devices: false,
             source_fd: true,
+            read_only_non_recursive: false,
         };
         // Valid passed fd + sub_path succeeds.
         adopt_passed_mount_source(&hm, Some(open_dir_path(&dir)))
