@@ -2045,6 +2045,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "rk-device-plugin"
+version = "0.0.1"
+dependencies = [
+ "bytes",
+ "rk-api-meta",
+ "rk-csi-node",
+ "tempfile",
+ "tokio",
+]
+
+[[package]]
 name = "rk-dns-wire"
 version = "0.0.1"
 dependencies = [

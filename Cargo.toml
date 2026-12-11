@@ -47,6 +47,8 @@
 #                           vol_data.json journal + mountinfo crash reconstruction
 #     crates/rk-csi-local   built-in local.csi.rustkube.io CSI v1 driver: btrfs subvolumes + qgroups
 #                           (portable fallback), btrfs/FICLONE snapshots, in-place local-path adoption
+#     crates/rk-device-plugin kubelet device-plugin manager (F-300): v1beta1 Registration on
+#                           kubelet.sock, ListAndWatch sessions, device registry (gRPC via rk-csi-node)
 #   Tier 1 (patch engines, zero async runtime / zero I/O):
 #     crates/rk-ssa         RFC 6902 JSON Patch, RFC 7386 merge patch, descriptor-driven strategic merge patch
 #     crates/rk-crd         dynamic CRD TypeRegistry: CRD validation, compiled per-version schema / CEL / SMD / printer IR
@@ -178,6 +180,7 @@ members = [
     "crates/rk-csi-node",
     "crates/rk-volume-manager",
     "crates/rk-csi-local",
+    "crates/rk-device-plugin",
     "crates/rk-shadow-mirror",
     "crates/rustkube-cri-client",
 ]
@@ -275,6 +278,7 @@ default-members = [
     "crates/rk-csi-node",
     "crates/rk-volume-manager",
     "crates/rk-csi-local",
+    "crates/rk-device-plugin",
     "crates/rk-shadow-mirror",
 ]
 
@@ -368,6 +372,7 @@ rustkube-server-managed-rt = { path = "crates/rustkube-server-managed-rt" }
 rustkube-server-node-stream = { path = "crates/rustkube-server-node-stream" }
 rustkube-server-single = { path = "crates/rustkube-server-single" }
 rk-csi-node = { path = "crates/rk-csi-node" }
+rk-device-plugin = { path = "crates/rk-device-plugin" }
 rk-volume-manager = { path = "crates/rk-volume-manager" }
 rk-csi-local = { path = "crates/rk-csi-local" }
 rustkube-cri-client = { path = "crates/rustkube-cri-client" }
