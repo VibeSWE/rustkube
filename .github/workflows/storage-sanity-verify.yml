@@ -1,0 +1,88 @@
+# DO NOT LAND: branch-only csi-sanity runner for tools/storage-e2e/csi-sanity.sh (the csi-sanity job
+# of storage-e2e.yml, verbatim, after a build of only the rk-csi-local example).
+name: storage sanity verify
+
+on:
+  push:
+    branches: ["t3/storage-sanity-verify*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  CSI_SANITY_VERSION: v5.6.0
+
+jobs:
+  build:
+    name: Build csi-sanity-serve
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the example
+        run: |
+          set -euo pipefail
+          cargo build --locked --profile gate -p rk-csi-local --example csi-sanity-serve
+          mkdir -p sanity && install -m 0755 target/gate/examples/csi-sanity-serve sanity/csi-sanity-serve
+      - uses: actions/upload-artifact@v4
+        with:
+          name: storage-e2e-bin-sanity
+          path: sanity/
+          retention-days: 7
+
+  csi-sanity:
+    name: csi-sanity (${{ matrix.backend }})
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      max-parallel: 2
+      matrix:
+        backend: [portable, btrfs]
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+
+      - name: Install Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.x"
+          cache: false
+
+      - name: Install csi-sanity ${{ env.CSI_SANITY_VERSION }}
+        run: |
+          set -euo pipefail
+          GOBIN=$RUNNER_TEMP/bin go install "github.com/kubernetes-csi/csi-test/v5/cmd/csi-sanity@$CSI_SANITY_VERSION"
+          "$RUNNER_TEMP/bin/csi-sanity" --version || true
+          if [ "${{ matrix.backend }}" = btrfs ]; then sudo apt-get install -y -qq btrfs-progs >/dev/null; fi
+
+      - name: Download the driver fixture
+        uses: actions/download-artifact@v4
+        with:
+          name: storage-e2e-bin-sanity
+          path: dl/sanity
+
+      - name: Run csi-sanity
+        env:
+          BACKEND: ${{ matrix.backend }}
+        run: |
+          set -euo pipefail
+          chmod 0755 dl/sanity/csi-sanity-serve
+          sudo bash tools/storage-e2e/csi-sanity.sh --serve "$PWD/dl/sanity/csi-sanity-serve" \
+            --sanity "$RUNNER_TEMP/bin/csi-sanity" --backend "$BACKEND" --out "results/csi-sanity-$BACKEND"
+          sudo chown -R "$(id -u):$(id -g)" results
+          { echo "### csi-sanity ($BACKEND)"; echo '```'; cat "results/csi-sanity-$BACKEND/summary.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: storage-e2e-csi-sanity-${{ matrix.backend }}
+          path: results/
+          if-no-files-found: warn
+          retention-days: 30
+
