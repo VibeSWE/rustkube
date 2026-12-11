@@ -8,12 +8,15 @@ import json
 import os
 import pathlib
 import re
+import subprocess
 import sys
 import tempfile
 import unittest
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 REPO = os.path.dirname(os.path.dirname(HERE))
+WORKFLOW = os.path.join(REPO, ".github", "workflows", "storage-e2e.yml")
+EXT_WORKFLOW = os.path.join(REPO, ".github", "workflows", "e2e-extended.yml")
 
 
 def load(path, name):
@@ -262,6 +265,53 @@ class PrivacyTest(unittest.TestCase):
         nc = load(os.path.join(REPO, "tools", "nightly-conformance", "test_unit.py"), "nightly_conformance_tests")
         self.assertEqual(nc.privacy_findings([pathlib.Path(HERE)]), [])
         self.assertEqual([p for p in pathlib.Path(HERE).rglob("*") if p.suffix.lower() in (".md", ".markdown")], [])
+
+
+def sh(*argv):
+    return subprocess.run(["bash", *argv], capture_output=True, text=True, timeout=60, check=False)
+
+
+class ScriptsTest(unittest.TestCase):
+    SCRIPTS = ("csi-sanity.sh", "install-csi-hostpath.sh")
+
+    def test_syntax_and_help(self):
+        for s in self.SCRIPTS:
+            p = os.path.join(HERE, s)
+            self.assertEqual(sh("-n", p).returncode, 0, s)
+            r = sh(p, "--help")
+            self.assertEqual(r.returncode, 0, s)
+            self.assertIn("Usage:", r.stdout, s)
+            self.assertNotIn("set -euo", r.stdout, s)
+
+    def test_usage_errors_exit_2(self):
+        self.assertEqual(sh(os.path.join(HERE, "csi-sanity.sh")).returncode, 2)
+        self.assertEqual(sh(os.path.join(HERE, "csi-sanity.sh"), "--serve", "/bin/true", "--sanity", "/bin/true",
+                            "--out", "x", "--backend", "zfs").returncode, 2)
+        self.assertEqual(sh(os.path.join(HERE, "install-csi-hostpath.sh")).returncode, 2)
+
+    def test_hostpath_install_is_pinned(self):
+        s = read("tools", "storage-e2e", "install-csi-hostpath.sh")
+        self.assertRegex(s, r"\nHP_TAG=v\d+\.\d+\.\d+\n")
+        self.assertRegex(s, r"\nHP_COMMIT=[0-9a-f]{40}\n")
+        self.assertIn('[ "$got" = "$HP_COMMIT" ]', s)
+        self.assertEqual(len(re.findall(r"^volumesnapshot\w*:[0-9a-f]{64}", s.split('SNAP_CRDS="', 1)[1], re.M)), 3)
+        self.assertIn("sha256sum -c", s)
+
+
+class WorkflowTest(unittest.TestCase):
+    def test_workflow_wires_the_tools_and_pins(self):
+        wf = read(".github", "workflows", "storage-e2e.yml")
+        for needle in ("tools/storage-e2e/plan.py", "tools/storage-e2e/compare.py", "--verify-e2e",
+                       "tools/storage-e2e/csi-sanity.sh", "tools/storage-e2e/install-csi-hostpath.sh",
+                       "tools/e2e-extended/run-upstream-kind.sh", "nightly-2n.sh", "RK_2N_LOCAL_CSI=1",
+                       "RK_NSPAWN_LOOP", "--storage.testdriver=", "csi-sanity-serve", "t3/wave5-batch",
+                       "max-parallel", "schedule:", "workflow_dispatch:"):
+            self.assertIn(needle, wf)
+        kt = re.search(r"57a065c5[0-9a-f]{56}", read(".github", "workflows", "e2e-extended.yml")).group(0)
+        self.assertIn(kt, wf)
+        self.assertTrue(re.search(r"\n  CSI_SANITY_VERSION: v5\.\d+\.\d+ ", wf), "csi-sanity pin")
+        self.assertIn('csi-test/v5/cmd/csi-sanity@$CSI_SANITY_VERSION"', wf)
+        self.assertNotIn("@latest", wf)
 
 
 if __name__ == "__main__":
