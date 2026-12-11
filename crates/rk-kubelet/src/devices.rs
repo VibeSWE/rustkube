@@ -54,12 +54,17 @@ use crate::status::is_sidecar;
 
 mod options;
 mod plugins;
+mod switch;
 pub use options::{
     DeviceRunOptions, MAX_DEVICES_PER_CONTAINER, PluginMount, with_plugin_env, with_plugin_mounts,
 };
+pub use switch::{DevicePluginHost, PluginSwitch, SwitchChange};
 
 /// Checkpoint file name.
 pub const CHECKPOINT_FILE: &str = "device_manager_state";
+/// Node event reason when the device-plugin service starts, stops or
+/// cannot start ([`PluginSwitch`]).
+pub const REASON_DEVICE_PLUGIN_SERVICE: &str = "DevicePluginService";
 /// Upstream admission reason for every device allocation failure.
 pub const REASON_UNEXPECTED_ADMISSION: &str = "UnexpectedAdmissionError";
 /// Deadline of each plugin call (upstream
@@ -107,9 +112,11 @@ pub trait DevicePlugins: Send + Sync + 'static {
     fn resource_names(&self) -> Vec<String>;
 }
 
-/// The device plugins a kubelet uses ([`crate::KubeletConfig::device_plugins`]).
+/// Starts the device plugins a kubelet uses
+/// ([`crate::KubeletConfig::device_plugins`]) while its runtime can create
+/// device nodes ([`PluginSwitch`]).
 #[derive(Clone)]
-pub struct DevicePluginsHandle(pub Arc<dyn DevicePlugins>);
+pub struct DevicePluginsHandle(pub Arc<dyn DevicePluginHost>);
 
 impl core::fmt::Debug for DevicePluginsHandle {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
