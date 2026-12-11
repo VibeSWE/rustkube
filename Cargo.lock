@@ -1950,6 +1950,7 @@ dependencies = [
  "rk-controller-runtime",
  "rk-event-record",
  "rk-informer",
+ "rk-lb",
  "rk-meta-soa",
  "rk-scheduler",
  "rk-ssa",
