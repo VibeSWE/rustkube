@@ -1667,6 +1667,7 @@ pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
         // kernel-fs hardening.
         privileged: s.privileged,
         unmasked_proc_mount: s.unmasked_proc_mount,
+        apparmor_profile: None,
     })
 }
 

@@ -62,6 +62,7 @@ pub fn isolation_violation(s: &ContainerSpec, iso: Isolation) -> Option<&'static
         (!s.seccomp_profile.is_unconfined(), "seccompProfile"),
         (s.privileged, "privileged"),
         (s.unmasked_proc_mount, "procMount"),
+        (s.apparmor_profile.is_some(), "appArmorProfile"),
     ]
     .into_iter()
     .find_map(|(set, field)| set.then_some(field))
@@ -202,6 +203,12 @@ pub fn validate_container_spec(s: &ContainerSpec, iso: Isolation) -> Result<(), 
     }
     if s.pid_target.is_some() && s.pid_target == s.id {
         return bad("pid_target cannot reference the container itself");
+    }
+    if s.apparmor_profile
+        .as_deref()
+        .is_some_and(|p| !crate::api::apparmor_profile_name_ok(p))
+    {
+        return bad("invalid apparmor profile name");
     }
     if let crate::api::SeccompProfile::Localhost(ref path) = s.seccomp_profile {
         return Err(api_err(
@@ -1006,6 +1013,13 @@ impl Rt {
             ));
         }
         validate_container_spec(&spec, self.cfg.isolation)?;
+        if let Some(name) = spec.apparmor_profile.as_deref() {
+            // F-286: containerd's create-time checks and messages (host
+            // without AppArmor, profile not loaded); the launcher still
+            // fails closed if the profile vanishes before the payload runs.
+            crate::apparmor::check_profile(name)
+                .map_err(|m| api_err(ErrorCode::FailedPrecondition, m))?;
+        }
         let (Some(id), Some(pod)) = (spec.id, spec.pod_uid.clone()) else {
             return Err(api_err(
                 ErrorCode::InvalidArgument,
@@ -1954,7 +1968,7 @@ mod tests {
     #[test]
     fn container_spec_validation() {
         assert!(validate_container_spec(&spec(), Isolation::Full).is_ok());
-        let cases: [fn(&mut ContainerSpec); 8] = [
+        let cases: [fn(&mut ContainerSpec); 10] = [
             |s| s.readonly_rootfs = true,
             |s| s.argv.clear(),
             |s| s.env = vec!["=x".into()],
@@ -1963,6 +1977,8 @@ mod tests {
             |s| s.log_path = "/a/../b".into(),
             |s| s.id = None,
             |s| s.argv = vec!["a\0b".into()],
+            |s| s.apparmor_profile = Some(String::new()),
+            |s| s.apparmor_profile = Some("p\n".into()),
         ];
         for f in cases {
             let mut s = spec();
@@ -1980,11 +1996,13 @@ mod tests {
         // P1-2: `none` never accepts an identity/capability contract it
         // cannot apply (so a persisted spec carrying one came from `full`).
         assert!(validate_container_spec(&spec(), Isolation::None).is_ok());
-        let identity: [fn(&mut ContainerSpec); 4] = [
+        let identity: [fn(&mut ContainerSpec); 5] = [
             |s| s.uid = 65534,
             |s| s.gid = 65534,
             |s| s.groups = vec![1],
             |s| s.capabilities = 1 << 10,
+            // F-286: `none` cannot apply an AppArmor profile either.
+            |s| s.apparmor_profile = Some("p".into()),
         ];
         for f in identity {
             let mut s = spec();

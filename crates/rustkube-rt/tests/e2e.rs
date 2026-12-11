@@ -477,6 +477,118 @@ fn exec_relay_outside_container_cgroup() {
     println!("RK e2e exec_relay_outside_container_cgroup ok");
 }
 
+/// Loads (`-r`) or removes (`-R`) an `AppArmor` profile with `apparmor_parser`.
+fn apparmor_parser(op: &str, profile: &str) {
+    use std::io::Write as _;
+    let mut p = std::process::Command::new("apparmor_parser")
+        .arg(op)
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .expect("apparmor_parser (apt install apparmor)");
+    p.stdin
+        .take()
+        .unwrap()
+        .write_all(profile.as_bytes())
+        .unwrap();
+    assert!(p.wait().unwrap().success(), "apparmor_parser {op}");
+}
+
+/// F-286: a container with an `AppArmor` profile (upstream `localhost/<name>`)
+/// runs in it from its first instruction — a write the profile denies fails,
+/// and `attr/apparmor/current` names the profile — and so does an exec
+/// session into it; a container without one stays unconfined; an unloaded
+/// profile is refused at create with containerd's message. On a host without
+/// `AppArmor` every profile is refused (`apparmor is not supported`), unless
+/// `RK_REQUIRE_APPARMOR=1` demands an `AppArmor` host.
+fn apparmor_profile_enforced() {
+    let mut s = stack("apparmor", &[]);
+    let mut c = s.client();
+    let mut ev = s.client();
+    ev.subscribe(0).unwrap();
+    let pod = Stack::sandbox(&mut c, "p-aa", "aa-host");
+    let named = |id: &str, profile: &str| rustkube_rt::api::ContainerSpec {
+        id: Some(ContainerId::new(id).unwrap()),
+        pod_uid: Some(pod.clone()),
+        name: id.into(),
+        argv: vec!["/bin/true".into()],
+        apparmor_profile: Some(profile.into()),
+        ..rustkube_rt::api::ContainerSpec::default()
+    };
+    if !rustkube_rt::apparmor::host_enabled() {
+        assert_ne!(
+            std::env::var("RK_REQUIRE_APPARMOR").as_deref(),
+            Ok("1"),
+            "RK_REQUIRE_APPARMOR=1 on a host without AppArmor"
+        );
+        let e = c.create_container(named("aa-off", "p")).unwrap_err();
+        assert!(e.to_string().contains("apparmor is not supported"), "{e}");
+        println!("RK e2e apparmor_profile_enforced ok (host without AppArmor)");
+        return;
+    }
+    let name = format!("rk-e2e-deny-write-{}", std::process::id());
+    let profile = format!(
+        "#include <tunables/global>\nprofile {name} flags=(attach_disconnected) {{\n  \
+         #include <abstractions/base>\n  file,\n  deny /** w,\n}}\n"
+    );
+    apparmor_parser("-r", &profile);
+
+    // Unloaded: refused at create, nothing runs.
+    let e = c
+        .create_container(named("aa-missing", "rk-e2e-not-loaded"))
+        .unwrap_err();
+    assert!(
+        e.to_string()
+            .contains("apparmor profile not found rk-e2e-not-loaded"),
+        "{e}"
+    );
+
+    let probe = "read -r cur < /proc/self/attr/apparmor/current; echo \"label=$cur\"; \
+                 if echo x > \"$RK_DIR/aa-$RK_ID\"; then exit 0; else exit 13; fi";
+    let confined = s.run_sh(&mut c, &pod, "aa-deny", probe, |sp| {
+        sp.apparmor_profile = Some(name.clone());
+    });
+    let e = exit_of(&wait_exit(&mut ev, confined, Duration::from_secs(10)));
+    assert_eq!(e.code, 13, "the profile denies the write");
+    Stack::wait_log(&mut c, confined, &format!("label={name} (enforce)"));
+    assert!(!s.dir.join("aa-aa-deny").exists());
+    // Control: the same probe without a profile writes.
+    let free = s.run_sh(&mut c, &pod, "aa-free", probe, |_| {});
+    let e = exit_of(&wait_exit(&mut ev, free, Duration::from_secs(10)));
+    Stack::wait_log(&mut c, free, "label=unconfined");
+    assert_eq!(e.code, 0);
+    assert!(s.dir.join("aa-aa-free").exists());
+
+    // An exec session enters the container's profile too.
+    let long = s.run_sh(&mut c, &pod, "aa-long", "echo up; exec sleep 1000", |sp| {
+        sp.apparmor_profile = Some(name.clone());
+    });
+    Stack::wait_log(&mut c, long, "up");
+    let mut x = c
+        .exec(
+            long,
+            vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "read -r cur < /proc/self/attr/apparmor/current; echo \"label=$cur\"; \
+                 echo x > /tmp/rk-aa-exec-probe || echo denied"
+                    .into(),
+            ],
+            false,
+        )
+        .unwrap();
+    drop(x.stdio.remove(0));
+    let out = read_until(x.stdio.remove(0), "denied", Duration::from_secs(10));
+    assert!(out.contains(&format!("label={name} (enforce)")), "{out:?}");
+    assert!(out.contains("denied"), "{out:?}");
+    assert!(!Path::new("/tmp/rk-aa-exec-probe").exists());
+    assert_eq!(x.wait(Duration::from_secs(10)), Some(0));
+
+    c.stop_sandbox(&pod, 0).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    apparmor_parser("-R", &profile);
+    println!("RK e2e apparmor_profile_enforced ok");
+}
+
 /// P0-2: a writable root (and its writable submount) is `nodev` on every
 /// launch: uid 0 holding `CAP_MKNOD` creates a node but can never open it,
 /// and `/` reports `nodev` in the container's own mountinfo.
@@ -3880,6 +3992,7 @@ fn main() -> ExitCode {
             "exec_relay_outside_container_cgroup",
             exec_relay_outside_container_cgroup,
         ),
+        ("apparmor_profile_enforced", apparmor_profile_enforced),
         ("volume_bind_mounts", volume_bind_mounts),
         ("volume_mount_propagation", volume_mount_propagation),
         ("privileged_host_dev_volume", privileged_host_dev_volume),
