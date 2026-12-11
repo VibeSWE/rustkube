@@ -97,15 +97,14 @@ pub fn host_supports_with(
     enabled && container_env.is_none_or(std::ffi::OsStr::is_empty) && parser.exists()
 }
 
-/// containerd's `cleanProfileName`: the profile part of an `attr/current`
-/// label (`"name (enforce)"` → `"name"`), `unconfined` when empty.
+/// containerd's `cleanProfileName` exactly: the label up to its first space
+/// (`"name (enforce)\n"` → `"name"`), `unconfined` when empty. Like
+/// containerd it keeps the newline of an unconfined `attr/current`
+/// (`"unconfined\n"`), which the template then renders as
+/// `peer=unconfined\n,` — the same rule to `apparmor_parser`.
 #[must_use]
 pub fn clean_profile_name(label: &str) -> &str {
-    let name = label
-        .trim_end_matches(['\0', '\n'])
-        .split(' ')
-        .next()
-        .unwrap_or_default();
+    let name = label.split(' ').next().unwrap_or_default();
     if name.is_empty() { "unconfined" } else { name }
 }
 
@@ -175,7 +174,7 @@ pub fn generate(p: &ProfileData) -> String {
     let mut o = String::with_capacity(2048);
     o.push('\n');
     if let Some(abi) = &p.abi {
-        write!(o, "abi <{abi}>,\n").ok();
+        writeln!(o, "abi <{abi}>,").ok();
     }
     o.push('\n');
     for i in &p.imports {
@@ -508,11 +507,10 @@ mod tests {
     #[test]
     fn clean_profile_name_matches_containerd() {
         for (label, want) in [
-            ("unconfined\n", "unconfined"),
+            ("unconfined\n", "unconfined\n"),
             ("rk-daemon (enforce)\n", "rk-daemon"),
             ("/usr/bin/x (complain)", "/usr/bin/x"),
             ("", "unconfined"),
-            ("\0", "unconfined"),
         ] {
             assert_eq!(clean_profile_name(label), want, "{label:?}");
         }
