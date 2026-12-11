@@ -2112,6 +2112,22 @@ pub trait PodRuntime: Send + Sync + 'static {
     fn supports_seccomp_profile(&self, profile: &SeccompProfile) -> bool {
         matches!(profile, SeccompProfile::Unconfined)
     }
+    /// `true` if this runtime applies `profile` (F-286). Default: only
+    /// [`AppArmorProfile::Unset`] / [`AppArmorProfile::Unconfined`], so a
+    /// runtime that cannot apply a profile refuses the container
+    /// (`CreateContainerConfigError`) instead of running it unconfined.
+    fn supports_apparmor_profile(&self, profile: &AppArmorProfile) -> bool {
+        matches!(
+            profile,
+            AppArmorProfile::Unset | AppArmorProfile::Unconfined
+        )
+    }
+    /// `true` when this runtime runs `RuntimeDefault` `AppArmor` unconfined,
+    /// like an unset profile (the built-in runtime until F-289): the kubelet
+    /// then logs that once per pod on an `AppArmor` host.
+    fn apparmor_runtime_default_is_unconfined(&self) -> bool {
+        false
+    }
     /// `true` if [`ContainerConfig::pid_target`] is honoured.
     fn supports_pid_target(&self) -> bool {
         false

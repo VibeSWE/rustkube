@@ -900,3 +900,64 @@ async fn master_service_env_is_resolved_from_the_api() {
     }
     h.kubelet.shutdown().await;
 }
+
+/// F-286: on a host without `AppArmor`, the kubelet rejects a pod that
+/// requires a profile (field or annotation, `RuntimeDefault` included) at
+/// admission with upstream's reason and message, and starts nothing; a pod
+/// with no profile or only `Unconfined` is admitted as usual.
+#[tokio::test(start_paused = true)]
+async fn apparmor_profiles_are_rejected_on_a_host_without_apparmor() {
+    let mut cfg = config();
+    cfg.apparmor_enabled = Some(false);
+    let h = Harness::start_with(cfg).await;
+    let annotated = |name: &str, value: &str| {
+        let mut p = pod(name, vec![container("app")]);
+        p.metadata.annotations = Some(std::collections::BTreeMap::from([(
+            "container.apparmor.security.beta.kubernetes.io/app".to_owned(),
+            value.to_owned(),
+        )]));
+        p
+    };
+    let mut field = pod("aa-field", vec![container("app")]);
+    field.spec.security_context = Some(Box::new(v1::PodSecurityContext {
+        app_armor_profile: Some(Box::new(v1::AppArmorProfile {
+            type_: "Localhost".to_owned(),
+            localhost_profile: Some("deny-write".to_owned()),
+        })),
+        ..v1::PodSecurityContext::default()
+    }));
+    let rejected = [
+        h.create_pod(&annotated("aa-ann", "runtime/default")),
+        h.create_pod(&field),
+    ];
+    let admitted = [
+        h.create_pod(&pod("aa-none", vec![container("app")])),
+        h.create_pod(&annotated("aa-unconfined", "unconfined")),
+    ];
+    for p in &rejected {
+        let name = p.metadata.name.clone();
+        wait_until("Failed", Duration::from_secs(30), || {
+            h.pod(&name).is_some_and(|p| p.status.phase == "Failed")
+        })
+        .await;
+        let got = h.pod(&name).expect("pod");
+        assert_eq!(got.status.reason, "AppArmor");
+        assert_eq!(
+            got.status.message,
+            "Pod was rejected: Cannot enforce AppArmor: AppArmor is not enabled on the host"
+        );
+        assert!(
+            h.rt.sandbox_request(&p.metadata.uid).is_none(),
+            "no sandbox for a rejected pod"
+        );
+    }
+    assert!(h.has_event("AppArmor", "AppArmor is not enabled on the host"));
+    for p in &admitted {
+        let uid = p.metadata.uid.clone();
+        wait_until("sandbox", Duration::from_secs(30), || {
+            h.rt.sandbox_request(&uid).is_some()
+        })
+        .await;
+    }
+    h.kubelet.shutdown().await;
+}
