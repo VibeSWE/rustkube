@@ -391,6 +391,7 @@ class Venue:
                "--insecure-registry", f"127.0.0.1:{REG_PORT}", "--wal-fdatasync"]
         if self.a.mode == "siblings":
             cmd += ["--runtime-bin-dir", self.bin]
+        cmd += list(getattr(self.a, "server_args", None) or [])  # callers' extra flags (F-300 S6)
         log(f"starting server ({tag}): {shlex.join(cmd)}")
         with open(self.server_log, "w") as f:
             self.server = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT)
