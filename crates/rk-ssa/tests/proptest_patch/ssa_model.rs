@@ -197,7 +197,8 @@ impl Model {
     }
 
     fn apply(&mut self, manager: &str, config: &Data, force: bool) -> Expect {
-        if self.exists && !self.tracked {
+        let first_apply = self.exists && !self.tracked;
+        if first_apply {
             let all = self.data.keys().cloned().collect();
             self.owners
                 .insert((BEFORE_FIRST_APPLY.to_owned(), "Update"), all);
@@ -221,10 +222,12 @@ impl Model {
         }
         if !conflicts.is_empty() && !force {
             // A failed request changes nothing (not even the
-            // before-first-apply bookkeeping).
-            self.owners
-                .remove(&(BEFORE_FIRST_APPLY.to_owned(), "Update"));
-            self.gc();
+            // before-first-apply bookkeeping this request started).
+            if first_apply {
+                self.owners
+                    .remove(&(BEFORE_FIRST_APPLY.to_owned(), "Update"));
+                self.gc();
+            }
             return Expect::Conflict(conflicts);
         }
         for (k, v) in config {
@@ -384,6 +387,60 @@ fn ssa_ownership_matches_model_oracle() {
         .run(&prop::collection::vec(step(), 1..14), |steps| run(&steps))
         .map_err(|e| e.to_string())
         .unwrap();
+}
+
+/// Shrunk regressions of [`ssa_ownership_matches_model_oracle`], replayed
+/// on every run.
+#[test]
+fn ssa_model_regressions() {
+    let d = |pairs: &[(&str, &str)]| -> Data {
+        pairs
+            .iter()
+            .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+            .collect()
+    };
+    let cases: Vec<Vec<Step>> = vec![
+        // An untracked object (created by an empty apply, then updated
+        // untracked) records before-first-apply on the next apply; a later
+        // conflicting apply must keep that entry.
+        vec![
+            Step::Apply {
+                manager: "m0",
+                config: d(&[]),
+                force: false,
+            },
+            Step::Update {
+                manager: "u0",
+                data: d(&[("a", "1")]),
+            },
+            Step::Apply {
+                manager: "m0",
+                config: d(&[]),
+                force: false,
+            },
+            Step::Apply {
+                manager: "m0",
+                config: d(&[("a", "2")]),
+                force: false,
+            },
+        ],
+        // Re-applying an empty configuration is a no-op.
+        vec![
+            Step::Apply {
+                manager: "m0",
+                config: d(&[]),
+                force: false,
+            },
+            Step::Apply {
+                manager: "m0",
+                config: d(&[]),
+                force: false,
+            },
+        ],
+    ];
+    for steps in &cases {
+        run(steps).map_err(|e| e.to_string()).unwrap();
+    }
 }
 
 /// Re-applying the configuration that is already applied is a no-op for
