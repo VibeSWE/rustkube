@@ -39,9 +39,11 @@ Exit: 0 verdict matches the expectation, 1 mismatch, 2 setup error (no verdict).
 """
 
 import argparse
+import contextlib
 import os
 import re
 import shlex
+import signal
 import socket
 import struct
 import subprocess
@@ -403,7 +405,8 @@ def case_e():
                   + ["-A ufw-before-forward -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT",
                      "-A ufw-before-forward -j ufw-user-forward",
                      f"-A ufw-user-forward {DIRECT}"]))
-    ok, why, el = wait_order()
+    with thawed():  # the server must place its jump behind the initial ruleset first
+        ok, why, el = wait_order()
     if not ok:
         raise CasePrecondition(f"jump not placed after the initial ufw ruleset within {el:.1f}s: {why}")
     for j in UFW_JUMPS:
@@ -596,14 +599,39 @@ CASES = [
 ]
 
 
+# The server's pid (`nsenter` execs it), frozen while a case reshapes the table.
+SERVER_PID = None
+
+
+@contextlib.contextmanager
+def thawed():
+    """Inside a case's mutate(): let the (frozen) server run, then freeze it again."""
+    if SERVER_PID:
+        os.kill(SERVER_PID, signal.SIGCONT)
+    try:
+        yield
+    finally:
+        if SERVER_PID:
+            os.kill(SERVER_PID, signal.SIGSTOP)
+
+
 def run_case(cid, title, mutate, require_jump, denies):
     reasons = []
     log(f"CASE {cid}: {title}")
+    # The other-rules snapshot must be the table exactly as the case shaped it: a server repair
+    # tick between mutate() and the snapshot would make UNCHANGED vacuous. SIGSTOP freezes the
+    # server process only (an `iptables -w` child it already spawned finishes and frees the
+    # xtables lock); SIGCONT starts the repair clock.
+    if SERVER_PID:
+        os.kill(SERVER_PID, signal.SIGSTOP)
     try:
         mutate()
+        snap = other_rules()
     except CasePrecondition as e:
         return False, [f"precondition: {e}"], None
-    snap = other_rules()
+    finally:
+        if SERVER_PID:
+            os.kill(SERVER_PID, signal.SIGCONT)
     owned = {"FORWARD", ADMIN, *UFW_JUMPS, "ufw-user-forward", *F302_CHAINS}
     ok, why, el = wait_order(require_jump)
     if not ok:
@@ -662,6 +690,8 @@ def main_run(args):
         log("starting: " + shlex.join(cmd))
         with open(srv_log, "w") as f:
             server = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, start_new_session=True)
+        global SERVER_PID
+        SERVER_PID = server.pid
         t0 = time.monotonic()
         while not any(target(r) == CHILD for r in forward_rules()):
             if server.poll() is not None:
