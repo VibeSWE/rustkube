@@ -1724,7 +1724,7 @@ mod tests {
             Some("cluster.local")
         );
         set_corefile(&admin, &k3s_corefile("rk.test")).await;
-        mount_coredns_custom(&admin).await;
+        Box::pin(mount_coredns_custom(&admin)).await;
         create_coredns_custom(
             &admin,
             &[
@@ -1842,7 +1842,7 @@ mod tests {
         // K3s layout: the Corefile imports /etc/coredns/custom/*.server, and
         // the Deployment mounts the optional coredns-custom ConfigMap there.
         set_corefile(&admin, &k3s_corefile("rk.test")).await;
-        mount_coredns_custom(&admin).await;
+        Box::pin(mount_coredns_custom(&admin)).await;
 
         // An imported, more specific block takes rk.test's lookups.
         create_coredns_custom(
