@@ -1,0 +1,103 @@
+# F-309 repro (branch-only, never lands). FIX = the test-only commit that runs
+# assert_consistent before the status assert in r5::uncertain_and_cancelled_service_writes_are_all_or_nothing.
+#   lint    fmt, xtask ci-fast, clippy -D warnings (rk-apiserver, all targets) at FIX
+#   build   builds the rk-apiserver suite test binary once (artifact)
+#   loop    4 shards run the single test up to ITER times each; every failure is classified:
+#           INCONSISTENT  = assert_consistent panicked (stored state not all or nothing: P1)
+#           STATUS        = state consistent, only the status differed (the 422 flake)
+#           OTHER         = anything else (read the log)
+name: a2 F-309 repro
+
+on:
+  push:
+    branches: ["t3/a2-f309-repro"]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  FIX: 863bcfce61f8cf8533800bbf8db18532115ecc21
+  TEST: r5::uncertain_and_cancelled_service_writes_are_all_or_nothing
+  ITER: "6000"
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git checkout -q "$FIX" && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - run: rustup default 1.100.1; rustc --version
+      - run: |
+          cargo fmt --all -- --check
+          cargo --locked xtask ci-fast --ledger conformance/ledger.toml
+          cargo clippy --locked -p rk-apiserver --no-deps --all-targets -- -D warnings
+          echo "LINT OK at $(git rev-parse --short=8 HEAD)"
+
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git checkout -q "$FIX" && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - run: rustup default 1.100.1; rustc --version
+      - name: Free disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      - name: Build the suite binary
+        run: |
+          cargo test --locked -p rk-apiserver --test suite --no-run --message-format=json 2>/dev/null \
+            | jq -r 'select(.reason=="compiler-artifact" and .target.name=="suite" and .executable!=null) | .executable' \
+            | tail -1 > bin.txt
+          bin=$(cat bin.txt); test -x "$bin"; echo "binary: $bin"
+          mkdir -p out && cp "$bin" out/suite && sha256sum out/suite
+          ./out/suite --exact "$TEST" 2>&1 | tail -3
+      - uses: actions/upload-artifact@v4
+        with:
+          name: f309-suite
+          path: out/suite
+          retention-days: 2
+
+  loop:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: f309-suite
+      - name: Loop the test
+        run: |
+          chmod +x suite
+          inc=0; st=0; oth=0; ok=0
+          for i in $(seq 1 "$ITER"); do
+            if ./suite --exact "$TEST" >run.txt 2>&1; then ok=$((ok+1)); continue; fi
+            if grep -qE 'panicked at crates/rk-apiserver/tests/suite/r5\.rs:(5[0-9]|6[0-1]):' run.txt; then
+              inc=$((inc+1)); echo "==== INCONSISTENT iteration $i"; cat run.txt
+            elif grep -qE 'assertion `left == right` failed: (CommitThenUncertain|UncertainNoCommit): ' run.txt; then
+              st=$((st+1)); echo "==== STATUS iteration $i"; grep -E -A3 'panicked at|assertion' run.txt | head -12
+            else
+              oth=$((oth+1)); echo "==== OTHER iteration $i"; cat run.txt
+            fi
+          done
+          echo "F309_RESULT shard=${{ matrix.shard }} iter=$ITER ok=$ok status=$st inconsistent=$inc other=$oth"
+          test "$inc" -eq 0 && test "$oth" -eq 0
