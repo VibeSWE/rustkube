@@ -1021,6 +1021,9 @@ impl Rt {
         }
         validate_container_spec(&spec, self.cfg.isolation)?;
         if let Some(name) = spec.apparmor_profile.as_deref() {
+            // F-289: the default profile is loaded on first use.
+            crate::apparmor::ensure_default_loaded(name)
+                .map_err(|m| api_err(ErrorCode::FailedPrecondition, m))?;
             // F-286: containerd's create-time checks and messages (host
             // without AppArmor, profile not loaded); the launcher still
             // fails closed if the profile vanishes before the payload runs.
