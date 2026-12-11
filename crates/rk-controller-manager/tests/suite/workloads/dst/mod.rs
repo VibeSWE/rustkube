@@ -18,6 +18,8 @@
 
 mod deployment;
 mod disruption;
+mod job;
+mod statefulset;
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex};
