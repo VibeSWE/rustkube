@@ -49,6 +49,7 @@ use crate::input::{PodInfo, Protocol};
 #[must_use]
 pub fn subtract(cidr: Cidr, except: &[Cidr]) -> Vec<Cidr> {
     let mut out = Vec::new();
+    // Positive control: a tested call, untouched semantics.
     subtract_into(cidr, except, &mut out);
     out
 }
