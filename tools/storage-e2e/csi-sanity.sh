@@ -52,9 +52,11 @@ PID=""
 cleanup() {
   [ -n "$PID" ] && kill "$PID" 2>/dev/null && wait "$PID" 2>/dev/null || true
   # csi-sanity unpublishes what it published; anything left is torn down beneath the work dir only.
-  grep -F " $W/" /proc/self/mountinfo | awk '{print $5}' | sort -r | while read -r m; do umount -l "$m" || true; done
-  mountpoint -q "$STORE" && umount -l "$STORE"
-  rm -rf "$W"
+  # Under pipefail a clean run (no mount left, grep exits 1) must not turn the exit status into 1.
+  { grep -F " $W/" /proc/self/mountinfo || true; } | awk '{print $5}' | sort -r \
+    | while read -r m; do umount -l "$m" || true; done
+  if mountpoint -q "$STORE"; then umount -l "$STORE" || true; fi
+  rm -rf "$W" || true
 }
 trap cleanup EXIT
 say() { echo "[$(date +%FT%T)] $*"; }
