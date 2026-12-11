@@ -519,11 +519,14 @@ impl ApiError {
     #[inline(never)]
     #[must_use]
     pub(crate) fn patch_retry_timeout() -> Self {
-        boxed(Status::failure(
+        let mut s = Status::failure(
             504,
             "Timeout",
             "Timeout: request did not complete within requested timeout - context deadline exceeded",
-        ))
+        );
+        // `NewTimeoutError` always sets `Details{RetryAfterSeconds: 0}` (`"details": {}`).
+        s.details = Some(Box::new(StatusDetails::default()));
+        boxed(s)
     }
 
     /// Eviction blocked by a `PodDisruptionBudget` (429 `TooManyRequests`, one
