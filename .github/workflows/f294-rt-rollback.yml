@@ -1,0 +1,229 @@
+# F-294: runtime-journal ROLLBACK check for GIVEN rustkube bytes (tools/f294-rt-rollback-fixture/fixture.py;
+# test infra only, no product code). One AppArmor-enabled root runner: binary N+1 runs plain, privileged,
+# procMount=Unmasked (hostUsers: false) and Localhost-AppArmor-profiled (a real deny-write profile) pods under
+# `rustkube server --spawn-runtime --runtime-bin-dir`; the server detaches, the bin dir is repointed to binary N,
+# server N adopts the live runtime and rt is killed so the anchor respawns it from N against the SAME run dir and
+# journal. Cases: journal_open, node_ready, plain_survives, privileged, procmount, apparmor (see the fixture).
+#
+# A run entry is {"id", "new_sha","new_sha256","new_from_run", "old_sha","old_sha256","old_from_run", "expect_fail"}:
+#   *_sha / *_sha256  commit and rustkube sha256 of N+1 (new) and N (old). Bytes are an RC reproduce (release,
+#                     --locked, rustc 1.100.1 as root, CARGO_HOME=/root/.cargo, CARGO_INCREMENTAL=0, as in
+#                     f285-forward-fixture.yml) that FAILS unless the binary's sha256 matches;
+#   *_from_run        instead reuse bytes from run <id>: every artifact of that run whose name contains "bin" is
+#                     searched (also inside *.tar.xz) for a file with exactly that sha256 (e.g. an f285-bin-* or
+#                     f294-bin-* artifact, or a branch verify build);
+#   expect_fail       "" = every case must pass (the gate verdict); "a,b" = exactly those cases must fail with every
+#                     case run (a negative control, e.g. N+1 = F-286 bytes over N = rc11 e92364c1); "report".
+#                     N+1 = N (same sha256) is a self-rollback: an rt restart on the same bytes (a positive control).
+# Inputs, either way:
+#   * workflow_dispatch (once this file is on the default branch): one entry from the inputs;
+#   * push of a branch t3/f294-run-<name> that adds .github/f294-runs.json, a JSON array of entries; never lands.
+# Verdict: each proof job's last report line: F294_RESULT PASS (gate) or CONTROL_OK (control); the job fails otherwise.
+name: F-294 rt rollback fixture
+
+on:
+  push:
+    branches:
+      - t3/f294-run-*
+  workflow_dispatch:
+    inputs:
+      id:
+        description: "Short label, e.g. cutover-vs-rc13"
+        required: true
+      new_sha:
+        description: "N+1 commit (40 hex): writes the journal"
+        required: true
+      new_sha256:
+        description: "N+1 rustkube sha256 (64 hex)"
+        required: true
+      new_from_run:
+        description: "Reuse N+1 bytes from this run instead of rebuilding"
+        required: false
+        default: ""
+      old_sha:
+        description: "N commit (40 hex): rolled back to"
+        required: true
+      old_sha256:
+        description: "N rustkube sha256 (64 hex)"
+        required: true
+      old_from_run:
+        description: "Reuse N bytes from this run instead of rebuilding"
+        required: false
+        default: ""
+      expect_fail:
+        description: "\"\" = all cases pass; comma-separated case ids = negative control; report"
+        required: false
+        default: ""
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: f294-rb-${{ github.ref }}-${{ inputs.id || 'file' }}
+  cancel-in-progress: true
+
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      runs: ${{ steps.p.outputs.runs }}
+      bytes: ${{ steps.p.outputs.bytes }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'push'
+      - id: p
+        env:
+          IN: ${{ toJSON(inputs) }}
+        run: |
+          set -euo pipefail
+          if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
+            runs=$(echo "$IN" | jq -c '[{id, new_sha, new_sha256, new_from_run, old_sha, old_sha256, old_from_run, expect_fail}]')
+          else
+            [ -f .github/f294-runs.json ] || { echo "::error::a t3/f294-run-* branch must add .github/f294-runs.json"; exit 1; }
+            runs=$(jq -c . .github/f294-runs.json)
+          fi
+          runs=$(echo "$runs" | jq -c 'map(.expect_fail //= "" | .new_from_run //= "" | .old_from_run //= "")')
+          echo "$runs" | jq -e 'type == "array" and length > 0 and all(.[];
+            (.id|test("^[a-z0-9][a-z0-9._-]{0,31}$"))
+            and (.new_sha|test("^[0-9a-f]{40}$")) and (.old_sha|test("^[0-9a-f]{40}$"))
+            and (.new_sha256|test("^[0-9a-f]{64}$")) and (.old_sha256|test("^[0-9a-f]{64}$"))
+            and (.new_from_run|test("^[0-9]*$")) and (.old_from_run|test("^[0-9]*$"))
+            and (.expect_fail|test("^(report|[a-z_]+(,[a-z_]+)*)?$")))
+            and ([.[].id] | length == (unique | length))' >/dev/null \
+            || { echo "::error::invalid run entries: $runs"; exit 1; }
+          # One bytes job per distinct sha256 (an N shared by several entries is built once).
+          bytes=$(echo "$runs" | jq -c '[.[] | {sha: .new_sha, sha256: .new_sha256, from_run: .new_from_run},
+            {sha: .old_sha, sha256: .old_sha256, from_run: .old_from_run}]
+            | group_by(.sha256) | map({sha256: .[0].sha256, sha: .[0].sha, key: .[0].sha256[0:16],
+              shas: ([.[].sha] | unique), from_run: ([.[].from_run | select(. != "")] | first // "")})')
+          echo "$bytes" | jq -e 'all(.[]; (.shas | length) == 1)' >/dev/null \
+            || { echo "::error::one sha256 is given for two commits: $bytes"; exit 1; }
+          echo "$runs" | jq .; echo "$bytes" | jq .
+          echo "runs=$runs" >> "$GITHUB_OUTPUT"
+          echo "bytes=$bytes" >> "$GITHUB_OUTPUT"
+
+  build:
+    name: bytes ${{ matrix.key }} @ ${{ matrix.sha }}
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.bytes) }}
+    steps:
+      - name: Fetch the bin artifacts of run ${{ matrix.from_run }}
+        if: matrix.from_run != ''
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "*bin*"
+          path: reuse
+          run-id: ${{ matrix.from_run }}
+          github-token: ${{ github.token }}
+      - name: Pick the file with sha256 ${{ matrix.sha256 }}
+        if: matrix.from_run != ''
+        run: |
+          set -euo pipefail
+          find reuse -name '*.tar.xz' -print0 | while IFS= read -r -d '' t; do mkdir -p "$t.d"; tar -C "$t.d" -xJf "$t"; done
+          hit=$(find reuse -type f -size +1M -exec sha256sum {} + | awk -v w="${{ matrix.sha256 }}" '$1 == w {print $2; exit}')
+          [ -n "$hit" ] || { echo "::error::run ${{ matrix.from_run }} has no bin artifact file with sha256 ${{ matrix.sha256 }}"; exit 1; }
+          echo "reusing $hit"; mkdir -p kit/bin && cp "$hit" kit/bin/rustkube
+      - name: Free runner disk
+        if: matrix.from_run == ''
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+      - uses: actions/checkout@v4
+        if: matrix.from_run == ''
+        with:
+          ref: ${{ matrix.sha }}
+      - name: RC toolchain (rustc 1.100.1 as root, CARGO_HOME=/root/.cargo)
+        if: matrix.from_run == ''
+        run: |
+          set -euo pipefail
+          [ "$(git rev-parse HEAD)" = "${{ matrix.sha }}" ]
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq protobuf-compiler >/dev/null
+          curl -sSf https://sh.rustup.rs | sudo -H sh -s -- -y -q --profile minimal --default-toolchain 1.100.1
+      - name: RC build (release, --locked, as root with a clean env)
+        if: matrix.from_run == ''
+        run: |
+          set -euo pipefail
+          sudo -H env -i HOME=/root PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            CARGO_INCREMENTAL=0 cargo build --locked --release -p rustkube --bin rustkube
+          sudo chown -R "$(id -u):$(id -g)" target
+          mkdir -p kit/bin && cp target/release/rustkube kit/bin/rustkube
+      - name: sha256 must match
+        run: |
+          set -euo pipefail
+          got=$(sha256sum kit/bin/rustkube | cut -c1-64)
+          echo "want ${{ matrix.sha256 }}"; echo "got  $got"
+          [ "$got" = "${{ matrix.sha256 }}" ] || { echo "::error::bytes do not match: $got"; exit 1; }
+          (cd kit/bin && sha256sum rustkube > SHA256SUMS)
+          echo "\`$got\` from \`${{ matrix.sha }}\`${{ matrix.from_run != '' && format(' (reused from run {0})', matrix.from_run) || ' (reproduced)' }}" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: f294-bin-${{ matrix.key }}
+          path: kit/bin
+          retention-days: 5
+
+  proof:
+    name: rollback ${{ matrix.id }} (expect_fail=${{ matrix.expect_fail || 'none' }})
+    needs: [plan, build]
+    if: always() && needs.plan.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.runs) }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bytes (N+1 = new, N = old)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          for side in new old; do
+            if [ "$side" = new ]; then want="${{ matrix.new_sha256 }}"; else want="${{ matrix.old_sha256 }}"; fi
+            rm -rf "kit/$side"; mkdir -p "kit/$side"
+            gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n "f294-bin-${want:0:16}" -D "kit/$side"
+            (cd "kit/$side" && sha256sum -c --quiet SHA256SUMS)
+            [ "$(cut -c1-64 "kit/$side/SHA256SUMS")" = "$want" ]
+            chmod 0755 "kit/$side/rustkube"
+            echo "$side: $want"
+          done
+      - name: Venue (AppArmor on, docker off, CNI plugins, static busybox)
+        run: |
+          set -euo pipefail
+          sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq containernetworking-plugins apparmor busybox-static >/dev/null
+          [ ! -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] || sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo swapoff -a
+          [ "$(cat /sys/module/apparmor/parameters/enabled)" = Y ] || { echo "::error::AppArmor is not enabled"; exit 1; }
+          br=$(dpkg -L containernetworking-plugins | grep -E '/bridge$' | head -1); [ -n "$br" ]
+          echo "CNI_BIN_DIR=$(dirname "$br")" >> "$GITHUB_ENV"
+          file -L /bin/busybox | grep -q static; uname -r
+      - name: Run the fixture
+        run: |
+          sudo python3 tools/f294-rt-rollback-fixture/fixture.py run --new "$PWD/kit/new/rustkube" \
+            --old "$PWD/kit/old/rustkube" --work "$RUNNER_TEMP/f294" --cni-bin-dir "$CNI_BIN_DIR" \
+            --expect-fail "${{ matrix.expect_fail }}" 2>&1 | tee "$RUNNER_TEMP/f294-report.txt"
+          exit "${PIPESTATUS[0]}"
+      - name: Report
+        if: always()
+        run: |
+          { echo "### ${{ matrix.id }}: N+1 ${{ matrix.new_sha256 }} -> N ${{ matrix.old_sha256 }}"; echo '```';
+            sed -n '/==== F-294 report ====/,/^---- /p' "$RUNNER_TEMP/f294-report.txt"; tail -n 1 "$RUNNER_TEMP/f294-report.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+          mkdir -p "$RUNNER_TEMP/logs"
+          sudo sh -c "cp $RUNNER_TEMP/f294/server-*.log $RUNNER_TEMP/f294/data/rustkube-rt.log $RUNNER_TEMP/logs/ 2>/dev/null; chmod -R a+r $RUNNER_TEMP/logs" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: f294-report-${{ matrix.id }}
+          path: |
+            ${{ runner.temp }}/f294-report.txt
+            ${{ runner.temp }}/logs
+          retention-days: 7
