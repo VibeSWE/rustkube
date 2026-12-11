@@ -47,21 +47,21 @@ impl PacketSocket {
     /// Unknown interface, missing `CAP_NET_RAW`, or a failed syscall.
     pub fn open(ifname: &str, ethertype: u16) -> io::Result<Self> {
         use rustix::net::{AddressFamily, SocketFlags, SocketType};
-        let protocol = match ethertype {
-            ETHERTYPE_ARP => rustix::net::eth::ARP,
-            ETHERTYPE_IPV6 => rustix::net::eth::IPV6,
-            _ => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidInput,
-                    "unsupported ethertype",
-                ));
-            }
-        };
+        if !matches!(ethertype, ETHERTYPE_ARP | ETHERTYPE_IPV6) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "unsupported ethertype",
+            ));
+        }
+        // Protocol 0: the socket receives nothing until `bind` below names
+        // the ethertype AND the interface, so no frame from another
+        // interface is ever queued on it (with the ethertype here it would
+        // see every interface's frames between `socket` and `bind`).
         let fd = rustix::net::socket_with(
             AddressFamily::PACKET,
             SocketType::RAW,
             SocketFlags::CLOEXEC,
-            Some(protocol),
+            None,
         )?;
         let ifindex = i32::try_from(rustix::net::netdevice::name_to_index(&fd, ifname)?)
             .map_err(|e| io::Error::new(io::ErrorKind::InvalidInput, e))?;
