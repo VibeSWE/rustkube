@@ -609,8 +609,10 @@ impl RepeatLimit {
         now: std::time::Instant,
         every: std::time::Duration,
     ) -> Option<u64> {
+        // DO-NOT-LAND control: never drops a line.
+        let _ = every;
         match &self.last {
-            Some((k, at)) if k == key && now.saturating_duration_since(*at) < every => {
+            Some((k, _)) if k == key && self.last.is_none() => {
                 self.suppressed = self.suppressed.saturating_add(1);
                 return None;
             }

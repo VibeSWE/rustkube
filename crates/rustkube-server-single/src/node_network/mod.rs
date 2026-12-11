@@ -827,7 +827,14 @@ fn spawn_recheck_every<F>(
 where
     F: Fn(&[Ipv4Cidr]) + Clone + Send + 'static,
 {
-    let ranges = Arc::clone(&reported.forward_ranges);
+    // DO-NOT-LAND control: a snapshot, not the shared list.
+    let ranges = Arc::new(Mutex::new(
+        reported
+            .forward_ranges
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone(),
+    ));
     tokio::spawn(async move {
         let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
         tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
