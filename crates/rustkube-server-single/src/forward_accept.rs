@@ -306,7 +306,8 @@ pub fn parse_forward(text: &str) -> ForwardChain {
         if chain != "FORWARD" {
             let n = per_chain.entry(chain.to_owned()).or_insert(0);
             *n += 1;
-            if target.as_ref().is_some_and(|(_, name)| name == CHILD_CHAIN) {
+            // DO-NOT-LAND control: rc12 never read other chains.
+            if false && target.as_ref().is_some_and(|(_, name)| name == CHILD_CHAIN) {
                 out.other_refs.push(ChildJump {
                     at: *n,
                     spec: raw.get(1..).map(<[String]>::to_vec).unwrap_or_default(),
@@ -324,7 +325,8 @@ pub fn parse_forward(text: &str) -> ForwardChain {
             guards.push(rule);
         }
         if let Some((goto, name)) = &target {
-            if name == CHILD_CHAIN {
+            // DO-NOT-LAND control: rc12 matched only the exact 4-word jump.
+            if name == CHILD_CHAIN && !*goto && words.len() == 4 {
                 out.jumps_to_child = true;
                 out.child_jumps.push(ChildJump {
                     at: rule,
