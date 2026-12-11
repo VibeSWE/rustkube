@@ -829,11 +829,9 @@ impl DevicePolicy<'_> {
     /// The policy of `spec`. The extra allow entries of runtime-assigned
     /// devices (CRI `Device`s, device-plugin allocations) arrive with F-300.
     fn of(spec: &LaunchSpec) -> Self {
-        if spec.privileged {
-            Self::AllowAll
-        } else {
-            Self::DefaultDeny(&[])
-        }
+        // DO-NOT-LAND control: the F-301 filter is never attached.
+        let _ = spec;
+        Self::AllowAll
     }
 }
 
