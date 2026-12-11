@@ -519,6 +519,71 @@ fn empty_dir_root_takes_the_pod_fs_group_with_setgid() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// Upstream `emptyDir.SetUpAt` returns early on its `ready` marker: after a
+/// kubelet restart (a fresh manager: no in-memory fingerprints) a set-up
+/// `emptyDir` is reused as it stands. The fsGroup walk does not run again
+/// (a file a container made `0600` stays `0600`, not `0660`) and the root
+/// keeps the mode the container gave it; a volume directory that went
+/// missing is set up again, ownership included.
+#[test]
+fn empty_dir_ownership_is_applied_once_across_kubelet_restarts() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    use rk_kubelet::volumes::{VolumeKind, VolumePlan};
+
+    let root = scratch("fsgroup-restart");
+    let gid = std::fs::metadata(&root).expect("stat").gid();
+    let plans = vec![VolumePlan {
+        name: "scratch".to_owned(),
+        kind: VolumeKind::EmptyDir {
+            memory: false,
+            size_limit: None,
+            fs_group: Some(gid),
+        },
+    }];
+    let mode = |p: &std::path::Path| std::fs::metadata(p).expect("stat").mode() & 0o7777;
+    let chmod = |p: &std::path::Path, m: u32| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).expect("chmod");
+    };
+    // Every call is a freshly started kubelet over the same root.
+    let setup = || {
+        HostVolumeManager::new(&root, false)
+            .setup("pod-fsg-r", &plans)
+            .expect("setup")
+            .paths
+            .get("scratch")
+            .cloned()
+            .expect("path")
+    };
+    let dir = setup();
+    assert_eq!(mode(&dir), 0o2777, "first setup applies fsGroup");
+    let file = dir.join("private");
+    std::fs::write(&file, b"x").expect("write");
+    chmod(&file, 0o600);
+    chmod(&dir, 0o2770);
+
+    assert_eq!(setup(), dir);
+    assert_eq!(
+        mode(&file),
+        0o600,
+        "a restart does not walk fsGroup ownership again"
+    );
+    assert_eq!(mode(&dir), 0o2770, "a restart does not re-chmod the root");
+
+    std::fs::remove_dir_all(&dir).expect("remove volume dir");
+    let fresh = setup();
+    assert_eq!(
+        mode(&fresh),
+        0o2777,
+        "a missing volume is set up again, ownership included"
+    );
+    assert_eq!(std::fs::metadata(&fresh).expect("stat").gid(), gid);
+    HostVolumeManager::new(&root, false)
+        .teardown("pod-fsg-r")
+        .expect("teardown");
+    std::fs::remove_dir_all(&root).ok();
+}
+
 #[test]
 fn sub_paths_resolve_beneath_the_pinned_volume_root_only() {
     use rk_kubelet::ErrorKind;

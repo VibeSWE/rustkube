@@ -46,6 +46,8 @@ pub enum EmptyDirMedium {
 pub struct EmptyDirVolume {
     dir: OwnedFd,
     mount: Option<TmpfsMount>,
+    /// An existing tmpfs was adopted rather than mounted by this call.
+    adopted: bool,
 }
 
 impl EmptyDirVolume {
@@ -59,6 +61,14 @@ impl EmptyDirVolume {
     #[must_use]
     pub fn is_memory_backed(&self) -> bool {
         self.mount.is_some()
+    }
+
+    /// Whether an existing tmpfs was adopted (a retry or a kubelet restart)
+    /// instead of mounted by this call: its contents and root mode are the
+    /// ones left there. Always `false` for a disk volume.
+    #[must_use]
+    pub fn adopted(&self) -> bool {
+        self.adopted
     }
 
     /// Whether the tmpfs was mounted with `noswap`.
@@ -151,7 +161,11 @@ fn setup_volume_dir_with(
     let dir = open_dir(parent, name)?;
     let EmptyDirMedium::Memory { size_limit_bytes } = medium else {
         fs::fchmod(&dir, Mode::from_raw_mode(mode)).map_err(Error::sys("fchmod"))?;
-        return Ok(EmptyDirVolume { dir, mount: None });
+        return Ok(EmptyDirVolume {
+            dir,
+            mount: None,
+            adopted: false,
+        });
     };
     let opts = TmpfsOptions {
         size_bytes: size_limit_bytes.filter(|&n| n > 0),
@@ -166,6 +180,7 @@ fn setup_volume_dir_with(
         return Ok(EmptyDirVolume {
             dir,
             mount: Some(existing),
+            adopted: true,
         });
     }
     fs::fchmod(&dir, Mode::from_raw_mode(mode)).map_err(Error::sys("fchmod"))?;
@@ -182,6 +197,7 @@ fn setup_volume_dir_with(
     Ok(EmptyDirVolume {
         dir,
         mount: Some(mount),
+        adopted: false,
     })
 }
 
