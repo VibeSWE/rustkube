@@ -17,6 +17,19 @@ script_dir=$(cd "$(dirname "$0")" && pwd)
 repo_root=$(git -C "$script_dir/.." rev-parse --show-toplevel 2>/dev/null || (cd "$script_dir/.." && pwd))
 cd "$repo_root"
 
+# CI_TIER1_PART splits the gate across two runners (ci.yml matrix) so neither holds the
+# clippy AND the test target dirs/link jobs at once (the 16 GB hosted runner lost
+# communication ~68 min into the combined gate):
+#   lint  fmt, xtask ci-fast, conformance ratchet, clippy, Python/shell checks, size budget
+#   test  workspace binaries + unit/integration/doc tests
+#   all   both, in the historical order (default: local runs, Colab, boat)
+tier1_part=${CI_TIER1_PART:-all}
+case "$tier1_part" in
+    all|lint|test) ;;
+    *) echo "ERROR: CI_TIER1_PART must be all, lint or test (got '$tier1_part')" >&2; exit 2 ;;
+esac
+want() { [[ "$tier1_part" == all || "$tier1_part" == "$1" ]]; }
+
 max_secs=${CI_TIER1_MAX_SECS:-90}
 if ! [[ "$max_secs" =~ ^[0-9]+$ ]]; then
     echo "ERROR: CI_TIER1_MAX_SECS must be a non-negative integer (got '$max_secs')" >&2
@@ -84,10 +97,11 @@ run_step() {
     echo "    [tier1] $label passed (${elapsed}s)"
 }
 
-if [[ "${CI_CHECK_FMT:-0}" == "1" ]]; then
+if want lint && [[ "${CI_CHECK_FMT:-0}" == "1" ]]; then
     run_step "rustfmt check" cargo fmt --all -- --check
 fi
 
+if want lint; then
 ci_fast_args=(--locked xtask ci-fast --ledger conformance/ledger.toml)
 if [[ -n "${CI_BASE_REF:-}" ]]; then
     ci_fast_args+=(--base-ref "$CI_BASE_REF")
@@ -100,6 +114,7 @@ if [[ -n "${CI_CONFORMANCE_REPORT:-}" ]]; then
         ratchet_args+=(--scoped)
     fi
     run_step "conformance ratchet report verification" cargo "${ratchet_args[@]}"
+fi
 fi
 
 workspace_exclude_pkgs=(
@@ -155,7 +170,10 @@ discover_doctest_pkg_flags() {
     done
 }
 
-run_step "clippy (--locked --workspace --all-targets -D warnings)" cargo clippy --locked --workspace "${workspace_excludes[@]}" --all-targets -- -D warnings
+if want lint; then
+    run_step "clippy (--locked --workspace --all-targets -D warnings)" cargo clippy --locked --workspace "${workspace_excludes[@]}" --all-targets -- -D warnings
+fi
+if want test; then
 # Prune stale snapshot binaries and rebuild workspace bins (e.g. rustkube-anchor, rustkube-launch)
 # before running integration tests so warm snapshots never leak pre-rename binaries.
 rm -f target/debug/rustkube-anchor target/debug/rustkube-launch
@@ -171,7 +189,9 @@ if command -v cargo-nextest >/dev/null 2>&1 || cargo nextest --version >/dev/nul
 else
     run_step "workspace tests (cargo test)" cargo test --locked --workspace "${workspace_excludes[@]}"
 fi
+fi # want test
 
+if want lint; then
 py_cache_dir=$(mktemp -d)
 trap 'rm -rf "$py_cache_dir"' EXIT
 run_step "baseline-harness unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/baseline-harness/test_measure.py
@@ -349,6 +369,8 @@ if [[ "${CI_CHECK_BINARY_SIZE:-0}" == "1" || -f target/release/rustkube-server-s
         exit 1
     fi
 fi
+
+fi # want lint
 
 gate_end=$(date +%s)
 total_elapsed=$((gate_end - gate_start))
