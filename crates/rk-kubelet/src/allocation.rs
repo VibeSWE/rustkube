@@ -431,6 +431,13 @@ pub enum AdmitError {
     /// Checkpoint write failed; the pod was NOT admitted and admission must be
     /// retried before starting any container.
     Persist(String),
+    /// F-304: the pod does not fit (or claims host ports) only because pods
+    /// admitted before a kubelet restart are not reconciled yet: one of them
+    /// may be a finished pod whose containers are already stopped (inactive),
+    /// whose host ports are not re-registered yet. The pod was NOT admitted;
+    /// admission is retried, and the rejection becomes final only once
+    /// every restored pod is reconciled (see `State::unreconciled`).
+    Deferred(Rejection),
 }
 
 impl From<Rejection> for AdmitError {
@@ -487,6 +494,17 @@ struct State {
     /// until [`AllocationManager::remove_pod`]. In memory only: a restarted
     /// kubelet counts them again until their cleanup finishes.
     inactive: BTreeSet<String>,
+    /// F-304: pods restored from `allocated_pods_state` at startup that their
+    /// worker has not reconciled yet. In memory only, seeded by
+    /// [`AllocationManager::new`]. A restored pod is reconciled when it is
+    /// re-admitted ([`AllocationManager::add_pod`]: still active, its host
+    /// ports re-registered), deactivated (containers confirmed stopped),
+    /// removed or dropped by [`AllocationManager::retain`]. Until then the
+    /// manager cannot tell whether it still counts (a finished Job awaiting
+    /// teardown does not, upstream `filterOutInactivePods` /
+    /// `pod_workers.go` issue 105523), so a NEW pod that would fit without
+    /// the unreconciled pods is deferred, never terminally rejected.
+    unreconciled: BTreeSet<String>,
     /// Host ports bound by admitted pods (only pods that have any). Not
     /// checkpointed: a restarted kubelet re-admits every allocated pod
     /// through [`AllocationManager::add_pod`], which re-registers them.
@@ -514,6 +532,11 @@ pub const REASON_NODE_PORTS: &str = "NodePorts";
 /// Upstream `PredicateFailureError{NodePorts, nodeports.ErrReason}.Error()`.
 pub const MSG_NODE_PORTS: &str =
     "Predicate NodePorts failed: node(s) didn't have free ports for the requested pod ports";
+
+/// F-304: the message of a host-port admission deferred until the pods
+/// admitted before a kubelet restart have re-registered their host ports.
+pub const MSG_PORTS_UNRECONCILED: &str =
+    "waiting for pods admitted before the kubelet restart to re-register their host ports";
 
 /// Upstream `framework.DefaultBindAllHostIP`.
 const BIND_ALL_HOST_IP: &str = "0.0.0.0";
@@ -871,6 +894,7 @@ impl AllocationManager {
         resize_restart.retain(|uid, _| allocated.contains_key(uid));
         admitted.retain(|uid, _| allocated.contains_key(uid));
         host_network.retain(|uid| allocated.contains_key(uid));
+        state.unreconciled = state.admitted.keys().cloned().collect();
         Ok(Self {
             cpu_milli: (resources.cpu_millis - resources.reserved_cpu_millis).max(0),
             memory_bytes: (resources.memory_bytes - resources.reserved_memory_bytes).max(0),
@@ -940,6 +964,7 @@ impl AllocationManager {
             .host_network
             .iter()
             .chain(&st.inactive)
+            .chain(&st.unreconciled)
             .map(|uid| core::mem::size_of::<String>() + uid.capacity())
             .sum();
         pods(&st.allocated) + pods(&st.actuated) + admitted + ports + uid_sets
@@ -1022,10 +1047,23 @@ impl AllocationManager {
         mem: i64,
         adding: bool,
     ) -> Result<(), Rejection> {
-        let others = st
-            .admitted
-            .iter()
-            .filter(|(u, _)| u.as_str() != uid && !st.inactive.contains(u.as_str()));
+        self.fits_skipping(st, uid, (cpu, mem), adding, None)
+    }
+
+    /// [`Self::fits`], also skipping the pods in `skip` (if any).
+    fn fits_skipping(
+        &self,
+        st: &State,
+        uid: &str,
+        (cpu, mem): (i64, i64),
+        adding: bool,
+        skip: Option<&BTreeSet<String>>,
+    ) -> Result<(), Rejection> {
+        let others = st.admitted.iter().filter(|(u, _)| {
+            u.as_str() != uid
+                && !st.inactive.contains(u.as_str())
+                && !skip.is_some_and(|s| s.contains(u.as_str()))
+        });
         let (mut used_cpu, mut used_mem, mut count) = (0i64, 0i64, 0usize);
         for (_, (c, m)) in others {
             used_cpu = used_cpu.saturating_add(*c);
@@ -1043,6 +1081,27 @@ impl AllocationManager {
             return Err(insufficient("memory", mem, used_mem, self.memory_bytes));
         }
         Ok(())
+    }
+
+    /// F-304: a capacity rejection of a new pod is final unless the pod
+    /// would fit once the not yet reconciled restored pods are skipped (one
+    /// of them may be inactive): then admission is deferred and retried.
+    fn final_or_deferred(
+        &self,
+        st: &State,
+        uid: &str,
+        req: (i64, i64),
+        r: Rejection,
+    ) -> AdmitError {
+        if st.unreconciled.iter().any(|u| u != uid)
+            && self
+                .fits_skipping(st, uid, req, true, Some(&st.unreconciled))
+                .is_ok()
+        {
+            AdmitError::Deferred(r)
+        } else {
+            AdmitError::Rejected(r)
+        }
     }
 
     /// Upstream `AddPod`: admits `pod` at its allocated resources (the
@@ -1098,12 +1157,23 @@ impl AllocationManager {
             if !st.host_ports.contains_key(uid) {
                 register_host_ports(&mut st, uid, host_ports(pod));
             }
+            st.unreconciled.remove(uid);
             return Ok(alloc);
         }
         validate_pod_quantities(pod)?;
         let (cpu, mem) = try_pod_requests(pod)?;
-        self.fits(&st, uid, cpu, mem, true)?;
+        if let Err(r) = self.fits(&st, uid, cpu, mem, true) {
+            return Err(self.final_or_deferred(&st, uid, (cpu, mem), r));
+        }
         let ports = host_ports(pod);
+        if !ports.is_empty() && st.unreconciled.iter().any(|u| u != uid) {
+            // A restored pod's host ports are not checkpointed: they are
+            // only known again once it is re-admitted (or gone).
+            return Err(AdmitError::Deferred(Rejection {
+                reason: REASON_NODE_PORTS.to_owned(),
+                message: MSG_PORTS_UNRECONCILED.to_owned(),
+            }));
+        }
         if host_ports_conflict(&st, uid, &ports) {
             return Err(AdmitError::Rejected(Rejection {
                 reason: REASON_NODE_PORTS.to_owned(),
@@ -1535,6 +1605,7 @@ impl AllocationManager {
             }
         }
         st.inactive.remove(uid);
+        st.unreconciled.remove(uid);
         st.host_ports.remove(uid);
         let old_act = st.actuated.remove(uid);
         let old_pod_act = st.pod_actuated.remove(uid);
@@ -1614,6 +1685,7 @@ impl AllocationManager {
             }
         }
         st.inactive.retain(|u| known.contains(u));
+        st.unreconciled.retain(|u| known.contains(u));
         st.host_ports.retain(|u, _| known.contains(u));
         let act_changed = st.actuated.keys().any(|u| !known.contains(u))
             || st.pod_actuated.keys().any(|u| !known.contains(u))
@@ -1670,6 +1742,14 @@ impl AllocationManager {
         if st.admitted.contains_key(uid) && !st.inactive.contains(uid) {
             st.inactive.insert(uid.to_owned());
         }
+        st.unreconciled.remove(uid);
+    }
+
+    /// F-304: pods restored at startup that are not reconciled yet (see
+    /// [`AdmitError::Deferred`]).
+    #[must_use]
+    pub fn unreconciled(&self) -> usize {
+        self.lock().unreconciled.len()
     }
 
     /// `(cpu milli, memory bytes)` requested by all admitted pods.
@@ -2118,6 +2198,120 @@ mod tests {
         assert_eq!(r.reason, "OutOfcpu");
     }
 
+    /// F-304 (rc12 Astra RC12-03): every admitted pod is restored from the
+    /// checkpoint after a kubelet restart and counts again, including a
+    /// finished Job whose cleanup is still pending (`inactive` is in memory
+    /// only). A new pod that fits once that Job is known stopped is
+    /// deferred, never terminally rejected, until the restored pods are
+    /// reconciled; then it is admitted.
+    #[test]
+    fn a_restart_defers_capacity_rejections_until_restored_pods_reconcile() {
+        let store = Arc::new(CheckpointDir::in_memory());
+        let res = node(2000, 4 * GI); // pods: 3
+        let m = AllocationManager::new(&res, Arc::clone(&store)).unwrap();
+        let done = pod("done", vec![container("c", "1500m", "3Gi")]);
+        let running = pod("running", vec![container("c", "1m", "1Mi")]);
+        let other = pod("other", vec![container("c", "1m", "1Mi")]);
+        for p in [&done, &running, &other] {
+            m.add_pod(p).unwrap();
+        }
+        assert_eq!(m.unreconciled(), 0, "nothing is restored on a fresh start");
+        m.deactivate("done");
+        drop(m);
+
+        let m = AllocationManager::new(&res, Arc::clone(&store)).unwrap();
+        assert_eq!(m.unreconciled(), 3);
+        let new = pod("new", vec![container("c", "1500m", "3Gi")]);
+        let Err(AdmitError::Deferred(r)) = m.add_pod(&new) else {
+            panic!("a pod that fits once `done` is reconciled must be deferred");
+        };
+        assert_eq!(r.reason, "OutOfpods");
+        // The restored active pods re-admit (and stay counted); the decision
+        // still waits on `done`.
+        m.add_pod(&running).unwrap();
+        m.add_pod(&other).unwrap();
+        assert_eq!(m.unreconciled(), 1);
+        assert!(matches!(m.add_pod(&new), Err(AdmitError::Deferred(_))));
+        assert!(
+            m.allocated("new").is_none(),
+            "a deferred pod is not admitted"
+        );
+        // `done`'s containers are confirmed stopped: it no longer counts.
+        m.deactivate("done");
+        assert_eq!(m.unreconciled(), 0);
+        m.add_pod(&new).unwrap();
+        assert!(
+            m.allocated("done").is_some(),
+            "the finished pod keeps its allocation until remove_pod"
+        );
+    }
+
+    /// F-304: once the restored pods are reconciled and still count, the
+    /// rejection is final; a pod that could not fit even without any
+    /// restored pod is rejected at once; a restored pod that is removed or
+    /// gone from the API is reconciled too.
+    #[test]
+    fn a_restart_rejects_for_good_what_does_not_fit_after_reconciliation() {
+        let store = Arc::new(CheckpointDir::in_memory());
+        let res = node(2000, 4 * GI);
+        let m = AllocationManager::new(&res, Arc::clone(&store)).unwrap();
+        let busy = pod("busy", vec![container("c", "1500m", "1Gi")]);
+        m.add_pod(&busy).unwrap();
+        m.add_pod(&pod("gone", vec![container("c", "1m", "1Mi")]))
+            .unwrap();
+        drop(m);
+
+        let m = AllocationManager::new(&res, Arc::clone(&store)).unwrap();
+        let huge = pod("huge", vec![container("c", "3", "1Gi")]);
+        let Err(AdmitError::Rejected(r)) = m.add_pod(&huge) else {
+            panic!("a pod over node allocatable is rejected at once");
+        };
+        assert_eq!(r.reason, "OutOfcpu");
+        let new = pod("new", vec![container("c", "1500m", "1Gi")]);
+        assert!(matches!(m.add_pod(&new), Err(AdmitError::Deferred(_))));
+        m.add_pod(&busy).unwrap();
+        // `gone` vanished while the kubelet was down.
+        m.retain(&HashSet::from(["busy".to_owned()])).unwrap();
+        assert_eq!(m.unreconciled(), 0);
+        let Err(AdmitError::Rejected(r)) = m.add_pod(&new) else {
+            panic!("`busy` still runs: the rejection is final");
+        };
+        assert_eq!(r.reason, "OutOfcpu");
+        m.remove_pod("busy").unwrap();
+        m.add_pod(&new).unwrap();
+    }
+
+    /// F-304 / RC12-03 "keep port ownership": host ports are not
+    /// checkpointed, so after a restart a restored pod's ports are unknown
+    /// until it is re-admitted. A new pod claiming host ports is deferred
+    /// meanwhile instead of being admitted onto a port a restored pod may
+    /// hold.
+    #[test]
+    fn a_restart_defers_host_port_pods_until_restored_ports_are_known() {
+        let store = Arc::new(CheckpointDir::in_memory());
+        let res = NodeResources {
+            pods: 110,
+            ..node(4000, 4 * GI)
+        };
+        let m = AllocationManager::new(&res, Arc::clone(&store)).unwrap();
+        let holder = port_pod("holder", &[("", "", 21017)], None);
+        m.add_pod(&holder).unwrap();
+        drop(m);
+
+        let m = AllocationManager::new(&res, Arc::clone(&store)).unwrap();
+        let ss = port_pod("ss-0", &[("", "", 21017)], None);
+        let Err(AdmitError::Deferred(r)) = m.add_pod(&ss) else {
+            panic!("a host-port pod must wait for the restored pods' ports");
+        };
+        assert_eq!(r.reason, REASON_NODE_PORTS);
+        assert_eq!(r.message, MSG_PORTS_UNRECONCILED);
+        // Pods without host ports are not held back by unknown ports.
+        m.add_pod(&pod("plain", vec![container("c", "1m", "1Mi")]))
+            .unwrap();
+        m.add_pod(&holder).unwrap();
+        assert!(node_ports_rejected(&m, &ss), "the holder still binds 21017");
+    }
+
     fn port_pod(uid: &str, ports: &[(&str, &str, i32)], sidecar: Option<i32>) -> Arc<PodObj> {
         let mut c = container("c", "1m", "1Mi");
         c.ports = ports
@@ -2205,6 +2399,13 @@ mod tests {
         // After a kubelet restart the re-admitted pod re-claims its port.
         let m = AllocationManager::new(&res, store).unwrap();
         assert!(!np(&m, "ss-0b", &[("", "", 21017)]));
+        // F-304: the other restored pods' host ports are unknown until they
+        // are reconciled, so a new host-port pod is deferred, not decided.
+        assert!(matches!(
+            m.add_pod(&port_pod("late", &[("", "", 21017)], None)),
+            Err(AdmitError::Deferred(ref r)) if r.message == MSG_PORTS_UNRECONCILED
+        ));
+        m.retain(&HashSet::from(["ss-0b".to_owned()])).unwrap();
         assert!(np(&m, "late", &[("", "", 21017)]));
         m.retain(&HashSet::new()).unwrap();
         assert!(!np(&m, "late", &[("", "", 21017)]));

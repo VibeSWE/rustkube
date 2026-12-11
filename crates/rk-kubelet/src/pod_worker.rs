@@ -614,6 +614,10 @@ struct UnconfirmedStart {
 
 #[derive(Debug, Default)]
 struct PodState {
+    /// F-304: admission is deferred until the pods admitted before a kubelet
+    /// restart are reconciled ([`AdmitError::Deferred`]); the event is
+    /// recorded once per deferral.
+    admit_deferred: bool,
     /// Last `compute_pod_status` result of [`Worker::write_status`], reused
     /// while the pod object and the status input are unchanged.
     status_memo: PodStatusMemo,
@@ -971,6 +975,17 @@ impl<E: KubeletEnv> Worker<E> {
                 self.record("", EventType::Warning, &r.reason, &r.message)
                     .await;
                 self.st.failed = Some((r.reason, format!("Pod was rejected: {}", r.message)));
+            }
+            Err(AdmitError::Deferred(r)) => {
+                if !self.st.admit_deferred {
+                    self.st.admit_deferred = true;
+                    let msg = format!(
+                        "admission deferred until the pods admitted before the kubelet restart are reconciled: {}",
+                        r.message
+                    );
+                    self.record("", EventType::Warning, reason::FAILED_SYNC, &msg)
+                        .await;
+                }
             }
             Err(AdmitError::Persist(msg)) => {
                 self.record(
@@ -1454,7 +1469,7 @@ impl<E: KubeletEnv> Worker<E> {
         if self.st.alloc.is_none() {
             return Err(err(
                 ErrorKind::Volume,
-                "pod allocation checkpoint pending retry",
+                "pod admission pending retry (allocation checkpoint or restart reconciliation)",
             ));
         }
         Ok(None)
