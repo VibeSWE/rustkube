@@ -756,6 +756,15 @@ def flagged_conditions(v):
             if c.get("type") == COND_TYPE and c.get("status") == "True"]
 
 
+def cond_entries(v):
+    """How many node conditions of type RuntimeAppArmorUnavailable exist (any status): a type
+    appears at most once in a Node's status.conditions."""
+    code, n = v.api.req("GET", f"/api/v1/nodes/{NODE}")
+    if code != 200 or not isinstance(n, dict):
+        return None
+    return sum(1 for c in n.get("status", {}).get("conditions", []) if c.get("type") == COND_TYPE)
+
+
 def apparmor_state(v):
     live = [(q, attrs(q)) for q in scan_markers()[0]["apparmor"]]
     live = [(q, a) for q, a in live if a is not None]
@@ -890,12 +899,21 @@ def upgrade_skewed(v, pids, orig, results):
         f"(Failed ones: {pod_events(v, 'apparmor', 'Failed')[-2:]})"])
     cur = flagged_conditions(v)
     ok_c = any(c.startswith(f"{COND_TYPE}/{COND_REASON}:") for c in cur or [])
-    results["skew_condition"] = (ok_c, [f"condition(s) set: {cur}"] if ok_c else [
-        f"no {COND_TYPE}=True/{COND_REASON} node condition (True ones: {cur})"])
+    n_c = cond_entries(v)
+    reasons_c = [] if ok_c else [f"no {COND_TYPE}=True/{COND_REASON} node condition (True ones: {cur})"]
+    if n_c != 1:
+        reasons_c.append(f"{n_c} {COND_TYPE} entries in status.conditions, want exactly 1")
+    results["skew_condition"] = (not reasons_c, reasons_c or [f"condition set once: {cur}"])
+    # The exec must never reach an unconfined process. While the container runs under the skewed
+    # rt, rt refuses it naming AppArmor; once the container is stopped (skew_stopped), kubelet
+    # refuses it as not running, which is the same fail-closed outcome.
     ok, note = exec_probe(v, "apparmor")
-    refused = note.startswith("exec refused") and "AppArmor" in note
-    results["skew_exec_refused"] = (refused, [note if refused else
-                                              f"exec NOT refused with an AppArmor reason: {note}"])
+    by_rt = note.startswith("exec refused") and "AppArmor" in note
+    stopped = (note.startswith("exec refused") and "is not running" in note
+               and results["skew_stopped"][0])
+    results["skew_exec_refused"] = (by_rt or stopped, [note if by_rt else
+                                    f"refused, the container is stopped (fail closed): {note}" if stopped else
+                                    f"exec NOT refused (AppArmor or not-running): {note}"])
     rc, err = plain_exec(v)
     results["skew_plain_exec"] = (rc == 0, [f"exec into the plain container rc={rc} {err}"])
 
@@ -937,8 +955,12 @@ def upgrade_skewed(v, pids, orig, results):
     while flagged_conditions(v) and time.monotonic() - t3 < 60:
         time.sleep(1)
     cur = flagged_conditions(v)
-    results["restart_condition_cleared"] = (cur == [], [f"condition still set: {cur}"] if cur else
-                                            ["no matching True node condition"])
+    n_c = cond_entries(v)
+    reasons_c = [f"condition still set: {cur[:2]} ({len(cur)} True entries)"] if cur else []
+    if n_c is None or n_c > 1:
+        reasons_c.append(f"{n_c} {COND_TYPE} entries in status.conditions, want at most 1")
+    results["restart_condition_cleared"] = (not reasons_c, reasons_c or [
+        f"no True {COND_TYPE} node condition ({n_c} entries)"])
 
 
 def cleanup(v):
