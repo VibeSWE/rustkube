@@ -3729,6 +3729,19 @@ impl VolumeManager for FakeVolumes {
                 .filter(|p| matches!(p.kind, VolumeKind::Image(_)))
                 .map(|p| p.name.clone())
                 .collect(),
+            read_only: plans
+                .iter()
+                .filter(|p| {
+                    matches!(
+                        p.kind,
+                        VolumeKind::HostPath {
+                            read_only: true,
+                            ..
+                        }
+                    )
+                })
+                .map(|p| p.name.clone())
+                .collect(),
             paths: plans
                 .iter()
                 .map(|p| {

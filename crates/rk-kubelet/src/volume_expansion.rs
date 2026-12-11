@@ -720,6 +720,9 @@ impl<C: RkClient> Job<'_, C> {
                 c.driver, c.volume_handle, vol.csi.driver, vol.csi.volume_handle
             ))),
             ClaimSource::Pending(why) | ClaimSource::Unsupported(why) => Ok(Err(why)),
+            ClaimSource::HostPath { .. } => Ok(Err(format!(
+                "persistentvolume {pv_name} is a hostPath / local volume: not expanded on the node"
+            ))),
         }
     }
 
