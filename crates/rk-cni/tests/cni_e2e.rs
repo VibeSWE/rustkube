@@ -3448,7 +3448,7 @@ fn f280_v020_configs_and_version_less_plugins() {
     )
     .unwrap();
     let att = Attachment::new(
-        &derive_sandbox_container_id("pod-f280-020", 0),
+        derive_sandbox_container_id("pod-f280-020", 0),
         "/run/netns/f280",
     );
     let res = rt.add(&conf, &att).expect("ADD at 0.2.0");
@@ -3465,7 +3465,7 @@ fn f280_v020_configs_and_version_less_plugins() {
     )
     .unwrap();
     let att2 = Attachment::new(
-        &derive_sandbox_container_id("pod-f280-chain", 0),
+        derive_sandbox_container_id("pod-f280-chain", 0),
         "/run/netns/f280",
     );
     assert_eq!(rt.add(&chain, &att2).unwrap().pod_ips("eth0", false), pod);
@@ -3478,7 +3478,7 @@ fn f280_v020_configs_and_version_less_plugins() {
     )
     .unwrap();
     let att3 = Attachment::new(
-        &derive_sandbox_container_id("pod-f280-old", 0),
+        derive_sandbox_container_id("pod-f280-old", 0),
         "/run/netns/f280",
     );
     assert_eq!(
@@ -3494,7 +3494,7 @@ fn f280_v020_configs_and_version_less_plugins() {
     )
     .unwrap();
     let att4 = Attachment::new(
-        &derive_sandbox_container_id("pod-f280-old31", 0),
+        derive_sandbox_container_id("pod-f280-old31", 0),
         "/run/netns/f280",
     );
     let err = rt.add(&old031, &att4).unwrap_err();
