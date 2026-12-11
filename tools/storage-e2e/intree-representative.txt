@@ -1,0 +1,93 @@
+# Representative rerun subset of the 320 sig-storage gaps of extended e2e run 48452876135 (wave5 @21355013):
+# up to one spec per (failure signature, driver / volume type) cluster, plus the gap-skips. Exact
+# e2e.test v1.37.3 --list-tests names. tools/storage-e2e/plan.py --intree-names; triage in the W1 report.
+[sig-storage] CSI Mock fsgroup as mount option Delegate FSGroup to CSI driver [LinuxOnly] should not pass FSGroup to CSI driver if it is set in pod and driver supports VOLUME_MOUNT_GROUP
+[sig-storage] CSI Mock honor pv reclaim policy CSI honor pv reclaim policy changes using mock driver should honor pv reclaim policy after it is changed from deleted to retain
+[sig-storage] CSI Mock PVC Unused Condition [FeatureGate:PersistentVolumeClaimUnusedSinceTime] should set Unused=False when a running pod references the PVC [Beta]
+[sig-storage] CSI Mock volume attach CSI attach test using mock driver should not require VolumeAttach for drivers without attachment
+[sig-storage] CSI Mock VolumeLimitScaling scheduling [FeatureGate:VolumeLimitScaling] VolumeLimitScaling scheduling blocks scheduling when driver not installed and CSIDriver opts in [Beta]
+[sig-storage] CSI Mock volume storage capacity CSIStorageCapacity CSIStorageCapacity disabled
+[sig-storage] CSI Mock volume storage capacity storage capacity exhausted, immediate binding
+[sig-storage] CSI Mock workload info CSI PodInfoOnMount Update should be passed when update from false to true
+[sig-storage] CSI Volumes [Driver: csi-hostpath] [Testpattern: CSI Ephemeral-volume (default fs)] ephemeral should create read-only inline ephemeral volume
+[sig-storage] CSI Volumes [Driver: csi-hostpath] [Testpattern: Dynamic PV (block volmode)(allowExpansion)] volume-expand Verify if offline PVC expansion works
+[sig-storage] CSI Volumes [Driver: csi-hostpath] [Testpattern: Dynamic PV (block volmode)] provisioning should provision storage with pvc data source
+[sig-storage] CSI Volumes [Driver: csi-hostpath] [Testpattern: Dynamic PV (default fs)] provisioning should mount multiple PV pointing to the same storage on the same node
+[sig-storage] CSI Volumes [Driver: csi-hostpath] [Testpattern: Dynamic PV (default fs)] provisioning should provision storage with any volume data source [Serial]
+[sig-storage] CSI Volumes [Driver: csi-hostpath] [Testpattern: Dynamic PV (filesystem volmode)] volumeLimits should support volume limits [Serial]
+[sig-storage] CSI Volumes [Driver: csi-hostpath] [Testpattern: Dynamic PV (filesystem volmode)] volumeLimits should verify that all csinodes have volume limits
+[sig-storage] EmptyDir volumes when FSGroup is specified [LinuxOnly] new files should be created with FSGroup ownership when container is non-root [NodeConformance]
+[sig-storage] EmptyDir volumes when FSGroup is specified [LinuxOnly] nonexistent volume subPath should have the correct mode and owner using FSGroup [NodeConformance]
+[sig-storage] HostPath should support subPath [NodeConformance]
+[sig-storage] In-tree Volumes [Driver: hostPathSymlink] [Testpattern: Inline-volume (default fs)] subPath should be able to unmount after the subpath directory is deleted [LinuxOnly]
+[sig-storage] In-tree Volumes [Driver: hostPathSymlink] [Testpattern: Inline-volume (default fs)] subPath should support non-existent path
+[sig-storage] In-tree Volumes [Driver: hostPath] [Testpattern: Inline-volume (default fs)] subPath should be able to unmount after the subpath directory is deleted [LinuxOnly]
+[sig-storage] In-tree Volumes [Driver: hostPath] [Testpattern: Inline-volume (default fs)] subPath should support non-existent path
+[sig-storage] In-tree Volumes [Driver: iscsi] [Feature:Volumes] [Testpattern: Pre-provisioned PV (block volmode)] volumeMode should not mount / map unused volumes in a pod [LinuxOnly]
+[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: blockfs] [Testpattern: Pre-provisioned PV (default fs)] subPath should be able to unmount after the subpath directory is deleted [LinuxOnly]
+[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: block] [Testpattern: Pre-provisioned PV (block volmode)] volumeMode should not mount / map unused volumes in a pod [LinuxOnly]
+[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: dir-bindmounted] [Testpattern: Pre-provisioned PV (default fs)] subPath should be able to unmount after the subpath directory is deleted [LinuxOnly]
+[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: dir-link-bindmounted] [Testpattern: Pre-provisioned PV (default fs)] subPath should be able to unmount after the subpath directory is deleted [LinuxOnly]
+[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: dir-link] [Testpattern: Pre-provisioned PV (default fs)] subPath should be able to unmount after the subpath directory is deleted [LinuxOnly]
+[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: dir] [Testpattern: Pre-provisioned PV (default fs)] subPath should be able to unmount after the subpath directory is deleted [LinuxOnly]
+[sig-storage] In-tree Volumes [Driver: local] [LocalVolumeType: tmpfs] [Testpattern: Pre-provisioned PV (default fs)] subPath should be able to unmount after the subpath directory is deleted [LinuxOnly]
+[sig-storage] In-tree Volumes [Driver: nfs3] [Testpattern: Dynamic PV (default fs)] provisioning should mount multiple PV pointing to the same storage on the same node
+[sig-storage] In-tree Volumes [Driver: nfs3] [Testpattern: Dynamic PV (default fs)] provisioning should provision storage with mount options
+[sig-storage] In-tree Volumes [Driver: nfs3] [Testpattern: Dynamic PV (default fs)] subPath should be able to unmount after the subpath directory is deleted [LinuxOnly]
+[sig-storage] In-tree Volumes [Driver: nfs3] [Testpattern: Dynamic PV (default fs)] subPath should support existing directories when readOnly specified in the volumeSource
+[sig-storage] In-tree Volumes [Driver: nfs3] [Testpattern: Dynamic PV (default fs)] volumes should store data
+[sig-storage] In-tree Volumes [Driver: nfs3] [Testpattern: Dynamic PV (filesystem volmode)] volumeMode should not mount / map unused volumes in a pod [LinuxOnly]
+[sig-storage] In-tree Volumes [Driver: nfs3] [Testpattern: Generic Ephemeral-volume (default fs) (immediate-binding)] ephemeral should create read-only inline ephemeral volume
+[sig-storage] In-tree Volumes [Driver: nfs3] [Testpattern: Pre-provisioned PV (default fs)] volumes should allow exec of files on the volume
+[sig-storage] In-tree Volumes [Driver: nfs] [Testpattern: Dynamic PV (default fs)] provisioning should mount multiple PV pointing to the same storage on the same node
+[sig-storage] In-tree Volumes [Driver: nfs] [Testpattern: Dynamic PV (default fs)] provisioning should provision storage with mount options
+[sig-storage] In-tree Volumes [Driver: nfs] [Testpattern: Dynamic PV (default fs)] subPath should be able to unmount after the subpath directory is deleted [LinuxOnly]
+[sig-storage] In-tree Volumes [Driver: nfs] [Testpattern: Dynamic PV (default fs)] subPath should support existing directories when readOnly specified in the volumeSource
+[sig-storage] In-tree Volumes [Driver: nfs] [Testpattern: Dynamic PV (default fs)] volumes should store data
+[sig-storage] In-tree Volumes [Driver: nfs] [Testpattern: Dynamic PV (filesystem volmode)] volumeMode should not mount / map unused volumes in a pod [LinuxOnly]
+[sig-storage] In-tree Volumes [Driver: nfs] [Testpattern: Generic Ephemeral-volume (default fs) (immediate-binding)] ephemeral should create read-only inline ephemeral volume
+[sig-storage] In-tree Volumes [Driver: nfs] [Testpattern: Pre-provisioned PV (default fs)] volumes should allow exec of files on the volume
+[sig-storage] MutableCSINodeAllocatableCount [FeatureGate:MutableCSINodeAllocatableCount] Attach Limit Exceeded should transition pod to failed state when attachment limit exceeded
+[sig-storage] MutableCSINodeAllocatableCount [FeatureGate:MutableCSINodeAllocatableCount] Dynamic Allocatable Count should observe dynamic changes in CSINode allocatable count
+[sig-storage] PersistentVolumes-expansion loopback local block volume should support online expansion on node
+[sig-storage] PersistentVolumes-local [LocalVolumeType: blockfswithformat] One pod requesting one prebound PVC should be able to mount volume and read from pod1
+[sig-storage] PersistentVolumes-local [LocalVolumeType: blockfswithoutformat] One pod requesting one prebound PVC should be able to mount volume and read from pod1
+[sig-storage] PersistentVolumes-local [LocalVolumeType: block] One pod requesting one prebound PVC should be able to mount volume and read from pod1
+[sig-storage] PersistentVolumes-local [LocalVolumeType: dir-bindmounted] One pod requesting one prebound PVC should be able to mount volume and read from pod1
+[sig-storage] PersistentVolumes-local [LocalVolumeType: dir-bindmounted] Set fsGroup for local volume should set different fsGroup for second pod if first pod is deleted
+[sig-storage] PersistentVolumes-local [LocalVolumeType: dir-bindmounted] Two pods mounting a local volume at the same time should be able to write from pod1 and read from pod2
+[sig-storage] PersistentVolumes-local [LocalVolumeType: dir-bindmounted] Two pods mounting a local volume one after the other should be able to write from pod1 and read from pod2
+[sig-storage] PersistentVolumes-local [LocalVolumeType: dir-link-bindmounted] One pod requesting one prebound PVC should be able to mount volume and read from pod1
+[sig-storage] PersistentVolumes-local [LocalVolumeType: dir-link-bindmounted] Set fsGroup for local volume should set different fsGroup for second pod if first pod is deleted
+[sig-storage] PersistentVolumes-local [LocalVolumeType: dir-link-bindmounted] Two pods mounting a local volume at the same time should be able to write from pod1 and read from pod2
+[sig-storage] PersistentVolumes-local [LocalVolumeType: dir-link-bindmounted] Two pods mounting a local volume one after the other should be able to write from pod1 and read from pod2
+[sig-storage] PersistentVolumes-local [LocalVolumeType: dir-link] One pod requesting one prebound PVC should be able to mount volume and read from pod1
+[sig-storage] PersistentVolumes-local [LocalVolumeType: dir-link] Set fsGroup for local volume should set different fsGroup for second pod if first pod is deleted
+[sig-storage] PersistentVolumes-local [LocalVolumeType: dir-link] Two pods mounting a local volume at the same time should be able to write from pod1 and read from pod2
+[sig-storage] PersistentVolumes-local [LocalVolumeType: dir-link] Two pods mounting a local volume one after the other should be able to write from pod1 and read from pod2
+[sig-storage] PersistentVolumes-local [LocalVolumeType: dir] One pod requesting one prebound PVC should be able to mount volume and read from pod1
+[sig-storage] PersistentVolumes-local [LocalVolumeType: dir] Set fsGroup for local volume should set different fsGroup for second pod if first pod is deleted
+[sig-storage] PersistentVolumes-local [LocalVolumeType: dir] Two pods mounting a local volume at the same time should be able to write from pod1 and read from pod2
+[sig-storage] PersistentVolumes-local [LocalVolumeType: dir] Two pods mounting a local volume one after the other should be able to write from pod1 and read from pod2
+[sig-storage] PersistentVolumes-local [LocalVolumeType: tmpfs] One pod requesting one prebound PVC should be able to mount volume and read from pod1
+[sig-storage] PersistentVolumes-local [LocalVolumeType: tmpfs] Set fsGroup for local volume should set different fsGroup for second pod if first pod is deleted
+[sig-storage] PersistentVolumes-local [LocalVolumeType: tmpfs] Two pods mounting a local volume at the same time should be able to write from pod1 and read from pod2
+[sig-storage] PersistentVolumes-local [LocalVolumeType: tmpfs] Two pods mounting a local volume one after the other should be able to write from pod1 and read from pod2
+[sig-storage] PersistentVolumes-local Stress with local volumes should be able to process many pods and reuse local volumes [Serial]
+[sig-storage] PersistentVolumes NFS when invoking the Recycle reclaim policy should test that a PV becomes Available and is clean after the PVC is deleted.
+[sig-storage] PersistentVolumes NFS with multiple PVs and PVCs all in same ns should create 2 PVs and 4 PVCs: test write access
+[sig-storage] PersistentVolumes NFS with multiple PVs and PVCs all in same ns should create 3 PVs and 3 PVCs: test write access
+[sig-storage] PersistentVolumes NFS with Single PV - PVC pairs create a PV and a pre-bound PVC: test phase transition timestamp is set
+[sig-storage] PersistentVolumes NFS with Single PV - PVC pairs create a PVC and use it multiple times in a single pod
+[sig-storage] PVC Protection Verify "immediate" deletion of a PVC that is not in active use by a pod
+[sig-storage] Volume metrics Ephemeral should create metrics for total number of volumes in A/D Controller
+[sig-storage] Volume metrics Ephemeral should create metrics for total time taken in volume operations in P/V Controller
+[sig-storage] Volume metrics Ephemeral should create volume metrics in Volume Manager
+[sig-storage] Volume metrics Ephemeral should create volume metrics with the correct BlockMode PVC ref
+[sig-storage] Volume metrics Ephemeral should create volume metrics with the correct FilesystemMode PVC ref
+[sig-storage] Volume metrics PVController should create bound pv/pvc count metrics for pvc controller after creating both pv and pvc
+[sig-storage] Volume metrics PVC should create metrics for total number of volumes in A/D Controller
+[sig-storage] Volume metrics PVC should create metrics for total time taken in volume operations in P/V Controller
+[sig-storage] Volume metrics PVC should create volume metrics in Volume Manager
+[sig-storage] Volume metrics PVC should create volume metrics with the correct BlockMode PVC ref
+[sig-storage] Volume metrics PVC should create volume metrics with the correct FilesystemMode PVC ref

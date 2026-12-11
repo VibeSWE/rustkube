@@ -1,0 +1,10 @@
+# The baseline class: csi-hostpath with the binding mode / reclaim / expansion of RustKube's
+# bootstrapped `local-csi` class (crates/rustkube-server-single/src/csi_provisioner.rs).
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata:
+  name: csi-hostpath-wffc
+provisioner: hostpath.csi.k8s.io
+reclaimPolicy: Delete
+volumeBindingMode: WaitForFirstConsumer
+allowVolumeExpansion: true
