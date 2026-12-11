@@ -1,18 +1,19 @@
-# Branch-only (never lands): MSRV 1.85.0 `cargo check --all-targets` of F-300 S1
-# (t3/f300-s1-grpc-streaming @ d76d2294) for rk-csi-node and its in-workspace
-# dependents rk-csi-local / rk-volume-manager. Runs on pushes to exactly this branch.
-name: gapE r55 verify
+# Branch-only (never lands): F-300 S2a 43a4554b and S2b b5350c1a full verify (fmt, xtask ci-fast,
+# clippy -D warnings, nextest + doctests, MSRV 1.85.0) of rk-device-plugin, and the nextest-only
+# DO-NOT-LAND control 76eaf666 (expected red: registry stale-owner unit test, suite hung-plugin and
+# shutdown-ends-streams tests). Runs on pushes to exactly this branch.
+name: gapE r56 verify
 
 on:
   push:
     branches:
-      - t3/gapE-gha-verify-r55
+      - t3/gapE-gha-verify-r56
 
 permissions:
   contents: read
 
 concurrency:
-  group: gapE-r55-verify-${{ github.ref }}
+  group: gapE-r56-verify-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -29,7 +30,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f300-s1-msrv", sha: d76d2294d83a65d047bf7e8bed20115b39a81c53, crates: "rk-csi-node rk-csi-local rk-volume-manager", msrv: true }
+          - { id: "f300-s2a", sha: 43a4554bf39a4678a8259ea310bbb07382c2e953, crates: "rk-device-plugin --msrv" }
+          - { id: "f300-s2b", sha: b5350c1abf31a3f04e5bbe038bd99f630c8c4baa, crates: "rk-device-plugin --msrv" }
+          - { id: "f300-s2-ctl", sha: 76eaf6662fc8dd0467635b9c27a976d47ef92541, crates: "rk-device-plugin", tests_only: true }
     steps:
       - name: Free runner disk
         run: |
@@ -58,12 +61,29 @@ jobs:
         with:
           toolchain: 1.85.0
 
-      - name: MSRV 1.85.0 check
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: verify-crate.sh
+        if: ${{ !matrix.tests_only }}
         env:
           CRATES: ${{ matrix.crates }}
         run: |
           test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
           git log --oneline -1
           rustup default 1.100.1
+          rustc --version
           # shellcheck disable=SC2086
-          cargo +1.85.0 check --locked $(printf -- '-p %s ' $CRATES) --all-targets
+          ./scripts/verify-crate.sh $CRATES
+
+      - name: nextest only (DO-NOT-LAND control, expected red)
+        if: ${{ matrix.tests_only }}
+        env:
+          CRATES: ${{ matrix.crates }}
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+          git log --oneline -1
+          # shellcheck disable=SC2086
+          cargo nextest run --locked --no-fail-fast $(printf -- '-p %s ' $CRATES)
