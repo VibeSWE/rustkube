@@ -5014,13 +5014,16 @@ impl<E: KubeletEnv> Worker<E> {
             return Some(false);
         }
         let msg = e.detail().to_owned();
-        self.record(
-            fp,
-            EventType::Warning,
-            reason::FAILED,
-            &format!("Error: {msg}"),
-        )
-        .await;
+        // F-301: a refused device bind is a node condition, not a crash of
+        // the payload: its own Warning reason, and `CreateContainerError`
+        // (the container never ran) instead of `RunContainerError`.
+        let (event, waiting) = if e.kind() == ErrorKind::DeviceCgroupUnavailable {
+            (reason::DEVICE_CGROUP_UNAVAILABLE, "CreateContainerError")
+        } else {
+            (reason::FAILED, "RunContainerError")
+        };
+        self.record(fp, EventType::Warning, event, &format!("Error: {msg}"))
+            .await;
         // Removed without recording `started_image` or clearing any kill
         // marker: the required restart is retried. A runtime that started it
         // after all refuses the removal; the next sync then confirms the
@@ -5033,7 +5036,7 @@ impl<E: KubeletEnv> Worker<E> {
                 alloc: (!is_ephemeral).then(|| ContainerAlloc::of(&c.resources)),
             },
         );
-        self.set_waiting(c, "RunContainerError", msg);
+        self.set_waiting(c, waiting, msg);
         self.retry_container();
         None
     }

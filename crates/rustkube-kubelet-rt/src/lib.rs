@@ -793,6 +793,14 @@ fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
 #[cold]
 #[inline(never)]
 fn rt_err(what: &str, e: &io::Error) -> Error {
+    // F-301: a refused device bind (string-stable on the wire, never a new
+    // `ErrorCode`) gets its own kind, so the kubelet reports it as such.
+    if rustkube_rt::devcg::is_devcg_refusal(&e.to_string()) {
+        return Error::new(
+            ErrorKind::DeviceCgroupUnavailable,
+            format!("rustkube-rt {what}: {e}"),
+        );
+    }
     let kind = match e.kind() {
         io::ErrorKind::NotFound => ErrorKind::NotFound,
         io::ErrorKind::Unsupported => ErrorKind::Unsupported,
@@ -1966,6 +1974,15 @@ impl Inner {
             }
             Err(e) => unknown("capability probe", &e),
         }
+    }
+
+    /// F-301: whether the connected rt attaches device programs now
+    /// ([`rustkube_rt::api::CAP_DEVICE_CGROUP`]), on a dedicated connection
+    /// (an older rt drops the probe's connection); never cached, it can
+    /// change while the rt runs. `None`: no answer this time.
+    fn device_cgroup_support(&self) -> Option<bool> {
+        let mut c = connect(&self.cfg.socket).ok()?;
+        c.device_cgroup_support().ok()
     }
 
     /// F-303: the `AppArmor` label of running container `id`'s init process,
@@ -3817,6 +3834,13 @@ impl PodRuntime for RtPodRuntime {
         true
     }
 
+    async fn device_cgroup_support(&self) -> Option<bool> {
+        self.blocking(|i| Ok(i.device_cgroup_support()))
+            .await
+            .ok()
+            .flatten()
+    }
+
     async fn localhost_apparmor_support(&self) -> LocalhostAppArmorSupport {
         self.blocking(|i| Ok(i.localhost_apparmor_support()))
             .await
@@ -3974,6 +3998,25 @@ mod tests {
     use rustkube_rt::api::{ExitReason, ExitVia};
 
     use super::*;
+
+    /// F-301: the rt's device-bind refusal (an API error whose text carries
+    /// `DEVCG_REFUSED`) becomes `DeviceCgroupUnavailable`; any other start
+    /// error keeps its kind.
+    #[test]
+    fn devcg_refusal_maps_to_its_own_kind() {
+        let refused = io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!(
+                "rt error FailedPrecondition: mount /dev/dri: {}; refusing",
+                rustkube_rt::devcg::DEVCG_REFUSED
+            ),
+        );
+        let e = rt_err("start container", &refused);
+        assert_eq!(e.kind(), ErrorKind::DeviceCgroupUnavailable);
+        assert!(e.detail().contains("start container"), "{}", e.detail());
+        let other = io::Error::new(io::ErrorKind::PermissionDenied, "mount /dev/dri: EPERM");
+        assert_eq!(rt_err("start container", &other).kind(), ErrorKind::Runtime);
+    }
 
     /// P0-2: the writable rootfs overlay is mounted `nodev`, and a reused
     /// overlay is remounted adding `MS_NODEV` while every existing

@@ -1297,6 +1297,11 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
         self.default.apparmor_runtime_default_is_unconfined()
     }
 
+    /// F-301: the default backend's device cgroup.
+    fn device_cgroup_support(&self) -> impl Future<Output = Option<bool>> + Send {
+        self.default.device_cgroup_support()
+    }
+
     /// F-303: the default backend applies `AppArmor` profiles.
     fn localhost_apparmor_support(
         &self,
