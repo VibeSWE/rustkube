@@ -1,0 +1,32 @@
+# MQ branch-only check (never lands): F-300 S3c merge gate on the tip (audit2 condition).
+name: MQ F-300 S3c merge gate
+on:
+  push:
+    branches:
+      - t3/mq-s3c-check
+permissions:
+  contents: read
+jobs:
+  gate:
+    name: rk-kubelet clippy + tests @ ${{ matrix.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        sha: [8e7eb0edddf2fb5c10fef5bd1e54a00f3416ae22]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: clippy + rk-kubelet lib and suite + ci-fast
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+          git log --oneline -1
+          cargo clippy -p rk-kubelet --all-targets -- -D warnings
+          cargo test -p rk-kubelet --lib --tests --no-fail-fast
+          cargo xtask ci-fast
