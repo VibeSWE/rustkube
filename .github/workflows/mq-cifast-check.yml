@@ -1,0 +1,30 @@
+# MQ branch-only check (never lands): cargo xtask ci-fast at each staged slice.
+name: MQ ci-fast per slice
+on:
+  push:
+    branches:
+      - t3/mq-cifast-check
+permissions:
+  contents: read
+jobs:
+  cifast:
+    name: ci-fast @ ${{ matrix.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        sha: [9c72e1dfb328d3a81d2250d94eed8cf13e937d81, 50eeee5568a4a17c14c1836418940e68130f521a]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: xtask ci-fast
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+          git log --oneline -1
+          cargo xtask ci-fast
