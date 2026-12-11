@@ -1,18 +1,18 @@
-# Branch-only (never lands): F-300 S4 head d5b85381 (device resources in Node capacity/allocatable) full
-# verify of rk-kubelet, plus the DO-NOT-LAND control 8a535d3e (unserved not zeroed, capacity = healthy):
+# Branch-only (never lands): F-300 S4b head 2e5015f3 (plugins off: former device resources 0/0) full
+# verify of rk-kubelet, plus the DO-NOT-LAND control 94ee183c (former resources never read):
 # devices tests only, expected red.
-name: gapE r65 verify
+name: gapE r66 verify
 
 on:
   push:
     branches:
-      - t3/gapE-gha-verify-r65
+      - t3/gapE-gha-verify-r66
 
 permissions:
   contents: read
 
 concurrency:
-  group: gapE-r65-verify-${{ github.ref }}
+  group: gapE-r66-verify-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -29,8 +29,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f300-s4", sha: d5b8538155a05a92289f138788331b5f6f3b394f, crates: "rk-kubelet --msrv" }
-          - { id: "s4-ctl", sha: 8a535d3e5d219266b0e9ffb13532e972c10abdad, crates: "rk-kubelet", tests_only: true, filter: "-E 'test(/devices/)'" }
+          - { id: "f300-s4b", sha: 2e5015f339f6208da14cc417aee94f6dfedcb9d5, crates: "rk-kubelet --msrv" }
+          - { id: "s4b-ctl", sha: 94ee183cd15043f0852f9aa0526322eb8a1bc09a, crates: "rk-kubelet", tests_only: true, filter: "-E 'test(/devices/)'" }
     steps:
       - name: Free runner disk
         run: |
