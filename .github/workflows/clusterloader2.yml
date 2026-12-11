@@ -294,7 +294,7 @@ jobs:
   upstream:
     name: Upstream ${{ matrix.config }}
     needs: [resolve, tools]
-    if: needs.resolve.outputs.ok == 'true' && (github.event_name != 'workflow_dispatch' || inputs.upstream)
+    if: needs.resolve.outputs.ok == 'true' && ((github.event_name != 'workflow_dispatch' && !contains(github.ref_name, '-ab-')) || inputs.upstream)
     runs-on: ubuntu-24.04
     timeout-minutes: 200
     strategy:
@@ -361,7 +361,7 @@ jobs:
   ceiling:
     name: RustKube node ceiling
     needs: [resolve, tools, build]
-    if: needs.resolve.outputs.ok == 'true' && (github.event_name != 'workflow_dispatch' || inputs.ceiling)
+    if: needs.resolve.outputs.ok == 'true' && ((github.event_name != 'workflow_dispatch' && !contains(github.ref_name, '-ab-')) || inputs.ceiling)
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
