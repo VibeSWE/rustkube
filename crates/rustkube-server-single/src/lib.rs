@@ -55,6 +55,7 @@ pub mod default_cni;
 pub mod diagnose;
 pub mod entry;
 pub mod error;
+pub mod forward_accept;
 pub mod ha_server;
 pub mod ha_voter;
 pub mod history;

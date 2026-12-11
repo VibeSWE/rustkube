@@ -81,6 +81,9 @@ pub struct HostFacts {
     pub cap_net_admin: bool,
     /// `/sys/fs/cgroup` is the unified cgroup v2 hierarchy.
     pub cgroup_v2: bool,
+    /// Host FORWARD chain check ([`HostFacts::with_forward_probe`]; not
+    /// part of [`HostFacts::probe`], which also runs on error paths).
+    pub forward: crate::forward_accept::ForwardProbe,
 }
 
 impl HostFacts {
@@ -98,7 +101,23 @@ impl HostFacts {
             root,
             cap_net_admin: cap_eff.map_or(root, |c| c & (1 << CAP_NET_ADMIN_BIT) != 0),
             cgroup_v2: Path::new("/sys/fs/cgroup/cgroup.controllers").exists(),
+            forward: crate::forward_accept::ForwardProbe::NotProbed,
         }
+    }
+
+    /// Adds the FORWARD chain check for `cfg`'s pod range (runs `iptables -S`
+    /// and an nftables chain dump) when the node runs pods over the default
+    /// pod network and the process can read the ruleset.
+    #[must_use]
+    pub fn with_forward_probe(mut self, cfg: &ServerConfig) -> Self {
+        let default_net = matches!(
+            crate::default_cni::plan(cfg),
+            crate::default_cni::Plan::Write(_)
+        );
+        if self.cap_net_admin && default_net {
+            self.forward = crate::forward_accept::probe(&[cfg.pod_cidr]);
+        }
+        self
     }
 }
 
@@ -333,6 +352,15 @@ fn explain(code: ErrorCode, ctx: &Context<'_>) -> Diagnosis {
             &[],
             EXIT_ENVIRONMENT,
         ),
+        ErrorCode::ForwardPolicyDrop => {
+            let cidr = cfg.map_or_else(|| "--pod-cidr".to_owned(), |c| c.pod_cidr.to_string());
+            (
+                "pods on this node reach each other (and CoreDNS) through the kernel's forward hook, and a drop there is final: Docker, ufw and firewalld set the FORWARD policy to DROP, so pod DNS and pod-to-pod traffic fail while the node looks Ready".into(),
+                format!("iptables FORWARD: nothing to do, the server inserts `-j {}` (accepting {cidr} both ways) at the top of FORWARD at startup; another nftables forward chain: add `ip saddr {cidr} accept` and `ip daddr {cidr} accept` to it (the server logs the exact `nft insert rule` commands)", crate::forward_accept::CHILD_CHAIN),
+                &[],
+                EXIT_ENVIRONMENT,
+            )
+        }
         ErrorCode::PortInUse => {
             let ports = cfg.map_or_else(String::new, |c| match c.metrics_bind_addr {
                 Some(m) => format!(" (API {}, metrics {m})", c.bind_addr),
@@ -526,6 +554,27 @@ fn preflight_with(
                 &ctx,
             ));
         }
+        let forward = match facts.forward {
+            crate::forward_accept::ForwardProbe::IptablesDrop => Some(format!(
+                "the iptables FORWARD chain drops forwarded traffic (policy DROP, e.g. Docker); the server will insert {} accepting {} at startup",
+                crate::forward_accept::CHILD_CHAIN,
+                cfg.pod_cidr
+            )),
+            crate::forward_accept::ForwardProbe::NftDrop => Some(format!(
+                "an nftables forward chain that iptables does not manage drops forwarded traffic by policy: pod-to-pod traffic in {} will be dropped until it accepts the pod range",
+                cfg.pod_cidr
+            )),
+            crate::forward_accept::ForwardProbe::NotProbed
+            | crate::forward_accept::ForwardProbe::Clear => None,
+        };
+        if let Some(message) = forward {
+            out.push(finding(
+                ErrorCode::ForwardPolicyDrop,
+                Severity::Warning,
+                message,
+                &ctx,
+            ));
+        }
     }
     out.sort_by_key(|d| d.severity != Severity::Fatal);
     out
@@ -712,6 +761,7 @@ mod tests {
         ErrorCode::CniDefaultConfigUnwritable,
         ErrorCode::CorednsAddonFailed,
         ErrorCode::CgroupCpuUnavailable,
+        ErrorCode::ForwardPolicyDrop,
     ];
 
     fn facts(root: bool) -> HostFacts {
@@ -719,6 +769,7 @@ mod tests {
             root,
             cap_net_admin: root,
             cgroup_v2: true,
+            forward: crate::forward_accept::ForwardProbe::NotProbed,
         }
     }
 
@@ -912,6 +963,61 @@ mod tests {
             .map(|d| d.code)
             .collect();
         assert_eq!(codes, ["env.cni-config-missing"]);
+    }
+
+    #[test]
+    fn preflight_warns_about_a_forward_drop_only_when_probed() {
+        use crate::forward_accept::ForwardProbe;
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let mut cfg = ServerConfig::new(tmp.path().join("data"));
+        cfg.bind_addr = "127.0.0.1:0".parse().unwrap_or_else(|e| panic!("{e}"));
+        cfg.metrics_bind_addr = None;
+        cfg.runtime = RuntimeMode::Rt {
+            socket: tmp.path().join("rt.sock"),
+        };
+        cfg.managed_runtime = None;
+        std::fs::write(tmp.path().join("rt.sock"), b"").unwrap_or_else(|e| panic!("{e}"));
+        let bin = tmp.path().join("bin");
+        std::fs::create_dir_all(&bin).unwrap_or_else(|e| panic!("{e}"));
+        for p in crate::default_cni::REQUIRED_PLUGINS {
+            std::fs::write(bin.join(p), b"").unwrap_or_else(|e| panic!("{e}"));
+        }
+        cfg.cni.conf_dir = tmp.path().join("empty");
+        cfg.cni.bin_dirs = vec![bin];
+        let codes = |forward| {
+            let mut f = facts(true);
+            f.forward = forward;
+            preflight(&cfg, f)
+        };
+        for quiet in [ForwardProbe::NotProbed, ForwardProbe::Clear] {
+            assert!(
+                !codes(quiet)
+                    .iter()
+                    .any(|d| d.code == "env.forward-policy-drop"),
+                "{quiet:?}"
+            );
+        }
+        for (probe, needle) in [
+            (
+                ForwardProbe::IptablesDrop,
+                crate::forward_accept::CHILD_CHAIN,
+            ),
+            (ForwardProbe::NftDrop, "nftables forward chain"),
+        ] {
+            let ds = codes(probe);
+            let d = ds
+                .iter()
+                .find(|d| d.code == "env.forward-policy-drop")
+                .unwrap_or_else(|| panic!("{probe:?}: {ds:?}"));
+            assert_eq!(d.severity, Severity::Warning);
+            assert!(d.message.contains(needle), "{}", d.message);
+            assert!(
+                d.message.contains("10.244.0.0/16")
+                    || d.message.contains(&cfg.pod_cidr.to_string())
+            );
+            assert!(d.fix.as_deref().is_some_and(|f| f.contains("ip daddr")));
+            assert_eq!(exit_code_of(&ds), 0, "a warning never stops startup");
+        }
     }
 
     #[test]
