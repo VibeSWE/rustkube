@@ -9,8 +9,8 @@
     "rustkube": {
       "bin": "rustkube",
       "package": "rustkube",
-      "sha256": "a50160a94f5b1d864120f3345d5ac924185f1849536a68e0d82e7cc967df9a55",
-      "size_bytes": 55775008
+      "sha256": "e92364c1691ce15cf3282a5b785cdea341e8672f18a1819abd427beb3115a55e",
+      "size_bytes": 55816960
     }
   },
   "branch": "t3/wave5-batch",
@@ -22,8 +22,8 @@
     "panic": "abort",
     "strip": "symbols"
   },
-  "commit": "857b7849cf7ac8ac0361283346ea2341fcf7fda3",
-  "created_at": "2026-12-11T05:10:14Z",
+  "commit": "df0d8190256496f118d1f74a16c243f8c81e7b68",
+  "created_at": "2026-12-11T06:44:32Z",
   "multicall_aliases": [
     "rustkube-server-single",
     "rustkube-anchor",
@@ -31,16 +31,16 @@
     "rustkube-launch"
   ],
   "profile": "release",
-  "rc_id": "rc10",
+  "rc_id": "rc11",
   "results_file": "results.jsonl",
   "schema": 1,
   "workspace_tests": {
     "allowed_reds": [],
-    "commit": "857b7849cf7ac8ac0361283346ea2341fcf7fda3",
+    "commit": "df0d8190256496f118d1f74a16c243f8c81e7b68",
     "failed": 0,
-    "finished_utc": "2026-12-11T04:54:22Z",
-    "junit_sha256": "04b1008607723265e7068514e0d9470774d240dd742006b4bda263755fb14cc0",
+    "finished_utc": "2026-12-11T06:37:31Z",
+    "junit_sha256": "afb90695bd44b66c8f02d4b201f371362b1664764506ee9028cd97b03a670f9c",
     "runner_euid": 1001,
-    "tests": 8588
+    "tests": 8596
   }
 }
