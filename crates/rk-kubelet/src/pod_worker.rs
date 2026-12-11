@@ -885,7 +885,23 @@ impl<E: KubeletEnv> Worker<E> {
                 .eviction
                 .admit_with_source(&self.api_pod, self.source)
             {
-                Ok(()) => self.sh.alloc.add_pod(&self.api_pod),
+                Ok(()) => match self.sh.alloc.add_pod(&self.api_pod) {
+                    // Upstream `appArmorAdmitHandler`, after the resource
+                    // fit (F-286). A rejected pod never counts against
+                    // other pods; `terminate` releases its allocation.
+                    Ok(alloc) => match crate::apparmor::admit(&self.api_pod, self.sh.apparmor_host)
+                    {
+                        Ok(()) => Ok(alloc),
+                        Err((reason, message)) => {
+                            self.sh.alloc.deactivate(&self.uid);
+                            Err(AdmitError::Rejected(crate::allocation::Rejection {
+                                reason,
+                                message,
+                            }))
+                        }
+                    },
+                    Err(e) => Err(e),
+                },
                 Err(r) => Err(AdmitError::Rejected(r)),
             }
         };
@@ -4408,6 +4424,23 @@ impl<E: KubeletEnv> Worker<E> {
             mounts,
             security: {
                 let sec = security_config(pod, c, image)?;
+                let rt = &self.sh.deps.runtime;
+                if !rt.supports_apparmor_profile(&sec.apparmor_profile) {
+                    return Err(err(
+                        ErrorKind::Unsupported,
+                        format!(
+                            "container {:?}: AppArmor profile {:?} is not supported by the container runtime",
+                            c.name, sec.apparmor_profile
+                        ),
+                    ));
+                }
+                if sec.apparmor_profile == crate::runtime::AppArmorProfile::RuntimeDefault
+                    && self.sh.apparmor_host
+                    && rt.apparmor_runtime_default_is_unconfined()
+                {
+                    let ns_name = format!("{}/{}", pod.metadata.namespace, pod.metadata.name);
+                    crate::apparmor::log_runtime_default_once(&self.uid, &ns_name, &c.name);
+                }
                 if !self
                     .sh
                     .deps

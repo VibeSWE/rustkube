@@ -3611,6 +3611,16 @@ impl PodRuntime for RtPodRuntime {
         true
     }
 
+    /// F-286: `Localhost` is applied (and refused at create when not
+    /// loaded); `RuntimeDefault` runs unconfined like unset (F-289).
+    fn supports_apparmor_profile(&self, _profile: &rk_kubelet::runtime::AppArmorProfile) -> bool {
+        true
+    }
+
+    fn apparmor_runtime_default_is_unconfined(&self) -> bool {
+        true
+    }
+
     fn supports_seccomp_profile(&self, profile: &rk_kubelet::runtime::SeccompProfile) -> bool {
         matches!(
             profile,
