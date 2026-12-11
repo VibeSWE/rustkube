@@ -31,7 +31,12 @@
 //! of one of them (an earlier build inserted it at the top; a rule appended
 //! later; ufw re-appending its jumps on reload) is moved: by the next full
 //! pass, and within [`RECHECK`] by [`recheck_logged`], which the node
-//! network runs between passes (one `iptables -S FORWARD`).
+//! network runs between passes (one `iptables -S FORWARD`), logged at WARN
+//! as a repair (F-284). A jump carrying a comment (a firewall reload
+//! restoring it annotated) is ours too, and is deleted by its exact spec
+//! ([`ChildJump`], F-282). Pod-range accepts already in FORWARD make the
+//! jump unnecessary only when packets reach them: before the first
+//! unconditional DROP/REJECT (F-283).
 //!
 //! **IPv4 only.** RustKube's own pod network is IPv4-only (the default
 //! conflist's host-local range and [`crate::node_ipam`] are IPv4), so pods
@@ -79,17 +84,43 @@ pub struct ForwardChain {
     pub unconditional_drop: bool,
     /// `-A FORWARD -j RUSTKUBE-FORWARD` is there.
     pub jumps_to_child: bool,
-    /// 1-based FORWARD rule numbers of the `-j RUSTKUBE-FORWARD` rules.
-    pub child_jump_at: Vec<usize>,
+    /// The `-j RUSTKUBE-FORWARD` rules, in FORWARD order.
+    pub child_jumps: Vec<ChildJump>,
     /// Rule number of the last [`is_filter_target`] rule before
     /// [`Self::first_drop_at`] (later ones are never reached).
     pub last_guard_at: Option<usize>,
     /// Rule number of the first unconditional `-j DROP` / `-j REJECT` rule.
     pub first_drop_at: Option<usize>,
-    /// Ranges of plain `-A FORWARD -s <cidr> -j ACCEPT` rules.
+    /// Ranges of plain `-A FORWARD -s <cidr> -j ACCEPT` rules before
+    /// [`Self::first_drop_at`] (F-283: one after it is never reached, so it
+    /// accepts nothing, comment or not).
     pub accept_src: Vec<Ipv4Cidr>,
-    /// Ranges of plain `-A FORWARD -d <cidr> -j ACCEPT` rules.
+    /// Ranges of plain `-A FORWARD -d <cidr> -j ACCEPT` rules before
+    /// [`Self::first_drop_at`] (F-283).
     pub accept_dst: Vec<Ipv4Cidr>,
+}
+
+/// One `-A FORWARD ... -j RUSTKUBE-FORWARD` rule of [`ForwardChain`].
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct ChildJump {
+    /// Its 1-based FORWARD rule number.
+    pub at: usize,
+    /// Its exact arguments after `-A`, as `iptables -S` printed them
+    /// (unquoted): `FORWARD`, any `-m comment --comment <text>`, `-j`
+    /// [`CHILD_CHAIN`]. F-282: the kernel deletes a rule only by its full
+    /// spec, comment included, so [`Self::delete_cmd`] uses this one.
+    pub spec: Vec<String>,
+}
+
+impl ChildJump {
+    /// `iptables -D <spec>`: deletes exactly this rule (by spec, never by
+    /// rule number, so a rule another tool added meanwhile is never hit).
+    #[must_use]
+    pub fn delete_cmd(&self) -> Vec<String> {
+        std::iter::once("-D".to_owned())
+            .chain(self.spec.iter().cloned())
+            .collect()
+    }
 }
 
 impl ForwardChain {
@@ -110,17 +141,18 @@ impl ForwardChain {
     /// (F-270, F-273).
     #[must_use]
     pub fn jump_well_placed(&self) -> bool {
-        match self.child_jump_at.as_slice() {
-            [at] => {
-                self.last_guard_at.is_none_or(|g| g < *at)
-                    && self.first_drop_at.is_none_or(|d| *at < d)
+        match self.child_jumps.as_slice() {
+            [jump] => {
+                self.last_guard_at.is_none_or(|g| g < jump.at)
+                    && self.first_drop_at.is_none_or(|d| jump.at < d)
             }
             _ => false,
         }
     }
 
-    /// `true` when other accepts (e.g. flannel's) already cover every range
-    /// in both directions.
+    /// `true` when other accepts (e.g. flannel's) that packets reach (before
+    /// the first unconditional drop, F-283) already cover every range in
+    /// both directions.
     #[must_use]
     pub fn covers(&self, ranges: &[Ipv4Cidr]) -> bool {
         let has = |list: &[Ipv4Cidr], r: Ipv4Cidr| list.iter().any(|c| c.contains_cidr(r));
@@ -191,7 +223,8 @@ pub fn parse_forward(text: &str) -> ForwardChain {
         // F-275: quote-aware words with the comment match dropped, so a
         // commented catch-all is still unconditional and a comment's text
         // never reads as a target.
-        let words = without_comments(rule_words(line));
+        let raw = rule_words(line);
+        let words = without_comments(raw.clone());
         let t: Vec<&str> = words.iter().map(String::as_str).collect();
         if t.starts_with(&["-A", "FORWARD"]) {
             rule += 1;
@@ -208,13 +241,19 @@ pub fn parse_forward(text: &str) -> ForwardChain {
             ["-P", "FORWARD", policy] => out.policy_drop = *policy == "DROP",
             ["-A", "FORWARD", "-j", target] if *target == CHILD_CHAIN => {
                 out.jumps_to_child = true;
-                out.child_jump_at.push(rule);
+                out.child_jumps.push(ChildJump {
+                    at: rule,
+                    spec: raw.get(1..).map(<[String]>::to_vec).unwrap_or_default(),
+                });
             }
             ["-A", "FORWARD", "-j", "DROP"] | ["-A", "FORWARD", "-j", "REJECT", ..] => {
                 out.unconditional_drop = true;
                 out.first_drop_at.get_or_insert(rule);
             }
-            ["-A", "FORWARD", dir @ ("-s" | "-d"), net, "-j", "ACCEPT"] => {
+            // F-283: only an accept packets reach counts as coverage.
+            ["-A", "FORWARD", dir @ ("-s" | "-d"), net, "-j", "ACCEPT"]
+                if out.first_drop_at.is_none() =>
+            {
                 if let Ok(c) = net.parse::<Ipv4Cidr>() {
                     if *dir == "-s" {
                         out.accept_src.push(c);
@@ -261,6 +300,9 @@ pub enum Plan {
         reason: &'static str,
         /// The commands.
         cmds: Vec<Vec<String>>,
+        /// F-284: the chain was installed before and its jump had drifted
+        /// (misplaced, duplicated or gone): a repair, not a first install.
+        repaired: bool,
     },
 }
 
@@ -310,26 +352,31 @@ pub fn plan(forward: &ForwardChain, child: Option<&str>, ranges: &[Ipv4Cidr]) ->
     } else {
         reason
     };
+    let repaired = !placed && (child.is_some() || forward.jumps_to_child);
     if !placed {
         cmds.extend(jump_cmds(forward));
     }
-    Plan::Apply { reason, cmds }
+    Plan::Apply {
+        reason,
+        cmds,
+        repaired,
+    }
 }
 
 /// Puts exactly one `-j` [`CHILD_CHAIN`] where F-270 wants it: every
-/// existing jump is deleted by its spec (never by rule number, so a rule
-/// another tool added meanwhile is never hit), then one is inserted just
-/// before the first unconditional DROP/REJECT, or appended.
+/// existing jump is deleted by its own exact spec ([`ChildJump::delete_cmd`];
+/// F-282: a commented one too), then one is inserted just before the first
+/// unconditional DROP/REJECT, or appended.
 fn jump_cmds(forward: &ForwardChain) -> Vec<Vec<String>> {
     let s = |v: &[&str]| v.iter().map(|&a| a.to_owned()).collect::<Vec<_>>();
     let mut cmds: Vec<Vec<String>> = forward
-        .child_jump_at
+        .child_jumps
         .iter()
-        .map(|_| s(&["-D", "FORWARD", "-j", CHILD_CHAIN]))
+        .map(ChildJump::delete_cmd)
         .collect();
     match forward.first_drop_at {
         Some(d) => {
-            let before = forward.child_jump_at.iter().filter(|&&p| p < d).count();
+            let before = forward.child_jumps.iter().filter(|j| j.at < d).count();
             let at = d.saturating_sub(before).max(1).to_string();
             cmds.push(s(&["-I", "FORWARD", &at, "-j", CHILD_CHAIN]));
         }
@@ -340,14 +387,14 @@ fn jump_cmds(forward: &ForwardChain) -> Vec<Vec<String>> {
 
 /// The `iptables` argument lists that remove every trace of [`CHILD_CHAIN`]
 /// given `iptables -S FORWARD` (`forward`) and whether the chain exists:
-/// each jump (by spec), then flush and delete the chain.
+/// each jump (by its exact spec, F-282), then flush and delete the chain.
 #[must_use]
 pub fn removal_cmds(forward: &ForwardChain, chain_exists: bool) -> Vec<Vec<String>> {
     let s = |v: &[&str]| v.iter().map(|&a| a.to_owned()).collect::<Vec<_>>();
     let mut cmds: Vec<Vec<String>> = forward
-        .child_jump_at
+        .child_jumps
         .iter()
-        .map(|_| s(&["-D", "FORWARD", "-j", CHILD_CHAIN]))
+        .map(ChildJump::delete_cmd)
         .collect();
     if chain_exists {
         cmds.push(s(&["-F", CHILD_CHAIN]));
@@ -366,7 +413,12 @@ pub enum Outcome {
     /// [`Plan::Unchanged`].
     Unchanged,
     /// The accepts were (re)written for this reason.
-    Applied(&'static str),
+    Applied {
+        /// [`Plan::Apply`]'s reason.
+        reason: &'static str,
+        /// [`Plan::Apply`]'s `repaired` (F-284: logged at WARN).
+        repaired: bool,
+    },
 }
 
 fn iptables(args: &[String]) -> std::io::Result<std::process::Output> {
@@ -416,7 +468,11 @@ pub fn ensure(ranges: &[Ipv4Cidr]) -> Result<Outcome, String> {
     match plan(&fwd, child.as_deref(), &ranges) {
         Plan::NotNeeded => Ok(Outcome::NotNeeded),
         Plan::Unchanged => Ok(Outcome::Unchanged),
-        Plan::Apply { reason, cmds } => {
+        Plan::Apply {
+            reason,
+            cmds,
+            repaired,
+        } => {
             for cmd in &cmds {
                 let out = iptables(cmd).map_err(|e| format!("iptables {}: {e}", cmd.join(" ")))?;
                 if !out.status.success() {
@@ -427,7 +483,7 @@ pub fn ensure(ranges: &[Ipv4Cidr]) -> Result<Outcome, String> {
                     ));
                 }
             }
-            Ok(Outcome::Applied(reason))
+            Ok(Outcome::Applied { reason, repaired })
         }
     }
 }
@@ -622,9 +678,10 @@ impl RepeatLimit {
     }
 }
 
-/// The `forward_accept outcome=applied` line; `repeats`: identical ones
-/// dropped since the last ([`RepeatLimit`]).
-fn applied_line(reason: &str, shown: &str, repeats: u64) -> String {
+/// The `forward_accept outcome=applied` line (`outcome=repaired` for a
+/// drift repair, F-284); `repeats`: identical ones dropped since the last
+/// ([`RepeatLimit`]).
+fn applied_line(repaired: bool, reason: &str, shown: &str, repeats: u64) -> String {
     let again = if repeats == 0 {
         String::new()
     } else {
@@ -634,14 +691,24 @@ fn applied_line(reason: &str, shown: &str, repeats: u64) -> String {
             RECHECK.as_secs()
         )
     };
+    let (outcome, drift) = if repaired {
+        (
+            "repaired",
+            "the jump had drifted (a filtering rule added after it, a deny moved before it, \
+             or the jump removed or duplicated), so pod traffic was meanwhile accepted ahead \
+             of those filters or dropped; ",
+        )
+    } else {
+        ("applied", "")
+    };
     format!(
-        "outcome=applied chain={CHILD_CHAIN} ranges={shown} reason={} repeats={repeats} \
+        "outcome={outcome} chain={CHILD_CHAIN} ranges={shown} reason={} repeats={repeats} \
          detail={}",
         crate::log::quote_value(reason),
         crate::log::quote_value(&format!(
-            "placed `-j {CHILD_CHAIN}` in the iptables FORWARD chain after the host's own \
-             filters (DOCKER-USER, ufw, firewalld), accepting the rest of the pod traffic to \
-             and from {shown}{again}"
+            "{drift}placed `-j {CHILD_CHAIN}` in the iptables FORWARD chain after the host's \
+             own filters (DOCKER-USER, ufw, firewalld), accepting the rest of the pod traffic \
+             to and from {shown}{again}"
         )),
     )
 }
@@ -656,7 +723,7 @@ pub fn ensure_logged(ranges: &[Ipv4Cidr]) {
         .join(",");
     let outcome = ensure(ranges);
     match &outcome {
-        Ok(Outcome::Applied(reason)) => {
+        Ok(Outcome::Applied { reason, repaired }) => {
             // F-277: a tool that keeps re-appending FORWARD rules makes the
             // recheck move the jump every RECHECK; say so once per window.
             static APPLIED: std::sync::Mutex<RepeatLimit> =
@@ -665,16 +732,17 @@ pub fn ensure_logged(ranges: &[Ipv4Cidr]) {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .admit(
-                    &format!("{reason} {shown}"),
+                    &format!("{repaired} {reason} {shown}"),
                     std::time::Instant::now(),
                     APPLIED_LOG_EVERY,
                 );
             if let Some(repeats) = admitted {
-                crate::log::info(
-                    "node-network",
-                    "forward_accept",
-                    applied_line(reason, &shown, repeats),
-                );
+                let line = applied_line(*repaired, reason, &shown, repeats);
+                if *repaired {
+                    crate::log::warn("node-network", "forward_accept", line);
+                } else {
+                    crate::log::info("node-network", "forward_accept", line);
+                }
             }
         }
         Ok(_) => {}
@@ -736,7 +804,7 @@ mod tests {
         let fwd = parse_forward(DOCKER);
         assert!(fwd.policy_drop && !fwd.jumps_to_child);
         let ranges = [cidr("10.244.0.0/16")];
-        let Plan::Apply { reason, cmds } = plan(&fwd, None, &ranges) else {
+        let Plan::Apply { reason, cmds, .. } = plan(&fwd, None, &ranges) else {
             panic!("{:?}", plan(&fwd, None, &ranges));
         };
         assert!(reason.contains("policy is DROP"), "{reason}");
@@ -797,7 +865,7 @@ mod tests {
             DOCKER_UFW.trim_start_matches("-P FORWARD DROP\n")
         ));
         assert!(!top.jump_well_placed());
-        let Plan::Apply { reason, cmds } = plan(&top, Some(&child), &ranges) else {
+        let Plan::Apply { reason, cmds, .. } = plan(&top, Some(&child), &ranges) else {
             panic!();
         };
         assert!(reason.contains("after the host firewall"), "{reason}");
@@ -949,12 +1017,12 @@ mod tests {
         assert_eq!(limit.admit(other, t0 + every + RECHECK, every), Some(0));
         assert_eq!(limit.admit(line, t0 + every + RECHECK * 2, every), Some(0));
 
-        let first = applied_line("jump_after_filters", "10.244.0.0/16", 0);
+        let first = applied_line(false, "jump_after_filters", "10.244.0.0/16", 0);
         assert!(
             first.contains("repeats=0") && !first.contains("placed again"),
             "{first}"
         );
-        let again = applied_line("jump_after_filters", "10.244.0.0/16", 59);
+        let again = applied_line(false, "jump_after_filters", "10.244.0.0/16", 59);
         assert!(
             again.contains("repeats=59") && again.contains("placed again 59 times"),
             "{again}"
@@ -1093,6 +1161,649 @@ mod tests {
         // A conditional drop is not.
         let cond = parse_forward("-P FORWARD ACCEPT\n-A FORWARD -i docker0 -o docker0 -j DROP\n");
         assert_eq!(cond.blocking_reason(), None);
+    }
+
+    /// F-282 (rc11 Astra RC11-01): a jump to [`CHILD_CHAIN`] that carries a
+    /// comment is ours, and it is deleted by its exact spec, comment
+    /// included; a spec without it matches no kernel rule.
+    #[test]
+    fn f282_a_commented_jump_is_deleted_by_its_exact_spec() {
+        let ranges = [cidr("10.244.0.0/16")];
+        let child = format!("-N {CHILD_CHAIN}\n{}\n", child_rules(&ranges).join("\n"));
+        let top = parse_forward(&format!(
+            "-P FORWARD DROP\n\
+             -A FORWARD -m comment --comment \"rustkube \\\"managed\\\" jump\" -j {CHILD_CHAIN}\n\
+             -A FORWARD -j DOCKER-USER\n"
+        ));
+        let want = [
+            "-D",
+            "FORWARD",
+            "-m",
+            "comment",
+            "--comment",
+            "rustkube \"managed\" jump",
+            "-j",
+            CHILD_CHAIN,
+        ];
+        assert_eq!(top.child_jumps.len(), 1);
+        let Plan::Apply { cmds, repaired, .. } = plan(&top, Some(&child), &ranges) else {
+            panic!("{:?}", plan(&top, Some(&child), &ranges));
+        };
+        assert!(repaired, "F-284: moving a drifted jump is a repair");
+        assert_eq!(
+            cmds.first().map(Vec::as_slice),
+            Some(&want.map(str::to_owned)[..]),
+            "F-282: the commented jump must be deleted by its own spec: {cmds:?}"
+        );
+        assert_eq!(
+            removal_cmds(&top, true).first().map(Vec::as_slice),
+            Some(&want.map(str::to_owned)[..])
+        );
+    }
+
+    /// F-283 (rc11 Astra RC11-02): pod-range accepts below the first
+    /// unconditional deny are never reached, commented or not, so they
+    /// never count as coverage: the jump is installed (and re-added by the
+    /// recheck), before that deny.
+    #[test]
+    fn f283_accepts_below_the_first_deny_are_not_coverage() {
+        let ranges = [cidr("10.244.0.0/16")];
+        for (policy, deny) in [
+            (
+                "ACCEPT",
+                "-A FORWARD -m comment --comment \"deny all\" -j DROP",
+            ),
+            (
+                "ACCEPT",
+                "-A FORWARD -j REJECT --reject-with icmp-host-prohibited",
+            ),
+            ("DROP", "-A FORWARD -j DROP"),
+        ] {
+            for (src, dst) in [
+                (
+                    "-A FORWARD -s 10.244.0.0/16 -m comment --comment \"pods out\" -j ACCEPT",
+                    "-A FORWARD -d 10.244.0.0/16 -m comment --comment \"pods in\" -j ACCEPT",
+                ),
+                (
+                    "-A FORWARD -s 10.244.0.0/16 -j ACCEPT",
+                    "-A FORWARD -d 10.244.0.0/16 -j ACCEPT",
+                ),
+            ] {
+                let text = format!("-P FORWARD {policy}\n{deny}\n{src}\n{dst}\n");
+                let fwd = parse_forward(&text);
+                assert!(
+                    !fwd.covers(&ranges),
+                    "F-283: accepts below the deny are no coverage:\n{text}"
+                );
+                assert!(drifted(&fwd, &ranges), "{text}");
+                let Plan::Apply { cmds, repaired, .. } = plan(&fwd, None, &ranges) else {
+                    panic!("F-283: the jump must be installed:\n{text}");
+                };
+                assert!(!repaired, "a first install is no repair");
+                assert_eq!(
+                    cmds.last().map(|c| c.join(" ")).as_deref(),
+                    Some("-I FORWARD 1 -j RUSTKUBE-FORWARD"),
+                    "{text}"
+                );
+                // The same accepts above the deny do cover.
+                let above = format!("-P FORWARD {policy}\n{src}\n{dst}\n{deny}\n");
+                assert!(parse_forward(&above).covers(&ranges), "{above}");
+                assert_eq!(plan(&parse_forward(&above), None, &ranges), Plan::NotNeeded);
+            }
+        }
+    }
+
+    /// F-284 (rc11 Astra RC11-03): a drift repair says so (logged at WARN).
+    #[test]
+    fn f284_a_drift_repair_is_reported_as_one() {
+        let line = applied_line(true, "move the jump", "10.244.0.0/16", 0);
+        assert!(
+            line.starts_with("outcome=repaired ") && line.contains("had drifted"),
+            "{line}"
+        );
+        let first = applied_line(false, "policy is DROP", "10.244.0.0/16", 0);
+        assert!(first.starts_with("outcome=applied ") && !first.contains("drifted"));
+    }
+
+    /// A model of the iptables `filter` FORWARD chain and [`CHILD_CHAIN`]
+    /// for the F-282/F-283 matrix: rules are argument lists (unquoted, as
+    /// [`rule_words`] reads them), `-D` deletes the first rule whose spec is
+    /// exactly the given one, as the kernel does, and fails otherwise.
+    #[derive(Clone, Debug)]
+    struct Sim {
+        policy_drop: bool,
+        forward: Vec<Vec<String>>,
+        child: Option<Vec<Vec<String>>>,
+    }
+
+    /// `iptables -S` quoting: a word with a space, quote or backslash (or
+    /// none at all) is double-quoted, `"` and `\` escaped.
+    fn quote_word(w: &str) -> String {
+        if !w.is_empty() && !w.contains([' ', '"', '\\']) {
+            return w.to_owned();
+        }
+        let mut out = String::from("\"");
+        for c in w.chars() {
+            if c == '"' || c == '\\' {
+                out.push('\\');
+            }
+            out.push(c);
+        }
+        out.push('"');
+        out
+    }
+
+    impl Sim {
+        fn new(policy_drop: bool, rules: &[&str], child: Option<&[Ipv4Cidr]>) -> Self {
+            let forward = rules
+                .iter()
+                .map(|r| {
+                    let w = rule_words(&format!("-A FORWARD {r}"));
+                    w.get(1..).map(<[String]>::to_vec).unwrap_or_default()
+                })
+                .collect();
+            let child = child.map(|ranges| {
+                child_rules(ranges)
+                    .iter()
+                    .map(|r| r.split_whitespace().skip(1).map(str::to_owned).collect())
+                    .collect()
+            });
+            Self {
+                policy_drop,
+                forward,
+                child,
+            }
+        }
+
+        fn forward_s(&self) -> String {
+            let policy = if self.policy_drop { "DROP" } else { "ACCEPT" };
+            let mut out = format!("-P FORWARD {policy}\n");
+            for r in &self.forward {
+                let words: Vec<String> = r.iter().map(|w| quote_word(w)).collect();
+                out.push_str(&format!("-A {}\n", words.join(" ")));
+            }
+            out
+        }
+
+        fn child_s(&self) -> Option<String> {
+            self.child.as_ref().map(|rules| {
+                let mut out = format!("-N {CHILD_CHAIN}\n");
+                for r in rules {
+                    out.push_str(&format!("-A {}\n", r.join(" ")));
+                }
+                out
+            })
+        }
+
+        fn chain_mut(&mut self, name: &str) -> Result<&mut Vec<Vec<String>>, String> {
+            match name {
+                "FORWARD" => Ok(&mut self.forward),
+                n if n == CHILD_CHAIN => self
+                    .child
+                    .as_mut()
+                    .ok_or_else(|| format!("{CHILD_CHAIN}: no chain/target/match by that name")),
+                n => Err(format!("{n}: unexpected chain")),
+            }
+        }
+
+        fn apply(&mut self, cmd: &[String]) -> Result<(), String> {
+            let words: Vec<&str> = cmd.iter().map(String::as_str).collect();
+            let spec = || cmd.get(1..).map(<[String]>::to_vec).unwrap_or_default();
+            match words.as_slice() {
+                ["-N", c] if *c == CHILD_CHAIN => {
+                    if self.child.is_some() {
+                        return Err("Chain already exists".to_owned());
+                    }
+                    self.child = Some(Vec::new());
+                }
+                ["-F", c] if *c == CHILD_CHAIN => self.chain_mut(c)?.clear(),
+                ["-X", c] if *c == CHILD_CHAIN => {
+                    if self
+                        .forward
+                        .iter()
+                        .any(|r| r.last().is_some_and(|t| t == c))
+                    {
+                        return Err("Too many links".to_owned());
+                    }
+                    self.child.take().ok_or("no such chain")?;
+                }
+                ["-A", c, ..] => {
+                    let rule = spec();
+                    self.chain_mut(c)?.push(rule);
+                }
+                ["-D", c, ..] => {
+                    let rule = spec();
+                    let chain = self.chain_mut(c)?;
+                    let at = chain.iter().position(|r| *r == rule).ok_or_else(|| {
+                        format!(
+                            "iptables {}: Bad rule (does a matching rule exist in that chain?)",
+                            cmd.join(" ")
+                        )
+                    })?;
+                    chain.remove(at);
+                }
+                ["-I", "FORWARD", n, ..] => {
+                    let n: usize = n.parse().map_err(|e| format!("{n}: {e}"))?;
+                    let mut rule = vec!["FORWARD".to_owned()];
+                    rule.extend(cmd.iter().skip(3).cloned());
+                    if n == 0 || n > self.forward.len() + 1 {
+                        return Err(format!("Index of insertion too big: {n}"));
+                    }
+                    self.forward.insert(n - 1, rule);
+                }
+                _ => return Err(format!("unexpected command {cmd:?}")),
+            }
+            Ok(())
+        }
+
+        /// [`ensure`] against this model: the plan's commands, each of
+        /// which must succeed.
+        fn ensure(&mut self, ranges: &[Ipv4Cidr]) -> Result<Plan, String> {
+            let p = plan(
+                &parse_forward(&self.forward_s()),
+                self.child_s().as_deref(),
+                ranges,
+            );
+            if let Plan::Apply { cmds, .. } = &p {
+                for cmd in cmds {
+                    self.apply(cmd)?;
+                }
+            }
+            Ok(p)
+        }
+
+        /// A rule's words without its comment match (independent of
+        /// [`without_comments`]).
+        fn bare(rule: &[String]) -> Vec<&str> {
+            let mut out = Vec::new();
+            let mut skip = false;
+            for (i, w) in rule.iter().enumerate() {
+                if skip {
+                    skip = false;
+                    continue;
+                }
+                let next = rule.get(i + 1).map(String::as_str);
+                if w == "--comment" || (w == "-m" && next == Some("comment")) {
+                    skip = true;
+                    continue;
+                }
+                out.push(w.as_str());
+            }
+            out
+        }
+
+        fn is_deny(rule: &[String]) -> bool {
+            matches!(
+                Self::bare(rule).as_slice(),
+                ["FORWARD", "-j", "DROP"] | ["FORWARD", "-j", "REJECT", ..]
+            )
+        }
+
+        /// Whether a plain pod packet `src -> dst` (no other match applies
+        /// to it) is accepted by FORWARD: walked in order, the first
+        /// unconditional deny drops it, a `-s`/`-d` accept or our jump's
+        /// accepts covering it accept it, anything else does not match.
+        fn accepts(&self, src: Ipv4Cidr, dst: Ipv4Cidr) -> bool {
+            let hit = |rule: &[&str]| match rule {
+                [_, "-s", net, "-j", "ACCEPT"] => {
+                    net.parse::<Ipv4Cidr>().is_ok_and(|n| n.contains_cidr(src))
+                }
+                [_, "-d", net, "-j", "ACCEPT"] => {
+                    net.parse::<Ipv4Cidr>().is_ok_and(|n| n.contains_cidr(dst))
+                }
+                _ => false,
+            };
+            for rule in &self.forward {
+                if Self::is_deny(rule) {
+                    return false;
+                }
+                let bare = Self::bare(rule);
+                if hit(&bare) {
+                    return true;
+                }
+                if bare == ["FORWARD", "-j", CHILD_CHAIN]
+                    && self.child.as_ref().is_some_and(|c| {
+                        c.iter()
+                            .any(|r| hit(&r.iter().map(String::as_str).collect::<Vec<_>>()))
+                    })
+                {
+                    return true;
+                }
+            }
+            !self.policy_drop
+        }
+
+        /// Pod traffic for every range is accepted both ways (to and from
+        /// an outside address) when FORWARD would otherwise drop it.
+        fn traffic(&self, ranges: &[Ipv4Cidr]) -> Result<(), String> {
+            let outside = cidr("192.0.2.0/24");
+            let blocks = self.policy_drop || self.forward.iter().any(|r| Self::is_deny(r));
+            for &r in ranges {
+                if blocks && !(self.accepts(r, outside) && self.accepts(outside, r)) {
+                    return Err(format!("pod traffic of {r} is dropped"));
+                }
+            }
+            Ok(())
+        }
+
+        /// Once our chain exists: exactly one jump, after every reachable
+        /// non-ACCEPT rule and before the first unconditional deny.
+        fn placement(&self) -> Result<(), String> {
+            if self.child.is_none() {
+                return Ok(());
+            }
+            let first_deny = self
+                .forward
+                .iter()
+                .position(|r| Self::is_deny(r))
+                .unwrap_or(usize::MAX);
+            let jumps: Vec<usize> = self
+                .forward
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| Self::bare(r) == ["FORWARD", "-j", CHILD_CHAIN])
+                .map(|(i, _)| i)
+                .collect();
+            let [jump] = jumps.as_slice() else {
+                return Err(format!("{} jumps", jumps.len()));
+            };
+            if first_deny < *jump {
+                return Err("the jump is after the first unconditional deny".to_owned());
+            }
+            let guard_after = self.forward.iter().enumerate().any(|(i, r)| {
+                let target = Self::bare(r)
+                    .into_iter()
+                    .skip_while(|w| *w != "-j" && *w != "-g")
+                    .nth(1);
+                i > *jump
+                    && i < first_deny
+                    && target.is_some_and(|t| t != "ACCEPT" && t != CHILD_CHAIN)
+            });
+            if guard_after {
+                return Err("a reachable filtering rule follows the jump".to_owned());
+            }
+            Ok(())
+        }
+    }
+
+    /// The F-282/F-283 matrix's FORWARD shapes, as (policy DROP, rules
+    /// after `-A`, our chain exists): policy ACCEPT or DROP; no guards,
+    /// Docker's, ufw's or an administrator's (a conditional drop and a
+    /// commented custom chain); no terminal deny, a plain DROP, a commented
+    /// DROP or a REJECT whose comment holds quotes and `-j ACCEPT`; pod
+    /// accepts above or below the deny, commented or not, or one direction
+    /// only; our jump absent, at the top, well placed or after the deny,
+    /// plain or commented, or twice; our chain there or not.
+    fn f282_shapes() -> Vec<(bool, Vec<String>, bool)> {
+        const GUARDS: [&[&str]; 4] = [
+            &[],
+            &["-j DOCKER-USER", "-j DOCKER-FORWARD"],
+            &[
+                "-j ufw-before-logging-forward",
+                "-j ufw-before-forward",
+                "-j ufw-after-forward",
+            ],
+            &[
+                "-s 10.244.0.0/16 -d 203.0.113.7/32 -p tcp -m tcp --dport 5432 -j DROP",
+                "-m comment --comment \"admin egress\" -j ADMIN-EGRESS",
+            ],
+        ];
+        const DENIES: [Option<&str>; 4] = [
+            None,
+            Some("-j DROP"),
+            Some("-m comment --comment \"default deny\" -j DROP"),
+            Some(
+                "-m comment --comment \"say \\\"no\\\" -j ACCEPT\" -j REJECT \
+                 --reject-with icmp-host-prohibited",
+            ),
+        ];
+        const OUT: &str = "-s 10.244.0.0/16 -j ACCEPT";
+        const IN: &str = "-d 10.244.0.0/16 -j ACCEPT";
+        const OUT_C: &str = "-s 10.244.0.0/16 -m comment --comment \"pods out\" -j ACCEPT";
+        const IN_C: &str = "-d 10.244.0.0/16 -m comment --comment \"pods in\" -j ACCEPT";
+        // (above the deny, below it)
+        const ACCEPTS: [(&[&str], &[&str]); 6] = [
+            (&[], &[]),
+            (&[OUT, IN], &[]),
+            (&[OUT_C, IN_C], &[]),
+            (&[], &[OUT, IN]),
+            (&[], &[OUT_C, IN_C]),
+            (&["-s 10.0.0.0/8 -j ACCEPT"], &[]),
+        ];
+        const J: &str = "-j RUSTKUBE-FORWARD";
+        const J_C: &str = "-m comment --comment \"rustkube managed\" -j RUSTKUBE-FORWARD";
+        // (at the top, well placed, after the deny)
+        type Jumps = (
+            Option<&'static str>,
+            Option<&'static str>,
+            Option<&'static str>,
+        );
+        const JUMPS: [Jumps; 8] = [
+            (None, None, None),
+            (Some(J), None, None),
+            (Some(J_C), None, None),
+            (None, Some(J), None),
+            (None, Some(J_C), None),
+            (None, None, Some(J)),
+            (None, None, Some(J_C)),
+            (Some(J), Some(J_C), None),
+        ];
+        let total = 2 * GUARDS.len() * DENIES.len() * ACCEPTS.len() * JUMPS.len() * 2;
+        let mut out = Vec::new();
+        for n in 0..total {
+            let pick = |len: usize, stride: usize| (n / stride) % len;
+            let (gi, di) = (pick(GUARDS.len(), 2), pick(DENIES.len(), 8));
+            let (ai, ji) = (pick(ACCEPTS.len(), 32), pick(JUMPS.len(), 192));
+            let (policy_drop, child) = (n % 2 == 1, pick(2, 1536) == 1);
+            let (Some(guards), Some(deny), Some((above, below)), Some((top, mid, late))) = (
+                GUARDS.get(gi),
+                DENIES.get(di),
+                ACCEPTS.get(ai),
+                JUMPS.get(ji),
+            ) else {
+                panic!("index {n}");
+            };
+            if ji != 0 && !child {
+                continue; // a jump needs its chain
+            }
+            let mut rules: Vec<&str> = Vec::new();
+            rules.extend(top);
+            rules.extend_from_slice(guards);
+            rules.extend_from_slice(above);
+            rules.extend(mid);
+            rules.extend(deny);
+            rules.extend_from_slice(below);
+            rules.extend(late);
+            out.push((
+                policy_drop,
+                rules.into_iter().map(str::to_owned).collect(),
+                child,
+            ));
+        }
+        out
+    }
+
+    /// One F-282/F-283 matrix shape: the recheck sees ([`drifted`]) a start
+    /// whose pod traffic is dropped or whose jump is misplaced; one pass on
+    /// the model applies every command (deletes included) and ends with
+    /// [`Sim::traffic`] and [`Sim::placement`] held; a second pass changes
+    /// nothing and nothing has drifted; F-284's `repaired` is set exactly
+    /// for a drifted jump; uninstall applies and leaves no trace.
+    fn f282_check_shape(start: &Sim, ranges: &[Ipv4Cidr]) {
+        let shape = format!("{}{:?}", start.forward_s(), start.child_s());
+        let fwd = parse_forward(&start.forward_s());
+        if start.traffic(ranges).is_err() || (fwd.jumps_to_child && start.placement().is_err()) {
+            assert!(
+                drifted(&fwd, ranges),
+                "F-283: the recheck must see {:?} / {:?}:\n{shape}",
+                start.traffic(ranges),
+                start.placement()
+            );
+        }
+        let mut sim = start.clone();
+        let p = sim
+            .ensure(ranges)
+            .unwrap_or_else(|e| panic!("F-282: every command must apply: {e}\n{shape}"));
+        if let Err(e) = sim.traffic(ranges).and_then(|()| sim.placement()) {
+            panic!(
+                "F-282/F-283 invariant broken after a pass: {e}\nplan {p:?}\nstart:\n{shape}\n\
+                 end:\n{}",
+                sim.forward_s()
+            );
+        }
+        if let Plan::Apply { repaired, .. } = &p {
+            assert_eq!(
+                *repaired,
+                start.child.is_some() && !fwd.jump_well_placed(),
+                "F-284 repaired flag:\n{shape}"
+            );
+        }
+        let again = sim.clone().ensure(ranges);
+        assert!(
+            matches!(again, Ok(Plan::Unchanged | Plan::NotNeeded)),
+            "a second pass must change nothing: {again:?}\n{}",
+            sim.forward_s()
+        );
+        assert!(
+            !drifted(&parse_forward(&sim.forward_s()), ranges),
+            "no drift after a pass:\n{}",
+            sim.forward_s()
+        );
+        let mut gone = sim.clone();
+        let cmds = removal_cmds(&parse_forward(&gone.forward_s()), gone.child.is_some());
+        for cmd in cmds {
+            gone.apply(&cmd)
+                .unwrap_or_else(|e| panic!("F-282: removal must apply: {e}\n{shape}"));
+        }
+        assert!(
+            gone.child.is_none() && !gone.forward_s().contains(CHILD_CHAIN),
+            "{}",
+            gone.forward_s()
+        );
+    }
+
+    /// F-282/F-283 (rc11 Astra RC11-01/02), systematically: every shape of
+    /// [`f282_shapes`] passes [`f282_check_shape`].
+    #[test]
+    fn f282_f283_every_forward_shape_ends_placed_with_pod_traffic_accepted() {
+        let ranges = [cidr("10.244.0.0/16")];
+        let shapes = f282_shapes();
+        for (policy_drop, rules, child) in &shapes {
+            let rules: Vec<&str> = rules.iter().map(String::as_str).collect();
+            let start = Sim::new(*policy_drop, &rules, child.then_some(&ranges[..]));
+            f282_check_shape(&start, &ranges);
+        }
+        println!("F-282/F-283 matrix: {} shapes", shapes.len());
+        assert!(shapes.len() > 1000, "{}", shapes.len());
+    }
+
+    /// F-282/F-283/F-284 on a real kernel, inside
+    /// [`f270_docker_user_still_drops_pod_traffic_netns`] after the F-273
+    /// steps (jump well placed behind the 9090 drop and ufw's chain, in host
+    /// netns `h`, pod netns `a`).
+    fn f282_f283_commented_rules_netns(h: &str, a: &str, child: &dyn Fn(&str) -> String) {
+        let ipt = |args: &[&str]| {
+            let mut v = vec!["ip", "netns", "exec", h, "iptables", "-w", "5"];
+            v.extend_from_slice(args);
+            run(&v)
+        };
+        let jumps = |fwd: &str| parse_forward(fwd).child_jumps;
+        // F-282: a firewall reload restores our jump with a comment, at the
+        // top, ahead of the administrator's 9090 drop.
+        for j in jumps(&ipt(&["-S", "FORWARD"])) {
+            let del = j.delete_cmd();
+            ipt(&del.iter().map(String::as_str).collect::<Vec<_>>());
+        }
+        ipt(&[
+            "-I",
+            "FORWARD",
+            "1",
+            "-m",
+            "comment",
+            "--comment",
+            "rustkube \"managed\" jump",
+            "-j",
+            CHILD_CHAIN,
+        ]);
+        assert!(
+            reaches(a, "192.0.2.2", 9090),
+            "the commented jump at the top bypasses the drop"
+        );
+        let out = child("recheck");
+        let fwd = ipt(&["-S", "FORWARD"]);
+        assert!(
+            !reaches(a, "192.0.2.2", 9090),
+            "F-282: the recheck must move the commented jump behind the admin's drop: \
+             {fwd}\n{out}"
+        );
+        assert!(
+            parse_forward(&fwd).jump_well_placed() && !fwd.contains("managed"),
+            "{fwd}"
+        );
+        assert!(
+            out.lines()
+                .any(|l| l.contains("level=WARN") && l.contains("outcome=repaired")),
+            "F-284: a drift repair is logged at WARN: {out}"
+        );
+        assert!(
+            reaches(a, "10.42.1.2", 80),
+            "pod -> pod still passes: {fwd}"
+        );
+        // F-283: a fresh install where stale commented pod accepts sit
+        // below a commented terminal deny (a migrated host).
+        child("remove");
+        ipt(&[
+            "-A",
+            "FORWARD",
+            "-m",
+            "comment",
+            "--comment",
+            "deny all",
+            "-j",
+            "DROP",
+        ]);
+        for dir in ["-s", "-d"] {
+            ipt(&[
+                "-A",
+                "FORWARD",
+                dir,
+                "10.42.0.0/16",
+                "-m",
+                "comment",
+                "--comment",
+                "stale pod accept",
+                "-j",
+                "ACCEPT",
+            ]);
+        }
+        assert!(
+            !reaches(a, "10.42.1.2", 80),
+            "the deny drops pod -> pod before RustKube"
+        );
+        let out = child("ensure");
+        let fwd = ipt(&["-S", "FORWARD"]);
+        assert!(
+            reaches(a, "10.42.1.2", 80),
+            "F-283: accepts below the deny are no coverage, the jump must be installed: \
+             {fwd}\n{out}"
+        );
+        assert!(parse_forward(&fwd).jump_well_placed(), "{fwd}");
+        assert!(
+            !reaches(a, "192.0.2.2", 9090),
+            "the admin's drop still applies: {fwd}"
+        );
+        // A reload that drops only our jump: the recheck re-adds it.
+        for j in jumps(&fwd) {
+            let del = j.delete_cmd();
+            ipt(&del.iter().map(String::as_str).collect::<Vec<_>>());
+        }
+        assert!(!reaches(a, "10.42.1.2", 80), "jump gone: dropped");
+        let out = child("recheck");
+        let fwd = ipt(&["-S", "FORWARD"]);
+        assert!(
+            reaches(a, "10.42.1.2", 80),
+            "F-283: the recheck must re-add the jump: {fwd}\n{out}"
+        );
     }
 
     /// Env var naming the step [`f270_netns_child`] runs inside the test's
@@ -1237,6 +1948,7 @@ mod tests {
         // Well placed: the recheck is a read-only no-op.
         child("recheck");
         assert_eq!(ipt(&["-S", "FORWARD"]), fwd);
+        f282_f283_commented_rules_netns(h, a, child);
     }
 
     /// F-270, on a real kernel: a host whose FORWARD policy is DROP with a
