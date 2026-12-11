@@ -38,10 +38,16 @@ SOCK=$W/csi.sock
 mkdir -p "$STORE" "$TARGETS"
 # csi-sanity runs these with the base path as $1 and uses their stdout as the test's dir. Removal is
 # rmdir only: a dir still holding a published target is left for the cleanup below (never rm -rf
-# across a mount).
+# across a mount). checkpath answers like csi-sanity's own os.Stat check (symlinks followed);
+# without it "NodeUnpublishVolume should remove target path" is skipped.
 printf '#!/bin/sh\nexec mktemp -d "$1.XXXXXX"\n' > "$W/mkpath"
 printf '#!/bin/sh\nrmdir "$1" 2>/dev/null || true\n' > "$W/rmpath"
-chmod 0755 "$W/mkpath" "$W/rmpath"
+cat > "$W/checkpath" <<'EOF'
+#!/bin/sh
+if [ -d "$1" ]; then echo directory; elif [ -f "$1" ]; then echo file
+elif [ -e "$1" ]; then echo other; else echo not_found; fi
+EOF
+chmod 0755 "$W/mkpath" "$W/rmpath" "$W/checkpath"
 PID=""
 cleanup() {
   [ -n "$PID" ] && kill "$PID" 2>/dev/null && wait "$PID" 2>/dev/null || true
@@ -75,6 +81,7 @@ grep -q '^READY ' "$OUT/driver.log" || { cat "$OUT/driver.log"; echo "driver not
 args=(--csi.endpoint="unix://$SOCK" --csi.mountdir="$TARGETS/mount" --csi.stagingdir="$TARGETS/staging"
   --csi.createmountpathcmd="$W/mkpath" --csi.createstagingpathcmd="$W/mkpath"
   --csi.removemountpathcmd="$W/rmpath" --csi.removestagingpathcmd="$W/rmpath"
+  --csi.checkpathcmd="$W/checkpath"
   --csi.testvolumesize=67108864 --csi.testvolumeexpandsize=134217728
   --ginkgo.junit-report="$OUT/junit.xml" --ginkgo.no-color --ginkgo.timeout=30m)
 [ -n "$SKIP" ] && args+=(--ginkgo.skip="$SKIP")

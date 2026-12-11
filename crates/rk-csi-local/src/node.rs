@@ -7,7 +7,7 @@ use std::os::fd::AsFd;
 use std::path::{Path, PathBuf};
 
 use rk_csi_node::csi::{
-    GetPluginCapabilitiesResponse, GetPluginInfoResponse, NodeExpandVolumeRequest,
+    AccessModeKind, GetPluginCapabilitiesResponse, GetPluginInfoResponse, NodeExpandVolumeRequest,
     NodeExpandVolumeResponse, NodeGetCapabilitiesResponse, NodeGetInfoResponse,
     NodeGetVolumeStatsRequest, NodeGetVolumeStatsResponse, NodePublishVolumeRequest,
     NodePublishVolumeResponse, NodeRpcType, NodeServiceCapability, NodeStageVolumeRequest,
@@ -39,6 +39,36 @@ fn require_cap(cap: Option<&VolumeCapability>) -> Result<(), Status> {
     match capability_error(cap) {
         Some(why) => Err(error::invalid(why)),
         None => Ok(()),
+    }
+}
+
+/// CSI `NodePublishVolume`: a `SINGLE_NODE_SINGLE_WRITER` volume
+/// (`ReadWriteOncePod`) is published at one target path at most; a second
+/// target is `FAILED_PRECONDITION` (a retry at the same target stays
+/// idempotent). Runs under the volume's operation lock, so two concurrent
+/// publishes of the volume cannot both pass it.
+fn single_writer_elsewhere(
+    cap: Option<&VolumeCapability>,
+    publications: &BTreeMap<PathBuf, PublicationRecord>,
+    volume_id: &str,
+    target: &Path,
+) -> Result<(), Status> {
+    let mode = cap.and_then(|c| c.access_mode.as_ref()).map(|m| m.mode);
+    if mode != Some(AccessModeKind::SingleNodeSingleWriter.as_i32()) {
+        return Ok(());
+    }
+    match publications.iter().find(|(at, p)| {
+        p.volume_id == volume_id && p.kind == PublicationKind::Publish && at.as_path() != target
+    }) {
+        None => Ok(()),
+        Some((at, _)) => Err(error::status(
+            Code::FailedPrecondition,
+            format!(
+                "volume {volume_id} has access mode SINGLE_NODE_SINGLE_WRITER and is already \
+                 published at {}",
+                at.display()
+            ),
+        )),
     }
 }
 
@@ -988,8 +1018,9 @@ impl LocalDriver {
     /// # Errors
     /// `INVALID_ARGUMENT`, `PERMISSION_DENIED`, `NOT_FOUND`,
     /// `FAILED_PRECONDITION` (not staged though `STAGE_UNSTAGE_VOLUME` is
-    /// advertised; read-only in symlink mode), `ALREADY_EXISTS`, `ABORTED`,
-    /// mount failures.
+    /// advertised; read-only in symlink mode; a `SINGLE_NODE_SINGLE_WRITER`
+    /// volume already published at another target), `ALREADY_EXISTS`,
+    /// `ABORTED`, mount failures.
     pub fn node_publish_volume(
         &self,
         req: &NodePublishVolumeRequest,
@@ -1009,6 +1040,12 @@ impl LocalDriver {
             .inner
             .resolve_volume(&req.volume_id, &req.volume_context)?;
         Inner::require_adopted_ownership_handoff(&rec, &req.volume_context)?;
+        single_writer_elsewhere(
+            req.volume_capability.as_ref(),
+            &self.inner.tables().publications,
+            &rec.id,
+            t.path(),
+        )?;
         if self.inner.config.stage_unstage {
             let staging = self
                 .inner
