@@ -15,15 +15,28 @@ jobs:
   verify:
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: fixed
+            sha: bbf0800aeba2ab62747e91aa8d41a98c41f2891b
+          - leg: prefix-control
+            sha: 9b0ed7d4224f18d5c453b7373cdfde3d0d6a1ebd
+    name: ${{ matrix.leg }}
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
       - uses: dtolnay/rust-toolchain@master
         with:
           toolchain: "1.100.1"
           components: clippy, rustfmt
       - run: sudo install -d -m 0755 -o "$(id -u)" -g "$(id -g)" "$CARGO_TARGET_DIR"
       - run: cargo fmt --all --check
-      - run: cargo clippy --locked -p rustkube-rt --all-targets -- -D warnings
+        if: matrix.leg == 'fixed'
+      - if: matrix.leg == 'fixed'
+        run: cargo clippy --locked -p rustkube-rt --all-targets -- -D warnings
       - name: ephemeral_target_confinement_and_seccomp x40 as root
         run: |
           cargo test --locked -p rustkube-rt --test e2e --no-run
