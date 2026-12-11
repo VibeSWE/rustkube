@@ -27,29 +27,7 @@ jobs:
       matrix:
         include:
           # security first, then durability, API semantics, scheduling/network
-          - { crate: rk-authz-eval, k: 1 }
-          - { crate: rk-authz, k: 1 }
-          - { crate: rk-wal, k: 4 }
-          - { crate: rk-store-api, k: 1 }
-          - { crate: rk-netpol, k: 1 }
-          - { crate: rk-netpol-nft, k: 1 }
-          - { crate: rk-admission, k: 12 }
-          - { crate: rk-authn, k: 14 }
-          - { crate: rk-crypto-kms, k: 6 }
-          - { crate: rk-raft-store, k: 18 }
-          - { crate: rk-raft-store-snapshot, k: 4 }
-          - { crate: rk-mvcc-cacher, k: 4 }
-          - { crate: rk-ssa, k: 9 }
-          - { crate: rk-wire, k: 12 }
-          - { crate: rk-schema, k: 6 }
-          - { crate: rk-crd, k: 3 }
-          - { crate: rk-cel, k: 26 }
-          - { crate: rk-api-meta, k: 20 }
-          - { crate: rk-api-core, k: 9 }
-          - { crate: rk-scheduler-core, k: 10 }
-          - { crate: rk-proxy-model, k: 1 }
-          - { crate: rk-dns-wire, k: 8 }
-          - { crate: rk-apf, k: 6 }
+          - { crate: rk-raft-store, k: 36 }
     steps:
       - name: Free runner disk
         run: |
@@ -74,12 +52,12 @@ jobs:
       - name: Mutants (sampled, time-boxed)
         env: { CRATE: "${{ matrix.crate }}", K: "${{ matrix.k }}" }
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           generated=$(cargo mutants --list -p "$CRATE" | wc -l)
           echo "generated=$generated" | tee -a meta.env
           t0=$(date +%s)
           timeout -s INT -k 120 "${BOX_MIN}m" cargo mutants -p "$CRATE" --shard "0/$K" --sharding round-robin \
-            --shuffle -j 2 --copy-target=true --output out 2>&1 | tail -n 400
+            --shuffle -j 1 --copy-target=true --output out 2>&1 | tail -n 400
           rc=${PIPESTATUS[0]}
           echo "rc=$rc wall_s=$(( $(date +%s) - t0 ))" | tee -a meta.env
           exit 0
@@ -87,7 +65,7 @@ jobs:
         if: always()
         env: { CRATE: "${{ matrix.crate }}", K: "${{ matrix.k }}" }
         run: |
-          set -uo pipefail
+          set +e -uo pipefail
           d=out/mutants.out
           n() { [ -f "$d/$1" ] && wc -l < "$d/$1" || echo 0; }
           . ./meta.env 2>/dev/null || true
