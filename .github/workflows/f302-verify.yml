@@ -23,7 +23,7 @@ env:
 
 jobs:
   verify:
-    name: verify f302b @ 4feb83be
+    name: verify f302b @ 7c1c4e81
     runs-on: ubuntu-24.04
     timeout-minutes: 170
     steps:
@@ -33,7 +33,7 @@ jobs:
           sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
       - uses: actions/checkout@v4
         with:
-          ref: 4feb83be2d1b0eb8f96d25e1a8d2bac34e628df6
+          ref: 7c1c4e811971bc08450b6d0eadd337386781bf32
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -45,7 +45,7 @@ jobs:
         env:
           CARGO_BUILD_JOBS: "4"
         run: |
-          test "$(git rev-parse HEAD)" = 4feb83be2d1b0eb8f96d25e1a8d2bac34e628df6
+          test "$(git rev-parse HEAD)" = 7c1c4e811971bc08450b6d0eadd337386781bf32
           ./scripts/verify-crate.sh rustkube-server-single
       - name: Matrix sizes and the F-302/F-305 tests ran
         env:
