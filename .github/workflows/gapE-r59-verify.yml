@@ -1,19 +1,22 @@
-# Branch-only (never lands): F-300 S2b head 6b45ca20 (Register dials before answering) full verify
-# (fmt, xtask ci-fast, clippy -D warnings, nextest + doctests, MSRV 1.85.0) of rk-device-plugin, and
-# the nextest-only DO-NOT-LAND control 2 e52553a6 (old answer-first manager + new suite; expected red:
-# invalid_registrations_are_refused_like_upstream). Runs on pushes to exactly this branch.
-name: gapE r58 verify
+# Branch-only (never lands): F-300 S3 (rk-kubelet device manager) full verify (fmt, xtask ci-fast,
+# clippy -D warnings, nextest + doctests) of slice S3a 51e188e1 alone and S3b 4c8a1a3c (+ MSRV 1.85.0),
+# and the nextest-only DO-NOT-LAND control 5cdc2ce7 on the devices tests (expected red: exactly
+# re_admission_never_allocates_again, an_unreadable_checkpoint_closes_device_admission_until_old_pods_are_gone,
+# container_recreation_rebuilds_the_checkpointed_options_without_allocate,
+# a_suspect_pods_containers_cannot_get_devices, responses_become_device_mappings_mounts_and_envs).
+# Runs on pushes to exactly this branch.
+name: gapE r59 verify
 
 on:
   push:
     branches:
-      - t3/gapE-gha-verify-r58
+      - t3/gapE-gha-verify-r59
 
 permissions:
   contents: read
 
 concurrency:
-  group: gapE-r58-verify-${{ github.ref }}
+  group: gapE-r59-verify-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -30,8 +33,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f300-s2b", sha: 6b45ca20912e40a9f0f73512f8b917901bdea69e, crates: "rk-device-plugin --msrv" }
-          - { id: "f300-s2b-ctl2", sha: e52553a6ca495a083bedb7ba480eeaa15ea0e879, crates: "rk-device-plugin", tests_only: true }
+          - { id: "f300-s3a", sha: 51e188e1fec4357499c38c89c358cbdffcd908a6, crates: "rk-kubelet" }
+          - { id: "f300-s3b", sha: 4c8a1a3c5f40081c889f350de7d0283196a45f65, crates: "rk-kubelet --msrv" }
+          - { id: "f300-s3-ctl", sha: 5cdc2ce71065289b9fdf6e3c47637733bba1b7a5, crates: "rk-kubelet", tests_only: true, filter: "--lib -E 'test(/devices::/)'" }
     steps:
       - name: Free runner disk
         run: |
@@ -85,4 +89,4 @@ jobs:
           test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
           git log --oneline -1
           # shellcheck disable=SC2086
-          cargo nextest run --locked --no-fail-fast $(printf -- '-p %s ' $CRATES)
+          cargo nextest run --locked --no-fail-fast $(printf -- '-p %s ' $CRATES) ${{ matrix.filter }}
