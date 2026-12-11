@@ -80,10 +80,10 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use rk_kubelet::runtime::{
-    AppArmorConfinement, ContainerConfig, ContainerExit, ContainerInfo, ContainerRunState,
-    DEFAULT_RUN_DIR, ExecResult, LeakedRootfsInventory, LocalhostAppArmorSupport, Mount,
-    PodRuntime, PrivateDir, ResourceLimits, RuntimeEvent, RuntimeEventKind, SandboxConfig,
-    SandboxInfo, SandboxNetworkMode, TeardownHold, parse_attempt,
+    APPARMOR_RESTART_HINT, AppArmorConfinement, ContainerConfig, ContainerExit, ContainerInfo,
+    ContainerRunState, DEFAULT_RUN_DIR, ExecResult, LeakedRootfsInventory,
+    LocalhostAppArmorSupport, Mount, PodRuntime, PrivateDir, ResourceLimits, RuntimeEvent,
+    RuntimeEventKind, SandboxConfig, SandboxInfo, SandboxNetworkMode, TeardownHold, parse_attempt,
 };
 use rk_kubelet::{Error, ErrorKind, Result};
 use rustkube_rt::api::{
@@ -1719,7 +1719,12 @@ pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
             ));
         }
     };
-    let apparmor_profile = rt_apparmor_profile(&s.apparmor_profile);
+    let apparmor_profile = rt_apparmor_profile(
+        &s.apparmor_profile,
+        s.privileged,
+        rustkube_rt::apparmor::host_supports(),
+    )
+    .map_err(|m| err(ErrorKind::Unsupported, "appArmorProfile", &m))?;
     Ok(ContainerSpec {
         id: Some(id),
         pod_uid: Some(pod_uid(&cfg.pod_uid)?),
@@ -1761,18 +1766,90 @@ pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
     })
 }
 
-/// The built-in runtime's `AppArmor` profile for a resolved kubelet profile
-/// (F-286): only `Localhost` names a profile to apply. `RuntimeDefault`
-/// resolves to unconfined, exactly like an unset profile, because
-/// `rustkube-rt` has no default profile of its own yet (F-289); the kubelet
-/// logs that once per pod on an `AppArmor` host.
-#[must_use]
-pub fn rt_apparmor_profile(p: &rk_kubelet::runtime::AppArmorProfile) -> Option<String> {
+/// The built-in runtime's `AppArmor` profile for a resolved kubelet profile,
+/// containerd's `generateApparmorSpecOpts` with `supported` =
+/// [`rustkube_rt::apparmor::host_supports`]:
+///
+/// * not supported: unset / `Unconfined` run unconfined; any other profile is
+///   refused (`apparmor is not supported`, a `CreateContainerError`);
+/// * `Unconfined` → none; `Localhost` → that profile (F-286);
+/// * `RuntimeDefault` and unset (kubernetes#51746) → the runtime's default
+///   profile [`rustkube_rt::apparmor::DEFAULT_PROFILE`] (F-289), except for a
+///   privileged container, which runs unconfined.
+///
+/// The default travels as a plain profile name in the existing `apparmor`
+/// wire / journal field, so an older runtime replays and applies it; the
+/// runtime client loads it before sending it (`create_container`), because
+/// an older runtime only applies a profile that is already loaded.
+///
+/// F-286 deviation kept: on a host where `AppArmor` is enabled but not
+/// `supported` (no parser, or a `container` environment) a loaded `Localhost`
+/// profile is still applied, where containerd refuses it.
+///
+/// # Errors
+/// containerd's `failed to generate apparmor spec opts: apparmor is not
+/// supported`.
+pub fn rt_apparmor_profile(
+    p: &rk_kubelet::runtime::AppArmorProfile,
+    privileged: bool,
+    supported: bool,
+) -> std::result::Result<Option<String>, String> {
+    use rk_kubelet::runtime::AppArmorProfile as P;
     match p {
-        rk_kubelet::runtime::AppArmorProfile::Localhost(name) => Some(name.clone()),
-        rk_kubelet::runtime::AppArmorProfile::Unset
-        | rk_kubelet::runtime::AppArmorProfile::Unconfined
-        | rk_kubelet::runtime::AppArmorProfile::RuntimeDefault => None,
+        P::Localhost(name) => Ok(Some(name.clone())),
+        P::Unset | P::RuntimeDefault if supported => {
+            Ok((!privileged).then(|| rustkube_rt::apparmor::DEFAULT_PROFILE.to_owned()))
+        }
+        P::RuntimeDefault => {
+            Err("failed to generate apparmor spec opts: apparmor is not supported".to_owned())
+        }
+        P::Unset | P::Unconfined => Ok(None),
+    }
+}
+
+/// [`rt_apparmor_profile`] gated on the connected runtime's `AppArmor`
+/// support (F-289 over an adopted older rt; F-303's probe, `probe`). The
+/// probe runs only when the runtime default profile would be sent: an
+/// `AppArmor` host (`supported`), a non-privileged container, unset or
+/// `RuntimeDefault`. Otherwise nothing is probed or blocked: `Localhost` is
+/// gated by the kubelet before the create (F-303).
+///
+/// * `Applies`: the default profile, as [`rt_apparmor_profile`];
+/// * `Missing` (an adopted rt that predates `AppArmor`, e.g. rc11, would drop
+///   the create): unset runs unconfined as it did there (`None`); an explicit
+///   `RuntimeDefault` is refused with [`APPARMOR_RESTART_HINT`], like
+///   `Localhost`;
+/// * `Unknown` (the probe failed, e.g. the rt is restarting): a retryable
+///   error, so no container starts unconfined by mistake.
+///
+/// # Errors
+/// The error kind and message of the create error.
+pub fn rt_apparmor_profile_gated(
+    p: &rk_kubelet::runtime::AppArmorProfile,
+    privileged: bool,
+    supported: bool,
+    probe: impl FnOnce() -> LocalhostAppArmorSupport,
+) -> std::result::Result<Option<String>, (ErrorKind, String)> {
+    use rk_kubelet::runtime::AppArmorProfile as P;
+    let mapped =
+        rt_apparmor_profile(p, privileged, supported).map_err(|m| (ErrorKind::Unsupported, m))?;
+    if mapped.is_none() || matches!(p, P::Localhost(_)) {
+        return Ok(mapped);
+    }
+    match probe() {
+        LocalhostAppArmorSupport::Applies => Ok(mapped),
+        LocalhostAppArmorSupport::Missing if *p == P::Unset => Ok(None),
+        LocalhostAppArmorSupport::Missing => Err((
+            ErrorKind::Unsupported,
+            format!("AppArmor profile RuntimeDefault cannot be applied: {APPARMOR_RESTART_HINT}"),
+        )),
+        LocalhostAppArmorSupport::Unknown(why) => Err((
+            ErrorKind::Runtime,
+            format!(
+                "whether the runtime applies AppArmor profiles is not known yet ({why}); \
+                 the create is retried"
+            ),
+        )),
     }
 }
 
@@ -3754,12 +3831,41 @@ impl PodRuntime for RtPodRuntime {
     }
 
     async fn create_container(&self, cfg: &ContainerConfig) -> Result<()> {
-        let spec = container_spec(cfg)?;
+        let mut spec = container_spec(cfg)?;
         require_layers(&cfg.image.layers)?;
         let layers = cfg.image.layers.clone();
         let mounts = cfg.mounts.clone();
-        self.blocking(move |i| i.create_container(spec, &mounts, &layers))
-            .await
+        let profile = cfg.security.apparmor_profile.clone();
+        let privileged = cfg.security.privileged;
+        let cname = cfg.name.clone();
+        self.blocking(move |i| {
+            // F-289: the default profile only for an rt that applies it
+            // (an adopted rc11 rt drops the create): [`rt_apparmor_profile_gated`].
+            spec.apparmor_profile = rt_apparmor_profile_gated(
+                &profile,
+                privileged,
+                rustkube_rt::apparmor::host_supports(),
+                || i.localhost_apparmor_support(),
+            )
+            .map_err(|(kind, m)| {
+                err(
+                    kind,
+                    "appArmorProfile",
+                    &format!("container {cname:?}: {m}"),
+                )
+            })?;
+            // F-289: the default profile is loaded before its name is sent:
+            // an adopted older rt (a server upgrade never restarts it) only
+            // applies an already loaded profile (F-286) and would refuse
+            // every container otherwise. A no-op for any other profile, and
+            // skipped when no profile is sent.
+            if let Some(name) = spec.apparmor_profile.as_deref() {
+                rustkube_rt::apparmor::ensure_default_loaded(name)
+                    .map_err(|m| err(ErrorKind::Unsupported, "appArmorProfile", &m))?;
+            }
+            i.create_container(spec, &mounts, &layers)
+        })
+        .await
     }
 
     async fn start_container(&self, id: &str) -> Result<()> {
@@ -3810,13 +3916,10 @@ impl PodRuntime for RtPodRuntime {
         true
     }
 
-    /// F-286: `Localhost` is applied (and refused at create when not
-    /// loaded); `RuntimeDefault` runs unconfined like unset (F-289).
+    /// F-286 / F-289: `Localhost` is applied (refused at create when not
+    /// loaded); `RuntimeDefault` and unset get the runtime's default profile
+    /// ([`rt_apparmor_profile`]).
     fn supports_apparmor_profile(&self, _profile: &rk_kubelet::runtime::AppArmorProfile) -> bool {
-        true
-    }
-
-    fn apparmor_runtime_default_is_unconfined(&self) -> bool {
         true
     }
 
@@ -4250,6 +4353,98 @@ mod tests {
         assert!(pod_cgroup_usage(&root, other, &[]).is_none());
     }
 
+    /// F-289: containerd's `generateApparmorSpecOpts` matrix (failing before:
+    /// unset and `RuntimeDefault` mapped to no profile).
+    #[test]
+    fn apparmor_default_profile_matrix() {
+        use rk_kubelet::runtime::AppArmorProfile as P;
+        const D: Option<&str> = Some(rustkube_rt::apparmor::DEFAULT_PROFILE);
+        const NS: &str = "failed to generate apparmor spec opts: apparmor is not supported";
+        let lh = || P::Localhost("deny-write".into());
+        for (p, privileged, supported, want) in [
+            (P::Unset, false, true, Ok(D)),
+            (P::RuntimeDefault, false, true, Ok(D)),
+            (P::Unset, true, true, Ok(None)),
+            (P::RuntimeDefault, true, true, Ok(None)),
+            (P::Unconfined, false, true, Ok(None)),
+            (lh(), false, true, Ok(Some("deny-write"))),
+            (lh(), true, true, Ok(Some("deny-write"))),
+            (P::Unset, false, false, Ok(None)),
+            (P::Unconfined, false, false, Ok(None)),
+            (P::RuntimeDefault, false, false, Err(NS)),
+            (P::RuntimeDefault, true, false, Err(NS)),
+            (lh(), false, false, Ok(Some("deny-write"))),
+        ] {
+            let got = rt_apparmor_profile(&p, privileged, supported);
+            let got = got.as_ref().map(Option::as_deref).map_err(String::as_str);
+            assert_eq!(
+                got, want,
+                "{p:?} privileged={privileged} supported={supported}"
+            );
+        }
+    }
+
+    /// F-289 r7 (failing before: an adopted rc11 rt, `Missing`, got the
+    /// default profile for every unset container and dropped the create):
+    /// every (probe state x profile) cell, and no probe outside the scope.
+    #[test]
+    fn apparmor_default_profile_follows_rt_support() {
+        use LocalhostAppArmorSupport as S;
+        use rk_kubelet::runtime::AppArmorProfile as P;
+        const D: Option<&str> = Some(rustkube_rt::apparmor::DEFAULT_PROFILE);
+        let lh = || P::Localhost("deny-write".into());
+        let unknown = || S::Unknown("connect: refused".into());
+        for state in [S::Applies, S::Missing, unknown()] {
+            for (p, privileged) in [
+                (P::Unset, false),
+                (P::RuntimeDefault, false),
+                (lh(), false),
+                (P::Unconfined, false),
+                (P::Unset, true),
+                (P::RuntimeDefault, true),
+                (lh(), true),
+            ] {
+                for supported in [true, false] {
+                    let probed = std::cell::Cell::new(false);
+                    let got = rt_apparmor_profile_gated(&p, privileged, supported, || {
+                        probed.set(true);
+                        state.clone()
+                    });
+                    let in_scope =
+                        supported && !privileged && matches!(p, P::Unset | P::RuntimeDefault);
+                    let ctx =
+                        format!("{state:?} {p:?} privileged={privileged} supported={supported}");
+                    assert_eq!(probed.get(), in_scope, "probe only in scope: {ctx}");
+                    let got = got.as_ref().map(Option::as_deref);
+                    if !in_scope {
+                        let plain = rt_apparmor_profile(&p, privileged, supported);
+                        let plain = plain.as_ref().map(Option::as_deref);
+                        assert_eq!(
+                            got.map_err(|e| e.1.as_str()),
+                            plain.map_err(String::as_str),
+                            "{ctx}"
+                        );
+                        continue;
+                    }
+                    match (&state, &p) {
+                        (S::Applies, _) => assert_eq!(got, Ok(D), "{ctx}"),
+                        (S::Missing, P::Unset) => assert_eq!(got, Ok(None), "{ctx}"),
+                        (S::Missing, _) => {
+                            let e = got.expect_err(&ctx);
+                            assert_eq!(e.0, ErrorKind::Unsupported, "{ctx}");
+                            assert!(e.1.contains(APPARMOR_RESTART_HINT), "{ctx}: {}", e.1);
+                        }
+                        (S::Unknown(_), _) => {
+                            let e = got.expect_err(&ctx);
+                            assert_eq!(e.0, ErrorKind::Runtime, "{ctx}");
+                            assert!(e.1.contains("not known yet"), "{ctx}: {}", e.1);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     #[test]
     fn container_spec_maps_env_ids_and_privilege() {
         let mut cfg = container_cfg();
@@ -4280,23 +4475,13 @@ mod tests {
         assert_eq!(spec.capabilities, CAP_ALL);
         assert!(spec.privileged, "privileged flag reaches ContainerSpec");
         assert!(!spec.unmasked_proc_mount);
-        // F-286: only a Localhost AppArmor profile reaches rustkube-rt;
-        // RuntimeDefault is unconfined like unset (no default profile, F-289).
+        // F-289: a privileged container never gets the default profile.
         assert_eq!(spec.apparmor_profile, None);
-        for (p, want) in [
-            (rk_kubelet::runtime::AppArmorProfile::Unset, None),
-            (rk_kubelet::runtime::AppArmorProfile::Unconfined, None),
-            (rk_kubelet::runtime::AppArmorProfile::RuntimeDefault, None),
-            (
-                rk_kubelet::runtime::AppArmorProfile::Localhost("deny-write".into()),
-                Some("deny-write"),
-            ),
-        ] {
-            let mut c = cfg.clone();
-            c.security.apparmor_profile = p;
-            let spec = container_spec(&c).expect("spec");
-            assert_eq!(spec.apparmor_profile.as_deref(), want);
-        }
+        let mut c = cfg.clone();
+        c.security.apparmor_profile =
+            rk_kubelet::runtime::AppArmorProfile::Localhost("deny-write".into());
+        let spec = container_spec(&c).expect("spec");
+        assert_eq!(spec.apparmor_profile.as_deref(), Some("deny-write"));
         assert!(
             !spec.no_new_privs,
             "privileged containers may gain privileges"

@@ -2229,12 +2229,6 @@ pub trait PodRuntime: Send + Sync + 'static {
     fn localhost_apparmor_support(&self) -> impl Future<Output = LocalhostAppArmorSupport> + Send {
         core::future::ready(LocalhostAppArmorSupport::Applies)
     }
-    /// `true` when this runtime runs `RuntimeDefault` `AppArmor` unconfined,
-    /// like an unset profile (the built-in runtime until F-289): the kubelet
-    /// then logs that once per pod on an `AppArmor` host.
-    fn apparmor_runtime_default_is_unconfined(&self) -> bool {
-        false
-    }
     /// `true` if [`ContainerConfig::pid_target`] is honoured.
     fn supports_pid_target(&self) -> bool {
         false

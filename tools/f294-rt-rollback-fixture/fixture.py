@@ -56,7 +56,24 @@ Optional case (F-289, --plain-label <label>):
                   siblings at the end; selfexe at the end of the skew leg (its cold leg kills every
                   container by design).
 
-Usage (root): fixture.py run --mode selfexe|siblings --new <rustkube N+1> --old <rustkube N>
+F-289 mode `skew-default` (going FORWARD, the runtime default profile over an rt that predates
+AppArmor): --old = N (e.g. rc11) runs a plain pod; the server detaches; <W>/bin/rustkube is replaced by
+--new = the candidate, which ADOPTS rt N. Cases (7):
+  adopt                same anchor and rt pid under the candidate;
+  skew_unset_runs      a NEW pod without securityContext is Running+ready within 120 s, unconfined
+                       (the default profile is never sent to an rt that cannot apply it);
+  skew_rd_refused      a NEW pod with appArmorProfile RuntimeDefault never runs; a Warning Event names
+                       RuntimeDefault and the restart hint;
+  skew_condition       node condition RuntimeAppArmorUnavailable=True (AdoptedRuntimeLacksAppArmor);
+  restart_rd_confined  after a runtime restart (--stop-runtime-on-exit, stop, start) the RuntimeDefault
+                       pod is Running+ready under `rustkube-default (enforce)`; the condition is not True;
+  probe_held           with the rt socket path briefly gone (the AppArmor probe cannot connect; moved
+                       once the NEW unset pod's 20 s init container runs) its container is not created: a Warning Event says the support is not known yet and no
+                       container process exists;
+  probe_recovers       once the socket is back that pod is Running+ready under `rustkube-default
+                       (enforce)`; no RuntimeDefault/held container ever ran with another label.
+
+Usage (root): fixture.py run --mode selfexe|siblings|skew-default --new <rustkube N+1> --old <rustkube N>
                              --work <fresh root-owned dir> --cni-bin-dir <dir> --kubectl <kubectl>
                              [--busybox <static busybox>] [--expect-fail a,b|report]
                              [--late-pod-label <label>] [--plain-label <label>]
@@ -395,7 +412,7 @@ class Venue:
             os.replace(tmp, os.path.join(self.bin, role))
         log(f"<W>/bin now -> {side} ({self.a.mode})")
 
-    def start_server(self, tag, timeout=180):
+    def start_server(self, tag, timeout=180, extra=()):
         self.server_log = os.path.join(self.work, f"server-{tag}.log")
         cmd = [os.path.join(self.bin, "rustkube"), "server", "--single-node", "--spawn-runtime",
                "--data-dir", self.data, "--bind-addr", f"127.0.0.1:{API_PORT}",
@@ -406,6 +423,7 @@ class Venue:
                "--insecure-registry", f"127.0.0.1:{REG_PORT}", "--wal-fdatasync"]
         if self.a.mode == "siblings":
             cmd += ["--runtime-bin-dir", self.bin]
+        cmd += list(extra)
         log(f"starting server ({tag}): {shlex.join(cmd)}")
         with open(self.server_log, "w") as f:
             self.server = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT)
@@ -768,11 +786,242 @@ def cleanup(v):
             pass
 
 
+# ---------------------------------------------------------------- F-289 skew-default mode
+
+# F-303's node condition (rk-kubelet runtime.rs APPARMOR_CONDITION / _MISSING).
+COND_TYPE, COND_REASON = "RuntimeAppArmorUnavailable", "AdoptedRuntimeLacksAppArmor"
+
+
+def flagged_conditions(v):
+    """`RuntimeAppArmorUnavailable` conditions with status True (as `type/reason: message`)."""
+    code, n = v.api.req("GET", f"/api/v1/nodes/{NODE}")
+    if code != 200 or not isinstance(n, dict):
+        return None
+    return [f"{c.get('type')}/{c.get('reason')}: {str(c.get('message'))[:160]}"
+            for c in n.get("status", {}).get("conditions", [])
+            if c.get("type") == COND_TYPE and c.get("status") == "True"]
+
+
+SKEW_DEFAULT_CASES = ("adopt", "skew_unset_runs", "skew_rd_refused", "skew_condition",
+                      "restart_rd_confined", "probe_held", "probe_recovers")
+DEFAULT_LABEL = "rustkube-default (enforce)"
+HINT_RE = r"RuntimeDefault cannot be applied: adopted runtime cannot apply"
+HELD_RE = r"not known yet"
+SKEW_PODS = {
+    "unset": pod("unset", "294101"),
+    "rd": pod("rd", "294102", csc={"appArmorProfile": {"type": "RuntimeDefault"}}),
+    # A 20 s init container: the socket path is moved only once it runs (sandbox up), so the main
+    # container's create is the first runtime call that needs the AppArmor probe.
+    "held": pod("held", "294103", spec_extra={"initContainers": [{
+        "name": "init", "image": IMAGE, "imagePullPolicy": "IfNotPresent",
+        "command": ["/bin/busybox", "sleep", "20"]}]}),
+}
+
+
+def marker_pids(case):
+    m = SKEW_PODS[case]["spec"]["containers"][0]["command"][2]
+    want = f"/bin/busybox\0sleep\0{m}\0".encode()
+    return [int(d) for d in os.listdir("/proc") if d.isdigit() and read(f"/proc/{d}/cmdline", "rb") == want]
+
+
+class LabelSampler(threading.Thread):
+    """Every process of the rd/held pods, sampled every 0.25 s: (case, pid, label) once each."""
+
+    def __init__(self):
+        super().__init__(daemon=True)
+        self.seen = {}
+        self.stop_ev = threading.Event()
+
+    def run(self):
+        while not self.stop_ev.is_set():
+            for case in ("rd", "held"):
+                for q in marker_pids(case):
+                    a = attrs(q)
+                    if a and (case, q) not in self.seen:
+                        self.seen[(case, q)] = a["label"]
+                        log(f"[sampler] {case} pid={q} label={a['label']!r}")
+            time.sleep(0.25)
+
+
+def warnings(v, case):
+    code, ev = v.api.req("GET", "/api/v1/namespaces/default/events?fieldSelector="
+                         f"involvedObject.name%3Df294-{case}")
+    items = ev.get("items", []) if code == 200 and isinstance(ev, dict) else []
+    return [f"{e.get('reason')}: {e.get('message')}" for e in items if e.get("type") == "Warning"]
+
+
+def wait_running_label(v, case, timeout):
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout:
+        running, _ = container_status(v.api.pod(case))
+        ps = marker_pids(case)
+        if running and len(ps) == 1:
+            a = attrs(ps[0])
+            return ps[0], a["label"] if a else None
+        time.sleep(1)
+    return None, None
+
+
+def why_not_running(v, case):
+    _, cs = container_status(v.api.pod(case))
+    return [f"state: {json.dumps(cs.get('state'))[:400]}"] + \
+        [f"event {w[:400]}" for w in warnings(v, case)[-4:]]
+
+
+def wait_warning(v, case, pattern, timeout):
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < timeout:
+        hit = [w for w in warnings(v, case) if re.search(pattern, w)]
+        if hit:
+            return hit[-1]
+        time.sleep(1)
+    return None
+
+
+def create(v, case):
+    code, resp = v.api.req("POST", "/api/v1/namespaces/default/pods", SKEW_PODS[case])
+    if code != 201:
+        raise SetupError(f"create pod {case} -> {code}: {str(resp)[:300]}")
+
+
+def run_skew_default(v, results):
+    """F-289: the candidate (--new) adopts an rt N (--old) that cannot apply AppArmor."""
+    rc = v.stop_server()
+    rp = runtime_procs()
+    log(f"server N stopped rc={rc} (detach); runtime {rp}")
+    if len(rp["anchor"]) != 1 or len(rp["rt"]) != 1:
+        raise SetupError(f"runtime did not survive the server's detach: {rp}")
+    v.install("new")
+    err = v.start_server("new")
+    now = runtime_procs()
+    reasons = [err] if err else []
+    if now != rp:
+        reasons.append(f"runtime changed {rp} -> {now} (not adopted)")
+    results["adopt"] = (not reasons, reasons or [f"anchor+rt {rp} adopted by the candidate"])
+    sampler = LabelSampler()
+    sampler.start()
+    try:
+        create(v, "unset")
+        pid, label = wait_running_label(v, "unset", 120)
+        results["skew_unset_runs"] = (
+            pid is not None and label == "unconfined",
+            [f"unset pod Running pid={pid} label={label!r} (want 'unconfined')"] if pid else
+            ["unset pod not Running+ready within 120 s"] + why_not_running(v, "unset"))
+        create(v, "rd")
+        hit = wait_warning(v, "rd", HINT_RE, 120)
+        time.sleep(10)
+        ran = [k for k in sampler.seen if k[0] == "rd"] + [("rd", q) for q in marker_pids("rd")]
+        results["skew_rd_refused"] = (
+            hit is not None and not ran,
+            [f"refused: {hit[:300]}" if hit else "no Warning Event naming the hint within 120 s"]
+            + ([f"a RuntimeDefault container ran: {ran}"] if ran else [])
+            + ([] if hit else why_not_running(v, "rd")))
+        cond = flagged_conditions(v) or []
+        results["skew_condition"] = (
+            any(c.startswith(f"{COND_TYPE}/{COND_REASON}") for c in cond),
+            [f"conditions True: {cond}"])
+        # Runtime restart: the adopted rt N stops with the server, the next server spawns its own.
+        v.stop_server()
+        err = v.start_server("new-stop", extra=["--stop-runtime-on-exit"])
+        v.stop_server()
+        left = runtime_procs()
+        if err or left["anchor"] or left["rt"]:
+            raise SetupError(f"runtime restart: {err} left={left}")
+        err = v.start_server("new-fresh")
+        pid, label = wait_running_label(v, "rd", 180)
+        cond = flagged_conditions(v)
+        results["restart_rd_confined"] = (
+            err is None and pid is not None and label == DEFAULT_LABEL and cond == [],
+            [f"rd pod Running pid={pid} label={label!r}; conditions True: {cond}"] if pid else
+            [f"rd pod not Running+ready within 180 s after the restart ({err})"]
+            + why_not_running(v, "rd"))
+        # The AppArmor probe opens its own connection: without the socket path it cannot answer.
+        sock = f"{RUN_DIR}/rt.sock"
+        aside = f"{RUN_DIR}/rt.sock.f289-held"
+        create(v, "held")
+        t0 = time.monotonic()
+        while time.monotonic() - t0 < 120:
+            p = v.api.pod("held") or {}
+            ics = (p.get("status", {}).get("initContainerStatuses") or [{}])[0]
+            if ics.get("state", {}).get("running"):
+                break
+            time.sleep(0.5)
+        else:
+            raise SetupError(f"held pod's init container never ran: {why_not_running(v, 'held')}")
+        os.rename(sock, aside)
+        log(f"moved {sock} aside: the AppArmor probe cannot connect")
+        try:
+            hit = wait_warning(v, "held", HELD_RE, 90)
+            during = marker_pids("held") + [q for (c, q) in sampler.seen if c == "held"]
+        finally:
+            os.rename(aside, sock)
+        results["probe_held"] = (
+            hit is not None and not during,
+            [f"held: {hit[:300]}" if hit else "no Warning Event saying the support is not known yet"]
+            + ([f"a held container process existed while the probe failed: {during}"] if during
+               else ["no held container process while the probe failed"]))
+        pid, label = wait_running_label(v, "held", 180)
+        others = {k: lb for k, lb in sampler.seen.items() if lb != DEFAULT_LABEL}
+        results["probe_recovers"] = (
+            pid is not None and label == DEFAULT_LABEL and not others,
+            [f"held pod Running pid={pid} label={label!r}"] if pid else
+            ["held pod not Running+ready within 180 s"] + why_not_running(v, "held"))
+        if others:
+            results["probe_recovers"][1].append(f"ran with another label: {others}")
+    finally:
+        sampler.stop_ev.set()
+
+
+def main_skew_default(args):
+    os.makedirs(args.work, mode=0o700, exist_ok=True)
+    v = Venue(args)
+    results = {}
+    reg = None
+    try:
+        setup_apparmor()
+        setup_cgroup()
+        v.cni_conf = write_cni(v.work)
+        img = os.path.join(v.work, "image")
+        sh([sys.executable, "-I", OCI, "build", "--busybox", args.busybox, "--out", img])
+        reg = subprocess.Popen([sys.executable, "-I", OCI, "serve", "--dir", img, "--port",
+                                str(REG_PORT)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+        v.install("old")
+        err = v.start_server("old")
+        if err:
+            raise SetupError(err + "\n" + "\n".join(v.tail(v.server_log, 40)))
+        code, resp = v.api.req("POST", "/api/v1/namespaces/default/pods", PODS["plain"])
+        if code != 201:
+            raise SetupError(f"create pod plain on N -> {code}: {resp}")
+        pids = wait_pods_running(v, ["plain"])
+        if "__pending__" in pids:
+            raise SetupError(f"plain not Running on N: {json.dumps(pids['__pending__'])[:800]}")
+        log(f"N baseline: plain pid={pids['plain']} {attrs(pids['plain'])}")
+        run_skew_default(v, results)
+    except SetupError as e:
+        log(f"SETUP ERROR: {e}")
+        for c in SKEW_DEFAULT_CASES:
+            if c in results:
+                ok, reasons = results[c]
+                print(f"CASE {c} {'PASS' if ok else 'FAIL'}" + "".join(f"\n    {r}" for r in reasons))
+        for path in (v.server_log, v.rt_log):
+            if path:
+                print(f"---- {path} (tail) ----\n" + "\n".join(v.tail(path, 60)), flush=True)
+        print("F294_RESULT SETUP_ERROR", flush=True)
+        return 2
+    finally:
+        cleanup(v)
+        if reg:
+            reg.kill()
+    return report(args, v, SKEW_DEFAULT_CASES, results)
+
+
 def main_run(args):
     for b in (args.new, args.old, args.kubectl):
         if not os.access(b, os.X_OK):
             print(f"F294_RESULT SETUP_ERROR not executable: {b}")
             return 2
+    if args.mode == "skew-default":
+        return main_skew_default(args)
     cases = CASES + (("late_pod",) if args.late_pod_label else ()) + (
         ("plain_label",) if args.plain_label else ())
     want = [] if args.expect_fail == "report" else sorted(x for x in args.expect_fail.split(",") if x)
@@ -832,6 +1081,11 @@ def main_run(args):
         if reg:
             reg.kill()
 
+    return report(args, v, cases, results)
+
+
+def report(args, v, cases, results):
+    want = [] if args.expect_fail == "report" else sorted(x for x in args.expect_fail.split(",") if x)
     failed = [c for c in cases if c in results and not results[c][0]]
     ran = sum(1 for c in cases if c in results)
     summary = f"mode={args.mode} ran={ran}/{len(cases)} failed={','.join(failed) or '-'}"
@@ -862,7 +1116,7 @@ def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
-    r.add_argument("--mode", choices=("selfexe", "siblings"), required=True)
+    r.add_argument("--mode", choices=("selfexe", "siblings", "skew-default"), required=True)
     r.add_argument("--new", required=True, help="binary N+1 (writes the journal)")
     r.add_argument("--old", required=True, help="binary N (rolled back to)")
     r.add_argument("--work", required=True)

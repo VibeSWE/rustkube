@@ -164,12 +164,11 @@ pub fn admit(pod: &v1::Pod, host_enabled: bool) -> Result<(), (String, String)> 
 /// kuberuntime `getAppArmorProfile`; an error is a
 /// `CreateContainerConfigError`).
 ///
-/// `RuntimeDefault` is passed on as such; the built-in runtime has no default
-/// profile yet (F-289), so for it `RuntimeDefault` runs unconfined exactly like
-/// an unset profile (`rustkube_kubelet_rt::rt_apparmor_profile`), and the
-/// kubelet logs that once per pod on an `AppArmor` host
-/// ([`log_runtime_default_once`]). A host without `AppArmor` never gets here
-/// with `RuntimeDefault`: admission rejects the pod first, as upstream.
+/// `RuntimeDefault` and unset are passed on as such: the built-in runtime
+/// applies its default profile to both on an `AppArmor` host (F-289,
+/// `rustkube_kubelet_rt::rt_apparmor_profile`), as containerd does. A host
+/// without `AppArmor` never gets here with `RuntimeDefault`: admission
+/// rejects the pod first, as upstream.
 ///
 /// # Errors
 /// `missing localhost apparmor profile name` / `unknown apparmor profile type`.
@@ -214,9 +213,11 @@ pub fn label_profile(label: &str) -> &str {
 }
 
 /// F-303: whether a running container's reported confinement satisfies the
-/// profile its pod requests. Only `Localhost` is checked (the built-in
-/// runtime runs `RuntimeDefault` unconfined until F-289, and `Unconfined` /
-/// unset ask for nothing); [`AppArmorConfinement::NotReported`] is trusted.
+/// profile its pod requests. Only `Localhost` is checked (`Unconfined` asks
+/// for nothing; `RuntimeDefault` and unset get the runtime default profile at
+/// create since F-289, and a container started before that keeps running
+/// unconfined until it restarts, as across a containerd upgrade);
+/// [`AppArmorConfinement::NotReported`] is trusted.
 ///
 /// # Errors
 /// The mismatch, e.g. `runs as "unconfined", not localhost/deny-write`.
@@ -317,35 +318,6 @@ pub fn warn_not_enforced(pod: &str, container: &str, requested: &AppArmorProfile
         "warning: kubelet: pod {pod} container {container}: AppArmor {want} is not enforced \
          ({why}); stopping it for a confined replacement"
     );
-}
-
-/// Pods whose `RuntimeDefault` = unconfined line was logged (bounded).
-static LOGGED: std::sync::Mutex<std::collections::BTreeSet<String>> =
-    std::sync::Mutex::new(std::collections::BTreeSet::new());
-const LOGGED_MAX: usize = 4096;
-
-/// F-286 / F-289: on an `AppArmor` host, logs once per pod at INFO that a
-/// container's `RuntimeDefault` `AppArmor` profile is unconfined in the
-/// built-in runtime (the same as an unset profile, also unconfined).
-/// Returns `true` when it logged.
-pub fn log_runtime_default_once(pod_uid: &str, pod: &str, container: &str) -> bool {
-    use std::io::Write as _;
-    let mut seen = LOGGED
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    if seen.contains(pod_uid) {
-        return false;
-    }
-    if seen.len() >= LOGGED_MAX {
-        seen.clear();
-    }
-    seen.insert(pod_uid.to_owned());
-    drop(seen);
-    let _ignored = writeln!(
-        std::io::stderr().lock(),
-        "info: kubelet: pod {pod} container {container}: RuntimeDefault AppArmor = unconfined in the built-in runtime (no default profile yet, F-289)"
-    );
-    true
 }
 
 #[cfg(test)]
@@ -545,12 +517,5 @@ mod tests {
         ] {
             assert!(check_confinement(&p, &label("unconfined")).is_ok());
         }
-    }
-
-    #[test]
-    fn runtime_default_logged_once_per_pod() {
-        assert!(log_runtime_default_once("uid-f286-a", "ns/a", "c1"));
-        assert!(!log_runtime_default_once("uid-f286-a", "ns/a", "c2"));
-        assert!(log_runtime_default_once("uid-f286-b", "ns/b", "c1"));
     }
 }

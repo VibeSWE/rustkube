@@ -1293,10 +1293,6 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
         self.default.supports_apparmor_profile(profile)
     }
 
-    fn apparmor_runtime_default_is_unconfined(&self) -> bool {
-        self.default.apparmor_runtime_default_is_unconfined()
-    }
-
     /// F-303: the default backend applies `AppArmor` profiles.
     fn localhost_apparmor_support(
         &self,
