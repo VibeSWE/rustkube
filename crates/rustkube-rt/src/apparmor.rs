@@ -6,7 +6,7 @@
 //! ([`crate::api::ContainerSpec::apparmor_profile`], upstream's
 //! `localhost/<name>` / `type: Localhost`). F-289: its default profile
 //! [`DEFAULT_PROFILE`] (containerd's `cri-containerd.apparmor.d`, generated
-//! from containerd v1.7.23's template, [`generate`]) is carried the same way,
+//! from the containerd template the homelab's K3s ships, [`generate`]) is carried the same way,
 //! as that name: the kubelet sends it for `RuntimeDefault` and for an unset
 //! profile of a non-privileged container when [`host_supports`] holds
 //! (containerd's `generateApparmorSpecOpts`), and create loads it on first
@@ -112,6 +112,8 @@ pub fn clean_profile_name(label: &str) -> &str {
 /// The inputs of [`generate`] (containerd's template `data`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProfileData {
+    /// `abi/3.0` when `<apparmor.d>/abi/3.0` exists.
+    pub abi: Option<String>,
     /// Profile name.
     pub name: String,
     /// `#include <tunables/global>` when present, else `@{PROC}=/proc/`.
@@ -125,9 +127,14 @@ pub struct ProfileData {
 }
 
 /// containerd's `loadData` for `name` against the abstractions under
-/// `apparmor_d` and this process's own `AppArmor` label.
+/// `apparmor_d` (its `macroExists`), this process's own profile and
+/// `rootlesskit` on `PATH`.
 #[must_use]
 pub fn load_data(name: &str, apparmor_d: &Path) -> ProfileData {
+    let abi = apparmor_d
+        .join("abi/3.0")
+        .exists()
+        .then(|| "abi/3.0".to_owned());
     let imports = if apparmor_d.join("tunables/global").exists() {
         vec!["#include <tunables/global>".to_owned()]
     } else {
@@ -138,11 +145,8 @@ pub fn load_data(name: &str, apparmor_d: &Path) -> ProfileData {
     } else {
         Vec::new()
     };
-    // `attr/apparmor/current` first: on a stacked host `attr/current` is the
-    // major LSM's label (containerd reads `attr/current` only).
-    let label = std::fs::read_to_string("/proc/self/attr/apparmor/current")
-        .or_else(|_| std::fs::read_to_string("/proc/self/attr/current"))
-        .unwrap_or_default();
+    // containerd reads `attr/current` (unreadable: unconfined).
+    let label = std::fs::read_to_string("/proc/self/attr/current").unwrap_or_default();
     let rootlesskit = std::env::var_os("PATH").and_then(|p| {
         std::env::split_paths(&p)
             .map(|d| d.join("rootlesskit"))
@@ -150,6 +154,7 @@ pub fn load_data(name: &str, apparmor_d: &Path) -> ProfileData {
             .map(|f| f.display().to_string())
     });
     ProfileData {
+        abi,
         name: name.to_owned(),
         imports,
         inner_imports,
@@ -158,20 +163,27 @@ pub fn load_data(name: &str, apparmor_d: &Path) -> ProfileData {
     }
 }
 
-/// containerd v1.7.23 `contrib/apparmor/template.go` `defaultTemplate`
-/// (Apache-2.0; itself from moby's `profiles/apparmor`), rule for rule.
+/// containerd's `contrib/apparmor/template.go` `defaultTemplate` as shipped
+/// by the K3s the homelab runs (k3s v1.37.2+k3s1 → `k3s-io/containerd`
+/// v2.3.7-k3s1; Apache-2.0, itself from moby's `profiles/apparmor`),
+/// rendered byte for byte like its `text/template`. The F-289 proof renders
+/// that Go template on the same host and compares.
 #[must_use]
 pub fn generate(p: &ProfileData) -> String {
     use std::fmt::Write as _;
+    let name = &p.name;
     let mut o = String::with_capacity(2048);
+    o.push('\n');
+    if let Some(abi) = &p.abi {
+        write!(o, "abi <{abi}>,\n").ok();
+    }
     o.push('\n');
     for i in &p.imports {
         write!(o, "\n{i}\n").ok();
     }
-    let name = &p.name;
     write!(
         o,
-        "\nprofile {name} flags=(attach_disconnected,mediate_deleted) {{\n"
+        "\n\nprofile {name} flags=(attach_disconnected,mediate_deleted) {{\n"
     )
     .ok();
     for i in &p.inner_imports {
@@ -180,7 +192,7 @@ pub fn generate(p: &ProfileData) -> String {
     let daemon = &p.daemon_profile;
     write!(
         o,
-        "\n  network,\n  capability,\n  file,\n  umount,\n\
+        "\n\n  network,\n  capability,\n  file,\n  umount,\n\
          \x20 # Host (privileged) processes may send signals to container processes.\n\
          \x20 signal (receive) peer=unconfined,\n\
          \x20 # runc may send signals to container processes.\n\
@@ -197,7 +209,8 @@ pub fn generate(p: &ProfileData) -> String {
         write!(
             o,
             "\n  # https://github.com/containerd/nerdctl/issues/2730\n  signal (receive) peer={r},\n"
-        ).ok();
+        )
+        .ok();
     }
     write!(
         o,
@@ -209,14 +222,13 @@ pub fn generate(p: &ProfileData) -> String {
 
 /// The fixed rules of containerd's template after the signal rules.
 const DEFAULT_PROFILE_BODY: &str = "
+
   deny @{PROC}/* w,   # deny write for all files directly in /proc (not in a subdir)
   # deny write to files not in /proc/<number>/** or /proc/sys/**
-  deny @{PROC}/{[^1-9],[^1-9][^0-9],[^1-9s][^0-9y][^0-9s],[^1-9][^0-9][^0-9][^0-9]*}/** w,
+  deny @{PROC}/{[^1-9/],[^1-9/][^0-9/],[^1-9s/][^0-9y/][^0-9s/],[^1-9/][^0-9/][^0-9/][^0-9/]*}/** w,
   deny @{PROC}/sys/[^k]** w,  # deny /proc/sys except /proc/sys/k* (effectively /proc/sys/kernel)
   deny @{PROC}/sys/kernel/{?,??,[^s][^h][^m]**} w,  # deny everything except shm* in /proc/sys/kernel/
   deny @{PROC}/sysrq-trigger rwklx,
-  deny @{PROC}/mem rwklx,
-  deny @{PROC}/kmem rwklx,
   deny @{PROC}/kcore rwklx,
 
   deny mount,
@@ -508,6 +520,7 @@ mod tests {
 
     fn data(includes: bool) -> ProfileData {
         ProfileData {
+            abi: includes.then(|| "abi/3.0".to_owned()),
             name: DEFAULT_PROFILE.to_owned(),
             imports: vec![
                 if includes {
@@ -528,12 +541,20 @@ mod tests {
     }
 
     /// F-289: the generated default profile carries every rule of
-    /// containerd v1.7.23's template (failing before: no default profile).
+    /// containerd v2.3.7-k3s1's template (the homelab K3s's containerd;
+    /// failing before: no default profile).
     #[test]
     fn default_profile_is_containerds_template() {
+        // F-289 proof hook: the profile this host would load, for a byte
+        // comparison with containerd's own `text/template` rendering.
+        if let Some(out) = std::env::var_os("RK_DUMP_DEFAULT_PROFILE") {
+            let text = generate(&load_data(DEFAULT_PROFILE, Path::new(APPARMOR_D)));
+            std::fs::write(out, text).unwrap();
+        }
         let p = generate(&data(true));
         let lines: Vec<&str> = p.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
         let want = [
+            "abi <abi/3.0>,",
             "#include <tunables/global>",
             "profile rustkube-default flags=(attach_disconnected,mediate_deleted) {",
             "#include <abstractions/base>",
@@ -553,12 +574,10 @@ mod tests {
             "signal (send,receive) peer=rustkube-default,",
             "deny @{PROC}/* w,   # deny write for all files directly in /proc (not in a subdir)",
             "# deny write to files not in /proc/<number>/** or /proc/sys/**",
-            "deny @{PROC}/{[^1-9],[^1-9][^0-9],[^1-9s][^0-9y][^0-9s],[^1-9][^0-9][^0-9][^0-9]*}/** w,",
+            "deny @{PROC}/{[^1-9/],[^1-9/][^0-9/],[^1-9s/][^0-9y/][^0-9s/],[^1-9/][^0-9/][^0-9/][^0-9/]*}/** w,",
             "deny @{PROC}/sys/[^k]** w,  # deny /proc/sys except /proc/sys/k* (effectively /proc/sys/kernel)",
             "deny @{PROC}/sys/kernel/{?,??,[^s][^h][^m]**} w,  # deny everything except shm* in /proc/sys/kernel/",
             "deny @{PROC}/sysrq-trigger rwklx,",
-            "deny @{PROC}/mem rwklx,",
-            "deny @{PROC}/kmem rwklx,",
             "deny @{PROC}/kcore rwklx,",
             "deny mount,",
             "deny /sys/[^f]*/** wklx,",
@@ -580,7 +599,8 @@ mod tests {
             rootlesskit: Some("/usr/bin/rootlesskit".to_owned()),
             ..data(false)
         });
-        assert!(bare.trim_start().starts_with("@{PROC}=/proc/\n"), "{bare}");
+        assert!(bare.starts_with("\n\n\n@{PROC}=/proc/\n"), "{bare:?}");
+        assert!(!bare.contains("abi <"), "{bare}");
         assert!(!bare.contains("#include"), "{bare}");
         assert!(
             bare.contains("  signal (receive) peer=rk-daemon,\n"),
