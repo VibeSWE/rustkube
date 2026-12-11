@@ -842,8 +842,10 @@ async fn r6_job_bulk_orphan_cleanup_is_budgeted() {
             .is_some()
     );
     let c = start_counted(&server, "r6b").await;
-    eventually(&server, "r6b", "every orphan released", || {
-        all_pods(&server, "r6b", "gone").iter().all(|p| !tracked(p))
+    // The last pod write is visible before the worker publishes Done.
+    // Wait for both before inspecting the per-reconcile counts and stats.
+    eventually(&server, "r6b", "orphan cleanup finished", || {
+        c.job_stats().succeeded >= 1 && all_pods(&server, "r6b", "gone").iter().all(|p| !tracked(p))
     })
     .await;
     let buckets = c.buckets();

@@ -147,6 +147,44 @@ async fn pod_on_deleted_node_is_failed_and_deleted() {
     stop(h).await;
 }
 
+/// Force the LIST-to-WATCH gap used by the lagging node cache test below.
+#[tokio::test]
+async fn held_events_respect_watch_start_and_release() {
+    use rk_client_api::mock::MockWatchStream;
+    use rk_client_api::{
+        ClientWatchEvent, CollectionRef, ListOptions, ResourceObject, WatchOptions, WatchStream,
+    };
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+
+    let server = FakeServer::new();
+    let ctx = RequestContext::default();
+    let nodes = CollectionRef::cluster(Kube::<Node>::gvr());
+    let list = RkClient::list(&server, &ctx, &nodes, &ListOptions::default())
+        .await
+        .unwrap();
+    let mut opts = WatchOptions {
+        resource_version: list.metadata.resource_version,
+        ..WatchOptions::default()
+    };
+    server.hold_watch_events("", "nodes");
+    let late = server.create_now(node("late", true, false));
+    let mut behind = server.watch(&ctx, &nodes, &opts).await.unwrap();
+    opts.resource_version = late.metadata.resource_version;
+    let mut current = server.watch(&ctx, &nodes, &opts).await.unwrap();
+    let poll = |stream: &mut MockWatchStream| {
+        Pin::new(stream).poll_next_event(&mut Context::from_waker(Waker::noop()))
+    };
+    assert!(poll(&mut behind).is_pending());
+    server.release_watch_events("", "nodes");
+    assert!(
+        matches!(poll(&mut behind), Poll::Ready(Some(Ok(ClientWatchEvent::Added(obj))))
+        if obj.resource_version == opts.resource_version)
+    );
+    assert!(poll(&mut behind).is_pending());
+    assert!(poll(&mut current).is_pending());
+}
+
 /// `discoverDeletedNodes`: a node missing from the cache but still served
 /// by the API (the informer lags) is never treated as deleted.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
