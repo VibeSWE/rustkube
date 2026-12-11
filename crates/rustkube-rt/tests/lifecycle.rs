@@ -1436,6 +1436,79 @@ fn runtime_upgrade_accepts_legacy_allow_host_path_flag_as_noop() {
     println!("RK lifecycle runtime_upgrade_accepts_legacy_allow_host_path_flag_as_noop ok");
 }
 
+/// F-303: `Client::apparmor_localhost_support` against fake rts of each
+/// release (an answer of `None` drops the connection, as an rt that cannot
+/// decode the frame does) and against the real rt.
+fn apparmor_localhost_capability_probe() {
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let dir = common::private_tempdir("aa-cap");
+    let version = |generation: u32| Response::Version {
+        api: rustkube_rt::api::API_VERSION,
+        anchor_proto: 1,
+        generation,
+        pid: 4242,
+        exit_info: String::new(),
+        resource_update: true,
+    };
+    let refused = || Response::Error {
+        code: ErrorCode::InvalidArgument,
+        message: "id and pod_uid are required".to_owned(),
+    };
+
+    // rc11: knows neither `Capabilities` nor the AppArmor spec tag, and the
+    // same rt drops every resent probe: a definitive "predates".
+    let sock = dir.join("rc11.sock");
+    let seen = fake_rt(&sock, move |req| match req {
+        Request::Version => Some((version(1), Vec::new())),
+        _ => None,
+    });
+    let mut c = Client::connect(&sock).unwrap();
+    assert!(!c.apparmor_localhost_support().unwrap());
+    assert_eq!(count(&seen, "CreateContainer"), 2, "{:?}", seen.lock().unwrap());
+    drop(c);
+
+    // rc12: drops `Capabilities`, but decodes the tagged create and refuses
+    // it: applies `Localhost`.
+    let sock = dir.join("rc12.sock");
+    fake_rt(&sock, move |req| match req {
+        Request::Version => Some((version(1), Vec::new())),
+        Request::CreateContainer(spec) => {
+            assert_eq!(spec.id, None, "the probe must never name a container");
+            assert_eq!(spec.pod_uid, None, "the probe must never name a pod");
+            Some((refused(), Vec::new()))
+        }
+        _ => None,
+    });
+    let mut c = Client::connect(&sock).unwrap();
+    assert!(c.apparmor_localhost_support().unwrap());
+    drop(c);
+
+    // An rt that restarts (new generation) on every drop: undecided, an
+    // error, never "predates".
+    let sock = dir.join("restarting.sock");
+    let generation = std::sync::Arc::new(AtomicU32::new(1));
+    fake_rt(&sock, move |req| match req {
+        Request::Version => Some((
+            version(generation.fetch_add(1, Ordering::SeqCst)),
+            Vec::new(),
+        )),
+        _ => None,
+    });
+    let mut c = Client::connect(&sock).unwrap();
+    assert!(c.apparmor_localhost_support().is_err());
+    drop(c);
+
+    // This rt says so explicitly, and the probe never creates anything.
+    let mut s = stack("aa-cap", &[]);
+    let mut c = s.client();
+    assert!(c.apparmor_localhost_support().unwrap());
+    let e = c
+        .create_container(rustkube_rt::client::apparmor_probe_spec())
+        .unwrap_err();
+    assert_eq!(e.kind(), std::io::ErrorKind::InvalidInput, "{e}");
+    assert!(c.list_containers(None).unwrap().is_empty());
+}
+
 fn main() -> ExitCode {
     if let Some(code) = common::maybe_run_anchor() {
         return code;
@@ -1454,6 +1527,10 @@ fn main() -> ExitCode {
             exec_exit_code_forced_fallback,
         ),
         ("crash_recovery_and_replay", crash_recovery_and_replay),
+        (
+            "apparmor_localhost_capability_probe",
+            apparmor_localhost_capability_probe,
+        ),
         ("log_rotation", log_rotation),
         ("near_max_frame_create", near_max_frame_create),
         ("id_reuse_after_drain", id_reuse_after_drain),
