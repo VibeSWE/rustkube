@@ -46,6 +46,7 @@ finish() {
   mkdir -p "$KIT/logs"
   for M in rkA rkB rkC; do
     for f in rk-server rk-agent rk-rt; do
+      # shellcheck disable=SC2024 # sudo reads the root-owned file; the copy is ours on purpose
       sudo test -f "/var/lib/machines/$M/var/log/$f.log" && sudo cat "/var/lib/machines/$M/var/log/$f.log" > "$KIT/logs/$M-$f.log"
     done
   done
@@ -70,6 +71,7 @@ printf '%s\n' "$TOKEN" | sudo tee "$R/etc/rustkube/bootstrap-tokens" >/dev/null
 sudo chmod 0600 "$R/etc/rustkube/bootstrap-tokens"
 on rkA "sudo -n bash -c 'rm -rf /var/lib/rustkube; setsid -f /usr/local/bin/rustkube server --advertise-host $V --bootstrap-token-file /etc/rustkube/bootstrap-tokens --lb-mode l2 --lb-pool $NET.240-$NET.241 --lb-pool diff=$NET.250-$NET.252 --lb-failover-timeout ${TIMEOUT_S}s > /var/log/rk-server.log 2>&1 < /dev/null'"
 waitfor 120 sudo test -s "$R/var/lib/rustkube/admin.kubeconfig"
+# shellcheck disable=SC2024 # sudo reads the root-owned file; the copy is ours on purpose
 ( umask 077; sudo cat "$R/var/lib/rustkube/admin.kubeconfig" > "$KIT/admin.kubeconfig" )
 readyz_ok() { [ "$(k get --raw /readyz 2>/dev/null)" = ok ]; }
 waitfor 120 readyz_ok

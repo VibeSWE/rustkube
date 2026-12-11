@@ -58,6 +58,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rk_api_core::Node;
@@ -776,6 +777,56 @@ struct Reported {
     device_events: DeviceRefusalEvents,
     /// The pod MTU of the last conflist kept or written (D 5/7).
     conflist_mtu: Option<crate::default_cni::PodMtu>,
+    /// F-273: the masquerade ranges of the last pass, which
+    /// [`forward_recheck_loop`] keeps the FORWARD jump placed for.
+    forward_ranges: Arc<Mutex<Vec<Ipv4Cidr>>>,
+}
+
+impl Reported {
+    /// Records the ranges a pass over `peers` gave the FORWARD accepts.
+    fn note_pass(&self, cfg: &NodeNetworkConfig, peers: &[PeerNode]) {
+        let cluster = cfg.pod_network.map(|p| p.cluster);
+        *self
+            .forward_ranges
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner) =
+            masquerade_ranges(cfg.masquerade, cluster, peers);
+    }
+}
+
+/// F-273: re-checks the FORWARD jump's place every
+/// [`crate::forward_accept::RECHECK`] between full passes (one
+/// `iptables -S FORWARD`: no API read, no route pass), for the ranges of the
+/// last pass, so a filtering rule appended after the jump (an
+/// administrator's, `ufw reload` re-appending its chains) is honoured within
+/// seconds rather than at the next [`RESYNC`]. Nothing runs before the first
+/// pass (a gated voter touches nothing on the host).
+async fn forward_recheck_loop(ranges: Arc<Mutex<Vec<Ipv4Cidr>>>, mut shutdown: ShutdownSignal) {
+    let every = crate::forward_accept::RECHECK;
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            () = shutdown.cancelled() => break,
+            _ = tick.tick() => {}
+        }
+        let now = ranges
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if now.is_empty() {
+            continue;
+        }
+        let checked =
+            tokio::task::spawn_blocking(move || crate::forward_accept::recheck_logged(&now)).await;
+        if let Err(e) = checked {
+            log::warn(
+                "node-network",
+                "forward_recheck_failed",
+                format!("error={}", log::quote_value(&e.to_string())),
+            );
+        }
+    }
 }
 
 /// Runs the default pod network of `cfg.node_name` until `shutdown`
@@ -804,6 +855,10 @@ where
         ),
     );
     let mut reported = Reported::default();
+    let recheck = tokio::spawn(forward_recheck_loop(
+        Arc::clone(&reported.forward_ranges),
+        shutdown.clone(),
+    ));
     loop {
         if let Err(e) = Box::pin(watch_once(
             &client,
@@ -825,6 +880,7 @@ where
             () = tokio::time::sleep(RETRY) => {}
         }
     }
+    drop(recheck.await);
     log::info("node-network", "stopped", "");
 }
 
@@ -909,6 +965,7 @@ where
         let gated = waits_for_publisher(cfg);
         if !gated && (force || !unchanged) {
             last = Some((own_cidr.clone(), peers.clone(), api_servers.clone()));
+            reported.note_pass(cfg, &peers);
             let published = peers
                 .iter()
                 .find(|p| !cfg.node_name.is_empty() && p.name == cfg.node_name)
