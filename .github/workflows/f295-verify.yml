@@ -1,0 +1,71 @@
+# F-295 verify r2 (branch-only, never lands), toolchain 1.100.1. r2 = r1 fix + lifecycle fakes answer Version;
+# uctl + fixture x10 ran on r1 (run 48762713120, same client code).
+#   lint    fmt, xtask ci-fast, clippy -D warnings (rustkube-rt, all targets) at the fix
+#   test    nextest rustkube-rt + rustkube-kubelet-rt + rustkube-server-node-stream at the fix
+#   msrv    1.85.0 check at the fix
+name: F-295 verify
+
+on:
+  push:
+    branches: ["t3/f295-gha-verify*"]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  FIX: b7a86dcbe030f52c87b8054640e298c2cb346579
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [lint, test, msrv]
+    name: ${{ matrix.leg }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select the revision
+        run: |
+          git checkout -q "$FIX" && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.leg == 'msrv'
+        with:
+          toolchain: "1.85.0"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - run: rustup default 1.100.1; rustc --version
+      - name: rustfmt + xtask ci-fast + clippy
+        if: matrix.leg == 'lint'
+        run: |
+          cargo fmt --all -- --check
+          cargo --locked xtask ci-fast --ledger conformance/ledger.toml
+          cargo clippy --locked -p rustkube-rt -p rustkube-kubelet-rt -p rustkube-server-node-stream --no-deps --all-targets -- -D warnings
+      - name: tests
+        if: matrix.leg == 'test'
+        run: |
+          cargo nextest run --locked -p rustkube-rt -p rustkube-kubelet-rt -p rustkube-server-node-stream --no-fail-fast 2>&1 | tee gate.txt
+          rc="${PIPESTATUS[0]}"
+          grep -hE '^\s+FAIL \[' gate.txt | sort -u || true
+          grep -h Summary gate.txt
+          grep -E '^\s+(PASS|FAIL) .*client::tests' gate.txt || true
+          n=$(grep -cE '^\s+PASS .*client::tests::(rt_killed_under_the_first_v2_list_never_downgrades|rt_restarting_twice_leaves_v2_undecided|unsupported_v2_list_answer_downgrades|exec_owned_probe_downgrades_only_for_the_same_rt|mixed_version_client_falls_back_to_v1_list_sandboxes_and_snapshot)$' gate.txt || true)
+          echo "F-295 tests passed: $n"; test "$n" -eq 5
+          for t in attach_upgrade_compatibility_both_orders client_exec_and_attach_contracts rt_attach_falls_back_to_legacy_single_fd_runtime; do grep -qE "^\s+PASS .*$t\$" gate.txt || { echo "$t did not pass"; exit 1; }; done
+          test "$rc" -eq 0
+      - name: MSRV 1.85.0
+        if: matrix.leg == 'msrv'
+        run: cargo +1.85.0 check --locked -p rustkube-rt --all-targets
