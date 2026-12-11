@@ -1,0 +1,22 @@
+[
+  {
+    "id": "self-f286",
+    "new_sha": "a6bdefffadbc7ddfc9689d12da5d1bbc4943edf9",
+    "new_sha256": "44322ee606acc268d1ed7bca2c16f7994a41e0a4e279e63f8cc4bff374e07bee",
+    "new_from_run": "48742390680",
+    "old_sha": "a6bdefffadbc7ddfc9689d12da5d1bbc4943edf9",
+    "old_sha256": "44322ee606acc268d1ed7bca2c16f7994a41e0a4e279e63f8cc4bff374e07bee",
+    "old_from_run": "48742390680",
+    "expect_fail": ""
+  },
+  {
+    "id": "ctl-f286-over-rc11",
+    "new_sha": "a6bdefffadbc7ddfc9689d12da5d1bbc4943edf9",
+    "new_sha256": "44322ee606acc268d1ed7bca2c16f7994a41e0a4e279e63f8cc4bff374e07bee",
+    "new_from_run": "48742390680",
+    "old_sha": "df0d8190256496f118d1f74a16c243f8c81e7b68",
+    "old_sha256": "e92364c1691ce15cf3282a5b785cdea341e8672f18a1819abd427beb3115a55e",
+    "old_from_run": "48737971090",
+    "expect_fail": "report"
+  }
+]
