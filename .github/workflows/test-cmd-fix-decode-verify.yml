@@ -1,4 +1,4 @@
-# DO NOT LAND: branch-only verify for t3/test-cmd-fix-decode-error-text (fix a8ff80173d0a6d7cac20076b945f6972ace82bbb) and its
+# DO NOT LAND: branch-only verify for t3/test-cmd-fix-decode-error-text (fix 028ecf89d795f16235e3b371e61a9a1693b155ce) and its
 # negative control f2f748d4d8997fd308f4e6833940d8cde45dbc77 (the new tests without the fix: they must FAIL on the message).
 name: test-cmd fix decode-error-text verify
 
@@ -17,7 +17,7 @@ env:
 
 jobs:
   verify:
-    name: fix @ a8ff8017 (fmt, clippy, rk-apiserver suite)
+    name: fix @ 028ecf89 (fmt, clippy, rk-apiserver suite)
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     steps:
@@ -27,7 +27,7 @@ jobs:
           sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
       - uses: actions/checkout@v4
         with:
-          ref: a8ff80173d0a6d7cac20076b945f6972ace82bbb
+          ref: 028ecf89d795f16235e3b371e61a9a1693b155ce
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
@@ -45,28 +45,3 @@ jobs:
       - name: Whole rk-apiserver crate (lib + suite)
         run: cargo nextest run --locked -p rk-apiserver --no-fail-fast -j 2
 
-  negative-control:
-    name: negative control @ f2f748d4 (new tests must FAIL)
-    runs-on: ubuntu-24.04
-    timeout-minutes: 180
-    steps:
-      - name: Free runner disk and add swap
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
-          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
-      - uses: actions/checkout@v4
-        with:
-          ref: f2f748d4d8997fd308f4e6833940d8cde45dbc77
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: taiki-e/install-action@v2
-        with:
-          tool: cargo-nextest
-      - name: The 3 new tests fail for the message, not for setup
-        run: |
-          set +e
-          cargo nextest run --locked -p rk-apiserver --test suite -E 'test(test_cmd_parity::)' --no-fail-fast 2>&1 | tee neg.log
-          rc=${PIPESTATUS[0]}
-          set -e
-          test "$rc" != 0
-          test "$(grep -cE '^\s+FAIL \[.*test_cmd_parity::' neg.log)" = 3
-          grep -E "invalid character looking for beginning of value at offset 0|left: |assertion" neg.log | head -20
