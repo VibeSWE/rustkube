@@ -1415,3 +1415,89 @@ async fn a_foreign_overlay_device_posts_one_warning_event_and_a_repeat_bumps_it(
         "{patched}"
     );
 }
+
+/// Waits up to 5 s for `done`.
+async fn f276_wait(what: &str, done: impl Fn() -> bool) {
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !done() {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "F-276: {what} within 5 s"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+}
+
+/// F-276 (audit2 nit on F-273): the between-pass FORWARD recheck is wired.
+/// The task [`run`] spawns checks nothing before the first pass, then on
+/// every tick the ranges [`Reported::note_pass`] recorded (the shared list,
+/// not a copy), follows a later pass's ranges, and ends on shutdown.
+#[tokio::test]
+async fn f276_the_forward_recheck_follows_note_pass_and_stops_on_shutdown() {
+    let seen: Arc<Mutex<Vec<Vec<Ipv4Cidr>>>> = Arc::default();
+    let record = {
+        let seen = Arc::clone(&seen);
+        move |r: &[Ipv4Cidr]| {
+            seen.lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .push(r.to_vec());
+        }
+    };
+    let count = || seen.lock().unwrap_or_else(PoisonError::into_inner).len();
+    let last = || {
+        seen.lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .last()
+            .cloned()
+    };
+    let cidr = |s: &str| -> Ipv4Cidr { s.parse().unwrap_or_else(|e| panic!("{s}: {e}")) };
+    let cfg = |masquerade: Masquerade| NodeNetworkConfig {
+        node_name: "n1".to_owned(),
+        data_dir: PathBuf::from("/nonexistent"),
+        conflist: ConflistMode::Off,
+        routes: true,
+        masquerade,
+        pod_network: None,
+        component: "rustkube-agent",
+        backend: PodNetworkBackend::HostGw,
+        vxlan: VxlanSettings::default(),
+        underlay: None,
+        advert: None,
+        add_gate: None,
+    };
+
+    let reported = Reported::default();
+    let stop = rk_informer::ShutdownController::new();
+    let every = Duration::from_millis(20);
+    let task = spawn_recheck_every(&reported, stop.signal(), every, record);
+    tokio::time::sleep(every * 10).await;
+    assert_eq!(
+        count(),
+        0,
+        "F-276: nothing is checked before the first pass"
+    );
+
+    reported.note_pass(&cfg(Masquerade::Cluster(cidr("10.244.0.0/16"))), &[]);
+    f276_wait("three checks of the first pass's ranges", || count() >= 3).await;
+    assert_eq!(last(), Some(vec![cidr("10.244.0.0/16")]));
+
+    let peers = [
+        peer("a", "10.244.1.0/24", Some("192.0.2.11")),
+        peer("b", "10.244.2.0/24", Some("192.0.2.12")),
+    ];
+    reported.note_pass(&cfg(Masquerade::NodePodCidrs), &peers);
+    let want = vec![cidr("10.244.1.0/24"), cidr("10.244.2.0/24")];
+    f276_wait("a check of the later pass's ranges", || {
+        last().as_ref() == Some(&want)
+    })
+    .await;
+
+    stop.shutdown();
+    tokio::time::timeout(Duration::from_secs(5), task)
+        .await
+        .unwrap_or_else(|_| panic!("F-276: the recheck task must end on shutdown"))
+        .unwrap_or_else(|e| panic!("recheck task: {e}"));
+    let n = count();
+    tokio::time::sleep(every * 5).await;
+    assert_eq!(count(), n, "F-276: nothing is checked after shutdown");
+}
