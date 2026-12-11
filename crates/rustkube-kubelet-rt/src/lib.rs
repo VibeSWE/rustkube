@@ -1755,6 +1755,9 @@ pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
         privileged: s.privileged,
         unmasked_proc_mount: s.unmasked_proc_mount,
         apparmor_profile,
+        // F-300: device-plugin devices travel as passed fds; the adapter
+        // fills these only once rt reports device-mapping support.
+        devices: Vec::new(),
     })
 }
 
