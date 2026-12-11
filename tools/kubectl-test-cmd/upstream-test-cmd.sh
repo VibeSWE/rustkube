@@ -37,8 +37,16 @@ rc=0
 (
   cd "$W/k8s"
   export PATH="$OUT/stub:$W/etcd:$PATH"
-  # hack/lib/test.sh runs `tput` when sourced and fails without a terminal type (CI has none).
-  export TERM="${TERM:-xterm}"
+  # hack/lib/test.sh runs `tput setaf` when sourced (under errexit): it fails without a terminal
+  # type that has colours (CI has none, or "dumb").
+  tput setaf 0 >/dev/null 2>&1 || export TERM=xterm
+  echo "TERM=${TERM}"
+  # Fail early and readably if the upstream libraries cannot even be sourced here.
+  if ! bash -c 'set -eu -o pipefail; KUBE_ROOT=.; source hack/lib/init.sh; source hack/lib/test.sh' >/dev/null 2>&1; then
+    echo "sourcing hack/lib/{init,test}.sh fails:"
+    bash -x -c 'set -eu -o pipefail; KUBE_ROOT=.; source hack/lib/init.sh; source hack/lib/test.sh' 2>&1 | tail -25
+    exit 4
+  fi
   export WHAT KUBE_JUNIT_REPORT_DIR="$OUT/junit" ARTIFACTS="$OUT/artifacts"
   # shellcheck disable=SC2016 # expanded by the inner bash
   exec bash -c 'source "$1"; source hack/make-rules/test-cmd.sh' upstream-test-cmd "$HERE/shims.sh"
