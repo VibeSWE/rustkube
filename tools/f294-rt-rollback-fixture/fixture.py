@@ -42,9 +42,24 @@ Cases (7):
                   in force (checked again) and is reported Running, or it is down, NOT reported
                   Running, and the rt log names its container id as unreadable / quarantined / refused.
 
+Optional case (F-289, --late-pod-label <label>):
+  late_pod        right after the adoption (selfexe: in the skew leg, so kubelet N drives the adopted
+                  rt N+1; siblings: before the rt kill), a NEW pod without any securityContext is
+                  created: it must be Running+ready within 120 s with its container's AppArmor label
+                  equal to <label> (e.g. `rustkube-default (enforce)` when N carries the runtime
+                  default profile and N+1 is older, an upgrade; `unconfined` for no default).
+
+Optional case (F-289, --plain-label <label>):
+  plain_label     the plain pod's container (no securityContext) runs with AppArmor label <label> on
+                  N+1 (else SETUP_ERROR), and that ORIGINAL process is still alive with the same label
+                  under server N (e.g. a rollback of a pod that N+1 confined with its runtime default):
+                  siblings at the end; selfexe at the end of the skew leg (its cold leg kills every
+                  container by design).
+
 Usage (root): fixture.py run --mode selfexe|siblings --new <rustkube N+1> --old <rustkube N>
                              --work <fresh root-owned dir> --cni-bin-dir <dir> --kubectl <kubectl>
                              [--busybox <static busybox>] [--expect-fail a,b|report]
+                             [--late-pod-label <label>] [--plain-label <label>]
 Exit: 0 verdict matches the expectation, 1 mismatch, 2 setup error (no verdict).
 """
 
@@ -648,9 +663,42 @@ def detach_and_adopt(v, results):
     return rp, server_err
 
 
+LATE = pod("late", "294009")
+
+
+def late_pod_check(v, label):
+    """F-289: a NEW unset pod created under server N over the adopted runtime."""
+    code, resp = v.api.req("POST", "/api/v1/namespaces/default/pods", LATE)
+    if code != 201:
+        return False, [f"create pod late -> {code}: {str(resp)[:300]}"]
+    want = b"/bin/busybox\x00sleep\x00294009\x00"
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 120:
+        running, cs = container_status(v.api.pod("late"))
+        pids = [int(d) for d in os.listdir("/proc")
+                if d.isdigit() and read(f"/proc/{d}/cmdline", "rb") == want]
+        if running and len(pids) == 1:
+            a = attrs(pids[0])
+            got = a["label"] if a else None
+            ok = got == label
+            return ok, [f"late pod Running pid={pids[0]} label={got!r} (want {label!r})"]
+        time.sleep(1)
+    running, cs = container_status(v.api.pod("late"))
+    return False, [f"late pod not Running+ready within 120 s: {json.dumps(cs)[:400]}"]
+
+
+def plain_label_check(pid, want, when):
+    a = attrs(pid)
+    got = a["label"] if a else None
+    return got == want, [f"[{when}] original plain pid {pid}: label={got!r} "
+                         f"(want {want!r}; None = the process is gone)"]
+
+
 def run_siblings(v, pids, sampler, results):
     plain_cid = v.cids["plain"][0]
     rp, server_err = detach_and_adopt(v, results)
+    if v.a.late_pod_label:
+        results["late_pod"] = late_pod_check(v, v.a.late_pod_label)
     off = v.log_size()
     for p in rp["rt"]:
         os.kill(p, signal.SIGKILL)
@@ -670,8 +718,12 @@ def run_selfexe(v, pids, sampler, results):
     rp, server_err = detach_and_adopt(v, results)
     sides = [v.side(p) for p in runtime_procs()["rt"]]
     log(f"skew leg: kubelet N drives rt sides {sides}")
+    if v.a.late_pod_label:
+        results["late_pod"] = late_pod_check(v, v.a.late_pod_label)
     skew = feature_leg(v, sampler, "skew", v.log_size())
     plain_skew = plain_check(v, sampler, pids, plain_cid, not server_err, "skew")
+    if v.a.plain_label:
+        results["plain_label"] = plain_label_check(pids["plain"], v.a.plain_label, "skew")
     # Cold leg: the anchor dies under server N; a restarted server N spawns a fresh anchor + rt N
     # from its own inode, which opens the journal N+1 wrote.
     off = v.log_size()
@@ -721,9 +773,11 @@ def main_run(args):
         if not os.access(b, os.X_OK):
             print(f"F294_RESULT SETUP_ERROR not executable: {b}")
             return 2
+    cases = CASES + (("late_pod",) if args.late_pod_label else ()) + (
+        ("plain_label",) if args.plain_label else ())
     want = [] if args.expect_fail == "report" else sorted(x for x in args.expect_fail.split(",") if x)
-    if any(w not in CASES for w in want):
-        print(f"F294_RESULT SETUP_ERROR unknown expect_fail ids {want} (cases: {','.join(CASES)})")
+    if any(w not in cases for w in want):
+        print(f"F294_RESULT SETUP_ERROR unknown expect_fail ids {want} (cases: {','.join(cases)})")
         return 2
     # The kubelet refuses pod dirs below a directory another user can write to (a runner's home):
     # the work dir must be a fresh root-owned path such as /var/lib/rk-f294.
@@ -753,10 +807,17 @@ def main_run(args):
             raise SetupError(f"pods not Running on N+1: {json.dumps(pids['__pending__'])[:1500]}")
         v.note_cids()
         baseline(v, pids)
+        if args.plain_label:
+            a = attrs(pids["plain"])
+            got = a["label"] if a else None
+            if got != args.plain_label:
+                raise SetupError(f"plain pod label on N+1 is {got!r}, want {args.plain_label!r}")
         log(f"N+1 baseline OK: {pids} cids={v.cids}")
         sampler = Sampler(pids["plain"])
         sampler.start()
         (run_selfexe if args.mode == "selfexe" else run_siblings)(v, pids, sampler, results)
+        if args.plain_label and args.mode == "siblings":
+            results["plain_label"] = plain_label_check(pids["plain"], args.plain_label, "end")
     except SetupError as e:
         log(f"SETUP ERROR: {e}")
         for path in (v.server_log, v.rt_log):
@@ -771,11 +832,11 @@ def main_run(args):
         if reg:
             reg.kill()
 
-    failed = [c for c in CASES if c in results and not results[c][0]]
-    ran = sum(1 for c in CASES if c in results)
-    summary = f"mode={args.mode} ran={ran}/{len(CASES)} failed={','.join(failed) or '-'}"
+    failed = [c for c in cases if c in results and not results[c][0]]
+    ran = sum(1 for c in cases if c in results)
+    summary = f"mode={args.mode} ran={ran}/{len(cases)} failed={','.join(failed) or '-'}"
     print("\n==== F-294 report ====", flush=True)
-    for c in CASES:
+    for c in cases:
         if c in results:
             ok, reasons = results[c]
             print(f"CASE {c} {'PASS' if ok else 'FAIL'}" + "".join(f"\n    {r}" for r in reasons))
@@ -783,7 +844,7 @@ def main_run(args):
             print(f"CASE {c} NOT RUN")
     for path in (v.server_log, v.rt_log):
         print(f"---- {path} (tail) ----\n" + "\n".join(v.tail(path, 40)), flush=True)
-    if ran != len(CASES):
+    if ran != len(cases):
         print(f"F294_RESULT INCOMPLETE {summary}")
         return 2
     if args.expect_fail == "report":
@@ -809,6 +870,10 @@ def main():
     r.add_argument("--kubectl", required=True)
     r.add_argument("--busybox", default="/bin/busybox")
     r.add_argument("--expect-fail", default="")
+    r.add_argument("--plain-label", default="",
+                   help="F-289: the plain pod's AppArmor label on N+1, kept by its original process")
+    r.add_argument("--late-pod-label", default="",
+                   help="F-289: also create an unset pod after the adoption; its AppArmor label")
     return main_run(ap.parse_args())
 
 
