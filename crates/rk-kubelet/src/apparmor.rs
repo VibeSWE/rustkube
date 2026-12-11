@@ -18,7 +18,10 @@
 
 use rk_api_core::core_v1 as v1;
 
-use crate::runtime::AppArmorProfile;
+use crate::runtime::{
+    APPARMOR_RESTART_HINT, AppArmorConfinement, AppArmorProfile, LocalhostAppArmorSupport,
+    PodRuntime,
+};
 
 /// Upstream `DeprecatedAppArmorBetaContainerAnnotationKeyPrefix`.
 pub const ANNOTATION_PREFIX: &str = "container.apparmor.security.beta.kubernetes.io/";
@@ -187,6 +190,123 @@ pub fn resolve(
             .ok_or_else(|| "missing localhost apparmor profile name".to_owned()),
         other => Err(format!("unknown apparmor profile type: {other:?}")),
     }
+}
+
+/// The profile name of an `AppArmor` label (`/proc/<pid>/attr/current`):
+/// `<profile> (<mode>)` gives `<profile>`, `unconfined` stays `unconfined`;
+/// trailing newline / NUL bytes are ignored.
+#[must_use]
+pub fn label_profile(label: &str) -> &str {
+    let l = label.trim_end_matches(['\n', '\0']);
+    match l.strip_suffix(')').and_then(|r| r.rsplit_once(" (")) {
+        Some((profile, _mode)) => profile,
+        None => l,
+    }
+}
+
+/// F-303: whether a running container's reported confinement satisfies the
+/// profile its pod requests. Only `Localhost` is checked (the built-in
+/// runtime runs `RuntimeDefault` unconfined until F-289, and `Unconfined` /
+/// unset ask for nothing); [`AppArmorConfinement::NotReported`] is trusted.
+///
+/// # Errors
+/// The mismatch, e.g. `runs as "unconfined", not localhost/deny-write`.
+pub fn check_confinement(
+    requested: &AppArmorProfile,
+    reported: &AppArmorConfinement,
+) -> Result<(), String> {
+    let AppArmorProfile::Localhost(want) = requested else {
+        return Ok(());
+    };
+    match reported {
+        AppArmorConfinement::NotReported => Ok(()),
+        AppArmorConfinement::Label(l) if label_profile(l) == want => Ok(()),
+        AppArmorConfinement::Label(l) => Err(format!(
+            "runs as {:?}, not localhost/{want}",
+            l.trim_end_matches(['\n', '\0'])
+        )),
+    }
+}
+
+/// F-303: what adoption does with a running container.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum AdoptVerdict {
+    /// Confined as requested (or nothing to check): it keeps running.
+    Keep,
+    /// Not (provably) confined as requested: stop it and replace it.
+    Stop(String),
+    /// Its confinement could not be read this time: try again.
+    Retry(String),
+}
+
+/// F-303: the adoption verdict for running container `id` that requests
+/// `requested`. Only `Localhost` is checked. A runtime that definitively
+/// cannot apply it stops the container; otherwise (also while support is
+/// still unknown) the init process's label decides.
+pub async fn adopt_verdict<R: PodRuntime>(
+    rt: &R,
+    id: &str,
+    requested: &AppArmorProfile,
+) -> AdoptVerdict {
+    if !matches!(requested, AppArmorProfile::Localhost(_)) {
+        return AdoptVerdict::Keep;
+    }
+    if rt.localhost_apparmor_support().await == LocalhostAppArmorSupport::Missing {
+        return AdoptVerdict::Stop(APPARMOR_RESTART_HINT.to_owned());
+    }
+    match rt.apparmor_confinement(id).await {
+        Ok(c) => check_confinement(requested, &c).map_or_else(AdoptVerdict::Stop, |()| AdoptVerdict::Keep),
+        Err(e) => AdoptVerdict::Retry(format!("its confinement could not be verified: {e}")),
+    }
+}
+
+/// F-303: whether an exec into running container `id` that requests
+/// `requested` may run. Only `Localhost` is gated: the runtime must
+/// provably apply it to execs AND the container's init must run it now;
+/// anything undecided refuses (fail closed).
+///
+/// # Errors
+/// Why the exec is refused (the message names `AppArmor`).
+pub async fn exec_check<R: PodRuntime>(
+    rt: &R,
+    id: &str,
+    requested: &AppArmorProfile,
+) -> Result<(), String> {
+    if !matches!(requested, AppArmorProfile::Localhost(_)) {
+        return Ok(());
+    }
+    match rt.localhost_apparmor_support().await {
+        LocalhostAppArmorSupport::Applies => {}
+        LocalhostAppArmorSupport::Missing => {
+            return Err(format!("exec refused: {APPARMOR_RESTART_HINT}"));
+        }
+        LocalhostAppArmorSupport::Unknown(why) => {
+            return Err(format!(
+                "exec refused: whether the runtime applies Localhost AppArmor is not known yet ({why})"
+            ));
+        }
+    }
+    let reported = rt
+        .apparmor_confinement(id)
+        .await
+        .map_err(|e| format!("exec refused: AppArmor confinement could not be verified: {e}"))?;
+    check_confinement(requested, &reported)
+        .map_err(|why| format!("exec refused: the container's AppArmor confinement {why}"))
+}
+
+/// F-303: logs at WARN that an adopted container is stopped because it is
+/// not (provably) confined by its requested `Localhost` profile.
+pub fn warn_not_enforced(pod: &str, container: &str, requested: &AppArmorProfile, why: &str) {
+    use std::io::Write as _;
+    let want = match requested {
+        AppArmorProfile::Localhost(n) => format!("localhost/{n}"),
+        other => format!("{other:?}"),
+    };
+    let _ignored = writeln!(
+        std::io::stderr().lock(),
+        "warning: kubelet: pod {pod} container {container}: AppArmor {want} is not enforced \
+         ({why}); stopping it for a confined replacement"
+    );
 }
 
 /// Pods whose `RuntimeDefault` = unconfined line was logged (bounded).
@@ -389,6 +509,32 @@ mod tests {
         }];
         assert!(is_required(&p));
         assert!(admit(&p, false).is_err());
+    }
+
+    #[test]
+    fn confinement_check_only_constrains_localhost() {
+        let label = |l: &str| AppArmorConfinement::Label(l.to_owned());
+        let lh = AppArmorProfile::Localhost("deny-write".to_owned());
+        assert_eq!(label_profile("deny-write (enforce)\n"), "deny-write");
+        assert_eq!(label_profile("a (b) (complain)"), "a (b)");
+        assert_eq!(label_profile("unconfined\0"), "unconfined");
+        assert!(check_confinement(&lh, &label("deny-write (enforce)\n")).is_ok());
+        assert!(check_confinement(&lh, &label("deny-write (complain)")).is_ok());
+        assert_eq!(
+            check_confinement(&lh, &label("unconfined\n")),
+            Err("runs as \"unconfined\", not localhost/deny-write".to_owned())
+        );
+        assert!(check_confinement(&lh, &label("other (enforce)")).is_err());
+        assert!(check_confinement(&lh, &label("deny-write-x (enforce)")).is_err());
+        assert!(check_confinement(&lh, &label("")).is_err());
+        assert!(check_confinement(&lh, &AppArmorConfinement::NotReported).is_ok());
+        for p in [
+            AppArmorProfile::Unset,
+            AppArmorProfile::Unconfined,
+            AppArmorProfile::RuntimeDefault,
+        ] {
+            assert!(check_confinement(&p, &label("unconfined")).is_ok());
+        }
     }
 
     #[test]

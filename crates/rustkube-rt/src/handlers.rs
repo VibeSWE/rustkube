@@ -587,6 +587,12 @@ impl Rt {
                 };
                 self.reply(i, req_id, resp, Vec::new());
             }
+            Request::Capabilities => {
+                let resp = Response::Capabilities {
+                    bits: api::CAP_APPARMOR_LOCALHOST,
+                };
+                self.reply(i, req_id, resp, Vec::new());
+            }
             Request::CreateSandbox(spec) => {
                 let r = self.create_sandbox(&spec).map(|()| Response::Ok);
                 self.reply_result(i, req_id, r);
