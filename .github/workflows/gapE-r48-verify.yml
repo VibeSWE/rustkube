@@ -1,18 +1,18 @@
-# Branch-only (never lands) verify for the gap-worker-E F-280 (rk-cni CNI 0.1.0-0.4.0 configs) head 114f0a5e (r47 head d352e41b + clippy fix) on tip 561db305: scripts/verify-crate.sh
+# Branch-only (never lands): the nextest-only F-280 DO-NOT-LAND control 2 0f3d7135 (114f0a5e with only the DEL prevResult filter and the VERSION 0.1.0 fallback reverted; expected red in exactly the two F-280 e2e tests):
 # (fmt --check, xtask ci-fast, clippy --all-targets -D warnings, nextest + doctests) at each
 # SHA on the MQ toolchain 1.100.1. Runs on pushes to exactly this branch.
-name: gapE r47 verify
+name: gapE r48 verify
 
 on:
   push:
     branches:
-      - t3/gapE-gha-verify-r47
+      - t3/gapE-gha-verify-r48
 
 permissions:
   contents: read
 
 concurrency:
-  group: gapE-r47-verify-${{ github.ref }}
+  group: gapE-r48-verify-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -29,7 +29,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f280-head", sha: 114f0a5e38b92aab38c5e7596ea1d695c11db3c5, crates: "rk-cni rustkube-server-single" }
+          - { id: "ctl2", sha: 0f3d7135e6823ffc608066610d123ec44af44c88, crates: "rk-cni", tests_only: true }
     steps:
       - name: Free runner disk
         run: |
