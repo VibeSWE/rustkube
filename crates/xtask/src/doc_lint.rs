@@ -1,7 +1,8 @@
 //! Strict no-markdown guardrail (`cargo xtask doc-lint`).
 //!
 //! Enforces RustKube's root-only Markdown policy:
-//! * **ONLY** exact root `AGENTS.md` and exact root `README.md` may ever be
+//! * **ONLY** exact root `AGENTS.md`, exact root `README.md`, and Markdown under
+//!   the GitHub Pages content root [`GITHUB_PAGES_MARKDOWN_ROOT`] may ever be
 //!   created, modified, or renamed.
 //! * All existing historical `docs/**/*.md` files are frozen in place (error if
 //!   modified, renamed, or deleted).
@@ -20,6 +21,13 @@ use std::process::Command;
 
 /// Exact root-relative Markdown paths allowed to be created or modified.
 pub const ALLOWED_MARKDOWN_PATHS: &[&str] = &["AGENTS.md", "README.md"];
+
+/// Repository directory published to GitHub Pages by
+/// `.github/workflows/dashboard.yml`.
+///
+/// Markdown under this prefix is site content, not a standalone repository
+/// document, so it may be created or edited freely.
+pub const GITHUB_PAGES_MARKDOWN_ROOT: &str = "dashboard/";
 
 /// Options controlling a `cargo xtask doc-lint` run.
 #[derive(Clone, Debug)]
@@ -146,7 +154,7 @@ impl DocLintReport {
         if self.violations.is_empty() {
             let _ = writeln!(
                 out,
-                "doc-lint OK ({scope}): {} change(s) checked, 0 markdown policy violation(s) (allowed: AGENTS.md, README.md)",
+                "doc-lint OK ({scope}): {} change(s) checked, 0 markdown policy violation(s) (allowed: AGENTS.md, README.md, dashboard/**/*.md)",
                 self.checked_changes
             );
         } else {
@@ -160,7 +168,7 @@ impl DocLintReport {
             }
             let _ = writeln!(
                 out,
-                "policy: ONLY root `AGENTS.md` and root `README.md` may be created or modified; historical `docs/**/*.md` files are frozen in place"
+                "policy: ONLY root `AGENTS.md`, root `README.md`, and GitHub Pages content under `dashboard/` may be created or modified; historical `docs/**/*.md` files are frozen in place"
             );
         }
         out
@@ -186,11 +194,28 @@ pub fn is_markdown_path(path: &str) -> bool {
     lower.ends_with(".md") || lower.ends_with(".markdown")
 }
 
-/// Returns `true` only for exact root `AGENTS.md` or exact root `README.md`.
+/// Returns `true` for exact root `AGENTS.md`, exact root `README.md`, or
+/// Markdown published as GitHub Pages content under
+/// [`GITHUB_PAGES_MARKDOWN_ROOT`].
 #[must_use]
 pub fn is_allowed_markdown_path(path: &str) -> bool {
     let norm = normalize_repo_path(path);
-    ALLOWED_MARKDOWN_PATHS.contains(&norm.as_str())
+    if !is_markdown_path(&norm) {
+        return false;
+    }
+    ALLOWED_MARKDOWN_PATHS.contains(&norm.as_str()) || is_under_pages_root(&norm)
+}
+
+/// Returns `true` when `norm` is a non-empty path below
+/// [`GITHUB_PAGES_MARKDOWN_ROOT`] with no `.` or `..` component.
+fn is_under_pages_root(norm: &str) -> bool {
+    let Some(rest) = norm.strip_prefix(GITHUB_PAGES_MARKDOWN_ROOT) else {
+        return false;
+    };
+    !rest.is_empty()
+        && !rest
+            .split('/')
+            .any(|component| matches!(component, "." | ".."))
 }
 
 /// Checks a single [`ChangedFile`] against the strict no-markdown policy.
@@ -211,25 +236,25 @@ pub fn check_changed_file(change: &ChangedFile) -> Option<DocViolation> {
     let status_code = change.status.chars().next().unwrap_or('?');
     let message = match (status_code, old_disallowed, new_disallowed) {
         ('R', true, true) => {
-            "frozen markdown file cannot be renamed and target markdown path is forbidden (only root `AGENTS.md` and `README.md` are allowed)".to_owned()
+            "frozen markdown file cannot be renamed and target markdown path is forbidden (only root `AGENTS.md`, `README.md`, and `dashboard/` Pages content are allowed)".to_owned()
         }
         ('R', true, false) => {
             "frozen markdown file cannot be renamed or moved (historical `docs/**/*.md` files must remain in place)".to_owned()
         }
         ('R' | 'C', false, true) => {
-            "creating or renaming into a markdown file outside root `AGENTS.md` / `README.md` is forbidden".to_owned()
+            "creating or renaming into a markdown file outside root `AGENTS.md` / `README.md` / `dashboard/` is forbidden".to_owned()
         }
         ('D', _, true) => {
             "deleting a frozen markdown file is forbidden (historical `docs/**/*.md` files must remain in place)".to_owned()
         }
         ('M' | 'T', _, true) => {
-            "modifying a frozen markdown file is forbidden (only root `AGENTS.md` and `README.md` may be edited)".to_owned()
+            "modifying a frozen markdown file is forbidden (only root `AGENTS.md`, `README.md`, and `dashboard/` Pages content may be edited)".to_owned()
         }
         ('A' | '?', _, true) => {
-            "creating new markdown files is forbidden (only root `AGENTS.md` and `README.md` are allowed; express contracts in Rust types, const asserts, tests, and doc-comments)".to_owned()
+            "creating new markdown files is forbidden (only root `AGENTS.md`, `README.md`, and `dashboard/` Pages content are allowed; express contracts in Rust types, const asserts, tests, and doc-comments)".to_owned()
         }
         _ => {
-            "markdown path violates root-only policy (only root `AGENTS.md` and `README.md` may be created or modified)".to_owned()
+            "markdown path violates root-only policy (only root `AGENTS.md`, `README.md`, and `dashboard/` Pages content may be created or modified)".to_owned()
         }
     };
 
@@ -462,6 +487,14 @@ mod tests {
         assert!(is_allowed_markdown_path("README.md"));
         assert!(is_allowed_markdown_path("./README.md"));
 
+        assert!(is_allowed_markdown_path("dashboard/docs/quickstart.md"));
+        assert!(is_allowed_markdown_path("./dashboard/README.MD"));
+        assert!(!is_allowed_markdown_path("dashboard"));
+        assert!(!is_allowed_markdown_path("dashboard/app.js"));
+        assert!(!is_allowed_markdown_path("dashboard/../notes.md"));
+        assert!(!is_allowed_markdown_path("dashboardx/notes.md"));
+        assert!(!is_allowed_markdown_path("site/dashboard/notes.md"));
+
         assert!(!is_allowed_markdown_path("agents.md"));
         assert!(!is_allowed_markdown_path("readme.md"));
         assert!(!is_allowed_markdown_path("AGENTS.MD"));
@@ -491,6 +524,54 @@ mod tests {
             violations
                 .iter()
                 .any(|v| v.old_path.as_deref() == Some("docs/old.md"))
+        );
+    }
+
+    #[test]
+    fn github_pages_markdown_is_allowed_but_frozen_docs_stay_frozen() {
+        let allowed = [
+            ChangedFile {
+                source: ChangeSource::Untracked,
+                status: "??".to_owned(),
+                path: "dashboard/docs/index.md".to_owned(),
+                old_path: None,
+            },
+            ChangedFile {
+                source: ChangeSource::Staged,
+                status: "M".to_owned(),
+                path: "dashboard/README.md".to_owned(),
+                old_path: None,
+            },
+            ChangedFile {
+                source: ChangeSource::Committed,
+                status: "R100".to_owned(),
+                path: "dashboard/docs/renamed.md".to_owned(),
+                old_path: Some("dashboard/docs/original.md".to_owned()),
+            },
+        ];
+        assert!(evaluate_changes(&allowed).is_empty());
+
+        let blocked = [
+            ChangedFile {
+                source: ChangeSource::Committed,
+                status: "A".to_owned(),
+                path: "notes/guide.md".to_owned(),
+                old_path: None,
+            },
+            ChangedFile {
+                source: ChangeSource::Committed,
+                status: "R100".to_owned(),
+                path: "dashboard/old.md".to_owned(),
+                old_path: Some("docs/architecture/overview.md".to_owned()),
+            },
+        ];
+        let violations = evaluate_changes(&blocked);
+        assert_eq!(violations.len(), 2);
+        assert!(violations.iter().any(|v| v.path == "notes/guide.md"));
+        assert!(
+            violations
+                .iter()
+                .any(|v| v.old_path.as_deref() == Some("docs/architecture/overview.md"))
         );
     }
 }

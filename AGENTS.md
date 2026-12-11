@@ -1,7 +1,7 @@
 # RustKube Agent Rules (`cargo xtask` enforced)
 
 ## 1. Strict No-Markdown Rule (`cargo xtask doc-lint`)
-- **Only** root `AGENTS.md` (`<= 80` lines) and root `README.md` may ever be created or edited.
+- **Only** root `AGENTS.md` (`<= 80` lines), root `README.md`, and Markdown published as GitHub Pages content under `dashboard/` may ever be created or edited.
 - Historical `docs/**/*.md` files are frozen in place (never edit, rename, or delete).
 - Express contracts in Rust types, `const` asserts, tests, and `///` doc-comments — never standalone `.md` reports or memos.
 

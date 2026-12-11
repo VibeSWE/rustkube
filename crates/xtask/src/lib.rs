@@ -3,8 +3,8 @@
 //! Tier 3 workspace tooling enforcing architectural invariants from Track 10 and
 //! ADRs 012, 020, and 024:
 //! * [`doc_lint`]: enforces the strict no-markdown guardrail (only root
-//!   `AGENTS.md` and root `README.md` may be created or modified; historical
-//!   `docs/**/*.md` files are frozen in place).
+//!   `AGENTS.md`, root `README.md`, and `dashboard/` Pages content may be
+//!   created or modified; historical `docs/**/*.md` files are frozen in place).
 //! * [`dep_lint`]: enforces the strict 4-tier Cargo workspace DAG (zero `common`
 //!   god-crate, Tier-2 storage isolation, Tier-0 zero-async-runtime purity,
 //!   hot-vs-cold crate boundaries, and ADR-020 dependency hygiene).
