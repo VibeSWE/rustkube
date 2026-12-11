@@ -2131,6 +2131,7 @@ dependencies = [
  "bytes",
  "h2",
  "http",
+ "proptest",
  "rk-api-authentication",
  "rk-api-certificates",
  "rk-api-coordination",

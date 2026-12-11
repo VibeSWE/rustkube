@@ -323,7 +323,7 @@ struct World {
 }
 
 fn world_strategy(with_pdbs: bool) -> impl Strategy<Value = World> {
-    let pods = prop::collection::vec((req_strategy(), 0usize..6, 0u8..3), 1..20);
+    let pods = prop::collection::vec((req_strategy(), 0usize..6, 0u8..3), 4..28);
     let pdbs = if with_pdbs {
         prop::collection::vec((0u8..3, 0i32..3), 0..3).boxed()
     } else {
@@ -332,14 +332,14 @@ fn world_strategy(with_pdbs: bool) -> impl Strategy<Value = World> {
     (
         prop::collection::vec(cap_strategy(), 1..6),
         pods,
-        req_strategy(),
-        0i32..40,
+        (2i64..=8, 0i64..=4),
+        0i32..60,
         pdbs,
     )
         .prop_map(|(caps, pods, (pcpu, pmem), pprio, pdbs)| {
+            let (pcpu, pmem) = (pcpu * 250, pmem * 512 * MI);
             let mut placed: Placement = vec![Vec::new(); caps.len()];
             for (k, ((cpu, mem), node, group)) in pods.into_iter().enumerate() {
-                let i = node % caps.len();
                 // Unique priorities make upstream `MoreImportantPod` a total
                 // order, so the reference reprieve is fully determined.
                 let p = ModelPod {
@@ -349,7 +349,13 @@ fn world_strategy(with_pdbs: bool) -> impl Strategy<Value = World> {
                     priority: i32::try_from(k).unwrap() * 2 + 1,
                     group,
                 };
-                if fits(caps[i], &placed[i], cpu, mem) {
+                // First fit from a random node, so nodes fill up and the
+                // preemptor usually needs victims.
+                let n = caps.len();
+                if let Some(i) = (0..n)
+                    .map(|d| (node + d) % n)
+                    .find(|&i| fits(caps[i], &placed[i], cpu, mem))
+                {
                     placed[i].push(p);
                 }
             }
@@ -358,7 +364,7 @@ fn world_strategy(with_pdbs: bool) -> impl Strategy<Value = World> {
                 placed,
                 preemptor: ModelPod {
                     name: "preemptor".to_owned(),
-                    cpu: pcpu.max(250),
+                    cpu: pcpu,
                     mem: pmem,
                     priority: pprio,
                     group: 9,
@@ -492,6 +498,17 @@ fn check_candidate_valid(
     Ok(i)
 }
 
+/// Which branch a preemption case exercised.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Reached {
+    /// The preemptor fit without preemption.
+    Fits,
+    /// A candidate node and victims were chosen and checked.
+    Preempted,
+    /// No node can be freed; checked against the model.
+    NoCandidate,
+}
+
 fn preempt(w: &World) -> Result<(Option<String>, PreemptionOutcome), TestCaseError> {
     let mut snap = world_snapshot(w);
     let scheduled = schedule(&mut snap, &pod_input(&w.preemptor));
@@ -499,13 +516,13 @@ fn preempt(w: &World) -> Result<(Option<String>, PreemptionOutcome), TestCaseErr
     Ok((scheduled, select_preemption_candidate(&snap, &info)))
 }
 
-fn check_preemption_reference(w: &World) -> Result<(), TestCaseError> {
+fn check_preemption_reference(w: &World) -> Result<Reached, TestCaseError> {
     let (scheduled, outcome) = preempt(w)?;
     let any_fits =
         (0..w.caps.len()).any(|i| fits(w.caps[i], &w.placed[i], w.preemptor.cpu, w.preemptor.mem));
     prop_assert_eq!(scheduled.is_some(), any_fits);
     if any_fits {
-        return Ok(());
+        return Ok(Reached::Fits);
     }
     let expected = reference_pick(w);
     match (&outcome, &expected) {
@@ -517,21 +534,19 @@ fn check_preemption_reference(w: &World) -> Result<(), TestCaseError> {
             prop_assert_eq!(&got, victims, "victim set differs from reference");
             prop_assert_eq!(c.num_pdb_violations, 0);
             prop_assert!(c.victims.iter().all(|v| !v.violates_pdb));
+            Ok(Reached::Preempted)
         }
-        (PreemptionOutcome::NoCandidate { .. }, None) => {}
-        _ => {
-            return Err(TestCaseError::fail(format!(
-                "outcome {outcome:?} but reference expects {expected:?}"
-            )));
-        }
+        (PreemptionOutcome::NoCandidate { .. }, None) => Ok(Reached::NoCandidate),
+        _ => Err(TestCaseError::fail(format!(
+            "outcome {outcome:?} but reference expects {expected:?}"
+        ))),
     }
-    Ok(())
 }
 
-fn check_preemption_pdbs(w: &World) -> Result<(), TestCaseError> {
+fn check_preemption_pdbs(w: &World) -> Result<Reached, TestCaseError> {
     let (scheduled, outcome) = preempt(w)?;
     if scheduled.is_some() {
-        return Ok(());
+        return Ok(Reached::Fits);
     }
     // PDBs only reorder the reprieve; whether a node is a candidate at all
     // still depends only on resources.
@@ -562,16 +577,62 @@ fn check_preemption_pdbs(w: &World) -> Result<(), TestCaseError> {
             }
             let max = c.victims.iter().map(|v| v.priority).max().unwrap();
             prop_assert_eq!(c.max_victim_priority, max);
+            Ok(Reached::Preempted)
         }
-        PreemptionOutcome::NoCandidate { .. } => prop_assert!(
-            !any_candidate,
-            "NoCandidate although removing lower-priority pods frees a node"
-        ),
+        PreemptionOutcome::NoCandidate { .. } => {
+            prop_assert!(
+                !any_candidate,
+                "NoCandidate although removing lower-priority pods frees a node"
+            );
+            Ok(Reached::NoCandidate)
+        }
         PreemptionOutcome::KeepNomination { .. } => {
-            return Err(TestCaseError::fail("no nomination was set"));
+            Err(TestCaseError::fail("no nomination was set"))
         }
     }
-    Ok(())
+}
+
+/// Runs a preemption property on a deterministic RNG and fails unless at
+/// least a quarter of the cases actually chose victims (the generator must
+/// keep exercising the preemption path, not just worlds where the pod fits).
+fn run_preemption_property(with_pdbs: bool, check: fn(&World) -> Result<Reached, TestCaseError>) {
+    use proptest::test_runner::{Config, RngAlgorithm, TestRng, TestRunner};
+    use std::cell::Cell;
+    let (total, preempted) = (Cell::new(0u32), Cell::new(0u32));
+    let mut runner = TestRunner::new_with_rng(
+        Config {
+            cases: cases(256),
+            ..Config::default()
+        },
+        TestRng::deterministic_rng(RngAlgorithm::ChaCha),
+    );
+    let result = runner.run(&world_strategy(with_pdbs), |w| {
+        let r = check(&w)?;
+        total.set(total.get() + 1);
+        if r == Reached::Preempted {
+            preempted.set(preempted.get() + 1);
+        }
+        Ok(())
+    });
+    if let Err(e) = result {
+        panic!("preemption property failed: {e}");
+    }
+    assert!(
+        preempted.get() * 4 >= total.get(),
+        "only {}/{} cases reached preemption",
+        preempted.get(),
+        total.get()
+    );
+}
+
+#[test]
+fn preemption_matches_reference_reprieve_and_pick_one_node() {
+    run_preemption_property(false, check_preemption_reference);
+}
+
+#[test]
+fn preemption_with_pdbs_stays_valid_minimal_and_counts_violations() {
+    run_preemption_property(true, check_preemption_pdbs);
 }
 
 proptest! {
@@ -605,13 +666,4 @@ proptest! {
         check_spread(&zones, max_skew, pods)?;
     }
 
-    #[test]
-    fn preemption_matches_reference_reprieve_and_pick_one_node(w in world_strategy(false)) {
-        check_preemption_reference(&w)?;
-    }
-
-    #[test]
-    fn preemption_with_pdbs_stays_valid_minimal_and_counts_violations(w in world_strategy(true)) {
-        check_preemption_pdbs(&w)?;
-    }
 }
