@@ -63,12 +63,17 @@ pub enum VolumeKind {
         /// `sizeLimit` bytes.
         size_limit: Option<u64>,
     },
-    /// `hostPath`.
+    /// `hostPath`, or a `persistentVolumeClaim` bound to a `hostPath` /
+    /// filesystem-mode `local` PV ([`ClaimSource::HostPath`]).
     HostPath {
         /// Host path.
         path: String,
         /// `type` (`""`, `Directory`, `DirectoryOrCreate`, `File`, …).
         type_: String,
+        /// Every mount of the volume is read-only: the pod's
+        /// `persistentVolumeClaim.readOnly` for a host-path PV (upstream
+        /// `GetAttributes().ReadOnly`); `false` for an inline `hostPath`.
+        read_only: bool,
     },
     /// Atomic `..data` payload volume (`configMap` / `secret` / `downwardAPI` / `projected`).
     Payload {
@@ -129,6 +134,17 @@ pub enum ClaimSource {
     Pending(String),
     /// Bound to a PV type this kubelet cannot publish.
     Unsupported(String),
+    /// Bound to a `hostPath` PV or a filesystem-mode `local` PV (that is not
+    /// an adopted `rancher.io/local-path` volume): a host directory bound
+    /// into the pod like an inline `hostPath` volume (upstream
+    /// `pkg/volume/hostpath` and `pkg/volume/local`; neither is attachable).
+    HostPath {
+        /// The PV's host path.
+        path: String,
+        /// The `hostPath` PV's `type`; `Directory` for a `local` PV (its path
+        /// must already exist, upstream `local` never creates it).
+        type_: String,
+    },
 }
 
 /// Publishes PVC-bound CSI volumes for [`HostVolumeManager`]. Synchronous:
@@ -267,6 +283,9 @@ pub struct PodVolumes {
     /// resolving `subPath` without following any symlink
     /// ([`container_mounts`]).
     pub images: BTreeSet<String>,
+    /// Volumes every mount binds read-only (a read-only
+    /// `persistentVolumeClaim` of a host-path PV, [`VolumeKind::HostPath`]).
+    pub read_only: BTreeSet<String>,
 }
 
 /// Volume materialisation boundary (synchronous, fd-only filesystem work).
@@ -878,6 +897,19 @@ fn valid_clean_abs_path(raw: &str) -> bool {
         })
 }
 
+/// Whether `pv` claims `rancher.io/local-path` origin (provisioned-by
+/// annotation or the `local-path` class): such a PV is only ever published
+/// through the built-in CSI driver's adoption, never as a plain host path.
+fn is_local_path_pv(pv: &v1::PersistentVolume) -> bool {
+    let provisioned_by = pv
+        .metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(PROVISIONED_BY_ANNOTATION))
+        .map(String::as_str);
+    provisioned_by == Some(LOCAL_PATH_PROVISIONER) || pv.spec.storage_class_name == "local-path"
+}
+
 /// Translates an existing bound `rancher.io/local-path` (`hostPath` or `local`)
 /// PV into a `local.csi.rustkube.io` [`CsiVolume`] so the built-in CSI driver
 /// adopts and publishes its directory in place (same inode, zero copy).
@@ -889,14 +921,7 @@ fn local_path_csi_volume(
     pv_name: &str,
     pv: &v1::PersistentVolume,
 ) -> Result<Option<CsiVolume>, String> {
-    let provisioned_by = pv
-        .metadata
-        .annotations
-        .as_ref()
-        .and_then(|a| a.get(PROVISIONED_BY_ANNOTATION))
-        .map(String::as_str);
-    if provisioned_by != Some(LOCAL_PATH_PROVISIONER) && pv.spec.storage_class_name != "local-path"
-    {
+    if !is_local_path_pv(pv) {
         return Ok(None);
     }
     let src = &pv.spec.persistent_volume_source;
@@ -1005,10 +1030,36 @@ pub fn claim_source(pv_name: &str, pv: &v1::PersistentVolume) -> ClaimSource {
     match local_path_csi_volume(pv_name, pv) {
         Ok(Some(adopted)) => ClaimSource::Csi(Box::new(adopted)),
         Err(reason) => ClaimSource::Unsupported(reason),
-        Ok(None) => ClaimSource::Unsupported(format!(
-            "persistentvolume {pv_name} is not a CSI or local-path volume"
+        // A local-path PV that failed adoption's identity / path checks is
+        // never served as a raw host path instead.
+        Ok(None) if is_local_path_pv(pv) => ClaimSource::Unsupported(format!(
+            "persistentvolume {pv_name} is a local-path volume that cannot be adopted"
         )),
+        Ok(None) => host_path_claim(pv_name, pv),
     }
+}
+
+/// A `hostPath` or `local` PV that is not an adopted `rancher.io/local-path`
+/// volume: [`ClaimSource::HostPath`]. Raw block (`volumeMode: Block`) and
+/// every other in-tree source stay [`ClaimSource::Unsupported`].
+fn host_path_claim(pv_name: &str, pv: &v1::PersistentVolume) -> ClaimSource {
+    let src = &pv.spec.persistent_volume_source;
+    let (path, type_) = if let Some(hp) = src.host_path.as_deref() {
+        (hp.path.clone(), hp.type_.clone().unwrap_or_default())
+    } else if let Some(local) = src.local.as_deref() {
+        (local.path.clone(), "Directory".to_owned())
+    } else {
+        return ClaimSource::Unsupported(format!(
+            "persistentvolume {pv_name} is not a CSI, hostPath, local or local-path volume"
+        ));
+    };
+    if pv.spec.volume_mode.as_deref() == Some("Block") {
+        return ClaimSource::Unsupported(format!(
+            "persistentvolume {pv_name}: raw block (volumeMode: Block) hostPath / local \
+             volumes are not supported"
+        ));
+    }
+    ClaimSource::HostPath { path, type_ }
 }
 
 /// Converts an API ConfigMap into `rk-projected` data.
@@ -1950,6 +2001,7 @@ pub fn plan_volumes(
             VolumeKind::HostPath {
                 path: hp.path.clone(),
                 type_: hp.type_.clone().unwrap_or_default(),
+                read_only: false,
             }
         } else if let Some(cm) = &src.config_map {
             let items = key_to_paths(&cm.items);
@@ -2015,6 +2067,11 @@ pub fn plan_volumes(
                     v.read_only |= read_only;
                     VolumeKind::Csi(v)
                 }
+                Some(ClaimSource::HostPath { path, type_ }) => VolumeKind::HostPath {
+                    path: path.clone(),
+                    type_: type_.clone(),
+                    read_only,
+                },
                 Some(ClaimSource::Unsupported(why)) => {
                     return Err(err(
                         ErrorKind::Unsupported,
@@ -2229,7 +2286,10 @@ pub fn container_mounts(
             // says (fail closed), and never an atomic-writer volume: its
             // `subPath` never follows a symlink (`RESOLVE_NO_SYMLINKS`).
             let image = vols.images.contains(&vm.name);
-            let effective_ro = vm.read_only || image || read_only.contains(&vm.name);
+            let effective_ro = vm.read_only
+                || image
+                || read_only.contains(&vm.name)
+                || vols.read_only.contains(&vm.name);
             let propagation =
                 validate_mount_propagation(vm, privileged, effective_ro, user_namespaced)?;
             if !vm.mount_path.starts_with('/') {
@@ -2962,7 +3022,7 @@ impl HostVolumeManager {
         let name = plan.name.as_str();
         let mut fp = Fnv::new();
         let payload = match &plan.kind {
-            VolumeKind::HostPath { path, type_ } => {
+            VolumeKind::HostPath { path, type_, .. } => {
                 let ty = rk_projected::HostPathType::parse(type_).ok_or_else(|| {
                     err(
                         ErrorKind::Volume,
@@ -3702,6 +3762,15 @@ impl HostVolumeManager {
         for ((plan, (name, path)), fd) in plans.iter().zip(paths).zip(fds) {
             if matches!(plan.kind, VolumeKind::HostPath { .. }) {
                 out.host_paths.insert(name.clone());
+            }
+            if matches!(
+                plan.kind,
+                VolumeKind::HostPath {
+                    read_only: true,
+                    ..
+                }
+            ) {
+                out.read_only.insert(name.clone());
             }
             if matches!(plan.kind, VolumeKind::Image(_)) {
                 out.images.insert(name.clone());
@@ -4928,6 +4997,7 @@ mod managed_tests {
                 kind: VolumeKind::HostPath {
                     path: inside.to_string_lossy().into_owned(),
                     type_: "DirectoryOrCreate".to_owned(),
+                    read_only: false,
                 },
             },
         ];
