@@ -843,7 +843,10 @@ fn attach_upgrade_compatibility_both_orders() {
     rustix::io::ioctl_fionbio(&listener, false).unwrap();
     let srv = std::thread::spawn(move || {
         let mut writers = Vec::new();
-        for _ in 0..2 {
+        // The dropped AttachStreams is sent again once on a fresh
+        // connection (F-295: only the same rt dropping it twice predates
+        // it); the legacy Attach then follows on that third connection.
+        for _ in 0..3 {
             let Ok(conn) = rustix::net::accept(&listener) else {
                 break;
             };
@@ -856,6 +859,16 @@ fn attach_upgrade_compatibility_both_orders() {
                     break;
                 };
                 match req {
+                    Request::Version => {
+                        assert!(rustkube_rt::api::encode_frame(
+                            &mut wbuf,
+                            &Frame::Response {
+                                req_id,
+                                resp: old_rt_version(),
+                            },
+                        ));
+                        transport::send_frame(&conn, &wbuf, &[]).unwrap();
+                    }
                     Request::AttachStreams { .. } => {
                         // Old runtime rejects unknown op 17 by closing the socket.
                         break;
@@ -893,11 +906,28 @@ fn attach_upgrade_compatibility_both_orders() {
     println!("RK lifecycle attach_upgrade_compatibility_both_orders ok");
 }
 
+/// `Version` as every rt answers it (op 1 predates every other request):
+/// one fixed rt identity, so a request dropped twice is dropped by the same
+/// rt (F-295: only that predates the request; a changed `generation`/`pid`
+/// means the rt restarted under the client).
+fn old_rt_version() -> Response {
+    Response::Version {
+        api: rustkube_rt::api::API_VERSION_V1,
+        anchor_proto: 0,
+        generation: 1,
+        pid: 1,
+        exit_info: String::new(),
+        resource_update: false,
+    }
+}
+
 /// Requests a [`fake_rt`] saw, in order (their `Debug` form).
 type Seen = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 
 /// A scripted rt on its own socket for client-side contracts. Each decoded
-/// request is recorded, then `answer` returns `Some((resp, fds))` to reply or
+/// request is recorded; `Version` is answered with [`old_rt_version`] (a real
+/// rt always answers it), any other request goes to `answer`, which returns
+/// `Some((resp, fds))` to reply or
 /// `None` to drop the connection right there (an old rt rejecting an unknown
 /// op, or a transport failure after the request was sent). Connections are
 /// served one at a time; the thread exits once no client connects for 3 s.
@@ -932,7 +962,11 @@ fn fake_rt(
                     break;
                 };
                 log.lock().unwrap().push(format!("{req:?}"));
-                let Some((resp, fds)) = answer(&req) else {
+                let scripted = match req {
+                    Request::Version => Some((old_rt_version(), Vec::new())),
+                    _ => answer(&req),
+                };
+                let Some((resp, fds)) = scripted else {
                     break;
                 };
                 assert!(rustkube_rt::api::encode_frame(
