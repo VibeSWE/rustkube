@@ -360,6 +360,9 @@ pub fn launch_spec(
         caps: full.then_some(spec.capabilities),
         privileged: spec.privileged && full,
         unmasked_proc_mount: spec.unmasked_proc_mount && full,
+        // F-286: never filtered by `full` — the launcher refuses a profile
+        // outside `--isolation full` instead of dropping it (fail-closed).
+        apparmor_profile: spec.apparmor_profile.clone(),
         env: spec.env.iter().map(OsString::from).collect(),
         volume_root: None,
         volume_root_ident: None,
