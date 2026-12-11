@@ -67,8 +67,12 @@ use std::time::Duration;
 
 use rk_api_core::core_v1 as v1;
 use rk_kubelet::KubeletPodLookup;
+use rk_kubelet::apparmor::{exec_check, resolve_by_name};
 use rk_kubelet::fake::FakeRuntime;
-use rk_kubelet::runtime::{ContainerInfo, ContainerRunState, PodRuntime, SandboxInfo};
+use rk_kubelet::runtime::{
+    AppArmorProfile, ContainerInfo, ContainerRunState, LocalhostAppArmorSupport, PodRuntime,
+    SandboxInfo,
+};
 use rk_kubelet::status::CONTAINER_ID_PREFIX;
 use rk_kubelet_streaming::backend::{
     AttemptState, BoxFuture, ContainerLogStatus, PortForwardTarget,
@@ -145,6 +149,42 @@ impl NodeRuntime {
             Self::Cri(r) => r.list_containers(Some(pod_uid)).await,
         }
         .map_err(|e| runtime_error(&e))
+    }
+}
+
+/// F-303: why a `requested` container is not running, when the runtime
+/// definitively cannot apply its `Localhost` profile.
+fn not_running_reason(
+    requested: &AppArmorProfile,
+    support: &LocalhostAppArmorSupport,
+) -> Option<String> {
+    match (requested, support) {
+        (AppArmorProfile::Localhost(name), LocalhostAppArmorSupport::Missing) => Some(format!(
+            "exec refused: AppArmor profile localhost/{name} cannot be applied: {}",
+            rk_kubelet::runtime::APPARMOR_RESTART_HINT
+        )),
+        _ => None,
+    }
+}
+
+/// [`NodeStreamingBackend::apparmor_exec_gate`] on one runtime.
+async fn apparmor_gate_on<R: PodRuntime>(
+    rt: &R,
+    id: &str,
+    requested: &AppArmorProfile,
+) -> Result<(), String> {
+    match requested {
+        AppArmorProfile::Localhost(name) if name.is_empty() => {
+            match rt.localhost_apparmor_support().await {
+                LocalhostAppArmorSupport::Applies => Ok(()),
+                _ => Err(
+                    "exec refused: the container's AppArmor profile is not known and \
+                     the runtime does not provably apply Localhost AppArmor profiles"
+                        .to_owned(),
+                ),
+            }
+        }
+        _ => exec_check(rt, id, requested).await,
     }
 }
 
@@ -556,7 +596,10 @@ impl NodeStreamingBackend {
         bound: Option<&str>,
         tty_size: Option<TerminalSize>,
     ) -> Result<ProcessIo, BackendError> {
-        let (_, c) = self.running(target).await?;
+        let (_, c) = match self.running(target).await {
+            Ok(found) => found,
+            Err(e) => return Err(self.apparmor_not_running(target, e).await),
+        };
         if let Some(id) = bound {
             if c.id != id {
                 return Err(BackendError::bad_request(format!(
@@ -566,6 +609,7 @@ impl NodeStreamingBackend {
                 )));
             }
         }
+        self.apparmor_exec_gate(target, &c).await?;
         match &self.runtime {
             NodeRuntime::Fake(rt) => {
                 // The runtime validates and records the exec (as for probes);
@@ -585,6 +629,73 @@ impl NodeStreamingBackend {
                 ErrorKind::Unavailable,
                 "exec is not served by the opt-in CRI runtime backend",
             )),
+        }
+    }
+
+    /// F-303: an exec into a container whose requested `AppArmor` profile is
+    /// `Localhost` runs only when the runtime applies `Localhost` profiles
+    /// AND the container's init process is verified to run under it
+    /// ([`rk_kubelet::apparmor::exec_check`]); any other answer (an adopted
+    /// older runtime, a probe that failed, an unverifiable label) refuses
+    /// it. Other profiles are never checked. When the kubelet does not know
+    /// the pod's spec, the exec needs a runtime that applies `Localhost`
+    /// profiles (it then confines the exec as its container).
+    async fn apparmor_exec_gate(
+        &self,
+        target: &ContainerRef,
+        c: &ContainerInfo,
+    ) -> Result<(), BackendError> {
+        let Some(pods) = &self.pods else {
+            return Ok(());
+        };
+        let requested = pods
+            .pod_and_status(&target.pod.namespace, &target.pod.name)
+            .filter(|(pod, _)| pod.metadata.uid == c.pod_uid)
+            .map(|(pod, _)| resolve_by_name(&pod, &target.container));
+        let requested = match requested {
+            Some(Ok(p)) => p,
+            // Unknown spec or profile: as strict as `Localhost`, minus the
+            // label check (there is no name to compare against).
+            Some(Err(_)) | None => AppArmorProfile::Localhost(String::new()),
+        };
+        let checked = match &self.runtime {
+            NodeRuntime::Fake(rt) => apparmor_gate_on(&**rt, &c.id, &requested).await,
+            NodeRuntime::Rt(rt) => apparmor_gate_on(&**rt, &c.id, &requested).await,
+            // Exec is not served by the CRI backend.
+            #[cfg(feature = "cri")]
+            NodeRuntime::Cri(_) => Ok(()),
+        };
+        checked.map_err(|why| {
+            BackendError::bad_request(format!(
+                "container {:?} in pod {}/{}: {why}",
+                target.container, target.pod.namespace, target.pod.name
+            ))
+        })
+    }
+
+    /// F-303: an exec into a `Localhost` `AppArmor` container that is not
+    /// running because the adopted runtime cannot apply its profile (the
+    /// kubelet stopped it and cannot recreate it) says so, with the restart
+    /// hint, instead of only "not running". Any other failure is unchanged.
+    async fn apparmor_not_running(&self, target: &ContainerRef, e: BackendError) -> BackendError {
+        let Some(pods) = &self.pods else {
+            return e;
+        };
+        let Some(Ok(requested)) = pods
+            .pod_and_status(&target.pod.namespace, &target.pod.name)
+            .map(|(pod, _)| resolve_by_name(&pod, &target.container))
+        else {
+            return e;
+        };
+        let support = match &self.runtime {
+            NodeRuntime::Fake(rt) => rt.localhost_apparmor_support().await,
+            NodeRuntime::Rt(rt) => rt.localhost_apparmor_support().await,
+            #[cfg(feature = "cri")]
+            NodeRuntime::Cri(_) => return e,
+        };
+        match not_running_reason(&requested, &support) {
+            Some(why) => BackendError::bad_request(format!("{e}: {why}")),
+            None => e,
         }
     }
 
@@ -2679,6 +2790,102 @@ mod tests {
             .unwrap();
         assert_eq!(n, 0, "stdout closed (EOF)");
         assert_eq!(Arc::strong_count(&fake), 1, "the simulation task is gone");
+    }
+
+    /// F-303: the exec gate by itself (independent of adoption). A
+    /// `Localhost` exec runs only on a runtime that applies `Localhost`
+    /// profiles AND a verified init label; a runtime that cannot (adopted
+    /// older release), an undecided probe, or an unverifiable / wrong label
+    /// refuses it with an error naming `AppArmor`. Every other profile is
+    /// never gated, whatever the runtime answers.
+    #[tokio::test]
+    async fn localhost_exec_gate_fails_closed_and_never_gates_other_profiles() {
+        use rk_kubelet::runtime::{
+            ContainerConfig, LocalhostAppArmorSupport as S, SandboxConfig, SecurityConfig,
+        };
+        let rt = FakeRuntime::default();
+        rt.set_localhost_apparmor(Some(S::Applies));
+        rt.create_sandbox(&SandboxConfig {
+            pod_uid: "u1".into(),
+            name: "web".into(),
+            namespace: "default".into(),
+            ..SandboxConfig::default()
+        })
+        .await
+        .unwrap();
+        let localhost = AppArmorProfile::Localhost("rk-test".into());
+        rt.create_container(&ContainerConfig {
+            pod_uid: "u1".into(),
+            name: "app".into(),
+            id: "c-app".into(),
+            security: SecurityConfig {
+                apparmor_profile: localhost.clone(),
+                ..SecurityConfig::default()
+            },
+            ..ContainerConfig::default()
+        })
+        .await
+        .unwrap();
+        rt.start_container("c-app").await.unwrap();
+        let others = [
+            AppArmorProfile::Unset,
+            AppArmorProfile::Unconfined,
+            AppArmorProfile::RuntimeDefault,
+        ];
+
+        // Capable runtime, verified label: allowed.
+        apparmor_gate_on(&rt, "c-app", &localhost).await.unwrap();
+        // ... but a wrong label is refused.
+        rt.set_apparmor_label("c-app", Some("unconfined"));
+        let e = apparmor_gate_on(&rt, "c-app", &localhost)
+            .await
+            .unwrap_err();
+        assert!(e.contains("AppArmor"), "{e}");
+        rt.set_apparmor_label("c-app", None);
+
+        for support in [S::Missing, S::Unknown("probe timed out".into())] {
+            rt.set_localhost_apparmor(Some(support.clone()));
+            let e = apparmor_gate_on(&rt, "c-app", &localhost)
+                .await
+                .unwrap_err();
+            assert!(e.contains("AppArmor"), "{support:?}: {e}");
+            // An unknown spec is as strict as `Localhost`.
+            let unknown_spec = AppArmorProfile::Localhost(String::new());
+            assert!(apparmor_gate_on(&rt, "c-app", &unknown_spec).await.is_err());
+            for p in &others {
+                apparmor_gate_on(&rt, "c-app", p)
+                    .await
+                    .unwrap_or_else(|e| panic!("{support:?} {p:?} gated: {e}"));
+            }
+        }
+        // An unverifiable label (read failure) is refused too.
+        rt.set_localhost_apparmor(Some(S::Applies));
+        rt.fail_apparmor_label_reads(1);
+        assert!(apparmor_gate_on(&rt, "c-app", &localhost).await.is_err());
+    }
+
+    /// F-303: a `Localhost` container the kubelet stopped because the
+    /// adopted runtime cannot apply its profile: the "not running" exec
+    /// error names `AppArmor` and the restart; nothing else is reworded.
+    #[test]
+    fn not_running_exec_names_apparmor_only_for_a_definitive_missing() {
+        use rk_kubelet::runtime::LocalhostAppArmorSupport as S;
+        let localhost = AppArmorProfile::Localhost("rk-test".into());
+        let why = not_running_reason(&localhost, &S::Missing).expect("named");
+        assert!(why.contains("AppArmor profile localhost/rk-test"), "{why}");
+        assert!(why.contains("--stop-runtime-on-exit"), "{why}");
+        assert_eq!(not_running_reason(&localhost, &S::Applies), None);
+        assert_eq!(
+            not_running_reason(&localhost, &S::Unknown("x".into())),
+            None
+        );
+        for p in [
+            AppArmorProfile::Unset,
+            AppArmorProfile::Unconfined,
+            AppArmorProfile::RuntimeDefault,
+        ] {
+            assert_eq!(not_running_reason(&p, &S::Missing), None, "{p:?}");
+        }
     }
 
     #[test]
