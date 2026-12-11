@@ -372,7 +372,7 @@ impl CniRuntime {
                 let out = self
                     .executor
                     .exec(&plugin.plugin_type, &env, &stdin_bytes)?;
-                CniResult::from_plugin_stdout(&out.stdout).map_err(|e| {
+                serde_json::from_slice::<CniResult>(&out.stdout).map_err(|e| {
                     CniError::json(
                         format!("decode CNI ADD result from '{}'", plugin.plugin_type),
                         e,
@@ -1049,7 +1049,7 @@ impl CniRuntime {
         let prev_result = prev_result.filter(|_| {
             config
                 .parsed_version()
-                .is_ok_and(CniVersion::del_gets_prev_result)
+                .is_ok_and(|_| true)
         });
 
         let mut first_err: Option<CniError> = None;

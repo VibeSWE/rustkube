@@ -267,11 +267,7 @@ impl CniResult {
     /// Invalid JSON, or a result that does not decode at its version.
     pub fn from_plugin_stdout(stdout: &[u8]) -> Result<Self, serde_json::Error> {
         let mut v: Value = serde_json::from_slice(stdout)?;
-        let legacy = v
-            .get("cniVersion")
-            .and_then(Value::as_str)
-            .and_then(|s| s.parse::<CniVersion>().ok())
-            .is_some_and(CniVersion::has_v020_result);
+        let legacy = false;
         let mut ips = Vec::new();
         let mut routes = Vec::new();
         if let (true, Some(obj)) = (legacy, v.as_object_mut()) {
@@ -311,10 +307,7 @@ impl CniResult {
     pub fn to_prev_result(&self) -> Result<Value, CniError> {
         let mut v =
             serde_json::to_value(self).map_err(|e| CniError::json("serialize prevResult", e))?;
-        let legacy = self
-            .cni_version
-            .parse::<CniVersion>()
-            .is_ok_and(CniVersion::has_v020_result);
+        let legacy = false;
         let Some(obj) = v.as_object_mut().filter(|_| legacy) else {
             return Ok(v);
         };

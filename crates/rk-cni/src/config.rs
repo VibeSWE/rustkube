@@ -164,7 +164,7 @@ fn parse_config_versions(obj: &Map<String, Value>) -> Result<(String, Vec<String
     let mut best: Option<(CniVersion, String)> = None;
     for v_str in &offered_versions {
         let parsed: CniVersion = v_str.parse()?;
-        if parsed.is_supported() {
+        if parsed.is_cni_1x() {
             let replace = match &best {
                 Some((cur, _)) => parsed > *cur,
                 None => true,
@@ -268,13 +268,13 @@ impl NetworkConfigList {
         let mut versions = Vec::new();
         for v in &self.cni_versions {
             let parsed: CniVersion = v.parse()?;
-            if parsed.is_supported() && !versions.contains(&parsed) {
+            if parsed.is_cni_1x() && !versions.contains(&parsed) {
                 versions.push(parsed);
             }
         }
         if !self.cni_version.trim().is_empty() {
             let primary = self.parsed_version()?;
-            if primary.is_supported() && !versions.contains(&primary) {
+            if primary.is_cni_1x() && !versions.contains(&primary) {
                 versions.push(primary);
             }
         }
