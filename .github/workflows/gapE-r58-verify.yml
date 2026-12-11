@@ -1,18 +1,19 @@
-# Branch-only (never lands): F-300 S2b head c917e10f (b5350c1a + suite clippy allow) full verify
-# (fmt, xtask ci-fast, clippy -D warnings, nextest + doctests, MSRV 1.85.0) of rk-device-plugin.
-# Runs on pushes to exactly this branch.
-name: gapE r57 verify
+# Branch-only (never lands): F-300 S2b head 6b45ca20 (Register dials before answering) full verify
+# (fmt, xtask ci-fast, clippy -D warnings, nextest + doctests, MSRV 1.85.0) of rk-device-plugin, and
+# the nextest-only DO-NOT-LAND control 2 e52553a6 (old answer-first manager + new suite; expected red:
+# invalid_registrations_are_refused_like_upstream). Runs on pushes to exactly this branch.
+name: gapE r58 verify
 
 on:
   push:
     branches:
-      - t3/gapE-gha-verify-r57
+      - t3/gapE-gha-verify-r58
 
 permissions:
   contents: read
 
 concurrency:
-  group: gapE-r57-verify-${{ github.ref }}
+  group: gapE-r58-verify-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -29,7 +30,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f300-s2b", sha: c917e10fcc261b994a97a9c4da66c1ef227b7c05, crates: "rk-device-plugin --msrv" }
+          - { id: "f300-s2b", sha: 6b45ca20912e40a9f0f73512f8b917901bdea69e, crates: "rk-device-plugin --msrv" }
+          - { id: "f300-s2b-ctl2", sha: e52553a6ca495a083bedb7ba480eeaa15ea0e879, crates: "rk-device-plugin", tests_only: true }
     steps:
       - name: Free runner disk
         run: |
