@@ -10,7 +10,10 @@
 //!    scalars are never touched;
 //! 2. `structuraldefaulting.PruneNonNullableNullsWithoutDefaults` — a map
 //!    entry (property or `additionalProperties` value) that is `null`, not
-//!    `nullable` and has no `default` is removed (array elements never);
+//!    `nullable` and has no `default` is removed whatever its type (also
+//!    typeless `x-kubernetes-preserve-unknown-fields` schemas) and whether
+//!    or not it is `required` (validation then reports it missing); array
+//!    elements never;
 //! 3. `structuraldefaulting.Default` — missing or non-nullable `null`
 //!    properties with a `default` get a copy of it, then every known
 //!    property, `additionalProperties` value and array item is defaulted
@@ -55,6 +58,8 @@ enum Kind {
     /// `type: object` with `properties` (optionally preserving unknowns).
     Obj {
         props: BTreeMap<String, Node>,
+        /// `required` (a subset of `props`; no `default` on such a node).
+        required: Vec<String>,
         preserve: bool,
     },
     /// `type: object` with `additionalProperties`.
@@ -157,7 +162,22 @@ fn schema_json(n: &Node, out: &mut String) {
         write!(out, "\"{k}\":").expect("fmt");
     };
     match &n.kind {
-        Kind::Obj { props, preserve } => {
+        Kind::Obj {
+            props,
+            required,
+            preserve,
+        } => {
+            if !required.is_empty() {
+                field(out, "required");
+                out.push('[');
+                for (i, r) in required.iter().enumerate() {
+                    if i > 0 {
+                        out.push(',');
+                    }
+                    write!(out, "\"{r}\"").expect("fmt");
+                }
+                out.push(']');
+            }
             field(out, "type");
             out.push_str("\"object\"");
             field(out, "properties");
@@ -283,11 +303,27 @@ fn node(may_default: bool) -> BoxedStrategy<Node> {
                     prop::bool::weighted(0.2),
                     prop::bool::weighted(0.2),
                     prop::bool::weighted(0.3),
+                    any::<u8>(),
                 )
-                    .prop_map(move |(props, preserve, nullable, empty_default)| Node {
-                        kind: Kind::Obj { props, preserve },
-                        nullable,
-                        default: (may_default && empty_default).then(|| J::Obj(BTreeMap::new())),
+                    .prop_map(move |(props, preserve, nullable, empty_default, req_mask)| {
+                        // `required` props make `{}` an invalid default, which
+                        // CRD validation rejects: never both.
+                        let required: Vec<String> = props
+                            .keys()
+                            .enumerate()
+                            .filter(|(i, _)| !empty_default && req_mask & (1 << (i % 8)) != 0)
+                            .map(|(_, k)| k.clone())
+                            .collect();
+                        Node {
+                            kind: Kind::Obj {
+                                props,
+                                required,
+                                preserve,
+                            },
+                            nullable,
+                            default: (may_default && empty_default)
+                                .then(|| J::Obj(BTreeMap::new())),
+                        }
                     }),
                 1 => (inner.clone(), prop::bool::weighted(0.2)).prop_map(|(ap, nullable)| Node {
                     kind: Kind::Map(Box::new(strip_default(ap))),
@@ -321,6 +357,7 @@ fn root_schema() -> impl Strategy<Value = Node> {
     .prop_map(|props| Node {
         kind: Kind::Obj {
             props,
+            required: Vec::new(),
             preserve: false,
         },
         nullable: false,
