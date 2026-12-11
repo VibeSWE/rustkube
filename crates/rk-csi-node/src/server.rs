@@ -940,14 +940,18 @@ mod tests {
     async fn dropping_the_stream_cancels_it_on_the_server() {
         let tmp = tempfile::tempdir().unwrap();
         let sock = tmp.path().join("s.sock");
-        let h = streamer(2, None);
+        // More messages than the channel holds: until the cancel reaches
+        // the server, the handler blocks on backpressure, and the cancel
+        // must turn that blocked send into an error (a short stream could
+        // finish into the buffer before the RST_STREAM lands).
+        let h = streamer(100, None);
         let _srv = serve_uds(&sock, Arc::clone(&h)).unwrap();
         let ch = UdsChannel::new(&sock);
         let mut s = open(&ch).await.unwrap();
         assert_eq!(next_id(&mut s).await.unwrap().as_deref(), Some("m0"));
         drop(s);
-        // The handler's next send fails: its receiver went with the stream.
-        h.step.add_permits(1);
+        // A later send fails: its receiver went with the stream.
+        h.step.add_permits(100);
         tokio::time::timeout(T, h.cancelled.notified())
             .await
             .expect("the server-side receiver is dropped when the client cancels");
