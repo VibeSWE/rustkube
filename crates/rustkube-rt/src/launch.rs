@@ -3790,7 +3790,8 @@ fn bind_source_tags(
 /// Opens every bind source beneath the pinned `--volume-root` and clones each
 /// into a detached mount tree while still in `vroot`'s mount namespace.
 /// When `userns_fd` is `Some`, each volume clone is atomically idmapped with
-/// `mount_setattr(MOUNT_ATTR_IDMAP | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOSUID [| MOUNT_ATTR_RDONLY])`.
+/// `mount_setattr(MOUNT_ATTR_IDMAP | MOUNT_ATTR_NODEV | MOUNT_ATTR_NOSUID)`;
+/// `ro` comes last, in [`apply_bind_mounts`] (F-265).
 ///
 /// `mountPropagation` ([`LaunchMount::propagation`]) is NOT mutated on the
 /// detached clone (Linux >= 6.16 rejects propagation changes on detached
@@ -3846,10 +3847,10 @@ fn prepare_bind_mounts(
         let source = bind_source_tags(m, fd.as_fd(), host_mountinfo.as_deref())?;
         let tree = match userns_fd {
             Some(ufd) => {
-                let mut attrs = sys::MOUNT_ATTR_NODEV | sys::MOUNT_ATTR_NOSUID;
-                if m.read_only {
-                    attrs |= sys::MOUNT_ATTR_RDONLY;
-                }
+                // F-265: never `ro` here: mount points of volumes nested
+                // inside this one are created after it is attached, and
+                // `apply_bind_mounts` makes it read-only last.
+                let attrs = sys::MOUNT_ATTR_NODEV | sys::MOUNT_ATTR_NOSUID;
                 let what = format!(
                     "idmapped volume bind {} -> {}",
                     m.source_root.display(),
@@ -3948,10 +3949,13 @@ fn verify_bind_propagation(
 /// once more on the detached tree, then `move_mount` below the private
 /// rootfs bind, which keeps the tree's own peer-group relation) and then
 /// [`harden_volume_tree`]ed: its root **and every nested submount** gets
-/// [`pod_volume_attrs`] (`nodev,nosuid`, plus `ro` when requested); the
+/// [`pod_volume_attrs`] (`nodev,nosuid`); the
 /// root's effective flags are verified on the attached fd and its
 /// peer-group relation to the source is proven from the trusted
-/// `mountinfo` ([`check_propagation_tags`]). Finally every
+/// `mountinfo` ([`check_propagation_tags`]). Once every bind is attached
+/// (so mount points of volumes nested inside a read-only volume could be
+/// created, F-265), each read-only volume's own mounts are remounted `ro`
+/// and verified through its pinned fd. Finally every
 /// destination must still resolve to exactly its own attached mount
 /// (mount-id equality): nothing shadowed, nothing redirected.
 fn apply_bind_mounts(
@@ -4024,13 +4028,16 @@ fn apply_bind_mounts(
                 tree.attach(&target, propagation)?
             }
         };
+        // F-265: `nodev,nosuid` (and the forced kernel pseudo-fs `ro`) now,
+        // the requested `ro` only once every bind is attached: a volume
+        // nested inside this one needs its mount point created first.
         let mode = VolumeMode {
-            read_only: m.read_only,
+            read_only: false,
             harden_kernel_fs,
             devices: m.devices,
         };
-        let tree_ids = harden_volume_tree(fd.as_fd(), mount_id, mi, mode)?;
-        verify_volume_flags(&fd, m.read_only, m.devices)?;
+        let tree_ids = harden_volume_tree(fd.as_fd(), mount_id, mi, mode, None)?;
+        verify_volume_flags(&fd, false, m.devices)?;
         verify_bind_propagation(m, src.source, mount_id, mi)?;
         applied.push(AppliedMount {
             index: i,
@@ -4040,6 +4047,21 @@ fn apply_bind_mounts(
             devices: m.devices,
             tree_ids,
         });
+    }
+    // F-265 (runc `finalizeRootfs` ordering): read-only last. Every mount
+    // point, including those of volumes nested inside a read-only volume
+    // (K3s CoreDNS `/etc/coredns/custom` inside `/etc/coredns`), now exists;
+    // each read-only volume's own mounts (`tree_ids`: its root and the
+    // submounts its recursive clone carried, never a later bind attached
+    // beneath it) are remounted `ro` and verified through the pinned fd.
+    for a in applied.iter().filter(|a| a.read_only) {
+        let mode = VolumeMode {
+            read_only: true,
+            harden_kernel_fs,
+            devices: a.devices,
+        };
+        harden_volume_tree(a.fd.as_fd(), a.mount_id, mi, mode, Some(&a.tree_ids))?;
+        verify_volume_flags(&a.fd, true, a.devices)?;
     }
     for a in &applied {
         let m = mounts.get(a.index).ok_or_else(|| bad("mount index"))?;
@@ -4252,11 +4274,16 @@ pub fn volume_mount_hardened_for_devices(
 /// `/dev`, [`check_launch_devices`]) `nodev` is not added — `nosuid` (and
 /// `ro`) still are on every mount of the tree; `devices` together with
 /// `harden_kernel_fs` (a non-privileged container) is refused outright.
+///
+/// `only` restricts the pass to those mount ids (the read-only-last pass of
+/// [`apply_bind_mounts`], F-265: binds attached beneath the volume later are
+/// not part of it and keep their own mode).
 fn harden_volume_tree(
     root: BorrowedFd<'_>,
     root_id: u64,
     mi: &OwnedFd,
     mode: VolumeMode,
+    only: Option<&[u64]>,
 ) -> io::Result<Vec<u64>> {
     use rk_mount::Errno;
     use rustix::fs::{Mode, OFlags, StatVfsMountFlags};
@@ -4278,7 +4305,10 @@ fn harden_volume_tree(
     let mut ids = Vec::new();
     let mut forced_ro_ids = Vec::new();
     let info = step("read trusted mountinfo", read_trusted_mountinfo(mi))?;
-    let tree = mounts_under(&info, &canon);
+    let mut tree = mounts_under(&info, &canon);
+    if let Some(only) = only {
+        tree.retain(|t| only.contains(&t.id));
+    }
     if !tree.iter().any(|t| t.id == root_id) {
         return Err(bad(
             "attached pod volume is missing from the trusted mountinfo",
@@ -8594,6 +8624,144 @@ mod tests {
             !host.intersects(F::NODEV | F::NOSUID | F::RDONLY),
             "{host:?}"
         );
+    }
+
+    /// F-265: volumes mounted **inside** a read-only volume (stock K3s
+    /// CoreDNS mounts the optional `coredns-custom` ConfigMap at
+    /// `/etc/coredns/custom`, inside the read-only `/etc/coredns` ConfigMap)
+    /// must attach: a nested read-only ConfigMap, a writable emptyDir, a
+    /// read-only Secret and a file target (`subPath`), requested before their
+    /// parent. Every mount point is created while the parent is still
+    /// writable and `ro` is applied last (runc's `finalizeRootfs` ordering),
+    /// so the parent ends up read-only to the container all the same, and
+    /// the writable child stays writable.
+    ///
+    /// Privileged (real mounts); runs as root (skipped otherwise unless
+    /// `RK_REQUIRE_PRIVILEGED=1`), beneath a private self-bind of the
+    /// scratch directory, lazily detached at the end.
+    #[test]
+    fn volumes_nested_in_a_read_only_volume_attach_and_the_parent_stays_read_only() {
+        use rustix::fs::StatVfsMountFlags as F;
+        struct Detach(PathBuf, bool);
+        impl Drop for Detach {
+            fn drop(&mut self) {
+                if self.1 && rustix::mount::unmount(&self.0, UnmountFlags::DETACH).is_err() {
+                    return; // never recurse into a still-mounted tree
+                }
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        if !rustix::process::geteuid().is_root() {
+            assert_ne!(
+                std::env::var("RK_REQUIRE_PRIVILEGED").as_deref(),
+                Ok("1"),
+                "requires root (mounts)"
+            );
+            println!("skipped: requires root (real mounts)");
+            return;
+        }
+        let mut base = Detach(scratch("nested-ro"), false);
+        rustix::mount::mount_bind(&base.0, &base.0).unwrap();
+        base.1 = true;
+        rustix::mount::mount_change(
+            &base.0,
+            MountPropagationFlags::PRIVATE | MountPropagationFlags::REC,
+        )
+        .unwrap();
+        let vroot = base.0.join("pods");
+        let vol = |name: &str, file: &str, body: &[u8]| {
+            let d = vroot.join("u1/volumes").join(name);
+            std::fs::create_dir_all(&d).unwrap();
+            if !file.is_empty() {
+                std::fs::write(d.join(file), body).unwrap();
+            }
+            d
+        };
+        let coredns = vol(
+            "coredns",
+            "Corefile",
+            b".:53 { forward . /etc/resolv.conf }\n",
+        );
+        let custom = vol("coredns-custom", "a.server", b"example.org:53 {}\n");
+        let scratch_dir = vol("scratch", "", b"");
+        let secret = vol("secret", "token", b"s3cret\n");
+        let single = vol("single", "single.conf", b"one file\n");
+        let rootfs = base.0.join("rootfs");
+        std::fs::create_dir_all(rootfs.join("etc")).unwrap();
+
+        let pin = PinnedVolumeRoot::pin(&vroot).unwrap();
+        let mount = |src: &Path, sub: &str, dst: &str, ro: bool| LaunchMount {
+            container_path: PathBuf::from(dst),
+            read_only: ro,
+            ..lm(src, sub)
+        };
+        // Children first: the ordering must still attach the parent first.
+        let mounts = [
+            mount(&custom, "", "/etc/coredns/custom", true),
+            mount(&scratch_dir, "", "/etc/coredns/scratch", false),
+            mount(&secret, "", "/etc/coredns/secret", true),
+            mount(&single, "single.conf", "/etc/coredns/single.conf", true),
+            mount(&coredns, "", "/etc/coredns", true),
+        ];
+        let mi = open_trusted_mountinfo().unwrap();
+        let mut staged = prepare_bind_mounts(Some(&pin), &mounts, &mut [], None).unwrap();
+        let rootfd = rustix::fs::open(&rootfs, PIN_DIR, rustix::fs::Mode::empty()).unwrap();
+        let applied = apply_bind_mounts(rootfd.as_fd(), &mounts, &mut staged, None, &mi, true)
+            .expect("F-265: volumes nested inside a read-only volume must attach");
+        assert_eq!(applied.len(), mounts.len());
+
+        let etc = rootfs.join("etc/coredns");
+        assert_eq!(
+            std::fs::read(etc.join("Corefile")).unwrap(),
+            b".:53 { forward . /etc/resolv.conf }\n"
+        );
+        assert_eq!(
+            std::fs::read(etc.join("custom/a.server")).unwrap(),
+            b"example.org:53 {}\n"
+        );
+        assert_eq!(
+            std::fs::read(etc.join("secret/token")).unwrap(),
+            b"s3cret\n"
+        );
+        assert_eq!(
+            std::fs::read(etc.join("single.conf")).unwrap(),
+            b"one file\n"
+        );
+        // The container can never write into the read-only parent, nor into
+        // any read-only child; the writable emptyDir stays writable.
+        for (rel, ro) in [
+            ("", true),
+            ("custom", true),
+            ("secret", true),
+            ("single.conf", true),
+            ("scratch", false),
+        ] {
+            let p = etc.join(rel);
+            let f = rustix::fs::statvfs(&p).unwrap().f_flag;
+            assert!(
+                f.contains(F::NODEV | F::NOSUID),
+                "/etc/coredns/{rel}: {f:?}"
+            );
+            assert_eq!(f.contains(F::RDONLY), ro, "/etc/coredns/{rel}: {f:?}");
+            let w = if rel == "single.conf" {
+                std::fs::OpenOptions::new().append(true).open(&p).map(drop)
+            } else {
+                std::fs::write(p.join("probe"), b"x")
+            };
+            if ro {
+                let e = w.expect_err(&format!("/etc/coredns/{rel} must be read-only"));
+                assert_eq!(e.raw_os_error(), Some(30), "/etc/coredns/{rel}: {e}");
+            } else {
+                w.unwrap();
+            }
+        }
+        let e = std::fs::create_dir(etc.join("new-dir")).unwrap_err();
+        assert_eq!(
+            e.raw_os_error(),
+            Some(30),
+            "mkdir in the read-only parent: {e}"
+        );
+        assert_eq!(std::fs::read(scratch_dir.join("probe")).unwrap(), b"x");
     }
 
     /// `--mount` opts carry `mountPropagation` (canonical order; `None`
