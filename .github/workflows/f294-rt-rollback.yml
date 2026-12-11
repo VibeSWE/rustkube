@@ -5,7 +5,11 @@
 # server N adopts the live runtime and rt is killed so the anchor respawns it from N against the SAME run dir and
 # journal. Cases: journal_open, node_ready, plain_survives, privileged, procmount, apparmor (see the fixture).
 #
-# A run entry is {"id", "new_sha","new_sha256","new_from_run", "old_sha","old_sha256","old_from_run", "expect_fail"}:
+# A run entry is {"id", "mode", "new_sha","new_sha256","new_from_run", "old_sha","old_sha256","old_from_run",
+# "expect_fail"}:
+#   mode              "selfexe" (default; the shipped single binary: package replacement, server N adopts the
+#                     N+1 runtime (skew leg), then the anchor dies and a fresh rt N opens the N+1 journal (cold
+#                     leg)) or "siblings" (stress: --runtime-bin-dir, rt N replays under the live N+1 anchor);
 #   *_sha / *_sha256  commit and rustkube sha256 of N+1 (new) and N (old). Bytes are an RC reproduce (release,
 #                     --locked, rustc 1.100.1 as root, CARGO_HOME=/root/.cargo, CARGO_INCREMENTAL=0, as in
 #                     f285-forward-fixture.yml) that FAILS unless the binary's sha256 matches;
@@ -54,6 +58,10 @@ on:
         description: "\"\" = all cases pass; comma-separated case ids = negative control; report"
         required: false
         default: ""
+      mode:
+        description: "selfexe (the gate) or siblings (stress)"
+        required: false
+        default: "selfexe"
 
 permissions:
   contents: read
@@ -78,17 +86,18 @@ jobs:
         run: |
           set -euo pipefail
           if [ "$GITHUB_EVENT_NAME" = workflow_dispatch ]; then
-            runs=$(echo "$IN" | jq -c '[{id, new_sha, new_sha256, new_from_run, old_sha, old_sha256, old_from_run, expect_fail}]')
+            runs=$(echo "$IN" | jq -c '[{id, mode, new_sha, new_sha256, new_from_run, old_sha, old_sha256, old_from_run, expect_fail}]')
           else
             [ -f .github/f294-runs.json ] || { echo "::error::a t3/f294-run-* branch must add .github/f294-runs.json"; exit 1; }
             runs=$(jq -c . .github/f294-runs.json)
           fi
-          runs=$(echo "$runs" | jq -c 'map(.expect_fail //= "" | .new_from_run //= "" | .old_from_run //= "")')
+          runs=$(echo "$runs" | jq -c 'map(.expect_fail //= "" | .new_from_run //= "" | .old_from_run //= "" | .mode //= "selfexe")')
           echo "$runs" | jq -e 'type == "array" and length > 0 and all(.[];
             (.id|test("^[a-z0-9][a-z0-9._-]{0,31}$"))
             and (.new_sha|test("^[0-9a-f]{40}$")) and (.old_sha|test("^[0-9a-f]{40}$"))
             and (.new_sha256|test("^[0-9a-f]{64}$")) and (.old_sha256|test("^[0-9a-f]{64}$"))
             and (.new_from_run|test("^[0-9]*$")) and (.old_from_run|test("^[0-9]*$"))
+            and (.mode|test("^(selfexe|siblings)$"))
             and (.expect_fail|test("^(report|[a-z_]+(,[a-z_]+)*)?$")))
             and ([.[].id] | length == (unique | length))' >/dev/null \
             || { echo "::error::invalid run entries: $runs"; exit 1; }
@@ -180,7 +189,7 @@ jobs:
           retention-days: 5
 
   proof:
-    name: rollback ${{ matrix.id }} (expect_fail=${{ matrix.expect_fail || 'none' }})
+    name: rollback ${{ matrix.id }} ${{ matrix.mode }} (expect_fail=${{ matrix.expect_fail || 'none' }})
     needs: [plan, build]
     if: always() && needs.plan.result == 'success'
     runs-on: ubuntu-24.04
@@ -217,9 +226,15 @@ jobs:
           br=$(dpkg -L containernetworking-plugins | grep -E '/bridge$' | head -1); [ -n "$br" ]
           echo "CNI_BIN_DIR=$(dirname "$br")" >> "$GITHUB_ENV"
           file -L /bin/busybox | grep -q static; uname -r
+          # The pinned upstream kubectl 1.37 (exec probes), sha256 from tools/kubectl-skew-harness/versions.json.
+          read -r url sum < <(jq -r '.kubectl["1.37"].artifacts["linux/amd64"] | "\(.url) \(.sha256)"' tools/kubectl-skew-harness/versions.json)
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/kubectl" "$url"
+          echo "$sum  $RUNNER_TEMP/kubectl" | sha256sum -c --quiet
+          chmod 0755 "$RUNNER_TEMP/kubectl"
       - name: Run the fixture
         run: |
-          sudo python3 tools/f294-rt-rollback-fixture/fixture.py run --new "$PWD/kit/new/rustkube" \
+          sudo python3 tools/f294-rt-rollback-fixture/fixture.py run --mode "${{ matrix.mode }}" \
+            --kubectl "$RUNNER_TEMP/kubectl" --new "$PWD/kit/new/rustkube" \
             --old "$PWD/kit/old/rustkube" --work /var/lib/rk-f294 --cni-bin-dir "$CNI_BIN_DIR" \
             --expect-fail "${{ matrix.expect_fail }}" 2>&1 | tee "$RUNNER_TEMP/f294-report.txt"
           exit "${PIPESTATUS[0]}"
