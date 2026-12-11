@@ -3,9 +3,10 @@
 # user AFTER proof.sh, on the cluster it leaves running (HA voters rkA-rkC + workers rkD/rkE, single-node rkF).
 # Real CoreDNS (the add-on image) serves a K3s-migrated layout: the Corefile gains a top-level
 # `import $DIR/*.server` and the Deployment mounts the optional ConfigMap kube-system/coredns-custom at $DIR.
-# DIR is /etc/coredns-custom by default; CDI_K3S_NESTED=1 uses K3s's own /etc/coredns/custom, nested inside the
-# /etc/coredns ConfigMap mount (rc9: rustkube-rt cannot create that nested mount point, "mkdirat mount target:
-# Read-only file system", so the CoreDNS pod never starts; RustKube follows either mount the same way). Its a.server is a forward-only `cluster.local:53` block that shadows the cluster domain;
+# DIR is K3s's own /etc/coredns/custom, nested inside the read-only /etc/coredns ConfigMap mount (F-265: before
+# e7c63653 rustkube-rt could not create that mount point, "mkdirat mount target: Read-only file system", and the
+# CoreDNS pod never started); CDI_K3S_NESTED=0 uses a non-nested /etc/coredns-custom instead (RustKube's
+# publication follows either mount the same way). Its a.server is a forward-only `cluster.local:53` block that shadows the cluster domain;
 # its b.server has a nested `import` (which RustKube does not follow) and an unrelated block.
 # For the HA cluster (publication on a controller-manager term change: the lease holder is stopped, then
 # restarted) and the single-node server (publication at startup: the server is restarted), each:
@@ -35,7 +36,7 @@ VOTERS=(rkA rkB rkC)
 EXPECTED_CHECKS=10
 FAILS=0
 EV=coredns.rk-corefile-routing-unchecked
-DIR=/etc/coredns-custom; [ "${CDI_K3S_NESTED:-0}" = 1 ] && DIR=/etc/coredns/custom
+DIR=/etc/coredns/custom; [ "${CDI_K3S_NESTED:-1}" = 0 ] && DIR=/etc/coredns-custom
 on() { local n=$1; shift; ssh -o BatchMode=yes -o ConnectTimeout=10 "$n" "$@"; }
 API=""
 k() { "$KIT/kubectl" --kubeconfig "$KIT/admin.kubeconfig" --request-timeout=20s ${API:+--server "https://$API:6443"} "$@"; }
