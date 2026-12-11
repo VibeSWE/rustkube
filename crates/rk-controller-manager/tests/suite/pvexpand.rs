@@ -174,11 +174,16 @@ async fn migrated_in_tree_claim_is_handed_to_its_csi_resizer() {
         resizer(&server, "grown").as_deref() == Some("ebs.csi.aws.com")
     })
     .await;
-    assert!(expanding_event(
-        &server,
-        "grown",
-        "CSI migration enabled for kubernetes.io/aws-ebs; waiting for external resizer to expand the pvc"
-    ));
+    // The Event is recorded before the annotation is written, but it reaches
+    // the API asynchronously (the recorder), so it may land after it.
+    eventually(&server, NS, "migration Event", || {
+        expanding_event(
+            &server,
+            "grown",
+            "CSI migration enabled for kubernetes.io/aws-ebs; waiting for external resizer to expand the pvc",
+        )
+    })
+    .await;
     consistently("others untouched", Duration::from_millis(500), || {
         resizer(&server, "same").is_none() && resizer(&server, "rebound").is_none()
     })
