@@ -23,10 +23,15 @@
 //!   workers racing for one volume lose with `Conflict` and retry.
 //! * [`PvKey::PendingClaims`] retries every unbound claim when a volume
 //!   becomes available or a class changes (upstream's periodic resync).
-//! * A claim naming a StorageClass that is not (yet) cached, or whose
-//!   class carries an unrecognised `volumeBindingMode`, is never matched
-//!   statically: it stays `Pending` until the class is known (a
-//!   `WaitForFirstConsumer` class seen late must not bind immediately).
+//! * A claim naming a StorageClass the cache does not hold is resolved with
+//!   a live quorum `GET` of the class before any static match: a class that
+//!   exists (the informer lags) is used with its real binding mode, so a
+//!   `WaitForFirstConsumer` class seen late never binds immediately; a class
+//!   that does not exist at all binds `Immediate`, exactly like upstream
+//!   `IsDelayBindingMode` (`NotFound` → not delayed), which static PVs with a
+//!   class name but no StorageClass object (`manual`, the e2e storage suite's
+//!   per-namespace class) rely on. A class with an unrecognised
+//!   `volumeBindingMode` is never matched statically.
 //! * A volume is released only after its claim is proven gone: a cache
 //!   miss or a cached claim with another UID is confirmed with a live
 //!   quorum `GET` first.
@@ -113,11 +118,12 @@ fn volume_satisfies_claim(pv: &PersistentVolume, pvc: &PersistentVolumeClaim) ->
 /// Binding mode of a claim's class as far as the caches know it.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ClassMode {
-    /// Empty class name, or a cached class with `Immediate` (or unset).
+    /// Empty class name, a class with `Immediate` (or unset), or a class
+    /// name with no StorageClass object (confirmed by a live `GET`).
     Immediate,
     /// A cached `WaitForFirstConsumer` class.
     Delay,
-    /// Class not cached, or an unrecognised binding mode: defer.
+    /// An unrecognised binding mode: defer.
     Unknown,
 }
 
@@ -203,38 +209,73 @@ where
         Ok(ctrl)
     }
 
-    /// The claim's class (if cached) and its binding mode. When
+    /// The claim's class and its binding mode. When
     /// `spec.storageClassName` is `None` (omitted, and no beta annotation),
     /// resolves to the effective default `StorageClass` (upstream
     /// `pkg/volume/util/storageclass.go` `GetDefaultClass`: newest
     /// `creationTimestamp`, ties broken by smallest name); an explicit
-    /// `Some("")` opts out and resolves to no class.
-    fn class_of(&self, pvc: &PersistentVolumeClaim) -> (Option<Arc<ClassObj>>, ClassMode) {
+    /// `Some("")` opts out and resolves to no class. A named class the
+    /// cache misses is read live ([`Self::live_class`]).
+    ///
+    /// # Errors
+    /// The live `GET` failed with anything but `NotFound`.
+    async fn class_of(
+        &self,
+        pvc: &PersistentVolumeClaim,
+    ) -> Result<(Option<Arc<ClassObj>>, ClassMode), ControllerError> {
         if claim_wants_default_class(pvc) {
             let classes = self.classes.list_all();
             let best_name = default_storage_class(classes.iter().map(|c| &c.0))
                 .map(|sc| sc.metadata.name.as_str());
-            return match best_name
-                .and_then(|name| classes.iter().find(|c| c.metadata.name == name))
-                .cloned()
-            {
-                Some(c) => {
-                    let mode = mode_of(&c);
-                    (Some(c), mode)
-                }
-                None => (None, ClassMode::Immediate),
-            };
+            return Ok(
+                match best_name
+                    .and_then(|name| classes.iter().find(|c| c.metadata.name == name))
+                    .cloned()
+                {
+                    Some(c) => {
+                        let mode = mode_of(&c);
+                        (Some(c), mode)
+                    }
+                    None => (None, ClassMode::Immediate),
+                },
+            );
         }
         let name = claim_class(pvc);
         if name.is_empty() {
-            return (None, ClassMode::Immediate);
+            return Ok((None, ClassMode::Immediate));
         }
-        match self.classes.get_cluster(name) {
+        let class = match self.classes.get_cluster(name) {
+            Some(c) => Some(c),
+            None => self.live_class(name).await?.map(Arc::new),
+        };
+        Ok(match class {
             Some(c) => {
                 let mode = mode_of(&c);
                 (Some(c), mode)
             }
-            None => (None, ClassMode::Unknown),
+            // Upstream `IsDelayBindingMode`: a class that does not exist is
+            // not a delayed-binding class.
+            None => (None, ClassMode::Immediate),
+        })
+    }
+
+    /// Live quorum `GET` of a StorageClass the cache misses (`None`: it does
+    /// not exist).
+    async fn live_class(&self, name: &str) -> Result<Option<ClassObj>, ControllerError> {
+        match self
+            .ctx
+            .client
+            .get_typed::<ClassObj>(
+                &self.ctx.request,
+                NamespaceScope::Cluster,
+                name,
+                &GetOptions::default(),
+            )
+            .await
+        {
+            Ok(c) => Ok(Some(c)),
+            Err(e) if e.is_not_found() => Ok(None),
+            Err(e) => Err(client_err(e)),
         }
     }
 
@@ -282,7 +323,7 @@ where
             // and reclaim (delete) that PV once the PVC's finalizers clear.
             return Ok(ReconcileAction::Done);
         }
-        let (class, mode) = self.class_of(pvc);
+        let (class, mode) = self.class_of(pvc).await?;
         // RetroactiveDefaultStorageClass: persist the resolved effective
         // default StorageClass onto unbound claims created with omitted
         // `spec.storageClassName` (both unnamed and named `spec.volumeName`
@@ -308,8 +349,8 @@ where
         };
         if pvc.spec.volume_name.is_empty() {
             if mode == ClassMode::Unknown {
-                // The class (or its mode) is not known yet: binding now
-                // could bind a `WaitForFirstConsumer` claim immediately.
+                // The class's mode is not one this binder knows: binding
+                // now could bind a delayed-binding claim immediately.
                 // A class event re-syncs every pending claim.
                 self.set_claim_phase(pvc, CLAIM_PENDING).await?;
                 return Ok(ReconcileAction::RequeueAfter(PENDING_CLAIM_RESYNC));
