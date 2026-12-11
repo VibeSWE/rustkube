@@ -855,8 +855,12 @@ impl LeafGuard {
     /// back before returning, so a refused launch never leaks an empty leaf.
     ///
     /// F-301: the device policy is attached after the limits and **before**
-    /// the `cgroup.procs` join, so no process ever runs in a non-privileged
-    /// leaf without its device cgroup; an attach failure fails the launch.
+    /// the `cgroup.procs` join, so every process of a non-privileged leaf
+    /// runs under it. When the host refuses it (`bpf(2)` blocked by seccomp,
+    /// no `CAP_BPF`, no `CONFIG_CGROUP_BPF`) the container still runs, as before
+    /// F-301: `nodev` on every mount is the device barrier, the applied bits
+    /// lack [`cgroup::applied::DEVICES`] (anything that would drop `nodev`
+    /// must check that bit), and a WARN names the error.
     fn join(
         leaf: &Path,
         limits: &LeafLimits,
@@ -878,8 +882,10 @@ impl LeafGuard {
             let dir = guard.dir.insert(dir);
             let mut f = cgroup::apply_limits_at(dir, limits)?;
             if let DevicePolicy::DefaultDeny(extra) = devices {
-                crate::devcg::attach_default_deny(dir, extra)?;
-                f |= cgroup::applied::DEVICES;
+                match crate::devcg::attach_default_deny(dir, extra) {
+                    Ok(()) => f |= cgroup::applied::DEVICES,
+                    Err(e) => Self::warn_device_cgroup(&e),
+                }
             }
             cgroup::join_procs(dir)?;
             Ok(f)
@@ -891,6 +897,18 @@ impl LeafGuard {
                 Err(e)
             }
         }
+    }
+
+    /// F-301 fallback: the device program could not be attached; the container
+    /// runs with `nodev` on every mount (the pre-F-301 barrier).
+    #[cold]
+    #[inline(never)]
+    fn warn_device_cgroup(e: &io::Error) {
+        let _ = writeln!(
+            io::stderr(),
+            "rustkube-launch: WARN device cgroup unavailable ({e}): the container runs with nodev on \
+         every mount and no device program (allow bpf(2) and BPF_PROG_ATTACH for the runtime)"
+        );
     }
 
     /// Rollback: leave the leaf, kill whatever is in it, remove it.
