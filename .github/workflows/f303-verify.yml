@@ -1,0 +1,47 @@
+# F-303 verify (branch-only, never lands), toolchain 1.100.1.
+name: F-303 verify
+on:
+  push:
+    branches: ["t3/f303-gha-verify*"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "4"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_TARGET_DIR: /mnt/rk-target
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: head
+            sha: 3fdf1743d4c4e12a590ba6b4feb0b6fa7a039c06
+          - leg: control
+            sha: ${{ github.sha }}
+    name: ${{ matrix.leg }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: clippy, rustfmt
+      - run: sudo install -d -m 0755 -o "$(id -u)" -g "$(id -g)" "$CARGO_TARGET_DIR"
+      - if: matrix.leg == 'head'
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked -p rustkube-rt -p rk-kubelet -p rustkube-kubelet-rt -p rustkube-server-node-stream --all-targets -- -D warnings
+      - name: tests
+        continue-on-error: ${{ matrix.leg == 'control' }}
+        run: |
+          set +e; rc=0
+          cargo test --locked -p rk-kubelet --lib -- apparmor node:: || rc=1
+          cargo test --locked -p rk-kubelet --test suite -- apparmor restart || rc=1
+          cargo test --locked -p rustkube-server-node-stream --lib || rc=1
+          exit $rc
