@@ -1,0 +1,276 @@
+# Mutation testing (cargo-mutants) on the crates where a surviving mutant means an untested
+# security, durability or API-result decision. Crates, shard counts and the recorded survivors
+# live in tools/mutants/baseline.json; noise filters (generated code, Display, metrics) in
+# .cargo/mutants.toml.
+#
+#  * pull_request touching a baseline crate: only the mutants in the PR's changed lines
+#    (`--in-diff`), time-boxed; the job fails if any of them survives.
+#  * weekly (and on dispatch): every mutant of every baseline crate, sharded; the ratchet job
+#    fails only if a crate has MORE survivors than tools/mutants/baseline.json records. The
+#    `baseline` artifact is the regenerated file: commit it to lower the baseline.
+#
+# The same file lives on main and on t3/wave5-batch. Scheduled runs use the default branch's
+# copy: when the triggering ref lacks tools/mutants (main before wave5 merges) the run tests
+# t3/wave5-batch instead (or the `ref` input).
+#
+# Dispatch: gh workflow run mutants.yml --ref main            (all crates)
+#           gh workflow run mutants.yml --ref main -f crates="rk-authz-eval rk-wal"
+name: Mutation testing
+
+on:
+  pull_request:
+    paths:   # keep in step with the crates in tools/mutants/baseline.json (test_unit checks)
+      - "crates/rk-authz/src/**"
+      - "crates/rk-authz-eval/src/**"
+      - "crates/rk-netpol/src/**"
+      - "crates/rk-netpol-nft/src/**"
+      - "crates/rk-proxy-model/src/**"
+      - "crates/rk-store-api/src/**"
+      - "tools/mutants/**"
+      - ".cargo/mutants.toml"
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag or SHA to test (empty = this ref, or t3/wave5-batch if this ref lacks tools/mutants)"
+        type: string
+        default: ""
+      crates:
+        description: "Space-separated subset of the baseline crates (empty = all)"
+        type: string
+        default: ""
+  schedule:
+    - cron: "0 3 * * 0"   # Sunday 03:00 UTC
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutants-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_TERM_COLOR: never
+  CM_VERSION: "27.1.0"
+  CM_SHA256: "dfe6dc37d0342c891d2829b5a695aa57c2d0edecef7e7d0399a30cc6e206411e"
+
+jobs:
+  in-diff:
+    name: Mutants in the PR diff
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-mutants (sha256-pinned release binary)
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o cm.tgz "https://github.com/sourcefrog/cargo-mutants/releases/download/v${CM_VERSION}/cargo-mutants-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${CM_SHA256}  cm.tgz" | sha256sum -c -
+          tar -xzf cm.tgz -C "$HOME/.cargo/bin" cargo-mutants && rm cm.tgz
+
+      - name: Mutants in changed lines (75 min box)
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          CARGO_INCREMENTAL: "1"
+        run: |
+          set +e -u
+          mkdir -p res/pr--0
+          [ -f tools/mutants/baseline.json ] || { echo "this ref lacks tools/mutants: nothing to gate"; exit 0; }
+          git diff "$BASE_SHA"...HEAD -- '*.rs' > pr.diff
+          pkgs=()
+          for c in $(python3 -I -c 'import json;print(" ".join(json.load(open("tools/mutants/baseline.json"))["crates"]))'); do
+            grep -q "^+++ b/crates/$c/src/" pr.diff && pkgs+=(-p "$c")
+          done
+          if [ ${#pkgs[@]} -eq 0 ]; then echo "no baseline crate source changed"; exit 0; fi
+          echo "testing ${pkgs[*]}"
+          CARGO_BUILD_JOBS=2 timeout -s INT -k 120 75m cargo mutants "${pkgs[@]}" --in-diff pr.diff -j 2 --output res/pr--0
+          rc=$?
+          echo "cargo-mutants exit $rc (2 = survivors, 3 = timeouts, 124 = time box)"
+          python3 -I tools/mutants/ratchet.py diff-gate --results res > gate.txt
+          gate=$?
+          tee -a "$GITHUB_STEP_SUMMARY" < gate.txt
+          case $rc in
+            0|2|3) ;;
+            124) echo "::warning::time box hit: only the mutants tested so far were judged" ;;
+            *) echo "::error::cargo-mutants could not run (exit $rc): see the log artifact"; exit 1 ;;
+          esac
+          exit "$gate"
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutants-pr
+          path: res/
+          if-no-files-found: ignore
+          retention-days: 14
+
+  plan:
+    name: Resolve ref + plan shards
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      ok: ${{ steps.ref.outputs.ok }}
+      sha: ${{ steps.ref.outputs.sha }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Checkout (triggering ref)
+        uses: actions/checkout@v4
+
+      - name: Resolve the ref under test
+        id: ref
+        env:
+          IN_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          need="tools/mutants/ratchet.py tools/mutants/baseline.json .cargo/mutants.toml"
+          has_all() { local s=$1 f; for f in $need; do git cat-file -e "$s:$f" 2>/dev/null || return 1; done; }
+          want=$IN_REF
+          if [ -z "$want" ]; then
+            if has_all HEAD; then want=$GITHUB_SHA
+            else want=t3/wave5-batch; echo "::notice::${GITHUB_REF_NAME} lacks tools/mutants: testing t3/wave5-batch"; fi
+          fi
+          git fetch --no-tags --depth 1 origin "$want"
+          sha=$(git rev-parse FETCH_HEAD)
+          ok=true
+          has_all "$sha" || { echo "::warning::$want ($sha) lacks tools/mutants: skipping"; ok=false; }
+          { echo "ok=$ok"; echo "sha=$sha"; } >> "$GITHUB_OUTPUT"
+
+      - name: Plan
+        id: plan
+        if: steps.ref.outputs.ok == 'true'
+        env:
+          SHA: ${{ steps.ref.outputs.sha }}
+          CRATES: ${{ inputs.crates }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/m" && git archive "$SHA" tools/mutants | tar -x -C "$RUNNER_TEMP/m"
+          m=$(python3 -I "$RUNNER_TEMP/m/tools/mutants/ratchet.py" plan --baseline "$RUNNER_TEMP/m/tools/mutants/baseline.json" --crates "$CRATES")
+          [ "$m" != "[]" ] || { echo "no crates selected"; exit 1; }
+          echo "matrix=$m" >> "$GITHUB_OUTPUT"
+
+  shard:
+    name: ${{ matrix.crate }} ${{ matrix.shard }}/${{ matrix.shards }}
+    needs: plan
+    if: needs.plan.outputs.ok == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      max-parallel: 6
+      matrix:
+        include: ${{ fromJSON(needs.plan.outputs.matrix) }}
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.plan.outputs.sha }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install cargo-mutants (sha256-pinned release binary)
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o cm.tgz "https://github.com/sourcefrog/cargo-mutants/releases/download/v${CM_VERSION}/cargo-mutants-x86_64-unknown-linux-gnu.tar.gz"
+          echo "${CM_SHA256}  cm.tgz" | sha256sum -c -
+          tar -xzf cm.tgz -C "$HOME/.cargo/bin" cargo-mutants && rm cm.tgz
+
+      - name: Pre-warm the test build
+        env:
+          CRATE: ${{ matrix.crate }}
+          CARGO_INCREMENTAL: "1"
+        run: cargo test --locked -p "$CRATE" --tests --no-run
+
+      - name: Mutants (300 min box)
+        env:
+          CRATE: ${{ matrix.crate }}
+          SHARD: ${{ matrix.shard }}/${{ matrix.shards }}
+          OUT: res/${{ matrix.crate }}--${{ matrix.shard }}
+          CARGO_INCREMENTAL: "1"
+          # Two mutants build and test at once (-j 2): cap rustc and test-thread
+          # parallelism per mutant so the pair stays inside the runner's memory
+          # (a runner lost to memory pressure leaves no artifact).
+          CARGO_BUILD_JOBS: "2"
+          RUST_TEST_THREADS: "2"
+        run: |
+          # cargo-mutants exits 2 when a mutant survives: the ratchet job judges, not this step.
+          set +e -u -o pipefail
+          mkdir -p "$OUT"
+          # Memory / disk trail in the log, so a lost runner still says why.
+          ( while sleep 120; do echo "[mon] $(free -m | awk '/Mem/{print $3 "/" $2 " MiB used"}'), $(df -h / | awk 'NR==2{print $4 " disk free"}')"; done ) &
+          mon=$!
+          timeout -s INT -k 120 300m cargo mutants -p "$CRATE" --shard "$SHARD" --sharding round-robin \
+            -j 2 --copy-target=true --output "$OUT" 2>&1 | tail -n 200
+          echo "cargo-mutants exit ${PIPESTATUS[0]} (2 = survivors, 3 = timeouts, 124 = time box)"
+          kill "$mon"
+          rm -rf "$OUT/mutants.out/log" "$OUT/mutants.out.old"
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mutants-${{ matrix.crate }}--${{ matrix.shard }}
+          path: res/
+          retention-days: 30
+
+  ratchet:
+    name: Missed-mutant ratchet
+    needs: [plan, shard]
+    if: always() && needs.plan.outputs.ok == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Fetch the ratchet at the tested ref
+        env:
+          SHA: ${{ needs.plan.outputs.sha }}
+        run: |
+          set -euo pipefail
+          git init -q m && cd m
+          git fetch -q --no-tags --depth 1 "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}" "$SHA"
+          git checkout -q FETCH_HEAD -- tools/mutants
+
+      - name: Download shard results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: mutants-*
+          path: res
+          merge-multiple: true
+
+      - name: Check + regenerate the baseline
+        env:
+          CRATES: ${{ inputs.crates }}
+        run: |
+          set +e -u
+          cp m/tools/mutants/baseline.json baseline.json
+          python3 -I m/tools/mutants/ratchet.py update --baseline baseline.json --results res
+          python3 -I m/tools/mutants/ratchet.py check --baseline m/tools/mutants/baseline.json --results res \
+            ${CRATES:+--crates "$CRATES"} > report.txt
+          rc=$?
+          cat report.txt
+          { echo "### Missed-mutant ratchet"; echo '```'; cat report.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit "$rc"
+
+      - name: Upload the regenerated baseline
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: baseline
+          path: |
+            baseline.json
+            report.txt
+          retention-days: 30
