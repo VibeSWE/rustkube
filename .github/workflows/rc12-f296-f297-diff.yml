@@ -1,0 +1,83 @@
+# Branch-only (never lands): F-296 / F-297 minimal inputs (W5a property-test reds in the rc12 ws evidence)
+# run against upstream Kubernetes (kind) and the sha-verified rc11 and rc12 release bytes (the F-285 runs'
+# f285-bin-<id> artifacts), to tell product bug vs test-model bug and pre-existing vs regression.
+name: rc12 F-296/F-297 diff
+on:
+  push:
+    branches: ["t3/rc12-f296-f297-diff*"]
+permissions:
+  contents: read
+  actions: read
+env:
+  KUBECTL_SHA256: 9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c
+  KIND_VER: v0.33.0
+  KIND_SHA256: aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+jobs:
+  probe:
+    name: probe ${{ matrix.id }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { id: upstream, run: "", sha256: "" }
+          - { id: rc11, run: "48737971090", sha256: e92364c1691ce15cf3282a5b785cdea341e8672f18a1819abd427beb3115a55e }
+          - { id: rc12, run: "48755648569", sha256: 33a3e91c112b83bd07e37768814e42e59358a7fe8130f03af374c79de5c4f62d }
+    steps:
+      - uses: actions/checkout@v4
+      - name: kubectl v1.37.3 (sha256-pinned)
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/kubectl" https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl
+          echo "$KUBECTL_SHA256  $RUNNER_TEMP/kubectl" | sha256sum -c --quiet
+          chmod 0755 "$RUNNER_TEMP/kubectl"
+      - name: RC bytes (sha-verified F-285 artifact)
+        if: matrix.id != 'upstream'
+        uses: actions/download-artifact@v4
+        with:
+          name: f285-bin-${{ matrix.id }}
+          path: kit
+          run-id: ${{ matrix.run }}
+          github-token: ${{ github.token }}
+      - name: Start the API server
+        run: |
+          set -euo pipefail
+          if [ "${{ matrix.id }}" = upstream ]; then
+            curl -fsSL --retry 3 -o "$RUNNER_TEMP/kind" "https://github.com/kubernetes-sigs/kind/releases/download/$KIND_VER/kind-linux-amd64"
+            echo "$KIND_SHA256  $RUNNER_TEMP/kind" | sha256sum -c --quiet; chmod 0755 "$RUNNER_TEMP/kind"
+            "$RUNNER_TEMP/kind" create cluster --name diff --wait 120s --kubeconfig "$RUNNER_TEMP/kc"
+            "$RUNNER_TEMP/kubectl" --kubeconfig "$RUNNER_TEMP/kc" version | tee version.txt
+          else
+            (cd kit && sha256sum -c --quiet SHA256SUMS); [ "$(cut -c1-64 kit/SHA256SUMS)" = "${{ matrix.sha256 }}" ]
+            chmod 0755 kit/rustkube
+            sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+            sudo apt-get update -qq && sudo apt-get install -y -qq containernetworking-plugins >/dev/null
+            ptp=$(dpkg -L containernetworking-plugins | grep -E '/ptp$' | head -1); sudo mkdir -p /opt/cni/bin && sudo ln -sf "$(dirname "$ptp")"/* /opt/cni/bin/
+            sudo bash -c "nohup $PWD/kit/rustkube server > $RUNNER_TEMP/server.stdout 2> $RUNNER_TEMP/server.log &"
+            KC=""
+            for _ in $(seq 1 600); do
+              KC=$(sed -n 's/^next: export KUBECONFIG=\([^ ]*\) && kubectl get nodes$/\1/p' "$RUNNER_TEMP/server.stdout" 2>/dev/null | head -1)
+              [ -z "$KC" ] || break; sleep 0.5
+            done
+            [ -n "$KC" ] || { sudo tail -50 "$RUNNER_TEMP/server.log"; exit 4; }
+            sudo cp "$KC" "$RUNNER_TEMP/kc"; sudo chown "$(id -u)" "$RUNNER_TEMP/kc"
+            for _ in $(seq 1 120); do "$RUNNER_TEMP/kubectl" --kubeconfig "$RUNNER_TEMP/kc" get ns default >/dev/null 2>&1 && break; sleep 1; done
+            { kit/rustkube --version; "$RUNNER_TEMP/kubectl" --kubeconfig "$RUNNER_TEMP/kc" version; } 2>&1 | tee version.txt
+          fi
+      - name: Probe (F-296 step sequence, F-297 8x25 concurrent patches)
+        run: bash tools/rc12-diff/probe.sh "$RUNNER_TEMP/kubectl" "$RUNNER_TEMP/kc" "${{ matrix.id }}" out
+      - name: Probe again (repeat for stability)
+        run: |
+          "$RUNNER_TEMP/kubectl" --kubeconfig "$RUNNER_TEMP/kc" delete ns f296 --wait=true >/dev/null
+          bash tools/rc12-diff/probe.sh "$RUNNER_TEMP/kubectl" "$RUNNER_TEMP/kc" "${{ matrix.id }}-2" out2
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diff-${{ matrix.id }}
+          path: |
+            out
+            out2
+            version.txt
+          retention-days: 14
