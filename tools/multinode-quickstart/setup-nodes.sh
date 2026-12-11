@@ -85,11 +85,14 @@ for M in $NODES; do
   chroot "$R" chown -R rk:rk "$RKH"
   echo "$IP $(cut -d' ' -f1,2 "$R/etc/ssh/ssh_host_ed25519_key.pub")" >> "$S/known_hosts_rk"
   echo "$M $(cut -d' ' -f1,2 "$R/etc/ssh/ssh_host_ed25519_key.pub")" >> "$S/known_hosts_rk"
+  # SystemCallFilter=bpf: nspawn's default seccomp list blocks bpf(2); rustkube-rt attaches a
+  # BPF_CGROUP_DEVICE program to every non-privileged container leaf (F-301) and fails closed without it.
   cat > "/etc/systemd/nspawn/$M.nspawn" <<EOF
 [Exec]
 Boot=yes
 Capability=all
 PrivateUsers=no
+SystemCallFilter=bpf
 [Network]
 Bridge=br-rk
 EOF
