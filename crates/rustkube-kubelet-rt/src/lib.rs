@@ -1857,8 +1857,6 @@ pub fn map_event(
     }))
 }
 
-/// Connects, reporting failures as `NotConnected` so a missing supervisor is
-/// never mistaken for an API-level `NotFound` (which removes treat as success).
 impl Inner {
     /// F-303: whether the connected rt applies `Localhost` `AppArmor`, on a
     /// dedicated connection (an older rt drops the connection the probe
@@ -1929,6 +1927,8 @@ fn read_apparmor_label(pid: i32) -> io::Result<String> {
         .or_else(|_| std::fs::read_to_string(format!("/proc/{pid}/attr/current")))
 }
 
+/// Connects, reporting failures as `NotConnected` so a missing supervisor is
+/// never mistaken for an API-level `NotFound` (which removes treat as success).
 fn connect(socket: &Path) -> io::Result<Client> {
     Client::connect(socket).map_err(|e| connect_err(socket, &e))
 }
