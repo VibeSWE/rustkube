@@ -1591,3 +1591,50 @@ fn cluster_role_without_aggregation_needs_only_coverage() {
         EscalationErrorKind::AggregationRuleRequiresClusterAdmin
     );
 }
+
+/// Upstream `nonResourceURLCovers`: a held URL covers a granted one only when
+/// equal, or when the held one ends in `*` and is a prefix. Holding some URL
+/// never lets a user grant a different one (escalation).
+#[test]
+fn non_resource_url_grants_need_an_equal_or_star_prefix_url() {
+    let mut b = SnapshotBuilder::new();
+    b.add_cluster_role(
+        "url-holder",
+        vec![
+            Rule::new(["get"]).urls(["/healthz", "/apis/*"]),
+            Rule::new(["create", "update"])
+                .groups(["rbac.authorization.k8s.io"])
+                .resources(["clusterroles"]),
+        ],
+    );
+    b.add_binding(BindingSpec::cluster(
+        "url-holder",
+        RoleRefSpec::cluster_role("url-holder"),
+        vec![SubjectSpec::user("u")],
+    ));
+    let snap = b.build();
+    let none: Vec<String> = Vec::new();
+    let user = UserInfo::new("u", &none);
+    let grant = |url: &'static str| {
+        let rules: &'static [Rule] = Box::leak(Box::new([Rule::new(["get"]).urls([url])]));
+        check_role_write(
+            &snap,
+            &snap,
+            user,
+            &RoleWrite {
+                kind: RoleKind::ClusterRole,
+                request_namespace: "",
+                request_name: "",
+                rules,
+                has_aggregation_rule: false,
+            },
+        )
+    };
+    for ok in ["/healthz", "/apis/", "/apis/apps/v1"] {
+        assert!(grant(ok).is_ok(), "{ok}");
+    }
+    for bad in ["/metrics", "/healthz/ready", "/api", "/apis"] {
+        let err = grant(bad).unwrap_err();
+        assert_eq!(err.kind(), EscalationErrorKind::PermissionsNotHeld, "{bad}");
+    }
+}
