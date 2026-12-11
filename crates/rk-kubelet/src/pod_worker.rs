@@ -5149,6 +5149,12 @@ impl<E: KubeletEnv> Worker<E> {
         if !killed {
             return false;
         }
+        // Every container is stopped (upstream `IsPodKnownTerminated`): the
+        // pod no longer counts against other pods' admission, like the
+        // scheduler, which stops counting it once its terminal phase is
+        // published (below, or already by the sync that saw its containers
+        // exit). Its allocation is released by `remove_pod` after cleanup.
+        self.sh.alloc.deactivate(&self.uid);
         let rt = Arc::clone(&self.sh.deps.runtime);
         match rt.list_containers(Some(&self.uid)).await {
             Ok(list) => {

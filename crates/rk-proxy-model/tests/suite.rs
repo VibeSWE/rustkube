@@ -1406,3 +1406,217 @@ proptest! {
         }
     }
 }
+
+/// KEP-2433 safeguard: topology hints are used only when EVERY ready
+/// endpoint carries a zone hint and one of them is for this node's zone;
+/// otherwise every ready endpoint stays a backend (never an empty list).
+#[test]
+fn topology_hints_fall_back_to_all_endpoints_unless_complete_and_matching() {
+    let svc = make_service(
+        "prod",
+        "topo",
+        ServiceSpec {
+            cluster_ip: "10.96.9.2".to_owned(),
+            ports: vec![ServicePort {
+                name: "http".to_owned(),
+                protocol: "TCP".to_owned(),
+                port: 80,
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+    );
+    let port = || {
+        vec![EndpointPort {
+            name: Some("http".to_owned()),
+            protocol: Some("TCP".to_owned()),
+            port: Some(80),
+            app_protocol: None,
+        }]
+    };
+    let be = |last: u8| BackendEndpoint::new(IpAddr::V4(Ipv4Addr::new(10, 244, 0, last)), 80);
+    let cfg = ProxyConfig::for_node("node-a").with_node_zone("z1");
+    let cluster = |eps: Vec<Endpoint>| {
+        let slice = make_slice("prod", "topo-1", "topo", "IPv4", port(), eps);
+        let state = ProxyState::from_snapshots(&cfg, std::slice::from_ref(&svc), &[slice]);
+        state
+            .services
+            .values()
+            .next()
+            .expect("rule")
+            .internal_endpoints
+            .clone()
+    };
+    // One endpoint without hints: hints are ignored.
+    assert_eq!(
+        cluster(vec![
+            ep_zoned("10.244.0.1", "node-a", "z1"),
+            ep_ready("10.244.0.2", Some("node-b")),
+        ]),
+        vec![be(1), be(2)]
+    );
+    // Every endpoint hinted, none for this zone: all endpoints, not none.
+    assert_eq!(
+        cluster(vec![
+            ep_zoned("10.244.0.1", "node-b", "z2"),
+            ep_zoned("10.244.0.2", "node-c", "z3"),
+        ]),
+        vec![be(1), be(2)]
+    );
+    // Complete hints with a match: only this zone's endpoints.
+    assert_eq!(
+        cluster(vec![
+            ep_zoned("10.244.0.1", "node-a", "z1"),
+            ep_zoned("10.244.0.2", "node-b", "z2"),
+        ]),
+        vec![be(1)]
+    );
+}
+
+#[test]
+fn cidr_membership_is_per_family_and_prefix_exact() {
+    let v4 = IpCidr::parse("10.96.0.0/12").expect("v4 cidr");
+    let v6 = IpCidr::parse("fd00:10:96::/112").expect("v6 cidr");
+    let ip = |s: &str| s.parse::<IpAddr>().expect("ip");
+    assert!(v4.contains(ip("10.96.0.1")));
+    assert!(v4.contains(ip("10.111.255.255")));
+    assert!(!v4.contains(ip("10.112.0.0")));
+    assert!(!v4.contains(ip("fd00:10:96::1")));
+    assert!(v6.contains(ip("fd00:10:96::ffff")));
+    assert!(!v6.contains(ip("fd00:10:96::1:0")));
+    assert!(!v6.contains(ip("10.96.0.1")));
+}
+
+/// The NodePort range is inclusive at both ends and must be non-empty and
+/// start above 0; Tailscale CGNAT addresses are dropped from NodePort binds
+/// only when asked.
+#[test]
+fn node_port_range_validation_and_cgnat_exclusion() {
+    let cfg = ProxyConfig::for_node("node-a");
+    let (min, max) = cfg.node_port_range;
+    cfg.validate().expect("default config");
+    assert_eq!(cfg.validate_node_port(i32::from(min)).expect("min"), min);
+    assert_eq!(cfg.validate_node_port(i32::from(max)).expect("max"), max);
+    assert!(cfg.validate_node_port(i32::from(max) + 1).is_err());
+    for (lo, hi) in [(0, 100), (200, 100)] {
+        assert!(
+            ProxyConfig::for_node("n")
+                .with_node_port_range(lo, hi)
+                .validate()
+                .is_err(),
+            "({lo}, {hi})"
+        );
+    }
+    ProxyConfig::for_node("n")
+        .with_node_port_range(100, 100)
+        .validate()
+        .expect("a one-port range");
+
+    let mut cfg = ProxyConfig::for_node("node-a");
+    let cgnat = IpAddr::V4(Ipv4Addr::new(100, 64, 0, 1));
+    let lan = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10));
+    cfg.node_port_addresses = vec![cgnat, lan];
+    cfg.tailscale.exclude_cgnat_from_nodeport = true;
+    assert_eq!(cfg.effective_node_port_addresses(), vec![lan]);
+    cfg.tailscale.exclude_cgnat_from_nodeport = false;
+    assert_eq!(cfg.effective_node_port_addresses(), vec![cgnat, lan]);
+}
+
+/// The incremental diff names exactly what changed in an updated service:
+/// endpoints added and removed per class, and affinity / traffic-policy
+/// flips (internal OR external); an unchanged state is an empty diff.
+#[test]
+fn service_update_diff_reports_endpoint_affinity_and_policy_changes() {
+    let cfg = ProxyConfig::for_node("node-a");
+    let state = |affinity: &str, itp: &str, etp: &str, ips: &[&str]| {
+        let svc = make_service(
+            "prod",
+            "web",
+            ServiceSpec {
+                type_: "NodePort".to_owned(),
+                cluster_ip: "10.96.9.3".to_owned(),
+                session_affinity: affinity.to_owned(),
+                internal_traffic_policy: Some(itp.to_owned()),
+                external_traffic_policy: etp.to_owned(),
+                ports: vec![ServicePort {
+                    name: "http".to_owned(),
+                    protocol: "TCP".to_owned(),
+                    port: 80,
+                    node_port: 30_901,
+                    ..ServicePort::default()
+                }],
+                ..ServiceSpec::default()
+            },
+        );
+        let eps = ips.iter().map(|ip| ep_ready(ip, Some("node-a"))).collect();
+        let slice = make_slice(
+            "prod",
+            "web-1",
+            "web",
+            "IPv4",
+            vec![EndpointPort {
+                name: Some("http".to_owned()),
+                protocol: Some("TCP".to_owned()),
+                port: Some(80),
+                app_protocol: None,
+            }],
+            eps,
+        );
+        ProxyState::from_snapshots(&cfg, &[svc], &[slice])
+    };
+    let be = |last: u8| BackendEndpoint::new(IpAddr::V4(Ipv4Addr::new(10, 244, 0, last)), 80);
+
+    let old = state("None", "Cluster", "Cluster", &["10.244.0.1", "10.244.0.2"]);
+    let same = old.diff(&old);
+    assert!(same.is_empty());
+    assert_eq!(same.touched_service_count(), 0);
+
+    let new = state(
+        "ClientIP",
+        "Cluster",
+        "Cluster",
+        &["10.244.0.2", "10.244.0.3"],
+    );
+    let d = old.diff(&new);
+    assert_eq!(d, diff(&old, &new));
+    assert!(!d.is_empty());
+    assert_eq!(d.touched_service_count(), 1);
+    let u = &d.updated_services[0];
+    assert_eq!(
+        (
+            u.added_internal_endpoints.clone(),
+            u.removed_internal_endpoints.clone()
+        ),
+        (vec![be(3)], vec![be(1)])
+    );
+    assert_eq!(
+        (
+            u.added_external_endpoints.clone(),
+            u.removed_external_endpoints.clone()
+        ),
+        (vec![be(3)], vec![be(1)])
+    );
+    assert!(u.affinity_changed);
+    assert!(!u.policy_changed);
+
+    // The reverse direction: new endpoints that sort before every old one.
+    let back = new.diff(&old);
+    let u = &back.updated_services[0];
+    assert_eq!(
+        (
+            u.added_internal_endpoints.clone(),
+            u.removed_internal_endpoints.clone()
+        ),
+        (vec![be(1)], vec![be(3)])
+    );
+
+    for (itp, etp) in [("Local", "Cluster"), ("Cluster", "Local")] {
+        let flipped = state("None", itp, etp, &["10.244.0.1", "10.244.0.2"]);
+        let d = old.diff(&flipped);
+        assert_eq!(d.updated_services.len(), 1, "{itp}/{etp}");
+        let u = &d.updated_services[0];
+        assert!(u.policy_changed, "{itp}/{etp}");
+        assert!(!u.affinity_changed, "{itp}/{etp}");
+        assert!(u.added_internal_endpoints.is_empty() && u.removed_internal_endpoints.is_empty());
+    }
+}

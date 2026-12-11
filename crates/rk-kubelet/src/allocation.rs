@@ -18,10 +18,13 @@
 //! State invariants:
 //!
 //! * `admitted` holds the aggregate cpu / memory requests of every pod that
-//!   was admitted and has not terminated; a pod is only admitted (or grown)
-//!   when the sum over all *other* admitted pods plus its own request fits
-//!   node allocatable, so the admitted total never exceeds allocatable
-//!   through this manager;
+//!   was admitted and has not finished its cleanup; a pod is only admitted
+//!   (or grown) when the sum over all *other active* admitted pods plus its
+//!   own request fits node allocatable, so the active total never exceeds
+//!   allocatable through this manager. A pod whose containers are all
+//!   stopped is inactive ([`AllocationManager::deactivate`], upstream
+//!   `filterOutInactivePods`): like the scheduler, admission stops counting
+//!   it while its sandbox / volumes are still torn down;
 //! * allocated and actuated state are checkpointed (`allocated_pods_state`,
 //!   `actuated_pods_state`, the upstream file names) before the decision is
 //!   returned, so a restarted kubelet resumes from what it admitted — never
@@ -475,6 +478,15 @@ struct State {
     resize_restart: BTreeMap<String, BTreeMap<String, String>>,
     /// Aggregate `(cpu milli, memory bytes)` requests of admitted pods.
     admitted: BTreeMap<String, (i64, i64)>,
+    /// Admitted pods whose containers are all stopped while their worker
+    /// still tears down sandbox / volumes / logs (upstream
+    /// `IsPodKnownTerminated`, excluded by `filterOutInactivePods`). They no
+    /// longer count against `pods` / cpu / memory admission of OTHER pods —
+    /// the scheduler already released them when the terminal phase was
+    /// published — but keep their allocation, checkpoints and host ports
+    /// until [`AllocationManager::remove_pod`]. In memory only: a restarted
+    /// kubelet counts them again until their cleanup finishes.
+    inactive: BTreeSet<String>,
     /// Host ports bound by admitted pods (only pods that have any). Not
     /// checkpointed: a restarted kubelet re-admits every allocated pod
     /// through [`AllocationManager::add_pod`], which re-registers them.
@@ -924,12 +936,13 @@ impl AllocationManager {
                         .sum::<usize>()
             })
             .sum();
-        let host_network: usize = st
+        let uid_sets: usize = st
             .host_network
             .iter()
+            .chain(&st.inactive)
             .map(|uid| core::mem::size_of::<String>() + uid.capacity())
             .sum();
-        pods(&st.allocated) + pods(&st.actuated) + admitted + ports + host_network
+        pods(&st.allocated) + pods(&st.actuated) + admitted + ports + uid_sets
     }
 
     fn persist(&self, st: &mut State, allocated: bool) -> Result<()> {
@@ -999,7 +1012,8 @@ impl AllocationManager {
         }
     }
 
-    /// Upstream `fitsRequest` over the admitted pods other than `uid`.
+    /// Upstream `fitsRequest` over the active admitted pods other than `uid`
+    /// (pods marked by [`Self::deactivate`] are skipped).
     fn fits(
         &self,
         st: &State,
@@ -1008,7 +1022,10 @@ impl AllocationManager {
         mem: i64,
         adding: bool,
     ) -> Result<(), Rejection> {
-        let others = st.admitted.iter().filter(|(u, _)| u.as_str() != uid);
+        let others = st
+            .admitted
+            .iter()
+            .filter(|(u, _)| u.as_str() != uid && !st.inactive.contains(u.as_str()));
         let (mut used_cpu, mut used_mem, mut count) = (0i64, 0i64, 0usize);
         for (_, (c, m)) in others {
             used_cpu = used_cpu.saturating_add(*c);
@@ -1517,6 +1534,7 @@ impl AllocationManager {
                 return Err(e);
             }
         }
+        st.inactive.remove(uid);
         st.host_ports.remove(uid);
         let old_act = st.actuated.remove(uid);
         let old_pod_act = st.pod_actuated.remove(uid);
@@ -1595,6 +1613,7 @@ impl AllocationManager {
                 return Err(e);
             }
         }
+        st.inactive.retain(|u| known.contains(u));
         st.host_ports.retain(|u, _| known.contains(u));
         let act_changed = st.actuated.keys().any(|u| !known.contains(u))
             || st.pod_actuated.keys().any(|u| !known.contains(u))
@@ -1635,6 +1654,22 @@ impl AllocationManager {
             }
         }
         Ok(())
+    }
+
+    /// Upstream `filterOutInactivePods` for a pod whose containers are all
+    /// stopped (`IsPodKnownTerminated`): from now on it no longer counts
+    /// against the `pods` / cpu / memory admission of other pods, matching
+    /// the scheduler, which stops counting it once its terminal phase is
+    /// published. Its allocation, checkpoints and host ports are kept until
+    /// [`Self::remove_pod`] after the full cleanup. No-op for a pod that is
+    /// not admitted. In memory only (nothing is persisted): after a kubelet
+    /// restart the pod counts again until its cleanup finishes, which only
+    /// over-counts.
+    pub fn deactivate(&self, uid: &str) {
+        let mut st = self.lock();
+        if st.admitted.contains_key(uid) && !st.inactive.contains(uid) {
+            st.inactive.insert(uid.to_owned());
+        }
     }
 
     /// `(cpu milli, memory bytes)` requested by all admitted pods.
@@ -2015,6 +2050,72 @@ mod tests {
             panic!("expected Rejected");
         };
         assert_eq!(r.reason, "OutOfpods");
+    }
+
+    /// F-279: a pod whose containers are all stopped (`deactivate`, upstream
+    /// `IsPodKnownTerminated`) stops counting against the pods / cpu /
+    /// memory admission of OTHER pods while its cleanup still runs — the
+    /// scheduler released it at its terminal phase — yet keeps its
+    /// allocation and host ports until `remove_pod`.
+    #[test]
+    fn stopped_pods_no_longer_count_against_admission_until_removed() {
+        let m = mgr(2000, 4 * GI); // pods: 3
+        assert!(
+            m.add_pod(&pod("done", vec![container("c", "1500m", "3Gi")]))
+                .is_ok()
+        );
+        for uid in ["a", "b"] {
+            assert!(
+                m.add_pod(&pod(uid, vec![container("c", "1m", "1Mi")]))
+                    .is_ok()
+            );
+        }
+        let full = |uid: &str| {
+            let Err(AdmitError::Rejected(r)) =
+                m.add_pod(&pod(uid, vec![container("c", "1m", "1Mi")]))
+            else {
+                panic!("{uid}: expected Rejected");
+            };
+            r
+        };
+        let r = full("early");
+        assert_eq!(r.reason, "OutOfpods");
+        assert_eq!(
+            r.message,
+            "Node didn't have enough resource: pods, requested: 1, used: 3, capacity: 3"
+        );
+        // An unknown UID is a no-op.
+        m.deactivate("nope");
+        assert_eq!(full("still").reason, "OutOfpods");
+
+        m.deactivate("done");
+        assert!(
+            m.add_pod(&pod("next", vec![container("c", "1500m", "3Gi")]))
+                .is_ok(),
+            "a stopped pod's pod slot, cpu and memory must be free for admission"
+        );
+        assert_eq!(
+            m.allocated("done").map(|a| a.len()),
+            Some(1),
+            "the stopped pod keeps its allocation until remove_pod"
+        );
+        // The stopped pod is not double-released: the node is full again.
+        assert_eq!(full("late").reason, "OutOfpods");
+        m.remove_pod("done").unwrap();
+        assert!(m.allocated("done").is_none());
+        assert!(
+            m.add_pod(&pod("after", vec![container("c", "1m", "1Mi")]))
+                .is_err(),
+            "removing an inactive pod frees nothing twice"
+        );
+        // An active pod's resources still count: cpu is exhausted by `next`.
+        m.remove_pod("a").unwrap();
+        let Err(AdmitError::Rejected(r)) =
+            m.add_pod(&pod("cpu", vec![container("c", "600m", "1Mi")]))
+        else {
+            panic!("expected Rejected");
+        };
+        assert_eq!(r.reason, "OutOfcpu");
     }
 
     fn port_pod(uid: &str, ports: &[(&str, &str, i32)], sidecar: Option<i32>) -> Arc<PodObj> {
