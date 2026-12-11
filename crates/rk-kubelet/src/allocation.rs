@@ -1093,7 +1093,8 @@ impl AllocationManager {
         req: (i64, i64),
         r: Rejection,
     ) -> AdmitError {
-        if st.unreconciled.iter().any(|u| u != uid)
+        // DO-NOT-LAND control: deferral disabled.
+        if false
             && self
                 .fits_skipping(st, uid, req, true, Some(&st.unreconciled))
                 .is_ok()
@@ -1166,7 +1167,7 @@ impl AllocationManager {
             return Err(self.final_or_deferred(&st, uid, (cpu, mem), r));
         }
         let ports = host_ports(pod);
-        if !ports.is_empty() && st.unreconciled.iter().any(|u| u != uid) {
+        if false && !ports.is_empty() && st.unreconciled.iter().any(|u| u != uid) {
             // A restored pod's host ports are not checkpointed: they are
             // only known again once it is re-admitted (or gone).
             return Err(AdmitError::Deferred(Rejection {
