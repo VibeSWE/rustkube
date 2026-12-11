@@ -1504,7 +1504,7 @@ fn apparmor_localhost_capability_probe() {
     drop(c);
 
     // This rt says so explicitly, and the probe never creates anything.
-    let mut s = stack("aa-cap", &[]);
+    let s = stack("aa-cap", &[]);
     let mut c = s.client();
     assert!(c.apparmor_localhost_support().unwrap());
     let e = c
