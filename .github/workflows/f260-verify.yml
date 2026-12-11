@@ -1,0 +1,92 @@
+# F-260 verify (branch-only, never lands), toolchain 1.100.1.
+name: F-260 verify
+
+on:
+  push:
+    branches: ["t3/f260-gha-verify-r3*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "1"
+  # The single gate job lost its runner twice in the rk-apiserver test build (48676200419): no debuginfo.
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: lint
+            sha: 396e7d354e34dc735ef7356c1e0dfa72c265f2ce
+          - leg: test
+            sha: 396e7d354e34dc735ef7356c1e0dfa72c265f2ce
+          - leg: msrv
+            sha: 396e7d354e34dc735ef7356c1e0dfa72c265f2ce
+          - leg: ctl
+            sha: eb9d3f63ff9d06ae68a458aa891c221856906292
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 24G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.leg == 'msrv'
+        with:
+          toolchain: "1.85.0"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: toolchain
+        run: git log --oneline -2; rustup default 1.100.1; rustc --version
+      - name: rustfmt
+        if: matrix.leg == 'lint'
+        run: cargo fmt --all -- --check
+      - name: xtask ci-fast
+        if: matrix.leg == 'lint'
+        run: cargo --locked xtask ci-fast --ledger conformance/ledger.toml
+      - name: clippy (all targets, -D warnings)
+        if: matrix.leg == 'lint'
+        run: cargo clippy --locked -p rk-apiserver --no-deps --all-targets -- -D warnings
+      - name: rk-apiserver node_proxy tests (lib + integration)
+        if: matrix.leg == 'test'
+        run: |
+          cargo nextest run --locked -p rk-apiserver --no-fail-fast -E 'binary(node_proxy) | (kind(lib) & test(/node_proxy/))' 2>&1 | tee gate.txt
+          test "${PIPESTATUS[0]}" -eq 0
+          grep -h Summary gate.txt
+          grep -E 'PASS .*unapproved_kubelet_serving_cert_fails_fast_naming_the_csr_only_to_its_readers$' gate.txt
+          test "$(grep -cE 'PASS .*csr_hint_tests::(csr_hint_selection_stops_at_the_deadline|csr_hint_selection_picks_the_newest_unissued_match_before_the_deadline)$' gate.txt)" -ge 2
+          grep -qE '92 tests run: 92 passed' gate.txt || { echo "expected 92 node_proxy tests"; exit 1; }
+      - name: MSRV 1.85.0 check
+        if: matrix.leg == 'msrv'
+        run: cargo +1.85.0 check --locked -p rk-apiserver --all-targets
+      - name: negative control (the deadline test must fail on its pull-count assertion)
+        if: matrix.leg == 'ctl'
+        run: |
+          set +e
+          cargo nextest run --locked -p rk-apiserver --lib --no-fail-fast -E 'test(/csr_hint_tests::/)' 2>&1 | tee ctl.txt
+          grep -hE '^\s+(PASS|FAIL) \[|tests run' ctl.txt | sort -u
+          grep -hE -A6 'panicked' ctl.txt
+          ok=1
+          grep -q '2 tests run: 1 passed, 1 failed' ctl.txt || { echo "expected 2 tests, exactly 1 failing"; ok=0; }
+          grep -qE 'FAIL .*csr_hint_tests::csr_hint_selection_stops_at_the_deadline$' ctl.txt || { echo "the deadline test did not fail"; ok=0; }
+          grep -q 'selection must stop pulling (decoding) CSRs once the deadline passes' ctl.txt || { echo "did not fail on the pull-count assertion"; ok=0; }
+          test $ok = 1 && echo "control failed as required"
