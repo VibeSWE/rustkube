@@ -1,0 +1,31 @@
+# MQ branch-only check (never lands): F-290 merge gate (clippy -D kubelet-rt/rt all-targets + ci-fast).
+name: MQ F-290 merge gate
+on:
+  push:
+    branches:
+      - t3/mq-f290-check
+permissions:
+  contents: read
+jobs:
+  cifast:
+    name: ci-fast @ ${{ matrix.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        sha: [90a1278a43c0c642fd675fd4f787b441b90672e1]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: xtask ci-fast
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+          git log --oneline -1
+          cargo clippy -p rustkube-kubelet-rt -p rustkube-rt --all-targets -- -D warnings
+          cargo xtask ci-fast
