@@ -4630,7 +4630,12 @@ impl<E: KubeletEnv> Worker<E> {
                 .await;
         }
         if !opts.devices.is_empty()
-            && self.sh.deps.runtime.device_mappings_support().await != Some(true)
+            && self.sh.deps.runtime.device_mappings_support().await == Some(false)
+            && self
+                .sh
+                .device_switch
+                .as_ref()
+                .is_some_and(|s| !s.is_running())
         {
             return Err(err(
                 ErrorKind::Unsupported,

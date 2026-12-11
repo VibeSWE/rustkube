@@ -120,12 +120,7 @@ impl PluginSwitch {
                     SwitchChange::Failed(e)
                 }
             },
-            (Some(false), true) => {
-                let old = st.running.take();
-                drop(st);
-                drop(old);
-                SwitchChange::Stopped
-            }
+            (Some(false), true) => SwitchChange::None,
             _ => SwitchChange::None,
         }
     }
