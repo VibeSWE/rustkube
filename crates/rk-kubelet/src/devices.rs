@@ -48,6 +48,10 @@ use crate::checkpoint::CheckpointDir;
 use crate::error::{ErrorKind, Result, err};
 use crate::status::is_sidecar;
 
+mod options;
+mod plugins;
+pub use options::{DeviceRunOptions, MAX_DEVICES_PER_CONTAINER, PluginMount};
+
 /// Checkpoint file name.
 pub const CHECKPOINT_FILE: &str = "device_manager_state";
 /// Upstream admission reason for every device allocation failure.
@@ -136,6 +140,8 @@ struct State {
     /// `Some` while the checkpoint was unreadable: the pods admitted before
     /// the restart that may still hold devices.
     suspects: Option<BTreeSet<String>>,
+    /// Resources whose CDI names were already reported.
+    cdi_warned: BTreeSet<String>,
 }
 
 impl State {

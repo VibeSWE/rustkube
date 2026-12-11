@@ -1,0 +1,246 @@
+//! Per-container run options from checkpointed allocations (upstream
+//! `GetDeviceRunContainerOptions`).
+//!
+//! * `DeviceSpecs` become [`DeviceMapping`]s; a plugin mount whose host path
+//!   resolves (symlinks followed) to one of the container's own device nodes
+//!   becomes an extra read-only mapping at the mount path (the GPU plugin's
+//!   `/dev/dri/by-path` links). Every other mount stays an ordinary bind
+//!   (`nodev` in the runtime).
+//! * Plugin envs come before the container's `env`, whose value wins on a
+//!   clash (upstream `GenerateRunContainerOptions` appends the pod's envs
+//!   after the device manager's; the runtime keeps the last).
+//! * CDI names are ignored with a one-time warning when `DeviceSpecs` are
+//!   present; a CDI-only response cannot be run.
+
+use std::os::unix::fs::{FileTypeExt, MetadataExt};
+
+use rk_api_core::core_v1 as v1;
+use rk_csi_node::proto::Message as _;
+use rk_device_plugin::api::ContainerAllocateResponse;
+
+use super::{CHECKPOINT_FILE, DeviceManager, devices_in};
+use crate::runtime::DeviceMapping;
+
+/// Most device nodes one container may be given.
+pub const MAX_DEVICES_PER_CONTAINER: usize = 64;
+
+/// A bind mount a plugin asked for (not a device node of the container).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginMount {
+    /// Host path, as the plugin gave it.
+    pub host_path: String,
+    /// Absolute path in the container.
+    pub container_path: String,
+    /// Read-only bind.
+    pub read_only: bool,
+}
+
+/// What a container's device allocations add to its runtime config.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DeviceRunOptions {
+    /// Device nodes (`DeviceSpecs`, plus mounts of those same nodes).
+    pub devices: Vec<DeviceMapping>,
+    /// Other plugin mounts, placed before the pod's volume mounts.
+    pub mounts: Vec<PluginMount>,
+    /// Plugin environment, placed before the container's own `env` (whose
+    /// value wins on a clash, as upstream).
+    pub envs: Vec<(String, String)>,
+    /// Warnings to report once (CDI names ignored).
+    pub warnings: Vec<String>,
+}
+
+impl DeviceManager {
+    /// Upstream `GetDeviceRunContainerOptions`: `PreStartContainer` where
+    /// required, then the container's checkpointed allocations as runtime
+    /// options. Called before every `CreateContainer`.
+    ///
+    /// # Errors
+    /// A missing allocation, a plugin that is gone or fails
+    /// `PreStartContainer`, or an invalid / CDI-only response
+    /// (`CreateContainerConfigError`).
+    pub async fn run_options(
+        &self,
+        pod: &v1::Pod,
+        container: &v1::Container,
+    ) -> std::result::Result<DeviceRunOptions, String> {
+        let uid = pod.metadata.uid.as_str();
+        let (entries, missing, suspect) = {
+            let st = self.lock();
+            let entries = st
+                .pods
+                .get(uid)
+                .and_then(|p| p.get(&container.name))
+                .cloned()
+                .unwrap_or_default();
+            let missing: Vec<String> = container
+                .resources
+                .limits
+                .iter()
+                .flatten()
+                .filter(|(r, q)| {
+                    devices_in(q).unwrap_or(1) > 0
+                        && !entries.contains_key(*r)
+                        && self.is_device_resource(&st, r)
+                })
+                .map(|(r, _)| r.clone())
+                .collect();
+            let suspect = st.suspects.as_ref().is_some_and(|s| s.contains(uid));
+            (entries, missing, suspect)
+        };
+        if let Some(r) = missing.first() {
+            return Err(if suspect {
+                format!(
+                    "the device allocation of {r} is unknown ({CHECKPOINT_FILE} was unreadable): \
+                     delete the pod to run it again"
+                )
+            } else {
+                format!(
+                    "no device allocation of {r} for container {}",
+                    container.name
+                )
+            });
+        }
+        let mut out = DeviceRunOptions::default();
+        for (res, e) in entries {
+            let view = self.plugins.resource(&res).ok_or_else(|| {
+                format!("endpoint not found in cache for a registered resource: {res}")
+            })?;
+            if view.pre_start_required {
+                self.plugins
+                    .pre_start(&res, e.ids.clone())
+                    .await
+                    .map_err(|why| format!("PreStartContainer of {res} failed: {why}"))?;
+            }
+            let resp = ContainerAllocateResponse::decode(&e.resp)
+                .map_err(|why| format!("checkpointed allocation of {res}: {why}"))?;
+            self.add_response(&res, resp, &mut out)?;
+        }
+        if out.devices.len() > MAX_DEVICES_PER_CONTAINER {
+            return Err(format!(
+                "device plugins gave container {} {} device nodes (at most {MAX_DEVICES_PER_CONTAINER})",
+                container.name,
+                out.devices.len()
+            ));
+        }
+        Ok(out)
+    }
+
+    fn add_response(
+        &self,
+        res: &str,
+        resp: ContainerAllocateResponse,
+        out: &mut DeviceRunOptions,
+    ) -> std::result::Result<(), String> {
+        let bad = |what: &str, why: &str| format!("device plugin for {res}: {what}: {why}");
+        if resp.devices.is_empty() && !resp.cdi_devices.is_empty() {
+            return Err(bad(
+                "CDI-only response",
+                "CDI devices are not supported, the plugin must return DeviceSpecs",
+            ));
+        }
+        if !resp.cdi_devices.is_empty() && self.lock().cdi_warned.insert(res.to_owned()) {
+            let names: Vec<&str> = resp.cdi_devices.iter().map(|d| d.name.as_str()).collect();
+            out.warnings.push(format!(
+                "device plugin for {res}: CDI devices ({}) ignored, using its DeviceSpecs",
+                names.join(", ")
+            ));
+        }
+        let mut nodes: Vec<u64> = Vec::new();
+        for d in resp.devices {
+            check_container_path(&d.container_path).map_err(|w| bad(&d.container_path, w))?;
+            check_host_path(&d.host_path).map_err(|w| bad(&d.host_path, w))?;
+            if d.permissions.is_empty() || !d.permissions.chars().all(|c| "rwm".contains(c)) {
+                return Err(bad(
+                    &d.permissions,
+                    "permissions must be a non-empty subset of rwm",
+                ));
+            }
+            if let Some(rdev) = device_node(&d.host_path) {
+                nodes.push(rdev);
+            }
+            push_device(
+                &mut out.devices,
+                DeviceMapping {
+                    host_path: d.host_path,
+                    container_path: d.container_path,
+                    permissions: d.permissions,
+                },
+            )
+            .map_err(|w| bad("devices", &w))?;
+        }
+        for m in resp.mounts {
+            check_container_path(&m.container_path).map_err(|w| bad(&m.container_path, w))?;
+            check_host_path(&m.host_path).map_err(|w| bad(&m.host_path, w))?;
+            let resolved = std::fs::canonicalize(&m.host_path).ok();
+            let own_node = resolved
+                .as_ref()
+                .and_then(|p| device_node(&p.to_string_lossy()))
+                .is_some_and(|rdev| nodes.contains(&rdev));
+            match resolved {
+                Some(p) if own_node => push_device(
+                    &mut out.devices,
+                    DeviceMapping {
+                        host_path: p.to_string_lossy().into_owned(),
+                        container_path: m.container_path,
+                        permissions: "r".to_owned(),
+                    },
+                )
+                .map_err(|w| bad("mounts", &w))?,
+                _ => out.mounts.push(PluginMount {
+                    host_path: m.host_path,
+                    container_path: m.container_path,
+                    read_only: m.read_only,
+                }),
+            }
+        }
+        out.envs.extend(resp.envs);
+        Ok(())
+    }
+}
+
+/// `rdev` of the char / block node at `path` (symlinks followed).
+fn device_node(path: &str) -> Option<u64> {
+    let md = std::fs::metadata(path).ok()?;
+    let ft = md.file_type();
+    (ft.is_char_device() || ft.is_block_device()).then(|| md.rdev())
+}
+
+fn push_device(
+    devices: &mut Vec<DeviceMapping>,
+    d: DeviceMapping,
+) -> std::result::Result<(), String> {
+    match devices
+        .iter()
+        .find(|x| x.container_path == d.container_path)
+    {
+        Some(x) if *x == d => Ok(()),
+        Some(x) => Err(format!(
+            "{} is mapped from both {} and {}",
+            d.container_path, x.host_path, d.host_path
+        )),
+        None => {
+            devices.push(d);
+            Ok(())
+        }
+    }
+}
+
+fn check_container_path(p: &str) -> std::result::Result<(), &'static str> {
+    if !p.starts_with('/') {
+        return Err("container path must be absolute");
+    }
+    if p.contains('\0') || p.split('/').any(|c| c == "..") {
+        return Err("container path must not contain NUL or ..");
+    }
+    Ok(())
+}
+
+fn check_host_path(p: &str) -> std::result::Result<(), &'static str> {
+    if !p.starts_with('/') || p.contains('\0') {
+        return Err("host path must be absolute and NUL-free");
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
