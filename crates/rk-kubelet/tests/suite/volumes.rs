@@ -451,7 +451,7 @@ fn empty_dir_root_takes_the_pod_fs_group_with_setgid() {
 
     use rk_kubelet::volumes::{VolumeKind, VolumePlan, VolumeSources};
 
-    let mut p = pod("fsg", vec![container("c", "img")]);
+    let mut p = pod("fsg", vec![container("app")]);
     p.spec.volumes = vec![vol(
         "scratch",
         v1::VolumeSource {
