@@ -102,6 +102,11 @@ pub struct ContainerView {
     pub current_message: String,
     /// `lastState.terminated.message` of an exited [`Self::previous`].
     pub previous_message: String,
+    /// The pod's runtime handler binds read-only mounts recursively
+    /// ([`crate::runtime::PodRuntime::supports_recursive_read_only_for_handler`]):
+    /// resolves `volumeMounts[].recursiveReadOnly` of the status
+    /// ([`volume_mount_statuses`]).
+    pub supports_recursive_read_only: bool,
 }
 
 impl ContainerView {
@@ -383,6 +388,35 @@ fn waiting_state(reason: &str, message: &str) -> v1::ContainerState {
     }
 }
 
+/// F-292 (upstream `convertToAPIContainerStatuses`, KEP-3857): one
+/// `volumeMounts[]` status entry per spec `volumeMounts` entry (name, mount
+/// path, `readOnly` as asked). A read-only mount reports
+/// `recursiveReadOnly: Enabled` when it resolves recursive on this runtime
+/// handler ([`crate::volumes::resolve_recursive_read_only`]) and `Disabled`
+/// otherwise (also when it cannot be resolved: such a container is never
+/// created); a writable mount reports none.
+#[must_use]
+pub fn volume_mount_statuses(
+    c: &v1::Container,
+    supports_recursive_read_only: bool,
+) -> Vec<v1::VolumeMountStatus> {
+    c.volume_mounts
+        .iter()
+        .map(|vm| v1::VolumeMountStatus {
+            name: vm.name.clone(),
+            mount_path: vm.mount_path.clone(),
+            read_only: vm.read_only,
+            recursive_read_only: vm.read_only.then(|| {
+                let rro =
+                    crate::volumes::resolve_recursive_read_only(vm, supports_recursive_read_only)
+                        .unwrap_or(false);
+                if rro { "Enabled" } else { "Disabled" }.to_owned()
+            }),
+            volume_status: None,
+        })
+        .collect()
+}
+
 fn init_container_status(v: &ContainerView, default_waiting: &str) -> v1::ContainerStatus {
     container_status_inner(v, default_waiting, true)
 }
@@ -405,6 +439,7 @@ fn container_status_inner(
             .clone()
             .unwrap_or_else(|| v.spec.image.clone()),
         image_id: v.image_id.clone(),
+        volume_mounts: volume_mount_statuses(&v.spec, v.supports_recursive_read_only),
         ..v1::ContainerStatus::default()
     };
     if let Some(prev) = &v.previous {
@@ -980,8 +1015,10 @@ fn same_view(a: &ContainerView, b: &ContainerView) -> bool {
         allocated,
         current_message,
         previous_message,
+        supports_recursive_read_only,
     } = a;
     *sidecar == b.sidecar
+        && *supports_recursive_read_only == b.supports_recursive_read_only
         && *started == b.started
         && *ready == b.ready
         && *restart_pending == b.restart_pending

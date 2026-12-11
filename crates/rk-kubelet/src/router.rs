@@ -1275,6 +1275,12 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
         }
     }
 
+    /// Every configured handler ([`Self::handlers`]): the default ones,
+    /// then the alternates.
+    fn runtime_handler_names(&self) -> Vec<String> {
+        self.handlers().into_iter().map(str::to_owned).collect()
+    }
+
     fn supports_seccomp_profile(&self, profile: &crate::runtime::SeccompProfile) -> bool {
         self.default.supports_seccomp_profile(profile)
     }
@@ -1527,6 +1533,36 @@ mod tests {
         assert!(!r.supports_recursive_read_only_for_handler("cri:/run/x.sock"));
         assert!(!r.supports_recursive_read_only_for_handler("kata"));
         assert!(!router().supports_recursive_read_only_for_handler(""));
+    }
+
+    /// F-292: `node.status.runtimeHandlers` lists every configured handler
+    /// (default ones first) with exactly the recursive read-only and user
+    /// namespace support the kubelet enforces for it.
+    #[test]
+    fn node_runtime_handlers_advertise_each_backends_features() {
+        let default = Arc::new(FakeRuntime::default());
+        default.set_recursive_read_only(true);
+        let r = RuntimeRouter::new(default)
+            .with_default_handler("runc")
+            .expect("runc")
+            .with_handler("cri:/run/x.sock", alt_runtime("cri:/run/x.sock"))
+            .expect("cri");
+        let got = crate::node::runtime_handlers(&r)
+            .into_iter()
+            .map(|h| {
+                let f = h.features.unwrap_or_default();
+                (h.name, f.recursive_read_only_mounts, f.user_namespaces)
+            })
+            .collect::<Vec<_>>();
+        let want = |name: &str, rro: bool| (name.to_owned(), Some(rro), Some(false));
+        assert_eq!(
+            got,
+            [
+                want("", true),
+                want("runc", true),
+                want("cri:/run/x.sock", false)
+            ]
+        );
     }
 
     #[tokio::test]

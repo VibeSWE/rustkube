@@ -2099,6 +2099,13 @@ pub trait PodRuntime: Send + Sync + 'static {
         let _ = runtime_handler;
         false
     }
+    /// Every runtime handler this runtime serves (`""` = the default
+    /// handler), default first: what `node.status.runtimeHandlers`
+    /// advertises (upstream CRI `RuntimeStatus.runtime_handlers`, F-292,
+    /// [`crate::node::runtime_handlers`]). Default: the default handler only.
+    fn runtime_handler_names(&self) -> Vec<String> {
+        vec![String::new()]
+    }
     /// `true` if this runtime can enforce `profile` on containers.
     /// Default: only [`SeccompProfile::Unconfined`].
     fn supports_seccomp_profile(&self, profile: &SeccompProfile) -> bool {

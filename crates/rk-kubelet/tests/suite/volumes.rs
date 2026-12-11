@@ -2525,6 +2525,137 @@ async fn recursive_read_only_enabled_runs_with_runtime_support() {
     h.kubelet.shutdown().await;
 }
 
+/// The upstream node e2e "supports" pod's test container
+/// (`mount_rro_linux_test.go`): one emptyDir per mode.
+fn rro_modes_pod(name: &str) -> v1::Pod {
+    let vm = |name: &str, ro: bool, rro: Option<&str>| v1::VolumeMount {
+        name: name.to_owned(),
+        mount_path: format!("/mnt-{name}"),
+        read_only: ro,
+        recursive_read_only: rro.map(str::to_owned),
+        ..v1::VolumeMount::default()
+    };
+    let mut c = container("busybox");
+    c.volume_mounts = vec![
+        vm("rro", true, Some("Enabled")),
+        vm("rro-if-possible", true, Some("IfPossible")),
+        vm("rro-disabled", true, Some("Disabled")),
+        vm("ro", true, None),
+        vm("rw", false, None),
+    ];
+    let mut p = pod(name, vec![c]);
+    p.spec.volumes = ["rro", "rro-if-possible", "rro-disabled", "ro", "rw"]
+        .iter()
+        .map(|n| {
+            vol(
+                n,
+                v1::VolumeSource {
+                    empty_dir: Some(Box::default()),
+                    ..v1::VolumeSource::default()
+                },
+            )
+        })
+        .collect();
+    p
+}
+
+/// `(name, mountPath, readOnly, recursiveReadOnly)` of a container status.
+fn volume_mount_status(
+    p: &v1::Pod,
+    container: &str,
+) -> Vec<(String, String, bool, Option<String>)> {
+    crate::harness::status_of(p, container)
+        .map(|s| {
+            s.volume_mounts
+                .iter()
+                .map(|m| {
+                    (
+                        m.name.clone(),
+                        m.mount_path.clone(),
+                        m.read_only,
+                        m.recursive_read_only.clone(),
+                    )
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// F-292 (upstream node e2e "Mount recursive read-only ... should support
+/// recursive read-only mounts" status check): `containerStatuses[]
+/// .volumeMounts[]` reports every mount, with `recursiveReadOnly: Enabled`
+/// for `Enabled` / `IfPossible` on a runtime with recursive read-only
+/// support, `Disabled` for `Disabled` / plain `readOnly`, and none for a
+/// writable mount.
+#[tokio::test(start_paused = true)]
+async fn container_status_reports_the_resolved_recursive_read_only_mode() {
+    let h = Harness::start().await;
+    h.rt.set_recursive_read_only(true);
+    h.create_pod(&rro_modes_pod("rro-modes"));
+    wait_until("Running", Duration::from_secs(30), || {
+        h.pod("rro-modes")
+            .is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    let p = h.pod("rro-modes").expect("pod");
+    let m = |name: &str, ro: bool, rro: Option<&str>| {
+        (
+            name.to_owned(),
+            format!("/mnt-{name}"),
+            ro,
+            rro.map(str::to_owned),
+        )
+    };
+    assert_eq!(
+        volume_mount_status(&p, "busybox"),
+        [
+            m("rro", true, Some("Enabled")),
+            m("rro-if-possible", true, Some("Enabled")),
+            m("rro-disabled", true, Some("Disabled")),
+            m("ro", true, Some("Disabled")),
+            m("rw", false, None),
+        ]
+    );
+    h.kubelet.shutdown().await;
+}
+
+/// F-292: the status resolution without runtime support (`IfPossible`
+/// falls back to `Disabled`; an `Enabled` mount that cannot be resolved,
+/// whose container is never created, reports `Disabled` like upstream).
+#[test]
+fn volume_mount_statuses_resolve_like_upstream() {
+    use rk_kubelet::status::volume_mount_statuses;
+    let p = rro_modes_pod("rro-modes");
+    let c = p.spec.containers.first().expect("container");
+    let modes = |supported: bool| {
+        volume_mount_statuses(c, supported)
+            .into_iter()
+            .map(|m| m.recursive_read_only)
+            .collect::<Vec<_>>()
+    };
+    let s = |v: &str| Some(v.to_owned());
+    assert_eq!(
+        modes(true),
+        [
+            s("Enabled"),
+            s("Enabled"),
+            s("Disabled"),
+            s("Disabled"),
+            None
+        ]
+    );
+    assert_eq!(
+        modes(false),
+        [
+            s("Disabled"),
+            s("Disabled"),
+            s("Disabled"),
+            s("Disabled"),
+            None
+        ]
+    );
+}
+
 /// Upstream `TestResolveRecursiveReadOnly`'s cases, with upstream's messages.
 #[test]
 fn recursive_read_only_resolves_like_upstream() {
