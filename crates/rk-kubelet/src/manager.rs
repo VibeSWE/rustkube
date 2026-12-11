@@ -1613,8 +1613,13 @@ async fn probe_pump<E: KubeletEnv>(sh: Arc<Shared<E>>, mut rx: mpsc::Receiver<Pr
                     format!("spec.containers{{{}}}", ev.container_name)
                 };
                 let target = EventTarget::pod(&pod, fp);
+                let why = if ev.warning {
+                    reason::PROBE_WARNING
+                } else {
+                    reason::UNHEALTHY
+                };
                 sh.recorder
-                    .record(&target, EventType::Warning, reason::UNHEALTHY, &ev.message)
+                    .record(&target, EventType::Warning, why, &ev.message)
                     .await;
             }
         }
