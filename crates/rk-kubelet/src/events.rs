@@ -46,6 +46,9 @@ pub mod reason {
     pub const STARTED: &str = "Started";
     /// Container being stopped.
     pub const KILLING: &str = "Killing";
+    /// F-303: an adopted container is not (provably) confined by its
+    /// requested `Localhost` `AppArmor` profile and is stopped.
+    pub const APPARMOR_NOT_ENFORCED: &str = "AppArmorNotEnforced";
     /// Probe failure.
     pub const UNHEALTHY: &str = "Unhealthy";
     /// Probe succeeded with a warning (upstream `ContainerProbeWarning`:

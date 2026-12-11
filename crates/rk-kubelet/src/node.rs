@@ -73,6 +73,9 @@ pub struct NodeHealth {
     netpol_gate_uncovered: AtomicBool,
     /// Active [`PodNetworkHold`] bits ([`PodNetworkHolds`]).
     pod_network_holds: AtomicU8,
+    /// F-303 [`HealthSnapshot::localhost_apparmor`]: 0 not reported,
+    /// 1 applies, 2 missing.
+    localhost_apparmor: AtomicU8,
     changed: Notify,
 }
 
@@ -88,6 +91,7 @@ impl Default for NodeHealth {
             netpol_degraded: AtomicBool::new(false),
             netpol_gate_uncovered: AtomicBool::new(false),
             pod_network_holds: AtomicU8::new(0),
+            localhost_apparmor: AtomicU8::new(0),
             changed: Notify::new(),
         }
     }
@@ -118,6 +122,11 @@ pub struct HealthSnapshot {
     /// is active, no new CNI `ADD` runs and `Ready=False` with the first
     /// reason's [`PodNetworkHold::message`].
     pub pod_network_holds: PodNetworkHolds,
+    /// F-303: on an `AppArmor` host, whether the runtime applies `Localhost`
+    /// profiles (`Some(false)`: [`crate::runtime::APPARMOR_CONDITION`] is
+    /// `True`). `None`: not reported (no `AppArmor`, or no definitive answer
+    /// yet), and the condition keeps its last reported status.
+    pub localhost_apparmor: Option<bool>,
 }
 
 impl HealthSnapshot {
@@ -282,6 +291,19 @@ impl NodeHealth {
     pub fn set_netpol_gate_uncovered(&self, v: bool) {
         self.set(&self.netpol_gate_uncovered, v);
     }
+    /// F-303: the runtime's definitive `Localhost` `AppArmor` answer
+    /// (`None` leaves the last one in place; see
+    /// [`HealthSnapshot::localhost_apparmor`]).
+    pub fn set_localhost_apparmor(&self, applies: Option<bool>) {
+        let v = match applies {
+            None => return,
+            Some(true) => 1,
+            Some(false) => 2,
+        };
+        if self.localhost_apparmor.swap(v, Ordering::SeqCst) != v {
+            self.changed.notify_one();
+        }
+    }
     /// Holds new pod networks for `reason` ([`HealthSnapshot::pod_network_holds`]).
     pub fn hold_pod_network(&self, reason: PodNetworkHold) {
         if self
@@ -319,6 +341,11 @@ impl NodeHealth {
             netpol_degraded: self.netpol_degraded.load(Ordering::SeqCst),
             netpol_gate_uncovered: self.netpol_gate_uncovered.load(Ordering::SeqCst),
             pod_network_holds: PodNetworkHolds(self.pod_network_holds.load(Ordering::SeqCst)),
+            localhost_apparmor: match self.localhost_apparmor.load(Ordering::SeqCst) {
+                1 => Some(true),
+                2 => Some(false),
+                _ => None,
+            },
         }
     }
 
@@ -476,6 +503,26 @@ fn cond(ty: &str, on: bool, reason: &str, message: &str) -> v1::NodeCondition {
     }
 }
 
+/// F-303: [`crate::runtime::APPARMOR_CONDITION`] for
+/// [`HealthSnapshot::localhost_apparmor`] (none while not reported).
+fn apparmor_condition(applies: Option<bool>) -> Option<v1::NodeCondition> {
+    Some(if applies? {
+        cond(
+            crate::runtime::APPARMOR_CONDITION,
+            false,
+            crate::runtime::APPARMOR_CONDITION_APPLIES,
+            "the container runtime applies Localhost AppArmor profiles",
+        )
+    } else {
+        cond(
+            crate::runtime::APPARMOR_CONDITION,
+            true,
+            crate::runtime::APPARMOR_CONDITION_MISSING,
+            crate::runtime::APPARMOR_RESTART_HINT,
+        )
+    })
+}
+
 /// Computes node conditions, preserving `lastTransitionTime` when a
 /// condition's status is unchanged and stamping `lastHeartbeatTime = now`.
 #[must_use]
@@ -595,6 +642,7 @@ pub fn node_conditions(
             NETPOL_GATE_UNCOVERED_MESSAGE,
         ));
     }
+    out.extend(apparmor_condition(h.localhost_apparmor));
     for c in &mut out {
         c.last_heartbeat_time = t;
         c.last_transition_time = old
@@ -903,9 +951,22 @@ pub fn merge_conditions(
         }
     }
     for c in old {
-        if !NODE_CONDITIONS.contains(&c.type_.as_str()) && c.type_ != NETWORK_POLICY_DEGRADED {
+        if !NODE_CONDITIONS.contains(&c.type_.as_str())
+            && c.type_ != NETWORK_POLICY_DEGRADED
+            && c.type_ != crate::runtime::APPARMOR_CONDITION
+        {
             out.push(c.clone());
         }
+    }
+    // F-303: kubelet-owned, never kept as foreign (one copy, replaced by a
+    // definitive answer); with no answer yet (e.g. right after a restart)
+    // the last reported status stays.
+    if h.localhost_apparmor.is_none() {
+        out.extend(
+            old.iter()
+                .find(|c| c.type_ == crate::runtime::APPARMOR_CONDITION)
+                .cloned(),
+        );
     }
     out
 }
@@ -956,6 +1017,57 @@ mod tests {
         assert!(
             !NodeHealth::default().snapshot().runtime_ready,
             "unverified = not ready"
+        );
+    }
+
+    /// F-303: `RuntimeAppArmorUnavailable` is owned by the kubelet: one
+    /// copy, replaced by each definitive answer (so it clears once a
+    /// restarted runtime applies profiles), kept as is while undecided.
+    #[test]
+    fn apparmor_condition_is_replaced_never_duplicated() {
+        use crate::runtime::APPARMOR_CONDITION as T;
+        let now = SystemTime::UNIX_EPOCH;
+        let count = |cs: &[v1::NodeCondition]| cs.iter().filter(|c| c.type_ == T).count();
+        let status = |cs: &[v1::NodeCondition]| {
+            cs.iter()
+                .find(|c| c.type_ == T)
+                .map(|c| (c.status.clone(), c.reason.clone()))
+        };
+        let h = NodeHealth::default();
+        h.set_runtime_ready(true);
+        h.set_network_ready(true);
+        h.set_localhost_apparmor(Some(false));
+        let mut cs = merge_conditions(&[], h.snapshot(), now);
+        for _ in 0..3 {
+            cs = merge_conditions(&cs, h.snapshot(), now);
+        }
+        assert_eq!(count(&cs), 1, "{cs:?}");
+        assert_eq!(
+            status(&cs),
+            Some((
+                "True".to_owned(),
+                crate::runtime::APPARMOR_CONDITION_MISSING.to_owned()
+            ))
+        );
+        // A restarted kubelet has no answer yet: the last status stays.
+        let fresh = NodeHealth::default();
+        fresh.set_runtime_ready(true);
+        fresh.set_network_ready(true);
+        cs = merge_conditions(&cs, fresh.snapshot(), now);
+        assert_eq!(count(&cs), 1, "{cs:?}");
+        assert_eq!(status(&cs).map(|s| s.0), Some("True".to_owned()));
+        // The restarted runtime applies profiles: cleared, still one copy.
+        fresh.set_localhost_apparmor(Some(true));
+        for _ in 0..2 {
+            cs = merge_conditions(&cs, fresh.snapshot(), now);
+        }
+        assert_eq!(count(&cs), 1, "{cs:?}");
+        assert_eq!(
+            status(&cs),
+            Some((
+                "False".to_owned(),
+                crate::runtime::APPARMOR_CONDITION_APPLIES.to_owned()
+            ))
         );
     }
 
