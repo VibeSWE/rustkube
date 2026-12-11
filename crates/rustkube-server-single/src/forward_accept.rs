@@ -263,6 +263,11 @@ fn jump_cmds(forward: &ForwardChain) -> Vec<Vec<String>> {
         .iter()
         .map(|_| s(&["-D", "FORWARD", "-j", CHILD_CHAIN]))
         .collect();
+    // DO-NOT-LAND negative control: the jump goes back to the top.
+    cmds.push(s(&["-I", "FORWARD", "1", "-j", CHILD_CHAIN]));
+    if forward.child_jump_at.is_empty() {
+        return cmds;
+    }
     match forward.first_drop_at {
         Some(d) => {
             let before = forward.child_jump_at.iter().filter(|&&p| p < d).count();
