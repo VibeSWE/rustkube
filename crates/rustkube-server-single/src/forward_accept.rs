@@ -74,7 +74,8 @@ pub fn is_filter_target(target: &str) -> bool {
 pub struct ForwardChain {
     /// `-P FORWARD DROP`.
     pub policy_drop: bool,
-    /// An unconditional `-A FORWARD -j DROP` / `-j REJECT ...` rule.
+    /// An unconditional `-A FORWARD -j DROP` / `-j REJECT ...` rule (F-275:
+    /// a comment on it, `-m comment --comment ...`, keeps it unconditional).
     pub unconditional_drop: bool,
     /// `-A FORWARD -j RUSTKUBE-FORWARD` is there.
     pub jumps_to_child: bool,
@@ -129,6 +130,58 @@ impl ForwardChain {
     }
 }
 
+/// The words of one `iptables -S` line. `iptables` double-quotes an
+/// argument holding spaces (a `--comment`), escaping `"` and `\` inside with
+/// a backslash; a quoted argument is one word.
+fn rule_words(line: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut word = String::new();
+    let mut in_word = false;
+    let mut quoted = false;
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' if quoted => word.extend(chars.next()),
+            '"' => {
+                quoted = !quoted;
+                in_word = true;
+            }
+            c if c.is_whitespace() && !quoted => {
+                if in_word {
+                    out.push(std::mem::take(&mut word));
+                    in_word = false;
+                }
+            }
+            c => {
+                word.push(c);
+                in_word = true;
+            }
+        }
+    }
+    if in_word {
+        out.push(word);
+    }
+    out
+}
+
+/// `words` without the `comment` match (`-m comment`, `--comment <text>`),
+/// which selects no packets (F-275). Every other match is kept, so a rule
+/// is read as unconditional only when nothing but a comment is on it.
+fn without_comments(words: Vec<String>) -> Vec<String> {
+    let mut out = Vec::with_capacity(words.len());
+    let mut it = words.into_iter().peekable();
+    while let Some(w) = it.next() {
+        if w == "--comment" {
+            it.next();
+        } else if w == "-m" && it.peek().is_some_and(|m| m == "comment") {
+            it.next();
+        } else {
+            out.push(w);
+        }
+    }
+    out
+}
+
 /// Parses `iptables -S FORWARD` output.
 #[must_use]
 pub fn parse_forward(text: &str) -> ForwardChain {
@@ -136,7 +189,11 @@ pub fn parse_forward(text: &str) -> ForwardChain {
     let mut rule = 0_usize;
     let mut guards: Vec<usize> = Vec::new();
     for line in text.lines() {
-        let t: Vec<&str> = line.split_whitespace().collect();
+        // F-275: quote-aware words with the comment match dropped, so a
+        // commented catch-all is still unconditional and a comment's text
+        // never reads as a target.
+        let words = without_comments(rule_words(line));
+        let t: Vec<&str> = words.iter().map(String::as_str).collect();
         if t.starts_with(&["-A", "FORWARD"]) {
             rule += 1;
             let target = t
