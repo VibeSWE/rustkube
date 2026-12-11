@@ -27,7 +27,7 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
   FIX_A: 7aee1bef1c3defd540015dc185eb7c44ff2727c6
   FIX_B: 1e846716ca2c47b6f045912d57d1c793aef3053e
-  FIX_E: bf58a9866008201c48bd381385a053c72987e1cb
+  FIX_E: c06f5b088be56f3c13d43412063968428faa80d8
 
 jobs:
   verify:
@@ -39,7 +39,7 @@ jobs:
       matrix:
         include:
           - fix: E
-            pkg: rk-kubelet
+            pkg: rk-projected
     steps:
       - name: Free runner disk and add swap
         run: |
@@ -62,6 +62,16 @@ jobs:
         run: |
           git log --oneline -1
           ./scripts/verify-crate.sh "$PKG"
+      - name: privileged tmpfs emptyDir tests (as root, must not skip)
+        if: matrix.pkg == 'rk-projected'
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: |
+          set -eux
+          cargo nextest run --locked -p rk-projected --no-run
+          bin=$(ls -t target/debug/deps/suite-* | grep -v '\.d$' | head -1)
+          sudo env RK_REQUIRE_PRIVILEGED=1 "$bin" --exact volumes::empty_dir_memory_is_size_capped_tmpfs volumes::empty_dir_root_mode_follows_the_medium --test-threads 1 | tee priv.log
+          grep -q "2 passed" priv.log
 
   negative-control:
     name: negative control ${{ matrix.fix }} (new assertions must FAIL)
@@ -71,10 +81,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - fix: E
-            pkg: rk-kubelet
-            test: empty_dir_root_takes_the_pod_fs_group_with_setgid
-            expect: "setgid added to the 0777 emptyDir root"
+          - fix: E2
+            pkg: rk-projected
+            test: empty_dir_memory_is_size_capped_tmpfs
+            expect: "keeps the tmpfs default 1777"
     steps:
       - name: Free runner disk and add swap
         run: |
@@ -93,7 +103,12 @@ jobs:
           FIX: ${{ matrix.fix }}
         run: |
           set -eux
-          if [ "$FIX" = E ]; then
+          if [ "$FIX" = E2 ]; then
+            # The memory root goes back to mode=0777; the new const fn stays for the test.
+            f=crates/rk-projected/src/emptydir.rs
+            grep -q 'setup_volume_dir(parent, name, medium, empty_dir_mode(medium))' "$f"
+            sed -i 's|setup_volume_dir(parent, name, medium, empty_dir_mode(medium))|setup_volume_dir(parent, name, medium, EMPTY_DIR_MODE)|' "$f"
+          elif [ "$FIX" = E ]; then
             # Keep the new field (the test needs it), drop only the ownership walk.
             f=crates/rk-kubelet/src/volumes.rs
             grep -q 'if let Some(gid) = \*fs_group {' "$f"
@@ -112,13 +127,24 @@ jobs:
           git diff --stat
       - name: The new test fails
         env:
+          FIX: ${{ matrix.fix }}
           CARGO_BUILD_JOBS: "2"
           PKG: ${{ matrix.pkg }}
           TEST: ${{ matrix.test }}
           EXPECT: ${{ matrix.expect }}
         run: |
           set +e
-          cargo nextest run --locked -p "$PKG" --no-fail-fast -E "test(/$TEST/)" > nc.log 2>&1
+          if [ "$FIX" = E2 ]; then
+            # The tmpfs test needs root: run the suite binary itself, as root.
+            cargo nextest run --locked -p "$PKG" --no-run
+            bin=$(ls -t target/debug/deps/suite-* | grep -v '\.d$' | head -1)
+            sudo env RK_REQUIRE_PRIVILEGED=1 "$bin" --exact "volumes::$TEST" > raw.log 2>&1
+            # libtest output in nextest's line shape, for the counting below.
+            sed -e "s|^test volumes::$TEST \.\.\. ok|        PASS [ libtest ] $TEST|" \
+                -e "s|^test volumes::$TEST \.\.\. FAILED|        FAIL [ libtest ] $TEST|" raw.log > nc.log
+          else
+            cargo nextest run --locked -p "$PKG" --no-fail-fast -E "test(/$TEST/)" > nc.log 2>&1
+          fi
           grep -E '^\s+(PASS|FAIL) \[|panicked at|assertion|timed out|left:|right:' nc.log | sort -u | head -40
           passed=$(grep -cE '^\s+PASS \[' nc.log)
           failed=$(grep -E '^\s+FAIL \[' nc.log | awk '{print $NF}' | sort -u | wc -l)
