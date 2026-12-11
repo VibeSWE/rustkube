@@ -123,6 +123,9 @@ Options:
                                to start when a vxlan device (K3s flannel.1) holds it on our VNI
   --vxlan-device <NAME>        Its device (default: rk.vxlan)
   --insecure-registry <HOST>   Pull from HOST[:PORT] over plain HTTP, repeatable
+  --device-plugin-dir <PATH>   Device plugin dir: kubelet.sock is served there while the
+                               runtime can create device nodes (default:
+                               /var/lib/kubelet/device-plugins; empty: no device plugins)
   --eviction-hard <EXPR>       Hard eviction thresholds, kubelet syntax (default:
                                memory.available<100Mi,nodefs.available<10%,
                                nodefs.inodesFree<5%,imagefs.available<15%,imagefs.inodesFree<5%)
