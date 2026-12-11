@@ -29,7 +29,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f262-cm", sha: 7a933059c1777faef047856f651cfd25c125cf6c, crates: "rk-controller-manager" }
+          - { id: "f262-cm", sha: 9a95742a534b7fdbfbf72dab264e4bc7293bf019, crates: "rk-controller-manager" }
     steps:
       - name: Free runner disk
         run: |
@@ -62,7 +62,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f262", sha: bd04894a0a2336a94a9918d831635df8c2766b97, pkgs: "rk-controller-manager", filter: "test(omitted_class_pvc_deleted_before_prebind_never_claims_or_releases_the_pv)" }
+          - { id: "f262", sha: 22b758ed70daeb14e72f2f7e77ffe09446236fca, pkgs: "rk-controller-manager", filter: "test(omitted_class_pvc_deleted_before_prebind_never_claims_or_releases_the_pv)" }
     steps:
       - name: Free runner disk
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
@@ -100,7 +100,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "s1", sha: 7a933059c1777faef047856f651cfd25c125cf6c, loops: 3, iters: 100 }
+          - { id: "s1", sha: 9a95742a534b7fdbfbf72dab264e4bc7293bf019, loops: 3, iters: 100 }
     steps:
       - name: Free runner disk
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
