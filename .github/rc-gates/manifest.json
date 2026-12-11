@@ -14,7 +14,7 @@
     }
   },
   "branch": "t3/wave5-batch",
-  "builder": "pre-built",
+  "builder": "colab",
   "cargo_profile": {
     "codegen_units": 1,
     "lto": "fat",
@@ -23,7 +23,7 @@
     "strip": "symbols"
   },
   "commit": "3582f5893407c61e1a9844e5e135b03bcc67b576",
-  "created_at": "2026-12-10T23:43:26Z",
+  "created_at": "2026-12-11T00:03:23Z",
   "multicall_aliases": [
     "rustkube-server-single",
     "rustkube-anchor",
@@ -33,5 +33,14 @@
   "profile": "release",
   "rc_id": "rc9",
   "results_file": "results.jsonl",
-  "schema": 1
+  "schema": 1,
+  "workspace_tests": {
+    "allowed_reds": [],
+    "commit": "3582f5893407c61e1a9844e5e135b03bcc67b576",
+    "failed": 0,
+    "finished_utc": "2026-12-11T00:01:07Z",
+    "junit_sha256": "46ecb0ca30cf7ae299d38e840e7b27db086c8673a20353e1b391429f15719e1e",
+    "runner_euid": 1001,
+    "tests": 8559
+  }
 }
