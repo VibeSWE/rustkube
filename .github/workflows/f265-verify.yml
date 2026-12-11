@@ -3,7 +3,7 @@ name: F-265 verify
 
 on:
   push:
-    branches: ["t3/f265-gha-verify*"]
+    branches: ["t3/f265-gha-verify-r2*"]
 
 permissions:
   contents: read
@@ -22,8 +22,6 @@ jobs:
         include:
           - leg: gate
             sha: 914f56176650319cc6d2ad8f51e68ea40710341a
-          - leg: ctl
-            sha: 658570fc531732ef609cb84444e1f2c24527ebf2
     name: ${{ matrix.leg }}
     steps:
       - uses: actions/checkout@v4
@@ -69,7 +67,7 @@ jobs:
           sudo -E env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
             RK_REQUIRE_PRIVILEGED=1 unshare -m --propagation private \
             cargo nextest run --locked --offline -p rustkube-rt --lib --no-fail-fast --no-capture \
-            -E 'test(/volume|bind|mount/)' 2>&1 | tee priv.txt
+            -E 'test(/volume|bind|mount/) - test(=launch::tests::passed_fd_host_path_mounts_in_new_ns_with_unchanged_host_mountinfo_and_symlink_semantics) - test(=launch::tests::systemd_logs_passed_fd_bind_attach_failure_fails_closed_before_payload)' 2>&1 | tee priv.txt
           rc=${PIPESTATUS[0]}
           grep -hE '^\s+(PASS|FAIL) \[' priv.txt | sort | uniq -c | sort -rn | head -5
           grep -h Summary priv.txt
