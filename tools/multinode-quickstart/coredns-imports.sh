@@ -46,16 +46,17 @@ pass_if() { local n=$1 d=$2; shift 2; if "$@"; then check "$n" PASS "$d"; else c
 waitfor() { local t=$1 i; shift; for ((i = 0; i < t; i += 2)); do "$@" >/dev/null 2>&1 && return 0; sleep 2; done; return 1; }
 finish() {
   step "collect logs"
-  local total M f
+  local total M f r
   total=$(grep -c '^CHECK ' "$REPORT")
   echo "CHECKS total=$total expected=$EXPECTED_CHECKS" | tee -a "$REPORT"
   [ "$total" = "$EXPECTED_CHECKS" ] || FAILS=$((FAILS + 1))
   { k -n kube-system get cm,deploy,pods,events -o wide; k -n kube-system get cm coredns coredns-custom -o yaml
     ks -n kube-system get cm,deploy,pods,events -o wide; } > "$LOGS/diagnostics.txt" 2>&1
   for M in rkA rkB rkC rkF; do
-    for f in rk-server; do
-      sudo test -f "/var/lib/machines/$M/var/log/$f.log" && sudo cat "/var/lib/machines/$M/var/log/$f.log" > "$LOGS/$M-$f.log"
-    done
+    f=/var/lib/machines/$M/var/log/rk-server.log
+    # The copy is the driver user's (the redirect is meant to run unprivileged).
+    # shellcheck disable=SC2024
+    sudo test -f "$f" && sudo cat "$f" > "$LOGS/$M-rk-server.log"
   done
   if [ "$FAILS" = 0 ]; then r=PASS; else r=FAIL; fi
   echo "COREDNS_IMPORTS_RESULT $r fails=$FAILS checks=$total/$EXPECTED_CHECKS" | tee -a "$REPORT"
