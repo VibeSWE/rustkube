@@ -1,0 +1,48 @@
+# Branch-only verify runner (DO NOT LAND): F-292 recursive read-only advertising.
+#   f292-kubelet  verify-crate rk-kubelet @ t3/f292-rro-advertise (the F-292 tests must PASS)
+name: node-e2e verify
+
+on:
+  push:
+    branches: ["t3/node-e2e-verify*"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_BUILD_JOBS: 2
+  CARGO_TERM_COLOR: never
+
+jobs:
+  f292-kubelet:
+    name: verify rk-kubelet @ t3/f292-rro-advertise-r2
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
+      - uses: actions/checkout@v4
+        with:
+          ref: t3/f292-rro-advertise-r2
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: verify-crate.sh rk-kubelet
+        run: |
+          git log -1 --format='%H %s'
+          ./scripts/verify-crate.sh rk-kubelet 2>&1 | tee verify.log
+          grep -E 'Summary \[|ALL CHECKS' verify.log
+          for t in node_status_advertises_runtime_handler_features container_status_reports_the_resolved_recursive_read_only_mode \
+                   volume_mount_statuses_resolve_like_upstream node_runtime_handlers_advertise_each_backends_features; do
+            grep -E "PASS .*$t" verify.log
+          done
