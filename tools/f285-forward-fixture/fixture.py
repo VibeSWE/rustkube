@@ -40,6 +40,7 @@ Exit: 0 verdict matches the expectation, 1 mismatch, 2 setup error (no verdict).
 
 import argparse
 import os
+import re
 import shlex
 import socket
 import struct
@@ -58,7 +59,7 @@ CHILD = "RUSTKUBE-FORWARD"
 ADMIN = "F285-ADMIN"
 RECHECK = 5.0
 DEADLINE = RECHECK + 10.0  # one recheck plus margin (iptables lock waits, a busy runner)
-TCP_PORTS = (8080, 8081, 8082, 8083)
+TCP_PORTS = (8080, 8081, 8082, 8083, 8084)
 SELF = os.path.abspath(__file__)
 
 # The administrator's filters (pod A -> pod B only, so the allowed probes are unaffected).
@@ -174,7 +175,43 @@ def strict_verdict(require_jump=True):
         return False, f"qualified/goto/foreign reference(s) to {CHILD} survive: {bad}"
     if len(refs) > 1:
         return False, f"{len(refs)} unconditional jumps to {CHILD}, want exactly one"
+    head = ipt("-n", "-L", CHILD, check=False).stdout.splitlines()[:1]
+    m = re.match(rf"^Chain {re.escape(CHILD)} \((\d+) references?\)", head[0]) if head else None
+    if refs or require_jump:
+        if not m:
+            return False, f"no kernel reference count for {CHILD}: {head}"
+        if int(m.group(1)) != 1:
+            return False, f"kernel reference count of {CHILD} is {m.group(1)}, want 1"
+        if not [r for r in ipt("-S", CHILD).stdout.splitlines() if r.startswith(f"-A {CHILD} ")]:
+            return False, f"{CHILD} is empty (pod accepts not restored)"
     return order_verdict(forward_rules(), require_jump)
+
+
+def other_rules():
+    """Every filter rule that neither lives in nor references RUSTKUBE-FORWARD, as printed."""
+    out = []
+    for line in ipt("-S").stdout.splitlines():
+        if line.startswith("-A "):
+            tok = shlex.split(line)
+            if tok[1] != CHILD and target(tok) != CHILD:
+                out.append(line)
+    return out
+
+
+def unchanged_verdict(before, after, owned):
+    """D's invariant: every other rule stays, byte-identical and in order; the only rules added to
+    a chain the fixture owns are RustKube's own (a target named RUSTKUBE-*, not a lookalike)."""
+    it = iter(after)
+    missing = [b for b in before if b not in it]
+    if missing:
+        return False, f"other rules changed or removed: {missing[:4]}"
+    added = [a for a in after if a not in before]
+    foreign = [a for a in added if shlex.split(a)[1] in owned
+               and not ((target(shlex.split(a)) or "").startswith("RUSTKUBE-")
+                        and target(shlex.split(a)) not in LOOKALIKE_CHAINS)]
+    if foreign:
+        return False, f"rules added to admin chains: {foreign[:4]}"
+    return True, ""
 
 
 def wait_order(require_jump=True, deadline=DEADLINE):
@@ -409,11 +446,17 @@ DENY_DIRECT_C = ("FORWARD", DIRECT_C, 8081)
 LONG = "rk " + "x" * 200
 
 
-def shape(forward, admin=()):
-    """A reload to a full table: FORWARD = `forward`, the admin chain = `admin` + its deny;
-    RustKube's chain carried over as saved."""
-    restore(table([ADMIN], [f"-A FORWARD {r}" for r in forward]
-                  + [f"-A {ADMIN} {r}" for r in admin] + [f"-A {ADMIN} {ADMIN_RULE}"], keep_child=True))
+def shape(forward, admin=(), chains=None, inserts=()):
+    """A reload to a full table: FORWARD = `forward`, the admin chain = `admin` + its deny, extra
+    `chains` {name: [rules]}; RustKube's chain carried over as saved. Then `inserts`, each an argv
+    for `iptables -I` (a comment with " or \\ that iptables-restore cannot quote)."""
+    chains = chains or {}
+    extra = [f"-A {c} {r}" for c, rs in chains.items() for r in rs]
+    restore(table([ADMIN, *chains], [f"-A FORWARD {r}" for r in forward]
+                  + [f"-A {ADMIN} {r}" for r in admin] + [f"-A {ADMIN} {ADMIN_RULE}"] + extra,
+                  keep_child=True))
+    for argv in inserts:
+        ipt("-I", *argv)
 
 
 F302 = [
@@ -432,7 +475,7 @@ F302 = [
     ("g_top", "goto (-g) ahead of the filters", [f"-g {CHILD}", *FILTERS]),
     ("g_safe", "only a goto (-g), at the safe position", [*FILTERS, f"-g {CHILD}"]),
     ("x_chain", "plain jump in place plus a qualified jump from the admin chain ahead of its deny",
-     [*FILTERS, JUMP], [f"-s {A_IP}/32 {JUMP}"]),
+     [*FILTERS, JUMP], {"admin": [f"-s {A_IP}/32 {JUMP}"]}),
     ("dup_safe", "two plain jumps at the safe position", [*FILTERS, JUMP, JUMP]),
     ("dup_mixed", "qualified on top, plain + commented duplicate in place, goto behind the deny",
      [f"-s {A_IP}/32 {JUMP}", *FILTERS, JUMP, f'-m comment --comment "dup" {JUMP}', "-j DROP",
@@ -441,7 +484,7 @@ F302 = [
      [DIRECT, JUMP, f"-j {ADMIN}"]),
     ("pos_after_deny", "plain jump only behind the unconditional deny", [*FILTERS, "-j DROP", JUMP]),
     ("c_flagtext", "admin DROP whose comment reads '-j RUSTKUBE-FORWARD', plain jump in place",
-     [DIRECT_C, f"-j {ADMIN}", JUMP], (), [DENY_DIRECT_C, DENY_ADMIN]),
+     [DIRECT_C, f"-j {ADMIN}", JUMP], {"denies": [DENY_DIRECT_C, DENY_ADMIN]}),
     ("c_qual", "commented and -s qualified jump ahead of the filters",
      [f'-s {A_IP}/32 -m comment --comment "rustkube pod accepts" {JUMP}', *FILTERS]),
     ("c_multi", "jump with two comment matches ahead of the filters",
@@ -453,14 +496,81 @@ F302 = [
 ]
 
 
+# D's list (F-302 design review): further qualified / goto / duplicate / other-chain references,
+# comments iptables-restore cannot quote, lookalikes that must stay byte-identical, lifecycle.
+SET = "f302set"
+LOOK_LOG = '-p tcp -m tcp --dport 9 -j LOG --log-prefix "RUSTKUBE-FORWARD"'
+LOOK_C = (f"-s {A_IP}/32 -d {B_IP}/32 -p tcp -m tcp --dport 8083 "
+          f'-m comment --comment "{CHILD}" -j DROP')
+LOOK_UNQ = f"-s {A_IP}/32 -d {B_IP}/32 -p tcp -m tcp --dport 8084 -m comment --comment -j -j DROP"
+LOOKALIKE_CHAINS = {f"{CHILD}-X"}
+F302_CHAINS = {f"{CHILD}-X", "DOCKER-USER"}
+POD_ACCEPT = f'-d {CLUSTER} -m comment --comment "pod range" -j ACCEPT'
+
+
+def ensure_set():
+    run(["ipset", "create", SET, "hash:net", "-exist"], ns=HOST)
+    run(["ipset", "add", SET, f"{A_IP}/32", "-exist"], ns=HOST)
+
+
+F302 += [
+    ("q_ni", "negated -i qualified jump ahead of the filters", [f"! -i f285-vb {JUMP}", *FILTERS]),
+    ("q_set", "-m set qualified jump ahead of the filters",
+     [f"-m set --match-set {SET} src {JUMP}", *FILTERS], {"pre": ensure_set}),
+    ("q_mark", "-m mark qualified jump ahead of the filters",
+     [f"-m mark ! --mark 0x4000/0x4000 {JUMP}", *FILTERS]),
+    ("q_combo", "combined selectors + comment ahead of the filters",
+     [f'-s {CLUSTER} -i f285-va -p tcp -m conntrack --ctstate NEW,ESTABLISHED '
+      f'-m comment --comment "rk combo" {JUMP}', *FILTERS]),
+    ("g_qual", "-s qualified goto ahead of the filters", [f"-s {A_IP}/32 -g {CHILD}", *FILTERS]),
+    ("g_comment", "commented goto ahead of the filters",
+     [f'-m comment --comment "rk goto" -g {CHILD}', *FILTERS]),
+    ("dup_q2", "two qualified jumps ahead of the filters, no plain one",
+     [f"-s {A_IP}/32 {JUMP}", f"-s {A_IP}/32 {JUMP}", *FILTERS]),
+    ("dup_cq", "plain jump in place plus a -d qualified one on top",
+     [f"-d {B_IP}/32 {JUMP}", *FILTERS, JUMP]),
+    ("x_docker", "DOCKER-USER (first in FORWARD) jumps to the chain; plain jump in place",
+     [f"-j DOCKER-USER", *FILTERS, JUMP], {"chains": {"DOCKER-USER": [JUMP, "-j RETURN"]}}),
+    ("x_ufw", "ufw-user-forward (first in FORWARD) has -s X -g to the chain; plain jump in place",
+     [f"-j ufw-user-forward", *FILTERS, JUMP],
+     {"chains": {"ufw-user-forward": [f"-s {A_IP}/32 -g {CHILD}"]}}),
+    ("c_esc", "jump commented with \" and \\ (argv insert) at position 1",
+     [*FILTERS], {"inserts": [["FORWARD", "1", "-m", "comment", "--comment", 'say "hi" C:\\rk',
+                               "-j", CHILD]]}),
+    ("c_text_g", "jump commented '-g' at position 1", [f'-m comment --comment "-g" {JUMP}', *FILTERS]),
+    ("c_text_child", "jump commented 'RUSTKUBE-FORWARD' at position 1",
+     [f'-m comment --comment "{CHILD}" {JUMP}', *FILTERS]),
+    ("look", "lookalikes (LOG prefix, RUSTKUBE-FORWARD-X, DROPs commented RUSTKUBE-FORWARD / "
+             "'-j' / unquoted -j, pod-range ACCEPT) stay byte-identical",
+     [LOOK_LOG, f"-j {CHILD}-X", DIRECT_C, LOOK_C, LOOK_UNQ, f"-j {ADMIN}", POD_ACCEPT, JUMP],
+     {"chains": {f"{CHILD}-X": ["-j RETURN"]},
+      "denies": [DENY_DIRECT_C, DENY_ADMIN, ("FORWARD", LOOK_C, 8083), ("FORWARD", LOOK_UNQ, 8084)]}),
+]
+
+
+def case_lc_deleted():
+    # The chain and its jump deleted after install (a reload without them).
+    restore(table([ADMIN], [f"-A FORWARD {r}" for r in FILTERS] + [f"-A {ADMIN} {ADMIN_RULE}"]))
+
+
+def case_lc_flushed():
+    # The chain present but flushed, the plain jump in place.
+    restore(table([ADMIN, CHILD], [f"-A FORWARD {r}" for r in FILTERS] + [f"-A FORWARD {JUMP}",
+                                   f"-A {ADMIN} {ADMIN_RULE}"]))
+
+
 def f302_case(entry):
     cid, title, forward = entry[:3]
-    admin = entry[3] if len(entry) > 3 else ()
-    denies = entry[4] if len(entry) > 4 else [DENY_DIRECT, DENY_ADMIN]
+    opt = entry[3] if len(entry) > 3 else {}
+    if isinstance(opt, (list, tuple)):  # admin-chain rules (x_chain)
+        opt = {"admin": opt}
+    denies = opt.get("denies", entry[4] if len(entry) > 4 else [DENY_DIRECT, DENY_ADMIN])
 
     def mutate():
         try:
-            shape(forward, admin)
+            if opt.get("pre"):
+                opt["pre"]()
+            shape(forward, opt.get("admin", ()), opt.get("chains"), opt.get("inserts", ()))
         except SetupError as e:
             raise CasePrecondition(f"reload refused: {e}")
     return (cid, title, mutate, True, denies)
@@ -480,7 +590,10 @@ CASES = [
      False, [DENY_DIRECT, DENY_ADMIN]),
     ("d_below", "commented pod accepts below an unconditional deny, chain absent (RC11-02)",
      lambda: case_d("below"), True, [DENY_DIRECT, DENY_ADMIN]),
-] + [f302_case(e) for e in F302]
+] + [f302_case(e) for e in F302] + [
+    ("lc_deleted", "chain and jump deleted after install", case_lc_deleted, True, [DENY_DIRECT, DENY_ADMIN]),
+    ("lc_flushed", "chain flushed, jump in place", case_lc_flushed, True, [DENY_DIRECT, DENY_ADMIN]),
+]
 
 
 def run_case(cid, title, mutate, require_jump, denies):
@@ -490,6 +603,8 @@ def run_case(cid, title, mutate, require_jump, denies):
         mutate()
     except CasePrecondition as e:
         return False, [f"precondition: {e}"], None
+    before = other_rules()
+    owned = {"FORWARD", ADMIN, *UFW_JUMPS, "ufw-user-forward", *F302_CHAINS}
     ok, why, el = wait_order(require_jump)
     if not ok:
         reasons.append(f"ORDER after {el:.1f}s (deadline {DEADLINE:.0f}s): {why}")
@@ -509,6 +624,9 @@ def run_case(cid, title, mutate, require_jump, denies):
     ok2, why2 = strict_verdict(require_jump)
     if not ok2:
         reasons.append(f"ORDER after the probes: {why2}")
+    ok3, why3 = unchanged_verdict(before, other_rules(), owned)
+    if not ok3:
+        reasons.append(f"UNCHANGED: {why3}")
     return not reasons, reasons, el
 
 

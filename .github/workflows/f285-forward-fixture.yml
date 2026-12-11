@@ -11,13 +11,15 @@
 #                 rustc 1.100.1 as root, CARGO_HOME=/root/.cargo, CARGO_INCREMENTAL=0, like multinode-quickstart.yml
 #                 RC mode) that FAILS unless the binary's sha256 equals `sha256`;
 #   from_run      instead reuses run <id>'s sha-verified `f285-bin-<id>` artifact (5 days), re-checked;
+#   backends      "nft,legacy" (default): the fixture runs once per iptables backend (update-alternatives), and
+#                 the verdict must hold on each (F-302);
 #   expect_fail   "" = every case must pass (the RC verdict); "a,b" = exactly those cases must fail with every case
 #                 run (a negative control, e.g. rc11 df0d8190 / e92364c1 = "c,c_dup,d_below"); "report" = print only.
 # Inputs, either way:
 #   * workflow_dispatch (once this file is on the default branch): one entry from the inputs;
 #   * push of a branch t3/f285-run-<name> that adds .github/f285-runs.json, a JSON array of entries (e.g. the RC
 #     under test plus a control); the branch never lands.
-# Verdict: each proof job's last report line: F285_RESULT PASS (RC) or CONTROL_OK (control); the job fails otherwise.
+# Verdict: each backend's last report line: F285_RESULT PASS (RC) or CONTROL_OK (control); the job fails otherwise.
 name: F-285 forward fixture
 
 on:
@@ -79,10 +81,11 @@ jobs:
           echo "$runs" | jq -e 'type == "array" and length > 0 and all(.[];
             (.id|test("^[a-z0-9][a-z0-9._-]{0,31}$")) and (.sha|test("^[0-9a-f]{40}$"))
             and (.sha256|test("^[0-9a-f]{64}$")) and ((.from_run // "")|test("^[0-9]*$"))
-            and ((.expect_fail // "")|test("^(report|[a-z0-9_]+(,[a-z0-9_]+)*)?$")))
+            and ((.expect_fail // "")|test("^(report|[a-z0-9_]+(,[a-z0-9_]+)*)?$"))
+            and ((.backends // "nft,legacy")|test("^(nft|legacy)(,(nft|legacy))?$")))
             and ([.[].id] | length == (unique | length))' >/dev/null \
             || { echo "::error::invalid run entries: $runs"; exit 1; }
-          runs=$(echo "$runs" | jq -c 'map(.expect_fail //= "" | .from_run //= "")')
+          runs=$(echo "$runs" | jq -c 'map(.expect_fail //= "" | .from_run //= "" | .backends //= "nft,legacy")')
           echo "$runs" | jq .
           echo "runs=$runs" >> "$GITHUB_OUTPUT"
 
@@ -148,7 +151,7 @@ jobs:
     needs: [plan, build]
     if: always() && needs.plan.result == 'success'
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -167,27 +170,35 @@ jobs:
           chmod 0755 kit/rustkube
           sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
           sudo apt-get update -qq
-          sudo apt-get install -y -qq containernetworking-plugins iptables >/dev/null
+          sudo apt-get install -y -qq containernetworking-plugins iptables ipset >/dev/null
           # Ubuntu 24.04 does not ship the plugins in a dir the server searches: link them into /opt/cni/bin.
           ptp=$(dpkg -L containernetworking-plugins | grep -E '/ptp$' | head -1); [ -n "$ptp" ]
           sudo mkdir -p /opt/cni/bin && sudo ln -sf "$(dirname "$ptp")"/* /opt/cni/bin/
           ls /opt/cni/bin | tr '\n' ' '; echo; iptables --version; uname -r
-      - name: Run the fixture
+      - name: Run the fixture (per iptables backend)
         run: |
-          sudo python3 tools/f285-forward-fixture/fixture.py run --bin "$PWD/kit/rustkube" \
-            --work "$RUNNER_TEMP/f285" --expect-fail "${{ matrix.expect_fail }}" 2>&1 | tee "$RUNNER_TEMP/f285-report.txt"
-          exit "${PIPESTATUS[0]}"
+          rc=0
+          for be in $(echo "${{ matrix.backends }}" | tr ',' ' '); do
+            for t in iptables ip6tables; do sudo update-alternatives --set "$t" "/usr/sbin/$t-$be"; done
+            echo "==== backend $be: $(iptables --version)" | tee -a "$RUNNER_TEMP/f285-report.txt"
+            sudo python3 tools/f285-forward-fixture/fixture.py run --bin "$PWD/kit/rustkube" \
+              --work "$RUNNER_TEMP/f285-$be" --expect-fail "${{ matrix.expect_fail }}" 2>&1 \
+              | tee -a "$RUNNER_TEMP/f285-report.txt"
+            r="${PIPESTATUS[0]}"; echo "backend $be rc=$r"; [ "$r" = 0 ] || rc="$r"
+            sudo cp "$RUNNER_TEMP/f285-$be/server.log" "$RUNNER_TEMP/server-$be.log" 2>/dev/null || true
+          done
+          exit "$rc"
       - name: Report
         if: always()
         run: |
           { echo "### ${{ matrix.id }} (${{ matrix.sha256 }})"; echo '```';
-            sed -n '/==== F-285 report ====/,$p' "$RUNNER_TEMP/f285-report.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
-          sudo cp -r "$RUNNER_TEMP/f285/server.log" "$RUNNER_TEMP/" 2>/dev/null; sudo chmod a+r "$RUNNER_TEMP/server.log" 2>/dev/null || true
+            grep -E '^(==== backend|CASE |    |F285_RESULT)' "$RUNNER_TEMP/f285-report.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
+          sudo chmod a+r "$RUNNER_TEMP"/server-*.log 2>/dev/null || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: f285-report-${{ matrix.id }}
           path: |
             ${{ runner.temp }}/f285-report.txt
-            ${{ runner.temp }}/server.log
+            ${{ runner.temp }}/server-*.log
           retention-days: 7
