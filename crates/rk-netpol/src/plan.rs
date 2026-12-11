@@ -48,6 +48,9 @@ use crate::input::{PodInfo, Protocol};
 /// Output size is bounded by `prefix bits × except.len()`.
 #[must_use]
 pub fn subtract(cidr: Cidr, except: &[Cidr]) -> Vec<Cidr> {
+    if except.len() > 64 {
+        return vec![cidr];
+    }
     let mut out = Vec::new();
     subtract_into(cidr, except, &mut out);
     out
