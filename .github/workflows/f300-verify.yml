@@ -22,7 +22,7 @@ env:
 
 jobs:
   s1:
-    name: S1 grpc streaming @ 42f69e57
+    name: S1 grpc streaming @ a58cf98e
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -32,7 +32,7 @@ jobs:
           sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
       - uses: actions/checkout@v4
         with:
-          ref: 42f69e570a24e49f9be5a49d11a06cb860797ac9
+          ref: a58cf98e2cab637afb6dc681f2208fc2568fb4bb
           fetch-depth: 0
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -44,7 +44,7 @@ jobs:
         env:
           CARGO_BUILD_JOBS: "4"
         run: |
-          test "$(git rev-parse HEAD)" = 42f69e570a24e49f9be5a49d11a06cb860797ac9
+          test "$(git rev-parse HEAD)" = a58cf98e2cab637afb6dc681f2208fc2568fb4bb
           ./scripts/verify-crate.sh rk-csi-node
       - name: Dependents still build (clippy, all targets)
         env:
