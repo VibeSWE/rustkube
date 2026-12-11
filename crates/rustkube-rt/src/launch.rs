@@ -884,7 +884,7 @@ impl LeafGuard {
             if let DevicePolicy::DefaultDeny(extra) = devices {
                 match crate::devcg::attach_default_deny(dir, extra) {
                     Ok(()) => f |= cgroup::applied::DEVICES,
-                    Err(e) => warn_device_cgroup(&e),
+                    Err(e) => Self::warn_device_cgroup(&e),
                 }
             }
             cgroup::join_procs(dir)?;
