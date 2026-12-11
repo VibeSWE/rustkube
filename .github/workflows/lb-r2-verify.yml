@@ -1,0 +1,92 @@
+# Branch-only verify runner for the LB audit2 fixes (P2 speaker lease-read bound,
+# P3 AF_PACKET protocol 0 at socket(), quiet-until-advance fence, sharing-key docs):
+# verify-crate.sh rk-lb + rustkube-server-single (+ MSRV) at the fix, and one
+# DO-NOT-LAND negative control whose stall test must FAIL for the named reason.
+# Non-landing: lives only on its own t3/* branch.
+name: LB r2 verify
+
+on:
+  push:
+    branches:
+      - t3/lb-r2-gha-verify
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lb-r2-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NEXTEST_NO_TESTS: pass
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  verify:
+    name: verify lb r2 @ b4316496
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
+      - uses: actions/checkout@v4
+        with:
+          ref: b4316496041ec17ace0146cd73b5503676043ebe
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: MSRV toolchain
+        run: rustup toolchain install 1.85.0 --profile minimal
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: verify-crate.sh (fmt, ci-fast, clippy, nextest, doc, MSRV)
+        env:
+          CARGO_BUILD_JOBS: "4"
+        run: |
+          test "$(git rev-parse HEAD)" = b4316496041ec17ace0146cd73b5503676043ebe
+          ./scripts/verify-crate.sh rk-lb rustkube-server-single --msrv
+      - name: The speaker fence tests ran and passed
+        env:
+          CARGO_BUILD_JOBS: "4"
+        run: |
+          cargo nextest run --locked -p rustkube-server-single --lib -E 'test(lb::speaker::)' 2>&1 | tee sp.log
+          grep -E '^\s+PASS \[' sp.log
+          test "$(grep -cE '^\s+PASS \[' sp.log)" = 3
+
+  negative-control:
+    name: negative control unbounded lease read @ a883d044 (stall test must FAIL)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
+      - uses: actions/checkout@v4
+        with:
+          ref: a883d044028d58a17cd3e0f4b93a9ac70923c7d5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: The stall test fails without the bound, for the named reason
+        env:
+          CARGO_BUILD_JOBS: "4"
+        run: |
+          set +e
+          git log --oneline -1
+          cargo nextest run --locked -p rustkube-server-single --lib --no-fail-fast -E 'test(lb::speaker::)' > nc.log 2>&1
+          grep -E '^\s+(PASS|FAIL) \[' nc.log | sort -u
+          grep -E 'panicked at|must give up|left:|right:' nc.log | sort -u | head -20
+          passed=$(grep -cE '^\s+PASS \[' nc.log)
+          failed=$(grep -E '^\s+FAIL \[' nc.log | awk '{print $NF}' | sort -u)
+          echo "passed=$passed failed=$failed"
+          [ "$passed" = 2 ] && [ "$failed" = "lb::speaker::tests::a_stalled_lease_read_is_no_progress_and_fences" ] \
+            && grep -q "the lease read must give up after TICK" nc.log && { echo "NEGATIVE CONTROL OK"; exit 0; }
+          echo "NEGATIVE CONTROL BROKEN"; exit 1
