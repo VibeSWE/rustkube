@@ -352,8 +352,7 @@ mod tests {
         .expect("default: null must compile cleanly");
 
         // `nullableStr` with `default: null` must NOT inject `null`; `optStr: null` MUST be
-        // pruned by Pass 2 `prunenulls`; `defInt: null` replaced by `7`; `reqStr: null` kept
-        // so Pass 3 rejects it.
+        // pruned by Pass 2 `prunenulls`; `defInt: null` replaced by `7`.
         let mut doc = DynDoc::parse_str(r#"{"spec":{"reqStr":"ok","optStr":null,"defInt":null}}"#)
             .expect("p");
         schema.apply_defaults(&mut doc).expect("defaults");
@@ -365,6 +364,55 @@ mod tests {
             Some(7)
         );
         assert!(schema.validate(&doc).is_empty());
+
+        // Upstream `prunenulls` does not consult `required`: `reqStr: null` is pruned like
+        // any other non-nullable null without a default, and Pass 3 reports it missing.
+        let mut doc = DynDoc::parse_str(r#"{"spec":{"reqStr":null}}"#).expect("p");
+        schema.apply_defaults(&mut doc).expect("defaults");
+        assert!(doc.get_path("spec.reqStr").is_none());
+        let errs = schema.validate(&doc);
+        assert_eq!(errs.as_slice().len(), 1, "{:?}", errs.as_slice());
+        assert!(
+            errs.as_slice()
+                .iter()
+                .all(|e| e.kind == ValidationErrorKind::Required),
+            "{:?}",
+            errs.as_slice()
+        );
+
+        // Nor its type: a typeless `x-kubernetes-preserve-unknown-fields` property or
+        // `additionalProperties` value that is `null` is pruned too (W5a property oracle).
+        let typeless = CompiledSchema::from_json_str(
+            r#"{
+                "type": "object",
+                "properties": {
+                    "spec": {
+                        "type": "object",
+                        "properties": { "free": { "x-kubernetes-preserve-unknown-fields": true } }
+                    },
+                    "m": {
+                        "type": "object",
+                        "additionalProperties": { "x-kubernetes-preserve-unknown-fields": true }
+                    },
+                    "keep": {
+                        "type": "object",
+                        "additionalProperties": {
+                            "x-kubernetes-preserve-unknown-fields": true,
+                            "nullable": true
+                        }
+                    }
+                }
+            }"#,
+        )
+        .expect("compile");
+        let mut doc = DynDoc::parse_str(
+            r#"{"spec":{"free":null},"m":{"a":null,"b":{"x":null}},"keep":{"a":null}}"#,
+        )
+        .expect("p");
+        typeless.apply_defaults(&mut doc).expect("defaults");
+        let want =
+            DynDoc::parse_str(r#"{"keep":{"a":null},"m":{"b":{"x":null}},"spec":{}}"#).expect("p");
+        assert_eq!(doc.to_canonical_json(), want.to_canonical_json());
 
         // `requirePrunedDefaults`: default containing unknown fields MUST fail compile.
         let unpruned_default = r#"{
