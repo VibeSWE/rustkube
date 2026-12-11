@@ -107,6 +107,8 @@ jobs:
           pkgs=(busybox-static containernetworking-plugins)
           [ "$FS" != btrfs ] || pkgs+=(btrfs-progs)
           sudo apt-get install -y "${pkgs[@]}"
+          # Stopping Docker does not undo its iptables FORWARD policy DROP: record it.
+          echo "FORWARD before RustKube: $(sudo iptables -S FORWARD | head -1)"
           # rootless fallbacks stay off: both proofs run as root here.
           [ ! -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] || sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
 
@@ -158,7 +160,15 @@ jobs:
         run: |
           set +e
           echo "::group::server.log (tail)"; sudo tail -n 200 "$RKFS/quickstart/server.log"; echo "::endgroup::"
+          # kubectl get pods,endpointslices -A -o wide + CoreDNS/test pod logs, taken by the gate
+          # before it stopped the server.
+          echo "::group::cluster state at failure"; sudo cat "$RKFS/quickstart/cluster-state.txt"; echo "::endgroup::"
+          echo "::group::cni / forward / dns log lines"; sudo grep -E 'event=(default_config|existing_config|foreign_config_ignored|default_config_blocked|forward_accept|forward_accept_failed|forward_drop|masquerade_failed)|forward-policy-drop|cni-config' "$RKFS/quickstart/server.log"; echo "::endgroup::"
           echo "::group::host"; uname -a; sudo nft --version; sudo nft list tables; ip -br addr; ip route; echo "::endgroup::"
+          # Pod -> pod on one node crosses the FORWARD hook: Docker leaves its policy at DROP.
+          echo "::group::iptables -S FORWARD / RUSTKUBE-FORWARD"; sudo iptables -S FORWARD; sudo iptables -S RUSTKUBE-FORWARD; sudo iptables -V; echo "::endgroup::"
+          echo "::group::nft list chain ip filter FORWARD"; sudo nft list chain ip filter FORWARD; echo "::endgroup::"
+          echo "::group::CNI dirs"; ls -l /etc/cni/net.d /opt/cni/bin /usr/lib/cni; sudo head -c 2000 /etc/cni/net.d/* 2>/dev/null; echo "::endgroup::"
 
       - name: Summary
         if: always()

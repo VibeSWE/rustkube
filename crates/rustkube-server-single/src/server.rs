@@ -4457,7 +4457,10 @@ where
         crate::default_cni::plan(config),
         crate::default_cni::Plan::Write(_)
     ) {
-        crate::pod_masq::ensure(&[config.pod_cidr])
+        let masq = crate::pod_masq::ensure(&[config.pod_cidr]);
+        // Same-node pod -> pod is forwarded: a Docker/ufw FORWARD DROP would eat it.
+        crate::forward_accept::ensure_logged(&[config.pod_cidr]);
+        masq
     } else {
         Ok(())
     };
