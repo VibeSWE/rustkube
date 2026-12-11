@@ -861,6 +861,60 @@ fn unchanged_ruleset_sends_nothing() {
     assert_eq!(ap.backend().state_snapshot().genid, genid);
 }
 
+/// A cutover that loses a ruleset-generation race (`EBUSY`) is retried up to
+/// `DEFAULT_MAX_GENID_RETRIES` times and then reported as that conflict; the
+/// previous generation keeps enforcing meanwhile.
+#[test]
+fn genid_conflicts_are_retried_a_bounded_number_of_times() {
+    let ebusy = || NftError::kernel(16, "test", "EBUSY");
+    assert!(ebusy().is_genid_conflict());
+    let max = rk_proxy_nft::DEFAULT_MAX_GENID_RETRIES;
+
+    let mut ap = NetpolApplier::new(FakeNftBackend::new(), marker()).unwrap();
+    let deny = plan_for(0, &default_deny_x());
+    ap.sync(&deny).unwrap();
+    // The allow-all generation's only batch is the cutover.
+    for _ in 0..max {
+        ap.backend().inject_error(ebusy());
+    }
+    let open = plan_for(0, &[]);
+    ap.sync(&open).expect("conflicts within the retry budget");
+    assert_kernel_matches_plan(ap.backend(), &open);
+
+    ap.sync(&deny).unwrap();
+    for _ in 0..=max {
+        ap.backend().inject_error(ebusy());
+    }
+    let e = ap.sync(&open).expect_err("one conflict over the budget");
+    assert!(e.is_genid_conflict(), "{e}");
+    assert_kernel_matches_plan(ap.backend(), &deny);
+}
+
+/// A backend refusal of a batch that fits the datagram limit stays the
+/// permanent error it is; only an over-limit batch becomes a retryable
+/// `EMSGSIZE`.
+#[test]
+fn invalid_input_within_the_datagram_limit_is_not_reported_as_oversized() {
+    assert!(!rk_netpol_nft::is_cutover_too_large(&NftError::kernel(
+        12, "t", "ENOMEM"
+    )));
+    assert!(rk_netpol_nft::is_cutover_too_large(&NftError::kernel(
+        rk_netpol_nft::ERRNO_EMSGSIZE,
+        "t",
+        "EMSGSIZE"
+    )));
+    let mut ap = NetpolApplier::new(FakeNftBackend::new(), marker()).unwrap();
+    ap.sync(&plan_for(0, &default_deny_x())).unwrap();
+    ap.backend().inject_error(NftError::new(
+        NftErrorKind::InvalidInput,
+        "test",
+        "bad attribute",
+    ));
+    let e = ap.sync(&plan_for(0, &[])).unwrap_err();
+    assert!(matches!(e.kind(), NftErrorKind::InvalidInput), "{e}");
+    assert!(!rk_netpol_nft::is_cutover_too_large(&e), "{e}");
+}
+
 #[test]
 fn failed_cutover_keeps_previous_generation_enforcing() {
     let mut ap = NetpolApplier::new(FakeNftBackend::new(), marker()).unwrap();
@@ -1324,4 +1378,115 @@ fn real_kernel_cutover_at_the_pinned_size_boundary_is_retryable() {
     let open = plan_for(0, &[]);
     assert!(!ap.sync(&open).unwrap().unchanged);
     assert!(NetpolApplier::remove_table(ap.backend()).unwrap());
+}
+
+// ---------------------------------------------------------------- mutation survivors
+
+/// Dual-stack ipBlock peers and an open-ended (`..=65535`) port range: the
+/// random world above is IPv4-only with ports 80/81, so cargo-mutants found
+/// the IPv6 prefix mask, the per-family object index and the "full port
+/// range" shortcut in `port_exprs` unchecked.
+#[test]
+fn dual_stack_ip_blocks_and_open_ended_port_ranges_match_the_plan() {
+    // Pods live in the gated pod ranges; the ipBlock peers are outside them
+    // (an unknown address INSIDE a gated pod range is dropped as spoofed).
+    let pod6 = |host: u16| IpAddr::from([0xfd00, 0, 0, 0, 0, 0, 0, host]);
+    let v6 = |net: u16, host: u16| IpAddr::from([0x2001, 0xdb8, 0, net, 0, 0, 0, host]);
+    let pod = |name: &str, last: u8, host: u16| PodInfo {
+        namespace: "x".into(),
+        name: name.into(),
+        node_name: "node-0".into(),
+        labels: labels(&[("pod", name)]),
+        ips: vec![IpAddr::from([10, 0, 0, last]), pod6(host)],
+        host_network: false,
+        named_ports: vec![],
+    };
+    let pods = vec![pod("a", 1, 1), pod("b", 2, 2)];
+    let nss = vec![NamespaceInfo {
+        name: "x".into(),
+        labels: labels(&[("ns", "x")]),
+    }];
+    let block = |cidr: &str, except: &[&str]| NetworkPolicyPeer {
+        ip_block: Some(Box::new(IPBlock {
+            cidr: cidr.into(),
+            except: except.iter().map(|e| (*e).into()).collect(),
+        })),
+        ..NetworkPolicyPeer::default()
+    };
+    let mut np = NetworkPolicy::default();
+    np.metadata.namespace = "x".into();
+    np.metadata.name = "dual".into();
+    np.spec.pod_selector = *sel(&[("pod", "a")]).unwrap();
+    np.spec.policy_types = vec!["Ingress".into()];
+    np.spec.ingress = vec![NetworkPolicyIngressRule {
+        from: vec![
+            block("2001:db8::/64", &["2001:db8::2/127"]),
+            block("192.0.2.0/24", &["192.0.2.2/31"]),
+        ],
+        ports: vec![NetworkPolicyPort {
+            protocol: Some("TCP".into()),
+            port: Some(IntOrString::from_int(1000)),
+            end_port: Some(65535),
+        }],
+    }];
+    let c = compile(&[np], &pods, &nss, Scope::Node("node-0"));
+    assert!(c.issues.is_empty(), "{:?}", c.issues);
+    let gates = [gate_cidr(), Cidr::parse("fd00::/48").unwrap()];
+    let plan = Ruleset::plan(&c, &pods, &gates);
+    let mut ap = NetpolApplier::new(FakeNftBackend::new(), marker()).unwrap();
+    ap.sync(&plan).unwrap();
+
+    let v4 = |last: u8| IpAddr::from([192, 0, 2, last]);
+    let cases: [(IpAddr, [IpAddr; 5]); 2] = [
+        (
+            pod6(1),
+            [v6(0, 2), v6(0, 3), v6(0, 4), v6(1, 4), v6(0, 0xffff)],
+        ),
+        (
+            IpAddr::from([10, 0, 0, 1]),
+            [v4(2), v4(3), v4(4), v4(200), "192.0.3.4".parse().unwrap()],
+        ),
+    ];
+    for (dst, srcs) in cases {
+        for src in srcs {
+            for dport in [80u16, 999, 1000, 4242, 65535] {
+                let want = plan.verdict(src, dst, Protocol::Tcp, dport) == Verdict::Accept;
+                let pkt = Pkt {
+                    src,
+                    dst,
+                    l4: Protocol::Tcp.number(),
+                    dport,
+                    ct_state: NEW,
+                };
+                let got = kernel_verdict(ap.backend(), pkt);
+                assert_eq!(
+                    got == Out::Accept,
+                    want,
+                    "{src}->{dst} tcp/{dport}: kernel {got:?}"
+                );
+            }
+        }
+    }
+    // The oracle itself: inside the block, outside its except, ports 1000..=65535.
+    let (a4, a6) = (IpAddr::from([10, 0, 0, 1]), pod6(1));
+    for (src, dst) in [(v6(0, 4), a6), (v4(4), a4)] {
+        assert_eq!(
+            plan.verdict(src, dst, Protocol::Tcp, 65535),
+            Verdict::Accept
+        );
+        assert_eq!(plan.verdict(src, dst, Protocol::Tcp, 1000), Verdict::Accept);
+        assert_ne!(plan.verdict(src, dst, Protocol::Tcp, 999), Verdict::Accept);
+    }
+    assert_ne!(
+        plan.verdict(v6(0, 3), a6, Protocol::Tcp, 1000),
+        Verdict::Accept
+    );
+    assert_ne!(
+        plan.verdict(v6(1, 4), a6, Protocol::Tcp, 1000),
+        Verdict::Accept
+    );
+    assert_ne!(
+        plan.verdict(v4(3), a4, Protocol::Tcp, 1000),
+        Verdict::Accept
+    );
 }
