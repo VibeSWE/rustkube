@@ -1,0 +1,141 @@
+# Branch-only verify runner for F-262 (rewritten omitted-class PreBind race test): scripts/verify-crate.sh (fmt, xtask
+# ci-fast, clippy --all-targets -D warnings, nextest + doctests) at each listed SHA, plus negative controls
+# (a DO-NOT-LAND SHA whose named tests must FAIL). Non-landing: lives only on its own t3/* branch and runs on
+# pushes to exactly that branch. ubuntu-24.04: ubuntu-26.04's uutils sleep breaks a managed_rt test (F-177).
+name: F-262 verify
+
+on:
+  push:
+    branches:
+      - t3/f262-gha-verify
+
+permissions:
+  contents: read
+
+concurrency:
+  group: f262-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NEXTEST_NO_TESTS: pass
+  CARGO_TERM_COLOR: always
+
+jobs:
+  verify:
+    name: verify ${{ matrix.id }} @ ${{ matrix.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { id: "f262-cm", sha: 7a933059c1777faef047856f651cfd25c125cf6c, crates: "rk-controller-manager" }
+    steps:
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /; nproc; free -g
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: verify-crate.sh
+        env:
+          CRATES: ${{ matrix.crates }}
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+          git log --oneline -1
+          # shellcheck disable=SC2086
+          ./scripts/verify-crate.sh $CRATES
+
+  negative-control:
+    name: negative control ${{ matrix.id }} @ ${{ matrix.sha }} (tests must FAIL)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { id: "f262", sha: bd04894a0a2336a94a9918d831635df8c2766b97, pkgs: "rk-controller-manager", filter: "test(omitted_class_pvc_deleted_before_prebind_never_claims_or_releases_the_pv)" }
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Named tests fail without the fix
+        env:
+          FILTER: ${{ matrix.filter }}
+          PKGS: ${{ matrix.pkgs }}
+          CARGO_TERM_COLOR: never
+        run: |
+          set +e
+          git log --oneline -1
+          # shellcheck disable=SC2046
+          cargo nextest run --locked $(printf -- '-p %s ' $PKGS) --no-fail-fast -E "$FILTER" 2>&1 | tee nc.raw
+          rc=${PIPESTATUS[0]}
+          sed 's/\x1b\[[0-9;]*m//g' nc.raw > nc.log
+          # Per-test result lines only (the summary repeats FAIL lines; PASS lines appear once).
+          grep -E '^\s+(PASS|FAIL) \[' nc.log
+          ran=$(grep -cE '^\s+(PASS|FAIL) \[' nc.log); failed=$(grep -cE '^\s+FAIL \[' nc.log)
+          echo "ran=$ran failed=$failed rc=$rc"
+          [ "$ran" -gt 0 ] && [ "$failed" = "$ran" ] && { echo "NEGATIVE CONTROL OK: every named test fails without the fix"; exit 0; }
+          echo "NEGATIVE CONTROL BROKEN"; exit 1
+
+  stress:
+    name: stress the rewritten test @ ${{ matrix.sha }} (must never fail)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { id: "s1", sha: 7a933059c1777faef047856f651cfd25c125cf6c, loops: 3, iters: 100 }
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Build the suite binary
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+          cargo test --locked -p rk-controller-manager --test suite --no-run --message-format=json > build.json
+          bin=$(jq -r 'select(.reason=="compiler-artifact" and .target.name=="suite" and .executable!=null) | .executable' build.json | tail -1)
+          test -x "$bin"; echo "BIN=$bin" >> "$GITHUB_ENV"
+      - name: Stress loop under CPU contention
+        env:
+          LOOPS: ${{ matrix.loops }}
+          ITERS: ${{ matrix.iters }}
+          T: storage::omitted_class_pvc_deleted_before_prebind_never_claims_or_releases_the_pv
+        run: |
+          sudo apt-get install -y -qq stress-ng >/dev/null
+          stress-ng --cpu "$(( $(nproc) * 2 ))" --cpu-method matrixprod --timeout 0 >/dev/null 2>&1 &
+          SP=$!
+          mkdir -p out
+          for l in $(seq "$LOOPS"); do
+            (
+              for i in $(seq "$ITERS"); do
+                if "$BIN" --exact "$T" > "out/l$l-i$i.log" 2>&1 && grep -q '1 passed' "out/l$l-i$i.log"; then echo PASS >> "out/l$l.res"; rm -f "out/l$l-i$i.log"
+                else echo FAIL >> "out/l$l.res"; fi
+              done
+            ) &
+          done
+          wait $(jobs -p | grep -v "^$SP$") || true
+          kill "$SP" || true
+          shopt -s nullglob
+          for f in out/*.log; do echo "=== $f"; grep -E 'panicked|violated|timed out|must|test result' "$f"; done
+          iters=$(cat out/*.res | wc -l); fails=$(cat out/*.res | grep -c FAIL || true)
+          echo "ITERATIONS=$iters FAILURES=$fails"
+          [ "$fails" = 0 ] && [ "$iters" -gt 0 ]
