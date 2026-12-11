@@ -437,9 +437,10 @@ fn container_status_inner(
                     };
                     if regular_init {
                         // Upstream `prober_manager.UpdatePodStatus`: a
-                        // regular (non-restartable) init container always
-                        // reports `started: false` and is never ready
-                        // while running.
+                        // running regular (non-restartable) init container
+                        // is started (`isContainerStarted`: running, and it
+                        // can have no startup probe) but never ready while
+                        // running; it turns ready only on a zero exit.
                         st.started = Some(false);
                         st.ready = false;
                     } else {
@@ -2686,7 +2687,9 @@ mod tests {
         assert_eq!(init_cond.status, "False");
         assert_eq!(init_cond.reason, "ContainersNotInitialized");
 
-        // 2. Running regular init container: ready=false, started=false, state=Running.
+        // 2. Running regular init container: ready=false, started=true, state=Running
+        //    (upstream `isContainerStarted`; the node e2e "regular container has its
+        //    image updated during initialization" spec waits for `started`).
         let running_input = PodStatusInput {
             init: vec![ContainerView {
                 spec: ctr("init1"),
@@ -2706,7 +2709,7 @@ mod tests {
         let st = compute_pod_status(&pod, &running_input, SystemTime::UNIX_EPOCH);
         let init0 = st.init_container_statuses.first().expect("init0");
         assert!(!init0.ready);
-        assert_eq!(init0.started, Some(false));
+        assert_eq!(init0.started, Some(true));
         assert!(init0.state.running.is_some());
 
         // 3. Completed regular init container (exitCode 0): ready=true, started=false, state=Terminated.
