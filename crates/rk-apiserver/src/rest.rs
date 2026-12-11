@@ -552,7 +552,7 @@ fn go_json_start_error(body: &[u8]) -> Option<String> {
 /// Upstream `summarizeData`: `<empty>`, a JSON-looking body's first `max` bytes as text, any
 /// other body's first `max` bytes in hex; ` ...` when cut.
 fn summarize_data(data: &[u8], max: usize) -> String {
-    use core::fmt::Write as _;
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let Some(&first) = data.first() else {
         return "<empty>".to_owned();
     };
@@ -561,8 +561,9 @@ fn summarize_data(data: &[u8], max: usize) -> String {
         String::from_utf8_lossy(head).into_owned()
     } else {
         let mut h = String::with_capacity(head.len() * 2);
-        for b in head {
-            let _ = write!(h, "{b:02x}");
+        for &b in head {
+            h.push(char::from(HEX[usize::from(b >> 4)]));
+            h.push(char::from(HEX[usize::from(b & 0x0f)]));
         }
         h
     };
