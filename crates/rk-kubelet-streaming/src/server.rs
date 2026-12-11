@@ -5,7 +5,7 @@
 //! TLS and every HTTP request passes [`KubeletAuthenticator`] (`401` on failure or
 //! anonymous identity) and [`KubeletAuthorizer`] (`403` on denial) before dispatching
 //! to `/containerLogs`, `/exec`, `/attach`, `/portForward`, `/metrics/resource`,
-//! `/stats/summary`, or `/healthz`.
+//! `/stats/summary`, `/healthz`, or `/configz`.
 
 use core::convert::Infallible;
 use std::collections::BTreeMap;
@@ -16,6 +16,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use bytes::Bytes;
 use http::header::{AUTHORIZATION, UPGRADE};
 use http::{Request, Response, StatusCode};
 use hyper::body::Incoming;
@@ -354,6 +355,7 @@ struct SharedState {
     dialer: Arc<dyn NetnsDialer>,
     stats: Arc<dyn ResourceStatsSource>,
     summary: Option<Arc<dyn SummarySource>>,
+    configz: Option<Bytes>,
     summary_permits: Arc<Semaphore>,
     limits: ServerLimits,
     websockets_enabled: bool,
@@ -373,6 +375,7 @@ pub struct KubeletServer {
     dialer: Option<Arc<dyn NetnsDialer>>,
     stats: Arc<dyn ResourceStatsSource>,
     summary: Option<Arc<dyn SummarySource>>,
+    configz: Option<Bytes>,
     limits: ServerLimits,
     websockets_enabled: bool,
     upgrade_observer: Option<UpgradeObserver>,
@@ -409,6 +412,7 @@ impl KubeletServer {
             dialer: None,
             stats: Arc::new(StaticStatsSource::default()),
             summary: None,
+            configz: None,
             limits: ServerLimits::default(),
             websockets_enabled: true,
             upgrade_observer: None,
@@ -436,6 +440,18 @@ impl KubeletServer {
     #[must_use]
     pub fn with_summary(mut self, summary: Arc<dyn SummarySource>) -> Self {
         self.summary = Some(summary);
+        self
+    }
+
+    /// Serve `document` on `/configz` (`application/json`, `get nodes/configz`
+    /// or `get nodes/proxy`): upstream's `component-base/configz` body,
+    /// `{"kubeletconfig": {…}}`, rendered once by the embedder from the
+    /// configuration the kubelet actually runs with (the kubelet's
+    /// configuration is fixed for its lifetime, like upstream's, which sets
+    /// it once at start-up). Without one, `/configz` is `404`.
+    #[must_use]
+    pub fn with_configz(mut self, document: impl Into<Bytes>) -> Self {
+        self.configz = Some(document.into());
         self
     }
 
@@ -501,6 +517,7 @@ impl KubeletServer {
             dialer,
             stats: self.stats,
             summary: self.summary,
+            configz: self.configz,
             summary_permits: Arc::new(Semaphore::new(MAX_CONCURRENT_STATS_SUMMARY)),
             limits: self.limits,
             websockets_enabled: self.websockets_enabled,
@@ -718,6 +735,10 @@ async fn handle_request(
     // 7. Dispatch.
     match route {
         Route::Healthz => body::text(StatusCode::OK, "ok"),
+        Route::Configz => match &state.configz {
+            Some(doc) => body::bytes_with_type(StatusCode::OK, CONFIGZ_CONTENT_TYPE, doc.clone()),
+            None => body::from_route_error(&route::RouteError::NotFound),
+        },
         Route::MetricsResource => handle_metrics_resource(state).await,
         Route::StatsSummary => {
             // ONE request deadline, fixed before anything else: the form body
@@ -796,6 +817,9 @@ async fn handle_metrics_resource(state: Arc<SharedState>) -> Response<ResBody> {
         ),
     }
 }
+
+/// `Content-Type` of `/configz` (upstream `configz.handle`).
+const CONFIGZ_CONTENT_TYPE: &str = "application/json";
 
 /// Largest form-encoded `POST /stats/summary` body read.
 pub const MAX_STATS_SUMMARY_FORM_BYTES: usize = route::MAX_QUERY_LEN;

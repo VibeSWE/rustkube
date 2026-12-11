@@ -37,8 +37,8 @@ use rk_authz::{Authorizer, AuthorizerChain, Decision, PrivilegedGroups};
 use rk_client_api::Identity;
 use rk_kubelet_streaming::auth::{
     AuthzAdapter, AuthzAttrs, ChainAuthenticator, Credentials as KubeletCredentials,
-    KubeletAuthenticator, KubeletAuthorizer, SUBRESOURCE_HEALTHZ, SUBRESOURCE_LOG,
-    SUBRESOURCE_METRICS, SUBRESOURCE_PROXY, SUBRESOURCE_STATS,
+    KubeletAuthenticator, KubeletAuthorizer, SUBRESOURCE_CONFIGZ, SUBRESOURCE_HEALTHZ,
+    SUBRESOURCE_LOG, SUBRESOURCE_METRICS, SUBRESOURCE_PROXY, SUBRESOURCE_STATS,
 };
 use rk_kubelet_streaming::backend::{
     AttemptState, BoxFuture, ConfinedLogTarget, ContainerLogState, ContainerLogStatus,
@@ -87,6 +87,7 @@ struct TestPki {
     proxy_create_client: SignedCertificate,
     nobody_client: SignedCertificate,
     stats_reader_client: SignedCertificate,
+    configz_reader_client: SignedCertificate,
     sa_authn: Arc<ServiceAccountTokenAuthenticator>,
     bound_store: Arc<InMemoryBoundObjectStore>,
     metrics_reader_jwt: String,
@@ -131,6 +132,10 @@ impl TestPki {
             .sign_leaf(&LeafCertSpec::client("stats-reader", vec![]), &clock)
             .unwrap();
 
+        let configz_reader_client = ca
+            .sign_leaf(&LeafCertSpec::client("configz-reader", vec![]), &clock)
+            .unwrap();
+
         let signing_key = SigningKey::generate().unwrap();
         let ring = Arc::new(SigningKeyRing::new(signing_key));
         let sa_authn = Arc::new(
@@ -167,6 +172,7 @@ impl TestPki {
             proxy_create_client,
             nobody_client,
             stats_reader_client,
+            configz_reader_client,
             sa_authn,
             bound_store,
             metrics_reader_jwt: issued.token,
@@ -237,6 +243,7 @@ impl Authorizer for TestPolicyAuthorizer {
             | ("proxy-get", "get", SUBRESOURCE_PROXY)
             | ("proxy-create", "create", SUBRESOURCE_PROXY)
             | ("stats-reader", "get", SUBRESOURCE_STATS)
+            | ("configz-reader", "get", SUBRESOURCE_CONFIGZ)
             | ("system:serviceaccount:monitoring:metrics-reader", "get", SUBRESOURCE_METRICS) => {
                 Decision::Allow
             }
@@ -628,6 +635,11 @@ struct TestRig {
 
 impl TestRig {
     async fn start(limits: ServerLimits) -> Self {
+        Self::start_with(limits, None).await
+    }
+
+    /// [`Self::start`], serving `configz` on `/configz` when given.
+    async fn start_with(limits: ServerLimits, configz: Option<&'static str>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let sock_path = dir.path().join("helper.sock");
         let log_root = dir.path().join("pods");
@@ -695,6 +707,10 @@ impl TestRig {
         .unwrap()
         .with_stats(stats)
         .with_limits(limits);
+        let server = match configz {
+            Some(doc) => server.with_configz(doc),
+            None => server,
+        };
 
         let handle = server
             .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
@@ -754,6 +770,66 @@ impl TestRig {
         let body = resp.into_body().collect().await.unwrap().to_bytes();
         (status, headers, body)
     }
+}
+
+/// `/configz` serves the embedder's document verbatim as `application/json`
+/// to `get nodes/configz` (upstream `KubeletFineGrainedAuthz`) or the
+/// `get nodes/proxy` fallback the API server's node proxy relies on; other
+/// subresources are `403`, anonymous `401`, other methods `405`, and a
+/// server without a document answers `404`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn configz_serves_the_document_to_configz_or_proxy_readers() {
+    const DOC: &str =
+        r#"{"kubeletconfig":{"kind":"KubeletConfiguration","clusterDomain":"cluster.local"}}"#;
+    let rig = TestRig::start_with(ServerLimits::default(), Some(DOC)).await;
+    for client in [
+        &rig.pki.configz_reader_client,
+        &rig.pki.proxy_get_client,
+        &rig.pki.admin_client,
+    ] {
+        let (status, headers, body) = rig
+            .request(Some(client), Method::GET, "/configz", None)
+            .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(
+            headers.get(http::header::CONTENT_TYPE).unwrap(),
+            "application/json"
+        );
+        assert_eq!(&body[..], DOC.as_bytes());
+    }
+    for client in [
+        &rig.pki.healthz_only_client,
+        &rig.pki.stats_reader_client,
+        &rig.pki.proxy_create_client,
+        &rig.pki.nobody_client,
+    ] {
+        let (status, _, _) = rig
+            .request(Some(client), Method::GET, "/configz", None)
+            .await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+    }
+    // `nodes/configz` grants nothing else.
+    let (status, _, _) = rig
+        .request(
+            Some(&rig.pki.configz_reader_client),
+            Method::GET,
+            "/healthz",
+            None,
+        )
+        .await;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, _, _) = rig.request(None, Method::GET, "/configz", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _, _) = rig
+        .request(Some(&rig.pki.admin_client), Method::POST, "/configz", None)
+        .await;
+    assert_eq!(status, StatusCode::METHOD_NOT_ALLOWED);
+
+    let bare = TestRig::start(ServerLimits::default()).await;
+    let (status, _, _) = bare
+        .request(Some(&bare.pki.admin_client), Method::GET, "/configz", None)
+        .await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 // -----------------------------------------------------------------------------
