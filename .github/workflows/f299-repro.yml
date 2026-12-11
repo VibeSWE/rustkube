@@ -1,0 +1,34 @@
+# F-299 repro (branch-only, never lands): util-linux `unshare --user=<pin>` as root, no RustKube code.
+name: F-299 repro
+on:
+  push:
+    branches: ["t3/f299-unshare-repro*"]
+permissions:
+  contents: read
+jobs:
+  repro:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, ubuntu-22.04]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 10
+    steps:
+      - name: unshare pins as root
+        run: |
+          set +e
+          uname -r; unshare --version; findmnt -no TARGET,FSTYPE,PROPAGATION /var/tmp / ; sudo aa-status 2>/dev/null | grep -i unshare
+          sysctl kernel.unprivileged_userns_clone user.max_user_namespaces kernel.apparmor_restrict_unprivileged_userns 2>/dev/null
+          sudo apt-get install -y -q strace >/dev/null 2>&1
+          d=/var/tmp/pin; sudo mkdir -p $d
+          t() { n=$1; shift; for f in "$@"; do :; done; sudo touch $d/ipc $d/net $d/uts $d/user; sudo "${@}"; echo "CASE $n rc=$?"; sudo umount $d/ipc $d/net $d/uts $d/user 2>/dev/null; }
+          t ipc-only        unshare --ipc=$d/ipc true
+          t user-nomap      unshare --user=$d/user true
+          t user-map        unshare --map-root-user --user=$d/user true
+          t user-map-pid    unshare --map-root-user --user=$d/user --fork true
+          t full-test       unshare --map-root-user --ipc=$d/ipc --net=$d/net --uts=$d/uts --user=$d/user true
+          t full-nomap      unshare --ipc=$d/ipc --net=$d/net --uts=$d/uts --user=$d/user true
+          echo "== strace of the failing shape"
+          sudo touch $d/user; sudo strace -f -e trace=unshare,clone,clone3,mount,open_tree,move_mount,fsmount,mount_setattr,setns unshare --map-root-user --user=$d/user true 2>&1 | tail -30
+          sudo umount $d/user 2>/dev/null
+          sudo dmesg | tail -15
