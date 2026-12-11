@@ -2560,6 +2560,28 @@ impl AgentKubelet {
         }
     }
 
+    /// The `/configz` document of this kubelet served on `address`: the
+    /// endpoint authenticates client certificates only (no bearer tokens).
+    fn configz(&self, cfg: &AgentConfig, address: std::net::IpAddr) -> Vec<u8> {
+        use rustkube_server_single::kubelet_configz::{ConfigzRuntime, ConfigzServing, render};
+        let kcfg = match self {
+            Self::Fake(k) => k.config(),
+            Self::Rt(k) => k.config(),
+        };
+        let runtime = match &cfg.runtime {
+            AgentRuntime::Fake => ConfigzRuntime::Fake,
+            AgentRuntime::Rt { .. } => ConfigzRuntime::Native,
+        };
+        render(
+            kcfg,
+            &ConfigzServing {
+                address,
+                runtime,
+                bearer_tokens: false,
+            },
+        )
+    }
+
     fn pod_lookup(&self) -> rk_kubelet::KubeletPodLookup {
         match self {
             Self::Fake(k) => k.pod_lookup(),
@@ -4048,6 +4070,7 @@ async fn start_endpoint(
         usage: AgentKubelet::usage_mode(cfg),
         pods: kubelet.pod_lookup(),
         log_root: cfg.data_dir.join("logs"),
+        configz: kubelet.configz(cfg, node_ip),
     };
     let (task, state) = kubelet_endpoint::spawn(params, listener, bg.signal());
     (Some(task), state)

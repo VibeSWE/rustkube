@@ -27,6 +27,8 @@ import xml.etree.ElementTree as ET
 STATES = ("pass", "fail", "skip", "missing")
 GAP_BUCKETS = ("gap", "gap-skip", "gap-missing")
 SUMMARY_LIST_CAP = 250
+DEFAULT_TITLE = "Extended e2e: RustKube vs upstream v1.37.3"
+DEFAULT_UP_LABEL = "Upstream (kind)"
 _SIG = re.compile(r"^\[(sig-[a-z-]+)\]")
 
 
@@ -108,7 +110,7 @@ def sig_of(name):
 
 
 def render(rows, counts, regressions, meta, have_up, baseline_given):
-    L = [f"## Extended e2e: RustKube vs upstream v1.37.3 ({meta.get('tier', '?')} tier)", ""]
+    L = [f"## {meta.get('title') or DEFAULT_TITLE} ({meta.get('tier', '?')} tier)", ""]
     if meta.get("note"):
         L += [meta["note"], ""]
     L += [f"- Planned specs: {len(rows)} in {meta.get('shards', '?')} shards"
@@ -117,7 +119,7 @@ def render(rows, counts, regressions, meta, have_up, baseline_given):
     up_c = collections.Counter(u for _, u, _, _ in rows)
     L.append("- RustKube: " + ", ".join(f"{k} {rk_c.get(k, 0)}" for k in STATES))
     if have_up:
-        L.append("- Upstream (kind): " + ", ".join(f"{k} {up_c.get(k, 0)}" for k in STATES))
+        L.append(f"- {meta.get('up_label') or DEFAULT_UP_LABEL}: " + ", ".join(f"{k} {up_c.get(k, 0)}" for k in STATES))
     else:
         L.append("- Upstream baseline: not run (gaps below are RustKube failures without a diff)")
     if baseline_given:
@@ -150,6 +152,8 @@ def main(argv=None):
     ap.add_argument("--fail-on-regression", action="store_true")
     ap.add_argument("--note", default="", help="one line placed under the heading (ref, sha, runner)")
     ap.add_argument("--out", required=True)
+    ap.add_argument("--title", default=DEFAULT_TITLE, help="summary heading (other suites reuse this diff)")
+    ap.add_argument("--up-label", default=DEFAULT_UP_LABEL, help="how the summary names the upstream side")
     a = ap.parse_args(argv)
     with open(a.plan, encoding="utf-8") as f:
         plan = json.load(f)
@@ -164,7 +168,8 @@ def main(argv=None):
             baseline = [x.strip() for x in f if x.strip() and not x.startswith("#")]
     rows, counts, regressions = compare(planned, rk, up, baseline)
     os.makedirs(a.out, exist_ok=True)
-    meta = {"tier": plan.get("tier"), "shards": len(plan["shards"]), "limit": plan.get("limit"), "note": a.note}
+    meta = {"tier": plan.get("tier"), "shards": len(plan["shards"]), "limit": plan.get("limit"), "note": a.note,
+            "title": a.title, "up_label": a.up_label}
     with open(os.path.join(a.out, "summary.txt"), "w", encoding="utf-8") as f:
         f.write(render(rows, counts, regressions, meta, have_up, baseline is not None))
     with open(os.path.join(a.out, "results.tsv"), "w", encoding="utf-8") as f:
@@ -172,7 +177,7 @@ def main(argv=None):
         for n, u, r, b in sorted(rows, key=lambda x: (x[3], x[0])):
             f.write(f"{b}\t{u}\t{r}\t{sig_of(n)}\t{n}\n")
     with open(os.path.join(a.out, "rk-pass.txt"), "w", encoding="utf-8") as f:
-        f.write("# RustKube extended e2e passes (candidate --baseline); tier "
+        f.write(f"# RustKube passes of {a.title} (candidate --baseline); tier "
                 f"{plan.get('tier')}, {sum(1 for n in planned if rk.get(n) == 'pass')} specs\n")
         f.write("".join(n + "\n" for n in planned if rk.get(n) == "pass"))
     with open(os.path.join(a.out, "counts.json"), "w", encoding="utf-8") as f:

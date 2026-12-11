@@ -5061,6 +5061,17 @@ fn quiesce_invalid_local_claim(
     removed.map(|_removed| true)
 }
 
+/// The `/configz` runtime facts of `mode`.
+fn configz_runtime(mode: &RuntimeMode) -> crate::kubelet_configz::ConfigzRuntime<'_> {
+    use crate::kubelet_configz::ConfigzRuntime;
+    match mode {
+        RuntimeMode::Rt { .. } => ConfigzRuntime::Native,
+        RuntimeMode::Fake => ConfigzRuntime::Fake,
+        #[cfg(feature = "cri")]
+        RuntimeMode::Cri { socket, .. } => ConfigzRuntime::Cri { socket },
+    }
+}
+
 /// Builds the kubelet and starts its HTTPS endpoint (streams reach the same
 /// runtime the kubelet drives).
 /// `pod_cidr`: the local Node's claimed `spec.podCIDR` (registered by the
@@ -5079,6 +5090,15 @@ where
 {
     let mut kcfg = build_kubelet_config(config, endpoint.port());
     kcfg.pod_cidr = pod_cidr.map(str::to_owned);
+    let endpoint = endpoint.with_configz(crate::kubelet_configz::render(
+        &kcfg,
+        &crate::kubelet_configz::ConfigzServing {
+            address: config.node_ip,
+            runtime: configz_runtime(&config.runtime),
+            // The cluster chain: client certificates and bound SA tokens.
+            bearer_tokens: true,
+        },
+    ));
     let log_root = kcfg.log_root.clone();
     let clock = Arc::new(SystemClock);
 

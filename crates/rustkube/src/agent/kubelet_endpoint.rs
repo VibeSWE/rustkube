@@ -761,6 +761,9 @@ pub(super) struct EndpointParams {
     pub(super) usage: UsageMode,
     pub(super) pods: KubeletPodLookup,
     pub(super) log_root: PathBuf,
+    /// The `/configz` document of the agent's kubelet
+    /// (`rustkube_server_single::kubelet_configz::render`).
+    pub(super) configz: Vec<u8>,
 }
 
 /// The current serving pair: the on-disk one when still usable, else a
@@ -901,7 +904,8 @@ fn build_server(
         authz,
     )
     .map_err(|e| agent_err(format!("kubelet endpoint: {e}")))?
-    .with_serving_cert(Arc::clone(&serving));
+    .with_serving_cert(Arc::clone(&serving))
+    .with_configz(p.configz.clone());
     Ok((server, serving))
 }
 

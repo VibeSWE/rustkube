@@ -25,8 +25,11 @@
 //!      kubelet (`pkg/kubelet/server/auth.go`), verb from the HTTP method:
 //!        /stats/*   → nodes/stats   (GET → get, POST → create)
 //!        /metrics/* → nodes/metrics
-//!        /containerLogs /exec /attach /portForward /healthz → nodes/proxy
+//!        /containerLogs /exec /attach /portForward → nodes/proxy
+//!        /healthz → nodes/healthz, /configz → nodes/configz (both falling
+//!        back to nodes/proxy, upstream KubeletFineGrainedAuthz)
 //!      ├─ crate::node_stream::NodeStreamingBackend (runtime seam)
+//!      ├─ crate::kubelet_configz::render (/configz)
 //!      ├─ crate::node_metrics::KubeletResourceStats (/metrics/resource)
 //!      └─ crate::node_metrics::KubeletSummaryStats (/stats/summary)
 //!  pods/proxy, services/proxy: dialed directly at the pod / endpoint address
@@ -197,6 +200,9 @@ pub(crate) struct KubeletEndpointSetup {
     /// The server's live authorizer (RBAC behind `system:masters` and the
     /// Node authorizer, audited).
     authz: Arc<dyn Authorizer>,
+    /// The `/configz` document ([`crate::kubelet_configz`]), once the
+    /// kubelet's configuration is final.
+    configz: Option<bytes::Bytes>,
 }
 
 impl core::fmt::Debug for KubeletEndpointSetup {
@@ -229,7 +235,16 @@ impl KubeletEndpointSetup {
             },
             authn,
             authz,
+            configz: None,
         })
+    }
+
+    /// Serves `document` ([`crate::kubelet_configz::render`] of the kubelet's
+    /// final configuration) on `/configz`.
+    #[must_use]
+    pub(crate) fn with_configz(mut self, document: Vec<u8>) -> Self {
+        self.configz = Some(bytes::Bytes::from(document));
+        self
     }
 
     /// The port the endpoint will listen on (published with the Node).
@@ -260,7 +275,7 @@ impl KubeletEndpointSetup {
         };
         let authn: Arc<dyn KubeletAuthenticator> = Arc::new(ClusterKubeletAuthn(self.authn));
         let authz: Arc<dyn KubeletAuthorizer> = Arc::new(NodeSubresourceAuthz(self.authz));
-        let handle = node_kubelet_server(
+        let server = node_kubelet_server(
             NodeKubeletSources {
                 node_name: &config.node_name,
                 data_dir: &config.data_dir,
@@ -272,9 +287,14 @@ impl KubeletEndpointSetup {
             self.tls,
             authn,
             authz,
-        )?
-        .serve_on(listener)
-        .map_err(|e| err_kubelet(format!("serve kubelet endpoint: {e}")))?;
+        )?;
+        let server = match self.configz {
+            Some(document) => server.with_configz(document),
+            None => server,
+        };
+        let handle = server
+            .serve_on(listener)
+            .map_err(|e| err_kubelet(format!("serve kubelet endpoint: {e}")))?;
         Ok(KubeletEndpoint(Some(handle)))
     }
 }
