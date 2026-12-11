@@ -1,0 +1,87 @@
+# F-300 S6: device-plugin end-to-end check (tools/f300-device-plugin-e2e; test infra only, no product code).
+# One root runner builds the server from the checked-out commit (gate profile), runs it single-node with
+# --spawn-runtime (the tools/f294-rt-rollback-fixture venue) and a fake v1beta1 device plugin in the Intel GPU
+# plugin's shape (pinned grpcio) on /var/lib/kubelet/device-plugins/kubelet.sock; the "GPU" is a loop device.
+# Cases 1-7 are listed in e2e.py. Verdict: the last line F300_RESULT PASS; the job fails otherwise.
+# Inputs, either way:
+#   * workflow_dispatch (once this file is on the default branch): ref + extra server flags;
+#   * push of a branch t3/f300-dp-e2e-run-<name> (never lands); extra server flags, one per line, may be put
+#     in .github/f300-dp-e2e-args on that branch.
+name: F-300 device-plugin e2e
+
+on:
+  push:
+    branches:
+      - t3/f300-dp-e2e-run-*
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Commit or branch to build the server from (default: the dispatched ref)"
+        required: false
+        default: ""
+      server_args:
+        description: "Extra `rustkube server` flags, space separated"
+        required: false
+        default: ""
+      grace_wait:
+        description: "Seconds to wait for the capacity removal after the plugin is gone (report; 0 skips)"
+        required: false
+        default: "400"
+
+permissions:
+  contents: read
+
+jobs:
+  e2e:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci && sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.ref }}
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - name: Build the server (gate profile)
+        run: |
+          git log -1 --format='%H %s'
+          cargo build --locked --profile gate -p rustkube --bin rustkube
+          mkdir -p kit && cp target/gate/rustkube kit/rustkube && sha256sum kit/rustkube
+      - name: Venue
+        run: |
+          set -euo pipefail
+          sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq containernetworking-plugins busybox-static >/dev/null
+          sudo swapoff -a
+          br=$(dpkg -L containernetworking-plugins | grep -E '/bridge$' | head -1); [ -n "$br" ]
+          echo "CNI_BIN_DIR=$(dirname "$br")" >> "$GITHUB_ENV"
+          python3 -m venv "$RUNNER_TEMP/dpvenv"
+          "$RUNNER_TEMP/dpvenv/bin/pip" install -q --only-binary=:all: \
+            grpcio==1.76.0 grpcio-tools==1.76.0 protobuf==6.33.6
+          "$RUNNER_TEMP/dpvenv/bin/pip" freeze
+      - name: Device-plugin e2e
+        env:
+          IN_ARGS: ${{ inputs.server_args }}
+          GRACE: ${{ inputs.grace_wait || '400' }}
+        run: |
+          set -uo pipefail
+          extra=()
+          for f in $IN_ARGS; do extra+=(--server-arg="$f"); done
+          if [ -f .github/f300-dp-e2e-args ]; then
+            while IFS= read -r f; do [ -n "$f" ] && extra+=(--server-arg="$f"); done < .github/f300-dp-e2e-args
+          fi
+          echo "extra server flags: ${extra[*]:-none}"
+          sudo python3 -I tools/f300-device-plugin-e2e/e2e.py --bin "$PWD/kit/rustkube" --work /var/lib/rk-f300 \
+            --cni-bin-dir "$CNI_BIN_DIR" --plugin-python "$RUNNER_TEMP/dpvenv/bin/python" \
+            --grace-wait "$GRACE" "${extra[@]}" 2>&1 | tee "$RUNNER_TEMP/f300.txt"
+          rc=${PIPESTATUS[0]}
+          if [ "$rc" = 0 ] && ! grep -q '^F300_RESULT PASS' "$RUNNER_TEMP/f300.txt"; then rc=1; fi
+          exit "$rc"
+      - if: always()
+        run: |
+          { echo '```'; grep -E "^F300 CASE|^    |^F300_RESULT" "$RUNNER_TEMP/f300.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
