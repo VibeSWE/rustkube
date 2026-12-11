@@ -4265,6 +4265,41 @@ fn validate_windows(spec: &PodSpec, path: &FieldPath) -> ErrorList {
     errs
 }
 
+/// Most bytes `spec.hostnameOverride` may hold (upstream
+/// `validatePodHostName`: 64, the kernel's UTS hostname limit plus NUL).
+const HOSTNAME_OVERRIDE_MAX_LEN: i64 = 64;
+
+/// `validatePodHostName` (`pkg/apis/core/validation/validation.go`, the
+/// `HostnameOverride` feature, GA and locked on in v1.37): a
+/// `spec.hostnameOverride` may not be combined with `setHostnameAsFQDN:
+/// true` or `hostNetwork: true`, is at most 64 bytes and must be an RFC 1123
+/// DNS subdomain.
+#[must_use]
+pub fn validate_pod_host_name(spec: &PodSpec, path: &FieldPath) -> ErrorList {
+    let mut errs = ErrorList::new();
+    let Some(name) = spec.hostname_override.as_deref() else {
+        return errs;
+    };
+    let p = path.child("hostnameOverride");
+    if spec.set_hostname_as_fqdn == Some(true) {
+        errs.push(FieldError::forbidden(
+            &p,
+            "may not be specified when setHostnameAsFQDN is true",
+        ));
+    }
+    if spec.host_network {
+        errs.push(FieldError::forbidden(
+            &p,
+            "may not be specified when hostNetwork is true",
+        ));
+    }
+    if i64::try_from(name.len()).unwrap_or(i64::MAX) > HOSTNAME_OVERRIDE_MAX_LEN {
+        errs.push(FieldError::too_long(&p, HOSTNAME_OVERRIDE_MAX_LEN));
+    }
+    errs.append(invalid_each(&p, name, is_dns1123_subdomain(name)));
+    errs
+}
+
 /// `validateHostUsers` (`pkg/apis/core/validation/validation.go:4040`).
 /// Note upstream's exact field-path casing (`hostNetwork`, `HostPID`, `HostIPC`,
 /// `<container>.volumeDevices`).
@@ -4478,6 +4513,7 @@ pub fn validate_pod_spec_with_options(
     ));
     errs.append(validate_windows_host_process_pod(spec, path));
     errs.append(validate_host_users(spec, opts, path));
+    errs.append(validate_pod_host_name(spec, path));
     errs.append(validate_pod_spec_scalars(spec, path));
     if !spec.host_aliases.is_empty() {
         errs.append(validate_host_aliases(
