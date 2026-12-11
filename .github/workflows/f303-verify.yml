@@ -1,0 +1,64 @@
+# F-303 verify (branch-only, never lands), toolchain 1.100.1; product head pinned.
+name: F-303 verify
+on:
+  push:
+    branches: ["t3/f303-gha-verify*"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "4"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_TARGET_DIR: /mnt/rk-target
+  HEAD_SHA: 9452b19838a09ea59f93e9e97a72ab2c43ccaa90
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [clippy, msrv, cifast, kubelet-lib, kubelet-tests, rt, kubelet-rt, priv]
+    name: ${{ matrix.leg }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9452b19838a09ea59f93e9e97a72ab2c43ccaa90
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.leg == 'msrv' && '1.85.0' || '1.100.1' }}
+          components: clippy, rustfmt
+      - run: sudo install -d -m 0755 -o "$(id -u)" -g "$(id -g)" "$CARGO_TARGET_DIR"
+      - run: test "$(git rev-parse HEAD)" = "$HEAD_SHA"
+      - if: matrix.leg == 'clippy'
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked -p rustkube-rt -p rk-kubelet -p rustkube-kubelet-rt -p rustkube-server-node-stream --all-targets -- -D warnings
+      - if: matrix.leg == 'msrv'
+        run: cargo check --locked -p rustkube-rt -p rk-kubelet -p rustkube-kubelet-rt -p rustkube-server-node-stream --all-targets
+      - if: matrix.leg == 'cifast'
+        run: cargo --locked xtask ci-fast --ledger conformance/ledger.toml --base-ref origin/t3/wave5-batch
+      - if: matrix.leg == 'kubelet-lib'
+        run: cargo test --locked -p rk-kubelet --lib
+      - if: matrix.leg == 'kubelet-tests'
+        run: |
+          cargo test --locked -p rk-kubelet --test suite
+          cargo test --locked -p rk-kubelet --test alloc
+          cargo test --locked -p rk-kubelet --doc
+      - if: matrix.leg == 'rt'
+        run: |
+          cargo test --locked -p rustkube-rt --lib
+          cargo test --locked -p rustkube-rt --test lifecycle
+          cargo test --locked -p rustkube-rt --test alloc
+          cargo test --locked -p rustkube-rt --doc
+      - if: matrix.leg == 'kubelet-rt'
+        run: |
+          cargo test --locked -p rustkube-kubelet-rt
+          cargo test --locked -p rustkube-server-node-stream
+      - if: matrix.leg == 'priv'
+        run: |
+          cargo test --locked --no-run -p rustkube-rt --test e2e -p rustkube-kubelet-rt --test privileged_e2e
+          sudo -E env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}"             RK_REQUIRE_PRIVILEGED=1 cargo test --locked -p rustkube-rt --test e2e
+          sudo -E env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}"             RK_REQUIRE_PRIVILEGED=1 cargo test --locked -p rustkube-kubelet-rt --test privileged_e2e
