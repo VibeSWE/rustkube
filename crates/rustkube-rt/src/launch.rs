@@ -401,6 +401,125 @@ pub struct LaunchSpec {
     /// assert it. Gates a non-privileged [`LaunchMount::devices`] bind
     /// ([`check_launch_devcg`]).
     pub devcg_attached: bool,
+    /// `--device`, F-300: device-plugin devices ([`crate::api::ContainerSpec::devices`]),
+    /// each allowed by the leaf's device program and bind-mounted from its
+    /// passed fd ([`bind_allocated_devices`]); `--isolation full`, a rootfs
+    /// and no user namespace only.
+    pub devices: Vec<LaunchDevice>,
+}
+
+/// F-300: one device-plugin device as the launcher receives it: its node
+/// arrives as a passed `O_PATH` fd that must still be this exact node
+/// ([`check_device_fd`]).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct LaunchDevice {
+    /// Absolute destination inside the rootfs.
+    pub container_path: PathBuf,
+    /// `BPF_DEVCG_ACC_*` bits (`rwm` subset, non-empty).
+    pub access: u8,
+    /// Block (else character) device.
+    pub block: bool,
+    /// Device major number.
+    pub major: u32,
+    /// Device minor number.
+    pub minor: u32,
+}
+
+impl LaunchDevice {
+    /// The `--device` node argument `<access>:<c|b>:<major>:<minor>`.
+    fn node_arg(&self) -> String {
+        let ty = if self.block { 'b' } else { 'c' };
+        format!("{}:{ty}:{}:{}", self.access, self.major, self.minor)
+    }
+
+    fn parse_args(it: &mut dyn Iterator<Item = OsString>) -> io::Result<Self> {
+        let node = it.next().ok_or_else(|| bad("--device node"))?;
+        let path = PathBuf::from(it.next().ok_or_else(|| bad("--device container_path"))?);
+        let parsed = node.to_str().and_then(|n| {
+            let mut f = n.split(':');
+            let access: u8 = f.next()?.parse().ok()?;
+            let block = match f.next()? {
+                "b" => true,
+                "c" => false,
+                _ => return None,
+            };
+            let d = Self {
+                container_path: path,
+                access,
+                block,
+                major: f.next()?.parse().ok()?,
+                minor: f.next()?.parse().ok()?,
+            };
+            (f.next().is_none() && d.node_arg() == n).then_some(d)
+        });
+        match parsed {
+            Some(d)
+                if d.access != 0
+                    && d.access & !crate::devcg::ACC_RWM == 0
+                    && d.container_path.is_absolute() =>
+            {
+                Ok(d)
+            }
+            _ => Err(bad("bad --device")),
+        }
+    }
+
+    /// The device-cgroup allow rule for exactly this node.
+    #[must_use]
+    pub const fn rule(&self) -> crate::devcg::DeviceRule {
+        crate::devcg::DeviceRule {
+            ty: if self.block {
+                crate::devcg::DevType::Block
+            } else {
+                crate::devcg::DevType::Char
+            },
+            major: Some(self.major),
+            minor: Some(self.minor),
+            access: self.access,
+        }
+    }
+}
+
+/// F-300: `(block, major, minor)` of a passed device fd, which must name a
+/// character or block device node (a regular file, directory or socket is
+/// refused).
+///
+/// # Errors
+/// `fstat` failure or not a device node.
+pub fn stat_device_fd(fd: BorrowedFd<'_>) -> io::Result<(bool, u32, u32)> {
+    use rustix::fs::FileType;
+    let st = rustix::fs::fstat(fd)?;
+    let block = match FileType::from_raw_mode(st.st_mode) {
+        FileType::BlockDevice => true,
+        FileType::CharacterDevice => false,
+        _ => return Err(bad("passed device fd is not a character or block device")),
+    };
+    #[allow(clippy::useless_conversion)]
+    let rdev = u64::from(st.st_rdev);
+    Ok((block, rustix::fs::major(rdev), rustix::fs::minor(rdev)))
+}
+
+/// F-300: the passed fd still names `d`'s node (type and numbers); a node
+/// replaced since it was granted is refused, never followed.
+///
+/// # Errors
+/// Not a device node, or another one.
+pub fn check_device_fd(fd: BorrowedFd<'_>, d: &LaunchDevice) -> io::Result<()> {
+    if stat_device_fd(fd)? == (d.block, d.major, d.minor) {
+        Ok(())
+    } else {
+        Err(bad(&format!(
+            "device {}: the passed node is not the granted {} {}:{}",
+            d.container_path.display(),
+            if d.block {
+                "block device"
+            } else {
+                "character device"
+            },
+            d.major,
+            d.minor
+        )))
+    }
 }
 
 /// One bind mount as the launcher receives it: the confinement contract of
@@ -656,6 +775,7 @@ impl LaunchSpec {
                     Some(parse_ident(&v).ok_or_else(|| bad("bad --volume-root-ident"))?);
             }
             "--mount" => self.mounts.push(LaunchMount::parse_args(it)?),
+            "--device" => self.devices.push(LaunchDevice::parse_args(it)?),
             "--hostname" => {
                 let v = it.next().ok_or_else(|| bad("--hostname"))?;
                 self.hostname = Some(v.into_string().map_err(|_| bad("bad --hostname"))?);
@@ -791,6 +911,11 @@ impl LaunchSpec {
                     .into(),
             );
         }
+        for d in &self.devices {
+            a.push("--device".into());
+            a.push(d.node_arg().into());
+            a.push(d.container_path.as_os_str().to_owned());
+        }
         if let Some(u) = self.userns {
             a.push("--userns-host-start".into());
             a.push(u.host_start.to_string().into());
@@ -838,13 +963,13 @@ enum DevicePolicy<'a> {
 }
 
 impl DevicePolicy<'_> {
-    /// The policy of `spec`. The extra allow entries of runtime-assigned
-    /// devices (CRI `Device`s, device-plugin allocations) arrive with F-300.
-    fn of(spec: &LaunchSpec) -> Self {
+    /// The policy of `spec`; `extra` are its device-plugin devices' rules
+    /// ([`LaunchDevice::rule`], F-300).
+    fn of<'a>(spec: &LaunchSpec, extra: &'a [crate::devcg::DeviceRule]) -> DevicePolicy<'a> {
         if spec.privileged {
-            Self::AllowAll
+            DevicePolicy::AllowAll
         } else {
-            Self::DefaultDeny(&[])
+            DevicePolicy::DefaultDeny(extra)
         }
     }
 }
@@ -1390,6 +1515,8 @@ pub fn run_container(sock: BorrowedFd<'_>, spec: &LaunchSpec) -> io::Result<()> 
     } else {
         Vec::new()
     };
+    check_launch_device_spec(spec)?;
+    let device_fds = receive_device_fds(sock, spec, id)?;
     let pid_target = if spec.pid_target {
         Some(receive_pid_target(sock, id)?)
     } else {
@@ -1398,7 +1525,9 @@ pub fn run_container(sock: BorrowedFd<'_>, spec: &LaunchSpec) -> io::Result<()> 
     let mut f = 0;
     let leaf = match &spec.cgroup {
         Some(p) => {
-            let (g, bits) = LeafGuard::join(p, &spec.limits, DevicePolicy::of(spec))?;
+            let rules: Vec<crate::devcg::DeviceRule> =
+                spec.devices.iter().map(LaunchDevice::rule).collect();
+            let (g, bits) = LeafGuard::join(p, &spec.limits, DevicePolicy::of(spec, &rules))?;
             f |= bits;
             Some(g)
         }
@@ -1411,7 +1540,7 @@ pub fn run_container(sock: BorrowedFd<'_>, spec: &LaunchSpec) -> io::Result<()> 
         full,
         f,
         vroot.as_ref(),
-        mount_fds,
+        (mount_fds, device_fds),
         pid_target.as_ref(),
     );
     if res.is_err() {
@@ -2209,6 +2338,100 @@ fn send_mount_source_fds(
     Ok(())
 }
 
+/// F-300: `aux` of a device fd handoff ([`MOUNT_SOURCE_HANDOFF`] record,
+/// `aux = DEVICE_AUX_BASE + device index`), disjoint from every mount index
+/// so a mount fd can never be taken for a device or the other way round.
+pub const DEVICE_AUX_BASE: u32 = 1 << 31;
+
+/// F-300: sends every device fd of `fds` over `sock` in device order, after
+/// the mount source fds (rt to the launcher, the launcher to `init`).
+///
+/// # Errors
+/// Index overflow or a failed send.
+pub fn send_device_fds(sock: BorrowedFd<'_>, id: ContainerId, fds: &[OwnedFd]) -> io::Result<()> {
+    for (idx, fd) in fds.iter().enumerate() {
+        let aux = u32::try_from(idx)
+            .ok()
+            .and_then(|i| DEVICE_AUX_BASE.checked_add(i))
+            .ok_or_else(|| bad("device index overflow"))?;
+        let handoff = Msg {
+            aux,
+            ..Msg::for_id(MOUNT_SOURCE_HANDOFF, id, 0)
+        };
+        wire::send(sock, &handoff, &[fd.as_fd()])?;
+    }
+    Ok(())
+}
+
+/// F-300: receives one fd per `spec.devices` entry on `sock`, in order, each
+/// still the granted node ([`check_device_fd`]).
+///
+/// # Errors
+/// Timeout, EOF, an unexpected record / index, or another node.
+fn receive_device_fds(
+    sock: BorrowedFd<'_>,
+    spec: &LaunchSpec,
+    id: ContainerId,
+) -> io::Result<Vec<OwnedFd>> {
+    let mut out = Vec::with_capacity(spec.devices.len());
+    for (idx, d) in spec.devices.iter().enumerate() {
+        if !wait_readable(Some(sock), INIT_STATUS_TIMEOUT_SECS * 1000) {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                format!("no device fd handed over for device {idx}"),
+            ));
+        }
+        let expected_aux = u32::try_from(idx)
+            .ok()
+            .and_then(|i| DEVICE_AUX_BASE.checked_add(i))
+            .ok_or_else(|| bad("device index overflow"))?;
+        let fd = match wire::recv(sock)? {
+            Some((msg, mut fds))
+                if msg.op == MOUNT_SOURCE_HANDOFF
+                    && msg.id == id
+                    && msg.aux == expected_aux
+                    && fds.count() == 1 =>
+            {
+                fds.take1().ok_or_else(|| bad("device fd missing"))?
+            }
+            Some(_) => return Err(bad("unexpected record instead of a device fd handoff")),
+            None => {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "control socket closed before a device fd handoff",
+                ));
+            }
+        };
+        check_device_fd(fd.as_fd(), d)?;
+        out.push(fd);
+    }
+    Ok(out)
+}
+
+/// F-300: devices need `--isolation full`, a rootfs, no user namespace
+/// (`hostUsers: false` is refused, as rt does) and at most
+/// [`crate::api::MAX_DEVICES`] entries.
+///
+/// # Errors
+/// `InvalidInput` naming the reason.
+fn check_launch_device_spec(spec: &LaunchSpec) -> io::Result<()> {
+    if spec.devices.is_empty() {
+        return Ok(());
+    }
+    if spec.iso() != Isolation::Full || spec.rootfs.is_none() {
+        return Err(bad("--device requires --isolation full and a rootfs"));
+    }
+    if spec.userns.is_some() {
+        return Err(bad(
+            "device plugins are not supported with hostUsers: false",
+        ));
+    }
+    if spec.devices.len() > crate::api::MAX_DEVICES {
+        return Err(bad("too many --device"));
+    }
+    Ok(())
+}
+
 #[allow(clippy::too_many_lines, clippy::too_many_arguments)]
 fn launch_payload(
     sock: BorrowedFd<'_>,
@@ -2217,7 +2440,7 @@ fn launch_payload(
     full: bool,
     mut f: u32,
     vroot: Option<&PinnedVolumeRoot>,
-    mount_fds: Vec<Option<OwnedFd>>,
+    (mount_fds, device_fds): (Vec<Option<OwnedFd>>, Vec<OwnedFd>),
     pid_target: Option<&(i32, OwnedFd)>,
 ) -> io::Result<()> {
     if spec.readonly_rootfs && spec.rootfs.is_none() {
@@ -2324,6 +2547,10 @@ fn launch_payload(
     }
     // Close launcher copies immediately after SCM_RIGHTS handoff to `init`.
     drop(mount_fds);
+    if let Err(e) = send_device_fds(st_r.as_fd(), id, &device_fds) {
+        return Err(kill_child(&mut child, e));
+    }
+    drop(device_fds);
     if let Some(target_fds) = pid_target_handoff {
         return handoff_pid_target_payload(
             sock,
@@ -2993,6 +3220,126 @@ fn bind_host_devices(dev: BorrowedFd<'_>) -> io::Result<usize> {
         }
     }
     Ok(n)
+}
+
+/// F-300: a detached clone of each device node (`open_tree(OPEN_TREE_CLONE)`
+/// of its passed fd, re-checked against the grant first), made `nosuid` and
+/// `MS_PRIVATE`, taken while still in the node's mount namespace (a clone
+/// from another namespace is refused with `EINVAL`).
+///
+/// # Errors
+/// Another node, or a failed clone.
+fn clone_device_trees(spec: &LaunchSpec, fds: Vec<OwnedFd>) -> io::Result<Vec<OwnedFd>> {
+    use rustix::mount::OpenTreeFlags;
+    if fds.len() != spec.devices.len() {
+        return Err(bad("device fds do not match --device"));
+    }
+    let mut trees = Vec::with_capacity(fds.len());
+    for (d, fd) in spec.devices.iter().zip(fds) {
+        check_device_fd(fd.as_fd(), d)?;
+        let tree = step(
+            "device: clone node",
+            rustix::mount::open_tree(
+                &fd,
+                "",
+                OpenTreeFlags::AT_EMPTY_PATH
+                    | OpenTreeFlags::OPEN_TREE_CLONE
+                    | OpenTreeFlags::OPEN_TREE_CLOEXEC,
+            ),
+        )?;
+        step(
+            "device: harden clone",
+            sys::mount_setattr_attrs(tree.as_fd(), sys::MOUNT_ATTR_NOSUID, sys::MS_PRIVATE, false),
+        )?;
+        trees.push(tree);
+    }
+    Ok(trees)
+}
+
+/// F-300: attaches each cloned device node ([`clone_device_trees`]) at its
+/// `container_path` inside the rootfs (upstream: the device plugin's
+/// `DeviceSpec` becomes an OCI device). The placeholder is created
+/// `O_EXCL` (an existing non-directory is reused) under parents made
+/// fd-relative, never following a symlink; the node's own mount governs
+/// opening it, and the leaf's device program allows exactly the granted
+/// access (an unallocated sibling stays `EPERM`). Two mappings of one path
+/// are identical (rt refuses otherwise), so the first one wins.
+///
+/// # Errors
+/// A path component that is not a directory, or a failed attach.
+fn bind_allocated_devices(
+    root: BorrowedFd<'_>,
+    devices: &[LaunchDevice],
+    trees: Vec<OwnedFd>,
+) -> io::Result<()> {
+    use rustix::fs::{Mode, OFlags};
+    use rustix::mount::MoveMountFlags;
+    let mut done: Vec<&Path> = Vec::with_capacity(devices.len());
+    for (d, tree) in devices.iter().zip(trees) {
+        if done.contains(&d.container_path.as_path()) {
+            continue;
+        }
+        let rel = d
+            .container_path
+            .strip_prefix("/")
+            .map_err(|_| bad("device container_path is not absolute"))?;
+        let comps: Vec<&std::ffi::OsStr> = rel.iter().collect();
+        let Some((leaf, parents)) = comps.split_last() else {
+            return Err(bad("device container_path is the root"));
+        };
+        let leaf = leaf
+            .to_str()
+            .ok_or_else(|| bad("device container_path is not UTF-8"))?;
+        let mut dir: Option<OwnedFd> = None;
+        for c in parents {
+            let at = dir.as_ref().map_or(root, OwnedFd::as_fd);
+            match rustix::fs::mkdirat(at, *c, Mode::from_raw_mode(0o755)) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                Err(e) => return Err(e.into()),
+            }
+            dir = Some(step(
+                "device: open parent",
+                rustix::fs::openat(
+                    at,
+                    *c,
+                    OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::CLOEXEC,
+                    Mode::empty(),
+                ),
+            )?);
+        }
+        let at = dir.as_ref().map_or(root, OwnedFd::as_fd);
+        match rustix::fs::openat(
+            at,
+            leaf,
+            OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::WRONLY | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        ) {
+            Ok(f) => drop(f),
+            Err(rustix::io::Errno::EXIST) => {}
+            Err(e) => return Err(e.into()),
+        }
+        let target = rk_mount::open_beneath_no_symlinks(at, leaf, OFlags::PATH | OFlags::CLOEXEC)
+            .map_err(rk_err("device: pin placeholder"))?;
+        let st = rustix::fs::fstat(&target)?;
+        if rustix::fs::FileType::from_raw_mode(st.st_mode) == rustix::fs::FileType::Directory {
+            return Err(bad(&format!(
+                "device {}: a directory is in the way",
+                d.container_path.display()
+            )));
+        }
+        step(
+            "device: attach node",
+            rustix::mount::move_mount(
+                tree.as_fd(),
+                "",
+                target.as_fd(),
+                "",
+                MoveMountFlags::MOVE_MOUNT_F_EMPTY_PATH | MoveMountFlags::MOVE_MOUNT_T_EMPTY_PATH,
+            ),
+        )?;
+        done.push(&d.container_path);
+    }
+    Ok(())
 }
 
 /// `hostIPC`: attaches the node's `/dev/shm` onto the pinned `target`
@@ -3766,7 +4113,12 @@ pub fn check_launch_devcg(spec: &LaunchSpec) -> io::Result<()> {
         .find(|m| m.devices && !mount_devices_authorized(spec.privileged, spec.caps, userns))
     {
         Some(m) => Err(devcg_refused(&m.container_path)),
-        None => Ok(()),
+        // F-300: a device-plugin device is allowed only by the leaf's
+        // program (a privileged container has none and needs none).
+        None => match spec.devices.first().filter(|_| !spec.privileged) {
+            Some(d) => Err(devcg_refused(&d.container_path)),
+            None => Ok(()),
+        },
     }
 }
 
@@ -5281,7 +5633,7 @@ fn attach_proc_mount(proc_tree: &OwnedFd, target: BorrowedFd<'_>) -> io::Result<
 fn setup_rootfs(
     spec: &LaunchSpec,
     root: &Path,
-    staged: &mut [Option<StagedMount>],
+    (staged, device_trees): (&mut [Option<StagedMount>], Vec<OwnedFd>),
     idmapped_rootfs: Option<OwnedFd>,
     mountinfo: &OwnedFd,
     proc_tree: Option<OwnedFd>,
@@ -5364,6 +5716,7 @@ fn setup_rootfs(
         harden_kernel_fs,
         spec.devcg_attached,
     )?;
+    bind_allocated_devices(rootfd.as_fd(), &spec.devices, device_trees)?;
     if spec.readonly_rootfs {
         make_rootfs_readonly(rootfd.as_fd(), mountinfo, &applied)?;
     }
@@ -5449,7 +5802,7 @@ fn mount_host_proc(proc_tree: Option<OwnedFd>) -> io::Result<()> {
 fn build_mounts(
     spec: &LaunchSpec,
     vroot: Option<&PinnedVolumeRoot>,
-    mount_fds: &mut [Option<OwnedFd>],
+    (mount_fds, device_fds): (&mut [Option<OwnedFd>], Vec<OwnedFd>),
     userns_fd: Option<BorrowedFd<'_>>,
     proc_tree: Option<OwnedFd>,
 ) -> io::Result<()> {
@@ -5471,6 +5824,7 @@ fn build_mounts(
     check_launch_binds(spec)?;
     check_launch_devcg(spec)?;
     let mut staged = prepare_bind_mounts(vroot, &spec.mounts, mount_fds, userns_fd)?;
+    let device_trees = clone_device_trees(spec, device_fds)?;
     const OVERLAYFS_SUPER_MAGIC: u64 = 0x794C_7630;
     let idmapped_rootfs = match (&spec.rootfs, spec.userns, userns_fd) {
         (Some(root), Some(m), Some(ufd)) => {
@@ -5524,7 +5878,7 @@ fn build_mounts(
             Some(setup_rootfs(
                 spec,
                 root,
-                &mut staged,
+                (&mut staged, device_trees),
                 idmapped_rootfs,
                 &mountinfo,
                 proc_tree,
@@ -6556,6 +6910,14 @@ fn prepare_init(
         } else {
             Vec::new()
         };
+        check_launch_device_spec(spec)?;
+        let device_fds = if spec.devices.is_empty() {
+            Vec::new()
+        } else {
+            let id = spec.id.ok_or_else(|| bad("missing --id"))?;
+            let st = status.ok_or_else(|| bad("no launcher status channel"))?;
+            receive_device_fds(st.as_fd(), spec, id)?
+        };
         let proc_tree = if spec.joins_existing_pid_ns() {
             let id = spec.id.ok_or_else(|| bad("missing --id"))?;
             let st = status.ok_or_else(|| bad("no launcher status channel"))?;
@@ -6568,7 +6930,7 @@ fn prepare_init(
         build_mounts(
             spec,
             vroot.as_ref(),
-            &mut mount_fds,
+            (&mut mount_fds, device_fds),
             userns_fd.as_ref().map(|(_, fd)| fd.as_fd()),
             proc_tree,
         )?;
@@ -9157,14 +9519,14 @@ mod tests {
         // `build_mounts` re-authorizes before anything is opened, cloned or
         // unshared (the rootfs path is never reached).
         spec.rootfs = Some(PathBuf::from("/nonexistent-rk-devices-rootfs"));
-        let e = build_mounts(&spec, None, &mut [], None, None).unwrap_err();
+        let e = build_mounts(&spec, None, (&mut [], Vec::new()), None, None).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
         // F-298(a): a non-privileged device bind without the device program
         // is refused by `build_mounts` too, before anything is opened.
         spec.userns = None;
         spec.privileged = false;
         spec.caps = Some(0);
-        let e = build_mounts(&spec, None, &mut [], None, None).unwrap_err();
+        let e = build_mounts(&spec, None, (&mut [], Vec::new()), None, None).unwrap_err();
         assert!(crate::devcg::is_devcg_refusal(&e.to_string()), "{e}");
 
         // Effective (`fstatvfs`) flags of the attached bind.
@@ -9969,7 +10331,7 @@ mod tests {
         assert!(check_launch_propagation(&spec).is_err());
         // `build_mounts` refuses before anything is cloned or unshared.
         spec.rootfs = Some(dir.clone());
-        let e = build_mounts(&spec, None, &mut [], None, None).unwrap_err();
+        let e = build_mounts(&spec, None, (&mut [], Vec::new()), None, None).unwrap_err();
         assert_eq!(e.kind(), io::ErrorKind::PermissionDenied, "{e}");
         std::fs::remove_dir_all(&dir).ok();
     }
@@ -10607,6 +10969,131 @@ mod tests {
         IdentityPlan::new(&spec).unwrap();
     }
 
+    /// F-300: `--device` round-trips exactly (a non-canonical, empty-access
+    /// or relative one is refused), becomes one exact allow rule, needs a
+    /// full-isolation rootfs without a user namespace, and a non-privileged
+    /// container's device is refused ([`crate::devcg::DEVCG_REFUSED`])
+    /// unless the leaf's device program is attached.
+    #[test]
+    fn device_flags_rules_and_devcg_gate() {
+        let d = LaunchDevice {
+            container_path: PathBuf::from("/dev/fake0"),
+            access: crate::devcg::ACC_READ | crate::devcg::ACC_WRITE,
+            block: false,
+            major: 10,
+            minor: 200,
+        };
+        let blk = LaunchDevice {
+            container_path: PathBuf::from("/dev/disk/x"),
+            access: crate::devcg::ACC_RWM,
+            block: true,
+            major: 7,
+            minor: 3,
+        };
+        let spec = LaunchSpec {
+            isolation: Some(Isolation::Full),
+            rootfs: Some(PathBuf::from("/r")),
+            devices: vec![d.clone(), blk.clone()],
+            ..LaunchSpec::default()
+        };
+        let args = spec.to_args();
+        assert_eq!(LaunchSpec::parse(args).unwrap(), spec);
+        for bad in [
+            ["--device", "0:c:1:3", "/dev/x"],
+            ["--device", "8:c:1:3", "/dev/x"],
+            ["--device", "6:x:1:3", "/dev/x"],
+            ["--device", "6:c:1", "/dev/x"],
+            ["--device", "6:c:1:3:4", "/dev/x"],
+            ["--device", "06:c:1:3", "/dev/x"],
+            ["--device", "6:c:1:3", "dev/x"],
+        ] {
+            assert!(LaunchSpec::parse(os(&bad)).is_err(), "{bad:?}");
+        }
+        assert_eq!(
+            d.rule(),
+            crate::devcg::DeviceRule {
+                ty: crate::devcg::DevType::Char,
+                major: Some(10),
+                minor: Some(200),
+                access: crate::devcg::ACC_READ | crate::devcg::ACC_WRITE,
+            }
+        );
+        assert_eq!(blk.rule().ty, crate::devcg::DevType::Block);
+        let rules = [d.rule()];
+        assert!(matches!(
+            DevicePolicy::of(&spec, &rules),
+            DevicePolicy::DefaultDeny(r) if r == rules.as_slice()
+        ));
+        let privileged = LaunchSpec {
+            privileged: true,
+            ..spec.clone()
+        };
+        assert!(matches!(
+            DevicePolicy::of(&privileged, &rules),
+            DevicePolicy::AllowAll
+        ));
+
+        check_launch_device_spec(&spec).unwrap();
+        for f in [
+            (|s: &mut LaunchSpec| s.isolation = Some(Isolation::None)) as fn(&mut LaunchSpec),
+            |s| s.rootfs = None,
+            |s| {
+                s.userns = Some(crate::api::UserNsMapping {
+                    host_start: 1 << 16,
+                    length: 1 << 16,
+                });
+            },
+            |s| s.devices = vec![LaunchDevice::default(); crate::api::MAX_DEVICES + 1],
+        ] {
+            let mut s = spec.clone();
+            f(&mut s);
+            assert!(check_launch_device_spec(&s).is_err(), "{s:?}");
+        }
+
+        let e = check_launch_devcg(&spec).unwrap_err();
+        assert!(crate::devcg::is_devcg_refusal(&e.to_string()), "{e}");
+        assert!(e.to_string().contains("/dev/fake0"), "{e}");
+        check_launch_devcg(&LaunchSpec {
+            devcg_attached: true,
+            ..spec.clone()
+        })
+        .unwrap();
+        check_launch_devcg(&privileged).unwrap();
+    }
+
+    /// F-300: a passed device fd must still be the granted node.
+    #[test]
+    fn device_fd_must_be_the_granted_node() {
+        let open = |p: &str| {
+            rustix::fs::open(
+                p,
+                rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
+                rustix::fs::Mode::empty(),
+            )
+            .unwrap()
+        };
+        let null = LaunchDevice {
+            container_path: PathBuf::from("/dev/n"),
+            access: crate::devcg::ACC_READ,
+            block: false,
+            major: 1,
+            minor: 3,
+        };
+        assert_eq!(
+            stat_device_fd(open("/dev/null").as_fd()).unwrap(),
+            (false, 1, 3)
+        );
+        check_device_fd(open("/dev/null").as_fd(), &null).unwrap();
+        assert!(check_device_fd(open("/dev/zero").as_fd(), &null).is_err());
+        let as_block = LaunchDevice {
+            block: true,
+            ..null.clone()
+        };
+        assert!(check_device_fd(open("/dev/null").as_fd(), &as_block).is_err());
+        assert!(stat_device_fd(open("/proc/self/stat").as_fd()).is_err());
+        assert!(stat_device_fd(open("/dev").as_fd()).is_err());
+    }
+
     /// F-298(a): `--devcg-attached` round-trips for `init`, and every other
     /// mode refuses it before doing anything (rt never asserts it).
     #[test]
@@ -10806,7 +11293,7 @@ mod tests {
             mounts: vec![m],
             ..LaunchSpec::default()
         };
-        let e = build_mounts(&spec, None, &mut [], None, None).unwrap_err();
+        let e = build_mounts(&spec, None, (&mut [], Vec::new()), None, None).unwrap_err();
         assert!(e.to_string().contains("mounts require a rootfs"), "{e}");
 
         // hostPath mount works ONLY through a passed source fd (`source_fd: true`),
