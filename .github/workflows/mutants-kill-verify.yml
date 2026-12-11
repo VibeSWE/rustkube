@@ -23,7 +23,7 @@ jobs:
       fail-fast: false
       max-parallel: 6
       matrix:
-        crate: [rk-wal, rk-raft-store-snapshot]
+        crate: [rk-admission]
     steps:
       - name: Free runner disk
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
@@ -48,7 +48,8 @@ jobs:
         env: { CARGO_INCREMENTAL: "1", CRATE: "${{ matrix.crate }}" }
         run: |
           set +e
-          timeout -s INT -k 120 150m cargo mutants -p "$CRATE" -j 2 --copy-target=true --output out > cm.log 2>&1
+          f=(); [ "$CRATE" = rk-admission ] && f=(-f crates/rk-admission/src/plugins/pod_security.rs)
+          timeout -s INT -k 120 150m cargo mutants -p "$CRATE" "${f[@]}" -j 2 --copy-target=true --output out > cm.log 2>&1
           echo "cargo-mutants exit $?"
           tail -n 30 cm.log
           d=out/mutants.out
