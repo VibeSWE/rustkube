@@ -2748,6 +2748,78 @@ mod tests {
         assert_eq!(Arc::strong_count(&fake), 1, "the simulation task is gone");
     }
 
+    /// F-303: the exec gate by itself (independent of adoption). A
+    /// `Localhost` exec runs only on a runtime that applies `Localhost`
+    /// profiles AND a verified init label; a runtime that cannot (adopted
+    /// older release), an undecided probe, or an unverifiable / wrong label
+    /// refuses it with an error naming `AppArmor`. Every other profile is
+    /// never gated, whatever the runtime answers.
+    #[tokio::test]
+    async fn localhost_exec_gate_fails_closed_and_never_gates_other_profiles() {
+        use rk_kubelet::runtime::{
+            ContainerConfig, LocalhostAppArmorSupport as S, SandboxConfig, SecurityConfig,
+        };
+        let rt = FakeRuntime::default();
+        rt.set_localhost_apparmor(Some(S::Applies));
+        rt.create_sandbox(&SandboxConfig {
+            pod_uid: "u1".into(),
+            name: "web".into(),
+            namespace: "default".into(),
+            ..SandboxConfig::default()
+        })
+        .await
+        .unwrap();
+        let localhost = AppArmorProfile::Localhost("rk-test".into());
+        rt.create_container(&ContainerConfig {
+            pod_uid: "u1".into(),
+            name: "app".into(),
+            id: "c-app".into(),
+            security: SecurityConfig {
+                apparmor_profile: localhost.clone(),
+                ..SecurityConfig::default()
+            },
+            ..ContainerConfig::default()
+        })
+        .await
+        .unwrap();
+        rt.start_container("c-app").await.unwrap();
+        let others = [
+            AppArmorProfile::Unset,
+            AppArmorProfile::Unconfined,
+            AppArmorProfile::RuntimeDefault,
+        ];
+
+        // Capable runtime, verified label: allowed.
+        apparmor_gate_on(&rt, "c-app", &localhost).await.unwrap();
+        // ... but a wrong label is refused.
+        rt.set_apparmor_label("c-app", Some("unconfined"));
+        let e = apparmor_gate_on(&rt, "c-app", &localhost)
+            .await
+            .unwrap_err();
+        assert!(e.contains("AppArmor"), "{e}");
+        rt.set_apparmor_label("c-app", None);
+
+        for support in [S::Missing, S::Unknown("probe timed out".into())] {
+            rt.set_localhost_apparmor(Some(support.clone()));
+            let e = apparmor_gate_on(&rt, "c-app", &localhost)
+                .await
+                .unwrap_err();
+            assert!(e.contains("AppArmor"), "{support:?}: {e}");
+            // An unknown spec is as strict as `Localhost`.
+            let unknown_spec = AppArmorProfile::Localhost(String::new());
+            assert!(apparmor_gate_on(&rt, "c-app", &unknown_spec).await.is_err());
+            for p in &others {
+                apparmor_gate_on(&rt, "c-app", p)
+                    .await
+                    .unwrap_or_else(|e| panic!("{support:?} {p:?} gated: {e}"));
+            }
+        }
+        // An unverifiable label (read failure) is refused too.
+        rt.set_localhost_apparmor(Some(S::Applies));
+        rt.fail_apparmor_label_reads(1);
+        assert!(apparmor_gate_on(&rt, "c-app", &localhost).await.is_err());
+    }
+
     #[test]
     fn split_words_groups_quotes() {
         assert_eq!(
