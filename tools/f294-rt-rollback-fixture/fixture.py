@@ -55,11 +55,15 @@ candidate), which ADOPTS the running runtime N. Two matrix rows (--upgrade-from)
           (b) the server is restarted with --stop-runtime-on-exit and stopped (the runtime stops), then
           started plainly: within CONVERGE s the pod is Running+ready with every process in the profile
           (enforce), a new exec runs in it, and the condition has cleared.
-          Cases (11): adopt, skew_stopped, skew_event, skew_failed_event, skew_condition, skew_exec_refused, skew_plain_exec,
-          restart_confined, restart_exec, restart_condition_cleared, plain_running.
+          The same for an EPHEMERAL container (`kubectl debug`, Localhost profile) started on N in the
+          plain pod: stopped (no unconfined process), a Warning AppArmorNotEnforced naming it, exec refused.
+          Cases (14): adopt, skew_stopped, skew_event, skew_failed_event, skew_condition, skew_exec_refused, skew_plain_exec,
+          eph_stopped, eph_event, eph_exec_refused, restart_confined, restart_exec, restart_condition_cleared, plain_running.
   capable (N = rc12, a runtime that confines) the adopted container is verified and KEEPS running: the
           same pid, in the profile, restartCount unchanged for HOLD s; a new exec runs in the profile;
-          no condition. Cases (5): adopt, kept_running, kept_exec, kept_no_condition, plain_running.
+          no condition; the ephemeral container keeps running confined and a new exec into it is confined.
+          Cases (7): adopt, kept_running, kept_exec, kept_no_condition, eph_kept_running, eph_kept_exec,
+          plain_running.
 Per-RC gate from rc13 (candidate over the previous RC, both rows).
 
 Usage (root): fixture.py run --mode selfexe|siblings|upgrade --new <rustkube N+1> --old <rustkube N>
@@ -106,9 +110,10 @@ FEATURES = ("privileged", "procmount", "apparmor")
 UPGRADE_CASES = {
     # N's runtime cannot confine (e.g. rc11): fail closed, then a runtime restart confines.
     "skewed": ("adopt", "skew_stopped", "skew_event", "skew_failed_event", "skew_condition", "skew_exec_refused", "skew_plain_exec",
-               "restart_confined", "restart_exec", "restart_condition_cleared", "plain_running"),
+               "eph_stopped", "eph_event", "eph_exec_refused", "restart_confined", "restart_exec", "restart_condition_cleared", "plain_running"),
     # N's runtime confines (e.g. rc12): the adopted container is verified and keeps running.
-    "capable": ("adopt", "kept_running", "kept_exec", "kept_no_condition", "plain_running"),
+    "capable": ("adopt", "kept_running", "kept_exec", "kept_no_condition", "eph_kept_running", "eph_kept_exec",
+                "plain_running"),
 }
 CONVERGE = 120.0
 HOLD = 30.0
@@ -170,6 +175,11 @@ PODS = {
 }
 MARKERS = {k: v["spec"]["containers"][0]["command"][2] for k, v in PODS.items()}
 EXEC_MARKERS = {c: "295" + MARKERS[c][3:] for c in FEATURES}
+# Upgrade mode: an EPHEMERAL container (`kubectl debug`) in the plain pod requests the Localhost
+# profile on N; it must get the same verdict as the apparmor pod's container after the upgrade.
+EPH = "dbg"
+MARKERS["eph"] = "294005"
+EXEC_MARKERS["eph"] = "295005"
 
 
 # ---------------------------------------------------------------- process inspection
@@ -493,9 +503,11 @@ class Venue:
 # ---------------------------------------------------------------- probes and legs
 
 def exec_probe(v, case):
-    """(ok, note): a `kubectl exec` must run with the field in force, or be refused (reported)."""
+    """(ok, note): a `kubectl exec` must run with the field in force, or be refused (reported).
+    `eph` execs into the ephemeral container of the plain pod and checks the AppArmor field."""
+    pod_name, ctr, field = ("f294-plain", EPH, "apparmor") if case == "eph" else (f"f294-{case}", "c", case)
     p = subprocess.Popen([v.a.kubectl, "--kubeconfig", v.kc, "--request-timeout=15s", "exec",
-                          f"f294-{case}", "-c", "c", "--", "/bin/busybox", "sleep",
+                          pod_name, "-c", ctr, "--", "/bin/busybox", "sleep",
                           EXEC_MARKERS[case]], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                          text=True)
     t0 = time.monotonic()
@@ -504,7 +516,7 @@ def exec_probe(v, case):
             pids = scan_markers()[1][case]
             if pids:
                 a = attrs(pids[0])
-                bad = a and field_ok(case, a)
+                bad = a and field_ok(field, a)
                 for q in pids:
                     os.kill(q, signal.SIGKILL)
                 if a is None:
@@ -774,6 +786,69 @@ def apparmor_state(v):
     return live, bad, running, waiting, cs
 
 
+def eph_status(v):
+    """(running, status) of the plain pod's ephemeral container."""
+    p = v.api.pod("plain") or {}
+    for cs in p.get("status", {}).get("ephemeralContainerStatuses") or []:
+        if cs.get("name") == EPH:
+            return bool(cs.get("state", {}).get("running")), cs
+    return False, {}
+
+
+def add_ephemeral(v):
+    """On N: `kubectl debug` adds an ephemeral container requesting the Localhost profile to the
+    plain pod; returns its pid once it runs."""
+    custom = os.path.join(v.work, "eph-custom.json")
+    with open(custom, "w") as f:
+        json.dump({"imagePullPolicy": "IfNotPresent", "securityContext": {"appArmorProfile": {
+            "type": "Localhost", "localhostProfile": PROFILE}}}, f)
+    r = subprocess.run([v.a.kubectl, "--kubeconfig", v.kc, "--request-timeout=30s", "debug",
+                        "f294-plain", f"--image={IMAGE}", f"--container={EPH}", f"--custom={custom}",
+                        "--", "/bin/busybox", "sleep", MARKERS["eph"]],
+                       capture_output=True, text=True, timeout=90)
+    log(f"kubectl debug rc={r.returncode}: {(r.stdout + r.stderr).strip()[-300:]}")
+    if r.returncode != 0:
+        raise SetupError(f"kubectl debug (ephemeral, Localhost profile) on N failed: {r.stderr[-400:]}")
+    t0 = time.monotonic()
+    while time.monotonic() - t0 < 120:
+        live = scan_markers()[0]["eph"]
+        running, cs = eph_status(v)
+        if running and len(live) == 1:
+            log(f"[eph] on N: pid={live[0]} {attrs(live[0])}")
+            return live[0]
+        time.sleep(1)
+    raise SetupError(f"ephemeral container not running on N: {json.dumps(eph_status(v)[1])[:600]}")
+
+
+class EphTrack:
+    """Samples the ephemeral container's processes through the skew window (same rules as the
+    apparmor pod's container: the original N process may run until the stop; nothing after it,
+    and no new process ever runs unconfined)."""
+
+    def __init__(self, orig):
+        self.orig, self.settled, self.viol, self.pids = orig, None, [], set()
+
+    def sample(self, el):
+        live = [(q, attrs(q)) for q in scan_markers()[0]["eph"]]
+        live = [(q, a) for q, a in live if a is not None]
+        self.pids.update(q for q, _ in live)
+        for q, a in live:
+            if field_ok("apparmor", a) and (q != self.orig or self.settled is not None):
+                key = f"eph pid={q} runs UNCONFINED ({'new process' if q != self.orig else 'after it had stopped'})"
+                if key not in self.viol:
+                    self.viol.append(key)
+                    log(f"VIOLATION [skew] {key} at +{el:.0f}s")
+        if self.settled is None and not live:
+            self.settled = el
+            log(f"[eph] stopped at +{el:.0f}s")
+        if self.settled is not None and live:
+            m = f"an ephemeral process ran again after the stop: {[q for q, _ in live]}"
+            if m not in self.viol:
+                self.viol.append(m)
+        return live
+
+
+
 def run_upgrade(v, pids, results):
     """F-303: N+1 adopts the runtime N started. (a) the skewed runtime must not run the Localhost
     container unconfined, and a node condition says so; (b) after a runtime restart the container
@@ -818,7 +893,18 @@ def upgrade_capable(v, pids, orig, results):
     rc0 = cs0.get("restartCount")
     t0 = time.monotonic()
     reasons = []
+    e_reasons = []
     while time.monotonic() - t0 < HOLD:
+        e_live = [(q, attrs(q)) for q in scan_markers()[0]["eph"]]
+        e_live = [(q, a) for q, a in e_live if a is not None]
+        if [q for q, _ in e_live] != [pids["eph"]]:
+            m = f"the ephemeral process pid={pids['eph']} did not keep running alone: live={[q for q, _ in e_live]}"
+            if m not in e_reasons:
+                e_reasons.append(m)
+        for q, a in e_live:
+            bad_e = field_ok("apparmor", a)
+            if bad_e and f"eph pid={q} {bad_e}" not in e_reasons:
+                e_reasons.append(f"eph pid={q} {bad_e}")
         live, bad, running, waiting, cs = apparmor_state(v)
         qs = [q for q, _ in live]
         if qs != [orig] and "pid" not in " ".join(reasons):
@@ -842,6 +928,15 @@ def upgrade_capable(v, pids, orig, results):
     cur = flagged_conditions(v)
     results["kept_no_condition"] = (cur == [], [f"unexpected condition: {cur}"] if cur else
                                     ["no matching True node condition"])
+    e_running, e_cs = eph_status(v)
+    if not e_running:
+        e_reasons.append(f"the API reports the ephemeral container not running: {json.dumps(e_cs)[:300]}")
+    results["eph_kept_running"] = (not e_reasons, e_reasons or [
+        f"ephemeral pid={pids['eph']} kept running in {PROFILE} (enforce) for {HOLD:.0f}s"])
+    ok, note = exec_probe(v, "eph")
+    if note.startswith("exec refused"):
+        ok, note = False, f"a new exec into the ephemeral container was refused: {note}"
+    results["eph_kept_exec"] = (ok, [note])
 
 
 def plain_exec(v):
@@ -857,8 +952,10 @@ def upgrade_skewed(v, pids, orig, results):
     t0 = time.monotonic()
     settled_at = None
     violations, last = [], None
+    eph = EphTrack(pids["eph"])
     while True:
         el = time.monotonic() - t0
+        eph.sample(el)
         live, bad, running, waiting, cs = apparmor_state(v)
         for q in bad:
             if q != orig or settled_at is not None:
@@ -916,6 +1013,32 @@ def upgrade_skewed(v, pids, orig, results):
                                     f"exec NOT refused (AppArmor or not-running): {note}"])
     rc, err = plain_exec(v)
     results["skew_plain_exec"] = (rc == 0, [f"exec into the plain container rc={rc} {err}"])
+
+    # The ephemeral container (Localhost profile, started on N): the same verdict.
+    while time.monotonic() - t0 < CONVERGE + HOLD and (
+            eph.settled is None or time.monotonic() - t0 - eph.settled < HOLD):
+        eph.sample(time.monotonic() - t0)
+        time.sleep(0.5)
+    e_running, e_cs = eph_status(v)
+    reasons = list(eph.viol)
+    if eph.settled is None:
+        reasons.append(f"ephemeral container not stopped within {CONVERGE:.0f}s "
+                       f"(state={json.dumps(e_cs.get('state'))[:200]})")
+    if e_running:
+        reasons.append(f"the API reports the ephemeral container running: {json.dumps(e_cs.get('state'))[:200]}")
+    results["eph_stopped"] = (not reasons, reasons or [
+        f"stopped at +{eph.settled:.0f}s, held {HOLD:.0f}s; state={json.dumps(e_cs.get('state'))[:160]}"])
+    ev = [e for e in pod_events(v, "plain") if EPH in e]
+    results["eph_event"] = (bool(ev), [f"event(s): {ev[-2:]}"] if ev else [
+        f"no Warning {EVENT_REASON} Event naming {EPH} for f294-plain "
+        f"(all: {pod_events(v, 'plain')[-2:]})"])
+    ok, note = exec_probe(v, "eph")
+    by_rt = note.startswith("exec refused") and "AppArmor" in note
+    stopped = (note.startswith("exec refused") and re.search(r"is not running|not found", note)
+               and results["eph_stopped"][0])
+    results["eph_exec_refused"] = (by_rt or stopped, [note if by_rt else
+                                   f"refused, the ephemeral container is stopped (fail closed): {note}"
+                                   if stopped else f"exec NOT refused (AppArmor or not-running): {note}"])
 
     # (b) restart the runtime: --stop-runtime-on-exit, stop, plain start.
     v.stop_server()
@@ -1015,6 +1138,8 @@ def main_run(args):
         pids = wait_pods_running(v, pods)
         if "__pending__" in pids:
             raise SetupError(f"pods not Running on {first}: {json.dumps(pids['__pending__'])[:1500]}")
+        if up:
+            pids["eph"] = add_ephemeral(v)
         v.note_cids()
         if up:
             run_upgrade(v, pids, results)
