@@ -2985,9 +2985,10 @@ async fn in_flight_bind_aborts_pv_write_when_pvc_deleted_after_matching() {
 /// 2. The PV controller persists class A onto the claim; with the claim's
 ///    watch events then held (the scheduler's cache keeps the claim live),
 ///    the claim is deleted and a new consumer arrives. The scheduler matches
-///    the stale claim to the PV, and PreBind's live re-GET must abort
-///    before it writes `claimRef` (proved by the pod's `PodScheduled`
-///    message, so the test fails if PreBind never ran).
+///    the stale claim to the PV, and PreBind's live re-GET (a 404) must
+///    abort before it writes `claimRef`. The test waits for that GET, so it
+///    fails if PreBind never ran (the fake answers the scheduler's
+///    strategic-merge `PodScheduled` patch with 415, so no pod message).
 ///
 /// For the whole run the PV stays `Available` with no `claimRef`: never
 /// written, never `Released`, never reclaimed (deleted). Every PreBind PV
@@ -3089,17 +3090,26 @@ async fn omitted_class_pvc_deleted_before_prebind_never_claims_or_releases_the_p
     server.hold_watch_events("", "persistentvolumeclaims");
     server.delete_now::<PersistentVolumeClaim>("astra1", "c-omitted");
     assert!(pvc_of(&server, "astra1", "c-omitted").is_none());
+    // After the delete only PreBind's live re-GET reads c-omitted (the PV
+    // controller GETs a claim only for a PV `claimRef` or a non-WFFC bind);
+    // the fake logs a GET before answering it (here: 404).
+    let gets_before = server.gets_of("", "persistentvolumeclaims", "c-omitted");
     server.create_now(pod_with_claims("astra1", "app2", &["c-omitted"]));
     eventually(
         &server,
         "astra1",
-        "PreBind's live GET rejects the deleted claim (or a PV write)",
+        "PreBind's live GET of the deleted claim (or a PV write)",
         || {
             pv_writes.load(Ordering::SeqCst) > 0
-                || server.get::<Pod>("astra1", "app2").is_some_and(|p| {
-                    format!("{:?}", p.status).contains("was deleted before binding pv")
-                })
+                || server.gets_of("", "persistentvolumeclaims", "c-omitted") > gets_before
         },
+    )
+    .await;
+    // PreBind's PV PUT would follow its GET at once: give it the chance.
+    consistently(
+        "PreBind aborts on the 404 and never writes pv-class-a",
+        Duration::from_millis(300),
+        || pv_writes.load(Ordering::SeqCst) == 0,
     )
     .await;
     assert_eq!(
