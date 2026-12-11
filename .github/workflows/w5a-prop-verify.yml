@@ -1,0 +1,40 @@
+# W5a negative control (branch-only, never lands): the CRD prune/default
+# oracle must run and fail on unfixed rk-schema with the pipeline divergence.
+name: W5a prop verify (control)
+
+on:
+  push:
+    branches: ["t3/apiserver-storage-prop-verify-ctl*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  control:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: oracle must fail on the unfixed engine
+        run: |
+          set +e
+          git log --oneline -4
+          for i in 1 2 3 4 5 6; do
+            cargo nextest run --locked -p rk-schema --no-fail-fast -E 'binary(proptest_schema) & test(=oracle::prune_and_default_match_the_upstream_algorithms)' > ctl-$i.txt 2>&1
+            grep -h -A3 'panicked' ctl-$i.txt | head -8
+          done
+          cat ctl-*.txt | grep -hE '1 test run: 0 passed, 1 failed' | sort | uniq -c
+          ok=1
+          test "$(grep -l '1 test run: 0 passed, 1 failed' ctl-*.txt | wc -l)" -eq 6 || { echo "expected 6/6 failing runs"; ok=0; }
+          grep -q 'decode_and_prune + apply_defaults' ctl-*.txt || { echo "no pipeline divergence reported"; ok=0; }
+          test $ok = 1 && echo "control failed as required"
