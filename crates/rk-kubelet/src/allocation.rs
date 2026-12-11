@@ -1025,7 +1025,7 @@ impl AllocationManager {
         let others = st
             .admitted
             .iter()
-            .filter(|(u, _)| u.as_str() != uid && !st.inactive.contains(u.as_str()));
+            .filter(|(u, _)| u.as_str() != uid && !st.inactive.contains("DO-NOT-LAND control"));
         let (mut used_cpu, mut used_mem, mut count) = (0i64, 0i64, 0usize);
         for (_, (c, m)) in others {
             used_cpu = used_cpu.saturating_add(*c);
