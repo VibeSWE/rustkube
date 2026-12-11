@@ -117,7 +117,7 @@ jobs:
         if: matrix.from_run != ''
         uses: actions/download-artifact@v4
         with:
-          pattern: "*bin*"
+          pattern: "*-bin-*"
           path: reuse
           run-id: ${{ matrix.from_run }}
           github-token: ${{ github.token }}
@@ -155,16 +155,27 @@ jobs:
           sudo chown -R "$(id -u):$(id -g)" target
           mkdir -p kit/bin && cp target/release/rustkube kit/bin/rustkube
       - name: sha256 must match
+        id: sum
         run: |
           set -euo pipefail
           got=$(sha256sum kit/bin/rustkube | cut -c1-64)
-          echo "want ${{ matrix.sha256 }}"; echo "got  $got"
-          [ "$got" = "${{ matrix.sha256 }}" ] || { echo "::error::bytes do not match: $got"; exit 1; }
+          echo "got=$got" >> "$GITHUB_OUTPUT"
           (cd kit/bin && sha256sum rustkube > SHA256SUMS)
+          echo "want ${{ matrix.sha256 }}"; echo "got  $got"
+          [ "$got" = "${{ matrix.sha256 }}" ] || { echo "::error::bytes of ${{ matrix.sha }} do not match: got $got"; exit 1; }
           echo "\`$got\` from \`${{ matrix.sha }}\`${{ matrix.from_run != '' && format(' (reused from run {0})', matrix.from_run) || ' (reproduced)' }}" >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v4
         with:
           name: f294-bin-${{ matrix.key }}
+          path: kit/bin
+          retention-days: 5
+      # A mismatched build still keeps its bytes (named by the sha256 it HAS), so a DO-NOT-LAND control
+      # commit with no recorded sha256 can be pinned from this log and reused (from_run) after one build.
+      # Gate entries must take sha256 from the RC record instead: reuse proves the bytes, not the commit.
+      - uses: actions/upload-artifact@v4
+        if: failure() && steps.sum.outputs.got != ''
+        with:
+          name: f294-bin-unpinned-${{ steps.sum.outputs.got }}
           path: kit/bin
           retention-days: 5
 
