@@ -1,11 +1,14 @@
-//! Unary gRPC **server** over HTTP/2 on a Unix domain socket (bare
-//! `hyper` 1.x), the counterpart of [`UdsChannel`](crate::grpc::UdsChannel).
+//! Unary and server-streaming gRPC **server** over HTTP/2 on a Unix domain
+//! socket (bare `hyper` 1.x), the counterpart of
+//! [`UdsChannel`](crate::grpc::UdsChannel).
 //!
 //! Used by production in-process drivers that also expose a CSI socket
 //! (`rk-csi-local`'s `local.csi.rustkube.io`) and by the [`mock`](crate::mock)
 //! registrar / driver. Responses use the grpc-go wire shapes: a
 //! headers/data/trailers response on success and the trailers-only form on
-//! error.
+//! error. A server-streaming method ([`GrpcHandler::is_streaming`]) answers
+//! with the headers at once, one DATA frame per message as the handler
+//! produces it and the final status in the trailers.
 //!
 //! ## Resource bounds ([`ServeOptions`])
 //!
@@ -16,7 +19,9 @@
 //! * accepted connections are bounded by a semaphore (the accept loop stops
 //!   accepting while every permit is taken), HTTP/2 streams per connection
 //!   by `SETTINGS_MAX_CONCURRENT_STREAMS`, and in-flight handler calls
-//!   server-wide by a second semaphore.
+//!   server-wide by a second semaphore (a streaming call holds its permit
+//!   only while [`GrpcHandler::call_streaming`] sets the stream up; the
+//!   stream itself counts against the per-connection stream limit).
 //!
 //! ## Socket lifecycle
 //!
@@ -45,16 +50,18 @@ use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use bytes::Bytes;
 use http::{HeaderMap, HeaderValue, Request, Response, StatusCode};
 use http_body_util::{BodyExt, Either, Full, LengthLimitError, Limited};
-use hyper::body::Incoming;
+use hyper::body::{Frame, Incoming};
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::UnixListener;
-use tokio::sync::{Semaphore, watch};
+use tokio::sync::{Semaphore, mpsc, watch};
 use tokio::task::JoinHandle;
 
 use crate::grpc::{MAX_RESPONSE_BYTES, decode_unary_frame, encode_frame};
@@ -65,14 +72,45 @@ use crate::status::{Code, Status, encode_grpc_message};
 /// the gRPC default receive limit (4 MiB).
 pub const MAX_REQUEST_BYTES: usize = MAX_RESPONSE_BYTES + 5;
 
-/// A unary gRPC service.
+/// The messages of a server-streaming response, in order. The stream ends
+/// with `OK` when every sender is dropped, or with the first `Err` as its
+/// final status. When the client cancels (or its connection breaks) the
+/// receiver is dropped, so the handler's `send` fails and
+/// [`mpsc::Sender::closed`] resolves.
+pub type MessageStream = mpsc::Receiver<Result<Vec<u8>, Status>>;
+
+/// The sending half of a [`MessageStream`].
+pub type MessageSender = mpsc::Sender<Result<Vec<u8>, Status>>;
+
+/// A gRPC service: unary methods, optionally server-streaming ones.
 pub trait GrpcHandler: Send + Sync + 'static {
-    /// Handles `method` with the raw request message.
+    /// Handles the unary `method` with the raw request message.
     fn call(
         &self,
         method: &str,
         request: Bytes,
     ) -> impl Future<Output = Result<Vec<u8>, Status>> + Send;
+
+    /// Whether `method` is server-streaming (served by
+    /// [`call_streaming`](Self::call_streaming) instead of
+    /// [`call`](Self::call)). None by default.
+    fn is_streaming(&self, _method: &str) -> bool {
+        false
+    }
+
+    /// Opens the server-streaming `method` with the raw request message;
+    /// an `Err` is sent as a trailers-only response.
+    fn call_streaming(
+        &self,
+        method: &str,
+        _request: Bytes,
+    ) -> impl Future<Output = Result<MessageStream, Status>> + Send {
+        let status = Status::new(
+            Code::Unimplemented,
+            format!("unknown streaming method {method}"),
+        );
+        std::future::ready(Err(status))
+    }
 }
 
 /// Resource bounds of a served socket.
@@ -248,7 +286,7 @@ fn unlink_if_ours(path: &Path, inode: Option<(u64, u64)>) {
     }
 }
 
-type RespBody = Either<
+type UnaryBody = Either<
     Full<Bytes>,
     http_body_util::combinators::WithTrailers<
         Full<Bytes>,
@@ -256,11 +294,68 @@ type RespBody = Either<
     >,
 >;
 
+type RespBody = Either<UnaryBody, StreamBody>;
+
 fn status_headers(status: &Status, headers: &mut HeaderMap) {
     headers.insert("grpc-status", HeaderValue::from(status.code().as_i32()));
     if let Ok(v) = HeaderValue::from_str(&encode_grpc_message(status.message())) {
         headers.insert("grpc-message", v);
     }
+}
+
+/// Response body of a server-streaming call: one DATA frame per message,
+/// then the trailers.
+#[derive(Debug)]
+struct StreamBody {
+    rx: MessageStream,
+    done: bool,
+}
+
+impl StreamBody {
+    fn trailers(&mut self, status: &Status) -> Frame<Bytes> {
+        self.done = true;
+        let mut trailers = HeaderMap::new();
+        status_headers(status, &mut trailers);
+        Frame::trailers(trailers)
+    }
+}
+
+impl hyper::body::Body for StreamBody {
+    type Data = Bytes;
+    type Error = Infallible;
+
+    fn poll_frame(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<Frame<Bytes>, Infallible>>> {
+        let this = self.get_mut();
+        if this.done {
+            return Poll::Ready(None);
+        }
+        let frame = match this.rx.poll_recv(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Some(Ok(msg))) => match encode_frame(&msg) {
+                Ok(f) => Frame::data(f),
+                Err(status) => this.trailers(&status),
+            },
+            Poll::Ready(Some(Err(status))) => this.trailers(&status),
+            Poll::Ready(None) => this.trailers(&Status::new(Code::Ok, "")),
+        };
+        Poll::Ready(Some(Ok(frame)))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.done
+    }
+}
+
+fn grpc_response(body: RespBody) -> Response<RespBody> {
+    let mut resp = Response::new(body);
+    resp.headers_mut().insert(
+        http::header::CONTENT_TYPE,
+        HeaderValue::from_static("application/grpc"),
+    );
+    resp
 }
 
 #[cold]
@@ -289,13 +384,20 @@ async fn handle<H: GrpcHandler>(
         Ok(b) => b.to_bytes(),
         Err(e) => return trailers_only(&body_error(e.as_ref(), max_body)),
     };
-    let result = match decode_unary_frame(body) {
-        Ok(msg) => match calls.acquire().await {
-            Ok(_permit) => handler.call(&method, msg).await,
-            Err(_closed) => Err(Status::new(Code::Unavailable, "server is shutting down")),
-        },
-        Err(e) => Err(e),
+    let msg = match decode_unary_frame(body) {
+        Ok(msg) => msg,
+        Err(e) => return trailers_only(&e),
     };
+    let Ok(_permit) = calls.acquire().await else {
+        return trailers_only(&Status::new(Code::Unavailable, "server is shutting down"));
+    };
+    if handler.is_streaming(&method) {
+        return match handler.call_streaming(&method, msg).await {
+            Ok(rx) => grpc_response(Either::Right(StreamBody { rx, done: false })),
+            Err(status) => trailers_only(&status),
+        };
+    }
+    let result = handler.call(&method, msg).await;
     match result {
         Ok(bytes) => {
             let frame = match encode_frame(&bytes) {
@@ -305,12 +407,7 @@ async fn handle<H: GrpcHandler>(
             let mut trailers = HeaderMap::new();
             trailers.insert("grpc-status", HeaderValue::from_static("0"));
             let body = Full::new(frame).with_trailers(std::future::ready(Some(Ok(trailers))));
-            let mut resp = Response::new(Either::Right(body));
-            resp.headers_mut().insert(
-                http::header::CONTENT_TYPE,
-                HeaderValue::from_static("application/grpc"),
-            );
-            resp
+            grpc_response(Either::Left(Either::Right(body)))
         }
         // Errors use the trailers-only form, like grpc-go.
         Err(status) => trailers_only(&status),
@@ -318,12 +415,8 @@ async fn handle<H: GrpcHandler>(
 }
 
 fn trailers_only(status: &Status) -> Response<RespBody> {
-    let mut resp = Response::new(Either::Left(Full::new(Bytes::new())));
+    let mut resp = grpc_response(Either::Left(Either::Left(Full::new(Bytes::new()))));
     *resp.status_mut() = StatusCode::OK;
-    resp.headers_mut().insert(
-        http::header::CONTENT_TYPE,
-        HeaderValue::from_static("application/grpc"),
-    );
     status_headers(status, resp.headers_mut());
     resp
 }
@@ -700,6 +793,197 @@ mod tests {
         }
         // The lock file is a sibling the watcher never treats as a socket.
         assert!(tmp.path().join("s.sock.lock").is_file());
+    }
+
+    const STREAM: &str = "/test.Stream/Watch";
+
+    fn msg(i: usize) -> Vec<u8> {
+        NodeStageVolumeRequest {
+            volume_id: format!("m{i}"),
+            ..NodeStageVolumeRequest::default()
+        }
+        .encode_to_vec()
+    }
+
+    /// Streams `count` messages on [`STREAM`], each after one `step`
+    /// permit (the first one without), then ends with `end`.
+    struct Streamer {
+        count: usize,
+        end: Option<Status>,
+        step: Arc<Semaphore>,
+        /// Notified when a send fails because the client cancelled.
+        cancelled: Arc<tokio::sync::Notify>,
+    }
+
+    fn streamer(count: usize, end: Option<Status>) -> Arc<Streamer> {
+        Arc::new(Streamer {
+            count,
+            end,
+            step: Arc::new(Semaphore::new(0)),
+            cancelled: Arc::new(tokio::sync::Notify::new()),
+        })
+    }
+
+    impl GrpcHandler for Streamer {
+        async fn call(&self, _method: &str, _request: Bytes) -> Result<Vec<u8>, Status> {
+            Ok(msg(99))
+        }
+
+        fn is_streaming(&self, method: &str) -> bool {
+            method == STREAM
+        }
+
+        async fn call_streaming(
+            &self,
+            _method: &str,
+            request: Bytes,
+        ) -> Result<MessageStream, Status> {
+            let req: NodeStageVolumeRequest = decode_request(&request)?;
+            assert_eq!(req.volume_id, "watch");
+            let (tx, rx): (MessageSender, _) = mpsc::channel(1);
+            let (count, end, step) = (self.count, self.end.clone(), Arc::clone(&self.step));
+            let cancelled = Arc::clone(&self.cancelled);
+            tokio::spawn(async move {
+                for i in 0..count {
+                    if i > 0 {
+                        step.acquire().await.unwrap().forget();
+                    }
+                    if tx.send(Ok(msg(i))).await.is_err() {
+                        cancelled.notify_one();
+                        return;
+                    }
+                }
+                if let Some(status) = end {
+                    drop(tx.send(Err(status)).await);
+                }
+            });
+            Ok(rx)
+        }
+    }
+
+    async fn open(
+        ch: &UdsChannel,
+    ) -> Result<crate::grpc::Streaming<NodeStageVolumeRequest>, Status> {
+        let req = NodeStageVolumeRequest {
+            volume_id: "watch".into(),
+            ..NodeStageVolumeRequest::default()
+        };
+        ch.server_streaming(STREAM, &req, T).await
+    }
+
+    async fn next_id(
+        s: &mut crate::grpc::Streaming<NodeStageVolumeRequest>,
+    ) -> Result<Option<String>, Status> {
+        tokio::time::timeout(T, s.message())
+            .await
+            .unwrap()
+            .map(|m| m.map(|m| m.volume_id))
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn server_streaming_delivers_each_message_as_it_is_produced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("s.sock");
+        let h = streamer(3, None);
+        let _srv = serve_uds(&sock, Arc::clone(&h)).unwrap();
+        let ch = UdsChannel::new(&sock);
+        let mut s = open(&ch).await.unwrap();
+        // The server holds message 1 back until the client saw message 0:
+        // the stream is live, not collected at its end.
+        assert_eq!(next_id(&mut s).await.unwrap().as_deref(), Some("m0"));
+        h.step.add_permits(1);
+        assert_eq!(next_id(&mut s).await.unwrap().as_deref(), Some("m1"));
+        h.step.add_permits(1);
+        assert_eq!(next_id(&mut s).await.unwrap().as_deref(), Some("m2"));
+        assert_eq!(next_id(&mut s).await.unwrap(), None);
+        assert_eq!(next_id(&mut s).await.unwrap(), None, "the end repeats");
+        // Unary calls share the connection with the stream's handler.
+        let r: NodeStageVolumeRequest = ch.unary("/test.Stream/Get", &small(), T).await.unwrap();
+        assert_eq!(r.volume_id, "m99");
+        // A unary method read as a stream: one message, then OK.
+        let mut u = ch
+            .server_streaming::<_, NodeStageVolumeRequest>("/test.Stream/Get", &small(), T)
+            .await
+            .unwrap();
+        assert_eq!(next_id(&mut u).await.unwrap().as_deref(), Some("m99"));
+        assert_eq!(next_id(&mut u).await.unwrap(), None);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn server_streaming_final_error_status_reaches_the_client() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("s.sock");
+        let end = Status::new(Code::FailedPrecondition, "device gone");
+        let _srv = serve_uds(&sock, streamer(1, Some(end.clone()))).unwrap();
+        let ch = UdsChannel::new(&sock);
+        let mut s = open(&ch).await.unwrap();
+        assert_eq!(next_id(&mut s).await.unwrap().as_deref(), Some("m0"));
+        assert_eq!(next_id(&mut s).await.unwrap_err(), end);
+        assert_eq!(next_id(&mut s).await.unwrap_err(), end, "the end repeats");
+        // A streaming method the handler does not implement fails at open.
+        struct NoStreams;
+        impl GrpcHandler for NoStreams {
+            async fn call(&self, _method: &str, _request: Bytes) -> Result<Vec<u8>, Status> {
+                Ok(Vec::new())
+            }
+            fn is_streaming(&self, _method: &str) -> bool {
+                true
+            }
+        }
+        let sock2 = tmp.path().join("n.sock");
+        let _srv2 = serve_uds(&sock2, Arc::new(NoStreams)).unwrap();
+        let e = open(&UdsChannel::new(&sock2)).await.unwrap_err();
+        assert_eq!(e.code(), Code::Unimplemented, "{e}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn dropping_the_stream_cancels_it_on_the_server() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("s.sock");
+        // An endless producer, one message per permit: it can never finish
+        // into the channel's buffer before the RST_STREAM lands, so the
+        // only way out is a send failing once the cancel has dropped the
+        // server-side receiver.
+        let h = streamer(usize::MAX, None);
+        let _srv = serve_uds(&sock, Arc::clone(&h)).unwrap();
+        let ch = UdsChannel::new(&sock);
+        let mut s = open(&ch).await.unwrap();
+        assert_eq!(next_id(&mut s).await.unwrap().as_deref(), Some("m0"));
+        drop(s);
+        let cancelled = h.cancelled.notified();
+        tokio::pin!(cancelled);
+        tokio::time::timeout(T, async {
+            loop {
+                h.step.add_permits(1);
+                let tick = Duration::from_millis(10);
+                if tokio::time::timeout(tick, &mut cancelled).await.is_ok() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the server-side receiver is dropped when the client cancels");
+        // The shared connection still serves new streams.
+        let mut again = open(&ch).await.unwrap();
+        assert_eq!(next_id(&mut again).await.unwrap().as_deref(), Some("m0"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_dead_server_breaks_the_stream() {
+        let tmp = tempfile::tempdir().unwrap();
+        let sock = tmp.path().join("s.sock");
+        let h = streamer(2, None);
+        let srv = serve_uds(&sock, Arc::clone(&h)).unwrap();
+        let ch = UdsChannel::new(&sock);
+        let mut s = open(&ch).await.unwrap();
+        assert_eq!(next_id(&mut s).await.unwrap().as_deref(), Some("m0"));
+        // The plugin process dies mid-stream: an error, never a clean end.
+        drop(srv);
+        let e = next_id(&mut s).await.unwrap_err();
+        assert!(
+            matches!(e.code(), Code::Unavailable | Code::Internal),
+            "{e}"
+        );
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

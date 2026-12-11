@@ -1,4 +1,5 @@
-//! Unary gRPC over HTTP/2 on a Unix domain socket, on bare `hyper` 1.x.
+//! Unary and server-streaming gRPC over HTTP/2 on a Unix domain socket, on
+//! bare `hyper` 1.x.
 //!
 //! * One lazily-dialled, multiplexed HTTP/2 connection per [`UdsChannel`];
 //!   it is re-dialled transparently after the peer closes it (driver restart).
@@ -10,14 +11,22 @@
 //! * Cancellation safety: dropping a call future at any `.await` only resets
 //!   its HTTP/2 stream; no lock is held across awaits, so the shared
 //!   connection stays usable for concurrent and later calls.
+//! * Server streaming ([`UdsChannel::server_streaming`], e.g. the device
+//!   plugin `ListAndWatch`): only opening the stream is bounded; messages
+//!   are decoded as their frames arrive (a message may span several DATA
+//!   frames and one DATA frame may carry several messages) and the final
+//!   status comes from the trailers. Dropping the [`Streaming`] resets the
+//!   HTTP/2 stream, which the server sees as a cancelled call.
 
+use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
-use bytes::{Buf, Bytes};
+use bytes::{Buf, Bytes, BytesMut};
 use http::{HeaderMap, HeaderValue, Method, Request};
 use http_body_util::{BodyExt, Full, Limited};
+use hyper::body::Incoming;
 use hyper::client::conn::http2::SendRequest;
 use hyper_util::rt::{TokioExecutor, TokioIo};
 use tokio::net::UnixStream;
@@ -251,51 +260,44 @@ impl UdsChannel {
         }
     }
 
+    /// Opens a server-streaming call of `method`: the request is sent and
+    /// the response headers are awaited within `open_timeout`; the stream
+    /// itself has no deadline (no `grpc-timeout` is sent).
+    ///
+    /// # Errors
+    /// As [`unary`](Self::unary) for the opening exchange: a trailers-only
+    /// error response is the server's status.
+    pub async fn server_streaming<Req: Message, Resp: Message>(
+        &self,
+        method: &str,
+        request: &Req,
+        open_timeout: Duration,
+    ) -> Result<Streaming<Resp>, Status> {
+        let body = encode_frame(&request.encode_to_vec())?;
+        match tokio::time::timeout(open_timeout, self.send(method, body, None)).await {
+            Ok(Ok((headers_ok, incoming))) => Ok(Streaming {
+                method: method.to_owned(),
+                body: incoming,
+                frames: FrameDecoder::default(),
+                // A trailers-only `OK` is an empty stream.
+                outcome: headers_ok.then_some(Ok(())),
+                _message: PhantomData,
+            }),
+            Ok(Err(status)) => Err(status),
+            Err(_elapsed) => Err(Status::new(
+                Code::DeadlineExceeded,
+                format!("{method}: opening the stream exceeded {open_timeout:?}"),
+            )),
+        }
+    }
+
     async fn unary_raw(
         &self,
         method: &str,
         body: Bytes,
         timeout: Duration,
     ) -> Result<Bytes, Status> {
-        let mut sender = self.sender().await?;
-        if sender.ready().await.is_err() {
-            // Stale connection (peer restarted between calls): re-dial once.
-            self.invalidate();
-            sender = self.sender().await?;
-            sender.ready().await.map_err(|e| {
-                self.invalidate();
-                Status::new(Code::Unavailable, format!("connection not ready: {e}"))
-            })?;
-        }
-        let request = Request::builder()
-            .method(Method::POST)
-            .uri(format!("http://localhost{method}"))
-            .header(http::header::CONTENT_TYPE, "application/grpc")
-            .header(http::header::TE, "trailers")
-            .header(
-                http::header::USER_AGENT,
-                "rk-csi-node/0.0.1 grpc-rust-hyper",
-            )
-            .header(
-                "grpc-timeout",
-                HeaderValue::from_str(&grpc_timeout_header(timeout))
-                    .unwrap_or_else(|_| HeaderValue::from_static("1S")),
-            )
-            .body(Full::new(body))
-            .map_err(|e| Status::new(Code::Internal, format!("build request: {e}")))?;
-        let response = sender.send_request(request).await.map_err(|e| {
-            self.invalidate();
-            Status::new(Code::Unavailable, format!("{method}: transport error: {e}"))
-        })?;
-        let (parts, incoming) = response.into_parts();
-        // Trailers-only responses (errors) put grpc-status in the headers.
-        let headers_ok = status_from_headers(&parts.headers)?;
-        if parts.status != http::StatusCode::OK {
-            return Err(Status::new(
-                Code::from_http_status(parts.status.as_u16()),
-                format!("{method}: unexpected HTTP status {}", parts.status),
-            ));
-        }
+        let (headers_ok, incoming) = self.send(method, body, Some(timeout)).await?;
         let collected = Limited::new(incoming, MAX_RESPONSE_BYTES + 5)
             .collect()
             .await
@@ -321,6 +323,201 @@ impl UdsChannel {
             ));
         }
         decode_unary_frame(collected.to_bytes())
+    }
+
+    /// Sends one request and checks the response headers: `Ok(true)` when
+    /// they already carry `grpc-status: 0` (trailers-only), plus the body.
+    async fn send(
+        &self,
+        method: &str,
+        body: Bytes,
+        timeout: Option<Duration>,
+    ) -> Result<(bool, Incoming), Status> {
+        let mut sender = self.sender().await?;
+        if sender.ready().await.is_err() {
+            // Stale connection (peer restarted between calls): re-dial once.
+            self.invalidate();
+            sender = self.sender().await?;
+            sender.ready().await.map_err(|e| {
+                self.invalidate();
+                Status::new(Code::Unavailable, format!("connection not ready: {e}"))
+            })?;
+        }
+        let mut request = Request::builder()
+            .method(Method::POST)
+            .uri(format!("http://localhost{method}"))
+            .header(http::header::CONTENT_TYPE, "application/grpc")
+            .header(http::header::TE, "trailers")
+            .header(
+                http::header::USER_AGENT,
+                "rk-csi-node/0.0.1 grpc-rust-hyper",
+            );
+        if let Some(timeout) = timeout {
+            request = request.header(
+                "grpc-timeout",
+                HeaderValue::from_str(&grpc_timeout_header(timeout))
+                    .unwrap_or_else(|_| HeaderValue::from_static("1S")),
+            );
+        }
+        let request = request
+            .body(Full::new(body))
+            .map_err(|e| Status::new(Code::Internal, format!("build request: {e}")))?;
+        let response = sender.send_request(request).await.map_err(|e| {
+            self.invalidate();
+            Status::new(Code::Unavailable, format!("{method}: transport error: {e}"))
+        })?;
+        let (parts, incoming) = response.into_parts();
+        // Trailers-only responses (errors) put grpc-status in the headers.
+        let headers_ok = status_from_headers(&parts.headers)?;
+        if parts.status != http::StatusCode::OK {
+            return Err(Status::new(
+                Code::from_http_status(parts.status.as_u16()),
+                format!("{method}: unexpected HTTP status {}", parts.status),
+            ));
+        }
+        Ok((headers_ok, incoming))
+    }
+}
+
+/// Incremental decoder of length-prefixed message frames for a streamed
+/// body.
+#[derive(Debug, Default)]
+pub(crate) struct FrameDecoder {
+    buf: BytesMut,
+}
+
+impl FrameDecoder {
+    /// Appends received body bytes.
+    pub(crate) fn push(&mut self, data: &[u8]) {
+        self.buf.extend_from_slice(data);
+    }
+
+    /// Bytes of an incomplete frame still buffered.
+    pub(crate) fn pending(&self) -> usize {
+        self.buf.len()
+    }
+
+    /// The next complete message, `None` until one is fully buffered.
+    ///
+    /// # Errors
+    /// `INTERNAL` for a compressed frame, `RESOURCE_EXHAUSTED` for one
+    /// longer than [`MAX_RESPONSE_BYTES`] (checked from the header, before
+    /// buffering the payload).
+    pub(crate) fn next_message(&mut self) -> Result<Option<Bytes>, Status> {
+        let (Some(&flag), Some(len)) = (self.buf.first(), self.buf.get(1..5)) else {
+            return Ok(None);
+        };
+        if flag != 0 {
+            return Err(Status::new(
+                Code::Internal,
+                "compressed gRPC message received without negotiated grpc-encoding",
+            ));
+        }
+        let mut be = [0_u8; 4];
+        be.copy_from_slice(len);
+        let len = usize::try_from(u32::from_be_bytes(be)).unwrap_or(usize::MAX);
+        if len > MAX_RESPONSE_BYTES {
+            return Err(too_large_to_receive(len));
+        }
+        if self.buf.len() < len.saturating_add(5) {
+            return Ok(None);
+        }
+        self.buf.advance(5);
+        Ok(Some(self.buf.split_to(len).freeze()))
+    }
+}
+
+/// An open server-streaming call ([`UdsChannel::server_streaming`]).
+#[derive(Debug)]
+pub struct Streaming<M> {
+    method: String,
+    body: Incoming,
+    frames: FrameDecoder,
+    /// The final status once the stream ended (repeated by later calls).
+    outcome: Option<Result<(), Status>>,
+    _message: PhantomData<fn() -> M>,
+}
+
+impl<M: Message> Streaming<M> {
+    /// The next message; `Ok(None)` once the server ended the stream with
+    /// `OK`.
+    ///
+    /// # Errors
+    /// The server's final non-`OK` status, `UNAVAILABLE` when the
+    /// connection broke (e.g. the plugin process died), `INTERNAL` for
+    /// undecodable messages or a stream closed without trailers or inside
+    /// a message. Every call after the end repeats the final outcome.
+    pub async fn message(&mut self) -> Result<Option<M>, Status> {
+        loop {
+            if let Some(outcome) = &self.outcome {
+                return outcome.clone().map(|()| None);
+            }
+            match self.frames.next_message() {
+                Ok(Some(msg)) => match M::decode(&msg) {
+                    Ok(m) => return Ok(Some(m)),
+                    Err(e) => {
+                        let status = Status::new(
+                            Code::Internal,
+                            format!("decode {} message: {e}", self.method),
+                        );
+                        return Err(self.end(status));
+                    }
+                },
+                Ok(None) => {}
+                Err(status) => return Err(self.end(status)),
+            }
+            let ended = match self.body.frame().await {
+                None => Err(Status::new(
+                    Code::Internal,
+                    format!(
+                        "{}: server closed the stream without sending trailers",
+                        self.method
+                    ),
+                )),
+                Some(Err(e)) => Err(Status::new(
+                    Code::Unavailable,
+                    format!("{}: stream broken: {e}", self.method),
+                )),
+                Some(Ok(frame)) => match frame.into_data() {
+                    Ok(data) => {
+                        self.frames.push(&data);
+                        continue;
+                    }
+                    Err(frame) => match frame.into_trailers() {
+                        Ok(trailers) => self.finish(&trailers),
+                        // Unknown frame kinds carry nothing for gRPC.
+                        Err(_other) => continue,
+                    },
+                },
+            };
+            match ended {
+                Ok(()) => self.outcome = Some(Ok(())),
+                Err(status) => return Err(self.end(status)),
+            }
+        }
+    }
+
+    /// The final status from the trailers.
+    fn finish(&self, trailers: &HeaderMap) -> Result<(), Status> {
+        if status_from_headers(trailers)? {
+            if self.frames.pending() != 0 {
+                return Err(Status::new(
+                    Code::Internal,
+                    format!("{}: stream ended inside a message", self.method),
+                ));
+            }
+            Ok(())
+        } else {
+            Err(Status::new(
+                Code::Internal,
+                format!("{}: trailers without grpc-status", self.method),
+            ))
+        }
+    }
+
+    fn end(&mut self, status: Status) -> Status {
+        self.outcome = Some(Err(status.clone()));
+        status
     }
 }
 
@@ -360,6 +557,43 @@ mod tests {
         let frame = Bytes::from(vec![0, too_big[0], too_big[1], too_big[2], too_big[3]]);
         assert_eq!(
             decode_unary_frame(frame).unwrap_err().code(),
+            Code::ResourceExhausted
+        );
+    }
+
+    #[test]
+    fn frame_decoder_handles_split_and_coalesced_frames() {
+        let a = encode_frame(b"first").unwrap();
+        let b = encode_frame(b"").unwrap();
+        let c = encode_frame(b"third!").unwrap();
+        let mut all = Vec::new();
+        for f in [&a, &b, &c] {
+            all.extend_from_slice(f);
+        }
+        // Every split point, including inside the 5-byte header.
+        for cut in 0..=all.len() {
+            let (x, y) = all.split_at(cut);
+            let mut d = FrameDecoder::default();
+            let mut got: Vec<Bytes> = Vec::new();
+            for part in [x, y] {
+                d.push(part);
+                while let Some(m) = d.next_message().unwrap() {
+                    got.push(m);
+                }
+            }
+            assert_eq!(got, vec![&b"first"[..], b"", b"third!"], "cut {cut}");
+            assert_eq!(d.pending(), 0);
+        }
+        // Compressed and oversized frames fail from the header alone.
+        let mut d = FrameDecoder::default();
+        d.push(&[1, 0, 0, 0, 1]);
+        assert_eq!(d.next_message().unwrap_err().code(), Code::Internal);
+        let mut d = FrameDecoder::default();
+        let too_big = u32::try_from(MAX_RESPONSE_BYTES + 1).unwrap().to_be_bytes();
+        d.push(&[0]);
+        d.push(&too_big);
+        assert_eq!(
+            d.next_message().unwrap_err().code(),
             Code::ResourceExhausted
         );
     }
