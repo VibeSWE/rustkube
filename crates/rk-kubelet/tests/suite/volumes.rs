@@ -441,6 +441,85 @@ fn whole_file_host_path_binds_with_an_empty_sub_path() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// Upstream `SetVolumeOwnership` on `emptyDir` (the `EmptyDir volumes when
+/// FSGroup is specified` e2e specs): the pod's `fsGroup` reaches every
+/// `emptyDir` plan, and setup gives the volume root that group, `setgid`
+/// (files the containers create inherit the group) and `ug+rwx`; a pod
+/// without `fsGroup` keeps the plain `0777` root.
+#[test]
+fn empty_dir_root_takes_the_pod_fs_group_with_setgid() {
+    use std::os::unix::fs::MetadataExt;
+
+    use rk_kubelet::volumes::{VolumeKind, VolumePlan, VolumeSources};
+
+    let mut p = pod("fsg", vec![container("c", "img")]);
+    p.spec.volumes = vec![vol(
+        "scratch",
+        v1::VolumeSource {
+            empty_dir: Some(Box::default()),
+            ..v1::VolumeSource::default()
+        },
+    )];
+    let plan = |p: &v1::Pod| {
+        plan_volumes(p, &VolumeSources::default(), &PodRuntimeFacts::default())
+            .expect("plans")
+            .remove(0)
+            .kind
+    };
+    let unowned = VolumeKind::EmptyDir {
+        memory: false,
+        size_limit: None,
+        fs_group: None,
+    };
+    assert_eq!(plan(&p), unowned, "no fsGroup, no ownership");
+    p.spec.security_context = Some(Box::new(v1::PodSecurityContext {
+        fs_group: Some(4321),
+        ..v1::PodSecurityContext::default()
+    }));
+    assert_eq!(
+        plan(&p),
+        VolumeKind::EmptyDir {
+            memory: false,
+            size_limit: None,
+            fs_group: Some(4321),
+        },
+        "the pod fsGroup reaches the emptyDir plan"
+    );
+
+    let root = scratch("fsgroup");
+    // A group this unprivileged test may give a directory: its own.
+    let gid = std::fs::metadata(&root).expect("stat").gid();
+    let mgr = HostVolumeManager::new(&root, false);
+    let setup = |uid: &str, kind: VolumeKind| {
+        let plans = vec![VolumePlan {
+            name: "scratch".to_owned(),
+            kind,
+        }];
+        let vols = mgr.setup(uid, &plans).expect("setup");
+        let dir = vols.paths.get("scratch").cloned().expect("path");
+        std::fs::metadata(dir).expect("stat volume")
+    };
+    let owned = setup(
+        "pod-fsg-1",
+        VolumeKind::EmptyDir {
+            memory: false,
+            size_limit: None,
+            fs_group: Some(gid),
+        },
+    );
+    assert_eq!(owned.gid(), gid, "root group is the fsGroup");
+    assert_eq!(
+        owned.mode() & 0o7777,
+        0o2777,
+        "setgid added to the 0777 emptyDir root"
+    );
+    let plain = setup("pod-fsg-2", unowned);
+    assert_eq!(plain.mode() & 0o7777, 0o777, "no fsGroup: no setgid");
+    mgr.teardown("pod-fsg-1").expect("teardown");
+    mgr.teardown("pod-fsg-2").expect("teardown");
+    std::fs::remove_dir_all(&root).ok();
+}
+
 #[test]
 fn sub_paths_resolve_beneath_the_pinned_volume_root_only() {
     use rk_kubelet::ErrorKind;
@@ -454,6 +533,7 @@ fn sub_paths_resolve_beneath_the_pinned_volume_root_only() {
         kind: VolumeKind::EmptyDir {
             memory: false,
             size_limit: None,
+            fs_group: None,
         },
     }];
     let vols = mgr.setup("pod-subpath-1", &plans).expect("setup");
@@ -729,6 +809,7 @@ fn writable_sub_path_is_never_created_beneath_a_host_path_root() {
             kind: VolumeKind::EmptyDir {
                 memory: false,
                 size_limit: None,
+                fs_group: None,
             },
         },
     ];
@@ -836,6 +917,7 @@ fn nested_writable_sub_path_creation_preserves_setgid() {
         kind: VolumeKind::EmptyDir {
             memory: false,
             size_limit: None,
+            fs_group: None,
         },
     }];
     let vols = mgr.setup("pod-setgid-1", &plans).expect("setup");
@@ -1105,6 +1187,7 @@ fn container_mounts_gate_bidirectional_on_privileged_writable_host_users() {
             kind: VolumeKind::EmptyDir {
                 memory: false,
                 size_limit: None,
+                fs_group: None,
             },
         },
         VolumePlan {
@@ -1112,6 +1195,7 @@ fn container_mounts_gate_bidirectional_on_privileged_writable_host_users() {
             kind: VolumeKind::EmptyDir {
                 memory: false,
                 size_limit: None,
+                fs_group: None,
             },
         },
     ];
