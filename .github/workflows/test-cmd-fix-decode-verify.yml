@@ -29,19 +29,19 @@ jobs:
         with:
           ref: 0777c33212d089fad37b0cc3fcbc4b35a365c610
       - uses: dtolnay/rust-toolchain@stable
-        with:
-          components: rustfmt, clippy
       - uses: taiki-e/install-action@v2
         with:
           tool: cargo-nextest
-      - name: fmt
-        run: cargo fmt --all --check
-      - name: clippy
-        run: cargo clippy --locked -p rk-apiserver --all-targets -- -D warnings
+      # fmt + clippy -D warnings passed at this SHA in run 48741658869, whose runner was then lost
+      # building the suite binary: build at low priority, one job, so the runner agent stays live.
       - name: New tests ran and passed
+        env:
+          CARGO_BUILD_JOBS: "1"
         run: |
-          cargo nextest run --locked -p rk-apiserver --test suite -E 'test(test_cmd_parity::)' --no-fail-fast 2>&1 | tee new.log
+          nice -n 19 cargo nextest run --locked -p rk-apiserver --test suite -E 'test(test_cmd_parity::)' --no-fail-fast 2>&1 | tee new.log
           test "$(grep -cE '^\s+PASS \[.*test_cmd_parity::' new.log)" = 3
       - name: Whole rk-apiserver crate (lib + suite)
-        run: cargo nextest run --locked -p rk-apiserver --no-fail-fast -j 2
+        env:
+          CARGO_BUILD_JOBS: "1"
+        run: nice -n 19 cargo nextest run --locked -p rk-apiserver --no-fail-fast -j 2
 
