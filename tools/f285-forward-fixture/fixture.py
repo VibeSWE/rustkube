@@ -603,7 +603,7 @@ def run_case(cid, title, mutate, require_jump, denies):
         mutate()
     except CasePrecondition as e:
         return False, [f"precondition: {e}"], None
-    before = other_rules()
+    snap = other_rules()
     owned = {"FORWARD", ADMIN, *UFW_JUMPS, "ufw-user-forward", *F302_CHAINS}
     ok, why, el = wait_order(require_jump)
     if not ok:
@@ -624,7 +624,7 @@ def run_case(cid, title, mutate, require_jump, denies):
     ok2, why2 = strict_verdict(require_jump)
     if not ok2:
         reasons.append(f"ORDER after the probes: {why2}")
-    ok3, why3 = unchanged_verdict(before, other_rules(), owned)
+    ok3, why3 = unchanged_verdict(snap, other_rules(), owned)
     if not ok3:
         reasons.append(f"UNCHANGED: {why3}")
     return not reasons, reasons, el
