@@ -1,0 +1,66 @@
+# F-289 verify r1 (branch-only, never lands), toolchain 1.100.1.
+#   lint  fmt, xtask ci-fast, clippy -D warnings (rt, kubelet-rt, rk-kubelet; all targets)
+#   test  nextest rt + kubelet-rt + rk-kubelet (F-289 unit tests must pass)
+#   msrv  1.85.0 check of the 3 crates
+name: F-289 verify
+
+on:
+  push:
+    branches: ["t3/f289-gha-verify*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  FIX: a7eec3bf353843a53c6a401ae66add663308c6dc
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [lint, test, msrv]
+    name: ${{ matrix.leg }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git checkout -q "$FIX" && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.leg == 'msrv'
+        with:
+          toolchain: "1.85.0"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - run: rustup default 1.100.1; rustc --version
+      - name: rustfmt + xtask ci-fast + clippy
+        if: matrix.leg == 'lint'
+        run: |
+          cargo fmt --all -- --check
+          cargo --locked xtask ci-fast --ledger conformance/ledger.toml
+          cargo clippy --locked -p rustkube-rt -p rustkube-kubelet-rt -p rk-kubelet --no-deps --all-targets -- -D warnings
+      - name: tests
+        if: matrix.leg == 'test'
+        run: |
+          cargo nextest run --locked -p rustkube-rt -p rustkube-kubelet-rt -p rk-kubelet --no-fail-fast 2>&1 | tee gate.txt
+          rc="${PIPESTATUS[0]}"
+          grep -hE '^\s+FAIL \[' gate.txt | sort -u || true
+          grep -h Summary gate.txt
+          for t in host_supports_mirrors_containerd clean_profile_name_matches_containerd default_profile_is_containerds_template default_profile_loads_only_when_missing default_profile_name_is_a_valid_profile_name apparmor_default_profile_matrix; do
+            grep -qE "^\s+PASS .*$t$" gate.txt || { echo "$t did not pass"; exit 1; }
+          done
+          test "$rc" -eq 0
+      - name: MSRV 1.85.0
+        if: matrix.leg == 'msrv'
+        run: cargo +1.85.0 check --locked -p rustkube-rt -p rustkube-kubelet-rt -p rk-kubelet --all-targets
