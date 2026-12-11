@@ -2859,6 +2859,44 @@ fn r4_p0_batch_overflow_preserves_exposed_revision_remainder() {
     );
 }
 
+/// A cursor that sorts before the listed prefix starts the page at the
+/// prefix: keys outside the prefix are never returned, whichever bound.
+#[test]
+fn list_page_cursor_below_the_prefix_starts_at_the_prefix() {
+    use rk_store_api::{ListBound, ListPageOpts};
+
+    let s = MvccCacher::new();
+    for k in ["/a/x", "/ns/a", "/ns/b", "/nt/z"] {
+        put(&s, k, "v");
+    }
+    let rev = s.current_revision();
+    for bound in [
+        ListBound::From(b"/a"),
+        ListBound::After(b"/a/x"),
+        ListBound::From(b""),
+        ListBound::After(b"/"),
+    ] {
+        let page = s
+            .list_page_counted_opts(
+                b"/ns/",
+                ListPageOpts {
+                    bound,
+                    limit: 10,
+                    at: Some(rev),
+                    require_lease: false,
+                },
+            )
+            .unwrap();
+        let keys: Vec<&[u8]> = page.page.entries.iter().map(|e| e.key.as_ref()).collect();
+        assert_eq!(
+            keys,
+            [b"/ns/a".as_slice(), b"/ns/b".as_slice()],
+            "{bound:?}"
+        );
+        assert_eq!(page.remaining_item_count, 0, "{bound:?}");
+    }
+}
+
 #[test]
 fn list_page_counted_opts_inclusive_and_unleased() {
     use rk_store_api::{ListBound, ListPageOpts};
