@@ -747,7 +747,7 @@ impl Rt {
             }
             Request::Capabilities => {
                 let resp = Response::Capabilities {
-                    bits: api::CAP_APPARMOR_LOCALHOST,
+                    bits: self.capability_bits(),
                 };
                 self.reply(i, req_id, resp, Vec::new());
             }
@@ -1411,6 +1411,18 @@ impl Rt {
             limits.cpu_shares
         );
         Ok(())
+    }
+
+    /// The [`Response::Capabilities`] bits of this rt: `Localhost`
+    /// `AppArmor` always, and F-300 device mappings only under `--isolation
+    /// full` on a host where the device cgroup program can be queried (a
+    /// non-privileged container with devices is refused without one).
+    fn capability_bits(&self) -> u64 {
+        let devices = self.cfg.isolation == Isolation::Full
+            && std::fs::File::open("/sys/fs/cgroup")
+                .and_then(crate::sys::bpf_query_cgroup_device)
+                .is_ok();
+        api::CAP_APPARMOR_LOCALHOST | if devices { api::CAP_DEVICE_MAPPINGS } else { 0 }
     }
 
     /// Drops any pinned `hostPath` source fds still queued in
@@ -3187,6 +3199,25 @@ mod tests {
         // One path, the same node twice: identical mappings are fine.
         let mut s = with_devices(["/dev/a", "/dev/a"]);
         take_passed_fds(&mut s, vec![open("/dev/null"), open("/dev/null")]).unwrap();
+    }
+
+    /// F-300: [`crate::api::CAP_DEVICE_MAPPINGS`] only under `--isolation
+    /// full` where the device cgroup program can be queried; `Localhost`
+    /// `AppArmor` always.
+    #[test]
+    fn device_mappings_capability_needs_full_isolation_and_devcg() {
+        let (mut rt, _peer, dir) = crate::rt::testkit::rt("devcap");
+        rt.cfg.isolation = Isolation::None;
+        assert_eq!(rt.capability_bits(), api::CAP_APPARMOR_LOCALHOST);
+        rt.cfg.isolation = Isolation::Full;
+        let devcg = std::fs::File::open("/sys/fs/cgroup")
+            .and_then(crate::sys::bpf_query_cgroup_device)
+            .is_ok();
+        assert_eq!(
+            rt.capability_bits(),
+            api::CAP_APPARMOR_LOCALHOST | if devcg { api::CAP_DEVICE_MAPPINGS } else { 0 }
+        );
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     #[test]
