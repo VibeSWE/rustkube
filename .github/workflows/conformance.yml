@@ -1,13 +1,13 @@
-# rc9 conformance-100 pair (branch-only variant of conformance.yml, never merged): two full 462 runs
-# for rc9 on free GitHub-hosted runners, each against the rc9 RC BYTES (two dispatches = runs A and B).
+# rc10 conformance-100 pair (branch-only variant of conformance.yml, never merged): two full 462 runs
+# for rc10 on free GitHub-hosted runners, each against the rc10 RC BYTES (two dispatches = runs A and B).
 #
-# The build job REPRODUCES the rc9 `rustkube` binary from 3582f589 the way the RC builder made it:
+# The build job REPRODUCES the rc10 `rustkube` binary from 857b7849 the way the RC builder made it:
 # release profile, rustc 1.100.1 with its bundled LLD, Ubuntu 24.04 gcc for the C deps,
 # CARGO_HOME=/root/.cargo (registry paths are embedded in panic locations), CARGO_INCREMENTAL=0, no
-# RUSTFLAGS. It then FAILS unless the sha256 equals the one in .github/rc9-manifest.json (the rc9
+# RUSTFLAGS. It then FAILS unless the sha256 equals the one in .github/rc10-manifest.json (the rc10
 # manifest, verbatim). The conformance job runs nightly-2n.sh with RK_RC_MANIFEST set, so the harness
 # itself re-verifies the digests (policy 19) and refuses on a mismatch. Harness, ledger and suite are
-# 3582f589's; only this file, the manifest copy, the meta note and the rc4 seed state differ.
+# 857b7849's; only this file, the manifest copy, the meta note and the rc4 seed state differ.
 name: Conformance (two-node)
 
 on:
@@ -26,12 +26,12 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  RC_COMMIT: 3582f5893407c61e1a9844e5e135b03bcc67b576
-  RC_MANIFEST_IN_REPO: .github/rc9-manifest.json
+  RC_COMMIT: 857b7849cf7ac8ac0361283346ea2341fcf7fda3
+  RC_MANIFEST_IN_REPO: .github/rc10-manifest.json
 
 jobs:
   build:
-    name: Reproduce the rc9 rustkube bytes
+    name: Reproduce the rc10 rustkube bytes
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     steps:
@@ -45,10 +45,10 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Check out the RC source (3582f589)
+      - name: Check out the RC source (857b7849)
         run: |
           set -euo pipefail
-          cp "$RC_MANIFEST_IN_REPO" "$RUNNER_TEMP/rc9-manifest.json"   # not in the RC tree
+          cp "$RC_MANIFEST_IN_REPO" "$RUNNER_TEMP/rc10-manifest.json"   # not in the RC tree
           git checkout -q --detach "$RC_COMMIT"
           git rev-parse HEAD
           test -z "$(git status --porcelain)"
@@ -69,20 +69,20 @@ jobs:
             CARGO_INCREMENTAL=0 cargo build --locked --release -p rustkube --bin rustkube
           sudo chown -R "$(id -u):$(id -g)" target
 
-      - name: Require the rc9 manifest digest
+      - name: Require the rc10 manifest digest
         run: |
           set -euo pipefail
-          want=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["binaries"]["rustkube"]["sha256"])' "$RUNNER_TEMP/rc9-manifest.json")
+          want=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["binaries"]["rustkube"]["sha256"])' "$RUNNER_TEMP/rc10-manifest.json")
           got=$(sha256sum target/release/rustkube | cut -c1-64)
           echo "manifest $want"; echo "built    $got"
           readelf -p .comment target/release/rustkube || true
           if [ "$got" != "$want" ]; then
-            echo "::error::NOT REPRODUCIBLE: built $got, rc9 manifest $want"
-            echo "NOT REPRODUCIBLE: built \`$got\`, rc9 manifest \`$want\`" >> "$GITHUB_STEP_SUMMARY"
+            echo "::error::NOT REPRODUCIBLE: built $got, rc10 manifest $want"
+            echo "NOT REPRODUCIBLE: built \`$got\`, rc10 manifest \`$want\`" >> "$GITHUB_STEP_SUMMARY"
             cp target/release/rustkube rustkube.nonrepro
             exit 1
           fi
-          echo "REPRODUCED rc9 rustkube \`$got\`" >> "$GITHUB_STEP_SUMMARY"
+          echo "REPRODUCED rc10 rustkube \`$got\`" >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload the non-reproducible binary for diffing
         if: failure()
@@ -114,7 +114,7 @@ jobs:
           retention-days: 7
 
   conformance:
-    name: Conformance (2 nspawn nodes, RK_RC_MANIFEST=rc9)
+    name: Conformance (2 nspawn nodes, RK_RC_MANIFEST=rc10)
     needs: build
     runs-on: ubuntu-24.04
     timeout-minutes: 345
@@ -136,19 +136,19 @@ jobs:
         with:
           fetch-depth: 0
 
-      - name: Check out the RC harness (3582f589) and place the manifest
+      - name: Check out the RC harness (857b7849) and place the manifest
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/rc9"
-          cp "$RC_MANIFEST_IN_REPO" "$RUNNER_TEMP/rc9/manifest.json"
-          echo "RK_RC_MANIFEST=$RUNNER_TEMP/rc9/manifest.json" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/rc10"
+          cp "$RC_MANIFEST_IN_REPO" "$RUNNER_TEMP/rc10/manifest.json"
+          echo "RK_RC_MANIFEST=$RUNNER_TEMP/rc10/manifest.json" >> "$GITHUB_ENV"
           # Seeded ONLY for the ledger/baseline: the rc4 qualifying pair state (e595dd11, 462/462; retired
           # pass-ledger, ratchet/gates, rc4 run A META + results), so the full run is compared with it
           # and gated as the second run (no baseline-empty). NOT seeded: serial-passes.tsv; this job
           # runs its own serial R1 below. The verdict comes from this run's own junit/ginkgo.
           mkdir -p "$RK_NIGHTLY_HOME/nightly"
           cp -a .github/rc4-nbstate/. "$RK_NIGHTLY_HOME/nightly/"
-          cp .github/rc9-meta-note.sh "$RUNNER_TEMP/rc9-meta-note.sh"   # not in the RC tree either
+          cp .github/rc10-meta-note.sh "$RUNNER_TEMP/rc10-meta-note.sh"   # not in the RC tree either
           ls -la "$RK_NIGHTLY_HOME/nightly"
           git checkout -q --detach "$RC_COMMIT"
           git rev-parse HEAD
@@ -203,7 +203,7 @@ jobs:
             --bin-dir "$RUNNER_TEMP/rk/bin" --sha "$RC_COMMIT" --procs 1 --no-rerun --focus "$FOCUS"
           rc=$?
           OUT=$(ls -dt "$RK_NIGHTLY_HOME"/nightly/20??-??-??-*-2n* | head -1); echo "SERIAL_DIR=$OUT" >> "$GITHUB_ENV"
-          bash "$RUNNER_TEMP/rc9-meta-note.sh" "$OUT"
+          bash "$RUNNER_TEMP/rc10-meta-note.sh" "$OUT"
           cat "$RK_NIGHTLY_HOME/nightly/serial-passes.tsv" 2>/dev/null | cut -c1-160
           echo "SERIAL_EXIT=$rc"; exit $rc
 
@@ -228,7 +228,7 @@ jobs:
             --bin-dir "$RUNNER_TEMP/rk/bin" --sha "$RC_COMMIT" --procs "$PROCS"
           rc=$?
           OUT=$(ls -dt "$RK_NIGHTLY_HOME"/nightly/20??-??-??-*-2n* | head -1)
-          [ "$OUT" = "${SERIAL_DIR:-}" ] || bash "$RUNNER_TEMP/rc9-meta-note.sh" "$OUT"
+          [ "$OUT" = "${SERIAL_DIR:-}" ] || bash "$RUNNER_TEMP/rc10-meta-note.sh" "$OUT"
           echo "nightly-2n.sh exit $rc (0 ok, 1 regressions vs ledger, 4 setup, 6 INCOMPLETE)"
           exit $rc
 
@@ -242,7 +242,7 @@ jobs:
           cp -rL "$OUT"/. results/ 2>/dev/null || true
           if [ -n "${SERIAL_DIR:-}" ] && [ "$SERIAL_DIR" != "$OUT" ]; then mkdir -p results/serial-r1; cp -rL "$SERIAL_DIR"/. results/serial-r1/ 2>/dev/null || true; fi
           mkdir -p results/nightly-state; cp "$RK_NIGHTLY_HOME"/nightly/*.t* "$RK_NIGHTLY_HOME"/nightly/*.log results/nightly-state/ 2>/dev/null || true
-          cp "$RUNNER_TEMP/rc9/results.jsonl" results/rc9-results.jsonl 2>/dev/null || true
+          cp "$RUNNER_TEMP/rc10/results.jsonl" results/rc10-results.jsonl 2>/dev/null || true
           [ -s results/full/ginkgo.log ] && cp results/full/ginkgo.log results/e2e.log
           [ -s results/full/junit_01.xml ] && cp results/full/junit_01.xml results/junit_01.xml
           if [ -s results/summary.md ]; then cat results/summary.md >> "$GITHUB_STEP_SUMMARY"; fi
@@ -252,7 +252,7 @@ jobs:
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: conformance-rc9-${{ github.run_id }}
+          name: conformance-rc10-${{ github.run_id }}
           path: results/
           if-no-files-found: warn
           retention-days: 90
