@@ -1,0 +1,31 @@
+# MQ branch-only check (never lands): F-289 slice gate on the F-301 stack (clippy -D rt/kubelet-rt/rk-kubelet all-targets + ci-fast).
+name: MQ F-289 slice gate
+on:
+  push:
+    branches:
+      - t3/mq-f289-check
+permissions:
+  contents: read
+jobs:
+  cifast:
+    name: ci-fast @ ${{ matrix.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        sha: [98b01ee911d5bde2f398dd7b7b113789b307a03d, f6f138905c284bb2de4735ffa005c1065292a5e9]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: xtask ci-fast
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+          git log --oneline -1
+          cargo clippy -p rustkube-rt -p rustkube-kubelet-rt -p rk-kubelet --all-targets -- -D warnings
+          cargo xtask ci-fast
