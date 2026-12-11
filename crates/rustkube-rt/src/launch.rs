@@ -199,7 +199,7 @@ pub mod applied {
     /// Human-readable list of all applied bits.
     #[must_use]
     pub fn describe(f: u32) -> String {
-        const NAMES: [(u32, &str); 18] = [
+        const NAMES: [(u32, &str); 19] = [
             (NET, "net"),
             (UTS, "uts"),
             (IPC, "ipc"),
@@ -210,6 +210,7 @@ pub mod applied {
             (crate::cgroup::applied::MEMORY_MAX, "memory.max"),
             (crate::cgroup::applied::PIDS_MAX, "pids.max"),
             (crate::cgroup::applied::CPU_MAX, "cpu.max"),
+            (crate::cgroup::applied::DEVICES, "devices"),
             (ROOTFS, "rootfs"),
             (READONLY, "readonly"),
             (USER, "user"),
@@ -813,6 +814,29 @@ impl LaunchSpec {
 // container mode
 // ---------------------------------------------------------------------------
 
+/// The device cgroup of a container leaf (F-301), as containerd's CRI + runc
+/// set it: a privileged container gets every device (`WithAllDevicesAllowed`),
+/// any other one runc's default allow list plus the given extra rules.
+#[derive(Clone, Copy, Debug)]
+enum DevicePolicy<'a> {
+    /// No device program (privileged).
+    AllowAll,
+    /// [`crate::devcg::RUNC_DEFAULT_ALLOW`] followed by these rules.
+    DefaultDeny(&'a [crate::devcg::DeviceRule]),
+}
+
+impl DevicePolicy<'_> {
+    /// The policy of `spec`. The extra allow entries of runtime-assigned
+    /// devices (CRI `Device`s, device-plugin allocations) arrive with F-300.
+    fn of(spec: &LaunchSpec) -> Self {
+        if spec.privileged {
+            Self::AllowAll
+        } else {
+            Self::DefaultDeny(&[])
+        }
+    }
+}
+
 struct LeafGuard {
     leaf: PathBuf,
     /// The leaf directory, pinned once right after `mkdir`
@@ -829,7 +853,15 @@ impl LeafGuard {
     /// the leaf path is never re-resolved between them.
     /// Any failure after `mkdir` (e.g. a limit the host cannot apply) rolls the leaf
     /// back before returning, so a refused launch never leaks an empty leaf.
-    fn join(leaf: &Path, limits: &LeafLimits) -> io::Result<(Self, u32)> {
+    ///
+    /// F-301: the device policy is attached after the limits and **before**
+    /// the `cgroup.procs` join, so no process ever runs in a non-privileged
+    /// leaf without its device cgroup; an attach failure fails the launch.
+    fn join(
+        leaf: &Path,
+        limits: &LeafLimits,
+        devices: DevicePolicy<'_>,
+    ) -> io::Result<(Self, u32)> {
         let original = cgroup::self_cgroup()
             .map(|rel| Path::new(crate::rt::CGROUP_ROOT).join(rel.trim_start_matches('/')));
         match std::fs::create_dir(leaf) {
@@ -844,7 +876,11 @@ impl LeafGuard {
         let joined = cgroup::open_cgroup_dir(leaf).and_then(|dir| {
             // Pinned before the first write, so a rollback also goes through it.
             let dir = guard.dir.insert(dir);
-            let f = cgroup::apply_limits_at(dir, limits)?;
+            let mut f = cgroup::apply_limits_at(dir, limits)?;
+            if let DevicePolicy::DefaultDeny(extra) = devices {
+                crate::devcg::attach_default_deny(dir, extra)?;
+                f |= cgroup::applied::DEVICES;
+            }
             cgroup::join_procs(dir)?;
             Ok(f)
         });
@@ -1332,7 +1368,7 @@ pub fn run_container(sock: BorrowedFd<'_>, spec: &LaunchSpec) -> io::Result<()> 
     let mut f = 0;
     let leaf = match &spec.cgroup {
         Some(p) => {
-            let (g, bits) = LeafGuard::join(p, &spec.limits)?;
+            let (g, bits) = LeafGuard::join(p, &spec.limits, DevicePolicy::of(spec))?;
             f |= bits;
             Some(g)
         }

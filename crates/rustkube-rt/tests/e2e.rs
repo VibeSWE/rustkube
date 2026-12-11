@@ -477,6 +477,170 @@ fn exec_relay_outside_container_cgroup() {
     println!("RK e2e exec_relay_outside_container_cgroup ok");
 }
 
+/// Device nodes the device-cgroup probe creates: `(name, type, major, minor)`.
+/// The first group is runc's default allow list, the second is not on it.
+const DEVCG_ALLOWED: [(&str, &str, u32, u32); 9] = [
+    ("null", "c", 1, 3),
+    ("zero", "c", 1, 5),
+    ("full", "c", 1, 7),
+    ("random", "c", 1, 8),
+    ("urandom", "c", 1, 9),
+    ("tty", "c", 5, 0),
+    ("ptmx", "c", 5, 2),
+    ("pts0", "c", 136, 0),
+    ("tun", "c", 10, 200),
+];
+const DEVCG_DENIED: [(&str, &str, u32, u32); 6] = [
+    ("kmsg", "c", 1, 11),
+    ("mem", "c", 1, 1),
+    ("console", "c", 5, 1),
+    ("fuse", "c", 10, 229),
+    ("loop0", "b", 7, 0),
+    ("sda", "b", 8, 0),
+];
+
+/// Runs a host helper, **inside** `leaf` when given (it writes its own pid to
+/// `cgroup.procs`) that `mknod`s every [`DEVCG_ALLOWED`] / [`DEVCG_DENIED`]
+/// node in a fresh host directory and opens each one. Returns, per node,
+/// `(mknod ok, open denied by the device cgroup)`; the device cgroup answers
+/// `EPERM`, while a node whose driver refuses the open (`ENXIO`, `ENODEV`, …)
+/// counts as not denied.
+fn devcg_probe(leaf: Option<&Path>, phase: &str) -> Vec<(String, bool, bool)> {
+    use std::fmt::Write as _;
+    let dir = common::private_tempdir(&format!("devcg-{phase}"));
+    let mut script = String::new();
+    if let Some(leaf) = leaf {
+        writeln!(
+            script,
+            "echo $$ > '{}/cgroup.procs' || exit 9",
+            leaf.display()
+        )
+        .unwrap();
+    }
+    for (n, t, ma, mi) in DEVCG_ALLOWED.iter().chain(DEVCG_DENIED.iter()) {
+        let p = dir.join(n);
+        let p = p.display();
+        writeln!(
+            script,
+            "if mknod '{p}' {t} {ma} {mi} 2>/dev/null; then m=1; else m=0; fi\n\
+             e=$(dd if='{p}' of=/dev/null bs=1 count=0 2>&1) && e=OPENED\n\
+             echo \"N {n} $m $e\""
+        )
+        .unwrap();
+    }
+    let out = std::process::Command::new("/bin/sh")
+        .args(["-c", &script])
+        .output()
+        .unwrap();
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
+    println!(
+        "RK e2e device_cgroup {phase}: {}",
+        text.replace('\n', " ; ")
+    );
+    assert!(out.status.success(), "{phase}: helper failed: {out:?}");
+    let _ = std::fs::remove_dir_all(&dir);
+    let rows: Vec<(String, bool, bool)> = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("N "))
+        .map(|l| {
+            let mut it = l.splitn(3, ' ');
+            let n = it.next().unwrap().to_owned();
+            let m = it.next() == Some("1");
+            let e = it.next().unwrap_or("");
+            (n, m, e.contains("Operation not permitted"))
+        })
+        .collect();
+    assert_eq!(
+        rows.len(),
+        DEVCG_ALLOWED.len() + DEVCG_DENIED.len(),
+        "{text}"
+    );
+    rows
+}
+
+fn devcg_programs(leaf: &Path) -> u32 {
+    let d = std::fs::File::open(leaf).unwrap();
+    rustkube_rt::sys::bpf_query_cgroup_device(&d).unwrap()
+}
+
+/// F-301: a non-privileged container's leaf carries a default-deny device
+/// cgroup that matches runc's default exactly: any char/block node may be
+/// `mknod`ed, only runc's allow list may be opened (`/dev/kmsg`, `/dev/mem`, a
+/// loop or disk node are `EPERM` even on a filesystem without `nodev`), and
+/// the container's own `/dev/null` / `/dev/zero` keep working. The program
+/// belongs to the cgroup, so it survives an rt respawn. A privileged
+/// container's leaf has no program (every device allowed).
+fn device_cgroup_default_deny() {
+    let mut s = stack("devcg", &[]);
+    let mut c = s.client();
+    let pod = Stack::sandbox(&mut c, "pdevcg", "devcg-host");
+    // The venue: outside any leaf, every node opens (no `nodev` on the scratch fs).
+    let host = devcg_probe(None, "host");
+    for (n, m, denied) in &host {
+        assert!(
+            *m && !*denied,
+            "venue: {n} must mknod + open outside a leaf: {host:?}"
+        );
+    }
+    let script = "head -c 8 /dev/zero > /dev/null && echo x > /dev/null && \
+                  head -c 8 /dev/urandom > /dev/null && echo up; exec sleep 1000";
+    let plain = s.run_sh(&mut c, &pod, "devplain", script, |_| {});
+    Stack::wait_log(&mut c, plain, "up");
+    let all = rustkube_rt::launch::PRIVILEGED_CAPS;
+    let privd = s.run_sh(&mut c, &pod, "devpriv", script, |sp| {
+        sp.privileged = true;
+        sp.capabilities = all;
+    });
+    Stack::wait_log(&mut c, privd, "up");
+    let (lp, lv) = (
+        leaf(&s, "pdevcg", "devplain"),
+        leaf(&s, "pdevcg", "devpriv"),
+    );
+
+    let check_plain = |phase: &str| {
+        let rows = devcg_probe(Some(lp.as_path()), phase);
+        for (n, m, denied) in &rows {
+            assert!(
+                *m,
+                "{phase}: mknod of {n} is allowed (runc `c *:* m`, `b *:* m`)"
+            );
+            let want = DEVCG_DENIED.iter().any(|d| d.0 == n);
+            assert_eq!(
+                *denied, want,
+                "{phase}: open of {n}: denied={denied}, runc's default says {want}: {rows:?}"
+            );
+        }
+        assert_eq!(
+            devcg_programs(&lp),
+            1,
+            "{phase}: one device program on the leaf"
+        );
+    };
+    check_plain("plain");
+    assert_eq!(
+        devcg_programs(&lv),
+        0,
+        "a privileged leaf has no device program"
+    );
+    for (n, m, denied) in devcg_probe(Some(lv.as_path()), "privileged") {
+        assert!(m && !denied, "privileged: {n} must mknod + open");
+    }
+
+    // The attachment is the cgroup's: a respawned rt changes nothing.
+    s.kill_rt(&mut c);
+    let mut c = s.client();
+    assert_eq!(
+        c.container_status(plain).unwrap().state,
+        ContainerState::Running
+    );
+    check_plain("after-rt-respawn");
+    assert_eq!(devcg_programs(&lv), 0);
+
+    c.stop_sandbox(&pod, 0).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    println!("RK e2e device_cgroup_default_deny ok");
+}
+
 /// Loads (`-r`) or removes (`-R`) an `AppArmor` profile with `apparmor_parser`.
 fn apparmor_parser(op: &str, profile: &str) {
     use std::io::Write as _;
@@ -4220,6 +4384,7 @@ fn main() -> ExitCode {
         ("volume_bind_mounts", volume_bind_mounts),
         ("volume_mount_propagation", volume_mount_propagation),
         ("privileged_host_dev_volume", privileged_host_dev_volume),
+        ("device_cgroup_default_deny", device_cgroup_default_deny),
         (
             "host_path_passed_fd_confinement_symlink_and_mountinfo",
             host_path_passed_fd_confinement_symlink_and_mountinfo,
