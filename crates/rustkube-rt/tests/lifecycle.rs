@@ -933,6 +933,16 @@ type Seen = std::sync::Arc<std::sync::Mutex<Vec<String>>>;
 /// served one at a time; the thread exits once no client connects for 3 s.
 fn fake_rt(
     sock: &std::path::Path,
+    answer: impl FnMut(&Request) -> Option<(Response, Vec<std::os::fd::OwnedFd>)> + Send + 'static,
+) -> Seen {
+    fake_rt_with(sock, old_rt_version, answer)
+}
+
+/// [`fake_rt`] answering `Version` with `version()` (e.g. a new generation
+/// each time, for an rt that restarts on every dropped connection).
+fn fake_rt_with(
+    sock: &std::path::Path,
+    mut version: impl FnMut() -> Response + Send + 'static,
     mut answer: impl FnMut(&Request) -> Option<(Response, Vec<std::os::fd::OwnedFd>)> + Send + 'static,
 ) -> Seen {
     let listener = transport::listen(sock).unwrap();
@@ -963,7 +973,7 @@ fn fake_rt(
                 };
                 log.lock().unwrap().push(format!("{req:?}"));
                 let scripted = match req {
-                    Request::Version => Some((old_rt_version(), Vec::new())),
+                    Request::Version => Some((version(), Vec::new())),
                     _ => answer(&req),
                 };
                 let Some((resp, fds)) = scripted else {
@@ -1492,10 +1502,7 @@ fn apparmor_localhost_capability_probe() {
     // rc11: knows neither `Capabilities` nor the AppArmor spec tag, and the
     // same rt drops every resent probe: a definitive "predates".
     let sock = dir.join("rc11.sock");
-    let seen = fake_rt(&sock, move |req| match req {
-        Request::Version => Some((version(1), Vec::new())),
-        _ => None,
-    });
+    let seen = fake_rt(&sock, |_| None);
     let mut c = Client::connect(&sock).unwrap();
     assert!(!c.apparmor_localhost_support().unwrap());
     assert_eq!(
@@ -1510,7 +1517,6 @@ fn apparmor_localhost_capability_probe() {
     // it: applies `Localhost`.
     let sock = dir.join("rc12.sock");
     fake_rt(&sock, move |req| match req {
-        Request::Version => Some((version(1), Vec::new())),
         Request::CreateContainer(spec) => {
             assert_eq!(spec.id, None, "the probe must never name a container");
             assert_eq!(spec.pod_uid, None, "the probe must never name a pod");
@@ -1526,13 +1532,11 @@ fn apparmor_localhost_capability_probe() {
     // error, never "predates".
     let sock = dir.join("restarting.sock");
     let generation = std::sync::Arc::new(AtomicU32::new(1));
-    fake_rt(&sock, move |req| match req {
-        Request::Version => Some((
-            version(generation.fetch_add(1, Ordering::SeqCst)),
-            Vec::new(),
-        )),
-        _ => None,
-    });
+    fake_rt_with(
+        &sock,
+        move || version(generation.fetch_add(1, Ordering::SeqCst)),
+        |_| None,
+    );
     let mut c = Client::connect(&sock).unwrap();
     assert!(c.apparmor_localhost_support().is_err());
     drop(c);
