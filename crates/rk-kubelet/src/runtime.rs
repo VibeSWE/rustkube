@@ -1878,7 +1878,7 @@ pub struct ContainerConfig {
     /// Mounts.
     pub mounts: Vec<Mount>,
     /// Device nodes from device plugins (F-300). Non-empty only when the
-    /// runtime reports [`PodRuntime::supports_device_mappings`].
+    /// runtime reports [`PodRuntime::device_mappings_support`].
     pub devices: Vec<DeviceMapping>,
     /// Security.
     pub security: SecurityConfig,
@@ -2182,12 +2182,17 @@ pub trait PodRuntime: Send + Sync + 'static {
     fn runtime_handler_names(&self) -> Vec<String> {
         vec![String::new()]
     }
-    /// `true` if this runtime creates [`ContainerConfig::devices`] (and
-    /// allows them in the container's device cgroup). Default: `false`, so
-    /// the kubelet refuses a container that was allocated plugin devices
-    /// rather than run it without them.
-    fn supports_device_mappings(&self) -> bool {
-        false
+    /// `Some(true)` if this runtime creates [`ContainerConfig::devices`]
+    /// (and allows them in the container's device cgroup); `None` while
+    /// that is not known (probe failed, runtime restarting). Asked on every
+    /// health check, which starts or stops the device-plugin service
+    /// ([`crate::devices::PluginSwitch`]; `None` keeps it as it is), and
+    /// before creating a container with devices, so a runtime restarted
+    /// onto other bytes moves both. Default: `Some(false)`, so the kubelet
+    /// refuses a container that was allocated plugin devices rather than
+    /// run it without them.
+    fn device_mappings_support(&self) -> impl Future<Output = Option<bool>> + Send {
+        core::future::ready(Some(false))
     }
     /// `true` if this runtime can enforce `profile` on containers.
     /// Default: only [`SeccompProfile::Unconfined`].

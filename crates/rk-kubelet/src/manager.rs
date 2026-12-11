@@ -480,12 +480,13 @@ impl<E: KubeletEnv> Kubelet<E> {
             crate::allocation::AllocationManager::new(&config.resources, Arc::clone(&checkpoints))?;
         // The pods admitted before a restart: the suspects if the device
         // checkpoint is unreadable.
-        let devices = config.device_plugins.as_ref().map(|h| {
-            crate::devices::DeviceManager::new(
-                Arc::clone(&h.0),
-                Arc::clone(&checkpoints),
-                alloc.uids(),
-            )
+        let device_switch = config
+            .device_plugins
+            .as_ref()
+            .map(|h| Arc::new(crate::devices::PluginSwitch::new(Arc::clone(&h.0))));
+        let devices = device_switch.as_ref().map(|s| {
+            let plugins: Arc<dyn crate::devices::DevicePlugins> = s.clone();
+            crate::devices::DeviceManager::new(plugins, Arc::clone(&checkpoints), alloc.uids())
         });
         let shared = Arc::new(Shared {
             senders: Mutex::new(HashMap::new()),
@@ -507,6 +508,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             registry: PodRegistry::default(),
             alloc,
             devices,
+            device_switch,
             eviction: crate::eviction::EvictionManager::new(config.eviction.clone()),
             userns: crate::userns::UserNsManager::new(
                 config.resources.pods,
@@ -1700,6 +1702,47 @@ async fn check_health<E: KubeletEnv>(sh: &Shared<E>, health: &NodeHealth) {
             S::Unknown(_) => None,
         });
     }
+    if runtime_ok {
+        follow_device_support(sh).await;
+    }
+}
+
+/// F-300: the device-plugin service runs while the runtime can create
+/// device nodes; re-asked on every health check, so a runtime restarted
+/// onto newer bytes starts it and a rollback stops it. The names served so
+/// far are checkpointed first, so a pod requesting one is refused while
+/// the service is stopped, even across a restart.
+async fn follow_device_support<E: KubeletEnv>(sh: &Shared<E>) {
+    use crate::devices::SwitchChange as C;
+    let (Some(switch), Some(dm)) = (&sh.device_switch, &sh.devices) else {
+        return;
+    };
+    // A failed write keeps the names in memory and is retried next time.
+    let _retried_later = dm.sync_registered().is_err();
+    let capable = sh.deps.runtime.device_mappings_support().await;
+    let (ty, msg) = match switch.follow(capable) {
+        C::None => return,
+        C::Started => (
+            EventType::Normal,
+            "device plugin service started: the container runtime creates device nodes".to_owned(),
+        ),
+        C::Stopped => (
+            EventType::Warning,
+            "device plugin service stopped: the container runtime cannot create device nodes; \
+             pods requesting plugin devices are refused until it can"
+                .to_owned(),
+        ),
+        C::Failed(e) => (EventType::Warning, e),
+    };
+    let node = EventTarget::node(&sh.config.node_name, &sh.config.node_name);
+    sh.recorder
+        .record(
+            &node,
+            ty,
+            crate::devices::REASON_DEVICE_PLUGIN_SERVICE,
+            &msg,
+        )
+        .await;
 }
 
 /// Most pods a [`reason::NETWORK_POLICY_NOT_ENFORCED`] node event names.

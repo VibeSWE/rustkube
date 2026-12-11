@@ -4629,7 +4629,9 @@ impl<E: KubeletEnv> Worker<E> {
             self.record("", EventType::Warning, REASON_DEVICE_PLUGIN, w)
                 .await;
         }
-        if !opts.devices.is_empty() && !self.sh.deps.runtime.supports_device_mappings() {
+        if !opts.devices.is_empty()
+            && self.sh.deps.runtime.device_mappings_support().await != Some(true)
+        {
             return Err(err(
                 ErrorKind::Unsupported,
                 format!(

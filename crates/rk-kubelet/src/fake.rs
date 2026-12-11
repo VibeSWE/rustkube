@@ -1367,7 +1367,7 @@ struct RtState {
     recursive_read_only: bool,
     /// `supports_pid_target` (default `true`).
     pid_target: bool,
-    /// `supports_device_mappings` (default `true`).
+    /// `device_mappings_support` (default `true`).
     device_mappings: bool,
     /// Remaining injected `update_container_resources` failures per name.
     fail_updates: HashMap<String, u32>,
@@ -3054,8 +3054,8 @@ impl PodRuntime for FakeRuntime {
         }
     }
 
-    fn supports_device_mappings(&self) -> bool {
-        lock(&self.inner.state).device_mappings
+    fn device_mappings_support(&self) -> impl Future<Output = Option<bool>> + Send {
+        ready(Some(lock(&self.inner.state).device_mappings))
     }
 
     fn reclaim_rootfs_cache(&self) -> impl Future<Output = Result<usize>> + Send {
