@@ -4729,7 +4729,8 @@ impl<E: KubeletEnv> Worker<E> {
 
     /// F-303: a `Localhost` `AppArmor` container is not created on a runtime
     /// that definitively cannot apply the profile (an adopted older runtime
-    /// would reject or drop the create); the error says why.
+    /// would reject or drop the create); the error says why
+    /// ([`localhost_apparmor_gate`]).
     async fn localhost_apparmor_refusal(
         &self,
         c: &v1::Container,
@@ -4739,18 +4740,8 @@ impl<E: KubeletEnv> Worker<E> {
         else {
             return None;
         };
-        (self.sh.deps.runtime.localhost_apparmor_support().await
-            == crate::runtime::LocalhostAppArmorSupport::Missing)
-            .then(|| {
-                err(
-                    ErrorKind::Unsupported,
-                    format!(
-                        "container {:?}: AppArmor profile localhost/{name} cannot be applied: {}",
-                        c.name,
-                        crate::runtime::APPARMOR_RESTART_HINT
-                    ),
-                )
-            })
+        let support = self.sh.deps.runtime.localhost_apparmor_support().await;
+        localhost_apparmor_gate(&c.name, name, &support)
     }
 
     /// F-286: refuses an `AppArmor` profile the runtime cannot enforce.
@@ -6518,10 +6509,65 @@ fn pod_grow_target(
     })
 }
 
+/// F-303's create gate for a `Localhost` `AppArmor` container, by the
+/// runtime's support: `Missing` refuses it with
+/// [`crate::runtime::APPARMOR_RESTART_HINT`]; `Unknown` (the probe failed,
+/// e.g. the runtime is restarting) fails the create too, retried like any
+/// create error, so the container never starts unconfined (F-289 r7);
+/// `Applies` lets it through.
+fn localhost_apparmor_gate(
+    container: &str,
+    profile: &str,
+    support: &crate::runtime::LocalhostAppArmorSupport,
+) -> Option<Error> {
+    use crate::runtime::LocalhostAppArmorSupport as S;
+    match support {
+        S::Applies => None,
+        S::Missing => Some(err(
+            ErrorKind::Unsupported,
+            format!(
+                "container {container:?}: AppArmor profile localhost/{profile} cannot be applied: {}",
+                crate::runtime::APPARMOR_RESTART_HINT
+            ),
+        )),
+        S::Unknown(why) => Some(err(
+            ErrorKind::Runtime,
+            format!(
+                "container {container:?}: AppArmor profile localhost/{profile}: whether the \
+                 runtime applies it is not known yet ({why}); the create is retried"
+            ),
+        )),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::runtime::ContainerRunState;
+
+    /// F-289 r7 / F-303: the `Localhost` create gate refuses on `Missing`,
+    /// fails (retryably) on `Unknown` instead of creating, and passes on
+    /// `Applies`.
+    #[test]
+    fn localhost_apparmor_gate_by_support() {
+        use crate::runtime::LocalhostAppArmorSupport as S;
+        assert!(localhost_apparmor_gate("c", "p", &S::Applies).is_none());
+        let missing = localhost_apparmor_gate("c", "p", &S::Missing).expect("refused");
+        assert_eq!(missing.kind(), ErrorKind::Unsupported);
+        assert!(
+            missing
+                .detail()
+                .contains(crate::runtime::APPARMOR_RESTART_HINT)
+        );
+        let unknown = localhost_apparmor_gate("c", "p", &S::Unknown("connect: refused".into()))
+            .expect("held");
+        assert_eq!(unknown.kind(), ErrorKind::Runtime);
+        assert!(
+            unknown
+                .detail()
+                .contains("not known yet (connect: refused)")
+        );
+    }
 
     /// Upstream `VolumeToMount.GenerateError`'s event text: the volume is
     /// named ("for volume %q : <cause>"); errors tied to no volume keep
