@@ -751,6 +751,8 @@ pub struct NodeStatusReporter {
     /// `status.runtimeHandlers` to report ([`Self::set_runtime_handlers`]);
     /// `None` keeps what the stored `Node` has.
     runtime_handlers: Option<Vec<v1::NodeRuntimeHandler>>,
+    /// Device-plugin resources ([`Self::set_device_resources`]).
+    device_resources: Vec<(String, usize, usize)>,
 }
 
 /// F-292 (upstream `setters.go` `RuntimeHandlers` from CRI
@@ -812,6 +814,27 @@ impl NodeStatusReporter {
         self.runtime_handlers = Some(handlers);
     }
 
+    /// Reports `(resource, capacity, allocatable)` device-plugin resources
+    /// in `status.capacity` / `status.allocatable` from the next sync on
+    /// ([`crate::devices::DeviceManager::node_resources`]).
+    pub fn set_device_resources(&mut self, resources: Vec<(String, usize, usize)>) {
+        self.device_resources = resources;
+    }
+
+    /// [`node_resources`] plus the device-plugin resources.
+    fn resources(
+        &self,
+        cfg: &KubeletConfig,
+    ) -> (BTreeMap<String, Quantity>, BTreeMap<String, Quantity>) {
+        let (mut cap, mut alloc) = node_resources(cfg);
+        let count = |n: usize| qty(i64::try_from(n).unwrap_or(i64::MAX));
+        for (name, c, a) in &self.device_resources {
+            cap.insert(name.clone(), count(*c));
+            alloc.insert(name.clone(), count(*a));
+        }
+        (cap, alloc)
+    }
+
     /// Recomputes and (if needed) writes `nodes/<name>/status`, retrying
     /// conflicts with a fresh GET (5 attempts, `nodeStatusUpdateRetry`).
     ///
@@ -866,7 +889,7 @@ impl NodeStatusReporter {
                 .await
                 .map_err(|e| Error::api("get node", e))?;
             let prior_rv = node.0.metadata.resource_version.clone();
-            let (cap, alloc) = node_resources(cfg);
+            let (cap, alloc) = self.resources(cfg);
             let mut status = node.0.status.clone();
             status.capacity = Some(merge_resources(status.capacity.take(), cap));
             status.allocatable = Some(merge_resources(status.allocatable.take(), alloc));
