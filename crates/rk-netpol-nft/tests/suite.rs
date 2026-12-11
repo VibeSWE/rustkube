@@ -861,6 +861,60 @@ fn unchanged_ruleset_sends_nothing() {
     assert_eq!(ap.backend().state_snapshot().genid, genid);
 }
 
+/// A cutover that loses a ruleset-generation race (`EBUSY`) is retried up to
+/// `DEFAULT_MAX_GENID_RETRIES` times and then reported as that conflict; the
+/// previous generation keeps enforcing meanwhile.
+#[test]
+fn genid_conflicts_are_retried_a_bounded_number_of_times() {
+    let ebusy = || NftError::kernel(16, "test", "EBUSY");
+    assert!(ebusy().is_genid_conflict());
+    let max = rk_proxy_nft::DEFAULT_MAX_GENID_RETRIES;
+
+    let mut ap = NetpolApplier::new(FakeNftBackend::new(), marker()).unwrap();
+    let deny = plan_for(0, &default_deny_x());
+    ap.sync(&deny).unwrap();
+    // The allow-all generation's only batch is the cutover.
+    for _ in 0..max {
+        ap.backend().inject_error(ebusy());
+    }
+    let open = plan_for(0, &[]);
+    ap.sync(&open).expect("conflicts within the retry budget");
+    assert_kernel_matches_plan(ap.backend(), &open);
+
+    ap.sync(&deny).unwrap();
+    for _ in 0..=max {
+        ap.backend().inject_error(ebusy());
+    }
+    let e = ap.sync(&open).expect_err("one conflict over the budget");
+    assert!(e.is_genid_conflict(), "{e}");
+    assert_kernel_matches_plan(ap.backend(), &deny);
+}
+
+/// A backend refusal of a batch that fits the datagram limit stays the
+/// permanent error it is; only an over-limit batch becomes a retryable
+/// `EMSGSIZE`.
+#[test]
+fn invalid_input_within_the_datagram_limit_is_not_reported_as_oversized() {
+    assert!(!rk_netpol_nft::is_cutover_too_large(&NftError::kernel(
+        12, "t", "ENOMEM"
+    )));
+    assert!(rk_netpol_nft::is_cutover_too_large(&NftError::kernel(
+        rk_netpol_nft::ERRNO_EMSGSIZE,
+        "t",
+        "EMSGSIZE"
+    )));
+    let mut ap = NetpolApplier::new(FakeNftBackend::new(), marker()).unwrap();
+    ap.sync(&plan_for(0, &default_deny_x())).unwrap();
+    ap.backend().inject_error(NftError::new(
+        NftErrorKind::InvalidInput,
+        "test",
+        "bad attribute",
+    ));
+    let e = ap.sync(&plan_for(0, &[])).unwrap_err();
+    assert!(matches!(e.kind(), NftErrorKind::InvalidInput), "{e}");
+    assert!(!rk_netpol_nft::is_cutover_too_large(&e), "{e}");
+}
+
 #[test]
 fn failed_cutover_keeps_previous_generation_enforcing() {
     let mut ap = NetpolApplier::new(FakeNftBackend::new(), marker()).unwrap();
