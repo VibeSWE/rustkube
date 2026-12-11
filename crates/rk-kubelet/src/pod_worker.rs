@@ -4651,7 +4651,7 @@ impl<E: KubeletEnv> Worker<E> {
             mounts,
             security: {
                 let sec = security_config(pod, c, image)?;
-                self.check_apparmor(pod, c, &sec.apparmor_profile)?;
+                self.check_apparmor(c, &sec.apparmor_profile)?;
                 if !self
                     .sh
                     .deps
@@ -4704,17 +4704,13 @@ impl<E: KubeletEnv> Worker<E> {
             })
     }
 
-    /// F-286: refuses an `AppArmor` profile the runtime cannot enforce and,
-    /// on an `AppArmor` host whose runtime runs `RuntimeDefault` unconfined
-    /// (the built-in runtime until F-289), logs that once per pod.
+    /// F-286: refuses an `AppArmor` profile the runtime cannot enforce.
     fn check_apparmor(
         &self,
-        pod: &v1::Pod,
         c: &v1::Container,
         profile: &crate::runtime::AppArmorProfile,
     ) -> Result<()> {
-        let rt = &self.sh.deps.runtime;
-        if !rt.supports_apparmor_profile(profile) {
+        if !self.sh.deps.runtime.supports_apparmor_profile(profile) {
             return Err(err(
                 ErrorKind::Unsupported,
                 format!(
@@ -4722,13 +4718,6 @@ impl<E: KubeletEnv> Worker<E> {
                     c.name
                 ),
             ));
-        }
-        if *profile == crate::runtime::AppArmorProfile::RuntimeDefault
-            && self.sh.apparmor_host
-            && rt.apparmor_runtime_default_is_unconfined()
-        {
-            let ns_name = format!("{}/{}", pod.metadata.namespace, pod.metadata.name);
-            crate::apparmor::log_runtime_default_once(&self.uid, &ns_name, &c.name);
         }
         Ok(())
     }
