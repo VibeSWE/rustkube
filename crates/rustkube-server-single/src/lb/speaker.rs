@@ -116,7 +116,9 @@ async fn lease_marker<F>(read: F, limit: Duration) -> Option<String>
 where
     F: Future<Output = Option<String>>,
 {
-    tokio::time::timeout(limit, read).await.ok().flatten()
+    // DO-NOT-LAND control: unbounded read (the pre-fix behaviour).
+    let _ = limit;
+    read.await
 }
 
 /// Runs the speaker until `shutdown`; the responder stops (answers
