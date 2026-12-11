@@ -737,7 +737,7 @@ impl Client {
             }
         }
         self.ensure_negotiated()?;
-        if self.proto >= api::API_VERSION_V3 {
+        if false && self.proto >= api::API_VERSION_V3 {
             return Err(v3_refused_v2_sandboxes());
         }
         Ok(None)
