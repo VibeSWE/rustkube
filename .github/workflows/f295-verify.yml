@@ -1,0 +1,149 @@
+# F-295 verify r1 (branch-only, never lands), toolchain 1.100.1.
+#   lint    fmt, xtask ci-fast, clippy -D warnings (rustkube-rt, all targets) at the fix
+#   test    nextest rustkube-rt at the fix (4 F-295 tests + the old-rt fallback test)
+#   msrv    1.85.0 check at the fix
+#   uctl    DO-NOT-LAND control (wave5 tip + tests): the 3 failing-before tests fail on their assertions
+#   fixture F-294 fixture self-rollback x10 on a gate build of the fix: no hostUsers:false sandbox kill
+name: F-295 verify
+
+on:
+  push:
+    branches: ["t3/f295-gha-verify*"]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  FIX: f2b78c65b51667fcc2b7b157e984eaa0c4204632
+  CTL: 41321d46c16b5ac84f195943a963c2a721934182
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [lint, test, msrv, uctl]
+    name: ${{ matrix.leg }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select the revision
+        run: |
+          case "${{ matrix.leg }}" in uctl) r=$CTL ;; *) r=$FIX ;; esac
+          git checkout -q "$r" && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.leg == 'msrv'
+        with:
+          toolchain: "1.85.0"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - run: rustup default 1.100.1; rustc --version
+      - name: rustfmt + xtask ci-fast + clippy
+        if: matrix.leg == 'lint'
+        run: |
+          cargo fmt --all -- --check
+          cargo --locked xtask ci-fast --ledger conformance/ledger.toml
+          cargo clippy --locked -p rustkube-rt --no-deps --all-targets -- -D warnings
+      - name: tests
+        if: matrix.leg == 'test'
+        run: |
+          cargo nextest run --locked -p rustkube-rt --no-fail-fast 2>&1 | tee gate.txt
+          rc="${PIPESTATUS[0]}"
+          grep -hE '^\s+FAIL \[' gate.txt | sort -u || true
+          grep -h Summary gate.txt
+          grep -E '^\s+(PASS|FAIL) .*client::tests' gate.txt || true
+          n=$(grep -cE '^\s+PASS .*client::tests::(rt_killed_under_the_first_v2_list_never_downgrades|rt_restarting_twice_leaves_v2_undecided|unsupported_v2_list_answer_downgrades|exec_owned_probe_downgrades_only_for_the_same_rt|mixed_version_client_falls_back_to_v1_list_sandboxes_and_snapshot)$' gate.txt || true)
+          echo "F-295 tests passed: $n"; test "$n" -eq 5
+          test "$rc" -eq 0
+      - name: MSRV 1.85.0
+        if: matrix.leg == 'msrv'
+        run: cargo +1.85.0 check --locked -p rustkube-rt --all-targets
+      - name: unit control (3 failing-before tests must fail on their assertions)
+        if: matrix.leg == 'uctl'
+        run: |
+          set +e
+          cargo nextest run --locked -p rustkube-rt --no-fail-fast -E 'test(/client::tests::(rt_|unsupported_v2|exec_owned_probe_downgrades)/)' 2>&1 | tee ctl.txt
+          grep -nE '^\s+(PASS|FAIL) |panicked|assertion|left:|right:' ctl.txt | head -40
+          ok=1
+          for t in rt_killed_under_the_first_v2_list_never_downgrades rt_restarting_twice_leaves_v2_undecided exec_owned_probe_downgrades_only_for_the_same_rt; do
+            grep -qE "^\s+FAIL .*client::tests::$t\$" ctl.txt || { echo "$t did not fail"; ok=0; }
+          done
+          grep -qE '^\s+PASS .*client::tests::unsupported_v2_list_answer_downgrades$' ctl.txt || { echo "positive control did not pass"; ok=0; }
+          grep -q 'the hostUsers: false sandbox keeps its user namespace' ctl.txt || { echo "killed case not red on user_ns"; ok=0; }
+          grep -q 'never downgraded on a changed rt' ctl.txt || { echo "twice case not red on the downgrade"; ok=0; }
+          grep -q 'client.probe_exec_owned().is_err()' ctl.txt || { echo "exec case not red on the downgrade"; ok=0; }
+          test $ok = 1 && echo "unit control red for the right reasons"
+          test $ok = 1
+
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.FIX }}
+      - name: Build (gate profile)
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler >/dev/null
+          rustup toolchain install 1.100.1 --profile minimal >/dev/null
+          RUSTUP_TOOLCHAIN=1.100.1 CARGO_INCREMENTAL=0 cargo build --locked --profile gate -p rustkube --bin rustkube
+          mkdir -p kit && cp target/gate/rustkube kit/rustkube && (cd kit && sha256sum rustkube > SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: f295-bin-fix
+          path: kit
+          retention-days: 5
+
+  fixture:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        rep: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+    name: fixture rep${{ matrix.rep }}
+    steps:
+      - uses: actions/checkout@v4
+      - env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh run download "$GITHUB_RUN_ID" -R "$GITHUB_REPOSITORY" -n f295-bin-fix -D kit
+          (cd kit && sha256sum -c --quiet SHA256SUMS)
+          mkdir -p kit/new kit/old; cp kit/rustkube kit/new/; cp kit/rustkube kit/old/; chmod 0755 kit/new/rustkube kit/old/rustkube
+          sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq containernetworking-plugins apparmor busybox-static >/dev/null
+          [ ! -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] || sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo swapoff -a
+          br=$(dpkg -L containernetworking-plugins | grep -E '/bridge$' | head -1); [ -n "$br" ]
+          echo "CNI_BIN_DIR=$(dirname "$br")" >> "$GITHUB_ENV"
+      - name: F-294 self-rollback with the fix (no userns sandbox kill)
+        run: |
+          set +e
+          sudo python3 tools/f294-rt-rollback-fixture/fixture.py run --new "$PWD/kit/new/rustkube" --old "$PWD/kit/old/rustkube" \
+            --work /var/lib/rk-f294 --cni-bin-dir "$CNI_BIN_DIR" --expect-fail "" 2>&1 | tee report.txt
+          rc="${PIPESTATUS[0]}"
+          grep -E '^CASE|EVENT|F294_RESULT|VIOLATION' report.txt | cut -c1-300
+          ok=1
+          test "$rc" -eq 0 || ok=0
+          grep -qE 'no pod user namespace|without a pod user namespace|user namespace does not match' report.txt && { echo "userns sandbox kill"; ok=0; }
+          sudo grep -c stop_escalated /var/lib/rk-f294/data/rustkube-rt.log && { echo "a container was force-stopped"; sudo grep stop_escalated /var/lib/rk-f294/data/rustkube-rt.log; ok=0; }
+          test $ok = 1
