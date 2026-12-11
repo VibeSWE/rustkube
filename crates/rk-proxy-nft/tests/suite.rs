@@ -4389,6 +4389,143 @@ fn r6_p2_5_failed_incremental_prepare_queues_orphans_into_pending_cleanup() {
     }
 }
 
+/// FORWARD DROP diagnostics: an all-tables `NFT_MSG_GETCHAIN` dump of a Docker host
+/// (iptables-nft `ip filter FORWARD`, hook forward, priority 0, policy drop) surfaces
+/// the hook and policy, so the server can tell pod -> pod traffic would be dropped.
+#[test]
+fn chain_info_dump_surfaces_a_docker_forward_chain_with_policy_drop() {
+    use rk_proxy_nft::{
+        AF_UNSPEC, ChainInfo, NF_ACCEPT, NF_DROP, NF_INET_FORWARD, NFPROTO_IPV4, NFT_MSG_NEWCHAIN,
+        encode_getchain_dump_all_request, parse_chain_info_dump_datagram,
+    };
+
+    const NLMSG_DONE_TYPE: u16 = 3;
+    const NFTA_CHAIN_TABLE: u16 = 1;
+    const NFTA_CHAIN_NAME: u16 = 3;
+    const NFTA_CHAIN_HOOK: u16 = 4;
+    const NFTA_CHAIN_POLICY: u16 = 5;
+    const NFTA_CHAIN_TYPE: u16 = 7;
+    const NFTA_HOOK_HOOKNUM: u16 = 1;
+    const NFTA_HOOK_PRIORITY: u16 = 2;
+    const NLA_F_NESTED: u16 = 0x8000;
+
+    let nla = |buf: &mut Vec<u8>, kind: u16, val: &[u8]| {
+        let len = u16::try_from(4 + val.len()).expect("nla len");
+        buf.extend_from_slice(&len.to_ne_bytes());
+        buf.extend_from_slice(&kind.to_ne_bytes());
+        buf.extend_from_slice(val);
+        buf.resize(buf.len() + (align4(usize::from(len)) - usize::from(len)), 0);
+    };
+    let seq = 4242u32;
+    let chain = |buf: &mut Vec<u8>,
+                 family: u8,
+                 table: &[u8],
+                 name: &[u8],
+                 base: Option<(u32, i32, u32, &[u8])>| {
+        let start = buf.len();
+        buf.extend_from_slice(&0u32.to_ne_bytes());
+        buf.extend_from_slice(&nft_msg_type(NFT_MSG_NEWCHAIN).to_ne_bytes());
+        buf.extend_from_slice(&0u16.to_ne_bytes());
+        buf.extend_from_slice(&seq.to_ne_bytes());
+        buf.extend_from_slice(&0u32.to_ne_bytes());
+        buf.extend_from_slice(&[family, 0, 0, 0]);
+        nla(buf, NFTA_CHAIN_TABLE, table);
+        nla(buf, NFTA_CHAIN_NAME, name);
+        if let Some((hooknum, prio, policy, ty)) = base {
+            let mut hook = Vec::new();
+            nla(&mut hook, NFTA_HOOK_HOOKNUM, &hooknum.to_be_bytes());
+            nla(&mut hook, NFTA_HOOK_PRIORITY, &prio.to_be_bytes());
+            nla(buf, NFTA_CHAIN_HOOK | NLA_F_NESTED, &hook);
+            nla(buf, NFTA_CHAIN_POLICY, &policy.to_be_bytes());
+            nla(buf, NFTA_CHAIN_TYPE, ty);
+        }
+        let len = u32::try_from(buf.len() - start).expect("nlmsg len");
+        buf[start..start + 4].copy_from_slice(&len.to_ne_bytes());
+    };
+
+    // `nft list chain ip filter FORWARD` on a Docker host:
+    //   chain FORWARD { type filter hook forward priority filter; policy drop; ... }
+    let mut dump = Vec::new();
+    chain(
+        &mut dump,
+        NFPROTO_IPV4,
+        b"filter\0",
+        b"FORWARD\0",
+        Some((NF_INET_FORWARD, 0, NF_DROP, b"filter\0")),
+    );
+    chain(&mut dump, NFPROTO_IPV4, b"filter\0", b"DOCKER-USER\0", None);
+    chain(
+        &mut dump,
+        NFPROTO_INET,
+        b"firewalld\0",
+        b"filter_FORWARD\0",
+        Some((NF_INET_FORWARD, 10, NF_ACCEPT, b"filter\0")),
+    );
+    chain(
+        &mut dump,
+        NFPROTO_IPV4,
+        b"nat\0",
+        b"POSTROUTING\0",
+        Some((4, 100, NF_ACCEPT, b"nat\0")),
+    );
+    // Another tool's chain with a non-UTF-8 name is skipped, not an error.
+    chain(
+        &mut dump,
+        NFPROTO_INET,
+        b"foreign\0",
+        b"\xff\xfe\0",
+        Some((NF_INET_FORWARD, 0, NF_DROP, b"filter\0")),
+    );
+    let mut chains: Vec<ChainInfo> = Vec::new();
+    assert!(!parse_chain_info_dump_datagram(&dump, seq, Some(0), &mut chains).expect("parse"));
+    let mut done = Vec::new();
+    let start = done.len();
+    done.extend_from_slice(&20u32.to_ne_bytes());
+    done.extend_from_slice(&NLMSG_DONE_TYPE.to_ne_bytes());
+    done.extend_from_slice(&0u16.to_ne_bytes());
+    done.extend_from_slice(&seq.to_ne_bytes());
+    done.extend_from_slice(&0u32.to_ne_bytes());
+    done.extend_from_slice(&0i32.to_ne_bytes());
+    assert_eq!(done.len() - start, 20);
+    assert!(parse_chain_info_dump_datagram(&done, seq, Some(0), &mut chains).expect("done"));
+
+    assert_eq!(chains.len(), 4, "{chains:?}");
+    let fwd = &chains[0];
+    assert_eq!(
+        *fwd,
+        ChainInfo {
+            family: NFPROTO_IPV4,
+            table: "filter".to_owned(),
+            name: "FORWARD".to_owned(),
+            hooknum: Some(NF_INET_FORWARD),
+            priority: Some(0),
+            policy: Some(NF_DROP),
+            chain_type: Some("filter".to_owned()),
+        }
+    );
+    assert!(fwd.is_base() && fwd.drops_by_policy_on(NF_INET_FORWARD));
+    assert!(!chains[1].is_base() && chains[1].policy.is_none());
+    assert!(!chains[2].drops_by_policy_on(NF_INET_FORWARD));
+    assert_eq!(chains[2].priority, Some(10));
+    assert!(!chains[3].drops_by_policy_on(NF_INET_FORWARD));
+    let dropping: Vec<_> = chains
+        .iter()
+        .filter(|c| c.drops_by_policy_on(NF_INET_FORWARD))
+        .map(|c| format!("{}/{}", c.table, c.name))
+        .collect();
+    assert_eq!(dropping, ["filter/FORWARD"]);
+
+    // A frame of another dump (seq) never lands in `out`.
+    let mut other = Vec::new();
+    assert!(!parse_chain_info_dump_datagram(&dump, seq + 1, Some(0), &mut other).expect("skip"));
+    assert!(other.is_empty());
+
+    // The all-tables request carries no NFTA_CHAIN_TABLE filter: nlmsghdr + nfgenmsg only.
+    let (req, _seq) = encode_getchain_dump_all_request(AF_UNSPEC).expect("encode");
+    assert_eq!(req.len(), 16 + 4);
+    assert_eq!(req[16], AF_UNSPEC);
+}
+
 #[test]
 fn r6_p2_6_foreign_non_utf8_chain_and_set_names_skipped_in_dump_parsers() {
     use rk_proxy_nft::{

@@ -1716,6 +1716,22 @@ pub fn encode_getchain_dump_request(family: u8, table: &str) -> Result<(Vec<u8>,
     Ok((buf, seq))
 }
 
+/// Encodes an `NFT_MSG_GETCHAIN` (`NLM_F_REQUEST | NLM_F_DUMP`) request listing every
+/// chain of every table of `family` (`NFPROTO_UNSPEC` = all families).
+pub fn encode_getchain_dump_all_request(family: u8) -> Result<(Vec<u8>, u32), NftError> {
+    let seq = next_seq();
+    let mut buf = Vec::with_capacity(32);
+    let start = push_nlmsghdr(
+        &mut buf,
+        nft_msg_type(NFT_MSG_GETCHAIN),
+        NLM_F_REQUEST | NLM_F_DUMP,
+        seq,
+    );
+    push_nfgenmsg(&mut buf, family, 0);
+    finalize_nlmsg_at(&mut buf, start)?;
+    Ok((buf, seq))
+}
+
 /// R4 P1-3: encodes an `NFT_MSG_GETTABLE` (`NLM_F_REQUEST | NLM_F_DUMP`)
 /// request listing every table of `family` (with its `NFTA_TABLE_USERDATA`).
 pub fn encode_gettable_dump_request(family: u8) -> Result<(Vec<u8>, u32), NftError> {
@@ -1890,18 +1906,51 @@ fn check_dump_done_status(payload: &[u8], ctx: &str) -> Result<(), NftError> {
     Ok(())
 }
 
-/// Parses one `NFT_MSG_GETCHAIN` dump datagram, appending `(chain_name, is_base_chain)`
-/// entries belonging to `expected_table` into `out` and returning `Ok(true)` on `NLMSG_DONE`.
+/// One chain of an `NFT_MSG_GETCHAIN` dump ([`parse_chain_info_dump_datagram`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ChainInfo {
+    /// `nfgenmsg.nfgen_family` (`NFPROTO_IPV4` = `ip`, `NFPROTO_INET`, ...).
+    pub family: u8,
+    /// Owning table.
+    pub table: String,
+    /// Chain name.
+    pub name: String,
+    /// Base chains only: `NFTA_HOOK_HOOKNUM` (e.g. [`NF_INET_FORWARD`]).
+    pub hooknum: Option<u32>,
+    /// Base chains only: `NFTA_HOOK_PRIORITY` (signed).
+    pub priority: Option<i32>,
+    /// Base chains only: `NFTA_CHAIN_POLICY` ([`NF_ACCEPT`] / [`NF_DROP`]).
+    pub policy: Option<u32>,
+    /// Base chains only: `NFTA_CHAIN_TYPE` (`filter`, `nat`, `route`).
+    pub chain_type: Option<String>,
+}
+
+impl ChainInfo {
+    /// `true` for a base chain (one with `NFTA_CHAIN_HOOK`).
+    #[must_use]
+    pub const fn is_base(&self) -> bool {
+        self.hooknum.is_some()
+    }
+
+    /// `true` for a base chain on `hooknum` whose policy is [`NF_DROP`] (e.g.
+    /// Docker's `ip filter FORWARD` under iptables-nft).
+    #[must_use]
+    pub fn drops_by_policy_on(&self, hooknum: u32) -> bool {
+        self.hooknum == Some(hooknum) && self.policy == Some(NF_DROP)
+    }
+}
+
+/// Walks one `NFT_MSG_GETCHAIN` dump datagram, calling `on_chain(family, attrs)`
+/// for every `NFT_MSG_NEWCHAIN` frame of this dump; `Ok(true)` on `NLMSG_DONE`.
 ///
 /// Enforces `NLM_F_DUMP_INTR`, negative `NLMSG_DONE` status, and ignores zero-error
 /// `NLMSG_ERROR` ACKs until `NLMSG_DONE` arrives. R5 P1-4: frames whose
 /// `nlmsg_pid` differs from `expected_pid` (when `Some`) are skipped.
-pub fn parse_chain_dump_datagram(
+fn walk_chain_dump_datagram(
     buf: &[u8],
     seq: u32,
     expected_pid: Option<u32>,
-    expected_table: &str,
-    out: &mut Vec<(String, bool)>,
+    mut on_chain: impl FnMut(u8, &[u8]) -> Result<(), NftError>,
 ) -> Result<bool, NftError> {
     let mut offset = 0usize;
     while offset < buf.len() {
@@ -1957,42 +2006,123 @@ pub fn parse_chain_dump_datagram(
                     ));
                 }
             } else if msg_type == nft_msg_type(NFT_MSG_NEWCHAIN) {
-                let Some(attrs) = payload.get(4..) else {
+                let (Some(&family), Some(attrs)) = (payload.first(), payload.get(4..)) else {
                     return Err(NftError::new(
                         NftErrorKind::Protocol,
                         "NFT_MSG_GETCHAIN reply",
                         "truncated nfgenmsg",
                     ));
                 };
-                let mut table_bytes: Option<&[u8]> = None;
-                let mut chain_bytes: Option<&[u8]> = None;
-                let mut is_base = false;
-                for item in nla_iter(attrs) {
-                    let (kind, val) = item?;
-                    match kind & NLA_TYPE_MASK {
-                        NFTA_CHAIN_TABLE => {
-                            table_bytes = Some(val.strip_suffix(&[0]).unwrap_or(val));
-                        }
-                        NFTA_CHAIN_NAME => {
-                            chain_bytes = Some(val);
-                        }
-                        NFTA_CHAIN_HOOK => {
-                            is_base = true;
-                        }
-                        _ => {}
-                    }
-                }
-                if table_bytes == Some(expected_table.as_bytes()) {
-                    if let Some(raw_name) = chain_bytes {
-                        let name = decode_nla_nul_str(raw_name, "NFTA_CHAIN_NAME")?;
-                        out.push((name.to_owned(), is_base));
-                    }
-                }
+                on_chain(family, attrs)?;
             }
         }
         offset = offset.saturating_add(align4(nl_len));
     }
     Ok(false)
+}
+
+/// Parses one `NFT_MSG_GETCHAIN` dump datagram, appending `(chain_name, is_base_chain)`
+/// entries belonging to `expected_table` into `out` and returning `Ok(true)` on `NLMSG_DONE`.
+///
+/// Enforces `NLM_F_DUMP_INTR`, negative `NLMSG_DONE` status, and ignores zero-error
+/// `NLMSG_ERROR` ACKs until `NLMSG_DONE` arrives. R5 P1-4: frames whose
+/// `nlmsg_pid` differs from `expected_pid` (when `Some`) are skipped.
+pub fn parse_chain_dump_datagram(
+    buf: &[u8],
+    seq: u32,
+    expected_pid: Option<u32>,
+    expected_table: &str,
+    out: &mut Vec<(String, bool)>,
+) -> Result<bool, NftError> {
+    walk_chain_dump_datagram(buf, seq, expected_pid, |_family, attrs| {
+        let mut table_bytes: Option<&[u8]> = None;
+        let mut chain_bytes: Option<&[u8]> = None;
+        let mut is_base = false;
+        for item in nla_iter(attrs) {
+            let (kind, val) = item?;
+            match kind & NLA_TYPE_MASK {
+                NFTA_CHAIN_TABLE => {
+                    table_bytes = Some(val.strip_suffix(&[0]).unwrap_or(val));
+                }
+                NFTA_CHAIN_NAME => {
+                    chain_bytes = Some(val);
+                }
+                NFTA_CHAIN_HOOK => {
+                    is_base = true;
+                }
+                _ => {}
+            }
+        }
+        if table_bytes == Some(expected_table.as_bytes()) {
+            if let Some(raw_name) = chain_bytes {
+                let name = decode_nla_nul_str(raw_name, "NFTA_CHAIN_NAME")?;
+                out.push((name.to_owned(), is_base));
+            }
+        }
+        Ok(())
+    })
+}
+
+/// Parses one `NFT_MSG_GETCHAIN` dump datagram of ANY tables (e.g. an
+/// [`encode_getchain_dump_all_request`] reply), appending every chain with its
+/// family, table, hook, priority, type and policy into `out`; `Ok(true)` on
+/// `NLMSG_DONE`. Chains of other tools whose table or chain name is not UTF-8
+/// are skipped (never an error). Same framing rules as
+/// [`parse_chain_dump_datagram`].
+pub fn parse_chain_info_dump_datagram(
+    buf: &[u8],
+    seq: u32,
+    expected_pid: Option<u32>,
+    out: &mut Vec<ChainInfo>,
+) -> Result<bool, NftError> {
+    walk_chain_dump_datagram(buf, seq, expected_pid, |family, attrs| {
+        let mut table: Option<&[u8]> = None;
+        let mut name: Option<&[u8]> = None;
+        let mut hooknum = None;
+        let mut priority = None;
+        let mut policy = None;
+        let mut chain_type: Option<&[u8]> = None;
+        let be32 = |val: &[u8]| val.first_chunk::<4>().map(|b| u32::from_be_bytes(*b));
+        for item in nla_iter(attrs) {
+            let (kind, val) = item?;
+            match kind & NLA_TYPE_MASK {
+                NFTA_CHAIN_TABLE => table = Some(val.strip_suffix(&[0]).unwrap_or(val)),
+                NFTA_CHAIN_NAME => name = Some(val.strip_suffix(&[0]).unwrap_or(val)),
+                NFTA_CHAIN_TYPE => chain_type = Some(val.strip_suffix(&[0]).unwrap_or(val)),
+                NFTA_CHAIN_POLICY => policy = be32(val),
+                NFTA_CHAIN_HOOK => {
+                    // A hook without HOOKNUM is still a base chain; u32::MAX marks "unknown".
+                    hooknum = Some(u32::MAX);
+                    for hook_item in nla_iter(val) {
+                        let (hk, hv) = hook_item?;
+                        match hk & NLA_TYPE_MASK {
+                            NFTA_HOOK_HOOKNUM => hooknum = be32(hv).or(hooknum),
+                            NFTA_HOOK_PRIORITY => {
+                                priority = be32(hv).map(|p| i32::from_be_bytes(p.to_be_bytes()));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        fn utf8(b: Option<&[u8]>) -> Option<&str> {
+            b.and_then(|b| core::str::from_utf8(b).ok())
+        }
+        if let (Some(table), Some(name)) = (utf8(table), utf8(name)) {
+            out.push(ChainInfo {
+                family,
+                table: table.to_owned(),
+                name: name.to_owned(),
+                hooknum,
+                priority,
+                policy,
+                chain_type: utf8(chain_type).map(str::to_owned),
+            });
+        }
+        Ok(())
+    })
 }
 
 /// Parses one `NFT_MSG_GETSET` dump datagram, appending named (non-anonymous) set names

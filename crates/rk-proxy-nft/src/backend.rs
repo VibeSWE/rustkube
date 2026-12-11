@@ -22,11 +22,12 @@ use crate::error::{
 };
 use crate::transaction::{NftOp, NftTransaction};
 use crate::wire::{
-    BaseChainHook, BatchReplyFilter, DEFAULT_MAX_NETLINK_DATAGRAM_BYTES, NFNL_MSG_BATCH_BEGIN,
-    NFNL_MSG_BATCH_END, NFPROTO_INET, NftExpr, SetElemData, SetSpec, TableOwnerProbe,
-    decode_batch_headers, encode_getchain_dump_request, encode_getgen_request,
-    encode_getset_dump_request, encode_gettable_dump_request, parse_batch_commit_reply,
-    parse_chain_dump_datagram, parse_genid_reply_for_pid, parse_set_dump_datagram,
+    BaseChainHook, BatchReplyFilter, ChainInfo, DEFAULT_MAX_NETLINK_DATAGRAM_BYTES,
+    NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END, NFPROTO_INET, NftExpr, SetElemData, SetSpec,
+    TableOwnerProbe, decode_batch_headers, encode_getchain_dump_all_request,
+    encode_getchain_dump_request, encode_getgen_request, encode_getset_dump_request,
+    encode_gettable_dump_request, parse_batch_commit_reply, parse_chain_dump_datagram,
+    parse_chain_info_dump_datagram, parse_genid_reply_for_pid, parse_set_dump_datagram,
     parse_table_dump_datagram, validate_nft_name,
 };
 use crate::wire::{NLMSG_DONE, NLMSG_ERROR, NLMSG_ERROR_MIN_PAYLOAD, NLMSG_HDRLEN, align4};
@@ -1687,6 +1688,48 @@ impl NetlinkNftBackend {
                         retries += 1;
                     }
                     other => return other,
+                }
+            }
+        })
+    }
+
+    /// Every chain of every nftables table of `family` (`NFPROTO_UNSPEC` /
+    /// [`crate::wire::AF_UNSPEC`] = all families), with hook, priority,
+    /// type and policy: read-only, for host diagnostics such as a Docker /
+    /// ufw `ip filter FORWARD` chain whose policy is drop. Tables written
+    /// by iptables-legacy (x_tables) are not nftables and never appear.
+    ///
+    /// # Errors
+    /// The netlink dump error (an interrupted dump is retried like
+    /// [`Self::probe_table_owner_in`]).
+    pub fn list_all_chains(&self, family: u8) -> Result<Vec<ChainInfo>, NftError> {
+        self.with_sock(|sock| {
+            let mut retries = 0usize;
+            loop {
+                let (req, seq) = encode_getchain_dump_all_request(family)?;
+                let mut chains = Vec::new();
+                match Self::run_dump_locked(
+                    sock,
+                    &req,
+                    seq,
+                    "NFT_MSG_GETCHAIN send",
+                    "NFT_MSG_GETCHAIN recv",
+                    |dgram| {
+                        parse_chain_info_dump_datagram(dgram, seq, sock.reply_pid(), &mut chains)
+                    },
+                ) {
+                    Ok(()) => return Ok(chains),
+                    Err(err)
+                        if err.kind()
+                            == NftErrorKind::Kernel {
+                                errno: ERRNO_EAGAIN,
+                            }
+                            && retries < self.max_genid_retries
+                            && !sock.is_retired() =>
+                    {
+                        retries += 1;
+                    }
+                    Err(err) => return Err(err),
                 }
             }
         })
