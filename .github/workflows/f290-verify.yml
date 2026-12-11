@@ -1,0 +1,23 @@
+# F-290 clippy verify (branch-only, never lands), toolchain 1.100.1.
+name: F-290 verify
+on:
+  push:
+    branches: ["t3/f290-gha-verify*"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "4"
+jobs:
+  clippy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: clippy, rustfmt
+      - run: cargo fmt --all --check
+      - run: cargo clippy --locked -p rustkube-kubelet-rt --all-targets -- -D warnings
+      - run: cargo test --locked -p rustkube-kubelet-rt --test privileged_e2e composefs_overlay_opts
