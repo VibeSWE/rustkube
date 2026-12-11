@@ -731,6 +731,57 @@ async fn long_pod_name_truncates_sandbox_hostname_to_63_chars_without_trailing_d
     h.kubelet.shutdown().await;
 }
 
+/// Upstream `generatePodSandboxConfig` (node e2e "Override hostname of Pod"
+/// and "Hostname of Pod ... setHostnameAsFQDN", [NodeConformance]): the
+/// sandbox hostname is `hostnameOverride`, or the FQDN with
+/// `setHostnameAsFQDN: true`; an FQDN over 64 bytes keeps the pod
+/// `Pending` with `FailedCreatePodSandBox` and no sandbox.
+#[tokio::test(start_paused = true)]
+async fn sandbox_hostname_follows_hostname_override_and_set_hostname_as_fqdn() {
+    let h = Harness::start().await;
+    let mut over = pod("over", vec![container("app")]);
+    over.spec.hostname = "custom-host".to_owned();
+    over.spec.subdomain = "t".to_owned();
+    over.spec.hostname_override = Some("override.example.host".to_owned());
+    let mut fqdn = pod("fqdn", vec![container("app")]);
+    fqdn.spec.subdomain = "t".to_owned();
+    fqdn.spec.set_hostname_as_fqdn = Some(true);
+    let long_name = format!("long-{}", "x".repeat(50));
+    let mut long = pod(&long_name, vec![container("app")]);
+    long.spec.subdomain = "t".to_owned();
+    long.spec.set_hostname_as_fqdn = Some(true);
+    let over_uid = h.create_pod(&over).metadata.uid;
+    let fqdn_uid = h.create_pod(&fqdn).metadata.uid;
+    let long_uid = h.create_pod(&long).metadata.uid;
+    wait_until("both Running", Duration::from_secs(30), || {
+        ["over", "fqdn"]
+            .iter()
+            .all(|n| h.pod(n).is_some_and(|p| p.status.phase == "Running"))
+    })
+    .await;
+    let sb = |uid: &str| h.rt.sandbox_config(uid).expect("sandbox config").hostname;
+    assert_eq!(sb(&over_uid), "override.example.host");
+    assert_eq!(sb(&fqdn_uid), "fqdn.t.default.svc.cluster.local");
+    let want = format!(
+        "Failed to create pod sandbox: failed to construct FQDN from pod hostname and cluster \
+         domain, FQDN {long_name}.t.default.svc.cluster.local is too long (64 characters is the \
+         max, {} characters requested)",
+        long_name.len() + ".t.default.svc.cluster.local".len()
+    );
+    wait_until("FailedCreatePodSandBox", Duration::from_secs(30), || {
+        h.has_event("FailedCreatePodSandBox", &want)
+    })
+    .await;
+    assert!(h.rt.sandbox_config(&long_uid).is_none(), "no sandbox");
+    wait_until("Pending", Duration::from_secs(30), || {
+        h.pod(&long_name)
+            .is_some_and(|p| p.status.phase == "Pending")
+    })
+    .await;
+    assert!(h.rt.sandbox_config(&long_uid).is_none(), "still no sandbox");
+    h.kubelet.shutdown().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn pod_status_observed_generation_converges_across_updates() {
     let h = Harness::start().await;
