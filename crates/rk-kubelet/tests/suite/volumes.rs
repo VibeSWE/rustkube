@@ -406,6 +406,7 @@ fn whole_file_host_path_binds_with_an_empty_sub_path() {
         kind: VolumeKind::HostPath {
             path: file.to_str().expect("utf-8").to_owned(),
             type_: "File".to_owned(),
+            read_only: false,
         },
     }];
     let vols = mgr.setup("pod-hostfile-1", &plans).expect("setup");
@@ -554,6 +555,150 @@ fn sub_paths_resolve_beneath_the_pinned_volume_root_only() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// Upstream `pkg/volume/local` / `pkg/volume/hostpath`: a claim bound to a
+/// plain filesystem-mode `local` (or `hostPath`) PV plans as a host-path
+/// bind of the existing directory; the claim's `readOnly` makes every mount
+/// read-only (without turning it into an atomic-writer volume); a raw block
+/// PV and a source this kubelet has no plugin for stay `Unsupported`. (e2e
+/// "Pre-provisioned PV" + "PersistentVolumes-local": "persistentvolume
+/// local-pv… is not a CSI or local-path volume".)
+#[test]
+fn local_and_host_path_pvs_are_bound_as_host_paths_honouring_claim_read_only() {
+    use rk_kubelet::ErrorKind;
+    use rk_kubelet::volumes::{
+        ClaimSource, VolumeKind, VolumeSources, claim_source, container_mounts,
+    };
+
+    let root = scratch("local-pv");
+    let disk = root.join("disk");
+    std::fs::create_dir_all(&disk).expect("disk dir");
+    std::fs::write(disk.join("data"), b"local").expect("data");
+    let disk_s = disk.to_str().expect("utf-8").to_owned();
+    let mut pv = v1::PersistentVolume::default();
+    pv.metadata.name = "local-pv".to_owned();
+    pv.spec.persistent_volume_reclaim_policy = "Retain".to_owned();
+    pv.spec.storage_class_name = "provisioning-1234".to_owned();
+    pv.spec.persistent_volume_source.local = Some(Box::new(v1::LocalVolumeSource {
+        path: disk_s.clone(),
+        fs_type: None,
+    }));
+    let src = claim_source("local-pv", &pv);
+    assert_eq!(
+        src,
+        ClaimSource::HostPath {
+            path: disk_s.clone(),
+            type_: "Directory".to_owned(),
+        }
+    );
+    let mut block = pv.clone();
+    block.spec.volume_mode = Some("Block".to_owned());
+    assert!(matches!(
+        claim_source("local-pv", &block),
+        ClaimSource::Unsupported(_)
+    ));
+    let mut nfs = v1::PersistentVolume::default();
+    nfs.spec.persistent_volume_source.nfs = Some(Box::new(v1::NFSVolumeSource {
+        server: "10.0.0.1".to_owned(),
+        path: "/export".to_owned(),
+        ..v1::NFSVolumeSource::default()
+    }));
+    assert!(matches!(
+        claim_source("nfs-pv", &nfs),
+        ClaimSource::Unsupported(_)
+    ));
+
+    let claim = |name: &str, ro: bool| v1::VolumeSource {
+        persistent_volume_claim: Some(Box::new(v1::PersistentVolumeClaimVolumeSource {
+            claim_name: name.to_owned(),
+            read_only: ro,
+        })),
+        ..v1::VolumeSource::default()
+    };
+    let mut p = pod("local-pv-pod", vec![container("c")]);
+    p.metadata.uid = "uid-local-pv".to_owned();
+    p.spec.volumes = vec![
+        vol("ro", claim("ro-pvc", true)),
+        vol("rw", claim("rw-pvc", false)),
+    ];
+    let mut sources = VolumeSources::default();
+    sources.claims.insert("ro-pvc".to_owned(), src.clone());
+    sources.claims.insert("rw-pvc".to_owned(), src);
+    let plans = plan_volumes(&p, &sources, &PodRuntimeFacts::default()).expect("plans");
+    let kinds: Vec<_> = plans
+        .iter()
+        .map(|pl| (pl.name.as_str(), &pl.kind))
+        .collect();
+    assert_eq!(
+        kinds,
+        [
+            (
+                "ro",
+                &VolumeKind::HostPath {
+                    path: disk_s.clone(),
+                    type_: "Directory".to_owned(),
+                    read_only: true,
+                }
+            ),
+            (
+                "rw",
+                &VolumeKind::HostPath {
+                    path: disk_s.clone(),
+                    type_: "Directory".to_owned(),
+                    read_only: false,
+                }
+            ),
+        ]
+    );
+
+    let mgr = HostVolumeManager::new(&root.join("kubelet"), false);
+    let vols = mgr.setup("uid-local-pv", &plans).expect("setup");
+    assert!(vols.host_paths.contains("ro") && vols.host_paths.contains("rw"));
+    assert!(vols.read_only.contains("ro") && !vols.read_only.contains("rw"));
+    let mut c = container("app");
+    c.volume_mounts = ["ro", "rw"]
+        .iter()
+        .map(|n| v1::VolumeMount {
+            name: (*n).to_owned(),
+            mount_path: format!("/{n}"),
+            ..v1::VolumeMount::default()
+        })
+        .collect();
+    let mounts = container_mounts(
+        &c,
+        &vols,
+        &std::collections::BTreeSet::new(),
+        false,
+        &str::to_owned,
+    )
+    .expect("mounts");
+    let by_path = |p: &str| {
+        mounts
+            .iter()
+            .find(|m| m.container_path == p)
+            .expect("mount")
+    };
+    let (ro, rw) = (by_path("/ro"), by_path("/rw"));
+    assert!(ro.read_only && !ro.atomic_writer && ro.is_host_path);
+    assert!(!rw.read_only && !rw.atomic_writer && rw.is_host_path);
+    assert_eq!(ro.host_path, disk);
+
+    // The `local` path must exist: a missing one fails setup (never created).
+    let gone = root.join("gone");
+    let missing = vec![rk_kubelet::volumes::VolumePlan {
+        name: "gone".to_owned(),
+        kind: VolumeKind::HostPath {
+            path: gone.to_str().expect("utf-8").to_owned(),
+            type_: "Directory".to_owned(),
+            read_only: false,
+        },
+    }];
+    let e = mgr
+        .setup("uid-local-pv-2", &missing)
+        .expect_err("missing local path");
+    assert_eq!(e.kind(), ErrorKind::Volume, "{}", e.detail());
+    assert!(!gone.exists(), "a local PV path is never created");
+}
+
 /// Astra R1 P1 (rule 2): a pod-supplied `hostPath` root (here a host
 /// directory outside any runtime `--volume-root`) is never written to by the
 /// kubelet: a missing writable `subPath` fails closed instead of being
@@ -576,6 +721,7 @@ fn writable_sub_path_is_never_created_beneath_a_host_path_root() {
             kind: VolumeKind::HostPath {
                 path: host_dir.to_str().expect("utf-8").to_owned(),
                 type_: "Directory".to_owned(),
+                read_only: false,
             },
         },
         VolumePlan {
@@ -1321,12 +1467,16 @@ fn claim_source_adopts_rancher_local_path_hostpath_and_local_pvs() {
         Some("/var/lib/rancher/k3s/storage/pvc-legacy-1_default_data")
     );
 
-    // Non-local-path hostPath PV stays Unsupported.
+    // A non-local-path hostPath PV is never adopted by the CSI driver: it is
+    // an upstream `hostPath` PV, bound as a host path.
     let foreign = make_pv(None, "manual", Some("/tmp/random"), None);
-    assert!(matches!(
+    assert_eq!(
         claim_source("pvc-legacy-1", &foreign),
-        ClaimSource::Unsupported(_)
-    ));
+        ClaimSource::HostPath {
+            path: "/tmp/random".to_owned(),
+            type_: "DirectoryOrCreate".to_owned(),
+        }
+    );
 
     // Dirty traversal path stays Unsupported.
     let traversal = make_pv(
@@ -1411,6 +1561,7 @@ fn sonobuoy_systemd_logs_root_host_path_plans_and_pins_slash() {
         VolumeKind::HostPath {
             path: "/".to_owned(),
             type_: String::new(),
+            read_only: false,
         },
         "hostPath / is planned untyped"
     );
@@ -2266,7 +2417,8 @@ fn claim_source_refuses_non_retain_local_path_pv_and_migrated_csi_pv() {
     );
 
     // Classless `spec.local` PV with Retain (no class, no provisioner
-    // annotation) is not adoptable by local.csi.rustkube.io.
+    // annotation) is not adoptable by local.csi.rustkube.io: it is an
+    // upstream `local` PV, bound as an existing host directory.
     let mut classless_local = v1::PersistentVolume::default();
     classless_local.metadata.name = "pv-classless".to_owned();
     classless_local.spec.persistent_volume_reclaim_policy = "Retain".to_owned();
@@ -2274,12 +2426,13 @@ fn claim_source_refuses_non_retain_local_path_pv_and_migrated_csi_pv() {
         path: "/mnt/nvme/static-1".to_owned(),
         fs_type: None,
     }));
-    assert!(
-        matches!(
-            claim_source("pv-classless", &classless_local),
-            ClaimSource::Unsupported(_)
-        ),
-        "classless spec.local PV must return Unsupported"
+    assert_eq!(
+        claim_source("pv-classless", &classless_local),
+        ClaimSource::HostPath {
+            path: "/mnt/nvme/static-1".to_owned(),
+            type_: "Directory".to_owned(),
+        },
+        "classless spec.local PV is a host-path bind, never a CSI adoption"
     );
 }
 
