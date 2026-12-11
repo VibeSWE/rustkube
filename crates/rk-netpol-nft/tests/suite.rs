@@ -1086,6 +1086,57 @@ fn foreign_table_is_refused_and_never_removed() {
     assert!(NetpolApplier::<FakeNftBackend>::new(FakeNftBackend::new(), b"bad".to_vec()).is_err());
 }
 
+/// F-274: the refusal of a table another node's agent left names that node
+/// and this one, and says how to tell it is stale and clear it; a table not
+/// RustKube's is never called stale. The table itself is left alone.
+#[test]
+fn foreign_table_refusal_names_the_owner_and_the_safe_fix() {
+    let fake = Arc::new(FakeNftBackend::new());
+    let mut old = NetpolApplier::new(
+        Arc::clone(&fake),
+        format!("{NETPOL_OWNER_PREFIX}rk2n-old-cp").into_bytes(),
+    )
+    .unwrap();
+    old.sync(&plan_for(0, &default_deny_x())).unwrap();
+    drop(old);
+    let before = fake.state_snapshot();
+    let mut fresh = NetpolApplier::new(
+        Arc::clone(&fake),
+        format!("{NETPOL_OWNER_PREFIX}rk2n-new-cp").into_bytes(),
+    )
+    .unwrap();
+    let e = fresh.sync(&plan_for(0, &[])).unwrap_err();
+    assert_eq!(e.kind(), NftErrorKind::ForeignTable);
+    let msg = e.to_string();
+    for want in [
+        "node \"rk2n-old-cp\" created it",
+        "(node \"rk2n-new-cp\")",
+        "refusing to program it",
+        "is stale",
+        "`nft delete table inet rustkube_netpol`",
+        "stops that agent's NetworkPolicy enforcement",
+    ] {
+        assert!(msg.contains(want), "missing {want:?} in: {msg}");
+    }
+    assert_eq!(
+        fake.state_snapshot().tables,
+        before.tables,
+        "fail closed: left as found"
+    );
+
+    let other = Arc::new(FakeNftBackend::new());
+    other.seed_foreign_table(NFPROTO_INET, NETPOL_TABLE, Some(b"someone-else".to_vec()));
+    let mut ap = NetpolApplier::new(Arc::clone(&other), marker()).unwrap();
+    let msg = ap.sync(&plan_for(0, &[])).unwrap_err().to_string();
+    assert!(msg.contains("not a RustKube node agent's"), "{msg}");
+    assert!(!msg.contains("is stale"), "{msg}");
+    let none = Arc::new(FakeNftBackend::new());
+    none.seed_foreign_table(NFPROTO_INET, NETPOL_TABLE, None);
+    let mut ap = NetpolApplier::new(Arc::clone(&none), marker()).unwrap();
+    let msg = ap.sync(&plan_for(0, &[])).unwrap_err().to_string();
+    assert!(msg.contains("no owner marker"), "{msg}");
+}
+
 #[test]
 fn restarted_agent_with_persisted_marker_adopts_its_table() {
     let fake = Arc::new(FakeNftBackend::new());
