@@ -28,7 +28,13 @@ jobs:
             filter: "binary(proptest_patch)"
           - leg: rk-schema
             pkgs: "-p rk-schema"
-            filter: "binary(proptest_schema)"
+            filter: "all()"
+          - leg: rk-crd
+            pkgs: "-p rk-crd"
+            filter: "all()"
+          - leg: rk-apiserver
+            pkgs: "-p rk-apiserver"
+            filter: "binary(suite) & (test(/^prop_api_semantics::/) | test(/^crd/))"
     name: ${{ matrix.leg }}
     steps:
       - name: Free runner disk and add swap
