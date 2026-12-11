@@ -18,6 +18,8 @@
 name: Mutation testing
 
 on:
+  push:   # DO-NOT-LAND: verify branch trigger
+    branches: ["t3/mutants-ci-verify*"]
   pull_request:
     paths:   # keep in step with the crates in tools/mutants/baseline.json (test_unit checks)
       - "crates/rk-admission/src/**"
@@ -167,7 +169,7 @@ jobs:
         if: steps.ref.outputs.ok == 'true'
         env:
           SHA: ${{ steps.ref.outputs.sha }}
-          CRATES: ${{ inputs.crates }}
+          CRATES: ${{ inputs.crates || 'rk-authz rk-authz-eval rk-netpol rk-netpol-nft rk-proxy-model rk-store-api' }}
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/m" && git archive "$SHA" tools/mutants | tar -x -C "$RUNNER_TEMP/m"
@@ -273,7 +275,7 @@ jobs:
 
       - name: Check + regenerate the baseline
         env:
-          CRATES: ${{ inputs.crates }}
+          CRATES: ${{ inputs.crates || 'rk-authz rk-authz-eval rk-netpol rk-netpol-nft rk-proxy-model rk-store-api' }}
         run: |
           set +e -u
           cp m/tools/mutants/baseline.json baseline.json
