@@ -1,0 +1,72 @@
+# DO-NOT-LAND: branch-only F-301 s1b kubelet verify.
+name: f301k-verify
+on:
+  push:
+    branches: [t3/f301k-verify-*]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  FIX: eaeefce82634f7bc887e7a1538aac380893adcde
+  CTL: 3cfb1069855410624663ce421450132b135fa3a0
+  CARGO_TERM_COLOR: never
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [lint, test, msrv, ctl]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select the revision
+        run: |
+          case "${{ matrix.leg }}" in ctl) r=$CTL ;; *) r=$FIX ;; esac
+          git checkout -q "$r" && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.leg == 'msrv'
+        with:
+          toolchain: "1.85.0"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: rustfmt + ci-fast + clippy
+        if: matrix.leg == 'lint'
+        run: |
+          cargo fmt --all -- --check
+          cargo --locked xtask ci-fast --ledger conformance/ledger.toml
+          cargo clippy --locked -p rk-kubelet -p rustkube-kubelet-rt -p rustkube-rt --no-deps --all-targets -- -D warnings
+      - name: tests
+        if: matrix.leg == 'test'
+        run: cargo nextest run --locked -p rk-kubelet -p rustkube-kubelet-rt --no-fail-fast
+      - name: MSRV 1.85.0 check
+        if: matrix.leg == 'msrv'
+        run: |
+          cargo +1.85.0 check --locked -p rk-kubelet -p rustkube-kubelet-rt --all-targets
+          cargo +1.85.0 check --locked -p rustkube --bin rustkube
+      - name: control must fail on the new tests only
+        if: matrix.leg == 'ctl'
+        run: |
+          set +e
+          cargo nextest run --locked -p rk-kubelet --no-fail-fast -E 'test(device_cgroup) | test(refused_device_bind)' 2>&1 | tee ctl.txt
+          grep -E 'PASS|FAIL|panicked|Starting' ctl.txt | head -40
+          ok=1
+          grep -qE 'FAIL .* suite device_cgroup::device_cgroup_condition_follows_the_runtime' ctl.txt || { echo "condition test did not fail"; ok=0; }
+          grep -qE 'FAIL .* suite device_cgroup::refused_device_bind_is_its_own_event_and_create_container_error' ctl.txt || { echo "event test did not fail"; ok=0; }
+          grep -qE 'PASS .* node::tests::device_cgroup_condition_follows_the_runtime_one_copy' ctl.txt || { echo "unit test (unchanged code) did not pass"; ok=0; }
+          test $ok = 1 && echo "control failed as required"
