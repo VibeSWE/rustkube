@@ -2088,6 +2088,17 @@ pub trait PodRuntime: Send + Sync + 'static {
     fn supports_user_namespaces_for_handler(&self, runtime_handler: &str) -> bool {
         runtime_handler.is_empty() && self.supports_user_namespaces()
     }
+    /// `true` if every read-only mount `runtime_handler` (`""` = default
+    /// handler) binds is **recursively** read-only: each submount it carries
+    /// is `ro` too and none can arrive later (upstream CRI
+    /// `RuntimeHandlerFeatures.recursive_read_only_mounts`). The kubelet
+    /// refuses a `recursiveReadOnly: Enabled` mount on a handler without it
+    /// (upstream `resolveRecursiveReadOnly`, F-287) instead of running it
+    /// with plain `ro`. Default `false` (fail closed).
+    fn supports_recursive_read_only_for_handler(&self, runtime_handler: &str) -> bool {
+        let _ = runtime_handler;
+        false
+    }
     /// `true` if this runtime can enforce `profile` on containers.
     /// Default: only [`SeccompProfile::Unconfined`].
     fn supports_seccomp_profile(&self, profile: &SeccompProfile) -> bool {

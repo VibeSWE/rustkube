@@ -1262,6 +1262,19 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
         }
     }
 
+    fn supports_recursive_read_only_for_handler(&self, runtime_handler: &str) -> bool {
+        match self.resolve(runtime_handler) {
+            // Every handler resolved to the default backend runs as its
+            // own default handler.
+            Some(Backend::Default) => self.default.supports_recursive_read_only_for_handler(""),
+            Some(Backend::Alternate(i)) => self
+                .alternates
+                .get(i)
+                .is_some_and(|(_, a)| a.supports_recursive_read_only_for_handler(runtime_handler)),
+            None => false,
+        }
+    }
+
     fn supports_seccomp_profile(&self, profile: &crate::runtime::SeccompProfile) -> bool {
         self.default.supports_seccomp_profile(profile)
     }
@@ -1496,6 +1509,24 @@ mod tests {
             runtime_handler: handler.to_owned(),
             ..SandboxConfig::default()
         }
+    }
+
+    /// F-287: recursive read-only support is the owning backend's; an
+    /// unknown handler has none.
+    #[test]
+    fn recursive_read_only_support_follows_the_owning_backend() {
+        let default = Arc::new(FakeRuntime::default());
+        default.set_recursive_read_only(true);
+        let r = RuntimeRouter::new(default)
+            .with_default_handler("runc")
+            .expect("runc")
+            .with_handler("cri:/run/x.sock", alt_runtime("cri:/run/x.sock"))
+            .expect("cri");
+        assert!(r.supports_recursive_read_only_for_handler(""));
+        assert!(r.supports_recursive_read_only_for_handler("runc"));
+        assert!(!r.supports_recursive_read_only_for_handler("cri:/run/x.sock"));
+        assert!(!r.supports_recursive_read_only_for_handler("kata"));
+        assert!(!router().supports_recursive_read_only_for_handler(""));
     }
 
     #[tokio::test]

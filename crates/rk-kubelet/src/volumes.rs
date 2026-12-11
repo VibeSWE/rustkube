@@ -2136,6 +2136,60 @@ pub fn validate_mount_propagation(
     Ok(mode)
 }
 
+/// Upstream `resolveRecursiveReadOnly` (`pkg/kubelet/kubelet_pods.go`;
+/// `RecursiveReadOnlyMounts` is GA in v1.37): whether `vm` gets a
+/// recursively read-only bind on a runtime handler that does
+/// (`supports_rro`) or does not support one. `Enabled` on a handler without
+/// support is an error (`CreateContainerConfigError`, F-287): it is never
+/// weakened to a plain `ro` bind whose submounts stay writable.
+///
+/// # Errors
+/// [`ErrorKind::Config`], with upstream's text.
+pub fn resolve_recursive_read_only(vm: &v1::VolumeMount, supports_rro: bool) -> Result<bool> {
+    let mode = match vm.recursive_read_only.as_deref() {
+        None | Some("Disabled") => return Ok(false),
+        Some(m) => m,
+    };
+    let refuse = |why: String| {
+        Err(err(
+            ErrorKind::Config,
+            format!("failed to resolve recursive read-only mode: {why}"),
+        ))
+    };
+    if !vm.read_only {
+        return refuse(format!(
+            "volume {:?} requested recursive read-only mode, but it is not read-only",
+            vm.name
+        ));
+    }
+    if let Some(p) = vm.mount_propagation.as_deref().filter(|p| *p != "None") {
+        return refuse(format!(
+            "volume {:?} requested recursive read-only mode, but it is not compatible with propagation {p:?}",
+            vm.name
+        ));
+    }
+    match mode {
+        "IfPossible" => Ok(supports_rro),
+        "Enabled" if supports_rro => Ok(true),
+        "Enabled" => refuse(format!(
+            "volume {:?} requested recursive read-only mode, but it is not supported by the runtime",
+            vm.name
+        )),
+        other => refuse(format!("unknown recursive read-only mode {other:?}")),
+    }
+}
+
+/// [`resolve_recursive_read_only`] for every `volumeMounts` entry of `c`.
+///
+/// # Errors
+/// The first mount that cannot get the mode it requested.
+pub fn check_recursive_read_only(c: &v1::Container, supports_rro: bool) -> Result<()> {
+    for vm in &c.volume_mounts {
+        resolve_recursive_read_only(vm, supports_rro)?;
+    }
+    Ok(())
+}
+
 /// Maps a container's `volumeMounts` onto runtime [`Mount`]s. Volumes in
 /// `read_only` ([`forced_read_only`]) are always bound read-only.
 /// `user_namespaced` is the pod's `hostUsers: false`
