@@ -4,13 +4,15 @@
 //!
 //! * `Register` is validated like upstream (`v1beta1` only, an extended
 //!   resource name, and — stricter than upstream — an endpoint that is a plain
-//!   socket name inside the device-plugin directory), answered at once, and the
-//!   plugin is dialled in the background (`GetDevicePluginOptions`, then
-//!   `ListAndWatch`).
+//!   socket name inside the device-plugin directory). Like upstream
+//!   (`handler.go` `Connect`), the plugin is dialled and its
+//!   `GetDevicePluginOptions` read within [`DevicePluginConfig::call_timeout`]
+//!   **before** `Register` answers, so a plugin that cannot be reached gets the
+//!   error and retries; `ListAndWatch` then runs in the background.
 //! * A later `Register` of the same resource (a plugin restart) replaces the
-//!   older session once it is connected: the older session ends its stream
-//!   (`RST_STREAM`) without marking the resource disconnected. Registrations
-//!   are ordered by arrival, so a slow older dial never overrides a newer one.
+//!   older session: the older session ends its stream (`RST_STREAM`) without
+//!   marking the resource disconnected. Registrations are ordered by arrival,
+//!   so a slow older dial never overrides a newer one (it gets an error).
 //! * When the stream ends or breaks (the plugin died), the resource is
 //!   **disconnected**: its devices stay listed (capacity) but none is
 //!   allocatable; after [`DevicePluginConfig::grace`] (upstream
@@ -33,13 +35,14 @@
 
 use std::future::Future;
 use std::io;
+use std::os::unix::fs::DirBuilderExt as _;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use bytes::Bytes;
-use rk_csi_node::grpc::{Streaming, UdsChannel};
+use rk_csi_node::grpc::UdsChannel;
 use rk_csi_node::proto::Message as _;
 use rk_csi_node::server::{GrpcHandler, GrpcServerHandle, decode_request, serve_uds};
 use rk_csi_node::{Code, Status};
@@ -136,7 +139,11 @@ impl DevicePluginManager {
     /// Directory creation or bind failures; `AddrInUse` if a live kubelet
     /// already serves the socket.
     pub fn start(cfg: DevicePluginConfig) -> io::Result<Self> {
-        std::fs::create_dir_all(&cfg.dir)?;
+        // Upstream creates the directory 0750.
+        std::fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o750)
+            .create(&cfg.dir)?;
         let socket = cfg.dir.join(KUBELET_SOCKET);
         let shared = Arc::new(Shared {
             registry: DeviceRegistry::new(cfg.max_resources),
@@ -238,46 +245,84 @@ impl GrpcHandler for Registration {
         method: &str,
         request: Bytes,
     ) -> impl Future<Output = Result<Vec<u8>, Status>> + Send {
-        let result = if method == REGISTER {
-            self.register(&request)
-        } else {
-            Err(Status::new(
-                Code::Unimplemented,
-                format!("unknown method {method}"),
-            ))
-        };
-        std::future::ready(result)
+        let shared = Arc::clone(&self.shared);
+        let unknown = (method != REGISTER).then(|| format!("unknown method {method}"));
+        async move {
+            if let Some(error) = unknown {
+                return Err(Status::new(Code::Unimplemented, error));
+            }
+            // Boxed: keeps the handler future under the `large_futures` threshold.
+            Box::pin(register(&shared, &request)).await
+        }
     }
 }
 
-impl Registration {
-    fn register(&self, raw: &[u8]) -> Result<Vec<u8>, Status> {
-        let req: RegisterRequest = decode_request(raw)?;
-        if let Err(error) = validate(&req) {
-            self.shared.registry.emit(DevicePluginEvent::Rejected {
-                resource: req.resource_name,
-                error: error.clone(),
-            });
-            // grpc-go maps the plain Go error upstream returns to UNKNOWN.
-            return Err(Status::new(Code::Unknown, error));
-        }
-        if !self.shared.registry.has_room_for(&req.resource_name) {
-            let max = self.shared.cfg.max_resources;
-            let error = format!("more than {max} device-plugin resources");
-            return Err(Status::new(Code::ResourceExhausted, error));
-        }
-        let generation = self
-            .shared
-            .next_gen
-            .fetch_add(1, Ordering::Relaxed)
-            .wrapping_add(1);
-        drop(tokio::spawn(session(
-            Arc::clone(&self.shared),
-            req,
-            generation,
-        )));
-        Ok(Empty {}.encode_to_vec())
+/// `Register`: validate, dial the plugin and read its options (upstream
+/// `Connect`, any failure goes back to the plugin as `UNKNOWN`, like the plain
+/// Go error upstream returns), own the resource, then follow `ListAndWatch`
+/// in the background.
+async fn register(shared: &Arc<Shared>, raw: &[u8]) -> Result<Vec<u8>, Status> {
+    let req: RegisterRequest = decode_request(raw)?;
+    let refuse = |resource: String, error: String| {
+        shared.registry.emit(DevicePluginEvent::Rejected {
+            resource,
+            error: error.clone(),
+        });
+        Status::new(Code::Unknown, error)
+    };
+    if let Err(error) = validate(&req) {
+        return Err(refuse(req.resource_name, error));
     }
+    let resource = req.resource_name;
+    if !shared.registry.has_room_for(&resource) {
+        let max = shared.cfg.max_resources;
+        let error = format!("more than {max} device-plugin resources");
+        return Err(Status::new(Code::ResourceExhausted, error));
+    }
+    let generation = shared
+        .next_gen
+        .fetch_add(1, Ordering::Relaxed)
+        .wrapping_add(1);
+    let endpoint = shared.cfg.dir.join(&req.endpoint);
+    let channel = UdsChannel::new(&endpoint);
+    let timeout = shared.cfg.call_timeout;
+    let options = match channel
+        .unary::<Empty, DevicePluginOptions>(GET_DEVICE_PLUGIN_OPTIONS, &Empty {}, timeout)
+        .await
+    {
+        Ok(options) => options,
+        Err(status) => {
+            let error = format!(
+                "failed to dial device plugin {}: {status}",
+                endpoint.display()
+            );
+            return Err(refuse(resource, error));
+        }
+    };
+    let registry = &shared.registry;
+    let Some(owner) = registry.activate(&resource, generation, &endpoint, options, &channel) else {
+        let error = if registry.has_room_for(&resource) {
+            format!("a newer registration of {resource} took over")
+        } else {
+            format!(
+                "more than {} device-plugin resources",
+                shared.cfg.max_resources
+            )
+        };
+        return Err(refuse(resource, error));
+    };
+    registry.emit(DevicePluginEvent::Registered {
+        resource: resource.clone(),
+        endpoint,
+    });
+    drop(tokio::spawn(session(
+        Arc::clone(shared),
+        resource,
+        channel,
+        owner,
+        generation,
+    )));
+    Ok(Empty {}.encode_to_vec())
 }
 
 /// Upstream `Register` validation, plus a plain-name endpoint.
@@ -303,52 +348,34 @@ fn validate(req: &RegisterRequest) -> Result<(), String> {
     Ok(())
 }
 
-/// Dials the plugin: options, then the `ListAndWatch` stream.
-async fn connect(
-    channel: &UdsChannel,
-    timeout: Duration,
-) -> Result<(DevicePluginOptions, Streaming<ListAndWatchResponse>), Status> {
-    let options = channel
-        .unary::<Empty, DevicePluginOptions>(GET_DEVICE_PLUGIN_OPTIONS, &Empty {}, timeout)
-        .await?;
-    let stream = channel
-        .server_streaming(LIST_AND_WATCH, &Empty {}, timeout)
-        .await?;
-    Ok((options, stream))
-}
-
-/// One registration: connect, own the resource, follow its device list and
-/// probe the plugin until the stream ends, a newer registration takes over
-/// or the manager stops.
-async fn session(shared: Arc<Shared>, req: RegisterRequest, generation: u64) {
-    let resource = req.resource_name;
-    let endpoint = shared.cfg.dir.join(&req.endpoint);
-    let channel = UdsChannel::new(&endpoint);
+/// One registration's `ListAndWatch`: follow the device list and probe the
+/// plugin until the stream ends, a newer registration takes over or the
+/// manager stops.
+async fn session(
+    shared: Arc<Shared>,
+    resource: String,
+    channel: Arc<UdsChannel>,
+    mut owner: watch::Receiver<u64>,
+    generation: u64,
+) {
     let mut stop = shared.stop.subscribe();
     if *stop.borrow_and_update() {
         return;
     }
+    let open = channel.server_streaming::<Empty, ListAndWatchResponse>(
+        LIST_AND_WATCH,
+        &Empty {},
+        shared.cfg.call_timeout,
+    );
     // Boxed: keeps the session future under the `large_futures` threshold.
-    let (options, mut stream) = match Box::pin(connect(&channel, shared.cfg.call_timeout)).await {
-        Ok(v) => v,
+    let mut stream = match Box::pin(open).await {
+        Ok(stream) => stream,
         Err(status) => {
-            let error = format!("dial {}: {status}", endpoint.display());
-            shared
-                .registry
-                .emit(DevicePluginEvent::Rejected { resource, error });
+            let error = format!("ListAndWatch: {status}");
+            shared.registry.disconnect(&resource, generation, error);
             return;
         }
     };
-    let Some(mut owner) = shared
-        .registry
-        .activate(&resource, generation, &endpoint, options, &channel)
-    else {
-        return;
-    };
-    shared.registry.emit(DevicePluginEvent::Registered {
-        resource: resource.clone(),
-        endpoint,
-    });
     let every = shared.cfg.probe_interval;
     let mut probe = tokio::time::interval_at(Instant::now() + every, every);
     probe.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -368,13 +395,17 @@ async fn session(shared: Arc<Shared>, req: RegisterRequest, generation: u64) {
             }
             _ = stop.changed() => return,
             _ = probe.tick() => {
-                let ok = Box::pin(channel.unary::<Empty, DevicePluginOptions>(
+                let call = Box::pin(channel.unary::<Empty, DevicePluginOptions>(
                     GET_DEVICE_PLUGIN_OPTIONS,
                     &Empty {},
                     shared.cfg.call_timeout,
-                ))
-                .await
-                .is_ok();
+                ));
+                // A slow probe never holds up a stop or a takeover.
+                let ok = tokio::select! {
+                    r = call => r.is_ok(),
+                    _ = owner.changed() => return,
+                    _ = stop.changed() => return,
+                };
                 shared.registry.set_responsive(&resource, generation, ok);
             }
         }
