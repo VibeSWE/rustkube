@@ -1,0 +1,107 @@
+# Branch-only verify runner for F-273 (FORWARD jump behind every filtering rule, 5 s recheck):
+# verify-crate (fmt, xtask ci-fast, clippy --all-targets -D warnings, nextest + doctests) plus the
+# root netns test at the fix, and a negative control (DO-NOT-LAND SHA) whose admin-rule tests must
+# FAIL. Non-landing: lives only on its own t3/* branch and runs on pushes to exactly that branch.
+name: F-273 verify
+
+on:
+  push:
+    branches:
+      - t3/f273-gha-verify
+
+permissions:
+  contents: read
+
+concurrency:
+  group: f273-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NEXTEST_NO_TESTS: pass
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  verify:
+    name: verify f273 @ 4f121183
+    runs-on: ubuntu-24.04
+    timeout-minutes: 170
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
+      - uses: actions/checkout@v4
+        with:
+          ref: 4f12118317a3784276eb0341321081de7dd67b79
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: verify-crate.sh
+        env:
+          CARGO_BUILD_JOBS: "4"
+        run: |
+          test "$(git rev-parse HEAD)" = 4f12118317a3784276eb0341321081de7dd67b79
+          ./scripts/verify-crate.sh rustkube-server-single
+      - name: Root netns test (F-270 + F-273)
+        env:
+          CARGO_BUILD_JOBS: "4"
+        run: |
+          bin=$(cargo test --locked -p rustkube-server-single --lib --no-run --message-format=json \
+            | jq -r 'select(.executable != null and (.target.kind | index("lib"))) | .executable' | tail -1)
+          echo "bin=$bin"; iptables --version
+          sudo env RK_REQUIRE_NETNS_TESTS=1 PATH="$PATH" "$bin" \
+            forward_accept::tests::f270_docker_user_still_drops_pod_traffic_netns --exact --nocapture 2>&1 | tee netns.log
+          grep -q "RK_F270_NETNS ok" netns.log
+
+  negative-control:
+    name: negative control f273 @ cf7161bd (admin-rule tests must FAIL)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
+      - uses: actions/checkout@v4
+        with:
+          ref: cf7161bdaf8633196e75bdde8fed16b0b945ab0b
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Unit test fails without the fix
+        env:
+          CARGO_BUILD_JOBS: "4"
+        run: |
+          set +e
+          git log --oneline -1
+          cargo nextest run --locked -p rustkube-server-single --lib --no-fail-fast \
+            -E "test(f273_any_filtering_rule_after_the_jump_moves_it_but_accepts_do_not)" > nc.log 2>&1
+          grep -E '^\s+(PASS|FAIL) \[|panicked at|assertion|ADMIN|5432|REJECT' nc.log | sort -u | head -30
+          passed=$(grep -cE '^\s+PASS \[' nc.log)
+          failed=$(grep -E '^\s+FAIL \[' nc.log | awk '{print $NF}' | sort -u | wc -l)
+          echo "passed=$passed failed_distinct=$failed"
+          [ "$passed" = 0 ] && [ "$failed" = 1 ] && { echo "NEGATIVE CONTROL OK (unit)"; exit 0; }
+          echo "NEGATIVE CONTROL BROKEN (unit)"; exit 1
+      - name: Root netns test fails without the fix
+        env:
+          CARGO_BUILD_JOBS: "4"
+        run: |
+          set +e
+          bin=$(cargo test --locked -p rustkube-server-single --lib --no-run --message-format=json \
+            | jq -r 'select(.executable != null and (.target.kind | index("lib"))) | .executable' | tail -1)
+          echo "bin=$bin"
+          sudo env RK_REQUIRE_NETNS_TESTS=1 PATH="$PATH" "$bin" \
+            forward_accept::tests::f270_docker_user_still_drops_pod_traffic_netns --exact --nocapture > netns.log 2>&1
+          rc=$?
+          grep -E "panicked at|F-273|test result|RK_F270" netns.log | head -20
+          echo "rc=$rc"
+          [ "$rc" != 0 ] && grep -q "F-273: the admin's appended drop must apply to pods after the recheck" netns.log \
+            && { echo "NEGATIVE CONTROL OK (netns)"; exit 0; }
+          echo "NEGATIVE CONTROL BROKEN (netns)"; exit 1
