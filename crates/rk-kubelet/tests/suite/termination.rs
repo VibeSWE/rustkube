@@ -6,7 +6,7 @@ use std::time::Duration;
 use rk_api_core::core_v1 as v1;
 use rk_kubelet::fake::ContainerScript;
 
-use crate::harness::{Harness, container, exec_handler, pod, wait_until};
+use crate::harness::{Harness, config, container, exec_handler, pod, wait_until};
 
 fn with_pre_stop(mut c: v1::Container, cmd: &[&str]) -> v1::Container {
     c.lifecycle = Some(Box::new(v1::Lifecycle {
@@ -174,5 +174,80 @@ async fn final_status_reports_terminated_containers_before_deletion() {
     );
     let last = history.last().expect("history");
     assert_eq!(last.metadata.deletion_grace_period_seconds, Some(4));
+    h.kubelet.shutdown().await;
+}
+
+/// F-279 (rc9 conformance: `OutOfpods` "used: 110, capacity: 110" on a node
+/// the scheduler saw with free slots): a completed pod whose containers are
+/// stopped but whose volume teardown is still retrying no longer holds a pod
+/// slot — upstream `filterOutInactivePods` skips it once it is known
+/// terminated, and the scheduler released it when its `Succeeded` phase was
+/// published. Its allocation is only released after the cleanup finished.
+#[tokio::test(start_paused = true)]
+async fn completed_pod_still_cleaning_up_frees_its_pod_slot() {
+    let mut c = config();
+    c.resources.pods = 1;
+    let h = Harness::start_with(c).await;
+    h.rt.script(
+        "app",
+        ContainerScript::exits_after(Duration::from_secs(20), 0),
+    );
+    let mut job = pod("job", vec![container("app")]);
+    job.spec.restart_policy = "Never".to_owned();
+    let uid = h.create_pod(&job).metadata.uid;
+    h.vols.fail_teardowns_of(&uid, true);
+    running(&h, "job").await;
+
+    // The cap is enforced while the job still runs.
+    h.create_pod(&pod("early", vec![container("web")]));
+    wait_until("early rejected", Duration::from_secs(10), || {
+        h.pod("early").is_some_and(|p| p.status.phase == "Failed")
+    })
+    .await;
+    let early = h.pod("early").expect("early");
+    assert_eq!(early.status.reason, "OutOfpods");
+    assert_eq!(
+        early.status.message,
+        "Pod was rejected: Node didn't have enough resource: pods, requested: 1, used: 1, \
+         capacity: 1"
+    );
+
+    wait_until("job Succeeded", Duration::from_secs(60), || {
+        h.pod("job").is_some_and(|p| p.status.phase == "Succeeded")
+    })
+    .await;
+    wait_until("sandbox stopped", Duration::from_secs(30), || {
+        h.rt.sandbox_ready(&uid) == Some(false)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(5)).await;
+    assert!(
+        !h.vols.teardowns().contains(&uid),
+        "the job's volume teardown is still failing (cleanup in progress)"
+    );
+    assert!(
+        h.kubelet.allocation().allocated(&uid).is_some(),
+        "the job keeps its allocation until its cleanup finished"
+    );
+
+    h.create_pod(&pod("next", vec![container("web")]));
+    wait_until("next settled", Duration::from_secs(30), || {
+        h.pod("next")
+            .is_some_and(|p| p.status.phase == "Running" || p.status.phase == "Failed")
+    })
+    .await;
+    let next = h.pod("next").expect("next");
+    assert_eq!(
+        (next.status.phase.as_str(), next.status.reason.as_str()),
+        ("Running", ""),
+        "a stopped pod still cleaning up must not hold a pod slot: {}",
+        next.status.message
+    );
+
+    h.vols.fail_teardowns_of(&uid, false);
+    wait_until("job cleaned up", Duration::from_secs(120), || {
+        h.kubelet.allocation().allocated(&uid).is_none()
+    })
+    .await;
     h.kubelet.shutdown().await;
 }
