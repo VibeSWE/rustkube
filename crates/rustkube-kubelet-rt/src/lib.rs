@@ -1689,7 +1689,9 @@ pub fn container_spec(cfg: &ContainerConfig) -> Result<ContainerSpec> {
 ///   privileged container, which runs unconfined.
 ///
 /// The default travels as a plain profile name in the existing `apparmor`
-/// wire / journal field, so an older runtime replays and applies it.
+/// wire / journal field, so an older runtime replays and applies it; the
+/// runtime client loads it before sending it (`create_container`), because
+/// an older runtime only applies a profile that is already loaded.
 ///
 /// F-286 deviation kept: on a host where `AppArmor` is enabled but not
 /// `supported` (no parser, or a `container` environment) a loaded `Localhost`
@@ -3598,8 +3600,18 @@ impl PodRuntime for RtPodRuntime {
         require_layers(&cfg.image.layers)?;
         let layers = cfg.image.layers.clone();
         let mounts = cfg.mounts.clone();
-        self.blocking(move |i| i.create_container(spec, &mounts, &layers))
-            .await
+        self.blocking(move |i| {
+            // F-289: the default profile is loaded before its name is sent:
+            // an adopted older rt (a server upgrade never restarts it) only
+            // applies an already loaded profile (F-286) and would refuse
+            // every container otherwise. A no-op for any other profile.
+            if let Some(name) = spec.apparmor_profile.as_deref() {
+                rustkube_rt::apparmor::ensure_default_loaded(name)
+                    .map_err(|m| err(ErrorKind::Unsupported, "appArmorProfile", &m))?;
+            }
+            i.create_container(spec, &mounts, &layers)
+        })
+        .await
     }
 
     async fn start_container(&self, id: &str) -> Result<()> {
