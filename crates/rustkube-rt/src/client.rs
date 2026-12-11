@@ -143,8 +143,10 @@ impl ExecSession {
             Ok(Some((m, _))) if m.op == crate::launch::EXEC_STATUS_RECORD && m.pid == self.pid => m
                 .status
                 .map(|raw| WaitStatus::from_raw(raw).k8s_exit_code()),
-            // EOF without a record (the relay died, e.g. `cgroup.kill`), or a
-            // malformed / foreign record: no status, for good.
+            // EOF without a record (the relay died: it lives outside the
+            // container cgroup since F-271, so a container `cgroup.kill` no
+            // longer reaches it), or a malformed / foreign record: no status,
+            // for good.
             Ok(_) | Err(_) => None,
         };
         *self.relayed.get_or_init(|| got)

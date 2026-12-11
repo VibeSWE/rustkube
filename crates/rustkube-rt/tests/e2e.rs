@@ -387,6 +387,96 @@ fn ec2_rootfs_identity_exec() {
     println!("RK e2e rootfs_exec ok");
 }
 
+/// The host pid behind `pidfd` (`Pid:` of its fdinfo).
+fn pidfd_pid(pidfd: &std::os::fd::OwnedFd) -> i32 {
+    use std::os::fd::AsRawFd;
+    let info = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", pidfd.as_raw_fd())).unwrap();
+    info.lines()
+        .find_map(|l| l.strip_prefix("Pid:"))
+        .and_then(|v| v.trim().parse().ok())
+        .unwrap()
+}
+
+/// F-271: with the exit-status relay (`--exit-info fallback`, so on every
+/// kernel) the relay launcher stays the session's parent until it exits. It
+/// must not keep a `pids.max` slot of the container cgroup for that time: as
+/// with containerd's shim, the session is the ONLY process an exec adds to
+/// the container's leaf, and the relay (the session's parent) lives outside
+/// it. Before the fix the leaf held `session + relay` for the whole exec.
+fn exec_relay_outside_container_cgroup() {
+    let mut s = stack("exec-relay", &["--exit-info", "fallback"]);
+    let mut c = s.client();
+    assert_ne!(
+        c.version().unwrap().exit_info,
+        "supported",
+        "--exit-info fallback"
+    );
+    let pod = Stack::sandbox(&mut c, "p9", "relay-host");
+    let long = s.run_sh(&mut c, &pod, "long", "echo up; exec sleep 1000", |_| {});
+    Stack::wait_log(&mut c, long, "up");
+    let leaf = leaf(&s, "p9", "long");
+    let read = |f: &str| std::fs::read_to_string(leaf.join(f)).unwrap();
+    let pids = || read("pids.current").trim().parse::<u64>().unwrap();
+    let baseline = pids();
+
+    let mut x = c
+        .exec(
+            long,
+            vec![
+                "/bin/sh".into(),
+                "-c".into(),
+                "echo ready; read line; exit 6".into(),
+            ],
+            false,
+        )
+        .unwrap();
+    assert_eq!(x.stdio.len(), 3);
+    let stdin = x.stdio.remove(0);
+    let out = read_until(x.stdio.remove(0), "ready", Duration::from_secs(10));
+    assert!(out.contains("ready"), "{out:?}");
+    let session = pidfd_pid(&x.pidfd);
+    let relay: i32 = status_field(session, "PPid:").parse().unwrap();
+    assert_ne!(
+        relay,
+        Stack::rt_pid(&mut c),
+        "the session's parent is the relay"
+    );
+    let procs = || -> Vec<i32> {
+        read("cgroup.procs")
+            .split_whitespace()
+            .filter_map(|p| p.parse().ok())
+            .collect()
+    };
+    let settled = wait_until(Duration::from_secs(5), || {
+        pids() == baseline + 1 && !procs().contains(&relay)
+    });
+    assert!(
+        settled,
+        "the exec relay must not hold a pid of the container cgroup: pids.current {} \
+         (baseline {baseline}, session {session}, relay {relay}), cgroup.procs {:?}",
+        pids(),
+        procs()
+    );
+    assert!(
+        procs().contains(&session),
+        "the session runs in the container leaf"
+    );
+    let relay_cg = std::fs::read_to_string(format!("/proc/{relay}/cgroup")).unwrap();
+    assert!(!relay_cg.contains("ctr-long"), "relay cgroup {relay_cg:?}");
+
+    // The relay still relays the session's status.
+    drop(stdin); // `read` sees EOF
+    assert!(rustkube_rt::util::wait_readable(
+        &x.pidfd,
+        Duration::from_secs(10)
+    ));
+    assert_eq!(x.wait(Duration::from_secs(5)), Some(6));
+    assert!(wait_until(Duration::from_secs(5), || pids() == baseline));
+    c.stop_sandbox(&pod, 0).unwrap();
+    c.remove_sandbox(&pod).unwrap();
+    println!("RK e2e exec_relay_outside_container_cgroup ok");
+}
+
 /// P0-2: a writable root (and its writable submount) is `nodev` on every
 /// launch: uid 0 holding `CAP_MKNOD` creates a node but can never open it,
 /// and `/` reports `nodev` in the container's own mountinfo.
@@ -3786,6 +3876,10 @@ fn main() -> ExitCode {
         ("teardown_mount_guards", teardown_mount_guards),
         ("ec2_exit_codes_oom_cleanup", ec2_exit_codes_oom_cleanup),
         ("ec2_rootfs_identity_exec", ec2_rootfs_identity_exec),
+        (
+            "exec_relay_outside_container_cgroup",
+            exec_relay_outside_container_cgroup,
+        ),
         ("volume_bind_mounts", volume_bind_mounts),
         ("volume_mount_propagation", volume_mount_propagation),
         ("privileged_host_dev_volume", privileged_host_dev_volume),

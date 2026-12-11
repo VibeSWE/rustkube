@@ -6675,6 +6675,64 @@ pub fn run_exec_relay(
     exec_session(sock, spec, &target_msg, target, Some(ctl))
 }
 
+/// Where an exec relay launcher came from (F-271): its cgroup v2 directory and
+/// cgroup namespace, opened before it joins the container's leaf and
+/// `setns`es into the container's cgroup namespace. Once the session is
+/// forked (inside the leaf), [`Self::rejoin`] moves the relay back, so the
+/// long-lived relay never counts against the container's `pids.max` — the
+/// session is the only process the exec adds to the container cgroup, as
+/// with runc + containerd (whose shim, the exec process's parent, stays
+/// outside the container cgroup).
+struct CgroupHome {
+    ns: OwnedFd,
+    dir: std::fs::File,
+}
+
+impl CgroupHome {
+    /// # Errors
+    /// No cgroup v2 entry in `/proc/self/cgroup`, or an open failure.
+    fn open() -> io::Result<Self> {
+        use rustix::fs::{Mode, OFlags};
+        let rel = cgroup::self_cgroup().ok_or_else(|| bad("no cgroup v2 entry for self"))?;
+        let dir = cgroup::open_cgroup_dir(
+            &Path::new(crate::rt::CGROUP_ROOT).join(rel.trim_start_matches('/')),
+        )?;
+        let ns = rustix::fs::open(
+            "/proc/self/ns/cgroup",
+            OFlags::RDONLY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )?;
+        Ok(Self { ns, dir })
+    }
+
+    /// Back to the original cgroup namespace (the container's one does not
+    /// even show the original cgroup), then into the original cgroup.
+    ///
+    /// # Errors
+    /// `setns` or the `cgroup.procs` write failed.
+    fn rejoin(self) -> io::Result<()> {
+        step(
+            "setns(cgroup) back",
+            rustix::thread::move_into_link_name_space(
+                self.ns.as_fd(),
+                Some(LinkNameSpaceType::ControlGroup),
+            ),
+        )?;
+        cgroup::join_procs(&self.dir)
+    }
+}
+
+/// Best effort: a relay that cannot stay outside the container cgroup still
+/// relays (the pre-F-271 behavior, one extra pid in the leaf), and says so on
+/// the launcher's stderr.
+#[cold]
+fn warn_relay_cgroup(e: &io::Error) {
+    let _ = writeln!(
+        io::stderr(),
+        "rustkube-launch: exec relay stays in the container cgroup: {e}"
+    );
+}
+
 /// Sends the relayed session's raw `wait(2)` status as one
 /// [`EXEC_STATUS_RECORD`]. Never blocks and never raises `SIGPIPE`: the socket
 /// is made non-blocking and `sendmsg` uses `MSG_NOSIGNAL`, so a reader that is
@@ -6766,6 +6824,21 @@ fn exec_session(
             .stderr(Stdio::from(err_w));
         keep.extend([in_w, out_r, err_r]);
     }
+    // F-271: a relay launcher outlives the commit as the session's parent, so
+    // it must not keep one of the container's `pids.max` slots (and its own
+    // memory) for the whole session. Like containerd's shim, it lives outside
+    // the container cgroup: it remembers where it came from, joins the leaf
+    // only so the session is forked into it, and returns right after the fork.
+    let home = match (relay, &spec.cgroup) {
+        (Some(_), Some(_)) => match CgroupHome::open() {
+            Ok(h) => Some(h),
+            Err(e) => {
+                warn_relay_cgroup(&e);
+                None
+            }
+        },
+        _ => None,
+    };
     if let Some(leaf) = &spec.cgroup {
         cgroup::join_procs(&cgroup::open_cgroup_dir(leaf)?)?;
     }
@@ -6803,6 +6876,12 @@ fn exec_session(
     drop(cmd); // closes the child's stdio ends, the report write end and the mnt-ns fd
     let mut child = spawned.map_err(|e| exec_spawn_error(&report_r, e))?;
     drop(report_r);
+    // The session was forked inside the leaf and stays there; the relay leaves.
+    if let Some(home) = home {
+        if let Err(e) = home.rejoin() {
+            warn_relay_cgroup(&e);
+        }
+    }
     let pid = Pid::from_child(&child);
     let raw_pid = pid.as_raw_nonzero().get();
     let pidfd = match rustix::process::pidfd_open(pid, PidfdFlags::empty()) {
