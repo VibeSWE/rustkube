@@ -38,6 +38,25 @@
 //! jump unnecessary only when packets reach them: before the first
 //! unconditional DROP/REJECT (F-283).
 //!
+//! **Every reference, by its parsed target (F-302).** A reference to
+//! [`CHILD_CHAIN`] is any rule of the iptables `filter` table (FORWARD or
+//! any other chain of that table; chains are per table, so no other table
+//! can reference it) whose `-j` / `-g` target is [`CHILD_CHAIN`], whatever
+//! its selectors (`-s`, `-d`, `-i`, `-o`, `-p`, `-m ...`), comments or goto:
+//! a firewall restore can leave a packet-qualified one ahead of an
+//! administrator's deny, where it accepts pod traffic that deny should
+//! drop. Each is deleted by its exact argv; the result must be exactly one
+//! unconditional `-A FORWARD -j RUSTKUBE-FORWARD` at the safe position, and
+//! the kernel's own reference count (`iptables -L RUSTKUBE-FORWARD -n`,
+//! `Chain RUSTKUBE-FORWARD (N references)`) must agree with the parse
+//! before anything is deleted and be 1 afterwards. When that cannot be
+//! verified (a reference the parser cannot see, an unreadable count, a
+//! table that keeps changing) the pass **fails closed**: the accepts are
+//! flushed, so no reference can accept anything, and
+//! `forward_accept_unverified` is logged at ERROR (rate-limited). Pod
+//! forwarding through this node then stops until a pass verifies: security
+//! over availability.
+//!
 //! **IPv4 only.** RustKube's own pod network is IPv4-only (the default
 //! conflist's host-local range and [`crate::node_ipam`] are IPv4), so pods
 //! have no IPv6 address that an `ip6tables` FORWARD DROP could drop; with
@@ -82,10 +101,17 @@ pub struct ForwardChain {
     /// An unconditional `-A FORWARD -j DROP` / `-j REJECT ...` rule (F-275:
     /// a comment on it, `-m comment --comment ...`, keeps it unconditional).
     pub unconditional_drop: bool,
-    /// `-A FORWARD -j RUSTKUBE-FORWARD` is there.
+    /// A FORWARD rule references [`CHILD_CHAIN`] (any shape, F-302).
     pub jumps_to_child: bool,
-    /// The `-j RUSTKUBE-FORWARD` rules, in FORWARD order.
+    /// The FORWARD rules referencing [`CHILD_CHAIN`] (`-j` or `-g`, with or
+    /// without selectors and comments; F-302), in FORWARD order.
     pub child_jumps: Vec<ChildJump>,
+    /// The rules of the `filter` table's other chains referencing
+    /// [`CHILD_CHAIN`] (F-302: never wanted; a `DOCKER-USER` or custom
+    /// chain reference ahead of that chain's own deny bypasses it).
+    pub other_refs: Vec<ChildJump>,
+    /// `-N RUSTKUBE-FORWARD`: the chain exists (whole-table input only).
+    pub chain_exists: bool,
     /// Rule number of the last [`is_filter_target`] rule before
     /// [`Self::first_drop_at`] (later ones are never reached).
     pub last_guard_at: Option<usize>,
@@ -100,16 +126,21 @@ pub struct ForwardChain {
     pub accept_dst: Vec<Ipv4Cidr>,
 }
 
-/// One `-A FORWARD ... -j RUSTKUBE-FORWARD` rule of [`ForwardChain`].
+/// One rule of [`ForwardChain`] whose target is [`CHILD_CHAIN`].
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct ChildJump {
-    /// Its 1-based FORWARD rule number.
+    /// Its 1-based rule number in its chain.
     pub at: usize,
     /// Its exact arguments after `-A`, as `iptables -S` printed them
-    /// (unquoted): `FORWARD`, any `-m comment --comment <text>`, `-j`
-    /// [`CHILD_CHAIN`]. F-282: the kernel deletes a rule only by its full
-    /// spec, comment included, so [`Self::delete_cmd`] uses this one.
+    /// (unquoted): the chain, every match and comment, `-j`/`-g`
+    /// [`CHILD_CHAIN`]. F-282/F-302: the kernel deletes a rule only by its
+    /// full spec, so [`Self::delete_cmd`] uses this one.
     pub spec: Vec<String>,
+    /// `-g` (goto) rather than `-j`: never the managed jump (a goto's
+    /// return skips the rest of the calling chain).
+    pub goto: bool,
+    /// Nothing but comments besides `-j`/`-g` [`CHILD_CHAIN`].
+    pub unconditional: bool,
 }
 
 impl ChildJump {
@@ -139,15 +170,32 @@ impl ForwardChain {
     /// `true` when there is exactly one jump to [`CHILD_CHAIN`], after every
     /// reachable filtering rule and before the first unconditional drop
     /// (F-270, F-273).
+    /// F-302: and it is the only reference to [`CHILD_CHAIN`] in the
+    /// `filter` table, unconditional and a `-j` (never a goto).
     #[must_use]
     pub fn jump_well_placed(&self) -> bool {
+        self.other_refs.is_empty() && self.forward_jump_good()
+    }
+
+    /// FORWARD holds exactly one reference, the managed jump, well placed
+    /// (other chains not considered).
+    fn forward_jump_good(&self) -> bool {
         match self.child_jumps.as_slice() {
             [jump] => {
-                self.last_guard_at.is_none_or(|g| g < jump.at)
+                jump.unconditional
+                    && !jump.goto
+                    && self.last_guard_at.is_none_or(|g| g < jump.at)
                     && self.first_drop_at.is_none_or(|d| jump.at < d)
             }
             _ => false,
         }
+    }
+
+    /// Parsed references to [`CHILD_CHAIN`] in the `filter` table: what the
+    /// kernel's reference count must equal (F-302).
+    #[must_use]
+    pub fn references(&self) -> usize {
+        self.child_jumps.len() + self.other_refs.len()
     }
 
     /// `true` when other accepts (e.g. flannel's) that packets reach (before
@@ -213,11 +261,30 @@ fn without_comments(words: Vec<String>) -> Vec<String> {
     out
 }
 
-/// Parses `iptables -S FORWARD` output.
+/// A rule's target (`-j`/`-g` and its argument) from its comment-free
+/// words: the first `-j`/`-g` after `-A <chain>`. `iptables -S` prints
+/// every match before the target and a free-text match argument with a
+/// space quoted (one word), so only a match argument that is exactly `-j`
+/// or `-g` could mislead this; the kernel reference count check of
+/// [`ensure`] catches that (F-302).
+fn rule_target(words: &[&str]) -> Option<(bool, String)> {
+    let at = words
+        .iter()
+        .skip(2)
+        .position(|w| *w == "-j" || *w == "-g")?
+        + 2;
+    let target = words.get(at + 1)?;
+    Some((words.get(at) == Some(&"-g"), (*target).to_owned()))
+}
+
+/// Parses `iptables -S` output: the whole `filter` table (F-302: every
+/// chain's references to [`CHILD_CHAIN`]) or `iptables -S FORWARD`.
 #[must_use]
 pub fn parse_forward(text: &str) -> ForwardChain {
     let mut out = ForwardChain::default();
     let mut rule = 0_usize;
+    let mut per_chain: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
     let mut guards: Vec<usize> = Vec::new();
     for line in text.lines() {
         // F-275: quote-aware words with the comment match dropped, so a
@@ -226,26 +293,49 @@ pub fn parse_forward(text: &str) -> ForwardChain {
         let raw = rule_words(line);
         let words = without_comments(raw.clone());
         let t: Vec<&str> = words.iter().map(String::as_str).collect();
-        if t.starts_with(&["-A", "FORWARD"]) {
-            rule += 1;
-            let target = t
-                .iter()
-                .skip_while(|w| **w != "-j" && **w != "-g")
-                .nth(1)
-                .copied();
-            if target.is_some_and(is_filter_target) {
-                guards.push(rule);
-            }
+        if let ["-N", chain] = t.as_slice() {
+            out.chain_exists |= *chain == CHILD_CHAIN;
         }
-        match t.as_slice() {
-            ["-P", "FORWARD", policy] => out.policy_drop = *policy == "DROP",
-            ["-A", "FORWARD", "-j", target] if *target == CHILD_CHAIN => {
+        let (Some(&"-A"), Some(&chain)) = (t.first(), t.get(1)) else {
+            if let ["-P", "FORWARD", policy] = t.as_slice() {
+                out.policy_drop = *policy == "DROP";
+            }
+            continue;
+        };
+        let target = rule_target(&t);
+        if chain != "FORWARD" {
+            let n = per_chain.entry(chain.to_owned()).or_insert(0);
+            *n += 1;
+            if target.as_ref().is_some_and(|(_, name)| name == CHILD_CHAIN) {
+                out.other_refs.push(ChildJump {
+                    at: *n,
+                    spec: raw.get(1..).map(<[String]>::to_vec).unwrap_or_default(),
+                    goto: target.as_ref().is_some_and(|(g, _)| *g),
+                    unconditional: t.len() == 4,
+                });
+            }
+            continue;
+        }
+        rule += 1;
+        if target
+            .as_ref()
+            .is_some_and(|(_, name)| is_filter_target(name))
+        {
+            guards.push(rule);
+        }
+        if let Some((goto, name)) = &target {
+            if name == CHILD_CHAIN {
                 out.jumps_to_child = true;
                 out.child_jumps.push(ChildJump {
                     at: rule,
                     spec: raw.get(1..).map(<[String]>::to_vec).unwrap_or_default(),
+                    goto: *goto,
+                    unconditional: words.len() == 4,
                 });
+                continue;
             }
+        }
+        match t.as_slice() {
             ["-A", "FORWARD", "-j", "DROP"] | ["-A", "FORWARD", "-j", "REJECT", ..] => {
                 out.unconditional_drop = true;
                 out.first_drop_at.get_or_insert(rule);
@@ -352,7 +442,8 @@ pub fn plan(forward: &ForwardChain, child: Option<&str>, ranges: &[Ipv4Cidr]) ->
     } else {
         reason
     };
-    let repaired = !placed && (child.is_some() || forward.jumps_to_child);
+    let repaired =
+        !placed && (child.is_some() || forward.jumps_to_child || !forward.other_refs.is_empty());
     if !placed {
         cmds.extend(jump_cmds(forward));
     }
@@ -364,16 +455,23 @@ pub fn plan(forward: &ForwardChain, child: Option<&str>, ranges: &[Ipv4Cidr]) ->
 }
 
 /// Puts exactly one `-j` [`CHILD_CHAIN`] where F-270 wants it: every
-/// existing jump is deleted by its own exact spec ([`ChildJump::delete_cmd`];
-/// F-282: a commented one too), then one is inserted just before the first
-/// unconditional DROP/REJECT, or appended.
+/// reference in another chain of the `filter` table is deleted by its own
+/// exact spec ([`ChildJump::delete_cmd`]; F-282, F-302), and so is every
+/// FORWARD one (commented, packet-qualified, goto or duplicated) unless
+/// FORWARD already holds exactly the one well-placed managed jump; then
+/// one is inserted just before the first unconditional DROP/REJECT, or
+/// appended.
 fn jump_cmds(forward: &ForwardChain) -> Vec<Vec<String>> {
     let s = |v: &[&str]| v.iter().map(|&a| a.to_owned()).collect::<Vec<_>>();
     let mut cmds: Vec<Vec<String>> = forward
-        .child_jumps
+        .other_refs
         .iter()
         .map(ChildJump::delete_cmd)
         .collect();
+    if forward.forward_jump_good() {
+        return cmds;
+    }
+    cmds.extend(forward.child_jumps.iter().map(ChildJump::delete_cmd));
     match forward.first_drop_at {
         Some(d) => {
             let before = forward.child_jumps.iter().filter(|j| j.at < d).count();
@@ -386,14 +484,16 @@ fn jump_cmds(forward: &ForwardChain) -> Vec<Vec<String>> {
 }
 
 /// The `iptables` argument lists that remove every trace of [`CHILD_CHAIN`]
-/// given `iptables -S FORWARD` (`forward`) and whether the chain exists:
-/// each jump (by its exact spec, F-282), then flush and delete the chain.
+/// given `iptables -S` (`forward`) and whether the chain exists: each
+/// reference in the `filter` table (by its exact spec, F-282, F-302), then
+/// flush and delete the chain.
 #[must_use]
 pub fn removal_cmds(forward: &ForwardChain, chain_exists: bool) -> Vec<Vec<String>> {
     let s = |v: &[&str]| v.iter().map(|&a| a.to_owned()).collect::<Vec<_>>();
     let mut cmds: Vec<Vec<String>> = forward
         .child_jumps
         .iter()
+        .chain(&forward.other_refs)
         .map(ChildJump::delete_cmd)
         .collect();
     if chain_exists {
@@ -416,13 +516,58 @@ pub enum Outcome {
     Applied {
         /// [`Plan::Apply`]'s reason.
         reason: &'static str,
-        /// [`Plan::Apply`]'s `repaired` (F-284: logged at WARN).
+        /// [`Plan::Apply`]'s `repaired` (F-284: logged at WARN), or (F-305)
+        /// this process installed the chain before and it is gone.
         repaired: bool,
+    },
+    /// F-302: the references to [`CHILD_CHAIN`] could not be verified
+    /// within [`ATTEMPTS`] passes, so its accepts were flushed (fail
+    /// closed; logged at ERROR).
+    FailedClosed {
+        /// What could not be verified, and whether the flush worked.
+        detail: String,
     },
 }
 
-fn iptables(args: &[String]) -> std::io::Result<std::process::Output> {
-    iptables_with("iptables", args)
+/// Read-plan-apply-verify rounds [`ensure`] tries before it fails closed
+/// (F-302: a table another tool rewrites meanwhile is re-read, not trusted).
+pub const ATTEMPTS: usize = 3;
+
+/// One `iptables` run: success, stdout, stderr.
+#[derive(Clone, Debug, Default)]
+pub struct Run {
+    /// Exit status 0.
+    pub ok: bool,
+    /// Standard output.
+    pub stdout: String,
+    /// Standard error.
+    pub stderr: String,
+}
+
+/// Runs `iptables` argument lists (without `-w`). The real one is
+/// [`Tool`]; the unit tests use a model of the `filter` table.
+pub trait Iptables {
+    /// Runs one command.
+    ///
+    /// # Errors
+    /// The binary could not be run (`NotFound`: no such tool).
+    fn run(&mut self, args: &[String]) -> std::io::Result<Run>;
+}
+
+/// An `iptables` binary (`iptables`, `iptables-nft`, `iptables-legacy`):
+/// every read and mutation passes `-w`, waiting for the xtables lock.
+#[derive(Clone, Copy, Debug)]
+pub struct Tool<'a>(pub &'a str);
+
+impl Iptables for Tool<'_> {
+    fn run(&mut self, args: &[String]) -> std::io::Result<Run> {
+        let o = iptables_with(self.0, args)?;
+        Ok(Run {
+            ok: o.status.success(),
+            stdout: String::from_utf8_lossy(&o.stdout).into_owned(),
+            stderr: String::from_utf8_lossy(&o.stderr).into_owned(),
+        })
+    }
 }
 
 fn iptables_with(tool: &str, args: &[String]) -> std::io::Result<std::process::Output> {
@@ -433,15 +578,103 @@ fn iptables_with(tool: &str, args: &[String]) -> std::io::Result<std::process::O
         .output()
 }
 
-fn iptables_s(chain: &str) -> std::io::Result<std::process::Output> {
-    iptables(&["-S".to_owned(), chain.to_owned()])
+/// The kernel's reference count of `chain` from `iptables -L <chain> -n`:
+/// its first line, `Chain <chain> (<N> references)` (iptables-nft and
+/// iptables-legacy alike). Anything else is `None`, which [`ensure`] treats
+/// as unverified, never as a count (F-302).
+#[must_use]
+pub fn parse_refcount(chain: &str, list: &str) -> Option<usize> {
+    let rest = list.lines().next()?.strip_prefix("Chain ")?;
+    let rest = rest.strip_prefix(chain)?.strip_prefix(" (")?;
+    let n = rest.strip_suffix(" references)")?;
+    if n.is_empty() || !n.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    n.parse().ok()
 }
+
+/// One read of the `filter` table: `iptables -S` parsed, [`CHILD_CHAIN`]'s
+/// own `-S` lines and, when it exists, the kernel's reference count.
+#[derive(Clone, Debug)]
+struct Observed {
+    fwd: ForwardChain,
+    /// `iptables -S RUSTKUBE-FORWARD` lines, `None` without the chain.
+    child: Option<String>,
+    /// [`parse_refcount`]; `Some(0)` without the chain.
+    kernel_refs: Option<usize>,
+}
+
+impl Observed {
+    /// The parse and the kernel agree on the number of references.
+    fn consistent(&self) -> bool {
+        self.kernel_refs == Some(self.fwd.references())
+    }
+}
+
+fn run_ok(ipt: &mut impl Iptables, args: &[String]) -> Result<Run, String> {
+    let out = ipt
+        .run(args)
+        .map_err(|e| format!("iptables {}: {e}", args.join(" ")))?;
+    if out.ok {
+        Ok(out)
+    } else {
+        Err(format!(
+            "iptables {}: {}",
+            args.join(" "),
+            out.stderr.trim()
+        ))
+    }
+}
+
+/// Reads the `filter` table (`Ok(None)`: no such tool).
+fn observe(ipt: &mut impl Iptables) -> Result<Option<Observed>, String> {
+    let all = match ipt.run(&["-S".to_owned()]) {
+        Ok(o) if o.ok => o.stdout,
+        Ok(o) => return Err(format!("iptables -S: {}", o.stderr.trim())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(format!("iptables -S: {e}")),
+    };
+    let fwd = parse_forward(&all);
+    if !fwd.chain_exists {
+        return Ok(Some(Observed {
+            fwd,
+            child: None,
+            kernel_refs: Some(0),
+        }));
+    }
+    let own = |l: &&str| {
+        l.strip_prefix("-N ")
+            .or_else(|| l.strip_prefix("-A "))
+            .is_some_and(|r| r.split_whitespace().next() == Some(CHILD_CHAIN))
+    };
+    let mut child = String::new();
+    for line in all.lines().filter(own) {
+        child.push_str(line);
+        child.push('\n');
+    }
+    let list = ["-L", CHILD_CHAIN, "-n"].map(str::to_owned);
+    let kernel_refs = ipt
+        .run(&list)
+        .ok()
+        .filter(|o| o.ok)
+        .and_then(|o| parse_refcount(CHILD_CHAIN, &o.stdout));
+    Ok(Some(Observed {
+        fwd,
+        child: Some(child),
+        kernel_refs,
+    }))
+}
+
+/// F-305: this process installed [`CHILD_CHAIN`] (a later pass that finds
+/// it and every jump gone is a repair, logged at WARN; after a restart the
+/// flag is false and a missing chain is a first install, logged at INFO).
+static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// Adds (or refreshes) the pod-range accepts in the host FORWARD chain when
 /// it drops forwarded traffic ([`plan`]); blocking (runs `iptables`).
 ///
 /// # Errors
-/// The failing `iptables` command and its stderr.
+/// An `iptables` read failed (the table could not be listed).
 pub fn ensure(ranges: &[Ipv4Cidr]) -> Result<Outcome, String> {
     // F-273: the node network pass and its between-pass recheck never
     // interleave their read-plan-apply sequences.
@@ -449,52 +682,107 @@ pub fn ensure(ranges: &[Ipv4Cidr]) -> Result<Outcome, String> {
     let _serial = SERIAL
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
+    ensure_with(&mut Tool("iptables"), ranges, &INSTALLED)
+}
+
+/// [`ensure`] through `ipt` (F-302): read the `filter` table; when the
+/// parsed references to [`CHILD_CHAIN`] match the kernel's count, plan and
+/// apply; then re-read and require exactly the one managed jump, well
+/// placed, current accepts and a kernel count of 1. A round that cannot be
+/// verified (count mismatch or unreadable, a failed command, a table
+/// changed meanwhile) is retried; after [`ATTEMPTS`] the accepts are
+/// flushed ([`Outcome::FailedClosed`]).
+///
+/// # Errors
+/// An `iptables -S` read failed.
+pub fn ensure_with(
+    ipt: &mut impl Iptables,
+    ranges: &[Ipv4Cidr],
+    installed: &std::sync::atomic::AtomicBool,
+) -> Result<Outcome, String> {
     let ranges = crate::pod_masq::normalize(ranges);
-    let fwd = match iptables_s("FORWARD") {
-        Ok(o) if o.status.success() => parse_forward(&String::from_utf8_lossy(&o.stdout)),
-        Ok(o) => {
-            return Err(format!(
-                "iptables -S FORWARD: {}",
-                String::from_utf8_lossy(&o.stderr).trim()
-            ));
+    let mut problems: Vec<String> = Vec::new();
+    for _ in 0..ATTEMPTS {
+        let Some(obs) = observe(ipt)? else {
+            return Ok(Outcome::NoIptables);
+        };
+        if !obs.consistent() {
+            problems.push(unverified(&obs));
+            continue;
         }
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Outcome::NoIptables),
-        Err(e) => return Err(format!("iptables -S FORWARD: {e}")),
-    };
-    let child = iptables_s(CHILD_CHAIN)
-        .ok()
-        .filter(|o| o.status.success())
-        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned());
-    match plan(&fwd, child.as_deref(), &ranges) {
-        Plan::NotNeeded => Ok(Outcome::NotNeeded),
-        Plan::Unchanged => Ok(Outcome::Unchanged),
-        Plan::Apply {
-            reason,
-            cmds,
-            repaired,
-        } => {
-            for cmd in &cmds {
-                let out = iptables(cmd).map_err(|e| format!("iptables {}: {e}", cmd.join(" ")))?;
-                if !out.status.success() {
-                    return Err(format!(
-                        "iptables {}: {}",
-                        cmd.join(" "),
-                        String::from_utf8_lossy(&out.stderr).trim()
-                    ));
-                }
+        let (reason, cmds, repaired) = match plan(&obs.fwd, obs.child.as_deref(), &ranges) {
+            Plan::NotNeeded => return Ok(Outcome::NotNeeded),
+            Plan::Unchanged => {
+                installed.store(true, std::sync::atomic::Ordering::Relaxed);
+                return Ok(Outcome::Unchanged);
             }
-            Ok(Outcome::Applied { reason, repaired })
+            Plan::Apply {
+                reason,
+                cmds,
+                repaired,
+            } => (reason, cmds, repaired),
+        };
+        // F-305: everything of ours vanished after this process installed
+        // it (a firewall replaced the whole table): a repair.
+        let repaired = repaired
+            || (installed.load(std::sync::atomic::Ordering::Relaxed)
+                && !obs.fwd.jump_well_placed());
+        if let Some(e) = cmds.iter().find_map(|cmd| run_ok(ipt, cmd).err()) {
+            problems.push(e);
+            continue;
         }
+        let Some(after) = observe(ipt)? else {
+            return Ok(Outcome::NoIptables);
+        };
+        if after.consistent()
+            && plan(&after.fwd, after.child.as_deref(), &ranges) == Plan::Unchanged
+        {
+            installed.store(true, std::sync::atomic::Ordering::Relaxed);
+            return Ok(Outcome::Applied { reason, repaired });
+        }
+        problems.push(unverified(&after));
     }
+    let flushed = if observe(ipt)?.is_some_and(|o| o.fwd.chain_exists) {
+        match run_ok(ipt, &["-F", CHILD_CHAIN].map(str::to_owned)) {
+            Ok(_) => "its accepts were flushed".to_owned(),
+            Err(e) => format!("flushing its accepts failed too: {e}"),
+        }
+    } else {
+        "the chain does not exist".to_owned()
+    };
+    Ok(Outcome::FailedClosed {
+        detail: format!("{}; {flushed}", problems.join("; ")),
+    })
+}
+
+/// Why a read of the `filter` table does not verify (F-302).
+fn unverified(obs: &Observed) -> String {
+    let parsed: Vec<String> = obs
+        .fwd
+        .child_jumps
+        .iter()
+        .chain(&obs.fwd.other_refs)
+        .map(|j| format!("-A {}", j.spec.join(" ")))
+        .collect();
+    let kernel = obs
+        .kernel_refs
+        .map_or_else(|| "unreadable".to_owned(), |n| n.to_string());
+    format!(
+        "filter-table references to {CHILD_CHAIN}: kernel count {kernel}, parsed {} [{}]",
+        parsed.len(),
+        parsed.join(" | ")
+    )
 }
 
 /// `true` when FORWARD needs a full [`ensure`] pass now rather than at the
 /// next resync (F-273): our jump is there but no longer well placed (a
 /// filtering rule was appended after it, ufw re-appended its jumps), or
 /// there is none while FORWARD drops pod traffic that nothing accepts.
+/// F-302: any reference to [`CHILD_CHAIN`] in the `filter` table other
+/// than the one well-placed managed jump is drift too.
 #[must_use]
 pub fn drifted(forward: &ForwardChain, ranges: &[Ipv4Cidr]) -> bool {
-    if forward.jumps_to_child {
+    if forward.jumps_to_child || !forward.other_refs.is_empty() {
         !forward.jump_well_placed()
     } else {
         forward.blocking_reason().is_some() && !forward.covers(ranges)
@@ -502,19 +790,19 @@ pub fn drifted(forward: &ForwardChain, ranges: &[Ipv4Cidr]) -> bool {
 }
 
 /// The cheap check the node network runs every [`RECHECK`] between
-/// full passes (blocking: one `iptables -S FORWARD`): [`ensure_logged`]
-/// only when FORWARD [`drifted`]. No `iptables`, or an empty `ranges`:
-/// nothing to do.
+/// full passes (blocking: `iptables -S`, plus `iptables -L RUSTKUBE-FORWARD
+/// -n` when the chain exists): [`ensure_logged`] only when FORWARD
+/// [`drifted`] or the kernel's reference count disagrees with the parse
+/// (F-302). No `iptables`, or an empty `ranges`: nothing to do.
 pub fn recheck_logged(ranges: &[Ipv4Cidr]) {
     let normalized = crate::pod_masq::normalize(ranges);
     if normalized.is_empty() {
         return;
     }
-    let fwd = match iptables_s("FORWARD") {
-        Ok(o) if o.status.success() => parse_forward(&String::from_utf8_lossy(&o.stdout)),
-        _ => return,
+    let Ok(Some(obs)) = observe(&mut Tool("iptables")) else {
+        return;
     };
-    if drifted(&fwd, &normalized) {
+    if !obs.consistent() || drifted(&obs.fwd, &normalized) {
         ensure_logged(ranges);
     }
 }
@@ -526,16 +814,15 @@ pub fn recheck_logged(ranges: &[Ipv4Cidr]) {
 /// # Errors
 /// The failing `iptables` command and its stderr.
 pub fn remove(tool: &str) -> Result<bool, String> {
-    let s_of = |chain: &str| {
-        iptables_with(tool, &["-S".to_owned(), chain.to_owned()])
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-    };
-    let Some(fwd) = s_of("FORWARD") else {
+    let Some(all) = iptables_with(tool, &["-S".to_owned()])
+        .ok()
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+    else {
         return Ok(false);
     };
-    let cmds = removal_cmds(&parse_forward(&fwd), s_of(CHILD_CHAIN).is_some());
+    let fwd = parse_forward(&all);
+    let cmds = removal_cmds(&fwd, fwd.chain_exists);
     for cmd in &cmds {
         let out = iptables_with(tool, cmd).map_err(|e| format!("{tool} {}: {e}", cmd.join(" ")))?;
         if !out.status.success() {
@@ -620,7 +907,7 @@ pub enum ForwardProbe {
 #[must_use]
 pub fn probe(ranges: &[Ipv4Cidr]) -> ForwardProbe {
     let ranges = crate::pod_masq::normalize(ranges);
-    let fwd = iptables_s("FORWARD")
+    let fwd = iptables_with("iptables", &["-S".to_owned()])
         .ok()
         .filter(|o| o.status.success())
         .map(|o| parse_forward(&String::from_utf8_lossy(&o.stdout)));
@@ -743,6 +1030,34 @@ pub fn ensure_logged(ranges: &[Ipv4Cidr]) {
                 } else {
                     crate::log::info("node-network", "forward_accept", line);
                 }
+            }
+        }
+        Ok(Outcome::FailedClosed { detail }) => {
+            // Every RECHECK retries; say it once per window, with a count.
+            static UNVERIFIED: std::sync::Mutex<RepeatLimit> =
+                std::sync::Mutex::new(RepeatLimit::new());
+            let admitted = UNVERIFIED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .admit(detail, std::time::Instant::now(), APPLIED_LOG_EVERY);
+            if let Some(repeats) = admitted {
+                crate::log::error(
+                    "node-network",
+                    "forward_accept_unverified",
+                    format!(
+                        "chain={CHILD_CHAIN} ranges={shown} repeats={repeats} error={} detail={}",
+                        crate::log::quote_value(detail),
+                        crate::log::quote_value(
+                            "the iptables filter table's references to the pod-accept chain \
+                             could not be verified (one unconditional FORWARD jump after the \
+                             host's filters, kernel reference count 1), so its accepts were \
+                             removed rather than risk accepting pod traffic ahead of a deny: \
+                             pod traffic through this node is dropped until a pass verifies; \
+                             delete the extra references to it (iptables -S | grep -- \
+                             RUSTKUBE-FORWARD)"
+                        ),
+                    ),
+                );
             }
         }
         Ok(_) => {}
@@ -1285,15 +1600,30 @@ mod tests {
         assert!(first.starts_with("outcome=applied ") && !first.contains("drifted"));
     }
 
-    /// A model of the iptables `filter` FORWARD chain and [`CHILD_CHAIN`]
-    /// for the F-282/F-283 matrix: rules are argument lists (unquoted, as
-    /// [`rule_words`] reads them), `-D` deletes the first rule whose spec is
-    /// exactly the given one, as the kernel does, and fails otherwise.
-    #[derive(Clone, Debug)]
+    /// A model of the iptables `filter` table for the F-282/F-283/F-302
+    /// matrices: FORWARD, [`CHILD_CHAIN`] and other user chains, rules as
+    /// argument lists (unquoted, as [`rule_words`] reads them); `-D`
+    /// deletes the first rule whose spec is exactly the given one, as the
+    /// kernel does, and fails otherwise; `-L RUSTKUBE-FORWARD -n` reports
+    /// the true reference count ([`Sim::true_target`], independent of
+    /// [`parse_forward`]).
+    #[derive(Clone, Debug, Default)]
     struct Sim {
         policy_drop: bool,
         forward: Vec<Vec<String>>,
         child: Option<Vec<Vec<String>>>,
+        /// Other user chains of the table, with their rules.
+        others: Vec<(String, Vec<Vec<String>>)>,
+        /// References to [`CHILD_CHAIN`] the `-S` output does not show
+        /// (a parser miss, as the kernel would still count them).
+        hidden_refs: usize,
+        /// Replaces the `-L` header line (an unreadable count).
+        header: Option<String>,
+        /// A rule (spec) another tool appends to FORWARD right after our
+        /// first jump insert (a reload racing the pass).
+        interfere: Option<Vec<String>>,
+        /// A spec whose `-D` fails (an argv that does not round-trip).
+        undeletable: Option<Vec<String>>,
     }
 
     /// `iptables -S` quoting: a word with a space, quote or backslash (or
@@ -1313,15 +1643,14 @@ mod tests {
         out
     }
 
+    fn words_of(chain: &str, rule: &str) -> Vec<String> {
+        let w = rule_words(&format!("-A {chain} {rule}"));
+        w.get(1..).map(<[String]>::to_vec).unwrap_or_default()
+    }
+
     impl Sim {
         fn new(policy_drop: bool, rules: &[&str], child: Option<&[Ipv4Cidr]>) -> Self {
-            let forward = rules
-                .iter()
-                .map(|r| {
-                    let w = rule_words(&format!("-A FORWARD {r}"));
-                    w.get(1..).map(<[String]>::to_vec).unwrap_or_default()
-                })
-                .collect();
+            let forward = rules.iter().map(|r| words_of("FORWARD", r)).collect();
             let child = child.map(|ranges| {
                 child_rules(ranges)
                     .iter()
@@ -1332,31 +1661,69 @@ mod tests {
                 policy_drop,
                 forward,
                 child,
+                ..Self::default()
             }
         }
 
-        fn forward_s(&self) -> String {
+        /// Adds a user chain with these rules (after `-A <name>`).
+        fn with_chain(mut self, name: &str, rules: &[&str]) -> Self {
+            let rules = rules.iter().map(|r| words_of(name, r)).collect();
+            self.others.push((name.to_owned(), rules));
+            self
+        }
+
+        /// The target a kernel would hold: the word after the *last*
+        /// `-j`/`-g` (target options never are one in these shapes; a
+        /// match argument can be, `--comment -j`).
+        fn true_target(rule: &[String]) -> Option<&str> {
+            let at = rule.iter().rposition(|w| w == "-j" || w == "-g")?;
+            rule.get(at + 1).map(String::as_str)
+        }
+
+        fn all_rules(&self) -> impl Iterator<Item = &Vec<String>> {
+            self.forward
+                .iter()
+                .chain(self.others.iter().flat_map(|(_, r)| r))
+                .chain(self.child.iter().flatten())
+        }
+
+        fn refcount(&self) -> usize {
+            self.all_rules()
+                .filter(|r| Self::true_target(r) == Some(CHILD_CHAIN))
+                .count()
+                + self.hidden_refs
+        }
+
+        /// Every rule that is not a reference, per chain in order: what a
+        /// pass must never change (F-302 lookalikes included).
+        fn non_refs(&self) -> Vec<Vec<String>> {
+            self.all_rules()
+                .filter(|r| Self::true_target(r) != Some(CHILD_CHAIN))
+                .filter(|r| r.first().is_none_or(|c| c != CHILD_CHAIN))
+                .cloned()
+                .collect()
+        }
+
+        fn s_all(&self) -> String {
             let policy = if self.policy_drop { "DROP" } else { "ACCEPT" };
-            let mut out = format!("-P FORWARD {policy}\n");
-            for r in &self.forward {
+            let mut out = format!("-P INPUT ACCEPT\n-P FORWARD {policy}\n-P OUTPUT ACCEPT\n");
+            for (name, _) in &self.others {
+                out.push_str("-N ");
+                out.push_str(name);
+                out.push('\n');
+            }
+            if self.child.is_some() {
+                out.push_str("-N ");
+                out.push_str(CHILD_CHAIN);
+                out.push('\n');
+            }
+            for r in self.all_rules() {
                 let words: Vec<String> = r.iter().map(|w| quote_word(w)).collect();
                 out.push_str("-A ");
                 out.push_str(&words.join(" "));
                 out.push('\n');
             }
             out
-        }
-
-        fn child_s(&self) -> Option<String> {
-            self.child.as_ref().map(|rules| {
-                let mut out = format!("-N {CHILD_CHAIN}\n");
-                for r in rules {
-                    out.push_str("-A ");
-                    out.push_str(&r.join(" "));
-                    out.push('\n');
-                }
-                out
-            })
         }
 
         fn chain_mut(&mut self, name: &str) -> Result<&mut Vec<Vec<String>>, String> {
@@ -1366,7 +1733,12 @@ mod tests {
                     .child
                     .as_mut()
                     .ok_or_else(|| format!("{CHILD_CHAIN}: no chain/target/match by that name")),
-                n => Err(format!("{n}: unexpected chain")),
+                n => self
+                    .others
+                    .iter_mut()
+                    .find(|(c, _)| c == n)
+                    .map(|(_, r)| r)
+                    .ok_or_else(|| format!("{n}: no chain/target/match by that name")),
             }
         }
 
@@ -1382,11 +1754,7 @@ mod tests {
                 }
                 ["-F", c] if *c == CHILD_CHAIN => self.chain_mut(c)?.clear(),
                 ["-X", c] if *c == CHILD_CHAIN => {
-                    if self
-                        .forward
-                        .iter()
-                        .any(|r| r.last().is_some_and(|t| t == c))
-                    {
+                    if self.refcount() > 0 {
                         return Err("Too many links".to_owned());
                     }
                     self.child.take().ok_or("no such chain")?;
@@ -1397,6 +1765,9 @@ mod tests {
                 }
                 ["-D", c, ..] => {
                     let rule = spec();
+                    if self.undeletable.as_ref() == Some(&rule) {
+                        return Err("Bad rule (does a matching rule exist in that chain?)".into());
+                    }
                     let chain = self.chain_mut(c)?;
                     let at = chain.iter().position(|r| *r == rule).ok_or_else(|| {
                         format!(
@@ -1417,23 +1788,20 @@ mod tests {
                 }
                 _ => return Err(format!("unexpected command {cmd:?}")),
             }
+            let jump_added = matches!(words.as_slice(), ["-A" | "-I", "FORWARD", ..])
+                && words.last() == Some(&CHILD_CHAIN);
+            if jump_added {
+                if let Some(rule) = self.interfere.take() {
+                    self.forward.push(rule);
+                }
+            }
             Ok(())
         }
 
-        /// [`ensure`] against this model: the plan's commands, each of
-        /// which must succeed.
-        fn ensure(&mut self, ranges: &[Ipv4Cidr]) -> Result<Plan, String> {
-            let p = plan(
-                &parse_forward(&self.forward_s()),
-                self.child_s().as_deref(),
-                ranges,
-            );
-            if let Plan::Apply { cmds, .. } = &p {
-                for cmd in cmds {
-                    self.apply(cmd)?;
-                }
-            }
-            Ok(p)
+        /// [`ensure_with`] against this model, as a process that never
+        /// installed the chain before.
+        fn ensure(&mut self, ranges: &[Ipv4Cidr]) -> Result<Outcome, String> {
+            ensure_with(self, ranges, &std::sync::atomic::AtomicBool::new(false))
         }
 
         /// A rule's words without its comment match (independent of
@@ -1510,11 +1878,16 @@ mod tests {
             Ok(())
         }
 
-        /// Once our chain exists: exactly one jump, after every reachable
-        /// non-ACCEPT rule and before the first unconditional deny.
+        /// Once our chain exists: exactly one reference in the whole table
+        /// (F-302, the kernel's count), the managed jump (`-j`, nothing but
+        /// comments besides), after every reachable non-ACCEPT rule and
+        /// before the first unconditional deny.
         fn placement(&self) -> Result<(), String> {
             if self.child.is_none() {
                 return Ok(());
+            }
+            if self.refcount() != 1 {
+                return Err(format!("{} references in the table", self.refcount()));
             }
             let first_deny = self
                 .forward
@@ -1529,16 +1902,13 @@ mod tests {
                 .map(|(i, _)| i)
                 .collect();
             let [jump] = jumps.as_slice() else {
-                return Err(format!("{} jumps", jumps.len()));
+                return Err(format!("{} unconditional jumps", jumps.len()));
             };
             if first_deny < *jump {
                 return Err("the jump is after the first unconditional deny".to_owned());
             }
             let guard_after = self.forward.iter().enumerate().any(|(i, r)| {
-                let target = Self::bare(r)
-                    .into_iter()
-                    .skip_while(|w| *w != "-j" && *w != "-g")
-                    .nth(1);
+                let target = Self::true_target(r);
                 i > *jump
                     && i < first_deny
                     && target.is_some_and(|t| t != "ACCEPT" && t != CHILD_CHAIN)
@@ -1547,6 +1917,44 @@ mod tests {
                 return Err("a reachable filtering rule follows the jump".to_owned());
             }
             Ok(())
+        }
+    }
+
+    impl Iptables for Sim {
+        fn run(&mut self, args: &[String]) -> std::io::Result<Run> {
+            let words: Vec<&str> = args.iter().map(String::as_str).collect();
+            let ok = |stdout: String| Run {
+                ok: true,
+                stdout,
+                stderr: String::new(),
+            };
+            let fail = |stderr: String| Run {
+                ok: false,
+                stdout: String::new(),
+                stderr,
+            };
+            Ok(match words.as_slice() {
+                ["-S"] => ok(self.s_all()),
+                ["-L", c, "-n"] if *c == CHILD_CHAIN => match &self.child {
+                    None => fail("iptables: No chain/target/match by that name.".to_owned()),
+                    Some(rules) => {
+                        let header = self.header.clone().unwrap_or_else(|| {
+                            format!("Chain {CHILD_CHAIN} ({} references)", self.refcount())
+                        });
+                        let mut out = format!(
+                            "{header}\ntarget     prot opt source               destination\n"
+                        );
+                        for _ in rules {
+                            out.push_str("ACCEPT     all  --  0.0.0.0/0            0.0.0.0/0\n");
+                        }
+                        ok(out)
+                    }
+                },
+                _ => match self.apply(args) {
+                    Ok(()) => ok(String::new()),
+                    Err(e) => fail(e),
+                },
+            })
         }
     }
 
@@ -1647,35 +2055,47 @@ mod tests {
         out
     }
 
-    /// One F-282/F-283 matrix shape: the recheck sees ([`drifted`]) a start
-    /// whose pod traffic is dropped or whose jump is misplaced; one pass on
-    /// the model applies every command (deletes included) and ends with
-    /// [`Sim::traffic`] and [`Sim::placement`] held; a second pass changes
-    /// nothing and nothing has drifted; F-284's `repaired` is set exactly
-    /// for a drifted jump; uninstall applies and leaves no trace.
-    fn f282_check_shape(start: &Sim, ranges: &[Ipv4Cidr]) {
-        let shape = format!("{}{:?}", start.forward_s(), start.child_s());
-        let fwd = parse_forward(&start.forward_s());
-        if start.traffic(ranges).is_err() || (fwd.jumps_to_child && start.placement().is_err()) {
+    /// One F-282/F-283/F-302 matrix shape: the recheck sees ([`drifted`])
+    /// a start whose pod traffic is dropped or whose references are wrong;
+    /// one [`ensure_with`] pass on the model applies and verifies (never
+    /// fails closed) and ends with [`Sim::traffic`] and [`Sim::placement`]
+    /// held (one reference in the whole table) and every rule that is not
+    /// a reference unchanged; a second pass changes nothing and nothing has
+    /// drifted; F-284's `repaired` is set exactly for drifted references;
+    /// uninstall applies and leaves no reference, every other rule intact.
+    fn check_shape(start: &Sim, ranges: &[Ipv4Cidr]) {
+        let shape = start.s_all();
+        let fwd = parse_forward(&shape);
+        let refs_wrong =
+            (fwd.jumps_to_child || !fwd.other_refs.is_empty()) && start.placement().is_err();
+        if start.traffic(ranges).is_err() || refs_wrong {
             assert!(
                 drifted(&fwd, ranges),
-                "F-283: the recheck must see {:?} / {:?}:\n{shape}",
+                "F-283/F-302: the recheck must see {:?} / {:?}:\n{shape}",
                 start.traffic(ranges),
                 start.placement()
             );
         }
         let mut sim = start.clone();
-        let p = sim
+        let out = sim
             .ensure(ranges)
-            .unwrap_or_else(|e| panic!("F-282: every command must apply: {e}\n{shape}"));
+            .unwrap_or_else(|e| panic!("F-282: every read must work: {e}\n{shape}"));
+        if let Outcome::FailedClosed { detail } = &out {
+            panic!("F-302: a well-formed shape must verify: {detail}\nstart:\n{shape}");
+        }
         if let Err(e) = sim.traffic(ranges).and_then(|()| sim.placement()) {
             panic!(
-                "F-282/F-283 invariant broken after a pass: {e}\nplan {p:?}\nstart:\n{shape}\n\
-                 end:\n{}",
-                sim.forward_s()
+                "F-282/F-283/F-302 invariant broken after a pass: {e}\n{out:?}\nstart:\n\
+                 {shape}\nend:\n{}",
+                sim.s_all()
             );
         }
-        if let Plan::Apply { repaired, .. } = &p {
+        assert_eq!(
+            sim.non_refs(),
+            start.non_refs(),
+            "F-302: a pass changed a rule that is not a reference:\n{shape}"
+        );
+        if let Outcome::Applied { repaired, .. } = &out {
             assert_eq!(
                 *repaired,
                 start.child.is_some() && !fwd.jump_well_placed(),
@@ -1684,30 +2104,31 @@ mod tests {
         }
         let again = sim.clone().ensure(ranges);
         assert!(
-            matches!(again, Ok(Plan::Unchanged | Plan::NotNeeded)),
+            matches!(again, Ok(Outcome::Unchanged | Outcome::NotNeeded)),
             "a second pass must change nothing: {again:?}\n{}",
-            sim.forward_s()
+            sim.s_all()
         );
         assert!(
-            !drifted(&parse_forward(&sim.forward_s()), ranges),
+            !drifted(&parse_forward(&sim.s_all()), ranges),
             "no drift after a pass:\n{}",
-            sim.forward_s()
+            sim.s_all()
         );
         let mut gone = sim.clone();
-        let cmds = removal_cmds(&parse_forward(&gone.forward_s()), gone.child.is_some());
+        let cmds = removal_cmds(&parse_forward(&gone.s_all()), gone.child.is_some());
         for cmd in cmds {
             gone.apply(&cmd)
                 .unwrap_or_else(|e| panic!("F-282: removal must apply: {e}\n{shape}"));
         }
         assert!(
-            gone.child.is_none() && !gone.forward_s().contains(CHILD_CHAIN),
+            gone.child.is_none() && gone.refcount() == 0,
             "{}",
-            gone.forward_s()
+            gone.s_all()
         );
+        assert_eq!(gone.non_refs(), start.non_refs(), "uninstall: {shape}");
     }
 
     /// F-282/F-283 (rc11 Astra RC11-01/02), systematically: every shape of
-    /// [`f282_shapes`] passes [`f282_check_shape`].
+    /// [`f282_shapes`] passes [`check_shape`].
     #[test]
     fn f282_f283_every_forward_shape_ends_placed_with_pod_traffic_accepted() {
         let ranges = [cidr("10.244.0.0/16")];
@@ -1715,10 +2136,140 @@ mod tests {
         for (policy_drop, rules, child) in &shapes {
             let rules: Vec<&str> = rules.iter().map(String::as_str).collect();
             let start = Sim::new(*policy_drop, &rules, child.then_some(&ranges[..]));
-            f282_check_shape(&start, &ranges);
+            check_shape(&start, &ranges);
         }
         println!("F-282/F-283 matrix: {} shapes", shapes.len());
         assert!(shapes.len() > 1000, "{}", shapes.len());
+    }
+
+    /// The well-placed managed jump in a DROP-policy FORWARD with our
+    /// accepts: the state a verified pass leaves.
+    fn f302_verified() -> Sim {
+        let ranges = [cidr("10.244.0.0/16")];
+        Sim::new(
+            true,
+            &["-j DOCKER-USER", "-j RUSTKUBE-FORWARD"],
+            Some(&ranges),
+        )
+        .with_chain("DOCKER-USER", &["-j RETURN"])
+    }
+
+    /// F-302: the kernel count is the safety net. An unreadable or missing
+    /// `(N references)` header, or a count the parse does not explain (a
+    /// reference the parser cannot see), fails closed: the accepts are
+    /// flushed and no reference is touched.
+    #[test]
+    fn f302_unverifiable_references_fail_closed() {
+        let ranges = [cidr("10.244.0.0/16")];
+        let headers = [
+            Some("Chain RUSTKUBE-FORWARD (one references)"),
+            Some("Chain RUSTKUBE-FORWARD (1 reference)"),
+            Some("Chain RUSTKUBE-FORWARD"),
+            Some(""),
+            Some("Chain RUSTKUBE-FORWARD-X (1 references)"),
+            Some("Chain RUSTKUBE-FORWARD (-1 references)"),
+            None,
+        ];
+        for header in headers {
+            let mut sim = f302_verified();
+            match header {
+                Some(h) => sim.header = Some(h.to_owned()),
+                // A count the parse does not explain.
+                None => sim.hidden_refs = 1,
+            }
+            let forward = sim.forward.clone();
+            let out = sim.ensure(&ranges).unwrap();
+            let Outcome::FailedClosed { detail } = &out else {
+                panic!("F-302: {header:?} must fail closed, got {out:?}");
+            };
+            assert!(detail.contains("flushed"), "{detail}");
+            assert_eq!(sim.child.as_deref(), Some(&[][..]), "accepts flushed");
+            assert_eq!(sim.forward, forward, "no reference touched: {header:?}");
+        }
+        // The same model with a readable count verifies.
+        let mut ok = f302_verified();
+        assert_eq!(ok.ensure(&ranges), Ok(Outcome::Unchanged));
+        assert_eq!(
+            parse_refcount(CHILD_CHAIN, "Chain RUSTKUBE-FORWARD (12 references)\nx"),
+            Some(12)
+        );
+    }
+
+    /// F-302: a table another tool rewrites between our read and our
+    /// mutations is re-read and fixed, not reported as done; a delete
+    /// whose argv does not round-trip fails closed after [`ATTEMPTS`].
+    #[test]
+    fn f302_a_changed_table_is_retried_and_a_stuck_delete_fails_closed() {
+        let ranges = [cidr("10.244.0.0/16")];
+        let mut sim = Sim::new(true, &["-s 10.0.0.0/8 -j RUSTKUBE-FORWARD"], Some(&ranges));
+        sim.interfere = Some(words_of("FORWARD", "-j ufw-after-forward"));
+        let out = sim.ensure(&ranges).unwrap();
+        assert!(matches!(out, Outcome::Applied { .. }), "{out:?}");
+        assert!(sim.interfere.is_none(), "the race happened");
+        sim.placement().unwrap();
+        assert!(
+            sim.s_all()
+                .contains("-A FORWARD -j ufw-after-forward\n-A FORWARD -j RUSTKUBE-FORWARD"),
+            "the jump follows the rule appended meanwhile:\n{}",
+            sim.s_all()
+        );
+
+        let mut stuck = Sim::new(true, &["-s 10.0.0.0/8 -j RUSTKUBE-FORWARD"], Some(&ranges));
+        stuck.undeletable = Some(words_of("FORWARD", "-s 10.0.0.0/8 -j RUSTKUBE-FORWARD"));
+        let out = stuck.ensure(&ranges).unwrap();
+        let Outcome::FailedClosed { detail } = &out else {
+            panic!("a stuck delete must fail closed: {out:?}");
+        };
+        assert!(
+            detail.contains("Bad rule") && detail.contains("flushed"),
+            "{detail}"
+        );
+        assert_eq!(stuck.child.as_deref(), Some(&[][..]));
+    }
+
+    /// F-305 (rc12 Astra RC12-04): a pass after the whole managed state
+    /// vanished (a firewall replaced the table) is a repair, logged at
+    /// WARN, when this process installed it; after a restart (flag false)
+    /// the same state is a first install, logged at INFO.
+    #[test]
+    fn f305_reinstall_after_total_removal_is_a_repair_only_after_install() {
+        let ranges = [cidr("10.244.0.0/16")];
+        let installed = std::sync::atomic::AtomicBool::new(false);
+        let bare = Sim::new(true, &["-j DOCKER-USER"], None);
+        let mut sim = bare.clone();
+        let first = ensure_with(&mut sim, &ranges, &installed).unwrap();
+        assert!(
+            matches!(
+                first,
+                Outcome::Applied {
+                    repaired: false,
+                    ..
+                }
+            ),
+            "{first:?}"
+        );
+        assert!(installed.load(std::sync::atomic::Ordering::Relaxed));
+        let mut wiped = bare.clone();
+        let again = ensure_with(&mut wiped, &ranges, &installed).unwrap();
+        assert!(
+            matches!(again, Outcome::Applied { repaired: true, .. }),
+            "F-305: {again:?}"
+        );
+        let line = applied_line(true, "x", "10.244.0.0/16", 0);
+        assert!(line.starts_with("outcome=repaired "), "{line}");
+        let restarted = std::sync::atomic::AtomicBool::new(false);
+        let mut wiped = bare.clone();
+        let fresh = ensure_with(&mut wiped, &ranges, &restarted).unwrap();
+        assert!(
+            matches!(
+                fresh,
+                Outcome::Applied {
+                    repaired: false,
+                    ..
+                }
+            ),
+            "after a restart a missing chain is a first install: {fresh:?}"
+        );
     }
 
     /// F-282/F-283/F-284 on a real kernel, inside
