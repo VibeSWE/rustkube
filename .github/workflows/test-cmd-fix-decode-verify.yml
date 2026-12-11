@@ -1,4 +1,4 @@
-# DO NOT LAND: branch-only verify for t3/test-cmd-fix-decode-error-text (fix 028ecf89d795f16235e3b371e61a9a1693b155ce) and its
+# DO NOT LAND: branch-only verify for t3/test-cmd-fix-decode-error-text (fix 13b0c339e58ab65b27c8bd0ee8cbf70ae9bb5865) and its
 # negative control f2f748d4d8997fd308f4e6833940d8cde45dbc77 (the new tests without the fix: they must FAIL on the message).
 name: test-cmd fix decode-error-text verify
 
@@ -17,7 +17,7 @@ env:
 
 jobs:
   verify:
-    name: fix @ 028ecf89 (fmt, clippy, rk-apiserver suite)
+    name: fix @ 13b0c339 (fmt, clippy, rk-apiserver suite)
     runs-on: ubuntu-24.04
     timeout-minutes: 240
     steps:
@@ -27,7 +27,7 @@ jobs:
           sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
       - uses: actions/checkout@v4
         with:
-          ref: 028ecf89d795f16235e3b371e61a9a1693b155ce
+          ref: 13b0c339e58ab65b27c8bd0ee8cbf70ae9bb5865
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
