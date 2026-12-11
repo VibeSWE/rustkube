@@ -32,6 +32,64 @@ jobs:
           path: sanity/
           retention-days: 7
 
+  crate-verify:
+    name: verify-crate rk-csi-local
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2 && sudo mkswap /swapfile2 && sudo swapon /swapfile2
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: verify-crate.sh rk-csi-local
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: ./scripts/verify-crate.sh rk-csi-local
+
+  negative-control:
+    name: negative control SNSW (new test must FAIL)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Drop the check, keep the test
+        run: |
+          set -eux
+          f=crates/rk-csi-local/src/node.rs
+          grep -q '^        single_writer_elsewhere($' "$f"
+          sed -i 's|^        single_writer_elsewhere($|        let _ = single_writer_elsewhere(|' "$f"
+          sed -i '/^        let _ = single_writer_elsewhere(/,/^        )?;$/ s|^        )?;$|        );|' "$f"
+          git diff
+      - name: The new test fails
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: |
+          set +e
+          TEST=single_node_single_writer_publishes_at_one_target
+          cargo nextest run --locked -p rk-csi-local --no-fail-fast -E "test(/$TEST/)" > nc.log 2>&1
+          grep -E '^\s+(PASS|FAIL) \[|panicked at|left:|right:|unwrap_err' nc.log | sort -u | head -20
+          passed=$(grep -cE '^\s+PASS \[' nc.log)
+          failed=$(grep -E '^\s+FAIL \[' nc.log | awk '{print $NF}' | sort -u | wc -l)
+          echo "passed=$passed failed_distinct=$failed"
+          # Without the check the second-target publish succeeds: unwrap_err() on Ok panics.
+          if [ "$passed" = 0 ] && [ "$failed" = 1 ] && grep -q 'unwrap_err' nc.log; then
+            echo "NEGATIVE CONTROL OK"; exit 0
+          fi
+          tail -60 nc.log; echo "NEGATIVE CONTROL BROKEN"; exit 1
+
   csi-sanity:
     name: csi-sanity (${{ matrix.backend }})
     needs: build
