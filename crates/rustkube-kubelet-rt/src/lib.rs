@@ -3590,6 +3590,16 @@ impl PodRuntime for RtPodRuntime {
         is_native_handler(runtime_handler)
     }
 
+    /// F-287: every read-only volume `rustkube-rt` binds is recursively
+    /// read-only. The recursive clone's root and each submount it carries
+    /// are remounted `ro` and verified from the trusted mountinfo (fail
+    /// closed, `launch::harden_volume_tree`), and propagation is refused
+    /// on a read-only mount, so no submount arrives later
+    /// (`launch` test `read_only_volume_makes_the_submounts_it_carries_read_only`).
+    fn supports_recursive_read_only_for_handler(&self, runtime_handler: &str) -> bool {
+        is_native_handler(runtime_handler)
+    }
+
     fn supports_pid_target(&self) -> bool {
         true
     }

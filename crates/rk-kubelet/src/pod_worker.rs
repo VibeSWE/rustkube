@@ -4320,6 +4320,15 @@ impl<E: KubeletEnv> Worker<E> {
         let lookup = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         let empty = PodVolumes::default();
         let vols = self.st.volumes.as_ref().unwrap_or(&empty);
+        // F-287: `recursiveReadOnly: Enabled` only on a handler that binds
+        // read-only mounts recursively (an unknown handler counts as none).
+        let supports_rro = self.st.runtime_handler.as_deref().is_some_and(|h| {
+            self.sh
+                .deps
+                .runtime
+                .supports_recursive_read_only_for_handler(h)
+        });
+        crate::volumes::check_recursive_read_only(c, supports_rro)?;
         let mut mounts = container_mounts(
             c,
             vols,
