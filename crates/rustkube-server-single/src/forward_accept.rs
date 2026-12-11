@@ -556,6 +556,25 @@ pub trait Iptables {
     /// # Errors
     /// The binary could not be run (`NotFound`: no such tool).
     fn run(&mut self, args: &[String]) -> std::io::Result<Run>;
+
+    /// Waits before attempt `attempt` (1-based; never before the first) of
+    /// [`ensure_with`] (F-302b): a firewall reload still rewriting the table
+    /// gets [`backoff_delay`] to finish instead of three back-to-back reads.
+    fn backoff(&mut self, attempt: usize) {
+        std::thread::sleep(backoff_delay(attempt));
+    }
+}
+
+/// The pause before attempt `attempt` of [`ensure_with`]: 200 ms, then
+/// 600 ms (F-302b; 0.8 s at most across [`ATTEMPTS`], well inside
+/// [`RECHECK`]).
+#[must_use]
+pub const fn backoff_delay(attempt: usize) -> std::time::Duration {
+    match attempt {
+        0 => std::time::Duration::ZERO,
+        1 => std::time::Duration::from_millis(200),
+        _ => std::time::Duration::from_millis(600),
+    }
 }
 
 /// An `iptables` binary (`iptables`, `iptables-nft`, `iptables-legacy`):
@@ -678,7 +697,8 @@ static INSTALLED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool:
 /// it drops forwarded traffic ([`plan`]); blocking (runs `iptables`).
 ///
 /// # Errors
-/// An `iptables` read failed (the table could not be listed).
+/// None since F-302b: a read that fails is retried and then fails closed
+/// ([`Outcome::FailedClosed`]); the `Result` is kept for the callers.
 pub fn ensure(ranges: &[Ipv4Cidr]) -> Result<Outcome, String> {
     // F-273: the node network pass and its between-pass recheck never
     // interleave their read-plan-apply sequences.
@@ -694,11 +714,12 @@ pub fn ensure(ranges: &[Ipv4Cidr]) -> Result<Outcome, String> {
 /// apply; then re-read and require exactly the one managed jump, well
 /// placed, current accepts and a kernel count of 1. A round that cannot be
 /// verified (count mismatch or unreadable, a failed command, a table
-/// changed meanwhile) is retried; after [`ATTEMPTS`] the accepts are
-/// flushed ([`Outcome::FailedClosed`]).
+/// changed meanwhile, F-302b: a read that fails) is retried after
+/// [`Iptables::backoff`]; after [`ATTEMPTS`] the accepts are flushed
+/// ([`Outcome::FailedClosed`]) unless a read proves the chain absent.
 ///
 /// # Errors
-/// An `iptables -S` read failed.
+/// None since F-302b (see [`ensure`]).
 pub fn ensure_with(
     ipt: &mut impl Iptables,
     ranges: &[Ipv4Cidr],
@@ -706,9 +727,23 @@ pub fn ensure_with(
 ) -> Result<Outcome, String> {
     let ranges = crate::pod_masq::normalize(ranges);
     let mut problems: Vec<String> = Vec::new();
-    for _ in 0..ATTEMPTS {
-        let Some(obs) = observe(ipt)? else {
-            return Ok(Outcome::NoIptables);
+    for attempt in 0..ATTEMPTS {
+        if attempt > 0 {
+            ipt.backoff(attempt);
+        }
+        // F-302b: a read that fails is a problem like an unverified one,
+        // never a reason to keep (or assume) what was there before.
+        let obs = match observe(ipt) {
+            Ok(Some(obs)) => obs,
+            Ok(None) if problems.is_empty() => return Ok(Outcome::NoIptables),
+            Ok(None) => {
+                problems.push("iptables disappeared mid-pass".to_owned());
+                continue;
+            }
+            Err(e) => {
+                problems.push(e);
+                continue;
+            }
         };
         if !obs.consistent() {
             problems.push(unverified(&obs));
@@ -735,8 +770,16 @@ pub fn ensure_with(
             problems.push(e);
             continue;
         }
-        let Some(after) = observe(ipt)? else {
-            return Ok(Outcome::NoIptables);
+        let after = match observe(ipt) {
+            Ok(Some(after)) => after,
+            Ok(None) => {
+                problems.push("iptables disappeared mid-pass".to_owned());
+                continue;
+            }
+            Err(e) => {
+                problems.push(e);
+                continue;
+            }
         };
         if after.consistent()
             && plan(&after.fwd, after.child.as_deref(), &ranges) == Plan::Unchanged
@@ -746,13 +789,14 @@ pub fn ensure_with(
         }
         problems.push(unverified(&after));
     }
-    let flushed = if observe(ipt)?.is_some_and(|o| o.fwd.chain_exists) {
-        match run_ok(ipt, &["-F", CHILD_CHAIN].map(str::to_owned)) {
+    // Flushed unless a read proves the chain absent: an unreadable table
+    // may still hold it (F-302b).
+    let flushed = match observe(ipt) {
+        Ok(Some(o)) if !o.fwd.chain_exists => "the chain does not exist".to_owned(),
+        _ => match run_ok(ipt, &["-F", CHILD_CHAIN].map(str::to_owned)) {
             Ok(_) => "its accepts were flushed".to_owned(),
             Err(e) => format!("flushing its accepts failed too: {e}"),
-        }
-    } else {
-        "the chain does not exist".to_owned()
+        },
     };
     Ok(Outcome::FailedClosed {
         detail: format!("{}; {flushed}", problems.join("; ")),
@@ -796,17 +840,21 @@ pub fn drifted(forward: &ForwardChain, ranges: &[Ipv4Cidr]) -> bool {
 /// The cheap check the node network runs every [`RECHECK`] between
 /// full passes (blocking: `iptables -S`, plus `iptables -L RUSTKUBE-FORWARD
 /// -n` when the chain exists): [`ensure_logged`] only when
-/// [`recheck_needed`] (F-302). No `iptables`, or an empty `ranges`: nothing
-/// to do.
+/// [`recheck_needed`] (F-302) or the table cannot be read (F-302b). No
+/// `iptables`, or an empty `ranges`: nothing to do.
 pub fn recheck_logged(ranges: &[Ipv4Cidr]) {
     let normalized = crate::pod_masq::normalize(ranges);
     if normalized.is_empty() {
         return;
     }
-    let Ok(Some(obs)) = observe(&mut Tool("iptables")) else {
-        return;
+    let needed = match observe(&mut Tool("iptables")) {
+        Ok(None) => false,
+        Ok(Some(obs)) => recheck_needed(&obs, &normalized),
+        // F-302b: an unreadable table is not "unchanged": the full pass
+        // re-reads it and fails closed if it still cannot.
+        Err(_) => true,
     };
-    if recheck_needed(&obs, &normalized) {
+    if needed {
         ensure_logged(ranges);
     }
 }
@@ -1066,9 +1114,10 @@ pub fn ensure_logged(ranges: &[Ipv4Cidr]) {
                         "chain={CHILD_CHAIN} ranges={shown} repeats={repeats} error={} detail={}",
                         crate::log::quote_value(detail),
                         crate::log::quote_value(
-                            "the iptables filter table's references to the pod-accept chain \
-                             could not be verified (one unconditional FORWARD jump after the \
-                             host's filters, kernel reference count 1), so its accepts were \
+                            "the iptables filter table could not be read, or its references \
+                             to the pod-accept chain could not be verified (one unconditional \
+                             FORWARD jump after the host's filters, kernel reference count 1), \
+                             so its accepts were \
                              removed rather than risk accepting pod traffic ahead of a deny: \
                              pod traffic through this node is dropped until a pass verifies; \
                              delete the extra references to it (iptables -S | grep -- \
@@ -1642,6 +1691,15 @@ mod tests {
         interfere: Option<Vec<String>>,
         /// A spec whose `-D` fails (an argv that does not round-trip).
         undeletable: Option<Vec<String>>,
+        /// F-302b: this many `-S` reads fail (exit status, or the binary
+        /// cannot run with `read_io`).
+        failing_reads: usize,
+        /// F-302b: a failing read is an I/O error, not an exit status.
+        read_io: bool,
+        /// F-302b: `-L` (the kernel count) cannot run.
+        list_io: bool,
+        /// F-302b: the attempts [`Iptables::backoff`] was called with.
+        backoffs: Vec<usize>,
     }
 
     /// `iptables -S` quoting: a word with a space, quote or backslash (or
@@ -1951,6 +2009,23 @@ mod tests {
                 stdout: String::new(),
                 stderr,
             };
+            if matches!(words.as_slice(), ["-S"]) && self.failing_reads > 0 {
+                self.failing_reads -= 1;
+                if self.read_io {
+                    return Err(std::io::Error::other(
+                        "fork: Resource temporarily unavailable",
+                    ));
+                }
+                return Ok(fail(
+                    "iptables v1.8.10 (nf_tables): Could not fetch rule set generation id"
+                        .to_owned(),
+                ));
+            }
+            if self.list_io && words.first() == Some(&"-L") {
+                return Err(std::io::Error::other(
+                    "fork: Resource temporarily unavailable",
+                ));
+            }
             Ok(match words.as_slice() {
                 ["-S"] => ok(self.s_all()),
                 ["-L", c, "-n"] if *c == CHILD_CHAIN => match &self.child {
@@ -1973,6 +2048,10 @@ mod tests {
                     Err(e) => fail(e),
                 },
             })
+        }
+
+        fn backoff(&mut self, attempt: usize) {
+            self.backoffs.push(attempt);
         }
     }
 
@@ -2403,6 +2482,45 @@ mod tests {
         assert_eq!(needed(&mut sim), (false, false));
     }
 
+    /// F-302b: a read that fails (`iptables -S` exiting non-zero or not
+    /// running at all, or the `-L` count not running) fails closed like an
+    /// unverified table: retried after a backoff, then the accepts are
+    /// flushed and no reference is touched; never an error that keeps the
+    /// previous accepts. One failed read followed by a good one verifies.
+    #[test]
+    fn f302b_a_failed_read_fails_closed_after_backoff() {
+        let ranges = [cidr("10.244.0.0/16")];
+        for (read_io, list_io) in [(false, false), (true, false), (false, true)] {
+            let mut sim = f302_verified();
+            if list_io {
+                sim.list_io = true;
+            } else {
+                sim.failing_reads = usize::MAX;
+                sim.read_io = read_io;
+            }
+            let forward = sim.forward.clone();
+            let out = sim.ensure(&ranges);
+            let Ok(Outcome::FailedClosed { detail }) = &out else {
+                panic!("F-302b: io={read_io} list={list_io} must fail closed, got {out:?}");
+            };
+            assert!(detail.contains("its accepts were flushed"), "{detail}");
+            assert_eq!(sim.child.as_deref(), Some(&[][..]), "accepts flushed");
+            assert_eq!(sim.forward, forward, "no reference touched");
+            assert_eq!(sim.backoffs, [1, 2], "a backoff before each retry");
+        }
+        // A transient failure: retried after one backoff, then verified.
+        let mut sim = f302_verified();
+        sim.failing_reads = 1;
+        assert_eq!(sim.ensure(&ranges), Ok(Outcome::Unchanged));
+        assert_eq!(sim.backoffs, [1]);
+        // A clean pass never waits.
+        let mut sim = f302_verified();
+        assert_eq!(sim.ensure(&ranges), Ok(Outcome::Unchanged));
+        assert!(sim.backoffs.is_empty());
+        let total: std::time::Duration = (1..ATTEMPTS).map(backoff_delay).sum();
+        assert!(total < RECHECK, "{total:?}");
+    }
+
     /// F-302: a table another tool rewrites between our read and our
     /// mutations is re-read and fixed, not reported as done; a delete
     /// whose argv does not round-trip fails closed after [`ATTEMPTS`].
@@ -2615,6 +2733,66 @@ mod tests {
             }
             _ => {}
         }
+    }
+
+    /// Runs [`f270_netns_child`]'s `step` in netns `h` (this test binary,
+    /// `exe`) and returns its output; `<step>-unreadable` runs `step` with
+    /// `unreadable` as `PATH` ([`unreadable_path`], F-302b).
+    fn netns_child(h: &str, exe: &std::path::Path, unreadable: &str, step: &str) -> String {
+        let (step, path) = step
+            .strip_suffix("-unreadable")
+            .map_or((step, None), |s| (s, Some(unreadable)));
+        let out = Command::new("ip")
+            .envs(path.map(|p| ("PATH", p)))
+            .args(["netns", "exec", h])
+            .arg(exe)
+            .args([
+                "forward_accept::tests::f270_netns_child",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+            ])
+            .env(NETNS_CHILD_ENV, step)
+            .output()
+            .unwrap_or_else(|e| panic!("{step}: {e}"));
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            out.status.success() && text.contains(&format!("RK_F270_CHILD {step}")),
+            "{step}: {text}"
+        );
+        text
+    }
+
+    /// F-302b: writes an `iptables` into a new directory whose `-S` fails
+    /// (everything else goes to the real one) and returns the directory and
+    /// a `PATH` with it first: a
+    /// netns step named `<step>-unreadable` runs `<step>` with it.
+    fn unreadable_path() -> (tempfile::TempDir, String) {
+        let shim = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let dir = shim.path();
+        let real = run(&["sh", "-c", "command -v iptables"]);
+        let script = dir.join("iptables");
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nfor a in \"$@\"; do\n  [ \"$a\" = -S ] && \
+                 {{ echo 'injected: -S fails' >&2; exit 4; }}\ndone\nexec {} \"$@\"\n",
+                real.trim()
+            ),
+        )
+        .unwrap_or_else(|e| panic!("shim: {e}"));
+        std::fs::set_permissions(&script, std::os::unix::fs::PermissionsExt::from_mode(0o755))
+            .unwrap_or_else(|e| panic!("shim: {e}"));
+        let path = format!(
+            "{}:{}",
+            dir.display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        (shim, path)
     }
 
     /// Network namespaces made by the netns test, deleted on drop.
@@ -2834,6 +3012,26 @@ mod tests {
             "F-302: recheck refills: {all}\n{out}"
         );
         assert_eq!(refcount(), Some(1), "{all}");
+        // F-302b: a table that cannot be read fails closed (accepts flushed,
+        // no reference touched, ERROR logged); the next readable recheck
+        // restores the accepts.
+        let fwd = ipt(&["-S", "FORWARD"]);
+        let out = child("recheck-unreadable");
+        let all = ipt(&["-S"]);
+        assert!(
+            !reaches(a, "10.42.1.2", 80),
+            "F-302b: an unreadable table must fail closed: {all}\n{out}"
+        );
+        assert!(out.contains("forward_accept_unverified"), "{out}");
+        assert!(out.contains("injected: -S fails"), "{out}");
+        assert_eq!(ipt(&["-S", "FORWARD"]), fwd, "no reference touched");
+        let out = child("recheck");
+        let all = ipt(&["-S"]);
+        assert!(
+            reaches(a, "10.42.1.2", 80),
+            "F-302b: the next readable recheck restores: {all}\n{out}"
+        );
+        assert_eq!(refcount(), Some(1), "{all}");
         println!("RK_F302_NETNS ok");
     }
 
@@ -2955,30 +3153,8 @@ mod tests {
         );
 
         let exe = std::env::current_exe().unwrap_or_else(|e| panic!("current_exe: {e}"));
-        let child = |step: &str| {
-            let out = Command::new("ip")
-                .args(["netns", "exec", h])
-                .arg(&exe)
-                .args([
-                    "forward_accept::tests::f270_netns_child",
-                    "--exact",
-                    "--ignored",
-                    "--nocapture",
-                ])
-                .env(NETNS_CHILD_ENV, step)
-                .output()
-                .unwrap_or_else(|e| panic!("{step}: {e}"));
-            let text = format!(
-                "{}{}",
-                String::from_utf8_lossy(&out.stdout),
-                String::from_utf8_lossy(&out.stderr)
-            );
-            assert!(
-                out.status.success() && text.contains(&format!("RK_F270_CHILD {step}")),
-                "{step}: {text}"
-            );
-            text
-        };
+        let (_shim, unreadable) = unreadable_path();
+        let child = |step: &str| netns_child(h, &exe, &unreadable, step);
         let applied = child("ensure");
         assert!(applied.contains("Applied"), "{applied}");
         let fwd = ipt(&["-S", "FORWARD"]);
