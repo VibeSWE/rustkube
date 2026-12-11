@@ -2693,6 +2693,7 @@ fn setup_dev(
     rootfs: BorrowedFd<'_>,
     userns: Option<crate::api::UserNsMapping>,
     host_ipc: bool,
+    privileged: bool,
 ) -> io::Result<()> {
     if host_ipc && userns.is_some() {
         return Err(bad("hostIPC cannot be combined with a user namespace"));
@@ -2747,6 +2748,9 @@ fn setup_dev(
             rustix::mount::mount_bind(Path::new("/dev").join(n), proc_fd_path(node.as_fd())),
         )?;
     }
+    if privileged && userns.is_none() {
+        step("privileged: host devices", bind_host_devices(dev.as_fd()))?;
+    }
     let shm = step("pin /dev/shm", pin_rootfs_dir(dev.as_fd(), "shm"))?;
     if host_ipc {
         bind_host_dev_shm(shm.as_fd())?;
@@ -2771,6 +2775,125 @@ fn setup_dev(
         let _ = rustix::fs::symlinkat(target, &dev, name);
     }
     Ok(())
+}
+
+/// Top-level `/dev` entries never passed through to a privileged container:
+/// containerd's `HostDevices` skips these directories and `/dev/console`;
+/// `ptmx` stays out too (a host `ptmx` would allocate ptys in the host's
+/// devpts instance), and `/dev/hugepages` is a mount, not a device.
+const HOST_DEV_SKIP: [&str; 10] = [
+    "pts",
+    "shm",
+    "fd",
+    "mqueue",
+    ".lxc",
+    ".lxd-mounts",
+    ".udev",
+    "console",
+    "ptmx",
+    "hugepages",
+];
+/// Bound on the host device nodes passed through (each is one bind mount).
+const MAX_HOST_DEVICES: usize = 4096;
+/// Bound on the `/dev` directory depth walked (`/dev/dri/by-path` is depth 2).
+const MAX_HOST_DEV_DEPTH: usize = 4;
+
+/// The host's char/block device nodes under `/dev`, as paths relative to
+/// `/dev` (symlinks, sockets, FIFOs and regular files are skipped, as are
+/// [`HOST_DEV_SKIP`]), sorted, at most [`MAX_HOST_DEVICES`].
+fn host_device_nodes(root: &Path) -> Vec<PathBuf> {
+    use std::os::unix::fs::FileTypeExt as _;
+    let mut out = Vec::new();
+    let mut stack = vec![(PathBuf::new(), 0usize)];
+    while let Some((rel, depth)) = stack.pop() {
+        let Ok(rd) = std::fs::read_dir(root.join(&rel)) else {
+            continue;
+        };
+        for e in rd.flatten() {
+            let name = e.file_name();
+            if depth == 0 && name.to_str().is_some_and(|n| HOST_DEV_SKIP.contains(&n)) {
+                continue;
+            }
+            // `DirEntry::file_type` does not follow symlinks.
+            let Ok(ft) = e.file_type() else { continue };
+            let r = rel.join(&name);
+            if ft.is_dir() && depth + 1 < MAX_HOST_DEV_DEPTH {
+                stack.push((r, depth + 1));
+            } else if (ft.is_char_device() || ft.is_block_device()) && out.len() < MAX_HOST_DEVICES
+            {
+                out.push(r);
+            }
+        }
+    }
+    out.sort();
+    out
+}
+
+/// F-298(b): a privileged container sees the host's devices in its `/dev`, as
+/// containerd's CRI gives it (`WithHostDevices` + `WithAllDevicesAllowed`).
+/// Each host char/block node is **bind-mounted** onto a placeholder in the
+/// container's `/dev` tmpfs, which keeps its `nodev` (a node `mknod`ed there
+/// still cannot be opened); the bind's own mount (the host's devtmpfs) governs
+/// opening the device. Parent directories are created fd-relative inside the
+/// fresh tmpfs, never following a symlink. A name already present (the six
+/// standard nodes) is kept. Only for a privileged container without a user
+/// namespace; returns the number of nodes passed through.
+fn bind_host_devices(dev: BorrowedFd<'_>) -> io::Result<usize> {
+    use rustix::fs::{Mode, OFlags};
+    let host = Path::new("/dev");
+    let mut n = 0usize;
+    for rel in host_device_nodes(host) {
+        let mut dir: Option<OwnedFd> = None;
+        let comps: Vec<&std::ffi::OsStr> = rel.iter().collect();
+        let Some((leaf, parents)) = comps.split_last() else {
+            continue;
+        };
+        let Some(leaf) = leaf.to_str() else { continue };
+        let mut ok = true;
+        for c in parents {
+            let at = dir.as_ref().map_or(dev, OwnedFd::as_fd);
+            match rustix::fs::mkdirat(at, *c, Mode::from_raw_mode(0o755)) {
+                Ok(()) | Err(rustix::io::Errno::EXIST) => {}
+                Err(e) => return Err(e.into()),
+            }
+            match rustix::fs::openat(
+                at,
+                *c,
+                OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::RDONLY | OFlags::CLOEXEC,
+                Mode::empty(),
+            ) {
+                Ok(d) => dir = Some(d),
+                Err(_) => {
+                    ok = false;
+                    break;
+                }
+            }
+        }
+        if !ok {
+            continue;
+        }
+        let at = dir.as_ref().map_or(dev, OwnedFd::as_fd);
+        match rustix::fs::openat(
+            at,
+            leaf,
+            OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::WRONLY | OFlags::CLOEXEC,
+            Mode::from_raw_mode(0o600),
+        ) {
+            Ok(f) => drop(f),
+            // Already there (one of the six standard nodes): keep it.
+            Err(rustix::io::Errno::EXIST) => continue,
+            Err(e) => return Err(e.into()),
+        }
+        let node = rk_mount::open_beneath_no_symlinks(at, leaf, OFlags::PATH | OFlags::CLOEXEC)
+            .map_err(rk_err("pin host device placeholder"))?;
+        match rustix::mount::mount_bind(host.join(&rel), proc_fd_path(node.as_fd())) {
+            Ok(()) => n += 1,
+            // The node vanished (hot-unplug) between the walk and the bind.
+            Err(rustix::io::Errno::NOENT) => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(n)
 }
 
 /// `hostIPC`: attaches the node's `/dev/shm` onto the pinned `target`
@@ -5036,7 +5159,7 @@ fn setup_rootfs(
         "verify /proc",
         reopen_mounted(rootfd.as_fd(), "proc", PROC_SUPER_MAGIC),
     )?;
-    setup_dev(rootfd.as_fd(), spec.userns, spec.host_ipc)?;
+    setup_dev(rootfd.as_fd(), spec.userns, spec.host_ipc, spec.privileged)?;
     let cgroup_mount_id = setup_sys(rootfd.as_fd(), spec.userns, spec.cgroup.is_some())?;
     let sys_fd = reopen_mounted(rootfd.as_fd(), "sys", SYSFS_MAGIC)
         .ok()
