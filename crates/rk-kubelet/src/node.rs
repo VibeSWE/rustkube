@@ -951,9 +951,22 @@ pub fn merge_conditions(
         }
     }
     for c in old {
-        if !NODE_CONDITIONS.contains(&c.type_.as_str()) && c.type_ != NETWORK_POLICY_DEGRADED {
+        if !NODE_CONDITIONS.contains(&c.type_.as_str())
+            && c.type_ != NETWORK_POLICY_DEGRADED
+            && c.type_ != crate::runtime::APPARMOR_CONDITION
+        {
             out.push(c.clone());
         }
+    }
+    // F-303: kubelet-owned, never kept as foreign (one copy, replaced by a
+    // definitive answer); with no answer yet (e.g. right after a restart)
+    // the last reported status stays.
+    if h.localhost_apparmor.is_none() {
+        out.extend(
+            old.iter()
+                .find(|c| c.type_ == crate::runtime::APPARMOR_CONDITION)
+                .cloned(),
+        );
     }
     out
 }
@@ -1004,6 +1017,57 @@ mod tests {
         assert!(
             !NodeHealth::default().snapshot().runtime_ready,
             "unverified = not ready"
+        );
+    }
+
+    /// F-303: `RuntimeAppArmorUnavailable` is owned by the kubelet: one
+    /// copy, replaced by each definitive answer (so it clears once a
+    /// restarted runtime applies profiles), kept as is while undecided.
+    #[test]
+    fn apparmor_condition_is_replaced_never_duplicated() {
+        use crate::runtime::APPARMOR_CONDITION as T;
+        let now = SystemTime::UNIX_EPOCH;
+        let count = |cs: &[v1::NodeCondition]| cs.iter().filter(|c| c.type_ == T).count();
+        let status = |cs: &[v1::NodeCondition]| {
+            cs.iter()
+                .find(|c| c.type_ == T)
+                .map(|c| (c.status.clone(), c.reason.clone()))
+        };
+        let h = NodeHealth::default();
+        h.set_runtime_ready(true);
+        h.set_network_ready(true);
+        h.set_localhost_apparmor(Some(false));
+        let mut cs = merge_conditions(&[], h.snapshot(), now);
+        for _ in 0..3 {
+            cs = merge_conditions(&cs, h.snapshot(), now);
+        }
+        assert_eq!(count(&cs), 1, "{cs:?}");
+        assert_eq!(
+            status(&cs),
+            Some((
+                "True".to_owned(),
+                crate::runtime::APPARMOR_CONDITION_MISSING.to_owned()
+            ))
+        );
+        // A restarted kubelet has no answer yet: the last status stays.
+        let fresh = NodeHealth::default();
+        fresh.set_runtime_ready(true);
+        fresh.set_network_ready(true);
+        cs = merge_conditions(&cs, fresh.snapshot(), now);
+        assert_eq!(count(&cs), 1, "{cs:?}");
+        assert_eq!(status(&cs).map(|s| s.0), Some("True".to_owned()));
+        // The restarted runtime applies profiles: cleared, still one copy.
+        fresh.set_localhost_apparmor(Some(true));
+        for _ in 0..2 {
+            cs = merge_conditions(&cs, fresh.snapshot(), now);
+        }
+        assert_eq!(count(&cs), 1, "{cs:?}");
+        assert_eq!(
+            status(&cs),
+            Some((
+                "False".to_owned(),
+                crate::runtime::APPARMOR_CONDITION_APPLIES.to_owned()
+            ))
         );
     }
 
