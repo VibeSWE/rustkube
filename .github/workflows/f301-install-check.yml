@@ -110,6 +110,8 @@ jobs:
           for i in $(seq 1 30); do k logs f301-probe | grep -q PROBE_DONE && break; sleep 2; done
           k get pods -o wide
           k logs f301-probe | tee probe.txt
+          # The launcher's WARN goes to the managed runtime's log (<data-dir>/rustkube-rt.log), not the journal.
+          warns() { { sudo journalctl -u rustkube --no-pager; sudo find /var/lib/rustkube -maxdepth 2 -name rustkube-rt.log -exec cat {} +; } 2>/dev/null | grep 'WARN device cgroup unavailable'; }
           ok=1
           [ $priv = 0 ] || { echo "FAIL: the privileged pod must run in both legs"; ok=0; }
           [ $plain = 0 ] || { echo "FAIL: the non-privileged pod must run in both legs (F-301 fallback)"; ok=0; }
@@ -125,11 +127,12 @@ jobs:
             echo "$out"
             echo "$out" | grep -q 'Operation not permitted' || { echo "FAIL: /dev/kmsg not denied in the pod's cgroup"; ok=0; }
             echo "$out" | grep -q NULL_OK || { echo "FAIL: /dev/null not allowed"; ok=0; }
-            sudo journalctl -u rustkube --no-pager | grep -q 'WARN device cgroup unavailable' && { echo "FAIL: fallback WARN with bpf allowed"; ok=0; }
+            warns && { echo "FAIL: fallback WARN with bpf allowed"; ok=0; }
           else
             grep -c 'Permission denied' probe.txt
             [ "$(grep -c 'Permission denied' probe.txt)" = 15 ] || { echo "FAIL: every open must be EACCES (nodev) in the fallback"; ok=0; }
-            sudo journalctl -u rustkube --no-pager | grep 'WARN device cgroup unavailable' | tail -2
-            sudo journalctl -u rustkube --no-pager | grep -q 'WARN device cgroup unavailable' || { echo "FAIL: no fallback WARN logged"; ok=0; }
+            sudo find /var/lib/rustkube -maxdepth 2 -name rustkube-rt.log
+            warns | tail -2
+            [ -n "$(warns)" ] || { echo "FAIL: no fallback WARN logged"; ok=0; }
           fi
           [ $ok = 1 ] && echo "F301_INSTALL ${{ matrix.leg }} PASS" || { sudo journalctl -u rustkube --no-pager | tail -60; exit 1; }
