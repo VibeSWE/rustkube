@@ -228,6 +228,12 @@ fn answer(
             list: sb.to_vec(),
             more: false,
         },
+        // A v3 rt serves the v2 list (the client never falls back to v1
+        // against one).
+        Request::ListSandboxesV2 => Response::SandboxesV2 {
+            list: sb.to_vec(),
+            more: false,
+        },
         // Two chunks: the CLI must read every `more` chunk.
         Request::ListContainers(pod) => {
             let mut list: Vec<ContainerStatus> = cs
