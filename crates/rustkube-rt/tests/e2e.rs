@@ -532,7 +532,7 @@ fn privileged_host_devices() {
          if (: <>/dev/net/tun) 2>/dev/null; then echo 'O tun ok'; else echo 'O tun fail'; fi; \
          if (: <>/dev/fuse) 2>/dev/null; then echo 'O fuse ok'; else echo 'O fuse fail'; fi; \
          echo \"D $(head -c 17 {l} 2>&1)\"; \
-         awk '$5==\"/dev\" {l=$0} END {print \"MI:\" l}' /proc/self/mountinfo; \
+         awk '$5==\"/dev\" {{l=$0}} END {{print \"MI:\" l}}' /proc/self/mountinfo; \
          echo \"C $(ls /dev | wc -l)\"; echo done; exec sleep 1000",
         l = loopdev
     );
