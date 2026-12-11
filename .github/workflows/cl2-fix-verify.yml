@@ -30,7 +30,8 @@ jobs:
       - name: clippy
         run: cargo clippy --locked -p rustkube-server-single --all-targets -- -D warnings
       - name: tests
-        run: cargo test --locked -p rustkube-server-single --lib -- audit:: 2>&1 | tee test.log; test ${PIPESTATUS[0]} -eq 0
+        run: |
+          cargo test --locked -p rustkube-server-single --lib -- audit:: 2>&1 | tee test.log; test ${PIPESTATUS[0]} -eq 0
       - name: every intended test ran
         if: always()
         run: |
