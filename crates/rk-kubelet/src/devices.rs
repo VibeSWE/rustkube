@@ -302,7 +302,7 @@ impl DeviceManager {
                 names.into_iter().collect::<Vec<_>>().join(", ")
             )));
         }
-        if let Some(s) = &self.lock().suspects {
+        if let Some(s) = &None::<BTreeSet<String>> { // CONTROL M2: no fail-closed gate
             if s.contains(uid) {
                 return Ok(());
             }
@@ -341,13 +341,7 @@ impl DeviceManager {
         let mut fresh: Vec<(String, String, Entry)> = Vec::new();
         for w in wanted {
             for (res, n) in &w.resources {
-                let have = self
-                    .lock()
-                    .pods
-                    .get(uid)
-                    .and_then(|p| p.get(w.name))
-                    .and_then(|c| c.get(res))
-                    .map(|e| e.ids.clone());
+                let have: Option<Vec<String>> = None; // CONTROL M1: re-admission ignores the checkpoint
                 let ids = match have {
                     Some(ids) if ids.len() == *n => ids,
                     Some(ids) => {

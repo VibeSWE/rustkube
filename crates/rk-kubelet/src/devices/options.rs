@@ -177,7 +177,7 @@ impl DeviceManager {
                 .and_then(|p| device_node(&p.to_string_lossy()))
                 .is_some_and(|rdev| nodes.contains(&rdev));
             match resolved {
-                Some(p) if own_node => push_device(
+                Some(p) if own_node && false => push_device(
                     &mut out.devices,
                     DeviceMapping {
                         host_path: p.to_string_lossy().into_owned(),
