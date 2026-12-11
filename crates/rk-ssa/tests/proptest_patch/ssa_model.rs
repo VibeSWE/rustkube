@@ -20,6 +20,16 @@
 //!   all stays untracked (`skipNonAppliedManager`).
 //! * the first apply onto an existing object without managed fields first
 //!   records every live key under `(before-first-apply, Update)`.
+//! * the `data` map itself ([`MAP`], `f:data` `.`) is owned by whoever
+//!   *added* it: an update (or before-first-apply) that turns an absent
+//!   `data` into a non-empty one, never an applier (an applier owns only
+//!   the leaves it configures). Adding `data` again later conflicts with its
+//!   owners at `.data` (force strips it, an update takes it); only an update
+//!   that drops `data` removes it. An apply that prunes `data` to `{}` keeps
+//!   it: the map is still present when ownership is updated, and only
+//!   storage drops the empty map (F-296: upstream v1.37 kind answers
+//!   `Update u0 {a:2}`, force `Apply m1 {a:1}`, `Apply m1 {}`,
+//!   `Apply m0 {a:1}` with `conflict with "u0" using v1: .data`).
 //!
 //! Every step also checks the no-op law: `Applied::changed` is `true` exactly
 //! when `data` changed.
@@ -49,6 +59,9 @@ const NOW: Time = Time::from_unix_seconds(1_700_000_000);
 type Data = BTreeMap<String, String>;
 /// `(manager, operation)` → owned `data` keys.
 type Owners = BTreeMap<(String, &'static str), BTreeSet<String>>;
+/// Pseudo-key in [`Owners`] for the `data` map itself (`f:data` `.`); no
+/// generated key is `.`.
+const MAP: &str = ".";
 
 #[derive(Clone, Debug)]
 enum Step {
@@ -128,7 +141,8 @@ fn data_of(v: &Value) -> Data {
         .collect()
 }
 
-/// The `data` keys each identity owns according to `managedFields`.
+/// The `data` keys each identity owns according to `managedFields`, plus
+/// [`MAP`] when it owns the `data` map itself.
 fn owners_of(mf: &[ManagedFieldsEntry]) -> Result<Owners, TestCaseError> {
     let mut out = Owners::new();
     for e in mf {
@@ -145,7 +159,7 @@ fn owners_of(mf: &[ManagedFieldsEntry]) -> Result<Owners, TestCaseError> {
             .map(|f| f.raw().to_vec())
             .unwrap_or_default();
         let set = FieldSet::from_fields_v1(&raw).map_err(TestCaseError::fail)?;
-        let keys: BTreeSet<String> = set
+        let mut keys: BTreeSet<String> = set
             .child(&PathElement::field("data"))
             .map(|d| {
                 d.members()
@@ -156,6 +170,9 @@ fn owners_of(mf: &[ManagedFieldsEntry]) -> Result<Owners, TestCaseError> {
                     .collect()
             })
             .unwrap_or_default();
+        if set.has_member(&PathElement::field("data")) {
+            keys.insert(MAP.to_owned());
+        }
         prop_assert!(
             out.insert((e.manager.clone(), op), keys).is_none(),
             "duplicate entry for {}/{}",
@@ -174,6 +191,15 @@ struct Model {
     owners: Owners,
     /// `metadata.managedFields` is non-empty (any field, not just `data`).
     tracked: bool,
+}
+
+/// How a conflict names its manager.
+fn who(id: &(String, &'static str)) -> String {
+    if id.1 == "Update" {
+        format!("\"{}\" using v1", id.0)
+    } else {
+        format!("\"{}\"", id.0)
+    }
 }
 
 /// Expected outcome of one step.
@@ -199,24 +225,31 @@ impl Model {
     fn apply(&mut self, manager: &str, config: &Data, force: bool) -> Expect {
         let first_apply = self.exists && !self.tracked;
         if first_apply {
-            let all = self.data.keys().cloned().collect();
+            let mut all: BTreeSet<String> = self.data.keys().cloned().collect();
+            if !all.is_empty() {
+                all.insert(MAP.to_owned());
+            }
             self.owners
                 .insert((BEFORE_FIRST_APPLY.to_owned(), "Update"), all);
         }
         let me = (manager.to_owned(), "Apply");
         let mut conflicts = BTreeSet::new();
+        // `data` is absent from the live object and the apply adds it.
+        let adds_map = self.data.is_empty() && !config.is_empty();
+        if adds_map {
+            for (id, keys) in &self.owners {
+                if *id != me && keys.contains(MAP) {
+                    conflicts.insert((who(id), ".data".to_owned()));
+                }
+            }
+        }
         for (k, v) in config {
             if self.data.get(k) == Some(v) {
                 continue;
             }
             for (id, keys) in &self.owners {
                 if *id != me && keys.contains(k) {
-                    let who = if id.1 == "Update" {
-                        format!("\"{}\" using v1", id.0)
-                    } else {
-                        format!("\"{}\"", id.0)
-                    };
-                    conflicts.insert((who, format!(".data.{k}")));
+                    conflicts.insert((who(id), format!(".data.{k}")));
                 }
             }
         }
@@ -229,6 +262,9 @@ impl Model {
                 self.gc();
             }
             return Expect::Conflict(conflicts);
+        }
+        if adds_map {
+            self.strip(MAP, Some(&me));
         }
         for (k, v) in config {
             if self.data.get(k) != Some(v) {
@@ -255,6 +291,12 @@ impl Model {
         if tracking {
             let me = (manager.to_owned(), "Update");
             let mut taken: BTreeSet<String> = BTreeSet::new();
+            if self.data.is_empty() && !data.is_empty() {
+                self.strip(MAP, Some(&me));
+                taken.insert(MAP.to_owned());
+            } else if !self.data.is_empty() && data.is_empty() {
+                self.strip(MAP, None);
+            }
             for (k, v) in data {
                 if self.data.get(k) != Some(v) {
                     self.strip(k, Some(&me));
@@ -421,6 +463,81 @@ fn ssa_model_regressions() {
             Step::Apply {
                 manager: "m0",
                 config: d(&[("a", "2")]),
+                force: false,
+            },
+        ],
+        // F-296: the updater that added `data` keeps `f:data` `.` after a
+        // force apply takes `.data.a` and that applier prunes `data` to
+        // `{}` (dropped by storage); applying `data` again conflicts with it
+        // at `.data`, exactly as upstream v1.37 does.
+        vec![
+            Step::Update {
+                manager: "u0",
+                data: d(&[("a", "2")]),
+            },
+            Step::Apply {
+                manager: "m1",
+                config: d(&[("a", "1")]),
+                force: true,
+            },
+            Step::Apply {
+                manager: "m1",
+                config: d(&[]),
+                force: false,
+            },
+            Step::Apply {
+                manager: "m0",
+                config: d(&[("a", "1")]),
+                force: false,
+            },
+            Step::Apply {
+                manager: "m0",
+                config: d(&[("a", "1")]),
+                force: true,
+            },
+        ],
+        // An update that adds `data` back takes `f:data` `.` from its
+        // previous owner (updates force), so a later apply does not
+        // conflict with either at `.data`.
+        vec![
+            Step::Update {
+                manager: "u0",
+                data: d(&[("a", "2")]),
+            },
+            Step::Apply {
+                manager: "m1",
+                config: d(&[("a", "1")]),
+                force: true,
+            },
+            Step::Apply {
+                manager: "m1",
+                config: d(&[]),
+                force: false,
+            },
+            Step::Update {
+                manager: "m0",
+                data: d(&[("b", "1")]),
+            },
+            Step::Apply {
+                manager: "m2",
+                config: d(&[("c", "1")]),
+                force: false,
+            },
+        ],
+        // An update that drops `data` drops `f:data` `.` from everyone; the
+        // next apply adds it without a conflict.
+        vec![
+            Step::Update {
+                manager: "u0",
+                data: d(&[("a", "2")]),
+            },
+            Step::Update {
+                manager: "u0",
+                data: d(&[]),
+            },
+            Step::Apply {
+                manager: "m0",
+                config: d(&[("a", "1")]),
                 force: false,
             },
         ],
