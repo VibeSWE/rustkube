@@ -259,7 +259,7 @@ jobs:
 
       - name: Bring up RustKube (1 voter + ${{ env.NODES }} fake-runtime agents)
         env:
-          WAL_TMPFS: ${{ inputs.wal_tmpfs }}
+          WAL_TMPFS: ${{ (inputs.wal_tmpfs || contains(github.ref_name, 'tmpfs')) }}
         run: |
           set -euo pipefail
           data=()
@@ -306,7 +306,7 @@ jobs:
   upstream:
     name: Upstream ${{ matrix.config }}
     needs: [resolve, tools]
-    if: needs.resolve.outputs.ok == 'true' && (github.event_name != 'workflow_dispatch' || inputs.upstream)
+    if: needs.resolve.outputs.ok == 'true' && ((github.event_name != 'workflow_dispatch' && !contains(github.ref_name, '-ab-')) || inputs.upstream)
     runs-on: ubuntu-24.04
     timeout-minutes: 200
     strategy:
@@ -373,7 +373,7 @@ jobs:
   ceiling:
     name: RustKube node ceiling
     needs: [resolve, tools, build]
-    if: needs.resolve.outputs.ok == 'true' && (github.event_name != 'workflow_dispatch' || inputs.ceiling)
+    if: needs.resolve.outputs.ok == 'true' && ((github.event_name != 'workflow_dispatch' && !contains(github.ref_name, '-ab-')) || inputs.ceiling)
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -448,7 +448,7 @@ jobs:
 
       - name: Compare
         env:
-          NOTE: "`${{ needs.resolve.outputs.ref }}` @ `${{ needs.resolve.outputs.sha }}`, ${{ needs.resolve.outputs.nodes }} nodes, runner ubuntu-24.04, ${{ github.event_name }}${{ inputs.wal_tmpfs && ', EXPERIMENT: RustKube data dir on tmpfs' || '' }}"
+          NOTE: "`${{ needs.resolve.outputs.ref }}` @ `${{ needs.resolve.outputs.sha }}`, ${{ needs.resolve.outputs.nodes }} nodes, runner ubuntu-24.04, ${{ github.event_name }}${{ (inputs.wal_tmpfs || contains(github.ref_name, 'tmpfs')) && ', EXPERIMENT: RustKube data dir on tmpfs' || '' }}"
         run: |
           set -uo pipefail
           for c in load density; do
