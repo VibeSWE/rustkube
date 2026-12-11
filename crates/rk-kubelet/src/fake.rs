@@ -1354,6 +1354,8 @@ struct RtState {
     resource_update: bool,
     /// `supports_user_namespaces` (default `false`).
     user_namespaces: bool,
+    /// `supports_recursive_read_only_for_handler("")` (default `false`).
+    recursive_read_only: bool,
     /// `supports_pid_target` (default `true`).
     pid_target: bool,
     /// Remaining injected `update_container_resources` failures per name.
@@ -1569,6 +1571,7 @@ impl FakeRuntime {
                     fail_leaked_listing: 0,
                     resource_update: true,
                     user_namespaces: false,
+                    recursive_read_only: false,
                     pid_target: true,
                     fail_updates: HashMap::new(),
                     unreadable_markers: 0,
@@ -1611,6 +1614,12 @@ impl FakeRuntime {
     /// Whether the runtime supports `hostUsers: false` pods on the default handler.
     pub fn set_user_namespaces(&self, v: bool) {
         lock(&self.inner.state).user_namespaces = v;
+    }
+
+    /// Whether the default handler binds read-only mounts recursively
+    /// read-only (`supports_recursive_read_only_for_handler("")`).
+    pub fn set_recursive_read_only(&self, v: bool) {
+        lock(&self.inner.state).recursive_read_only = v;
     }
 
     /// Registers a non-default runtime handler (`RuntimeClass.handler`) and
@@ -2951,6 +2960,10 @@ impl PodRuntime for FakeRuntime {
             || lock(&self.inner.state)
                 .runtime_handlers
                 .contains_key(runtime_handler)
+    }
+
+    fn supports_recursive_read_only_for_handler(&self, runtime_handler: &str) -> bool {
+        runtime_handler.is_empty() && lock(&self.inner.state).recursive_read_only
     }
 
     fn supports_user_namespaces_for_handler(&self, runtime_handler: &str) -> bool {
