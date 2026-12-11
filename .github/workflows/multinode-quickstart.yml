@@ -20,6 +20,12 @@
 # PASS (F-168: RC_MODE=1 makes proof.sh run them unconditionally), and proof.sh's "CHECKS total=N expected=M" has
 # N == M >= rc_expected_checks (49; fail closed when fewer).
 # The verifier records it with rc.py record.
+#
+# coredns_imports=true (opt-in, iteration or RC mode): after the proof, tools/multinode-quickstart/coredns-imports.sh
+# runs the F-250/F-259 CoreDNS K3s-import fixture (Astra rc9 verifier check 3) on the same cluster: real CoreDNS
+# with a shadowing coredns-custom block and a nested import, publication on an HA term change and on a single-node
+# start. Its own report (coredns-imports-report.txt, 10 checks, COREDNS_IMPORTS_RESULT) is uploaded with the
+# rest; it never changes the proof's CHECK count or the RC verdict above, but a FAIL fails the job.
 name: Multi-node quick-start (no-flags workers)
 
 on:
@@ -58,6 +64,10 @@ on:
         description: "RC mode: the kit's expected CHECK count (fail closed unless proof.sh's own CHECKS line matches and is at least this)"
         type: string
         default: "49"
+      coredns_imports:
+        description: "Also run the CoreDNS K3s-import fixture after the proof (F-250/F-259, Astra rc9 check 3)"
+        type: boolean
+        default: false
       test_restart_primary:
         description: "SELF-TEST ONLY (F-168 negative control): restart the stopped primary voter mid failover window; forces VERDICT=FAIL, never record"
         type: boolean
@@ -247,11 +257,18 @@ jobs:
           fi
           bash tools/multinode-quickstart/proof.sh
 
+      - name: CoreDNS K3s-import fixture (F-250/F-259)
+        # After the proof even when it failed (the fixture reports its own setup); skipped unless asked for.
+        if: always() && inputs.coredns_imports
+        run: bash tools/multinode-quickstart/coredns-imports.sh
+
       - name: Summary
         if: always()
         run: |
-          { echo '```'; cat "$KIT/f104-proof-report.txt" 2>/dev/null || echo "no report"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          { echo '```'; cat "$KIT/f104-proof-report.txt" 2>/dev/null || echo "no report"
+            cat "$KIT/coredns-imports-report.txt" 2>/dev/null || true; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
           mkdir -p results && cp -r "$KIT/f104-proof-report.txt" "$KIT/logs" results/ 2>/dev/null || true
+          cp "$KIT/coredns-imports-report.txt" results/ 2>/dev/null || true
 
       - name: RC verdict + META/SHA256SUMS for rc.py record (fail closed)
         if: always() && env.RC_COMMIT != ''
