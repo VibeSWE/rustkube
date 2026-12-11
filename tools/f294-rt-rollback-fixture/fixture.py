@@ -46,12 +46,14 @@ F-303 (RC12-02) mode `upgrade`, the shipped single binary going FORWARD: N = --o
 the Localhost-AppArmor pod; the server detaches; <W>/bin/rustkube is replaced by N+1 = --new (the
 candidate), which ADOPTS the running runtime N. Two matrix rows (--upgrade-from):
   skewed  (N = rc11, a runtime that cannot confine) (a) within CONVERGE s the Localhost container is
-          STOPPED (no live process; never a new unconfined one) and stays stopped HOLD s, a pod Event and
-          a True node condition (--cond-re on type/reason/message) say why, and a new exec is refused;
+          STOPPED (no live process; never a new unconfined one) and stays stopped HOLD s, a Warning
+          AppArmorNotEnforced pod Event and node condition RuntimeAppArmorUnavailable=True
+          (AdoptedRuntimeLacksAppArmor) say why, a Localhost exec is refused naming AppArmor, and an exec
+          into the plain container still works;
           (b) the server is restarted with --stop-runtime-on-exit and stopped (the runtime stops), then
           started plainly: within CONVERGE s the pod is Running+ready with every process in the profile
           (enforce), a new exec runs in it, and the condition has cleared.
-          Cases (9): adopt, skew_stopped, skew_event, skew_condition, skew_exec_refused,
+          Cases (10): adopt, skew_stopped, skew_event, skew_condition, skew_exec_refused, skew_plain_exec,
           restart_confined, restart_exec, restart_condition_cleared, plain_running.
   capable (N = rc12, a runtime that confines) the adopted container is verified and KEEPS running: the
           same pid, in the profile, restartCount unchanged for HOLD s; a new exec runs in the profile;
@@ -101,7 +103,7 @@ CASES = ("adopt", "journal_open", "node_ready", "plain_survives", "privileged", 
 FEATURES = ("privileged", "procmount", "apparmor")
 UPGRADE_CASES = {
     # N's runtime cannot confine (e.g. rc11): fail closed, then a runtime restart confines.
-    "skewed": ("adopt", "skew_stopped", "skew_event", "skew_condition", "skew_exec_refused",
+    "skewed": ("adopt", "skew_stopped", "skew_event", "skew_condition", "skew_exec_refused", "skew_plain_exec",
                "restart_confined", "restart_exec", "restart_condition_cleared", "plain_running"),
     # N's runtime confines (e.g. rc12): the adopted container is verified and keeps running.
     "capable": ("adopt", "kept_running", "kept_exec", "kept_no_condition", "plain_running"),
@@ -737,17 +739,19 @@ def run_selfexe(v, pids, sampler, results):
         f"[cold] plain not Running+ready under a live rt N: {json.dumps(cs)[:300]}"])
 
 
+# A's contract (F-303): the node condition, the pod events and the exec refusal text.
+COND_TYPE, COND_REASON = "RuntimeAppArmorUnavailable", "AdoptedRuntimeLacksAppArmor"
+EVENT_REASON = "AppArmorNotEnforced"
+
+
 def flagged_conditions(v):
-    """Node conditions with status True (other than Ready) whose type/reason/message match --cond-re."""
+    """`RuntimeAppArmorUnavailable` conditions with status True (as `type/reason: message`)."""
     code, n = v.api.req("GET", f"/api/v1/nodes/{NODE}")
     if code != 200 or not isinstance(n, dict):
         return None
-    out = []
-    for c in n.get("status", {}).get("conditions", []):
-        text = " ".join(str(c.get(k, "")) for k in ("type", "reason", "message"))
-        if c.get("type") != "Ready" and c.get("status") == "True" and re.search(v.a.cond_re, text):
-            out.append(f"{c.get('type')}/{c.get('reason')}: {str(c.get('message'))[:160]}")
-    return out
+    return [f"{c.get('type')}/{c.get('reason')}: {str(c.get('message'))[:160]}"
+            for c in n.get("status", {}).get("conditions", [])
+            if c.get("type") == COND_TYPE and c.get("status") == "True"]
 
 
 def apparmor_state(v):
@@ -795,7 +799,7 @@ def pod_events(v, case):
     items = ev.get("items", []) if code == 200 and isinstance(ev, dict) else []
     return [f"{e.get('type')}/{e.get('reason')}: {str(e.get('message'))[:200]}" for e in items
             if (e.get("involvedObject") or {}).get("name") == f"f294-{case}"
-            and re.search(v.a.cond_re, f"{e.get('reason')} {e.get('message')}")]
+            and e.get("reason") == EVENT_REASON and e.get("type") == "Warning"]
 
 
 def upgrade_capable(v, pids, orig, results):
@@ -827,6 +831,14 @@ def upgrade_capable(v, pids, orig, results):
     cur = flagged_conditions(v)
     results["kept_no_condition"] = (cur == [], [f"unexpected condition: {cur}"] if cur else
                                     ["no matching True node condition"])
+
+
+def plain_exec(v):
+    """A `kubectl exec` into the plain (non-Localhost) container: (rc, stderr tail)."""
+    r = subprocess.run([v.a.kubectl, "--kubeconfig", v.kc, "--request-timeout=15s", "exec", "f294-plain",
+                        "-c", "c", "--", "/bin/busybox", "true"], capture_output=True, text=True,
+                       timeout=60)
+    return r.returncode, (r.stderr or "").strip().replace("\n", " ")[-200:]
 
 
 def upgrade_skewed(v, pids, orig, results):
@@ -867,13 +879,17 @@ def upgrade_skewed(v, pids, orig, results):
         f"stopped at +{settled_at:.0f}s, held {HOLD:.0f}s; waiting={waiting!r}"])
     ev = pod_events(v, "apparmor")
     results["skew_event"] = (bool(ev), [f"event(s): {ev[-2:]}"] if ev else [
-        f"no Event for f294-apparmor matching /{v.a.cond_re}/"])
+        f"no Warning {EVENT_REASON} Event for f294-apparmor"])
     cur = flagged_conditions(v)
-    results["skew_condition"] = (bool(cur), [f"condition(s) set: {cur}"] if cur else [
-        f"no True node condition matching /{v.a.cond_re}/"])
+    ok_c = any(c.startswith(f"{COND_TYPE}/{COND_REASON}:") for c in cur or [])
+    results["skew_condition"] = (ok_c, [f"condition(s) set: {cur}"] if ok_c else [
+        f"no {COND_TYPE}=True/{COND_REASON} node condition (True ones: {cur})"])
     ok, note = exec_probe(v, "apparmor")
-    refused = note.startswith("exec refused")
-    results["skew_exec_refused"] = (refused, [note if refused else f"exec NOT refused: {note}"])
+    refused = note.startswith("exec refused") and "AppArmor" in note
+    results["skew_exec_refused"] = (refused, [note if refused else
+                                              f"exec NOT refused with an AppArmor reason: {note}"])
+    rc, err = plain_exec(v)
+    results["skew_plain_exec"] = (rc == 0, [f"exec into the plain container rc={rc} {err}"])
 
     # (b) restart the runtime: --stop-runtime-on-exit, stop, plain start.
     v.stop_server()
@@ -1034,8 +1050,6 @@ def main():
     r.add_argument("--expect-fail", default="")
     r.add_argument("--upgrade-from", choices=("skewed", "capable"), default="skewed",
                    help="upgrade mode: N's runtime cannot (skewed, rc11) or can (capable, rc12) confine")
-    r.add_argument("--cond-re", default=r"(?i)apparmor",
-                   help="upgrade mode: the node condition for a held Localhost pod (type/reason/message)")
     return main_run(ap.parse_args())
 
 
