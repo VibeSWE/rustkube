@@ -111,45 +111,6 @@ fn err(kind: NftErrorKind, ctx: &str, detail: String) -> NftError {
     NftError::new(kind, ctx, detail)
 }
 
-/// The fail-closed refusal of a table another owner left (kept: it may be a
-/// live agent's), with whose it is and how to clear it safely when stale
-/// (F-274: a node re-created under a new name on the same host found the
-/// table its previous agent left).
-#[cold]
-#[inline(never)]
-fn err_foreign_table(ours: &[u8], userdata: Option<&[u8]>) -> NftError {
-    let prefix = NETPOL_OWNER_PREFIX.as_bytes();
-    let node = |m: &[u8]| String::from_utf8_lossy(m.strip_prefix(prefix).unwrap_or(m)).into_owned();
-    let delete = format!("`nft delete table inet {NETPOL_TABLE}`");
-    let detail = match userdata {
-        Some(u) if u.starts_with(prefix) => {
-            let old = node(u);
-            format!(
-                "inet {NETPOL_TABLE} exists with owner marker {:?}: the RustKube node agent of node \
-                 {old:?} created it, not this one (node {:?}); refusing to program it. If no \
-                 RustKube agent for node {old:?} runs on this host any more (the node was renamed \
-                 or re-created, or its cluster torn down while it was stopped), the table is \
-                 stale: delete it with {delete} and restart. While that agent still runs, \
-                 deleting it stops that agent's NetworkPolicy enforcement",
-                String::from_utf8_lossy(u),
-                node(ours),
-            )
-        }
-        Some(u) => format!(
-            "inet {NETPOL_TABLE} exists with owner marker {:?}, not a RustKube node agent's; \
-             refusing to program it. Delete it with {delete} only once whatever created it is \
-             gone",
-            String::from_utf8_lossy(u)
-        ),
-        None => format!(
-            "inet {NETPOL_TABLE} exists with no owner marker, so RustKube did not create it; \
-             refusing to program it. Delete it with {delete} only once whatever created it is \
-             gone"
-        ),
-    };
-    err(NftErrorKind::ForeignTable, "probe netpol table", detail)
-}
-
 impl<B: NftBackend> NetpolApplier<B> {
     /// `marker` must start with [`NETPOL_OWNER_PREFIX`] and should be persisted
     /// by the caller, so a restarted agent re-adopts the table it created.
@@ -191,9 +152,14 @@ impl<B: NftBackend> NetpolApplier<B> {
             TableOwnerProbe::Present { userdata } if userdata.as_deref() == Some(&self.marker) => {
                 Ok(true)
             }
-            TableOwnerProbe::Present { userdata } => {
-                Err(err_foreign_table(&self.marker, userdata.as_deref()))
-            }
+            TableOwnerProbe::Present { userdata } => Err(err(
+                NftErrorKind::ForeignTable,
+                "probe netpol table",
+                format!(
+                    "inet {NETPOL_TABLE} exists with owner {:?}; refusing to program it",
+                    userdata.map(|u| String::from_utf8_lossy(&u).into_owned())
+                ),
+            )),
         }
     }
 

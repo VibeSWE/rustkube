@@ -47,9 +47,7 @@ IP), and submits a UID+resourceVersion-bound `/approval` update (`pending_servin
 
 Teardown (always, also on SIGINT/SIGTERM/SIGHUP and via `teardown`) runs
 agent before server; per node: stop units, `cgroup.kill` the run's cgroup,
-delete the `inet rustkube_proxy` and `inet rustkube_netpol` tables only
-when this run created them (F-274: a netpol table left behind made the next
-run, with a new node name, fail cluster-up),
+delete the `inet rustkube_proxy` table only when this run created it,
 delete only this run's `proto 247` route, restore a sysctl this run changed,
 lazily unmount (`umount2(MNT_DETACH | UMOUNT_NOFOLLOW)`, deepest first)
 mounts STRICTLY under the run's workdir, remove the workdir, then verify no
@@ -93,10 +91,6 @@ RESULT_MARK = "RK2N-RESULT "
 # babel 42, bgp 186, isis 187, ospf 188, rip 189, eigrp 192).
 ROUTE_PROTO = 247
 PROXY_TABLE = ("inet", "rustkube_proxy")  # rk-proxy-nft RUSTKUBE_TABLE
-NETPOL_TABLE = ("inet", "rustkube_netpol")  # rk-netpol-nft NETPOL_TABLE
-# The nftables tables a run creates, with the state key recording that it did
-# (preflight proves each absent first). Native NetworkPolicy runs on both nodes.
-RUN_TABLES = ((PROXY_TABLE, "owns_proxy_table"), (NETPOL_TABLE, "owns_netpol_table"))
 CNI_NETWORK = "rk2n"
 CNI_CONF_NAME = "10-rk2n.conflist"
 CNI_PLUGINS = ("ptp", "host-local", "loopback")
@@ -188,9 +182,8 @@ COEXISTENCE: tuple[tuple[str, str, str, str], ...] = (
     (
         "netfilter",
         "kube-proxy iptables(-nft) KUBE-* chains, flannel FLANNEL-*, kube-router KUBE-ROUTER-*",
-        "rk-proxy owns only table `inet rustkube_proxy`, native NetworkPolicy only `inet rustkube_netpol` (each refused if it "
-        "pre-exists; deleted on teardown): ClusterIP rules match only --service-cidr, NodePort rules only --node-port-range; "
-        "CNI uses no ipMasq/portmap",
+        "rk-proxy owns only table `inet rustkube_proxy` (refused if it pre-exists; deleted on teardown): ClusterIP "
+        "rules match only --service-cidr, NodePort rules only --node-port-range; CNI uses no ipMasq/portmap",
         "isolated (shared-benign: both use the 0x4000 masquerade mark; K3s's nat binding at prio 100 precedes rk-proxy's 110)",
     ),
     ("cni-conf-dir", "/var/lib/rancher/k3s/agent/etc/cni/net.d", "<workdir>/cni/net.d (--cni-conf-dir)", "isolated"),
@@ -982,15 +975,10 @@ def route_is_direct(route_get: list, iface: str) -> tuple[bool, str]:
     return True, f"on-link via {iface}"
 
 
-def nft_table_listed(nft_tables_out: str, table: tuple[str, str]) -> bool:
-    """`nft list tables` contains `table <family> <name>`."""
-    want = f"table {table[0]} {table[1]}"
-    return any(line.strip() == want for line in nft_tables_out.splitlines())
-
-
 def proxy_table_listed(nft_tables_out: str) -> bool:
     """`nft list tables` contains `table inet rustkube_proxy`."""
-    return nft_table_listed(nft_tables_out, PROXY_TABLE)
+    want = f"table {PROXY_TABLE[0]} {PROXY_TABLE[1]}"
+    return any(line.strip() == want for line in nft_tables_out.splitlines())
 
 
 def our_route_present(route_show: list, cidr: str) -> bool:
@@ -1227,13 +1215,8 @@ def node_preflight(plan: Plan, role: str) -> dict:
     rc, out, err = sh(["nft", "list", "tables"])
     if rc != 0:
         viol.append(f"nft list tables failed: {err.strip()[:200]}")
-    else:
-        for table, _ in RUN_TABLES:
-            if nft_table_listed(out, table):
-                viol.append(
-                    f"nft table {' '.join(table)} already exists (another RustKube on this node, or one an earlier "
-                    f"run left: `nft delete table {' '.join(table)}` once no RustKube runs here)"
-                )
+    elif proxy_table_listed(out):
+        viol.append(f"nft table {' '.join(PROXY_TABLE)} already exists (another RustKube on this node?)")
     for unit in plan.units(role):
         load, active = unit_state(unit)
         if load not in ("not-found", "unknown") or active not in ("inactive", "unknown"):
@@ -1308,8 +1291,6 @@ def _prepare_common(plan: Plan, role: str, state: dict) -> dict:
         # rk-proxy runs on the server node always, on the agent node unless --no-agent-proxy;
         # preflight proved the table absent, so this run creates it.
         owns_proxy_table=role == "server" or plan.agent_proxy,
-        # F-274: native NetworkPolicy (the default) programs its table on both nodes.
-        owns_netpol_table=True,
         route_added=False,
         cgroup_created=False,
         ip_forward_prev=pre["facts"].get("ip_forward"),
@@ -1403,29 +1384,6 @@ def teardown_steps(role: str) -> list[str]:
     stops = ["stop:server"] if role == "server" else ["stop:agent", "stop:rt"]
     tail = ["kill-cgroup", "cni-nat", "nft-table", "route"] + (["sysctl"] if role == "server" else []) + ["mounts", "workdir", "verify"]
     return stops + tail
-
-
-def _remove_run_tables(state: dict, problems: list[str]) -> str:
-    """Delete each nft table of RUN_TABLES this run recorded creating; keep
-    (and report) one it has no ownership record for."""
-    rc, out, err = sh(["nft", "list", "tables"])
-    expect(rc == 0, f"nft list tables failed: {err.strip()[:200]}")
-    done = []
-    for table, key in RUN_TABLES:
-        name = " ".join(table)
-        if not nft_table_listed(out, table):
-            done.append(f"{name}: absent")
-        elif state.get(key):
-            rc, o2, e2 = sh(["nft", "delete", "table", *table])
-            if rc == 0:
-                done.append(f"{name}: deleted (created by this run)")
-            else:  # still try the next table
-                done.append(f"{name}: delete failed")
-                problems.append(f"nft delete table {name} failed: {(o2 + e2).strip()[:200]}")
-        else:
-            done.append(f"{name}: kept (not created by this run)")
-            problems.append(f"nft table {name} exists but this run has no ownership record")
-    return "; ".join(done)
 
 
 def _sweep_cni_nat(network: str) -> str:
@@ -1559,7 +1517,17 @@ def node_teardown(plan: Plan, role: str) -> dict:
                 else:
                     results[step] = _sweep_cni_nat(plan.cni_network())
             elif step == "nft-table":
-                results[step] = _remove_run_tables(state, problems)
+                rc, out, _ = sh(["nft", "list", "tables"])
+                if rc == 0 and proxy_table_listed(out):
+                    if state.get("owns_proxy_table"):
+                        rc, o2, e2 = sh(["nft", "delete", "table", *PROXY_TABLE])
+                        expect(rc == 0, f"nft delete table failed: {(o2 + e2).strip()}")
+                        results[step] = "deleted (created by this run)"
+                    else:
+                        results[step] = "kept (not created by this run)"
+                        problems.append(f"nft table {' '.join(PROXY_TABLE)} exists but this run has no ownership record")
+                else:
+                    results[step] = "absent"
             elif step == "route":
                 cidr = plan.pod_cidr(plan.peer(role))
                 if our_route_present(sh_json(["ip", "-j", "route", "show", cidr]), cidr):
