@@ -10,8 +10,10 @@
 #   mode              "selfexe" (default; the shipped single binary: package replacement, server N adopts the
 #                     N+1 runtime (skew leg), then the anchor dies and a fresh rt N opens the N+1 journal (cold
 #                     leg)) or "siblings" (stress: --runtime-bin-dir, rt N replays under the live N+1 anchor);
-#                     or "upgrade" (F-303, per-RC gate from rc13: N starts a Localhost-AppArmor pod, the
-#                     candidate N+1 adopts the runtime; the running container and a new exec must be confined);
+#                     or "upgrade" (F-303, per-RC gate from rc13; "upgrade_from": "skewed" (N = rc11) or "capable"
+#                     (N = rc12): N starts a Localhost-AppArmor pod and N+1 adopts the runtime; skewed: the
+#                     container is stopped (event + condition, exec refused) until a runtime restart confines it;
+#                     capable: it keeps running, verified, and a new exec is confined; see the fixture);
 #   *_sha / *_sha256  commit and rustkube sha256 of N+1 (new) and N (old). Bytes are an RC reproduce (release,
 #                     --locked, rustc 1.100.1 as root, CARGO_HOME=/root/.cargo, CARGO_INCREMENTAL=0, as in
 #                     f285-forward-fixture.yml) that FAILS unless the binary's sha256 matches;
@@ -93,13 +95,13 @@ jobs:
             [ -f .github/f294-runs.json ] || { echo "::error::a t3/f294-run-* branch must add .github/f294-runs.json"; exit 1; }
             runs=$(jq -c . .github/f294-runs.json)
           fi
-          runs=$(echo "$runs" | jq -c 'map(.expect_fail //= "" | .new_from_run //= "" | .old_from_run //= "" | .mode //= "selfexe")')
+          runs=$(echo "$runs" | jq -c 'map(.expect_fail //= "" | .new_from_run //= "" | .old_from_run //= "" | .mode //= "selfexe" | .upgrade_from //= "skewed")')
           echo "$runs" | jq -e 'type == "array" and length > 0 and all(.[];
             (.id|test("^[a-z0-9][a-z0-9._-]{0,31}$"))
             and (.new_sha|test("^[0-9a-f]{40}$")) and (.old_sha|test("^[0-9a-f]{40}$"))
             and (.new_sha256|test("^[0-9a-f]{64}$")) and (.old_sha256|test("^[0-9a-f]{64}$"))
             and (.new_from_run|test("^[0-9]*$")) and (.old_from_run|test("^[0-9]*$"))
-            and (.mode|test("^(selfexe|siblings|upgrade)$"))
+            and (.mode|test("^(selfexe|siblings|upgrade)$")) and (.upgrade_from|test("^(skewed|capable)$"))
             and (.expect_fail|test("^(report|[a-z_]+(,[a-z_]+)*)?$")))
             and ([.[].id] | length == (unique | length))' >/dev/null \
             || { echo "::error::invalid run entries: $runs"; exit 1; }
@@ -235,7 +237,7 @@ jobs:
           chmod 0755 "$RUNNER_TEMP/kubectl"
       - name: Run the fixture
         run: |
-          sudo python3 tools/f294-rt-rollback-fixture/fixture.py run --mode "${{ matrix.mode }}" \
+          sudo python3 tools/f294-rt-rollback-fixture/fixture.py run --mode "${{ matrix.mode }}" --upgrade-from "${{ matrix.upgrade_from }}" \
             --kubectl "$RUNNER_TEMP/kubectl" --new "$PWD/kit/new/rustkube" \
             --old "$PWD/kit/old/rustkube" --work /var/lib/rk-f294 --cni-bin-dir "$CNI_BIN_DIR" \
             --expect-fail "${{ matrix.expect_fail }}" 2>&1 | tee "$RUNNER_TEMP/f294-report.txt"

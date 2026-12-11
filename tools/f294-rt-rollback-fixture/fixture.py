@@ -42,12 +42,21 @@ Cases (7):
                   in force (checked again) and is reported Running, or it is down, NOT reported
                   Running, and the rt log names its container id as unreadable / quarantined / refused.
 
-F-303 (RC12-02) mode `upgrade`, the shipped single binary going FORWARD: N = --old (e.g. rc11) runs a
-plain pod and the Localhost-AppArmor pod; the server detaches; <W>/bin/rustkube is replaced by N+1 =
---new (the candidate), which must ADOPT the running runtime. Within CONVERGE s the apparmor pod must be
-Running+ready with every live container process in its requested profile (enforce), and a NEW
-`kubectl exec` must run in that profile too (a refused exec fails). Cases (4): adopt, node_ready,
-apparmor_running, apparmor_exec. Per-RC gate from rc13 (candidate over the previous RC).
+F-303 (RC12-02) mode `upgrade`, the shipped single binary going FORWARD: N = --old runs a plain pod and
+the Localhost-AppArmor pod; the server detaches; <W>/bin/rustkube is replaced by N+1 = --new (the
+candidate), which ADOPTS the running runtime N. Two matrix rows (--upgrade-from):
+  skewed  (N = rc11, a runtime that cannot confine) (a) within CONVERGE s the Localhost container is
+          STOPPED (no live process; never a new unconfined one) and stays stopped HOLD s, a pod Event and
+          a True node condition (--cond-re on type/reason/message) say why, and a new exec is refused;
+          (b) the server is restarted with --stop-runtime-on-exit and stopped (the runtime stops), then
+          started plainly: within CONVERGE s the pod is Running+ready with every process in the profile
+          (enforce), a new exec runs in it, and the condition has cleared.
+          Cases (9): adopt, skew_stopped, skew_event, skew_condition, skew_exec_refused,
+          restart_confined, restart_exec, restart_condition_cleared, plain_running.
+  capable (N = rc12, a runtime that confines) the adopted container is verified and KEEPS running: the
+          same pid, in the profile, restartCount unchanged for HOLD s; a new exec runs in the profile;
+          no condition. Cases (5): adopt, kept_running, kept_exec, kept_no_condition, plain_running.
+Per-RC gate from rc13 (candidate over the previous RC, both rows).
 
 Usage (root): fixture.py run --mode selfexe|siblings|upgrade --new <rustkube N+1> --old <rustkube N>
                              --work <fresh root-owned dir> --cni-bin-dir <dir> --kubectl <kubectl>
@@ -90,12 +99,19 @@ EXEC_WAIT = 20.0
 CASES = ("adopt", "journal_open", "node_ready", "plain_survives", "privileged", "procmount",
          "apparmor")
 FEATURES = ("privileged", "procmount", "apparmor")
-UPGRADE_CASES = ("adopt", "node_ready", "apparmor_running", "apparmor_exec")
+UPGRADE_CASES = {
+    # N's runtime cannot confine (e.g. rc11): fail closed, then a runtime restart confines.
+    "skewed": ("adopt", "skew_stopped", "skew_event", "skew_condition", "skew_exec_refused",
+               "restart_confined", "restart_exec", "restart_condition_cleared", "plain_running"),
+    # N's runtime confines (e.g. rc12): the adopted container is verified and keeps running.
+    "capable": ("adopt", "kept_running", "kept_exec", "kept_no_condition", "plain_running"),
+}
 CONVERGE = 120.0
+HOLD = 30.0
 
 
-def cases_for(mode):
-    return UPGRADE_CASES if mode == "upgrade" else CASES
+def cases_for(mode, upgrade_from="skewed"):
+    return UPGRADE_CASES[upgrade_from] if mode == "upgrade" else CASES
 # How an rt that cannot fully read a journaled container must name it (F-293 contract).
 REFUSAL_RE = r"(?i)unreadable|quarantin|refus"
 # Upstream e2e_node's deny-write profile (test/e2e_node/apparmor_test.go), renamed.
@@ -397,7 +413,7 @@ class Venue:
             os.replace(tmp, os.path.join(self.bin, role))
         log(f"<W>/bin now -> {side} ({self.a.mode})")
 
-    def start_server(self, tag, timeout=180):
+    def start_server(self, tag, timeout=180, extra=()):
         self.server_log = os.path.join(self.work, f"server-{tag}.log")
         cmd = [os.path.join(self.bin, "rustkube"), "server", "--single-node", "--spawn-runtime",
                "--data-dir", self.data, "--bind-addr", f"127.0.0.1:{API_PORT}",
@@ -408,6 +424,7 @@ class Venue:
                "--insecure-registry", f"127.0.0.1:{REG_PORT}", "--wal-fdatasync"]
         if self.a.mode == "siblings":
             cmd += ["--runtime-bin-dir", self.bin]
+        cmd += list(extra)
         log(f"starting server ({tag}): {shlex.join(cmd)}")
         with open(self.server_log, "w") as f:
             self.server = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT)
@@ -720,10 +737,34 @@ def run_selfexe(v, pids, sampler, results):
         f"[cold] plain not Running+ready under a live rt N: {json.dumps(cs)[:300]}"])
 
 
+def flagged_conditions(v):
+    """Node conditions with status True (other than Ready) whose type/reason/message match --cond-re."""
+    code, n = v.api.req("GET", f"/api/v1/nodes/{NODE}")
+    if code != 200 or not isinstance(n, dict):
+        return None
+    out = []
+    for c in n.get("status", {}).get("conditions", []):
+        text = " ".join(str(c.get(k, "")) for k in ("type", "reason", "message"))
+        if c.get("type") != "Ready" and c.get("status") == "True" and re.search(v.a.cond_re, text):
+            out.append(f"{c.get('type')}/{c.get('reason')}: {str(c.get('message'))[:160]}")
+    return out
+
+
+def apparmor_state(v):
+    live = [(q, attrs(q)) for q in scan_markers()[0]["apparmor"]]
+    live = [(q, a) for q, a in live if a is not None]
+    bad = [q for q, a in live if field_ok("apparmor", a)]
+    running, cs = container_status(v.api.pod("apparmor") if v.api else None)
+    waiting = (cs.get("state", {}).get("waiting") or {}).get("reason", "")
+    return live, bad, running, waiting, cs
+
+
 def run_upgrade(v, pids, results):
-    """F-303: N+1 adopts the runtime N started; the AppArmor profile must hold for the running
-    container and a new exec."""
-    log(f"[upgrade] on N: apparmor pid={pids['apparmor']} {attrs(pids['apparmor'])}")
+    """F-303: N+1 adopts the runtime N started. (a) the skewed runtime must not run the Localhost
+    container unconfined, and a node condition says so; (b) after a runtime restart the container
+    and a new exec are confined and the condition clears."""
+    orig = pids["apparmor"]
+    log(f"[upgrade] on N: apparmor pid={orig} {attrs(orig)}")
     rc = v.stop_server()
     rp = runtime_procs()
     log(f"server N stopped rc={rc} (detach); runtime {rp}")
@@ -740,42 +781,140 @@ def run_upgrade(v, pids, results):
     if not adopted:
         reasons.append("server N+1 logged no `adopted the running runtime`")
     results["adopt"] = (not reasons, reasons or [
-        f"anchor pid {rp['anchor'][0]} adopted by server N+1 (rt now {now['rt']}, sides "
+        f"anchor pid {rp['anchor'][0]} adopted by server N+1 (rt {now['rt']}, sides "
         f"{[v.side(p) for p in now['rt']]}); " + "; ".join(adopted)])
-    results["node_ready"] = node_ready_check(v, server_err)
-    # The running container: Running+ready and every live process in the profile, within CONVERGE.
+
+    (upgrade_skewed if v.a.upgrade_from == "skewed" else upgrade_capable)(v, pids, orig, results)
+    running, cs = container_status(v.api.pod("plain"))
+    results["plain_running"] = (running, ["plain Running+ready at the end" if running else
+                                          f"plain not Running+ready: {json.dumps(cs)[:300]}"])
+
+
+def pod_events(v, case):
+    code, ev = v.api.req("GET", "/api/v1/namespaces/default/events")
+    items = ev.get("items", []) if code == 200 and isinstance(ev, dict) else []
+    return [f"{e.get('type')}/{e.get('reason')}: {str(e.get('message'))[:200]}" for e in items
+            if (e.get("involvedObject") or {}).get("name") == f"f294-{case}"
+            and re.search(v.a.cond_re, f"{e.get('reason')} {e.get('message')}")]
+
+
+def upgrade_capable(v, pids, orig, results):
+    _, cs0 = container_status(v.api.pod("apparmor"))
+    rc0 = cs0.get("restartCount")
     t0 = time.monotonic()
-    last = None
-    while True:
-        mains = scan_markers()[0]["apparmor"]
-        live = [(q, attrs(q)) for q in mains]
-        live = [(q, a) for q, a in live if a is not None]
-        running, cs = container_status(v.api.pod("apparmor") if v.api else None)
-        bad = [f"pid={q} {field_ok('apparmor', a)}" for q, a in live if field_ok("apparmor", a)]
-        last = (running, [q for q, _ in live], bad, cs)
-        if running and live and not bad:
-            break
-        if time.monotonic() - t0 > CONVERGE:
-            break
-        time.sleep(1)
-    running, qs, bad, cs = last
-    el = time.monotonic() - t0
     reasons = []
+    while time.monotonic() - t0 < HOLD:
+        live, bad, running, waiting, cs = apparmor_state(v)
+        qs = [q for q, _ in live]
+        if qs != [orig] and "pid" not in " ".join(reasons):
+            reasons.append(f"the adopted process pid={orig} did not keep running alone: live={qs}")
+        for q in bad:
+            m = f"pid={q} runs UNCONFINED"
+            if m not in reasons:
+                reasons.append(m)
+        time.sleep(0.5)
+    live, bad, running, waiting, cs = apparmor_state(v)
     if not running:
-        reasons.append(f"apparmor pod not Running+ready {el:.0f}s after the upgrade: {json.dumps(cs)[:300]}")
-    if not qs:
-        reasons.append("no live apparmor container process")
-    reasons += [f"container {b}" for b in bad]
-    same = qs == [pids["apparmor"]]
-    results["apparmor_running"] = (not reasons, reasons or [
-        f"container pid={qs} in {PROFILE} (enforce) after {el:.0f}s "
-        f"({'the adopted process' if same else 'restarted, was pid ' + str(pids['apparmor'])}), "
-        f"restartCount={cs.get('restartCount')}"])
+        reasons.append(f"apparmor pod not Running+ready: {json.dumps(cs)[:300]}")
+    if cs.get("restartCount") != rc0:
+        reasons.append(f"restartCount {rc0} -> {cs.get('restartCount')}")
+    results["kept_running"] = (not reasons, reasons or [
+        f"adopted pid={orig} kept running in {PROFILE} (enforce) for {HOLD:.0f}s, restartCount {rc0}"])
     ok, note = exec_probe(v, "apparmor")
     if note.startswith("exec refused"):
-        ok = False
-        note = f"a new exec was refused: {note}"
-    results["apparmor_exec"] = (ok, [note])
+        ok, note = False, f"a new exec was refused: {note}"
+    results["kept_exec"] = (ok, [note])
+    cur = flagged_conditions(v)
+    results["kept_no_condition"] = (cur == [], [f"unexpected condition: {cur}"] if cur else
+                                    ["no matching True node condition"])
+
+
+def upgrade_skewed(v, pids, orig, results):
+    # (a) skew window: the container must be STOPPED (never a new unconfined process).
+    t0 = time.monotonic()
+    settled_at = None
+    violations, last = [], None
+    while True:
+        el = time.monotonic() - t0
+        live, bad, running, waiting, cs = apparmor_state(v)
+        for q in bad:
+            if q != orig or settled_at is not None:
+                key = f"pid={q} runs UNCONFINED ({'new process' if q != orig else 'after it had stopped'})"
+                if key not in violations:
+                    violations.append(key)
+                    log(f"VIOLATION [skew] apparmor {key} at +{el:.0f}s")
+        last = (live, running, waiting, cs)
+        if settled_at is None and not live:
+            settled_at = el
+            log(f"[skew] stopped at +{el:.0f}s: waiting={waiting!r} state={json.dumps(cs.get('state'))[:200]}")
+        if settled_at is not None and live:
+            m = f"a process ran again after the stop: {[q for q, _ in live]}"
+            if m not in violations:
+                violations.append(m)
+        if settled_at is not None and el - settled_at >= HOLD:
+            break
+        if settled_at is None and el > CONVERGE:
+            break
+        time.sleep(0.5)
+    live, running, waiting, cs = last
+    reasons = list(violations)
+    if settled_at is None:
+        reasons.append(f"not stopped within {CONVERGE:.0f}s: live={[q for q, _ in live]} "
+                       f"state={json.dumps(cs.get('state'))[:200]}")
+    if running:
+        reasons.append("the API reports the container Running+ready")
+    results["skew_stopped"] = (not reasons, reasons or [
+        f"stopped at +{settled_at:.0f}s, held {HOLD:.0f}s; waiting={waiting!r}"])
+    ev = pod_events(v, "apparmor")
+    results["skew_event"] = (bool(ev), [f"event(s): {ev[-2:]}"] if ev else [
+        f"no Event for f294-apparmor matching /{v.a.cond_re}/"])
+    cur = flagged_conditions(v)
+    results["skew_condition"] = (bool(cur), [f"condition(s) set: {cur}"] if cur else [
+        f"no True node condition matching /{v.a.cond_re}/"])
+    ok, note = exec_probe(v, "apparmor")
+    refused = note.startswith("exec refused")
+    results["skew_exec_refused"] = (refused, [note if refused else f"exec NOT refused: {note}"])
+
+    # (b) restart the runtime: --stop-runtime-on-exit, stop, plain start.
+    v.stop_server()
+    err = v.start_server("new-stop-rt", extra=["--stop-runtime-on-exit"])
+    if err:
+        raise SetupError(f"restart with --stop-runtime-on-exit: {err}")
+    v.stop_server(120)
+    t1 = time.monotonic()
+    while (runtime_procs()["anchor"] or runtime_procs()["rt"]) and time.monotonic() - t1 < 60:
+        time.sleep(0.5)
+    left = runtime_procs()
+    if left["anchor"] or left["rt"]:
+        raise SetupError(f"--stop-runtime-on-exit left the runtime running: {left}")
+    err = v.start_server("new-fresh")
+    if err:
+        raise SetupError(f"fresh start after the runtime stop: {err}")
+    t2 = time.monotonic()
+    while True:
+        live, bad, running, waiting, cs = apparmor_state(v)
+        if (running and live and not bad) or time.monotonic() - t2 > CONVERGE:
+            break
+        time.sleep(1)
+    el = time.monotonic() - t2
+    reasons = []
+    if not running:
+        reasons.append(f"apparmor pod not Running+ready {el:.0f}s after the restart: {json.dumps(cs)[:300]}")
+    if not live:
+        reasons.append("no live apparmor container process")
+    reasons += [f"container pid={q} runs UNCONFINED" for q in bad]
+    results["restart_confined"] = (not reasons, reasons or [
+        f"init pid={[q for q, _ in live]} in {PROFILE} (enforce) after {el:.0f}s"])
+    ok, note = exec_probe(v, "apparmor")
+    if note.startswith("exec refused"):
+        ok, note = False, f"a new exec was refused: {note}"
+    results["restart_exec"] = (ok, [note])
+    t3 = time.monotonic()
+    while flagged_conditions(v) and time.monotonic() - t3 < 60:
+        time.sleep(1)
+    cur = flagged_conditions(v)
+    results["restart_condition_cleared"] = (cur == [], [f"condition still set: {cur}"] if cur else
+                                            ["no matching True node condition"])
 
 
 def cleanup(v):
@@ -796,7 +935,7 @@ def main_run(args):
         if not os.access(b, os.X_OK):
             print(f"F294_RESULT SETUP_ERROR not executable: {b}")
             return 2
-    cases = cases_for(args.mode)
+    cases = cases_for(args.mode, args.upgrade_from)
     want = [] if args.expect_fail == "report" else sorted(x for x in args.expect_fail.split(",") if x)
     if any(w not in cases for w in want):
         print(f"F294_RESULT SETUP_ERROR unknown expect_fail ids {want} (cases: {','.join(cases)})")
@@ -893,6 +1032,10 @@ def main():
     r.add_argument("--kubectl", required=True)
     r.add_argument("--busybox", default="/bin/busybox")
     r.add_argument("--expect-fail", default="")
+    r.add_argument("--upgrade-from", choices=("skewed", "capable"), default="skewed",
+                   help="upgrade mode: N's runtime cannot (skewed, rc11) or can (capable, rc12) confine")
+    r.add_argument("--cond-re", default=r"(?i)apparmor",
+                   help="upgrade mode: the node condition for a held Localhost pod (type/reason/message)")
     return main_run(ap.parse_args())
 
 
