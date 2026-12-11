@@ -488,7 +488,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             let plugins: Arc<dyn crate::devices::DevicePlugins> = s.clone();
             crate::devices::DeviceManager::new(plugins, Arc::clone(&checkpoints), alloc.uids())
         });
-        let former_devices = if devices.is_none() {
+        let former_devices = if devices.is_some() {
             crate::devices::DeviceManager::former_node_resources(&checkpoints)
         } else {
             Vec::new()
