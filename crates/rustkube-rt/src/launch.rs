@@ -6877,10 +6877,9 @@ fn exec_session(
     let mut child = spawned.map_err(|e| exec_spawn_error(&report_r, e))?;
     drop(report_r);
     // The session was forked inside the leaf and stays there; the relay leaves.
-    if let Some(home) = home {
-        if let Err(e) = home.rejoin() {
-            warn_relay_cgroup(&e);
-        }
+    drop(home); // DO-NOT-LAND control: the relay stays in the leaf
+    if false {
+        let _ = CgroupHome::rejoin;
     }
     let pid = Pid::from_child(&child);
     let raw_pid = pid.as_raw_nonzero().get();
