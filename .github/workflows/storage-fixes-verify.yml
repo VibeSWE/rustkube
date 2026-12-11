@@ -68,8 +68,9 @@ jobs:
           CARGO_BUILD_JOBS: "2"
         run: |
           set -eux
-          cargo nextest run --locked -p rk-projected --no-run
-          bin=$(ls -t target/debug/deps/suite-* | grep -v '\.d$' | head -1)
+          cargo test --locked -p rk-projected --test suite --no-run --message-format=json \
+            | jq -r 'select(.reason == "compiler-artifact" and .target.kind == ["test"]) | .executable' > bin.txt
+          bin=$(head -1 bin.txt); test -x "$bin"
           sudo env RK_REQUIRE_PRIVILEGED=1 "$bin" --exact volumes::empty_dir_memory_is_size_capped_tmpfs volumes::empty_dir_root_mode_follows_the_medium --test-threads 1 | tee priv.log
           grep -q "2 passed" priv.log
 
@@ -136,8 +137,9 @@ jobs:
           set +e
           if [ "$FIX" = E2 ]; then
             # The tmpfs test needs root: run the suite binary itself, as root.
-            cargo nextest run --locked -p "$PKG" --no-run
-            bin=$(ls -t target/debug/deps/suite-* | grep -v '\.d$' | head -1)
+            cargo test --locked -p rk-projected --test suite --no-run --message-format=json \
+              | jq -r 'select(.reason == "compiler-artifact" and .target.kind == ["test"]) | .executable' > bin.txt
+            bin=$(head -1 bin.txt); test -x "$bin"
             sudo env RK_REQUIRE_PRIVILEGED=1 "$bin" --exact "volumes::$TEST" > raw.log 2>&1
             # libtest output in nextest's line shape, for the counting below.
             sed -e "s|^test volumes::$TEST \.\.\. ok|        PASS [ libtest ] $TEST|" \
