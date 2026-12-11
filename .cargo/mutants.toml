@@ -1,0 +1,25 @@
+# cargo-mutants configuration (read by `cargo mutants` from the workspace root).
+# Scope + noise filters for .github/workflows/mutants.yml; the crate list and the
+# missed-mutant ratchet live in tools/mutants/.
+#
+# Generated API types, test/bench code and spikes are never mutated.
+exclude_globs = [
+  "**/generated/**",
+  "**/tests/**",
+  "**/benches/**",
+  "**/examples/**",
+  "crates/*-spike/**",
+]
+
+# Mutants whose survival says nothing about a decision: formatting, metrics
+# counters, std::error::Error plumbing. Matched against the `--list` names.
+exclude_re = [
+  "<impl [A-Za-z:]*fmt::(Display|Debug) for [^>]*>::fmt",
+  "<impl [A-Za-z:]*[Ee]rror for [^>]*>::(source|description|cause)",
+  "[A-Za-z]*Metrics(Snapshot)?(<[^>]*>)?::",
+  "::metrics -> ",
+  "::as_metric_[a-z_]* -> ",
+]
+
+# Doctests are slow to build and never the only check on a decision.
+additional_cargo_test_args = ["--tests"]
