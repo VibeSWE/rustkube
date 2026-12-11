@@ -27,7 +27,7 @@ env:
   CARGO_PROFILE_TEST_DEBUG: "0"
   FIX_A: 7aee1bef1c3defd540015dc185eb7c44ff2727c6
   FIX_B: 1be1a801d0c3af975b28817a2f83b85c6f3f5a09
-  FIX_E: c06f5b088be56f3c13d43412063968428faa80d8
+  FIX_E: 4808c45862a8451c71eebd27143e090ec3ba03d2
 
 jobs:
   verify:
@@ -38,8 +38,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - fix: B
+          - fix: F
             pkg: rk-kubelet
+          - fix: F
+            pkg: rk-projected
     steps:
       - name: Free runner disk and add swap
         run: |
@@ -82,10 +84,10 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - fix: B-ro
+          - fix: F
             pkg: rk-kubelet
-            test: local_and_host_path_pvs_are_bound_as_host_paths_honouring_claim_read_only
-            expect: "/ro: the claim's readOnly makes this mount read-only"
+            test: empty_dir_ownership_is_applied_once_across_kubelet_restarts
+            expect: "a restart does not walk fsGroup ownership again"
     steps:
       - name: Free runner disk and add swap
         run: |
@@ -104,7 +106,13 @@ jobs:
           FIX: ${{ matrix.fix }}
         run: |
           set -eux
-          if [ "$FIX" = B-ro ]; then
+          if [ "$FIX" = F ]; then
+            # Keep the marker writes, never honour them: every restart sets up again.
+            f=crates/rk-kubelet/src/volumes.rs
+            grep -q '^ *let ready = volume_marked(markers.empty_dir_ready, name)?;$' "$f"
+            sed -i 's#^\( *\)let ready = volume_marked(markers.empty_dir_ready, name)?;$#\1let ready = volume_marked(markers.empty_dir_ready, name)? \&\& false;#' "$f"
+            grep -n 'let ready = ' "$f"
+          elif [ "$FIX" = B-ro ]; then
             # Keep classification and plans, drop only the claim's readOnly at the mounts.
             f=crates/rk-kubelet/src/volumes.rs
             grep -q '^ *|| vols\.read_only\.contains(&vm\.name);$' "$f"
