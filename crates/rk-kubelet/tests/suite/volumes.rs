@@ -590,6 +590,140 @@ fn empty_dir_ownership_is_applied_once_across_kubelet_restarts() {
     std::fs::remove_dir_all(&root).ok();
 }
 
+/// A fsGroup `emptyDir` named `scratch` of pod `pod` on `root`; every call
+/// is a freshly started kubelet (no in-memory fingerprints).
+fn fsg_setup(
+    root: &std::path::Path,
+    memory: bool,
+    gid: u32,
+) -> rk_kubelet::Result<std::path::PathBuf> {
+    use rk_kubelet::volumes::{VolumeKind, VolumePlan};
+    let plans = vec![VolumePlan {
+        name: "scratch".to_owned(),
+        kind: VolumeKind::EmptyDir {
+            memory,
+            size_limit: None,
+            fs_group: Some(gid),
+        },
+    }];
+    HostVolumeManager::new(root, memory)
+        .setup("pod", &plans)
+        .map(|v| v.paths.get("scratch").cloned().expect("path"))
+}
+
+fn mode_of(p: &std::path::Path) -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(p).expect("stat").mode() & 0o7777
+}
+
+fn chmod_to(p: &std::path::Path, m: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).expect("chmod");
+}
+
+/// The ready marker goes BEFORE a setup that is not a reuse (upstream
+/// `SetUpAt` removes it when the volume directory is missing): a setup that
+/// then fails — here the volume directory was replaced by a file — leaves no
+/// stale "ready" that a later retry could trust.
+#[test]
+fn empty_dir_ready_marker_goes_before_a_setup_that_is_not_a_reuse() {
+    use std::os::unix::fs::MetadataExt;
+
+    let root = scratch("fsgroup-ready-a");
+    let gid = std::fs::metadata(&root).expect("stat").gid();
+    let marker = root.join("pods/pod/emptydir-ready/scratch");
+    let dir = fsg_setup(&root, false, gid).expect("setup");
+    assert!(marker.is_file(), "ready after a successful setup");
+
+    std::fs::remove_dir_all(&dir).expect("remove volume dir");
+    std::fs::write(&dir, b"not a directory").expect("file in its place");
+    assert!(fsg_setup(&root, false, gid).is_err(), "setup fails");
+    assert!(
+        !marker.exists(),
+        "the ready marker went before the failed setup"
+    );
+
+    std::fs::remove_file(&dir).expect("remove file");
+    let again = fsg_setup(&root, false, gid).expect("setup");
+    assert_eq!(mode_of(&again), 0o2777);
+    assert!(marker.is_file(), "ready again");
+    HostVolumeManager::new(&root, false)
+        .teardown("pod")
+        .expect("teardown");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// A ready fsGroup `emptyDir` is reused only while its root still has the
+/// group and `setgid`; a root that lost them is set up and walked again.
+#[test]
+fn empty_dir_reuse_requires_the_fs_group_on_the_root() {
+    use std::os::unix::fs::MetadataExt;
+
+    let root = scratch("fsgroup-ready-b");
+    let gid = std::fs::metadata(&root).expect("stat").gid();
+    let dir = fsg_setup(&root, false, gid).expect("setup");
+    let file = dir.join("private");
+    std::fs::write(&file, b"x").expect("write");
+    chmod_to(&file, 0o600);
+    chmod_to(&dir, 0o777);
+    fsg_setup(&root, false, gid).expect("setup");
+    assert_eq!(
+        mode_of(&dir),
+        0o2777,
+        "a root without setgid is not reused: fsGroup is applied again"
+    );
+    assert_eq!(mode_of(&file), 0o660, "and the tree is walked again");
+    HostVolumeManager::new(&root, false)
+        .teardown("pod")
+        .expect("teardown");
+    std::fs::remove_dir_all(&root).ok();
+}
+
+/// Root only (`RK_REQUIRE_PRIVILEGED=1` turns the skip into a failure): a
+/// memory `emptyDir` whose tmpfs is still mounted is reused as it stands —
+/// unless its root lacks the fsGroup, as a tmpfs remounted after a reboot
+/// does when the kubelet died before the walk finished (`root:root 1777`
+/// under a stale ready marker): that one is walked again.
+#[test]
+fn memory_empty_dir_ready_window_is_walked_again_as_root() {
+    use std::os::unix::fs::MetadataExt;
+
+    if !rk_mount::rustix::process::geteuid().is_root() {
+        assert!(
+            std::env::var_os("RK_REQUIRE_PRIVILEGED").is_none(),
+            "RK_REQUIRE_PRIVILEGED is set but not running as root"
+        );
+        eprintln!("SKIP memory_empty_dir_ready_window_is_walked_again_as_root: needs root");
+        return;
+    }
+    const GID: u32 = 4321;
+    let root = scratch("fsgroup-ready-mem");
+    let dir = fsg_setup(&root, true, GID).expect("setup");
+    let st = std::fs::metadata(&dir).expect("stat");
+    assert_eq!((st.gid(), mode_of(&dir)), (GID, 0o3777), "tmpfs root owned");
+    let file = dir.join("private");
+    std::fs::write(&file, b"x").expect("write");
+    chmod_to(&file, 0o600);
+
+    fsg_setup(&root, true, GID).expect("setup");
+    assert_eq!(mode_of(&file), 0o600, "a mounted, owned tmpfs is reused");
+
+    std::os::unix::fs::chown(&dir, Some(0), Some(0)).expect("chown");
+    chmod_to(&dir, 0o1777);
+    fsg_setup(&root, true, GID).expect("setup");
+    let st = std::fs::metadata(&dir).expect("stat");
+    assert_eq!(
+        (st.gid(), mode_of(&dir)),
+        (GID, 0o3777),
+        "a ready tmpfs whose root lacks the fsGroup is walked again"
+    );
+    assert_eq!(mode_of(&file), 0o660);
+    HostVolumeManager::new(&root, true)
+        .teardown("pod")
+        .expect("teardown");
+    std::fs::remove_dir_all(&root).ok();
+}
+
 #[test]
 fn sub_paths_resolve_beneath_the_pinned_volume_root_only() {
     use rk_kubelet::ErrorKind;
