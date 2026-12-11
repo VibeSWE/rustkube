@@ -2142,6 +2142,156 @@ mod tests {
         assert!(shapes.len() > 1000, "{}", shapes.len());
     }
 
+    /// F-302 (rc12 Astra RC12-01) reference shapes, after `-A FORWARD`:
+    /// the managed jump plain and commented (quotes, backslashes, `-j`/`-g`
+    /// and the chain's name as comment text, two comments, non-ASCII, 203
+    /// bytes), packet-qualified (`-s`, `! -s`, `-d`, `-i`, `! -i`, `-o`,
+    /// `-p` with `--dport`, conntrack, set, mark, combined plus a comment)
+    /// and goto (plain, qualified, commented).
+    fn f302_refs() -> Vec<String> {
+        let long = format!("{}{}", "c".repeat(200), "end");
+        let mut refs: Vec<String> = [
+            "-j RUSTKUBE-FORWARD",
+            "-m comment --comment \"rustkube managed\" -j RUSTKUBE-FORWARD",
+            "-m comment --comment -j -j RUSTKUBE-FORWARD",
+            "-m comment --comment RUSTKUBE-FORWARD -j RUSTKUBE-FORWARD",
+            "-m comment --comment \"say \\\"hi\\\" \\\\ -g x\" -j RUSTKUBE-FORWARD",
+            "-m comment --comment a -m comment --comment b -j RUSTKUBE-FORWARD",
+            "-m comment --comment \"pods \u{fc}n\u{ef}c\u{f6}de \u{2713}\" -j RUSTKUBE-FORWARD",
+            "-s 10.0.0.0/8 -j RUSTKUBE-FORWARD",
+            "! -s 10.0.0.0/8 -j RUSTKUBE-FORWARD",
+            "-d 10.244.0.0/16 -j RUSTKUBE-FORWARD",
+            "-i eth0 -j RUSTKUBE-FORWARD",
+            "! -i docker0 -j RUSTKUBE-FORWARD",
+            "-o cni0 -j RUSTKUBE-FORWARD",
+            "-p tcp -m tcp --dport 53 -j RUSTKUBE-FORWARD",
+            "-p udp -m udp --dport 53 -j RUSTKUBE-FORWARD",
+            "-m conntrack --ctstate RELATED,ESTABLISHED -j RUSTKUBE-FORWARD",
+            "-m set --match-set pods src -j RUSTKUBE-FORWARD",
+            "-m mark --mark 0x1 -j RUSTKUBE-FORWARD",
+            "-s 10.0.0.0/8 -i eth0 -m comment --comment \"restored by firewall\" \
+             -j RUSTKUBE-FORWARD",
+            "-g RUSTKUBE-FORWARD",
+            "-s 10.0.0.0/8 -g RUSTKUBE-FORWARD",
+            "-m comment --comment x -g RUSTKUBE-FORWARD",
+        ]
+        .map(str::to_owned)
+        .to_vec();
+        refs.push(format!("-m comment --comment {long} -j RUSTKUBE-FORWARD"));
+        refs
+    }
+
+    /// The F-302 matrix: every [`f302_refs`] shape at the top, between two
+    /// guards, at the safe place or after the deny (unreachable); alone,
+    /// twice, or next to a well-placed managed jump; with no deny or a
+    /// plain one; with references in other chains (`DOCKER-USER` ahead of
+    /// its own drop; a custom admin chain ahead of its deny and a ufw goto)
+    /// or none; policy DROP or ACCEPT. Lookalikes (another chain's name
+    /// sharing the prefix, the name as comment or log-prefix text, `-j` as
+    /// comment text) sit among the guards and must survive untouched.
+    fn f302_shapes() -> Vec<Sim> {
+        const LOOKALIKES: [&str; 6] = [
+            "-j RUSTKUBE-FORWARD-X",
+            "-s 198.51.100.0/24 -m comment --comment RUSTKUBE-FORWARD -j DROP",
+            "-s 198.51.100.0/24 -m comment --comment \"-j RUSTKUBE-FORWARD\" -j DROP",
+            "-s 198.51.100.0/24 -j LOG --log-prefix RUSTKUBE-FORWARD",
+            "-s 198.51.100.0/24 -m comment --comment -j -j DROP",
+            "-s 10.244.0.0/16 -d 198.51.100.9/32 -j ACCEPT",
+        ];
+        let ranges = [cidr("10.244.0.0/16")];
+        let mut out = Vec::new();
+        for r in f302_refs() {
+            for pos in 0..4 {
+                for dup in 0..3 {
+                    for deny in [false, true] {
+                        for others in 0..3 {
+                            for policy_drop in [false, true] {
+                                let mut rules: Vec<String> = Vec::new();
+                                let at = |p: usize, rules: &mut Vec<String>| {
+                                    if p == pos {
+                                        rules.push(r.clone());
+                                        if dup == 1 {
+                                            rules.push(r.clone());
+                                        }
+                                    }
+                                };
+                                at(0, &mut rules);
+                                rules.push("-j DOCKER-USER".to_owned());
+                                at(1, &mut rules);
+                                rules.push(
+                                    "-s 10.244.0.0/16 -d 203.0.113.7/32 -p tcp -m tcp \
+                                     --dport 5432 -j DROP"
+                                        .to_owned(),
+                                );
+                                rules.extend(LOOKALIKES.map(str::to_owned));
+                                if others == 2 {
+                                    rules.push("-j ADMIN-EGRESS".to_owned());
+                                    rules.push("-j ufw-user-forward".to_owned());
+                                }
+                                at(2, &mut rules);
+                                if dup == 2 {
+                                    rules.push("-j RUSTKUBE-FORWARD".to_owned());
+                                }
+                                if deny {
+                                    rules.push("-j DROP".to_owned());
+                                }
+                                at(3, &mut rules);
+                                let refs: Vec<&str> = rules.iter().map(String::as_str).collect();
+                                let mut sim = Sim::new(policy_drop, &refs, Some(&ranges))
+                                    .with_chain("RUSTKUBE-FORWARD-X", &[])
+                                    .with_chain("ADMIN-EGRESS", &[]);
+                                let docker_user: &[&str] = if others == 1 {
+                                    &[
+                                        "-j RUSTKUBE-FORWARD",
+                                        "-s 10.244.0.0/16 -d 192.0.2.2/32 -p tcp -m tcp \
+                                         --dport 8080 -j DROP",
+                                        "-j RETURN",
+                                    ]
+                                } else {
+                                    &[
+                                        "-s 10.244.0.0/16 -d 192.0.2.2/32 -p tcp -m tcp \
+                                         --dport 8080 -j DROP",
+                                        "-j RETURN",
+                                    ]
+                                };
+                                sim = sim.with_chain("DOCKER-USER", docker_user);
+                                if others == 2 {
+                                    sim.others.retain(|(c, _)| c != "ADMIN-EGRESS");
+                                    sim = sim
+                                        .with_chain(
+                                            "ADMIN-EGRESS",
+                                            &["-s 10.244.0.0/16 -j RUSTKUBE-FORWARD", "-j DROP"],
+                                        )
+                                        .with_chain(
+                                            "ufw-user-forward",
+                                            &["-s 10.0.0.0/8 -g RUSTKUBE-FORWARD"],
+                                        );
+                                }
+                                out.push(sim);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// F-302 (rc12 Astra RC12-01, P0): every reference shape of
+    /// [`f302_shapes`] ends as the single managed jump ([`check_shape`]),
+    /// lookalikes untouched. Before the fix a packet-qualified or goto
+    /// reference was neither a guard nor a jump and survived every pass.
+    #[test]
+    fn f302_every_reference_shape_ends_as_the_single_managed_jump() {
+        let ranges = [cidr("10.244.0.0/16")];
+        let shapes = f302_shapes();
+        for start in &shapes {
+            check_shape(start, &ranges);
+        }
+        println!("F-302 matrix: {} shapes", shapes.len());
+        assert!(shapes.len() > 3000, "{}", shapes.len());
+    }
+
     /// The well-placed managed jump in a DROP-policy FORWARD with our
     /// accepts: the state a verified pass leaves.
     fn f302_verified() -> Sim {
@@ -2525,6 +2675,132 @@ mod tests {
         child("recheck");
         assert_eq!(ipt(&["-S", "FORWARD"]), fwd);
         f282_f283_commented_rules_netns(h, a, child);
+        f302_references_netns(h, a, child);
+        f302_refcount_header_netns(h);
+    }
+
+    /// F-302 on a real kernel, after the F-282 steps (verified state, the
+    /// administrator's 9090 drop in FORWARD and `DOCKER-USER`'s 8080
+    /// drop): a packet-qualified, a goto and a `DOCKER-USER` reference each
+    /// bypass a drop until the recheck deletes it by its exact argv,
+    /// leaving the kernel's count at 1; the chain's name as comment text
+    /// on an administrator's drop is not a reference and stays.
+    fn f302_references_netns(h: &str, a: &str, child: &dyn Fn(&str) -> String) {
+        let ipt = |args: &[&str]| {
+            let mut v = vec!["ip", "netns", "exec", h, "iptables", "-w", "5"];
+            v.extend_from_slice(args);
+            run(&v)
+        };
+        let refcount = || parse_refcount(CHILD_CHAIN, &ipt(&["-L", CHILD_CHAIN, "-n"]));
+        assert_eq!(refcount(), Some(1), "{}", ipt(&["-S"]));
+        let cases: [(&[&str], u16); 3] = [
+            (
+                &[
+                    "-I",
+                    "FORWARD",
+                    "1",
+                    "-s",
+                    "10.42.0.0/16",
+                    "-m",
+                    "comment",
+                    "--comment",
+                    "restored by firewall",
+                    "-j",
+                    CHILD_CHAIN,
+                ],
+                9090,
+            ),
+            (&["-I", "FORWARD", "1", "-i", "ha", "-g", CHILD_CHAIN], 9090),
+            (
+                &[
+                    "-I",
+                    "DOCKER-USER",
+                    "1",
+                    "-s",
+                    "10.42.0.0/16",
+                    "-j",
+                    CHILD_CHAIN,
+                ],
+                8080,
+            ),
+        ];
+        for (rule, port) in cases {
+            ipt(rule);
+            assert!(
+                reaches(a, "192.0.2.2", port),
+                "F-302: {rule:?} bypasses the drop on {port} before the fix"
+            );
+            assert_eq!(refcount(), Some(2), "{}", ipt(&["-S"]));
+            let out = child("recheck");
+            let all = ipt(&["-S"]);
+            assert!(
+                !reaches(a, "192.0.2.2", port),
+                "F-302: the recheck must delete {rule:?}: {all}\n{out}"
+            );
+            assert!(reaches(a, "10.42.1.2", 80), "pod -> pod: {all}");
+            assert_eq!(refcount(), Some(1), "{all}");
+            assert!(parse_forward(&all).jump_well_placed(), "{all}");
+        }
+        let lookalike = [
+            "FORWARD",
+            "-s",
+            "10.42.0.0/16",
+            "-d",
+            "192.0.2.2",
+            "-p",
+            "tcp",
+            "--dport",
+            "7071",
+            "-m",
+            "comment",
+            "--comment",
+            CHILD_CHAIN,
+            "-j",
+            "DROP",
+        ];
+        ipt(&[&["-I"][..], &lookalike[..1], &["1"], &lookalike[1..]].concat());
+        let before = ipt(&["-S"]);
+        let out = child("ensure");
+        assert!(out.contains("Unchanged"), "{out}");
+        assert_eq!(ipt(&["-S"]), before, "a lookalike is not a reference");
+        assert!(!reaches(a, "192.0.2.2", 7071));
+        ipt(&[&["-D"][..], &lookalike[..]].concat());
+        println!("RK_F302_NETNS ok");
+    }
+
+    /// F-302: the `(N references)` header [`parse_refcount`] reads, from
+    /// both iptables backends (required under `RK_REQUIRE_NETNS_TESTS`).
+    fn f302_refcount_header_netns(h: &str) {
+        for tool in ["iptables-nft", "iptables-legacy"] {
+            if !on_path(tool) {
+                assert!(
+                    std::env::var_os("RK_REQUIRE_NETNS_TESTS").is_none(),
+                    "RK_REQUIRE_NETNS_TESTS is set but {tool} is missing"
+                );
+                eprintln!("SKIP F-302 refcount header on {tool}");
+                continue;
+            }
+            let t = |args: &[&str]| {
+                let mut v = vec!["ip", "netns", "exec", h, tool, "-w", "5"];
+                v.extend_from_slice(args);
+                run(&v)
+            };
+            let count = || parse_refcount("RKF302-T", &t(&["-L", "RKF302-T", "-n"]));
+            t(&["-N", "RKF302-T"]);
+            assert_eq!(count(), Some(0), "{tool}");
+            t(&["-A", "INPUT", "-s", "203.0.113.0/24", "-j", "RKF302-T"]);
+            t(&["-A", "INPUT", "-s", "203.0.113.1/32", "-g", "RKF302-T"]);
+            let list = t(&["-L", "RKF302-T", "-n"]);
+            assert_eq!(parse_refcount("RKF302-T", &list), Some(2), "{tool}: {list}");
+            t(&["-D", "INPUT", "-s", "203.0.113.0/24", "-j", "RKF302-T"]);
+            t(&["-D", "INPUT", "-s", "203.0.113.1/32", "-g", "RKF302-T"]);
+            assert_eq!(count(), Some(0), "{tool}");
+            t(&["-X", "RKF302-T"]);
+            println!(
+                "RK_F302_REFCOUNT {tool} ok: {}",
+                list.lines().next().unwrap_or("")
+            );
+        }
     }
 
     /// F-270, on a real kernel: a host whose FORWARD policy is DROP with a
