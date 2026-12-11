@@ -13,7 +13,8 @@ use rustkube_server_single::pod_overlay::REPLY_TABLE;
 use super::overlay::is_overlay_rule;
 use super::{
     BIN_ALIASES, CNI_NETWORK, CniAttachment, HostportRules, KNOWN_NFT_TABLES, Layout,
-    OWNED_ROUTE_PROTOCOL, Scan, UNINSTALL_SCRIPT, UNINSTALL_SCRIPT_MARKER, parse_hostport,
+    OWNED_ROUTE_PROTOCOL, Scan, UNINSTALL_SCRIPT, UNINSTALL_SCRIPT_MARKER, has_forward_accept,
+    parse_hostport,
 };
 use crate::service;
 
@@ -47,6 +48,7 @@ pub fn scan(layout: &Layout) -> (Scan, Vec<String>) {
         }
     }
     s.hostport = hostport_rules();
+    s.forward_accept = forward_accept_tools();
     if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
         s.links = rd
             .filter_map(Result::ok)
@@ -281,6 +283,26 @@ pub fn iptables_save(tool: &str) -> Option<String> {
     o.status
         .success()
         .then(|| String::from_utf8_lossy(&o.stdout).into_owned())
+}
+
+/// IPv4 iptables backends whose `filter` table holds the server's FORWARD
+/// accept chain or a jump to it.
+fn forward_accept_tools() -> Vec<String> {
+    let Some((plain, variants)) = IPTABLES_FAMILIES.first() else {
+        return Vec::new();
+    };
+    let mut dumps: Vec<(&str, String)> = variants
+        .iter()
+        .filter_map(|t| iptables_save(t).map(|s| (*t, s)))
+        .collect();
+    if dumps.is_empty() {
+        dumps.extend(iptables_save(plain).map(|s| (*plain, s)));
+    }
+    dumps
+        .into_iter()
+        .filter(|(_, dump)| has_forward_accept(dump))
+        .map(|(tool, _)| tool.to_owned())
+        .collect()
 }
 
 /// Leftover hostport rules of [`CNI_NETWORK`] in every iptables backend.

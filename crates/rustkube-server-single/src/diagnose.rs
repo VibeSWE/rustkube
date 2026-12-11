@@ -356,7 +356,7 @@ fn explain(code: ErrorCode, ctx: &Context<'_>) -> Diagnosis {
             let cidr = cfg.map_or_else(|| "--pod-cidr".to_owned(), |c| c.pod_cidr.to_string());
             (
                 "pods on this node reach each other (and CoreDNS) through the kernel's forward hook, and a drop there is final: Docker, ufw and firewalld set the FORWARD policy to DROP, so pod DNS and pod-to-pod traffic fail while the node looks Ready".into(),
-                format!("iptables FORWARD: nothing to do, the server inserts `-j {}` (accepting {cidr} both ways) at the top of FORWARD at startup; another nftables forward chain: add `ip saddr {cidr} accept` and `ip daddr {cidr} accept` to it (the server logs the exact `nft insert rule` commands)", crate::forward_accept::CHILD_CHAIN),
+                format!("iptables FORWARD: nothing to do, the server adds `-j {}` (accepting {cidr} both ways) to FORWARD at startup, after the host's own filters (DOCKER-USER, ufw, firewalld), so they still apply to pods; another nftables forward chain: append `ip saddr {cidr} accept` and `ip daddr {cidr} accept` to it (the server logs the exact `nft add rule` commands)", crate::forward_accept::CHILD_CHAIN),
                 &[],
                 EXIT_ENVIRONMENT,
             )
@@ -556,7 +556,7 @@ fn preflight_with(
         }
         let forward = match facts.forward {
             crate::forward_accept::ForwardProbe::IptablesDrop => Some(format!(
-                "the iptables FORWARD chain drops forwarded traffic (policy DROP, e.g. Docker); the server will insert {} accepting {} at startup",
+                "the iptables FORWARD chain drops forwarded traffic (policy DROP, e.g. Docker); the server will add {} accepting {} at startup, after DOCKER-USER / ufw / firewalld rules",
                 crate::forward_accept::CHILD_CHAIN,
                 cfg.pod_cidr
             )),
