@@ -1,0 +1,69 @@
+# F-300 S5 verify (branch-only, never lands), toolchain 1.100.1; product head pinned.
+name: F-300 verify
+on:
+  push:
+    branches: ["t3/f300-gha-verify*"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "4"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_TARGET_DIR: /mnt/rk-target
+  HEAD_SHA: cadec4f5c1a0fcbfa935e81060b8f86b6776c906
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [slices, clippy, msrv, cifast, rt, nobpf]
+    name: ${{ matrix.leg }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: cadec4f5c1a0fcbfa935e81060b8f86b6776c906
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.leg == 'msrv' && '1.85.0' || '1.100.1' }}
+          components: clippy, rustfmt
+      - run: sudo install -d -m 0755 -o "$(id -u)" -g "$(id -g)" "$CARGO_TARGET_DIR"
+      - if: matrix.leg == 'slices'
+        run: |
+          set -e
+          for s in c905c627a8ccecc7f5defa741066e95d2c174c42 65633b1fbd6cf5343976c7bbac839e42358568d5 cadec4f5c1a0fcbfa935e81060b8f86b6776c906; do
+            git checkout -q "$s"
+            echo "== slice $s"
+            cargo fmt --all --check
+            cargo clippy --locked -p rustkube-rt --all-targets -- -D warnings
+          done
+      - if: matrix.leg == 'clippy'
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked -p rustkube-rt -p rustkube-kubelet-rt -p rk-kubelet -p rustkube-server-node-stream --all-targets -- -D warnings
+      - if: matrix.leg == 'msrv'
+        run: cargo check --locked -p rustkube-rt -p rustkube-kubelet-rt --all-targets
+      - if: matrix.leg == 'cifast'
+        run: cargo --locked xtask ci-fast --ledger conformance/ledger.toml --base-ref origin/t3/wave5-batch
+      - if: matrix.leg == 'rt'
+        run: |
+          cargo test --locked -p rustkube-rt --lib
+          cargo test --locked -p rustkube-rt --test lifecycle
+          cargo test --locked -p rustkube-kubelet-rt --lib
+      # The attach-denied venue: bpf(2) refused by seccomp for the whole tree.
+      - if: matrix.leg == 'nobpf'
+        run: |
+          set -euo pipefail
+          bin=$(cargo test --locked --no-run -p rustkube-rt --test e2e --message-format=json \
+            | jq -r 'select(.profile.test == true and .target.name == "e2e") | .executable' | tail -1)
+          echo "e2e binary: $bin"
+          sudo systemd-run --wait --pipe --collect -p SystemCallFilter=~bpf -p PrivateMounts=yes \
+            -p WorkingDirectory="$PWD" -E RK_REQUIRE_PRIVILEGED=1 -E RK_RT_REQUIRE_E2E=1 \
+            -E PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+            "$bin" allocated_devices_devcg hostpath_device_nodes_devcg device_cgroup_fallback 2>&1 | tee nobpf.log
+          grep -q "RK e2e allocated_devices_devcg refused ok" nobpf.log
+          grep -q "RK e2e hostpath_device_nodes_devcg refused ok" nobpf.log
+          grep -q "RK e2e device_cgroup_fallback ok" nobpf.log
