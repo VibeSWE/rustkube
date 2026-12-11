@@ -223,10 +223,14 @@ async fn invalid_registrations_are_refused_like_upstream() {
             DevicePluginEvent::Rejected { .. }
         ));
     }
-    // Valid, but nothing listens on the endpoint: accepted, then rejected.
-    register(dir.path(), VERSION, "absent.sock", RES)
+    // Valid, but nothing listens on the endpoint: like upstream, Register
+    // dials before answering, so the plugin gets the error (and retries).
+    let e = register(dir.path(), VERSION, "absent.sock", RES)
         .await
-        .unwrap();
+        .unwrap_err();
+    assert_eq!(e.code(), Code::Unknown, "{e}");
+    assert!(e.message().contains("failed to dial device plugin"), "{e}");
+    assert!(e.message().contains("absent.sock"), "{e}");
     let DevicePluginEvent::Rejected { error, .. } = next_event(&mut ev).await else {
         panic!("expected Rejected");
     };
