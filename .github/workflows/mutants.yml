@@ -22,10 +22,14 @@ on:
     paths:   # keep in step with the crates in tools/mutants/baseline.json (test_unit checks)
       - "crates/rk-authz/src/**"
       - "crates/rk-authz-eval/src/**"
+      - "crates/rk-crypto-kms/src/**"
+      - "crates/rk-mvcc-cacher/src/**"
       - "crates/rk-netpol/src/**"
       - "crates/rk-netpol-nft/src/**"
       - "crates/rk-proxy-model/src/**"
+      - "crates/rk-raft-store-snapshot/src/**"
       - "crates/rk-store-api/src/**"
+      - "crates/rk-wal/src/**"
       - "tools/mutants/**"
       - ".cargo/mutants.toml"
   workflow_dispatch:
