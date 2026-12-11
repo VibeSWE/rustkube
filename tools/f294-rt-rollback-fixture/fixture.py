@@ -51,8 +51,10 @@ Optional case (F-289, --late-pod-label <label>):
 
 Optional case (F-289, --plain-label <label>):
   plain_label     the plain pod's container (no securityContext) runs with AppArmor label <label> on
-                  N+1 (else SETUP_ERROR), and at the end that ORIGINAL process is still alive with the
-                  same label (e.g. a rollback of a pod that N+1 confined with its runtime default).
+                  N+1 (else SETUP_ERROR), and that ORIGINAL process is still alive with the same label
+                  under server N (e.g. a rollback of a pod that N+1 confined with its runtime default):
+                  siblings at the end; selfexe at the end of the skew leg (its cold leg kills every
+                  container by design).
 
 Usage (root): fixture.py run --mode selfexe|siblings --new <rustkube N+1> --old <rustkube N>
                              --work <fresh root-owned dir> --cni-bin-dir <dir> --kubectl <kubectl>
@@ -685,6 +687,13 @@ def late_pod_check(v, label):
     return False, [f"late pod not Running+ready within 120 s: {json.dumps(cs)[:400]}"]
 
 
+def plain_label_check(pid, want, when):
+    a = attrs(pid)
+    got = a["label"] if a else None
+    return got == want, [f"[{when}] original plain pid {pid}: label={got!r} "
+                         f"(want {want!r}; None = the process is gone)"]
+
+
 def run_siblings(v, pids, sampler, results):
     plain_cid = v.cids["plain"][0]
     rp, server_err = detach_and_adopt(v, results)
@@ -713,6 +722,8 @@ def run_selfexe(v, pids, sampler, results):
         results["late_pod"] = late_pod_check(v, v.a.late_pod_label)
     skew = feature_leg(v, sampler, "skew", v.log_size())
     plain_skew = plain_check(v, sampler, pids, plain_cid, not server_err, "skew")
+    if v.a.plain_label:
+        results["plain_label"] = plain_label_check(pids["plain"], v.a.plain_label, "skew")
     # Cold leg: the anchor dies under server N; a restarted server N spawns a fresh anchor + rt N
     # from its own inode, which opens the journal N+1 wrote.
     off = v.log_size()
@@ -805,12 +816,8 @@ def main_run(args):
         sampler = Sampler(pids["plain"])
         sampler.start()
         (run_selfexe if args.mode == "selfexe" else run_siblings)(v, pids, sampler, results)
-        if args.plain_label:
-            a = attrs(pids["plain"])
-            got = a["label"] if a else None
-            results["plain_label"] = (got == args.plain_label, [
-                f"original plain pid {pids['plain']} at the end: label={got!r} "
-                f"(want {args.plain_label!r}; None = the process is gone)"])
+        if args.plain_label and args.mode == "siblings":
+            results["plain_label"] = plain_label_check(pids["plain"], args.plain_label, "end")
     except SetupError as e:
         log(f"SETUP ERROR: {e}")
         for path in (v.server_log, v.rt_log):
