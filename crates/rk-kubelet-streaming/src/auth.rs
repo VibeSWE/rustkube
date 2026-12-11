@@ -14,6 +14,8 @@
 //! * `/stats/summary` → HTTP-method verb (`get` for `GET`, `create` for `POST`) on
 //!   `nodes/stats`
 //! * `/healthz` → `get` on `nodes/healthz`, falling back to `get` on `nodes/proxy`
+//! * `/configz` → `get` on `nodes/configz`, falling back to `get` on `nodes/proxy`
+//!   (upstream `KubeletFineGrainedAuthz`, default-on)
 
 use std::sync::Arc;
 
@@ -36,6 +38,9 @@ pub const SUBRESOURCE_STATS: &str = "stats";
 pub const SUBRESOURCE_METRICS: &str = "metrics";
 /// Kubelet `nodes/healthz` subresource.
 pub const SUBRESOURCE_HEALTHZ: &str = "healthz";
+/// Kubelet `nodes/configz` subresource (`/configz`, upstream
+/// `KubeletFineGrainedAuthz`).
+pub const SUBRESOURCE_CONFIGZ: &str = "configz";
 
 /// Returns `true` when `identity` represents an anonymous or unauthenticated caller
 /// (`system:anonymous` or member of `system:unauthenticated`).
@@ -188,7 +193,8 @@ impl KubeletAuthenticator for ChainAuthenticator {
 pub struct AuthzAttrs<'a> {
     /// Kubernetes verb (`"get"`, `"create"`, `"update"`, `"patch"`, `"delete"`).
     pub verb: &'a str,
-    /// `nodes` subresource (`"proxy"`, `"metrics"`, `"stats"`, `"log"`, `"healthz"`).
+    /// `nodes` subresource (`"proxy"`, `"metrics"`, `"stats"`, `"log"`, `"healthz"`,
+    /// `"configz"`).
     pub subresource: &'a str,
     /// Serving node name (`resourceName`).
     pub node_name: &'a str,
@@ -276,8 +282,10 @@ pub fn http_method_to_verb(method: &Method) -> &'static str {
 /// Map a routed endpoint and HTTP method to its primary upstream kubelet
 /// `nodes/<subresource>` permission (`pkg/kubelet/server/auth.go`).
 ///
-/// For `/healthz`, [`authorize_route`] checks `get nodes/healthz` first and falls back to
-/// `get nodes/proxy` if denied (matching upstream `pkg/kubelet/server/auth.go:93-125`).
+/// For `/healthz` and `/configz`, [`authorize_route`] checks `get nodes/healthz` (or
+/// `get nodes/configz`) first and falls back to `get nodes/proxy` if denied (matching
+/// upstream `pkg/kubelet/server/auth.go` `GetRequestAttributes` with
+/// `KubeletFineGrainedAuthz`).
 #[must_use]
 pub fn route_permission(route: &Route, method: &Method) -> RoutePermission {
     let verb = http_method_to_verb(method);
@@ -285,6 +293,7 @@ pub fn route_permission(route: &Route, method: &Method) -> RoutePermission {
         Route::MetricsResource => SUBRESOURCE_METRICS,
         Route::StatsSummary => SUBRESOURCE_STATS,
         Route::Healthz => SUBRESOURCE_HEALTHZ,
+        Route::Configz => SUBRESOURCE_CONFIGZ,
         Route::ContainerLogs(_) | Route::Exec(_) | Route::Attach(_) | Route::PortForward(_) => {
             SUBRESOURCE_PROXY
         }
@@ -292,10 +301,17 @@ pub fn route_permission(route: &Route, method: &Method) -> RoutePermission {
     RoutePermission { verb, subresource }
 }
 
+/// Whether `route` is authorized by `nodes/proxy` when its fine-grained
+/// subresource is denied (upstream checks `[healthz|configz, proxy]`).
+const fn has_proxy_fallback(route: &Route) -> bool {
+    matches!(route, Route::Healthz | Route::Configz)
+}
+
 /// Evaluate whether `identity` may invoke `route` with `method` on `node_name`.
 ///
-/// For `/healthz`, checks least-privilege `get nodes/healthz` first and falls back to
-/// `get nodes/proxy` only if denied. `/containerLogs` stays strictly on `get nodes/proxy`.
+/// For `/healthz` and `/configz`, checks least-privilege `get nodes/healthz` (or
+/// `get nodes/configz`) first and falls back to `get nodes/proxy` only if denied.
+/// `/containerLogs` stays strictly on `get nodes/proxy`.
 #[must_use]
 pub fn authorize_route(
     authorizer: &dyn KubeletAuthorizer,
@@ -313,7 +329,7 @@ pub fn authorize_route(
     if authorizer.authorize(identity, &attrs) {
         return true;
     }
-    if matches!(route, Route::Healthz) {
+    if has_proxy_fallback(route) {
         let fallback = AuthzAttrs {
             verb: perm.verb,
             subresource: SUBRESOURCE_PROXY,
@@ -325,7 +341,7 @@ pub fn authorize_route(
 }
 
 /// [`authorize_route`] through [`KubeletAuthorizer::authorize_async`] (same
-/// permissions and `/healthz` fallback); what the server evaluates per request.
+/// permissions and `/healthz` / `/configz` fallback); what the server evaluates per request.
 pub async fn authorize_route_async(
     authorizer: &dyn KubeletAuthorizer,
     identity: &Identity,
@@ -342,7 +358,7 @@ pub async fn authorize_route_async(
     if authorizer.authorize_async(identity, attrs).await {
         return true;
     }
-    if matches!(route, Route::Healthz) {
+    if has_proxy_fallback(route) {
         let fallback = AuthzAttrs {
             verb: perm.verb,
             subresource: SUBRESOURCE_PROXY,
@@ -749,6 +765,55 @@ mod tests {
             assert!(
                 !authorize_route(&other, &id, &route, &Method::GET, "node-1"),
                 "{sub}"
+            );
+        }
+    }
+
+    /// Upstream `KubeletFineGrainedAuthz`: `/configz` is `get nodes/configz`,
+    /// falling back to `get nodes/proxy`; no other subresource (not even
+    /// `nodes/healthz`) grants it, and `nodes/configz` grants nothing else.
+    #[test]
+    fn configz_requires_nodes_configz_or_proxy() {
+        let id = Identity::new("e2e-node");
+        let route = Route::Configz;
+        assert_eq!(
+            route_permission(&route, &Method::GET),
+            RoutePermission {
+                verb: "get",
+                subresource: SUBRESOURCE_CONFIGZ
+            }
+        );
+        let allow = |subresource| SubresourceAllow {
+            verb: "get",
+            subresource,
+            node: "node-1",
+        };
+        for sub in [SUBRESOURCE_CONFIGZ, SUBRESOURCE_PROXY] {
+            assert!(
+                authorize_route(&allow(sub), &id, &route, &Method::GET, "node-1"),
+                "{sub}"
+            );
+            assert!(
+                !authorize_route(&allow(sub), &id, &route, &Method::GET, "node-2"),
+                "{sub} on another node"
+            );
+        }
+        for sub in [
+            SUBRESOURCE_HEALTHZ,
+            SUBRESOURCE_STATS,
+            SUBRESOURCE_METRICS,
+            SUBRESOURCE_LOG,
+        ] {
+            assert!(
+                !authorize_route(&allow(sub), &id, &route, &Method::GET, "node-1"),
+                "{sub}"
+            );
+        }
+        let configz_only = allow(SUBRESOURCE_CONFIGZ);
+        for other in [Route::Healthz, Route::StatsSummary, Route::MetricsResource] {
+            assert!(
+                !authorize_route(&configz_only, &id, &other, &Method::GET, "node-1"),
+                "{other:?}"
             );
         }
     }

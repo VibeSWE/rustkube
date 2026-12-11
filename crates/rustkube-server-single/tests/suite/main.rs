@@ -85,6 +85,8 @@ mod controller_sa_reconcile;
 /// `--features cri`: the shipped server's CRI staging gate (Astra R6 P1).
 #[cfg(feature = "cri")]
 mod cri_gate;
+/// `/configz` on the kubelet endpoint (upstream node e2e `getCurrentKubeletConfig`).
+mod kubelet_configz;
 mod rbac_migration;
 mod served_r2;
 mod served_surface;

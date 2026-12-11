@@ -66,6 +66,60 @@ async fn startup_probe_gates_liveness_and_readiness() {
     h.kubelet.shutdown().await;
 }
 
+/// Upstream `prober_manager.UpdatePodStatus` runs a readiness probe with no
+/// result at once when the container becomes started; the node e2e
+/// "should be ready immediately after startupProbe succeeds" specs
+/// (regular and restartable init containers) allow 25 s with a 30 s
+/// readiness period.
+#[tokio::test(start_paused = true)]
+async fn readiness_runs_as_soon_as_the_startup_probe_succeeds() {
+    let h = Harness::start().await;
+    let startup_calls = Arc::new(AtomicU32::new(0));
+    let calls = Arc::clone(&startup_calls);
+    h.rt.script(
+        "app",
+        ContainerScript::default().with_exec(move |cmd| {
+            if cmd.first().map(String::as_str) == Some("startup") {
+                let n = calls.fetch_add(1, Ordering::SeqCst);
+                return (Duration::ZERO, i32::from(n < 2), String::new());
+            }
+            (Duration::ZERO, 0, String::new())
+        }),
+    );
+    let mut c = container("app");
+    c.startup_probe = Some(exec_probe(&["startup"], 1, 120));
+    c.readiness_probe = Some(exec_probe(&["ready"], 30, 3));
+    h.create_pod(&pod("web", vec![c]));
+
+    wait_until("started", Duration::from_secs(30), || {
+        h.pod("web")
+            .and_then(|p| status_of(&p, "app").and_then(|s| s.started))
+            == Some(true)
+    })
+    .await;
+    let started_at = tokio::time::Instant::now();
+    wait_until("Ready", Duration::from_secs(60), || {
+        ready(&h, "web").as_deref() == Some("True")
+    })
+    .await;
+    let took = started_at.elapsed();
+    assert!(
+        took < Duration::from_secs(5),
+        "ready {took:?} after started; the 30 s readiness period was waited out"
+    );
+    let names = h.rt.op_names();
+    let startup_ok = names
+        .iter()
+        .enumerate()
+        .filter(|(_, o)| o.starts_with("exec app startup"))
+        .nth(2)
+        .map(|(i, _)| i)
+        .expect("3rd startup probe succeeded");
+    let first_ready = names.iter().position(|o| o.starts_with("exec app ready"));
+    assert!(first_ready.is_some_and(|i| i > startup_ok), "{names:?}");
+    h.kubelet.shutdown().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn liveness_failure_restarts_with_probe_grace_override() {
     let h = Harness::start().await;
