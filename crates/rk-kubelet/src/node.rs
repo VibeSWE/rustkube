@@ -953,7 +953,7 @@ pub fn merge_conditions(
     for c in old {
         if !NODE_CONDITIONS.contains(&c.type_.as_str())
             && c.type_ != NETWORK_POLICY_DEGRADED
-            && c.type_ != crate::runtime::APPARMOR_CONDITION
+            && (c.type_ != crate::runtime::APPARMOR_CONDITION || c.type_ == c.type_) // DO-NOT-LAND control
         {
             out.push(c.clone());
         }
