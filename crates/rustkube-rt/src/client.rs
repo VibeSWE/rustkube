@@ -67,15 +67,44 @@ pub struct ExecSession {
     pub pidfd: OwnedFd,
     /// `[stdin_w, stdout_r, stderr_r]` or `[pty_master]`.
     pub stdio: Vec<OwnedFd>,
+    /// Read end of the session's exit-status socket
+    /// ([`Request::ExecWithStatus`]): `Some` exactly when rt has no trusted
+    /// `PIDFD_INFO_EXIT` (`< 6.15`, or `--exit-info fallback`) and the
+    /// session's parent launcher relays its `waitpid` status here. `None` on
+    /// a 6.15+ rt (and against an rt or launcher that predates the relay):
+    /// the status then comes from `PIDFD_INFO_EXIT` exactly as before.
+    pub exit_relay: Option<OwnedFd>,
+    /// The relayed status once read (`Some(None)`: the relay ended without one).
+    relayed: std::sync::OnceLock<Option<i32>>,
 }
 
+/// How long a reader waits for the relayed status after the session's pidfd
+/// turned readable (the relay's `waitpid` returns at that same exit; this
+/// only covers scheduling). Same bound as the `PIDFD_INFO_EXIT` retry loop.
+pub const EXIT_RELAY_GRACE: Duration = Duration::from_secs(2);
+
 impl ExecSession {
-    /// Waits up to `timeout` for exit; Kubernetes exit code via `PIDFD_INFO_EXIT`
-    /// (`None` on timeout, or on `< 6.15` kernels where no status is published).
+    fn new(pid: i32, pidfd: OwnedFd, stdio: Vec<OwnedFd>, exit_relay: Option<OwnedFd>) -> Self {
+        Self {
+            pid,
+            pidfd,
+            stdio,
+            exit_relay,
+            relayed: std::sync::OnceLock::new(),
+        }
+    }
+
+    /// Waits up to `timeout` for exit; Kubernetes exit code via `PIDFD_INFO_EXIT`,
+    /// or — with an [`Self::exit_relay`] — the launcher's relayed `waitpid`
+    /// status (`None` on timeout, or when no status is available: `< 6.15`
+    /// without a relay, or a relay that died first).
     #[must_use]
     pub fn wait(&self, timeout: Duration) -> Option<i32> {
         if !wait_readable(&self.pidfd, timeout) {
             return None;
+        }
+        if let Some(relay) = &self.exit_relay {
+            return self.read_relay(relay, EXIT_RELAY_GRACE);
         }
         for _ in 0..200 {
             if let IoctlOutcome::Exit(raw) = exitinfo::query_exit(&self.pidfd) {
@@ -84,6 +113,41 @@ impl ExecSession {
             crate::util::pause(Duration::from_millis(10));
         }
         None
+    }
+
+    /// Never blocks: the Kubernetes exit code once it is known (published by
+    /// `PIDFD_INFO_EXIT`, or relayed), else `None` (still running, not
+    /// published yet, or unavailable).
+    #[must_use]
+    pub fn try_exit_code(&self) -> Option<i32> {
+        match &self.exit_relay {
+            Some(relay) => self.read_relay(relay, Duration::ZERO),
+            None => match exitinfo::query_exit(&self.pidfd) {
+                IoctlOutcome::Exit(raw) => Some(WaitStatus::from_raw(raw).k8s_exit_code()),
+                _ => None,
+            },
+        }
+    }
+
+    /// Reads the relayed status (waiting up to `timeout` for it). The answer
+    /// is final once a record or EOF was read: the relay writes exactly one
+    /// record and exits.
+    fn read_relay(&self, relay: &OwnedFd, timeout: Duration) -> Option<i32> {
+        if let Some(done) = self.relayed.get() {
+            return *done;
+        }
+        if !wait_readable(relay, timeout) {
+            return None;
+        }
+        let got = match crate::wire::recv(relay) {
+            Ok(Some((m, _))) if m.op == crate::launch::EXEC_STATUS_RECORD && m.pid == self.pid => m
+                .status
+                .map(|raw| WaitStatus::from_raw(raw).k8s_exit_code()),
+            // EOF without a record (the relay died, e.g. `cgroup.kill`), or a
+            // malformed / foreign record: no status, for good.
+            Ok(_) | Err(_) => None,
+        };
+        *self.relayed.get_or_init(|| got)
     }
 }
 
@@ -179,6 +243,10 @@ pub struct Client {
     legacy_sized_exec: bool,
     /// This connection's rt supports [`Request::ExecOwnedTty`].
     sized_exec_confirmed: bool,
+    /// This connection's rt predates [`Request::ExecWithStatus`].
+    legacy_status_exec: bool,
+    /// This connection's rt supports [`Request::ExecWithStatus`].
+    status_exec_confirmed: bool,
     exec_owned_confirmed: bool,
     /// `ResyncRequired{oldest, head}` pushed on the event stream.
     pub resync: Option<(u64, u64)>,
@@ -235,6 +303,8 @@ impl Client {
             legacy_exec: false,
             legacy_sized_exec: false,
             sized_exec_confirmed: false,
+            legacy_status_exec: false,
+            status_exec_confirmed: false,
             exec_owned_confirmed: false,
             resync: None,
         };
@@ -276,6 +346,8 @@ impl Client {
         self.exec_owned_confirmed = false;
         self.legacy_sized_exec = false;
         self.sized_exec_confirmed = false;
+        self.legacy_status_exec = false;
+        self.status_exec_confirmed = false;
         Ok(())
     }
 
@@ -835,6 +907,30 @@ impl Client {
             self.probe_exec_owned()?;
         }
         let mut sized = tty_size.filter(|&(r, c)| tty && r > 0 && c > 0);
+        if !self.legacy_exec && !self.legacy_status_exec && !self.status_exec_confirmed {
+            self.probe_exec_with_status(id)?;
+        }
+        if !self.legacy_exec && self.status_exec_confirmed {
+            let (rows, cols) = sized.unwrap_or((0, 0));
+            let req_id = self.send(Request::ExecWithStatus {
+                id,
+                argv,
+                tty,
+                rows,
+                cols,
+            })?;
+            return match self.response(req_id) {
+                Ok((
+                    Response::ExecWithStatus {
+                        pid, exit_relay, ..
+                    },
+                    fds,
+                )) => self.ack_owned_exec(req_id, pid, fds, exit_relay),
+                Ok((other, _)) => Err(unexpected(&other)),
+                Err(e) if is_api_error(&e) => Err(e),
+                Err(e) => Err(exec_outcome_unknown(&e)),
+            };
+        }
         if sized.is_some() && !self.legacy_exec && !self.sized_exec_confirmed {
             self.probe_exec_owned_tty(id)?;
         }
@@ -858,27 +954,7 @@ impl Client {
             let req_id = self.send(req)?;
             match self.response(req_id) {
                 Ok((Response::Exec { pid, .. }, fds)) => {
-                    let mut it = fds.into_iter();
-                    let pidfd = it
-                        .next()
-                        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no pidfd"))?;
-                    if let Err(e) = self.call_ok(Request::ExecAck {
-                        exec_req_id: req_id,
-                    }) {
-                        let _ = rustix::process::pidfd_send_signal(
-                            &pidfd,
-                            rustix::process::Signal::KILL,
-                        );
-                        return Err(io::Error::new(
-                            e.kind(),
-                            format!("exec handoff not acknowledged (process killed): {e}"),
-                        ));
-                    }
-                    return Ok(ExecSession {
-                        pid,
-                        pidfd,
-                        stdio: it.collect(),
-                    });
+                    return self.ack_owned_exec(req_id, pid, fds, false);
                 }
                 Ok((other, _)) => return Err(unexpected(&other)),
                 // An explicit answer: rt did not run the command. A sized
@@ -905,15 +981,75 @@ impl Client {
                 let pidfd = it
                     .next()
                     .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no pidfd"))?;
-                Ok(ExecSession {
-                    pid,
-                    pidfd,
-                    stdio: it.collect(),
-                })
+                Ok(ExecSession::new(pid, pidfd, it.collect(), None))
             }
             Ok((other, _)) => Err(unexpected(&other)),
             Err(e) if is_api_error(&e) => Err(e),
             Err(e) => Err(exec_outcome_unknown(&e)),
+        }
+    }
+
+    /// Takes over an owned exec reply (`[pidfd, stdio...]`, plus the
+    /// exit-status socket last when `exit_relay`) and acknowledges it
+    /// ([`Request::ExecAck`]); a refused ack kills the process.
+    fn ack_owned_exec(
+        &mut self,
+        req_id: u32,
+        pid: i32,
+        mut fds: Vec<OwnedFd>,
+        exit_relay: bool,
+    ) -> io::Result<ExecSession> {
+        let relay = if exit_relay { fds.pop() } else { None };
+        let mut it = fds.into_iter();
+        let pidfd = it
+            .next()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "no pidfd"))?;
+        if let Err(e) = self.call_ok(Request::ExecAck {
+            exec_req_id: req_id,
+        }) {
+            let _ = rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL);
+            return Err(io::Error::new(
+                e.kind(),
+                format!("exec handoff not acknowledged (process killed): {e}"),
+            ));
+        }
+        Ok(ExecSession::new(pid, pidfd, it.collect(), relay))
+    }
+
+    /// Side-effect-free probe for [`Request::ExecWithStatus`] (same contract
+    /// as [`Self::probe_exec_owned_tty`]: an empty `argv` is refused with
+    /// `InvalidArgument` by an rt that knows it; an rt that predates it drops
+    /// the connection or answers `Unsupported`, and this client then keeps to
+    /// `ExecOwned` / `ExecOwnedTty` there — whose exit status comes from
+    /// `PIDFD_INFO_EXIT` only, exactly as before).
+    ///
+    /// # Errors
+    /// Transport errors (also a peer drop on a subscribed connection).
+    fn probe_exec_with_status(&mut self, id: ContainerId) -> io::Result<()> {
+        let req_id = self.send(Request::ExecWithStatus {
+            id,
+            argv: Vec::new(),
+            tty: false,
+            rows: 0,
+            cols: 0,
+        })?;
+        match self.response(req_id) {
+            Err(e) if is_api_error(&e) && e.kind() == io::ErrorKind::InvalidInput => {
+                self.status_exec_confirmed = true;
+                Ok(())
+            }
+            Err(e) if is_api_error(&e) && e.kind() == io::ErrorKind::Unsupported => {
+                self.legacy_status_exec = true;
+                Ok(())
+            }
+            Err(e) if !self.subscribed && is_peer_drop(&e) => {
+                self.reconnect()?;
+                self.probe_exec_owned()?;
+                self.legacy_status_exec = true;
+                Ok(())
+            }
+            Ok((other, _)) => Err(unexpected(&other)),
+            Err(e) => Err(e),
         }
     }
 
@@ -1157,6 +1293,8 @@ mod tests {
             legacy_exec: false,
             legacy_sized_exec: false,
             sized_exec_confirmed: false,
+            legacy_status_exec: false,
+            status_exec_confirmed: false,
             exec_owned_confirmed: false,
             resync: None,
         }
@@ -1671,6 +1809,7 @@ mod tests {
             b,
             vec![
                 api_err_resp(ErrorCode::NotFound), // ExecAck{0} probe: ExecOwned ok
+                api_err_resp(ErrorCode::Unsupported), // ExecWithStatus probe: predates it
                 api_err_resp(ErrorCode::InvalidArgument), // ExecOwnedTty probe
                 exec.clone(),
                 (Response::Ok, 0),
@@ -1689,9 +1828,10 @@ mod tests {
         }
         drop(client);
         let seen = srv.join().unwrap();
-        assert_eq!(seen.len(), 6, "{seen:?}");
+        assert_eq!(seen.len(), 7, "{seen:?}");
+        assert!(matches!(seen[1], Request::ExecWithStatus { .. }));
         assert_eq!(
-            seen[1],
+            seen[2],
             Request::ExecOwnedTty {
                 id,
                 argv: Vec::new(),
@@ -1705,8 +1845,123 @@ mod tests {
             rows: 43,
             cols: 132,
         };
-        assert_eq!((&seen[2], &seen[4]), (&sized, &sized));
-        assert!(matches!(seen[3], Request::ExecAck { .. }));
+        assert_eq!((&seen[3], &seen[5]), (&sized, &sized));
+        assert!(matches!(seen[4], Request::ExecAck { .. }));
+    }
+
+    /// An rt that knows [`Request::ExecWithStatus`] gets it (probed once with
+    /// an empty argv, nothing runs), carrying the tty size itself (no
+    /// `ExecOwnedTty` probe); a reply with `exit_relay` hands the LAST fd over
+    /// as the exit-status socket, the rest stay the classic stdio.
+    #[test]
+    fn exec_with_status_probes_once_and_splits_the_relay_fd() {
+        let (a, b) = pair();
+        let srv = spawn_scripted_peer(
+            b,
+            vec![
+                api_err_resp(ErrorCode::NotFound), // ExecAck{0}: ExecOwned ok
+                api_err_resp(ErrorCode::InvalidArgument), // ExecWithStatus probe
+                (
+                    Response::ExecWithStatus {
+                        pid: 11,
+                        tty: false,
+                        exit_relay: true,
+                    },
+                    5,
+                ),
+                (Response::Ok, 0),
+                (
+                    Response::ExecWithStatus {
+                        pid: 12,
+                        tty: true,
+                        exit_relay: false,
+                    },
+                    2,
+                ),
+                (Response::Ok, 0),
+            ],
+        );
+        let mut client = client_from_fd(a);
+        let id = ContainerId::new("c-1").unwrap();
+        let argv = vec!["true".to_owned()];
+        let piped = client.exec(id, argv.clone(), false).unwrap();
+        assert_eq!((piped.pid, piped.stdio.len()), (11, 3));
+        assert!(piped.exit_relay.is_some());
+        let tty = client
+            .exec_sized(id, argv.clone(), true, Some((24, 80)))
+            .unwrap();
+        assert_eq!((tty.pid, tty.stdio.len()), (12, 1));
+        assert!(tty.exit_relay.is_none());
+        drop(client);
+        let seen = srv.join().unwrap();
+        assert_eq!(seen.len(), 6, "{seen:?}");
+        assert_eq!(
+            seen[1],
+            Request::ExecWithStatus {
+                id,
+                argv: Vec::new(),
+                tty: false,
+                rows: 0,
+                cols: 0
+            }
+        );
+        assert_eq!(
+            seen[2],
+            Request::ExecWithStatus {
+                id,
+                argv: argv.clone(),
+                tty: false,
+                rows: 0,
+                cols: 0
+            }
+        );
+        assert!(matches!(seen[3], Request::ExecAck { exec_req_id } if exec_req_id > 0));
+        assert_eq!(
+            seen[4],
+            Request::ExecWithStatus {
+                id,
+                argv,
+                tty: true,
+                rows: 24,
+                cols: 80
+            }
+        );
+    }
+
+    fn relay_session(relay: OwnedFd, pid: i32) -> ExecSession {
+        let me = rustix::process::getpid();
+        let pidfd = rustix::process::pidfd_open(me, rustix::process::PidfdFlags::empty()).unwrap();
+        ExecSession::new(pid, pidfd, Vec::new(), Some(relay))
+    }
+
+    /// The relayed status: one record → the Kubernetes code (signal →
+    /// `128 + n`), read once and cached; no record yet → `None` without
+    /// blocking; EOF or a record for another pid → `None` for good.
+    #[test]
+    fn exit_relay_record_is_read_once_and_eof_means_unavailable() {
+        let id = ContainerId::new("c-1").unwrap();
+        let (r, w) = pair();
+        let s = relay_session(r, 77);
+        assert_eq!(s.try_exit_code(), None, "nothing relayed yet");
+        assert!(crate::launch::relay_exit_status(w.as_fd(), id, 77, 9));
+        assert_eq!(s.try_exit_code(), Some(137));
+        drop(w);
+        assert_eq!(s.try_exit_code(), Some(137), "cached after EOF");
+
+        let (r, w) = pair();
+        let s = relay_session(r, 78);
+        assert!(crate::launch::relay_exit_status(w.as_fd(), id, 78, 3 << 8));
+        assert_eq!(s.try_exit_code(), Some(3));
+
+        let (r, w) = pair();
+        let s = relay_session(r, 79);
+        drop(w); // the relay died without a status
+        assert_eq!(s.try_exit_code(), None);
+
+        let (r, w) = pair();
+        let s = relay_session(r, 80);
+        assert!(crate::launch::relay_exit_status(w.as_fd(), id, 81, 0));
+        assert_eq!(s.try_exit_code(), None, "a foreign pid is never taken");
     }
 
     /// An rt that refuses the sized request keeps working through the plain
@@ -1718,6 +1973,7 @@ mod tests {
             b,
             vec![
                 api_err_resp(ErrorCode::NotFound),
+                api_err_resp(ErrorCode::Unsupported), // ExecWithStatus probe
                 api_err_resp(ErrorCode::Unsupported),
                 (Response::Exec { pid: 7, tty: true }, 2),
                 (Response::Ok, 0),
@@ -1731,10 +1987,11 @@ mod tests {
             .unwrap();
         drop(client);
         let seen = srv.join().unwrap();
-        assert_eq!(seen.len(), 4, "{seen:?}");
-        assert!(matches!(seen[1], Request::ExecOwnedTty { .. }));
+        assert_eq!(seen.len(), 5, "{seen:?}");
+        assert!(matches!(seen[1], Request::ExecWithStatus { .. }));
+        assert!(matches!(seen[2], Request::ExecOwnedTty { .. }));
         assert_eq!(
-            seen[2],
+            seen[3],
             Request::ExecOwned {
                 id,
                 argv: argv.clone(),
@@ -1747,6 +2004,7 @@ mod tests {
             b,
             vec![
                 api_err_resp(ErrorCode::NotFound),
+                api_err_resp(ErrorCode::Unsupported), // ExecWithStatus probe
                 (Response::Exec { pid: 8, tty: true }, 2),
                 (Response::Ok, 0),
             ],
@@ -1757,9 +2015,9 @@ mod tests {
             .unwrap();
         drop(client);
         let seen = srv.join().unwrap();
-        assert_eq!(seen.len(), 3, "{seen:?}");
+        assert_eq!(seen.len(), 4, "{seen:?}");
         assert_eq!(
-            seen[1],
+            seen[2],
             Request::ExecOwned {
                 id,
                 argv,
