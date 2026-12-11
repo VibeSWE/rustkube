@@ -20,11 +20,15 @@
 //! as "no state").
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::task::Poll;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use rk_admission::plugins::MIRROR_POD_ANNOTATION_KEY;
 use rk_admission::plugins::default_storage_class::{
     BETA_IS_DEFAULT_STORAGE_CLASS_ANNOTATION, IS_DEFAULT_STORAGE_CLASS_ANNOTATION,
 };
 use rk_admission::plugins::pod_security;
+use rk_admission::plugins::service_account::DEFAULT_SERVICE_ACCOUNT_NAME as DEFAULT_SERVICE_ACCOUNT;
 use rk_admission::{
     AdmissionAttributes, AdmissionError, AdmissionObject, AdmissionOperation, AdmissionOutcome,
     AdmissionPhase, BuiltinPlugin, ClusterStateLookup, ConnectOptions, IngressClassInfo,
@@ -51,6 +55,7 @@ use crate::error::{ApiError, ApiResult};
 use crate::kind::ApiKind;
 use crate::pipeline::{ApiPipeline, WriteOpts};
 use crate::registry::{self, ResourceDef};
+use crate::watch::ThreadAlarm;
 use crate::webhook::dispatch::{Retype, TypedRetype, from_value, to_value};
 
 /// An admission plugin configured on an [`ApiPipeline`]
@@ -159,6 +164,19 @@ pub(crate) struct NamespacePin {
     /// `metadata.labels` of the namespace at the same pinned read
     /// (`PodSecurity` evaluates them in place of a live re-read).
     pub(crate) labels: Option<BTreeMap<String, String>>,
+}
+
+/// Lookups of a missing `default` ServiceAccount before Pod admission
+/// refuses it (upstream `getServiceAccount`'s `numAttempts`).
+pub(crate) const DEFAULT_SA_LOOKUPS: u32 = 10;
+
+/// Upstream's `rand.Int63n(100) + 100` ms between those lookups: 100–199 ms,
+/// jittered from the clock's sub-second nanoseconds.
+fn default_sa_retry_interval() -> Duration {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    Duration::from_millis(100 + u64::from(nanos % 100))
 }
 
 /// Prefetched, read-only cluster state for one admission call.
@@ -488,11 +506,24 @@ impl<S: KvStore> ApiPipeline<S> {
             return Ok(());
         }
         let sa = if pod.spec.service_account_name.is_empty() {
-            "default"
+            DEFAULT_SERVICE_ACCOUNT
         } else {
             pod.spec.service_account_name.as_str()
         };
-        if let Some(a) = self.lookup::<ServiceAccount>(ns, sa).await? {
+        let mut found = self.lookup::<ServiceAccount>(ns, sa).await?;
+        if found.is_none()
+            && sa == DEFAULT_SERVICE_ACCOUNT
+            && matches!(snap.namespace, Some((_, NamespaceState::Active)))
+            && !pod
+                .metadata
+                .annotations
+                .as_ref()
+                .is_some_and(|a| a.contains_key(MIRROR_POD_ANNOTATION_KEY))
+        {
+            // Boxed: only a Pod racing its new namespace's controller pays.
+            found = Box::pin(self.await_default_service_account(ns)).await?;
+        }
+        if let Some(a) = found {
             snap.service_account = Some((
                 ns.to_owned(),
                 sa.to_owned(),
@@ -500,6 +531,47 @@ impl<S: KvStore> ApiPipeline<S> {
             ));
         }
         Ok(())
+    }
+
+    /// Upstream `serviceaccount.Plugin.getServiceAccount`
+    /// (plugin/pkg/admission/serviceaccount/admission.go): the namespace's
+    /// `default` ServiceAccount is created by the serviceaccounts controller
+    /// right after the namespace, so a Pod created at once is not refused
+    /// for it; the lookup is repeated up to [`DEFAULT_SA_LOOKUPS`] times in
+    /// all, [`default_sa_retry_interval`] apart (~1–2 s at most), before
+    /// `ServiceAccount` admission refuses the Pod.
+    ///
+    /// Only under a Tokio runtime (the served API server): an embedded or
+    /// DST executor keeps the single deterministic read, as
+    /// `storage_health` keeps its unbounded probe there. The wait is a
+    /// [`ThreadAlarm`] wake-up, never a Tokio timer.
+    async fn await_default_service_account(&self, ns: &str) -> ApiResult<Option<ServiceAccount>> {
+        if tokio::runtime::Handle::try_current().is_err() {
+            return Ok(None);
+        }
+        let Ok(alarm) = ThreadAlarm::spawn() else {
+            return Ok(None);
+        };
+        let interval = default_sa_retry_interval();
+        for _ in 1..DEFAULT_SA_LOOKUPS {
+            let at = Instant::now() + interval;
+            core::future::poll_fn(|cx| {
+                if Instant::now() >= at {
+                    Poll::Ready(())
+                } else {
+                    alarm.arm(at, cx.waker());
+                    Poll::Pending
+                }
+            })
+            .await;
+            if let Some(sa) = self
+                .lookup::<ServiceAccount>(ns, DEFAULT_SERVICE_ACCOUNT)
+                .await?
+            {
+                return Ok(Some(sa));
+            }
+        }
+        Ok(None)
     }
 
     /// Populates `snap.pvcs`, `snap.pvs` and `snap.csi_driver_audiences` for

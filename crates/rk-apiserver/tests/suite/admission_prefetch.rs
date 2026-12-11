@@ -8,7 +8,9 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use rk_admission::AdmissionChain;
+use rk_apiserver::rest::RestRequest;
 use rk_apiserver::{ApiPipeline, PipelineConfig};
+use rk_client_api::Identity;
 use rk_mvcc_cacher::MvccCacher;
 use rk_store_api::{
     BatchTxnRequest, BatchTxnResponse, KvEntry, KvStore, ListPage, Revision, StoreError,
@@ -268,4 +270,117 @@ fn pod_writes_prefetch_only_what_their_admission_reads() {
     assert!(!reads_any(&reads, "/priorityclasses/"), "{reads:?}");
     let (c, b) = req(&a, Method::Patch, &at, &debugger("allowed"));
     assert_eq!(c, 200, "{b}");
+}
+
+/// `POST` of [`pod`] into `ns` on a Tokio runtime (the served API server's
+/// executor), as `system:admin`.
+fn create_pod_on_tokio(a: &Api, rt: &tokio::runtime::Runtime, ns: &str) -> (u16, Value) {
+    let id = Identity::new("system:admin").with_group("system:masters");
+    let body = serde_json::to_vec(&pod()).unwrap();
+    let target = format!("/api/v1/namespaces/{ns}/pods");
+    json_of(rt.block_on(a.handle(&RestRequest {
+        method: Method::Post,
+        target: &target,
+        accept: "application/json",
+        content_type: "application/json",
+        body: &body,
+        identity: &id,
+        user_agent: "",
+        raw_items: false,
+        if_none_match: "",
+        accept_encoding: "",
+    })))
+}
+
+/// A namespace `name` with no ServiceAccount at all (no controller runs).
+fn fresh_namespace(a: &Api, name: &str) {
+    let ns = json!({"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": name}});
+    let (c, b) = req(a, Method::Post, "/api/v1/namespaces", &ns);
+    assert_eq!(c, 201, "{b}");
+}
+
+fn default_sa_reads(a: &Api, ns: &str) -> usize {
+    let key = format!("/serviceaccounts/{ns}/default");
+    a.store()
+        .reads
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|k| k.ends_with(&key))
+        .count()
+}
+
+/// Upstream `getServiceAccount` (plugin/pkg/admission/serviceaccount):
+/// a Pod created right after its namespace waits for the serviceaccounts
+/// controller's `default` ServiceAccount (10 lookups, 100–199 ms apart)
+/// instead of a `403 … serviceaccount "default" not found`; the node e2e
+/// suite creates Pods without waiting for it.
+#[test]
+fn pod_create_waits_for_the_namespace_default_service_account() {
+    let a = setup();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    // The controller creates `default` 300 ms after the Pod create began.
+    fresh_namespace(&a, "late");
+    let (c, b) = std::thread::scope(|s| {
+        s.spawn(|| {
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            let sa = json!({"apiVersion": "v1", "kind": "ServiceAccount",
+                "metadata": {"name": "default"}});
+            let (c, b) = req(
+                &a,
+                Method::Post,
+                "/api/v1/namespaces/late/serviceaccounts",
+                &sa,
+            );
+            assert_eq!(c, 201, "{b}");
+        });
+        a.store().armed.store(true, Ordering::SeqCst);
+        create_pod_on_tokio(&a, &rt, "late")
+    });
+    a.store().armed.store(false, Ordering::SeqCst);
+    assert_eq!(c, 201, "{b}");
+    assert_eq!(b["spec"]["serviceAccountName"], "default", "{b}");
+    let reads = default_sa_reads(&a, "late");
+    assert!(
+        (2..=10).contains(&reads),
+        "re-read until it appeared: {reads}"
+    );
+
+    // Never created: refused after exactly 10 lookups.
+    fresh_namespace(&a, "never");
+    a.store().armed.store(true, Ordering::SeqCst);
+    let started = std::time::Instant::now();
+    let (c, b) = create_pod_on_tokio(&a, &rt, "never");
+    let took = started.elapsed();
+    a.store().armed.store(false, Ordering::SeqCst);
+    assert_eq!(c, 403, "{b}");
+    assert!(
+        b["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("error looking up service account never/default"),
+        "{b}"
+    );
+    assert_eq!(default_sa_reads(&a, "never"), 10);
+    assert!(took >= std::time::Duration::from_millis(900), "{took:?}");
+}
+
+/// Outside a Tokio runtime (embedded / DST executors) there is no wait: one
+/// deterministic read, then the refusal.
+#[test]
+fn missing_default_service_account_outside_tokio_is_read_once() {
+    let a = setup();
+    fresh_namespace(&a, "plain");
+    let (c, b, reads) = recorded(&a, Method::Post, "/api/v1/namespaces/plain/pods", &pod());
+    assert_eq!(c, 403, "{b}");
+    let n = reads
+        .iter()
+        .filter(|k| k.ends_with("/serviceaccounts/plain/default"))
+        .count();
+    assert_eq!(n, 1, "{reads:?}");
 }
