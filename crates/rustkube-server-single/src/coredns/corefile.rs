@@ -34,9 +34,16 @@
 //! decide a Service lookup that would otherwise confirm a zone, the routing
 //! is unchecked too ([`Corefile::unmodelled`], F-259).
 //!
-//! Not modelled: a plugin-level `import`. A construct not understood here
-//! (an unusual key) only drops zones, so it can leave a flag unconfirmed,
-//! never confirm one.
+//! F-272: an `import` inside a server block (K3s's `*.override`) is followed
+//! the same way, its files' plugins joining that block
+//! ([`Corefile::merge_into_block`]); and a `hosts` with a `fallthrough`
+//! covering the name still answers a name its file or inline entries list,
+//! so the file is read too ([`Corefile::hosts_files`],
+//! [`hosts_file_names`]). Either one that cannot be read leaves the routing
+//! unchecked, never confirmed.
+//!
+//! A construct not understood here (an unusual key) only drops zones, so it
+//! can leave a flag unconfirmed, never confirm one.
 
 use std::collections::BTreeMap;
 
@@ -55,6 +62,8 @@ struct Block {
     ahead: Vec<Ahead>,
     /// It has a `bind` (listens on chosen addresses only).
     bind: bool,
+    /// The arguments of its own `import`s (F-272: K3s's `*.override`).
+    imports: Vec<String>,
 }
 
 /// A plugin that runs ahead of `kubernetes` in a block (F-259).
@@ -64,16 +73,59 @@ struct Ahead {
     /// `hosts` only: its `fallthrough` zones (`Some(empty)`: every name);
     /// `None`: it answers every name it takes.
     fallthrough: Option<Vec<String>>,
+    /// `hosts` only: its file (`/etc/hosts` when none is named).
+    file: String,
+    /// `hosts` only (F-272): the names it answers (inline entries, plus the
+    /// file's once read), lowercase without a trailing dot.
+    names: Vec<String>,
+    /// `hosts` only: its file was read ([`Corefile::set_hosts_names`]).
+    file_read: bool,
 }
 
 impl Ahead {
-    /// `true` when it may answer or change a query for `name`.
+    fn new(plugin: &'static str) -> Self {
+        Self {
+            plugin,
+            fallthrough: None,
+            file: String::new(),
+            names: Vec::new(),
+            file_read: false,
+        }
+    }
+
+    /// `true` when it may answer or change a query for `name`. A `hosts`
+    /// falling through for `name` still answers a name it lists (F-272), and
+    /// its file unread, it may list any.
     fn may_take(&self, name: &str) -> bool {
         match &self.fallthrough {
             None => true,
-            Some(zones) => !zones.is_empty() && !zones.iter().any(|z| in_zone(name, z)),
+            Some(zones) if !zones.is_empty() && !zones.iter().any(|z| in_zone(name, z)) => true,
+            Some(_) => !self.file_read || self.names.iter().any(|n| n == name),
         }
     }
+}
+
+/// The names a hosts file (`IP name...` lines, `#` comments) lists,
+/// lowercase without a trailing dot.
+#[must_use]
+pub(super) fn hosts_file_names(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line.split('#').next().unwrap_or_default();
+        let mut words = line.split_whitespace();
+        if words
+            .next()
+            .is_some_and(|ip| ip.parse::<std::net::IpAddr>().is_ok())
+        {
+            out.extend(words.map(host_name));
+        }
+    }
+    out
+}
+
+/// `name` lowercase without a trailing dot.
+fn host_name(name: &str) -> String {
+    name.trim_end_matches('.').to_ascii_lowercase()
 }
 
 /// The pod-facing server blocks of one Corefile, plus what it imports.
@@ -84,6 +136,12 @@ pub(super) struct Corefile {
     imports: Vec<String>,
     /// The snippet names `(name)` defined here.
     snippets: Vec<String>,
+}
+
+/// Parses the text of a file imported inside a server block (its plugins),
+/// as the body of one root block; `None` on unbalanced braces.
+pub(super) fn parse_block_body(text: &str) -> Option<Corefile> {
+    parse(&format!(".:53 {{\n{text}\n}}\n"))
 }
 
 /// Parses `corefile`; `None` on unbalanced braces.
@@ -115,6 +173,7 @@ pub(super) fn parse(corefile: &str) -> Option<Corefile> {
                             kube: Vec::new(),
                             ahead: Vec::new(),
                             bind: false,
+                            imports: Vec::new(),
                         });
                     }
                     if depth == 1 {
@@ -156,25 +215,37 @@ pub(super) fn parse(corefile: &str) -> Option<Corefile> {
                     opens_hosts = false;
                     directive = false;
                 }
-                "hosts" | "template" | "rewrite" | "bind" if depth == 1 && directive => {
+                "import" if depth == 1 && directive => {
+                    let args = words.by_ref().map(str::to_owned);
+                    if let Some(b) = block.as_mut() {
+                        b.imports.extend(args);
+                    }
+                    opens_hosts = false;
+                    directive = false;
+                }
+                "hosts" if depth == 1 && directive => {
+                    let file = words
+                        .next_if(|a| *a != "{" && *a != "}")
+                        .unwrap_or("/etc/hosts")
+                        .to_owned();
+                    if let Some(b) = block.as_mut() {
+                        b.ahead.push(Ahead {
+                            file,
+                            ..Ahead::new("hosts")
+                        });
+                    }
+                    opens_hosts = true;
+                    directive = false;
+                }
+                "template" | "rewrite" | "bind" if depth == 1 && directive => {
                     if let Some(b) = block.as_mut() {
                         match w {
                             "bind" => b.bind = true,
-                            "hosts" => b.ahead.push(Ahead {
-                                plugin: "hosts",
-                                fallthrough: None,
-                            }),
-                            "template" => b.ahead.push(Ahead {
-                                plugin: "template",
-                                fallthrough: None,
-                            }),
-                            _ => b.ahead.push(Ahead {
-                                plugin: "rewrite",
-                                fallthrough: None,
-                            }),
+                            "template" => b.ahead.push(Ahead::new("template")),
+                            _ => b.ahead.push(Ahead::new("rewrite")),
                         }
                     }
-                    opens_hosts = w == "hosts";
+                    opens_hosts = false;
                     directive = false;
                 }
                 "fallthrough" if depth == 2 && in_hosts && directive => {
@@ -184,6 +255,21 @@ pub(super) fn parse(corefile: &str) -> Option<Corefile> {
                     }
                     if let Some(h) = block.as_mut().and_then(|b| b.ahead.last_mut()) {
                         h.fallthrough = Some(zones);
+                    }
+                    directive = false;
+                }
+                // An inline `IP name...` entry of a `hosts` block (F-272).
+                ip if depth == 2
+                    && in_hosts
+                    && directive
+                    && ip.parse::<std::net::IpAddr>().is_ok() =>
+                {
+                    let mut names = Vec::new();
+                    while let Some(a) = words.next_if(|a| *a != "{" && *a != "}") {
+                        names.push(host_name(a));
+                    }
+                    if let Some(h) = block.as_mut().and_then(|b| b.ahead.last_mut()) {
+                        h.names.extend(names);
                     }
                     directive = false;
                 }
@@ -208,6 +294,59 @@ impl Corefile {
     /// caller's to refuse).
     pub(super) fn extend(&mut self, imported: Self) {
         self.blocks.extend(imported.blocks);
+    }
+
+    /// The `import`s inside server blocks (F-272): `(block, argument)`.
+    pub(super) fn block_imports(&self) -> Vec<(usize, String)> {
+        self.blocks
+            .iter()
+            .enumerate()
+            .flat_map(|(i, b)| b.imports.iter().map(move |a| (i, a.clone())))
+            .collect()
+    }
+
+    /// Adds the plugins of a file that block `idx` imports (F-272), parsed
+    /// with [`parse_block_body`]. `Some(why)`: part of it is not modelled
+    /// (its own `kubernetes` plugin or `import`); what it adds ahead of
+    /// `kubernetes` is added all the same.
+    pub(super) fn merge_into_block(&mut self, idx: usize, body: Self) -> Option<String> {
+        let mut why = None;
+        for b in body.blocks {
+            if !b.kube.is_empty() {
+                why.get_or_insert_with(|| "it adds a kubernetes plugin".to_owned());
+            }
+            if !b.imports.is_empty() {
+                why.get_or_insert_with(|| "it imports further files".to_owned());
+            }
+            if let Some(t) = self.blocks.get_mut(idx) {
+                t.ahead.extend(b.ahead);
+                t.bind |= b.bind;
+            }
+        }
+        why
+    }
+
+    /// The files of `hosts` plugins with a `fallthrough` not read yet
+    /// (F-272): `(block, plugin, path)`.
+    pub(super) fn hosts_files(&self) -> Vec<(usize, usize, String)> {
+        let mut out = Vec::new();
+        for (bi, b) in self.blocks.iter().enumerate() {
+            for (ai, a) in b.ahead.iter().enumerate() {
+                if a.plugin == "hosts" && a.fallthrough.is_some() && !a.file_read {
+                    out.push((bi, ai, a.file.clone()));
+                }
+            }
+        }
+        out
+    }
+
+    /// Records the names the file of `hosts` plugin `ai` in block `bi` lists.
+    pub(super) fn set_hosts_names(&mut self, bi: usize, ai: usize, names: &[String]) {
+        if let Some(a) = self.blocks.get_mut(bi).and_then(|b| b.ahead.get_mut(ai)) {
+            a.names
+                .extend(names.iter().map(String::as_str).map(host_name));
+            a.file_read = true;
+        }
     }
 
     /// A zone two server blocks both claim, if any.
@@ -546,11 +685,19 @@ mod tests {
             )
         };
         let why = |text: &str| parse(text).unwrap().unmodelled();
+        // F-272: the hosts files read, listing nothing the lookups ask for.
+        let why_read = |text: &str| {
+            let mut cf = parse(text).unwrap();
+            for (bi, ai, _) in cf.hosts_files() {
+                cf.set_hosts_names(bi, ai, &[]);
+            }
+            cf.unmodelled()
+        };
         // K3s's NodeHosts block falls through; kubernetes' own fallthrough
         // is not a hosts one.
         assert_eq!(why(&root("log")), None);
         assert_eq!(
-            why(&root(
+            why_read(&root(
                 "hosts /etc/coredns/NodeHosts {\n    ttl 60\n    fallthrough\n  }"
             )),
             None
@@ -573,10 +720,10 @@ mod tests {
             assert!(got.contains("cluster.local"), "{plugin}: {got:?}");
         }
         // A closing brace on the fallthrough line still closes the block.
-        assert_eq!(why(&root("hosts {\n    fallthrough }")), None);
+        assert_eq!(why_read(&root("hosts {\n    fallthrough }")), None);
         // A hosts block falling through for the zone does not take it.
         assert_eq!(
-            why(&root("hosts {\n    fallthrough cluster.local\n  }")),
+            why_read(&root("hosts {\n    fallthrough cluster.local\n  }")),
             None
         );
         // Ahead of kubernetes only where the served lookup is routed.
@@ -594,6 +741,85 @@ mod tests {
         let shadowed = ".:53 {\n  hosts /etc/hosts\n  kubernetes cluster.local\n}\n\
                         cluster.local:53 {\n  forward . 8.8.8.8\n}\n";
         assert_eq!(why(shadowed), None);
+    }
+
+    /// F-272 (Savant S-81): `hosts` answers a name its file or inline
+    /// entries list before it falls through, so a covering `fallthrough`
+    /// counts only once the file is read and lists no probed name.
+    #[test]
+    fn hosts_with_fallthrough_still_answers_listed_names() {
+        let k3s = ".:53 {\n  hosts /etc/coredns/NodeHosts {\n    ttl 60\n    fallthrough\n  }\n  \
+                   kubernetes cluster.local\n}\n";
+        let cf = parse(k3s).unwrap();
+        assert_eq!(
+            cf.hosts_files(),
+            [(0, 0, "/etc/coredns/NodeHosts".to_owned())]
+        );
+        assert!(
+            cf.unmodelled().unwrap_or_default().contains("`hosts`"),
+            "an unread hosts file may list the lookup"
+        );
+        let with = |names: &[&str]| {
+            let mut cf = parse(k3s).unwrap();
+            let names: Vec<String> = names.iter().map(|n| (*n).to_owned()).collect();
+            cf.set_hosts_names(0, 0, &names);
+            assert!(cf.hosts_files().is_empty());
+            cf.unmodelled()
+        };
+        assert_eq!(with(&["rkf", "rkd"]), None);
+        assert!(
+            with(&["Kubernetes.Default.svc.cluster.local."])
+                .unwrap_or_default()
+                .contains("`hosts`")
+        );
+        // An inline entry counts as well; no named file is /etc/hosts.
+        let inline = ".:53 {\n  hosts {\n    10.0.0.9 kubernetes.default.svc.cluster.local\n    \
+                      fallthrough\n  }\n  kubernetes cluster.local\n}\n";
+        let mut cf = parse(inline).unwrap();
+        assert_eq!(cf.hosts_files(), [(0, 0, "/etc/hosts".to_owned())]);
+        cf.set_hosts_names(0, 0, &[]);
+        assert!(cf.unmodelled().unwrap_or_default().contains("`hosts`"));
+        assert_eq!(
+            hosts_file_names(
+                "# NodeHosts\n10.77.0.14 rkd\n10.77.0.15 rke RKE.lan. # x\nnot-an-ip x\n"
+            ),
+            ["rkd", "rke", "rke.lan"]
+        );
+    }
+
+    /// F-272 (Savant S-80): an `import` inside a server block (K3s's
+    /// `*.override`) is recorded per block, and a file it reads adds its
+    /// plugins to that block: one that may take the lookup leaves the routing
+    /// unchecked; a `kubernetes` plugin or a further import in it is reported.
+    #[test]
+    fn block_imports_add_their_plugins_to_the_block() {
+        let k3s = ".:53 {\n  kubernetes cluster.local\n  forward . /etc/resolv.conf\n  \
+                   import /etc/coredns/custom/*.override\n}\nimport /etc/coredns/custom/*.server\n";
+        let cf = parse(k3s).unwrap();
+        assert_eq!(cf.imports(), ["/etc/coredns/custom/*.server".to_owned()]);
+        assert_eq!(
+            cf.block_imports(),
+            [(0, "/etc/coredns/custom/*.override".to_owned())]
+        );
+        let merged = |body: &str| {
+            let mut cf = parse(k3s).unwrap();
+            let why = cf.merge_into_block(0, parse_block_body(body).unwrap());
+            (why, cf.unmodelled(), cf.served_zones())
+        };
+        assert_eq!(
+            merged("log\nerrors\n"),
+            (None, None, vec!["cluster.local".to_owned()])
+        );
+        let (why, unmodelled, _) =
+            merged("rewrite name exact kubernetes.default.svc.cluster.local x.invalid\n");
+        assert_eq!(why, None);
+        assert!(unmodelled.unwrap_or_default().contains("`rewrite`"));
+        let (why, _, _) = merged("kubernetes other.test\n");
+        assert_eq!(why.as_deref(), Some("it adds a kubernetes plugin"));
+        let (why, unmodelled, _) = merged("import /x/*.conf\nbind 127.0.0.1\n");
+        assert_eq!(why.as_deref(), Some("it imports further files"));
+        assert!(unmodelled.unwrap_or_default().contains("`bind`"));
+        assert!(parse_block_body("log {\n").is_none());
     }
 
     #[test]

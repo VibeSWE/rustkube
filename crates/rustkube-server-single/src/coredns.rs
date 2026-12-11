@@ -38,7 +38,7 @@
 use std::net::IpAddr;
 
 use rk_api_apps::Deployment;
-use rk_api_core::{ConfigMap, Service, ServiceAccount};
+use rk_api_core::{ConfigMap, PodSpec, Service, ServiceAccount};
 use rk_client_api::{
     ContentFormat, EncodedBody, GetOptions, NamespaceScope, RequestContext, ResourceObject,
     RkClient, UpdateOptions,
@@ -317,6 +317,13 @@ async fn served_dns<C: RkClient>(c: &C, ctx: &RequestContext) -> Result<ServedDn
 /// when it imports further files, so a shadow already known is never
 /// dropped because something else is unknown.
 ///
+/// F-272 (Savant S-80/S-81): an `import` inside a server block (K3s's
+/// `*.override`) adds the plugins of the files it reads to that block, and
+/// the file of each `hosts` plugin with a `fallthrough` is read for the names
+/// it answers ahead of `kubernetes` (`/etc/hosts`: the pod's `hostAliases`).
+/// What cannot be read stays unknown, so the routing stays unchecked; it is
+/// never confirmed.
+///
 /// # Errors
 /// A read that fails other than `NotFound` / `Forbidden` (the term retries).
 async fn resolve_imports<C: RkClient>(
@@ -324,7 +331,7 @@ async fn resolve_imports<C: RkClient>(
     ctx: &RequestContext,
     cf: &mut corefile::Corefile,
 ) -> Result<Option<String>, ServerError> {
-    if cf.imports().is_empty() {
+    if cf.imports().is_empty() && cf.block_imports().is_empty() && cf.hosts_files().is_empty() {
         return Ok(None);
     }
     let ks = || NamespaceScope::Namespaced("kube-system".to_owned());
@@ -336,55 +343,29 @@ async fn resolve_imports<C: RkClient>(
         Ok(d) => d.0,
         Err(e) if e.is_not_found() || e.is_forbidden() => {
             return Ok(Some(format!(
-                "the Corefile imports files and Deployment kube-system/coredns cannot be read \
-                 ({e})"
+                "the Corefile imports or reads files and Deployment kube-system/coredns cannot \
+                 be read ({e})"
             )));
         }
         Err(e) => return Err(addon_err(format!("get Deployment/coredns: {e}"))),
     };
     let pod = &dep.spec.template.spec;
-    let mut added = Vec::new();
     let mut unchecked: Option<String> = None;
     let mut note = |why: String| {
         unchecked.get_or_insert(why);
     };
+    let mut added = Vec::new();
     for arg in cf.imports() {
-        let src = match corefile::ImportSource::resolve(arg, cf, pod) {
-            Ok(src) => src,
+        let cm = match source_data(c, ctx, cf, pod, arg).await? {
+            Ok(Some(cm)) => cm,
+            Ok(None) => continue,
             Err(why) => {
                 note(why);
                 continue;
             }
         };
-        let cm = match c
-            .get_typed::<Kube<ConfigMap>>(ctx, ks(), &src.config_map, &opts)
-            .await
-        {
-            Ok(cm) => cm.0,
-            // An absent optional ConfigMap mounts an empty directory.
-            Err(e) if e.is_not_found() && src.optional => continue,
-            Err(e) if e.is_not_found() || e.is_forbidden() => {
-                note(format!(
-                    "import {arg} reads ConfigMap kube-system/{}, which cannot be read ({e})",
-                    src.config_map
-                ));
-                continue;
-            }
-            Err(e) => {
-                return Err(addon_err(format!("get ConfigMap/{}: {e}", src.config_map)));
-            }
-        };
-        let data = cm.data.unwrap_or_default();
-        let binary = cm.binary_data.unwrap_or_default();
-        let files = match src.files(&data, &binary) {
-            Ok(f) => f,
-            Err(why) => {
-                note(format!("import {arg}: {why}"));
-                continue;
-            }
-        };
-        for (name, text) in files {
-            match corefile::parse(text) {
+        for (name, text) in cm.files {
+            match corefile::parse(&text) {
                 Some(imported) => {
                     if !imported.imports().is_empty() {
                         note(format!("import {arg}: {name} imports further files"));
@@ -398,7 +379,120 @@ async fn resolve_imports<C: RkClient>(
     for imported in added {
         cf.extend(imported);
     }
+    for (bi, arg) in cf.block_imports() {
+        let cm = match source_data(c, ctx, cf, pod, &arg).await? {
+            Ok(Some(cm)) => cm,
+            Ok(None) => continue,
+            Err(why) => {
+                note(format!("{why} (an import in a server block)"));
+                continue;
+            }
+        };
+        for (name, text) in cm.files {
+            match corefile::parse_block_body(&text) {
+                Some(body) => {
+                    if let Some(why) = cf.merge_into_block(bi, body) {
+                        note(format!("import {arg} (in a server block): {name}: {why}"));
+                    }
+                }
+                None => note(format!(
+                    "import {arg} (in a server block): {name} has unbalanced braces"
+                )),
+            }
+        }
+    }
+    for (bi, ai, path) in cf.hosts_files() {
+        let names: Vec<String> = if path == "/etc/hosts" {
+            // The kubelet writes it: the pod's own names and `hostAliases`;
+            // on the host network, or mounted over, it is another file.
+            let over = pod
+                .containers
+                .iter()
+                .flatten()
+                .flat_map(|c| &c.volume_mounts)
+                .any(|m| ["", "/etc", "/etc/hosts"].contains(&m.mount_path.trim_end_matches('/')));
+            if pod.host_network || over {
+                note(format!(
+                    "hosts file {path} is not the kubelet's in the CoreDNS pod"
+                ));
+                continue;
+            }
+            pod.host_aliases
+                .iter()
+                .flat_map(|a| a.hostnames.iter().cloned())
+                .collect()
+        } else {
+            match source_data(c, ctx, cf, pod, &path).await? {
+                Ok(Some(cm)) => cm
+                    .files
+                    .iter()
+                    .flat_map(|(_, text)| corefile::hosts_file_names(text))
+                    .collect(),
+                Ok(None) => Vec::new(),
+                Err(why) => {
+                    note(format!("hosts file {path}: {why}"));
+                    continue;
+                }
+            }
+        };
+        cf.set_hosts_names(bi, ai, &names);
+    }
     Ok(unchecked)
+}
+
+/// The files a path (an `import` argument or a `hosts` file) reads in the
+/// CoreDNS pod, through its ConfigMap volume mount.
+struct SourceFiles {
+    /// `(file, contents)`, in glob (name) order.
+    files: Vec<(String, String)>,
+}
+
+/// Reads the files `arg` names in a pod of `pod`. `Ok(Ok(None))`: an absent
+/// optional ConfigMap (an empty directory); `Ok(Err(why))`: they cannot be
+/// told (`why` names `arg`).
+///
+/// # Errors
+/// A read that fails other than `NotFound` / `Forbidden` (the term retries).
+async fn source_data<C: RkClient>(
+    c: &C,
+    ctx: &RequestContext,
+    cf: &corefile::Corefile,
+    pod: &PodSpec,
+    arg: &str,
+) -> Result<Result<Option<SourceFiles>, String>, ServerError> {
+    let src = match corefile::ImportSource::resolve(arg, cf, pod) {
+        Ok(src) => src,
+        Err(why) => return Ok(Err(why)),
+    };
+    let ks = NamespaceScope::Namespaced("kube-system".to_owned());
+    let cm = match c
+        .get_typed::<Kube<ConfigMap>>(ctx, ks, &src.config_map, &GetOptions::default())
+        .await
+    {
+        Ok(cm) => cm.0,
+        // An absent optional ConfigMap mounts an empty directory.
+        Err(e) if e.is_not_found() && src.optional => return Ok(Ok(None)),
+        Err(e) if e.is_not_found() || e.is_forbidden() => {
+            return Ok(Err(format!(
+                "{arg} reads ConfigMap kube-system/{}, which cannot be read ({e})",
+                src.config_map
+            )));
+        }
+        Err(e) => return Err(addon_err(format!("get ConfigMap/{}: {e}", src.config_map))),
+    };
+    let data = cm.data.unwrap_or_default();
+    let binary = cm.binary_data.unwrap_or_default();
+    Ok(src
+        .files(&data, &binary)
+        .map_err(|why| format!("{arg}: {why}"))
+        .map(|files| {
+            Some(SourceFiles {
+                files: files
+                    .into_iter()
+                    .map(|(name, text)| (name, text.to_owned()))
+                    .collect(),
+            })
+        }))
 }
 
 /// The DNS settings workers are told, and the flags not published.
@@ -1802,6 +1896,66 @@ mod tests {
             term_publishes(&admin, &scoped, "rk.test").await.as_deref(),
             Some("rk.test"),
             "with fallthrough the lookup reaches kubernetes"
+        );
+    }
+
+    /// F-272 (Savant S-80/S-81): a K3s `*.override` file adds its plugins to
+    /// the server block importing it, and a `hosts` file with `fallthrough`
+    /// still answers the names it lists. A `rewrite` it adds, or a hosts file
+    /// listing the probed Service name, keeps the published domain; a hosts
+    /// file listing other names lets the change be confirmed.
+    #[tokio::test]
+    async fn block_imports_and_hosts_files_keep_the_published_domain() {
+        use rk_client_api::{DeleteOptions, Identity};
+
+        let (admin, scoped) = term_clients().await;
+        let actx = RequestContext::new(Identity::apiserver());
+        assert_eq!(
+            term_publishes(&admin, &scoped, "cluster.local")
+                .await
+                .as_deref(),
+            Some("cluster.local")
+        );
+        set_corefile(&admin, &k3s_corefile("cluster.local rk.test")).await;
+        Box::pin(mount_coredns_custom(&admin)).await;
+        let custom = async |files: &[(&str, &str)]| {
+            let gone = admin
+                .delete_typed::<Kube<ConfigMap>>(
+                    &actx,
+                    NamespaceScope::Namespaced("kube-system".to_owned()),
+                    IMPORT_CONFIG_MAP,
+                    &DeleteOptions::default(),
+                )
+                .await;
+            assert!(gone.is_ok() || gone.is_err_and(|e| e.is_not_found()));
+            create_coredns_custom(&admin, files).await;
+        };
+        custom(&[(
+            "x.override",
+            "rewrite name exact kubernetes.default.svc.rk.test x.invalid\n",
+        )])
+        .await;
+        assert_eq!(
+            term_publishes(&admin, &scoped, "rk.test").await.as_deref(),
+            Some("cluster.local"),
+            "a rewrite an override adds runs ahead of kubernetes"
+        );
+        let hosts = "hosts /etc/coredns/custom/node.hosts {\n    fallthrough\n}\n";
+        custom(&[
+            ("x.override", hosts),
+            ("node.hosts", "10.0.0.9 kubernetes.default.svc.rk.test\n"),
+        ])
+        .await;
+        assert_eq!(
+            term_publishes(&admin, &scoped, "rk.test").await.as_deref(),
+            Some("cluster.local"),
+            "hosts answers a name its file lists before it falls through"
+        );
+        custom(&[("x.override", hosts), ("node.hosts", "10.0.0.9 rkd\n")]).await;
+        assert_eq!(
+            term_publishes(&admin, &scoped, "rk.test").await.as_deref(),
+            Some("rk.test"),
+            "a hosts file listing other names falls through to kubernetes"
         );
     }
 
