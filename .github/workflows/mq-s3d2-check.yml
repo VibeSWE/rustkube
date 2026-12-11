@@ -1,0 +1,38 @@
+# MQ branch-only check (never lands): F-300 S3d-2 + pin + S4 + S4b slice gate.
+name: MQ F-300 S3d-2/S4 slice gate
+on:
+  push:
+    branches:
+      - t3/mq-s3d2-check
+permissions:
+  contents: read
+jobs:
+  gate:
+    name: gate @ ${{ matrix.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        sha: [a786e3c93a7fb31673beefb490d8e8b65b5d0742, 6a2bbe6e8cc124e4415aba8052c938c7764785b2, c7973afc4558a3bc9657c8b96c979d8e78ea5812]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: clippy + rk-kubelet tests + ci-fast
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+          git log --oneline -1
+          cargo clippy -p rk-kubelet -p rustkube-server-single -p rustkube --all-targets -- -D warnings
+          cargo test -p rk-kubelet --lib --tests --no-fail-fast
+          set +e
+          cargo xtask ci-fast > ci-fast.log 2>&1
+          rc=$?
+          set -e
+          grep -E '^==> |OK \(|FAIL|error' ci-fast.log | tail -n 60
+          echo "ci-fast exit $rc"
+          exit $rc
