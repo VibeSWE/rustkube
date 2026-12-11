@@ -73,6 +73,10 @@ impl DevicePlugins for rk_device_plugin::DevicePluginManager {
         })
     }
 
+    fn resource_names(&self) -> Vec<String> {
+        self.resources().into_iter().map(|v| v.name).collect()
+    }
+
     fn pre_start<'a>(&'a self, resource: &'a str, ids: Vec<String>) -> DeviceCall<'a, ()> {
         Box::pin(async move {
             let ch = self

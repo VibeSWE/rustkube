@@ -1367,6 +1367,8 @@ struct RtState {
     recursive_read_only: bool,
     /// `supports_pid_target` (default `true`).
     pid_target: bool,
+    /// `supports_device_mappings` (default `true`).
+    device_mappings: bool,
     /// Remaining injected `update_container_resources` failures per name.
     fail_updates: HashMap<String, u32>,
     /// Leaked rootfs whose owner marker is unreadable (owner unknown):
@@ -1588,6 +1590,7 @@ impl FakeRuntime {
                     user_namespaces: false,
                     recursive_read_only: false,
                     pid_target: true,
+                    device_mappings: true,
                     fail_updates: HashMap::new(),
                     unreadable_markers: 0,
                     unreadable_on_remove: HashSet::new(),
@@ -1673,6 +1676,11 @@ impl FakeRuntime {
         lock(&self.inner.state).list_leaked_barrier =
             Some((Arc::clone(&entered), Arc::clone(&release)));
         (entered, release)
+    }
+
+    /// Whether the runtime honours `ContainerConfig::devices`.
+    pub fn set_device_mappings(&self, v: bool) {
+        lock(&self.inner.state).device_mappings = v;
     }
 
     /// Whether the runtime honours `ContainerConfig::pid_target`.
@@ -3044,6 +3052,10 @@ impl PodRuntime for FakeRuntime {
             crate::runtime::SeccompProfile::RuntimeDefault => st.seccomp_runtime_default,
             crate::runtime::SeccompProfile::Localhost(_) => st.seccomp_localhost,
         }
+    }
+
+    fn supports_device_mappings(&self) -> bool {
+        lock(&self.inner.state).device_mappings
     }
 
     fn reclaim_rootfs_cache(&self) -> impl Future<Output = Result<usize>> + Send {

@@ -81,6 +81,10 @@ impl DevicePlugins for Fake {
         self.pre_starts.fetch_add(1, Ordering::SeqCst);
         Box::pin(async { Ok(()) })
     }
+
+    fn resource_names(&self) -> Vec<String> {
+        self.resources.lock().unwrap().keys().cloned().collect()
+    }
 }
 
 pub(super) fn ctr(name: &str, gpus: &str) -> v1::Container {
@@ -277,6 +281,38 @@ async fn an_unreadable_checkpoint_closes_device_admission_until_old_pods_are_gon
     assert!(mgr(&f, &store).load_error().is_some());
 }
 
+#[tokio::test]
+async fn a_registered_resource_without_its_plugin_has_no_devices() {
+    let f = Fake::with(&["g0"]);
+    let store = Arc::new(CheckpointDir::in_memory());
+    mgr(&f, &store).sync_registered().unwrap();
+    // Kubelet restart before the plugin re-registers: a new pod asking for
+    // the resource is refused, never admitted without devices.
+    f.resources.lock().unwrap().clear();
+    let m = mgr(&f, &store);
+    let msg = rejection(m.allocate_pod(&pod("p", vec![], vec![ctr("c", "1")])).await);
+    assert_eq!(
+        msg,
+        "Allocate failed due to requested number of devices unavailable for example.com/gpu. \
+         Requested: 1, Available: 0, which is unexpected"
+    );
+    // A resource no plugin ever registered is not a device resource.
+    let mut other = ctr("c", "1");
+    other.resources.limits = Some(BTreeMap::from([(
+        "example.com/other".to_owned(),
+        Quantity::parse("1").unwrap(),
+    )]));
+    m.allocate_pod(&pod("q", vec![], vec![other]))
+        .await
+        .unwrap();
+    // Never written while the checkpoint is unreadable.
+    store.store(CHECKPOINT_FILE, b"v9\n").unwrap();
+    let plugins: Arc<dyn DevicePlugins> = Fake::with(&["g0"]);
+    let closed = DeviceManager::new(plugins, Arc::clone(&store), ["old".to_owned()]);
+    closed.sync_registered().unwrap();
+    assert_eq!(store.load(CHECKPOINT_FILE).unwrap().unwrap(), b"v9\n");
+}
+
 #[test]
 fn checkpoint_records_round_trip_any_bytes() {
     let mut pods: BTreeMap<String, PodDevices> = BTreeMap::new();
@@ -291,9 +327,12 @@ fn checkpoint_records_round_trip_any_bytes() {
                 resp: vec![0, 1, 255],
             },
         );
-    let text = encode(&pods);
-    assert!(text.starts_with("v1\nA\t"));
-    assert_eq!(decode(text.as_bytes()).unwrap(), pods);
+    let registered = BTreeSet::from([GPU.to_owned()]);
+    let text = encode(&pods, &registered);
+    assert!(text.starts_with("v1\nR\t"));
+    let saved = decode(text.as_bytes()).unwrap();
+    assert_eq!(saved.pods, pods);
+    assert_eq!(saved.registered, registered);
     assert!(decode(b"v1\nB\t\t\t\t\t\n").is_err());
     assert!(decode(b"").is_err());
 }

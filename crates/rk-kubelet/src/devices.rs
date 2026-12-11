@@ -28,8 +28,12 @@
 //!
 //! Checkpoint format (`v1`, FNV-1a trailer from [`CheckpointDir`]): one
 //! `A\t<uid>\t<container>\t<resource>\t<ids>\t<response>` line per
-//! allocation, every field lower-case hex (ids: comma-separated hex ids;
-//! response: the protobuf `ContainerAllocateResponse`). Rollback: a kubelet
+//! allocation and one `R\t<resource>` line per resource a plugin ever
+//! registered (upstream `RegisteredDevices`: after a restart, before the
+//! plugin is back, such a resource has no devices and a pod asking for it
+//! is refused rather than admitted without them), every field lower-case
+//! hex (ids: comma-separated hex ids; response: the protobuf
+//! `ContainerAllocateResponse`). Rollback: a kubelet
 //! without a device manager ignores the file; it has no device support.
 
 use std::collections::{BTreeMap, BTreeSet, HashSet};
@@ -50,7 +54,9 @@ use crate::status::is_sidecar;
 
 mod options;
 mod plugins;
-pub use options::{DeviceRunOptions, MAX_DEVICES_PER_CONTAINER, PluginMount};
+pub use options::{
+    DeviceRunOptions, MAX_DEVICES_PER_CONTAINER, PluginMount, with_plugin_env, with_plugin_mounts,
+};
 
 /// Checkpoint file name.
 pub const CHECKPOINT_FILE: &str = "device_manager_state";
@@ -97,6 +103,18 @@ pub trait DevicePlugins: Send + Sync + 'static {
     ) -> DeviceCall<'a, ContainerAllocateResponse>;
     /// `PreStartContainer`.
     fn pre_start<'a>(&'a self, resource: &'a str, ids: Vec<String>) -> DeviceCall<'a, ()>;
+    /// Every resource a plugin currently serves (or within its grace).
+    fn resource_names(&self) -> Vec<String>;
+}
+
+/// The device plugins a kubelet uses ([`crate::KubeletConfig::device_plugins`]).
+#[derive(Clone)]
+pub struct DevicePluginsHandle(pub Arc<dyn DevicePlugins>);
+
+impl core::fmt::Debug for DevicePluginsHandle {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("DevicePluginsHandle")
+    }
 }
 
 #[cold]
@@ -142,6 +160,10 @@ struct State {
     suspects: Option<BTreeSet<String>>,
     /// Resources whose CDI names were already reported.
     cdi_warned: BTreeSet<String>,
+    /// Every resource a plugin registered (checkpointed).
+    registered: BTreeSet<String>,
+    /// `registered` grew but its write failed.
+    dirty: bool,
 }
 
 impl State {
@@ -204,11 +226,12 @@ impl DeviceManager {
     ) -> Self {
         let loaded = store
             .load(CHECKPOINT_FILE)
-            .and_then(|raw| raw.map_or_else(|| Ok(BTreeMap::new()), |b| decode(&b)));
+            .and_then(|raw| raw.map_or_else(|| Ok(Saved::default()), |b| decode(&b)));
         let mut st = State::default();
         let load_error = match loaded {
-            Ok(pods) => {
-                st.pods = pods;
+            Ok(saved) => {
+                st.pods = saved.pods;
+                st.registered = saved.registered;
                 None
             }
             Err(e) => {
@@ -242,6 +265,12 @@ impl DeviceManager {
         self.lock().suspects.is_some()
     }
 
+    /// Pods with checkpointed device allocations.
+    #[must_use]
+    pub fn uids(&self) -> Vec<String> {
+        self.lock().pods.keys().cloned().collect()
+    }
+
     /// Devices of `resource` held by active pods (S4: node allocatable).
     #[must_use]
     pub fn in_use(&self, resource: &str) -> usize {
@@ -249,7 +278,35 @@ impl DeviceManager {
     }
 
     fn is_device_resource(&self, st: &State, name: &str) -> bool {
-        is_extended_resource_name(name) && (self.plugins.resource(name).is_some() || st.knows(name))
+        is_extended_resource_name(name)
+            && (st.registered.contains(name)
+                || self.plugins.resource(name).is_some()
+                || st.knows(name))
+    }
+
+    /// Records every resource the plugins now serve (upstream checkpoints
+    /// `RegisteredDevices` on each device update). Called before every
+    /// admission and with each node status update. Never written while the
+    /// checkpoint is unreadable (that would turn unknown allocations into
+    /// "none" across a restart).
+    ///
+    /// # Errors
+    /// The checkpoint write failed (the names are kept in memory and the
+    /// write is retried with the next change).
+    pub fn sync_registered(&self) -> Result<()> {
+        let names = self.plugins.resource_names();
+        let mut st = self.lock();
+        let mut grew = st.dirty;
+        for n in names {
+            grew |= st.registered.insert(n);
+        }
+        if !grew || st.suspects.is_some() {
+            return Ok(());
+        }
+        st.dirty = true;
+        self.persist(&st)?;
+        st.dirty = false;
+        Ok(())
     }
 
     fn wanted<'p>(&self, st: &State, pod: &'p v1::Pod) -> Vec<Wanted<'p>> {
@@ -282,6 +339,7 @@ impl DeviceManager {
     pub async fn allocate_pod(&self, pod: &v1::Pod) -> std::result::Result<(), DeviceAdmitError> {
         let uid = pod.metadata.uid.as_str();
         let _serial = self.admit.lock().await;
+        let _retried_later = self.sync_registered().is_err();
         let wanted = {
             let mut st = self.lock();
             if !requests_extended(pod) {
@@ -396,10 +454,13 @@ impl DeviceManager {
         reusable: &BTreeSet<String>,
         fresh: &[(String, String, Entry)],
     ) -> std::result::Result<Vec<String>, DeviceAdmitError> {
-        let view = self
-            .plugins
-            .resource(res)
-            .ok_or_else(|| reject(unregistered(res)))?;
+        // A registered resource whose plugin is not back yet has no devices
+        // (upstream restores it from the checkpoint with none).
+        let view = match self.plugins.resource(res) {
+            Some(v) => v,
+            None if self.lock().registered.contains(res) => PluginResource::default(),
+            None => return Err(reject(unregistered(res))),
+        };
         let mut chosen: Vec<String> = reusable.iter().take(n).cloned().collect();
         if chosen.len() == n {
             return Ok(chosen);
@@ -462,7 +523,7 @@ impl DeviceManager {
 
     fn persist(&self, st: &State) -> Result<()> {
         self.store
-            .store_synced(CHECKPOINT_FILE, encode(&st.pods).as_bytes())
+            .store_synced(CHECKPOINT_FILE, encode(&st.pods, &st.registered).as_bytes())
     }
 
     /// The pod's containers are all stopped: its devices are free for other
@@ -555,8 +616,19 @@ fn unhex_str(s: &str) -> Option<String> {
     String::from_utf8(unhex(s)?).ok()
 }
 
-fn encode(pods: &BTreeMap<String, PodDevices>) -> String {
+/// The checkpointed state.
+#[derive(Debug, Default, PartialEq, Eq)]
+struct Saved {
+    pods: BTreeMap<String, PodDevices>,
+    registered: BTreeSet<String>,
+}
+
+fn encode(pods: &BTreeMap<String, PodDevices>, registered: &BTreeSet<String>) -> String {
     let mut out = String::from("v1\n");
+    for r in registered {
+        let line = format!("R\t{}\n", hex(r.as_bytes()));
+        out.push_str(&line);
+    }
     for (uid, cs) in pods {
         for (c, rs) in cs {
             for (r, e) in rs {
@@ -576,7 +648,7 @@ fn encode(pods: &BTreeMap<String, PodDevices>) -> String {
     out
 }
 
-fn decode(raw: &[u8]) -> Result<BTreeMap<String, PodDevices>> {
+fn decode(raw: &[u8]) -> Result<Saved> {
     let bad = |why: &str| {
         err(
             ErrorKind::Volume,
@@ -588,16 +660,17 @@ fn decode(raw: &[u8]) -> Result<BTreeMap<String, PodDevices>> {
     if lines.next() != Some("v1") {
         return Err(bad("unknown version"));
     }
-    let mut pods: BTreeMap<String, PodDevices> = BTreeMap::new();
+    let mut saved = Saved::default();
+    let field = |s: &str| unhex_str(s).ok_or_else(|| bad("malformed field"));
     for line in lines {
         let f: Vec<&str> = line.split('\t').collect();
-        let [tag, uid, c, r, ids, resp] = f.as_slice() else {
+        if let ["R", r] = f.as_slice() {
+            saved.registered.insert(field(r)?);
+            continue;
+        }
+        let ["A", uid, c, r, ids, resp] = f.as_slice() else {
             return Err(bad("malformed record"));
         };
-        if *tag != "A" {
-            return Err(bad("unknown record"));
-        }
-        let field = |s: &str| unhex_str(s).ok_or_else(|| bad("malformed field"));
         let ids = if ids.is_empty() {
             Vec::new()
         } else {
@@ -607,13 +680,15 @@ fn decode(raw: &[u8]) -> Result<BTreeMap<String, PodDevices>> {
             ids,
             resp: unhex(resp).ok_or_else(|| bad("malformed response"))?,
         };
-        pods.entry(field(uid)?)
+        saved
+            .pods
+            .entry(field(uid)?)
             .or_default()
             .entry(field(c)?)
             .or_default()
             .insert(field(r)?, entry);
     }
-    Ok(pods)
+    Ok(saved)
 }
 
 #[cfg(test)]

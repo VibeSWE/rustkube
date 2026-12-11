@@ -48,6 +48,7 @@ use crate::api::{
 };
 use crate::config::defaults;
 use crate::context::{KubeletEnv, PodUpdate, Shared, WorkerStage};
+use crate::devices::DeviceRunOptions;
 use crate::dns::{
     read_host_etc_hosts, read_host_resolv_conf, read_host_resolv_conf_raw, render_pod_hosts,
     render_pod_resolv_conf,
@@ -84,6 +85,9 @@ use crate::volumes::{
 
 /// Finished pod UIDs remembered to ignore late informer events.
 pub(crate) const FINISHED_TOMBSTONES: usize = 1024;
+
+/// Event reason of a device-plugin warning (F-300).
+const REASON_DEVICE_PLUGIN: &str = "DevicePluginWarning";
 
 /// Longest a pod whose termination message falls back to a container log
 /// (`FallbackToLogsOnError`) holds back publishing its terminal phase while
@@ -959,6 +963,26 @@ impl<E: KubeletEnv> Worker<E> {
         }
     }
 
+    /// Upstream device-manager admit handler (F-300), after the fit: a pod
+    /// whose plugin devices cannot be allocated never counts against other
+    /// pods. The allocation is checkpointed before this returns `Ok`.
+    async fn admit_devices(&self) -> std::result::Result<(), AdmitError> {
+        let Some(dm) = &self.sh.devices else {
+            return Ok(());
+        };
+        match Box::pin(dm.allocate_pod(&self.api_pod)).await {
+            Ok(()) => Ok(()),
+            Err(crate::devices::DeviceAdmitError::Rejected(reason, message)) => {
+                self.sh.alloc.deactivate(&self.uid);
+                Err(AdmitError::Rejected(crate::allocation::Rejection {
+                    reason,
+                    message,
+                }))
+            }
+            Err(crate::devices::DeviceAdmitError::Persist(msg)) => Err(AdmitError::Persist(msg)),
+        }
+    }
+
     async fn admit(&mut self) {
         if self.should_terminate() {
             return;
@@ -978,6 +1002,10 @@ impl<E: KubeletEnv> Worker<E> {
                 Ok(()) => self.admit_fit_and_apparmor(),
                 Err(r) => Err(AdmitError::Rejected(r)),
             }
+        };
+        let verdict = match verdict {
+            Ok(alloc) => self.admit_devices().await.map(|()| alloc),
+            Err(e) => Err(e),
         };
         match verdict {
             Ok(alloc) => {
@@ -4482,6 +4510,7 @@ impl<E: KubeletEnv> Worker<E> {
         sources: &VolumeSources,
     ) -> Result<ContainerConfig> {
         let service = Box::pin(self.service_env()).await?;
+        let devices = Box::pin(self.device_options(c)).await?;
         let termination_log = Box::pin(self.termination_log(c, attempt)).await?;
         let own = termination_log.as_ref().map(|(_, h)| h.clone());
         let mut cfg = self.build_config(
@@ -4492,6 +4521,7 @@ impl<E: KubeletEnv> Worker<E> {
             sources,
             &service,
             termination_log,
+            devices,
         )?;
         // Upstream reads the termination message from the first mount at
         // `terminationMessagePath`: when that is a pod volume (the kubelet's
@@ -4584,6 +4614,55 @@ impl<E: KubeletEnv> Worker<E> {
         Ok(bound)
     }
 
+    /// Upstream `GetDeviceRunContainerOptions` (F-300): the container's
+    /// device-plugin allocations (`PreStartContainer` first where required),
+    /// rebuilt from the checkpoint for every creation. Warnings (CDI names
+    /// ignored) become a pod event once per resource.
+    async fn device_options(&self, c: &v1::Container) -> Result<DeviceRunOptions> {
+        let Some(dm) = &self.sh.devices else {
+            return Ok(DeviceRunOptions::default());
+        };
+        let opts = Box::pin(dm.run_options(&self.pod, c))
+            .await
+            .map_err(|e| err(ErrorKind::Config, format!("container {:?}: {e}", c.name)))?;
+        for w in &opts.warnings {
+            self.record("", EventType::Warning, REASON_DEVICE_PLUGIN, w)
+                .await;
+        }
+        if !opts.devices.is_empty() && !self.sh.deps.runtime.supports_device_mappings() {
+            return Err(err(
+                ErrorKind::Unsupported,
+                format!(
+                    "container {:?}: device plugins: the container runtime cannot create device nodes",
+                    c.name
+                ),
+            ));
+        }
+        Ok(opts)
+    }
+
+    /// The pod's kubelet-rendered `/etc/hosts`, unless a mount already
+    /// covers that path.
+    fn etc_hosts_mount(&self, mounts: &[Mount]) -> Option<Mount> {
+        let (host_path, handle) = self.st.etc_hosts.as_ref()?;
+        if mounts.iter().any(|m| m.container_path == "/etc/hosts") {
+            return None;
+        }
+        Some(Mount {
+            host_path: host_path.clone(),
+            root: Some(handle.clone()),
+            sub_path: String::new(),
+            container_path: "/etc/hosts".to_owned(),
+            read_only: false,
+            atomic_writer: false,
+            // Rendered by the kubelet into its pod directory.
+            kubelet_managed: true,
+            create_missing_sub_path: false,
+            is_host_path: false,
+            propagation: rk_mount::MountPropagation::None,
+        })
+    }
+
     #[allow(clippy::too_many_arguments)]
     fn build_config(
         &self,
@@ -4594,11 +4673,15 @@ impl<E: KubeletEnv> Worker<E> {
         sources: &VolumeSources,
         service: &[(String, String)],
         termination_log: Option<(PathBuf, VolumeHandle)>,
+        devices: DeviceRunOptions,
     ) -> Result<ContainerConfig> {
         let pod = &self.pod;
         // Service env is resolved together with the container env so it is
         // visible to `$(VAR)` expansion while explicit user env wins.
         let env = resolve_env_with_service(pod, c, image, sources, &self.facts(), service)?;
+        // Upstream: the device plugins' envs come first and the container's
+        // win on a clash; command, args and `subPathExpr` see both.
+        let env = crate::devices::with_plugin_env(devices.envs, env);
         let argv = container_argv(c, image, &env)?;
         let lookup = |k: &str| env.iter().find(|(n, _)| n == k).map(|(_, v)| v.clone());
         let empty = PodVolumes::default();
@@ -4612,13 +4695,14 @@ impl<E: KubeletEnv> Worker<E> {
                 .supports_recursive_read_only_for_handler(h)
         });
         crate::volumes::check_recursive_read_only(c, supports_rro)?;
-        let mut mounts = container_mounts(
+        let volumes = container_mounts(
             c,
             vols,
             &forced_read_only(pod),
             pod.spec.host_users == Some(false),
             &|s| expand(s, &lookup),
         )?;
+        let mut mounts = crate::devices::with_plugin_mounts(&devices.mounts, volumes)?;
         if let Some((host_path, handle)) = &self.st.resolv_conf {
             if !mounts
                 .iter()
@@ -4663,23 +4747,7 @@ impl<E: KubeletEnv> Worker<E> {
                 propagation: rk_mount::MountPropagation::None,
             });
         }
-        if let Some((host_path, handle)) = &self.st.etc_hosts {
-            if !mounts.iter().any(|m| m.container_path == "/etc/hosts") {
-                mounts.push(Mount {
-                    host_path: host_path.clone(),
-                    root: Some(handle.clone()),
-                    sub_path: String::new(),
-                    container_path: "/etc/hosts".to_owned(),
-                    read_only: false,
-                    atomic_writer: false,
-                    // Rendered by the kubelet into its pod directory.
-                    kubelet_managed: true,
-                    create_missing_sub_path: false,
-                    is_host_path: false,
-                    propagation: rk_mount::MountPropagation::None,
-                });
-            }
-        }
+        mounts.extend(self.etc_hosts_mount(&mounts));
         Ok(ContainerConfig {
             pod_uid: self.uid.clone(),
             pod_name: pod.metadata.name.clone(),
@@ -4698,6 +4766,7 @@ impl<E: KubeletEnv> Worker<E> {
             },
             env,
             mounts,
+            devices: devices.devices,
             security: {
                 let sec = security_config(pod, c, image)?;
                 self.check_apparmor(pod, c, &sec.apparmor_profile)?;
@@ -5467,7 +5536,8 @@ impl<E: KubeletEnv> Worker<E> {
                 let alloc_ok = self.sh.alloc.remove_pod(&self.uid).is_ok();
                 let userns_ok = self.sh.userns.release(&self.uid).is_ok();
                 let ev_ckpt_ok = self.sh.eviction_ckpt.release(&self.uid).is_ok();
-                if alloc_ok && userns_ok && ev_ckpt_ok {
+                let dev_ok = self.sh.release_devices(&self.uid);
+                if alloc_ok && userns_ok && ev_ckpt_ok && dev_ok {
                     break;
                 }
             }
@@ -5530,6 +5600,9 @@ impl<E: KubeletEnv> Worker<E> {
         // published (below, or already by the sync that saw its containers
         // exit). Its allocation is released by `remove_pod` after cleanup.
         self.sh.alloc.deactivate(&self.uid);
+        if let Some(d) = &self.sh.devices {
+            d.deactivate(&self.uid);
+        }
         let rt = Arc::clone(&self.sh.deps.runtime);
         match rt.list_containers(Some(&self.uid)).await {
             Ok(list) => {
