@@ -71,7 +71,7 @@ pub const DEFAULT_FAILOVER_TIMEOUT: Duration = Duration::from_secs(10);
 /// [`timing_margins_hold`]). At 4 s both margins were zero: a cut-off node
 /// could still be answering when the controller moved its addresses, and a
 /// healthy node could fence itself between two renewals.
-pub const MIN_FAILOVER_TIMEOUT: Duration = Duration::from_secs(6);
+pub const MIN_FAILOVER_TIMEOUT: Duration = Duration::from_secs(4); // DO-NOT-LAND control
 /// Largest accepted failover timeout (upstream's node lease duration).
 pub const MAX_FAILOVER_TIMEOUT: Duration = Duration::from_secs(40);
 
