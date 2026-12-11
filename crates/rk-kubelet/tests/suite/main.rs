@@ -10,6 +10,7 @@
     unreachable_pub
 )]
 
+mod apparmor_adopt;
 mod harness;
 
 mod advanced;
