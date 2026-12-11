@@ -47,12 +47,8 @@ on:
         description: "Ceiling search: stop at this many nodes"
         type: string
         default: "1000"
-      wal_tmpfs:
-        description: "A/B experiment only: RustKube server data dir on tmpfs (same flags; takes disk fsync out of the path)"
-        type: boolean
-        default: false
       perf:
-        description: "Record a 60 s perf CPU profile of the RustKube server during each run (unstripped build)"
+        description: "Record a 99 Hz perf CPU profile of the RustKube server over each whole run (unstripped build)"
         type: boolean
         default: false
       profile:
@@ -256,17 +252,9 @@ jobs:
         run: sudo apt-get install -y -qq "linux-tools-$(uname -r)" linux-tools-common >/dev/null || echo "::warning::no perf"
 
       - name: Bring up RustKube (1 voter + ${{ env.NODES }} fake-runtime agents)
-        env:
-          WAL_TMPFS: ${{ inputs.wal_tmpfs }}
         run: |
-          set -euo pipefail
-          data=()
-          if [ "$WAL_TMPFS" = true ]; then
-            echo "::warning::A/B experiment: server data dir on tmpfs (not the durable venue)"
-            data=(--server-data-dir /dev/shm/rk-server)
-          fi
           python3 -I tools/clusterloader2/rk_cluster.py up --bin-dir "$RUNNER_TEMP/rk/bin" \
-            --kubectl "$RUNNER_TEMP/tools/kubectl" --work "$RUNNER_TEMP/w" --nodes "$NODES" "${data[@]}"
+            --kubectl "$RUNNER_TEMP/tools/kubectl" --work "$RUNNER_TEMP/w" --nodes "$NODES"
 
       - name: clusterloader2 ${{ matrix.config }}
         env:
@@ -446,7 +434,7 @@ jobs:
 
       - name: Compare
         env:
-          NOTE: "`${{ needs.resolve.outputs.ref }}` @ `${{ needs.resolve.outputs.sha }}`, ${{ needs.resolve.outputs.nodes }} nodes, runner ubuntu-24.04, ${{ github.event_name }}${{ inputs.wal_tmpfs && ', EXPERIMENT: RustKube data dir on tmpfs' || '' }}"
+          NOTE: "`${{ needs.resolve.outputs.ref }}` @ `${{ needs.resolve.outputs.sha }}`, ${{ needs.resolve.outputs.nodes }} nodes, runner ubuntu-24.04, ${{ github.event_name }}"
         run: |
           set -uo pipefail
           for c in load density; do
