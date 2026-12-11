@@ -13,6 +13,8 @@
 //! * [`compat`] — all 7 upstream golden transcripts + `K8sModelOracle`
 //!   differential sweep over `MvccCacher` and `SimKvStore`.
 //! * [`semantics`] — REST-level v1.37 semantics.
+//! * [`prop_api_semantics`] — seeded DST sweeps: writes and dry-run against
+//!   a model, paginated selector lists as one snapshot, concurrent patches.
 //! * [`loopback`] — in-process `RkClient`.
 //! * [`http`] — hyper HTTP/1.1 + HTTP/2 (+ TLS / mTLS) end-to-end.
 //! * [`pod_certificate`] — `PodCertificateRequest` proof of possession,
@@ -157,6 +159,7 @@ mod list_delete_p2;
 mod loopback;
 mod pod_certificate;
 mod pod_subresources;
+mod prop_api_semantics;
 mod r3;
 mod r4;
 mod r5;
