@@ -20,6 +20,8 @@ name: Mutation testing
 on:
   pull_request:
     paths:   # keep in step with the crates in tools/mutants/baseline.json (test_unit checks)
+      - "crates/rk-admission/src/**"
+      - "crates/rk-authn/src/**"
       - "crates/rk-authz/src/**"
       - "crates/rk-authz-eval/src/**"
       - "crates/rk-crypto-kms/src/**"
