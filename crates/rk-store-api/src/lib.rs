@@ -1468,4 +1468,203 @@ mod tests {
             "alignment of {N} ops took {took:?}"
         );
     }
+
+    // Mutation-testing survivors (cargo-mutants, .github/workflows/mutants.yml):
+    // the CAS / fencing / revision contracts every store implementation relies on.
+
+    fn entry(key: &'static [u8], rev: u64) -> KvEntry {
+        KvEntry {
+            key: Bytes::from_static(key),
+            value: Bytes::new(),
+            create_rev: Revision(rev),
+            mod_rev: Revision(rev),
+            version: 1,
+        }
+    }
+
+    #[test]
+    fn expect_rev_is_a_real_compare_and_swap() {
+        let r = Revision(INITIAL_REVISION + 5);
+        let other = Revision(INITIAL_REVISION + 6);
+        assert_eq!(ExpectRev::Any.check(None), Ok(()));
+        assert_eq!(ExpectRev::Any.check(Some(r)), Ok(()));
+        assert_eq!(ExpectRev::Absent.check(None), Ok(()));
+        assert_eq!(
+            ExpectRev::Absent.check(Some(r)),
+            Err(StoreError::Conflict { current: Some(r) })
+        );
+        assert_eq!(ExpectRev::Exact(r).check(Some(r)), Ok(()));
+        assert_eq!(
+            ExpectRev::Exact(r).check(Some(other)),
+            Err(StoreError::Conflict {
+                current: Some(other)
+            })
+        );
+        assert_eq!(
+            ExpectRev::Exact(r).check(None),
+            Err(StoreError::Conflict { current: None })
+        );
+    }
+
+    #[test]
+    fn batch_head_fence() {
+        let head = Revision(INITIAL_REVISION + 9);
+        let stale = Revision(INITIAL_REVISION + 8);
+        assert_eq!(BatchTxnRequest::new(Vec::new()).check_head(head), Ok(()));
+        assert_eq!(
+            BatchTxnRequest::new(Vec::new())
+                .with_expect_head(head)
+                .check_head(head),
+            Ok(())
+        );
+        assert_eq!(
+            BatchTxnRequest::new(Vec::new())
+                .with_expect_head(stale)
+                .check_head(head),
+            Err(StoreError::Conflict {
+                current: Some(head)
+            })
+        );
+    }
+
+    #[test]
+    fn revision_successor_and_ascii_encoding() {
+        assert_eq!(
+            Revision::INITIAL.next(),
+            Some(Revision(INITIAL_REVISION + 1))
+        );
+        assert_eq!(Revision(MAX_REVISION - 1).next(), Some(Revision::MAX));
+        assert_eq!(Revision::MAX.next(), None);
+        for v in [
+            INITIAL_REVISION,
+            1_234_567_890_123,
+            9_087_654_321_098,
+            MAX_REVISION,
+        ] {
+            let ascii = Revision(v).to_fixed_ascii().unwrap();
+            assert_eq!(ascii.as_slice(), v.to_string().as_bytes());
+            assert_eq!(Revision::parse_fixed(&ascii), Ok(Revision(v)));
+        }
+        let mut buf = *b"rv=_____________;";
+        Revision(1_234_567_890_123)
+            .patch_fixed_ascii(&mut buf, 3)
+            .unwrap();
+        assert_eq!(&buf, b"rv=1234567890123;");
+        assert!(
+            Revision(1_234_567_890_123)
+                .patch_fixed_ascii(&mut buf, 5)
+                .is_err()
+        );
+        assert!(Revision(7).patch_fixed_ascii(&mut buf, 3).is_err());
+    }
+
+    #[test]
+    fn txn_outcome_and_watch_event_accessors() {
+        let r = Revision(INITIAL_REVISION + 3);
+        let committed = TxnOutcome::Committed {
+            rev: r,
+            prev: None,
+            current: None,
+        };
+        assert_eq!(committed.committed_rev(), Some(r));
+        assert_eq!(
+            TxnOutcome::Conflict {
+                rev: r,
+                current: None
+            }
+            .committed_rev(),
+            None
+        );
+
+        let e = entry(b"/a", INITIAL_REVISION + 3);
+        let added = WatchEvent::Added { entry: e.clone() };
+        let modified = WatchEvent::Modified {
+            entry: e,
+            prev: Arc::new(entry(b"/a", INITIAL_REVISION + 1)),
+        };
+        let deleted = WatchEvent::Deleted {
+            prev: entry(b"/d", INITIAL_REVISION + 1),
+            rev: r,
+        };
+        let bookmark = WatchEvent::Bookmark {
+            rev: r,
+            initial_events_end: false,
+        };
+        assert_eq!(added.key().map(|k| &k[..]), Some(&b"/a"[..]));
+        assert_eq!(modified.key().map(|k| &k[..]), Some(&b"/a"[..]));
+        assert_eq!(deleted.key().map(|k| &k[..]), Some(&b"/d"[..]));
+        assert_eq!(bookmark.key(), None);
+        let types: Vec<_> = [&added, &modified, &deleted, &bookmark]
+            .iter()
+            .map(|e| e.type_str())
+            .collect();
+        assert_eq!(types, ["ADDED", "MODIFIED", "DELETED", "BOOKMARK"]);
+    }
+
+    /// A cursor over a fixed queue: `Pending` once drained.
+    struct QueueCursor(std::collections::VecDeque<Result<WatchEvent, StoreError>>);
+
+    impl WatchCursor for QueueCursor {
+        fn poll_event(&mut self, _cx: &mut Context<'_>) -> Poll<Result<WatchEvent, StoreError>> {
+            self.0.pop_front().map_or(Poll::Pending, Poll::Ready)
+        }
+    }
+
+    fn bookmark(offset: u64) -> Result<WatchEvent, StoreError> {
+        Ok(WatchEvent::Bookmark {
+            rev: Revision(INITIAL_REVISION + offset),
+            initial_events_end: false,
+        })
+    }
+
+    #[test]
+    fn watch_cursor_defaults_and_batch_pull() {
+        let mut c = QueueCursor((1..=5).map(bookmark).collect());
+        // Conservative defaults: whole revisions, never closed, no drain proof.
+        assert!(!c.rev_has_more());
+        assert!(!c.is_closed());
+        assert_eq!(c.confirmed_progress(Revision::MAX), None);
+
+        assert_eq!(
+            c.try_next().unwrap().map(|e| e.rev()),
+            Some(Revision(INITIAL_REVISION + 1))
+        );
+        let mut out = Vec::new();
+        assert_eq!(c.try_next_batch(&mut out, 2).unwrap(), 2);
+        assert_eq!(out.len(), 2);
+        assert_eq!(c.try_next_batch(&mut out, 0).unwrap(), 0);
+        assert_eq!(
+            c.try_next_batch(&mut out, 10).unwrap(),
+            2,
+            "stops at Pending"
+        );
+        let revs: Vec<u64> = out
+            .iter()
+            .map(|e| e.rev().get() - INITIAL_REVISION)
+            .collect();
+        assert_eq!(revs, [2, 3, 4, 5]);
+        assert_eq!(c.try_next().unwrap(), None);
+
+        let mut failing = QueueCursor([bookmark(1), Err(StoreError::Transient("gone"))].into());
+        let mut out = Vec::new();
+        assert_eq!(
+            failing.try_next_batch(&mut out, 10),
+            Err(StoreError::Transient("gone"))
+        );
+        assert_eq!(out.len(), 1);
+    }
+
+    #[test]
+    fn common_prefix_never_exceeds_the_limit() {
+        let a = b"abcdefghijklmnopqrstuvwxyz";
+        let mut b = *a;
+        b[5] = b'X';
+        assert_eq!(common_prefix_len(a, &b, 3), 3);
+        assert_eq!(common_prefix_len(a, &b, 26), 5);
+        let mut c = *a;
+        c[13] = b'X';
+        assert_eq!(common_prefix_len(a, &c, 26), 13);
+        assert_eq!(common_prefix_len(a, &c, 10), 10);
+        assert_eq!(common_prefix_len(a, a, 26), 26);
+    }
 }
