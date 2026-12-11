@@ -1196,27 +1196,49 @@ async fn unscheduled_pending_pod_releases_and_scheduled_terminal_holds_claim() {
     stop(h).await;
 }
 
-/// R1 P1-12 / P2-3 / P2-4: a claim whose class is not cached yet never
-/// binds statically (the class may turn out `WaitForFirstConsumer`); a
-/// static CSI `Delete` volume stays `Released` for the external deleter;
-/// an expanded claim's `status.capacity` is never reset to the PV size.
+/// R1 P1-12 / P2-3 / P2-4: a claim whose class the cache misses never binds
+/// on the cache's word: the binder reads the class live, so a class that
+/// exists but is not cached yet (the class may turn out
+/// `WaitForFirstConsumer`) still defers; a static CSI `Delete` volume stays
+/// `Released` for the external deleter; an expanded claim's
+/// `status.capacity` is never reset to the PV size.
+///
+/// Upstream `IsDelayBindingMode`: a class name with no StorageClass object
+/// at all binds `Immediate` (the e2e storage suite's pre-provisioned PVs use
+/// the namespace name as an object-less class).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn binder_defers_unknown_classes_and_keeps_bound_claim_status() {
+async fn binder_resolves_uncached_classes_live_and_keeps_bound_claim_status() {
     let server = FakeServer::new();
     make_ns(&server, "late").await;
-    server.create_now(pv("lazy", "1Gi", "late", None));
-    server.create_now(pvc("late", "wait", "1Gi", "late"));
+    server.create_now(pv("manual", "1Gi", "no-such-class", None));
+    server.create_now(pvc("late", "static", "1Gi", "no-such-class"));
     let h = start(
         &server,
         storage_config(&[ControllerName::PersistentVolumeBinder]),
     )
     .await;
+    eventually(&server, "late", "object-less class binds Immediate", || {
+        pvc_of(&server, "late", "static")
+            .is_some_and(|c| c.status.phase == "Bound" && c.spec.volume_name == "manual")
+            && pv_of(&server, "manual").is_some_and(|p| p.status.phase == "Bound")
+    })
+    .await;
+
+    // The class exists but the binder's cache has not seen it yet.
+    server.hold_watch_events("storage.k8s.io", "storageclasses");
+    server.create_now(class(
+        "late",
+        "WaitForFirstConsumer",
+        "kubernetes.io/no-provisioner",
+    ));
+    server.create_now(pv("lazy", "1Gi", "late", None));
+    server.create_now(pvc("late", "wait", "1Gi", "late"));
     eventually(&server, "late", "claim Pending", || {
         pvc_of(&server, "late", "wait").is_some_and(|c| c.status.phase == "Pending")
     })
     .await;
     consistently(
-        "no static binding while the class is unknown",
+        "an uncached WaitForFirstConsumer class still waits for a consumer",
         Duration::from_millis(500),
         || {
             pvc_of(&server, "late", "wait")
@@ -1225,11 +1247,7 @@ async fn binder_defers_unknown_classes_and_keeps_bound_claim_status() {
         },
     )
     .await;
-    server.create_now(class(
-        "late",
-        "WaitForFirstConsumer",
-        "kubernetes.io/no-provisioner",
-    ));
+    server.release_watch_events("storage.k8s.io", "storageclasses");
     consistently(
         "a late WaitForFirstConsumer class still waits for a consumer",
         Duration::from_millis(500),
