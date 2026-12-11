@@ -871,9 +871,37 @@ pub enum Response {
     },
 }
 
+// [`Response::Capabilities`] bit table: mask values (single-bit powers of
+// two, one per feature, never reused); the next free one is 4, not 3.
+//   1 = CAP_APPARMOR_LOCALHOST (F-303)
+//   2 = reserved for CAP_DEVICE_CGROUP (F-301)
+// A client treats an unknown bit as absent and an rt that predates the
+// request (connection dropped) as having none of them.
+
 /// [`Response::Capabilities`] bit: this rt applies a container's
 /// `Localhost` `AppArmor` profile to its init and to every exec (F-286).
 pub const CAP_APPARMOR_LOCALHOST: u64 = 1;
+
+/// Every assigned [`Response::Capabilities`] mask (add new ones here).
+const CAP_MASKS: &[u64] = &[CAP_APPARMOR_LOCALHOST];
+const _: () = {
+    let mut i = 0;
+    while i < CAP_MASKS.len() {
+        assert!(
+            CAP_MASKS[i].is_power_of_two(),
+            "capability masks are single bits"
+        );
+        let mut j = i + 1;
+        while j < CAP_MASKS.len() {
+            assert!(
+                CAP_MASKS[i] != CAP_MASKS[j],
+                "capability masks are distinct"
+            );
+            j += 1;
+        }
+        i += 1;
+    }
+};
 
 /// A decoded frame.
 #[derive(Clone, Debug, Eq, PartialEq)]

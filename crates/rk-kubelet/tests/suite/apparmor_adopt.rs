@@ -118,6 +118,10 @@ async fn skewed_runtime_stops_unconfined_localhost_container_and_clears_after_re
                 && h.has_event("Killing", "AppArmor")
                 && h.has_event("Failed", "AppArmor")
                 && running(&h, &web, "app").is_none()
+                && h.pod("web")
+                    .and_then(|p| waiting_reason(&p, "app"))
+                    .as_deref()
+                    == Some("CreateContainerError")
         },
     )
     .await;
@@ -125,8 +129,6 @@ async fn skewed_runtime_stops_unconfined_localhost_container_and_clears_after_re
         node_condition(&h) == Some(("True".to_owned(), "AdoptedRuntimeLacksAppArmor".to_owned()))
     })
     .await;
-    let waiting = h.pod("web").and_then(|p| waiting_reason(&p, "app"));
-    assert_eq!(waiting.as_deref(), Some("CreateContainerError"));
     assert_eq!(
         running(&h, &web, "plain").map(|c| c.id),
         Some(plain.id.clone()),
