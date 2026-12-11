@@ -167,6 +167,7 @@ mod r6;
 mod r7;
 mod semantics;
 mod served_r2;
+mod smp_restore_errors;
 mod ssa;
 mod ssa_r1;
 mod ssa_r2;
