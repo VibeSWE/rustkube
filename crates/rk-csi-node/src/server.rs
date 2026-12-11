@@ -79,6 +79,9 @@ pub const MAX_REQUEST_BYTES: usize = MAX_RESPONSE_BYTES + 5;
 /// [`mpsc::Sender::closed`] resolves.
 pub type MessageStream = mpsc::Receiver<Result<Vec<u8>, Status>>;
 
+/// The sending half of a [`MessageStream`].
+pub type MessageSender = mpsc::Sender<Result<Vec<u8>, Status>>;
+
 /// A gRPC service: unary methods, optionally server-streaming ones.
 pub trait GrpcHandler: Send + Sync + 'static {
     /// Handles the unary `method` with the raw request message.
@@ -809,7 +812,7 @@ mod tests {
         end: Option<Status>,
         step: Arc<Semaphore>,
         /// The live stream's sender, to watch for client cancellation.
-        live: std::sync::Mutex<Option<mpsc::Sender<Result<Vec<u8>, Status>>>>,
+        live: std::sync::Mutex<Option<MessageSender>>,
     }
 
     fn streamer(count: usize, end: Option<Status>) -> Arc<Streamer> {
