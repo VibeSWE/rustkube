@@ -31,3 +31,38 @@ jobs:
       ref: ${{ github.sha }}
       shards: "3"
       upstream: true
+
+  probe:
+    name: Probe gap responses (DO NOT LAND)
+    needs: suite
+    if: always()
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: test-cmd-rk-bin
+          path: dl
+      - name: Probe
+        run: |
+          set -u
+          chmod 0755 dl/rustkube
+          bash tools/kubectl-test-cmd/fetch.sh --dir "$RUNNER_TEMP/w" --side rustkube >/dev/null
+          K=$RUNNER_TEMP/w/k8s; export PATH=$K/_output/bin:$PATH
+          D=$RUNNER_TEMP/rkp
+          dl/rustkube server --no-agent --data-dir "$D" --bind-addr 127.0.0.1:6443 --service-cidr 10.0.0.0/24 \
+            --disable coredns,metrics-api,csi > server.log 2>&1 &
+          until [ -s "$D/admin.kubeconfig" ] && kubectl --kubeconfig "$D/admin.kubeconfig" get --raw /healthz >/dev/null 2>&1; do sleep 1; done
+          export KUBECONFIG=$D/admin.kubeconfig
+          until kubectl get sa default -n default >/dev/null 2>&1; do sleep 1; done
+          cd "$K"
+          p() { echo; echo "### $1"; eval "$1" 2>&1 | tail -40; }
+          p "kubectl create --raw /api/v1/namespaces -f test/fixtures/doc-yaml/admin/limitrange/valid-pod.yaml --v=8 | grep -iE 'Response Body|Request Headers|Content-Type|status code|^error'"
+          p "kubectl get ns -o name"
+          p "kubectl create -f test/fixtures/doc-yaml/admin/limitrange/valid-pod.yaml"
+          p "kubectl patch pod valid-pod -p='{\"metadata\":{\"labels\":\"invalid\"}}' --v=8 | grep -iE 'Response Body|status code|^error|^The'"
+          p "kubectl create -f hack/testdata/pod.yaml && kubectl get pod test-pod -o yaml"
+          p "kubectl replace -f hack/testdata/pod.yaml --save-config --v=8 | grep -iE 'Response Body|^error|^The'"
+          p "kubectl create -f hack/testdata/recursive/pod --recursive; kubectl replace -f hack/testdata/recursive/pod-modify --recursive"
+          p "grep -iE 'error|panic' $GITHUB_WORKSPACE/server.log | tail -20"

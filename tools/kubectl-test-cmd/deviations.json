@@ -58,6 +58,15 @@
       "why": "keep discovery and the namespaces the scripts list comparable"
     },
     {
+      "id": "D-CERTDIR",
+      "sides": [
+        "rustkube"
+      ],
+      "upstream": "kube-apiserver --cert-dir=${TMPDIR:-/tmp}/ writes its self-signed serving certificate to ${TMPDIR:-/tmp}/apiserver.crt",
+      "here": "RustKube's serving certificate (<data-dir>/pki/apiserver.crt) is copied there after start",
+      "why": "run_kubectl_config_set*_tests read that file's contents (kubeconfig CA data round trips); RustKube keeps its PKI in its data dir"
+    },
+    {
       "id": "D-ADMISSION",
       "sides": [
         "rustkube"
@@ -68,6 +77,15 @@
       "evidence_re": "error looking up service account|serviceaccount \\\"default\\\" not found|kube-api-access-|node\\.kubernetes\\.io/(not-ready|unreachable)|kubernetes\\.io/pvc-protection|kubernetes\\.io/pv-protection|violates PodSecurity|storageclass\\.kubernetes\\.io/is-default-class"
     },
     {
+      "id": "D-ADMISSION-VARIANT",
+      "sides": [
+        "upstream (variant)"
+      ],
+      "upstream": "DISABLE_ADMISSION_PLUGINS=\"ServiceAccount,DefaultStorageClass,DefaultTolerationSeconds,MutatingAdmissionWebhook,ValidatingAdmissionWebhook,StorageObjectInUseProtection\"",
+      "here": "optional third run (upstream-test-cmd.sh --admission rustkube, workflow input admission_variant): a copy of test-cmd.sh with that one line emptied, so upstream runs the admission plugins RustKube always runs. The plain upstream baseline is unchanged",
+      "why": "evidence instead of a guess: a function that passes upstream, fails on RustKube AND fails in this variant fails because of the admission set (compare.py class venue-admission); one that passes here is a RustKube gap"
+    },
+    {
       "id": "D-AUTHN",
       "sides": [
         "rustkube"
@@ -75,7 +93,7 @@
       "upstream": "--token-auth-file=hack/testdata/auth-tokens.csv (admin-token -> user admin, group system:masters) and --client-ca-file=hack/testdata/ca/ca.crt",
       "here": "the kubeconfig user test-admin additionally carries an X.509 cert CN=admin O=system:masters from the RustKube CA (rk_issue_admin_cert), so kubectl through the test kubeconfig authenticates as the same identity. Requests that present only `admin-token` (curl -H 'Authorization: Bearer admin-token', exec credential plugins, hand-written kubeconfigs) and certs from hack/testdata/ca are rejected (401)",
       "why": "RustKube has no --token-auth-file and no extra --client-ca-file; both are missing features, reported as gaps, not hidden",
-      "evidence_re": "Unauthorized|\\b401\\b|must be logged in|provide credentials"
+      "evidence_re": "Unauthorized|\\b401\\b|must be logged in|provide credentials|API server not configured for client certificate authentication"
     },
     {
       "id": "D-AUTHZ",

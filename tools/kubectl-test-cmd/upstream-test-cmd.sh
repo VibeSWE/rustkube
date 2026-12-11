@@ -5,21 +5,26 @@
 # shard (WHAT tokens), so a function that passes here and fails on RustKube (rk-test-cmd.sh) is a
 # RustKube gap, not the venue.
 #
-# Usage: upstream-test-cmd.sh --w <fetch.sh dir> --what-file <shard.what> --out <dir>
+# Usage: upstream-test-cmd.sh --w <fetch.sh dir> --what-file <shard.what> --out <dir> [--admission rustkube]
 # Needs fetch.sh --side upstream first. Only two things differ from `make test-cmd`: `make` is a
 # no-op on PATH (the binaries are the pinned release builds in _output/bin, see deviations.json
 # D-BUILD) and shims.sh is sourced first (WHAT names for two oddly named functions + the inline
 # api-resources step; see plan.py). Writes <out>/junit/junit_test-cmd.xml, <out>/test-cmd.log and
 # <out>/exit. Exit 0 once the suite ran (results are the junit), 2 usage, 4 setup failure.
+# --admission rustkube (deviations.json D-ADMISSION-VARIANT) runs a copy of test-cmd.sh whose only
+# change is an empty DISABLE_ADMISSION_PLUGINS, i.e. upstream with the admission plugins RustKube
+# always runs (ServiceAccount, DefaultTolerationSeconds, ...): a function failing there too fails
+# on RustKube because of that admission set (D-ADMISSION), not a RustKube bug.
 set -euo pipefail
 HERE=$(cd "$(dirname "$0")" && pwd)
-W=""; WHAT_FILE=""; OUT=""
+W=""; WHAT_FILE=""; OUT=""; ADMISSION=upstream
 while [ $# -gt 0 ]; do
   case "$1" in
     --w) W=$2; shift 2 ;;
     --what-file) WHAT_FILE=$2; shift 2 ;;
     --out) OUT=$2; shift 2 ;;
-    -h|--help) sed -n '2,13p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
+    --admission) ADMISSION=$2; shift 2 ;;
+    -h|--help) sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//'; exit 0 ;;
     *) echo "unknown arg $1"; exit 2 ;;
   esac
 done
@@ -28,10 +33,23 @@ WHAT=$(cat "$WHAT_FILE")
 [ -n "${WHAT// /}" ] || { echo "empty WHAT in $WHAT_FILE: refusing (that would run the whole suite)"; exit 2; }
 mkdir -p "$OUT/junit" "$OUT/artifacts" "$OUT/stub"
 OUT=$(cd "$OUT" && pwd); W=$(cd "$W" && pwd)
+case "$ADMISSION" in upstream|rustkube) ;; *) echo "--admission must be upstream or rustkube"; exit 2 ;; esac
 [ -x "$W/etcd/etcd" ] && [ -x "$W/k8s/_output/bin/kube-apiserver" ] || { echo "run fetch.sh --side upstream first"; exit 4; }
 
 printf '#!/bin/sh\n# test-cmd.sh builds with make; the pinned release binaries are already in _output/bin\nexit 0\n' > "$OUT/stub/make"
 chmod 0755 "$OUT/stub/make"
+
+DRIVER=hack/make-rules/test-cmd.sh
+if [ "$ADMISSION" = rustkube ]; then
+  # D-ADMISSION-VARIANT: the copy sits next to the original so its KUBE_ROOT resolves the same.
+  DRIVER=hack/make-rules/test-cmd.rk-admission.sh
+  disable_line='  DISABLE_ADMISSION_PLUGINS="ServiceAccount,DefaultStorageClass,DefaultTolerationSeconds,MutatingAdmissionWebhook,ValidatingAdmissionWebhook,StorageObjectInUseProtection"'
+  [ "$(grep -cxF -- "$disable_line" "$W/k8s/hack/make-rules/test-cmd.sh")" = 1 ] \
+    || { echo "test-cmd.sh no longer has the expected DISABLE_ADMISSION_PLUGINS line"; exit 4; }
+  python3 -I -c 'import sys; s=open(sys.argv[1]).read(); open(sys.argv[2],"w").write(s.replace(sys.argv[3], "  DISABLE_ADMISSION_PLUGINS=\"\"", 1))' \
+    "$W/k8s/hack/make-rules/test-cmd.sh" "$W/k8s/$DRIVER" "$disable_line"
+  diff "$W/k8s/hack/make-rules/test-cmd.sh" "$W/k8s/$DRIVER" || true
+fi
 
 rc=0
 (
@@ -51,7 +69,7 @@ rc=0
   # D-SKEW: upstream runTests adds --match-server-version unless ALLOW_SKEW is set (both sides).
   export ALLOW_SKEW=true
   # shellcheck disable=SC2016 # expanded by the inner bash
-  exec bash -c 'source "$1"; source hack/make-rules/test-cmd.sh' upstream-test-cmd "$HERE/shims.sh"
+  exec bash -c 'source "$1"; source "$2"' upstream-test-cmd "$HERE/shims.sh" "$DRIVER"
 ) > "$OUT/test-cmd.log" 2>&1 || rc=$?
 echo "$rc" > "$OUT/exit"
 grep -E '^(FAILED TESTS|\+\+\+ \[.*\] TESTS PASSED)' "$OUT/test-cmd.log" | tail -2 || true

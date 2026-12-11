@@ -169,6 +169,15 @@ class CompareTest(unittest.TestCase):
         self.assertEqual(rows["run_e_tests"]["rk"], "missing")
         self.assertEqual(rows["run_e_tests"]["class"], "both-fail")
 
+    def test_admission_variant_turns_a_gap_into_venue(self) -> None:
+        adm = pathlib.Path(self.tmp.name) / "adm"
+        _shard(adm / "s1", {"run_a_tests": True, "run_b_tests": False, "run_c_tests": True,
+                            "run_d_tests": True, "run_e_tests": False}, "")
+        rows = {r["junit"]: r for r in compare.compare(self.plan, self.rk, self.up, self.devs, adm)}
+        self.assertEqual(rows["run_b_tests"]["class"], "venue-admission")
+        self.assertEqual(rows["run_c_tests"]["class"], "gap")
+        self.assertEqual(rows["run_e_tests"]["class"], "both-fail")
+
     def test_without_upstream_everything_failing_is_unknown(self) -> None:
         rows = compare.compare(self.plan, self.rk, None, self.devs)
         self.assertEqual({r["class"] for r in rows}, {"pass", "unknown"})
@@ -211,7 +220,7 @@ class FilesTest(unittest.TestCase):
             self.assertTrue(d["id"] in src, f"{d['id']} is not referenced by a driver")
             if "evidence_re" in d:
                 re.compile(d["evidence_re"])
-        for used in set(re.findall(r"\bD-[A-Z]+\b", src)):
+        for used in set(re.findall(r"\bD-[A-Z]+(?:-[A-Z]+)*\b", src)):
             self.assertIn(used, ids, f"driver names {used} but deviations.json lacks it")
 
     def test_shell_syntax(self) -> None:

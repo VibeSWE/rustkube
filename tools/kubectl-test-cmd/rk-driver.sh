@@ -85,6 +85,9 @@ run_kube_apiserver() {
   done
   kube::util::wait_for_url "https://127.0.0.1:${SECURE_API_PORT}/healthz" "apiserver" 1 120 1 \
     --cert "${RK_PKI}/admin.crt" --key "${RK_PKI}/admin.key"
+  # D-CERTDIR: kube-apiserver --cert-dir=${TMPDIR:-/tmp}/ writes its self-signed serving cert to
+  # apiserver.crt there, which the kubectl config tests read (as file contents only).
+  cp "${RK_PKI}/apiserver.crt" "${TMPDIR:-/tmp}/apiserver.crt"
   rk_issue_admin_cert
   rk_always_allow
 }

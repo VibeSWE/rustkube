@@ -10,6 +10,10 @@
 # when the triggering ref predates the harness (main before wave5 merges), the run tests
 # t3/wave5-batch instead (or the `ref` input).
 #
+# A third run (admission_variant, on by default) repeats the upstream shards with RustKube's always-on
+# admission plugins (deviations.json D-ADMISSION-VARIANT), so failures caused by that admission set
+# are told apart from RustKube gaps with evidence.
+#
 # Dispatch: gh workflow run kubectl-test-cmd.yml --ref main
 #           (one area: -f only='run_crd|run_rbac'; RustKube only: -f upstream=false)
 name: kubectl test-cmd (vs upstream)
@@ -33,6 +37,10 @@ on:
         description: "Also run the same shards on upstream v1.37.3 and diff"
         type: boolean
         default: true
+      admission_variant:
+        description: "Also run upstream with RustKube's admission plugins (tells admission-caused failures from gaps)"
+        type: boolean
+        default: true
       profile:
         description: "Cargo profile for the rustkube binary"
         type: choice
@@ -50,6 +58,9 @@ on:
         type: string
         default: ""
       upstream:
+        type: boolean
+        default: true
+      admission_variant:
         type: boolean
         default: true
       profile:
@@ -261,9 +272,51 @@ jobs:
           if-no-files-found: warn
           retention-days: 30
 
+  upstream-adm:
+    name: Upstream+RK-admission ${{ matrix.shard }}
+    # After the plain upstream shards, to stay within 6 parallel jobs per run.
+    needs: [resolve, upstream]
+    if: always() && needs.resolve.outputs.ok == 'true' && (github.event_name == 'schedule' || (inputs.upstream && inputs.admission_variant))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.resolve.outputs.matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Download plan
+        uses: actions/download-artifact@v4
+        with:
+          name: test-cmd-plan
+          path: plan
+
+      - name: Stage the upstream suite + release binaries
+        run: bash tools/kubectl-test-cmd/fetch.sh --dir "$RUNNER_TEMP/w" --side upstream
+
+      - name: Run the shard on upstream v1.37.3 with RustKube's admission plugins
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          bash tools/kubectl-test-cmd/upstream-test-cmd.sh --w "$RUNNER_TEMP/w" --admission rustkube \
+            --what-file "plan/$SHARD.what" --out "results/$SHARD"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-cmd-ua-${{ matrix.shard }}
+          path: results/
+          if-no-files-found: warn
+          retention-days: 30
+
   compare:
     name: Compare (gaps vs upstream)
-    needs: [resolve, rustkube, upstream]
+    needs: [resolve, rustkube, upstream, upstream-adm]
     if: always() && needs.resolve.outputs.ok == 'true'
     runs-on: ubuntu-24.04
     timeout-minutes: 20
@@ -291,16 +344,24 @@ jobs:
           pattern: test-cmd-up-s*
           path: dl
 
+      - name: Download upstream+RK-admission shard results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: test-cmd-ua-s*
+          path: dl
+
       - name: Diff
         env:
           NOTE: "`${{ needs.resolve.outputs.ref }}` @ `${{ needs.resolve.outputs.sha }}`, runner ubuntu-24.04, ${{ github.event_name }}"
         run: |
           set -euo pipefail
-          mkdir -p rk up
+          mkdir -p rk up ua
           for d in dl/test-cmd-rk-s*; do if [ -d "$d" ]; then cp -r "$d"/. rk/; fi; done
           for d in dl/test-cmd-up-s*; do if [ -d "$d" ]; then cp -r "$d"/. up/; fi; done
+          for d in dl/test-cmd-ua-s*; do if [ -d "$d" ]; then cp -r "$d"/. ua/; fi; done
+          adm=(); if [ -n "$(ls -A ua)" ]; then adm=(--up-adm ua); fi
           python3 -I tools/kubectl-test-cmd/compare.py --plan dl/test-cmd-plan/plan.json --rk rk --up up \
-            --note "$NOTE" --out report
+            "${adm[@]}" --note "$NOTE" --out report
           { echo '```'; cat report/summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
 
       - name: Upload report

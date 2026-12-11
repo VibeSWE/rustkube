@@ -6,6 +6,8 @@ holds junit/junit_test-cmd.xml (one testcase per record_command function) and te
 planned function gets a status per side: pass, fail or missing (its shard never reached it).
 
   gap         upstream pass, RustKube fail or missing   <- the RustKube work list
+  venue-admission  upstream pass, RustKube fail, AND fails on upstream run with RustKube's
+              admission plugins (--up-adm, deviations.json D-ADMISSION-VARIANT): not RustKube
   both-fail   fails on both: the venue, not RustKube
   rk-only     RustKube pass, upstream fail
   unknown     no upstream result (upstream side not run)
@@ -17,7 +19,7 @@ Hints, never verdicts: `cosmetic?` when Expected and Got hold the same words in 
 spacing (column / ordering text), `server-error` when the API server answered an error, and the
 ids of deviations.json entries whose evidence_re matches (likely venue).
 
-Usage: compare.py --plan plan.json --rk <dir> --up <dir> [--deviations deviations.json]
+Usage: compare.py --plan plan.json --rk <dir> --up <dir> [--up-adm <dir>] [--deviations deviations.json]
                   [--note TEXT] --out <dir>
 Writes <out>/summary.txt, <out>/report.json, <out>/gaps.txt. Exit 0 (gaps are data, not errors).
 """
@@ -111,21 +113,23 @@ def load_side(root: pathlib.Path) -> tuple[dict[str, bool], dict[str, list[str]]
     return results, sections
 
 
-def classify(rk: str, up: str | None) -> str:
+def classify(rk: str, up: str | None, up_adm: str | None = None) -> str:
     if up is None:
         return "unknown" if rk != "pass" else "pass"
     if rk == "pass" and up == "pass":
         return "pass"
     if up == "pass":
-        return "gap"
+        return "venue-admission" if up_adm == "fail" else "gap"
     if rk == "pass":
         return "rk-only"
     return "both-fail"
 
 
-def compare(plan: dict, rk_dir: pathlib.Path, up_dir: pathlib.Path | None, deviations: list[dict]) -> list[dict]:
+def compare(plan: dict, rk_dir: pathlib.Path, up_dir: pathlib.Path | None, deviations: list[dict],
+            up_adm_dir: pathlib.Path | None = None) -> list[dict]:
     rk_res, rk_log = load_side(rk_dir)
     up_res, up_log = load_side(up_dir) if up_dir else ({}, {})
+    adm_res, adm_log = load_side(up_adm_dir) if up_adm_dir else ({}, {})
     have_up = bool(up_res)
     devs = [(d["id"], re.compile(d["evidence_re"])) for d in deviations if d.get("evidence_re")]
     rows = []
@@ -135,8 +139,11 @@ def compare(plan: dict, rk_dir: pathlib.Path, up_dir: pathlib.Path | None, devia
         up = None
         if have_up:
             up = "pass" if up_res.get(name) else ("fail" if name in up_res else "missing")
+        adm = None
+        if adm_res:
+            adm = "pass" if adm_res.get(name) else ("fail" if name in adm_res else "missing")
         row = {"function": f["name"], "junit": name, "shard": f.get("shard", ""), "rk": rk, "up": up,
-               "class": classify(rk, up), "hints": [], "evidence": []}
+               "up_adm": adm, "class": classify(rk, up, adm), "hints": [], "evidence": []}
         if rk != "pass":
             sec = rk_log.get(name, [])
             ev = evidence(sec)
@@ -149,6 +156,8 @@ def compare(plan: dict, rk_dir: pathlib.Path, up_dir: pathlib.Path | None, devia
             row["hints"] += [i for i, rx in devs if rx.search(text)]
         if up not in (None, "pass"):
             row["up_evidence"] = evidence(up_log.get(name, []))
+        if adm == "fail":
+            row["up_adm_evidence"] = evidence(adm_log.get(name, []))
         rows.append(row)
     return rows
 
@@ -166,15 +175,17 @@ def render(rows: list[dict], note: str) -> tuple[str, str]:
     lines.append(f"gaps (upstream pass, RustKube fail/missing): {sum(r['class'] == 'gap' for r in rows)}")
     for r in gaps:
         lines.append(f"  {r['function']} [{r['shard']}] rk={r['rk']} {' '.join(r['hints'])}".rstrip())
-    other = [r for r in rows if r["class"] in ("both-fail", "rk-only")]
+    other = [r for r in rows if r["class"] in ("both-fail", "rk-only", "venue-admission")]
     if other:
-        lines += ["", "venue (both-fail) / rk-only:"]
+        lines += ["", "venue (both-fail, venue-admission) / rk-only:"]
         lines += [f"  {r['function']}: {r['class']} (rk={r['rk']} up={r['up']})" for r in other]
     detail = []
-    for r in gaps:
+    for r in gaps + [r for r in rows if r["class"] == "venue-admission"]:
         detail.append(f"=== {r['function']} ({r['junit']}, shard {r['shard']}, rk={r['rk']}) "
                       f"{' '.join(r['hints'])}".rstrip())
         detail += ["  " + l for l in r["evidence"]] or ["  (no log section: the shard never reached it)"]
+        if r.get("up_adm_evidence"):
+            detail += ["  -- upstream with RustKube's admission plugins:"] + ["  " + l for l in r["up_adm_evidence"]]
         detail.append("")
     return "\n".join(lines) + "\n", "\n".join(detail) + "\n"
 
@@ -184,13 +195,14 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--plan", required=True, type=pathlib.Path)
     ap.add_argument("--rk", required=True, type=pathlib.Path)
     ap.add_argument("--up", type=pathlib.Path)
+    ap.add_argument("--up-adm", type=pathlib.Path)
     ap.add_argument("--deviations", type=pathlib.Path, default=HERE / "deviations.json")
     ap.add_argument("--note", default="")
     ap.add_argument("--out", required=True, type=pathlib.Path)
     a = ap.parse_args(argv)
     plan = json.loads(a.plan.read_text())
     devs = json.loads(a.deviations.read_text())["deviations"]
-    rows = compare(plan, a.rk, a.up, devs)
+    rows = compare(plan, a.rk, a.up, devs, a.up_adm)
     summary, detail = render(rows, a.note)
     a.out.mkdir(parents=True, exist_ok=True)
     (a.out / "summary.txt").write_text(summary)
