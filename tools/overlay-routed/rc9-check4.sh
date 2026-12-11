@@ -88,11 +88,25 @@ stop() { # $1 node, $2 subcommand; TERM, then KILL after 90 s
   on "$1" "sudo -n pkill -TERM -f '^/usr/local/bin/rustkube $2 '" >/dev/null 2>&1
   waitfor 90 stopped "$1" "$2" || { echo "WARN: $1 $2 ignored TERM"; on "$1" "sudo -n pkill -KILL -f '^/usr/local/bin/rustkube $2 '"; waitfor 20 stopped "$1" "$2"; }
 }
+T0=""
 start_agent() { # $1 log tag, $2 extra flags; the device is deleted first so the start must recreate it
+  T0=$(date -u +%FT%TZ)
   on rkW "sudo -n bash -c 'ip link del rk.vxlan 2>/dev/null; setsid -f /usr/local/bin/rustkube agent --server https://$V:6443 --ca-cert /etc/rustkube-ca.crt --bootstrap-token $TOKEN --node-name rkw $2 > /var/log/rk-agent-$1.log 2>&1 < /dev/null'"
 }
 readyz_ok() { [ "$(k get --raw /readyz 2>/dev/null)" = ok ]; }
 node_ready() { [ "$(k get node "$1" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" = True ]; }
+# rkw Ready from the agent started last: its kubelet posts status at start, so the Ready heartbeat is not older
+# than T0 (a stopped agent leaves the previous Ready=True in place for the node-monitor grace period).
+w_ready() { local s; s=$(k get node rkw -o jsonpath='{range .status.conditions[?(@.type=="Ready")]}{.status} {.lastHeartbeatTime}{end}' 2>/dev/null); [[ "$s" == "True "* ]] && ! [[ "${s#True }" < "$T0" ]]; }
+HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+# Best effort, so `kubectl logs` of rkw pods works: rkw's kubelet-serving CSR, SAN-checked as proof.sh does.
+approve_csr() {
+  local rc=0 n
+  n=$(k get csr -o json | python3 "$HERE/approve_serving_csr.py" rkw "$W" "$KIT/csr-approval.json") || rc=$?
+  [ "$rc" = 0 ] || return "$rc"
+  k replace --raw "/apis/certificates.k8s.io/v1/certificatesigningrequests/$n/approval" -f "$KIT/csr-approval.json" >/dev/null && echo "approved $n"
+}
+w_up() { waitfor 300 w_ready; waitfor 60 approve_csr; }
 dev() { local d; d=$(on rkW 'ip -d link show rk.vxlan 2>&1'); echo "$(grep -om1 'vxlan id [0-9]*' <<<"$d") $(grep -om1 'dstport [0-9]*' <<<"$d")"; }
 dev_is() { waitfor 60 eval "dev | grep -qx 'vxlan id $1 dstport $2'"; }
 cache() { on rkW "sudo -n cat $CACHE 2>/dev/null" | tr '\n' ' ' | sed 's/ $//'; }
@@ -116,11 +130,11 @@ pod_run() { # $1 node, $2 image, $3.. command; the phase of a one-shot pod is th
 tries() { local n=$1 i; shift; for ((i = 0; i < n; i++)); do "$@" && return 0; sleep 3; done; return 1; }
 PV=""
 pod_to_pod() { pod_run rkw "$IMG_AG" /agnhost connect --timeout=5s "$PV:8080"; }
-API_SH='T=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token); wget -q -T 5 --no-check-certificate --header "Authorization: Bearer $T" -O - "https://$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT/api" | grep -q "\"APIVersions\"" && echo POD_API_GET_OK'
+API_SH='set -e; T=$(cat /var/run/secrets/kubernetes.io/serviceaccount/token); wget -q -T 5 --no-check-certificate --header "Authorization: Bearer $T" -O - "https://$KUBERNETES_SERVICE_HOST:$KUBERNETES_SERVICE_PORT/api" | grep -q "\"APIVersions\"" && echo POD_API_GET_OK'
 pod_to_api() { pod_run rkw "$IMG_API" sh -c "$API_SH"; }
 traffic() { # $1 phase: fresh pod <-> pod across the overlay and a fresh authenticated pod -> API GET from rkw
   tries 3 pod_to_pod; pass_if "$1_POD_TO_POD" "rkw pod -> agn-v $PV:8080 ($LAST)" eval "[[ \"\$LAST\" == 'rkw Succeeded:'* ]]"
-  tries 3 pod_to_api; pass_if "$1_POD_TO_API" "rkw pod GET /api with its token ($LAST)" eval "[[ \"\$LAST\" == 'rkw Succeeded:'*POD_API_GET_OK* ]]"
+  tries 3 pod_to_api; pass_if "$1_POD_TO_API" "rkw pod GET /api with its token ($LAST)" eval "[[ \"\$LAST\" == 'rkw Succeeded:'* ]]"
 }
 
 : > "$REPORT"
@@ -150,11 +164,11 @@ on rkW "sudo -n bash -c 'rm -rf $AD /run/rustkube; mkdir -p $AD/kubelet/pods $AD
 setsid -f /usr/local/bin/rustkube __anchor --socket @rk-ovr-anchor -- /usr/local/bin/rustkube __rt --anchor @rk-ovr-anchor --run-dir /run/rustkube --launch /usr/local/bin/rustkube --log-root $AD/logs --volume-root $AD/kubelet/pods --cgroup-parent /sys/fs/cgroup/rustkube > /var/log/rk-rt.log 2>&1 < /dev/null'"
 waitfor 30 on rkW 'sudo -n test -S /run/rustkube/rt.sock' || echo "WARN: rkW rt.sock not up"
 start_agent a ""
-waitfor 300 node_ready rkw
+w_up
 no_cache() { ! on rkW "sudo -n test -e $CACHE"; }
-pass_if A_WORKER_READY "rc8 rkw Ready, device [$(dev)], no cache file" eval 'node_ready rkw && no_cache'
+pass_if A_WORKER_READY "rc8 rkw Ready, device [$(dev)], no cache file" eval 'w_ready && no_cache'
 snapshot A
-node_ready rkw || { on rkW 'sudo -n tail -n 20 /var/log/rk-agent-a.log'; finish; }
+w_ready || { on rkW 'sudo -n tail -n 20 /var/log/rk-agent-a.log'; finish; }
 
 step "B: upgrade both; the server publishes vxlan / 4242 / 4790"
 stop rkW agent; stop rkV server
@@ -166,8 +180,8 @@ published() { [ "$(k get configmap -n kube-system rustkube-node-config -o jsonpa
 waitfor 60 published vxlan/4242/4790
 pass_if B_PUBLISHED "rustkube-node-config overlay keys vxlan/4242/4790" published vxlan/4242/4790
 start_agent b ""
-waitfor 300 node_ready rkw
-pass_if B_WORKER_READY "rkw Ready on the new binary" node_ready rkw
+w_up
+pass_if B_WORKER_READY "rkw Ready on the new binary (heartbeat since $T0)" w_ready
 dev_is 4242 4790; pass_if B_DEVICE "rk.vxlan [$(dev)]" dev_is 4242 4790
 pass_if B_CACHE_WRITTEN "$CACHE [$(cache)]" cache_is 4242 4790
 snapshot B
@@ -183,7 +197,7 @@ set_keys '[{"op":"remove","path":"/data/podNetworkBackend"},{"op":"remove","path
 keys_absent() { [ "$(k get configmap -n kube-system rustkube-node-config -o jsonpath='{.data.podNetworkBackend}{.data.vxlanVNI}{.data.vxlanPort}')" = "" ]; }
 pass_if C_KEYS_ABSENT "break-glass removed podNetworkBackend / vxlanVNI / vxlanPort" keys_absent
 start_agent c ""
-waitfor 300 node_ready rkw
+w_up
 reused() { on rkW 'sudo -n grep -m1 -F pod_overlay_identity_reused /var/log/rk-agent-c.log' | grep -q 'vxlan_vni=4242 vxlan_port=4790'; }
 dev_is 4242 4790; pass_if C_DEVICE "rk.vxlan [$(dev)], reuse logged: $(on rkW 'sudo -n grep -c pod_overlay_identity_reused /var/log/rk-agent-c.log')" eval 'dev_is 4242 4790 && reused'
 pass_if C_CACHE_UNCHANGED "$CACHE [$(cache)]" cache_is 4242 4790
@@ -205,7 +219,7 @@ step "E: keys absent again, still pinned --vxlan-vni 4242"
 set_keys '[{"op":"remove","path":"/data/podNetworkBackend"},{"op":"remove","path":"/data/vxlanVNI"},{"op":"remove","path":"/data/vxlanPort"}]' >/dev/null
 pass_if E_KEYS_ABSENT "break-glass removed the overlay keys" keys_absent
 start_agent e "--vxlan-vni 4242"
-waitfor 300 node_ready rkw
+w_up
 dev_is 4242 4790; pass_if E_DEVICE "rk.vxlan [$(dev)] (the last accepted: 4242 / 4790)" dev_is 4242 4790
 pass_if E_CACHE_UNCHANGED "$CACHE [$(cache)]" cache_is 4242 4790
 snapshot E
@@ -217,7 +231,7 @@ k delete pod agn-v --wait=false >/dev/null 2>&1
 CP=/var/lib/rk-agent-copy
 on rkW "sudo -n bash -c 'rm -rf $CP; cp -ax $AD $CP; printf \"backend=vxlan\nvni=50\" > $CP/.pod-overlay-identity.rk-tmp'"
 start_agent f "--data-dir $CP"
-waitfor 300 node_ready rkw
+w_up
 f_reused() { on rkW 'sudo -n grep -m1 -F pod_overlay_identity_reused /var/log/rk-agent-f.log' | grep -q 'vxlan_vni=4242 vxlan_port=4790'; }
 dev_is 4242 4790; pass_if F_DEVICE "copy: rk.vxlan [$(dev)], reuse logged" eval 'dev_is 4242 4790 && f_reused'
 f_kept() { [ "$(on rkW "sudo -n cat $CP/pod-overlay-identity" | tr '\n' ' ')" = "backend=vxlan vni=4242 port=4790 " ]; }
