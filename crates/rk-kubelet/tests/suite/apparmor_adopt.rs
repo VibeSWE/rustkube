@@ -56,13 +56,23 @@ fn running(h: &Harness, uid: &str, name: &str) -> Option<ContainerInfo> {
         .find(ContainerInfo::is_running)
 }
 
+/// `(status, reason)` of the node's only `RuntimeAppArmorUnavailable`
+/// entry; panics on a duplicate (the condition is upserted, never appended).
 fn node_condition(h: &Harness) -> Option<(String, String)> {
     let n = h.api.get::<v1::Node>("", NODE)?;
-    n.status
+    let mut it = n
+        .status
         .conditions
         .iter()
-        .find(|c| c.type_ == APPARMOR_CONDITION)
-        .map(|c| (c.status.clone(), c.reason.clone()))
+        .filter(|c| c.type_ == APPARMOR_CONDITION);
+    let first = it.next().map(|c| (c.status.clone(), c.reason.clone()));
+    assert_eq!(
+        it.count(),
+        0,
+        "one {APPARMOR_CONDITION} entry: {:?}",
+        n.status.conditions
+    );
+    first
 }
 
 /// Starts an `AppArmor` host whose runtime applies `Localhost` profiles,
@@ -157,6 +167,12 @@ async fn skewed_runtime_stops_unconfined_localhost_container_and_clears_after_re
             && node_condition(&h) == Some(("False".to_owned(), "RuntimeAppliesAppArmor".to_owned()))
     })
     .await;
+    // Several node status syncs later: still exactly one entry, still False.
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert_eq!(
+        node_condition(&h),
+        Some(("False".to_owned(), "RuntimeAppliesAppArmor".to_owned()))
+    );
     let new_app = running(&h, &web, "app").expect("replacement");
     assert_eq!(
         h.rt.container_config(&new_app.id)
