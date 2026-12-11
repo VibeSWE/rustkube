@@ -132,9 +132,12 @@ k run cdi-q --image=$IMG_BB --restart=Never --overrides='{"spec":{"nodeName":"rk
 k wait --for=condition=Ready pod/cdi-q --timeout=240s >/dev/null
 k3s_layout k && restart_coredns k; setup=$?
 [ $setup = 0 ] || echo "HA layout/rollout failed rc=$setup"
-OUT=$(resolves k cdi-q 2>&1 | tr '\n' ' ' | head -c 300)
+# The old pod may answer until the Service's endpoints move to the new one: wait (bounded) for the shadow,
+# then judge and report the same single answer.
 shadowed() { ! resolves k cdi-q; }
-pass_if HA_SHADOW_REAL "setup rc=$setup; pod on rkd: $OUT" shadowed
+waitfor 60 shadowed
+OUT=$(resolves k cdi-q 2>&1); RC=$?
+pass_if HA_SHADOW_REAL "setup rc=$setup; pod on rkd (rc=$RC): $(tr '\n' ' ' <<<"$OUT" | head -c 300)" [ "$RC" != 0 ]
 
 step "HA: first publication with the shadow and a nested import (F-259)"
 k -n kube-system delete cm rustkube-node-config --ignore-not-found
@@ -180,9 +183,10 @@ step "single node: K3s-style imports on real CoreDNS"
 ks run cdi-q --image=$IMG_BB --restart=Never --command -- sleep 3600 >/dev/null
 ks wait --for=condition=Ready pod/cdi-q --timeout=240s >/dev/null
 k3s_layout ks && restart_coredns ks; setup=$?
-OUT=$(resolves ks cdi-q 2>&1 | tr '\n' ' ' | head -c 300)
 sn_shadowed() { ! resolves ks cdi-q; }
-pass_if SN_SHADOW_REAL "setup rc=$setup; pod on rkf: $OUT" sn_shadowed
+waitfor 60 sn_shadowed
+OUT=$(resolves ks cdi-q 2>&1); RC=$?
+pass_if SN_SHADOW_REAL "setup rc=$setup; pod on rkf (rc=$RC): $(tr '\n' ' ' <<<"$OUT" | head -c 300)" [ "$RC" != 0 ]
 
 step "single node: first publication at startup (F-259)"
 ks -n kube-system delete cm rustkube-node-config --ignore-not-found
