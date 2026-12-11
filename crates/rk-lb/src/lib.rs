@@ -33,6 +33,8 @@
 #![deny(clippy::indexing_slicing)]
 #![warn(missing_docs)]
 
+pub mod ipam;
 pub mod pool;
 
+pub use ipam::{AllocError, FamilyPolicy, Ipam, PoolUsage, PortKey, Protocol, Request, SvcKey};
 pub use pool::{DEFAULT_POOL, Family, IpRange, Pool, PoolError, PoolSet};
