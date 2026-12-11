@@ -97,13 +97,7 @@ jobs:
           sudo install -d -m 0755 -o "$(id -u)" -g "$(id -g)" "$CARGO_TARGET_DIR"
           cat /sys/module/overlay/parameters/redirect_dir /sys/module/overlay/parameters/metacopy || true
           findmnt -o TARGET,SOURCE,FSTYPE,OPTIONS /dev || true
-          # Ubuntu 24.04 confines /usr/bin/unshare once it creates a user
-          # namespace (profile unshare-userns-restrict: no mounts), which
-          # breaks `unshare --user=<pin>`; nodes run without that profile.
-          if [ -e /etc/apparmor.d/unshare-userns-restrict ]; then
-            sudo apparmor_parser -R /etc/apparmor.d/unshare-userns-restrict || true
-          fi
-          sudo aa-status 2>/dev/null | grep -i unshare || echo "no unshare apparmor profile loaded"
+          unshare --version || true
           git log --oneline -1; uname -r; id -u
       - name: Expected root tests
         env:
