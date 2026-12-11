@@ -1918,6 +1918,9 @@ async fn drain_bounded(
 /// (the manager cancels the election once every controller is stopped)
 /// instead of returning at once and spinning the elector.
 async fn lead_term(entries: &[Entry], term: LeaseTerm, grace: Duration) -> RunResults {
+    // DO NOT LAND (F-264 control): widen the gap between term acquisition
+    // and the controllers starting.
+    tokio::time::sleep(core::time::Duration::from_millis(300)).await;
     let mut set = tokio::task::JoinSet::new();
     let mut ids = Vec::new();
     for e in entries
