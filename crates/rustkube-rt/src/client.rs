@@ -2119,4 +2119,192 @@ mod tests {
         drop(client);
         assert_eq!(srv_v3.join().unwrap(), 1);
     }
+
+    /// F-295: a scripted rt on a unix socket: the `n`-th accepted
+    /// connection is served as the rt `rts[n]` (`(generation, pid)` in its
+    /// `Version` answer); every other request gets `answer(n, req)`, where
+    /// `None` drops the connection (an rt killed mid-request, or one that
+    /// predates the request). Returns the socket path and the server thread.
+    fn scripted_rt(
+        tag: &str,
+        rts: Vec<(u32, i32)>,
+        answer: impl Fn(usize, &Request) -> Option<Response> + Send + 'static,
+    ) -> (PathBuf, std::thread::JoinHandle<()>) {
+        let dir = std::env::temp_dir().join(format!("rk-rt-f295-{tag}-{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("rt.sock");
+        let listener = rustix::net::socket_with(
+            AddressFamily::UNIX,
+            SocketType::SEQPACKET,
+            SocketFlags::CLOEXEC,
+            None,
+        )
+        .unwrap();
+        rustix::net::bind(&listener, &SocketAddrUnix::new(&sock).unwrap()).unwrap();
+        rustix::net::listen(&listener, 8).unwrap();
+        let srv = std::thread::spawn(move || {
+            for (n, (generation, pid)) in rts.into_iter().enumerate() {
+                let conn = rustix::net::accept(&listener).unwrap();
+                let mut buf = [0u8; 4096];
+                while let Ok((len, _)) = rustix::net::recv(&conn, &mut buf, RecvFlags::empty()) {
+                    let Ok(Frame::Request { req_id, req }) =
+                        api::decode_frame(buf.get(..len).unwrap_or(&[]))
+                    else {
+                        break;
+                    };
+                    let resp = if matches!(req, Request::Version) {
+                        Response::Version {
+                            api: API_VERSION_V1,
+                            anchor_proto: 1,
+                            generation,
+                            pid,
+                            exit_info: "f295".into(),
+                            resource_update: false,
+                        }
+                    } else if let Some(r) = answer(n, &req) {
+                        r
+                    } else {
+                        break;
+                    };
+                    let mut out = Vec::new();
+                    assert!(api::encode_frame(
+                        &mut out,
+                        &Frame::Response { req_id, resp }
+                    ));
+                    rustix::net::send(&conn, &out, SendFlags::empty()).unwrap();
+                }
+            }
+        });
+        (sock, srv)
+    }
+
+    fn userns_sandbox() -> SandboxStatus {
+        SandboxStatus {
+            spec: SandboxSpec {
+                pod_uid: PodUid::new("pod-userns").unwrap(),
+                name: "app".into(),
+                namespace: "default".into(),
+                hostname: "app".into(),
+                share_pid: false,
+                host_network: false,
+                host_pid: false,
+                host_ipc: false,
+                user_ns: Some(crate::api::UserNsMapping {
+                    host_start: 65_536,
+                    length: 65_536,
+                }),
+            },
+            state: SandboxState::Ready,
+            created_ns: 1,
+        }
+    }
+
+    /// The scripted answer of an rt that serves both sandbox lists.
+    fn serve_lists(req: &Request) -> Option<Response> {
+        let list = vec![userns_sandbox()];
+        match req {
+            Request::ListSandboxesV2 => Some(Response::SandboxesV2 { list, more: false }),
+            Request::ListSandboxes => Some(Response::Sandboxes { list, more: false }),
+            _ => None,
+        }
+    }
+
+    /// F-295 (failing before: the drop downgraded the client to the v1 list
+    /// for good, which carries no `user_ns`): the rt is killed under the
+    /// first `ListSandboxesV2` of a fresh client and its successor (another
+    /// generation) serves the retried request.
+    #[test]
+    fn rt_killed_under_the_first_v2_list_never_downgrades() {
+        let (sock, srv) = scripted_rt("killed", vec![(1, 100), (2, 200)], |n, req| {
+            if n == 0 { None } else { serve_lists(req) }
+        });
+        let mut client = Client::connect(&sock).unwrap();
+        let listed = client.list_sandboxes().unwrap();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(
+            listed[0].spec.user_ns,
+            userns_sandbox().spec.user_ns,
+            "the hostUsers: false sandbox keeps its user namespace"
+        );
+        assert_eq!(client.sandbox_v2, Some(true));
+        drop(client);
+        srv.join().unwrap();
+    }
+
+    /// F-295: when the rt changes between the drop and the retried request's
+    /// drop (two restarts), nothing is decided: the call fails, the client
+    /// stays undecided and the next call gets the v2 list.
+    #[test]
+    fn rt_restarting_twice_leaves_v2_undecided() {
+        let (sock, srv) = scripted_rt("twice", vec![(1, 100), (2, 200), (3, 300)], |n, req| {
+            if n < 2 { None } else { serve_lists(req) }
+        });
+        let mut client = Client::connect(&sock).unwrap();
+        assert!(
+            client.list_sandboxes().is_err(),
+            "undecided: the call fails"
+        );
+        assert_eq!(client.sandbox_v2, None, "never downgraded on a changed rt");
+        let listed = client.list_sandboxes().unwrap();
+        assert_eq!(listed[0].spec.user_ns, userns_sandbox().spec.user_ns);
+        assert_eq!(client.sandbox_v2, Some(true));
+        drop(client);
+        srv.join().unwrap();
+    }
+
+    /// F-295: an explicit `Unsupported` answer is proof on its own.
+    #[test]
+    fn unsupported_v2_list_answer_downgrades() {
+        let (sock, srv) = scripted_rt("unsupported", vec![(1, 100)], |_, req| match req {
+            Request::ListSandboxesV2 => Some(Response::Error {
+                code: ErrorCode::Unsupported,
+                message: "unknown".into(),
+            }),
+            other => serve_lists(other),
+        });
+        let mut client = Client::connect(&sock).unwrap();
+        let listed = client.list_sandboxes().unwrap();
+        assert_eq!(listed[0].spec.user_ns, None, "v1 carries no user_ns");
+        assert_eq!(client.sandbox_v2, Some(false));
+        drop(client);
+        srv.join().unwrap();
+    }
+
+    /// F-295: the `ExecOwned` probe follows the same rule (failing before:
+    /// two drops by DIFFERENT rts set `legacy_exec`).
+    #[test]
+    fn exec_owned_probe_downgrades_only_for_the_same_rt() {
+        let not_found = || {
+            Some(Response::Error {
+                code: ErrorCode::NotFound,
+                message: "no such exec".into(),
+            })
+        };
+        // Killed once: the successor answers.
+        let (sock, srv) = scripted_rt("exec-killed", vec![(1, 100), (2, 200)], move |n, _| {
+            if n == 0 { None } else { not_found() }
+        });
+        let mut client = Client::connect(&sock).unwrap();
+        client.probe_exec_owned().unwrap();
+        assert!(client.exec_owned_confirmed && !client.legacy_exec);
+        drop(client);
+        srv.join().unwrap();
+        // Two drops by different rts: undecided, never legacy.
+        let (sock, srv) = scripted_rt("exec-twice", vec![(1, 100), (2, 200), (3, 300)], |_, _| {
+            None
+        });
+        let mut client = Client::connect(&sock).unwrap();
+        assert!(client.probe_exec_owned().is_err());
+        assert!(!client.legacy_exec, "never downgraded on a changed rt");
+        drop(client);
+        srv.join().unwrap();
+        // Two drops by the same rt: it predates `ExecOwned`.
+        let (sock, srv) = scripted_rt("exec-old", vec![(1, 100), (1, 100), (1, 100)], |_, _| None);
+        let mut client = Client::connect(&sock).unwrap();
+        client.probe_exec_owned().unwrap();
+        assert!(client.legacy_exec);
+        drop(client);
+        srv.join().unwrap();
+    }
 }
