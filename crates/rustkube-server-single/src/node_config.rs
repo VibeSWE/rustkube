@@ -85,6 +85,12 @@ pub struct NodeClusterConfig {
     /// one invalid): [`Self::overlay`] is then `None` and a reader keeps its
     /// own flags, while every other setting still parses.
     pub overlay_invalid: Option<String>,
+    /// Service load balancers ([`crate::lb`]: mode, pools, failover
+    /// timeout; `off` from an older server that does not publish them).
+    pub lb: crate::lb::PublishedLb,
+    /// Why the published load-balancer keys were ignored (a worker then
+    /// runs no speaker and says so), while every other setting still parses.
+    pub lb_invalid: Option<String>,
 }
 
 /// The cluster-wide pod network backend and VXLAN identity: a worker takes
@@ -122,6 +128,13 @@ impl NodeClusterConfig {
                 port: cfg.pod_overlay.vxlan.port,
             }),
             overlay_invalid: None,
+            lb: crate::lb::PublishedLb {
+                mode: cfg.lb.mode,
+                pools: cfg.lb.pool_set().map_err(|e| e.to_string())?,
+                failover_timeout: (cfg.lb.mode == rk_lb::LbMode::L2)
+                    .then_some(cfg.lb.failover_timeout),
+            },
+            lb_invalid: None,
         })
     }
 
@@ -139,6 +152,30 @@ impl NodeClusterConfig {
         ]);
         if let Some(m) = self.network_policy {
             data.insert(KEY_NETWORK_POLICY.to_owned(), m.as_str().to_owned());
+        }
+        if self.lb.mode != rk_lb::LbMode::Off {
+            data.insert(
+                crate::lb::KEY_LB_MODE.to_owned(),
+                self.lb.mode.as_str().to_owned(),
+            );
+            if !self.lb.pools.pools().is_empty() {
+                data.insert(
+                    crate::lb::KEY_LB_POOLS.to_owned(),
+                    self.lb.pools.to_flags().join(";"),
+                );
+            }
+            if let Some(t) = self.lb.failover_timeout {
+                data.insert(
+                    crate::lb::KEY_LB_FAILOVER_TIMEOUT.to_owned(),
+                    t.as_millis().to_string(),
+                );
+            }
+            if self.lb.pools.pools().iter().any(|p| p.avoid_buggy_ips) {
+                data.insert(
+                    crate::lb::KEY_LB_AVOID_BUGGY_IPS.to_owned(),
+                    "true".to_owned(),
+                );
+            }
         }
         if let Some(o) = self.overlay {
             data.extend([
@@ -193,6 +230,10 @@ impl NodeClusterConfig {
             Ok(o) => (o, None),
             Err(e) => (None, Some(e)),
         };
+        let (lb, lb_invalid) = match crate::lb::published(data) {
+            Ok(lb) => (lb, None),
+            Err(e) => (crate::lb::PublishedLb::default(), Some(e)),
+        };
         Ok(Self {
             cluster_dns,
             cluster_domain: domain,
@@ -201,6 +242,8 @@ impl NodeClusterConfig {
             network_policy,
             overlay,
             overlay_invalid,
+            lb,
+            lb_invalid,
         })
     }
 
@@ -564,6 +607,29 @@ mod tests {
             Some("rk.internal")
         );
         assert_eq!(NodeClusterConfig::from_data(&data), Ok(c));
+    }
+
+    #[test]
+    fn lb_settings_round_trip_in_every_mode() {
+        for mode in rk_lb::LbMode::ALL {
+            let mut cfg = ServerConfig::new("/var/lib/rustkube");
+            cfg.lb.mode = mode;
+            if mode == rk_lb::LbMode::L2 {
+                cfg.lb.pools = vec![
+                    "198.51.100.240-198.51.100.255".to_owned(),
+                    "v6=fd00::10-fd00::12".to_owned(),
+                ];
+                cfg.lb.avoid_buggy_ips = true;
+                cfg.lb.failover_timeout = std::time::Duration::from_secs(6);
+            }
+            let c = NodeClusterConfig::from_server(&cfg).unwrap_or_else(|e| panic!("{e}"));
+            assert_eq!(c.lb.mode, mode);
+            assert_eq!(
+                NodeClusterConfig::from_data(&c.to_data()),
+                Ok(c.clone()),
+                "{mode}"
+            );
+        }
     }
 
     #[test]

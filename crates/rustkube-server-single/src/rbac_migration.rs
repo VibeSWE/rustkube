@@ -85,7 +85,7 @@ use crate::authz::{
     MIGRATION_V11_CONTROLLERS_REST, MIGRATION_V12_CSR_AUTOAPPROVE,
     MIGRATION_V13_STORAGE_VERSION_MIGRATOR, MIGRATION_V14_CONTROLLER_SERVICE_ACCOUNTS,
     MIGRATION_V15_EPHEMERAL_VOLUME_CONTROLLER, MIGRATION_V16_CLUSTERROLE_AGGREGATION,
-    MIGRATION_V17_LOCAL_CSI_RESIZER, ROLE_CONTROLLER_MANAGER,
+    MIGRATION_V17_LOCAL_CSI_RESIZER, MIGRATION_V18_SERVICE_LB_CONTROLLER, ROLE_CONTROLLER_MANAGER,
     clusterrole_aggregation_controller_cluster_role,
     clusterrole_aggregation_controller_cluster_role_binding, controller_manager_cluster_role,
     controller_manager_cluster_role_binding, controller_manager_cluster_role_r1,
@@ -101,6 +101,7 @@ use crate::authz::{
     node_controller_cluster_role_binding, read_rbac_migration_marker,
     resourceclaim_controller_cluster_role, resourceclaim_controller_cluster_role_binding,
     sa_controller_cluster_role, sa_controller_cluster_role_binding,
+    service_lb_controller_cluster_role, service_lb_controller_cluster_role_binding,
     storage_protection_cluster_role, storage_protection_cluster_role_binding,
     storage_version_migrator_controller_cluster_role,
     storage_version_migrator_controller_cluster_role_binding, volume_controllers_cluster_role,
@@ -386,6 +387,16 @@ pub const MIGRATIONS: &[Row] = &[
         steps: &[Step::Reconcile {
             role: local_csi_resizer_cluster_role,
             binding: local_csi_resizer_cluster_role_binding,
+        }],
+    },
+    // The Service load-balancer controller (`--lb-mode`) runs in the server
+    // under its own `kube-system` `service-lb-controller` ServiceAccount
+    // identity; additive reconciliation like V15.
+    Row {
+        marker: MIGRATION_V18_SERVICE_LB_CONTROLLER,
+        steps: &[Step::Reconcile {
+            role: service_lb_controller_cluster_role,
+            binding: service_lb_controller_cluster_role_binding,
         }],
     },
 ];
@@ -957,40 +968,45 @@ mod tests {
                 b"v15-ephemeral-volume-controller",
                 b"v16-clusterrole-aggregation-controller",
                 b"v17-local-csi-resizer",
+                b"v18-service-lb-controller",
             ]
         );
-        assert_eq!(latest_marker(), b"v17-local-csi-resizer");
+        assert_eq!(latest_marker(), b"v18-service-lb-controller");
         assert_eq!(
-            position(Some(b"v16-clusterrole-aggregation-controller")),
+            position(Some(b"v17-local-csi-resizer")),
             Position::Next(MIGRATIONS.len() - 1)
         );
         assert_eq!(
-            position(Some(b"v15-ephemeral-volume-controller")),
+            position(Some(b"v16-clusterrole-aggregation-controller")),
             Position::Next(MIGRATIONS.len() - 2)
         );
         assert_eq!(
-            position(Some(b"v14-controller-service-accounts")),
+            position(Some(b"v15-ephemeral-volume-controller")),
             Position::Next(MIGRATIONS.len() - 3)
         );
         assert_eq!(
-            position(Some(b"v13-storage-version-migrator")),
+            position(Some(b"v14-controller-service-accounts")),
             Position::Next(MIGRATIONS.len() - 4)
         );
         assert_eq!(
-            position(Some(b"v12-csr-autoapprove")),
+            position(Some(b"v13-storage-version-migrator")),
             Position::Next(MIGRATIONS.len() - 5)
         );
         assert_eq!(
-            position(Some(b"v11-controllers-rest")),
+            position(Some(b"v12-csr-autoapprove")),
             Position::Next(MIGRATIONS.len() - 6)
         );
         assert_eq!(
-            position(Some(b"v10-device-taint-eviction")),
+            position(Some(b"v11-controllers-rest")),
             Position::Next(MIGRATIONS.len() - 7)
         );
         assert_eq!(
-            position(Some(b"v9-volume-controllers")),
+            position(Some(b"v10-device-taint-eviction")),
             Position::Next(MIGRATIONS.len() - 8)
+        );
+        assert_eq!(
+            position(Some(b"v9-volume-controllers")),
+            Position::Next(MIGRATIONS.len() - 9)
         );
         assert_eq!(position(None), Position::Next(0));
         assert_eq!(position(Some(b"v3-controller-manager")), Position::Next(1));
@@ -1321,12 +1337,11 @@ mod tests {
 
     /// V17 grants the in-process provisioner's user `update` on
     /// `persistentvolumeclaims/status` (the resizer's claim status writes)
-    /// through its own additive role, and it is the last row.
+    /// through its own additive role.
     #[test]
     fn v17_grants_the_local_csi_resizer_only_claim_status_updates() {
         use crate::authz::ROLE_LOCAL_CSI_RESIZER;
         use crate::csi_provisioner::USER_LOCAL_CSI_PROVISIONER;
-        assert_eq!(latest_marker(), MIGRATION_V17_LOCAL_CSI_RESIZER);
         let row = MIGRATIONS
             .iter()
             .find(|r| r.marker == MIGRATION_V17_LOCAL_CSI_RESIZER)
@@ -1350,6 +1365,62 @@ mod tests {
         assert_eq!(rule.api_groups, [""]);
         assert_eq!(rule.resources, ["persistentvolumeclaims/status"]);
         assert!(rule.resource_names.is_empty() && rule.non_resource_urls.is_empty());
+    }
+
+    /// V18 reconciles the Service load-balancer controller's role and
+    /// binds its `kube-system` ServiceAccount; it is the last row. The role
+    /// writes Services (finalizer, annotation, status) and events only;
+    /// everything else it touches is read-only.
+    #[test]
+    fn v18_grants_the_service_lb_controller() {
+        use crate::authz::{
+            KUBE_SYSTEM_SA_NAMESPACE, ROLE_SERVICE_LB_CONTROLLER, SA_SERVICE_LB_CONTROLLER,
+        };
+        assert_eq!(latest_marker(), MIGRATION_V18_SERVICE_LB_CONTROLLER);
+        let row = MIGRATIONS.last().unwrap();
+        let [Step::Reconcile { role, binding }] = row.steps else {
+            panic!("V18 must be a single Reconcile step");
+        };
+        let (role, binding) = (role(), binding());
+        assert_eq!(role.metadata.name, ROLE_SERVICE_LB_CONTROLLER);
+        assert_eq!(binding.role_ref.name, ROLE_SERVICE_LB_CONTROLLER);
+        let subj = binding.subjects.first().expect("sa subject");
+        assert_eq!(
+            (
+                subj.kind.as_str(),
+                subj.namespace.as_str(),
+                subj.name.as_str()
+            ),
+            (
+                "ServiceAccount",
+                KUBE_SYSTEM_SA_NAMESPACE,
+                SA_SERVICE_LB_CONTROLLER
+            )
+        );
+        let writes = ["create", "update", "patch", "delete", "deletecollection"];
+        for rule in role.rules.unwrap() {
+            let writes_here = rule
+                .verbs
+                .iter()
+                .flatten()
+                .any(|v| writes.contains(&v.as_str()));
+            if writes_here {
+                assert!(
+                    rule.resources
+                        .iter()
+                        .all(|r| ["services", "services/status", "events"].contains(&r.as_str())),
+                    "{rule:?}"
+                );
+            }
+            assert!(
+                !rule
+                    .verbs
+                    .iter()
+                    .flatten()
+                    .any(|v| v == "delete" || v == "*"),
+                "{rule:?}"
+            );
+        }
     }
 
     /// V13 reconciles upstream's

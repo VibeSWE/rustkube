@@ -61,6 +61,7 @@ pub mod ha_voter;
 pub mod history;
 pub mod host_shutdown;
 mod https;
+pub mod lb;
 mod lease_fence;
 pub mod log;
 // Split into its own crate (compiles in parallel with rk-apiserver);

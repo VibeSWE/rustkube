@@ -71,6 +71,9 @@ where
     proxy: Option<Box<ProxyRuntime>>,
     #[cfg(target_os = "linux")]
     netpol: Option<Box<crate::netpol_addon::NetpolRuntime>>,
+    /// This node's layer-2 load-balancer speaker (`--lb-mode=l2`).
+    #[cfg(target_os = "linux")]
+    lb_speaker: Option<(ShutdownController, JoinHandle<()>)>,
 }
 
 impl<S: KvStore + 'static> Default for Addons<S>
@@ -108,6 +111,8 @@ where
             proxy: None,
             #[cfg(target_os = "linux")]
             netpol: None,
+            #[cfg(target_os = "linux")]
+            lb_speaker: None,
         }
     }
 
@@ -178,6 +183,7 @@ where
         deadline: tokio::time::Instant,
     ) -> Result<Self, ServerError> {
         let mut addons = Self::none();
+        log::info("lb", "config", crate::lb::summary(&config.lb));
         if config.enable_controllers {
             match crate::server::start_core_controllers(
                 config,
@@ -261,6 +267,13 @@ where
                 }
             }
         }
+        #[cfg(target_os = "linux")]
+        if !config.disable_agent
+            && config.runtime != RuntimeMode::Fake
+            && config.lb.mode == rk_lb::LbMode::L2
+        {
+            addons.lb_speaker = Some(start_lb_speaker(config, loopback)?);
+        }
         #[cfg(not(target_os = "linux"))]
         let _unused = (cancel, deadline);
         Ok(addons)
@@ -330,6 +343,11 @@ where
         if let Some(mgr) = self.controller_mgr.take() {
             let _report = Box::pin(mgr.shutdown()).await;
             log::info("controller-manager", "stopped", "");
+        }
+        #[cfg(target_os = "linux")]
+        if let Some((stop, task)) = self.lb_speaker.take() {
+            stop.shutdown();
+            let _joined = task.await;
         }
         #[cfg(target_os = "linux")]
         if let Some(np) = self.netpol.take() {
@@ -909,4 +927,32 @@ mod socket_lb_cgroup_tests {
         assert!(socket_lb_cgroup(None, Some(&pinned)).is_none());
         std::fs::remove_dir_all(&base).expect("cleanup");
     }
+}
+
+/// Starts this node's layer-2 speaker as the node itself (it reads Services
+/// and its own Lease, what any node may).
+#[cfg(target_os = "linux")]
+fn start_lb_speaker<S: KvStore + 'static>(
+    config: &ServerConfig,
+    loopback: &AuditingLoopback<S>,
+) -> Result<(ShutdownController, JoinHandle<()>), ServerError>
+where
+    S::Watch: 'static,
+{
+    let identity = rk_client_api::Identity::node(&config.node_name)
+        .map_err(|e| err_server(format!("lb speaker identity: {e}")))?;
+    let speaker = crate::lb::SpeakerConfig {
+        node_name: config.node_name.clone(),
+        pools: config.lb.pool_set()?,
+        interface: config.lb.interface.clone(),
+        failover_timeout: config.lb.failover_timeout,
+    };
+    let stop = ShutdownController::new();
+    let task = tokio::spawn(crate::lb::run_speaker(
+        loopback.clone(),
+        rk_client_api::RequestContext::new(identity),
+        speaker,
+        stop.signal(),
+    ));
+    Ok((stop, task))
 }

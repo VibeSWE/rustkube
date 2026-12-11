@@ -34,6 +34,8 @@ rk-client-api.workspace = true
 rk-controller-runtime.workspace = true
 rk-event-record.workspace = true
 rk-informer.workspace = true
+# `service-lb-controller`: pools, allocator, election (no I/O).
+rk-lb.workspace = true
 # HPA: the scale target's string label selector (`labels.Parse`).
 rk-meta-soa.workspace = true
 rk-volume-binding.workspace = true

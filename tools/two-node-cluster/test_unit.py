@@ -80,8 +80,9 @@ def errors(argv: list[str]) -> list[str]:
 
 def source_flags(path: Path, *, stop_at_tests: bool = True) -> set[str]:
     text = path.read_text(encoding="utf-8")
-    if stop_at_tests and "#[cfg(test)]" in text:
-        text = text.split("#[cfg(test)]", 1)[0]
+    if stop_at_tests:
+        # The test module, not a lone `#[cfg(test)]` item earlier in the file.
+        text = re.split(r"#\[cfg\(test\)\]\s*mod tests\b", text, maxsplit=1)[0]
     return set(re.findall(r'"(--[a-z0-9][a-z0-9-]*)"', text))
 
 
@@ -685,6 +686,9 @@ class NodeParsers(unittest.TestCase):
         self.assertFalse(t.route_is_direct([], "eth0")[0])
 
     def test_proxy_table_and_route_ownership(self):
+        self.assertTrue(t.nft_table_listed("table inet rustkube_netpol\n", t.NETPOL_TABLE))
+        self.assertFalse(t.nft_table_listed("table inet rustkube_netpol_x\n", t.NETPOL_TABLE))
+        self.assertEqual([k for _, k in t.RUN_TABLES], ["owns_proxy_table", "owns_netpol_table"])
         self.assertTrue(t.proxy_table_listed("table ip filter\ntable inet rustkube_proxy\n"))
         self.assertFalse(t.proxy_table_listed("table inet rustkube_proxy_x\ntable ip nat\n"))
         self.assertTrue(t.our_route_present([{"dst": "10.247.1.0/24", "protocol": "247"}], "10.247.1.0/24"))
@@ -814,14 +818,15 @@ class Teardown(unittest.TestCase):
         (cg / "pod-x").mkdir(parents=True)
         calls: list[list[str]] = []
         routes = {"present": True}
-        tables = {"present": True}
+        # F-274: both node-network tables a run leaves behind when its processes are killed.
+        tables = {"present": {"inet rustkube_proxy", "inet rustkube_netpol"}}
 
         def fake_sh(argv, **kw):
             calls.append(list(argv))
             if argv[:3] == ["nft", "list", "tables"]:
-                return 0, ("table inet rustkube_proxy\n" if tables["present"] else "table ip filter\n"), ""
+                return 0, "".join(f"table {x}\n" for x in ["ip filter", *sorted(tables["present"])]), ""
             if argv[:3] == ["nft", "delete", "table"]:
-                tables["present"] = False
+                tables["present"].discard(" ".join(argv[3:5]))
                 return 0, "", ""
             if argv[:4] == ["ip", "-j", "route", "show"]:
                 return 0, json.dumps([{"dst": argv[4], "protocol": "247"}] if routes["present"] else []), ""
@@ -851,11 +856,16 @@ class Teardown(unittest.TestCase):
             return res, calls, os.path.exists(wd), cg.exists(), tables
 
     def test_full_teardown_owned(self):
-        res, calls, wd_left, cg_left, tables = self.run_teardown({"run_id": "abcd1234", "role": "agent", "owns_proxy_table": True})
+        res, calls, wd_left, cg_left, tables = self.run_teardown(
+            {"run_id": "abcd1234", "role": "agent", "owns_proxy_table": True, "owns_netpol_table": True}
+        )
         self.assertTrue(res["ok"], res)
         self.assertFalse(wd_left)
         self.assertFalse(cg_left)
         self.assertIn(["nft", "delete", "table", "inet", "rustkube_proxy"], calls)
+        # F-274: the netpol table goes too, or the next run's node (a new name) is refused by it.
+        self.assertIn(["nft", "delete", "table", "inet", "rustkube_netpol"], calls)
+        self.assertEqual(tables["present"], set())
         self.assertIn(["ip", "route", "del", "10.247.0.0/24", "proto", "247"], calls)  # agent deletes its route to A's pods
         self.assertEqual(list(res["steps"]), t.teardown_steps("agent"))
 
@@ -866,6 +876,16 @@ class Teardown(unittest.TestCase):
         self.assertIn("kept", res["steps"]["nft-table"])
         res, calls, *_ = self.run_teardown(None)  # no state at all: never delete
         self.assertNotIn(["nft", "delete", "table", "inet", "rustkube_proxy"], calls)
+        self.assertNotIn(["nft", "delete", "table", "inet", "rustkube_netpol"], calls)
+
+    def test_netpol_table_deleted_only_with_ownership_record(self):
+        # F-274: a state file without the record (an older run) keeps the netpol table and says so.
+        res, calls, *_ = self.run_teardown({"run_id": "abcd1234", "role": "agent", "owns_proxy_table": True})
+        self.assertIn(["nft", "delete", "table", "inet", "rustkube_proxy"], calls)
+        self.assertNotIn(["nft", "delete", "table", "inet", "rustkube_netpol"], calls)
+        self.assertFalse(res["ok"])
+        self.assertIn("inet rustkube_netpol: kept", res["steps"]["nft-table"])
+        self.assertTrue(any("rustkube_netpol exists but this run has no ownership record" in x for x in res["problems"]))
 
     def test_recorded_plan_cidrs_win(self):
         with tempfile.TemporaryDirectory() as d:
@@ -881,7 +901,7 @@ class Teardown(unittest.TestCase):
 
     def test_lingering_mount_keeps_workdir(self):
         with tempfile.TemporaryDirectory() as d:
-            p, role, wd, cg, calls, patches, _ = self._sandbox(d, {"run_id": "abcd1234", "role": "agent", "owns_proxy_table": True})
+            p, role, wd, cg, calls, patches, _ = self._sandbox(d, {"run_id": "abcd1234", "role": "agent", "owns_proxy_table": True, "owns_netpol_table": True})
             stuck = wd + "/agent-data/kubelet/pods"
             patches[3] = mock.patch.object(t, "read_mountinfo", side_effect=lambda: Mounts.mi(stuck))
             with contextlib.ExitStack() as st:

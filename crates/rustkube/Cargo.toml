@@ -38,6 +38,8 @@ rk-crd.workspace = true
 rk-csi-local.workspace = true
 rk-informer.workspace = true
 rk-kubelet.workspace = true
+# `--lb-mode=l2` speaker settings (`LbMode`, failover timing).
+rk-lb.workspace = true
 # `rustkube agent`'s kubelet endpoint (`--kubelet-port`): the streaming server,
 # hot-swappable serving certificate and async (SubjectAccessReview) authorizer.
 rk-kubelet-streaming.workspace = true

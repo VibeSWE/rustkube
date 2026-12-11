@@ -335,7 +335,7 @@ pub const MIGRATION_V15_EPHEMERAL_VOLUME_CONTROLLER: &[u8] = b"v15-ephemeral-vol
 /// ([`clusterrole_aggregation_controller_cluster_role`]) via upstream
 /// additive reconciliation; every earlier role stays as it was.
 pub const MIGRATION_V16_CLUSTERROLE_AGGREGATION: &[u8] = b"v16-clusterrole-aggregation-controller";
-/// Migration marker (current): on top of
+/// Migration marker: on top of
 /// [`MIGRATION_V16_CLUSTERROLE_AGGREGATION`], the in-process local CSI
 /// resizer ([`crate::csi_provisioner::resize`]) is granted `update` on
 /// `persistentvolumeclaims/status` through the additive
@@ -343,6 +343,12 @@ pub const MIGRATION_V16_CLUSTERROLE_AGGREGATION: &[u8] = b"v16-clusterrole-aggre
 /// ([`local_csi_resizer_cluster_role`]); the provisioner's own one-time role
 /// is never patched.
 pub const MIGRATION_V17_LOCAL_CSI_RESIZER: &[u8] = b"v17-local-csi-resizer";
+/// Migration marker (current): on top of [`MIGRATION_V17_LOCAL_CSI_RESIZER`],
+/// the Service load-balancer controller
+/// ([`rk_controller_manager::servicelb`]) is granted
+/// [`service_lb_controller_cluster_role`] and its `kube-system`
+/// ServiceAccount binding; every earlier role stays as it was.
+pub const MIGRATION_V18_SERVICE_LB_CONTROLLER: &[u8] = b"v18-service-lb-controller";
 /// Server-private key recording the one-time kubelet-client RBAC binding
 /// migration (`ClusterRoleBinding/kubeadm:apiserver-kubelet-client` ->
 /// `ClusterRole/system:kubelet-api-admin`, outside all Kubernetes API prefixes).
@@ -647,6 +653,16 @@ pub const USER_CLUSTERROLE_AGGREGATION_CONTROLLER: &str =
 pub const ROLE_CLUSTERROLE_AGGREGATION_CONTROLLER: &str =
     "system:controller:clusterrole-aggregation-controller";
 
+/// ServiceAccount name of the in-process Service load-balancer controller
+/// ([`rk_controller_manager::servicelb`]).
+pub const SA_SERVICE_LB_CONTROLLER: &str = "service-lb-controller";
+/// Username of the in-process Service load-balancer controller.
+pub const USER_SERVICE_LB_CONTROLLER: &str =
+    "system:serviceaccount:kube-system:service-lb-controller";
+/// ClusterRole / ClusterRoleBinding name for the Service load-balancer
+/// controller.
+pub const ROLE_SERVICE_LB_CONTROLLER: &str = "system:controller:service-lb-controller";
+
 /// Username of the in-process RBAC snapshot syncer.
 pub const USER_RBAC_SYNCER: &str = "system:rk-rbac-syncer";
 /// ClusterRole / ClusterRoleBinding name for the RBAC snapshot syncer.
@@ -786,6 +802,13 @@ pub fn storage_version_migrator_controller_identity() -> Identity {
 #[must_use]
 pub fn ephemeral_volume_controller_identity() -> Identity {
     controller_sa_identity(USER_EPHEMERAL_VOLUME_CONTROLLER)
+}
+
+/// Least-privilege identity for the in-process Service load-balancer
+/// controller ([`service_lb_controller_cluster_role`]).
+#[must_use]
+pub fn service_lb_controller_identity() -> Identity {
+    controller_sa_identity(USER_SERVICE_LB_CONTROLLER)
 }
 
 /// Least-privilege identity for the in-process ClusterRole aggregation
@@ -1317,7 +1340,10 @@ pub const CORE_CONTROLLERS: [rk_controller_manager::ControllerName; 11] = [
 ///   `get list watch update delete` on `secrets` and `get update` on
 ///   `serviceaccounts` (a deleted token Secret's reference is removed), so
 ///   no RBAC migration row.
-pub const REST_CONTROLLERS: [rk_controller_manager::ControllerName; 11] = [
+/// * `ServiceLb`: gives `type: LoadBalancer` Services their addresses
+///   (`--lb-mode`; in `off` it only releases what it served), as its own
+///   identity ([`service_lb_controller_identity`], V18 grant).
+pub const REST_CONTROLLERS: [rk_controller_manager::ControllerName; 12] = [
     rk_controller_manager::ControllerName::CronJob,
     rk_controller_manager::ControllerName::HorizontalPodAutoscaler,
     rk_controller_manager::ControllerName::ResourceQuota,
@@ -1329,6 +1355,7 @@ pub const REST_CONTROLLERS: [rk_controller_manager::ControllerName; 11] = [
     rk_controller_manager::ControllerName::ClusterRoleAggregation,
     rk_controller_manager::ControllerName::PersistentVolumeExpander,
     rk_controller_manager::ControllerName::ServiceAccountToken,
+    rk_controller_manager::ControllerName::ServiceLb,
 ];
 
 /// Returns the additive `ClusterRole` of [`REST_CONTROLLERS`] (bound to the
@@ -2094,6 +2121,49 @@ pub fn ephemeral_volume_controller_cluster_role_binding() -> ClusterRoleBinding 
         ROLE_EPHEMERAL_VOLUME_CONTROLLER,
         SA_EPHEMERAL_VOLUME_CONTROLLER,
     )
+}
+
+/// `system:controller:service-lb-controller`: upstream's
+/// `system:controller:service-controller` (cloud-controller-manager:
+/// read Services and Nodes, write `services/status`, events) plus what this
+/// in-cluster implementation needs on top: `update` on `services` (its
+/// finalizer and the `lb.rustkube.io/announced-by` annotation), read-only
+/// EndpointSlices (`externalTrafficPolicy: Local` announcers) and read-only
+/// Leases (node liveness in `kube-node-lease`).
+#[must_use]
+pub fn service_lb_controller_cluster_role() -> ClusterRole {
+    ClusterRole {
+        type_meta: ClusterRole::type_meta(),
+        metadata: rbac_meta(ROLE_SERVICE_LB_CONTROLLER),
+        rules: Some(vec![
+            wildcard_rule(&["get", "list", "watch", "update"], &[""], &["services"]),
+            wildcard_rule(&["update", "patch"], &[""], &["services/status"]),
+            wildcard_rule(&["get", "list", "watch"], &[""], &["nodes"]),
+            wildcard_rule(
+                &["get", "list", "watch"],
+                &["discovery.k8s.io"],
+                &["endpointslices"],
+            ),
+            wildcard_rule(
+                &["get", "list", "watch"],
+                &["coordination.k8s.io"],
+                &["leases"],
+            ),
+            wildcard_rule(
+                &["create", "update", "patch"],
+                &["", "events.k8s.io"],
+                &["events"],
+            ),
+        ]),
+        aggregation_rule: None,
+    }
+}
+
+/// Binds [`service_lb_controller_cluster_role`] to
+/// `ServiceAccount("kube-system/service-lb-controller")`.
+#[must_use]
+pub fn service_lb_controller_cluster_role_binding() -> ClusterRoleBinding {
+    single_sa_binding(ROLE_SERVICE_LB_CONTROLLER, SA_SERVICE_LB_CONTROLLER)
 }
 
 /// Upstream `system:controller:clusterrole-aggregation-controller`

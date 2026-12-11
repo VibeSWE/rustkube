@@ -494,6 +494,9 @@ pub struct ServerConfig {
     /// enforces), which removes it. The YAML `--config` key (usability
     /// step 3) is the flag name, `network-policy`.
     pub network_policy: rk_proxy::NetworkPolicyMode,
+    /// Service load balancers (`--lb-mode`, `--lb-pool`, `--lb-interface`,
+    /// `--lb-failover-timeout`, `--lb-avoid-buggy-ips`; [`crate::lb`]).
+    pub lb: crate::lb::LbSettings,
     /// bpffs root under which `hybrid` mode pins socket-LB reverse
     /// translation (default [`rk_proxy::rk_proxy_ebpf::DEFAULT_PIN_ROOT`],
     /// `/sys/fs/bpf/rustkube-proxy`; `--proxy-bpf-pin-root`). The node's pin
@@ -932,6 +935,7 @@ impl ServerConfig {
             enable_metrics_api: true,
             proxy_mode: rk_proxy::ProxyMode::Nftables,
             network_policy: rk_proxy::NetworkPolicyMode::Native,
+            lb: crate::lb::LbSettings::default(),
             proxy_bpf_pin_root: PathBuf::from(rk_proxy::rk_proxy_ebpf::DEFAULT_PIN_ROOT),
             runtime: RuntimeMode::Rt {
                 socket: PathBuf::from(DEFAULT_RUNTIME_SOCKET),
@@ -1327,6 +1331,7 @@ impl ServerConfig {
             }
         }
         self.validate_wal()?;
+        crate::lb::validate(self)?;
         self.validate_service_account_urls()?;
         self.validate_compaction()?;
         self.history.validate()?;

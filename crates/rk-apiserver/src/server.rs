@@ -723,6 +723,36 @@ fn warning_value(msg: &str) -> Option<HeaderValue> {
     HeaderValue::from_str(&v).ok()
 }
 
+/// Adds request-scope warnings (recorded outside dispatch, e.g. by
+/// authentication; F-231) as `Warning: 299` headers AHEAD of the dispatch
+/// warnings already on the response (upstream's recorder keeps record
+/// order, and authentication runs first): a value is never repeated
+/// (upstream dedupes per request), and the total stays within the
+/// diagnostics cap.
+fn append_request_warnings(h: &mut http::HeaderMap, warnings: &[String]) {
+    if warnings.is_empty() {
+        return;
+    }
+    let dispatch: Vec<HeaderValue> = h.get_all(http::header::WARNING).iter().cloned().collect();
+    h.remove(http::header::WARNING);
+    let mut kept: Vec<HeaderValue> = Vec::with_capacity(warnings.len() + dispatch.len());
+    for v in warnings
+        .iter()
+        .filter_map(|w| warning_value(w.as_str()))
+        .chain(dispatch)
+    {
+        if kept.len() >= rk_wire::json::MAX_FIELD_DIAGNOSTICS {
+            break;
+        }
+        if !kept.contains(&v) {
+            kept.push(v);
+        }
+    }
+    for v in kept {
+        h.append(http::header::WARNING, v);
+    }
+}
+
 /// Converts a pipeline response; `head` answers a `HEAD` request (body
 /// dropped, the `GET` representation's `Content-Length` kept). **Every**
 /// response of [`handle`] — early authentication (`401`), impersonation
@@ -970,7 +1000,9 @@ where
         if_none_match: &if_none_match,
         accept_encoding: &accept_encoding,
     };
-    let (mut resp, dry_run) = handle_request(&shared, &peer, req, &meta).await;
+    let ((mut resp, dry_run), authn_warnings) =
+        crate::webhook::scope_request_warnings(handle_request(&shared, &peer, req, &meta)).await;
+    append_request_warnings(resp.headers_mut(), &authn_warnings);
     if is_head_verb {
         resp = strip_head_body(resp, head);
     }
