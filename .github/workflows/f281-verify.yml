@@ -32,7 +32,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f281", sha: bda617d63056930a4b269b0d32551ad2c7052455, crates: "rustkube-server-single", jobs: "4" }
+          - { id: "f281", sha: 338dca998757abf4a71d1366c94aa63ef6a32445, crates: "rustkube-server-single", jobs: "4" }
+          - { id: "f281-x-f280", sha: 5ec447dc38e0890662a6ee79373ef9a09fea8f68, crates: "rustkube-server-single", jobs: "4" }
     steps:
       - name: Free runner disk and add swap
         run: |
@@ -67,7 +68,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f281-nothing-shadowed", sha: ee0c5791f9aeacf69179e3e81f8e3f7bb8eb7593, pkgs: "rustkube-server-single", filter: "test(f281_pod_network_configs_shadowed_by_the_selected_file_are_ignored)", want: "1" }
+          - { id: "f281-nothing-shadowed", sha: 9c03e84cf8cf10ec55401bc01033bba031e6368f, pkgs: "rustkube-server-single", filter: "test(f281_pod_network_configs_shadowed_by_the_selected_file_are_ignored)", want: "1" }
     steps:
       - name: Free runner disk and add swap
         run: |
