@@ -1,18 +1,19 @@
-# Branch-only (never lands): the nextest-only F-280 DO-NOT-LAND control 2 0f3d7135 (114f0a5e with only the DEL prevResult filter and the VERSION 0.1.0 fallback reverted; expected red in exactly the two F-280 e2e tests):
+# Branch-only (never lands): F-297 head 58ca6c55 (full verify) and the nextest-only DO-NOT-LAND control 130b243c
+# (58ca6c55 with the rk-apiserver src fix reverted; expected red in unpinned_patches_outlast_many_lost_races only):
 # (fmt --check, xtask ci-fast, clippy --all-targets -D warnings, nextest + doctests) at each
 # SHA on the MQ toolchain 1.100.1. Runs on pushes to exactly this branch.
-name: gapE r48 verify
+name: gapE r49 verify
 
 on:
   push:
     branches:
-      - t3/gapE-gha-verify-r48
+      - t3/gapE-gha-verify-r49
 
 permissions:
   contents: read
 
 concurrency:
-  group: gapE-r48-verify-${{ github.ref }}
+  group: gapE-r49-verify-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -29,7 +30,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "ctl2", sha: 0f3d7135e6823ffc608066610d123ec44af44c88, crates: "rk-cni", tests_only: true }
+          - { id: "head", sha: 58ca6c55922c4b6720fe61f1f66be729b2c3670a, crates: "rk-apiserver" }
+          - { id: "ctl", sha: 130b243c4e4a1c8d9a5d89fd2fda4fa82441764f, crates: "rk-apiserver", tests_only: true }
     steps:
       - name: Free runner disk
         run: |
@@ -77,4 +79,7 @@ jobs:
           test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
           git log --oneline -1
           # shellcheck disable=SC2086
-          cargo nextest run --locked --no-fail-fast $(printf -- '-p %s ' $CRATES)
+          # Build the suite first (split from the run so a build OOM is visible on its own).
+          cargo nextest run --locked --no-run -p rk-apiserver --test suite
+          cargo nextest run --locked --no-fail-fast -p rk-apiserver --test suite \
+            -E 'test(patch_retry) | test(concurrent_patches_never_lose_an_update)'
