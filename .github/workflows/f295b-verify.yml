@@ -1,0 +1,93 @@
+# F-295b verify r1 (branch-only, never lands), toolchain 1.100.1.
+#   lint   fmt, xtask ci-fast, clippy -D warnings (rustkube-rt + rustkube, all targets)
+#   test   nextest rt + kubelet-rt + node-stream; rustkube suite native_ctl
+#   msrv   1.85.0 check rustkube-rt
+#   uctl   DO-NOT-LAND control (guard disabled): the new test fails on the v1 fallback
+name: F-295b verify
+
+on:
+  push:
+    branches: ["t3/f295b-gha-verify*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  FIX: 4f2ef739c9962ebd5d8795b860332b62e36542fe
+  CTL: 729639f44748c12f45344a0be9a1b1f0cefcc896
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [lint, test, suite, msrv, uctl]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk
+        if: matrix.leg == 'suite' || matrix.leg == 'lint'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL; df -h /
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: |
+          case "${{ matrix.leg }}" in uctl) r=$CTL ;; *) r=$FIX ;; esac
+          git checkout -q "$r" && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.leg == 'msrv'
+        with:
+          toolchain: "1.85.0"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - run: rustup default 1.100.1; rustc --version
+      - name: rustfmt + xtask ci-fast + clippy
+        if: matrix.leg == 'lint'
+        run: |
+          cargo fmt --all -- --check
+          cargo --locked xtask ci-fast --ledger conformance/ledger.toml
+          cargo clippy --locked -p rustkube-rt -p rustkube --no-deps --all-targets -- -D warnings
+      - name: tests
+        if: matrix.leg == 'test'
+        run: |
+          cargo nextest run --locked -p rustkube-rt -p rustkube-kubelet-rt -p rustkube-server-node-stream --no-fail-fast 2>&1 | tee gate.txt
+          rc="${PIPESTATUS[0]}"
+          grep -hE '^\s+FAIL \[' gate.txt | sort -u || true
+          grep -h Summary gate.txt
+          for t in v3_rt_refusing_v2_lists_never_downgrades unsupported_v2_list_answer_downgrades rt_killed_under_the_first_v2_list_never_downgrades mixed_version_client_falls_back_to_v1_list_sandboxes_and_snapshot; do
+            grep -qE "^\s+PASS .*$t\$" gate.txt || { echo "$t did not pass"; exit 1; }
+          done
+          test "$rc" -eq 0
+      - name: rustkube suite native_ctl
+        if: matrix.leg == 'suite'
+        run: |
+          cargo nextest run --locked -p rustkube --test suite --no-fail-fast -E 'test(/native_ctl::/)' 2>&1 | tee suite.txt
+          rc="${PIPESTATUS[0]}"
+          grep -hE '^\s+(PASS|FAIL) \[' suite.txt | sort -u
+          grep -h Summary suite.txt
+          test "$rc" -eq 0
+      - name: MSRV 1.85.0
+        if: matrix.leg == 'msrv'
+        run: cargo +1.85.0 check --locked -p rustkube-rt --all-targets
+      - name: unit control (the new test must fail on the v1 fallback)
+        if: matrix.leg == 'uctl'
+        run: |
+          set +e
+          cargo nextest run --locked -p rustkube-rt --no-fail-fast -E 'test(/client::tests::(v3_rt_refusing|unsupported_v2)/)' 2>&1 | tee ctl.txt
+          grep -nE '^\s+(PASS|FAIL) |panicked|assertion|left:|right:|unwrap_err' ctl.txt | head -20
+          ok=1
+          grep -qE '^\s+FAIL .*client::tests::v3_rt_refusing_v2_lists_never_downgrades$' ctl.txt || { echo "v3 test did not fail"; ok=0; }
+          grep -q 'unwrap_err()` on an `Ok` value' ctl.txt || { echo "not red on the v1 fallback"; ok=0; }
+          grep -qE '^\s+PASS .*client::tests::unsupported_v2_list_answer_downgrades$' ctl.txt || { echo "positive control did not pass"; ok=0; }
+          test $ok = 1 && echo "unit control red for the right reason"
+          test $ok = 1
