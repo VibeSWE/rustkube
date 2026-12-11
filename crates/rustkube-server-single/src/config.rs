@@ -538,6 +538,10 @@ pub struct ServerConfig {
     /// Registry `host[:port]` entries pulled over plaintext HTTP
     /// (`--insecure-registry`, e.g. an air-gapped `127.0.0.1:5000`).
     pub insecure_registries: Vec<String>,
+    /// Device-plugin directory (`--device-plugin-dir`; `None`: no device
+    /// plugins). The built-in runtime's kubelet serves `kubelet.sock` there
+    /// while the runtime can create device nodes (F-300).
+    pub device_plugin_dir: Option<PathBuf>,
     /// Node-pressure eviction thresholds and timing (`--eviction-*`).
     pub eviction: rk_kubelet::eviction::EvictionConfig,
     /// Graceful node shutdown (`--shutdown-grace-period*`). Default ON
@@ -948,6 +952,7 @@ impl ServerConfig {
             cni: CniSettings::default(),
             pod_overlay: Box::default(),
             insecure_registries: Vec::new(),
+            device_plugin_dir: Some(PathBuf::from(rk_kubelet::devices::DEFAULT_PLUGIN_DIR)),
             eviction: rk_kubelet::eviction::EvictionConfig::default(),
             node_shutdown: rk_kubelet::node_shutdown::NodeShutdownConfig::rustkube_default(),
             managed_runtime: None,

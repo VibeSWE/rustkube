@@ -118,6 +118,18 @@ pub trait DevicePlugins: Send + Sync + 'static {
 #[derive(Clone)]
 pub struct DevicePluginsHandle(pub Arc<dyn DevicePluginHost>);
 
+/// Upstream's device-plugin directory (`--device-plugin-dir` default).
+pub const DEFAULT_PLUGIN_DIR: &str = rk_device_plugin::api::DEFAULT_DEVICE_PLUGIN_DIR;
+
+impl DevicePluginsHandle {
+    /// Serves `kubelet.sock` in `dir` (created 0750) while the runtime can
+    /// create device nodes.
+    #[must_use]
+    pub fn serve_dir(dir: impl Into<std::path::PathBuf>) -> Self {
+        Self(Arc::new(rk_device_plugin::DevicePluginConfig::new(dir)))
+    }
+}
+
 impl core::fmt::Debug for DevicePluginsHandle {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.write_str("DevicePluginsHandle")
