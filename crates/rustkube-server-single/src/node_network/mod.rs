@@ -778,7 +778,7 @@ struct Reported {
     /// The pod MTU of the last conflist kept or written (D 5/7).
     conflist_mtu: Option<crate::default_cni::PodMtu>,
     /// F-273: the masquerade ranges of the last pass, which
-    /// [`forward_recheck_loop`] keeps the FORWARD jump placed for.
+    /// [`spawn_forward_recheck`] keeps the FORWARD jump placed for.
     forward_ranges: Arc<Mutex<Vec<Ipv4Cidr>>>,
 }
 
@@ -801,32 +801,59 @@ impl Reported {
 /// administrator's, `ufw reload` re-appending its chains) is honoured within
 /// seconds rather than at the next [`RESYNC`]. Nothing runs before the first
 /// pass (a gated voter touches nothing on the host).
-async fn forward_recheck_loop(ranges: Arc<Mutex<Vec<Ipv4Cidr>>>, mut shutdown: ShutdownSignal) {
-    let every = crate::forward_accept::RECHECK;
-    let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
-    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-    loop {
-        tokio::select! {
-            () = shutdown.cancelled() => break,
-            _ = tick.tick() => {}
+fn spawn_forward_recheck(
+    reported: &Reported,
+    shutdown: ShutdownSignal,
+) -> tokio::task::JoinHandle<()> {
+    spawn_recheck_every(
+        reported,
+        shutdown,
+        crate::forward_accept::RECHECK,
+        crate::forward_accept::recheck_logged,
+    )
+}
+
+/// [`spawn_forward_recheck`] with its interval and its blocking `check`
+/// as parameters (F-276: the test runs the same wiring with a recorder).
+/// `check` sees the ranges [`Reported::note_pass`] recorded last, every
+/// `every`, off the runtime; never while they are empty; the task ends on
+/// `shutdown`.
+fn spawn_recheck_every<F>(
+    reported: &Reported,
+    mut shutdown: ShutdownSignal,
+    every: std::time::Duration,
+    check: F,
+) -> tokio::task::JoinHandle<()>
+where
+    F: Fn(&[Ipv4Cidr]) + Clone + Send + 'static,
+{
+    let ranges = Arc::clone(&reported.forward_ranges);
+    tokio::spawn(async move {
+        let mut tick = tokio::time::interval_at(tokio::time::Instant::now() + every, every);
+        tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                () = shutdown.cancelled() => break,
+                _ = tick.tick() => {}
+            }
+            let now = ranges
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .clone();
+            if now.is_empty() {
+                continue;
+            }
+            let check = check.clone();
+            let checked = tokio::task::spawn_blocking(move || check(&now)).await;
+            if let Err(e) = checked {
+                log::warn(
+                    "node-network",
+                    "forward_recheck_failed",
+                    format!("error={}", log::quote_value(&e.to_string())),
+                );
+            }
         }
-        let now = ranges
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .clone();
-        if now.is_empty() {
-            continue;
-        }
-        let checked =
-            tokio::task::spawn_blocking(move || crate::forward_accept::recheck_logged(&now)).await;
-        if let Err(e) = checked {
-            log::warn(
-                "node-network",
-                "forward_recheck_failed",
-                format!("error={}", log::quote_value(&e.to_string())),
-            );
-        }
-    }
+    })
 }
 
 /// Runs the default pod network of `cfg.node_name` until `shutdown`
@@ -855,10 +882,7 @@ where
         ),
     );
     let mut reported = Reported::default();
-    let recheck = tokio::spawn(forward_recheck_loop(
-        Arc::clone(&reported.forward_ranges),
-        shutdown.clone(),
-    ));
+    let recheck = spawn_forward_recheck(&reported, shutdown.clone());
     loop {
         if let Err(e) = Box::pin(watch_once(
             &client,

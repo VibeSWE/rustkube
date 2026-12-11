@@ -578,6 +578,74 @@ pub fn probe(ranges: &[Ipv4Cidr]) -> ForwardProbe {
     }
 }
 
+/// How often an identical `forward_accept outcome=applied` line (same
+/// reason and ranges) is logged at most (F-277): the identical lines
+/// between are counted and reported as `repeats=` on the next one.
+pub const APPLIED_LOG_EVERY: std::time::Duration = std::time::Duration::from_secs(300);
+
+/// F-277: drops a log line repeated within a window, counting the drops.
+#[derive(Debug)]
+struct RepeatLimit {
+    /// The last line logged and when.
+    last: Option<(String, std::time::Instant)>,
+    /// Identical lines dropped since.
+    suppressed: u64,
+}
+
+impl RepeatLimit {
+    const fn new() -> Self {
+        Self {
+            last: None,
+            suppressed: 0,
+        }
+    }
+
+    /// `Some(n)`: log the line `key` now, `n` identical ones were dropped
+    /// since the last logged; `None`: drop it (the same line was logged
+    /// less than `every` ago). A different line is always logged.
+    fn admit(
+        &mut self,
+        key: &str,
+        now: std::time::Instant,
+        every: std::time::Duration,
+    ) -> Option<u64> {
+        match &self.last {
+            Some((k, at)) if k == key && now.saturating_duration_since(*at) < every => {
+                self.suppressed = self.suppressed.saturating_add(1);
+                return None;
+            }
+            Some((k, _)) if k == key => {}
+            _ => self.suppressed = 0,
+        }
+        self.last = Some((key.to_owned(), now));
+        Some(std::mem::take(&mut self.suppressed))
+    }
+}
+
+/// The `forward_accept outcome=applied` line; `repeats`: identical ones
+/// dropped since the last ([`RepeatLimit`]).
+fn applied_line(reason: &str, shown: &str, repeats: u64) -> String {
+    let again = if repeats == 0 {
+        String::new()
+    } else {
+        format!(
+            "; placed again {repeats} times since the last line: something keeps adding \
+             FORWARD rules after the jump (each is honoured within {}s)",
+            RECHECK.as_secs()
+        )
+    };
+    format!(
+        "outcome=applied chain={CHILD_CHAIN} ranges={shown} reason={} repeats={repeats} \
+         detail={}",
+        crate::log::quote_value(reason),
+        crate::log::quote_value(&format!(
+            "placed `-j {CHILD_CHAIN}` in the iptables FORWARD chain after the host's own \
+             filters (DOCKER-USER, ufw, firewalld), accepting the rest of the pod traffic to \
+             and from {shown}{again}"
+        )),
+    )
+}
+
 /// [`ensure`] + the nftables check, with one log line per outcome that
 /// matters (blocking; called next to [`crate::pod_masq::ensure`]).
 pub fn ensure_logged(ranges: &[Ipv4Cidr]) {
@@ -588,20 +656,27 @@ pub fn ensure_logged(ranges: &[Ipv4Cidr]) {
         .join(",");
     let outcome = ensure(ranges);
     match &outcome {
-        Ok(Outcome::Applied(reason)) => crate::log::info(
-            "node-network",
-            "forward_accept",
-            format!(
-                "outcome=applied chain={CHILD_CHAIN} ranges={shown} reason={} \
-                 detail={}",
-                crate::log::quote_value(reason),
-                crate::log::quote_value(&format!(
-                    "placed `-j {CHILD_CHAIN}` in the iptables FORWARD chain after the host's \
-                     own filters (DOCKER-USER, ufw, firewalld), accepting the rest of the pod \
-                     traffic to and from {shown}"
-                )),
-            ),
-        ),
+        Ok(Outcome::Applied(reason)) => {
+            // F-277: a tool that keeps re-appending FORWARD rules makes the
+            // recheck move the jump every RECHECK; say so once per window.
+            static APPLIED: std::sync::Mutex<RepeatLimit> =
+                std::sync::Mutex::new(RepeatLimit::new());
+            let admitted = APPLIED
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .admit(
+                    &format!("{reason} {shown}"),
+                    std::time::Instant::now(),
+                    APPLIED_LOG_EVERY,
+                );
+            if let Some(repeats) = admitted {
+                crate::log::info(
+                    "node-network",
+                    "forward_accept",
+                    applied_line(reason, &shown, repeats),
+                );
+            }
+        }
         Ok(_) => {}
         Err(e) => crate::log::warn(
             "node-network",
@@ -842,6 +917,48 @@ mod tests {
              -A FORWARD -d 10.244.0.0/16 -j ACCEPT\n",
         );
         assert!(!drifted(&covered, &ranges));
+    }
+
+    /// F-277 (audit2 nit on F-273): a tool that keeps re-appending a
+    /// filtering rule makes the recheck move the jump every [`RECHECK`];
+    /// the identical `outcome=applied` line is logged once per
+    /// [`APPLIED_LOG_EVERY`], the next one counting the dropped repeats,
+    /// and a different line (other reason or ranges) is logged at once.
+    #[test]
+    fn f277_a_repeating_applied_line_is_logged_once_per_window_with_its_count() {
+        let mut limit = RepeatLimit::new();
+        let t0 = std::time::Instant::now();
+        let every = APPLIED_LOG_EVERY;
+        let line = "jump_after_filters 10.244.0.0/16";
+        assert_eq!(limit.admit(line, t0, every), Some(0));
+        let ticks =
+            u32::try_from(every.as_secs() / RECHECK.as_secs()).unwrap_or_else(|e| panic!("{e}"));
+        assert!(ticks > 1, "the window spans several rechecks");
+        for i in 1..ticks {
+            assert_eq!(
+                limit.admit(line, t0 + RECHECK * i, every),
+                None,
+                "F-277: the same applied line {i} rechecks later must not be logged again"
+            );
+        }
+        assert_eq!(
+            limit.admit(line, t0 + every, every),
+            Some(u64::from(ticks - 1))
+        );
+        let other = "missing_accepts 10.244.0.0/16";
+        assert_eq!(limit.admit(other, t0 + every + RECHECK, every), Some(0));
+        assert_eq!(limit.admit(line, t0 + every + RECHECK * 2, every), Some(0));
+
+        let first = applied_line("jump_after_filters", "10.244.0.0/16", 0);
+        assert!(
+            first.contains("repeats=0") && !first.contains("placed again"),
+            "{first}"
+        );
+        let again = applied_line("jump_after_filters", "10.244.0.0/16", 59);
+        assert!(
+            again.contains("repeats=59") && again.contains("placed again 59 times"),
+            "{again}"
+        );
     }
 
     /// F-275: a catch-all DROP/REJECT that only carries a comment
