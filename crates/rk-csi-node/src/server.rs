@@ -940,21 +940,29 @@ mod tests {
     async fn dropping_the_stream_cancels_it_on_the_server() {
         let tmp = tempfile::tempdir().unwrap();
         let sock = tmp.path().join("s.sock");
-        // More messages than the channel holds: until the cancel reaches
-        // the server, the handler blocks on backpressure, and the cancel
-        // must turn that blocked send into an error (a short stream could
-        // finish into the buffer before the RST_STREAM lands).
-        let h = streamer(100, None);
+        // An endless producer, one message per permit: it can never finish
+        // into the channel's buffer before the RST_STREAM lands, so the
+        // only way out is a send failing once the cancel has dropped the
+        // server-side receiver.
+        let h = streamer(usize::MAX, None);
         let _srv = serve_uds(&sock, Arc::clone(&h)).unwrap();
         let ch = UdsChannel::new(&sock);
         let mut s = open(&ch).await.unwrap();
         assert_eq!(next_id(&mut s).await.unwrap().as_deref(), Some("m0"));
         drop(s);
-        // A later send fails: its receiver went with the stream.
-        h.step.add_permits(100);
-        tokio::time::timeout(T, h.cancelled.notified())
-            .await
-            .expect("the server-side receiver is dropped when the client cancels");
+        let cancelled = h.cancelled.notified();
+        tokio::pin!(cancelled);
+        tokio::time::timeout(T, async {
+            loop {
+                h.step.add_permits(1);
+                let tick = Duration::from_millis(10);
+                if tokio::time::timeout(tick, &mut cancelled).await.is_ok() {
+                    break;
+                }
+            }
+        })
+        .await
+        .expect("the server-side receiver is dropped when the client cancels");
         // The shared connection still serves new streams.
         let mut again = open(&ch).await.unwrap();
         assert_eq!(next_id(&mut again).await.unwrap().as_deref(), Some("m0"));
