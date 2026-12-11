@@ -2089,6 +2089,30 @@ fn volume_mount_propagation() {
     println!("RK e2e volume_mount_propagation ok");
 }
 
+/// The `/dev` mount a process in the container sees, from the `MI:<line>`
+/// rows of a CRI log (every `/proc/self/mountinfo` line whose mount point is
+/// `/dev`): the one no other `/dev` mount is stacked on, i.e. whose mount id is
+/// nobody's parent id. Never the last line: a bind attached with `move_mount`
+/// onto the runtime's `/dev` tmpfs can be listed before that tmpfs.
+fn top_dev_mount(log: &str) -> String {
+    let rows: Vec<&str> = log
+        .lines()
+        .filter_map(|l| l.splitn(4, ' ').nth(3))
+        .filter_map(|l| l.strip_prefix("MI:"))
+        .map(str::trim)
+        .filter(|l| l.split(' ').nth(4) == Some("/dev"))
+        .collect();
+    println!("RK e2e /dev mountinfo rows: {rows:#?}");
+    let field = |l: &str, i: usize| l.split(' ').nth(i).unwrap_or_default().to_owned();
+    let top: Vec<&str> = rows
+        .iter()
+        .copied()
+        .filter(|l| !rows.iter().any(|o| field(o, 1) == field(l, 0)))
+        .collect();
+    assert_eq!(top.len(), 1, "exactly one top /dev mount: {rows:#?}\n{log}");
+    top.first().map(|l| (*l).to_owned()).unwrap_or_default()
+}
+
 /// SeaweedFS CSI regression end to end (privileged, real launches): the
 /// host's `/dev`, staged beneath `--volume-root` the way
 /// `rustkube-kubelet-rt` forwards a non-propagating `hostPath: /dev`
@@ -2161,7 +2185,7 @@ fn privileged_host_dev_volume() {
     );
 
     let script = "echo x > /dev/null && echo null-ok || echo NULL_FAILED; \
-        awk '$5==\"/dev\" {l=$0} END {print \"MI:\" l}' /proc/self/mountinfo; echo done";
+        awk '$5==\"/dev\" {print \"MI:\" $0}' /proc/self/mountinfo; echo done";
     let cid = s.run_sh(&mut c, &pod, "dev-priv", script, |sp| {
         sp.rootfs = root.to_string_lossy().into_owned();
         sp.env.push("PATH=/usr/sbin:/usr/bin:/sbin:/bin".into());
@@ -2183,13 +2207,7 @@ fn privileged_host_dev_volume() {
     assert_eq!(exit.code, 0, "{text}");
     assert!(text.contains("null-ok"), "{text}");
     // Each CRI log line is `<timestamp> <stream> <F|P> <payload>`.
-    let mi = text
-        .lines()
-        .filter_map(|l| l.splitn(4, ' ').nth(3))
-        .find_map(|l| l.strip_prefix("MI:"))
-        .map(str::trim)
-        .filter(|l| l.split(' ').nth(4) == Some("/dev"))
-        .unwrap_or_else(|| panic!("no /dev mountinfo line: {text}"));
+    let mi = top_dev_mount(&text);
     let opts: Vec<&str> = mi
         .split(' ')
         .nth(5)
