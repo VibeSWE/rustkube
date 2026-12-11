@@ -6,7 +6,7 @@ name: F-302 verify
 on:
   push:
     branches:
-      - t3/f302-gha-verify
+      - t3/f302-gha-verify*
 
 permissions:
   contents: read
