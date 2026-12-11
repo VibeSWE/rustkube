@@ -29,8 +29,10 @@ on:
 permissions:
   contents: read
 
+# One run per branch (per dispatched ref): a newer wave5 push cancels the
+# older run still in flight.
 concurrency:
-  group: root-tests-${{ github.ref }}-${{ inputs.ref || github.sha }}
+  group: root-tests-${{ github.ref }}-${{ inputs.ref || 'push' }}
   cancel-in-progress: true
 
 env:
@@ -43,7 +45,39 @@ env:
   CARGO_TARGET_DIR: /mnt/rk-target
 
 jobs:
+  # A wave5 push runs the root legs only if it touches a crate the tested
+  # packages depend on (workspace path deps, transitively), the workspace
+  # manifests, this workflow or the lister. RC trigger branches and
+  # dispatches always run.
+  changes:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      run: ${{ steps.diff.outputs.run }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
+      - id: diff
+        env:
+          BEFORE: ${{ github.event.before }}
+          IS_WAVE5: ${{ github.event_name == 'push' && github.ref == 'refs/heads/t3/wave5-batch' }}
+        run: |
+          set -euo pipefail
+          run=true
+          if [ "$IS_WAVE5" = true ] && [ -n "$BEFORE" ] && [ "${BEFORE//0/}" != "" ] \
+            && git fetch -q --depth=1 origin "$BEFORE"; then
+            python3 scripts/root-gated-tests.py --dep-dirs rustkube-rt rustkube-kubelet-rt rk-csi-local > dirs.txt
+            printf '%s\n' Cargo.toml Cargo.lock rust-toolchain.toml .github/workflows/root-tests.yml scripts/root-gated-tests.py >> dirs.txt
+            git diff --name-only "$BEFORE" HEAD > changed.txt
+            hits=$(grep -cFf dirs.txt changed.txt || true)
+            echo "changed files: $(wc -l < changed.txt); in the root tests' dependency set: $hits"
+            [ "$hits" -gt 0 ] || run=false
+          fi
+          echo "run=$run" | tee -a "$GITHUB_OUTPUT"
   root:
+    needs: changes
+    if: needs.changes.outputs.run == 'true'
     name: root ${{ matrix.leg }}
     runs-on: ubuntu-24.04
     timeout-minutes: 90

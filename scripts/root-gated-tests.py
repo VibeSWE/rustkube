@@ -13,6 +13,12 @@ Usage: root-gated-tests.py <crate-dir> [<file-substring> ...]
   substrings, only source files whose path contains one of them are read.
   `--nextest-filter` as the first argument prints a nextest filter
   expression matching exactly those names instead.
+
+Usage: root-gated-tests.py --dep-dirs <package> [<package> ...]
+  Prints the directory (with a trailing `/`) of each workspace crate under
+  `crates/` that the given packages depend on, transitively through path or
+  workspace dependencies of any kind, themselves included. The root job
+  skips a wave5 push that changes none of them.
 """
 
 import os
@@ -70,8 +76,48 @@ def functions(src: str):
     return out
 
 
+def dep_dirs(roots: list[str]) -> list[str]:
+    import pathlib
+    import tomllib
+
+    def local(table: dict) -> set[str]:
+        return {
+            v.get("package", k)
+            for k, v in table.items()
+            if isinstance(v, dict) and ("path" in v or v.get("workspace"))
+        }
+
+    crates = {}
+    for manifest in pathlib.Path("crates").glob("*/Cargo.toml"):
+        t = tomllib.loads(manifest.read_text())
+        name = t.get("package", {}).get("name")
+        if not name:
+            continue
+        tables = [t] + list(t.get("target", {}).values())
+        deps = set()
+        for tbl in tables:
+            for sec in ("dependencies", "dev-dependencies", "build-dependencies"):
+                deps |= local(tbl.get(sec, {}))
+        crates[name] = (str(manifest.parent) + "/", deps)
+    seen: set[str] = set()
+    todo = list(roots)
+    while todo:
+        n = todo.pop()
+        if n in seen or n not in crates:
+            continue
+        seen.add(n)
+        todo.extend(crates[n][1])
+    missing = [r for r in roots if r not in crates]
+    if missing:
+        raise SystemExit(f"unknown package(s): {missing}")
+    return sorted(crates[n][0] for n in seen)
+
+
 def main() -> int:
     args = sys.argv[1:]
+    if args and args[0] == "--dep-dirs":
+        print("\n".join(dep_dirs(args[1:])))
+        return 0
     as_filter = bool(args) and args[0] == "--nextest-filter"
     if as_filter:
         args = args[1:]
