@@ -1,19 +1,19 @@
-# Branch-only (never lands): F-304 head c798bafb (full verify) and the nextest-only DO-NOT-LAND control 4 c5fee5a8
-# (c798bafb with reconciling() forced false; expected red: 5 allocation unit tests + 2 suite restart tests):
-# (fmt --check, xtask ci-fast, clippy --all-targets -D warnings, nextest + doctests) at each
-# SHA on the MQ toolchain 1.100.1. Runs on pushes to exactly this branch.
-name: gapE r53 verify
+# Branch-only (never lands): rk-apiserver nextest --no-fail-fast at the F-297 head 2796104d,
+# its base 855d06fb and the wave5 tip 2a42f1c0, to show the r5 uncertain-write red
+# (uncertain_and_cancelled_service_writes_are_all_or_nothing) is pre-existing and every
+# patch_retry test passes at the head. MQ toolchain 1.100.1. Runs on pushes to exactly this branch.
+name: gapE r54 verify
 
 on:
   push:
     branches:
-      - t3/gapE-gha-verify-r53
+      - t3/gapE-gha-verify-r54
 
 permissions:
   contents: read
 
 concurrency:
-  group: gapE-r53-verify-${{ github.ref }}
+  group: gapE-r54-verify-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -30,8 +30,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "f304", sha: c798bafb634d595443bf91dbaff080624f5be2a0, crates: "rk-kubelet" }
-          - { id: "f304-ctl4", sha: c5fee5a8b7afc25ce243741a418508a7af65c0a0, crates: "rk-kubelet", tests_only: true }
+          - { id: "f297-nff", sha: 2796104d27a6be8d3ad2ed0cdca1d62fd4fa1c2b, crates: "rk-apiserver", tests_only: true }
+          - { id: "f297-base-nff", sha: 855d06fbfc0c9b969feb82d4b9040b34985c5450, crates: "rk-apiserver", tests_only: true }
+          - { id: "wave5-tip-nff", sha: 2a42f1c07395a81c8fda92d61755493e0ead994a, crates: "rk-apiserver", tests_only: true }
     steps:
       - name: Free runner disk
         run: |
@@ -71,7 +72,7 @@ jobs:
           # shellcheck disable=SC2086
           ./scripts/verify-crate.sh $CRATES
 
-      - name: nextest only (DO-NOT-LAND control, expected red)
+      - name: nextest only, --no-fail-fast (red is read, not gated)
         if: ${{ matrix.tests_only }}
         env:
           CRATES: ${{ matrix.crates }}
