@@ -232,13 +232,13 @@ class Api:
         for key, name in (("certificate-authority-data", "ca.crt"),
                           ("client-certificate-data", "client.crt"),
                           ("client-key-data", "client.key")):
-            m = re.search(r"^\s*" + key + r":\s*(\S+)\s*$", text, re.M)
+            m = re.search(r"^\s*" + key + r":\s*[\"']?([^\s\"']+)[\"']?\s*$", text, re.M)
             if not m:
                 raise SetupError(f"{key} missing from {kubeconfig}")
             files[name] = os.path.join(tls_dir, name)
             with open(files[name], "wb") as f:
                 f.write(base64.b64decode(m.group(1)))
-        m = re.search(r"^\s*server:\s*(\S+)\s*$", text, re.M)
+        m = re.search(r"^\s*server:\s*[\"']?([^\s\"']+)[\"']?\s*$", text, re.M)
         self.base = m.group(1).rstrip("/")
         self.ctx = ssl.create_default_context(cafile=files["ca.crt"])
         self.ctx.load_cert_chain(files["client.crt"], files["client.key"])
