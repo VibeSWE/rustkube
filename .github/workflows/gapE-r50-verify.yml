@@ -1,19 +1,19 @@
-# Branch-only (never lands): F-297 head 58ca6c55 (full verify) and the nextest-only DO-NOT-LAND control 130b243c
-# (58ca6c55 with the rk-apiserver src fix reverted; expected red in unpinned_patches_outlast_many_lost_races only):
+# Branch-only (never lands): F-304 head 92cd7aae (full verify) and the nextest-only DO-NOT-LAND control f460e4a6
+# (92cd7aae with both deferrals disabled; expected red in exactly the 4 restart allocation tests + the suite restart test):
 # (fmt --check, xtask ci-fast, clippy --all-targets -D warnings, nextest + doctests) at each
 # SHA on the MQ toolchain 1.100.1. Runs on pushes to exactly this branch.
-name: gapE r49 verify
+name: gapE r50 verify
 
 on:
   push:
     branches:
-      - t3/gapE-gha-verify-r49
+      - t3/gapE-gha-verify-r50
 
 permissions:
   contents: read
 
 concurrency:
-  group: gapE-r49-verify-${{ github.ref }}
+  group: gapE-r50-verify-${{ github.ref }}
   cancel-in-progress: true
 
 env:
@@ -30,8 +30,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { id: "head", sha: 58ca6c55922c4b6720fe61f1f66be729b2c3670a, crates: "rk-apiserver" }
-          - { id: "ctl", sha: 130b243c4e4a1c8d9a5d89fd2fda4fa82441764f, crates: "rk-apiserver", tests_only: true }
+          - { id: "head", sha: 92cd7aae3e83b5207d918b6baeba7b1cfca64beb, crates: "rk-kubelet" }
+          - { id: "ctl", sha: f460e4a668b6a1833d67f7612f1f4275b57d185a, crates: "rk-kubelet", tests_only: true }
     steps:
       - name: Free runner disk
         run: |
@@ -79,7 +79,4 @@ jobs:
           test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
           git log --oneline -1
           # shellcheck disable=SC2086
-          # Build the suite first (split from the run so a build OOM is visible on its own).
-          cargo nextest run --locked --no-run -p rk-apiserver --test suite
-          cargo nextest run --locked --no-fail-fast -p rk-apiserver --test suite \
-            -E 'test(patch_retry) | test(concurrent_patches_never_lose_an_update)'
+          cargo nextest run --locked --no-fail-fast -p rk-kubelet
