@@ -636,6 +636,76 @@ fn tag_journal_records_as_future(journal: &Path, ids: &[ContainerId]) -> usize {
     tagged
 }
 
+/// F-293: the respawned rt reported every tagged record unreadable and
+/// every running tagged container killed, and retired the created one.
+fn assert_rollback_reports(s: &mut Stack, mark: usize, tagged: usize, gone: &[ContainerId]) {
+    let loaded = s
+        .lines
+        .wait_from(mark, "journal_loaded", Duration::from_secs(5), |l| {
+            l.starts_with("RK rt journal_loaded")
+        });
+    assert_eq!(
+        common::field(&loaded, "unreadable"),
+        Some(tagged.to_string().as_str()),
+        "{loaded}"
+    );
+    let recovery = s
+        .lines
+        .wait_from(mark, "recovery_done", Duration::from_secs(5), |l| {
+            l.starts_with("RK rt recovery_done")
+        });
+    println!("RK e2e f293 tagged={tagged} {recovery}");
+    assert_eq!(
+        common::field(&recovery, "unreadable_killed"),
+        Some(gone.len().to_string().as_str()),
+        "{recovery}"
+    );
+    assert_eq!(
+        common::field(&recovery, "unreadable_retired"),
+        Some("1"),
+        "{recovery}"
+    );
+    for id in gone {
+        s.lines
+            .wait_from(mark, "unreadable report", Duration::from_secs(5), |l| {
+                l.starts_with("RK rt recovery_unreadable_container")
+                    && common::field(l, "id") == Some(id.to_string().as_str())
+                    && common::field(l, "action") == Some("killed")
+            });
+    }
+}
+
+/// F-293: each retired container is `Exited{137, ContainerStatusUnknown}`,
+/// can be neither started nor exec'd, and its process (`pids`) is no
+/// longer running.
+fn assert_never_run_again(c: &mut Client, ids: &[ContainerId], pids: &[i32]) {
+    for id in ids.iter().copied() {
+        let st = c.container_status(id).unwrap();
+        assert_eq!(st.state, ContainerState::Exited, "{id}");
+        let exit = st.exit.unwrap();
+        assert_eq!((exit.code, exit.reason), (137, ExitReason::Unknown), "{id}");
+        let e = c.start_container(id).unwrap_err().to_string();
+        assert!(e.contains("not in state Created"), "{id}: {e}");
+        assert!(
+            c.exec(id, vec!["/bin/true".into()], false).is_err(),
+            "{id} exec"
+        );
+    }
+    // Gone or a zombie (reaped once the anchor removes it): never running.
+    let running = |pid: i32| {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|st| {
+            st.rsplit_once(") ")
+                .is_some_and(|(_, r)| !r.starts_with('Z'))
+        })
+    };
+    for &pid in pids {
+        assert!(
+            wait_until(Duration::from_secs(5), || !running(pid)),
+            "pid {pid} still running"
+        );
+    }
+}
+
 /// F-293: a rollback onto this rt from a newer one. While no rt is alive,
 /// the journal records of a privileged, an unmasked-procMount and (on an
 /// AppArmor host) an AppArmor-profiled running container, plus a created
@@ -707,67 +777,10 @@ fn journal_rollback_quarantine() {
         tagged = tag_journal_records_as_future(&journal, &ids);
     });
     assert!(tagged >= ids.len(), "tagged {tagged} records for {ids:?}");
-    let loaded = s
-        .lines
-        .wait_from(mark, "journal_loaded", Duration::from_secs(5), |l| {
-            l.starts_with("RK rt journal_loaded")
-        });
-    assert_eq!(
-        common::field(&loaded, "unreadable"),
-        Some(tagged.to_string().as_str()),
-        "{loaded}"
-    );
-    let recovery = s
-        .lines
-        .wait_from(mark, "recovery_done", Duration::from_secs(5), |l| {
-            l.starts_with("RK rt recovery_done")
-        });
-    println!("RK e2e f293 tagged={tagged} {recovery}");
-    assert_eq!(
-        common::field(&recovery, "unreadable_killed"),
-        Some(gone.len().to_string().as_str()),
-        "{recovery}"
-    );
-    assert_eq!(
-        common::field(&recovery, "unreadable_retired"),
-        Some("1"),
-        "{recovery}"
-    );
-    for id in &gone {
-        s.lines
-            .wait_from(mark, "unreadable report", Duration::from_secs(5), |l| {
-                l.starts_with("RK rt recovery_unreadable_container")
-                    && common::field(l, "id") == Some(id.to_string().as_str())
-                    && common::field(l, "action") == Some("killed")
-            });
-    }
+    assert_rollback_reports(&mut s, mark, tagged, &gone);
 
     let mut c = s.client();
-    for id in ids.iter().copied() {
-        let st = c.container_status(id).unwrap();
-        assert_eq!(st.state, ContainerState::Exited, "{id}");
-        let exit = st.exit.unwrap();
-        assert_eq!((exit.code, exit.reason), (137, ExitReason::Unknown), "{id}");
-        let e = c.start_container(id).unwrap_err().to_string();
-        assert!(e.contains("not in state Created"), "{id}: {e}");
-        assert!(
-            c.exec(id, vec!["/bin/true".into()], false).is_err(),
-            "{id} exec"
-        );
-    }
-    // Gone or a zombie (reaped once the anchor removes it): never running.
-    let running = |pid: i32| {
-        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|st| {
-            st.rsplit_once(") ")
-                .is_some_and(|(_, r)| !r.starts_with('Z'))
-        })
-    };
-    for pid in pids {
-        assert!(
-            wait_until(Duration::from_secs(5), || !running(pid)),
-            "pid {pid} still running"
-        );
-    }
+    assert_never_run_again(&mut c, &ids, &pids);
     assert!(
         !s.dir.join("pending-ran").exists(),
         "the created container never ran"
