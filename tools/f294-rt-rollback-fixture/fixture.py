@@ -242,6 +242,9 @@ class Api:
         self.base = m.group(1).rstrip("/")
         self.ctx = ssl.create_default_context(cafile=files["ca.crt"])
         self.ctx.load_cert_chain(files["client.crt"], files["client.key"])
+        # Python 3.13+ verifies X.509 strictly by default; the trust decision is unchanged.
+        self.ctx.verify_flags &= ~getattr(ssl, "VERIFY_X509_STRICT", 0)
+        self.last = None
 
     def req(self, method, path, body=None):
         data = json.dumps(body).encode() if body is not None else None
@@ -250,11 +253,13 @@ class Api:
         try:
             with urllib.request.urlopen(r, context=self.ctx, timeout=5) as resp:
                 raw = resp.read()
-                return resp.status, (json.loads(raw) if raw[:1] in (b"{", b"[") else raw.decode())
+                out = resp.status, (json.loads(raw) if raw[:1] in (b"{", b"[") else raw.decode())
         except urllib.error.HTTPError as e:
-            return e.code, e.read().decode(errors="replace")[:600]
+            out = e.code, e.read().decode(errors="replace")[:600]
         except (OSError, ValueError) as e:
-            return 0, str(e)
+            out = 0, f"{type(e).__name__}: {e}"
+        self.last = (method, path, out[0], str(out[1])[:300])
+        return out
 
     def pod(self, case):
         code, p = self.req("GET", f"/api/v1/namespaces/default/pods/f294-{case}")
@@ -359,7 +364,8 @@ class Venue:
                     log(f"server ({tag}) ready + Node Ready after {time.monotonic() - t0:.1f}s")
                     return None
             if time.monotonic() - t0 > timeout:
-                return f"server ({tag}) not ready (readyz + Node Ready) within {timeout}s"
+                return (f"server ({tag}) not ready (readyz + Node Ready) within {timeout}s; "
+                        f"last API call: {self.api.last if self.api else 'no kubeconfig'}")
             time.sleep(0.5)
 
     def node_ready(self):
