@@ -1,0 +1,120 @@
+# DO-NOT-LAND: F-301 on the SHIPPED install path. `rustkube install-service` (the packaged unit) on a real
+# GitHub runner (no nspawn), then a non-privileged and a privileged busybox pod.
+#   allow: the stock unit. The non-privileged pod runs, and a host helper joined to its cgroup gets EPERM on
+#          /dev/kmsg (the device program is attached) but opens /dev/null; the privileged pod runs.
+#   deny:  the same unit plus a drop-in SystemCallFilter=~bpf (bpf(2) blocked). The non-privileged pod must
+#          NOT run (attach fails closed, with an error naming the device cgroup); the privileged pod still runs.
+name: f301-install-check
+on:
+  push:
+    branches: [t3/f301-install-check-*]
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci && sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - run: sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler >/dev/null
+      - run: cargo build --locked --profile gate -p rustkube --bin rustkube && mkdir kit && cp target/gate/rustkube kit/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: f301-install-bin
+          path: kit
+          retention-days: 3
+  check:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [allow, deny]
+    name: install ${{ matrix.leg }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: f301-install-bin
+          path: kit
+      - name: Venue
+        run: |
+          set -euo pipefail
+          sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq containernetworking-plugins busybox-static >/dev/null
+          ptp=$(dpkg -L containernetworking-plugins | grep -E '/ptp$' | head -1)
+          sudo mkdir -p /opt/cni/bin && sudo ln -sf "$(dirname "$ptp")"/* /opt/cni/bin/
+          python3 -I tools/first-pod-single-node/oci_registry.py build --busybox /bin/busybox --out "$RUNNER_TEMP/img"
+          nohup python3 -I tools/first-pod-single-node/oci_registry.py serve --dir "$RUNNER_TEMP/img" --port 15294 >/dev/null 2>&1 &
+          sudo install -m 0755 kit/rustkube /usr/local/bin/rustkube
+          sudo mkdir -p /etc/rustkube
+          printf 'pod-cidr: 10.244.0.0/16\ninsecure-registry:\n  - 127.0.0.1:15294\n' | sudo tee /etc/rustkube/config.yaml
+          uname -r; systemctl --version | head -1
+      - name: Install the packaged unit
+        run: |
+          set -euo pipefail
+          sudo /usr/local/bin/rustkube install-service --bin /usr/local/bin/rustkube --no-start
+          if [ "${{ matrix.leg }}" = deny ]; then
+            sudo mkdir -p /etc/systemd/system/rustkube.service.d
+            printf '[Service]\nSystemCallFilter=~bpf\nSystemCallErrorNumber=EPERM\n' | sudo tee /etc/systemd/system/rustkube.service.d/f301-deny-bpf.conf
+          fi
+          sudo systemctl daemon-reload
+          systemctl cat rustkube.service
+          sudo systemctl start rustkube.service
+          kc=/var/lib/rustkube/admin.kubeconfig
+          for i in $(seq 1 180); do
+            sudo test -f $kc && sudo kubectl --kubeconfig $kc get nodes 2>/dev/null | grep -q ' Ready' && break; sleep 2
+          done
+          sudo kubectl --kubeconfig $kc get nodes -o wide
+      - name: Pods
+        run: |
+          set -uo pipefail
+          kc=/var/lib/rustkube/admin.kubeconfig
+          k() { sudo kubectl --kubeconfig $kc "$@"; }
+          for p in plain:false:301001 priv:true:301002; do
+            IFS=: read -r n pr m <<<"$p"
+            cat <<YAML | k apply -f -
+          apiVersion: v1
+          kind: Pod
+          metadata: {name: f301-$n, namespace: default}
+          spec:
+            automountServiceAccountToken: false
+            terminationGracePeriodSeconds: 1
+            containers:
+            - name: c
+              image: 127.0.0.1:15294/rustkube/first-pod:v1
+              command: ["/bin/busybox", "sleep", "$m"]
+              securityContext: {privileged: $pr}
+          YAML
+          done
+          k wait --for=condition=Ready pod/f301-priv --timeout=180s; priv=$?
+          k wait --for=condition=Ready pod/f301-plain --timeout=90s; plain=$?
+          k get pods -o wide
+          k get events -A --sort-by=.lastTimestamp | tail -20
+          k get pod f301-plain -o jsonpath='{.status.containerStatuses[0].state}'; echo
+          ok=1
+          [ $priv = 0 ] || { echo "FAIL: the privileged pod must run in both legs"; ok=0; }
+          if [ "${{ matrix.leg }}" = allow ]; then
+            [ $plain = 0 ] || { echo "FAIL: the non-privileged pod must run with the stock unit"; ok=0; }
+            pid=$(pgrep -f 'busybox sleep 301001' | head -1)
+            cg=$(cut -d: -f3 "/proc/$pid/cgroup")
+            echo "plain pid=$pid cgroup=$cg"
+            out=$(sudo sh -c "echo \$\$ > /sys/fs/cgroup$cg/cgroup.procs && dd if=/dev/kmsg of=/dev/null bs=1 count=0 2>&1; dd if=/dev/null of=/dev/null bs=1 count=0 2>&1 && echo NULL_OK")
+            echo "$out"
+            echo "$out" | grep -q 'Operation not permitted' || { echo "FAIL: /dev/kmsg not denied in the pod's cgroup"; ok=0; }
+            echo "$out" | grep -q NULL_OK || { echo "FAIL: /dev/null not allowed"; ok=0; }
+          else
+            [ $plain != 0 ] || { echo "FAIL: the non-privileged pod ran with bpf(2) blocked"; ok=0; }
+            pgrep -f 'busybox sleep 301001' && { echo "FAIL: a plain container process exists"; ok=0; }
+            sudo journalctl -u rustkube --no-pager | grep -iE 'device cgroup' | tail -3
+            sudo journalctl -u rustkube --no-pager | grep -qiE 'device cgroup program' || { echo "FAIL: no device-cgroup error logged"; ok=0; }
+          fi
+          [ $ok = 1 ] && echo "F301_INSTALL ${{ matrix.leg }} PASS" || { sudo journalctl -u rustkube --no-pager | tail -60; exit 1; }
