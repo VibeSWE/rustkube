@@ -1,0 +1,102 @@
+{
+  "cargo_mutants": "27.1.0",
+  "crates": {
+    "rk-admission": {
+      "caught": 0,
+      "missed": 0,
+      "missed_mutants": [],
+      "shards": 2,
+      "timeout": 0,
+      "unviable": 0
+    },
+    "rk-authn": {
+      "caught": 0,
+      "missed": 0,
+      "missed_mutants": [],
+      "shards": 2,
+      "timeout": 0,
+      "unviable": 0
+    },
+    "rk-authz": {
+      "caught": 0,
+      "missed": 0,
+      "missed_mutants": [],
+      "shards": 1,
+      "timeout": 0,
+      "unviable": 0
+    },
+    "rk-authz-eval": {
+      "caught": 0,
+      "missed": 0,
+      "missed_mutants": [],
+      "shards": 1,
+      "timeout": 0,
+      "unviable": 0
+    },
+    "rk-crypto-kms": {
+      "caught": 0,
+      "missed": 0,
+      "missed_mutants": [],
+      "shards": 1,
+      "timeout": 0,
+      "unviable": 0
+    },
+    "rk-mvcc-cacher": {
+      "caught": 0,
+      "missed": 0,
+      "missed_mutants": [],
+      "shards": 1,
+      "timeout": 0,
+      "unviable": 0
+    },
+    "rk-netpol": {
+      "caught": 0,
+      "missed": 0,
+      "missed_mutants": [],
+      "shards": 1,
+      "timeout": 0,
+      "unviable": 0
+    },
+    "rk-netpol-nft": {
+      "caught": 0,
+      "missed": 0,
+      "missed_mutants": [],
+      "shards": 1,
+      "timeout": 0,
+      "unviable": 0
+    },
+    "rk-proxy-model": {
+      "caught": 0,
+      "missed": 0,
+      "missed_mutants": [],
+      "shards": 1,
+      "timeout": 0,
+      "unviable": 0
+    },
+    "rk-raft-store-snapshot": {
+      "caught": 0,
+      "missed": 0,
+      "missed_mutants": [],
+      "shards": 1,
+      "timeout": 0,
+      "unviable": 0
+    },
+    "rk-store-api": {
+      "caught": 0,
+      "missed": 0,
+      "missed_mutants": [],
+      "shards": 1,
+      "timeout": 0,
+      "unviable": 0
+    },
+    "rk-wal": {
+      "caught": 0,
+      "missed": 0,
+      "missed_mutants": [],
+      "shards": 1,
+      "timeout": 0,
+      "unviable": 0
+    }
+  },
+  "schema": 1
+}
