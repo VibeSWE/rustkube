@@ -817,12 +817,8 @@ pub fn recheck_logged(ranges: &[Ipv4Cidr]) {
 /// or a pass failed closed: the recheck is what retries it within
 /// [`RECHECK`] rather than at the next full pass).
 fn recheck_needed(obs: &Observed, ranges: &[Ipv4Cidr]) -> bool {
-    !obs.consistent()
-        || drifted(&obs.fwd, ranges)
-        || obs
-            .child
-            .as_deref()
-            .is_some_and(|c| !child_holds(c, &child_rules(ranges)))
+    // DO NOT LAND: control C, the pre-fix recheck condition.
+    !obs.consistent() || drifted(&obs.fwd, ranges)
 }
 
 /// Removes [`CHILD_CHAIN`] and every jump to it through `tool` (`iptables`,
