@@ -26,10 +26,17 @@
 //! Duplicate zones ([`Corefile::duplicate_zone`]) leave it unchecked too:
 //! CoreDNS refuses such a Corefile and keeps serving its previous one.
 //!
-//! Not modelled: a plugin-level `import`, and plugins that answer inside the
-//! routed block before `kubernetes` (`hosts` without `fallthrough`,
-//! `template`, `rewrite`). A construct not understood here (an unusual key)
-//! only drops zones, so it can leave a flag unconfirmed, never confirm one.
+//! Plugins that can answer or change a query inside the routed block before
+//! `kubernetes` (CoreDNS runs plugins in its compiled order, whatever the
+//! Corefile order): `hosts` without a `fallthrough` covering the name,
+//! `template` and `rewrite`. And `bind`, which decides which blocks a pod's
+//! query can reach at all. Their effect is not modelled; where one could
+//! decide a Service lookup that would otherwise confirm a zone, the routing
+//! is unchecked too ([`Corefile::unmodelled`], F-259).
+//!
+//! Not modelled: a plugin-level `import`. A construct not understood here
+//! (an unusual key) only drops zones, so it can leave a flag unconfirmed,
+//! never confirm one.
 
 use std::collections::BTreeMap;
 
@@ -43,6 +50,30 @@ struct Block {
     /// Its `kubernetes` plugins: explicit normalized zones, or `None`
     /// (no arguments) for the block's own zones.
     kube: Vec<Option<Vec<String>>>,
+    /// Its plugins that run ahead of `kubernetes` and may answer or change
+    /// a query ([`Ahead`]).
+    ahead: Vec<Ahead>,
+    /// It has a `bind` (listens on chosen addresses only).
+    bind: bool,
+}
+
+/// A plugin that runs ahead of `kubernetes` in a block (F-259).
+#[derive(Debug)]
+struct Ahead {
+    plugin: &'static str,
+    /// `hosts` only: its `fallthrough` zones (`Some(empty)`: every name);
+    /// `None`: it answers every name it takes.
+    fallthrough: Option<Vec<String>>,
+}
+
+impl Ahead {
+    /// `true` when it may answer or change a query for `name`.
+    fn may_take(&self, name: &str) -> bool {
+        match &self.fallthrough {
+            None => true,
+            Some(zones) => !zones.is_empty() && !zones.iter().any(|z| in_zone(name, z)),
+        }
+    }
 }
 
 /// The pod-facing server blocks of one Corefile, plus what it imports.
@@ -61,6 +92,10 @@ pub(super) fn parse(corefile: &str) -> Option<Corefile> {
     let mut keys: Vec<String> = Vec::new();
     let mut block: Option<Block> = None;
     let mut depth = 0usize;
+    // The block directive the next `{` at depth 1 opens, and whether the
+    // open depth-2 braces are a `hosts` plugin's.
+    let mut opens_hosts = false;
+    let mut in_hosts = false;
     for raw in corefile.lines() {
         let line = unquoted(raw);
         let mut words = line.split_whitespace().peekable();
@@ -78,13 +113,21 @@ pub(super) fn parse(corefile: &str) -> Option<Corefile> {
                         block = Some(Block {
                             zones,
                             kube: Vec::new(),
+                            ahead: Vec::new(),
+                            bind: false,
                         });
+                    }
+                    if depth == 1 {
+                        in_hosts = opens_hosts;
                     }
                     depth += 1;
                     directive = true;
                 }
                 "}" => {
                     depth = depth.checked_sub(1)?;
+                    if depth == 1 {
+                        in_hosts = false;
+                    }
                     if depth == 0 {
                         if let Some(b) = block.take().filter(|b| !b.zones.is_empty()) {
                             cf.blocks.push(b);
@@ -110,6 +153,42 @@ pub(super) fn parse(corefile: &str) -> Option<Corefile> {
                                 .collect()
                         }));
                     }
+                    opens_hosts = false;
+                    directive = false;
+                }
+                "hosts" | "template" | "rewrite" | "bind" if depth == 1 && directive => {
+                    if let Some(b) = block.as_mut() {
+                        match w {
+                            "bind" => b.bind = true,
+                            "hosts" => b.ahead.push(Ahead {
+                                plugin: "hosts",
+                                fallthrough: None,
+                            }),
+                            "template" => b.ahead.push(Ahead {
+                                plugin: "template",
+                                fallthrough: None,
+                            }),
+                            _ => b.ahead.push(Ahead {
+                                plugin: "rewrite",
+                                fallthrough: None,
+                            }),
+                        }
+                    }
+                    opens_hosts = w == "hosts";
+                    directive = false;
+                }
+                "fallthrough" if depth == 2 && in_hosts && directive => {
+                    let mut zones = Vec::new();
+                    while let Some(a) = words.next_if(|a| *a != "{" && *a != "}") {
+                        zones.extend(rk_kubelet::dns::normalize_cluster_domain(a));
+                    }
+                    if let Some(h) = block.as_mut().and_then(|b| b.ahead.last_mut()) {
+                        h.fallthrough = Some(zones);
+                    }
+                    directive = false;
+                }
+                _ if depth == 1 && directive => {
+                    opens_hosts = false;
                     directive = false;
                 }
                 _ => directive = false,
@@ -161,6 +240,31 @@ impl Corefile {
             }
         }
         out
+    }
+
+    /// Why the routing [`Self::served_zones`] reports is not certain (F-259):
+    /// a `bind` in a block (which blocks a pod's query reaches is then not
+    /// modelled), or a plugin ahead of `kubernetes` that may answer or
+    /// change the Service lookup of a served zone.
+    pub(super) fn unmodelled(&self) -> Option<String> {
+        if let Some(b) = self.blocks.iter().find(|b| b.bind) {
+            return Some(format!(
+                "server block {} has `bind`, so which blocks pods' queries reach is not \
+                 checked",
+                b.zones.join(" ")
+            ));
+        }
+        self.served_zones().into_iter().find_map(|z| {
+            let q = format!("kubernetes.default.svc.{z}");
+            let b = self.route(&q)?;
+            let a = b.ahead.iter().find(|a| a.may_take(&q))?;
+            Some(format!(
+                "`{}` in server block {} runs ahead of kubernetes for zone {z} and is not \
+                 checked",
+                a.plugin,
+                b.zones.join(" ")
+            ))
+        })
     }
 
     /// `true` when `kubernetes.default.svc.<zone>` reaches a block whose
@@ -428,6 +532,68 @@ mod tests {
         // A plugin zone more specific than the lookup's takes the names.
         let inner = ".:53 {\n  kubernetes cluster.local svc.cluster.local\n}\n";
         assert_eq!(zones(inner), vec!["svc.cluster.local".to_owned()]);
+    }
+
+    /// F-259: a plugin ahead of `kubernetes` in the block a served zone's
+    /// lookup reaches makes the routing unchecked, unless it cannot take that
+    /// lookup (`hosts` falling through for it); `bind` anywhere does too.
+    #[test]
+    fn plugins_ahead_of_kubernetes_are_unmodelled() {
+        let root = |plugin: &str| {
+            format!(
+                ".:53 {{\n  errors\n  {plugin}\n  kubernetes cluster.local {{\n    \
+                 fallthrough in-addr.arpa\n  }}\n  forward . /etc/resolv.conf\n}}\n"
+            )
+        };
+        let why = |text: &str| parse(text).unwrap().unmodelled();
+        // K3s's NodeHosts block falls through; kubernetes' own fallthrough
+        // is not a hosts one.
+        assert_eq!(why(&root("log")), None);
+        assert_eq!(
+            why(&root(
+                "hosts /etc/coredns/NodeHosts {\n    ttl 60\n    fallthrough\n  }"
+            )),
+            None
+        );
+        for (plugin, name) in [
+            ("hosts /etc/coredns/NodeHosts", "hosts"),
+            ("hosts {\n    10.0.0.1 a.example\n  }", "hosts"),
+            ("hosts {\n    fallthrough example.com\n  }", "hosts"),
+            (
+                "template IN A cluster.local {\n    answer \"x 60 IN A 10.0.0.1\"\n  }",
+                "template",
+            ),
+            (
+                "rewrite name exact a.cluster.local b.cluster.local",
+                "rewrite",
+            ),
+        ] {
+            let got = why(&root(plugin)).unwrap_or_default();
+            assert!(got.contains(&format!("`{name}`")), "{plugin}: {got:?}");
+            assert!(got.contains("cluster.local"), "{plugin}: {got:?}");
+        }
+        // A closing brace on the fallthrough line still closes the block.
+        assert_eq!(why(&root("hosts {\n    fallthrough }")), None);
+        // A hosts block falling through for the zone does not take it.
+        assert_eq!(
+            why(&root("hosts {\n    fallthrough cluster.local\n  }")),
+            None
+        );
+        // Ahead of kubernetes only where the served lookup is routed.
+        let elsewhere = format!(
+            "{}example.com:53 {{\n  hosts /etc/hosts\n  forward . 8.8.8.8\n}}\n",
+            root("log")
+        );
+        assert_eq!(why(&elsewhere), None);
+        let bound = format!(
+            "{}rk.test:53 {{\n  bind 127.0.0.1\n  whoami\n}}\n",
+            root("log")
+        );
+        assert!(why(&bound).unwrap_or_default().contains("`bind`"));
+        // A shadowed zone stays unserved: nothing to be unsure about.
+        let shadowed = ".:53 {\n  hosts /etc/hosts\n  kubernetes cluster.local\n}\n\
+                        cluster.local:53 {\n  forward . 8.8.8.8\n}\n";
+        assert_eq!(why(shadowed), None);
     }
 
     #[test]
