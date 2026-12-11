@@ -20,6 +20,7 @@ mod regress_rest_r7;
 mod regress_rest_r8;
 mod restore_gate;
 // F-108: no credential from argv or a private --config in diagnostics.
+mod legacy_token_warning;
 mod secret_redaction;
 mod service_cidr_bootstrap;
 mod x509_conn_cache;
