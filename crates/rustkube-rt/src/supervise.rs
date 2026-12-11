@@ -1201,7 +1201,22 @@ impl Rt {
         id: ContainerId,
         pid: i32,
     ) -> io::Result<()> {
-        let sent = wire::send(&ours, &Msg::for_id(launch::COMMIT, id, pid), &[]);
+        Self::commit_launcher_with(ours, child, id, pid, &[])
+    }
+
+    /// [`Self::commit_launcher`] with `fds` attached to the ACK (an exec
+    /// relay's status socket).
+    ///
+    /// # Errors
+    /// As [`Self::commit_launcher`].
+    fn commit_launcher_with(
+        ours: OwnedFd,
+        child: std::process::Child,
+        id: ContainerId,
+        pid: i32,
+        fds: &[BorrowedFd<'_>],
+    ) -> io::Result<()> {
+        let sent = wire::send(&ours, &Msg::for_id(launch::COMMIT, id, pid), fds);
         drop(ours);
         let status = reap_launcher(child, rt::LAUNCHER_EXIT_TIMEOUT);
         launcher_committed(sent, status)
@@ -1785,6 +1800,38 @@ impl Rt {
         tty: bool,
         tty_size: Option<(u16, u16)>,
     ) -> Result<(i32, Vec<OwnedFd>), ApiErr> {
+        self.exec_launch(id, argv, tty, tty_size, false)
+            .map(|(pid, fds, _)| (pid, fds))
+    }
+
+    /// [`Request::ExecWithStatus`](crate::api::Request::ExecWithStatus): as
+    /// [`Self::exec_sized`], plus — only when this rt has no trusted
+    /// `PIDFD_INFO_EXIT` ([`exec_wants_relay`]: `< 6.15`, or `--exit-info
+    /// fallback`) and the launcher supports it — the read end of the session's
+    /// exit-status socket appended as the last fd (`true` in the result).
+    ///
+    /// # Errors
+    /// API error.
+    pub(crate) fn exec_with_status(
+        &mut self,
+        id: ContainerId,
+        argv: Vec<String>,
+        tty: bool,
+        tty_size: Option<(u16, u16)>,
+    ) -> Result<(i32, Vec<OwnedFd>, bool), ApiErr> {
+        let relay = exec_wants_relay(self.support);
+        self.exec_launch(id, argv, tty, tty_size, relay)
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn exec_launch(
+        &mut self,
+        id: ContainerId,
+        argv: Vec<String>,
+        tty: bool,
+        tty_size: Option<(u16, u16)>,
+        want_relay: bool,
+    ) -> Result<(i32, Vec<OwnedFd>, bool), ApiErr> {
         if argv.is_empty() {
             return Err(api_err(ErrorCode::InvalidArgument, "empty argv"));
         }
@@ -1816,7 +1863,15 @@ impl Rt {
         ls.limits = LeafLimits::default();
         let internal = |e: io::Error| api_err(ErrorCode::Internal, format!("exec launch: {e}"));
         let (ours, mut child) = self.spawn_launcher("exec", &ls).map_err(internal)?;
-        let launched = wire::send(&ours, &Msg::for_id(Op::Entry, id, pid), &[target.as_fd()])
+        let entry = Msg {
+            aux: if want_relay {
+                launch::EXEC_RELAY_REQUEST
+            } else {
+                0
+            },
+            ..Msg::for_id(Op::Entry, id, pid)
+        };
+        let launched = wire::send(&ours, &entry, &[target.as_fd()])
             .and_then(|()| Self::await_launched(&ours, &mut child, id));
         let (msg, fds) = match launched {
             Ok(x) => x,
@@ -1825,8 +1880,29 @@ impl Rt {
                 return Err(internal(e));
             }
         };
-        let fds: Vec<OwnedFd> = fds.0.into_iter().flatten().collect();
-        if let Err(e) = Self::commit_launcher(ours, child, id, msg.pid) {
+        let mut fds: Vec<OwnedFd> = fds.0.into_iter().flatten().collect();
+        // The relay launcher answered (an older one never sets the bit): its
+        // status socket. rt keeps no copy — the client's read end is the only
+        // reader, so a client that is gone makes the relay's one send fail
+        // (`EPIPE`, `MSG_NOSIGNAL`) instead of blocking or signalling it.
+        let status = if want_relay && msg.aux & launch::EXEC_STATUS_RELAY != 0 {
+            match exec_status_socket() {
+                Ok(pair) => Some(pair),
+                Err(e) => {
+                    if let Some(pidfd) = fds.first() {
+                        let _ = rustix::process::pidfd_send_signal(pidfd, Signal::KILL);
+                    }
+                    Self::abort_launcher(ours, child);
+                    return Err(internal(e));
+                }
+            }
+        } else {
+            None
+        };
+        let commit_fds: Vec<BorrowedFd<'_>> = status.iter().map(|(_, w)| w.as_fd()).collect();
+        let committed = Self::commit_launcher_with(ours, child, id, msg.pid, &commit_fds);
+        drop(commit_fds);
+        if let Err(e) = committed {
             // Uncommitted session: kill it (never handed to the client).
             if let Some(pidfd) = fds.first() {
                 let _ = rustix::process::pidfd_send_signal(pidfd, Signal::KILL);
@@ -1836,13 +1912,22 @@ impl Rt {
         if let Some(Ok(dup)) = fds.first().map(OwnedFd::try_clone) {
             self.anchor_send(Msg::bare(Op::Watch), Some(dup));
         }
+        let relayed = match status {
+            Some((r, w)) => {
+                drop(w); // the relay holds the only write end
+                fds.push(r);
+                true
+            }
+            None => false,
+        };
         emit!(
-            "RK rt exec id={id} pid={} tty={tty} fds={} nondumpable_verified={}",
+            "RK rt exec id={id} pid={} tty={tty} fds={} nondumpable_verified={} exit_relay={}",
             msg.pid,
             fds.len(),
-            u8::from(msg.aux & launch::EXEC_NONDUMPABLE_VERIFIED != 0)
+            u8::from(msg.aux & launch::EXEC_NONDUMPABLE_VERIFIED != 0),
+            u8::from(relayed)
         );
-        Ok((msg.pid, fds))
+        Ok((msg.pid, fds, relayed))
     }
 
     /// Legacy `Attach`: one merged pipe read end receiving both stdout and
@@ -2185,6 +2270,28 @@ pub fn launcher_committed(
     }
 }
 
+/// Whether an exec session needs the launcher's exit-status relay: exactly when
+/// this rt does not trust `PIDFD_INFO_EXIT` (the probe saw no 6.15+ support, or
+/// `--exit-info fallback` forced the `< 6.15` path). On a probe-validated
+/// kernel the relay is never requested, so the classic launcher and the
+/// client's `PIDFD_INFO_EXIT` read stay exactly as they were.
+#[must_use]
+pub fn exec_wants_relay(support: crate::exitinfo::ExitInfoSupport) -> bool {
+    support != crate::exitinfo::ExitInfoSupport::Supported
+}
+
+/// `(read, write)` ends of an exec session's exit-status socket:
+/// `SOCK_SEQPACKET` (one atomic record; `MSG_NOSIGNAL` sends, so a closed
+/// reader is `EPIPE`, never `SIGPIPE`), both `CLOEXEC`.
+fn exec_status_socket() -> io::Result<(OwnedFd, OwnedFd)> {
+    Ok(rustix::net::socketpair(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )?)
+}
+
 /// Waits (bounded by `limit`) for a launcher to exit; a hung one is `SIGKILL`ed and
 /// reaped (`None`). It is our own unwaited child, so its pid cannot be recycled
 /// meanwhile.
@@ -2206,6 +2313,19 @@ fn reap_launcher(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The exec exit-status relay is selected by the same probe /
+    /// `--exit-info fallback` result as the container path: never on a
+    /// probe-validated 6.15+ kernel (the classic launcher and the client's
+    /// `PIDFD_INFO_EXIT` read stay unchanged), always otherwise.
+    #[test]
+    fn exec_relay_only_without_trusted_pidfd_info_exit() {
+        use crate::exitinfo::ExitInfoSupport as S;
+        assert!(!exec_wants_relay(S::Supported));
+        for s in [S::IoctlWithoutExit, S::NoIoctl, S::ProbeError] {
+            assert!(exec_wants_relay(s), "{s:?}");
+        }
+    }
 
     fn tmpdir(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!(

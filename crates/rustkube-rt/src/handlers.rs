@@ -674,6 +674,7 @@ impl Rt {
                 let r = self.exec_sized(id, argv, true, Some((rows, cols)));
                 self.finish_exec(i, req_id, true, true, r);
             }
+            req @ Request::ExecWithStatus { .. } => self.handle_exec_with_status(i, req_id, req),
             Request::ExecAck { exec_req_id } => self.handle_exec_ack(i, req_id, exec_req_id),
             Request::Attach(id) => match self.attach_legacy(&id) {
                 Ok(fd) => self.reply(i, req_id, Response::Ok, vec![fd]),
@@ -752,6 +753,33 @@ impl Rt {
         match res {
             Ok((pid, fds)) => {
                 self.reply_exec(i, req_id, Response::Exec { pid, tty }, fds, owned);
+            }
+            Err(e) => self.reply_result(i, req_id, Err(e)),
+        }
+    }
+
+    /// [`Request::ExecWithStatus`]: an owned exec (same `ExecAck` contract
+    /// as `ExecOwned`) whose reply may carry the exit-status socket last.
+    fn handle_exec_with_status(&mut self, i: usize, req_id: u32, req: Request) {
+        let Request::ExecWithStatus {
+            id,
+            argv,
+            tty,
+            rows,
+            cols,
+        } = req
+        else {
+            return;
+        };
+        let size = (rows > 0 && cols > 0).then_some((rows, cols));
+        match self.exec_with_status(id, argv, tty, size) {
+            Ok((pid, fds, exit_relay)) => {
+                let resp = Response::ExecWithStatus {
+                    pid,
+                    tty,
+                    exit_relay,
+                };
+                self.reply_exec(i, req_id, resp, fds, true);
             }
             Err(e) => self.reply_result(i, req_id, Err(e)),
         }
