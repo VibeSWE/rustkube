@@ -169,8 +169,6 @@ fn api_error(code: ErrorCode, message: &str) -> io::Error {
     io::Error::new(kind, ApiError(format!("{code}: {message}")))
 }
 
-/// `true` for an rt `Error` *answer* ([`api_error`]): a definitive outcome,
-/// unlike a transport failure.
 /// F-303: the container spec of the `AppArmor` capability probe
 /// ([`Client::apparmor_localhost_support`]). It names no container and no
 /// pod, so every rt refuses it (`id and pod_uid are required`, or earlier)
@@ -186,6 +184,8 @@ pub fn apparmor_probe_spec() -> ContainerSpec {
     }
 }
 
+/// `true` for an rt `Error` *answer* ([`api_error`]): a definitive outcome,
+/// unlike a transport failure.
 fn is_api_error(e: &io::Error) -> bool {
     e.get_ref()
         .and_then(|inner| inner.downcast_ref::<ApiError>())

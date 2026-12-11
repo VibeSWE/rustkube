@@ -22,17 +22,21 @@ fn localhost() -> AppArmorProfile {
     AppArmorProfile::Localhost(PROFILE.to_owned())
 }
 
-/// A pod whose `app` container requests `localhost/rk-test` next to a
-/// `plain` container without a profile.
-fn mixed_pod(name: &str) -> v1::Pod {
-    let mut app = container("app");
-    app.security_context = Some(Box::new(v1::SecurityContext {
+fn localhost_ctx() -> Option<Box<v1::SecurityContext>> {
+    Some(Box::new(v1::SecurityContext {
         app_armor_profile: Some(Box::new(v1::AppArmorProfile {
             type_: "Localhost".to_owned(),
             localhost_profile: Some(PROFILE.to_owned()),
         })),
         ..v1::SecurityContext::default()
-    }));
+    }))
+}
+
+/// A pod whose `app` container requests `localhost/rk-test` next to a
+/// `plain` container without a profile.
+fn mixed_pod(name: &str) -> v1::Pod {
+    let mut app = container("app");
+    app.security_context = localhost_ctx();
     pod(name, vec![app, container("plain")])
 }
 
@@ -291,5 +295,185 @@ async fn label_read_failures_are_retried_then_fail_closed() {
     )
     .await;
     h.rt.fail_apparmor_label_reads(0);
+    h.kubelet.shutdown().await;
+}
+
+/// Upgrades `h` over an older runtime that cannot apply `Localhost`
+/// profiles and that runs container `id` unconfined.
+async fn upgrade_over_skewed_runtime(h: &mut Harness, id: &str) {
+    h.kubelet.shutdown().await;
+    h.rt.set_localhost_apparmor(Some(LocalhostAppArmorSupport::Missing));
+    h.rt.set_apparmor_label(id, Some("unconfined"));
+    h.restart_kubelet().await;
+}
+
+/// The adopted, unconfined container `name` (ID `old`) was stopped and its
+/// replacement refused; once the runtime applies profiles a confined
+/// replacement runs.
+async fn stopped_then_confined_replacement(h: &Harness, uid: &str, name: &str, old: &str) {
+    wait_until(
+        "unconfined container stopped",
+        Duration::from_secs(60),
+        || {
+            h.has_event(
+                "AppArmorNotEnforced",
+                &format!("Container {name} is not confined"),
+            ) && h.has_event("Killing", &format!("Container {name} is not confined"))
+                && h.has_event(
+                    "Failed",
+                    "AppArmor profile localhost/rk-test cannot be applied",
+                )
+                && running(h, uid, name).is_none_or(|c| c.id != old)
+        },
+    )
+    .await;
+    let refused = exec_check(&*h.rt, old, &localhost())
+        .await
+        .expect_err("Localhost exec refused");
+    assert!(refused.contains("AppArmor"), "{refused}");
+    h.rt.set_localhost_apparmor(Some(LocalhostAppArmorSupport::Applies));
+    wait_until("confined replacement", Duration::from_secs(900), || {
+        running(h, uid, name).is_some_and(|c| c.id != old)
+    })
+    .await;
+    let new = running(h, uid, name).expect("replacement");
+    assert_eq!(
+        h.rt.container_config(&new.id)
+            .map(|c| c.security.apparmor_profile),
+        Some(localhost())
+    );
+}
+
+/// Kind "init (running)": a regular init container still running when the
+/// kubelet is upgraded over a skewed runtime is checked like an app
+/// container: stopped, then re-run confined.
+#[tokio::test(start_paused = true)]
+async fn skewed_runtime_stops_unconfined_running_init_container() {
+    let mut h = apparmor_harness().await;
+    h.rt.set_localhost_apparmor(Some(LocalhostAppArmorSupport::Applies));
+    let mut init = container("setup");
+    init.security_context = localhost_ctx();
+    let mut p = pod("init", vec![container("main")]);
+    p.spec.init_containers = vec![init];
+    let uid = h.create_pod(&p).metadata.uid;
+    wait_until("init running", Duration::from_secs(30), || {
+        running(&h, &uid, "setup").is_some()
+    })
+    .await;
+    let old = running(&h, &uid, "setup").expect("setup");
+    upgrade_over_skewed_runtime(&mut h, &old.id).await;
+    stopped_then_confined_replacement(&h, &uid, "setup", &old.id).await;
+    assert!(
+        running(&h, &uid, "main").is_none(),
+        "init still blocks main"
+    );
+    h.kubelet.shutdown().await;
+}
+
+/// Kind "sidecar" (restartable init container): stopped, then replaced
+/// confined, while the unprofiled app container keeps running.
+#[tokio::test(start_paused = true)]
+async fn skewed_runtime_stops_unconfined_sidecar() {
+    let mut h = apparmor_harness().await;
+    h.rt.set_localhost_apparmor(Some(LocalhostAppArmorSupport::Applies));
+    let mut proxy = container("proxy");
+    proxy.restart_policy = Some("Always".to_owned());
+    proxy.security_context = localhost_ctx();
+    let mut p = pod("side", vec![container("main")]);
+    p.spec.init_containers = vec![proxy];
+    let uid = h.create_pod(&p).metadata.uid;
+    wait_until("pod running", Duration::from_secs(30), || {
+        h.pod("side").is_some_and(|p| p.status.phase == "Running")
+            && running(&h, &uid, "main").is_some()
+    })
+    .await;
+    let old = running(&h, &uid, "proxy").expect("proxy");
+    let main = running(&h, &uid, "main").expect("main");
+    upgrade_over_skewed_runtime(&mut h, &old.id).await;
+    stopped_then_confined_replacement(&h, &uid, "proxy", &old.id).await;
+    assert_eq!(
+        running(&h, &uid, "main").map(|c| c.id),
+        Some(main.id),
+        "the unprofiled app container is untouched"
+    );
+    h.kubelet.shutdown().await;
+}
+
+/// Kind "ephemeral" (audit2 P1): a `kubectl debug` container requesting
+/// `Localhost` is verified on adopt like any other kind. Over a capable
+/// runtime it keeps running; over a skewed one it is stopped and, being
+/// one-shot, never replaced, and a `Localhost` exec into it is refused.
+#[tokio::test(start_paused = true)]
+async fn adopted_ephemeral_container_is_verified_and_never_replaced() {
+    let mut h = apparmor_harness().await;
+    h.rt.set_localhost_apparmor(Some(LocalhostAppArmorSupport::Applies));
+    let uid = h
+        .create_pod(&pod("web", vec![container("app")]))
+        .metadata
+        .uid;
+    wait_until("web running", Duration::from_secs(30), || {
+        h.pod("web").is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    let mut p = h.pod("web").expect("web");
+    p.spec.ephemeral_containers.push(v1::EphemeralContainer {
+        ephemeral_container_common: v1::EphemeralContainerCommon {
+            name: "debugger".to_owned(),
+            image: "registry.local/debug:1.0".to_owned(),
+            security_context: localhost_ctx(),
+            ..v1::EphemeralContainerCommon::default()
+        },
+        target_container_name: String::new(),
+    });
+    p.metadata.generation += 1;
+    h.api.force_update(&p).expect("add debugger");
+    wait_until("debugger running", Duration::from_secs(30), || {
+        running(&h, &uid, "debugger").is_some()
+    })
+    .await;
+    let dbg = running(&h, &uid, "debugger").expect("debugger");
+    let app = running(&h, &uid, "app").expect("app");
+
+    // Capable runtime: verified, kept.
+    h.restart_kubelet().await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(
+        running(&h, &uid, "debugger").map(|c| c.id),
+        Some(dbg.id.clone())
+    );
+    assert!(!h.has_event("AppArmorNotEnforced", ""));
+    exec_check(&*h.rt, &dbg.id, &localhost())
+        .await
+        .expect("verified exec");
+
+    // Skewed runtime: stopped, never replaced.
+    upgrade_over_skewed_runtime(&mut h, &dbg.id).await;
+    wait_until(
+        "unconfined debugger stopped",
+        Duration::from_secs(60),
+        || {
+            h.has_event("AppArmorNotEnforced", "Container debugger is not confined")
+                && h.has_event("Killing", "will not be restarted")
+                && running(&h, &uid, "debugger").is_none()
+        },
+    )
+    .await;
+    let refused = exec_check(&*h.rt, &dbg.id, &localhost())
+        .await
+        .expect_err("Localhost exec refused");
+    assert!(refused.contains("AppArmor"), "{refused}");
+    h.rt.set_localhost_apparmor(Some(LocalhostAppArmorSupport::Applies));
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    assert_eq!(
+        h.containers_named(&uid, "debugger").len(),
+        1,
+        "never replaced"
+    );
+    assert_eq!(h.ops_matching("start debugger").len(), 1);
+    assert_eq!(
+        running(&h, &uid, "app").map(|c| c.id),
+        Some(app.id),
+        "the pod's app container is untouched"
+    );
     h.kubelet.shutdown().await;
 }

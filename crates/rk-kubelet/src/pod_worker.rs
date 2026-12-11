@@ -3108,6 +3108,13 @@ impl<E: KubeletEnv> Worker<E> {
             };
             if cur.is_running() && ephemeral_field_path(&pod, &cur.name).is_some() {
                 self.st.post_started.insert(cur.id.clone());
+                // F-303: a `kubectl debug` container is checked like any
+                // other kind (it never gets probes either way).
+                if let Ok(crate::runtime::AppArmorProfile::Localhost(_)) =
+                    crate::apparmor::resolve_by_name(&pod, &cur.name)
+                {
+                    self.st.confinement_pending.insert(cur.id.clone());
+                }
                 continue;
             }
             let Some((spec, init)) = find_spec(&pod, &cur.name) else {
@@ -3214,9 +3221,11 @@ impl<E: KubeletEnv> Worker<E> {
 
     /// F-303: checks each adopted running container that requests a
     /// `Localhost` `AppArmor` profile against the runtime's report of its
-    /// init process's label. A verified one resumes probing; a mismatched
-    /// or unverifiable one is marked for replacement by
-    /// [`Self::kill_for_restart`] (fail closed).
+    /// init process's label, whatever its kind (regular, init, sidecar or
+    /// ephemeral). A verified one resumes probing (an ephemeral one has
+    /// none); a mismatched or unverifiable one is marked for
+    /// [`Self::kill_for_restart`] (fail closed): replaced through a confined
+    /// create, or for an ephemeral container stopped and never replaced.
     async fn verify_adopted_confinement(&mut self, groups: &HashMap<String, Incarnations>) {
         if self.st.confinement_pending.is_empty() {
             return;
@@ -3232,12 +3241,16 @@ impl<E: KubeletEnv> Worker<E> {
             else {
                 continue;
             };
-            let Some((spec, init)) = find_spec(&pod, &cur.name) else {
-                continue;
+            // `None`: an ephemeral container (never probed, never replaced).
+            let found = find_spec(&pod, &cur.name).map(|(spec, init)| (spec.clone(), init));
+            let fp = match &found {
+                Some((spec, init)) => field_path(spec, *init),
+                None => match ephemeral_field_path(&pod, &cur.name) {
+                    Some(fp) => fp,
+                    None => continue,
+                },
             };
-            let spec = spec.clone();
-            let requested =
-                crate::apparmor::resolve(&pod, &cur.name, spec.security_context.as_deref());
+            let requested = crate::apparmor::resolve_by_name(&pod, &cur.name);
             let verdict = match &requested {
                 Ok(r) => crate::apparmor::adopt_verdict(&*self.sh.deps.runtime, &cur.id, r).await,
                 Err(why) => crate::apparmor::AdoptVerdict::Stop(why.clone()),
@@ -3245,6 +3258,9 @@ impl<E: KubeletEnv> Worker<E> {
             let why = match verdict {
                 crate::apparmor::AdoptVerdict::Keep => {
                     self.st.confinement_tries.remove(&cur.id);
+                    let Some((spec, _)) = &found else {
+                        continue;
+                    };
                     let full_id = format!("{}{}", crate::status::CONTAINER_ID_PREFIX, cur.id);
                     let prev = pod
                         .status
@@ -3252,7 +3268,7 @@ impl<E: KubeletEnv> Worker<E> {
                         .iter()
                         .chain(&pod.status.container_statuses)
                         .find(|s| s.container_id == full_id);
-                    self.start_adopted_probes(cur, &spec, prev, now_ns);
+                    self.start_adopted_probes(cur, spec, prev, now_ns);
                     continue;
                 }
                 crate::apparmor::AdoptVerdict::Retry(why) => {
@@ -3278,7 +3294,7 @@ impl<E: KubeletEnv> Worker<E> {
                 &why,
             );
             self.record(
-                &field_path(&spec, init),
+                &fp,
                 EventType::Warning,
                 reason::APPARMOR_NOT_ENFORCED,
                 &format!(
@@ -3291,6 +3307,35 @@ impl<E: KubeletEnv> Worker<E> {
         }
     }
 
+    /// F-303: stops an adopted ephemeral container that is not (provably)
+    /// confined by its requested `Localhost` profile. Ephemeral containers
+    /// are one-shot, so it is never replaced ([`Self::sync_ephemeral`]
+    /// skips an exited incarnation).
+    async fn stop_unconfined_ephemeral(&self, pod: &v1::Pod, cur: &ContainerInfo, why: &str) {
+        let msg = format!(
+            "Container {} is not confined by its requested AppArmor profile ({why}), \
+             will not be restarted",
+            cur.name
+        );
+        self.sh.probes.stop(&cur.id);
+        let host = self.probe_host();
+        let _stopped = kill_container(
+            &self.sh,
+            pod,
+            cur,
+            &msg,
+            &host,
+            Kill {
+                stop: Stop::Graceful {
+                    deadline: Instant::now() + pod_grace(pod),
+                    hooks: false,
+                },
+                ordering: None,
+            },
+        )
+        .await;
+    }
+
     /// Kills running containers that must be recreated: a failed liveness /
     /// startup probe, or a spec (image) change. `true` if any was killed.
     async fn kill_for_restart(&mut self, groups: &HashMap<String, Incarnations>) -> bool {
@@ -3301,6 +3346,10 @@ impl<E: KubeletEnv> Worker<E> {
                 continue;
             };
             let Some((spec, _)) = find_spec(&pod, &cur.name) else {
+                if let Some(why) = self.st.confinement_failed.remove(&cur.id) {
+                    self.stop_unconfined_ephemeral(&pod, cur, &why).await;
+                    killed = true;
+                }
                 continue;
             };
             let changed = self
