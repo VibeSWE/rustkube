@@ -33,9 +33,16 @@
 #![deny(clippy::indexing_slicing)]
 #![warn(missing_docs)]
 
+pub mod elect;
 pub mod ipam;
+pub mod liveness;
+pub mod mode;
+pub mod nodeip;
 pub mod pool;
 pub mod svc;
 
 pub use ipam::{AllocError, FamilyPolicy, Ipam, PoolUsage, PortKey, Protocol, Request, SvcKey};
+pub use liveness::Liveness;
+pub use mode::LbMode;
+pub use nodeip::{NodeView, PortBook, PortError};
 pub use pool::{DEFAULT_POOL, Family, IpRange, Pool, PoolError, PoolSet};
