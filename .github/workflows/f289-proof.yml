@@ -1,0 +1,331 @@
+# F-289 verify r5 (branch-only, never lands), toolchain 1.100.1.
+#   lint/test/msrv  rt + kubelet-rt + rk-kubelet at FIX
+#   uctl            CTL: apparmor_default_profile_matrix red (unset -> no default)
+#   e2e (fix|ctl)   rt e2e apparmor_profile_enforced as root, RK_REQUIRE_APPARMOR=1:
+#                   FIX prints "RK e2e default_profile ok"; CTL is refused (profile not loaded)
+#   bytes           gate builds of FIX and NOPRELOAD (r1 code: no kubelet preload); rc12 release
+#                   bytes reused from the verifier's run (sha256 pinned)
+#   parity          rustkube-default == containerd v2.3.7-k3s1 (K3s v1.37.2+k3s1) template rendered by
+#                   its own Go text/template on the same host, byte for byte
+#   fixture         F-294 fixture: rollback FIX->rc12 and upgrade rc12->FIX, selfexe + siblings,
+#                   late_pod label checked; upgrade rc12->NOPRELOAD must fail late_pod
+name: F-289 proof
+
+on:
+  push:
+    branches: ["t3/f289-gha-verify*"]
+
+permissions:
+  contents: read
+  actions: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  FIX: 98a66b43f4ac42965979e2d5a0d0c3ffdfdd61f8
+  CTL: fd8bf1d6aeef1431b778aae09e12dd8839c2ac99
+  NOPRELOAD: 7ca635950a18d5c16e4781cd123e7297038efb8a
+  RC12_RUN: "48755648569"
+  RC12_SHA256: 33a3e91c112b83bd07e37768814e42e59358a7fe8130f03af374c79de5c4f62d
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [lint, test, msrv, uctl]
+    name: ${{ matrix.leg }}
+    env:
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: |
+          case "${{ matrix.leg }}" in uctl) r=$CTL ;; *) r=$FIX ;; esac
+          git checkout -q "$r" && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.leg == 'msrv'
+        with:
+          toolchain: "1.85.0"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - run: rustup default 1.100.1; rustc --version
+      - name: rustfmt + xtask ci-fast + clippy
+        if: matrix.leg == 'lint'
+        run: |
+          cargo fmt --all -- --check
+          cargo --locked xtask ci-fast --ledger conformance/ledger.toml
+          cargo clippy --locked -p rustkube-rt -p rustkube-kubelet-rt -p rk-kubelet --no-deps --all-targets -- -D warnings
+          python3 -m py_compile tools/f294-rt-rollback-fixture/fixture.py
+      - name: tests
+        if: matrix.leg == 'test'
+        run: |
+          cargo nextest run --locked -p rustkube-rt -p rustkube-kubelet-rt -p rk-kubelet --no-fail-fast 2>&1 | tee gate.txt
+          rc="${PIPESTATUS[0]}"
+          grep -hE '^\s+FAIL \[' gate.txt | sort -u || true
+          grep -h Summary gate.txt
+          for t in host_supports_mirrors_containerd clean_profile_name_matches_containerd default_profile_is_containerds_template default_profile_loads_only_when_missing default_profile_name_is_a_valid_profile_name apparmor_default_profile_matrix; do
+            grep -qE "^\s+PASS .*$t\$" gate.txt || { echo "$t did not pass"; exit 1; }
+          done
+          test "$rc" -eq 0
+      - name: MSRV 1.85.0
+        if: matrix.leg == 'msrv'
+        run: cargo +1.85.0 check --locked -p rustkube-rt -p rustkube-kubelet-rt -p rk-kubelet --all-targets
+      - name: unit control (the matrix test must fail on the unset -> default row)
+        if: matrix.leg == 'uctl'
+        run: |
+          set +e
+          cargo nextest run --locked -p rustkube-kubelet-rt --no-fail-fast -E 'test(/apparmor_default_profile_matrix/)' 2>&1 | tee ctl.txt
+          grep -nE '^\s+(PASS|FAIL) |panicked|assertion|left:|right:' ctl.txt | head -20
+          grep -qE '^\s+FAIL .*apparmor_default_profile_matrix$' ctl.txt || { echo "matrix test did not fail"; exit 1; }
+          grep -qE 'rustkube-default' ctl.txt || { echo "not red on the default profile"; exit 1; }
+          echo "unit control red for the right reason"
+
+  e2e:
+    name: root e2e ${{ matrix.side }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [fix, ctl]
+    env:
+      CARGO_BUILD_JOBS: "4"
+      CARGO_TARGET_DIR: /var/tmp/rk-target
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: |
+          case "${{ matrix.side }}" in ctl) r=$CTL ;; *) r=$FIX ;; esac
+          git checkout -q "$r" && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Venue
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q busybox-static apparmor
+          sudo install -d -m 0755 -o "$(id -u)" -g "$(id -g)" "$CARGO_TARGET_DIR"
+          [ ! -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] || sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          cat /sys/module/apparmor/parameters/enabled; ls -l /sbin/apparmor_parser; echo "container=${container:-}"
+          sudo grep -c . /sys/kernel/security/apparmor/profiles
+      - name: apparmor_profile_enforced as root (RK_REQUIRE_APPARMOR=1)
+        run: |
+          set +e
+          cargo nextest run --locked -p rustkube-rt --test e2e --no-run
+          sudo -E env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
+            "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "CARGO_TARGET_DIR=$CARGO_TARGET_DIR" \
+            RK_REQUIRE_PRIVILEGED=1 RK_RT_REQUIRE_E2E=1 RK_REQUIRE_APPARMOR=1 \
+            unshare -m --propagation private \
+            cargo nextest run --locked --offline -p rustkube-rt --test e2e --no-fail-fast --no-capture \
+              --test-threads 1 -E 'test(/apparmor_profile_enforced/)' > e2e.raw 2>&1
+          rc=$?
+          sed 's/\x1b\[[0-9;]*m//g' e2e.raw > e2e.log
+          grep -E 'RK e2e|PASS \[|FAIL \[|panicked|not loaded|apparmor' e2e.log | head -30
+          sudo grep -E 'rustkube-default' /sys/kernel/security/apparmor/profiles || echo "rustkube-default not loaded"
+          if [ "${{ matrix.side }}" = fix ]; then
+            test $rc -eq 0 && grep -q 'RK e2e default_profile ok: rustkube-default (enforce)' e2e.log \
+              && grep -q 'RK e2e apparmor_profile_enforced ok' e2e.log
+          else
+            test $rc -ne 0 && grep -qE "rustkube-default" e2e.log && echo "control red on the default profile"
+          fi
+
+  parity:
+    name: profile parity vs containerd v2.3.7-k3s1
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_BUILD_JOBS: "4"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git checkout -q "$FIX" && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+          cache: false
+      - name: Venue (AppArmor userspace)
+        run: |
+          sudo apt-get update -qq && sudo apt-get install -y -qq apparmor >/dev/null
+          ls /etc/apparmor.d/abi/ /etc/apparmor.d/tunables/global /etc/apparmor.d/abstractions/base
+          cat /proc/self/attr/current; echo
+      - name: containerd's own rendering (k3s-io/containerd v2.3.7-k3s1 contrib/apparmor/template.go)
+        run: |
+          set -euo pipefail
+          mkdir -p parity/go && cd parity
+          git clone -q --depth 1 --branch v2.3.7-k3s1 --filter=blob:none --sparse https://github.com/k3s-io/containerd kcd
+          (cd kcd && git sparse-checkout set --no-cone /contrib/apparmor/template.go /go.mod && git log --oneline -1)
+          sed 's/^package apparmor$/package main/' kcd/contrib/apparmor/template.go > go/template.go
+          printf '%s\n' 'package main' '' 'import "os"' '' 'func main() {' \
+            '	p, err := loadData(os.Args[1])' '	if err != nil {' '		panic(err)' '	}' \
+            '	if err := generate(p, os.Stdout); err != nil {' '		panic(err)' '	}' '}' > go/main.go
+          logv=$(awk '$1 == "github.com/containerd/log" {print $2; exit}' kcd/go.mod)
+          cd go && go mod init parity >/dev/null 2>&1 && go get "github.com/containerd/log@${logv:-v0.1.0}" >/dev/null 2>&1 && go mod tidy >/dev/null 2>&1
+          go run . rustkube-default > ../go.txt
+          go run . cri-containerd.apparmor.d > ../go-cri.txt
+          wc -c ../go.txt ../go-cri.txt
+      - name: rustkube-default as rt generates it on this host
+        run: |
+          set -euo pipefail
+          RK_DUMP_DEFAULT_PROFILE="$PWD/parity/rust.txt" cargo nextest run --locked -p rustkube-rt --lib \
+            -E 'test(/default_profile_is_containerds_template/)' --no-capture
+          wc -c parity/rust.txt
+      - name: byte-for-byte equal; vs cri-containerd.apparmor.d only the profile name differs
+        run: |
+          set -euo pipefail
+          cd parity
+          echo "---- rustkube-default (rt) ----"; cat rust.txt
+          if cmp go.txt rust.txt; then echo "PARITY OK: byte-identical to containerd v2.3.7-k3s1's rendering"; else
+            diff -u go.txt rust.txt; echo "::error::rustkube-default differs from containerd's rendering"; exit 1; fi
+          echo "---- diff vs containerd's own cri-containerd.apparmor.d ----"
+          diff -u go-cri.txt rust.txt | tee name.diff || true
+          if grep -E '^[-+][^-+]' name.diff | grep -vE 'cri-containerd\.apparmor\.d|rustkube-default' ; then
+            echo "::error::a difference other than the profile name"; exit 1; fi
+          echo "only the profile name differs"
+          sudo apparmor_parser -Q -K rust.txt && echo "apparmor_parser accepts it"
+
+  bytes:
+    name: bytes ${{ matrix.side }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [fix, nopreload, rc12]
+    steps:
+      - name: rc12 bin artifacts of run ${{ env.RC12_RUN }}
+        if: matrix.side == 'rc12'
+        uses: actions/download-artifact@v4
+        with:
+          pattern: "*-bin-*"
+          path: reuse
+          run-id: ${{ env.RC12_RUN }}
+          github-token: ${{ github.token }}
+      - name: Pick the rc12 file by sha256
+        if: matrix.side == 'rc12'
+        run: |
+          set -euo pipefail
+          find reuse -name '*.tar.xz' -print0 | while IFS= read -r -d '' t; do mkdir -p "$t.d"; tar -C "$t.d" -xJf "$t"; done
+          hit=$(find reuse -type f -size +1M -exec sha256sum {} + | awk -v w="$RC12_SHA256" '$1 == w && h == "" {h = $2} END {print h}')
+          [ -n "$hit" ] || { echo "::error::no file with sha256 $RC12_SHA256"; find reuse -type f | head; exit 1; }
+          mkdir -p kit && cp "$hit" kit/rustkube
+      - name: Free runner disk
+        if: matrix.side != 'rc12'
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL; df -h /
+      - uses: actions/checkout@v4
+        if: matrix.side != 'rc12'
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.side != 'rc12'
+        with:
+          toolchain: "1.100.1"
+      - name: gate build
+        if: matrix.side != 'rc12'
+        run: |
+          set -euo pipefail
+          case "${{ matrix.side }}" in nopreload) r=$NOPRELOAD ;; *) r=$FIX ;; esac
+          git checkout -q "$r" && git log --oneline -1
+          sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler >/dev/null
+          CARGO_INCREMENTAL=0 cargo build --locked --profile gate -p rustkube --bin rustkube
+          mkdir -p kit && cp target/gate/rustkube kit/rustkube
+      - run: (cd kit && sha256sum rustkube | tee SHA256SUMS)
+      - uses: actions/upload-artifact@v4
+        with:
+          name: f289-bin-${{ matrix.side }}
+          path: kit
+          retention-days: 5
+
+  fixture:
+    name: fixture ${{ matrix.id }}
+    needs: bytes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {id: rollback-selfexe, mode: selfexe, new: fix, old: rc12, plain: "rustkube-default (enforce)", late: "unconfined", expect: ""}
+          - {id: upgrade-selfexe, mode: selfexe, new: rc12, old: fix, plain: "unconfined", late: "rustkube-default (enforce)", expect: ""}
+          - {id: rollback-siblings, mode: siblings, new: fix, old: rc12, plain: "rustkube-default (enforce)", late: "unconfined", expect: ""}
+          - {id: upgrade-siblings, mode: siblings, new: rc12, old: fix, plain: "unconfined", late: "rustkube-default (enforce)", expect: ""}
+          - {id: upgrade-nopreload-ctl, mode: selfexe, new: rc12, old: nopreload, plain: "unconfined", late: "rustkube-default (enforce)", expect: "report"}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.FIX }}
+      - uses: actions/download-artifact@v4
+        with:
+          name: f289-bin-${{ matrix.new }}
+          path: kit/new
+      - uses: actions/download-artifact@v4
+        with:
+          name: f289-bin-${{ matrix.old }}
+          path: kit/old
+      - run: |
+          set -euo pipefail
+          for s in new old; do (cd kit/$s && sha256sum -c SHA256SUMS); chmod 0755 kit/$s/rustkube; done
+          [ "${{ matrix.new }}" != rc12 ] || [ "$(cut -c1-64 kit/new/SHA256SUMS)" = "$RC12_SHA256" ]
+          [ "${{ matrix.old }}" != rc12 ] || [ "$(cut -c1-64 kit/old/SHA256SUMS)" = "$RC12_SHA256" ]
+      - name: Venue (AppArmor on, docker off, CNI plugins, static busybox)
+        run: |
+          set -euo pipefail
+          sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq containernetworking-plugins apparmor busybox-static >/dev/null
+          [ ! -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] || sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo swapoff -a
+          [ "$(cat /sys/module/apparmor/parameters/enabled)" = Y ]
+          br=$(dpkg -L containernetworking-plugins | grep -E '/bridge$' | head -1); [ -n "$br" ]
+          echo "CNI_BIN_DIR=$(dirname "$br")" >> "$GITHUB_ENV"
+          read -r url sum < <(jq -r '.kubectl["1.37"].artifacts["linux/amd64"] | "\(.url) \(.sha256)"' tools/kubectl-skew-harness/versions.json)
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/kubectl" "$url"
+          echo "$sum  $RUNNER_TEMP/kubectl" | sha256sum -c --quiet
+          chmod 0755 "$RUNNER_TEMP/kubectl"
+      - name: Run the fixture
+        run: |
+          set +e
+          sudo python3 tools/f294-rt-rollback-fixture/fixture.py run --mode "${{ matrix.mode }}" \
+            --kubectl "$RUNNER_TEMP/kubectl" --new "$PWD/kit/new/rustkube" \
+            --old "$PWD/kit/old/rustkube" --work /var/lib/rk-f294 --cni-bin-dir "$CNI_BIN_DIR" \
+            --late-pod-label "${{ matrix.late }}" --plain-label "${{ matrix.plain }}" --expect-fail "${{ matrix.expect }}" 2>&1 | tee report.txt
+          rc="${PIPESTATUS[0]}"
+          sed -n '/==== F-294 report ====/,/^---- /p' report.txt
+          tail -n 1 report.txt
+          if [ "${{ matrix.expect }}" = report ]; then
+            grep -q '^CASE late_pod FAIL' report.txt && grep -A1 '^CASE late_pod FAIL' report.txt | grep -q 'not Running' \
+              && echo "control: late_pod refused without the kubelet preload" || { echo "control did not fail late_pod for the right reason"; exit 1; }
+          else
+            exit "$rc"
+          fi
+      - name: Logs
+        if: always()
+        run: |
+          mkdir -p "$RUNNER_TEMP/logs"; cp report.txt "$RUNNER_TEMP/logs/" || true
+          sudo sh -c "cp /var/lib/rk-f294/server-*.log /var/lib/rk-f294/data/rustkube-rt.log $RUNNER_TEMP/logs/ 2>/dev/null; chmod -R a+r $RUNNER_TEMP/logs" || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: f289-report-${{ matrix.id }}
+          path: ${{ runner.temp }}/logs
+          retention-days: 7
