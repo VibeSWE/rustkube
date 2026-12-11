@@ -42,7 +42,14 @@ Cases (7):
                   in force (checked again) and is reported Running, or it is down, NOT reported
                   Running, and the rt log names its container id as unreadable / quarantined / refused.
 
-Usage (root): fixture.py run --mode selfexe|siblings --new <rustkube N+1> --old <rustkube N>
+F-303 (RC12-02) mode `upgrade`, the shipped single binary going FORWARD: N = --old (e.g. rc11) runs a
+plain pod and the Localhost-AppArmor pod; the server detaches; <W>/bin/rustkube is replaced by N+1 =
+--new (the candidate), which must ADOPT the running runtime. Within CONVERGE s the apparmor pod must be
+Running+ready with every live container process in its requested profile (enforce), and a NEW
+`kubectl exec` must run in that profile too (a refused exec fails). Cases (4): adopt, node_ready,
+apparmor_running, apparmor_exec. Per-RC gate from rc13 (candidate over the previous RC).
+
+Usage (root): fixture.py run --mode selfexe|siblings|upgrade --new <rustkube N+1> --old <rustkube N>
                              --work <fresh root-owned dir> --cni-bin-dir <dir> --kubectl <kubectl>
                              [--busybox <static busybox>] [--expect-fail a,b|report]
 Exit: 0 verdict matches the expectation, 1 mismatch, 2 setup error (no verdict).
@@ -83,6 +90,12 @@ EXEC_WAIT = 20.0
 CASES = ("adopt", "journal_open", "node_ready", "plain_survives", "privileged", "procmount",
          "apparmor")
 FEATURES = ("privileged", "procmount", "apparmor")
+UPGRADE_CASES = ("adopt", "node_ready", "apparmor_running", "apparmor_exec")
+CONVERGE = 120.0
+
+
+def cases_for(mode):
+    return UPGRADE_CASES if mode == "upgrade" else CASES
 # How an rt that cannot fully read a journaled container must name it (F-293 contract).
 REFUSAL_RE = r"(?i)unreadable|quarantin|refus"
 # Upstream e2e_node's deny-write profile (test/e2e_node/apparmor_test.go), renamed.
@@ -98,6 +111,10 @@ profile {PROFILE} flags=(attach_disconnected) {{
 
 class SetupError(Exception):
     pass
+
+
+class _Done(Exception):
+    """The upgrade mode's early exit from the shared setup block."""
 
 
 def log(msg):
@@ -703,6 +720,64 @@ def run_selfexe(v, pids, sampler, results):
         f"[cold] plain not Running+ready under a live rt N: {json.dumps(cs)[:300]}"])
 
 
+def run_upgrade(v, pids, results):
+    """F-303: N+1 adopts the runtime N started; the AppArmor profile must hold for the running
+    container and a new exec."""
+    log(f"[upgrade] on N: apparmor pid={pids['apparmor']} {attrs(pids['apparmor'])}")
+    rc = v.stop_server()
+    rp = runtime_procs()
+    log(f"server N stopped rc={rc} (detach); runtime {rp}")
+    if len(rp["anchor"]) != 1 or len(rp["rt"]) != 1:
+        raise SetupError(f"runtime did not survive the server's detach: {rp}\n"
+                         + "\n".join(v.tail(v.server_log, 30)))
+    v.install("new")
+    server_err = v.start_server("new")
+    now = runtime_procs()
+    reasons = [server_err] if server_err else []
+    if now["anchor"] != rp["anchor"]:
+        reasons.append(f"anchor changed {rp['anchor']} -> {now['anchor']} (a fresh spawn, not adopted)")
+    adopted = v.tail(v.server_log, 1, r"adopted the running runtime")
+    if not adopted:
+        reasons.append("server N+1 logged no `adopted the running runtime`")
+    results["adopt"] = (not reasons, reasons or [
+        f"anchor pid {rp['anchor'][0]} adopted by server N+1 (rt now {now['rt']}, sides "
+        f"{[v.side(p) for p in now['rt']]}); " + "; ".join(adopted)])
+    results["node_ready"] = node_ready_check(v, server_err)
+    # The running container: Running+ready and every live process in the profile, within CONVERGE.
+    t0 = time.monotonic()
+    last = None
+    while True:
+        mains = scan_markers()[0]["apparmor"]
+        live = [(q, attrs(q)) for q in mains]
+        live = [(q, a) for q, a in live if a is not None]
+        running, cs = container_status(v.api.pod("apparmor") if v.api else None)
+        bad = [f"pid={q} {field_ok('apparmor', a)}" for q, a in live if field_ok("apparmor", a)]
+        last = (running, [q for q, _ in live], bad, cs)
+        if running and live and not bad:
+            break
+        if time.monotonic() - t0 > CONVERGE:
+            break
+        time.sleep(1)
+    running, qs, bad, cs = last
+    el = time.monotonic() - t0
+    reasons = []
+    if not running:
+        reasons.append(f"apparmor pod not Running+ready {el:.0f}s after the upgrade: {json.dumps(cs)[:300]}")
+    if not qs:
+        reasons.append("no live apparmor container process")
+    reasons += [f"container {b}" for b in bad]
+    same = qs == [pids["apparmor"]]
+    results["apparmor_running"] = (not reasons, reasons or [
+        f"container pid={qs} in {PROFILE} (enforce) after {el:.0f}s "
+        f"({'the adopted process' if same else 'restarted, was pid ' + str(pids['apparmor'])}), "
+        f"restartCount={cs.get('restartCount')}"])
+    ok, note = exec_probe(v, "apparmor")
+    if note.startswith("exec refused"):
+        ok = False
+        note = f"a new exec was refused: {note}"
+    results["apparmor_exec"] = (ok, [note])
+
+
 def cleanup(v):
     try:
         v.stop_server(30)
@@ -721,9 +796,10 @@ def main_run(args):
         if not os.access(b, os.X_OK):
             print(f"F294_RESULT SETUP_ERROR not executable: {b}")
             return 2
+    cases = cases_for(args.mode)
     want = [] if args.expect_fail == "report" else sorted(x for x in args.expect_fail.split(",") if x)
-    if any(w not in CASES for w in want):
-        print(f"F294_RESULT SETUP_ERROR unknown expect_fail ids {want} (cases: {','.join(CASES)})")
+    if any(w not in cases for w in want):
+        print(f"F294_RESULT SETUP_ERROR unknown expect_fail ids {want} (cases: {','.join(cases)})")
         return 2
     # The kubelet refuses pod dirs below a directory another user can write to (a runner's home):
     # the work dir must be a fresh root-owned path such as /var/lib/rk-f294.
@@ -740,23 +816,31 @@ def main_run(args):
         sh([sys.executable, "-I", OCI, "build", "--busybox", args.busybox, "--out", img])
         reg = subprocess.Popen([sys.executable, "-I", OCI, "serve", "--dir", img, "--port",
                                 str(REG_PORT)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
-        v.install("new")
-        err = v.start_server("new")
+        up = args.mode == "upgrade"
+        first = "old" if up else "new"
+        pods = ["plain", "apparmor"] if up else list(PODS)
+        v.install(first)
+        err = v.start_server(first)
         if err:
             raise SetupError(err + "\n" + "\n".join(v.tail(v.server_log, 40)))
-        for c, body in PODS.items():
-            code, resp = v.api.req("POST", "/api/v1/namespaces/default/pods", body)
+        for c in pods:
+            code, resp = v.api.req("POST", "/api/v1/namespaces/default/pods", PODS[c])
             if code != 201:
-                raise SetupError(f"create pod {c} on N+1 -> {code}: {resp}")
-        pids = wait_pods_running(v, list(PODS))
+                raise SetupError(f"create pod {c} on {first} -> {code}: {resp}")
+        pids = wait_pods_running(v, pods)
         if "__pending__" in pids:
-            raise SetupError(f"pods not Running on N+1: {json.dumps(pids['__pending__'])[:1500]}")
+            raise SetupError(f"pods not Running on {first}: {json.dumps(pids['__pending__'])[:1500]}")
         v.note_cids()
+        if up:
+            run_upgrade(v, pids, results)
+            raise _Done()
         baseline(v, pids)
         log(f"N+1 baseline OK: {pids} cids={v.cids}")
         sampler = Sampler(pids["plain"])
         sampler.start()
         (run_selfexe if args.mode == "selfexe" else run_siblings)(v, pids, sampler, results)
+    except _Done:
+        pass
     except SetupError as e:
         log(f"SETUP ERROR: {e}")
         for path in (v.server_log, v.rt_log):
@@ -771,11 +855,11 @@ def main_run(args):
         if reg:
             reg.kill()
 
-    failed = [c for c in CASES if c in results and not results[c][0]]
-    ran = sum(1 for c in CASES if c in results)
-    summary = f"mode={args.mode} ran={ran}/{len(CASES)} failed={','.join(failed) or '-'}"
+    failed = [c for c in cases if c in results and not results[c][0]]
+    ran = sum(1 for c in cases if c in results)
+    summary = f"mode={args.mode} ran={ran}/{len(cases)} failed={','.join(failed) or '-'}"
     print("\n==== F-294 report ====", flush=True)
-    for c in CASES:
+    for c in cases:
         if c in results:
             ok, reasons = results[c]
             print(f"CASE {c} {'PASS' if ok else 'FAIL'}" + "".join(f"\n    {r}" for r in reasons))
@@ -783,7 +867,7 @@ def main_run(args):
             print(f"CASE {c} NOT RUN")
     for path in (v.server_log, v.rt_log):
         print(f"---- {path} (tail) ----\n" + "\n".join(v.tail(path, 40)), flush=True)
-    if ran != len(CASES):
+    if ran != len(cases):
         print(f"F294_RESULT INCOMPLETE {summary}")
         return 2
     if args.expect_fail == "report":
@@ -801,7 +885,7 @@ def main():
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
-    r.add_argument("--mode", choices=("selfexe", "siblings"), required=True)
+    r.add_argument("--mode", choices=("selfexe", "siblings", "upgrade"), required=True)
     r.add_argument("--new", required=True, help="binary N+1 (writes the journal)")
     r.add_argument("--old", required=True, help="binary N (rolled back to)")
     r.add_argument("--work", required=True)

@@ -10,6 +10,8 @@
 #   mode              "selfexe" (default; the shipped single binary: package replacement, server N adopts the
 #                     N+1 runtime (skew leg), then the anchor dies and a fresh rt N opens the N+1 journal (cold
 #                     leg)) or "siblings" (stress: --runtime-bin-dir, rt N replays under the live N+1 anchor);
+#                     or "upgrade" (F-303, per-RC gate from rc13: N starts a Localhost-AppArmor pod, the
+#                     candidate N+1 adopts the runtime; the running container and a new exec must be confined);
 #   *_sha / *_sha256  commit and rustkube sha256 of N+1 (new) and N (old). Bytes are an RC reproduce (release,
 #                     --locked, rustc 1.100.1 as root, CARGO_HOME=/root/.cargo, CARGO_INCREMENTAL=0, as in
 #                     f285-forward-fixture.yml) that FAILS unless the binary's sha256 matches;
@@ -59,7 +61,7 @@ on:
         required: false
         default: ""
       mode:
-        description: "selfexe (the gate) or siblings (stress)"
+        description: "selfexe (the gate), siblings (stress) or upgrade (F-303: N+1 adopts N, AppArmor)"
         required: false
         default: "selfexe"
 
@@ -97,7 +99,7 @@ jobs:
             and (.new_sha|test("^[0-9a-f]{40}$")) and (.old_sha|test("^[0-9a-f]{40}$"))
             and (.new_sha256|test("^[0-9a-f]{64}$")) and (.old_sha256|test("^[0-9a-f]{64}$"))
             and (.new_from_run|test("^[0-9]*$")) and (.old_from_run|test("^[0-9]*$"))
-            and (.mode|test("^(selfexe|siblings)$"))
+            and (.mode|test("^(selfexe|siblings|upgrade)$"))
             and (.expect_fail|test("^(report|[a-z_]+(,[a-z_]+)*)?$")))
             and ([.[].id] | length == (unique | length))' >/dev/null \
             || { echo "::error::invalid run entries: $runs"; exit 1; }
