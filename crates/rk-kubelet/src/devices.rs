@@ -312,12 +312,12 @@ impl DeviceManager {
         names
             .into_iter()
             .filter(|n| is_extended_resource_name(n))
-            .map(|n| match self.plugins.resource(&n) {
+            .filter_map(|n| match self.plugins.resource(&n) {
                 Some(r) => {
                     let alloc = if r.usable { r.healthy.len() } else { 0 };
-                    (n, r.capacity.max(alloc), alloc)
+                    Some((n, r.healthy.len(), alloc))
                 }
-                None => (n, 0, 0),
+                None => None,
             })
             .collect()
     }
