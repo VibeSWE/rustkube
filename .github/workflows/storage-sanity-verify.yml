@@ -76,6 +76,7 @@ jobs:
       - name: The new test fails
         env:
           CARGO_BUILD_JOBS: "2"
+          CARGO_TERM_COLOR: never
         run: |
           set +e
           TEST=single_node_single_writer_publishes_at_one_target
