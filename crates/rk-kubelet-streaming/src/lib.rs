@@ -10,6 +10,7 @@
 //!  GET  /metrics/resource                           stats::encode       (get nodes/metrics)
 //!  GET|POST /stats/summary                          summary::encode_summary (get|create nodes/stats)
 //!  GET  /healthz                                    "ok"                (get nodes/healthz, fallback get nodes/proxy)
+//!  GET  /configz                                    KubeletServer::with_configz (get nodes/configz, fallback get nodes/proxy)
 //! ```
 //!
 //! * **Zero trust** ([`auth`]): every request is authenticated (mTLS client certificate

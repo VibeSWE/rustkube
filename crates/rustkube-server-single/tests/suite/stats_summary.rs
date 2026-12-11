@@ -40,11 +40,11 @@ use super::{
     wait_for_pod_running, wait_until,
 };
 
-const NODE: &str = "stats-node";
+pub(super) const NODE: &str = "stats-node";
 
 /// One `GET` on the kubelet endpoint at `addr` (serving certificate verified
 /// against the cluster CA for `NODE`) with an optional bearer token.
-async fn kubelet_get(
+pub(super) async fn kubelet_get(
     addr: SocketAddr,
     ca_pem: &str,
     path: &str,
