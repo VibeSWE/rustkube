@@ -136,6 +136,7 @@ jobs:
       RC_COMMIT: ${{ needs.build.outputs.rc_commit }}
       CYCLES: ${{ needs.build.outputs.cycles }}
       PREV_ID: ${{ needs.build.outputs.prev_id }}
+      PREV_COMMIT: ${{ needs.build.outputs.prev_commit }}
       PREV_SHA256: ${{ needs.build.outputs.prev_sha256 }}
       GATE: ${{ matrix.gate }}
     steps:
@@ -225,7 +226,14 @@ jobs:
           got=$(sha256sum "$P/rustkube" | cut -c1-64); [ "$got" = "$PREV_SHA256" ] || { echo "prev sha $got != $PREV_SHA256"; exit 1; }
           echo "N=$PREV_ID $got  N+1=$RC_ID $(sha256sum "$B/rustkube" | cut -c1-64)" | tee "$GITHUB_WORKSPACE/out/versions.txt"
           O=$GITHUB_WORKSPACE/out
-          tools/upgrade-rollback-format/run.sh --mixed-quorum --bin-dir-n "$P" --bin-dir-n1 "$B" --report-out "$O/mixed-quorum.json" 2>&1 | tee "$O/mixed-quorum.log"; mq=${PIPESTATUS[0]}
+          # Bind both sides to their RC manifests (policy 18/19; without both it is an iteration run) and,
+          # when N already reads WAL v3 (F-149, every RC since rc4), require N to SERVE v3 stores.
+          PM="$GITHUB_WORKSPACE/wf/.github/rc-gates/prev-manifest.json"
+          python3 -I -c 'import json,sys; m=json.load(open(sys.argv[1])); assert m["commit"]==sys.argv[2] and m["binaries"]["rustkube"]["sha256"]==sys.argv[3], "prev manifest mismatch"' "$PM" "$PREV_COMMIT" "$PREV_SHA256"
+          PREV_READS_V3=$(. "$GITHUB_WORKSPACE/wf/.github/rc-gates/params.env"; echo "${PREV_READS_V3:-0}")
+          V3=(); [ "$PREV_READS_V3" = 1 ] && V3=(--n-reads-v3)
+          tools/upgrade-rollback-format/run.sh --mixed-quorum --bin-dir-n "$P" --bin-dir-n1 "$B" "${V3[@]}" \
+            --rc-n "$PM" --rc-n1 "$RCD/manifest.json" --report-out "$O/mixed-quorum.json" 2>&1 | tee "$O/mixed-quorum.log"; mq=${PIPESTATUS[0]}
           echo "mixed-quorum rc=$mq"
           tools/upgrade-rollback-format/run.sh --bin-dir-n "$P" --bin-dir-n1 "$B" --mixed-quorum-report "$O/mixed-quorum.json" --report-out "$O/report.json" 2>&1 | tee "$O/gate.log"; ur=${PIPESTATUS[0]}
           echo "upgrade-rollback rc=$ur"
