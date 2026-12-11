@@ -877,8 +877,9 @@ fn cmd_exec(p: &Parsed, out: &mut dyn Write, err: &mut dyn Write) -> Result<u8, 
         Some(code) => Ok(u8::try_from(code).unwrap_or(EXIT_RUNTIME)),
         None => Err(Failure::Runtime {
             kind: "runtime",
-            msg: "the command exited but the kernel published no exit status \
-                  (PIDFD_INFO_EXIT needs Linux >= 6.15)"
+            msg: "the command exited but no exit status is available \
+                  (PIDFD_INFO_EXIT needs Linux >= 6.15; older kernels need an rt \
+                  and launcher with the exec exit-status relay)"
                 .to_owned(),
         }),
     }
