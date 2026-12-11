@@ -135,7 +135,7 @@ async fn step(c: &mut Chaos, image: &mut &'static str, replicas: &mut i32) {
         55..=64 => {
             let r = c.rng.range(0, 5);
             super::super::update_retry::<StatefulSet, _>(&c.server, NS, "web", |s| {
-                s.spec.replicas = Some(r)
+                s.spec.replicas = Some(r);
             });
             *replicas = r;
             c.note(format!("scale to {r}"));

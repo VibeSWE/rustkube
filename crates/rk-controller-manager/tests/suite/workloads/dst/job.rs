@@ -12,14 +12,19 @@
 //!   pods the kubelet moved to `Succeeded` while they carried the tracking
 //!   finalizer (NonIndexed), or `completedIndexes` equals the set of indexes
 //!   such a pod succeeded for and `succeeded == |completedIndexes|`
-//!   (Indexed); `status.failed` never exceeds the tracked failures plus the
-//!   tracked active pods the schedule deleted;
+//!   (Indexed); `status.failed` is exactly the number of distinct tracked
+//!   pods that either failed or were deleted before succeeding: upstream's
+//!   `isPodFailed` counts a deleted pod as failed, and `deleteActivePods`
+//!   keeps the tracking finalizer when the Job finishes, so the active pods
+//!   the controller removes at that point count too (while scale-down and
+//!   duplicate-index deletions drop the finalizer first and never count);
 //! * **terminal conditions** — `Complete` only with `succeeded >= completions`,
 //!   `Failed`/`BackoffLimitExceeded` only with `failed > backoffLimit`;
 //! * **finalizers** — every tracking finalizer is gone once the Job finished
 //!   and `uncountedTerminatedPods` is drained.
 
 use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use rk_api_batch::Job;
@@ -70,6 +75,9 @@ struct Ledger {
     failed: BTreeSet<String>,
     /// Tracked active UIDs the schedule deleted.
     deleted_active: BTreeSet<String>,
+    /// Every UID the pod observer saw deleting while still tracked and not
+    /// `Succeeded` (the schedule's deletions and the controller's own).
+    deleting: Arc<Mutex<BTreeSet<String>>>,
     max_succeeded: i32,
     max_failed: i32,
 }
@@ -117,14 +125,27 @@ fn observe(c: &Chaos, spec: &Spec, ledger: &mut Ledger) {
             st.failed, spec.backoff_limit
         ));
     }
-    let bound = i32::try_from(ledger.failed.len() + ledger.deleted_active.len()).unwrap();
+    let bound = ledger.failure_bound();
     if st.failed > bound {
         c.fail(&format!(
-            "failed {} > tracked failures {} + deleted active {}",
+            "failed {} > {bound} distinct tracked pods that failed ({}) or were deleted unfinished \
+             (schedule {}, all {})",
             st.failed,
             ledger.failed.len(),
-            ledger.deleted_active.len()
+            ledger.deleted_active.len(),
+            ledger.deleting.lock().unwrap().len()
         ));
+    }
+}
+
+impl Ledger {
+    /// `|failed ∪ deleted_active ∪ deleting|`: the most failures a correct
+    /// controller can have counted (and, once drained, exactly what it counts).
+    fn failure_bound(&self) -> i32 {
+        let mut all = self.failed.clone();
+        all.extend(self.deleted_active.iter().cloned());
+        all.extend(self.deleting.lock().unwrap().iter().cloned());
+        i32::try_from(all.len()).unwrap()
     }
 }
 
@@ -208,6 +229,18 @@ async fn run_seed(seed: u64, indexed: bool) {
         spec.completions, spec.backoff_limit
     ));
     let mut ledger = Ledger::default();
+    let deleting = Arc::clone(&ledger.deleting);
+    c.server.set_observer(move |pods| {
+        let mut d = deleting.lock().unwrap();
+        for p in pods.iter().filter(|p| {
+            p.metadata.namespace == NS
+                && p.metadata.deletion_timestamp.is_some()
+                && tracked(p)
+                && p.status.phase != "Succeeded"
+        }) {
+            d.insert(p.metadata.uid.clone());
+        }
+    });
     for _ in 0..90 {
         step(&mut c, &mut ledger).await;
         observe(&c, &spec, &mut ledger);
@@ -250,6 +283,13 @@ async fn run_seed(seed: u64, indexed: bool) {
             "succeeded {} != {} tracked pods that succeeded",
             j.status.succeeded,
             ledger.succeeded.len()
+        ));
+    }
+    if j.status.failed != ledger.failure_bound() {
+        c.fail(&format!(
+            "failed {} != {} distinct tracked pods that failed or were deleted unfinished",
+            j.status.failed,
+            ledger.failure_bound()
         ));
     }
     c.shutdown().await;

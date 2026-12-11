@@ -406,7 +406,7 @@ fn reference_victims(cap: Cap, pods: &[ModelPod], pre: &ModelPod) -> Option<Vec<
     if !fits(cap, keep.iter().copied(), pre.cpu, pre.mem) {
         return None;
     }
-    lower.sort_by(|a, b| b.priority.cmp(&a.priority));
+    lower.sort_by_key(|p| std::cmp::Reverse(p.priority));
     let mut victims = Vec::new();
     for v in lower {
         keep.push(v);
@@ -418,6 +418,9 @@ fn reference_victims(cap: Cap, pods: &[ModelPod], pre: &ModelPod) -> Option<Vec<
     Some(victims)
 }
 
+/// `PickOneNodeForPreemption` ordering key: lower is better.
+type PickKey = (i32, i64, usize, String);
+
 /// Reference `PickOneNodeForPreemption` key for one node (no PDBs, no start
 /// times): `(max victim priority, sum(priority + 2^31), #victims, node name)`.
 fn reference_pick(w: &World) -> Option<(String, Vec<String>)> {
@@ -427,7 +430,7 @@ fn reference_pick(w: &World) -> Option<(String, Vec<String>)> {
         .flatten()
         .map(|p| (p.name.as_str(), p.priority))
         .collect();
-    let mut best: Option<((i32, i64, usize, String), Vec<String>)> = None;
+    let mut best: Option<(PickKey, Vec<String>)> = None;
     for (i, cap) in w.caps.iter().enumerate() {
         let Some(victims) = reference_victims(*cap, &w.placed[i], &w.preemptor) else {
             continue;
