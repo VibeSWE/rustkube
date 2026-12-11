@@ -81,6 +81,8 @@ pub type DeviceCall<'a, T> =
 pub struct PluginResource {
     /// Healthy device ids, in id order.
     pub healthy: Vec<String>,
+    /// Every listed device, healthy or not (node capacity).
+    pub capacity: usize,
     /// The plugin is connected and answers (new allocations allowed).
     pub usable: bool,
     /// `GetPreferredAllocation` is served.
@@ -290,10 +292,34 @@ impl DeviceManager {
         self.lock().pods.keys().cloned().collect()
     }
 
-    /// Devices of `resource` held by active pods (S4: node allocatable).
+    /// Devices of `resource` held by active pods.
     #[must_use]
     pub fn in_use(&self, resource: &str) -> usize {
         self.lock().in_use(resource).len()
+    }
+
+    /// `(resource, capacity, allocatable)` of every device resource for
+    /// `Node.status` (upstream `GetCapacity`): a served resource reports
+    /// every listed device, allocatable its healthy ones while the plugin
+    /// is usable (none while it is disconnected or unresponsive); one
+    /// served before but not now (its plugin gone, or the service stopped
+    /// for a runtime that cannot create device nodes) reports `0` / `0`,
+    /// so the scheduler stops placing pods that need it.
+    #[must_use]
+    pub fn node_resources(&self) -> Vec<(String, usize, usize)> {
+        let mut names = self.lock().registered.clone();
+        names.extend(self.plugins.resource_names());
+        names
+            .into_iter()
+            .filter(|n| is_extended_resource_name(n))
+            .map(|n| match self.plugins.resource(&n) {
+                Some(r) => {
+                    let alloc = if r.usable { r.healthy.len() } else { 0 };
+                    (n, r.capacity.max(alloc), alloc)
+                }
+                None => (n, 0, 0),
+            })
+            .collect()
     }
 
     fn is_device_resource(&self, st: &State, name: &str) -> bool {

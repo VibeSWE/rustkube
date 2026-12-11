@@ -15,6 +15,7 @@ impl DevicePlugins for rk_device_plugin::DevicePluginManager {
         let view = rk_device_plugin::DevicePluginManager::resource(self, name)?;
         Some(PluginResource {
             healthy: view.healthy_ids().map(str::to_owned).collect(),
+            capacity: view.capacity(),
             usable: view.usable(),
             preferred_allocation: view.options.get_preferred_allocation_available,
             pre_start_required: view.options.pre_start_required,

@@ -27,6 +27,7 @@ impl Fake {
             GPU.to_owned(),
             PluginResource {
                 healthy: ids.iter().map(|s| (*s).to_owned()).collect(),
+                capacity: ids.len(),
                 usable: true,
                 preferred_allocation: false,
                 pre_start_required: false,
@@ -311,6 +312,25 @@ async fn a_registered_resource_without_its_plugin_has_no_devices() {
     let closed = DeviceManager::new(plugins, Arc::clone(&store), ["old".to_owned()]);
     closed.sync_registered().unwrap();
     assert_eq!(store.load(CHECKPOINT_FILE).unwrap().unwrap(), b"v9\n");
+}
+
+#[test]
+fn node_resources_report_served_and_formerly_served_devices() {
+    let f = Fake::with(&["g0", "g1", "g2"]);
+    // One device went unhealthy: still capacity, not allocatable.
+    f.edit(|r| r.healthy.retain(|id| id != "g1"));
+    let store = Arc::new(CheckpointDir::in_memory());
+    let m = mgr(&f, &store);
+    assert_eq!(m.node_resources(), [(GPU.to_owned(), 3, 2)]);
+    // A disconnected plugin (within its grace): nothing allocatable.
+    f.edit(|r| r.usable = false);
+    assert_eq!(m.node_resources(), [(GPU.to_owned(), 3, 0)]);
+    // Gone (or the service stopped): zero, once it was registered.
+    m.sync_registered().unwrap();
+    f.resources.lock().unwrap().clear();
+    assert_eq!(m.node_resources(), [(GPU.to_owned(), 0, 0)]);
+    // Across a restart too (the names are checkpointed).
+    assert_eq!(mgr(&f, &store).node_resources(), [(GPU.to_owned(), 0, 0)]);
 }
 
 #[test]
