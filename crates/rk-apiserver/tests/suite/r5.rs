@@ -334,10 +334,15 @@ fn uncertain_and_cancelled_service_writes_are_all_or_nothing() {
         store.inject(svc_prefix(), fault);
         if fault == Fault::Hang {
             poll_once_then_drop(&a, Method::Post, SVCS, &s);
+            assert_consistent(&a);
         } else {
-            assert_eq!(req(&a, Method::Post, SVCS, s.clone()).0, 504, "{fault:?}");
+            let (c, body) = req(&a, Method::Post, SVCS, s.clone());
+            // F-309: the stored state is checked before the status, so an
+            // unexpected answer still shows whether it left the Service and
+            // its reservations all or nothing.
+            assert_consistent(&a);
+            assert_eq!(c, 504, "{fault:?}: {body}");
         }
-        assert_consistent(&a);
         // Make sure the Service exists for the update / delete rounds.
         if get(&a, &name).0 == 404 {
             assert_eq!(req(&a, Method::Post, SVCS, s).0, 201, "{fault:?}");
@@ -347,21 +352,21 @@ fn uncertain_and_cancelled_service_writes_are_all_or_nothing() {
         store.inject(svc_prefix(), fault);
         if fault == Fault::Hang {
             poll_once_then_drop(&a, Method::Put, &path, &cur);
+            assert_consistent(&a);
         } else {
-            assert_eq!(req(&a, Method::Put, &path, cur).0, 504, "{fault:?}");
+            let (c, body) = req(&a, Method::Put, &path, cur);
+            assert_consistent(&a);
+            assert_eq!(c, 504, "{fault:?}: {body}");
         }
-        assert_consistent(&a);
         store.inject(svc_prefix(), fault);
         if fault == Fault::Hang {
             poll_once_then_drop(&a, Method::Delete, &path, &json!({}));
+            assert_consistent(&a);
         } else {
-            assert_eq!(
-                req(&a, Method::Delete, &path, Value::Null).0,
-                504,
-                "{fault:?}"
-            );
+            let (c, body) = req(&a, Method::Delete, &path, Value::Null);
+            assert_consistent(&a);
+            assert_eq!(c, 504, "{fault:?}: {body}");
         }
-        assert_consistent(&a);
         // Clean up for the next round.
         let _ = req(&a, Method::Delete, &path, Value::Null);
         assert_consistent(&a);
