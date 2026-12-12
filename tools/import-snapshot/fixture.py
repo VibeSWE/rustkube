@@ -6,7 +6,7 @@ structural schemas with nested objects, arrays, enums, int-or-string,
 preserve-unknown-fields and CEL rules, status and scale subresources,
 printer columns, cluster and namespaced scope), their custom resources (with
 update history, deletions, owner references and objects stored at older
-versions), and core / apps / networking / rbac / scheduling / coordination
+versions), and core / apps / networking / rbac / scheduling / coordination / flow control
 objects. One write history is rendered three ways:
 
 * an etcd v3 snapshot (bbolt pages, `key` + inline `meta` buckets, revision
@@ -598,6 +598,15 @@ def add_builtins(fx: Fixture) -> None:
     fx.store_obj("/registry/leases/team-a/imported-lock", "leases.coordination.k8s.io", {
         "apiVersion": "coordination.k8s.io/v1", "kind": "Lease", "metadata": meta("imported-lock", 900, "team-a"),
         "spec": {"holderIdentity": "old-node", "leaseDurationSeconds": 15}}, pb=False)
+    # FlowSchemas are imported. Use a distinct name so bootstrap cannot replace the fixture.
+    flow = "flowcontrol.apiserver.k8s.io"
+    fx.store_obj("/registry/flowschemas/imported", f"flowschemas.{flow}", {
+        "apiVersion": f"{flow}/v1", "kind": "FlowSchema", "metadata": meta("imported", 901),
+        "spec": {"priorityLevelConfiguration": {"name": "catch-all"}, "matchingPrecedence": 9000,
+                 "rules": [{"subjects": [{"kind": "Group", "group": {"name": "imported:viewers"}}],
+                            "resourceRules": [{"verbs": ["get"], "apiGroups": [""],
+                                               "resources": ["configmaps"], "namespaces": ["team-a"]}]}]}},
+        pb=False, rv_stable=False)
 
 
 def add_non_portable(fx: Fixture) -> None:
@@ -609,7 +618,6 @@ def add_non_portable(fx: Fixture) -> None:
         ("/registry/services/specs/default/kubernetes", b"{}", 0),
         ("/registry/services/endpoints/default/kubernetes", b"{}", 0),
         ("/registry/endpointslices/default/kubernetes", b"{}", 0),
-        ("/registry/flowschemas/exempt", b"{}", 0),
         ("/registry/ranges/serviceips", b"{}", 0),
         ("/registry/apiregistration.k8s.io/apiservices/v1.apps", b"{}", 0),
         ("/registry/health", b'{"health":"true"}', 0),

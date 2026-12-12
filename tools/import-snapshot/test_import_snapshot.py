@@ -7,7 +7,7 @@ zero rejects; re-import is idempotent. Proven against the shipped release binari
 
   1. `fixture.py` generates one synthetic K3s write history (28 CRDs, their custom
      resources with updates / deletes / owner references / old-version objects, and
-     core / apps / networking / rbac / scheduling / coordination objects plus the
+     core / apps / networking / rbac / scheduling / coordination / flow control objects plus the
      non-portable keys every K3s datastore holds) as an etcd v3 snapshot, a kine
      SQLite `state.db` + `state.db-wal`, and a JSON bundle.
   2. `rustkube migrate import-snapshot --dry-run` of all three sources: zero rejects,
@@ -155,7 +155,7 @@ def expected_counts(fx: Fixture) -> tuple[int, int]:
 
 
 def check_report(name: str, rc: int, rep: dict[str, Any], fx: Fixture, *, bundle: bool) -> None:
-    expect(rc == 0, f"{name}: exit {rc}: {json.dumps(rep)[:2000]}")
+    expect(rc == 0, f"{name}: exit {rc}: {json.dumps(rep.get('rejects') or rep)[:2000]}")
     expect(rep.get("ok") is True, f"{name}: ok != true")
     expect(rep.get("rejected") == 0 and rep.get("rejects") == [], f"{name}: rejects {rep.get('rejects')}")
     expect(rep.get("crds") == fixture.CRD_COUNT, f"{name}: crds {rep.get('crds')} != 28")
@@ -732,6 +732,8 @@ def run_gate(args: argparse.Namespace) -> int:
 def self_test() -> int:
     fx = fixture.build()
     expect(len(fx.crds) == 28, "28 CRDs")
+    expect(("flowschemas.flowcontrol.apiserver.k8s.io", "", "imported") in fx.expected,
+           "FlowSchema must round-trip as a built-in")
     custom, builtin = expected_counts(fx)
     expect(custom > 28 * 2 - 1 and builtin >= 15, f"object counts {custom}/{builtin}")
     expect(len(fx.deleted) >= 5 and len(fx.gap_revs) == 1, "deletes and gaps")
