@@ -20,6 +20,7 @@ rk-cel.workspace = true
 rk-client-api.workspace = true
 rk-dyndoc.workspace = true
 rk-informer.workspace = true
+rk-metrics.workspace = true
 rk-scheduler-core.workspace = true
 rk-volume-binding.workspace = true
 rk-wire.workspace = true

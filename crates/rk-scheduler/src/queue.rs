@@ -328,7 +328,9 @@ impl BackoffPolicy {
 #[derive(Debug)]
 struct QueuedPod {
     priority: i32,
-    /// Time last (re-)added to a queue (`PodInfo.Timestamp`).
+    /// Initial queue entry, retained through backoff and subsequent attempts.
+    first_queued: Duration,
+    /// Last (re-)enqueue time, or attempt start while in flight / binding.
     timestamp: Duration,
     attempts: u32,
     location: QueueLocation,
@@ -571,6 +573,7 @@ impl<K: Clock> SchedulingQueue<K> {
             Entry::Vacant(v) => {
                 v.insert(QueuedPod {
                     priority,
+                    first_queued: self.clock.now(),
                     timestamp: Duration::ZERO,
                     attempts: 0,
                     location: QueueLocation::Active,
@@ -671,6 +674,8 @@ impl<K: Clock> SchedulingQueue<K> {
             }
             self.scheduling_cycle += 1;
             p.location = QueueLocation::InFlight;
+            // Backoff / unschedulable paths set their own failure timestamp.
+            p.timestamp = self.clock.now();
             p.attempts = p.attempts.saturating_add(1);
             p.cycle = self.scheduling_cycle;
             p.dirty = false;
@@ -741,6 +746,21 @@ impl<K: Clock> SchedulingQueue<K> {
         }
     }
 
+    /// Time from the first enqueue and from the most recent pop, sampled
+    /// together just before a binding is committed or rolled back.
+    pub(crate) fn binding_times(&self, key: &str) -> Option<(u32, Duration, Duration)> {
+        let pod = self
+            .pods
+            .get(key)
+            .filter(|p| p.location == QueueLocation::Binding)?;
+        let now = self.clock.now();
+        Some((
+            pod.attempts,
+            now.saturating_sub(pod.first_queued),
+            now.saturating_sub(pod.timestamp),
+        ))
+    }
+
     /// Error or bind failure: retry with exponential backoff.
     pub fn requeue_backoff(&mut self, key: &str) -> bool {
         let Some((k, _)) = self.pods.get_key_value(key) else {
@@ -806,5 +826,46 @@ impl<K: Clock> SchedulingQueue<K> {
     /// unschedulable pod regardless of plugins.
     pub fn flush_unschedulable(&mut self) -> usize {
         self.on_event(ClusterEvent::ALL)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binding_latency_counts_time_in_queue_and_backoff_once() {
+        let clock = FakeClock::new();
+        let mut q = SchedulingQueue::new(Arc::clone(&clock), BackoffPolicy::default());
+        clock.advance(Duration::from_secs(7));
+        q.add_or_update("pod", 0);
+        clock.advance(Duration::from_secs(2));
+        assert!(q.pop().is_some());
+        q.binding("pod");
+        clock.advance(Duration::from_millis(50));
+        assert_eq!(
+            q.binding_times("pod"),
+            Some((1, Duration::from_millis(2050), Duration::from_millis(50)))
+        );
+        assert!(q.requeue_backoff("pod"));
+        assert_eq!(q.binding_times("pod"), None);
+        clock.advance(Duration::from_secs(1));
+        assert_eq!(q.flush_backoff_completed(), 1);
+        q.add_or_update("pod", 10);
+        assert!(q.pop().is_some());
+        q.binding("pod");
+        clock.advance(Duration::from_millis(75));
+        assert_eq!(
+            q.binding_times("pod"),
+            Some((2, Duration::from_millis(3125), Duration::from_millis(75)))
+        );
+        assert!(q.delete("pod"));
+        q.add_or_update("pod", 0);
+        assert!(q.pop().is_some());
+        q.binding("pod");
+        assert_eq!(
+            q.binding_times("pod"),
+            Some((1, Duration::ZERO, Duration::ZERO))
+        );
     }
 }

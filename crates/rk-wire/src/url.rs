@@ -1320,6 +1320,28 @@ pub fn parse_query_for<'a>(
     collect_query(raw, buf).convert(scope_for(RequestKind::Resource, verb))
 }
 
+/// Bounded `dry_run` metric label for a raw URL query. Only inspect this
+/// option, even on failed requests with other invalid query parameters.
+/// Repeated `All` values collapse to one label. Never retain user input.
+#[must_use]
+pub fn dry_run_label(raw: &str) -> &'static str {
+    if !raw.contains("dryRun") && !raw.contains('%') {
+        return "";
+    }
+    let mut result = "";
+    for pair in raw.split('&') {
+        let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
+        let mut tmp = [0_u8; MAX_PARAM_KEY_LEN];
+        if matches!(decode_key(k, &mut tmp), Some(b"dryRun")) {
+            if !is_dry_run_all(v) {
+                return "invalid";
+            }
+            result = "All";
+        }
+    }
+    result
+}
+
 /// `dryRun` must only ever be `All` (`ValidateDryRun`).
 fn is_dry_run_all(raw: &str) -> bool {
     let mut tmp = [0_u8; MAX_PARAM_KEY_LEN];
@@ -1859,6 +1881,15 @@ mod tests {
                 "{p}"
             );
         }
+    }
+
+    #[test]
+    fn dry_run_metrics_are_bounded_and_decode_parameter_names() {
+        assert_eq!(dry_run_label("q=dryRun&pretty=1"), "");
+        assert_eq!(dry_run_label("dryRun=All&dry%52un=%41ll"), "All");
+        assert_eq!(dry_run_label("dry%52un=All"), "All");
+        assert_eq!(dry_run_label("dryRun=All&dryRun=unknown"), "invalid");
+        assert_eq!(dry_run_label("dryRun"), "invalid");
     }
 
     #[test]

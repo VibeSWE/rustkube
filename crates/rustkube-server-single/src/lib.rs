@@ -81,6 +81,7 @@ pub mod redact;
 pub mod reseal;
 mod restore_gate;
 pub mod rlimit;
+mod scrape;
 pub mod server;
 pub mod storage_protection;
 pub mod store;

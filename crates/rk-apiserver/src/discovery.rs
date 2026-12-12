@@ -182,14 +182,22 @@ pub fn api_versions() -> APIVersions {
     api_versions_of(&BUILTIN)
 }
 
+/// Kubernetes platform spelling shared by `/version` and the build metric.
+#[must_use]
+pub fn platform() -> &'static str {
+    static PLATFORM: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PLATFORM.get_or_init(|| {
+        format!(
+            "{}/{}",
+            std::env::consts::OS,
+            go_arch(std::env::consts::ARCH)
+        )
+    })
+}
+
 /// `/version` body (`version.Info`).
 #[must_use]
 pub fn version_json() -> Vec<u8> {
-    let platform = format!(
-        "{}/{}",
-        std::env::consts::OS,
-        go_arch(std::env::consts::ARCH)
-    );
     let v = serde_json::json!({
         "major": "1",
         "minor": "37",
@@ -203,7 +211,7 @@ pub fn version_json() -> Vec<u8> {
         "buildDate": "1970-01-01T00:00:00Z",
         "goVersion": "rustc",
         "compiler": "rustc",
-        "platform": platform,
+        "platform": platform(),
     });
     let mut out = serde_json::to_vec_pretty(&v).unwrap_or_default();
     out.push(b'\n');

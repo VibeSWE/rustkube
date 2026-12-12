@@ -384,8 +384,8 @@ pub(crate) fn is_impersonation_verb(verb: &str) -> bool {
 impl CapturedAuthz {
     /// Captures `attrs`. Without an audit consumer (`full == false`) only the
     /// fields the `apiserver_request_*` metric labels are derived from (verb,
-    /// resource-request flag, group, resource, subresource, namespace, name)
-    /// and the decision are kept: identity, version, path, selectors and the
+    /// resource-request flag, group, version, resource, subresource, namespace, name)
+    /// and the decision are kept: identity, path, selectors and the
     /// denial reason are left empty instead of deep-cloned.
     fn from_attrs(
         attrs: &AuthzAttributes<'_>,
@@ -410,7 +410,7 @@ impl CapturedAuthz {
             verb: attrs.verb.to_owned(),
             resource_request: attrs.resource_request,
             api_group: attrs.api_group.to_owned(),
-            api_version: audit_only(attrs.api_version),
+            api_version: attrs.api_version.to_owned(),
             resource: attrs.resource.to_owned(),
             subresource: attrs.subresource.to_owned(),
             namespace: attrs.namespace.to_owned(),
@@ -429,12 +429,35 @@ impl CapturedAuthz {
 /// request's [`AuditSink`] has no consumer ([`AuditSink::enabled`]): the slot
 /// then only carries what the request metrics need.
 struct CaptureSlot {
+    received: Instant,
     full: bool,
     authz: Mutex<Option<CapturedAuthz>>,
 }
 
 tokio::task_local! {
     static REQUEST_AUTHZ_CAPTURE: Arc<CaptureSlot>;
+}
+
+/// Keep only a timestamp and a stable metric reference in the spawned pump.
+/// Opening a watch must not clone the captured identity or reparse the URL.
+pub(crate) fn watch_list_timer() -> Option<(Instant, &'static rk_metrics::Histogram64<25>)> {
+    REQUEST_AUTHZ_CAPTURE
+        .try_with(|slot| {
+            let guard = slot.authz.lock().unwrap_or_else(PoisonError::into_inner);
+            let request = guard
+                .as_ref()
+                .filter(|r| r.resource_request && r.verb == "watch")?;
+            let scope = request_scope(true, &request.name, &request.verb, &request.namespace);
+            let histogram = rk_metrics::global().apiserver().watch_list_latency(
+                &request.api_group,
+                &request.api_version,
+                &request.resource,
+                scope,
+            )?;
+            Some((slot.received, histogram))
+        })
+        .ok()
+        .flatten()
 }
 
 /// Runs `fut` inside a per-request audit capture scope so [`AuditingAuthorizer`]
@@ -449,9 +472,11 @@ tokio::task_local! {
 /// annotation, impersonation attribution or access-review scope is installed.
 pub(crate) async fn scope_audit_capture<F: Future>(
     full: bool,
+    received: Instant,
     fut: F,
 ) -> (F::Output, AuditCapture) {
     let slot = Arc::new(CaptureSlot {
+        received,
         full,
         authz: Mutex::new(None),
     });
@@ -700,16 +725,26 @@ impl AuditSink {
     /// sink ([`Self::enabled`]) only the metrics (and [`Self::total_events`])
     /// are updated.
     pub fn record_completion(&self, item: AuditCompletion) {
+        self.record_with_metrics(item, "", None);
+    }
+
+    /// HTTPS requests carry both a bounded dry-run label and real latency
+    /// exclusions. Internal authorization checks have no measured HTTP SLI.
+    pub(crate) fn record_with_metrics(
+        &self,
+        item: AuditCompletion,
+        dry_run: &'static str,
+        excluded: Option<Duration>,
+    ) {
         let seq = self.seq.fetch_add(1, Ordering::AcqRel) + 1;
+        record_request_metrics(&item, dry_run, excluded);
         if !self.enabled {
-            record_request_metrics(&item);
             return;
         }
         let timestamp_unix_ms = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map_or(0, |d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX));
         let duration_us = u64::try_from(item.duration.as_micros()).unwrap_or(u64::MAX);
-        record_request_metrics(&item);
 
         let rec = AuditRecord {
             seq,
@@ -845,32 +880,42 @@ impl<A> AuditingAuthorizer<A> {
     }
 }
 
-/// Records `apiserver_request_total` / `apiserver_request_duration_seconds`
-/// for one completed request (labels from verb, group, resource-request flag,
-/// resource, subresource and the name/namespace scope; real code + latency).
-fn record_request_metrics(item: &AuditCompletion) {
-    let scope = if !item.resource_request {
+fn request_scope(resource_request: bool, name: &str, verb: &str, namespace: &str) -> RequestScope {
+    if !resource_request {
         RequestScope::Cluster
-    } else if !item.name.is_empty() {
+    } else if !name.is_empty() || verb == "create" {
         RequestScope::Resource
-    } else if !item.namespace.is_empty() {
+    } else if !namespace.is_empty() {
         RequestScope::Namespace
     } else {
         RequestScope::Cluster
-    };
+    }
+}
+
+/// Records `apiserver_request_total` / `apiserver_request_duration_seconds`
+/// for one completed request (labels from verb, group, resource-request flag,
+/// resource, subresource and the name/namespace scope; real code + latency).
+fn record_request_metrics(item: &AuditCompletion, dry_run: &str, excluded: Option<Duration>) {
+    let scope = request_scope(
+        item.resource_request,
+        &item.name,
+        &item.verb,
+        &item.namespace,
+    );
     let labels = ApiRequestLabels::new(
         map_verb(&item.verb),
         &item.api_group,
-        if item.resource_request { "v1" } else { "" },
+        &item.api_version,
         &item.resource,
         scope,
     )
-    .with_subresource(&item.subresource);
-    rk_metrics::global().apiserver().record_request(
-        labels,
-        HttpCode::from_u16(item.status_code),
-        item.duration,
-    );
+    .with_subresource(&item.subresource)
+    .with_dry_run(dry_run);
+    let metrics = rk_metrics::global().apiserver();
+    if let Some(wait) = excluded {
+        metrics.observe_request_sli(labels, item.duration, wait);
+    }
+    metrics.record_request(labels, HttpCode::from_u16(item.status_code), item.duration);
 }
 
 fn map_verb(verb: &str) -> ApiVerb {
@@ -994,8 +1039,12 @@ impl<S: KvStore> AuditingLoopback<S> {
         F: Future<Output = Result<T, ClientError>>,
     {
         let started = Instant::now();
-        let (res, captured) =
-            Box::pin(scope_audit_capture(self.sink.enabled(), Box::pin(fut))).await;
+        let (res, captured) = Box::pin(scope_audit_capture(
+            self.sink.enabled(),
+            started,
+            Box::pin(fut),
+        ))
+        .await;
         let duration = started.elapsed();
 
         let (status_code, err_reason) = match &res {
@@ -1426,6 +1475,7 @@ where
 
         let (reply, captured) = Box::pin(scope_audit_capture(
             self.sink.enabled(),
+            started,
             Box::pin(self.call_pipeline(
                 ctx,
                 Method::Put,
@@ -1531,6 +1581,7 @@ where
 
         let (reply, captured) = Box::pin(scope_audit_capture(
             self.sink.enabled(),
+            started,
             Box::pin(self.call_pipeline(
                 ctx,
                 Method::Delete,
@@ -1895,7 +1946,7 @@ mod tests {
         let backend = Identity::new(BACKEND);
         let mut forwarded = Identity::new(FORWARDED);
         forwarded.groups = vec!["system:authenticated".to_owned()];
-        let ((), captured) = scope_audit_capture(true, async {
+        let ((), captured) = scope_audit_capture(true, Instant::now(), async {
             let outer = attrs(
                 &backend,
                 "create",
@@ -1948,7 +1999,7 @@ mod tests {
         let forwarded = Identity::new(FORWARDED);
 
         // A denied review records `allowed: false`.
-        let ((), captured) = scope_audit_capture(true, async {
+        let ((), captured) = scope_audit_capture(true, Instant::now(), async {
             let outer = attrs(
                 &backend,
                 "create",
@@ -1970,7 +2021,7 @@ mod tests {
 
         // A non-review request never carries an access review, and its JSON
         // line has no `accessReview` key.
-        let ((), captured) = scope_audit_capture(true, async {
+        let ((), captured) = scope_audit_capture(true, Instant::now(), async {
             let outer = attrs(&forwarded, "list", "metrics.k8s.io", "pods", "kube-system");
             assert_eq!(authz.authorize(&outer), Decision::Allow);
             let _result = authz.explain_authz(&outer);
@@ -1985,7 +2036,7 @@ mod tests {
 
         // A review create that authorization denied records no subject.
         let denied_caller = Identity::new("system:serviceaccount:gate:metrics-denied");
-        let ((), captured) = scope_audit_capture(true, async {
+        let ((), captured) = scope_audit_capture(true, Instant::now(), async {
             let outer = attrs(
                 &denied_caller,
                 "create",
@@ -2036,7 +2087,7 @@ mod tests {
         a.api_version = "v1beta1";
         a.path = "/apis/metrics.k8s.io/v1beta1/namespaces/kube-system/pods/probe/status";
         a.label_selector = "app=probe";
-        let ((), captured) = scope_audit_capture(sink.enabled(), async {
+        let ((), captured) = scope_audit_capture(sink.enabled(), Instant::now(), async {
             let _decision = authz.authorize(&a);
         })
         .await;
@@ -2087,7 +2138,7 @@ mod tests {
         assert_eq!(on_capture.label_selector, "app=probe");
         assert!(off_capture.username.is_empty() && off_capture.groups.is_empty());
         assert!(off_capture.path.is_empty() && off_capture.label_selector.is_empty());
-        assert!(off_capture.api_version.is_empty());
+        assert_eq!(off_capture.api_version, "v1beta1");
         assert_eq!(on_capture.decision, AuditDecision::Deny);
         assert_eq!(on_capture.reason, "no rule");
         assert!(off_capture.reason.is_empty());
@@ -2107,6 +2158,7 @@ mod tests {
             on_lines.iter().any(|l| l.contains("code=\"403\"")),
             "{on_lines:?}"
         );
+        assert!(on_lines.iter().any(|l| l.contains("version=\"v1beta1\"")));
         assert_eq!(request_total_lines("auditprobesoff"), on_lines);
     }
 

@@ -2982,6 +2982,55 @@ fn r3_failed_bind_restores_nomination() {
     assert_eq!(c.snapshot().nominated_node("uid-ns-vip"), Some("n1"));
 }
 
+#[test]
+fn retried_bind_metrics_follow_ticket_resolution_exactly_once() {
+    const PROFILE: &str = "retry-metrics-scheduler";
+    let clock = FakeClock::new();
+    let mut c = SchedulerCore::new(
+        &SchedulerOptions {
+            scheduler_name: PROFILE.into(),
+            ..SchedulerOptions::default()
+        },
+        Arc::clone(&clock),
+    );
+    add_node(&mut c, node("n1", "1", "2Gi"));
+    let mut p = pod("ns", "bind-time", "800m", "1Gi");
+    p.spec.scheduler_name = PROFILE.into();
+    add_pod(&mut c, p.clone());
+    let CycleOutcome::Bind(first) = c.schedule_one().unwrap() else {
+        panic!("first bind")
+    };
+    clock.advance(Duration::from_millis(120));
+    assert!(c.on_bind_result(&first.key, &first.uid, first.attempt, BindOutcome::Failed));
+    clock.advance(Duration::from_secs(1));
+    let CycleOutcome::Bind(second) = c.schedule_one().unwrap() else {
+        panic!("second bind")
+    };
+    clock.advance(Duration::from_millis(30));
+    add_pod(&mut c, on_node(p.clone(), "n1"));
+    add_pod(&mut c, on_node(p, "n1"));
+    assert_eq!(
+        c.on_bind_completion(
+            &second.key,
+            &second.uid,
+            second.attempt,
+            BindOutcome::Bound,
+            None
+        ),
+        BindCompletion::AlreadyConfirmed
+    );
+    let durations = &rk_metrics::global()
+        .scheduler()
+        .scheduling_attempt_duration_seconds;
+    for (label, millis) in [("error", 120), ("scheduled", 30)] {
+        let sample = durations
+            .get_by_labels([label, PROFILE])
+            .unwrap()
+            .snapshot();
+        assert_eq!((sample.count, sample.sum_fixed), (1, millis * 1_000_000));
+    }
+}
+
 /// R3 P2.4: the Pod watch delivering `spec.nodeName == ticket node` before
 /// `BindDone` is the successful bind (reported once); the later completion
 /// is deduplicated, never counted stale.

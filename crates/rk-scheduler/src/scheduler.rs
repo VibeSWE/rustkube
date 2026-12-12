@@ -1344,6 +1344,7 @@ impl<K: Clock> SchedulerCore<K> {
                 self.record_dra_bound_claims(&check.uid, check.attempt, claims.clone());
                 self.finish_dra_attempt(&check.uid, check.attempt, false);
                 if *node == t.node {
+                    self.record_binding(key, rk_metrics::ScheduleResult::Scheduled);
                     self.queue.delete(key);
                     if !self.snapshot.is_assumed(key) {
                         self.pending.remove(key);
@@ -2087,6 +2088,7 @@ impl<K: Clock> SchedulerCore<K> {
         }
         let matches = &*t.uid == uid && t.node == node;
         if matches && !t.confirmed {
+            self.record_binding(key, rk_metrics::ScheduleResult::Scheduled);
             let confirmed = WatchConfirmedBind {
                 key: Arc::clone(k),
                 pod: Arc::clone(&t.pod),
@@ -2389,7 +2391,12 @@ impl<K: Clock> SchedulerCore<K> {
                 }));
             }
         };
-        let run = match self.run_kernel(&obj, &info) {
+        let started = self.queue.clock().now();
+        let decision = self.run_kernel(&obj, &info);
+        rk_metrics::global()
+            .scheduler()
+            .observe_algorithm(self.queue.clock().now().saturating_sub(started));
+        let run = match decision {
             Ok(r) => r,
             Err((plugins, message)) => {
                 let clear_nominated_node =
@@ -3098,6 +3105,7 @@ impl<K: Clock> SchedulerCore<K> {
         };
         match outcome {
             BindOutcome::Bound => {
+                self.record_binding(key, rk_metrics::ScheduleResult::Scheduled);
                 self.tickets.remove(key);
                 self.queue.delete(key);
                 if !self.snapshot.is_assumed(key) {
@@ -3126,7 +3134,21 @@ impl<K: Clock> SchedulerCore<K> {
         BindCompletion::Applied
     }
 
+    /// Resolve the timing at the same point as the bind ticket. A watch,
+    /// successful response or reconciliation may win the race. A late or
+    /// duplicate completion must not count a second time.
+    fn record_binding(&self, key: &str, result: rk_metrics::ScheduleResult) {
+        if let Some((attempts, elapsed, attempt)) = self.queue.binding_times(key) {
+            let metrics = rk_metrics::global().scheduler();
+            metrics.observe_attempt(result, &self.scheduler_name, attempt);
+            if result == rk_metrics::ScheduleResult::Scheduled {
+                metrics.observe_pod_sli(attempts, elapsed);
+            }
+        }
+    }
+
     fn rollback(&mut self, key: &str, uid: &str) {
+        self.record_binding(key, rk_metrics::ScheduleResult::Error);
         self.forget_pod_volumes(uid);
         if self.snapshot.forget_assumed(key, uid).is_ok() {
             self.queue.on_event(ClusterEvent::POD_DELETE);
@@ -4656,7 +4678,8 @@ pub async fn prebind_and_bind_with_dra<C: RkClient>(
     if let Some(rv) = req.dra.as_deref().and_then(DraPreBindPlan::live_pod_rv) {
         binding.0.metadata.resource_version = rv;
     }
-    Ok(client
+    let started = tokio::time::Instant::now();
+    let result = client
         .bind_pod(
             ctx,
             &pod.metadata.namespace,
@@ -4664,7 +4687,20 @@ pub async fn prebind_and_bind_with_dra<C: RkClient>(
             &binding,
             &CreateOptions::default(),
         )
-        .await)
+        .await;
+    let profile = if pod.spec.scheduler_name.is_empty() {
+        DEFAULT_SCHEDULER_NAME
+    } else {
+        &pod.spec.scheduler_name
+    };
+    rk_metrics::global().scheduler().observe_bind(
+        profile,
+        result
+            .as_ref()
+            .is_ok_and(|status| status.status != "Failure"),
+        started.elapsed(),
+    );
+    Ok(result)
 }
 
 /// Earliest of the next `backoffQ` expiry and ambiguous-bind deadline
@@ -4757,7 +4793,24 @@ fn run_cycle<C: RkClient + Clone + Send + Sync + 'static, K: Clock>(
     stats: &mut RunStats,
 ) {
     stats.cycles += 1;
-    match core.schedule_one() {
+    let started = core.queue.clock().now();
+    let outcome = core.schedule_one();
+    let result = match &outcome {
+        Some(CycleOutcome::Unschedulable(_) | CycleOutcome::Preempt(_)) => {
+            Some(rk_metrics::ScheduleResult::Unschedulable)
+        }
+        Some(CycleOutcome::Error(_)) => Some(rk_metrics::ScheduleResult::Error),
+        // A successful algorithm decision still has an outstanding bind.
+        Some(CycleOutcome::Bind(_) | CycleOutcome::Skipped(_)) | None => None,
+    };
+    if let Some(result) = result {
+        rk_metrics::global().scheduler().observe_attempt(
+            result,
+            &core.scheduler_name,
+            core.queue.clock().now().saturating_sub(started),
+        );
+    }
+    match outcome {
         Some(CycleOutcome::Bind(req)) => {
             binds.spawn(io.bind(req));
         }
