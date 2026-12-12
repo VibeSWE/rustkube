@@ -75,7 +75,7 @@ pub(crate) const MAX_RETRIES: usize = 16;
 pub(crate) const PATCH_RETRY_DEADLINE: Duration = Duration::from_secs(60);
 /// Backstop on write re-read rounds, so a store that reports a lost race
 /// on every write still ends long before [`PATCH_RETRY_DEADLINE`].
-pub(crate) const PATCH_MAX_ROUNDS: usize = 1024;
+pub(crate) const PATCH_MAX_ROUNDS: usize = 16;
 
 /// The re-read budget of one PATCH (JSON, merge, strategic merge and
 /// server-side apply), PUT or DELETE, main resource and `/scale`, built-in
