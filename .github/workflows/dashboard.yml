@@ -3,6 +3,8 @@
 # tools/dashboard/collect.py snapshots the latest runs of every tracked
 # workflow (authenticated with GITHUB_TOKEN, so no browser rate limits) and
 # the conformance-status branch's status.json; dashboard/index.html renders it.
+# tools/dashboard/render_docs.py turns dashboard/docs/*.md into static HTML
+# before the artifact is uploaded (GitHub Pages does not render Markdown).
 #
 # Triggers: when a tracked workflow completes (workflow_run), every 30 min as a
 # fallback, on dashboard changes, or manually.
@@ -62,6 +64,9 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: python3 tools/dashboard/collect.py --repo "$GITHUB_REPOSITORY" --out dashboard/data.json
+
+      - name: Render docs
+        run: python3 tools/dashboard/render_docs.py --root dashboard/docs
 
       - name: Configure Pages
         uses: actions/configure-pages@v5

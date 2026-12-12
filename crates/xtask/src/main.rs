@@ -29,8 +29,9 @@ Commands:
       --measure builds with --cargo, else $XTASK_CARGO, else $CARGO.
 
   doc-lint [--base-ref <git-ref>] [--root <path>]
-      Enforce the strict no-markdown guardrail (only root AGENTS.md and
-      README.md may be created or modified; historical docs/**/*.md are frozen).
+      Enforce the strict no-markdown guardrail (only root AGENTS.md,
+      README.md, and dashboard/ Pages content may be created or modified;
+      historical docs/**/*.md are frozen).
 
   dep-lint [--metadata-json <path>] [--manifest-path <path>]
       Enforce the strict 4-tier Cargo workspace DAG, hot-vs-cold crate

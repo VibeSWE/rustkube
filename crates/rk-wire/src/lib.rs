@@ -21,6 +21,7 @@
 
 #![forbid(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
+#![deny(clippy::redundant_clone)]
 #![warn(missing_docs)]
 #![cfg_attr(
     not(test),

@@ -241,8 +241,13 @@ pub(crate) const FAKE_NODE: &str = "fake-node";
 /// One recorded watch event: `(rv, type, namespace, name, body)`.
 type StoredEvent = (u64, u8, String, String, EncodedBody);
 
-/// One open watch: `(namespace filter, served version, handle)`.
-type Watcher = (Option<String>, String, MockWatchHandle);
+struct Watcher {
+    namespace: Option<String>,
+    version: String,
+    /// A watch opened during a hold may already have listed some held events.
+    from: u64,
+    handle: MockWatchHandle,
+}
 
 struct KindStore {
     decode: DecodeFn,
@@ -499,7 +504,7 @@ pub(crate) struct FakeServer {
     update_faults: Arc<Mutex<Vec<String>>>,
     /// `(kind key, object name, status_only)` pairs whose updates fail with `403`.
     named_update_faults: Arc<Mutex<Vec<(String, String, bool)>>>,
-    /// One-shot `(kind key, name)` hooks run when a DELETE or PATCH of that
+    /// One-shot `(kind key, name)` hooks run when a DELETE, PATCH or PUT of that
     /// object arrives, before it is applied (models a concurrent writer
     /// racing the controller between its read and its write).
     write_hooks: Arc<Mutex<Vec<(String, String, WriteHook)>>>,
@@ -901,7 +906,7 @@ impl FakeServer {
     /// Ends every open watch of the kind (cleanly: the stream returns `None`).
     pub(crate) fn end_watches(&self, group: &str, resource: &str) {
         let handles: Vec<MockWatchHandle> = self.with_kind(group, resource, |ks| {
-            ks.watchers.drain(..).map(|(_, _, h)| h).collect()
+            ks.watchers.drain(..).map(|w| w.handle).collect()
         });
         for h in handles {
             h.close();
@@ -912,7 +917,7 @@ impl FakeServer {
     /// open watch of the kind (the consumer is expected to relist).
     pub(crate) fn error_watches(&self, group: &str, resource: &str) {
         let handles: Vec<MockWatchHandle> = self.with_kind(group, resource, |ks| {
-            ks.watchers.drain(..).map(|(_, _, h)| h).collect()
+            ks.watchers.drain(..).map(|w| w.handle).collect()
         });
         for h in handles {
             h.push_event(ClientWatchEvent::error(Status {
@@ -952,9 +957,9 @@ impl FakeServer {
         let handles: Vec<MockWatchHandle> = self.with_kind(group, resource, |ks| {
             ks.unserved_versions.push(version.to_owned());
             let (gone, keep): (Vec<Watcher>, Vec<Watcher>) =
-                ks.watchers.drain(..).partition(|(_, v, _)| v == version);
+                ks.watchers.drain(..).partition(|w| w.version == version);
             ks.watchers = keep;
-            gone.into_iter().map(|(_, _, h)| h).collect()
+            gone.into_iter().map(|w| w.handle).collect()
         });
         for h in handles {
             h.close();
@@ -1320,8 +1325,8 @@ impl FakeServer {
         let handles: Vec<MockWatchHandle> = self.with_kind(group, resource, |ks| {
             ks.watchers
                 .iter()
-                .filter(|(_, v, _)| v == version)
-                .map(|(_, _, h)| h.clone())
+                .filter(|w| w.version == version)
+                .map(|w| w.handle.clone())
                 .collect()
         });
         for h in handles {
@@ -1498,8 +1503,8 @@ impl FakeServer {
     /// dropped, open watches end, and every later request answers `404`.
     pub(crate) fn unserve(&self, group: &str, resource: &str) {
         let removed = self.lock().kinds.remove(&gvr_key(group, resource));
-        for (_, _, h) in removed.into_iter().flat_map(|ks| ks.watchers) {
-            h.close();
+        for w in removed.into_iter().flat_map(|ks| ks.watchers) {
+            w.handle.close();
         }
     }
 
@@ -1594,7 +1599,7 @@ impl FakeServer {
         }
     }
 
-    /// Installs a one-shot hook fired when a DELETE or PATCH of
+    /// Installs a one-shot hook fired when a DELETE, PATCH or PUT of
     /// `group/resource` `name` arrives (see [`Self::write_hooks`]).
     pub(crate) fn on_write(
         &self,
@@ -2019,10 +2024,14 @@ impl FakeServer {
         version_ok: impl Fn(&str) -> bool,
         (rv, ev, ns, body, malformed): (u64, u8, &str, &EncodedBody, bool),
     ) {
-        watchers.retain(|(filter, version, h)| {
-            if !version_ok(version) || filter.as_ref().is_some_and(|f| *f != ns) {
+        watchers.retain(|watch| {
+            if rv <= watch.from
+                || !version_ok(&watch.version)
+                || watch.namespace.as_ref().is_some_and(|f| *f != ns)
+            {
                 return true;
             }
+            let h = &watch.handle;
             if malformed {
                 return h.push_error(malformed_frame());
             }
@@ -2715,7 +2724,23 @@ impl FakeServer {
         let ns = scope_ns(&collection.namespace);
         let from = opts.resource_version.parse::<u64>().unwrap_or(current);
         let (handle, stream) = MockWatchStream::pair();
+        // A hold applies to replay too. Informers can report LIST sync
+        // before opening this watch. Release will deliver the held suffix.
+        let held_from = ks
+            .held
+            .iter()
+            .chain(
+                ks.held_version
+                    .iter()
+                    .filter(|(v, _)| *v == collection.gvr.version)
+                    .map(|(_, q)| q),
+            )
+            .filter_map(|q| q.first().map(|event| event.0))
+            .min();
         for (rv, ev, ev_ns, name, body) in &ks.events {
+            if held_from.is_some_and(|first| *rv >= first) {
+                break;
+            }
             if *rv <= from || ns.as_ref().is_some_and(|n| n != ev_ns) {
                 continue;
             }
@@ -2730,8 +2755,12 @@ impl FakeServer {
                 _ => ClientWatchEvent::Deleted(raw),
             });
         }
-        ks.watchers
-            .push((ns, collection.gvr.version.clone(), handle));
+        ks.watchers.push(Watcher {
+            namespace: ns,
+            version: collection.gvr.version.clone(),
+            from,
+            handle,
+        });
         Ok(stream)
     }
 
@@ -2967,6 +2996,7 @@ impl RkClient for FakeServer {
         body: EncodedBody,
         _opts: &UpdateOptions,
     ) -> Result<RawObject, ClientError> {
+        self.fire_write_hook(&Self::kind_key(&target.gvr), &target.name);
         let obj = self.decode_for(&target.gvr, &body)?;
         plain(self.do_update(target, obj, None, true, None))
     }
@@ -3143,6 +3173,7 @@ impl FencedWriteClient for FakeServer {
         _opts: &UpdateOptions,
     ) -> Result<RawObject, ControllerError> {
         self.fire_fence_hook();
+        self.fire_write_hook(&Self::kind_key(&target.gvr), &target.name);
         let obj = self.decode_for(&target.gvr, &body)?;
         fenced(self.do_update(target, obj, None, true, Some(token)))
     }

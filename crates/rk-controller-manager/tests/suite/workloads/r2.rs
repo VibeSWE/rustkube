@@ -37,10 +37,10 @@ use super::super::{
 };
 use super::{
     Peer, SHORT, ZONE, active_pods, alive, claim_refs, claim_template, cond_of, config_with,
-    controller_ref_to, count_image, daemonset, image, job, job_cond, job_has, manual_clock,
-    mark_all_ready, mark_ready_at, node, node_cond, node_has, owned_pod, pdb, pdb_view, pod_on,
-    pods_of, post_status, set_pod_not_ready, start_lifecycle, statefulset, sts_status, terminate,
-    terminate_at, tolerate, tracked, update_retry, view, wall,
+    controller_ref_to, count_image, daemonset, ds_status_is, image, job, job_cond, job_has,
+    manual_clock, mark_all_ready, mark_ready_at, node, node_cond, node_has, owned_pod, pdb,
+    pdb_view, pod_on, pods_of, post_status, set_pod_not_ready, start_lifecycle, statefulset,
+    sts_status, terminate, terminate_at, tolerate, tracked, update_retry, view, wall,
 };
 
 const HOLD: &str = "test.rustkube.io/hold";
@@ -95,8 +95,18 @@ async fn r2_daemonset_unbound_pods_and_unavailable_old_pods_consume_budget() {
     })
     .await;
     mark_all_ready(&server, &pods_of(&server, "ds1", "agent"));
+    // Pod and DaemonSet watches advance independently. Observe both status
+    // transitions so a partial initial Ready batch cannot look like w3's loss.
+    eventually(&server, "ds1", "all three pods available", || {
+        ds_status_is(&server, "ds1", "agent", (3, 3, 3, 3, 3, 0, 0))
+    })
+    .await;
     let w3 = targets(&pods_of(&server, "ds1", "agent"))["w3"].clone();
     set_pod_not_ready(&server, "ds1", &w3.metadata.name);
+    eventually(&server, "ds1", "w3 consumes the rollout budget", || {
+        ds_status_is(&server, "ds1", "agent", (3, 3, 2, 2, 3, 0, 1))
+    })
+    .await;
     update_retry::<DaemonSet, _>(&server, "ds1", "agent", |d| {
         let mut t = template("agent", "v2");
         t.spec.node_selector = Some(labels(&[("role", "worker")]));
@@ -154,8 +164,16 @@ async fn r2_daemonset_surge_rechecks_should_run() {
     })
     .await;
     mark_all_ready(&server, &pods_of(&server, "ds2", "agent"));
+    eventually(&server, "ds2", "both pods available", || {
+        ds_status_is(&server, "ds2", "agent", (2, 2, 2, 2, 2, 0, 0))
+    })
+    .await;
     let old_s2 = targets(&pods_of(&server, "ds2", "agent"))["s2"].clone();
     set_pod_not_ready(&server, "ds2", &old_s2.metadata.name);
+    eventually(&server, "ds2", "s2 pod unavailable", || {
+        ds_status_is(&server, "ds2", "agent", (2, 2, 1, 1, 2, 0, 1))
+    })
+    .await;
     update_retry::<Node, _>(&server, "", "s2", |n| {
         n.spec.taints = vec![Taint {
             key: "example.com/drain".to_owned(),
@@ -163,6 +181,12 @@ async fn r2_daemonset_surge_rechecks_should_run() {
             ..Taint::default()
         }];
     });
+    // The template watch can overtake the node watch. Require the old s2
+    // pod to count as misscheduled before triggering the surge.
+    eventually(&server, "ds2", "controller observed the s2 taint", || {
+        ds_status_is(&server, "ds2", "agent", (1, 1, 1, 1, 1, 1, 0))
+    })
+    .await;
     update_retry::<DaemonSet, _>(&server, "ds2", "agent", |d| {
         let mut t = template("agent", "v2");
         t.spec.node_selector = None;
