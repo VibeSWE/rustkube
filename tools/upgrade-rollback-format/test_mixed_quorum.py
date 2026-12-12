@@ -2,8 +2,10 @@
 """Mixed-version 3-voter quorum proof for `test-upgrade-rollback-format` (policy 20).
 
 Three real release `rustkube-server-single server --ha-cluster --disable-agent` voters
-share one Raft quorum. `--bin-dir-n` is a release WITHOUT large WAL frames (WAL format v2
-only), `--bin-dir-n1` one WITH them (a `> 1 MiB` log entry is written into a format-v3
+share one Raft quorum. By default `--bin-dir-n` is a release WITHOUT large WAL frames (WAL
+format v2 only). For a v3-capable N, including self-upgrades, use `--n-reads-v3`: in p1c
+and p4 N must rejoin and serve every acknowledged write from v3 stores. `--bin-dir-n1`
+supports large frames (a `> 1 MiB` log entry is written into a format-v3
 segment, `crates/rk-wal/src/frame.rs` version contract). Every write the API
 acknowledges (`201`) is recorded with a digest of its value; every verification reads it
 back from a client (`GET` on every live voter, linearizable) and fails on any missing or
@@ -17,8 +19,8 @@ different value.
                        (the safe rollback window)
     p1c large write    the voter returns to N+1; a `> 1 MiB` write through the N leader (may
                        be refused, never acknowledged-then-lost). If it left a v3 segment,
-                       N refuses that store (non-zero exit, byte-identical) before the voter
-                       goes back to N+1
+                       legacy N refuses the store without modifying it. A v3 reader must
+                       serve all acknowledged writes before the voter goes back to N+1
     p2  2x N+1         the leader is N+1 with an N follower: small writes and a
                        `> 1 MiB` write. An N+1 leader that sees the N member lacks WAL v3
                        (`/raft/status` `wal_v3_missing`, F-022) must refuse it cleanly
@@ -391,6 +393,16 @@ class Proof:
         check(tree_digest(q.store(i)) == before, f"N modified the store of voter {i} while refusing it")
         return {"exit_code": rc, "message": q.log_tail(i, 3)}
 
+    def check_v3_on_n(self, i: int, timeout: float) -> dict[str, Any] | None:
+        """Probe the stopped voter's v3 store under the expected N reader contract."""
+        if not self.args.n_reads_v3:
+            return self.refuses_on_n(i, timeout)
+        self.q.start(i, "n")
+        self.q.wait_ready(list(VOTERS), timeout)
+        self.verify("p1c-n-on-v3", list(VOTERS))
+        self.q.stop_clean(i)
+        return None
+
     def restart(self, i: int, ver: str) -> None:
         self.q.stop_clean(i)
         self.q.start(i, ver)
@@ -443,7 +455,7 @@ class Proof:
         if fi.WAL_FORMAT_VERSION_LARGE in vers.values():
             check(large_p1 == 201,
                   f"p1c: voter {f1} wrote a v3 segment for an unacknowledged write: {large_p1}")
-            refusal = self.refuses_on_n(f1, t)
+            refusal = self.check_v3_on_n(f1, t)
         else:
             check(side["magic"] != "HK" and not side["mark_file"],
                   f"p1c: voter {f1} published a design-C sidecar before any v3 segment: {side}")
@@ -454,10 +466,11 @@ class Proof:
                   sidecar=side, n_refusal=refusal)
 
         # p2: two voters on N+1 and an N+1 leader with one N follower.
-        for i in [i for i in VOTERS if i != leader][:1] + [leader]:
-            self.restart(i, "n1")
-            leader = q.wait_ready(list(VOTERS), t)
-        old = [i for i in VOTERS if q.version[i] == "n"][0]
+        # Keep the voter upgraded in p1c even if leadership moved during its restart.
+        second = leader if leader != f1 else self.follower(leader, "n")
+        self.restart(second, "n1")
+        leader = q.wait_ready(list(VOTERS), t)
+        old = next(i for i in VOTERS if q.version[i] == "n")
         for _ in range(3):
             if q.version[leader] == "n1":
                 break
@@ -558,6 +571,9 @@ class Proof:
             check(tree_digest(q.store(i)) == before[i],
                   f"p4: N modified the store of voter {i} while refusing it")
             downgrade.setdefault("messages", {})[str(i)] = q.log_tail(i, 5)
+        if self.args.n_reads_v3:
+            check(bool(v3_voters), "p4: expected a v3 store after the large write")
+            check(not refused, f"p4: v3-capable N refused voters {refused}")
         unsafe = [i for i in v3_voters if i not in refused]
         live = [i for i in VOTERS if q.alive(i)]
         if unsafe and 2 * len(live) <= len(VOTERS):
@@ -592,7 +608,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--bin-dir-n", type=pathlib.Path, required=True,
-                   help="dir holding release N rustkube-server-single (no WAL v3)")
+                   help="dir holding release N rustkube-server-single")
+    p.add_argument("--n-reads-v3", action="store_true",
+                   help="require N to serve v3 stores, including during self-upgrades")
     p.add_argument("--bin-dir-n1", type=pathlib.Path, required=True,
                    help="dir holding release N+1 rustkube-server-single (WAL v3)")
     p.add_argument("--work-root", type=pathlib.Path, default=None,
@@ -614,7 +632,7 @@ def run(args: argparse.Namespace) -> dict[str, Any]:
                               "binaries": {k: binary_identity(b) for k, b in bins.items()},
                               "phases_completed": [], "phases": {}, "v3_segment_observed": False,
                               "mixed_large_write_safe": False,
-                              "findings": []}
+                              "n_reads_v3": args.n_reads_v3, "findings": []}
     work = pathlib.Path(tempfile.mkdtemp(prefix="rk-mixed-quorum-", dir=args.work_root))
     q = Quorum(bins, work, args)
     proof = Proof(q, report, args)

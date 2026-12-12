@@ -33,12 +33,17 @@ jobs:
   tier1-pr-gate:
     name: Tier-1 PR Gate (< 90s) (${{ matrix.part }})
     runs-on: ubuntu-latest
-    # Keep clippy and test builds on separate runners for memory. The offline
-    # harnesses took ~700s of the 1311s lint job in run 48862130796.
+    # Keep the three largest suites off the shared test runner. A single
+    # Cargo job still lost the runner in 48932718094. Keep this matrix in
+    # sync with isolated_test_pkgs in scripts/ci-tier1.sh.
     strategy:
       fail-fast: false
       matrix:
-        part: [lint, test, harness]
+        part: [lint, harness, test-rest]
+        include:
+          - { part: test-rk-apiserver, isolated: true }
+          - { part: test-rk-dst, isolated: true }
+          - { part: test-rustkube-server-single, isolated: true }
     # A cold rust-cache build of the 80+ crate workspace takes >10 min on a hosted runner
     # (rustkube-server-single alone ~5 min); the in-script budget below still applies to warm runs.
     # Wave 5 outgrew 30 min, then 60 min: run 48430717416 was cancelled at the 60 min
@@ -51,6 +56,9 @@ jobs:
       # (exit 143). Same cleanup as conformance.yml / e2e-extended.yml.
       - name: Free runner disk
         if: matrix.part != 'harness'
+        env:
+          # The API server suite alone can peak above 30 GiB.
+          SWAP_SIZE: ${{ matrix.isolated && '40G' || '16G' }}
         run: |
           # Bound every destructive command: a wedged runner must fail the step, not
           # consume the whole job timeout (PR #16 run 48430717416 sat here for 60 min).
@@ -58,9 +66,9 @@ jobs:
           # Disk is not the limit (110 GB free), memory is: with 15 GB RAM + 2 GB swap the
           # runner was shut down three times on PR #16 while compiling rustkube-server-single.
           # Swap is best-effort: if the runner refuses or wedges swapon, continue with
-          # CARGO_BUILD_JOBS=2 rather than hanging the gate.
+          # bounded build parallelism rather than hanging the gate.
           if ! swapon --show=NAME --noheadings 2>/dev/null | grep -qx /swapfile-ci; then
-            timeout 60 sudo fallocate -l 16G /swapfile-ci \
+            timeout 60 sudo fallocate -l "$SWAP_SIZE" /swapfile-ci \
               && timeout 60 sudo chmod 600 /swapfile-ci \
               && timeout 60 sudo mkswap /swapfile-ci >/dev/null \
               && timeout 60 sudo swapon /swapfile-ci \
@@ -93,9 +101,8 @@ jobs:
           CI_CONFORMANCE_SCOPED: ${{ inputs.conformance_scoped && '1' || vars.CI_CONFORMANCE_SCOPED || '0' }}
           CI_CHECK_FMT: "1"
           CI_TIER1_PART: ${{ matrix.part }}
-          # Two parallel rustc processes keep the wave5 workspace build inside the
-          # runner's memory (see "Free runner disk").
-          CARGO_BUILD_JOBS: "2"
+          # Isolated suites compile one large test target at a time.
+          CARGO_BUILD_JOBS: ${{ matrix.isolated && '1' || '2' }}
           # The gate does not need debuginfo: dropping it cuts rustc memory and the
           # target size (the 16 GB runner lost communication at 75 min on 4da7335a).
           CARGO_PROFILE_DEV_DEBUG: "0"
