@@ -1,0 +1,68 @@
+# F-300 S5 adapter (devtmpfs) verify (branch-only, never lands), toolchain 1.100.1; product head pinned.
+name: F-300 verify
+on:
+  push:
+    branches: ["t3/f300-gha-verify-adapter-r5"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "4"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_TARGET_DIR: /mnt/rk-target
+  HEAD_SHA: af633104c2e85aab2b2cd3a0263cde68890e4826
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [clippy, msrv, cifast, rt, allocation]
+    name: ${{ matrix.leg }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: af633104c2e85aab2b2cd3a0263cde68890e4826
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.leg == 'msrv' && '1.85.0' || '1.100.1' }}
+          components: clippy, rustfmt
+      - run: sudo install -d -m 0755 -o "$(id -u)" -g "$(id -g)" "$CARGO_TARGET_DIR"
+      - if: matrix.leg == 'clippy'
+        run: |
+          cargo fmt --all --check
+          cargo clippy --locked -p rustkube-rt -p rustkube-kubelet-rt -p rk-kubelet -p rustkube-server-node-stream -p rustkube-server-single -p rustkube --all-targets -- -D warnings
+      - if: matrix.leg == 'msrv'
+        run: cargo check --locked -p rustkube-rt -p rustkube-kubelet-rt --all-targets
+      - if: matrix.leg == 'cifast'
+        run: cargo --locked xtask ci-fast --ledger conformance/ledger.toml --base-ref origin/t3/wave5-batch
+      - if: matrix.leg == 'rt'
+        run: |
+          cargo test --locked -p rustkube-rt --lib
+          cargo test --locked -p rustkube-rt --test lifecycle
+          cargo test --locked -p rustkube-kubelet-rt --lib
+      - if: matrix.leg == 'allocation'
+        run: |
+          set -euo pipefail
+          test_allocated_dev() {
+            local bin
+            bin=$(cargo test --locked --no-run -p rustkube-rt --test e2e --message-format=json \
+              | jq -r 'select(.profile.test == true and .target.name == "e2e") | .executable' | tail -1) || return 2
+            test -x "$bin" || return 2
+            sudo unshare -m --propagation private env PATH=/usr/sbin:/usr/bin:/sbin:/bin \
+              RK_REQUIRE_PRIVILEGED=1 RK_RT_REQUIRE_E2E=1 "$bin" allocated_devices_devcg
+          }
+          git restore --source=a77dbb221dbe9a4728089ae67a1c02dc0d6d2100 -- crates/rustkube-rt/src/launch.rs
+          if test_allocated_dev 2>&1 | tee control.log; then
+            echo "::error::unfixed launcher accepted the plugin node"
+            exit 1
+          fi
+          grep -F 'non-privileged container has writable devtmpfs mount at /dev/plugin-null' control.log
+          git restore --source="$HEAD_SHA" -- crates/rustkube-rt/src/launch.rs
+          git diff --exit-code
+          test_allocated_dev 2>&1 | tee fixed.log
+          grep -F 'RK e2e allocated_devices_devcg attached ok' fixed.log
+          grep -F 'PLUGIN_WRITE_OK' fixed.log
