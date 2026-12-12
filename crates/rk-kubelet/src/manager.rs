@@ -1830,6 +1830,9 @@ async fn node_status_loop<E: KubeletEnv>(
         holds = snap.pod_network_holds;
         let in_use = sh.deps.volumes.volumes_in_use();
         reporter.set_runtime_handlers(crate::node::runtime_handlers(&*sh.deps.runtime));
+        if let Some(dm) = &sh.devices {
+            reporter.set_device_resources(dm.node_resources());
+        }
         let out = reporter
             .sync_with_volumes(
                 &*sh.deps.client,
