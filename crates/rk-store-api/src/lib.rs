@@ -18,6 +18,7 @@
 
 #![warn(missing_docs)]
 #![deny(clippy::indexing_slicing)]
+#![deny(clippy::redundant_clone)]
 
 use core::fmt;
 use core::future::Future;

@@ -665,6 +665,11 @@ pub enum ParseOutcome {
     Drop,
 }
 
+// The inline `Query` payload is intentional (see above); pin it so the accepted
+// large variant cannot silently grow past one `ParsedQuery` plus the rcode/tag.
+const _: () =
+    assert!(core::mem::size_of::<ParseOutcome>() <= core::mem::size_of::<ParsedQuery>() + 8);
+
 /// Parses a raw incoming DNS query packet without allocating on the heap.
 ///
 /// Enforces:
