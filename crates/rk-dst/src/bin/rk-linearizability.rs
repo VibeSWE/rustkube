@@ -49,10 +49,9 @@ WORKLOAD & CHECKER OPTIONS:
   --max-steps <N>               Porcupine DFS step budget [default: 2000000]
   --timeout-secs <N>            Checker timeout in seconds (watch validation, hint
                                 construction and search together) [default: 30]
-  --delete-retry-budget <N>     Lost read-then-CAS rounds after which the server answers
-                                409 to a DELETE whose preconditions hold; 0 for a server
-                                that retries without bound (stock kube-apiserver)
-                                [default: 16, the RustKube API server's budget]
+  --delete-retry-budget <N>     Allow a legacy DELETE 409 after N lost CAS rounds even
+                                when preconditions hold. Zero disables this allowance
+                                [default: 0 for RustKube and stock kube-apiserver]
   --watch-timeout-secs <N>      Server-side timeoutSeconds of each watch request; an
                                 ended watch is resumed from its last resourceVersion
                                 [default: 60]
@@ -501,7 +500,7 @@ mod tests {
                 "--url",
                 "http://127.0.0.1:6443",
                 "--delete-retry-budget",
-                "0",
+                "16",
                 "--watch-timeout-secs",
                 "20",
                 "--watch-drain-timeout-secs",
@@ -515,7 +514,7 @@ mod tests {
         )
         .unwrap()
         .expect("parsed");
-        assert_eq!(args.config.delete_retry_budget, 0);
+        assert_eq!(args.config.delete_retry_budget, 16);
         assert_eq!(args.config.watch_timeout_seconds, 20);
         assert_eq!(args.config.watch_drain_timeout, Duration::from_secs(9));
         assert_eq!(args.config.quiet_before_drain, Duration::from_secs(65));
@@ -525,10 +524,7 @@ mod tests {
             parse_args(["rk-linearizability", "--url", "http://127.0.0.1:6443"].map(str::to_owned))
                 .unwrap()
                 .expect("parsed");
-        assert_eq!(
-            defaults.config.delete_retry_budget,
-            rk_dst::kv_model::DEFAULT_DELETE_RETRY_BUDGET
-        );
+        assert_eq!(defaults.config.delete_retry_budget, 0);
         assert_eq!(defaults.config.watch_timeout_seconds, 60);
         assert_eq!(defaults.config.quiet_before_drain, Duration::ZERO);
         assert!(

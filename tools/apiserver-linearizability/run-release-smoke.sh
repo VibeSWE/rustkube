@@ -281,8 +281,8 @@ if ! [[ "$WATCHES" =~ ^[0-9]+$ ]] || [[ "$WATCHES" -lt 1 ]]; then
     echo "error: LINCHECK_WATCHES must be an integer >= 1 (got: $WATCHES)" >&2
     exit 2
 fi
-# Default to RustKube's server delete retry budget (16).
-DELETE_RETRY_BUDGET="${LINCHECK_DELETE_RETRY_BUDGET:-16}"
+# RustKube returns 504 on exhaustion. Only legacy servers need a 409 allowance.
+DELETE_RETRY_BUDGET="${LINCHECK_DELETE_RETRY_BUDGET:-0}"
 QUIET_SECS="${LINCHECK_QUIET_SECS:-0}"
 WATCH_TIMEOUT_SECS="${LINCHECK_WATCH_TIMEOUT_SECS:-60}"
 WAL_SEGMENT_MIB="${RK_WAL_SEGMENT_MIB:-16}"
