@@ -123,6 +123,70 @@ fn with_plugin(plugin: &Arc<Plugin>) -> rk_kubelet::KubeletConfig {
     c
 }
 
+fn registration_config(dir: &std::path::Path) -> rk_kubelet::KubeletConfig {
+    let mut c = config();
+    let host = rk_device_plugin::DevicePluginConfig::new(dir);
+    c.device_plugins = Some(DevicePluginsHandle(Arc::new(host)));
+    c
+}
+
+#[tokio::test(start_paused = true)]
+async fn foreign_kubelet_socket_disables_plugins_but_node_stays_ready() {
+    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join(rk_device_plugin::api::KUBELET_SOCKET);
+    let foreign = UnixListener::bind(&path).expect("foreign listener");
+    foreign.set_nonblocking(true).expect("nonblocking");
+    let ino = || path.metadata().expect("socket").ino();
+    let original = ino();
+    let h = Harness::start_with(registration_config(dir.path())).await;
+    assert_eq!(ino(), original);
+    drop(foreign.accept().expect("connect probe"));
+    assert!(h.has_event("DevicePluginService", "live server"));
+    h.create_pod(&pod("web", vec![container("app")]));
+    wait_until(
+        "ordinary pod and node ready",
+        Duration::from_secs(30),
+        || {
+            h.kubelet.last_published_ready()
+                && h.pod("web").is_some_and(|p| p.status.phase == "Running")
+        },
+    )
+    .await;
+    let _client = UnixStream::connect(&path).expect("still listening");
+    drop(foreign.accept().expect("same listener accepts"));
+    assert_eq!(ino(), original);
+
+    // The other kubelet can go away briefly during a restart. Health
+    // checks must not take over the registration path in that window.
+    drop(foreign);
+    tokio::time::sleep(h.config.node_status_update_frequency * 3).await;
+    assert!(!h.has_event("DevicePluginService", "service started"));
+    assert!(h.has_event("DevicePluginService", "disabled until kubelet restart"));
+    assert!(h.kubelet.last_published_ready());
+    h.kubelet.shutdown().await;
+    assert_eq!(ino(), original);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stale_kubelet_socket_is_served_after_connection_refused() {
+    use std::os::unix::net::{UnixListener, UnixStream};
+
+    let dir = tempfile::tempdir().expect("dir");
+    let path = dir.path().join(rk_device_plugin::api::KUBELET_SOCKET);
+    drop(UnixListener::bind(&path).expect("stale socket"));
+    assert_eq!(
+        UnixStream::connect(&path).expect_err("stale").kind(),
+        std::io::ErrorKind::ConnectionRefused
+    );
+    let h = Harness::start_with(registration_config(dir.path())).await;
+    assert!(h.has_event("DevicePluginService", "service started"));
+    drop(UnixStream::connect(&path).expect("new registration listener"));
+    h.kubelet.shutdown().await;
+}
+
 #[tokio::test(start_paused = true)]
 async fn a_failed_start_recreates_the_container_with_the_checkpointed_devices() {
     let plugin = Plugin::new(&["g0", "g1"]);
