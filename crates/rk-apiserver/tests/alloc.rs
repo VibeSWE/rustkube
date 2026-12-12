@@ -466,11 +466,11 @@ fn pod_value(node: &str, image: &str) -> Bytes {
     pod.metadata.name = "worker".into();
     pod.metadata.namespace = "default".into();
     pod.spec.node_name = node.into();
-    pod.spec.containers.push(rk_api_core::Container {
+    pod.spec.containers = Some(vec![rk_api_core::Container {
         name: "worker".into(),
         image: image.into(),
         ..Default::default()
-    });
+    }]);
     let mut buf = Vec::new();
     pod.encode_for_storage(&mut buf).unwrap();
     Bytes::from(buf)
@@ -555,14 +555,14 @@ fn node_filtered_pod_watch_preserves_both_sides_in_one_revision() {
     let Some(WatchItem::Deleted(old)) = a.try_next() else {
         panic!("missing leave")
     };
-    assert_eq!(old.spec.containers[0].image, "v1");
+    assert_eq!(old.spec.containers.as_ref().unwrap()[0].image, "v1");
     assert_eq!(old.metadata.resource_version, rev.to_string());
     assert_eq!(a.last_revision().get(), start);
     assert!(!a.bookmarks_allowed());
     let Some(WatchItem::Added(new)) = a.try_next() else {
         panic!("missing re-entry")
     };
-    assert_eq!(new.spec.containers[0].image, "v3");
+    assert_eq!(new.spec.containers.as_ref().unwrap()[0].image, "v3");
     assert!(a.bookmarks_allowed());
     assert_eq!(a.last_revision().get(), rev);
     for watcher in [&mut b, &mut negated] {
@@ -572,7 +572,7 @@ fn node_filtered_pod_watch_preserves_both_sides_in_one_revision() {
         let Some(WatchItem::Deleted(left)) = watcher.try_next() else {
             panic!("missing exit")
         };
-        assert_eq!(entered.spec.containers[0].image, "v2");
+        assert_eq!(entered.spec.containers.as_ref().unwrap()[0].image, "v2");
         assert_eq!(entered, left);
         assert!(watcher.try_next().is_none());
     }
@@ -619,7 +619,7 @@ fn node_filtered_watchlist_handles_unassigned_large_and_invalid_pods() {
     let Some(WatchItem::Added(obj)) = bound.try_next() else {
         panic!("missing oversized Pod")
     };
-    assert_eq!(obj.spec.containers[0].image, image);
+    assert_eq!(obj.spec.containers.as_ref().unwrap()[0].image, image);
     commit(&api, vec![put(pod_value("a", "v2"))]);
     assert!(empty.try_next().is_none());
     assert!(matches!(bound.try_next(), Some(WatchItem::Modified(_))));
