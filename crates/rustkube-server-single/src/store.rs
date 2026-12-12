@@ -1604,7 +1604,7 @@ impl ControlPlaneStore for ServerStore {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -2174,7 +2174,7 @@ mod tests {
         }
     }
 
-    fn mem_ha() -> HaStoreHandle {
+    pub(crate) fn mem_ha() -> HaStoreHandle {
         struct NoPeers;
         impl rk_raft_store::ha::RaftTransport for NoPeers {
             fn send(&self, _msg: rk_raft_store::ha::Message) {}

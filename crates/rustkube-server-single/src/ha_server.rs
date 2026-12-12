@@ -1265,3 +1265,81 @@ async fn rbac_digest<S: rk_store_api::KvStore>(
 async fn drain_join_set(tasks: &mut JoinSet<()>) {
     while tasks.join_next().await.is_some() {}
 }
+
+#[cfg(test)]
+mod freshness_tests {
+    use super::*;
+    use rk_store_api::{KvStore, TxnRequest};
+
+    #[tokio::test]
+    async fn one_refresh_covers_queued_read_indices_and_retains_the_proven_count() {
+        let store = crate::store::tests::mem_ha();
+        let policy = RbacObjectCache::new();
+        let publisher = Arc::new(RbacSnapshotPublisher::new(Arc::new(
+            rk_authz::SnapshotStore::new(policy.compile()),
+        )));
+        let fresh = RbacFreshness::new(
+            Arc::clone(store.inner()),
+            Arc::clone(&publisher),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let churn = || store.txn(TxnRequest::put("/registry/pods/ns/a", "v"));
+        churn().await.unwrap();
+        assert!(publisher.publish(&policy, store.read_index().await.unwrap()));
+        churn().await.unwrap();
+        let need = store.read_index().await.unwrap();
+        // More writes completed while this request waited for the refresh lock.
+        churn().await.unwrap();
+        let later = store.read_index().await.unwrap();
+        assert!(later > need);
+        fresh.refresh(need).await.unwrap();
+        assert_eq!(publisher.published_revision(), Some(later));
+        assert_eq!(*fresh.counted.lock().await, Some((later, 0)));
+
+        // An undecodable new grant cannot be certified by a cached count.
+        store
+            .txn(TxnRequest::put("/registry/roles/ns/bad", "bad"))
+            .await
+            .unwrap();
+        assert!(fresh.ensure_fresh().await.is_err());
+        assert_eq!(publisher.published_revision(), Some(later));
+        store.inner().shutdown();
+        assert!(fresh.ensure_fresh().await.is_err());
+    }
+
+    #[tokio::test]
+    async fn snapshot_proof_rejects_lag_deletion_and_equal_count_replacement() {
+        let store = rk_mvcc_cacher::MvccCacher::new();
+        for prefix in RBAC_PREFIXES {
+            let key = [prefix, b"example"].concat();
+            store
+                .txn(TxnRequest::put(key.clone(), "first"))
+                .await
+                .unwrap();
+            let basis = store.current_revision();
+            store
+                .txn(TxnRequest::put("/registry/pods/ns/p", "churn"))
+                .await
+                .unwrap();
+            let need = store.current_revision();
+            let pinned = store.snapshot();
+            assert_eq!(unchanged_rbac_through(&pinned, basis, need, 1), Some(need));
+            assert_eq!(unchanged_rbac_through(&pinned, basis, need, 0), None);
+            store
+                .txn(TxnRequest::put(key.clone(), "replacement"))
+                .await
+                .unwrap();
+            let next = store.current_revision();
+            assert_eq!(unchanged_rbac_through(&pinned, basis, next, 1), None);
+            assert_eq!(
+                unchanged_rbac_through(&store.snapshot(), basis, next, 1),
+                None
+            );
+            store.txn(TxnRequest::delete(key, None)).await.unwrap();
+            assert_eq!(
+                unchanged_rbac_through(&store.snapshot(), next, next, 1),
+                None
+            );
+        }
+    }
+}
