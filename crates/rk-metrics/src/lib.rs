@@ -23,6 +23,9 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 #![deny(clippy::indexing_slicing)]
+#![deny(clippy::redundant_clone)]
+// `str` ranges panic off a char boundary; `indexing_slicing` does not cover them.
+#![deny(clippy::string_slice)]
 
 pub mod encode;
 pub mod k8s;

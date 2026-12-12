@@ -23,6 +23,7 @@
 
 #![warn(missing_docs)]
 #![deny(clippy::indexing_slicing)]
+#![deny(clippy::redundant_clone)]
 
 mod btree;
 mod index;
