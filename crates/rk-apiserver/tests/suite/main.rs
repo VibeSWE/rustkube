@@ -156,6 +156,7 @@ mod dra_r4;
 mod dra_r5;
 mod dra_smp;
 mod dra_taint_rules;
+mod evictions_w5b;
 mod flowcontrol;
 mod http;
 mod list_delete_p2;
