@@ -2636,11 +2636,17 @@ async fn start_ha_control_plane(
     let controllers_leading = Arc::new(AtomicBool::new(false));
     let scheduler_leading = Arc::new(AtomicBool::new(false));
 
-    let mut bg_tasks = vec![tokio::spawn(run_node_graph_feeder(
-        store.clone(),
-        node_graph,
-        bg_shutdown.signal(),
-    ))];
+    // The HA store wakes this cursor from its Raft thread. If the feeder
+    // queues behind request tasks, each graph-gated request during lag
+    // can synchronously scan a full Pod snapshot on those same workers.
+    // Drive the cursor independently. Keep the same probe, revision fence,
+    // fallback and cooperative shutdown as the async feeder.
+    let graph_store = store.clone();
+    let graph_stop = bg_shutdown.signal();
+    let runtime = tokio::runtime::Handle::current();
+    let mut bg_tasks = vec![tokio::task::spawn_blocking(move || {
+        runtime.block_on(run_node_graph_feeder(graph_store, node_graph, graph_stop));
+    })];
     if config.compaction.is_enabled() {
         bg_tasks.push(spawn_compactor(
             store.clone(),
