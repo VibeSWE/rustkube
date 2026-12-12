@@ -149,3 +149,35 @@ fn watch_list_initial_batches_allocate_at_most_their_iterator_stack() {
         "every batch's charge returned"
     );
 }
+
+/// Subtract the identical tree, history and result work of a store without
+/// watchers. The extra cost of matching and enqueuing a warm batch must be zero.
+#[test]
+fn live_batch_fanout_does_not_allocate_once_warm() {
+    use rk_store_api::{BatchOp, BatchTxnRequest};
+    let bare = budgeted();
+    let watched = budgeted();
+    let mut watchers: Vec<_> = (0..32)
+        .map(|_| {
+            watched
+                .subscribe(b"/a/", watched.current_revision())
+                .unwrap()
+        })
+        .collect();
+    let request = BatchTxnRequest::new(
+        (0..32)
+            .map(|i| BatchOp::put(format!("/a/{i}"), "v"))
+            .collect(),
+    );
+    for round in 0..16 {
+        let (base, _) = allocs_of(|| bare.batch_txn_sync(request.clone()).unwrap());
+        let (with_fanout, _) = allocs_of(|| watched.batch_txn_sync(request.clone()).unwrap());
+        for w in &mut watchers {
+            assert_eq!(drain(w, usize::MAX), request.ops.len());
+        }
+        assert_eq!(watched.stats().watch_buffer_bytes, 0);
+        if round >= 2 {
+            assert_eq!(with_fanout, base, "extra allocations in round {round}");
+        }
+    }
+}

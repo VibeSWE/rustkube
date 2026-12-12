@@ -3945,3 +3945,40 @@ fn f165b_cursor_reserving_inside_multi_key_live_admission_never_exceeds_the_budg
     drop(other);
     assert_eq!(s.stats().watch_buffer_bytes, 0);
 }
+
+#[test]
+fn batch_runs_preserve_order_and_admit_by_watcher_id() {
+    use rk_store_api::BatchOp;
+    // The first subscriber spans two prefix lengths and matches disjoint
+    // runs. It must win the shared budget even though the root prefix sorts
+    // first. A short key and a repeated key exercise both run boundaries.
+    let keys = ["/a/01", "/a/02", "/", "/b/03", "/a/01", "/b/04", "/b/05"];
+    let first_charge = 6 * F165_CREATE + 1; // repeated key retains its old value
+    let budget = first_charge + DELTA_OVERHEAD_BYTES + 2; // either fits alone
+    let s = MvccCacher::with_config(MvccConfig {
+        watch_buffer_max_bytes: budget,
+        ..MvccConfig::default()
+    });
+    let head = s.current_revision();
+    let mut first = s
+        .subscribe_prefixes(&[b"/b/0", b"/a/", b"/a/0"], head)
+        .unwrap();
+    let mut second = s.subscribe(b"", head).unwrap();
+    let rev = s
+        .batch_txn_sync(BatchTxnRequest::new(
+            keys.iter().map(|k| BatchOp::put(*k, "v")).collect(),
+        ))
+        .unwrap()
+        .rev;
+    assert_eq!(s.stats().watch_buffer_bytes, first_charge);
+    assert_eq!(s.stats().watch_overflows, 1);
+    assert!(second.try_next().is_err());
+    for (i, k) in keys.iter().filter(|k| **k != "/").enumerate() {
+        let ev = first.try_next().unwrap().unwrap();
+        assert_eq!(ev.key().unwrap().as_ref(), k.as_bytes());
+        assert_eq!(ev.rev(), rev);
+        assert_eq!(first.rev_has_more(), i < 5);
+    }
+    assert_eq!(first.try_next().unwrap(), None);
+    assert_eq!(s.stats().watch_buffer_bytes, 0);
+}

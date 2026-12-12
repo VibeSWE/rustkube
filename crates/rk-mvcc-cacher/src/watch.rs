@@ -451,6 +451,39 @@ impl WatchProbe {
     }
 }
 
+/// One subscription to a prefix that matched this revision. All subscribers
+/// to that prefix share a range of hits in the batch scratch.
+#[derive(Debug)]
+struct BatchMatch {
+    id: u64,
+    slot: Arc<Slot>,
+    range: std::ops::Range<usize>,
+}
+
+/// Cleared between revisions. Retain at most 64 KiB total and no references.
+#[derive(Debug, Default)]
+struct BatchScratch {
+    /// Prefix length and delta index. Keep the keys in the original batch.
+    hits: Vec<(usize, usize)>,
+    matches: Vec<BatchMatch>,
+    indices: Vec<usize>,
+}
+
+impl BatchScratch {
+    fn reset(&mut self) {
+        let bytes = self.hits.capacity() * size_of::<(usize, usize)>()
+            + self.matches.capacity() * size_of::<BatchMatch>()
+            + self.indices.capacity() * size_of::<usize>();
+        if bytes > 64 * 1024 {
+            *self = Self::default();
+        } else {
+            self.hits.clear();
+            self.matches.clear();
+            self.indices.clear();
+        }
+    }
+}
+
 /// Watcher registry bucketed by exact prefix.
 #[derive(Debug, Default)]
 pub(crate) struct Registry {
@@ -465,6 +498,7 @@ pub(crate) struct Registry {
     watchers: usize,
     /// Reusable scratch for overflowed watchers found during fan-out.
     evict: Vec<(u64, Arc<Slot>)>,
+    batch: BatchScratch,
 }
 
 /// Sorted, deduplicated `prefixes` with every prefix covered by a shorter one
@@ -640,73 +674,93 @@ impl Registry {
             return self.fanout(single, wakers);
         }
         let rev = first_delta.rev;
-        let mut matches: Vec<(u64, usize)> = Vec::new();
-        let mut slots: BTreeMap<u64, Arc<Slot>> = BTreeMap::new();
-        for (delta_idx, delta) in deltas.iter().enumerate() {
-            let key = delta.key.as_ref();
+        // Group by exact prefix first. Even interleaved keys now cost one
+        // hit per matching bucket, not one per (watcher, delta) pair.
+        let mut batch = std::mem::take(&mut self.batch);
+        for (i, delta) in deltas.iter().enumerate() {
             for &len in self.lens.keys() {
-                let Some(prefix) = key.get(..len) else {
+                let Some(prefix) = delta.key.get(..len) else {
                     break;
                 };
-                let Some(bucket) = self.buckets.get(prefix) else {
-                    continue;
-                };
-                for (id, slot) in bucket {
-                    if rev <= slot.skip_through || slot.overflowed.load(Ordering::Relaxed) {
-                        continue;
-                    }
-                    if matches.is_empty() {
-                        matches.reserve(deltas.len());
-                    }
-                    matches.push((*id, delta_idx));
-                    slots.entry(*id).or_insert_with(|| slot.clone());
+                if self.buckets.contains_key(prefix) {
+                    batch.hits.push((len, i));
                 }
             }
         }
-        if matches.is_empty() {
-            return 0;
+        let prefix = |&(len, i): &(usize, usize)| deltas.get(i)?.key.get(..len);
+        batch.hits.sort_unstable_by_key(|hit| (prefix(hit), hit.1));
+        let mut end = 0;
+        for hits in batch.hits.chunk_by(|a, b| prefix(a) == prefix(b)) {
+            let start = end;
+            end += hits.len();
+            let Some(bucket) = hits
+                .first()
+                .and_then(prefix)
+                .and_then(|p| self.buckets.get(p))
+            else {
+                continue;
+            };
+            for (id, slot) in bucket {
+                if rev > slot.skip_through && !slot.overflowed.load(Ordering::Relaxed) {
+                    batch.matches.push(BatchMatch {
+                        id: *id,
+                        slot: Arc::clone(slot),
+                        range: start..end,
+                    });
+                }
+            }
         }
-        // Stable sort groups by watcher id while preserving original delta order.
-        matches.sort_by_key(|&(id, _)| id);
 
+        // Admission order matters under a shared byte budget.
+        batch.matches.sort_unstable_by_key(|m| m.id);
         let mut overflowed = 0;
-        for group in matches.chunk_by(|a, b| a.0 == b.0) {
-            let Some(&(id, _)) = group.first() else {
+        for group in batch.matches.chunk_by(|a, b| a.id == b.id) {
+            let Some(first) = group.first() else {
                 continue;
             };
-            let Some(slot) = slots.remove(&id) else {
-                continue;
-            };
+            let slot = &first.slot;
+            batch.indices.clear();
+            for m in group {
+                if let Some(hits) = batch.hits.get(m.range.clone()) {
+                    batch.indices.extend(hits.iter().map(|&(_, i)| i));
+                }
+            }
+            // Normalized prefixes are disjoint. Each individual bucket is
+            // already in delta order, only a union needs reordering.
+            if group.len() > 1 {
+                batch.indices.sort_unstable();
+            }
             let mut st = lock(&slot.state);
             if st.overflow.is_some() {
                 continue;
             }
             slot.last_matched.store(rev, Ordering::Release);
-            let charge = group
-                .iter()
-                .filter_map(|&(_, i)| deltas.get(i))
+            let count = batch.indices.len();
+            let events = batch.indices.iter().filter_map(|&i| deltas.get(i));
+            let charge = events
+                .clone()
                 .fold(0usize, |acc, d| acc.saturating_add(d.queued_charge()));
             // F-165b: the whole revision is reserved for this watcher in one
             // bounded step before its first delta is queued.
-            if st.queue.len().saturating_add(group.len()) > st.cap || !self.reserve(charge) {
+            if st.queue.len().saturating_add(count) > st.cap || !self.reserve(charge) {
                 st.overflow = Some(rev);
                 st.discard_unexposed_on_overflow(&self.meter);
                 slot.overflowed.store(true, Ordering::Release);
                 overflowed += 1;
-                self.evict.push((id, slot.clone()));
+                self.evict.push((first.id, Arc::clone(slot)));
             } else {
                 #[cfg(test)]
                 live_admit_hook();
-                for &(_, delta_idx) in group {
-                    if let Some(delta) = deltas.get(delta_idx) {
-                        st.push_reserved(Item::Delta(delta.clone()));
-                    }
+                for delta in events {
+                    st.push_reserved(Item::Delta(Arc::clone(delta)));
                 }
             }
             if let Some(w) = st.waker.take() {
                 wakers.push(w);
             }
         }
+        batch.reset();
+        self.batch = batch;
         self.evict_overflowed();
         overflowed
     }
