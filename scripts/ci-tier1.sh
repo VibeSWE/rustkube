@@ -20,12 +20,19 @@ cd "$repo_root"
 # CI_TIER1_PART splits the gate across runners (ci.yml matrix).
 #   lint     fmt, xtask, conformance ratchet, clippy, lightweight tools, size budget
 #   test     workspace binaries + unit/integration/doc tests
+#   test-rest and test-<package> split that work across hosted runners
 #   harness  slower offline Python and shell suites, starting with sonobuoy
 #   all      every check in the historical order (default for local runs)
 tier1_part=${CI_TIER1_PART:-all}
+isolated_test_pkgs=(rk-apiserver rk-dst rustkube-server-single)
 case "$tier1_part" in
-    all|lint|test|harness) ;;
-    *) echo "ERROR: CI_TIER1_PART must be all, lint, test or harness (got '$tier1_part')" >&2; exit 2 ;;
+    all|lint|test|harness|test-rest) ;;
+    test-*)
+        if [[ " ${isolated_test_pkgs[*]} " != *" ${tier1_part#test-} "* ]]; then
+            echo "ERROR: unknown test shard '$tier1_part'" >&2
+            exit 2
+        fi ;;
+    *) echo "ERROR: unknown CI_TIER1_PART '$tier1_part'" >&2; exit 2 ;;
 esac
 want() { [[ "$tier1_part" == all || "$tier1_part" == "$1" ]]; }
 
@@ -172,11 +179,21 @@ discover_doctest_pkg_flags() {
 if want lint; then
     run_step "clippy (--locked --workspace --all-targets -D warnings)" cargo clippy --locked --workspace "${workspace_excludes[@]}" --all-targets -- -D warnings
 fi
-if want test; then
+if [[ "$tier1_part" == test-* && "$tier1_part" != test-rest ]]; then
+    # cargo test builds this package's own binaries and includes doctests.
+    run_step "isolated tests (${tier1_part#test-})" cargo test --locked -p "${tier1_part#test-}"
+elif want test || [[ "$tier1_part" == test-rest ]]; then
 # Prune stale snapshot binaries and rebuild workspace bins (e.g. rustkube-anchor, rustkube-launch)
 # before running integration tests so warm snapshots never leak pre-rename binaries.
 rm -f target/debug/rustkube-anchor target/debug/rustkube-launch
 run_step "workspace binaries (--locked --workspace --bins)" cargo build --locked --workspace "${workspace_excludes[@]}" --bins
+if [[ "$tier1_part" == test-rest ]]; then
+    # Exclude only from tests. Other suites still need the workspace binaries.
+    workspace_exclude_pkgs+=("${isolated_test_pkgs[@]}")
+    for pkg in "${isolated_test_pkgs[@]}"; do
+        workspace_excludes+=(--exclude "$pkg")
+    done
+fi
 if command -v cargo-nextest >/dev/null 2>&1 || cargo nextest --version >/dev/null 2>&1; then
     run_step "workspace tests (nextest)" cargo nextest run --locked --workspace "${workspace_excludes[@]}"
     discover_doctest_pkg_flags
