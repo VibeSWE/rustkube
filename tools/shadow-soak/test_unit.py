@@ -5088,7 +5088,7 @@ class VoterHelpers(Base):
             rc = host.get("arm_rc", 0)
             return rc, json.dumps({"ok": rc == 0}), ("refusing to arm: K3s is not healthy" if rc else "")
         if inner[:1] == [SERVER_BIN] and inner[-1] == "--help":
-            return 0, host["help"], ""
+            return host.get("help_rc", 0), host["help"], ""
         if inner[:2] == ["systemctl", "--user"]:
             verb, unit = inner[2], inner[-1]
             if host.get("manager_down"):
@@ -5398,6 +5398,12 @@ class VoterLaunchGuardrailTests(VoterHelpers):
                 "--pki-dir", f"{home}/rk-shadow/pki", "--data-dir", f"{home}/rk-shadow/node-{n}",
                 "--bind-addr", "0.0.0.0:26543", "--raft-bind-addr", "0.0.0.0:27101", "--no-metrics"]
 
+    def expected_probed_launch(self, n: int, host: dict[str, Any], quota: str = "200%") -> list[str]:
+        argv = self.expected_launch(n, host["home"], quota)
+        if "  --device-plugin-dir " in host["help"]:
+            argv.extend(["--device-plugin-dir", ""])
+        return argv
+
     def test_launch_argv_is_exact(self) -> None:
         plan = self.plan()
         for node, n in zip(plan.nodes, (1, 2, 3)):
@@ -5470,7 +5476,7 @@ class VoterLaunchGuardrailTests(VoterHelpers):
         self.assertEqual(rc, 0, json.dumps(doc, indent=1) + err)
         launches = self.launches()
         for (prefix, argv), n, quota in zip(launches, (1, 2, 3), ("200%", "150%", "200%")):
-            self.assertEqual(argv, self.expected_launch(n, self.hosts[prefix]["home"], quota))
+            self.assertEqual(argv, self.expected_probed_launch(n, self.hosts[prefix], quota))
             self.assertEqual(ss.voter_argv_problems(argv), [])
         cfg = self.voters(cpu_quota="150%")
         cfg["nodes"][2]["cpu_quota"] = "200%"
@@ -5496,7 +5502,7 @@ class VoterLaunchGuardrailTests(VoterHelpers):
         launches = self.launches()
         self.assertEqual([p for p, _ in launches], [(), tuple(REMOTE[2]), tuple(REMOTE[3])])
         for (prefix, argv), n in zip(launches, (1, 2, 3)):
-            self.assertEqual(argv, self.expected_launch(n, self.hosts[prefix]["home"]))
+            self.assertEqual(argv, self.expected_probed_launch(n, self.hosts[prefix]))
         mkdirs = [(p, a) for p, a in self.voter_calls if a[0] == "mkdir"]
         self.assertEqual(mkdirs[1], (tuple(REMOTE[2]), ["mkdir", "-p", "-m", "0700", "--", "/home/op/rk-shadow/node-2"]))
         order = [a[3] if a[0] == ss.WATCHDOG_DEFAULT_PYTHON else a[2] if a[0] == "systemd-run" else a[0]
@@ -5538,6 +5544,44 @@ class VoterLaunchGuardrailTests(VoterHelpers):
             if argv[:1] == ["systemctl"] or "systemctl" in argv:
                 self.assertIn("--user", argv)
             self.assertNotIn("--system", argv)
+
+    def test_device_plugins_disabled_only_on_hosts_advertising_the_flag(self) -> None:
+        old = "".join(line for line in SERVER_HELP.splitlines(True)
+                      if not line.startswith("  --device-plugin-dir "))
+        self.hosts[()]["help"] = old + "  --device-plugin-dir <PATH>   socket dir\n"
+        self.hosts[tuple(REMOTE[2])]["help"] = old + "  --device-plugin-dir-other   see --device-plugin-dir\n"
+        self.hosts[tuple(REMOTE[3])]["help"] = self.hosts[()]["help"]
+        for mode in (("voter-preflight",), ("voter-deploy", "--dry-run"), ("voter-deploy",)):
+            rc, doc, err = self.voter_cmd(*mode)
+            self.assertEqual(rc, 0, err)
+            for n in (1, 2, 3):
+                argv = doc["launch"][f"node-{n}"]
+                if n != 1:
+                    argv = shlex.split(argv[-1])
+                if n == 2:
+                    self.assertNotIn("--device-plugin-dir", argv)
+                else:
+                    self.assertEqual(argv.count("--device-plugin-dir"), 1)
+                    self.assertEqual(argv[argv.index("--device-plugin-dir") + 1], "")
+                if mode == ("voter-deploy",):
+                    self.assertEqual(self.launches()[n - 1][1], argv)
+                else:
+                    self.assertEqual(self.launches(), [])
+
+    def test_device_plugin_probe_failure_prevents_every_launch(self) -> None:
+        host = self.hosts[tuple(REMOTE[3])]
+        for code, help_text in ((1, SERVER_HELP), (0, ""), (0, SERVER_HELP.split("  -h, --help")[0])):
+            host.update(help_rc=code, help=help_text)
+            rc, doc, _ = self.voter_cmd("voter-deploy")
+            self.assertEqual((rc, self.failed(doc)), (1, {"node-3:server_flags"}))
+            self.assertEqual(self.launches(), [])
+            self.assertEqual(self.wd_launches(), [])
+
+    def test_voter_device_plugin_dir_is_harness_owned(self) -> None:
+        for args in (["--device-plugin-dir=/tmp"], ["--device-plugin-dir", "/tmp"]):
+            with self.assertRaises(ss.SoakError):
+                ss.parse_voter_plan(self.voters(extra_args=args), ss.DEFAULT_STATUS_ADDR)
+            self.assertTrue(ss.voter_argv_problems(self.expected_launch(1, self.home) + args))
 
     def test_dry_run_and_failed_preflight_start_nothing(self) -> None:
         rc, doc, _ = self.voter_cmd("voter-deploy", "--dry-run")
