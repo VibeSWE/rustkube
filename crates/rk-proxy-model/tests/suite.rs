@@ -1599,6 +1599,17 @@ fn service_update_diff_reports_endpoint_affinity_and_policy_changes() {
     assert!(u.affinity_changed);
     assert!(!u.policy_changed);
 
+    // The reverse direction: new endpoints that sort before every old one.
+    let back = new.diff(&old);
+    let u = &back.updated_services[0];
+    assert_eq!(
+        (
+            u.added_internal_endpoints.clone(),
+            u.removed_internal_endpoints.clone()
+        ),
+        (vec![be(1)], vec![be(3)])
+    );
+
     for (itp, etp) in [("Local", "Cluster"), ("Cluster", "Local")] {
         let flipped = state("None", itp, etp, &["10.244.0.1", "10.244.0.2"]);
         let d = old.diff(&flipped);
