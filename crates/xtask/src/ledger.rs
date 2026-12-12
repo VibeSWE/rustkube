@@ -352,6 +352,7 @@ pub fn write_ledger(
 
     // Best-effort parent directory fsync for crash durability on Unix.
     if let Ok(dir) = fs::File::open(parent) {
+        // PERF-ALLOW(ignored-durable-write): the rename has committed and some filesystems do not support syncing directories.
         drop(dir.sync_all());
     }
 

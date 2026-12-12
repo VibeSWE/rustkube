@@ -24,6 +24,9 @@
 //!   * `missed-int-niche`
 //!   * `unpacked-bool-fields`
 //!   * `missing-size-assert`
+//!   * `eager-default-alloc`
+//!   * `ignored-durable-write`
+//!   * `large-enum-allow-without-size-assert`
 //!   * `tokio-sync-lock`
 //!   * `arc-clone-in-loop`
 //!   * `alloc-under-lock`
@@ -93,6 +96,12 @@ pub enum PerfRuleId {
     UnpackedBoolFields,
     /// `pub struct` in a hot crate lacking a compile-time `size_of::<Name>()` guard.
     MissingSizeAssert,
+    /// An API default allocates an owned string before checking whether the field is set.
+    EagerDefaultAlloc,
+    /// Explicitly discarding a file or directory sync result.
+    IgnoredDurableWrite,
+    /// A large enum exemption without a compile-time size guard on that enum.
+    LargeEnumAllowWithoutSizeAssert,
     /// `tokio::sync::{Mutex, RwLock}` usage without `// PERF-ALLOW(tokio-sync-lock): <reason>`.
     TokioSyncLock,
     /// `Arc::clone(` inside a loop body in a hot crate.
@@ -148,6 +157,9 @@ impl PerfRuleId {
             Self::ReprCFieldOrder => "repr-c-field-order",
             Self::MissedIntNiche => "missed-int-niche",
             Self::UnpackedBoolFields => "unpacked-bool-fields",
+            Self::LargeEnumAllowWithoutSizeAssert => "large-enum-allow-without-size-assert",
+            Self::IgnoredDurableWrite => "ignored-durable-write",
+            Self::EagerDefaultAlloc => "eager-default-alloc",
             Self::MissingSizeAssert => "missing-size-assert",
             Self::TokioSyncLock => "tokio-sync-lock",
             Self::ArcCloneInLoop => "arc-clone-in-loop",
@@ -189,6 +201,9 @@ impl PerfRuleId {
             | Self::ReprCFieldOrder
             | Self::MissedIntNiche
             | Self::UnpackedBoolFields
+            | Self::LargeEnumAllowWithoutSizeAssert
+            | Self::IgnoredDurableWrite
+            | Self::EagerDefaultAlloc
             | Self::MissingSizeAssert
             | Self::TokioSyncLock
             | Self::ArcCloneInLoop
@@ -1419,7 +1434,10 @@ pub fn run_perf_lint(opts: &PerfLintOptions) -> Result<PerfLintReport, String> {
             }
             let rel = path.strip_prefix(&opts.root).unwrap_or(path).to_path_buf();
             report.files_scanned += 1;
-            if krate.is_hot && !crate_has_size_guard && file_has_compile_time_size_guard(lexed) {
+            if krate.is_hot
+                && !crate_has_size_guard
+                && file_has_compile_time_size_guard(lexed, None)
+            {
                 crate_has_size_guard = true;
             }
             analyze_lexed_file(lexed, krate, &rel, &mut report.findings);
@@ -1599,7 +1617,9 @@ fn lexed_file_has_alloc_marker(lexed: &LexedFile) -> bool {
     false
 }
 
-fn file_has_compile_time_size_guard(lexed: &LexedFile) -> bool {
+fn file_has_compile_time_size_guard(lexed: &LexedFile, target: Option<&str>) -> bool {
+    let matches_target =
+        |item: &[Token]| target.is_none_or(|name| file_has_size_assert(item, name));
     let tokens = &lexed.tokens;
     let matching = &lexed.matching;
     let mut i = 0usize;
@@ -1621,7 +1641,9 @@ fn file_has_compile_time_size_guard(lexed: &LexedFile) -> bool {
                     .is_some_and(|t| t.kind == TokKind::OpenBrace)
                 {
                     if let Some(close) = matching[i + 1] {
-                        if slice_has_size_of_assert(&tokens[i..=close]) {
+                        if slice_has_size_of_assert(&tokens[i..=close])
+                            && matches_target(&tokens[i..=close])
+                        {
                             return true;
                         }
                         i = close + 1;
@@ -1634,7 +1656,9 @@ fn file_has_compile_time_size_guard(lexed: &LexedFile) -> bool {
                 {
                     let end = find_item_or_stmt_end(tokens, matching, i + 1);
                     let last = end.min(tokens.len().saturating_sub(1));
-                    if slice_has_size_of_assert(&tokens[i..=last]) {
+                    if slice_has_size_of_assert(&tokens[i..=last])
+                        && matches_target(&tokens[i..=last])
+                    {
                         return true;
                     }
                     i = end + 1;
@@ -1648,11 +1672,16 @@ fn file_has_compile_time_size_guard(lexed: &LexedFile) -> bool {
             {
                 let end = find_item_or_stmt_end(tokens, matching, i + 2);
                 let last = end.min(tokens.len().saturating_sub(1));
-                if text == "assert_eq_size"
-                    || tokens[i..=last]
-                        .iter()
-                        .any(|t| t.kind == TokKind::Ident && t.text == "size_of")
-                {
+                let item = &tokens[i..=last];
+                let guarded = if text == "assert_eq_size" {
+                    target.is_none_or(|name| item.iter().any(|t| t.text == name))
+                } else {
+                    matches_target(item)
+                        && item
+                            .iter()
+                            .any(|t| t.kind == TokKind::Ident && t.text == "size_of")
+                };
+                if guarded {
                     return true;
                 }
                 i = end + 1;
@@ -1768,7 +1797,11 @@ fn analyze_lexed_file(
         findings,
     };
 
-    check_unjustified_indexing_allow(&mut ctx);
+    check_clippy_exemptions(&mut ctx);
+    check_discarded_sync(&mut ctx);
+    if krate.name.starts_with("rk-api-") {
+        check_eager_default_alloc(&mut ctx);
+    }
     check_siphash_internal_key(&mut ctx);
     check_unbounded_tls_scratch(&mut ctx);
     check_tokio_sync_lock(&mut ctx);
@@ -1786,10 +1819,10 @@ fn analyze_lexed_file(
 }
 
 // ============================================================================
-// Rule 1a: unjustified-indexing-allow (ERROR)
+// Clippy exemptions for indexing and large enums
 // ============================================================================
 
-fn check_unjustified_indexing_allow(ctx: &mut FileCtx<'_>) {
+fn check_clippy_exemptions(ctx: &mut FileCtx<'_>) {
     let tokens = &ctx.lexed.tokens;
     let matching = &ctx.lexed.matching;
     let mut i = 0usize;
@@ -1815,7 +1848,7 @@ fn check_unjustified_indexing_allow(ctx: &mut FileCtx<'_>) {
             continue;
         };
         let inner = &tokens[ob + 1..cb];
-        if attr_allows_indexing_slicing(inner) {
+        if attr_allows_lint(inner, "indexing_slicing") {
             let attr_line = tokens[i].line;
             ctx.emit(
                 PerfRuleId::UnjustifiedIndexingAllow,
@@ -1824,23 +1857,144 @@ fn check_unjustified_indexing_allow(ctx: &mut FileCtx<'_>) {
                 "`#[allow(clippy::indexing_slicing)]` requires a `// BCE: <reason>` comment proving bounds-check elimination or safety".to_owned(),
             );
         }
+        if attr_allows_lint(inner, "large_enum_variant") {
+            let name = if ob == i + 1 {
+                attributed_enum_name(tokens, matching, cb + 1)
+            } else {
+                None
+            };
+            if !name.is_some_and(|n| file_has_compile_time_size_guard(ctx.lexed, Some(n))) {
+                ctx.emit(
+                    PerfRuleId::LargeEnumAllowWithoutSizeAssert,
+                    tokens[i].line,
+                    None,
+                    format!("scope large_enum_variant to one enum and add a const size_of::<{}>() assertion in this file", name.unwrap_or("Enum")),
+                );
+            }
+        }
         i = cb + 1;
     }
 }
 
-fn attr_allows_indexing_slicing(inner: &[Token]) -> bool {
-    let is_allow = inner
+fn attr_allows_lint(inner: &[Token], lint: &str) -> bool {
+    inner
         .first()
-        .is_some_and(|t| t.kind == TokKind::Ident && matches!(t.text.as_str(), "allow" | "expect"));
-    if !is_allow {
-        return false;
+        .is_some_and(|t| matches!(t.text.as_str(), "allow" | "expect"))
+        && inner
+            .windows(3)
+            .any(|w| w[0].text == "clippy" && w[1].text == "::" && w[2].text == lint)
+}
+
+fn attributed_enum_name<'a>(
+    tokens: &'a [Token],
+    matching: &[Option<usize>],
+    mut i: usize,
+) -> Option<&'a str> {
+    while is_outer_attr_start(tokens, i) {
+        i = matching[i + 1]? + 1;
     }
-    for w in inner.windows(3) {
-        if w[0].text == "clippy" && w[1].text == "::" && w[2].text == "indexing_slicing" {
-            return true;
+    if tokens.get(i)?.text == "pub" {
+        i += 1;
+        if tokens.get(i)?.kind == TokKind::OpenParen {
+            i = matching[i]? + 1;
         }
     }
-    false
+    if tokens.get(i)?.text != "enum" {
+        return None;
+    }
+    Some(&tokens.get(i + 1)?.text)
+}
+
+// Only direct discards. A sync nested in an expression may already have had
+// its error propagated or logged before the outer result is discarded.
+fn check_discarded_sync(ctx: &mut FileCtx<'_>) {
+    let tokens = &ctx.lexed.tokens;
+    for (i, tok) in tokens.iter().enumerate() {
+        if ctx.lexed.in_test[i] || !matches!(tok.text.as_str(), "drop" | "let") {
+            continue;
+        }
+        let (mut expr, terminator) = match &tokens[i..] {
+            [drop, open, rest @ ..] if drop.text == "drop" && open.text == "(" => (rest, ")"),
+            [_, discard, eq, rest @ ..]
+                if tok.text == "let" && discard.text == "_" && eq.text == "=" =>
+            {
+                (rest, ";")
+            }
+            _ => continue,
+        };
+        // Follow plain field access such as self.segment.file, but no calls.
+        while let [base, dot, field, next, ..] = expr {
+            if base.kind != TokKind::Ident
+                || dot.text != "."
+                || field.kind != TokKind::Ident
+                || next.text != "."
+            {
+                break;
+            }
+            expr = &expr[2..];
+        }
+        let [receiver, dot, method, open, close, rest @ ..] = expr else {
+            continue;
+        };
+        if receiver.kind != TokKind::Ident
+            || dot.text != "."
+            || !matches!(method.text.as_str(), "sync_all" | "sync_data")
+            || open.text != "("
+            || close.text != ")"
+        {
+            continue;
+        }
+        let rest = match rest {
+            [dot, kw, tail @ ..] if dot.text == "." && kw.text == "await" => tail,
+            _ => rest,
+        };
+        if rest.first().is_some_and(|t| t.text == terminator) {
+            ctx.emit(
+                PerfRuleId::IgnoredDurableWrite,
+                tok.line,
+                None,
+                format!("discarded {} result, handle the error or document why this sync is best effort", method.text),
+            );
+        }
+    }
+}
+
+fn check_eager_default_alloc(ctx: &mut FileCtx<'_>) {
+    let tokens = &ctx.lexed.tokens;
+    for (i, tok) in tokens.iter().enumerate() {
+        if tok.text != "set_if_none"
+            || ctx.lexed.in_test[i]
+            || tokens.get(i + 1).is_none_or(|t| t.text != "(")
+        {
+            continue;
+        }
+        let Some(end) = ctx.lexed.matching[i + 1] else {
+            continue;
+        };
+        let args = &tokens[i + 2..end];
+        let args = if args.last().is_some_and(|t| t.text == ",") {
+            &args[..args.len() - 1]
+        } else {
+            args
+        };
+        let [.., comma, literal, dot, method, open, close] = args else {
+            continue;
+        };
+        if comma.text == ","
+            && literal.kind == TokKind::Str
+            && dot.text == "."
+            && matches!(method.text.as_str(), "to_owned" | "to_string")
+            && open.text == "("
+            && close.text == ")"
+        {
+            ctx.emit(
+                PerfRuleId::EagerDefaultAlloc,
+                tok.line,
+                None,
+                "set_if_none allocates the string even for a populated field, use get_or_insert_with".to_owned(),
+            );
+        }
+    }
 }
 
 // ============================================================================
@@ -5384,6 +5538,83 @@ mod tests {
 
     fn has(findings: &[Finding], rule: PerfRuleId) -> bool {
         findings.iter().any(|f| f.rule == rule)
+    }
+
+    #[test]
+    fn large_enum_exemption_needs_a_matching_const_guard() {
+        let rule = PerfRuleId::LargeEnumAllowWithoutSizeAssert;
+        let flagged = |src: &str| {
+            has(
+                &lint_source_snippet(src, &meta("rk-example", false), Path::new("src/lib.rs")),
+                rule,
+            )
+        };
+        let item = "#[allow(clippy::large_enum_variant)] #[derive(Debug)] pub(crate) enum Row { A, B([u8; 512]) }";
+        assert!(flagged(item));
+        assert!(flagged("#![allow(clippy::large_enum_variant)]"));
+        assert!(flagged("#[expect(clippy::large_enum_variant)] enum Row {}"));
+        assert!(flagged(&format!(
+            "{item} const _: () = assert!(size_of::<Other>() <= 8);"
+        )));
+        assert!(flagged(&format!(
+            "{item} #[test] fn check() {{ assert!(size_of::<Row>() <= 520); }}"
+        )));
+        assert!(!flagged(&format!(
+            "{item} const _: () = assert!(core::mem::size_of::<Row>() <= 520);"
+        )));
+        assert!(!flagged("#[deny(clippy::large_enum_variant)] enum Row {}"));
+    }
+
+    #[test]
+    fn direct_sync_discards_require_a_reason() {
+        let rule = PerfRuleId::IgnoredDurableWrite;
+        let lint = |src| lint_source_snippet(src, &meta("rk-wal", true), Path::new("src/lib.rs"));
+        for src in [
+            "drop(dir.sync_all());",
+            "let _ = file.sync_data();",
+            "let _ = self.segment.file.sync_data();",
+            "std::mem::drop(file.sync_all().await);",
+        ] {
+            assert!(has(&lint(src), rule), "{src}");
+        }
+        for src in [
+            "let result = file.sync_all();",
+            "let _ = file.sync_data()?;",
+            "drop(file.sync_all().map_err(report));",
+            "drop(file.flush());",
+            "#[cfg(test)] fn fixture() { drop(file.sync_data()); }",
+            "// PERF-ALLOW(ignored-durable-write): best effort cleanup\n drop(dir.sync_all());",
+        ] {
+            assert!(!has(&lint(src), rule), "{src}");
+        }
+    }
+
+    #[test]
+    fn eager_default_alloc_is_scoped_to_owned_api_defaults() {
+        let rule = PerfRuleId::EagerDefaultAlloc;
+        let flagged = |name, src| {
+            has(
+                &lint_source_snippet(src, &meta(name, false), Path::new("src/defaults.rs")),
+                rule,
+            )
+        };
+        let api = "rk-api-storage";
+        let eager = r#"set_if_none(&mut x, "Delete".to_owned());"#;
+        assert!(flagged(api, eager));
+        assert!(flagged(
+            api,
+            "set_if_none(\n &mut x,\n \"Immediate\".to_string(),\n);"
+        ));
+        assert!(!flagged("rk-other", eager));
+        assert!(!flagged(api, "set_if_none(&mut x, true);"));
+        assert!(!flagged(
+            api,
+            r#"x.get_or_insert_with(|| "Delete".to_owned());"#
+        ));
+        assert!(!flagged(
+            api,
+            r#"set_if_none(&mut x, || "Delete".to_owned());"#
+        ));
     }
 
     #[test]

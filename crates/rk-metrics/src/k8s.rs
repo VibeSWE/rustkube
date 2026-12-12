@@ -573,7 +573,7 @@ impl HttpCode {
         }
         if (100..=999).contains(&code) {
             let offset = usize::from(code - 100) * 3;
-            return Some(&HTTP_CODE_3DIGIT_STR[offset..offset + 3]);
+            return HTTP_CODE_3DIGIT_STR.get(offset..offset + 3);
         }
         None
     }
