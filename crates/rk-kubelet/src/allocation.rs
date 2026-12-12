@@ -505,6 +505,9 @@ struct State {
     /// `pod_workers.go` issue 105523), so a NEW pod that would fit without
     /// the unreconciled pods is deferred, never terminally rejected.
     unreconciled: BTreeSet<String>,
+    /// One deadline shared by all workers. Armed on the first admission
+    /// after restore, when the informer has actually delivered pods.
+    reconcile_until: Option<tokio::time::Instant>,
     /// Host ports bound by admitted pods (only pods that have any). Not
     /// checkpointed: a restarted kubelet re-admits every allocated pod
     /// through [`AllocationManager::add_pod`], which re-registers them.
@@ -533,7 +536,7 @@ pub const REASON_NODE_PORTS: &str = "NodePorts";
 pub const MSG_NODE_PORTS: &str =
     "Predicate NodePorts failed: node(s) didn't have free ports for the requested pod ports";
 
-/// F-304: how long after kubelet start a rejection caused only by restored,
+/// F-304: how long after the first admission attempt a rejection caused only by restored,
 /// not yet reconciled pods is deferred. A restored pod that never reconciles
 /// (its runtime is down, its stop can never be confirmed) holds deferred
 /// pods back at most this long; then they get their final admission
@@ -704,11 +707,6 @@ pub struct AllocationManager {
     store: Arc<CheckpointDir>,
     state: Mutex<State>,
     persist_failures: AtomicU64,
-    /// F-304: end of the startup reconciliation window. Until then a
-    /// rejection that only the not yet reconciled restored pods cause is
-    /// deferred; afterwards they simply count (upstream counts every pod it
-    /// cannot prove terminated) and every rejection is final again.
-    reconcile_until: tokio::time::Instant,
 }
 
 fn insufficient(resource: &str, requested: i64, used: i64, capacity: i64) -> Rejection {
@@ -914,23 +912,24 @@ impl AllocationManager {
             store,
             state: Mutex::new(state),
             persist_failures: AtomicU64::new(0),
-            reconcile_until: tokio::time::Instant::now() + RECONCILE_GRACE,
         })
     }
 
     /// Replaces [`RECONCILE_GRACE`]: the reconciliation window now ends
     /// `grace` after this call.
     #[must_use]
-    pub fn with_reconcile_grace(mut self, grace: core::time::Duration) -> Self {
-        self.reconcile_until = tokio::time::Instant::now() + grace;
+    pub fn with_reconcile_grace(self, grace: core::time::Duration) -> Self {
+        self.lock().reconcile_until = Some(tokio::time::Instant::now() + grace);
         self
     }
 
     /// F-304: `true` while restored pods other than `uid` are not reconciled
     /// and the reconciliation window is open.
-    fn reconciling(&self, st: &State, uid: &str) -> bool {
+    fn reconciling(st: &State, uid: &str) -> bool {
         st.unreconciled.iter().any(|u| u != uid)
-            && tokio::time::Instant::now() < self.reconcile_until
+            && st
+                .reconcile_until
+                .is_some_and(|end| tokio::time::Instant::now() < end)
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
@@ -1121,7 +1120,7 @@ impl AllocationManager {
         req: (i64, i64),
         r: Rejection,
     ) -> AdmitError {
-        if self.reconciling(st, uid)
+        if Self::reconciling(st, uid)
             && self
                 .fits_skipping(st, uid, req, true, Some(&st.unreconciled))
                 .is_ok()
@@ -1147,6 +1146,12 @@ impl AllocationManager {
     pub fn add_pod(&self, pod: &Arc<PodObj>) -> std::result::Result<PodAlloc, AdmitError> {
         let uid = pod.metadata.uid.as_str();
         let mut st = self.lock();
+        // A slow initial LIST must not consume the window before any pod
+        // can reconcile. Retries and later arrivals never extend it.
+        if !st.unreconciled.is_empty() {
+            st.reconcile_until
+                .get_or_insert_with(|| tokio::time::Instant::now() + RECONCILE_GRACE);
+        }
         if let Some(alloc) = st.allocated.get(uid).cloned() {
             let pod_alloc = st.pod_allocated.get(uid).cloned();
             let projected =
@@ -1194,7 +1199,7 @@ impl AllocationManager {
             return Err(self.final_or_deferred(&st, uid, (cpu, mem), r));
         }
         let ports = host_ports(pod);
-        if !ports.is_empty() && self.reconciling(&st, uid) {
+        if !ports.is_empty() && Self::reconciling(&st, uid) {
             // A restored pod's host ports are not checkpointed: they are
             // only known again once it is re-admitted (or gone).
             return Err(AdmitError::Deferred(Rejection {

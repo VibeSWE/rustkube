@@ -988,7 +988,10 @@ async fn wedged_earlier_alternate_does_not_block_forced_teardown_on_later_health
 /// its containers (its stop cannot be re-confirmed), and a pod `next` that
 /// fits once the Job is inactive is bound meanwhile. `pods: 1`. Returns
 /// `(job uid, next uid)`.
-async fn restart_with_unreconciled_finished_job(h: &mut Harness) -> (String, String) {
+async fn restart_with_unreconciled_finished_job(
+    h: &mut Harness,
+    slow_list: bool,
+) -> (String, String) {
     h.rt.script(
         "app",
         ContainerScript::exits_after(Duration::from_secs(5), 0),
@@ -1012,7 +1015,23 @@ async fn restart_with_unreconciled_finished_job(h: &mut Harness) -> (String, Str
         .create_pod(&pod("next", vec![container("web")]))
         .metadata
         .uid;
+    let grace = rk_kubelet::allocation::RECONCILE_GRACE;
+    if slow_list {
+        // No restored worker gets a chance to run until the first list succeeds.
+        h.api.inject_fault(
+            rk_kubelet::fake::FakeVerb::List,
+            "pods",
+            rk_client_api::ClientError::from_status(rk_api_meta::Status::too_many_requests(
+                "retry initial pod list",
+                i32::try_from(grace.as_secs() + 1).expect("retry fits in seconds"),
+            )),
+        );
+    }
+    let before = tokio::time::Instant::now();
     h.restart_kubelet().await;
+    if slow_list {
+        assert!(before.elapsed() > grace);
+    }
     (uid, next_uid)
 }
 
@@ -1033,8 +1052,17 @@ fn pods_one() -> rk_kubelet::KubeletConfig {
 /// admission is deferred and it runs once the Job's stop is confirmed.
 #[tokio::test(start_paused = true)]
 async fn a_pod_that_fits_is_not_rejected_while_a_restored_finished_pod_reconciles() {
+    check_finished_job_reconciliation(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_initial_list_does_not_consume_restart_reconciliation_grace() {
+    check_finished_job_reconciliation(true).await;
+}
+
+async fn check_finished_job_reconciliation(slow_list: bool) {
     let mut h = Harness::start_with(pods_one()).await;
-    let (uid, next_uid) = restart_with_unreconciled_finished_job(&mut h).await;
+    let (uid, next_uid) = restart_with_unreconciled_finished_job(&mut h, slow_list).await;
     tokio::time::sleep(Duration::from_secs(20)).await;
     let next = h.pod("next").expect("next");
     assert_ne!(
@@ -1074,7 +1102,7 @@ async fn a_pod_that_fits_is_not_rejected_while_a_restored_finished_pod_reconcile
 #[tokio::test(start_paused = true)]
 async fn a_deferred_pod_gets_its_final_decision_when_the_reconcile_window_closes() {
     let mut h = Harness::start_with(pods_one()).await;
-    let (uid, next_uid) = restart_with_unreconciled_finished_job(&mut h).await;
+    let (uid, next_uid) = restart_with_unreconciled_finished_job(&mut h, false).await;
     tokio::time::sleep(Duration::from_secs(20)).await;
     assert_ne!(h.pod("next").expect("next").status.phase, "Failed");
     let grace = rk_kubelet::allocation::RECONCILE_GRACE;
