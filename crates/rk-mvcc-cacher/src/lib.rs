@@ -21,6 +21,7 @@
 //! poll, and [`MvccWatch`] is a plain `poll_event` state machine woken through
 //! [`core::task::Waker`] only for events on its own prefix.
 
+#![forbid(unsafe_code)]
 #![warn(missing_docs)]
 #![deny(clippy::indexing_slicing)]
 #![deny(clippy::redundant_clone)]
@@ -49,7 +50,7 @@ use crate::btree::Tree;
 use crate::index::SecondaryIndex;
 pub use crate::index::{IndexSpec, LabelExtractor};
 pub use crate::ring::{DELTA_OVERHEAD_BYTES, Delta, DeltaRing, HistoryRing, RingLimits};
-pub use crate::watch::{MvccWatch, WatchOptions, WatchProbe};
+pub use crate::watch::{MvccWatch, WatchActivity, WatchOptions, WatchProbe, set_watch_observer};
 
 /// Largest `version` a key may ever hold (`1..=MAX_KEY_VERSION`).
 ///
@@ -259,6 +260,36 @@ impl Snapshot {
     /// Number of live keys starting with `prefix` (`O(log N)`).
     pub fn count_prefix(&self, prefix: &[u8]) -> usize {
         self.tree.rank_prefix_end(prefix) - self.tree.rank(prefix, false)
+    }
+
+    /// Exact live key count and estimated total stored value bytes under a
+    /// prefix. Sample the midpoint of at most 32 equal-width slices in key
+    /// order. Small collections are exact, while large collections cost a
+    /// bounded number of tree descents without copying values or touching
+    /// the write path. Key bytes and MVCC history are excluded.
+    #[must_use]
+    pub fn prefix_storage_estimate(&self, prefix: &[u8]) -> (usize, u64) {
+        const SAMPLES: usize = 32;
+        let start = self.tree.rank(prefix, false);
+        let count = self.tree.rank_prefix_end(prefix) - start;
+        if count == 0 {
+            return (0, 0);
+        }
+        let samples = count.min(SAMPLES);
+        let width = count / samples;
+        let extra = count % samples;
+        let mut first = start;
+        let mut bytes = 0u64;
+        for i in 0..samples {
+            let span = width + usize::from(i < extra);
+            let len = self
+                .tree
+                .value_len_at_rank(first + span / 2)
+                .expect("sample lies inside the immutable snapshot");
+            bytes = bytes.saturating_add((len as u64).saturating_mul(span as u64));
+            first += span;
+        }
+        (count, bytes)
     }
 
     /// Entries starting with `prefix`, in key order.

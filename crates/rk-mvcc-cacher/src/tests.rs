@@ -56,6 +56,84 @@ impl Wake for CountingWaker {
 }
 
 #[test]
+fn watch_observer_counts_replay_and_full_queues_but_not_live_delivery_or_shared_pressure() {
+    static INITIAL: AtomicUsize = AtomicUsize::new(0);
+    static FULL: AtomicUsize = AtomicUsize::new(0);
+    const PREFIX: &[u8] = b"/observer/";
+    fn record(prefixes: &[Bytes], activity: WatchActivity) {
+        if prefixes.first().is_some_and(|p| p.as_ref() == PREFIX) {
+            match activity {
+                WatchActivity::InitialEvents(n) => INITIAL.fetch_add(n, Ordering::Relaxed),
+                WatchActivity::QueueFull => FULL.fetch_add(1, Ordering::Relaxed),
+            };
+        }
+    }
+    assert!(set_watch_observer(record));
+    let s = MvccCacher::new();
+    let before = s.current_revision();
+    for i in 0..70 {
+        put(&s, &format!("/observer/{i}"), "v");
+    }
+    let mut initial = s.watch_list(PREFIX).unwrap();
+    let mut replay = s.subscribe(PREFIX, before).unwrap();
+    for _ in 0..70 {
+        assert!(initial.try_next().unwrap().is_some());
+        assert!(replay.try_next().unwrap().is_some());
+    }
+    assert_eq!(INITIAL.load(Ordering::Relaxed), 140);
+    let opts = WatchOptions {
+        queue_capacity: 1,
+        bookmarks: false,
+    };
+    let slow = s
+        .subscribe_with(PREFIX, s.current_revision(), opts)
+        .unwrap();
+    put(&s, "/observer/a", "v");
+    put(&s, "/observer/b", "v");
+    assert!(slow.probe().is_dead());
+    assert!(replay.try_next().unwrap().is_some());
+    assert_eq!(INITIAL.load(Ordering::Relaxed), 140);
+    assert_eq!(FULL.load(Ordering::Relaxed), 1);
+
+    let limited = MvccCacher::builder()
+        .config(MvccConfig {
+            watch_buffer_max_bytes: 1,
+            ..MvccConfig::default()
+        })
+        .build();
+    let cursor = limited
+        .subscribe(PREFIX, limited.current_revision())
+        .unwrap();
+    put(&limited, "/observer/a", "v");
+    assert!(cursor.probe().is_dead());
+    assert_eq!(FULL.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn prefix_storage_estimate_is_bounded_to_the_snapshot_range() {
+    let s = MvccCacher::new();
+    put(&s, "/before", "excluded");
+    put(&s, "/z", "also excluded");
+    assert_eq!(s.snapshot().prefix_storage_estimate(b"/r/"), (0, 0));
+    for i in 0..32 {
+        put(&s, &format!("/r/{i:04}"), &"v".repeat(i + 1));
+    }
+    let small = s.snapshot();
+    assert_eq!(small.prefix_storage_estimate(b"/r/"), (32, 528));
+    for i in 0..2049 {
+        put(&s, &format!("/r/{i:04}"), "three");
+    }
+    let large = s.snapshot();
+    assert_eq!(large.prefix_storage_estimate(b"/r/"), (2049, 2049 * 5));
+    for i in 0..2024 {
+        del(&s, &format!("/r/{i:04}"));
+    }
+    assert_eq!(s.snapshot().prefix_storage_estimate(b"/r/"), (25, 125));
+    assert_eq!(small.prefix_storage_estimate(b"/r/"), (32, 528));
+    assert_eq!(large.prefix_storage_estimate(b"/r/"), (2049, 2049 * 5));
+}
+
+#[test]
 fn cas_semantics_match_kubernetes() {
     let s = MvccCacher::new();
     assert_eq!(s.current_revision(), Revision::INITIAL);
@@ -3561,4 +3639,41 @@ fn f106_watch_list_cursors_on_one_revision_are_bounded_and_released() {
     drop((ws, fifth));
     assert_eq!(s.stats().watchlist_snapshots, 0);
     assert_eq!(s.stats().watchlist_snapshot_revisions, 0);
+}
+
+#[test]
+fn batch_runs_preserve_order_and_admit_by_watcher_id() {
+    use rk_store_api::BatchOp;
+    // The first subscriber spans two prefix lengths and matches disjoint
+    // runs. It must win the shared budget even though the root prefix sorts
+    // first. A short key and a repeated key exercise both run boundaries.
+    let keys = ["/a/01", "/a/02", "/", "/b/03", "/a/01", "/b/04", "/b/05"];
+    let first_charge = 6 * (DELTA_OVERHEAD_BYTES + 5 + 1) + 1; // repeated key retains its old value
+    let budget = first_charge + DELTA_OVERHEAD_BYTES + 2; // either fits alone
+    let s = MvccCacher::with_config(MvccConfig {
+        watch_buffer_max_bytes: budget,
+        ..MvccConfig::default()
+    });
+    let head = s.current_revision();
+    let mut first = s
+        .subscribe_prefixes(&[b"/b/0", b"/a/", b"/a/0"], head)
+        .unwrap();
+    let mut second = s.subscribe(b"", head).unwrap();
+    let rev = s
+        .batch_txn_sync(BatchTxnRequest::new(
+            keys.iter().map(|k| BatchOp::put(*k, "v")).collect(),
+        ))
+        .unwrap()
+        .rev;
+    assert_eq!(s.stats().watch_buffer_bytes, first_charge);
+    assert_eq!(s.stats().watch_overflows, 1);
+    assert!(second.try_next().is_err());
+    for (i, k) in keys.iter().filter(|k| **k != "/").enumerate() {
+        let ev = first.try_next().unwrap().unwrap();
+        assert_eq!(ev.key().unwrap().as_ref(), k.as_bytes());
+        assert_eq!(ev.rev(), rev);
+        assert_eq!(first.rev_has_more(), i < 5);
+    }
+    assert_eq!(first.try_next().unwrap(), None);
+    assert_eq!(s.stats().watch_buffer_bytes, 0);
 }

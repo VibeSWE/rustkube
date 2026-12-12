@@ -170,6 +170,27 @@ impl Tree {
         }
     }
 
+    /// Select the value at an in-order rank using the same subtree counts
+    /// as pagination. No key materialization or iteration over earlier leaves.
+    pub(crate) fn value_len_at_rank(&self, mut rank: usize) -> Option<usize> {
+        let mut node = &*self.root;
+        loop {
+            match node {
+                Node::Leaf(entries) => return entries.get(rank).map(|entry| entry.value.len()),
+                Node::Internal(children) => {
+                    let child = children.iter().find(|child| {
+                        if rank < child.count {
+                            return true;
+                        }
+                        rank -= child.count;
+                        false
+                    })?;
+                    node = &child.node;
+                }
+            }
+        }
+    }
+
     /// Number of keys `< key` (or `<= key` when `inclusive`).
     pub(crate) fn rank(&self, key: &[u8], inclusive: bool) -> usize {
         let mut node = &*self.root;
