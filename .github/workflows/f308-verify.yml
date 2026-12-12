@@ -1,0 +1,59 @@
+# DO-NOT-LAND: branch-only F-308 verify (PUT/DELETE retry deadline).
+name: f308-verify
+on:
+  push:
+    branches: [t3/f308-verify-*]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  FIX: 66a154c0031bb2ebda2879011921617f7743d955
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [lint, rk-apiserver, rk-dst, msrv]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select the revision
+        run: |
+          git checkout -q "$FIX" && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.leg == 'msrv'
+        with:
+          toolchain: "1.85.0"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: rustfmt + ci-fast + clippy
+        if: matrix.leg == 'lint'
+        run: |
+          cargo fmt --all -- --check
+          cargo --locked xtask ci-fast --ledger conformance/ledger.toml
+          cargo clippy --locked -p rk-apiserver -p rk-dst --no-deps --all-targets -j 2 -- -D warnings
+      - name: tests
+        if: matrix.leg == 'rk-dst' || matrix.leg == 'rk-apiserver'
+        run: cargo nextest run --locked -p ${{ matrix.leg }} --no-fail-fast -j 2 --build-jobs 1
+      - name: MSRV 1.85.0 check
+        if: matrix.leg == 'msrv'
+        run: cargo +1.85.0 check --locked -p rk-apiserver -p rk-dst --all-targets -j 2
