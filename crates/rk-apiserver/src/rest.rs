@@ -1308,7 +1308,7 @@ impl<K: ApiKind, W: WatchCursor> ErasedWatch<K, W> {
 
 impl<K: ApiKind, W: WatchCursor> RestWatch for ErasedWatch<K, W> {
     fn poll_out(&mut self, cx: &mut Context<'_>) -> Poll<Option<WatchOut>> {
-        match self.inner.poll_item(cx) {
+        match self.inner.poll_stream_item(cx) {
             Poll::Pending => Poll::Pending,
             Poll::Ready(None) => Poll::Ready(None),
             Poll::Ready(Some(item)) => Poll::Ready(Some(self.encode_item(item))),

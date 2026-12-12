@@ -1253,6 +1253,22 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
 
     /// Polls the next event; `Ready(None)` once the watch has terminated.
     pub fn poll_item(&mut self, cx: &mut Context<'_>) -> Poll<Option<WatchItem<K>>> {
+        self.poll_with_budget(cx, usize::MAX)
+    }
+
+    /// A node selector can reject thousands of consecutive Pod events. Give
+    /// other tasks a turn even if the store always has another event ready.
+    /// Only the async pump can defer work this way. Synchronous drains and
+    /// progress ticks still use `poll_item` to reach the actual queue boundary.
+    pub(crate) fn poll_stream_item(&mut self, cx: &mut Context<'_>) -> Poll<Option<WatchItem<K>>> {
+        self.poll_with_budget(cx, 16)
+    }
+
+    fn poll_with_budget(
+        &mut self,
+        cx: &mut Context<'_>,
+        mut remaining: usize,
+    ) -> Poll<Option<WatchItem<K>>> {
         loop {
             if let Some(e) = self.pending_error.take() {
                 self.cursor = None;
@@ -1318,6 +1334,13 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
                     let more = cursor.rev_has_more();
                     if let Some(item) = self.map_event(ev, more) {
                         return Poll::Ready(Some(item));
+                    }
+                    remaining -= 1;
+                    if remaining == 0 {
+                        // The cursor returned Ready, so it need not have
+                        // registered a waker. Resume even without a new write.
+                        cx.waker().wake_by_ref();
+                        return Poll::Pending;
                     }
                 }
             }
