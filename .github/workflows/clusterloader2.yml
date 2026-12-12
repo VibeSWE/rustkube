@@ -1,4 +1,4 @@
-name: Isolated HA API latency paired measurement
+name: Isolated HA API latency combined watch measurement
 on: workflow_dispatch
 permissions:
   contents: read
@@ -10,7 +10,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        order: [base-first, fair-first]
+        order: [base-first, policyonly-first]
     steps:
       - uses: actions/checkout@v4
         with:
@@ -23,10 +23,10 @@ jobs:
           path: base
       - uses: actions/download-artifact@v4
         with:
-          run-id: 49012093511
+          run-id: 49013904700
           github-token: ${{ github.token }}
           name: cl2-rk-bin
-          path: fair
+          path: policyonly
       - uses: actions/download-artifact@v4
         with:
           run-id: 49008345302
@@ -39,7 +39,7 @@ jobs:
           sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
           nproc
           lscpu | grep 'Model name'
-          for build in base fair; do
+          for build in base policyonly; do
             tar -C "$build" -xJf "$build/rk-bin.tar.xz"
             (cd "$build/bin" && sha256sum -c SHA256SUMS && cat SHA256SUMS)
           done
@@ -52,8 +52,8 @@ jobs:
           ORDER: ${{ matrix.order }}
         run: |
           set -euo pipefail
-          order=(base fair)
-          if [[ "$ORDER" == fair-first ]]; then order=(fair base); fi
+          order=(base policyonly)
+          if [[ "$ORDER" == policyonly-first ]]; then order=(policyonly base); fi
           for build in "${order[@]}"; do
             work="$RUNNER_TEMP/$build"
             out="$RUNNER_TEMP/result-$build"
@@ -70,7 +70,7 @@ jobs:
           done
       - uses: actions/download-artifact@v4
         with:
-          run-id: 49013904700
+          run-id: 49016592586
           github-token: ${{ github.token }}
           name: cl2-rk-bin
           path: candidate
@@ -98,7 +98,7 @@ jobs:
           name: pair-${{ matrix.order }}
           path: results/
       - name: Verify immediate grant and revocation on a separate candidate voter
-        if: matrix.order == 'fair-first'
+        if: matrix.order == 'policyonly-first'
         run: |
           set -euo pipefail
           w="$RUNNER_TEMP/policy"
@@ -127,7 +127,7 @@ jobs:
       - name: Clean up any interrupted cluster
         if: always()
         run: |
-          for case_dir in base fair candidate policy; do
+          for case_dir in base policyonly candidate policy; do
             work="$RUNNER_TEMP/$case_dir"
             if [ -e "$work/state.json" ] && [ ! -e "$work/completed" ]; then python3 -I tools/clusterloader2/rk_cluster.py down --work "$work"; fi
           done
