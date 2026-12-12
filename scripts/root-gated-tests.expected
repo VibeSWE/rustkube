@@ -1,0 +1,62 @@
+# F-306: the exact root-gated tests of each leg of
+# .github/workflows/root-tests.yml, one "<leg> <test>" per line.
+#
+# The root job fails when a leg's expected set (scripts/root-gated-tests.py,
+# or `nextest list` for the e2e binary) differs from this list in any way, so
+# a root test that is added, removed or renamed (or that the lister stops or
+# starts seeing) must be recorded here in the same change.
+rustkube-rt-lib host_network_proc_sys_net_is_read_only
+rustkube-rt-lib host_root_volume_devtmpfs_is_hardened_read_only
+rustkube-rt-lib idmapped_volumes_nested_in_a_read_only_volume_end_up_read_only
+rustkube-rt-lib memory_emptydir_volume_mounts_writable_with_requested_propagation
+rustkube-rt-lib non_root_identity_plan_rejects_unapplicable_supplementary_groups
+rustkube-rt-lib private_dir_refuses_an_existing_0755_directory_without_chmod
+rustkube-rt-lib privileged_host_dev_volume_keeps_devices_only_when_authorized
+rustkube-rt-lib read_only_volume_makes_the_submounts_it_carries_read_only
+rustkube-rt-lib recovered_leaf_resolved_under_none_and_gates_stop
+rustkube-rt-lib recursive_volume_bind_keeps_nested_mounts_and_hides_covered_dirs
+rustkube-rt-lib volume_bind_propagation_modes_follow_the_source_peer_group
+rustkube-rt-lib volumes_nested_in_a_read_only_volume_attach_and_the_parent_stays_read_only
+rustkube-rt-e2e allocated_devices_devcg
+rustkube-rt-e2e apparmor_profile_enforced
+rustkube-rt-e2e cgroup2_view_and_live_resize
+rustkube-rt-e2e cri_rotation
+rustkube-rt-e2e device_cgroup_default_deny
+rustkube-rt-e2e device_cgroup_fallback
+rustkube-rt-e2e ec1_crash_recovery
+rustkube-rt-e2e ec2_exit_codes_oom_cleanup
+rustkube-rt-e2e ec2_rootfs_identity_exec
+rustkube-rt-e2e ec3_journal_replay
+rustkube-rt-e2e ephemeral_target_confinement_and_seccomp
+rustkube-rt-e2e ephemeral_target_pid_namespace
+rustkube-rt-e2e ephemeral_target_tty_attach_and_logs
+rustkube-rt-e2e exec_mount_ns_confinement
+rustkube-rt-e2e exec_relay_outside_container_cgroup
+rustkube-rt-e2e host_network_sandbox
+rustkube-rt-e2e host_path_passed_fd_confinement_symlink_and_mountinfo
+rustkube-rt-e2e host_pid_and_ipc_sandbox
+rustkube-rt-e2e hostpath_device_nodes_devcg
+rustkube-rt-e2e journal_rollback_quarantine
+rustkube-rt-e2e log_incomplete_survives_restart
+rustkube-rt-e2e orphan_pod_cgroup_and_legacy_leaf
+rustkube-rt-e2e privileged_host_dev_volume
+rustkube-rt-e2e privileged_host_devices
+rustkube-rt-e2e resize_in_place
+rustkube-rt-e2e shared_pid_namespace_sandbox
+rustkube-rt-e2e systemd_logs_passed_fd_attach_failure_aborts_before_payload
+rustkube-rt-e2e teardown_mount_guards
+rustkube-rt-e2e userns_idmapped_rootfs_and_volume
+rustkube-rt-e2e userns_shared_pid_namespace
+rustkube-rt-e2e volume_bind_mounts
+rustkube-rt-e2e volume_mount_propagation
+rustkube-kubelet-rt composefs_erofs_mount_read_only_upper_write_and_clean_teardown
+rustkube-kubelet-rt legacy_pre_upgrade_staging_mount_is_detached_on_pod_delete_without_touching_source
+rustkube-kubelet-rt sysctls_land_in_pinned_sandbox_namespaces_only
+rk-csi-local bind_mount_publish_readonly_and_local_path_zero_copy
+rk-csi-local bind_retry_never_downgrades_read_only_and_teardown_is_owned
+rk-csi-local foreign_mount_covering_the_target_parent_keeps_the_record
+rk-csi-local foreign_mount_covering_the_target_root_keeps_the_record
+rk-csi-local foreign_mount_stacked_over_a_publication_keeps_the_record
+rk-csi-local renamed_target_parent_keeps_the_record
+rk-csi-local retargeted_symlinked_target_root_keeps_the_record
+rk-csi-local targets_inside_another_bind_publication_are_refused

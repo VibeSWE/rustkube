@@ -4,10 +4,12 @@
 # every one of them skips and passes. Each leg runs ONE crate's root-gated tests
 # as root with RK_REQUIRE_PRIVILEGED=1 (a test that cannot run as root then
 # fails instead of skipping), prints how many ran / passed / skipped, and fails
-# unless every expected root test ran and passed and the count is at least the
-# leg's floor. The expected set comes from scripts/root-gated-tests.py (tests
-# whose body checks for root or RK_REQUIRE_PRIVILEGED, directly or through a
-# gate helper) or, for the custom-harness e2e binary, from `nextest list`.
+# unless every expected root test ran and passed. The expected set comes from
+# scripts/root-gated-tests.py (tests whose body checks for root,
+# RK_REQUIRE_PRIVILEGED or RK_RT_REQUIRE_E2E, directly or through test-only
+# gate helpers) or, for the custom-harness e2e binary, from `nextest list`,
+# and must equal the leg's entries in scripts/root-gated-tests.expected
+# exactly (F-306), so a dropped, renamed or swapped root test fails the leg.
 #
 # Per-RC check (verifier): push the RC commit to a branch named
 # `t3/root-tests-<rc>` (e.g. `git branch t3/root-tests-rc12 <sha>` then
@@ -58,6 +60,8 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ inputs.ref || github.sha }}
+      - name: Lister self-test
+        run: python3 scripts/root-gated-tests.py --self-test
       - id: diff
         env:
           BEFORE: ${{ github.event.before }}
@@ -68,7 +72,8 @@ jobs:
           if [ "$IS_WAVE5" = true ] && [ -n "$BEFORE" ] && [ "${BEFORE//0/}" != "" ] \
             && git fetch -q --depth=1 origin "$BEFORE"; then
             python3 scripts/root-gated-tests.py --dep-dirs rustkube-rt rustkube-kubelet-rt rk-csi-local > dirs.txt
-            printf '%s\n' Cargo.toml Cargo.lock rust-toolchain.toml .github/workflows/root-tests.yml scripts/root-gated-tests.py >> dirs.txt
+            printf '%s\n' Cargo.toml Cargo.lock rust-toolchain.toml .github/workflows/root-tests.yml \
+              scripts/root-gated-tests.py scripts/root-gated-tests.expected >> dirs.txt
             git diff --name-only "$BEFORE" HEAD > changed.txt
             hits=$(grep -cFf dirs.txt changed.txt || true)
             echo "changed files: $(wc -l < changed.txt); in the root tests' dependency set: $hits"
@@ -85,8 +90,8 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # floor = the root tests on the tip when this job was added; raise
-          # it when root tests are added, never lower it silently.
+          # The leg's root tests are its lines in
+          # scripts/root-gated-tests.expected (exact set, F-306).
           # quarantine = space-separated `test=FINDING` pairs: the test still
           # runs and is reported, but its failure does not fail the leg; a
           # quarantined test that passes raises a notice to lift it. Every
@@ -97,14 +102,12 @@ jobs:
             lister: crates/rustkube-rt src/
             nsprivate: "1"
             quarantine: ""
-            floor: 11
           - leg: rustkube-rt-e2e
             pkg: rustkube-rt
             select: --test e2e
             lister: ""
             nsprivate: "1"
             quarantine: ""
-            floor: 25
           - leg: rustkube-kubelet-rt
             pkg: rustkube-kubelet-rt
             select: ""
@@ -114,14 +117,12 @@ jobs:
             nsprivate: ""
             # util-linux `unshare --user=<pin>` EPERM on kernel 7.0 runners
             quarantine: sysctls_land_in_pinned_sandbox_namespaces_only=F-299
-            floor: 3
           - leg: rk-csi-local
             pkg: rk-csi-local
             select: ""
             lister: crates/rk-csi-local
             nsprivate: "1"
             quarantine: ""
-            floor: 8
     steps:
       - uses: actions/checkout@v4
         with:
@@ -144,6 +145,7 @@ jobs:
           git log --oneline -1; uname -r; id -u
       - name: Expected root tests
         env:
+          LEG: ${{ matrix.leg }}
           PKG: ${{ matrix.pkg }}
           SELECT: ${{ matrix.select }}
           LISTER: ${{ matrix.lister }}
@@ -163,13 +165,21 @@ jobs:
               | jq -r '."rust-suites"[].testcases | keys[]' | sort -u > expected.txt
             echo 'all()' > filter.txt
           fi
+          sort -u -o expected.txt expected.txt
           echo "expected root tests: $(wc -l < expected.txt)"
           cat expected.txt
+          # F-306: the exact recorded set, not a count floor.
+          awk -v leg="$LEG" '$1 == leg { print $2 }' scripts/root-gated-tests.expected | sort -u > recorded.txt
+          [ -s recorded.txt ] || { echo "::error::no root tests recorded for leg $LEG in scripts/root-gated-tests.expected"; exit 1; }
+          if ! cmp -s recorded.txt expected.txt; then
+            echo "::error::root tests of $LEG differ from scripts/root-gated-tests.expected: found but not recorded: $(comm -13 recorded.txt expected.txt | tr '\n' ' '); recorded but not found: $(comm -23 recorded.txt expected.txt | tr '\n' ' ')"
+            exit 1
+          fi
+          echo "matches the $(wc -l < recorded.txt) recorded root tests of $LEG"
       - name: Run them as root (private mount namespace)
         env:
           PKG: ${{ matrix.pkg }}
           SELECT: ${{ matrix.select }}
-          FLOOR: ${{ matrix.floor }}
           NSPRIVATE: ${{ matrix.nsprivate }}
           QUARANTINE: ${{ matrix.quarantine }}
         run: |
@@ -212,11 +222,10 @@ jobs:
           required=$(wc -l < required.txt)
           ran=$(cat passed.txt failed.txt | sort -u | wc -l)
           missing=$(comm -23 required.txt passed.txt | tr '\n' ' ')
-          echo "ROOT TESTS: expected=$expected required=$required quarantined=$(wc -l < quarantined.txt) ran=$ran passed=$(wc -l < passed.txt) failed=$(wc -l < failed.txt) skipped=$skipped floor=$FLOOR nextest_rc=$rc"
+          echo "ROOT TESTS: expected=$expected required=$required quarantined=$(wc -l < quarantined.txt) ran=$ran passed=$(wc -l < passed.txt) failed=$(wc -l < failed.txt) skipped=$skipped nextest_rc=$rc"
           if [ "$rc" -ne 0 ] && { [ -s failed_required.txt ] || [ ! -s failed.txt ]; }; then
             echo "::error::nextest failed (rc $rc): $(tr '\n' ' ' < failed_required.txt)"; ok=0
           fi
-          [ "$expected" -ge "$FLOOR" ] || { echo "::error::only $expected root tests found, floor $FLOOR"; ok=0; }
           [ "$ran" -ge "$expected" ] || { echo "::error::ran $ran of $expected root tests"; ok=0; }
           [ -z "${missing// /}" ] || { echo "::error::required root tests that did not pass: $missing"; ok=0; }
           [ "$skipped" -eq 0 ] || { echo "::error::$skipped root test(s) skipped"; ok=0; }
