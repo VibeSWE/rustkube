@@ -84,6 +84,9 @@ def critical_path(target):
 ready_now = [i for i in topo if N[i]["status"] == "todo" and all(N[d]["status"] == "done" for d in N[i]["depends_on"])]
 milestones = [i for i in topo if N[i]["kind"] == "milestone"]
 unblocks = {i: len(descendants(i)) for i in N}
+next_milestone = next((m for m in milestones if N[m]["status"] != "done"), None)
+cp_days, cp_path = critical_path(next_milestone) if next_milestone else (0, [])
+ready_now.sort(key=lambda i: (N[i]["phase"], i not in cp_path, -unblocks[i]))
 
 # milestone-only DAG, transitively reduced
 m_anc = {m: {a for a in ancestors(m) if N[a]["kind"] == "milestone"} for m in milestones}
@@ -93,7 +96,6 @@ for m in milestones:
     m_edges += [(a, m) for a in sorted(direct, key=topo.index)]
 
 # ---- spec (agent-readable) --------------------------------------------------
-cp_first = critical_path("first-pod-single-node")
 spec = {
     "schema_version": 1,
     "revision": 2,
@@ -133,7 +135,7 @@ spec = {
         "ready_now": ready_now,
         "milestone_order": milestones,
         "critical_paths": {m: {"remaining_effort_days": critical_path(m)[0], "path": critical_path(m)[1]} for m in milestones},
-        "unblocks": {i: unblocks[i] for i in topo if unblocks[i] >= 10},
+        "unblocks": unblocks,
     },
     "nodes": nodes_list,
 }
@@ -186,6 +188,14 @@ LEGEND = ("**Legend:** blue = crate · amber = spike · violet = tooling · cyan
 def ilist(ids):
     return ", ".join(f"`{d}`" for d in ids) if ids else "—"
 
+def evidence_items(n):
+    evidence = n.get("evidence", [])
+    if isinstance(evidence, str):
+        return [evidence]
+    # Older entries containing an unquoted colon were parsed as YAML mappings.
+    return [", ".join(f"{k}: {v}" for k, v in e.items()) if isinstance(e, dict) else e
+            for e in evidence]
+
 def node_section(i):
     n = N[i]
     unb = sorted(children[i], key=topo.index)
@@ -199,7 +209,8 @@ def node_section(i):
            "", n["deliverable"], "", "Done when:"]
     out += [f"- [{'x' if n['status']=='done' else ' '}] {c}" for c in n["exit_criteria"]]
     if n.get("notes"): out += ["", f"_Notes:_ {n['notes'].strip()}"]
-    if n.get("evidence"): out += ["", "_Evidence:_"] + [f"- {e}" for e in n["evidence"]]
+    if n.get("blocked_reason"): out += ["", f"_Blocked:_ {n['blocked_reason']}"]
+    if n.get("evidence"): out += ["", "_Evidence:_"] + [f"- {e}" for e in evidence_items(n)]
     return "\n".join(o for o in out if o is not None)
 
 NAV = (f"{plink('home','Overview')} · {plink('agent-spec','Agent spec')} · " +
@@ -241,9 +252,8 @@ for m in milestones:
     m_src.append("  " + mnode(m, label=f"{m}<br/>~{d}d critical path"))
 for a, b in m_edges: m_src.append(f"  {MID[a]} --> {MID[b]}")
 m_src += CLASSDEF.splitlines()
-cp_days, cp_path = cp_first
-cp_src = mermaid(cp_path, direction="TB", include_ext=False, label=lambda i: f"{i} · {N[i]['effort']}")
-k3s_days, k3s_path = critical_path("k3s-interop-dogfood")
+next_label = f"`{next_milestone}`" if next_milestone else "All milestones complete"
+cp_diagram = fence(mermaid(cp_path, direction="TB", include_ext=False)) if cp_path else "All milestones complete."
 
 home = f"""# RustKube build order
 
@@ -265,10 +275,11 @@ _Updated {TODAY}. Merged from independent proposals by Claude Fable 5.2, Gemini 
 | | |
 |---|---|
 | Nodes | {len(nodes_list)} ({', '.join(f'{v} {k}' for k, v in kinds.items())}) |
-| Done | {len(done)}: {ilist(done)} |
+| Done | {len(done)} of {len(nodes_list)} |
+| Blocked | {ilist([i for i in topo if N[i]["status"] == "blocked"])} |
 | Ready to start now | {len(ready_now)} nodes (listed below) |
-| Critical path to first pod on RustKube alone | ~{cp_days} person-days across {len(cp_path)} nodes |
-| Critical path to dogfooding inside K3s | ~{k3s_days} person-days |
+| Next milestone | {next_label} |
+| Remaining critical path | ~{cp_days} person-days across {len(cp_path)} nodes |
 
 Critical-path days are the longest chain of dependent work, assuming everything else runs in parallel.
 With one person working serially it takes longer. Effort: S ≤ 2d, M ≤ 1w, L ≤ 3w, XL > 3w.
@@ -281,21 +292,22 @@ Each milestone with the remaining effort on its critical path. Arrows mean "must
 
 {fence(chr(10).join(m_src))}
 
-## Critical path to the first pod
+## Next milestone
 
-The longest chain of hard dependencies ending at `first-pod-single-node`. Delays on any of these delay the first pod.
+{next_label}
 
-{fence(cp_src)}
+{cp_diagram}
 
 ## Ready to start now
 
-All hard dependencies are done. Sorted by phase, then by how much work each one unblocks.
+All hard dependencies are done. Within each phase, work on the next milestone's critical path comes first,
+then work with the most downstream dependencies. Live tests still need the approvals in the Agent spec.
 
 | Node | Kind | Phase | Effort | Unblocks | Runs on |
 |---|---|---|---|---|---|
 """ + "\n".join(
     f"| `{i}` | {N[i]['kind']} | {N[i]['phase']} | {N[i]['effort']} | {unblocks[i]} | {N[i]['dogfood']} |"
-    for i in sorted(ready_now, key=lambda i: (N[i]["phase"], -unblocks[i]))) + f"""
+    for i in ready_now) + f"""
 
 ## Phases
 
@@ -473,7 +485,7 @@ Nodes from Neon ({pc['neon']}) and Astra ({pc['astra']}) were folded in, and eve
 - **Fable:** {' → '.join(props['fable']['critical_path'])}
 - **Neon:** {' → '.join(props['neon']['critical_path'])}
 - **Astra:** {' → '.join(props['astra']['critical_path'])}
-- **Merged (computed, hard dependencies only):** {' → '.join(cp_path)}
+- **Merged (remaining hard dependencies only):** {' → '.join(critical_path("first-pod-single-node")[1]) or 'Complete'}
 
 ## Revision history
 
@@ -506,7 +518,7 @@ pages["synthesis"] = ("rustkube-build-graph/synthesis", "How this graph was made
 (G / "pages").mkdir(exist_ok=True)
 manifest = {}
 for key, (path, title, md) in pages.items():
-    f = G / "pages" / f"{key}.md"; f.write_text(md)
+    f = G / "pages" / f"{key}.txt"; f.write_text(md)
     manifest[key] = {"id": pids[key], "path": path, "title": title, "file": str(f),
                      "parent": None if key == "home" else pids["home"]}
 (G / "pages/manifest.json").write_text(json.dumps(manifest, indent=2))
@@ -534,11 +546,13 @@ for l, c in enumerate(cols):
     off = (H - len(c)) / 2
     for k, i in enumerate(c): coords[i] = (l, k + off)
 data = {"nodes": [{**{k: N[i][k] for k in ("id", "kind", "title", "phase", "track", "status", "effort", "dogfood", "deliverable", "exit_criteria", "depends_on", "soft_after", "proposed_by")},
-                   "notes": N[i].get("notes", ""), "x": coords[i][0], "y": coords[i][1], "unblocks": unblocks[i]} for i in topo],
+                   "notes": N[i].get("notes", ""), "evidence": evidence_items(N[i]),
+                   "blocked_reason": N[i].get("blocked_reason", ""),
+                   "x": coords[i][0], "y": coords[i][1], "unblocks": unblocks[i]} for i in topo],
         "milestones": milestones, "critical": {m: critical_path(m)[1] for m in milestones},
         "ready": ready_now, "phases": PHASES, "tracks": TRACKS, "rows": H, "cols": L, "updated": TODAY}
 tmpl = (HERE / "graph_template.html").read_text()
 (G / "graph.html").write_text(tmpl.replace("/*__DATA__*/null", json.dumps(data, separators=(",", ":"))))
 
 print("pages:", {k: len(v[2].encode()) for k, v in pages.items()})
-print("layers:", L, "max rows:", H, "ready_now:", len(ready_now), "cp first pod days:", cp_days, "nodes:", len(cp_path))
+print("layers:", L, "max rows:", H, "ready_now:", len(ready_now), "next:", next_milestone, "critical path days:", cp_days)

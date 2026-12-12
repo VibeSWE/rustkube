@@ -184,7 +184,9 @@ function showSide(id) {
       <div class="meta"><span class="tag k" style="background:var(${col})">${n.kind}</span><span class="tag">${esc(D.phases[n.phase].split(" · ")[0])}</span>
       <span class="tag">${esc(D.tracks[n.track] || n.track)}</span><span class="tag">effort ${n.effort}</span><span class="tag">${n.status}</span><span class="tag">${n.dogfood}</span></div>
       <div>${esc(n.deliverable)}</div>
+      ${n.blocked_reason ? `<h3>Blocked</h3><div>${esc(n.blocked_reason)}</div>` : ""}
       <h3>Done when</h3><ul>${n.exit_criteria.map(c => `<li>${esc(c)}</li>`).join("")}</ul>
+      ${n.evidence.length ? `<h3>Evidence</h3><ul>${n.evidence.map(e => `<li>${esc(e)}</li>`).join("")}</ul>` : ""}
       <h3 style="color:var(--need)">Needs (${n.depends_on.length} direct, ${anc(id).size} total)</h3>${idlinks(n.depends_on)}
       ${n.soft_after.length ? `<h3>Better after</h3>${idlinks(n.soft_after)}` : ""}
       <h3 style="color:var(--unblock)">Unblocks (${(kids[id] || []).length} direct, ${n.unblocks} total)</h3>${idlinks(kids[id] || [])}
