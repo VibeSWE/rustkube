@@ -1,0 +1,105 @@
+# DO-NOT-LAND: branch-only F-308 verify (PUT/DELETE retry deadline).
+name: f308-verify-focused
+on:
+  push:
+    branches: [t3/f308-verify-*]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  FIX: 75ebf2e2c17966f10f6b43e009d450cbf58a1d8c
+  CTLBASE: 3a76d18f49d848f8e265e149dd1b1d73b0ec757e
+  CTLROUNDS: 2c16061352ee046f96cd185abf95857cd4286e4c
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [ctlbase]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select the revision
+        run: |
+          case "${{ matrix.leg }}" in ctlbase) r=$CTLBASE ;; ctlrounds) r=$CTLROUNDS ;; *) r=$FIX ;; esac
+          git checkout -q "$r" && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.leg == 'msrv'
+        with:
+          toolchain: "1.85.0"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Focus suite root on the retry tests and their helpers
+        run: |
+          test "$(git rev-parse HEAD)" = "$CTLBASE"
+          suite=crates/rk-apiserver/tests/suite
+          sed -i -E '/^mod (common|crd|create_on_update|patch_retry|write_retry);$/b; /^mod /d' "$suite/main.rs"
+          grep '^mod ' "$suite/main.rs"
+          test "$(git diff --name-only)" = "$suite/main.rs"
+          git diff --exit-code "$FIX" -- "$suite/"{common,crd,create_on_update,patch_retry,write_retry}.rs
+      - name: Unchanged production code and original tests
+        run: |
+          set +e
+          cargo nextest run --locked -p rk-apiserver --test suite --no-fail-fast --build-jobs 1 \
+            -E 'test(write_retry::) | test(patch_retry::) | test(r3_p1_1_concurrent_put_create_collision_retries_as_update)' 2>&1 | tee ctl.txt
+          rc="${PIPESTATUS[0]}"
+          set -e
+          test "$rc" = 100
+          grep -q '8 tests run: 4 passed, 4 failed' ctl.txt
+          for case in put_and_delete_outlast_many_lost_races endless_races_end_in_504_at_the_backstop custom_resource_and_scale_writes_outlast_many_lost_races r3_p1_1_concurrent_put_create_collision_retries_as_update; do
+            grep -E "FAIL .*::$case$" ctl.txt
+          done
+          grep -E 'PASS .*::a_lost_race_does_not_relax_an_explicit_resource_version$' ctl.txt
+          grep -E 'PASS .*::unpinned_patches_outlast_many_lost_races$' ctl.txt
+          grep 'an unconditional PUT must retry: .*"code":409' ctl.txt
+          grep 'custom resource /scale PUT: .*"code":409' ctl.txt
+      - name: Separate DELETE probes against base and fix
+        run: |
+          cat >> crates/rk-apiserver/tests/suite/write_retry.rs <<'RS'
+
+          #[test]
+          fn isolated_delete_races() {
+              let api = setup();
+              let fixed = std::env::var("EXPECTED_RESULT").unwrap() == "fixed";
+              for (key, target) in [
+                  (CM_KEY.to_owned(), format!("{CMS}/hot")),
+                  (widget_key(), format!("{WIDGETS}/w1")),
+              ] {
+                  let ((code, body), counts) = raced(&api, &key, RIVALS, |a| {
+                      send(a, Method::Delete, &target, &Value::Null, "")
+                  });
+                  println!("DELETE {target} -> {code} races/CAS {counts:?}");
+                  assert_eq!(code, if fixed { 200 } else { 409 }, "{body}");
+                  assert_eq!(counts.0, if fixed { RIVALS } else { 16 });
+                  let (code, _) = send(&api, Method::Get, &target, &Value::Null, "");
+                  assert_eq!(code, if fixed { 404 } else { 200 });
+              }
+          }
+          RS
+          for expected in base fixed; do
+            if [ "$expected" = fixed ]; then
+              git restore --source="$FIX" -- crates/rk-apiserver/src
+              git diff --exit-code "$FIX" -- crates/rk-apiserver/src
+            fi
+            EXPECTED_RESULT=$expected cargo test --locked -j 1 -p rk-apiserver --test suite -- write_retry::isolated_delete_races --exact --nocapture 2>&1 | tee "$expected.txt"
+            grep -q '1 passed; 0 failed' "$expected.txt"
+          done
