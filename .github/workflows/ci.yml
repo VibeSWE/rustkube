@@ -29,8 +29,9 @@ env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  # Tier 1 — PR Fast Gate (< 90s, Track 10 §3)
+  # Tier 1 — PR gate. The budget includes both compilation and test execution.
   tier1-pr-gate:
+    # Preserve required status check names, including the historical target.
     name: Tier-1 PR Gate (< 90s) (${{ matrix.part }})
     runs-on: ubuntu-latest
     # Keep the three largest suites off the shared test runner. A single
