@@ -628,8 +628,8 @@ struct UnconfirmedStart {
 #[derive(Clone, Copy, Debug)]
 struct RetryGate {
     at: Instant,
-    /// A refused start: reported as upstream's `CrashLoopBackOff` meanwhile.
-    start: bool,
+    /// Report a failed start as `CrashLoopBackOff` during the delay.
+    report_backoff: bool,
     /// The `BackOff` event of this gate was recorded.
     reported: bool,
 }
@@ -2131,18 +2131,17 @@ impl<E: KubeletEnv> Worker<E> {
         }
     }
 
-    /// F-312: the runtime refused to create (`start: false`) or start
-    /// (`start: true`) `c`: it is retried after the container's
+    /// F-312: the runtime refused to create or start `c`. Retry after its
     /// CrashLoopBackOff delay (upstream: `10 s`, doubling, `5 min` cap,
     /// reset after `10 min` without a failure), never sooner.
-    fn gate_container(&mut self, c: &v1::Container, start: bool) {
+    fn gate_container(&mut self, c: &v1::Container, report_backoff: bool) {
         let now = Instant::now();
         let d = self.sh.backoff.next(&backoff_key(&self.uid, &c.name), now);
         self.st.container_retry.insert(
             c.name.clone(),
             RetryGate {
                 at: now + d,
-                start,
+                report_backoff,
                 reported: false,
             },
         );
@@ -2151,7 +2150,7 @@ impl<E: KubeletEnv> Worker<E> {
 
     /// F-312: `true` while `c` waits out a [`RetryGate`] (the wake-up is
     /// re-armed for its end). A refused start is reported as upstream's
-    /// `CrashLoopBackOff` (and one `BackOff` event); a refused create keeps
+    /// `CrashLoopBackOff` (and one `BackOff` event); a refused create or device bind keeps
     /// its `CreateContainerError`.
     async fn retry_gated(&mut self, c: &v1::Container, init: bool) -> bool {
         let Some(gate) = self.st.container_retry.get_mut(&c.name) else {
@@ -2162,7 +2161,7 @@ impl<E: KubeletEnv> Worker<E> {
             self.st.container_retry.remove(&c.name);
             return false;
         }
-        if gate.start {
+        if gate.report_backoff {
             let first = !core::mem::replace(&mut gate.reported, true);
             let delay = self
                 .sh
@@ -5084,7 +5083,7 @@ impl<E: KubeletEnv> Worker<E> {
 
     /// `StartContainer` for `cfg`: `Some(true)` when it started (run
     /// `postStart`), `None` when it failed (the event, removal attempt,
-    /// unconfirmed-start record, `RunContainerError` and retry are done).
+    /// unconfirmed-start record, waiting reason and retry are done).
     ///
     /// F-119: a failed `StartContainer` may only have lost its reply
     /// (adapter receive timeout, runtime restart between commit and reply).
@@ -5106,13 +5105,17 @@ impl<E: KubeletEnv> Worker<E> {
             return Some(false);
         }
         let msg = e.detail().to_owned();
-        self.record(
-            fp,
-            EventType::Warning,
-            reason::FAILED,
-            &format!("Error: {msg}"),
-        )
-        .await;
+        // F-301: a refused device bind is a node condition, not a crash of
+        // the payload: its own Warning reason, and `CreateContainerError`
+        // (the container never ran) instead of `RunContainerError`.
+        let device_refusal = e.kind() == ErrorKind::DeviceCgroupUnavailable;
+        let (event, waiting) = if device_refusal {
+            (reason::DEVICE_CGROUP_UNAVAILABLE, "CreateContainerError")
+        } else {
+            (reason::FAILED, "RunContainerError")
+        };
+        self.record(fp, EventType::Warning, event, &format!("Error: {msg}"))
+            .await;
         // Removed without recording `started_image` or clearing any kill
         // marker: the required restart is retried. A runtime that started it
         // after all refuses the removal; the next sync then confirms the
@@ -5125,8 +5128,10 @@ impl<E: KubeletEnv> Worker<E> {
                 alloc: (!is_ephemeral).then(|| ContainerAlloc::of(&c.resources)),
             },
         );
-        self.set_waiting(c, "RunContainerError", msg);
-        self.gate_container(c, true);
+        self.set_waiting(c, waiting, msg);
+        // Both refusals use the F-312 delay. A device bind failed before
+        // the payload ran, so keep its create error during the wait.
+        self.gate_container(c, !device_refusal);
         None
     }
 
