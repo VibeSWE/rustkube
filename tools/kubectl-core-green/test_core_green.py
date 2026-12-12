@@ -671,11 +671,13 @@ class TestCoreGreenOffline(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="rk-core-green-ready-") as td:
             td_path = Path(td)
             fake_harness = td_path / "bad_ready_harness"
+            # The reader can terminate us as soon as stdout becomes readable.
+            # Publish the diagnostic first and never fork a child during teardown.
             fake_harness.write_text(
                 "#!/bin/sh\n"
-                'echo "NOT_READY_LINE"\n'
                 'echo "startup diagnostic" >&2\n'
-                "sleep 60\n",
+                'echo "NOT_READY_LINE"\n'
+                "exec sleep 60\n",
                 encoding="utf-8",
             )
             fake_harness.chmod(fake_harness.stat().st_mode | stat.S_IXUSR)

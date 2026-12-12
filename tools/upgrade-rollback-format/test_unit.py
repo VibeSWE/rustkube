@@ -923,6 +923,28 @@ class MixedQuorumTest(unittest.TestCase):
 
     BINS = {"n": {"sha256": "a" * 64}, "n1": {"sha256": "b" * 64}}
 
+    def test_legacy_n_must_still_refuse_v3(self) -> None:
+        args = tmq.parse_args(["--bin-dir-n", "/old", "--bin-dir-n1", "/new"])
+        proof = tmq.Proof(mock.Mock(), {}, args)
+        with mock.patch.object(proof, "refuses_on_n") as refuse:
+            self.assertIs(proof.check_v3_on_n(2, 30), refuse.return_value)
+            refuse.assert_called_once_with(2, 30)
+
+    def test_v3_reader_must_serve_acknowledged_writes_on_every_voter(self) -> None:
+        args = tmq.parse_args(["--bin-dir-n", "/new", "--bin-dir-n1", "/new", "--n-reads-v3"])
+        q = mock.Mock()
+        proof = tmq.Proof(q, {}, args)
+        proof.acked["example"] = tmq.digest("original")
+        q.req.return_value = (200, b'{"data":{"v":"original"}}')
+        self.assertIsNone(proof.check_v3_on_n(2, 30))
+        q.start.assert_called_once_with(2, "n")
+        q.wait_ready.assert_called_once_with([1, 2, 3], 30)
+        self.assertEqual([call.args[0] for call in q.req.call_args_list], [1, 2, 3])
+        q.stop_clean.assert_called_once_with(2)
+        q.req.return_value = (200, b'{"data":{"v":"changed"}}')
+        with self.assertRaisesRegex(tmq.GateError, "differs on voter"):
+            proof.check_v3_on_n(2, 30)
+
     def passing(self) -> dict[str, Any]:
         return {"gate": tur.GATE, "scope": tmq.SCOPE, "result": "PASS",
                 "binaries": self.BINS, "phases_completed": list(tmq.REQUIRED_PHASES),

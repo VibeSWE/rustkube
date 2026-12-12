@@ -17,16 +17,15 @@ script_dir=$(cd "$(dirname "$0")" && pwd)
 repo_root=$(git -C "$script_dir/.." rev-parse --show-toplevel 2>/dev/null || (cd "$script_dir/.." && pwd))
 cd "$repo_root"
 
-# CI_TIER1_PART splits the gate across two runners (ci.yml matrix) so neither holds the
-# clippy AND the test target dirs/link jobs at once (the 16 GB hosted runner lost
-# communication ~68 min into the combined gate):
-#   lint  fmt, xtask ci-fast, conformance ratchet, clippy, Python/shell checks, size budget
-#   test  workspace binaries + unit/integration/doc tests
-#   all   both, in the historical order (default: local runs, Colab, boat)
+# CI_TIER1_PART splits the gate across runners (ci.yml matrix).
+#   lint     fmt, xtask, conformance ratchet, clippy, lightweight tools, size budget
+#   test     workspace binaries + unit/integration/doc tests
+#   harness  slower offline Python and shell suites, starting with sonobuoy
+#   all      every check in the historical order (default for local runs)
 tier1_part=${CI_TIER1_PART:-all}
 case "$tier1_part" in
-    all|lint|test) ;;
-    *) echo "ERROR: CI_TIER1_PART must be all, lint or test (got '$tier1_part')" >&2; exit 2 ;;
+    all|lint|test|harness) ;;
+    *) echo "ERROR: CI_TIER1_PART must be all, lint, test or harness (got '$tier1_part')" >&2; exit 2 ;;
 esac
 want() { [[ "$tier1_part" == all || "$tier1_part" == "$1" ]]; }
 
@@ -191,9 +190,11 @@ else
 fi
 fi # want test
 
-if want lint; then
+if want lint || want harness; then
 py_cache_dir=$(mktemp -d)
 trap 'rm -rf "$py_cache_dir"' EXIT
+fi
+if want lint; then
 run_step "baseline-harness unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/baseline-harness/test_measure.py
 run_step "quickstart-gate unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest tools/quickstart-gate/test_unit.py
 run_step "record-golden.py syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile scripts/record-golden.py
@@ -286,6 +287,9 @@ run_step "apiserver-aggregation syntax check" env PYTHONPYCACHEPREFIX="$py_cache
 run_step "apiserver-aggregation self-test" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/apiserver-aggregation/test_apiserver_aggregation.py --self-test
 run_step "apiserver-aggregation self-test (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/apiserver-aggregation/test_apiserver_aggregation.py --self-test
 run_step "apiserver-aggregation self-test (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/apiserver-aggregation/test_apiserver_aggregation.py --self-test
+fi # want lint
+
+if want harness; then
 run_step "sonobuoy-quick run.sh syntax check" bash -n tools/sonobuoy-quick/run.sh
 run_step "sonobuoy-quick syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/sonobuoy-quick/test_sonobuoy_quick.py tools/sonobuoy-quick/test_unit.py
 run_step "sonobuoy-quick unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -v -s tools/sonobuoy-quick -p test_unit.py
@@ -307,6 +311,7 @@ run_step "kubelet-advanced run.sh syntax check" bash -n tools/kubelet-advanced/r
 run_step "kubelet-advanced syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/kubelet-advanced/test_kubelet_advanced.py tools/kubelet-advanced/test_unit.py
 run_step "kubelet-advanced unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubelet-advanced/test_unit.py
 run_step "kubelet-advanced unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/kubelet-advanced/test_unit.py
+run_step "import-snapshot self-test" env PYTHONPYCACHEPREFIX="$py_cache_dir" tools/import-snapshot/run.sh --self-test
 run_step "upgrade-rollback-format run.sh syntax check" bash -n tools/upgrade-rollback-format/run.sh
 run_step "upgrade-rollback-format syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/upgrade-rollback-format/test_upgrade_rollback.py tools/upgrade-rollback-format/format_inspect.py tools/upgrade-rollback-format/test_unit.py
 run_step "upgrade-rollback-format unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/upgrade-rollback-format/test_unit.py
@@ -336,6 +341,9 @@ run_step "release-artifact-qualify run.sh syntax check" bash -n tools/release-ar
 run_step "release-artifact-qualify syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/release-artifact-qualify/qualify_artifact.py tools/release-artifact-qualify/test_unit.py tools/release-artifact-qualify/fake_server_single.py tools/release-artifact-qualify/mutation_check.py
 run_step "release-artifact-qualify unit tests" env RK_QUALIFY_SKIP_MUTATION=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -s tools/release-artifact-qualify -p test_unit.py -v
 
+fi # want harness
+
+if want lint; then
 # Binary size budget check (ADR-016 / ADR-020): active once Phase 1+ release
 # binaries are built or CI_CHECK_BINARY_SIZE=1 is passed.
 if [[ "${CI_CHECK_BINARY_SIZE:-0}" == "1" || -f target/release/rustkube-server-single || -f target/release/rustkube ]]; then

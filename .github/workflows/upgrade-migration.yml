@@ -21,6 +21,10 @@ on:
         description: "Optional published release tag whose x86_64 gnu binary is version N (empty = self-upgrade)"
         type: string
         default: ""
+      previous_reads_v3:
+        description: "The previous release reads WAL v3 (always true for a self-upgrade)"
+        type: boolean
+        default: true
   schedule:
     - cron: "0 9 * * 5"   # Friday 09:00 UTC
 
@@ -111,33 +115,39 @@ jobs:
       - name: Run ${{ matrix.suite }}
         env:
           SUITE: ${{ matrix.suite }}
+          PREV: ${{ inputs.previous_tag }}
+          PREV_READS_V3: ${{ inputs.previous_reads_v3 }}
         run: |
-          set -uo pipefail
+          set -euo pipefail
           B="$RUNNER_TEMP/rk/bin"; N="${BIN_N:-$B}"; R="$RUNNER_TEMP/reports"; mkdir -p "$R"
+          rc=0
           case "$SUITE" in
             import-snapshot)
-              tools/import-snapshot/run.sh --bin-dir "$B" --work-dir "$RUNNER_TEMP" ;;
+              tools/import-snapshot/run.sh --bin-dir "$B" --work-dir "$RUNNER_TEMP" || rc=$? ;;
             upgrade-format)
               echo "N = $N, N+1 = $B"
-              tools/upgrade-rollback-format/run.sh --mixed-quorum --bin-dir-n "$N" --bin-dir-n1 "$B" --report-out "$R/mixed-quorum.json"
-              mq=$?
+              # A self-upgrade must read back the large write on N. Keep the
+              # legacy refusal check when explicitly testing a pre-v3 release.
+              flags=()
+              if [[ "$N" == "$B" || "$PREV_READS_V3" == true ]]; then flags+=(--n-reads-v3); fi
+              mq=0
+              tools/upgrade-rollback-format/run.sh --mixed-quorum "${flags[@]}" --bin-dir-n "$N" --bin-dir-n1 "$B" \
+                --report-out "$R/mixed-quorum.json" || mq=$?
               echo "mixed-quorum exit $mq"
               tools/upgrade-rollback-format/run.sh --bin-dir-n "$N" --bin-dir-n1 "$B" \
-                --mixed-quorum-report "$R/mixed-quorum.json" --report-out "$R/upgrade-rollback.json"
-              rc=$?
+                --mixed-quorum-report "$R/mixed-quorum.json" --report-out "$R/upgrade-rollback.json" || rc=$?
               echo "upgrade-rollback exit $rc"
-              [ "$mq" = 0 ] && [ "$rc" = 0 ] ;;
+              if (( mq != 0 )); then rc=$mq; fi ;;
           esac
-          rc=$?
           {
             echo "### $SUITE: $([ "$rc" = 0 ] && echo PASS || echo "FAIL (exit $rc)")"
-            [ -z "${BIN_N:-}" ] || echo "- version N from release ${{ inputs.previous_tag }}"
+            [ -z "${BIN_N:-}" ] || echo "- version N from release $PREV"
             for f in "$R"/*.json; do
               [ -s "$f" ] || continue
               python3 -I - "$f" <<'PY'
           import json, sys
           r = json.load(open(sys.argv[1]))
-          keys = [k for k in ("ok", "passed", "pass", "verdict", "outcome", "counts_for_gate", "error", "reasons") if k in r]
+          keys = [k for k in ("result", "counts_for_gate", "gate_disqualifications", "error") if k in r]
           print(f"- {sys.argv[1].rsplit('/', 1)[-1]}: " + "; ".join(f"{k}={json.dumps(r[k])[:300]}" for k in keys))
           PY
             done
