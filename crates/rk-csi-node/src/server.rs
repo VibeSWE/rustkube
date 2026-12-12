@@ -47,7 +47,7 @@ use std::convert::Infallible;
 use std::ffi::OsString;
 use std::future::Future;
 use std::io;
-use std::os::fd::OwnedFd;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
@@ -206,12 +206,8 @@ fn lock_socket_path(path: &Path) -> io::Result<SocketLock> {
             format!("socket path {} has no file name", path.display()),
         )
     })?;
-    let parent_path = match path.parent() {
-        Some(p) if !p.as_os_str().is_empty() => p,
-        _ => Path::new("."),
-    };
     let parent = rustix::fs::open(
-        parent_path,
+        socket_parent(path),
         OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
         Mode::empty(),
     )?;
@@ -229,7 +225,29 @@ fn lock_socket_path(path: &Path) -> io::Result<SocketLock> {
     })
 }
 
+fn socket_parent(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    }
+}
+
+fn socket_changed(path: &Path) -> io::Error {
+    io::Error::new(
+        io::ErrorKind::AddrInUse,
+        format!("{} changed during socket startup", path.display()),
+    )
+}
+
 impl SocketLock {
+    fn check_parent(&self, path: &Path) -> io::Result<()> {
+        let pinned = rustix::fs::fstat(&self.parent)?;
+        if dev_ino(&rustix::fs::stat(socket_parent(path))?) != dev_ino(&pinned) {
+            return Err(socket_changed(path));
+        }
+        Ok(())
+    }
+
     /// `lstat` of the socket entry relative to the pinned parent.
     fn entry(&self) -> io::Result<Option<rustix::fs::Stat>> {
         match rustix::fs::statat(
@@ -244,20 +262,20 @@ impl SocketLock {
     }
 
     /// Unlinks the entry only if it still is the socket inode `ours`.
-    fn unlink_if(&self, ours: (u64, u64)) -> io::Result<()> {
-        match self.entry()? {
-            Some(st) if is_socket(&st) && dev_ino(&st) == ours => {
-                match rustix::fs::unlinkat(
-                    &self.parent,
-                    self.name.as_bytes(),
-                    rustix::fs::AtFlags::empty(),
-                ) {
-                    Ok(()) | Err(rustix::io::Errno::NOENT) => Ok(()),
-                    Err(e) => Err(e.into()),
-                }
-            }
-            _ => Ok(()),
+    fn unlink_if(&self, path: &Path, ours: (u64, u64)) -> io::Result<()> {
+        self.check_parent(path)?;
+        if !self
+            .entry()?
+            .is_some_and(|st| is_socket(&st) && dev_ino(&st) == ours)
+        {
+            return Err(socket_changed(path));
         }
+        rustix::fs::unlinkat(
+            &self.parent,
+            self.name.as_bytes(),
+            rustix::fs::AtFlags::empty(),
+        )?;
+        Ok(())
     }
 }
 
@@ -278,7 +296,7 @@ fn unlink_if_ours(path: &Path, inode: Option<(u64, u64)>) {
     };
     match lock_socket_path(path) {
         Ok(lock) => {
-            let _removed = lock.unlink_if(ours);
+            let _removed = lock.unlink_if(path, ours);
         }
         // The parent directory is gone (or unreadable): there is nothing
         // we could unlink safely.
@@ -424,35 +442,51 @@ fn trailers_only(status: &Status) -> Response<RespBody> {
 /// Removes a stale socket at `path` (caller holds `lock`). A live socket
 /// (something accepts on it) is `AddrInUse`; any other file type is
 /// `AlreadyExists`. Only a `connect(2)` that proves nobody listens —
-/// `ECONNREFUSED` (or the entry vanishing, `ENOENT`) — makes a socket
-/// stale: any other probe failure (`EACCES`, `EAGAIN`, `EMFILE`, ...) is
+/// `ECONNREFUSED` — makes a socket stale. Any other probe failure
+/// (`ENOENT` after the initial stat, `EACCES`, `EAGAIN`, ...) is
 /// returned and the socket is left alone. The unlink is relative to the
 /// pinned parent and only removes the very inode that was probed.
 fn clear_stale_socket(lock: &SocketLock, path: &Path) -> io::Result<()> {
-    let Some(st) = lock.entry()? else {
-        return Ok(());
+    use rustix::fs::{Mode, OFlags};
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+
+    lock.check_parent(path)?;
+    // Pin the socket itself through the locked directory. A replacement at
+    // the original pathname must never supply the refusal for this inode.
+    let entry = match rustix::fs::openat(
+        &lock.parent,
+        lock.name.as_bytes(),
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Ok(entry) => entry,
+        Err(rustix::io::Errno::NOENT) => return Ok(()),
+        Err(e) => return Err(e.into()),
     };
+    let st = rustix::fs::fstat(&entry)?;
     if !is_socket(&st) {
         return Err(io::Error::new(
             io::ErrorKind::AlreadyExists,
             format!("{} exists and is not a socket", path.display()),
         ));
     }
-    match std::os::unix::net::UnixStream::connect(path) {
-        Ok(_live) => Err(io::Error::new(
+    // A full accept queue must not stall the caller (which can be the
+    // kubelet's health check) or other users of the socket lock.
+    let fd = rustix::net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )?;
+    let pinned = format!("/proc/self/fd/{}", entry.as_raw_fd());
+    match rustix::net::connect(&fd, &SocketAddrUnix::new(pinned.as_str())?) {
+        Ok(()) => Err(io::Error::new(
             io::ErrorKind::AddrInUse,
             format!("a live server already serves {}", path.display()),
         )),
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-            ) =>
-        {
-            lock.unlink_if(dev_ino(&st))
-        }
+        Err(rustix::io::Errno::CONNREFUSED) => lock.unlink_if(path, dev_ino(&st)),
         Err(e) => Err(io::Error::new(
-            e.kind(),
+            io::Error::from(e).kind(),
             format!(
                 "cannot tell whether {} is stale ({e}); refusing to replace it",
                 path.display()
@@ -491,11 +525,22 @@ pub fn serve_uds_with<H: GrpcHandler>(
     }
     let (listener, inode) = {
         // Probe + stale unlink + bind are one critical section per path.
+        // Clients must also be able to address the public path.
+        rustix::net::SocketAddrUnix::new(path)?;
         let lock = lock_socket_path(path)?;
         clear_stale_socket(&lock, path)?;
-        let listener = UnixListener::bind(path)?;
-        let inode = lock.entry()?.filter(is_socket).map(|st| dev_ino(&st));
-        (listener, inode)
+        lock.check_parent(path)?;
+        // Bind through the same directory as the probe and unlink.
+        let pinned = PathBuf::from(format!("/proc/self/fd/{}", lock.parent.as_raw_fd()));
+        let listener = UnixListener::bind(pinned.join(&lock.name))?;
+        let inode = lock
+            .entry()?
+            .filter(is_socket)
+            .ok_or_else(|| socket_changed(path))?;
+        if dev_ino(&rustix::fs::lstat(path)?) != dev_ino(&inode) {
+            return Err(socket_changed(path));
+        }
+        (listener, Some(dev_ino(&inode)))
     };
     let (stop, stop_rx) = watch::channel(false);
     let task = tokio::spawn(accept_loop(listener, handler, opts, stop_rx));
@@ -732,6 +777,73 @@ mod tests {
         std::fs::remove_file(&sock).unwrap();
         drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
         let _third = serve_uds(&sock, slow(0)).unwrap();
+    }
+
+    #[test]
+    fn missing_probe_path_does_not_unlink_the_pinned_socket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("before");
+        let moved = tmp.path().join("after");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("kubelet.sock");
+        let _foreign = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let lock = lock_socket_path(&path).unwrap();
+        // The pinned directory still has a live socket, but the original
+        // pathname has vanished. It must not authorize an unlink.
+        std::fs::rename(dir, &moved).unwrap();
+        let result = clear_stale_socket(&lock, &path);
+        drop(std::os::unix::net::UnixStream::connect(moved.join("kubelet.sock")).unwrap());
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
+    #[test]
+    fn replaced_probe_path_does_not_unlink_the_pinned_socket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("before");
+        let moved = tmp.path().join("after");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("kubelet.sock");
+        let _foreign = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let lock = lock_socket_path(&path).unwrap();
+        std::fs::rename(&dir, &moved).unwrap();
+        std::fs::create_dir(&dir).unwrap();
+        drop(std::os::unix::net::UnixListener::bind(&path).unwrap());
+        let stale = path.metadata().unwrap().ino();
+        let result = clear_stale_socket(&lock, &path);
+        drop(std::os::unix::net::UnixStream::connect(moved.join("kubelet.sock")).unwrap());
+        assert_eq!(path.metadata().unwrap().ino(), stale);
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::AddrInUse);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn full_accept_queue_refuses_replacement_without_blocking() {
+        use rustix::net::{AddressFamily, SocketAddrUnix, SocketType};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("kubelet.sock");
+        let listener = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
+        rustix::net::bind(&listener, &SocketAddrUnix::new(&path).unwrap()).unwrap();
+        rustix::net::listen(&listener, 0).unwrap();
+        let _queued = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        let ino = path.metadata().unwrap().ino();
+        let lock = lock_socket_path(&path).unwrap();
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let probe = path.clone();
+        let task = std::thread::Builder::new()
+            .name("socket-probe".into())
+            .stack_size(512 * 1024)
+            .spawn(move || {
+                drop(tx.send(clear_stale_socket(&lock, &probe)));
+            })
+            .unwrap();
+        let result = rx.recv_timeout(Duration::from_secs(5));
+        drop(listener); // unblock a regressed blocking connect before joining
+        task.join().unwrap();
+        assert_eq!(
+            result.unwrap().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(path.metadata().unwrap().ino(), ino);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
