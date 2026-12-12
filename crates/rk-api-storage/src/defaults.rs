@@ -18,8 +18,9 @@ fn set_if_none<T>(slot: &mut Option<T>, value: T) {
 /// `SetDefaults_StorageClass`: `reclaimPolicy: Delete`,
 /// `volumeBindingMode: Immediate`.
 pub fn apply_defaults_storage_class(sc: &mut StorageClass) {
-    set_if_none(&mut sc.reclaim_policy, "Delete".to_owned());
-    set_if_none(&mut sc.volume_binding_mode, "Immediate".to_owned());
+    sc.reclaim_policy.get_or_insert_with(|| "Delete".to_owned());
+    sc.volume_binding_mode
+        .get_or_insert_with(|| "Immediate".to_owned());
 }
 
 /// `SetDefaults_CSIDriver`: `attachRequired: true`, `podInfoOnMount: false`,
@@ -31,10 +32,8 @@ pub fn apply_defaults_csi_driver(d: &mut CSIDriver) {
     set_if_none(&mut spec.attach_required, true);
     set_if_none(&mut spec.pod_info_on_mount, false);
     set_if_none(&mut spec.storage_capacity, false);
-    set_if_none(
-        &mut spec.fs_group_policy,
-        "ReadWriteOnceWithFSType".to_owned(),
-    );
+    spec.fs_group_policy
+        .get_or_insert_with(|| "ReadWriteOnceWithFSType".to_owned());
     if spec.volume_lifecycle_modes.is_empty() {
         spec.volume_lifecycle_modes.push("Persistent".to_owned());
     }
