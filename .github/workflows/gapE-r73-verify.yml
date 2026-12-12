@@ -1,0 +1,55 @@
+# Branch-only F-300 descriptor lifetime evidence. Never land.
+name: gapE r73 verify
+on:
+  push:
+    branches: [t3/gapE-gha-verify-r73]
+permissions:
+  contents: read
+env:
+  CARGO_BUILD_JOBS: "4"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_TERM_COLOR: never
+jobs:
+  verify:
+    name: ${{ matrix.id }} @ ${{ matrix.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { id: head, sha: a39cb987ddd768a42d22749396454768d6d8c366 }
+          - { id: control, sha: 3d6939133cb6fb82b0bbfdde265cedb8bed6228e }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+      - name: Compare borrowed and owned queries as root on cgroup v2
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+          git log -1 --oneline
+          bin=$(cargo test --locked --no-run -p rustkube-rt --test e2e --message-format=json | jq -r 'select(.profile.test == true and .target.name == "e2e") | .executable' | tail -1)
+          test -x "$bin"
+          sudo env RK_REQUIRE_PRIVILEGED=1 RK_RT_REQUIRE_E2E=1 unshare -m --propagation private "$bin" device_cgroup_owned_query 2>&1 | tee probe.log
+          grep -F 'RK e2e device_cgroup_owned_query borrowed=' probe.log
+          grep -F 'RK e2e device_cgroup_owned_query owned=' probe.log
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.id == 'head'
+        with:
+          toolchain: 1.85.0
+      - uses: taiki-e/install-action@v2
+        if: matrix.id == 'head'
+        with:
+          tool: cargo-nextest
+      - name: Verify the changed crate
+        if: matrix.id == 'head'
+        run: |
+          rustup default 1.100.1
+          ./scripts/verify-crate.sh rustkube-rt --msrv
