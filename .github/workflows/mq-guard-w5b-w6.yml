@@ -1,0 +1,100 @@
+# Verification branch only. The checkout under test is the unmodified candidate.
+name: MQ guard-w5b-w6
+on:
+  push:
+    branches: [t3/mq-guard-w5b-w6]
+permissions:
+  contents: read
+env:
+  CARGO_BUILD_JOBS: "3"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+  CANDIDATE: 565cf6505a7a2a2f2855fff0d3c047b31ac9bc02
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [workspace, lint]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Check the candidate revision
+        run: test "$(git rev-parse HEAD)" = "$CANDIDATE"
+      - name: Install protobuf compiler for raft-proto
+        if: matrix.part == 'workspace'
+        run: |
+          if ! command -v protoc; then
+            sudo apt-get update -qq
+            sudo apt-get install -y protobuf-compiler
+          fi
+      - name: Check the full workspace and the changed crates
+        if: matrix.part == 'workspace'
+        run: |
+          cargo check --workspace --all-targets --locked
+          cargo clippy --locked --no-deps --all-targets -p rk-admission -p rk-apiserver -p rk-authn -p rk-authz -p rk-authz-eval -p rk-controller-manager -p rk-crypto-kms -p rk-csi-node -p rk-kubelet -p rk-mvcc-cacher -p rk-netpol -p rk-netpol-nft -p rk-proxy-model -p rk-raft-store-snapshot -p rk-scheduler-core -p rk-store-api -p rk-wal -- -D warnings
+      - name: Tier-1 lint and harness checks
+        if: matrix.part == 'lint'
+        env:
+          CI_CHECK_FMT: "1"
+          CI_TIER1_PART: lint
+        run: ./scripts/ci-tier1.sh
+
+  slices:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 565cf6505a7a2a2f2855fff0d3c047b31ac9bc02
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check each integration commit
+        run: |
+          set -euo pipefail
+          for rev in c66d066386383b15dd6f2d6b76d9fd06f84201c2 4d5f8d503cb25959a1de98803fff88b454870755 763ce4665df88618777664f61223d784d97fbce8 0df3938375fe059eb653e8a9c8abed0f9943b8c7 8fd5a2505f0aa35dec18b42bb1a9d9702da5d27e 5e18682ed55e4deece94cc5941c9393c16f28171 ee732d5c5f5047fb55d5043701a3f03221515e17 1213320be3c26084bf6805b8725934d8759c7359 e96496fcb3ef530aa4488c1645d1f71df7efaaaa aa66c752208027d7aa35177f3abd7c624781bfc9 eecc0087a3d2c042e93d7769a9f728c5c514dfe2 1552f380c2594173c1c4eb3f71ec35eee0daa32c a1587516c79d8c78f1a64b91ec41c603f7808e29 aa555dcc658b50e7da540e5f1eb0e070d5f4c8b0 5f91618482d9cfd0fe330aaf4946f63daaaf541a eaa4720b1020e27383a2be125f44810773a2a8c4 1500c7dc2908b4115160e257b9877c1a099383ed a375b04e775197f1f34009c9bc774952aa7280d4 c458ef8ec2ff4ab8ff6f59716f21ad0293e04b58 846872d873b7c3d47cce8afbec14f286fed8de04 a89cbd54df1ba00edb0daea438eb69ff5437d42d 26d94f1daa4be3fc49af4af80d603a7351122533 e34d335869ce257d24dfe9ff2d813827296a7a44 1754ad825274938bd13feb7f913991da0729a7e5 996d2356ff3005426a240842998fafc20606daad 565cf6505a7a2a2f2855fff0d3c047b31ac9bc02; do
+            git checkout --quiet --detach "$rev"
+            test "$(git rev-parse HEAD)" = "$rev"
+            git log -1 --oneline
+            cargo fmt --all -- --check
+            cargo xtask ci-fast > "$RUNNER_TEMP/ci-fast.log" 2>&1 || { tail -60 "$RUNNER_TEMP/ci-fast.log"; exit 1; }
+            git diff --exit-code HEAD
+            echo "PASS $rev"
+          done
+
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 160
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 565cf6505a7a2a2f2855fff0d3c047b31ac9bc02
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Integrated tests for guard, properties and mutation suite
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          python3 -B -m unittest tools/mutants/test_unit.py
+          cargo nextest run --locked --no-fail-fast -p rk-admission  -p rk-authn -p rk-authz -p rk-authz-eval -p rk-controller-manager -p rk-crypto-kms -p rk-csi-node -p rk-kubelet -p rk-mvcc-cacher -p rk-netpol -p rk-netpol-nft -p rk-proxy-model -p rk-raft-store-snapshot -p rk-scheduler-core -p rk-store-api -p rk-wal -p rk-csi-local
+      - name: API server eviction and parity tests
+        env:
+          CARGO_BUILD_JOBS: "1"
+        run: |
+          sudo fallocate -l 16G /mnt/mq-swap
+          sudo chmod 600 /mnt/mq-swap
+          sudo mkswap /mnt/mq-swap
+          sudo swapon /mnt/mq-swap
+          nice -n 19 cargo nextest run --locked -p rk-apiserver --test suite --no-fail-fast -E 'test(evictions_w5b::) | test(test_cmd_parity::) | test(smp_restore_errors::)'
