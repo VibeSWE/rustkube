@@ -488,6 +488,11 @@ impl<E: KubeletEnv> Kubelet<E> {
             let plugins: Arc<dyn crate::devices::DevicePlugins> = s.clone();
             crate::devices::DeviceManager::new(plugins, Arc::clone(&checkpoints), alloc.uids())
         });
+        let former_devices = if devices.is_none() {
+            crate::devices::DeviceManager::former_node_resources(&checkpoints)
+        } else {
+            Vec::new()
+        };
         let shared = Arc::new(Shared {
             senders: Mutex::new(HashMap::new()),
             workers: Mutex::new(HashMap::new()),
@@ -509,6 +514,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             alloc,
             devices,
             device_switch,
+            former_devices,
             eviction: crate::eviction::EvictionManager::new(config.eviction.clone()),
             userns: crate::userns::UserNsManager::new(
                 config.resources.pods,
@@ -1830,9 +1836,10 @@ async fn node_status_loop<E: KubeletEnv>(
         holds = snap.pod_network_holds;
         let in_use = sh.deps.volumes.volumes_in_use();
         reporter.set_runtime_handlers(crate::node::runtime_handlers(&*sh.deps.runtime));
-        if let Some(dm) = &sh.devices {
-            reporter.set_device_resources(dm.node_resources());
-        }
+        reporter.set_device_resources(sh.devices.as_ref().map_or_else(
+            || sh.former_devices.clone(),
+            crate::devices::DeviceManager::node_resources,
+        ));
         let out = reporter
             .sync_with_volumes(
                 &*sh.deps.client,

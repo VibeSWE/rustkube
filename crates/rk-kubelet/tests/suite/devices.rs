@@ -274,3 +274,21 @@ async fn the_plugin_service_follows_the_runtime() {
     );
     assert_eq!(h.containers_named(&uid, "app").len(), 1);
 }
+
+#[tokio::test(start_paused = true)]
+async fn a_node_that_turned_device_plugins_off_stops_advertising_them() {
+    let plugin = Plugin::new(&["g0", "g1"]);
+    let mut h = Harness::start_with(with_plugin(&plugin)).await;
+    wait_until("node capacity", Duration::from_secs(60), || {
+        node_gpus(&h) == gpus(2)
+    })
+    .await;
+    // Restarted without --device-plugin-dir: the checkpointed names are
+    // still reported, as zero.
+    h.config.device_plugins = None;
+    h.restart_kubelet().await;
+    wait_until("node capacity 0", Duration::from_secs(60), || {
+        node_gpus(&h) == gpus(0)
+    })
+    .await;
+}

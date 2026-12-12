@@ -270,6 +270,27 @@ impl DeviceManager {
         }
     }
 
+    /// With device plugins off: every resource this node served before
+    /// (the checkpointed names), reported `0` / `0` like
+    /// [`Self::node_resources`] does for one no longer served, so a node
+    /// that dropped `--device-plugin-dir` stops advertising devices it
+    /// cannot give. None when the checkpoint is absent or unreadable.
+    #[must_use]
+    pub fn former_node_resources(store: &CheckpointDir) -> Vec<(String, usize, usize)> {
+        let Ok(Some(raw)) = store.load(CHECKPOINT_FILE) else {
+            return Vec::new();
+        };
+        let Ok(saved) = decode(&raw) else {
+            return Vec::new();
+        };
+        saved
+            .registered
+            .into_iter()
+            .filter(|n| is_extended_resource_name(n))
+            .map(|n| (n, 0, 0))
+            .collect()
+    }
+
     fn lock(&self) -> std::sync::MutexGuard<'_, State> {
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
