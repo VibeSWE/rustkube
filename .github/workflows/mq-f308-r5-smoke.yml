@@ -1,0 +1,41 @@
+name: MQ F-308 isolated server smoke
+on:
+  push:
+    branches: [t3/mq-f308-r5-smoke]
+permissions:
+  contents: read
+jobs:
+  smoke:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 130
+    env:
+      CARGO_BUILD_JOBS: "2"
+      RK_BUILD_PROFILE: gate
+      CANDIDATE: b2ae68ce4e6fd93e0d65cede76d15339c66d1f7a
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Check exact source and prepare the isolated worker
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git rev-parse 'HEAD^{tree}')" = 16779e266b4b64955192c01dd035241919a77831
+          if ! command -v protoc; then
+            sudo apt-get update -qq
+            sudo apt-get install -y protobuf-compiler
+          fi
+          sudo fallocate -l 16G /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+      - name: Build server and checker
+        run: |
+          tools/lib/build-rk.sh --default-profile gate
+          cargo build --locked --profile gate -p rk-dst --bin rk-linearizability
+          sha256sum target/gate/rustkube-server-single target/gate/rk-linearizability
+      - name: Check discovery, writes, cleanup and watches on loopback
+        run: |
+          tools/apiserver-linearizability/run-release-smoke.sh --self-test
+          tools/apiserver-linearizability/run-release-smoke.sh "$PWD/target/gate"
