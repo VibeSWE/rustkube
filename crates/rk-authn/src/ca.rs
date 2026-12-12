@@ -1400,6 +1400,13 @@ mod tests {
         let err = try_load_existing_ca(&cert_path, &key_path)
             .expect_err("a ca.key that cannot be read must fail");
         assert_eq!(err.kind(), AuthErrorKind::Io);
+
+        // The same for ca.crt.
+        let cert_dir = dir.path().join("crt-dir");
+        fs::create_dir(&cert_dir).expect("ca.crt as a directory");
+        let err = try_load_existing_ca(&cert_dir, &key_path)
+            .expect_err("a ca.crt that cannot be read must fail");
+        assert_eq!(err.kind(), AuthErrorKind::Io);
     }
 
     /// The issuing CA may sign from the first second of its validity.

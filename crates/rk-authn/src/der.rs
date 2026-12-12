@@ -2031,6 +2031,28 @@ mod tests {
         }
     }
 
+    /// Past 2100-03-01 the century term `doe / 36_524` of the calendar
+    /// conversion is non-zero.
+    #[test]
+    fn x509_time_roundtrip_past_the_first_century_of_an_era() {
+        for ts in [
+            4_107_542_400i64,
+            7_263_216_000,
+            13_569_379_200,
+            13_574_563_200,
+        ] {
+            // 2100-03-01, 2200-03-01, 2399-12-31, 2400-02-29 (all 00:00:00Z)
+            let encoded = encode_x509_time(ts).expect("encode time");
+            let mut r = DerReader::new(&encoded);
+            let (tag, body) = r.read_tlv().expect("read tlv");
+            assert_eq!(parse_x509_time(tag, body).expect("parse"), ts);
+        }
+        let encoded = encode_x509_time(4_107_542_400).expect("encode");
+        let mut r = DerReader::new(&encoded);
+        let (_, body) = r.read_tlv().expect("read tlv");
+        assert_eq!(body, b"21000301000000Z");
+    }
+
     /// 2000-02-29 is the one day of a 400-year era where `doe / 146_096` is 1.
     #[test]
     fn x509_time_roundtrip_across_the_era_leap_day() {
