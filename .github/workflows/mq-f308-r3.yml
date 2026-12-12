@@ -1,0 +1,75 @@
+# Verification branch only. The checkout under test is the unmodified candidate.
+name: MQ f308-r3
+on:
+  push:
+    branches: [t3/mq-f308-r3]
+permissions:
+  contents: read
+env:
+  CARGO_BUILD_JOBS: "3"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+  CANDIDATE: eb749f098226911b12e6e0f60874a380ed546c7a
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [workspace, lint]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Check the candidate revision
+        run: |
+          git diff --exit-code 75ebf2e2c17966f10f6b43e009d450cbf58a1d8c HEAD -- crates Cargo.toml Cargo.lock
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+      - name: Install protobuf compiler for raft-proto
+        if: matrix.part == 'workspace'
+        run: |
+          if ! command -v protoc; then
+            sudo apt-get update -qq
+            sudo apt-get install -y protobuf-compiler
+          fi
+      - name: Check the full workspace and the changed crates
+        if: matrix.part == 'workspace'
+        run: |
+          cargo check --workspace --all-targets --locked
+          cargo clippy --locked --no-deps --all-targets -p rk-apiserver -- -D warnings
+      - name: Tier-1 lint and harness checks
+        if: matrix.part == 'lint'
+        env:
+          CI_CHECK_FMT: "1"
+          CI_TIER1_PART: lint
+        run: ./scripts/ci-tier1.sh
+
+  slices:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: eb749f098226911b12e6e0f60874a380ed546c7a
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check each integration commit
+        run: |
+          set -euo pipefail
+          for rev in eb749f098226911b12e6e0f60874a380ed546c7a; do
+            git checkout --quiet --detach "$rev"
+            test "$(git rev-parse HEAD)" = "$rev"
+            git log -1 --oneline
+            cargo fmt --all -- --check
+            cargo xtask ci-fast > "$RUNNER_TEMP/ci-fast.log" 2>&1 || { tail -60 "$RUNNER_TEMP/ci-fast.log"; exit 1; }
+            git diff --exit-code HEAD
+            echo "PASS $rev"
+          done
