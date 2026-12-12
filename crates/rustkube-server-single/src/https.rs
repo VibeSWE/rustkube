@@ -43,7 +43,7 @@ use rk_apiserver::{
     RestResponse, TlsConfig, WatchOut,
 };
 use rk_client_api::Identity;
-use rk_metrics::{Format, MetricsEncoder, PROMETHEUS_CONTENT_TYPE};
+use rk_metrics::{Format, PROMETHEUS_CONTENT_TYPE};
 use rk_raft_store::ha::{HaRaftStore, Role};
 use rk_store_api::{KvStore, Revision};
 use rk_wire::{EventType, Method, WireFormat};
@@ -56,6 +56,7 @@ use tokio::time::Instant;
 use crate::audit::{AuditCompletion, AuditDecision, AuditSink, scope_audit_capture};
 use crate::error::{ServerError, err_server};
 use crate::ha_server::RbacFreshness;
+use crate::store::ControlPlaneStore;
 
 const WATCH_BUFFER: usize = 64;
 
@@ -104,6 +105,8 @@ impl Body for ResBody {
 }
 
 struct Shared<S: KvStore> {
+    /// Local applied view for authorized scrapes, including encrypted stores.
+    storage_snapshot: fn(&S) -> Arc<rk_mvcc_cacher::Snapshot>,
     pipeline: Arc<ApiPipeline<S>>,
     authn: Arc<dyn Authenticator>,
     authz: Arc<dyn Authorizer>,
@@ -358,13 +361,14 @@ pub(crate) fn serve_https<S>(
     apf: Option<Arc<ApfController>>,
 ) -> Result<HttpsHandle, ServerError>
 where
-    S: KvStore + 'static,
+    S: ControlPlaneStore,
     S::Watch: 'static,
 {
     let rustls_cfg = build_rustls_server_config(tls)?;
     let (shutdown_tx, shutdown_rx) = oneshot::channel();
     let (stop_tx, stop_rx) = watch::channel(None);
     let shared = Arc::new(Shared {
+        storage_snapshot: S::mvcc_snapshot,
         pipeline,
         authn,
         authz,
@@ -731,6 +735,7 @@ fn authorize_non_resource(
 }
 
 fn handle_metrics(
+    snapshot: impl FnOnce() -> Arc<rk_mvcc_cacher::Snapshot>,
     authz: &dyn Authorizer,
     identity: &Identity,
     raw_method: &str,
@@ -754,6 +759,7 @@ fn handle_metrics(
     }
     if verb == "delete" {
         rk_metrics::global().reset();
+        crate::scrape::reset_watch_metrics();
         let resp = full(RestResponse {
             code: 200,
             content_type: "text/plain; charset=utf-8",
@@ -781,13 +787,10 @@ fn handle_metrics(
         });
         return (resp, 200, String::new());
     }
-    let mut encoder = MetricsEncoder::new().with_format(format);
-    let mut out = String::new();
-    let body = encoder.encode_to_string(rk_metrics::global(), &mut out);
     let resp = full(RestResponse {
         code: 200,
         content_type: ct,
-        body: body.as_bytes().to_vec(),
+        body: crate::scrape::encode(format, &snapshot()),
         ..RestResponse::default()
     });
     (resp, 200, String::new())
@@ -1529,8 +1532,13 @@ where
     let decoded_path = rk_wire::decode_path_allow_dots(path, &mut decoded_path_buf).unwrap_or(path);
 
     if decoded_path == "/metrics" {
-        let (response, status_code, reason) =
-            handle_metrics(&*shared.authz, &identity, raw_method, accept);
+        let (response, status_code, reason) = handle_metrics(
+            || (shared.storage_snapshot)(shared.pipeline.store()),
+            &*shared.authz,
+            &identity,
+            raw_method,
+            accept,
+        );
         return HandleOutcome {
             response,
             identity: Some(identity),
@@ -1991,16 +1999,21 @@ where
         .map_or_else(|| "/".to_owned(), |p| p.as_str().to_owned());
     let path = req.uri().path().to_owned();
 
-    let (mut outcome, captured) = scope_audit_capture(
+    let dry_run = rk_wire::url::dry_run_label(req.uri().query().unwrap_or_default());
+    let tracked = scope_audit_capture(
         shared.audit.enabled(),
+        started,
         handle_inner(&shared, &peer, req, &raw_method, method, &target, &path),
-    )
-    .await;
+    );
+    let (((mut outcome, captured), webhook), queued) =
+        rk_apf::scope_queue_wait(rk_apiserver::webhook::scope_webhook_duration(tracked)).await;
     let duration = started.elapsed();
 
     let completion =
         build_audit_completion(captured, &mut outcome, &raw_method, &target, path, duration);
-    shared.audit.record_completion(completion);
+    shared
+        .audit
+        .record_with_metrics(completion, dry_run, Some(queued.saturating_add(webhook)));
     if is_head_verb {
         strip_head_body(outcome.response, is_canonical_head)
     } else {
@@ -2029,6 +2042,11 @@ fn stream_watch<S: KvStore>(
             Some(p)
         }
     });
+    let watch_list = if w.stream.initial_events_done() {
+        None
+    } else {
+        crate::audit::watch_list_timer()
+    };
     tokio::spawn(pump(
         w,
         tx,
@@ -2036,6 +2054,7 @@ fn stream_watch<S: KvStore>(
         BOOKMARK_INTERVAL,
         shared.stop.clone(),
         init_permit,
+        watch_list,
     ));
     let mut resp = watch_headers(ct, ResBody::Stream(rx));
     resp.headers_mut().extend(resp_headers);
@@ -2083,6 +2102,7 @@ async fn pump(
     every: Duration,
     mut stop: watch::Receiver<Option<Instant>>,
     mut init_permit: Option<Permit>,
+    mut watch_list: Option<(StdInstant, &rk_metrics::Histogram64<25>)>,
 ) {
     // Capture the watch deadline once at start (upstream `get.go:281`), keeping
     // the original timeout budget across any WatchList `WaitFresh` wait, and
@@ -2182,6 +2202,14 @@ async fn pump(
             break;
         }
         if initial_end {
+            // Include request handling, snapshot delivery and backpressure.
+            // A disconnect, hidden bookmark or failed send is not a sample.
+            if let Some((received, hist)) = watch_list.take() {
+                hist.observe_duration(
+                    &rk_metrics::k8s::APISERVER_WATCH_LIST_BUCKETS,
+                    received.elapsed(),
+                );
+            }
             if let Some(permit) = init_permit.take() {
                 permit.finish_watch_init();
             }
@@ -2854,6 +2882,50 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn watch_list_records_only_a_delivered_initial_bookmark() {
+        let pipeline = ephemeral_pipeline();
+        post_test_cm(&pipeline, "/api/v1/namespaces/default/configmaps", "seed").await;
+        let target = "/api/v1/namespaces/default/configmaps?watch=true&allowWatchBookmarks=true&sendInitialEvents=true&resourceVersionMatch=NotOlderThan";
+        for disconnect in [true, false] {
+            let watch = open_test_watch(&pipeline, target).await;
+            let (tx, mut rx) = mpsc::channel(1);
+            let (stop_tx, stop_rx) = watch::channel(None);
+            let histogram = rk_metrics::Histogram64::new();
+            let watch_task = pump(
+                watch,
+                tx,
+                || Revision::INITIAL,
+                BOOKMARK_INTERVAL,
+                stop_rx,
+                None,
+                Some((StdInstant::now(), &histogram)),
+            );
+            let receive = async {
+                let first = rx.recv().await.expect("initial object");
+                assert_eq!(
+                    serde_json::from_slice::<serde_json::Value>(&first).expect("event")["type"],
+                    "ADDED"
+                );
+                if !disconnect {
+                    let end = rx.recv().await.expect("end bookmark");
+                    assert_eq!(
+                        serde_json::from_slice::<serde_json::Value>(&end).expect("bookmark")["type"],
+                        "BOOKMARK"
+                    );
+                }
+                rx.close();
+                drop(stop_tx);
+            };
+            tokio::time::timeout(Duration::from_secs(5), async {
+                tokio::join!(watch_task, receive);
+            })
+            .await
+            .expect("watch should stop");
+            assert_eq!(histogram.snapshot().count, u64::from(!disconnect));
+        }
+    }
+
+    #[tokio::test]
     async fn watch_pump_advances_idle_bookmarks() {
         use rk_apiserver::pipeline::rv_string;
         use serde_json::Value;
@@ -2887,6 +2959,7 @@ mod tests {
             move || p_clone.store().watch_progress_revision(),
             Duration::from_millis(20),
             stop_rx,
+            None,
             None,
         ));
 
@@ -2941,6 +3014,7 @@ mod tests {
             },
             Duration::from_millis(15),
             stop_rx,
+            None,
             None,
         ));
         // Wait until at least two ticks have invoked the progress callback: by
@@ -3166,6 +3240,7 @@ mod tests {
         let (shutdown_tx, mut shutdown_rx) = oneshot::channel();
         let (stop_tx, stop_rx) = watch::channel(None);
         let shared = Arc::new(Shared {
+            storage_snapshot: ControlPlaneStore::mvcc_snapshot,
             pipeline,
             authn: Arc::new(FixedTokenAuthn),
             authz: Arc::new(rk_apiserver::AlwaysAllow),
@@ -4022,6 +4097,7 @@ mod tests {
         // Mirrors the HA metrics listener: metrics-only, no APF, no node proxy, and
         // (F-072) the voter's `RbacFreshness`.
         let shared = Arc::new(Shared {
+            storage_snapshot: ControlPlaneStore::mvcc_snapshot,
             pipeline,
             authn: Arc::new(FixedTokenAuthn),
             authz: Arc::new(rk_apiserver::AlwaysAllow),
@@ -4248,6 +4324,7 @@ mod tests {
         // barrier (`rbac_fresh: None`), one shared pipeline and authorizer.
         for metrics_only in [false, true] {
             let shared = Arc::new(Shared {
+                storage_snapshot: |store: &FailListStore| store.inner.mvcc_snapshot(),
                 pipeline: Arc::clone(&pipeline),
                 authn: Arc::new(FixedTokenAuthn),
                 authz: Arc::clone(&authz),

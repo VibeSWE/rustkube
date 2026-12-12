@@ -2378,6 +2378,7 @@ dependencies = [
  "rk-client-api",
  "rk-dyndoc",
  "rk-informer",
+ "rk-metrics",
  "rk-mvcc-cacher",
  "rk-scheduler-core",
  "rk-volume-binding",

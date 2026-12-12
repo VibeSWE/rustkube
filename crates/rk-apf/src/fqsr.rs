@@ -16,6 +16,23 @@ use crate::metrics::ApfMetrics;
 use crate::request::{Classification, WorkEstimate};
 use crate::shuffle::Dealer;
 
+tokio::task_local! {
+    static QUEUE_WAIT: std::cell::Cell<Duration>;
+}
+
+/// Return the time this request spent waiting in APF queues. Immediate
+/// admissions, classification and time spent holding a seat contribute zero.
+/// The requesting task records dispatch time even when another task grants
+/// its seat and the receiver is polled later.
+pub async fn scope_queue_wait<F: Future>(fut: F) -> (F::Output, Duration) {
+    QUEUE_WAIT
+        .scope(std::cell::Cell::default(), async move {
+            let result = fut.await;
+            (result, QUEUE_WAIT.with(std::cell::Cell::get))
+        })
+        .await
+}
+
 /// Default maximum non-mutating requests in flight (upstream `kube-apiserver`).
 pub const DEFAULT_MAX_REQUESTS_INFLIGHT: u32 = 400;
 /// Default maximum mutating requests in flight (upstream `kube-apiserver`).
@@ -874,7 +891,19 @@ impl QueueSetPool {
                     enqueued_at,
                     active: true,
                 };
-                self.await_queued_permit(ticket, rx, classification).await
+                let result = self.await_queued_permit(ticket, rx, classification).await;
+                let _absent = QUEUE_WAIT.try_with(|total| {
+                    let wait = result
+                        .as_ref()
+                        .ok()
+                        .and_then(|p| p.queue_charge)
+                        .map_or_else(
+                            || enqueued_at.elapsed(),
+                            |q| q.dispatched_at.saturating_duration_since(enqueued_at),
+                        );
+                    total.set(total.get().saturating_add(wait));
+                });
+                result
             }
         }
     }

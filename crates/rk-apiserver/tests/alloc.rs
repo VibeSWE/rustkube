@@ -224,10 +224,9 @@ fn empty_selector_parse_zero_allocs() {
 }
 
 // ---------------------------------------------------------------------------
-// Watch allocation probes (crate-perf round 2). Each measures one watch path
-// on the current code; the owner pins each `*_BUDGET` after measuring. Every
-// boxed request / store future is created and completed before `profile`
-// arms the counter.
+// Watch delivery budgets include response decoding, filtering and rendering.
+// Each test warms its buffers and completes the request and store futures
+// before `profile` arms the counter.
 // ---------------------------------------------------------------------------
 
 /// Watchers of one collection in the fan-out probe.
@@ -309,7 +308,6 @@ fn event_body(name: &str) -> Vec<u8> {
 /// [`FAN_OUT`] watchers of the collection (decode, selector, encode per
 /// watcher; the store write itself is not counted).
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_watch_fan_out_allocs() {
     let id = admin();
     let api = ApiPipeline::new(MvccCacher::new());
@@ -347,7 +345,7 @@ fn probe_watch_fan_out_allocs() {
         largest > 0,
         "fan-out to {FAN_OUT} watchers allocated nothing"
     );
-    const WATCH_FAN_OUT_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const WATCH_FAN_OUT_BUDGET: usize = 16 * FAN_OUT;
     assert!(n <= WATCH_FAN_OUT_BUDGET, "WATCH_FAN_OUT measured {n}");
 }
 
@@ -356,7 +354,6 @@ fn probe_watch_fan_out_allocs() {
 /// `/registry/events.k8s.io/events/`): `DualWatch::on_live` sees the same
 /// relative key twice, then the pair resolves inline into one `MODIFIED`.
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_dual_watch_on_live_allocs() {
     let id = admin();
     let api = ApiPipeline::new(MvccCacher::new());
@@ -393,7 +390,7 @@ fn probe_dual_watch_on_live_allocs() {
         (ev.event, ev.resource_version),
         (EventType::Modified, rev.to_string())
     );
-    const DUAL_ON_LIVE_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const DUAL_ON_LIVE_BUDGET: usize = 25;
     assert!(n <= DUAL_ON_LIVE_BUDGET, "DUAL_ON_LIVE measured {n}");
 }
 
@@ -402,7 +399,6 @@ fn probe_dual_watch_on_live_allocs() {
 /// pre-upgrade legacy entries (one of them shadowed by its primary copy),
 /// drained up to the `initial-events-end` bookmark.
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_initial_merge_allocs() {
     let id = admin();
     let api = ApiPipeline::new(MvccCacher::new());
@@ -454,6 +450,6 @@ fn probe_initial_merge_allocs() {
         events, 12,
         "6 primary + 6 legacy (one legacy copy shadowed)"
     );
-    const INITIAL_MERGE_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const INITIAL_MERGE_BUDGET: usize = 304;
     assert!(n <= INITIAL_MERGE_BUDGET, "INITIAL_MERGE measured {n}");
 }

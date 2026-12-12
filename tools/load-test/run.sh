@@ -6,7 +6,7 @@
 #   tools/load-test/run.sh --self-test
 #
 # Without --bin-dir (or RK_LOAD_TEST_BIN_DIR) builds the release
-# rustkube-server-single binary. Iteration harness: no RC evidence.
+# rustkube binary. Iteration harness: no RC evidence.
 set -euo pipefail
 
 script_dir=$(cd "$(dirname "$0")" && pwd)
@@ -25,8 +25,8 @@ if [[ $is_self_test -eq 1 ]]; then
 fi
 
 if [[ $have_bin_dir -eq 0 && -z "${RK_LOAD_TEST_BIN_DIR:-}" ]]; then
-    echo "==> [load-test] cargo build --release --locked -p rustkube-server-single" >&2
-    (cd "$repo_root" && cargo build --release --locked -p rustkube-server-single)
+    echo "==> [load-test] cargo build --release --locked -p rustkube --bin rustkube" >&2
+    (cd "$repo_root" && cargo build --release --locked -p rustkube --bin rustkube)
     export RK_LOAD_TEST_BIN_DIR="${CARGO_TARGET_DIR:-$repo_root/target}/release"
 fi
 

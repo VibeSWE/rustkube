@@ -2,7 +2,7 @@
 //! `pkg/controller/controller_utils.go`, `pkg/api/v1/pod/util.go`,
 //! `k8s.io/apimachinery/pkg/util/intstr`, and `k8s.io/apimachinery/pkg/util/rand`.
 
-use core::cmp::Ordering;
+use core::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::hash::BuildHasher;
 use std::sync::atomic::{AtomicU64, Ordering as AtomicOrdering};
@@ -643,100 +643,59 @@ fn duration_nanos_since(now: Time, t: Time) -> i128 {
     n - o
 }
 
-/// Upstream `logarithmicRankDiff`: compares `floor(log2(now - t))` buckets.
-fn log_rank_diff(t1: Time, t2: Time, now: Time) -> i64 {
-    let rank = |t: Time| -> i64 {
-        let d = duration_nanos_since(now, t);
-        if d > 0 {
-            i64::from(u128::try_from(d).map_or(0, u128::ilog2))
-        } else {
-            -1
-        }
-    };
-    rank(t1) - rank(t2)
+/// Missing timestamps sort first. Without a reference clock use exact
+/// timestamps (newest first), otherwise group ages by floor(log2(nanos)).
+fn deletion_age(t: Time, now: Time) -> i128 {
+    if t.is_zero() {
+        return i128::MIN;
+    }
+    let age = duration_nanos_since(now, t);
+    if now.is_zero() {
+        return age;
+    }
+    if age <= 0 {
+        return -1;
+    }
+    i128::from(age.ilog2())
 }
 
-/// `afterOrZero(t1, t2)`: `t1` zero ranks first, otherwise newer first.
-fn after_or_zero(t1: Time, t2: Time) -> bool {
-    if t1.is_zero() || t2.is_zero() {
-        return t1.is_zero();
-    }
-    t1 > t2
+/// Field order defines the scale-down priority. Resolve ties within a ready
+/// age bucket using restarts, creation age, then UID. Comparing UIDs only
+/// when timestamps differ can produce cycles when two timestamps coincide.
+#[derive(Eq, PartialEq, Ord, PartialOrd)]
+struct DeletionRank<'a> {
+    assigned: bool,
+    phase: u8,
+    ready: bool,
+    cost: i32,
+    colocated: Reverse<usize>,
+    ready_age: i128,
+    restarts: Reverse<i32>,
+    creation_age: i128,
+    uid: &'a str,
 }
 
-fn compare_times_for_deletion(
-    a: Time,
-    b: Time,
-    now: Time,
-    uid_a: &str,
-    uid_b: &str,
-) -> Option<bool> {
-    if a == b {
-        return None;
+fn deletion_rank(pod: &Pod, colocated: usize, now: Time) -> DeletionRank<'_> {
+    let ready = pod_ready_time(pod);
+    DeletionRank {
+        assigned: !pod.spec.node_name.is_empty(),
+        phase: phase_ordinal(&pod.status.phase),
+        ready: ready.is_some(),
+        cost: pod_deletion_cost(pod),
+        colocated: Reverse(colocated),
+        ready_age: deletion_age(ready.unwrap_or_default(), now),
+        restarts: Reverse(max_container_restarts(pod)),
+        creation_age: deletion_age(pod.metadata.creation_timestamp, now),
+        uid: if now.is_zero() { "" } else { &pod.metadata.uid },
     }
-    if now.is_zero() || a.is_zero() || b.is_zero() {
-        return Some(after_or_zero(a, b));
-    }
-    let diff = log_rank_diff(a, b, now);
-    if diff == 0 {
-        return Some(uid_a < uid_b);
-    }
-    Some(diff < 0)
 }
 
-/// Upstream `ActivePodsWithRanks.Less(i, j)` with `PodDeletionCost` and
-/// `LogarithmicScaleDown` enabled (both GA): returns `true` when `a` should
-/// be deleted before `b`.
-///
-/// Order: unassigned < assigned; `Pending` < `Unknown` < `Running`; not-ready <
-/// ready; lower `pod-deletion-cost` < higher; doubled-up (higher rank) <
-/// not doubled-up; ready for less time < more; more restarts < fewer; newer <
-/// older.
+/// Whether `a` should be deleted before `b` under `ActivePodsWithRanks`.
+/// Unassigned, earlier-phase, unready, lower-cost, and more densely
+/// colocated pods go first, followed by the time and restart tie-breakers.
 #[must_use]
 pub fn pod_deletion_less(a: &Pod, rank_a: usize, b: &Pod, rank_b: usize, now: Time) -> bool {
-    let (na, nb) = (&a.spec.node_name, &b.spec.node_name);
-    if na != nb && (na.is_empty() || nb.is_empty()) {
-        return na.is_empty();
-    }
-    let (pa, pb) = (
-        phase_ordinal(&a.status.phase),
-        phase_ordinal(&b.status.phase),
-    );
-    if pa != pb {
-        return pa < pb;
-    }
-    let (ra, rb) = (is_pod_ready(a), is_pod_ready(b));
-    if ra != rb {
-        return !ra;
-    }
-    let (ca, cb) = (pod_deletion_cost(a), pod_deletion_cost(b));
-    if ca != cb {
-        return ca < cb;
-    }
-    if rank_a != rank_b {
-        return rank_a > rank_b;
-    }
-    if ra && rb {
-        let ta = pod_ready_time(a).unwrap_or_default();
-        let tb = pod_ready_time(b).unwrap_or_default();
-        if let Some(less) =
-            compare_times_for_deletion(ta, tb, now, &a.metadata.uid, &b.metadata.uid)
-        {
-            return less;
-        }
-    }
-    let (xa, xb) = (max_container_restarts(a), max_container_restarts(b));
-    if xa != xb {
-        return xa > xb;
-    }
-    compare_times_for_deletion(
-        a.metadata.creation_timestamp,
-        b.metadata.creation_timestamp,
-        now,
-        &a.metadata.uid,
-        &b.metadata.uid,
-    )
-    .unwrap_or(false)
+    deletion_rank(a, rank_a, now) < deletion_rank(b, rank_b, now)
 }
 
 /// Upstream `getPodsToDelete`: ranks `candidates` by
@@ -755,24 +714,14 @@ pub fn pods_to_delete(
     for p in related.iter().filter(|p| is_pod_active(p)) {
         *on_node.entry(p.spec.node_name.as_str()).or_insert(0) += 1;
     }
-    let mut ranked: Vec<(usize, &Arc<Kube<Pod>>)> = candidates
+    let mut ranked: Vec<_> = candidates
         .iter()
         .map(|p| {
-            (
-                on_node.get(p.spec.node_name.as_str()).copied().unwrap_or(0),
-                p,
-            )
+            let count = on_node.get(p.spec.node_name.as_str()).copied().unwrap_or(0);
+            (deletion_rank(p, count, now), p)
         })
         .collect();
-    ranked.sort_by(|(ra, a), (rb, b)| {
-        if pod_deletion_less(a, *ra, b, *rb, now) {
-            Ordering::Less
-        } else if pod_deletion_less(b, *rb, a, *ra, now) {
-            Ordering::Greater
-        } else {
-            Ordering::Equal
-        }
-    });
+    ranked.sort_by(|(a, _), (b, _)| a.cmp(b));
     ranked
         .into_iter()
         .take(diff)
@@ -967,6 +916,49 @@ mod tests {
             .map(|p| p.metadata.name.clone())
             .collect();
         assert_eq!(order, ["unassigned", "pending", "rnr", "new", "old"]);
+    }
+
+    #[test]
+    fn deletion_order_is_transitive_with_colliding_timestamps() {
+        let now = Time::from_unix_seconds(100_000);
+        // A and C share an exact timestamp. B is one second newer but in
+        // the same logarithmic bucket. Using UID only for *different*
+        // timestamps used to produce A < B < C < A when C had restarted.
+        let a = pod("a", "n1", phase::RUNNING, true, 10);
+        let b = pod("b", "n1", phase::RUNNING, true, 11);
+        let mut c = pod("c", "n1", phase::RUNNING, true, 10);
+        Arc::make_mut(&mut c)
+            .status
+            .container_statuses
+            .push(rk_api_core::ContainerStatus {
+                restart_count: 1,
+                ..Default::default()
+            });
+        let all = [a, b, c];
+        for x in &all {
+            for y in &all {
+                for z in &all {
+                    if pod_deletion_less(x, 3, y, 3, now) && pod_deletion_less(y, 3, z, 3, now) {
+                        assert!(pod_deletion_less(x, 3, z, 3, now));
+                    }
+                }
+            }
+        }
+        let victims = pods_to_delete(&all, &all, 2, now);
+        let names: Vec<_> = victims.iter().map(|p| p.metadata.name.as_str()).collect();
+        assert_eq!(names, ["c", "a"]);
+    }
+
+    #[test]
+    fn deletion_age_preserves_missing_times_and_exact_order_without_a_clock() {
+        let now = Time::from_unix_seconds(100_000);
+        let older = Time::from_unix_seconds(10);
+        let newer = Time::from_unix_seconds(11);
+        assert!(deletion_age(Time::ZERO, now) < deletion_age(now, now));
+        assert!(deletion_age(now, now) < deletion_age(newer, now));
+        assert_eq!(deletion_age(newer, now), deletion_age(older, now));
+        assert!(deletion_age(newer, Time::ZERO) < deletion_age(older, Time::ZERO));
+        assert!(deletion_age(Time::ZERO, Time::ZERO) < deletion_age(newer, Time::ZERO));
     }
 
     fn status_error(code: i32, causes: &[&str]) -> ControllerError {

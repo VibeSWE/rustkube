@@ -79,7 +79,7 @@ pub use error::{ApfError, RejectReason};
 pub use fqsr::{
     ApfConfig, DEFAULT_MAX_MUTATING_REQUESTS_INFLIGHT, DEFAULT_MAX_REQUESTS_INFLIGHT,
     DEFAULT_REQUEST_WAIT_LIMIT, DEFAULT_RETRY_AFTER_SECS, MAX_PACKED_SEATS, Permit,
-    PriorityLevelStats, SeatGuard,
+    PriorityLevelStats, SeatGuard, scope_queue_wait,
 };
 pub use hash::{deterministic_uid, flow_hash};
 pub use metrics::{ApfMetrics, ApfMetricsSnapshot};

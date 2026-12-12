@@ -526,7 +526,16 @@ async fn mutating_and_validating_webhooks_over_mtls() {
     .unwrap();
     assert!(api.admission_hooks().active());
 
-    let r = req(&api, Method::Post, CMS, &cm("a", &json!({"k": "v"}))).await;
+    let (r, webhook_elapsed) = rk_apiserver::webhook::scope_webhook_duration(req(
+        &api,
+        Method::Post,
+        CMS,
+        &cm("a", &json!({"k": "v"})),
+    ))
+    .await;
+    assert!(!webhook_elapsed.is_zero());
+    let ((), next_request) = rk_apiserver::webhook::scope_webhook_duration(async {}).await;
+    assert!(next_request.is_zero());
     assert_eq!(r.code, 201, "{}", r.body);
     assert_eq!(labels(&r), json!({"mutated": "yes"}));
     assert!(

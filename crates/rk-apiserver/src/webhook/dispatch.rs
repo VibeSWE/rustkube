@@ -26,7 +26,7 @@
 //! are configured; audit annotations are recorded
 //! ([`super::AdmissionHooks::audit_records`]).
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::time::Duration;
 
@@ -63,8 +63,20 @@ use crate::kind::ApiKind;
 use crate::pipeline::{ApiPipeline, WriteOpts};
 
 tokio::task_local! {
+    static WEBHOOK_DURATION: Cell<Duration>;
     static WARNINGS: RefCell<Vec<String>>;
     static AUDIT_ANNOTATIONS: RefCell<Vec<(String, String)>>;
+}
+
+/// Measures the serial mutating and validating admission webhook calls
+/// in one request. Local policy evaluation stays in the request SLI.
+pub async fn scope_webhook_duration<F: Future>(fut: F) -> (F::Output, Duration) {
+    WEBHOOK_DURATION
+        .scope(Cell::default(), async move {
+            let result = fut.await;
+            (result, WEBHOOK_DURATION.with(Cell::get))
+        })
+        .await
 }
 
 /// Runs `fut` with a per-request admission audit-annotation sink; returns its
@@ -703,7 +715,8 @@ impl<S: KvStore> ApiPipeline<S> {
         // ONE absolute deadline (upstream `context.WithTimeout`), taken
         // BEFORE the TLS setup: TLS setup, lookup, dial, handshake and the
         // exchange all share the same budget.
-        let deadline = tokio::time::Instant::now().checked_add(w.timeout);
+        let started = tokio::time::Instant::now();
+        let deadline = started.checked_add(w.timeout);
         let uid = self.hooks.next_uid();
         if let Some(o) = request.as_object_mut() {
             o.insert("uid".to_owned(), Value::from(uid.as_str()));
@@ -713,6 +726,9 @@ impl<S: KvStore> ApiPipeline<S> {
             Ok(_cached) => self.post_review(w, w.review_body(&request), deadline).await,
         };
         let parsed = r.and_then(|body| w.parse_response(&body, &uid).map_err(CallError::Call));
+        let _absent = WEBHOOK_DURATION.try_with(|total| {
+            total.set(total.get().saturating_add(started.elapsed()));
+        });
         match parsed {
             Ok(resp) => Ok(Some(resp)),
             Err(CallError::Trust(e) | CallError::Call(e)) => match w.call_failure(&e) {

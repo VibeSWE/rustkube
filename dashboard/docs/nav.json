@@ -7,6 +7,13 @@
         { "title": "Requirements", "slug": "requirements", "source": "requirements.md" },
         { "title": "Quick start", "slug": "quickstart", "source": "quickstart.md" }
       ]
+    },
+    {
+      "title": "Operating a cluster",
+      "pages": [
+        { "title": "Operations and upgrades", "slug": "operations", "source": "operations.md" },
+        { "title": "Backup and recovery", "slug": "recovery", "source": "recovery.md" }
+      ]
     }
   ]
 }

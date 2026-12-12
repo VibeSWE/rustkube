@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# RustKube Tier-1 PR Fast Gate (Track 10 §3 — target budget < 90s).
+# RustKube Tier-1 PR gate. CI sets the per-shard budget with CI_TIER1_MAX_SECS.
 #
 # Runs:
 #   1. Optional rustfmt check (`CI_CHECK_FMT=1`)
@@ -94,13 +94,18 @@ configure_incremental_inner_loop
 run_step() {
     local label=$1
     shift
-    local step_start step_end elapsed
+    local step_start step_end elapsed rc=0 result=passed
     step_start=$(date +%s)
     echo "==> [tier1] $label"
-    "$@"
+    "$@" || rc=$?
     step_end=$(date +%s)
     elapsed=$((step_end - step_start))
-    echo "    [tier1] $label passed (${elapsed}s)"
+    if (( rc != 0 )); then result="failed (exit $rc)"; fi
+    echo "    [tier1] $label $result (${elapsed}s)"
+    if [[ -n "${GITHUB_STEP_SUMMARY:-}" && "$tier1_part" == test-* && "$tier1_part" != test-rest ]]; then
+        echo "- $label $result in ${elapsed}s" >> "$GITHUB_STEP_SUMMARY"
+    fi
+    return "$rc"
 }
 
 if want lint && [[ "${CI_CHECK_FMT:-0}" == "1" ]]; then
@@ -180,8 +185,11 @@ if want lint; then
     run_step "clippy (--locked --workspace --all-targets -D warnings)" cargo clippy --locked --workspace "${workspace_excludes[@]}" --all-targets -- -D warnings
 fi
 if [[ "$tier1_part" == test-* && "$tier1_part" != test-rest ]]; then
-    # cargo test builds this package's own binaries and includes doctests.
-    run_step "isolated tests (${tier1_part#test-})" cargo test --locked -p "${tier1_part#test-}"
+    # Time the build separately. Both phases still count towards the same
+    # budget. The second invocation reuses the binaries and runs doctests.
+    pkg=${tier1_part#test-}
+    run_step "compile $pkg tests" cargo test --locked -p "$pkg" --no-run
+    run_step "run $pkg tests and doctests" cargo test --locked -p "$pkg"
 elif want test || [[ "$tier1_part" == test-rest ]]; then
 # Prune stale snapshot binaries and rebuild workspace bins (e.g. rustkube-anchor, rustkube-launch)
 # before running integration tests so warm snapshots never leak pre-rename binaries.
@@ -307,10 +315,46 @@ run_step "apiserver-aggregation self-test (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE
 fi # want lint
 
 if want harness; then
+run_step "operator docs and links" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest tools/dashboard/test_render_docs.py
+run_step "snapshot recovery syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/quickstart-gate/recovery.py
+run_step "isolated CI phase and budget tests" bash scripts/test-ci-tier1.sh
+run_step "load-test unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -s tools/load-test -p test_load_test.py
+run_step "ClusterLoader2 unit tests" python3 -IB tools/clusterloader2/test_unit.py
+for script in tools/clusterloader2/*.sh; do
+    run_step "$script syntax check" bash -n "$script"
+done
 run_step "sonobuoy-quick run.sh syntax check" bash -n tools/sonobuoy-quick/run.sh
 run_step "sonobuoy-quick syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/sonobuoy-quick/test_sonobuoy_quick.py tools/sonobuoy-quick/test_unit.py
-run_step "sonobuoy-quick unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -v -s tools/sonobuoy-quick -p test_unit.py
-run_step "sonobuoy-quick unit tests (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -v -s tools/sonobuoy-quick -p test_unit.py
+run_step "seaweedfs-csi run.sh syntax check" bash -n tools/seaweedfs-csi/run.sh
+run_step "seaweedfs-csi syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/seaweedfs-csi/test_seaweedfs_csi.py tools/seaweedfs-csi/test_unit.py
+# Sonobuoy and SeaweedFS spend most of their time waiting for private
+# subprocesses. Overlap their four independent suites with the shorter
+# checks. Keep logs in launch order and collect every exit code.
+harness_pids=()
+start_suite() {
+    local label=$1 mode=$2 dir=$3
+    local index=${#harness_pids[@]}
+    run_step "$label (PYTHONOPTIMIZE=$mode)" env PYTHONOPTIMIZE="$mode" \
+        PYTHONPYCACHEPREFIX="$py_cache_dir/cache-$index" \
+        python3 -m unittest discover -v -s "$dir" -p test_unit.py \
+        > "$py_cache_dir/suite-$index.log" 2>&1 &
+    harness_pids+=("$!")
+}
+finish_suites() {
+    local i rc=0
+    for i in "${!harness_pids[@]}"; do
+        wait "${harness_pids[$i]}" || rc=$?
+        cat "$py_cache_dir/suite-$i.log"
+    done
+    harness_pids=()
+    return "$rc"
+}
+# Also reap workers if a foreground check exits early.
+trap 'finish_suites || true; rm -rf "$py_cache_dir"' EXIT
+start_suite "sonobuoy-quick unit tests" 0 tools/sonobuoy-quick
+start_suite "sonobuoy-quick unit tests" 1 tools/sonobuoy-quick
+start_suite "seaweedfs-csi unit + mutation tests" 0 tools/seaweedfs-csi
+start_suite "seaweedfs-csi unit + mutation tests" 2 tools/seaweedfs-csi
 run_step "ha-chaos run.sh syntax check" bash -n tools/ha-chaos/run.sh
 run_step "ha-chaos syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/ha-chaos/test_ha_chaos.py tools/ha-chaos/test_unit.py
 run_step "ha-chaos unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/ha-chaos/test_unit.py
@@ -349,15 +393,12 @@ run_step "apiserver-node-proxy run.sh syntax check" bash -n tools/apiserver-node
 run_step "apiserver-node-proxy self-test" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/apiserver-node-proxy/test_apiserver_node_proxy.py --self-test
 run_step "apiserver-node-proxy self-test (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/apiserver-node-proxy/test_apiserver_node_proxy.py --self-test
 run_step "apiserver-node-proxy self-test (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/apiserver-node-proxy/test_apiserver_node_proxy.py --self-test
-run_step "seaweedfs-csi run.sh syntax check" bash -n tools/seaweedfs-csi/run.sh
-run_step "seaweedfs-csi syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/seaweedfs-csi/test_seaweedfs_csi.py tools/seaweedfs-csi/test_unit.py
-run_step "seaweedfs-csi unit + mutation tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -v -s tools/seaweedfs-csi -p test_unit.py
-run_step "seaweedfs-csi unit + mutation tests (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -v -s tools/seaweedfs-csi -p test_unit.py
 run_step "verify-crate.sh syntax check" bash -n scripts/verify-crate.sh
 run_step "release-artifact-qualify run.sh syntax check" bash -n tools/release-artifact-qualify/run.sh
 run_step "release-artifact-qualify syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/release-artifact-qualify/qualify_artifact.py tools/release-artifact-qualify/test_unit.py tools/release-artifact-qualify/fake_server_single.py tools/release-artifact-qualify/mutation_check.py
 run_step "release-artifact-qualify unit tests" env RK_QUALIFY_SKIP_MUTATION=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -s tools/release-artifact-qualify -p test_unit.py -v
 
+finish_suites
 fi # want harness
 
 if want lint; then
@@ -399,11 +440,16 @@ fi # want lint
 
 gate_end=$(date +%s)
 total_elapsed=$((gate_end - gate_start))
-echo "==> [tier1] ALL CHECKS PASSED in ${total_elapsed}s (budget: <${max_secs}s)"
-
 if (( total_elapsed >= max_secs )); then
-    echo "WARNING: Tier-1 PR gate took ${total_elapsed}s (>= ${max_secs}s target budget)" >&2
+    message="Tier-1 $tier1_part checks passed but took ${total_elapsed}s (budget <${max_secs}s)"
+    if [[ -n "${GITHUB_STEP_SUMMARY:-}" ]]; then
+        echo "- $message" >> "$GITHUB_STEP_SUMMARY"
+    fi
     if [[ "${CI_ENFORCE_BUDGET:-0}" == "1" ]]; then
+        echo "ERROR: $message" >&2
         exit 1
     fi
+    echo "WARNING: $message" >&2
+else
+    echo "==> [tier1] ALL CHECKS PASSED in ${total_elapsed}s (budget: <${max_secs}s)"
 fi

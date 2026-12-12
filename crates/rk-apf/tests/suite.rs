@@ -2130,17 +2130,17 @@ async fn queue_full_and_timeout_rejections_and_fqsr_isolation() {
     ));
 
     let flooder = RequestInfo::resource("flooder", "get", "", "pods").with_namespace("default");
-    let blocker = ctrl
-        .acquire(&flooder, WorkEstimate::single())
-        .await
-        .expect("sole seat");
+    let (blocker, immediate) =
+        rk_apf::scope_queue_wait(ctrl.acquire(&flooder, WorkEstimate::single())).await;
+    let blocker = blocker.expect("sole seat");
+    assert!(immediate.is_zero());
 
     let mut waiters = Vec::new();
     for _ in 0..2 {
         let c = Arc::clone(&ctrl);
         let r = flooder.clone();
         waiters.push(tokio::spawn(async move {
-            c.acquire(&r, WorkEstimate::single()).await
+            rk_apf::scope_queue_wait(c.acquire(&r, WorkEstimate::single())).await
         }));
     }
     tokio::time::sleep(Duration::from_millis(15)).await;
@@ -2160,7 +2160,8 @@ async fn queue_full_and_timeout_rejections_and_fqsr_isolation() {
         tokio::spawn(async move { c_good.acquire(&r_good, WorkEstimate::single()).await });
 
     for w in waiters {
-        let res = w.await.expect("join waiter");
+        let (res, queued) = w.await.expect("join waiter");
+        assert!(!queued.is_zero());
         let err = res.expect_err("waiter must time out while blocker holds seat");
         assert_eq!(err.reason(), RejectReason::Timeout);
     }

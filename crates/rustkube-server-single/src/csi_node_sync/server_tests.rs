@@ -111,6 +111,9 @@ fn set(names: &[&str]) -> BTreeSet<String> {
 async fn start_server(data: &Path) -> (ServerHandle, RemoteClient, CSINodeDriver) {
     let mut cfg = ServerConfig::for_tests(data);
     cfg.storage = StorageMode::Ephemeral;
+    // The fixture needs the built-in provisioner even on development hosts
+    // with a real K3s data directory. Never inspect or adopt the host path.
+    cfg.k3s_storage_root = data.join("absent-k3s-storage");
     cfg.node_name = NODE.to_owned();
     cfg.enable_controllers = true;
     let handle = SingleNodeServer::start(cfg).await.unwrap();

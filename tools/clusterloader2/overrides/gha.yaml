@@ -1,0 +1,7 @@
+# clusterloader2 overrides shared by the RustKube and the upstream run (identical on both sides).
+# The upstream density default of 500 latency pods can end before the five-minute SLI
+# warm-up. At five creates and five deletes per second, 850 takes at least 340s.
+# Keep the upstream throughput settings and use this same floor on both sides.
+MIN_LATENCY_PODS: 850
+# Simulated nodes have no storage: kubemark presets run without PersistentVolumes too.
+CL2_ENABLE_PVS: false

@@ -46,6 +46,35 @@ use rk_store_api::{KvEntry, Revision, StoreError, WatchCursor, WatchEvent};
 use crate::ring::Delta;
 use crate::{Core, Snapshot, lock, read};
 
+/// Work performed by the watch cache outside ordinary live delivery.
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub enum WatchActivity {
+    /// Records loaded into the initial snapshot or history replay buffer.
+    InitialEvents(usize),
+    /// A subscriber exhausted its own queue. Shared byte pressure and
+    /// ordinary cancellation are not evidence of a slow consumer.
+    QueueFull,
+}
+
+type WatchObserver = fn(&[Bytes], WatchActivity);
+static WATCH_OBSERVER: std::sync::OnceLock<WatchObserver> = std::sync::OnceLock::new();
+
+/// Install a process-wide observer for batched replay and slow consumers.
+/// Its arguments are normalized storage prefixes and the observed activity.
+/// The callback must never block, retain keys or re-enter the store. A queue
+/// overflow is reported under the writer lock. Only the first install wins.
+pub fn set_watch_observer(observer: fn(&[Bytes], WatchActivity)) -> bool {
+    WATCH_OBSERVER.set(observer).is_ok()
+}
+
+#[cold]
+#[inline(never)]
+fn observe(prefixes: &[Bytes], activity: WatchActivity) {
+    if let Some(observer) = WATCH_OBSERVER.get() {
+        observer(prefixes, activity);
+    }
+}
+
 /// Items moved from shared state into the cursor per lock acquisition.
 const BATCH: usize = 64;
 /// Ring deltas scanned per catch-up step (bounds read-lock hold time).
@@ -363,6 +392,40 @@ impl WatchProbe {
     }
 }
 
+/// One subscription to a prefix that matched this revision. All subscribers
+/// to that prefix share a range of hits in the batch scratch.
+#[derive(Debug)]
+struct BatchMatch {
+    id: u64,
+    slot: Arc<Slot>,
+    range: std::ops::Range<usize>,
+    charge: usize,
+}
+
+/// Cleared between revisions. Retain at most 64 KiB total and no references.
+#[derive(Debug, Default)]
+struct BatchScratch {
+    /// Prefix length and delta index. Keep the keys in the original batch.
+    hits: Vec<(usize, usize)>,
+    matches: Vec<BatchMatch>,
+    merged: Vec<(usize, usize)>,
+}
+
+impl BatchScratch {
+    fn reset(&mut self) {
+        let bytes = self.hits.capacity() * size_of::<(usize, usize)>()
+            + self.matches.capacity() * size_of::<BatchMatch>()
+            + self.merged.capacity() * size_of::<(usize, usize)>();
+        if bytes > 64 * 1024 {
+            *self = Self::default();
+        } else {
+            self.hits.clear();
+            self.matches.clear();
+            self.merged.clear();
+        }
+    }
+}
+
 /// Watcher registry bucketed by exact prefix.
 #[derive(Debug, Default)]
 pub(crate) struct Registry {
@@ -377,6 +440,7 @@ pub(crate) struct Registry {
     watchers: usize,
     /// Reusable scratch for overflowed watchers found during fan-out.
     evict: Vec<(u64, Arc<Slot>)>,
+    batch: BatchScratch,
 }
 
 /// Sorted, deduplicated `prefixes` with every prefix covered by a shorter one
@@ -510,7 +574,11 @@ impl Registry {
                     continue;
                 }
                 slot.last_matched.store(delta.rev, Ordering::Release);
-                if st.queue.len() >= st.cap || self.over_budget(delta.queued_charge()) {
+                let full = st.queue.len() >= st.cap;
+                if full || self.over_budget(delta.queued_charge()) {
+                    if full {
+                        observe(&slot.prefixes, WatchActivity::QueueFull);
+                    }
                     // Deterministic overflow close: free unexposed queued items
                     // now (preserving any remainder of an already-exposed atomic
                     // revision), report on next poll after that revision ends.
@@ -547,69 +615,110 @@ impl Registry {
             return self.fanout(single, wakers);
         }
         let rev = first_delta.rev;
-        let mut matches: Vec<(u64, usize)> = Vec::new();
-        let mut slots: BTreeMap<u64, Arc<Slot>> = BTreeMap::new();
-        for (delta_idx, delta) in deltas.iter().enumerate() {
-            let key = delta.key.as_ref();
+        // Group by exact prefix first. Even interleaved keys now cost one
+        // hit per matching bucket, not one per (watcher, delta) pair.
+        let mut batch = std::mem::take(&mut self.batch);
+        for (i, delta) in deltas.iter().enumerate() {
             for &len in self.lens.keys() {
-                let Some(prefix) = key.get(..len) else {
+                let Some(prefix) = delta.key.get(..len) else {
                     break;
                 };
-                let Some(bucket) = self.buckets.get(prefix) else {
-                    continue;
-                };
-                for (id, slot) in bucket {
-                    if rev <= slot.skip_through || slot.overflowed.load(Ordering::Relaxed) {
-                        continue;
-                    }
-                    if matches.is_empty() {
-                        matches.reserve(deltas.len());
-                    }
-                    matches.push((*id, delta_idx));
-                    slots.entry(*id).or_insert_with(|| slot.clone());
+                if self.buckets.contains_key(prefix) {
+                    batch.hits.push((len, i));
                 }
             }
         }
-        if matches.is_empty() {
-            return 0;
-        }
-        // Stable sort groups by watcher id while preserving original delta order.
-        matches.sort_by_key(|&(id, _)| id);
-
-        let mut overflowed = 0;
-        for group in matches.chunk_by(|a, b| a.0 == b.0) {
-            let Some(&(id, _)) = group.first() else {
+        let prefix = |&(len, i): &(usize, usize)| deltas.get(i)?.key.get(..len);
+        batch.hits.sort_unstable_by_key(|hit| (prefix(hit), hit.1));
+        let mut end = 0;
+        for hits in batch.hits.chunk_by(|a, b| prefix(a) == prefix(b)) {
+            let start = end;
+            end += hits.len();
+            let Some(bucket) = hits
+                .first()
+                .and_then(prefix)
+                .and_then(|p| self.buckets.get(p))
+            else {
                 continue;
             };
-            let Some(slot) = slots.remove(&id) else {
+            // Compute the shared charge once even when hundreds of clients
+            // watch the same prefix. A slot's normalized prefixes are disjoint.
+            let charge = hits
+                .iter()
+                .filter_map(|&(_, i)| deltas.get(i))
+                .fold(0usize, |sum, d| sum.saturating_add(d.queued_charge()));
+            for (id, slot) in bucket {
+                if rev > slot.skip_through && !slot.overflowed.load(Ordering::Relaxed) {
+                    batch.matches.push(BatchMatch {
+                        id: *id,
+                        slot: Arc::clone(slot),
+                        range: start..end,
+                        charge,
+                    });
+                }
+            }
+        }
+
+        // Admission order matters under a shared byte budget.
+        batch.matches.sort_unstable_by_key(|m| m.id);
+        let mut overflowed = 0;
+        for group in batch.matches.chunk_by(|a, b| a.id == b.id) {
+            let Some(first) = group.first() else {
                 continue;
+            };
+            let slot = &first.slot;
+            // Single-prefix subscriptions can consume the original slice.
+            // Only unions need their disjoint runs merged into commit order.
+            let (hits, charge) = if group.len() == 1 {
+                let Some(hits) = batch.hits.get(first.range.clone()) else {
+                    continue;
+                };
+                (hits, first.charge)
+            } else {
+                batch.merged.clear();
+                let mut charge = 0usize;
+                for m in group {
+                    if let Some(hits) = batch.hits.get(m.range.clone()) {
+                        batch.merged.extend_from_slice(hits);
+                        charge = charge.saturating_add(m.charge);
+                    }
+                }
+                batch.merged.sort_unstable_by_key(|&(_, i)| i);
+                (batch.merged.as_slice(), charge)
             };
             let mut st = lock(&slot.state);
             if st.overflow.is_some() {
                 continue;
             }
             slot.last_matched.store(rev, Ordering::Release);
-            let charge = group
-                .iter()
-                .filter_map(|&(_, i)| deltas.get(i))
-                .fold(0usize, |acc, d| acc.saturating_add(d.queued_charge()));
-            if st.queue.len().saturating_add(group.len()) > st.cap || self.over_budget(charge) {
+            let full = st.queue.len().saturating_add(hits.len()) > st.cap;
+            if full || self.over_budget(charge) {
+                if full {
+                    observe(&slot.prefixes, WatchActivity::QueueFull);
+                }
                 st.overflow = Some(rev);
                 st.discard_unexposed_on_overflow(&self.meter);
                 slot.overflowed.store(true, Ordering::Release);
                 overflowed += 1;
-                self.evict.push((id, slot.clone()));
+                self.evict.push((first.id, Arc::clone(slot)));
             } else {
-                for &(_, delta_idx) in group {
-                    if let Some(delta) = deltas.get(delta_idx) {
-                        st.push_back(Item::Delta(delta.clone()), &self.meter);
-                    }
-                }
+                // This lock covers the whole revision. Account it with one
+                // atomic operation before any consumer can dequeue an item.
+                st.bytes = st.bytes.saturating_add(charge);
+                self.meter.fetch_add(charge, Ordering::Relaxed);
+                st.queue.extend(
+                    hits.iter()
+                        .filter_map(|&(_, i)| deltas.get(i))
+                        .cloned()
+                        .map(Item::Delta),
+                );
             }
             if let Some(w) = st.waker.take() {
                 wakers.push(w);
             }
         }
+        batch.reset();
+        self.batch = batch;
         self.evict_overflowed();
         overflowed
     }
@@ -905,6 +1014,12 @@ impl MvccWatch {
                 self.buf.push_back(Item::Initial(e.clone()));
                 n += 1;
             }
+            if n != 0 {
+                observe(
+                    std::slice::from_ref(prefix),
+                    WatchActivity::InitialEvents(n),
+                );
+            }
             if n == room {
                 // Buffer full: resume after `last` within this prefix.
                 *after = last;
@@ -935,6 +1050,7 @@ impl MvccWatch {
         let mut pos = scanned;
         let mut scanned_deltas = 0usize;
         let (buf, prefixes) = (&mut self.buf, &self.slot.prefixes);
+        let before = buf.len();
         for (rev, deltas) in ring.range_revs(scanned, until) {
             // Consume an entire atomic revision before checking batch/scan budgets so
             // multi-key single-revision commits are never split across catch-up steps.
@@ -950,6 +1066,9 @@ impl MvccWatch {
             }
         }
         drop(ring);
+        if buf.len() > before {
+            observe(prefixes, WatchActivity::InitialEvents(buf.len() - before));
+        }
         self.phase = if pos >= until {
             Phase::Live
         } else {

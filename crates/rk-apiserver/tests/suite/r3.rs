@@ -218,7 +218,7 @@ fn cluster_role(name: &str, resource: &str) -> Value {
 #[test]
 fn rbac_snapshot_is_never_torn_by_a_concurrent_downgrade_and_binding() {
     let store = HookStore::default();
-    let a = ApiPipeline::new(store.clone()).with_authorizer(AdminAndAlice);
+    let a = crate::common::fault_pipeline(store.clone()).with_authorizer(AdminAndAlice);
     let side = Arc::new(ApiPipeline::new(store.inner.clone()));
     let crs = format!("{RBAC}/clusterroles");
     let (c, o) = req(&a, Method::Post, &crs, cluster_role("big", "secrets"));
@@ -353,7 +353,7 @@ fn eviction_reconciles_a_pod_changed_after_pdb_selection_without_double_charge()
     // delete conflicts, the pod is re-read, and the budget (whose
     // disruptedPods already lists it) is NOT charged a second time.
     let store = HookStore::default();
-    let a = ApiPipeline::new(store.clone());
+    let a = crate::common::fault_pipeline(store.clone());
     running_pod(&a, "p");
     pdb(&a, "b", "x", 2);
     relabel_after_pdb_selection(&store, json!({"app": "x", "extra": "1"}));
@@ -370,7 +370,7 @@ fn eviction_reconciles_a_pod_changed_after_pdb_selection_without_double_charge()
     // Labels change so that a budget with no disruptions left now selects
     // the pod: the stale decision must not delete it.
     let store = HookStore::default();
-    let a = ApiPipeline::new(store.clone());
+    let a = crate::common::fault_pipeline(store.clone());
     running_pod(&a, "p");
     pdb(&a, "b", "x", 2);
     pdb(&a, "c", "y", 0);
@@ -393,7 +393,7 @@ fn eviction_without_matching_pdb_pins_the_observed_pod() {
     // PDB selection the pod is relabelled into a budget with no disruptions
     // left. The pinned delete conflicts and the retry honours the budget.
     let store = HookStore::default();
-    let a = ApiPipeline::new(store.clone());
+    let a = crate::common::fault_pipeline(store.clone());
     running_pod(&a, "p");
     pdb(&a, "c", "y", 0);
     relabel_after_pdb_selection(&store, json!({"app": "y"}));
@@ -630,7 +630,7 @@ fn two_pipelines_sharing_a_store_never_allocate_duplicates() {
     ] {
         let store = HookStore::default();
         let pa = Arc::new(ApiPipeline::new(store.inner.clone()));
-        let pb = ApiPipeline::new(store.clone());
+        let pb = crate::common::fault_pipeline(store.clone());
         let pa2 = Arc::clone(&pa);
         store.arm(armed_prefix.clone(), move || {
             let (c, o) = req(&pa2, Method::Post, SVCS, svc("a", "NodePort"));

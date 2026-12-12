@@ -1,104 +1,61 @@
 # Quick start
 
-This walks one Linux machine from nothing to a running pod. Multi-node and HA
-setups are covered by the architecture RFCs until the operations pages land.
+Use the fake runtime to try the API without root. Use a dedicated host that meets the [node requirements](../requirements/) to run containers.
 
-## 1. Install the CNI plugins
-
-```sh
-# Debian / Ubuntu
-sudo apt-get install -y containernetworking-plugins
-# Arch
-sudo pacman -S cni-plugins
-# Fedora
-sudo dnf install -y containernetworking-plugins
-```
-
-## 2. Build RustKube
-
-There is no tagged release yet:
+## Build the binary
 
 ```sh
 git clone https://github.com/VibeSWE/rustkube.git
 cd rustkube
-cargo build --release -p rustkube
+git rev-parse HEAD
+cargo build --locked --release -p rustkube --bin rustkube
+./target/release/rustkube server --help
 ```
 
-The binary is `target/release/rustkube`.
+Keep the commit ID with the binary. The examples assume the default Cargo target directory and Kubernetes 1.37 `kubectl`.
 
-## 3. Start the server
+## Try the API without root
+
+Start the server in one terminal. This example uses a separate persistent directory, an explicit loopback address and the main HTTPS listener for metrics.
 
 ```sh
-sudo target/release/rustkube server
+./target/release/rustkube server --fake-runtime \
+  --data-dir "$HOME/.local/share/rustkube-demo" \
+  --bind-addr 127.0.0.1:17643 --no-metrics
 ```
 
-The server runs the API, controllers, scheduler, kubelet and runtime on this
-machine. It prints a `next:` line once the node is Ready; run that line in
-another shell. It typically exports the generated kubeconfig:
+When the server prints `next:`, open a second terminal and run the following commands. Keep this kubeconfig scoped to that shell.
 
 ```sh
-export KUBECONFIG=/var/lib/rustkube/admin.kubeconfig
-```
-
-## 4. Check the node
-
-```sh
+export KUBECONFIG="$HOME/.local/share/rustkube-demo/admin.kubeconfig"
+kubectl get --raw=/readyz
 kubectl get nodes
+kubectl create configmap recovery-check --from-literal=state=before-backup
+kubectl get configmap recovery-check -o jsonpath='{.data.state}'
+```
+
+Expect `ok`, a Ready node and `before-backup`. The fake runtime simulates pod status. It cannot run application code. Press Ctrl-C in the server terminal and follow [Backup and recovery](../recovery/) to rehearse a restore.
+
+## Run a real node
+
+On a fresh host, install the binary and the standard CNI plugins. On Debian or Ubuntu run
+
+```sh
+sudo install -m 0755 target/release/rustkube /usr/local/bin/rustkube
+sudo apt-get install -y containernetworking-plugins
+sudo rustkube server
+```
+
+Use `cni-plugins` on Arch or `containernetworking-plugins` on Fedora. The default real node listens on all interfaces on TCP 6443. Review [network ports](../requirements/) before exposing the host.
+
+Wait for the printed `next:` line. In another shell that can read the generated admin kubeconfig, run that line and confirm the node is Ready before deploying a workload.
+
+```sh
 kubectl get pods -A
-```
-
-## 5. Run a workload
-
-```sh
 kubectl create deployment nginx --image=nginx
-kubectl get pods -w
+kubectl rollout status deployment/nginx --timeout=2m
+kubectl logs deployment/nginx
+kubectl delete deployment nginx
 ```
 
-Then try the usual debugging paths:
-
-```sh
-kubectl logs deploy/nginx
-kubectl exec -it deploy/nginx -- sh
-kubectl port-forward deploy/nginx 8080:80
-```
-
-## Stopping and restarting
-
-Ctrl-C, `SIGTERM`, a crash or `SIGKILL` detaches the server from the node
-runtime: pods keep running and the next `rustkube server` adopts them. An
-upgrade is "replace the binary, restart".
-
-`--stop-runtime-on-exit` tears down every pod, mount and cgroup instead
-(uninstall).
-
-Under systemd, keep the runtime out of the stop path:
-
-```ini
-[Service]
-ExecStart=/usr/local/bin/rustkube server
-KillMode=process
-Delegate=yes
-Restart=always
-```
-
-## Without root
-
-```sh
-rustkube server --fake-runtime
-```
-
-This runs the API and controllers with state under `~/.local/share/rustkube`.
-Pods never actually run.
-
-## If something goes wrong
-
-Startup problems print a `code`, `cause` and `fix`. Add `--error-format json`
-for scripts and agents, or see the flags with:
-
-```sh
-rustkube server --help
-```
-
-The server checks privileges, ports, the data directory and the runtime before
-starting; `--no-preflight` skips those checks. Data lives in
-`/var/lib/rustkube` when running as root.
+The workload needs registry access. If it stalls, inspect [health and events](../operations/) before retrying. The default root data directory is `/var/lib/rustkube`.

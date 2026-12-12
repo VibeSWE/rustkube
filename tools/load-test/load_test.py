@@ -26,6 +26,7 @@ import json
 import math
 import os
 import pathlib
+import re
 import ssl
 import subprocess
 import sys
@@ -50,7 +51,17 @@ free_port = ha.free_port
 https_request = ha.https_request
 build_ssl_context = ha.build_ssl_context
 terminate_pgroup = ha.terminate_pgroup
-resolve_server_binary = ha.resolve_server_binary
+
+
+def resolve_server_binary(bin_dir: str | None) -> pathlib.Path:
+    target = pathlib.Path(os.environ.get("CARGO_TARGET_DIR", REPO_ROOT / "target"))
+    base = pathlib.Path(bin_dir or os.environ.get("RK_SERVER_HA_BIN_DIR") or target / "release")
+    for name in ("rustkube", "rustkube-server-single"):
+        candidate = base / name
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return candidate
+    raise GateError(f"no rustkube binary in {base}. Build with cargo build --release --locked -p rustkube")
+
 
 NAMESPACE = "default"
 LABEL = "rk-load-test"
@@ -96,7 +107,7 @@ class Samples:
     def record(self, verb: str, seconds: float, status: int | None) -> None:
         with self._lock:
             self._lat[verb].append(seconds)
-            if status is None or status >= 400:
+            if status is None or not 200 <= status < 300:
                 self._errors[verb] += 1
             if status is not None:
                 key = str(status)
@@ -108,6 +119,8 @@ class Samples:
             errors = dict(self._errors)
             status = dict(self._status)
         per_verb = {v: latency_summary(lat[v]) for v in VERBS}
+        for verb, summary in per_verb.items():
+            summary["errors"] = errors[verb]
         total = sum(len(s) for s in lat.values())
         failed = sum(errors.values())
         return {
@@ -142,9 +155,8 @@ class Client:
 
     def request(self, method: str, path: str, body: str | None = None) -> tuple[int, bytes, float]:
         """Returns (status, body, seconds). Raises on a transport failure after one retry."""
-        last: Exception | None = None
+        started = time.perf_counter()
         for attempt in (0, 1):
-            started = time.perf_counter()
             try:
                 if self.conn is None:
                     self.conn = http.client.HTTPSConnection(self.host, self.port, context=self.ctx, timeout=10.0)
@@ -155,12 +167,13 @@ class Client:
                 resp = self.conn.getresponse()
                 raw = resp.read()
                 return resp.status, raw, time.perf_counter() - started
-            except (ConnectionError, http.client.HTTPException, OSError) as exc:
-                last = exc
+            except (http.client.HTTPException, OSError):
                 self.close()
-                if attempt:
-                    break
-        raise last if last is not None else RuntimeError("request failed")
+                # A lost response can follow a committed write. Retrying it
+                # would turn a transport failure into a spurious conflict.
+                if attempt or method != "GET":
+                    raise
+        raise RuntimeError("unreachable retry state")
 
 
 # --------------------------------------------------------------------------
@@ -180,12 +193,13 @@ def worker(
     base = f"/api/v1/namespaces/{NAMESPACE}/configmaps"
 
     def do(verb: str, method: str, path: str, body: str | None = None) -> tuple[int | None, bytes]:
+        started = time.perf_counter()
         try:
             status, raw, secs = client.request(method, path, body)
             samples.record(verb, secs, status)
             return status, raw
-        except Exception:  # noqa: BLE001 - a transport failure is an error sample
-            samples.record(verb, 0.0, None)
+        except (http.client.HTTPException, OSError):
+            samples.record(verb, time.perf_counter() - started, None)
             return None, b""
 
     i = 0
@@ -217,6 +231,76 @@ def worker(
             i += 1
     finally:
         client.close()
+
+
+def run_workers(args: argparse.Namespace, port: int, ctx: ssl.SSLContext) -> tuple[dict[str, Any], list[str]]:
+    samples = Samples()
+    stop = threading.Event()
+    failures: list[str] = []
+    lock = threading.Lock()
+
+    def run(i: int) -> None:
+        try:
+            worker(i, "127.0.0.1", port, ctx, stop, samples, args.list_every)
+            if not stop.is_set():
+                raise RuntimeError("worker exited before the end of the run")
+        except Exception as exc:  # propagate worker failures into the report
+            with lock:
+                failures.append(f"load-{i} {type(exc).__name__}: {exc}")
+            stop.set()
+
+    threads = [threading.Thread(target=run, args=(i,), name=f"load-{i}", daemon=True)
+               for i in range(args.concurrency)]
+    started = time.monotonic()
+    try:
+        for thread in threads:
+            thread.start()
+        stop.wait(args.duration)
+    finally:
+        stop.set()
+        deadline = time.monotonic() + 15
+        for thread in threads:
+            if thread.ident is not None:
+                thread.join(timeout=max(0.0, deadline - time.monotonic()))
+    elapsed = time.monotonic() - started
+    with lock:
+        errors = [*failures, *(f"{t.name} did not stop" for t in threads if t.is_alive())]
+    snap = samples.snapshot()
+    snap["elapsed_s"] = round(elapsed, 3)
+    snap["throughput_ops_s"] = round(snap["ops"] / elapsed, 2) if elapsed > 0 else 0.0
+    return snap, errors
+
+
+def metrics_evidence(raw: bytes) -> dict[str, Any]:
+    """Require real observations of this workload. HELP and TYPE lines do not count."""
+    expected = {"GET", "LIST", "POST", "PUT", "DELETE"}
+    counts = {v: 0 for v in sorted(expected)}
+    process = {}
+    version = None
+    for line in raw.decode().splitlines():
+        if not line or line.startswith("#"):
+            continue
+        sample, _, text = line.rpartition(" ")
+        try:
+            value = float(text)
+        except ValueError:
+            continue
+        if not math.isfinite(value) or value < 0:
+            continue
+        if sample in ("process_resident_memory_bytes", "process_cpu_seconds_total"):
+            process[sample] = value
+        elif sample.startswith("kubernetes_build_info{") and value == 1:
+            version = dict(re.findall(r'(\w+)="([^"]*)"', sample)).get("git_version")
+        elif sample.startswith("apiserver_request_sli_duration_seconds_count{") and value.is_integer():
+            labels = dict(re.findall(r'(\w+)="([^"]*)"', sample))
+            verb = labels.get("verb")
+            if (verb in expected and labels.get("resource") == "configmaps" and not labels.get("subresource")
+                    and labels.get("version") == "v1" and not labels.get("group") and "dry_run" not in labels):
+                counts[verb] += int(value)
+    ok = bool(version) and all(counts.values())
+    if sys.platform.startswith("linux"):
+        ok = ok and process.get("process_resident_memory_bytes", 0) > 0 and "process_cpu_seconds_total" in process
+    return {"ok": ok, "configmap_sli_counts": counts, "version": version, **process}
 
 
 def cleanup(ctx: ssl.SSLContext, host: str, port: int) -> int:
@@ -302,46 +386,38 @@ def run_live(args: argparse.Namespace) -> dict[str, Any]:
                 return report
             report["checks"]["ready"] = True
 
-            samples = Samples()
-            stop = threading.Event()
-            threads = [
-                threading.Thread(
-                    target=worker,
-                    args=(i, "127.0.0.1", api_port, ctx, stop, samples, args.list_every),
-                    name=f"load-{i}",
-                    daemon=True,
-                )
-                for i in range(args.concurrency)
-            ]
-            started = time.monotonic()
-            for t in threads:
-                t.start()
-            time.sleep(args.duration)
-            stop.set()
-            for t in threads:
-                t.join(timeout=15.0)
-            elapsed = time.monotonic() - started
-
-            snap = samples.snapshot()
-            report["metrics"] = {
-                **snap,
-                "elapsed_s": round(elapsed, 3),
-                "throughput_ops_s": round(snap["ops"] / elapsed, 2) if elapsed > 0 else 0.0,
-            }
-            report["metrics"]["cleaned_up"] = cleanup(ctx, "127.0.0.1", api_port)
+            snap, failures = run_workers(args, api_port, ctx)
+            report["metrics"] = snap
+            report["worker_failures"] = failures
+            report["checks"]["workers_finished"] = not failures
+            report["checks"]["all_verbs_succeeded"] = all(
+                v["count"] > v["errors"] for v in snap["per_verb"].values())
+            if not failures:
+                try:
+                    status, _, raw = https_request(api_port, "GET", "/metrics", ctx, timeout=10.0)
+                    report["scrape"] = metrics_evidence(raw) if status == 200 else {"ok": False, "status": status}
+                except (OSError, http.client.HTTPException, UnicodeError) as exc:
+                    report["scrape"] = {"ok": False, "error": str(exc)}
+                report["metrics"]["cleaned_up"] = cleanup(ctx, "127.0.0.1", api_port)
+            if args.require_metrics:
+                report["checks"]["metrics_observed"] = report.get("scrape", {}).get("ok", False)
 
             alive = proc.poll() is None
             report["checks"]["server_alive"] = alive
             report["checks"]["did_work"] = snap["ops"] > 0
-            report["checks"]["error_rate_within_budget"] = snap["error_rate"] <= args.max_error_rate
+            report["checks"]["error_rate_within_budget"] = snap["errors"] <= args.max_error_rate * snap["ops"]
             if args.max_p99_ms > 0:
                 worst = max((v["p99"] for v in snap["per_verb"].values()), default=0.0)
                 report["checks"]["p99_within_budget"] = worst <= args.max_p99_ms
                 report["metrics"]["worst_p99_ms"] = worst
-            report["ok"] = all(report["checks"].values())
         finally:
             shutdown = terminate_pgroup(proc)
             report["shutdown"] = shutdown
+            report["checks"]["clean_shutdown"] = (
+                shutdown["exit_code"] == 0 and not shutdown["already_exited"]
+                and not shutdown["sigterm_timed_out"] and not shutdown["sigkill_escalation"]
+                and not shutdown["reap_timed_out"])
+        report["ok"] = all(report["checks"].values())
         report["server_log_tail"] = log_path.read_text(errors="replace")[-4000:]
     return report
 
@@ -354,13 +430,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--list-every", type=int, default=5)
     parser.add_argument("--max-error-rate", type=float, default=0.001)
     parser.add_argument("--max-p99-ms", type=float, default=0.0, help="0 disables the latency budget")
+    parser.add_argument("--require-metrics", action="store_true", help="require positive SLI counts for all workload verbs, build info and Linux process metrics")
     parser.add_argument("--report-out", type=pathlib.Path)
     args = parser.parse_args(argv)
-    check(args.duration > 0, "--duration must be > 0")
-    check(args.concurrency > 0, "--concurrency must be > 0")
-    check(0.0 <= args.max_error_rate <= 1.0, "--max-error-rate must be in [0, 1]")
+    if not math.isfinite(args.duration) or args.duration <= 0:
+        parser.error("--duration must be finite and positive")
+    if args.concurrency <= 0 or args.list_every <= 0:
+        parser.error("--concurrency and --list-every must be positive")
+    if not 0.0 <= args.max_error_rate <= 1.0:
+        parser.error("--max-error-rate must be in [0, 1]")
+    if not math.isfinite(args.max_p99_ms) or args.max_p99_ms < 0:
+        parser.error("--max-p99-ms must be finite and nonnegative")
 
-    report = run_live(args)
+    try:
+        report = run_live(args)
+    except (GateError, OSError, subprocess.SubprocessError) as exc:
+        report = {"gate": "load-test", "ok": False, "error": str(exc)}
     text = json.dumps(report, indent=2, sort_keys=True) + "\n"
     if args.report_out:
         args.report_out.parent.mkdir(parents=True, exist_ok=True)

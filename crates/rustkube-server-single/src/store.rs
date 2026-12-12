@@ -1006,8 +1006,8 @@ pub trait ControlPlaneStore: KvStore + Clone + Send + Sync + 'static
 where
     Self::Watch: 'static,
 {
-    /// Local applied MVCC snapshot (used exclusively for Pods/PVCs/PVs by
-    /// `GraphNodeAuthorizer` when the live graph watch is lagging).
+    /// Local applied MVCC snapshot for graph authorization and aggregate
+    /// storage gauges. Encrypted values remain opaque in this view.
     fn mvcc_snapshot(&self) -> Arc<Snapshot>;
 
     /// Local MVCC cacher counters. `compacted` is the watch-history floor: a

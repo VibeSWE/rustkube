@@ -106,6 +106,7 @@ impl HistoryBudget {
     /// effective budget.
     pub fn install(&self, role: &'static str, retention: Option<Duration>) {
         let _first = rk_mvcc_cacher::set_overflow_hook(on_overflow);
+        crate::scrape::install_watch_metrics();
         let m = self.mvcc(retention);
         log::info(
             "mvcc-history",

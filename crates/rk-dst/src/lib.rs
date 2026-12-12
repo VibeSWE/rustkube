@@ -38,6 +38,7 @@ pub mod sim_block;
 pub mod sim_net;
 pub mod sim_store;
 pub mod sim_wal;
+pub mod test_store;
 pub mod trace;
 pub mod watch_validator;
 
@@ -67,6 +68,7 @@ pub use sim_block::{BlockCrashReport, SimBlockConfig, SimBlockDevice, SimIoError
 pub use sim_net::{NodeId, SimNetwork};
 pub use sim_store::{SimKvStore, SimWatch};
 pub use sim_wal::{SimWalDevice, WalConfig, WalError, crc32c};
+pub use test_store::TestStore;
 pub use trace::Trace;
 pub use watch_validator::{
     RecordedWatchEvent, WatchEventKind, WatchProtocolIssue, WatchReport, WatchStreamRecord,

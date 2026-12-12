@@ -3,7 +3,7 @@
 <!-- Badge reads badge.json on the conformance-status branch (conformance.yml creates it on main); it 404s until that branch exists. -->
 [![Conformance (GitHub iteration runs)](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FVibeSWE%2Frustkube%2Fconformance-status%2Fbadge.json)](https://github.com/VibeSWE/rustkube/actions/workflows/conformance.yml)
 
-A first-principles, strictly Kubernetes-compatible container orchestration system written in Rust.
+RustKube is a Kubernetes-compatible control plane and node runtime written in Rust. It targets the Kubernetes 1.37 API. Check the [conformance runs](https://github.com/VibeSWE/rustkube/actions/workflows/conformance.yml) for results on a particular revision.
 
 ## Design Goals
 - **Kubernetes API & Wire Compatibility:** Works with stock `kubectl`, Helm, CRDs, CNI (Cilium/Flannel/Tailscale), CSI (SeaweedFS/local-path), and passes unmodified upstream CNCF Sonobuoy conformance over native `application/vnd.kubernetes.protobuf`.
@@ -11,7 +11,22 @@ A first-principles, strictly Kubernetes-compatible container orchestration syste
 - **Resilient on Modest Hardware:** Architected for both single-binary edge nodes and 3+ node HA mini-PC clusters on Linux `>= 6.15` / `btrfs` + LUKS consumer NVMe / Tailscale.
 
 ## Quick Start
-One Linux machine (cgroup v2, run as root), with the standard CNI plugins installed:
+
+Build from a checkout on Linux with Rust 1.87 or newer, a C toolchain and `kubectl`. Record the revision so you can reproduce the build.
+
+```sh
+git rev-parse HEAD
+cargo build --locked --release -p rustkube --bin rustkube
+./target/release/rustkube server --help
+```
+
+To try the API as a regular user, run `./target/release/rustkube server --fake-runtime`. Run the printed `next:` command in a second shell, then `kubectl get --raw=/readyz`. Expect `ok`. This mode simulates pods and keeps state under `~/.local/share/rustkube`.
+
+For a real node, use a dedicated Linux machine with cgroup v2. Install the binary on a fresh host before starting the service. For an existing installation, follow the [upgrade and rollback guide](dashboard/docs/operations.md).
+
+```sh
+sudo install -m 0755 target/release/rustkube /usr/local/bin/rustkube
+```
 
 <!-- quickstart:begin (tools/quickstart-gate checks these commands) -->
 ```sh
@@ -20,18 +35,12 @@ sudo rustkube server
 ```
 <!-- quickstart:end -->
 
-When the node is ready the server prints a `next:` line to run in another shell (`export KUBECONFIG=… && kubectl get nodes`). `rustkube server --help` lists every flag; `--config /etc/rustkube/config.yaml` takes the same flags as YAML; startup problems print a `code`, `cause` and `fix` (`--error-format json` for scripts and agents).
+Once the node is Ready, follow the printed `next:` line from a shell that can read the generated admin kubeconfig. Run `kubectl get nodes` and `kubectl get pods -A`.
 
-### Restarts, upgrades and systemd
-Stopping the server (Ctrl-C, `SIGTERM`, a crash or `SIGKILL`) detaches it from the node runtime: pods keep running and the next `rustkube server` adopts them, so an upgrade is "replace the binary, restart". `--stop-runtime-on-exit` makes a stop tear down every pod, mount and cgroup instead (uninstall). Under systemd keep the runtime out of the stop with `KillMode=process`:
-
-```ini
-[Service]
-ExecStart=/usr/local/bin/rustkube server
-KillMode=process
-Delegate=yes
-Restart=always
-```
+- [Requirements and network ports](dashboard/docs/requirements.md)
+- [First workload and API checks](dashboard/docs/quickstart.md)
+- [Health checks, troubleshooting and upgrades](dashboard/docs/operations.md)
+- [Snapshot, restore and HA recovery](dashboard/docs/recovery.md)
 
 ## Architecture Documentation
 Synthesized from 30 independent architectural RFCs (10 tracks × 3 models: Gemini 4 Neon, Claude Fable 5.2, GPT-6.2 Astra):

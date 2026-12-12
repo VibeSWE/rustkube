@@ -30,8 +30,13 @@ pub mod names {
     /// API server request latency histogram in seconds (`verb`, `dry_run`, `group`,
     /// `version`, `resource`, `subresource`, `scope`, `component`).
     pub const APISERVER_REQUEST_DURATION_SECONDS: &str = "apiserver_request_duration_seconds";
+    /// API response duration excluding admission webhooks and APF queueing.
+    pub const APISERVER_REQUEST_SLI_DURATION_SECONDS: &str =
+        "apiserver_request_sli_duration_seconds";
     /// API server currently in-flight requests gauge (`request_kind`).
     pub const APISERVER_CURRENT_INFLIGHT_REQUESTS: &str = "apiserver_current_inflight_requests";
+    /// Time from receipt of a WatchList request to sending its initial-events-end bookmark.
+    pub const APISERVER_WATCH_LIST_DURATION_SECONDS: &str = "apiserver_watch_list_duration_seconds";
     /// API server watch events fanned out counter (`resource`).
     pub const APISERVER_WATCH_EVENTS_TOTAL: &str = "apiserver_watch_events_total";
     /// API server currently registered watchers gauge (`resource`).
@@ -51,6 +56,15 @@ pub mod names {
     /// Total storage database size in bytes gauge (`storage_cluster_id`, K8s v1.37+).
     pub const APISERVER_STORAGE_SIZE_BYTES: &str = "apiserver_storage_size_bytes";
 
+    /// Duration of the scheduling algorithm, excluding binding.
+    pub const SCHEDULER_SCHEDULING_ALGORITHM_DURATION_SECONDS: &str =
+        "scheduler_scheduling_algorithm_duration_seconds";
+    /// Elapsed time from first queue entry to a successful bind, including retries.
+    pub const SCHEDULER_POD_SCHEDULING_SLI_DURATION_SECONDS: &str =
+        "scheduler_pod_scheduling_sli_duration_seconds";
+    /// Time spent in a scheduler extension point, including all of its plugins.
+    pub const SCHEDULER_FRAMEWORK_EXTENSION_POINT_DURATION_SECONDS: &str =
+        "scheduler_framework_extension_point_duration_seconds";
     /// Scheduler attempt duration histogram in seconds (`result`, `profile`).
     pub const SCHEDULER_SCHEDULING_ATTEMPT_DURATION_SECONDS: &str =
         "scheduler_scheduling_attempt_duration_seconds";
@@ -151,6 +165,73 @@ pub const APISERVER_DURATION_BUCKETS: BucketSpec<23> = BucketSpec::new_nanos(
     ],
 );
 
+/// Kubernetes request SLI buckets. The two sub-50 ms total latency
+/// buckets are deliberately omitted from this distribution.
+pub const APISERVER_SLI_BUCKETS: BucketSpec<21> = BucketSpec::new_nanos(
+    [
+        50 * MS,
+        100 * MS,
+        200 * MS,
+        400 * MS,
+        600 * MS,
+        800 * MS,
+        SEC,
+        1_250 * MS,
+        1_500 * MS,
+        2 * SEC,
+        3 * SEC,
+        4 * SEC,
+        5 * SEC,
+        6 * SEC,
+        8 * SEC,
+        10 * SEC,
+        15 * SEC,
+        20 * SEC,
+        30 * SEC,
+        45 * SEC,
+        60 * SEC,
+    ],
+    [
+        "0.05", "0.1", "0.2", "0.4", "0.6", "0.8", "1", "1.25", "1.5", "2", "3", "4", "5", "6",
+        "8", "10", "15", "20", "30", "45", "60",
+    ],
+);
+
+/// Kubernetes WatchList buckets include the request SLI ladder and a long tail up to 5 minutes.
+pub const APISERVER_WATCH_LIST_BUCKETS: BucketSpec<25> = BucketSpec::new_nanos(
+    [
+        50 * MS,
+        100 * MS,
+        200 * MS,
+        400 * MS,
+        600 * MS,
+        800 * MS,
+        SEC,
+        1_250 * MS,
+        1_500 * MS,
+        2 * SEC,
+        3 * SEC,
+        4 * SEC,
+        5 * SEC,
+        6 * SEC,
+        8 * SEC,
+        10 * SEC,
+        15 * SEC,
+        20 * SEC,
+        30 * SEC,
+        45 * SEC,
+        60 * SEC,
+        90 * SEC,
+        120 * SEC,
+        180 * SEC,
+        300 * SEC,
+    ],
+    [
+        "0.05", "0.1", "0.2", "0.4", "0.6", "0.8", "1", "1.25", "1.5", "2", "3", "4", "5", "6",
+        "8", "10", "15", "20", "30", "45", "60", "90", "120", "180", "300",
+    ],
+);
+
 /// Storage commit latency ladder (24 buckets, 5 ms to 60 s): the upstream Kubernetes
 /// 23-bucket etcd ladder (`staging/src/k8s.io/apiserver/pkg/storage/etcd3/metrics/metrics.go`)
 /// plus an **exact `0.25` s boundary** ([`ETCD_COMMIT_SLO_BUCKET_NANOS`]).
@@ -208,6 +289,58 @@ const _: () = assert!(matches!(
         ..
     ]
 ));
+
+/// Kubernetes scheduling SLI buckets (10 ms to 5242.88 s).
+pub const SCHEDULER_POD_SLI_BUCKETS: BucketSpec<20> = BucketSpec::new_nanos(
+    [
+        10 * MS,
+        20 * MS,
+        40 * MS,
+        80 * MS,
+        160 * MS,
+        320 * MS,
+        640 * MS,
+        1_280 * MS,
+        2_560 * MS,
+        5_120 * MS,
+        10_240 * MS,
+        20_480 * MS,
+        40_960 * MS,
+        81_920 * MS,
+        163_840 * MS,
+        327_680 * MS,
+        655_360 * MS,
+        1_310_720 * MS,
+        2_621_440 * MS,
+        5_242_880 * MS,
+    ],
+    [
+        "0.01", "0.02", "0.04", "0.08", "0.16", "0.32", "0.64", "1.28", "2.56", "5.12", "10.24",
+        "20.48", "40.96", "81.92", "163.84", "327.68", "655.36", "1310.72", "2621.44", "5242.88",
+    ],
+);
+
+/// Kubernetes framework extension point buckets (100 µs to 204.8 ms).
+pub const SCHEDULER_EXTENSION_BUCKETS: BucketSpec<12> = BucketSpec::new_nanos(
+    [
+        100_000,
+        200_000,
+        400_000,
+        800_000,
+        1_600_000,
+        3_200_000,
+        6_400_000,
+        12_800_000,
+        25_600_000,
+        51_200_000,
+        102_400_000,
+        204_800_000,
+    ],
+    [
+        "0.0001", "0.0002", "0.0004", "0.0008", "0.0016", "0.0032", "0.0064", "0.0128", "0.0256",
+        "0.0512", "0.1024", "0.2048",
+    ],
+);
 
 /// Upstream Kubernetes `ExponentialBuckets(0.001, 2, 15)` latency ladder (1 ms to 16.384 s).
 ///
@@ -1014,9 +1147,19 @@ impl LabelEnum for Subsystem {
     }
 }
 
+/// Maximum distinct `apiserver_request_total` label tuples (F-196).
+///
+/// Upstream has no cap. A long-running server serving many resources, verbs and
+/// codes (CRD churn, conformance) passed the old 512 and then silently dropped
+/// every new tuple. The cap stays as the cardinality-bomb guard; storage grows
+/// in 64-slot chunks and label lookups stay O(1) (hash buckets), so an unused cap
+/// costs nothing.
+pub const APISERVER_REQUEST_SERIES_CAP: usize = 8192;
+/// Maximum distinct `apiserver_request_duration_seconds` label tuples (no `code`
+/// label, so fewer than [`APISERVER_REQUEST_SERIES_CAP`]); F-196.
+pub const APISERVER_DURATION_SERIES_CAP: usize = 4096;
+
 /// Default maximum distinct label series for bounded open-domain tables.
-const DEFAULT_APISERVER_REQUEST_SERIES: usize = 512;
-const DEFAULT_APISERVER_DURATION_SERIES: usize = 256;
 const DEFAULT_ETCD_DURATION_SERIES: usize = 256;
 const DEFAULT_SCHEDULER_SERIES: usize = 64;
 const DEFAULT_RESOURCE_SERIES: usize = 128;
@@ -1030,14 +1173,41 @@ pub struct ApiserverMetrics {
     pub request_total: LabeledTable<Counter, 9>,
     /// `apiserver_request_duration_seconds{verb,dry_run,group,version,resource,subresource,scope,component}`.
     pub request_duration_seconds: LabeledTable<Histogram64<23>, 8>,
+    /// Request SLI for requests with latency tracking, excluding dry runs.
+    pub request_sli_duration_seconds: LabeledTable<Histogram64<21>, 7>,
     /// `apiserver_current_inflight_requests{request_kind}`.
     pub inflight_requests: EnumGaugeTable<RequestKind, 2>,
+    /// `apiserver_watch_list_duration_seconds{group,version,resource,scope}`.
+    pub watch_list_duration_seconds: LabeledTable<Histogram64<25>, 4>,
     /// `apiserver_watch_events_total{resource}`.
     pub watch_events_total: LabeledTable<Counter, 1>,
     /// `apiserver_registered_watchers{resource}`.
     pub registered_watchers: LabeledTable<Gauge, 1>,
     /// `apiserver_flowcontrol_rejected_requests_total{reason}`.
     pub flowcontrol_rejected_total: EnumCounterTable<FlowControlRejectReason, 3>,
+}
+
+/// Emit only populated histograms, including after a registry reset.
+fn encode_histograms<S: FlushSink, const B: usize, const K: usize>(
+    w: &mut MetricWriter<'_, S>,
+    table: &LabeledTable<Histogram64<B>, K>,
+    name: &str,
+    help: &str,
+    buckets: &BucketSpec<B>,
+) -> Result<(), S::Error> {
+    let mut header = false;
+    for (values, hist) in table.iter().filter(|(_, h)| !h.is_empty()) {
+        if !header {
+            w.write_header(name, help, MetricType::Histogram)?;
+            header = true;
+        }
+        let mut labels = [("", ""); K];
+        for ((label, key), value) in labels.iter_mut().zip(table.label_names()).zip(values) {
+            *label = (*key, value.as_ref());
+        }
+        w.write_histogram_sample(name, &labels, buckets, &hist.snapshot())?;
+    }
+    Ok(())
 }
 
 impl Default for ApiserverMetrics {
@@ -1050,6 +1220,14 @@ impl ApiserverMetrics {
     /// Creates a new bounded API server metrics group (allocates 0 heap bytes upfront).
     #[must_use]
     pub const fn new() -> Self {
+        Self::with_request_series_caps(APISERVER_REQUEST_SERIES_CAP, APISERVER_DURATION_SERIES_CAP)
+    }
+
+    /// [`Self::new`] with other caps for `apiserver_request_total` (`request`)
+    /// and `apiserver_request_duration_seconds` (`duration`) label tuples; tests
+    /// exercise the full-table behaviour with small caps.
+    #[must_use]
+    pub const fn with_request_series_caps(request: usize, duration: usize) -> Self {
         Self {
             request_total: LabeledTable::new(
                 [
@@ -1063,7 +1241,7 @@ impl ApiserverMetrics {
                     "component",
                     "code",
                 ],
-                DEFAULT_APISERVER_REQUEST_SERIES,
+                request,
             ),
             request_duration_seconds: LabeledTable::new(
                 [
@@ -1076,9 +1254,25 @@ impl ApiserverMetrics {
                     "scope",
                     "component",
                 ],
-                DEFAULT_APISERVER_DURATION_SERIES,
+                duration,
+            ),
+            request_sli_duration_seconds: LabeledTable::new(
+                [
+                    "verb",
+                    "group",
+                    "version",
+                    "resource",
+                    "subresource",
+                    "scope",
+                    "component",
+                ],
+                duration,
             ),
             inflight_requests: EnumGaugeTable::new(),
+            watch_list_duration_seconds: LabeledTable::new(
+                ["group", "version", "resource", "scope"],
+                duration,
+            ),
             watch_events_total: LabeledTable::new(["resource"], DEFAULT_RESOURCE_SERIES),
             registered_watchers: LabeledTable::new(["resource"], DEFAULT_RESOURCE_SERIES),
             flowcontrol_rejected_total: EnumCounterTable::new(),
@@ -1165,6 +1359,45 @@ impl ApiserverMetrics {
         }
     }
 
+    /// Observes one request with latency tracking. Call independently of
+    /// `record_request` so an uninstrumented request never becomes SLI data.
+    /// `excluded` is the measured APF queue wait plus admission webhook time.
+    #[inline]
+    pub fn observe_request_sli(
+        &self,
+        labels: ApiRequestLabels<'_>,
+        elapsed: Duration,
+        excluded: Duration,
+    ) {
+        if !labels.dry_run.is_empty() {
+            return;
+        }
+        let [
+            verb,
+            _,
+            group,
+            version,
+            resource,
+            subresource,
+            scope,
+            component,
+        ] = labels.duration_values();
+        if let Some(h) = self.request_sli_duration_seconds.get_or_register(
+            [
+                verb,
+                group,
+                version,
+                resource,
+                subresource,
+                scope,
+                component,
+            ],
+            Histogram64::new,
+        ) {
+            h.observe_duration(&APISERVER_SLI_BUCKETS, elapsed.saturating_sub(excluded));
+        }
+    }
+
     /// Returns the in-flight request gauge for `kind`.
     #[inline]
     #[must_use]
@@ -1177,6 +1410,20 @@ impl ApiserverMetrics {
     #[must_use]
     pub fn track_inflight(&self, kind: RequestKind) -> InflightGuard<'_> {
         self.inflight_requests.get(kind).track_inflight()
+    }
+
+    /// Resolve the series at watch setup. Record only after an initial-events-end
+    /// bookmark has been sent. Unfinished watches emit no empty histogram.
+    #[must_use]
+    pub fn watch_list_latency(
+        &self,
+        group: &str,
+        version: &str,
+        resource: &str,
+        scope: RequestScope,
+    ) -> Option<&Histogram64<25>> {
+        self.watch_list_duration_seconds
+            .get_or_register([group, version, resource, scope.as_str()], Histogram64::new)
     }
 
     /// Increments `apiserver_watch_events_total{resource=...}`.
@@ -1201,6 +1448,10 @@ impl ApiserverMetrics {
     pub fn reset(&self) {
         self.request_total.reset_with(Counter::reset);
         self.request_duration_seconds.reset_with(Histogram64::reset);
+        self.request_sli_duration_seconds
+            .reset_with(Histogram64::reset);
+        self.watch_list_duration_seconds
+            .reset_with(Histogram64::reset);
         self.inflight_requests.reset();
         self.watch_events_total.reset_with(Counter::reset);
         self.registered_watchers.reset_with(Gauge::reset);
@@ -1210,6 +1461,8 @@ impl ApiserverMetrics {
     fn dropped_count(&self) -> u64 {
         self.request_total.dropped_count()
             + self.request_duration_seconds.dropped_count()
+            + self.request_sli_duration_seconds.dropped_count()
+            + self.watch_list_duration_seconds.dropped_count()
             + self.watch_events_total.dropped_count()
             + self.registered_watchers.dropped_count()
     }
@@ -1238,41 +1491,28 @@ impl ApiserverMetrics {
             }
         }
 
-        if !self.request_duration_seconds.is_empty() {
-            let any_non_empty = self
-                .request_duration_seconds
-                .iter()
-                .any(|(_, h)| !h.is_empty());
-            if any_non_empty {
-                w.write_header(
-                    names::APISERVER_REQUEST_DURATION_SECONDS,
-                    "Response latency distribution in seconds for each verb, dry run value, group, version, resource, subresource, scope, and component.",
-                    MetricType::Histogram,
-                )?;
-                let ln = self.request_duration_seconds.label_names();
-                for (vals, hist) in self.request_duration_seconds.iter() {
-                    if !hist.is_empty() {
-                        let snap = hist.snapshot();
-                        let labels = [
-                            (ln[0], vals[0].as_ref()),
-                            (ln[1], vals[1].as_ref()),
-                            (ln[2], vals[2].as_ref()),
-                            (ln[3], vals[3].as_ref()),
-                            (ln[4], vals[4].as_ref()),
-                            (ln[5], vals[5].as_ref()),
-                            (ln[6], vals[6].as_ref()),
-                            (ln[7], vals[7].as_ref()),
-                        ];
-                        w.write_histogram_sample(
-                            names::APISERVER_REQUEST_DURATION_SECONDS,
-                            &labels,
-                            &APISERVER_DURATION_BUCKETS,
-                            &snap,
-                        )?;
-                    }
-                }
-            }
-        }
+        encode_histograms(
+            w,
+            &self.request_duration_seconds,
+            names::APISERVER_REQUEST_DURATION_SECONDS,
+            "Response latency distribution in seconds for each verb, dry run value, group, version, resource, subresource, scope, and component.",
+            &APISERVER_DURATION_BUCKETS,
+        )?;
+        encode_histograms(
+            w,
+            &self.request_sli_duration_seconds,
+            names::APISERVER_REQUEST_SLI_DURATION_SECONDS,
+            "API response latency in seconds excluding admission webhooks and APF queue wait.",
+            &APISERVER_SLI_BUCKETS,
+        )?;
+
+        encode_histograms(
+            w,
+            &self.watch_list_duration_seconds,
+            names::APISERVER_WATCH_LIST_DURATION_SECONDS,
+            "Time in seconds to send initial events and the end bookmark for a WatchList.",
+            &APISERVER_WATCH_LIST_BUCKETS,
+        )?;
 
         w.write_header(
             names::APISERVER_CURRENT_INFLIGHT_REQUESTS,
@@ -1507,6 +1747,12 @@ impl EtcdMetrics {
 /// Canonical scheduler Prometheus metrics (`scheduler_*`).
 #[derive(Debug)]
 pub struct SchedulerMetrics {
+    /// `scheduler_scheduling_algorithm_duration_seconds`.
+    pub scheduling_algorithm_duration_seconds: Histogram64<15>,
+    /// `scheduler_pod_scheduling_sli_duration_seconds{attempts}`.
+    pub pod_scheduling_sli_duration_seconds: LabeledTable<Histogram64<20>, 1>,
+    /// `scheduler_framework_extension_point_duration_seconds{extension_point,status,profile}`.
+    pub framework_extension_point_duration_seconds: LabeledTable<Histogram64<12>, 3>,
     /// `scheduler_scheduling_attempt_duration_seconds{result,profile}`.
     pub scheduling_attempt_duration_seconds: LabeledTable<Histogram64<15>, 2>,
     /// `scheduler_schedule_attempts_total{result,profile}`.
@@ -1526,6 +1772,12 @@ impl SchedulerMetrics {
     #[must_use]
     pub const fn new() -> Self {
         Self {
+            scheduling_algorithm_duration_seconds: Histogram64::new(),
+            pod_scheduling_sli_duration_seconds: LabeledTable::new(["attempts"], 15),
+            framework_extension_point_duration_seconds: LabeledTable::new(
+                ["extension_point", "status", "profile"],
+                DEFAULT_SCHEDULER_SERIES,
+            ),
             scheduling_attempt_duration_seconds: LabeledTable::new(
                 ["result", "profile"],
                 DEFAULT_SCHEDULER_SERIES,
@@ -1594,6 +1846,41 @@ impl SchedulerMetrics {
         }
     }
 
+    /// Records a completed algorithm run, including unsuccessful placement decisions.
+    pub fn observe_algorithm(&self, duration: Duration) {
+        self.scheduling_algorithm_duration_seconds
+            .observe_duration(&SCHEDULER_DURATION_BUCKETS, duration);
+    }
+
+    /// Records queue-to-bind latency once per successfully scheduled pod.
+    /// Upstream `getAttemptsLabel` groups all attempts from the 15th onward.
+    pub fn observe_pod_sli(&self, attempts: u32, duration: Duration) {
+        const ATTEMPTS: [&str; 14] = [
+            "1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14",
+        ];
+        let Some(index) = attempts.checked_sub(1) else {
+            return;
+        };
+        let attempts = ATTEMPTS.get(index as usize).copied().unwrap_or("15+");
+        if let Some(h) = self
+            .pod_scheduling_sli_duration_seconds
+            .get_or_register([attempts], Histogram64::new)
+        {
+            h.observe_duration(&SCHEDULER_POD_SLI_BUCKETS, duration);
+        }
+    }
+
+    /// Records time in the Bind extension point, before any follow-up reconciliation.
+    pub fn observe_bind(&self, profile: &str, success: bool, duration: Duration) {
+        let status = if success { "Success" } else { "Error" };
+        if let Some(h) = self
+            .framework_extension_point_duration_seconds
+            .get_or_register(["Bind", status, profile], Histogram64::new)
+        {
+            h.observe_duration(&SCHEDULER_EXTENSION_BUCKETS, duration);
+        }
+    }
+
     /// Returns the pending pods gauge for `queue`.
     #[inline]
     #[must_use]
@@ -1603,6 +1890,11 @@ impl SchedulerMetrics {
 
     /// Resets all resettable scheduler vectors to zero.
     pub fn reset(&self) {
+        self.scheduling_algorithm_duration_seconds.reset();
+        self.pod_scheduling_sli_duration_seconds
+            .reset_with(Histogram64::reset);
+        self.framework_extension_point_duration_seconds
+            .reset_with(Histogram64::reset);
         self.scheduling_attempt_duration_seconds
             .reset_with(Histogram64::reset);
         self.schedule_attempts_total.reset_with(Counter::reset);
@@ -1611,36 +1903,49 @@ impl SchedulerMetrics {
 
     fn dropped_count(&self) -> u64 {
         self.scheduling_attempt_duration_seconds.dropped_count()
+            + self.pod_scheduling_sli_duration_seconds.dropped_count()
+            + self
+                .framework_extension_point_duration_seconds
+                .dropped_count()
             + self.schedule_attempts_total.dropped_count()
     }
 
     fn encode<S: FlushSink>(&self, w: &mut MetricWriter<'_, S>) -> Result<(), S::Error> {
-        if !self.scheduling_attempt_duration_seconds.is_empty() {
-            let any_non_empty = self
-                .scheduling_attempt_duration_seconds
-                .iter()
-                .any(|(_, h)| !h.is_empty());
-            if any_non_empty {
-                w.write_header(
-                    names::SCHEDULER_SCHEDULING_ATTEMPT_DURATION_SECONDS,
-                    "Scheduling attempt latency in seconds (scheduling algorithm + binding).",
-                    MetricType::Histogram,
-                )?;
-                let ln = self.scheduling_attempt_duration_seconds.label_names();
-                for (vals, hist) in self.scheduling_attempt_duration_seconds.iter() {
-                    if !hist.is_empty() {
-                        let snap = hist.snapshot();
-                        let labels = [(ln[0], vals[0].as_ref()), (ln[1], vals[1].as_ref())];
-                        w.write_histogram_sample(
-                            names::SCHEDULER_SCHEDULING_ATTEMPT_DURATION_SECONDS,
-                            &labels,
-                            &SCHEDULER_DURATION_BUCKETS,
-                            &snap,
-                        )?;
-                    }
-                }
-            }
+        if !self.scheduling_algorithm_duration_seconds.is_empty() {
+            let name = names::SCHEDULER_SCHEDULING_ALGORITHM_DURATION_SECONDS;
+            w.write_header(
+                name,
+                "Scheduling algorithm latency in seconds.",
+                MetricType::Histogram,
+            )?;
+            w.write_histogram_sample(
+                name,
+                &[],
+                &SCHEDULER_DURATION_BUCKETS,
+                &self.scheduling_algorithm_duration_seconds.snapshot(),
+            )?;
         }
+        encode_histograms(
+            w,
+            &self.pod_scheduling_sli_duration_seconds,
+            names::SCHEDULER_POD_SCHEDULING_SLI_DURATION_SECONDS,
+            "Latency in seconds from initial queue entry until successful binding, including retries.",
+            &SCHEDULER_POD_SLI_BUCKETS,
+        )?;
+        encode_histograms(
+            w,
+            &self.framework_extension_point_duration_seconds,
+            names::SCHEDULER_FRAMEWORK_EXTENSION_POINT_DURATION_SECONDS,
+            "Latency in seconds for all plugins in a scheduler extension point.",
+            &SCHEDULER_EXTENSION_BUCKETS,
+        )?;
+        encode_histograms(
+            w,
+            &self.scheduling_attempt_duration_seconds,
+            names::SCHEDULER_SCHEDULING_ATTEMPT_DURATION_SECONDS,
+            "Scheduling attempt latency in seconds (scheduling algorithm + binding).",
+            &SCHEDULER_DURATION_BUCKETS,
+        )?;
 
         if !self.schedule_attempts_total.is_empty() {
             w.write_header(
@@ -2383,7 +2688,7 @@ impl MetricsRegistry {
     }
 
     /// Encodes all initialized subsystems into `writer` without heap allocation.
-    pub(crate) fn encode<S: FlushSink>(&self, w: &mut MetricWriter<'_, S>) -> Result<(), S::Error> {
+    pub fn encode<S: FlushSink>(&self, w: &mut MetricWriter<'_, S>) -> Result<(), S::Error> {
         if let Some(a) = self.apiserver.get() {
             a.encode(w)?;
         }
@@ -2470,6 +2775,11 @@ mod tests {
         assert_eq!(WORKQUEUE_DURATION_BUCKETS.bounds.len(), 15);
 
         assert_spec_matches_f64(&APISERVER_DURATION_BUCKETS);
+        assert_spec_matches_f64(&APISERVER_SLI_BUCKETS);
+        assert_eq!(
+            APISERVER_DURATION_BUCKETS.bounds.get(2..),
+            Some(APISERVER_SLI_BUCKETS.bounds.as_slice())
+        );
         assert_spec_matches_f64(&ETCD_DURATION_BUCKETS);
         assert_spec_matches_f64(&SCHEDULER_DURATION_BUCKETS);
         assert_spec_matches_f64(&PROMETHEUS_DEF_BUCKETS);
@@ -2477,6 +2787,105 @@ mod tests {
         assert_spec_matches_f64(&KUBELET_POD_START_BUCKETS);
         assert_spec_matches_f64(&PROXY_DURATION_BUCKETS);
         assert_spec_matches_f64(&WORKQUEUE_DURATION_BUCKETS);
+    }
+
+    #[test]
+    fn request_sli_excludes_wait_and_webhooks_and_omits_dry_runs() {
+        let reg = MetricsRegistry::new();
+        let api = reg.apiserver();
+        let labels = ApiRequestLabels::new(
+            ApiVerb::Update,
+            "apps",
+            "v1",
+            "deployments",
+            RequestScope::Resource,
+        )
+        .with_subresource("status");
+        let elapsed = Duration::from_millis(950);
+        api.record_request(labels, HttpCode::Ok, elapsed);
+        api.observe_request_sli(labels.with_dry_run("All"), elapsed, Duration::ZERO);
+        assert!(api.request_sli_duration_seconds.is_empty());
+        api.observe_request_sli(labels, elapsed, Duration::from_millis(900));
+        api.observe_request_sli(labels, elapsed, Duration::from_secs(1));
+        let sli = api
+            .request_sli_duration_seconds
+            .get_by_labels([
+                "PUT",
+                "apps",
+                "v1",
+                "deployments",
+                "status",
+                "resource",
+                "apiserver",
+            ])
+            .unwrap()
+            .snapshot();
+        assert_eq!((sli.count, sli.sum_fixed), (2, 50 * MS));
+        assert_eq!(sli.cumulative_buckets.first(), Some(&2));
+        let mut out = String::new();
+        let text = crate::MetricsEncoder::new().encode_to_string(&reg, &mut out);
+        let line = text
+            .lines()
+            .find(|l| l.starts_with("apiserver_request_sli_duration_seconds_count{"))
+            .unwrap();
+        assert!(!line.contains("dry_run") && line.ends_with(" 2"), "{line}");
+        assert!(
+            text.lines()
+                .any(|l| l.starts_with("apiserver_request_duration_seconds_sum{")
+                    && l.ends_with(" 0.95"))
+        );
+        reg.reset();
+        assert!(
+            api.request_sli_duration_seconds
+                .iter()
+                .all(|(_, h)| h.is_empty())
+        );
+    }
+
+    #[test]
+    fn watch_list_and_scheduler_measurements_have_bounded_labels_and_reset() {
+        let reg = MetricsRegistry::new();
+        let api = reg.apiserver();
+        let watch = api
+            .watch_list_latency("apps", "v1", "deployments", RequestScope::Namespace)
+            .unwrap();
+        let scheduler = reg.scheduler();
+        let mut out = String::new();
+        let mut encoder = crate::MetricsEncoder::new();
+        let text = encoder.encode_to_string(&reg, &mut out);
+        assert!(!text.contains(names::APISERVER_WATCH_LIST_DURATION_SECONDS));
+        assert!(!text.contains(names::SCHEDULER_SCHEDULING_ALGORITHM_DURATION_SECONDS));
+
+        watch.observe_duration(&APISERVER_WATCH_LIST_BUCKETS, Duration::from_secs(100));
+        scheduler.observe_algorithm(Duration::from_millis(10));
+        for attempts in (0..=15).chain([u32::MAX]) {
+            scheduler.observe_pod_sli(attempts, Duration::from_secs(1));
+        }
+        scheduler.observe_bind("batch", true, Duration::from_micros(100));
+        scheduler.observe_bind("batch", false, Duration::from_millis(200));
+        assert_eq!(scheduler.pod_scheduling_sli_duration_seconds.len(), 15);
+        assert_eq!(reg.total_cardinality_dropped(), 0);
+        let text = encoder.encode_to_string(&reg, &mut out);
+        for line in [
+            r#"apiserver_watch_list_duration_seconds_bucket{group="apps",version="v1",resource="deployments",scope="namespace",le="90"} 0"#,
+            r#"apiserver_watch_list_duration_seconds_bucket{group="apps",version="v1",resource="deployments",scope="namespace",le="120"} 1"#,
+            "scheduler_scheduling_algorithm_duration_seconds_count 1",
+            r#"scheduler_pod_scheduling_sli_duration_seconds_count{attempts="15+"} 2"#,
+            r#"scheduler_framework_extension_point_duration_seconds_count{extension_point="Bind",status="Success",profile="batch"} 1"#,
+            r#"scheduler_framework_extension_point_duration_seconds_count{extension_point="Bind",status="Error",profile="batch"} 1"#,
+        ] {
+            assert!(text.lines().any(|l| l == line), "missing {line}");
+        }
+        reg.reset();
+        let text = encoder.encode_to_string(&reg, &mut out);
+        for name in [
+            names::APISERVER_WATCH_LIST_DURATION_SECONDS,
+            names::SCHEDULER_SCHEDULING_ALGORITHM_DURATION_SECONDS,
+            names::SCHEDULER_POD_SCHEDULING_SLI_DURATION_SECONDS,
+            names::SCHEDULER_FRAMEWORK_EXTENSION_POINT_DURATION_SECONDS,
+        ] {
+            assert!(!text.contains(name), "{name} survived reset");
+        }
     }
 
     #[test]

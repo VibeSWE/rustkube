@@ -1,5 +1,6 @@
 //! Consolidated `rk-mvcc-cacher` integration, concurrency, DST, and property suite (one test binary).
 
+mod alloc;
 mod common;
 mod compat_golden_swapped;
 mod concurrency_stress;
