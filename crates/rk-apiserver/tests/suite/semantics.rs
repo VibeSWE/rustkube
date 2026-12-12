@@ -4604,6 +4604,67 @@ mod r2_audit_batch4 {
     }
 
     #[test]
+    fn filtered_stream_yields_and_wakes_without_skipping_a_revision() {
+        use rk_apiserver::kind::ApiKind;
+
+        let a = ApiPipeline::new(MvccCacher::new());
+        let open = || {
+            let RestReply::Watch(w) = call(
+                &a,
+                Method::Get,
+                "/api/v1/pods?watch=true&sendInitialEvents=false&resourceVersionMatch=NotOlderThan&fieldSelector=spec.nodeName%3Dlocal&allowWatchBookmarks=true",
+                &Value::Null,
+            ) else {
+                panic!("expected Pod watch");
+            };
+            w.stream
+        };
+        let mut stream = open();
+        let mut tick = open();
+        // A single atomic revision with just the final entry assigned here.
+        let ops = (0..=48).map(|i| {
+            let mut pod = rk_api_core::Pod::default();
+            pod.metadata.name = format!("p-{i:02}");
+            pod.metadata.namespace = "ns".into();
+            pod.spec.node_name = if i == 48 { "local" } else { "remote" }.into();
+            let mut bytes = Vec::new();
+            pod.encode_for_storage(&mut bytes).unwrap();
+            BatchOp::put(format!("/registry/pods/ns/{}", pod.metadata.name), bytes)
+        });
+        let rev = block_on(a.store().batch_txn(BatchTxnRequest::new(ops.collect())))
+            .unwrap()
+            .rev;
+        let sig = Arc::new(SignalWaker(Mutex::new(false), Condvar::new()));
+        let waker = Waker::from(Arc::clone(&sig));
+        let mut cx = Context::from_waker(&waker);
+        for w in [&mut stream, &mut tick] {
+            *sig.0.lock().unwrap() = false;
+            assert!(w.poll_out(&mut cx).is_pending());
+            assert!(*sig.0.lock().unwrap(), "must resume without another write");
+            assert!(w.progress_bookmark().is_none(), "inside an atomic revision");
+        }
+        let item = poll_non_tokio(|cx| stream.poll_out(cx), Duration::from_secs(2))
+            .expect("self-wake")
+            .expect("selected pod");
+        // A synchronous progress tick must still drain queued work before
+        // offering a bookmark, even across multiple async poll budgets.
+        for event in [item, tick.progress_bookmark_at(rev).unwrap()] {
+            assert_eq!(event.event, EventType::Added);
+            assert_eq!(
+                event.resource_version,
+                rk_apiserver::pipeline::rv_string(rev)
+            );
+            let obj: Value = serde_json::from_slice(&event.body).unwrap();
+            assert_eq!(obj["metadata"]["name"], "p-48");
+        }
+        assert!(stream.poll_out(&mut cx).is_pending());
+        assert_eq!(
+            stream.progress_bookmark().unwrap().resource_version,
+            rk_apiserver::pipeline::rv_string(rev)
+        );
+    }
+
+    #[test]
     fn r2_p1_5_future_rv_watch_survives_oversized_batch_below_min_rev() {
         let store = MvccCacher::with_config(MvccConfig {
             watch_queue_capacity: 2,
