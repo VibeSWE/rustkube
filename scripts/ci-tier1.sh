@@ -199,6 +199,7 @@ run_step "quickstart-gate unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" py
 run_step "e2e-extended unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest tools/e2e-extended/test_unit.py
 run_step "e2e-extended run-upstream-kind.sh syntax check" bash -n tools/e2e-extended/run-upstream-kind.sh
 run_step "e2e-node unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest tools/e2e-node/test_unit.py
+run_step "F-300 device-plugin fixture offline tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest tools/f300-device-plugin-e2e/test_unit.py
 run_step "mutants ratchet unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest tools/mutants/test_unit.py
 run_step "build-rk helper unit tests (fake cargo)" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest -v tools/lib/test_build_rk.py
 run_step "build-rk.sh syntax check" bash -n tools/lib/build-rk.sh
