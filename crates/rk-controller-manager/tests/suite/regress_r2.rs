@@ -9,7 +9,7 @@ use std::time::{Duration, Instant};
 
 use rk_api_apps::ReplicaSet;
 use rk_api_coordination::Lease;
-use rk_api_core::{ConfigMap, Namespace, Node, Pod, Service, ServicePort};
+use rk_api_core::{ConfigMap, Namespace, Node, Pod, Service, ServiceAccount, ServicePort};
 use rk_api_meta::{IntOrString, MicroTime, OwnerReference};
 use rk_client_api::{
     CollectionRef, ContentFormat, CreateOptions, NamespaceScope, RequestContext, ResourceObject,
@@ -730,9 +730,22 @@ async fn r2_p2_10_all_controllers_stopped_cancels_election() {
         le_config(&[ControllerName::ServiceAccount], "lonely"),
     )
     .await;
-    eventually(&server, "kube-system", "leading", || h.is_leading()).await;
+    // The elector publishes the term before the controller starts. Stopping
+    // an idle controller legitimately returns None, so witness its first write.
+    eventually(
+        &server,
+        "kube-system",
+        "leader created the default account",
+        || {
+            h.is_leading()
+                && server
+                    .get::<ServiceAccount>("kube-system", "default")
+                    .is_some()
+        },
+    )
+    .await;
     let r = h.stop_controller(ControllerName::ServiceAccount).await;
-    assert!(r.is_some_and(|r| r.is_ok()));
+    assert!(r.as_ref().is_some_and(Result::is_ok), "{r:?}");
     let released = |server: &FakeServer| {
         server
             .get::<Lease>("kube-system", "kcm")

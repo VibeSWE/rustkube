@@ -744,6 +744,25 @@ fn lazy_subsystems_emit_nothing_until_initialized() {
 }
 
 #[test]
+fn streaming_escapes_match_buffered_output_at_utf8_boundaries() {
+    let text = "λ\\雪\n\"🔥\"\\\n".repeat(20);
+    for format in [Format::PrometheusText004, Format::OpenMetrics100] {
+        let render = |capacity| {
+            let mut out = String::new();
+            MetricsEncoder::with_capacity(capacity)
+                .with_format(format)
+                .encode_custom_to_fmt(&mut out, |w| {
+                    w.write_header("example", &text, MetricType::Gauge)?;
+                    w.write_gauge_sample("example", &[("label", &text)], 1)
+                })
+                .expect("custom encode");
+            out
+        };
+        assert_eq!(render(64), render(4096));
+    }
+}
+
+#[test]
 fn label_and_help_escaping_and_extreme_floats() {
     let extreme_cases: &[(&str, f64)] = &[
         ("e100", 1e100),

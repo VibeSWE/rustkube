@@ -1627,8 +1627,8 @@ mod tests {
         let groups: Vec<String> = (0..n).map(|i| format!("g{i}.example.com")).collect();
         let resources: Vec<String> = (0..n).map(|i| format!("r{i}")).collect();
         let big = Rule::new(["get", "list"])
-            .groups(groups.clone())
-            .resources(resources.clone());
+            .groups(groups)
+            .resources(resources);
         let mut b = SnapshotBuilder::new();
         b.add_cluster_role("big-bound", vec![big.clone()]);
         b.add_cluster_role("big-unbound", vec![big]);

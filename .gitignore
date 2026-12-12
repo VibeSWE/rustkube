@@ -37,3 +37,6 @@ __pycache__/
 
 # Generated dashboard data (baked at Pages deploy time)
 dashboard/data.json
+
+# Rendered docs HTML (built from dashboard/docs/*.md at Pages deploy time)
+/dashboard/docs/**/index.html

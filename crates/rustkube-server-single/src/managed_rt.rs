@@ -5523,32 +5523,68 @@ mod tests {
         // children, they are re-parented here and `reap_adopted_zombies` only
         // reaps `ADOPTABLE_COMMS` (`rustkube-rt` / `rustkube-launch`). Launch
         // the simulated children under `RT_COMM` so the test is order-independent.
+        //
+        // F-177: each child is a `/bin/sh` SCRIPT named `RT_COMM` (a script's
+        // comm is its file name), never a renamed `sleep`: a multi-call
+        // coreutils (uutils, Ubuntu 26.04) dispatches on argv[0] and refuses
+        // to run as `rustkube-rt`. The script blocks in the shell's own
+        // `open()` of a FIFO that nothing ever opens for writing — no child
+        // process, no early return — until the group is killed.
         let dir = tempfile::tempdir().unwrap();
+        let fifo = dir.path().join("never-written");
+        rustix::fs::mknodat(
+            rustix::fs::CWD,
+            &fifo,
+            rustix::fs::FileType::Fifo,
+            rustix::fs::Mode::from_raw_mode(0o600),
+            0,
+        )
+        .unwrap();
         let rt_bin = dir.path().join(RT_COMM);
-        let sleep_bin = if Path::new("/bin/sleep").exists() {
-            "/bin/sleep"
-        } else {
-            "/usr/bin/sleep"
-        };
-        std::os::unix::fs::symlink(sleep_bin, &rt_bin).unwrap();
+        std::fs::write(&rt_bin, "#!/bin/sh\nread _ < \"$1\"\n").unwrap();
+        std::fs::set_permissions(&rt_bin, std::fs::Permissions::from_mode(0o755)).unwrap();
         let mut child = Command::new("/bin/sh")
-            .args(["-c", r#""$1" 30 & "$1" 30 & wait"#, "--"])
+            .args(["-c", r#""$1" "$2" & "$1" "$2" & wait"#, "--"])
             .arg(&rt_bin)
+            .arg(&fifo)
             .process_group(0)
             .spawn()
             .unwrap();
         let pgid = i32::try_from(child.id()).unwrap();
         let t0 = Instant::now();
-        while live_group_members(pgid)
-            .unwrap()
-            .into_iter()
-            .filter(|&p| p != pgid && proc_stat(p).is_some_and(|s| s.comm == RT_COMM))
-            .count()
-            < 2
-        {
-            assert!(t0.elapsed() < Duration::from_secs(5), "group never formed");
+        let members = loop {
+            let members: Vec<i32> = live_group_members(pgid)
+                .unwrap()
+                .into_iter()
+                .filter(|&p| p != pgid && proc_stat(p).is_some_and(|s| s.comm == RT_COMM))
+                .collect();
+            if members.len() >= 2 {
+                break members;
+            }
+            assert!(
+                t0.elapsed() < Duration::from_secs(5),
+                "group never formed: {:?}",
+                live_group_members(pgid)
+                    .unwrap()
+                    .into_iter()
+                    .map(|p| (p, proc_stat(p).map(|s| s.comm)))
+                    .collect::<Vec<_>>()
+            );
             std::thread::sleep(Duration::from_millis(10));
+        };
+        // The setup is real, never vacuous: both members ARE `RT_COMM`
+        // (`/proc/<pid>/comm`), and still blocked (alive) before the stop.
+        for p in &members {
+            let comm = std::fs::read_to_string(format!("/proc/{p}/comm")).unwrap();
+            assert_eq!(comm.trim_end(), RT_COMM, "member {p}");
         }
+        std::thread::sleep(Duration::from_millis(100));
+        assert!(
+            members
+                .iter()
+                .all(|&p| live_group_members(pgid).unwrap().contains(&p)),
+            "a member returned before the kill"
+        );
         stop_unpinned_anchor(&mut child, pgid, Duration::from_secs(5)).unwrap();
         assert!(live_group_members(pgid).unwrap().is_empty());
         assert!(child.try_wait().unwrap().is_some(), "anchor reaped");
