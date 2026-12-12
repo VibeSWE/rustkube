@@ -812,6 +812,20 @@ fn devcg_probe(leaf: Option<&Path>, phase: &str) -> Vec<(String, bool, bool)> {
     rows
 }
 
+/// F-300: the capability probe passes the open cgroup by value. Require
+/// an independently successful borrowed query first, so a host refusing
+/// both queries cannot hide a descriptor closed before the syscall.
+fn device_cgroup_owned_query() {
+    use rustkube_rt::sys::bpf_query_cgroup_device;
+
+    let dir = std::fs::File::open("/sys/fs/cgroup").unwrap();
+    let borrowed = bpf_query_cgroup_device(&dir).expect("borrowed cgroup query");
+    println!("RK e2e device_cgroup_owned_query borrowed={borrowed}");
+    let owned = bpf_query_cgroup_device(dir).expect("owned cgroup query");
+    println!("RK e2e device_cgroup_owned_query owned={owned}");
+    assert_eq!(owned, borrowed);
+}
+
 fn devcg_programs(leaf: &Path) -> u32 {
     let d = std::fs::File::open(leaf).unwrap();
     rustkube_rt::sys::bpf_query_cgroup_device(&d).unwrap()
@@ -5029,6 +5043,7 @@ fn main() -> ExitCode {
         ("volume_mount_propagation", volume_mount_propagation),
         ("privileged_host_dev_volume", privileged_host_dev_volume),
         ("privileged_host_devices", privileged_host_devices),
+        ("device_cgroup_owned_query", device_cgroup_owned_query),
         ("device_cgroup_default_deny", device_cgroup_default_deny),
         ("device_cgroup_fallback", device_cgroup_fallback),
         ("hostpath_device_nodes_devcg", hostpath_device_nodes_devcg),

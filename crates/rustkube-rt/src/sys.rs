@@ -982,9 +982,11 @@ pub fn bpf_load_cgroup_device(
     Ok(unsafe { std::os::fd::OwnedFd::from_raw_fd(fd) })
 }
 
-fn fd_u32<Fd: AsFd>(fd: Fd) -> io::Result<u32> {
+// The bpf_attr stores only the number. Borrow here so the wrapper retains
+// even an owned File or OwnedFd until sys_bpf has returned.
+fn fd_u32(fd: std::os::fd::BorrowedFd<'_>) -> io::Result<u32> {
     use std::os::fd::AsRawFd as _;
-    u32::try_from(fd.as_fd().as_raw_fd()).map_err(io::Error::other)
+    u32::try_from(fd.as_raw_fd()).map_err(io::Error::other)
 }
 
 /// Attaches the device program `prog` to the cgroup directory `cgroup` with
@@ -998,8 +1000,8 @@ fn fd_u32<Fd: AsFd>(fd: Fd) -> io::Result<u32> {
 /// The kernel's `bpf(BPF_PROG_ATTACH)` error (`E2BIG` past 64 programs).
 pub fn bpf_attach_cgroup_device<C: AsFd, P: AsFd>(cgroup: C, prog: P) -> io::Result<()> {
     let mut a = BpfAttr::new();
-    a.put_u32(0, fd_u32(cgroup)?);
-    a.put_u32(4, fd_u32(prog)?);
+    a.put_u32(0, fd_u32(cgroup.as_fd())?);
+    a.put_u32(4, fd_u32(prog.as_fd())?);
     a.put_u32(8, bpf_abi::BPF_CGROUP_DEVICE);
     a.put_u32(12, bpf_abi::BPF_F_ALLOW_MULTI);
     sys_bpf(bpf_abi::BPF_PROG_ATTACH, &mut a).map(drop)
@@ -1012,7 +1014,7 @@ pub fn bpf_attach_cgroup_device<C: AsFd, P: AsFd>(cgroup: C, prog: P) -> io::Res
 /// The kernel's `bpf(BPF_PROG_QUERY)` error.
 pub fn bpf_query_cgroup_device<C: AsFd>(cgroup: C) -> io::Result<u32> {
     let mut a = BpfAttr::new();
-    a.put_u32(0, fd_u32(cgroup)?);
+    a.put_u32(0, fd_u32(cgroup.as_fd())?);
     a.put_u32(4, bpf_abi::BPF_CGROUP_DEVICE);
     sys_bpf(bpf_abi::BPF_PROG_QUERY, &mut a)?;
     // `prog_cnt` (u32 at offset 24) is written back by the kernel.
