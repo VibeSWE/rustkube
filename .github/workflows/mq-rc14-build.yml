@@ -1,0 +1,49 @@
+# Verification branch only. The checkout under test is the unmodified candidate.
+name: RC14 integration checks
+on:
+  push:
+    branches: [t3/mq-rc14-verify]
+permissions:
+  contents: read
+env:
+  CARGO_BUILD_JOBS: "3"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+  CANDIDATE: 3ea4d7963560587ccd420e65efdc35df651b98f4
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [workspace, lint]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Check the candidate revision
+        run: test "$(git rev-parse HEAD)" = "$CANDIDATE"
+      - name: Install protobuf compiler for raft-proto
+        if: matrix.part == 'workspace'
+        run: |
+          if ! command -v protoc; then
+            sudo apt-get update -qq
+            sudo apt-get install -y protobuf-compiler
+          fi
+      - name: Check the full workspace and the five changed crates
+        if: matrix.part == 'workspace'
+        run: |
+          cargo check --workspace --all-targets --locked
+          cargo clippy --locked --no-deps --all-targets -p rk-api-coordination -p rk-kubelet -p rk-controller-manager -p rustkube-server-single -p rustkube -- -D warnings
+      - name: Tier-1 lint and harness checks
+        if: matrix.part == 'lint'
+        env:
+          CI_CHECK_FMT: "1"
+          CI_TIER1_PART: lint
+        run: ./scripts/ci-tier1.sh

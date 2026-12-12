@@ -1,0 +1,37 @@
+# Verification branch only. The checkout under test is the unmodified candidate.
+name: RC14 binaries and doctests
+on:
+  push:
+    branches: [t3/mq-rc14-verify]
+permissions:
+  contents: read
+env:
+  CARGO_BUILD_JOBS: "3"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+  CANDIDATE: 3ea4d7963560587ccd420e65efdc35df651b98f4
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [bins, docs]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Check the candidate revision
+        run: test "$(git rev-parse HEAD)" = "$CANDIDATE"
+      - name: Build all Tier-1 workspace binaries
+        if: matrix.part == 'bins'
+        run: cargo build --locked --workspace --exclude rk-etcd-shim --exclude rk-raft-spike --exclude rk-apigen-spike --exclude rk-runtime-spike --exclude rk-wal-spike --exclude rk-proxy-spike --bins
+      - name: Run all Tier-1 workspace doctests
+        if: matrix.part == 'docs'
+        run: cargo test --doc --locked -p rk-api-meta -p rk-apiserver -p rk-controller-manager -p rk-crypto-kms -p rk-csi-node -p rk-dst -p rk-kubelet-streaming -p rk-netpol-nft -p rk-projected -p rk-proxy-ebpf -p rk-raft-store-snapshot -p rk-raft-store -p rk-scheduler -p rk-stream -p rk-volume-manager -p rk-wal -p rustkube-anchor -p rustkube-rt -p rustkube-server-single -p rustkube -p xtask
