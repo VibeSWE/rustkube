@@ -123,13 +123,12 @@ fn crc32c_hardware_matches_software_on_fixed_vectors() {
     assert_eq!(crc32c_append_soft(0, b"123456789"), 0xE306_9283);
 }
 
-/// Throughput probe (owner pins numbers from a release run): hardware vs software GiB/s over
-/// 64 MiB. Ignored by default (timing-only, asserts nothing beyond equality).
+/// Compare the runtime-selected CRC32C backend to the portable reference.
+/// Timing is diagnostic because hardware acceleration depends on the host.
 #[test]
-#[ignore = "throughput probe: run with --release --ignored"]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
+#[ignore = "throughput probe: run with --release --ignored --nocapture"]
+#[allow(clippy::print_stderr)] // Emit measurements only for this opt-in benchmark.
 fn crc32c_throughput_probe() {
-    const CRC32C_HW_SPEEDUP_BUDGET: usize = usize::MAX; // owner pins after measuring
     let data: Vec<u8> = (0..64u32 << 20).map(|i| (i ^ (i >> 7)) as u8).collect();
     let time = |f: &dyn Fn(u32, &[u8]) -> u32| {
         let t = std::time::Instant::now();
@@ -143,12 +142,11 @@ fn crc32c_throughput_probe() {
     let (hw, th) = time(&crc32c_append);
     assert_eq!(soft, hw);
     let gib = |d: std::time::Duration| 0.25 / d.as_secs_f64();
-    let speedup = usize::try_from(ts.as_nanos() / th.as_nanos().max(1)).unwrap_or(usize::MAX);
-    assert!(
-        speedup <= CRC32C_HW_SPEEDUP_BUDGET,
-        "CRC32C soft {:.2} GiB/s -> hw {:.2} GiB/s (x{speedup})",
+    eprintln!(
+        "CRC32C software {:.2} GiB/s, runtime-selected {:.2} GiB/s, speedup {:.2}x",
         gib(ts),
-        gib(th)
+        gib(th),
+        ts.as_secs_f64() / th.as_secs_f64()
     );
 }
 

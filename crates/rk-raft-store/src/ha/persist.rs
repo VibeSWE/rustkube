@@ -2099,16 +2099,16 @@ mod tests {
             w.persist(&j, &mut *ck).unwrap();
         }
         let ops = writes.get() + SIDECAR_PUBLISH_OPS * ck.publishes + ck.mark_writes;
-        ops / BATCHES
+        // A single extra operation across the run must trip the budget.
+        ops.div_ceil(BATCHES)
     }
 
     /// Probe (crate-perf HANDOFF §2 item 2): durable ops per watermark-advancing batch,
     /// with mark slots (design C, measured) and without them (the sidecar republish every
     /// batch paid before: 1 WAL frame + a 4-step publish).
     #[test]
-    #[allow(clippy::absurd_extreme_comparisons)]
     fn durable_ops_per_batch_probe() {
-        const DURABLE_OPS_PER_BATCH_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const DURABLE_OPS_PER_BATCH_BUDGET: usize = 2; // one WAL frame and one mark slot
         let mut ck = CountingCkpts {
             marks: true,
             ..CountingCkpts::default()

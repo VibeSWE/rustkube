@@ -861,13 +861,16 @@ const _: () = assert!(core::mem::size_of::<TxnReturnFlags>() <= 2);
 const _: () = assert!(core::mem::size_of::<ExpectRev>() <= 16);
 const _: () = assert!(core::mem::size_of::<StoreError>() <= 24);
 // Two `Bytes` (4 words each) + three `u64`s.
-const _: () = assert!(core::mem::size_of::<KvEntry>() <= 88); // was 88 B (unchanged)
+const KV_ENTRY_SIZE_BUDGET: usize = 88;
+const _: () = assert!(core::mem::size_of::<KvEntry>() <= KV_ENTRY_SIZE_BUDGET); // was 88 B (unchanged)
 // Largest variant `Modified` = 88 B entry + 8 B `Arc` = 96 B, + 8 B tag (no
 // 3-value niche in it). Was 184 B: two inline `KvEntry` (176 B) + tag.
-const _: () = assert!(core::mem::size_of::<WatchEvent>() <= 104); // was 184 B
+const WATCH_EVENT_SIZE_BUDGET: usize = 104;
+const _: () = assert!(core::mem::size_of::<WatchEvent>() <= WATCH_EVENT_SIZE_BUDGET); // was 184 B
 // `Option<Arc<_>>` 8 B (null niche) + `Option<KvEntry>` 88 B + `bool`, padded.
 // Was 184 B: two inline `Option<KvEntry>` (176 B) + `bool`, padded.
-const _: () = assert!(core::mem::size_of::<BatchOpResult>() <= 104); // was 184 B
+const BATCH_OP_RESULT_SIZE_BUDGET: usize = 104;
+const _: () = assert!(core::mem::size_of::<BatchOpResult>() <= BATCH_OP_RESULT_SIZE_BUDGET); // was 184 B
 
 /// Time source. Monotonic time drives every safety decision (Lease validity, write
 /// gates, timeouts); wall time is for display (`renewTime`) and may jump (NTP).
@@ -1182,11 +1185,7 @@ mod tests {
     /// values every watch delivery and every batch reply moves by value.
     /// `KvEntry` is two `Bytes` (32 B each) plus three `u64`s.
     #[test]
-    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn store_value_layout_probe() {
-        const KV_ENTRY_SIZE_BUDGET: usize = usize::MAX; // owner pins after measuring
-        const WATCH_EVENT_SIZE_BUDGET: usize = usize::MAX; // owner pins after measuring
-        const BATCH_OP_RESULT_SIZE_BUDGET: usize = usize::MAX; // owner pins after measuring
         let kv = core::mem::size_of::<KvEntry>();
         let ev = core::mem::size_of::<WatchEvent>();
         let br = core::mem::size_of::<BatchOpResult>();
