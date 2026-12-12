@@ -935,7 +935,7 @@ fn record_request_metrics(item: &AuditCompletion) {
 fn request_scope(resource_request: bool, verb: &str, name: &str, namespace: &str) -> RequestScope {
     if !resource_request {
         RequestScope::Cluster
-    } else if !name.is_empty() || verb == "create" {
+    } else if !name.is_empty() {
         RequestScope::Resource
     } else if !namespace.is_empty() {
         RequestScope::Namespace
