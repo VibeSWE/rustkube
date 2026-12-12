@@ -42,5 +42,7 @@ HA control plane on modest hardware.
 
 - [Requirements](requirements/)
 - [Quick start](quickstart/)
+- [Operations and upgrades](operations/)
+- [Backup and recovery](recovery/)
 - [Architecture RFCs](https://github.com/VibeSWE/rustkube/tree/main/docs/architecture)
 - [CI and conformance dashboard](..)

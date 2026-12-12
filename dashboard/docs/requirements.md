@@ -1,7 +1,6 @@
 # Requirements
 
-RustKube runs on Linux only. These are the requirements for a real node; the
-API can also be tried without root (see below).
+Use a dedicated Linux host for a real node. You can also try the API as a regular user with the fake runtime.
 
 ## Host
 
@@ -23,9 +22,15 @@ Optional:
 
 ## Ports
 
-- API server: `6443` by default, bound to `127.0.0.1` unless configured.
-- kubelet and streaming: `10250`.
-- Service NodePorts: `30000-32767` by default.
+| Service | Default | Override |
+|---|---|---|
+| HTTPS API with a real runtime | `0.0.0.0:6443` | `--bind-addr` |
+| HTTPS API with a fake runtime or control plane only | `127.0.0.1:6443` | `--bind-addr` |
+| Dedicated HTTPS metrics | `127.0.0.1:10260` | `--metrics-bind-addr` or `--no-metrics` |
+| Kubelet streaming endpoint | Ephemeral port on the node IP | `--kubelet-port` |
+| HA peer transport | This voter's entry in `--initial-cluster` | `--raft-bind-addr` |
+
+Check port availability and network exposure before startup. Set `--advertise-host` to the address clients should use in the generated kubeconfig. Disabling the dedicated metrics listener leaves the authorized API `/metrics` route available.
 
 ## Without root
 
@@ -35,9 +40,9 @@ to explore the API, apply manifests and test clients.
 
 ## Building from source
 
-- Rust 1.87 or newer (edition 2024).
+- Rust 1.87 or newer (edition 2024), Cargo, a C compiler and linker.
+- Git for the checkout and a Kubernetes 1.37 `kubectl` for the examples.
 - No `protoc` for the default build. The quarantined Phase-0 spikes and the
   optional CRI client are the exceptions.
 
-There is no tagged release yet, so building from source is currently the only
-way to run RustKube. See [Quick start](quickstart/).
+Follow the locked build in [Quick start](../quickstart/).

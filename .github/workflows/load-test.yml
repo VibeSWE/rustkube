@@ -49,14 +49,31 @@ jobs:
           cache-key: load-test
 
       - name: Run load test
+        env:
+          BIN_DIR: ${{ steps.build.outputs.bin-dir }}
+          DURATION: ${{ inputs.duration || '60' }}
+          CONCURRENCY: ${{ inputs.concurrency || '8' }}
+          MAX_P99_MS: ${{ inputs.max_p99_ms || '0' }}
         run: |
           set -euo pipefail
           tools/load-test/run.sh \
-            --bin-dir "${{ steps.build.outputs.bin-dir }}" \
-            --duration "${{ inputs.duration || '60' }}" \
-            --concurrency "${{ inputs.concurrency || '8' }}" \
-            --max-p99-ms "${{ inputs.max_p99_ms || '0' }}" \
-            --report-out load-report.json | tee load-report.txt
+            --bin-dir "$BIN_DIR" \
+            --duration "$DURATION" \
+            --concurrency "$CONCURRENCY" \
+            --max-p99-ms "$MAX_P99_MS" \
+            --require-metrics --report-out load-report.json | tee load-report.txt
+
+      - name: Check single-node recovery, WatchList and scheduler metrics
+        if: always() && steps.build.outcome == 'success'
+        env:
+          BIN_DIR: ${{ steps.build.outputs.bin-dir }}
+        run: |
+          set -euo pipefail
+          . tools/clusterloader2/pins.env
+          curl -fsSL --retry 3 "https://dl.k8s.io/release/$K8S_VERSION/bin/linux/amd64/kubectl" -o "$RUNNER_TEMP/kubectl"
+          echo "$KUBECTL_SHA256  $RUNNER_TEMP/kubectl" | sha256sum -c -
+          chmod +x "$RUNNER_TEMP/kubectl"
+          python3 tools/quickstart-gate/recovery.py --rustkube "$BIN_DIR/rustkube" --kubectl "$RUNNER_TEMP/kubectl"
 
       - name: Job summary
         if: always()

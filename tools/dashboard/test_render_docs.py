@@ -5,6 +5,7 @@ from __future__ import annotations
 import importlib.util
 import json
 import pathlib
+import re
 import tempfile
 import unittest
 
@@ -105,6 +106,22 @@ class SiteTests(unittest.TestCase):
             self.assertIn('href="../docs/quick/"', home)
             self.assertIn('href="../../docs/"', quick)
             self.assertIn('<h1>Quick</h1>', quick)
+
+    def test_published_operator_pages_have_valid_relative_links(self) -> None:
+        docs = HERE.parents[1] / "dashboard" / "docs"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            for source in (docs / "nav.json", *docs.glob("*.md")):
+                (root / source.name).symlink_to(source)
+            pages = {p.resolve() for p in render_docs.render_site(root)}
+            self.assertEqual(len(pages), len(list(docs.glob("*.md"))))
+            for page in pages:
+                article = page.read_text().split("<article", 1)[1].split("</article>", 1)[0]
+                for href in re.findall(r'href="([^"]+)"', article):
+                    if href.startswith(("https://", "#")) or href == "..":
+                        continue
+                    target = page.parent / href.split("#")[0]
+                    self.assertIn((target / "index.html").resolve(), pages, f"{page} links to {href}")
 
     def test_missing_source_fails_closed(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
