@@ -1,0 +1,467 @@
+# Scale + SLO evidence with upstream clusterloader2 (kubernetes/perf-tests release-1.37, pinned in
+# tools/clusterloader2/pins.env): the standard testing/load and testing/density configs, scaled by
+# node count to one runner, black-box via kubeconfig against
+#   * RustKube: one `rustkube server --ha-cluster --disable-agent` voter (server defaults) plus N
+#     `rustkube agent --fake-runtime` nodes on loopback (tools/clusterloader2/rk_cluster.py), and
+#   * upstream v1.37.3: one kind control-plane node plus N kubemark hollow nodes built from the same
+#     release (tools/clusterloader2/kind-cluster.sh),
+# on the same runner type with identical clusterloader2 overrides. clusterloader2's Prometheus-based
+# SLO measurements are evaluated with its own PromQL against an external Prometheus that scrapes the
+# control plane on both sides (tools/clusterloader2/cl2report.py); its watch-based measurements
+# (PodStartupLatency, SchedulingThroughput, WaitForControlledPodsRunning) come from its own reports.
+# A third job finds the practical fake-agent node ceiling of one runner.
+#
+# Iteration evidence only: never a gate, never an RC record. The same file lives on main and on
+# t3/wave5-batch; scheduled runs use main's copy and test t3/wave5-batch when the triggering ref
+# lacks the harness (or the `ref` input).
+#
+# Dispatch: gh workflow run clusterloader2.yml --ref main -f nodes=50
+#           (one config: -f configs=density; RustKube only: -f upstream=false; CPU profile: -f perf=true)
+name: clusterloader2 (scale + SLO, vs upstream)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag or SHA to test (empty = this ref, or t3/wave5-batch if this ref lacks the harness)"
+        type: string
+        default: ""
+      nodes:
+        description: "Simulated nodes per cluster (both sides)"
+        type: string
+        default: "50"
+      configs:
+        description: "clusterloader2 configs"
+        type: choice
+        options: [both, load, density]
+        default: both
+      upstream:
+        description: "Also run the same configs on upstream v1.37.3 (kind + kubemark) and compare"
+        type: boolean
+        default: true
+      ceiling:
+        description: "Also find the fake-agent node ceiling of one runner"
+        type: boolean
+        default: true
+      ceiling_max:
+        description: "Ceiling search: stop at this many nodes"
+        type: string
+        default: "1000"
+      perf:
+        description: "Record a 99 Hz perf CPU profile of the RustKube server over each whole run (unstripped build)"
+        type: boolean
+        default: false
+      profile:
+        description: "Cargo profile for the rustkube binary"
+        type: choice
+        options: [gate, release]
+        default: gate
+  schedule:
+    - cron: "0 5 * * 0"   # Sunday 05:00 UTC
+
+permissions:
+  contents: read
+
+concurrency:
+  group: clusterloader2-${{ github.ref }}-${{ inputs.ref || 'auto' }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  resolve:
+    name: Resolve ref
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    outputs:
+      ok: ${{ steps.ref.outputs.ok }}
+      sha: ${{ steps.ref.outputs.sha }}
+      ref: ${{ steps.ref.outputs.ref }}
+      configs: ${{ steps.ref.outputs.configs }}
+      nodes: ${{ steps.ref.outputs.nodes }}
+    steps:
+      - name: Checkout (triggering ref)
+        uses: actions/checkout@v4
+
+      - name: Resolve the ref under test
+        id: ref
+        env:
+          IN_REF: ${{ inputs.ref }}
+          NODES: ${{ inputs.nodes || '50' }}
+          CONFIGS: ${{ inputs.configs || 'both' }}
+        run: |
+          set -euo pipefail
+          [[ "$NODES" =~ ^[1-9][0-9]{0,3}$ ]] && [ "$NODES" -le 1000 ] || { echo "nodes must be 1..1000"; exit 2; }
+          need="tools/clusterloader2/pins.env tools/clusterloader2/build-tools.sh tools/clusterloader2/rk_cluster.py
+                tools/clusterloader2/kind-cluster.sh tools/clusterloader2/run-cl2.sh tools/clusterloader2/cl2report.py
+                tools/clusterloader2/overrides/gha.yaml"
+          has_all() { local s=$1 f; for f in $need; do git cat-file -e "$s:$f" 2>/dev/null || return 1; done; }
+          want=$IN_REF
+          if [ -z "$want" ]; then
+            if has_all HEAD; then want=$GITHUB_SHA
+            else want=t3/wave5-batch; echo "::notice::${GITHUB_REF_NAME} lacks tools/clusterloader2: testing t3/wave5-batch"; fi
+          fi
+          git fetch --no-tags --depth 1 origin "$want"
+          sha=$(git rev-parse FETCH_HEAD)
+          ok=true
+          has_all "$sha" || { echo "::warning::$want ($sha) lacks tools/clusterloader2: skipping"; ok=false; }
+          case "$CONFIGS" in both) cfg='["load","density"]' ;; *) cfg="[\"$CONFIGS\"]" ;; esac
+          { echo "ok=$ok"; echo "sha=$sha"; echo "ref=$want"; echo "configs=$cfg"; echo "nodes=$NODES"; } >> "$GITHUB_OUTPUT"
+          echo "testing $want @ $sha: $cfg on $NODES nodes"
+
+  unit:
+    name: Harness unit tests
+    needs: resolve
+    if: needs.resolve.outputs.ok == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+      - run: python3 -I tools/clusterloader2/test_unit.py
+
+  tools:
+    name: Build clusterloader2 + kubemark
+    needs: resolve
+    if: needs.resolve.outputs.ok == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Install Go (GOTOOLCHAIN=auto then fetches each go.mod's exact version)
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+          cache: false
+
+      - name: Cache the pinned tools
+        id: cache
+        uses: actions/cache@v4
+        with:
+          path: cl2-tools
+          key: cl2-tools-${{ hashFiles('tools/clusterloader2/pins.env', 'tools/clusterloader2/build-tools.sh') }}
+
+      - name: Build
+        run: bash tools/clusterloader2/build-tools.sh --out cl2-tools
+
+      - name: Pack
+        run: tar -C cl2-tools -cf cl2-tools.tar . && ls -l cl2-tools.tar && cat cl2-tools/VERSIONS.txt
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: cl2-tools
+          path: cl2-tools.tar
+          retention-days: 7
+
+  build:
+    name: Build rustkube (${{ inputs.profile || 'gate' }})
+    needs: resolve
+    if: needs.resolve.outputs.ok == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      PROFILE: ${{ inputs.profile || 'gate' }}
+      STRIP: ${{ inputs.perf && 'none' || 'symbols' }}
+    steps:
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: conformance-${{ env.PROFILE }}-strip-${{ env.STRIP }}
+          cache-targets: ${{ env.PROFILE == 'gate' }}
+
+      - name: Build the single binary
+        # Symbols only (no debuginfo) when perf is on: the code generated is the same.
+        run: |
+          if [ "$PROFILE" = gate ]; then export CARGO_PROFILE_GATE_STRIP=$STRIP; else export CARGO_PROFILE_RELEASE_STRIP=$STRIP; fi
+          cargo build --locked --profile "$PROFILE" -p rustkube --bin rustkube
+
+      - name: Pack
+        run: |
+          set -euo pipefail
+          mkdir -p stage/bin && install -m 0755 "target/$PROFILE/rustkube" stage/bin/rustkube
+          (cd stage/bin && sha256sum rustkube > SHA256SUMS)
+          tar -C stage -cJf rk-bin.tar.xz bin && ls -l rk-bin.tar.xz
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: cl2-rk-bin
+          path: rk-bin.tar.xz
+          retention-days: 7
+
+  rustkube:
+    name: RustKube ${{ matrix.config }}
+    needs: [resolve, tools, build]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      matrix:
+        config: ${{ fromJSON(needs.resolve.outputs.configs) }}
+    env:
+      NODES: ${{ needs.resolve.outputs.nodes }}
+      CONFIG: ${{ matrix.config }}
+    steps:
+      - name: Free runner disk, stop Docker
+        run: |
+          sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache
+          df -h /; nproc; free -g; uname -r
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Download
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cl2-{tools,rk-bin}
+          path: dl
+
+      - name: Unpack
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/tools" "$RUNNER_TEMP/rk"
+          tar -C "$RUNNER_TEMP/tools" -xf dl/cl2-tools/cl2-tools.tar
+          tar -C "$RUNNER_TEMP/rk" -xJf dl/cl2-rk-bin/rk-bin.tar.xz
+          (cd "$RUNNER_TEMP/rk/bin" && sha256sum -c --quiet SHA256SUMS)
+
+      - name: Install perf
+        if: inputs.perf
+        run: sudo apt-get install -y -qq "linux-tools-$(uname -r)" linux-tools-common >/dev/null || echo "::warning::no perf"
+
+      - name: Bring up RustKube (1 voter + ${{ env.NODES }} fake-runtime agents)
+        run: |
+          python3 -I tools/clusterloader2/rk_cluster.py up --bin-dir "$RUNNER_TEMP/rk/bin" \
+            --kubectl "$RUNNER_TEMP/tools/kubectl" --work "$RUNNER_TEMP/w" --nodes "$NODES"
+
+      - name: clusterloader2 ${{ matrix.config }}
+        env:
+          PERF: ${{ inputs.perf }}
+        run: |
+          set -uo pipefail
+          perf=()
+          if [ "$PERF" = true ]; then perf=(--perf-pid "$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["server"])' "$RUNNER_TEMP/w/state.json")"); fi
+          rc=0
+          bash tools/clusterloader2/run-cl2.sh --tools "$RUNNER_TEMP/tools" --work "$RUNNER_TEMP/w" --config "$CONFIG" \
+            --nodes "$NODES" --target rustkube --out "results/rk-$CONFIG" "${perf[@]}" || rc=$?
+          echo "clusterloader2 exit $rc (a failed step or measurement is a finding, not a job failure)"
+          [ -s "results/rk-$CONFIG/result.json" ] || { echo "::error::no result.json"; exit 1; }
+
+      - name: Tear down + collect logs
+        if: always()
+        run: |
+          python3 -I tools/clusterloader2/rk_cluster.py down --work "$RUNNER_TEMP/w" || true
+          mkdir -p "results/rk-$CONFIG"
+          cp "$RUNNER_TEMP/w/cluster.json" "$RUNNER_TEMP/w/scrape.json" "results/rk-$CONFIG/" 2>/dev/null || true
+          tar -C "$RUNNER_TEMP/w" -cJf "results/rk-$CONFIG/logs.tar.xz" logs 2>/dev/null || true
+          tar -C "results/rk-$CONFIG/prom" -cJf "results/rk-$CONFIG/prom-tsdb.tar.xz" data 2>/dev/null && rm -rf "results/rk-$CONFIG/prom/data" || true
+          # clusterloader2 report names carry ':' timestamps, which upload-artifact refuses.
+          tar -C "results/rk-$CONFIG" -cJf "results/rk-$CONFIG/cl2-report.tar.xz" cl2 2>/dev/null && rm -rf "results/rk-$CONFIG/cl2" || true
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cl2-rk-${{ matrix.config }}
+          path: results/
+          if-no-files-found: warn
+          retention-days: 30
+
+  upstream:
+    name: Upstream ${{ matrix.config }}
+    needs: [resolve, tools]
+    if: needs.resolve.outputs.ok == 'true' && (github.event_name != 'workflow_dispatch' || inputs.upstream)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      matrix:
+        config: ${{ fromJSON(needs.resolve.outputs.configs) }}
+    env:
+      NODES: ${{ needs.resolve.outputs.nodes }}
+      CONFIG: ${{ matrix.config }}
+    steps:
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache
+          df -h /; nproc; free -g; uname -r
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Download
+        uses: actions/download-artifact@v4
+        with:
+          name: cl2-tools
+          path: dl
+
+      - name: Unpack
+        run: mkdir -p "$RUNNER_TEMP/tools" && tar -C "$RUNNER_TEMP/tools" -xf dl/cl2-tools.tar
+
+      - name: Bring up upstream v1.37.3 (kind control plane + ${{ env.NODES }} hollow nodes)
+        run: bash tools/clusterloader2/kind-cluster.sh up --tools "$RUNNER_TEMP/tools" --work "$RUNNER_TEMP/w" --nodes "$NODES"
+
+      - name: clusterloader2 ${{ matrix.config }}
+        run: |
+          set -uo pipefail
+          rc=0
+          bash tools/clusterloader2/run-cl2.sh --tools "$RUNNER_TEMP/tools" --work "$RUNNER_TEMP/w" --config "$CONFIG" \
+            --nodes "$NODES" --target upstream --out "results/up-$CONFIG" || rc=$?
+          echo "clusterloader2 exit $rc"
+          [ -s "results/up-$CONFIG/result.json" ] || { echo "::error::no result.json"; exit 1; }
+
+      - name: Tear down + collect logs
+        if: always()
+        run: |
+          mkdir -p "results/up-$CONFIG" "$RUNNER_TEMP/w/logs/kind"
+          "$RUNNER_TEMP/tools/kind" export logs "$RUNNER_TEMP/w/logs/kind" --name cl2-up >/dev/null 2>&1 || true
+          bash tools/clusterloader2/kind-cluster.sh down --tools "$RUNNER_TEMP/tools" --work "$RUNNER_TEMP/w" || true
+          cp "$RUNNER_TEMP/w/cluster.json" "$RUNNER_TEMP/w/cluster.txt" "$RUNNER_TEMP/w/scrape.json" "results/up-$CONFIG/" 2>/dev/null || true
+          sudo chown -R "$(id -u)" "$RUNNER_TEMP/w/logs" 2>/dev/null || true
+          tar -C "$RUNNER_TEMP/w" -cJf "results/up-$CONFIG/logs.tar.xz" logs 2>/dev/null || true
+          tar -C "results/up-$CONFIG/prom" -cJf "results/up-$CONFIG/prom-tsdb.tar.xz" data 2>/dev/null && rm -rf "results/up-$CONFIG/prom/data" || true
+          # clusterloader2 report names carry ':' timestamps, which upload-artifact refuses.
+          tar -C "results/up-$CONFIG" -cJf "results/up-$CONFIG/cl2-report.tar.xz" cl2 2>/dev/null && rm -rf "results/up-$CONFIG/cl2" || true
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cl2-up-${{ matrix.config }}
+          path: results/
+          if-no-files-found: warn
+          retention-days: 30
+
+  ceiling:
+    name: RustKube node ceiling
+    needs: [resolve, tools, build]
+    if: needs.resolve.outputs.ok == 'true' && (github.event_name != 'workflow_dispatch' || inputs.ceiling)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Stop Docker
+        run: sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true; nproc; free -g
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Download
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cl2-{tools,rk-bin}
+          path: dl
+
+      - name: Unpack
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/tools" "$RUNNER_TEMP/rk"
+          tar -C "$RUNNER_TEMP/tools" -xf dl/cl2-tools/cl2-tools.tar
+          tar -C "$RUNNER_TEMP/rk" -xJf dl/cl2-rk-bin/rk-bin.tar.xz
+
+      - name: Add agents in steps of 25 until they stop joining
+        env:
+          MAX: ${{ inputs.ceiling_max || '1000' }}
+        run: |
+          [[ "$MAX" =~ ^[1-9][0-9]{0,3}$ ]] || { echo "ceiling_max must be a number"; exit 2; }
+          mkdir -p results
+          python3 -I tools/clusterloader2/rk_cluster.py ceiling --bin-dir "$RUNNER_TEMP/rk/bin" \
+            --kubectl "$RUNNER_TEMP/tools/kubectl" --work "$RUNNER_TEMP/w" --step 25 --max-nodes "$MAX" \
+            --ready-timeout 300 --report-out results/ceiling.json
+
+      - name: Collect logs
+        if: always()
+        run: tar -C "$RUNNER_TEMP/w" -cJf results/ceiling-logs.tar.xz logs 2>/dev/null || true
+
+      - name: Upload
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cl2-ceiling
+          path: results/
+          if-no-files-found: warn
+          retention-days: 30
+
+  compare:
+    name: Compare (RustKube vs upstream)
+    needs: [resolve, rustkube, upstream, ceiling]
+    if: always() && needs.resolve.outputs.ok == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Download results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: cl2-{rk,up}-*
+          path: dl
+
+      - name: Download ceiling
+        uses: actions/download-artifact@v4
+        continue-on-error: true
+        with:
+          name: cl2-ceiling
+          path: dl/ceiling
+
+      - name: Compare
+        env:
+          NOTE: "`${{ needs.resolve.outputs.ref }}` @ `${{ needs.resolve.outputs.sha }}`, ${{ needs.resolve.outputs.nodes }} nodes, runner ubuntu-24.04, ${{ github.event_name }}"
+        run: |
+          set -uo pipefail
+          for c in load density; do
+            rk=dl/cl2-rk-$c/rk-$c/result.json; up=dl/cl2-up-$c/up-$c/result.json
+            [ -s "$rk" ] || [ -s "$up" ] || continue
+            python3 -I tools/clusterloader2/cl2report.py compare --rk "$rk" --up "$up" --note "$NOTE" --out "report/$c"
+            cat "report/$c/summary.txt" >> "$GITHUB_STEP_SUMMARY"
+          done
+          if [ -s dl/ceiling/ceiling.json ]; then
+            mkdir -p report && cp dl/ceiling/ceiling.json report/
+            python3 -I - dl/ceiling/ceiling.json >> "$GITHUB_STEP_SUMMARY" <<'PY'
+          import json, sys
+          r = json.load(open(sys.argv[1]))
+          print(f"\n### RustKube fake-agent ceiling: {r.get('ceiling_nodes')} nodes ({r.get('stop_reason') or r.get('error')})\n")
+          print("| nodes | ready | ready s | GET nodes s | server RSS MiB | server CPU % | agents RSS MiB | agent RSS max | MemAvailable MiB | load1 |")
+          print("|---|---|---|---|---|---|---|---|---|---|")
+          for s in r.get("steps", []):
+              print(f"| {s['nodes']} | {s['ready']} | {s['ready_s']} | {s['get_nodes_s']} | {s['server_rss_mib']} | {s['server_cpu_pct']} "
+                    f"| {s['agents_rss_mib_total']} | {s['agent_rss_mib_max']} | {s['mem_available_mib']} | {s['loadavg_1m']} |")
+          PY
+          fi
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: cl2-report
+          path: report/
+          if-no-files-found: warn
+          retention-days: 90
