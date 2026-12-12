@@ -521,3 +521,111 @@ fn node_filtered_pod_deletion_fan_out() {
         "first node {first} allocations, 98 other non-matching nodes {others}"
     );
 }
+
+#[test]
+fn node_filtered_pod_watch_preserves_both_sides_in_one_revision() {
+    use rk_apiserver::{WatchItem, WatchParams};
+    let api = ApiPipeline::new(MvccCacher::new());
+    let put = |node, image| BatchOp::put(Bytes::from_static(POD_KEY), pod_value(node, image));
+    let start = commit(&api, vec![put("a", "v1")]);
+    let watch = |field: &str, label: &str| {
+        block_on(api.watch::<rk_api_core::Pod>(
+            "",
+            &WatchParams {
+                resource_version: start.to_string(),
+                field_selector: field.into(),
+                label_selector: label.into(),
+                allow_bookmarks: true,
+                ..Default::default()
+            },
+        ))
+        .unwrap()
+    };
+    let mut other = watch("spec.nodeName=c", "");
+    let mut a = watch("spec.host=a", "");
+    let mut b = watch("spec.nodeName=b", "");
+    let mut excluded = watch("spec.nodeName=b", "role=excluded");
+    let mut negated = watch("spec.nodeName!=a", "");
+    // Same storage key and modification revision, different bytes. The
+    // second write must still admit a, even after caching the move to b.
+    let rev = commit(&api, vec![put("b", "v2"), put("a", "v3")]);
+    assert!(other.try_next().is_none());
+    assert_eq!(other.last_revision().get(), rev);
+    assert!(excluded.try_next().is_none());
+    let Some(WatchItem::Deleted(old)) = a.try_next() else {
+        panic!("missing leave")
+    };
+    assert_eq!(old.spec.containers[0].image, "v1");
+    assert_eq!(old.metadata.resource_version, rev.to_string());
+    assert_eq!(a.last_revision().get(), start);
+    assert!(!a.bookmarks_allowed());
+    let Some(WatchItem::Added(new)) = a.try_next() else {
+        panic!("missing re-entry")
+    };
+    assert_eq!(new.spec.containers[0].image, "v3");
+    assert!(a.bookmarks_allowed());
+    assert_eq!(a.last_revision().get(), rev);
+    for watcher in [&mut b, &mut negated] {
+        let Some(WatchItem::Added(entered)) = watcher.try_next() else {
+            panic!("missing entry")
+        };
+        let Some(WatchItem::Deleted(left)) = watcher.try_next() else {
+            panic!("missing exit")
+        };
+        assert_eq!(entered.spec.containers[0].image, "v2");
+        assert_eq!(entered, left);
+        assert!(watcher.try_next().is_none());
+    }
+}
+
+#[test]
+fn node_filtered_watchlist_handles_unassigned_large_and_invalid_pods() {
+    use rk_apiserver::{WatchItem, WatchParams};
+    let api = ApiPipeline::new(MvccCacher::new());
+    let put = |value| BatchOp::put(Bytes::from_static(POD_KEY), value);
+    commit(&api, vec![put(pod_value("", "v1"))]);
+    let watch = |field: &str| {
+        block_on(api.watch::<rk_api_core::Pod>(
+            "",
+            &WatchParams {
+                field_selector: field.into(),
+                send_initial_events: Some(true),
+                allow_bookmarks: true,
+                ..Default::default()
+            },
+        ))
+        .unwrap()
+    };
+    let mut bound = watch("spec.nodeName=a");
+    let mut empty = watch("spec.nodeName=");
+    assert!(matches!(
+        bound.try_next(),
+        Some(WatchItem::Bookmark {
+            initial_events_end: true,
+            ..
+        })
+    ));
+    assert!(matches!(empty.try_next(), Some(WatchItem::Added(_))));
+    assert!(matches!(
+        empty.try_next(),
+        Some(WatchItem::Bookmark {
+            initial_events_end: true,
+            ..
+        })
+    ));
+    let image = "v".repeat(9000);
+    commit(&api, vec![put(pod_value("a", &image))]);
+    assert!(matches!(empty.try_next(), Some(WatchItem::Deleted(_))));
+    let Some(WatchItem::Added(obj)) = bound.try_next() else {
+        panic!("missing oversized Pod")
+    };
+    assert_eq!(obj.spec.containers[0].image, image);
+    commit(&api, vec![put(pod_value("a", "v2"))]);
+    assert!(empty.try_next().is_none());
+    assert!(matches!(bound.try_next(), Some(WatchItem::Modified(_))));
+    commit(&api, vec![put(Bytes::from_static(b"invalid protobuf"))]);
+    for watcher in [&mut empty, &mut bound] {
+        assert!(matches!(watcher.try_next(), Some(WatchItem::Error(_))));
+        assert!(watcher.try_next().is_none());
+    }
+}
