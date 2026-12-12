@@ -2028,3 +2028,85 @@ fn v3_header_round_trips_and_v4_is_still_unsupported() {
         HeaderState::Unsupported(FORMAT_VERSION_LARGE + 1)
     );
 }
+
+// ---------------------------------------------------------------------------------------------
+// Mutation-testing survivors (cargo-mutants, .github/workflows/mutants.yml)
+// ---------------------------------------------------------------------------------------------
+
+/// Head `[1]` (epoch 1) in slot 0 plus one hand-written segment in slot 1.
+fn head_plus(epoch: u64, seq: u64, idx: u64) -> MemStore {
+    let mut eng = reopen(mem(16 << 10, 3), ChainBreakPolicy::Refuse).unwrap();
+    commit_n(&mut eng, 1, 1, 64);
+    let mut store = eng.into_store();
+    write_segment(&mut store, 1, epoch, seq, idx, &[b"two"]);
+    store
+}
+
+/// A segment continues the chain only with a strictly newer epoch AND the
+/// next seq AND the next index (mutants: `>` → `>=`, either `&&` → `||`).
+#[test]
+fn chain_continuity_needs_newer_epoch_next_seq_and_next_index() {
+    let mut eng = reopen(head_plus(2, 2, 2), ChainBreakPolicy::Refuse).unwrap();
+    assert_eq!(eng.recovery().orphan_segments, 0);
+    assert_eq!(eng.recovery().durable_index(), 2);
+    assert_eq!(eng.durable_index(), 2);
+    assert_eq!(collect(&mut eng, 1).len(), 2);
+    for (epoch, seq, idx, what) in [
+        (1, 2, 2, "same epoch"),
+        (2, 3, 2, "seq gap"),
+        (2, 2, 3, "index gap"),
+        (1, 9, 2, "old epoch, seq gap, index matches"),
+    ] {
+        let e = reopen(head_plus(epoch, seq, idx), ChainBreakPolicy::Refuse).unwrap_err();
+        assert_eq!(e.kind(), WalErrorKind::Corrupt, "{what}");
+        let eng = reopen(
+            head_plus(epoch, seq, idx),
+            ChainBreakPolicy::TruncateToPrefix,
+        )
+        .unwrap();
+        assert_eq!(eng.recovery().orphan_segments, 1, "{what}");
+        assert_eq!(eng.durable_index(), 1, "{what}");
+    }
+}
+
+/// The record iterator flags a malformed tail instead of ending quietly, and
+/// a CRC-valid frame whose SECOND record has an unknown kind names that kind
+/// (mutants: `Records::fail -> None`, `prefix & 0x00FF_FFFF` → `|`).
+#[test]
+fn malformed_record_tails_are_flagged_and_classified() {
+    let good = [&((1u32 << 24) | 2).to_le_bytes()[..], b"hi"].concat();
+    let bad = [&good[..], &((9u32 << 24) | 1).to_le_bytes()[..], b"x"].concat();
+    let mut it = Records::new(&bad, 7);
+    let first = it.next().unwrap();
+    assert_eq!((first.index, first.data), (7, &b"hi"[..]));
+    assert!(it.next().is_none());
+    assert!(it.is_malformed());
+    let mut ok = Records::new(&good, 7);
+    assert_eq!(ok.by_ref().count(), 1);
+    assert!(!ok.is_malformed());
+
+    let exp = Expect {
+        epoch: 1,
+        seq: 1,
+        index: 1,
+    };
+    let mut out = vec![0u8; BLOCK];
+    encode_frame(&mut out, 1, 1, 1, 2, &bad).unwrap();
+    assert_eq!(
+        decode_frame(&out, exp),
+        Err(FrameError::UnknownRecordKind(9))
+    );
+}
+
+/// A record of exactly `max_record_len` is accepted (mutant: `len > max` → `==`).
+#[test]
+fn record_of_exactly_the_maximum_length_is_accepted() {
+    let wal = Wal::open(mem(16 << 10, 3), EngineOptions::default()).unwrap();
+    let max = vec![7u8; wal.max_record_len() as usize];
+    assert_eq!(wal.append(WalRecordKind::Entry, &max).unwrap(), 1);
+    // The reopened WAL reports what recovery found (mutant: `Wal::recovery` -> default).
+    let store = wal.into_engine().into_store();
+    let wal = Wal::open(store, EngineOptions::default()).unwrap();
+    assert_eq!(wal.recovery().durable_index(), 1);
+    assert_eq!(wal.recovery().records, 1);
+}
