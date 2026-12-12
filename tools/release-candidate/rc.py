@@ -422,6 +422,7 @@ def record_gate_result(
     counts_for_gate: bool | None = None,
     verified_binaries: list[str] | None = None,
     notes: str | None = None,
+    conformance_run_id: str | None = None,
     date_utc: str | None = None,
     harness_overrides: dict[str, dict[str, str]] | None = None,
 ) -> dict[str, Any]:
@@ -455,6 +456,8 @@ def record_gate_result(
         "counts_for_gate": cfg,
         "log_ref": log_ref.strip(),
     }
+    if conformance_run_id:
+        entry["conformance_run_id"] = conformance_run_id
     if verified_binaries:
         entry["verified_binaries"] = sorted(set(verified_binaries))
     if notes:
@@ -965,6 +968,28 @@ def entry_counts(e: dict[str, Any]) -> bool:
     return e.get("gate") in BINARYLESS_GATES or (isinstance(vb, list) and len(vb) > 0)
 
 
+def _distinct_conformance_passes(entries: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Count a run once per threshold even when the recorder retries or evidence moves."""
+    seen_ids: set[str] = set()
+    seen_refs: set[str] = set()
+    distinct = []
+    for e in entries:
+        ref = e.get("log_ref")
+        run_id = e.get("conformance_run_id")
+        if not isinstance(ref, str) or not ref.strip():
+            continue
+        if run_id is not None and (not isinstance(run_id, str) or not run_id.strip()):
+            continue
+        # Older results have only the log reference. Retain all rows, including
+        # duplicates, for provenance and the independent unwaived-FAIL check.
+        if ref not in seen_refs and run_id not in seen_ids:
+            distinct.append(e)
+        seen_refs.add(ref)
+        if run_id:
+            seen_ids.add(run_id)
+    return distinct
+
+
 def rc_status(rc_path: Path) -> dict[str, Any]:
     """Fold results.jsonl into a per-cutover-gate qualification verdict (fail-closed)."""
     manifest, manifest_sha, all_entries, rejected = read_results(rc_path)
@@ -982,6 +1007,8 @@ def rc_status(rc_path: Path) -> dict[str, Any]:
     for gate, (source, need) in CUTOVER_GATES.items():
         mine = [e for e in entries if e.get("gate") == source]
         counting = [e for e in mine if entry_counts(e)]
+        if source in ("conformance-70-run", "conformance-100-run"):
+            counting = _distinct_conformance_passes(counting)
         latest = mine[-1] if mine else None
         gate_unwaived = [f["id"] for f in unwaived if f["gate"] == source]
         gates[gate] = {
@@ -1032,6 +1059,22 @@ def _read_sums(path: Path) -> dict[str, str]:
     return out
 
 
+def _conformance_spec_ids() -> set[str]:
+    """Use the same suite as the nightly analyzer, independent of the submitted rows."""
+    import tomllib
+
+    try:
+        with (REPO_ROOT / "conformance/ledger.toml").open("rb") as f:
+            tests = tomllib.load(f)["tests"]
+        ids = {test["id"] for test in tests}
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise RcError(f"cannot read conformance spec IDs from ledger.toml: {exc}") from exc
+    if (len(tests) != CONFORMANCE_TOTAL or len(ids) != CONFORMANCE_TOTAL
+            or not all(isinstance(sid, str) and sid.strip() for sid in ids)):
+        raise RcError(f"expected {CONFORMANCE_TOTAL} distinct conformance specs in ledger.toml")
+    return ids
+
+
 def conformance_verdicts(rc_path: Path, run_dir: Path) -> dict[str, Any]:
     """Judge one nightly-conformance run directory against an RC manifest.
 
@@ -1075,8 +1118,19 @@ def conformance_verdicts(rc_path: Path, run_dir: Path) -> dict[str, Any]:
     reasons: list[str] = []
     if not complete:
         reasons.append(f"run is MODE={meta.get('MODE')} STATUS={meta.get('STATUS')}, not full/complete")
-    if total != CONFORMANCE_TOTAL:
-        reasons.append(f"{total} specs in results.json, expected {CONFORMANCE_TOTAL}")
+    if meta.get("INCOMPLETE_SLICES", "").strip():
+        reasons.append("run reports incomplete slices")
+    if len(rows) != CONFORMANCE_TOTAL or total != len(rows):
+        reasons.append(f"{total} valid rows out of {len(rows)}, expected {CONFORMANCE_TOTAL}")
+    expected = _conformance_spec_ids()
+    ids = Counter(r["id"] for r in rows if isinstance(r, dict) and isinstance(r.get("id"), str))
+    if set(ids) != expected or any(n != 1 for n in ids.values()):
+        reasons.append(f"spec IDs: {len(expected - ids.keys())} missing, {len(ids.keys() - expected)} unexpected, "
+                       f"{sum(n - 1 for n in ids.values())} duplicate")
+    known = {"passed", "failed", "skipped", "timing-parallel", "multinode", "vacuous",
+             "notrun", "interrupted", "unscheduled"}
+    if status.keys() - known:
+        reasons.append("missing or unknown spec disposition")
     if status.get("notrun"):
         reasons.append(f"{status['notrun']} spec(s) without a disposition (notrun)")
     if status.get("interrupted"):
@@ -1088,7 +1142,14 @@ def conformance_verdicts(rc_path: Path, run_dir: Path) -> dict[str, Any]:
         ok70 = regressions == 0 and status.get("passed", 0) >= CONFORMANCE_MIN_70
         v70 = "PASS" if ok70 else "FAIL"
         v100 = "PASS" if status.get("passed", 0) == CONFORMANCE_TOTAL else "FAIL"
-    return {"conformance-70-run": v70, "conformance-100-run": v100, "verified_binaries": verified,
+    # Two-node nightlies supply a unique RUN_ID. Older runs use the
+    # measured results (including per-spec times), independent of directory.
+    run_id = meta.get("RUN_ID", "").strip()
+    if not run_id:
+        # Reformatting results or changing spec order does not make another run.
+        evidence = "\n".join(sorted(json.dumps(row, sort_keys=True) for row in rows)).encode()
+        run_id = "sha256:" + hashlib.sha256(evidence).hexdigest()
+    return {"conformance_run_id": run_id, "conformance-70-run": v70, "conformance-100-run": v100, "verified_binaries": verified,
             "passed": status.get("passed", 0), "total": total, "regressions": regressions,
             "statuses": dict(status), "reasons": reasons}
 
@@ -1108,7 +1169,8 @@ def cmd_record_conformance(args: argparse.Namespace) -> int:
     # full 462/462 PASS, so an expected 460/462 run never writes a blocking conformance-100 FAIL.
     gates = ["conformance-70-run"] + (["conformance-100-run"] if v["conformance-100-run"] == "PASS" else [])
     entries = [record_gate_result(Path(args.rc), gate, v[gate], str(args.run_dir),
-                                  verified_binaries=v["verified_binaries"], notes=note[:500])
+                                  verified_binaries=v["verified_binaries"], notes=note[:500],
+                                  conformance_run_id=v["conformance_run_id"])
                for gate in gates]
     skipped = [] if "conformance-100-run" in gates else [{"gate": "conformance-100-run", "verdict": v["conformance-100-run"],
                                                            "why": "recorded only on a full 462/462 pass"}]
