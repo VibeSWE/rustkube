@@ -584,6 +584,64 @@ mod tests {
         }
     }
 
+    /// 253 bytes is the longest FQDN; one more is not a name.
+    #[test]
+    fn fqdn_length_limit_is_253_bytes() {
+        let l63 = "a".repeat(63);
+        let name = format!("{l63}.{l63}.{l63}.{}", "a".repeat(61));
+        assert_eq!(name.len(), 253);
+        assert!(is_fqdn(&name));
+        assert!(is_fqdn(&format!("{name}.")));
+        let long = format!("{l63}.{l63}.{l63}.{}", "a".repeat(62));
+        assert!(!is_fqdn(&long));
+        assert!(!is_fqdn(&format!("{l63}.{l63}.{l63}.{l63}.{l63}")));
+    }
+
+    /// A KMS reply and a stored envelope accept a key ID / wrapped DEK of up
+    /// to 1 KiB and nothing longer.
+    #[test]
+    fn key_id_and_dek_source_limits_are_inclusive_1_kib() {
+        let at = "k".repeat(MAX_KEY_ID_LEN);
+        let over = "k".repeat(MAX_KEY_ID_LEN + 1);
+        let far = "k".repeat(MAX_KEY_ID_LEN * 2);
+        assert!(check_key_id(&at).is_ok());
+        for bad in ["", over.as_str(), far.as_str()] {
+            assert_eq!(
+                check_key_id(bad).map_err(|e| e.kind()),
+                Err(KmsErrorKind::ProtocolError)
+            );
+        }
+        assert!(check_dek_source(at.as_bytes()).is_ok());
+        for bad in [&b""[..], over.as_bytes(), far.as_bytes()] {
+            assert_eq!(
+                check_dek_source(bad).map_err(|e| e.kind()),
+                Err(KmsErrorKind::ProtocolError)
+            );
+        }
+
+        let ann = Annotations::new();
+        let ty = DekSourceType::HkdfSha256XNonceAesGcmSeed;
+        let enc = |kid: &str, dek: &[u8]| {
+            let mut out = Vec::new();
+            encode(&mut out, b"data", kid, dek, &ann, ty);
+            out
+        };
+        let ok = enc(&at, at.as_bytes());
+        let o = decode(&ok).expect("1 KiB key ID and DEK source decode");
+        assert_eq!((o.key_id.len(), o.encrypted_dek_source.len()), (1024, 1024));
+        for body in [
+            enc(&over, b"w"),
+            enc(&far, b"w"),
+            enc("kid", over.as_bytes()),
+            enc("kid", far.as_bytes()),
+        ] {
+            assert_eq!(
+                decode(&body).map(|_| ()).map_err(|e| e.kind()),
+                Err(KmsErrorKind::CorruptEnvelope)
+            );
+        }
+    }
+
     #[test]
     fn encode_decode_roundtrip_layout_and_strictness() {
         let mut ann = Annotations::new();

@@ -301,3 +301,24 @@ impl EncryptionConfig {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A lone `/` would put every storage key under one rule: it is rejected
+    /// like any prefix that does not start and end with `/`.
+    #[test]
+    fn resource_prefix_needs_a_slash_at_both_ends_and_a_body() {
+        for bad in [&b""[..], b"/", b"a/", b"/a"] {
+            assert_eq!(
+                check_resource_prefix(bad).map_err(|e| e.kind()),
+                Err(KmsErrorKind::InvalidConfig),
+                "{bad:?}"
+            );
+        }
+        for ok in [&b"//"[..], b"/registry/secrets/"] {
+            assert!(check_resource_prefix(ok).is_ok(), "{ok:?}");
+        }
+    }
+}
