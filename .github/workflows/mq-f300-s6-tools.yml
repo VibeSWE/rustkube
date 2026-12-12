@@ -1,0 +1,30 @@
+name: MQ F-300 S6 tooling
+on:
+  push:
+    branches: [t3/mq-f300-s6-tools]
+permissions:
+  contents: read
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: fd658bacaef0d52c30b3de85e39bd52b2f53e0f3
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Verify tooling-only diff and lints
+        run: |
+          test "$(git rev-parse HEAD)" = fd658bacaef0d52c30b3de85e39bd52b2f53e0f3
+          git diff --exit-code HEAD^ HEAD -- . ':!tools/f300-device-plugin-e2e' ':!scripts/ci-tier1.sh' ':!.github/workflows/f300-dp-e2e.yml'
+          cargo fmt --all -- --check
+          cargo --locked xtask ci-fast --ledger conformance/ledger.toml > "$RUNNER_TEMP/ci.log" 2>&1 || { tail -100 "$RUNNER_TEMP/ci.log"; exit 1; }
+      - name: Offline fixtures only
+        run: |
+          bash -n scripts/ci-tier1.sh
+          for opt in 0 1 2; do
+            PYTHONOPTIMIZE=$opt python3 -B -m unittest tools/f300-device-plugin-e2e/test_unit.py
+          done
