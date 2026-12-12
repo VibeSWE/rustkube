@@ -1,0 +1,32 @@
+name: W5b integration with kubelet dev dependencies
+on:
+  push:
+    branches: [t3/w5b-verify-restack-r2]
+permissions:
+  contents: read
+env:
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Lints and formatting
+        run: |
+          cargo fmt --all -- --check
+          cargo --locked xtask ci-fast --base-ref 3ea4d7963560587ccd420e65efdc35df651b98f4 --ledger conformance/ledger.toml
+      - name: Clippy
+        run: cargo clippy --locked -p rk-scheduler-core -p rk-controller-manager -p rk-kubelet -p rk-apiserver --no-deps --all-targets -- -D warnings
+      - name: Check the pod phase property alongside the socket guard
+        run: |
+          cargo test --locked -p rk-kubelet --test suite -- prop_phase:: 2>&1 | tee phase.log
+          test "${PIPESTATUS[0]}" -eq 0
+          grep -F 'prop_w5b_pod_phase_matches_get_phase_and_terminal_phases_stick ... ok' phase.log
