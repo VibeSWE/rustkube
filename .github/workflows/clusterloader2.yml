@@ -1,7 +1,8 @@
 # Scale + SLO evidence with upstream clusterloader2 (kubernetes/perf-tests release-1.37, pinned in
 # tools/clusterloader2/pins.env): the standard testing/load and testing/density configs, scaled by
 # node count to one runner, black-box via kubeconfig against
-#   * RustKube: one `rustkube server --ha-cluster --disable-agent` voter (server defaults) plus N
+#   * RustKube: one `rustkube server --ha-cluster --disable-agent --no-coredns` voter (stock WAL
+#     settings, no DNS container on the simulated nodes) plus N
 #     `rustkube agent --fake-runtime` nodes on loopback (tools/clusterloader2/rk_cluster.py), and
 #   * upstream v1.37.3: one kind control-plane node plus N kubemark hollow nodes built from the same
 #     release (tools/clusterloader2/kind-cluster.sh),
@@ -11,9 +12,8 @@
 # (PodStartupLatency, SchedulingThroughput, WaitForControlledPodsRunning) come from its own reports.
 # A third job finds the practical fake-agent node ceiling of one runner.
 #
-# Iteration evidence only: never a gate, never an RC record. The same file lives on main and on
-# t3/wave5-batch; scheduled runs use main's copy and test t3/wave5-batch when the triggering ref
-# lacks the harness (or the `ref` input).
+# Iteration evidence. A failed run or an unmeasured request SLO fails this workflow
+# after the reports are saved. This workflow is independent of the release gate.
 #
 # Dispatch: gh workflow run clusterloader2.yml --ref main -f nodes=50
 #           (one config: -f configs=density; RustKube only: -f upstream=false; CPU profile: -f perf=true)
@@ -23,7 +23,7 @@ on:
   workflow_dispatch:
     inputs:
       ref:
-        description: "Branch, tag or SHA to test (empty = this ref, or t3/wave5-batch if this ref lacks the harness)"
+        description: "Branch, tag or SHA to test (empty = triggering commit)"
         type: string
         default: ""
       nodes:
@@ -95,19 +95,18 @@ jobs:
           [[ "$NODES" =~ ^[1-9][0-9]{0,3}$ ]] && [ "$NODES" -le 1000 ] || { echo "nodes must be 1..1000"; exit 2; }
           need="tools/clusterloader2/pins.env tools/clusterloader2/build-tools.sh tools/clusterloader2/rk_cluster.py
                 tools/clusterloader2/kind-cluster.sh tools/clusterloader2/run-cl2.sh tools/clusterloader2/cl2report.py
-                tools/clusterloader2/overrides/gha.yaml"
+                tools/clusterloader2/overrides/gha.yaml tools/clusterloader2/test_unit.py"
           has_all() { local s=$1 f; for f in $need; do git cat-file -e "$s:$f" 2>/dev/null || return 1; done; }
-          want=$IN_REF
-          if [ -z "$want" ]; then
-            if has_all HEAD; then want=$GITHUB_SHA
-            else want=t3/wave5-batch; echo "::notice::${GITHUB_REF_NAME} lacks tools/clusterloader2: testing t3/wave5-batch"; fi
+          want=${IN_REF:-$GITHUB_SHA}
+          if [ "$want" = "$GITHUB_SHA" ]; then
+            sha=$(git rev-parse HEAD)
+          else
+            git fetch --no-tags --depth 1 origin -- "$want"
+            sha=$(git rev-parse FETCH_HEAD)
           fi
-          git fetch --no-tags --depth 1 origin "$want"
-          sha=$(git rev-parse FETCH_HEAD)
-          ok=true
-          has_all "$sha" || { echo "::warning::$want ($sha) lacks tools/clusterloader2: skipping"; ok=false; }
+          has_all "$sha" || { echo "::error::$want ($sha) lacks the ClusterLoader2 harness"; exit 1; }
           case "$CONFIGS" in both) cfg='["load","density"]' ;; *) cfg="[\"$CONFIGS\"]" ;; esac
-          { echo "ok=$ok"; echo "sha=$sha"; echo "ref=$want"; echo "configs=$cfg"; echo "nodes=$NODES"; } >> "$GITHUB_OUTPUT"
+          { echo "ok=true"; echo "sha=$sha"; echo "ref=$want"; echo "configs=$cfg"; echo "nodes=$NODES"; } >> "$GITHUB_OUTPUT"
           echo "testing $want @ $sha: $cfg on $NODES nodes"
 
   unit:
@@ -261,13 +260,14 @@ jobs:
           PERF: ${{ inputs.perf }}
         run: |
           set -uo pipefail
-          perf=()
-          if [ "$PERF" = true ]; then perf=(--perf-pid "$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["server"])' "$RUNNER_TEMP/w/state.json")"); fi
+          profile_args=()
+          if [ "$PERF" = true ]; then profile_args=(--perf-pid "$(python3 -I -c 'import json,sys;print(json.load(open(sys.argv[1]))["server"])' "$RUNNER_TEMP/w/state.json")"); fi
           rc=0
           bash tools/clusterloader2/run-cl2.sh --tools "$RUNNER_TEMP/tools" --work "$RUNNER_TEMP/w" --config "$CONFIG" \
-            --nodes "$NODES" --target rustkube --out "results/rk-$CONFIG" "${perf[@]}" || rc=$?
-          echo "clusterloader2 exit $rc (a failed step or measurement is a finding, not a job failure)"
+            --nodes "$NODES" --target rustkube --out "results/rk-$CONFIG" "${profile_args[@]}" || rc=$?
+          echo "clusterloader2 exit $rc"
           [ -s "results/rk-$CONFIG/result.json" ] || { echo "::error::no result.json"; exit 1; }
+          exit "$rc"
 
       - name: Tear down + collect logs
         if: always()
@@ -333,13 +333,13 @@ jobs:
             --nodes "$NODES" --target upstream --out "results/up-$CONFIG" || rc=$?
           echo "clusterloader2 exit $rc"
           [ -s "results/up-$CONFIG/result.json" ] || { echo "::error::no result.json"; exit 1; }
+          exit "$rc"
 
       - name: Tear down + collect logs
         if: always()
         run: |
           mkdir -p "results/up-$CONFIG" "$RUNNER_TEMP/w/logs/kind"
-          "$RUNNER_TEMP/tools/kind" export logs "$RUNNER_TEMP/w/logs/kind" --name cl2-up >/dev/null 2>&1 || true
-          bash tools/clusterloader2/kind-cluster.sh down --tools "$RUNNER_TEMP/tools" --work "$RUNNER_TEMP/w" || true
+          bash tools/clusterloader2/kind-cluster.sh down --tools "$RUNNER_TEMP/tools" --work "$RUNNER_TEMP/w" || echo "::warning::kind teardown failed"
           cp "$RUNNER_TEMP/w/cluster.json" "$RUNNER_TEMP/w/cluster.txt" "$RUNNER_TEMP/w/scrape.json" "results/up-$CONFIG/" 2>/dev/null || true
           sudo chown -R "$(id -u)" "$RUNNER_TEMP/w/logs" 2>/dev/null || true
           tar -C "$RUNNER_TEMP/w" -cJf "results/up-$CONFIG/logs.tar.xz" logs 2>/dev/null || true
@@ -435,13 +435,19 @@ jobs:
       - name: Compare
         env:
           NOTE: "`${{ needs.resolve.outputs.ref }}` @ `${{ needs.resolve.outputs.sha }}`, ${{ needs.resolve.outputs.nodes }} nodes, runner ubuntu-24.04, ${{ github.event_name }}"
+          CONFIGS: ${{ join(fromJSON(needs.resolve.outputs.configs), ' ') }}
+          UPSTREAM: ${{ github.event_name != 'workflow_dispatch' || inputs.upstream }}
         run: |
-          set -uo pipefail
-          for c in load density; do
-            rk=dl/cl2-rk-$c/rk-$c/result.json; up=dl/cl2-up-$c/up-$c/result.json
-            [ -s "$rk" ] || [ -s "$up" ] || continue
-            python3 -I tools/clusterloader2/cl2report.py compare --rk "$rk" --up "$up" --note "$NOTE" --out "report/$c"
-            cat "report/$c/summary.txt" >> "$GITHUB_STEP_SUMMARY"
+          set -euo pipefail
+          rc=0
+          for c in $CONFIGS; do
+            args=(--config "$c" --rk "dl/cl2-rk-$c/rk-$c/result.json")
+            if [ "$UPSTREAM" = true ]; then args+=(--up "dl/cl2-up-$c/up-$c/result.json"); fi
+            if ! python3 -I tools/clusterloader2/cl2report.py compare "${args[@]}" --note "$NOTE" --out "report/$c"; then
+              echo "::error::ClusterLoader2 $c failed or has incomplete measurements"
+              rc=1
+            fi
+            if [ -s "report/$c/summary.txt" ]; then cat "report/$c/summary.txt" >> "$GITHUB_STEP_SUMMARY"; fi
           done
           if [ -s dl/ceiling/ceiling.json ]; then
             mkdir -p report && cp dl/ceiling/ceiling.json report/
@@ -456,6 +462,7 @@ jobs:
                     f"| {s['agents_rss_mib_total']} | {s['agent_rss_mib_max']} | {s['mem_available_mib']} | {s['loadavg_1m']} |")
           PY
           fi
+          exit "$rc"
 
       - name: Upload report
         if: always()
