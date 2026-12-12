@@ -1,0 +1,33 @@
+name: MQ F-007 evidence tooling
+on:
+  push:
+    branches: [t3/mq-f007-evidence]
+permissions:
+  contents: read
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 9a6caab402774b53a81c38d0021cc8d94988b786
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Verify tooling-only diff and lints
+        run: |
+          test "$(git rev-parse HEAD)" = 9a6caab402774b53a81c38d0021cc8d94988b786
+          git diff --exit-code HEAD^ HEAD -- . ':!tools/release-candidate' ':!tools/release-artifact-qualify'
+          cargo fmt --all -- --check
+          cargo --locked xtask ci-fast --ledger conformance/ledger.toml > "$RUNNER_TEMP/ci.log" 2>&1 || { tail -100 "$RUNNER_TEMP/ci.log"; exit 1; }
+      - name: Offline recorder and package fixtures
+        env:
+          RK_QUALIFY_SKIP_MUTATION: "1"
+        run: |
+          for opt in 0 1 2; do
+            export PYTHONOPTIMIZE=$opt
+            python3 -B -m unittest discover -s tools/release-candidate -p 'test*.py'
+            python3 -B -m unittest discover -s tools/release-artifact-qualify -p 'test*.py'
+          done
