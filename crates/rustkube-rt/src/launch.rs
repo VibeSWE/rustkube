@@ -3263,9 +3263,16 @@ fn clone_device_trees(spec: &LaunchSpec, fds: Vec<OwnedFd>) -> io::Result<Vec<Ow
                     | OpenTreeFlags::OPEN_TREE_CLOEXEC,
             ),
         )?;
+        // A plugin usually passes nodes on devtmpfs. Keep their metadata
+        // read-only for verify_kernel_fs_mounts_under. This does not make
+        // device I/O read-only: the leaf's device rules govern that access.
+        let mut attrs = sys::MOUNT_ATTR_NOSUID;
+        if !spec.privileged {
+            attrs |= sys::MOUNT_ATTR_RDONLY;
+        }
         step(
             "device: harden clone",
-            sys::mount_setattr_attrs(tree.as_fd(), sys::MOUNT_ATTR_NOSUID, sys::MS_PRIVATE, false),
+            sys::mount_setattr_attrs(tree.as_fd(), attrs, sys::MS_PRIVATE, false),
         )?;
         trees.push(tree);
     }
