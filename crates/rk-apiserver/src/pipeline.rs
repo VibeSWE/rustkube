@@ -1494,8 +1494,22 @@ impl<S: KvStore> ApiPipeline<S> {
     /// GET.
     pub async fn get<K: ApiKind>(&self, ns: &str, name: &str, rv: &str) -> ApiResult<K> {
         check_item_scope::<K>(ns)?;
+        let started = std::time::Instant::now();
         self.read_barrier(rv).await?;
+        let barrier = started.elapsed();
         let (_, mut obj) = self.fetch_obj::<K>(ns, name).await?;
+        let elapsed = started.elapsed();
+        if elapsed.as_millis() > 100 && K::DEF.resource == "pods" {
+            static SLOW: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let n = SLOW.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            if n % 40 == 0 {
+                eprintln!(
+                    "RK_DIAG slow_pod_get count={n} barrier_ms={} total_ms={}",
+                    barrier.as_millis(),
+                    elapsed.as_millis()
+                );
+            }
+        }
         obj.stamp_type_meta();
         Ok(obj)
     }

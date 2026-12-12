@@ -1452,21 +1452,53 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
     /// A cached non-match is equivalent to an absent side of a selector
     /// transition. Check both sides independently, including on deletion.
     fn candidate_at(&mut self, e: &KvEntry, rev: Revision) -> Result<Option<K>, WatchItem<K>> {
+        use std::sync::atomic::AtomicU64;
+        static TOTAL: AtomicU64 = AtomicU64::new(0);
+        static FILTER: AtomicU64 = AtomicU64::new(0);
+        static SKIP: AtomicU64 = AtomicU64::new(0);
+        static LARGE: AtomicU64 = AtomicU64::new(0);
+        static DEC_US: AtomicU64 = AtomicU64::new(0);
+        let pod = TypeId::of::<K>() == TypeId::of::<rk_api_core::Pod>();
+        if pod {
+            let n = TOTAL.fetch_add(1, Ordering::Relaxed);
+            if n % 10000 == 0 {
+                eprintln!(
+                    "RK_DIAG pod sides={} node={} skipped={} oversized={} decode_us={}",
+                    n,
+                    FILTER.load(Ordering::Relaxed),
+                    SKIP.load(Ordering::Relaxed),
+                    LARGE.load(Ordering::Relaxed),
+                    DEC_US.load(Ordering::Relaxed)
+                );
+            }
+        }
         let mut fill = None;
         if let Some(filter) = &self.node_filter {
+            FILTER.fetch_add(1, Ordering::Relaxed);
+            if e.value.len() > 8192 {
+                LARGE.fetch_add(1, Ordering::Relaxed);
+            }
             if let Some(slot) = filter.slot(e) {
                 let cached = slot.lock().unwrap_or_else(PoisonError::into_inner);
                 match cached
                     .as_ref()
                     .filter(|p| p.value.as_ref() == e.value.as_ref())
                 {
-                    Some(p) if p.node != filter.required => return Ok(None),
+                    Some(p) if p.node != filter.required => {
+                        SKIP.fetch_add(1, Ordering::Relaxed);
+                        return Ok(None);
+                    }
                     Some(_) => {}
                     None => fill = Some(slot),
                 }
             }
         }
-        match decode_stored::<K>(e) {
+        let now = Instant::now();
+        let got = decode_stored::<K>(e);
+        if pod {
+            DEC_US.fetch_add(now.elapsed().as_micros() as u64, Ordering::Relaxed);
+        }
+        match got {
             Ok(mut o) => {
                 if let Some(svc) = o.service_mut() {
                     crate::alloc::default_on_read_service(svc, self.service_ip_families);

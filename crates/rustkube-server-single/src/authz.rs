@@ -2722,11 +2722,27 @@ where
         ns_prefix = [PREFIX_PODS, namespace.as_bytes(), b"/".as_slice()].concat();
         &ns_prefix
     };
+    let start = std::time::Instant::now();
+    let mut n = 0;
     for e in snap.iter_prefix(pods_prefix) {
+        n += 1;
         if let Ok(pod) = rk_wire::decode_protobuf::<Pod>(&e.value, &opts) {
             if pod.spec.node_name == node {
                 graph.upsert_pod(&pod);
             }
+        }
+    }
+    {
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static CALLS: AtomicU64 = AtomicU64::new(0);
+        static DECODE: AtomicU64 = AtomicU64::new(0);
+        static US: AtomicU64 = AtomicU64::new(0);
+        let c = CALLS.fetch_add(1, Relaxed) + 1;
+        let d = DECODE.fetch_add(n, Relaxed) + n;
+        let t = start.elapsed().as_micros() as u64;
+        let u = US.fetch_add(t, Relaxed) + t;
+        if c % 50 == 1 {
+            eprintln!("RK_DIAG snapshot calls={c} pods={d} us={u}");
         }
     }
     if all_ns {
