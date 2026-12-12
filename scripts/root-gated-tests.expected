@@ -23,6 +23,7 @@ rustkube-rt-e2e cgroup2_view_and_live_resize
 rustkube-rt-e2e cri_rotation
 rustkube-rt-e2e device_cgroup_default_deny
 rustkube-rt-e2e device_cgroup_fallback
+rustkube-rt-e2e device_cgroup_owned_query
 rustkube-rt-e2e ec1_crash_recovery
 rustkube-rt-e2e ec2_exit_codes_oom_cleanup
 rustkube-rt-e2e ec2_rootfs_identity_exec
