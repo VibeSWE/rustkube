@@ -1,0 +1,30 @@
+name: gapE r74 isolated grpcio UDS authority comparison
+on:
+  push:
+    branches: [t3/gapE-gha-verify-r74]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+      - name: Run standalone manager with grpcio 1.76.0
+        run: |
+          set -euo pipefail
+          git log -2 --oneline
+          python3 -m venv "$RUNNER_TEMP/venv"
+          source "$RUNNER_TEMP/venv/bin/activate"
+          pip install -q --only-binary=:all: grpcio==1.76.0 grpcio-tools==1.76.0 protobuf==6.33.6
+          export PYTHONPATH="$RUNNER_TEMP/grpcio"
+          mkdir -p "$PYTHONPATH"
+          for name in api.proto fakeplugin.py; do
+            git show "e4010b9353afd04c3c2a64321dd4ba2c087bac07:tools/f300-device-plugin-e2e/$name" > "$PYTHONPATH/$name"
+          done
+          cargo test --locked -p rk-device-plugin --test suite grpcio_registration_authority_ab -- --exact --nocapture

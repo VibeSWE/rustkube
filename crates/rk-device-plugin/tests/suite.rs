@@ -385,3 +385,28 @@ async fn a_stale_kubelet_socket_is_replaced_and_a_live_one_is_not() {
     assert_eq!(err.kind(), std::io::ErrorKind::AddrInUse, "{err}");
     m.shutdown().await;
 }
+
+// Diagnostic only. Both requests use the same fresh Rust manager and Python plugin.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn grpcio_registration_authority_ab() {
+    let dir = tempfile::tempdir().unwrap();
+    let m = DevicePluginManager::start(DevicePluginConfig::new(dir.path())).unwrap();
+    let mut events = m.subscribe();
+    let mut child = std::process::Command::new("python3")
+        .arg("tests/grpcio_ab.py")
+        .arg(dir.path())
+        .stdin(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let event = next_event(&mut events).await;
+    eprintln!("first manager event: {event:?}");
+    assert!(matches!(event, DevicePluginEvent::Registered { .. }));
+    eventually("grpcio devices", || {
+        m.resource("gpu.intel.com/i915")
+            .is_some_and(|v| v.allocatable() == 3)
+    })
+    .await;
+    eprintln!("Rust manager: 3 allocatable");
+    drop(child.stdin.take());
+    assert!(child.wait().unwrap().success());
+}
