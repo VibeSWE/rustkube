@@ -208,7 +208,11 @@ def node_section(i):
            f"- **Unblocks:** {ilist(unb)}",
            "", n["deliverable"], "", "Done when:"]
     out += [f"- [{'x' if n['status']=='done' else ' '}] {c}" for c in n["exit_criteria"]]
-    if n.get("notes"): out += ["", f"_Notes:_ {n['notes'].strip()}"]
+    if n.get("notes"):
+        note = n["notes"].strip()
+        resolved = n["status"] == "done" and note.upper().startswith("BLOCKED ")
+        label = "Original hold (resolved)" if resolved else "Notes"
+        out += ["", f"_{label}:_ {note}"]
     if n.get("blocked_reason"): out += ["", f"_Blocked:_ {n['blocked_reason']}"]
     if n.get("evidence"): out += ["", "_Evidence:_"] + [f"- {e}" for e in evidence_items(n)]
     return "\n".join(o for o in out if o is not None)

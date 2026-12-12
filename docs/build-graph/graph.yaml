@@ -3434,7 +3434,13 @@
   title: Round-2 ranked crate performance pass (HANDOFF items 1, 3, 4, 6-13 + G1/G2)
   phase: 3
   track: '02'
-  status: todo
+  status: in-progress
+  owner: crate-perf
+  evidence:
+  - 'The merge queue landed the ranked changes and G1/G2 in 54a7d2630. G1 adds field coverage for the existing visitor. G2 changes template hashing.'
+  - 'On wave5 through c753c9ebd, time per batch of 64 changes across 128 watchers fell from 1,009 to 777 µs and allocations fell from 171 to 141. In isolation, planning 4,096 distinct keys fell from 26.97 to 2.12 ms. These measurements cover storage only.'
+  - 'The integration checks passed in [48997539593](https://github.com/VibeSWE/rustkube/actions/runs/48997539593). [Workspace CI](https://github.com/VibeSWE/rustkube/actions/runs/48999815389) and the two high-memory suites together passed 8,968 tests across 88 packages with one skip.'
+  - 'Remaining work includes recording before/after results per ranked item and enforcing applicable allocation limits. The informer watch, kubelet memo and G2 template hash probes still allow usize::MAX at c753c9ebd.'
   depends_on:
   - perf-land-round1
   soft_after: []
@@ -3453,7 +3459,12 @@
   title: Remaining 65 workspace crates performance audit and pass
   phase: 3
   track: '02'
-  status: todo
+  status: in-progress
+  owner: crate-perf
+  evidence:
+  - 'The original inventory has 83 crates. Removing the 17 completed in round 1 leaves 66 distinct queue entries, one more than the title states. All 66 match the audit ledger. It records 32 reviews with no change, 6 non-shipping exclusions and 28 crates with implementation work.'
+  - 'All 28 implementation crates appear in the wave5 queue changes a2aca96cd and 342711e95 or their follow-ups e70748a65 and d1dc9816d. The combined workspace run on c753c9ebd passed 8,968 tests with one skip.'
+  - 'Record measured results for each optimized crate and replace the remaining estimates. For example, rk-apf still has estimates for request allocations and unbounded allocation probes in tests/alloc.rs.'
   depends_on:
   - perf-land-round1
   soft_after:
@@ -3472,8 +3483,12 @@
   title: Crate performance items pending user architectural decisions (do not schedule)
   phase: 3
   track: '01'
-  status: blocked
-  blocked_reason: 'Pending explicit user architectural decisions: (1) rk-raft-store durable-write batching (safety argument needed); (2) hardware CRC32C in rk-wal (unsafe or new dependency); (3) rk-store-api public type shrink.'
+  status: done
+  evidence:
+  - 'The user resolved all three decisions before implementation. The supervisor relayed the approvals on 2026-12-08 at 01:19 UTC. The original scheduling hold is closed.'
+  - 'Raft batching required crash proof. [4eb6e14d7](https://github.com/VibeSWE/rustkube/commit/4eb6e14d7b55f256d272832e0dec40dfc3c2fa98) includes the safety argument in ha/durability.rs. All six disposable VM phases passed on ext4 and XFS, covering forced termination, power loss at every flush prefix and three-voter soak. No votes or acknowledged writes were lost.'
+  - 'The user chose the pinned crc32c crate and approved the public type changes. [54a7d2630](https://github.com/VibeSWE/rustkube/commit/54a7d26307421e89523f8942256496547e074eee) includes crc32c 0.6.9 with fixed and randomized software comparisons, shared Arc<KvEntry> values and caller updates. WatchEvent and BatchOpResult each went from 184 to 104 bytes. KvEntry stayed at 88 bytes. cef9be6eb enforces the layout and write budgets.'
+  - 'The [release-profile server smoke test](https://github.com/VibeSWE/rustkube/actions/runs/48965713383) covered both original landings. Discovery returned 39 resources and real mTLS client operations passed in JSON, Protobuf and mixed modes.'
   depends_on: []
   soft_after:
   - perf-land-round1
