@@ -54,7 +54,7 @@ jobs:
           suite=crates/rk-apiserver/tests/suite
           sed -i -E '/^mod (common|crd|create_on_update|patch_retry|write_retry);$/b; /^mod /d' "$suite/main.rs"
           sed -i '1i#![recursion_limit = "256"]' "$suite/main.rs"
-          grep '^mod  "$suite/main.rs"
+          grep '^mod ' "$suite/main.rs"
           test "$(git diff --name-only)" = "$suite/main.rs"
           git diff --exit-code "$FIX" -- "$suite/"{common,crd,create_on_update,patch_retry,write_retry}.rs
       - name: Unchanged production code and original tests
