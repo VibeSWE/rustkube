@@ -1,0 +1,88 @@
+# Verification branch only. The checkout under test is the unmodified candidate.
+name: MQ fd-metrics
+on:
+  push:
+    branches: [t3/mq-fd-metrics]
+permissions:
+  contents: read
+env:
+  CARGO_BUILD_JOBS: "3"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+  CANDIDATE: 0b8eee38cfcbc6b9457d09fb952d780d51e98b9a
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [workspace, lint]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Check the candidate revision
+        run: test "$(git rev-parse HEAD)" = "$CANDIDATE"
+      - name: Install protobuf compiler for raft-proto
+        if: matrix.part == 'workspace'
+        run: |
+          if ! command -v protoc; then
+            sudo apt-get update -qq
+            sudo apt-get install -y protobuf-compiler
+          fi
+      - name: Check the full workspace and the changed crates
+        if: matrix.part == 'workspace'
+        run: |
+          cargo check --workspace --all-targets --locked
+          cargo clippy --locked --no-deps --all-targets -p rk-apiserver -p rustkube-rt -p rustkube-server-single -- -D warnings
+      - name: Tier-1 lint and harness checks
+        if: matrix.part == 'lint'
+        env:
+          CI_CHECK_FMT: "1"
+          CI_TIER1_PART: lint
+        run: ./scripts/ci-tier1.sh
+
+  slices:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 0b8eee38cfcbc6b9457d09fb952d780d51e98b9a
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check each integration commit
+        run: |
+          set -euo pipefail
+          for rev in 68403463b7f7642cdaa3de6eb51e343d617d7989 587b54177323b57b83374bfca161b9bb3fd38aa3 0b8eee38cfcbc6b9457d09fb952d780d51e98b9a; do
+            git checkout --quiet --detach "$rev"
+            test "$(git rev-parse HEAD)" = "$rev"
+            git log -1 --oneline
+            cargo fmt --all -- --check
+            cargo xtask ci-fast > "$RUNNER_TEMP/ci-fast.log" 2>&1 || { tail -60 "$RUNNER_TEMP/ci-fast.log"; exit 1; }
+            git diff --exit-code HEAD
+            echo "PASS $rev"
+          done
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 0b8eee38cfcbc6b9457d09fb952d780d51e98b9a
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Verify runtime and server audit tests
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          cargo test --locked -p rustkube-rt --lib --tests --no-fail-fast
+          cargo test --locked -p rustkube-server-single --lib -- audit:: 2>&1 | tee "$RUNNER_TEMP/audit.log"
+          grep -F 'request_scope_matches_upstream_clean_scope ... ok' "$RUNNER_TEMP/audit.log"
