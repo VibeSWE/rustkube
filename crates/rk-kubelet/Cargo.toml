@@ -45,6 +45,8 @@ rustix = { workspace = true, features = ["net", "process", "std"] }
 
 [dev-dependencies]
 tokio = { workspace = true, features = ["io-util", "macros", "net", "rt", "rt-multi-thread", "sync", "test-util", "time"] }
+# W5b pod-phase property test (`tests/suite/prop_phase.rs`).
+proptest.workspace = true
 
 # Mirror workspace lints with `unsafe_code = "deny"` at package level so
 # `src/lib.rs` strictly enforces `#![forbid(unsafe_code)]` while `tests/alloc.rs`

@@ -28,6 +28,7 @@ mod node_shutdown;
 mod pod_certificate;
 mod pod_os;
 mod probes;
+mod prop_phase;
 mod regressions;
 mod regressions_r10;
 mod regressions_r11;

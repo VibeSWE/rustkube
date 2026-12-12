@@ -16,6 +16,7 @@ mod csr_pin;
 mod ephemeral;
 mod fake;
 mod podgc;
+mod prop_w5b;
 mod pvexpand;
 mod regress;
 mod regress_f113;
