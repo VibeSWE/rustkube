@@ -3684,13 +3684,14 @@ async fn resolve_from_server(
     client: &RemoteClient,
     route: Option<&server_lb::ApiRoute>,
     net: Option<&default_network::NetworkPlan>,
-) -> Result<(), AgentError> {
+) -> Result<Option<rustkube_server_single::lb::PublishedLb>, AgentError> {
     // F-144: the CNI plan (CNI dirs only) decides first: only the
     // RustKube-managed default network needs the pod network policy.
     let managed = net.is_some_and(|p| p.default_network);
     let needs = cluster_settings::needed(cfg, managed);
     let netpol = cluster_settings::netpol_needed(cfg);
     let overlay_check = cluster_settings::overlay_check(cfg, managed);
+    let mut lb = None;
     let published = if needs.any() {
         let s = Box::pin(cluster_settings::fetch(
             client,
@@ -3711,7 +3712,9 @@ async fn resolve_from_server(
                 cfg.cluster_domain
             ),
         );
-        cluster_settings::take_overlay(cfg, &s, managed)
+        let overlay = cluster_settings::take_overlay(cfg, &s, managed);
+        lb = s.lb_invalid.is_none().then_some(s.lb);
+        overlay
     } else if netpol || overlay_check {
         // Only the NetworkPolicy mode (F-189) and/or the overlay identity are
         // left to read: a control plane that cannot share them keeps this
@@ -3726,7 +3729,9 @@ async fn resolve_from_server(
                 if netpol {
                     cluster_settings::apply_netpol(cfg, &s)?;
                 }
-                cluster_settings::overlay_from_read(cfg, Ok(&s), overlay_check)
+                let overlay = cluster_settings::overlay_from_read(cfg, Ok(&s), overlay_check);
+                lb = s.lb_invalid.is_none().then_some(s.lb);
+                overlay
             }
             Err(e) => {
                 if netpol {
@@ -3801,95 +3806,105 @@ async fn resolve_from_server(
             );
         }
     }
-    Ok(())
+    Ok(lb)
 }
 
-/// The control plane's layer-2 load-balancer settings (`Some` only for
-/// `--lb-mode=l2`), read once before the kubelet starts so its Lease renews
-/// fast enough for failover. A server that does not say (older, or the read
-/// fails) means no speaker on this node: its addresses stay with the other
-/// nodes, never answered twice.
-async fn lb_settings(
-    cfg: &mut AgentConfig,
-    client: &RemoteClient,
+/// A worker may have already read the ConfigMap for DNS or networking.
+/// Otherwise retry transient errors in the background until shutdown.
+#[cfg(target_os = "linux")]
+async fn lb_settings<C: RkClient>(
+    client: &C,
+    published: Option<rustkube_server_single::lb::PublishedLb>,
 ) -> Option<rustkube_server_single::lb::PublishedLb> {
     use rustkube_server_single::node_config::{NAME, NAMESPACE};
-    let cm = tokio::time::timeout(
-        Duration::from_secs(10),
-        client.get_typed::<Kube<rk_api_core::ConfigMap>>(
-            &enroll_ctx(),
+    if let Some(lb) = published {
+        return Some(lb);
+    }
+    let ctx = enroll_ctx();
+    let opts = GetOptions::default();
+    let mut backoff = Duration::from_secs(1);
+    loop {
+        let read = client.get_typed::<Kube<rk_api_core::ConfigMap>>(
+            &ctx,
             NamespaceScope::Namespaced(NAMESPACE.to_owned()),
             NAME,
-            &GetOptions::default(),
-        ),
-    )
-    .await;
-    let data = match cm {
-        Ok(Ok(cm)) => cm.0.data.unwrap_or_default(),
-        Ok(Err(e)) => {
-            rustkube_server_single::log::warn("agent", "lb_settings", e.to_string());
-            return None;
-        }
-        Err(_elapsed) => {
-            rustkube_server_single::log::warn("agent", "lb_settings", "timed out");
-            return None;
-        }
-    };
-    let lb = match rustkube_server_single::lb::published(&data) {
-        Ok(lb) => lb,
-        Err(e) => {
-            rustkube_server_single::log::warn("agent", "lb_settings", e);
-            return None;
-        }
-    };
-    if lb.mode != rk_lb::LbMode::L2 {
-        return None;
+            &opts,
+        );
+        let delay = match tokio::time::timeout(Duration::from_secs(10), read).await {
+            Ok(Ok(cm)) => {
+                return rustkube_server_single::lb::published(&cm.0.data.unwrap_or_default())
+                    .map_err(|e| rustkube_server_single::log::warn("agent", "lb_settings", e))
+                    .ok();
+            }
+            Ok(Err(e)) => {
+                rustkube_server_single::log::warn("agent", "lb_settings", e.to_string());
+                if !e.is_retryable() {
+                    return None;
+                }
+                backoff.max(Duration::from_secs(u64::from(
+                    e.retry_after_seconds().unwrap_or(0),
+                )))
+            }
+            Err(_) => {
+                rustkube_server_single::log::warn("agent", "lb_settings", "timed out");
+                backoff
+            }
+        };
+        tokio::time::sleep(delay).await;
+        backoff = (backoff * 2).min(Duration::from_secs(30));
     }
-    let timeout = lb
-        .failover_timeout
-        .unwrap_or(rk_lb::mode::DEFAULT_FAILOVER_TIMEOUT);
-    let renew = rk_lb::mode::lease_renew_interval(timeout);
-    cfg.lease_renew_interval = Some(cfg.lease_renew_interval.map_or(renew, |r| r.min(renew)));
-    rustkube_server_single::log::info(
-        "agent",
-        "lb_settings",
-        format!(
-            "mode=l2 failover_timeout={}ms lease_renew={}ms",
-            timeout.as_millis(),
-            renew.as_millis()
-        ),
-    );
-    Some(lb)
 }
 
-/// Starts the layer-2 speaker when the cluster runs `--lb-mode=l2`
-/// (`lb` is what [`lb_settings`] read; `None`: no speaker on this node).
+/// Start the speaker only after discovering L2 mode. The kubelet can
+/// register and renew normally throughout a settings outage.
 #[cfg(target_os = "linux")]
 fn spawn_lb_speaker(
+    kubelet: &AgentKubelet,
     cfg: &AgentConfig,
     client: &RemoteClient,
-    lb: Option<rustkube_server_single::lb::PublishedLb>,
-    shutdown: ShutdownSignal,
+    published: Option<rustkube_server_single::lb::PublishedLb>,
+    mut shutdown: ShutdownSignal,
 ) {
-    let Some(lb) = lb else { return };
-    drop(tokio::spawn(rustkube_server_single::lb::run_speaker(
-        client.clone(),
-        enroll_ctx(),
-        rustkube_server_single::lb::SpeakerConfig {
-            node_name: cfg.node_name.clone(),
-            pools: lb.pools,
-            interface: cfg.lb_interface.clone(),
-            failover_timeout: lb
-                .failover_timeout
-                .unwrap_or(rk_lb::mode::DEFAULT_FAILOVER_TIMEOUT),
-        },
-        shutdown,
-    )));
+    let lease = Arc::clone(match kubelet {
+        AgentKubelet::Rt(k) => k.lease(),
+        AgentKubelet::Fake(k) => k.lease(),
+    });
+    let node_name = cfg.node_name.clone();
+    let interface = cfg.lb_interface.clone();
+    let client = client.clone();
+    drop(tokio::spawn(async move {
+        let lb = tokio::select! {
+            () = shutdown.cancelled() => return,
+            lb = lb_settings(&client, published) => lb,
+        };
+        let Some(lb) = lb.filter(|lb| lb.mode == rk_lb::LbMode::L2) else {
+            return;
+        };
+        let failover_timeout = lb
+            .failover_timeout
+            .unwrap_or(rk_lb::mode::DEFAULT_FAILOVER_TIMEOUT);
+        let (tx, ready) = tokio::sync::watch::channel(false);
+        lease.track_l2_speaker(ready, rk_lb::mode::lease_renew_interval(failover_timeout));
+        Box::pin(rustkube_server_single::lb::run_speaker(
+            client,
+            enroll_ctx(),
+            rustkube_server_single::lb::SpeakerConfig {
+                node_name,
+                pools: lb.pools,
+                interface,
+                failover_timeout,
+            },
+            tx,
+            shutdown,
+        ))
+        .await;
+    }));
 }
 
 /// No layer-2 speaker off Linux (it needs `AF_PACKET`).
 #[cfg(not(target_os = "linux"))]
 fn spawn_lb_speaker(
+    _kubelet: &AgentKubelet,
     _cfg: &AgentConfig,
     _client: &RemoteClient,
     _lb: Option<rustkube_server_single::lb::PublishedLb>,
@@ -3916,14 +3931,13 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
         }
     };
     let net = default_network::plan(&cfg);
-    Box::pin(resolve_from_server(
+    let published_lb = Box::pin(resolve_from_server(
         &mut cfg,
         &client,
         route.as_ref(),
         net.as_ref(),
     ))
     .await?;
-    let lb = Box::pin(lb_settings(&mut cfg, &client)).await;
     let status = Arc::new(RotationStatus::default());
     status.set(info);
     let trigger = Arc::new(Notify::new());
@@ -4004,7 +4018,7 @@ pub async fn start_agent(mut cfg: AgentConfig) -> Result<AgentHandle, AgentError
         }
     };
     let network = default_network::spawn(&cfg, add_gate, &client, bg.signal());
-    spawn_lb_speaker(&cfg, &client, lb, bg.signal());
+    spawn_lb_speaker(&kubelet, &cfg, &client, published_lb, bg.signal());
     let node_shutdown = kubelet.arm_node_shutdown(cfg.drain_on_sleep);
     if let Some(ns) = node_shutdown.clone() {
         drop(tokio::spawn(log_node_shutdown(ns)));

@@ -9,6 +9,7 @@
 //!   `renewTime` from the injectable [`crate::clock::Clock`].
 
 use std::sync::{Mutex, PoisonError};
+use std::time::Duration;
 
 use rk_api_coordination::{Lease, LeaseSpec};
 use rk_api_meta::OwnerReference;
@@ -43,6 +44,7 @@ pub struct LeaseController {
     duration_seconds: i32,
     clock: SharedClock,
     cached: Mutex<Option<Lease>>,
+    speaker: std::sync::OnceLock<(tokio::sync::watch::Receiver<bool>, Duration)>,
 }
 
 impl LeaseController {
@@ -55,6 +57,7 @@ impl LeaseController {
             duration_seconds,
             clock,
             cached: Mutex::new(None),
+            speaker: std::sync::OnceLock::new(),
         }
     }
 
@@ -62,6 +65,21 @@ impl LeaseController {
     /// renewal rewrites the reference of an existing Lease.
     pub fn set_node_uid(&self, uid: &str) {
         uid.clone_into(&mut self.node_uid.lock().unwrap_or_else(PoisonError::into_inner));
+    }
+
+    /// Attach this node's L2 speaker once. Only the running speaker owns
+    /// the sender, so exiting also withdraws readiness on the next renewal.
+    pub fn track_l2_speaker(&self, ready: tokio::sync::watch::Receiver<bool>, every: Duration) {
+        self.speaker.get_or_init(|| (ready, every));
+    }
+
+    /// The worker can discover L2 mode after the heartbeat loop starts.
+    #[must_use]
+    pub fn renew_interval(&self, configured: Duration) -> Duration {
+        self.speaker
+            .get()
+            .filter(|(ready, _)| ready.has_changed().is_ok())
+            .map_or(configured, |(_, every)| configured.min(*every))
     }
 
     /// Last lease written (or read) by this controller.
@@ -100,6 +118,11 @@ impl LeaseController {
         lease.spec.holder_identity = Some(self.node_name.clone());
         lease.spec.lease_duration_seconds = Some(self.duration_seconds);
         lease.spec.renew_time = Some(now);
+        lease.set_l2_speaker_ready(
+            self.speaker
+                .get()
+                .is_some_and(|(ready, _)| ready.has_changed().is_ok() && *ready.borrow()),
+        );
         if lease.spec.acquire_time.is_none() {
             lease.spec.acquire_time = Some(now);
         }

@@ -136,6 +136,7 @@ fn renew(
                 if on.load(Ordering::Relaxed) {
                     server.mutate_lease(LEASE_NS, n, |l| {
                         l.spec.renew_time = Some(MicroTime::from_unix(tick, 0));
+                        l.set_l2_speaker_ready(true);
                     });
                 }
             }
@@ -151,10 +152,48 @@ async fn two_nodes(server: &FakeServer) -> BTreeMap<String, Arc<AtomicBool>> {
     let mut alive = BTreeMap::new();
     for (n, ip) in [("node-a", "203.0.113.1"), ("node-b", "203.0.113.2")] {
         server.create_obj(node(n, ip)).await;
-        server.create_obj(lease(n)).await;
+        let mut heartbeat = lease(n);
+        heartbeat.set_l2_speaker_ready(true);
+        server.create_obj(heartbeat).await;
         alive.insert(n.to_owned(), Arc::new(AtomicBool::new(true)));
     }
     alive
+}
+
+/// A healthy node lease alone does not mean the L2 speaker started.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn l2_requires_a_ready_speaker_even_while_the_node_renews() {
+    let server = FakeServer::new();
+    make_ns(&server, NS).await;
+    make_ns(&server, LEASE_NS).await;
+    server.create_obj(node("worker", "203.0.113.1")).await;
+    server.create_obj(lease("worker")).await;
+    let mut cfg = lb_config(LbMode::L2);
+    cfg.service_lb.failover_timeout = Duration::from_secs(30);
+    let h = start(&server, cfg).await;
+    server.create_obj(lb_svc("web", 80)).await;
+    eventually(&server, NS, "IP allocated", || {
+        ips(&server, "web") == ["10.9.0.10"]
+    })
+    .await;
+    assert_eq!(announcer(&server, "web"), None);
+    server.mutate_lease(LEASE_NS, "worker", |l| {
+        l.spec.renew_time = Some(MicroTime::from_unix(2, 0));
+        l.set_l2_speaker_ready(true);
+    });
+    eventually(&server, NS, "speaker ready", || {
+        announcer(&server, "web").as_deref() == Some("worker")
+    })
+    .await;
+    // An older writer renews without refreshing the readiness annotation.
+    server.mutate_lease(LEASE_NS, "worker", |l| {
+        l.spec.renew_time = Some(MicroTime::from_unix(3, 0));
+    });
+    eventually(&server, NS, "stale readiness withdrawn", || {
+        announcer(&server, "web").is_none()
+    })
+    .await;
+    stop(h).await;
 }
 
 /// Allocation, announcer failover, release on delete and reuse, and a

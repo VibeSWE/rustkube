@@ -222,6 +222,16 @@ where
         }
     }
 
+    #[cfg(target_os = "linux")]
+    fn lease(&self) -> &rk_kubelet::lease::LeaseController {
+        match self {
+            Self::Rt(k) => k.lease(),
+            Self::Fake(k, _) => k.lease(),
+            #[cfg(feature = "cri")]
+            Self::Cri(k) => k.lease(),
+        }
+    }
+
     async fn start(&self) -> Result<(), ServerError> {
         match self {
             Self::Rt(k) => Box::pin(k.start())
@@ -1780,6 +1790,8 @@ where
                 }
             };
             addons.report_netpol_degraded(&config.node_name, kubelet.health());
+            #[cfg(target_os = "linux")]
+            addons.track_lb_speaker(kubelet.lease());
             addons.hold_pod_network_until_netpol_verified(&config.node_name, kubelet.health());
             let kubelet_start_res = tokio::select! {
                 () = shutdown.cancelled() => Err(err_cancelled("startup cancelled during kubelet start")),
@@ -3662,6 +3674,8 @@ where
         )),
     }
     addons.report_netpol_degraded(&config.node_name, kubelet.health());
+    #[cfg(target_os = "linux")]
+    addons.track_lb_speaker(kubelet.lease());
     addons.hold_pod_network_until_netpol_verified(&config.node_name, kubelet.health());
     let mut backoff = DEGRADED_RETRY_INITIAL;
     let mut logged_kubelet_err = false;

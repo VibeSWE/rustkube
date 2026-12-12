@@ -1673,7 +1673,7 @@ async fn lease_loop<E: KubeletEnv>(
         let mut s = lock(&stats);
         if ok {
             s.lease_renewals += 1;
-            delay = sh.config.lease_renew_interval;
+            delay = lease.renew_interval(sh.config.lease_renew_interval);
             retry = initial_retry;
         } else {
             s.lease_failures += 1;

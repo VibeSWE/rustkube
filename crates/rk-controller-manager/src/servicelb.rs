@@ -18,7 +18,7 @@
 //!   announcing node (sticky; a rendezvous hash picks a new one only when
 //!   the current node fails), written to
 //!   [`rk_lb::svc::ANNOTATION_ANNOUNCED_BY`]. A node counts as alive while
-//!   its `kube-node-lease` Lease keeps changing, timed on this process's
+//!   its `kube-node-lease` Lease renews with a ready L2 speaker, timed on this process's
 //!   own monotonic clock (no trust in the node's wall clock).
 //! * **`node-ip`**: the addresses are the eligible nodes' own; one Service
 //!   per `(protocol, port)` cluster-wide ([`PortBook`]).
@@ -333,19 +333,17 @@ where
             .collect()
     }
 
-    /// Alive (lease advancing) and not excluded.
+    /// Only advancing leases with a ready speaker on an eligible node.
     fn announce_candidates(&self, st: &mut State, nodes: &[NodeView]) -> BTreeSet<String> {
         let now = Instant::now();
         if let Some(leases) = &self.leases {
             let mut seen = BTreeSet::new();
             for l in leases.list_all() {
-                let marker = l
-                    .spec
-                    .renew_time
-                    .as_ref()
-                    .map(ToString::to_string)
-                    .unwrap_or_default();
-                st.liveness.observe(&l.metadata.name, &marker, now);
+                let Some(marker) = l.l2_speaker_renewal() else {
+                    st.liveness.forget(&l.metadata.name);
+                    continue;
+                };
+                st.liveness.observe(&l.metadata.name, marker, now);
                 seen.insert(l.metadata.name.clone());
             }
             for gone in st.liveness.alive(now).difference(&seen) {

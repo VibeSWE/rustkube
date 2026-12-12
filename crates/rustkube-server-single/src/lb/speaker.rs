@@ -125,6 +125,7 @@ pub async fn run_speaker<C>(
     client: C,
     request: RequestContext,
     cfg: SpeakerConfig,
+    ready: tokio::sync::watch::Sender<bool>,
     mut shutdown: ShutdownSignal,
 ) where
     C: RkClient + Clone + 'static,
@@ -205,7 +206,9 @@ pub async fn run_speaker<C>(
         };
         let lease = lease_marker(read, TICK).await;
         let quiet = fence.update(lease, Instant::now(), window);
-        let want = if quiet || !factory.all_synced() {
+        let active = !quiet && factory.all_synced();
+        ready.send_replace(active);
+        let want = if !active {
             BTreeSet::new()
         } else {
             let all = lister.list_all();
@@ -226,6 +229,7 @@ pub async fn run_speaker<C>(
             current = want;
         }
     }
+    drop(ready);
     responder.stop();
     handle.shutdown();
     log::info("lb-speaker", "stopped", String::new());

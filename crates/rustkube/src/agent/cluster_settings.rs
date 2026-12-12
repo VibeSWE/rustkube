@@ -439,6 +439,50 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn l2_settings_retry_a_transient_read_and_reuse_published_values() {
+        use rk_client_api::{
+            ClientError, ContentFormat, ObjectRef, RawObject, ResourceObject as _,
+        };
+        use rustkube_server_single::lb::{KEY_LB_MODE, KEY_LB_POOLS};
+
+        let client = rk_client_api::mock::MockClient::new();
+        let target = ObjectRef::new(
+            Kube::<ConfigMap>::gvr(),
+            NamespaceScope::Namespaced(NAMESPACE.to_owned()),
+            NAME,
+        );
+        let mut cm = ConfigMap::default();
+        cm.metadata.name = NAME.to_owned();
+        cm.metadata.namespace = NAMESPACE.to_owned();
+        cm.data = Some(std::collections::BTreeMap::from([
+            (KEY_LB_MODE.to_owned(), "l2".to_owned()),
+            (
+                KEY_LB_POOLS.to_owned(),
+                "default=10.9.0.10-10.9.0.11".to_owned(),
+            ),
+        ]));
+        let body = Kube::new(cm)
+            .encode(ContentFormat::Protobuf)
+            .expect("encode");
+        client
+            .seed_object(&target, RawObject::from_body(body))
+            .expect("seed");
+        client.inject_error(
+            target.api_path().expect("path"),
+            ClientError::transport("reset"),
+        );
+        let lb = crate::agent::lb_settings(&client, None)
+            .await
+            .expect("retry");
+        assert_eq!(client.recorded_calls().len(), 2);
+        assert_eq!(lb.mode, rk_lb::LbMode::L2);
+        let cached = crate::agent::lb_settings(&client, Some(lb.clone())).await;
+        assert_eq!(cached, Some(lb));
+        assert_eq!(client.recorded_calls().len(), 2);
+    }
+
     fn published() -> NodeClusterConfig {
         let mut data = std::collections::BTreeMap::new();
         for (k, v) in [

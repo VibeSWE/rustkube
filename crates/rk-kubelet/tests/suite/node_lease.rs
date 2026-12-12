@@ -195,6 +195,35 @@ fn ctx() -> RequestContext {
 }
 
 #[tokio::test]
+async fn lease_advertises_only_a_live_ready_speaker() {
+    let clock = ManualClock::new(base_wall());
+    let shared: SharedClock = Arc::new(clock.clone());
+    let api = FakeApiServer::new(Arc::clone(&shared));
+    let lc = LeaseController::new(NODE, 40, shared);
+    let (tx, rx) = tokio::sync::watch::channel(false);
+    let normal = Duration::from_secs(10);
+    let fast = Duration::from_secs(2);
+    assert_eq!(lc.renew_interval(normal), normal);
+    lc.track_l2_speaker(rx, fast);
+    assert_eq!(lc.renew_interval(normal), fast);
+    assert_eq!(lc.renew_interval(fast / 2), fast / 2);
+    let ready = || lc.cached().expect("lease").l2_speaker_renewal().is_some();
+    lc.renew(&api, &ctx()).await.expect("create");
+    assert!(!ready());
+    for active in [true, false, true] {
+        clock.advance(Duration::from_secs(10));
+        tx.send_replace(active);
+        lc.renew(&api, &ctx()).await.expect("renew");
+        assert_eq!(ready(), active);
+    }
+    drop(tx);
+    assert_eq!(lc.renew_interval(normal), normal);
+    clock.advance(Duration::from_secs(10));
+    lc.renew(&api, &ctx()).await.expect("speaker exited");
+    assert!(!ready());
+}
+
+#[tokio::test]
 async fn lease_conflict_refetches_and_missing_lease_is_recreated() {
     let clock = ManualClock::new(base_wall());
     let shared: SharedClock = Arc::new(clock.clone());

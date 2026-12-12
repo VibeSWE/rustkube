@@ -73,7 +73,7 @@ where
     netpol: Option<Box<crate::netpol_addon::NetpolRuntime>>,
     /// This node's layer-2 load-balancer speaker (`--lb-mode=l2`).
     #[cfg(target_os = "linux")]
-    lb_speaker: Option<(ShutdownController, JoinHandle<()>)>,
+    lb_speaker: Option<LbSpeaker>,
 }
 
 impl<S: KvStore + 'static> Default for Addons<S>
@@ -113,6 +113,14 @@ where
             netpol: None,
             #[cfg(target_os = "linux")]
             lb_speaker: None,
+        }
+    }
+
+    /// Attach the local speaker before the kubelet's first lease renewal.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn track_lb_speaker(&self, lease: &rk_kubelet::lease::LeaseController) {
+        if let Some(speaker) = &self.lb_speaker {
+            lease.track_l2_speaker(speaker.ready.clone(), speaker.every);
         }
     }
 
@@ -345,9 +353,9 @@ where
             log::info("controller-manager", "stopped", "");
         }
         #[cfg(target_os = "linux")]
-        if let Some((stop, task)) = self.lb_speaker.take() {
-            stop.shutdown();
-            let _joined = task.await;
+        if let Some(speaker) = self.lb_speaker.take() {
+            speaker.stop.shutdown();
+            let _joined = speaker.task.await;
         }
         #[cfg(target_os = "linux")]
         if let Some(np) = self.netpol.take() {
@@ -929,13 +937,21 @@ mod socket_lb_cgroup_tests {
     }
 }
 
+#[cfg(target_os = "linux")]
+struct LbSpeaker {
+    every: std::time::Duration,
+    stop: ShutdownController,
+    task: JoinHandle<()>,
+    ready: tokio::sync::watch::Receiver<bool>,
+}
+
 /// Starts this node's layer-2 speaker as the node itself (it reads Services
 /// and its own Lease, what any node may).
 #[cfg(target_os = "linux")]
 fn start_lb_speaker<S: KvStore + 'static>(
     config: &ServerConfig,
     loopback: &AuditingLoopback<S>,
-) -> Result<(ShutdownController, JoinHandle<()>), ServerError>
+) -> Result<LbSpeaker, ServerError>
 where
     S::Watch: 'static,
 {
@@ -948,11 +964,18 @@ where
         failover_timeout: config.lb.failover_timeout,
     };
     let stop = ShutdownController::new();
+    let (tx, ready) = tokio::sync::watch::channel(false);
     let task = tokio::spawn(crate::lb::run_speaker(
         loopback.clone(),
         rk_client_api::RequestContext::new(identity),
         speaker,
+        tx,
         stop.signal(),
     ));
-    Ok((stop, task))
+    Ok(LbSpeaker {
+        every: rk_lb::mode::lease_renew_interval(config.lb.failover_timeout),
+        stop,
+        task,
+        ready,
+    })
 }
