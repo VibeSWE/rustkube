@@ -243,15 +243,15 @@ class E2E:
         r = wait_until(lambda: self.node_res() == ("3", "3"), 180)
         return [] if r else [f"capacity/allocatable never ('3','3') within 180 s: {self.node_res()}"]
 
-    def device_policy(self, cid, a, b):
+    def device_policy(self, uid, cid, a, b):
         # Resolve the live payload by its API container ID. The observer independently
         # verifies the leaf name, membership, loop identities and both backing files.
         pattern = rf"RK rt started id={re.escape(cid)} pid=(\d+) "
         starts = self.v.tail(self.v.rt_log, 2, pattern)
-        if not cid or len(starts) != 1:
+        if not uid or not cid or len(starts) != 1:
             return [f"cannot identify one live main container for {cid!r}"]
         pid = int(re.search(pattern, starts[0]).group(1))
-        args = [f294.CG_BASE, pid, cid, self.v.work, [(*a, MARK_A), (*b, MARK_B)]]
+        args = [f294.CG_BASE, pid, uid, cid, self.v.work, [(*a, MARK_A), (*b, MARK_B)]]
         try:
             result = subprocess.run([sys.executable, "-I", os.path.join(HERE, "device_probe.py"),
                                      json.dumps(args)], timeout=15, capture_output=True, text=True)
@@ -308,7 +308,7 @@ class E2E:
         if not has("F300 SIB mknod=OK") or not any(
                 ln.startswith("F300 SIB open=FAIL") and "Permission denied" in ln for ln in sib):
             r2.append(f"expected mknod then EACCES on nodev /dev: {sib}")
-        r2.extend(self.device_policy(f294.cid_of(cs), a, b))
+        r2.extend(self.device_policy(p.get("metadata", {}).get("uid"), f294.cid_of(cs), a, b))
         mi = [ln for ln in lines if ln.startswith("F300 mi ") and f" {BY_PATH} " in ln]
         if not mi or not re.search(r"(^|,)ro(,|$)", mi[-1].split()[7] if len(
                 mi[-1].split()) > 7 else ""):

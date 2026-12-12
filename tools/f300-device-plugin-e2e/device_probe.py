@@ -30,14 +30,19 @@ def check_open(dev, marker):
     return "OK"
 
 
-def observe(base, pid, cid, work, devices):
+def observe(base, pid, uid, cid, work, devices):
+    require(pid > 0 and re.fullmatch(r"[a-zA-Z0-9._-]+", uid), "invalid PID or pod UID")
     require(re.fullmatch(r"[a-zA-Z0-9._-]+", cid), "missing or invalid container ID")
     cgroup = Path(f"/proc/{pid}/cgroup")
     target = cgroup.read_text()
     require(target.startswith("0::/") and len(target.splitlines()) == 1, "expected unified cgroup")
     leaf = Path("/sys/fs/cgroup") / target.strip().removeprefix("0::/")
-    require(leaf.parent.parent == Path(base) / "rustkube" and leaf.parent.name.startswith("pod-")
-            and leaf.name == f"ctr-{cid}", f"wrong leaf for {cid}: {leaf}")
+    # --rt-cgroup-parent contains one private subtree per managed runtime instance.
+    instance = leaf.parent.parent
+    require(instance.parent == Path(base) / "rustkube"
+            and re.fullmatch(r"rk-managed-[1-9][0-9]*-[0-9a-f]{32}", instance.name)
+            and leaf.parent.name == f"pod-{uid}" and leaf.name == f"ctr-{cid}",
+            f"wrong leaf for pod {uid}, container {cid}: {leaf}")
     membership = leaf / "cgroup.procs"
     require(str(pid) in membership.read_text().split(), "container process not in the leaf")
     require(Path("/proc/self/cgroup").read_text() != target, "observer already in target")
