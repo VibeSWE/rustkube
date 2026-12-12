@@ -400,7 +400,7 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
         self.push_str("# HELP ")?;
         self.push_str(header_name)?;
         self.push_ascii(b' ')?;
-        self.write_escaped_help(help)?;
+        self.write_escaped(help, self.format == Format::OpenMetrics100)?;
         self.push_ascii(b'\n')?;
 
         self.push_str("# TYPE ")?;
@@ -563,7 +563,7 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
             first = false;
             self.push_str(k)?;
             self.push_str("=\"")?;
-            self.write_escaped_label_value(v)?;
+            self.write_escaped(v, true)?;
             self.push_ascii(b'"')?;
         }
         if let Some((k, v)) = extra {
@@ -572,53 +572,29 @@ impl<'a, S: FlushSink> MetricWriter<'a, S> {
             }
             self.push_str(k)?;
             self.push_str("=\"")?;
-            self.write_escaped_label_value(v)?;
+            self.write_escaped(v, true)?;
             self.push_ascii(b'"')?;
         }
         self.push_ascii(b'}')
     }
 
-    fn write_escaped_help(&mut self, s: &str) -> Result<(), S::Error> {
-        let escape_quote = self.format == Format::OpenMetrics100;
-        let bytes = s.as_bytes();
-        let mut start = 0usize;
-        for (i, &b) in bytes.iter().enumerate() {
-            let esc = match b {
-                b'\\' => "\\\\",
-                b'"' if escape_quote => "\\\"",
-                b'\n' => "\\n",
-                _ => continue,
+    fn write_escaped(&mut self, s: &str, escape_quote: bool) -> Result<(), S::Error> {
+        // Keep each run on UTF-8 boundaries even when it spans a buffer flush.
+        for part in s.split_inclusive(['\\', '\n', '"']) {
+            let (run, escaped) = if let Some(run) = part.strip_suffix('\\') {
+                (run, "\\\\")
+            } else if let Some(run) = part.strip_suffix('\n') {
+                (run, "\\n")
+            } else if let Some(run) = part.strip_suffix('"').filter(|_| escape_quote) {
+                (run, "\\\"")
+            } else {
+                self.push_str(part)?;
+                continue;
             };
-            if start < i {
-                self.push_str(&s[start..i])?;
+            if !run.is_empty() {
+                self.push_str(run)?;
             }
-            self.push_str(esc)?;
-            start = i + 1;
-        }
-        if start < bytes.len() {
-            self.push_str(&s[start..])?;
-        }
-        Ok(())
-    }
-
-    fn write_escaped_label_value(&mut self, s: &str) -> Result<(), S::Error> {
-        let bytes = s.as_bytes();
-        let mut start = 0usize;
-        for (i, &b) in bytes.iter().enumerate() {
-            let esc = match b {
-                b'\\' => "\\\\",
-                b'"' => "\\\"",
-                b'\n' => "\\n",
-                _ => continue,
-            };
-            if start < i {
-                self.push_str(&s[start..i])?;
-            }
-            self.push_str(esc)?;
-            start = i + 1;
-        }
-        if start < bytes.len() {
-            self.push_str(&s[start..])?;
+            self.push_str(escaped)?;
         }
         Ok(())
     }
@@ -696,7 +672,7 @@ fn labels_upper_bound(labels: &[(&str, &str)], extra: Option<(&str, &str)>) -> u
 }
 
 /// Appends `s` with `\`, newline and (when `escape_quote`) `"` escaped: the direct-render
-/// twin of `MetricWriter::write_escaped_label_value` / `write_escaped_help`.
+/// twin of `MetricWriter::write_escaped`.
 #[inline]
 fn put_escaped(buf: &mut Vec<u8>, s: &str, escape_quote: bool) {
     let bytes = s.as_bytes();

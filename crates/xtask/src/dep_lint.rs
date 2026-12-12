@@ -725,6 +725,8 @@ fn aws_lc_properly_fips_gated(pkg: &Package) -> bool {
 /// It also enforces [`RuleId::LintMirrorDrift`]: every workspace member whose
 /// `Cargo.toml` carries its own `[lints.*]` tables must mirror `[workspace.lints]`
 /// exactly, except that `unsafe_code` may be `"deny"` instead of `"forbid"`.
+/// A member with neither its own tables nor `[lints] workspace = true` is also
+/// reported, since it would build with none of the workspace lints.
 pub fn check_metadata(metadata: &CargoMetadata) -> Result<LintReport, String> {
     let Some(ref ws_root) = metadata.workspace_root else {
         return check_metadata_with_hot_crates(metadata, None);
@@ -753,11 +755,17 @@ pub fn check_metadata(metadata: &CargoMetadata) -> Result<LintReport, String> {
         }
         let crate_raw = fs::read_to_string(path)
             .map_err(|err| format!("failed to read crate manifest `{path}`: {err}"))?;
-        let drift = lint_mirror_drift(
-            &ws_lints,
-            &parse_lint_tables(&crate_raw, "lints"),
-            lint_mirror_exemptions(&pkg.name),
-        );
+        let crate_lints = parse_lint_tables(&crate_raw, "lints");
+        if crate_lints.is_empty() && !ws_lints.is_empty() && !inherits_workspace_lints(&crate_raw) {
+            report.violations.push(Violation {
+                rule: RuleId::LintMirrorDrift,
+                crate_name: pkg.name.clone(),
+                message: "no `[lints]` table: the crate silently skips `[workspace.lints]`; add `[lints] workspace = true`".to_owned(),
+                path: Vec::new(),
+            });
+            continue;
+        }
+        let drift = lint_mirror_drift(&ws_lints, &crate_lints, lint_mirror_exemptions(&pkg.name));
         if !drift.is_empty() {
             report.violations.push(Violation {
                 rule: RuleId::LintMirrorDrift,
@@ -805,6 +813,43 @@ pub fn parse_lint_tables(cargo_toml: &str, prefix: &str) -> BTreeMap<String, Str
     out
 }
 
+/// Whether a member manifest opts into `[workspace.lints]`, in any of the
+/// spellings Cargo accepts: a `[lints]` table with `workspace = true`, a
+/// top-level `lints.workspace = true`, or `lints = { workspace = true }`.
+///
+/// A manifest with neither this nor its own `[lints.<tool>]` tables silently
+/// compiles with rustc/clippy defaults (see [`check_metadata`]).
+#[must_use]
+fn inherits_workspace_lints(cargo_toml: &str) -> bool {
+    let mut in_lints = false;
+    let mut top_level = true;
+    for raw_line in cargo_toml.lines() {
+        let line = crate::perf_lint::strip_toml_comment(raw_line).trim();
+        if let Some(header) = line.strip_prefix('[').and_then(|h| h.strip_suffix(']')) {
+            in_lints = header.trim() == "lints";
+            top_level = false;
+            continue;
+        }
+        let Some((k, v)) = line.split_once('=') else {
+            continue;
+        };
+        let (key, value) = (k.trim(), v.trim());
+        if in_lints && key == "workspace" {
+            return value == "true";
+        }
+        if top_level && key.starts_with("lints") {
+            let compact: String = line.chars().filter(|c| !c.is_whitespace()).collect();
+            if matches!(
+                compact.as_str(),
+                "lints.workspace=true" | "lints={workspace=true}"
+            ) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 /// Pre-existing lint-mirror drift, tolerated per crate until the code is cleaned up
 /// (ratchet: a NEW missing lint still fails, and an entry whose lint is now present
 /// fails as stale, so this list can only shrink).
@@ -840,7 +885,8 @@ pub fn lint_mirror_exemptions(crate_name: &str) -> &'static [&'static str] {
 /// Differences between a crate-local lint mirror and `[workspace.lints]`.
 ///
 /// Returns an empty list when `krate` is empty (the crate inherits with
-/// `[lints] workspace = true`, or declares no lints) or matches exactly, with the
+/// `[lints] workspace = true`, or declares no lints; [`check_metadata`] reports the
+/// latter separately) or matches exactly, with the
 /// single allowed deviation `rust.unsafe_code = "deny"`. Lints listed in `exempt`
 /// may be missing; an exempt lint that is present reports a stale exemption.
 #[must_use]
@@ -1436,6 +1482,79 @@ mod tests {
             ["clippy.disallowed_methods"]
         );
         assert!(lint_mirror_exemptions("rk-wal").is_empty());
+    }
+
+    #[test]
+    fn inherits_workspace_lints_accepts_cargo_spellings_only() {
+        assert!(inherits_workspace_lints(
+            "[package]\nname = \"x\"\n\n[lints]\nworkspace = true # inherit\n"
+        ));
+        assert!(inherits_workspace_lints(
+            "lints.workspace = true\n[package]\nname = \"x\"\n"
+        ));
+        assert!(inherits_workspace_lints(
+            "lints = { workspace = true }\n[package]\nname = \"x\"\n"
+        ));
+        // No table at all, or `workspace = true` under some other table.
+        assert!(!inherits_workspace_lints(
+            "lints = { otherworkspace = true }"
+        ));
+        assert!(!inherits_workspace_lints("[package]\nname = \"x\"\n"));
+        assert!(!inherits_workspace_lints(
+            "[dependencies]\nserde = { workspace = true }\n[package]\nversion.workspace = true\n"
+        ));
+        assert!(!inherits_workspace_lints("[lints]\n# workspace = true\n"));
+        assert!(!inherits_workspace_lints("[lints]\nworkspace = false\n"));
+    }
+
+    #[test]
+    fn member_without_lints_table_is_lint_mirror_drift() {
+        let dir = std::env::temp_dir().join(format!("rk-dep-lint-no-lints-{}", std::process::id()));
+        fs::create_dir_all(dir.join("bare")).unwrap();
+        fs::create_dir_all(dir.join("inherit")).unwrap();
+        fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"bare\", \"inherit\"]\n[workspace.lints.clippy]\ntodo = \"deny\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("bare/Cargo.toml"),
+            "[package]\nname = \"rk-bare\"\n",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("inherit/Cargo.toml"),
+            "[package]\nname = \"rk-inherit\"\n[lints]\nworkspace = true\n",
+        )
+        .unwrap();
+        let mut g = MockGraph::new();
+        g.add_pkg("rk-bare", true, &[], &[], &[]);
+        g.add_pkg("rk-inherit", true, &[], &[], &[]);
+        let mut metadata = g.build();
+        for pkg in &mut metadata.packages {
+            let sub = if pkg.name == "rk-bare" {
+                "bare"
+            } else {
+                "inherit"
+            };
+            pkg.manifest_path = Some(
+                dir.join(sub)
+                    .join("Cargo.toml")
+                    .to_string_lossy()
+                    .into_owned(),
+            );
+        }
+        metadata.workspace_root = Some(dir.to_string_lossy().into_owned());
+        let report = check_metadata(&metadata).unwrap();
+        drop(fs::remove_dir_all(&dir));
+        let drift: Vec<&Violation> = report
+            .violations
+            .iter()
+            .filter(|v| v.rule == RuleId::LintMirrorDrift)
+            .collect();
+        assert_eq!(drift.len(), 1, "{drift:?}");
+        assert_eq!(drift[0].crate_name, "rk-bare");
+        assert!(drift[0].message.contains("add `[lints] workspace = true`"));
     }
 
     #[test]

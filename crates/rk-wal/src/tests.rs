@@ -277,7 +277,7 @@ fn decode_rejects_every_class_of_bad_frame() {
     );
     assert_eq!(decode_frame(&good[..100], exp), Err(FrameError::Truncated));
     // Over-cap frame_len is a structural error even with a matching payload_len.
-    let mut big = good.clone();
+    let mut big = good;
     big[32..36].copy_from_slice(&((MAX_FRAME_BYTES) as u32).to_le_bytes());
     big[40..44].copy_from_slice(&((MAX_FRAME_BYTES + BLOCK) as u32).to_le_bytes());
     assert_eq!(decode_frame(&big, exp), Err(FrameError::BadLength));
