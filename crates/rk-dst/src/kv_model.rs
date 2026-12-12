@@ -31,8 +31,8 @@
 //! * **`Delete`**: succeeds iff key exists (and matches optional
 //!   `precondition_rv` + returned pre-delete RV/value), removing the key and
 //!   advancing `state.rev`; returns `NotFound` (`404`) iff absent; returns
-//!   `Conflict` (`409`) iff `precondition_rv` mismatched (or overlapping
-//!   concurrent `Delete` race).
+//!   `Conflict` (`409`) for an RV or UID mismatch or a concurrent deletion
+//!   race. A legacy retry-exhaustion conflict requires explicit opt-in.
 //! * **`Unknown` outcomes** (e.g. `CommittedThenError` / `500` / `503` /
 //!   timeout / leader failover): non-deterministic transition allowing both
 //!   uncommitted and committed branches, with extended late-commit horizon
@@ -1022,9 +1022,8 @@ pub struct KvModel {
     /// `op.id -> rv` for requests whose precondition was taken from an
     /// observation at `rv` (see [`KvModel::with_observation_floors`]).
     observation_floors: BTreeMap<usize, u64>,
-    /// How many times in a row the server retries a `Delete` whose
-    /// read-then-CAS lost against a concurrent write before answering
-    /// `409 Conflict` (0 = it never gives up).
+    /// Lost CAS rounds required to explain a legacy retry-exhaustion
+    /// `409 Conflict` (zero disables this explanation).
     delete_retry_budget: usize,
     /// `Delete(precondition_rv: None) -> Conflict` operations that could
     /// potentially reach `delete_retry_budget` overlapping commits, tracked
@@ -1032,14 +1031,10 @@ pub struct KvModel {
     tracked_retry_conflicts: Vec<TrackedRetryConflict>,
 }
 
-/// Number of consecutive lost read-then-CAS rounds after which the RustKube
-/// API server gives up on a `DELETE` and answers `409 Conflict` although every
-/// precondition of the request still holds (`MAX_RETRIES` in `rk-apiserver`'s
-/// request pipeline; pinned by the `r5_p0_3_*` integration test). Stock
-/// `kube-apiserver` retries such a delete without bound and never produces
-/// this answer, so the default only ever widens what is accepted from a
-/// server that documents a retry budget.
-pub const DEFAULT_DELETE_RETRY_BUDGET: usize = 16;
+/// By default lost CAS rounds never justify a `409` on their own. RustKube
+/// reports exhausted retries as `504 Timeout` (F-308), an ambiguous outcome
+/// to the HTTP client. This is a conflict allowance, not a timeout limit.
+pub const DEFAULT_DELETE_RETRY_BUDGET: usize = 0;
 
 impl Default for KvModel {
     fn default() -> Self {
@@ -1143,8 +1138,8 @@ impl KvModel {
 
     /// Sets how many consecutive lost read-then-CAS rounds make the server
     /// under test give up on a `Delete` with `409 Conflict` (see
-    /// [`DEFAULT_DELETE_RETRY_BUDGET`]). `0` declares a server that never
-    /// gives up: a `Conflict` for a `Delete` without a resourceVersion
+    /// [`DEFAULT_DELETE_RETRY_BUDGET`]). With `0`, a `Conflict` for a
+    /// `Delete` without a resourceVersion
     /// precondition is then accepted only when its UID precondition names an
     /// incarnation that is gone.
     #[must_use]
@@ -1250,10 +1245,8 @@ impl KvModel {
     /// `Delete` without a resourceVersion precondition (`precondition_rv: None`):
     ///
     /// Applies **iff**:
-    /// 1. `self.delete_retry_budget > 0` (the server under test has a bounded
-    ///    read-then-CAS retry loop, e.g. `DEFAULT_DELETE_RETRY_BUDGET = 16` for
-    ///    `rk-apiserver`; `0` for stock `kube-apiserver` which retries without
-    ///    bound); AND
+    /// 1. `self.delete_retry_budget > 0` (explicit opt-in for a server
+    ///    returning `409` after a fixed number of lost CAS rounds); AND
     /// 2. The **same Porcupine witness** (`state`) has actually committed at
     ///    least `self.delete_retry_budget` distinct `Update`/`Delete` operations
     ///    on the same key inside `[op.call, op.return_]` (not merely overlapping
@@ -5216,6 +5209,8 @@ mod tests {
         assert!(res.is_linearizable(), "{res:?}");
     }
 
+    const LEGACY_DELETE_CONFLICT_ROUNDS: usize = 16;
+
     // R5 finding 3: a server with a bounded read-then-CAS retry loop may
     // answer 409 to a Delete whose preconditions all hold, but only after
     // losing that many rounds to overlapping writes of the same key.
@@ -5254,22 +5249,24 @@ mod tests {
             let model = model.with_history_hints(ops, &[]);
             check_operations(&model, ops, &CheckConfig::default())
         };
-        let budget = u64::try_from(DEFAULT_DELETE_RETRY_BUDGET).unwrap();
+        let budget = u64::try_from(LEGACY_DELETE_CONFLICT_ROUNDS).unwrap();
 
-        // Reviewer history: every retry round lost to an overlapping Update.
+        // Even 16 overlapping Updates cannot justify this with today's default.
         let res = check(&history(budget), None);
+        assert!(res.is_illegal(), "{res:?}");
+        let legacy = Some(LEGACY_DELETE_CONFLICT_ROUNDS);
+        let res = check(&history(budget), legacy);
         assert!(
             res.is_linearizable(),
             "{budget} overlapping writes exhaust the server's retries: {res:?}"
         );
         // One write short cannot make the server give up.
-        let res = check(&history(budget - 1), None);
+        let res = check(&history(budget - 1), legacy);
         assert!(res.is_illegal(), "{res:?}");
         // A quiet key: the unexplained UID-only 409 stays a violation.
-        let res = check(&history(0), None);
+        let res = check(&history(0), legacy);
         assert!(res.is_illegal(), "{res:?}");
-        // A server declared to retry without bound (stock kube-apiserver)
-        // never produces this answer, however busy the key was.
+        // Explicit zero also rejects a retry-only 409.
         let res = check(&history(budget), Some(0));
         assert!(res.is_illegal(), "{res:?}");
         // A smaller declared budget is honoured.
@@ -5297,6 +5294,7 @@ mod tests {
             ));
         }
         let model = KvModel::with_initial(2, initial.clone())
+            .with_delete_retry_budget(LEGACY_DELETE_CONFLICT_ROUNDS)
             .with_incarnation_guards([(0, 2 + budget)].into())
             .with_history_hints(&ops, &[]);
         let res = check_operations(&model, &ops, &CheckConfig::default());
@@ -5364,7 +5362,7 @@ mod tests {
                 rv: 2,
             },
         );
-        let budget = u64::try_from(DEFAULT_DELETE_RETRY_BUDGET).unwrap();
+        let budget = u64::try_from(LEGACY_DELETE_CONFLICT_ROUNDS).unwrap();
         let mut ops = vec![r4_op(0, r4_delete("x", None), 100, KvOutput::Conflict, 900)];
         for i in 0..budget {
             // Every Update expects stale RV 1 against live x@2 and returns Unknown.
@@ -5389,6 +5387,7 @@ mod tests {
             1_010,
         ));
         let model = KvModel::with_initial(2, initial)
+            .with_delete_retry_budget(LEGACY_DELETE_CONFLICT_ROUNDS)
             .with_incarnation_guards([(0, 2)].into())
             .with_history_hints(&ops, &[]);
         let res = check_operations(&model, &ops, &CheckConfig::default());

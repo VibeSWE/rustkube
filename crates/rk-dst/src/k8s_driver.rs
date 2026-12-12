@@ -275,8 +275,8 @@ pub struct DriverConfig {
     pub ambiguous_create_wait: Duration,
     /// Consecutive lost read-then-CAS rounds after which the server under
     /// test answers `409 Conflict` to a `Delete` whose preconditions hold
-    /// (see [`KvModel::with_delete_retry_budget`]); `0` for a server that
-    /// retries without bound, such as stock `kube-apiserver`.
+    /// (see [`KvModel::with_delete_retry_budget`]). Zero for both RustKube
+    /// and stock `kube-apiserver`, where a timeout is not a conflict.
     pub delete_retry_budget: usize,
     /// Porcupine checker budget configuration. Its timeout covers watch
     /// validation and history-hint construction as well as the search.
@@ -2520,19 +2520,22 @@ async fn delete_proven_object(
             ),
             Ok(_) => return Ok(()),
             Err(e) if e.is_not_found() => return Ok(()),
-            Err(e) if e.is_conflict() => {
-                // A 409 is the UID precondition failing (our object is gone
-                // and another holds the name) OR the server giving up on a
-                // contended delete while our object is still live. Only a
-                // read can tell the two apart; validate `(key, cur_rv)` before
-                // accepting any replacement UID (R10 P1-5).
+            Err(e) if e.is_conflict() || e.status_code() == Some(504) => {
+                // A timeout leaves the outcome unknown. A conflict can mean
+                // a replacement UID or a legacy server exhausting retries.
+                // Verify ownership before retrying or declaring success.
+                let status = if e.is_conflict() {
+                    "409 Conflict"
+                } else {
+                    "504 Timeout"
+                };
                 match live_object_uid(admin_client, ctx, &target).await {
                     Ok(None) => return Ok(()),
                     Ok(Some((cur_uid, cur_rv))) => {
                         if let Err(detail) = shared.observe_version_uid(key, cur_rv, &cur_uid) {
                             (
                                 format!(
-                                    "delete {key:?} (uid={uid}) answered 409 Conflict and follow-up read contradicted UID: {detail}"
+                                    "delete {key:?} (uid={uid}) answered {status} and follow-up read contradicted UID: {detail}"
                                 ),
                                 false,
                             )
@@ -2541,7 +2544,7 @@ async fn delete_proven_object(
                         } else {
                             (
                                 format!(
-                                    "delete {key:?} (uid={uid}) answered 409 Conflict while that UID is still live: {e}"
+                                    "delete {key:?} (uid={uid}) answered {status} while that UID is still live: {e}"
                                 ),
                                 true,
                             )
@@ -2549,7 +2552,7 @@ async fn delete_proven_object(
                     }
                     Err(read_err) => (
                         format!(
-                            "delete {key:?} (uid={uid}) answered 409 Conflict and the follow-up read failed: {read_err}"
+                            "delete {key:?} (uid={uid}) answered {status} and the follow-up read failed: {read_err}"
                         ),
                         !is_hard_client_error(&read_err)
                             && read_err.kind() != ClientErrorKind::Codec,
