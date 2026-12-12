@@ -154,7 +154,12 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq protobuf-compiler >/dev/null
+          # Reproduce the native compiler and startup objects used for RC14.
+          gcc_version='13.3.0-6ubuntu2~24.04.2'
+          apt-cache policy gcc-13 gcc-13-x86-64-linux-gnu libgcc-13-dev
+          sudo apt-get install -y -qq protobuf-compiler "gcc-13=$gcc_version" "gcc-13-x86-64-linux-gnu=$gcc_version" "libgcc-13-dev=$gcc_version" >/dev/null
+          gcc --version | head -1
+          dpkg-query -W gcc-13 gcc-13-x86-64-linux-gnu libgcc-13-dev libc6-dev
           curl -sSf https://sh.rustup.rs | sudo -H sh -s -- -y -q --profile minimal --default-toolchain "$RC_RUSTC"
           sudo -H /root/.cargo/bin/rustc -vV; gcc --version | head -1
 
@@ -172,6 +177,7 @@ jobs:
         if: env.RC_COMMIT != ''
         run: |
           set -euo pipefail
+          readelf -p .comment "$BIN"
           got=$(sha256sum "$BIN" | cut -c1-64)
           echo "rustc=$(sudo -H /root/.cargo/bin/rustc -V)" >> "$GITHUB_OUTPUT"
           echo "manifest $RC_SHA256"; echo "built    $got"
