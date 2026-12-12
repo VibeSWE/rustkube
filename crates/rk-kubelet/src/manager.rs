@@ -1740,7 +1740,13 @@ async fn follow_device_support<E: KubeletEnv>(sh: &Shared<E>) {
              pods requesting plugin devices are refused until it can"
                 .to_owned(),
         ),
-        C::Failed(e) => (EventType::Warning, e),
+        C::Failed(e) => {
+            // The initial health check precedes Node registration, so the
+            // warning Event alone may not reach the operator.
+            use std::io::Write as _;
+            let _ignored = writeln!(std::io::stderr().lock(), "error: kubelet: {e}");
+            (EventType::Warning, e)
+        }
     };
     let node = EventTarget::node(&sh.config.node_name, &sh.config.node_name);
     sh.recorder
