@@ -554,7 +554,6 @@ F302 += [
 # F-302b: an `iptables` read error must fail closed. The server finds `iptables` through PATH; a
 # wrapper first on ITS PATH only (the fixture's own reads stay real) fails the selected reads while
 # FAIL_FLAG holds a mode: "S" every `-S`, "L" every `-L` (the reference count), "S1" one `-S`.
-WRAP_DIR = "/run/f302-ipt-wrap"
 FAIL_FLAG = "/run/f302-ipt-fail"
 WRAPPER = f"""#!/bin/sh
 # F-302b fixture: inject iptables read errors (FAIL_FLAG holds the mode).
@@ -572,13 +571,29 @@ exec /usr/sbin/iptables "$@"
 CASE_NOTES = []
 
 
-def install_wrapper():
-    os.makedirs(WRAP_DIR, exist_ok=True)
-    path = os.path.join(WRAP_DIR, "iptables")
+def install_wrapper(work):
+    # Some runners mount /run noexec. Use the per-backend work directory
+    # and prove an injected read reaches the wrapper before starting a case.
+    directory = os.path.join(os.path.abspath(work), "f302-ipt-wrap")
+    os.makedirs(directory, mode=0o700, exist_ok=True)
+    path = os.path.join(directory, "iptables")
     with open(path, "w") as f:
         f.write(WRAPPER)
     os.chmod(path, 0o755)
-    set_fail(None)
+    env = dict(os.environ, PATH=directory + ":" + os.environ.get("PATH", "/usr/sbin:/usr/bin:/sbin:/bin"))
+    probe = ["nsenter", f"--net=/run/netns/{HOST}", "iptables", "-S"]
+    set_fail("S1")
+    try:
+        hit = subprocess.run(probe, env=env, capture_output=True, text=True, timeout=10)
+        if hit.returncode != 4 or "injected read error" not in hit.stderr or os.path.exists(FAIL_FLAG):
+            raise SetupError(f"read error fixture not reached: rc={hit.returncode} {hit.stderr[:200]}")
+    finally:
+        set_fail(None)
+    clean = subprocess.run(probe, env=env, capture_output=True, text=True, timeout=10)
+    if clean.returncode:
+        raise SetupError(f"read error fixture did not recover: {clean.stderr[:200]}")
+    log(f"read error preflight passed, /run noexec={bool(os.statvfs('/run').f_flag & os.ST_NOEXEC)}")
+    return env
 
 
 def set_fail(mode):
@@ -802,8 +817,7 @@ def main_run(args):
                "--advertise-host", NODE_IP, "--data-dir", data]
         log("starting: " + shlex.join(cmd))
         with open(srv_log, "w") as f:
-            install_wrapper()
-            env = dict(os.environ, PATH=WRAP_DIR + ":" + os.environ.get("PATH", "/usr/sbin:/usr/bin:/sbin:/bin"))
+            env = install_wrapper(args.work)
             server = subprocess.Popen(cmd, stdout=f, stderr=subprocess.STDOUT, start_new_session=True,
                                       env=env)
         global SERVER_PID
