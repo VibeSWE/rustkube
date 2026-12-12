@@ -8,6 +8,7 @@ suite holds under -O/-OO.
 from __future__ import annotations
 
 import json
+import shutil
 import sys
 import tempfile
 import unittest
@@ -18,7 +19,8 @@ sys.path.insert(0, str(RC_DIR))
 import rc as rc_mod  # noqa: E402
 from test_hooks import _make_rc_fixture  # noqa: E402
 
-SPEC_IDS = [f"[sig-x] spec {i} [Conformance]" for i in range(rc_mod.CONFORMANCE_TOTAL)]
+SPEC_IDS = [sid for path in sorted((RC_DIR.parent / "nightly-conformance/slices").glob("s??.ids"))
+            for sid in path.read_text().splitlines()]
 RT_BINS = ["rustkube-server-single", "rustkube-rt"]
 
 
@@ -26,9 +28,9 @@ def _record_all_but(rc: Path, skip: str | None = None) -> None:
     for gate, (source, need) in rc_mod.CUTOVER_GATES.items():
         if gate == skip:
             continue
-        for _ in range(need):
+        for attempt in range(need):
             vb = None if source in rc_mod.BINARYLESS_GATES else RT_BINS
-            rc_mod.record_gate_result(rc, source, "PASS", f"log/{source}", verified_binaries=vb)
+            rc_mod.record_gate_result(rc, source, "PASS", f"log/{source}/{attempt}", verified_binaries=vb)
 
 
 def _conf_run(root: Path, manifest: Path, *, passed: int = rc_mod.CONFORMANCE_TOTAL, notrun: int = 0,
@@ -37,7 +39,7 @@ def _conf_run(root: Path, manifest: Path, *, passed: int = rc_mod.CONFORMANCE_TO
     m = json.loads(manifest.read_text())
     rd = root / f"run-{len(list(root.glob('run-*')))}"
     rd.mkdir()
-    (rd / "META").write_text(f"DATE=2026-12-08\nSHA={commit or m['commit']}\nMODE={mode}\nSTATUS={status}\n")
+    (rd / "META").write_text(f"DATE=2026-12-08\nRUN_ID={rd.name}\nSHA={commit or m['commit']}\nMODE={mode}\nSTATUS={status}\n")
     rows = []
     for i, sid in enumerate(SPEC_IDS):
         st = "passed" if i < passed else (notrun_status if i < passed + notrun else "failed")
@@ -262,6 +264,59 @@ class TestRecordConformance(unittest.TestCase):
     def test_negative_other_commit_refused(self) -> None:
         with self.assertRaisesRegex(rc_mod.RcError, "is not RC commit"):
             self._verdicts(commit="b" * 40)
+
+    def test_wrong_spec_coverage_never_counts(self) -> None:
+        for bad in ({"id": SPEC_IDS[0]}, {"id": "foreign"}, {"id": None}, {"status": "unknown"},
+                    {"status": None}):
+            with self.subTest(bad=bad):
+                rd = _conf_run(self.runs, self.rc)
+                results = rd / "results.json"
+                rows = json.loads(results.read_text())
+                rows[-1].update(bad)
+                results.write_text(json.dumps(rows))
+                v = rc_mod.conformance_verdicts(self.rc, rd)
+                self.assertEqual((v["conformance-70-run"], v["conformance-100-run"]),
+                                 ("INCOMPLETE", "INCOMPLETE"))
+                self.assertTrue(v["reasons"])
+
+    def test_extra_malformed_row_or_incomplete_slice_is_incomplete(self) -> None:
+        rd = _conf_run(self.runs, self.rc)
+        results = rd / "results.json"
+        good = results.read_text()
+        results.write_text(json.dumps(json.loads(good) + [None]))
+        self.assertEqual(rc_mod.conformance_verdicts(self.rc, rd)["conformance-70-run"], "INCOMPLETE")
+        results.write_text(good)
+        with (rd / "META").open("a") as file:
+            file.write("INCOMPLETE_SLICES=s01\n")
+        self.assertEqual(rc_mod.conformance_verdicts(self.rc, rd)["conformance-100-run"], "INCOMPLETE")
+
+    def test_rerecording_one_run_including_a_copy_counts_once(self) -> None:
+        rd = _conf_run(self.runs, self.rc)
+        for path in (rd, rd, shutil.copytree(rd, self.runs / "copy")):
+            self.assertEqual(rc_mod.main(["record-conformance", "--rc", str(self.rc), "--run-dir", str(path)]), 0)
+        gates = rc_mod.rc_status(self.rc)["gates"]
+        for name in ("conformance-70", "conformance-100"):
+            self.assertFalse(gates[name]["qualified"])
+            self.assertEqual(gates[name]["counting_passes"], 1)
+            self.assertEqual(gates[name]["runs"], 3)  # Preserve every ledger entry for diagnosis.
+
+    def test_without_run_id_use_measurements_independent_of_order_or_format(self) -> None:
+        rd = _conf_run(self.runs, self.rc)
+        meta = rd / "META"
+        meta.write_text("".join(line for line in meta.read_text().splitlines(True) if not line.startswith("RUN_ID=")))
+        first = rc_mod.conformance_verdicts(self.rc, rd)["conformance_run_id"]
+        results = rd / "results.json"
+        rows = json.loads(results.read_text())[::-1]
+        results.write_text(json.dumps(rows, indent=2))
+        self.assertEqual(rc_mod.conformance_verdicts(self.rc, rd)["conformance_run_id"], first)
+        rows[0]["time"] += 0.1
+        results.write_text(json.dumps(rows))
+        self.assertNotEqual(rc_mod.conformance_verdicts(self.rc, rd)["conformance_run_id"], first)
+
+    def test_legacy_repeated_log_reference_counts_once(self) -> None:
+        for _ in range(2):
+            rc_mod.record_gate_result(self.rc, "conformance-100-run", "PASS", "one", verified_binaries=RT_BINS)
+        self.assertEqual(rc_mod.rc_status(self.rc)["gates"]["conformance-100"]["counting_passes"], 1)
 
     def test_cli_records_two_runs_then_status_counts(self) -> None:
         for _ in range(2):
