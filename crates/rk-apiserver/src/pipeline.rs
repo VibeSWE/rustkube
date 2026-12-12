@@ -603,6 +603,8 @@ pub struct ApiPipeline<S: KvStore> {
     /// custom resource watch re-lists after overflow) can reach storage
     /// without borrowing `self`.
     pub(crate) store: Arc<S>,
+    /// Shared by this pipeline's live node-filtered Pod watches only.
+    pub(crate) pod_nodes: std::sync::Mutex<Weak<crate::watch::PodNodes>>,
     pub(crate) cfg: PipelineConfig,
     /// Shared so `Table` watches can sample "now" per event.
     pub(crate) clock: Arc<dyn Clock>,
@@ -854,6 +856,7 @@ impl<S: KvStore> ApiPipeline<S> {
     pub fn new(store: S) -> Self {
         Self {
             store: Arc::new(store),
+            pod_nodes: std::sync::Mutex::default(),
             cfg: PipelineConfig::default(),
             clock: Arc::new(SystemClock),
             authz: Box::new(AlwaysAllow),
