@@ -1065,10 +1065,10 @@ const RBAC_PREFIXES: [&[u8]; 4] = [
 /// requires the published RBAC snapshot to reflect at least `need`:
 ///
 /// * published at `>= need`: fresh;
-/// * else (single-flight) the RBAC objects live at `need` are compared with those of
+/// * else (single-flight) the RBAC objects live at a revision `>= need` are compared with those of
 ///   the published revision `p` — none modified after `p` and the same count means the
-///   identical set (a key alive at `need` with `mod_rev <= p` is unchanged since `p`) —
-///   and the publisher's revision advances to `need` atomically with its stale-check
+///   identical set (a key alive there with `mod_rev <= p` is unchanged since `p`) —
+///   and the publisher's revision advances to that revision atomically with its stale-check
 ///   ([`RbacSnapshotPublisher::certify_current`]), so the RBAC syncer can never
 ///   install an older snapshot afterwards;
 /// * else the snapshot is reloaded at a ReadIndex `>= need` and published.
@@ -1179,8 +1179,19 @@ impl RbacFreshness {
             };
             if let Some(base) = base {
                 *counted = Some((p, base));
+                // The request's quorum ReadIndex already ran. One immutable
+                // applied snapshot can cover this caller and others queued
+                // behind it, without a new Raft round trip for every prefix.
+                let unchanged = unchanged_rbac_through(&self.ha.mvcc().snapshot(), p, need, base);
+                if let Some(through) = unchanged {
+                    if !self.ha.is_closed() && self.publisher.certify_current(p, through) {
+                        *counted = Some((through, base));
+                        return Ok(());
+                    }
+                }
                 if let Ok((n, newest)) = rbac_digest(&*self.ha, need).await {
                     if n == base && newest <= p && self.publisher.certify_current(p, need) {
+                        *counted = Some((need, base));
                         return Ok(());
                     }
                 }
@@ -1196,6 +1207,33 @@ impl RbacFreshness {
             Err("RBAC freshness barrier: reload behind the read index")
         }
     }
+}
+
+/// Prove equality to the published policy at `basis` on one pinned view.
+/// Bound synchronous work on the request worker. Larger policies, lag and
+/// changes take the existing paginated path. A deletion changes the count,
+/// and any replacement (even with the same count) has a newer mod revision.
+fn unchanged_rbac_through(
+    snapshot: &rk_mvcc_cacher::Snapshot,
+    basis: Revision,
+    need: Revision,
+    count: u64,
+) -> Option<Revision> {
+    const MAX_INLINE_OBJECTS: u64 = 1024;
+    let through = snapshot.revision();
+    if through < need || through < basis || count > MAX_INLINE_OBJECTS {
+        return None;
+    }
+    let mut remaining = count;
+    for prefix in RBAC_PREFIXES {
+        for entry in snapshot.iter_prefix(prefix) {
+            if entry.mod_rev > basis {
+                return None;
+            }
+            remaining = remaining.checked_sub(1)?;
+        }
+    }
+    (remaining == 0).then_some(through)
 }
 
 /// `(live RBAC objects, newest mod revision among them)` at `at`.
