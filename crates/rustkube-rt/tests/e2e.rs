@@ -1224,12 +1224,29 @@ fn allocated_devices_devcg() {
         rustix::fs::Mode::empty(),
     )
     .unwrap();
+    // The scratch node above is on a data filesystem. A real plugin also
+    // needs to work on devtmpfs, outside the six canonical /dev paths.
+    let dev_node = rustix::fs::open(
+        "/dev/null",
+        rustix::fs::OFlags::PATH | rustix::fs::OFlags::CLOEXEC,
+        rustix::fs::Mode::empty(),
+    )
+    .unwrap();
     let mut s = stack("allocdev", &[]);
     let mut c = s.client();
     let root = make_rootfs(&s.dir);
     let pod = Stack::sandbox(&mut c, "pallocdev", "allocdev-host");
-    let script = "e=$(dd if=/dev/gpu0 of=/dev/null bs=1 count=0 2>&1) && e=OPENED; \
+    let script = "awk '$5==\"/dev/plugin-null\" {print \"PLUGIN_MOUNT \" $6}' /proc/self/mountinfo; \
+                  printf test >/dev/plugin-null && echo PLUGIN_WRITE_OK; \
+                  e=$(dd if=/dev/gpu0 of=/dev/null bs=1 count=0 2>&1) && e=OPENED; \
                   echo \"G $e\"; echo done; exec sleep 1000";
+    let mapping = |path: &str| DeviceSpec {
+        container_path: path.into(),
+        access: DEVICE_ACCESS_READ | DEVICE_ACCESS_WRITE,
+        kind: DeviceKind::Unresolved,
+        major: 0,
+        minor: 0,
+    };
     let cid = ContainerId::new("allocdev").unwrap();
     c.create_container_with_fds(
         rustkube_rt::api::ContainerSpec {
@@ -1240,19 +1257,14 @@ fn allocated_devices_devcg() {
             rootfs: root.path.to_string_lossy().into_owned(),
             env: vec!["PATH=/usr/sbin:/usr/bin:/sbin:/bin".into()],
             capabilities: DEFAULT_CAPS,
-            devices: vec![DeviceSpec {
-                container_path: "/dev/gpu0".into(),
-                access: DEVICE_ACCESS_READ | DEVICE_ACCESS_WRITE,
-                kind: DeviceKind::Unresolved,
-                major: 0,
-                minor: 0,
-            }],
+            devices: vec![mapping("/dev/gpu0"), mapping("/dev/plugin-null")],
             ..rustkube_rt::api::ContainerSpec::default()
         },
-        &[host.as_fd()],
+        &[host.as_fd(), dev_node.as_fd()],
     )
     .unwrap();
     drop(host);
+    drop(dev_node);
     if bpf {
         c.start_container(cid).unwrap();
         Stack::wait_log(&mut c, cid, "done");
@@ -1266,6 +1278,12 @@ fn allocated_devices_devcg() {
         let g: Vec<&str> = log.lines().filter(|l| l.contains(" G ")).collect();
         assert_eq!(g.len(), 1, "{log}");
         assert!(g[0].contains("OPENED"), "the allocated device opens: {log}");
+        let opts = log
+            .lines()
+            .find_map(|line| line.split_once("PLUGIN_MOUNT ").map(|(_, flags)| flags))
+            .expect("missing plugin node in mountinfo");
+        assert!(opts.split(',').any(|f| f == "ro"), "{log}");
+        assert!(log.contains("PLUGIN_WRITE_OK"), "{log}");
         let lp = leaf(&s, "pallocdev", "allocdev");
         let rows = devcg_probe(Some(lp.as_path()), "allocated");
         for (n, m, denied) in &rows {
