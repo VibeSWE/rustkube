@@ -1,0 +1,85 @@
+# Branch-only F-300 socket checks and red control. Never land.
+name: gapE r72 verify
+
+on:
+  push:
+    branches:
+      - t3/gapE-gha-verify-r72
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gapE-r72-verify-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  NEXTEST_NO_TESTS: fail
+  # Same cap as ci.yml Tier-1: with the swapfile it keeps rustkube-server-single links under 32 GB.
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  verify:
+    name: ${{ matrix.id }} @ ${{ matrix.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { id: "coexist", sha: 7c0377b248455e77ffa2d34b611ff67eaf77dc36, crates: "rk-csi-node rk-device-plugin rk-kubelet --msrv" }
+          - { id: "control", sha: 02fe8b7ce62d57011155dc68aaef0c824fb0ed91, crates: "rk-csi-node rk-kubelet", tests_only: true, filter: "-E 'test(/kubelet_socket|full_accept_queue|probe_path/)'" }
+    steps:
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          # 16 GB swap: rustkube-server-single links run the 16 GB runner out of memory (see ci.yml).
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+          df -h /; nproc; free -g
+
+      - name: Checkout the head
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 0
+
+      - name: Install Rust 1.100.1
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.100.1
+          components: rustfmt, clippy
+
+      - name: Install Rust 1.85.0 (MSRV)
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: 1.85.0
+
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+
+      - name: verify-crate.sh
+        if: ${{ !matrix.tests_only }}
+        env:
+          CRATES: ${{ matrix.crates }}
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+          git log --oneline -1
+          rustup default 1.100.1
+          rustc --version
+          # shellcheck disable=SC2086
+          ./scripts/verify-crate.sh $CRATES
+
+      - name: nextest only (DO-NOT-LAND control, expected red)
+        if: ${{ matrix.tests_only }}
+        env:
+          CRATES: ${{ matrix.crates }}
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+          git log --oneline -1
+          # shellcheck disable=SC2086
+          cargo nextest run --locked --no-fail-fast $(printf -- '-p %s ' $CRATES) ${{ matrix.filter }}
