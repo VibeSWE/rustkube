@@ -907,15 +907,12 @@ impl<A> AuditingAuthorizer<A> {
 /// for one completed request (labels from verb, group, resource-request flag,
 /// resource, subresource and the name/namespace scope; real code + latency).
 fn record_request_metrics(item: &AuditCompletion) {
-    let scope = if !item.resource_request {
-        RequestScope::Cluster
-    } else if !item.name.is_empty() {
-        RequestScope::Resource
-    } else if !item.namespace.is_empty() {
-        RequestScope::Namespace
-    } else {
-        RequestScope::Cluster
-    };
+    let scope = request_scope(
+        item.resource_request,
+        &item.verb,
+        &item.name,
+        &item.namespace,
+    );
     let labels = ApiRequestLabels::new(
         map_verb(&item.verb),
         &item.api_group,
@@ -929,6 +926,22 @@ fn record_request_metrics(item: &AuditCompletion) {
         HttpCode::from_u16(item.status_code),
         item.duration,
     );
+}
+
+/// The `scope` label: upstream `metrics.CleanScope` (`resource` for a named
+/// object AND for every `create`, which names its object in the body; then
+/// `namespace`, then `cluster`). Upstream gives non-resource requests an empty
+/// scope; [`RequestScope`] has no empty value, so they keep `cluster`.
+fn request_scope(resource_request: bool, verb: &str, name: &str, namespace: &str) -> RequestScope {
+    if !resource_request {
+        RequestScope::Cluster
+    } else if !name.is_empty() || verb == "create" {
+        RequestScope::Resource
+    } else if !namespace.is_empty() {
+        RequestScope::Namespace
+    } else {
+        RequestScope::Cluster
+    }
 }
 
 fn map_verb(verb: &str) -> ApiVerb {
@@ -2131,6 +2144,25 @@ mod tests {
         denied.resource = resource;
         assert!(authz.authorize(&denied) != Decision::Allow);
         captured
+    }
+
+    /// `scope` follows upstream `CleanScope`: a `create` is `resource` scoped
+    /// (namespaced or not) like a named request, so clusterloader2 groups
+    /// `POST pods` with upstream's `POST|resource|pods`.
+    #[test]
+    fn request_scope_matches_upstream_clean_scope() {
+        use rk_metrics::RequestScope as S;
+        assert_eq!(request_scope(true, "create", "", "ns"), S::Resource);
+        assert_eq!(request_scope(true, "create", "", ""), S::Resource);
+        assert_eq!(request_scope(true, "get", "p", "ns"), S::Resource);
+        assert_eq!(request_scope(true, "list", "", "ns"), S::Namespace);
+        assert_eq!(
+            request_scope(true, "deletecollection", "", "ns"),
+            S::Namespace
+        );
+        assert_eq!(request_scope(true, "list", "", ""), S::Cluster);
+        assert_eq!(request_scope(true, "watch", "", ""), S::Cluster);
+        assert_eq!(request_scope(false, "get", "", ""), S::Cluster);
     }
 
     /// No ring and no file: the sink is disabled, keeps nothing, skips the
