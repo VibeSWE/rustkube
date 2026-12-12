@@ -1817,23 +1817,44 @@ pub(crate) fn plan_batch(
 ) -> core::result::Result<BatchPlan, StoreError> {
     let mut out = Vec::with_capacity(ops.len());
     let mut changes: BatchChanges = Vec::new();
+    // A reverse scan is cheap for small requests. For large requests, track
+    // the latest change per key to avoid quadratic work on distinct puts.
+    // Borrow keys from the request and keep both outputs in operation order.
+    // With size-optimized code the tree still costs more at 128 distinct
+    // puts, but wins by 512. Keep common short batches on the scan path.
+    const LINEAR_LIMIT: usize = 256;
+    // Repeated writes to one key always hit the last change. For distinct
+    // keys this check normally stops at the second operation.
+    let use_index = ops.len() > LINEAR_LIMIT
+        && ops
+            .split_first()
+            .is_some_and(|(first, rest)| rest.iter().any(|op| op.key != first.key));
+    let mut latest = use_index.then(BTreeMap::<&[u8], usize>::new);
     for op in ops {
-        let prev = match changes.iter().rev().find(|(k, _)| *k == op.key) {
-            Some((_, v)) => v.clone(),
-            None => t.get(&op.key).cloned(),
+        let previous = || {
+            let changed = match &latest {
+                Some(index) => index.get(op.key.as_ref()).and_then(|&i| changes.get(i)),
+                None => changes.iter().rev().find(|(k, _)| *k == op.key),
+            };
+            // A tombstone masks the tentative value, even on a second delete.
+            match changed {
+                Some((_, value)) => value.as_ref(),
+                None => t.get(&op.key),
+            }
         };
+        let next = changes.len();
         match &op.op {
             WriteOp::Put {
                 value,
                 ttl_secs,
                 rv_offset,
             } => {
-                let p = put_entry(&op.key, value, *ttl_secs, *rv_offset, prev.as_ref(), rev)?;
+                let p = put_entry(&op.key, value, *ttl_secs, *rv_offset, previous(), rev)?;
                 changes.push((op.key.clone(), Some(kv_of(&p))));
                 out.push(BatchMutation::Put(p));
             }
             WriteOp::Delete => {
-                if prev.is_some() {
+                if previous().is_some() {
                     changes.push((op.key.clone(), None));
                 }
                 out.push(BatchMutation::Delete {
@@ -1844,7 +1865,12 @@ pub(crate) fn plan_batch(
             // before planning; the durable entry never carries it (the
             // proposer re-inserts its result,
             // `BatchTxnResponse::with_check_results`).
-            WriteOp::Check => {}
+            WriteOp::Check => continue,
+        }
+        if let Some(index) = &mut latest {
+            if changes.len() > next {
+                index.insert(op.key.as_ref(), next);
+            }
         }
     }
     Ok((out, changes))
@@ -1860,7 +1886,11 @@ pub(crate) fn align_check_results(
     outcome: ProposalOutcome,
 ) -> ProposalOutcome {
     match (proposal, outcome) {
-        (Proposal::Batch(req), Ok(ProposalResult::Batch(resp))) => {
+        // Applied mutations and read-only batches normally arrive aligned.
+        // Only scan the proposal when some compare-only slots are missing.
+        (Proposal::Batch(req), Ok(ProposalResult::Batch(resp)))
+            if resp.results.len() < req.ops.len() =>
+        {
             let checks = req.check_positions();
             Ok(ProposalResult::Batch(
                 resp.with_check_results(&checks, req.ops.len()),
@@ -2919,6 +2949,49 @@ mod tests {
         };
         let mutated: Vec<bool> = resp.results.iter().map(|r| r.mutated).collect();
         assert_eq!(mutated, [true, false, false], "{resp:?}");
+    }
+
+    #[test]
+    fn batch_index_matches_sequential_planning_across_tombstones_and_checks() {
+        let mut wal = mem(16 * 1024, 4);
+        let mut ck = MemCheckpointStore::default();
+        let (mut core, _) = RaftCore::open(&mut wal, &mut ck, cfg(1)).unwrap();
+        let base = put(&mut core, &mut ck, "/seed", b"seed");
+        let mut t = Tentative {
+            snap: core.mvcc.snapshot(),
+            overlay: BTreeMap::new(),
+            rev: base.get(),
+            floor: 0,
+            live_floor: 0,
+            next_index: 1,
+            dirty: false,
+        };
+        let rev = t.next_rev().unwrap();
+        let mut ops: Vec<_> = (0..512)
+            .map(|i| BatchOp::put(format!("/key/{i}"), "value"))
+            .collect();
+        ops.extend([
+            BatchOp::delete("/seed"),
+            BatchOp::delete("/seed"),
+            BatchOp::check("/key/0", ExpectRev::Absent),
+            BatchOp::put("/key/0", "second"),
+            BatchOp::put("/seed", "recreated"),
+            BatchOp::delete("/key/511"),
+            BatchOp::put("/key/511", "again"),
+            BatchOp::delete("/absent"),
+        ]);
+        let indexed = plan_batch(&t, &ops, rev).unwrap();
+        assert!(t.overlay.is_empty());
+        // Single-op plans use the linear path. Feed each change into the
+        // tentative overlay before the next op, at the same batch revision.
+        let mut expected = (Vec::new(), Vec::new());
+        for op in &ops {
+            let (entry, changes) = plan_batch(&t, std::slice::from_ref(op), rev).unwrap();
+            t.overlay.extend(changes.iter().cloned());
+            expected.0.extend(entry);
+            expected.1.extend(changes);
+        }
+        assert_eq!(indexed, expected);
     }
 
     /// R4 review `P1-8`: a 16,384-op batch (1 put + 16,383 checks, then
