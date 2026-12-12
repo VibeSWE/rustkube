@@ -20,8 +20,8 @@ env:
   CARGO_TERM_COLOR: never
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
-  HEAD_SHA: bcb97872e73aea8db1008720e3243f216f0df6f9
-  FILTER: "test(a_restored_terminal_pod_keeps_its_host_ports_until_removed) | test(a_restored_finished_pod_keeps_its_host_port_until_its_cleanup) | test(a_pod_that_fits_is_not_rejected_while_a_restored_finished_pod_reconciles)"
+  HEAD_SHA: cb88115e98c4fa24682af6eeacbdc692fe6f7de4
+  FILTER: "test(a_restored_terminal_pod_keeps_its_host_ports_until_removed) | test(a_restored_finished_pod_keeps_its_host_port_until_its_cleanup) | test(a_pod_that_fits_is_not_rejected_while_a_restored_finished_pod_reconciles) | test(slow_initial_list_does_not_consume_restart_reconciliation_grace)"
 
 jobs:
   verify:
@@ -58,7 +58,7 @@ jobs:
           for i in 1 2 3 4 5; do
             cargo nextest run --locked -p rk-kubelet --no-fail-fast -E "$FILTER" > n.log 2>&1 || { cat n.log; exit 1; }
             echo "round $i: $(grep -cE '^\s+PASS \[' n.log) passed"
-            test "$(grep -cE '^\s+PASS \[' n.log)" = 3
+            test "$(grep -cE '^\s+PASS \[' n.log)" = 4
           done
 
   negative-control:
@@ -69,7 +69,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - sha: 2cc9a84041a31f20473fa170626fd76eef9f8a8f
+          - sha: 3fb23854cea805e1445cd5b39e67de337d878266
     steps:
       - name: Free runner disk and add swap
         run: |
@@ -100,5 +100,5 @@ jobs:
                    "F-307: a pending admission is not a sync error"; do
             grep -qF "$r" nc.log || { echo "missing reason: $r"; ok=0; }
           done
-          [ "$passed" = 0 ] && [ "$failed" = 3 ] && [ "$ok" = 1 ] && { echo "NEGATIVE CONTROL OK"; exit 0; }
+          [ "$passed" = 0 ] && [ "$failed" = 4 ] && [ "$ok" = 1 ] && { echo "NEGATIVE CONTROL OK"; exit 0; }
           echo "NEGATIVE CONTROL BROKEN"; exit 1
