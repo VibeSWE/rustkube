@@ -2060,23 +2060,27 @@ impl FakeServer {
         });
     }
 
+    /// Runs the observer on a snapshot listed while holding the observer
+    /// lock, so concurrent writers deliver snapshots in list order (a stale
+    /// snapshot never follows a newer one).
     fn notify(&self, key: &str) {
         if key == gvr_key("apps", "replicasets") {
-            let rss = self.list::<ReplicaSet>(None);
-            if let Some(f) = self.rs_observer.lock().unwrap().as_ref() {
-                f(&rss);
+            let guard = self.rs_observer.lock().unwrap();
+            if let Some(f) = guard.as_ref() {
+                f(&self.list::<ReplicaSet>(None));
             }
             return;
         }
         if key != gvr_key("", "pods") {
             return;
         }
-        let pods = self.list::<Pod>(None);
-        let pods: Vec<Pod> = pods
-            .into_iter()
-            .filter(|p| p.metadata.deletion_timestamp.is_none())
-            .collect();
-        if let Some(f) = self.observer.lock().unwrap().as_ref() {
+        let guard = self.observer.lock().unwrap();
+        if let Some(f) = guard.as_ref() {
+            let pods: Vec<Pod> = self
+                .list::<Pod>(None)
+                .into_iter()
+                .filter(|p| p.metadata.deletion_timestamp.is_none())
+                .collect();
             f(&pods);
         }
     }
