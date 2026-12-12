@@ -513,8 +513,8 @@ impl ApiError {
 
     /// `errors.NewTimeoutError("request did not complete within requested
     /// timeout - context deadline exceeded", 0)` (504, upstream
-    /// `endpoints/handlers/finisher/finisher.go:146`): a PATCH, PUT or
-    /// DELETE that kept losing write races until its re-read budget ran out.
+    /// `endpoints/handlers/finisher/finisher.go:146`): a PATCH that kept
+    /// losing write races until its re-read budget ran out.
     #[cold]
     #[inline(never)]
     #[must_use]

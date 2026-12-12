@@ -65,22 +65,20 @@ pub const REMAINING_COUNT_BUDGET: usize = 4096;
 pub const DEFAULT_EVENT_TTL: Duration = Duration::from_secs(3600);
 /// Default Event TTL in seconds.
 pub const DEFAULT_EVENT_TTL_SECS: u32 = 3600;
-/// Retry limit for operations such as reads racing compaction.
+/// Bounded `GuaranteedUpdate` retries for unconditional writes.
 pub(crate) const MAX_RETRIES: usize = 16;
-/// How long a PATCH, PUT or DELETE keeps re-reading after lost write races
-/// (F-297, F-308). Upstream
+/// How long a PATCH keeps re-reading after lost write races. Upstream
 /// `etcd3/store.go` `GuaranteedUpdate` retries every lost CAS with no
 /// count limit; only the request deadline ends it (`--request-timeout`,
 /// default `1m`, then `504` from `endpoints/handlers/finisher/finisher.go:146`).
 pub(crate) const PATCH_RETRY_DEADLINE: Duration = Duration::from_secs(60);
-/// Backstop on write re-read rounds, so a store that reports a lost race
+/// Backstop on PATCH re-read rounds, so a store that reports a lost race
 /// on every write still ends long before [`PATCH_RETRY_DEADLINE`].
 pub(crate) const PATCH_MAX_ROUNDS: usize = 1024;
 
-/// The re-read budget of one PATCH (JSON, merge, strategic merge and
-/// server-side apply), PUT or DELETE, main resource and `/scale`, built-in
-/// and custom resources (F-308: PUT and DELETE used to stop after 16).
-/// When a patch WITHOUT a resourceVersion precondition loses
+/// The re-read budget of one PATCH: JSON, merge, strategic merge and
+/// server-side apply, main resource and `/scale`, built-in and custom
+/// resources. When a patch WITHOUT a resourceVersion precondition loses
 /// the write race, the caller re-reads the latest object and re-applies the
 /// patch to it (admission and webhooks run again on the result). It stops
 /// only at the deadline or the backstop, then answers upstream's `504`.
@@ -2506,10 +2504,7 @@ impl<S: KvStore> ApiPipeline<S> {
         let allows_create =
             matches!(input, UpdateInput::Object(_)) && allows_create_on_update::<K>(mode);
         let mut reallocs = 0;
-        // F-308: lost CAS races retry until the request deadline
-        // (`GuaranteedUpdate`), not for a fixed count.
-        let mut budget = PatchRetry::new();
-        while budget.next_round().await {
+        for _ in 0..MAX_RETRIES {
             let found = self
                 .fetch_entry::<K>(ns, name)
                 .await
@@ -2666,7 +2661,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 }
             }
         }
-        Err(ApiError::patch_retry_timeout())
+        Err(ApiError::conflict_modified(qr::<K>(), name))
     }
 
     async fn classify_service_alloc_422<K: ApiKind>(
@@ -3473,9 +3468,7 @@ impl<S: KvStore> ApiPipeline<S> {
             .and_then(|p| p.uid.as_deref())
             .is_none();
         let mut pinned_uid: Option<String> = None;
-        // F-308: lost delete races retry until the request deadline.
-        let mut budget = PatchRetry::new();
-        while budget.next_round().await {
+        for _ in 0..MAX_RETRIES {
             let (key, entry) = self
                 .fetch_entry::<K>(ns, name)
                 .await
@@ -3543,7 +3536,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 return Ok(out);
             }
         }
-        Err(ApiError::patch_retry_timeout())
+        Err(ApiError::conflict_modified(qr::<K>(), name))
     }
 
     /// Upstream `ignoreStoreReadErrorWithClusterBreakingPotential`: removes a

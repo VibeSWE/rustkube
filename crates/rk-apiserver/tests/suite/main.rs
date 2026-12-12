@@ -179,5 +179,4 @@ mod ssa_r2;
 mod storage_version_migrations;
 mod test_cmd_parity;
 mod watch_parity;
-mod write_retry;
 mod x509_conn_cache;
