@@ -1,0 +1,149 @@
+# Integration tests only. No release or qualification action.
+name: MQ hourly workspace 78e2656d
+on:
+  push:
+    branches: ["t3/mq-hourly-78e2656d"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  RUSTC_PIN: "1.100.1"
+jobs:
+  plan:
+    runs-on: ubuntu-24.04
+    outputs:
+      commit: 78e2656d91eeba918cd85cd99458fc6d67741002
+      shards: ${{ steps.s.outputs.shards }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 78e2656d91eeba918cd85cd99458fc6d67741002
+          path: cand
+      - id: s
+        working-directory: cand
+        run: |
+          set -euo pipefail
+          cargo metadata --no-deps --format-version 1 --locked > /tmp/meta.json
+          python3 -I - <<'EOF' >> "$GITHUB_OUTPUT"
+          import json
+          excl = {"rk-dst", "rk-apiserver", "rk-etcd-shim", "rk-raft-spike", "rk-apigen-spike", "rk-runtime-spike", "rk-wal-spike", "rk-proxy-spike"}
+          heavy = []
+          names = sorted(p["name"] for p in json.load(open("/tmp/meta.json"))["packages"] if p["name"] not in excl)
+          rest = [n for n in names if n not in heavy]
+          n = 6
+          shards = [{"id": f"s{i}", "crates": " ".join(rest[i::n]), "jobs": 4, "threads": 4} for i in range(n)]
+          shards += [{"id": h, "crates": h, "jobs": 1, "threads": 2} for h in heavy if h in names]
+          print("shards=" + json.dumps(shards))
+          EOF
+
+  test:
+    needs: plan
+    runs-on: ubuntu-24.04
+    timeout-minutes: 340
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    env:
+      MQ_COMMIT: ${{ needs.plan.outputs.commit }}
+      CARGO_BUILD_JOBS: ${{ matrix.shard.jobs }}
+      NEXTEST_TEST_THREADS: ${{ matrix.shard.threads }}
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      NEXTEST_HIDE_PROGRESS_BAR: "1"
+    steps:
+      - name: Free runner disk, target dir on /mnt
+        run: |
+          sudo mkdir -p /mnt/target && sudo chown "$(id -u):$(id -g)" /mnt/target
+          # The API server and rk-dst run separately on the high-memory worker.
+          sudo fallocate -l 16G /mnt/swapfile && sudo chmod 600 /mnt/swapfile && sudo mkswap -q /mnt/swapfile && sudo swapon /mnt/swapfile
+          df -h / /mnt; free -m
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.MQ_COMMIT }}
+          path: cand
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ env.RUSTC_PIN }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Per-crate non-root nextest
+        working-directory: cand
+        env:
+          CRATES: ${{ matrix.shard.crates }}
+          SHARD: ${{ matrix.shard.id }}
+        run: |
+          set +e -uo pipefail   # GHA runs steps with bash -e; one red crate must not end the shard
+          [ "$(id -u)" != 0 ] || { echo "REFUSE: root"; exit 3; }
+          [ "$(git rev-parse HEAD)" = "$MQ_COMMIT" ] || { echo "HEAD is not $MQ_COMMIT"; exit 3; }
+          [ -z "$(git status --porcelain --untracked-files=no)" ] || { echo "dirty tree"; exit 3; }
+          export CARGO_TARGET_DIR=/mnt/target RUSTUP_TOOLCHAIN=$RUSTC_PIN
+          OUT=$GITHUB_WORKSPACE/out/$SHARD; mkdir -p "$OUT"
+          cfg=$RUNNER_TEMP/nextest.toml
+          { [ -f .config/nextest.toml ] && cat .config/nextest.toml; printf '\n[profile.default.junit]\npath = "mq-crate-junit.xml"\n'; } > "$cfg"
+          echo "# commit=$MQ_COMMIT euid=$(id -u) rustc=$(rustc --version) nextest=$(cargo nextest --version | head -n1) runner=$ImageOS-$ImageVersion run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT shard=$SHARD started=$(date -u +%FT%TZ)" > "$OUT/status.tsv"
+          bad=0
+          for c in $CRATES; do
+            touch "$RUNNER_TEMP/.mark"; sleep 1; t0=$(date +%s)
+            cargo nextest run --config-file "$cfg" --locked --no-fail-fast --no-tests=pass -p "$c" > "$OUT/$c.log" 2>&1; rc=$?
+            jf=$(find "$CARGO_TARGET_DIR/nextest" "$PWD/target/nextest" -name mq-crate-junit.xml -newer "$RUNNER_TEMP/.mark" 2>/dev/null | head -n 1)
+            if [ -n "$jf" ] && [ -s "$jf" ]; then cp "$jf" "$OUT/$c.junit.xml"; js=$(sha256sum "$OUT/$c.junit.xml" | cut -c1-64)
+            else js=-; rc="nojunit-$rc"; fi
+            printf '%s\t%s\t%s\t%ss\t%s\n' "$c" "$rc" "$js" $(( $(date +%s) - t0 )) "$(date -u +%FT%TZ)" >> "$OUT/status.tsv"
+            echo "$c rc=$rc $(( $(date +%s) - t0 ))s $(free -m | awk '/Mem:/{print "avail="$7"MiB"}')"
+            [ "$rc" = 0 ] || bad=1
+          done
+          echo "# finished=$(date -u +%FT%TZ)" >> "$OUT/status.tsv"
+          exit $bad
+      - name: Upload shard evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: mq-ws-${{ needs.plan.outputs.commit }}-${{ matrix.shard.id }}
+          path: out/${{ matrix.shard.id }}
+          retention-days: 14
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_BUILD_JOBS: "3"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [workspace, lint]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 78e2656d91eeba918cd85cd99458fc6d67741002
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Check the candidate revision
+        run: |
+          git diff --exit-code fd658bacaef0d52c30b3de85e39bd52b2f53e0f3 HEAD
+          test "$(git rev-parse HEAD)" = "78e2656d91eeba918cd85cd99458fc6d67741002"
+      - name: Install protobuf compiler for raft-proto
+        if: matrix.part == 'workspace'
+        run: |
+          if ! command -v protoc; then
+            sudo apt-get update -qq
+            sudo apt-get install -y protobuf-compiler
+          fi
+      - name: Check the full workspace and the changed crates
+        if: matrix.part == 'workspace'
+        run: |
+          cargo check --workspace --all-targets --locked
+          cargo clippy --locked --no-deps --all-targets -p rk-apiserver -- -D warnings
+      - name: Tier-1 lint and harness checks
+        if: matrix.part == 'lint'
+        env:
+          CI_CHECK_FMT: "1"
+          CI_TIER1_PART: lint
+        run: ./scripts/ci-tier1.sh
+
