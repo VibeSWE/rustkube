@@ -1,0 +1,84 @@
+# Verification only. Check each exact candidate without the workflow.
+name: MQ F-315 and F-300 S3d-2/S4 slice gate
+on:
+  push:
+    branches:
+      - t3/mq-f315-s3d2-check
+permissions:
+  contents: read
+env:
+  CARGO_BUILD_JOBS: "3"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+jobs:
+  gate:
+    name: gate @ ${{ matrix.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        sha: [6173c2a65a98658063a770905774f8d0225d9f7b, 252f7489baf44dff78ed47cbb7c7c033e79043c2, 89715ff48cd4d04ed18a3058b67f8d3f79b9bbcf, bc0df3a88650e66d95501f868f53360151d28bb2]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: fmt + strict clippy + crate tests + ci-fast
+        run: |
+          test "$(git rev-parse HEAD)" = "${{ matrix.sha }}"
+          git log --oneline -1
+          cargo fmt --all -- --check
+          if [[ "$(git rev-parse HEAD)" = "6173c2a65a98658063a770905774f8d0225d9f7b" ]]; then
+            cargo clippy --locked --no-deps -p rk-controller-manager --all-targets -- -D warnings
+            cargo test --locked -p rk-controller-manager --lib --tests --no-fail-fast
+          else
+            cargo clippy --locked --no-deps -p rk-kubelet -p rustkube-server-single -p rustkube --all-targets -- -D warnings
+            cargo test --locked -p rk-kubelet --lib --tests --no-fail-fast
+          fi
+          set +e
+          cargo xtask ci-fast > ci-fast.log 2>&1
+          rc=$?
+          set -e
+          grep -E '^==> |OK \(|FAIL|error' ci-fast.log | tail -n 60
+          echo "ci-fast exit $rc"
+          exit $rc
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [workspace, lint]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: bc0df3a88650e66d95501f868f53360151d28bb2
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Check the candidate revision
+        run: test "$(git rev-parse HEAD)" = "bc0df3a88650e66d95501f868f53360151d28bb2"
+      - name: Install protobuf compiler for raft-proto
+        if: matrix.part == 'workspace'
+        run: |
+          if ! command -v protoc; then
+            sudo apt-get update -qq
+            sudo apt-get install -y protobuf-compiler
+          fi
+      - name: Check the full workspace and the four changed crates
+        if: matrix.part == 'workspace'
+        run: |
+          cargo check --workspace --all-targets --locked
+          cargo clippy --locked --no-deps --all-targets -p rk-kubelet -p rk-controller-manager -p rustkube-server-single -p rustkube -- -D warnings
+      - name: Tier-1 lint and harness checks
+        if: matrix.part == 'lint'
+        env:
+          CI_CHECK_FMT: "1"
+          CI_TIER1_PART: lint
+        run: ./scripts/ci-tier1.sh
