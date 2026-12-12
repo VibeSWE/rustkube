@@ -86,7 +86,9 @@ for M in $NODES; do
   echo "$IP $(cut -d' ' -f1,2 "$R/etc/ssh/ssh_host_ed25519_key.pub")" >> "$S/known_hosts_rk"
   echo "$M $(cut -d' ' -f1,2 "$R/etc/ssh/ssh_host_ed25519_key.pub")" >> "$S/known_hosts_rk"
   # SystemCallFilter=bpf: nspawn's default seccomp list blocks bpf(2); rustkube-rt attaches a
-  # BPF_CGROUP_DEVICE program to every non-privileged container leaf (F-301) and fails closed without it.
+  # BPF_CGROUP_DEVICE program to every non-privileged container leaf (F-301). Without it containers still
+  # run (nodev on every mount, no device program, node condition DeviceCgroupUnavailable) but hostPath
+  # device binds are refused, so the venue would not match a real node.
   cat > "/etc/systemd/nspawn/$M.nspawn" <<EOF
 [Exec]
 Boot=yes
