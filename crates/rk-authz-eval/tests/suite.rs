@@ -1442,3 +1442,199 @@ fn raw_non_utf8_subresource_never_matches_fffd_grant_but_matches_wildcard() {
         Decision::Allow
     );
 }
+
+// ---------------------------------------------------------------------------
+// Mutation-testing survivors (cargo-mutants, .github/workflows/mutants.yml):
+// each test below fails under the named mutant of the decision code.
+// ---------------------------------------------------------------------------
+
+/// `push_url_rule`: an exact non-resource URL must not also become a prefix
+/// (mutant: `ends_with('*') && !prefix.is_empty()` → `||`).
+#[test]
+fn exact_non_resource_url_is_not_a_prefix() {
+    let snap = corpus();
+    let devs = s(&["system:authenticated", "devs"]);
+    let dev = UserInfo::new("dana", &devs);
+    assert!(snap.allows(&AuthzRequest::non_resource(dev, "get", "/healthz")));
+    for path in ["/healthzz", "/healthz/", "/healthz/ready"] {
+        assert!(
+            !snap.allows(&AuthzRequest::non_resource(dev, "get", path)),
+            "{path}"
+        );
+        assert!(
+            !snap
+                .explain(&AuthzRequest::non_resource(dev, "get", path))
+                .decision
+                .is_allowed(),
+            "{path}"
+        );
+    }
+}
+
+/// `authorize_raw_subresource` / `explain_raw_subresource` decide on the raw
+/// subresource bytes, not on the request's own subresource (mutant: the
+/// rewritten `target` field deleted from the struct expression).
+#[test]
+fn raw_subresource_replaces_the_request_subresource() {
+    let mut b = SnapshotBuilder::new();
+    b.add_cluster_role(
+        "status-only",
+        vec![Rule::new(["get"]).groups([""]).resources(["pods/status"])],
+    );
+    b.add_binding(BindingSpec::cluster(
+        "status-only",
+        RoleRefSpec::cluster_role("status-only"),
+        vec![SubjectSpec::user("u")],
+    ));
+    let snap = b.build();
+    let none: Vec<String> = Vec::new();
+    let u = UserInfo::new("u", &none);
+    let req = |sub: &'static str| {
+        AuthzRequest::resource(
+            u,
+            "get",
+            "ns",
+            ResourceAttrs::new("", "pods").subresource(sub),
+        )
+    };
+    assert!(!snap.allows(&req("")));
+    assert!(
+        snap.authorize_raw_subresource(&req(""), b"status")
+            .is_allowed()
+    );
+    assert!(
+        snap.explain_raw_subresource(&req(""), b"status")
+            .decision
+            .is_allowed()
+    );
+    assert!(
+        !snap
+            .authorize_raw_subresource(&req("status"), b"")
+            .is_allowed()
+    );
+    assert!(
+        !snap
+            .explain_raw_subresource(&req("status"), b"")
+            .decision
+            .is_allowed()
+    );
+    assert!(
+        !snap
+            .authorize_raw_subresource(&req("status"), b"log")
+            .is_allowed()
+    );
+}
+
+/// `combined_resource_eq`: `nodes/status` never matches `pods/status`, and a
+/// same-length `podx/log` never matches `pods/log` (mutants: either `&&` → `||`).
+#[test]
+fn combined_resource_needs_every_component() {
+    use rk_authz_eval::rule::{combined_resource_eq, resource_matches};
+    assert!(combined_resource_eq("pods/log", "pods", "log"));
+    for (rule, res, sub) in [
+        ("nodes/status", "pods", "status"),
+        ("podx/log", "pods", "log"),
+        ("pods-log", "pods", "log"),
+        ("pods/lag", "pods", "log"),
+        ("pods/logs", "pods", "log"),
+        ("xods/log", "pods", "log"),
+    ] {
+        assert!(
+            !combined_resource_eq(rule, res, sub),
+            "{rule} vs {res}/{sub}"
+        );
+        let r = Rule::new(["get"]).groups([""]).resources([rule]);
+        assert!(!resource_matches(&r, res, sub), "{rule} vs {res}/{sub}");
+    }
+}
+
+/// Escalation `resource_covers`: holding `nodes/log` (or a 5-character
+/// resource) does not cover `pods/log`; `*/log` does (mutants: either `&&` → `||`).
+#[test]
+fn subresource_wildcard_coverage_is_exact() {
+    let servant = [Rule::new(["get"]).groups([""]).resources(["pods/log"])];
+    for held in ["nodes/log", "abcde", "x/log", "*/lag", "*-log"] {
+        let owner = Rule::new(["get"]).groups([""]).resources([held]);
+        assert!(
+            !covers(&[&owner], &servant),
+            "{held} must not cover pods/log"
+        );
+    }
+    let owner = Rule::new(["get"]).groups([""]).resources(["*/log"]);
+    assert!(covers(&[&owner], &servant));
+}
+
+/// A ClusterRole write without an aggregationRule needs only coverage, not
+/// full authority (mutant: `kind == ClusterRole && has_aggregation_rule` → `||`).
+#[test]
+fn cluster_role_without_aggregation_needs_only_coverage() {
+    let snap = escalation_snapshot();
+    let none: Vec<String> = Vec::new();
+    let sec = UserInfo::new("sec", &none);
+    let secrets = [Rule::new(["get"]).groups([""]).resources(["secrets"])];
+    let write = RoleWrite {
+        kind: RoleKind::ClusterRole,
+        request_namespace: "",
+        request_name: "",
+        rules: &secrets,
+        has_aggregation_rule: false,
+    };
+    assert!(check_role_write(&snap, &snap, sec, &write).is_ok());
+    let agg = RoleWrite {
+        has_aggregation_rule: true,
+        ..write
+    };
+    assert_eq!(
+        check_role_write(&snap, &snap, sec, &agg)
+            .unwrap_err()
+            .kind(),
+        EscalationErrorKind::AggregationRuleRequiresClusterAdmin
+    );
+}
+
+/// Upstream `nonResourceURLCovers`: a held URL covers a granted one only when
+/// equal, or when the held one ends in `*` and is a prefix. Holding some URL
+/// never lets a user grant a different one (escalation).
+#[test]
+fn non_resource_url_grants_need_an_equal_or_star_prefix_url() {
+    let mut b = SnapshotBuilder::new();
+    b.add_cluster_role(
+        "url-holder",
+        vec![
+            Rule::new(["get"]).urls(["/healthz", "/apis/*"]),
+            Rule::new(["create", "update"])
+                .groups(["rbac.authorization.k8s.io"])
+                .resources(["clusterroles"]),
+        ],
+    );
+    b.add_binding(BindingSpec::cluster(
+        "url-holder",
+        RoleRefSpec::cluster_role("url-holder"),
+        vec![SubjectSpec::user("u")],
+    ));
+    let snap = b.build();
+    let none: Vec<String> = Vec::new();
+    let user = UserInfo::new("u", &none);
+    let grant = |url: &'static str| {
+        let rules: &'static [Rule] = Box::leak(Box::new([Rule::new(["get"]).urls([url])]));
+        check_role_write(
+            &snap,
+            &snap,
+            user,
+            &RoleWrite {
+                kind: RoleKind::ClusterRole,
+                request_namespace: "",
+                request_name: "",
+                rules,
+                has_aggregation_rule: false,
+            },
+        )
+    };
+    for ok in ["/healthz", "/apis/", "/apis/apps/v1"] {
+        assert!(grant(ok).is_ok(), "{ok}");
+    }
+    for bad in ["/metrics", "/healthz/ready", "/api", "/apis"] {
+        let err = grant(bad).unwrap_err();
+        assert_eq!(err.kind(), EscalationErrorKind::PermissionsNotHeld, "{bad}");
+    }
+}
