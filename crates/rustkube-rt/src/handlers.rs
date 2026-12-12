@@ -746,13 +746,8 @@ impl Rt {
                 self.reply(i, req_id, resp, Vec::new());
             }
             Request::Capabilities => {
-                let devcg = if self.devcg == crate::devcg::AttachState::Attaches {
-                    api::CAP_DEVICE_CGROUP
-                } else {
-                    0
-                };
                 let resp = Response::Capabilities {
-                    bits: api::CAP_APPARMOR_LOCALHOST | devcg,
+                    bits: self.capability_bits(),
                 };
                 self.reply(i, req_id, resp, Vec::new());
             }
@@ -1419,6 +1414,23 @@ impl Rt {
             limits.cpu_shares
         );
         Ok(())
+    }
+
+    /// Attachment reflects the latest launch or startup probe. Device mappings
+    /// separately require full isolation and support for querying the cgroup.
+    fn capability_bits(&self) -> u64 {
+        let mut bits = api::CAP_APPARMOR_LOCALHOST;
+        if self.devcg == crate::devcg::AttachState::Attaches {
+            bits |= api::CAP_DEVICE_CGROUP;
+        }
+        if self.cfg.isolation == Isolation::Full
+            && std::fs::File::open("/sys/fs/cgroup")
+                .and_then(crate::sys::bpf_query_cgroup_device)
+                .is_ok()
+        {
+            bits |= api::CAP_DEVICE_MAPPINGS;
+        }
+        bits
     }
 
     /// Drops any pinned `hostPath` source fds still queued in
@@ -3195,6 +3207,30 @@ mod tests {
         // One path, the same node twice: identical mappings are fine.
         let mut s = with_devices(["/dev/a", "/dev/a"]);
         take_passed_fds(&mut s, vec![open("/dev/null"), open("/dev/null")]).unwrap();
+    }
+
+    #[test]
+    fn device_mappings_capability_needs_full_isolation_and_devcg() {
+        use crate::devcg::AttachState;
+        let (mut rt, _peer, dir) = crate::rt::testkit::rt("devcap");
+        rt.cfg.isolation = Isolation::None;
+        assert_eq!(rt.capability_bits(), api::CAP_APPARMOR_LOCALHOST);
+
+        // Use a borrowed handle as the reference for the runtime's owned query.
+        let probe = std::fs::File::open("/sys/fs/cgroup");
+        let queryable = probe
+            .as_ref()
+            .is_ok_and(|dir| crate::sys::bpf_query_cgroup_device(dir).is_ok());
+        let mut expected = api::CAP_APPARMOR_LOCALHOST;
+        if queryable {
+            expected |= api::CAP_DEVICE_MAPPINGS;
+        }
+        rt.cfg.isolation = Isolation::Full;
+        rt.devcg = AttachState::Attaches;
+        assert_eq!(rt.capability_bits(), expected | api::CAP_DEVICE_CGROUP);
+        rt.devcg = AttachState::Refused;
+        assert_eq!(rt.capability_bits(), expected);
+        drop(std::fs::remove_dir_all(&dir));
     }
 
     #[test]
