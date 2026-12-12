@@ -1,0 +1,75 @@
+# Verification branch only. The checkout under test is the unmodified candidate.
+name: MQ perf-batch-watch
+on:
+  push:
+    branches: [t3/mq-perf-batch-watch]
+permissions:
+  contents: read
+env:
+  CARGO_BUILD_JOBS: "3"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+  CANDIDATE: c753c9ebd7c0f683c4d80b89f5f119d280f003ee
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [workspace, lint]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Check the candidate revision
+        run: |
+          test "$(git rev-parse HEAD^{tree})" = "6ced77f255fc270924cad2dde652be0d7eb4a961"
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+      - name: Install protobuf compiler for raft-proto
+        if: matrix.part == 'workspace'
+        run: |
+          if ! command -v protoc; then
+            sudo apt-get update -qq
+            sudo apt-get install -y protobuf-compiler
+          fi
+      - name: Check the full workspace and the changed crates
+        if: matrix.part == 'workspace'
+        run: |
+          cargo check --workspace --all-targets --locked
+          cargo clippy --locked --no-deps --all-targets -p rk-mvcc-cacher -p rk-raft-store -p rk-store-api -p rk-wal -- -D warnings
+      - name: Tier-1 lint and harness checks
+        if: matrix.part == 'lint'
+        env:
+          CI_CHECK_FMT: "1"
+          CI_TIER1_PART: lint
+        run: ./scripts/ci-tier1.sh
+
+  slices:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: c753c9ebd7c0f683c4d80b89f5f119d280f003ee
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check each integration commit
+        run: |
+          set -euo pipefail
+          for rev in cef9be6eb799d2ecc7a984b96e4d4a14d1a7b42b 530d7f5fddf4d61dea614ddd88a5e86be8b47523 c753c9ebd7c0f683c4d80b89f5f119d280f003ee; do
+            git checkout --quiet --detach "$rev"
+            test "$(git rev-parse HEAD)" = "$rev"
+            git log -1 --oneline
+            cargo fmt --all -- --check
+            cargo xtask ci-fast > "$RUNNER_TEMP/ci-fast.log" 2>&1 || { tail -60 "$RUNNER_TEMP/ci-fast.log"; exit 1; }
+            git diff --exit-code HEAD
+            echo "PASS $rev"
+          done
