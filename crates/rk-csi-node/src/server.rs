@@ -734,6 +734,50 @@ mod tests {
         let _third = serve_uds(&sock, slow(0)).unwrap();
     }
 
+    #[test]
+    fn missing_probe_path_does_not_unlink_the_pinned_socket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("before");
+        let moved = tmp.path().join("after");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("kubelet.sock");
+        let _foreign = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let lock = lock_socket_path(&path).unwrap();
+        // The pinned directory still has a live socket, but connect now
+        // returns ENOENT. Only ECONNREFUSED may authorize an unlink.
+        std::fs::rename(dir, &moved).unwrap();
+        let result = clear_stale_socket(&lock, &path);
+        drop(std::os::unix::net::UnixStream::connect(moved.join("kubelet.sock")).unwrap());
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn full_accept_queue_refuses_replacement_without_blocking() {
+        use rustix::net::{AddressFamily, SocketAddrUnix, SocketType};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("kubelet.sock");
+        let listener = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
+        rustix::net::bind(&listener, &SocketAddrUnix::new(&path).unwrap()).unwrap();
+        rustix::net::listen(&listener, 0).unwrap();
+        let _queued = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        let ino = path.metadata().unwrap().ino();
+        let lock = lock_socket_path(&path).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let probe = path.clone();
+        let task = std::thread::spawn(move || {
+            drop(tx.send(clear_stale_socket(&lock, &probe)));
+        });
+        let result = rx.recv_timeout(Duration::from_secs(5));
+        drop(listener); // unblock a regressed blocking connect before joining
+        task.join().unwrap();
+        assert_eq!(
+            result.unwrap().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(path.metadata().unwrap().ino(), ino);
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn unprobeable_socket_is_never_unlinked() {
         use std::os::unix::fs::PermissionsExt;
