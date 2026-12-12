@@ -932,7 +932,7 @@ fn record_request_metrics(item: &AuditCompletion) {
 /// object AND for every `create`, which names its object in the body; then
 /// `namespace`, then `cluster`). Upstream gives non-resource requests an empty
 /// scope; [`RequestScope`] has no empty value, so they keep `cluster`.
-fn request_scope(resource_request: bool, verb: &str, name: &str, namespace: &str) -> RequestScope {
+fn request_scope(resource_request: bool, _verb: &str, name: &str, namespace: &str) -> RequestScope {
     if !resource_request {
         RequestScope::Cluster
     } else if !name.is_empty() {
