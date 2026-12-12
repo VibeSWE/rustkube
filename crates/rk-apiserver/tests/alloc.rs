@@ -457,3 +457,67 @@ fn probe_initial_merge_allocs() {
     const INITIAL_MERGE_BUDGET: usize = usize::MAX; // owner pins after measuring
     assert!(n <= INITIAL_MERGE_BUDGET, "INITIAL_MERGE measured {n}");
 }
+
+const POD_KEY: &[u8] = b"/registry/pods/default/worker";
+
+fn pod_value(node: &str, image: &str) -> Bytes {
+    use rk_apiserver::kind::ApiKind;
+    let mut pod = rk_api_core::Pod::default();
+    pod.metadata.name = "worker".into();
+    pod.metadata.namespace = "default".into();
+    pod.spec.node_name = node.into();
+    pod.spec.containers.push(rk_api_core::Container {
+        name: "worker".into(),
+        image: image.into(),
+        ..Default::default()
+    });
+    let mut buf = Vec::new();
+    pod.encode_for_storage(&mut buf).unwrap();
+    Bytes::from(buf)
+}
+
+/// Reproduce the kubelet fan-out during mass deletion. Only one node
+/// receives the pod. The other nodes must drain through the same revision
+/// without allocating a decoded Pod for each of them.
+#[test]
+fn node_filtered_pod_deletion_fan_out() {
+    let api = ApiPipeline::new(MvccCacher::new());
+    let rv = commit(
+        &api,
+        vec![BatchOp::put(
+            Bytes::from_static(POD_KEY),
+            pod_value("node-99", "v1"),
+        )],
+    );
+    let mut watches: Vec<_> = (0..100)
+        .map(|i| {
+            block_on(api.watch::<rk_api_core::Pod>(
+                "",
+                &rk_apiserver::WatchParams {
+                    resource_version: rv.to_string(),
+                    field_selector: format!("spec.nodeName=node-{i}"),
+                    ..Default::default()
+                },
+            ))
+            .unwrap()
+        })
+        .collect();
+    let rev = commit(&api, vec![BatchOp::delete(Bytes::from_static(POD_KEY))]);
+    let (first, _) = profile(|| assert!(watches[0].try_next().is_none()));
+    let (others, _) = profile(|| {
+        for watch in &mut watches[1..99] {
+            assert!(watch.try_next().is_none());
+        }
+    });
+    let Some(rk_apiserver::WatchItem::Deleted(pod)) = watches[99].try_next() else {
+        panic!("assigned node missed deletion");
+    };
+    assert_eq!(pod.metadata.resource_version, rev.to_string());
+    assert_eq!(pod.spec.node_name, "node-99");
+    assert!(watches.iter().all(|w| w.last_revision().get() == rev));
+    assert!(first > 0);
+    assert_eq!(
+        others, 0,
+        "first node {first} allocations, 98 other non-matching nodes {others}"
+    );
+}
