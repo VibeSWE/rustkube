@@ -1799,11 +1799,8 @@ impl AllocationManager {
     /// [`Self::remove_pod`], like a pod deactivated without a restart. Host
     /// ports are immutable, so the spec's ports are the admitted ones.
     pub fn reclaim_host_ports(&self, pod: &Arc<PodObj>) {
-        let uid = pod.metadata.uid.as_str();
-        let mut st = self.lock();
-        if st.allocated.contains_key(uid) && !st.host_ports.contains_key(uid) {
-            register_host_ports(&mut st, uid, host_ports(pod));
-        }
+        // DO NOT LAND: control, no reclaim (pre-F-307).
+        let _ = pod;
     }
 
     /// F-304: pods restored at startup that are not reconciled yet (see

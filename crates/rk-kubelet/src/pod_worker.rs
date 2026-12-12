@@ -1539,8 +1539,11 @@ impl<E: KubeletEnv> Worker<E> {
             return Ok(Some(Outcome::Terminate));
         }
         if self.st.alloc.is_none() {
-            self.st.next_wake = Some(SYNC_ERROR_RESYNC);
-            return Ok(Some(Outcome::Continue));
+            // DO NOT LAND: control, the pre-F-307 generic sync error.
+            return Err(err(
+                ErrorKind::Volume,
+                "pod admission pending retry (allocation checkpoint or restart reconciliation)",
+            ));
         }
         Ok(None)
     }
