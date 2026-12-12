@@ -5108,7 +5108,7 @@ impl<E: KubeletEnv> Worker<E> {
         // F-301: a refused device bind is a node condition, not a crash of
         // the payload: its own Warning reason, and `CreateContainerError`
         // (the container never ran) instead of `RunContainerError`.
-        let device_refusal = e.kind() == ErrorKind::DeviceCgroupUnavailable;
+        let device_refusal = false;
         let (event, waiting) = if device_refusal {
             (reason::DEVICE_CGROUP_UNAVAILABLE, "CreateContainerError")
         } else {
