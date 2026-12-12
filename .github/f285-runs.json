@@ -1,0 +1,9 @@
+[
+  {
+    "id": "rc14",
+    "sha": "3ea4d7963560587ccd420e65efdc35df651b98f4",
+    "sha256": "d827f9485d7c489a189c68d35e7bb0fa919e5c304fc65a6cda97f20adff84f6b",
+    "expect_fail": "",
+    "backends": "nft,legacy"
+  }
+]
