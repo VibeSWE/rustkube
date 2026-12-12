@@ -67,6 +67,9 @@ from pathlib import Path
 
 GATE = "dogfood-controllers-shadow-k3s"
 HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+import dogfood_server
+
 RBAC_YAML = HERE / "rbac-readonly.yaml"
 
 READ_VERBS = ("get", "list", "watch")
@@ -985,6 +988,15 @@ def admin_username(api: Api) -> str:
     return str(user)
 
 
+def server_argv(rustkube: Path, data: Path, audit: Path, port: int) -> list[str]:
+    return dogfood_server.server_command(rustkube) + [
+        "--single-node", "--fake-runtime", "--no-proxy",
+        "--data-dir", str(data), "--bind-addr", f"127.0.0.1:{port}", "--advertise-host", "127.0.0.1",
+        "--metrics-bind-addr", f"127.0.0.1:{free_port()}", "--node-name", "shadow-node",
+        "--wal-fdatasync", "--allow-volatile-wal", "--audit-log", str(audit),
+    ]
+
+
 def live(bin_dir: Path, work: PrivateWorkdir, settle: str, measure: str) -> list[str]:
     rustkube = bin_dir / "rustkube"
     for b in (rustkube, bin_dir / "rustkube-server-single"):
@@ -993,12 +1005,10 @@ def live(bin_dir: Path, work: PrivateWorkdir, settle: str, measure: str) -> list
     audit = work.confine("server-audit.jsonl")
     server_log = work.confine("server.log")
     port = free_port()
-    cmd = [
-        str(rustkube), "server", "--single-node", "--fake-runtime", "--no-proxy",
-        "--data-dir", str(data), "--bind-addr", f"127.0.0.1:{port}", "--advertise-host", "127.0.0.1",
-        "--metrics-bind-addr", f"127.0.0.1:{free_port()}", "--node-name", "shadow-node",
-        "--wal-fdatasync", "--allow-volatile-wal", "--audit-log", str(audit),
-    ]
+    try:
+        cmd = server_argv(rustkube, data, audit, port)
+    except dogfood_server.ProbeError as exc:
+        raise GateFailure(str(exc)) from exc
     log(f"starting shipped server: {' '.join(cmd[1:])}")
     with open_private(server_log) as logf:
         server = spawn(cmd, stdin=subprocess.DEVNULL, stdout=logf, stderr=subprocess.STDOUT)
@@ -1566,6 +1576,8 @@ def _self_test_main_umask() -> None:
 
 
 def self_test() -> int:
+    binary = Path("/opt/rk/bin/rustkube")
+    dogfood_server.check_server_command(lambda: server_argv(binary, Path("data"), Path("audit"), 12345), binary)
     checks = (
         ("rbac-read-only-lint", _self_test_rbac),
         ("report-exit-code-agreement", _self_test_reports),
