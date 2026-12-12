@@ -49,9 +49,7 @@ use rk_dst::k8s_driver::{
     CleanupUnconfirmed, DriverConfig, DriverError, DriverErrorKind, RunVerdict, TargetConfig,
     UnownedObject, UnresolvedCreate, WatchEnd, WireMode, run_http_linearizability,
 };
-use rk_dst::kv_model::{
-    DEFAULT_DELETE_RETRY_BUDGET, GetRvMode, KvInput, KvModel, KvOutput, LiveEntry,
-};
+use rk_dst::kv_model::{GetRvMode, KvInput, KvModel, KvOutput, LiveEntry};
 use rk_dst::porcupine::{CheckConfig, CheckResult, Operation, check_operations};
 use rk_dst::watch_validator::{
     RecordedWatchEvent, WatchEventKind, WatchStreamRecord, WatchValidator, WatchViolationKind,
@@ -3032,7 +3030,7 @@ struct R4Store {
     /// Delay of every ConfigMap List once the drain sentinel is written.
     post_drain_list_delay: Duration,
     /// Cleanup deletes to answer with a CAS conflict although the object is
-    /// unchanged (the server turns 16 of these into one HTTP 409).
+    /// unchanged (exhausting the CAS backstop produces HTTP 504).
     conflict_cleanup_deletes: AtomicUsize,
     /// Fail every cleanup delete.
     fail_cleanup_deletes: bool,
@@ -3516,12 +3514,56 @@ fn r4_p1_7_slow_final_list_does_not_expire_a_fully_covered_watch() {
     });
 }
 
-// R4 finding 8: a cleanup 409 is proof of nothing by itself. The server also
-// answers 409 after exhausting its CAS retries while the very same UID is
-// still live; cleanup must look, retry with the same guard, and report
-// exhaustion.
+// A genuine precondition conflict must still trigger the follow-up GET.
+// Only the cleanup DELETEs are sent through a stale UID in this zero-worker run.
 #[test]
 fn r4_p1_8_cleanup_conflict_with_the_same_uid_still_live_is_retried_and_surfaced() {
+    rt().block_on(async {
+        for conflicts in [1, usize::MAX] {
+            let store = Arc::new(R4Store::new());
+            let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+            let proxy = R7Proxy::start(
+                server.local_addr(),
+                R7ProxyMode::StaleDeleteUid(Arc::new(AtomicUsize::new(conflicts))),
+            )
+            .await;
+            let mut cfg = DriverConfig::new(TargetConfig::plain_url(proxy.url()));
+            cfg.wire_mode = WireMode::Json;
+            cfg.workers = 0;
+            cfg.ops_per_worker = 0;
+            cfg.watches = 0;
+            cfg.cleanup = true;
+            let report = run_http_linearizability(&cfg).await.expect("driver");
+            assert!(
+                proxy.was_fault_injected(),
+                "server must reject the stale UID with 409"
+            );
+            let remaining = stored_configmaps(&store).await.len();
+            if conflicts == 1 {
+                assert!(report.passed(), "{:?}", report.cleanup_error);
+                assert_eq!(remaining, 0);
+            } else {
+                let err = report.cleanup_error.as_deref().expect("persistent 409");
+                assert!(
+                    err.contains("409 Conflict while that UID is still live")
+                        && err.contains("gave up"),
+                    "{err}"
+                );
+                assert!(report.verdict_passed() && !report.passed());
+                assert_eq!(remaining, 2);
+            }
+            proxy.shutdown();
+            server.shutdown().await;
+        }
+    });
+}
+
+// F-308: the real server's round backstop is independent of the model's
+// allowance for legacy retry-only 409 responses.
+const DELETE_CAS_BACKSTOP: usize = 1024;
+
+#[test]
+fn r4_p1_8_cleanup_timeout_with_the_same_uid_still_live_is_retried_and_surfaced() {
     rt().block_on(async {
         let run = |conflicts: usize| async move {
             let store = Arc::new(R4Store {
@@ -3543,15 +3585,11 @@ fn r4_p1_8_cleanup_conflict_with_the_same_uid_still_live_is_retried_and_surfaced
             (report, remaining)
         };
 
-        // 20 store-level conflicts: the first DELETE burns the server's 16
-        // internal retries and answers 409 with the object untouched.
-        let (report, remaining) = Box::pin(run(20)).await;
+        // Force one complete server timeout, then allow a guarded retry.
+        let (report, remaining) = Box::pin(run(DELETE_CAS_BACKSTOP + 1)).await;
         assert_eq!(report.cleanup_error, None);
         assert!(report.passed());
-        assert_eq!(
-            remaining, 0,
-            "a 409 with the same UID still live must be retried until the object is gone"
-        );
+        assert_eq!(remaining, 0, "a 504 must not be treated as success");
 
         // Conflicts forever: cleanup gives up and says so; the verdict stays.
         let (report, remaining) = Box::pin(run(usize::MAX)).await;
@@ -3560,7 +3598,7 @@ fn r4_p1_8_cleanup_conflict_with_the_same_uid_still_live_is_retried_and_surfaced
             .as_deref()
             .expect("exhausted cleanup conflicts must be surfaced");
         assert!(
-            cleanup_err.contains("409 Conflict while that UID is still live")
+            cleanup_err.contains("504 Timeout while that UID is still live")
                 && cleanup_err.contains("gave up"),
             "{cleanup_err}"
         );
@@ -4110,14 +4148,10 @@ impl KvStore for R5Store {
     }
 }
 
-// R5 finding 3: the RustKube API server answers 409 to a Delete whose UID
-// precondition still holds once its read-then-CAS loop has lost
-// `DEFAULT_DELETE_RETRY_BUDGET` rounds in a row. Here every round of a real
-// request loses to a real overlapping Update; the recorded history must be
-// accepted with the server's budget, and rejected for a server declared to
-// retry without bound.
+// Every CAS in a real UID-only DELETE loses to a real overlapping Update.
+// Exhaustion is a timeout. Only a stale precondition explains a 409.
 #[test]
-fn r5_p0_3_real_retry_exhaustion_409_is_accepted_only_with_its_overlapping_writes() {
+fn r5_p0_3_real_retry_exhaustion_times_out_and_stale_rv_still_conflicts() {
     rt().block_on(async {
         let (round_tx, mut round_rx) = tokio::sync::mpsc::channel(1);
         let store = Arc::new(R5Store {
@@ -4232,18 +4266,48 @@ fn r5_p0_3_real_retry_exhaustion_409_is_accepted_only_with_its_overlapping_write
             }
         };
         let delete_return = now();
-        let err = delete_result.expect_err("the server must give up with 409");
-        assert!(err.is_conflict(), "{err}");
-        // This pins the model's default to the server's actual retry budget.
-        assert_eq!(rounds, DEFAULT_DELETE_RETRY_BUDGET);
+        let err = delete_result.expect_err("the server must time out");
+        assert_eq!(err.status_code(), Some(504), "{err}");
+        assert_eq!(err.reason(), Some("Timeout"));
+        assert!(!err.is_conflict());
+        assert_eq!(rounds, DELETE_CAS_BACKSTOP);
         let delete_id = record(
             KvInput::Delete {
                 key: name.to_owned(),
                 precondition_rv: None,
             },
             delete_call,
-            KvOutput::Conflict,
+            KvOutput::Unknown {
+                detail: err.to_string(),
+            },
             delete_return,
+        );
+
+        // A stale resourceVersion, in contrast, is a definite rejection.
+        *store.delete_rounds.lock().unwrap() = None;
+        let opts = DeleteOptions {
+            preconditions: Some(Box::new(rk_api_meta::Preconditions {
+                uid: Some(uid.clone()),
+                resource_version: Some(rv0.to_string()),
+            })),
+            ..DeleteOptions::default()
+        };
+        let call = now();
+        let stale = client
+            .delete(&ctx, &target, &opts)
+            .await
+            .map(|_| ())
+            .expect_err("stale DELETE");
+        assert_eq!(stale.status_code(), Some(409), "{stale}");
+        assert!(stale.is_conflict());
+        record(
+            KvInput::Delete {
+                key: name.to_owned(),
+                precondition_rv: Some(rv0),
+            },
+            call,
+            KvOutput::Conflict,
+            now(),
         );
 
         // The very same incarnation is still live: its UID precondition held
@@ -4270,26 +4334,21 @@ fn r5_p0_3_real_retry_exhaustion_409_is_accepted_only_with_its_overlapping_write
         );
         server.shutdown().await;
 
-        let check = |budget: Option<usize>| {
-            let mut model = KvModel::with_initial(rv0 - 1, BTreeMap::new())
-                .with_incarnation_guards([(delete_id, rv0)].into());
-            if let Some(budget) = budget {
-                model = model.with_delete_retry_budget(budget);
-            }
-            let model = model.with_history_hints(&ops, &[]);
-            check_operations(&model, &ops, &CheckConfig::default())
+        let check = |history: &[Operation<KvInput, KvOutput>]| {
+            let model = KvModel::with_initial(rv0 - 1, BTreeMap::new())
+                .with_incarnation_guards([(delete_id, rv0)].into())
+                .with_history_hints(history, &[]);
+            check_operations(&model, history, &CheckConfig::default())
         };
-        let res = check(None);
+        let res = check(&ops);
         assert!(
             res.is_linearizable(),
-            "a 409 after {rounds} lost CAS rounds is what this server does: {res:?}"
+            "timeout plus stale-RV conflict: {res:?}"
         );
-        // A server that retries without bound (stock kube-apiserver) cannot
-        // produce this history.
-        let res = check(Some(0));
-        assert!(res.is_illegal(), "{res:?}");
-        // Nor can a server with a larger budget than the writes that overlap.
-        let res = check(Some(rounds + 1));
+        // Even this many real overlapping writes do not license a spurious
+        // 409 for the UID-only request on this server.
+        ops[delete_id].output = KvOutput::Conflict;
+        let res = check(&ops);
         assert!(res.is_illegal(), "{res:?}");
     });
 }
@@ -5553,6 +5612,9 @@ fn r6_p1_11_driver_error_must_check_cleanup_unconfirmed() {
 
 #[derive(Clone, Debug)]
 enum R7ProxyMode {
+    /// Forward the first N cleanup deletes with a mismatched UID so the
+    /// real server rejects them, leaving the stored object intact.
+    StaleDeleteUid(Arc<AtomicUsize>),
     /// Intercepts POST Create of worker key `k0` and replies 201 with the
     /// pre-existing foreign ConfigMap JSON body without forwarding to upstream.
     ForeignCreateResponse {
@@ -6109,6 +6171,26 @@ async fn handle_r7_non_watch(
     fault_injected: &AtomicBool,
 ) -> std::io::Result<bool> {
     match mode {
+        R7ProxyMode::StaleDeleteUid(left)
+            if first_line.starts_with("DELETE ")
+                && left
+                    .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |n| n.checked_sub(1))
+                    .is_ok() =>
+        {
+            let mut opts: serde_json::Value = serde_json::from_slice(req_body).unwrap();
+            let uid = opts["preconditions"]["uid"].as_str().expect("UID guard");
+            assert!(!uid.is_empty());
+            let stale = "x".repeat(uid.len());
+            opts["preconditions"]["uid"] = serde_json::Value::String(stale);
+            let body = serde_json::to_vec(&opts).unwrap();
+            assert_eq!(body.len(), req_body.len(), "preserve Content-Length");
+            let (hdrs, reply) = forward_buffered_http(upstream, req_headers, &body).await?;
+            let status = extract_status_line(&hdrs);
+            assert!(status.starts_with("409"), "{status}");
+            fault_injected.store(true, Ordering::SeqCst);
+            write_json_response(client, &status, &reply).await?;
+            return Ok(true);
+        }
         R7ProxyMode::ForeignCreateResponse {
             target_name,
             foreign_json,
