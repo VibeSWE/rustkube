@@ -122,7 +122,12 @@ jobs:
           set -euo pipefail
           [ "$(git rev-parse HEAD)" = "${{ matrix.sha }}" ]
           sudo apt-get update -qq
-          sudo apt-get install -y -qq protobuf-compiler >/dev/null
+          # Reproduce the native compiler and startup objects used for RC14.
+          gcc_version='13.3.0-6ubuntu2~24.04.2'
+          apt-cache policy gcc-13 gcc-13-x86-64-linux-gnu libgcc-13-dev
+          sudo apt-get install -y -qq protobuf-compiler "gcc-13=$gcc_version" "gcc-13-x86-64-linux-gnu=$gcc_version" "libgcc-13-dev=$gcc_version" >/dev/null
+          gcc --version | head -1
+          dpkg-query -W gcc-13 gcc-13-x86-64-linux-gnu libgcc-13-dev libc6-dev
           curl -sSf https://sh.rustup.rs | sudo -H sh -s -- -y -q --profile minimal --default-toolchain 1.100.1
       - name: RC build (release, --locked, as root with a clean env)
         if: matrix.from_run == ''
@@ -135,6 +140,7 @@ jobs:
       - name: sha256 must match
         run: |
           set -euo pipefail
+          readelf -p .comment kit/bin/rustkube
           got=$(sha256sum kit/bin/rustkube | cut -c1-64)
           echo "want ${{ matrix.sha256 }}"; echo "got  $got"
           [ "$got" = "${{ matrix.sha256 }}" ] || { echo "::error::bytes do not match: $got"; exit 1; }
