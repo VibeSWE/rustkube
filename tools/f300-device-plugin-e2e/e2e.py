@@ -23,7 +23,7 @@ Cases (gating unless marked report):
   6 userns      hostUsers: false + 1 device: phase Failed, reason UnexpectedAdmissionError, a
                 message naming hostUsers / user namespace, no container, no Allocate
   7 cdi_only    an Allocate answering ONLY cdi_devices: CreateContainerConfigError naming CDI
-  5 removal     plugin stopped and its socket removed: allocatable drops to 0 within 90 s and a
+  5 removal     plugin stopped and its socket removed: allocatable drops to 0 within 60 s and a
                 new pod requesting 1 stays Pending (45 s); report: capacity, the running pod
   5b grace      (report, --grace-wait > 0) capacity for the resource goes after the endpoint grace
 
@@ -38,6 +38,8 @@ import importlib.util
 import json
 import os
 import re
+import socket
+import struct
 import subprocess
 import sys
 import time
@@ -71,6 +73,21 @@ def wait_until(fn, timeout, step=2.0):
         if r or time.monotonic() - t0 > timeout:
             return r
         time.sleep(step)
+
+
+def runtime_caps():
+    """Read-only diagnostic after failure, using the rustkube-rt api.rs v1 Capabilities frame."""
+    with socket.socket(socket.AF_UNIX, socket.SOCK_SEQPACKET) as sock:
+        sock.settimeout(3)
+        try:
+            sock.connect(os.path.join(f294.RUN_DIR, "rt.sock"))
+            sock.sendall(struct.pack("<3sBBIB", b"RKR", 1, 1, 1, 26))
+            resp = sock.recv(64)
+        except OSError as e:
+            return f"unavailable ({e})"
+    if len(resp) != 18 or not resp.startswith(struct.pack("<3sBBIB", b"RKR", 1, 2, 1, 16)):
+        return f"no capabilities response ({len(resp)} bytes)"
+    return f"bits={struct.unpack_from('<Q', resp, 10)[0]:#x}"
 
 
 def loop_dev(work, name, mark):
@@ -150,6 +167,8 @@ class E2E:
             except subprocess.TimeoutExpired:
                 self.plugin.kill()
                 self.plugin.wait()
+        if self.plugin is None:
+            return
         sock = os.path.join(DP_DIR, ENDPOINT)
         if os.path.lexists(sock):
             os.unlink(sock)
@@ -162,6 +181,8 @@ class E2E:
             return []
 
     def node_res(self):
+        if self.v.api is None:
+            return None, None
         code, n = self.v.api.req("GET", f"/api/v1/nodes/{f294.NODE}")
         if code != 200 or not isinstance(n, dict):
             return None, None
@@ -196,9 +217,18 @@ class E2E:
     def diag(self):
         out = [f"device-plugin dir: {sorted(os.listdir(DP_DIR)) if os.path.isdir(DP_DIR) else 'absent'}",
                f"node {RES}: capacity/allocatable = {self.node_res()}",
-               f"Allocate calls: {self.allocs()}"]
+               f"Allocate calls: {self.allocs()}",
+               f"rt Capabilities: {runtime_caps()}"]
+        if self.v.api is not None:
+            code, events = self.v.api.req("GET", "/api/v1/events")
+            out.append(f"Node and test pod events (HTTP {code}):")
+            if code == 200 and isinstance(events, dict):
+                for ev in events.get("items") or []:
+                    name = (ev.get("involvedObject") or {}).get("name", "")
+                    if name == f294.NODE or name.startswith("f300-"):
+                        out.append(f"  {name} {ev.get('reason')}: {str(ev.get('message'))[:350]}")
         out += ["plugin log:"] + ["  " + ln for ln in self.v.tail(self.plugin_log, 15)]
-        pat = r"(?i)device|plugin|alloc|cdi|kubelet\.sock|hostUsers"
+        pat = r"(?i)device|plugin|alloc|cdi|kubelet\.sock|hostUsers|bpf|isolation|capabilit"
         out += ["server log (device lines):"] + ["  " + ln[:300] for ln in
                                                  self.v.tail(self.v.server_log or "", 25, pat)]
         out += ["rt log (device lines):"] + ["  " + ln[:300] for ln in
@@ -278,12 +308,20 @@ class E2E:
         log(f"restart: allocs={n0} cid={f294.cid_of(cs0)} tick={t0}")
         rc = self.v.stop_server()
         log(f"server stopped rc={rc}")
+        offset = os.path.getsize(self.plugin_log)
         err = self.v.start_server("restart")
         if err:
             return [f"server restart: {err}"]
         r = []
-        if not wait_until(lambda: self.node_res()[1] == "3", 120):
-            r.append(f"allocatable not back to 3 within 120 s (re-registration): {self.node_res()}")
+        # Node status may still reflect the previous server. Require fresh plugin evidence too.
+        def registered():
+            return (self.v.tail(self.plugin_log, 1, r"\] registered ", since=offset)
+                    and self.v.tail(self.plugin_log, 1, r"ListAndWatch: 3 healthy", since=offset)
+                    and self.node_res()[1] == "3")
+
+        if not wait_until(registered, 120):
+            r.append(f"no fresh registration, ListAndWatch and allocatable=3 within 120 s: "
+                     f"{self.node_res()}")
         n1 = self.last_tick()  # ticks after this one ran after the restart was complete
         t1 = wait_until(lambda: (lambda t: t if t and n1 and t[0] > n1[0] + 1 else None)(
             self.last_tick()), 60)
@@ -299,8 +337,8 @@ class E2E:
                 cs1.get("restartCount") != cs0.get("restartCount"):
             r.append(f"pod not the same Running container: before {f294.cid_of(cs0)} "
                      f"rc={cs0.get('restartCount')}, after {self.brief('main')}")
-        if len(self.allocs()) != n0:
-            r.append(f"a second Allocate after the restart: {self.allocs()[n0:]}")
+        if n0 != 1 or len(self.allocs()) != 1:
+            r.append(f"want one Allocate across restart, before={n0}, after={self.allocs()}")
         return r
 
     def case6(self):
@@ -352,8 +390,8 @@ class E2E:
         self.stop_plugin()
         log("plugin stopped, socket removed")
         r = []
-        if not wait_until(lambda: self.node_res()[1] == "0", 90):
-            r.append(f"allocatable not 0 within 90 s of the plugin removal: {self.node_res()}")
+        if not wait_until(lambda: self.node_res()[1] == "0", 60):
+            r.append(f"allocatable not 0 within 60 s of the plugin removal: {self.node_res()}")
         log(f"after removal capacity/allocatable = {self.node_res()} (capacity stays until grace)")
         self.create(pod("late", "exec /bin/busybox sleep 3600"))
         t0 = time.monotonic()
@@ -384,6 +422,12 @@ def main():
     ap.add_argument("--server-arg", action="append", default=[])
     ap.add_argument("--grace-wait", type=int, default=0)
     a = ap.parse_args()
+    # This venue owns the plugin directory. Never run alongside another kubelet or plugin.
+    if os.path.lexists(DP_DIR) and (os.path.islink(DP_DIR) or not os.path.isdir(DP_DIR)
+                                   or os.listdir(DP_DIR)):
+        print(f"F300_RESULT SETUP_ERROR need an empty device-plugin directory: {DP_DIR}")
+        return 2
+    log(f"uid={os.geteuid()} cgroup_v2={os.path.isfile('/sys/fs/cgroup/cgroup.controllers')}")
     os.makedirs(a.work, mode=0o700, exist_ok=True)
     args = argparse.Namespace(new=a.bin, old=a.bin, work=a.work, mode="selfexe",
                               cni_bin_dir=a.cni_bin_dir, kubectl="/bin/true",
@@ -391,6 +435,8 @@ def main():
     v = f294.Venue(args)
     t = E2E(v, a)
     reg = None
+    loops = []
+    linked = False
     res = {}
     report = None
     try:
@@ -402,11 +448,12 @@ def main():
                                 str(f294.REG_PORT)], stdout=subprocess.DEVNULL,
                                stderr=subprocess.DEVNULL)
         dev_a = loop_dev(v.work, "a", MARK_A)
+        loops.append(dev_a[0])
         dev_b = loop_dev(v.work, "b", MARK_B)
+        loops.append(dev_b[0])
         os.makedirs(os.path.dirname(BY_PATH), exist_ok=True)
-        if os.path.lexists(BY_PATH):
-            os.unlink(BY_PATH)
         os.symlink(os.path.relpath(dev_a[0], os.path.dirname(BY_PATH)), BY_PATH)
+        linked = True
         log(f"A={dev_a} B={dev_b} by-path {BY_PATH} -> {os.readlink(BY_PATH)}")
         t.start_plugin(dev_a[0])
         v.install("new")
@@ -428,7 +475,7 @@ def main():
                 print("\n".join(t.diag()), flush=True)
             if a.grace_wait > 0:
                 report = t.case5b(a.grace_wait)
-    except (f294.SetupError, subprocess.CalledProcessError) as e:
+    except (f294.SetupError, subprocess.CalledProcessError, OSError) as e:
         print(f"F300_RESULT SETUP_ERROR {e}")
         print("\n".join(v.tail(v.server_log or "", 40)))
         print("\n".join(t.diag()))
@@ -438,6 +485,11 @@ def main():
         f294.cleanup(v)
         if reg:
             reg.kill()
+            reg.wait()
+        if linked and os.path.islink(BY_PATH):
+            os.unlink(BY_PATH)
+        for dev in loops:
+            subprocess.run(["losetup", "-d", dev], check=False)
     for c in CASES:
         r = res.get(c, ["not reached"])
         print(f"F300 CASE {c} {NAMES[c]} {'PASS' if not r else 'FAIL'}"
