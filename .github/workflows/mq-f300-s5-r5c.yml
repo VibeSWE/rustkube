@@ -1,0 +1,95 @@
+# Verification branch only. The checkout under test is the unmodified candidate.
+name: MQ f300-s5-r5c
+on:
+  push:
+    branches: [t3/mq-f300-s5-r5c]
+permissions:
+  contents: read
+env:
+  CARGO_BUILD_JOBS: "3"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+  CANDIDATE: d00fb9b99d705f7d86776094158606379a164f83
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [workspace, lint]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Check the candidate revision
+        run: test "$(git rev-parse HEAD)" = "$CANDIDATE"
+      - name: Install protobuf compiler for raft-proto
+        if: matrix.part == 'workspace'
+        run: |
+          if ! command -v protoc; then
+            sudo apt-get update -qq
+            sudo apt-get install -y protobuf-compiler
+          fi
+      - name: Check the full workspace and the changed crates
+        if: matrix.part == 'workspace'
+        run: |
+          cargo check --workspace --all-targets --locked
+          cargo clippy --locked --no-deps --all-targets -p rustkube-kubelet-rt -p rustkube-rt -- -D warnings
+      - name: Tier-1 lint and harness checks
+        if: matrix.part == 'lint'
+        env:
+          CI_CHECK_FMT: "1"
+          CI_TIER1_PART: lint
+        run: ./scripts/ci-tier1.sh
+
+  slices:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d00fb9b99d705f7d86776094158606379a164f83
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check each integration commit
+        run: |
+          set -euo pipefail
+          for rev in d00fb9b99d705f7d86776094158606379a164f83; do
+            git checkout --quiet --detach "$rev"
+            test "$(git rev-parse HEAD)" = "$rev"
+            git log -1 --oneline
+            cargo fmt --all -- --check
+            cargo xtask ci-fast > "$RUNNER_TEMP/ci-fast.log" 2>&1 || { tail -60 "$RUNNER_TEMP/ci-fast.log"; exit 1; }
+            git diff --exit-code HEAD
+            echo "PASS $rev"
+          done
+  tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d00fb9b99d705f7d86776094158606379a164f83
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Verify approved S5 diff and test the runtime and adapter
+        run: |
+          test "$(git rev-parse HEAD)" = "d00fb9b99d705f7d86776094158606379a164f83"
+          set -euo pipefail
+          test "$(git rev-parse HEAD^)" = "b2ae68ce4e6fd93e0d65cede76d15339c66d1f7a"
+          git diff HEAD^ HEAD | sha256sum | grep -Fx '687395a5530aeccee208aab073272c46b399101507909c70b9700b8bb557e442  -'
+          git diff 0b8eee38cfcbc6b9457d09fb952d780d51e98b9a af633104c2e85aab2b2cd3a0263cde68890e4826 > "$RUNNER_TEMP/reviewed.diff"
+          git diff HEAD^ HEAD | cmp - "$RUNNER_TEMP/reviewed.diff"
+          git diff --exit-code "af633104c2e85aab2b2cd3a0263cde68890e4826" HEAD -- crates/rustkube-rt crates/rustkube-kubelet-rt Cargo.lock Cargo.toml .github/workflows/root-tests.yml scripts/root-gated-tests.py scripts/root-gated-tests.expected
+          cargo nextest run --locked --no-fail-fast -p rustkube-rt -p rustkube-kubelet-rt -p rk-kubelet -p rk-csi-local
