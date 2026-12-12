@@ -14,7 +14,9 @@ Cases (gating unless marked report):
   1 capacity    node capacity and allocatable show gpu.intel.com/i915 = 3
   2 device      a NON-privileged pod requesting 1 is scheduled and Running; A is the host node
                 (type, major:minor), opens O_RDWR, takes a write the host reads back; a mknod'ed
-                node of the unallocated B fails to open with EPERM; the by-path Mount opens, reads
+                node of B on nodev /dev fails with EACCES. A separate observer reads both loop
+                markers before joining the container cgroup, then reads A and must get EPERM
+                opening B with the same host mounts. The by-path Mount opens, reads
                 A's marker and is mounted ro; exactly one Allocate (main response shape: devices +
                 ro mount + one CDI name, which is ignored)
   3 env         the pod's FOO=pod wins over the plugin's FOO=plugin
@@ -241,6 +243,25 @@ class E2E:
         r = wait_until(lambda: self.node_res() == ("3", "3"), 180)
         return [] if r else [f"capacity/allocatable never ('3','3') within 180 s: {self.node_res()}"]
 
+    def device_policy(self, cid, a, b):
+        # Resolve the live payload by its API container ID. The observer independently
+        # verifies the leaf name, membership, loop identities and both backing files.
+        pattern = rf"RK rt started id={re.escape(cid)} pid=(\d+) "
+        starts = self.v.tail(self.v.rt_log, 2, pattern)
+        if not cid or len(starts) != 1:
+            return [f"cannot identify one live main container for {cid!r}"]
+        pid = int(re.search(pattern, starts[0]).group(1))
+        args = [f294.CG_BASE, pid, cid, self.v.work, [(*a, MARK_A), (*b, MARK_B)]]
+        try:
+            result = subprocess.run([sys.executable, "-I", os.path.join(HERE, "device_probe.py"),
+                                     json.dumps(args)], timeout=15, capture_output=True, text=True)
+        except (OSError, subprocess.TimeoutExpired) as err:
+            return [f"device observer failed: {err}"]
+        print(result.stdout, end="", flush=True)
+        if result.returncode or not result.stdout.rstrip().endswith(f"pid={pid} A=OK B=EPERM"):
+            return [f"device observer failed ({result.returncode}): {result.stderr[-700:]}"]
+        return []
+
     def case2_3(self, a, b):
         a_dev, a_maj, a_min = a
         self.create(pod("main", container_script(a_dev, b[1:]), env={"FOO": "pod"}))
@@ -279,11 +300,15 @@ class E2E:
         if got != WMARK.encode():
             r2.append(f"host reads {got!r} at {a_dev}+{WOFF}, want the container's {WMARK!r}")
         sib = [ln for ln in lines if ln.startswith("F300 SIB ")]
-        if not has("F300 SIB mknod=OK"):
-            r2.append(f"sibling: mknod failed, EPERM not testable: {sib}")
-        elif not any(ln.startswith("F300 SIB open=FAIL") and "Operation not permitted" in ln
-                     for ln in lines):
-            r2.append(f"sibling {b[0]} (unallocated) did not fail with EPERM: {sib}")
+        # nodev rejects this open independently of the device cgroup.
+        dev_mount = [ln.split() for ln in lines if ln.startswith("F300 mi ") and " /dev " in ln]
+        if not any(len(m) > 7 and m[6] == "/dev" and "nodev" in m[7].split(",")
+                   for m in dev_mount):
+            r2.append(f"missing nodev on /dev: {dev_mount}")
+        if not has("F300 SIB mknod=OK") or not any(
+                ln.startswith("F300 SIB open=FAIL") and "Permission denied" in ln for ln in sib):
+            r2.append(f"expected mknod then EACCES on nodev /dev: {sib}")
+        r2.extend(self.device_policy(f294.cid_of(cs), a, b))
         mi = [ln for ln in lines if ln.startswith("F300 mi ") and f" {BY_PATH} " in ln]
         if not mi or not re.search(r"(^|,)ro(,|$)", mi[-1].split()[7] if len(
                 mi[-1].split()) > 7 else ""):
