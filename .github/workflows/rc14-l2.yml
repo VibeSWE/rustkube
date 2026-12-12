@@ -1,0 +1,107 @@
+name: RC14 release L2 worker and Local service proof
+
+on:
+  push:
+    branches: ["t3/f294-run-rc14"]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: lb-proof-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: never
+  KUBECTL_VERSION: v1.37.3
+  METALLB_VERSION: v0.15.2
+  KIND_VERSION: v0.29.0
+
+jobs:
+  proof:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Free runner disk and stop Docker
+        run: |
+          sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache
+      - uses: actions/checkout@v4
+        with:
+          ref: 3ea4d7963560587ccd420e65efdc35df651b98f4
+      - name: Verify checkout
+        run: test "$(git rev-parse HEAD)" = 3ea4d7963560587ccd420e65efdc35df651b98f4
+      - uses: actions/download-artifact@v4
+        with:
+          name: f285-bin-rc14
+          github-token: ${{ github.token }}
+          path: release
+          run-id: 48914763412
+      - name: Kit (binary + pinned kubectl + arping)
+        run: |
+          set -euo pipefail
+          KIT=$RUNNER_TEMP/kit; echo "KIT=$KIT" >> "$GITHUB_ENV"
+          echo "d827f9485d7c489a189c68d35e7bb0fa919e5c304fc65a6cda97f20adff84f6b  release/rustkube" | sha256sum -c -
+          mkdir -p "$KIT/bin"
+          install -m 0755 release/rustkube "$KIT/bin/rustkube"
+          cp release/SHA256SUMS "$KIT/bin/"
+          sha256sum "$KIT/bin/rustkube"
+          ( cd "$KIT/bin" && sha256sum -c --quiet SHA256SUMS )
+          curl -fsSLo "$KIT/kubectl" "https://dl.k8s.io/release/$KUBECTL_VERSION/bin/linux/amd64/kubectl"
+          echo "$(curl -fsSL "https://dl.k8s.io/release/$KUBECTL_VERSION/bin/linux/amd64/kubectl.sha256")  $KIT/kubectl" | sha256sum -c --quiet
+          chmod 0755 "$KIT/kubectl"
+          sudo apt-get install -y -qq iputils-arping >/dev/null
+      - name: Exercise a Local service with one eligible endpoint
+        run: |
+          python3 -I - <<'PY'
+          from pathlib import Path
+          p = Path('tools/lb-proof/proof.sh')
+          s = p.read_text().replace("TIMEOUT_S=6", "TIMEOUT_S=30").replace("EXPECTED_CHECKS=15", "EXPECTED_CHECKS=17")
+          s = s.replace('labels: {app: echo}', 'labels: {app: echo, worker: $n}')
+          before = 'step "failover:'
+          assert s.count(before) == 1
+          extra = r"""
+          step "Local service with its only endpoint on rkb"
+          k apply -f - >/dev/null <<YAML
+          apiVersion: v1
+          kind: Service
+          metadata: {name: localweb, namespace: default}
+          spec:
+            type: LoadBalancer
+            externalTrafficPolicy: Local
+            selector: {app: echo, worker: rkb}
+            ports: [{port: 80, targetPort: 8080}]
+          YAML
+          local_ready() { [ "$(announcer localweb)" = rkb ] && [ "$(lb_ip localweb)" = "$NET.241" ]; }
+          waitfor 120 local_ready
+          pass_if LOCAL_WORKER "announcer=$(announcer localweb) ip=$(lb_ip localweb)" local_ready
+          local_http() { curl -fsS --max-time 3 "http://$NET.241/hostname" | grep -q 'echo-rkb'; }
+          waitfor 60 local_http
+          pass_if LOCAL_HTTP "VIP reaches echo-rkb" local_http
+          k delete svc localweb --wait=true --timeout=60s >/dev/null
+          """
+          p.write_text(s.replace(before, extra + before))
+          PY
+      - name: shellcheck
+        run: shellcheck -S warning tools/lb-proof/proof.sh tools/lb-proof/scenario.sh
+      - name: Boot three nspawn nodes
+        run: sudo env RK_NSPAWN_DNS="1.1.1.1 8.8.8.8" RK_NSPAWN_NODES="rkA rkB rkC" bash tools/multinode-quickstart/setup-nodes.sh "$(id -un)"
+      - name: Run the proof
+        run: |
+          set -euo pipefail
+          export RUN_URL="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          bash tools/lb-proof/proof.sh
+      - name: Summary
+        if: always()
+        run: |
+          { echo '```'; cat "$KIT/lb-report.txt" 2>/dev/null || echo "no report"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          mkdir -p results && cp -r "$KIT/lb-report.txt" "$KIT/scenario-rustkube.txt" "$KIT/logs" results/ 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: lb-proof-${{ github.sha }}
+          path: results/
+          if-no-files-found: warn
+          retention-days: 30
+

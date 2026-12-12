@@ -1,10 +1,10 @@
 [
   {
-    "id": "skewed-rc13-over-rc11",
+    "id": "skewed-rc14-over-rc11",
     "mode": "upgrade",
-    "new_sha": "a19fd62383eb184c15cdb36e6fe4724ffd6399d1",
-    "new_sha256": "b09bf8022534b026cf5f5ca9f13a87695db37390fcc1c5010e085db17f26f1fb",
-    "new_from_run": "48896115173",
+    "new_sha": "3ea4d7963560587ccd420e65efdc35df651b98f4",
+    "new_sha256": "d827f9485d7c489a189c68d35e7bb0fa919e5c304fc65a6cda97f20adff84f6b",
+    "new_from_run": "48914763412",
     "old_sha": "df0d8190256496f118d1f74a16c243f8c81e7b68",
     "old_sha256": "e92364c1691ce15cf3282a5b785cdea341e8672f18a1819abd427beb3115a55e",
     "old_from_run": "48737971090",
@@ -12,14 +12,38 @@
     "upgrade_from": "skewed"
   },
   {
-    "id": "capable-rc13-over-rc12",
+    "id": "capable-rc14-over-rc12",
     "mode": "upgrade",
-    "new_sha": "a19fd62383eb184c15cdb36e6fe4724ffd6399d1",
-    "new_sha256": "b09bf8022534b026cf5f5ca9f13a87695db37390fcc1c5010e085db17f26f1fb",
-    "new_from_run": "48896115173",
+    "new_sha": "3ea4d7963560587ccd420e65efdc35df651b98f4",
+    "new_sha256": "d827f9485d7c489a189c68d35e7bb0fa919e5c304fc65a6cda97f20adff84f6b",
+    "new_from_run": "48914763412",
     "old_sha": "fbc321272c83b03f659a1192cad9d7caf22e5352",
     "old_sha256": "33a3e91c112b83bd07e37768814e42e59358a7fe8130f03af374c79de5c4f62d",
     "old_from_run": "48755648569",
+    "expect_fail": "",
+    "upgrade_from": "capable"
+  },
+  {
+    "id": "capable-rc14-over-rc13",
+    "mode": "upgrade",
+    "new_sha": "3ea4d7963560587ccd420e65efdc35df651b98f4",
+    "new_sha256": "d827f9485d7c489a189c68d35e7bb0fa919e5c304fc65a6cda97f20adff84f6b",
+    "new_from_run": "48914763412",
+    "old_sha": "a19fd62383eb184c15cdb36e6fe4724ffd6399d1",
+    "old_sha256": "b09bf8022534b026cf5f5ca9f13a87695db37390fcc1c5010e085db17f26f1fb",
+    "old_from_run": "48896115173",
+    "expect_fail": "",
+    "upgrade_from": "capable"
+  },
+  {
+    "id": "rollback-rc14-to-rc13",
+    "mode": "selfexe",
+    "new_sha": "3ea4d7963560587ccd420e65efdc35df651b98f4",
+    "new_sha256": "d827f9485d7c489a189c68d35e7bb0fa919e5c304fc65a6cda97f20adff84f6b",
+    "new_from_run": "48914763412",
+    "old_sha": "a19fd62383eb184c15cdb36e6fe4724ffd6399d1",
+    "old_sha256": "b09bf8022534b026cf5f5ca9f13a87695db37390fcc1c5010e085db17f26f1fb",
+    "old_from_run": "48896115173",
     "expect_fail": "",
     "upgrade_from": "capable"
   }
