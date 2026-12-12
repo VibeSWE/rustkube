@@ -12,9 +12,9 @@ struct Host {
 }
 
 impl DevicePluginHost for Host {
-    fn start(&self) -> Result<Arc<dyn DevicePlugins>, String> {
+    fn start(&self) -> std::io::Result<Arc<dyn DevicePlugins>> {
         if self.fail.load(Ordering::SeqCst) {
-            return Err("socket busy".to_owned());
+            return Err(std::io::Error::other("socket busy"));
         }
         self.starts.fetch_add(1, Ordering::SeqCst);
         Ok(self.plugin.clone())

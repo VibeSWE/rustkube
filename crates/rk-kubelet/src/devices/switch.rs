@@ -11,6 +11,7 @@
 //! `CreateContainerConfigError` until the service runs again. Running
 //! containers keep their devices.
 
+use std::io;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rk_device_plugin::api::{ContainerAllocateResponse, ContainerPreferredAllocationRequest};
@@ -22,17 +23,18 @@ pub trait DevicePluginHost: Send + Sync + 'static {
     /// Starts serving; the service stops when the returned value is dropped.
     ///
     /// # Errors
-    /// The service cannot start (directory, socket).
-    fn start(&self) -> Result<Arc<dyn DevicePlugins>, String>;
+    /// The service cannot start (directory, socket). `AddrInUse` and
+    /// `WouldBlock` indicate another listener owns the registration path.
+    fn start(&self) -> io::Result<Arc<dyn DevicePlugins>>;
 }
 
 impl DevicePluginHost for rk_device_plugin::DevicePluginConfig {
-    fn start(&self) -> Result<Arc<dyn DevicePlugins>, String> {
+    fn start(&self) -> io::Result<Arc<dyn DevicePlugins>> {
         match rk_device_plugin::DevicePluginManager::start(self.clone()) {
             Ok(m) => Ok(Arc::new(m)),
-            Err(e) => Err(format!(
-                "cannot serve device plugins in {}: {e}",
-                self.dir.display()
+            Err(e) => Err(io::Error::new(
+                e.kind(),
+                format!("cannot serve device plugins in {}: {e}", self.dir.display()),
             )),
         }
     }
@@ -55,6 +57,7 @@ pub enum SwitchChange {
 struct SwitchState {
     running: Option<Arc<dyn DevicePlugins>>,
     failed: Option<String>,
+    foreign_listener: bool,
 }
 
 /// The device plugins while the service runs, none otherwise.
@@ -104,9 +107,14 @@ impl PluginSwitch {
 
     /// Starts or stops the service to match the runtime: `Some(true)`
     /// starts it (retried on every call until it starts), `Some(false)`
-    /// stops it, `None` (not known now) keeps it as it is.
+    /// stops it, `None` (not known now) keeps it as it is. After a socket
+    /// collision, stay disabled until kubelet restart. Otherwise a routine
+    /// health check could claim the socket while the other kubelet restarts.
     pub fn follow(&self, capable: Option<bool>) -> SwitchChange {
         let mut st = self.lock();
+        if st.foreign_listener {
+            return SwitchChange::None;
+        }
         match (capable, st.running.is_some()) {
             (Some(true), false) => match self.host.start() {
                 Ok(p) => {
@@ -114,10 +122,25 @@ impl PluginSwitch {
                     st.failed = None;
                     SwitchChange::Started
                 }
-                Err(e) if st.failed.as_deref() == Some(e.as_str()) => SwitchChange::None,
+                Err(e)
+                    if matches!(
+                        e.kind(),
+                        io::ErrorKind::AddrInUse | io::ErrorKind::WouldBlock
+                    ) =>
+                {
+                    st.foreign_listener = true;
+                    SwitchChange::Failed(format!(
+                        "{e}. Device plugins disabled until kubelet restart. Use a separate \
+                         --device-plugin-dir or set it to an empty string on a shared host."
+                    ))
+                }
                 Err(e) => {
-                    st.failed = Some(e.clone());
-                    SwitchChange::Failed(e)
+                    let msg = e.to_string();
+                    if st.failed.as_ref() == Some(&msg) {
+                        return SwitchChange::None;
+                    }
+                    st.failed = Some(msg.clone());
+                    SwitchChange::Failed(msg)
                 }
             },
             (Some(false), true) => {

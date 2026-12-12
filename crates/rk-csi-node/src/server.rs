@@ -424,8 +424,8 @@ fn trailers_only(status: &Status) -> Response<RespBody> {
 /// Removes a stale socket at `path` (caller holds `lock`). A live socket
 /// (something accepts on it) is `AddrInUse`; any other file type is
 /// `AlreadyExists`. Only a `connect(2)` that proves nobody listens —
-/// `ECONNREFUSED` (or the entry vanishing, `ENOENT`) — makes a socket
-/// stale: any other probe failure (`EACCES`, `EAGAIN`, `EMFILE`, ...) is
+/// `ECONNREFUSED` — makes a socket stale. Any other probe failure
+/// (`ENOENT` after the initial stat, `EACCES`, `EAGAIN`, ...) is
 /// returned and the socket is left alone. The unlink is relative to the
 /// pinned parent and only removes the very inode that was probed.
 fn clear_stale_socket(lock: &SocketLock, path: &Path) -> io::Result<()> {
@@ -438,21 +438,23 @@ fn clear_stale_socket(lock: &SocketLock, path: &Path) -> io::Result<()> {
             format!("{} exists and is not a socket", path.display()),
         ));
     }
-    match std::os::unix::net::UnixStream::connect(path) {
-        Ok(_live) => Err(io::Error::new(
+    // A full accept queue must not stall the caller (which can be the
+    // kubelet's health check) or other users of the socket lock.
+    use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
+    let fd = rustix::net::socket_with(
+        AddressFamily::UNIX,
+        SocketType::STREAM,
+        SocketFlags::CLOEXEC | SocketFlags::NONBLOCK,
+        None,
+    )?;
+    match rustix::net::connect(&fd, &SocketAddrUnix::new(path)?) {
+        Ok(()) => Err(io::Error::new(
             io::ErrorKind::AddrInUse,
             format!("a live server already serves {}", path.display()),
         )),
-        Err(e)
-            if matches!(
-                e.kind(),
-                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
-            ) =>
-        {
-            lock.unlink_if(dev_ino(&st))
-        }
+        Err(rustix::io::Errno::CONNREFUSED) => lock.unlink_if(dev_ino(&st)),
         Err(e) => Err(io::Error::new(
-            e.kind(),
+            io::Error::from(e).kind(),
             format!(
                 "cannot tell whether {} is stale ({e}); refusing to replace it",
                 path.display()
@@ -732,6 +734,50 @@ mod tests {
         std::fs::remove_file(&sock).unwrap();
         drop(std::os::unix::net::UnixListener::bind(&sock).unwrap());
         let _third = serve_uds(&sock, slow(0)).unwrap();
+    }
+
+    #[test]
+    fn missing_probe_path_does_not_unlink_the_pinned_socket() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("before");
+        let moved = tmp.path().join("after");
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("kubelet.sock");
+        let _foreign = std::os::unix::net::UnixListener::bind(&path).unwrap();
+        let lock = lock_socket_path(&path).unwrap();
+        // The pinned directory still has a live socket, but connect now
+        // returns ENOENT. Only ECONNREFUSED may authorize an unlink.
+        std::fs::rename(dir, &moved).unwrap();
+        let result = clear_stale_socket(&lock, &path);
+        drop(std::os::unix::net::UnixStream::connect(moved.join("kubelet.sock")).unwrap());
+        assert_eq!(result.unwrap_err().kind(), io::ErrorKind::NotFound);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn full_accept_queue_refuses_replacement_without_blocking() {
+        use rustix::net::{AddressFamily, SocketAddrUnix, SocketType};
+        let tmp = tempfile::tempdir().unwrap();
+        let path = tmp.path().join("kubelet.sock");
+        let listener = rustix::net::socket(AddressFamily::UNIX, SocketType::STREAM, None).unwrap();
+        rustix::net::bind(&listener, &SocketAddrUnix::new(&path).unwrap()).unwrap();
+        rustix::net::listen(&listener, 0).unwrap();
+        let _queued = std::os::unix::net::UnixStream::connect(&path).unwrap();
+        let ino = path.metadata().unwrap().ino();
+        let lock = lock_socket_path(&path).unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let probe = path.clone();
+        let task = std::thread::spawn(move || {
+            drop(tx.send(clear_stale_socket(&lock, &probe)));
+        });
+        let result = rx.recv_timeout(Duration::from_secs(5));
+        drop(listener); // unblock a regressed blocking connect before joining
+        task.join().unwrap();
+        assert_eq!(
+            result.unwrap().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        assert_eq!(path.metadata().unwrap().ino(), ino);
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

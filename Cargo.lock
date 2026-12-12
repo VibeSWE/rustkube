@@ -2163,6 +2163,7 @@ dependencies = [
  "rustix 1.1.6",
  "rustkube-oci",
  "rustls",
+ "tempfile",
  "tokio",
  "tokio-rustls",
 ]
