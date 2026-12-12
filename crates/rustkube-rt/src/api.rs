@@ -958,9 +958,10 @@ pub enum Response {
 }
 
 // [`Response::Capabilities`] bit table: mask values (single-bit powers of
-// two, one per feature, never reused); the next free one is 4, not 3.
+// two, one per feature, never reused); the next free one is 8.
 //   1 = CAP_APPARMOR_LOCALHOST (F-303)
 //   2 = CAP_DEVICE_CGROUP (F-301)
+//   4 = CAP_DEVICE_MAPPINGS (F-300)
 // A client treats an unknown bit as absent and an rt that predates the
 // request (connection dropped) as having none of them.
 
@@ -980,8 +981,19 @@ pub const CAP_APPARMOR_LOCALHOST: u64 = 1;
 /// it.
 pub const CAP_DEVICE_CGROUP: u64 = 2;
 
+/// [`Response::Capabilities`] bit: this rt creates a container's
+/// device-plugin devices ([`ContainerSpec::devices`], passed as fds) and
+/// allows them in its device cgroup (F-300). Set only under
+/// `--isolation full` where a device program can be queried, so a
+/// container allocated devices is never created without them.
+pub const CAP_DEVICE_MAPPINGS: u64 = 4;
+
 /// Every assigned [`Response::Capabilities`] mask (add new ones here).
-const CAP_MASKS: &[u64] = &[CAP_APPARMOR_LOCALHOST, CAP_DEVICE_CGROUP];
+const CAP_MASKS: &[u64] = &[
+    CAP_APPARMOR_LOCALHOST,
+    CAP_DEVICE_CGROUP,
+    CAP_DEVICE_MAPPINGS,
+];
 const _: () = {
     let mut i = 0;
     while i < CAP_MASKS.len() {

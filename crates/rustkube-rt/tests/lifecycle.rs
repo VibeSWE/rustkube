@@ -1591,6 +1591,90 @@ fn device_cgroup_capability() {
     );
 }
 
+/// F-300: `Client::device_mappings_support` is `true` only for an rt that
+/// answers `Capabilities` with [`rustkube_rt::api::CAP_DEVICE_MAPPINGS`]:
+/// an rt that predates the op (the same rt drops the resent request), one
+/// that answers without the bit or `Unsupported` is `false`, and an rt that
+/// restarts on every drop is undecided (an error, never "creates devices").
+fn device_mappings_capability_probe() {
+    use rustkube_rt::api::{CAP_APPARMOR_LOCALHOST, CAP_DEVICE_CGROUP, CAP_DEVICE_MAPPINGS};
+    use std::sync::atomic::{AtomicU32, Ordering};
+    let dir = common::private_tempdir("dev-cap");
+    let sock = dir.join("predates.sock");
+    fake_rt(&sock, |_| None);
+    let mut c = Client::connect(&sock).unwrap();
+    assert!(!c.device_mappings_support().unwrap());
+    drop(c);
+    for (name, resp, want) in [
+        (
+            "rc13",
+            Response::Capabilities {
+                bits: CAP_APPARMOR_LOCALHOST,
+            },
+            false,
+        ),
+        (
+            "unsupported",
+            Response::Error {
+                code: ErrorCode::Unsupported,
+                message: "unknown request".to_owned(),
+            },
+            false,
+        ),
+        (
+            "cgroup_only",
+            Response::Capabilities {
+                bits: CAP_APPARMOR_LOCALHOST | CAP_DEVICE_CGROUP,
+            },
+            false,
+        ),
+        (
+            "both",
+            Response::Capabilities {
+                bits: CAP_APPARMOR_LOCALHOST | CAP_DEVICE_CGROUP | CAP_DEVICE_MAPPINGS,
+            },
+            true,
+        ),
+        (
+            "devices",
+            Response::Capabilities {
+                bits: CAP_APPARMOR_LOCALHOST | CAP_DEVICE_MAPPINGS,
+            },
+            true,
+        ),
+    ] {
+        let sock = dir.join(format!("{name}.sock"));
+        fake_rt(&sock, move |req| match req {
+            Request::Capabilities => Some((resp.clone(), Vec::new())),
+            _ => None,
+        });
+        let mut c = Client::connect(&sock).unwrap();
+        assert_eq!(c.device_mappings_support().unwrap(), want, "{name}");
+        drop(c);
+    }
+    let sock = dir.join("restarting.sock");
+    let generation = std::sync::Arc::new(AtomicU32::new(1));
+    fake_rt_with(
+        &sock,
+        move || Response::Version {
+            api: rustkube_rt::api::API_VERSION,
+            anchor_proto: 1,
+            generation: generation.fetch_add(1, Ordering::SeqCst),
+            pid: 4242,
+            exit_info: String::new(),
+            resource_update: true,
+        },
+        |_| None,
+    );
+    let mut c = Client::connect(&sock).unwrap();
+    assert!(c.device_mappings_support().is_err());
+    drop(c);
+    // The real rt answers definitively.
+    let s = stack("dev-cap", &[]);
+    let mut c = s.client();
+    assert!(!c.device_mappings_support().unwrap(), "--isolation none");
+}
+
 fn main() -> ExitCode {
     if let Some(code) = common::maybe_run_anchor() {
         return code;
@@ -1612,6 +1696,10 @@ fn main() -> ExitCode {
         (
             "apparmor_localhost_capability_probe",
             apparmor_localhost_capability_probe,
+        ),
+        (
+            "device_mappings_capability_probe",
+            device_mappings_capability_probe,
         ),
         ("device_cgroup_capability", device_cgroup_capability),
         ("log_rotation", log_rotation),
