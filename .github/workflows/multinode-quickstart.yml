@@ -84,17 +84,17 @@ concurrency:
 
 env:
   CARGO_TERM_COLOR: always
-  RC_COMMIT: ${{ inputs.rc_commit }}
-  RC_SHA256: ${{ inputs.rc_sha256 }}
-  RC_ID: ${{ inputs.rc_id }}
-  RC_MANIFEST_SHA256: ${{ inputs.rc_manifest_sha256 }}
+  RC_COMMIT: "3ea4d7963560587ccd420e65efdc35df651b98f4"
+  RC_SHA256: "d827f9485d7c489a189c68d35e7bb0fa919e5c304fc65a6cda97f20adff84f6b"
+  RC_ID: "rc14"
+  RC_MANIFEST_SHA256: "4e8f315847436390ea3e907ec093594603cb716f6b065277a16595fa293fd1d3"
   RC_RUSTC: ${{ inputs.rc_rustc || '1.100.1' }}
   RC_EXPECTED_CHECKS: ${{ inputs.rc_expected_checks || '49' }}
   RK_F168_TEST_RESTART_PRIMARY: ${{ inputs.test_restart_primary && '1' || '' }}
 
 jobs:
   build:
-    name: Build rustkube (${{ inputs.rc_commit != '' && 'RC reproduce' || inputs.profile || 'gate' }})
+    name: Build rustkube (RC14 reproduce)
     runs-on: ubuntu-24.04
     timeout-minutes: 150
     outputs:
@@ -111,7 +111,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          fetch-depth: ${{ inputs.rc_commit != '' && '0' || '1' }}
+          fetch-depth: 0
 
       # ---------- iteration run: this ref, gate (or release) profile ----------
       - name: Install Rust toolchain
