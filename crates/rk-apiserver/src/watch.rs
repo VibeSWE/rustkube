@@ -14,6 +14,7 @@
 //! (carrying the previous state at the event revision), and changes outside
 //! the set are dropped.
 
+use core::any::TypeId;
 use core::cmp::Reverse;
 use core::future::Future;
 use core::marker::PhantomData;
@@ -100,12 +101,81 @@ pub enum WatchItem<K> {
     Error(Box<Status>),
 }
 
+/// A kubelet watches all Pods with an exact spec.nodeName selector. Without
+/// sharing, a deletion makes every node decode the same Pod just to reject
+/// it. Memoize only the node comparison input from a successful full decode.
+/// A hit can rule out a match, never authorize delivery or supply an object.
+///
+/// The key and revision only choose a slot. Require byte equality even on a
+/// hit: a batch can rewrite one key, and snapshot replacement can reuse RVs.
+/// Copy bounded slices so a small value cannot pin a much larger backing
+/// buffer. At most 8 MiB of values plus 256 KiB of names per pipeline, freed
+/// when its last such watch drops. Never lock the store or decode under a lock.
+pub(crate) struct PodNodes {
+    slots: Box<[Mutex<Option<PodNode>>]>,
+}
+
+struct PodNode {
+    value: Box<[u8]>,
+    node: Box<str>,
+}
+
+struct NodeFilter {
+    nodes: Arc<PodNodes>,
+    required: Box<str>,
+}
+
+impl NodeFilter {
+    const SLOTS: u64 = 1024;
+    const MAX_VALUE: usize = 8 * 1024;
+    const MAX_NAME: usize = 256;
+
+    fn for_watch<K: ApiKind>(
+        sel: &Selectors,
+        shared: &Mutex<std::sync::Weak<PodNodes>>,
+    ) -> Option<Self> {
+        if TypeId::of::<K>() != TypeId::of::<rk_api_core::Pod>() {
+            return None;
+        }
+        let term = sel
+            .fields
+            .terms
+            .iter()
+            .find(|t| !t.negate && t.field == "spec.nodeName")?;
+        let mut weak = shared.lock().unwrap_or_else(PoisonError::into_inner);
+        let nodes = weak.upgrade().unwrap_or_else(|| {
+            let nodes = Arc::new(PodNodes {
+                slots: (0..Self::SLOTS).map(|_| Mutex::new(None)).collect(),
+            });
+            *weak = Arc::downgrade(&nodes);
+            nodes
+        });
+        Some(Self {
+            nodes,
+            required: term.value.as_str().into(),
+        })
+    }
+
+    fn slot(&self, entry: &KvEntry) -> Option<&Mutex<Option<PodNode>>> {
+        use core::hash::{Hash, Hasher};
+        if entry.value.len() > Self::MAX_VALUE {
+            return None;
+        }
+        let mut h = std::hash::DefaultHasher::new();
+        entry.key.hash(&mut h);
+        entry.mod_rev.get().hash(&mut h);
+        let index = usize::try_from(h.finish() % Self::SLOTS).ok()?;
+        self.nodes.slots.get(index)
+    }
+}
+
 /// Typed, selector-filtered watch.
 pub struct KindWatch<K, W> {
     cursor: Option<W>,
     dual: Option<Box<DualWatch<W>>>,
     wait_fresh: Option<Box<WaitFresh<W>>>,
     sel: Selectors,
+    node_filter: Option<NodeFilter>,
     allow_bookmarks: bool,
     hide_initial_end: bool,
     /// The initial snapshot (if any) has been delivered.
@@ -1102,6 +1172,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             min_rev,
             rev_open: false,
             service_ip_families,
+            node_filter: None,
             _kind: PhantomData,
         }
     }
@@ -1128,6 +1199,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             min_rev,
             rev_open: false,
             service_ip_families,
+            node_filter: None,
             _kind: PhantomData,
         }
     }
@@ -1152,6 +1224,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             min_rev: Revision(0),
             rev_open: false,
             service_ip_families,
+            node_filter: None,
             _kind: PhantomData,
         }
     }
@@ -1170,6 +1243,7 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
             min_rev: Revision(0),
             rev_open: false,
             service_ip_families: crate::alloc::ClusterIpFamilies::SingleV4,
+            node_filter: None,
             _kind: PhantomData,
         }
     }
@@ -1375,7 +1449,23 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
         }
     }
 
-    fn decode_at(&mut self, e: &KvEntry, rev: Revision) -> Result<K, WatchItem<K>> {
+    /// A cached non-match is equivalent to an absent side of a selector
+    /// transition. Check both sides independently, including on deletion.
+    fn candidate_at(&mut self, e: &KvEntry, rev: Revision) -> Result<Option<K>, WatchItem<K>> {
+        let mut fill = None;
+        if let Some(filter) = &self.node_filter {
+            if let Some(slot) = filter.slot(e) {
+                let cached = slot.lock().unwrap_or_else(PoisonError::into_inner);
+                match cached
+                    .as_ref()
+                    .filter(|p| p.value.as_ref() == e.value.as_ref())
+                {
+                    Some(p) if p.node != filter.required => return Ok(None),
+                    Some(_) => {}
+                    None => fill = Some(slot),
+                }
+            }
+        }
         match decode_stored::<K>(e) {
             Ok(mut o) => {
                 if let Some(svc) = o.service_mut() {
@@ -1387,7 +1477,19 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
                     o.meta_mut().resource_version = rv_string(rev);
                 }
                 o.stamp_type_meta();
-                Ok(o)
+                if let Some(slot) = fill {
+                    if let Some(node) = o
+                        .field("spec.nodeName")
+                        .filter(|n| n.len() <= NodeFilter::MAX_NAME)
+                    {
+                        let record = PodNode {
+                            value: e.value.as_ref().into(),
+                            node: node.as_ref().into(),
+                        };
+                        *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(record);
+                    }
+                }
+                Ok(Some(o))
             }
             Err(err) => {
                 self.cursor = None;
@@ -1457,8 +1559,8 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
     ) -> Option<WatchItem<K>> {
         let everything = self.sel.is_everything();
         let cur_obj = match cur {
-            Some(e) => match self.decode_at(e, rev) {
-                Ok(o) => Some(o),
+            Some(e) => match self.candidate_at(e, rev) {
+                Ok(o) => o,
                 Err(item) => return Some(item),
             },
             None => None,
@@ -1467,8 +1569,8 @@ impl<K: ApiKind, W: WatchCursor> KindWatch<K, W> {
         // The previous state only matters when it can change the event kind.
         let need_prev = cur.is_none() || (!everything && prev.is_some());
         let prev_obj = match prev.filter(|_| need_prev) {
-            Some(e) => match self.decode_at(e, rev) {
-                Ok(o) => Some(o),
+            Some(e) => match self.candidate_at(e, rev) {
+                Ok(o) => o,
                 Err(item) => return Some(item),
             },
             None => None,
@@ -1521,6 +1623,17 @@ impl<S: KvStore> ApiPipeline<S> {
     /// WATCH with an optional linearizable `read_index()` revision obtained
     /// when `resourceVersion` is unset (see [`watch_needs_read_index`]).
     pub(crate) fn watch_with_min_rev<K: ApiKind>(
+        &self,
+        ns: &str,
+        p: &WatchParams,
+        linear_rev: Option<Revision>,
+    ) -> ApiResult<KindWatch<K, S::Watch>> {
+        let mut watch = self.open_kind_watch::<K>(ns, p, linear_rev)?;
+        watch.node_filter = NodeFilter::for_watch::<K>(&watch.sel, &self.pod_nodes);
+        Ok(watch)
+    }
+
+    fn open_kind_watch<K: ApiKind>(
         &self,
         ns: &str,
         p: &WatchParams,
