@@ -1,0 +1,109 @@
+# Verification branch only. The checkout under test is the unmodified candidate.
+name: MQ f301-w4
+on:
+  push:
+    branches: [t3/mq-f301-w4]
+permissions:
+  contents: read
+env:
+  CARGO_BUILD_JOBS: "3"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+  CANDIDATE: d944c33376235c7d70f383561545147a5f674c26
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [workspace, lint]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Check the candidate revision
+        run: test "$(git rev-parse HEAD)" = "$CANDIDATE"
+      - name: Install protobuf compiler for raft-proto
+        if: matrix.part == 'workspace'
+        run: |
+          if ! command -v protoc; then
+            sudo apt-get update -qq
+            sudo apt-get install -y protobuf-compiler
+          fi
+      - name: Check the full workspace and the changed crates
+        if: matrix.part == 'workspace'
+        run: |
+          cargo check --workspace --all-targets --locked
+          cargo clippy --locked --no-deps --all-targets -p rk-apiserver -p rk-kubelet -p rustkube-kubelet-rt -p rustkube-rt -- -D warnings
+      - name: Tier-1 lint and harness checks
+        if: matrix.part == 'lint'
+        env:
+          CI_CHECK_FMT: "1"
+          CI_TIER1_PART: lint
+        run: ./scripts/ci-tier1.sh
+
+  slices:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d944c33376235c7d70f383561545147a5f674c26
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check each integration commit
+        run: |
+          set -euo pipefail
+          for rev in f3a248d2c78ada2cc468542e85a40d26047b9b55 d7956a8c2ffa6bc59f89731252c269b6e3e2eebb e8c43ad6c7ec905d97328af6f63ef49e88a5ad23 ab80c43cac2b53750aabbbe19b8ba184000a54c7 230d84f7380f4dd0aa39ffc3a3b39ac3cba23ed7 2cca62dcad123081f333181800eb3b5c0384c79f 1a6958b14a2f31b06cdbc225e60a1c8a8e73c86a 4aa75c4d84a1e5da16de939db7129b5bdd37db91 9ae9b5c85cab08bba10faffeb8988c4ba46e3ffd f2be60664a7103562132b57469b6e656d9096cd5 d944c33376235c7d70f383561545147a5f674c26; do
+            git checkout --quiet --detach "$rev"
+            test "$(git rev-parse HEAD)" = "$rev"
+            git log -1 --oneline
+            cargo fmt --all -- --check
+            cargo xtask ci-fast > "$RUNNER_TEMP/ci-fast.log" 2>&1 || { tail -60 "$RUNNER_TEMP/ci-fast.log"; exit 1; }
+            git diff --exit-code HEAD
+            echo "PASS $rev"
+          done
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [suite, apiserver]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: d944c33376235c7d70f383561545147a5f674c26
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest
+      - name: Check harnesses and affected crates
+        if: matrix.part == 'suite'
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          python3 -I scripts/root-gated-tests.py --self-test
+          python3 -I tools/clusterloader2/test_unit.py
+          python3 -I tools/kubectl-test-cmd/test_unit.py
+          cargo nextest run --locked --no-fail-fast -p rk-kubelet -p rustkube-rt -p rustkube-kubelet-rt
+      - name: Check API server suite
+        if: matrix.part == 'apiserver'
+        env:
+          CARGO_BUILD_JOBS: "1"
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          sudo fallocate -l 16G /mnt/mq-swap
+          sudo chmod 600 /mnt/mq-swap
+          sudo mkswap /mnt/mq-swap
+          sudo swapon /mnt/mq-swap
+          nice -n 19 cargo nextest run --locked -p rk-apiserver --test suite --no-fail-fast
