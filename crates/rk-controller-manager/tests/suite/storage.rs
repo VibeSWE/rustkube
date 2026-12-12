@@ -4,11 +4,11 @@
 
 use std::collections::BTreeMap;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::time::Duration;
 
 use rk_api_core::{
-    CSIPersistentVolumeSource, Node, NodeCondition, NodeSelector, NodeSelectorRequirement,
+    CSIPersistentVolumeSource, Event, Node, NodeCondition, NodeSelector, NodeSelectorRequirement,
     NodeSelectorTerm, ObjectReference, PersistentVolume, PersistentVolumeClaim,
     PersistentVolumeClaimVolumeSource, Pod, Taint, Volume, VolumeNodeAffinity,
 };
@@ -2976,48 +2976,39 @@ async fn in_flight_bind_aborts_pv_write_when_pvc_deleted_after_matching() {
     stop(h).await;
 }
 
-/// R3 Blocker Test 1 (Astra sketch): create an omitted-class (`None`) PVC and
-/// its consumer pod BEFORE class A becomes the WFFC default, with one
-/// Available `Delete`-policy CSI PV in class A. Hold retroactive class
-/// assignment, delete the PVC between PreBind's PVC GET and PV PUT, then
-/// reconcile. The PV MUST stay `Available` with NO `claimRef` (never
-/// `Released` / reclaimed).
-#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn omitted_class_pvc_deleted_between_prebind_get_and_pv_put_keeps_pv_available() {
-    let server = FakeServer::new();
+/// The PVC and consumer predate the default class. Keep the binder stopped
+/// until the scheduler has evaluated the omitted class and the competing
+/// change has landed. Otherwise the binder can legitimately persist class A
+/// and the scheduler can bind its PV on retry.
+async fn check_omitted_class_prebind(
+    server: &FakeServer,
+    ns: &str,
+    pv_name: &str,
+    change_claim: impl Fn(&FakeServer) + Copy + Send + 'static,
+) {
     server.set_kubelet(false);
-    make_ns(&server, "astra1").await;
-    put_node(&server, "node-a", "z1", true);
-
-    // Omitted-class PVC + consumer pod exist BEFORE class-a becomes default.
-    let mut claim = pvc("astra1", "c-omitted", "1Gi", "");
+    make_ns(server, ns).await;
+    put_node(server, "node-a", "z1", true);
+    let mut claim = pvc(ns, "c-omitted", "1Gi", "");
     claim.spec.storage_class_name = None;
     server.create_now(claim);
-    server.create_now(pod_with_claims("astra1", "app", &["c-omitted"]));
+    server.create_now(pod_with_claims(ns, "app", &["c-omitted"]));
 
-    // Available Delete-policy CSI PV in class-a.
-    let mut avail = pv("pv-class-a", "1Gi", "class-a", Some("z1"));
+    let mut avail = pv(pv_name, "1Gi", "class-a", Some("z1"));
     "Delete".clone_into(&mut avail.spec.persistent_volume_reclaim_policy);
     let mut avail = server.create_now(avail);
     "Available".clone_into(&mut avail.status.phase);
     server.update_status_now(avail);
 
-    // If scheduler PreBind ever attempts to write pv-class-a, delete the PVC
-    // right between PreBind's GET and the PV PUT commit.
-    let pv_write_hit = Arc::new(AtomicU8::new(0));
+    // If PreBind attempts a speculative PUT, race it after its PVC GET.
+    let pv_write_hit = Arc::new(AtomicBool::new(false));
     let hit = Arc::clone(&pv_write_hit);
-    server.on_write("", "persistentvolumes", "pv-class-a", move |s| {
-        if hit.swap(1, Ordering::SeqCst) == 0 {
-            s.delete_now::<PersistentVolumeClaim>("astra1", "c-omitted");
-        }
+    server.on_write("", "persistentvolumes", pv_name, move |s| {
+        hit.store(true, Ordering::SeqCst);
+        change_claim(s);
     });
 
-    // Start ONLY the scheduler (retroactive class assignment is held).
-    let stop_sched = ShutdownController::new();
-    let sched = Scheduler::new(server.clone(), scheduler_options()).unwrap();
-    let sched_task = tokio::spawn(Box::pin(sched.run(stop_sched.signal())));
-
-    // Now class-a becomes the WFFC default StorageClass.
+    // Include the default in the scheduler's initial snapshot.
     let mut sc_a = class(
         "class-a",
         "WaitForFirstConsumer",
@@ -3028,116 +3019,75 @@ async fn omitted_class_pvc_deleted_between_prebind_get_and_pv_put_keeps_pv_avail
         "true".to_owned(),
     )]));
     server.create_now(sc_a);
+    let stop_sched = ShutdownController::new();
+    let sched = Scheduler::new(server.clone(), scheduler_options()).unwrap();
+    let sched_task = tokio::spawn(Box::pin(sched.run(stop_sched.signal())));
 
-    // Give the scheduler time to react while retroactive assignment is held.
-    tokio::time::sleep(Duration::from_millis(500)).await;
+    eventually(server, ns, "scheduler rejected the omitted class", || {
+        assert!(
+            !pv_write_hit.load(Ordering::SeqCst),
+            "speculative PUT of {pv_name}"
+        );
+        server.list::<Event>(Some(ns)).iter().any(|e| {
+            e.involved_object.name == "app"
+                && e.reason == "FailedScheduling"
+                && e.message.contains(rk_volume_binding::ERR_UNBOUND_IMMEDIATE)
+        })
+    })
+    .await;
 
-    // Now start PV controller to reconcile pv-class-a (after any stray write).
+    // Correct PreFilter rejection never enters PreBind. Apply the same
+    // change explicitly on this path before allowing retroactive assignment.
+    change_claim(server);
     let h = start(
-        &server,
+        server,
         storage_config(&[ControllerName::PersistentVolumeBinder]),
     )
     .await;
-
     consistently(
-        "pv-class-a must stay Available with no claimRef and never become Released",
+        &format!("{pv_name} must stay Available with no claimRef"),
         Duration::from_millis(500),
         || {
-            pv_of(&server, "pv-class-a")
+            pv_of(server, pv_name)
                 .is_some_and(|p| p.spec.claim_ref.is_none() && p.status.phase == "Available")
         },
     )
     .await;
-    assert_eq!(
-        pv_write_hit.load(Ordering::SeqCst),
-        0,
-        "scheduler must not speculatively write pv-class-a while PVC class is omitted"
-    );
 
     stop_sched.shutdown();
     sched_task.await.unwrap().unwrap();
     stop(h).await;
+    assert!(
+        !pv_write_hit.load(Ordering::SeqCst),
+        "unexpected write to {pv_name}"
+    );
 }
 
-/// R3 Blocker Test 2: if class B is assigned right after PreBind's PVC GET
-/// (and before PV PUT), class A's PV MUST keep NO `claimRef` UID (and stay
-/// `Available`).
+/// R3 Blocker Test 1: deleting the claim must never release or reclaim the PV.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn omitted_class_pvc_deleted_between_prebind_get_and_pv_put_keeps_pv_available() {
+    let server = FakeServer::new();
+    check_omitted_class_prebind(&server, "astra1", "pv-class-a", |s| {
+        s.delete_now::<PersistentVolumeClaim>("astra1", "c-omitted");
+    })
+    .await;
+}
+
+/// R3 Blocker Test 2: a class B assignment must leave class A's PV untouched.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn omitted_class_pvc_assigned_class_b_after_prebind_get_leaves_pv_a_no_uid() {
     let server = FakeServer::new();
-    server.set_kubelet(false);
-    make_ns(&server, "astra2").await;
-    put_node(&server, "node-a", "z1", true);
-
     server.create_now(class(
         "class-b",
         "WaitForFirstConsumer",
         "kubernetes.io/no-provisioner",
     ));
-    let mut claim = pvc("astra2", "c-omitted", "1Gi", "");
-    claim.spec.storage_class_name = None;
-    server.create_now(claim);
-    server.create_now(pod_with_claims("astra2", "app", &["c-omitted"]));
-
-    let mut avail = pv("pv-class-a-2", "1Gi", "class-a", Some("z1"));
-    "Delete".clone_into(&mut avail.spec.persistent_volume_reclaim_policy);
-    let mut avail = server.create_now(avail);
-    "Available".clone_into(&mut avail.status.phase);
-    server.update_status_now(avail);
-
-    // Assign class-b right before any PV PUT commits.
-    let pv_write_hit = Arc::new(AtomicU8::new(0));
-    let hit = Arc::clone(&pv_write_hit);
-    server.on_write("", "persistentvolumes", "pv-class-a-2", move |s| {
-        if hit.swap(1, Ordering::SeqCst) == 0 {
-            if let Some(mut c) = s.get::<PersistentVolumeClaim>("astra2", "c-omitted") {
-                c.spec.storage_class_name = Some("class-b".to_owned());
-                s.update_now(c);
-            }
-        }
-    });
-
-    let stop_sched = ShutdownController::new();
-    let sched = Scheduler::new(server.clone(), scheduler_options()).unwrap();
-    let sched_task = tokio::spawn(Box::pin(sched.run(stop_sched.signal())));
-
-    let mut sc_a = class(
-        "class-a",
-        "WaitForFirstConsumer",
-        "kubernetes.io/no-provisioner",
-    );
-    sc_a.metadata.annotations = Some(BTreeMap::from([(
-        rk_volume_binding::ANN_DEFAULT_STORAGE_CLASS.to_owned(),
-        "true".to_owned(),
-    )]));
-    server.create_now(sc_a);
-
-    tokio::time::sleep(Duration::from_millis(500)).await;
-
-    let h = start(
-        &server,
-        storage_config(&[ControllerName::PersistentVolumeBinder]),
-    )
+    check_omitted_class_prebind(&server, "astra2", "pv-class-a-2", |s| {
+        let mut claim = pvc_of(s, "astra2", "c-omitted").unwrap();
+        claim.spec.storage_class_name = Some("class-b".to_owned());
+        s.update_now(claim);
+    })
     .await;
-
-    consistently(
-        "pv-class-a-2 must keep no claimRef UID and stay Available",
-        Duration::from_millis(500),
-        || {
-            pv_of(&server, "pv-class-a-2")
-                .is_some_and(|p| p.spec.claim_ref.is_none() && p.status.phase == "Available")
-        },
-    )
-    .await;
-    assert_eq!(
-        pv_write_hit.load(Ordering::SeqCst),
-        0,
-        "scheduler must not speculatively write pv-class-a-2 while PVC class is omitted"
-    );
-
-    stop_sched.shutdown();
-    sched_task.await.unwrap().unwrap();
-    stop(h).await;
 }
 
 /// R4 Blocker (data exposure, upstream `pv_controller.go:664-690`): a restored
@@ -3245,6 +3195,18 @@ async fn omitted_class_wffc_pvc_schedules_once_default_class_persisted() {
     "Available".clone_into(&mut avail.status.phase);
     server.update_status_now(avail);
 
+    // Positive control for the speculative-write guards above. A real
+    // PreBind PUT must reach the hook, with the class already persisted.
+    let saw_class_a = Arc::new(AtomicBool::new(false));
+    let seen = Arc::clone(&saw_class_a);
+    server.on_write("", "persistentvolumes", "pv-class-a-3", move |s| {
+        let claim = pvc_of(s, "astra3", "c-omitted").unwrap();
+        seen.store(
+            claim.spec.storage_class_name.as_deref() == Some("class-a"),
+            Ordering::SeqCst,
+        );
+    });
+
     let h = start(
         &server,
         storage_config(&[ControllerName::PersistentVolumeBinder]),
@@ -3282,6 +3244,10 @@ async fn omitted_class_wffc_pvc_schedules_once_default_class_persisted() {
     )
     .await;
 
+    assert!(
+        saw_class_a.load(Ordering::SeqCst),
+        "expected PV PUT after class A assignment"
+    );
     stop_sched.shutdown();
     sched_task.await.unwrap().unwrap();
     stop(h).await;

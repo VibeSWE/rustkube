@@ -519,7 +519,7 @@ async fn r12_3_clean_relist_installs_blockers_before_withdrawals() {
 
 /// Owner in foreground deletion blocked by widget `w` (already removed from
 /// the server silently), with the monitor's watermark at the widget's RV.
-/// Returns `(handle, state, owner_uid, widget_uid, rv_hi)` where `rv_hi` is
+/// Returns `(handle, state, owner_uid, widget_uid, rv_hi, release_list)` where `rv_hi` is
 /// 20 revisions past the server's current revision.
 async fn blocked_owner_with_vanished_widget(
     server: &FakeServer,
@@ -530,6 +530,7 @@ async fn blocked_owner_with_vanished_widget(
     String,
     String,
     u64,
+    Arc<tokio::sync::Notify>,
 ) {
     setup(server, ns).await;
     let cfg = gc_config();
@@ -552,8 +553,19 @@ async fn blocked_owner_with_vanished_widget(
     eventually(server, ns, "blocking widget A observed", || {
         let g = state.graph.lock().unwrap();
         state.monitors_synced()
+            && server.watcher_count("example.com", "widgets") > 0
             && g.node(&w_a_meta.uid).is_some_and(|n| n.observed)
             && g.blocking_dependents(&owner.metadata.uid).len() == 1
+    })
+    .await;
+
+    // Close the monitor gate before starting foreground deletion. Otherwise a
+    // GC worker can discover the missing widget via GET and remove its edge
+    // before the stale LIST under test has even started.
+    let (_, release_list) = server.pause_list("example.com", "v1", "widgets");
+    server.error_watches("example.com", "widgets");
+    eventually(server, ns, "widget monitor awaiting relist", || {
+        !state.monitors_synced()
     })
     .await;
 
@@ -564,7 +576,14 @@ async fn blocked_owner_with_vanished_widget(
     server.remove_silent("example.com", "widgets", ns, "w");
     let probe = server.create_obj(cm_with_owner(ns, "probe", &[])).await;
     let cur: u64 = probe.metadata.resource_version.parse().unwrap();
-    (h, state, owner.metadata.uid, w_a_meta.uid, cur + 20)
+    (
+        h,
+        state,
+        owner.metadata.uid,
+        w_a_meta.uid,
+        cur + 20,
+        release_list,
+    )
 }
 
 /// After the scripted LIST(s) were consumed, every following (real, stale)
@@ -623,7 +642,7 @@ async fn assert_stale_retry_rejected_then_recovers(
 async fn r12_4a_rejected_inconsistent_page_still_advances_watermark() {
     let server = FakeServer::new();
     let ns = "r12f4a";
-    let (h, state, owner_uid, widget_uid, rv_hi) =
+    let (h, state, owner_uid, widget_uid, rv_hi, release_list) =
         Box::pin(blocked_owner_with_vanished_widget(&server, ns)).await;
 
     // Page 1: empty collection RV + continue token + UID-less item at rv_hi
@@ -644,7 +663,7 @@ async fn r12_4a_rejected_inconsistent_page_still_advances_watermark() {
     );
     server.script_lists("example.com", "widgets", vec![Ok(page1)]);
     let lists_before = server.list_log("example.com", "widgets").len();
-    server.error_watches("example.com", "widgets");
+    release_list.notify_one();
 
     assert_stale_retry_rejected_then_recovers(
         &server,
@@ -663,7 +682,7 @@ async fn r12_4a_rejected_inconsistent_page_still_advances_watermark() {
 async fn r12_4b_continuation_410_keeps_page1_watermark() {
     let server = FakeServer::new();
     let ns = "r12f4b";
-    let (h, state, owner_uid, widget_uid, rv_hi) =
+    let (h, state, owner_uid, widget_uid, rv_hi, release_list) =
         Box::pin(blocked_owner_with_vanished_widget(&server, ns)).await;
 
     // Page 1 at collection RV rv_hi with a continue token; page 2 answers
@@ -679,7 +698,7 @@ async fn r12_4b_continuation_410_keeps_page1_watermark() {
     );
     server.script_lists("example.com", "widgets", vec![Ok(page1), Err(gone_err())]);
     let lists_before = server.list_log("example.com", "widgets").len();
-    server.error_watches("example.com", "widgets");
+    release_list.notify_one();
 
     assert_stale_retry_rejected_then_recovers(
         &server,

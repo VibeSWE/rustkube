@@ -211,11 +211,10 @@ const K: [u32; 64] = [
     0xc671_78f2,
 ];
 
-fn sha256_block(state: &mut [u32; 8], block: &[u8]) {
-    let mut w = [0u32; 64];
-    for (wi, chunk) in w.iter_mut().zip(block.chunks_exact(4)) {
-        *wi = u32::from_be_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
-    }
+/// SHA-256 message schedule (FIPS 180-4 §6.2.2 step 1).
+// BCE: `w` is `[u32; 64]` and `i` spans `16..64`, so every `i - k` (`k <= 16`) is in bounds.
+#[allow(clippy::indexing_slicing)]
+fn sha256_schedule(w: &mut [u32; 64]) {
     for i in 16..64 {
         let s0 = w[i - 15].rotate_right(7) ^ w[i - 15].rotate_right(18) ^ (w[i - 15] >> 3);
         let s1 = w[i - 2].rotate_right(17) ^ w[i - 2].rotate_right(19) ^ (w[i - 2] >> 10);
@@ -224,6 +223,16 @@ fn sha256_block(state: &mut [u32; 8], block: &[u8]) {
             .wrapping_add(w[i - 7])
             .wrapping_add(s1);
     }
+}
+
+fn sha256_block(state: &mut [u32; 8], block: &[u8]) {
+    let mut w = [0u32; 64];
+    for (wi, chunk) in w.iter_mut().zip(block.chunks_exact(4)) {
+        if let [b0, b1, b2, b3] = *chunk {
+            *wi = u32::from_be_bytes([b0, b1, b2, b3]);
+        }
+    }
+    sha256_schedule(&mut w);
     let [mut a, mut b, mut c, mut d, mut e, mut f, mut g, mut h] = *state;
     for (&k, &wi) in K.iter().zip(w.iter()) {
         let s1 = e.rotate_right(6) ^ e.rotate_right(11) ^ e.rotate_right(25);
@@ -278,8 +287,8 @@ pub fn sha256_hex(data: &[u8]) -> String {
     let mut out = String::with_capacity(64);
     for word in state {
         for b in word.to_be_bytes() {
-            out.push(char::from(b"0123456789abcdef"[usize::from(b >> 4)]));
-            out.push(char::from(b"0123456789abcdef"[usize::from(b & 0xf)]));
+            out.push(char::from_digit(u32::from(b >> 4), 16).unwrap_or('0'));
+            out.push(char::from_digit(u32::from(b & 0xf), 16).unwrap_or('0'));
         }
     }
     out

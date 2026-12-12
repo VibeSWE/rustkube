@@ -33,13 +33,12 @@ jobs:
   tier1-pr-gate:
     name: Tier-1 PR Gate (< 90s) (${{ matrix.part }})
     runs-on: ubuntu-latest
-    # Split across two runners (scripts/ci-tier1.sh CI_TIER1_PART): lint = fmt, xtask,
-    # clippy, Python/shell checks; test = binaries + tests. The combined gate peaked a
-    # 16 GB hosted runner until it "lost communication" (run 48650511525, 68 min).
+    # Keep clippy and test builds on separate runners for memory. The offline
+    # harnesses took ~700s of the 1311s lint job in run 48862130796.
     strategy:
       fail-fast: false
       matrix:
-        part: [lint, test]
+        part: [lint, test, harness]
     # A cold rust-cache build of the 80+ crate workspace takes >10 min on a hosted runner
     # (rustkube-server-single alone ~5 min); the in-script budget below still applies to warm runs.
     # Wave 5 outgrew 30 min, then 60 min: run 48430717416 was cancelled at the 60 min
@@ -51,6 +50,7 @@ jobs:
       # hosted runner's free disk: twice on PR #16 the runner was shut down mid-build
       # (exit 143). Same cleanup as conformance.yml / e2e-extended.yml.
       - name: Free runner disk
+        if: matrix.part != 'harness'
         run: |
           # Bound every destructive command: a wedged runner must fail the step, not
           # consume the whole job timeout (PR #16 run 48430717416 sat here for 60 min).
@@ -71,14 +71,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
         with:
-          fetch-depth: 0
+          fetch-depth: ${{ matrix.part == 'harness' && 1 || 0 }}
 
       - name: Install Rust toolchain
+        if: matrix.part != 'harness'
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
       - name: Cache Cargo registry and target
+        if: matrix.part != 'harness'
         id: rust-cache
         uses: Swatinem/rust-cache@v2
         with:
@@ -102,12 +104,10 @@ jobs:
           # cargo test is the fallback here (nextest is not installed); cap the
           # per-binary test threads so a heavy suite cannot OOM the runner.
           RUST_TEST_THREADS: "2"
-          # Track 10 §3 targets < 90s; warm GitHub-hosted runs took ~384s at the
-          # wave-4 workspace size (79 crates). Wave 5 is larger and this 100-commit
-          # PR recompiles more, so 480s was already marginal; give the warm run
-          # 15 min of headroom instead of failing only after every check passed.
+          # Always enforce the budget for the Rust-independent harnesses.
+          # Rust jobs enforce it on a cache hit.
           CI_TIER1_MAX_SECS: "900"
-          CI_ENFORCE_BUDGET: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+          CI_ENFORCE_BUDGET: ${{ (matrix.part == 'harness' || steps.rust-cache.outputs.cache-hit == 'true') && '1' || '0' }}
         run: ./scripts/ci-tier1.sh
 
   # MSRV — Minimum Supported Rust Version (1.87.0)
