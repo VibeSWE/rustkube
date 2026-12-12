@@ -334,34 +334,50 @@ fn uncertain_and_cancelled_service_writes_are_all_or_nothing() {
         store.inject(svc_prefix(), fault);
         if fault == Fault::Hang {
             poll_once_then_drop(&a, Method::Post, SVCS, &s);
+            assert_consistent(&a);
         } else {
-            assert_eq!(req(&a, Method::Post, SVCS, s.clone()).0, 504, "{fault:?}");
+            let (c, body) = req(&a, Method::Post, SVCS, s.clone());
+            // F-309: the stored state is checked before the status, so an
+            // unexpected answer still shows whether it left the Service and
+            // its reservations all or nothing.
+            assert_consistent(&a);
+            assert_eq!(c, 504, "{fault:?}: {body}");
         }
-        assert_consistent(&a);
         // Make sure the Service exists for the update / delete rounds.
         if get(&a, &name).0 == 404 {
             assert_eq!(req(&a, Method::Post, SVCS, s).0, 201, "{fault:?}");
         }
         let (_, mut cur) = get(&a, &name);
-        cur["spec"]["ports"][0]["nodePort"] = json!(32000);
+        // F-309: a port the Service does not hold already. A random
+        // nodePort of 32000 made the update a no-op (200, no store write)
+        // and a random healthCheckNodePort of 32000 made it 422 before the
+        // store, so the injected fault was never reached (1 run in ~450).
+        let held = [
+            cur["spec"]["ports"][0]["nodePort"].as_u64(),
+            cur["spec"]["healthCheckNodePort"].as_u64(),
+        ];
+        let port = (32000..=32767_u64)
+            .find(|p| !held.contains(&Some(*p)))
+            .unwrap_or(32000);
+        cur["spec"]["ports"][0]["nodePort"] = json!(port);
         store.inject(svc_prefix(), fault);
         if fault == Fault::Hang {
             poll_once_then_drop(&a, Method::Put, &path, &cur);
+            assert_consistent(&a);
         } else {
-            assert_eq!(req(&a, Method::Put, &path, cur).0, 504, "{fault:?}");
+            let (c, body) = req(&a, Method::Put, &path, cur);
+            assert_consistent(&a);
+            assert_eq!(c, 504, "{fault:?}: {body}");
         }
-        assert_consistent(&a);
         store.inject(svc_prefix(), fault);
         if fault == Fault::Hang {
             poll_once_then_drop(&a, Method::Delete, &path, &json!({}));
+            assert_consistent(&a);
         } else {
-            assert_eq!(
-                req(&a, Method::Delete, &path, Value::Null).0,
-                504,
-                "{fault:?}"
-            );
+            let (c, body) = req(&a, Method::Delete, &path, Value::Null);
+            assert_consistent(&a);
+            assert_eq!(c, 504, "{fault:?}: {body}");
         }
-        assert_consistent(&a);
         // Clean up for the next round.
         let _ = req(&a, Method::Delete, &path, Value::Null);
         assert_consistent(&a);
