@@ -1260,6 +1260,10 @@ impl<E: KubeletEnv> Worker<E> {
         // `Succeeded` / `Failed` (or been deleted) while it waited, and the
         // copy taken at spawn time is stale.
         self.refresh();
+        // F-307: a pod admitted before a kubelet restart re-claims its host
+        // ports now, before (or without: a terminal pod is only torn down)
+        // re-admission, so no new pod takes them before its cleanup.
+        self.sh.alloc.reclaim_host_ports(&self.api_pod);
         // A node-shutdown drain that reached this pod while it was gated
         // (upstream: an admitted pod, killed by `killPodFunc`) terminates it
         // as a shutdown kill, not as an admission rejection.
@@ -1519,8 +1523,13 @@ impl<E: KubeletEnv> Worker<E> {
         now.duration_since(start).unwrap_or(Duration::ZERO) >= limit
     }
 
-    /// Retries deferred admission (after a transient checkpoint write failure).
-    /// Returns `Ok(Some(Outcome::Terminate))` if rejected, `Ok(None)` once admitted.
+    /// Retries deferred admission (after a transient checkpoint write failure,
+    /// or while restart reconciliation defers it, F-304).
+    /// Returns `Ok(Some(Outcome::Terminate))` if rejected, `Ok(None)` once
+    /// admitted, and `Ok(Some(Outcome::Continue))` with a retry in
+    /// [`SYNC_ERROR_RESYNC`] while still pending. F-307: pending is not a
+    /// sync error; [`Self::admit`] already reported why (once per deferral,
+    /// or per failed checkpoint write), so no generic `FailedSync` follows.
     async fn ensure_admitted(&mut self) -> Result<Option<Outcome>> {
         if self.st.alloc.is_some() {
             return Ok(None);
@@ -1530,10 +1539,8 @@ impl<E: KubeletEnv> Worker<E> {
             return Ok(Some(Outcome::Terminate));
         }
         if self.st.alloc.is_none() {
-            return Err(err(
-                ErrorKind::Volume,
-                "pod admission pending retry (allocation checkpoint or restart reconciliation)",
-            ));
+            self.st.next_wake = Some(SYNC_ERROR_RESYNC);
+            return Ok(Some(Outcome::Continue));
         }
         Ok(None)
     }

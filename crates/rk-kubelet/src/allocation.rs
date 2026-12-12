@@ -509,8 +509,9 @@ struct State {
     /// after restore, when the informer has actually delivered pods.
     reconcile_until: Option<tokio::time::Instant>,
     /// Host ports bound by admitted pods (only pods that have any). Not
-    /// checkpointed: a restarted kubelet re-admits every allocated pod
-    /// through [`AllocationManager::add_pod`], which re-registers them.
+    /// checkpointed. A restarted worker calls
+    /// [`AllocationManager::reclaim_host_ports`] even for a terminal pod
+    /// that will never be re-admitted.
     host_ports: BTreeMap<String, Vec<HostPort>>,
     /// Admitted pods running in the host network namespace (`spec.hostNetwork: true`),
     /// persisted in the [`HOST_NETWORK_FILE`] sidecar so [`ALLOCATED_FILE`] stays
@@ -707,6 +708,8 @@ pub struct AllocationManager {
     store: Arc<CheckpointDir>,
     state: Mutex<State>,
     persist_failures: AtomicU64,
+    /// F-307: admissions answered [`AdmitError::Deferred`] since start.
+    deferred_admissions: AtomicU64,
 }
 
 fn insufficient(resource: &str, requested: i64, used: i64, capacity: i64) -> Rejection {
@@ -912,6 +915,7 @@ impl AllocationManager {
             store,
             state: Mutex::new(state),
             persist_failures: AtomicU64::new(0),
+            deferred_admissions: AtomicU64::new(0),
         })
     }
 
@@ -940,6 +944,13 @@ impl AllocationManager {
     #[must_use]
     pub fn persist_failures(&self) -> u64 {
         self.persist_failures.load(Ordering::Relaxed)
+    }
+
+    /// F-307: admissions deferred since start (each retry of a deferred pod
+    /// counts once): a bounded retry cadence keeps this small.
+    #[must_use]
+    pub fn deferred_admissions(&self) -> u64 {
+        self.deferred_admissions.load(Ordering::Relaxed)
     }
 
     /// Heap bytes held for the tracked pods: every pod UID, container name
@@ -1125,6 +1136,7 @@ impl AllocationManager {
                 .fits_skipping(st, uid, req, true, Some(&st.unreconciled))
                 .is_ok()
         {
+            self.deferred_admissions.fetch_add(1, Ordering::Relaxed);
             AdmitError::Deferred(r)
         } else {
             AdmitError::Rejected(r)
@@ -1200,8 +1212,9 @@ impl AllocationManager {
         }
         let ports = host_ports(pod);
         if !ports.is_empty() && Self::reconciling(&st, uid) {
-            // A restored pod's host ports are not checkpointed: they are
-            // only known again once it is re-admitted (or gone).
+            // A restored pod's ports may be unknown until its worker
+            // starts. Wait for reconciliation before deciding conflicts.
+            self.deferred_admissions.fetch_add(1, Ordering::Relaxed);
             return Err(AdmitError::Deferred(Rejection {
                 reason: REASON_NODE_PORTS.to_owned(),
                 message: MSG_PORTS_UNRECONCILED.to_owned(),
@@ -1778,6 +1791,21 @@ impl AllocationManager {
         st.unreconciled.remove(uid);
     }
 
+    /// F-307: re-registers the host ports of `pod` when it holds an
+    /// allocation (admitted before a kubelet restart: host ports are not
+    /// checkpointed) and none are registered for it. Its worker calls this
+    /// as soon as it starts, so a restored pod that is only torn down (a
+    /// terminal pod is never re-admitted) still holds its ports until
+    /// [`Self::remove_pod`], like a pod deactivated without a restart. Host
+    /// ports are immutable, so the spec's ports are the admitted ones.
+    pub fn reclaim_host_ports(&self, pod: &Arc<PodObj>) {
+        let uid = pod.metadata.uid.as_str();
+        let mut st = self.lock();
+        if st.allocated.contains_key(uid) && !st.host_ports.contains_key(uid) {
+            register_host_ports(&mut st, uid, host_ports(pod));
+        }
+    }
+
     /// F-304: pods restored at startup that are not reconciled yet (see
     /// [`AdmitError::Deferred`]).
     #[must_use]
@@ -2351,7 +2379,7 @@ mod tests {
 
     /// F-304 / RC12-03 "keep port ownership": host ports are not
     /// checkpointed, so after a restart a restored pod's ports are unknown
-    /// until it is re-admitted. A new pod claiming host ports is deferred
+    /// until its worker starts. A new pod claiming host ports is deferred
     /// meanwhile instead of being admitted onto a port a restored pod may
     /// hold.
     #[test]
@@ -2378,6 +2406,51 @@ mod tests {
             .unwrap();
         m.add_pod(&holder).unwrap();
         assert!(node_ports_rejected(&m, &ss), "the holder still binds 21017");
+    }
+
+    /// F-307: a restored pod that is only torn down (terminal: never
+    /// re-admitted) re-claims its host ports when its worker starts, so
+    /// once it is reconciled (its stop confirmed) a new pod still cannot
+    /// take its port before [`AllocationManager::remove_pod`], like a pod
+    /// deactivated without a restart. Reclaiming is a no-op for a pod
+    /// without an allocation, and every deferral is counted.
+    #[test]
+    fn a_restored_terminal_pod_keeps_its_host_ports_until_removed() {
+        let store = Arc::new(CheckpointDir::in_memory());
+        let res = NodeResources {
+            pods: 110,
+            ..node(4000, 4 * GI)
+        };
+        let m = AllocationManager::new(&res, Arc::clone(&store)).unwrap();
+        let job = port_pod("job", &[("", "", 21017)], None);
+        m.add_pod(&job).unwrap();
+        // Without a restart: deactivated, the port stays bound.
+        m.deactivate("job");
+        assert!(np(&m, "same", &[("", "", 21017)]), "inactive, still bound");
+        drop(m);
+
+        let m = AllocationManager::new(&res, Arc::clone(&store)).unwrap();
+        let next = port_pod("next", &[("", "", 21017)], None);
+        assert!(matches!(m.add_pod(&next), Err(AdmitError::Deferred(_))));
+        assert_eq!(m.deferred_admissions(), 1);
+        // The terminal pod's worker starts: it reclaims, then confirms the
+        // stop (reconciled) without ever re-admitting.
+        m.reclaim_host_ports(&job);
+        m.reclaim_host_ports(&next);
+        assert!(m.allocated("next").is_none(), "reclaim never admits");
+        m.deactivate("job");
+        assert_eq!(m.unreconciled(), 0);
+        assert!(
+            node_ports_rejected(&m, &next),
+            "F-307: the restored terminal pod still binds 21017"
+        );
+        assert_eq!(
+            m.deferred_admissions(),
+            1,
+            "a final decision is not a deferral"
+        );
+        m.remove_pod("job").unwrap();
+        m.add_pod(&next).unwrap();
     }
 
     fn port_pod(uid: &str, ports: &[(&str, &str, i32)], sidecar: Option<i32>) -> Arc<PodObj> {
