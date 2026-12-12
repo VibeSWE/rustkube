@@ -342,8 +342,8 @@ fn w5_gates_ingress_class_prefetch_and_maps_lookup_failure_to_403() {
     let disabled_chain = AdmissionChain::with_config(
         AdmissionConfig::all().with_plugin(BuiltinPlugin::DefaultIngressClass, false),
     );
-    let api_disabled =
-        ApiPipeline::new(FailingIngressClassStore::new(true)).with_config(PipelineConfig {
+    let api_disabled = crate::common::fault_pipeline(FailingIngressClassStore::new(true))
+        .with_config(PipelineConfig {
             elide_noop_updates: true,
             admission: Some(disabled_chain),
         });
@@ -368,8 +368,8 @@ fn w5_gates_ingress_class_prefetch_and_maps_lookup_failure_to_403() {
 
     // 2. DefaultIngressClass enabled: IngressClass list failure maps to 403 Forbidden
     //    on the incoming Ingress (matching upstream `admission.NewForbidden(attr, err)`).
-    let api_enabled =
-        ApiPipeline::new(FailingIngressClassStore::new(true)).with_config(PipelineConfig {
+    let api_enabled = crate::common::fault_pipeline(FailingIngressClassStore::new(true))
+        .with_config(PipelineConfig {
             elide_noop_updates: true,
             admission: Some(AdmissionChain::default()),
         });

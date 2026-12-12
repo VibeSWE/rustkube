@@ -489,7 +489,7 @@ fn p0_1_dual_watch_no_bookmark_while_companion_read_pending() {
         released: Arc::clone(&released),
         blocked_calls: Arc::clone(&blocked_calls),
     };
-    let a = ApiPipeline::new(store);
+    let a = crate::common::fault_pipeline(store);
     let rv0 = a.store().current_revision().get();
 
     // Open a namespaced Events watch (dual-prefix: events.k8s.io + legacy /registry/events/).

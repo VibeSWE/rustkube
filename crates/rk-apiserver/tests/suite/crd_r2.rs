@@ -554,7 +554,7 @@ fn failed_crd_load_is_503_and_recovers_once_the_store_works() {
     let writer = ApiPipeline::new(inner.clone()).with_crds();
     create_crd(&writer);
     let fail = Arc::new(AtomicBool::new(true));
-    let flaky = ApiPipeline::new(FlakyCrdStore {
+    let flaky = crate::common::fault_pipeline(FlakyCrdStore {
         inner: inner.clone(),
         fail: Arc::clone(&fail),
     })

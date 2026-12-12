@@ -57,8 +57,8 @@ use rk_dst::watch_validator::{
     RecordedWatchEvent, WatchEventKind, WatchStreamRecord, WatchValidator, WatchViolationKind,
 };
 use rk_dst::{
-    DstConfig, DstCtx, DstRng, Fault, FaultPlan, FaultPoint, SimClock, SimKvStore, Sweep, Trace,
-    yield_now,
+    DstConfig, DstCtx, DstRng, Fault, FaultPlan, FaultPoint, SimClock, SimKvStore, Sweep,
+    TestStore, Trace, yield_now,
 };
 use rk_mvcc_cacher::MvccCacher;
 use rk_raft_store::ha::tls::{TlsIdentity, TlsTransport, TlsTransportConfig, peer_dns_name};
@@ -78,19 +78,14 @@ fn rt() -> tokio::runtime::Runtime {
         .expect("tokio runtime")
 }
 
-async fn bind_apiserver<S>(store: S) -> ServerHandle
-where
-    S: KvStore + 'static,
-    S::Watch: 'static,
-{
+async fn bind_apiserver(store: TestStore) -> ServerHandle {
     bind_apiserver_with_bookmarks(store, Duration::from_millis(120)).await
 }
 
-async fn bind_apiserver_with_bookmarks<S>(store: S, bookmark_interval: Duration) -> ServerHandle
-where
-    S: KvStore + 'static,
-    S::Watch: 'static,
-{
+async fn bind_apiserver_with_bookmarks(
+    store: TestStore,
+    bookmark_interval: Duration,
+) -> ServerHandle {
     let pipeline = Arc::new(ApiPipeline::new(store));
     ApiServer::new(pipeline)
         .with_bookmark_interval(bookmark_interval)
@@ -106,7 +101,7 @@ where
 #[test]
 fn rk_apiserver_http_json_and_protobuf_linearizability_and_watch() {
     rt().block_on(async {
-        let server = bind_apiserver(MvccCacher::new()).await;
+        let server = bind_apiserver(TestStore::new(MvccCacher::new())).await;
         let url = format!("http://{}", server.local_addr());
 
         let mut cfg = DriverConfig::new(TargetConfig::plain_url(url));
@@ -399,66 +394,6 @@ impl<S: KvStore> KvStore for FaultInjectingStore<S> {
     }
 }
 
-struct SharedStore<S>(Arc<S>);
-
-impl<S: KvStore> KvStore for SharedStore<S> {
-    type Watch = S::Watch;
-
-    fn current_revision(&self) -> Revision {
-        self.0.current_revision()
-    }
-    fn watch_progress_revision(&self) -> Revision {
-        self.0.watch_progress_revision()
-    }
-    fn compacted_revision(&self) -> Revision {
-        self.0.compacted_revision()
-    }
-    fn read_index(&self) -> impl Future<Output = Result<Revision, StoreError>> + Send {
-        self.0.read_index()
-    }
-    fn get(
-        &self,
-        key: &[u8],
-        at: Option<Revision>,
-    ) -> impl Future<Output = Result<(Option<KvEntry>, Revision), StoreError>> + Send {
-        self.0.get(key, at)
-    }
-    fn list_page(
-        &self,
-        prefix: &[u8],
-        start_after: Option<&[u8]>,
-        limit: usize,
-        at: Option<Revision>,
-    ) -> impl Future<Output = Result<ListPage, StoreError>> + Send {
-        self.0.list_page(prefix, start_after, limit, at)
-    }
-    fn txn(&self, req: TxnRequest) -> impl Future<Output = Result<TxnOutcome, StoreError>> + Send {
-        self.0.txn(req)
-    }
-    fn batch_txn(
-        &self,
-        req: BatchTxnRequest,
-    ) -> impl Future<Output = Result<BatchTxnResponse, StoreError>> + Send {
-        self.0.batch_txn(req)
-    }
-    fn compact(&self, rev: Revision) -> impl Future<Output = Result<Revision, StoreError>> + Send {
-        self.0.compact(rev)
-    }
-    fn subscribe(&self, prefix: &[u8], from_rev: Revision) -> Result<Self::Watch, StoreError> {
-        self.0.subscribe(prefix, from_rev)
-    }
-    fn watch_list(&self, prefix: &[u8]) -> Result<Self::Watch, StoreError> {
-        self.0.watch_list(prefix)
-    }
-    fn subscribe_prefixes_from_or_future(
-        &self,
-        prefixes: &[&[u8]],
-        from_rev: Revision,
-    ) -> Result<Self::Watch, StoreError> {
-        self.0.subscribe_prefixes_from_or_future(prefixes, from_rev)
-    }
-}
-
 /// Text every fault injected by [`FaultInjectingStore`] puts into the error of
 /// the one request it hit (the API server passes a store's `Transient` reason
 /// through to the client). A failure is attributed to an injected fault only
@@ -671,7 +606,7 @@ fn rk_apiserver_dst_fault_injection_and_deterministic_sim_linearizability() {
                 plan,
                 Trace::new(),
             ));
-            let server = bind_apiserver(SharedStore(Arc::clone(&faulty))).await;
+            let server = bind_apiserver(TestStore::shared(Arc::clone(&faulty))).await;
             let url = format!("http://{}", server.local_addr());
 
             let mut cfg = DriverConfig::new(TargetConfig::plain_url(url));
@@ -1199,8 +1134,8 @@ fn rk_apiserver_three_voter_raft_cluster_linearizability_and_watch() {
     let follower_store = Arc::clone(&stores[&follower_id]);
 
     rt().block_on(async move {
-        let leader_srv = bind_apiserver(SharedStore(leader_store)).await;
-        let follower_srv = bind_apiserver(SharedStore(follower_store)).await;
+        let leader_srv = bind_apiserver(TestStore::shared(leader_store)).await;
+        let follower_srv = bind_apiserver(TestStore::shared(follower_store)).await;
 
         let leader_url = format!("http://{}", leader_srv.local_addr());
         let follower_url = format!("http://{}", follower_srv.local_addr());
@@ -1521,7 +1456,7 @@ fn make_cm(name: &str, value: &str, rv: Option<u64>) -> rk_api_core::ConfigMap {
 fn negative_control_stale_linearizable_read_caught() {
     rt().block_on(async {
         let store = Arc::new(FaultyCacherStore::new(BadCacherBug::StaleLinearizableRead));
-        let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+        let server = bind_apiserver(TestStore::shared(Arc::clone(&store))).await;
         let url = format!("http://{}", server.local_addr());
         let client = TargetConfig::plain_url(url)
             .build_client(WirePreference::ProtobufPreferred)
@@ -1632,7 +1567,7 @@ fn negative_control_stale_linearizable_read_caught() {
 fn negative_control_lost_cas_update_caught() {
     rt().block_on(async {
         let store = Arc::new(FaultyCacherStore::new(BadCacherBug::LostCasUpdate));
-        let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+        let server = bind_apiserver(TestStore::shared(Arc::clone(&store))).await;
         let url = format!("http://{}", server.local_addr());
         let client = TargetConfig::plain_url(url)
             .build_client(WirePreference::JsonOnly)
@@ -1751,7 +1686,7 @@ fn negative_control_lost_cas_update_caught() {
 fn negative_control_dropped_watch_event_caught() {
     rt().block_on(async {
         let store = Arc::new(FaultyCacherStore::new(BadCacherBug::DroppedWatchEvent));
-        let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+        let server = bind_apiserver(TestStore::shared(Arc::clone(&store))).await;
         let url = format!("http://{}", server.local_addr());
 
         let mut cfg = DriverConfig::new(TargetConfig::plain_url(url));
@@ -1785,7 +1720,7 @@ fn negative_control_dropped_watch_event_caught() {
 fn negative_control_out_of_order_watch_rv_caught() {
     rt().block_on(async {
         let store = Arc::new(FaultyCacherStore::new(BadCacherBug::OutOfOrderWatchRv));
-        let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+        let server = bind_apiserver(TestStore::shared(Arc::clone(&store))).await;
         let url = format!("http://{}", server.local_addr());
 
         let mut cfg = DriverConfig::new(TargetConfig::plain_url(url));
@@ -1830,7 +1765,7 @@ fn external_kubeconfig_and_url_control_path_verified() {
     let report_path: PathBuf = tmp.join("report.json");
 
     rt().block_on(async {
-        let server = bind_apiserver(MvccCacher::new()).await;
+        let server = bind_apiserver(TestStore::new(MvccCacher::new())).await;
         let url = format!("http://{}", server.local_addr());
 
         // Pre-seed an unrelated ConfigMap (like stock kube-apiserver's `kube-root-ca.crt`)
@@ -1947,7 +1882,7 @@ fn external_kubeconfig_and_url_control_path_verified() {
 #[test]
 fn p1_1_isolated_nonces_collision_rejection_and_uid_guarded_cleanup() {
     rt().block_on(async {
-        let server = bind_apiserver(MvccCacher::new()).await;
+        let server = bind_apiserver(TestStore::new(MvccCacher::new())).await;
         let url = format!("http://{}", server.local_addr());
 
         // 1. Two runs with IDENTICAL seed and cleanup=false allocate distinct
@@ -2076,7 +2011,7 @@ fn p1_2_cleanup_runs_even_when_final_list_fails() {
             list_calls: AtomicUsize::new(0),
             failing_calls: 2..5,
         });
-        let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+        let server = bind_apiserver(TestStore::shared(Arc::clone(&store))).await;
         let url = format!("http://{}", server.local_addr());
 
         let mut cfg = DriverConfig::new(TargetConfig::plain_url(&url));
@@ -2113,7 +2048,7 @@ fn p1_2_cleanup_runs_even_when_final_list_fails() {
             list_calls: AtomicUsize::new(0),
             failing_calls: 2..3,
         });
-        let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+        let server = bind_apiserver(TestStore::shared(Arc::clone(&store))).await;
         let mut cfg = DriverConfig::new(TargetConfig::plain_url(format!(
             "http://{}",
             server.local_addr()
@@ -2206,7 +2141,7 @@ impl KvStore for EofWatchStore {
 #[test]
 fn p1_3_early_eof_watch_fails_with_incomplete_coverage() {
     rt().block_on(async {
-        let server = bind_apiserver(EofWatchStore(MvccCacher::new())).await;
+        let server = bind_apiserver(TestStore::new(EofWatchStore(MvccCacher::new()))).await;
         let url = format!("http://{}", server.local_addr());
 
         let mut cfg = DriverConfig::new(TargetConfig::plain_url(url));
@@ -2272,12 +2207,14 @@ impl Authorizer for ReadOnlyAuthorizer {
 fn p1_10_read_only_403_account_fails_cleanly() {
     rt().block_on(async {
         // Case A: pure read-only account denied with 403 at seed creation.
-        let pipeline = Arc::new(ApiPipeline::new(MvccCacher::new()).with_authorizer(
-            ReadOnlyAuthorizer {
-                allow_seed_create: false,
-                creates_seen: AtomicUsize::new(0),
-            },
-        ));
+        let pipeline = Arc::new(
+            ApiPipeline::new(TestStore::new(MvccCacher::new())).with_authorizer(
+                ReadOnlyAuthorizer {
+                    allow_seed_create: false,
+                    creates_seen: AtomicUsize::new(0),
+                },
+            ),
+        );
         let server = ApiServer::new(pipeline)
             .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
             .await
@@ -2303,10 +2240,12 @@ fn p1_10_read_only_403_account_fails_cleanly() {
         // Case B: seed succeeds, worker writes denied with 403 -> hard error (never Unknown!).
         let store = Arc::new(MvccCacher::new());
         let pipeline = Arc::new(
-            ApiPipeline::new(SharedStore(Arc::clone(&store))).with_authorizer(ReadOnlyAuthorizer {
-                allow_seed_create: true,
-                creates_seen: AtomicUsize::new(0),
-            }),
+            ApiPipeline::new(TestStore::shared(Arc::clone(&store))).with_authorizer(
+                ReadOnlyAuthorizer {
+                    allow_seed_create: true,
+                    creates_seen: AtomicUsize::new(0),
+                },
+            ),
         );
         let server = ApiServer::new(pipeline)
             .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
@@ -2415,7 +2354,8 @@ impl KvStore for DuplicateListItemStore {
 #[test]
 fn p2_4_duplicate_list_items_rejected_instead_of_overwriting() {
     rt().block_on(async {
-        let server = bind_apiserver(DuplicateListItemStore(MvccCacher::new())).await;
+        let server =
+            bind_apiserver(TestStore::new(DuplicateListItemStore(MvccCacher::new()))).await;
         let url = format!("http://{}", server.local_addr());
 
         let mut cfg = DriverConfig::new(TargetConfig::plain_url(url));
@@ -2610,7 +2550,7 @@ fn r3_p1_1_same_nonce_seed_collision_does_not_delete_winner_seed() {
                 configmap_list_calls: AtomicUsize::new(0),
                 list_calls_at_injection: AtomicUsize::new(0),
             });
-            let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+            let server = bind_apiserver(TestStore::shared(Arc::clone(&store))).await;
             let url = format!("http://{}", server.local_addr());
 
             let mut cfg = DriverConfig::new(TargetConfig::plain_url(url));
@@ -2803,7 +2743,7 @@ fn r3_p1_7_baseline_list_verifies_rv_floor_and_exact_seed_map() {
                 mode,
                 list_calls: AtomicUsize::new(0),
             });
-            let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+            let server = bind_apiserver(TestStore::shared(Arc::clone(&store))).await;
             let url = format!("http://{}", server.local_addr());
 
             let mut cfg = DriverConfig::new(TargetConfig::plain_url(url));
@@ -2944,7 +2884,7 @@ fn r3_p2_1_cleanup_retries_transient_errors_and_propagates_persistent_failures()
             drain_seen: AtomicBool::new(false),
             fail_deletes_remaining: AtomicUsize::new(2),
         });
-        let srv1 = bind_apiserver(SharedStore(Arc::clone(&transient_store))).await;
+        let srv1 = bind_apiserver(TestStore::shared(Arc::clone(&transient_store))).await;
         let mut cfg1 = DriverConfig::new(TargetConfig::plain_url(format!(
             "http://{}",
             srv1.local_addr()
@@ -2972,7 +2912,7 @@ fn r3_p2_1_cleanup_retries_transient_errors_and_propagates_persistent_failures()
             drain_seen: AtomicBool::new(false),
             fail_deletes_remaining: AtomicUsize::new(100),
         });
-        let srv2 = bind_apiserver(SharedStore(Arc::clone(&persistent_store))).await;
+        let srv2 = bind_apiserver(TestStore::shared(Arc::clone(&persistent_store))).await;
         let mut cfg2 = DriverConfig::new(TargetConfig::plain_url(format!(
             "http://{}",
             srv2.local_addr()
@@ -3289,7 +3229,7 @@ fn r4_p0_1_workers_and_cleanup_never_touch_an_object_the_attempt_does_not_own() 
                 foreign,
                 ..R4Store::new()
             });
-            let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+            let server = bind_apiserver(TestStore::shared(Arc::clone(&store))).await;
             let url = format!("http://{}", server.local_addr());
 
             let mut cfg = DriverConfig::new(TargetConfig::plain_url(url));
@@ -3363,7 +3303,7 @@ fn r4_p0_1_workers_and_cleanup_never_touch_an_object_the_attempt_does_not_own() 
 #[test]
 fn r4_p0_1_uid_guarded_deletes_keep_a_clean_run_linearizable() {
     rt().block_on(async {
-        let server = bind_apiserver(MvccCacher::new()).await;
+        let server = bind_apiserver(TestStore::new(MvccCacher::new())).await;
         let url = format!("http://{}", server.local_addr());
 
         let mut cfg = DriverConfig::new(TargetConfig::plain_url(url));
@@ -3475,7 +3415,7 @@ fn r4_p1_7_slow_final_list_does_not_expire_a_fully_covered_watch() {
         });
         // No periodic bookmarks: after the sentinel the streams stay silent.
         let server = bind_apiserver_with_bookmarks(
-            SharedStore(Arc::clone(&store)),
+            TestStore::shared(Arc::clone(&store)),
             Duration::from_secs(3600),
         )
         .await;
@@ -3528,7 +3468,7 @@ fn r4_p1_8_cleanup_conflict_with_the_same_uid_still_live_is_retried_and_surfaced
                 conflict_cleanup_deletes: AtomicUsize::new(conflicts),
                 ..R4Store::new()
             });
-            let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+            let server = bind_apiserver(TestStore::shared(Arc::clone(&store))).await;
             let mut cfg = DriverConfig::new(TargetConfig::plain_url(format!(
                 "http://{}",
                 server.local_addr()
@@ -3581,7 +3521,7 @@ fn r4_p1_9_cleanup_failure_never_discards_a_checker_failure() {
             fail_cleanup_deletes: true,
             ..R4Store::new()
         });
-        let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+        let server = bind_apiserver(TestStore::shared(Arc::clone(&store))).await;
         let mut cfg = DriverConfig::new(TargetConfig::plain_url(format!(
             "http://{}",
             server.local_addr()
@@ -3619,7 +3559,7 @@ fn r4_p1_9_cleanup_failure_never_discards_a_checker_failure() {
             fail_cleanup_deletes: true,
             ..R4Store::new()
         });
-        let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+        let server = bind_apiserver(TestStore::shared(Arc::clone(&store))).await;
         let mut cfg = DriverConfig::new(TargetConfig::plain_url(format!(
             "http://{}",
             server.local_addr()
@@ -3656,7 +3596,7 @@ fn r5_p0_1_cleanup_never_adopts_a_replacement_that_copies_every_marker() {
             foreign: ForeignObject::ExactCopyReplacesFirstDeletedKey,
             ..R4Store::new()
         });
-        let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+        let server = bind_apiserver(TestStore::shared(Arc::clone(&store))).await;
         let url = format!("http://{}", server.local_addr());
 
         let mut cfg = DriverConfig::new(TargetConfig::plain_url(url));
@@ -4124,7 +4064,7 @@ fn r5_p0_3_real_retry_exhaustion_409_is_accepted_only_with_its_overlapping_write
             delete_rounds: Mutex::new(Some(round_tx)),
             ..R5Store::new()
         });
-        let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+        let server = bind_apiserver(TestStore::shared(Arc::clone(&store))).await;
         let client = TargetConfig::plain_url(format!("http://{}", server.local_addr()))
             .build_client(WirePreference::JsonOnly)
             .unwrap();
@@ -4302,8 +4242,11 @@ fn r5_p1_6_quiet_watch_is_resumed_across_server_timeouts_and_stays_covered() {
     rt().block_on(async {
         // No periodic bookmarks: during the quiet period the streams carry
         // nothing at all.
-        let server =
-            bind_apiserver_with_bookmarks(MvccCacher::new(), Duration::from_secs(3600)).await;
+        let server = bind_apiserver_with_bookmarks(
+            TestStore::new(MvccCacher::new()),
+            Duration::from_secs(3600),
+        )
+        .await;
         let mut cfg = DriverConfig::new(TargetConfig::plain_url(format!(
             "http://{}",
             server.local_addr()
@@ -4359,7 +4302,7 @@ fn r5_p1_6_coverage_lost_to_the_drain_deadline_is_inconclusive_not_a_violation()
                 drop_one_worker_added,
                 ..R5Store::new()
             });
-            let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+            let server = bind_apiserver(TestStore::shared(Arc::clone(&store))).await;
             let mut cfg = DriverConfig::new(TargetConfig::plain_url(format!(
                 "http://{}",
                 server.local_addr()
@@ -4431,7 +4374,7 @@ fn r5_p1_8_a_fault_elsewhere_in_the_attempt_does_not_excuse_a_failing_step() {
                 post_drain_list_error: Some(final_list_error),
                 ..R5Store::new()
             });
-            let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+            let server = bind_apiserver(TestStore::shared(Arc::clone(&store))).await;
             let mut cfg = DriverConfig::new(TargetConfig::plain_url(format!(
                 "http://{}",
                 server.local_addr()
@@ -4523,7 +4466,7 @@ fn r5_p1_9_ambiguous_create_committing_late_is_tracked_through_cleanup() {
                 commit_held_after_seed_delete: commits_during_cleanup,
                 ..R5Store::new()
             });
-            let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+            let server = bind_apiserver(TestStore::shared(Arc::clone(&store))).await;
             let mut cfg = DriverConfig::new(TargetConfig::plain_url(format!(
                 "http://{}",
                 server.local_addr()
@@ -4627,7 +4570,7 @@ fn r6_p0_1_dropped_original_added_and_copied_replacement_never_enrols_foreign_ui
             replace_first_k0_create_with_foreign_copy: true,
             ..R5Store::new()
         });
-        let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+        let server = bind_apiserver(TestStore::shared(Arc::clone(&store))).await;
         let mut cfg = DriverConfig::new(TargetConfig::plain_url(format!(
             "http://{}",
             server.local_addr()
@@ -4695,7 +4638,7 @@ fn r6_p0_2_cleanup_deletes_proven_uid_even_after_run_label_is_removed() {
             strip_seed_label_after_final_list: true,
             ..R5Store::new()
         });
-        let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+        let server = bind_apiserver(TestStore::shared(Arc::clone(&store))).await;
         let mut cfg = DriverConfig::new(TargetConfig::plain_url(format!(
             "http://{}",
             server.local_addr()
@@ -4725,7 +4668,7 @@ fn r6_p0_2_cleanup_deletes_proven_uid_even_after_run_label_is_removed() {
             ignore_seed_cleanup_delete: true,
             ..R5Store::new()
         });
-        let buggy_server = bind_apiserver(SharedStore(Arc::clone(&buggy_store))).await;
+        let buggy_server = bind_apiserver(TestStore::shared(Arc::clone(&buggy_store))).await;
         let mut buggy_cfg = DriverConfig::new(TargetConfig::plain_url(format!(
             "http://{}",
             buggy_server.local_addr()
@@ -4763,7 +4706,7 @@ fn r6_p0_7_http_missing_delete_before_later_event_with_timeout_is_violation() {
             drop_one_worker_delete: true,
             ..R5Store::new()
         });
-        let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+        let server = bind_apiserver(TestStore::shared(Arc::clone(&store))).await;
         let mut cfg = DriverConfig::new(TargetConfig::plain_url(format!(
             "http://{}",
             server.local_addr()
@@ -5224,7 +5167,7 @@ async fn handle_proxy_conn(
 fn r6_p0_6_http_watchlist_initial_deadline_and_410_compaction_are_inconclusive() {
     rt().block_on(async {
         // (a) WatchList initial phase held open past watch_drain_timeout.
-        let server = bind_apiserver(MvccCacher::new()).await;
+        let server = bind_apiserver(TestStore::new(MvccCacher::new())).await;
         let proxy =
             WatchFaultProxy::start(server.local_addr(), WatchProxyFault::HoldWatchListInitial)
                 .await;
@@ -5252,8 +5195,11 @@ fn r6_p0_6_http_watchlist_initial_deadline_and_410_compaction_are_inconclusive()
             WatchProxyFault::Http410OnResume,
             WatchProxyFault::InBandError410OnResume,
         ] {
-            let server =
-                bind_apiserver_with_bookmarks(MvccCacher::new(), Duration::from_secs(3600)).await;
+            let server = bind_apiserver_with_bookmarks(
+                TestStore::new(MvccCacher::new()),
+                Duration::from_secs(3600),
+            )
+            .await;
             let proxy = WatchFaultProxy::start(server.local_addr(), fault).await;
             let mut cfg = DriverConfig::new(TargetConfig::plain_url(proxy.url()));
             cfg.workers = 1;
@@ -5284,8 +5230,11 @@ fn r6_p0_6_http_watchlist_initial_deadline_and_410_compaction_are_inconclusive()
 
         // (d) Nearest Violation case: non-410 server error (HTTP 500) on resume
         //     must immediately terminate as ServerError -> Violation (R7 P1-11)!
-        let server =
-            bind_apiserver_with_bookmarks(MvccCacher::new(), Duration::from_secs(3600)).await;
+        let server = bind_apiserver_with_bookmarks(
+            TestStore::new(MvccCacher::new()),
+            Duration::from_secs(3600),
+        )
+        .await;
         let proxy =
             WatchFaultProxy::start(server.local_addr(), WatchProxyFault::Http500OnResume).await;
         let mut cfg = DriverConfig::new(TargetConfig::plain_url(proxy.url()));
@@ -5319,7 +5268,7 @@ fn r6_p0_8_http_malformed_watch_frame_and_corrupt_object_are_protocol_violations
             WatchProxyFault::MalformedWireFrame,
             WatchProxyFault::CorruptObjectPayload,
         ] {
-            let server = bind_apiserver(MvccCacher::new()).await;
+            let server = bind_apiserver(TestStore::new(MvccCacher::new())).await;
             let proxy = WatchFaultProxy::start(server.local_addr(), fault).await;
             let mut cfg = DriverConfig::new(TargetConfig::plain_url(proxy.url()));
             cfg.seed = 11;
@@ -5369,7 +5318,7 @@ fn r6_p0_8_http_malformed_watch_frame_and_corrupt_object_are_protocol_violations
 fn r6_p0_9_http_out_of_selector_event_and_wrong_uid_modified_are_violations() {
     rt().block_on(async {
         // (a) Out-of-selector event.
-        let server = bind_apiserver(MvccCacher::new()).await;
+        let server = bind_apiserver(TestStore::new(MvccCacher::new())).await;
         let proxy =
             WatchFaultProxy::start(server.local_addr(), WatchProxyFault::OutOfSelectorEvent).await;
         let mut cfg = DriverConfig::new(TargetConfig::plain_url(proxy.url()));
@@ -5398,7 +5347,7 @@ fn r6_p0_9_http_out_of_selector_event_and_wrong_uid_modified_are_violations() {
         server.shutdown().await;
 
         // (b) Wrong UID on MODIFIED.
-        let server = bind_apiserver(MvccCacher::new()).await;
+        let server = bind_apiserver(TestStore::new(MvccCacher::new())).await;
         let proxy =
             WatchFaultProxy::start(server.local_addr(), WatchProxyFault::WrongUidModified).await;
         let mut cfg = DriverConfig::new(TargetConfig::plain_url(proxy.url()));
@@ -6520,7 +6469,7 @@ async fn handle_r7_proxy_conn(
 fn r7_p0_1_foreign_create_response_not_enrolled_or_deleted() {
     rt().block_on(async {
         let store = Arc::new(MvccCacher::new());
-        let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+        let server = bind_apiserver(TestStore::shared(Arc::clone(&store))).await;
         let direct_url = format!("http://{}", server.local_addr());
 
         // Pre-create a foreign object using an external client AFTER we pick
@@ -6654,7 +6603,7 @@ fn r7_p0_1_foreign_create_response_not_enrolled_or_deleted() {
 #[test]
 fn r7_p1_2_malformed_cleanup_get_and_list_do_not_certify_survivor_gone() {
     rt().block_on(async {
-        let server = bind_apiserver(MvccCacher::new()).await;
+        let server = bind_apiserver(TestStore::new(MvccCacher::new())).await;
         let drain_seen = Arc::new(AtomicBool::new(false));
         let proxy = R7Proxy::start(
             server.local_addr(),
@@ -6697,7 +6646,7 @@ fn r7_p1_2_malformed_cleanup_get_and_list_do_not_certify_survivor_gone() {
 fn r7_p1_9_watchlist_timeout_eof_and_initial_http_410() {
     rt().block_on(async {
         // (a1) Single WatchList timeoutSeconds EOF before bookmark -> retries and passes!
-        let server = bind_apiserver(MvccCacher::new()).await;
+        let server = bind_apiserver(TestStore::new(MvccCacher::new())).await;
         let proxy = R7Proxy::start(
             server.local_addr(),
             R7ProxyMode::WatchListTimeoutEof {
@@ -6727,7 +6676,7 @@ fn r7_p1_9_watchlist_timeout_eof_and_initial_http_410() {
         server.shutdown().await;
 
         // (a2) Repeated server timeoutSeconds EOF during WatchList init until deadline -> Inconclusive!
-        let server = bind_apiserver(MvccCacher::new()).await;
+        let server = bind_apiserver(TestStore::new(MvccCacher::new())).await;
         let proxy = R7Proxy::start(
             server.local_addr(),
             R7ProxyMode::WatchListTimeoutEof {
@@ -6757,7 +6706,7 @@ fn r7_p1_9_watchlist_timeout_eof_and_initial_http_410() {
         server.shutdown().await;
 
         // (b) Initial HTTP 410 on watch open -> WatchEnd::HistoryCompacted + Inconclusive!
-        let server = bind_apiserver(MvccCacher::new()).await;
+        let server = bind_apiserver(TestStore::new(MvccCacher::new())).await;
         let proxy = R7Proxy::start(server.local_addr(), R7ProxyMode::InitialWatchHttp410).await;
         let mut cfg = DriverConfig::new(TargetConfig::plain_url(proxy.url()));
         cfg.workers = 1;
@@ -6781,7 +6730,7 @@ fn r7_p1_9_watchlist_timeout_eof_and_initial_http_410() {
 #[test]
 fn r7_p0_10_truncated_watch_frame_at_clean_eof_is_protocol_violation() {
     rt().block_on(async {
-        let server = bind_apiserver(MvccCacher::new()).await;
+        let server = bind_apiserver(TestStore::new(MvccCacher::new())).await;
         let proxy = R7Proxy::start(
             server.local_addr(),
             R7ProxyMode::TruncatedWatchFrameAtCleanEof,
@@ -6822,7 +6771,7 @@ fn r7_p1_11_nonrecoverable_resume_error_retained_even_when_second_resume_succeed
     rt().block_on(async {
         for (first_status, then_410) in [(500u16, false), (403u16, true)] {
             let server =
-                bind_apiserver_with_bookmarks(MvccCacher::new(), Duration::from_secs(3600)).await;
+                bind_apiserver_with_bookmarks(TestStore::new(MvccCacher::new()), Duration::from_secs(3600)).await;
             let proxy = R7Proxy::start(
                 server.local_addr(),
                 R7ProxyMode::NonRecoverableFirstResume {
@@ -6871,7 +6820,7 @@ fn r7_p1_11_nonrecoverable_resume_error_retained_even_when_second_resume_succeed
 fn r7_p1_12_list_binary_data_and_empty_namespace_rejected() {
     rt().block_on(async {
         for add_binary_data in [true, false] {
-            let server = bind_apiserver(MvccCacher::new()).await;
+            let server = bind_apiserver(TestStore::new(MvccCacher::new())).await;
             let drain_seen = Arc::new(AtomicBool::new(false));
             let proxy = R7Proxy::start(
                 server.local_addr(),
@@ -6918,7 +6867,7 @@ fn r7_p1_12_list_binary_data_and_empty_namespace_rejected() {
 fn r7_p1_13_malformed_successful_crud_responses_fail_as_violation() {
     rt().block_on(async {
         for method in ["GET", "PUT", "DELETE"] {
-            let server = bind_apiserver(MvccCacher::new()).await;
+            let server = bind_apiserver(TestStore::new(MvccCacher::new())).await;
             let drain_seen = Arc::new(AtomicBool::new(false));
             let proxy = R7Proxy::start(
                 server.local_addr(),
@@ -6957,7 +6906,7 @@ fn r7_p1_14_checker_timeout_covers_watch_validation_and_preserves_proved_violati
     rt().block_on(async {
         // (a) Zero checker timeout on a clean run -> Inconclusive + checker_budget_exhausted,
         //     AND watch_validation must also respect the expired deadline (never Ok!).
-        let server = bind_apiserver(MvccCacher::new()).await;
+        let server = bind_apiserver(TestStore::new(MvccCacher::new())).await;
         let mut cfg = DriverConfig::new(TargetConfig::plain_url(format!(
             "http://{}",
             server.local_addr()
@@ -6981,7 +6930,7 @@ fn r7_p1_14_checker_timeout_covers_watch_validation_and_preserves_proved_violati
 
         // (b) Expired checker timeout when a watch protocol violation was ALREADY
         //     proved must preserve RunVerdict::Violation!
-        let server = bind_apiserver(MvccCacher::new()).await;
+        let server = bind_apiserver(TestStore::new(MvccCacher::new())).await;
         let proxy =
             WatchFaultProxy::start(server.local_addr(), WatchProxyFault::MalformedWireFrame).await;
         let mut cfg = DriverConfig::new(TargetConfig::plain_url(proxy.url()));
@@ -7063,7 +7012,7 @@ fn r7_p1_15_copied_replacement_with_different_uid_rejected() {
 #[test]
 fn r8_p1_4_watchlist_regressing_bookmarks_before_eof_and_healthy_retry() {
     rt().block_on(async {
-        let server = bind_apiserver(MvccCacher::new()).await;
+        let server = bind_apiserver(TestStore::new(MvccCacher::new())).await;
         let proxy = R7Proxy::start(
             server.local_addr(),
             R7ProxyMode::WatchListRegressingBookmarksThenHealthy,
@@ -7104,7 +7053,7 @@ fn r8_p1_4_watchlist_regressing_bookmarks_before_eof_and_healthy_retry() {
 #[test]
 fn r8_p1_5_delayed_watch_headers_and_legal_clean_eof_not_false_violation() {
     rt().block_on(async {
-        let server = bind_apiserver(MvccCacher::new()).await;
+        let server = bind_apiserver(TestStore::new(MvccCacher::new())).await;
         let seen = Arc::new(AtomicUsize::new(0));
         let proxy = R7Proxy::start(
             server.local_addr(),
@@ -7149,7 +7098,7 @@ fn r8_p1_5_delayed_watch_headers_and_legal_clean_eof_not_false_violation() {
 fn r8_p1_6_expired_checker_timeout_preserves_watch_resume_server_error() {
     rt().block_on(async {
         for status in [403u16, 500u16] {
-            let server = bind_apiserver(MvccCacher::new()).await;
+            let server = bind_apiserver(TestStore::new(MvccCacher::new())).await;
             let proxy = R7Proxy::start(
                 server.local_addr(),
                 R7ProxyMode::NonRecoverableFirstResume {
@@ -7192,7 +7141,7 @@ fn r8_p1_6_expired_checker_timeout_preserves_watch_resume_server_error() {
 fn r8_p1_8_crud_response_wrong_kind_flagged_as_protocol_violation() {
     rt().block_on(async {
         for (method, wrong_kind) in [("GET", "Secret"), ("PUT", "NoSuchKind")] {
-            let server = bind_apiserver(MvccCacher::new()).await;
+            let server = bind_apiserver(TestStore::new(MvccCacher::new())).await;
             let drain_seen = Arc::new(AtomicBool::new(false));
             let proxy = R7Proxy::start(
                 server.local_addr(),
@@ -7237,7 +7186,7 @@ fn r8_p1_8_crud_response_wrong_kind_flagged_as_protocol_violation() {
 #[test]
 fn r8_p1_9_http200_delete_failure_status_flagged_as_protocol_violation() {
     rt().block_on(async {
-        let server = bind_apiserver(MvccCacher::new()).await;
+        let server = bind_apiserver(TestStore::new(MvccCacher::new())).await;
         let drain_seen = Arc::new(AtomicBool::new(false));
         let proxy = R7Proxy::start(
             server.local_addr(),
@@ -7276,7 +7225,7 @@ fn r8_p1_9_http200_delete_failure_status_flagged_as_protocol_violation() {
 #[test]
 fn r8_p1_10_get_mismatched_foreign_uid_flagged_as_violation() {
     rt().block_on(async {
-        let server = bind_apiserver(MvccCacher::new()).await;
+        let server = bind_apiserver(TestStore::new(MvccCacher::new())).await;
         let drain_seen = Arc::new(AtomicBool::new(false));
         let proxy =
             R7Proxy::start(server.local_addr(), R7ProxyMode::SpoofGetUid { drain_seen }).await;
@@ -7313,7 +7262,7 @@ fn r8_p1_10_get_mismatched_foreign_uid_flagged_as_violation() {
 fn r8_p1_11_cli_exits_1_on_seed_protocol_violation_and_2_on_driver_error() {
     let bin = env!("CARGO_BIN_EXE_rk-linearizability");
     rt().block_on(async {
-        let server = bind_apiserver(MvccCacher::new()).await;
+        let server = bind_apiserver(TestStore::new(MvccCacher::new())).await;
         let drain_seen = Arc::new(AtomicBool::new(false));
         let proxy = R7Proxy::start(
             server.local_addr(),
@@ -7443,7 +7392,7 @@ fn r8_p1_12_err_branch_rejects_unreported_leftover_survivor() {
 #[test]
 fn r8_p1_14_resumed_protobuf_watch_negotiating_json_is_recorded() {
     rt().block_on(async {
-        let server = bind_apiserver(MvccCacher::new()).await;
+        let server = bind_apiserver(TestStore::new(MvccCacher::new())).await;
         let sentinel_rv = Arc::new(AtomicU64::new(0));
         let proxy = R7Proxy::start(
             server.local_addr(),
@@ -7525,7 +7474,7 @@ fn r10_p1_4_uid_conflict_before_final_list_transport_failure_exits_1_and_runs_cl
     let bin = env!("CARGO_BIN_EXE_rk-linearizability");
     rt().block_on(async {
         let store = Arc::new(MvccCacher::new());
-        let server = bind_apiserver(SharedStore(Arc::clone(&store))).await;
+        let server = bind_apiserver(TestStore::shared(Arc::clone(&store))).await;
         let drain_cm_json = Arc::new(Mutex::new(None));
         let watch_consumed = Arc::new(AtomicBool::new(false));
         let final_list_failures = Arc::new(AtomicUsize::new(0));

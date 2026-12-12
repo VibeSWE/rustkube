@@ -6295,8 +6295,8 @@ fn p1_namespace_delete_pins_first_read_uid_across_cas_retry() {
     let backing = Arc::new(MvccCacher::new());
     let race_store = NsRaceStore::new(Arc::clone(&backing));
     let plain_store = NsRaceStore::new(Arc::clone(&backing));
-    let a = ApiPipeline::new(race_store.clone());
-    let direct = ApiPipeline::new(plain_store);
+    let a = crate::common::fault_pipeline(race_store.clone());
+    let direct = crate::common::fault_pipeline(plain_store);
     let admin = Identity::new("system:admin").with_group("system:masters");
     let w = WriteOpts::new(&admin, false);
 
@@ -6366,7 +6366,7 @@ fn p1_namespace_delete_pins_first_read_uid_across_cas_retry() {
     // 2. Concurrent label update on the SAME namespace (same UID): CAS retry MUST succeed.
     let ns2 = block_on(a.create::<Namespace>("", make_ns("same-uid-ns"), &w)).unwrap();
     let same_uid = ns2.metadata.uid.clone();
-    let direct2 = ApiPipeline::new(NsRaceStore::new(Arc::clone(&backing)));
+    let direct2 = crate::common::fault_pipeline(NsRaceStore::new(Arc::clone(&backing)));
     let admin2 = admin.clone();
     let mut updated_ns2 = ns2;
     updated_ns2

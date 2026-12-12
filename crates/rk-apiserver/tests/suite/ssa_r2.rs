@@ -55,7 +55,7 @@ fn race_label_patch(store: &GetHookStore, key: String, target: String) -> u64 {
 #[test]
 fn p1_1_explicit_rv_matching_a_racing_write_is_a_conflict() {
     let store = GetHookStore::default();
-    let api = ApiPipeline::new(store.clone());
+    let api = crate::common::fault_pipeline(store.clone());
     let cfg = |x: &str, rv: u64| {
         format!(
             "apiVersion: v1\nkind: ConfigMap\nmetadata:\n  name: cm\n  resourceVersion: \"{rv}\"\ndata:\n  x: \"{x}\"\n"
@@ -95,7 +95,7 @@ fn p1_1_explicit_rv_matching_a_racing_write_is_a_conflict() {
 #[test]
 fn p1_1_scale_explicit_rv_matching_a_racing_write_is_a_conflict() {
     let store = GetHookStore::default();
-    let api = ApiPipeline::new(store.clone());
+    let api = crate::common::fault_pipeline(store.clone());
     let r = apply(
         &api,
         &format!("{DEPS}/deployment?fieldManager=apply_test"),
@@ -363,7 +363,7 @@ fn p2_9_first_scale_takeover_has_no_parent_timestamp() {
 #[test]
 fn r3_p1_non_apply_patch_explicit_rv_matching_racing_write_conflicts() {
     let store = GetHookStore::default();
-    let api = ApiPipeline::new(store.clone());
+    let api = crate::common::fault_pipeline(store.clone());
     let cm = json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "cm"}, "data": {"x": "1"}});
     let r = send_json(&api, Method::Post, CMS, &cm);
     assert_eq!(r.code, 201, "{}", r.body);
@@ -424,7 +424,7 @@ fn r3_p1_non_apply_patch_explicit_rv_matching_racing_write_conflicts() {
 #[test]
 fn r3_p1_scale_non_apply_patch_explicit_rv_matching_racing_write_conflicts() {
     let store = GetHookStore::default();
-    let api = ApiPipeline::new(store.clone());
+    let api = crate::common::fault_pipeline(store.clone());
     let r = apply(
         &api,
         &format!("{DEPS}/deployment?fieldManager=apply_test"),
@@ -771,7 +771,7 @@ fn r3_p2_leading_zero_resource_version_parsed_as_u64() {
 #[test]
 fn r4_p2_non_apply_patch_on_concurrently_deleted_lease_never_recreates() {
     let store = GetHookStore::default();
-    let api = ApiPipeline::new(store.clone());
+    let api = crate::common::fault_pipeline(store.clone());
     let leases = "/apis/coordination.k8s.io/v1/namespaces/ns/leases";
     let endpoints = "/api/v1/namespaces/ns/endpoints";
 

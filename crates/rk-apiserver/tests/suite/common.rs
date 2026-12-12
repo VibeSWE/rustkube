@@ -24,6 +24,15 @@ pub fn golden_admission() -> AdmissionChain {
     )
 }
 
+/// Compile the REST/HTTP implementation once across fault-injection stores.
+/// Ordinary MVCC tests still exercise the production concrete path.
+pub fn fault_pipeline<S: KvStore>(store: S) -> ApiPipeline<rk_dst::TestStore>
+where
+    S::Watch: 'static,
+{
+    ApiPipeline::new(rk_dst::TestStore::new(store))
+}
+
 /// Pipeline over `store` with the golden admission chain.
 pub fn golden_pipeline<S: KvStore>(store: S, elide_noop_updates: bool) -> ApiPipeline<S> {
     ApiPipeline::new(store).with_config(PipelineConfig {

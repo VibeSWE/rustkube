@@ -258,7 +258,7 @@ impl Clock for TestClock {
 #[test]
 fn p1_1_apply_never_overwrites_a_concurrent_update() {
     let store = GetHookStore::default();
-    let api = ApiPipeline::new(store.clone());
+    let api = crate::common::fault_pipeline(store.clone());
     let side = Arc::new(ApiPipeline::new(store.inner.clone()));
     let cfg = |x: &str| {
         format!(
@@ -300,7 +300,7 @@ fn p1_1_apply_never_overwrites_a_concurrent_update() {
 #[test]
 fn p1_1_an_explicit_stale_resource_version_is_a_final_conflict() {
     let store = GetHookStore::default();
-    let api = ApiPipeline::new(store.clone());
+    let api = crate::common::fault_pipeline(store.clone());
     let r = apply(
         &api,
         &format!("{CMS}/cm?fieldManager=m1"),
@@ -736,7 +736,7 @@ fn p2_12_namespace_lifecycle_404_is_not_retried() {
 #[test]
 fn p2_12_a_create_race_is_retried_as_an_update() {
     let store = GetHookStore::default();
-    let api = ApiPipeline::new(store.clone());
+    let api = crate::common::fault_pipeline(store.clone());
     let side = ApiPipeline::new(store.inner.clone());
     store.arm(registry::CONFIGMAPS.key("ns", "cm"), move || {
         let cm = json!({"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "cm"},

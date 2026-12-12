@@ -3816,11 +3816,13 @@ fn r2_p1_2_continuation_computes_remaining_without_second_leased_read() {
             revoke_next: Arc::new(AtomicBool::new(false)),
             list_calls: Arc::new(AtomicUsize::new(0)),
         };
-        let srv = ApiServer::new(Arc::new(ApiPipeline::new(store.clone()).with_crds()))
-            .with_bookmark_interval(Duration::from_millis(200))
-            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-            .await
-            .unwrap();
+        let srv = ApiServer::new(Arc::new(
+            crate::common::fault_pipeline(store.clone()).with_crds(),
+        ))
+        .with_bookmark_interval(Duration::from_millis(200))
+        .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
         let c = Client {
             addr: srv.local_addr(),
             h2: false,
@@ -4305,7 +4307,7 @@ fn r5_filtered_continuation_refill_doubles_storage_chunk_size() {
             inner: MvccCacher::new(),
             list_calls: Arc::new(AtomicUsize::new(0)),
         };
-        let srv = ApiServer::new(Arc::new(ApiPipeline::new(store.clone()).with_crds()))
+        let srv = ApiServer::new(Arc::new(crate::common::fault_pipeline(store.clone()).with_crds()))
             .with_bookmark_interval(Duration::from_millis(200))
             .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
             .await
@@ -4848,7 +4850,7 @@ fn b4_fixfwd_1_compaction_during_filtered_refill_resumes_from_last_returned() {
             trigger_on_call: Arc::new(AtomicUsize::new(0)),
             calls: Arc::new(AtomicUsize::new(0)),
         };
-        let srv = ApiServer::new(Arc::new(ApiPipeline::new(store.clone()).with_crds()))
+        let srv = ApiServer::new(Arc::new(crate::common::fault_pipeline(store.clone()).with_crds()))
             .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
             .await
             .unwrap();
