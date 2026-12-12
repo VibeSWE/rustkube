@@ -1,0 +1,387 @@
+# Upstream node e2e (kubernetes/kubernetes test/e2e_node, e2e_node.test v1.37.3, [NodeConformance]) on a
+# single-node RustKube (`sudo rustkube server`, README's quick start) AND on upstream v1.37.3 (the suite
+# starting its own apiserver + the upstream kubelet on containerd 2.x) on the same runner type. Only specs
+# that pass upstream and fail on RustKube are gaps (tools/e2e-extended/compare.py); everything that fails
+# on both is the venue.
+#
+# Phase 1 tests a kubelet the suite does not manage (--start-services=false): no [Serial] / [Disruptive] /
+# [Flaky] / [Alpha] / [Feature:*] spec, and no spec that rewrites the kubelet config, restarts the kubelet,
+# or dials the CRI or podresources sockets (tools/e2e-node/plan.py; tools/e2e-node/classify.py derived the
+# per-spec needs from the v1.37.3 source). The suite reads the kubelet's configuration from
+# /api/v1/nodes/<node>/proxy/configz before any spec runs.
+#
+# Free on public-repo GitHub-hosted runners. Gap-finding only: never a qualifying run, never touches
+# conformance/ledger.toml or the gates. The same file lives on main and on t3/wave5-batch; when the
+# triggering ref lacks the harness (main before wave5 merges), the run tests t3/wave5-batch instead (or
+# the `ref` input).
+#
+# Dispatch: gh workflow run e2e-node.yml --ref main -f tier=default
+#           (smoke: -f limit=12 -f shards=1; RustKube only: -f upstream=false)
+name: Node e2e (single-node, vs upstream)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag or SHA to test (empty = this ref, or t3/wave5-batch if this ref lacks the harness)"
+        type: string
+        default: ""
+      tier:
+        description: "default (~430 specs), slow (~140 [Slow] specs) or all"
+        type: choice
+        options: [default, slow, all]
+        default: default
+      shards:
+        description: "Parallel shards per side (1-10)"
+        type: string
+        default: "3"
+      limit:
+        description: "Smoke run: at most N specs in total (0 = the whole tier)"
+        type: string
+        default: "0"
+      procs:
+        description: "ginkgo --procs inside each shard"
+        type: string
+        default: "4"
+      upstream:
+        description: "Also run the same shards on upstream v1.37.3 (kubelet + containerd) and diff"
+        type: boolean
+        default: true
+      profile:
+        description: "Cargo profile for the rustkube binary"
+        type: choice
+        options: [gate, release]
+        default: gate
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        default: ""
+      tier:
+        type: string
+        default: default
+      shards:
+        type: string
+        default: "3"
+      limit:
+        type: string
+        default: "0"
+      procs:
+        type: string
+        default: "4"
+      upstream:
+        type: boolean
+        default: true
+      profile:
+        type: string
+        default: gate
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-node-${{ github.ref }}-${{ inputs.ref || 'auto' }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  resolve:
+    name: Resolve ref + plan shards
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      ok: ${{ steps.ref.outputs.ok }}
+      sha: ${{ steps.ref.outputs.sha }}
+      ref: ${{ steps.ref.outputs.ref }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+      tier: ${{ steps.ref.outputs.tier }}
+    steps:
+      - name: Checkout (triggering ref)
+        uses: actions/checkout@v4
+
+      - name: Resolve the ref under test
+        id: ref
+        env:
+          IN_REF: ${{ inputs.ref }}
+          TIER: ${{ inputs.tier || 'default' }}
+        run: |
+          set -euo pipefail
+          need="tools/e2e-node/plan.py tools/e2e-node/common.sh tools/e2e-node/run-rustkube.sh
+                tools/e2e-node/run-upstream.sh tools/e2e-node/node-conformance-v1.37.3.tsv
+                tools/e2e-extended/plan.py tools/e2e-extended/compare.py"
+          has_all() { local s=$1 f; for f in $need; do git cat-file -e "$s:$f" 2>/dev/null || return 1; done; }
+          case "$TIER" in default|slow|all) ;; *) echo "tier must be default, slow or all"; exit 2 ;; esac
+          want=$IN_REF
+          if [ -z "$want" ]; then
+            if has_all HEAD; then want=$GITHUB_SHA
+            else want=t3/wave5-batch; echo "::notice::${GITHUB_REF_NAME} lacks the node e2e harness: testing t3/wave5-batch"; fi
+          fi
+          git fetch --no-tags --depth 1 origin "$want"
+          sha=$(git rev-parse FETCH_HEAD)
+          ok=true
+          if ! has_all "$sha"; then
+            echo "::warning::$want ($sha) lacks the node e2e harness (tools/e2e-node): skipping"; ok=false
+          fi
+          { echo "ok=$ok"; echo "sha=$sha"; echo "ref=$want"; echo "tier=$TIER"; } >> "$GITHUB_OUTPUT"
+          echo "testing $want @ $sha (tier $TIER)"
+
+      - name: Fetch upstream e2e_node.test v1.37.3 (sha256-pinned)
+        if: steps.ref.outputs.ok == 'true'
+        run: |
+          set -euo pipefail
+          curl -fsSL --retry 3 -o kt.tgz https://dl.k8s.io/v1.37.3/kubernetes-test-linux-amd64.tar.gz
+          echo "57a065c5e43fb40a7cc8976290dee761b5563921f5b6641fe774814d28ba9b33  kt.tgz" | sha256sum -c -
+          mkdir -p "$RUNNER_TEMP/kt" && tar -xzf kt.tgz -C "$RUNNER_TEMP/kt" kubernetes/test/bin/e2e_node.test && rm kt.tgz
+
+      - name: Plan + verify shards (ginkgo dry-run must select exactly the planned specs)
+        id: plan
+        if: steps.ref.outputs.ok == 'true'
+        env:
+          SHA: ${{ steps.ref.outputs.sha }}
+          TIER: ${{ steps.ref.outputs.tier }}
+          SHARDS: ${{ inputs.shards || '3' }}
+          LIMIT: ${{ inputs.limit || '0' }}
+        run: |
+          set -euo pipefail
+          [[ "$SHARDS" =~ ^([1-9]|10)$ ]] || { echo "shards must be 1..10"; exit 2; }
+          [[ "$LIMIT" =~ ^[0-9]{1,5}$ ]] || { echo "limit must be a number"; exit 2; }
+          git fetch --no-tags --depth 1 origin "$SHA"
+          mkdir -p "$RUNNER_TEMP/src" plan
+          git archive "$SHA" tools/e2e-node tools/e2e-extended | tar -x -C "$RUNNER_TEMP/src"
+          python3 -I "$RUNNER_TEMP/src/tools/e2e-node/plan.py" \
+            --list "$RUNNER_TEMP/src/tools/e2e-node/node-conformance-v1.37.3.tsv" \
+            --tier "$TIER" --shards "$SHARDS" --limit "$LIMIT" --out plan \
+            --verify-e2e "$RUNNER_TEMP/kt/kubernetes/test/bin/e2e_node.test" --matrix-out matrix.json
+          echo "matrix=$(cat matrix.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload plan
+        if: steps.ref.outputs.ok == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-node-plan
+          path: plan/
+          retention-days: 30
+
+  build:
+    name: Build rustkube (${{ inputs.profile || 'gate' }})
+    needs: resolve
+    if: needs.resolve.outputs.ok == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      PROFILE: ${{ inputs.profile || 'gate' }}
+    steps:
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: conformance-${{ env.PROFILE }}
+          cache-targets: ${{ env.PROFILE == 'gate' }}
+
+      - name: Build the single binary
+        run: cargo build --locked --profile "$PROFILE" -p rustkube --bin rustkube
+
+      - name: Stage the multicall layout (rustkube + 4 alias symlinks + SHA256SUMS)
+        run: |
+          set -euo pipefail
+          S=stage/bin; mkdir -p "$S"
+          install -m 0755 "target/$PROFILE/rustkube" "$S/rustkube"
+          h=$(sha256sum "$S/rustkube" | cut -c1-64)
+          for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do ln -s rustkube "$S/$a"; done
+          ( cd "$S"
+            for n in rustkube-server-single rustkube rustkube-anchor rustkube-rt rustkube-launch; do echo "$h  $n"; done > SHA256SUMS
+            sha256sum -c --quiet SHA256SUMS )
+          tar -C stage -cJf rk-bin.tar.xz bin   # upload-artifact does not keep symlinks
+          ls -l "$S" rk-bin.tar.xz
+
+      - name: Upload binaries
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-node-rk-bin
+          path: rk-bin.tar.xz
+          retention-days: 7
+
+  rustkube:
+    name: RustKube ${{ matrix.shard }}
+    needs: [resolve, build]
+    if: needs.resolve.outputs.ok == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.resolve.outputs.matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Download binaries
+        uses: actions/download-artifact@v4
+        with:
+          name: e2e-node-rk-bin
+          path: dl/rk-bin
+
+      - name: Download plan
+        uses: actions/download-artifact@v4
+        with:
+          name: e2e-node-plan
+          path: dl/plan
+
+      - name: Unpack binaries
+        run: |
+          mkdir -p "$RUNNER_TEMP/rk"
+          tar -C "$RUNNER_TEMP/rk" -xJf dl/rk-bin/rk-bin.tar.xz
+          cd "$RUNNER_TEMP/rk/bin" && sha256sum -c --quiet SHA256SUMS && ls -l
+
+      - name: Host prep (README quick start host; same as the upstream side)
+        run: |
+          set -euo pipefail
+          # No other Kubernetes runtime on the host (quickstart-gate refuses one).
+          sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache
+          sudo apt-get update && sudo apt-get install -y containernetworking-plugins
+          [ ! -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] || sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo swapoff -a
+          df -h /; nproc; free -g; uname -r
+
+      - name: Run the shard
+        env:
+          SHARD: ${{ matrix.shard }}
+          PROCS: ${{ inputs.procs || '4' }}
+        # sudo -E is ignored on GitHub runners (env_reset): pass variables explicitly.
+        run: |
+          sudo env "PATH=$PATH" RUNNER_TEMP="$RUNNER_TEMP" bash tools/e2e-node/run-rustkube.sh \
+            --rustkube "$RUNNER_TEMP/rk/bin/rustkube" --focus-file "dl/plan/$SHARD.focus" --out "results/$SHARD" --procs "$PROCS"
+
+      - name: Collect results
+        if: always()
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" results 2>/dev/null || true
+          rm -rf "results/$SHARD/cwd"
+          grep -oE 'Ran [0-9]+ of [0-9]+ Specs.*' "results/$SHARD/ginkgo.log" 2>/dev/null | tail -1 >> "$GITHUB_STEP_SUMMARY" || true
+          [ -s "results/$SHARD/junit_01.xml" ] || { echo "::error::$SHARD produced no JUnit"; exit 1; }
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-node-rk-${{ matrix.shard }}
+          path: results/
+          if-no-files-found: warn
+          retention-days: 30
+
+  upstream:
+    name: Upstream ${{ matrix.shard }}
+    needs: resolve
+    if: needs.resolve.outputs.ok == 'true' && inputs.upstream
+    runs-on: ubuntu-24.04
+    timeout-minutes: 200
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.resolve.outputs.matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Download plan
+        uses: actions/download-artifact@v4
+        with:
+          name: e2e-node-plan
+          path: plan
+
+      - name: Host prep (same as the RustKube side; the suite brings its own containerd)
+        run: |
+          set -euo pipefail
+          sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache
+          sudo apt-get update && sudo apt-get install -y containernetworking-plugins
+          [ ! -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] || sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo swapoff -a
+          df -h /; nproc; free -g; uname -r
+
+      - name: Run the shard on upstream v1.37.3 (kubelet + containerd)
+        env:
+          SHARD: ${{ matrix.shard }}
+          PROCS: ${{ inputs.procs || '4' }}
+        run: |
+          sudo env "PATH=$PATH" RUNNER_TEMP="$RUNNER_TEMP" bash tools/e2e-node/run-upstream.sh \
+            --focus-file "plan/$SHARD.focus" --out "results/$SHARD" --procs "$PROCS"
+
+      - name: Collect results
+        if: always()
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          sudo chown -R "$(id -u):$(id -g)" results 2>/dev/null || true
+          rm -rf "results/$SHARD/cwd"
+          grep -oE 'Ran [0-9]+ of [0-9]+ Specs.*' "results/$SHARD/ginkgo.log" 2>/dev/null | tail -1 >> "$GITHUB_STEP_SUMMARY" || true
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-node-up-${{ matrix.shard }}
+          path: results/
+          if-no-files-found: warn
+          retention-days: 30
+
+  compare:
+    name: Compare (gaps vs upstream)
+    needs: [resolve, rustkube, upstream]
+    if: always() && needs.resolve.outputs.ok == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Download plan and shard results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: e2e-node-*
+          path: dl
+
+      - name: Diff
+        env:
+          NOTE: "`${{ needs.resolve.outputs.ref }}` @ `${{ needs.resolve.outputs.sha }}`, runner ubuntu-24.04, ${{ github.event_name }}"
+        run: |
+          set -euo pipefail
+          mkdir -p rk up
+          for d in dl/e2e-node-rk-s*; do if [ -d "$d" ]; then cp -r "$d"/. rk/; fi; done
+          for d in dl/e2e-node-up-s*; do if [ -d "$d" ]; then cp -r "$d"/. up/; fi; done
+          python3 -I tools/e2e-extended/compare.py --plan dl/e2e-node-plan/plan.json --rk rk --up up \
+            --title "Node e2e [NodeConformance]: RustKube vs upstream v1.37.3" \
+            --up-label "Upstream (kubelet + containerd)" --note "$NOTE" --out report
+          cat report/summary.txt >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-node-report
+          path: report/
+          if-no-files-found: warn
+          retention-days: 90
