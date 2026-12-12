@@ -1,0 +1,40 @@
+name: Verify mutation test stack
+on:
+  push:
+    branches: [t3/verify-mutation-stack-r3]
+permissions:
+  contents: read
+env:
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  PKGS: "-p rk-authz -p rk-authz-eval -p rk-store-api -p rk-netpol -p rk-netpol-nft -p rk-proxy-model -p rk-wal -p rk-raft-store-snapshot -p rk-crypto-kms -p rk-mvcc-cacher -p rk-admission -p rk-authn"
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Check CI scripts and ratchet
+        run: |
+          bash -n scripts/ci-tier1.sh
+          python3 -m unittest tools/mutants/test_unit.py
+          python3 -m unittest tools/e2e-node/test_unit.py
+      - name: Check formatting and workspace rules
+        run: |
+          cargo fmt --all -- --check
+          cargo --locked xtask ci-fast --base-ref 3ea4d7963560587ccd420e65efdc35df651b98f4 --ledger conformance/ledger.toml
+      - name: Check all targets
+        run: |
+          read -ra crates <<< "$PKGS"
+          cargo clippy --locked "${crates[@]}" --no-deps --all-targets -- -D warnings
+      - name: Run affected suites
+        run: |
+          read -ra crates <<< "$PKGS"
+          cargo test --locked "${crates[@]}" --lib --tests
+
