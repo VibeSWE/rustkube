@@ -257,6 +257,9 @@ options:
   --lb-interface <IFACE>          interface answering ARP/NDP for this node's load-balancer
                                   addresses when the control plane runs --lb-mode=l2
                                   (default: the one routing to the first pool)
+  --device-plugin-dir <PATH>      device plugin dir: kubelet.sock is served there while the
+                                  runtime can create device nodes (default:
+                                  /var/lib/kubelet/device-plugins; empty: no device plugins)
   -h, --help                      show this help
 
 commands (talk to the running agent over <data-dir>/agent.sock, root only):
@@ -553,6 +556,10 @@ pub struct AgentConfig {
     /// resume (`--no-drain-on-sleep` turns it off); needs
     /// [`Self::node_shutdown`] on.
     pub drain_on_sleep: bool,
+    /// Device-plugin directory (`--device-plugin-dir`; `None`: no device
+    /// plugins): with a real runtime the kubelet serves `kubelet.sock`
+    /// there while the runtime can create device nodes (F-300).
+    pub device_plugin_dir: Option<PathBuf>,
     /// The bridge prerequisite of [`AgentNetpol::Fake`] (tests; `None`:
     /// no bridge in use).
     pub netpol_bridge_probe: Option<NetpolBridgeProbe>,
@@ -593,6 +600,7 @@ impl AgentConfig {
             fallback_servers: Vec::new(),
             node_shutdown: rk_kubelet::node_shutdown::NodeShutdownConfig::rustkube_default(),
             drain_on_sleep: true,
+            device_plugin_dir: Some(PathBuf::from(rk_kubelet::devices::DEFAULT_PLUGIN_DIR)),
             netpol_bridge_probe: None,
         }
     }
@@ -729,6 +737,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     let mut node_cidr_mask = None;
     let mut shutdown: (Option<Duration>, Option<Duration>, Option<Vec<_>>) = (None, None, None);
     let mut drain_on_sleep = true;
+    let mut device_plugin_dir = Some(PathBuf::from(rk_kubelet::devices::DEFAULT_PLUGIN_DIR));
     let mut i = 0;
     while let Some(arg) = args.get(i) {
         let (flag, inline) = match arg.split_once('=') {
@@ -826,6 +835,9 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
             "--runtime-socket" => socket = Some(PathBuf::from(value)),
             "--cni-conf-dir" => cni_conf = Some(PathBuf::from(value)),
             "--cni-bin-dir" => cni_bin = Some(PathBuf::from(value)),
+            "--device-plugin-dir" => {
+                device_plugin_dir = (!value.is_empty()).then(|| PathBuf::from(value));
+            }
             "--pod-network-backend" => {
                 pod_overlay.backend = value.parse()?;
                 overlay_given.backend = true;
@@ -929,6 +941,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
         let mut cfg = AgentConfig::new(BootstrapSource::NodeKubeconfig(k), node_name);
         cfg.node_shutdown = node_shutdown;
         cfg.drain_on_sleep = drain_on_sleep;
+        cfg.device_plugin_dir = device_plugin_dir;
         apply_common(
             &mut cfg,
             CommonFlags {
@@ -985,6 +998,7 @@ pub fn parse_args(args: &[String]) -> Result<AgentCommand, String> {
     cfg.fallback_servers = servers.collect();
     cfg.node_shutdown = node_shutdown;
     cfg.drain_on_sleep = drain_on_sleep;
+    cfg.device_plugin_dir = device_plugin_dir;
     if let Some(f) = fraction {
         cfg.rotation_fraction = f;
     }
@@ -2451,6 +2465,10 @@ impl AgentKubelet {
             } => {
                 let (checkpoints, runtime) = init_agent_rt(cfg, &kcfg.root_dir, socket)?;
                 kcfg.checkpoints = Some(checkpoints);
+                kcfg.device_plugins = cfg
+                    .device_plugin_dir
+                    .clone()
+                    .map(rk_kubelet::devices::DevicePluginsHandle::serve_dir);
                 let images = Arc::new(
                     OciImageService::new(cfg.data_dir.join("images"), RegistryConfig::default())
                         .map_err(|e| agent_err(format!("init OCI image service: {e}")))?,
@@ -5237,6 +5255,19 @@ mod tests {
         assert_eq!(parse(&[]), Ok(true));
         assert_eq!(parse(&["--no-drain-on-sleep"]), Ok(false));
         assert!(USAGE.contains("--no-drain-on-sleep"));
+        let dp = |extra: &[&str]| {
+            let mut a = base.to_vec();
+            a.extend_from_slice(extra);
+            parse_args(&args(&a)).map(|c| match c {
+                AgentCommand::Run(cfg) => cfg.device_plugin_dir,
+                other => unreachable!("unexpected parse result: {other:?}"),
+            })
+        };
+        let dir = |p: &str| Ok(Some(PathBuf::from(p)));
+        assert_eq!(dp(&[]), dir("/var/lib/kubelet/device-plugins"));
+        assert_eq!(dp(&["--device-plugin-dir", "/run/dp"]), dir("/run/dp"));
+        assert_eq!(dp(&["--device-plugin-dir="]), Ok(None));
+        assert!(USAGE.contains("--device-plugin-dir <PATH>"));
 
         let drain = ["--data-dir", "--grace", "--critical", "--if-running"];
         let a = parse_control_args(

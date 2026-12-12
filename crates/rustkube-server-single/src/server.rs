@@ -4816,6 +4816,10 @@ where
         rk_kubelet::checkpoint::CheckpointDir::open(&kcfg.root_dir.join("checkpoints"))
             .map_err(|e| err_kubelet(format!("open kubelet checkpoint directory: {e}")))?;
     kcfg.checkpoints = Some(Arc::new(checkpoints));
+    kcfg.device_plugins = config
+        .device_plugin_dir
+        .clone()
+        .map(rk_kubelet::devices::DevicePluginsHandle::serve_dir);
     let run_dir = socket
         .parent()
         .map_or_else(|| PathBuf::from(DEFAULT_RUN_DIR), Path::to_path_buf);

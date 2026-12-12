@@ -209,6 +209,9 @@ Options:
                                to start when a vxlan device (K3s flannel.1) holds it on our VNI
   --vxlan-device <NAME>        Its device (default: rk.vxlan)
   --insecure-registry <HOST>   Pull from HOST[:PORT] over plain HTTP, repeatable
+  --device-plugin-dir <PATH>   Device plugin dir: kubelet.sock is served there while the
+                               runtime can create device nodes (default:
+                               /var/lib/kubelet/device-plugins; empty: no device plugins)
   --eviction-hard <EXPR>       Hard eviction thresholds, kubelet syntax (default:
                                memory.available<100Mi,nodefs.available<10%,
                                nodefs.inodesFree<5%,imagefs.available<15%,imagefs.inodesFree<5%)
@@ -1021,6 +1024,9 @@ fn apply_runtime_flag(state: &mut ParseState, flag: &str, value: &str) -> bool {
         }
         "--cni-bin-dir" => state.cni_bin_dirs.push(PathBuf::from(value)),
         "--insecure-registry" => state.cfg.insecure_registries.push(value.to_owned()),
+        "--device-plugin-dir" => {
+            state.cfg.device_plugin_dir = (!value.is_empty()).then(|| PathBuf::from(value));
+        }
         _ => return false,
     }
     true
@@ -2640,6 +2646,36 @@ mod tests {
         // The command line comes after the file, so it wins.
         assert!(parse("no-metrics-api: true\n", &["--enable-metrics-api"]));
         assert!(!parse("enable-metrics-api: true\n", &["--no-metrics-api"]));
+    }
+
+    #[test]
+    fn device_plugin_dir_defaults_to_upstream_and_empty_turns_it_off() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let parse = |yaml: &str, extra: &[&str]| {
+            let path = dir.path().join("config.yaml");
+            std::fs::write(&path, yaml).unwrap();
+            let path = path.to_str().unwrap().to_owned();
+            let mut v = vec!["server", "--config", path.as_str(), "--single-node"];
+            v.extend_from_slice(extra);
+            match parse_args(v).unwrap() {
+                Command::RunSingleNode(cfg) => cfg.device_plugin_dir,
+                _ => panic!("expected RunSingleNode"),
+            }
+        };
+        let dp = |p: &str| Some(PathBuf::from(p));
+        assert_eq!(parse("", &[]), dp("/var/lib/kubelet/device-plugins"));
+        assert_eq!(
+            parse("", &["--device-plugin-dir", "/run/dp"]),
+            dp("/run/dp")
+        );
+        assert_eq!(parse("", &["--device-plugin-dir="]), None);
+        assert_eq!(parse("device-plugin-dir: /srv/dp\n", &[]), dp("/srv/dp"));
+        assert_eq!(parse("device-plugin-dir: \"\"\n", &[]), None);
+        // The command line comes after the file, so it wins.
+        assert_eq!(
+            parse("device-plugin-dir: \"\"\n", &["--device-plugin-dir=/x"]),
+            dp("/x")
+        );
     }
 
     #[test]
