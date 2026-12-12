@@ -1,0 +1,374 @@
+# Upstream kubectl command suite: kubernetes test/cmd v1.37.3 (hack/make-rules/test-cmd.sh, the
+# ~90 bash functions that drive kubectl and assert its output), run unmodified against a single-node
+# `rustkube server` AND against upstream v1.37.3 kube-apiserver + kube-controller-manager + etcd
+# release binaries on the same runner type. Only functions that pass upstream and fail on RustKube
+# are gaps (tools/kubectl-test-cmd/compare.py); every way the RustKube run differs from upstream's
+# is listed in tools/kubectl-test-cmd/deviations.json.
+#
+# Free on public-repo GitHub-hosted runners. Gap-finding only: never a qualifying run, never a gate.
+# The same file lives on main and on t3/wave5-batch. Scheduled runs use the default branch's copy:
+# when the triggering ref predates the harness (main before wave5 merges), the run tests
+# t3/wave5-batch instead (or the `ref` input).
+#
+# A third run (admission_variant, on by default) repeats the upstream shards with RustKube's always-on
+# admission plugins (deviations.json D-ADMISSION-VARIANT), so failures caused by that admission set
+# are told apart from RustKube gaps with evidence.
+#
+# Dispatch: gh workflow run kubectl-test-cmd.yml --ref main
+#           (one area: -f only='run_crd|run_rbac'; RustKube only: -f upstream=false)
+name: kubectl test-cmd (vs upstream)
+
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: "Branch, tag or SHA to test (empty = this ref, or t3/wave5-batch if this ref lacks the harness)"
+        type: string
+        default: ""
+      shards:
+        description: "Shards per side (1-6), each on a fresh server"
+        type: string
+        default: "3"
+      only:
+        description: "Regex on the upstream function names (empty = all)"
+        type: string
+        default: ""
+      upstream:
+        description: "Also run the same shards on upstream v1.37.3 and diff"
+        type: boolean
+        default: true
+      admission_variant:
+        description: "Also run upstream with RustKube's admission plugins (tells admission-caused failures from gaps)"
+        type: boolean
+        default: true
+      profile:
+        description: "Cargo profile for the rustkube binary"
+        type: choice
+        options: [gate, release]
+        default: gate
+  workflow_call:
+    inputs:
+      ref:
+        type: string
+        default: ""
+      shards:
+        type: string
+        default: "3"
+      only:
+        type: string
+        default: ""
+      upstream:
+        type: boolean
+        default: true
+      admission_variant:
+        type: boolean
+        default: true
+      profile:
+        type: string
+        default: gate
+  schedule:
+    - cron: "30 5 * * 0"   # Sunday 05:30 UTC
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kubectl-test-cmd-${{ github.ref }}-${{ inputs.ref || 'auto' }}-${{ inputs.only || 'all' }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  resolve:
+    name: Resolve ref + plan shards
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    outputs:
+      ok: ${{ steps.ref.outputs.ok }}
+      sha: ${{ steps.ref.outputs.sha }}
+      ref: ${{ steps.ref.outputs.ref }}
+      matrix: ${{ steps.plan.outputs.matrix }}
+    steps:
+      - name: Checkout (triggering ref)
+        uses: actions/checkout@v4
+
+      - name: Resolve the ref under test
+        id: ref
+        env:
+          IN_REF: ${{ inputs.ref }}
+        run: |
+          set -euo pipefail
+          need="tools/kubectl-test-cmd/fetch.sh tools/kubectl-test-cmd/plan.py tools/kubectl-test-cmd/compare.py
+                tools/kubectl-test-cmd/rk-test-cmd.sh tools/kubectl-test-cmd/upstream-test-cmd.sh
+                tools/kubectl-test-cmd/pins.json tools/kubectl-skew-harness/versions.json"
+          has_all() { local s=$1 f; for f in $need; do git cat-file -e "$s:$f" 2>/dev/null || return 1; done; }
+          want=$IN_REF
+          if [ -z "$want" ]; then
+            if has_all HEAD; then want=$GITHUB_SHA
+            else want=t3/wave5-batch; echo "::notice::${GITHUB_REF_NAME} lacks the test-cmd harness: testing t3/wave5-batch"; fi
+          fi
+          git fetch --no-tags --depth 1 origin "$want"
+          sha=$(git rev-parse FETCH_HEAD)
+          ok=true
+          if ! has_all "$sha"; then
+            echo "::warning::$want ($sha) lacks tools/kubectl-test-cmd: skipping"; ok=false
+          fi
+          { echo "ok=$ok"; echo "sha=$sha"; echo "ref=$want"; } >> "$GITHUB_OUTPUT"
+          echo "testing $want @ $sha"
+
+      - name: Fetch the pinned upstream suite + plan shards
+        id: plan
+        if: steps.ref.outputs.ok == 'true'
+        env:
+          SHA: ${{ steps.ref.outputs.sha }}
+          SHARDS: ${{ inputs.shards || '3' }}
+          ONLY: ${{ inputs.only }}
+        run: |
+          set -euo pipefail
+          [[ "$SHARDS" =~ ^[1-6]$ ]] || { echo "shards must be 1..6"; exit 2; }
+          git fetch --no-tags --depth 1 origin "$SHA"
+          mkdir -p "$RUNNER_TEMP/src" plan
+          git archive "$SHA" tools/kubectl-test-cmd tools/kubectl-skew-harness/versions.json | tar -x -C "$RUNNER_TEMP/src"
+          T=$RUNNER_TEMP/src/tools/kubectl-test-cmd
+          python3 -I "$T/test_unit.py"
+          bash "$T/fetch.sh" --dir "$RUNNER_TEMP/w" --side rustkube
+          python3 -I "$T/plan.py" --k8s "$RUNNER_TEMP/w/k8s" --shards "$SHARDS" --only "$ONLY" \
+            --out plan --matrix-out matrix.json
+          echo "matrix=$(cat matrix.json)" >> "$GITHUB_OUTPUT"
+
+      - name: Upload plan
+        if: steps.ref.outputs.ok == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-cmd-plan
+          path: plan/
+          retention-days: 30
+
+  build:
+    name: Build rustkube (${{ inputs.profile || 'gate' }})
+    needs: resolve
+    if: needs.resolve.outputs.ok == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      PROFILE: ${{ inputs.profile || 'gate' }}
+    steps:
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: conformance-${{ env.PROFILE }}
+          cache-targets: ${{ env.PROFILE == 'gate' }}
+
+      - name: Build the single binary
+        run: cargo build --locked --profile "$PROFILE" -p rustkube --bin rustkube
+
+      - name: Upload binary
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-cmd-rk-bin
+          path: target/${{ env.PROFILE }}/rustkube
+          retention-days: 7
+
+  rustkube:
+    name: RustKube ${{ matrix.shard }}
+    needs: [resolve, build]
+    if: needs.resolve.outputs.ok == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.resolve.outputs.matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Download binary
+        uses: actions/download-artifact@v4
+        with:
+          name: test-cmd-rk-bin
+          path: dl/test-cmd-rk-bin
+
+      - name: Download plan
+        uses: actions/download-artifact@v4
+        with:
+          name: test-cmd-plan
+          path: dl/test-cmd-plan
+
+      - name: Stage the upstream suite
+        run: bash tools/kubectl-test-cmd/fetch.sh --dir "$RUNNER_TEMP/w" --side rustkube
+
+      - name: Run the shard on rustkube server
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          chmod 0755 dl/test-cmd-rk-bin/rustkube
+          bash tools/kubectl-test-cmd/rk-test-cmd.sh --w "$RUNNER_TEMP/w" --bin dl/test-cmd-rk-bin/rustkube \
+            --what-file "dl/test-cmd-plan/$SHARD.what" --out "results/$SHARD"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-cmd-rk-${{ matrix.shard }}
+          path: results/
+          if-no-files-found: warn
+          retention-days: 30
+
+  upstream:
+    name: Upstream ${{ matrix.shard }}
+    needs: resolve
+    if: needs.resolve.outputs.ok == 'true' && (github.event_name == 'schedule' || inputs.upstream)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.resolve.outputs.matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Download plan
+        uses: actions/download-artifact@v4
+        with:
+          name: test-cmd-plan
+          path: plan
+
+      - name: Stage the upstream suite + release binaries
+        run: bash tools/kubectl-test-cmd/fetch.sh --dir "$RUNNER_TEMP/w" --side upstream
+
+      - name: Run the shard on upstream v1.37.3
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          bash tools/kubectl-test-cmd/upstream-test-cmd.sh --w "$RUNNER_TEMP/w" \
+            --what-file "plan/$SHARD.what" --out "results/$SHARD"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-cmd-up-${{ matrix.shard }}
+          path: results/
+          if-no-files-found: warn
+          retention-days: 30
+
+  upstream-adm:
+    name: Upstream+RK-admission ${{ matrix.shard }}
+    # After the plain upstream shards, to stay within 6 parallel jobs per run.
+    needs: [resolve, upstream]
+    if: always() && needs.resolve.outputs.ok == 'true' && (github.event_name == 'schedule' || (inputs.upstream && inputs.admission_variant))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: ${{ fromJSON(needs.resolve.outputs.matrix) }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Download plan
+        uses: actions/download-artifact@v4
+        with:
+          name: test-cmd-plan
+          path: plan
+
+      - name: Stage the upstream suite + release binaries
+        run: bash tools/kubectl-test-cmd/fetch.sh --dir "$RUNNER_TEMP/w" --side upstream
+
+      - name: Run the shard on upstream v1.37.3 with RustKube's admission plugins
+        env:
+          SHARD: ${{ matrix.shard }}
+        run: |
+          bash tools/kubectl-test-cmd/upstream-test-cmd.sh --w "$RUNNER_TEMP/w" --admission rustkube \
+            --what-file "plan/$SHARD.what" --out "results/$SHARD"
+
+      - name: Upload results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-cmd-ua-${{ matrix.shard }}
+          path: results/
+          if-no-files-found: warn
+          retention-days: 30
+
+  compare:
+    name: Compare (gaps vs upstream)
+    needs: [resolve, rustkube, upstream, upstream-adm]
+    if: always() && needs.resolve.outputs.ok == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Download plan
+        uses: actions/download-artifact@v4
+        with:
+          name: test-cmd-plan
+          path: dl/test-cmd-plan
+
+      - name: Download RustKube shard results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: test-cmd-rk-s*
+          path: dl
+
+      - name: Download upstream shard results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: test-cmd-up-s*
+          path: dl
+
+      - name: Download upstream+RK-admission shard results
+        uses: actions/download-artifact@v4
+        with:
+          pattern: test-cmd-ua-s*
+          path: dl
+
+      - name: Diff
+        env:
+          NOTE: "`${{ needs.resolve.outputs.ref }}` @ `${{ needs.resolve.outputs.sha }}`, runner ubuntu-24.04, ${{ github.event_name }}"
+        run: |
+          set -euo pipefail
+          mkdir -p rk up ua
+          for d in dl/test-cmd-rk-s*; do if [ -d "$d" ]; then cp -r "$d"/. rk/; fi; done
+          for d in dl/test-cmd-up-s*; do if [ -d "$d" ]; then cp -r "$d"/. up/; fi; done
+          for d in dl/test-cmd-ua-s*; do if [ -d "$d" ]; then cp -r "$d"/. ua/; fi; done
+          adm=(); if [ -n "$(ls -A ua)" ]; then adm=(--up-adm ua); fi
+          python3 -I tools/kubectl-test-cmd/compare.py --plan dl/test-cmd-plan/plan.json --rk rk --up up \
+            "${adm[@]}" --note "$NOTE" --out report
+          { echo '```'; cat report/summary.txt; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: test-cmd-report
+          path: report/
+          if-no-files-found: warn
+          retention-days: 90
