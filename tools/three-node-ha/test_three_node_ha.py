@@ -109,6 +109,8 @@ skew_install = ha.skew_install
 GATE = "three-node-ha"
 #: `--leader-kills N` records against its own required RC gate (policy 18, supervisor 2026-12-08).
 LEADER_KILLS_GATE = "three-node-ha-leader-kills"
+# A mixed-version roll must never substitute for a restart of the candidate.
+ROLLING_UPGRADE_GATE = "three-node-ha-rolling-upgrade"
 KUBECTL_SLOT = "1.37"
 VOTER_IDS = (1, 2, 3)
 WORKER_NODE = "rk-ha-worker"
@@ -966,21 +968,34 @@ def _load_rc_hook() -> Any:
     return mod
 
 
+def verify_release(manifest: str, bin_dir: Path, *, agent: bool) -> dict[str, Any]:
+    names = ["rustkube-server-single"]
+    if agent:
+        names.append("rustkube")
+    try:
+        return _load_rc_hook().verify_rc(manifest, bin_dir, names)
+    except Exception as exc:
+        raise GateError(f"RC manifest verification failed: {exc}") from exc
+
+
 def run_live_gate(args: argparse.Namespace, report: dict[str, Any]) -> None:
     bin_dir = Path(args.bin_dir or os.environ.get("RK_THREE_NODE_HA_BIN_DIR") or REPO_ROOT / "target" / "release")
     binary = bin_dir / "rustkube-server-single"
     agent_bin = bin_dir / "rustkube"
     upgrade = Path(args.upgrade_bin_dir) / "rustkube-server-single" if args.upgrade_bin_dir else None
-    if getattr(args, "rc", None):
-        rc_hook = _load_rc_hook()
-        try:
-            if args.upgrade_bin_dir:
-                rc_info = rc_hook.verify_rc(args.rc, Path(args.upgrade_bin_dir), ["rustkube-server-single"])
-            else:
-                rc_info = rc_hook.verify_rc(args.rc, bin_dir, ["rustkube-server-single", "rustkube"])
-        except Exception as exc:
-            raise GateError(f"RC manifest verification failed: {exc}") from exc
-        report["rc"] = {k: rc_info[k] for k in ("rc_id", "commit", "branch", "profile", "manifest_sha256", "verified_binaries")}
+    if args.rc:
+        if upgrade:
+            # The worker stays on the old release. Verify both starting executables
+            # and the replacement server before running even the PKI command.
+            base = verify_release(args.base_rc, bin_dir, agent=True)
+            target = verify_release(args.rc, upgrade.parent, agent=False)
+            check(base["rc_id"] != target["rc_id"] and base["commit"] != target["commit"],
+                  "a qualifying upgrade needs distinct releases")
+            check(base["binaries"][binary.name]["sha256"] != target["binaries"][binary.name]["sha256"],
+                  "a qualifying upgrade needs different server binaries")
+            report.update(mode="rolling-upgrade", base_rc=base, rc=target)
+        else:
+            report["rc"] = verify_release(args.rc, bin_dir, agent=True)
     for b in (binary, agent_bin, *( [upgrade] if upgrade else [])):
         check(b.is_file() and os.access(b, os.X_OK), f"missing executable release binary: {b}")
     kubectl_bin = skew_install.resolve(skew_install.default_cache_dir(), "kubectl", KUBECTL_SLOT, auto_install=not args.no_download)
@@ -1147,14 +1162,8 @@ def run_leader_kills(args: argparse.Namespace, report: dict[str, Any]) -> None:
     check(wanted >= MIN_LEADER_KILLS, f"--leader-kills must be >= {MIN_LEADER_KILLS}")
     bin_dir = Path(args.bin_dir or os.environ.get("RK_THREE_NODE_HA_BIN_DIR") or REPO_ROOT / "target" / "release")
     binary = bin_dir / "rustkube-server-single"
-    if getattr(args, "rc", None):
-        # Same RC binding as the main gate: the exact manifest server binary (an alias of the multicall exe on rc2+),
-        # verified before anything runs, so the recorded verdict is tied to the artifact that was measured.
-        try:
-            rc_info = _load_rc_hook().verify_rc(args.rc, bin_dir, ["rustkube-server-single"])
-        except Exception as exc:
-            raise GateError(f"RC manifest verification failed: {exc}") from exc
-        report["rc"] = {k: rc_info[k] for k in ("rc_id", "commit", "branch", "profile", "manifest_sha256", "verified_binaries")}
+    if args.rc:
+        report["rc"] = verify_release(args.rc, bin_dir, agent=False)
     check(binary.is_file() and os.access(binary, os.X_OK), f"missing executable release binary: {binary}")
     report.update({"mode": "leader-kills", "binary": str(binary), "budget_s": FAILOVER_BUDGET_S})
     rounds: list[dict[str, Any]] = []
@@ -1253,6 +1262,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p.add_argument("--upgrade-bin-dir", help="Roll every voter onto rustkube-server-single from this directory")
     p.add_argument("--report-out", help="Write the JSON report to this path")
     p.add_argument("--rc", help="Policy-18 RC manifest.json: verify staged binaries and record result")
+    p.add_argument("--base-rc", help="Starting manifest for an upgrade with --rc (the destination manifest)")
+    p.add_argument("--rc-log-ref", help="Durable run URL for the RC ledger (defaults to the local report path)")
     p.add_argument("--no-download", action="store_true", help="Fail if the pinned kubectl is not cached")
     p.add_argument("--self-test", action="store_true", help="Run the offline self-test and exit")
     p.add_argument(
@@ -1261,7 +1272,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         metavar="N",
         help=f"Instead of the gate: SIGKILL the leader N (>= {MIN_LEADER_KILLS}) times and require p99 failover < {FAILOVER_BUDGET_S}s",
     )
-    return p.parse_args(argv)
+    args = p.parse_args(argv)
+    if args.leader_kills is not None and args.upgrade_bin_dir:
+        p.error("--leader-kills and --upgrade-bin-dir are separate tests")
+    if args.base_rc and not (args.rc and args.upgrade_bin_dir):
+        p.error("--base-rc requires --rc and --upgrade-bin-dir")
+    if args.rc and args.upgrade_bin_dir and not args.base_rc:
+        p.error("a qualifying upgrade requires --base-rc, --rc and --upgrade-bin-dir together")
+    return args
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -1283,22 +1301,30 @@ def main(argv: list[str] | None = None) -> int:
     except GateError as e:
         report["ok"] = False
         report["error"] = str(e)
-    if getattr(args, "rc", None) and not report.get("rc") and report.get("ok"):
+    bound = bool(report.get("rc")) and (not args.base_rc or bool(report.get("base_rc")))
+    if args.rc and not bound and report.get("ok"):
         # --rc was asked for but the run never bound to the manifest: never a silent unrecorded "PASS" (exit 0).
         report["ok"] = False
         report["error"] = "--rc given but the run did not verify the RC manifest binaries; nothing recorded"
     text = json.dumps(report, indent=2, sort_keys=True, default=str)
     if args.report_out:
         Path(args.report_out).write_text(text + "\n")
-    if getattr(args, "rc", None) and report.get("rc"):
+    if args.rc and bound:
+        gate = LEADER_KILLS_GATE if args.leader_kills is not None else GATE
+        notes = None
+        if args.base_rc:
+            gate = ROLLING_UPGRADE_GATE
+            base = report["base_rc"]
+            notes = f"Upgraded from {base['rc_id']} commit {base['commit']} manifest {base['manifest_sha256']}"
         try:
             _load_rc_hook().record_rc(
                 args.rc,
-                LEADER_KILLS_GATE if args.leader_kills is not None else GATE,
+                gate,
                 "PASS" if report.get("ok") else "FAIL",
-                str(args.report_out or "stdout"),
+                args.rc_log_ref or args.report_out or "stdout",
                 counts_for_gate=bool(report.get("ok")),
                 verified_binaries=report["rc"].get("verified_binaries"),
+                notes=notes,
             )
         except Exception as exc:
             report["ok"] = False

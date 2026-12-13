@@ -13,8 +13,9 @@
 #
 # Usage:
 #   tools/three-node-ha/run.sh [--bin-dir <dir>] [--upgrade-bin-dir <dir>]
+#                              [--rc <target-manifest> [--base-rc <starting-manifest>]]
 #                              [--report-out <json>] [--no-download] [--self-test]
-#   tools/three-node-ha/run.sh --leader-kills <N> [--bin-dir <dir>] [--report-out <json>]
+#   tools/three-node-ha/run.sh --leader-kills <N> [--bin-dir <dir>] [--rc <manifest>] [--report-out <json>]
 #     (failover-latency gate: N >= 20 leader SIGKILLs, p99 failover < 5 s)
 #
 # Without --bin-dir (or RK_THREE_NODE_HA_BIN_DIR) builds the release

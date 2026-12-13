@@ -11,6 +11,7 @@ Run (also under `python3 -O`; the harness never relies on `assert`):
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import subprocess
@@ -31,6 +32,12 @@ if _spec is None or _spec.loader is None:  # pragma: no cover
 g = importlib.util.module_from_spec(_spec)
 sys.modules["three_node_ha_gate"] = g
 _spec.loader.exec_module(g)
+
+_ci_spec = importlib.util.spec_from_file_location("ha_rc_ci", HERE / "rc_ci.py")
+if _ci_spec is None or _ci_spec.loader is None:  # pragma: no cover
+    raise ImportError("cannot load rc_ci.py")
+ci = importlib.util.module_from_spec(_ci_spec)
+_ci_spec.loader.exec_module(ci)
 
 PEM = b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n"
 
@@ -349,6 +356,115 @@ class ProbeAccounting(unittest.TestCase):
             [call.kwargs["target"] for call in thread.call_args_list],
             [self.c.api_prober, self.c.raft_monitor],
         )
+
+
+class RcQualification(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.base, self.target = root / "rc1", root / "rc2"
+        for idx, directory in enumerate((self.base, self.target), 1):
+            binaries = {}
+            (directory / "bin").mkdir(parents=True)
+            for name, package, binary in ci.rc.SHIPPED_BINARIES:
+                data = f"{name}-{idx}".encode()
+                path = directory / "bin" / name
+                path.write_bytes(data)
+                path.chmod(0o755)
+                binaries[name] = dict(package=package, bin=binary, sha256=hashlib.sha256(data).hexdigest(), size_bytes=len(data))
+            manifest = dict(
+                schema=1, branch=ci.rc.DEFAULT_BRANCH, rc_id=directory.name, commit=str(idx) * 40,
+                profile="release", cargo_profile=dict(lto="fat", codegen_units=1),
+                builder="colab", results_file="results.jsonl", binaries=binaries,
+                multicall_aliases=ci.rc.make_alias_links(directory / "bin"),
+            )
+            ci.rc.atomic_write_json(directory / "manifest.json", manifest)
+        self.inputs = dict(previous_rc_manifest=(self.base / "manifest.json").read_text(),
+                           rc_manifest=(self.target / "manifest.json").read_text())
+        self.args = ["--bin-dir", str(self.base / "bin"), "--upgrade-bin-dir", str(self.target / "bin"),
+                     "--base-rc", str(self.base / "manifest.json"), "--rc", str(self.target / "manifest.json")]
+
+    def test_dispatch_rejects_missing_or_untrusted_manifest_fields(self) -> None:
+        with self.assertRaisesRegex(ValueError, "previous_rc_manifest"):
+            ci.read_pair({"rc_manifest": self.inputs["rc_manifest"]})
+        for change in (dict(results_file="../outside"), dict(profile="gate"), dict(branch="other"),
+                       dict(commit="a" * 40 + "\n"), dict(multicall_aliases=[])):
+            with self.subTest(change=change), self.assertRaises((ValueError, ci.rc.RcError)):
+                m = json.loads(self.inputs["rc_manifest"]) | change
+                ci.read_pair(self.inputs | {"rc_manifest": json.dumps(m)})
+
+    def test_dispatch_requires_a_real_upgrade(self) -> None:
+        old = json.loads(self.inputs["previous_rc_manifest"])
+        for key in ("rc_id", "commit", "binaries"):
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "distinct"):
+                m = json.loads(self.inputs["rc_manifest"]) | {key: old[key]}
+                ci.read_pair(self.inputs | {"rc_manifest": json.dumps(m)})
+
+    def test_each_build_pins_its_own_compilers(self) -> None:
+        versions = {"rc_rustc": "1.100.1", "rc_gcc": "13.3.0-6ubuntu2~24.04.2"}
+        different = versions | {"previous_rc_gcc": "13.3.0-6ubuntu2~24.04.1", "previous_rc_rustc": "1.99.0"}
+        self.assertEqual(ci.toolchain(versions, "previous"), ci.toolchain(different, "candidate"))
+        self.assertEqual(ci.toolchain(different, "previous"), ("1.99.0", "13.3.0-6ubuntu2~24.04.1"))
+        for key, value in (("rc_rustc", "stable"), ("rc_gcc", "13.3.0-1\nvalue=x"), ("rc_gcc", "")):
+            with self.subTest(key=key, value=value), self.assertRaises(ValueError):
+                ci.toolchain(versions | {key: value}, "candidate")
+
+    def test_history_requires_forward_order_on_the_release_branch(self) -> None:
+        pair = ci.read_pair(self.inputs)
+        for codes in ((1,), (0, 1)):
+            with mock.patch.object(ci.subprocess, "run", side_effect=[mock.Mock(returncode=c) for c in codes]), \
+                    self.assertRaisesRegex(ValueError, "not an ancestor"):
+                ci.check_history(pair, HERE)
+
+    def test_each_job_requires_one_counting_result_for_its_own_gate(self) -> None:
+        path = self.target / "manifest.json"
+        with self.assertRaisesRegex(ValueError, "expected one result"):
+            ci.check_result(path, "three-node-ha")
+        for suite, gate in (("three-node-ha", g.GATE), ("leader-kills", g.LEADER_KILLS_GATE),
+                            ("rolling-upgrade", g.ROLLING_UPGRADE_GATE)):
+            results = self.target / "results.jsonl"
+            results.unlink(missing_ok=True)
+            entry = ci.rc.record_gate_result(path, gate, "PASS", "report.json", verified_binaries=["rustkube-server-single"])
+            ci.check_result(path, suite)
+            for change in (dict(commit="b" * 40), dict(manifest_sha256="f" * 64), dict(gate="unrelated"),
+                           dict(counts_for_gate=False), dict(verified_binaries=["rk-shadow-mirror"])):
+                with self.subTest(suite=suite, change=change), self.assertRaises(ValueError):
+                    results.write_text(json.dumps(entry | change))
+                    ci.check_result(path, suite)
+
+    def test_rc_upgrade_requires_both_manifests_and_cannot_be_a_kill_loop(self) -> None:
+        for args in (self.args[:-2], self.args[:4] + self.args[6:], self.args + ["--leader-kills", "20"]):
+            with self.subTest(args=args), contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit):
+                g.parse_args(args)
+
+    def test_tampered_binary_on_either_side_stops_before_cluster_start(self) -> None:
+        for directory in (self.base, self.target):
+            binary = directory / "bin" / "rustkube"
+            data = binary.read_bytes()
+            binary.write_bytes(b"x" * len(data))
+            report = {}
+            with self.subTest(directory=directory), mock.patch.object(g.skew_install, "resolve") as resolve, \
+                    self.assertRaisesRegex(g.GateError, "digest mismatch"):
+                g.run_live_gate(g.parse_args(self.args), report)
+            binary.write_bytes(data)
+            resolve.assert_not_called()
+            self.assertNotIn("rc", report)
+
+    def test_upgrade_binds_the_old_worker_and_both_servers_and_records_only_target(self) -> None:
+        with mock.patch.object(g.skew_install, "resolve", side_effect=g.GateError("after verification")), \
+                mock.patch.object(g.signal, "signal"), contextlib.redirect_stdout(io.StringIO()) as stdout:
+            self.assertEqual(g.main(self.args + ["--rc-log-ref", "https://example.test/runs/42"]), 1)
+        report = json.loads(stdout.getvalue())
+        self.assertEqual(report["error"], "after verification")
+        self.assertEqual(report["base_rc"]["verified_binaries"], ["rustkube", "rustkube-server-single"])
+        self.assertEqual(report["rc"]["verified_binaries"], ["rustkube-server-single"])
+        self.assertFalse((self.base / "results.jsonl").exists())
+        result = json.loads((self.target / "results.jsonl").read_text())
+        self.assertEqual((result["gate"], result["rc_id"]), ("three-node-ha-rolling-upgrade", "rc2"))
+        self.assertEqual(result["log_ref"], "https://example.test/runs/42")
+        self.assertIn(report["base_rc"]["manifest_sha256"], result["notes"])
+        self.assertFalse(result["counts_for_gate"])
 
 
 class UpgradeMode(unittest.TestCase):

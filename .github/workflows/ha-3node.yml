@@ -16,21 +16,25 @@
 #                       The full 1000-cycle qualification stays on the RC venues (or dispatch with a
 #                       larger kill_cycles; the job timeout caps it).
 # Focused run: gh workflow run ha-3node.yml -f suite=three-node-ha -f profile=release
-# Each suite gets a separate runner and uploads its report. These are loopback tests, independent
-# of the live K3s shadow soak. A release build alone does not record a result against an RC.
+# Qualify existing release candidates (dispatch inputs are visible to GitHub):
+#   gh workflow run ha-3node.yml -f suite=rc-qualification -f previous_rc_gcc=13.3.0-6ubuntu2~24.04.1 \
+#     -F previous_rc_manifest=@"$HOME/.cache/rk-rc/rc13/manifest.json" \
+#     -F rc_manifest=@"$HOME/.cache/rk-rc/rc14/manifest.json"
+# Each suite runs on a separate runner. Only rc-qualification produces RC ledger entries.
+# These loopback tests are independent of the live K3s shadow soak.
 name: HA (three voters)
-run-name: HA (three voters) · ${{ inputs.suite || 'all' }} · ${{ inputs.profile || 'gate' }} · ${{ github.ref_name }}
+run-name: HA (three voters) · ${{ inputs.suite || 'all' }} · ${{ inputs.suite == 'rc-qualification' && 'release' || inputs.profile || 'gate' }} · ${{ github.ref_name }}
 
 on:
   workflow_dispatch:
     inputs:
       suite:
-        description: "Choose three-node-ha for rolling restarts and 20 leader failures, or all to include chaos and power-loss tests"
+        description: "three-node-ha tests restarts and 20 leader failures. rc-qualification adds a previous → candidate upgrade. all runs the four branch suites."
         type: choice
-        options: [all, three-node-ha]
+        options: [all, three-node-ha, rc-qualification]
         default: all
       profile:
-        description: "Cargo profile for the shared binary (gate for iteration, release for the full build)"
+        description: "Cargo profile for branch tests (RC qualification always uses release)"
         type: choice
         options: [gate, release]
         default: gate
@@ -38,6 +42,26 @@ on:
         description: "Crash cycles when running all suites (1..1000, target 1000)"
         type: string
         default: "30"
+      rc_manifest:
+        description: "RC qualification only. Candidate manifest JSON, visible to GitHub."
+        type: string
+      previous_rc_manifest:
+        description: "RC qualification only. Previous manifest JSON, visible to GitHub."
+        type: string
+      rc_rustc:
+        description: "Rust version used to build the candidate"
+        type: string
+        default: "1.100.1"
+      previous_rc_rustc:
+        description: "Previous RC's Rust version if different"
+        type: string
+      rc_gcc:
+        description: "Candidate's Ubuntu 24.04 GCC 13 package revision (see readelf -p .comment)"
+        type: string
+        default: "13.3.0-6ubuntu2~24.04.2"
+      previous_rc_gcc:
+        description: "Previous RC's GCC 13 package revision if different"
+        type: string
   schedule:
     - cron: "0 9 * * 2"   # Tuesday 09:00 UTC
 
@@ -53,21 +77,41 @@ env:
 
 jobs:
   build:
-    name: Build rustkube (${{ inputs.profile || 'gate' }})
-    runs-on: ubuntu-latest
-    timeout-minutes: 120
+    name: Build rustkube (${{ matrix.source == 'branch' && (inputs.profile || 'gate') || matrix.source }})
+    runs-on: ${{ matrix.source == 'branch' && 'ubuntu-latest' || 'ubuntu-24.04' }}
+    timeout-minutes: 150
+    strategy:
+      matrix:
+        source: ${{ fromJSON(inputs.suite == 'rc-qualification' && '["candidate","previous"]' || '["branch"]') }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          fetch-depth: ${{ matrix.source == 'branch' && '1' || '0' }}
+          persist-credentials: false
+
+      - name: Validate dispatch and release history
+        id: manifest
+        run: python3 -IB tools/three-node-ha/rc_ci.py --build "${{ matrix.source }}"
 
       - name: Check the three-node HA harness before building
         run: python3 -B -m unittest -q tools/three-node-ha/test_unit.py
 
       - name: Build rustkube
+        if: matrix.source == 'branch'
         uses: ./.github/actions/build-rustkube
         with:
           profile: ${{ inputs.profile || 'gate' }}
           cache-key: ha-3node
+
+      - name: Reproduce and verify ${{ matrix.source }} release
+        if: matrix.source != 'branch'
+        env:
+          SIDE: ${{ matrix.source }}
+          RC_COMMIT: ${{ steps.manifest.outputs.commit }}
+          RC_RUSTC: ${{ steps.manifest.outputs.rustc }}
+          RC_GCC: ${{ steps.manifest.outputs.gcc }}
+        run: tools/three-node-ha/build-rc.sh
 
       - name: Pack binaries (upload-artifact drops symlinks)
         run: tar -C stage -cJf rk-bin.tar.xz bin
@@ -75,7 +119,7 @@ jobs:
       - name: Upload binaries
         uses: actions/upload-artifact@v4
         with:
-          name: rk-ha-bin-${{ github.sha }}
+          name: rk-ha-${{ matrix.source == 'previous' && 'previous-' || '' }}bin-${{ github.sha }}
           path: rk-bin.tar.xz
           retention-days: 7
 
@@ -88,12 +132,16 @@ jobs:
       fail-fast: false
       matrix:
         suite: >-
-          ${{ fromJSON(inputs.suite == 'three-node-ha'
+          ${{ fromJSON(inputs.suite == 'rc-qualification'
+              && '["three-node-ha","leader-kills","rolling-upgrade"]'
+              || inputs.suite == 'three-node-ha'
               && '["three-node-ha","leader-kills"]'
               || '["three-node-ha","leader-kills","ha-chaos","crash-powerloss"]') }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+        with:
+          persist-credentials: false
 
       - name: Download binaries
         uses: actions/download-artifact@v4
@@ -109,6 +157,33 @@ jobs:
           sha256sum -c --quiet SHA256SUMS
           cp SHA256SUMS "$RUNNER_TEMP/"
 
+      - name: Download starting release for the rolling upgrade
+        if: matrix.suite == 'rolling-upgrade'
+        uses: actions/download-artifact@v4
+        with:
+          name: rk-ha-previous-bin-${{ github.sha }}
+          path: ${{ runner.temp }}/previous
+
+      - name: Verify downloaded binaries against the original RC manifests
+        if: inputs.suite == 'rc-qualification'
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: |
+          set -euo pipefail
+          python3 -IB tools/three-node-ha/rc_ci.py
+          verify() {
+            python3 -IB tools/release-candidate/rc.py verify \
+              --rc "$RUNNER_TEMP/ha-rc/$1/manifest.json" --bin-dir "$2"
+          }
+          verify candidate "$RUNNER_TEMP/rk/bin"
+          if [[ "$SUITE" == rolling-upgrade ]]; then
+            P="$RUNNER_TEMP/previous"
+            tar -C "$P" -xJf "$P/rk-bin.tar.xz"
+            (cd "$P/bin" && sha256sum -c --quiet SHA256SUMS)
+            verify previous "$P/bin"
+            cp "$P/bin/SHA256SUMS" "$RUNNER_TEMP/previous-SHA256SUMS"
+          fi
+
       - name: Cache pinned kubectl skew-harness binaries
         uses: actions/cache@v4
         with:
@@ -118,13 +193,22 @@ jobs:
       - name: Run ${{ matrix.suite }}
         env:
           SUITE: ${{ matrix.suite }}
+          RC_MODE: ${{ inputs.suite == 'rc-qualification' }}
           KILL_CYCLES: ${{ inputs.kill_cycles || '30' }}
         run: |
           set -euo pipefail
           B="$RUNNER_TEMP/rk/bin"; R="$RUNNER_TEMP/report.json"
+          rc_args=()
+          if [[ "$RC_MODE" == true ]]; then
+            rc_args=(--rc "$RUNNER_TEMP/ha-rc/candidate/manifest.json"
+                     --rc-log-ref "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT")
+          fi
           case "$SUITE" in
-            three-node-ha)   tools/three-node-ha/run.sh --bin-dir "$B" --report-out "$R" ;;
-            leader-kills)    tools/three-node-ha/run.sh --leader-kills 20 --bin-dir "$B" --report-out "$R" ;;
+            three-node-ha)   tools/three-node-ha/run.sh --bin-dir "$B" "${rc_args[@]}" --report-out "$R" ;;
+            leader-kills)    tools/three-node-ha/run.sh --leader-kills 20 --bin-dir "$B" "${rc_args[@]}" --report-out "$R" ;;
+            rolling-upgrade)
+              tools/three-node-ha/run.sh --bin-dir "$RUNNER_TEMP/previous/bin" --upgrade-bin-dir "$B" \
+                --base-rc "$RUNNER_TEMP/ha-rc/previous/manifest.json" "${rc_args[@]}" --report-out "$R" ;;
             ha-chaos)        tools/ha-chaos/run.sh --bin-dir "$B" --report-out "$R" ;;
             crash-powerloss)
               [[ "$KILL_CYCLES" =~ ^[0-9]{1,4}$ ]] && [ "$KILL_CYCLES" -ge 1 ] && [ "$KILL_CYCLES" -le 1000 ] \
@@ -136,17 +220,23 @@ jobs:
             *) echo "::error::Unknown HA suite"; exit 2 ;;
           esac
           test -s "$R" || { echo "::error::No report from $SUITE"; exit 1; }
+          if [[ "$RC_MODE" == true ]]; then
+            python3 -IB tools/three-node-ha/rc_ci.py --check-result "$SUITE"
+          fi
 
       - name: Summarize the report
         if: always()
         env:
           SUITE: ${{ matrix.suite }}
-          PROFILE: ${{ inputs.profile || 'gate' }}
+          PROFILE: ${{ inputs.suite == 'rc-qualification' && 'release' || inputs.profile || 'gate' }}
         run: |
           set -euo pipefail
           R="$RUNNER_TEMP/report.json"
           { echo "### $SUITE"
-            echo "Loopback test on one runner using the $PROFILE build. RC qualification and the live K3s soak are separate."
+            echo "Loopback test on one runner using the $PROFILE build. The live K3s soak is separate."
+            if [ -s "$RUNNER_TEMP/ha-rc/candidate/results.jsonl" ]; then
+              cp "$RUNNER_TEMP/ha-rc/candidate/results.jsonl" "$RUNNER_TEMP/results.jsonl"
+            fi
             if [ -s "$RUNNER_TEMP/SHA256SUMS" ]; then
               echo "- Binary SHA-256: \`$(awk '$2 == "rustkube" {print $1}' "$RUNNER_TEMP/SHA256SUMS")\`"
             fi
@@ -154,13 +244,18 @@ jobs:
               python3 -I - "$R" <<'PY'
           import json, sys
           r = json.load(open(sys.argv[1]))
+          for label, key in (("Starting release", "base_rc"), ("Candidate", "rc")):
+              if key in r:
+                  rc = r[key]
+                  print(f"- {label} {rc['rc_id']} at `{rc['commit']}`, manifest SHA-256 `{rc['manifest_sha256']}`")
           checks = r.get("checks", {}) if r.get("gate") == "three-node-ha" else {}
           if "rolling" in checks:
               roll = checks["rolling"]
-              print(f"- Restarted {len(roll['voters'])} voters")
+              action = "Upgraded" if r.get("upgrade_binary") else "Restarted"
+              print(f"- {action} {len(roll['voters'])} voters")
               for client in ("api", "kubectl"):
                   ops = roll[client]
-                  print(f"- {ops['ok']} successful and {ops['failed']} failed {client} operations during restart")
+                  print(f"- {ops['ok']} successful and {ops['failed']} failed {client} operations during the roll")
           if "sigkill" in checks:
               print(f"- Leader failover took {checks['sigkill']['failover_s']:.3f} s")
           if checks.get("integrity", {}).get("identical_on_all_voters"):
@@ -192,5 +287,7 @@ jobs:
           path: |
             ${{ runner.temp }}/report.json
             ${{ runner.temp }}/SHA256SUMS
+            ${{ runner.temp }}/previous-SHA256SUMS
+            ${{ runner.temp }}/results.jsonl
           if-no-files-found: warn
           retention-days: 30
