@@ -60,7 +60,7 @@ use rk_api_core::PodTemplateSpec;
 use rk_api_meta::{FieldsV1, ObjectMeta, Time};
 use serde_json::{Map, Value};
 
-use crate::util::{fnv32a, safe_encode_string};
+use crate::util::safe_encode_u32;
 
 /// Go container shape of a field (IR `type.shape`).
 #[derive(Clone, Copy)]
@@ -118,32 +118,99 @@ struct Msg {
 
 const NIL: &str = "<nil>";
 
+/// Output sink for [`render`] (`String`) and [`compute_hash`] (streaming
+/// [`Fnv32a`], avoiding the intermediate dump buffer allocation).
+pub(super) trait SpewSink {
+    fn push_str(&mut self, s: &str);
+    fn push_ascii(&mut self, b: u8);
+}
+
+impl SpewSink for String {
+    #[inline]
+    fn push_str(&mut self, s: &str) {
+        Self::push_str(self, s);
+    }
+
+    #[inline]
+    fn push_ascii(&mut self, b: u8) {
+        debug_assert!(b.is_ascii());
+        Self::push(self, char::from(b));
+    }
+}
+
+/// Streaming FNV-1a 32-bit hasher (`hash/fnv.New32a`, identical to
+/// [`crate::util::fnv32a`]).
+#[derive(Clone, Copy)]
+struct Fnv32a(u32);
+
+impl Fnv32a {
+    const OFFSET_BASIS: u32 = 0x811c_9dc5;
+    const PRIME: u32 = 0x0100_0193;
+
+    const fn new() -> Self {
+        Self(Self::OFFSET_BASIS)
+    }
+
+    #[inline]
+    fn write_bytes(&mut self, bytes: &[u8]) {
+        let mut h = self.0;
+        for &b in bytes {
+            h ^= u32::from(b);
+            h = h.wrapping_mul(Self::PRIME);
+        }
+        self.0 = h;
+    }
+
+    #[inline]
+    fn write_byte(&mut self, b: u8) {
+        self.0 = (self.0 ^ u32::from(b)).wrapping_mul(Self::PRIME);
+    }
+
+    const fn finish(self) -> u32 {
+        self.0
+    }
+}
+
+impl SpewSink for Fnv32a {
+    #[inline]
+    fn push_str(&mut self, s: &str) {
+        self.write_bytes(s.as_bytes());
+    }
+
+    #[inline]
+    fn push_ascii(&mut self, b: u8) {
+        self.write_byte(b);
+    }
+}
+
 /// Appends `n` in decimal to `out` without allocating (the spew dump prints
 /// every integer and every `[]uint8` element, so `to_string()` here was one
 /// heap allocation per formatted value).
-pub(super) fn write_u64(out: &mut String, mut n: u64) {
+pub(super) fn write_u64<W: SpewSink + ?Sized>(out: &mut W, mut n: u64) {
     let mut buf = [0_u8; 20];
-    let mut len = 0;
+    let mut pos = buf.len();
     loop {
+        pos -= 1;
         let digit = u8::try_from(n % 10).unwrap_or(0);
         n /= 10;
-        if let Some(slot) = buf.get_mut(len) {
+        if let Some(slot) = buf.get_mut(pos) {
             *slot = b'0' + digit;
         }
-        len += 1;
         if n == 0 {
             break;
         }
     }
-    for &b in buf.iter().take(len).rev() {
-        out.push(char::from(b));
+    if let Some(bytes) = buf.get(pos..) {
+        if let Ok(s) = core::str::from_utf8(bytes) {
+            out.push_str(s);
+        }
     }
 }
 
 /// Appends `v` in decimal to `out` without allocating.
-pub(super) fn write_i64(out: &mut String, v: i64) {
+pub(super) fn write_i64<W: SpewSink + ?Sized>(out: &mut W, v: i64) {
     if v < 0 {
-        out.push('-');
+        out.push_ascii(b'-');
     }
     write_u64(out, v.unsigned_abs());
 }
@@ -151,18 +218,17 @@ pub(super) fn write_i64(out: &mut String, v: i64) {
 /// Upstream `controller.ComputeHash(template, collisionCount)`.
 #[must_use]
 pub fn compute_hash(template: &PodTemplateSpec, collision_count: Option<i32>) -> String {
-    let mut dump = String::with_capacity(8 * 1024);
-    render(template, &mut dump);
+    let mut hasher = Fnv32a::new();
+    if typed::render(template, &mut hasher).is_err() {
+        hasher = Fnv32a::new();
+        render_wire(template, &mut hasher);
+    }
     // `binary.LittleEndian.PutUint32(make([]byte, 8), uint32(cc))`.
-    let cc = collision_count.map(|c| {
+    if let Some(c) = collision_count {
         let [b0, b1, b2, b3] = c.to_le_bytes();
-        [b0, b1, b2, b3, 0, 0, 0, 0]
-    });
-    let h = match &cc {
-        Some(bytes) => fnv32a(&[dump.as_bytes(), bytes]),
-        None => fnv32a(&[dump.as_bytes()]),
-    };
-    safe_encode_string(&h.to_string())
+        hasher.write_bytes(&[b0, b1, b2, b3, 0, 0, 0, 0]);
+    }
+    safe_encode_u32(hasher.finish())
 }
 
 /// Collects non-empty `FieldsV1::raw()` byte slices from `template` in exact
@@ -207,7 +273,7 @@ pub fn render(template: &PodTemplateSpec, out: &mut String) {
 
 /// [`render`] through the template's wire JSON: the fallback for values the
 /// typed walk bails on, and the oracle its tests compare against.
-fn render_wire(template: &PodTemplateSpec, out: &mut String) {
+fn render_wire<W: SpewSink + ?Sized>(template: &PodTemplateSpec, out: &mut W) {
     let mut wire = Vec::new();
     let value: Option<Value> = rk_wire::encode_json(template, &mut wire)
         .ok()
@@ -217,7 +283,11 @@ fn render_wire(template: &PodTemplateSpec, out: &mut String) {
 }
 
 /// [`render`] over the template's wire JSON and preserved `FieldsV1::raw()` bytes.
-fn render_json(template: Option<&Value>, fields_v1_raws: &mut VecDeque<&[u8]>, out: &mut String) {
+fn render_json<W: SpewSink + ?Sized>(
+    template: Option<&Value>,
+    fields_v1_raws: &mut VecDeque<&[u8]>,
+    out: &mut W,
+) {
     out.push_str("(v1.PodTemplateSpec)");
     write_struct(
         out,
@@ -227,22 +297,22 @@ fn render_json(template: Option<&Value>, fields_v1_raws: &mut VecDeque<&[u8]>, o
     );
 }
 
-fn write_struct(
-    out: &mut String,
+fn write_struct<W: SpewSink + ?Sized>(
+    out: &mut W,
     msg: &Msg,
     obj: Option<&Map<String, Value>>,
     fields_v1_raws: &mut VecDeque<&[u8]>,
 ) {
-    out.push('{');
+    out.push_ascii(b'{');
     for (i, f) in msg.fields.iter().enumerate() {
         if i > 0 {
-            out.push(' ');
+            out.push_ascii(b' ');
         }
         out.push_str(f.go);
-        out.push(':');
-        out.push('(');
+        out.push_ascii(b':');
+        out.push_ascii(b'(');
         out.push_str(f.go_type);
-        out.push(')');
+        out.push_ascii(b')');
         if f.inline {
             // Embedded struct: its JSON members live in the parent object.
             if let Kind::Msg(m) = f.kind {
@@ -253,12 +323,12 @@ fn write_struct(
         let v = obj.and_then(|o| o.get(f.json)).filter(|v| !v.is_null());
         write_field(out, f, v, fields_v1_raws);
     }
-    out.push('}');
+    out.push_ascii(b'}');
 }
 
 /// The field's value after its `(type)` prefix.
-fn write_field(
-    out: &mut String,
+fn write_field<W: SpewSink + ?Sized>(
+    out: &mut W,
     f: &Field,
     v: Option<&Value>,
     fields_v1_raws: &mut VecDeque<&[u8]>,
@@ -273,10 +343,10 @@ fn write_field(
         Shape::List => match v.and_then(Value::as_array).filter(|a| !a.is_empty()) {
             None => out.push_str(NIL),
             Some(items) => {
-                out.push('[');
+                out.push_ascii(b'[');
                 for (i, item) in items.iter().enumerate() {
                     if i > 0 {
-                        out.push(' ');
+                        out.push_ascii(b' ');
                     }
                     write_bare(
                         out,
@@ -285,7 +355,7 @@ fn write_field(
                         fields_v1_raws,
                     );
                 }
-                out.push(']');
+                out.push_ascii(b']');
             }
         },
         Shape::Map => match v.and_then(Value::as_object).filter(|m| !m.is_empty()) {
@@ -302,10 +372,10 @@ fn write_field(
                 out.push_str("map[");
                 for (i, (k, val)) in map.iter().enumerate() {
                     if i > 0 {
-                        out.push(' ');
+                        out.push_ascii(b' ');
                     }
                     out.push_str(k);
-                    out.push(':');
+                    out.push_ascii(b':');
                     write_bare(
                         out,
                         f.kind,
@@ -313,7 +383,7 @@ fn write_field(
                         fields_v1_raws,
                     );
                 }
-                out.push(']');
+                out.push_ascii(b']');
             }
         },
     }
@@ -328,8 +398,8 @@ fn keys_ascending(map: &Map<String, Value>) -> bool {
 }
 
 /// A value without its type prefix (`None` = Go zero value).
-fn write_bare(
-    out: &mut String,
+fn write_bare<W: SpewSink + ?Sized>(
+    out: &mut W,
     kind: Kind,
     v: Option<&Value>,
     fields_v1_raws: &mut VecDeque<&[u8]>,
@@ -371,30 +441,35 @@ fn write_bare(
             match raw_bytes {
                 None => out.push_str(NIL),
                 Some(raw) => {
-                    out.push('[');
+                    out.push_ascii(b'[');
                     for (i, b) in raw.iter().enumerate() {
                         if i > 0 {
-                            out.push(' ');
+                            out.push_ascii(b' ');
                         }
                         write_u64(out, u64::from(*b));
                     }
-                    out.push(']');
+                    out.push_ascii(b']');
                 }
             }
-            out.push('}');
+            out.push_ascii(b'}');
         }
     }
 }
 
 /// `intstr.IntOrString` as `{Type IntVal StrVal}` (`Type` 1 = String).
-fn write_int_or_string(out: &mut String, is_str: bool, int_val: i64, str_val: &str) {
+fn write_int_or_string<W: SpewSink + ?Sized>(
+    out: &mut W,
+    is_str: bool,
+    int_val: i64,
+    str_val: &str,
+) {
     out.push_str("{Type:(intstr.Type)");
     out.push_str(if is_str { "1" } else { "0" });
     out.push_str(" IntVal:(int32)");
     write_i64(out, int_val);
     out.push_str(" StrVal:(string)");
     out.push_str(str_val);
-    out.push('}');
+    out.push_ascii(b'}');
 }
 
 /// `metav1.Time` as decoded from protobuf (`time_proto.go:74` `Unmarshal`):
@@ -402,7 +477,7 @@ fn write_int_or_string(out: &mut String, is_str: bool, int_val: i64, str_val: &s
 /// `time.Unix(sec, int64(0)).Local()` = `{wall: 0, ext: sec + 62135596800,
 /// loc: &localLoc}` where `localLoc` is initialised to UTC (`name: "UTC"`,
 /// `time/zoneinfo_unix.go:68`).
-fn write_time(out: &mut String, rfc3339: Option<&str>) {
+fn write_time<W: SpewSink + ?Sized>(out: &mut W, rfc3339: Option<&str>) {
     let t = rfc3339
         .and_then(|s| Time::parse(s).ok())
         .filter(|t| !t.is_zero());
@@ -410,7 +485,7 @@ fn write_time(out: &mut String, rfc3339: Option<&str>) {
 }
 
 /// [`write_time`] from a non-zero time's Unix seconds (`None` = zero time).
-fn write_time_secs(out: &mut String, unix_secs: Option<i64>) {
+fn write_time_secs<W: SpewSink + ?Sized>(out: &mut W, unix_secs: Option<i64>) {
     out.push_str("{Time:(time.Time){wall:(uint64)");
     match unix_secs {
         None => out.push_str("0 ext:(int64)0 loc:(*time.Location)<nil>}}"),
