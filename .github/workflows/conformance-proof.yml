@@ -1,0 +1,181 @@
+name: Serial conformance proof
+run-name: Serial conformance proof for ${{ inputs.candidate || inputs.release_tag }}
+
+on:
+  workflow_call:
+    inputs:
+      release_tag:
+        description: Use the amd64 package already built by the calling Release workflow
+        type: string
+        required: true
+    outputs:
+      commit:
+        value: ${{ jobs.build.outputs.commit }}
+  workflow_dispatch:
+    inputs:
+      candidate:
+        description: Full release tag or non-main branch ref (refs/tags/v… or refs/heads/…)
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+# One proof at a time. A new dispatch never interrupts an in-flight proof.
+concurrency:
+  group: serial-conformance-proof
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 180
+    outputs:
+      commit: ${{ steps.freeze.outputs.commit }}
+      manifest: ${{ steps.freeze.outputs.manifest }}
+    steps:
+      - name: Require an explicit candidate ref
+        env:
+          REF: ${{ inputs.candidate }}
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          if [[ -n "$TAG" ]]; then
+            git check-ref-format "refs/tags/$TAG"
+            [[ -z "$REF" && "$TAG" == v* ]]
+            exit
+          fi
+          git check-ref-format "$REF"
+          [[ "$REF" == refs/tags/* || ( "$REF" == refs/heads/* && "$REF" != refs/heads/main ) ]]
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag && format('refs/tags/{0}', inputs.release_tag) || github.sha }}
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        if: inputs.candidate
+        with:
+          ref: ${{ inputs.candidate }}
+          path: source
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/heads/conformance-status
+          path: baseline
+          persist-credentials: false
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: dtolnay/rust-toolchain@stable
+        if: inputs.candidate
+      - name: Build the standalone Linux amd64 candidate once
+        if: inputs.candidate
+        env:
+          REF: ${{ inputs.candidate }}
+          CARGO_BUILD_JOBS: "2"
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          tools/certify/build.sh source "$REF" "$RUNNER_TEMP/candidate"
+      - name: Use the tagged package without rebuilding
+        if: inputs.release_tag
+        uses: actions/download-artifact@v4
+        with:
+          name: tagged-amd64-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/candidate
+      - name: Verify the package and freeze the full-run baseline
+        id: freeze
+        env:
+          TAG: ${{ inputs.release_tag }}
+        run: |
+          out="$RUNNER_TEMP/candidate"
+          if [[ -n "$TAG" ]]; then
+            commit=$(git rev-parse HEAD)
+            test -s "$out/rustkube-${TAG,,}-x86_64-unknown-linux-gnu.tar.gz"
+          else
+            commit=$(git -C source rev-parse HEAD)
+          fi
+          cp baseline/last-full-results.tsv "$out/seed-results.tsv"
+          cp baseline/last-full-label.txt "$out/seed-label.txt"
+          python3 -IB tools/certify/proof.py stage --candidate "$out" --commit "$commit" --out "$RUNNER_TEMP/check-bin"
+          manifest=$(sha256sum "$out/manifest.json" | cut -d' ' -f1)
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "manifest=$manifest" >> "$GITHUB_OUTPUT"
+          echo "Testing \`$commit\` with manifest file SHA-256 \`$manifest\`" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: candidate-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/candidate
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
+
+  first:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag && needs.build.outputs.commit || github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/serial-conformance
+        with:
+          commit: ${{ needs.build.outputs.commit }}
+          manifest: ${{ needs.build.outputs.manifest }}
+
+  second:
+    needs: [build, first]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 355
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag && needs.build.outputs.commit || github.sha }}
+          persist-credentials: false
+      - uses: ./.github/actions/serial-conformance
+        with:
+          commit: ${{ needs.build.outputs.commit }}
+          manifest: ${{ needs.build.outputs.manifest }}
+
+  verify:
+    needs: [build, first, second]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.release_tag && needs.build.outputs.commit || github.sha }}
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: candidate-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/proof/candidate
+      - uses: actions/download-artifact@v4
+        with:
+          name: first-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/proof/first
+      - uses: actions/download-artifact@v4
+        with:
+          name: second-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/proof/second
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Recheck both reports and replay the release gates
+        env:
+          COMMIT: ${{ needs.build.outputs.commit }}
+          MANIFEST: ${{ needs.build.outputs.manifest }}
+        run: |
+          root="$RUNNER_TEMP/proof"
+          echo "$MANIFEST  $root/candidate/manifest.json" | sha256sum -c -
+          python3 -IB tools/certify/proof.py pair --commit "$COMMIT" "$root"
+          python3 -IB tools/certify/proof.py verify --commit "$COMMIT" "$root"
+          ledger="$root/qualification/ledger-proposed.toml"
+          cargo xtask ledger-check --ledger "$ledger" --baseline "$root/candidate/ledger.toml"
+          for run in first second; do
+            cargo xtask conformance-ratchet verify --ledger "$ledger" --junit-xml "$root/$run/v1.37/rustkube/junit_01.xml"
+          done
+          echo "Two serial 462/462 passes for \`$COMMIT\`. The proposed ledger is in the proof artifact." >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: conformance-proof-${{ needs.build.outputs.commit }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/proof
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 90

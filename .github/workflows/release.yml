@@ -2,11 +2,11 @@
 # fat LTO, portable CPU baseline) per target, pin them in a policy-18 RC manifest
 # (tools/release-candidate `cut --from-bin-dir`), produce the deterministic tarball + CycloneDX SBOM
 # + SHA256SUMS (tools/release-artifact-qualify --package-rc package), qualify that exact tarball
-# (ELF hardening/linkage, digests, --version provenance, live loopback smoke) and publish a GitHub
-# Release with everything attached.
+# (ELF hardening/linkage, digests, --version provenance, live loopback smoke) and require two full
+# serial conformance passes on the exact Linux amd64 GNU package before publishing.
 #
 # What it does NOT prove: a GitHub-built RC is `builder: pre-built` with no workspace evidence, and the
-# conformance / chaos / three-node evidence comes from the RC venues, so qualification here is normally
+# other architectures, chaos and three-node gates need separate evidence. Qualification is normally
 # PARTIAL-PASS (missing_evidence is listed in the notes) and the release is marked a PRE-RELEASE. Only a
 # qualification PASS with counts_for_gate=true (all evidence bound to the artifact digest) publishes a
 # full release. A qualification FAIL fails the workflow and publishes nothing.
@@ -39,7 +39,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: "Existing v* tag to (re)build and (re)publish (optional with dry_run: defaults to the dispatched ref)"
+        description: "Unpublished v* tag to build and publish (optional with dry_run: defaults to the dispatched ref)"
         type: string
         required: false
         default: ""
@@ -99,6 +99,11 @@ jobs:
         uses: actions/checkout@v4
         with:
           ref: ${{ inputs.tag && format('refs/tags/{0}', inputs.tag) || github.ref }}
+          persist-credentials: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
 
       - name: Tag must match the workspace version
         id: ver
@@ -109,7 +114,7 @@ jobs:
           ws=$(python3 -I -c 'import tomllib; print(tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"])')
           v=${TAG#v}
           # v0.1.0 or a pre-release of it (v0.1.0-rc1); --version provenance is checked against Cargo.toml.
-          if [[ "$TAG" =~ ^v[0-9] ]] && [[ "$v" == "$ws" || "$v" == "$ws"-* ]]; then
+          if [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9a-zA-Z.-]+)?$ ]] && [[ "$v" == "$ws" || "$v" == "$ws"-* ]]; then
             echo "tag $TAG matches workspace version $ws"
           elif [ "$DRY_RUN" = true ]; then
             echo "::notice::dry run: $TAG is not a v* tag matching workspace version $ws (not enforced)"
@@ -238,7 +243,23 @@ jobs:
           echo "verdict=$verdict" >> "$GITHUB_OUTPUT"
           echo "qualify exit $rc, verdict $verdict"
           # 0 PASS; 1 = FAIL or PARTIAL-PASS (missing RC-venue evidence: published as a pre-release); 2 usage.
-          [ "$verdict" = PASS ] || [ "$verdict" = PARTIAL-PASS ] || exit 1
+          [[ "$rc:$verdict" == 0:PASS || "$rc:$verdict" == 1:PARTIAL-PASS ]] || exit 1
+
+      - name: Freeze the exact qualified Linux amd64 GNU package
+        if: ${{ !inputs.dry_run && matrix.target == 'x86_64-unknown-linux-gnu' }}
+        env:
+          RC_ID: ${{ steps.ver.outputs.rc_id }}
+        run: |
+          tools/certify/freeze.sh "$RUNNER_TEMP/rk-rc/$RC_ID/manifest.json" dist "${TAG#v}" "$RUNNER_TEMP/tagged" "$TAG"
+
+      - uses: actions/upload-artifact@v4
+        if: ${{ !inputs.dry_run && matrix.target == 'x86_64-unknown-linux-gnu' }}
+        with:
+          name: tagged-amd64-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/tagged
+          if-no-files-found: error
+          retention-days: 14
+          compression-level: 0
 
       - name: Name per-target files and summarize
         if: always()
@@ -270,30 +291,45 @@ jobs:
           ls -l dist
 
       - name: Upload per-target release files
-        if: ${{ always() && !inputs.dry_run }}
+        if: ${{ success() && !inputs.dry_run }}
         uses: actions/upload-artifact@v4
         with:
-          name: release-${{ matrix.target }}
+          name: release-${{ matrix.target }}-${{ github.run_attempt }}
           path: dist/
-          if-no-files-found: warn
+          if-no-files-found: error
           retention-days: 30
 
-  publish:
-    name: Publish GitHub Release
+  proof:
     needs: build
-    # Never on a dry run: nothing is packaged, and no release may be created or edited.
     if: ${{ !inputs.dry_run }}
-    runs-on: ubuntu-latest
+    uses: ./.github/workflows/conformance-proof.yml
+    with:
+      release_tag: ${{ inputs.tag || github.ref_name }}
+
+  assemble:
+    name: Bind the verified serial proof to the release
+    needs: [build, proof]
+    runs-on: ubuntu-24.04
     timeout-minutes: 20
-    permissions:
-      contents: write
+    outputs:
+      prerelease: ${{ steps.notes.outputs.prerelease }}
     steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.proof.outputs.commit }}
+          persist-credentials: false
       - name: Download every target's files
         uses: actions/download-artifact@v4
         with:
-          pattern: release-*
+          pattern: release-*-${{ github.run_attempt }}
           path: dist
           merge-multiple: true
+      - uses: actions/download-artifact@v4
+        with:
+          name: conformance-proof-${{ needs.proof.outputs.commit }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/proof
+      - name: Match the package byte for byte and qualify it with the conformance evidence
+        run: python3 -IB tools/certify/release.py "$TAG" "$RUNNER_TEMP/proof" dist
 
       - name: SHA256SUMS + release notes
         id: notes
@@ -310,12 +346,12 @@ jobs:
             echo
             echo "| artifact | qualification | counts_for_gate | missing evidence |"
             echo "|---|---|---|---|"
-          } > ../notes.md
+          } > ../notes.txt
           for r in "${reports[@]}"; do
             line=$(python3 -I -c 'import json,sys; r=json.load(open(sys.argv[1])); print(r.get("verdict","FAIL"), r.get("counts_for_gate") is True, ", ".join(r.get("missing_evidence") or []) or "none", sep="\t")' "$r")
             IFS=$'\t' read -r verdict counts missing <<< "$line"
             [ "$verdict" = PASS ] && [ "$counts" = True ] || pre=true
-            echo "| ${r%.qualify.json}.tar.gz | $verdict | $counts | $missing |" >> ../notes.md
+            echo "| ${r%.qualify.json}.tar.gz | $verdict | $counts | $missing |" >> ../notes.txt
           done
           rm -f SHA256SUMS
           sha256sum -- * > ../SHA256SUMS && mv ../SHA256SUMS SHA256SUMS
@@ -325,29 +361,51 @@ jobs:
             echo "\`*.cdx.json\` is its CycloneDX SBOM, \`*.qualify.json\` the qualification report, \`*.rc-manifest.json\` the pinned digests."
             echo "Verify downloads with \`sha256sum -c SHA256SUMS\`."
             echo
+            echo "The Linux amd64 GNU tarball passed all 462 Kubernetes v1.37.3 conformance tests twice on fresh two-node clusters."
+            echo "The attached \`rustkube-$TAG-conformance.zip\` contains both serial reports and the tested package."
+            echo "See the [verification steps](https://github.com/$GITHUB_REPOSITORY/blob/$TAG/README.md#prove-conformance-on-one-release). CNCF approval is separate."
+            echo
             echo "**Platform floor**: the \`*-linux-gnu\` tarballs need glibc >= $GLIBC_FLOOR (Ubuntu 22.04, Debian 12 or newer;"
             echo "checked at build time from the binaries' symbol versions and by running them in ubuntu:22.04 and debian:12)."
             echo "On older or non-glibc systems (RHEL/Rocky 9 = glibc 2.34, Alpine) use a \`*-linux-musl\` tarball if one is"
             echo "attached: those binaries are fully static."
             echo
             if [ "$pre" = true ]; then
-              echo "**Pre-release**: built on GitHub Actions without the RC-venue evidence (conformance, chaos, three-node), so"
-              echo "qualification is not a gate PASS. See the conformance status on the \`conformance-status\` branch."
+              echo "**Pre-release**. See the table above for each target's remaining qualification evidence."
             fi
-          } >> ../notes.md
+          } >> ../notes.txt
           echo "prerelease=$pre" >> "$GITHUB_OUTPUT"
-          ls -l; cat ../notes.md >> "$GITHUB_STEP_SUMMARY"
+          ls -l; cat ../notes.txt >> "$GITHUB_STEP_SUMMARY"
 
-      - name: Create or update the release
+      - uses: actions/upload-artifact@v4
+        with:
+          name: verified-release-${{ github.run_attempt }}
+          path: |
+            dist/
+            notes.txt
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 30
+
+  publish:
+    name: Publish GitHub Release
+    needs: [proof, assemble]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: verified-release-${{ github.run_attempt }}
+      - name: Publish the verified files once
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
-          PRE: ${{ steps.notes.outputs.prerelease }}
+          PRE: ${{ needs.assemble.outputs.prerelease }}
+          COMMIT: ${{ needs.proof.outputs.commit }}
         run: |
           set -euo pipefail
-          if gh release view "$TAG" >/dev/null 2>&1; then
-            gh release upload "$TAG" dist/* --clobber
-            gh release edit "$TAG" --notes-file notes.md --prerelease="$PRE"
-          else
-            gh release create "$TAG" dist/* --verify-tag --title "RustKube $TAG" --notes-file notes.md --prerelease="$PRE"
-          fi
+          (cd dist && sha256sum -c SHA256SUMS)
+          [[ "$(gh api "repos/$GH_REPO/commits/refs/tags/$TAG" --jq .sha)" == "$COMMIT" ]]
+          gh release create "$TAG" dist/* --verify-tag --title "RustKube $TAG" --notes-file notes.txt --prerelease="$PRE"

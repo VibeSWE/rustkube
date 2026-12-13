@@ -20,7 +20,8 @@ import unittest
 
 HERE = pathlib.Path(__file__).resolve().parent
 REPO = HERE.parent.parent
-PRIVACY_ROOTS = [HERE, REPO / "tools" / "colab-offload", REPO / "docs" / "process"]
+CERTIFY = REPO / "tools" / "certify"
+PRIVACY_ROOTS = [HERE, CERTIFY, REPO / "tools" / "colab-offload", REPO / "docs" / "process"]
 
 # Conventional Kubernetes defaults (pod network, kube-dns service IP), loopback/any, and the well-known cloud
 # metadata resolver (setup-nspawn.sh's default node DNS on GCE) are allowed.
@@ -55,6 +56,9 @@ def privacy_findings(roots: list[pathlib.Path]) -> list[str]:
                 # The scanners' own pattern tables are the only allowed mention of these words.
                 text = "\n".join(l for l in text.splitlines() if "re.compile" not in l and "ALLOWED_IPS" not in l)
             for n, line in enumerate(text.splitlines(), 1):
+                # The CNCF product record must include its public contact address.
+                if p == CERTIFY / "product.json" and line.strip() == '"contact_email_address": "me' '@vibeswe.dev",':
+                    continue
                 for rx, why in FORBIDDEN:
                     if rx.search(line):
                         out.append(f"{p.relative_to(REPO)}:{n}: {why}: {line.strip()[:120]}")

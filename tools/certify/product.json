@@ -1,0 +1,13 @@
+{
+  "comment": "Public metadata for cncf/k8s-conformance. The product version comes from BUILDINFO.txt. The vendor must match the signed CNCF participation form.",
+  "vendor": "VibeSWE",
+  "name": "RustKube",
+  "website_url": "https://github.com/VibeSWE/rustkube",
+  "documentation_url": "https://github.com/VibeSWE/rustkube#readme",
+  "type": "distribution",
+  "description": "A Kubernetes distribution written in Rust with an embedded Raft store.",
+  "contact_email_address": "me@vibeswe.dev",
+  "repo_url": "https://github.com/VibeSWE/rustkube",
+  "product_logo_url": "",
+  "conformance_specs": 462
+}
