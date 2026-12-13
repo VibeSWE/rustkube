@@ -1,0 +1,483 @@
+//! RFC 9110 §12.5.3 `Accept-Encoding` negotiation and bounded `zstd` / `gzip`
+//! response compression for kubelet HTTP/1.1 endpoints (`/metrics/resource`,
+//! `/stats/summary`, and non-follow `/containerLogs`).
+
+use std::io::{self, Write as _};
+
+use bytes::Bytes;
+use http::header::ACCEPT_ENCODING;
+use tokio::sync::{mpsc, watch};
+
+/// Minimum uncompressed payload size (bytes) compressed when `identity` is still
+/// acceptable. Smaller bodies stay uncompressed unless the client rejects
+/// `identity` (`identity;q=0`).
+pub(crate) const COMPRESS_MIN_BYTES: usize = 512;
+
+/// Non-follow `/containerLogs` responses up to this size are buffered and
+/// compressed in one shot with an exact `Content-Length`; larger responses
+/// switch to bounded streaming compression so memory stays O(1).
+pub(crate) const LOG_PROBE_BYTES: usize = 64 * 1024;
+
+/// Chunk threshold at which the streaming log compressor flushes compressed
+/// bytes downstream.
+const STREAM_FLUSH_BYTES: usize = 16 * 1024;
+
+/// Default zstd compression level (fast + ~88–93% reduction on Prometheus/JSON).
+const ZSTD_LEVEL: i32 = 3;
+
+/// Supported compressed content-codings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContentEncoding {
+    /// RFC 1952 gzip (`Content-Encoding: gzip`).
+    Gzip,
+    /// RFC 8878 Zstandard (`Content-Encoding: zstd`).
+    Zstd,
+}
+
+impl ContentEncoding {
+    /// Canonical `Content-Encoding` header token.
+    pub(crate) const fn header_value(self) -> &'static str {
+        match self {
+            Self::Gzip => "gzip",
+            Self::Zstd => "zstd",
+        }
+    }
+}
+
+/// Outcome of RFC 9110 §12.5.3 `Accept-Encoding` negotiation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Negotiation {
+    /// Serve uncompressed (`identity`).
+    Identity,
+    /// Compress with `encoding` when payload length `>= COMPRESS_MIN_BYTES` (or
+    /// unconditionally when `force` is `true` because `identity` was rejected).
+    Compress {
+        encoding: ContentEncoding,
+        force: bool,
+    },
+    /// Client rejected every supported coding including `identity` (`406`).
+    NotAcceptable,
+}
+
+/// Parse an RFC 9110 `qvalue` parameter (`0.0..=1.0`); invalid values yield `0.0`.
+fn parse_qvalue(raw: &str) -> f32 {
+    raw.trim()
+        .parse::<f32>()
+        .ok()
+        .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 1.0)
+        .unwrap_or(0.0)
+}
+
+/// Negotiate `zstd` > `gzip`/`x-gzip` > `identity` across all `Accept-Encoding`
+/// header lines in `headers` (RFC 9110 §12.5.3).
+pub(crate) fn negotiate(headers: &http::HeaderMap) -> Negotiation {
+    let mut values = headers.get_all(ACCEPT_ENCODING).iter().peekable();
+    if values.peek().is_none() {
+        return Negotiation::Identity;
+    }
+
+    let mut zstd_q: Option<f32> = None;
+    let mut gzip_q: Option<f32> = None;
+    let mut identity_q: Option<f32> = None;
+    let mut star_q: Option<f32> = None;
+
+    for val in values {
+        let Ok(raw) = val.to_str() else {
+            continue;
+        };
+        for part in raw.split(',') {
+            let mut params = part.split(';');
+            let coding = params.next().unwrap_or("").trim();
+            if coding.is_empty() {
+                continue;
+            }
+            let mut q = 1.0_f32;
+            for param in params {
+                if let Some((k, v)) = param.trim().split_once('=') {
+                    if k.trim().eq_ignore_ascii_case("q") {
+                        q = parse_qvalue(v);
+                    }
+                }
+            }
+            if coding.eq_ignore_ascii_case("zstd") {
+                zstd_q = Some(zstd_q.map_or(q, |prev| prev.max(q)));
+            } else if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+                gzip_q = Some(gzip_q.map_or(q, |prev| prev.max(q)));
+            } else if coding.eq_ignore_ascii_case("identity") {
+                identity_q = Some(identity_q.map_or(q, |prev| prev.max(q)));
+            } else if coding == "*" {
+                star_q = Some(star_q.map_or(q, |prev| prev.max(q)));
+            }
+        }
+    }
+
+    let eff_zstd = zstd_q.or(star_q).unwrap_or(0.0);
+    let eff_gzip = gzip_q.or(star_q).unwrap_or(0.0);
+    let eff_identity = identity_q.or(star_q).unwrap_or(1.0);
+    let can_identity = eff_identity > 0.0;
+
+    // Prefer higher q; on ties prefer `zstd` over `gzip`.
+    let best_compressed = if eff_zstd > 0.0 && eff_zstd >= eff_gzip {
+        Some((ContentEncoding::Zstd, eff_zstd))
+    } else if eff_gzip > 0.0 {
+        Some((ContentEncoding::Gzip, eff_gzip))
+    } else {
+        None
+    };
+
+    if let Some((encoding, q_enc)) = best_compressed {
+        // Honour an explicit client preference for `identity` over compressed codings.
+        if identity_q.is_some() && eff_identity > q_enc {
+            return Negotiation::Identity;
+        }
+        return Negotiation::Compress {
+            encoding,
+            force: !can_identity,
+        };
+    }
+
+    if can_identity {
+        Negotiation::Identity
+    } else {
+        Negotiation::NotAcceptable
+    }
+}
+
+/// Compress `raw` in one shot using `encoding`.
+pub(crate) fn compress_bytes(raw: &[u8], encoding: ContentEncoding) -> io::Result<Vec<u8>> {
+    match encoding {
+        ContentEncoding::Zstd => zstd::bulk::compress(raw, ZSTD_LEVEL),
+        ContentEncoding::Gzip => {
+            let mut enc = flate2::write::GzEncoder::new(
+                Vec::with_capacity(raw.len() / 4 + 64),
+                flate2::Compression::default(),
+            );
+            enc.write_all(raw)?;
+            enc.finish()
+        }
+    }
+}
+
+/// Apply `negotiation` to a complete response buffer, returning the wire payload
+/// and the applied `ContentEncoding` (`None` when served uncompressed).
+pub(crate) fn encode_payload(
+    raw: Vec<u8>,
+    negotiation: Negotiation,
+) -> io::Result<(Bytes, Option<ContentEncoding>)> {
+    match negotiation {
+        Negotiation::Identity | Negotiation::NotAcceptable => Ok((Bytes::from(raw), None)),
+        Negotiation::Compress { encoding, force } => {
+            if !force && raw.len() < COMPRESS_MIN_BYTES {
+                return Ok((Bytes::from(raw), None));
+            }
+            let compressed = compress_bytes(&raw, encoding)?;
+            Ok((Bytes::from(compressed), Some(encoding)))
+        }
+    }
+}
+
+enum StreamEncoder {
+    Zstd(zstd::stream::write::Encoder<'static, Vec<u8>>),
+    Gzip(flate2::write::GzEncoder<Vec<u8>>),
+}
+
+impl StreamEncoder {
+    fn new(encoding: ContentEncoding) -> io::Result<Self> {
+        match encoding {
+            ContentEncoding::Zstd => {
+                let enc = zstd::stream::write::Encoder::new(
+                    Vec::with_capacity(STREAM_FLUSH_BYTES),
+                    ZSTD_LEVEL,
+                )?;
+                Ok(Self::Zstd(enc))
+            }
+            ContentEncoding::Gzip => Ok(Self::Gzip(flate2::write::GzEncoder::new(
+                Vec::with_capacity(STREAM_FLUSH_BYTES),
+                flate2::Compression::default(),
+            ))),
+        }
+    }
+
+    fn write_all(&mut self, data: &[u8]) -> io::Result<()> {
+        match self {
+            Self::Zstd(enc) => enc.write_all(data),
+            Self::Gzip(enc) => enc.write_all(data),
+        }
+    }
+
+    fn take_ready(&mut self, min_bytes: usize) -> Option<Bytes> {
+        let buf = match self {
+            Self::Zstd(enc) => enc.get_mut(),
+            Self::Gzip(enc) => enc.get_mut(),
+        };
+        if buf.len() >= min_bytes {
+            Some(Bytes::from(core::mem::take(buf)))
+        } else {
+            None
+        }
+    }
+
+    fn finish(self) -> io::Result<Bytes> {
+        let out = match self {
+            Self::Zstd(enc) => enc.finish()?,
+            Self::Gzip(enc) => enc.finish()?,
+        };
+        Ok(Bytes::from(out))
+    }
+}
+
+/// Bounded streaming compressor task for large (`> LOG_PROBE_BYTES`) non-follow
+/// `/containerLogs` responses.
+pub(crate) async fn pump_compressed_stream(
+    initial: Vec<u8>,
+    mut rx: mpsc::Receiver<io::Result<Bytes>>,
+    out_tx: mpsc::Sender<io::Result<Bytes>>,
+    encoding: ContentEncoding,
+    mut shutdown: watch::Receiver<bool>,
+) {
+    let mut enc = match StreamEncoder::new(encoding) {
+        Ok(enc) => Box::new(enc),
+        Err(err) => {
+            drop(out_tx.send(Err(err)).await);
+            return;
+        }
+    };
+
+    if let Err(err) = enc.write_all(&initial) {
+        drop(out_tx.send(Err(err)).await);
+        return;
+    }
+    drop(initial);
+    if let Some(chunk) = enc.take_ready(STREAM_FLUSH_BYTES) {
+        if out_tx.send(Ok(chunk)).await.is_err() {
+            return;
+        }
+    }
+
+    loop {
+        if out_tx.is_closed() || *shutdown.borrow() {
+            return;
+        }
+        let next = tokio::select! {
+            biased;
+            () = out_tx.closed() => return,
+            _ = shutdown.changed() => return,
+            item = rx.recv() => item,
+        };
+        match next {
+            Some(Ok(chunk)) => {
+                if let Err(err) = enc.write_all(&chunk) {
+                    drop(out_tx.send(Err(err)).await);
+                    return;
+                }
+                if let Some(ready) = enc.take_ready(STREAM_FLUSH_BYTES) {
+                    if out_tx.send(Ok(ready)).await.is_err() {
+                        return;
+                    }
+                }
+            }
+            Some(Err(err)) => {
+                // Propagate the upstream read error without finalizing the compressed frame
+                // so the HTTP/1.1 chunked response aborts cleanly rather than truncating silently.
+                drop(out_tx.send(Err(err)).await);
+                return;
+            }
+            None => match enc.finish() {
+                Ok(tail) => {
+                    if !tail.is_empty() {
+                        drop(out_tx.send(Ok(tail)).await);
+                    }
+                    return;
+                }
+                Err(err) => {
+                    drop(out_tx.send(Err(err)).await);
+                    return;
+                }
+            },
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::Read as _;
+
+    use http::HeaderMap;
+    use http::header::HeaderValue;
+
+    use super::*;
+
+    fn headers(values: &[&str]) -> HeaderMap {
+        let mut map = HeaderMap::new();
+        for v in values {
+            map.append(ACCEPT_ENCODING, HeaderValue::from_str(v).unwrap());
+        }
+        map
+    }
+
+    #[test]
+    fn negotiate_rfc9110_precedence_and_qvalues() {
+        // Absent or empty header => identity.
+        assert_eq!(negotiate(&HeaderMap::new()), Negotiation::Identity);
+        assert_eq!(negotiate(&headers(&[""])), Negotiation::Identity);
+
+        // `zstd` beats `gzip` at equal quality.
+        assert_eq!(
+            negotiate(&headers(&["gzip, zstd"])),
+            Negotiation::Compress {
+                encoding: ContentEncoding::Zstd,
+                force: false
+            }
+        );
+        assert_eq!(
+            negotiate(&headers(&["zstd, gzip"])),
+            Negotiation::Compress {
+                encoding: ContentEncoding::Zstd,
+                force: false
+            }
+        );
+
+        // Multiple header lines are combined.
+        assert_eq!(
+            negotiate(&headers(&["gzip", "zstd"])),
+            Negotiation::Compress {
+                encoding: ContentEncoding::Zstd,
+                force: false
+            }
+        );
+
+        // Explicit higher q for gzip wins over zstd.
+        assert_eq!(
+            negotiate(&headers(&["zstd;q=0.5, gzip;q=0.9"])),
+            Negotiation::Compress {
+                encoding: ContentEncoding::Gzip,
+                force: false
+            }
+        );
+
+        // `x-gzip` alias maps to gzip.
+        assert_eq!(
+            negotiate(&headers(&["x-gzip"])),
+            Negotiation::Compress {
+                encoding: ContentEncoding::Gzip,
+                force: false
+            }
+        );
+
+        // `q=0` exclusions.
+        assert_eq!(
+            negotiate(&headers(&["zstd;q=0, gzip"])),
+            Negotiation::Compress {
+                encoding: ContentEncoding::Gzip,
+                force: false
+            }
+        );
+        assert_eq!(
+            negotiate(&headers(&["zstd;q=0, *"])),
+            Negotiation::Compress {
+                encoding: ContentEncoding::Gzip,
+                force: false
+            }
+        );
+        assert_eq!(
+            negotiate(&headers(&["zstd;q=0, gzip;q=0"])),
+            Negotiation::Identity
+        );
+
+        // Explicit `identity` preference beats lower-q compressed coding.
+        assert_eq!(
+            negotiate(&headers(&["identity;q=1.0, zstd;q=0.5"])),
+            Negotiation::Identity
+        );
+
+        // Rejecting `identity` forces compression even on small payloads.
+        assert_eq!(
+            negotiate(&headers(&["gzip, identity;q=0"])),
+            Negotiation::Compress {
+                encoding: ContentEncoding::Gzip,
+                force: true
+            }
+        );
+        assert_eq!(
+            negotiate(&headers(&["zstd, *;q=0"])),
+            Negotiation::Compress {
+                encoding: ContentEncoding::Zstd,
+                force: true
+            }
+        );
+
+        // Rejecting everything => 406 Not Acceptable.
+        assert_eq!(negotiate(&headers(&["*;q=0"])), Negotiation::NotAcceptable);
+        assert_eq!(
+            negotiate(&headers(&["identity;q=0"])),
+            Negotiation::NotAcceptable
+        );
+        assert_eq!(
+            negotiate(&headers(&["br, identity;q=0"])),
+            Negotiation::NotAcceptable
+        );
+    }
+
+    #[test]
+    fn encode_payload_respects_threshold_and_force() {
+        let small = vec![b'a'; COMPRESS_MIN_BYTES - 1];
+        let (wire, enc) = encode_payload(
+            small.clone(),
+            Negotiation::Compress {
+                encoding: ContentEncoding::Zstd,
+                force: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(enc, None);
+        assert_eq!(wire.as_ref(), small.as_slice());
+
+        // Forced compression compresses even small payloads.
+        let (wire_forced, enc_forced) = encode_payload(
+            small.clone(),
+            Negotiation::Compress {
+                encoding: ContentEncoding::Zstd,
+                force: true,
+            },
+        )
+        .unwrap();
+        assert_eq!(enc_forced, Some(ContentEncoding::Zstd));
+        let mut decoded = Vec::new();
+        zstd::stream::read::Decoder::new(wire_forced.as_ref())
+            .unwrap()
+            .read_to_end(&mut decoded)
+            .unwrap();
+        assert_eq!(decoded, small);
+
+        // Payloads >= threshold compress cleanly for both zstd and gzip.
+        let big = b"node_cpu_usage_seconds_total 12.5\n".repeat(40);
+        assert!(big.len() >= COMPRESS_MIN_BYTES);
+        for encoding in [ContentEncoding::Zstd, ContentEncoding::Gzip] {
+            let (wire, got) = encode_payload(
+                big.clone(),
+                Negotiation::Compress {
+                    encoding,
+                    force: false,
+                },
+            )
+            .unwrap();
+            assert_eq!(got, Some(encoding));
+            assert!(wire.len() < big.len());
+            let mut out = Vec::new();
+            match encoding {
+                ContentEncoding::Zstd => {
+                    zstd::stream::read::Decoder::new(wire.as_ref())
+                        .unwrap()
+                        .read_to_end(&mut out)
+                        .unwrap();
+                }
+                ContentEncoding::Gzip => {
+                    flate2::read::MultiGzDecoder::new(wire.as_ref())
+                        .read_to_end(&mut out)
+                        .unwrap();
+                }
+            }
+            assert_eq!(out, big);
+        }
+    }
+}

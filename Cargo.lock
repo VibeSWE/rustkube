@@ -2163,6 +2163,7 @@ name = "rk-kubelet-streaming"
 version = "0.0.1"
 dependencies = [
  "bytes",
+ "flate2",
  "http",
  "http-body",
  "http-body-util",
@@ -2180,6 +2181,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "zstd",
 ]
 
 [[package]]
@@ -2195,11 +2197,15 @@ name = "rk-metrics-api"
 version = "0.0.1"
 dependencies = [
  "bytes",
+ "flate2",
  "http",
  "http-body-util",
  "hyper",
  "hyper-util",
  "rk-api-meta",
+ "rk-authn",
+ "rk-authz",
+ "rk-client-api",
  "rk-kubelet-streaming",
  "rk-meta-soa",
  "rustls",
@@ -2209,6 +2215,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "zstd",
 ]
 
 [[package]]

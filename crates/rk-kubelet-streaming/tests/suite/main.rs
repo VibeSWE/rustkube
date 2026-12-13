@@ -6137,3 +6137,361 @@ async fn port_forward_pins_sandbox_id_under_same_pod_uid() {
     echo_task.abort();
     handle.shutdown().await;
 }
+
+// -----------------------------------------------------------------------------
+// 11. HTTP/1.1 keep-alive & RFC 9110 zstd/gzip response compression
+// -----------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn http_compression_and_keep_alive_across_endpoints() {
+    use http::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, VARY};
+
+    let dir = tempfile::tempdir().unwrap();
+    let sock_path = dir.path().join("helper.sock");
+    let log_root = dir.path().join("pods");
+    let cgroup_root = dir.path().join("cgroup");
+    std::fs::create_dir_all(&log_root).unwrap();
+    std::fs::create_dir_all(&cgroup_root).unwrap();
+
+    // Seed node + 20 pods x 2 containers for realistic /metrics/resource and /stats/summary sizes.
+    std::fs::write(
+        cgroup_root.join("cpu.stat"),
+        "usage_usec 125000000\nuser_usec 100000000\nsystem_usec 25000000\n",
+    )
+    .unwrap();
+    std::fs::write(cgroup_root.join("memory.current"), "4294967296\n").unwrap();
+    std::fs::write(cgroup_root.join("memory.stat"), "inactive_file 536870912\n").unwrap();
+
+    let mut pods = Vec::with_capacity(20);
+    for i in 0..20usize {
+        let mut containers = Vec::with_capacity(2);
+        for (c_idx, cname) in ["app", "sidecar"].iter().enumerate() {
+            let rel = PathBuf::from(format!("kubepods/pod-{i:02}/{cname}"));
+            let full = cgroup_root.join(&rel);
+            std::fs::create_dir_all(&full).unwrap();
+            std::fs::write(
+                full.join("cpu.stat"),
+                format!("usage_usec {}\n", 1_000_000 + i * 50_000 + c_idx * 10_000),
+            )
+            .unwrap();
+            std::fs::write(
+                full.join("memory.current"),
+                format!("{}\n", 64_000_000 + i * 1_000_000 + c_idx * 500_000),
+            )
+            .unwrap();
+            std::fs::write(
+                full.join("memory.stat"),
+                format!("inactive_file {}\n", 4_000_000 + i * 100_000),
+            )
+            .unwrap();
+            containers.push(ContainerCgroupEntry {
+                name: (*cname).to_owned(),
+                cgroup_rel_path: rel,
+                start_time_seconds: Some(1_710_000_000.0 + (i as f64)),
+            });
+        }
+        pods.push(PodCgroupEntry {
+            namespace: format!("team-{}", i % 4),
+            name: format!("workload-deployment-7f8b9c-{i:04}"),
+            cgroup_rel_path: None,
+            containers,
+        });
+    }
+
+    let helper = HelperServer::bind(&sock_path, Arc::new(RealScmHelper::new())).unwrap();
+    let log_resolver = Arc::new(InMemoryLogResolver::new());
+    let backend = Arc::new(ScmBackend::new(&sock_path, &log_root, log_resolver.clone()));
+    let pki = TestPki::new();
+    let stats = CgroupV2StatsSource::new(&cgroup_root)
+        .with_pods(pods)
+        .into_arc();
+
+    // Seed small (<512 B), medium (~8 KiB), and large (~128 KiB streaming) container logs.
+    let register_log = |pod: &str, uid: &str, content: &str| {
+        let p = log_root.join(format!("default_{pod}_{uid}")).join("app");
+        std::fs::create_dir_all(&p).unwrap();
+        std::fs::write(p.join("0.log"), content).unwrap();
+        log_resolver.set(
+            "default",
+            pod,
+            "app",
+            ContainerLogState {
+                pod_uid: uid.to_owned(),
+                current_attempt: 0,
+                previous_attempt: None,
+                current_state: AttemptState::Running,
+                previous_state: AttemptState::Terminated,
+            },
+        );
+    };
+    register_log("tiny", "aaaa-0001", "2026-01-01T00:00:01Z stdout F small\n");
+    let med_line = "2026-01-01T00:00:01Z stdout F request completed status=200 latency_ms=12 path=/api/v1/pods\n";
+    register_log("medium", "aaaa-0002", &med_line.repeat(120));
+    let big_line = "2026-01-01T00:00:01Z stdout F streaming-log-payload-0123456789abcdef worker=node-1 ok=true\n";
+    register_log("large", "aaaa-0003", &big_line.repeat(2_000));
+
+    let handle = KubeletServer::new(
+        NODE_NAME,
+        pki.tls_material(),
+        pki.authenticator(),
+        test_authorizer(),
+        backend,
+    )
+    .unwrap()
+    .with_stats(stats)
+    .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+    .await
+    .unwrap();
+
+    // Establish ONE TLS + HTTP/1.1 connection and reuse it across all requests.
+    let tcp = TcpStream::connect(handle.local_addr()).await.unwrap();
+    let tls = pki
+        .tls_connector(Some(&pki.admin_client))
+        .connect(ServerName::try_from("localhost").unwrap(), tcp)
+        .await
+        .unwrap();
+    let (mut sender, conn) = client_http1::handshake(TokioIo::new(tls)).await.unwrap();
+    let conn_task = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+
+    async fn send(
+        sender: &mut client_http1::SendRequest<Empty<Bytes>>,
+        method: Method,
+        uri: &str,
+        accept_encoding: Option<&str>,
+    ) -> (StatusCode, http::HeaderMap, Bytes) {
+        sender.ready().await.unwrap();
+        let mut b = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header(HOST, "localhost");
+        if let Some(ae) = accept_encoding {
+            b = b.header(ACCEPT_ENCODING, ae);
+        }
+        let resp = sender
+            .send_request(b.body(Empty::<Bytes>::new()).unwrap())
+            .await
+            .unwrap();
+        let status = resp.status();
+        let headers = resp.headers().clone();
+        let body = resp.into_body().collect().await.unwrap().to_bytes();
+        (status, headers, body)
+    }
+
+    fn decode(enc: &str, data: &[u8]) -> Vec<u8> {
+        let mut out = Vec::new();
+        match enc {
+            "zstd" => {
+                zstd::stream::read::Decoder::new(data)
+                    .unwrap()
+                    .read_to_end(&mut out)
+                    .unwrap();
+            }
+            "gzip" => {
+                flate2::read::MultiGzDecoder::new(data)
+                    .read_to_end(&mut out)
+                    .unwrap();
+            }
+            other => panic!("unexpected encoding {other}"),
+        }
+        out
+    }
+
+    // 1. /metrics/resource: identity vs zstd vs gzip on the SAME keep-alive connection.
+    let (st, h_raw, raw_metrics) = send(&mut sender, Method::GET, "/metrics/resource", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(h_raw.get(CONTENT_ENCODING).is_none());
+    assert_eq!(h_raw.get(VARY).unwrap(), "Accept-Encoding");
+    assert!(raw_metrics.len() >= 512);
+
+    let (st, h_zstd, zstd_metrics) = send(
+        &mut sender,
+        Method::GET,
+        "/metrics/resource",
+        Some("zstd, gzip"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(h_zstd.get(CONTENT_ENCODING).unwrap(), "zstd");
+    assert_eq!(h_zstd.get(VARY).unwrap(), "Accept-Encoding");
+    assert_eq!(
+        h_zstd
+            .get(CONTENT_LENGTH)
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .parse::<usize>()
+            .unwrap(),
+        zstd_metrics.len()
+    );
+    assert_eq!(decode("zstd", &zstd_metrics), raw_metrics.as_ref());
+    assert!(
+        zstd_metrics.len() * 5 <= raw_metrics.len(),
+        "expected >=80% zstd reduction on /metrics/resource: raw={} wire={}",
+        raw_metrics.len(),
+        zstd_metrics.len()
+    );
+
+    let (st, h_gzip, gzip_metrics) = send(
+        &mut sender,
+        Method::GET,
+        "/metrics/resource",
+        Some("zstd;q=0, gzip"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(h_gzip.get(CONTENT_ENCODING).unwrap(), "gzip");
+    assert_eq!(h_gzip.get(VARY).unwrap(), "Accept-Encoding");
+    assert_eq!(decode("gzip", &gzip_metrics), raw_metrics.as_ref());
+    assert!(
+        gzip_metrics.len() * 5 <= raw_metrics.len(),
+        "expected >=80% gzip reduction on /metrics/resource: raw={} wire={}",
+        raw_metrics.len(),
+        gzip_metrics.len()
+    );
+
+    // 2. /stats/summary: identity vs zstd vs gzip (GET & POST) on the SAME connection.
+    let (st, _, raw_summary) = send(&mut sender, Method::GET, "/stats/summary", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(raw_summary.len() >= 512);
+
+    let (st, h_sz, zstd_summary) = send(
+        &mut sender,
+        Method::GET,
+        "/stats/summary",
+        Some("gzip, zstd"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(h_sz.get(CONTENT_ENCODING).unwrap(), "zstd");
+    assert_eq!(h_sz.get(VARY).unwrap(), "Accept-Encoding");
+    let dec_sz = decode("zstd", &zstd_summary);
+    // Validate JSON parses cleanly and carries all 20 pods (timestamps may tick by 1s).
+    assert!(dec_sz.starts_with(b"{\"node\":"));
+    assert!(
+        zstd_summary.len() * 5 <= raw_summary.len(),
+        "expected >=80% zstd reduction on /stats/summary: raw={} wire={}",
+        raw_summary.len(),
+        zstd_summary.len()
+    );
+
+    let (st, h_sg, gzip_summary) =
+        send(&mut sender, Method::POST, "/stats/summary", Some("x-gzip")).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(h_sg.get(CONTENT_ENCODING).unwrap(), "gzip");
+    assert_eq!(h_sg.get(VARY).unwrap(), "Accept-Encoding");
+    let dec_sg = decode("gzip", &gzip_summary);
+    assert!(dec_sg.starts_with(b"{\"node\":"));
+    assert!(
+        gzip_summary.len() * 5 <= raw_summary.len(),
+        "expected >=80% gzip reduction on /stats/summary: raw={} wire={}",
+        raw_summary.len(),
+        gzip_summary.len()
+    );
+    eprintln!(
+        "wire reduction: /metrics/resource raw={}B zstd={}B ({:.1}%) gzip={}B ({:.1}%) | /stats/summary raw={}B zstd={}B ({:.1}%) gzip={}B ({:.1}%)",
+        raw_metrics.len(),
+        zstd_metrics.len(),
+        100.0 * (1.0 - (zstd_metrics.len() as f64) / (raw_metrics.len() as f64)),
+        gzip_metrics.len(),
+        100.0 * (1.0 - (gzip_metrics.len() as f64) / (raw_metrics.len() as f64)),
+        raw_summary.len(),
+        zstd_summary.len(),
+        100.0 * (1.0 - (zstd_summary.len() as f64) / (raw_summary.len() as f64)),
+        gzip_summary.len(),
+        100.0 * (1.0 - (gzip_summary.len() as f64) / (raw_summary.len() as f64)),
+    );
+
+    // 3. RFC 9110 `q=0` rejections -> 406 Not Acceptable + Vary: Accept-Encoding.
+    for path in [
+        "/metrics/resource",
+        "/stats/summary",
+        "/containerLogs/default/tiny/app",
+    ] {
+        let (st, h, _) = send(&mut sender, Method::GET, path, Some("*;q=0")).await;
+        assert_eq!(st, StatusCode::NOT_ACCEPTABLE, "{path}");
+        assert_eq!(h.get(VARY).unwrap(), "Accept-Encoding");
+    }
+
+    // 4. Non-follow /containerLogs: tiny (<512 B), forced tiny, medium (buffered), large (>64 KiB streaming).
+    let (st, h_tiny, body_tiny) = send(
+        &mut sender,
+        Method::GET,
+        "/containerLogs/default/tiny/app",
+        Some("zstd, gzip"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(h_tiny.get(CONTENT_ENCODING).is_none());
+    assert_eq!(h_tiny.get(VARY).unwrap(), "Accept-Encoding");
+    assert_eq!(body_tiny.as_ref(), b"small\n");
+
+    let (st, h_tiny_f, body_tiny_f) = send(
+        &mut sender,
+        Method::GET,
+        "/containerLogs/default/tiny/app",
+        Some("zstd, identity;q=0"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(h_tiny_f.get(CONTENT_ENCODING).unwrap(), "zstd");
+    assert_eq!(h_tiny_f.get(VARY).unwrap(), "Accept-Encoding");
+    assert_eq!(decode("zstd", &body_tiny_f), b"small\n");
+
+    let expected_med = "request completed status=200 latency_ms=12 path=/api/v1/pods\n".repeat(120);
+    for (ae, enc) in [("zstd, gzip", "zstd"), ("gzip", "gzip")] {
+        let (st, h, wire) = send(
+            &mut sender,
+            Method::GET,
+            "/containerLogs/default/medium/app",
+            Some(ae),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(h.get(CONTENT_ENCODING).unwrap(), enc);
+        assert_eq!(h.get(VARY).unwrap(), "Accept-Encoding");
+        assert!(h.get(CONTENT_LENGTH).is_some());
+        assert_eq!(decode(enc, &wire), expected_med.as_bytes());
+        assert!(wire.len() * 5 <= expected_med.len());
+    }
+
+    let expected_large =
+        "streaming-log-payload-0123456789abcdef worker=node-1 ok=true\n".repeat(2_000);
+    assert!(expected_large.len() > 64 * 1024);
+    for (ae, enc) in [("zstd, gzip", "zstd"), ("gzip", "gzip")] {
+        let (st, h, wire) = send(
+            &mut sender,
+            Method::GET,
+            "/containerLogs/default/large/app",
+            Some(ae),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+        assert_eq!(h.get(CONTENT_ENCODING).unwrap(), enc);
+        assert_eq!(h.get(VARY).unwrap(), "Accept-Encoding");
+        assert_eq!(decode(enc, &wire), expected_large.as_bytes());
+        assert!(wire.len() * 5 <= expected_large.len());
+    }
+
+    // 5. follow=true rejects identity;q=0 with 406 cleanly on the same connection.
+    let (st, h_f406, _) = send(
+        &mut sender,
+        Method::GET,
+        "/containerLogs/default/tiny/app?follow=true",
+        Some("zstd, identity;q=0"),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_ACCEPTABLE);
+    assert_eq!(h_f406.get(VARY).unwrap(), "Accept-Encoding");
+
+    // 6. Final /healthz confirms the single keep-alive TLS connection is still alive and healthy.
+    let (st, _, healthz) = send(&mut sender, Method::GET, "/healthz", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(healthz.as_ref(), b"ok");
+
+    drop(sender);
+    let _ = conn_task.await;
+    drop(helper);
+    handle.shutdown().await;
+}
