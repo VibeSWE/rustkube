@@ -145,8 +145,10 @@ esac
 # The backend ABI must match rustc. Respect an explicit toolchain selection,
 # otherwise use the first supported toolchain already installed.
 if [[ -n ${RUSTUP_TOOLCHAIN:-} ]]; then
+    # 'rustup run 1.99.1 ...' exports a fully qualified toolchain name.
+    # Keep it intact for rustup. Check the actual release and host below.
     case " ${toolchains[*]} " in
-        *" $RUSTUP_TOOLCHAIN "*) ;;
+        *" ${RUSTUP_TOOLCHAIN%%-*} "*) ;;
         *) die "Forge $forge_version supports Rust ${toolchains[*]}, not RUSTUP_TOOLCHAIN=$RUSTUP_TOOLCHAIN. Use RUSTKUBE_DEV_TOOL=cargo for Cargo/LLVM." ;;
     esac
 elif rustup --version >/dev/null 2>&1; then

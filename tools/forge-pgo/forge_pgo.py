@@ -158,7 +158,8 @@ def fixture(path):
 
 def git_revision():
     try:
-        rev = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=REPO, text=True).strip()
+        rev = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=REPO, text=True,
+                                      stderr=subprocess.DEVNULL).strip()
         dirty = subprocess.run(['git', 'diff', '--quiet', 'HEAD'], cwd=REPO).returncode != 0
         return rev + ('-dirty' if dirty else '')
     except (OSError, subprocess.CalledProcessError):

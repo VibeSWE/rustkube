@@ -86,6 +86,8 @@ expect 'forge --color=auto test --no-run --locked -p rk-wire' ./dev nextest run 
 expect 'forge check' FORGE_STORE_S3_BUCKET=shared FORGE_BACKEND=/elsewhere/$plugin ./dev check
 expect 'forge check' EXPECT_BACKEND="$home/backend/1.99.1/$plugin" INSTALLED=1.99.1 ./dev check
 expect 'forge check' EXPECT_BACKEND="$home/backend/1.99.1/$plugin" RUSTUP_TOOLCHAIN=1.99.1 ./dev check
+expect 'forge check' EXPECT_BACKEND="$home/backend/1.99.1/$plugin" VERSION=1.99.1 RUSTUP_TOOLCHAIN=1.99.1-x86_64-unknown-linux-gnu ./dev check
+expect 'forge check' VERSION=1.100.1 RUSTUP_TOOLCHAIN=1.100.1-x86_64-unknown-linux-gnu ./dev check
 # An inherited installation of the same release, such as a benchmark sandbox, is reused.
 other=$work/preinstalled
 mkdir -p "$other/bin" "$other/backend/1.99.1"
