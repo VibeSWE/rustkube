@@ -27,7 +27,7 @@
 # containers on the runner (no root inside the binary is needed for either).
 #
 # Dry run (workflow_dispatch with dry_run=true): builds every target, enforces the glibc floor / musl
-# static linkage and runs the ubuntu:22.04 + debian:12 container smoke, then uploads the bare binaries
+# static linkage and ELF hardening and runs the ubuntu:22.04 + debian:12 container smoke, then uploads the bare binaries
 # as a `dry-run-<target>` artifact. It SKIPS the RC manifest, packaging, qualification and the
 # publish job, so it never creates or edits a GitHub Release and needs no v* tag: without `tag` it
 # builds the dispatched ref (a branch), and the tag/workspace-version check is reported, not enforced.
@@ -138,6 +138,34 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y musl-tools
 
+      # Rust's aarch64 musl target ships the static PIE startup objects but
+      # selects the non-PIE ones by default. Use the matching objects and
+      # driver option together so musl can relocate itself at startup.
+      - name: Select static PIE startup for ARM64 musl
+        if: matrix.target == 'aarch64-unknown-linux-musl'
+        run: |
+          linker="$RUNNER_TEMP/musl-pie-cc"
+          cat > "$linker" <<'LINKER'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          args=()
+          for arg in "$@"; do
+            case "$arg" in
+              */self-contained/crt1.o) arg="${arg%/*}/rcrt1.o" ;;
+              */self-contained/crtbegin.o|*/self-contained/crtend.o) arg="${arg%.o}S.o" ;;
+              -static) arg=-static-pie ;;
+              -no-pie) continue ;;
+            esac
+            args+=("$arg")
+          done
+          exec cc "${args[@]}"
+          LINKER
+          chmod +x "$linker"
+          {
+            echo "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=$linker"
+            echo "RUSTFLAGS=-Crelocation-model=pic -Clink-self-contained=yes"
+          } >> "$GITHUB_ENV"
+
       - name: Build release binaries (scripts/build-release.sh)
         env:
           CARGO_BUILD_TARGET: ${{ matrix.target }}
@@ -158,6 +186,19 @@ jobs:
           file "$RUNNER_TEMP"/bin/* || true
           ls -l "$RUNNER_TEMP/bin"
 
+      - name: Check ELF hardening even on dry runs
+        run: |
+          python3 -IB - "$RUNNER_TEMP"/bin/* <<'PY'
+          import sys
+          from pathlib import Path
+          sys.path.insert(0, "tools/release-artifact-qualify")
+          from qualify_artifact import check_elf_hardening, parse_elf
+          for name in sys.argv[1:]:
+              problems = check_elf_hardening(parse_elf(Path(name).read_bytes()))
+              if problems:
+                  sys.exit(f"{name}: {problems}")
+          PY
+
       - name: glibc floor (gnu) / static linkage (musl)
         run: |
           set -euo pipefail
@@ -166,7 +207,7 @@ jobs:
             refs=$(objdump -p "$b" | grep -oE 'GLIBC_(ABI_[A-Z_]+|[0-9]+(\.[0-9]+)+)' | sort -uV || true)
             needed=$(objdump -p "$b" | awk '$1 == "NEEDED" {print $2}' | tr '\n' ' ')
             if [[ "$TARGET" == *-musl ]]; then
-              # Static (static-pie or plain static): no shared library dependency at all.
+              # Static PIE must have no shared library dependency.
               [ -z "$needed" ] || { echo "::error::$(basename "$b") ($TARGET) is not static: NEEDED $needed"; bad=1; }
               continue
             fi
@@ -231,13 +272,15 @@ jobs:
         env:
           RC_ID: ${{ steps.ver.outputs.rc_id }}
         run: |
-          set -uo pipefail
+          set -euo pipefail
           digest=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["artifact_digest"])' dist/package.json)
+          # GitHub runs bash with errexit. Capture the status before
+          # distinguishing a missing-evidence prerelease from a failure.
+          rc=0
           tools/release-artifact-qualify/run.sh \
             --tarball "dist/rustkube-$RC_ID.tar.gz" --sbom "dist/rustkube-$RC_ID.cdx.json" \
             --rc "$RUNNER_TEMP/rk-rc/$RC_ID/manifest.json" --expect-artifact-digest "$digest" \
-            --report-out "dist/rustkube-$RC_ID.qualify.json" --work-dir "$RUNNER_TEMP"
-          rc=$?
+            --report-out "dist/rustkube-$RC_ID.qualify.json" --work-dir "$RUNNER_TEMP" || rc=$?
           verdict=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("verdict","FAIL"))' \
             "dist/rustkube-$RC_ID.qualify.json" 2>/dev/null || echo FAIL)
           echo "verdict=$verdict" >> "$GITHUB_OUTPUT"
