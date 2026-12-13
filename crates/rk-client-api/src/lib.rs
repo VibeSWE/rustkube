@@ -709,6 +709,8 @@ mod tests {
         typed_patch_sub_calls: AtomicUsize,
         dynamic_create_sub_calls: AtomicUsize,
         typed_bind_calls: AtomicUsize,
+        list_metadata_calls: AtomicUsize,
+        watch_metadata_calls: AtomicUsize,
         typed_watch_events: std::sync::Mutex<Option<Box<dyn core::any::Any + Send>>>,
     }
 
@@ -743,6 +745,19 @@ mod tests {
             _opts: &ListOptions,
         ) -> Result<ListResult<RawObject>, ClientError> {
             Err(ClientError::transport("unused"))
+        }
+
+        async fn list_metadata(
+            &self,
+            _ctx: &RequestContext,
+            _collection: &CollectionRef,
+            _opts: &ListOptions,
+        ) -> Result<ListResult<RawObject>, ClientError> {
+            self.list_metadata_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(ListResult::new(
+                rk_api_meta::ListMeta::default(),
+                Vec::new(),
+            ))
         }
 
         async fn create(
@@ -802,6 +817,17 @@ mod tests {
         ) -> Result<Self::Watch, ClientError> {
             self.dynamic_watch_calls.fetch_add(1, Ordering::SeqCst);
             Err(ClientError::transport("dynamic watch must not be called"))
+        }
+
+        async fn watch_metadata(
+            &self,
+            _ctx: &RequestContext,
+            _collection: &CollectionRef,
+            _opts: &WatchOptions,
+        ) -> Result<Self::Watch, ClientError> {
+            self.watch_metadata_calls.fetch_add(1, Ordering::SeqCst);
+            let (_h, s) = MockWatchStream::pair();
+            Ok(s)
         }
 
         async fn watch_typed<T: ResourceObject>(
@@ -1036,6 +1062,38 @@ mod tests {
         assert_eq!(spy.dynamic_patch_sub_calls.load(Ordering::SeqCst), 0);
         assert_eq!(spy.typed_bind_calls.load(Ordering::SeqCst), 1);
         assert_eq!(spy.dynamic_create_sub_calls.load(Ordering::SeqCst), 0);
+
+        // Verify list_metadata & watch_metadata forward through TransportClient, &C, and Arc<C>.
+        let col = CollectionRef::namespaced(GroupVersionResource::core_v1("pods"), "default");
+        let _ = block_on_ready(transport.list_metadata(&ctx, &col, &ListOptions::default()))
+            .expect("transport list_metadata");
+        let _ = block_on_ready(transport_ref.list_metadata(&ctx, &col, &ListOptions::default()))
+            .expect("ref list_metadata");
+        let _ = block_on_ready(transport_arc.list_metadata(&ctx, &col, &ListOptions::default()))
+            .expect("arc list_metadata");
+        let _ = block_on_ready(transport.watch_metadata(&ctx, &col, &WatchOptions::default()))
+            .expect("transport watch_metadata");
+        let _ = block_on_ready(transport_ref.watch_metadata(&ctx, &col, &WatchOptions::default()))
+            .expect("ref watch_metadata");
+        let _ = block_on_ready(transport_arc.watch_metadata(&ctx, &col, &WatchOptions::default()))
+            .expect("arc watch_metadata");
+        assert_eq!(spy.list_metadata_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(spy.watch_metadata_calls.load(Ordering::SeqCst), 3);
+        assert_eq!(spy.dynamic_watch_calls.load(Ordering::SeqCst), 0);
+
+        // Default delegation on MockClient (which does not override list_metadata/watch_metadata).
+        let mock = MockClient::new();
+        let (_mh, ms) = MockWatchStream::pair();
+        mock.enqueue_watch(ms);
+        let listed = block_on_ready(mock.list_metadata(&ctx, &col, &ListOptions::default()))
+            .expect("mock default list_metadata");
+        assert!(listed.is_empty());
+        let _watched = block_on_ready(mock.watch_metadata(&ctx, &col, &WatchOptions::default()))
+            .expect("mock default watch_metadata");
+        let calls = mock.recorded_calls();
+        assert_eq!(calls.len(), 2);
+        assert_eq!(calls.first().expect("c0").verb, MockVerb::List);
+        assert_eq!(calls.get(1).expect("c1").verb, MockVerb::Watch);
     }
 
     #[test]

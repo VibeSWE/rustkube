@@ -3917,3 +3917,232 @@ async fn conditional_get_etag_304_and_aggregated_discovery_negotiation() {
         .unwrap_err();
     assert_eq!(bad.kind(), ClientErrorKind::InvalidArgument);
 }
+
+// ============================================================================
+// PartialObjectMetadataList / PartialObjectMetadata list & watch tests
+// ============================================================================
+
+async fn run_metadata_list_and_watch_test(wire_pref: WirePreference) {
+    let expected_list_accept = match wire_pref {
+        WirePreference::ProtobufPreferred => {
+            "application/vnd.kubernetes.protobuf;as=PartialObjectMetadataList;v=v1;g=meta.k8s.io,application/json;as=PartialObjectMetadataList;v=v1;g=meta.k8s.io;q=0.9,application/json;q=0.5"
+        }
+        WirePreference::JsonOnly => {
+            "application/json;as=PartialObjectMetadataList;v=v1;g=meta.k8s.io,application/json;q=0.5"
+        }
+    };
+    let expected_watch_accept = match wire_pref {
+        WirePreference::ProtobufPreferred => {
+            "application/vnd.kubernetes.protobuf;as=PartialObjectMetadata;v=v1;g=meta.k8s.io,application/json;as=PartialObjectMetadata;v=v1;g=meta.k8s.io;q=0.9,application/json;q=0.5"
+        }
+        WirePreference::JsonOnly => {
+            "application/json;as=PartialObjectMetadata;v=v1;g=meta.k8s.io,application/json;q=0.5"
+        }
+    };
+    let fmt = wire_pref.preferred_content_format();
+
+    let handler: HandlerFn = Arc::new(move |req: ObservedRequest| {
+        let accept = req
+            .headers
+            .get(ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("");
+        if req.query.contains("watch=true") {
+            assert_eq!(accept, expected_watch_accept);
+            let (tx, rx) = mpsc::channel(8);
+            tokio::spawn(async move {
+                let mut stream_bytes = Vec::new();
+                let mut p1 = make_pod("default", "meta-pod-1", "Running", "200");
+                p1.metadata.uid = "uid-meta-1".to_owned();
+                let mut bm_end = Pod {
+                    type_meta: Pod::type_meta(),
+                    metadata: ObjectMeta {
+                        resource_version: "200".to_owned(),
+                        annotations: Some(BTreeMap::from([(
+                            INITIAL_EVENTS_END_ANNOTATION.to_owned(),
+                            "true".to_owned(),
+                        )])),
+                        ..ObjectMeta::default()
+                    },
+                    ..Pod::default()
+                };
+                let mut p1_mod = p1.clone();
+                p1_mod.metadata.resource_version = "201".to_owned();
+                let mut bm_prog = Pod {
+                    type_meta: Pod::type_meta(),
+                    metadata: ObjectMeta {
+                        resource_version: "202".to_owned(),
+                        ..ObjectMeta::default()
+                    },
+                    ..Pod::default()
+                };
+                match fmt {
+                    ContentFormat::Protobuf => {
+                        for (ev, obj) in [
+                            (EventType::Added, &p1),
+                            (EventType::Bookmark, &bm_end),
+                            (EventType::Modified, &p1_mod),
+                            (EventType::Deleted, &p1_mod),
+                            (EventType::Bookmark, &bm_prog),
+                        ] {
+                            let mut part = Vec::new();
+                            rk_wire::encode_partial_protobuf(
+                                obj,
+                                rk_wire::MetaVersion::V1,
+                                &mut part,
+                            )
+                            .unwrap();
+                            write_proto_event_raw(ev, &part, &mut stream_bytes).unwrap();
+                        }
+                    }
+                    ContentFormat::Json => {
+                        for (ev, obj) in [
+                            (EventType::Added, &p1),
+                            (EventType::Bookmark, &bm_end),
+                            (EventType::Modified, &p1_mod),
+                            (EventType::Deleted, &p1_mod),
+                            (EventType::Bookmark, &bm_prog),
+                        ] {
+                            let mut part = Vec::new();
+                            rk_wire::encode_partial_json(obj, rk_wire::MetaVersion::V1, &mut part)
+                                .unwrap();
+                            if part.last() == Some(&b'\n') {
+                                part.pop();
+                            }
+                            write_json_event_raw(ev, &part, &mut stream_bytes);
+                        }
+                    }
+                    ContentFormat::Cbor => unreachable!(),
+                }
+                let _ = (&mut bm_end, &mut bm_prog);
+                for chunk in stream_bytes.chunks(23) {
+                    drop(
+                        tx.send(Ok(Frame::data(Bytes::copy_from_slice(chunk))))
+                            .await,
+                    );
+                }
+            });
+            let ct = match fmt {
+                ContentFormat::Protobuf => "application/vnd.kubernetes.protobuf;stream=watch",
+                ContentFormat::Json => "application/json;stream=watch",
+                ContentFormat::Cbor => unreachable!(),
+            };
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, ct)
+                .body(streaming_body(rx))
+                .unwrap();
+        }
+
+        assert_eq!(accept, expected_list_accept);
+        let mut p1 = make_pod("default", "meta-pod-1", "Running", "200");
+        p1.metadata.uid = "uid-meta-1".to_owned();
+        let mut p2 = make_pod("default", "meta-pod-2", "Pending", "201");
+        p2.metadata.uid = "uid-meta-2".to_owned();
+        let list = PodList {
+            type_meta: TypeMeta::new("v1", "PodList"),
+            metadata: ListMeta {
+                resource_version: "205".to_owned(),
+                ..ListMeta::default()
+            },
+            items: Some(vec![p1, p2]),
+        };
+        let mut body = Vec::new();
+        let ct = match fmt {
+            ContentFormat::Protobuf => {
+                rk_wire::encode_partial_list_protobuf(&list, rk_wire::MetaVersion::V1, &mut body)
+                    .unwrap();
+                "application/vnd.kubernetes.protobuf"
+            }
+            ContentFormat::Json => {
+                rk_wire::encode_partial_list_json(&list, rk_wire::MetaVersion::V1, &mut body)
+                    .unwrap();
+                "application/json"
+            }
+            ContentFormat::Cbor => unreachable!(),
+        };
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(CONTENT_TYPE, ct)
+            .body(full_body(Bytes::from(body)))
+            .unwrap()
+    });
+
+    let server = MockK8sServer::start(handler).await;
+    let client = RemoteClient::from_config(
+        RemoteClientConfig::new(server.url())
+            .unwrap()
+            .with_ca_pem(server.ca.cert_pem().as_bytes())
+            .with_wire_format(wire_pref),
+    )
+    .unwrap();
+    let ctx = RequestContext::new(Identity::kube_controller_manager());
+    let col = CollectionRef::namespaced(GroupVersionResource::core_v1("pods"), "default");
+
+    // 1. list_metadata via RkClient trait.
+    let listed = RkClient::list_metadata(&client, &ctx, &col, &ListOptions::default())
+        .await
+        .expect("list_metadata");
+    assert_eq!(listed.resource_version(), "205");
+    assert_eq!(listed.items.len(), 2);
+    assert_eq!(listed.items[0].body.format, fmt);
+    assert_eq!(listed.items[0].resource_version, "200");
+    let m0: PartialObjectMetadata =
+        decode_kube_message(&listed.items[0].body).expect("decode item 0 partial");
+    assert_eq!(m0.metadata.name, "meta-pod-1");
+    assert_eq!(m0.metadata.uid, "uid-meta-1");
+    let m1: PartialObjectMetadata =
+        decode_kube_message(&listed.items[1].body).expect("decode item 1 partial");
+    assert_eq!(m1.metadata.name, "meta-pod-2");
+    assert_eq!(m1.metadata.uid, "uid-meta-2");
+
+    // 2. watch_metadata via RkClient trait (ADDED, initial-events-end BOOKMARK, MODIFIED, DELETED, progress BOOKMARK).
+    let mut watch = RkClient::watch_metadata(&client, &ctx, &col, &WatchOptions::watch_list())
+        .await
+        .expect("watch_metadata");
+    let ev1 = watch.next_event().await.unwrap().expect("ev1");
+    match ev1 {
+        ClientWatchEvent::Added(raw) => {
+            assert_eq!(raw.body.format, fmt);
+            assert_eq!(raw.resource_version, "200");
+            let m: PartialObjectMetadata = decode_kube_message(&raw.body).expect("decode added");
+            assert_eq!(m.metadata.name, "meta-pod-1");
+            assert_eq!(m.metadata.uid, "uid-meta-1");
+        }
+        other => panic!("expected Added, got {other:?}"),
+    }
+    let ev2 = watch.next_event().await.unwrap().expect("ev2");
+    assert!(matches!(
+        ev2,
+        ClientWatchEvent::Bookmark {
+            ref resource_version,
+            initial_events_end: true
+        } if resource_version == "200"
+    ));
+    let ev3 = watch.next_event().await.unwrap().expect("ev3");
+    assert!(matches!(ev3, ClientWatchEvent::Modified(ref r) if r.resource_version == "201"));
+    let ev4 = watch.next_event().await.unwrap().expect("ev4");
+    assert!(matches!(ev4, ClientWatchEvent::Deleted(ref r) if r.resource_version == "201"));
+    let ev5 = watch.next_event().await.unwrap().expect("ev5");
+    assert!(matches!(
+        ev5,
+        ClientWatchEvent::Bookmark {
+            ref resource_version,
+            initial_events_end: false
+        } if resource_version == "202"
+    ));
+    assert!(watch.next_event().await.is_none());
+}
+
+#[tokio::test]
+async fn metadata_list_and_watch_protobuf() {
+    Box::pin(run_metadata_list_and_watch_test(
+        WirePreference::ProtobufPreferred,
+    ))
+    .await;
+}
+
+#[tokio::test]
+async fn metadata_list_and_watch_json() {
+    Box::pin(run_metadata_list_and_watch_test(WirePreference::JsonOnly)).await;
+}

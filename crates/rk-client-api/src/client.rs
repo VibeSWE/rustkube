@@ -90,6 +90,20 @@ pub trait RkClient: Send + Sync {
         opts: &ListOptions,
     ) -> impl Future<Output = Result<ListResult<RawObject>, ClientError>> + Send;
 
+    /// Lists object metadata in a collection (`GET` collection requesting
+    /// `PartialObjectMetadataList` when supported by the transport).
+    ///
+    /// Defaults to [`Self::list`] so existing mocks and custom transports remain
+    /// compatible without overriding this verb.
+    fn list_metadata(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &ListOptions,
+    ) -> impl Future<Output = Result<ListResult<RawObject>, ClientError>> + Send {
+        self.list(ctx, collection, opts)
+    }
+
     /// Creates a new object in a collection (`POST`).
     fn create(
         &self,
@@ -143,6 +157,20 @@ pub trait RkClient: Send + Sync {
         collection: &CollectionRef,
         opts: &WatchOptions,
     ) -> impl Future<Output = Result<Self::Watch, ClientError>> + Send;
+
+    /// Opens a metadata-only watch stream over a collection (`GET ?watch=true`
+    /// requesting `PartialObjectMetadata` when supported by the transport).
+    ///
+    /// Defaults to [`Self::watch`] so existing mocks and custom transports remain
+    /// compatible without overriding this verb.
+    fn watch_metadata(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &WatchOptions,
+    ) -> impl Future<Output = Result<Self::Watch, ClientError>> + Send {
+        self.watch(ctx, collection, opts)
+    }
 
     /// Fetches a subresource (`GET .../<name>/<subresource>`).
     fn get_subresource(
@@ -613,6 +641,18 @@ impl<L: RkClient, R: RkClient> RkClient for TransportClient<L, R> {
         }
     }
 
+    async fn list_metadata(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &ListOptions,
+    ) -> Result<ListResult<RawObject>, ClientError> {
+        match self {
+            Self::Loopback(l) => l.list_metadata(ctx, collection, opts).await,
+            Self::Remote(r) => r.list_metadata(ctx, collection, opts).await,
+        }
+    }
+
     async fn create(
         &self,
         ctx: &RequestContext,
@@ -689,6 +729,24 @@ impl<L: RkClient, R: RkClient> RkClient for TransportClient<L, R> {
                 .map(TransportWatchStream::Loopback),
             Self::Remote(r) => r
                 .watch(ctx, collection, opts)
+                .await
+                .map(TransportWatchStream::Remote),
+        }
+    }
+
+    async fn watch_metadata(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &WatchOptions,
+    ) -> Result<Self::Watch, ClientError> {
+        match self {
+            Self::Loopback(l) => l
+                .watch_metadata(ctx, collection, opts)
+                .await
+                .map(TransportWatchStream::Loopback),
+            Self::Remote(r) => r
+                .watch_metadata(ctx, collection, opts)
                 .await
                 .map(TransportWatchStream::Remote),
         }
@@ -1052,6 +1110,15 @@ macro_rules! impl_delegating_rk_client {
                     (**self).list(ctx, collection, opts)
                 }
 
+                fn list_metadata(
+                    &self,
+                    ctx: &RequestContext,
+                    collection: &CollectionRef,
+                    opts: &ListOptions,
+                ) -> impl Future<Output = Result<ListResult<RawObject>, ClientError>> + Send {
+                    (**self).list_metadata(ctx, collection, opts)
+                }
+
                 fn create(
                     &self,
                     ctx: &RequestContext,
@@ -1107,6 +1174,15 @@ macro_rules! impl_delegating_rk_client {
                     opts: &WatchOptions,
                 ) -> impl Future<Output = Result<Self::Watch, ClientError>> + Send {
                     (**self).watch(ctx, collection, opts)
+                }
+
+                fn watch_metadata(
+                    &self,
+                    ctx: &RequestContext,
+                    collection: &CollectionRef,
+                    opts: &WatchOptions,
+                ) -> impl Future<Output = Result<Self::Watch, ClientError>> + Send {
+                    (**self).watch_metadata(ctx, collection, opts)
                 }
 
                 fn get_subresource(

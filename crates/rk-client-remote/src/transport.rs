@@ -365,28 +365,93 @@ impl RemoteClient {
             .await
     }
 
-    /// Lists a collection requesting `PartialObjectMetadataList` (metadata
-    /// only, falling back to full JSON when the server does not negotiate
-    /// metadata-only encoding).
+    fn metadata_list_accept(&self) -> &'static str {
+        match self.inner.wire_format {
+            WirePreference::ProtobufPreferred => {
+                "application/vnd.kubernetes.protobuf;as=PartialObjectMetadataList;v=v1;g=meta.k8s.io,application/json;as=PartialObjectMetadataList;v=v1;g=meta.k8s.io;q=0.9,application/json;q=0.5"
+            }
+            WirePreference::JsonOnly => {
+                "application/json;as=PartialObjectMetadataList;v=v1;g=meta.k8s.io,application/json;q=0.5"
+            }
+        }
+    }
+
+    fn metadata_watch_accept(&self) -> &'static str {
+        match self.inner.wire_format {
+            WirePreference::ProtobufPreferred => {
+                "application/vnd.kubernetes.protobuf;as=PartialObjectMetadata;v=v1;g=meta.k8s.io,application/json;as=PartialObjectMetadata;v=v1;g=meta.k8s.io;q=0.9,application/json;q=0.5"
+            }
+            WirePreference::JsonOnly => {
+                "application/json;as=PartialObjectMetadata;v=v1;g=meta.k8s.io,application/json;q=0.5"
+            }
+        }
+    }
+
+    /// Lists a collection requesting `PartialObjectMetadataList` (preferring
+    /// Protobuf when configured with [`WirePreference::ProtobufPreferred`],
+    /// falling back to JSON `PartialObjectMetadataList` and finally full JSON).
     pub async fn list_metadata(
         &self,
         ctx: &RequestContext,
         collection: &CollectionRef,
         opts: &ListOptions,
     ) -> Result<ListResult<RawObject>, ClientError> {
-        const METADATA_ACCEPT: &str = "application/json;as=PartialObjectMetadataList;v=v1;g=meta.k8s.io,application/json;q=0.5";
         let uri = build_list_uri(&self.inner.base_url, collection, opts)?;
         let (fmt, bytes) = self
             .send_unary_with_accept(
                 Method::GET,
                 uri,
                 None,
-                Some(METADATA_ACCEPT),
+                Some(self.metadata_list_accept()),
                 Bytes::new(),
                 ctx,
             )
             .await?;
         decode_list_response(fmt, &bytes)
+    }
+
+    async fn watch_with_accept(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &WatchOptions,
+        accept_override: Option<&'static str>,
+    ) -> Result<RemoteWatch, ClientError> {
+        let uri = build_watch_uri(&self.inner.base_url, collection, opts)?;
+        let total_timeout = ctx.timeout.unwrap_or(self.inner.timeouts.request_timeout);
+        let deadline = Instant::now() + total_timeout;
+        let (status, headers, incoming) = self
+            .send_raw(
+                Method::GET,
+                uri,
+                None,
+                accept_override,
+                Bytes::new(),
+                ctx,
+                deadline,
+                total_timeout,
+            )
+            .await?;
+        if !status.is_success() {
+            let err_remaining = remaining_budget(deadline, total_timeout, "watch error body")?;
+            let err_bytes = tokio::time::timeout(
+                err_remaining,
+                read_body_bounded(incoming, self.inner.max_response_bytes),
+            )
+            .await
+            .map_err(|_elapsed| {
+                ClientError::timeout("timed out reading watch error response body")
+            })??;
+            return Err(decode_error_response(status, &headers, &err_bytes));
+        }
+        let format = crate::codec::parse_response_content_type(&headers)?
+            .unwrap_or_else(|| self.preferred_format());
+        RemoteWatch::new(
+            incoming,
+            format,
+            self.inner.max_watch_frame_bytes,
+            self.inner.timeouts.watch_idle_timeout,
+        )
     }
 
     /// Returns the active pooled `hyper` client, transparently rebuilding the
@@ -805,6 +870,15 @@ impl RkClient for RemoteClient {
         decode_list_response(fmt, &bytes)
     }
 
+    fn list_metadata(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &ListOptions,
+    ) -> impl core::future::Future<Output = Result<ListResult<RawObject>, ClientError>> + Send {
+        Self::list_metadata(self, ctx, collection, opts)
+    }
+
     async fn create(
         &self,
         ctx: &RequestContext,
@@ -898,47 +972,22 @@ impl RkClient for RemoteClient {
         decode_delete_collection_response(fmt, bytes)
     }
 
-    async fn watch(
+    fn watch(
         &self,
         ctx: &RequestContext,
         collection: &CollectionRef,
         opts: &WatchOptions,
-    ) -> Result<Self::Watch, ClientError> {
-        let uri = build_watch_uri(&self.inner.base_url, collection, opts)?;
-        let total_timeout = ctx.timeout.unwrap_or(self.inner.timeouts.request_timeout);
-        let deadline = Instant::now() + total_timeout;
-        let (status, headers, incoming) = self
-            .send_raw(
-                Method::GET,
-                uri,
-                None,
-                None,
-                Bytes::new(),
-                ctx,
-                deadline,
-                total_timeout,
-            )
-            .await?;
-        if !status.is_success() {
-            let err_remaining = remaining_budget(deadline, total_timeout, "watch error body")?;
-            let err_bytes = tokio::time::timeout(
-                err_remaining,
-                read_body_bounded(incoming, self.inner.max_response_bytes),
-            )
-            .await
-            .map_err(|_elapsed| {
-                ClientError::timeout("timed out reading watch error response body")
-            })??;
-            return Err(decode_error_response(status, &headers, &err_bytes));
-        }
-        let format = crate::codec::parse_response_content_type(&headers)?
-            .unwrap_or_else(|| self.preferred_format());
-        RemoteWatch::new(
-            incoming,
-            format,
-            self.inner.max_watch_frame_bytes,
-            self.inner.timeouts.watch_idle_timeout,
-        )
+    ) -> impl core::future::Future<Output = Result<Self::Watch, ClientError>> + Send {
+        self.watch_with_accept(ctx, collection, opts, None)
+    }
+
+    fn watch_metadata(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &WatchOptions,
+    ) -> impl core::future::Future<Output = Result<Self::Watch, ClientError>> + Send {
+        self.watch_with_accept(ctx, collection, opts, Some(self.metadata_watch_accept()))
     }
 
     async fn get_subresource(
