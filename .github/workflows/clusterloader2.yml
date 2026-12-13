@@ -2,6 +2,11 @@ name: Isolated round two allocation measurements
 on:
   workflow_dispatch:
     inputs:
+      groups:
+        required: true
+        type: string
+        default: '[0,1,2,3,4,5]'
+        description: Measurement groups
       ref:
         required: true
         type: string
@@ -13,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        group: [0, 1, 2, 3, 4, 5]
+        group: ${{ fromJSON(inputs.groups) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 80
     env:
@@ -35,13 +40,14 @@ jobs:
           key: round2-${{ matrix.group }}
       - name: Measure each probe three times
         env:
+          GROUP: ${{ matrix.group }}
           EXPECTED: ${{ inputs.ref }}
         run: |
           set -euo pipefail
           test "$(git rev-parse HEAD)" = "$EXPECTED"
           git rev-parse HEAD
           rustc -Vv
-          python3 -I "$RUNNER_TEMP/round2.py" ${{ matrix.group }} | tee "$RUNNER_TEMP/results"
+          python3 -I "$RUNNER_TEMP/round2.py" "$GROUP" | tee "$RUNNER_TEMP/results"
       - if: always()
         uses: actions/upload-artifact@v4
         with:
