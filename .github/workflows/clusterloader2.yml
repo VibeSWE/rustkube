@@ -1,4 +1,4 @@
-# F-317 timing control with the instrumented run 49052510876 artifact. Do not land.
+# F-317 timing control with the clean baseline 49016592586 and candidate. Do not land.
 # Scale + SLO evidence with upstream clusterloader2 (kubernetes/perf-tests release-1.37, pinned in
 # tools/clusterloader2/pins.env): the standard testing/load and testing/density configs, scaled by
 # node count to one runner, black-box via kubeconfig against
@@ -110,9 +110,58 @@ jobs:
           { echo "ok=$ok"; echo "sha=$sha"; echo "ref=$want"; echo "configs=$cfg"; echo "nodes=$NODES"; } >> "$GITHUB_OUTPUT"
           echo "testing $want @ $sha: $cfg on $NODES nodes"
 
+  build:
+    name: Build rustkube (${{ inputs.profile || 'gate' }})
+    needs: resolve
+    if: needs.resolve.outputs.ok == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    env:
+      PROFILE: ${{ inputs.profile || 'gate' }}
+      STRIP: ${{ inputs.perf && 'none' || 'symbols' }}
+    steps:
+      - name: Free runner disk
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h /
+
+      - name: Checkout
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.resolve.outputs.sha }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: conformance-${{ env.PROFILE }}-strip-${{ env.STRIP }}
+          cache-targets: ${{ env.PROFILE == 'gate' }}
+
+      - name: Build the single binary
+        # Symbols only (no debuginfo) when perf is on: the code generated is the same.
+        run: |
+          if [ "$PROFILE" = gate ]; then export CARGO_PROFILE_GATE_STRIP=$STRIP; else export CARGO_PROFILE_RELEASE_STRIP=$STRIP; fi
+          cargo build --locked --profile "$PROFILE" -p rustkube --bin rustkube
+
+      - name: Pack
+        run: |
+          set -euo pipefail
+          mkdir -p stage/bin && install -m 0755 "target/$PROFILE/rustkube" stage/bin/rustkube
+          (cd stage/bin && sha256sum rustkube > SHA256SUMS)
+          tar -C stage -cJf rk-bin.tar.xz bin && ls -l rk-bin.tar.xz
+
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: cl2-rk-bin
+          path: rk-bin.tar.xz
+          retention-days: 7
+
   rustkube:
     name: RustKube ${{ matrix.config }} ${{ matrix.order }}
-    needs: resolve
+    needs: [resolve, build]
     runs-on: ubuntu-24.04
     timeout-minutes: 200
     strategy:
@@ -139,17 +188,26 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 49052510876
+          run-id: 49016592586
           pattern: cl2-{tools,rk-bin}
           path: dl
+
+      - name: Download candidate
+        uses: actions/download-artifact@v4
+        with:
+          name: cl2-rk-bin
+          path: candidate
 
       - name: Unpack
         run: |
           set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/tools" "$RUNNER_TEMP/rk"
+          mkdir -p "$RUNNER_TEMP/tools" "$RUNNER_TEMP/rk-0" "$RUNNER_TEMP/rk-1"
           tar -C "$RUNNER_TEMP/tools" -xf dl/cl2-tools/cl2-tools.tar
-          tar -C "$RUNNER_TEMP/rk" -xJf dl/cl2-rk-bin/rk-bin.tar.xz
-          (cd "$RUNNER_TEMP/rk/bin" && sha256sum -c SHA256SUMS && cat SHA256SUMS)
+          tar -C "$RUNNER_TEMP/rk-0" -xJf dl/cl2-rk-bin/rk-bin.tar.xz
+          tar -C "$RUNNER_TEMP/rk-1" -xJf candidate/rk-bin.tar.xz
+          for mode in 0 1; do
+            (cd "$RUNNER_TEMP/rk-$mode/bin" && sha256sum -c SHA256SUMS && cat SHA256SUMS)
+          done
 
       - name: Matched density
         env:
@@ -183,7 +241,7 @@ jobs:
           f.write_text(before.replace(marker, extra + marker))
           PYTHON
             fi
-            RK_F317_FEED="$mode" python3 -I tools/clusterloader2/rk_cluster.py up --bin-dir "$RUNNER_TEMP/rk/bin" --kubectl "$RUNNER_TEMP/tools/kubectl" --work "$work" --nodes "$NODES"
+            python3 -I tools/clusterloader2/rk_cluster.py up --bin-dir "$RUNNER_TEMP/rk-$mode/bin" --kubectl "$RUNNER_TEMP/tools/kubectl" --work "$work" --nodes "$NODES"
             rc=0
             bash tools/clusterloader2/run-cl2.sh --tools "$RUNNER_TEMP/tools" --work "$work" --config "$CONFIG" --nodes "$NODES" --target rustkube --out "$out" || rc=$?
             echo "clusterloader2 exit $rc"
@@ -191,6 +249,7 @@ jobs:
             touch "$work/completed"
             test -s "$out/result.json"
             mkdir -p "results/$mode"
+            cp "$RUNNER_TEMP/rk-$mode/bin/SHA256SUMS" "results/$mode/"
             cp -r "$out"/{metrics-start,metrics-end,result.json,cl2-exit,clusterloader.log,samples.jsonl} "results/$mode/"
             tar -C "$work" -cJf "results/$mode/logs.tar.xz" logs
             tar -C "$out/prom" -cJf "results/$mode/prom-tsdb.tar.xz" data
@@ -198,7 +257,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: peak317-${{ matrix.order }}
+          name: clean317-${{ matrix.order }}
           path: results/
           retention-days: 7
       - name: Clean up
