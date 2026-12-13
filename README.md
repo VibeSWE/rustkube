@@ -3,7 +3,9 @@
 <!-- Badge reads badge.json on the conformance-status branch (conformance.yml creates it on main); it 404s until that branch exists. -->
 [![Conformance (GitHub iteration runs)](https://img.shields.io/endpoint?url=https%3A%2F%2Fraw.githubusercontent.com%2FVibeSWE%2Frustkube%2Fconformance-status%2Fbadge.json)](https://github.com/VibeSWE/rustkube/actions/workflows/conformance.yml)
 
-RustKube is a Kubernetes-compatible control plane and node runtime written in Rust. It targets the Kubernetes 1.37 API. Check the [conformance runs](https://github.com/VibeSWE/rustkube/actions/workflows/conformance.yml) for results on a particular revision.
+RustKube is a Kubernetes-compatible control plane and node runtime written in Rust. It targets the Kubernetes 1.37 API.
+
+The Linux amd64 GNU package in [v0.0.1-rc.1](https://github.com/VibeSWE/rustkube/releases/tag/v0.0.1-rc.1) passed **462 of 462 Kubernetes v1.37.3 conformance tests twice** on separate two-node clusters. [Download the proof](https://github.com/VibeSWE/rustkube/releases/download/v0.0.1-rc.1/rustkube-v0.0.1-rc.1-conformance.zip) or [verify both reports](#prove-conformance-on-one-release). This is a prerelease. CNCF certification is a separate process.
 
 ## Design Goals
 - **Kubernetes API & Wire Compatibility:** Works with stock `kubectl`, Helm, CRDs, CNI (Cilium/Flannel/Tailscale), CSI (SeaweedFS/local-path), and passes unmodified upstream CNCF Sonobuoy conformance over native `application/vnd.kubernetes.protobuf`.
@@ -44,19 +46,26 @@ Once the node is Ready, follow the printed `next:` line from a shell that can re
 
 ## Prove conformance on one release
 
-The [release workflow](.github/workflows/release.yml) sends its Linux amd64 GNU package through [two serial Sonobuoy runs](.github/workflows/conformance-proof.yml) before publishing a tag's assets. Each run uses certified-conformance mode on a fresh two-node cluster. The second starts only after the first passes all 462 ledger tests on one Ginkgo worker. Neither run rebuilds the package or retries a subset of tests. The badge above tracks iteration runs.
+The [release workflow](.github/workflows/release.yml) sends its Linux amd64 GNU package through [two serial Sonobuoy runs](.github/workflows/conformance-proof.yml) before publishing a tag's assets. Each run uses certified-conformance mode on a fresh two-node cluster. The second starts only after the first passes all 462 ledger tests on one Ginkgo worker. Neither run rebuilds the package or retries a subset of tests.
 
-To check a published release, use a clean checkout at its tag, Python 3.11 or newer and the GitHub CLI. Set `TAG` to the release tag and run
+The badge tracks [iteration runs](https://github.com/VibeSWE/rustkube/actions/workflows/conformance.yml). A parallel run can credit 461 tests even when every test passes. The remaining API pagination test requires a serial run at default settings. Both [v0.0.1-rc.1 runs](https://github.com/VibeSWE/rustkube/actions/runs/49130284819) passed it on commit `77df699cc8fa`.
+
+To check a published release, use a clean checkout at its tag, Python 3.11 or newer and the GitHub CLI. For v0.0.1-rc.1, run
 
 ```sh
+(
+set -eu
+TAG=v0.0.1-rc.1
+test "$(git rev-parse HEAD)" = "$(git rev-parse "$TAG^{commit}")"
 assets=$(mktemp -d)
-gh release download "${TAG:?}" -D "$assets"
+gh release download "$TAG" -D "$assets"
 (cd "$assets" && sha256sum -c SHA256SUMS)
 unzip -q "$assets/rustkube-$TAG-conformance.zip" -d "$assets/proof"
 python3 -IB tools/certify/proof.py verify --commit "$(git rev-parse HEAD)" "$assets/proof"
 for tarball in "$assets"/proof/candidate/*.tar.gz; do
     cmp "$tarball" "$assets/$(basename "$tarball")"
 done
+)
 ```
 
 For a standalone proof without publishing, dispatch the workflow with a full tag or a non-main branch ref. For example, set `CANDIDATE` to the name of a pushed release branch and run
