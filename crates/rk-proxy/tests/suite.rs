@@ -3177,7 +3177,6 @@ fn informer_cache_corpus() -> (
 /// at 87613e85: `list_all()` (one `Vec<Arc<_>>` each) followed by a deep clone
 /// of every cached Service and EndpointSlice before compiling.
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_reconcile_lister_compile_allocations() {
     let (cfg, svc_cache, eps_cache) = informer_cache_corpus();
     let (n, state) = count_allocs(|| {
@@ -3188,7 +3187,7 @@ fn probe_reconcile_lister_compile_allocations() {
         ProxyState::from_snapshots(&cfg, &svcs, &slices)
     });
     assert!(state.service_count() >= 45);
-    const LISTER_COMPILE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const LISTER_COMPILE_ALLOCS_BUDGET: usize = 2_129;
     assert!(
         n <= LISTER_COMPILE_ALLOCS_BUDGET,
         "LISTER_COMPILE_ALLOCS measured {n}"
@@ -3199,7 +3198,6 @@ fn probe_reconcile_lister_compile_allocations() {
 /// `list_all()` then `from_snapshot_refs` over the cached `Arc`s, with no deep
 /// clone; the result must equal `from_snapshots` over owned copies.
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_reconcile_lister_refs_compile_allocations() {
     let (cfg, svc_cache, eps_cache) = informer_cache_corpus();
     let (n, state) = count_allocs(|| {
@@ -3213,7 +3211,7 @@ fn probe_reconcile_lister_refs_compile_allocations() {
     });
     let (services, slices) = build_43_service_homelab_corpus();
     assert_eq!(state, ProxyState::from_snapshots(&cfg, &services, &slices));
-    const LISTER_REFS_COMPILE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const LISTER_REFS_COMPILE_ALLOCS_BUDGET: usize = 1_009;
     assert!(
         n <= LISTER_REFS_COMPILE_ALLOCS_BUDGET,
         "LISTER_REFS_COMPILE_ALLOCS measured {n}"
@@ -3222,13 +3220,12 @@ fn probe_reconcile_lister_refs_compile_allocations() {
 
 /// `ProxyState::from_snapshots` alone over owned snapshots (model compile cost).
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_model_compile_allocations() {
     let cfg = ProxyConfig::for_node("node-1");
     let (services, slices) = build_43_service_homelab_corpus();
     let (n, state) = count_allocs(|| ProxyState::from_snapshots(&cfg, &services, &slices));
     assert!(state.service_count() >= 45);
-    const MODEL_COMPILE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const MODEL_COMPILE_ALLOCS_BUDGET: usize = 1_007;
     assert!(
         n <= MODEL_COMPILE_ALLOCS_BUDGET,
         "MODEL_COMPILE_ALLOCS measured {n}"
@@ -3239,14 +3236,13 @@ fn probe_model_compile_allocations() {
 /// the target to the blocking apply task (`initial_sync` did the same for
 /// `sync_full`).
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_reconcile_target_clone_allocations() {
     let cfg = ProxyConfig::for_node("node-1");
     let (services, slices) = build_43_service_homelab_corpus();
     let state = ProxyState::from_snapshots(&cfg, &services, &slices);
     let (n, cloned) = count_allocs(|| state.clone());
     assert_eq!(cloned, state);
-    const TARGET_CLONE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const TARGET_CLONE_ALLOCS_BUDGET: usize = 728;
     assert!(
         n <= TARGET_CLONE_ALLOCS_BUDGET,
         "TARGET_CLONE_ALLOCS measured {n}"
@@ -3255,7 +3251,6 @@ fn probe_reconcile_target_clone_allocations() {
 
 /// `diff` for a one-endpoint EndpointSlice change in the 43-Service corpus.
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_model_diff_allocations() {
     let cfg = ProxyConfig::for_node("node-1");
     let (services, mut slices) = build_43_service_homelab_corpus();
@@ -3274,7 +3269,7 @@ fn probe_model_diff_allocations() {
     let new = ProxyState::from_snapshots(&cfg, &services, &slices);
     let (n, delta) = count_allocs(|| diff(&old, &new));
     assert_eq!(delta.touched_service_count(), 1);
-    const DIFF_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const DIFF_ALLOCS_BUDGET: usize = 26;
     assert!(n <= DIFF_ALLOCS_BUDGET, "DIFF_ALLOCS measured {n}");
 }
 

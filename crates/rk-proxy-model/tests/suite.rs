@@ -1347,6 +1347,29 @@ fn shared_endpoint_buckets_yield_sorted_deduplicated_lists_per_traffic_class() {
     assert_eq!(rule.internal_endpoints, vec![be(5), be(9)]);
     assert_eq!(rule.external_endpoints, vec![be(1), be(3), be(5), be(9)]);
     assert_eq!(rule.cluster_endpoints, vec![be(1), be(3), be(5), be(9)]);
+
+    let mut svc = svc;
+    for (internal, external) in [
+        ("Local", "Local"),
+        ("Cluster", "Local"),
+        ("Cluster", "Cluster"),
+    ] {
+        svc.spec.internal_traffic_policy = Some(internal.to_owned());
+        svc.spec.external_traffic_policy = external.to_owned();
+        let state = ProxyState::from_snapshots(&cfg, std::slice::from_ref(&svc), &slices);
+        let current = state.services.values().next().expect("rule");
+        let expected = |policy: &str| {
+            if policy == "Local" {
+                &rule.internal_endpoints
+            } else {
+                &rule.cluster_endpoints
+            }
+        };
+        assert_eq!(&current.internal_endpoints, expected(internal));
+        assert_eq!(&current.external_endpoints, expected(external));
+        assert_eq!(current.cluster_endpoints, rule.cluster_endpoints);
+        assert_eq!(current.local_endpoint_count, 2);
+    }
 }
 
 /// Service-id triple `(deleted, updated, added)`.
