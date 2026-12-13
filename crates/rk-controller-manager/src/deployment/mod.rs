@@ -30,12 +30,13 @@ use self::util::{
     POD_TEMPLATE_HASH_LABEL, RECREATE, REVISION_ANNOTATION, ROLLBACK_TO_ANNOTATION,
     actual_replica_sum, available_replica_sum, by_creation, by_revision, by_size_newer,
     by_size_older, cond, d_replicas, deployment_complete, deployment_progressing,
-    deployment_timed_out, equal_ignore_hash, get_condition, is_rolling_update, is_saturated,
-    last_revision, max_revision, max_surge, max_unavailable, new_condition, new_rs_new_replicas,
-    progress_deadline, ready_replica_sum, reason, remove_condition,
-    replicas_annotations_need_update, revision, revision_history_limit, rs_proportion,
-    rs_spec_replicas, selector_with_label, set_condition, set_deployment_annotations_to,
-    set_new_rs_annotations, set_replicas_annotations, spec_replica_sum, strip_hash,
+    deployment_timed_out, equal_ignore_hash, existing_new_rs_annotations_need_update,
+    get_condition, is_rolling_update, is_saturated, last_revision, max_revision, max_surge,
+    max_unavailable, new_condition, new_rs_new_replicas, progress_deadline, reason,
+    remove_condition, replicas_annotations_need_update, revision, revision_history_limit,
+    rs_proportion, rs_spec_replicas, selector_with_label, set_condition,
+    set_deployment_annotations_to, set_new_rs_annotations, set_replicas_annotations,
+    spec_replica_sum, strip_hash,
 };
 use crate::resource::Kube;
 use crate::util::{
@@ -171,6 +172,148 @@ pub fn terminating_replica_sum<'a>(rss: impl IntoIterator<Item = &'a ReplicaSet>
     Some(sum)
 }
 
+/// Replica counts aggregated across all owned ReplicaSets in one pass.
+struct StatusCounts {
+    replicas: i32,
+    updated_replicas: i32,
+    ready_replicas: i32,
+    available_replicas: i32,
+    unavailable_replicas: i32,
+    terminating_replicas: Option<i32>,
+}
+
+fn compute_status_counts<'a>(
+    all: impl IntoIterator<Item = &'a ReplicaSet>,
+    new_rs: Option<&ReplicaSet>,
+) -> StatusCounts {
+    let mut spec_total = 0i32;
+    let mut replicas = 0i32;
+    let mut ready = 0i32;
+    let mut available = 0i32;
+    let mut term_known = true;
+    let mut term_sum = 0i32;
+    for rs in all {
+        spec_total += rs_spec_replicas(rs);
+        replicas += rs.status.replicas;
+        ready += rs.status.ready_replicas;
+        available += rs.status.available_replicas;
+        if term_known {
+            match rs.status.terminating_replicas {
+                None if rs.status.observed_generation == 0 => {}
+                None => term_known = false,
+                Some(n) => term_sum = term_sum.saturating_add(n),
+            }
+        }
+    }
+    StatusCounts {
+        replicas,
+        updated_replicas: new_rs.map_or(0, |r| r.status.replicas),
+        ready_replicas: ready,
+        available_replicas: available,
+        unavailable_replicas: (spec_total - available).max(0),
+        terminating_replicas: term_known.then_some(term_sum),
+    }
+}
+
+fn available_condition_target(
+    d: &Deployment,
+    available: i32,
+) -> (&'static str, &'static str, &'static str) {
+    if available >= d_replicas(d) - max_unavailable(d) {
+        (
+            "True",
+            reason::MIN_AVAILABLE,
+            "Deployment has minimum availability.",
+        )
+    } else {
+        (
+            "False",
+            reason::MIN_UNAVAILABLE,
+            "Deployment does not have minimum availability.",
+        )
+    }
+}
+
+fn status_scalars_match(d: &Deployment, counts: &StatusCounts) -> bool {
+    d.status.observed_generation == d.metadata.generation
+        && d.status.replicas == counts.replicas
+        && d.status.updated_replicas == counts.updated_replicas
+        && d.status.ready_replicas == counts.ready_replicas
+        && d.status.available_replicas == counts.available_replicas
+        && d.status.unavailable_replicas == counts.unavailable_replicas
+        && d.status.terminating_replicas == counts.terminating_replicas
+}
+
+fn build_status_from_counts(counts: &StatusCounts, d: &Deployment, now: Time) -> DeploymentStatus {
+    let mut status = DeploymentStatus {
+        observed_generation: d.metadata.generation,
+        replicas: counts.replicas,
+        updated_replicas: counts.updated_replicas,
+        ready_replicas: counts.ready_replicas,
+        available_replicas: counts.available_replicas,
+        unavailable_replicas: counts.unavailable_replicas,
+        terminating_replicas: counts.terminating_replicas,
+        conditions: d.status.conditions.clone(),
+        collision_count: d.status.collision_count,
+    };
+    let (avail_status, avail_reason, avail_msg) =
+        available_condition_target(d, counts.available_replicas);
+    if get_condition(&status, cond::AVAILABLE)
+        .is_none_or(|c| c.status != avail_status || c.reason != avail_reason)
+    {
+        set_condition(
+            &mut status,
+            new_condition(
+                cond::AVAILABLE,
+                avail_status,
+                avail_reason,
+                avail_msg.to_owned(),
+                now,
+            ),
+        );
+    }
+    status
+}
+
+fn rollout_status_unchanged(
+    d: &Deployment,
+    counts: &StatusCounts,
+    has_deadline: bool,
+    complete_rollout: bool,
+    rf: Option<&rk_api_apps::ReplicaSetCondition>,
+    now: Time,
+) -> bool {
+    if !status_scalars_match(d, counts) {
+        return false;
+    }
+    let (avail_status, avail_reason, _) = available_condition_target(d, counts.available_replicas);
+    if !get_condition(&d.status, cond::AVAILABLE)
+        .is_some_and(|c| c.status == avail_status && c.reason == avail_reason)
+    {
+        return false;
+    }
+    let current = get_condition(&d.status, cond::PROGRESSING);
+    let prog_ok = if !has_deadline {
+        current.is_none()
+    } else if complete_rollout {
+        true
+    } else if deployment_complete(d, &d.status) {
+        current.is_some_and(|c| c.status == "True" && c.reason == reason::NEW_RS_AVAILABLE)
+    } else if deployment_timed_out(d, &d.status, now) {
+        current.is_some_and(|c| c.status == "False" && c.reason == reason::TIMED_OUT)
+    } else {
+        true
+    };
+    if !prog_ok {
+        return false;
+    }
+    match rf {
+        None => get_condition(&d.status, cond::REPLICA_FAILURE).is_none(),
+        Some(c) => get_condition(&d.status, cond::REPLICA_FAILURE)
+            .is_some_and(|cur| cur.status == c.status && cur.reason == c.reason),
+    }
+}
+
 /// Upstream `calculateStatus(allRSs, newRS, d)`.
 #[must_use]
 pub fn calculate_status(
@@ -179,43 +322,8 @@ pub fn calculate_status(
     d: &Deployment,
     now: Time,
 ) -> DeploymentStatus {
-    let available = available_replica_sum(all.iter().copied());
-    let total = spec_replica_sum(all.iter().copied());
-    let mut status = DeploymentStatus {
-        observed_generation: d.metadata.generation,
-        replicas: actual_replica_sum(all.iter().copied()),
-        updated_replicas: actual_replica_sum(new_rs),
-        ready_replicas: ready_replica_sum(all.iter().copied()),
-        available_replicas: available,
-        unavailable_replicas: (total - available).max(0),
-        terminating_replicas: terminating_replica_sum(all.iter().copied()),
-        conditions: d.status.conditions.clone(),
-        collision_count: d.status.collision_count,
-    };
-    if available >= d_replicas(d) - max_unavailable(d) {
-        set_condition(
-            &mut status,
-            new_condition(
-                cond::AVAILABLE,
-                "True",
-                reason::MIN_AVAILABLE,
-                "Deployment has minimum availability.".to_owned(),
-                now,
-            ),
-        );
-    } else {
-        set_condition(
-            &mut status,
-            new_condition(
-                cond::AVAILABLE,
-                "False",
-                reason::MIN_UNAVAILABLE,
-                "Deployment does not have minimum availability.".to_owned(),
-                now,
-            ),
-        );
-    }
-    status
+    let counts = compute_status_counts(all.iter().copied(), new_rs);
+    build_status_from_counts(&counts, d, now)
 }
 
 impl<C, S> DeploymentController<C, S>
@@ -298,9 +406,12 @@ where
     /// ReplicaSets are the lister's shared entries (no deep clone).
     async fn claim_replica_sets(&self, d: &Deployment) -> Result<Vec<RsRef>, ControllerError> {
         let selector = d.spec.selector.as_deref();
-        let mut out = Vec::new();
+        let listed = self.rs_lister.list_namespace(&d.metadata.namespace);
+        // Most ReplicaSets in a large namespace can belong to other
+        // Deployments. Bound the initial reservation for the owned subset.
+        let mut out = Vec::with_capacity(listed.len().min(64));
         let mut checked = false;
-        for rs in self.rs_lister.list_namespace(&d.metadata.namespace) {
+        for rs in listed {
             let matches = selector_matches(selector, rs.metadata.labels_or_empty());
             match classify_claim(&d.metadata, &rs.metadata, matches) {
                 ClaimDecision::Owned => out.push(rs),
@@ -360,54 +471,69 @@ where
     /// (`pkg/controller/deployment/sync.go:159-190`): syncs revision/replica
     /// annotations and `minReadySeconds`, then persists the Deployment's
     /// revision annotation and `FoundNewReplicaSet` condition via `/status`.
+    /// When neither object needs an update, returns the cached handle without
+    /// cloning either the ReplicaSet or the Deployment.
     async fn sync_existing_new_rs(
         &self,
-        d: &mut DObj,
-        existing: &RsObj,
+        d: &mut Arc<DObj>,
+        existing: &RsRef,
         new_revision: i64,
-    ) -> Result<RsObj, ControllerError> {
-        let mut copy = existing.clone();
-        let ann_changed = set_new_rs_annotations(d, &mut copy, new_revision, true, max_surge(d));
-        if ann_changed || copy.spec.min_ready_seconds != d.spec.min_ready_seconds {
-            copy.spec.min_ready_seconds = d.spec.min_ready_seconds;
-            return self.update_rs(&copy).await;
+    ) -> Result<RsRef, ControllerError> {
+        if existing.spec.min_ready_seconds != d.spec.min_ready_seconds
+            || existing_new_rs_annotations_need_update(d, existing, new_revision)
+        {
+            let mut copy = (**existing).clone();
+            let ann_changed =
+                set_new_rs_annotations(d, &mut copy, new_revision, true, max_surge(d));
+            if ann_changed || copy.spec.min_ready_seconds != d.spec.min_ready_seconds {
+                copy.spec.min_ready_seconds = d.spec.min_ready_seconds;
+                return self.update_rs(&copy).await.map(Arc::new);
+            }
         }
-        let rev = copy
+        let rev = existing
+            .metadata
+            .annotation(REVISION_ANNOTATION)
+            .unwrap_or_default();
+        let rev_needs = d
             .metadata
             .annotation(REVISION_ANNOTATION)
             .unwrap_or_default()
-            .to_owned();
-        let mut needs_update = Self::set_deployment_revision(d, &rev);
-        if progress_deadline(d).is_some() && get_condition(&d.status, cond::PROGRESSING).is_none() {
-            let msg = format!("Found new replica set {:?}", copy.metadata.name);
-            let now = self.ctx.now();
-            set_condition(
-                &mut d.status,
-                new_condition(cond::PROGRESSING, "True", reason::FOUND_NEW_RS, msg, now),
-            );
-            needs_update = true;
+            != rev;
+        let cond_needs =
+            progress_deadline(d).is_some() && get_condition(&d.status, cond::PROGRESSING).is_none();
+        if rev_needs || cond_needs {
+            let dm = Arc::make_mut(d);
+            if rev_needs {
+                Self::set_deployment_revision(dm, rev);
+            }
+            if cond_needs {
+                let msg = format!("Found new replica set {:?}", existing.metadata.name);
+                let now = self.ctx.now();
+                set_condition(
+                    &mut dm.status,
+                    new_condition(cond::PROGRESSING, "True", reason::FOUND_NEW_RS, msg, now),
+                );
+            }
+            *d = Arc::new(self.update_status(d).await?);
         }
-        if needs_update {
-            *d = self.update_status(d).await?;
-        }
-        Ok(copy)
+        Ok(Arc::clone(existing))
     }
 
     /// Upstream `getNewReplicaSet`.
     async fn get_new_rs(
         &self,
-        d: &mut DObj,
-        rs_list: &[RsRef],
+        d: &mut Arc<DObj>,
+        existing: Option<&RsRef>,
         old: &[RsRef],
         create: bool,
     ) -> Result<Option<RsRef>, ControllerError> {
         let new_revision = max_revision(old.iter().map(|r| &r.0)) + 1;
         let now = self.ctx.now();
-        if let Some(existing) = find_new_rs(d, rs_list) {
+        if let Some(existing) = existing {
             return self
                 .sync_existing_new_rs(d, existing, new_revision)
                 .await
-                .map(|rs| Some(Arc::new(rs)));
+                .map(Some);
         }
         if !create {
             return Ok(None);
@@ -437,8 +563,8 @@ where
                     (live, true)
                 } else {
                     let cc = d.status.collision_count.unwrap_or(0).saturating_add(1);
-                    d.status.collision_count = Some(cc);
-                    *d = self.update_status(d).await?;
+                    Arc::make_mut(d).status.collision_count = Some(cc);
+                    *d = Arc::new(self.update_status(d).await?);
                     return Err(ControllerError::reconcile(format!(
                         "pod-template-hash collision for {}; bumped collisionCount to {cc}",
                         rs.metadata.name
@@ -453,7 +579,7 @@ where
                         e.message()
                     );
                     set_condition(
-                        &mut d.status,
+                        &mut Arc::make_mut(d).status,
                         new_condition(
                             cond::PROGRESSING,
                             "False",
@@ -463,7 +589,7 @@ where
                         ),
                     );
                     if let Ok(updated) = self.update_status(d).await {
-                        *d = updated;
+                        *d = Arc::new(updated);
                     }
                 }
                 return Err(e);
@@ -482,17 +608,26 @@ where
                 ),
             );
         }
-        let mut needs_update = Self::set_deployment_revision(d, &new_revision.to_string());
-        if !already_exists && progress_deadline(d).is_some() {
-            let msg = format!("Created new replica set {:?}", created.metadata.name);
-            set_condition(
-                &mut d.status,
-                new_condition(cond::PROGRESSING, "True", reason::NEW_RS, msg, now),
-            );
-            needs_update = true;
-        }
-        if needs_update {
-            *d = self.update_status(d).await?;
+        let rev_str = new_revision.to_string();
+        let rev_needs = d
+            .metadata
+            .annotation(REVISION_ANNOTATION)
+            .unwrap_or_default()
+            != rev_str;
+        let cond_needs = !already_exists && progress_deadline(d).is_some();
+        if rev_needs || cond_needs {
+            let dm = Arc::make_mut(d);
+            if rev_needs {
+                Self::set_deployment_revision(dm, &rev_str);
+            }
+            if cond_needs {
+                let msg = format!("Created new replica set {:?}", created.metadata.name);
+                set_condition(
+                    &mut dm.status,
+                    new_condition(cond::PROGRESSING, "True", reason::NEW_RS, msg, now),
+                );
+            }
+            *d = Arc::new(self.update_status(d).await?);
         }
         Ok(Some(Arc::new(created)))
     }
@@ -500,19 +635,22 @@ where
     /// Upstream `getAllReplicaSetsAndSyncRevision`; refreshes `rs_list` in place.
     async fn get_all_and_sync_revision(
         &self,
-        d: &mut DObj,
+        d: &mut Arc<DObj>,
         rs_list: &mut Vec<RsRef>,
         create: bool,
     ) -> Result<(Option<RsRef>, Vec<RsRef>), ControllerError> {
         let new_ref = find_new_rs(d, rs_list).cloned();
-        let old: Vec<RsRef> = rs_list
-            .iter()
-            .filter(|r| new_ref.as_ref().is_none_or(|n| !same_rs(r, n)))
-            .cloned()
-            .collect();
-        let new_rs = Box::pin(self.get_new_rs(d, rs_list, &old, create)).await?;
+        let mut old = Vec::with_capacity(rs_list.len());
+        for r in rs_list.iter() {
+            if new_ref.as_ref().is_none_or(|n| !same_rs(r, n)) {
+                old.push(Arc::clone(r));
+            }
+        }
+        let new_rs = Box::pin(self.get_new_rs(d, new_ref.as_ref(), &old, create)).await?;
         if let Some(n) = &new_rs {
-            if rs_list.iter().any(|r| same_rs(r, n)) {
+            if new_ref.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, n)) {
+                // Unchanged existing RS is already in `rs_list` at the same handle.
+            } else if rs_list.iter().any(|r| same_rs(r, n)) {
                 replace_rs(rs_list, n);
             } else {
                 rs_list.push(Arc::clone(n));
@@ -558,15 +696,23 @@ where
 
     async fn sync_deployment_status(
         &self,
-        d: &mut DObj,
+        d: &mut Arc<DObj>,
         old: &[RsRef],
         new_rs: Option<&RsObj>,
     ) -> Result<ReconcileAction, ControllerError> {
-        let all = all_rs(old, new_rs);
-        let status = calculate_status(&all, new_rs.map(|r| &r.0), d, self.ctx.now());
+        let new_inner = new_rs.map(|r| &r.0);
+        let counts = compute_status_counts(old.iter().map(|r| &r.0).chain(new_inner), new_inner);
+        let (avail_status, avail_reason, _) =
+            available_condition_target(d, counts.available_replicas);
+        let avail_ok = get_condition(&d.status, cond::AVAILABLE)
+            .is_some_and(|c| c.status == avail_status && c.reason == avail_reason);
+        if status_scalars_match(d, &counts) && avail_ok {
+            return Ok(ReconcileAction::Done);
+        }
+        let status = build_status_from_counts(&counts, d, self.ctx.now());
         if d.status != status {
-            d.status = status;
-            *d = self.update_status(d).await?;
+            Arc::make_mut(d).status = status;
+            *d = Arc::new(self.update_status(d).await?);
         }
         Ok(ReconcileAction::Done)
     }
@@ -574,25 +720,29 @@ where
     /// Upstream `syncRolloutStatus` (+ `requeueStuckDeployment`).
     async fn sync_rollout_status(
         &self,
-        d: &mut DObj,
+        d: &mut Arc<DObj>,
         old: &[RsRef],
         new_rs: Option<&RsObj>,
     ) -> Result<ReconcileAction, ControllerError> {
         let now = self.ctx.now();
-        let all = all_rs(old, new_rs);
-        let mut status = calculate_status(&all, new_rs.map(|r| &r.0), d, now);
-        if progress_deadline(d).is_none() {
+        let new_inner = new_rs.map(|r| &r.0);
+        let counts = compute_status_counts(old.iter().map(|r| &r.0).chain(new_inner), new_inner);
+        let has_deadline = progress_deadline(d).is_some();
+        let current = get_condition(&d.status, cond::PROGRESSING);
+        let complete_rollout = counts.replicas == counts.updated_replicas
+            && current.is_some_and(|c| c.reason == reason::NEW_RS_AVAILABLE);
+        let rf = find_replica_failure(old, new_inner);
+        if rollout_status_unchanged(d, &counts, has_deadline, complete_rollout, rf, now) {
+            return Ok(requeue_stuck(d, &d.status, now));
+        }
+        let mut status = build_status_from_counts(&counts, d, now);
+        if !has_deadline {
             remove_condition(&mut status, cond::PROGRESSING);
         }
-        let current = get_condition(&d.status, cond::PROGRESSING).cloned();
-        let complete_rollout = status.replicas == status.updated_replicas
-            && current
-                .as_ref()
-                .is_some_and(|c| c.reason == reason::NEW_RS_AVAILABLE);
-        let rs_name = new_rs.map(|r| r.metadata.name.clone());
-        if progress_deadline(d).is_some() && !complete_rollout {
+        let rs_name = new_rs.map(|r| r.metadata.name.as_str());
+        if has_deadline && !complete_rollout {
             if deployment_complete(d, &status) {
-                let msg = rs_name.as_ref().map_or_else(
+                let msg = rs_name.map_or_else(
                     || {
                         format!(
                             "Deployment {:?} has successfully progressed.",
@@ -612,12 +762,12 @@ where
                     ),
                 );
             } else if deployment_progressing(d, &status) {
-                let msg = rs_name.as_ref().map_or_else(
+                let msg = rs_name.map_or_else(
                     || format!("Deployment {:?} is progressing.", d.metadata.name),
                     |n| format!("ReplicaSet {n:?} is progressing."),
                 );
                 let mut c = new_condition(cond::PROGRESSING, "True", reason::RS_UPDATED, msg, now);
-                if let Some(cur) = &current {
+                if let Some(cur) = current {
                     if cur.status == "True" {
                         c.last_transition_time = cur.last_transition_time;
                     }
@@ -625,7 +775,7 @@ where
                 }
                 set_condition(&mut status, c);
             } else if deployment_timed_out(d, &status, now) {
-                let msg = rs_name.as_ref().map_or_else(
+                let msg = rs_name.map_or_else(
                     || {
                         format!(
                             "Deployment {:?} has timed out progressing.",
@@ -640,28 +790,33 @@ where
                 );
             }
         }
-        match replica_failure(&all, new_rs.map(|r| &r.0)) {
-            Some(c) => set_condition(&mut status, c),
+        match rf {
+            Some(c) => set_condition(&mut status, deployment_condition_from_rs(c)),
             None => remove_condition(&mut status, cond::REPLICA_FAILURE),
         }
         if d.status == status {
             return Ok(requeue_stuck(d, &status, now));
         }
-        d.status = status;
-        *d = self.update_status(d).await?;
+        Arc::make_mut(d).status = status;
+        *d = Arc::new(self.update_status(d).await?);
         Ok(ReconcileAction::Done)
     }
 
     /// Upstream `cleanupDeployment` (`revisionHistoryLimit`).
     async fn cleanup(&self, old: &[RsRef], d: &DObj) -> Result<(), ControllerError> {
         let limit = usize::try_from(revision_history_limit(d).max(0)).unwrap_or(0);
-        let mut cleanable: Vec<&RsRef> = old
+        let cleanable_count = old
             .iter()
             .filter(|r| r.metadata.deletion_timestamp.is_none())
-            .collect();
-        if cleanable.len() <= limit {
+            .count();
+        if cleanable_count <= limit {
             return Ok(());
         }
+        let mut cleanable: Vec<&RsRef> = Vec::with_capacity(cleanable_count);
+        cleanable.extend(
+            old.iter()
+                .filter(|r| r.metadata.deletion_timestamp.is_none()),
+        );
         let diff = cleanable.len() - limit;
         cleanable.sort_by(|a, b| by_revision(a, b));
         for rs in cleanable.into_iter().take(diff) {
@@ -782,7 +937,7 @@ where
     /// Upstream `sync` (paused deployments and scaling events).
     async fn sync_scale(
         &self,
-        d: &mut DObj,
+        d: &mut Arc<DObj>,
         mut rs_list: Vec<RsRef>,
     ) -> Result<ReconcileAction, ControllerError> {
         let (new_rs, old) =
@@ -797,7 +952,7 @@ where
     /// Upstream `isScalingEvent`.
     async fn is_scaling_event(
         &self,
-        d: &mut DObj,
+        d: &mut Arc<DObj>,
         rs_list: &mut Vec<RsRef>,
     ) -> Result<bool, ControllerError> {
         let (new_rs, old) = self.get_all_and_sync_revision(d, rs_list, false).await?;
@@ -810,7 +965,7 @@ where
     }
 
     /// Upstream `checkPausedConditions`.
-    async fn check_paused_conditions(&self, d: &mut DObj) -> Result<(), ControllerError> {
+    async fn check_paused_conditions(&self, d: &mut Arc<DObj>) -> Result<(), ControllerError> {
         if progress_deadline(d).is_none() {
             return Ok(());
         }
@@ -839,31 +994,32 @@ where
         } else {
             return Ok(());
         };
-        set_condition(&mut d.status, c);
-        *d = self.update_status(d).await?;
+        set_condition(&mut Arc::make_mut(d).status, c);
+        *d = Arc::new(self.update_status(d).await?);
         Ok(())
     }
 
     async fn update_and_clear_rollback(
         &self,
-        d: &mut DObj,
+        d: &mut Arc<DObj>,
     ) -> Result<ReconcileAction, ControllerError> {
-        let mut copy = d.clone();
+        let mut copy = (**d).clone();
         if let Some(ann) = copy.metadata.annotations.as_mut() {
             ann.remove(ROLLBACK_TO_ANNOTATION);
         }
-        *d = self
-            .ctx
-            .sink
-            .update_typed(&self.ctx.request, &copy, &UpdateOptions::default())
-            .await?;
+        *d = Arc::new(
+            self.ctx
+                .sink
+                .update_typed(&self.ctx.request, &copy, &UpdateOptions::default())
+                .await?,
+        );
         Ok(ReconcileAction::Done)
     }
 
     /// Upstream `rollback` / `rollbackToTemplate`.
     async fn rollback(
         &self,
-        d: &mut DObj,
+        d: &mut Arc<DObj>,
         mut rs_list: Vec<RsRef>,
     ) -> Result<ReconcileAction, ControllerError> {
         let (new_rs, old) = self
@@ -879,8 +1035,9 @@ where
         }
         if let Some(rs) = all.iter().find(|rs| revision(rs) == target) {
             if !equal_ignore_hash(&d.spec.template, &rs.spec.template) {
-                d.spec.template = strip_hash(&rs.spec.template);
-                set_deployment_annotations_to(d, rs);
+                let dm = Arc::make_mut(d);
+                dm.spec.template = strip_hash(&rs.spec.template);
+                set_deployment_annotations_to(dm, rs);
             }
         }
         self.update_and_clear_rollback(d).await
@@ -949,7 +1106,7 @@ where
         d: &DObj,
     ) -> Result<(Vec<RsRef>, i32), ControllerError> {
         let min_available = d_replicas(d) - max_unavailable(d);
-        let available = available_replica_sum(all_rs(&old, Some(new_rs)));
+        let available = available_replica_sum(old.iter().map(|r| &r.0).chain(Some(&new_rs.0)));
         if available <= min_available {
             return Ok((old, 0));
         }
@@ -998,7 +1155,7 @@ where
     /// Upstream `rolloutRolling`.
     async fn rollout_rolling(
         &self,
-        d: &mut DObj,
+        d: &mut Arc<DObj>,
         mut rs_list: Vec<RsRef>,
     ) -> Result<ReconcileAction, ControllerError> {
         let (new_rs, old) = Box::pin(self.get_all_and_sync_revision(d, &mut rs_list, true)).await?;
@@ -1051,7 +1208,7 @@ where
     /// Upstream `rolloutRecreate`.
     async fn rollout_recreate(
         &self,
-        d: &mut DObj,
+        d: &mut Arc<DObj>,
         mut rs_list: Vec<RsRef>,
     ) -> Result<ReconcileAction, ControllerError> {
         let (mut new_rs, mut old) =
@@ -1086,17 +1243,17 @@ where
 
     /// Upstream `syncDeployment`.
     async fn sync(&self, key: &ObjectKey) -> Result<ReconcileAction, ControllerError> {
-        let Some(cached) = self.d_lister.get(key.namespace(), key.name()) else {
+        let Some(mut d) = self.d_lister.get(key.namespace(), key.name()) else {
             return Ok(ReconcileAction::Done);
         };
-        let mut d: DObj = (*cached).clone();
         if d.spec
             .selector
             .as_deref()
             .is_some_and(LabelSelector::is_empty)
         {
             if d.status.observed_generation < d.metadata.generation {
-                d.status.observed_generation = d.metadata.generation;
+                let generation = d.metadata.generation;
+                Arc::make_mut(&mut d).status.observed_generation = generation;
                 Box::pin(self.update_status(&d)).await?;
             }
             return Ok(ReconcileAction::Done);
@@ -1138,39 +1295,49 @@ fn apply_update(
 }
 
 /// Upstream `FindNewReplicaSet`: oldest RS whose template equals the
-/// Deployment's (ignoring `pod-template-hash`).
+/// Deployment's (ignoring `pod-template-hash`), without allocating or sorting.
 fn find_new_rs<'a>(d: &Deployment, rs_list: &'a [RsRef]) -> Option<&'a RsRef> {
-    let mut sorted: Vec<&RsRef> = rs_list.iter().collect();
-    sorted.sort_by(|a, b| by_creation(a, b));
-    sorted
-        .into_iter()
-        .find(|rs| equal_ignore_hash(&rs.spec.template, &d.spec.template))
+    let mut best: Option<&'a RsRef> = None;
+    for rs in rs_list {
+        if best.is_some_and(|cur| by_creation(rs, cur) != core::cmp::Ordering::Less) {
+            continue;
+        }
+        if equal_ignore_hash(&rs.spec.template, &d.spec.template) {
+            best = Some(rs);
+        }
+    }
+    best
 }
 
-/// Upstream `getReplicaFailures`: surfaces the new RS's (else any RS's)
-/// `ReplicaFailure=True` condition.
-fn replica_failure(
-    all: &[&ReplicaSet],
-    new_rs: Option<&ReplicaSet>,
-) -> Option<rk_api_apps::DeploymentCondition> {
-    let pick = |rs: &ReplicaSet| {
+/// Upstream `getReplicaFailures`: finds the new RS's (else any old RS's)
+/// `ReplicaFailure=True` condition without cloning unless needed.
+fn find_replica_failure<'a>(
+    old: &'a [RsRef],
+    new_rs: Option<&'a ReplicaSet>,
+) -> Option<&'a rk_api_apps::ReplicaSetCondition> {
+    let pick = |rs: &'a ReplicaSet| {
         rs.status
             .conditions
             .iter()
-            .find(|c| c.type_ == util::cond::REPLICA_FAILURE && c.status == "True")
-            .map(|c| rk_api_apps::DeploymentCondition {
-                type_: c.type_.clone(),
-                status: c.status.clone(),
-                last_update_time: c.last_transition_time,
-                last_transition_time: c.last_transition_time,
-                reason: c.reason.clone(),
-                message: c.message.clone(),
-            })
+            .find(|c| c.type_ == cond::REPLICA_FAILURE && c.status == "True")
     };
     if let Some(c) = new_rs.and_then(pick) {
         return Some(c);
     }
-    all.iter().find_map(|rs| pick(rs))
+    old.iter().find_map(|rs| pick(&rs.0))
+}
+
+fn deployment_condition_from_rs(
+    c: &rk_api_apps::ReplicaSetCondition,
+) -> rk_api_apps::DeploymentCondition {
+    rk_api_apps::DeploymentCondition {
+        type_: c.type_.clone(),
+        status: c.status.clone(),
+        last_update_time: c.last_transition_time,
+        last_transition_time: c.last_transition_time,
+        reason: c.reason.clone(),
+        message: c.message.clone(),
+    }
 }
 
 /// Upstream `requeueStuckDeployment`.
@@ -1318,6 +1485,167 @@ mod tests {
             &d,
             &d.status,
             Time::from_unix_seconds(200)
+        ));
+    }
+
+    #[test]
+    fn find_new_rs_matches_sort_by_creation_reference() {
+        use rk_api_core::{Container, PodTemplateSpec};
+
+        fn tmpl(image: &str, hash: Option<&str>) -> PodTemplateSpec {
+            let mut t = PodTemplateSpec::default();
+            let mut labels = BTreeMap::from([("app".to_owned(), "web".to_owned())]);
+            if let Some(h) = hash {
+                labels.insert(POD_TEMPLATE_HASH_LABEL.to_owned(), h.to_owned());
+            }
+            t.metadata.labels = Some(labels);
+            t.spec.containers = Some(vec![Container {
+                name: "c".to_owned(),
+                image: image.to_owned(),
+                ..Container::default()
+            }]);
+            t
+        }
+
+        fn make_rs(name: &str, secs: i64, image: &str, hash: Option<&str>) -> RsRef {
+            let mut rs = ReplicaSet::default();
+            rs.metadata.name = name.to_owned();
+            rs.metadata.creation_timestamp = Time::from_unix_seconds(secs);
+            rs.spec.template = tmpl(image, hash);
+            Arc::new(Kube::new(rs))
+        }
+
+        fn reference<'a>(d: &Deployment, rs_list: &'a [RsRef]) -> Option<&'a RsRef> {
+            let mut sorted: Vec<&RsRef> = rs_list.iter().collect();
+            sorted.sort_by(|a, b| by_creation(a, b));
+            sorted
+                .into_iter()
+                .find(|rs| strip_hash(&rs.spec.template) == strip_hash(&d.spec.template))
+        }
+
+        let mut d = Deployment::default();
+        d.spec.template = tmpl("nginx:v2", None);
+
+        // Empty list.
+        assert!(find_new_rs(&d, &[]).is_none());
+
+        // No match.
+        let none_list = vec![
+            make_rs("rs-a", 10, "nginx:v1", Some("h1")),
+            make_rs("rs-b", 20, "nginx:v3", Some("h3")),
+        ];
+        assert!(find_new_rs(&d, &none_list).is_none());
+
+        // Multiple matches out of creation order + timestamp tie broken by name.
+        let list = vec![
+            make_rs("rs-new", 30, "nginx:v2", Some("h3")),
+            make_rs("rs-old-mismatch", 5, "nginx:v1", Some("h0")),
+            make_rs("rs-tie-b", 10, "nginx:v2", Some("h2b")),
+            make_rs("rs-tie-a", 10, "nginx:v2", Some("h2a")),
+            make_rs("rs-mid", 20, "nginx:v2", Some("h2m")),
+        ];
+        let got = find_new_rs(&d, &list).map(|r| r.metadata.name.as_str());
+        let want = reference(&d, &list).map(|r| r.metadata.name.as_str());
+        assert_eq!(got, Some("rs-tie-a"));
+        assert_eq!(got, want);
+
+        // Exact tie on (creation_timestamp, name): first in slice wins (stable sort).
+        let dup_list = vec![
+            make_rs("rs-same", 10, "nginx:v2", Some("first")),
+            make_rs("rs-same", 10, "nginx:v2", Some("second")),
+        ];
+        let got_dup = find_new_rs(&d, &dup_list);
+        let want_dup = reference(&d, &dup_list);
+        assert!(matches!(
+            (got_dup, want_dup),
+            (Some(g), Some(w)) if Arc::ptr_eq(g, w)
+        ));
+    }
+
+    #[test]
+    fn rollout_status_unchanged_agrees_with_full_recomputation() {
+        let now = Time::from_unix_seconds(500);
+        let mut d = Deployment::default();
+        d.metadata.generation = 2;
+        d.spec.replicas = Some(2);
+        d.spec.progress_deadline_seconds = Some(60);
+
+        let mut rs = ReplicaSet::default();
+        rs.metadata.name = "web-abc".to_owned();
+        rs.spec.replicas = Some(2);
+        rs.status.replicas = 2;
+        rs.status.ready_replicas = 2;
+        rs.status.available_replicas = 2;
+        rs.status.observed_generation = 1;
+        rs.status.terminating_replicas = Some(0);
+        let rs_ref = Arc::new(Kube::new(rs));
+
+        // Seed steady-state complete status.
+        d.status = calculate_status(&[&rs_ref.0], Some(&rs_ref.0), &d, now);
+        set_condition(
+            &mut d.status,
+            new_condition(
+                cond::PROGRESSING,
+                "True",
+                reason::NEW_RS_AVAILABLE,
+                "ReplicaSet \"web-abc\" has successfully progressed.".to_owned(),
+                now,
+            ),
+        );
+
+        let counts = compute_status_counts(std::iter::once(&rs_ref.0), Some(&rs_ref.0));
+        let has_deadline = progress_deadline(&d).is_some();
+        let complete = counts.replicas == counts.updated_replicas
+            && get_condition(&d.status, cond::PROGRESSING)
+                .is_some_and(|c| c.reason == reason::NEW_RS_AVAILABLE);
+        assert!(rollout_status_unchanged(
+            &d,
+            &counts,
+            has_deadline,
+            complete,
+            None,
+            now
+        ));
+
+        // Disabling progress deadline must invalidate fast path while Progressing exists.
+        let mut no_deadline = d.clone();
+        no_deadline.spec.progress_deadline_seconds = Some(i32::MAX);
+        assert!(!rollout_status_unchanged(
+            &no_deadline,
+            &counts,
+            false,
+            false,
+            None,
+            now
+        ));
+
+        // A ReplicaFailure on the RS must invalidate the fast path.
+        let rf = rk_api_apps::ReplicaSetCondition {
+            type_: cond::REPLICA_FAILURE.to_owned(),
+            status: "True".to_owned(),
+            last_transition_time: now,
+            reason: "FailedCreate".to_owned(),
+            message: "quota".to_owned(),
+        };
+        assert!(!rollout_status_unchanged(
+            &d,
+            &counts,
+            has_deadline,
+            complete,
+            Some(&rf),
+            now
+        ));
+
+        // A changed scalar count must invalidate the fast path.
+        let mut stale_d = d.clone();
+        stale_d.status.ready_replicas = 1;
+        assert!(!rollout_status_unchanged(
+            &stale_d,
+            &counts,
+            has_deadline,
+            complete,
+            None,
+            now
         ));
     }
 }
