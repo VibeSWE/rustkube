@@ -151,9 +151,11 @@ impl ExecSession {
     }
 }
 
+/// Map a runtime error reply to the same error as the blocking client.
+/// Clients that pipeline requests match the response ID before calling this.
 #[cold]
 #[inline(never)]
-fn api_error(code: ErrorCode, message: &str) -> io::Error {
+pub fn api_error(code: ErrorCode, message: &str) -> io::Error {
     let kind = match code {
         ErrorCode::NotFound => io::ErrorKind::NotFound,
         ErrorCode::AlreadyExists => io::ErrorKind::AlreadyExists,

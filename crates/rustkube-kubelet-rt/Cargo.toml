@@ -15,10 +15,10 @@ rk-mount.workspace = true
 rustix = { workspace = true, features = ["event", "process"] }
 rustkube-oci.workspace = true
 rustkube-rt.workspace = true
-tokio = { workspace = true, features = ["rt", "sync"] }
+tokio = { workspace = true, features = ["macros", "net", "rt", "sync", "time"] }
 
 [dev-dependencies]
-tokio = { workspace = true, features = ["macros", "rt", "sync"] }
+tokio = { workspace = true, features = ["test-util"] }
 
 # Copy of root `[workspace.lints]` with only `unsafe_code = "deny"` (not
 # `forbid`): the test binary's `CountingAlloc` needs `#[allow(unsafe_code)]`;
