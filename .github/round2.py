@@ -1,25 +1,4 @@
-from pathlib import Path
-import re,collections,json,sys,csv
-metrics=collections.defaultdict(lambda:collections.defaultdict(list))
-for p in Path('crates').rglob('*.rs'):
- if p.parts[2] not in ['src','tests']: continue
- s=p.read_text()
- keys=re.findall(r'const\s+(\w+_BUDGET)\s*:\s*usize\s*=\s*usize::MAX\s*;',s)
- if not keys: continue
- pkg=p.parts[1]
- target='--lib' if p.parts[2]=='src' else '--test '+p.parts[3].split('.')[0]
- if target=='--test probes': target='--test '+{'rk-api-core':'defaulting','rk-api-meta':'proptest_meta'}[pkg]
- for k in keys:
-  m=re.search(r'assert!\(\s*(\w+)\s*<=\s*'+k+r'\b',s)
-  if not m: print("NOASSERT",k,file=sys.stderr);continue
-  fn=re.findall(r'(?:^|\n)\s*(?:pub\s+)?(?:async )?fn (\w+)\(',s[:m.start()])[-1]
-  t=re.findall(r'#\[(?:tokio::)?test(?:\([^\]]*\))?\]',s[:m.start()])
-  if t:
-   tmp=s[:m.start()].rsplit(t[-1],1)[1]
-   fns=re.findall(r'(?:async )?fn (\w+)\(',tmp)
-   if fns and fns[0]!=fn: print("nested",pkg,fn,fns[0],file=sys.stderr);fn=fns[0]
-  metrics[pkg][target].append([str(p),fn,k,m[1]])
-import subprocess as sp, os
+import sys,subprocess as sp
 groups=[
 'rk-informer rk-controller-manager rk-controller-runtime rk-apf rk-workqueue rk-scheduler rk-scheduler-core',
 'rk-kubelet rk-kubelet-streaming rk-volume-manager rk-volume-binding rk-projected rustkube-kubelet-rt',
@@ -28,36 +7,12 @@ groups=[
 'rk-crypto-kms rk-metrics-api rk-client-remote rustkube-rt rustkube-oci rk-apiserver',
 'rustkube-server-single']
 packages=groups[int(sys.argv[1])].split()
+targets={'rustkube-server-single': {'--lib': ['audit_log_write_syscalls_probe']}, 'rustkube-rt': {'--test alloc': ['crilog_write_path_allocs']}, 'rustkube-oci': {'--test unit_and_proptest': ['probe_gzip_layer_unpack_allocs', 'probe_manifest_and_config_decode_allocs']}, 'rustkube-kubelet-rt': {'--test alloc': ['probe_map_event_allocs', 'probe_relist_allocs']}, 'rk-workqueue': {'--test alloc': ['rate_limited_full_heap_zero_delay_allocs', 'rate_limiter_repeat_when_allocs', 'workqueue_add_get_done_cycle_allocs', 'workqueue_redirty_while_processing_allocs']}, 'rk-volume-manager': {'--lib': ['teardown_builtin_table_clone_probe'], '--test suite': ['mountinfo_parse_alloc_probe']}, 'rk-volume-binding': {'--lib': ['filter_work_probe']}, 'rk-ssa': {'--test patch': ['probe_apply_reapply_allocs', 'probe_field_set_allocs', 'probe_fields_v1_round_trip_allocs', 'probe_track_update_allocs']}, 'rk-schema': {'--lib': ['decode_path_tracking_alloc_probe']}, 'rk-scheduler': {'--test suite': ['probe_assigned_pod_status_update_allocs', 'probe_node_heartbeat_allocs', 'probe_pending_pod_status_update_allocs', 'probe_schedule_cycle_allocs']}, 'rk-scheduler-core': {'--lib': ['probe_included_evals', 'probe_ipa_score_probes', 'probe_namespace_label_lookups', 'probe_selector_evals']}, 'rk-proxy': {'--test suite': ['probe_model_compile_allocations', 'probe_model_diff_allocations', 'probe_reconcile_lister_compile_allocations', 'probe_reconcile_lister_refs_compile_allocations', 'probe_reconcile_target_clone_allocations']}, 'rk-proxy-nft': {'--test wire_stability': ['alloc_probe_normalize_ops', 'alloc_probe_pack_ops_1000', 'alloc_probe_split_transaction']}, 'rk-projected': {'--test suite': ['atomic_writer_noop_alloc_probe', 'atomic_writer_rotation_alloc_probe']}, 'rk-mvcc-cacher': {'--lib': ['probe_historical_pagination_overlay_deltas_visited', 'probe_pin_table_expire_examined', 'probe_upsert_min_key_clones']}, 'rk-metrics': {'--lib': ['bucket_index_comparisons_probe', 'push_ascii_capacity_checks_per_line_probe']}, 'rk-metrics-api': {'--test alloc': ['metadata_table_allocations', 'parse_allocations_per_scrape', 'pod_list_allocations', 'steady_state_scrape_round_allocations']}, 'rk-kubelet': {'--lib': ['pod_conditions_scan_steps_for_32_conditions', 'refresh_pull_update_clones_per_iteration'], '--test alloc': ['unchanged_pod_full_status_compute_allocations', 'unchanged_pod_memo_status_allocations']}, 'rk-kubelet-streaming': {'--test suite': ['logs_follow_poll_allocs_probe', 'logs_follow_timestamps_poll_allocs_probe', 'logs_snapshot_poll_allocs_probe']}, 'rk-informer': {'--test suite': ['relist_no_index_bytes_probe', 'selector_list_allocs_probe', 'watch_upsert_allocs_probe', 'watch_upsert_bytes_per_event_probe']}, 'rk-etcd-shim': {'--lib': ['probe_lease_for_key_rev_locks_without_leased_keys', 'probe_overlay_range_map_ops'], '--test integration': ['probe_entry_to_kv_buffer_copies']}, 'rk-dyndoc': {'--test alloc': ['dyndoc_arena_allocation_efficiency_gate']}, 'rk-dns-wire': {'--lib': ['probe_comp_seed_calls_deep_qname'], '--test alloc': ['probe_catalog_build_allocs_1000_records', 'probe_response_builder_new_allocs_deep_qname']}, 'rk-crypto-kms': {'--test alloc': ['secret_encrypt_decrypt_alloc_probe']}, 'rk-crd': {'--test alloc': ['cel_compile_allocation_probe', 'cel_validate_allocation_probe', 'conversion_allocation_probe', 'table_allocation_probe']}, 'rk-controller-runtime': {'--test runtime_suite': ['alloc_probe_reconcile_dispatch_string_keys', 'alloc_probe_startup_seed_and_reconcile', 'alloc_probe_watch_event_to_enqueue_steady_state']}, 'rk-controller-manager': {'--test alloc': ['hash_allocation_budgets', 'reconcile_allocation_probe', 'template_hash_map_allocs_probe', 'timer_schedule_unchanged_key_probe']}, 'rk-client-remote': {'--test alloc': ['remote_get_request_path_alloc_probe']}, 'rk-cel': {'--lib': ['probe_input_walk_nodes_aliased_extra_var', 'probe_input_walk_nodes_rule_set', 'probe_schema_field_lookups_object_eq'], '--test alloc': ['probe_embedded_resource_eq_allocs', 'probe_list_library_literal_allocs']}, 'rk-authz': {'--test alloc': ['probe_chain_decide_allocs', 'probe_sar_allowed_allocs', 'probe_sar_denied_allocs']}, 'rk-authz-eval': {'--lib': ['miss_heavy_authorize_prepare_probe'], '--test alloc': ['snapshot_build_only_allocs_and_retained_bytes_probe']}, 'rk-authn': {'--test alloc': ['probe_chain_sa_jwt_bearer_allocs', 'probe_x509_authenticate_single_ca_allocs', 'probe_x509_authenticate_three_ca_allocs']}, 'rk-apiserver': {'--test alloc': ['probe_dual_watch_on_live_allocs', 'probe_initial_merge_allocs', 'probe_watch_fan_out_allocs']}, 'rk-api-meta': {'--test proptest_meta': ['object_meta_validation_alloc_probe']}, 'rk-api-core': {'--test defaulting': ['pod_defaults_and_update_alloc_probe']}, 'rk-apf': {'--test alloc': ['acquire_future_sizes', 'borrowing_slow_path_allocs', 'queued_waiter_snapshot_pins', 'reject_429_path_allocs', 'request_path_allocs_exempt_and_limited_fast_path']}, 'rk-admission': {'--test alloc': ['cel_eval_allocations', 'pod_create_chain_allocations', 'pod_update_psa_allocations']}, 'rk-meta-soa': {'--lib': ['probe_index_key_ops_10k_lookups', 'probe_intern_10k_new_symbols_hash_calls', 'probe_intern_one_new_symbol_hash_calls', 'probe_memory_bytes_10k_rows']}}
 failed=[]
 for pkg in packages:
- if not metrics[pkg]:
-  failed.append(pkg+':missing');continue
- for target,probes in metrics[pkg].items():
-  for file,fn,k,var in probes:
-   p=Path(file)
-   s=p.read_text()
-   m=re.search(r'assert!\(\s*(\w+)\s*<=\s*'+k+r'\b',s)
-   p.write_text(s[:m.start()]+'eprintln!("R2 '+k+' {}", '+var+');\n'+s[m.start():])
-for pkg in packages:
- for target,probes in metrics[pkg].items():
-  cmd=['cargo','test','--locked','-p',pkg,*target.split(),'--no-run','--message-format=json-render-diagnostics']
-  print('Building',pkg,target,flush=True)
-  r=sp.run(cmd,stdout=sp.PIPE,text=True)
-  if r.returncode:
-   failed.append(pkg+':build');continue
-  files=[json.loads(line) for line in r.stdout.splitlines()]
-  exes=[x['executable'] for x in files if x.get('executable') and x['profile']['test']]
-  if len(exes)!=1:
-   print('bad executable count',exes);failed.append(pkg+':binary');continue
-  for i in range(3):
-   res=sp.run([exes[0],'--test-threads=1','--nocapture',*sorted(set(x[1] for x in probes))],capture_output=True,text=True,timeout=210)
-   out=res.stderr+'\n'+res.stdout
-   vals=re.findall(r'R2 (\w+)_BUDGET (\d+)',out)
-   for key,v in vals:
-    print('MEASURE',pkg,i,key,v,flush=True)
-   missing={x[2] for x in probes}-{key+'_BUDGET' for key,v in vals}
-   if missing or res.returncode:
-    print('Missing or failed',pkg,missing, res.returncode, out[-2000:],flush=True)
-    failed.append(pkg+':run');break
-print('FINISHED',packages,failed,flush=True)
+ for target,names in targets[pkg].items():
+  cmd=['cargo','nextest','run','--locked','-p',pkg,*target.split(),'--no-fail-fast','--',*names]
+  print('Running',pkg,target,flush=True)
+  if sp.run(cmd).returncode:failed.append(pkg+' '+target)
+print('Failures',failed,flush=True)
 sys.exit(bool(failed))

@@ -1,4 +1,4 @@
-name: Isolated round two allocation measurements
+name: Isolated performance regression checks
 on:
   workflow_dispatch:
     inputs:
@@ -14,7 +14,7 @@ on:
 permissions:
   contents: read
 jobs:
-  measure:
+  probes:
     strategy:
       fail-fast: false
       matrix:
@@ -38,7 +38,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           key: round2-${{ matrix.group }}
-      - name: Measure each probe three times
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Verify performance checks
         env:
           GROUP: ${{ matrix.group }}
           EXPECTED: ${{ inputs.ref }}
@@ -47,10 +50,28 @@ jobs:
           test "$(git rev-parse HEAD)" = "$EXPECTED"
           git rev-parse HEAD
           rustc -Vv
-          python3 -I "$RUNNER_TEMP/round2.py" "$GROUP" | tee "$RUNNER_TEMP/results"
-      - if: always()
-        uses: actions/upload-artifact@v4
+          python3 -I "$RUNNER_TEMP/round2.py" "$GROUP"
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
         with:
-          name: metrics-${{ matrix.group }}
-          path: ${{ runner.temp }}/results
-          retention-days: 14
+          persist-credentials: false
+          ref: ${{ inputs.ref }}
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        id: rust-cache
+        with:
+          key: perf-r2-lint
+      - name: Tier 1 lint, clippy and harness
+        env:
+          CI_CHECK_FMT: "1"
+          CI_TIER1_PART: lint
+          CARGO_BUILD_JOBS: "2"
+          CI_TIER1_MAX_SECS: "480"
+          CI_ENFORCE_BUDGET: ${{ steps.rust-cache.outputs.cache-hit == 'true' && '1' || '0' }}
+        run: ./scripts/ci-tier1.sh
+      - run: cargo clippy --locked -p rk-etcd-shim --all-targets -- -D warnings
