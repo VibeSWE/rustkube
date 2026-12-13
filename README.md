@@ -55,13 +55,39 @@ Use `./dev` for local development. With no arguments it builds `target/forge/deb
 ./scripts/verify-crate.sh rk-meta-soa
 ```
 
-Local builds, checks, tests and scoped checks use [Forge v0.2.0](https://github.com/0xtlt/forge/releases/tag/v0.2.0) with Rust 1.100.1 or 1.99.1, whichever is installed first in that order. `RUSTUP_TOOLCHAIN` selects one of them explicitly. Supported hosts are glibc Linux (x86-64 or ARM64) and Apple Silicon. If needed, install a toolchain with `rustup toolchain install 1.100.1 --component clippy,rustfmt`.
+Local builds, checks, tests and scoped checks use [Forge v0.2.0](https://github.com/0xtlt/forge/releases/tag/v0.2.0) with Rust 1.100.1 or 1.99.1, whichever is installed first in that order. `RUSTUP_TOOLCHAIN` selects one of them explicitly. Supported hosts are glibc Linux (x86-64 or ARM64) and Apple Silicon. On a fresh host or VM, run `./dev setup` once (details below).
 
 Forge never falls back silently. On another host or toolchain, or without a cached Forge in offline mode, `./dev` stops with the reason. Set `RUSTKUBE_DEV_TOOL=cargo` to use Cargo/LLVM for every command, for example `RUSTKUBE_DEV_TOOL=cargo ./scripts/verify-crate.sh rk-meta-soa`. Formatting, MSRV checks (`--msrv`), explicit `+toolchain` commands, CI and the release profiles keep using the regular Rust toolchain.
 
 On first use, `./dev` downloads the pinned archive from GitHub and verifies its SHA-256 and OpenSSH signature before extraction. It needs `curl`, `tar`, `ssh-keygen` and `sha256sum` or `shasum`. A failed verification stops the build. Worktrees share the installation and Forge's local store under `${XDG_CACHE_HOME:-$HOME/.cache}/rustkube/forge/`. An inherited `FORGE_HOME` holding Forge v0.2.0, or `RUSTKUBE_FORGE_HOME`, is used instead. `./dev` selects the backend for the active rustc, keeps the store local and requires Forge for all target code. Use `FORGE_VERBOSE=1 ./dev` to see cache hits.
 
 Forge runs in offline mode. Cargo can still fetch dependencies. Pass `--offline` or `--frozen` to prevent downloads.
+
+### Fresh hosts and VMs
+
+`./dev setup` prepares a host that has rustup but may lack a supported toolchain. It uses an installed Rust 1.100.1 or 1.99.1 (or the one `RUSTUP_TOOLCHAIN` names), otherwise installs Rust 1.100.1 with clippy and rustfmt through rustup, adds missing clippy or rustfmt components, then fetches and verifies Forge. `./dev setup --msrv` also installs Rust 1.87.0 for `verify-crate.sh --msrv`. Only `./dev setup` installs toolchains. It never changes the default toolchain or directory overrides, and stops instead of downloading with `--offline`, `CARGO_NET_OFFLINE=true` or `FORGE_OFFLINE=1`. It does nothing under `CI` or `RUSTKUBE_DEV_TOOL=cargo`. `CARGO_HOME` and `RUSTUP_HOME` are honored. Without rustup, put a supported `rustc` on `PATH`. On a host with no default toolchain, Cargo's own commands such as `./dev fmt` use the prepared toolchain. Formatting still uses the default toolchain wherever one exists, as CI does.
+
+Build and check in a `gboat` guest. The repository is at `/home/user/rustkube` or `/root/rustkube`, as `gboat-sync.sh` reports:
+
+```sh
+ID=$(./scripts/gboat-new.sh)
+./scripts/gboat-sync.sh "$ID"
+gboat exec "$ID" --timeout 600 -- 'cd /home/user/rustkube && ./dev setup && ./scripts/verify-crate.sh rk-wire'
+gboat exec "$ID" --timeout 600 -- 'cd /home/user/rustkube && ./dev release && tools/load-test/run.sh --duration 30'
+gboat rm "$ID"
+```
+
+Or benchmark a binary built on the host. The guest needs Python 3 but no Rust or Forge, and the binary must suit its CPU architecture and glibc:
+
+```sh
+./dev release
+gboat exec "$ID" --timeout 60 -- 'mkdir -p /tmp/rkbin'
+gboat scp target/forge-pgo/release/rustkube "$ID:/tmp/rkbin/rustkube"
+gboat scp target/forge-pgo/release/rustkube.build.json "$ID:/tmp/rkbin/rustkube.build.json"
+gboat exec "$ID" --timeout 600 -- 'cd /home/user/rustkube && tools/load-test/run.sh --bin-dir /tmp/rkbin --duration 30'
+```
+
+`rk-colab-job <commit> crate-test|verify-crate` runs `./dev setup` and then `./dev` on commits that provide it, and records `dev_tool` in its results. Older commits and the other Colab modes keep using the runtime's stable Cargo.
 
 ### Benchmark builds
 

@@ -18,8 +18,9 @@ rustfmt and xtask ci-fast only once):
      (falls back to `./dev test --locked -p <pkg1> ...` if cargo-nextest is absent)
   5. [--msrv] rustup run 1.87.0 cargo check --locked -p <pkg1> ... --all-targets
 
-./dev uses Forge and stops if it cannot run. Set RUSTKUBE_DEV_TOOL=cargo to use
-Cargo/LLVM throughout (for example on gboat VMs without Rust 1.100.1 or 1.99.1).
+./dev uses Forge and stops if it cannot run. On a fresh host or VM, run
+`./dev setup` once (`./dev setup --msrv` for --msrv). Set RUSTKUBE_DEV_TOOL=cargo
+to use Cargo/LLVM throughout instead.
 
 Options:
   --msrv      Also verify MSRV 1.87.0 compilation for the packages (--all-targets)
@@ -112,6 +113,13 @@ configure_incremental_inner_loop() {
         export CARGO_INCREMENTAL=1
     fi
 }
+
+# Fail before the slow steps when the MSRV toolchain is missing; never auto-install it here.
+if [[ "$check_msrv" == "1" ]] && rustup --version >/dev/null 2>&1 \
+    && ! RUSTUP_AUTO_INSTALL=0 rustup which --toolchain 1.87.0 cargo >/dev/null 2>&1; then
+    echo "ERROR: Rust 1.87.0 is not installed. Run ./dev setup --msrv (or rustup toolchain install 1.87.0)." >&2
+    exit 1
+fi
 
 configure_fast_linker
 configure_incremental_inner_loop

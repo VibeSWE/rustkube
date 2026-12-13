@@ -3,6 +3,9 @@
 #
 #   ./dev [cargo-command ...]   Forge v0.2.0 for local builds, checks and tests
 #   ./dev release [z|mixed]     Forge native PGO multicall binary for local/VM benchmarks
+#   ./dev setup [--msrv] [--offline]
+#                               prepare a fresh host or VM: select or install (rustup) a
+#                               supported Rust with clippy and rustfmt, and fetch Forge
 #
 # RUSTKUBE_DEV_TOOL=cargo selects Cargo/LLVM for every command. Forge never
 # falls back to Cargo or LLVM silently: when it cannot run, ./dev stops.
@@ -22,7 +25,7 @@ if (( $# == 0 )); then
 fi
 case "$1" in
     -h|--help|help)
-        sed -n '2,8p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
         exit 0 ;;
     xtask)
         # Expand the alias so Forge sees the compilation, and lock it on both paths.
@@ -46,6 +49,61 @@ if [[ ${CI:-false} != false && ${CI:-} != 0 ]]; then
     tool=cargo
 fi
 
+setup=0
+msrv=0
+if [[ $1 == setup ]]; then
+    shift
+    for arg in "$@"; do
+        case "$arg" in
+            --msrv) msrv=1 ;;
+            --offline) export CARGO_NET_OFFLINE=true ;;
+            *) die "usage: ./dev setup [--msrv] [--offline]" ;;
+        esac
+    done
+    if [[ $tool == cargo ]]; then
+        note "Cargo/LLVM is selected (RUSTKUBE_DEV_TOOL=cargo or CI): nothing to set up"
+        exit 0
+    fi
+    setup=1
+    set -- setup
+fi
+
+# Respect a caller's offline setting even before the first install.
+case "${FORGE_OFFLINE:-}" in
+    ''|0|false|off|no) ;;
+    *) export CARGO_NET_OFFLINE=true ;;
+esac
+
+installed() { RUSTUP_AUTO_INSTALL=0 rustup which --toolchain "$1" "${2:-rustc}" >/dev/null 2>&1; }
+offline() { [[ ${CARGO_NET_OFFLINE:-} == true || ${CARGO_NET_OFFLINE:-} == 1 ]]; }
+# Cargo's own commands use the default toolchain. A host prepared only by
+# ./dev setup may have none: use the supported toolchain instead of failing.
+cargo_own() {
+    if [[ -z ${RUSTUP_TOOLCHAIN:-} && ${1:-} != +* ]] \
+        && ! RUSTUP_AUTO_INSTALL=0 cargo --version >/dev/null 2>&1 \
+        && rustup --version >/dev/null 2>&1; then
+        for candidate in "${toolchains[@]}"; do
+            if installed "$candidate"; then
+                note "no usable default Rust toolchain; using $candidate for cargo ${1:-}"
+                export RUSTUP_TOOLCHAIN=$candidate
+                break
+            fi
+        done
+    fi
+    exec cargo "$@"
+}
+# Only ./dev setup installs anything with rustup, and only named toolchains:
+# the default toolchain and directory overrides stay as they are.
+rustup_install() {
+    local toolchain=$1
+    shift
+    if offline; then
+        die "Rust $toolchain is not installed and offline mode was requested. Run ./dev setup online."
+    fi
+    note "installing Rust $toolchain with rustup (default toolchain and overrides unchanged)"
+    rustup toolchain install "$toolchain" --profile minimal --no-self-update "$@" >&2
+}
+
 if [[ $1 == release ]]; then
     if [[ $tool == cargo ]]; then
         # The LLVM control: the regular release profile at Cargo's usual path.
@@ -56,25 +114,25 @@ if [[ $1 == release ]]; then
     fi
 elif [[ $tool == cargo ]]; then
     exec cargo "$@"
-else
+elif [[ $setup == 0 ]]; then
     # Only opt in known development commands. Formatting, publishing,
     # benchmarks and other commands are Cargo's own.
     case "$1" in
         build|b|run|r|check|c|test|t|clippy|nextest|doc|d|rustdoc|rustc|fix) ;;
-        *) exec cargo "$@" ;;
+        *) cargo_own "$@" ;;
     esac
     for arg in "$@"; do
         case "$arg" in
             --) break ;;
             --release|--profile|--profile=*|--cargo-profile|--cargo-profile=*)
                 note "release and custom profiles use Cargo/LLVM. Use ./dev release for the Forge PGO binary."
-                exec cargo "$@" ;;
+                cargo_own "$@" ;;
             --offline|--frozen) export CARGO_NET_OFFLINE=true ;;
         esac
         # Cargo also accepts clustered short flags such as -qr and -rv.
         if [[ $arg =~ ^-[qv]*r ]]; then
             note "release and custom profiles use Cargo/LLVM. Use ./dev release for the Forge PGO binary."
-            exec cargo "$@"
+            cargo_own "$@"
         fi
     done
 fi
@@ -88,12 +146,30 @@ if [[ -n ${RUSTUP_TOOLCHAIN:-} ]]; then
     esac
 elif rustup --version >/dev/null 2>&1; then
     for candidate in "${toolchains[@]}"; do
-        if RUSTUP_AUTO_INSTALL=0 rustup which --toolchain "$candidate" rustc >/dev/null 2>&1; then
+        if installed "$candidate"; then
             export RUSTUP_TOOLCHAIN=$candidate
             break
         fi
     done
-    [[ -n ${RUSTUP_TOOLCHAIN:-} ]] || die "Forge needs Rust ${toolchains[*]}. Run: rustup toolchain install ${toolchains[0]} --component clippy,rustfmt. Or use RUSTKUBE_DEV_TOOL=cargo."
+    if [[ -z ${RUSTUP_TOOLCHAIN:-} && $setup == 1 ]]; then
+        rustup_install "${toolchains[0]}" --component clippy,rustfmt
+        export RUSTUP_TOOLCHAIN=${toolchains[0]}
+    fi
+    [[ -n ${RUSTUP_TOOLCHAIN:-} ]] || die "Forge needs Rust ${toolchains[*]}. Run ./dev setup (or rustup toolchain install ${toolchains[0]} --component clippy,rustfmt), or use RUSTKUBE_DEV_TOOL=cargo."
+elif [[ $setup == 1 && $msrv == 1 ]]; then
+    die "./dev setup --msrv needs rustup to install Rust 1.87.0"
+fi
+if [[ $setup == 1 ]] && rustup --version >/dev/null 2>&1; then
+    if [[ -n ${RUSTUP_TOOLCHAIN:-} ]] && ! installed "$RUSTUP_TOOLCHAIN"; then
+        rustup_install "$RUSTUP_TOOLCHAIN" --component clippy,rustfmt
+    fi
+    if ! installed "$RUSTUP_TOOLCHAIN" cargo-clippy || ! installed "$RUSTUP_TOOLCHAIN" rustfmt; then
+        offline && die "Rust $RUSTUP_TOOLCHAIN lacks clippy or rustfmt and offline mode was requested"
+        rustup component add --toolchain "$RUSTUP_TOOLCHAIN" clippy rustfmt >&2
+    fi
+    if (( msrv == 1 )) && ! installed 1.87.0; then
+        rustup_install 1.87.0
+    fi
 fi
 compiler=$(rustc -vV)
 release=$(sed -n 's/^release: //p' <<<"$compiler")
@@ -106,14 +182,6 @@ case "$host" in
     x86_64-unknown-linux-gnu|aarch64-unknown-linux-gnu|aarch64-apple-darwin) ;;
     *) die "Forge $forge_version has no pinned build for $host. Use RUSTKUBE_DEV_TOOL=cargo." ;;
 esac
-
-# Respect a caller's offline setting even before the first install.
-case "${FORGE_OFFLINE:-}" in
-    ''|0|false|off|no) ;;
-    *) export CARGO_NET_OFFLINE=true ;;
-esac
-offline=0
-if [[ ${CARGO_NET_OFFLINE:-} == true || ${CARGO_NET_OFFLINE:-} == 1 ]]; then offline=1; fi
 
 pinned() { # A Forge home holding the pinned release.
     [[ -x $1/bin/forge ]] || return 1
@@ -133,7 +201,12 @@ else
     if [[ $cache != /* ]]; then cache=$HOME/.cache; fi
     forge_home="$cache/rustkube/forge/$forge_version/$host"
     if ! pinned "$forge_home"; then
-        (( offline == 0 )) || die "Forge $forge_version is not cached and offline mode was requested. Run ./dev once online, or use RUSTKUBE_DEV_TOOL=cargo."
+        if offline; then
+            die "Forge $forge_version is not cached and offline mode was requested. Run ./dev setup online, or use RUSTKUBE_DEV_TOOL=cargo."
+        fi
+        for need in curl ssh-keygen tar; do
+            command -v "$need" >/dev/null 2>&1 || die "installing Forge needs $need on PATH"
+        done
         FORGE_HOME="$forge_home" bash "$root/scripts/install-forge.sh" "$forge_version" "$host"
     fi
 fi
@@ -148,6 +221,12 @@ if [[ ! -f $backend && $release == "${toolchains[0]}" ]]; then
     backend=$forge_home/backend/$plugin
 fi
 [[ -f $backend ]] || die "Forge in $forge_home has no backend for Rust $release"
+if [[ $setup == 1 ]]; then
+    note "ready: Forge $forge_version in $forge_home for Rust $release on $host"
+    note "next: ./dev check, ./scripts/verify-crate.sh <pkg>, ./dev release [mixed] (needs python3)"
+    rustc -V # The last line names the toolchain ./dev selects.
+    exit 0
+fi
 
 # Keep Forge's store local and separate from the release target directory.
 # Cargo may still fetch dependencies unless the caller requested offline mode.
