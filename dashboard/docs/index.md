@@ -9,10 +9,12 @@ Kubernetes.
 RustKube targets Linux nodes with cgroup v2, from a single edge box to a 3-node
 HA control plane on modest hardware.
 
-> **Status: pre-1.0.** Upstream conformance currently runs at **461 of 462**
-> specs in iteration runs. The checked-in ratchet ledger has no qualifying
-> passes yet, and there is no tagged release. Treat this documentation as
-> describing a moving target.
+> **Prerelease.** The Linux amd64 GNU package in
+> [v0.0.1-rc.1](https://github.com/VibeSWE/rustkube/releases/tag/v0.0.1-rc.1)
+> passed all 462 Kubernetes v1.37.3 conformance tests twice on fresh two-node
+> clusters. The [release proof](https://github.com/VibeSWE/rustkube/releases/download/v0.0.1-rc.1/rustkube-v0.0.1-rc.1-conformance.zip)
+> includes both serial reports and the tested package. The ledger records all
+> 462 passes. CNCF certification is a separate process.
 
 ## Why another Kubernetes?
 
