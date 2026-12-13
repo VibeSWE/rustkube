@@ -89,6 +89,11 @@
 #   Orphaned jobs get a result.json with "orphaned": true and "released_by" (guard/reaper/
 #   runtime) plus job.log.salvaged / watchdog.log.salvaged when the runtime was still reachable.
 #
+# Development toolchain: on commits whose ./dev offers `./dev setup`, crate-test and verify-crate
+# run `./dev setup` (pinned Forge and a supported Rust, beside the runtime's default stable) and
+# then ./dev, building in target/forge/. Older commits, release-*, workspace-test and ci-tier1 keep
+# the runtime's stable Cargo. summary.json/result.json record "dev_tool" (forge|cargo) for them.
+#
 # Colab runtimes CANNOT run RustKube live gates: no cgroup delegation (cgroupfs is
 # read-only), no /dev/kvm, no /dev/net/tun; it is a container. Use the test VMs / gboat.
 set -uo pipefail
@@ -449,6 +454,7 @@ for p in glob.glob(os.path.join(cache, 'rkc-*', 'result.json')):
     if d.get('cached_from') or d.get('commit') != commit or d.get('mode') != mode or d.get('args', []) != args: continue
     if d.get('status') not in ('passed', 'failed'): continue
     if d.get('profile', 'release') != profile: continue
+    if mode in ('crate-test', 'verify-crate') and 'dev_tool' not in d: continue  # from before ./dev setup
     if cold == '1' and int(d.get('cold', 1)) != 1: continue  # results from before warm runtimes were cold builds
     if best is None or m > best[0]: best = (m, d)
 if best:
@@ -517,9 +523,9 @@ finish() {
   total=$(awk '/MemTotal/{print $2}' /proc/meminfo)
   peak=$(cat /sys/fs/cgroup/memory.peak 2>/dev/null || echo null)
   oom=$( (dmesg 2>/dev/null || true) | grep -ci 'out of memory\|oom-kill' || true)
-  python3 - "$OUT" "$MODE" "$COMMIT" "$rc" "$(( $(date +%s) - T0 ))" "$minavail" "$total" "$peak" "$oom" "$(nproc)" "$(rustc -V 2>/dev/null)" <<'PY'
+  python3 - "$OUT" "$MODE" "$COMMIT" "$rc" "$(( $(date +%s) - T0 ))" "$minavail" "$total" "$peak" "$oom" "$(nproc)" "${RKJOB_RUSTC:-$(rustc -V 2>/dev/null)}" "${RKJOB_DEV:-}" <<'PY'
 import json, sys, os
-out, mode, commit, rc, secs, minavail, total, peak, oom, ncpu, rustc = sys.argv[1:]
+out, mode, commit, rc, secs, minavail, total, peak, oom, ncpu, rustc, dev_tool = sys.argv[1:]
 steps = []
 for line in open(os.path.join(out, "steps.tsv")):
     n, r, s = line.rstrip("\n").split("\t"); steps.append({"step": n, "rc": int(r), "secs": int(s)})
@@ -527,6 +533,8 @@ d = {"mode": mode, "commit": commit, "rc": int(rc), "remote_secs": int(secs), "s
      "nproc": int(ncpu), "rustc": rustc, "mem_total_kb": int(total),
      "mem_min_available_kb": int(minavail) if minavail else None,
      "cgroup_memory_peak_bytes": None if peak == "null" else int(peak), "kernel_oom_events": int(oom)}
+if dev_tool:
+    d["dev_tool"] = dev_tool
 jp = os.path.join(out, "junit.xml")
 if os.path.exists(jp):
     import xml.etree.ElementTree as ET
@@ -591,12 +599,30 @@ fetch_src() {
   [ -z "$(git status --porcelain)" ] || { echo "worktree not clean after checkout"; git status --short | head; return 1; }
   # Outputs that must never leak from an earlier job: nextest JUnit, and the release binaries
   # whose mere presence makes ci-tier1 run its size check (cargo re-links them when needed).
-  rm -f target/nextest/default/junit.xml target/release/rustkube target/release/rustkube-agent
+  rm -f target/nextest/default/junit.xml target/forge/nextest/default/junit.xml target/release/rustkube target/release/rustkube-agent
   git log -1 --format='HEAD %H %s'
   # JUnit for nextest (default profile) — only in this throwaway checkout.
   printf '\n[profile.default.junit]\npath = "junit.xml"\n' >> .config/nextest.toml
 }
-collect_junit() { [ -f target/nextest/default/junit.xml ] && cp target/nextest/default/junit.xml "$OUT/junit.xml"; true; }
+collect_junit() {
+  # Nextest can use its standard report directory even when Forge built the tests.
+  # fetch_src removes both reports before each job, including on warm checkouts.
+  local j=target/nextest/default/junit.xml forge_j=target/forge/nextest/default/junit.xml
+  if [[ ${RKJOB_DEV:-} == forge && -f "$forge_j" ]]; then j=$forge_j; fi
+  [ -f "$j" ] && cp "$j" "$OUT/junit.xml"; true
+}
+# crate-test/verify-crate: Forge through ./dev on commits that offer `./dev setup`, else stable Cargo.
+dev_tool() {
+  case "$MODE" in crate-test|verify-crate) ;; *) return 0 ;; esac
+  RKJOB_DEV=cargo; DEV=(cargo)
+  if [ -x dev ] && grep -q '^#   \./dev setup' dev; then RKJOB_DEV=forge; DEV=(./dev); fi
+  echo "[rkjob] development tool: $RKJOB_DEV"
+}
+dev_setup() {
+  command -v ssh-keygen >/dev/null || timeout 300 bash -c 'apt-get update -qq && apt-get install -y -qq openssh-client >/dev/null' || return 1
+  local a=(); for x in "$@"; do [ "$x" = --msrv ] && a=(--msrv); done
+  RKJOB_RUSTC=$(./dev setup "${a[@]}" | tail -1) && [ -n "$RKJOB_RUSTC" ] && echo "$RKJOB_RUSTC"
+}
 PDIR=${RKJOB_PROFILE:-release}; PFLAG=(--release); [ "$PDIR" = release ] || PFLAG=(--profile "$PDIR")
 EXCL=(--exclude rk-etcd-shim --exclude rk-raft-spike --exclude rk-apigen-spike --exclude rk-runtime-spike --exclude rk-wal-spike --exclude rk-proxy-spike)
 run_mode() {
@@ -611,8 +637,8 @@ run_mode() {
       step "nextest workspace" cargo nextest run --locked --no-fail-fast --workspace "${EXCL[@]}"; local r=$?; collect_junit; return $r ;;
     crate-test)
       local pf=(); for c in "$@"; do pf+=(-p "$c"); done
-      step "nextest ${*}" cargo nextest run --locked --no-fail-fast "${pf[@]}"; local r=$?; collect_junit
-      step "doctests ${*}" cargo test --doc --locked "${pf[@]}"; local r2=$?
+      step "nextest ${*}" "${DEV[@]}" nextest run --locked --no-fail-fast "${pf[@]}"; local r=$?; collect_junit
+      step "doctests ${*}" "${DEV[@]}" test --doc --locked "${pf[@]}"; local r2=$?
       [ $r -eq 0 ] && [ $r2 -eq 0 ] ;;
     verify-crate)
       step "scripts/verify-crate.sh ${*}" ./scripts/verify-crate.sh "$@"; local r=$?; collect_junit; return $r ;;
@@ -624,6 +650,8 @@ main() {
   echo "[rkjob] $(date -u +%FT%TZ) mode=$MODE commit=$COMMIT nproc=$(nproc) mem=$(free -g | awk '/Mem:/{print $2}')G"
   step setup setup_tools || return 3
   step fetch-source fetch_src || return 3
+  dev_tool
+  if [ "${RKJOB_DEV:-}" = forge ]; then step dev-setup dev_setup "$@" || return 3; fi
   # Use clang+mold when present (repo scripts do the same).
   if [[ "$MODE" != release-* ]] && command -v clang >/dev/null && command -v mold >/dev/null; then
     export CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=clang RUSTFLAGS="-C link-arg=-fuse-ld=mold"
@@ -768,7 +796,7 @@ cleanup() {
   after=$(balance 2>/dev/null || true)
   if [ -n "$UNITS_BEFORE" ] && [ -n "$after" ]; then units=$(awk -v a="$UNITS_BEFORE" -v b="$after" 'BEGIN{printf "%.2f", a-b}'); fi
   local extra="{}"
-  [ -f "$OUT/summary.json" ] && extra=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps({k:d[k] for k in ("rc","remote_secs","junit","binary","mem_min_available_kb","cgroup_memory_peak_bytes","kernel_oom_events","rustc") if k in d}))' "$OUT/summary.json" 2>/dev/null || echo '{}')
+  [ -f "$OUT/summary.json" ] && extra=$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps({k:d[k] for k in ("rc","remote_secs","junit","binary","mem_min_available_kb","cgroup_memory_peak_bytes","kernel_oom_events","rustc","dev_tool") if k in d}))' "$OUT/summary.json" 2>/dev/null || echo '{}')
   python3 -c 'import json,sys
 a=sys.argv
 d={"job_id":a[1],"commit":a[2],"mode":a[3],"args":a[4].split() if a[4] else [],"status":a[5],"wall_secs":int(a[6]),

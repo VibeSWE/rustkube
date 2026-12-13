@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import hashlib
 import pathlib
 import unittest
 import contextlib
@@ -112,6 +113,24 @@ class HarnessTests(unittest.TestCase):
             with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as cm:
                 lt.main([option, value])
             self.assertEqual(cm.exception.code, 2)
+
+    def test_prebuilt_control_and_forge_metadata(self) -> None:
+        with tempfile.TemporaryDirectory() as d:
+            binary = pathlib.Path(d) / "rustkube"
+            binary.write_bytes(b"known binary")
+            digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+            self.assertEqual(lt.identify_build(binary), {"sha256": digest})
+            manifest = binary.with_name("rustkube.build.json")
+            meta = {"sha256": digest, "policy": "mixed", "revision": "abc", "tool": "forge"}
+            manifest.write_text(json.dumps({**meta, "run_dir": "/private/build/dir"}))
+            self.assertEqual(lt.identify_build(binary), meta)
+            binary.write_bytes(b"different binary")
+            with self.assertRaisesRegex(lt.GateError, "does not match"):
+                lt.identify_build(binary)
+            for invalid in ("{", "null", "{}"):
+                manifest.write_text(invalid)
+                with self.assertRaises(lt.GateError):
+                    lt.identify_build(binary)
 
     def test_missing_binary_produces_report_and_cargo_layout_works(self) -> None:
         with tempfile.TemporaryDirectory() as d:

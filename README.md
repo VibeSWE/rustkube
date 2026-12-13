@@ -75,6 +75,69 @@ python3 -IB tools/certify/proof.py verify --commit "$COMMIT" "$proof"
 
 Both bundles include the package in `candidate/`, both original e2e reports, gate results in `qualification/proof.json`, and a proposed ledger in `qualification/ledger-proposed.toml`. Review the four files under `second/v1.37/rustkube/` and confirm the vendor matches the signed CNCF participation form before submitting them. Ledger promotion and CNCF approval are separate steps. The amd64 proof covers that package only. Check each target's qualification report for remaining release gates.
 
+## Development
+
+Use `./dev` for local and VM development. It runs [Forge v0.2.0](https://github.com/0xtlt/forge/releases/tag/v0.2.0) with the workspace lockfile for the default build. Its default output is `target/forge/debug/rustkube`.
+
+```sh
+./dev setup                     # once on a fresh host with rustup
+./dev                           # build the multicall binary
+./dev run --locked -p rustkube -- --help
+./dev check --locked -p rk-meta-soa
+./dev test --locked -p rk-meta-soa
+./dev bench --locked -p rk-meta-soa --no-run
+./dev xtask ci-fast
+./scripts/verify-crate.sh rk-meta-soa
+```
+
+Forge supports glibc Linux on x86-64 and ARM64, and Apple Silicon. The wrapper prefers installed Rust 1.100.1, then 1.99.1. Set `RUSTUP_TOOLCHAIN=1.99.1` to reproduce the original measurements. With rustup, `./dev setup` adds a supported toolchain, Clippy and rustfmt if needed. Add `--msrv` for Rust 1.87.0 and `./scripts/verify-crate.sh rk-meta-soa --msrv`. Setup preserves existing defaults and directory overrides. On a new installation, rustup can select its first toolchain as the default.
+
+The first Forge command downloads a pinned archive and verifies its SHA-256 and OpenSSH signature before extraction. It needs `curl`, `tar`, `ssh-keygen` and either `sha256sum` or `shasum`. Worktrees share the installation and local cache under `${XDG_CACHE_HOME:-$HOME/.cache}/rustkube/forge/`. To use an existing v0.2.0 installation, specify `RUSTKUBE_FORGE_HOME` or `FORGE_HOME`. Use `FORGE_VERBOSE=1 ./dev` to see cache hits. Cargo can download dependencies. Use `--offline` with a populated cache.
+
+If Forge cannot run, the command stops. For a Cargo/LLVM control, prefix the command with `RUSTKUBE_DEV_TOOL=cargo`. Bare Cargo, formatting, explicit `+toolchain`, `--release` or `--profile` arguments, MSRV, CI, release candidates, conformance and size gates keep their existing tools and profiles.
+
+### Local and VM benchmarks
+
+```sh
+tools/load-test/run.sh --duration 30 --concurrency 8       # build z and measure
+tools/load-test/run.sh --bin-dir target/forge-pgo/release --duration 30  # repeat without rebuilding
+./dev release                   # build z without measuring
+./dev release mixed             # prioritize import speed
+RUSTKUBE_DEV_TOOL=cargo ./dev release   # Cargo/LLVM control in target/release/
+```
+
+`./dev release` uses Forge's native profile-guided optimization (PGO) with `opt-level = "z"` and preserves the hot crates' level 3 overrides. The optional `mixed` mode also sets level 3 for `rustkube`, `serde_json`, `rk-api-meta`, `bytes` and `rk-ssa`. Training runs a dry import and a loopback ConfigMap load test. The second pass reuses the libraries and recompiles only the executable. Use independent workloads to confirm any throughput improvement.
+
+The latest build and its metadata are `target/forge-pgo/release/rustkube` and `rustkube.build.json` in the same directory. Load tests record the binary's SHA-256 and check it against the metadata when present. Set `RK_LOAD_TEST_BUILD=forge-mixed` or `RK_LOAD_TEST_BUILD=cargo` to select another build. Allow about 2 GiB of temporary space. Logs, profiles and results stay under `target/forge-pgo/runs/`. Use `./dev release --out NEW_DIR` to keep intermediate builds too.
+
+At revision `05b7a7fde` on x86-64 with Rust 1.99.1 and four jobs, `z` took about five minutes including training and produced a 47.9 MiB binary. Cargo/LLVM took about 13 minutes and produced 50.8 MiB. ConfigMap imports took 8% longer with `z` and 9% less time with `mixed` than with Cargo/LLVM. The `mixed` binary was 59.0 MiB.
+
+### Benchmark on a disposable VM
+
+To build inside a fresh gboat guest, use the checkout path printed by `gboat-sync.sh`. The example assumes `/home/user/rustkube`. Some images use `/root/rustkube`.
+
+```sh
+(
+  set -e
+  ID=$(./scripts/gboat-new.sh)
+  trap 'gboat rm "$ID"' EXIT
+  ./scripts/gboat-sync.sh "$ID"
+  gboat exec "$ID" --timeout 600 -- 'cd /home/user/rustkube && ./dev setup && ./scripts/verify-crate.sh rk-wire'
+  gboat exec "$ID" --timeout 600 -- 'cd /home/user/rustkube && tools/load-test/run.sh --duration 30'
+)
+```
+
+To measure a host build in a synced guest, replace both `gboat exec` lines above with the following commands. Run `./dev release` on the host before starting the VM. The guest needs Python 3, a compatible CPU and a compatible glibc.
+
+```sh
+gboat exec "$ID" --timeout 60 -- 'mkdir -p /tmp/rkbin'
+gboat scp target/forge-pgo/release/rustkube "$ID:/tmp/rkbin/rustkube"
+gboat scp target/forge-pgo/release/rustkube.build.json "$ID:/tmp/rkbin/rustkube.build.json"
+gboat exec "$ID" --timeout 60 -- 'cd /home/user/rustkube && tools/load-test/run.sh --bin-dir /tmp/rkbin --duration 30'
+```
+
+The Colab `crate-test` and `verify-crate` jobs use Forge on revisions that provide `./dev setup` and report `dev_tool`. Older revisions and the release, workspace and CI jobs retain the runtime's stable Cargo.
+
 ## Architecture Documentation
 Synthesized from 30 independent architectural RFCs (10 tracks × 3 models: Gemini 4 Neon, Claude Fable 5.2, GPT-6.2 Astra):
 
