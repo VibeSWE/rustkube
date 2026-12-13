@@ -782,6 +782,32 @@ pub fn safe_encode_string(s: &str) -> String {
         .collect()
 }
 
+/// Upstream `rand.SafeEncodeString(fmt.Sprint(v))` without an intermediate
+/// decimal `String` or growth reallocations (exactly one output allocation).
+#[must_use]
+pub(crate) fn safe_encode_u32(mut v: u32) -> String {
+    let mut digits = [0_u8; 10];
+    let mut pos = digits.len();
+    loop {
+        pos -= 1;
+        let d = u8::try_from(v % 10).unwrap_or(0);
+        v /= 10;
+        if let Some(slot) = digits.get_mut(pos) {
+            *slot = b'0' + d;
+        }
+        if v == 0 {
+            break;
+        }
+    }
+    let slice = digits.get(pos..).unwrap_or_default();
+    let mut out = String::with_capacity(slice.len());
+    for &b in slice {
+        let idx = usize::from(b) % SAFE_ALPHANUMS.len();
+        out.push(SAFE_ALPHANUMS.get(idx).map_or('b', |&c| char::from(c)));
+    }
+    out
+}
+
 /// FNV-1a 32-bit (`hash/fnv.New32a`).
 #[must_use]
 pub fn fnv32a(chunks: &[&[u8]]) -> u32 {
