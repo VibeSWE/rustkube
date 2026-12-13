@@ -3535,11 +3535,13 @@ async fn relist_incremental_soa_tracks_selectors_turnover_and_shrink() {
     let (w1_tx, w1_rx) = MockWatchStream::pair();
     let (w2_tx, w2_rx) = MockWatchStream::pair();
     let (w3_tx, w3_rx) = MockWatchStream::pair();
-    let (_w4_tx, w4_rx) = MockWatchStream::pair();
+    let (w4_tx, w4_rx) = MockWatchStream::pair();
+    let (_w5_tx, w5_rx) = MockWatchStream::pair();
     mock.enqueue_watch(w1_rx);
     mock.enqueue_watch(w2_rx);
     mock.enqueue_watch(w3_rx);
     mock.enqueue_watch(w4_rx);
+    mock.enqueue_watch(w5_rx);
 
     let (cfg, _clock) = fast_config();
     let informer = SharedIndexInformer::<TestPod>::new(cfg).expect("informer");
@@ -3681,35 +3683,38 @@ async fn relist_incremental_soa_tracks_selectors_turnover_and_shrink() {
         stats_at_peak.soa_live_symbols
     );
 
-    // Relist #3: >4x shrink (512 -> 4) triggers rebuild fallback so SoA memory shrinks.
-    for i in 4..512usize {
-        mock.delete(
-            &ctx,
-            &ObjectRef::namespaced(TestPod::gvr(), "default", format!("turn-{i:04}")),
-            &DeleteOptions::default(),
-        )
-        .await
-        .expect("delete shrink");
-    }
-    let relist3_target = lister.relist_generation() + 1;
-    w3_tx.push_event(ClientWatchEvent::error(Status::expired("relist 3")));
-    for _ in 0..500 {
-        if lister.relist_generation() >= relist3_target {
-            break;
+    // Neither individual relist drops more than 4x. Together they must
+    // release the row storage allocated at the 512-object peak.
+    for (tx, start, end) in [(w3_tx, 128, 512), (w4_tx, 32, 128)] {
+        for i in start..end {
+            mock.delete(
+                &ctx,
+                &ObjectRef::namespaced(TestPod::gvr(), "default", format!("turn-{i:04}")),
+                &DeleteOptions::default(),
+            )
+            .await
+            .expect("delete shrink");
         }
-        tokio::task::yield_now().await;
+        let target = lister.relist_generation() + 1;
+        tx.push_event(ClientWatchEvent::error(Status::expired("shrink")));
+        for _ in 0..500 {
+            if lister.relist_generation() >= target {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(lister.relist_generation(), target);
+        assert_eq!(
+            lister
+                .list_by_selector(&LabelSelector::parse("wave=two").unwrap())
+                .len(),
+            start
+        );
     }
-    assert_eq!(lister.relist_generation(), relist3_target);
-    assert_eq!(
-        lister
-            .list_by_selector(&LabelSelector::parse("wave=two").unwrap())
-            .len(),
-        4
-    );
     let stats_after_shrink = informer.stats();
     assert!(
         stats_after_shrink.soa_memory_bytes < stats_at_peak.soa_memory_bytes / 2,
-        "expected SoA memory to shrink on 512 -> 4 relist: before={}, after={}",
+        "expected SoA memory to shrink on 512 -> 128 -> 32 relists: before={}, after={}",
         stats_at_peak.soa_memory_bytes,
         stats_after_shrink.soa_memory_bytes
     );

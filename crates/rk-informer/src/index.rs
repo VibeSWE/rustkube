@@ -306,9 +306,9 @@ fn remove_from_reverse(reverse: &mut SnapshotReverseIndex, key: &ObjectKey, vals
 /// Minimum symbol growth / removals before triggering an epoch mark-and-sweep pass.
 const SWEEP_EVERY: usize = 1024;
 
-/// Minimum previous row count before a >4x contraction on relist triggers a full
+/// Minimum peak row count before a >4x contraction on relist triggers a full
 /// `HotMetaTable` / `SymbolTable` rebuild to release excess capacity.
-const REBUILD_SHRINK_MIN_PREV: usize = 256;
+const REBUILD_SHRINK_MIN_PEAK: usize = 256;
 
 /// Single-type `rk-meta-soa` metadata index for Bloom-accelerated label selection
 /// with bounded epoch-swept symbol reclamation.
@@ -317,6 +317,8 @@ pub(crate) struct SoaMetaIndex {
     table: HotMetaTable,
     sweep_at: usize,
     removals_since_sweep: usize,
+    // A sweep reclaims symbols but retains the table's row capacity.
+    peak_before_removal: usize,
 }
 
 impl SoaMetaIndex {
@@ -328,6 +330,7 @@ impl SoaMetaIndex {
             table: HotMetaTable::new(),
             sweep_at,
             removals_since_sweep: 0,
+            peak_before_removal: 0,
         }
     }
 
@@ -399,7 +402,9 @@ impl SoaMetaIndex {
     }
 
     fn remove_meta_no_sweep(&mut self, ns: &str, name: &str) -> bool {
+        let before = self.table.len();
         if self.table.remove(&self.syms, 0, ns, name).is_some() {
+            self.peak_before_removal = self.peak_before_removal.max(before);
             self.removals_since_sweep = self.removals_since_sweep.saturating_add(1);
             true
         } else {
@@ -413,7 +418,9 @@ impl SoaMetaIndex {
     #[inline]
     pub(crate) fn should_rebuild_on_relist(&self, next_len: usize) -> bool {
         let prev_len = self.table.len();
-        (prev_len >= REBUILD_SHRINK_MIN_PREV && next_len.saturating_mul(4) < prev_len)
+        // Count successive small contractions as well as one large drop.
+        let peak = prev_len.max(self.peak_before_removal);
+        (peak >= REBUILD_SHRINK_MIN_PEAK && next_len.saturating_mul(4) < peak)
             || (prev_len == 0 && (self.syms.len() > 1 || self.removals_since_sweep > 0))
     }
 
@@ -467,6 +474,7 @@ impl SoaMetaIndex {
     ) {
         self.syms = SymbolTable::new();
         self.table = HotMetaTable::new();
+        self.peak_before_removal = 0;
         self.removals_since_sweep = 0;
         for (namespace, name, obj) in items {
             self.upsert_meta_no_sweep(namespace, name, obj.metadata());
