@@ -8,16 +8,16 @@
    "passed": 461,
    "timing-parallel": 1
   },
-  "date": "2026-12-12",
+  "date": "2026-12-13",
   "flaky": [],
   "mode": "full",
   "newly_passing": 0,
   "pass": 461,
   "regressed_specs": [],
   "regressions": 0,
-  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/49039984340",
-  "sha": "27835b065a160af0cb3fbe9f303598283fcf4412",
-  "sha8": "27835b06",
+  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/49071403112",
+  "sha": "05b7a7fde2193ca1102909da41247266255112fa",
+  "sha8": "05b7a7fd",
   "status": "complete",
   "total": 462
  },
@@ -26,20 +26,20 @@
    "passed": 461,
    "timing-parallel": 1
   },
-  "date": "2026-12-12",
+  "date": "2026-12-13",
   "flaky": [],
   "mode": "full",
   "newly_passing": 0,
   "pass": 461,
   "regressed_specs": [],
   "regressions": 0,
-  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/49039984340",
-  "sha": "27835b065a160af0cb3fbe9f303598283fcf4412",
-  "sha8": "27835b06",
+  "run_url": "https://github.com/VibeSWE/rustkube/actions/runs/49071403112",
+  "sha": "05b7a7fde2193ca1102909da41247266255112fa",
+  "sha8": "05b7a7fd",
   "status": "complete",
   "total": 462
  },
  "note": "GitHub iteration runs (no RC manifest): never qualifying, never update conformance/ledger.toml",
  "schema": 1,
- "updated": "2026-12-13T00:25:59Z"
+ "updated": "2026-12-13T06:21:42Z"
 }
