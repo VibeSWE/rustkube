@@ -3,10 +3,10 @@
 //! 1. **Payload byte reduction (>=60%)** on live controller reconciliation loops:
 //!    * `NodeLifecycleController` tainting & `Unknown` condition updates on realistic
 //!      multi-KiB `Node` objects.
-//!    * `PvcProtectionController`, `PvProtectionController`, and
-//!      `VacProtectionController` finalizer add/remove writes.
 //!    * `DeploymentController`, `ReplicaSetController`, and `JobController`
 //!      adoption, scaling, finalizer removal, and `/status` updates.
+//!      (Storage protection and PV binder controllers keep `PUT`/`update` because
+//!      upstream Kubernetes bootstrap RBAC grants `update`, not `patch`, on PV/PVC/VAC.)
 //! 2. **Optimistic concurrency (`409 Conflict` CAS)**: stale `resourceVersion`
 //!    preconditions in emitted `PATCH` / `PATCH /status` payloads fail with
 //!    `409 Conflict` and never silently clobber concurrent mutations.
@@ -15,7 +15,6 @@
 //!    / `patch_subresource_fenced` while leading and blocks writes after
 //!    leadership takeover.
 
-use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -24,11 +23,9 @@ use rk_api_apps::{Deployment, ReplicaSet};
 use rk_api_batch::Job;
 use rk_api_coordination::Lease;
 use rk_api_core::{
-    Container, ContainerImage, EnvVar, Node, NodeCondition, PersistentVolume,
-    PersistentVolumeClaim, Pod, PodCondition, Volume, VolumeMount,
+    Container, ContainerImage, EnvVar, Node, NodeCondition, Pod, PodCondition, Volume, VolumeMount,
 };
-use rk_api_meta::{FieldsV1, ManagedFieldsEntry, ObjectMeta, Quantity, Time};
-use rk_api_storage::VolumeAttributesClass;
+use rk_api_meta::{FieldsV1, ManagedFieldsEntry, ObjectMeta, Time};
 use rk_client_api::{
     ClientError, CollectionRef, ContentFormat, CreateOptions, DeleteCollectionOptions,
     DeleteCollectionResult, DeleteOptions, DeleteResult, EncodedBody, GetOptions, Identity,
@@ -38,10 +35,6 @@ use rk_client_api::{
 };
 use rk_controller_manager::resource::Kube;
 use rk_controller_manager::sink::FencedCollectionWriteClient;
-use rk_controller_manager::storage::{
-    PvProtectionController, PvcProtectionController, VAC_PROTECTION_FINALIZER,
-    VacProtectionController,
-};
 use rk_controller_manager::workloads::job::JOB_TRACKING_FINALIZER;
 use rk_controller_manager::workloads::{
     NodeLifecycleConfig, NodeLifecycleController, NodeLifecycleInformers,
@@ -52,7 +45,6 @@ use rk_controller_runtime::{
     LiveWriteSink, ManualRuntimeClock, RuntimeClock,
 };
 use rk_informer::{InformerConfig, SharedInformerFactory, ShutdownController};
-use rk_volume_binding::{PV_PROTECTION_FINALIZER, PVC_PROTECTION_FINALIZER};
 
 use super::fake::FakeServer;
 use super::{
@@ -639,206 +631,6 @@ async fn nodelifecycle_uses_targeted_patches_with_cas_and_payload_reduction() {
         err.is_conflict(),
         "expected 409 Conflict on stale Node PATCH, got {err:?}"
     );
-}
-
-/// Verifies `PvcProtectionController`, `PvProtectionController`, and
-/// `VacProtectionController` use targeted `PATCH` with `resourceVersion` CAS
-/// (both add and remove), achieve >=60% payload reduction, and reject stale-RV
-/// patches with `409 Conflict`.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn storage_protection_controllers_use_targeted_patches_with_cas_and_payload_reduction() {
-    let server = FakeServer::new();
-    let rec = RecordingClient::new(server.clone());
-    make_ns(&server, "prot").await;
-
-    let mut pvc = PersistentVolumeClaim {
-        metadata: meta("prot", "data-0"),
-        ..PersistentVolumeClaim::default()
-    };
-    pvc.metadata.managed_fields = heavy_managed_fields(6);
-    pvc.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
-    pvc.spec.storage_class_name = Some("fast".to_owned());
-    pvc.spec.resources.requests = Some(BTreeMap::from([(
-        "storage".to_owned(),
-        "10Gi".parse::<Quantity>().unwrap(),
-    )]));
-    let full_pvc_bytes = json_size(&pvc);
-    server.create_obj(pvc).await;
-
-    let mut pv = PersistentVolume {
-        metadata: ObjectMeta {
-            name: "pv-0".to_owned(),
-            managed_fields: heavy_managed_fields(6),
-            ..ObjectMeta::default()
-        },
-        ..PersistentVolume::default()
-    };
-    pv.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
-    pv.spec.storage_class_name = "fast".to_owned();
-    let full_pv_bytes = json_size(&pv);
-    server.create_obj(pv).await;
-
-    let mut vac = VolumeAttributesClass {
-        metadata: ObjectMeta {
-            name: "vac-gold".to_owned(),
-            managed_fields: heavy_managed_fields(6),
-            ..ObjectMeta::default()
-        },
-        driver_name: "csi.example.com".to_owned(),
-        parameters: Some(labels(&[
-            ("iops", "10000"),
-            ("throughput", "500Mi"),
-            ("tier", "gold"),
-        ])),
-        ..VolumeAttributesClass::default()
-    };
-    vac.metadata.annotations = Some(labels(&[("description", "gold storage class")]));
-    let full_vac_bytes = json_size(&vac);
-    server.create_obj(vac).await;
-
-    let factory = SharedInformerFactory::with_default_config(
-        rec.clone(),
-        InformerConfig::default().with_request_context(anon_ctx()),
-    );
-    let pods = factory.informer::<Kube<Pod>>().unwrap();
-    let pvcs = factory.informer::<Kube<PersistentVolumeClaim>>().unwrap();
-    let pvs = factory.informer::<Kube<PersistentVolume>>().unwrap();
-    let vacs = factory.informer::<Kube<VolumeAttributesClass>>().unwrap();
-
-    let ctx = rk_controller_manager::util::ControllerContext::new(
-        rec.clone(),
-        LiveWriteSink::new(rec.clone()),
-        anon_ctx(),
-        RuntimeClock::System,
-    );
-    let pvc_ctrl = PvcProtectionController::new(ctx.clone(), &pvcs, &pods)
-        .into_controller(ControllerConfig::new("pvc-prot"), &pvcs, &pods)
-        .unwrap();
-    let pv_ctrl = PvProtectionController::new(ctx.clone(), &pvs)
-        .into_controller(ControllerConfig::new("pv-prot"), &pvs)
-        .unwrap();
-    let vac_ctrl = VacProtectionController::new(ctx, &vacs, &pvcs, &pvs)
-        .into_controller(ControllerConfig::new("vac-prot"), &vacs, &pvcs, &pvs)
-        .unwrap();
-
-    let inf = factory.start().unwrap();
-    let stop_ctrl = ShutdownController::new();
-    let (s1, s2, s3) = (stop_ctrl.signal(), stop_ctrl.signal(), stop_ctrl.signal());
-    let t1 = tokio::spawn(async move {
-        drop(pvc_ctrl.run(s1).await);
-    });
-    let t2 = tokio::spawn(async move {
-        drop(pv_ctrl.run(s2).await);
-    });
-    let t3 = tokio::spawn(async move {
-        drop(vac_ctrl.run(s3).await);
-    });
-
-    eventually(&server, "prot", "all protection finalizers added", || {
-        server
-            .get::<PersistentVolumeClaim>("prot", "data-0")
-            .is_some_and(|c| {
-                c.metadata
-                    .finalizers
-                    .iter()
-                    .any(|f| f == PVC_PROTECTION_FINALIZER)
-            })
-            && server.get::<PersistentVolume>("", "pv-0").is_some_and(|v| {
-                v.metadata
-                    .finalizers
-                    .iter()
-                    .any(|f| f == PV_PROTECTION_FINALIZER)
-            })
-            && server
-                .get::<VolumeAttributesClass>("", "vac-gold")
-                .is_some_and(|v| {
-                    v.metadata
-                        .finalizers
-                        .iter()
-                        .any(|f| f == VAC_PROTECTION_FINALIZER)
-                })
-    })
-    .await;
-
-    // Verify stale-RV CAS rejection on PVC protection finalizer PATCH before deletion.
-    let stale_pvc_patch = rec
-        .snapshot()
-        .into_iter()
-        .find(|w| w.resource == "persistentvolumeclaims" && w.verb == "PATCH")
-        .unwrap()
-        .payload;
-    let err = RkClient::patch(
-        &server,
-        &anon_ctx(),
-        &ObjectRef::namespaced(Kube::<PersistentVolumeClaim>::gvr(), "prot", "data-0"),
-        PatchBody::merge_patch(stale_pvc_patch),
-        &PatchOptions::default(),
-    )
-    .await
-    .expect_err("stale PVC finalizer PATCH must fail with 409 Conflict");
-    assert!(err.is_conflict(), "expected 409 Conflict, got {err:?}");
-
-    // Delete all three objects and verify protection controllers remove
-    // finalizers via targeted PATCH too.
-    server
-        .delete_obj::<PersistentVolumeClaim>("prot", "data-0", None)
-        .await
-        .unwrap();
-    server
-        .delete_obj::<PersistentVolume>("", "pv-0", None)
-        .await
-        .unwrap();
-    server
-        .delete_obj::<VolumeAttributesClass>("", "vac-gold", None)
-        .await
-        .unwrap();
-
-    eventually(&server, "prot", "all protected objects deleted", || {
-        server
-            .get::<PersistentVolumeClaim>("prot", "data-0")
-            .is_none()
-            && server.get::<PersistentVolume>("", "pv-0").is_none()
-            && server
-                .get::<VolumeAttributesClass>("", "vac-gold")
-                .is_none()
-    })
-    .await;
-
-    stop_ctrl.shutdown();
-    drop((t1.await, t2.await, t3.await));
-    drop(inf.shutdown_and_join().await);
-
-    let writes = rec.snapshot();
-    assert!(
-        writes.iter().all(|w| w.verb == "PATCH"),
-        "protection controllers must only emit PATCH writes, saw {writes:?}"
-    );
-    for (resource, full_bytes) in [
-        ("persistentvolumeclaims", full_pvc_bytes),
-        ("persistentvolumes", full_pv_bytes),
-        ("volumeattributesclasses", full_vac_bytes),
-    ] {
-        let matching: Vec<_> = writes.iter().filter(|w| w.resource == resource).collect();
-        assert!(
-            matching.len() >= 2,
-            "expected add + remove PATCHes for {resource}, got {}",
-            matching.len()
-        );
-        for w in matching {
-            let v: serde_json::Value = serde_json::from_slice(&w.payload).unwrap();
-            assert!(
-                v["metadata"]["resourceVersion"]
-                    .as_str()
-                    .is_some_and(|s| !s.is_empty()),
-                "{resource} PATCH must pin resourceVersion: {v}"
-            );
-            assert!(
-                w.bytes * 100 <= full_bytes * 40,
-                "{resource} PATCH ({}B) must reduce payload by >=60% vs full PUT ({full_bytes}B)",
-                w.bytes
-            );
-        }
-    }
 }
 
 /// Verifies `DeploymentController`, `ReplicaSetController`, and `JobController`

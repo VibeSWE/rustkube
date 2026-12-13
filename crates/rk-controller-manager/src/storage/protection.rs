@@ -16,9 +16,9 @@
 //!   every live volume and removes it once a deleted volume is no longer
 //!   `Bound`.
 
-use rk_api_core::{PersistentVolume, PersistentVolumeClaim, Pod};
+use rk_api_core::{PersistentVolumeClaim, Pod};
 use rk_api_meta::ObjectMeta;
-use rk_client_api::{ListOptions, NamespaceScope, RkClient};
+use rk_client_api::{ListOptions, NamespaceScope, RkClient, UpdateOptions};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
     WriteSink,
@@ -30,8 +30,7 @@ use rk_volume_binding::{
 };
 
 use super::{PodObj, PvObj, PvcObj};
-use crate::patch::patch_finalizers;
-use crate::resource::ApiKind;
+use crate::resource::{ApiKind, Kube};
 use crate::util::{ControllerContext, client_err, is_not_found};
 
 /// `(add, remove)` decision for one finalizer.
@@ -41,16 +40,28 @@ fn finalizer_action(meta: &ObjectMeta, finalizer: &str) -> (bool, bool) {
     (!deleting && !has, deleting && has)
 }
 
-/// Patches `metadata.finalizers` with `resourceVersion` + `uid` CAS
-/// preconditions; `NotFound` means already gone.
+/// Copy of `obj` with `finalizer` added (`add`) or removed.
+fn with_finalizer<T: ApiKind>(obj: &T, finalizer: &str, add: bool) -> T {
+    let mut c = obj.clone();
+    let m = c.meta_mut();
+    if add {
+        m.finalizers.push(finalizer.to_owned());
+    } else {
+        m.finalizers.retain(|f| f != finalizer);
+    }
+    c
+}
+
+/// Writes `obj` (a finalizer change); `NotFound` means already gone.
 async fn write<S: WriteSink, T: ApiKind>(
     sink: &S,
     request: &rk_client_api::RequestContext,
-    meta: &ObjectMeta,
-    finalizer: &str,
-    add: bool,
+    obj: T,
 ) -> Result<ReconcileAction, ControllerError> {
-    match patch_finalizers::<S, T>(sink, request, meta, finalizer, add).await {
+    match sink
+        .update_typed(request, &Kube::new(obj), &UpdateOptions::default())
+        .await
+    {
         Ok(_) => Ok(ReconcileAction::Done),
         Err(e) if is_not_found(&e) => Ok(ReconcileAction::Done),
         Err(e) => Err(e),
@@ -171,26 +182,14 @@ where
         };
         let (add, remove) = finalizer_action(&pvc.metadata, PVC_PROTECTION_FINALIZER);
         if add {
-            return write::<S, PersistentVolumeClaim>(
-                &self.ctx.sink,
-                &self.ctx.request,
-                &pvc.metadata,
-                PVC_PROTECTION_FINALIZER,
-                true,
-            )
-            .await;
+            let c = with_finalizer(&pvc.0, PVC_PROTECTION_FINALIZER, true);
+            return write(&self.ctx.sink, &self.ctx.request, c).await;
         }
         if !remove || self.in_use(&pvc).await? {
             return Ok(ReconcileAction::Done);
         }
-        write::<S, PersistentVolumeClaim>(
-            &self.ctx.sink,
-            &self.ctx.request,
-            &pvc.metadata,
-            PVC_PROTECTION_FINALIZER,
-            false,
-        )
-        .await
+        let c = with_finalizer(&pvc.0, PVC_PROTECTION_FINALIZER, false);
+        write(&self.ctx.sink, &self.ctx.request, c).await
     }
 }
 
@@ -254,27 +253,15 @@ where
         };
         let (add, remove) = finalizer_action(&pv.metadata, PV_PROTECTION_FINALIZER);
         if add {
-            return write::<S, PersistentVolume>(
-                &self.ctx.sink,
-                &self.ctx.request,
-                &pv.metadata,
-                PV_PROTECTION_FINALIZER,
-                true,
-            )
-            .await;
+            let c = with_finalizer(&pv.0, PV_PROTECTION_FINALIZER, true);
+            return write(&self.ctx.sink, &self.ctx.request, c).await;
         }
         // `isBeingUsed`: a `Bound` volume is in use.
         if !remove || pv.status.phase == VOLUME_BOUND {
             return Ok(ReconcileAction::Done);
         }
-        write::<S, PersistentVolume>(
-            &self.ctx.sink,
-            &self.ctx.request,
-            &pv.metadata,
-            PV_PROTECTION_FINALIZER,
-            false,
-        )
-        .await
+        let c = with_finalizer(&pv.0, PV_PROTECTION_FINALIZER, false);
+        write(&self.ctx.sink, &self.ctx.request, c).await
     }
 }
 
