@@ -2636,11 +2636,11 @@ async fn start_ha_control_plane(
     let controllers_leading = Arc::new(AtomicBool::new(false));
     let scheduler_leading = Arc::new(AtomicBool::new(false));
 
-    let mut bg_tasks = vec![tokio::spawn(run_node_graph_feeder(
+    let mut bg_tasks = vec![crate::node_graph::spawn_ha_node_graph_feeder(
         store.clone(),
         node_graph,
         bg_shutdown.signal(),
-    ))];
+    )];
     if config.compaction.is_enabled() {
         bg_tasks.push(spawn_compactor(
             store.clone(),
