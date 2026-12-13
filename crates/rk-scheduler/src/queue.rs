@@ -384,6 +384,15 @@ pub struct QueueStats {
     pub backoff_completed: u64,
 }
 
+/// Minimum heap length before sparse lazy-deleted entries are compacted.
+const HEAP_COMPACT_MIN_LEN: usize = 256;
+/// Compact a heap when `heap.len() > pods.len() * HEAP_COMPACT_RATIO`.
+const HEAP_COMPACT_RATIO: usize = 4;
+/// Empty collection capacity threshold above which buffers are shrunk.
+const SHRINK_CAPACITY_THRESHOLD: usize = 256;
+/// Retained capacity after shrinking an oversized drained buffer.
+const SHRINK_TARGET_CAPACITY: usize = 64;
+
 /// Upstream-semantics scheduling queue.
 #[derive(Debug)]
 pub struct SchedulingQueue<K: Clock> {
@@ -483,7 +492,66 @@ impl<K: Clock> SchedulingQueue<K> {
             }
             self.active.pop();
         }
+        self.maybe_shrink_empty();
         false
+    }
+
+    fn compact_active_if_sparse(&mut self) {
+        if self.active.len() > HEAP_COMPACT_MIN_LEN
+            && self.active.len() > self.pods.len().saturating_mul(HEAP_COMPACT_RATIO)
+        {
+            let pods = &self.pods;
+            self.active.retain(|e| {
+                pods.get(&e.key)
+                    .is_some_and(|p| p.seq == e.seq && p.location == QueueLocation::Active)
+            });
+            if self.active.capacity() > SHRINK_CAPACITY_THRESHOLD
+                && self.active.len() <= SHRINK_TARGET_CAPACITY
+            {
+                self.active.shrink_to(SHRINK_TARGET_CAPACITY);
+            }
+        }
+    }
+
+    fn compact_backoff_if_sparse(&mut self) {
+        if self.backoff_heap.len() > HEAP_COMPACT_MIN_LEN
+            && self.backoff_heap.len() > self.pods.len().saturating_mul(HEAP_COMPACT_RATIO)
+        {
+            let pods = &self.pods;
+            self.backoff_heap.retain(|Reverse((_, seq, key))| {
+                pods.get(key)
+                    .is_some_and(|p| p.seq == *seq && p.location == QueueLocation::Backoff)
+            });
+            if self.backoff_heap.capacity() > SHRINK_CAPACITY_THRESHOLD
+                && self.backoff_heap.len() <= SHRINK_TARGET_CAPACITY
+            {
+                self.backoff_heap.shrink_to(SHRINK_TARGET_CAPACITY);
+            }
+        }
+    }
+
+    fn maybe_shrink_empty(&mut self) {
+        if self.pods.is_empty() {
+            // Every remaining heap entry is stale once no pods are tracked.
+            self.active.clear();
+            self.backoff_heap.clear();
+            self.unschedulable.clear();
+            if self.pods.capacity() > SHRINK_CAPACITY_THRESHOLD {
+                self.pods.shrink_to(SHRINK_TARGET_CAPACITY);
+            }
+        }
+        if self.active.is_empty() && self.active.capacity() > SHRINK_CAPACITY_THRESHOLD {
+            self.active.shrink_to(SHRINK_TARGET_CAPACITY);
+        }
+        if self.backoff_heap.is_empty() && self.backoff_heap.capacity() > SHRINK_CAPACITY_THRESHOLD
+        {
+            self.backoff_heap.shrink_to(SHRINK_TARGET_CAPACITY);
+        }
+        if self.unschedulable.is_empty()
+            && self.unschedulable.capacity() > SHRINK_CAPACITY_THRESHOLD
+        {
+            self.unschedulable.shrink_to(SHRINK_TARGET_CAPACITY);
+        }
     }
 
     fn next_seq(&mut self) -> u64 {
@@ -505,6 +573,7 @@ impl<K: Clock> SchedulingQueue<K> {
                 seq,
                 key: Arc::clone(key),
             });
+            self.compact_active_if_sparse();
         }
     }
 
@@ -520,6 +589,7 @@ impl<K: Clock> SchedulingQueue<K> {
             let expiry = now + policy.duration(p.attempts.max(1));
             self.backoff_heap
                 .push(Reverse((expiry, seq, Arc::clone(key))));
+            self.compact_backoff_if_sparse();
         }
     }
 
@@ -546,6 +616,7 @@ impl<K: Clock> SchedulingQueue<K> {
                 let expiry = p.timestamp + policy.duration(p.attempts.max(1));
                 self.backoff_heap
                     .push(Reverse((expiry, seq, Arc::clone(key))));
+                self.compact_backoff_if_sparse();
             }
         } else {
             self.push_active(key);
@@ -606,6 +677,7 @@ impl<K: Clock> SchedulingQueue<K> {
                             seq,
                             key,
                         });
+                        self.compact_active_if_sparse();
                     }
                     QueueLocation::Unschedulable => self.requeue_after_event(&key),
                     QueueLocation::Active
@@ -620,7 +692,21 @@ impl<K: Clock> SchedulingQueue<K> {
     /// Forgets `key` entirely (deleted, bound, or no longer ours).
     pub fn delete(&mut self, key: &str) -> bool {
         self.unschedulable.remove(key);
-        self.pods.remove(key).is_some()
+        let removed = self.pods.remove(key).is_some();
+        if removed {
+            if self.pods.is_empty() {
+                self.maybe_shrink_empty();
+            } else {
+                self.compact_active_if_sparse();
+                self.compact_backoff_if_sparse();
+                if self.unschedulable.is_empty()
+                    && self.unschedulable.capacity() > SHRINK_CAPACITY_THRESHOLD
+                {
+                    self.unschedulable.shrink_to(SHRINK_TARGET_CAPACITY);
+                }
+            }
+        }
+        removed
     }
 
     /// Moves expired `backoffQ` pods to `activeQ`; returns how many moved.
@@ -642,6 +728,9 @@ impl<K: Clock> SchedulingQueue<K> {
                 moved += 1;
             }
         }
+        if self.backoff_heap.is_empty() {
+            self.maybe_shrink_empty();
+        }
         self.stats.backoff_completed += moved as u64;
         moved
     }
@@ -659,6 +748,7 @@ impl<K: Clock> SchedulingQueue<K> {
             }
             self.backoff_heap.pop();
         }
+        self.maybe_shrink_empty();
         None
     }
 
@@ -679,11 +769,16 @@ impl<K: Clock> SchedulingQueue<K> {
             p.attempts = p.attempts.saturating_add(1);
             p.cycle = self.scheduling_cycle;
             p.dirty = false;
+            let attempts = p.attempts;
+            if self.active.is_empty() {
+                self.maybe_shrink_empty();
+            }
             return Some(PoppedPod {
                 key: entry.key,
-                attempts: p.attempts,
+                attempts,
             });
         }
+        self.maybe_shrink_empty();
         None
     }
 
@@ -793,6 +888,9 @@ impl<K: Clock> SchedulingQueue<K> {
         for key in &matching {
             self.requeue_after_event(key);
         }
+        if self.unschedulable.is_empty() {
+            self.maybe_shrink_empty();
+        }
         self.stats.moved_by_events += matching.len() as u64;
         matching.len()
     }
@@ -867,5 +965,68 @@ mod tests {
             q.binding_times("pod"),
             Some((1, Duration::ZERO, Duration::ZERO))
         );
+    }
+
+    #[test]
+    fn sparse_active_and_backoff_heaps_compact_stale_entries() {
+        let clock = FakeClock::new();
+        let mut q = SchedulingQueue::new(Arc::clone(&clock), BackoffPolicy::default());
+        q.add_or_update("ns/p1", 1);
+        q.add_or_update("ns/p2", 2);
+
+        // Repeatedly changing priority supersedes active heap entries.
+        for i in 3..500 {
+            q.add_or_update("ns/p1", i);
+        }
+        assert!(
+            q.active.len() <= HEAP_COMPACT_MIN_LEN,
+            "active heap should compact stale entries (len={})",
+            q.active.len()
+        );
+        assert_eq!(q.pop().map(|p| p.key.to_string()), Some("ns/p1".to_owned()));
+        assert_eq!(q.pop().map(|p| p.key.to_string()), Some("ns/p2".to_owned()));
+
+        // Repeatedly pushing backoff entries supersedes backoff_heap entries.
+        for _ in 0..500 {
+            assert!(q.requeue_backoff("ns/p1"));
+        }
+        assert!(
+            q.backoff_heap.len() <= HEAP_COMPACT_MIN_LEN,
+            "backoff heap should compact stale entries (len={})",
+            q.backoff_heap.len()
+        );
+        assert_eq!(q.len_backoff(), 1);
+        clock.advance(Duration::from_secs(10));
+        assert_eq!(q.flush_backoff_completed(), 1);
+        assert_eq!(q.pop().map(|p| p.key.to_string()), Some("ns/p1".to_owned()));
+    }
+
+    #[test]
+    fn empty_queue_shrinks_after_burst() {
+        let clock = FakeClock::new();
+        let mut q = SchedulingQueue::new(Arc::clone(&clock), BackoffPolicy::default());
+        for i in 0..600 {
+            q.add_or_update(&format!("ns/a-{i}"), i);
+        }
+        for _ in 0..300 {
+            let popped = q.pop().expect("popped");
+            q.done_unschedulable(&popped.key, PluginSet::default());
+        }
+        for _ in 0..300 {
+            let popped = q.pop().expect("popped");
+            q.requeue_backoff(&popped.key);
+        }
+        assert!(q.pods.capacity() > SHRINK_CAPACITY_THRESHOLD);
+        assert!(q.unschedulable.capacity() > SHRINK_CAPACITY_THRESHOLD);
+        assert!(q.backoff_heap.capacity() > SHRINK_CAPACITY_THRESHOLD);
+
+        for i in 0..600 {
+            assert!(q.delete(&format!("ns/a-{i}")));
+        }
+        assert!(q.is_empty());
+        assert!(q.active.capacity() <= SHRINK_CAPACITY_THRESHOLD);
+        assert!(q.backoff_heap.capacity() <= SHRINK_CAPACITY_THRESHOLD);
+        assert!(q.unschedulable.capacity() <= SHRINK_CAPACITY_THRESHOLD);
+        assert!(q.pods.capacity() <= SHRINK_CAPACITY_THRESHOLD);
     }
 }

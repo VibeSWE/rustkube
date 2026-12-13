@@ -81,7 +81,7 @@ use crate::report::{
     EventType, REASON_SCHEDULER_ERROR, clear_nominated_node_patch, has_pod_scheduled_false,
     pod_event, pod_status_patch_with_nomination,
 };
-use crate::rv::RvTracker;
+use crate::rv::{LOW_CARDINALITY_TOMBSTONES, RvTracker};
 use crate::translate::{DEFAULT_SCHEDULER_NAME, node_term};
 
 /// Annotation stamped by the ResourceClaim controller linking a template-created
@@ -216,6 +216,15 @@ fn split_event<T>(ev: &InformerEvent<T>) -> (&Arc<T>, bool) {
     }
 }
 
+fn split_event_owned<T>(ev: InformerEvent<T>) -> (Arc<T>, bool) {
+    match ev {
+        InformerEvent::Deleted(o) => (o, true),
+        InformerEvent::Added(o)
+        | InformerEvent::Resync(o)
+        | InformerEvent::Modified { new: o, .. } => (o, false),
+    }
+}
+
 impl DraEvent {
     fn parts(&self) -> (DraKind, &ObjectMeta, bool) {
         fn p<T>(e: &InformerEvent<T>, m: fn(&T) -> &ObjectMeta) -> (&ObjectMeta, bool) {
@@ -235,13 +244,25 @@ impl DraEvent {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct DraRv {
     class: RvTracker,
     slice: RvTracker,
     claim: RvTracker,
     template: RvTracker,
     taint_rule: RvTracker,
+}
+
+impl Default for DraRv {
+    fn default() -> Self {
+        Self {
+            class: RvTracker::with_max_tombstones(LOW_CARDINALITY_TOMBSTONES),
+            slice: RvTracker::default(),
+            claim: RvTracker::default(),
+            template: RvTracker::with_max_tombstones(LOW_CARDINALITY_TOMBSTONES),
+            taint_rule: RvTracker::with_max_tombstones(LOW_CARDINALITY_TOMBSTONES),
+        }
+    }
 }
 
 impl DraRv {
@@ -689,9 +710,7 @@ impl DraControllerState {
         self.rv.get(kind).seal(list_rv);
     }
 
-    /// Applies a DRA informer event; returns the [`ClusterEvent`] to wake
-    /// unschedulable pods, or `None` when dropped as stale.
-    pub fn apply(&mut self, ev: &DraEvent) -> Option<ClusterEvent> {
+    fn admit(&mut self, ev: &DraEvent) -> bool {
         let (kind, meta, del) = ev.parts();
         let key = if meta.namespace.is_empty() {
             meta.name.clone()
@@ -699,48 +718,61 @@ impl DraControllerState {
             format!("{}/{}", meta.namespace, meta.name)
         };
         let tracker = self.rv.get(kind);
-        let admitted = if del {
+        if del {
             tracker.admit_delete(&key, &meta.uid, &meta.resource_version)
         } else {
             tracker.admit_upsert(&key, &meta.uid, &meta.resource_version)
-        };
-        admitted.then(|| self.apply_admitted(ev))
+        }
     }
 
-    fn apply_admitted(&mut self, ev: &DraEvent) -> ClusterEvent {
+    /// Applies a DRA informer event; returns the [`ClusterEvent`] to wake
+    /// unschedulable pods, or `None` when dropped as stale.
+    pub fn apply(&mut self, ev: &DraEvent) -> Option<ClusterEvent> {
+        self.admit(ev).then(|| self.apply_admitted(ev.clone()))
+    }
+
+    /// Owned counterpart of [`Self::apply`] that moves inner objects out of
+    /// uniquely owned storeless informer `Arc`s without deep-cloning them.
+    pub fn apply_owned(&mut self, ev: DraEvent) -> Option<ClusterEvent> {
+        self.admit(&ev).then(|| self.apply_admitted(ev))
+    }
+
+    fn apply_admitted(&mut self, ev: DraEvent) -> ClusterEvent {
         match ev {
             DraEvent::DeviceClass(e) => {
-                let (o, del) = split_event(e);
+                let (o, del) = split_event_owned(e);
                 if del {
                     self.raw_classes.remove(&o.0.metadata.name);
                     self.core.remove_device_class(&o.0.metadata.name);
                 } else {
-                    self.raw_classes
-                        .insert(o.0.metadata.name.clone(), Arc::new(o.0.clone()));
-                    self.core.upsert_device_class(device_class_to_input(&o.0));
+                    let dc = Arc::new(Arc::unwrap_or_clone(o).0);
+                    self.core.upsert_device_class(device_class_to_input(&dc));
+                    self.raw_classes.insert(dc.metadata.name.clone(), dc);
                 }
                 ClusterEvent::DEVICE_CLASS_CHANGE
             }
             DraEvent::ResourceSlice(e) => {
-                let (o, del) = split_event(e);
+                let (o, del) = split_event_owned(e);
                 if del {
                     self.raw_slices.remove(&o.0.metadata.name);
                     self.core.remove_resource_slice(&o.0.metadata.name);
                 } else {
-                    let slice = Arc::new(o.0.clone());
-                    self.raw_slices
-                        .insert(slice.metadata.name.clone(), Arc::clone(&slice));
+                    let slice = Arc::new(Arc::unwrap_or_clone(o).0);
                     self.upsert_slice(&slice);
+                    self.raw_slices.insert(slice.metadata.name.clone(), slice);
                 }
                 ClusterEvent::RESOURCE_SLICE_CHANGE
             }
             DraEvent::DeviceTaintRule(e) => {
-                let (o, del) = split_event(e);
-                let name = &o.0.metadata.name;
-                let old = if del {
-                    self.taint_rules.remove(name)
+                let (o, del) = split_event_owned(e);
+                let (new_rule, old) = if del {
+                    (None, self.taint_rules.remove(&o.0.metadata.name))
                 } else {
-                    self.taint_rules.insert(name.clone(), Arc::new(o.0.clone()))
+                    let rule = Arc::new(Arc::unwrap_or_clone(o).0);
+                    let old = self
+                        .taint_rules
+                        .insert(rule.metadata.name.clone(), Arc::clone(&rule));
+                    (Some(rule), old)
                 };
                 // Upstream's ResourceSlice tracker re-publishes every slice
                 // the old or the new rule selects (as slice updates).
@@ -748,7 +780,9 @@ impl DraControllerState {
                     .raw_slices
                     .values()
                     .filter(|s| {
-                        taint_rule_may_select(&o.0, s)
+                        new_rule
+                            .as_deref()
+                            .is_some_and(|r| taint_rule_may_select(r, s))
                             || old.as_deref().is_some_and(|r| taint_rule_may_select(r, s))
                     })
                     .cloned()
@@ -759,7 +793,7 @@ impl DraControllerState {
                 ClusterEvent::RESOURCE_SLICE_CHANGE
             }
             DraEvent::ResourceClaim(e) => {
-                let (o, del) = split_event(e);
+                let (o, del) = split_event_owned(e);
                 let key = format!("{}/{}", o.0.metadata.namespace, o.0.metadata.name);
                 if del {
                     self.raw_claims.remove(&key);
@@ -775,22 +809,28 @@ impl DraControllerState {
                     let newer_raw = self.raw_claims.get(&key).is_some_and(|r| {
                         r.metadata.uid == o.0.metadata.uid && claim_rv(r) > claim_rv(&o.0)
                     });
-                    if !newer_raw {
-                        self.raw_claims.insert(key.clone(), Arc::new(o.0.clone()));
+                    if newer_raw {
+                        self.core
+                            .upsert_resource_claim(resource_claim_to_input(&o.0));
+                        self.settle_recoveries_from_watch(&key, &o.0, false);
+                    } else {
+                        let claim = Arc::new(Arc::unwrap_or_clone(o).0);
+                        self.core
+                            .upsert_resource_claim(resource_claim_to_input(&claim));
+                        self.settle_recoveries_from_watch(&key, &claim, false);
+                        self.raw_claims.insert(key, claim);
                     }
-                    self.core
-                        .upsert_resource_claim(resource_claim_to_input(&o.0));
-                    self.settle_recoveries_from_watch(&key, &o.0, false);
                 }
                 ClusterEvent::RESOURCE_CLAIM_CHANGE
             }
             DraEvent::ResourceClaimTemplate(e) => {
-                let (o, del) = split_event(e);
+                let (o, del) = split_event_owned(e);
                 let key = format!("{}/{}", o.0.metadata.namespace, o.0.metadata.name);
                 if del {
                     self.templates.remove(&key);
                 } else {
-                    self.templates.insert(key, Arc::new(o.0.clone()));
+                    self.templates
+                        .insert(key, Arc::new(Arc::unwrap_or_clone(o).0));
                 }
                 ClusterEvent::RESOURCE_CLAIM_TEMPLATE_CHANGE
             }

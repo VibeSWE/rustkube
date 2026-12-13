@@ -31,9 +31,14 @@
 
 use std::collections::{HashMap, VecDeque};
 
-/// Tombstones retained per tracker before the oldest is folded into the
-/// floor.
+/// Default tombstones retained per tracker before the oldest is folded into
+/// the floor.
 pub(crate) const MAX_TOMBSTONES: usize = 4096;
+
+/// Smaller tombstone cap for low-cardinality resource kinds (Nodes,
+/// Namespaces, StorageClasses, CSINodes, CSIDrivers, PriorityClasses, PDBs,
+/// DeviceClasses, DeviceTaintRules).
+pub(crate) const LOW_CARDINALITY_TOMBSTONES: usize = 256;
 
 #[derive(Debug)]
 struct Entry {
@@ -41,19 +46,41 @@ struct Entry {
     /// Last applied (or, when `deleted`, deletion watermark) numeric RV.
     rv: Option<u64>,
     deleted: bool,
+    /// `true` while a copy of this key is already queued in `tombstones`
+    /// (prevents duplicate queue entries across delete → recreate → delete
+    /// cycles).
+    in_tombstones: bool,
 }
 
 /// `(uid, resourceVersion)` tracker for one resource kind.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct RvTracker {
     floor: u64,
+    max_tombstones: usize,
     known: HashMap<String, Entry>,
-    /// Tombstoned keys in deletion order (may hold keys since revived; those
-    /// are skipped on eviction).
+    /// Tombstoned keys in deletion order (at most one entry per key; revived
+    /// keys clear `in_tombstones` when popped).
     tombstones: VecDeque<String>,
 }
 
+impl Default for RvTracker {
+    fn default() -> Self {
+        Self::with_max_tombstones(MAX_TOMBSTONES)
+    }
+}
+
 impl RvTracker {
+    /// Creates a tracker capping retained tombstones at `max_tombstones`
+    /// (clamped to at least 1).
+    pub(crate) fn with_max_tombstones(max_tombstones: usize) -> Self {
+        Self {
+            floor: 0,
+            max_tombstones: max_tombstones.max(1),
+            known: HashMap::new(),
+            tombstones: VecDeque::new(),
+        }
+    }
+
     /// `true` when an upsert of `(key, uid, rv)` is newer than anything
     /// applied (or deleted) for `key` (and records it).
     pub(crate) fn admit_upsert(&mut self, key: &str, uid: &str, rv: &str) -> bool {
@@ -84,6 +111,7 @@ impl RvTracker {
                         uid: uid.to_owned(),
                         rv,
                         deleted: false,
+                        in_tombstones: false,
                     },
                 );
                 true
@@ -103,7 +131,7 @@ impl RvTracker {
         let rv = rv.parse::<u64>().ok();
         let floor = self.floor;
         let watermark = |old: Option<u64>| Some(old.unwrap_or(0).max(rv.unwrap_or(0)).max(floor));
-        if let Some(entry) = self.known.get_mut(key) {
+        let queue_key = if let Some(entry) = self.known.get_mut(key) {
             let other_incarnation = !uid.is_empty() && !entry.uid.is_empty() && entry.uid != uid;
             if entry.deleted {
                 entry.rv = watermark(entry.rv);
@@ -118,6 +146,9 @@ impl RvTracker {
             }
             entry.rv = watermark(entry.rv);
             entry.deleted = true;
+            let push = !entry.in_tombstones;
+            entry.in_tombstones = true;
+            push
         } else {
             if rv.is_some_and(|rv| rv <= self.floor) {
                 // Older than the seed list and not in it: already gone.
@@ -129,25 +160,43 @@ impl RvTracker {
                     uid: uid.to_owned(),
                     rv: watermark(None),
                     deleted: true,
+                    in_tombstones: true,
                 },
             );
+            true
+        };
+        if queue_key {
+            self.tombstones.push_back(key.to_owned());
+            self.evict_tombstones();
         }
-        self.tombstones.push_back(key.to_owned());
-        self.evict_tombstones();
         true
     }
 
-    /// Folds the oldest tombstones beyond [`MAX_TOMBSTONES`] into the floor.
+    /// Folds the oldest tombstones beyond `max_tombstones` into the floor and
+    /// shrinks oversized internal buffers after eviction bursts.
     fn evict_tombstones(&mut self) {
-        while self.tombstones.len() > MAX_TOMBSTONES {
+        while self.tombstones.len() > self.max_tombstones {
             let Some(key) = self.tombstones.pop_front() else {
                 break;
             };
-            let dead_rv = self.known.get(&key).filter(|e| e.deleted).map(|e| e.rv);
-            if let Some(rv) = dead_rv {
-                self.known.remove(&key);
-                self.floor = self.floor.max(rv.unwrap_or(0));
+            if let Some(entry) = self.known.get_mut(&key) {
+                if entry.deleted {
+                    let rv = entry.rv;
+                    self.known.remove(&key);
+                    self.floor = self.floor.max(rv.unwrap_or(0));
+                } else {
+                    entry.in_tombstones = false;
+                }
             }
+        }
+        let max_q_cap = self.max_tombstones.saturating_mul(2).max(512);
+        if self.tombstones.capacity() > max_q_cap {
+            self.tombstones.shrink_to(self.max_tombstones.max(64));
+        }
+        if self.known.capacity() > 512 && self.known.capacity() > self.known.len().saturating_mul(4)
+        {
+            self.known
+                .shrink_to(self.known.len().saturating_mul(2).max(64));
         }
     }
 
@@ -360,5 +409,51 @@ mod tests {
         );
         assert!(t.admit_delete("pv2", "u2", "90"), "relist delete applies");
         assert!(t.admit_delete("pv3", "u3", "150"), "live delete applies");
+    }
+
+    #[test]
+    fn repeated_delete_recreate_cycles_do_not_duplicate_tombstones() {
+        let mut t = RvTracker::default();
+        for i in 0u64..1000 {
+            let uid = format!("u{i}");
+            assert!(t.admit_upsert("ns/flap", &uid, &(2 * i + 1).to_string()));
+            assert!(t.admit_delete("ns/flap", &uid, &(2 * i + 2).to_string()));
+        }
+        assert_eq!(
+            t.tombstones.len(),
+            1,
+            "repeated delete/recreate must not push duplicate tombstone entries"
+        );
+        assert_eq!(t.tombstones(), 1);
+        assert!(!t.admit_upsert("ns/flap", "u999", "2000"));
+        assert!(t.admit_upsert("ns/flap", "u1000", "2001"));
+
+        // Reviving and filling past the cap clears `in_tombstones` when the
+        // revived key's stale slot is popped; deleting it later queues once.
+        let mut small = RvTracker::with_max_tombstones(4);
+        assert!(small.admit_upsert("ns/a", "u1", "1"));
+        assert!(small.admit_delete("ns/a", "u1", "2"));
+        assert!(small.admit_upsert("ns/a", "u2", "3"));
+        for i in 0u64..6 {
+            let key = format!("ns/other-{i}");
+            assert!(small.admit_delete(&key, "u", &(10 + i).to_string()));
+        }
+        assert!(small.admit_delete("ns/a", "u2", "30"));
+        assert_eq!(small.tombstones.len(), 4);
+        assert!(!small.admit_upsert("ns/a", "u2", "30"));
+    }
+
+    #[test]
+    fn low_cardinality_cap_bounds_tombstones() {
+        let mut t = RvTracker::with_max_tombstones(LOW_CARDINALITY_TOMBSTONES);
+        let n = u64::try_from(LOW_CARDINALITY_TOMBSTONES).unwrap_or(u64::MAX) + 32;
+        for i in 0..n {
+            let key = format!("cls-{i}");
+            assert!(t.admit_upsert(&key, "u", &(2 * i + 1).to_string()));
+            assert!(t.admit_delete(&key, "u", &(2 * i + 2).to_string()));
+        }
+        assert_eq!(t.tombstones(), LOW_CARDINALITY_TOMBSTONES);
+        assert_eq!(t.tombstones.len(), LOW_CARDINALITY_TOMBSTONES);
+        assert!(!t.admit_upsert("cls-0", "u", "1"));
     }
 }

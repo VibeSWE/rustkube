@@ -259,11 +259,8 @@ fn steady_pod_and_input() -> (v1::Pod, PodStatusInput) {
         logs_drained: Some(exit.is_some()),
     };
     let view = |name: &str, current: ContainerInfo, ready: bool| ContainerView {
-        spec: v1::Container {
-            name: name.to_owned(),
-            image: "busybox".to_owned(),
-            ..v1::Container::default()
-        },
+        name: name.to_owned(),
+        image: "busybox".to_owned(),
         current: Some(current),
         started: ready,
         ready,

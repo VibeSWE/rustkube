@@ -2176,7 +2176,9 @@ where
     let ctx = RequestContext::new(provisioner_identity());
     let factory = SharedInformerFactory::with_default_config(
         client.clone(),
-        InformerConfig::new().with_request_context(ctx.clone()),
+        InformerConfig::new()
+            .with_request_context(ctx.clone())
+            .with_strip_managed_fields(true),
     );
     let sub = SubscriptionConfig::new(256)
         .with_overflow_policy(OverflowPolicy::Wait)

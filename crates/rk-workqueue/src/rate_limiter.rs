@@ -25,6 +25,16 @@ pub const DEFAULT_BUCKET_BURST: u32 = 100;
 /// preventing tiny positive QPS values from overflowing monotonic `Instant` math.
 pub const MAX_BUCKET_WAIT: Duration = Duration::from_secs(365 * 86_400);
 
+const SHRINK_THRESHOLD: usize = 256;
+const SHRINK_TARGET: usize = 64;
+
+#[inline]
+fn shrink_failures_if_empty<K: Eq + Hash>(failures: &mut HashMap<K, u32>) {
+    if failures.is_empty() && failures.capacity() > SHRINK_THRESHOLD {
+        failures.shrink_to(SHRINK_TARGET);
+    }
+}
+
 /// Per-item exponential failure backoff limiter (`base_delay * 2^failures`,
 /// clamped to `max_delay`).
 pub struct ItemExponentialFailureRateLimiter<K> {
@@ -77,6 +87,7 @@ impl<K: Eq + Hash + Clone> ItemExponentialFailureRateLimiter<K> {
     pub fn forget(&self, item: &K) {
         let mut failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
         failures.remove(item);
+        shrink_failures_if_empty(&mut failures);
     }
 
     /// Number of consecutive requeues recorded for `item` since the last [`Self::forget`].
@@ -120,6 +131,7 @@ impl<K: Eq + Hash + Clone> ItemExponentialFailureRateLimiter<K> {
             }
             None => {
                 failures.remove(item);
+                shrink_failures_if_empty(&mut failures);
             }
         }
     }
@@ -362,6 +374,7 @@ impl<K: Eq + Hash + Clone> ItemFastSlowRateLimiter<K> {
     pub fn forget(&self, item: &K) {
         let mut failures = self.failures.lock().unwrap_or_else(PoisonError::into_inner);
         failures.remove(item);
+        shrink_failures_if_empty(&mut failures);
     }
 
     /// Number of consecutive requeues recorded for `item`.
@@ -417,6 +430,7 @@ impl<K: Eq + Hash + Clone> ItemFastSlowRateLimiter<K> {
             }
             None => {
                 failures.remove(item);
+                shrink_failures_if_empty(&mut failures);
             }
         }
     }
@@ -795,5 +809,104 @@ impl<K: Eq + Hash + Clone> LimiterUndo<'_, K> {
 fn rollback_all<K: Eq + Hash + Clone>(item: &K, undo: &mut Vec<LimiterUndo<'_, K>>) {
     while let Some(entry) = undo.pop() {
         entry.apply(item);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use core::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn exponential_limiter_forget_shrinks_after_burst() {
+        let lim = ItemExponentialFailureRateLimiter::<usize>::new(
+            Duration::from_millis(5),
+            Duration::from_secs(10),
+        )
+        .expect("limiter");
+        let burst = 1_000usize;
+        for i in 0..burst {
+            assert_eq!(lim.when(&i), Duration::from_millis(5));
+        }
+        {
+            let failures = lim.failures.lock().unwrap();
+            assert!(failures.capacity() > SHRINK_THRESHOLD);
+        }
+
+        for i in 0..burst {
+            lim.forget(&i);
+        }
+        {
+            let failures = lim.failures.lock().unwrap();
+            assert!(failures.is_empty());
+            assert!(
+                failures.capacity() <= SHRINK_THRESHOLD,
+                "exponential failures map should shrink after draining, got {}",
+                failures.capacity()
+            );
+        }
+
+        assert_eq!(lim.when(&1), Duration::from_millis(5));
+        assert_eq!(lim.when(&1), Duration::from_millis(10));
+    }
+
+    #[test]
+    fn fast_slow_limiter_forget_shrinks_after_burst() {
+        let lim = ItemFastSlowRateLimiter::<usize>::new(
+            Duration::from_millis(5),
+            Duration::from_secs(1),
+            2,
+        );
+        let burst = 1_000usize;
+        for i in 0..burst {
+            assert_eq!(lim.when(&i), Duration::from_millis(5));
+        }
+        {
+            let failures = lim.failures.lock().unwrap();
+            assert!(failures.capacity() > SHRINK_THRESHOLD);
+        }
+
+        for i in 0..burst {
+            lim.forget(&i);
+        }
+        {
+            let failures = lim.failures.lock().unwrap();
+            assert!(failures.is_empty());
+            assert!(
+                failures.capacity() <= SHRINK_THRESHOLD,
+                "fast/slow failures map should shrink after draining, got {}",
+                failures.capacity()
+            );
+        }
+
+        assert_eq!(lim.when(&1), Duration::from_millis(5));
+        assert_eq!(lim.when(&1), Duration::from_millis(5));
+        assert_eq!(lim.when(&1), Duration::from_secs(1));
+    }
+
+    #[test]
+    fn steady_state_below_threshold_does_not_shrink() {
+        let lim = ItemExponentialFailureRateLimiter::<usize>::new(
+            Duration::from_millis(5),
+            Duration::from_secs(10),
+        )
+        .expect("limiter");
+        for i in 0..120usize {
+            assert_eq!(lim.when(&i), Duration::from_millis(5));
+        }
+        let cap_before = lim.failures.lock().unwrap().capacity();
+        assert!(cap_before > SHRINK_TARGET && cap_before <= SHRINK_THRESHOLD);
+
+        for i in 0..120usize {
+            lim.forget(&i);
+        }
+        let mut failures = lim.failures.lock().unwrap();
+        assert!(failures.is_empty());
+        // Reset SwissTable tombstones in place (no reallocation) so `capacity()`
+        // reflects the underlying bucket allocation on all hashbrown versions.
+        failures.clear();
+        assert_eq!(failures.capacity(), cap_before);
     }
 }

@@ -26,7 +26,7 @@
 //! not launchers.
 
 use std::ffi::{OsStr, OsString};
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -93,24 +93,126 @@ pub fn role(args: &[OsString]) -> Option<(Role, usize)> {
         .then_some((Role::Server { legacy: false }, 1))
 }
 
+/// Recognizes a bare `pidns-init` invocation (`rustkube-launch pidns-init` or
+/// `rustkube __launch pidns-init`) directly from an argument iterator without
+/// retaining a `Vec<OsString>` across `pidns-init`'s resident `poll` loop.
+///
+/// Returns `Ok(())` after dropping every yielded argument when `raw` selects
+/// bare `pidns-init`, or `Err(args)` with the full collected argv otherwise.
+pub fn take_pidns_init(mut raw: impl Iterator<Item = OsString>) -> Result<(), Vec<OsString>> {
+    take_pidns_init_inner(&mut raw)
+}
+
+fn take_pidns_init_inner(raw: &mut dyn Iterator<Item = OsString>) -> Result<(), Vec<OsString>> {
+    let Some(arg0) = raw.next() else {
+        return Err(Vec::new());
+    };
+    let Some(arg1) = raw.next() else {
+        return Err(vec![arg0]);
+    };
+    let is_launch_name =
+        Path::new(&arg0).file_name().and_then(OsStr::to_str) == Some(Role::Launch.name());
+    if is_launch_name && arg1 == "pidns-init" {
+        match raw.next() {
+            None => {
+                drop((arg0, arg1));
+                return Ok(());
+            }
+            Some(arg2) => {
+                let mut args = vec![arg0, arg1, arg2];
+                args.extend(raw);
+                return Err(args);
+            }
+        }
+    }
+    if arg1 == "__launch" {
+        if let Some(arg2) = raw.next() {
+            if arg2 == "pidns-init" {
+                match raw.next() {
+                    None => {
+                        drop((arg0, arg1, arg2));
+                        return Ok(());
+                    }
+                    Some(arg3) => {
+                        let mut args = vec![arg0, arg1, arg2, arg3];
+                        args.extend(raw);
+                        return Err(args);
+                    }
+                }
+            }
+            let mut args = vec![arg0, arg1, arg2];
+            args.extend(raw);
+            return Err(args);
+        }
+    }
+    let mut args = vec![arg0, arg1];
+    args.extend(raw);
+    Err(args)
+}
+
+/// Runs `pidns-init` directly so no heap `Vec<OsString>` or parsed
+/// `LaunchSpec` is pinned for the lifetime of a `shareProcessNamespace: true`
+/// pod's resident `loop { poll(...) }`.
+pub fn run_pidns_init() -> ExitCode {
+    use std::os::fd::AsFd as _;
+    name_process(Role::Launch);
+    match rustkube_rt::launch::run_pidns_init(std::io::stdin().as_fd()) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(err) => {
+            report_pidns_init_error(&err);
+            ExitCode::FAILURE
+        }
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn report_pidns_init_error(err: &std::io::Error) {
+    use std::os::fd::AsFd as _;
+    let payload = rustkube_rt::launch::encode_launch_error(&err.to_string());
+    let _sent = rustix::net::send(
+        std::io::stdin().as_fd(),
+        &payload,
+        rustix::net::SendFlags::NOSIGNAL | rustix::net::SendFlags::DONTWAIT,
+    );
+    write_stderr(&format!("rustkube-launch: {err}\n"));
+}
+
+fn is_bare_pidns_init(args: &[OsString], skip: usize) -> bool {
+    matches!(args.get(skip..), Some([mode]) if mode == "pidns-init")
+}
+
 /// Runs `role` with `args` (including argv\[0\] and the `skip` leading
 /// arguments [`role`] returned).
 pub fn run_role(role: Role, skip: usize, args: Vec<OsString>) -> ExitCode {
-    let rest: Vec<OsString> = args.into_iter().skip(skip).collect();
     match role {
-        Role::Server { legacy: true } => crate::server::run_server_argv(rest),
-        Role::Server { legacy: false } => crate::server::run_server(&rest),
+        Role::Launch => {
+            if is_bare_pidns_init(&args, skip) {
+                drop(args);
+                return run_pidns_init();
+            }
+            name_process(role);
+            ExitCode::from(rustkube_rt::launch::main_with_args(
+                args.into_iter().skip(skip),
+            ))
+        }
+        Role::Server { legacy: true } => {
+            let rest: Vec<OsString> = args.into_iter().skip(skip).collect();
+            crate::server::run_server_argv(rest)
+        }
+        Role::Server { legacy: false } => {
+            let rest: Vec<OsString> = args.into_iter().skip(skip).collect();
+            crate::server::run_server(&rest)
+        }
         Role::Anchor => {
+            let rest: Vec<OsString> = args.into_iter().skip(skip).collect();
             name_process(role);
             ExitCode::from(rustkube_anchor::cli::main_with_args(rest))
         }
         Role::Rt => {
+            let rest: Vec<OsString> = args.into_iter().skip(skip).collect();
             name_process(role);
             ExitCode::from(rustkube_rt::rt::main_with_args(rest))
-        }
-        Role::Launch => {
-            name_process(role);
-            ExitCode::from(rustkube_rt::launch::main_with_args(rest.into_iter()))
         }
     }
 }
@@ -120,7 +222,17 @@ pub fn run_role(role: Role, skip: usize, args: Vec<OsString>) -> ExitCode {
 /// kept as is; see [`needs_rename`]).
 fn name_process(role: Role) {
     const COMM: &str = "/proc/self/comm";
-    let Ok(current) = std::fs::read_to_string(COMM) else {
+    let Ok(mut file) = std::fs::File::open(COMM) else {
+        return;
+    };
+    let mut buf = [0u8; 32];
+    let Ok(n) = file.read(&mut buf) else {
+        return;
+    };
+    let Some(bytes) = buf.get(..n) else {
+        return;
+    };
+    let Ok(current) = core::str::from_utf8(bytes) else {
         return;
     };
     if needs_rename(current.trim_end(), role) {
@@ -211,5 +323,52 @@ mod tests {
             "rustkube-server",
             Role::Server { legacy: true }
         ));
+    }
+
+    #[test]
+    fn take_pidns_init_matches_only_bare_pidns_init() {
+        assert_eq!(
+            take_pidns_init(os(&["rustkube-launch", "pidns-init"]).into_iter()),
+            Ok(())
+        );
+        assert_eq!(
+            take_pidns_init(os(&["/usr/bin/rustkube-launch", "pidns-init"]).into_iter()),
+            Ok(())
+        );
+        assert_eq!(
+            take_pidns_init(os(&["rustkube", "__launch", "pidns-init"]).into_iter()),
+            Ok(())
+        );
+
+        let passthrough_cases = [
+            &[][..],
+            &["rustkube"],
+            &["rustkube-launch"],
+            &["rustkube-launch", "init"],
+            &["rustkube-launch", "pidns-init", "--extra"],
+            &["rustkube", "__launch"],
+            &["rustkube", "__launch", "init"],
+            &["rustkube", "__launch", "pidns-init", "--extra"],
+            &["rustkube", "pidns-init"],
+            &["rustkube", "agent", "--server", "x"],
+        ];
+        for argv in passthrough_cases {
+            let expected = os(argv);
+            assert_eq!(take_pidns_init(expected.clone().into_iter()), Err(expected));
+        }
+
+        assert!(is_bare_pidns_init(
+            &os(&["rustkube-launch", "pidns-init"]),
+            1
+        ));
+        assert!(is_bare_pidns_init(
+            &os(&["rustkube", "__launch", "pidns-init"]),
+            2
+        ));
+        assert!(!is_bare_pidns_init(
+            &os(&["rustkube-launch", "pidns-init", "--x"]),
+            1
+        ));
+        assert!(!is_bare_pidns_init(&os(&["rustkube-launch", "init"]), 1));
     }
 }

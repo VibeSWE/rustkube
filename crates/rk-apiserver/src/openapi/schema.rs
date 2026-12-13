@@ -130,20 +130,26 @@ fn special(name: &str, flavor: Flavor) -> Option<Value> {
 
 /// Collects reachable definitions (see the module docs).
 #[derive(Debug)]
-pub(crate) struct Definitions {
+pub(crate) struct Definitions<'a> {
     flavor: Flavor,
+    meta: &'a meta::MetaMap,
     gvks: BTreeMap<MsgId, Vec<Value>>,
     out: BTreeMap<String, Value>,
     queue: Vec<MsgId>,
     seen: BTreeSet<MsgId>,
 }
 
-impl Definitions {
+impl<'a> Definitions<'a> {
     /// A builder; `gvks` are the served `x-kubernetes-group-version-kind`s
     /// per message.
-    pub(crate) fn new(flavor: Flavor, gvks: BTreeMap<MsgId, Vec<Value>>) -> Self {
+    pub(crate) fn new(
+        flavor: Flavor,
+        meta: &'a meta::MetaMap,
+        gvks: BTreeMap<MsgId, Vec<Value>>,
+    ) -> Self {
         Self {
             flavor,
+            meta,
             gvks,
             out: BTreeMap::new(),
             queue: Vec::new(),
@@ -205,7 +211,7 @@ impl Definitions {
         let mut props = Map::new();
         let mut required = Vec::new();
         self.collect(id, &mut props, &mut required, 0);
-        let dm = tables::definition_name(id).and_then(|n| meta::definition(&n));
+        let dm = tables::definition_name(id).and_then(|n| meta::definition(self.meta, &n));
         let mut m = Map::new();
         if let Some(dm) = dm {
             // Upstream's explicit list is authoritative.
@@ -334,7 +340,7 @@ fn is_zero(v: &Value) -> bool {
 }
 
 /// Sets `enum` on a scalar (`"type"`-carrying, non-`$ref`) schema.
-fn set_enum(obj: &mut Map<String, Value>, values: Option<&'static Value>) {
+fn set_enum(obj: &mut Map<String, Value>, values: Option<&Value>) {
     if let Some(v) = values {
         if obj.contains_key("type") && !obj.contains_key("$ref") {
             obj.insert("enum".to_owned(), v.clone());
@@ -344,7 +350,7 @@ fn set_enum(obj: &mut Map<String, Value>, values: Option<&'static Value>) {
 
 /// Adds upstream's `description` / `default` / `enum` of property `name` to
 /// its (not yet `allOf`-wrapped) schema `s`.
-fn annotate(s: &mut Value, dm: meta::DefMeta, name: &str, flavor: Flavor) {
+fn annotate(s: &mut Value, dm: meta::DefMeta<'_>, name: &str, flavor: Flavor) {
     let Value::Object(obj) = s else {
         return;
     };
@@ -449,7 +455,8 @@ mod tests {
     fn pod_definitions() {
         let mut gvks = BTreeMap::new();
         gvks.insert(rk_api_core::Pod::MSG, vec![gvk_value("", "v1", "Pod")]);
-        let mut d = Definitions::new(Flavor::V2, gvks);
+        let meta_defs = meta::load();
+        let mut d = Definitions::new(Flavor::V2, &meta_defs, gvks);
         d.queue_kinds();
         let defs = d.finish();
         let pod = &defs["io.k8s.api.core.v1.Pod"];
@@ -502,7 +509,8 @@ mod tests {
             rk_api_apps::Deployment::MSG,
             vec![gvk_value("apps", "v1", "Deployment")],
         );
-        let mut d = Definitions::new(Flavor::V3, gvks);
+        let meta_defs = meta::load();
+        let mut d = Definitions::new(Flavor::V3, &meta_defs, gvks);
         d.queue_kinds();
         let defs = d.finish();
         let spec = &defs["io.k8s.api.apps.v1.DeploymentSpec"];
@@ -534,7 +542,8 @@ mod tests {
                 gvks.insert(k.msg, vec![gvk_value(g.group, g.version, name)]);
             }
         }
-        let mut d = Definitions::new(flavor, gvks);
+        let meta_defs = meta::load();
+        let mut d = Definitions::new(flavor, &meta_defs, gvks);
         d.queue_kinds();
         d.finish()
     }
@@ -545,11 +554,12 @@ mod tests {
     /// description (`kubectl explain` prints both).
     #[test]
     fn enums_match_pinned_upstream() {
+        let meta_defs = meta::load();
         for flavor in [Flavor::V2, Flavor::V3] {
             let defs = all_definitions(flavor);
             let mut core = 0usize;
             for (name, d) in &defs {
-                let Some(dm) = meta::definition(name) else {
+                let Some(dm) = meta::definition(&meta_defs, name) else {
                     continue;
                 };
                 for p in dm.property_names() {
@@ -652,6 +662,7 @@ mod tests {
     /// The pinned upstream (Kubernetes 1.37.3) `required` lists, exactly.
     #[test]
     fn required_lists_match_pinned_upstream() {
+        let meta_defs = meta::load();
         for flavor in [Flavor::V2, Flavor::V3] {
             let defs = all_definitions(flavor);
             for (name, want) in [
@@ -680,7 +691,10 @@ mod tests {
                 ),
             ] {
                 let have = defs[name].get("required").cloned().unwrap_or(json!([]));
-                let upstream: Vec<&str> = meta::definition(name).unwrap().required().collect();
+                let upstream: Vec<&str> = meta::definition(&meta_defs, name)
+                    .unwrap()
+                    .required()
+                    .collect();
                 assert_eq!(have, json!(upstream), "{name} ({flavor:?}) vs upstream");
                 assert_eq!(have, want, "{name} ({flavor:?})");
             }
@@ -689,7 +703,7 @@ mod tests {
             // names all exist as properties (none silently dropped), and
             // the definition is described.
             for (name, d) in &defs {
-                let Some(dm) = meta::definition(name) else {
+                let Some(dm) = meta::definition(&meta_defs, name) else {
                     continue;
                 };
                 let props = d.get("properties").and_then(Value::as_object);

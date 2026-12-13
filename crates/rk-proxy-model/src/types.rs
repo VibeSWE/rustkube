@@ -3,6 +3,7 @@
 use core::fmt;
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 
 use crate::config::{IpCidr, ProxyConfig};
 
@@ -164,11 +165,11 @@ impl SessionAffinity {
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct ServicePortId {
     /// Service namespace.
-    pub namespace: String,
+    pub namespace: Arc<str>,
     /// Service name.
-    pub name: String,
+    pub name: Arc<str>,
     /// `ServicePort.name` (may be empty for single-port services).
-    pub port_name: String,
+    pub port_name: Arc<str>,
     /// L4 protocol.
     pub protocol: Protocol,
     /// Service port number (`1..=65535`).
@@ -351,14 +352,16 @@ pub struct ServicePortRule {
     /// Optional `healthCheckNodePort` (`LoadBalancer` + `externalTrafficPolicy: Local`).
     pub health_check_node_port: Option<u16>,
     /// Sorted, deduplicated endpoints serving internal (`ClusterIP`) traffic.
-    pub internal_endpoints: Vec<BackendEndpoint>,
+    pub internal_endpoints: Arc<[BackendEndpoint]>,
     /// Sorted, deduplicated endpoints serving external (`NodePort`/`LoadBalancer`/`ExternalIP`) traffic.
-    pub external_endpoints: Vec<BackendEndpoint>,
+    pub external_endpoints: Arc<[BackendEndpoint]>,
     /// Sorted, deduplicated cluster-wide endpoints (ignoring `internalTrafficPolicy: Local` and
     /// `externalTrafficPolicy: Local`), used for in-cluster pod and host-local traffic hitting an
     /// `externalTrafficPolicy: Local` VIP or NodePort.
-    pub cluster_endpoints: Vec<BackendEndpoint>,
+    pub cluster_endpoints: Arc<[BackendEndpoint]>,
     /// Distinct ready (non-terminating) node-local endpoint IPs serving this ServicePort.
+    ///
+    /// Populated only when `health_check_node_port.is_some()` (empty otherwise).
     pub local_ready_ips: BTreeSet<IpAddr>,
     /// Service-wide count of distinct ready (non-terminating) node-local endpoint IPs for this
     /// Service and IP family (used for `healthCheckNodePort` and diagnostics).
@@ -400,29 +403,41 @@ impl ServicePortRule {
 
     /// Collects all unique IPv4 backend IPs referenced by this service rule.
     pub fn collect_hairpin_v4(&self, out: &mut BTreeSet<Ipv4Addr>) {
-        for ep in self
-            .internal_endpoints
-            .iter()
-            .chain(self.external_endpoints.iter())
-            .chain(self.cluster_endpoints.iter())
-        {
-            if let IpAddr::V4(v4) = ep.ip {
-                out.insert(v4);
+        let mut insert_all = |eps: &[BackendEndpoint]| {
+            for ep in eps {
+                if let IpAddr::V4(v4) = ep.ip {
+                    out.insert(v4);
+                }
             }
+        };
+        insert_all(&self.cluster_endpoints);
+        if !Arc::ptr_eq(&self.internal_endpoints, &self.cluster_endpoints) {
+            insert_all(&self.internal_endpoints);
+        }
+        if !Arc::ptr_eq(&self.external_endpoints, &self.cluster_endpoints)
+            && !Arc::ptr_eq(&self.external_endpoints, &self.internal_endpoints)
+        {
+            insert_all(&self.external_endpoints);
         }
     }
 
     /// Collects all unique IPv6 backend IPs referenced by this service rule.
     pub fn collect_hairpin_v6(&self, out: &mut BTreeSet<Ipv6Addr>) {
-        for ep in self
-            .internal_endpoints
-            .iter()
-            .chain(self.external_endpoints.iter())
-            .chain(self.cluster_endpoints.iter())
-        {
-            if let IpAddr::V6(v6) = ep.ip {
-                out.insert(v6);
+        let mut insert_all = |eps: &[BackendEndpoint]| {
+            for ep in eps {
+                if let IpAddr::V6(v6) = ep.ip {
+                    out.insert(v6);
+                }
             }
+        };
+        insert_all(&self.cluster_endpoints);
+        if !Arc::ptr_eq(&self.internal_endpoints, &self.cluster_endpoints) {
+            insert_all(&self.internal_endpoints);
+        }
+        if !Arc::ptr_eq(&self.external_endpoints, &self.cluster_endpoints)
+            && !Arc::ptr_eq(&self.external_endpoints, &self.internal_endpoints)
+        {
+            insert_all(&self.external_endpoints);
         }
     }
 }

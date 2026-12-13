@@ -8,7 +8,7 @@ use crate::input::{
     ContainerInput, LabelSelectorInput, NodeInput, NodeSelectorTermInput, PdbInput,
     PodAffinityTermInput, PodInput, PreemptionPolicy, ResourceList, TopologySpreadInput,
 };
-use crate::intern::{Interner, Sym};
+use crate::intern::{Interner, Sym, SymMarks};
 use crate::selector::{AffinityTerm, LabelSelector, Labels, NodeTerm, SelOp, WeightedAffinityTerm};
 
 /// `v1.LabelTopologyZone`.
@@ -116,6 +116,30 @@ impl ResourceVec {
             && self.memory == 0
             && self.ephemeral_storage == 0
             && self.scalars.iter().all(|&(_, v)| v == 0)
+    }
+
+    pub(crate) fn mark_syms(&self, marks: &mut SymMarks) {
+        let Self {
+            milli_cpu: _,
+            memory: _,
+            ephemeral_storage: _,
+            scalars,
+        } = self;
+        for &(k, _) in scalars {
+            marks.mark(k);
+        }
+    }
+
+    /// Drops zero-valued scalar entries whose keys are not in `keep_keys`
+    /// (preserves node-allocatable scalar keys so steady-state assume/forget
+    /// remains allocation-free while allowing dead extended-resource symbols
+    /// to be reclaimed).
+    pub(crate) fn prune_unused_zero_scalars(&mut self, keep_keys: Option<&Self>) {
+        self.scalars.retain(|&(k, v)| {
+            v != 0
+                || keep_keys
+                    .is_some_and(|kk| kk.scalars.binary_search_by_key(&k, |&(n, _)| n).is_ok())
+        });
     }
 }
 
@@ -514,6 +538,26 @@ impl NodeInfo {
             allowed_pods,
         })
     }
+
+    pub(crate) fn mark_syms(&self, marks: &mut SymMarks) {
+        let Self {
+            name,
+            labels,
+            taints,
+            unschedulable: _,
+            allocatable,
+            allowed_pods: _,
+        } = self;
+        marks.mark(*name);
+        labels.mark_syms(marks);
+        for t in taints {
+            let Taint { key, value, effect } = *t;
+            marks.mark(key);
+            marks.mark(value);
+            marks.mark(effect);
+        }
+        allocatable.mark_syms(marks);
+    }
 }
 
 /// Compiled topology spread constraint.
@@ -587,6 +631,19 @@ impl PdbInfo {
             && !self.selector.is_empty()
             && self.matches_pod(pod, interner)
             && !self.disrupted_pods.iter().any(|n| **n == *pod.name())
+    }
+
+    pub(crate) fn mark_syms(&self, marks: &mut SymMarks) {
+        let Self {
+            key: _,
+            uid: _,
+            namespace,
+            selector,
+            disruptions_allowed: _,
+            disrupted_pods: _,
+        } = self;
+        marks.mark(*namespace);
+        selector.mark_syms(marks);
     }
 }
 
@@ -844,6 +901,102 @@ impl PodInfo {
                     && !tolerations_tolerate(&self.tolerations, t)
             })
             .copied()
+    }
+
+    pub(crate) fn mark_syms(&self, marks: &mut SymMarks) {
+        let Self {
+            key: _,
+            uid: _,
+            namespace,
+            labels,
+            terminating: _,
+            preempted_by_scheduler: _,
+            mirror: _,
+            node_name,
+            priority: _,
+            preemption_policy: _,
+            start_time_secs: _,
+            nominated_node,
+            requests,
+            non_zero_cpu: _,
+            non_zero_mem: _,
+            host_ports,
+            node_selector,
+            required_node_affinity,
+            preferred_node_affinity,
+            preferred_node_affinity_invalid: _,
+            node_name_conflict: _,
+            tolerations,
+            tolerates_unschedulable: _,
+            required_affinity,
+            required_anti_affinity,
+            preferred_affinity,
+            preferred_anti_affinity,
+            spread,
+            spread_system_defaulted: _,
+        } = self;
+        marks.mark(*namespace);
+        labels.mark_syms(marks);
+        marks.mark(*node_name);
+        marks.mark(*nominated_node);
+        requests.mark_syms(marks);
+        for hp in host_ports {
+            let HostPort {
+                ip,
+                protocol,
+                port: _,
+            } = *hp;
+            marks.mark(ip);
+            marks.mark(protocol);
+        }
+        for &(k, v) in node_selector {
+            marks.mark(k);
+            marks.mark(v);
+        }
+        if let Some(terms) = required_node_affinity {
+            for t in terms.iter().flatten() {
+                t.mark_syms(marks);
+            }
+        }
+        for (_, t) in preferred_node_affinity {
+            t.mark_syms(marks);
+        }
+        for tol in tolerations {
+            let Toleration {
+                key,
+                op: _,
+                value,
+                effect,
+            } = *tol;
+            marks.mark(key);
+            marks.mark(value);
+            marks.mark(effect);
+        }
+        for t in required_affinity {
+            t.mark_syms(marks);
+        }
+        for t in required_anti_affinity {
+            t.mark_syms(marks);
+        }
+        for wt in preferred_affinity {
+            wt.term.mark_syms(marks);
+        }
+        for wt in preferred_anti_affinity {
+            wt.term.mark_syms(marks);
+        }
+        for c in spread {
+            let SpreadConstraint {
+                max_skew: _,
+                topology_key,
+                hard: _,
+                selector,
+                min_domains: _,
+                honor_node_affinity: _,
+                honor_node_taints: _,
+            } = c;
+            marks.mark(*topology_key);
+            selector.mark_syms(marks);
+        }
     }
 }
 

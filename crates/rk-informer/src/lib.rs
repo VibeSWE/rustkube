@@ -64,7 +64,8 @@ pub use events::{
 pub use factory::{FactoryHandle, SharedInformerFactory};
 pub use index::{INDEX_BY_NAMESPACE, INDEX_BY_OWNER_UID, IndexDef, IndexFunc};
 pub use informer::{
-    DEFAULT_LIST_PAGE_LIMIT, InformerConfig, InformerStats, SharedIndexInformer, SyncMode,
+    DEFAULT_LIST_PAGE_LIMIT, InformerConfig, InformerStats, InformerTransform, SharedIndexInformer,
+    SyncMode, TombstoneFn, default_tombstone,
 };
 pub use key::ObjectKey;
 pub use store::{Lister, StoreSnapshot};

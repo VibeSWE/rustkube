@@ -526,9 +526,10 @@ impl<S: KvStore> ApiPipeline<S> {
         }
         // Synchronous evaluation (nothing non-`Send` lives across an await).
         let next = {
-            let crd_schema = versions
+            let crd_openapi = versions
                 .and_then(|cv| cv.crd.served_version(&vreq.version))
-                .map(|v| OpenApiMergeSchema(&v.openapi));
+                .map(|v| v.openapi_json());
+            let crd_schema = crd_openapi.as_ref().map(OpenApiMergeSchema);
             let schema: &dyn MergeSchema = match &crd_schema {
                 Some(s) => s,
                 None => &BuiltinMergeSchema,

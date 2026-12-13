@@ -920,9 +920,8 @@ impl WorkloadInformers {
                     f.informer_with(
                         InformerConfig::default()
                             .with_request_context(cfg.request_for(ControllerName::NodeLifecycle))
-                            .with_scope(NamespaceScope::namespaced(
-                                NODE_LEASE_NAMESPACE.to_owned(),
-                            )),
+                            .with_scope(NamespaceScope::namespaced(NODE_LEASE_NAMESPACE.to_owned()))
+                            .with_strip_managed_fields(true),
                     )
                 })
                 .transpose()?,
@@ -994,13 +993,35 @@ fn missing_informer(name: ControllerName) -> ControllerError {
     ControllerError::invalid_config(format!("{name}: storage informers were not created"))
 }
 
+fn gc_informer<T, C>(
+    f: &SharedInformerFactory<C>,
+    cfg: &ControllerManagerConfig,
+) -> Result<SharedIndexInformer<Kube<T>>, rk_informer::InformerError>
+where
+    T: ApiKind,
+    C: RkClient + Clone + 'static,
+{
+    if cfg.is_enabled(ControllerName::GarbageCollector)
+        && !is_ignored_resource(&Kube::<T>::gvr(), &cfg.gc_ignored_resources)
+    {
+        f.informer_with(
+            InformerConfig::default()
+                .with_request_context(cfg.request.clone())
+                .with_strip_managed_fields(true)
+                .with_track_relist_keys(true),
+        )
+    } else {
+        f.informer()
+    }
+}
+
 impl Informers {
     fn new<C: RkClient + Clone + 'static>(
         f: &SharedInformerFactory<C>,
         cfg: &ControllerManagerConfig,
     ) -> Result<Self, ControllerError> {
-        let pods = f.informer()?;
-        let nodes = f.informer()?;
+        let pods = gc_informer(f, cfg)?;
+        let nodes = gc_informer(f, cfg)?;
         let storage = StorageInformers::new(f, cfg, &pods, &nodes)?;
         let workloads = WorkloadInformers::new(f, cfg)?;
         let resourceclaim = if cfg.is_enabled(ControllerName::ResourceClaim) {
@@ -1014,24 +1035,28 @@ impl Informers {
         };
         let svms = if cfg.is_enabled(ControllerName::StorageVersionMigrator) {
             Some(
-                f.informer_with(InformerConfig::default().with_request_context(
-                    cfg.request_for(ControllerName::StorageVersionMigrator),
-                ))?,
+                f.informer_with(
+                    InformerConfig::default()
+                        .with_request_context(
+                            cfg.request_for(ControllerName::StorageVersionMigrator),
+                        )
+                        .with_strip_managed_fields(true),
+                )?,
             )
         } else {
             None
         };
         Ok(Self {
             pods,
-            rss: f.informer()?,
-            deps: f.informer()?,
-            svcs: f.informer()?,
+            rss: gc_informer(f, cfg)?,
+            deps: gc_informer(f, cfg)?,
+            svcs: gc_informer(f, cfg)?,
             nodes,
-            slices: f.informer()?,
-            nss: f.informer()?,
-            sas: f.informer()?,
-            cms: f.informer()?,
-            secrets: f.informer()?,
+            slices: gc_informer(f, cfg)?,
+            nss: gc_informer(f, cfg)?,
+            sas: gc_informer(f, cfg)?,
+            cms: gc_informer(f, cfg)?,
+            secrets: gc_informer(f, cfg)?,
             storage,
             workloads,
             resourceclaim,
@@ -1287,7 +1312,9 @@ where
         // write with: reads and writes are authorized against one RBAC subject.
         let factory = SharedInformerFactory::with_default_config(
             self.client.clone(),
-            InformerConfig::default().with_request_context(self.config.request.clone()),
+            InformerConfig::default()
+                .with_request_context(self.config.request.clone())
+                .with_strip_managed_fields(true),
         );
         let inf = Informers::new(&factory, &self.config)?;
         let slot = TermSlot::default();

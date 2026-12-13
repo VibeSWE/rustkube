@@ -583,6 +583,23 @@ impl Cluster {
             .map(HaDriver::replica_mut)
     }
 
+    /// Reads the raw on-disk snapshot bytes for replica `id`'s latest snapshot.
+    pub fn latest_snapshot_bytes(&mut self, id: u64) -> Option<Vec<u8>> {
+        let n = self.nodes.get_mut(&id)?;
+        let idx = n.replica()?.latest_snapshot()?.index;
+        n.ckpts.read(idx, u64::MAX).ok()
+    }
+
+    /// Loads replica `id`'s latest snapshot in wire form on demand.
+    pub fn load_latest_wire_snapshot(
+        &mut self,
+        id: u64,
+    ) -> Option<Arc<rk_raft_store::ha::snapshot::SnapshotBlob>> {
+        let n = self.nodes.get_mut(&id)?;
+        let r = n.driver.as_ref()?.replica();
+        r.load_latest_wire_snapshot(&mut n.ckpts).ok().flatten()
+    }
+
     /// The live leader with the highest term.
     pub fn leader(&self) -> Option<u64> {
         self.nodes

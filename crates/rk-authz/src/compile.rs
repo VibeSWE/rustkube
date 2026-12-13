@@ -7,6 +7,7 @@
 //! promoted to cluster scope), and every `roleRef` is validated for its binding
 //! kind before any grant is published.
 
+use std::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::sync::{Arc, PoisonError, RwLock};
 
@@ -17,7 +18,7 @@ use rk_authz_eval::{
     BindingSpec, RbacSnapshot, RoleRefSpec, Rule, SnapshotBuilder, SnapshotError, SubjectSpec,
 };
 
-use crate::aggregation::aggregate_cluster_roles;
+use crate::aggregation::effective_cluster_role_rules;
 
 /// `rbac/v1.PolicyRule` → evaluator [`Rule`].
 #[must_use]
@@ -97,10 +98,31 @@ pub fn try_compile_snapshot(
     roles: &[Role],
     role_bindings: &[RoleBinding],
 ) -> Result<RbacSnapshot, SnapshotError> {
+    try_compile_snapshot_refs(cluster_roles, cluster_role_bindings, roles, role_bindings)
+}
+
+/// Borrowed counterpart of [`try_compile_snapshot`]: feeds references and
+/// iterators straight into [`SnapshotBuilder`] without deep-cloning the input
+/// RBAC objects into intermediate `Vec`s.
+///
+/// # Errors
+/// [`SnapshotError::TooLarge`].
+pub fn try_compile_snapshot_refs<'a, R, Icrb, Ir, Irb>(
+    cluster_roles: &[R],
+    cluster_role_bindings: Icrb,
+    roles: Ir,
+    role_bindings: Irb,
+) -> Result<RbacSnapshot, SnapshotError>
+where
+    R: Borrow<ClusterRole>,
+    Icrb: IntoIterator<Item = &'a ClusterRoleBinding>,
+    Ir: IntoIterator<Item = &'a Role>,
+    Irb: IntoIterator<Item = &'a RoleBinding>,
+{
     let mut b = SnapshotBuilder::new();
-    let effective = aggregate_cluster_roles(cluster_roles);
+    let effective = effective_cluster_role_rules(cluster_roles);
     for (cr, rules) in cluster_roles.iter().zip(&effective) {
-        b.add_cluster_role(&cr.metadata.name, rules_from_policy(rules));
+        b.add_cluster_role(&cr.borrow().metadata.name, rules_from_policy(rules));
     }
     for r in roles {
         let rules = rules_from_policy(r.rules.as_deref().unwrap_or_default());
@@ -210,15 +232,16 @@ impl RbacObjectCache {
     /// controller would persist).
     #[must_use]
     pub fn aggregated_cluster_roles(&self) -> Vec<ClusterRole> {
-        let crs: Vec<ClusterRole> = self.cluster_roles.values().cloned().collect();
-        let effective = aggregate_cluster_roles(&crs);
-        crs.into_iter()
+        let crs: Vec<&ClusterRole> = self.cluster_roles.values().collect();
+        let effective = effective_cluster_role_rules(&crs);
+        crs.iter()
             .zip(effective)
-            .map(|(mut cr, rules)| {
-                if cr.aggregation_rule.is_some() {
-                    cr.rules = Some(rules);
+            .map(|(cr, rules)| {
+                let mut out = (*cr).clone();
+                if out.aggregation_rule.is_some() {
+                    out.rules = Some(rules.into_owned());
                 }
-                cr
+                out
             })
             .collect()
     }
@@ -226,11 +249,14 @@ impl RbacObjectCache {
     /// Compiles the current object set.
     #[must_use]
     pub fn compile(&self) -> RbacSnapshot {
-        let crs: Vec<ClusterRole> = self.cluster_roles.values().cloned().collect();
-        let crbs: Vec<ClusterRoleBinding> = self.cluster_role_bindings.values().cloned().collect();
-        let roles: Vec<Role> = self.roles.values().cloned().collect();
-        let rbs: Vec<RoleBinding> = self.role_bindings.values().cloned().collect();
-        compile_snapshot(&crs, &crbs, &roles, &rbs)
+        let crs: Vec<&ClusterRole> = self.cluster_roles.values().collect();
+        try_compile_snapshot_refs(
+            &crs,
+            self.cluster_role_bindings.values(),
+            self.roles.values(),
+            self.role_bindings.values(),
+        )
+        .unwrap_or_default()
     }
 }
 

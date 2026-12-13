@@ -501,6 +501,80 @@ pub struct CompiledRuleSet {
 const _: () = assert!(core::mem::size_of::<CompiledRuleSet>() <= 48);
 
 impl CompiledRuleSet {
+    /// Compiles a single `x-kubernetes-validations` rule against `self_type`, enforcing
+    /// `optionalOldSelf`, return-type rules, and `budget` on the rule + optional
+    /// `messageExpression` static cost. Returns `(compiled_rule, rule_estimated_cost)`.
+    pub fn compile_rule(
+        spec: &ValidationRuleSpec,
+        self_type: &CelType,
+        config: &CompileConfig,
+        budget: u64,
+        cache: &mut ProgramCache,
+    ) -> Result<(CompiledValidationRule, u64), CelError> {
+        let env = CompileEnv::new(self_type.clone()).with_optional_old_self(spec.optional_old_self);
+        let prog = cache.get_or_compile(&spec.rule, &env, config)?;
+        if !matches!(prog.result_type(), CelType::Bool | CelType::Dyn) {
+            return Err(err_cold(
+                CelErrorKind::TypeError,
+                "x-kubernetes-validations rule must evaluate to bool",
+            ));
+        }
+        if spec.optional_old_self && !prog.uses_old_self() {
+            return Err(err_cold(
+                CelErrorKind::InvalidArgument,
+                "optionalOldSelf may not be set if oldSelf is not used in rule",
+            ));
+        }
+        let mut rule_cost = prog.estimated_cost().max;
+
+        let msg_prog = if let Some(ref expr) = spec.message_expression {
+            let mp = cache.get_or_compile(expr, &env, config)?;
+            if !matches!(mp.result_type(), CelType::String { .. } | CelType::Dyn) {
+                return Err(err_cold(
+                    CelErrorKind::TypeError,
+                    "messageExpression must evaluate to string",
+                ));
+            }
+            rule_cost = rule_cost.saturating_add(mp.estimated_cost().max);
+            Some(mp)
+        } else {
+            None
+        };
+
+        if rule_cost > budget {
+            return Err(err_cost_budget(rule_cost, budget));
+        }
+
+        Ok((
+            CompiledValidationRule {
+                program: prog,
+                message_program: msg_prog,
+                message: spec.message.clone(),
+                reason: spec.reason.clone(),
+                field_path: spec.field_path.clone(),
+            },
+            rule_cost,
+        ))
+    }
+
+    /// Assembles a [`CompiledRuleSet`] directly from pre-compiled rules (enforcing
+    /// `per_crd_budget` on `total_estimated_cost`).
+    pub fn from_compiled_rules(
+        rules: Vec<CompiledValidationRule>,
+        total_estimated_cost: u64,
+        per_crd_budget: u64,
+        runtime_cost_budget: u64,
+    ) -> Result<Self, CelError> {
+        if total_estimated_cost > per_crd_budget {
+            return Err(err_cost_budget(total_estimated_cost, per_crd_budget));
+        }
+        Ok(Self {
+            rules,
+            total_estimated_cost,
+            runtime_cost_budget,
+        })
+    }
+
     /// Compiles all rules against `self_type`, enforcing both per-rule and per-CRD
     /// (`DEFAULT_PER_CRD_COST_BUDGET`) static cost budgets and `optionalOldSelf` validity.
     pub fn compile(
@@ -514,55 +588,21 @@ impl CompiledRuleSet {
         let mut total_cost = 0u64;
 
         for spec in specs {
-            let env =
-                CompileEnv::new(self_type.clone()).with_optional_old_self(spec.optional_old_self);
-            let prog = cache.get_or_compile(&spec.rule, &env, config)?;
-            if !matches!(prog.result_type(), CelType::Bool | CelType::Dyn) {
-                return Err(err_cold(
-                    CelErrorKind::TypeError,
-                    "x-kubernetes-validations rule must evaluate to bool",
-                ));
-            }
-            if spec.optional_old_self && !prog.uses_old_self() {
-                return Err(err_cold(
-                    CelErrorKind::InvalidArgument,
-                    "optionalOldSelf may not be set if oldSelf is not used in rule",
-                ));
-            }
-            total_cost = total_cost.saturating_add(prog.estimated_cost().max);
-
-            let msg_prog = if let Some(ref expr) = spec.message_expression {
-                let mp = cache.get_or_compile(expr, &env, config)?;
-                if !matches!(mp.result_type(), CelType::String { .. } | CelType::Dyn) {
-                    return Err(err_cold(
-                        CelErrorKind::TypeError,
-                        "messageExpression must evaluate to string",
-                    ));
-                }
-                total_cost = total_cost.saturating_add(mp.estimated_cost().max);
-                Some(mp)
-            } else {
-                None
-            };
-
+            let (rule, rule_cost) =
+                Self::compile_rule(spec, self_type, config, per_crd_budget, cache)?;
+            total_cost = total_cost.saturating_add(rule_cost);
             if total_cost > per_crd_budget {
                 return Err(err_cost_budget(total_cost, per_crd_budget));
             }
-
-            compiled.push(CompiledValidationRule {
-                program: prog,
-                message_program: msg_prog,
-                message: spec.message.clone(),
-                reason: spec.reason.clone(),
-                field_path: spec.field_path.clone(),
-            });
+            compiled.push(rule);
         }
 
-        Ok(Self {
-            rules: compiled,
-            total_estimated_cost: total_cost,
-            runtime_cost_budget: config.runtime_cost_budget,
-        })
+        Self::from_compiled_rules(
+            compiled,
+            total_cost,
+            per_crd_budget,
+            config.runtime_cost_budget,
+        )
     }
 
     /// Compiles with default per-rule (`10_000_000`) and per-CRD (`100_000_000`) budgets.

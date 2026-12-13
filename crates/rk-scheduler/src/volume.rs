@@ -49,7 +49,7 @@ use crate::objects::{
     StorageClassObject, VolumeAttachmentObject,
 };
 use crate::queue::ClusterEvent;
-use crate::rv::RvTracker;
+use crate::rv::{LOW_CARDINALITY_TOMBSTONES, RvTracker};
 
 /// `VolumeBindingArgs` (+ the score weight of the default profile entry).
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -121,6 +121,15 @@ fn split<T>(ev: &InformerEvent<T>) -> (&Arc<T>, bool) {
     }
 }
 
+fn split_owned<T>(ev: InformerEvent<T>) -> (Arc<T>, bool) {
+    match ev {
+        InformerEvent::Deleted(o) => (o, true),
+        InformerEvent::Added(o)
+        | InformerEvent::Resync(o)
+        | InformerEvent::Modified { new: o, .. } => (o, false),
+    }
+}
+
 impl VolumeEvent {
     /// `(kind, metadata, is_delete)`.
     fn parts(&self) -> (VolumeKind, &ObjectMeta, bool) {
@@ -142,7 +151,7 @@ impl VolumeEvent {
 }
 
 /// Per-kind `(uid, resourceVersion)` admission of storage events.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 struct VolumeRv {
     pvc: RvTracker,
     pv: RvTracker,
@@ -151,6 +160,20 @@ struct VolumeRv {
     csi_driver: RvTracker,
     capacity: RvTracker,
     attachment: RvTracker,
+}
+
+impl Default for VolumeRv {
+    fn default() -> Self {
+        Self {
+            pvc: RvTracker::default(),
+            pv: RvTracker::default(),
+            class: RvTracker::with_max_tombstones(LOW_CARDINALITY_TOMBSTONES),
+            csi_node: RvTracker::with_max_tombstones(LOW_CARDINALITY_TOMBSTONES),
+            csi_driver: RvTracker::with_max_tombstones(LOW_CARDINALITY_TOMBSTONES),
+            capacity: RvTracker::with_max_tombstones(LOW_CARDINALITY_TOMBSTONES),
+            attachment: RvTracker::default(),
+        }
+    }
 }
 
 impl VolumeRv {
@@ -229,11 +252,7 @@ impl VolumeState {
         self.node_labels.get(name).cloned().unwrap_or_default()
     }
 
-    /// Applies a storage informer event; returns the cluster event that may
-    /// make unschedulable pods schedulable, or `None` when the event was
-    /// dropped as stale (not newer than the last applied / seeded version
-    /// of its key, or a delete of another incarnation).
-    pub fn apply(&mut self, ev: &VolumeEvent) -> Option<ClusterEvent> {
+    fn admit(&mut self, ev: &VolumeEvent) -> bool {
         let (kind, meta, del) = ev.parts();
         let key = if meta.namespace.is_empty() {
             meta.name.clone()
@@ -241,58 +260,94 @@ impl VolumeState {
             rk_volume_binding::pvc_key(&meta.namespace, &meta.name)
         };
         let tracker = self.rv.get(kind);
-        let admitted = if del {
+        if del {
             tracker.admit_delete(&key, &meta.uid, &meta.resource_version)
         } else {
             tracker.admit_upsert(&key, &meta.uid, &meta.resource_version)
-        };
-        admitted.then(|| self.apply_admitted(ev))
+        }
     }
 
-    fn apply_admitted(&mut self, ev: &VolumeEvent) -> ClusterEvent {
+    /// Applies a storage informer event; returns the cluster event that may
+    /// make unschedulable pods schedulable, or `None` when the event was
+    /// dropped as stale (not newer than the last applied / seeded version
+    /// of its key, or a delete of another incarnation).
+    pub fn apply(&mut self, ev: &VolumeEvent) -> Option<ClusterEvent> {
+        self.admit(ev).then(|| self.apply_admitted(ev.clone()))
+    }
+
+    /// Owned counterpart of [`Self::apply`] that moves inner objects out of
+    /// uniquely owned storeless informer `Arc`s without deep-cloning them.
+    pub fn apply_owned(&mut self, ev: VolumeEvent) -> Option<ClusterEvent> {
+        self.admit(&ev).then(|| self.apply_admitted(ev))
+    }
+
+    fn apply_admitted(&mut self, ev: VolumeEvent) -> ClusterEvent {
         let b = &mut self.binder;
         match ev {
             VolumeEvent::Pvc(e) => {
-                let (o, del) = split(e);
+                let (o, del) = split_owned(e);
                 if del {
                     b.remove_pvc(&o.0.metadata.namespace, &o.0.metadata.name);
                     return ClusterEvent::NONE;
                 }
-                b.upsert_pvc(Arc::new(o.0.clone()));
+                b.upsert_pvc(Arc::new(Arc::unwrap_or_clone(o).0));
                 ClusterEvent::PVC_CHANGE
             }
             VolumeEvent::Pv(e) => {
-                let (o, del) = split(e);
+                let (o, del) = split_owned(e);
                 if del {
                     b.remove_pv(&o.0.metadata.name);
                 } else {
-                    b.upsert_pv(Arc::new(o.0.clone()));
+                    b.upsert_pv(Arc::new(Arc::unwrap_or_clone(o).0));
                 }
                 ClusterEvent::PV_CHANGE
             }
             VolumeEvent::StorageClass(e) => {
-                let (o, del) = split(e);
-                b.set_class(&o.0.metadata.name, (!del).then(|| Arc::new(o.0.clone())));
+                let (o, del) = split_owned(e);
+                if del {
+                    b.set_class(&o.0.metadata.name, None);
+                } else {
+                    let sc = Arc::new(Arc::unwrap_or_clone(o).0);
+                    b.set_class(&sc.metadata.name, Some(Arc::clone(&sc)));
+                }
                 ClusterEvent::STORAGE_CLASS_CHANGE
             }
             VolumeEvent::CsiNode(e) => {
-                let (o, del) = split(e);
-                b.set_csi_node(&o.0.metadata.name, (!del).then(|| Arc::new(o.0.clone())));
+                let (o, del) = split_owned(e);
+                if del {
+                    b.set_csi_node(&o.0.metadata.name, None);
+                } else {
+                    let node = Arc::new(Arc::unwrap_or_clone(o).0);
+                    b.set_csi_node(&node.metadata.name, Some(Arc::clone(&node)));
+                }
                 ClusterEvent::CSI_NODE_CHANGE
             }
             VolumeEvent::CsiDriver(e) => {
-                let (o, del) = split(e);
-                b.set_csi_driver(&o.0.metadata.name, (!del).then(|| Arc::new(o.0.clone())));
+                let (o, del) = split_owned(e);
+                if del {
+                    b.set_csi_driver(&o.0.metadata.name, None);
+                } else {
+                    let driver = Arc::new(Arc::unwrap_or_clone(o).0);
+                    b.set_csi_driver(&driver.metadata.name, Some(Arc::clone(&driver)));
+                }
                 ClusterEvent::CSI_DRIVER_CHANGE
             }
             VolumeEvent::Capacity(e) => {
-                let (o, del) = split(e);
-                let key = rk_volume_binding::pvc_key(&o.0.metadata.namespace, &o.0.metadata.name);
-                b.set_capacity(&key, (!del).then(|| Arc::new(o.0.clone())));
+                let (o, del) = split_owned(e);
+                if del {
+                    let key =
+                        rk_volume_binding::pvc_key(&o.0.metadata.namespace, &o.0.metadata.name);
+                    b.set_capacity(&key, None);
+                } else {
+                    let cap = Arc::new(Arc::unwrap_or_clone(o).0);
+                    let key =
+                        rk_volume_binding::pvc_key(&cap.metadata.namespace, &cap.metadata.name);
+                    b.set_capacity(&key, Some(cap));
+                }
                 ClusterEvent::CSI_CAPACITY_CHANGE
             }
             VolumeEvent::Attachment(e) => {
-                let (o, del) = split(e);
+                let (o, del) = split_owned(e);
                 b.set_attachment(&o.0.metadata.name, (!del).then_some(&o.0));
                 if del {
                     ClusterEvent::VOLUME_ATTACHMENT_DELETE

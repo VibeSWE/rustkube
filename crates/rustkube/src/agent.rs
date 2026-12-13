@@ -112,7 +112,7 @@ use rk_client_remote::{
 use rk_cni::{CniRuntime, CniRuntimeConfig};
 use rk_controller_manager::csr::CsrObj;
 use rk_controller_manager::resource::Kube;
-use rk_informer::{SharedInformerFactory, ShutdownController, ShutdownSignal};
+use rk_informer::{InformerConfig, SharedInformerFactory, ShutdownController, ShutdownSignal};
 use rk_kubelet::adapters::{CniNetwork, OciImageService};
 use rk_kubelet::clock::SystemClock;
 use rk_kubelet::config::TaintSpec;
@@ -239,7 +239,11 @@ const AGENT_WORKER_THREADS: usize = 4;
 /// Cap of Tokio's blocking pool (file I/O, image unpacking).
 const AGENT_BLOCKING_THREADS: usize = 32;
 /// Interval at which the mTLS client re-checks the credential file.
-const CERT_RELOAD_INTERVAL: Duration = Duration::from_millis(250);
+///
+/// `rk-client-remote` stats the file before reading PEM/key bytes, so 2 s keeps
+/// steady-state overhead negligible while still picking up rotated certs well
+/// within renewal windows and live-rotation tests.
+const CERT_RELOAD_INTERVAL: Duration = Duration::from_secs(2);
 
 /// Agent error (one boxed message: 8 bytes on the stack).
 #[derive(Debug)]
@@ -2762,7 +2766,10 @@ fn spawn_proxy<B: NftBackend + 'static>(
 ) -> ProxyTask {
     let handle = controller.handle();
     let (task, failed) = supervised(async move {
-        let factory = SharedInformerFactory::new(client);
+        let factory = SharedInformerFactory::with_default_config(
+            client,
+            InformerConfig::new().with_strip_managed_fields(true),
+        );
         let outcome = Box::pin(controller.run_retaining(&factory, shutdown)).await;
         tokio::task::spawn_blocking(move || finish_proxy_run(outcome, &ownership))
             .await
@@ -3147,6 +3154,7 @@ pub fn run(args: &[String], out: &mut dyn std::io::Write, err: &mut dyn std::io:
         }
     };
     rt.block_on(async move {
+        let _trim = rustkube_server_single::heap_trim::spawn_periodic_heap_trim();
         let handle = match Box::pin(start_agent(cfg)).await {
             Ok(h) => h,
             Err(e) => {

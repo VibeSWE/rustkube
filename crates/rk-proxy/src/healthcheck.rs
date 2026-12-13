@@ -43,7 +43,7 @@ pub struct ServiceHealthTarget {
 }
 
 struct ActiveHealthListener {
-    state_tx: watch::Sender<ServiceHealthTarget>,
+    state_tx: watch::Sender<(ServiceHealthTarget, Arc<[u8]>)>,
     shutdown_tx: watch::Sender<bool>,
     local_addr: SocketAddr,
     task: JoinHandle<()>,
@@ -108,7 +108,11 @@ impl HealthCheckServerManager {
         let mut first_err: Option<ProxyError> = None;
         for (&port, target) in desired {
             if let Some(active) = self.listeners.get(&port) {
-                active.state_tx.send_replace(target.clone());
+                let changed = active.state_tx.borrow().0 != *target;
+                if changed {
+                    let rendered = render_health_response(target);
+                    active.state_tx.send_replace((target.clone(), rendered));
+                }
                 continue;
             }
             let bind_sock = SocketAddr::new(self.bind_addr, port);
@@ -125,7 +129,8 @@ impl HealthCheckServerManager {
                 }
             };
             let local_addr = listener.local_addr().unwrap_or(bind_sock);
-            let (state_tx, state_rx) = watch::channel(target.clone());
+            let rendered = render_health_response(target);
+            let (state_tx, state_rx) = watch::channel((target.clone(), rendered));
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
             // PERF-ALLOW(spawn-in-loop): bounded 1 task per active healthCheckNodePort Service.
             let task = tokio::spawn(run_health_listener(listener, state_rx, shutdown_rx));
@@ -192,13 +197,14 @@ pub fn collect_health_targets(state: &ProxyState) -> BTreeMap<u16, ServiceHealth
             continue;
         };
         let entry = acc.entry(port).or_insert_with(|| HealthAccum {
-            namespace: rule.id.namespace.clone(),
-            name: rule.id.name.clone(),
+            namespace: rule.id.namespace.to_string(),
+            name: rule.id.name.to_string(),
             v4_ips: BTreeSet::new(),
             v6_ips: BTreeSet::new(),
             fallback_max: 0,
         });
-        if entry.namespace == rule.id.namespace && entry.name == rule.id.name {
+        if entry.namespace.as_str() == &*rule.id.namespace && entry.name.as_str() == &*rule.id.name
+        {
             match rule.id.family {
                 IpFamily::V4 => entry.v4_ips.extend(rule.local_ready_ips.iter().copied()),
                 IpFamily::V6 => entry.v6_ips.extend(rule.local_ready_ips.iter().copied()),
@@ -270,7 +276,7 @@ fn bind_dual_stack_v6(port: u16) -> std::io::Result<TcpListener> {
 
 async fn run_health_listener(
     listener: TcpListener,
-    state_rx: watch::Receiver<ServiceHealthTarget>,
+    state_rx: watch::Receiver<(ServiceHealthTarget, Arc<[u8]>)>,
     mut shutdown_rx: watch::Receiver<bool>,
 ) {
     let permits = Arc::new(Semaphore::new(MAX_CONCURRENT_HEALTH_CONNS));
@@ -289,10 +295,10 @@ async fn run_health_listener(
                 match accepted {
                     Ok((stream, _peer)) => {
                         if let Ok(permit) = Arc::clone(&permits).try_acquire_owned() {
-                            let target = state_rx.borrow().clone();
+                            let response = Arc::clone(&state_rx.borrow().1);
                             // PERF-ALLOW(spawn-in-loop): TCP accept loop bounded by MAX_CONCURRENT_HEALTH_CONNS semaphore.
                             tokio::spawn(async move {
-                                handle_health_connection(stream, target).await;
+                                handle_health_connection(stream, response).await;
                                 drop(permit);
                             });
                         }
@@ -306,32 +312,43 @@ async fn run_health_listener(
     }
 }
 
-async fn handle_health_connection(mut stream: TcpStream, target: ServiceHealthTarget) {
-    let mut req_buf = vec![0u8; MAX_HEALTH_REQ_BYTES];
+fn render_health_response(target: &ServiceHealthTarget) -> Arc<[u8]> {
+    Arc::from(format_health_http_response(target).into_bytes())
+}
+
+async fn handle_health_connection(mut stream: TcpStream, response: Arc<[u8]>) {
+    let mut req_buf = [0u8; 256];
+    let mut carry = 0usize;
     let mut total_read = 0usize;
 
-    // Drain the probe's HTTP request headers (bounded size & timeout).
+    // Drain the probe's HTTP request headers (bounded size & timeout) using a fixed
+    // 256 B stack buffer with a 3-byte overlap window to catch `\r\n\r\n` across reads.
     let read_fut = async {
-        while total_read < req_buf.len() {
-            let Some(dst) = req_buf.get_mut(total_read..) else {
+        while total_read < MAX_HEALTH_REQ_BYTES {
+            let remaining = MAX_HEALTH_REQ_BYTES - total_read;
+            let max_chunk = (req_buf.len() - carry).min(remaining);
+            let Some(dst) = req_buf.get_mut(carry..carry + max_chunk) else {
                 break;
             };
             match stream.read(dst).await {
                 Ok(0) | Err(_) => break,
                 Ok(n) => {
                     total_read += n;
-                    let filled = req_buf.get(..total_read).unwrap_or(&[]);
+                    let filled_len = carry + n;
+                    let filled = req_buf.get(..filled_len).unwrap_or(&[]);
                     if filled.windows(4).any(|w| w == b"\r\n\r\n") {
                         break;
                     }
+                    let keep = filled_len.min(3);
+                    req_buf.copy_within(filled_len - keep..filled_len, 0);
+                    carry = keep;
                 }
             }
         }
     };
     drop(tokio::time::timeout(HEALTH_CONN_TIMEOUT, read_fut).await);
 
-    let response = format_health_http_response(&target);
-    drop(tokio::time::timeout(HEALTH_CONN_TIMEOUT, stream.write_all(response.as_bytes())).await);
+    drop(tokio::time::timeout(HEALTH_CONN_TIMEOUT, stream.write_all(&response)).await);
     drop(tokio::time::timeout(HEALTH_CONN_TIMEOUT, stream.shutdown()).await);
 }
 
@@ -373,4 +390,53 @@ fn escape_json_string(raw: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn health_probe_straddling_256b_boundary_and_unchanged_sync_skip() {
+        let mut mgr = HealthCheckServerManager::new(IpAddr::V4(Ipv4Addr::LOCALHOST));
+        let target = ServiceHealthTarget {
+            namespace: "prod".to_owned(),
+            name: "api".to_owned(),
+            local_endpoints: 2,
+        };
+        let mut desired = BTreeMap::new();
+        desired.insert(0u16, target.clone());
+        mgr.sync_targets(&desired).await.expect("bind");
+        let addr = mgr.local_addr(0).expect("bound addr");
+
+        // Verify unchanged sync_targets does NOT mark the watch channel changed.
+        let rx = mgr
+            .listeners
+            .get(&0)
+            .expect("listener")
+            .state_tx
+            .subscribe();
+        assert!(!rx.has_changed().unwrap_or(true));
+        mgr.sync_targets(&desired).await.expect("noop sync");
+        assert!(
+            !rx.has_changed().unwrap_or(true),
+            "unchanged target must not trigger watch send_replace"
+        );
+
+        // Send a request whose `\r\n\r\n` straddles the 256-byte read buffer boundary
+        // (bytes 254..258 = `\r\n\r\n`).
+        let mut req = b"GET / HTTP/1.1\r\nX-Pad: ".to_vec();
+        req.resize(254, b'a');
+        req.extend_from_slice(b"\r\n\r\n");
+
+        let mut stream = TcpStream::connect(addr).await.expect("connect");
+        stream.write_all(&req).await.expect("write");
+        let mut resp = Vec::new();
+        stream.read_to_end(&mut resp).await.expect("read");
+        let resp_str = String::from_utf8(resp).expect("utf8");
+        assert!(resp_str.starts_with("HTTP/1.1 200 OK\r\n"), "{resp_str}");
+        assert!(resp_str.contains("\"localEndpoints\":2"), "{resp_str}");
+
+        mgr.shutdown().await;
+    }
 }

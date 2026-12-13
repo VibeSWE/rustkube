@@ -29,7 +29,7 @@ fn observed_through(state: &GcState, uid: &str) -> Option<(usize, String)> {
         .unwrap()
         .node(uid)
         .filter(|n| n.observed)
-        .map(|n| (n.observations.len(), n.api_version))
+        .map(|n| (n.observations.len(), n.api_version.to_string()))
 }
 
 /// Deletes widget `ns/name` through served version `version`.

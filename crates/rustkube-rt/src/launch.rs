@@ -252,7 +252,7 @@ pub fn pinned_namespaces(
 ) -> impl Iterator<Item = (&'static str, LinkNameSpaceType)> {
     SANDBOX_NAMESPACES
         .into_iter()
-        .filter(move |&(name, _)| !(host_network && name == "net") && !(host_ipc && name == "ipc"))
+        .filter(move |&(name, _)| !(host_network && name == "net" || host_ipc && name == "ipc"))
 }
 
 /// Name of a `--share-pid` sandbox's pinned PID namespace (nsfs bind mount)

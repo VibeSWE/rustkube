@@ -63,18 +63,43 @@ pub struct Credentials<'a> {
 /// connection's private [`X509ConnCache`]. Created per accepted connection
 /// and dropped with it, so a memoized X.509 identity never spans
 /// connections.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct ConnPeer {
     certs: Vec<Vec<u8>>,
+    shared_certs: Arc<[Box<[u8]>]>,
     x509_cache: X509ConnCache,
+}
+
+impl Default for ConnPeer {
+    fn default() -> Self {
+        Self::from_shared(Arc::from([]))
+    }
 }
 
 impl ConnPeer {
     /// Wraps the handshake's peer chain (leaf first; empty = no client cert).
     #[must_use]
     pub fn new(certs: Vec<Vec<u8>>) -> Self {
+        let shared_certs: Arc<[Box<[u8]>]> = certs
+            .iter()
+            .map(|c| c.clone().into_boxed_slice())
+            .collect::<Vec<_>>()
+            .into();
         Self {
             certs,
+            shared_certs,
+            x509_cache: X509ConnCache::new(),
+        }
+    }
+
+    /// Wraps an immutable shared peer chain (`Arc<[Box<[u8]>]>`) with zero
+    /// duplicate DER copies; pairs with [`Authenticator::authenticate_arc`]
+    /// for O(1) `Arc::ptr_eq` hits in [`X509ConnCache`].
+    #[must_use]
+    pub fn from_shared(shared_certs: Arc<[Box<[u8]>]>) -> Self {
+        Self {
+            certs: Vec::new(),
+            shared_certs,
             x509_cache: X509ConnCache::new(),
         }
     }
@@ -83,6 +108,12 @@ impl ConnPeer {
     #[must_use]
     pub fn certs(&self) -> &[Vec<u8>] {
         &self.certs
+    }
+
+    /// Shared immutable DER client certificate chain (leaf first).
+    #[must_use]
+    pub fn shared_certs(&self) -> &Arc<[Box<[u8]>]> {
+        &self.shared_certs
     }
 
     /// This connection's X.509 authentication memo.
@@ -95,6 +126,9 @@ impl ConnPeer {
 /// Boxed authentication future.
 pub type AuthFuture<'a> = Pin<Box<dyn Future<Output = ApiResult<Identity>> + Send + 'a>>;
 
+/// Boxed zero-clone authentication future returning `Arc<Identity>`.
+pub type ArcAuthFuture<'a> = Pin<Box<dyn Future<Output = ApiResult<Arc<Identity>>> + Send + 'a>>;
+
 /// Boxed `TokenReview` evaluation future.
 pub type TokenReviewFuture<'a> =
     Pin<Box<dyn Future<Output = ApiResult<rk_api_authentication::TokenReview>> + Send + 'a>>;
@@ -103,6 +137,30 @@ pub type TokenReviewFuture<'a> =
 pub trait Authenticator: Send + Sync {
     /// Resolves the caller, or fails with `401 Unauthorized`.
     fn authenticate<'a>(&'a self, creds: &'a Credentials<'a>) -> AuthFuture<'a>;
+
+    /// Zero-clone fast path for HTTP connections backed by [`ConnPeer`]:
+    /// implementations with an [`X509ConnCache`] (such as
+    /// [`ChainAuthenticator`]) hit O(1) `Arc::ptr_eq` and return a shared
+    /// `Arc<Identity>` without cloning `Identity` or comparing DER bytes.
+    fn authenticate_arc<'a>(
+        &'a self,
+        peer: &'a ConnPeer,
+        authorization: Option<&'a str>,
+    ) -> ArcAuthFuture<'a> {
+        Box::pin(async move {
+            let chain: Vec<&[u8]> = if peer.shared_certs.is_empty() {
+                peer.certs.iter().map(Vec::as_slice).collect()
+            } else {
+                peer.shared_certs.iter().map(Box::as_ref).collect()
+            };
+            let creds = Credentials {
+                client_cert_chain: &chain,
+                authorization,
+                x509_cache: Some(peer.x509_cache()),
+            };
+            self.authenticate(&creds).await.map(Arc::new)
+        })
+    }
 
     /// Evaluates a `authentication.k8s.io/v1` `TokenReview` directly through
     /// this authenticator's verification chain and [`BoundObjectSource`] so
@@ -132,6 +190,16 @@ pub struct AnonymousAuthenticator;
 impl Authenticator for AnonymousAuthenticator {
     fn authenticate<'a>(&'a self, _creds: &'a Credentials<'a>) -> AuthFuture<'a> {
         Box::pin(async { Ok(Identity::anonymous()) })
+    }
+
+    fn authenticate_arc<'a>(
+        &'a self,
+        _peer: &'a ConnPeer,
+        _authorization: Option<&'a str>,
+    ) -> ArcAuthFuture<'a> {
+        static ANON: std::sync::LazyLock<Arc<Identity>> =
+            std::sync::LazyLock::new(|| Arc::new(Identity::anonymous()));
+        Box::pin(async { Ok(Arc::clone(&ANON)) })
     }
 }
 
@@ -298,6 +366,53 @@ impl Authenticator for ChainAuthenticator {
         })
     }
 
+    fn authenticate_arc<'a>(
+        &'a self,
+        peer: &'a ConnPeer,
+        authorization: Option<&'a str>,
+    ) -> ArcAuthFuture<'a> {
+        Box::pin(async move {
+            let shared_chain = peer.shared_certs();
+            if let Some(leaf) = shared_chain.first() {
+                let leaf_slice: &[u8] = leaf.as_ref();
+                if let Some(x509) = self.chain.x509() {
+                    if let Ok(identity) = x509.authenticate_chain_cached_arc(
+                        peer.x509_cache(),
+                        shared_chain,
+                        &SystemClock,
+                        |id| stamp_client_cert(id, Some(&leaf_slice)),
+                    ) {
+                        return Ok(identity);
+                    }
+                } else {
+                    let slices: Vec<&[u8]> = shared_chain.iter().map(Box::as_ref).collect();
+                    let req = AuthRequest {
+                        client_cert_chain: &slices,
+                        authorization_header: None,
+                        required_audiences: &[],
+                    };
+                    if let Ok(o) =
+                        self.chain
+                            .authenticate(&req, &BoundObjects::default(), &SystemClock)
+                    {
+                        return Ok(Arc::new(stamp_client_cert(o.identity, Some(&leaf_slice))));
+                    }
+                }
+            }
+            let slices: Vec<&[u8]> = shared_chain.iter().map(Box::as_ref).collect();
+            let req = AuthRequest {
+                client_cert_chain: &slices,
+                authorization_header: authorization,
+                required_audiences: &[],
+            };
+            let step = self.chain.authenticate_begin(&req, &SystemClock);
+            finish_with_live_bound_objects(&self.chain, &*self.source, step)
+                .await
+                .map(|o| Arc::new(stamp_client_cert(o.identity, None)))
+                .map_err(|_auth_err| ApiError::unauthorized("Unauthorized"))
+        })
+    }
+
     fn review_token<'a>(
         &'a self,
         review: &'a rk_api_authentication::TokenReview,
@@ -449,9 +564,10 @@ pub const ASSOCIATED_NODE_KEYS_EXTRA: &str = "authentication.kubernetes.io/assoc
 const MANY_AUTHZ_CHECKS_IN_LOOP: usize = 4;
 /// Upstream `modeIndexCache` capacity (`cache.go:78`).
 const MODE_INDEX_CACHE_CAPACITY: usize = 10_000;
-/// Bounded per-mode decision cache capacity (prevents unbounded growth under
-/// adversarial input while covering typical cluster traffic).
-const DECISION_CACHE_CAPACITY: usize = 10_000;
+/// Bounded per-mode decision cache capacity (2,048 × 8 buckets = 16,384 max
+/// across outer + inner constrained modes, preventing excessive RSS growth
+/// while covering typical cluster traffic).
+const DECISION_CACHE_CAPACITY: usize = 2_048;
 /// Upstream constrained impersonation decision cache TTL (`cache.go:115`:
 /// `10 * time.Second`, matching `TokenSuccessCacheTTL`).
 pub const IMPERSONATION_CACHE_TTL: Duration = Duration::from_secs(10);
@@ -613,14 +729,15 @@ struct DecisionCacheKey {
 
 #[derive(Debug, Default)]
 struct ExpiringDecisionCache {
-    map: HashMap<DecisionCacheKey, (ImpersonationOutcome, Instant)>,
-    order: VecDeque<DecisionCacheKey>,
+    map: HashMap<Arc<DecisionCacheKey>, (ImpersonationOutcome, Instant, u64)>,
+    order: VecDeque<(Instant, u64, Arc<DecisionCacheKey>)>,
+    next_gen: u64,
 }
 
 impl ExpiringDecisionCache {
     fn get(&mut self, key: &DecisionCacheKey, now: Instant) -> Option<ImpersonationOutcome> {
         let expired = match self.map.get(key) {
-            Some((outcome, expires_at)) if now < *expires_at => return Some(outcome.clone()),
+            Some((outcome, expires_at, _)) if now < *expires_at => return Some(outcome.clone()),
             Some(_) => true,
             None => false,
         };
@@ -632,33 +749,57 @@ impl ExpiringDecisionCache {
 
     fn set(&mut self, key: DecisionCacheKey, outcome: ImpersonationOutcome, now: Instant) {
         let expires_at = now + IMPERSONATION_CACHE_TTL;
-        if let Some(slot) = self.map.get_mut(&key) {
-            *slot = (outcome, expires_at);
+        self.next_gen = self.next_gen.wrapping_add(1);
+        let entry_gen = self.next_gen;
+        if let Some((existing_key, slot)) = self
+            .map
+            .get_key_value(&key)
+            .map(|(k, _)| Arc::clone(k))
+            .and_then(|k| {
+                let slot = self.map.get_mut(&k)?;
+                Some((k, slot))
+            })
+        {
+            *slot = (outcome, expires_at, entry_gen);
+            self.order.push_back((expires_at, entry_gen, existing_key));
+            self.purge_expired(now);
             return;
         }
-        // Evict already-expired entries from the front first, then oldest FIFO
-        // if still at capacity so memory stays strictly bounded.
+        self.purge_expired(now);
         while self.map.len() >= DECISION_CACHE_CAPACITY {
-            let Some(oldest) = self.order.pop_front() else {
+            let Some((_, oldest_gen, oldest_key)) = self.order.pop_front() else {
                 break;
             };
-            self.map.remove(&oldest);
-        }
-        while let Some(front) = self.order.front() {
-            match self.map.get(front) {
-                None => {
-                    self.order.pop_front();
-                }
-                Some((_, exp)) if now >= *exp => {
-                    if let Some(k) = self.order.pop_front() {
-                        self.map.remove(&k);
-                    }
-                }
-                Some(_) => break,
+            if self
+                .map
+                .get(&oldest_key)
+                .is_some_and(|(_, _, cur_gen)| *cur_gen == oldest_gen)
+            {
+                self.map.remove(&oldest_key);
             }
         }
-        self.order.push_back(key.clone());
-        self.map.insert(key, (outcome, expires_at));
+        let key = Arc::new(key);
+        self.order
+            .push_back((expires_at, entry_gen, Arc::clone(&key)));
+        self.map.insert(key, (outcome, expires_at, entry_gen));
+    }
+
+    fn purge_expired(&mut self, now: Instant) {
+        while let Some((exp, entry_gen, key)) = self.order.front() {
+            let live = self
+                .map
+                .get(key)
+                .is_some_and(|(_, _, cur_gen)| *cur_gen == *entry_gen);
+            if !live {
+                self.order.pop_front();
+            } else if now >= *exp {
+                if let Some((_, _, k)) = self.order.pop_front() {
+                    self.map.remove(&k);
+                }
+            } else {
+                break;
+            }
+        }
     }
 }
 

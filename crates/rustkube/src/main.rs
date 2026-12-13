@@ -4,7 +4,12 @@
 use std::process::ExitCode;
 
 fn main() -> ExitCode {
-    let args: Vec<std::ffi::OsString> = std::env::args_os().collect();
+    // Resident `pidns-init` (PID 1 of `shareProcessNamespace: true` pods) runs
+    // an indefinite `poll` loop: dispatch it before collecting `Vec<OsString>`
+    // so no argv heap allocation stays pinned for the lifetime of the pod.
+    let Some(args) = rustkube::multicall::take_pidns_init(std::env::args_os()).err() else {
+        return rustkube::multicall::run_pidns_init();
+    };
     // Server and runtime roles first, before any other work (see `multicall`).
     if let Some((role, skip)) = rustkube::multicall::role(&args) {
         return rustkube::multicall::run_role(role, skip, args);

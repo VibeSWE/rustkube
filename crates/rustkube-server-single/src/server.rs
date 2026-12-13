@@ -65,9 +65,8 @@ use crate::bootstrap::{
 use crate::config::{RuntimeMode, ServerConfig, StorageMode, WalSync};
 use crate::controllers::{
     RbacSnapshotPublisher, RbacSnapshotSource, clear_ready_node_not_ready_taint,
-    node_has_not_ready_taint, node_is_ready, run_default_sa_controller,
-    run_device_taint_eviction_controller, run_node_controller_with_join,
-    run_rbac_syncer_with_source, run_resourceclaim_controller,
+    node_has_not_ready_taint, node_is_ready, run_default_sa_controller, run_dra_controllers,
+    run_node_controller_with_join, run_rbac_syncer_with_source,
 };
 use crate::csi::LocalCsi;
 use crate::error::{
@@ -1206,7 +1205,7 @@ where
         bg_shutdown.signal(),
     ));
     if let Some(pending) = bootstrap_outcome.pending_kubernetes_slice {
-        let slice_loopback = kubernetes_slice_reconciler_loopback(&store, &audit);
+        let slice_loopback = kubernetes_slice_reconciler_loopback(&loopback, &audit);
         let slice_store = store.clone();
         let slice_sig = bg_shutdown.signal();
         bg_tasks.push(tokio::spawn(async move {
@@ -1222,7 +1221,7 @@ where
         }));
     }
     if !degraded_rbac {
-        let cidr_loopback = default_service_cidr_reconciler_loopback(&store, &audit);
+        let cidr_loopback = default_service_cidr_reconciler_loopback(&loopback, &audit);
         bg_tasks.push(tokio::spawn(run_default_service_cidr_reconciler(
             store.clone(),
             cidr_loopback,
@@ -1437,14 +1436,7 @@ where
         &loopback,
         &bg_shutdown.signal(),
     ));
-    bg_tasks.push(spawn_resourceclaim_controller(
-        &loopback,
-        &bg_shutdown.signal(),
-    ));
-    bg_tasks.push(spawn_device_taint_eviction_controller(
-        &loopback,
-        &bg_shutdown.signal(),
-    ));
+    bg_tasks.push(spawn_dra_controllers(&loopback, &bg_shutdown.signal()));
     let node_ipam = SharedIpam::for_config(&config);
     if !disable_agent || agent_join {
         bg_tasks.push(spawn_node_controller(
@@ -3016,8 +3008,9 @@ pub(crate) fn runs_standalone_endpointslice(config: &ServerConfig) -> bool {
     standalone_controllers(config).contains(&rk_controller_manager::ControllerName::EndpointSlice)
 }
 
-/// Spawns the long-running DRA ResourceClaim lifecycle controller.
-fn spawn_resourceclaim_controller<S>(
+/// Spawns both DRA controllers (`resourceclaim-controller` +
+/// `device-taint-eviction-controller`) on one shared informer factory.
+fn spawn_dra_controllers<S>(
     loopback: &AuditingLoopback<S>,
     bg_signal: &ShutdownSignal,
 ) -> JoinHandle<()>
@@ -3025,26 +3018,7 @@ where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
-    tokio::spawn(run_resourceclaim_controller(
-        loopback.clone(),
-        bg_signal.clone(),
-    ))
-}
-
-/// Spawns the long-running DRA device taint eviction controller (KEP-5055,
-/// default-on upstream in v1.37).
-fn spawn_device_taint_eviction_controller<S>(
-    loopback: &AuditingLoopback<S>,
-    bg_signal: &ShutdownSignal,
-) -> JoinHandle<()>
-where
-    S: KvStore + 'static,
-    S::Watch: 'static,
-{
-    tokio::spawn(run_device_taint_eviction_controller(
-        loopback.clone(),
-        bg_signal.clone(),
-    ))
+    tokio::spawn(run_dra_controllers(loopback.clone(), bg_signal.clone()))
 }
 
 /// Initial backoff between failed degraded-bringup attempts.
@@ -3279,8 +3253,7 @@ where
             return (tasks, Addons::none());
         };
         if let Some(pending) = outcome.pending_kubernetes_slice {
-            let slice_loopback =
-                kubernetes_slice_reconciler_loopback(&deferred.store, &deferred.audit);
+            let slice_loopback = kubernetes_slice_reconciler_loopback(&loopback, &deferred.audit);
             tasks.push(tokio::spawn(run_kubernetes_endpoint_slice_reconciler(
                 deferred.store.clone(),
                 slice_loopback,
@@ -3290,7 +3263,7 @@ where
         }
         {
             let cidr_loopback =
-                default_service_cidr_reconciler_loopback(&deferred.store, &deferred.audit);
+                default_service_cidr_reconciler_loopback(&loopback, &deferred.audit);
             tasks.push(tokio::spawn(run_default_service_cidr_reconciler(
                 deferred.store.clone(),
                 cidr_loopback,
@@ -3303,10 +3276,7 @@ where
 
     // Stage 2: controllers + initial abandoned-node reconciliation (BEFORE the scheduler).
     tasks.push(spawn_sa_controller(&config, &loopback, &bg_signal));
-    tasks.push(spawn_resourceclaim_controller(&loopback, &bg_signal));
-    tasks.push(spawn_device_taint_eviction_controller(
-        &loopback, &bg_signal,
-    ));
+    tasks.push(spawn_dra_controllers(&loopback, &bg_signal));
     if (!config.disable_agent || config.agent_join.is_some())
         && !reconcile_nodes_with_retry(&config, &loopback, &bg_signal, &mut cancel, &mut tasks)
             .await
@@ -3800,25 +3770,25 @@ fn local_node_metrics_source<S: KvStore + 'static>(
 /// [`run_kubernetes_endpoint_slice_reconciler`]: authorized exclusively by
 /// [`KubernetesSliceReconcilerAuthorizer`] (`get`/`create`/`update`/`delete`
 /// on `discovery.k8s.io/endpointslices` `default/kubernetes`) and never
-/// exposed to HTTPS or [`ServerHandle`].
+/// exposed to HTTPS or [`ServerHandle`]. Shares the main [`ApiPipeline`]'s
+/// catalog, admission chain, and allocators via `with_authorizer_override`.
 pub(crate) fn kubernetes_slice_reconciler_loopback<S>(
-    store: &S,
+    loopback: &AuditingLoopback<S>,
     audit: &Arc<AuditSink>,
 ) -> AuditingLoopback<S>
 where
-    S: KvStore + Clone + 'static,
+    S: KvStore + 'static,
     S::Watch: 'static,
 {
-    let slice_pipeline = Arc::new(new_pipeline(
-        store,
-        rk_apiserver::alloc::ServiceAllocConfig::default(),
-        AuditingAuthorizer::new(KubernetesSliceReconcilerAuthorizer, Arc::clone(audit)),
-        // Only ever writes `default/kubernetes` EndpointSlices.
-        &PodSecurityExemptions::default(),
-        crate::config::DEFAULT_EVENT_TTL,
-    ));
-    slice_pipeline.mark_not_ready();
-    AuditingLoopback::new(LoopbackClient::new(slice_pipeline), Arc::clone(audit))
+    AuditingLoopback::new(
+        loopback
+            .inner()
+            .with_authorizer_override(AuditingAuthorizer::new(
+                KubernetesSliceReconcilerAuthorizer,
+                Arc::clone(audit),
+            )),
+        Arc::clone(audit),
+    )
 }
 
 /// Private internal `Loopback` handed solely to
@@ -3826,73 +3796,73 @@ where
 /// [`DefaultServiceCidrReconcilerAuthorizer`] (`get`/`create`/`update` on
 /// `networking.k8s.io/servicecidrs` `kubernetes` and `get`/`update`/`patch` on
 /// its `/status` subresource) and never exposed to HTTPS or [`ServerHandle`].
+/// Shares the main [`ApiPipeline`]'s catalog, admission chain, and allocators.
 pub(crate) fn default_service_cidr_reconciler_loopback<S>(
-    store: &S,
+    loopback: &AuditingLoopback<S>,
     audit: &Arc<AuditSink>,
 ) -> AuditingLoopback<S>
 where
-    S: KvStore + Clone + 'static,
+    S: KvStore + 'static,
     S::Watch: 'static,
 {
-    let cidr_pipeline = Arc::new(new_pipeline(
-        store,
-        rk_apiserver::alloc::ServiceAllocConfig::default(),
-        AuditingAuthorizer::new(DefaultServiceCidrReconcilerAuthorizer, Arc::clone(audit)),
-        // Only ever writes the cluster-scoped `kubernetes` ServiceCIDR.
-        &PodSecurityExemptions::default(),
-        crate::config::DEFAULT_EVENT_TTL,
-    ));
-    cidr_pipeline.mark_not_ready();
-    AuditingLoopback::new(LoopbackClient::new(cidr_pipeline), Arc::clone(audit))
+    AuditingLoopback::new(
+        loopback
+            .inner()
+            .with_authorizer_override(AuditingAuthorizer::new(
+                DefaultServiceCidrReconcilerAuthorizer,
+                Arc::clone(audit),
+            )),
+        Arc::clone(audit),
+    )
 }
 
 /// Private internal `Loopback` for the HA Lease-takeover reconciler of
 /// `default/kubernetes` Service / Endpoints / EndpointSlice: authorized
 /// exclusively by [`KubernetesServiceEndpointsAuthorizer`] and never exposed
 /// to HTTPS or [`ServerHandle`] (callers additionally wrap it in a Lease-term
-/// fence).
+/// fence). Shares the main [`ApiPipeline`]'s catalog, admission chain, and
+/// service allocators.
 pub(crate) fn kubernetes_service_endpoints_loopback<S>(
-    store: &S,
-    service_alloc: rk_apiserver::alloc::ServiceAllocConfig,
+    loopback: &AuditingLoopback<S>,
     audit: &Arc<AuditSink>,
 ) -> AuditingLoopback<S>
 where
-    S: KvStore + Clone + 'static,
+    S: KvStore + 'static,
     S::Watch: 'static,
 {
-    let pipeline = Arc::new(new_pipeline(
-        store,
-        service_alloc,
-        AuditingAuthorizer::new(KubernetesServiceEndpointsAuthorizer, Arc::clone(audit)),
-        &PodSecurityExemptions::default(),
-        crate::config::DEFAULT_EVENT_TTL,
-    ));
-    pipeline.mark_not_ready();
-    AuditingLoopback::new(LoopbackClient::new(pipeline), Arc::clone(audit))
+    AuditingLoopback::new(
+        loopback
+            .inner()
+            .with_authorizer_override(AuditingAuthorizer::new(
+                KubernetesServiceEndpointsAuthorizer,
+                Arc::clone(audit),
+            )),
+        Arc::clone(audit),
+    )
 }
 
 /// Private internal `Loopback` for the HA controller-manager term's CoreDNS
 /// add-on reconcile ([`crate::coredns::reconcile_for_term`]): authorized
 /// exclusively by [`CorednsAddonAuthorizer`] and never exposed to HTTPS or
 /// [`ServerHandle`] (callers additionally wrap it in a Lease-term fence).
+/// Shares the main [`ApiPipeline`]'s catalog, admission chain, and allocators.
 pub(crate) fn coredns_addon_loopback<S>(
-    store: &S,
-    service_alloc: rk_apiserver::alloc::ServiceAllocConfig,
+    loopback: &AuditingLoopback<S>,
     audit: &Arc<AuditSink>,
 ) -> AuditingLoopback<S>
 where
-    S: KvStore + Clone + 'static,
+    S: KvStore + 'static,
     S::Watch: 'static,
 {
-    let pipeline = Arc::new(new_pipeline(
-        store,
-        service_alloc,
-        AuditingAuthorizer::new(CorednsAddonAuthorizer, Arc::clone(audit)),
-        &PodSecurityExemptions::default(),
-        crate::config::DEFAULT_EVENT_TTL,
-    ));
-    pipeline.mark_not_ready();
-    AuditingLoopback::new(LoopbackClient::new(pipeline), Arc::clone(audit))
+    AuditingLoopback::new(
+        loopback
+            .inner()
+            .with_authorizer_override(AuditingAuthorizer::new(
+                CorednsAddonAuthorizer,
+                Arc::clone(audit),
+            )),
+        Arc::clone(audit),
+    )
 }
 
 /// Runs the `flowcontrol.apiserver.k8s.io/v1` controller (bootstrap

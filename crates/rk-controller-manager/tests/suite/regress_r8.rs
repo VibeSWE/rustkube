@@ -117,7 +117,9 @@ async fn r8_p1_1_replayed_rv10_through_informer_never_clears_opaque_uidless_gate
 
     let inf_clock = ManualClock::paused();
     let informer = SharedIndexInformer::<Kube<ConfigMap>>::new(
-        InformerConfig::new().with_clock(InformerClock::Manual(inf_clock)),
+        InformerConfig::new()
+            .with_clock(InformerClock::Manual(inf_clock))
+            .with_track_relist_keys(true),
     )
     .unwrap();
     let inf_shut = ShutdownController::new();
@@ -265,7 +267,9 @@ async fn r8_p1_2_dirty_relist_with_paused_deltas_never_opens_gate_or_finalizes_o
 
     let inf_clock = ManualClock::instant();
     let informer = SharedIndexInformer::<Kube<ConfigMap>>::new(
-        InformerConfig::new().with_clock(InformerClock::Manual(inf_clock)),
+        InformerConfig::new()
+            .with_clock(InformerClock::Manual(inf_clock))
+            .with_track_relist_keys(true),
     )
     .unwrap();
 
@@ -415,7 +419,9 @@ async fn r8_p1_3_clean_relist_restoring_uid_at_equal_rv_updates_store_and_clears
 
     let inf_clock = ManualClock::instant();
     let informer = SharedIndexInformer::<Kube<ConfigMap>>::new(
-        InformerConfig::new().with_clock(InformerClock::Manual(inf_clock)),
+        InformerConfig::new()
+            .with_clock(InformerClock::Manual(inf_clock))
+            .with_track_relist_keys(true),
     )
     .unwrap();
     let mut sub = informer.subscribe(SubscriptionConfig::new(32)).unwrap();
@@ -653,14 +659,16 @@ async fn r8_p1_5_scoped_informers_same_kind_isolated_typed_gates() {
     let inf_a = SharedIndexInformer::<Kube<ConfigMap>>::new(
         InformerConfig::new()
             .with_scope(NamespaceScope::Namespaced("ns-a".to_owned()))
-            .with_clock(InformerClock::Manual(inf_clock_a)),
+            .with_clock(InformerClock::Manual(inf_clock_a))
+            .with_track_relist_keys(true),
     )
     .unwrap();
     let inf_clock_b = ManualClock::paused();
     let inf_b = SharedIndexInformer::<Kube<ConfigMap>>::new(
         InformerConfig::new()
             .with_scope(NamespaceScope::Namespaced("ns-b".to_owned()))
-            .with_clock(InformerClock::Manual(inf_clock_b)),
+            .with_clock(InformerClock::Manual(inf_clock_b))
+            .with_track_relist_keys(true),
     )
     .unwrap();
 

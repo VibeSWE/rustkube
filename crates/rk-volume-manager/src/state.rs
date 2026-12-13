@@ -6,8 +6,75 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::error::{Error, ErrorKind, Result};
-use crate::paths::validate_component;
-use crate::types::{MountState, PodUid, PodVolumes, UniqueVolumeName, VolumePlugin, VolumeSpec};
+use crate::paths::{Sha256, validate_component};
+use crate::types::{
+    MountState, PayloadSpec, PodUid, PodVolumes, UniqueVolumeName, VolumePlugin, VolumeSpec,
+};
+
+/// Computes a 32-byte SHA-256 content digest for built-in payload volumes
+/// (`ConfigMap` / `Secret` / `DownwardApi` / `Projected`), or `None` for
+/// non-payload volumes.
+#[must_use]
+pub(crate) fn payload_digest(spec: &VolumeSpec) -> Option<[u8; 32]> {
+    let (tag, ps): (u8, &PayloadSpec) = match spec {
+        VolumeSpec::ConfigMap(p) => (1, p),
+        VolumeSpec::Secret(p) => (2, p),
+        VolumeSpec::DownwardApi(p) => (3, p),
+        VolumeSpec::Projected(p) => (4, p),
+        VolumeSpec::EmptyDir { .. } | VolumeSpec::HostPath { .. } | VolumeSpec::Csi(_) => {
+            return None;
+        }
+    };
+    let mut h = Sha256::new();
+    h.update(&[tag, u8::from(ps.memory_backed)]);
+    h.update(&(ps.payload.len() as u64).to_be_bytes());
+    for (path, file) in &ps.payload {
+        h.update(&(path.len() as u64).to_be_bytes());
+        h.update(path.as_bytes());
+        h.update(&file.mode.to_be_bytes());
+        match file.fs_user {
+            Some(uid) => {
+                h.update(&[1]);
+                h.update(&uid.to_be_bytes());
+            }
+            None => h.update(&[0]),
+        }
+        h.update(&(file.data.len() as u64).to_be_bytes());
+        h.update(&file.data);
+    }
+    Some(h.finalize())
+}
+
+/// Returns a metadata-only copy of a payload [`VolumeSpec`] with the raw
+/// `Payload` map cleared, releasing ConfigMap/Secret plaintext bytes once
+/// materialised on disk.
+fn strip_payload(spec: &VolumeSpec) -> Option<VolumeSpec> {
+    match spec {
+        VolumeSpec::ConfigMap(p) if !p.payload.is_empty() => {
+            Some(VolumeSpec::ConfigMap(PayloadSpec {
+                payload: BTreeMap::new(),
+                memory_backed: p.memory_backed,
+            }))
+        }
+        VolumeSpec::Secret(p) if !p.payload.is_empty() => Some(VolumeSpec::Secret(PayloadSpec {
+            payload: BTreeMap::new(),
+            memory_backed: p.memory_backed,
+        })),
+        VolumeSpec::DownwardApi(p) if !p.payload.is_empty() => {
+            Some(VolumeSpec::DownwardApi(PayloadSpec {
+                payload: BTreeMap::new(),
+                memory_backed: p.memory_backed,
+            }))
+        }
+        VolumeSpec::Projected(p) if !p.payload.is_empty() => {
+            Some(VolumeSpec::Projected(PayloadSpec {
+                payload: BTreeMap::new(),
+                memory_backed: p.memory_backed,
+            }))
+        }
+        _ => None,
+    }
+}
 
 /// One pod's desire to mount a volume.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,7 +87,12 @@ pub struct DesiredMount {
     /// This pod's own spec. Publish-time settings (`readOnly`, publish
     /// secrets, publish context, access mode, mount options, payload) are
     /// per consumer and never overwritten by another pod sharing the volume.
+    /// For applied built-in payload volumes, raw payload bytes are released
+    /// once materialised and change detection uses [`Self::payload_digest`].
     pub spec: Arc<VolumeSpec>,
+    /// 32-byte SHA-256 content digest for built-in payload volumes
+    /// (`ConfigMap` / `Secret` / `DownwardApi` / `Projected`), `None` otherwise.
+    pub payload_digest: Option<[u8; 32]>,
     /// `fsGroup`.
     pub fs_group: Option<u32>,
     /// Pod name (CSI `podInfoOnMount`).
@@ -115,6 +187,7 @@ impl DesiredStateOfWorld {
                     spec_name: v.name.clone(),
                     dir_name: v.spec.dir_name(&v.name).to_owned(),
                     spec: Arc::clone(&v.spec),
+                    payload_digest: payload_digest(&v.spec),
                     fs_group: pod.fs_group,
                     pod_name: pod.name.clone(),
                     pod_namespace: pod.namespace.clone(),
@@ -164,6 +237,36 @@ impl DesiredStateOfWorld {
     pub fn volume_keys(&self) -> impl Iterator<Item = &UniqueVolumeName> {
         self.volumes.keys()
     }
+
+    /// Releases raw `Payload` bytes for `(key, pod)` once `digest` has been
+    /// applied to disk, so steady-state DSW retains 0 plaintext ConfigMap /
+    /// Secret bytes while keeping [`DesiredMount::payload_digest`] for change
+    /// detection. No-op if a newer spec with a different digest arrived.
+    pub(crate) fn release_applied_payload(
+        &mut self,
+        key: &UniqueVolumeName,
+        pod: &PodUid,
+        digest: [u8; 32],
+    ) {
+        let Some(vol) = self.volumes.get_mut(key) else {
+            return;
+        };
+        let Some(dm) = vol.pods.get_mut(pod) else {
+            return;
+        };
+        if dm.payload_digest != Some(digest) {
+            return;
+        }
+        if let Some(stripped) = strip_payload(&dm.spec) {
+            let stripped = Arc::new(stripped);
+            if Arc::ptr_eq(&vol.spec, &dm.spec) {
+                vol.spec = Arc::clone(&stripped);
+            }
+            dm.spec = stripped;
+        } else if let Some(stripped) = strip_payload(&vol.spec) {
+            vol.spec = Arc::new(stripped);
+        }
+    }
 }
 
 /// Global (per-volume, node-wide) CSI stage state.
@@ -211,8 +314,12 @@ pub struct ActualPodMount {
     pub spec_name: String,
     /// State.
     pub state: PodMountState,
-    /// The spec last applied successfully (`None` when reconstructed).
+    /// The spec last applied successfully (`None` when reconstructed or for
+    /// built-in payload volumes tracked via [`Self::applied_payload_digest`]).
     pub applied: Option<Arc<VolumeSpec>>,
+    /// 32-byte SHA-256 content digest of the built-in payload last applied
+    /// successfully (`None` when reconstructed or for non-payload volumes).
+    pub applied_payload_digest: Option<[u8; 32]>,
     /// Discovered at startup rather than set up by this process.
     pub reconstructed: bool,
 }

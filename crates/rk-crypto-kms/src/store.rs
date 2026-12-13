@@ -162,13 +162,19 @@ fn decrypt_opt(cfg: &EncryptionConfig, entry: &mut Option<KvEntry>) -> Result<()
 }
 
 /// [`decrypt_opt`] on a shared `prev`: copy-on-write, so a value the inner store
-/// still shares (its history / tree) is never decrypted in place.
+/// still shares (its history / tree) is never decrypted in place, and unencrypted
+/// values never clone the `Arc`.
 fn decrypt_shared_opt(
     cfg: &EncryptionConfig,
     entry: &mut Option<Arc<KvEntry>>,
 ) -> Result<(), KmsError> {
     match entry {
-        Some(e) => cfg.decrypt_in_place(Arc::make_mut(e)),
+        Some(e) => {
+            if let Some(plain) = cfg.decrypt_if_needed(&e.key, &e.value)? {
+                Arc::make_mut(e).value = plain;
+            }
+            Ok(())
+        }
         None => Ok(()),
     }
 }
@@ -773,14 +779,20 @@ impl<S: KvStore> EncryptedKvStore<S> {
         mut req: BatchTxnRequest,
     ) -> Result<BatchTxnResponse, EncStoreError> {
         let (cfg, token) = self.begin_write();
-        let mut plains = Vec::with_capacity(req.ops.len());
-        for op in &mut req.ops {
-            plains.push(encrypt_op(&cfg, &op.key, &mut op.op)?);
+        // Sparse list of `(op_index, plaintext)` kept lazy (`Vec::new()`) so unencrypted
+        // batches allocate 0 bytes.
+        let mut plains: Vec<(usize, Bytes)> = Vec::new();
+        for (i, op) in req.ops.iter_mut().enumerate() {
+            if let Some(plain) = encrypt_op(&cfg, &op.key, &mut op.op)? {
+                plains.push((i, plain));
+            }
         }
         let inner = Arc::clone(&self.inner);
         let mut resp = Fenced::new(token, async move { inner.batch_txn(req).await }).await?;
         let rev = resp.rev;
-        for (r, plain) in resp.results.iter_mut().zip(plains) {
+        let mut plains = plains.into_iter().peekable();
+        for (i, r) in resp.results.iter_mut().enumerate() {
+            let plain = plains.next_if(|&(idx, _)| idx == i).map(|(_, p)| p);
             decrypt_shared_opt(&cfg, &mut r.prev).map_err(committed_err(rev))?;
             restore_current(&cfg, &mut r.current, plain).map_err(committed_err(rev))?;
         }
@@ -936,8 +948,12 @@ impl<S: KvStore> KvStore for EncryptedKvStore<S> {
 pub struct EncryptedWatch<W> {
     inner: W,
     cell: Arc<ConfigCell>,
-    pending: Option<WatchEvent>,
+    /// Boxed so every watch cursor carries an 8 B niche-optimized pointer instead of an
+    /// inline `Option<WatchEvent>` (saves 104 B per watch cursor).
+    pending: Option<Box<WatchEvent>>,
 }
+
+const _: () = assert!(core::mem::size_of::<EncryptedWatch<()>>() <= 16);
 
 impl<W: fmt::Debug> fmt::Debug for EncryptedWatch<W> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -955,20 +971,32 @@ impl<W: WatchCursor> EncryptedWatch<W> {
         &mut self,
         cx: &mut Context<'_>,
     ) -> Poll<Result<WatchEvent, EncStoreError>> {
-        let raw = match self.pending.take() {
-            Some(ev) => ev,
-            None => match self.inner.poll_event(cx) {
-                Poll::Pending => return Poll::Pending,
-                Poll::Ready(Err(e)) => return Poll::Ready(Err(EncStoreError::Store(e))),
-                Poll::Ready(Ok(ev)) => ev,
-            },
+        if let Some(mut pending) = self.pending.take() {
+            if matches!(*pending, WatchEvent::Bookmark { .. }) {
+                return Poll::Ready(Ok(*pending));
+            }
+            let cfg = self.cell.load();
+            return match decrypt_watch_event(&cfg, &mut pending) {
+                Ok(()) => Poll::Ready(Ok(*pending)),
+                Err(e) => {
+                    self.pending = Some(pending);
+                    Poll::Ready(Err(e.into()))
+                }
+            };
+        }
+        let mut raw = match self.inner.poll_event(cx) {
+            Poll::Pending => return Poll::Pending,
+            Poll::Ready(Err(e)) => return Poll::Ready(Err(EncStoreError::Store(e))),
+            Poll::Ready(Ok(ev)) => ev,
         };
+        if matches!(raw, WatchEvent::Bookmark { .. }) {
+            return Poll::Ready(Ok(raw));
+        }
         let cfg = self.cell.load();
-        let mut ev = raw.clone();
-        match decrypt_event(&cfg, &mut ev) {
-            Ok(()) => Poll::Ready(Ok(ev)),
+        match decrypt_watch_event(&cfg, &mut raw) {
+            Ok(()) => Poll::Ready(Ok(raw)),
             Err(e) => {
-                self.pending = Some(raw);
+                self.pending = Some(Box::new(raw));
                 Poll::Ready(Err(e.into()))
             }
         }
@@ -992,15 +1020,38 @@ impl<W: WatchCursor> EncryptedWatch<W> {
     }
 }
 
-fn decrypt_event(cfg: &EncryptionConfig, ev: &mut WatchEvent) -> Result<(), KmsError> {
+/// Validates and decrypts `ev` in place without cloning `ev` on the fast path.
+///
+/// Any ciphertext decryption happens into local `Bytes` **before** mutating `ev`, so an
+/// error on `Modified { entry, prev }` leaves both `entry` and `prev` untouched and safe
+/// to retain in [`EncryptedWatch::pending`]. Unencrypted events and `Bookmark` perform
+/// zero clones and zero `Arc` refcount bumps.
+fn decrypt_watch_event(cfg: &EncryptionConfig, ev: &mut WatchEvent) -> Result<(), KmsError> {
     match ev {
-        WatchEvent::Added { entry } => cfg.decrypt_in_place(entry),
-        WatchEvent::Modified { entry, prev } => {
-            cfg.decrypt_in_place(entry)?;
-            cfg.decrypt_in_place(Arc::make_mut(prev))
-        }
-        WatchEvent::Deleted { prev, .. } => cfg.decrypt_in_place(prev),
         WatchEvent::Bookmark { .. } => Ok(()),
+        WatchEvent::Added { entry } => {
+            if let Some(plain) = cfg.decrypt_if_needed(&entry.key, &entry.value)? {
+                entry.value = plain;
+            }
+            Ok(())
+        }
+        WatchEvent::Modified { entry, prev } => {
+            let entry_plain = cfg.decrypt_if_needed(&entry.key, &entry.value)?;
+            let prev_plain = cfg.decrypt_if_needed(&prev.key, &prev.value)?;
+            if let Some(plain) = entry_plain {
+                entry.value = plain;
+            }
+            if let Some(plain) = prev_plain {
+                Arc::make_mut(prev).value = plain;
+            }
+            Ok(())
+        }
+        WatchEvent::Deleted { prev, .. } => {
+            if let Some(plain) = cfg.decrypt_if_needed(&prev.key, &prev.value)? {
+                prev.value = plain;
+            }
+            Ok(())
+        }
     }
 }
 
@@ -1265,5 +1316,257 @@ mod tests {
         assert!(other.poll().is_ready());
         drop(other);
         assert_eq!(cell.drains.len(), 0);
+    }
+
+    /// Scripted watch cursor backed by a queue of events for unit-testing `EncryptedWatch`.
+    struct QueueWatch {
+        events: std::collections::VecDeque<Result<WatchEvent, StoreError>>,
+    }
+
+    impl QueueWatch {
+        fn new(events: impl IntoIterator<Item = WatchEvent>) -> Self {
+            Self {
+                events: events.into_iter().map(Ok).collect(),
+            }
+        }
+    }
+
+    impl WatchCursor for QueueWatch {
+        fn poll_event(&mut self, _cx: &mut Context<'_>) -> Poll<Result<WatchEvent, StoreError>> {
+            match self.events.pop_front() {
+                Some(ev) => Poll::Ready(ev),
+                None => Poll::Pending,
+            }
+        }
+
+        fn rev_has_more(&self) -> bool {
+            false
+        }
+
+        fn is_closed(&self) -> bool {
+            false
+        }
+
+        fn confirmed_progress(&self, store_progress: Revision) -> Option<Revision> {
+            Some(store_progress)
+        }
+    }
+
+    fn kv_entry(key: &'static [u8], value: Bytes, rev: u64) -> KvEntry {
+        KvEntry {
+            key: Bytes::from_static(key),
+            value,
+            create_rev: Revision(1),
+            mod_rev: Revision(rev),
+            version: rev,
+        }
+    }
+
+    fn aead_transformer(name: &str, byte: u8) -> Transformer {
+        Transformer::aead(
+            name,
+            crate::aead::AeadAlgorithm::Aes256Gcm,
+            crate::secret::SecretKey::from_bytes([byte; 32]),
+        )
+        .unwrap()
+    }
+
+    fn noop_cx() -> Context<'static> {
+        Context::from_waker(Waker::noop())
+    }
+
+    #[test]
+    fn watch_unencrypted_and_bookmark_pass_through_without_cloning_prev_arc() {
+        let chain = TransformerChain::single(aead_transformer("k1", 0x11));
+        let cell = Arc::new(ConfigCell::new(EncryptionConfig::secrets(chain)));
+
+        let prev_shared = Arc::new(kv_entry(
+            b"/registry/configmaps/default/cm1",
+            Bytes::from_static(b"v1"),
+            1,
+        ));
+        let prev_keep = Arc::clone(&prev_shared);
+        let prev_unique = Arc::new(kv_entry(
+            b"/registry/configmaps/default/cm2",
+            Bytes::from_static(b"u1"),
+            2,
+        ));
+        let prev_unique_ptr = Arc::as_ptr(&prev_unique);
+
+        let mut watch = EncryptedWatch {
+            inner: QueueWatch::new([
+                WatchEvent::Bookmark {
+                    rev: Revision(7),
+                    initial_events_end: true,
+                },
+                WatchEvent::Modified {
+                    entry: kv_entry(
+                        b"/registry/configmaps/default/cm1",
+                        Bytes::from_static(b"v2"),
+                        2,
+                    ),
+                    prev: prev_shared,
+                },
+                WatchEvent::Modified {
+                    entry: kv_entry(
+                        b"/registry/configmaps/default/cm2",
+                        Bytes::from_static(b"u2"),
+                        3,
+                    ),
+                    prev: prev_unique,
+                },
+                WatchEvent::Added {
+                    entry: kv_entry(
+                        b"/registry/configmaps/default/stray",
+                        Bytes::from_static(b"k8s:enc:rk-aead:v1:k1:bogus"),
+                        4,
+                    ),
+                },
+            ]),
+            cell,
+            pending: None,
+        };
+
+        let mut cx = noop_cx();
+        // Bookmark returns immediately without touching config or cloning.
+        match watch.poll_event_typed(&mut cx) {
+            Poll::Ready(Ok(WatchEvent::Bookmark {
+                rev,
+                initial_events_end,
+            })) => {
+                assert_eq!(rev, Revision(7));
+                assert!(initial_events_end);
+            }
+            other => panic!("expected Bookmark, got {other:?}"),
+        }
+
+        // Unencrypted Modified with shared `prev`: zero clones, same Arc pointer.
+        match watch.poll_event_typed(&mut cx) {
+            Poll::Ready(Ok(WatchEvent::Modified { entry, prev })) => {
+                assert_eq!(entry.value, Bytes::from_static(b"v2"));
+                assert!(Arc::ptr_eq(&prev, &prev_keep));
+                assert_eq!(Arc::strong_count(&prev), 2);
+            }
+            other => panic!("expected Modified (shared prev), got {other:?}"),
+        }
+
+        // Unencrypted Modified with unique `prev`: zero clones, same raw pointer.
+        match watch.poll_event_typed(&mut cx) {
+            Poll::Ready(Ok(WatchEvent::Modified { entry, prev })) => {
+                assert_eq!(entry.value, Bytes::from_static(b"u2"));
+                assert_eq!(Arc::as_ptr(&prev), prev_unique_ptr);
+                assert_eq!(Arc::strong_count(&prev), 1);
+            }
+            other => panic!("expected Modified (unique prev), got {other:?}"),
+        }
+
+        // Unencrypted resource carrying reserved `k8s:enc:` fails closed and parks in pending.
+        let err = match watch.poll_event_typed(&mut cx) {
+            Poll::Ready(Err(e)) => e,
+            other => panic!("expected UnknownPrefix error, got {other:?}"),
+        };
+        assert_eq!(err.crypto_kind(), Some(KmsErrorKind::UnknownPrefix));
+        assert!(watch.has_pending());
+        assert_eq!(watch.confirmed_progress(Revision(4)), None);
+    }
+
+    #[test]
+    fn watch_encrypted_modified_in_place_prev_and_pending_retry() {
+        let key: &'static [u8] = b"/registry/secrets/default/s1";
+        let chain_k1 = TransformerChain::single(aead_transformer("k1", 0x22));
+        let chain_k2 = TransformerChain::single(aead_transformer("k2", 0x33));
+
+        let ct_v1_k1 = chain_k1
+            .encrypt(key, &Bytes::from_static(b"secret-v1"))
+            .unwrap();
+        let ct_v2_k1 = chain_k1
+            .encrypt(key, &Bytes::from_static(b"secret-v2"))
+            .unwrap();
+        let ct_old_k2 = chain_k2
+            .encrypt(key, &Bytes::from_static(b"secret-old-k2"))
+            .unwrap();
+
+        // Event 1: uniquely-owned `prev` should be mutated in place (same Arc ptr).
+        let unique_prev = Arc::new(kv_entry(key, ct_v1_k1.clone(), 1));
+        let unique_prev_ptr = Arc::as_ptr(&unique_prev);
+
+        // Event 2: shared `prev` must copy-on-write so the store's ciphertext stays intact.
+        let shared_prev = Arc::new(kv_entry(key, ct_v1_k1.clone(), 1));
+        let shared_prev_keep = Arc::clone(&shared_prev);
+
+        // Event 3: `entry` decrypts under k1, `prev` is encrypted under k2 -> partial failure
+        // must leave `entry` untouched in `pending` and succeed once k2 is added to config.
+        let partial_fail_prev = Arc::new(kv_entry(key, ct_old_k2, 2));
+
+        let cell = Arc::new(ConfigCell::new(EncryptionConfig::secrets(chain_k1)));
+        let mut watch = EncryptedWatch {
+            inner: QueueWatch::new([
+                WatchEvent::Modified {
+                    entry: kv_entry(key, ct_v2_k1.clone(), 2),
+                    prev: unique_prev,
+                },
+                WatchEvent::Modified {
+                    entry: kv_entry(key, ct_v2_k1.clone(), 3),
+                    prev: shared_prev,
+                },
+                WatchEvent::Modified {
+                    entry: kv_entry(key, ct_v2_k1, 4),
+                    prev: partial_fail_prev,
+                },
+            ]),
+            cell: Arc::clone(&cell),
+            pending: None,
+        };
+
+        let mut cx = noop_cx();
+        // 1. Unique `prev` mutated in place (0 Arc::new allocation).
+        match watch.poll_event_typed(&mut cx) {
+            Poll::Ready(Ok(WatchEvent::Modified { entry, prev })) => {
+                assert_eq!(entry.value, Bytes::from_static(b"secret-v2"));
+                assert_eq!(prev.value, Bytes::from_static(b"secret-v1"));
+                assert_eq!(Arc::as_ptr(&prev), unique_prev_ptr);
+            }
+            other => panic!("expected decrypted Modified (unique prev), got {other:?}"),
+        }
+
+        // 2. Shared `prev` copy-on-write preserves inner store's ciphertext.
+        match watch.poll_event_typed(&mut cx) {
+            Poll::Ready(Ok(WatchEvent::Modified { entry, prev })) => {
+                assert_eq!(entry.value, Bytes::from_static(b"secret-v2"));
+                assert_eq!(prev.value, Bytes::from_static(b"secret-v1"));
+                assert!(!Arc::ptr_eq(&prev, &shared_prev_keep));
+                assert_eq!(shared_prev_keep.value, ct_v1_k1);
+            }
+            other => panic!("expected decrypted Modified (shared prev), got {other:?}"),
+        }
+
+        // 3. Partial failure on `prev` keeps raw event untouched in `pending` across retries.
+        for _ in 0..2 {
+            let err = match watch.poll_event_typed(&mut cx) {
+                Poll::Ready(Err(e)) => e,
+                other => panic!("expected UnknownPrefix on prev, got {other:?}"),
+            };
+            assert_eq!(err.crypto_kind(), Some(KmsErrorKind::UnknownPrefix));
+            assert!(watch.has_pending());
+            assert_eq!(watch.confirmed_progress(Revision(4)), None);
+        }
+
+        // Hot-swap config to include k2 and retry: both `entry` and `prev` decrypt cleanly.
+        let both = TransformerChain::new(vec![
+            aead_transformer("k1", 0x22),
+            aead_transformer("k2", 0x33),
+        ])
+        .unwrap();
+        *cell.current.write().unwrap() = Arc::new(EncryptionConfig::secrets(both));
+
+        match watch.poll_event_typed(&mut cx) {
+            Poll::Ready(Ok(WatchEvent::Modified { entry, prev })) => {
+                assert_eq!(entry.value, Bytes::from_static(b"secret-v2"));
+                assert_eq!(prev.value, Bytes::from_static(b"secret-old-k2"));
+            }
+            other => panic!("expected retried Modified to succeed, got {other:?}"),
+        }
+        assert!(!watch.has_pending());
+        assert_eq!(watch.confirmed_progress(Revision(4)), Some(Revision(4)));
     }
 }

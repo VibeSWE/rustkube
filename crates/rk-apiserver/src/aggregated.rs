@@ -259,14 +259,14 @@ pub fn serve(
     protobuf: bool,
     req: &RestRequest<'_>,
 ) -> RestResponse {
-    let docs = rendered(snap, root);
-    let (a, ct) = if protobuf {
-        (&docs.1, AGGREGATED_PROTOBUF)
+    let a = rendered_format(snap, root, protobuf);
+    let ct = if protobuf {
+        AGGREGATED_PROTOBUF
     } else {
-        (&docs.0, AGGREGATED_JSON)
+        AGGREGATED_JSON
     };
     httpcache::serve(
-        a,
+        &a,
         req,
         ServeOpts {
             content_type: ct,
@@ -277,25 +277,32 @@ pub fn serve(
     )
 }
 
-/// The cached `(JSON, protobuf)` documents of `root` in `snap`.
-pub(crate) fn rendered(snap: &CatalogSnapshot, root: Root) -> Arc<(Artifact, Artifact)> {
-    let Some(cell) = snap.caches.aggregated.get(root.index()) else {
-        return Arc::new(render(snap, root));
+/// The cached JSON or protobuf document of `root` in `snap`, rendered lazily
+/// per representation so a JSON caller never pays for protobuf rendering.
+pub(crate) fn rendered_format(snap: &CatalogSnapshot, root: Root, protobuf: bool) -> Arc<Artifact> {
+    let Some(cell) = snap
+        .caches
+        .aggregated
+        .get(root.index())
+        .and_then(|pair| pair.get(usize::from(protobuf)))
+    else {
+        return Arc::new(render_one(snap, root, protobuf));
     };
-    Arc::clone(cell.get_or_init(|| Arc::new(render(snap, root))))
+    Arc::clone(cell.get_or_init(|| Arc::new(render_one(snap, root, protobuf))))
 }
 
-fn render(snap: &CatalogSnapshot, root: Root) -> (Artifact, Artifact) {
+fn render_one(snap: &CatalogSnapshot, root: Root, protobuf: bool) -> Artifact {
     let groups: Vec<&GroupInfo> = snap
         .served_groups()
         .iter()
         .filter(|g| root.includes(g))
         .collect();
     // Distinct representations, distinct strong ETags (RFC 9110 §8.8.3).
-    (
-        Artifact::new(render_json(snap, &groups)),
-        Artifact::new(render_proto(snap, &groups)),
-    )
+    if protobuf {
+        Artifact::new(render_proto(snap, &groups))
+    } else {
+        Artifact::new(render_json(snap, &groups))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -733,8 +740,9 @@ mod tests {
     #[test]
     fn documents() {
         let snap = ApiCatalog::builtin().snapshot();
-        let apis = rendered(&snap, Root::Apis);
-        let v: serde_json::Value = serde_json::from_slice(apis.0.body()).unwrap();
+        let apis_json = rendered_format(&snap, Root::Apis, false);
+        let apis_proto = rendered_format(&snap, Root::Apis, true);
+        let v: serde_json::Value = serde_json::from_slice(&apis_json.body()).unwrap();
         assert_eq!(v["kind"], "APIGroupDiscoveryList");
         assert_eq!(v["items"][0]["metadata"]["name"], "apps");
         let deploy = v["items"][0]["versions"][0]["resources"]
@@ -751,13 +759,15 @@ mod tests {
             "autoscaling"
         );
         // JSON and protobuf never share a strong validator.
-        assert_ne!(apis.0.etag(), apis.1.etag());
-        let api = rendered(&snap, Root::Api);
-        let v: serde_json::Value = serde_json::from_slice(api.0.body()).unwrap();
+        assert_ne!(apis_json.etag(), apis_proto.etag());
+        let api_json = rendered_format(&snap, Root::Api, false);
+        let api_proto = rendered_format(&snap, Root::Api, true);
+        let v: serde_json::Value = serde_json::from_slice(&api_json.body()).unwrap();
         assert_eq!(v["items"].as_array().unwrap().len(), 1);
         assert_eq!(v["items"][0]["metadata"], serde_json::json!({}));
-        assert!(api.1.body().starts_with(&MAGIC));
-        let u = rk_wire::parse_unknown(api.1.body()).unwrap();
+        let proto_body = api_proto.body();
+        assert!(proto_body.starts_with(&MAGIC));
+        let u = rk_wire::parse_unknown(&proto_body).unwrap();
         assert_eq!(
             (u.api_version, u.kind),
             ("apidiscovery.k8s.io/v2", "APIGroupDiscoveryList")

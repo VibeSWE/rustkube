@@ -27,7 +27,7 @@
 //! mutations of a `MutatingAdmissionPolicy` included) shares one
 //! [`RUNTIME_COST_BUDGET`], charged also for failing evaluations.
 
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use base64::Engine as _;
 use rk_cel::{
@@ -296,15 +296,31 @@ fn doc_of_buf(v: Option<&Value>, buf: &mut Vec<u8>) -> Result<DynDoc, String> {
     DynDoc::parse(bytes).map_err(|e| format!("decode CEL input: {e}"))
 }
 
+fn null_doc() -> Arc<DynDoc> {
+    static NULL: OnceLock<Arc<DynDoc>> = OnceLock::new();
+    Arc::clone(NULL.get_or_init(|| {
+        Arc::new(DynDoc::parse(b"null").unwrap_or_else(|_| DynDoc::empty_object()))
+    }))
+}
+
+fn doc_arc_buf(v: Option<&Value>, buf: &mut Vec<u8>) -> Result<Arc<DynDoc>, String> {
+    match v {
+        Some(v) => doc_of_buf(Some(v), buf).map(Arc::new),
+        None => Ok(null_doc()),
+    }
+}
+
 /// Immutable CEL inputs of one evaluation (`object`, `oldObject`,
-/// `request`, `params`, `namespaceObject`).
-#[derive(Debug)]
+/// `request`, `params`, `namespaceObject`), shared behind `Arc` so multiple
+/// policies, bindings, parameters, or mutation steps reuse converted documents
+/// in `O(1)`.
+#[derive(Clone, Debug)]
 pub struct Activation {
-    object: DynDoc,
-    old_object: DynDoc,
-    request: DynDoc,
-    params: DynDoc,
-    namespace_object: DynDoc,
+    object: Arc<DynDoc>,
+    old_object: Arc<DynDoc>,
+    request: Arc<DynDoc>,
+    params: Arc<DynDoc>,
+    namespace_object: Arc<DynDoc>,
 }
 
 impl Activation {
@@ -321,25 +337,45 @@ impl Activation {
     ) -> Result<Self, String> {
         let mut buf = Vec::new();
         Ok(Self {
-            object: doc_of_buf(object, &mut buf)?,
-            old_object: doc_of_buf(old_object, &mut buf)?,
-            request: doc_of_buf(Some(request), &mut buf)?,
-            params: doc_of_buf(params, &mut buf)?,
-            namespace_object: doc_of_buf(namespace_object, &mut buf)?,
+            object: doc_arc_buf(object, &mut buf)?,
+            old_object: doc_arc_buf(old_object, &mut buf)?,
+            request: doc_arc_buf(Some(request), &mut buf)?,
+            params: doc_arc_buf(params, &mut buf)?,
+            namespace_object: doc_arc_buf(namespace_object, &mut buf)?,
         })
     }
 
-    /// The same activation with another `object` (mutation chains).
+    /// The same activation with another `object` (mutation chains); shares the
+    /// other four inputs in `O(1)` via `Arc::clone`.
     ///
     /// # Errors
     /// An object that cannot be converted.
     pub fn with_object(&self, object: &Value) -> Result<Self, String> {
         Ok(Self {
-            object: doc_of(Some(object))?,
-            old_object: self.old_object.clone(),
-            request: self.request.clone(),
-            params: self.params.clone(),
-            namespace_object: self.namespace_object.clone(),
+            object: Arc::new(doc_of(Some(object))?),
+            old_object: Arc::clone(&self.old_object),
+            request: Arc::clone(&self.request),
+            params: Arc::clone(&self.params),
+            namespace_object: Arc::clone(&self.namespace_object),
+        })
+    }
+
+    /// The same activation with another `params` object; shares the other four
+    /// inputs in `O(1)` via `Arc::clone`.
+    ///
+    /// # Errors
+    /// A parameter object that cannot be converted.
+    pub fn with_params(&self, params: Option<&Value>) -> Result<Self, String> {
+        let params = match params {
+            Some(v) => Arc::new(doc_of(Some(v))?),
+            None => null_doc(),
+        };
+        Ok(Self {
+            object: Arc::clone(&self.object),
+            old_object: Arc::clone(&self.old_object),
+            request: Arc::clone(&self.request),
+            params,
+            namespace_object: Arc::clone(&self.namespace_object),
         })
     }
 }
@@ -406,6 +442,8 @@ pub struct Evaluator<'a> {
     vars: &'a [CompiledVariable],
     values: Vec<Option<Result<Value, String>>>,
     vars_doc: DynDoc,
+    /// `true` when at least one variable succeeded since the last `vars_doc` rebuild.
+    vars_dirty: bool,
     /// JSON encode buffer reused by every `variables` rebuild (lives only
     /// as long as this one policy evaluation).
     vars_json: Vec<u8>,
@@ -431,6 +469,7 @@ impl<'a> Evaluator<'a> {
             vars,
             values: vec![None; vars.len()],
             vars_doc: DynDoc::empty_object(),
+            vars_dirty: false,
             vars_json: Vec::new(),
             scratch: EvalScratch::new(),
             cost_used: 0,
@@ -460,20 +499,41 @@ impl<'a> Evaluator<'a> {
     }
 
     fn rebuild_vars_doc(&mut self) -> Result<(), String> {
-        let mut m = Map::new();
+        self.vars_json.clear();
+        self.vars_json.push(b'{');
+        let mut first = true;
         for (v, val) in self.vars.iter().zip(&self.values) {
             if let Some(Ok(val)) = val {
-                m.insert(v.name.clone(), val.clone());
+                if !core::mem::replace(&mut first, false) {
+                    self.vars_json.push(b',');
+                }
+                serde_json::to_writer(&mut self.vars_json, &v.name)
+                    .map_err(|e| format!("encode CEL input: {e}"))?;
+                self.vars_json.push(b':');
+                serde_json::to_writer(&mut self.vars_json, val)
+                    .map_err(|e| format!("encode CEL input: {e}"))?;
             }
         }
-        self.vars_doc = doc_of_buf(Some(&Value::Object(m)), &mut self.vars_json)?;
+        self.vars_json.push(b'}');
+        self.vars_doc =
+            DynDoc::parse(&self.vars_json).map_err(|e| format!("decode CEL input: {e}"))?;
+        self.vars_dirty = false;
         Ok(())
     }
 
-    /// Evaluates every variable `refs` (transitively) needs, in order. A
-    /// failing variable is recorded and left out of `variables`; it only
-    /// fails an expression that actually reads it ([`Self::eval`]).
+    /// Evaluates every variable `refs` (transitively) needs, in order, batching
+    /// `vars_doc` rebuilds so independent variables never trigger `O(V^2)` JSON
+    /// roundtrips. A failing variable is recorded and left out of `variables`;
+    /// it only fails an expression that actually reads it ([`Self::eval`]).
     fn ensure_vars(&mut self, refs: &[usize]) -> Result<(), String> {
+        self.ensure_vars_inner(refs)?;
+        if self.vars_dirty {
+            self.rebuild_vars_doc()?;
+        }
+        Ok(())
+    }
+
+    fn ensure_vars_inner(&mut self, refs: &[usize]) -> Result<(), String> {
         // `vars` outlives `self` (`'a`): its dependency lists are borrowed,
         // never cloned, across the recursive `&mut self` calls.
         let vars: &'a [CompiledVariable] = self.vars;
@@ -485,12 +545,20 @@ impl<'a> Evaluator<'a> {
                 continue;
             }
             let deps = var.expr.var_refs.as_slice();
-            self.ensure_vars(deps)?;
+            if !deps.is_empty() {
+                self.ensure_vars_inner(deps)?;
+                if self.vars_dirty {
+                    self.rebuild_vars_doc()?;
+                }
+            }
             let res = self.run_referencing(&var.expr, deps).and_then(eval_to_json);
+            let succeeded = res.is_ok();
             if let Some(slot) = self.values.get_mut(i) {
                 *slot = Some(res);
             }
-            self.rebuild_vars_doc()?;
+            if succeeded {
+                self.vars_dirty = true;
+            }
         }
         Ok(())
     }
@@ -688,15 +756,15 @@ mod tests {
         let request = json!({"operation": "UPDATE", "uid": "u-1"});
         let ns = json!({"metadata": {"name": "default"}});
         let act = Activation::new(Some(&obj), Some(&old), &request, None, Some(&ns)).unwrap();
-        assert_eq!(act.object, fresh(Some(&obj)));
-        assert_eq!(act.old_object, fresh(Some(&old)));
-        assert_eq!(act.request, fresh(Some(&request)));
-        assert_eq!(act.params, fresh(None));
-        assert_eq!(act.namespace_object, fresh(Some(&ns)));
+        assert_eq!(*act.object, fresh(Some(&obj)));
+        assert_eq!(*act.old_object, fresh(Some(&old)));
+        assert_eq!(*act.request, fresh(Some(&request)));
+        assert_eq!(*act.params, fresh(None));
+        assert_eq!(*act.namespace_object, fresh(Some(&ns)));
         let act = Activation::new(None, None, &request, Some(&old), None).unwrap();
-        assert_eq!(act.object, fresh(None));
-        assert_eq!(act.old_object, fresh(None));
-        assert_eq!(act.params, fresh(Some(&old)));
+        assert_eq!(*act.object, fresh(None));
+        assert_eq!(*act.old_object, fresh(None));
+        assert_eq!(*act.params, fresh(Some(&old)));
     }
 
     #[test]
@@ -720,5 +788,42 @@ mod tests {
         assert_eq!(refs("variables . ab > 1"), vec![1]);
         assert_eq!(refs("'variables.a' == string(variables.ab)"), vec![1]);
         assert_eq!(refs("has(variables.a)"), vec![0]);
+    }
+
+    #[test]
+    fn activation_shares_unchanged_docs_and_batches_variable_rebuilds() {
+        let obj = json!({"a": 1, "b": 2, "c": 3});
+        let old = json!({"a": 0});
+        let req = json!({"operation": "UPDATE"});
+        let ns = json!({"metadata": {"name": "prod"}});
+        let act = Activation::new(Some(&obj), Some(&old), &req, None, Some(&ns)).expect("act");
+        let act2 = act.with_object(&json!({"a": 10})).expect("with_object");
+        assert!(!Arc::ptr_eq(&act.object, &act2.object));
+        assert!(Arc::ptr_eq(&act.old_object, &act2.old_object));
+        assert!(Arc::ptr_eq(&act.request, &act2.request));
+        assert!(Arc::ptr_eq(&act.params, &act2.params));
+        assert!(Arc::ptr_eq(&act.namespace_object, &act2.namespace_object));
+
+        let act3 = act
+            .with_params(Some(&json!({"max": 10})))
+            .expect("with_params");
+        assert!(Arc::ptr_eq(&act.object, &act3.object));
+        assert!(!Arc::ptr_eq(&act.params, &act3.params));
+
+        let vars = compile_variables(&[
+            var("x", "object.a"),
+            var("y", "object.b"),
+            var("z", "object.c"),
+            var("sum", "variables.x + variables.y + variables.z"),
+        ])
+        .expect("compile vars");
+        let names: Vec<String> = vars.iter().map(|v| v.name.clone()).collect();
+        let expr = compile(
+            "variables.x == 1 && variables.y == 2 && variables.z == 3 && variables.sum == 6",
+            &names,
+        )
+        .expect("compile expr");
+        let mut ev = Evaluator::new(&act, &vars);
+        assert!(ev.eval_bool(&expr).expect("eval"));
     }
 }

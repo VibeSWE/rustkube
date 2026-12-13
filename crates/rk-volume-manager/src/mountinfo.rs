@@ -1,10 +1,11 @@
 //! `/proc/self/mountinfo` parsing (`proc(5)`), used for crash reconstruction
 //! and to refuse removing directories that are still mount points.
 
-use std::collections::BTreeSet;
-use std::ffi::OsString;
+use std::borrow::Cow;
+use std::cmp::Ordering;
+use std::ffi::{OsStr, OsString};
 use std::io;
-use std::os::unix::ffi::OsStringExt;
+use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 
 /// One mountinfo line.
@@ -32,7 +33,12 @@ pub struct MountEntry {
 
 /// Decodes mountinfo octal escapes (`\040` space, `\011` tab, `\012`
 /// newline, `\134` backslash, and any other `\ooo` byte) on raw bytes.
-fn unescape_bytes(bytes: &[u8]) -> Vec<u8> {
+/// Fast-paths inputs without any backslash to avoid allocating an intermediate
+/// buffer.
+fn unescape_bytes(bytes: &[u8]) -> Cow<'_, [u8]> {
+    if !bytes.contains(&b'\\') {
+        return Cow::Borrowed(bytes);
+    }
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
     while let Some(&b) = bytes.get(i) {
@@ -53,21 +59,30 @@ fn unescape_bytes(bytes: &[u8]) -> Vec<u8> {
         out.push(b);
         i += 1;
     }
-    out
+    Cow::Owned(out)
 }
 
 /// A mountinfo path field as a raw (possibly non-UTF-8) path.
 fn path_field(field: &[u8]) -> PathBuf {
-    PathBuf::from(OsString::from_vec(unescape_bytes(field)))
+    match unescape_bytes(field) {
+        Cow::Borrowed(b) => PathBuf::from(OsStr::from_bytes(b)),
+        Cow::Owned(v) => PathBuf::from(OsString::from_vec(v)),
+    }
 }
 
 /// A mountinfo text field (lossy: only paths must be byte-exact). Valid
 /// UTF-8 (every real field) reuses the unescaped buffer instead of copying
 /// it into a second allocation; the lossy fallback is unchanged.
 fn text_field(field: &[u8]) -> String {
-    match String::from_utf8(unescape_bytes(field)) {
-        Ok(s) => s,
-        Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+    match unescape_bytes(field) {
+        Cow::Borrowed(b) => match std::str::from_utf8(b) {
+            Ok(s) => s.to_owned(),
+            Err(_) => String::from_utf8_lossy(b).into_owned(),
+        },
+        Cow::Owned(v) => match String::from_utf8(v) {
+            Ok(s) => s,
+            Err(e) => String::from_utf8_lossy(e.as_bytes()).into_owned(),
+        },
     }
 }
 
@@ -119,7 +134,22 @@ fn parse_line(line: &[u8]) -> Option<MountEntry> {
 #[derive(Debug, Default)]
 pub struct MountTable {
     entries: Vec<MountEntry>,
-    points: BTreeSet<PathBuf>,
+    /// Indices into [`Self::entries`] sorted and deduplicated by `mount_point`,
+    /// avoiding a second copy of every `PathBuf`.
+    by_point: Vec<usize>,
+}
+
+fn build_index(entries: &[MountEntry]) -> Vec<usize> {
+    let mut idx: Vec<usize> = (0..entries.len()).collect();
+    idx.sort_by(|&a, &b| match (entries.get(a), entries.get(b)) {
+        (Some(ea), Some(eb)) => ea.mount_point.cmp(&eb.mount_point),
+        _ => Ordering::Equal,
+    });
+    idx.dedup_by(|a, b| {
+        entries.get(*a).map(|e| e.mount_point.as_path())
+            == entries.get(*b).map(|e| e.mount_point.as_path())
+    });
+    idx
 }
 
 // Hand-written only to feed the test-only deep-copy counter; identical to
@@ -130,7 +160,7 @@ impl Clone for MountTable {
         probe::note_entries_cloned(self.entries.len());
         Self {
             entries: self.entries.clone(),
-            points: self.points.clone(),
+            by_point: self.by_point.clone(),
         }
     }
 }
@@ -177,8 +207,8 @@ impl MountTable {
                 .filter(|l| !l.is_empty())
                 .filter_map(parse_line),
         );
-        let points = entries.iter().map(|e| e.mount_point.clone()).collect();
-        Self { entries, points }
+        let by_point = build_index(&entries);
+        Self { entries, by_point }
     }
 
     /// Entries in file order.
@@ -190,7 +220,13 @@ impl MountTable {
     /// Whether `path` is a mount point.
     #[must_use]
     pub fn is_mount_point(&self, path: &Path) -> bool {
-        self.points.contains(path)
+        self.by_point
+            .binary_search_by(|&i| {
+                self.entries
+                    .get(i)
+                    .map_or(Ordering::Less, |e| e.mount_point.as_path().cmp(path))
+            })
+            .is_ok()
     }
 
     /// A copy without the mount at `point` (after unmounting it).
@@ -202,8 +238,8 @@ impl MountTable {
             .filter(|e| e.mount_point != point)
             .cloned()
             .collect();
-        let points = entries.iter().map(|e| e.mount_point.clone()).collect();
-        Self { entries, points }
+        let by_point = build_index(&entries);
+        Self { entries, by_point }
     }
 
     /// Synthesises a table from bare mount points (tests, simulations).
@@ -224,18 +260,40 @@ impl MountTable {
                 super_options: "rw".to_owned(),
             })
             .collect();
-        let points = entries.iter().map(|e| e.mount_point.clone()).collect();
-        Self { entries, points }
+        let by_point = build_index(&entries);
+        Self { entries, by_point }
     }
 
     /// This table plus the bare mount points `extra` (e.g. a node driver's
     /// symlink publications, which are not kernel mounts).
     #[must_use]
     pub fn with_mount_points<I: IntoIterator<Item = PathBuf>>(mut self, extra: I) -> Self {
-        let synthetic =
-            Self::from_mount_points(extra.into_iter().filter(|p| !self.points.contains(p)));
-        self.points.extend(synthetic.points);
-        self.entries.extend(synthetic.entries);
+        let next_id = self
+            .entries
+            .iter()
+            .map(|e| e.mount_id)
+            .max()
+            .map_or(100, |m| m.saturating_add(1));
+        let mut added = false;
+        for (mount_point, mount_id) in extra.into_iter().zip(next_id..) {
+            if !self.is_mount_point(&mount_point) {
+                self.entries.push(MountEntry {
+                    mount_id,
+                    parent_id: 1,
+                    major_minor: "0:0".to_owned(),
+                    root: PathBuf::from("/"),
+                    mount_point,
+                    mount_options: "rw".to_owned(),
+                    fs_type: "fake".to_owned(),
+                    source: "fake".to_owned(),
+                    super_options: "rw".to_owned(),
+                });
+                added = true;
+            }
+        }
+        if added {
+            self.by_point = build_index(&self.entries);
+        }
         self
     }
 
@@ -243,10 +301,11 @@ impl MountTable {
     #[must_use]
     pub fn mounts_under(&self, dir: &Path) -> Vec<&Path> {
         // `Path::starts_with` is component-wise: `/a/pod` is not under `/a/p`.
-        self.points
+        self.by_point
             .iter()
+            .filter_map(|&i| self.entries.get(i))
+            .map(|e| e.mount_point.as_path())
             .filter(|p| p.starts_with(dir))
-            .map(PathBuf::as_path)
             .collect()
     }
 }

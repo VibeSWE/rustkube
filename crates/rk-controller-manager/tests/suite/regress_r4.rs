@@ -31,7 +31,7 @@ fn observed_through(state: &rk_controller_manager::GcState, uid: &str) -> Option
         .unwrap()
         .node(uid)
         .filter(|n| n.observed)
-        .map(|n| (n.observations.len(), n.api_version))
+        .map(|n| (n.observations.len(), n.api_version.to_string()))
 }
 
 // ---------------------------------------------------------------------------

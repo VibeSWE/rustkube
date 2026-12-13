@@ -227,6 +227,11 @@ fn push_record(
     out.push(b'\n');
 }
 
+/// Capacity threshold above which [`LineSplitter::partial`] is dropped and
+/// reset to an empty `Vec` after flushing so rare multi-KiB lines do not pin
+/// up to [`MAX_PARTIAL`] (16 KiB) per stream indefinitely.
+const PARTIAL_RETAIN_CAP: usize = 1024;
+
 /// Per-stream line splitter with a bounded partial-line accumulator.
 #[derive(Debug, Default)]
 pub struct LineSplitter {
@@ -236,6 +241,13 @@ pub struct LineSplitter {
 }
 
 impl LineSplitter {
+    fn reset_partial(&mut self) {
+        self.partial.clear();
+        if self.partial.capacity() > PARTIAL_RETAIN_CAP {
+            self.partial = Vec::new();
+        }
+    }
+
     /// Feeds `data` read from the pipe; appends complete records to `out`.
     pub fn feed(&mut self, out: &mut Vec<u8>, ts: SystemTime, stream: StreamKind, data: &[u8]) {
         // Every record of one read carries the same `ts`: format it once, lazily.
@@ -254,7 +266,7 @@ impl LineSplitter {
                     false,
                     &self.partial,
                 );
-                self.partial.clear();
+                self.reset_partial();
                 line = more;
             }
             if self.partial.is_empty() {
@@ -274,7 +286,7 @@ impl LineSplitter {
                     true,
                     &self.partial,
                 );
-                self.partial.clear();
+                self.reset_partial();
             }
             self.open_partial = false;
             data = rest.get(1..).unwrap_or_default();
@@ -293,7 +305,7 @@ impl LineSplitter {
                     false,
                     &self.partial,
                 );
-                self.partial.clear();
+                self.reset_partial();
                 self.open_partial = true;
             }
         }
@@ -322,7 +334,7 @@ impl LineSplitter {
     pub fn flush_partial(&mut self, out: &mut Vec<u8>, ts: SystemTime, stream: StreamKind) {
         if !self.partial.is_empty() {
             push_cri_line(out, ts, stream, false, &self.partial);
-            self.partial.clear();
+            self.reset_partial();
             self.open_partial = true;
         }
     }
@@ -1424,5 +1436,36 @@ mod tests {
             rebuilt.extend_from_slice(&cur);
             prop_assert_eq!(rebuilt, data);
         }
+    }
+
+    #[test]
+    fn line_splitter_partial_retains_short_and_releases_large_capacity() {
+        let mut s = LineSplitter::default();
+        let mut out = Vec::new();
+
+        // Short partial line (<= PARTIAL_RETAIN_CAP): capacity is retained for zero-alloc reuse.
+        s.feed(&mut out, UNIX_EPOCH, StreamKind::Stdout, b"short-partial");
+        s.feed(&mut out, UNIX_EPOCH, StreamKind::Stdout, b"-end\n");
+        let short_cap = s.partial.capacity();
+        assert_eq!(s.pending(), 0);
+        assert!(short_cap > 0 && short_cap <= PARTIAL_RETAIN_CAP);
+        s.feed(&mut out, UNIX_EPOCH, StreamKind::Stdout, b"short");
+        s.feed(&mut out, UNIX_EPOCH, StreamKind::Stdout, b"\n");
+        assert_eq!(s.pending(), 0);
+        assert_eq!(s.partial.capacity(), short_cap);
+
+        // Multi-KiB partial line (> PARTIAL_RETAIN_CAP): capacity is released after flush.
+        let big = vec![b'x'; 8 * 1024];
+        s.feed(&mut out, UNIX_EPOCH, StreamKind::Stdout, &big);
+        assert!(s.partial.capacity() > PARTIAL_RETAIN_CAP);
+        s.feed(&mut out, UNIX_EPOCH, StreamKind::Stdout, b"\n");
+        assert_eq!(s.pending(), 0);
+        assert_eq!(s.partial.capacity(), 0);
+
+        // Overflowing MAX_PARTIAL without a newline also releases partial capacity.
+        let huge = vec![b'y'; MAX_PARTIAL];
+        s.feed(&mut out, UNIX_EPOCH, StreamKind::Stderr, &huge);
+        assert_eq!(s.pending(), 0);
+        assert_eq!(s.partial.capacity(), 0);
     }
 }

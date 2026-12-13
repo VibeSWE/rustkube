@@ -101,7 +101,9 @@ async fn run_mid_seed_gc_scenario(
 
     let inf_clock = ManualClock::paused();
     let informer = SharedIndexInformer::<Kube<ConfigMap>>::new(
-        InformerConfig::new().with_clock(InformerClock::Manual(inf_clock)),
+        InformerConfig::new()
+            .with_clock(InformerClock::Manual(inf_clock))
+            .with_track_relist_keys(true),
     )
     .unwrap();
     let inf_shut = ShutdownController::new();

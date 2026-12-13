@@ -14,11 +14,12 @@
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
+use std::sync::Arc;
 
 use rk_proxy_nft::{
     BaseChainHook, CutoverGroup, NF_INET_FORWARD, NF_INET_LOCAL_OUT, NF_INET_POST_ROUTING,
     NF_INET_PRE_ROUTING, NFNL_SUBSYS_NFTABLES, NFPROTO_INET, NFT_MSG_NEWSET, NftBatch, NftExpr,
-    NftOp, NftTransaction, SetElem, SetElemData, SetSpec, decode_batch_headers,
+    NftOp, NftTransaction, SetElem, SetElemData, SetSpec, SmallKey, decode_batch_headers,
     pack_op_groups_into_batches, pack_ops_into_batches, split_transaction_into_batches,
 };
 
@@ -257,7 +258,7 @@ fn build_batch() -> NftBatch {
     }
     let elems: Vec<SetElem> = (0..64)
         .map(|i| SetElem {
-            key: vec![10, 0, 0, i as u8, 6, 0, 0, 0, 0x1f, 0x90, 0, 0],
+            key: SmallKey::from([10, 0, 0, i as u8, 6, 0, 0, 0, 0x1f, 0x90, 0, 0]),
             data: SetElemData::Value(vec![10, 1, 0, i as u8, 0x1f, 0x90, 0, 0]),
         })
         .collect();
@@ -266,7 +267,7 @@ fn build_batch() -> NftBatch {
         .unwrap();
     let verdicts: Vec<SetElem> = (0..16)
         .map(|i| SetElem {
-            key: vec![10, 0, 0, i as u8, 6, 0, 0, 0, 0x1f, 0x90, 0, 0],
+            key: SmallKey::from([10, 0, 0, i as u8, 6, 0, 0, 0, 0x1f, 0x90, 0, 0]),
             data: SetElemData::Verdict {
                 code: 0xffff_fffd,
                 chain: Some(format!("svc_chain_{}", i % 8)),
@@ -288,21 +289,21 @@ fn build_batch() -> NftBatch {
 }
 
 fn cutover_group(i: usize) -> CutoverGroup {
-    let table = "rustkube_proxy".to_owned();
+    let table: Arc<str> = Arc::from("rustkube_proxy");
     let set = format!("svc_vmap_v4_{}", i % 8);
-    let keys: Vec<Vec<u8>> = (0..4)
-        .map(|k| vec![10, 0, 0, i as u8, 6, 0, 0, 0, 0x1f, 0x90 + k, 0, 0])
+    let keys: Vec<SmallKey> = (0..4)
+        .map(|k| SmallKey::from([10, 0, 0, i as u8, 6, 0, 0, 0, 0x1f, 0x90 + k, 0, 0]))
         .collect();
     let elems: Vec<SetElem> = (0..4)
         .map(|k| SetElem {
-            key: vec![10, 0, 0, i as u8, 6, 0, 0, 0, 0x1f, 0x90 + k, 0, 0],
+            key: SmallKey::from([10, 0, 0, i as u8, 6, 0, 0, 0, 0x1f, 0x90 + k, 0, 0]),
             data: SetElemData::Value(vec![10, 1, 0, i as u8, 0x1f, 0x90, 0, 0]),
         })
         .collect();
     CutoverGroup::new(vec![
         NftOp::DeleteSetElems {
             family: NFPROTO_INET,
-            table: table.clone(),
+            table: Arc::clone(&table),
             set: set.clone(),
             keys,
         },
@@ -380,7 +381,7 @@ fn value_elems(n: usize, tag: u8) -> Vec<SetElem> {
         .map(|i| {
             let (hi, lo) = ((i / 250) as u8, (i % 250) as u8);
             SetElem {
-                key: vec![10, tag, hi, lo, 6, 0, 0, 0, 0x1f, 0x90, 0, 0],
+                key: SmallKey::from([10, tag, hi, lo, 6, 0, 0, 0, 0x1f, 0x90, 0, 0]),
                 data: SetElemData::Value(vec![10, 1, hi, lo, 0x1f, 0x90, 0, 0]),
             }
         })
@@ -391,10 +392,10 @@ fn value_elems(n: usize, tag: u8) -> Vec<SetElem> {
 /// must split them into several messages (by element count and by byte cap),
 /// plus empty element lists (dropped), a single-chunk list, and plain ops.
 fn chunked_txn() -> NftTransaction {
-    let table = "rustkube_proxy".to_owned();
+    let table: Arc<str> = Arc::from("rustkube_proxy");
     let verdicts: Vec<SetElem> = (0..300)
         .map(|i| SetElem {
-            key: vec![
+            key: SmallKey::from([
                 10,
                 3,
                 (i / 250) as u8,
@@ -407,63 +408,63 @@ fn chunked_txn() -> NftTransaction {
                 53,
                 0,
                 0,
-            ],
+            ]),
             data: SetElemData::Verdict {
                 code: 0xffff_fffd,
                 chain: Some(format!("svc_chain_{}", i % 8)),
             },
         })
         .collect();
-    let keys: Vec<Vec<u8>> = value_elems(600, 4).into_iter().map(|e| e.key).collect();
+    let keys: Vec<SmallKey> = value_elems(600, 4).into_iter().map(|e| e.key).collect();
     let mut txn = NftTransaction::new();
     txn.push(NftOp::AddTable {
         family: NFPROTO_INET,
-        name: table.clone(),
+        name: table.to_string(),
     });
     txn.push(NftOp::AddSet {
         family: NFPROTO_INET,
-        table: table.clone(),
+        table: Arc::clone(&table),
         spec: set_spec("svc_vmap_v4_big", 12),
     });
     txn.push(NftOp::AddSetElems {
         family: NFPROTO_INET,
-        table: table.clone(),
+        table: Arc::clone(&table),
         set: "svc_vmap_v4_big".to_owned(),
         elems: value_elems(700, 2),
     });
     txn.push(NftOp::AddSetElems {
         family: NFPROTO_INET,
-        table: table.clone(),
+        table: Arc::clone(&table),
         set: "svc_vmap_v4_0".to_owned(),
         elems: verdicts,
     });
     txn.push(NftOp::AddSetElems {
         family: NFPROTO_INET,
-        table: table.clone(),
+        table: Arc::clone(&table),
         set: "svc_vmap_v4_1".to_owned(),
         elems: Vec::new(),
     });
     txn.push(NftOp::DeleteSetElems {
         family: NFPROTO_INET,
-        table: table.clone(),
+        table: Arc::clone(&table),
         set: "svc_vmap_v4_2".to_owned(),
         keys,
     });
     txn.push(NftOp::DeleteSetElems {
         family: NFPROTO_INET,
-        table: table.clone(),
+        table: Arc::clone(&table),
         set: "svc_vmap_v4_3".to_owned(),
         keys: Vec::new(),
     });
     txn.push(NftOp::AddSetElems {
         family: NFPROTO_INET,
-        table: table.clone(),
+        table: Arc::clone(&table),
         set: "svc_vmap_v4_4".to_owned(),
         elems: value_elems(3, 5),
     });
     txn.push(NftOp::AddRule {
         family: NFPROTO_INET,
-        table: table.clone(),
+        table: table.to_string(),
         chain: "prerouting".to_owned(),
         exprs: endpoint_exprs(1),
     });

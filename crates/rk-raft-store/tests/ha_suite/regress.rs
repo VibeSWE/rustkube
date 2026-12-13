@@ -475,8 +475,7 @@ fn p1_5_receiver_restart_mid_snapshot_rewinds_the_sender() {
         .unwrap()
         .latest_snapshot()
         .unwrap()
-        .bytes
-        .len() as u64;
+        .wire_len;
     assert!(
         total > 20 * 256,
         "snapshot of {total} B is too small to interrupt"

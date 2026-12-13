@@ -77,6 +77,7 @@ impl Default for ProxyControllerConfig {
         let informer_config = InformerConfig {
             request_context: RequestContext::new(Identity::kube_proxy())
                 .with_user_agent(USER_AGENT_KUBE_PROXY),
+            strip_managed_fields: true,
             ..InformerConfig::default()
         };
         Self {
@@ -535,13 +536,47 @@ struct Wiring {
     factory_handle: rk_informer::FactoryHandle,
 }
 
+/// Strips metadata fields that `rk-proxy-model` never reads from cached
+/// `v1/Service` objects (`managedFields`, `ownerReferences`, `finalizers`,
+/// `annotations`), keeping `metadata.labels` and identity/version fields intact.
+fn strip_service_metadata(svc: &mut ServiceResource) {
+    let meta = &mut svc.0.metadata;
+    meta.managed_fields = Vec::new();
+    meta.owner_references = Vec::new();
+    meta.finalizers = Vec::new();
+    meta.annotations = None;
+}
+
+/// Strips metadata and per-endpoint fields that `rk-proxy-model` never reads
+/// from cached `discovery.k8s.io/v1/EndpointSlice` objects (`managedFields`,
+/// `ownerReferences`, `finalizers`, `annotations`, and `endpoints[].targetRef`),
+/// keeping `metadata.labels` (used for `kubernetes.io/service-name`) and all
+/// routing fields intact.
+fn strip_endpoint_slice_metadata(slice: &mut EndpointSliceResource) {
+    let meta = &mut slice.0.metadata;
+    meta.managed_fields = Vec::new();
+    meta.owner_references = Vec::new();
+    meta.finalizers = Vec::new();
+    meta.annotations = None;
+    if let Some(endpoints) = slice.0.endpoints.as_mut() {
+        for ep in endpoints {
+            ep.target_ref = None;
+        }
+    }
+}
+
 fn wire<C: RkClient + Clone + 'static>(
     config: &ProxyControllerConfig,
     factory: &SharedInformerFactory<C>,
 ) -> Result<Wiring, ProxyError> {
-    let svc_informer = factory.informer_with::<ServiceResource>(config.informer_config.clone())?;
-    let eps_informer =
-        factory.informer_with::<EndpointSliceResource>(config.informer_config.clone())?;
+    let svc_informer = factory.informer_with_transform::<ServiceResource>(
+        config.informer_config.clone(),
+        Arc::new(strip_service_metadata),
+    )?;
+    let eps_informer = factory.informer_with_transform::<EndpointSliceResource>(
+        config.informer_config.clone(),
+        Arc::new(strip_endpoint_slice_metadata),
+    )?;
     let sub_cfg = SubscriptionConfig::new(config.subscription_capacity)
         .with_overflow_policy(OverflowPolicy::DropAndFlagResync)
         .with_initial_snapshot(false);
@@ -1902,6 +1937,130 @@ mod hybrid_cutover_tests {
                 .backend()
                 .violations()
                 .is_empty()
+        );
+    }
+
+    #[test]
+    fn informer_transforms_strip_unread_fields_and_keep_labels() {
+        use super::{
+            EndpointSliceResource, ProxyControllerConfig, ServiceResource,
+            strip_endpoint_slice_metadata, strip_service_metadata,
+        };
+        use rk_api_core::{ObjectReference, Service};
+        use rk_api_discovery::{Endpoint, EndpointConditions, EndpointSlice};
+        use rk_api_meta::{ManagedFieldsEntry, ObjectMeta, OwnerReference};
+        use rk_proxy_model::LABEL_SERVICE_NAME;
+        use std::collections::BTreeMap;
+
+        assert!(
+            ProxyControllerConfig::default()
+                .informer_config
+                .strip_managed_fields
+        );
+
+        let mut svc = ServiceResource(Service {
+            metadata: ObjectMeta {
+                name: "web".to_owned(),
+                namespace: "default".to_owned(),
+                uid: "svc-uid".to_owned(),
+                resource_version: "7".to_owned(),
+                labels: Some(BTreeMap::from([("app".to_owned(), "web".to_owned())])),
+                annotations: Some(BTreeMap::from([(
+                    "kubectl.kubernetes.io/last-applied-configuration".to_owned(),
+                    "{}".to_owned(),
+                )])),
+                owner_references: vec![OwnerReference {
+                    name: "owner".to_owned(),
+                    ..OwnerReference::default()
+                }],
+                finalizers: vec!["example.com/fin".to_owned()],
+                managed_fields: vec![ManagedFieldsEntry {
+                    manager: "kubectl".to_owned(),
+                    ..ManagedFieldsEntry::default()
+                }],
+                ..ObjectMeta::default()
+            },
+            ..Service::default()
+        });
+        strip_service_metadata(&mut svc);
+        assert!(svc.metadata.managed_fields.is_empty());
+        assert_eq!(svc.metadata.managed_fields.capacity(), 0);
+        assert!(svc.metadata.owner_references.is_empty());
+        assert_eq!(svc.metadata.owner_references.capacity(), 0);
+        assert!(svc.metadata.finalizers.is_empty());
+        assert_eq!(svc.metadata.finalizers.capacity(), 0);
+        assert!(svc.metadata.annotations.is_none());
+        assert_eq!(
+            svc.metadata.labels.as_ref().and_then(|m| m.get("app")),
+            Some(&"web".to_owned())
+        );
+        assert_eq!(svc.metadata.name, "web");
+        assert_eq!(svc.metadata.namespace, "default");
+
+        let mut eps = EndpointSliceResource(EndpointSlice {
+            metadata: ObjectMeta {
+                name: "web-abc".to_owned(),
+                namespace: "default".to_owned(),
+                labels: Some(BTreeMap::from([(
+                    LABEL_SERVICE_NAME.to_owned(),
+                    "web".to_owned(),
+                )])),
+                annotations: Some(BTreeMap::from([(
+                    "endpoints.kubernetes.io/last-change-trigger-time".to_owned(),
+                    "2026-01-01T00:00:00Z".to_owned(),
+                )])),
+                owner_references: vec![OwnerReference {
+                    name: "web".to_owned(),
+                    ..OwnerReference::default()
+                }],
+                finalizers: vec!["example.com/fin".to_owned()],
+                managed_fields: vec![ManagedFieldsEntry {
+                    manager: "endpointslice-controller".to_owned(),
+                    ..ManagedFieldsEntry::default()
+                }],
+                ..ObjectMeta::default()
+            },
+            address_type: "IPv4".to_owned(),
+            endpoints: Some(vec![Endpoint {
+                addresses: Some(vec!["10.244.0.9".to_owned()]),
+                conditions: EndpointConditions {
+                    ready: Some(true),
+                    ..EndpointConditions::default()
+                },
+                target_ref: Some(Box::new(ObjectReference {
+                    kind: "Pod".to_owned(),
+                    name: "web-0".to_owned(),
+                    namespace: "default".to_owned(),
+                    ..ObjectReference::default()
+                })),
+                node_name: Some("node-1".to_owned()),
+                ..Endpoint::default()
+            }]),
+            ..EndpointSlice::default()
+        });
+        strip_endpoint_slice_metadata(&mut eps);
+        assert!(eps.metadata.managed_fields.is_empty());
+        assert_eq!(eps.metadata.managed_fields.capacity(), 0);
+        assert!(eps.metadata.owner_references.is_empty());
+        assert_eq!(eps.metadata.owner_references.capacity(), 0);
+        assert!(eps.metadata.finalizers.is_empty());
+        assert_eq!(eps.metadata.finalizers.capacity(), 0);
+        assert!(eps.metadata.annotations.is_none());
+        assert_eq!(
+            eps.metadata
+                .labels
+                .as_ref()
+                .and_then(|m| m.get(LABEL_SERVICE_NAME)),
+            Some(&"web".to_owned())
+        );
+        let endpoints = eps.endpoints.as_deref().expect("endpoints preserved");
+        assert_eq!(endpoints.len(), 1);
+        let first = endpoints.first().expect("first endpoint");
+        assert!(first.target_ref.is_none());
+        assert_eq!(first.node_name.as_deref(), Some("node-1"));
+        assert_eq!(
+            first.addresses.as_deref(),
+            Some(&["10.244.0.9".to_owned()][..])
         );
     }
 }

@@ -99,14 +99,15 @@ const fn ssa_validation(v: rk_wire::FieldValidation) -> rk_ssa::FieldValidation 
 }
 
 /// Applies `patch` of `kind` to the JSON document `current` (the stored
-/// object of type `M`), returning the patched canonical JSON and the
-/// strict-decoding warnings.
-pub fn apply<M: Message>(
+/// object of type `M`), returning the parsed current [`DynDoc`], the patched
+/// canonical JSON, and the strict-decoding warnings so callers (e.g. PATCH
+/// SSA tracking) can reuse `cur_doc` without re-encoding `live` to JSON.
+pub fn apply_with_cur_doc<M: Message>(
     kind: PatchKind,
     current: &[u8],
     patch: &[u8],
     validation: rk_wire::FieldValidation,
-) -> ApiResult<(Vec<u8>, Vec<String>)> {
+) -> ApiResult<(DynDoc, Vec<u8>, Vec<String>)> {
     let doc = DynDoc::parse(current)
         .map_err(|e| ApiError::internal(format!("failed to decode current object: {e}")))?;
     let opts = PatchOptions {
@@ -115,9 +116,24 @@ pub fn apply<M: Message>(
     };
     let out = rk_ssa::apply_patch_with_options(kind.ssa(), &doc, patch, descriptor::<M>(), &opts)
         .map_err(|e| ApiError::from_status(e.to_status()))?;
-    let mut json = Vec::with_capacity(current.len() + patch.len());
-    out.doc.encode_canonical(&mut json);
-    Ok((json, out.warnings))
+    let json = crate::rest::with_stage_vec_infallible(|buf| {
+        buf.reserve(current.len() + patch.len());
+        out.doc.encode_canonical(buf);
+    });
+    Ok((doc, json, out.warnings))
+}
+
+/// Applies `patch` of `kind` to the JSON document `current` (the stored
+/// object of type `M`), returning the patched canonical JSON and the
+/// strict-decoding warnings.
+pub fn apply<M: Message>(
+    kind: PatchKind,
+    current: &[u8],
+    patch: &[u8],
+    validation: rk_wire::FieldValidation,
+) -> ApiResult<(Vec<u8>, Vec<String>)> {
+    let (_doc, json, warnings) = apply_with_cur_doc::<M>(kind, current, patch, validation)?;
+    Ok((json, warnings))
 }
 
 /// [`apply`] for an untyped document (custom resources): JSON and merge

@@ -32,9 +32,24 @@ const FLAG_CASE_INSENSITIVE: u8 = 1 << 0;
 const FLAG_DOT_MATCHES_NL: u8 = 1 << 1;
 const FLAG_MULTILINE: u8 = 1 << 2;
 
-/// Character class predicate stored compactly inside the NFA.
-#[derive(Clone, Debug, Eq, PartialEq)]
+/// Character class predicate stored compactly inside the NFA (12 B, `Copy`).
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
 enum CharMatcher {
+    Literal(char),
+    LiteralFold(char),
+    AnyExceptNl,
+    Any,
+    Class {
+        start: u32,
+        len: u16,
+        negated: bool,
+        case_insensitive: bool,
+    },
+}
+
+/// AST-level character matcher owning parsed class ranges prior to flattening into [`NfaRegex::class_ranges`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum AstCharMatcher {
     Literal(char),
     LiteralFold(char),
     AnyExceptNl,
@@ -47,25 +62,25 @@ enum CharMatcher {
 }
 
 impl CharMatcher {
-    fn matches(&self, ch: char) -> bool {
+    fn matches(self, ch: char, class_ranges: &[(char, char)]) -> bool {
         match self {
-            Self::Literal(c) => ch == *c,
-            Self::LiteralFold(c) => fold_ascii(ch) == fold_ascii(*c),
+            Self::Literal(c) => ch == c,
+            Self::LiteralFold(c) => fold_ascii(ch) == fold_ascii(c),
             Self::AnyExceptNl => ch != '\n',
             Self::Any => true,
             Self::Class {
+                start,
+                len,
                 negated,
-                ranges,
                 case_insensitive,
             } => {
-                let target = if *case_insensitive {
-                    fold_ascii(ch)
-                } else {
-                    ch
-                };
+                let start = start as usize;
+                let end = start.saturating_add(usize::from(len));
+                let ranges = class_ranges.get(start..end).unwrap_or(&[]);
+                let target = if case_insensitive { fold_ascii(ch) } else { ch };
                 let mut hit = false;
                 for &(lo, hi) in ranges {
-                    if *case_insensitive {
+                    if case_insensitive {
                         let lo_f = fold_ascii(lo);
                         let hi_f = fold_ascii(hi);
                         if (lo_f..=hi_f).contains(&target) || (lo..=hi).contains(&ch) {
@@ -77,7 +92,7 @@ impl CharMatcher {
                         break;
                     }
                 }
-                if *negated { !hit } else { hit }
+                if negated { !hit } else { hit }
             }
         }
     }
@@ -102,7 +117,7 @@ enum AnchorKind {
     NotWordBoundary,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Copy, Clone, Debug)]
 enum NfaState {
     Match,
     Split(u32, u32),
@@ -112,13 +127,16 @@ enum NfaState {
     Save(u16, u32),
 }
 
+const _: () = assert!(core::mem::size_of::<NfaState>() <= 16);
+
 /// Capture group byte ranges `(start, end)` for a single match (index 0 = full match).
 pub(crate) type CaptureGroups = Vec<Option<(usize, usize)>>;
 
 /// Immutable, `Send + Sync` compiled Thompson NFA regular expression.
 #[derive(Clone, Debug)]
 pub struct NfaRegex {
-    states: Vec<NfaState>,
+    states: Box<[NfaState]>,
+    class_ranges: Box<[(char, char)]>,
     start: u32,
     anchored_start: bool,
     capture_groups: u16,
@@ -126,18 +144,21 @@ pub struct NfaRegex {
 
 const _: () = assert!(core::mem::size_of::<NfaRegex>() <= 40);
 
-/// Reusable simulation scratch space to eliminate allocations across repeated matches.
+/// Maximum retained byte capacity for any individual pooled scratch buffer (`AGENTS.md` §3(4)).
+const MAX_SCRATCH_BYTES: usize = 64 * 1024;
+
 #[derive(Default)]
-pub(crate) struct NfaScratch {
+struct NfaScratchInner {
     curr: Vec<u32>,
     next: Vec<u32>,
     marks: Vec<u32>,
     epoch: u32,
     stack: Vec<u32>,
+    capture_vm: CaptureVm,
 }
 
-impl NfaScratch {
-    pub(crate) fn reset_if_large(&mut self) {
+impl NfaScratchInner {
+    fn reset_if_large(&mut self) {
         self.curr.clear();
         self.next.clear();
         self.stack.clear();
@@ -153,6 +174,27 @@ impl NfaScratch {
         }
         if self.stack.capacity() > 4096 {
             self.stack = Vec::new();
+        }
+        self.capture_vm.reset_if_large();
+    }
+}
+
+/// Reusable simulation scratch space to eliminate allocations across repeated matches
+/// and PikeVM capture searches. Lazily boxed so `EvalScratch` stays compact (`<= 32 B`)
+/// when rules do not invoke regexes.
+#[derive(Default)]
+pub(crate) struct NfaScratch(Option<Box<NfaScratchInner>>);
+
+impl NfaScratch {
+    #[inline]
+    fn inner_mut(&mut self) -> &mut NfaScratchInner {
+        self.0
+            .get_or_insert_with(|| Box::new(NfaScratchInner::default()))
+    }
+
+    pub(crate) fn reset_if_large(&mut self) {
+        if let Some(inner) = self.0.as_deref_mut() {
+            inner.reset_if_large();
         }
     }
 }
@@ -185,12 +227,14 @@ impl NfaRegex {
         let anchored_start = ast.is_start_anchored();
         let mut compiler = NfaCompiler {
             states: Vec::with_capacity(chars.len().saturating_mul(2).min(MAX_REGEX_STATES)),
+            class_ranges: Vec::new(),
             work_steps: 0,
         };
         let end_match = compiler.push(NfaState::Match)?;
         let start = compiler.compile_node(&ast, end_match)?;
         Ok(Self {
-            states: compiler.states,
+            states: compiler.states.into_boxed_slice(),
+            class_ranges: compiler.class_ranges.into_boxed_slice(),
             start,
             anchored_start,
             capture_groups: group_count,
@@ -249,13 +293,17 @@ impl NfaRegex {
     /// Returns `true` if `text` contains any substring matching this regex (CEL `matches()`).
     #[must_use]
     pub fn is_match(&self, text: &str) -> bool {
-        let mut scratch = NfaScratch::default();
-        self.is_match_with_scratch(text, &mut scratch)
+        let mut inner = NfaScratchInner::default();
+        self.is_match_inner(text, &mut inner)
     }
 
     /// Returns `true` if `text` contains a match, reusing `scratch` (zero-alloc steady state).
     #[must_use]
     pub(crate) fn is_match_with_scratch(&self, text: &str, scratch: &mut NfaScratch) -> bool {
+        self.is_match_inner(text, scratch.inner_mut())
+    }
+
+    fn is_match_inner(&self, text: &str, scratch: &mut NfaScratchInner) -> bool {
         let n_states = self.states.len();
         if scratch.marks.len() < n_states {
             scratch.marks.resize(n_states, 0);
@@ -284,7 +332,7 @@ impl NfaRegex {
                     break;
                 };
                 if let Some(NfaState::Char(matcher, target)) = self.states.get(sid as usize) {
-                    if matcher.matches(ch) {
+                    if matcher.matches(ch, &self.class_ranges) {
                         self.add_epsilon_into_next(scratch, *target, next_byte_idx, bytes);
                     }
                 }
@@ -326,9 +374,23 @@ impl NfaRegex {
         start_offset: usize,
         cost: Option<&mut CostTracker>,
     ) -> Result<Option<CaptureGroups>, CelError> {
-        let mut vm = CaptureVm::new(self.states.len());
+        let mut vm = CaptureVm::default();
         let mut failed = FailedStates::Empty;
         self.find_captures_with_vm(text, start_offset, cost, &mut vm, &mut failed, None)
+    }
+
+    /// Metered single-pass PikeVM leftmost-first match search reusing `scratch`'s pooled
+    /// [`CaptureVm`] and capture-slot slab.
+    pub(crate) fn find_captures_from_metered_with_scratch(
+        &self,
+        text: &str,
+        start_offset: usize,
+        cost: Option<&mut CostTracker>,
+        scratch: &mut NfaScratch,
+    ) -> Result<Option<CaptureGroups>, CelError> {
+        let vm = &mut scratch.inner_mut().capture_vm;
+        let mut failed = FailedStates::Empty;
+        self.find_captures_with_vm(text, start_offset, cost, vm, &mut failed, None)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -356,27 +418,25 @@ impl NfaRegex {
 
         let bytes = text.as_bytes();
         let n_states = self.states.len();
-        vm.prepare(n_states);
+        vm.prepare(n_states, n_slots);
 
-        let mut init_slots = vec![None; n_slots];
-        if let Some(s0) = init_slots.first_mut() {
-            *s0 = Some(start_offset);
-        }
+        let init_slot = vm.pool.alloc_start(start_offset);
         let start_epoch = vm.next_epoch();
         self.add_thread(
             &mut vm.curr,
             &mut vm.visited,
             &mut vm.eps_stack,
+            &mut vm.pool,
             start_epoch,
             self.start,
-            init_slots,
+            init_slot,
             start_offset,
             bytes,
             failed,
             cost.as_deref_mut(),
         )?;
 
-        let mut best: Option<Vec<Option<usize>>> = None;
+        let mut best: Option<u32> = None;
         let mut bytes_scanned = 0u64;
         let tail = text.get(start_offset..).unwrap_or("");
 
@@ -417,17 +477,15 @@ impl NfaRegex {
                     if let Some(ref mut ct) = cost {
                         ct.charge(slot_cost)?;
                     }
-                    let mut start_slots = vec![None; n_slots];
-                    if let Some(s0) = start_slots.first_mut() {
-                        *s0 = Some(next_pos);
-                    }
+                    let start_slot = vm.pool.alloc_start(next_pos);
                     self.add_thread(
                         &mut vm.next,
                         &mut vm.visited,
                         &mut vm.eps_stack,
+                        &mut vm.pool,
                         epoch,
                         self.start,
-                        start_slots,
+                        start_slot,
                         next_pos,
                         bytes,
                         failed,
@@ -443,18 +501,24 @@ impl NfaRegex {
         }
 
         let eof_row_start = vm.lookahead_log.len();
-        for t in vm.curr.drain(..) {
+        let mut idx = 0usize;
+        while let Some(&t) = vm.curr.get(idx) {
+            idx += 1;
             if matches!(self.states.get(t.state as usize), Some(NfaState::Match)) {
-                let mut finished = t.slots;
-                if let Some(e0) = finished.get_mut(1) {
-                    *e0 = Some(text.len());
+                if let Some(old_best) = best.replace(t.slot_id) {
+                    vm.pool.free_slot(old_best);
                 }
-                best = Some(finished);
+                vm.pool.set(t.slot_id, 1, text.len());
                 vm.lookahead_log.drain(..eof_row_start);
                 break;
             }
             vm.lookahead_log.push((text.len(), t.state));
+            vm.pool.free_slot(t.slot_id);
         }
+        for &t in vm.curr.get(idx..).unwrap_or(&[]) {
+            vm.pool.free_slot(t.slot_id);
+        }
+        vm.curr.clear();
 
         // Every `(pos, state)` remaining in `lookahead_log` was strictly higher-priority than
         // the final `best` match and failed to reach `Match` anywhere in `text[pos..]`.
@@ -464,7 +528,11 @@ impl NfaRegex {
         }
         vm.lookahead_log.clear();
 
-        Ok(best.as_deref().map(slots_to_capture_groups))
+        let result = best.map(|id| slots_to_capture_groups(vm.pool.slice(id)));
+        if let Some(id) = best {
+            vm.pool.free_slot(id);
+        }
+        Ok(result)
     }
 
     /// Finds all non-overlapping matches `(start, end, captures)` in `text` with guaranteed
@@ -485,7 +553,20 @@ impl NfaRegex {
         limit: usize,
         cost: Option<&mut CostTracker>,
     ) -> Result<Vec<CaptureGroups>, CelError> {
-        self.find_all_captures_inner(text, limit, cost, None)
+        let mut vm = CaptureVm::default();
+        self.find_all_captures_inner(text, limit, cost, &mut vm, None)
+    }
+
+    /// Metered non-overlapping match finder reusing `scratch`'s pooled [`CaptureVm`].
+    pub(crate) fn find_all_captures_metered_with_scratch(
+        &self,
+        text: &str,
+        limit: usize,
+        cost: Option<&mut CostTracker>,
+        scratch: &mut NfaScratch,
+    ) -> Result<Vec<CaptureGroups>, CelError> {
+        let vm = &mut scratch.inner_mut().capture_vm;
+        self.find_all_captures_inner(text, limit, cost, vm, None)
     }
 
     #[cfg(test)]
@@ -496,7 +577,8 @@ impl NfaRegex {
         cost: Option<&mut CostTracker>,
     ) -> Result<(Vec<CaptureGroups>, usize), CelError> {
         let mut steps = 0usize;
-        let out = self.find_all_captures_inner(text, limit, cost, Some(&mut steps))?;
+        let mut vm = CaptureVm::default();
+        let out = self.find_all_captures_inner(text, limit, cost, &mut vm, Some(&mut steps))?;
         Ok((out, steps))
     }
 
@@ -505,19 +587,19 @@ impl NfaRegex {
         text: &str,
         limit: usize,
         mut cost: Option<&mut CostTracker>,
+        vm: &mut CaptureVm,
         mut char_steps: Option<&mut usize>,
     ) -> Result<Vec<CaptureGroups>, CelError> {
         let mut out = Vec::new();
         let mut offset = 0usize;
         let len = text.len();
-        let mut vm = CaptureVm::new(self.states.len());
         let mut failed = FailedStates::Empty;
         while offset <= len && out.len() < limit {
             let Some(caps) = self.find_captures_with_vm(
                 text,
                 offset,
                 cost.as_deref_mut(),
-                &mut vm,
+                vm,
                 &mut failed,
                 char_steps.as_deref_mut(),
             )?
@@ -555,41 +637,51 @@ impl NfaRegex {
         epoch: u32,
         bytes: &[u8],
         failed: &FailedStates,
-        best: &mut Option<Vec<Option<usize>>>,
+        best: &mut Option<u32>,
         mut cost: Option<&mut CostTracker>,
     ) -> Result<(), CelError> {
         let row_start = vm.lookahead_log.len();
-        for t in vm.curr.drain(..) {
+        let mut idx = 0usize;
+        while let Some(&t) = vm.curr.get(idx) {
+            idx += 1;
             match self.states.get(t.state as usize) {
                 Some(NfaState::Match) => {
-                    let mut finished = t.slots;
-                    if let Some(e0) = finished.get_mut(1) {
-                        *e0 = Some(pos);
+                    if let Some(old_best) = best.replace(t.slot_id) {
+                        vm.pool.free_slot(old_best);
                     }
-                    *best = Some(finished);
+                    vm.pool.set(t.slot_id, 1, pos);
                     vm.lookahead_log.drain(..row_start);
                     break;
                 }
                 Some(NfaState::Char(matcher, target)) => {
                     vm.lookahead_log.push((pos, t.state));
-                    if matcher.matches(ch) {
+                    if matcher.matches(ch, &self.class_ranges) {
                         self.add_thread(
                             &mut vm.next,
                             &mut vm.visited,
                             &mut vm.eps_stack,
+                            &mut vm.pool,
                             epoch,
                             *target,
-                            t.slots,
+                            t.slot_id,
                             next_pos,
                             bytes,
                             failed,
                             cost.as_deref_mut(),
                         )?;
+                    } else {
+                        vm.pool.free_slot(t.slot_id);
                     }
                 }
-                _ => {}
+                _ => {
+                    vm.pool.free_slot(t.slot_id);
+                }
             }
         }
+        for &t in vm.curr.get(idx..).unwrap_or(&[]) {
+            vm.pool.free_slot(t.slot_id);
+        }
+        vm.curr.clear();
         Ok(())
     }
 
@@ -599,9 +691,10 @@ impl NfaRegex {
         list: &mut Vec<NfaThread>,
         visited: &mut [u32],
         stack: &mut Vec<NfaThread>,
+        pool: &mut SlotPool,
         epoch: u32,
         start_state: u32,
-        slots: Vec<Option<usize>>,
+        slot_id: u32,
         pos: usize,
         bytes: &[u8],
         failed: &FailedStates,
@@ -610,14 +703,16 @@ impl NfaRegex {
         stack.clear();
         stack.push(NfaThread {
             state: start_state,
-            slots,
+            slot_id,
         });
         while let Some(mut cur) = stack.pop() {
             let idx = cur.state as usize;
             let Some(mark) = visited.get_mut(idx) else {
+                pool.free_slot(cur.slot_id);
                 continue;
             };
             if *mark == epoch {
+                pool.free_slot(cur.slot_id);
                 continue;
             }
             *mark = epoch;
@@ -632,12 +727,12 @@ impl NfaRegex {
                     match (a_skip, b_skip) {
                         (false, false) => {
                             if let Some(ref mut ct) = cost {
-                                ct.charge((cur.slots.len() as u64).max(1))?;
+                                ct.charge((pool.stride as u64).max(1))?;
                             }
-                            let b_slots = cur.slots.clone();
+                            let b_slot = pool.clone_slot(cur.slot_id);
                             stack.push(NfaThread {
                                 state: *b,
-                                slots: b_slots,
+                                slot_id: b_slot,
                             });
                             cur.state = *a;
                             stack.push(cur);
@@ -650,7 +745,9 @@ impl NfaRegex {
                             cur.state = *b;
                             stack.push(cur);
                         }
-                        (true, true) => {}
+                        (true, true) => {
+                            pool.free_slot(cur.slot_id);
+                        }
                     }
                 }
                 Some(NfaState::Jump(t)) => {
@@ -658,9 +755,7 @@ impl NfaRegex {
                     stack.push(cur);
                 }
                 Some(NfaState::Save(slot, t)) => {
-                    if let Some(s) = cur.slots.get_mut(usize::from(*slot)) {
-                        *s = Some(pos);
-                    }
+                    pool.set(cur.slot_id, usize::from(*slot), pos);
                     cur.state = *t;
                     stack.push(cur);
                 }
@@ -668,23 +763,29 @@ impl NfaRegex {
                     if anchor_holds(*kind, pos, bytes) {
                         cur.state = *t;
                         stack.push(cur);
+                    } else {
+                        pool.free_slot(cur.slot_id);
                     }
                 }
                 Some(NfaState::Char(_, _)) => {
                     if !failed.is_dead(pos, cur.state) {
                         list.push(cur);
+                    } else {
+                        pool.free_slot(cur.slot_id);
                     }
                 }
                 Some(NfaState::Match) => {
                     list.push(cur);
                 }
-                None => {}
+                None => {
+                    pool.free_slot(cur.slot_id);
+                }
             }
         }
         Ok(())
     }
 
-    fn bump_gen(&self, scratch: &mut NfaScratch) {
+    fn bump_gen(&self, scratch: &mut NfaScratchInner) {
         scratch.epoch = scratch.epoch.wrapping_add(1);
         if scratch.epoch == 0 {
             scratch.marks.fill(0);
@@ -703,7 +804,7 @@ impl NfaRegex {
 
     fn add_epsilon(
         &self,
-        scratch: &mut NfaScratch,
+        scratch: &mut NfaScratchInner,
         start: u32,
         pos: usize,
         bytes: &[u8],
@@ -749,7 +850,7 @@ impl NfaRegex {
 
     fn add_epsilon_into_next(
         &self,
-        scratch: &mut NfaScratch,
+        scratch: &mut NfaScratchInner,
         start: u32,
         pos: usize,
         bytes: &[u8],
@@ -788,9 +889,112 @@ impl NfaRegex {
     }
 }
 
+#[derive(Copy, Clone)]
 struct NfaThread {
     state: u32,
+    slot_id: u32,
+}
+
+/// Flat reusable slab of PikeVM capture slot arrays (`stride = (capture_groups + 1) * 2`).
+#[derive(Default)]
+struct SlotPool {
     slots: Vec<Option<usize>>,
+    free: Vec<u32>,
+    stride: usize,
+}
+
+impl SlotPool {
+    fn reset(&mut self, stride: usize) {
+        self.stride = stride.max(1);
+        self.slots.clear();
+        self.free.clear();
+    }
+
+    fn reset_if_large(&mut self) {
+        self.slots.clear();
+        self.free.clear();
+        if self
+            .slots
+            .capacity()
+            .saturating_mul(core::mem::size_of::<Option<usize>>())
+            > MAX_SCRATCH_BYTES
+        {
+            self.slots = Vec::new();
+        }
+        if self
+            .free
+            .capacity()
+            .saturating_mul(core::mem::size_of::<u32>())
+            > MAX_SCRATCH_BYTES
+        {
+            self.free = Vec::new();
+        }
+    }
+
+    fn alloc_start(&mut self, start_pos: usize) -> u32 {
+        let stride = self.stride;
+        if let Some(id) = self.free.pop() {
+            let base = (id as usize).saturating_mul(stride);
+            if let Some(slice) = self.slots.get_mut(base..base.saturating_add(stride)) {
+                slice.fill(None);
+                if let Some(s0) = slice.first_mut() {
+                    *s0 = Some(start_pos);
+                }
+            }
+            return id;
+        }
+        let base = self.slots.len();
+        let id = u32::try_from(base / stride).unwrap_or(u32::MAX);
+        self.slots.resize(base.saturating_add(stride), None);
+        if let Some(s0) = self.slots.get_mut(base) {
+            *s0 = Some(start_pos);
+        }
+        id
+    }
+
+    fn clone_slot(&mut self, src_id: u32) -> u32 {
+        let stride = self.stride;
+        let src_base = (src_id as usize).saturating_mul(stride);
+        let src_end = src_base.saturating_add(stride);
+        let (dst_id, dst_base) = if let Some(id) = self.free.pop() {
+            (id, (id as usize).saturating_mul(stride))
+        } else {
+            let base = self.slots.len();
+            let id = u32::try_from(base / stride).unwrap_or(u32::MAX);
+            self.slots.resize(base.saturating_add(stride), None);
+            (id, base)
+        };
+        let dst_end = dst_base.saturating_add(stride);
+        if src_end <= self.slots.len() && dst_end <= self.slots.len() {
+            self.slots.copy_within(src_base..src_end, dst_base);
+        }
+        dst_id
+    }
+
+    #[inline]
+    fn free_slot(&mut self, id: u32) {
+        self.free.push(id);
+    }
+
+    #[inline]
+    fn set(&mut self, id: u32, slot_idx: usize, val: usize) {
+        if slot_idx < self.stride {
+            let idx = (id as usize)
+                .saturating_mul(self.stride)
+                .saturating_add(slot_idx);
+            if let Some(s) = self.slots.get_mut(idx) {
+                *s = Some(val);
+            }
+        }
+    }
+
+    #[inline]
+    fn slice(&self, id: u32) -> &[Option<usize>] {
+        let base = (id as usize).saturating_mul(self.stride);
+        self.slots
+            .get(base..base.saturating_add(self.stride))
+            .unwrap_or(&[])
+    }
 }
 
 fn slots_to_capture_groups(slots: &[Option<usize>]) -> CaptureGroups {
@@ -804,6 +1008,7 @@ fn slots_to_capture_groups(slots: &[Option<usize>]) -> CaptureGroups {
     out
 }
 
+#[derive(Default)]
 struct CaptureVm {
     visited: Vec<u32>,
     epoch: u32,
@@ -811,21 +1016,11 @@ struct CaptureVm {
     next: Vec<NfaThread>,
     eps_stack: Vec<NfaThread>,
     lookahead_log: Vec<(usize, u32)>,
+    pool: SlotPool,
 }
 
 impl CaptureVm {
-    fn new(n_states: usize) -> Self {
-        Self {
-            visited: vec![0; n_states],
-            epoch: 0,
-            curr: Vec::new(),
-            next: Vec::new(),
-            eps_stack: Vec::new(),
-            lookahead_log: Vec::new(),
-        }
-    }
-
-    fn prepare(&mut self, n_states: usize) {
+    fn prepare(&mut self, n_states: usize, n_slots: usize) {
         if self.visited.len() < n_states {
             self.visited.resize(n_states, 0);
         }
@@ -833,6 +1028,56 @@ impl CaptureVm {
         self.next.clear();
         self.eps_stack.clear();
         self.lookahead_log.clear();
+        self.pool.reset(n_slots);
+    }
+
+    fn reset_if_large(&mut self) {
+        self.curr.clear();
+        self.next.clear();
+        self.eps_stack.clear();
+        self.lookahead_log.clear();
+        if self
+            .visited
+            .capacity()
+            .saturating_mul(core::mem::size_of::<u32>())
+            > MAX_SCRATCH_BYTES
+        {
+            self.visited = Vec::new();
+            self.epoch = 0;
+        }
+        if self
+            .curr
+            .capacity()
+            .saturating_mul(core::mem::size_of::<NfaThread>())
+            > MAX_SCRATCH_BYTES
+        {
+            self.curr = Vec::new();
+        }
+        if self
+            .next
+            .capacity()
+            .saturating_mul(core::mem::size_of::<NfaThread>())
+            > MAX_SCRATCH_BYTES
+        {
+            self.next = Vec::new();
+        }
+        if self
+            .eps_stack
+            .capacity()
+            .saturating_mul(core::mem::size_of::<NfaThread>())
+            > MAX_SCRATCH_BYTES
+        {
+            self.eps_stack = Vec::new();
+        }
+        if self
+            .lookahead_log
+            .capacity()
+            .saturating_mul(core::mem::size_of::<(usize, u32)>())
+            > MAX_SCRATCH_BYTES
+        {
+            self.lookahead_log = Vec::new();
+        }
+        self.pool.reset_if_large();
     }
 
     fn next_epoch(&mut self) -> u32 {
@@ -977,7 +1222,7 @@ struct AstNode {
 #[derive(Clone, Debug)]
 enum RegexAst {
     Empty,
-    Char(CharMatcher),
+    Char(AstCharMatcher),
     Anchor(AnchorKind),
     Concat(Vec<AstNode>),
     Alt(Vec<AstNode>),
@@ -1001,7 +1246,7 @@ impl AstNode {
         }
     }
 
-    const fn char_node(m: CharMatcher) -> Self {
+    const fn char_node(m: AstCharMatcher) -> Self {
         Self {
             ast: RegexAst::Char(m),
             empty_no_effect: false,
@@ -1163,9 +1408,9 @@ impl<'a> RegexParser<'a> {
         match ch {
             '.' => {
                 if (self.flags & FLAG_DOT_MATCHES_NL) != 0 {
-                    Ok(AstNode::char_node(CharMatcher::Any))
+                    Ok(AstNode::char_node(AstCharMatcher::Any))
                 } else {
-                    Ok(AstNode::char_node(CharMatcher::AnyExceptNl))
+                    Ok(AstNode::char_node(AstCharMatcher::AnyExceptNl))
                 }
             }
             '^' => {
@@ -1195,9 +1440,9 @@ impl<'a> RegexParser<'a> {
 
     fn literal_node(&self, c: char) -> AstNode {
         if (self.flags & FLAG_CASE_INSENSITIVE) != 0 {
-            AstNode::char_node(CharMatcher::LiteralFold(c))
+            AstNode::char_node(AstCharMatcher::LiteralFold(c))
         } else {
-            AstNode::char_node(CharMatcher::Literal(c))
+            AstNode::char_node(AstCharMatcher::Literal(c))
         }
     }
 
@@ -1440,7 +1685,7 @@ impl<'a> RegexParser<'a> {
         let mut first = true;
         while let Some(ch) = self.next_char() {
             if ch == ']' && !first {
-                return Ok(AstNode::char_node(CharMatcher::Class {
+                return Ok(AstNode::char_node(AstCharMatcher::Class {
                     negated,
                     ranges,
                     case_insensitive,
@@ -1565,7 +1810,7 @@ fn space_ranges() -> Vec<(char, char)> {
 }
 
 fn class_ast(negated: bool, ranges: Vec<(char, char)>, case_insensitive: bool) -> AstNode {
-    AstNode::char_node(CharMatcher::Class {
+    AstNode::char_node(AstCharMatcher::Class {
         negated,
         ranges,
         case_insensitive,
@@ -1576,10 +1821,47 @@ fn class_ast(negated: bool, ranges: Vec<(char, char)>, case_insensitive: bool) -
 
 struct NfaCompiler {
     states: Vec<NfaState>,
+    class_ranges: Vec<(char, char)>,
     work_steps: usize,
 }
 
 impl NfaCompiler {
+    fn compile_matcher(&mut self, m: &AstCharMatcher) -> Result<CharMatcher, CelError> {
+        match m {
+            AstCharMatcher::Literal(c) => Ok(CharMatcher::Literal(*c)),
+            AstCharMatcher::LiteralFold(c) => Ok(CharMatcher::LiteralFold(*c)),
+            AstCharMatcher::AnyExceptNl => Ok(CharMatcher::AnyExceptNl),
+            AstCharMatcher::Any => Ok(CharMatcher::Any),
+            AstCharMatcher::Class {
+                negated,
+                ranges,
+                case_insensitive,
+            } => {
+                let len = u16::try_from(ranges.len()).map_err(|_err| {
+                    err_cold(CelErrorKind::InvalidArgument, "regex class range overflow")
+                })?;
+                let start = if !ranges.is_empty() && self.class_ranges.ends_with(ranges) {
+                    u32::try_from(self.class_ranges.len().saturating_sub(ranges.len())).map_err(
+                        |_err| {
+                            err_cold(CelErrorKind::InvalidArgument, "regex class range overflow")
+                        },
+                    )?
+                } else {
+                    let s = u32::try_from(self.class_ranges.len()).map_err(|_err| {
+                        err_cold(CelErrorKind::InvalidArgument, "regex class range overflow")
+                    })?;
+                    self.class_ranges.extend_from_slice(ranges);
+                    s
+                };
+                Ok(CharMatcher::Class {
+                    start,
+                    len,
+                    negated: *negated,
+                    case_insensitive: *case_insensitive,
+                })
+            }
+        }
+    }
     fn tick_work(&mut self) -> Result<(), CelError> {
         self.work_steps = self.work_steps.saturating_add(1);
         if self.work_steps > MAX_COMPILE_WORK {
@@ -1610,7 +1892,10 @@ impl NfaCompiler {
         self.tick_work()?;
         match &node.ast {
             RegexAst::Empty => Ok(next),
-            RegexAst::Char(m) => self.push(NfaState::Char(m.clone(), next)),
+            RegexAst::Char(m) => {
+                let matcher = self.compile_matcher(m)?;
+                self.push(NfaState::Char(matcher, next))
+            }
             RegexAst::Anchor(a) => self.push(NfaState::Anchor(*a, next)),
             RegexAst::Concat(items) => {
                 let mut cur = next;
@@ -1837,5 +2122,40 @@ mod tests {
             .find_captures_from_metered(&text, 0, Some(&mut tight))
             .expect_err("tight budget trips on slot-clone work");
         assert_eq!(budget_err.kind(), CelErrorKind::CostBudgetExceeded);
+    }
+
+    #[test]
+    fn pooled_capture_vm_reuses_slot_slab_across_calls_and_resets() {
+        let re1 = NfaRegex::compile("([a-z]+)-([0-9]+)").expect("compile re1");
+        let re2 = NfaRegex::compile("([a-z0-9]{1,8})").expect("compile re2");
+        let mut scratch = NfaScratch::default();
+
+        for _ in 0..8 {
+            let caps = re1
+                .find_captures_from_metered_with_scratch(
+                    "prefix foo-42 suffix",
+                    0,
+                    None,
+                    &mut scratch,
+                )
+                .expect("eval re1")
+                .expect("match re1");
+            assert_eq!(caps.first().copied().flatten(), Some((7, 13)));
+            assert_eq!(caps.get(1).copied().flatten(), Some((7, 10)));
+            assert_eq!(caps.get(2).copied().flatten(), Some((11, 13)));
+
+            let all = re2
+                .find_all_captures_metered_with_scratch("aa bb cc", usize::MAX, None, &mut scratch)
+                .expect("eval re2");
+            assert_eq!(all.len(), 3);
+        }
+
+        scratch.reset_if_large();
+        let caps = re1
+            .find_captures_from_metered_with_scratch("bar-99", 0, None, &mut scratch)
+            .expect("eval after reset")
+            .expect("match after reset");
+        assert_eq!(caps.get(1).copied().flatten(), Some((0, 3)));
+        assert_eq!(caps.get(2).copied().flatten(), Some((4, 6)));
     }
 }

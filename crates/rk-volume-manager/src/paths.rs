@@ -259,37 +259,96 @@ fn sha256_block(state: &mut [u32; 8], block: &[u8]) {
     }
 }
 
+/// Streaming SHA-256 hasher (dependency-free, cold-path).
+pub(crate) struct Sha256 {
+    state: [u32; 8],
+    buf: [u8; 64],
+    buf_len: usize,
+    total_len: u64,
+}
+
+impl Sha256 {
+    pub(crate) const fn new() -> Self {
+        Self {
+            state: [
+                0x6a09_e667,
+                0xbb67_ae85,
+                0x3c6e_f372,
+                0xa54f_f53a,
+                0x510e_527f,
+                0x9b05_688c,
+                0x1f83_d9ab,
+                0x5be0_cd19,
+            ],
+            buf: [0; 64],
+            buf_len: 0,
+            total_len: 0,
+        }
+    }
+
+    pub(crate) fn update(&mut self, mut data: &[u8]) {
+        self.total_len = self.total_len.wrapping_add(data.len() as u64);
+        if self.buf_len > 0 {
+            let need = 64 - self.buf_len;
+            let take = need.min(data.len());
+            if let (Some(dst), Some(src)) = (
+                self.buf.get_mut(self.buf_len..self.buf_len + take),
+                data.get(..take),
+            ) {
+                dst.copy_from_slice(src);
+            }
+            self.buf_len += take;
+            data = data.get(take..).unwrap_or(&[]);
+            if self.buf_len == 64 {
+                sha256_block(&mut self.state, &self.buf);
+                self.buf_len = 0;
+            }
+        }
+        let chunks = data.chunks_exact(64);
+        let rem = chunks.remainder();
+        for block in chunks {
+            sha256_block(&mut self.state, block);
+        }
+        if !rem.is_empty() {
+            if let Some(dst) = self.buf.get_mut(..rem.len()) {
+                dst.copy_from_slice(rem);
+            }
+            self.buf_len = rem.len();
+        }
+    }
+
+    pub(crate) fn finalize(mut self) -> [u8; 32] {
+        let bit_len = self.total_len.wrapping_mul(8);
+        self.update(&[0x80]);
+        let zeros = [0u8; 64];
+        if self.buf_len > 56 {
+            let pad = 64 - self.buf_len;
+            self.update(zeros.get(..pad).unwrap_or(&[]));
+        }
+        let pad = 56 - self.buf_len;
+        self.update(zeros.get(..pad).unwrap_or(&[]));
+        self.update(&bit_len.to_be_bytes());
+        debug_assert_eq!(self.buf_len, 0);
+        let mut out = [0u8; 32];
+        for (dst, word) in out.chunks_exact_mut(4).zip(self.state) {
+            dst.copy_from_slice(&word.to_be_bytes());
+        }
+        out
+    }
+}
+
 /// Lower-case hex SHA-256 (upstream names CSI global dirs
 /// `sha256(volumeHandle)`); a tiny dependency-free implementation for the
 /// cold path.
 #[must_use]
 pub fn sha256_hex(data: &[u8]) -> String {
-    let mut state: [u32; 8] = [
-        0x6a09_e667,
-        0xbb67_ae85,
-        0x3c6e_f372,
-        0xa54f_f53a,
-        0x510e_527f,
-        0x9b05_688c,
-        0x1f83_d9ab,
-        0x5be0_cd19,
-    ];
-    let mut msg = data.to_vec();
-    let bit_len = (data.len() as u64).wrapping_mul(8);
-    msg.push(0x80);
-    while msg.len() % 64 != 56 {
-        msg.push(0);
-    }
-    msg.extend_from_slice(&bit_len.to_be_bytes());
-    for block in msg.chunks_exact(64) {
-        sha256_block(&mut state, block);
-    }
+    let mut hasher = Sha256::new();
+    hasher.update(data);
+    let digest = hasher.finalize();
     let mut out = String::with_capacity(64);
-    for word in state {
-        for b in word.to_be_bytes() {
-            out.push(char::from_digit(u32::from(b >> 4), 16).unwrap_or('0'));
-            out.push(char::from_digit(u32::from(b & 0xf), 16).unwrap_or('0'));
-        }
+    for b in digest {
+        out.push(char::from_digit(u32::from(b >> 4), 16).unwrap_or('0'));
+        out.push(char::from_digit(u32::from(b & 0xf), 16).unwrap_or('0'));
     }
     out
 }

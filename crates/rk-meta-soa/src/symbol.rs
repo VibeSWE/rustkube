@@ -38,12 +38,24 @@ const BUCKET_TOMBSTONE: u32 = u32::MAX - 1;
 /// Minimum dead bytes in the UTF-8 arena before compacting.
 const ARENA_COMPACT_MIN_DEAD: usize = 32 * 1024;
 
+/// Epoch sentinel marking a dead (swept) slot. Live epochs start at `1`.
+const SLOT_DEAD_EPOCH: u64 = 0;
+
 #[derive(Copy, Clone, Debug)]
 struct Slot {
     off: u32,
     len: u32,
+    /// Last-touched epoch (`SLOT_DEAD_EPOCH` == `0` means dead/reclaimed).
     epoch: u64,
-    live: bool,
+}
+
+const _: () = assert!(core::mem::size_of::<Slot>() == 16);
+
+impl Slot {
+    #[inline]
+    const fn is_live(self) -> bool {
+        self.epoch != SLOT_DEAD_EPOCH
+    }
 }
 
 #[cfg(test)]
@@ -95,14 +107,13 @@ impl SymbolTable {
                 off: 0,
                 len: 0,
                 epoch: u64::MAX,
-                live: true,
             }],
             table: vec![BUCKET_EMPTY; 16],
             live_count: 1,
             tombstones: 0,
             dead_bytes: 0,
             free: Vec::new(),
-            epoch: 0,
+            epoch: 1,
         };
         t.insert_bucket(b"", SymId::EMPTY.0);
         t
@@ -139,7 +150,7 @@ impl SymbolTable {
             }
             if entry != BUCKET_TOMBSTONE {
                 if let Some(&slot) = self.slots.get(entry as usize) {
-                    if slot.live && self.slot_bytes(slot) == bytes {
+                    if slot.is_live() && self.slot_bytes(slot) == bytes {
                         return Some(SymId(entry));
                     }
                 }
@@ -201,7 +212,7 @@ impl SymbolTable {
         let mut next = vec![BUCKET_EMPTY; cap];
         let mask = cap - 1;
         for (raw_id, &slot) in self.slots.iter().enumerate() {
-            if !slot.live {
+            if !slot.is_live() {
                 continue;
             }
             let bytes = self.slot_bytes(slot);
@@ -235,7 +246,6 @@ impl SymbolTable {
             off,
             len,
             epoch: self.epoch,
-            live: true,
         };
         let id = if let Some(idx) = self.free.pop() {
             if let Some(dst) = self.slots.get_mut(idx as usize) {
@@ -261,7 +271,7 @@ impl SymbolTable {
     /// Resolve an id to its string (`None` if swept / never allocated).
     pub fn resolve(&self, id: SymId) -> Option<&str> {
         let slot = *self.slots.get(id.0 as usize)?;
-        slot.live.then(|| self.slot_str(slot))
+        slot.is_live().then(|| self.slot_str(slot))
     }
 
     /// Mark `id` live in the current epoch.
@@ -270,7 +280,7 @@ impl SymbolTable {
             return;
         }
         if let Some(slot) = self.slots.get_mut(id.0 as usize) {
-            if slot.live {
+            if slot.is_live() {
                 slot.epoch = self.epoch;
             }
         }
@@ -278,7 +288,7 @@ impl SymbolTable {
 
     /// Start a new mark epoch. Returns the new epoch number.
     pub fn advance_epoch(&mut self) -> u64 {
-        self.epoch += 1;
+        self.epoch = self.epoch.checked_add(1).expect("symbol epoch overflow");
         self.epoch
     }
 
@@ -300,7 +310,7 @@ impl SymbolTable {
         let mut freed = 0;
         let mask = self.table.len() - 1;
         for (idx, slot) in self.slots.iter_mut().enumerate().skip(1) {
-            if slot.live && slot.epoch < watermark_epoch {
+            if slot.is_live() && slot.epoch < watermark_epoch {
                 // Remove from open-addressed table using arena bytes before marking dead.
                 let start = slot.off as usize;
                 let end = start + slot.len as usize;
@@ -318,7 +328,7 @@ impl SymbolTable {
                     }
                     pos = (pos + 1) & mask;
                 }
-                slot.live = false;
+                slot.epoch = SLOT_DEAD_EPOCH;
                 self.live_count -= 1;
                 self.dead_bytes += slot.len as usize;
                 self.free.push(idx as u32);
@@ -337,7 +347,7 @@ impl SymbolTable {
             let live_bytes = self.arena.len().saturating_sub(self.dead_bytes);
             let mut fresh = Vec::with_capacity(live_bytes);
             for slot in &mut self.slots {
-                if !slot.live || slot.len == 0 {
+                if !slot.is_live() || slot.len == 0 {
                     slot.off = 0;
                     continue;
                 }
@@ -356,22 +366,26 @@ impl SymbolTable {
         if self.table.len() > target_table * 2 || self.tombstones * 4 >= self.table.len() {
             self.rehash(target_table);
         }
-        // Trim trailing dead slots when possible so `slots` and `free` don't stay
-        // permanently inflated after transient spikes.
+        self.trim_trailing_dead_slots();
+    }
+
+    /// Trim trailing dead slots when possible so `slots` and `free` don't stay
+    /// permanently inflated after transient spikes.
+    fn trim_trailing_dead_slots(&mut self) {
         let mut trimmed_tail = false;
-        while self.slots.len() > 1 && self.slots.last().is_some_and(|s| !s.live) {
+        while self.slots.len() > 1 && self.slots.last().is_some_and(|s| !s.is_live()) {
             self.slots.pop();
             trimmed_tail = true;
         }
         if trimmed_tail {
             let limit = self.slots.len() as u32;
             self.free.retain(|&id| id < limit);
-            if self.slots.capacity() > self.slots.len() * 2 + 64 {
-                self.slots.shrink_to(self.slots.len() + 32);
-            }
-            if self.free.capacity() > self.free.len() * 2 + 64 {
-                self.free.shrink_to(self.free.len() + 32);
-            }
+        }
+        if self.slots.capacity() > self.slots.len().saturating_mul(2) + 64 {
+            self.slots.shrink_to(self.slots.len() + 32);
+        }
+        if self.free.capacity() > self.free.len().saturating_mul(2) + 64 {
+            self.free.shrink_to(self.free.len() + 32);
         }
     }
 
@@ -385,6 +399,10 @@ impl SymbolTable {
             || self.tombstones * 2 >= self.table.len()
         {
             self.rehash(target_table);
+        }
+        if self.slots.capacity() > 256 && self.live_count.saturating_mul(4) < self.slots.capacity()
+        {
+            self.trim_trailing_dead_slots();
         }
     }
 
@@ -442,12 +460,17 @@ mod tests {
     #[test]
     fn sweep_before_fences_active_epochs_and_compacts_arena() {
         let mut t = SymbolTable::new();
+        assert_eq!(t.epoch(), 1);
         let e0 = t.intern("ephemeral-0");
-        t.advance_epoch();
+        let pinned_epoch = t.advance_epoch();
+        assert_eq!(pinned_epoch, 2);
         let e1 = t.intern("ephemeral-1");
         t.advance_epoch();
-        // Reader still pinned at epoch 1: only epoch 0 may be freed.
-        assert_eq!(t.sweep_before(1), 1);
+        // Watermark at 0 or 1 frees nothing (live epochs start at 1).
+        assert_eq!(t.sweep_before(0), 0);
+        assert_eq!(t.sweep_before(1), 0);
+        // Reader still pinned at `pinned_epoch`: only epoch 1 may be freed.
+        assert_eq!(t.sweep_before(pinned_epoch), 1);
         assert_eq!(t.resolve(e0), None);
         assert_eq!(t.resolve(e1), Some("ephemeral-1"));
 
@@ -464,6 +487,41 @@ mod tests {
         assert!(
             t.memory_bytes() < peak_bytes / 2,
             "compaction should reclaim transient arena memory"
+        );
+    }
+
+    #[test]
+    fn slot_is_16_bytes_and_sweep_trims_trailing_dead_slots_below_arena_threshold() {
+        assert_eq!(core::mem::size_of::<Slot>(), 16);
+        let mut t = SymbolTable::new();
+        let keeper = t.intern("k");
+        // Intern 1,000 short symbols (< ARENA_COMPACT_MIN_DEAD = 32 KiB total bytes)
+        // so `sweep()` hits the non-compacting `maybe_compact_and_shrink` path.
+        for i in 0..1_000 {
+            t.intern(&format!("s{i}"));
+        }
+        let peak_slots_cap = t.slots.capacity();
+        assert!(peak_slots_cap >= 1_000);
+        assert!(t.arena.len() < ARENA_COMPACT_MIN_DEAD);
+
+        t.advance_epoch();
+        t.touch(keeper);
+        assert_eq!(t.sweep(), 1_000);
+        assert_eq!(t.resolve(keeper), Some("k"));
+        assert_eq!(t.len(), 2);
+        assert!(
+            t.slots.len() <= 2,
+            "trailing dead slots must be popped: len={}",
+            t.slots.len()
+        );
+        assert!(
+            t.slots.capacity() < peak_slots_cap / 4,
+            "slots capacity should shrink from {peak_slots_cap}, got {}",
+            t.slots.capacity()
+        );
+        assert!(
+            t.free.is_empty(),
+            "popped trailing ids must be pruned from free list"
         );
     }
 

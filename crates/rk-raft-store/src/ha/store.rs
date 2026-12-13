@@ -17,11 +17,12 @@
 use core::future::Future;
 use core::pin::Pin;
 use core::task::{Context, Poll};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, VecDeque};
+use std::io;
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, TryRecvError, sync_channel};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{Receiver, RecvTimeoutError, SyncSender, sync_channel};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -152,7 +153,152 @@ enum Cmd {
     Status(Arc<OneShot<Option<HaStatus>>>),
     Snapshot,
     SetPeer(NodeId, Option<SocketAddr>),
+}
+
+/// Bounded dynamic command queue for the HA event loop (starts empty instead of
+/// pre-allocating 69K slots / ~11 MiB fixed RSS, enforces `capacity` backpressure on
+/// external offers, never rejects internal WAL/snapshot completions, and shrinks when
+/// idle).
+struct CmdQueue {
+    state: Mutex<QueueState>,
+    cv: Condvar,
+    capacity: usize,
+}
+
+struct QueueState {
+    items: VecDeque<(Cmd, bool)>,
+    external_len: usize,
+    shutdown: bool,
+    loop_exited: bool,
+}
+
+enum RecvOutcome {
+    Cmd(Cmd),
+    Timeout,
     Shutdown,
+}
+
+impl CmdQueue {
+    fn new(capacity: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(QueueState {
+                items: VecDeque::new(),
+                external_len: 0,
+                shutdown: false,
+                loop_exited: false,
+            }),
+            cv: Condvar::new(),
+            capacity: capacity.max(1),
+        })
+    }
+
+    fn maybe_shrink(items: &mut VecDeque<(Cmd, bool)>) {
+        let cap = items.capacity();
+        let len = items.len();
+        if cap > 256 && cap > len.saturating_mul(4) {
+            items.shrink_to(len.saturating_mul(2).max(64));
+        }
+    }
+
+    /// External (client / inbound) traffic: bounded by `self.capacity`.
+    fn offer(&self, cmd: Cmd) -> bool {
+        let mut st = lock(&self.state);
+        if st.shutdown || st.loop_exited || st.external_len >= self.capacity {
+            return false;
+        }
+        st.items.push_back((cmd, true));
+        st.external_len += 1;
+        drop(st);
+        self.cv.notify_one();
+        true
+    }
+
+    /// Internal completions (WAL / snapshot threads): never rejected by client
+    /// backpressure; returns `false` only once the event loop has exited.
+    fn push_internal(&self, cmd: Cmd) -> bool {
+        let mut st = lock(&self.state);
+        if st.loop_exited {
+            return false;
+        }
+        st.items.push_back((cmd, false));
+        drop(st);
+        self.cv.notify_one();
+        true
+    }
+
+    /// Out-of-band shutdown signal: never blocks on a full queue.
+    fn request_shutdown(&self) {
+        let mut st = lock(&self.state);
+        st.shutdown = true;
+        drop(st);
+        self.cv.notify_all();
+    }
+
+    /// Waits up to `wait` for one command or shutdown.
+    fn recv_timeout(&self, wait: Duration) -> RecvOutcome {
+        let deadline = Instant::now() + wait;
+        let mut st = lock(&self.state);
+        loop {
+            if st.shutdown {
+                return RecvOutcome::Shutdown;
+            }
+            if let Some((cmd, is_ext)) = st.items.pop_front() {
+                if is_ext {
+                    st.external_len = st.external_len.saturating_sub(1);
+                }
+                Self::maybe_shrink(&mut st.items);
+                return RecvOutcome::Cmd(cmd);
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return RecvOutcome::Timeout;
+            }
+            let rem = deadline.saturating_duration_since(now);
+            let (guard, timeout) = self
+                .cv
+                .wait_timeout(st, rem)
+                .unwrap_or_else(PoisonError::into_inner);
+            st = guard;
+            if timeout.timed_out() && st.items.is_empty() && !st.shutdown {
+                return RecvOutcome::Timeout;
+            }
+        }
+    }
+
+    /// Drains up to `max` queued commands in one lock acquisition (returns `true` if
+    /// shutdown was requested).
+    fn drain_burst(&self, dst: &mut Vec<Cmd>, max: usize) -> bool {
+        let mut st = lock(&self.state);
+        if st.shutdown {
+            return true;
+        }
+        let take = st.items.len().min(max);
+        for _ in 0..take {
+            if let Some((cmd, is_ext)) = st.items.pop_front() {
+                if is_ext {
+                    st.external_len = st.external_len.saturating_sub(1);
+                }
+                dst.push(cmd);
+            }
+        }
+        Self::maybe_shrink(&mut st.items);
+        false
+    }
+
+    /// Marks the event loop exited and returns every remaining queued command so pending
+    /// callers still receive `SHUT_DOWN`.
+    fn close_and_drain(&self) -> VecDeque<Cmd> {
+        let mut st = lock(&self.state);
+        st.shutdown = true;
+        st.loop_exited = true;
+        st.external_len = 0;
+        let mut drained = VecDeque::with_capacity(st.items.len());
+        while let Some((cmd, _)) = st.items.pop_front() {
+            drained.push_back(cmd);
+        }
+        st.items = VecDeque::new();
+        drained
+    }
 }
 
 /// Everything one [`HaDriver::poll`] hands the WAL writer, as **one** command: the
@@ -169,9 +315,7 @@ struct WalCmd {
 }
 
 struct Shared {
-    tx: Mutex<Option<SyncSender<Cmd>>>,
-    queued: AtomicUsize,
-    capacity: usize,
+    queue: Arc<CmdQueue>,
     closed: AtomicBool,
     poisoned: AtomicBool,
     /// [`Replica::poison_reason`], published once the replica stopped.
@@ -187,24 +331,12 @@ struct Shared {
 }
 
 impl Shared {
-    fn sender(&self) -> Option<SyncSender<Cmd>> {
-        lock(&self.tx).clone()
-    }
-
     /// Client / inbound traffic: bounded.
     fn offer(&self, cmd: Cmd) -> bool {
         if self.closed.load(Ordering::Acquire) {
             return false;
         }
-        if self.queued.fetch_add(1, Ordering::AcqRel) >= self.capacity {
-            self.queued.fetch_sub(1, Ordering::AcqRel);
-            return false;
-        }
-        let sent = self.sender().is_some_and(|tx| tx.send(cmd).is_ok());
-        if !sent {
-            self.queued.fetch_sub(1, Ordering::AcqRel);
-        }
-        sent
+        self.queue.offer(cmd)
     }
 
     fn fence(&self) -> core::result::Result<(), StoreError> {
@@ -294,10 +426,25 @@ struct ReadArgs {
 #[derive(Debug)]
 pub struct HaReadFuture<T> {
     barrier: Option<Shot>,
-    slot: MvccSlot,
-    args: ReadArgs,
+    slot: Option<MvccSlot>,
+    args: Option<ReadArgs>,
     run: fn(&MvccCacher, &ReadArgs) -> core::result::Result<T, StoreError>,
     ready: Option<core::result::Result<T, StoreError>>,
+}
+
+impl<T> HaReadFuture<T> {
+    fn ready_now(
+        res: core::result::Result<T, StoreError>,
+        run: fn(&MvccCacher, &ReadArgs) -> core::result::Result<T, StoreError>,
+    ) -> Self {
+        Self {
+            barrier: None,
+            slot: None,
+            args: None,
+            run,
+            ready: Some(res),
+        }
+    }
 }
 
 impl<T: Unpin> Future for HaReadFuture<T> {
@@ -319,12 +466,13 @@ impl<T: Unpin> Future for HaReadFuture<T> {
                 this.barrier = None;
                 Poll::Ready(match r {
                     Response::Read(Ok(_)) => {
-                        let m = this
-                            .slot
-                            .read()
-                            .unwrap_or_else(PoisonError::into_inner)
-                            .clone();
-                        (this.run)(&m, &this.args)
+                        let Some((slot, args)) = this.slot.as_ref().zip(this.args.as_ref()) else {
+                            return Poll::Ready(Err(StoreError::Transient(
+                                "read future missing state",
+                            )));
+                        };
+                        let m = slot.read().unwrap_or_else(PoisonError::into_inner).clone();
+                        (this.run)(&m, args)
                     }
                     Response::Read(Err(e)) => Err(e),
                     _ => Err(StoreError::Transient("unexpected read response")),
@@ -449,7 +597,7 @@ struct IoThreads {
 fn start_io_threads<S, C>(
     writer: WalWriter<S>,
     ckpts: &Arc<Mutex<C>>,
-    done: &SyncSender<Cmd>,
+    done: &Arc<CmdQueue>,
     (stack, watch): (usize, Option<WalWatch>),
 ) -> Result<IoThreads>
 where
@@ -457,12 +605,12 @@ where
     C: CheckpointStore + Send + 'static,
 {
     let (wal_tx, wal_rx) = sync_channel::<WalCmd>(WAL_QUEUE);
-    let (wal_done, wal_ckpts) = (done.clone(), Arc::clone(ckpts));
+    let (wal_done, wal_ckpts) = (Arc::clone(done), Arc::clone(ckpts));
     let wal = spawn("rk-raft-ha-wal", stack, move || {
         wal_loop(writer, &wal_rx, &wal_ckpts, &wal_done, watch.as_ref());
     })?;
     let (snap_tx, snap_rx) = sync_channel::<SnapshotTask>(2);
-    let (snap_done, snap_ckpts) = (done.clone(), Arc::clone(ckpts));
+    let (snap_done, snap_ckpts) = (Arc::clone(done), Arc::clone(ckpts));
     let snap = spawn("rk-raft-ha-snap", stack, move || {
         snap_loop(&snap_rx, &snap_ckpts, &snap_done);
     })?;
@@ -496,21 +644,20 @@ impl HaRaftStore {
         let (id, stack) = (cfg.ha.node.id, cfg.thread_stack_bytes);
         let (replica, writer) = Replica::open(cfg.ha, wal_store, &mut ckpts)?;
         let reads = (cfg.queue_capacity, cfg.read_consistency, cfg.on_poison);
-        let (shared, tx, rx, inbound) = Self::channels(reads, &replica);
+        let (shared, inbound) = Self::channels(reads, &replica);
         let transport = transport(inbound)?;
         let ckpts = Arc::new(Mutex::new(ckpts));
         let watch = cfg.observer.clone().map(|observer| WalWatch {
             observer,
             node_id: id,
         });
-        let io = start_io_threads(writer, &ckpts, &tx, (stack, watch))?;
-        drop(tx);
+        let io = start_io_threads(writer, &ckpts, &shared.queue, (stack, watch))?;
         let clock = MonotonicClock::default();
         let driver = HaDriver::new(replica, transport, clock, tick_ms(cfg.tick));
         let watch = LoopWatch::new(cfg.observer, tick_ms(cfg.tick));
         let ev = EventLoop {
             driver,
-            rx,
+            queue: Arc::clone(&shared.queue),
             shared: Arc::clone(&shared),
             ckpts,
             wal_tx: io.wal_tx,
@@ -533,16 +680,10 @@ impl HaRaftStore {
     fn channels(
         (queue_capacity, read_consistency, on_poison): (usize, ReadConsistency, PoisonHook),
         replica: &Replica,
-    ) -> (Arc<Shared>, SyncSender<Cmd>, Receiver<Cmd>, Inbound) {
-        let capacity = queue_capacity.max(1);
-        // Clients + inbound are bounded by `capacity` (counted in `Shared::offer`); the
-        // slack covers the WAL / snapshot completions, which are bounded by the WAL
-        // queue, so the internal threads never block on a full loop queue.
-        let (tx, rx) = sync_channel::<Cmd>(capacity + WAL_QUEUE + 16);
+    ) -> (Arc<Shared>, Inbound) {
+        let queue = CmdQueue::new(queue_capacity);
         let shared = Arc::new(Shared {
-            tx: Mutex::new(Some(tx.clone())),
-            queued: AtomicUsize::new(0),
-            capacity,
+            queue,
             closed: AtomicBool::new(false),
             poisoned: AtomicBool::new(false),
             poison_reason: Mutex::new(None),
@@ -560,7 +701,7 @@ impl HaRaftStore {
             // Raft tolerates loss: a full queue drops the message.
             let _dropped = inbound_shared.offer(Cmd::Msg(m));
         });
-        (shared, tx, rx, inbound)
+        (shared, inbound)
     }
 
     /// This replica's ID.
@@ -740,29 +881,20 @@ impl HaRaftStore {
         }
     }
 
-    fn read<T>(
+    fn read_linearizable<T>(
         &self,
-        c: ReadConsistency,
         args: ReadArgs,
         run: fn(&MvccCacher, &ReadArgs) -> core::result::Result<T, StoreError>,
     ) -> HaReadFuture<T> {
-        let slot = Arc::clone(&self.shared.slot);
-        let (barrier, ready) = match self.shared.fence() {
-            Err(e) => (None, Some(Err(e))),
-            Ok(()) if c == ReadConsistency::Serializable => {
-                (None, Some(run(&self.shared.mvcc(), &args)))
-            }
-            Ok(()) => match self.shared.request(Request::Read) {
-                Some(s) => (Some(s), None),
-                None => (None, Some(Err(BUSY))),
-            },
+        let Some(shot) = self.shared.request(Request::Read) else {
+            return HaReadFuture::ready_now(Err(BUSY), run);
         };
         HaReadFuture {
-            barrier,
-            slot,
-            args,
+            barrier: Some(shot),
+            slot: Some(Arc::clone(&self.shared.slot)),
+            args: Some(args),
             run,
-            ready,
+            ready: None,
         }
     }
 
@@ -773,6 +905,12 @@ impl HaRaftStore {
         at: Option<Revision>,
         c: ReadConsistency,
     ) -> HaReadFuture<GetOut> {
+        if let Err(e) = self.shared.fence() {
+            return HaReadFuture::ready_now(Err(e), run_get);
+        }
+        if c == ReadConsistency::Serializable {
+            return HaReadFuture::ready_now(self.shared.mvcc().get_sync(key, at), run_get);
+        }
         let args = ReadArgs {
             key: Bytes::copy_from_slice(key),
             start_after: None,
@@ -781,7 +919,7 @@ impl HaRaftStore {
             inclusive: false,
             require_lease: false,
         };
-        self.read(c, args, run_get)
+        self.read_linearizable(args, run_get)
     }
 
     /// Range read with an explicit consistency.
@@ -793,15 +931,39 @@ impl HaRaftStore {
         at: Option<Revision>,
         c: ReadConsistency,
     ) -> HaReadFuture<ListPage> {
+        if let Err(e) = self.shared.fence() {
+            return HaReadFuture::ready_now(Err(e), run_list);
+        }
+        let require_lease = start_after.is_some() && at.is_some();
+        if c == ReadConsistency::Serializable {
+            let bound = match start_after {
+                None => ListBound::Prefix,
+                Some(s) => ListBound::After(s),
+            };
+            let res = self
+                .shared
+                .mvcc()
+                .list_page_counted_opts(
+                    prefix,
+                    ListPageOpts {
+                        bound,
+                        limit,
+                        at,
+                        require_lease,
+                    },
+                )
+                .map(|p| p.page);
+            return HaReadFuture::ready_now(res, run_list);
+        }
         let args = ReadArgs {
             key: Bytes::copy_from_slice(prefix),
             start_after: start_after.map(Bytes::copy_from_slice),
             limit,
             at,
             inclusive: false,
-            require_lease: start_after.is_some() && at.is_some(),
+            require_lease,
         };
-        self.read(c, args, run_list)
+        self.read_linearizable(args, run_list)
     }
 
     /// Range read with explicit cursor bound, lease control, and consistency.
@@ -811,6 +973,17 @@ impl HaRaftStore {
         opts: ListPageOpts<'_>,
         c: ReadConsistency,
     ) -> HaReadFuture<ListPage> {
+        if let Err(e) = self.shared.fence() {
+            return HaReadFuture::ready_now(Err(e), run_list);
+        }
+        if c == ReadConsistency::Serializable {
+            let res = self
+                .shared
+                .mvcc()
+                .list_page_counted_opts(prefix, opts)
+                .map(|p| p.page);
+            return HaReadFuture::ready_now(res, run_list);
+        }
         let (start_after, inclusive) = match opts.bound {
             ListBound::Prefix => (None, false),
             ListBound::From(s) => (Some(Bytes::copy_from_slice(s)), true),
@@ -824,15 +997,13 @@ impl HaRaftStore {
             inclusive,
             require_lease: opts.require_lease,
         };
-        self.read(c, args, run_list)
+        self.read_linearizable(args, run_list)
     }
 
     /// Stops every thread (pending requests are answered) and joins them. Idempotent.
     pub fn shutdown(&self) {
         if !self.shared.closed.swap(true, Ordering::AcqRel) {
-            if let Some(tx) = self.shared.sender() {
-                drop(tx.send(Cmd::Shutdown));
-            }
+            self.shared.queue.request_shutdown();
         }
         let handles = core::mem::take(&mut *lock(&self.threads));
         let me = std::thread::current().id();
@@ -841,7 +1012,6 @@ impl HaRaftStore {
                 drop(h.join());
             }
         }
-        lock(&self.shared.tx).take();
     }
 }
 
@@ -972,7 +1142,7 @@ impl KvStore for HaRaftStore {
 
 struct EventLoop<T: RaftTransport, C> {
     driver: HaDriver<T, MonotonicClock>,
-    rx: Receiver<Cmd>,
+    queue: Arc<CmdQueue>,
     shared: Arc<Shared>,
     ckpts: Arc<Mutex<C>>,
     wal_tx: SyncSender<WalCmd>,
@@ -1096,22 +1266,23 @@ struct WalWatch {
 impl<T: RaftTransport, C: CheckpointStore> EventLoop<T, C> {
     fn run(mut self) {
         let mut stop = false;
+        let mut burst = Vec::new();
         while !stop {
             let wait = Duration::from_millis(self.driver.until_next_tick_ms().max(1));
-            match self.rx.recv_timeout(wait) {
-                Ok(cmd) => stop = self.handle(cmd),
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => stop = true,
+            match self.queue.recv_timeout(wait) {
+                RecvOutcome::Cmd(cmd) => self.handle(cmd),
+                RecvOutcome::Timeout => {}
+                RecvOutcome::Shutdown => stop = true,
             }
-            // Drain a bounded burst before advancing once.
-            for _ in 0..1024 {
-                if stop {
-                    break;
+            if !stop {
+                // Drain a bounded burst in one lock acquisition before advancing once.
+                burst.clear();
+                stop = self.queue.drain_burst(&mut burst, 1024);
+                for cmd in burst.drain(..) {
+                    self.handle(cmd);
                 }
-                match self.rx.try_recv() {
-                    Ok(cmd) => stop = self.handle(cmd),
-                    Err(TryRecvError::Empty) => break,
-                    Err(TryRecvError::Disconnected) => stop = true,
+                if burst.capacity() > 256 {
+                    burst.shrink_to(64);
                 }
             }
             self.poll();
@@ -1125,7 +1296,7 @@ impl<T: RaftTransport, C: CheckpointStore> EventLoop<T, C> {
             });
         }
         // Queued commands (requests, status probes) still get answered.
-        while let Ok(cmd) = self.rx.try_recv() {
+        for cmd in self.queue.close_and_drain() {
             match cmd {
                 Cmd::Submit(req, shot) => shot.set(match req {
                     Request::Propose(_) => Response::Proposal(Err(SHUT_DOWN)),
@@ -1162,40 +1333,24 @@ impl<T: RaftTransport, C: CheckpointStore> EventLoop<T, C> {
         }
     }
 
-    /// `true` to stop.
-    fn handle(&mut self, cmd: Cmd) -> bool {
+    fn handle(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::Submit(req, shot) => {
-                self.shared.queued.fetch_sub(1, Ordering::AcqRel);
                 self.next_id += 1;
                 let write = matches!(req, Request::Propose(_));
                 self.pending.insert(self.next_id, (shot, write));
                 self.driver.submit(self.next_id, req);
             }
-            Cmd::Msg(m) => {
-                self.shared.queued.fetch_sub(1, Ordering::AcqRel);
-                self.driver.on_message(m);
-            }
-            Cmd::Status(s) => {
-                self.shared.queued.fetch_sub(1, Ordering::AcqRel);
-                s.set(Some(self.status()));
-            }
-            Cmd::Snapshot => {
-                self.shared.queued.fetch_sub(1, Ordering::AcqRel);
-                self.driver.replica_mut().request_snapshot();
-            }
-            Cmd::SetPeer(id, addr) => {
-                self.shared.queued.fetch_sub(1, Ordering::AcqRel);
-                match addr {
-                    Some(a) => self.driver.transport().set_peer(id, a),
-                    None => self.driver.transport().remove_peer(id),
-                }
-            }
+            Cmd::Msg(m) => self.driver.on_message(m),
+            Cmd::Status(s) => s.set(Some(self.status())),
+            Cmd::Snapshot => self.driver.replica_mut().request_snapshot(),
+            Cmd::SetPeer(id, addr) => match addr {
+                Some(a) => self.driver.transport().set_peer(id, a),
+                None => self.driver.transport().remove_peer(id),
+            },
             Cmd::Persisted(r) => self.driver.on_persisted(r),
             Cmd::SnapDone(r) => self.driver.on_snapshot_done(r),
-            Cmd::Shutdown => return true,
         }
-        false
     }
 
     fn status(&self) -> HaStatus {
@@ -1309,11 +1464,21 @@ impl<C: CheckpointStore> CheckpointStore for LazyCkpts<'_, C> {
     fn read(&mut self, index: u64, max_len: u64) -> std::io::Result<Vec<u8>> {
         self.locked().read(index, max_len)
     }
+    fn open_read(&mut self, index: u64, max_len: u64) -> io::Result<(Box<dyn io::Read>, u64)> {
+        self.locked().open_read(index, max_len)
+    }
     fn read_prefix(&mut self, index: u64, len: usize) -> std::io::Result<Option<Vec<u8>>> {
         self.locked().read_prefix(index, len)
     }
     fn publish(&mut self, index: u64, bytes: &[u8]) -> std::io::Result<()> {
         self.locked().publish(index, bytes)
+    }
+    fn publish_stream(
+        &mut self,
+        index: u64,
+        write_fn: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<u64>,
+    ) -> io::Result<u64> {
+        self.locked().publish_stream(index, write_fn)
     }
     fn remove(&mut self, index: u64) -> std::io::Result<()> {
         self.locked().remove(index)
@@ -1375,7 +1540,7 @@ fn drain_jobs<S: BlockStore, C: CheckpointStore>(
     w: &mut WalWriter<S>,
     queue: &mut std::collections::VecDeque<PersistJob>,
     ckpts: &Mutex<C>,
-    done: &SyncSender<Cmd>,
+    done: &CmdQueue,
 ) -> Blocked {
     let mut written = Vec::new();
     let mut outcome = Blocked::Idle;
@@ -1394,26 +1559,24 @@ fn drain_jobs<S: BlockStore, C: CheckpointStore>(
                 break;
             }
             Err(fatal) => {
-                drop(done.send(Cmd::Persisted(Err(fatal))));
+                let _ = done.push_internal(Cmd::Persisted(Err(fatal)));
                 return Blocked::Stop;
             }
         }
     }
     if !written.is_empty() {
         if let Err(fatal) = w.sync_watermark(&mut *lock(ckpts)) {
-            drop(done.send(Cmd::Persisted(Err(fatal))));
+            let _ = done.push_internal(Cmd::Persisted(Err(fatal)));
             return Blocked::Stop;
         }
         for d in written {
-            if done.send(Cmd::Persisted(Ok(d))).is_err() {
+            if !done.push_internal(Cmd::Persisted(Ok(d))) {
                 return Blocked::Stop;
             }
         }
     }
     if matches!(outcome, Blocked::RingFull)
-        && done
-            .send(Cmd::Persisted(Err(PersistFailure::RingFull)))
-            .is_err()
+        && !done.push_internal(Cmd::Persisted(Err(PersistFailure::RingFull)))
     {
         return Blocked::Stop;
     }
@@ -1442,7 +1605,7 @@ fn wal_loop<S: BlockStore, C: CheckpointStore>(
     mut w: WalWriter<S>,
     rx: &Receiver<WalCmd>,
     ckpts: &Mutex<C>,
-    done: &SyncSender<Cmd>,
+    done: &CmdQueue,
     watch: Option<&WalWatch>,
 ) {
     let mut queue: std::collections::VecDeque<PersistJob> = std::collections::VecDeque::new();
@@ -1462,7 +1625,7 @@ fn wal_loop<S: BlockStore, C: CheckpointStore>(
         };
         if let Some(c) = cmd {
             if let Err(e) = take_cmd(&mut w, &mut queue, c) {
-                drop(done.send(Cmd::Persisted(Err(PersistFailure::Fatal(e)))));
+                let _ = done.push_internal(Cmd::Persisted(Err(PersistFailure::Fatal(e))));
                 return;
             }
         }
@@ -1470,7 +1633,7 @@ fn wal_loop<S: BlockStore, C: CheckpointStore>(
         // shares one watermark publish.
         while let Ok(c) = rx.try_recv() {
             if let Err(e) = take_cmd(&mut w, &mut queue, c) {
-                drop(done.send(Cmd::Persisted(Err(PersistFailure::Fatal(e)))));
+                let _ = done.push_internal(Cmd::Persisted(Err(PersistFailure::Fatal(e))));
                 return;
             }
         }
@@ -1501,11 +1664,7 @@ fn wal_loop<S: BlockStore, C: CheckpointStore>(
     }
 }
 
-fn snap_loop<C: CheckpointStore>(
-    rx: &Receiver<SnapshotTask>,
-    ckpts: &Mutex<C>,
-    done: &SyncSender<Cmd>,
-) {
+fn snap_loop<C: CheckpointStore>(rx: &Receiver<SnapshotTask>, ckpts: &Mutex<C>, done: &CmdQueue) {
     while let Ok(task) = rx.recv() {
         // Encode + compress without the lock; only the durable publish takes it.
         let r = task.build().and_then(|b| {
@@ -1513,7 +1672,7 @@ fn snap_loop<C: CheckpointStore>(
                 b.publish(&mut *lock(ckpts))
             })
         });
-        if done.send(Cmd::SnapDone(r)).is_err() {
+        if !done.push_internal(Cmd::SnapDone(r)) {
             return;
         }
     }
@@ -1612,7 +1771,7 @@ mod tests {
         let (mut w, ck, last, seq) = full_ring();
         let floor = w.wal().durable_index();
         let ck = Mutex::new(ck);
-        let (done, _rx) = sync_channel::<Cmd>(1024);
+        let done = CmdQueue::new(1024);
         let mut queue = VecDeque::new();
         take_cmd(
             &mut w,
@@ -1669,9 +1828,10 @@ mod tests {
         let floor = w.wal().durable_index();
         let ckpts = Arc::new(Mutex::new(ck));
         let (tx, rx) = sync_channel::<WalCmd>(WAL_QUEUE);
-        let (done_tx, done_rx) = sync_channel::<Cmd>(4096);
+        let done = CmdQueue::new(4096);
         let thread = {
             let ckpts = Arc::clone(&ckpts);
+            let done_tx = Arc::clone(&done);
             std::thread::spawn(move || wal_loop(w, &rx, &ckpts, &done_tx, None))
         };
         let old = old_suffix(seq, last);
@@ -1684,9 +1844,9 @@ mod tests {
         // Blocked and retrying continuously.
         let mut full = 0;
         while full < 3 {
-            match done_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
-                Cmd::Persisted(Err(PersistFailure::RingFull)) => full += 1,
-                Cmd::Persisted(Ok(d)) => panic!("job {} fit a full ring", d.seq),
+            match done.recv_timeout(Duration::from_secs(5)) {
+                RecvOutcome::Cmd(Cmd::Persisted(Err(PersistFailure::RingFull))) => full += 1,
+                RecvOutcome::Cmd(Cmd::Persisted(Ok(d))) => panic!("job {} fit a full ring", d.seq),
                 _ => panic!("unexpected writer report"),
             }
         }
@@ -1705,11 +1865,8 @@ mod tests {
         let deadline = Instant::now() + Duration::from_secs(5);
         loop {
             let left = deadline.saturating_duration_since(Instant::now());
-            match done_rx
-                .recv_timeout(left)
-                .expect("the reset marker never committed")
-            {
-                Cmd::Persisted(Ok(d)) => {
+            match done.recv_timeout(left) {
+                RecvOutcome::Cmd(Cmd::Persisted(Ok(d))) => {
                     assert!(
                         !old_seqs.contains(&d.seq),
                         "superseded old-suffix job {} written",
@@ -1721,7 +1878,7 @@ mod tests {
                     }
                 }
                 // Reports of attempts made before the command arrived.
-                Cmd::Persisted(Err(PersistFailure::RingFull)) => {}
+                RecvOutcome::Cmd(Cmd::Persisted(Err(PersistFailure::RingFull))) => {}
                 _ => panic!("unexpected writer report"),
             }
         }
@@ -1732,14 +1889,34 @@ mod tests {
             jobs: vec![job(marker_seq + 1, None, vec![big(2, last + 3)], 2)],
         })
         .unwrap();
-        match done_rx.recv_timeout(Duration::from_secs(5)).unwrap() {
-            Cmd::Persisted(Ok(d)) => assert_eq!(d.seq, marker_seq + 1),
-            Cmd::Persisted(Err(PersistFailure::RingFull)) => {
+        match done.recv_timeout(Duration::from_secs(5)) {
+            RecvOutcome::Cmd(Cmd::Persisted(Ok(d))) => assert_eq!(d.seq, marker_seq + 1),
+            RecvOutcome::Cmd(Cmd::Persisted(Err(PersistFailure::RingFull))) => {
                 panic!("RingFull after the reset marker")
             }
             _ => panic!("unexpected writer report"),
         }
         drop(tx);
         thread.join().unwrap();
+    }
+
+    #[test]
+    fn cmd_queue_starts_small_enforces_capacity_and_shrinks_when_idle() {
+        let q = CmdQueue::new(512);
+        assert_eq!(lock(&q.state).items.capacity(), 0);
+        for _ in 0..512 {
+            assert!(q.offer(Cmd::Snapshot));
+        }
+        assert!(!q.offer(Cmd::Snapshot), "capacity backpressure");
+        // Internal completions bypass client backpressure.
+        assert!(q.push_internal(Cmd::Persisted(Err(PersistFailure::RingFull))));
+        assert!(lock(&q.state).items.capacity() >= 512);
+        let mut burst = Vec::new();
+        assert!(!q.drain_burst(&mut burst, 1024));
+        assert_eq!(burst.len(), 513);
+        assert!(
+            lock(&q.state).items.capacity() <= 256,
+            "idle queue capacity shrunk"
+        );
     }
 }

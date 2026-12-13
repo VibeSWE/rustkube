@@ -37,8 +37,9 @@ use crate::error::{ERRNO_ENOENT, NftError, NftErrorKind};
 use crate::fwmark::{nft_bitwise_and_params, nft_bitwise_or_params};
 use crate::transaction::{
     CutoverGroup, NftOp, NftTransaction, PRIO_DSTNAT, PRIO_FILTER, PRIO_MANGLE_FORWARD,
-    PRIO_SRCNAT, RUSTKUBE_TABLE, encode_dispatch_key, encode_endpoint, encode_hairpin_v4,
-    encode_hairpin_v6, pack_op_groups_into_batches, pack_ops_into_batches,
+    PRIO_SRCNAT, RUSTKUBE_TABLE, encode_dispatch_small_key, encode_endpoint,
+    encode_endpoint_small_key, encode_hairpin_v4, encode_hairpin_v6, fits_in_single_batch,
+    normalize_ops_into_single_txn, pack_op_groups_into_batches, pack_ops_into_batches,
 };
 use crate::wire::{
     BaseChainHook, IPS_DST_NAT, NF_ACCEPT, NF_DROP, NF_INET_FORWARD, NF_INET_LOCAL_OUT,
@@ -50,7 +51,7 @@ use crate::wire::{
     NFT_REG_2, NFT_REG_VERDICT, NFT_REG32_01, NFT_REG32_02, NFT_REG32_04, NFT_REG32_05,
     NFT_REJECT_ICMPX_PORT_UNREACH, NFT_REJECT_ICMPX_UNREACH, NFT_REJECT_TCP_RST, NFT_RETURN,
     NFT_RT_TCPMSS, NFT_SET_EVAL, NFT_SET_MAP, NFT_SET_TIMEOUT, NFTA_FIB_F_DADDR, NFTA_FIB_F_SADDR,
-    NftExpr, RTN_LOCAL, SetElem, SetElemData, SetSpec, TCPOPT_MAXSEG, TableOwnerProbe,
+    NftExpr, RTN_LOCAL, SetElem, SetElemData, SetSpec, SmallKey, TCPOPT_MAXSEG, TableOwnerProbe,
     encode_ifname16, validate_ifname, validate_nft_name,
 };
 
@@ -1053,35 +1054,35 @@ impl PendingCleanup {
     /// Emits strictly ordered cleanup ops:
     /// (1) ALL `FlushChain`, (2) ALL `FlushSet`, (3) ALL `DeleteChain`, (4) ALL `DeleteSet`
     /// so Linux `nf_tables_delchain` / `nf_tables_delset` NEVER hit `EBUSY`.
-    fn build_ordered_ops(&self, table: &str) -> Vec<NftOp> {
+    fn build_ordered_ops(&self, table: &Arc<str>) -> Vec<NftOp> {
         let mut ops = Vec::with_capacity(
             self.chains.len().saturating_mul(2) + self.flush_sets.len() + self.sets.len(),
         );
         for chain in &self.chains {
             ops.push(NftOp::FlushChain {
                 family: NFPROTO_INET,
-                table: table.to_owned(),
+                table: Arc::clone(table),
                 chain: chain.clone(),
             });
         }
         for set in &self.flush_sets {
             ops.push(NftOp::FlushSet {
                 family: NFPROTO_INET,
-                table: table.to_owned(),
+                table: Arc::clone(table),
                 set: set.clone(),
             });
         }
         for chain in &self.chains {
             ops.push(NftOp::DeleteChain {
                 family: NFPROTO_INET,
-                table: table.to_owned(),
+                table: Arc::clone(table),
                 name: chain.clone(),
             });
         }
         for set in &self.sets {
             ops.push(NftOp::DeleteSet {
                 family: NFPROTO_INET,
-                table: table.to_owned(),
+                table: Arc::clone(table),
                 name: set.clone(),
             });
         }
@@ -1147,39 +1148,49 @@ impl StagedPlan {
 
     fn compile(
         self,
-        table: &str,
+        table: &Arc<str>,
         max_datagram_bytes: usize,
         allow_merge_single: bool,
     ) -> Result<CompiledStages, NftError> {
-        // Validate indivisible cutover groups FIRST so any CutoverGroup exceeding
-        // `max_datagram_bytes` fails immediately with `InvalidInput` before any send!
-        let cutover = pack_op_groups_into_batches(self.cutover_groups.clone(), max_datagram_bytes)?;
-        let prepare = pack_ops_into_batches(self.prepare.clone(), max_datagram_bytes)?;
         let cleanup_ops_ordered = self.cleanup.build_ordered_ops(table);
-        // Validate cleanup ops also fit within `max_datagram_bytes` individually.
-        let _ = pack_ops_into_batches(cleanup_ops_ordered.clone(), max_datagram_bytes)?;
 
-        let mut merged_single = None;
         if allow_merge_single {
-            let cutover_op_count: usize = self.cutover_groups.iter().map(|g| g.ops.len()).sum();
-            let mut combined = Vec::with_capacity(
-                self.prepare.len() + cutover_op_count + cleanup_ops_ordered.len(),
-            );
-            combined.extend(self.prepare);
-            for g in self.cutover_groups {
-                combined.extend(g.ops);
-            }
-            combined.extend(cleanup_ops_ordered);
-            if !combined.is_empty() {
-                let single_candidate = pack_ops_into_batches(combined, max_datagram_bytes)?;
-                if single_candidate.len() <= 1 {
-                    merged_single = single_candidate.into_iter().next();
+            let fits = fits_in_single_batch(
+                self.prepare
+                    .iter()
+                    .chain(self.cutover_groups.iter().flat_map(|g| g.ops.iter()))
+                    .chain(cleanup_ops_ordered.iter()),
+                max_datagram_bytes,
+            )?;
+            if fits {
+                let cutover_op_count: usize = self.cutover_groups.iter().map(|g| g.ops.len()).sum();
+                let mut combined = Vec::with_capacity(
+                    self.prepare.len() + cutover_op_count + cleanup_ops_ordered.len(),
+                );
+                combined.extend(self.prepare);
+                for g in self.cutover_groups {
+                    combined.extend(g.ops);
                 }
+                combined.extend(cleanup_ops_ordered);
+                let single = normalize_ops_into_single_txn(combined, max_datagram_bytes);
+                return Ok(CompiledStages {
+                    merged_single: Some(single),
+                    prepare: Vec::new(),
+                    cutover: Vec::new(),
+                    cleanup_targets: self.cleanup,
+                });
             }
         }
 
+        // Validate indivisible cutover groups FIRST so any CutoverGroup exceeding
+        // `max_datagram_bytes` fails immediately with `InvalidInput` before any send!
+        let cutover = pack_op_groups_into_batches(self.cutover_groups, max_datagram_bytes)?;
+        let prepare = pack_ops_into_batches(self.prepare, max_datagram_bytes)?;
+        // Validate cleanup ops also fit within `max_datagram_bytes` individually.
+        let _ = pack_ops_into_batches(cleanup_ops_ordered, max_datagram_bytes)?;
+
         Ok(CompiledStages {
-            merged_single,
+            merged_single: None,
             prepare,
             cutover,
             cleanup_targets: self.cleanup,
@@ -1208,7 +1219,7 @@ struct InstalledTracker {
 /// and flags `needs_full_resync` on ambiguous post-`send` receive failures.
 pub struct ProxyNftApplier<B> {
     backend: B,
-    table: String,
+    table: Arc<str>,
     tailscale: TailscaleConfig,
     cluster_cidrs: Vec<IpCidr>,
     node_port_addresses: Vec<IpAddr>,
@@ -1351,6 +1362,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
     ) -> Result<Self, NftError> {
         let table = table.into();
         validate_nft_name("table", &table)?;
+        let table: Arc<str> = Arc::from(table);
         validate_ifname(&tailscale.interface)?;
         let conntrack_cleaner = backend.default_conntrack_cleaner()?;
         // R6 P1-2: default route/address discovery follows the backend's
@@ -2126,11 +2138,11 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         // Pair each affected DispatchKey's `DeleteSetElems(old)` + `AddSetElems(new)` inside
         // ONE indivisible `CutoverGroup` so `pack_op_groups_into_batches` NEVER splits a live
         // VIP's delete and replacement insert across two datagrams!
-        let mut udp_cutover_routes: BTreeMap<(String, Vec<u8>), ExposedUdpRouteMap> =
+        let mut udp_cutover_routes: BTreeMap<(String, SmallKey), ExposedUdpRouteMap> =
             BTreeMap::new();
-        let mut udp_cutover_added_nat_vips: BTreeMap<(String, Vec<u8>), (IpAddr, u16)> =
+        let mut udp_cutover_added_nat_vips: BTreeMap<(String, SmallKey), (IpAddr, u16)> =
             BTreeMap::new();
-        let mut udp_cutover_deleted_nat_vips: BTreeMap<(String, Vec<u8>), (IpAddr, u16)> =
+        let mut udp_cutover_deleted_nat_vips: BTreeMap<(String, SmallKey), (IpAddr, u16)> =
             BTreeMap::new();
         for &key in &affected_keys {
             let mut key_cutover_ops: Vec<NftOp> = Vec::new();
@@ -2212,8 +2224,10 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                         InstalledDispatch::Reject | InstalledDispatch::Drop => None,
                     };
                     if let Some(nat_set) = deleted_nat_set {
-                        udp_cutover_deleted_nat_vips
-                            .insert((nat_set.to_owned(), encode_dispatch_key(key)), (ip, port));
+                        udp_cutover_deleted_nat_vips.insert(
+                            (nat_set.to_owned(), encode_dispatch_small_key(key)),
+                            (ip, port),
+                        );
                     }
                 }
             }
@@ -2656,9 +2670,9 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         compiled: &CompiledStages,
         active_gen: &GenerationNames,
         next_gen_counter: u64,
-        udp_cutover_routes: &BTreeMap<(String, Vec<u8>), ExposedUdpRouteMap>,
-        udp_cutover_added_nat_vips: &BTreeMap<(String, Vec<u8>), (IpAddr, u16)>,
-        udp_cutover_deleted_nat_vips: &BTreeMap<(String, Vec<u8>), (IpAddr, u16)>,
+        udp_cutover_routes: &BTreeMap<(String, SmallKey), ExposedUdpRouteMap>,
+        udp_cutover_added_nat_vips: &BTreeMap<(String, SmallKey), (IpAddr, u16)>,
+        udp_cutover_deleted_nat_vips: &BTreeMap<(String, SmallKey), (IpAddr, u16)>,
         cluster_cidrs: &[IpCidr],
     ) -> Result<(CommitStats, bool), NftError> {
         if let Some(single) = &compiled.merged_single {
@@ -3878,7 +3892,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         &mut self,
         ownership: &crate::ownership::TableOwnership,
     ) -> Result<OwnedTeardown, NftError> {
-        if ownership.table() != self.table {
+        if ownership.table() != &*self.table {
             return Err(NftError::new(
                 NftErrorKind::InvalidInput,
                 "teardown_owned",
@@ -3934,7 +3948,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         let mut txn = NftTransaction::new();
         txn.push(NftOp::DeleteTable {
             family: NFPROTO_INET,
-            name: self.table.clone(),
+            name: self.table.to_string(),
         });
         match self.backend.apply_transaction_at_genid(&txn, genid) {
             Ok(stats) => {
@@ -3959,7 +3973,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         let mut txn = NftTransaction::new();
         txn.push(NftOp::DeleteTable {
             family: NFPROTO_INET,
-            name: self.table.clone(),
+            name: self.table.to_string(),
         });
         let stats = match self.backend.apply_transaction(&txn) {
             Ok(stats) => stats,
@@ -4769,7 +4783,7 @@ fn collect_dispatch_key_udp_routes(
     let source_ranges = AllowedSourceRanges::from_source_ranges(&target.source_ranges);
     match target.traffic_class {
         TrafficClass::Internal => {
-            for &ep in &rule.internal_endpoints {
+            for &ep in &*rule.internal_endpoints {
                 insert_udp_route(
                     out,
                     frontend.clone(),
@@ -4788,7 +4802,7 @@ fn collect_dispatch_key_udp_routes(
                 // `Both -> ExternalOnly`, retiring its `InClusterOnly` exposure and evicting
                 // in-cluster/host UDP flows. Narrowing `loadBalancerSourceRanges` also retires
                 // flows from newly excluded source CIDRs.
-                for &ep in &rule.external_endpoints {
+                for &ep in &*rule.external_endpoints {
                     insert_udp_route(
                         out,
                         frontend.clone(),
@@ -4796,7 +4810,7 @@ fn collect_dispatch_key_udp_routes(
                         UdpRouteExposure::external_only(source_ranges.clone()),
                     );
                 }
-                for &ep in &rule.cluster_endpoints {
+                for &ep in &*rule.cluster_endpoints {
                     insert_udp_route(
                         out,
                         frontend.clone(),
@@ -4805,7 +4819,7 @@ fn collect_dispatch_key_udp_routes(
                     );
                 }
             } else {
-                for &ep in &rule.external_endpoints {
+                for &ep in &*rule.external_endpoints {
                     insert_udp_route(
                         out,
                         frontend.clone(),
@@ -4845,8 +4859,8 @@ fn single_host_cidr_ip(cidr: IpCidr) -> Option<IpAddr> {
 fn collect_live_nodeport_routes_by_set_key(
     active_udp_routes: &ExposedUdpRouteMap,
     active_gen: &GenerationNames,
-) -> BTreeMap<(String, Vec<u8>), ExposedUdpRouteMap> {
-    let mut live: BTreeMap<(String, Vec<u8>), ExposedUdpRouteMap> = BTreeMap::new();
+) -> BTreeMap<(String, SmallKey), ExposedUdpRouteMap> {
+    let mut live: BTreeMap<(String, SmallKey), ExposedUdpRouteMap> = BTreeMap::new();
     for (rk, exposure) in active_udp_routes {
         if let ExposedUdpFrontend::NodePort { family, port, .. } = &rk.frontend {
             let np_key = DispatchKey::NodePort {
@@ -4856,7 +4870,7 @@ fn collect_live_nodeport_routes_by_set_key(
             };
             let set_key = (
                 active_gen.vmap_set_for(np_key).to_owned(),
-                encode_dispatch_key(np_key),
+                encode_dispatch_small_key(np_key),
             );
             let entry = live.entry(set_key).or_default();
             entry
@@ -4876,8 +4890,8 @@ fn record_udp_cutover_insert_routes(
     active_np_scope: &NodePortAddrScope,
     new_is_nat: bool,
     inserted_ops: &[NftOp],
-    udp_cutover_routes: &mut BTreeMap<(String, Vec<u8>), ExposedUdpRouteMap>,
-    udp_cutover_added_nat_vips: &mut BTreeMap<(String, Vec<u8>), (IpAddr, u16)>,
+    udp_cutover_routes: &mut BTreeMap<(String, SmallKey), ExposedUdpRouteMap>,
+    udp_cutover_added_nat_vips: &mut BTreeMap<(String, SmallKey), (IpAddr, u16)>,
 ) {
     let mut key_routes = BTreeMap::new();
     collect_dispatch_key_udp_routes(key, target, rule, active_np_scope, &mut key_routes);
@@ -4910,14 +4924,14 @@ fn record_udp_cutover_insert_routes(
 #[allow(clippy::too_many_arguments)]
 fn apply_cutover_batch_state_updates(
     txn: &NftTransaction,
-    udp_cutover_routes: &BTreeMap<(String, Vec<u8>), ExposedUdpRouteMap>,
-    udp_cutover_added_nat_vips: &BTreeMap<(String, Vec<u8>), (IpAddr, u16)>,
-    udp_cutover_deleted_nat_vips: &BTreeMap<(String, Vec<u8>), (IpAddr, u16)>,
+    udp_cutover_routes: &BTreeMap<(String, SmallKey), ExposedUdpRouteMap>,
+    udp_cutover_added_nat_vips: &BTreeMap<(String, SmallKey), (IpAddr, u16)>,
+    udp_cutover_deleted_nat_vips: &BTreeMap<(String, SmallKey), (IpAddr, u16)>,
     nodeport_vmap_v4: &str,
     nodeport_vmap_v6: &str,
     cluster_cidrs: &[IpCidr],
     live_nat_vips: &mut BTreeSet<(IpAddr, u16)>,
-    live_nodeport_routes: &mut BTreeMap<(String, Vec<u8>), ExposedUdpRouteMap>,
+    live_nodeport_routes: &mut BTreeMap<(String, SmallKey), ExposedUdpRouteMap>,
     out: &mut RetainedExposedUdpRouteMap,
 ) {
     for op in &txn.ops {
@@ -4971,9 +4985,9 @@ fn apply_cutover_batch_state_updates(
 #[allow(clippy::too_many_arguments)]
 fn collect_unshadowed_nodeport_ips_for_batch(
     txn: &NftTransaction,
-    udp_cutover_deleted_nat_vips: &BTreeMap<(String, Vec<u8>), (IpAddr, u16)>,
+    udp_cutover_deleted_nat_vips: &BTreeMap<(String, SmallKey), (IpAddr, u16)>,
     live_nat_vips: &BTreeSet<(IpAddr, u16)>,
-    live_nodeport_routes: &BTreeMap<(String, Vec<u8>), ExposedUdpRouteMap>,
+    live_nodeport_routes: &BTreeMap<(String, SmallKey), ExposedUdpRouteMap>,
     nodeport_vmap_v4: &str,
     nodeport_vmap_v6: &str,
     cluster_cidrs: &[IpCidr],
@@ -5000,7 +5014,7 @@ fn collect_unshadowed_nodeport_ips_for_batch(
                 IpFamily::V4 => nodeport_vmap_v4,
                 IpFamily::V6 => nodeport_vmap_v6,
             };
-            let np_key_bytes = encode_dispatch_key(DispatchKey::NodePort {
+            let np_key_bytes = encode_dispatch_small_key(DispatchKey::NodePort {
                 family,
                 protocol: Protocol::Udp,
                 port,
@@ -5047,11 +5061,11 @@ fn collect_unshadowed_nodeport_ips_for_batch(
 #[allow(clippy::too_many_arguments)]
 fn extract_exposed_udp_routes_from_cutover_batches(
     batches: &[NftTransaction],
-    udp_cutover_routes: &BTreeMap<(String, Vec<u8>), ExposedUdpRouteMap>,
-    udp_cutover_added_nat_vips: &BTreeMap<(String, Vec<u8>), (IpAddr, u16)>,
-    udp_cutover_deleted_nat_vips: &BTreeMap<(String, Vec<u8>), (IpAddr, u16)>,
+    udp_cutover_routes: &BTreeMap<(String, SmallKey), ExposedUdpRouteMap>,
+    udp_cutover_added_nat_vips: &BTreeMap<(String, SmallKey), (IpAddr, u16)>,
+    udp_cutover_deleted_nat_vips: &BTreeMap<(String, SmallKey), (IpAddr, u16)>,
     initial_live_nat_vips: &BTreeSet<(IpAddr, u16)>,
-    initial_live_nodeport_routes: &BTreeMap<(String, Vec<u8>), ExposedUdpRouteMap>,
+    initial_live_nodeport_routes: &BTreeMap<(String, SmallKey), ExposedUdpRouteMap>,
     nodeport_vmap_v4: &str,
     nodeport_vmap_v6: &str,
     cluster_cidrs: &[IpCidr],
@@ -5175,7 +5189,7 @@ enum TableCreate {
 #[allow(clippy::too_many_lines)]
 fn queue_generation_prepare_base(
     ops: &mut Vec<NftOp>,
-    table: &str,
+    table: &Arc<str>,
     config: &ProxyConfig,
     gen_names: &GenerationNames,
     create: TableCreate,
@@ -5187,7 +5201,7 @@ fn queue_generation_prepare_base(
     if let TableCreate::Exclusive(owner) = create {
         ops.push(NftOp::CreateTableExclusive {
             family: NFPROTO_INET,
-            name: table.to_owned(),
+            name: table.to_string(),
             owner,
         });
     }
@@ -5214,7 +5228,7 @@ fn queue_generation_prepare_base(
     for (name, chain_type, hooknum, priority) in base_chains {
         ops.push(NftOp::AddBaseChain {
             family: NFPROTO_INET,
-            table: table.to_owned(),
+            table: table.to_string(),
             name: name.to_owned(),
             hook: BaseChainHook {
                 chain_type: chain_type.to_owned(),
@@ -5229,7 +5243,7 @@ fn queue_generation_prepare_base(
     for spec in base_set_specs(gen_names) {
         ops.push(NftOp::AddSet {
             family: NFPROTO_INET,
-            table: table.to_owned(),
+            table: Arc::clone(table),
             spec,
         });
     }
@@ -5241,13 +5255,13 @@ fn queue_generation_prepare_base(
             let elems = np_v4
                 .iter()
                 .map(|ip| SetElem {
-                    key: ip.octets().to_vec(),
+                    key: SmallKey::from(ip.octets()),
                     data: SetElemData::None,
                 })
                 .collect();
             ops.push(NftOp::AddSetElems {
                 family: NFPROTO_INET,
-                table: table.to_owned(),
+                table: Arc::clone(table),
                 set: gen_names.nodeport_addrs_v4.clone(),
                 elems,
             });
@@ -5256,13 +5270,13 @@ fn queue_generation_prepare_base(
             let elems = np_v6
                 .iter()
                 .map(|ip| SetElem {
-                    key: ip.octets().to_vec(),
+                    key: SmallKey::from(ip.octets()),
                     data: SetElemData::None,
                 })
                 .collect();
             ops.push(NftOp::AddSetElems {
                 family: NFPROTO_INET,
-                table: table.to_owned(),
+                table: Arc::clone(table),
                 set: gen_names.nodeport_addrs_v6.clone(),
                 elems,
             });
@@ -5298,7 +5312,7 @@ fn queue_generation_prepare_base(
 #[allow(clippy::too_many_lines)]
 fn queue_generation_dispatch_chains(
     ops: &mut Vec<NftOp>,
-    table: &str,
+    table: &Arc<str>,
     config: &ProxyConfig,
     gen_names: &GenerationNames,
 ) -> Result<(), NftError> {
@@ -5315,7 +5329,7 @@ fn queue_generation_dispatch_chains(
     ] {
         ops.push(NftOp::AddRegularChain {
             family: NFPROTO_INET,
-            table: table.to_owned(),
+            table: Arc::clone(table),
             name: disp_chain.clone(),
         });
     }
@@ -5342,7 +5356,7 @@ fn queue_generation_dispatch_chains(
     for rule in nat_rules {
         ops.push(NftOp::AddRule {
             family: NFPROTO_INET,
-            table: table.to_owned(),
+            table: table.to_string(),
             chain: gen_names.disp_nat.clone(),
             exprs: rule,
         });
@@ -5351,19 +5365,19 @@ fn queue_generation_dispatch_chains(
     // Postrouting dispatch chain (`disp_post_g<N>`): hairpin + scoped fwmark `0x4000` masquerade.
     ops.push(NftOp::AddRule {
         family: NFPROTO_INET,
-        table: table.to_owned(),
+        table: table.to_string(),
         chain: gen_names.disp_post.clone(),
         exprs: build_hairpin_masq_rule(IpFamily::V4, gen_names),
     });
     ops.push(NftOp::AddRule {
         family: NFPROTO_INET,
-        table: table.to_owned(),
+        table: table.to_string(),
         chain: gen_names.disp_post.clone(),
         exprs: build_hairpin_masq_rule(IpFamily::V6, gen_names),
     });
     ops.push(NftOp::AddRule {
         family: NFPROTO_INET,
-        table: table.to_owned(),
+        table: table.to_string(),
         chain: gen_names.disp_post.clone(),
         exprs: build_fwmark_masq_rule(mark),
     });
@@ -5420,7 +5434,7 @@ fn queue_generation_dispatch_chains(
     for rule in filter_rules {
         ops.push(NftOp::AddRule {
             family: NFPROTO_INET,
-            table: table.to_owned(),
+            table: table.to_string(),
             chain: gen_names.disp_filter.clone(),
             exprs: rule,
         });
@@ -5429,13 +5443,13 @@ fn queue_generation_dispatch_chains(
     // Mangle forward dispatch chain (`disp_mangle_g<N>`): Tailscale 1280-MTU SYN MSS clamping.
     ops.push(NftOp::AddRule {
         family: NFPROTO_INET,
-        table: table.to_owned(),
+        table: table.to_string(),
         chain: gen_names.disp_mangle.clone(),
         exprs: build_mss_clamp_oif_rt_mtu_rule(&config.tailscale.interface)?,
     });
     ops.push(NftOp::AddRule {
         family: NFPROTO_INET,
-        table: table.to_owned(),
+        table: table.to_string(),
         chain: gen_names.disp_mangle.clone(),
         exprs: build_mss_clamp_iif_fixed_rule(
             &config.tailscale.interface,
@@ -5445,7 +5459,7 @@ fn queue_generation_dispatch_chains(
     });
     ops.push(NftOp::AddRule {
         family: NFPROTO_INET,
-        table: table.to_owned(),
+        table: table.to_string(),
         chain: gen_names.disp_mangle.clone(),
         exprs: build_mss_clamp_iif_fixed_rule(
             &config.tailscale.interface,
@@ -5459,7 +5473,7 @@ fn queue_generation_dispatch_chains(
 
 /// Builds the single tiny atomic `CutoverGroup` (12 ops, ~1.2 KiB) that swaps all 6
 /// base hook chains from the old generation to `next_gen`'s dispatch chains.
-fn build_generation_cutover_group(table: &str, next_gen: &GenerationNames) -> CutoverGroup {
+fn build_generation_cutover_group(table: &Arc<str>, next_gen: &GenerationNames) -> CutoverGroup {
     let swaps = [
         ("prerouting", &next_gen.disp_nat),
         ("output", &next_gen.disp_nat),
@@ -5472,12 +5486,12 @@ fn build_generation_cutover_group(table: &str, next_gen: &GenerationNames) -> Cu
     for (base_chain, target_disp) in swaps {
         ops.push(NftOp::FlushChain {
             family: NFPROTO_INET,
-            table: table.to_owned(),
+            table: Arc::clone(table),
             chain: base_chain.to_owned(),
         });
         ops.push(NftOp::AddRule {
             family: NFPROTO_INET,
-            table: table.to_owned(),
+            table: table.to_string(),
             chain: base_chain.to_owned(),
             exprs: vec![NftExpr::ImmediateVerdict {
                 code: NFT_JUMP,
@@ -5492,7 +5506,7 @@ fn build_generation_cutover_group(table: &str, next_gen: &GenerationNames) -> Cu
 fn queue_install_dispatch_for_config(
     prepare: &mut Vec<NftOp>,
     dispatch_inserts: &mut Vec<NftOp>,
-    table: &str,
+    table: &Arc<str>,
     config: &ProxyConfig,
     gen_names: &GenerationNames,
     key: DispatchKey,
@@ -5502,7 +5516,7 @@ fn queue_install_dispatch_for_config(
     gen_counter: &mut u64,
 ) -> Result<InstalledDispatch, NftError> {
     let family = key.family();
-    let key_bytes = encode_dispatch_key(key);
+    let key_bytes = encode_dispatch_small_key(key);
     let family_cluster_cidrs = cluster_cidrs_for(config, family);
     let has_cluster_cidrs = !family_cluster_cidrs.is_empty();
     let is_external_local = target.traffic_class == TrafficClass::External
@@ -5538,7 +5552,7 @@ fn queue_install_dispatch_for_config(
         let reject_set = gen_names.reject_set_for(key);
         dispatch_inserts.push(NftOp::AddSetElems {
             family: NFPROTO_INET,
-            table: table.to_owned(),
+            table: Arc::clone(table),
             set: reject_set.to_owned(),
             elems: vec![SetElem {
                 key: key_bytes,
@@ -5560,7 +5574,7 @@ fn queue_install_dispatch_for_config(
             let single_set = gen_names.single_dnat_set_for(family);
             dispatch_inserts.push(NftOp::AddSetElems {
                 family: NFPROTO_INET,
-                table: table.to_owned(),
+                table: Arc::clone(table),
                 set: single_set.to_owned(),
                 elems: vec![SetElem {
                     key: key_bytes,
@@ -5643,7 +5657,7 @@ fn queue_install_dispatch_for_config(
 
         prepare.push(NftOp::AddRegularChain {
             family: NFPROTO_INET,
-            table: table.to_owned(),
+            table: Arc::clone(table),
             name: entry_chain.clone(),
         });
         queue_source_range_allowlist_rules(
@@ -5659,7 +5673,7 @@ fn queue_install_dispatch_for_config(
     let vmap_set = gen_names.vmap_set_for(key);
     dispatch_inserts.push(NftOp::AddSetElems {
         family: NFPROTO_INET,
-        table: table.to_owned(),
+        table: Arc::clone(table),
         set: vmap_set.to_owned(),
         elems: vec![SetElem {
             key: key_bytes,
@@ -5682,11 +5696,11 @@ fn queue_install_dispatch_for_config(
 fn queue_install_external_local_dispatch(
     prepare: &mut Vec<NftOp>,
     dispatch_inserts: &mut Vec<NftOp>,
-    table: &str,
+    table: &Arc<str>,
     config: &ProxyConfig,
     gen_names: &GenerationNames,
     key: DispatchKey,
-    key_bytes: Vec<u8>,
+    key_bytes: SmallKey,
     target: &DispatchTarget,
     rule: &ServicePortRule,
     affinity_map: Option<&str>,
@@ -5703,7 +5717,7 @@ fn queue_install_external_local_dispatch(
     if !has_cluster_eps && !has_local_eps && !has_cluster_cidrs {
         dispatch_inserts.push(NftOp::AddSetElems {
             family: NFPROTO_INET,
-            table: table.to_owned(),
+            table: Arc::clone(table),
             set: gen_names.drop_set_for(key).to_owned(),
             elems: vec![SetElem {
                 key: key_bytes,
@@ -5778,7 +5792,7 @@ fn queue_install_external_local_dispatch(
     // 3. External non-cluster non-local sources -> `ext_<suffix>` (or `NF_DROP` if 0 local endpoints).
     prepare.push(NftOp::AddRegularChain {
         family: NFPROTO_INET,
-        table: table.to_owned(),
+        table: Arc::clone(table),
         name: split_chain.clone(),
     });
 
@@ -5798,7 +5812,7 @@ fn queue_install_external_local_dispatch(
             exprs.push(cluster_verdict.clone());
             prepare.push(NftOp::AddRule {
                 family: NFPROTO_INET,
-                table: table.to_owned(),
+                table: table.to_string(),
                 chain: split_chain.clone(),
                 exprs,
             });
@@ -5808,7 +5822,7 @@ fn queue_install_external_local_dispatch(
     // Host-originated traffic (`fib saddr type == RTN_LOCAL`) -> cluster endpoints.
     prepare.push(NftOp::AddRule {
         family: NFPROTO_INET,
-        table: table.to_owned(),
+        table: table.to_string(),
         chain: split_chain.clone(),
         exprs: vec![
             NftExpr::Fib {
@@ -5829,7 +5843,7 @@ fn queue_install_external_local_dispatch(
         Some(target_ext) => {
             prepare.push(NftOp::AddRule {
                 family: NFPROTO_INET,
-                table: table.to_owned(),
+                table: table.to_string(),
                 chain: split_chain.clone(),
                 exprs: vec![NftExpr::ImmediateVerdict {
                     code: NFT_GOTO,
@@ -5840,7 +5854,7 @@ fn queue_install_external_local_dispatch(
         None => {
             prepare.push(NftOp::AddRule {
                 family: NFPROTO_INET,
-                table: table.to_owned(),
+                table: table.to_string(),
                 chain: split_chain.clone(),
                 exprs: vec![
                     NftExpr::Counter,
@@ -5868,7 +5882,7 @@ fn queue_install_external_local_dispatch(
         let fw_chain = format!("fw_{suffix}");
         prepare.push(NftOp::AddRegularChain {
             family: NFPROTO_INET,
-            table: table.to_owned(),
+            table: Arc::clone(table),
             name: fw_chain.clone(),
         });
         queue_source_range_allowlist_rules(
@@ -5893,7 +5907,7 @@ fn queue_install_external_local_dispatch(
     if also_in_reject_set {
         dispatch_inserts.push(NftOp::AddSetElems {
             family: NFPROTO_INET,
-            table: table.to_owned(),
+            table: Arc::clone(table),
             set: gen_names.reject_set_for(key).to_owned(),
             elems: vec![SetElem {
                 key: key_bytes.clone(),
@@ -5904,7 +5918,7 @@ fn queue_install_external_local_dispatch(
 
     dispatch_inserts.push(NftOp::AddSetElems {
         family: NFPROTO_INET,
-        table: table.to_owned(),
+        table: Arc::clone(table),
         set: gen_names.vmap_set_for(key).to_owned(),
         elems: vec![SetElem {
             key: key_bytes,
@@ -5981,7 +5995,7 @@ fn allocate_disjoint_affinity_map_name(
 
 fn reconcile_affinity_maps(
     staged: &mut StagedPlan,
-    table: &str,
+    table: &Arc<str>,
     diff: &ProxyDiff,
     pending_cleanup: &PendingCleanup,
     next_tracker: &mut InstalledTracker,
@@ -6048,7 +6062,7 @@ fn reconcile_affinity_maps(
                 if let Some(existing) = next_tracker.affinity_maps.get(&upd.id) {
                     flushes.push(NftOp::FlushSet {
                         family: NFPROTO_INET,
-                        table: table.to_owned(),
+                        table: Arc::clone(table),
                         set: existing.set_name.clone(),
                     });
                 }
@@ -6098,7 +6112,7 @@ fn generation_affinity_map_name(id: &ServicePortId, sync_gen: u64) -> String {
 
 fn queue_add_affinity_map(
     ops: &mut Vec<NftOp>,
-    table: &str,
+    table: &Arc<str>,
     name: &str,
     family: IpFamily,
     timeout_seconds: u32,
@@ -6110,7 +6124,7 @@ fn queue_add_affinity_map(
     let timeout_ms = u64::from(timeout_seconds).saturating_mul(1_000);
     ops.push(NftOp::AddSet {
         family: NFPROTO_INET,
-        table: table.to_owned(),
+        table: Arc::clone(table),
         spec: SetSpec {
             name: name.to_owned(),
             flags: NFT_SET_MAP | NFT_SET_TIMEOUT | NFT_SET_EVAL,
@@ -6127,7 +6141,7 @@ fn queue_add_affinity_map(
 #[allow(clippy::too_many_arguments)]
 fn queue_dnat_chain_with_sets(
     ops: &mut Vec<NftOp>,
-    table: &str,
+    table: &Arc<str>,
     chain_name: &str,
     set_suffix: &str,
     family: IpFamily,
@@ -6145,7 +6159,7 @@ fn queue_dnat_chain_with_sets(
 
     ops.push(NftOp::AddSet {
         family: NFPROTO_INET,
-        table: table.to_owned(),
+        table: Arc::clone(table),
         spec: SetSpec {
             name: ep_map_name.clone(),
             flags: NFT_SET_MAP,
@@ -6163,13 +6177,13 @@ fn queue_dnat_chain_with_sets(
     for (idx, &ep) in endpoints.iter().enumerate() {
         let idx_u32 = u32::try_from(idx).unwrap_or(u32::MAX);
         elems.push(SetElem {
-            key: idx_u32.to_ne_bytes().to_vec(),
+            key: SmallKey::from(idx_u32.to_ne_bytes()),
             data: SetElemData::Value(encode_endpoint(ep)),
         });
     }
     ops.push(NftOp::AddSetElems {
         family: NFPROTO_INET,
-        table: table.to_owned(),
+        table: Arc::clone(table),
         set: ep_map_name.clone(),
         elems,
     });
@@ -6197,7 +6211,7 @@ fn queue_dnat_chain_with_sets(
 
     ops.push(NftOp::AddRegularChain {
         family: NFPROTO_INET,
-        table: table.to_owned(),
+        table: Arc::clone(table),
         name: chain_name.to_owned(),
     });
 
@@ -6207,7 +6221,7 @@ fn queue_dnat_chain_with_sets(
         MasqMode::NonPodViaChain(mark_chain) => {
             ops.push(NftOp::AddRule {
                 family: NFPROTO_INET,
-                table: table.to_owned(),
+                table: table.to_string(),
                 chain: chain_name.to_owned(),
                 exprs: vec![NftExpr::ImmediateVerdict {
                     code: NFT_JUMP,
@@ -6224,7 +6238,7 @@ fn queue_dnat_chain_with_sets(
         // `dynset update`, then DNAT! Stale backends miss `valid_set` and fall through.
         ops.push(NftOp::AddRule {
             family: NFPROTO_INET,
-            table: table.to_owned(),
+            table: table.to_string(),
             chain: chain_name.to_owned(),
             exprs: build_affinity_lookup_dnat_rule(
                 family,
@@ -6237,7 +6251,7 @@ fn queue_dnat_chain_with_sets(
         // Rule 2: sticky miss -> select via numgen, record in dynamic timeout map, DNAT!
         ops.push(NftOp::AddRule {
             family: NFPROTO_INET,
-            table: table.to_owned(),
+            table: table.to_string(),
             chain: chain_name.to_owned(),
             exprs: build_multi_dnat_rule(
                 family,
@@ -6250,7 +6264,7 @@ fn queue_dnat_chain_with_sets(
     } else {
         ops.push(NftOp::AddRule {
             family: NFPROTO_INET,
-            table: table.to_owned(),
+            table: table.to_string(),
             chain: chain_name.to_owned(),
             exprs: build_multi_dnat_rule(family, &ep_map_name, modulus, inline_mark, None),
         });
@@ -6259,7 +6273,7 @@ fn queue_dnat_chain_with_sets(
 
 fn queue_active_ep_valid_set(
     ops: &mut Vec<NftOp>,
-    table: &str,
+    table: &Arc<str>,
     set_suffix: &str,
     data_type: u32,
     data_len: u32,
@@ -6269,7 +6283,7 @@ fn queue_active_ep_valid_set(
     let valid_name = format!("epv_{set_suffix}");
     ops.push(NftOp::AddSet {
         family: NFPROTO_INET,
-        table: table.to_owned(),
+        table: Arc::clone(table),
         spec: SetSpec {
             name: valid_name.clone(),
             flags: 0,
@@ -6285,13 +6299,13 @@ fn queue_active_ep_valid_set(
     let valid_elems = endpoints
         .iter()
         .map(|&ep| SetElem {
-            key: encode_endpoint(ep),
+            key: encode_endpoint_small_key(ep),
             data: SetElemData::None,
         })
         .collect();
     ops.push(NftOp::AddSetElems {
         family: NFPROTO_INET,
-        table: table.to_owned(),
+        table: Arc::clone(table),
         set: valid_name.clone(),
         elems: valid_elems,
     });
@@ -6301,17 +6315,17 @@ fn queue_active_ep_valid_set(
 fn queue_remove_dispatch_staged(
     cutover_deletes: &mut Vec<NftOp>,
     staged: &mut StagedPlan,
-    table: &str,
+    table: &Arc<str>,
     gen_names: &GenerationNames,
     key: DispatchKey,
     prev: &InstalledDispatch,
 ) {
-    let key_bytes = encode_dispatch_key(key);
+    let key_bytes = encode_dispatch_small_key(key);
     match prev {
         InstalledDispatch::Reject => {
             cutover_deletes.push(NftOp::DeleteSetElems {
                 family: NFPROTO_INET,
-                table: table.to_owned(),
+                table: Arc::clone(table),
                 set: gen_names.reject_set_for(key).to_owned(),
                 keys: vec![key_bytes],
             });
@@ -6319,7 +6333,7 @@ fn queue_remove_dispatch_staged(
         InstalledDispatch::Drop => {
             cutover_deletes.push(NftOp::DeleteSetElems {
                 family: NFPROTO_INET,
-                table: table.to_owned(),
+                table: Arc::clone(table),
                 set: gen_names.drop_set_for(key).to_owned(),
                 keys: vec![key_bytes],
             });
@@ -6327,7 +6341,7 @@ fn queue_remove_dispatch_staged(
         InstalledDispatch::SingleDnat(_) => {
             cutover_deletes.push(NftOp::DeleteSetElems {
                 family: NFPROTO_INET,
-                table: table.to_owned(),
+                table: Arc::clone(table),
                 set: gen_names.single_dnat_set_for(key.family()).to_owned(),
                 keys: vec![key_bytes],
             });
@@ -6340,14 +6354,14 @@ fn queue_remove_dispatch_staged(
         } => {
             cutover_deletes.push(NftOp::DeleteSetElems {
                 family: NFPROTO_INET,
-                table: table.to_owned(),
+                table: Arc::clone(table),
                 set: gen_names.vmap_set_for(key).to_owned(),
                 keys: vec![key_bytes.clone()],
             });
             if *also_in_reject_set {
                 cutover_deletes.push(NftOp::DeleteSetElems {
                     family: NFPROTO_INET,
-                    table: table.to_owned(),
+                    table: Arc::clone(table),
                     set: gen_names.reject_set_for(key).to_owned(),
                     keys: vec![key_bytes],
                 });
@@ -6665,7 +6679,7 @@ fn snapshot_nodeport_addr_scope(config: &ProxyConfig) -> NodePortAddrScope {
 
 fn queue_hairpin_diff(
     ops: &mut Vec<NftOp>,
-    table: &str,
+    table: &Arc<str>,
     gen_names: &GenerationNames,
     diff: &ProxyDiff,
     next_tracker: &mut InstalledTracker,
@@ -6677,30 +6691,30 @@ fn queue_hairpin_diff(
             .map(|&ip| {
                 next_tracker.hairpin_v4.insert(ip);
                 SetElem {
-                    key: encode_hairpin_v4(ip).to_vec(),
+                    key: SmallKey::from(encode_hairpin_v4(ip)),
                     data: SetElemData::None,
                 }
             })
             .collect();
         ops.push(NftOp::AddSetElems {
             family: NFPROTO_INET,
-            table: table.to_owned(),
+            table: Arc::clone(table),
             set: gen_names.hairpin_v4.clone(),
             elems,
         });
     }
     if !diff.hairpin_v4_removed.is_empty() {
-        let keys: Vec<Vec<u8>> = diff
+        let keys: Vec<SmallKey> = diff
             .hairpin_v4_removed
             .iter()
             .map(|&ip| {
                 next_tracker.hairpin_v4.remove(&ip);
-                encode_hairpin_v4(ip).to_vec()
+                SmallKey::from(encode_hairpin_v4(ip))
             })
             .collect();
         ops.push(NftOp::DeleteSetElems {
             family: NFPROTO_INET,
-            table: table.to_owned(),
+            table: Arc::clone(table),
             set: gen_names.hairpin_v4.clone(),
             keys,
         });
@@ -6712,30 +6726,30 @@ fn queue_hairpin_diff(
             .map(|&ip| {
                 next_tracker.hairpin_v6.insert(ip);
                 SetElem {
-                    key: encode_hairpin_v6(ip).to_vec(),
+                    key: SmallKey::from(encode_hairpin_v6(ip)),
                     data: SetElemData::None,
                 }
             })
             .collect();
         ops.push(NftOp::AddSetElems {
             family: NFPROTO_INET,
-            table: table.to_owned(),
+            table: Arc::clone(table),
             set: gen_names.hairpin_v6.clone(),
             elems,
         });
     }
     if !diff.hairpin_v6_removed.is_empty() {
-        let keys: Vec<Vec<u8>> = diff
+        let keys: Vec<SmallKey> = diff
             .hairpin_v6_removed
             .iter()
             .map(|&ip| {
                 next_tracker.hairpin_v6.remove(&ip);
-                encode_hairpin_v6(ip).to_vec()
+                SmallKey::from(encode_hairpin_v6(ip))
             })
             .collect();
         ops.push(NftOp::DeleteSetElems {
             family: NFPROTO_INET,
-            table: table.to_owned(),
+            table: Arc::clone(table),
             set: gen_names.hairpin_v6.clone(),
             keys,
         });
@@ -6744,7 +6758,7 @@ fn queue_hairpin_diff(
 
 fn queue_hairpin_adds(
     ops: &mut Vec<NftOp>,
-    table: &str,
+    table: &Arc<str>,
     gen_names: &GenerationNames,
     v4: &BTreeSet<Ipv4Addr>,
     v6: &BTreeSet<Ipv6Addr>,
@@ -6753,13 +6767,13 @@ fn queue_hairpin_adds(
         let elems = v4
             .iter()
             .map(|&ip| SetElem {
-                key: encode_hairpin_v4(ip).to_vec(),
+                key: SmallKey::from(encode_hairpin_v4(ip)),
                 data: SetElemData::None,
             })
             .collect();
         ops.push(NftOp::AddSetElems {
             family: NFPROTO_INET,
-            table: table.to_owned(),
+            table: Arc::clone(table),
             set: gen_names.hairpin_v4.clone(),
             elems,
         });
@@ -6768,13 +6782,13 @@ fn queue_hairpin_adds(
         let elems = v6
             .iter()
             .map(|&ip| SetElem {
-                key: encode_hairpin_v6(ip).to_vec(),
+                key: SmallKey::from(encode_hairpin_v6(ip)),
                 data: SetElemData::None,
             })
             .collect();
         ops.push(NftOp::AddSetElems {
             family: NFPROTO_INET,
-            table: table.to_owned(),
+            table: Arc::clone(table),
             set: gen_names.hairpin_v6.clone(),
             elems,
         });
@@ -6969,7 +6983,7 @@ fn base_set_specs(gen_names: &GenerationNames) -> [SetSpec; 18] {
 
 fn queue_mark_masq_helper_chain(
     ops: &mut Vec<NftOp>,
-    table: &str,
+    table: &Arc<str>,
     chain: &str,
     family: IpFamily,
     cluster_cidrs: &[IpCidr],
@@ -6977,7 +6991,7 @@ fn queue_mark_masq_helper_chain(
 ) {
     ops.push(NftOp::AddRegularChain {
         family: NFPROTO_INET,
-        table: table.to_owned(),
+        table: Arc::clone(table),
         name: chain.to_owned(),
     });
     // Skip setting `0x4000` when source IP is inside configured `cluster_cidrs` (`pod_cidrs`)
@@ -6990,7 +7004,7 @@ fn queue_mark_masq_helper_chain(
             });
             ops.push(NftOp::AddRule {
                 family: NFPROTO_INET,
-                table: table.to_owned(),
+                table: table.to_string(),
                 chain: chain.to_owned(),
                 exprs,
             });
@@ -7000,7 +7014,7 @@ fn queue_mark_masq_helper_chain(
     push_bitwise_or_mark(&mut mark_exprs, NFT_REG_1, mark);
     ops.push(NftOp::AddRule {
         family: NFPROTO_INET,
-        table: table.to_owned(),
+        table: table.to_string(),
         chain: chain.to_owned(),
         exprs: mark_exprs,
     });
@@ -7008,7 +7022,7 @@ fn queue_mark_masq_helper_chain(
 
 fn queue_single_dnat_helper_chain(
     ops: &mut Vec<NftOp>,
-    table: &str,
+    table: &Arc<str>,
     gen_names: &GenerationNames,
     family: IpFamily,
     has_cluster_cidrs: bool,
@@ -7019,14 +7033,14 @@ fn queue_single_dnat_helper_chain(
     };
     ops.push(NftOp::AddRegularChain {
         family: NFPROTO_INET,
-        table: table.to_owned(),
+        table: Arc::clone(table),
         name: chain.clone(),
     });
     if has_cluster_cidrs {
         let mark_chain = gen_names.mark_masq_chain_for(family);
         ops.push(NftOp::AddRule {
             family: NFPROTO_INET,
-            table: table.to_owned(),
+            table: table.to_string(),
             chain: chain.clone(),
             exprs: vec![NftExpr::ImmediateVerdict {
                 code: NFT_JUMP,
@@ -7036,7 +7050,7 @@ fn queue_single_dnat_helper_chain(
     }
     ops.push(NftOp::AddRule {
         family: NFPROTO_INET,
-        table: table.to_owned(),
+        table: table.to_string(),
         chain: chain.clone(),
         exprs: build_vip_single_dnat_rule(family, gen_names, None),
     });

@@ -299,7 +299,7 @@ fn demo_version_info() -> VersionInfo {
             subresources: Vec::new(),
             delete_returns_object: false,
             json_only: false,
-            schema: Some(Arc::new(serde_json::json!({
+            schema: Some(ResourceInfo::encode_schema(&serde_json::json!({
                 "description": "Widget is a synthetic discovery demo resource.",
                 "type": "object",
                 "properties": {

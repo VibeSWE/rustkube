@@ -579,7 +579,18 @@ fn batch_and_aligned_buffers_shrink_when_idle() {
 
     let mut a = AlignedBuf::zeroed(BLOCK);
     a.ensure(300 << 10).unwrap();
-    assert!(a.len() >= 300 << 10);
+    assert_eq!(
+        a.len(),
+        320 << 10,
+        "above 64 KiB rounds to 64 KiB multiples"
+    );
+    assert_eq!(a.as_slice().as_ptr() as usize % BLOCK, 0);
+    a.ensure(2_100_000).unwrap();
+    assert_eq!(
+        a.len(),
+        33 * SCRATCH_KEEP,
+        "2.1 MiB frame does not double to 4 MiB"
+    );
     assert_eq!(a.as_slice().as_ptr() as usize % BLOCK, 0);
     a.shrink_idle();
     assert_eq!(a.len(), SCRATCH_KEEP);
@@ -1996,12 +2007,17 @@ fn wal_releases_large_record_scratch_after_idle_rounds() {
     let mut eng = wal.into_engine();
     let got = collect(&mut eng, 1);
     assert_eq!(got[0].2, big);
-    assert!(
-        eng.scratch_len() > K8S_MAX_OBJECT,
-        "replay grew the read window once"
+    assert_eq!(
+        eng.scratch_len(),
+        SCRATCH_KEEP,
+        "replay releases its grown read window on exit"
     );
-    eng.release_scratch();
-    assert_eq!(eng.scratch_len(), SCRATCH_KEEP);
+    let ro = WalEngine::open_read_only(eng.into_store(), ChainBreakPolicy::Refuse).unwrap();
+    assert_eq!(
+        ro.scratch_len(),
+        SCRATCH_KEEP,
+        "open_read_only releases its recovery read window on exit"
+    );
 }
 
 #[test]

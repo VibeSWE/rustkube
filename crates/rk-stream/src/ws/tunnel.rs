@@ -5,6 +5,7 @@
 //! a [`WsTunnel`] and hand it to [`crate::spdy::Session::new`].
 
 use std::io;
+use std::mem::MaybeUninit;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 
@@ -13,6 +14,7 @@ use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 
 use super::frame::{CLOSE_NORMAL, Message, WsCodec, opcode};
 use crate::Role;
+use crate::util::shrink_if_empty_and_large;
 
 const READ_CHUNK: usize = 8 * 1024;
 
@@ -85,6 +87,7 @@ impl<T: AsyncWrite + Unpin> WsTunnel<T> {
     fn poll_drain(&mut self, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         loop {
             if self.wbuf.is_empty() {
+                shrink_if_empty_and_large(&mut self.wbuf);
                 match self.pending_pong.take() {
                     Some(data) if !self.close_sent => {
                         self.codec.encode(&Message::Pong(data), &mut self.wbuf);
@@ -145,7 +148,10 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsTunnel<T> {
             if this.read_drives_write {
                 match this.poll_read_side_drain(cx) {
                     // The peer may already be gone; that only ends the handshake early.
-                    Poll::Ready(Err(_)) if this.read_closed => this.wbuf.clear(),
+                    Poll::Ready(Err(_)) if this.read_closed => {
+                        this.wbuf.clear();
+                        shrink_if_empty_and_large(&mut this.wbuf);
+                    }
                     Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
                     // Finish the closing handshake — Close written *and flushed* — before
                     // reporting EOF.
@@ -157,7 +163,9 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsTunnel<T> {
             if this.read_closed {
                 return Poll::Ready(Ok(()));
             }
-            match this.codec.decode(&mut this.rbuf).map_err(io::Error::from)? {
+            let msg = this.codec.decode(&mut this.rbuf).map_err(io::Error::from)?;
+            shrink_if_empty_and_large(&mut this.rbuf);
+            match msg {
                 Some(Message::Binary(payload)) => this.current = payload,
                 Some(Message::Ping(data)) => {
                     if !this.close_sent {
@@ -185,16 +193,14 @@ impl<T: AsyncRead + AsyncWrite + Unpin> AsyncRead for WsTunnel<T> {
                     }
                 }
                 None => {
-                    let start = this.rbuf.len();
-                    this.rbuf.resize(start + READ_CHUNK, 0);
-                    let tail = this.rbuf.get_mut(start..).unwrap_or(&mut []);
-                    let mut read = ReadBuf::new(tail);
-                    let res = Pin::new(&mut this.io).poll_read(cx, &mut read);
-                    let n = read.filled().len();
-                    this.rbuf.truncate(start + n);
-                    std::task::ready!(res)?;
-                    if n == 0 {
+                    let mut stack = [MaybeUninit::<u8>::uninit(); READ_CHUNK];
+                    let mut read = ReadBuf::uninit(&mut stack);
+                    std::task::ready!(Pin::new(&mut this.io).poll_read(cx, &mut read))?;
+                    let filled = read.filled();
+                    if filled.is_empty() {
                         this.read_closed = true;
+                    } else {
+                        this.rbuf.extend_from_slice(filled);
                     }
                 }
             }
@@ -398,5 +404,53 @@ mod tests {
             ]
         );
         assert!(tunnel.write(b"late").await.is_err());
+    }
+
+    #[tokio::test]
+    async fn large_frames_shrink_rbuf_and_wbuf_and_pending_read_does_not_grow_rbuf() {
+        use std::future::poll_fn;
+
+        let big_len = crate::util::MAX_RETAINED_BUF + 16 * 1024;
+        let (a, b) = tokio::io::duplex(big_len * 2);
+        let mut server = WsTunnel::new(a, Role::Server, big_len * 2);
+        let mut client = WsTunnel::new(b, Role::Client, big_len * 2);
+
+        let payload = vec![0xABu8; big_len];
+        let expected = payload.clone();
+        let writer = tokio::spawn(async move {
+            client.write_all(&payload).await.unwrap();
+            client.flush().await.unwrap();
+            client
+        });
+
+        let mut received = vec![0u8; big_len];
+        server.read_exact(&mut received).await.unwrap();
+        assert_eq!(received, expected);
+
+        let client = writer.await.unwrap();
+        assert!(
+            client.wbuf.capacity() <= crate::util::MAX_RETAINED_BUF,
+            "wbuf retained {} bytes",
+            client.wbuf.capacity()
+        );
+        assert!(
+            server.rbuf.capacity() <= crate::util::MAX_RETAINED_BUF,
+            "rbuf retained {} bytes",
+            server.rbuf.capacity()
+        );
+
+        // Polling read when the peer is idle (Pending) must not grow or allocate rbuf.
+        server.rbuf = BytesMut::new();
+        let mut scratch = [0u8; 16];
+        let mut rbuf = ReadBuf::new(&mut scratch);
+        let polled =
+            poll_fn(|cx| Poll::Ready(Pin::new(&mut server).poll_read(cx, &mut rbuf))).await;
+        assert!(polled.is_pending());
+        assert_eq!(
+            server.rbuf.capacity(),
+            0,
+            "Pending poll_read must not grow rbuf"
+        );
+        drop(client);
     }
 }

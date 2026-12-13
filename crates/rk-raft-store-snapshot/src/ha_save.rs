@@ -38,7 +38,8 @@ use rk_raft_store::ha::identity::{
     VOTER_ID_FILE, VoterIdentity, read_voter_identity, write_voter_identity,
 };
 use rk_raft_store::ha::offline::{
-    OfflineError, OfflineFailure, OfflineVoter, check_distinct_members, recover_committed,
+    OfflineError, OfflineFailure, OfflineVoterMeta, check_distinct_members_meta,
+    decode_snapshot_from_store, recover_committed_with,
 };
 use rk_raft_store::{DirCheckpointOptions, DirCheckpointStore};
 use rk_store_api::Revision;
@@ -125,6 +126,69 @@ pub fn save_ha_data_dirs(
         ));
     }
     let out = OutputFile::open(path, opts.overwrite)?;
+    let (pinned, lock_fds) = pin_ha_dirs(data_dirs, &out)?;
+    let locks = DataDirLocks::lock_pinned(lock_fds)?;
+    let loaded = load_all_voters(&pinned, hopts)?;
+    let (voters, wal_locks, mut ckpt_stores, members, cluster) = loaded;
+    check_distinct_members_meta(&voters, &members, cluster).map_err(|e| offline_err(&e))?;
+    let max_snap = hopts.max_snapshot_bytes;
+    let state = recover_committed_with(&voters, hopts.voter_count, |winner_idx, snap_idx| {
+        let ck = ckpt_stores.get_mut(winner_idx).ok_or_else(|| {
+            rk_raft_store::ha::offline::OfflineError::new(
+                OfflineFailure::Store,
+                "winner voter index out of range",
+            )
+        })?;
+        decode_snapshot_from_store(ck, snap_idx, max_snap)
+    })
+    .map_err(|e| offline_err(&e))?;
+    drop(ckpt_stores);
+    drop(wal_locks);
+    drop(locks);
+    drop(voters);
+    let cap = &state.capture;
+    let head = cap.snapshot.revision();
+    if head < hopts.fence_rev {
+        return Err(err(
+            ErrorKind::Refused,
+            format!(
+                "the provable committed head revision {} is below the fence revision {}: \
+                 nothing written",
+                head.get(),
+                hopts.fence_rev.get()
+            ),
+        ));
+    }
+    let meta = CaptureMeta {
+        head_rev: head,
+        compacted_rev: cap.compacted_rev.min(head),
+        term: state.term,
+        applied_index: state.index,
+        source: SourceKind::DataDir,
+    };
+    let identity = identity_for(None, opts);
+    let ttl_src = cap.ttls.as_deref().map_or(TtlSource::None, TtlSource::Map);
+    save_to(
+        &out,
+        path,
+        &Entries::Snap(&cap.snapshot),
+        ttl_src,
+        &meta,
+        &identity,
+        opts,
+    )
+}
+
+type PinnedHaDirs = (Vec<(SourceDir, StoreLayout)>, Vec<(OwnedFd, PathBuf)>);
+type LoadedVoters = (
+    Vec<OfflineVoterMeta>,
+    Vec<LinuxDirectStore>,
+    Vec<DirCheckpointStore>,
+    Vec<u64>,
+    Option<u64>,
+);
+
+fn pin_ha_dirs(data_dirs: &[PathBuf], out: &OutputFile) -> Result<PinnedHaDirs> {
     let mut pinned: Vec<(SourceDir, StoreLayout)> = Vec::with_capacity(data_dirs.len());
     let mut lock_fds: Vec<(OwnedFd, PathBuf)> = Vec::with_capacity(data_dirs.len());
     for dir in data_dirs {
@@ -147,15 +211,21 @@ pub fn save_ha_data_dirs(
         lock_fds.push((fd, dir.clone()));
         pinned.push((src, layout));
     }
-    let locks = DataDirLocks::lock_pinned(lock_fds)?;
+    Ok((pinned, lock_fds))
+}
+
+fn load_all_voters(
+    pinned: &[(SourceDir, StoreLayout)],
+    hopts: &HaSaveOptions,
+) -> Result<LoadedVoters> {
     let mut voters = Vec::with_capacity(pinned.len());
-    // Every WAL `flock` stays held until every voter was read.
     let mut wal_locks = Vec::with_capacity(pinned.len());
+    let mut ckpt_stores = Vec::with_capacity(pinned.len());
     let mut members = Vec::with_capacity(pinned.len());
     let mut stores: Vec<(u64, u64)> = Vec::with_capacity(pinned.len());
     let mut cluster: Option<u64> = None;
-    for (src, layout) in &pinned {
-        let (voter, wal, id, store) = load_voter(src, *layout, hopts)?;
+    for (src, layout) in pinned {
+        let (voter, wal, ckpts, id, store) = load_voter(src, *layout, hopts)?;
         let dir = src.path.as_path();
         if stores.contains(&store) {
             return Err(err(
@@ -196,43 +266,9 @@ pub fn save_ha_data_dirs(
         stores.push(store);
         voters.push(voter);
         wal_locks.push(wal);
+        ckpt_stores.push(ckpts);
     }
-    check_distinct_members(&voters, &members, cluster).map_err(|e| offline_err(&e))?;
-    let state = recover_committed(&voters, hopts.voter_count).map_err(|e| offline_err(&e))?;
-    drop(wal_locks);
-    drop(locks);
-    drop(voters);
-    let cap = &state.capture;
-    let head = cap.snapshot.revision();
-    if head < hopts.fence_rev {
-        return Err(err(
-            ErrorKind::Refused,
-            format!(
-                "the provable committed head revision {} is below the fence revision {}: \
-                 nothing written",
-                head.get(),
-                hopts.fence_rev.get()
-            ),
-        ));
-    }
-    let meta = CaptureMeta {
-        head_rev: head,
-        compacted_rev: cap.compacted_rev.min(head),
-        term: state.term,
-        applied_index: state.index,
-        source: SourceKind::DataDir,
-    };
-    let identity = identity_for(None, opts);
-    let ttl_src = cap.ttls.as_deref().map_or(TtlSource::None, TtlSource::Map);
-    save_to(
-        &out,
-        path,
-        &Entries::Snap(&cap.snapshot),
-        ttl_src,
-        &meta,
-        &identity,
-        opts,
-    )
+    Ok((voters, wal_locks, ckpt_stores, members, cluster))
 }
 
 /// F-120: records which member of which cluster the stopped HA voter in `data_dir` is,
@@ -276,7 +312,7 @@ pub fn record_voter_identity(
         allow_volatile,
         ..HaSaveOptions::new(Revision(0))
     };
-    let (voter, wal, recorded, _) = load_voter(&src, layout, &hopts)?;
+    let (voter, wal, _ckpts, recorded, _) = load_voter(&src, layout, &hopts)?;
     match recorded {
         Some(r) if r == id => return Ok(()),
         Some(r) => {
@@ -292,7 +328,7 @@ pub fn record_voter_identity(
         }
         None => {}
     }
-    check_distinct_members(
+    check_distinct_members_meta(
         core::slice::from_ref(&voter),
         &[id.node_id],
         Some(id.cluster_id),
@@ -305,11 +341,14 @@ pub fn record_voter_identity(
     Ok(())
 }
 
-/// One loaded voter: its state, its WAL store (holding the WAL directory's `flock`),
-/// its recorded member identity and its store directory's `(dev, inode)`.
+/// One loaded voter: its lightweight metadata + log, its WAL store (holding the WAL
+/// directory's `flock`), its pinned checkpoint store (for decoding only the single
+/// winning base snapshot), its recorded member identity and its store directory's
+/// `(dev, inode)`.
 type LoadedVoter = (
-    OfflineVoter,
+    OfflineVoterMeta,
     LinuxDirectStore,
+    DirCheckpointStore,
     Option<VoterIdentity>,
     (u64, u64),
 );
@@ -357,7 +396,7 @@ fn load_voter(src: &SourceDir, layout: StoreLayout, hopts: &HaSaveOptions) -> Re
         },
     )
     .map_err(|e| store_err("open HA checkpoint directory", &e))?;
-    let voter = OfflineVoter::load(&mut wal, &mut ckpts, hopts.max_snapshot_bytes)
+    let voter = OfflineVoterMeta::load(&mut wal, &mut ckpts, hopts.max_snapshot_bytes)
         .map_err(|e| voter_err(data_dir, &e))?;
-    Ok((voter, wal, identity, store_inode))
+    Ok((voter, wal, ckpts, identity, store_inode))
 }

@@ -572,13 +572,13 @@ impl CatalogBuilder {
             ));
         }
 
-        let caps = BuildCaps::from_records(&self.services, &self.pods);
+        let caps = BuildCaps::from_records(&self.services, &self.pods, self.config.pod_lookup_mode);
         let mut st = BuildArena::new(&domain_name, &caps)?;
         for svc in &self.services {
             st.compile_service(&domain_name, svc)?;
         }
         for pod in &self.pods {
-            st.compile_pod(&domain_name, pod)?;
+            st.compile_pod(&domain_name, pod, self.config.pod_lookup_mode)?;
         }
         Ok(st.finish(&self.config))
     }
@@ -609,10 +609,19 @@ const _: () = assert!(core::mem::size_of::<BuildCaps>() <= 64);
 impl BuildCaps {
     /// Mirrors the push sites of `BuildArena::compile_service`,
     /// `compile_headless_service`, and `BuildArena::compile_pod`.
-    fn from_records(services: &[ServiceRecord], pods: &[PodRecord]) -> Self {
+    fn from_records(
+        services: &[ServiceRecord],
+        pods: &[PodRecord],
+        pod_lookup_mode: PodLookupMode,
+    ) -> Self {
+        let verified_pods = if pod_lookup_mode == PodLookupMode::Verified {
+            pods.len()
+        } else {
+            0
+        };
         let mut caps = Self {
             services: services.len(),
-            pods: pods.len(),
+            pods: verified_pods,
             ptrs: pods.len(),
             ..Self::default()
         };
@@ -678,6 +687,7 @@ struct BuildArena {
     srvs: Vec<CompiledSrv>,
     ptrs: Vec<PtrEntry>,
     namespaces: Vec<Span>,
+    port_names: Vec<Span>,
     verified_pods: Vec<VerifiedPodEntry>,
 }
 
@@ -707,6 +717,7 @@ impl BuildArena {
             srvs: Vec::with_capacity(caps.srvs),
             ptrs: Vec::with_capacity(caps.ptrs),
             namespaces: Vec::new(),
+            port_names: Vec::new(),
             verified_pods: Vec::with_capacity(caps.pods),
         })
     }
@@ -726,14 +737,14 @@ impl BuildArena {
             srvs,
             ptrs,
             namespaces,
+            port_names,
             ..
         } = self;
 
         validate_label(&svc.namespace)?;
         validate_label(&svc.name)?;
-        let ns_span = push_ascii_lower(arena, svc.namespace.as_bytes())?;
+        let ns_span = intern_ascii_lower(arena, namespaces, svc.namespace.as_bytes())?;
         let name_span = push_ascii_lower(arena, svc.name.as_bytes())?;
-        record_unique_namespace(arena, namespaces, ns_span);
 
         let fqdn_wire = push_prefixed_wire(
             arena,
@@ -744,7 +755,7 @@ impl BuildArena {
         let port_start = u32_len(ports.len())?;
         for p in &svc.ports {
             if !p.name.is_empty() {
-                let pname = push_ascii_lower(arena, p.name.as_bytes())?;
+                let pname = intern_ascii_lower(arena, port_names, p.name.as_bytes())?;
                 ports.push(CompiledPort {
                     name: pname,
                     port: p.port,
@@ -791,6 +802,7 @@ impl BuildArena {
             } => {
                 compile_headless_service(
                     arena,
+                    port_names,
                     domain_name,
                     svc,
                     svc_eps,
@@ -844,13 +856,23 @@ impl BuildArena {
         Ok(())
     }
 
-    fn compile_pod(&mut self, domain_name: &WireName, pod: &PodRecord) -> Result<(), DnsError> {
+    fn compile_pod(
+        &mut self,
+        domain_name: &WireName,
+        pod: &PodRecord,
+        pod_lookup_mode: PodLookupMode,
+    ) -> Result<(), DnsError> {
         validate_label(&pod.namespace)?;
-        let ns_span = push_ascii_lower(&mut self.arena, pod.namespace.as_bytes())?;
-        record_unique_namespace(&self.arena, &mut self.namespaces, ns_span);
         let key = IpKey::from_ip(pod.ip);
-        self.verified_pods
-            .push(VerifiedPodEntry { ns: ns_span, key });
+        if pod_lookup_mode == PodLookupMode::Verified {
+            let ns_span = intern_ascii_lower(
+                &mut self.arena,
+                &mut self.namespaces,
+                pod.namespace.as_bytes(),
+            )?;
+            self.verified_pods
+                .push(VerifiedPodEntry { ns: ns_span, key });
+        }
 
         let ptr_target = match (&pod.hostname, &pod.subdomain) {
             (Some(h), Some(sub)) if !h.is_empty() && !sub.is_empty() => {
@@ -889,7 +911,11 @@ impl BuildArena {
         let service_index = build_service_index(&self.arena, &self.services);
         let ns_index = build_ns_index(&self.arena, &self.namespaces);
         let ptr_index = build_ptr_index(&self.ptrs);
-        let pod_index = build_pod_index(&self.arena, &self.verified_pods);
+        let pod_index = if config.pod_lookup_mode == PodLookupMode::Verified {
+            build_pod_index(&self.arena, &self.verified_pods)
+        } else {
+            Vec::new()
+        };
 
         DnsCatalog {
             arena: self.arena.into_boxed_slice(),
@@ -927,6 +953,7 @@ impl Default for CatalogBuilder {
 #[allow(clippy::too_many_arguments)]
 fn compile_headless_service(
     arena: &mut Vec<u8>,
+    port_names: &mut Vec<Span>,
     domain_name: &WireName,
     svc: &ServiceRecord,
     svc_eps: &[EndpointRecord],
@@ -999,16 +1026,16 @@ fn compile_headless_service(
             if p.name.is_empty() {
                 continue;
             }
-            let pname = push_ascii_lower(arena, p.name.as_bytes())?;
             let dup = srvs.get(srv_base..).is_some_and(|existing| {
                 existing.iter().any(|s| {
                     s.protocol == p.protocol
                         && s.port == p.port
-                        && span_bytes(arena, s.port_name) == span_bytes(arena, pname)
+                        && span_bytes(arena, s.port_name).eq_ignore_ascii_case(p.name.as_bytes())
                         && span_bytes(arena, s.target_wire) == span_bytes(arena, ep_fqdn)
                 })
             });
             if !dup {
+                let pname = intern_ascii_lower(arena, port_names, p.name.as_bytes())?;
                 srvs.push(CompiledSrv {
                     port_name: pname,
                     target_wire: ep_fqdn,
@@ -2578,14 +2605,19 @@ fn push_prefixed_wire(
     Ok(Span { start, len })
 }
 
-fn record_unique_namespace(arena: &[u8], namespaces: &mut Vec<Span>, ns_span: Span) {
-    let candidate = span_bytes(arena, ns_span);
-    if !namespaces
-        .iter()
-        .any(|&existing| span_bytes(arena, existing) == candidate)
-    {
-        namespaces.push(ns_span);
+fn intern_ascii_lower(
+    arena: &mut Vec<u8>,
+    interned: &mut Vec<Span>,
+    bytes: &[u8],
+) -> Result<Span, DnsError> {
+    for &existing in &*interned {
+        if span_bytes(arena, existing).eq_ignore_ascii_case(bytes) {
+            return Ok(existing);
+        }
     }
+    let span = push_ascii_lower(arena, bytes)?;
+    interned.push(span);
+    Ok(span)
 }
 
 fn dedup_ptrs(arena: &[u8], ptrs: &mut Vec<PtrEntry>) {
@@ -2742,4 +2774,217 @@ fn build_pod_index(arena: &[u8], pods: &[VerifiedPodEntry]) -> Vec<u32> {
         }
     }
     table
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::wire::{DnsClass, MAX_EDNS_UDP_PAYLOAD, MAX_EDNS_UDP_PAYLOAD_U16, encode_query};
+
+    fn resolve_rcode(catalog: &DnsCatalog, fqdn: &str, qtype: RecordType) -> Rcode {
+        let qname = WireName::from_dotted(fqdn).expect("valid test qname");
+        let mut qbuf = [0u8; 256];
+        let qlen = encode_query(
+            0x2222,
+            &qname,
+            qtype,
+            DnsClass::IN,
+            Some(MAX_EDNS_UDP_PAYLOAD_U16),
+            &mut qbuf,
+        )
+        .expect("encode query");
+        let mut out = [0u8; MAX_EDNS_UDP_PAYLOAD];
+        match catalog.resolve_packet(
+            qbuf.get(..qlen).expect("query slice"),
+            Transport::Udp,
+            MAX_EDNS_UDP_PAYLOAD_U16,
+            false,
+            &mut out,
+        ) {
+            ResolveOutcome::Responded { rcode, .. } => rcode,
+            other => {
+                assert_eq!(other, ResolveOutcome::Drop, "unexpected outcome for {fqdn}");
+                Rcode::SERVFAIL
+            }
+        }
+    }
+
+    #[test]
+    fn insecure_mode_skips_verified_pods_and_pod_index() {
+        let build_with_mode = |mode: PodLookupMode| {
+            let mut b = CatalogBuilder::with_config(CatalogConfig {
+                pod_lookup_mode: mode,
+                ..CatalogConfig::default()
+            });
+            for i in 0u8..32 {
+                let ns = format!("pod-namespace-{:02}", i % 4);
+                b.add_pod(PodRecord::new(
+                    ns,
+                    IpAddr::V4(Ipv4Addr::new(10, 244, 0, i + 1)),
+                ));
+            }
+            b.build().expect("pod catalog builds")
+        };
+
+        let insecure_cat = build_with_mode(PodLookupMode::Insecure);
+        let verified_cat = build_with_mode(PodLookupMode::Verified);
+
+        // Insecure mode skips verified_pods, pod_index, and standalone pod namespace appends.
+        assert!(insecure_cat.verified_pods.is_empty());
+        assert!(insecure_cat.pod_index.is_empty());
+        assert!(insecure_cat.namespaces.is_empty());
+        assert_eq!(insecure_cat.ptr_count(), 32);
+
+        // Verified mode populates verified_pods & pod_index with deduplicated namespace spans.
+        assert_eq!(verified_cat.verified_pods.len(), 32);
+        assert!(!verified_cat.pod_index.is_empty());
+        assert_eq!(verified_cat.namespaces.len(), 4);
+        assert_eq!(verified_cat.ptr_count(), 32);
+        for pod in &verified_cat.verified_pods {
+            assert!(
+                verified_cat.namespaces.contains(&pod.ns),
+                "verified pod namespace span must reuse interned namespaces table entry"
+            );
+        }
+
+        // Exact arena savings: 4 unique 16-byte namespaces were not appended in Insecure mode.
+        assert_eq!(verified_cat.arena.len() - insecure_cat.arena.len(), 4 * 16);
+
+        // Resolution semantics remain intact in both modes.
+        assert_eq!(
+            resolve_rcode(
+                &insecure_cat,
+                "10-244-0-1.pod-namespace-00.pod.cluster.local",
+                RecordType::A
+            ),
+            Rcode::NOERROR
+        );
+        assert_eq!(
+            resolve_rcode(
+                &insecure_cat,
+                "10-244-9-9.pod-namespace-00.pod.cluster.local",
+                RecordType::A
+            ),
+            Rcode::NOERROR
+        );
+        assert_eq!(
+            resolve_rcode(&insecure_cat, "1.0.244.10.in-addr.arpa", RecordType::PTR),
+            Rcode::NOERROR
+        );
+        assert_eq!(
+            resolve_rcode(
+                &verified_cat,
+                "10-244-0-1.pod-namespace-00.pod.cluster.local",
+                RecordType::A
+            ),
+            Rcode::NOERROR
+        );
+        assert_eq!(
+            resolve_rcode(
+                &verified_cat,
+                "10-244-9-9.pod-namespace-00.pod.cluster.local",
+                RecordType::A
+            ),
+            Rcode::NXDOMAIN
+        );
+    }
+
+    #[test]
+    fn reuses_deduplicated_namespace_and_port_name_spans() {
+        let mut shared_ns_builder = CatalogBuilder::new();
+        let mut unique_ns_builder = CatalogBuilder::new();
+        for i in 0u8..20 {
+            let shared_ns = if i % 2 == 0 {
+                "shared-namespace-000".to_owned()
+            } else {
+                "SHARED-NAMESPACE-000".to_owned()
+            };
+            let unique_ns = format!("unique-namespace-{i:03}");
+            let svc_name = format!("svc-{i:02}");
+            let port_name = if i % 2 == 0 {
+                "http-port-00"
+            } else {
+                "HTTP-PORT-00"
+            };
+            let ip = IpAddr::V4(Ipv4Addr::new(10, 96, 0, i + 1));
+
+            shared_ns_builder.add_service(ServiceRecord::cluster_ip(
+                shared_ns,
+                svc_name.clone(),
+                vec![ip],
+                vec![ServicePort::new(port_name, PortProtocol::Tcp, 80)],
+            ));
+            unique_ns_builder.add_service(ServiceRecord::cluster_ip(
+                unique_ns,
+                svc_name,
+                vec![ip],
+                vec![ServicePort::new(port_name, PortProtocol::Tcp, 80)],
+            ));
+        }
+        let shared_cat = shared_ns_builder.build().expect("shared ns catalog");
+        let unique_cat = unique_ns_builder.build().expect("unique ns catalog");
+
+        assert_eq!(shared_cat.namespaces.len(), 1);
+        assert_eq!(unique_cat.namespaces.len(), 20);
+        let interned_ns = *shared_cat.namespaces.first().expect("one namespace");
+        for svc in &shared_cat.services {
+            assert_eq!(svc.ns, interned_ns);
+        }
+        let interned_port = shared_cat.ports.first().expect("one port").name;
+        for port in &shared_cat.ports {
+            assert_eq!(port.name, interned_port);
+        }
+        for srv in &shared_cat.srvs {
+            assert_eq!(srv.port_name, interned_port);
+        }
+        // All 20 services share identical 20-byte namespace length, so deduplicating
+        // saves exactly 19 * 20 bytes in the arena.
+        assert_eq!(unique_cat.arena.len() - shared_cat.arena.len(), 19 * 20);
+
+        // Verify headless endpoint port-name interning (both inherited and overridden).
+        let build_headless = |distinct_ep_ports: bool| {
+            let mut b = CatalogBuilder::new();
+            let mut eps = Vec::with_capacity(10);
+            for i in 0u8..10 {
+                let mut ep = EndpointRecord::with_hostname(
+                    IpAddr::V4(Ipv4Addr::new(10, 244, 1, i + 1)),
+                    format!("node-{i:02}"),
+                );
+                if distinct_ep_ports {
+                    ep.ports = vec![ServicePort::new(
+                        format!("ep-port-{i:04}"),
+                        PortProtocol::Tcp,
+                        9090,
+                    )];
+                } else if i % 2 == 1 {
+                    ep.ports = vec![ServicePort::new("METRICS-PORT", PortProtocol::Tcp, 9090)];
+                }
+                eps.push(ep);
+            }
+            b.add_service(ServiceRecord::headless(
+                "default",
+                "hl",
+                eps,
+                vec![ServicePort::new("metrics-port", PortProtocol::Tcp, 9090)],
+            ));
+            b.build().expect("headless catalog")
+        };
+
+        let hl_shared = build_headless(false);
+        let hl_distinct = build_headless(true);
+        assert_eq!(hl_shared.srvs.len(), 10);
+        let expected_port_span = hl_shared.ports.first().expect("svc port").name;
+        for srv in &hl_shared.srvs {
+            assert_eq!(srv.port_name, expected_port_span);
+        }
+        assert_eq!(hl_distinct.arena.len() - hl_shared.arena.len(), 10 * 12);
+        assert_eq!(
+            resolve_rcode(
+                &hl_shared,
+                "_metrics-port._tcp.hl.default.svc.cluster.local",
+                RecordType::SRV
+            ),
+            Rcode::NOERROR
+        );
+    }
 }

@@ -724,6 +724,22 @@ pub trait SummaryProvider: Send + Sync + 'static {
     }
 }
 
+/// Populates [`Summary::pods`] with [`SummaryProvider::pod_usage`] for every
+/// pod in `pods` that `summary` does not already cover.
+pub fn populate_pod_usage<P: AsPod>(
+    provider: &dyn SummaryProvider,
+    summary: &mut Summary,
+    pods: &[P],
+) {
+    for p in pods {
+        if let Entry::Vacant(slot) = summary.pods.entry(pod_key(p.pod())) {
+            if let Some(u) = provider.pod_usage(p.pod()) {
+                slot.insert(u);
+            }
+        }
+    }
+}
+
 /// One full sample: [`SummaryProvider::summary`] completed with
 /// [`SummaryProvider::pod_usage`] of every pod in `pods` it did not cover.
 ///
@@ -731,13 +747,7 @@ pub trait SummaryProvider: Send + Sync + 'static {
 /// See [`SummaryProvider::summary`].
 pub fn sample<P: AsPod>(provider: &dyn SummaryProvider, pods: &[P]) -> Result<Summary> {
     let mut s = provider.summary()?;
-    for p in pods {
-        if let Entry::Vacant(slot) = s.pods.entry(pod_key(p.pod())) {
-            if let Some(u) = provider.pod_usage(p.pod()) {
-                slot.insert(u);
-            }
-        }
-    }
+    populate_pod_usage(provider, &mut s, pods);
     Ok(s)
 }
 

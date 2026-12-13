@@ -71,12 +71,13 @@ impl QueueConfig {
     }
 }
 
+const SHRINK_THRESHOLD: usize = 256;
+const SHRINK_TARGET: usize = 64;
+
 struct QueueState<K> {
-    queue: VecDeque<K>,
+    queue: VecDeque<(K, Option<QueueInstant>)>,
     dirty: HashSet<K>,
-    processing: HashSet<K>,
-    queued_at: HashMap<K, QueueInstant>,
-    started_at: HashMap<K, QueueInstant>,
+    processing: HashMap<K, Option<QueueInstant>>,
     shutting_down: bool,
     drain: bool,
     discarded: bool,
@@ -87,12 +88,25 @@ impl<K> QueueState<K> {
         Self {
             queue: VecDeque::new(),
             dirty: HashSet::new(),
-            processing: HashSet::new(),
-            queued_at: HashMap::new(),
-            started_at: HashMap::new(),
+            processing: HashMap::new(),
             shutting_down: false,
             drain: false,
             discarded: false,
+        }
+    }
+}
+
+impl<K: Eq + Hash> QueueState<K> {
+    #[inline]
+    fn shrink_if_empty(&mut self) {
+        if self.queue.is_empty() && self.queue.capacity() > SHRINK_THRESHOLD {
+            self.queue.shrink_to(SHRINK_TARGET);
+        }
+        if self.dirty.is_empty() && self.dirty.capacity() > SHRINK_THRESHOLD {
+            self.dirty.shrink_to(SHRINK_TARGET);
+        }
+        if self.processing.is_empty() && self.processing.capacity() > SHRINK_THRESHOLD {
+            self.processing.shrink_to(SHRINK_TARGET);
         }
     }
 }
@@ -215,13 +229,15 @@ where
             self.inner.metrics.inc_adds();
 
             state.dirty.insert(item.clone());
-            if state.processing.contains(&item) {
+            if state.processing.contains_key(&item) {
                 return;
             }
-            if self.inner.metrics.is_enabled() {
-                state.queued_at.insert(item.clone(), self.inner.clock.now());
-            }
-            state.queue.push_back(item);
+            let queued_at = self
+                .inner
+                .metrics
+                .is_enabled()
+                .then(|| self.inner.clock.now());
+            state.queue.push_back((item, queued_at));
             self.inner.metrics.set_depth(state.queue.len());
             true
         };
@@ -300,7 +316,7 @@ where
             .state
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
-        let Some(item) = state.queue.pop_front() else {
+        let Some((item, queued_at)) = state.queue.pop_front() else {
             return if state.shutting_down {
                 PopOutcome::Shutdown
             } else {
@@ -314,21 +330,25 @@ where
         // Set membership depends only on `Eq`/`Hash`, so dedup is unchanged;
         // the clone fallback keeps it correct even if that invariant breaks.
         let processing_key = state.dirty.take(&item).unwrap_or_else(|| item.clone());
-        state.processing.insert(processing_key);
-        self.inner.stats.gets.fetch_add(1, Ordering::Relaxed);
-        self.inner.metrics.set_depth(state.queue.len());
-
-        if self.inner.metrics.is_enabled() {
+        let started_at = if self.inner.metrics.is_enabled() {
             let now = self.inner.clock.now();
-            if let Some(enqueued_at) = state.queued_at.remove(&item) {
+            if let Some(enqueued_at) = queued_at {
                 self.inner
                     .metrics
                     .observe_queue_duration(now.saturating_duration_since(enqueued_at));
             }
-            state.started_at.insert(item.clone(), now);
-        }
+            Some(now)
+        } else {
+            None
+        };
+        state.processing.insert(processing_key, started_at);
+        self.inner.stats.gets.fetch_add(1, Ordering::Relaxed);
+        self.inner.metrics.set_depth(state.queue.len());
 
         let more = !state.queue.is_empty();
+        if !more {
+            state.shrink_if_empty();
+        }
         PopOutcome::Item(item, more)
     }
 
@@ -343,35 +363,42 @@ where
                 .state
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner);
-            // Take the owned `processing` copy: if `item` was re-added while
-            // processing, that copy is what goes back on the ready deque.
-            let Some(owned) = state.processing.take(item) else {
+            // Remove the owned `processing` entry: if `item` was re-added while
+            // processing, that owned key goes straight back on the ready deque.
+            let Some((owned, started_at)) = state.processing.remove_entry(item) else {
                 return;
             };
             self.inner.stats.dones.fetch_add(1, Ordering::Relaxed);
 
-            if self.inner.metrics.is_enabled() {
-                if let Some(started_at) = state.started_at.remove(item) {
+            let metrics_enabled = self.inner.metrics.is_enabled();
+            let mut now_cache: Option<QueueInstant> = None;
+            if metrics_enabled {
+                if let Some(started_at) = started_at {
                     let now = self.inner.clock.now();
+                    now_cache = Some(now);
                     self.inner
                         .metrics
                         .observe_work_duration(now.saturating_duration_since(started_at));
                 }
             }
 
-            if state.dirty.contains(item) {
-                if self.inner.metrics.is_enabled() {
-                    state
-                        .queued_at
-                        .insert(owned.clone(), self.inner.clock.now());
-                }
-                state.queue.push_back(owned);
+            let res = if state.dirty.contains(item) {
+                let queued_at = if metrics_enabled {
+                    Some(now_cache.unwrap_or_else(|| self.inner.clock.now()))
+                } else {
+                    None
+                };
+                state.queue.push_back((owned, queued_at));
                 self.inner.metrics.set_depth(state.queue.len());
                 (true, false)
             } else {
                 let drained = state.processing.is_empty() && state.queue.is_empty();
                 (false, drained)
+            };
+            if state.processing.is_empty() {
+                state.shrink_if_empty();
             }
+            res
         };
 
         if wake_worker {
@@ -421,7 +448,7 @@ where
             state.discarded = true;
             state.queue.clear();
             state.dirty.clear();
-            state.queued_at.clear();
+            state.shrink_if_empty();
             self.inner.metrics.set_depth(0);
         }
         self.inner.item_notify.notify_waiters();
@@ -659,5 +686,189 @@ where
 {
     fn drop(&mut self) {
         self.complete();
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use core::time::Duration;
+    use std::sync::Arc;
+
+    use rk_metrics::WorkqueueMetrics;
+
+    use super::*;
+    use crate::clock::ManualClock;
+
+    #[test]
+    fn post_burst_drain_shrinks_capacities() {
+        let q = WorkQueue::<usize>::new();
+        let burst = 1_000usize;
+        for i in 0..burst {
+            q.add(i);
+        }
+        {
+            let state = q.inner.state.lock().unwrap();
+            assert!(state.queue.capacity() > SHRINK_THRESHOLD);
+            assert!(state.dirty.capacity() > SHRINK_THRESHOLD);
+        }
+
+        let mut guards = Vec::with_capacity(burst);
+        while let Some(guard) = q.try_get() {
+            guards.push(guard);
+        }
+        assert_eq!(guards.len(), burst);
+        {
+            let state = q.inner.state.lock().unwrap();
+            assert!(state.queue.is_empty());
+            assert!(state.dirty.is_empty());
+            assert!(
+                state.queue.capacity() <= SHRINK_THRESHOLD,
+                "queue capacity should shrink after drain, got {}",
+                state.queue.capacity()
+            );
+            assert!(
+                state.dirty.capacity() <= SHRINK_THRESHOLD,
+                "dirty capacity should shrink after drain, got {}",
+                state.dirty.capacity()
+            );
+            assert!(state.processing.capacity() > SHRINK_THRESHOLD);
+        }
+
+        drop(guards);
+        {
+            let state = q.inner.state.lock().unwrap();
+            assert!(state.processing.is_empty());
+            assert!(
+                state.processing.capacity() <= SHRINK_THRESHOLD,
+                "processing capacity should shrink after drain, got {}",
+                state.processing.capacity()
+            );
+        }
+
+        // Queue continues functioning normally after shrinking.
+        q.add(42);
+        let g = q.try_get().expect("post-shrink pop");
+        assert_eq!(*g, 42);
+        g.done();
+        assert!(q.is_empty());
+        assert_eq!(q.processing_len(), 0);
+    }
+
+    #[test]
+    fn shut_down_and_discard_shrinks_queue_and_dirty() {
+        let q = WorkQueue::<usize>::new();
+        for i in 0..1_000usize {
+            q.add(i);
+        }
+        {
+            let state = q.inner.state.lock().unwrap();
+            assert!(state.queue.capacity() > SHRINK_THRESHOLD);
+            assert!(state.dirty.capacity() > SHRINK_THRESHOLD);
+        }
+
+        q.shut_down_and_discard();
+        let state = q.inner.state.lock().unwrap();
+        assert!(state.queue.is_empty());
+        assert!(state.dirty.is_empty());
+        assert!(state.queue.capacity() <= SHRINK_THRESHOLD);
+        assert!(state.dirty.capacity() <= SHRINK_THRESHOLD);
+    }
+
+    #[test]
+    fn metrics_accuracy_queue_and_work_duration_including_redirty() {
+        let clock = ManualClock::paused();
+        let registry = Arc::new(WorkqueueMetrics::new());
+        let sink = QueueMetricsSink::with_registry(Arc::clone(&registry), "unit_queue");
+        let cfg = QueueConfig::new()
+            .with_name("unit_queue")
+            .with_clock(QueueClock::Manual(Arc::clone(&clock)))
+            .with_metrics(sink);
+        let q = WorkQueue::<&'static str>::with_config(cfg).expect("queue");
+        let handle = registry.register_queue("unit_queue").expect("series");
+
+        // Initial add -> wait 25ms in queue -> dequeue.
+        q.add("default/pod-a");
+        assert_eq!(registry.adds_total.get_by_id(handle.adds).unwrap().get(), 1);
+        assert_eq!(registry.depth.get_by_id(handle.depth).unwrap().get(), 1);
+
+        clock.advance(Duration::from_millis(25));
+        let g1 = q.try_get().expect("first pop");
+        assert_eq!(*g1, "default/pod-a");
+        assert_eq!(registry.depth.get_by_id(handle.depth).unwrap().get(), 0);
+        let qd1 = registry
+            .queue_duration_seconds
+            .get_by_id(handle.queue_duration)
+            .unwrap()
+            .snapshot();
+        assert_eq!(qd1.count, 1);
+        assert_eq!(qd1.sum_fixed, 25_000_000);
+
+        // Re-dirty while processing (coalesced second add) -> work 75ms -> done.
+        q.add("default/pod-a");
+        q.add("default/pod-a");
+        assert_eq!(registry.adds_total.get_by_id(handle.adds).unwrap().get(), 2);
+        assert_eq!(registry.depth.get_by_id(handle.depth).unwrap().get(), 0);
+
+        clock.advance(Duration::from_millis(75));
+        g1.done();
+        assert_eq!(registry.depth.get_by_id(handle.depth).unwrap().get(), 1);
+        let wd1 = registry
+            .work_duration_seconds
+            .get_by_id(handle.work_duration)
+            .unwrap()
+            .snapshot();
+        assert_eq!(wd1.count, 1);
+        assert_eq!(wd1.sum_fixed, 75_000_000);
+
+        // Re-enqueued item waits 40ms in queue, then works 60ms.
+        clock.advance(Duration::from_millis(40));
+        let g2 = q.try_get().expect("re-enqueued pop");
+        assert_eq!(*g2, "default/pod-a");
+        assert_eq!(registry.depth.get_by_id(handle.depth).unwrap().get(), 0);
+        let qd2 = registry
+            .queue_duration_seconds
+            .get_by_id(handle.queue_duration)
+            .unwrap()
+            .snapshot();
+        assert_eq!(qd2.count, 2);
+        assert_eq!(qd2.sum_fixed, 65_000_000);
+
+        clock.advance(Duration::from_millis(60));
+        g2.done();
+        let wd2 = registry
+            .work_duration_seconds
+            .get_by_id(handle.work_duration)
+            .unwrap()
+            .snapshot();
+        assert_eq!(wd2.count, 2);
+        assert_eq!(wd2.sum_fixed, 135_000_000);
+        assert_eq!(registry.depth.get_by_id(handle.depth).unwrap().get(), 0);
+    }
+
+    #[test]
+    fn metrics_disabled_stores_no_timestamps() {
+        let clock = ManualClock::paused();
+        let q_disabled = WorkQueue::<&'static str>::with_config(
+            QueueConfig::new().with_clock(QueueClock::Manual(clock)),
+        )
+        .expect("disabled queue");
+        q_disabled.add("k");
+        {
+            let state = q_disabled.inner.state.lock().unwrap();
+            assert_eq!(state.queue.front().map(|(_, ts)| *ts), Some(None));
+        }
+        let gd = q_disabled.try_get().expect("pop");
+        {
+            let state = q_disabled.inner.state.lock().unwrap();
+            assert_eq!(state.processing.get("k"), Some(&None));
+        }
+        gd.done();
+        let stats = q_disabled.stats();
+        assert_eq!(stats.adds, 1);
+        assert_eq!(stats.gets, 1);
+        assert_eq!(stats.dones, 1);
+        assert_eq!(stats.depth, 0);
+        assert_eq!(stats.in_flight, 0);
     }
 }

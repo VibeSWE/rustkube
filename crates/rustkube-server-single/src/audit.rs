@@ -4,6 +4,7 @@
 //! duration, plus `rk-metrics` apiserver counters and file-write failure tracking.
 
 use core::future::Future;
+use std::borrow::Cow;
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write as _};
@@ -128,6 +129,169 @@ impl AuditAccessReview {
     }
 }
 
+/// Interns well-known Kubernetes/HTTP verbs to static slices so neither
+/// disabled-audit metrics capture nor the `--audit-ring` allocates per request.
+fn intern_verb(s: &str) -> Cow<'static, str> {
+    match s {
+        "" => Cow::Borrowed(""),
+        "get" => Cow::Borrowed("get"),
+        "list" => Cow::Borrowed("list"),
+        "watch" => Cow::Borrowed("watch"),
+        "create" => Cow::Borrowed("create"),
+        "update" => Cow::Borrowed("update"),
+        "patch" => Cow::Borrowed("patch"),
+        "delete" => Cow::Borrowed("delete"),
+        "deletecollection" => Cow::Borrowed("deletecollection"),
+        "head" => Cow::Borrowed("head"),
+        "options" => Cow::Borrowed("options"),
+        "post" => Cow::Borrowed("post"),
+        "put" => Cow::Borrowed("put"),
+        "proxy" => Cow::Borrowed("proxy"),
+        "impersonate" => Cow::Borrowed("impersonate"),
+        "impersonate:user-info" => Cow::Borrowed("impersonate:user-info"),
+        "impersonate:serviceaccount" => Cow::Borrowed("impersonate:serviceaccount"),
+        "impersonate:arbitrary-node" => Cow::Borrowed("impersonate:arbitrary-node"),
+        "impersonate:associated-node" => Cow::Borrowed("impersonate:associated-node"),
+        "escalate" => Cow::Borrowed("escalate"),
+        "bind" => Cow::Borrowed("bind"),
+        "approve" => Cow::Borrowed("approve"),
+        "sign" => Cow::Borrowed("sign"),
+        other => Cow::Owned(other.to_owned()),
+    }
+}
+
+fn intern_api_group(s: &str) -> Cow<'static, str> {
+    match s {
+        "" => Cow::Borrowed(""),
+        "apps" => Cow::Borrowed("apps"),
+        "batch" => Cow::Borrowed("batch"),
+        "autoscaling" => Cow::Borrowed("autoscaling"),
+        "policy" => Cow::Borrowed("policy"),
+        "networking.k8s.io" => Cow::Borrowed("networking.k8s.io"),
+        "discovery.k8s.io" => Cow::Borrowed("discovery.k8s.io"),
+        "rbac.authorization.k8s.io" => Cow::Borrowed("rbac.authorization.k8s.io"),
+        "coordination.k8s.io" => Cow::Borrowed("coordination.k8s.io"),
+        "storage.k8s.io" => Cow::Borrowed("storage.k8s.io"),
+        "resource.k8s.io" => Cow::Borrowed("resource.k8s.io"),
+        "admissionregistration.k8s.io" => Cow::Borrowed("admissionregistration.k8s.io"),
+        "apiextensions.k8s.io" => Cow::Borrowed("apiextensions.k8s.io"),
+        "apiregistration.k8s.io" => Cow::Borrowed("apiregistration.k8s.io"),
+        "authentication.k8s.io" => Cow::Borrowed("authentication.k8s.io"),
+        "authorization.k8s.io" => Cow::Borrowed("authorization.k8s.io"),
+        "certificates.k8s.io" => Cow::Borrowed("certificates.k8s.io"),
+        "events.k8s.io" => Cow::Borrowed("events.k8s.io"),
+        "flowcontrol.apiserver.k8s.io" => Cow::Borrowed("flowcontrol.apiserver.k8s.io"),
+        "metrics.k8s.io" => Cow::Borrowed("metrics.k8s.io"),
+        "node.k8s.io" => Cow::Borrowed("node.k8s.io"),
+        "scheduling.k8s.io" => Cow::Borrowed("scheduling.k8s.io"),
+        "storagemigration.k8s.io" => Cow::Borrowed("storagemigration.k8s.io"),
+        other => Cow::Owned(other.to_owned()),
+    }
+}
+
+fn intern_api_version(s: &str) -> Cow<'static, str> {
+    match s {
+        "" => Cow::Borrowed(""),
+        "v1" => Cow::Borrowed("v1"),
+        "v1beta1" => Cow::Borrowed("v1beta1"),
+        "v1beta2" => Cow::Borrowed("v1beta2"),
+        "v1alpha1" => Cow::Borrowed("v1alpha1"),
+        "v2" => Cow::Borrowed("v2"),
+        other => Cow::Owned(other.to_owned()),
+    }
+}
+
+fn intern_resource(s: &str) -> Cow<'static, str> {
+    match s {
+        "" => Cow::Borrowed(""),
+        "pods" => Cow::Borrowed("pods"),
+        "nodes" => Cow::Borrowed("nodes"),
+        "namespaces" => Cow::Borrowed("namespaces"),
+        "services" => Cow::Borrowed("services"),
+        "endpoints" => Cow::Borrowed("endpoints"),
+        "endpointslices" => Cow::Borrowed("endpointslices"),
+        "events" => Cow::Borrowed("events"),
+        "leases" => Cow::Borrowed("leases"),
+        "configmaps" => Cow::Borrowed("configmaps"),
+        "secrets" => Cow::Borrowed("secrets"),
+        "serviceaccounts" => Cow::Borrowed("serviceaccounts"),
+        "persistentvolumes" => Cow::Borrowed("persistentvolumes"),
+        "persistentvolumeclaims" => Cow::Borrowed("persistentvolumeclaims"),
+        "deployments" => Cow::Borrowed("deployments"),
+        "replicasets" => Cow::Borrowed("replicasets"),
+        "daemonsets" => Cow::Borrowed("daemonsets"),
+        "statefulsets" => Cow::Borrowed("statefulsets"),
+        "jobs" => Cow::Borrowed("jobs"),
+        "cronjobs" => Cow::Borrowed("cronjobs"),
+        "horizontalpodautoscalers" => Cow::Borrowed("horizontalpodautoscalers"),
+        "poddisruptionbudgets" => Cow::Borrowed("poddisruptionbudgets"),
+        "roles" => Cow::Borrowed("roles"),
+        "rolebindings" => Cow::Borrowed("rolebindings"),
+        "clusterroles" => Cow::Borrowed("clusterroles"),
+        "clusterrolebindings" => Cow::Borrowed("clusterrolebindings"),
+        "storageclasses" => Cow::Borrowed("storageclasses"),
+        "csinodes" => Cow::Borrowed("csinodes"),
+        "csidrivers" => Cow::Borrowed("csidrivers"),
+        "volumeattachments" => Cow::Borrowed("volumeattachments"),
+        "volumeattributesclasses" => Cow::Borrowed("volumeattributesclasses"),
+        "resourceclaims" => Cow::Borrowed("resourceclaims"),
+        "resourceclaimtemplates" => Cow::Borrowed("resourceclaimtemplates"),
+        "resourceslices" => Cow::Borrowed("resourceslices"),
+        "deviceclasses" => Cow::Borrowed("deviceclasses"),
+        "devicetaintrules" => Cow::Borrowed("devicetaintrules"),
+        "customresourcedefinitions" => Cow::Borrowed("customresourcedefinitions"),
+        "apiservices" => Cow::Borrowed("apiservices"),
+        "servicecidrs" => Cow::Borrowed("servicecidrs"),
+        "ipaddresses" => Cow::Borrowed("ipaddresses"),
+        "ingresses" => Cow::Borrowed("ingresses"),
+        "ingressclasses" => Cow::Borrowed("ingressclasses"),
+        "networkpolicies" => Cow::Borrowed("networkpolicies"),
+        "limitranges" => Cow::Borrowed("limitranges"),
+        "resourcequotas" => Cow::Borrowed("resourcequotas"),
+        "priorityclasses" => Cow::Borrowed("priorityclasses"),
+        "runtimeclasses" => Cow::Borrowed("runtimeclasses"),
+        "certificatesigningrequests" => Cow::Borrowed("certificatesigningrequests"),
+        "validatingwebhookconfigurations" => Cow::Borrowed("validatingwebhookconfigurations"),
+        "mutatingwebhookconfigurations" => Cow::Borrowed("mutatingwebhookconfigurations"),
+        "validatingadmissionpolicies" => Cow::Borrowed("validatingadmissionpolicies"),
+        "validatingadmissionpolicybindings" => Cow::Borrowed("validatingadmissionpolicybindings"),
+        "flowschemas" => Cow::Borrowed("flowschemas"),
+        "prioritylevelconfigurations" => Cow::Borrowed("prioritylevelconfigurations"),
+        "subjectaccessreviews" => Cow::Borrowed("subjectaccessreviews"),
+        "localsubjectaccessreviews" => Cow::Borrowed("localsubjectaccessreviews"),
+        "selfsubjectaccessreviews" => Cow::Borrowed("selfsubjectaccessreviews"),
+        "selfsubjectrulesreviews" => Cow::Borrowed("selfsubjectrulesreviews"),
+        "tokenreviews" => Cow::Borrowed("tokenreviews"),
+        "controllerrevisions" => Cow::Borrowed("controllerrevisions"),
+        "replicationcontrollers" => Cow::Borrowed("replicationcontrollers"),
+        "podtemplates" => Cow::Borrowed("podtemplates"),
+        "componentstatuses" => Cow::Borrowed("componentstatuses"),
+        "storagemigrations" => Cow::Borrowed("storagemigrations"),
+        other => Cow::Owned(other.to_owned()),
+    }
+}
+
+fn intern_subresource(s: &str) -> Cow<'static, str> {
+    match s {
+        "" => Cow::Borrowed(""),
+        "status" => Cow::Borrowed("status"),
+        "scale" => Cow::Borrowed("scale"),
+        "binding" => Cow::Borrowed("binding"),
+        "finalizers" => Cow::Borrowed("finalizers"),
+        "token" => Cow::Borrowed("token"),
+        "approval" => Cow::Borrowed("approval"),
+        "eviction" => Cow::Borrowed("eviction"),
+        "log" => Cow::Borrowed("log"),
+        "exec" => Cow::Borrowed("exec"),
+        "attach" => Cow::Borrowed("attach"),
+        "portforward" => Cow::Borrowed("portforward"),
+        "proxy" => Cow::Borrowed("proxy"),
+        "ephemeralcontainers" => Cow::Borrowed("ephemeralcontainers"),
+        "resize" => Cow::Borrowed("resize"),
+        other => Cow::Owned(other.to_owned()),
+    }
+}
+
 /// One structured audit record captured on completion of an API or non-resource
 /// request (HTTPS or `Loopback`).
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -149,17 +313,17 @@ pub struct AuditRecord {
     /// `node-name`, `node-uid`, `credential-id`).
     pub extra: BTreeMap<String, Vec<String>>,
     /// Kubernetes verb (`get`, `list`, `watch`, `create`, `update`, `patch`, `delete`, …).
-    pub verb: String,
+    pub verb: Cow<'static, str>,
     /// `true` for Kubernetes resource requests, `false` for non-resource paths.
     pub resource_request: bool,
     /// API group (`""` for core v1).
-    pub api_group: String,
+    pub api_group: Cow<'static, str>,
     /// API version (`"v1"`, `"v1beta1"`, `""` for non-resource).
-    pub api_version: String,
+    pub api_version: Cow<'static, str>,
     /// Plural resource name (`pods`, `nodes`, `leases`, …).
-    pub resource: String,
+    pub resource: Cow<'static, str>,
     /// Optional subresource (`status`, `binding`, …).
-    pub subresource: String,
+    pub subresource: Cow<'static, str>,
     /// Namespace (`""` for cluster-scoped or all-namespace requests).
     pub namespace: String,
     /// Object name (`""` for collections).
@@ -193,7 +357,7 @@ pub struct AuditRecord {
     /// KEP-5284 constrained impersonation verb (`"impersonate:user-info"`,
     /// `"impersonate:serviceaccount"`, `"impersonate:arbitrary-node"`,
     /// `"impersonate:associated-node"`, or `""` for non-impersonated / legacy).
-    pub impersonation_constraint: String,
+    pub impersonation_constraint: Cow<'static, str>,
 }
 
 impl AuditRecord {
@@ -246,7 +410,7 @@ impl AuditRecord {
             if !self.api_version.is_empty() {
                 obj.insert(
                     "apiVersion".to_owned(),
-                    serde_json::Value::String(self.api_version.clone()),
+                    serde_json::Value::String(self.api_version.as_ref().to_owned()),
                 );
             }
             if !self.field_selector.is_empty() {
@@ -352,14 +516,14 @@ pub(crate) struct CapturedAuthz {
     pub(crate) uid: String,
     pub(crate) groups: Vec<String>,
     pub(crate) extra: BTreeMap<String, Vec<String>>,
-    pub(crate) verb: String,
+    pub(crate) verb: Cow<'static, str>,
     pub(crate) resource_request: bool,
-    pub(crate) api_group: String,
-    pub(crate) api_version: String,
-    pub(crate) resource: String,
-    pub(crate) subresource: String,
-    pub(crate) namespace: String,
-    pub(crate) name: String,
+    pub(crate) api_group: Cow<'static, str>,
+    pub(crate) api_version: Cow<'static, str>,
+    pub(crate) resource: Cow<'static, str>,
+    pub(crate) subresource: Cow<'static, str>,
+    pub(crate) namespace: Cow<'static, str>,
+    pub(crate) name: Cow<'static, str>,
     pub(crate) path: String,
     pub(crate) field_selector: String,
     pub(crate) label_selector: String,
@@ -394,6 +558,22 @@ impl CapturedAuthz {
         full: bool,
     ) -> Self {
         let audit_only = |s: &str| if full { s.to_owned() } else { String::new() };
+        // Metrics only check whether `namespace` / `name` are non-empty to
+        // classify `RequestScope`, so disabled-audit capture borrows a static
+        // sentinel with zero heap allocations.
+        let scope_cow = |s: &str| -> Cow<'static, str> {
+            if full {
+                if s.is_empty() {
+                    Cow::Borrowed("")
+                } else {
+                    Cow::Owned(s.to_owned())
+                }
+            } else if s.is_empty() {
+                Cow::Borrowed("")
+            } else {
+                Cow::Borrowed("_")
+            }
+        };
         Self {
             username: audit_only(attrs.identity.username.as_str()),
             uid: audit_only(attrs.identity.uid.as_str()),
@@ -407,14 +587,14 @@ impl CapturedAuthz {
             } else {
                 BTreeMap::new()
             },
-            verb: attrs.verb.to_owned(),
+            verb: intern_verb(attrs.verb),
             resource_request: attrs.resource_request,
-            api_group: attrs.api_group.to_owned(),
-            api_version: attrs.api_version.to_owned(),
-            resource: attrs.resource.to_owned(),
-            subresource: attrs.subresource.to_owned(),
-            namespace: attrs.namespace.to_owned(),
-            name: attrs.name.to_owned(),
+            api_group: intern_api_group(attrs.api_group),
+            api_version: intern_api_version(attrs.api_version),
+            resource: intern_resource(attrs.resource),
+            subresource: intern_subresource(attrs.subresource),
+            namespace: scope_cow(attrs.namespace),
+            name: scope_cow(attrs.name),
             path: audit_only(attrs.path),
             field_selector: audit_only(attrs.field_selector),
             label_selector: audit_only(attrs.label_selector),
@@ -481,9 +661,7 @@ pub(crate) async fn scope_audit_capture<F: Future>(
         authz: Mutex::new(None),
     });
     if !full {
-        let out = REQUEST_AUTHZ_CAPTURE
-            .scope(Arc::clone(&slot), Box::pin(fut))
-            .await;
+        let out = REQUEST_AUTHZ_CAPTURE.scope(Arc::clone(&slot), fut).await;
         let authz = slot
             .authz
             .lock()
@@ -497,12 +675,17 @@ pub(crate) async fn scope_audit_capture<F: Future>(
             },
         );
     }
+    Box::pin(scope_audit_capture_full(slot, fut)).await
+}
+
+async fn scope_audit_capture_full<F: Future>(
+    slot: Arc<CaptureSlot>,
+    fut: F,
+) -> (F::Output, AuditCapture) {
     let ((out, impersonation), raw_annotations) = REQUEST_AUTHZ_CAPTURE
         .scope(
             Arc::clone(&slot),
-            Box::pin(rk_apiserver::scope_audit_annotations(
-                rk_apiserver::scope_impersonation_audit(fut),
-            )),
+            rk_apiserver::scope_audit_annotations(rk_apiserver::scope_impersonation_audit(fut)),
         )
         .await;
     let authz = slot
@@ -603,7 +786,7 @@ fn capture_access_review_if_scoped(attrs: &AuthzAttributes<'_>, allowed: bool) {
             && existing.verb == "create"
             && existing.api_group == "authorization.k8s.io"
             && existing.subresource.is_empty()
-            && ACCESS_REVIEW_RESOURCES.contains(&existing.resource.as_str())
+            && ACCESS_REVIEW_RESOURCES.contains(&existing.resource.as_ref())
             && existing.decision == AuditDecision::Allow;
         let is_outer_request = attrs.resource_request
             && attrs.verb == "create"
@@ -753,12 +936,12 @@ impl AuditSink {
             uid: item.uid,
             groups: item.groups,
             extra: item.extra,
-            verb: item.verb,
+            verb: intern_verb(&item.verb),
             resource_request: item.resource_request,
-            api_group: item.api_group,
-            api_version: item.api_version,
-            resource: item.resource,
-            subresource: item.subresource,
+            api_group: intern_api_group(&item.api_group),
+            api_version: intern_api_version(&item.api_version),
+            resource: intern_resource(&item.resource),
+            subresource: intern_subresource(&item.subresource),
             namespace: item.namespace,
             name: item.name,
             path: item.path,
@@ -771,7 +954,7 @@ impl AuditSink {
             access_review: item.access_review,
             annotations: item.annotations,
             impersonated_user: item.impersonated_user,
-            impersonation_constraint: item.impersonation_constraint,
+            impersonation_constraint: intern_verb(&item.impersonation_constraint),
         };
 
         let mut write_err_msg: Option<String> = None;
@@ -805,6 +988,42 @@ impl AuditSink {
         }
     }
 
+    /// Fast metrics-only path when [`Self::enabled`] is `false`: increments
+    /// [`Self::total_events`] and records `apiserver_request_*` metrics from
+    /// borrowed slices without constructing [`AuditCompletion`] or [`AuditRecord`].
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn record_disabled_metrics(
+        &self,
+        resource_request: bool,
+        verb: &str,
+        api_group: &str,
+        api_version: &str,
+        resource: &str,
+        subresource: &str,
+        namespace: &str,
+        name: &str,
+        status_code: u16,
+        duration: Duration,
+        dry_run: &'static str,
+        excluded: Option<Duration>,
+    ) {
+        self.seq.fetch_add(1, Ordering::AcqRel);
+        record_request_metrics_raw(
+            resource_request,
+            verb,
+            api_group,
+            api_version,
+            resource,
+            subresource,
+            namespace,
+            name,
+            status_code,
+            duration,
+            dry_run,
+            excluded,
+        );
+    }
+
     /// Records a standalone authorization evaluation (used when
     /// [`AuditingAuthorizer`] is invoked outside a tracked HTTPS/Loopback scope).
     pub fn record_authz(&self, attrs: &AuthzAttributes<'_>, decision: &Decision) {
@@ -813,20 +1032,37 @@ impl AuditSink {
             Decision::Deny(why) if self.enabled => (AuditDecision::Deny, 403, why.clone()),
             Decision::Deny(_) => (AuditDecision::Deny, 403, String::new()),
         };
-        let c = CapturedAuthz::from_attrs(attrs, dec, reason, self.enabled);
+        if !self.enabled {
+            self.record_disabled_metrics(
+                attrs.resource_request,
+                attrs.verb,
+                attrs.api_group,
+                attrs.api_version,
+                attrs.resource,
+                attrs.subresource,
+                attrs.namespace,
+                attrs.name,
+                status_code,
+                Duration::ZERO,
+                "",
+                None,
+            );
+            return;
+        }
+        let c = CapturedAuthz::from_attrs(attrs, dec, reason, true);
         self.record_completion(AuditCompletion {
             username: c.username,
             uid: c.uid,
             groups: c.groups,
             extra: c.extra,
-            verb: c.verb,
+            verb: c.verb.into_owned(),
             resource_request: c.resource_request,
-            api_group: c.api_group,
-            api_version: c.api_version,
-            resource: c.resource,
-            subresource: c.subresource,
-            namespace: c.namespace,
-            name: c.name,
+            api_group: c.api_group.into_owned(),
+            api_version: c.api_version.into_owned(),
+            resource: c.resource.into_owned(),
+            subresource: c.subresource.into_owned(),
+            namespace: c.namespace.into_owned(),
+            name: c.name.into_owned(),
             path: c.path,
             field_selector: c.field_selector,
             label_selector: c.label_selector,
@@ -896,26 +1132,46 @@ fn request_scope(resource_request: bool, name: &str, verb: &str, namespace: &str
 /// for one completed request (labels from verb, group, resource-request flag,
 /// resource, subresource and the name/namespace scope; real code + latency).
 fn record_request_metrics(item: &AuditCompletion, dry_run: &str, excluded: Option<Duration>) {
-    let scope = request_scope(
+    record_request_metrics_raw(
         item.resource_request,
-        &item.name,
         &item.verb,
-        &item.namespace,
-    );
-    let labels = ApiRequestLabels::new(
-        map_verb(&item.verb),
         &item.api_group,
         &item.api_version,
         &item.resource,
-        scope,
-    )
-    .with_subresource(&item.subresource)
-    .with_dry_run(dry_run);
+        &item.subresource,
+        &item.namespace,
+        &item.name,
+        item.status_code,
+        item.duration,
+        dry_run,
+        excluded,
+    );
+}
+
+#[allow(clippy::too_many_arguments)]
+fn record_request_metrics_raw(
+    resource_request: bool,
+    verb: &str,
+    api_group: &str,
+    api_version: &str,
+    resource: &str,
+    subresource: &str,
+    namespace: &str,
+    name: &str,
+    status_code: u16,
+    duration: Duration,
+    dry_run: &str,
+    excluded: Option<Duration>,
+) {
+    let scope = request_scope(resource_request, name, verb, namespace);
+    let labels = ApiRequestLabels::new(map_verb(verb), api_group, api_version, resource, scope)
+        .with_subresource(subresource)
+        .with_dry_run(dry_run);
     let metrics = rk_metrics::global().apiserver();
     if let Some(wait) = excluded {
-        metrics.observe_request_sli(labels, item.duration, wait);
+        metrics.observe_request_sli(labels, duration, wait);
     }
-    metrics.record_request(labels, HttpCode::from_u16(item.status_code), item.duration);
+    metrics.record_request(labels, HttpCode::from_u16(status_code), duration);
 }
 
 fn map_verb(verb: &str) -> ApiVerb {
@@ -1038,27 +1294,94 @@ impl<S: KvStore> AuditingLoopback<S> {
     where
         F: Future<Output = Result<T, ClientError>>,
     {
+        let enabled = self.sink.enabled();
         let started = Instant::now();
-        let (res, captured) = Box::pin(scope_audit_capture(
-            self.sink.enabled(),
-            started,
-            Box::pin(fut),
-        ))
-        .await;
-        let duration = started.elapsed();
+        // One Box::pin keeps `AuditingLoopback` futures well under `clippy::large_futures`
+        // (4096 B) while avoiding the inner two heap pins previously paid per loopback call.
+        let (res, captured) = Box::pin(scope_audit_capture(enabled, started, fut)).await;
+        self.finish_audited(
+            enabled,
+            ctx,
+            verb,
+            api_group,
+            resource,
+            subresource,
+            namespace,
+            name,
+            ok_code,
+            started.elapsed(),
+            res.as_ref().err(),
+            captured,
+        );
+        res
+    }
 
-        let (status_code, err_reason) = match &res {
-            Ok(_) => (ok_code, String::new()),
-            Err(e) => (
+    #[allow(clippy::too_many_arguments)]
+    fn finish_audited(
+        &self,
+        enabled: bool,
+        ctx: &RequestContext,
+        verb: &str,
+        api_group: &str,
+        resource: &str,
+        subresource: &str,
+        namespace: &str,
+        name: &str,
+        ok_code: u16,
+        duration: Duration,
+        err: Option<&ClientError>,
+        captured: AuditCapture,
+    ) {
+        let (status_code, err_reason) = match err {
+            None => (ok_code, String::new()),
+            Some(e) => (
                 e.status_code()
                     .and_then(|c| u16::try_from(c).ok())
                     .unwrap_or(500),
-                e.to_string(),
+                if enabled {
+                    e.to_string()
+                } else {
+                    String::new()
+                },
             ),
         };
 
+        if !enabled {
+            match captured.authz {
+                Some(c) => self.sink.record_disabled_metrics(
+                    c.resource_request,
+                    &c.verb,
+                    &c.api_group,
+                    &c.api_version,
+                    &c.resource,
+                    &c.subresource,
+                    &c.namespace,
+                    &c.name,
+                    status_code,
+                    duration,
+                    "",
+                    None,
+                ),
+                None => self.sink.record_disabled_metrics(
+                    true,
+                    verb,
+                    api_group,
+                    "",
+                    resource,
+                    subresource,
+                    namespace,
+                    name,
+                    status_code,
+                    duration,
+                    "",
+                    None,
+                ),
+            }
+            return;
+        }
+
         let completion = Self::build_completion(
-            self.sink.enabled(),
+            enabled,
             ctx,
             verb,
             api_group,
@@ -1072,7 +1395,6 @@ impl<S: KvStore> AuditingLoopback<S> {
             captured,
         );
         self.sink.record_completion(completion);
-        res
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1134,14 +1456,14 @@ impl<S: KvStore> AuditingLoopback<S> {
                     uid,
                     groups,
                     extra,
-                    verb: c.verb,
+                    verb: c.verb.into_owned(),
                     resource_request: c.resource_request,
-                    api_group: c.api_group,
-                    api_version: c.api_version,
-                    resource: c.resource,
-                    subresource: c.subresource,
-                    namespace: c.namespace,
-                    name: c.name,
+                    api_group: c.api_group.into_owned(),
+                    api_version: c.api_version.into_owned(),
+                    resource: c.resource.into_owned(),
+                    subresource: c.subresource.into_owned(),
+                    namespace: c.namespace.into_owned(),
+                    name: c.name.into_owned(),
                     path: c.path,
                     field_selector: c.field_selector,
                     label_selector: c.label_selector,
@@ -1889,14 +2211,14 @@ mod tests {
             uid: c.uid,
             groups: c.groups,
             extra: c.extra,
-            verb: c.verb,
+            verb: c.verb.into_owned(),
             resource_request: c.resource_request,
-            api_group: c.api_group,
-            api_version: c.api_version,
-            resource: c.resource,
-            subresource: c.subresource,
-            namespace: c.namespace,
-            name: c.name,
+            api_group: c.api_group.into_owned(),
+            api_version: c.api_version.into_owned(),
+            resource: c.resource.into_owned(),
+            subresource: c.subresource.into_owned(),
+            namespace: c.namespace.into_owned(),
+            name: c.name.into_owned(),
             path: c.path,
             field_selector: c.field_selector,
             label_selector: c.label_selector,
@@ -2157,27 +2479,37 @@ mod tests {
         let on_capture = drive_probe(&on, "auditprobeson").await;
         let off_capture = drive_probe(&off, "auditprobesoff").await;
 
-        // Label-bearing fields are identical; audit-only fields are not cloned.
+        // Label-bearing fields match; built-in strings and scope sentinels borrow
+        // statically with zero heap allocations when auditing is disabled.
         assert_eq!(
             (
-                off_capture.verb.as_str(),
+                off_capture.verb.as_ref(),
                 off_capture.resource_request,
-                off_capture.api_group.as_str(),
-                off_capture.subresource.as_str(),
-                off_capture.namespace.as_str(),
-                off_capture.name.as_str(),
+                off_capture.api_group.as_ref(),
+                off_capture.subresource.as_ref(),
+                off_capture.namespace.is_empty(),
+                off_capture.name.is_empty(),
                 off_capture.decision,
             ),
             (
-                on_capture.verb.as_str(),
+                on_capture.verb.as_ref(),
                 on_capture.resource_request,
-                on_capture.api_group.as_str(),
-                on_capture.subresource.as_str(),
-                on_capture.namespace.as_str(),
-                on_capture.name.as_str(),
+                on_capture.api_group.as_ref(),
+                on_capture.subresource.as_ref(),
+                on_capture.namespace.is_empty(),
+                on_capture.name.is_empty(),
                 on_capture.decision,
             )
         );
+        assert!(matches!(off_capture.verb, Cow::Borrowed("list")));
+        assert!(matches!(
+            off_capture.api_group,
+            Cow::Borrowed("metrics.k8s.io")
+        ));
+        assert!(matches!(off_capture.api_version, Cow::Borrowed("v1beta1")));
+        assert!(matches!(off_capture.subresource, Cow::Borrowed("status")));
+        assert!(matches!(off_capture.namespace, Cow::Borrowed("_")));
+        assert!(matches!(off_capture.name, Cow::Borrowed("_")));
         assert_eq!(on_capture.username, FORWARDED);
         assert_eq!(on_capture.label_selector, "app=probe");
         assert!(off_capture.username.is_empty() && off_capture.groups.is_empty());

@@ -5,6 +5,7 @@
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 
 use proptest::prelude::*;
 use rk_api_core::{ClientIPConfig, Service, ServicePort, ServiceSpec, SessionAffinityConfig};
@@ -949,7 +950,7 @@ fn p1_source_ranges_cluster_cidrs_nodeport_addrs_local_drop_and_priorities() {
 fn p1_chunked_4096_elements_and_staged_complete_batch_splitting() {
     use rk_proxy_nft::{
         DEFAULT_MAX_NETLINK_DATAGRAM_BYTES, NFT_MSG_NEWSETELEM, NftTransaction, SetElem,
-        SetElemData, split_transaction_into_batches,
+        SetElemData, SmallKey, split_transaction_into_batches,
     };
 
     let mut elems = Vec::with_capacity(4096);
@@ -961,7 +962,7 @@ fn p1_chunked_4096_elements_and_staged_complete_batch_splitting() {
             u8::try_from(idx & 0xff).expect("b3"),
         );
         elems.push(SetElem {
-            key: idx.to_ne_bytes().to_vec(),
+            key: SmallKey::from(idx.to_ne_bytes()),
             data: SetElemData::Value(encode_endpoint_v4(ip, 8080).to_vec()),
         });
     }
@@ -969,7 +970,7 @@ fn p1_chunked_4096_elements_and_staged_complete_batch_splitting() {
     let mut txn = NftTransaction::new();
     txn.push(NftOp::AddSetElems {
         family: NFPROTO_INET,
-        table: RUSTKUBE_TABLE.to_owned(),
+        table: Arc::from(RUSTKUBE_TABLE),
         set: "ep_big".to_owned(),
         elems,
     });
@@ -1594,7 +1595,7 @@ fn r3_p1_4_p1_6_external_cluster_always_masqs_and_local_plus_internal_local_rout
     let lb_rule = st
         .services
         .values()
-        .find(|r| r.id.name == "lb-both-local")
+        .find(|r| &*r.id.name == "lb-both-local")
         .expect("lb-both-local rule");
     assert!(lb_rule.internal_endpoints.is_empty());
     assert!(lb_rule.external_endpoints.is_empty());
@@ -2440,8 +2441,8 @@ fn r4_p1_9b_large_incremental_update_pairs_delete_and_insert_atomically_per_vip(
 
     for (idx, rec) in inc_batches.iter().enumerate() {
         assert!(rec.wire.len() <= max_dgram);
-        let mut deleted_vips: BTreeSet<Vec<u8>> = BTreeSet::new();
-        let mut added_vips: BTreeSet<Vec<u8>> = BTreeSet::new();
+        let mut deleted_vips: BTreeSet<rk_proxy_nft::SmallKey> = BTreeSet::new();
+        let mut added_vips: BTreeSet<rk_proxy_nft::SmallKey> = BTreeSet::new();
         for op in &rec.transaction.ops {
             match op {
                 NftOp::DeleteSetElems { set, keys, .. } if set == &vmap_name => {
@@ -3157,17 +3158,17 @@ fn r5_p1_9a_p1_9b_oversized_indivisible_cutover_group_rejected_before_any_send()
     let oversized_group = CutoverGroup::new(vec![
         NftOp::FlushChain {
             family: NFPROTO_INET,
-            table: RUSTKUBE_TABLE.to_owned(),
+            table: Arc::from(RUSTKUBE_TABLE),
             chain: "prerouting".to_owned(),
         },
         NftOp::FlushChain {
             family: NFPROTO_INET,
-            table: RUSTKUBE_TABLE.to_owned(),
+            table: Arc::from(RUSTKUBE_TABLE),
             chain: "output".to_owned(),
         },
         NftOp::FlushChain {
             family: NFPROTO_INET,
-            table: RUSTKUBE_TABLE.to_owned(),
+            table: Arc::from(RUSTKUBE_TABLE),
             chain: "postrouting".to_owned(),
         },
     ]);
@@ -4723,12 +4724,12 @@ fn r7_p1_1_cleanup_enoent_verifies_after_last_enoent_and_survives_transient_inve
                 let mut del = NftTransaction::new();
                 del.push(NftOp::FlushChain {
                     family: NFPROTO_INET,
-                    table: RUSTKUBE_TABLE.to_owned(),
+                    table: Arc::from(RUSTKUBE_TABLE),
                     chain: "disp_nat_g0".to_owned(),
                 });
                 del.push(NftOp::DeleteChain {
                     family: NFPROTO_INET,
-                    table: RUSTKUBE_TABLE.to_owned(),
+                    table: Arc::from(RUSTKUBE_TABLE),
                     name: "disp_nat_g0".to_owned(),
                 });
                 self.inner
@@ -4870,12 +4871,12 @@ fn r7_p1_1_cleanup_enoent_verifies_after_last_enoent_and_survives_transient_inve
                 let mut del = NftTransaction::new();
                 del.push(NftOp::FlushChain {
                     family: NFPROTO_INET,
-                    table: RUSTKUBE_TABLE.to_owned(),
+                    table: Arc::from(RUSTKUBE_TABLE),
                     chain: "disp_nat_g0".to_owned(),
                 });
                 del.push(NftOp::DeleteChain {
                     family: NFPROTO_INET,
-                    table: RUSTKUBE_TABLE.to_owned(),
+                    table: Arc::from(RUSTKUBE_TABLE),
                     name: "disp_nat_g0".to_owned(),
                 });
                 self.inner
@@ -5612,12 +5613,12 @@ fn r8_p1_1_config_change_sync_full_honors_verify_active_gen_and_discovers_gen2()
                 let mut del = NftTransaction::new();
                 del.push(NftOp::FlushChain {
                     family: NFPROTO_INET,
-                    table: RUSTKUBE_TABLE.to_owned(),
+                    table: Arc::from(RUSTKUBE_TABLE),
                     chain: "disp_nat_g0".to_owned(),
                 });
                 del.push(NftOp::DeleteChain {
                     family: NFPROTO_INET,
-                    table: RUSTKUBE_TABLE.to_owned(),
+                    table: Arc::from(RUSTKUBE_TABLE),
                     name: "disp_nat_g0".to_owned(),
                 });
                 self.inner
@@ -6291,12 +6292,12 @@ fn r9_p1_1_first_verification_read_eagain_after_cleanup_batch_enoent_forces_inve
                 let mut del = NftTransaction::new();
                 del.push(NftOp::FlushChain {
                     family: NFPROTO_INET,
-                    table: RUSTKUBE_TABLE.to_owned(),
+                    table: Arc::from(RUSTKUBE_TABLE),
                     chain: "disp_nat_g0".to_owned(),
                 });
                 del.push(NftOp::DeleteChain {
                     family: NFPROTO_INET,
-                    table: RUSTKUBE_TABLE.to_owned(),
+                    table: Arc::from(RUSTKUBE_TABLE),
                     name: "disp_nat_g0".to_owned(),
                 });
                 self.inner

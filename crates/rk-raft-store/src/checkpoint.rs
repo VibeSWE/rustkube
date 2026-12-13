@@ -48,7 +48,7 @@ use std::collections::BTreeMap;
 #[cfg(test)]
 use std::fs;
 use std::fs::File;
-use std::io::{self, Read as _, Write as _};
+use std::io::{self, BufReader, BufWriter, Read as _, Write as _};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
@@ -57,7 +57,7 @@ use rustix::fs::{AtFlags, Dir, Mode, OFlags};
 
 use rk_mvcc_cacher::MAX_KEY_VERSION;
 use rk_store_api::{INITIAL_REVISION, KvEntry, Revision};
-use rk_wal::crc32c;
+use rk_wal::{crc32c, crc32c_append};
 
 use crate::codec::{CodecError, Reader, put_bytes, put_u64};
 use crate::error::{ErrorKind, Result, codec_err, io_err};
@@ -85,6 +85,8 @@ const MIN_ENTRY_LEN: usize = 4 + 4 + 24;
 const TTL_RECORD_LEN: usize = 8 + 4;
 /// Default bound on one checkpoint file ([`crate::RaftConfig::max_checkpoint_bytes`]).
 pub const DEFAULT_MAX_CHECKPOINT_BYTES: u64 = 8 << 30;
+/// Streaming I/O buffer size (256 KiB) for checkpoint write and verification passes.
+const STREAM_BUF_BYTES: usize = 256 * 1024;
 
 /// Checkpoint header.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -114,6 +116,23 @@ pub struct Checkpoint {
 }
 
 impl Checkpoint {
+    /// Constructs a [`Checkpoint`] from scanned metadata, entries, and optional TTLs.
+    pub(crate) fn from_scanned(
+        meta: CheckpointMeta,
+        entries: Vec<KvEntry>,
+        ttls: Vec<(u64, u32)>,
+    ) -> Self {
+        Self {
+            meta,
+            entries,
+            ttls: if ttls.is_empty() {
+                None
+            } else {
+                Some(Box::new(ttls))
+            },
+        }
+    }
+
     /// Per-entry TTL metadata `(entry_index, ttl_secs)` in strictly ascending
     /// `entry_index` order (empty when no entries carried a TTL).
     #[must_use]
@@ -236,6 +255,113 @@ pub(crate) fn encode_checkpoint_with_ttls(
     let crc = crc32c(out.get(start..).unwrap_or_default());
     out.extend_from_slice(&crc.to_le_bytes());
     Ok(())
+}
+
+/// Bounded writer that computes an incremental CRC32C and fails with [`too_large`]
+/// before writing past `max_bytes`.
+struct CrcBoundedWriter<'a> {
+    out: &'a mut dyn io::Write,
+    crc: u32,
+    written: u64,
+    max_bytes: u64,
+}
+
+impl<'a> CrcBoundedWriter<'a> {
+    fn new(out: &'a mut dyn io::Write, max_bytes: u64) -> Self {
+        Self {
+            out,
+            crc: 0,
+            written: 0,
+            max_bytes,
+        }
+    }
+
+    fn write_hashed(&mut self, data: &[u8]) -> io::Result<()> {
+        let len = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        if self.written.saturating_add(len) > self.max_bytes {
+            return Err(too_large());
+        }
+        self.out.write_all(data)?;
+        self.crc = crc32c_append(self.crc, data);
+        self.written = self.written.saturating_add(len);
+        Ok(())
+    }
+
+    fn write_u64(&mut self, v: u64) -> io::Result<()> {
+        self.write_hashed(&v.to_le_bytes())
+    }
+
+    fn write_bytes(&mut self, b: &[u8]) -> io::Result<()> {
+        let len = u32::try_from(b.len())
+            .map_err(|_e| io::Error::new(io::ErrorKind::InvalidData, CodecError::TooLarge))?;
+        self.write_hashed(&len.to_le_bytes())?;
+        self.write_hashed(b)
+    }
+
+    fn finish_crc(self) -> io::Result<u64> {
+        let total = self.written.saturating_add(4);
+        if total > self.max_bytes {
+            return Err(too_large());
+        }
+        self.out.write_all(&self.crc.to_le_bytes())?;
+        Ok(total)
+    }
+}
+
+/// Streams an `RKCK` v2 checkpoint of `snapshot` (ascending key order) plus optional
+/// live TTL metadata directly into `out`, computing the trailing CRC32C incrementally and
+/// failing with [`too_large`] if the output would exceed `max_bytes`.
+///
+/// Output is byte-for-byte identical to [`encode_checkpoint_with_ttls`].
+pub(crate) fn encode_checkpoint_stream(
+    meta: &CheckpointMeta,
+    snapshot: &rk_mvcc_cacher::Snapshot,
+    ttls: Option<&BTreeMap<Bytes, u32>>,
+    max_bytes: u64,
+    out: &mut dyn io::Write,
+) -> io::Result<u64> {
+    let has_ttls = ttls.is_some_and(|m| m.iter().any(|(k, &t)| t > 0 && snapshot.get(k).is_some()));
+    let flags = if has_ttls { CHECKPOINT_FLAG_TTLS } else { 0 };
+    let expected_count = u64::try_from(snapshot.len()).unwrap_or(u64::MAX);
+    let mut w = CrcBoundedWriter::new(out, max_bytes);
+    w.write_hashed(&CHECKPOINT_MAGIC)?;
+    w.write_hashed(&CHECKPOINT_VERSION.to_le_bytes())?;
+    w.write_hashed(&flags.to_le_bytes())?;
+    w.write_u64(meta.term)?;
+    w.write_u64(meta.applied_index)?;
+    w.write_u64(meta.current_rev.get())?;
+    w.write_u64(meta.compacted_rev.get())?;
+    w.write_u64(expected_count)?;
+    let mut count = 0u64;
+    let mut ttl_records: Vec<(u64, u32)> = Vec::new();
+    for entry in snapshot.iter_prefix(b"") {
+        let e = entry;
+        w.write_bytes(&e.key)?;
+        w.write_bytes(&e.value)?;
+        w.write_u64(e.create_rev.get())?;
+        w.write_u64(e.mod_rev.get())?;
+        w.write_u64(e.version)?;
+        if has_ttls {
+            if let Some(ttl) = ttls.and_then(|m| m.get(&e.key).copied()).filter(|&t| t > 0) {
+                ttl_records.push((count, ttl));
+            }
+        }
+        count = count.saturating_add(1);
+    }
+    if count != expected_count {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            CodecError::Invalid("snapshot entry count mismatch"),
+        ));
+    }
+    if has_ttls {
+        w.write_u64(u64::try_from(ttl_records.len()).unwrap_or(u64::MAX))?;
+        for &(entry_idx, ttl_secs) in &ttl_records {
+            w.write_u64(entry_idx)?;
+            w.write_hashed(&ttl_secs.to_le_bytes())?;
+        }
+    }
+    w.finish_crc()
 }
 
 /// Decodes and fully verifies a checkpoint (CRC, header, ascending keys, revision
@@ -377,6 +503,14 @@ pub trait CheckpointStore {
     /// Raw bytes of the checkpoint at `index`, failing (`InvalidData`) **without
     /// reading it into memory** when it is longer than `max_len` bytes.
     fn read(&mut self, index: u64, max_len: u64) -> io::Result<Vec<u8>>;
+    /// Opens a bounded sequential reader for the checkpoint at `index` together with its
+    /// reported byte length, failing (`InvalidData` / [`too_large`]) without reading
+    /// when it exceeds `max_len`. Default falls back to [`Self::read`].
+    fn open_read(&mut self, index: u64, max_len: u64) -> io::Result<(Box<dyn io::Read>, u64)> {
+        let buf = self.read(index, max_len)?;
+        let len = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+        Ok((Box::new(io::Cursor::new(buf)), len))
+    }
     /// Reads at most the first `len` bytes of the checkpoint at `index` without loading
     /// the whole file into memory (used when [`Self::read`] reports an oversized file to
     /// distinguish non-checkpoint garbage such as a sparse zero file from an oversized
@@ -390,6 +524,19 @@ pub trait CheckpointStore {
     /// [`AmbiguousPublish`] ([`is_ambiguous_publish`]); any other error means nothing
     /// became visible.
     fn publish(&mut self, index: u64, bytes: &[u8]) -> io::Result<()>;
+    /// Atomically and durably publishes a checkpoint written via `write_fn` (streaming
+    /// directly into the temporary file on [`DirCheckpointStore`] to avoid buffering the
+    /// full checkpoint in memory). Default buffers and delegates to [`Self::publish`].
+    fn publish_stream(
+        &mut self,
+        index: u64,
+        write_fn: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<u64>,
+    ) -> io::Result<u64> {
+        let mut buf = Vec::new();
+        let written = write_fn(&mut buf)?;
+        self.publish(index, &buf)?;
+        Ok(written)
+    }
     /// Durably remove the checkpoint at `index` (absent is not an error).
     fn remove(&mut self, index: u64) -> io::Result<()>;
     /// Makes every entry [`Self::list`] reports durable (e.g. `fsync(dir)` after a crash
@@ -440,11 +587,21 @@ impl<C: CheckpointStore + ?Sized> CheckpointStore for &mut C {
     fn read(&mut self, index: u64, max_len: u64) -> io::Result<Vec<u8>> {
         (**self).read(index, max_len)
     }
+    fn open_read(&mut self, index: u64, max_len: u64) -> io::Result<(Box<dyn io::Read>, u64)> {
+        (**self).open_read(index, max_len)
+    }
     fn read_prefix(&mut self, index: u64, len: usize) -> io::Result<Option<Vec<u8>>> {
         (**self).read_prefix(index, len)
     }
     fn publish(&mut self, index: u64, bytes: &[u8]) -> io::Result<()> {
         (**self).publish(index, bytes)
+    }
+    fn publish_stream(
+        &mut self,
+        index: u64,
+        write_fn: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<u64>,
+    ) -> io::Result<u64> {
+        (**self).publish_stream(index, write_fn)
     }
     fn remove(&mut self, index: u64) -> io::Result<()> {
         (**self).remove(index)
@@ -886,6 +1043,29 @@ impl CheckpointStore for DirCheckpointStore {
         Ok(buf)
     }
 
+    fn open_read(&mut self, index: u64, max_len: u64) -> io::Result<(Box<dyn io::Read>, u64)> {
+        let name = checkpoint_file_name(index, false);
+        let f = File::from(rustix::fs::openat(
+            &self.fd,
+            name.as_str(),
+            FILE_RDONLY,
+            Mode::empty(),
+        )?);
+        let m = f.metadata()?;
+        if !m.is_file() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "checkpoint is not a regular file",
+            ));
+        }
+        let len = m.len();
+        if len > max_len {
+            return Err(too_large());
+        }
+        let reader = BufReader::with_capacity(STREAM_BUF_BYTES, f.take(max_len.saturating_add(1)));
+        Ok((Box::new(reader), len))
+    }
+
     fn read_prefix(&mut self, index: u64, len: usize) -> io::Result<Option<Vec<u8>>> {
         let name = checkpoint_file_name(index, false);
         let f = File::from(rustix::fs::openat(
@@ -909,12 +1089,24 @@ impl CheckpointStore for DirCheckpointStore {
     }
 
     fn publish(&mut self, index: u64, bytes: &[u8]) -> io::Result<()> {
+        let _ = self.publish_stream(index, &mut |w| {
+            w.write_all(bytes)?;
+            Ok(u64::try_from(bytes.len()).unwrap_or(u64::MAX))
+        })?;
+        Ok(())
+    }
+
+    fn publish_stream(
+        &mut self,
+        index: u64,
+        write_fn: &mut dyn FnMut(&mut dyn io::Write) -> io::Result<u64>,
+    ) -> io::Result<u64> {
         let tmp = checkpoint_file_name(index, true);
         let target = checkpoint_file_name(index, false);
         // Astra 6.2 R5 P1-4: exclusive creation, never `O_TRUNC` — a `.tmp` name that is
         // already occupied (e.g. hard-linked to a durable `.chk` after the startup sweep)
         // fails with `EEXIST` instead of truncating that inode.
-        let mut f = File::from(rustix::fs::openat(
+        let f = File::from(rustix::fs::openat(
             &self.fd,
             tmp.as_str(),
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
@@ -922,19 +1114,27 @@ impl CheckpointStore for DirCheckpointStore {
         )?);
         let replaced =
             rustix::fs::statat(&self.fd, target.as_str(), AtFlags::SYMLINK_NOFOLLOW).is_ok();
-        let written = f
-            .write_all(bytes)
-            .and_then(|()| f.sync_all())
-            .and_then(|()| {
+        let mut writer = BufWriter::with_capacity(STREAM_BUF_BYTES, f);
+        let written = write_fn(&mut writer)
+            .and_then(|n| writer.flush().map(|()| n))
+            .and_then(|n| {
+                let inner = writer
+                    .into_inner()
+                    .map_err(io::IntoInnerError::into_error)?;
+                inner.sync_all()?;
+                drop(inner);
                 rustix::fs::renameat(&self.fd, tmp.as_str(), &self.fd, target.as_str())
-                    .map_err(io::Error::from)
+                    .map_err(io::Error::from)?;
+                Ok(n)
             });
-        drop(f);
-        if let Err(e) = written {
-            // The `.tmp` is ours (created `O_EXCL`): unlink it so a retry can recreate it.
-            drop(self.unlink(&tmp));
-            return Err(e);
-        }
+        let n = match written {
+            Ok(n) => n,
+            Err(e) => {
+                // The `.tmp` is ours (created `O_EXCL`): unlink it so a retry can recreate it.
+                drop(self.unlink(&tmp));
+                return Err(e);
+            }
+        };
         self.sync_dir().map_err(|e| {
             // The file is visible (maybe durably): roll a brand-new one back, best effort.
             // Even a rollback that seems to succeed cannot prove the rename never reached
@@ -944,7 +1144,8 @@ impl CheckpointStore for DirCheckpointStore {
                 drop(self.sync_dir());
             }
             ambiguous_publish(e)
-        })
+        })?;
+        Ok(n)
     }
 
     fn remove(&mut self, index: u64) -> io::Result<()> {
@@ -1022,6 +1223,604 @@ pub(crate) fn check_checkpoint_format(buf: &[u8]) -> core::result::Result<(), Co
     Ok(())
 }
 
+/// Summary returned by [`scan_checkpoint_reader`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScannedCheckpoint {
+    /// Verified checkpoint header.
+    pub meta: CheckpointMeta,
+    /// Number of entries verified.
+    pub entry_count: u64,
+    /// Total encoded checkpoint bytes verified (including the trailing CRC32C).
+    pub bytes: u64,
+    /// Verified per-entry TTL table `(entry_index, ttl_secs)` (empty when absent).
+    pub ttls: Vec<(u64, u32)>,
+}
+
+/// Drains `r` through EOF (enforcing `max_bytes`) while maintaining a 4-byte trailing
+/// window for the CRC32C, returning `(total_bytes, computed_crc, trailing_crc)`.
+fn drain_trailing_crc(
+    r: &mut dyn io::Read,
+    prefix: &[u8],
+    max_bytes: u64,
+) -> io::Result<core::result::Result<(u64, u32, u32), CodecError>> {
+    let mut crc = 0u32;
+    let mut total = 0u64;
+    let mut tail = [0u8; 4];
+    let mut tail_len = 0usize;
+    let mut feed = |chunk: &[u8]| -> core::result::Result<(), CodecError> {
+        let clen = u64::try_from(chunk.len()).unwrap_or(u64::MAX);
+        total = total.saturating_add(clen);
+        if total > max_bytes {
+            return Err(CodecError::TooLarge);
+        }
+        if chunk.len() >= 4 {
+            crc = crc32c_append(crc, tail.get(..tail_len).unwrap_or_default());
+            let body_end = chunk.len() - 4;
+            crc = crc32c_append(crc, chunk.get(..body_end).unwrap_or_default());
+            tail.copy_from_slice(chunk.get(body_end..).unwrap_or(&[0; 4]));
+            tail_len = 4;
+        } else if !chunk.is_empty() {
+            let mut combined = [0u8; 7];
+            combined
+                .get_mut(..tail_len)
+                .into_iter()
+                .for_each(|s| s.copy_from_slice(tail.get(..tail_len).unwrap_or_default()));
+            combined
+                .get_mut(tail_len..tail_len + chunk.len())
+                .into_iter()
+                .for_each(|s| s.copy_from_slice(chunk));
+            let comb_len = tail_len + chunk.len();
+            if comb_len <= 4 {
+                tail.get_mut(..comb_len)
+                    .into_iter()
+                    .for_each(|s| s.copy_from_slice(combined.get(..comb_len).unwrap_or_default()));
+                tail_len = comb_len;
+            } else {
+                let flush = comb_len - 4;
+                crc = crc32c_append(crc, combined.get(..flush).unwrap_or_default());
+                tail.copy_from_slice(combined.get(flush..comb_len).unwrap_or(&[0; 4]));
+                tail_len = 4;
+            }
+        }
+        Ok(())
+    };
+    if let Err(e) = feed(prefix) {
+        return Ok(Err(e));
+    }
+    let mut buf = vec![0u8; STREAM_BUF_BYTES];
+    loop {
+        let n = match r.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if let Err(e) = feed(buf.get(..n).unwrap_or_default()) {
+            return Ok(Err(e));
+        }
+    }
+    if tail_len < 4 {
+        return Ok(Err(CodecError::Truncated));
+    }
+    Ok(Ok((total, crc, u32::from_le_bytes(tail))))
+}
+
+/// Streaming equivalent of [`check_checkpoint_format`]: verifies the trailing CRC32C and
+/// header format (magic, version, flags) over `r` using a 256 KiB buffer without loading
+/// the file into memory.
+pub(crate) fn verify_checkpoint_format_reader(
+    r: &mut dyn io::Read,
+    max_bytes: u64,
+) -> io::Result<core::result::Result<u64, CodecError>> {
+    let mut hdr = [0u8; 8];
+    let mut got = 0usize;
+    while got < hdr.len() {
+        let Some(dst) = hdr.get_mut(got..) else {
+            break;
+        };
+        match r.read(dst) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    let prefix = hdr.get(..got).unwrap_or_default();
+    let (total, crc, want_crc) = match drain_trailing_crc(r, prefix, max_bytes)? {
+        Ok(v) => v,
+        Err(e) => return Ok(Err(e)),
+    };
+    if crc != want_crc {
+        return Ok(Err(CodecError::BadCrc));
+    }
+    if got < 8 {
+        return Ok(Err(CodecError::Truncated));
+    }
+    let [m0, m1, m2, m3, v0, v1, f0, f1] = hdr;
+    if [m0, m1, m2, m3] != CHECKPOINT_MAGIC {
+        return Ok(Err(CodecError::BadMagic));
+    }
+    let version = u16::from_le_bytes([v0, v1]);
+    if version != CHECKPOINT_VERSION_V1 && version != CHECKPOINT_VERSION_V2 {
+        return Ok(Err(CodecError::BadVersion(version)));
+    }
+    let flags = u16::from_le_bytes([f0, f1]);
+    if let Err(e) = parse_checkpoint_flags(version, flags) {
+        return Ok(Err(e));
+    }
+    Ok(Ok(total))
+}
+
+struct StreamCrcReader<'a> {
+    r: &'a mut dyn io::Read,
+    crc: u32,
+    read: u64,
+    max_bytes: u64,
+}
+
+impl<'a> StreamCrcReader<'a> {
+    fn new(r: &'a mut dyn io::Read, max_bytes: u64) -> Self {
+        Self {
+            r,
+            crc: 0,
+            read: 0,
+            max_bytes,
+        }
+    }
+
+    fn read_exact_hashed(
+        &mut self,
+        buf: &mut [u8],
+    ) -> io::Result<core::result::Result<(), CodecError>> {
+        let need = u64::try_from(buf.len()).unwrap_or(u64::MAX);
+        if self.read.saturating_add(need) > self.max_bytes {
+            return Ok(Err(CodecError::TooLarge));
+        }
+        let mut off = 0usize;
+        while off < buf.len() {
+            let Some(dst) = buf.get_mut(off..) else {
+                break;
+            };
+            match self.r.read(dst) {
+                Ok(0) => return Ok(Err(CodecError::Truncated)),
+                Ok(n) => off += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        self.crc = crc32c_append(self.crc, buf);
+        self.read = self.read.saturating_add(need);
+        Ok(Ok(()))
+    }
+
+    fn read_u32(&mut self) -> io::Result<core::result::Result<u32, CodecError>> {
+        let mut b = [0u8; 4];
+        match self.read_exact_hashed(&mut b)? {
+            Ok(()) => Ok(Ok(u32::from_le_bytes(b))),
+            Err(e) => Ok(Err(e)),
+        }
+    }
+
+    fn read_u64(&mut self) -> io::Result<core::result::Result<u64, CodecError>> {
+        let mut b = [0u8; 8];
+        match self.read_exact_hashed(&mut b)? {
+            Ok(()) => Ok(Ok(u64::from_le_bytes(b))),
+            Err(e) => Ok(Err(e)),
+        }
+    }
+
+    /// Reads `len` bytes into `dst` (clearing it first), growing incrementally so a
+    /// corrupt length field on a short stream never triggers a huge upfront allocation.
+    fn read_vec_hashed(
+        &mut self,
+        len: usize,
+        dst: &mut Vec<u8>,
+    ) -> io::Result<core::result::Result<(), CodecError>> {
+        let need = u64::try_from(len).unwrap_or(u64::MAX);
+        if self.read.saturating_add(need) > self.max_bytes {
+            return Ok(Err(CodecError::TooLarge));
+        }
+        dst.clear();
+        let mut rem = len;
+        let mut chunk = [0u8; 16 * 1024];
+        while rem > 0 {
+            let want = rem.min(chunk.len());
+            let Some(slice) = chunk.get_mut(..want) else {
+                break;
+            };
+            match self.r.read(slice) {
+                Ok(0) => return Ok(Err(CodecError::Truncated)),
+                Ok(n) => {
+                    let got = slice.get(..n).unwrap_or_default();
+                    self.crc = crc32c_append(self.crc, got);
+                    self.read = self
+                        .read
+                        .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+                    dst.extend_from_slice(got);
+                    rem -= n;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(Ok(()))
+    }
+
+    fn skip_hashed(
+        &mut self,
+        len: usize,
+        scratch: &mut [u8],
+    ) -> io::Result<core::result::Result<(), CodecError>> {
+        let need = u64::try_from(len).unwrap_or(u64::MAX);
+        if self.read.saturating_add(need) > self.max_bytes {
+            return Ok(Err(CodecError::TooLarge));
+        }
+        let mut rem = len;
+        while rem > 0 {
+            let want = rem.min(scratch.len());
+            let Some(slice) = scratch.get_mut(..want) else {
+                break;
+            };
+            match self.r.read(slice) {
+                Ok(0) => return Ok(Err(CodecError::Truncated)),
+                Ok(n) => {
+                    let got = slice.get(..n).unwrap_or_default();
+                    self.crc = crc32c_append(self.crc, got);
+                    self.read = self
+                        .read
+                        .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+                    rem -= n;
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(Ok(()))
+    }
+
+    fn finish_crc(&mut self) -> io::Result<core::result::Result<u64, CodecError>> {
+        if self.read.saturating_add(4) > self.max_bytes {
+            return Ok(Err(CodecError::TooLarge));
+        }
+        let mut want = [0u8; 4];
+        let mut off = 0usize;
+        while off < 4 {
+            let Some(dst) = want.get_mut(off..) else {
+                break;
+            };
+            match self.r.read(dst) {
+                Ok(0) => return Ok(Err(CodecError::Truncated)),
+                Ok(n) => off += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        // Must be at exact EOF after the 4-byte trailing CRC.
+        let mut extra = [0u8; 1];
+        loop {
+            match self.r.read(&mut extra) {
+                Ok(0) => break,
+                Ok(_) => return Ok(Err(CodecError::TrailingBytes)),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if u32::from_le_bytes(want) != self.crc {
+            return Ok(Err(CodecError::BadCrc));
+        }
+        self.read = self.read.saturating_add(4);
+        Ok(Ok(self.read))
+    }
+}
+
+/// Streams and fully verifies an `RKCK` checkpoint from `r` (bounded by `max_bytes`),
+/// invoking `on_entry` for each verified entry in strictly ascending key order.
+///
+/// When `need_values` is `false`, entry values are hashed and skipped in 64 KiB chunks
+/// without buffering them, and `on_entry` receives an empty value slice.
+///
+/// Outer `Err` is an underlying I/O error; inner `Err` is a format / corruption error.
+pub fn scan_checkpoint_reader<F>(
+    r: &mut dyn io::Read,
+    max_bytes: u64,
+    need_values: bool,
+    mut on_entry: F,
+) -> io::Result<core::result::Result<ScannedCheckpoint, CodecError>>
+where
+    F: FnMut(&[u8], &[u8], Revision, Revision, u64) -> core::result::Result<(), CodecError>,
+{
+    let mut hdr8 = [0u8; 8];
+    let mut got = 0usize;
+    while got < 8 {
+        let Some(dst) = hdr8.get_mut(got..) else {
+            break;
+        };
+        match r.read(dst) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if got < 8 {
+        return Ok(Err(CodecError::Truncated));
+    }
+    let [m0, m1, m2, m3, v0, v1, f0, f1] = hdr8;
+    if [m0, m1, m2, m3] != CHECKPOINT_MAGIC {
+        return Ok(Err(CodecError::BadMagic));
+    }
+    let version = u16::from_le_bytes([v0, v1]);
+    let flags = u16::from_le_bytes([f0, f1]);
+    let unsupported = if version != CHECKPOINT_VERSION_V1 && version != CHECKPOINT_VERSION_V2 {
+        Some(CodecError::BadVersion(version))
+    } else {
+        parse_checkpoint_flags(version, flags).err()
+    };
+    if let Some(format_err) = unsupported {
+        // Distinguish a CRC-valid future format (UnsupportedFormat) from version/flag
+        // bit rot (BadCrc) by verifying the trailing CRC over the whole stream first.
+        let (_, crc, want_crc) = match drain_trailing_crc(r, &hdr8, max_bytes)? {
+            Ok(v) => v,
+            Err(e) => return Ok(Err(e)),
+        };
+        return Ok(Err(if crc == want_crc {
+            format_err
+        } else {
+            CodecError::BadCrc
+        }));
+    }
+    let has_ttls = match parse_checkpoint_flags(version, flags) {
+        Ok(b) => b,
+        Err(e) => return Ok(Err(e)),
+    };
+    let mut sr = StreamCrcReader::new(r, max_bytes);
+    if 8 > max_bytes {
+        return Ok(Err(CodecError::TooLarge));
+    }
+    sr.crc = crc32c(&hdr8);
+    sr.read = 8;
+    let mut rest_hdr = [0u8; 40];
+    if let Err(e) = sr.read_exact_hashed(&mut rest_hdr)? {
+        return Ok(Err(e));
+    }
+    let (meta, entry_count) = match parse_checkpoint_header_body(version, &rest_hdr) {
+        Ok(v) => v,
+        Err(e) => return Ok(Err(e)),
+    };
+    if let Err(e) = scan_checkpoint_entries(
+        &mut sr,
+        entry_count,
+        meta.current_rev,
+        need_values,
+        &mut on_entry,
+    )? {
+        return Ok(Err(e));
+    }
+    let ttls = if has_ttls {
+        match scan_checkpoint_ttls(&mut sr, entry_count)? {
+            Ok(t) => t,
+            Err(e) => return Ok(Err(e)),
+        }
+    } else {
+        Vec::new()
+    };
+    let bytes = match sr.finish_crc()? {
+        Ok(n) => n,
+        Err(e) => return Ok(Err(e)),
+    };
+    Ok(Ok(ScannedCheckpoint {
+        meta,
+        entry_count,
+        bytes,
+        ttls,
+    }))
+}
+
+fn parse_checkpoint_header_body(
+    version: u16,
+    rest_hdr: &[u8; 40],
+) -> core::result::Result<(CheckpointMeta, u64), CodecError> {
+    let u64_at = |lo: usize, hi: usize| {
+        u64::from_le_bytes(
+            rest_hdr
+                .get(lo..hi)
+                .and_then(|s| s.try_into().ok())
+                .unwrap_or([0; 8]),
+        )
+    };
+    let term = u64_at(0, 8);
+    let applied_index = u64_at(8, 16);
+    let current_rev = Revision(u64_at(16, 24));
+    let raw_compacted_rev = Revision(u64_at(24, 32));
+    let entry_count = u64_at(32, 40);
+    if !checkpoint_revisions_valid(current_rev, raw_compacted_rev) {
+        return Err(CodecError::Invalid("checkpoint revisions"));
+    }
+    let compacted_rev = if version == CHECKPOINT_VERSION_V1
+        && current_rev.get() == INITIAL_REVISION
+        && raw_compacted_rev.get() == INITIAL_REVISION
+    {
+        crate::NEVER_COMPACTED
+    } else {
+        raw_compacted_rev
+    };
+    Ok((
+        CheckpointMeta {
+            term,
+            applied_index,
+            current_rev,
+            compacted_rev,
+        },
+        entry_count,
+    ))
+}
+
+fn scan_checkpoint_entries<F>(
+    sr: &mut StreamCrcReader<'_>,
+    entry_count: u64,
+    current_rev: Revision,
+    need_values: bool,
+    on_entry: &mut F,
+) -> io::Result<core::result::Result<(), CodecError>>
+where
+    F: FnMut(&[u8], &[u8], Revision, Revision, u64) -> core::result::Result<(), CodecError>,
+{
+    let mut prev_key: Vec<u8> = Vec::new();
+    let mut key_buf: Vec<u8> = Vec::new();
+    let mut val_buf: Vec<u8> = Vec::new();
+    let mut skip_buf = if need_values {
+        Vec::new()
+    } else {
+        vec![0u8; 64 * 1024]
+    };
+    let mut has_prev = false;
+    for _ in 0..entry_count {
+        let klen = match sr.read_u32()? {
+            Ok(n) => match usize::try_from(n) {
+                Ok(n) => n,
+                Err(_) => return Ok(Err(CodecError::Truncated)),
+            },
+            Err(e) => return Ok(Err(e)),
+        };
+        if let Err(e) = sr.read_vec_hashed(klen, &mut key_buf)? {
+            return Ok(Err(e));
+        }
+        let vlen = match sr.read_u32()? {
+            Ok(n) => match usize::try_from(n) {
+                Ok(n) => n,
+                Err(_) => return Ok(Err(CodecError::Truncated)),
+            },
+            Err(e) => return Ok(Err(e)),
+        };
+        if need_values {
+            if let Err(e) = sr.read_vec_hashed(vlen, &mut val_buf)? {
+                return Ok(Err(e));
+            }
+        } else if let Err(e) = sr.skip_hashed(vlen, &mut skip_buf)? {
+            return Ok(Err(e));
+        }
+        let mut meta_bytes = [0u8; 24];
+        if let Err(e) = sr.read_exact_hashed(&mut meta_bytes)? {
+            return Ok(Err(e));
+        }
+        let create_rev = Revision(u64::from_le_bytes(
+            meta_bytes
+                .get(0..8)
+                .and_then(|s| s.try_into().ok())
+                .unwrap_or([0; 8]),
+        ));
+        let mod_rev = Revision(u64::from_le_bytes(
+            meta_bytes
+                .get(8..16)
+                .and_then(|s| s.try_into().ok())
+                .unwrap_or([0; 8]),
+        ));
+        let ver = u64::from_le_bytes(
+            meta_bytes
+                .get(16..24)
+                .and_then(|s| s.try_into().ok())
+                .unwrap_or([0; 8]),
+        );
+        if !checkpoint_entry_valid(create_rev, mod_rev, ver, current_rev) {
+            return Ok(Err(CodecError::Invalid("checkpoint entry revisions")));
+        }
+        if has_prev && prev_key.as_slice() >= key_buf.as_slice() {
+            return Ok(Err(CodecError::Invalid(
+                "checkpoint keys not strictly ascending",
+            )));
+        }
+        if let Err(e) = on_entry(&key_buf, &val_buf, create_rev, mod_rev, ver) {
+            return Ok(Err(e));
+        }
+        core::mem::swap(&mut prev_key, &mut key_buf);
+        has_prev = true;
+        if val_buf.capacity() > 64 * 1024 {
+            val_buf = Vec::new();
+        }
+    }
+    Ok(Ok(()))
+}
+
+fn scan_checkpoint_ttls(
+    sr: &mut StreamCrcReader<'_>,
+    entry_count: u64,
+) -> io::Result<core::result::Result<Vec<(u64, u32)>, CodecError>> {
+    let ttl_count = match sr.read_u64()? {
+        Ok(n) => n,
+        Err(e) => return Ok(Err(e)),
+    };
+    if ttl_count == 0 || ttl_count > entry_count {
+        return Ok(Err(CodecError::Invalid("checkpoint ttl count")));
+    }
+    let mut ttls = Vec::new();
+    for _ in 0..ttl_count {
+        let mut rec = [0u8; TTL_RECORD_LEN];
+        if let Err(e) = sr.read_exact_hashed(&mut rec)? {
+            return Ok(Err(e));
+        }
+        let idx = u64::from_le_bytes(
+            rec.get(0..8)
+                .and_then(|s| s.try_into().ok())
+                .unwrap_or([0; 8]),
+        );
+        let ttl_secs = u32::from_le_bytes(
+            rec.get(8..12)
+                .and_then(|s| s.try_into().ok())
+                .unwrap_or([0; 4]),
+        );
+        if idx >= entry_count || ttl_secs == 0 {
+            return Ok(Err(CodecError::Invalid("checkpoint ttl entry")));
+        }
+        if ttls.last().is_some_and(|&(prev, _)| prev >= idx) {
+            return Ok(Err(CodecError::Invalid(
+                "checkpoint ttl indices not strictly ascending",
+            )));
+        }
+        ttls.push((idx, ttl_secs));
+    }
+    Ok(Ok(ttls))
+}
+
+/// Streams and decodes a full [`Checkpoint`] from `r` without buffering the whole raw
+/// file in memory alongside `entries`.
+pub(crate) fn decode_checkpoint_reader(
+    r: &mut dyn io::Read,
+    max_bytes: u64,
+) -> io::Result<core::result::Result<(Checkpoint, u64), CodecError>> {
+    let mut entries = Vec::new();
+    let scanned = match scan_checkpoint_reader(
+        r,
+        max_bytes,
+        true,
+        |key, value, create_rev, mod_rev, version| {
+            entries.push(KvEntry {
+                key: Bytes::copy_from_slice(key),
+                value: Bytes::copy_from_slice(value),
+                create_rev,
+                mod_rev,
+                version,
+            });
+            Ok(())
+        },
+    )? {
+        Ok(s) => s,
+        Err(e) => return Ok(Err(e)),
+    };
+    let ttls = if scanned.ttls.is_empty() {
+        None
+    } else {
+        Some(Box::new(scanned.ttls))
+    };
+    Ok(Ok((
+        Checkpoint {
+            meta: scanned.meta,
+            entries,
+            ttls,
+        },
+        scanned.bytes,
+    )))
+}
+
 #[cold]
 #[inline(never)]
 pub(crate) fn unsupported_checkpoint_format(e: CodecError) -> crate::error::Error {
@@ -1054,35 +1853,43 @@ pub struct LoadedCheckpoints {
 /// oversized HA snapshot is never misclassified as non-checkpoint garbage.
 const HA_SNAPSHOT_MAGIC: [u8; 4] = *b"RKHS";
 
-enum ReadOutcome {
-    Bytes(Vec<u8>),
+enum OpenOutcome {
+    Stream(Box<dyn io::Read>),
     Missing,
     OversizeNonCheckpoint,
 }
 
-fn read_for_scan(
+fn check_oversize_prefix(
+    store: &mut dyn CheckpointStore,
+    index: u64,
+    cause: io::Error,
+) -> Result<OpenOutcome> {
+    match store.read_prefix(index, 8) {
+        Ok(Some(prefix))
+            if prefix.get(..4) != Some(&CHECKPOINT_MAGIC)
+                && prefix.get(..4) != Some(&HA_SNAPSHOT_MAGIC) =>
+        {
+            Ok(OpenOutcome::OversizeNonCheckpoint)
+        }
+        Ok(_) => Err(io_err(
+            "checkpoint exceeds max_checkpoint_bytes; refusing open without modifying \
+             checkpoints",
+            cause,
+        )),
+        Err(pe) if pe.kind() == io::ErrorKind::NotFound => Ok(OpenOutcome::Missing),
+        Err(pe) => Err(io_err("read checkpoint header", pe)),
+    }
+}
+
+fn open_for_scan(
     store: &mut dyn CheckpointStore,
     index: u64,
     max_bytes: u64,
-) -> Result<ReadOutcome> {
-    match store.read(index, max_bytes) {
-        Ok(raw) => Ok(ReadOutcome::Bytes(raw)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(ReadOutcome::Missing),
-        Err(e) if is_too_large(&e) => match store.read_prefix(index, 8) {
-            Ok(Some(prefix))
-                if prefix.get(..4) != Some(&CHECKPOINT_MAGIC)
-                    && prefix.get(..4) != Some(&HA_SNAPSHOT_MAGIC) =>
-            {
-                Ok(ReadOutcome::OversizeNonCheckpoint)
-            }
-            Ok(_) => Err(io_err(
-                "checkpoint exceeds max_checkpoint_bytes; refusing open without modifying \
-                 checkpoints",
-                e,
-            )),
-            Err(pe) if pe.kind() == io::ErrorKind::NotFound => Ok(ReadOutcome::Missing),
-            Err(pe) => Err(io_err("read checkpoint header", pe)),
-        },
+) -> Result<OpenOutcome> {
+    match store.open_read(index, max_bytes) {
+        Ok((reader, _len)) => Ok(OpenOutcome::Stream(reader)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(OpenOutcome::Missing),
+        Err(e) if is_too_large(&e) => check_oversize_prefix(store, index, e),
         Err(e) => Err(io_err("read checkpoint", e)),
     }
 }
@@ -1107,10 +1914,10 @@ pub fn load_latest(
     let keep = retain.max(1);
     let mut out = LoadedCheckpoints::default();
     for index in all {
-        let raw = match read_for_scan(store, index, max_bytes)? {
-            ReadOutcome::Bytes(raw) => raw,
-            ReadOutcome::Missing => continue,
-            ReadOutcome::OversizeNonCheckpoint => {
+        let mut reader = match open_for_scan(store, index, max_bytes)? {
+            OpenOutcome::Stream(r) => r,
+            OpenOutcome::Missing => continue,
+            OpenOutcome::OversizeNonCheckpoint => {
                 if out.retained_valid.len() >= keep {
                     out.stale.push(index);
                 } else {
@@ -1120,24 +1927,57 @@ pub fn load_latest(
             }
         };
         if out.retained_valid.len() >= keep {
-            match check_checkpoint_format(&raw) {
+            match verify_checkpoint_format_reader(&mut reader, max_bytes)
+                .map_err(|e| io_err("read checkpoint", e))?
+            {
+                Err(CodecError::TooLarge) => {
+                    match check_oversize_prefix(store, index, too_large())? {
+                        OpenOutcome::OversizeNonCheckpoint => out.stale.push(index),
+                        OpenOutcome::Missing | OpenOutcome::Stream(_) => {}
+                    }
+                    continue;
+                }
                 Err(e) if e.is_unsupported_format() => {
                     return Err(unsupported_checkpoint_format(e));
                 }
-                Ok(()) | Err(_) => {}
+                Ok(_) | Err(_) => {}
             }
             out.stale.push(index);
             continue;
         }
-        match decode_checkpoint(&raw) {
+        if out.latest.is_some() {
+            // Older retained checkpoint: stream-verify CRC + structure without decoding
+            // a full `Vec<KvEntry>` only to drop it.
+            match scan_checkpoint_reader(&mut reader, max_bytes, false, |_, _, _, _, _| Ok(()))
+                .map_err(|e| io_err("read checkpoint", e))?
+            {
+                Err(CodecError::TooLarge) => {
+                    match check_oversize_prefix(store, index, too_large())? {
+                        OpenOutcome::OversizeNonCheckpoint => out.skipped.push(index),
+                        OpenOutcome::Missing | OpenOutcome::Stream(_) => {}
+                    }
+                }
+                Err(e) if e.is_unsupported_format() => {
+                    return Err(unsupported_checkpoint_format(e));
+                }
+                Ok(s) if s.meta.applied_index == index => out.retained_valid.push(index),
+                _ => out.skipped.push(index),
+            }
+            continue;
+        }
+        match decode_checkpoint_reader(&mut reader, max_bytes)
+            .map_err(|e| io_err("read checkpoint", e))?
+        {
+            Err(CodecError::TooLarge) => match check_oversize_prefix(store, index, too_large())? {
+                OpenOutcome::OversizeNonCheckpoint => out.skipped.push(index),
+                OpenOutcome::Missing | OpenOutcome::Stream(_) => {}
+            },
             Err(e) if e.is_unsupported_format() => {
                 return Err(unsupported_checkpoint_format(e));
             }
-            Ok(c) if c.meta.applied_index == index => {
+            Ok((c, _)) if c.meta.applied_index == index => {
                 out.retained_valid.push(index);
-                if out.latest.is_none() {
-                    out.latest = Some(c);
-                }
+                out.latest = Some(c);
             }
             _ => out.skipped.push(index),
         }

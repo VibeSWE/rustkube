@@ -4,7 +4,29 @@ use std::future::{Future, poll_fn};
 use std::pin::pin;
 use std::task::Poll;
 
+use bytes::BytesMut;
+
 use crate::error::Result;
+
+/// Capacity threshold above which an empty reused `BytesMut` is dropped instead
+/// of pinned for the connection's life (`AGENTS.md` §3(4)).
+pub(crate) const MAX_RETAINED_BUF: usize = 64 * 1024;
+
+/// Releases an empty `BytesMut` whose capacity grew past [`MAX_RETAINED_BUF`],
+/// while keeping smaller buffers warm and reclaiming their prefix when unique.
+pub(crate) fn shrink_if_empty_and_large(buf: &mut BytesMut) {
+    if !buf.is_empty() {
+        return;
+    }
+    // Probe past `MAX_RETAINED_BUF` so a partially-advanced unique buffer
+    // reclaims its consumed prefix and reveals its true backing capacity.
+    if buf.try_reclaim(MAX_RETAINED_BUF + 1)
+        || !buf.try_reclaim(1)
+        || buf.capacity() > MAX_RETAINED_BUF
+    {
+        *buf = BytesMut::new();
+    }
+}
 
 /// Run two fallible futures concurrently; the first error wins, otherwise both complete.
 pub(crate) async fn join2<A, B>(a: A, b: B) -> Result<()>
@@ -94,4 +116,60 @@ where
         Poll::Pending
     })
     .await
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bytes::Buf;
+
+    #[test]
+    fn shrink_if_empty_and_large_releases_large_and_keeps_small_warm() {
+        // Large empty buffer after clear() is dropped.
+        let mut large = BytesMut::with_capacity(MAX_RETAINED_BUF + 1024);
+        large.extend_from_slice(&vec![1u8; MAX_RETAINED_BUF + 512]);
+        large.clear();
+        shrink_if_empty_and_large(&mut large);
+        assert_eq!(large.capacity(), 0);
+
+        // Large buffer drained via advance() (where visible capacity hits 0) is dropped.
+        let mut advanced = BytesMut::with_capacity(MAX_RETAINED_BUF + 4096);
+        advanced.extend_from_slice(&vec![2u8; MAX_RETAINED_BUF + 2048]);
+        advanced.advance(MAX_RETAINED_BUF + 2048);
+        assert!(advanced.is_empty());
+        shrink_if_empty_and_large(&mut advanced);
+        assert_eq!(advanced.capacity(), 0);
+
+        // Large buffer partially advanced then cleared still reveals backing size and drops.
+        let mut partial = BytesMut::with_capacity(MAX_RETAINED_BUF * 2);
+        partial.extend_from_slice(&vec![3u8; MAX_RETAINED_BUF * 2]);
+        partial.advance(MAX_RETAINED_BUF + 4096);
+        partial.clear();
+        shrink_if_empty_and_large(&mut partial);
+        assert_eq!(partial.capacity(), 0);
+
+        // Large buffer emptied via split_to() releases its handle immediately.
+        let mut split_src = BytesMut::with_capacity(MAX_RETAINED_BUF + 4096);
+        split_src.extend_from_slice(&vec![4u8; MAX_RETAINED_BUF + 4096]);
+        let held = split_src.split_to(MAX_RETAINED_BUF + 4096).freeze();
+        shrink_if_empty_and_large(&mut split_src);
+        assert_eq!(split_src.capacity(), 0);
+        drop(held);
+
+        // Non-empty large buffer is left untouched.
+        let mut busy = BytesMut::with_capacity(MAX_RETAINED_BUF + 1024);
+        busy.extend_from_slice(b"keep");
+        let cap = busy.capacity();
+        shrink_if_empty_and_large(&mut busy);
+        assert_eq!(&busy[..], b"keep");
+        assert_eq!(busy.capacity(), cap);
+
+        // Small buffer stays warm and reclaims its prefix after full advance().
+        let mut small = BytesMut::with_capacity(8 * 1024);
+        small.extend_from_slice(&[5u8; 8 * 1024]);
+        small.advance(8 * 1024);
+        shrink_if_empty_and_large(&mut small);
+        assert!(small.capacity() >= 8 * 1024);
+        assert!(small.capacity() <= MAX_RETAINED_BUF);
+    }
 }

@@ -111,6 +111,18 @@ impl<S: KvStore> LoopbackClient<S> {
         &self.pipeline
     }
 
+    /// Returns a loopback client sharing all underlying pipeline state
+    /// (catalog, CRDs, OpenAPI caches, Service allocator index, watch frame
+    /// cache, hooks, RBAC sync) with an overridden [`crate::Authorizer`].
+    #[must_use]
+    pub fn with_authorizer_override(&self, authz: impl crate::auth::Authorizer + 'static) -> Self {
+        Self {
+            pipeline: Arc::new(self.pipeline.with_authorizer_override(authz)),
+            format: self.format,
+            bookmark_interval_ms: self.bookmark_interval_ms,
+        }
+    }
+
     fn wire(&self) -> WireFormat {
         if self.format == ContentFormat::Json {
             WireFormat::Json

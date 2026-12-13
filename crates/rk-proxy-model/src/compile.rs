@@ -3,6 +3,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::IpAddr;
+use std::sync::Arc;
 
 use rk_api_core::{Service, ServicePort};
 use rk_api_discovery::{Endpoint, EndpointPort, EndpointSlice};
@@ -205,6 +206,10 @@ fn compile_service(
         None
     };
 
+    let svc_namespace: Arc<str> = Arc::from(svc.metadata.namespace.as_str());
+    let svc_name: Arc<str> = Arc::from(svc.metadata.name.as_str());
+    let populate_local_ready_ips = health_check_node_port.is_some();
+
     for cluster_ip in cluster_ips {
         let family = IpFamily::of_ip(cluster_ip);
         let family_slices = slice_index
@@ -247,13 +252,14 @@ fn compile_service(
                 internal_policy,
                 external_policy,
                 family_slices,
+                populate_local_ready_ips,
+                &mut service_local_ready_ips,
             );
-            service_local_ready_ips.extend(resolved.local_ready_ips.iter().copied());
 
             let id = ServicePortId {
-                namespace: svc.metadata.namespace.clone(),
-                name: svc.metadata.name.clone(),
-                port_name: sp.name.clone(),
+                namespace: Arc::clone(&svc_namespace),
+                name: Arc::clone(&svc_name),
+                port_name: Arc::from(sp.name.as_str()),
                 protocol,
                 port,
                 family,
@@ -376,9 +382,9 @@ fn collect_source_ranges(svc: &Service, family: IpFamily) -> Vec<IpCidr> {
 }
 
 struct ResolvedEndpoints {
-    internal: Vec<BackendEndpoint>,
-    external: Vec<BackendEndpoint>,
-    cluster: Vec<BackendEndpoint>,
+    internal: Arc<[BackendEndpoint]>,
+    external: Arc<[BackendEndpoint]>,
+    cluster: Arc<[BackendEndpoint]>,
     local_ready_ips: BTreeSet<IpAddr>,
     app_protocol: Option<String>,
 }
@@ -407,6 +413,7 @@ impl EndpointBuckets {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn resolve_endpoints(
     config: &ProxyConfig,
     sp: &ServicePort,
@@ -415,6 +422,8 @@ fn resolve_endpoints(
     internal_policy: TrafficPolicy,
     external_policy: TrafficPolicy,
     slices: &[&EndpointSlice],
+    populate_local_ready_ips: bool,
+    service_local_ready_ips: &mut BTreeSet<IpAddr>,
 ) -> ResolvedEndpoints {
     let mut buckets = EndpointBuckets::new();
 
@@ -437,11 +446,47 @@ fn resolve_endpoints(
         }
     }
 
+    // Collect distinct ready (non-terminating) local endpoint IPs BEFORE moving buckets.
+    // KEP-1669: `healthCheckNodePort` counts ONLY distinct ready (non-terminating) local
+    // endpoint target IPs so external load balancers drain traffic away from terminating pods.
+    service_local_ready_ips.extend(buckets.primary_local.iter().map(|ep| ep.ip));
+    let local_ready_ips = if populate_local_ready_ips {
+        buckets.primary_local.iter().map(|ep| ep.ip).collect()
+    } else {
+        BTreeSet::new()
+    };
+
     let has_node_zone = config.node_zone.is_some();
-    let internal = select_policy_endpoints(internal_policy, has_node_zone, &mut buckets);
-    let external = select_policy_endpoints(external_policy, has_node_zone, &mut buckets);
-    let cluster = select_policy_endpoints(TrafficPolicy::Cluster, has_node_zone, &mut buckets);
-    let local_ready_ips = collect_unique_local_ips(&buckets);
+    let cluster: Arc<[BackendEndpoint]> =
+        take_policy_endpoints(TrafficPolicy::Cluster, has_node_zone, &mut buckets).into();
+
+    let local: Option<Arc<[BackendEndpoint]>> = if internal_policy == TrafficPolicy::Local
+        || external_policy == TrafficPolicy::Local
+    {
+        let local_vec = take_policy_endpoints(TrafficPolicy::Local, has_node_zone, &mut buckets);
+        if local_vec.as_slice() == &*cluster {
+            Some(Arc::clone(&cluster))
+        } else {
+            Some(local_vec.into())
+        }
+    } else {
+        None
+    };
+
+    let internal = match internal_policy {
+        TrafficPolicy::Cluster => Arc::clone(&cluster),
+        TrafficPolicy::Local => match &local {
+            Some(eps) => Arc::clone(eps),
+            None => Arc::clone(&cluster),
+        },
+    };
+    let external = match external_policy {
+        TrafficPolicy::Cluster => Arc::clone(&cluster),
+        TrafficPolicy::Local => match local {
+            Some(eps) => eps,
+            None => Arc::clone(&cluster),
+        },
+    };
 
     ResolvedEndpoints {
         internal,
@@ -517,17 +562,13 @@ fn classify_endpoint(
     }
 }
 
-/// Returns the sorted, deduplicated endpoints `policy` routes to.
+/// Takes, sorts, and deduplicates the endpoint bucket selected by `policy`.
 ///
-/// The chosen bucket is sorted and deduplicated **in place** before it is
-/// copied, so a bucket shared by several traffic classes (`primary_all` serves
-/// internal, external and cluster-wide traffic under the default `Cluster`
-/// policies) is fully sorted once per `ServicePort`; a repeat sort of the
-/// already sorted run is a linear scan. The returned contents are identical to
-/// sorting and deduplicating a fresh copy of the bucket, because equal
-/// [`BackendEndpoint`]s are indistinguishable. Bucket order is not otherwise
-/// observed (`collect_unique_local_ips` builds a set).
-fn select_policy_endpoints(
+/// `TrafficPolicy::Cluster` and `TrafficPolicy::Local` choose disjoint buckets
+/// (`primary_all`/`primary_zone_hinted`/`terminating_all` vs `primary_local`/`terminating_local`),
+/// so each needed policy moves its bucket out once and shares the resulting
+/// `Arc<[BackendEndpoint]>` across matching traffic classes.
+fn take_policy_endpoints(
     policy: TrafficPolicy,
     has_node_zone: bool,
     buckets: &mut EndpointBuckets,
@@ -535,9 +576,9 @@ fn select_policy_endpoints(
     let chosen = match policy {
         TrafficPolicy::Local => {
             if !buckets.primary_local.is_empty() {
-                &mut buckets.primary_local
+                core::mem::take(&mut buckets.primary_local)
             } else {
-                &mut buckets.terminating_local
+                core::mem::take(&mut buckets.terminating_local)
             }
         }
         TrafficPolicy::Cluster => {
@@ -548,24 +589,19 @@ fn select_policy_endpoints(
                     && buckets.all_primary_have_zone_hints
                     && !buckets.primary_zone_hinted.is_empty()
                 {
-                    &mut buckets.primary_zone_hinted
+                    core::mem::take(&mut buckets.primary_zone_hinted)
                 } else {
-                    &mut buckets.primary_all
+                    core::mem::take(&mut buckets.primary_all)
                 }
             } else {
-                &mut buckets.terminating_all
+                core::mem::take(&mut buckets.terminating_all)
             }
         }
     };
+    let mut chosen = chosen;
     chosen.sort_unstable();
     chosen.dedup();
-    chosen.clone()
-}
-
-fn collect_unique_local_ips(buckets: &EndpointBuckets) -> BTreeSet<IpAddr> {
-    // KEP-1669: `healthCheckNodePort` counts ONLY distinct ready (non-terminating) local
-    // endpoint target IPs so external load balancers drain traffic away from terminating pods.
-    buckets.primary_local.iter().map(|ep| ep.ip).collect()
+    chosen
 }
 
 /// Strictly resolves the backend target port from an `EndpointSlice` for a `ServicePort`,

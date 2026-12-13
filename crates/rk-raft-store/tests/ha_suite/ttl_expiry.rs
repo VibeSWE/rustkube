@@ -80,7 +80,7 @@ fn ha_three_voter_ttl_key_expires_and_replicates_to_followers_and_checkpoints() 
         c.run_until(2_000, |cl| {
             [1u64, 2, 3].into_iter().enumerate().all(|(idx, id)| {
                 cl.replica(id)
-                    .and_then(|r| r.latest_snapshot())
+                    .and_then(rk_raft_store::ha::Replica::latest_snapshot)
                     .is_some_and(|b| b.index >= target_snaps[idx])
             })
         }),
@@ -121,8 +121,10 @@ fn ha_three_voter_ttl_key_expires_and_replicates_to_followers_and_checkpoints() 
             "voter {id}: non-TTL key must remain"
         );
 
-        let blob = r.latest_snapshot().expect("voter snapshot must exist");
-        let (_, ck) = decode_snapshot(&blob.bytes, 1 << 30).unwrap();
+        let snap_bytes = c
+            .latest_snapshot_bytes(id)
+            .expect("voter snapshot must exist");
+        let (_, ck) = decode_snapshot(&snap_bytes, 1 << 30).unwrap();
         assert!(
             !ck.entries.iter().any(|e| e.key == ev_key),
             "voter {id}: expired event must be gone from persisted snapshot/checkpoint entry table (entries={})",
@@ -290,13 +292,13 @@ fn ha_pre_existing_lease_less_events_stay_after_snapshot_restart() {
     assert!(c.run_until(2_000, |cl| {
         [1u64, 2, 3].into_iter().enumerate().all(|(idx, id)| {
             cl.replica(id)
-                .and_then(|r| r.latest_snapshot())
+                .and_then(rk_raft_store::ha::Replica::latest_snapshot)
                 .is_some_and(|b| b.index >= targets[idx])
         })
     }));
     for id in [1u64, 2, 3] {
-        let blob = c.replica(id).unwrap().latest_snapshot().unwrap();
-        let (_, ck) = decode_snapshot(&blob.bytes, 1 << 30).unwrap();
+        let snap_bytes = c.latest_snapshot_bytes(id).unwrap();
+        let (_, ck) = decode_snapshot(&snap_bytes, 1 << 30).unwrap();
         assert!(
             !ck.has_ttl_table(),
             "voter {id}: pre-upgrade snapshot must have flags == 0"

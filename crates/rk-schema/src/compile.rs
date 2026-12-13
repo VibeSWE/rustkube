@@ -1,6 +1,8 @@
 //! Structural OpenAPI v3 schema compiler producing an immutable, `Send + Sync`
 //! flat [`SchemaNode`] arena IR (`CompiledSchema`).
 
+use std::collections::HashMap;
+
 use regex::Regex;
 use rk_dyndoc::DynDoc;
 
@@ -37,6 +39,13 @@ pub(crate) struct SchemaSpan {
 
 impl SchemaSpan {
     pub(crate) const EMPTY: Self = Self { start: 0, len: 0 };
+}
+
+/// Compact `(offset, len)` span into [`CompiledSchema::string_data`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Hash)]
+pub(crate) struct StrSpan {
+    pub(crate) start: u32,
+    pub(crate) len: u32,
 }
 
 /// OpenAPI v3 primitive/container type.
@@ -317,11 +326,11 @@ impl Default for CompileOptions {
 pub struct CompiledSchema {
     pub(crate) nodes: Vec<SchemaNode>,
     pub(crate) properties: Vec<SchemaProp>,
-    pub(crate) strings: Vec<String>,
+    pub(crate) string_data: String,
+    pub(crate) string_spans: Vec<StrSpan>,
     pub(crate) required_keys: Vec<u32>,
     pub(crate) list_map_key_ids: Vec<u32>,
     pub(crate) regexes: Vec<Regex>,
-    pub(crate) regex_sources: Vec<String>,
     pub(crate) defaults: Vec<DynDoc>,
     pub(crate) enum_values: Vec<DynDoc>,
     pub(crate) numeric_bounds: Vec<NumericBounds>,
@@ -371,16 +380,27 @@ impl CompiledSchema {
         for col in &options.printer_columns {
             printer_columns.push(CompiledPrinterColumn::compile(col)?);
         }
+        Self::compile_with_precompiled(props, options.crd_root, scale_paths, printer_columns)
+    }
 
+    /// Compiles an OpenAPI v3 structural schema using pre-compiled `scale_paths`
+    /// and `printer_columns` (avoiding redundant JSONPath compilation when callers
+    /// have already validated and compiled them).
+    pub fn compile_with_precompiled(
+        props: &JsonSchemaProps,
+        crd_root: bool,
+        scale_paths: Option<CompiledScalePaths>,
+        printer_columns: Vec<CompiledPrinterColumn>,
+    ) -> Result<Self, SchemaError> {
         let mut builder = Compiler {
             schema: Self {
                 nodes: Vec::new(),
                 properties: Vec::new(),
-                strings: Vec::new(),
+                string_data: String::new(),
+                string_spans: Vec::new(),
                 required_keys: Vec::new(),
                 list_map_key_ids: Vec::new(),
                 regexes: Vec::new(),
-                regex_sources: Vec::new(),
                 defaults: Vec::new(),
                 enum_values: Vec::new(),
                 numeric_bounds: Vec::new(),
@@ -388,10 +408,11 @@ impl CompiledSchema {
                 combinator_children: Vec::new(),
                 validation_rules: Vec::new(),
                 root: SchemaNodeId(0),
-                crd_root: options.crd_root,
+                crd_root,
                 scale_paths,
                 printer_columns,
             },
+            string_dedup: HashMap::new(),
             default_checks: Vec::new(),
         };
 
@@ -399,7 +420,7 @@ impl CompiledSchema {
             props,
             "",
             NodeContext {
-                is_root: options.crd_root,
+                is_root: crd_root,
                 in_value_validation: false,
                 parent_int_or_string: false,
                 allow_int_or_string_any_of: false,
@@ -511,7 +532,12 @@ impl CompiledSchema {
     }
 
     pub(crate) fn str_by_idx(&self, idx: u32) -> &str {
-        self.strings.get(idx as usize).map_or("", String::as_str)
+        let Some(span) = self.string_spans.get(idx as usize) else {
+            return "";
+        };
+        let start = span.start as usize;
+        let end = start.saturating_add(span.len as usize);
+        self.string_data.get(start..end).unwrap_or("")
     }
 
     fn validate_compiled_default(
@@ -568,6 +594,7 @@ struct NodeContext {
 
 struct Compiler {
     schema: CompiledSchema,
+    string_dedup: HashMap<String, u32>,
     default_checks: Vec<(SchemaNodeId, u32, String)>,
 }
 
@@ -690,10 +717,20 @@ impl Compiler {
     }
 
     fn intern_string(&mut self, s: &str, path: &str) -> Result<u32, SchemaError> {
-        let idx = u32::try_from(self.schema.strings.len()).map_err(|_err| {
+        if let Some(&idx) = self.string_dedup.get(s) {
+            return Ok(idx);
+        }
+        let idx = u32::try_from(self.schema.string_spans.len()).map_err(|_err| {
             schema_err(SchemaErrorKind::ArenaOverflow, path, "strings table > u32")
         })?;
-        self.schema.strings.push(s.to_owned());
+        let start = u32::try_from(self.schema.string_data.len()).map_err(|_err| {
+            schema_err(SchemaErrorKind::ArenaOverflow, path, "string arena > u32")
+        })?;
+        let len = u32::try_from(s.len())
+            .map_err(|_err| schema_err(SchemaErrorKind::ArenaOverflow, path, "string len > u32"))?;
+        self.schema.string_data.push_str(s);
+        self.schema.string_spans.push(StrSpan { start, len });
+        self.string_dedup.insert(s.to_owned(), idx);
         Ok(idx)
     }
 
@@ -821,7 +858,6 @@ impl Compiler {
             schema_err(SchemaErrorKind::ArenaOverflow, path, "regex table > u32")
         })?;
         self.schema.regexes.push(compiled);
-        self.schema.regex_sources.push(pat.to_owned());
         Ok(Some(idx))
     }
 
@@ -1677,5 +1713,54 @@ pub(crate) fn format_child_path(parent: &str, key: &str) -> String {
         key.to_owned()
     } else {
         format!("{parent}.{key}")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn string_arena_deduplicates_repeated_property_names() {
+        let schema = CompiledSchema::from_json_str(
+            r#"{
+                "type": "object",
+                "properties": {
+                    "a": {
+                        "type": "object",
+                        "required": ["name", "type"],
+                        "properties": {
+                            "name": { "type": "string", "pattern": "^[a-z]+$" },
+                            "type": { "type": "string" },
+                            "status": { "type": "string" },
+                            "message": { "type": "string" }
+                        }
+                    },
+                    "b": {
+                        "type": "object",
+                        "required": ["name", "type"],
+                        "properties": {
+                            "name": { "type": "string" },
+                            "type": { "type": "string" },
+                            "status": { "type": "string" },
+                            "message": { "type": "string" }
+                        }
+                    }
+                }
+            }"#,
+        )
+        .expect("compile schema");
+
+        // 6 unique names ("a", "b", "name", "type", "status", "message") instead of 14.
+        assert_eq!(schema.string_spans.len(), 6);
+        assert_eq!(
+            schema.string_data.len(),
+            "a".len() + "b".len() + "name".len() + "type".len() + "status".len() + "message".len()
+        );
+        let a_id = schema.property(schema.root(), "a").expect("a");
+        let b_id = schema.property(schema.root(), "b").expect("b");
+        assert!(schema.property(a_id, "name").is_some());
+        assert!(schema.property(b_id, "message").is_some());
+        assert_eq!(schema.regexes.first().map(Regex::as_str), Some("^[a-z]+$"));
     }
 }

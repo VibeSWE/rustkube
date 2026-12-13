@@ -78,15 +78,25 @@ fn learner_catches_up_from_chunked_zstd_snapshot_then_promotes() {
     })));
     c.run(50);
     let lr = c.replica(leader).unwrap();
-    let blob = lr.latest_snapshot().unwrap().clone();
+    let info = lr.latest_snapshot().unwrap();
+    assert!(
+        lr.node().snapshot_source_meta().is_some(),
+        "leader missing snapshot source metadata"
+    );
+    assert!(
+        lr.node().snapshot_source().is_none(),
+        "idle leader must not pin full compressed snapshot bytes in RAM"
+    );
     assert!(
         lr.node().log().first_index() > 100,
         "leader log not compacted"
     );
-    let (meta, raw_len, payload) = decode_snapshot_meta(&blob.bytes).unwrap();
+    let chunks_before = lr.node().stats().snapshot_chunks_sent;
+    let snap_bytes = c.latest_snapshot_bytes(leader).unwrap();
+    let (meta, raw_len, payload) = decode_snapshot_meta(&snap_bytes).unwrap();
     assert_eq!(
         (meta.index, meta.membership.voters()),
-        (blob.index, &[1, 2, 3][..])
+        (info.index, &[1, 2, 3][..])
     );
     assert!(meta.wal_floor > 0, "WAL floor did not advance");
     assert!(
@@ -94,7 +104,6 @@ fn learner_catches_up_from_chunked_zstd_snapshot_then_promotes() {
         "zstd payload {} vs raw {raw_len}",
         payload.len()
     );
-    let chunks_before = lr.node().stats().snapshot_chunks_sent;
 
     // Join replica 4 as a learner: it must be fed the snapshot (in 4 KiB chunks).
     let resp = call(
@@ -128,16 +137,20 @@ fn learner_catches_up_from_chunked_zstd_snapshot_then_promotes() {
         "learner never caught up"
     );
     let lr = c.replica(leader).unwrap();
+    assert!(
+        lr.node().snapshot_source().is_none(),
+        "leader must drop in-RAM snapshot bytes once transfer completes"
+    );
     let sent = lr.node().stats().snapshot_chunks_sent - chunks_before;
-    let expect_chunks = (blob.bytes.len() as u64).div_ceil(4096);
+    let expect_chunks = info.wire_len.div_ceil(4096);
     assert!(
         sent >= expect_chunks,
         "{sent} chunks sent for a {} B snapshot",
-        blob.bytes.len()
+        info.wire_len
     );
     let r4 = c.replica(4).unwrap();
     assert_eq!(r4.stats().snapshots_installed, 1);
-    assert!(r4.node().log().snapshot_index() >= blob.index);
+    assert!(r4.node().log().snapshot_index() >= info.index);
 
     // Promote and read linearizably on the new voter.
     let resp = call(
@@ -407,4 +420,54 @@ fn membership_and_leadership_admin_is_validated_and_quorum_safe() {
         3_000,
     );
     assert!(matches!(resp, Some(Response::Proposal(Ok(_)))), "{resp:?}");
+}
+
+/// `checkpoint_every_bytes` triggers periodic snapshots before `checkpoint_every_entries`,
+/// and `log_retain_bytes` bounds the retained in-memory `RaftLog` payload bytes after
+/// snapshot compaction.
+#[test]
+fn byte_budget_triggers_snapshot_and_bounds_retained_log() {
+    let mut spec = ClusterSpec::new(&[1, 2, 3], 0x22_B17E);
+    spec.tune = |c| {
+        c.checkpoint_every_entries = 10_000;
+        c.checkpoint_every_bytes = 32 * 1024;
+        c.log_retain_entries = 10_000;
+        c.log_retain_bytes = 16 * 1024;
+    };
+    let mut c = Cluster::new(&spec);
+    let mut ids: ReqId = 0;
+    let leader = c.wait_leader(3_000);
+    let payload = Bytes::from(vec![b'b'; 1024]);
+    for i in 0..100u64 {
+        let resp = call(
+            &mut c,
+            leader,
+            put(&format!("/bytes/{i:04}"), payload.clone()),
+            &mut ids,
+            2_000,
+        )
+        .unwrap();
+        assert!(matches!(resp, Response::Proposal(Ok(_))));
+    }
+    assert!(c.run_until(3_000, |c| {
+        [1, 2, 3].iter().all(|&id| {
+            c.replica(id)
+                .and_then(rk_raft_store::ha::Replica::latest_snapshot)
+                .is_some_and(|s| s.index > 80)
+        })
+    }));
+    let lr = c.replica(leader).unwrap();
+    assert!(
+        lr.stats().snapshots_published >= 1,
+        "byte threshold did not trigger periodic snapshot"
+    );
+    assert!(
+        lr.node().log().first_index() > 15,
+        "log_retain_bytes did not compact log below log_retain_entries (first_index={})",
+        lr.node().log().first_index()
+    );
+    assert!(
+        lr.node().snapshot_source().is_none(),
+        "idle leader must not retain snapshot bytes in RAM"
+    );
 }

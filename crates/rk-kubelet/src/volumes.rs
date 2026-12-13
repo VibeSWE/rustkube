@@ -569,6 +569,25 @@ pub struct VolumeSources {
 }
 
 impl VolumeSources {
+    /// Drops heavy fetched payload maps (`config_maps`, `secrets`,
+    /// `cluster_trust_bundles_by_name`, `cluster_trust_bundles_list`) once
+    /// volumes have been materialised and container environments resolved,
+    /// retaining only lightweight steady-state metadata (`tokens`,
+    /// `token_lifetimes`, `claims`, `pod_certificates`, `images`).
+    ///
+    /// Returns `true` if any payload map held entries that were released.
+    pub fn clear_payloads(&mut self) -> bool {
+        let had = !self.config_maps.is_empty()
+            || !self.secrets.is_empty()
+            || !self.cluster_trust_bundles_by_name.is_empty()
+            || self.cluster_trust_bundles_list.is_some();
+        self.config_maps = BTreeMap::new();
+        self.secrets = BTreeMap::new();
+        self.cluster_trust_bundles_by_name = BTreeMap::new();
+        self.cluster_trust_bundles_list = None;
+        had
+    }
+
     /// Earliest token or pod-certificate refresh deadline (`None` = none scheduled).
     #[must_use]
     pub fn next_token_refresh(&self) -> Option<SystemTime> {
@@ -981,31 +1000,33 @@ pub fn claim_source(pv_name: &str, pv: &v1::PersistentVolume) -> ClaimSource {
     }
 }
 
-/// Converts an API ConfigMap into `rk-projected` data.
+/// Converts an API ConfigMap into `rk-projected` data, moving its maps
+/// without cloning their bytes.
 #[must_use]
-pub fn config_map_data(cm: &v1::ConfigMap) -> ConfigMapData {
+pub fn config_map_data(cm: v1::ConfigMap) -> ConfigMapData {
     ConfigMapData {
-        data: cm.data.clone().unwrap_or_default(),
+        data: cm.data.unwrap_or_default(),
         binary_data: cm
             .binary_data
-            .iter()
+            .into_iter()
             .flatten()
-            .map(|(k, v)| (k.clone(), v.clone().unwrap_or_default()))
+            .map(|(k, v)| (k, v.unwrap_or_default()))
             .collect(),
     }
 }
 
-/// Converts an API Secret into `rk-projected` data (`stringData` merged).
+/// Converts an API Secret into `rk-projected` data (`stringData` merged),
+/// moving its maps without cloning their bytes.
 #[must_use]
-pub fn secret_data(s: &v1::Secret) -> SecretData {
+pub fn secret_data(s: v1::Secret) -> SecretData {
     let mut data: BTreeMap<String, Vec<u8>> = s
         .data
-        .iter()
+        .into_iter()
         .flatten()
-        .map(|(k, v)| (k.clone(), v.clone().unwrap_or_default()))
+        .map(|(k, v)| (k, v.unwrap_or_default()))
         .collect();
-    for (k, v) in s.string_data.iter().flatten() {
-        data.insert(k.clone(), v.as_bytes().to_vec());
+    for (k, v) in s.string_data.into_iter().flatten() {
+        data.insert(k, v.into_bytes());
     }
     SecretData { data }
 }
@@ -1388,7 +1409,7 @@ async fn fetch_single_source<C: RkClient>(
                 let imm = cm.0.immutable == Some(true);
                 let rv = cm.0.metadata.resource_version.clone();
                 Ok(Some((
-                    CachedPayload::ConfigMap(config_map_data(&cm)),
+                    CachedPayload::ConfigMap(config_map_data(cm.0)),
                     imm,
                     rv,
                 )))
@@ -1403,7 +1424,7 @@ async fn fetch_single_source<C: RkClient>(
             Ok(s) => {
                 let imm = s.0.immutable == Some(true);
                 let rv = s.0.metadata.resource_version.clone();
-                Ok(Some((CachedPayload::Secret(secret_data(&s)), imm, rv)))
+                Ok(Some((CachedPayload::Secret(secret_data(s.0)), imm, rv)))
             }
             Err(e) if e.is_not_found() => Ok(None),
             Err(e) => Err(Error::api("get secret", e)),
@@ -1437,7 +1458,7 @@ async fn run_source_watch<C: RkClient + 'static>(
                     match ev {
                         Some(Ok(ClientWatchEvent::Added(cm) | ClientWatchEvent::Modified(cm))) => {
                             let imm = cm.0.immutable == Some(true);
-                            let data = CachedPayload::ConfigMap(config_map_data(&cm));
+                            let data = CachedPayload::ConfigMap(config_map_data(cm.0));
                             if apply_watch_update(&inner, &key, data, imm) {
                                 break;
                             }
@@ -1463,7 +1484,7 @@ async fn run_source_watch<C: RkClient + 'static>(
                     match ev {
                         Some(Ok(ClientWatchEvent::Added(s) | ClientWatchEvent::Modified(s))) => {
                             let imm = s.0.immutable == Some(true);
-                            let data = CachedPayload::Secret(secret_data(&s));
+                            let data = CachedPayload::Secret(secret_data(s.0));
                             if apply_watch_update(&inner, &key, data, imm) {
                                 break;
                             }
@@ -1582,7 +1603,7 @@ pub async fn fetch_volume_sources_with<C: RkClient>(
             .await;
         match got {
             Ok(cm) => {
-                out.config_maps.insert(name, Some(config_map_data(&cm)));
+                out.config_maps.insert(name, Some(config_map_data(cm.0)));
             }
             Err(e) if e.is_not_found() => {
                 out.config_maps.insert(name, None);
@@ -1601,7 +1622,7 @@ pub async fn fetch_volume_sources_with<C: RkClient>(
             .await;
         match got {
             Ok(s) => {
-                out.secrets.insert(name, Some(secret_data(&s)));
+                out.secrets.insert(name, Some(secret_data(s.0)));
             }
             Err(e) if e.is_not_found() => {
                 out.secrets.insert(name, None);
@@ -6105,6 +6126,49 @@ mod shutdown_release_tests {
     /// `unshare -Urm` for real tmpfs mounts; it FAILS (never passes vacuously)
     /// where that is unavailable, hence `#[ignore]` — the same planner is
     /// covered unprivileged by `shutdown_plan_tests`.
+    #[test]
+    fn clear_payloads_drops_heavy_maps_but_keeps_steady_state_metadata() {
+        let mut s = VolumeSources::default();
+        s.config_maps.insert(
+            "cm".to_owned(),
+            Some(config_map_data(v1::ConfigMap {
+                data: Some(BTreeMap::from([("k".to_owned(), "v".to_owned())])),
+                ..v1::ConfigMap::default()
+            })),
+        );
+        s.secrets.insert(
+            "sec".to_owned(),
+            Some(secret_data(v1::Secret {
+                string_data: Some(BTreeMap::from([("pw".to_owned(), "topsecret".to_owned())])),
+                ..v1::Secret::default()
+            })),
+        );
+        s.cluster_trust_bundles_by_name
+            .insert("ctb".to_owned(), Some("PEM".to_owned()));
+        s.cluster_trust_bundles_list = Some(vec![ClusterTrustBundleEntry::default()]);
+        let tok_key = ("aud".to_owned(), 3600);
+        s.tokens.insert(tok_key.clone(), b"jwt".to_vec());
+        s.token_lifetimes.insert(
+            tok_key.clone(),
+            TokenLifetime {
+                expires: SystemTime::UNIX_EPOCH + Duration::from_secs(3600),
+                refresh_at: SystemTime::UNIX_EPOCH + Duration::from_secs(2880),
+            },
+        );
+        s.claims
+            .insert("pvc".to_owned(), ClaimSource::Pending("p".to_owned()));
+
+        assert!(s.clear_payloads());
+        assert!(s.config_maps.is_empty());
+        assert!(s.secrets.is_empty());
+        assert!(s.cluster_trust_bundles_by_name.is_empty());
+        assert!(s.cluster_trust_bundles_list.is_none());
+        assert!(!s.clear_payloads());
+        assert_eq!(s.tokens.get(&tok_key).map(Vec::as_slice), Some(&b"jwt"[..]));
+        assert!(s.next_token_refresh().is_some());
+        assert!(s.claims.contains_key("pvc"));
+    }
+
     #[test]
     #[ignore = "requires CAP_SYS_ADMIN / userns mount"]
     fn shutdown_release_unmounts_projected_tokens_but_keeps_memory_empty_dirs() {

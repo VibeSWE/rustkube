@@ -295,21 +295,27 @@ pub fn pod_cgroup_usage(
 
 /// Max recursion depth for per-pod disk accounting.
 const DISK_WALK_MAX_DEPTH: usize = 64;
+/// Upper bound on directory entries visited during one pod's disk accounting
+/// walk, preventing unbounded memory / CPU work on pathological trees.
+const MAX_DU_ENTRIES: usize = 65_536;
 
 /// Recursively sums `(disk_bytes, unique_inodes)` beneath pinned directory `dir`
 /// on `expected_dev` using `openat(..., O_NOFOLLOW)` / `statat(..., SYMLINK_NOFOLLOW)`
-/// (no symlink following, no path-swap TOCTOU), deduplicating hardlinks by
-/// `(st_dev, st_ino)`.
+/// (no symlink following, no path-swap TOCTOU), deduplicating hardlinks
+/// (`st_nlink > 1`) by `st_ino` and bounding total visited entries by
+/// [`MAX_DU_ENTRIES`].
+#[allow(clippy::too_many_arguments)]
 fn walk_fd_same_dev(
     dir: BorrowedFd<'_>,
     expected_dev: u64,
-    seen: &mut std::collections::BTreeSet<(u64, u64)>,
+    seen: &mut std::collections::BTreeSet<u64>,
+    entries: &mut usize,
     bytes: &mut u64,
     inodes: &mut u64,
     depth: usize,
 ) {
     use rustix::fs::{AtFlags, FileType};
-    if depth > DISK_WALK_MAX_DEPTH {
+    if depth > DISK_WALK_MAX_DEPTH || *entries >= MAX_DU_ENTRIES {
         return;
     }
     let Ok(dstat) = rustix::fs::fstat(dir) else {
@@ -318,7 +324,12 @@ fn walk_fd_same_dev(
     if dstat.st_dev != expected_dev {
         return;
     }
-    if seen.insert((dstat.st_dev, dstat.st_ino)) {
+    *entries = entries.saturating_add(1);
+    #[allow(clippy::useless_conversion)]
+    let dir_ino = u64::from(dstat.st_ino);
+    #[allow(clippy::useless_conversion)]
+    let dir_nlink = u64::from(dstat.st_nlink);
+    if dir_nlink <= 1 || seen.insert(dir_ino) {
         *inodes = inodes.saturating_add(1);
         let allocated = u64::try_from(dstat.st_blocks)
             .unwrap_or(0)
@@ -334,6 +345,9 @@ fn walk_fd_same_dev(
         return;
     };
     for ent in iter.flatten() {
+        if *entries >= MAX_DU_ENTRIES {
+            return;
+        }
         let name = ent.file_name();
         if name.to_bytes() == b"." || name.to_bytes() == b".." {
             continue;
@@ -354,19 +368,81 @@ fn walk_fd_same_dev(
                     | rustix::fs::OFlags::NOFOLLOW,
                 rustix::fs::Mode::empty(),
             ) {
-                walk_fd_same_dev(sub.as_fd(), expected_dev, seen, bytes, inodes, depth + 1);
+                walk_fd_same_dev(
+                    sub.as_fd(),
+                    expected_dev,
+                    seen,
+                    entries,
+                    bytes,
+                    inodes,
+                    depth + 1,
+                );
             }
-        } else if seen.insert((st.st_dev, st.st_ino)) {
-            *inodes = inodes.saturating_add(1);
-            let allocated = u64::try_from(st.st_blocks).unwrap_or(0).saturating_mul(512);
-            let size = u64::try_from(st.st_size).unwrap_or(0);
-            *bytes = bytes.saturating_add(if allocated > 0 {
-                allocated
-            } else {
-                size.min(4096)
-            });
+        } else {
+            *entries = entries.saturating_add(1);
+            #[allow(clippy::useless_conversion)]
+            let nlink = u64::from(st.st_nlink);
+            #[allow(clippy::useless_conversion)]
+            let is_new = nlink <= 1 || seen.insert(u64::from(st.st_ino));
+            if is_new {
+                *inodes = inodes.saturating_add(1);
+                let allocated = u64::try_from(st.st_blocks).unwrap_or(0).saturating_mul(512);
+                let size = u64::try_from(st.st_size).unwrap_or(0);
+                *bytes = bytes.saturating_add(if allocated > 0 {
+                    allocated
+                } else {
+                    size.min(4096)
+                });
+            }
         }
     }
+}
+
+/// Reads the small `<container>/<ROOTFS_POD_MARKER>` file into a stack buffer
+/// to check whether it matches `uid` without allocating a `String` per
+/// container directory.
+fn marker_matches_uid(
+    containers_dir: BorrowedFd<'_>,
+    ent_name: &std::ffi::CStr,
+    uid: &str,
+) -> bool {
+    use rustix::fs::{Mode, OFlags};
+    use std::io::Read as _;
+    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC | OFlags::NOFOLLOW;
+    let Ok(cdir) = rustix::fs::openat(containers_dir, ent_name, flags, Mode::empty()) else {
+        return false;
+    };
+    let Ok(mfd) = rustix::fs::openat(
+        cdir.as_fd(),
+        ROOTFS_POD_MARKER,
+        OFlags::RDONLY | OFlags::CLOEXEC | OFlags::NOFOLLOW,
+        Mode::empty(),
+    ) else {
+        return false;
+    };
+    let mut buf = [0u8; 128];
+    let mut f = std::fs::File::from(mfd);
+    let mut len = 0usize;
+    while len < buf.len() {
+        let Some(dst) = buf.get_mut(len..) else {
+            break;
+        };
+        match f.read(dst) {
+            Ok(0) => {
+                return std::str::from_utf8(buf.get(..len).unwrap_or_default())
+                    .is_ok_and(|s| s.trim() == uid);
+            }
+            Ok(n) => len += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+    let mut rest = Vec::with_capacity(256);
+    rest.extend_from_slice(&buf);
+    if f.read_to_end(&mut rest).is_err() {
+        return false;
+    }
+    std::str::from_utf8(&rest).is_ok_and(|s| s.trim() == uid)
 }
 
 fn open_dir_nofollow(path: &Path) -> Option<OwnedFd> {
@@ -403,29 +479,79 @@ pub fn pod_disk_usage(
     pod_name: &str,
     uid: &str,
 ) -> Option<(u64, u64)> {
-    let mut seen = std::collections::BTreeSet::new();
+    let mut seen_by_dev: std::collections::BTreeMap<u64, std::collections::BTreeSet<u64>> =
+        std::collections::BTreeMap::new();
+    let mut entries = 0usize;
     let mut bytes = 0u64;
     let mut inodes = 0u64;
     let mut found_any = false;
 
     // 1. Container writable layers under `<rt_state_dir>/containers/<cid>/upper`.
     let containers_dir = rt_state_dir.join("containers");
-    if let Ok(rd) = std::fs::read_dir(&containers_dir) {
-        for ent in rd.flatten() {
-            let dir = ent.path();
-            let Ok(owner) = std::fs::read_to_string(dir.join(ROOTFS_POD_MARKER)) else {
-                continue;
-            };
-            if owner.trim() != uid {
-                continue;
+    if let Some(croot) = open_dir_nofollow(&containers_dir) {
+        if let Ok(iter) = rustix::fs::Dir::read_from(croot.as_fd()) {
+            for ent in iter.flatten() {
+                if entries >= MAX_DU_ENTRIES {
+                    break;
+                }
+                let name = ent.file_name();
+                if name.to_bytes() == b"." || name.to_bytes() == b".." {
+                    continue;
+                }
+                if !marker_matches_uid(croot.as_fd(), name, uid) {
+                    continue;
+                }
+                let flags = rustix::fs::OFlags::RDONLY
+                    | rustix::fs::OFlags::DIRECTORY
+                    | rustix::fs::OFlags::CLOEXEC
+                    | rustix::fs::OFlags::NOFOLLOW;
+                if let Ok(cdir) =
+                    rustix::fs::openat(croot.as_fd(), name, flags, rustix::fs::Mode::empty())
+                {
+                    if let Ok(upper_fd) =
+                        rustix::fs::openat(cdir.as_fd(), "upper", flags, rustix::fs::Mode::empty())
+                    {
+                        if let Ok(st) = rustix::fs::fstat(upper_fd.as_fd()) {
+                            found_any = true;
+                            #[allow(clippy::useless_conversion)]
+                            let dev = u64::from(st.st_dev);
+                            let seen = seen_by_dev.entry(dev).or_default();
+                            walk_fd_same_dev(
+                                upper_fd.as_fd(),
+                                st.st_dev,
+                                seen,
+                                &mut entries,
+                                &mut bytes,
+                                &mut inodes,
+                                0,
+                            );
+                        }
+                    }
+                }
             }
-            if let Some(upper_fd) = open_dir_nofollow(&dir.join("upper")) {
-                if let Ok(st) = rustix::fs::fstat(upper_fd.as_fd()) {
+        }
+    }
+
+    // 2. Pod disk-backed volumes (`<kubelet_root>/pods/<uid>/volumes`).
+    let vol_dir = kubelet_root.join("pods").join(uid).join("volumes");
+    if entries < MAX_DU_ENTRIES {
+        if let (Some(root_fd), Some(vol_fd)) =
+            (open_dir_nofollow(kubelet_root), open_dir_nofollow(&vol_dir))
+        {
+            if let (Ok(root_st), Ok(vol_st)) = (
+                rustix::fs::fstat(root_fd.as_fd()),
+                rustix::fs::fstat(vol_fd.as_fd()),
+            ) {
+                if vol_st.st_dev == root_st.st_dev {
                     found_any = true;
+                    #[allow(clippy::useless_conversion)]
+                    let dev = u64::from(root_st.st_dev);
+                    let seen = seen_by_dev.entry(dev).or_default();
                     walk_fd_same_dev(
-                        upper_fd.as_fd(),
-                        st.st_dev,
-                        &mut seen,
+                        vol_fd.as_fd(),
+                        root_st.st_dev,
+                        seen,
+                        &mut entries,
                         &mut bytes,
                         &mut inodes,
                         0,
@@ -435,42 +561,25 @@ pub fn pod_disk_usage(
         }
     }
 
-    // 2. Pod disk-backed volumes (`<kubelet_root>/pods/<uid>/volumes`).
-    let vol_dir = kubelet_root.join("pods").join(uid).join("volumes");
-    if let (Some(root_fd), Some(vol_fd)) =
-        (open_dir_nofollow(kubelet_root), open_dir_nofollow(&vol_dir))
-    {
-        if let (Ok(root_st), Ok(vol_st)) = (
-            rustix::fs::fstat(root_fd.as_fd()),
-            rustix::fs::fstat(vol_fd.as_fd()),
-        ) {
-            if vol_st.st_dev == root_st.st_dev {
+    // 3. Pod logs (`<log_root>/<ns>_<name>_<uid>`).
+    let pod_log_dir = log_root.join(format!("{pod_namespace}_{pod_name}_{uid}"));
+    if entries < MAX_DU_ENTRIES {
+        if let Some(log_fd) = open_dir_nofollow(&pod_log_dir) {
+            if let Ok(log_st) = rustix::fs::fstat(log_fd.as_fd()) {
                 found_any = true;
+                #[allow(clippy::useless_conversion)]
+                let dev = u64::from(log_st.st_dev);
+                let seen = seen_by_dev.entry(dev).or_default();
                 walk_fd_same_dev(
-                    vol_fd.as_fd(),
-                    root_st.st_dev,
-                    &mut seen,
+                    log_fd.as_fd(),
+                    log_st.st_dev,
+                    seen,
+                    &mut entries,
                     &mut bytes,
                     &mut inodes,
                     0,
                 );
             }
-        }
-    }
-
-    // 3. Pod logs (`<log_root>/<ns>_<name>_<uid>`).
-    let pod_log_dir = log_root.join(format!("{pod_namespace}_{pod_name}_{uid}"));
-    if let Some(log_fd) = open_dir_nofollow(&pod_log_dir) {
-        if let Ok(log_st) = rustix::fs::fstat(log_fd.as_fd()) {
-            found_any = true;
-            walk_fd_same_dev(
-                log_fd.as_fd(),
-                log_st.st_dev,
-                &mut seen,
-                &mut bytes,
-                &mut inodes,
-                0,
-            );
         }
     }
 

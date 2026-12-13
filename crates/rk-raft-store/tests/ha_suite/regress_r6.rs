@@ -124,10 +124,17 @@ fn p1_uncertified_checkpoint_fails_closed_and_peer_snapshot_installs_authoritati
         file_is_authoritative(&mut ck, 10),
         "installed peer snapshot persisted without authoritative bit"
     );
+    assert!(
+        n.r.node().snapshot_source_meta().is_some(),
+        "no send source metadata"
+    );
+    assert!(
+        n.r.node().snapshot_source().is_none(),
+        "idle snapshot pinned in RAM"
+    );
     let src =
-        n.r.node()
-            .snapshot_source()
-            .cloned()
+        n.r.load_latest_wire_snapshot(&mut ck)
+            .unwrap()
             .expect("no send source");
     assert_eq!(src.bytes[6] & 8, 0, "the local-only bit is streamed");
     drop(n);
@@ -135,7 +142,8 @@ fn p1_uncertified_checkpoint_fails_closed_and_peer_snapshot_installs_authoritati
     let n = Joiner::open(&cfg, &disk, &mut ck);
     assert_eq!(n.r.applied(), 10);
     assert_eq!(n.r.node().membership().voters(), &[1, 2, 3, 4][..]);
-    assert!(n.r.node().snapshot_source().is_some());
+    assert!(n.r.node().snapshot_source_meta().is_some());
+    assert!(n.r.node().snapshot_source().is_none());
 }
 
 /// An authoritative HA checkpoint recovers its committed membership even when reopened
@@ -153,13 +161,18 @@ fn p1_authoritative_checkpoint_recovers_with_empty_initial_voters() {
         file_is_authoritative(&mut f.ck, 5),
         "checkpoint lacks the bit"
     );
-    assert_eq!(f.r.latest_snapshot().unwrap().bytes[6] & 8, 0);
+    let src =
+        f.r.load_latest_wire_snapshot(&mut f.ck)
+            .unwrap()
+            .expect("no wire snapshot");
+    assert_eq!(src.bytes[6] & 8, 0);
 
     f.cfg.initial_voters = Vec::new();
     f.reopen().unwrap();
     assert_eq!(f.r.applied(), 5);
     assert_eq!(f.r.node().membership().voters(), &[1, 2, 3][..]);
-    assert!(f.r.node().snapshot_source().is_some());
+    assert!(f.r.node().snapshot_source_meta().is_some());
+    assert!(f.r.node().snapshot_source().is_none());
 }
 
 // ---------------------------------------------------------------------- P2-1
@@ -206,7 +219,7 @@ fn p2_1_periodic_checkpoint_retries_after_transient_enospc_on_an_idle_cluster() 
     assert_eq!(f.r.latest_snapshot().map(|b| b.index), Some(applied));
     assert_eq!(f.r.stats().snapshots_published, 1);
     assert_eq!(f.r.stats().snapshot_failures, 1);
-    assert!(latest_floor(&f.r) > 0, "the WAL floor did not advance");
+    assert!(latest_floor(&mut f) > 0, "the WAL floor did not advance");
     assert!(f.ck.read(applied, u64::MAX).is_ok());
 }
 

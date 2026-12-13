@@ -304,6 +304,19 @@ pub fn sibling_launch_bin() -> PathBuf {
         .unwrap_or_else(|| PathBuf::from("rustkube-launch"))
 }
 
+/// Capacity ceiling (64 KiB) above which reusable scratch/log buffers are
+/// dropped and reset to `Vec::new()` after a burst.
+pub(crate) const SCRATCH_CAP_LIMIT: usize = 64 * 1024;
+
+/// Clears `buf` and releases its backing allocation if capacity exceeded
+/// [`SCRATCH_CAP_LIMIT`].
+pub(crate) fn reset_scratch(buf: &mut Vec<u8>) {
+    buf.clear();
+    if buf.capacity() > SCRATCH_CAP_LIMIT {
+        *buf = Vec::new();
+    }
+}
+
 /// The supervisor.
 pub struct Rt {
     pub(crate) cfg: RtConfig,
@@ -315,6 +328,9 @@ pub struct Rt {
     pub(crate) support: ExitInfoSupport,
     pub(crate) slots: Vec<Option<Live>>,
     pub(crate) slot_gen: Vec<u32>,
+    /// Monotonic generation counter so popped/reused slot indices never collide
+    /// with stale epoll tags from the same wakeup batch.
+    pub(crate) next_slot_gen: u32,
     pub(crate) by_id: BTreeMap<ContainerId, usize>,
     pub(crate) conns: Conns,
     pub(crate) conn_serial: Vec<u64>,
@@ -568,6 +584,7 @@ impl Rt {
             support,
             slots: Vec::new(),
             slot_gen: Vec::new(),
+            next_slot_gen: 0,
             by_id: BTreeMap::new(),
             conns: Conns::default(),
             conn_serial: Vec::new(),
@@ -1086,8 +1103,8 @@ impl Rt {
             return;
         }
         if self.anchor_out.is_empty() {
-            let fds: Vec<BorrowedFd<'_>> = fd.iter().map(AsFd::as_fd).collect();
-            match wire::send(&self.anchor, &msg, &fds) {
+            let borrowed = fd.as_ref().map(AsFd::as_fd);
+            match wire::send(&self.anchor, &msg, borrowed.as_slice()) {
                 Ok(()) => return,
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
                 Err(e) => return self.anchor_failed("send_failed", &e),
@@ -1105,8 +1122,8 @@ impl Rt {
     fn flush_anchor(&mut self) {
         while let Some((msg, fd)) = self.anchor_out.front() {
             let sent = {
-                let fds: Vec<BorrowedFd<'_>> = fd.iter().map(AsFd::as_fd).collect();
-                wire::send(&self.anchor, msg, &fds)
+                let borrowed = fd.as_ref().map(AsFd::as_fd);
+                wire::send(&self.anchor, msg, borrowed.as_slice())
             };
             match sent {
                 Ok(()) => {
@@ -1354,6 +1371,7 @@ impl Rt {
             };
             self.after_flow(i, flow);
         }
+        reset_scratch(&mut self.scratch);
     }
 
     /// Returns `false` when the anchor connection is gone.

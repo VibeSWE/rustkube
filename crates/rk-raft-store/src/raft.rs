@@ -65,7 +65,7 @@ use rk_wal::{
 
 use crate::checkpoint::{
     CHECKPOINT_HEADER_LEN, Checkpoint, CheckpointMeta, CheckpointStore,
-    DEFAULT_MAX_CHECKPOINT_BYTES, encode_checkpoint_with_ttls, load_latest, too_large,
+    DEFAULT_MAX_CHECKPOINT_BYTES, encode_checkpoint_stream, load_latest,
 };
 use crate::codec::{BatchMutation, EntryKind, LogEntry, PutEntry};
 use crate::error::{Error, ErrorKind, Result, codec_err, err, io_err, wal_err};
@@ -407,21 +407,23 @@ impl CheckpointJob {
         if index < newest {
             return Ok(CheckpointRun::Superseded(newest));
         }
-        let mut buf = Vec::with_capacity(64 + inner.snapshot.len() * 64);
-        let mut entries = inner.snapshot.iter_prefix(b"").map(|e| &**e);
-        encode_checkpoint_with_ttls(&inner.meta, &mut entries, inner.ttls.as_deref(), &mut buf)
-            .map_err(|e| codec_err(ErrorKind::CheckpointCorrupt, "encode checkpoint", e))?;
-        if u64::try_from(buf.len()).unwrap_or(u64::MAX) > inner.max_bytes {
-            // Never publish what a later open would refuse to read.
-            return Err(io_err("publish checkpoint", too_large()));
-        }
         // Re-check right before the write (still under the exclusive store borrow).
         let newest = inner.gate.high_water.load(Ordering::Acquire);
         if index < newest {
             return Ok(CheckpointRun::Superseded(newest));
         }
-        store
-            .publish(index, &buf)
+        // Stream directly to the checkpoint store's temp file (256 KiB BufWriter +
+        // incremental CRC32C) without building a giant doubling Vec<u8> in RAM.
+        let bytes = store
+            .publish_stream(index, &mut |w| {
+                encode_checkpoint_stream(
+                    &inner.meta,
+                    &inner.snapshot,
+                    inner.ttls.as_deref(),
+                    inner.max_bytes,
+                    w,
+                )
+            })
             .map_err(|e| io_err("publish checkpoint", e))?;
         inner.gate.high_water.fetch_max(index, Ordering::AcqRel);
         // A corrupt file open could not remove at `index` was just replaced by this
@@ -455,7 +457,7 @@ impl CheckpointJob {
             store_instance_id: inner.gate.instance_id,
             applied_index: index,
             floor: floor.min(index),
-            bytes: u64::try_from(buf.len()).unwrap_or(u64::MAX),
+            bytes,
             pruned,
         }))
     }
