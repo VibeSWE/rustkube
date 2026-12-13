@@ -1336,6 +1336,57 @@ mod tests {
         }
     }
 
+    /// FNV-1a 64 (golden digests).
+    fn fnv1a64(bytes: &[u8]) -> u64 {
+        let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+        for &b in bytes {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x0000_0100_0000_01b3);
+        }
+        h
+    }
+
+    /// Golden: complete rk-aead v1 stored values (prefix, frame header, salt, nonce,
+    /// ciphertext, tag) for a fixed key, salt and nonce under both algorithms, built
+    /// with exactly the steps of [`LocalAeadTransformer::encrypt_into`] (whose salt /
+    /// nonce come from the CSPRNG). The production read path must open each one, so
+    /// the AAD it rebuilds matches byte for byte; the digest pins the on-disk bytes.
+    #[test]
+    #[ignore = "golden pending pin"]
+    fn golden_rk_aead_v1_frame_bytes() {
+        const GOLDEN: u64 = 0; // owner pins from a1b4ed6d
+        let key = SecretKey::from_bytes([0x3C; 32]);
+        let storage_key: &[u8] = b"/registry/secrets/default/golden";
+        let plaintext: &[u8] = b"k8s\0golden-secret-payload";
+        let mut all = Vec::new();
+        for (alg, name) in [
+            (AeadAlgorithm::Aes256Gcm, "golden-aes"),
+            (AeadAlgorithm::ChaCha20Poly1305, "golden-chacha"),
+        ] {
+            let prefix = frame::make_prefix(LOCAL_AEAD_V1_PREFIX, name);
+            let salt = [0x44u8; SALT_LEN];
+            let nonce = [0x55u8; NONCE_LEN];
+            let mut stored = Vec::new();
+            frame::write_header(&mut stored, &prefix, alg);
+            stored.extend_from_slice(&salt);
+            stored.extend_from_slice(&nonce);
+            let aad = frame::build_aad(storage_key, &stored).unwrap();
+            aead::seal_append(alg, &key, &salt, nonce, &aad, plaintext, &mut stored).unwrap();
+            assert_eq!(
+                stored.len(),
+                prefix.len() + FRAME_OVERHEAD + plaintext.len()
+            );
+            let t = LocalAeadTransformer::new(name, alg, key.clone()).unwrap();
+            assert_eq!(
+                t.decrypt(storage_key, &stored).unwrap().as_slice(),
+                plaintext
+            );
+            all.extend_from_slice(&stored);
+        }
+        let digest = fnv1a64(&all);
+        assert_eq!(digest, GOLDEN, "rk-aead v1 frames digest {digest:#018x}");
+    }
+
     /// Astra R4 P1-3: a write-path leader publishes a healthy `Status` (and installs a
     /// seed); before its follower matches the seed, a concurrent forced poll fails,
     /// revoking health while `current_key_id` and the active seed stay. The follower —

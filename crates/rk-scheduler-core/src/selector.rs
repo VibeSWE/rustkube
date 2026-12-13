@@ -206,6 +206,8 @@ impl LabelSelector {
     #[inline]
     #[must_use]
     pub fn matches(&self, labels: &Labels, interner: &Interner) -> bool {
+        #[cfg(test)]
+        crate::work::bump(crate::work::SELECTOR_EVALS);
         match self {
             Self::Nothing => false,
             Self::Reqs(reqs) => reqs.iter().all(|r| r.matches(labels, interner)),

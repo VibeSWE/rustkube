@@ -254,4 +254,109 @@ fn dyndoc_arena_allocation_efficiency_gate() {
         "canonical encode into pre-sized buffer should use <= 2 allocations, got {enc_calls}"
     );
     assert!(!out.is_empty());
+
+    // 4. Round-2 perf probes (budgets are pinned by the owner after measuring).
+    round2_perf_probes(&doc);
+}
+
+/// Round-2 crate-perf measurement probes. Runs inside the single test entrypoint above
+/// so no other libtest thread races the global allocation counters.
+fn round2_perf_probes(doc: &DynDoc) {
+    // 4a. Encoding a single scalar node (JSON-patch values, printer-column cells,
+    //     validation messages): 100 encodes into a pre-sized buffer.
+    let name_id = doc
+        .get_path("metadata.name")
+        .expect("metadata.name")
+        .node_id();
+    let mut scalar_out: Vec<u8> = Vec::with_capacity(64);
+    let ((), encode_scalar_allocs, _b) = measure_allocs(|| {
+        for _ in 0..100 {
+            scalar_out.clear();
+            doc.encode_node_canonical(name_id, &mut scalar_out);
+            black_box(&scalar_out);
+        }
+    });
+    assert_eq!(scalar_out, br#""order-processor""#);
+    const ENCODE_SCALAR_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        encode_scalar_allocs <= ENCODE_SCALAR_ALLOCS_BUDGET,
+        "ENCODE_SCALAR_ALLOCS measured {encode_scalar_allocs}"
+    );
+
+    // 4b. Scalar deep-equality (schema `enum` candidates, KEP-4008 ratcheting leaves,
+    //     CEL `==`): 100 numeric + 100 exact comparisons.
+    let type_id = doc
+        .get_path("spec.triggers[0].type")
+        .expect("trigger type")
+        .node_id();
+    let cand = DynDoc::parse_str(r#""kafka""#).expect("enum candidate");
+    let (eq_hits, subtree_eq_scalar_allocs, _b) = measure_allocs(|| {
+        let mut hits = 0usize;
+        for _ in 0..100 {
+            if doc.subtree_eq_json_numeric(type_id, &cand, cand.root()) {
+                hits += 1;
+            }
+            if doc.subtree_eq(type_id, &cand, cand.root()) {
+                hits += 1;
+            }
+        }
+        black_box(hits)
+    });
+    assert_eq!(eq_hits, 200);
+    const SUBTREE_EQ_SCALAR_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        subtree_eq_scalar_allocs <= SUBTREE_EQ_SCALAR_ALLOCS_BUDGET,
+        "SUBTREE_EQ_SCALAR_ALLOCS measured {subtree_eq_scalar_allocs}"
+    );
+
+    // 4c. Whole-document deep equality (one traversal of the KEDA CR).
+    let (doc_eq, subtree_eq_doc_allocs, _b) =
+        measure_allocs(|| black_box(doc.subtree_eq(doc.root(), doc, doc.root())));
+    assert!(doc_eq);
+    const SUBTREE_EQ_DOC_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        subtree_eq_doc_allocs <= SUBTREE_EQ_DOC_ALLOCS_BUDGET,
+        "SUBTREE_EQ_DOC_ALLOCS measured {subtree_eq_doc_allocs}"
+    );
+
+    // 4d. `alloc_object` (schema pruning / SSA output builders): 100 three-field objects
+    //     into arenas pre-sized by a whitespace-padded parse, so arena growth never
+    //     happens and only per-call temporaries are counted.
+    let padded = format!("{}null", " ".repeat(48 * 1024));
+    let mut build = DynDoc::parse_str(&padded).expect("padded parse");
+    let (built, alloc_object_allocs, _b) = measure_allocs(|| {
+        let mut last = None;
+        for i in 0..100i64 {
+            let a = build.alloc_int(i).expect("int a");
+            let b = build.alloc_int(i + 1).expect("int b");
+            let c = build.alloc_bool(true).expect("bool c");
+            // Unsorted input with a duplicate key (last write wins).
+            last = Some(
+                build
+                    .alloc_object(&[("z", a), ("a", b), ("m", c), ("a", a)])
+                    .expect("object"),
+            );
+        }
+        last
+    });
+    let built = built.expect("built object");
+    let mut built_json = Vec::new();
+    build.encode_node_canonical(built, &mut built_json);
+    assert_eq!(built_json, br#"{"a":99,"m":true,"z":99}"#);
+    const ALLOC_OBJECT_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        alloc_object_allocs <= ALLOC_OBJECT_ALLOCS_BUDGET,
+        "ALLOC_OBJECT_ALLOCS measured {alloc_object_allocs}"
+    );
+
+    // 4e. One-shot `DynDoc::parse` with a fresh `ParseScratch` (apiserver CR
+    //     conversion `value_doc`, `CompiledSchema::decode_and_prune`).
+    let (fresh, parse_fresh_allocs, _b) =
+        measure_allocs(|| black_box(DynDoc::parse(SAMPLE_KEDA_CRD).expect("fresh parse")));
+    assert!(fresh == *doc);
+    const PARSE_FRESH_SCRATCH_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        parse_fresh_allocs <= PARSE_FRESH_SCRATCH_ALLOCS_BUDGET,
+        "PARSE_FRESH_SCRATCH_ALLOCS measured {parse_fresh_allocs}"
+    );
 }

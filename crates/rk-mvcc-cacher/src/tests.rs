@@ -2792,3 +2792,97 @@ fn list_page_counted_opts_inclusive_and_unleased() {
     assert_eq!(unleased.page.entries[0].key.as_ref(), b"/ns/c");
     assert_eq!(unleased.page.remaining_item_count, Some(1));
 }
+
+/// Measurement probe (crate-perf round 2, overlay cache): ring deltas visited
+/// building reverse-delta overlays across a 10-page historical paginated `LIST`
+/// (1000 keys, 500 newer history deltas). Rebuilding the overlay on every page
+/// costs about `pages x history`; a lease-cached overlay about `history`.
+#[test]
+fn probe_historical_pagination_overlay_deltas_visited() {
+    let s = MvccCacher::new();
+    for i in 0..1000 {
+        put(&s, &format!("/p/{i:04}"), "v0");
+    }
+    let at = s.current_revision();
+    for i in 0..500 {
+        put(&s, &format!("/p/{:04}", (i * 7) % 1000), "v1");
+    }
+    let visited = || s.core.overlay_deltas_visited.load(Ordering::Relaxed);
+    let base = visited();
+    let mut got = Vec::new();
+    let mut after: Option<Bytes> = None;
+    let mut pages = 0u64;
+    loop {
+        let p = s
+            .list_page_counted(b"/p/", after.as_deref(), 100, Some(at))
+            .unwrap();
+        pages += 1;
+        assert_eq!(p.page.rev, at);
+        assert_eq!(p.remaining_item_count, 1000 - 100 * pages);
+        got.extend(
+            p.page
+                .entries
+                .iter()
+                .map(|e| (e.key.clone(), e.value.clone())),
+        );
+        after = p.page.continue_after;
+        if after.is_none() {
+            break;
+        }
+    }
+    assert_eq!(pages, 10);
+    let want: Vec<Bytes> = (0..1000)
+        .map(|i| Bytes::from(format!("/p/{i:04}")))
+        .collect();
+    assert_eq!(got.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>(), want);
+    assert!(
+        got.iter().all(|(_, v)| v.as_ref() == b"v0"),
+        "values as of `at`"
+    );
+    let n = usize::try_from(visited() - base).unwrap();
+    const OVERLAY_DELTAS_VISITED_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= OVERLAY_DELTAS_VISITED_BUDGET,
+        "OVERLAY_DELTAS_VISITED measured {n}"
+    );
+}
+
+/// Measurement probe (crate-perf round 2, `PinTable::expire`): lease expiries
+/// compared by `expire` while 1024 continuations (16 rounds over 64 live leases,
+/// none due) are served. A full scan per lease/renew costs `2 x 64` per page.
+#[test]
+fn probe_pin_table_expire_examined() {
+    let (s, clock) = manual_store(MvccConfig {
+        pin_capacity: 64,
+        pin_ttl_ns: 1_000_000,
+        ..MvccConfig::default()
+    });
+    for i in 0..4 {
+        put(&s, &format!("/k/{i}"), "v");
+    }
+    let mut revs = Vec::new();
+    for _ in 0..64 {
+        revs.push(s.list_page_counted(b"/k/", None, 1, None).unwrap().page.rev);
+        put(&s, "/other", "bump");
+    }
+    assert_eq!(s.stats().pins, 64);
+    let examined = || lock(&s.core.pins).expire_examined;
+    let base = examined();
+    for round in 0..16u64 {
+        clock.0.store(round, Ordering::SeqCst);
+        for &rev in &revs {
+            let p = s
+                .list_page_counted(b"/k/", Some(b"/k/0"), 1, Some(rev))
+                .unwrap();
+            assert_eq!(keys(&p.page.entries), ["/k/1"]);
+            assert_eq!(p.remaining_item_count, 2);
+        }
+    }
+    let n = examined() - base;
+    assert_eq!(s.stats().pins, 64, "no lease expired or was evicted");
+    const PIN_EXPIRE_EXAMINED_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= PIN_EXPIRE_EXAMINED_BUDGET,
+        "PIN_EXPIRE_EXAMINED measured {n}"
+    );
+}

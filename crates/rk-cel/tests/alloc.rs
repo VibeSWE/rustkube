@@ -19,7 +19,7 @@ use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 use std::hint::black_box;
 
-use rk_cel::{CelType, CompileEnv, CompiledProgram, EvalScratch, ObjectSchema};
+use rk_cel::{CelType, CompileConfig, CompileEnv, CompiledProgram, EvalScratch, ObjectSchema};
 use rk_dyndoc::DynDoc;
 
 thread_local! {
@@ -378,4 +378,93 @@ fn steady_state_cel_eval_is_zero_alloc() {
             id_scratch.bytes_buf_capacity()
         );
     }
+}
+
+/// Probe: steady-state allocations of 100 evaluations of `self.e1 == self.e2` over two
+/// `x-kubernetes-embedded-resource` objects whose `metadata` is implicit (undeclared).
+#[test]
+fn probe_embedded_resource_eq_allocs() {
+    let emb = CelType::object(
+        ObjectSchema::new()
+            .with_preserve_unknown_fields(true)
+            .with_embedded_resource(true),
+    );
+    let env = CompileEnv::new(CelType::object(
+        ObjectSchema::new()
+            .with_field("e1", emb.clone())
+            .with_field("e2", emb),
+    ));
+    let cfg = CompileConfig {
+        static_cost_budget: u64::MAX,
+        ..CompileConfig::default()
+    };
+    let prog = CompiledProgram::compile_with_config("self.e1 == self.e2", &env, &cfg)
+        .expect("compile embedded eq");
+    let doc = DynDoc::parse_str(
+        r#"{
+            "e1": {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "cfg"}},
+            "e2": {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "cfg"}}
+        }"#,
+    )
+    .expect("parse embedded doc");
+    let mut scratch = EvalScratch::new();
+    assert!(
+        prog.eval_bool_with_scratch(doc.root_ref(), None, &mut scratch)
+            .expect("warm embedded eq")
+    );
+    let (ok, calls, _bytes) = measure_tls_allocs(|| {
+        let mut all_ok = true;
+        for _ in 0..100 {
+            all_ok &= black_box(
+                prog.eval_bool_with_scratch(doc.root_ref(), None, &mut scratch)
+                    .expect("eval embedded eq"),
+            );
+        }
+        all_ok
+    });
+    assert!(ok);
+    const EMBEDDED_EQ_100_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        calls <= EMBEDDED_EQ_100_ALLOCS_BUDGET,
+        "EMBEDDED_EQ_100_ALLOCS measured {calls}"
+    );
+}
+
+/// Probe: steady-state allocations of 100 evaluations of `sets.contains` and list-receiver
+/// methods (`isSorted`, `max`) over list literals (the literals themselves allocate 4 `Vec`s
+/// per evaluation).
+#[test]
+fn probe_list_library_literal_allocs() {
+    let cfg = CompileConfig {
+        static_cost_budget: u64::MAX,
+        ..CompileConfig::default()
+    };
+    let prog = CompiledProgram::compile_with_config(
+        "sets.contains(['a', 'b', 'c', 'd'], ['b', 'c']) && !['b', 'a', 'c'].isSorted() && [3, 1, 2].max() == 3",
+        &CompileEnv::default(),
+        &cfg,
+    )
+    .expect("compile list library");
+    let doc = DynDoc::parse_str("{}").expect("parse empty doc");
+    let mut scratch = EvalScratch::new();
+    assert!(
+        prog.eval_bool_with_scratch(doc.root_ref(), None, &mut scratch)
+            .expect("warm list library")
+    );
+    let (ok, calls, _bytes) = measure_tls_allocs(|| {
+        let mut all_ok = true;
+        for _ in 0..100 {
+            all_ok &= black_box(
+                prog.eval_bool_with_scratch(doc.root_ref(), None, &mut scratch)
+                    .expect("eval list library"),
+            );
+        }
+        all_ok
+    });
+    assert!(ok);
+    const LIST_LIBRARY_100_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        calls <= LIST_LIBRARY_100_ALLOCS_BUDGET,
+        "LIST_LIBRARY_100_ALLOCS measured {calls}"
+    );
 }

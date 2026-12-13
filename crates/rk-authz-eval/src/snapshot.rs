@@ -166,6 +166,14 @@ enum Query<'r> {
     NonResource { path: &'r str, sym: Option<Sym> },
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only count of [`RbacSnapshot::prepare`] calls on this thread: the
+    /// instructions proxy for per-decision request-symbol resolution work
+    /// (verb, group, `resource[/sub]`, subresource, name or URL lookups).
+    static PREPARE_CALLS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[derive(Clone, Copy)]
 struct Prepared<'r> {
     want: u16,
@@ -900,6 +908,8 @@ impl RbacSnapshot {
     }
 
     fn prepare<'r>(&self, req: &AuthzRequest<'r>) -> Prepared<'r> {
+        #[cfg(test)]
+        PREPARE_CALLS.with(|c| c.set(c.get() + 1));
         let known = VerbMask::from_verb(req.verb);
         let want = known.map_or(VerbMask::ALL, |bit| bit.union(VerbMask::ALL));
         let custom_verb = if known.is_none() {
@@ -1288,6 +1298,64 @@ mod tests {
             "RBAC: role.rbac.authorization.k8s.io \"nope\" not found"
         );
         assert!(s.stats().indexed_pairs >= 2);
+    }
+
+    /// Measurement probe: request-symbol preparations for a miss-heavy mix
+    /// (6 of 9 requests come from subjects holding no grant in scope, 1 from a
+    /// granted subject whose rules miss, 2 allow).
+    #[test]
+    fn miss_heavy_authorize_prepare_probe() {
+        const ROUNDS: usize = 100;
+        let s = snapshot();
+        let anon_groups = vec![String::from("system:unauthenticated")];
+        let authed = vec![
+            String::from("system:authenticated"),
+            String::from("tenants"),
+        ];
+        let readers = vec![String::from("readers")];
+        let none: Vec<String> = Vec::new();
+        let anon = UserInfo::new("system:anonymous", &anon_groups);
+        let stranger = UserInfo::new("stranger", &authed);
+        let eve = UserInfo::new("eve", &none);
+        let bot = UserInfo::new("system:serviceaccount:dev:bot", &none);
+        let alice = UserInfo::new("alice", &readers);
+        let reqs = [
+            AuthzRequest::resource(anon, "get", "default", ResourceAttrs::new("", "pods")),
+            AuthzRequest::non_resource(anon, "get", "/healthz"),
+            AuthzRequest::resource(
+                stranger,
+                "list",
+                "kube-system",
+                ResourceAttrs::new("", "secrets"),
+            ),
+            AuthzRequest::non_resource(stranger, "get", "/metrics"),
+            AuthzRequest::resource(eve, "get", "dev", ResourceAttrs::new("", "pods")),
+            AuthzRequest::resource(
+                bot,
+                "get",
+                "prod",
+                ResourceAttrs::new("", "secrets").name("a"),
+            ),
+            AuthzRequest::resource(alice, "list", "dev", ResourceAttrs::new("", "pods")),
+            AuthzRequest::resource(
+                alice,
+                "create",
+                "dev",
+                ResourceAttrs::new("", "pods").subresource("exec"),
+            ),
+            AuthzRequest::non_resource(alice, "get", "/healthz"),
+        ];
+        let before = PREPARE_CALLS.with(std::cell::Cell::get);
+        let mut allowed = 0usize;
+        for _ in 0..ROUNDS {
+            for req in &reqs {
+                allowed += usize::from(s.authorize(req).is_allowed());
+            }
+        }
+        let n = PREPARE_CALLS.with(std::cell::Cell::get) - before;
+        assert_eq!(allowed, 2 * ROUNDS);
+        const PREPARE_CALLS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(n <= PREPARE_CALLS_BUDGET, "PREPARE_CALLS measured {n}");
     }
 
     #[test]

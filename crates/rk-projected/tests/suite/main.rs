@@ -4,5 +4,6 @@
 mod common;
 
 mod atomic_writer;
+mod perf;
 mod sources;
 mod volumes;

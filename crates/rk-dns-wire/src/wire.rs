@@ -1246,6 +1246,12 @@ const _: () = assert!(core::mem::size_of::<AppendOutcome>() == 1);
 /// Maximum number of compression suffix anchors tracked per response.
 const MAX_COMP_OFFSETS: usize = 24;
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only probe: `ResponseBuilder::record_comp_offset` calls on this thread.
+    static COMP_RECORD_CALLS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 /// Static SOA RDATA parameters for the cluster zone authority record.
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
 pub struct SoaParams<'a> {
@@ -1729,6 +1735,8 @@ impl<'a> ResponseBuilder<'a> {
     }
 
     fn record_comp_offset(&mut self, offset: usize) {
+        #[cfg(test)]
+        COMP_RECORD_CALLS.with(|c| c.set(c.get().saturating_add(1)));
         if offset >= 0x4000 {
             return;
         }
@@ -2032,5 +2040,52 @@ pub(crate) fn read_u32_be(buf: &[u8], offset: usize) -> Option<u32> {
 pub(crate) fn write_u16_be(buf: &mut [u8], offset: usize, val: u16) {
     if let Some(dst) = buf.get_mut(offset..offset + 2) {
         dst.copy_from_slice(&val.to_be_bytes());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use core::cell::Cell;
+
+    fn parsed(dotted: &str) -> ParsedQuery {
+        let wn = WireName::from_dotted(dotted).unwrap();
+        let mut buf = [0u8; 512];
+        let n = encode_query(
+            0x0101,
+            &wn,
+            RecordType::A,
+            DnsClass::IN,
+            Some(1232),
+            &mut buf,
+        )
+        .unwrap();
+        match parse_query(&buf[..n]) {
+            ParseOutcome::Query(q) => q,
+            other => panic!("expected Query for {dotted}, got {other:?}"),
+        }
+    }
+
+    /// Probe: `record_comp_offset` calls made while `ResponseBuilder::new`
+    /// seeds the compression table from a maximal 127-label QNAME.
+    #[test]
+    fn probe_comp_seed_calls_deep_qname() {
+        let query = parsed(&["a"; MAX_LABELS].join("."));
+        assert_eq!(query.qname.label_count(), MAX_LABELS);
+        let mut out = [0u8; MAX_EDNS_UDP_PAYLOAD];
+        COMP_RECORD_CALLS.with(|c| c.set(0));
+        let built = ResponseBuilder::new(
+            &mut out,
+            &query,
+            Transport::Udp,
+            MAX_EDNS_UDP_PAYLOAD_U16,
+            true,
+            false,
+        )
+        .is_some();
+        let n = COMP_RECORD_CALLS.with(Cell::get);
+        assert!(built);
+        const COMP_SEED_CALLS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(n <= COMP_SEED_CALLS_BUDGET, "COMP_SEED_CALLS measured {n}");
     }
 }

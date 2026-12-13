@@ -497,3 +497,232 @@ fn select_host(
     }
     (NodeId(slot), best)
 }
+
+/// Deterministic work probes for the per-node Filter / Score loops
+/// (test-only [`crate::work`] counters, summed over every cycle of one
+/// workload run) plus a digest of every scheduling decision pinned from the
+/// pre-optimisation kernel, so a perf change that alters a chosen node, a
+/// score or a tie-break fails here.
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::too_many_lines)]
+mod perf_probe {
+    use std::sync::Arc;
+
+    use super::{GenericScheduler, ScheduleOutcome, ScheduleScratch, SchedulerConfig};
+    use crate::input::{LabelSelectorInput, NodeInput, PodAffinityTermInput, PodInput};
+    use crate::plugins::ScorePlugin;
+    use crate::snapshot::ClusterSnapshot;
+    use crate::work;
+
+    const NODES: usize = 120;
+    const PODS: usize = 160;
+    const GI: i64 = 1 << 30;
+    const ZONE: &str = "topology.kubernetes.io/zone";
+    const HOST: &str = "kubernetes.io/hostname";
+    const PLUGINS: [ScorePlugin; 6] = [
+        ScorePlugin::TaintToleration,
+        ScorePlugin::NodeAffinity,
+        ScorePlugin::NodeResourcesFit,
+        ScorePlugin::PodTopologySpread,
+        ScorePlugin::InterPodAffinity,
+        ScorePlugin::NodeResourcesBalancedAllocation,
+    ];
+
+    /// 64-bit FNV-1a over little-endian words.
+    struct Fnv(u64);
+
+    impl Fnv {
+        fn new() -> Self {
+            Self(0xcbf2_9ce4_8422_2325)
+        }
+
+        fn u64(&mut self, v: u64) {
+            for b in v.to_le_bytes() {
+                self.0 ^= u64::from(b);
+                self.0 = self.0.wrapping_mul(0x0000_0100_0000_01b3);
+            }
+        }
+
+        fn i64(&mut self, v: i64) {
+            self.u64(u64::from_le_bytes(v.to_le_bytes()));
+        }
+    }
+
+    fn cluster() -> ClusterSnapshot {
+        let mut s = ClusterSnapshot::new();
+        s.upsert_namespace("prod", &[("env".into(), "prod".into())]);
+        s.upsert_namespace("dev", &[("env".into(), "dev".into())]);
+        for i in 0..NODES {
+            let name = format!("node-{i:03}");
+            let n = NodeInput::new(&name, 64_000, 256 * GI, 110)
+                .label(HOST, &name)
+                .label(ZONE, &format!("zone-{}", i % 6))
+                .label("disk", if i % 3 == 0 { "ssd" } else { "hdd" });
+            s.upsert_node(&n).unwrap();
+        }
+        for i in 0..NODES {
+            let ns = if i % 2 == 0 { "prod" } else { "dev" };
+            let mut p = PodInput::new(ns, &format!("bg-{i}"))
+                .label("app", &format!("svc-{}", i % 4))
+                .request(250, GI)
+                .on_node(&format!("node-{i:03}"));
+            // Replica-style preferred hostname anti-affinity on every node's
+            // background pod: each incoming `tier=web` pod gets one
+            // `(hostname, node)` InterPodAffinity pair per node holding a
+            // background pod of its namespace, the `O(#nodes)` table the
+            // Score loop probes per feasible node.
+            p.pod_anti_affinity.preferred.push((
+                5,
+                PodAffinityTermInput::new(HOST, LabelSelectorInput::labels(&[("tier", "web")])),
+            ));
+            s.upsert_pod(&p).unwrap();
+        }
+        s
+    }
+
+    /// Mixed workload hitting every per-node loop the probes count:
+    /// preferred hostname anti-affinity + namespace-selector affinity
+    /// (`InterPodAffinity` PreScore / Score), system-default soft spread
+    /// (`PodTopologySpread` PreScore), hard zone + hostname spread
+    /// (`PodTopologySpread` Filter) and required hostname anti-affinity
+    /// (`InterPodAffinity` PreFilter over every pod, both namespaces).
+    fn workload(i: usize) -> PodInput {
+        let ns = if i % 3 == 0 { "dev" } else { "prod" };
+        let app = format!("web-{}", i % 5);
+        let mut p = PodInput::new(ns, &format!("w-{i}"))
+            .label("app", &app)
+            .label("tier", "web")
+            .request(100, GI / 8);
+        match i % 4 {
+            0 => {
+                p.pod_anti_affinity.preferred.push((
+                    40,
+                    PodAffinityTermInput::new(HOST, LabelSelectorInput::labels(&[("app", &app)])),
+                ));
+                let mut term = PodAffinityTermInput::new(
+                    ZONE,
+                    LabelSelectorInput::labels(&[("app", "svc-1")]),
+                );
+                term.namespace_selector = Some(LabelSelectorInput::labels(&[("env", "prod")]));
+                p.pod_affinity.preferred.push((10, term));
+            }
+            1 => {
+                p.default_spread_selector = Some(LabelSelectorInput::labels(&[("app", &app)]));
+            }
+            2 => {
+                p = p
+                    .spread(
+                        3,
+                        ZONE,
+                        "DoNotSchedule",
+                        LabelSelectorInput::labels(&[("app", &app)]),
+                    )
+                    .spread(
+                        4,
+                        HOST,
+                        "DoNotSchedule",
+                        LabelSelectorInput::labels(&[("app", &app)]),
+                    );
+            }
+            _ => {
+                p.pod_anti_affinity.required.push(PodAffinityTermInput::new(
+                    HOST,
+                    LabelSelectorInput::labels(&[("app", &app)]),
+                ));
+            }
+        }
+        p
+    }
+
+    /// Schedules + assumes every workload pod (pods accumulate, so later
+    /// cycles see more matching pods). Returns the work counters summed over
+    /// the `schedule_pod` calls only, and an FNV-1a digest of every decision:
+    /// outcome, node, total score, evaluated / feasible counts, and every
+    /// feasible node's weighted total and per-plugin normalized scores.
+    fn run_probe() -> ([usize; work::N], u64) {
+        let mut snap = cluster();
+        let pods: Vec<_> = (0..PODS)
+            .map(|i| snap.compile_pod(&workload(i)).unwrap())
+            .collect();
+        let mut sched = GenericScheduler::new(SchedulerConfig::default());
+        let mut scratch = ScheduleScratch::new();
+        let mut digest = Fnv::new();
+        let mut counts = [0usize; work::N];
+        for pod in &pods {
+            work::take();
+            let outcome = sched.schedule_pod(&snap, pod, &mut scratch);
+            for (acc, c) in counts.iter_mut().zip(work::take()) {
+                *acc = acc.saturating_add(c);
+            }
+            match outcome {
+                ScheduleOutcome::Scheduled(r) => {
+                    digest.u64(1);
+                    digest.u64(u64::from(r.node.index()));
+                    digest.i64(r.score);
+                    digest.u64(u64::from(r.evaluated_nodes));
+                    digest.u64(u64::from(r.feasible_nodes));
+                    for (n, total) in scratch.node_scores() {
+                        digest.u64(u64::from(n.index()));
+                        digest.i64(total);
+                        for p in PLUGINS {
+                            digest.i64(scratch.plugin_score(n, p).unwrap_or(i64::MIN));
+                        }
+                    }
+                    snap.assume_pod(Arc::clone(pod), r.node).unwrap();
+                }
+                ScheduleOutcome::Unschedulable => digest.u64(2),
+                ScheduleOutcome::Error(_) => digest.u64(3),
+            }
+        }
+        (counts, digest.0)
+    }
+
+    fn measured(counter: usize) -> usize {
+        run_probe().0.get(counter).copied().unwrap_or(0)
+    }
+
+    #[test]
+    fn decisions_digest_matches_pre_change_golden() {
+        let (_, digest) = run_probe();
+        const DECISIONS_GOLDEN: u64 = 0; // owner pins (captured from the pre-change kernel)
+        assert_eq!(digest, DECISIONS_GOLDEN, "decision digest {digest:#018x}");
+    }
+
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // until the owner pins the budget
+    fn probe_namespace_label_lookups() {
+        let n = measured(work::NS_LABEL_LOOKUPS);
+        const NS_LABEL_LOOKUPS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= NS_LABEL_LOOKUPS_BUDGET,
+            "NS_LABEL_LOOKUPS measured {n}"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // until the owner pins the budget
+    fn probe_selector_evals() {
+        let n = measured(work::SELECTOR_EVALS);
+        const SELECTOR_EVALS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(n <= SELECTOR_EVALS_BUDGET, "SELECTOR_EVALS measured {n}");
+    }
+
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // until the owner pins the budget
+    fn probe_included_evals() {
+        let n = measured(work::INCLUDED_EVALS);
+        const INCLUDED_EVALS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(n <= INCLUDED_EVALS_BUDGET, "INCLUDED_EVALS measured {n}");
+    }
+
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // until the owner pins the budget
+    fn probe_ipa_score_probes() {
+        let n = measured(work::IPA_SCORE_PROBES);
+        const IPA_SCORE_PROBES_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= IPA_SCORE_PROBES_BUDGET,
+            "IPA_SCORE_PROBES measured {n}"
+        );
+    }
+}

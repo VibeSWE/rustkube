@@ -1487,6 +1487,71 @@ mod tests {
         }
     }
 
+    /// `write(2)`-family calls this thread has made (`syscw` of
+    /// `/proc/thread-self/io`); `None` where task I/O accounting is unavailable.
+    fn thread_write_syscalls() -> Option<u64> {
+        let io = std::fs::read_to_string("/proc/thread-self/io").ok()?;
+        io.lines()
+            .find_map(|l| l.strip_prefix("syscw:"))
+            .and_then(|v| v.trim().parse().ok())
+    }
+
+    fn probe_completion(status_code: u16) -> AuditCompletion {
+        AuditCompletion {
+            username: "alice".to_owned(),
+            groups: vec!["system:authenticated".to_owned()],
+            verb: "get".to_owned(),
+            resource_request: true,
+            api_group: String::new(),
+            resource: "configmaps".to_owned(),
+            subresource: String::new(),
+            namespace: "default".to_owned(),
+            name: "probe".to_owned(),
+            path: "/api/v1/namespaces/default/configmaps/probe".to_owned(),
+            decision: AuditDecision::Allow,
+            status_code,
+            duration: Duration::from_micros(250),
+            reason: String::new(),
+            access_review: None,
+            annotations: BTreeMap::new(),
+        }
+    }
+
+    /// crate-perf probe: `write(2)` calls made while appending audit JSON lines to
+    /// the `--audit-log` file (measured on this thread only), and the file holds
+    /// exactly one `to_json_line()` + `\n` per record, in ring order.
+    #[test]
+    #[allow(clippy::absurd_extreme_comparisons)] // usize::MAX budgets until the owner pins them
+    fn audit_log_write_syscalls_probe() {
+        const AUDIT_LOG_WRITE_SYSCALLS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const LINES: u16 = 8;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("audit.log");
+        let sink = AuditSink::new(64, Some(path.as_path())).expect("sink");
+        sink.record_completion(probe_completion(200));
+        let before = thread_write_syscalls();
+        for i in 0..LINES {
+            sink.record_completion(probe_completion(200 + i));
+        }
+        let after = thread_write_syscalls();
+        let mut expected = String::new();
+        for rec in sink.snapshot() {
+            expected.push_str(&rec.to_json_line());
+            expected.push('\n');
+        }
+        let written = std::fs::read_to_string(&path).expect("read audit log");
+        assert_eq!(written, expected);
+        assert_eq!(written.lines().count(), usize::from(LINES) + 1);
+        assert_eq!(sink.write_errors(), 0);
+        if let (Some(b), Some(a)) = (before, after) {
+            let n = usize::try_from(a.saturating_sub(b)).unwrap_or(usize::MAX);
+            assert!(
+                n <= AUDIT_LOG_WRITE_SYSCALLS_BUDGET,
+                "AUDIT_LOG_WRITE_SYSCALLS measured {n} for {LINES} lines"
+            );
+        }
+    }
+
     #[tokio::test]
     async fn delegated_review_records_reviewed_subject_and_verdict() {
         let sink = Arc::new(AuditSink::new(8, None).expect("sink"));

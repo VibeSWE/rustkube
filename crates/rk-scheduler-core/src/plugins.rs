@@ -118,6 +118,8 @@ impl<'a> Cycle<'a> {
 
     /// `matchNodeInclusionPolicies`.
     fn included(&self, c: &SpreadConstraint, node: &NodeInfo) -> bool {
+        #[cfg(test)]
+        crate::work::bump(crate::work::INCLUDED_EVALS);
         if c.honor_node_affinity && !self.pod.matches_required_node_affinity(node, self.interner) {
             return false;
         }
@@ -1432,7 +1434,11 @@ impl PreScoreState {
             out[4] = self
                 .ipa
                 .iter()
-                .filter(|&&((k, v), _)| node.labels.get(k) == Some(v))
+                .filter(|&&((k, v), _)| {
+                    #[cfg(test)]
+                    crate::work::bump(crate::work::IPA_SCORE_PROBES);
+                    node.labels.get(k) == Some(v)
+                })
                 .map(|e| e.1)
                 .fold(0i64, i64::saturating_add);
         }

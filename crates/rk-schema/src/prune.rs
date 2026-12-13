@@ -73,6 +73,8 @@ impl<'a> SchemaParseGuide<'a> {
             node: schema.root(),
             is_root: schema.crd_root,
         });
+        #[cfg(test)]
+        note_path_alloc(); // `path: Vec::with_capacity(16)` below.
         Self {
             schema,
             mode,
@@ -101,6 +103,20 @@ impl<'a> SchemaParseGuide<'a> {
         out.push('.');
         out.push_str(key);
         out
+    }
+
+    /// Pushes one diagnostic path step.
+    fn push_path(&mut self, step: PathStep) {
+        #[cfg(test)]
+        {
+            if self.path.len() == self.path.capacity() {
+                note_path_alloc();
+            }
+            if matches!(&step, PathStep::Field(f) if !f.is_empty()) {
+                note_path_alloc();
+            }
+        }
+        self.path.push(step);
     }
 
     fn record(&mut self, kind: DiagnosticKind, key: &str) {
@@ -144,7 +160,7 @@ impl ParseGuide for SchemaParseGuide<'_> {
         if let Some(next_state) = resolve_object_field(self.schema, cur, key) {
             self.states.push(next_state);
             if self.mode != FieldValidation::Ignore {
-                self.path.push(PathStep::Field(key.to_owned()));
+                self.push_path(PathStep::Field(key.to_owned()));
             }
             FieldAction::Keep
         } else {
@@ -173,7 +189,7 @@ impl ParseGuide for SchemaParseGuide<'_> {
         let next_state = resolve_array_item(self.schema, cur);
         self.states.push(next_state);
         if self.mode != FieldValidation::Ignore {
-            self.path.push(PathStep::Index(index));
+            self.push_path(PathStep::Index(index));
         }
     }
 
@@ -194,7 +210,7 @@ impl ParseGuide for SchemaParseGuide<'_> {
 
     fn enter_pruned_object_field(&mut self, key: &str) {
         if self.mode != FieldValidation::Ignore {
-            self.path.push(PathStep::Field(key.to_owned()));
+            self.push_path(PathStep::Field(key.to_owned()));
         }
     }
 
@@ -206,7 +222,7 @@ impl ParseGuide for SchemaParseGuide<'_> {
 
     fn enter_pruned_array_element(&mut self, index: usize) {
         if self.mode != FieldValidation::Ignore {
-            self.path.push(PathStep::Index(index));
+            self.push_path(PathStep::Index(index));
         }
     }
 
@@ -431,5 +447,85 @@ fn prune_node_into(
             }
             dst.alloc_object(&entries).map_err(map_arena)
         }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only probe: heap (re)allocations made by Pass-1 diagnostic path
+    /// tracking on the current thread.
+    static PATH_TRACK_ALLOCS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_path_alloc() {
+    PATH_TRACK_ALLOCS.with(|c| c.set(c.get().saturating_add(1)));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PROBE_SCHEMA: &str = r#"{
+        "type": "object",
+        "properties": {
+            "spec": {
+                "type": "object",
+                "properties": {
+                    "replicas": {"type": "integer"},
+                    "name": {"type": "string"},
+                    "items": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "name": {"type": "string"},
+                                "value": {"type": "string"}
+                            }
+                        }
+                    },
+                    "labels": {"type": "object", "additionalProperties": {"type": "string"}},
+                    "raw": {"type": "object", "x-kubernetes-preserve-unknown-fields": true}
+                }
+            },
+            "status": {"type": "object", "properties": {"phase": {"type": "string"}}}
+        }
+    }"#;
+
+    const PROBE_BODY: &[u8] = br#"{
+        "apiVersion": "example.io/v1",
+        "kind": "Widget",
+        "metadata": {"name": "w1", "labels": {"app": "w", "tier": "be"}},
+        "spec": {
+            "replicas": 3,
+            "name": "n\u00e9\"q",
+            "bogus": {"deep": [1, {"x": 1, "x": 2}], "more": "s"},
+            "items": [
+                {"name": "a", "value": "1", "extra": true},
+                {"name": "b", "value": "2", "name": "c"}
+            ],
+            "labels": {"k1": "v1", "k2": "v2"},
+            "raw": {"anything": {"goes": [1, 2.5, null, {}]}}
+        },
+        "status": {"phase": "Ready", "unknown": null},
+        "topBogus": 1
+    }"#;
+
+    #[test]
+    fn decode_path_tracking_alloc_probe() {
+        let schema = CompiledSchema::from_json_str(PROBE_SCHEMA).expect("compile");
+        let before = PATH_TRACK_ALLOCS.with(core::cell::Cell::get);
+        let res = schema
+            .decode_and_prune(PROBE_BODY, FieldValidation::Warn)
+            .expect("warn decode");
+        let n = PATH_TRACK_ALLOCS
+            .with(core::cell::Cell::get)
+            .saturating_sub(before);
+        assert!(!res.warnings.is_empty());
+        const DECODE_PATH_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= DECODE_PATH_ALLOCS_BUDGET,
+            "DECODE_PATH_ALLOCS measured {n}"
+        );
     }
 }

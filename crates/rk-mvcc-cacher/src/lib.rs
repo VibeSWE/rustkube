@@ -244,10 +244,17 @@ struct PinTable {
     pins: VecDeque<Pin>,
     /// Last issued lease generation.
     next_generation: u64,
+    /// Test-only: leases whose expiry `expire` compared.
+    #[cfg(test)]
+    expire_examined: usize,
 }
 
 impl PinTable {
     fn expire(&mut self, now: u64) {
+        #[cfg(test)]
+        {
+            self.expire_examined += self.pins.len();
+        }
         self.pins.retain(|p| p.expires_ns > now);
     }
 
@@ -338,6 +345,9 @@ pub(crate) struct Core {
     pin_hits: AtomicU64,
     overlay_reads: AtomicU64,
     history_examined: AtomicU64,
+    /// Test-only: ring deltas visited building historical `LIST` overlays.
+    #[cfg(test)]
+    pub(crate) overlay_deltas_visited: AtomicU64,
     /// Test-only hook run by a continuation `list_page_counted` after the page was
     /// read and *before* its lease is renewed (no locks held).
     #[cfg(test)]
@@ -486,6 +496,8 @@ impl MvccCacherBuilder {
                 pin_hits: AtomicU64::new(0),
                 overlay_reads: AtomicU64::new(0),
                 history_examined: AtomicU64::new(0),
+                #[cfg(test)]
+                overlay_deltas_visited: AtomicU64::new(0),
                 #[cfg(test)]
                 before_lease_renew: Mutex::new(None),
                 #[cfg(test)]
@@ -1064,11 +1076,21 @@ impl MvccCacher {
                     let ring = read(&self.core.ring);
                     ring.check(at)?;
                     let mut ov = Overlay::new();
+                    #[cfg(test)]
+                    let mut visited = 0u64;
                     for d in ring.range(at, head.rev) {
+                        #[cfg(test)]
+                        {
+                            visited += 1;
+                        }
                         if d.key.starts_with(prefix) && above(lo, &d.key) {
                             ov.entry(d.key.clone()).or_insert_with(|| d.prev.clone());
                         }
                     }
+                    #[cfg(test)]
+                    self.core
+                        .overlay_deltas_visited
+                        .fetch_add(visited, Ordering::Relaxed);
                     ov
                 };
                 let (entries, more) = scan_page(&head.tree, Some(&overlay), prefix, lo, limit);

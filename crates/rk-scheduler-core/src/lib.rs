@@ -96,3 +96,42 @@ pub use preemption::{
 };
 pub use selector::matches_node_selector_terms;
 pub use snapshot::{ClusterSnapshot, IndexDigest, NodeDigest, NodeId};
+
+/// Test-only per-thread work counters read by the scheduling-cycle probes
+/// (`cycle::perf_probe`); compiled out of every non-test build.
+#[cfg(test)]
+pub(crate) mod work {
+    use core::cell::Cell;
+
+    /// `ClusterSnapshot::namespace_labels` lookups.
+    pub(crate) const NS_LABEL_LOOKUPS: usize = 0;
+    /// `LabelSelector::matches` evaluations.
+    pub(crate) const SELECTOR_EVALS: usize = 1;
+    /// `matchNodeInclusionPolicies` (`Cycle::included`) evaluations.
+    pub(crate) const INCLUDED_EVALS: usize = 2;
+    /// `(topologyKey, value)` probes of the `InterPodAffinity` Score.
+    pub(crate) const IPA_SCORE_PROBES: usize = 3;
+    /// Number of counters.
+    pub(crate) const N: usize = 4;
+
+    thread_local! {
+        static COUNTS: Cell<[usize; N]> = const { Cell::new([0; N]) };
+    }
+
+    /// Adds one unit of work to `counter`.
+    #[inline]
+    pub(crate) fn bump(counter: usize) {
+        COUNTS.with(|c| {
+            let mut v = c.get();
+            if let Some(x) = v.get_mut(counter) {
+                *x = x.saturating_add(1);
+            }
+            c.set(v);
+        });
+    }
+
+    /// Returns and zeroes this thread's counters.
+    pub(crate) fn take() -> [usize; N] {
+        COUNTS.with(|c| c.replace([0; N]))
+    }
+}

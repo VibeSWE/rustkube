@@ -711,6 +711,7 @@ impl VolumeBinder {
     fn local_csi_active(&self) -> bool {
         self.csi_drivers.contains_key(LOCAL_CSI_DRIVER)
             || self.csi_nodes.values().any(|n| {
+                probe::csi_node_scanned();
                 n.spec
                     .drivers
                     .as_deref()
@@ -1023,6 +1024,7 @@ impl VolumeBinder {
     ) -> BTreeSet<LimitSlot> {
         let mut out = BTreeSet::new();
         for (name, va) in &self.attachments {
+            probe::attachment_visited();
             if va.node == node {
                 out.insert(self.attachment_volume(name, va));
             }
@@ -1272,6 +1274,46 @@ fn inline_csi(pod: &Pod) -> Vec<(String, String)> {
                 .map(|c| (c.driver.clone(), format!("{}-{}", pod.metadata.uid, v.name)))
         })
         .collect()
+}
+
+/// Test-only work counters for the per-node Filter hot path (no-ops, and
+/// fully inlined away, outside `cfg(test)`).
+#[cfg(not(test))]
+mod probe {
+    #[inline]
+    pub(super) const fn csi_node_scanned() {}
+    #[inline]
+    pub(super) const fn attachment_visited() {}
+}
+
+/// Test-only work counters for the per-node Filter hot path (thread-local,
+/// so parallel tests never pollute each other).
+#[cfg(test)]
+mod probe {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CSI_NODE_SCANS: Cell<usize> = const { Cell::new(0) };
+        static ATTACHMENT_VISITS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// One `CSINode` inspected for the built-in local CSI driver.
+    pub(super) fn csi_node_scanned() {
+        CSI_NODE_SCANS.with(|c| c.set(c.get().saturating_add(1)));
+    }
+
+    /// One `VolumeAttachment` visited while charging a node's CSI slots.
+    pub(super) fn attachment_visited() {
+        ATTACHMENT_VISITS.with(|c| c.set(c.get().saturating_add(1)));
+    }
+
+    /// `(csi_node_scans, attachment_visits)` since the last call (resets).
+    pub(super) fn take() -> (usize, usize) {
+        (
+            CSI_NODE_SCANS.with(|c| c.replace(0)),
+            ATTACHMENT_VISITS.with(|c| c.replace(0)),
+        )
+    }
 }
 
 fn rv(meta: &rk_api_meta::ObjectMeta) -> u64 {
@@ -1571,5 +1613,180 @@ impl ProvisionLatch {
                 None
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+    use std::sync::Arc;
+
+    use rk_api_core::{
+        CSIVolumeSource, HostPathVolumeSource, PersistentVolume, PersistentVolumeClaim,
+        PersistentVolumeClaimVolumeSource, Pod, Volume,
+    };
+    use rk_api_meta::{ObjectMeta, Quantity};
+    use rk_api_storage::{
+        CSINode, CSINodeDriver, CSINodeSpec, StorageClass, VolumeAttachment,
+        VolumeAttachmentSource, VolumeAttachmentSpec, VolumeNodeResources,
+    };
+
+    use super::{NodeView, VolumeBinder, probe};
+
+    const NODES: usize = 32;
+    const HOST_PATH_PVS: usize = 64;
+    const ATTACHMENTS_PER_NODE: usize = 8;
+    const DRIVER: &str = "csi.example.com";
+
+    fn meta(name: &str) -> ObjectMeta {
+        ObjectMeta {
+            name: name.to_owned(),
+            uid: format!("uid-{name}"),
+            resource_version: "10".to_owned(),
+            ..ObjectMeta::default()
+        }
+    }
+
+    fn storage(size: &str) -> BTreeMap<String, Quantity> {
+        BTreeMap::from([("storage".to_owned(), Quantity::parse(size).unwrap())])
+    }
+
+    /// `NODES` nodes whose `CSINode`s list only an external driver (the
+    /// built-in local CSI driver is inactive: the `--no-local-csi` / K3s
+    /// shape), `HOST_PATH_PVS` adopted `hostPath` PVs too small for the
+    /// claim (so every candidate is evaluated on every node), and
+    /// `ATTACHMENTS_PER_NODE` live `VolumeAttachment`s per node.
+    fn fixture() -> (VolumeBinder, Pod, Vec<String>) {
+        let mut b = VolumeBinder::new();
+        b.set_class(
+            "manual",
+            Some(Arc::new(StorageClass {
+                metadata: meta("manual"),
+                provisioner: "kubernetes.io/no-provisioner".to_owned(),
+                volume_binding_mode: Some("WaitForFirstConsumer".to_owned()),
+                ..StorageClass::default()
+            })),
+        );
+        let nodes: Vec<String> = (0..NODES).map(|i| format!("n{i}")).collect();
+        for n in &nodes {
+            let node = CSINode {
+                metadata: meta(n),
+                spec: CSINodeSpec {
+                    drivers: Some(vec![CSINodeDriver {
+                        name: DRIVER.to_owned(),
+                        node_id: n.clone(),
+                        allocatable: Some(Box::new(VolumeNodeResources { count: Some(1000) })),
+                        ..CSINodeDriver::default()
+                    }]),
+                },
+                ..CSINode::default()
+            };
+            b.set_csi_node(n, Some(Arc::new(node)));
+            for a in 0..ATTACHMENTS_PER_NODE {
+                let name = format!("csi-{n}-{a}");
+                let va = VolumeAttachment {
+                    metadata: meta(&name),
+                    spec: VolumeAttachmentSpec {
+                        attacher: DRIVER.to_owned(),
+                        source: VolumeAttachmentSource {
+                            persistent_volume_name: Some(format!("gone-{name}")),
+                            inline_volume_spec: None,
+                        },
+                        node_name: n.clone(),
+                    },
+                    ..VolumeAttachment::default()
+                };
+                b.set_attachment(&name, Some(&va));
+            }
+        }
+        for i in 0..HOST_PATH_PVS {
+            let mut pv = PersistentVolume {
+                metadata: meta(&format!("hp-{i}")),
+                ..PersistentVolume::default()
+            };
+            pv.spec.capacity = Some(storage("1Gi"));
+            pv.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+            "manual".clone_into(&mut pv.spec.storage_class_name);
+            pv.spec.persistent_volume_source.host_path = Some(Box::new(HostPathVolumeSource {
+                path: format!("/srv/hp-{i}"),
+                type_: None,
+            }));
+            pv.status.phase = "Available".to_owned();
+            b.upsert_pv(Arc::new(pv));
+        }
+        let mut pvc = PersistentVolumeClaim {
+            metadata: ObjectMeta {
+                namespace: "ns".to_owned(),
+                ..meta("c")
+            },
+            ..PersistentVolumeClaim::default()
+        };
+        pvc.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+        pvc.spec.resources.requests = Some(storage("2Gi"));
+        pvc.spec.storage_class_name = Some("manual".to_owned());
+        b.upsert_pvc(Arc::new(pvc));
+
+        let mut pod = Pod::default();
+        pod.metadata = ObjectMeta {
+            namespace: "ns".to_owned(),
+            ..meta("p")
+        };
+        let mut claim = Volume {
+            name: "data".to_owned(),
+            ..Volume::default()
+        };
+        claim.volume_source.persistent_volume_claim =
+            Some(Box::new(PersistentVolumeClaimVolumeSource {
+                claim_name: "c".to_owned(),
+                read_only: false,
+            }));
+        let mut inline = Volume {
+            name: "inline".to_owned(),
+            ..Volume::default()
+        };
+        inline.volume_source.csi = Some(Box::new(CSIVolumeSource {
+            driver: DRIVER.to_owned(),
+            ..CSIVolumeSource::default()
+        }));
+        pod.spec.volumes = vec![claim, inline];
+        (b, pod, nodes)
+    }
+
+    /// Probe: one pod's Filter work over every node (`find_pod_volumes` +
+    /// `volume_limits_ok`), counted as `CSINode`s scanned for the built-in
+    /// local CSI driver and `VolumeAttachment`s visited for CSI limits.
+    #[test]
+    fn filter_work_probe() {
+        let (b, pod, nodes) = fixture();
+        let claims = b.pod_claims(&pod).unwrap().unwrap();
+        assert_eq!(claims.delay.len(), 1);
+        let labels = BTreeMap::new();
+        let _reset = probe::take();
+        let mut fits = 0_usize;
+        for n in &nodes {
+            let view = NodeView {
+                name: n,
+                labels: &labels,
+            };
+            let (reasons, vols) = b.find_pod_volumes(&claims, view);
+            assert!(
+                !reasons.is_empty(),
+                "no PV fits and the class cannot provision"
+            );
+            fits += usize::from(b.volume_limits_ok(&pod, view, &vols));
+        }
+        let (scans, visits) = probe::take();
+        assert_eq!(fits, NODES, "1000 slots per node");
+
+        const LOCAL_CSI_SCAN_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            scans <= LOCAL_CSI_SCAN_BUDGET,
+            "LOCAL_CSI_SCAN measured {scans}"
+        );
+        const NODE_VOLUMES_VA_VISIT_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            visits <= NODE_VOLUMES_VA_VISIT_BUDGET,
+            "NODE_VOLUMES_VA_VISIT measured {visits}"
+        );
     }
 }

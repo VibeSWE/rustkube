@@ -11,6 +11,13 @@ use crate::error::{CelError, CelErrorKind, err_cold};
 /// Sentinel representing an unbounded `maxLength` / `maxItems` / `maxProperties`.
 pub const UNBOUNDED: u64 = u64::MAX;
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only probe: [`ObjectSchema`] property-table searches (`field` and
+    /// `lookup_cel_field`) made on this thread.
+    pub(crate) static FIELD_LOOKUPS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 /// Kubernetes `x-kubernetes-list-type` metadata used by CEL type/cost analysis.
 #[derive(Copy, Clone, Debug, Default, Eq, PartialEq, Hash)]
 pub enum CelListType {
@@ -282,6 +289,8 @@ impl ObjectSchema {
     /// Looks up a declared property type by raw OpenAPI field name.
     #[must_use]
     pub fn field(&self, name: &str) -> Option<&CelType> {
+        #[cfg(test)]
+        FIELD_LOOKUPS.with(|c| c.set(c.get().saturating_add(1)));
         let idx = self
             .fields
             .binary_search_by(|(k, _)| k.as_str().cmp(name))
@@ -294,6 +303,8 @@ impl ObjectSchema {
     /// `(raw_json_key, field_type)` with zero allocations on the common unescaped path.
     #[must_use]
     pub(crate) fn lookup_cel_field(&self, cel_name: &str) -> Option<(&str, &CelType)> {
+        #[cfg(test)]
+        FIELD_LOOKUPS.with(|c| c.set(c.get().saturating_add(1)));
         if !cel_name.contains("__") {
             let idx = self
                 .fields

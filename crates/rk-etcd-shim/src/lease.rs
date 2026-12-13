@@ -19,6 +19,12 @@ use crate::error;
 /// Maximum lease TTL accepted by etcd (`9_000_000_000` seconds, ~285 years).
 pub const MAX_LEASE_TTL: i64 = 9_000_000_000;
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only probe: `LeaseManager` state-mutex acquisitions on this thread.
+    static LEASE_STATE_LOCKS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 /// Compute `now + ttl_secs` without ever panicking if the monotonic clock would
 /// overflow on very large TTLs (e.g. `MAX_LEASE_TTL`).
 fn safe_deadline(now: Instant, ttl_secs: i64) -> Instant {
@@ -111,6 +117,8 @@ impl LeaseManager {
     }
 
     fn lock(&self) -> MutexGuard<'_, LeaseState> {
+        #[cfg(test)]
+        LEASE_STATE_LOCKS.with(|c| c.set(c.get() + 1));
         self.state.lock().unwrap_or_else(PoisonError::into_inner)
     }
 
@@ -455,5 +463,26 @@ mod tests {
         lm.prune_below(20);
         assert_eq!(lm.lease_for_key_rev(&k, 10), 0);
         assert_eq!(lm.history_key_count(), 0);
+    }
+
+    /// Probe: state-mutex acquisitions made by 256 `lease_for_key_rev` reads when
+    /// no key has lease history (one lease is granted but never attached).
+    #[test]
+    fn probe_lease_for_key_rev_locks_without_leased_keys() {
+        let lm = LeaseManager::new(1);
+        let (_id, _ttl) = lm.grant(0, 60).unwrap();
+        let keys: Vec<Bytes> = (0..256u32)
+            .map(|i| Bytes::from(format!("/registry/pods/p{i}")))
+            .collect();
+        let before = LEASE_STATE_LOCKS.with(std::cell::Cell::get);
+        for (rev, k) in (2u64..).zip(&keys) {
+            assert_eq!(lm.lease_for_key_rev(k, rev), 0);
+        }
+        let n = LEASE_STATE_LOCKS.with(std::cell::Cell::get) - before;
+        const LEASE_FOR_KEY_REV_LOCKS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= LEASE_FOR_KEY_REV_LOCKS_BUDGET,
+            "LEASE_FOR_KEY_REV_LOCKS measured {n}"
+        );
     }
 }

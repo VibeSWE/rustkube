@@ -12,11 +12,67 @@
 
 #![allow(clippy::unwrap_used, clippy::indexing_slicing, missing_docs)]
 
+use std::alloc::{GlobalAlloc, Layout, System};
+use std::cell::Cell;
+
 use rk_proxy_nft::{
     BaseChainHook, CutoverGroup, NF_INET_FORWARD, NF_INET_LOCAL_OUT, NF_INET_POST_ROUTING,
-    NF_INET_PRE_ROUTING, NFPROTO_INET, NftBatch, NftExpr, NftOp, SetElem, SetElemData, SetSpec,
-    decode_batch_headers, pack_op_groups_into_batches, pack_ops_into_batches,
+    NF_INET_PRE_ROUTING, NFPROTO_INET, NftBatch, NftExpr, NftOp, NftTransaction, SetElem,
+    SetElemData, SetSpec, decode_batch_headers, pack_op_groups_into_batches, pack_ops_into_batches,
+    split_transaction_into_batches,
 };
+
+/// Counts this thread's allocations (thread-local, so the other tests in this
+/// binary running in parallel never perturb a probe's count).
+struct CountingAlloc;
+
+thread_local! {
+    static ARMED: Cell<bool> = const { Cell::new(false) };
+    static COUNT: Cell<usize> = const { Cell::new(0) };
+}
+
+fn record() {
+    // `try_with`: allocations during thread teardown are not counted.
+    if ARMED.try_with(Cell::get) != Ok(true) {
+        return;
+    }
+    if let Ok(n) = COUNT.try_with(Cell::get) {
+        COUNT.set(n + 1);
+    }
+}
+
+#[allow(unsafe_code)]
+// SAFETY: forwards every call to `System` unchanged; only counts.
+unsafe impl GlobalAlloc for CountingAlloc {
+    unsafe fn alloc(&self, l: Layout) -> *mut u8 {
+        record();
+        // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract.
+        unsafe { System.alloc(l) }
+    }
+
+    unsafe fn dealloc(&self, p: *mut u8, l: Layout) {
+        // SAFETY: `p` was allocated by `System` with layout `l`.
+        unsafe { System.dealloc(p, l) }
+    }
+
+    unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
+        record();
+        // SAFETY: the caller upholds `GlobalAlloc::realloc`'s contract.
+        unsafe { System.realloc(p, l, new) }
+    }
+}
+
+#[global_allocator]
+static A: CountingAlloc = CountingAlloc;
+
+/// Heap allocations (including reallocs) made by `f` on this thread.
+fn count_allocs<R>(f: impl FnOnce() -> R) -> (usize, R) {
+    COUNT.with(|c| c.set(0));
+    ARMED.with(|a| a.set(true));
+    let out = f();
+    ARMED.with(|a| a.set(false));
+    (COUNT.with(Cell::get), out)
+}
 
 /// FNV-1a over every frame's `(msg_type, flags, payload)`; sequence numbers are
 /// process-global and deliberately excluded so the digest is reproducible.
@@ -288,5 +344,150 @@ fn batch_encode_is_byte_stable() {
         0xb733_9f31_83f6_d6a1,
         "wire bytes changed for identical input (len {})",
         finalized.wire.len()
+    );
+}
+
+fn value_elems(n: usize, tag: u8) -> Vec<SetElem> {
+    (0..n)
+        .map(|i| {
+            let (hi, lo) = ((i / 250) as u8, (i % 250) as u8);
+            SetElem {
+                key: vec![10, tag, hi, lo, 6, 0, 0, 0, 0x1f, 0x90, 0, 0],
+                data: SetElemData::Value(vec![10, 1, hi, lo, 0x1f, 0x90, 0, 0]),
+            }
+        })
+        .collect()
+}
+
+/// A transaction dominated by element lists large enough that `normalize_ops`
+/// must split them into several messages (by element count and by byte cap),
+/// plus empty element lists (dropped), a single-chunk list, and plain ops.
+fn chunked_txn() -> NftTransaction {
+    let table = "rustkube_proxy".to_owned();
+    let verdicts: Vec<SetElem> = (0..300)
+        .map(|i| SetElem {
+            key: vec![
+                10,
+                3,
+                (i / 250) as u8,
+                (i % 250) as u8,
+                17,
+                0,
+                0,
+                0,
+                0,
+                53,
+                0,
+                0,
+            ],
+            data: SetElemData::Verdict {
+                code: 0xffff_fffd,
+                chain: Some(format!("svc_chain_{}", i % 8)),
+            },
+        })
+        .collect();
+    let keys: Vec<Vec<u8>> = value_elems(600, 4).into_iter().map(|e| e.key).collect();
+    let mut txn = NftTransaction::new();
+    txn.push(NftOp::AddTable {
+        family: NFPROTO_INET,
+        name: table.clone(),
+    });
+    txn.push(NftOp::AddSet {
+        family: NFPROTO_INET,
+        table: table.clone(),
+        spec: set_spec("svc_vmap_v4_big", 12),
+    });
+    txn.push(NftOp::AddSetElems {
+        family: NFPROTO_INET,
+        table: table.clone(),
+        set: "svc_vmap_v4_big".to_owned(),
+        elems: value_elems(700, 2),
+    });
+    txn.push(NftOp::AddSetElems {
+        family: NFPROTO_INET,
+        table: table.clone(),
+        set: "svc_vmap_v4_0".to_owned(),
+        elems: verdicts,
+    });
+    txn.push(NftOp::AddSetElems {
+        family: NFPROTO_INET,
+        table: table.clone(),
+        set: "svc_vmap_v4_1".to_owned(),
+        elems: Vec::new(),
+    });
+    txn.push(NftOp::DeleteSetElems {
+        family: NFPROTO_INET,
+        table: table.clone(),
+        set: "svc_vmap_v4_2".to_owned(),
+        keys,
+    });
+    txn.push(NftOp::DeleteSetElems {
+        family: NFPROTO_INET,
+        table: table.clone(),
+        set: "svc_vmap_v4_3".to_owned(),
+        keys: Vec::new(),
+    });
+    txn.push(NftOp::AddSetElems {
+        family: NFPROTO_INET,
+        table: table.clone(),
+        set: "svc_vmap_v4_4".to_owned(),
+        elems: value_elems(3, 5),
+    });
+    txn.push(NftOp::AddRule {
+        family: NFPROTO_INET,
+        table: table.clone(),
+        chain: "prerouting".to_owned(),
+        exprs: endpoint_exprs(1),
+    });
+    txn.push(NftOp::FlushSet {
+        family: NFPROTO_INET,
+        table,
+        set: "svc_vmap_v4_5".to_owned(),
+    });
+    txn
+}
+
+/// Allocation probe: one `pack_ops_into_batches` call over 1000 small ops
+/// (500 delete+add cutover pairs, no element chunking).
+#[test]
+fn alloc_probe_pack_ops_1000() {
+    let ops: Vec<NftOp> = (0..500).flat_map(|i| cutover_group(i).ops).collect();
+    assert_eq!(ops.len(), 1000);
+    let (n, batches) = count_allocs(|| pack_ops_into_batches(ops, 64 * 1024));
+    let batches = batches.unwrap();
+    assert_eq!(batches.iter().map(NftTransaction::len).sum::<usize>(), 1000);
+    const PACK_OPS_1000_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= PACK_OPS_1000_ALLOCS_BUDGET,
+        "PACK_OPS_1000_ALLOCS measured {n}"
+    );
+}
+
+/// Allocation probe: one `split_transaction_into_batches` call (borrowed input)
+/// over the chunk-heavy fixture at a 16 KiB datagram limit.
+#[test]
+fn alloc_probe_split_transaction() {
+    let txn = chunked_txn();
+    let (n, batches) = count_allocs(|| split_transaction_into_batches(&txn, 16 * 1024));
+    assert!(batches.unwrap().len() > 1);
+    const SPLIT_TXN_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= SPLIT_TXN_ALLOCS_BUDGET,
+        "SPLIT_TXN_ALLOCS measured {n}"
+    );
+}
+
+/// Allocation probe for `normalize_ops` (crate-private), measured through one
+/// owned `pack_ops_into_batches` call over the chunk-heavy fixture at a 16 KiB
+/// datagram limit, where element-list chunking dominates the work.
+#[test]
+fn alloc_probe_normalize_ops() {
+    let ops = chunked_txn().ops;
+    let (n, batches) = count_allocs(|| pack_ops_into_batches(ops, 16 * 1024));
+    assert!(batches.unwrap().len() > 1);
+    const NORMALIZE_OPS_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= NORMALIZE_OPS_ALLOCS_BUDGET,
+        "NORMALIZE_OPS_ALLOCS measured {n}"
     );
 }

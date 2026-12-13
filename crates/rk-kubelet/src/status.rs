@@ -29,6 +29,20 @@ use crate::api::{PodObj, ns_to_time, to_time};
 use crate::error::{Error, ErrorKind, Result, err};
 use crate::runtime::{ContainerInfo, ContainerRunState};
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only probe: entries of the previous `pod.status.conditions`
+    /// visited by [`pod_conditions`] (one per scan step / set probe).
+    static COND_SCAN_STEPS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+/// Counts one visit of a previous-status condition (a no-op outside tests).
+#[inline]
+fn cond_scan_step() {
+    #[cfg(test)]
+    COND_SCAN_STEPS.with(|c| c.set(c.get().saturating_add(1)));
+}
+
 /// Container-status prefix (`<runtime>://<id>`).
 pub const CONTAINER_ID_PREFIX: &str = "rustkube://";
 
@@ -583,10 +597,10 @@ fn pod_conditions(
             &msg,
         ));
         let gates_ok = pod.spec.readiness_gates.iter().all(|g| {
-            pod.status
-                .conditions
-                .iter()
-                .any(|c| c.type_ == g.condition_type && c.status == "True")
+            pod.status.conditions.iter().any(|c| {
+                cond_scan_step();
+                c.type_ == g.condition_type && c.status == "True"
+            })
         });
         if containers_ready && !gates_ok {
             conds.push(condition(
@@ -612,11 +626,15 @@ fn pod_conditions(
             .status
             .conditions
             .iter()
-            .find(|o| o.type_ == c.type_ && o.status == c.status)
+            .find(|o| {
+                cond_scan_step();
+                o.type_ == c.type_ && o.status == c.status
+            })
             .map_or(t, |o| o.last_transition_time);
     }
     // Keep conditions owned by others (scheduler, readiness gates, disruption).
     for c in &pod.status.conditions {
+        cond_scan_step();
         let ty = c.type_.as_str();
         if !KUBELET_CONDITIONS.contains(&ty)
             && !RESIZE_CONDITIONS.contains(&ty)
@@ -632,7 +650,10 @@ fn pod_conditions(
                 .status
                 .conditions
                 .iter()
-                .find(|p| p.type_ == c.type_ && p.status == c.status)
+                .find(|p| {
+                    cond_scan_step();
+                    p.type_ == c.type_ && p.status == c.status
+                })
                 .map_or(t, |p| p.last_transition_time);
         }
         conds.push(c);
@@ -1323,6 +1344,79 @@ mod tests {
         let mut probed = variants[0].clone();
         probed.conditions[0].last_probe_time = Time::from_unix(99, 0);
         assert!(!status_differs(&variants[0], &probed));
+    }
+
+    /// Pod with 32 previous conditions: the 4 kubelet ones, `PodScheduled`
+    /// and 27 readiness-gate conditions (all `True`), plus two kubelet-owned
+    /// resize conditions, every container started and ready.
+    fn pod_with_32_conditions() -> (v1::Pod, PodStatusInput) {
+        let mut pod = v1::Pod::default();
+        let cond = |ty: &str| v1::PodCondition {
+            type_: ty.to_owned(),
+            status: "True".to_owned(),
+            last_transition_time: Time::from_unix(7, 0),
+            ..v1::PodCondition::default()
+        };
+        for ty in KUBELET_CONDITIONS {
+            pod.status.conditions.push(cond(ty));
+        }
+        pod.status.conditions.push(cond("PodScheduled"));
+        for i in 0..27 {
+            let ty = format!("example.com/gate-{i:02}");
+            pod.spec.readiness_gates.push(v1::PodReadinessGate {
+                condition_type: ty.clone(),
+            });
+            pod.status.conditions.push(cond(&ty));
+        }
+        assert_eq!(pod.status.conditions.len(), 32);
+        let input = PodStatusInput {
+            app: vec![ContainerView {
+                spec: ctr("c"),
+                current: Some(info(ContainerRunState::Running, None)),
+                started: true,
+                ready: true,
+                ..ContainerView::default()
+            }],
+            sandbox_ready: true,
+            owned_conditions: vec![
+                v1::PodCondition {
+                    type_: "PodResizePending".to_owned(),
+                    status: "True".to_owned(),
+                    ..v1::PodCondition::default()
+                },
+                v1::PodCondition {
+                    type_: "PodResizeInProgress".to_owned(),
+                    status: "True".to_owned(),
+                    ..v1::PodCondition::default()
+                },
+            ],
+            ..PodStatusInput::default()
+        };
+        (pod, input)
+    }
+
+    /// Probe: previous-condition scan steps of one `pod_conditions` call
+    /// over 32 previous conditions (27 readiness gates).
+    #[test]
+    fn pod_conditions_scan_steps_for_32_conditions() {
+        let (pod, input) = pod_with_32_conditions();
+        COND_SCAN_STEPS.with(|c| c.set(0));
+        let conds = pod_conditions(&pod, &input, false, true, SystemTime::UNIX_EPOCH);
+        let n = COND_SCAN_STEPS.with(std::cell::Cell::get);
+        assert_eq!(
+            conds
+                .iter()
+                .find(|c| c.type_ == "Ready")
+                .map(|c| c.status.as_str()),
+            Some("True"),
+            "all readiness gates are True"
+        );
+        assert_eq!(conds.len(), 32 + 2);
+        const POD_CONDITIONS_SCAN_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= POD_CONDITIONS_SCAN_BUDGET,
+            "POD_CONDITIONS_SCAN measured {n}"
+        );
     }
 
     #[test]

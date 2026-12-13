@@ -7,17 +7,20 @@
 //! is a small buffer (decoded strings, the encoded body), far below the
 //! size of any request-dispatch future.
 
-#![allow(clippy::unwrap_used, missing_docs, unreachable_pub)]
+#![allow(clippy::unwrap_used, clippy::panic, missing_docs, unreachable_pub)]
 
+use core::task::{Context, Poll, Waker};
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
 
+use bytes::Bytes;
 use rk_apiserver::ApiPipeline;
-use rk_apiserver::rest::{RestReply, RestRequest};
+use rk_apiserver::rest::{RestReply, RestRequest, WatchOut, WatchResponse};
 use rk_client_api::Identity;
 use rk_dst::block_on;
 use rk_mvcc_cacher::MvccCacher;
-use rk_wire::Method;
+use rk_store_api::{BatchOp, BatchTxnRequest, KvStore};
+use rk_wire::{EventType, Method};
 
 /// Counts this thread's allocations (thread-local: other test threads do
 /// not interfere).
@@ -218,4 +221,236 @@ fn empty_selector_parse_zero_allocs() {
         api_n <= single_n,
         "Selectors::parse allocated {api_n} times vs single LabelSelector::parse {single_n} (double parse?)"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Watch allocation probes (crate-perf round 2). Each measures one watch path
+// on the current code; the owner pins each `*_BUDGET` after measuring. Every
+// boxed request / store future is created and completed before `profile`
+// arms the counter.
+// ---------------------------------------------------------------------------
+
+/// Watchers of one collection in the fan-out probe.
+const FAN_OUT: usize = 8;
+/// The fan-out probe's ConfigMap key.
+const CM_KEY: &[u8] = b"/registry/configmaps/default/c";
+/// Namespaced `events.k8s.io/v1` Events (a dual-prefix watch).
+const EVENTS: &str = "/apis/events.k8s.io/v1/namespaces/ns/events";
+
+fn admin() -> Identity {
+    Identity::new("system:admin").with_group("system:masters")
+}
+
+/// The raw reply of one request (never inside a counted region).
+fn reply(
+    api: &ApiPipeline<MvccCacher>,
+    id: &Identity,
+    method: Method,
+    target: &str,
+    body: &[u8],
+) -> RestReply {
+    block_on(Box::pin(api.handle(&RestRequest {
+        method,
+        target,
+        accept: "application/json",
+        content_type: "application/json",
+        body,
+        identity: id,
+        user_agent: "",
+        raw_items: false,
+        if_none_match: "",
+        accept_encoding: "",
+    })))
+}
+
+fn open_watch(api: &ApiPipeline<MvccCacher>, id: &Identity, target: &str) -> WatchResponse {
+    match reply(api, id, Method::Get, target, &[]) {
+        RestReply::Watch(w) => w,
+        RestReply::Response(r) => panic!(
+            "{target}: not a watch: {} {}",
+            r.code,
+            String::from_utf8_lossy(&r.body)
+        ),
+        RestReply::List(_) => panic!("{target}: not a watch: raw list"),
+    }
+}
+
+/// The next ready watch frame (a pending or ended stream is a failure).
+fn next_out(w: &mut WatchResponse) -> WatchOut {
+    match w.stream.poll_out(&mut Context::from_waker(Waker::noop())) {
+        Poll::Ready(Some(ev)) => ev,
+        Poll::Ready(None) => panic!("watch ended"),
+        Poll::Pending => panic!("watch pending"),
+    }
+}
+
+/// Commits `ops` as one revision (never inside a counted region).
+fn commit(api: &ApiPipeline<MvccCacher>, ops: Vec<BatchOp>) -> u64 {
+    block_on(Box::pin(api.store().batch_txn(BatchTxnRequest::new(ops))))
+        .unwrap()
+        .rev
+        .get()
+}
+
+/// The stored bytes of `key`.
+fn stored(api: &ApiPipeline<MvccCacher>, key: &[u8]) -> Bytes {
+    api.store().get_sync(key, None).unwrap().0.unwrap().value
+}
+
+/// One `events.k8s.io/v1` Event named `name` in namespace `ns`.
+fn event_body(name: &str) -> Vec<u8> {
+    format!(
+        r#"{{"apiVersion":"events.k8s.io/v1","kind":"Event","metadata":{{"name":"{name}","namespace":"ns"}},"eventTime":"2026-01-01T00:00:00.000000Z","reportingController":"test-ctrl","reportingInstance":"test-inst","action":"Test","reason":"Testing","regarding":{{"kind":"Pod","name":"p1","namespace":"ns"}},"type":"Normal"}}"#
+    )
+    .into_bytes()
+}
+
+/// Allocations of delivering ONE `MODIFIED` ConfigMap event to each of
+/// [`FAN_OUT`] watchers of the collection (decode, selector, encode per
+/// watcher; the store write itself is not counted).
+#[test]
+fn probe_watch_fan_out_allocs() {
+    let id = admin();
+    let api = ApiPipeline::new(MvccCacher::new());
+    let cms = "/api/v1/namespaces/default/configmaps";
+    let cm = br#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"c"},"data":{"k":"v"}}"#;
+    assert_eq!(request(&api, &id, Method::Post, cms, cm), 201);
+    let raw = stored(&api, CM_KEY);
+    let rv0 = api.store().current_revision().get();
+    let target = format!("{cms}?watch=true&resourceVersion={rv0}");
+    let mut watchers: Vec<WatchResponse> = (0..FAN_OUT)
+        .map(|_| open_watch(&api, &id, &target))
+        .collect();
+    let put = || {
+        commit(
+            &api,
+            vec![BatchOp::put(Bytes::from_static(CM_KEY), raw.clone())],
+        )
+    };
+    // Warm-up event (thread-local encoder buffers, cursor queues).
+    put();
+    for w in &mut watchers {
+        assert_eq!(next_out(w).event, EventType::Modified);
+    }
+    let rev = put();
+    let mut rvs = Vec::with_capacity(FAN_OUT);
+    let (n, largest) = profile(|| {
+        for w in &mut watchers {
+            let ev = next_out(w);
+            assert_eq!(ev.event, EventType::Modified);
+            rvs.push(ev.resource_version);
+        }
+    });
+    assert!(rvs.iter().all(|rv| *rv == rev.to_string()), "{rvs:?}");
+    assert!(
+        largest > 0,
+        "fan-out to {FAN_OUT} watchers allocated nothing"
+    );
+    const WATCH_FAN_OUT_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(n <= WATCH_FAN_OUT_BUDGET, "WATCH_FAN_OUT measured {n}");
+}
+
+/// Allocations of one live dual-prefix (Events) revision writing BOTH halves
+/// of one logical Event (primary `/registry/events/` and legacy
+/// `/registry/events.k8s.io/events/`): `DualWatch::on_live` sees the same
+/// relative key twice, then the pair resolves inline into one `MODIFIED`.
+#[test]
+fn probe_dual_watch_on_live_allocs() {
+    let id = admin();
+    let api = ApiPipeline::new(MvccCacher::new());
+    assert_eq!(
+        request(&api, &id, Method::Post, EVENTS, &event_body("ev1")),
+        201
+    );
+    let primary: &'static [u8] = b"/registry/events/ns/ev1";
+    let legacy: &'static [u8] = b"/registry/events.k8s.io/events/ns/ev1";
+    let raw = stored(&api, primary);
+    let rv0 = api.store().current_revision().get();
+    let mut w = open_watch(
+        &api,
+        &id,
+        &format!("{EVENTS}?watch=true&resourceVersion={rv0}"),
+    );
+    let both = || {
+        commit(
+            &api,
+            vec![
+                BatchOp::put(Bytes::from_static(primary), raw.clone()),
+                BatchOp::put(Bytes::from_static(legacy), raw.clone()),
+            ],
+        )
+    };
+    // Warm-up revision.
+    both();
+    assert_eq!(next_out(&mut w).event, EventType::Modified);
+    let rev = both();
+    let mut out = None;
+    let (n, _) = profile(|| out = Some(next_out(&mut w)));
+    let ev = out.unwrap();
+    assert_eq!(
+        (ev.event, ev.resource_version),
+        (EventType::Modified, rev.to_string())
+    );
+    const DUAL_ON_LIVE_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(n <= DUAL_ON_LIVE_BUDGET, "DUAL_ON_LIVE measured {n}");
+}
+
+/// Allocations of one dual-prefix (Events) WatchList initial snapshot
+/// (`InitialMerge`): primary Events interleaved in key order with
+/// pre-upgrade legacy entries (one of them shadowed by its primary copy),
+/// drained up to the `initial-events-end` bookmark.
+#[test]
+fn probe_initial_merge_allocs() {
+    let id = admin();
+    let api = ApiPipeline::new(MvccCacher::new());
+    // Even names stay primary, odd names move to the legacy prefix, and
+    // `e04` exists under both (the primary copy shadows the legacy one).
+    for i in 0..12 {
+        let name = format!("e{i:02}");
+        assert_eq!(
+            request(&api, &id, Method::Post, EVENTS, &event_body(&name)),
+            201
+        );
+        let primary = format!("/registry/events/ns/{name}");
+        let legacy = format!("/registry/events.k8s.io/events/ns/{name}");
+        let raw = stored(&api, primary.as_bytes());
+        if i % 2 == 1 {
+            commit(
+                &api,
+                vec![
+                    BatchOp::delete(Bytes::from(primary)),
+                    BatchOp::put(Bytes::from(legacy), raw),
+                ],
+            );
+        } else if i == 4 {
+            commit(&api, vec![BatchOp::put(Bytes::from(legacy), raw)]);
+        }
+    }
+    let target = format!(
+        "{EVENTS}?watch=true&sendInitialEvents=true&allowWatchBookmarks=true&resourceVersionMatch=NotOlderThan"
+    );
+    let drain = |w: &mut WatchResponse, events: &mut usize| {
+        loop {
+            let ev = next_out(w);
+            if ev.initial_events_end {
+                break;
+            }
+            *events += 1;
+            assert!(*events <= 64, "initial snapshot did not end");
+        }
+    };
+    // Warm-up snapshot.
+    let mut warm = open_watch(&api, &id, &target);
+    let mut warm_events = 0;
+    drain(&mut warm, &mut warm_events);
+    assert_eq!(warm_events, 12);
+    let mut w = open_watch(&api, &id, &target);
+    let mut events = 0;
+    let (n, _) = profile(|| drain(&mut w, &mut events));
+    assert_eq!(
+        events, 12,
+        "6 primary + 6 legacy (one legacy copy shadowed)"
+    );
+    const INITIAL_MERGE_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(n <= INITIAL_MERGE_BUDGET, "INITIAL_MERGE measured {n}");
 }

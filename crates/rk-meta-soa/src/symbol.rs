@@ -46,8 +46,16 @@ struct Slot {
     live: bool,
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only count of [`hash_bytes`] calls on the current thread (perf probe).
+    static HASH_BYTES_CALLS: core::cell::Cell<usize> = const { core::cell::Cell::new(0) };
+}
+
 #[inline]
 fn hash_bytes(bytes: &[u8]) -> u64 {
+    #[cfg(test)]
+    HASH_BYTES_CALLS.with(|c| c.set(c.get() + 1));
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     for &b in bytes {
         h ^= u64::from(b);
@@ -440,6 +448,45 @@ mod tests {
         assert!(
             t.memory_bytes() < peak_bytes / 2,
             "compaction should reclaim transient arena memory"
+        );
+    }
+
+    fn hash_bytes_calls() -> usize {
+        HASH_BYTES_CALLS.with(core::cell::Cell::get)
+    }
+
+    /// Perf probe: [`hash_bytes`] calls for interning ONE brand-new symbol into a
+    /// table that needs no growth rehash.
+    #[test]
+    fn probe_intern_one_new_symbol_hash_calls() {
+        let mut t = SymbolTable::new();
+        let before = hash_bytes_calls();
+        let id = t.intern("brand-new-symbol");
+        let n = hash_bytes_calls() - before;
+        assert_eq!(t.resolve(id), Some("brand-new-symbol"));
+        const INTERN_ONE_NEW_HASH_CALLS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= INTERN_ONE_NEW_HASH_CALLS_BUDGET,
+            "INTERN_ONE_NEW_HASH_CALLS measured {n}"
+        );
+    }
+
+    /// Perf probe: [`hash_bytes`] calls for interning 10k brand-new symbols
+    /// (includes the amortized growth rehashes, which this item does not change).
+    #[test]
+    fn probe_intern_10k_new_symbols_hash_calls() {
+        let mut t = SymbolTable::new();
+        let names: Vec<String> = (0..10_000).map(|i| format!("pod-{i:05}")).collect();
+        let before = hash_bytes_calls();
+        for s in &names {
+            t.intern(s);
+        }
+        let n = hash_bytes_calls() - before;
+        assert_eq!(t.len(), 10_001);
+        const INTERN_10K_NEW_HASH_CALLS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= INTERN_10K_NEW_HASH_CALLS_BUDGET,
+            "INTERN_10K_NEW_HASH_CALLS measured {n}"
         );
     }
 }

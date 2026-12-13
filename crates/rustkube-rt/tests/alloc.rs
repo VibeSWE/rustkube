@@ -13,6 +13,10 @@
 //!   child reached `execve` without touching the heap.
 //! * `fork_guard_detects_child_allocation` — control: a `spawn_forked` hook that
 //!   allocates is killed by `SIGABRT` before its payload runs.
+//! * `crilog_write_path_allocs` — probe: heap allocations (counted by the same
+//!   guard allocator) of the steady-state CRI log write path, i.e. what rt's
+//!   `pipe_ready` does per pipe read: `LineSplitter::feed` into a reused buffer,
+//!   then `CriLog::append`.
 
 #![allow(
     clippy::unwrap_used,
@@ -28,8 +32,10 @@ use std::io::Read;
 use std::os::fd::{AsFd, OwnedFd};
 use std::os::unix::process::ExitStatusExt;
 use std::process::{Command, ExitCode, Stdio};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::time::{Duration, UNIX_EPOCH};
 
+use rustkube_rt::crilog::{CriLog, LineSplitter, RotationPolicy, StreamKind};
 use rustkube_rt::ids::ContainerId;
 use rustkube_rt::launch;
 use rustkube_rt::wire::{self, Msg, Op};
@@ -37,6 +43,8 @@ use rustkube_rt::wire::{self, Msg, Op};
 /// Pid of the armed single-threaded launcher process (0 = guard off).
 static ARMED: AtomicU32 = AtomicU32::new(0);
 const ROLE: &str = "RK_ALLOC_TEST_ROLE";
+/// Heap allocations (incl. reallocations) of this process; read by the probes.
+static ALLOCS: AtomicUsize = AtomicUsize::new(0);
 
 struct ForkGuard;
 
@@ -57,6 +65,7 @@ impl ForkGuard {
 unsafe impl GlobalAlloc for ForkGuard {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
         Self::check();
+        ALLOCS.fetch_add(1, Ordering::Relaxed);
         // SAFETY: the caller upholds `GlobalAlloc::alloc`'s contract for `l`.
         unsafe { System.alloc(l) }
     }
@@ -155,6 +164,66 @@ fn fork_guard_detects_child_allocation() {
     );
 }
 
+/// One rt `pipe_ready` turn per stream: feed a pipe read into the reused record
+/// buffer, then append the batch to the log.
+fn pump_log(
+    log: &mut CriLog,
+    splitters: &mut [LineSplitter; 2],
+    logbuf: &mut Vec<u8>,
+    chunk: &[u8],
+    round: u64,
+) {
+    let now = UNIX_EPOCH + Duration::new(1_796_299_200 + round, 123_456_789);
+    for (sp, stream) in splitters
+        .iter_mut()
+        .zip([StreamKind::Stdout, StreamKind::Stderr])
+    {
+        logbuf.clear();
+        sp.feed(logbuf, now, stream, chunk);
+        log.append(logbuf, now).unwrap();
+    }
+}
+
+/// Probe: allocations of the steady-state CRI log write path (64 lines plus an
+/// unterminated tail per read, both streams, no rotation).
+// Until the owner pins the budget it is `usize::MAX` (an always-true comparison).
+#[allow(clippy::absurd_extreme_comparisons)]
+fn crilog_write_path_allocs() {
+    const ROUNDS: u64 = 128;
+    let dir = std::env::temp_dir().join(format!("rk-alloc-crilog-{}", std::process::id()));
+    drop(std::fs::remove_dir_all(&dir));
+    let live = dir.join("pod").join("0.log");
+    let policy = RotationPolicy {
+        max_size: 0,
+        max_files: 1,
+    };
+    let mut log = CriLog::open(&dir, &live, policy).unwrap();
+    let mut splitters = [LineSplitter::default(), LineSplitter::default()];
+    let mut logbuf: Vec<u8> = Vec::with_capacity(64 * 1024);
+    let mut chunk = Vec::new();
+    for k in 0..64u32 {
+        chunk.extend_from_slice(format!("line {k} of a steady container log stream\n").as_bytes());
+    }
+    chunk.extend_from_slice(b"an unterminated tail");
+    // Warm-up: the partial-line accumulators reach their steady capacity.
+    for round in 0..4 {
+        pump_log(&mut log, &mut splitters, &mut logbuf, &chunk, round);
+    }
+    let before = ALLOCS.load(Ordering::SeqCst);
+    for round in 0..ROUNDS {
+        pump_log(&mut log, &mut splitters, &mut logbuf, &chunk, 4 + round);
+    }
+    let n = ALLOCS.load(Ordering::SeqCst) - before;
+    println!("RK alloc crilog_write_path allocs={n} rounds={ROUNDS} records_per_round=128");
+    drop(log);
+    drop(std::fs::remove_dir_all(&dir));
+    const CRILOG_WRITE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= CRILOG_WRITE_ALLOCS_BUDGET,
+        "CRILOG_WRITE_ALLOCS measured {n}"
+    );
+}
+
 /// Control role: an allocating hook in a single-threaded, armed process.
 fn control_role() -> ExitCode {
     ARMED.store(std::process::id(), Ordering::SeqCst);
@@ -188,6 +257,9 @@ fn main() -> ExitCode {
         _ => {}
     }
     common::run_cases(&[
+        // First: no child processes or reader threads exist yet, so the global
+        // counter sees only the probed path.
+        ("crilog_write_path_allocs", crilog_write_path_allocs),
         (
             "exec_child_is_allocation_free",
             exec_child_is_allocation_free,

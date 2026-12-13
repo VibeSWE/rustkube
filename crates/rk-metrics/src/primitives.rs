@@ -365,10 +365,22 @@ impl<const N: usize> BucketSpec<N> {
     #[inline]
     #[must_use]
     pub fn bucket_index(&self, value: u64) -> usize {
-        self.bounds
-            .iter()
-            .fold(0usize, |idx, &bound| idx + usize::from(value > bound))
+        bucket_index_by(&self.bounds, value, |v, bound| v > bound)
     }
+}
+
+/// Bucket lookup with an injectable `value > bound` comparison, so unit tests can count
+/// comparisons per lookup; [`BucketSpec::bucket_index`] passes the plain comparison,
+/// which inlines to the same code as a direct fold.
+#[inline]
+fn bucket_index_by<const N: usize>(
+    bounds: &[u64; N],
+    value: u64,
+    mut above: impl FnMut(u64, u64) -> bool,
+) -> usize {
+    bounds
+        .iter()
+        .fold(0usize, |idx, &bound| idx + usize::from(above(value, bound)))
 }
 
 // BCE: `const fn` byte loop with `i < bytes.len()` (iterators are not `const` on MSRV 1.85).
@@ -1198,5 +1210,40 @@ mod tests {
     #[should_panic(expected = "histogram le_labels[i] must parse to exact bounds[i]")]
     fn mismatched_le_label_panics() {
         let _spec = BucketSpec::new_nanos([1_000_000], ["0.002"]);
+    }
+
+    /// Worst-case `value > bound` comparisons one `bucket_index` lookup performs over
+    /// `N` ascending bounds, probing every value on, between, below and above the bounds.
+    fn max_bucket_index_comparisons<const N: usize>() -> usize {
+        let bounds: [u64; N] = core::array::from_fn(|i| (i as u64 + 1) * 10);
+        let mut worst = 0usize;
+        for value in 0..=(N as u64 + 2) * 10 {
+            let mut comparisons = 0usize;
+            let _idx = bucket_index_by(&bounds, value, |v, bound| {
+                comparisons += 1;
+                v > bound
+            });
+            worst = worst.max(comparisons);
+        }
+        worst
+    }
+
+    /// Measurement probe: worst-case comparisons per `bucket_index` for
+    /// `N` in {5, 14, 15, 30, 60}, summed (the per-`N` values are in the message).
+    #[test]
+    fn bucket_index_comparisons_probe() {
+        let per_n = [
+            max_bucket_index_comparisons::<5>(),
+            max_bucket_index_comparisons::<14>(),
+            max_bucket_index_comparisons::<15>(),
+            max_bucket_index_comparisons::<30>(),
+            max_bucket_index_comparisons::<60>(),
+        ];
+        let n: usize = per_n.iter().sum();
+        const BUCKET_INDEX_CMPS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= BUCKET_INDEX_CMPS_BUDGET,
+            "BUCKET_INDEX_CMPS measured {n} (N=5,14,15,30,60: {per_n:?})"
+        );
     }
 }

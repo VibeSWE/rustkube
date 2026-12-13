@@ -36,8 +36,16 @@ enum Node {
     Internal(Vec<Child>),
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Test-only: `Bytes` clones made by [`Node::min_key`] on this thread.
+    pub(crate) static MIN_KEY_CLONES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 impl Node {
     fn min_key(&self) -> Bytes {
+        #[cfg(test)]
+        MIN_KEY_CLONES.with(|c| c.set(c.get() + 1));
         match self {
             Node::Leaf(v) => v.first().map(|e| e.key.clone()).unwrap_or_default(),
             Node::Internal(c) => c.first().map(|c| c.min.clone()).unwrap_or_default(),
@@ -600,6 +608,32 @@ mod tests {
         assert_eq!(prefix_end(b"a\xff"), Some(b"b".to_vec()));
         assert_eq!(prefix_end(b"\xff\xff"), None);
         assert_eq!(prefix_end(b""), None);
+    }
+
+    /// Measurement probe (crate-perf round 2, `Tree::upsert`): `Bytes` clones of
+    /// child min keys during 10k replacing upserts into a 10k-key tree. Refreshing
+    /// every child min on the path costs one clone per internal level per write.
+    #[test]
+    fn probe_upsert_min_key_clones() {
+        let mut t = Tree::default();
+        for i in 0..10_000u64 {
+            assert!(t.upsert(e(&format!("/k/{i:05}"), i)).is_none());
+        }
+        let clones = || MIN_KEY_CLONES.with(std::cell::Cell::get);
+        let base = clones();
+        let mut s = 7u64;
+        for step in 0..10_000u64 {
+            let k = format!("/k/{:05}", mix(&mut s) % 10_000);
+            assert!(t.upsert(e(&k, step)).is_some());
+        }
+        let n = clones() - base;
+        t.check();
+        assert_eq!(t.len(), 10_000);
+        const UPSERT_MIN_KEY_CLONES_BUDGET: usize = usize::MAX; // owner pins after measuring
+        assert!(
+            n <= UPSERT_MIN_KEY_CLONES_BUDGET,
+            "UPSERT_MIN_KEY_CLONES measured {n}"
+        );
     }
 
     #[test]

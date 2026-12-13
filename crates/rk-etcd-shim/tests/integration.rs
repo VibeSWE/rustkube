@@ -5081,3 +5081,69 @@ async fn periodic_auto_compaction_compacts_the_first_write_over_grpc() {
     shutdown_raft(handle, store).await;
     drop(std::fs::remove_dir_all(&root));
 }
+
+/// Representative store entries for the `KeyValue` conversion probe and wire golden:
+/// binary key bytes, an empty value, a value long enough for a 2-byte length varint,
+/// and non-zero create/mod revisions and versions.
+fn kv_probe_entries() -> Vec<rk_store_api::KvEntry> {
+    use rk_store_api::{KvEntry, Revision};
+    let mut entries: Vec<KvEntry> = (0..64u64)
+        .map(|i| KvEntry {
+            key: bytes::Bytes::from(format!("/registry/pods/default/p{i:03}").into_bytes()),
+            value: bytes::Bytes::from(format!("{{\"kind\":\"Pod\",\"n\":{i}}}").into_bytes()),
+            create_rev: Revision(2 + i),
+            mod_rev: Revision(2 + 2 * i),
+            version: 1 + i % 3,
+        })
+        .collect();
+    entries.push(KvEntry {
+        key: bytes::Bytes::from_static(b"/registry/\x00bin\xff"),
+        value: bytes::Bytes::new(),
+        create_rev: Revision(300),
+        mod_rev: Revision(301),
+        version: 2,
+    });
+    entries.push(KvEntry {
+        key: bytes::Bytes::from_static(b"/registry/secrets/kube-system/big"),
+        value: bytes::Bytes::from(vec![0xa5u8; 300]),
+        create_rev: Revision(400),
+        mod_rev: Revision(1 << 40),
+        version: 7,
+    });
+    entries
+}
+
+/// Probe: owned buffer copies `EtcdBackend::entry_to_kv_opts` makes per converted
+/// entry. A converted `key` / `value` whose data pointer differs from the store
+/// entry's `Bytes` is a fresh copy (one heap allocation for non-empty data); a
+/// shared `Bytes` handle is not. Only entries with a non-empty value are counted,
+/// each converted twice (full, then `keys_only`): 3 buffers per entry.
+#[tokio::test]
+async fn probe_entry_to_kv_buffer_copies() {
+    let backend =
+        rk_etcd_shim::EtcdBackend::new(Arc::new(MvccCacher::new()), ShimConfig::default());
+    let entries = kv_probe_entries();
+    let mut n = 0usize;
+    for e in entries.iter().filter(|e| !e.value.is_empty()) {
+        let kv = backend.entry_to_kv_opts(e, false);
+        assert_eq!(&kv.key[..], &e.key[..]);
+        assert_eq!(&kv.value[..], &e.value[..]);
+        if kv.key.as_ptr() != e.key.as_ptr() {
+            n += 1;
+        }
+        if kv.value.as_ptr() != e.value.as_ptr() {
+            n += 1;
+        }
+        let keys_only = backend.entry_to_kv_opts(e, true);
+        assert_eq!(&keys_only.key[..], &e.key[..]);
+        assert!(keys_only.value.is_empty());
+        if keys_only.key.as_ptr() != e.key.as_ptr() {
+            n += 1;
+        }
+    }
+    const ENTRY_TO_KV_COPIES_BUDGET: usize = usize::MAX; // owner pins after measuring
+    assert!(
+        n <= ENTRY_TO_KV_COPIES_BUDGET,
+        "ENTRY_TO_KV_COPIES measured {n}"
+    );
+}
