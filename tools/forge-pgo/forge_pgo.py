@@ -1,0 +1,293 @@
+#!/usr/bin/env python3
+"""Build the rustkube multicall binary with Forge native PGO for local and VM benchmarks.
+
+Run through `./dev release [z|mixed]`, which selects the pinned Forge v0.2.0,
+its backend for the active rustc, and the matching Cargo. Iteration builds
+only: never release, RC or conformance evidence (those use Cargo/LLVM).
+
+Recipe (measured on Rust 1.99.1, x86-64, 4 jobs):
+  z      release profile with opt-level z for cold code; the checked-in
+         `[profile.release.package.*] opt-level = 3` hot-kernel overrides stay.
+  mixed  z plus opt-level 3 for rustkube, serde_json, rk-api-meta, bytes and
+         rk-ssa: larger binary, faster imports.
+Pass 1 instruments only the rustkube binary, training runs an import dry run
+and the disposable ConfigMap load test, then pass 2 rebuilds only the final
+executable with the profiles and reuses every compiled library. Each run uses
+a new private target directory and no shared store; Forge must compile all
+target code (no LLVM fallback). The result is copied to
+target/forge-pgo/release/rustkube with rustkube.build.json beside it.
+"""
+import argparse
+import csv
+from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import resource
+import shutil
+import subprocess
+import sys
+import time
+
+REPO = Path(__file__).resolve().parents[2]
+PUBLISH_DIR = Path('target') / 'forge-pgo' / 'release'
+MIXED_PACKAGES = ('rustkube', 'serde_json', 'rk-api-meta', 'bytes', 'rk-ssa')
+# Settings that would make the passes differ or leave the private build.
+CLEARED_ENV = ('FORGE_PGO_GEN', 'FORGE_PGO_GEN_OUT', 'FORGE_PGO_ATOMIC', 'FORGE_PGO_USE',
+               'FORGE_OPT', 'FORGE_LTO', 'FORGE_LAZY_LIBS', 'FORGE_LLVM', 'CARGO_TARGET_DIR',
+               'CARGO_PROFILE_RELEASE_OPT_LEVEL', 'CARGO_BUILD_RUSTC_WRAPPER', 'RUSTC_WRAPPER')
+
+# Keep Forge's normal per-library settings identical between passes. With
+# whole-program LTO the final compiler invocation sees every linked module.
+LAUNCHER = '''#!/usr/bin/env bash
+set -eu
+app=no
+binary=no
+previous=''
+for option in "$@"; do
+    case "$previous:$option" in
+        --crate-name:rustkube) app=yes ;;
+        --crate-type:bin) binary=yes ;;
+    esac
+    previous="$option"
+done
+if [[ $app == yes && $binary == yes ]]; then
+    case "$RK_PGO_PASS" in
+        gen) export FORGE_PGO_GEN="$RK_PROFILES" FORGE_PGO_ATOMIC=1 ;;
+        use) export FORGE_PGO_USE="$RK_PROFILES" ;;
+        *) exit 2 ;;
+    esac
+fi
+exec "$RK_RUSTC" "$@"
+'''
+
+MATCHED = re.compile(r'pgo: matched (\d+)/(\d+) fns \((\d+) hot, (\d+) cold, (\d+) mismatched\)')
+
+
+def build_flags(forge, policy, jobs, target_dir, frozen):
+    """The Forge command for both passes. Profile edits go through --config."""
+    flags = [str(forge), 'build', '--release', '--frozen' if frozen else '--locked',
+             '-p', 'rustkube', '--bin', 'rustkube', f'-j{jobs}', '--timings',
+             '--target-dir', str(target_dir), '--no-store', '--no-llvm-fallback']
+    if policy == 'mixed':
+        for package in MIXED_PACKAGES:
+            flags += ['--config', f'profile.release.package.{package}.opt-level=3']
+        flags += ['--config', 'profile.release.package.rustkube.strip="symbols"']
+    elif policy != 'z':
+        raise ValueError(policy)
+    return flags
+
+
+def profile_match(log):
+    """The whole-program profile match, or an error message."""
+    rows = [tuple(map(int, row)) for row in MATCHED.findall(log)]
+    if not rows:
+        return None, 'Forge reported no profile match'
+    matched, total, hot, cold, bad = max(rows)
+    if matched != total or bad or not hot:
+        return None, f'Incomplete profile: {matched}/{total} functions, {bad} mismatched, {hot} hot'
+    return dict(functions=matched, hot=hot, cold=cold), None
+
+
+def forge_units(rows):
+    """Check the timing log: Forge built the rustkube binary and all project code."""
+    units = [r for r in rows if r and r[0] == 'unit']
+    app = [r for r in units if r[1].startswith(('rk_', 'rustkube'))]
+    ok = any(r[1] == 'rustkube' and r[3] == 'bin' for r in app) and all(r[7] == 'forge' for r in app)
+    return units, app, ok
+
+
+def digest(path):
+    h = hashlib.sha256()
+    with path.open('rb') as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b''):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def publish(binary, dest_dir, info):
+    """Atomically replace dest_dir/rustkube and its provenance file."""
+    dest_dir.mkdir(parents=True, exist_ok=True)
+    meta = dest_dir / 'rustkube.build.json'
+    meta.unlink(missing_ok=True)  # never leave provenance for a different binary
+    tmp = dest_dir / '.rustkube.tmp'
+    shutil.copy2(binary, tmp)
+    os.replace(tmp, dest_dir / 'rustkube')
+    tmp_meta = dest_dir / '.rustkube.build.json.tmp'
+    tmp_meta.write_text(json.dumps(info, indent=2) + '\n')
+    os.replace(tmp_meta, meta)
+    return dest_dir / 'rustkube'
+
+
+def move_executable(binary, destination):
+    # Only move the just-built executable and its hard link within this
+    # run's private target. A missing output makes Cargo rerun this unit.
+    links = [p for p in (binary.parent / 'deps').glob('rustkube-*')
+             if p.is_file() and not p.is_symlink() and p.samefile(binary)]
+    if len(links) != 1 or binary.is_symlink():
+        raise SystemExit('Expected one Cargo hard link to the release executable')
+    destination.mkdir()
+    for p in (binary, links[0]):
+        p.rename(destination / p.name)
+
+
+def fixture(path):
+    objects = []
+    for i in range(1, 4097):
+        meta = dict(name=f'settings-{i:05d}', namespace='demo',
+                    uid=f'd0000000-0000-4000-8000-{i:012d}',
+                    resourceVersion=str(i), labels={'group': str(i % 13)})
+        objects.append(dict(apiVersion='v1', kind='ConfigMap', metadata=meta,
+                            data={'feature': str(i % 7), 'config': 'abcdef0123456789' * 16}))
+    path.write_text(json.dumps(dict(apiVersion='v1', kind='List', items=objects),
+                               separators=(',', ':')))
+
+
+def git_revision():
+    try:
+        rev = subprocess.check_output(['git', 'rev-parse', 'HEAD'], cwd=REPO, text=True).strip()
+        dirty = subprocess.run(['git', 'diff', '--quiet', 'HEAD'], cwd=REPO).returncode != 0
+        return rev + ('-dirty' if dirty else '')
+    except (OSError, subprocess.CalledProcessError):
+        return 'unknown'
+
+
+def parse_args(argv):
+    parser = argparse.ArgumentParser(prog='./dev release', description=__doc__,
+                                     formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument('policy', choices=('z', 'mixed'), nargs='?', default='z')
+    parser.add_argument('--forge', type=Path, required=True, help=argparse.SUPPRESS)
+    parser.add_argument('--jobs', type=int, default=4, help='Build jobs (measured with 4)')
+    parser.add_argument('--out', type=Path, help='New directory for builds, profiles and logs')
+    parser.add_argument('--no-publish', action='store_true',
+                        help='Leave target/forge-pgo/release unchanged')
+    opts = parser.parse_args(argv)
+    if opts.jobs < 1:
+        parser.error('--jobs must be positive')
+    return opts
+
+
+def check_environment(env):
+    for key in ('FORGE_RUSTC', 'FORGE_CARGO', 'FORGE_BACKEND'):
+        if not env.get(key):
+            return f'{key} is unset. Run this through ./dev release.'
+    if env.get('CARGO_BUILD_TARGET') or env.get('CARGO_BUILD_BUILD_DIR'):
+        return 'Use a native build with the default Cargo build directory'
+    if env.get('FORGE_NO_LLVM_FALLBACK') != '1':
+        return 'FORGE_NO_LLVM_FALLBACK=1 is required'
+    return None
+
+
+def main(argv=None):
+    opts = parse_args(sys.argv[1:] if argv is None else argv)
+    os.chdir(REPO)
+    problem = check_environment(os.environ)
+    if problem:
+        raise SystemExit(problem)
+    if not opts.forge.is_file():
+        raise SystemExit(f'No Forge executable at {opts.forge}')
+
+    stamp = datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
+    out = (opts.out or Path('target') / 'forge-pgo' / 'runs' / f'{opts.policy}-{stamp}').resolve()
+    out.mkdir(mode=0o700, parents=True, exist_ok=False)
+    profiles = out / 'profiles'
+    profiles.mkdir()
+    launcher = out / 'rustc'
+    launcher.write_text(LAUNCHER)
+    launcher.chmod(0o700)
+    trace = out / 'timings.tsv'
+    env = {k: v for k, v in os.environ.items() if k not in CLEARED_ENV}
+    env.update(RK_RUSTC=os.environ['FORGE_RUSTC'], FORGE_RUSTC=str(launcher), RK_PROFILES=str(profiles),
+               FORGE_TIME='1', FORGE_TIMINGS_LOG=str(trace), CARGO_PROFILE_RELEASE_OPT_LEVEL='z')
+    frozen = env.get('CARGO_NET_OFFLINE') in ('true', '1')
+    binary = out / 'build' / 'release' / 'rustkube'
+    flags = build_flags(opts.forge, opts.policy, opts.jobs, out / 'build', frozen)
+    summary = dict(policy=opts.policy, tool='forge v0.2.0 native PGO',
+                   revision=git_revision(), backend=env['FORGE_BACKEND'],
+                   rustc=subprocess.check_output([env['RK_RUSTC'], '-Vv'], text=True),
+                   profile='release, opt-level z, hot package overrides kept'
+                           + (', opt-level 3 for ' + ' '.join(MIXED_PACKAGES) if opts.policy == 'mixed' else ''))
+    start = time.monotonic()
+
+    def cpu():
+        r = resource.getrusage(resource.RUSAGE_CHILDREN)
+        return r.ru_utime + r.ru_stime
+
+    def run(step, command):
+        print(f'Running {step} in {out}', flush=True)
+        log = out / f'{step}.log'
+        then, cpu_start = time.monotonic(), cpu()
+        with log.open('x') as f:
+            proc = subprocess.run(command, env=env, stdout=f, stderr=subprocess.STDOUT)
+        summary[step] = dict(seconds=time.monotonic() - then, cpu_s=cpu() - cpu_start,
+                             args=[str(a) for a in command])
+        if proc.returncode:
+            print(log.read_text(errors='replace')[-1600:], file=sys.stderr)
+            raise SystemExit(f'{step} failed. See {log}')
+        return log.read_text()
+
+    def compile_pass(step):
+        offset = trace.stat().st_size if trace.exists() else 0
+        env['RK_PGO_PASS'] = step
+        log = run(step, flags)
+        with trace.open() as f:
+            f.seek(offset)
+            units, app, ok = forge_units(list(csv.reader(f, delimiter='\t')))
+        if not ok:
+            raise SystemExit(f'Forge did not compile the expected application code. See {trace}')
+        summary[step].update(units=len(units), project_units=len(app), sha256=digest(binary))
+        print(f'{step} took {summary[step]["seconds"]:.1f} s, Rust units compiled = {len(units)}', flush=True)
+        return log
+
+    gen = compile_pass('gen')
+    whole = re.findall(r'whole program of (\d+) crates', gen)
+    counts = re.findall(r'pgo-gen: instrumented (\d+) fns', gen)
+    if not whole or max(map(int, whole)) < 2 or not counts:
+        raise SystemExit('Expected a whole-program instrumented build. See gen.log')
+    summary['whole_program_crates'] = max(map(int, whole))
+    instrumented = max(map(int, counts))
+
+    sample = out / 'configmaps.json'
+    fixture(sample)
+    import_cmd = [binary, 'migrate', 'import-snapshot', sample, '--format', 'bundle',
+                  '--data-dir', out / 'scratch', '--dry-run', '-o', 'json']
+    snap = json.loads(run('import', import_cmd))
+    if not snap['ok'] or not snap['dry_run'] or snap['transcoded'] != 4096 or snap['rejected']:
+        raise SystemExit('Training import failed validation')
+    summary['checkpoint'] = snap['checkpoint_sha256']
+    run('api', [sys.executable, '-B', 'tools/load-test/load_test.py', '--bin-dir', binary.parent,
+                '--concurrency', '4', '--duration', '6', '--list-every', '3', '--max-error-rate', '0',
+                '--report-out', out / 'training.json'])
+    api = json.loads((out / 'training.json').read_text())
+    if not api['ok'] or api['metrics']['errors'] or not api['checks']['clean_shutdown']:
+        raise SystemExit('Training API run failed validation')
+    summary['training_requests'] = api['metrics']['ops']
+    if not list(profiles.glob('*.fprof')):
+        raise SystemExit('No native .fprof files produced by training')
+
+    move_executable(binary, out / 'instrumented')
+    used = compile_pass('use')
+    match, problem = profile_match(used)
+    if problem or summary['gen']['sha256'] == summary['use']['sha256']:
+        raise SystemExit(f'{problem or "The profiled executable matches the instrumented one"}. See {out}/use.log')
+    if match['functions'] != instrumented:
+        raise SystemExit(f'Profile covers {match["functions"]} of {instrumented} instrumented functions')
+    summary.update(match, bytes=binary.stat().st_size, elapsed=time.monotonic() - start)
+    # A verification run should produce no further counters.
+    before = {p: p.stat().st_mtime_ns for p in profiles.glob('*.fprof')}
+    if json.loads(run('verify', import_cmd)) != snap or \
+            before != {p: p.stat().st_mtime_ns for p in profiles.glob('*.fprof')}:
+        raise SystemExit('Optimized executable failed verification')
+    summary.update(run_dir=str(out), sha256=summary['use']['sha256'])
+    (out / 'result.json').write_text(json.dumps(summary, indent=2) + '\n')
+    print(f'Forge matched {match["functions"]:,} functions. Elapsed {summary["elapsed"]:.1f} s including training.')
+    if opts.no_publish:
+        print(f'{binary}  ({summary["bytes"] / 1024 ** 2:.2f} MiB)')
+    else:
+        print(f'{publish(binary, REPO / PUBLISH_DIR, summary)}  ({summary["bytes"] / 1024 ** 2:.2f} MiB, {opts.policy})')
+
+
+if __name__ == '__main__':
+    main()

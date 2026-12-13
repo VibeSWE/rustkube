@@ -12,11 +12,14 @@ Usage: scripts/verify-crate.sh <pkg1> [<pkg2> ...] [--msrv]
 Runs fast scoped inner-loop checks for one or more workspace packages (paying
 rustfmt and xtask ci-fast only once):
   1. cargo fmt --all -- --check
-  2. cargo --locked xtask ci-fast
-  3. cargo clippy --locked -p <pkg1> [-p <pkg2> ...] --no-deps --all-targets -- -D warnings
-  4. cargo nextest run --locked -p <pkg1> ... + cargo test --doc --locked -p <pkg1> ...
-     (falls back to `cargo test --locked -p <pkg1> ...` if cargo-nextest is absent)
+  2. ./dev xtask ci-fast
+  3. ./dev clippy --locked -p <pkg1> [-p <pkg2> ...] --no-deps --all-targets -- -D warnings
+  4. ./dev nextest run --locked -p <pkg1> ... + ./dev test --doc --locked -p <pkg1> ...
+     (falls back to `./dev test --locked -p <pkg1> ...` if cargo-nextest is absent)
   5. [--msrv] rustup run 1.87.0 cargo check --locked -p <pkg1> ... --all-targets
+
+./dev uses Forge and stops if it cannot run. Set RUSTKUBE_DEV_TOOL=cargo to use
+Cargo/LLVM throughout (for example on gboat VMs without Rust 1.100.1 or 1.99.1).
 
 Options:
   --msrv      Also verify MSRV 1.87.0 compilation for the packages (--all-targets)
@@ -127,31 +130,31 @@ run_step() {
     echo "    [verify-crate:${pkg_label}] $label passed (${elapsed}s)"
 }
 
-run_step "rustfmt check" cargo fmt --all -- --check
+run_step "rustfmt check" ./dev fmt --all -- --check
 
-ci_fast_args=(--locked xtask ci-fast --ledger conformance/ledger.toml)
+ci_fast_args=(xtask ci-fast --ledger conformance/ledger.toml)
 if [[ -n "${CI_BASE_REF:-}" ]]; then
     ci_fast_args+=(--base-ref "$CI_BASE_REF")
 fi
-run_step "xtask ci-fast" cargo "${ci_fast_args[@]}"
+run_step "xtask ci-fast" ./dev "${ci_fast_args[@]}"
 
 run_step "clippy (${pkg_flags[*]} --no-deps --all-targets -D warnings)" \
-    cargo clippy --locked "${pkg_flags[@]}" --no-deps --all-targets -- -D warnings
+    ./dev clippy --locked "${pkg_flags[@]}" --no-deps --all-targets -- -D warnings
 
-if command -v cargo-nextest >/dev/null 2>&1 || cargo nextest --version >/dev/null 2>&1; then
-    run_step "nextest (${pkg_flags[*]})" cargo nextest run --locked "${pkg_flags[@]}"
-    run_step "doctests (${pkg_flags[*]})" cargo test --doc --locked "${pkg_flags[@]}"
+if command -v cargo-nextest >/dev/null 2>&1 || [[ -x "${CARGO_HOME:-$HOME/.cargo}/bin/cargo-nextest" ]]; then
+    run_step "nextest (${pkg_flags[*]})" ./dev nextest run --locked "${pkg_flags[@]}"
+    run_step "doctests (${pkg_flags[*]})" ./dev test --doc --locked "${pkg_flags[@]}"
 else
-    run_step "cargo test (${pkg_flags[*]})" cargo test --locked "${pkg_flags[@]}"
+    run_step "test (${pkg_flags[*]})" ./dev test --locked "${pkg_flags[@]}"
 fi
 
 if [[ "$check_msrv" == "1" ]]; then
-    if command -v rustup >/dev/null 2>&1; then
+    if rustup --version >/dev/null 2>&1; then
         run_step "MSRV 1.87.0 check (${pkg_flags[*]} --all-targets)" \
             rustup run 1.87.0 cargo check --locked "${pkg_flags[@]}" --all-targets
     else
         run_step "MSRV 1.87.0 check (${pkg_flags[*]} --all-targets)" \
-            cargo +1.87.0 check --locked "${pkg_flags[@]}" --all-targets
+            ./dev +1.87.0 check --locked "${pkg_flags[@]}" --all-targets
     fi
 fi
 

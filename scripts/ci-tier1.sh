@@ -319,6 +319,8 @@ run_step "operator docs and links" env PYTHONPYCACHEPREFIX="$py_cache_dir" pytho
 run_step "snapshot recovery syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/quickstart-gate/recovery.py
 run_step "isolated CI phase and budget tests" bash scripts/test-ci-tier1.sh
 run_step "load-test unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -s tools/load-test -p test_load_test.py
+run_step "forge-pgo syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/forge-pgo/forge_pgo.py tools/forge-pgo/test_unit.py
+run_step "forge-pgo unit tests" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -s tools/forge-pgo -p test_unit.py
 run_step "ClusterLoader2 unit tests" python3 -IB tools/clusterloader2/test_unit.py
 for script in tools/clusterloader2/*.sh; do
     run_step "$script syntax check" bash -n "$script"
@@ -394,6 +396,7 @@ run_step "apiserver-node-proxy self-test" env PYTHONPYCACHEPREFIX="$py_cache_dir
 run_step "apiserver-node-proxy self-test (PYTHONOPTIMIZE=1)" env PYTHONOPTIMIZE=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/apiserver-node-proxy/test_apiserver_node_proxy.py --self-test
 run_step "apiserver-node-proxy self-test (PYTHONOPTIMIZE=2)" env PYTHONOPTIMIZE=2 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 tools/apiserver-node-proxy/test_apiserver_node_proxy.py --self-test
 run_step "verify-crate.sh syntax check" bash -n scripts/verify-crate.sh
+run_step "development and release tool routing" bash scripts/test-dev.sh
 run_step "release-artifact-qualify run.sh syntax check" bash -n tools/release-artifact-qualify/run.sh
 run_step "release-artifact-qualify syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/release-artifact-qualify/qualify_artifact.py tools/release-artifact-qualify/test_unit.py tools/release-artifact-qualify/fake_server_single.py tools/release-artifact-qualify/mutation_check.py
 run_step "release-artifact-qualify unit tests" env RK_QUALIFY_SKIP_MUTATION=1 PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m unittest discover -s tools/release-artifact-qualify -p test_unit.py -v

@@ -42,6 +42,44 @@ Once the node is Ready, follow the printed `next:` line from a shell that can re
 - [Health checks, troubleshooting and upgrades](dashboard/docs/operations.md)
 - [Snapshot, restore and HA recovery](dashboard/docs/recovery.md)
 
+## Development
+
+Use `./dev` for local development. With no arguments it builds `target/forge/debug/rustkube` using the workspace lockfile.
+
+```sh
+./dev
+./dev run --locked -p rustkube -- --help
+./dev check --locked -p rk-meta-soa
+./dev test --locked -p rk-meta-soa
+./dev xtask ci-fast
+./scripts/verify-crate.sh rk-meta-soa
+```
+
+Local builds, checks, tests and scoped checks use [Forge v0.2.0](https://github.com/0xtlt/forge/releases/tag/v0.2.0) with Rust 1.100.1 or 1.99.1, whichever is installed first in that order. `RUSTUP_TOOLCHAIN` selects one of them explicitly. Supported hosts are glibc Linux (x86-64 or ARM64) and Apple Silicon. If needed, install a toolchain with `rustup toolchain install 1.100.1 --component clippy,rustfmt`.
+
+Forge never falls back silently. On another host or toolchain, or without a cached Forge in offline mode, `./dev` stops with the reason. Set `RUSTKUBE_DEV_TOOL=cargo` to use Cargo/LLVM for every command, for example `RUSTKUBE_DEV_TOOL=cargo ./scripts/verify-crate.sh rk-meta-soa`. Formatting, MSRV checks (`--msrv`), explicit `+toolchain` commands, CI and the release profiles keep using the regular Rust toolchain.
+
+On first use, `./dev` downloads the pinned archive from GitHub and verifies its SHA-256 and OpenSSH signature before extraction. It needs `curl`, `tar`, `ssh-keygen` and `sha256sum` or `shasum`. A failed verification stops the build. Worktrees share the installation and Forge's local store under `${XDG_CACHE_HOME:-$HOME/.cache}/rustkube/forge/`. An inherited `FORGE_HOME` holding Forge v0.2.0, or `RUSTKUBE_FORGE_HOME`, is used instead. `./dev` selects the backend for the active rustc, keeps the store local and requires Forge for all target code. Use `FORGE_VERBOSE=1 ./dev` to see cache hits.
+
+Forge runs in offline mode. Cargo can still fetch dependencies. Pass `--offline` or `--frozen` to prevent downloads.
+
+### Benchmark builds
+
+For local and VM benchmarks of the multicall binary, build it with Forge's native profile-guided optimization:
+
+```sh
+./dev release            # z: compact server, about 6% smaller than Cargo/LLVM
+./dev release mixed      # optional: faster imports, larger binary
+RUSTKUBE_DEV_TOOL=cargo ./dev release   # Cargo/LLVM control in target/release/
+tools/load-test/run.sh --duration 30 --concurrency 8
+```
+
+`./dev release` uses the release profile with opt-level `z` for cold code and keeps the per-package opt-level 3 overrides. `mixed` also builds `rustkube`, `serde_json`, `rk-api-meta`, `bytes` and `rk-ssa` at opt-level 3. It instruments the `rustkube` binary, trains it on an import dry run and a short ConfigMap load test, then rebuilds only the final executable with the profiles, reusing the compiled libraries. Each run uses a new directory under `target/forge-pgo/runs/` without the shared store. A finished build is copied to `target/forge-pgo/release/rustkube` with `rustkube.build.json`, which records the policy, revision, toolchain, hashes and profile match. Copy both to a benchmark VM. Allow about 2 GiB of disk space per run.
+
+In measurements of revision `05b7a7fde` with Rust 1.99.1 on x86-64 and four jobs, `z` took about 5 minutes including training, against 13 minutes for a Cargo/LLVM release build. It produced a 47.9 MiB binary with about 14% lower resident memory and the same API throughput. Its import was 8% slower than LLVM. `mixed` was 9% faster than LLVM at imports with a 59.0 MiB binary. LLVM with PGO used less CPU per API request.
+
+`tools/load-test/run.sh` builds with `./dev release` unless `--bin-dir` is given. Set `RK_LOAD_TEST_BUILD` to `forge-mixed` or `cargo` to change it. Training uses the same workload, so check results on other workloads too. These are iteration builds. Release candidates, conformance runs, nightly builds, cloud VM builds (`gboat`, Colab) and binary-size gates keep their Cargo builds and pinned flags.
+
 ## Architecture Documentation
 Synthesized from 30 independent architectural RFCs (10 tracks × 3 models: Gemini 4 Neon, Claude Fable 5.2, GPT-6.2 Astra):
 
