@@ -1,0 +1,93 @@
+name: RC15 crash and power loss
+on:
+  push:
+    branches: ["t3/rc15-crash-powerloss"]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 330
+    env:
+      RC_ID: rc15
+      RC_COMMIT: ccabe9207d1c803d7e098c33d233058f0798a095
+      CYCLES: '1900'
+      GATE: test-crash-powerloss
+    steps:
+      - name: Free runner disk and stop Docker
+        run: |
+          sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          df -h / /mnt; nproc; free -g
+      - uses: actions/checkout@v4
+        with:
+          path: wf
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RC_COMMIT }}
+          path: rc
+      - uses: actions/download-artifact@v4
+        with:
+          name: rk-ha-bin-d9003763d9d25e0a46673ed05431bd02cda6f182
+          run-id: 49129566309
+          github-token: ${{ github.token }}
+      - name: Stage multicall bin dir + private manifest
+        run: |
+          set -euo pipefail
+          B=$RUNNER_TEMP/bin; RCD=$RUNNER_TEMP/rk-rc/$RC_ID
+          mkdir -p "$RCD" && chmod 0700 "$RUNNER_TEMP/rk-rc" "$RCD"
+          tar -C "$RUNNER_TEMP" -xJf rk-bin.tar.xz
+          test "$(git -C rc rev-parse HEAD)" = "$RC_COMMIT"
+          test -z "$(git -C rc status --porcelain)"
+          install -m 0600 wf/.github/rc-gates/manifest.json "$RCD/manifest.json"
+          python3 -I rc/tools/release-candidate/rc.py verify --rc "$RCD/manifest.json" --bin-dir "$B" --commit "$RC_COMMIT"
+          echo "B=$B" >> "$GITHUB_ENV"; echo "RCD=$RCD" >> "$GITHUB_ENV"; mkdir -p out
+      - name: CPU_PREFLIGHT
+        run: |
+          SC=$(cat /sys/fs/cgroup/cgroup.subtree_control 2>/dev/null || true)
+          case " $SC " in *" cpu "*) CPU_PF=present ;; *) echo +cpu | sudo tee /sys/fs/cgroup/cgroup.subtree_control >/dev/null || true; SC=$(cat /sys/fs/cgroup/cgroup.subtree_control); CPU_PF=enabled ;; esac
+          case " $SC " in *" cpu "*) ;; *) echo "CPU_PREFLIGHT FAIL subtree_control=[$SC]"; exit 3 ;; esac
+          echo "CPU_PREFLIGHT $CPU_PF subtree_control=[$SC]" | tee out/cpu-preflight.txt
+      - name: test-crash-powerloss (real runtime, root)
+        working-directory: rc
+        run: |
+          set -euo pipefail
+          WORK=/var/tmp/rk-cpl-work; CNI_CONF=/var/tmp/rk-cpl-cni/net.d; CNI_IPAM=/var/lib/cni/networks; RT_RUN=/run/rk-cpl-rt
+          sudo mkdir -p "$WORK" "$CNI_CONF" "$CNI_IPAM" "$RT_RUN" /run/netns /var/lib/kubelet/pods /run/rustkube /var/lib/cni/results
+          sudo chmod 0700 "$WORK" "$RT_RUN"
+          CNI_BIN=/var/tmp/rk-cni-bin; sudo mkdir -p "$CNI_BIN"
+          curl -fsSL https://github.com/containernetworking/plugins/releases/download/v1.6.2/cni-plugins-linux-amd64-v1.6.2.tgz | sudo tar -xz -C "$CNI_BIN"
+          sudo tee "$CNI_CONF/10-rk-cpl.conflist" >/dev/null <<EOC
+          {"cniVersion": "1.0.0", "name": "rk-cpl", "plugins": [
+            {"type": "ptp", "ipMasq": true, "ipam": {"type": "host-local", "dataDir": "$CNI_IPAM",
+             "ranges": [[{"subnet": "10.244.0.0/16"}]], "routes": [{"dst": "0.0.0.0/0"}]}},
+            {"type": "portmap", "capabilities": {"portMappings": true}, "snat": true}]}
+          EOC
+          { sudo "$B/rustkube-anchor" --socket rk-cpl-anchor -- "$B/rustkube-rt" --anchor rk-cpl-anchor \
+            --run-dir "$RT_RUN" --launch "$B/rustkube-launch" --log-root "$WORK" --volume-root "$WORK" \
+            --cgroup-parent /sys/fs/cgroup/rk-cpl; } > "$GITHUB_WORKSPACE/out/rt.log" 2>&1 &
+          for _ in $(seq 1 50); do sudo test -S "$RT_RUN/rt.sock" && break; sleep 0.2; done
+          sudo test -S "$RT_RUN/rt.sock" || { echo RT_SOCK_TIMEOUT; exit 1; }
+          sudo python3 -u tools/crash-powerloss/test_crash_powerloss.py \
+            --bin-dir "$B" --work-dir "$WORK" --runtime real --kill-cycles "$CYCLES" \
+            --dwell-min 0.08 --dwell-max 0.22 --sentinel-settle 0.15 --sentinel-final-settle 10.0 \
+            --scenarios kill,watch,torn-tail,midfile \
+            --server-arg=--no-local-csi --server-arg=--runtime-socket="$RT_RUN/rt.sock" \
+            --server-arg=--cni-conf-dir="$CNI_CONF" --server-arg=--cni-bin-dir="$CNI_BIN" \
+            --rc "$RCD/manifest.json" --report-out "$GITHUB_WORKSPACE/out/report.json" 2>&1 | tee "$GITHUB_WORKSPACE/out/gate.log"
+          exit "${PIPESTATUS[0]}"
+      - name: Collect
+        if: always()
+        run: |
+          sudo cp "$RCD/results.jsonl" out/harness-results.jsonl 2>/dev/null || true
+          sudo chown -R "$(id -u)" out; sha256sum "$B/rustkube" > out/SHA256SUMS
+          { echo "RC_ID=$RC_ID"; echo "SHA=$RC_COMMIT"; echo "GATE=$GATE"; echo "HARNESS_REF=$RC_COMMIT (tools/ at the RC commit)"
+            echo "WORKFLOW_REF=$GITHUB_SHA"; echo "RUN_URL=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID/attempts/$GITHUB_RUN_ATTEMPT"
+            echo "SOURCE_RUN=49129566309 ARTIFACT=16683418514"; echo "RUNNER=$ImageOS-$ImageVersion nproc=$(nproc) mem=$(free -g | awk '/Mem:/{print $2}')G"; } > out/META
+      - if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: rc-gate-${{ env.RC_ID }}-${{ env.GATE }}
+          path: out
+          retention-days: 30
