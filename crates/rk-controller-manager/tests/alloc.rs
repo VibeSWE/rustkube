@@ -88,7 +88,7 @@ static A: CountingAlloc = CountingAlloc;
 /// G2 probe: the most allocations one `compute_hash` call makes over the
 /// checked-in corpus (no `managedFields`, so every template is eligible for
 /// the typed render).
-const TEMPLATE_HASH_TYPED_ALLOCS_BUDGET: usize = 12;
+const TEMPLATE_HASH_TYPED_ALLOCS_BUDGET: usize = 8;
 
 /// Allocations made so far by the current thread.
 fn allocs() -> usize {
@@ -436,7 +436,7 @@ async fn reconcile_allocation_probe() {
         t.abort();
     }
 
-    const DEPLOYMENT_RECONCILE_ALLOCS_BUDGET: usize = 2_958;
+    const DEPLOYMENT_RECONCILE_ALLOCS_BUDGET: usize = 16;
     assert!(
         deploy_n <= DEPLOYMENT_RECONCILE_ALLOCS_BUDGET,
         "DEPLOYMENT_RECONCILE_ALLOCS measured {deploy_n}"
@@ -505,7 +505,7 @@ fn template_hash_map_allocs_probe() {
     let n = hash_allocs(&t, None);
     eprintln!("compute_hash allocs with 5 non-empty maps: {n}");
 
-    const TEMPLATE_HASH_MAP_ALLOCS_BUDGET: usize = 8;
+    const TEMPLATE_HASH_MAP_ALLOCS_BUDGET: usize = 1;
     assert!(
         n <= TEMPLATE_HASH_MAP_ALLOCS_BUDGET,
         "TEMPLATE_HASH_MAP_ALLOCS measured {n}"
