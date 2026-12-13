@@ -13,7 +13,8 @@ use std::sync::{Mutex, PoisonError};
 use rk_api_coordination::{Lease, LeaseSpec};
 use rk_api_meta::OwnerReference;
 use rk_client_api::{
-    CreateOptions, GetOptions, NamespaceScope, RequestContext, RkClient, UpdateOptions,
+    CreateOptions, GetOptions, NamespaceScope, PatchBody, PatchOptions, RequestContext, RkClient,
+    UpdateOptions,
 };
 
 use crate::api::{LeaseObj, Typed, to_micro_time};
@@ -153,7 +154,59 @@ impl LeaseController {
         }
     }
 
+    fn owner_matches(&self, lease: &Lease) -> bool {
+        let uid = self
+            .node_uid
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone();
+        if uid.is_empty() {
+            return true;
+        }
+        let mut found = false;
+        for r in &lease.metadata.owner_references {
+            if r.kind == "Node" && r.api_version == "v1" {
+                if r.uid == uid && r.name == self.node_name && !found {
+                    found = true;
+                } else {
+                    return false;
+                }
+            }
+        }
+        found
+    }
+
+    fn can_patch_renew(&self, lease: &Lease) -> bool {
+        lease.spec.holder_identity.as_deref() == Some(self.node_name.as_str())
+            && lease.spec.lease_duration_seconds == Some(self.duration_seconds)
+            && lease.spec.acquire_time.is_some()
+            && !lease.metadata.resource_version.is_empty()
+            && self.owner_matches(lease)
+    }
+
+    fn build_renew_patch(&self, rv: &str) -> Result<PatchBody> {
+        let spec = LeaseSpec {
+            renew_time: Some(to_micro_time(self.clock.now())),
+            ..LeaseSpec::default()
+        };
+        let spec_json = crate::api::encode_json_bytes(&spec)
+            .map_err(|e| Error::api("encode lease patch", e))?;
+        let mut body = Vec::with_capacity(spec_json.len() + rv.len() + 48);
+        body.extend_from_slice(b"{\"metadata\":{\"resourceVersion\":");
+        crate::api::write_json_str(rv, &mut body);
+        body.extend_from_slice(b"},\"spec\":");
+        body.extend_from_slice(&spec_json);
+        body.push(b'}');
+        Ok(PatchBody::merge_patch(body))
+    }
+
     /// One renewal (see module docs).
+    ///
+    /// For steady-state renewals where `cached` already matches `holderIdentity`,
+    /// `leaseDurationSeconds`, and the current Node `ownerReference` UID, sends
+    /// a compact MergePatch updating only `spec.renewTime` (with a
+    /// `resourceVersion` CAS check), falling back cleanly to full `PUT` /
+    /// refetch / recreate on `409`, `404`, or metadata/spec changes.
     ///
     /// # Errors
     /// API failures after [`MAX_LEASE_RETRIES`] attempts.
@@ -184,6 +237,43 @@ impl LeaseController {
                     },
                 },
             };
+            if self.can_patch_renew(&current) {
+                let patch = self.build_renew_patch(&current.metadata.resource_version)?;
+                match Box::pin(client.patch_typed::<LeaseObj>(
+                    ctx,
+                    NamespaceScope::namespaced(NODE_LEASE_NAMESPACE),
+                    &self.node_name,
+                    patch,
+                    &PatchOptions::default(),
+                ))
+                .await
+                {
+                    Ok(l) => {
+                        self.store(l.0);
+                        return Ok(if conflicted {
+                            LeaseOutcome::RecoveredConflict
+                        } else {
+                            LeaseOutcome::Renewed
+                        });
+                    }
+                    Err(e) if e.is_conflict() => {
+                        conflicted = true;
+                        self.forget();
+                        continue;
+                    }
+                    Err(e) if e.is_not_found() => {
+                        self.forget();
+                        continue;
+                    }
+                    Err(e) if matches!(e.status_code(), Some(405 | 415)) => {
+                        // Server does not accept MergePatch on leases: fall back to full PUT.
+                    }
+                    Err(e) => {
+                        self.forget();
+                        return Err(Error::api("patch lease", e));
+                    }
+                }
+            }
             let next = self.stamp(current);
             match client
                 .update_typed(ctx, &Typed(next), &UpdateOptions::default())

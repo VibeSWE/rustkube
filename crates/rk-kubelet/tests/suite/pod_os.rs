@@ -342,7 +342,7 @@ async fn pod_os_rejection_retries_status_while_deleting_with_finalizer() {
     // deletionTimestamp is set.
     for _ in 0..2 {
         h.api.inject_fault(
-            FakeVerb::UpdateStatus,
+            FakeVerb::PatchStatus,
             "pods",
             ClientError::from_status(Status::internal_error("boom")),
         );

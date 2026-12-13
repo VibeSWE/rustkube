@@ -49,7 +49,7 @@ pub use config::{
     DEFAULT_TOKEN_RELOAD_INTERVAL, DEFAULT_USER_AGENT, RemoteClientConfig, TimeoutConfig,
     TokenSource, WirePreference,
 };
-pub use transport::RemoteClient;
+pub use transport::{AGGREGATED_DISCOVERY_ACCEPT, ConditionalResponse, RemoteClient};
 pub use watch::{
     DEFAULT_MAX_RELIST_ITEMS, DEFAULT_MAX_RELIST_PAGES, PeekedWatch, RecoveringWatch,
     RelistOptions, RemoteWatch, ResumedWatch, relist_and_watch, relist_and_watch_with_options,

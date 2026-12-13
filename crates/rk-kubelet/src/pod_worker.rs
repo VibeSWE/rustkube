@@ -43,9 +43,7 @@ use crate::allocation::{
     AdmitError, ContainerAlloc, PodAlloc, REASON_INFEASIBLE, ResizeDecision,
     update_pod_from_allocation_with_pod_level,
 };
-use crate::api::{
-    PodObj, RuntimeClassObj, SecretObj, ServiceObj, system_time_ns, time_to_system, to_time,
-};
+use crate::api::{PodObj, RuntimeClassObj, ServiceObj, system_time_ns, time_to_system, to_time};
 use crate::config::defaults;
 use crate::context::{KubeletEnv, PodUpdate, Shared, WorkerStage};
 use crate::dns::{
@@ -79,7 +77,7 @@ use crate::volume_expansion::{
 };
 use crate::volumes::{
     ImageVolume, PodVolumes, VolumeManager, VolumeSources, container_mounts,
-    fetch_volume_sources_with, forced_read_only, plan_volumes,
+    fetch_volume_sources_cached, forced_read_only, plan_volumes,
 };
 
 /// Finished pod UIDs remembered to ignore late informer events.
@@ -1229,13 +1227,14 @@ impl<E: KubeletEnv> Worker<E> {
     /// new deadline only after `vols.setup` materialised the token.
     async fn fetch_sources(&self, refresh_tokens: bool) -> Result<Arc<VolumeSources>> {
         let now = self.sh.deps.clock.now();
-        fetch_volume_sources_with(
-            &*self.sh.deps.client,
+        fetch_volume_sources_cached(
+            &self.sh.deps.client,
             &self.sh.ctx,
             &self.pod,
             self.st.sources.as_deref(),
             now,
             refresh_tokens,
+            &self.sh.volume_cache,
         )
         .await
         .map(Arc::new)
@@ -3833,20 +3832,15 @@ impl<E: KubeletEnv> Worker<E> {
 
     async fn pull_secrets(&self) -> Vec<Vec<u8>> {
         let mut out = Vec::new();
+        let ns = self.pod.metadata.namespace.as_str();
         for r in &self.pod.spec.image_pull_secrets {
             let got = self
                 .sh
-                .deps
-                .client
-                .get_typed::<SecretObj>(
-                    &self.sh.ctx,
-                    NamespaceScope::namespaced(self.pod.metadata.namespace.as_str()),
-                    &r.name,
-                    &GetOptions::default(),
-                )
+                .volume_cache
+                .get_secret(&self.sh.deps.client, &self.sh.ctx, ns, &r.name)
                 .await;
-            if let Ok(s) = got {
-                if let Some(Some(b)) = s.0.data.as_ref().and_then(|d| d.get(".dockerconfigjson")) {
+            if let Ok(Some(s)) = got {
+                if let Some(b) = s.data.get(".dockerconfigjson") {
                     out.push(b.clone());
                 }
             }

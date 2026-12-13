@@ -322,7 +322,7 @@ fn scaled_u64(v: f64, scale: f64) -> Option<u64> {
     // 2^64, exactly representable.
     const LIMIT: f64 = 1.844_674_407_370_955_2e19;
     let x = (v * scale).round();
-    if !x.is_finite() || x < 0.0 || x >= LIMIT {
+    if !(0.0..LIMIT).contains(&x) {
         return None;
     }
     // In range and integral: the conversion is exact up to f64 precision.

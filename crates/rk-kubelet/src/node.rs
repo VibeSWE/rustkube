@@ -10,7 +10,8 @@ use std::time::SystemTime;
 use rk_api_core::core_v1 as v1;
 use rk_api_meta::wellknown::{Format, Quantity};
 use rk_client_api::{
-    CreateOptions, GetOptions, NamespaceScope, RequestContext, RkClient, UpdateOptions,
+    CreateOptions, GetOptions, NamespaceScope, PatchBody, PatchOptions, RequestContext, RkClient,
+    UpdateOptions,
 };
 use tokio::sync::Notify;
 
@@ -475,11 +476,46 @@ async fn adopt_node<C: RkClient>(
     ))
 }
 
+/// Local inputs that determine every kubelet-owned field of `Node.status`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct LocalNodeInputs {
+    health: HealthSnapshot,
+    volumes_in_use: Vec<String>,
+    resources: crate::config::NodeResources,
+    internal_ips: Vec<String>,
+    hostname: String,
+    kubelet_port: i32,
+    node_info: crate::config::NodeInfoSpec,
+}
+
+impl LocalNodeInputs {
+    fn capture(cfg: &KubeletConfig, health: HealthSnapshot, volumes_in_use: Vec<String>) -> Self {
+        Self {
+            health,
+            volumes_in_use,
+            resources: cfg.resources.clone(),
+            internal_ips: cfg.internal_ips.clone(),
+            hostname: cfg.hostname.clone(),
+            kubelet_port: cfg.kubelet_port,
+            node_info: cfg.node_info.clone(),
+        }
+    }
+}
+
+#[derive(Debug)]
+struct LastPosted {
+    at: tokio::time::Instant,
+    status: v1::NodeStatus,
+    inputs: LocalNodeInputs,
+    resource_version: String,
+}
+
 /// Tracks what was last posted so unchanged status is only re-posted every
-/// `nodeStatusReportFrequency` (upstream behaviour with node leases).
+/// `nodeStatusReportFrequency` (upstream behaviour with node leases) with
+/// zero network requests on skipped ticks.
 #[derive(Debug, Default)]
 pub struct NodeStatusReporter {
-    last: Option<(tokio::time::Instant, v1::NodeStatus)>,
+    last: Option<LastPosted>,
 }
 
 /// Result of [`NodeStatusReporter::sync`].
@@ -489,6 +525,51 @@ pub enum NodeStatusOutcome {
     Updated,
     /// Unchanged and within the report frequency: skipped.
     Skipped,
+}
+
+/// Builds a minimal Strategic Merge Patch carrying only kubelet-owned
+/// `Node.status` fields (`capacity`, `allocatable`, `conditions`, `addresses`,
+/// `daemonEndpoints`, `nodeInfo`, `volumesInUse`), never touching `spec`,
+/// `metadata`, `status.images`, extended resources, or foreign conditions.
+fn build_node_status_patch(
+    cfg: &KubeletConfig,
+    existing_conditions: &[v1::NodeCondition],
+    health: HealthSnapshot,
+    effective_now: SystemTime,
+    volumes_in_use: &[String],
+) -> Result<PatchBody> {
+    let (cap, alloc) = node_resources(cfg);
+    let foreign_net = existing_conditions.iter().any(|c| {
+        c.type_ == "NetworkUnavailable" && !KUBELET_NET_REASONS.contains(&c.reason.as_str())
+    });
+    let mut conditions = node_conditions(existing_conditions, health, effective_now);
+    if foreign_net {
+        conditions.retain(|c| c.type_ != "NetworkUnavailable");
+    }
+    let patch_status = v1::NodeStatus {
+        capacity: Some(cap),
+        allocatable: Some(alloc),
+        conditions,
+        addresses: addresses(cfg),
+        daemon_endpoints: v1::NodeDaemonEndpoints {
+            kubelet_endpoint: v1::DaemonEndpoint {
+                port: cfg.kubelet_port,
+            },
+        },
+        node_info: node_info(cfg),
+        volumes_in_use: volumes_in_use.to_vec(),
+        ..v1::NodeStatus::default()
+    };
+    let mut status_json = crate::api::encode_json_bytes(&patch_status)
+        .map_err(|e| Error::api("encode node status patch", e))?;
+    if volumes_in_use.is_empty() {
+        crate::api::append_json_field(&mut status_json, "volumesInUse", b"[]");
+    }
+    let mut body = Vec::with_capacity(status_json.len() + 12);
+    body.extend_from_slice(b"{\"status\":");
+    body.extend_from_slice(&status_json);
+    body.push(b'}');
+    Ok(PatchBody::strategic_merge_patch(body))
 }
 
 /// Returns a heartbeat timestamp guaranteed strictly newer (at 1-second
@@ -513,6 +594,12 @@ fn monotonic_heartbeat_time(existing: &[v1::NodeCondition], now: SystemTime) -> 
 }
 
 impl NodeStatusReporter {
+    /// Clears the cached local snapshot so the next sync re-reads and posts
+    /// `nodes/<name>/status` (e.g. after observing a Node deletion watch event).
+    pub fn invalidate(&mut self) {
+        self.last = None;
+    }
+
     /// Recomputes and (if needed) writes `nodes/<name>/status`, retrying
     /// conflicts with a fresh GET (5 attempts, `nodeStatusUpdateRetry`).
     ///
@@ -541,6 +628,11 @@ impl NodeStatusReporter {
     /// and deduplicated) rather than copying stale `volumesInUse` from the
     /// stored `Node`.
     ///
+    /// Skips with **zero** network requests when local inputs are unchanged and
+    /// `nodeStatusReportFrequency` has not elapsed, and sends a minimal
+    /// Strategic Merge Patch carrying only kubelet-owned `status` fields when
+    /// an update is due.
+    ///
     /// # Errors
     /// API failures.
     pub async fn sync_with_volumes<C: RkClient>(
@@ -555,59 +647,66 @@ impl NodeStatusReporter {
         let mut in_use = volumes_in_use.to_vec();
         in_use.sort();
         in_use.dedup();
-        let mut last_err = None;
-        for _ in 0..5 {
-            let mut node: NodeObj = client
-                .get_typed(
-                    ctx,
-                    NamespaceScope::Cluster,
-                    &cfg.node_name,
-                    &GetOptions::default(),
-                )
-                .await
-                .map_err(|e| Error::api("get node", e))?;
-            let prior_rv = node.0.metadata.resource_version.clone();
-            let (cap, alloc) = node_resources(cfg);
-            let mut status = node.0.status.clone();
-            status.capacity = Some(merge_resources(status.capacity.take(), cap));
-            status.allocatable = Some(merge_resources(status.allocatable.take(), alloc));
-            status.addresses = addresses(cfg);
-            status.node_info = node_info(cfg);
-            status.daemon_endpoints.kubelet_endpoint.port = cfg.kubelet_port;
-            status.volumes_in_use.clone_from(&in_use);
-            let effective_now = monotonic_heartbeat_time(&node.0.status.conditions, now);
-            status.conditions = merge_conditions(&node.0.status.conditions, health, effective_now);
-            let due = self.last.as_ref().is_none_or(|(at, prev)| {
-                status_changed(prev, &status) || at.elapsed() >= cfg.node_status_report_frequency
-            });
-            if !due {
+        let inputs = LocalNodeInputs::capture(cfg, health, in_use);
+        if let Some(last) = &self.last {
+            if last.inputs == inputs && last.at.elapsed() < cfg.node_status_report_frequency {
                 return Ok(NodeStatusOutcome::Skipped);
             }
-            node.0.status = status;
-            match client
-                .update_status(ctx, &node, &UpdateOptions::default())
-                .await
+        }
+        let mut last_err = None;
+        for attempt in 0..5 {
+            let (prior_rv, existing_conditions) = match (attempt, self.last.as_ref()) {
+                (0, Some(last)) => (
+                    last.resource_version.clone(),
+                    last.status.conditions.clone(),
+                ),
+                _ => {
+                    let node: NodeObj = client
+                        .get_typed(
+                            ctx,
+                            NamespaceScope::Cluster,
+                            &cfg.node_name,
+                            &GetOptions::default(),
+                        )
+                        .await
+                        .map_err(|e| Error::api("get node", e))?;
+                    (node.0.metadata.resource_version, node.0.status.conditions)
+                }
+            };
+            let effective_now = monotonic_heartbeat_time(&existing_conditions, now);
+            let patch = build_node_status_patch(
+                cfg,
+                &existing_conditions,
+                health,
+                effective_now,
+                &inputs.volumes_in_use,
+            )?;
+            match Box::pin(client.patch_status::<NodeObj>(
+                ctx,
+                NamespaceScope::Cluster,
+                &cfg.node_name,
+                patch,
+                &PatchOptions::default(),
+            ))
+            .await
             {
                 Ok(written) => {
                     let returned_rv = written.0.metadata.resource_version.as_str();
                     let committed =
                         prior_rv.is_empty() || (!returned_rv.is_empty() && returned_rv != prior_rv);
                     if committed {
-                        self.last = Some((tokio::time::Instant::now(), written.0.status));
+                        self.last = Some(LastPosted {
+                            at: tokio::time::Instant::now(),
+                            status: written.0.status,
+                            inputs,
+                            resource_version: written.0.metadata.resource_version,
+                        });
                         return Ok(NodeStatusOutcome::Updated);
                     }
                     return Ok(NodeStatusOutcome::Skipped);
                 }
-                // Upstream `NodeRestriction` runs its mutating admission
-                // BEFORE the store's resourceVersion check and compares the
-                // PUT body's `spec.taints` / labels with the live Node: a
-                // taint or label written by the node-lifecycle controller or
-                // an admin between our GET and this PUT therefore surfaces
-                // as `403 "node … is not allowed to modify taints"` instead
-                // of `409`. Like a conflict it is resolved by refetching
-                // (upstream kubelets PATCH `nodes/status` and never send a
-                // stale spec); a persistent 403 still fails after the retry
-                // budget.
+                // Retry transient conflicts / admission races with a fresh GET
+                // (persistent 403/409 still fails after the retry budget).
                 Err(e) if e.is_conflict() || e.is_forbidden() => last_err = Some(e),
                 Err(e) => return Err(Error::api("update node status", e)),
             }

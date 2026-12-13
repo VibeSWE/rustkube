@@ -545,7 +545,7 @@ where
                 let page = match self
                     .ctx
                     .client
-                    .list(&self.ctx.request, &collection, &opts)
+                    .list_metadata(&self.ctx.request, &collection, &opts)
                     .await
                 {
                     Ok(p) => p,

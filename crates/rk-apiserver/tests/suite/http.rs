@@ -5143,3 +5143,565 @@ fn head_classified_methods_suppress_body_on_h1_and_h2() {
         srv.shutdown().await;
     });
 }
+
+/// Streaming incremental decompression helper for server-side unary/watch tests.
+fn decompress_watch_stream_bytes(encoding: &str, raw: &[u8]) -> Vec<u8> {
+    use std::io::Read as _;
+    match encoding {
+        "zstd" => {
+            let mut dec = zstd::stream::read::Decoder::new(raw).unwrap();
+            let mut out = Vec::new();
+            dec.read_to_end(&mut out).unwrap();
+            out
+        }
+        "gzip" => {
+            let mut dec = flate2::read::GzDecoder::new(raw);
+            let mut out = Vec::new();
+            dec.read_to_end(&mut out).unwrap();
+            out
+        }
+        "" => raw.to_vec(),
+        other => panic!("unexpected encoding {other}"),
+    }
+}
+
+/// Reads a single compressed watch stream incrementally chunk-by-chunk, verifying
+/// that each flushed event becomes decodable immediately without waiting for EOF.
+async fn read_compressed_json_event(
+    encoding: &str,
+    body: &mut Incoming,
+    zstd_dec: &mut Option<zstd::stream::raw::Decoder<'static>>,
+    gzip_dec: &mut Option<flate2::write::GzDecoder<Vec<u8>>>,
+    plain_buf: &mut Vec<u8>,
+    wire_bytes: &mut usize,
+) -> Value {
+    use std::io::Write as _;
+    use zstd::stream::raw::{InBuffer, Operation as _, OutBuffer};
+
+    loop {
+        if let Some(pos) = plain_buf.iter().position(|&b| b == b'\n') {
+            let line: Vec<u8> = plain_buf.drain(..=pos).collect();
+            return serde_json::from_slice(&line).unwrap();
+        }
+        let frame = timeout(T, body.frame()).await.unwrap().unwrap().unwrap();
+        if let Ok(chunk) = frame.into_data() {
+            *wire_bytes += chunk.len();
+            match encoding {
+                "zstd" => {
+                    let dec = zstd_dec.as_mut().unwrap();
+                    let mut pos = 0_usize;
+                    let mut scratch = vec![0_u8; 16 * 1024];
+                    while pos < chunk.len() {
+                        let mut ib = InBuffer::around(&chunk[pos..]);
+                        let mut ob = OutBuffer::around(&mut scratch);
+                        let _ = dec.run(&mut ib, &mut ob).unwrap();
+                        pos += ib.pos();
+                        plain_buf.extend_from_slice(ob.as_slice());
+                    }
+                }
+                "gzip" => {
+                    let dec = gzip_dec.as_mut().unwrap();
+                    dec.write_all(&chunk).unwrap();
+                    dec.flush().unwrap();
+                    let out = dec.get_mut();
+                    plain_buf.extend_from_slice(out);
+                    out.clear();
+                }
+                "" => plain_buf.extend_from_slice(&chunk),
+                other => panic!("unexpected encoding {other}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn unary_and_request_body_zstd_gzip_and_zip_bomb_rejection() {
+    use std::io::Write as _;
+
+    rt().block_on(async {
+        let srv = start(ApiPipeline::new(MvccCacher::new())).await;
+        let c = Client {
+            addr: srv.local_addr(),
+            h2: false,
+        };
+
+        // 1. POST with Content-Encoding: zstd and PUT with Content-Encoding: gzip.
+        let cm_zstd = json!({
+            "apiVersion": "v1",
+            "kind": "ConfigMap",
+            "metadata": {"name": "comp-zstd"},
+            "data": {"payload": "zstd-data-".repeat(200)},
+        });
+        let raw_zstd_req = serde_json::to_vec(&cm_zstd).unwrap();
+        let compressed_zstd_req = zstd::bulk::compress(&raw_zstd_req, 3).unwrap();
+        assert!(compressed_zstd_req.len() < raw_zstd_req.len() / 5);
+
+        let (code, hdrs, body) = c
+            .req(
+                "POST",
+                CMS,
+                &[
+                    ("content-type", "application/json"),
+                    ("content-encoding", "zstd"),
+                    ("accept", "application/json"),
+                    ("accept-encoding", "zstd, gzip"),
+                ],
+                compressed_zstd_req,
+            )
+            .await;
+        assert_eq!(code, 201, "POST zstd failed");
+        // Response is >= 1024 bytes and client advertised zstd, gzip -> zstd chosen.
+        assert_eq!(
+            hdrs.get("content-encoding").and_then(|v| v.to_str().ok()),
+            Some("zstd")
+        );
+        let plain = decompress_watch_stream_bytes("zstd", &body);
+        let created: Value = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(created["metadata"]["name"], "comp-zstd");
+        assert_eq!(created["data"]["payload"], "zstd-data-".repeat(200));
+
+        // Update with Content-Encoding: gzip.
+        let mut updated = created.clone();
+        updated["data"]["payload"] = json!("gzip-updated-".repeat(200));
+        let raw_gz_req = serde_json::to_vec(&updated).unwrap();
+        let mut gz_enc = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+        gz_enc.write_all(&raw_gz_req).unwrap();
+        let compressed_gz_req = gz_enc.finish().unwrap();
+
+        let (code, hdrs, body) = c
+            .req(
+                "PUT",
+                &format!("{CMS}/comp-zstd"),
+                &[
+                    ("content-type", "application/json"),
+                    ("content-encoding", "gzip"),
+                    ("accept", "application/json"),
+                    ("accept-encoding", "zstd;q=0.5, gzip;q=0.9"),
+                ],
+                compressed_gz_req,
+            )
+            .await;
+        assert_eq!(code, 200);
+        // Body is ~2.7 KiB (< 128 KiB gzip threshold, >= 1 KiB zstd threshold) -> zstd wins.
+        assert_eq!(
+            hdrs.get("content-encoding").and_then(|v| v.to_str().ok()),
+            Some("zstd")
+        );
+        let plain = decompress_watch_stream_bytes("zstd", &body);
+        let after: Value = serde_json::from_slice(&plain).unwrap();
+        assert_eq!(after["data"]["payload"], "gzip-updated-".repeat(200));
+
+        // 2. Unsupported Content-Encoding -> 415 UnsupportedMediaType.
+        let (code, _, _) = c
+            .req(
+                "POST",
+                CMS,
+                &[
+                    ("content-type", "application/json"),
+                    ("content-encoding", "br"),
+                    ("accept", "application/json"),
+                ],
+                b"anything".to_vec(),
+            )
+            .await;
+        assert_eq!(code, 415);
+
+        // 3. Corrupt compressed request bodies -> 400 BadRequest.
+        for enc in ["zstd", "gzip"] {
+            let (code, _, _) = c
+                .req(
+                    "POST",
+                    CMS,
+                    &[
+                        ("content-type", "application/json"),
+                        ("content-encoding", enc),
+                        ("accept", "application/json"),
+                    ],
+                    b"not-a-valid-compressed-payload".to_vec(),
+                )
+                .await;
+            assert_eq!(code, 400, "corrupt {enc} request must return 400");
+        }
+
+        // 4. Zip-bomb request bodies (> MAX_BODY_BYTES decompressed from tiny wire bytes) -> 413.
+        let bomb_plain = vec![b'A'; rk_apiserver::server::MAX_BODY_BYTES + 64 * 1024];
+        let zstd_bomb = zstd::bulk::compress(&bomb_plain, 3).unwrap();
+        assert!(zstd_bomb.len() < 8 * 1024, "zstd bomb should be tiny");
+        let (code, _, _) = c
+            .req(
+                "POST",
+                CMS,
+                &[
+                    ("content-type", "application/json"),
+                    ("content-encoding", "zstd"),
+                    ("accept", "application/json"),
+                ],
+                zstd_bomb,
+            )
+            .await;
+        assert_eq!(code, 413, "zstd request zip bomb must return 413");
+
+        let mut gz_bomb_enc =
+            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+        gz_bomb_enc.write_all(&bomb_plain).unwrap();
+        let gz_bomb = gz_bomb_enc.finish().unwrap();
+        assert!(gz_bomb.len() < 16 * 1024, "gzip bomb should be tiny");
+        let (code, _, _) = c
+            .req(
+                "POST",
+                CMS,
+                &[
+                    ("content-type", "application/json"),
+                    ("content-encoding", "gzip"),
+                    ("accept", "application/json"),
+                ],
+                gz_bomb,
+            )
+            .await;
+        assert_eq!(code, 413, "gzip request zip bomb must return 413");
+
+        srv.shutdown().await;
+    });
+}
+
+#[test]
+fn streaming_watch_zstd_and_gzip_immediate_flush_and_bandwidth_reduction() {
+    rt().block_on(async {
+        let srv = start(ApiPipeline::new(MvccCacher::new())).await;
+        let c = Client {
+            addr: srv.local_addr(),
+            h2: true,
+        };
+        let pods_path = "/api/v1/namespaces/default/pods";
+
+        // 1. Immediate per-event flush & clean EOF trailer for both zstd and gzip watches.
+        for (ae, expected_ce) in [("zstd, gzip", "zstd"), ("gzip", "gzip")] {
+            let pod_name = format!("live-{expected_ce}");
+            let mut resp = c
+                .open(
+                    "GET",
+                    &format!(
+                        "{pods_path}?watch=true&timeoutSeconds=2&fieldSelector=metadata.name%3D{pod_name}"
+                    ),
+                    &[("accept", "application/json"), ("accept-encoding", ae)],
+                    Vec::new(),
+                )
+                .await;
+            assert_eq!(resp.status().as_u16(), 200, "ae={ae}");
+            assert_eq!(
+                resp.headers()
+                    .get("content-encoding")
+                    .and_then(|v| v.to_str().ok()),
+                Some(expected_ce),
+                "ae={ae}"
+            );
+            assert!(
+                resp.headers()
+                    .get("vary")
+                    .and_then(|v| v.to_str().ok())
+                    .is_some_and(|v| v.to_ascii_lowercase().contains("accept-encoding")),
+                "ae={ae}"
+            );
+
+            let mut zstd_dec =
+                (expected_ce == "zstd").then(|| zstd::stream::raw::Decoder::new().unwrap());
+            let mut gzip_dec =
+                (expected_ce == "gzip").then(|| flate2::write::GzDecoder::new(Vec::new()));
+            let mut plain_buf = Vec::new();
+            let mut wire_bytes = 0_usize;
+
+            let pod = json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": pod_name,
+                    "labels": {"app": "web", "tier": "frontend"}
+                },
+                "spec": {
+                    "containers": [{
+                        "name": "nginx",
+                        "image": "registry.k8s.io/nginx:1.27.0",
+                        "ports": [{"containerPort": 8080}]
+                    }]
+                }
+            });
+            let t0 = std::time::Instant::now();
+            let (code, _) = c.json("POST", pods_path, &pod).await;
+            assert_eq!(code, 201);
+
+            // Event must arrive immediately (well before the 2s watch timeout!) while stream stays open.
+            let ev = read_compressed_json_event(
+                expected_ce,
+                resp.body_mut(),
+                &mut zstd_dec,
+                &mut gzip_dec,
+                &mut plain_buf,
+                &mut wire_bytes,
+            )
+            .await;
+            let elapsed = t0.elapsed();
+            assert_eq!(ev["type"], "ADDED");
+            assert_eq!(ev["object"]["metadata"]["name"], pod_name);
+            assert!(
+                elapsed < Duration::from_millis(500),
+                "{expected_ce} watch event was buffered instead of flushed immediately: {elapsed:?}"
+            );
+
+            // Drain remainder until timeoutSeconds=2 closes cleanly, validating trailer/epilogue.
+            let mut tail = Vec::new();
+            while let Some(frame) = timeout(Duration::from_secs(5), resp.body_mut().frame())
+                .await
+                .unwrap()
+            {
+                if let Ok(chunk) = frame.unwrap().into_data() {
+                    tail.extend_from_slice(&chunk);
+                }
+            }
+            if let Some(mut g) = gzip_dec {
+                use std::io::Write as _;
+                g.write_all(&tail).unwrap();
+                let _ = g.finish().unwrap();
+            }
+        }
+
+        // 2. Measure wire byte reduction on a realistic repeated-Pod & EndpointSlice watch stream.
+        let srv_bw = start(ApiPipeline::new(MvccCacher::new())).await;
+        let c_bw = Client {
+            addr: srv_bw.local_addr(),
+            h2: true,
+        };
+        let eps_path = "/apis/discovery.k8s.io/v1/namespaces/default/endpointslices";
+
+        let mut watch_id = c_bw
+            .open(
+                "GET",
+                &format!("{pods_path}?watch=true&timeoutSeconds=15"),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        let mut watch_zstd = c_bw
+            .open(
+                "GET",
+                &format!("{pods_path}?watch=true&timeoutSeconds=15"),
+                &[
+                    ("accept", "application/json"),
+                    ("accept-encoding", "zstd, gzip"),
+                ],
+                Vec::new(),
+            )
+            .await;
+        let mut watch_gzip = c_bw
+            .open(
+                "GET",
+                &format!("{pods_path}?watch=true&timeoutSeconds=15"),
+                &[("accept", "application/json"), ("accept-encoding", "gzip")],
+                Vec::new(),
+            )
+            .await;
+        let mut eps_id = c_bw
+            .open(
+                "GET",
+                &format!("{eps_path}?watch=true&timeoutSeconds=15"),
+                &[("accept", "application/json")],
+                Vec::new(),
+            )
+            .await;
+        let mut eps_zstd = c_bw
+            .open(
+                "GET",
+                &format!("{eps_path}?watch=true&timeoutSeconds=15"),
+                &[("accept", "application/json"), ("accept-encoding", "zstd")],
+                Vec::new(),
+            )
+            .await;
+        assert_eq!(
+            watch_zstd
+                .headers()
+                .get("content-encoding")
+                .and_then(|v| v.to_str().ok()),
+            Some("zstd")
+        );
+        assert_eq!(
+            watch_gzip
+                .headers()
+                .get("content-encoding")
+                .and_then(|v| v.to_str().ok()),
+            Some("gzip")
+        );
+        assert_eq!(
+            eps_zstd
+                .headers()
+                .get("content-encoding")
+                .and_then(|v| v.to_str().ok()),
+            Some("zstd")
+        );
+
+        const N: usize = 30;
+        for i in 0..N {
+            let pod = json!({
+                "apiVersion": "v1",
+                "kind": "Pod",
+                "metadata": {
+                    "name": format!("worker-pool-{i:03}"),
+                    "labels": {
+                        "app.kubernetes.io/name": "checkout-service",
+                        "app.kubernetes.io/component": "api",
+                        "app.kubernetes.io/part-of": "storefront",
+                        "topology.kubernetes.io/zone": "us-east-1a"
+                    },
+                    "annotations": {
+                        "prometheus.io/scrape": "true",
+                        "prometheus.io/port": "9090",
+                        "prometheus.io/path": "/metrics"
+                    }
+                },
+                "spec": {
+                    "serviceAccountName": "checkout-service-account",
+                    "containers": [{
+                        "name": "app",
+                        "image": "registry.internal.example/storefront/checkout:v1.37.3",
+                        "ports": [{"name": "http", "containerPort": 8080}, {"name": "metrics", "containerPort": 9090}],
+                        "env": [
+                            {"name": "RUST_LOG", "value": "info,checkout=debug"},
+                            {"name": "CLUSTER_REGION", "value": "us-east-1"}
+                        ]
+                    }]
+                }
+            });
+            let (code, _) = c_bw.json("POST", pods_path, &pod).await;
+            assert_eq!(code, 201);
+
+            let eps = json!({
+                "apiVersion": "discovery.k8s.io/v1",
+                "kind": "EndpointSlice",
+                "metadata": {
+                    "name": format!("checkout-svc-{i:03}"),
+                    "labels": {"kubernetes.io/service-name": "checkout-service"}
+                },
+                "addressType": "IPv4",
+                "ports": [{"name": "http", "port": 8080, "protocol": "TCP"}],
+                "endpoints": [
+                    {"addresses": [format!("10.244.1.{}", i + 10)], "conditions": {"ready": true}},
+                    {"addresses": [format!("10.244.2.{}", i + 10)], "conditions": {"ready": true}}
+                ]
+            });
+            let (code, _) = c_bw.json("POST", eps_path, &eps).await;
+            assert_eq!(code, 201);
+        }
+
+        let mut id_wire = 0_usize;
+        let mut id_buf = Vec::new();
+        let mut none_z = None;
+        let mut none_g = None;
+        for i in 0..N {
+            let ev = read_compressed_json_event(
+                "",
+                watch_id.body_mut(),
+                &mut none_z,
+                &mut none_g,
+                &mut id_buf,
+                &mut id_wire,
+            )
+            .await;
+            assert_eq!(
+                ev["object"]["metadata"]["name"],
+                format!("worker-pool-{i:03}")
+            );
+        }
+
+        let mut zstd_wire = 0_usize;
+        let mut zstd_buf = Vec::new();
+        let mut z_dec = Some(zstd::stream::raw::Decoder::new().unwrap());
+        let mut no_g = None;
+        for i in 0..N {
+            let ev = read_compressed_json_event(
+                "zstd",
+                watch_zstd.body_mut(),
+                &mut z_dec,
+                &mut no_g,
+                &mut zstd_buf,
+                &mut zstd_wire,
+            )
+            .await;
+            assert_eq!(
+                ev["object"]["metadata"]["name"],
+                format!("worker-pool-{i:03}")
+            );
+        }
+
+        let mut gzip_wire = 0_usize;
+        let mut gzip_buf = Vec::new();
+        let mut no_z = None;
+        let mut g_dec = Some(flate2::write::GzDecoder::new(Vec::new()));
+        for i in 0..N {
+            let ev = read_compressed_json_event(
+                "gzip",
+                watch_gzip.body_mut(),
+                &mut no_z,
+                &mut g_dec,
+                &mut gzip_buf,
+                &mut gzip_wire,
+            )
+            .await;
+            assert_eq!(
+                ev["object"]["metadata"]["name"],
+                format!("worker-pool-{i:03}")
+            );
+        }
+
+        let mut eps_id_wire = 0_usize;
+        let mut eps_id_buf = Vec::new();
+        for i in 0..N {
+            let ev = read_compressed_json_event(
+                "",
+                eps_id.body_mut(),
+                &mut none_z,
+                &mut none_g,
+                &mut eps_id_buf,
+                &mut eps_id_wire,
+            )
+            .await;
+            assert_eq!(
+                ev["object"]["metadata"]["name"],
+                format!("checkout-svc-{i:03}")
+            );
+        }
+
+        let mut eps_zstd_wire = 0_usize;
+        let mut eps_zstd_buf = Vec::new();
+        let mut eps_z_dec = Some(zstd::stream::raw::Decoder::new().unwrap());
+        for i in 0..N {
+            let ev = read_compressed_json_event(
+                "zstd",
+                eps_zstd.body_mut(),
+                &mut eps_z_dec,
+                &mut no_g,
+                &mut eps_zstd_buf,
+                &mut eps_zstd_wire,
+            )
+            .await;
+            assert_eq!(
+                ev["object"]["metadata"]["name"],
+                format!("checkout-svc-{i:03}")
+            );
+        }
+
+        // Assert >= 50% wire byte reduction on BOTH Pod and EndpointSlice watch streams!
+        assert!(
+            zstd_wire * 2 <= id_wire,
+            "expected >=50% zstd Pod watch wire reduction: zstd={zstd_wire} B vs identity={id_wire} B"
+        );
+        assert!(
+            gzip_wire * 2 <= id_wire,
+            "expected >=50% gzip Pod watch wire reduction: gzip={gzip_wire} B vs identity={id_wire} B"
+        );
+        assert!(
+            eps_zstd_wire * 2 <= eps_id_wire,
+            "expected >=50% zstd EndpointSlice watch wire reduction: zstd={eps_zstd_wire} B vs identity={eps_id_wire} B"
+        );
+
+        srv_bw.shutdown().await;
+        srv.shutdown().await;
+    });
+}

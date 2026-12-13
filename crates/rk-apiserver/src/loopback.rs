@@ -198,6 +198,40 @@ impl<S: KvStore> LoopbackClient<S>
 where
     S::Watch: 'static,
 {
+    fn default_accept(&self) -> &'static str {
+        // Prefer `self.format`, falling back to JSON for JSON-only resources
+        // (custom resources, metrics, aggregated APIs) like upstream client-go.
+        match self.format {
+            ContentFormat::Protobuf => {
+                "application/vnd.kubernetes.protobuf, application/json;q=0.9"
+            }
+            ContentFormat::Cbor => "application/cbor, application/json;q=0.9",
+            ContentFormat::Json => "application/json",
+        }
+    }
+
+    const fn metadata_list_accept(&self) -> &'static str {
+        match self.format {
+            ContentFormat::Json => {
+                "application/json;as=PartialObjectMetadataList;v=v1;g=meta.k8s.io,application/json;q=0.5"
+            }
+            ContentFormat::Protobuf | ContentFormat::Cbor => {
+                "application/vnd.kubernetes.protobuf;as=PartialObjectMetadataList;v=v1;g=meta.k8s.io,application/json;as=PartialObjectMetadataList;v=v1;g=meta.k8s.io;q=0.9,application/json;q=0.5"
+            }
+        }
+    }
+
+    const fn metadata_watch_accept(&self) -> &'static str {
+        match self.format {
+            ContentFormat::Json => {
+                "application/json;as=PartialObjectMetadata;v=v1;g=meta.k8s.io,application/json;q=0.5"
+            }
+            ContentFormat::Protobuf | ContentFormat::Cbor => {
+                "application/vnd.kubernetes.protobuf;as=PartialObjectMetadata;v=v1;g=meta.k8s.io,application/json;as=PartialObjectMetadata;v=v1;g=meta.k8s.io;q=0.9,application/json;q=0.5"
+            }
+        }
+    }
+
     async fn call(
         &self,
         ctx: &RequestContext,
@@ -207,15 +241,29 @@ where
         content_type: &str,
         raw_items: bool,
     ) -> RestReply {
-        // Prefer `self.format`, falling back to JSON for JSON-only resources
-        // (custom resources, metrics, aggregated APIs) like upstream client-go.
-        let accept = match self.format {
-            ContentFormat::Protobuf => {
-                "application/vnd.kubernetes.protobuf, application/json;q=0.9"
-            }
-            ContentFormat::Cbor => "application/cbor, application/json;q=0.9",
-            ContentFormat::Json => "application/json",
-        };
+        self.call_with_accept(
+            ctx,
+            method,
+            target,
+            body,
+            content_type,
+            self.default_accept(),
+            raw_items,
+        )
+        .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn call_with_accept(
+        &self,
+        ctx: &RequestContext,
+        method: Method,
+        target: &str,
+        body: &[u8],
+        content_type: &str,
+        accept: &str,
+        raw_items: bool,
+    ) -> RestReply {
         let impersonated: Identity;
         let identity = match ctx.impersonate.as_ref() {
             None => &ctx.identity,
@@ -319,6 +367,67 @@ where
         }
     }
 
+    fn encoded_list(&self, reply: RestReply) -> Result<ListResult<RawObject>, ClientError> {
+        match reply {
+            RestReply::List(raw) => self.raw_list(RestReply::List(raw)),
+            RestReply::Response(r) if r.code >= 300 => Err(self.status_error(&r)),
+            RestReply::Response(r) => {
+                let fmt = Self::format_for(r.content_type, self.format);
+                match fmt {
+                    ContentFormat::Protobuf => decode_proto_list(&r.body),
+                    ContentFormat::Json => decode_json_list(&r.body),
+                    ContentFormat::Cbor => Err(ClientError::codec(
+                        "CBOR list decoding is not supported on loopback",
+                    )),
+                }
+            }
+            RestReply::Watch(_) => Err(ClientError::codec("unexpected watch reply for list")),
+        }
+    }
+
+    async fn watch_with_accept(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &WatchOptions,
+        accept: &str,
+    ) -> Result<LoopbackWatch, ClientError> {
+        opts.validate()?;
+        let mut q = Query::default();
+        q.put("watch", "true")
+            .put("labelSelector", &opts.label_selector)
+            .put("fieldSelector", &opts.field_selector)
+            .put("resourceVersion", &opts.resource_version)
+            .opt(
+                "resourceVersionMatch",
+                opts.resource_version_match
+                    .map(rk_client_api::ResourceVersionMatch::as_str),
+            )
+            .opt("timeoutSeconds", opts.timeout_seconds)
+            .flag("allowWatchBookmarks", opts.allow_watch_bookmarks)
+            .opt("sendInitialEvents", opts.send_initial_events);
+        let t = q.finish(collection.api_path()?);
+        match self
+            .call_with_accept(ctx, Method::Get, &t, &[], "", accept, false)
+            .await
+        {
+            RestReply::Watch(w) => {
+                let pipeline = Arc::clone(&self.pipeline);
+                Ok(LoopbackWatch::new(
+                    w.stream,
+                    Box::new(move || pipeline.store().watch_progress_revision()),
+                    Self::content_format(w.format),
+                    w.timeout,
+                    Duration::from_millis(u64::from(self.bookmark_interval_ms)),
+                ))
+            }
+            RestReply::Response(r) if r.code >= 300 => Err(self.status_error(&r)),
+            RestReply::Response(_) | RestReply::List(_) => {
+                Err(ClientError::codec("watch did not stream"))
+            }
+        }
+    }
+
     async fn write(
         &self,
         ctx: &RequestContext,
@@ -345,6 +454,190 @@ fn write_query(dry_run: &[String], field_manager: &str, field_validation: &str) 
 
 fn delete_body(o: &DeleteOptions) -> Vec<u8> {
     encode_msg(o, WireFormat::Json, false).unwrap_or_default()
+}
+
+fn extract_proto_body_rv(body: &[u8]) -> String {
+    let mut i = 0_usize;
+    while i < body.len() {
+        let Ok((tag, val)) = rk_wire::protobuf::next_field(body, &mut i) else {
+            return String::new();
+        };
+        if tag == 1 {
+            if let rk_wire::protobuf::WireVal::Bytes(meta_bytes) = val {
+                let mut j = 0_usize;
+                while j < meta_bytes.len() {
+                    let Ok((mtag, mval)) = rk_wire::protobuf::next_field(meta_bytes, &mut j) else {
+                        return String::new();
+                    };
+                    if mtag == 6 {
+                        if let rk_wire::protobuf::WireVal::Bytes(rv) = mval {
+                            return core::str::from_utf8(rv).unwrap_or("").to_owned();
+                        }
+                    }
+                }
+            }
+            break;
+        }
+    }
+    String::new()
+}
+
+fn wrap_proto_envelope(api_version: &str, kind: &str, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(body.len() + api_version.len() + kind.len() + 24);
+    out.extend_from_slice(&rk_wire::protobuf::MAGIC);
+    rk_wire::protobuf::put_key(&mut out, 1, rk_wire::protobuf::WT_LEN);
+    let tm_start = rk_wire::protobuf::begin_nested(&mut out);
+    rk_wire::protobuf::put_bytes(&mut out, 1, api_version.as_bytes());
+    rk_wire::protobuf::put_bytes(&mut out, 2, kind.as_bytes());
+    rk_wire::protobuf::end_nested(&mut out, tm_start);
+    rk_wire::protobuf::put_bytes(&mut out, 2, body);
+    out.extend_from_slice(&[0x1a, 0x00, 0x22, 0x00]);
+    out
+}
+
+fn extract_raw_extension(ext: &[u8]) -> Result<Option<&[u8]>, ClientError> {
+    let mut cur = 0_usize;
+    let mut found = None;
+    while cur < ext.len() {
+        let (tag, val) = rk_wire::protobuf::next_field(ext, &mut cur).map_err(|what| {
+            ClientError::codec(format!("malformed protobuf RawExtension: {what}"))
+        })?;
+        if tag == 1 {
+            let rk_wire::protobuf::WireVal::Bytes(raw) = val else {
+                return Err(ClientError::codec(
+                    "protobuf RawExtension raw field has invalid wire type",
+                ));
+            };
+            found = Some(raw);
+        }
+    }
+    Ok(found)
+}
+
+fn decode_proto_list(body: &[u8]) -> Result<ListResult<RawObject>, ClientError> {
+    let unknown = rk_wire::parse_unknown(body).map_err(|e| ClientError::codec(e.to_string()))?;
+    let mut opts = rk_wire::DecodeOptions::with_validation(rk_wire::FieldValidation::Ignore);
+    opts.max_len = opts.max_len.max(body.len());
+
+    if unknown.kind == "List" {
+        let mut meta = ListMeta::default();
+        let mut items = Vec::new();
+        let mut cur = 0_usize;
+        while cur < unknown.raw.len() {
+            let (tag, val) = rk_wire::protobuf::next_field(unknown.raw, &mut cur)
+                .map_err(|what| ClientError::codec(format!("malformed protobuf list: {what}")))?;
+            if tag == 1 {
+                let rk_wire::protobuf::WireVal::Bytes(mb) = val else {
+                    return Err(ClientError::codec("invalid protobuf ListMeta wire type"));
+                };
+                meta = rk_wire::decode_protobuf_body(mb, &opts)
+                    .map_err(|e| ClientError::codec(e.to_string()))?;
+            } else if tag == 2 {
+                let rk_wire::protobuf::WireVal::Bytes(ext) = val else {
+                    return Err(ClientError::codec("invalid protobuf list item wire type"));
+                };
+                let Some(raw) = extract_raw_extension(ext)? else {
+                    continue;
+                };
+                if raw.starts_with(&rk_wire::protobuf::MAGIC) {
+                    let rv = rk_wire::parse_unknown(raw)
+                        .ok()
+                        .map(|u| extract_proto_body_rv(u.raw))
+                        .unwrap_or_default();
+                    items.push(
+                        RawObject::new(ContentFormat::Protobuf, raw.to_vec())
+                            .with_resource_version(rv),
+                    );
+                } else {
+                    let rv = serde_json::from_slice::<serde_json::Value>(raw)
+                        .ok()
+                        .and_then(|v| {
+                            v.get("metadata")?
+                                .get("resourceVersion")?
+                                .as_str()
+                                .map(str::to_owned)
+                        })
+                        .unwrap_or_default();
+                    items.push(
+                        RawObject::new(ContentFormat::Json, raw.to_vec()).with_resource_version(rv),
+                    );
+                }
+            }
+        }
+        return Ok(ListResult::new(meta, items));
+    }
+
+    let (meta_tag, items_tag) = if unknown.kind == "PartialObjectMetadataList"
+        && unknown.api_version == "meta.k8s.io/v1beta1"
+    {
+        (2_u32, 1_u32)
+    } else {
+        (1_u32, 2_u32)
+    };
+    let item_kind = unknown.kind.strip_suffix("List").unwrap_or("");
+    let mut meta = ListMeta::default();
+    let mut items = Vec::new();
+    let mut cur = 0_usize;
+    while cur < unknown.raw.len() {
+        let (tag, val) = rk_wire::protobuf::next_field(unknown.raw, &mut cur)
+            .map_err(|what| ClientError::codec(format!("malformed protobuf list: {what}")))?;
+        if tag == meta_tag {
+            let rk_wire::protobuf::WireVal::Bytes(mb) = val else {
+                return Err(ClientError::codec("invalid protobuf ListMeta wire type"));
+            };
+            meta = rk_wire::decode_protobuf_body(mb, &opts)
+                .map_err(|e| ClientError::codec(e.to_string()))?;
+        } else if tag == items_tag {
+            let rk_wire::protobuf::WireVal::Bytes(item_body) = val else {
+                return Err(ClientError::codec("invalid protobuf list item wire type"));
+            };
+            let rv = extract_proto_body_rv(item_body);
+            let enveloped = wrap_proto_envelope(unknown.api_version, item_kind, item_body);
+            items
+                .push(RawObject::new(ContentFormat::Protobuf, enveloped).with_resource_version(rv));
+        }
+    }
+    Ok(ListResult::new(meta, items))
+}
+
+fn decode_json_list(body: &[u8]) -> Result<ListResult<RawObject>, ClientError> {
+    let val: serde_json::Value = serde_json::from_slice(body)
+        .map_err(|e| ClientError::codec(format!("malformed JSON list: {e}")))?;
+    let Some(obj) = val.as_object() else {
+        return Err(ClientError::codec("expected JSON object for list response"));
+    };
+    let meta = match obj.get("metadata") {
+        Some(m) if !m.is_null() => {
+            let meta_bytes = serde_json::to_vec(m)
+                .map_err(|e| ClientError::codec(format!("failed to encode ListMeta: {e}")))?;
+            let mut opts =
+                rk_wire::DecodeOptions::with_validation(rk_wire::FieldValidation::Ignore);
+            opts.max_len = opts.max_len.max(meta_bytes.len());
+            let mut warnings = Vec::new();
+            rk_wire::decode_json::<ListMeta>(&meta_bytes, &opts, &mut warnings)
+                .map_err(|e| ClientError::codec(e.to_string()))?
+        }
+        _ => ListMeta::default(),
+    };
+    let mut items = Vec::new();
+    if let Some(arr) = obj.get("items").and_then(serde_json::Value::as_array) {
+        items.reserve(arr.len());
+        for item in arr {
+            if item.is_null() {
+                continue;
+            }
+            let rv = item
+                .get("metadata")
+                .and_then(|m| m.get("resourceVersion"))
+                .and_then(serde_json::Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let bytes = serde_json::to_vec(item)
+                .map_err(|e| ClientError::codec(format!("failed to encode list item: {e}")))?;
+            items.push(RawObject::new(ContentFormat::Json, bytes).with_resource_version(rv));
+        }
+    }
+    Ok(ListResult::new(meta, items))
 }
 
 /// [`WatchStream`] over an encoded [`RestWatch`], ended at the
@@ -541,6 +834,10 @@ where
         self.format
     }
 
+    fn supports_watch_list(&self) -> bool {
+        true
+    }
+
     async fn get(
         &self,
         ctx: &RequestContext,
@@ -563,6 +860,27 @@ where
         let t = Query::default().list(opts).finish(collection.api_path()?);
         let reply = self.call(ctx, Method::Get, &t, &[], "", true).await;
         self.raw_list(reply)
+    }
+
+    async fn list_metadata(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &ListOptions,
+    ) -> Result<ListResult<RawObject>, ClientError> {
+        let t = Query::default().list(opts).finish(collection.api_path()?);
+        let reply = self
+            .call_with_accept(
+                ctx,
+                Method::Get,
+                &t,
+                &[],
+                "",
+                self.metadata_list_accept(),
+                false,
+            )
+            .await;
+        self.encoded_list(reply)
     }
 
     async fn create(
@@ -645,43 +963,22 @@ where
         self.raw_list(reply).map(DeleteCollectionResult::List)
     }
 
-    async fn watch(
+    fn watch(
         &self,
         ctx: &RequestContext,
         collection: &CollectionRef,
         opts: &WatchOptions,
-    ) -> Result<Self::Watch, ClientError> {
-        opts.validate()?;
-        let mut q = Query::default();
-        q.put("watch", "true")
-            .put("labelSelector", &opts.label_selector)
-            .put("fieldSelector", &opts.field_selector)
-            .put("resourceVersion", &opts.resource_version)
-            .opt(
-                "resourceVersionMatch",
-                opts.resource_version_match
-                    .map(rk_client_api::ResourceVersionMatch::as_str),
-            )
-            .opt("timeoutSeconds", opts.timeout_seconds)
-            .flag("allowWatchBookmarks", opts.allow_watch_bookmarks)
-            .opt("sendInitialEvents", opts.send_initial_events);
-        let t = q.finish(collection.api_path()?);
-        match self.call(ctx, Method::Get, &t, &[], "", false).await {
-            RestReply::Watch(w) => {
-                let pipeline = Arc::clone(&self.pipeline);
-                Ok(LoopbackWatch::new(
-                    w.stream,
-                    Box::new(move || pipeline.store().watch_progress_revision()),
-                    Self::content_format(w.format),
-                    w.timeout,
-                    Duration::from_millis(u64::from(self.bookmark_interval_ms)),
-                ))
-            }
-            RestReply::Response(r) if r.code >= 300 => Err(self.status_error(&r)),
-            RestReply::Response(_) | RestReply::List(_) => {
-                Err(ClientError::codec("watch did not stream"))
-            }
-        }
+    ) -> impl core::future::Future<Output = Result<Self::Watch, ClientError>> + Send {
+        self.watch_with_accept(ctx, collection, opts, self.default_accept())
+    }
+
+    fn watch_metadata(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &WatchOptions,
+    ) -> impl core::future::Future<Output = Result<Self::Watch, ClientError>> + Send {
+        self.watch_with_accept(ctx, collection, opts, self.metadata_watch_accept())
     }
 
     fn watch_typed<T: ResourceObject>(

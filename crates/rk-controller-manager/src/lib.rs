@@ -84,6 +84,7 @@ pub mod gc;
 mod gc_monitor;
 pub mod manager;
 pub mod namespace;
+pub(crate) mod patch;
 pub mod podautoscaler;
 pub mod podgc;
 pub mod registry;
@@ -105,6 +106,10 @@ pub use deployment::DeploymentController;
 pub use devicetainteviction::{
     DeviceTaintEvictionController, DeviceTaintEvictionInformers, DeviceTaintEvictionKey,
 };
+pub use discovery::{
+    AGGREGATED_DISCOVERY_ACCEPT, CachedDiscoveryClient, ConditionalFetchFuture, ConditionalFetcher,
+    ConditionalPayload, DiscoveryCacheStats,
+};
 pub use endpoints::{EndpointsController, EndpointsInformers};
 pub use endpointslice::EndpointSliceController;
 pub use endpointslice_mirroring::{
@@ -121,8 +126,8 @@ pub use manager::{
 pub use namespace::NamespaceController;
 pub use podgc::{PodGcConfig, PodGcController};
 pub use registry::{
-    DiscoveryFuture, DiscoverySource, RegisterHookGuard, ResourceInfo, ResourceRegistry,
-    ScaleLookup,
+    ConditionalDiscoveryFuture, ConditionalDiscoverySource, DiscoveryFuture, DiscoveryPoll,
+    DiscoverySource, RegisterHookGuard, ResourceInfo, ResourceRegistry, ScaleLookup,
 };
 pub use replicaset::{DeletionTracker, ReplicaSetController};
 pub use resource::{ApiKind, Kube};

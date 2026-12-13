@@ -10,6 +10,7 @@ publish.workspace = true
 [dependencies]
 base64 = "0.22"
 bytes = { workspace = true }
+flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
 http = "1"
 http-body = "1"
 http-body-util = "0.1"
@@ -26,6 +27,7 @@ tokio-rustls = { version = "0.26", default-features = false, features = ["ring",
 tower-service = "0.3"
 webpki-roots = "1"
 zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
+zstd = { version = "0.13", default-features = false }
 
 [dev-dependencies]
 hyper = { version = "1", features = ["client", "server", "http1", "http2"] }

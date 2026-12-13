@@ -84,8 +84,10 @@ pub enum FakeVerb {
     Watch,
     /// `POST …/<subresource>` (e.g. `serviceaccounts/token`).
     CreateSubresource,
-    /// `PATCH` (events only: see [`FakeApiServer`]'s `patch`).
+    /// `PATCH` (`events`, `leases`).
     Patch,
+    /// `PATCH …/status` (`nodes`, `pods`).
+    PatchStatus,
 }
 
 /// One recorded API call.
@@ -221,6 +223,7 @@ struct ApiState {
     wakers: Vec<Waker>,
     faults: VecDeque<(FakeVerb, String, ClientError)>,
     calls: Vec<FakeCall>,
+    request_bytes: Vec<(FakeVerb, String, usize)>,
     watch_epoch: u64,
     open_watches: usize,
     /// Per-resource `GET` latency (tokio time).
@@ -429,6 +432,177 @@ fn load<T: FakeKind>(st: &ApiState, key: &Key) -> Result<(T, u64), ClientError> 
     Ok((decode_message(&s.body)?, s.rv))
 }
 
+fn skip_ws(s: &[u8], mut i: usize) -> usize {
+    while let Some(&b) = s.get(i) {
+        if matches!(b, b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        } else {
+            break;
+        }
+    }
+    i
+}
+
+fn read_json_string(s: &[u8], i: usize) -> Option<(String, usize)> {
+    if s.get(i) != Some(&b'"') {
+        return None;
+    }
+    let mut out = String::new();
+    let mut j = i + 1;
+    while let Some(&b) = s.get(j) {
+        if b == b'"' {
+            return Some((out, j + 1));
+        }
+        if b == b'\\' {
+            j += 1;
+            let esc = *s.get(j)?;
+            match esc {
+                b'"' => out.push('"'),
+                b'\\' => out.push('\\'),
+                b'/' => out.push('/'),
+                b'n' => out.push('\n'),
+                b'r' => out.push('\r'),
+                b't' => out.push('\t'),
+                b'b' => out.push('\x08'),
+                b'f' => out.push('\x0c'),
+                _ => out.push(char::from(esc)),
+            }
+            j += 1;
+        } else {
+            out.push(char::from(b));
+            j += 1;
+        }
+    }
+    None
+}
+
+fn skip_json_value(s: &[u8], i: usize) -> Option<usize> {
+    let i = skip_ws(s, i);
+    match *s.get(i)? {
+        b'"' => read_json_string(s, i).map(|(_, next)| next),
+        b'{' | b'[' => {
+            let mut depth = 0usize;
+            let mut j = i;
+            while let Some(&b) = s.get(j) {
+                match b {
+                    b'"' => {
+                        let (_, next) = read_json_string(s, j)?;
+                        j = next;
+                    }
+                    b'{' | b'[' => {
+                        depth += 1;
+                        j += 1;
+                    }
+                    b'}' | b']' => {
+                        depth = depth.saturating_sub(1);
+                        j += 1;
+                        if depth == 0 {
+                            return Some(j);
+                        }
+                    }
+                    _ => j += 1,
+                }
+            }
+            None
+        }
+        _ => {
+            let mut j = i;
+            while let Some(&b) = s.get(j) {
+                if matches!(b, b',' | b'}' | b']' | b' ' | b'\t' | b'\r' | b'\n') {
+                    break;
+                }
+                j += 1;
+            }
+            Some(j)
+        }
+    }
+}
+
+fn collect_object_keys(s: &[u8], i: usize) -> Option<(BTreeSet<String>, usize)> {
+    let mut j = skip_ws(s, i);
+    if s.get(j) != Some(&b'{') {
+        return None;
+    }
+    j = skip_ws(s, j + 1);
+    let mut keys = BTreeSet::new();
+    if s.get(j) == Some(&b'}') {
+        return Some((keys, j + 1));
+    }
+    loop {
+        j = skip_ws(s, j);
+        let (k, next) = read_json_string(s, j)?;
+        j = skip_ws(s, next);
+        if s.get(j) != Some(&b':') {
+            return None;
+        }
+        j = skip_json_value(s, j + 1)?;
+        keys.insert(k);
+        j = skip_ws(s, j);
+        match s.get(j) {
+            Some(&b',') => j += 1,
+            Some(&b'}') => return Some((keys, j + 1)),
+            _ => return None,
+        }
+    }
+}
+
+fn json_nested_object_keys(s: &[u8], parent_key: &str) -> BTreeSet<String> {
+    let mut j = skip_ws(s, 0);
+    if s.get(j) != Some(&b'{') {
+        return BTreeSet::new();
+    }
+    j = skip_ws(s, j + 1);
+    if s.get(j) == Some(&b'}') {
+        return BTreeSet::new();
+    }
+    loop {
+        j = skip_ws(s, j);
+        let Some((k, next)) = read_json_string(s, j) else {
+            return BTreeSet::new();
+        };
+        j = skip_ws(s, next);
+        if s.get(j) != Some(&b':') {
+            return BTreeSet::new();
+        }
+        j = skip_ws(s, j + 1);
+        if k == parent_key {
+            return collect_object_keys(s, j).map_or_else(BTreeSet::new, |(keys, _)| keys);
+        }
+        let Some(next) = skip_json_value(s, j) else {
+            return BTreeSet::new();
+        };
+        j = skip_ws(s, next);
+        match s.get(j) {
+            Some(&b',') => j += 1,
+            _ => return BTreeSet::new(),
+        }
+    }
+}
+
+fn check_patch_preconditions<T: FakeKind>(
+    incoming: &T,
+    current: &T,
+    rv: u64,
+    name: &str,
+) -> Result<(), ClientError> {
+    let want_rv = incoming.meta().resource_version.as_str();
+    if !want_rv.is_empty() && want_rv != rv.to_string() {
+        return Err(conflict(T::RESOURCE, name, STALE_RV));
+    }
+    let want_uid = incoming.meta().uid.as_str();
+    if !want_uid.is_empty() && want_uid != current.meta().uid {
+        return Err(conflict(
+            T::RESOURCE,
+            name,
+            &format!(
+                "Precondition failed: UID in precondition: {want_uid}, UID in object meta: {}",
+                current.meta().uid
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn op_patch_event(
     st: &mut ApiState,
     target: &ObjectRef,
@@ -447,6 +621,213 @@ fn op_patch_event(
         cur.message = p.message;
     }
     store_obj(st, key, cur, LogKind::Modified)
+}
+
+fn op_patch_lease(
+    st: &mut ApiState,
+    target: &ObjectRef,
+    patch: &PatchBody,
+) -> Result<RawObject, ClientError> {
+    let p: Lease = decode_message(&EncodedBody::json(patch.bytes.clone()))?;
+    let key = key_of::<Lease>(target);
+    let (mut cur, rv) = load::<Lease>(st, &key)?;
+    check_patch_preconditions(&p, &cur, rv, &key.2)?;
+    if p.spec.holder_identity.is_some() {
+        cur.spec.holder_identity = p.spec.holder_identity;
+    }
+    if p.spec.lease_duration_seconds.is_some() {
+        cur.spec.lease_duration_seconds = p.spec.lease_duration_seconds;
+    }
+    if p.spec.acquire_time.is_some() {
+        cur.spec.acquire_time = p.spec.acquire_time;
+    }
+    if p.spec.renew_time.is_some() {
+        cur.spec.renew_time = p.spec.renew_time;
+    }
+    if p.spec.lease_transitions.is_some() {
+        cur.spec.lease_transitions = p.spec.lease_transitions;
+    }
+    if p.spec.strategy.is_some() {
+        cur.spec.strategy = p.spec.strategy;
+    }
+    if p.spec.preferred_holder.is_some() {
+        cur.spec.preferred_holder = p.spec.preferred_holder;
+    }
+    store_obj(st, key, cur, LogKind::Modified)
+}
+
+fn op_patch_node_status(
+    st: &mut ApiState,
+    target: &ObjectRef,
+    patch: &PatchBody,
+) -> Result<RawObject, ClientError> {
+    let p: v1::Node = decode_message(&EncodedBody::json(patch.bytes.clone()))?;
+    let keys = json_nested_object_keys(&patch.bytes, "status");
+    let key = key_of::<v1::Node>(target);
+    let (mut cur, rv) = load::<v1::Node>(st, &key)?;
+    check_patch_preconditions(&p, &cur, rv, &key.2)?;
+    if keys.contains("capacity") {
+        if let Some(cap) = p.status.capacity {
+            cur.status
+                .capacity
+                .get_or_insert_with(BTreeMap::new)
+                .extend(cap);
+        } else {
+            cur.status.capacity = None;
+        }
+    }
+    if keys.contains("allocatable") {
+        if let Some(alloc) = p.status.allocatable {
+            cur.status
+                .allocatable
+                .get_or_insert_with(BTreeMap::new)
+                .extend(alloc);
+        } else {
+            cur.status.allocatable = None;
+        }
+    }
+    if keys.contains("conditions") {
+        if patch.patch_type == PatchType::StrategicMergePatch {
+            for nc in p.status.conditions {
+                if let Some(slot) = cur
+                    .status
+                    .conditions
+                    .iter_mut()
+                    .find(|c| c.type_ == nc.type_)
+                {
+                    *slot = nc;
+                } else {
+                    cur.status.conditions.push(nc);
+                }
+            }
+        } else {
+            cur.status.conditions = p.status.conditions;
+        }
+    }
+    if keys.contains("addresses") {
+        cur.status.addresses = p.status.addresses;
+    }
+    if keys.contains("nodeInfo") {
+        cur.status.node_info = p.status.node_info;
+    }
+    if keys.contains("daemonEndpoints") {
+        cur.status.daemon_endpoints = p.status.daemon_endpoints;
+    }
+    if keys.contains("volumesInUse") {
+        cur.status.volumes_in_use = p.status.volumes_in_use;
+    }
+    store_obj(st, key, cur, LogKind::Modified)
+}
+
+fn op_patch_pod_status(
+    st: &mut ApiState,
+    target: &ObjectRef,
+    patch: &PatchBody,
+) -> Result<RawObject, ClientError> {
+    let p: v1::Pod = decode_message(&EncodedBody::json(patch.bytes.clone()))?;
+    let keys = json_nested_object_keys(&patch.bytes, "status");
+    let key = key_of::<v1::Pod>(target);
+    let (mut cur, rv) = load::<v1::Pod>(st, &key)?;
+    check_patch_preconditions(&p, &cur, rv, &key.2)?;
+    apply_pod_status_patch(&mut cur.status, p.status, &keys, patch.patch_type);
+    store_obj(st, key, cur, LogKind::Modified)
+}
+
+fn apply_pod_status_patch(
+    cur: &mut v1::PodStatus,
+    p: v1::PodStatus,
+    keys: &BTreeSet<String>,
+    patch_type: PatchType,
+) {
+    apply_pod_status_scalars(cur, &p, keys);
+    apply_pod_status_collections(cur, p, keys, patch_type);
+}
+
+fn apply_pod_status_scalars(cur: &mut v1::PodStatus, p: &v1::PodStatus, keys: &BTreeSet<String>) {
+    if keys.contains("observedGeneration") {
+        cur.observed_generation = p.observed_generation;
+    }
+    if keys.contains("phase") {
+        cur.phase.clone_from(&p.phase);
+    }
+    if keys.contains("message") {
+        cur.message.clone_from(&p.message);
+    }
+    if keys.contains("reason") {
+        cur.reason.clone_from(&p.reason);
+    }
+    if keys.contains("nominatedNodeName") {
+        cur.nominated_node_name.clone_from(&p.nominated_node_name);
+    }
+    if keys.contains("hostIP") {
+        cur.host_ip.clone_from(&p.host_ip);
+    }
+    if keys.contains("podIP") {
+        cur.pod_ip.clone_from(&p.pod_ip);
+    }
+    if keys.contains("startTime") {
+        cur.start_time = p.start_time;
+    }
+    if keys.contains("qosClass") {
+        cur.qos_class.clone_from(&p.qos_class);
+    }
+    if keys.contains("resize") {
+        cur.resize.clone_from(&p.resize);
+    }
+}
+
+fn apply_pod_status_collections(
+    cur: &mut v1::PodStatus,
+    p: v1::PodStatus,
+    keys: &BTreeSet<String>,
+    patch_type: PatchType,
+) {
+    if keys.contains("hostIPs") {
+        cur.host_ips = p.host_ips;
+    }
+    if keys.contains("podIPs") {
+        cur.pod_ips = p.pod_ips;
+    }
+    if keys.contains("initContainerStatuses") {
+        cur.init_container_statuses = p.init_container_statuses;
+    }
+    if keys.contains("containerStatuses") {
+        cur.container_statuses = p.container_statuses;
+    }
+    if keys.contains("ephemeralContainerStatuses") {
+        cur.ephemeral_container_statuses = p.ephemeral_container_statuses;
+    }
+    if keys.contains("allocatedResources") {
+        cur.allocated_resources = p.allocated_resources;
+    }
+    if keys.contains("resources") {
+        cur.resources = p.resources;
+    }
+    if keys.contains("resourceClaimStatuses") {
+        cur.resource_claim_statuses = p.resource_claim_statuses;
+    }
+    if keys.contains("extendedResourceClaimStatus") {
+        cur.extended_resource_claim_status = p.extended_resource_claim_status;
+    }
+    if keys.contains("nodeAllocatableResourceClaimStatuses") {
+        cur.node_allocatable_resource_claim_statuses = p.node_allocatable_resource_claim_statuses;
+    }
+    if keys.contains("volumeHealth") {
+        cur.volume_health = p.volume_health;
+    }
+    if keys.contains("conditions") {
+        if patch_type == PatchType::StrategicMergePatch {
+            for nc in p.conditions {
+                if let Some(slot) = cur.conditions.iter_mut().find(|c| c.type_ == nc.type_) {
+                    *slot = nc;
+                } else {
+                    cur.conditions.push(nc);
+                }
+            }
+        } else {
+            cur.conditions = p.conditions;
+        }
+    }
 }
 
 fn op_update<T: FakeKind>(
@@ -692,6 +1073,28 @@ impl FakeApiServer {
             .iter()
             .filter(|c| c.verb == verb && c.resource == resource)
             .count()
+    }
+
+    /// Total request body bytes sent for calls matching `verb` / `resource`.
+    #[must_use]
+    pub fn request_bytes(&self, verb: FakeVerb, resource: &str) -> usize {
+        lock(&self.inner.state)
+            .request_bytes
+            .iter()
+            .filter(|(v, r, _)| *v == verb && r == resource)
+            .map(|(_, _, n)| *n)
+            .sum()
+    }
+
+    /// Request body bytes of the most recent call matching `verb` / `resource`.
+    #[must_use]
+    pub fn last_request_bytes(&self, verb: FakeVerb, resource: &str) -> Option<usize> {
+        lock(&self.inner.state)
+            .request_bytes
+            .iter()
+            .rev()
+            .find(|(v, r, _)| *v == verb && r == resource)
+            .map(|(_, _, n)| *n)
     }
 
     /// Current global `resourceVersion`.
@@ -960,9 +1363,14 @@ impl RkClient for FakeApiServer {
     ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
         let res = collection.gvr.resource.as_str();
         let now = self.now();
+        let len = body.as_slice().len();
         let out = self
             .begin(FakeVerb::Create, res, &ns_of(&collection.namespace), "")
-            .and_then(|mut st| dispatch!(res, op_create, &mut st, now, collection, &body));
+            .and_then(|mut st| {
+                st.request_bytes
+                    .push((FakeVerb::Create, res.to_owned(), len));
+                dispatch!(res, op_create, &mut st, now, collection, &body)
+            });
         ready(out)
     }
 
@@ -974,6 +1382,7 @@ impl RkClient for FakeApiServer {
         _opts: &UpdateOptions,
     ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
         let res = target.gvr.resource.as_str();
+        let len = body.as_slice().len();
         let out = self
             .begin(
                 FakeVerb::Update,
@@ -981,13 +1390,15 @@ impl RkClient for FakeApiServer {
                 &ns_of(&target.namespace),
                 &target.name,
             )
-            .and_then(|mut st| dispatch!(res, op_update, &mut st, target, &body, false));
+            .and_then(|mut st| {
+                st.request_bytes
+                    .push((FakeVerb::Update, res.to_owned(), len));
+                dispatch!(res, op_update, &mut st, target, &body, false)
+            });
         ready(out)
     }
 
-    /// Only `events` accept a merge / strategic-merge patch, and only of the scalar
-    /// fields the kubelet's event correlator updates (`count`, `lastTimestamp`,
-    /// `message`); every other resource or patch type is refused.
+    /// Supports merge / strategic-merge patches for `events` and `leases`.
     fn patch(
         &self,
         _ctx: &RequestContext,
@@ -996,6 +1407,7 @@ impl RkClient for FakeApiServer {
         _opts: &PatchOptions,
     ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
         let res = target.gvr.resource.as_str();
+        let len = patch.bytes.len();
         let out = self
             .begin(
                 FakeVerb::Patch,
@@ -1004,14 +1416,20 @@ impl RkClient for FakeApiServer {
                 &target.name,
             )
             .and_then(|mut st| {
+                st.request_bytes
+                    .push((FakeVerb::Patch, res.to_owned(), len));
                 let merge = matches!(
                     patch.patch_type,
                     PatchType::MergePatch | PatchType::StrategicMergePatch
                 );
-                if res != "events" || !merge {
+                if !merge {
                     return Err(unsupported(res, "patch"));
                 }
-                op_patch_event(&mut st, target, &patch)
+                match res {
+                    "events" => op_patch_event(&mut st, target, &patch),
+                    "leases" => op_patch_lease(&mut st, target, &patch),
+                    _ => Err(unsupported(res, "patch")),
+                }
             });
         ready(out)
     }
@@ -1095,6 +1513,7 @@ impl RkClient for FakeApiServer {
         _opts: &UpdateOptions,
     ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
         let res = target.gvr.resource.as_str();
+        let len = body.as_slice().len();
         let out = if *subresource == Subresource::Status {
             self.begin(
                 FakeVerb::UpdateStatus,
@@ -1102,7 +1521,11 @@ impl RkClient for FakeApiServer {
                 &ns_of(&target.namespace),
                 &target.name,
             )
-            .and_then(|mut st| dispatch!(res, op_update, &mut st, target, &body, true))
+            .and_then(|mut st| {
+                st.request_bytes
+                    .push((FakeVerb::UpdateStatus, res.to_owned(), len));
+                dispatch!(res, op_update, &mut st, target, &body, true)
+            })
         } else {
             Err(unsupported(res, subresource.as_str()))
         };
@@ -1113,11 +1536,39 @@ impl RkClient for FakeApiServer {
         &self,
         _ctx: &RequestContext,
         target: &ObjectRef,
-        _subresource: &Subresource,
-        _patch: PatchBody,
+        subresource: &Subresource,
+        patch: PatchBody,
         _opts: &PatchOptions,
     ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
-        ready(Err(unsupported(&target.gvr.resource, "patch subresource")))
+        let res = target.gvr.resource.as_str();
+        let len = patch.bytes.len();
+        let out = if *subresource == Subresource::Status {
+            self.begin(
+                FakeVerb::PatchStatus,
+                res,
+                &ns_of(&target.namespace),
+                &target.name,
+            )
+            .and_then(|mut st| {
+                st.request_bytes
+                    .push((FakeVerb::PatchStatus, res.to_owned(), len));
+                let merge = matches!(
+                    patch.patch_type,
+                    PatchType::MergePatch | PatchType::StrategicMergePatch
+                );
+                if !merge {
+                    return Err(unsupported(res, "patch subresource"));
+                }
+                match res {
+                    "nodes" => op_patch_node_status(&mut st, target, &patch),
+                    "pods" => op_patch_pod_status(&mut st, target, &patch),
+                    _ => Err(unsupported(res, "patch subresource")),
+                }
+            })
+        } else {
+            Err(unsupported(res, subresource.as_str()))
+        };
+        ready(out)
     }
 
     fn create_subresource(

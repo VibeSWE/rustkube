@@ -30,15 +30,18 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 use std::time::Duration;
 
-use rk_api_core::Pod;
+use rk_api_core::{PersistentVolume, PersistentVolumeClaim, Pod};
 use rk_api_meta::ObjectMeta;
-use rk_client_api::{GetOptions, NamespaceScope, RequestContext, RkClient, UpdateOptions};
+use rk_client_api::{
+    GetOptions, NamespaceScope, PatchBody, PatchOptions, RequestContext, RkClient,
+};
 use rk_informer::InformerEvent;
 use rk_scheduler_core::{ExtVerdict, FailReason, NodeExtension, NodeId};
 use rk_volume_binding::{
-    BindPlan, BindingCheck, ConflictReasons, NodeView, PodClaims, PodVolumes, ProvisionLatch,
-    VolumeBinder, check_bound_claim, check_provisioned_claim, check_static_binding, claim_class,
-    claim_wants_default_class, pv_class,
+    ANN_BOUND_BY_CONTROLLER, ANN_SELECTED_NODE, BindPlan, BindingCheck, ConflictReasons, NodeView,
+    PodClaims, PodVolumes, ProvisionLatch, VolumeBinder, annotation, check_bound_claim,
+    check_provisioned_claim, check_static_binding, claim_class, claim_wants_default_class,
+    pv_class,
 };
 
 use crate::objects::{
@@ -452,12 +455,107 @@ fn prebind_err(what: &str, err: &rk_client_api::ClientError) -> String {
 /// atomically, this quorum re-check closes the Reserve-to-PreBind window down
 /// to the single PV `PUT` round-trip while keeping the PV write
 /// `resourceVersion`-preconditioned.
+/// Writes a JSON string literal (RFC 8259) into `out`.
+fn write_json_str(s: &str, out: &mut Vec<u8>) {
+    out.push(b'"');
+    for b in s.bytes() {
+        match b {
+            b'"' => out.extend_from_slice(br#"\""#),
+            b'\\' => out.extend_from_slice(br"\\"),
+            b'\n' => out.extend_from_slice(br"\n"),
+            b'\r' => out.extend_from_slice(br"\r"),
+            b'\t' => out.extend_from_slice(br"\t"),
+            0x00..=0x1f => {
+                const HEX: &[u8; 16] = b"0123456789abcdef";
+                out.extend_from_slice(br"\u00");
+                out.push(HEX[usize::from(b >> 4)]);
+                out.push(HEX[usize::from(b & 0x0f)]);
+            }
+            _ => out.push(b),
+        }
+    }
+    out.push(b'"');
+}
+
+/// Appends `"resourceVersion"` and `"uid"` preconditions (each when non-empty)
+/// into an open JSON `metadata` object, returning whether any field was written.
+fn write_meta_preconditions(meta: &ObjectMeta, out: &mut Vec<u8>) -> bool {
+    let mut any = false;
+    if !meta.resource_version.is_empty() {
+        out.extend_from_slice(br#""resourceVersion":"#);
+        write_json_str(&meta.resource_version, out);
+        any = true;
+    }
+    if !meta.uid.is_empty() {
+        if any {
+            out.push(b',');
+        }
+        out.extend_from_slice(br#""uid":"#);
+        write_json_str(&meta.uid, out);
+        any = true;
+    }
+    any
+}
+
+/// Targeted RFC 7386 Merge Patch persisting `spec.claimRef` and the optional
+/// `pv.kubernetes.io/bound-by-controller` annotation on a `PersistentVolume`,
+/// guarded by `metadata.resourceVersion` + `metadata.uid`.
+fn pv_bind_patch(pv: &PersistentVolume) -> Result<Vec<u8>, String> {
+    let mut out = Vec::with_capacity(256);
+    out.extend_from_slice(br#"{"metadata":{"#);
+    let mut any_meta = write_meta_preconditions(&pv.metadata, &mut out);
+    if let Some(val) = annotation(&pv.metadata, ANN_BOUND_BY_CONTROLLER) {
+        if any_meta {
+            out.push(b',');
+        }
+        out.extend_from_slice(br#""annotations":{"#);
+        write_json_str(ANN_BOUND_BY_CONTROLLER, &mut out);
+        out.push(b':');
+        write_json_str(val, &mut out);
+        out.push(b'}');
+        any_meta = true;
+    }
+    let _ = any_meta;
+    out.push(b'}');
+    if let Some(cref) = pv.spec.claim_ref.as_deref() {
+        let mut cref_json = Vec::new();
+        rk_wire::encode_json(cref, &mut cref_json)
+            .map_err(|e| format!("encode claimRef patch: {e}"))?;
+        out.extend_from_slice(br#","spec":{"claimRef":"#);
+        out.extend_from_slice(&cref_json);
+        out.push(b'}');
+    }
+    out.push(b'}');
+    Ok(out)
+}
+
+/// Targeted RFC 7386 Merge Patch persisting `volume.kubernetes.io/selected-node`
+/// on a `PersistentVolumeClaim`, guarded by `metadata.resourceVersion` +
+/// `metadata.uid`.
+fn pvc_selected_node_patch(pvc: &PersistentVolumeClaim) -> Vec<u8> {
+    let mut out = Vec::with_capacity(192);
+    out.extend_from_slice(br#"{"metadata":{"#);
+    let any_meta = write_meta_preconditions(&pvc.metadata, &mut out);
+    if let Some(node) = annotation(&pvc.metadata, ANN_SELECTED_NODE) {
+        if any_meta {
+            out.push(b',');
+        }
+        out.extend_from_slice(br#""annotations":{"#);
+        write_json_str(ANN_SELECTED_NODE, &mut out);
+        out.push(b':');
+        write_json_str(node, &mut out);
+        out.push(b'}');
+    }
+    out.extend_from_slice(br"}}");
+    out
+}
+
 async fn write_plan<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
     plan: &BindPlan,
 ) -> Result<(Vec<PvObject>, Vec<PvcObject>), String> {
-    let opts = UpdateOptions::default();
+    let opts = PatchOptions::default();
     let mut pvs = Vec::with_capacity(plan.static_bindings.len());
     for b in &plan.static_bindings {
         if !b.owned {
@@ -496,8 +594,15 @@ async fn write_plan<C: RkClient>(
                 m.namespace, m.name, live_pvc.0.spec.storage_class_name, b.pv.metadata.name, pv_sc
             ));
         }
+        let patch = pv_bind_patch(&b.pv)?;
         let out = client
-            .update_typed(ctx, &PvObject(b.pv.clone()), &opts)
+            .patch_typed::<PvObject>(
+                ctx,
+                NamespaceScope::cluster(),
+                &b.pv.metadata.name,
+                PatchBody::merge_patch(patch),
+                &opts,
+            )
             .await
             .map_err(|e| prebind_err(&format!("update pv {:?}", b.pv.metadata.name), &e))?;
         pvs.push(out);
@@ -529,8 +634,15 @@ async fn write_plan<C: RkClient>(
                 m.namespace, m.name
             ));
         }
+        let patch = pvc_selected_node_patch(&p.pvc);
         let out = client
-            .update_typed(ctx, &PvcObject(p.pvc.clone()), &opts)
+            .patch_typed::<PvcObject>(
+                ctx,
+                NamespaceScope::namespaced(m.namespace.clone()),
+                &m.name,
+                PatchBody::merge_patch(patch),
+                &opts,
+            )
             .await
             .map_err(|e| prebind_err(&format!("update pvc {:?}", p.pvc.metadata.name), &e))?;
         pvcs.push(out);
@@ -1152,5 +1264,88 @@ mod tests {
                 live_pv.0.spec.claim_ref
             );
         }
+    }
+
+    #[allow(clippy::unwrap_used)]
+    #[test]
+    fn volume_prebind_patches_preserve_cas_and_reduce_payload_over_60_percent() {
+        use rk_api_core::{PersistentVolume, PersistentVolumeClaim};
+        use rk_api_meta::{FieldsV1, ManagedFieldsEntry, ObjectMeta, Quantity};
+        use rk_volume_binding::{ANN_SELECTED_NODE, bind_volume_to_claim, set_annotation};
+
+        let managed: Vec<ManagedFieldsEntry> = (0..6)
+            .map(|i| ManagedFieldsEntry {
+                manager: format!("kube-controller-manager-{i}"),
+                operation: "Update".to_owned(),
+                api_version: "v1".to_owned(),
+                fields_type: "FieldsV1".to_owned(),
+                fields_v1: Some(FieldsV1::new(
+                    br#"{"f:metadata":{"f:annotations":{},"f:labels":{}},"f:spec":{"f:accessModes":{},"f:capacity":{}}}"#.to_vec(),
+                )),
+                ..ManagedFieldsEntry::default()
+            })
+            .collect();
+
+        let mut pv = PersistentVolume {
+            metadata: ObjectMeta {
+                name: "pv-fast-01".to_owned(),
+                uid: "uid-pv-1".to_owned(),
+                resource_version: "42".to_owned(),
+                managed_fields: managed.clone(),
+                ..ObjectMeta::default()
+            },
+            ..PersistentVolume::default()
+        };
+        pv.spec.capacity = Some(BTreeMap::from([(
+            "storage".to_owned(),
+            "100Gi".parse::<Quantity>().unwrap(),
+        )]));
+        pv.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+        pv.spec.storage_class_name = "fast-ssd".to_owned();
+
+        let mut pvc = PersistentVolumeClaim {
+            metadata: ObjectMeta {
+                namespace: "prod".to_owned(),
+                name: "data-0".to_owned(),
+                uid: "uid-pvc-1".to_owned(),
+                resource_version: "77".to_owned(),
+                managed_fields: managed,
+                ..ObjectMeta::default()
+            },
+            ..PersistentVolumeClaim::default()
+        };
+        pvc.spec.access_modes = vec!["ReadWriteOnce".to_owned()];
+        pvc.spec.storage_class_name = Some("fast-ssd".to_owned());
+
+        let (bound_pv, _) = bind_volume_to_claim(&pv, &pvc);
+        let mut full_pv = Vec::new();
+        rk_wire::encode_json(&bound_pv, &mut full_pv).unwrap();
+        let pv_patch = pv_bind_patch(&bound_pv).unwrap();
+        let pv_patch_str = core::str::from_utf8(&pv_patch).unwrap();
+        assert!(pv_patch_str.contains(r#""resourceVersion":"42""#));
+        assert!(pv_patch_str.contains(r#""uid":"uid-pv-1""#));
+        assert!(pv_patch_str.contains(r#""claimRef""#));
+        assert!(
+            pv_patch.len() * 100 <= full_pv.len() * 40,
+            "PV bind patch ({}B) must be <=40% of full PUT ({}B)",
+            pv_patch.len(),
+            full_pv.len()
+        );
+
+        let mut selected_pvc = pvc;
+        set_annotation(&mut selected_pvc.metadata, ANN_SELECTED_NODE, "worker-01");
+        let mut full_pvc = Vec::new();
+        rk_wire::encode_json(&selected_pvc, &mut full_pvc).unwrap();
+        let pvc_patch = pvc_selected_node_patch(&selected_pvc);
+        let pvc_patch_str = core::str::from_utf8(&pvc_patch).unwrap();
+        assert!(pvc_patch_str.contains(r#""resourceVersion":"77""#));
+        assert!(pvc_patch_str.contains(r#""uid":"uid-pvc-1""#));
+        assert!(pvc_patch_str.contains("worker-01"));
+        assert!(
+            pvc_patch.len() * 100 <= full_pvc.len() * 40,
+            "PVC selected-node patch ({}B) must be <=40% of full PUT ({}B)",
+            pvc_patch.len(),
+            full_pvc.len()
+        );
     }
 }

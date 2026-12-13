@@ -58,7 +58,8 @@ use rk_api_core::Pod;
 use rk_api_meta::Time;
 use rk_api_meta::wellknown::{Format, Quantity};
 use rk_client_api::{
-    GetOptions, GroupVersionResource, ObjectRef, RkClient, Subresource, UpdateOptions,
+    GetOptions, GroupVersionResource, NamespaceScope, ObjectRef, PatchBody, PatchOptions, RkClient,
+    Subresource, UpdateOptions,
 };
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
@@ -69,6 +70,7 @@ use rk_meta_soa::LabelSelector as Selector;
 
 use self::metrics::{MetricsClient, Nanos, go_label_selector, label_selector_as_selector};
 use self::replica_calculator::{DEFAULT_TOLERANCE, ReplicaCalculator, Tolerances};
+use crate::patch::status_diff_patch_bytes;
 use crate::registry::ResourceRegistry;
 use crate::resource::Kube;
 use crate::util::{ControllerContext, client_err, is_conflict, object_ref};
@@ -162,6 +164,16 @@ pub trait ScaleControl: Send + Sync {
         &self,
         hpa: &HorizontalPodAutoscaler,
     ) -> impl Future<Output = Result<(), ControllerError>> + Send;
+
+    /// `PATCH horizontalpodautoscalers/<name>/status` with only the diff from
+    /// `old` (defaults to [`Self::update_status`] for in-memory test fakes).
+    fn update_status_diff(
+        &self,
+        _old: &HorizontalPodAutoscalerStatus,
+        hpa: &HorizontalPodAutoscaler,
+    ) -> impl Future<Output = Result<(), ControllerError>> + Send {
+        self.update_status(hpa)
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1397,7 +1409,7 @@ impl<M: MetricsClient> Horizontal<M> {
         if *old == hpa.status {
             return Ok(());
         }
-        control.update_status(hpa).await.map_err(|e| {
+        control.update_status_diff(old, hpa).await.map_err(|e| {
             warn(events, "FailedUpdateStatus", e.to_string());
             format!("failed to update status for {}: {e}", hpa.metadata.name)
         })
@@ -1979,6 +1991,25 @@ where
                 &self.ctx.request,
                 &Kube::new(hpa.clone()),
                 &UpdateOptions::default(),
+            )
+            .await
+            .map(|_| ())
+    }
+
+    async fn update_status_diff(
+        &self,
+        old: &HorizontalPodAutoscalerStatus,
+        hpa: &HorizontalPodAutoscaler,
+    ) -> Result<(), ControllerError> {
+        let bytes = status_diff_patch_bytes(&hpa.metadata, old, &hpa.status, None)?;
+        self.ctx
+            .sink
+            .patch_status::<HpaObj>(
+                &self.ctx.request,
+                NamespaceScope::namespaced(hpa.metadata.namespace.clone()),
+                &hpa.metadata.name,
+                PatchBody::merge_patch(bytes),
+                &PatchOptions::default(),
             )
             .await
             .map(|_| ())

@@ -44,6 +44,7 @@
 use core::convert::Infallible;
 use core::pin::Pin;
 use core::task::{Context, Poll};
+use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
@@ -71,6 +72,7 @@ use crate::auth::{
 };
 use crate::compaction::{CompactionConfig, CompactionHooks, CompactionStats, run_compaction_loop};
 use crate::error::ApiError;
+use crate::httpcache::ContentEncoding;
 use crate::node_proxy::{NodeProxy, ProxyRoute};
 use crate::pipeline::ApiPipeline;
 use crate::rest::{RestReply, RestRequest, RestResponse, WatchOut, WatchResponse, error_response};
@@ -161,6 +163,14 @@ pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 pub const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
 /// Per-watch frame buffer.
 const WATCH_BUFFER: usize = 64;
+/// Streaming zstd compression level for watch streams (low latency, high throughput).
+const WATCH_ZSTD_LEVEL: i32 = 1;
+/// Bounded sliding window log (`2^16 = 64 KiB`) per zstd watch stream.
+const WATCH_ZSTD_WINDOW_LOG: u32 = 16;
+/// Maximum zstd window log (`2^23 = 8 MiB`) accepted on incoming request bodies.
+const MAX_REQUEST_ZSTD_WINDOW_LOG: u32 = 23;
+/// Scratch buffer capacity threshold above which buffers are shrunk (64 KiB).
+const WATCH_SCRATCH_SHRINK_BYTES: usize = 64 * 1024;
 
 /// Server TLS material.
 #[derive(Debug)]
@@ -762,7 +772,66 @@ fn build(r: RestResponse, head: bool) -> Response<ResBody> {
     resp
 }
 
+fn parse_request_content_encoding(raw: &str) -> Result<ContentEncoding, ApiError> {
+    let mut coding: Option<ContentEncoding> = None;
+    for part in raw.split(',') {
+        let tok = part.trim();
+        if tok.is_empty() || tok.eq_ignore_ascii_case("identity") {
+            continue;
+        }
+        if coding.is_some() {
+            return Err(unsupported_content_encoding(raw));
+        }
+        if tok.eq_ignore_ascii_case("zstd") {
+            coding = Some(ContentEncoding::Zstd);
+        } else if tok.eq_ignore_ascii_case("gzip") || tok.eq_ignore_ascii_case("x-gzip") {
+            coding = Some(ContentEncoding::Gzip);
+        } else {
+            return Err(unsupported_content_encoding(tok));
+        }
+    }
+    Ok(coding.unwrap_or(ContentEncoding::Identity))
+}
+
+fn decompress_request_body(
+    raw: Bytes,
+    encoding: ContentEncoding,
+    max_bytes: usize,
+) -> Result<Bytes, ApiError> {
+    if encoding == ContentEncoding::Identity || raw.is_empty() {
+        return Ok(raw);
+    }
+    let cap = u64::try_from(max_bytes)
+        .unwrap_or(u64::MAX)
+        .saturating_add(1);
+    let mut out = Vec::with_capacity(raw.len().min(max_bytes));
+    match encoding {
+        ContentEncoding::Identity => return Ok(raw),
+        ContentEncoding::Zstd => {
+            let mut dec = zstd::stream::read::Decoder::new(raw.as_ref())
+                .map_err(|e| ApiError::bad_request(format!("invalid zstd request body: {e}")))?;
+            dec.window_log_max(MAX_REQUEST_ZSTD_WINDOW_LOG)
+                .map_err(|e| ApiError::bad_request(format!("invalid zstd request body: {e}")))?;
+            dec.take(cap)
+                .read_to_end(&mut out)
+                .map_err(|e| ApiError::bad_request(format!("invalid zstd request body: {e}")))?;
+        }
+        ContentEncoding::Gzip => {
+            let dec = flate2::read::MultiGzDecoder::new(raw.as_ref());
+            dec.take(cap)
+                .read_to_end(&mut out)
+                .map_err(|e| ApiError::bad_request(format!("invalid gzip request body: {e}")))?;
+        }
+    }
+    if out.len() > max_bytes {
+        return Err(too_large());
+    }
+    Ok(Bytes::from(out))
+}
+
 async fn read_body(req: Request<Incoming>, timeout: Duration) -> Result<Bytes, ApiError> {
+    let content_encoding = header_list(&req, &http::header::CONTENT_ENCODING);
+    let encoding = parse_request_content_encoding(&content_encoding)?;
     let declared = req
         .headers()
         .get(CONTENT_LENGTH)
@@ -771,24 +840,37 @@ async fn read_body(req: Request<Incoming>, timeout: Duration) -> Result<Bytes, A
     if declared.is_some_and(|n| n > MAX_BODY_BYTES) {
         return Err(too_large());
     }
-    match tokio::time::timeout(
+    let raw = match tokio::time::timeout(
         timeout,
         Limited::new(req.into_body(), MAX_BODY_BYTES).collect(),
     )
     .await
     {
-        Ok(Ok(c)) => Ok(c.to_bytes()),
+        Ok(Ok(c)) => c.to_bytes(),
         Ok(Err(e))
             if e.downcast_ref::<http_body_util::LengthLimitError>()
                 .is_some() =>
         {
-            Err(too_large())
+            return Err(too_large());
         }
-        Ok(Err(e)) => Err(ApiError::bad_request(format!(
-            "error reading request body: {e}"
-        ))),
-        Err(_elapsed) => Err(body_timeout()),
-    }
+        Ok(Err(e)) => {
+            return Err(ApiError::bad_request(format!(
+                "error reading request body: {e}"
+            )));
+        }
+        Err(_elapsed) => return Err(body_timeout()),
+    };
+    decompress_request_body(raw, encoding, MAX_BODY_BYTES)
+}
+
+#[cold]
+#[inline(never)]
+fn unsupported_content_encoding(encoding: &str) -> ApiError {
+    ApiError::from_status(rk_api_meta::Status::failure(
+        415,
+        "UnsupportedMediaType",
+        format!("unsupported request Content-Encoding: {encoding}"),
+    ))
 }
 
 #[cold]
@@ -1176,11 +1258,23 @@ where
         // only its headers are sent, so no DATA frame is ever emitted.
         RestReply::Watch(w) if meta.head => {
             permit.finish_watch_init();
-            let mut resp = watch_headers(w.content_type, &w.warnings, ResBody::Empty);
+            let mut resp = match crate::httpcache::negotiate_watch_encoding(meta.accept_encoding) {
+                Some(enc) => watch_headers(w.content_type, enc, &w.warnings, ResBody::Empty),
+                None => watch_not_acceptable(meta.accept, true),
+            };
             permit.write_http_headers(resp.headers_mut());
             resp
         }
-        RestReply::Watch(w) => stream_watch(w, shared, permit),
+        RestReply::Watch(w) => {
+            if let Some(enc) = crate::httpcache::negotiate_watch_encoding(meta.accept_encoding) {
+                stream_watch(w, enc, shared, permit)
+            } else {
+                permit.finish_watch_init();
+                let mut resp = watch_not_acceptable(meta.accept, false);
+                permit.write_http_headers(resp.headers_mut());
+                resp
+            }
+        }
     };
     (resp, dry_run)
 }
@@ -1242,13 +1336,120 @@ where
     resp
 }
 
+#[cold]
+#[inline(never)]
+fn watch_not_acceptable(accept: &str, head: bool) -> Response<ResBody> {
+    let mut r = error_response(
+        accept,
+        &ApiError::from_status(rk_api_meta::Status::failure(
+            406,
+            "NotAcceptable",
+            "none of the requested content-codings are supported",
+        )),
+    );
+    r.headers.push(("Vary", "Accept-Encoding".to_owned()));
+    build(r, head)
+}
+
+/// Stateful per-watch streaming compressor with bounded sliding window and
+/// immediate per-event flush so watch delivery latency stays sub-millisecond.
+enum WatchCompressor {
+    Identity,
+    Zstd(Box<zstd::stream::write::Encoder<'static, Vec<u8>>>),
+    Gzip(Box<flate2::write::GzEncoder<Vec<u8>>>),
+}
+
+impl WatchCompressor {
+    fn new(encoding: ContentEncoding) -> (Self, ContentEncoding) {
+        match encoding {
+            ContentEncoding::Identity => (Self::Identity, ContentEncoding::Identity),
+            ContentEncoding::Zstd => {
+                match zstd::stream::write::Encoder::new(Vec::with_capacity(4096), WATCH_ZSTD_LEVEL)
+                    .and_then(|mut enc| {
+                        enc.window_log(WATCH_ZSTD_WINDOW_LOG)?;
+                        Ok(enc)
+                    }) {
+                    Ok(enc) => (Self::Zstd(Box::new(enc)), ContentEncoding::Zstd),
+                    Err(_) => (Self::Identity, ContentEncoding::Identity),
+                }
+            }
+            ContentEncoding::Gzip => (
+                Self::Gzip(Box::new(flate2::write::GzEncoder::new(
+                    Vec::with_capacity(4096),
+                    flate2::Compression::fast(),
+                ))),
+                ContentEncoding::Gzip,
+            ),
+        }
+    }
+
+    fn compress_and_flush(&mut self, raw: &[u8]) -> Option<Bytes> {
+        match self {
+            Self::Identity => Some(Bytes::copy_from_slice(raw)),
+            Self::Zstd(enc) => {
+                enc.write_all(raw).ok()?;
+                enc.flush().ok()?;
+                let out = enc.get_mut();
+                let chunk = Bytes::copy_from_slice(out);
+                out.clear();
+                if out.capacity() > WATCH_SCRATCH_SHRINK_BYTES {
+                    *out = Vec::new();
+                }
+                Some(chunk)
+            }
+            Self::Gzip(enc) => {
+                enc.write_all(raw).ok()?;
+                enc.flush().ok()?;
+                let out = enc.get_mut();
+                let chunk = Bytes::copy_from_slice(out);
+                out.clear();
+                if out.capacity() > WATCH_SCRATCH_SHRINK_BYTES {
+                    *out = Vec::new();
+                }
+                Some(chunk)
+            }
+        }
+    }
+
+    fn finish_with_final(self, raw: &[u8]) -> Option<Bytes> {
+        match self {
+            Self::Identity => Some(Bytes::copy_from_slice(raw)),
+            Self::Zstd(mut enc) => {
+                enc.write_all(raw).ok()?;
+                let out = enc.finish().ok()?;
+                (!out.is_empty()).then(|| Bytes::from(out))
+            }
+            Self::Gzip(mut enc) => {
+                enc.write_all(raw).ok()?;
+                let out = enc.finish().ok()?;
+                (!out.is_empty()).then(|| Bytes::from(out))
+            }
+        }
+    }
+
+    fn finish(self) -> Option<Bytes> {
+        match self {
+            Self::Identity => None,
+            Self::Zstd(enc) => enc.finish().ok().filter(|v| !v.is_empty()).map(Bytes::from),
+            Self::Gzip(enc) => enc.finish().ok().filter(|v| !v.is_empty()).map(Bytes::from),
+        }
+    }
+}
+
 fn stream_watch<S: KvStore>(
     w: WatchResponse,
+    encoding: ContentEncoding,
     shared: &Shared<S>,
     permit: Permit,
 ) -> Response<ResBody> {
+    let (compressor, active_encoding) = WatchCompressor::new(encoding);
     let (tx, rx) = mpsc::channel(WATCH_BUFFER);
-    let mut resp = watch_headers(w.content_type, &w.warnings, ResBody::Stream(rx));
+    let mut resp = watch_headers(
+        w.content_type,
+        active_encoding,
+        &w.warnings,
+        ResBody::Stream(rx),
+    );
     permit.write_http_headers(resp.headers_mut());
     let init_permit = if w.stream.initial_events_done() {
         permit.finish_watch_init();
@@ -1259,6 +1460,7 @@ fn stream_watch<S: KvStore>(
     let pipeline = Arc::clone(&shared.pipeline);
     tokio::spawn(pump(
         w,
+        compressor,
         tx,
         move || pipeline.store().watch_progress_revision(),
         shared.bookmark_interval,
@@ -1271,7 +1473,12 @@ fn stream_watch<S: KvStore>(
 /// A `200` watch response carrying `body` (the event stream, or nothing
 /// for `HEAD`) and the request's `Warning` headers (e.g. a deprecated
 /// custom resource version).
-fn watch_headers(ct: &'static str, warnings: &[String], body: ResBody) -> Response<ResBody> {
+fn watch_headers(
+    ct: &'static str,
+    encoding: ContentEncoding,
+    warnings: &[String],
+    body: ResBody,
+) -> Response<ResBody> {
     let mut resp = Response::new(body);
     resp.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static(ct));
@@ -1279,6 +1486,14 @@ fn watch_headers(ct: &'static str, warnings: &[String], body: ResBody) -> Respon
         http::header::CACHE_CONTROL,
         HeaderValue::from_static("no-cache, private"),
     );
+    if let Some(ce) = encoding.header_value() {
+        resp.headers_mut()
+            .insert(http::header::CONTENT_ENCODING, HeaderValue::from_static(ce));
+        resp.headers_mut().insert(
+            http::header::VARY,
+            HeaderValue::from_static("Accept-Encoding"),
+        );
+    }
     for w in warnings.iter().take(rk_wire::json::MAX_FIELD_DIAGNOSTICS) {
         if let Some(v) = warning_value(w) {
             resp.headers_mut().append(http::header::WARNING, v);
@@ -1344,8 +1559,57 @@ fn release_init_permit(init_permit: &mut Option<Permit>) {
     }
 }
 
+fn encode_watch_chunk(
+    format: WireFormat,
+    ev: &WatchOut,
+    terminal: bool,
+    raw_buf: &mut Vec<u8>,
+    comp: &mut Option<WatchCompressor>,
+) -> Option<Bytes> {
+    raw_buf.clear();
+    raw_buf.reserve(ev.body.len() + 32);
+    if !frame(format, ev, raw_buf) {
+        return None;
+    }
+    let chunk = if terminal {
+        comp.take()?.finish_with_final(raw_buf)
+    } else {
+        comp.as_mut()?.compress_and_flush(raw_buf)
+    };
+    if raw_buf.capacity() > WATCH_SCRATCH_SHRINK_BYTES {
+        *raw_buf = Vec::new();
+    }
+    chunk
+}
+
+async fn flush_watch_trailer(
+    comp: Option<WatchCompressor>,
+    tx: &mpsc::Sender<Bytes>,
+    stop: &mut watch::Receiver<Option<Instant>>,
+) {
+    let Some(c) = comp else {
+        return;
+    };
+    if tx.is_closed() {
+        return;
+    }
+    let Some(trailer) = c.finish() else {
+        return;
+    };
+    if let Err(mpsc::error::TrySendError::Full(trailer)) = tx.try_send(trailer) {
+        let flush_timeout = tokio::time::sleep(Duration::from_millis(100));
+        tokio::pin!(flush_timeout);
+        tokio::select! {
+            _ = tx.send(trailer) => {}
+            () = &mut flush_timeout => {}
+            _ = stopped(stop) => {}
+        }
+    }
+}
+
 async fn pump(
     mut w: WatchResponse,
+    compressor: WatchCompressor,
     tx: mpsc::Sender<Bytes>,
     progress: impl Fn() -> Revision + Send + 'static,
     every: Duration,
@@ -1362,6 +1626,8 @@ async fn pump(
     let mut next_bm = next_bookmark_time(start, deadline_at, every);
     let bm_sleep = tokio::time::sleep_until(next_bm.unwrap_or(start));
     tokio::pin!(bm_sleep);
+    let mut raw_buf = Vec::new();
+    let mut comp = Some(compressor);
     loop {
         let step = tokio::select! {
             ev = core::future::poll_fn(|cx| {
@@ -1422,12 +1688,12 @@ async fn pump(
         if !initial_end && w.stream.initial_events_done() {
             release_init_permit(&mut init_permit);
         }
-        let mut buf = Vec::with_capacity(ev.body.len() + 32);
-        if !frame(w.format, &ev, &mut buf) {
+        let Some(chunk) = encode_watch_chunk(w.format, &ev, terminal, &mut raw_buf, &mut comp)
+        else {
             break;
-        }
+        };
         let sent = tokio::select! {
-            r = tx.send(Bytes::from(buf)) => r.is_ok(),
+            r = tx.send(chunk) => r.is_ok(),
             () = &mut deadline, if timer_armed && has_deadline => false,
             _ = stopped(&mut stop) => false,
         };
@@ -1438,6 +1704,7 @@ async fn pump(
             release_init_permit(&mut init_permit);
         }
     }
+    flush_watch_trailer(comp.take(), &tx, &mut stop).await;
 }
 
 #[cfg(test)]

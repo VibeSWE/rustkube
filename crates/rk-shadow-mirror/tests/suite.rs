@@ -1401,6 +1401,9 @@ async fn proxy_request(
             let mut forward_req = Request::from_parts(parts, forward_body);
             *forward_req.uri_mut() = upstream_uri;
             forward_req.headers_mut().remove(http::header::HOST);
+            forward_req
+                .headers_mut()
+                .remove(http::header::ACCEPT_ENCODING);
             let raw_client: HyperClient<HttpConnector, ProxyBody> =
                 HyperClient::builder(TokioExecutor::new()).build_http();
             return match raw_client.request(forward_req).await {
@@ -1482,6 +1485,7 @@ async fn proxy_request(
         };
         parts.headers.remove(http::header::CONTENT_LENGTH);
         parts.headers.remove(http::header::HOST);
+        parts.headers.remove(http::header::ACCEPT_ENCODING);
         let forward_body = Full::new(mutated)
             .map_err(|never: Infallible| match never {})
             .boxed();
@@ -1510,6 +1514,7 @@ async fn proxy_request(
         .expect("valid upstream uri");
     *req.uri_mut() = upstream_uri;
     req.headers_mut().remove(http::header::HOST);
+    req.headers_mut().remove(http::header::ACCEPT_ENCODING);
 
     let resp = match client.request(req).await {
         Ok(resp) => resp.map(http_body_util::BodyExt::boxed),

@@ -1519,7 +1519,7 @@ where
         let mut reply = res.unwrap_or_else(|e| RestReply::Response(error_response(req.accept, &e)));
         if !req.raw_items {
             if let RestReply::Response(resp) = &mut reply {
-                maybe_gzip_response(resp, req.accept_encoding, req.accept);
+                maybe_compress_response(resp, req.accept_encoding, req.accept);
             }
         }
         reply
@@ -1919,11 +1919,11 @@ where
         if let Some(e) = query_err {
             return Err(ApiError::wire(&e));
         }
-        // Reject unsatisfiable `Accept-Encoding` (neither `identity` nor
-        // `gzip` acceptable) before running any resource handler so mutating
+        // Reject unsatisfiable `Accept-Encoding` (none of `identity`, `zstd`,
+        // or `gzip` acceptable) before running any resource handler so mutating
         // requests (POST/PUT/PATCH/DELETE/DELETE-collection) never commit
-        // writes only to fail content-coding negotiation afterwards.
-        if !req.raw_items && verb != Verb::Watch && req.method != Method::Options {
+        // writes and watches never allocate cursors only to fail negotiation.
+        if !req.raw_items && req.method != Method::Options {
             if let Some(resp) = unacceptable_encoding_response(req.accept_encoding, req.accept) {
                 return Ok(RestReply::Response(resp));
             }
@@ -2721,48 +2721,62 @@ fn not_acceptable_encoding(accept: &str) -> RestResponse {
 }
 
 fn unacceptable_encoding_response(accept_encoding: &str, accept: &str) -> Option<RestResponse> {
-    let (can_gzip, can_identity) = crate::httpcache::encoding_acceptability(accept_encoding);
-    (!can_identity && !can_gzip).then(|| not_acceptable_encoding(accept))
+    crate::httpcache::negotiate_encoding(accept_encoding, 0, true)
+        .is_none()
+        .then(|| not_acceptable_encoding(accept))
 }
 
 /// Applies RFC 9110 §12.5.3 `Accept-Encoding` negotiation to non-cached
 /// responses:
-/// * When `identity` is rejected (`identity;q=0` or `*;q=0`) and `gzip` is
-///   also unacceptable, replaces the response with `406 Not Acceptable` and
-///   `Vary: Accept-Encoding`.
-/// * When `gzip` is acceptable and either the body is `>= 128 KiB` (upstream
+/// * When none of `identity`, `zstd`, or `gzip` are acceptable (`identity;q=0`
+///   or `*;q=0` without an accepted coding), replaces the response with
+///   `406 Not Acceptable` and `Vary: Accept-Encoding`.
+/// * When `zstd` is negotiated and either the body is `>= 1 KiB`
+///   ([`crate::httpcache::ZSTD_MIN_BYTES`]) or `identity` is rejected,
+///   compresses with `Content-Encoding: zstd` and adds `Vary: Accept-Encoding`.
+/// * When `gzip` is negotiated and either the body is `>= 128 KiB` (upstream
 ///   `defaultGzipThresholdBytes`) or `identity` is rejected, compresses with
 ///   `Content-Encoding: gzip` and adds `Vary: Accept-Encoding`.
 /// * When a large (`>= 128 KiB`) response is served with `identity`, still
-///   adds `Vary: Accept-Encoding` so caches distinguish gzip and identity
+///   adds `Vary: Accept-Encoding` so caches distinguish compressed and identity
 ///   variants.
 ///
 /// Discovery / OpenAPI responses served via [`crate::httpcache::serve`]
-/// already carry `ETag` and handle their own gzip + `Vary` + ETag suffix, so
-/// they are left untouched here.
-fn maybe_gzip_response(resp: &mut RestResponse, accept_encoding: &str, accept: &str) {
+/// already carry `ETag` and handle their own compression + `Vary` + ETag
+/// suffix, so they are left untouched here.
+fn maybe_compress_response(resp: &mut RestResponse, accept_encoding: &str, accept: &str) {
     if resp.code == 304
+        || resp.code == 204
         || resp.headers.iter().any(|(k, _)| {
             k.eq_ignore_ascii_case("Content-Encoding") || k.eq_ignore_ascii_case("ETag")
         })
     {
         return;
     }
-    let (can_gzip, can_identity) = crate::httpcache::encoding_acceptability(accept_encoding);
-    if !can_identity && !can_gzip {
+    let Some(enc) = crate::httpcache::negotiate_encoding(accept_encoding, resp.body.len(), true)
+    else {
         if resp.code == 406 && resp.is_status && vary_has_accept_encoding(resp) {
             return;
         }
         *resp = not_acceptable_encoding(accept);
         return;
-    }
-    let large = resp.body.len() >= crate::httpcache::GZIP_MIN_BYTES;
-    if can_gzip && (large || !can_identity) {
-        resp.body = crate::httpcache::gzip(&resp.body);
-        resp.headers.push(("Content-Encoding", "gzip".to_owned()));
-        ensure_vary_accept_encoding(resp);
-    } else if large {
-        ensure_vary_accept_encoding(resp);
+    };
+    match enc {
+        crate::httpcache::ContentEncoding::Zstd => {
+            resp.body = crate::httpcache::zstd_compress(&resp.body);
+            resp.headers.push(("Content-Encoding", "zstd".to_owned()));
+            ensure_vary_accept_encoding(resp);
+        }
+        crate::httpcache::ContentEncoding::Gzip => {
+            resp.body = crate::httpcache::gzip(&resp.body);
+            resp.headers.push(("Content-Encoding", "gzip".to_owned()));
+            ensure_vary_accept_encoding(resp);
+        }
+        crate::httpcache::ContentEncoding::Identity => {
+            if resp.body.len() >= crate::httpcache::GZIP_MIN_BYTES {
+                ensure_vary_accept_encoding(resp);
+            }
+        }
     }
 }
 
@@ -2955,7 +2969,7 @@ mod tests {
             body: vec![b'a'; 1024],
             ..RestResponse::default()
         };
-        maybe_gzip_response(&mut small, "gzip", "application/json");
+        maybe_compress_response(&mut small, "gzip", "application/json");
         assert!(small.headers.is_empty());
         assert_eq!(small.body.len(), 1024);
 
@@ -2966,7 +2980,7 @@ mod tests {
             body: vec![b'a'; 1024],
             ..RestResponse::default()
         };
-        maybe_gzip_response(
+        maybe_compress_response(
             &mut small_force_gz,
             "gzip, identity;q=0",
             "application/json",
@@ -2997,7 +3011,7 @@ mod tests {
                 body: vec![b'a'; 64],
                 ..RestResponse::default()
             };
-            maybe_gzip_response(&mut not_acc, bad_ae, "application/json");
+            maybe_compress_response(&mut not_acc, bad_ae, "application/json");
             assert_eq!(not_acc.code, 406, "{bad_ae}");
             assert!(not_acc.is_status, "{bad_ae}");
             assert!(
@@ -3017,7 +3031,7 @@ mod tests {
             body: payload.clone(),
             ..RestResponse::default()
         };
-        maybe_gzip_response(&mut large, "gzip", "application/json");
+        maybe_compress_response(&mut large, "gzip", "application/json");
         assert!(
             large
                 .headers
@@ -3043,7 +3057,7 @@ mod tests {
                 body: payload.clone(),
                 ..RestResponse::default()
             };
-            maybe_gzip_response(&mut refused, ae, "application/json");
+            maybe_compress_response(&mut refused, ae, "application/json");
             assert_eq!(refused.code, 200, "{ae}");
             assert!(
                 !refused
@@ -3061,5 +3075,66 @@ mod tests {
                 refused.headers
             );
         }
+    }
+
+    #[test]
+    fn maybe_zstd_respects_threshold_and_preference() {
+        // `zstd` compresses starting at 1024 bytes (`ZSTD_MIN_BYTES`), preferring
+        // `zstd` over `gzip` on ties.
+        let mut small_zstd = RestResponse {
+            code: 200,
+            content_type: "application/json",
+            body: vec![b'a'; 1024],
+            ..RestResponse::default()
+        };
+        maybe_compress_response(&mut small_zstd, "zstd, gzip", "application/json");
+        assert_eq!(small_zstd.code, 200);
+        assert!(
+            small_zstd
+                .headers
+                .iter()
+                .any(|(k, v)| *k == "Content-Encoding" && v == "zstd")
+        );
+        assert!(
+            small_zstd
+                .headers
+                .iter()
+                .any(|(k, v)| *k == "Vary" && v == "Accept-Encoding")
+        );
+        let decoded = zstd::bulk::decompress(&small_zstd.body, 4096).unwrap();
+        assert_eq!(decoded, vec![b'a'; 1024]);
+
+        // Below 1024 bytes, `zstd` stays identity unless `identity` is rejected.
+        let mut tiny_zstd = RestResponse {
+            code: 200,
+            content_type: "application/json",
+            body: vec![b'a'; 512],
+            ..RestResponse::default()
+        };
+        maybe_compress_response(&mut tiny_zstd, "zstd", "application/json");
+        assert!(tiny_zstd.headers.is_empty());
+        assert_eq!(tiny_zstd.body.len(), 512);
+
+        let mut tiny_force_zstd = RestResponse {
+            code: 200,
+            content_type: "application/json",
+            body: vec![b'a'; 512],
+            ..RestResponse::default()
+        };
+        maybe_compress_response(
+            &mut tiny_force_zstd,
+            "zstd, identity;q=0",
+            "application/json",
+        );
+        assert!(
+            tiny_force_zstd
+                .headers
+                .iter()
+                .any(|(k, v)| *k == "Content-Encoding" && v == "zstd")
+        );
+        assert_eq!(
+            zstd::bulk::decompress(&tiny_force_zstd.body, 4096).unwrap(),
+            vec![b'a'; 512]
+        );
     }
 }

@@ -28,6 +28,13 @@ use crate::rest::{RestRequest, RestResponse};
 /// (upstream `defaultGzipThresholdBytes`, 128 KiB).
 pub const GZIP_MIN_BYTES: usize = 128 * 1024;
 
+/// Bodies at least this large are zstd-compressed when the client accepts it
+/// (1 KiB: zstd framing overhead is ~10–15 bytes and compression is very fast).
+pub const ZSTD_MIN_BYTES: usize = 1024;
+
+/// Default zstd compression level for unary / cached HTTP responses.
+pub const ZSTD_LEVEL: i32 = 3;
+
 /// Upstream `computeETag`: uppercase hex SHA-512 of `data`.
 #[must_use]
 pub fn sha512_hex(data: &[u8]) -> String {
@@ -59,6 +66,56 @@ pub fn quoted(etag: &str) -> String {
 
 /// Appended to the identity ETag of a gzip-coded representation.
 pub const GZIP_ETAG_SUFFIX: &str = "-gzip";
+
+/// Appended to the identity ETag of a zstd-coded representation.
+pub const ZSTD_ETAG_SUFFIX: &str = "-zstd";
+
+/// Negotiated HTTP `Content-Encoding` representation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ContentEncoding {
+    /// Uncompressed (`identity`).
+    Identity,
+    /// RFC 1952 `gzip`.
+    Gzip,
+    /// RFC 8878 `zstd`.
+    Zstd,
+}
+
+impl ContentEncoding {
+    /// Wire `Content-Encoding` header value (`None` for `identity`).
+    #[must_use]
+    pub const fn header_value(self) -> Option<&'static str> {
+        match self {
+            Self::Identity => None,
+            Self::Gzip => Some("gzip"),
+            Self::Zstd => Some("zstd"),
+        }
+    }
+
+    /// Representation-specific ETag suffix (RFC 9110 §8.8.3).
+    #[must_use]
+    pub const fn etag_suffix(self) -> &'static str {
+        match self {
+            Self::Identity => "",
+            Self::Gzip => GZIP_ETAG_SUFFIX,
+            Self::Zstd => ZSTD_ETAG_SUFFIX,
+        }
+    }
+}
+
+/// RFC 9110 §12.5.3 effective content-coding quality values parsed from
+/// `Accept-Encoding`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct EncodingQualities {
+    /// Effective quality for `zstd` (`0.0` = unacceptable).
+    pub zstd: f32,
+    /// Effective quality for `gzip` / `x-gzip` (`0.0` = unacceptable).
+    pub gzip: f32,
+    /// Effective quality for `identity` (`0.0` = unacceptable).
+    pub identity: f32,
+    /// Explicitly specified `identity` quality, if present in the header.
+    explicit_identity: Option<f32>,
+}
 
 /// RFC 9110 §13.1.2: whether an `If-None-Match` header matches the current
 /// entity tag `etag` (unquoted opaque value) under **weak** comparison.
@@ -105,13 +162,15 @@ pub fn if_none_match(header: &str, etag: &str) -> bool {
     false
 }
 
-/// RFC 9110 §12.5.3 content-coding acceptability for `(gzip, identity)`.
+/// Parses RFC 9110 §12.5.3 `Accept-Encoding` quality values for `zstd`,
+/// `gzip` / `x-gzip`, and `identity`.
 ///
-/// An explicit `gzip` / `x-gzip` / `identity` entry wins over `*`; `q=0`
-/// refuses that coding. When `identity` is not explicitly rejected (and `*`
-/// does not carry `q=0`), `identity` remains acceptable.
+/// An explicit coding entry wins over `*`; `q=0` refuses that coding. When
+/// `identity` is not explicitly rejected (and `*` does not carry `q=0`),
+/// `identity` remains acceptable.
 #[must_use]
-pub fn encoding_acceptability(header: &str) -> (bool, bool) {
+pub fn encoding_qualities(header: &str) -> EncodingQualities {
+    let mut zstd: Option<f32> = None;
     let mut gzip: Option<f32> = None;
     let mut identity: Option<f32> = None;
     let mut star: Option<f32> = None;
@@ -130,11 +189,13 @@ pub fn encoding_acceptability(header: &str) -> (bool, bool) {
                         .parse::<f32>()
                         .ok()
                         .filter(|v| v.is_finite() && *v >= 0.0)
-                        .unwrap_or(0.0);
+                        .map_or(0.0, |v| v.min(1.0));
                 }
             }
         }
-        if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
+        if coding.eq_ignore_ascii_case("zstd") {
+            zstd = Some(zstd.map_or(q, |prev| prev.max(q)));
+        } else if coding.eq_ignore_ascii_case("gzip") || coding.eq_ignore_ascii_case("x-gzip") {
             gzip = Some(gzip.map_or(q, |prev| prev.max(q)));
         } else if coding.eq_ignore_ascii_case("identity") {
             identity = Some(identity.map_or(q, |prev| prev.max(q)));
@@ -142,16 +203,109 @@ pub fn encoding_acceptability(header: &str) -> (bool, bool) {
             star = Some(star.map_or(q, |prev| prev.max(q)));
         }
     }
-    let can_gzip = gzip.or(star).unwrap_or(0.0) > 0.0;
-    let can_identity = identity.or(star).unwrap_or(1.0) > 0.0;
-    (can_gzip, can_identity)
+    EncodingQualities {
+        zstd: zstd.or(star).unwrap_or(0.0),
+        gzip: gzip.or(star).unwrap_or(0.0),
+        identity: identity.or(star).unwrap_or(1.0),
+        explicit_identity: identity,
+    }
+}
+
+/// RFC 9110 §12.5.3 content-coding acceptability for `(gzip, identity)`.
+///
+/// An explicit `gzip` / `x-gzip` / `identity` entry wins over `*`; `q=0`
+/// refuses that coding. When `identity` is not explicitly rejected (and `*`
+/// does not carry `q=0`), `identity` remains acceptable.
+#[must_use]
+pub fn encoding_acceptability(header: &str) -> (bool, bool) {
+    let q = encoding_qualities(header);
+    (q.gzip > 0.0, q.identity > 0.0)
 }
 
 /// RFC 9110 §12.5.3: whether `Accept-Encoding` admits `gzip` (an explicit
 /// `gzip` coding wins over `*`; `q=0` refuses).
 #[must_use]
 pub fn accepts_gzip(header: &str) -> bool {
-    encoding_acceptability(header).0
+    encoding_qualities(header).gzip > 0.0
+}
+
+/// RFC 9110 §12.5.3: whether `Accept-Encoding` admits `zstd` (an explicit
+/// `zstd` coding wins over `*`; `q=0` refuses).
+#[must_use]
+pub fn accepts_zstd(header: &str) -> bool {
+    encoding_qualities(header).zstd > 0.0
+}
+
+/// Negotiates the response [`ContentEncoding`] for a body of `body_len` bytes
+/// according to RFC 9110 §12.5.3, preferring `zstd` over `gzip` on equal `q`.
+///
+/// * `zstd` compresses bodies `>= ZSTD_MIN_BYTES` (1 KiB) or whenever
+///   `identity` is rejected (`identity;q=0` / `*;q=0`).
+/// * `gzip` compresses bodies `>= GZIP_MIN_BYTES` (128 KiB) or whenever
+///   `identity` is rejected.
+/// * Returns `None` when none of the supported codings (including `identity`)
+///   are acceptable (`406 Not Acceptable`).
+#[must_use]
+pub fn negotiate_encoding(
+    header: &str,
+    body_len: usize,
+    allow_compress: bool,
+) -> Option<ContentEncoding> {
+    let q = encoding_qualities(header);
+    let can_zstd = allow_compress && q.zstd > 0.0;
+    let can_gzip = allow_compress && q.gzip > 0.0;
+    let can_identity = q.identity > 0.0;
+
+    if !can_identity {
+        return match (can_zstd, can_gzip) {
+            (true, true) => {
+                if q.zstd >= q.gzip {
+                    Some(ContentEncoding::Zstd)
+                } else {
+                    Some(ContentEncoding::Gzip)
+                }
+            }
+            (true, false) => Some(ContentEncoding::Zstd),
+            (false, true) => Some(ContentEncoding::Gzip),
+            (false, false) => None,
+        };
+    }
+
+    let zstd_ok = can_zstd && body_len >= ZSTD_MIN_BYTES;
+    let gzip_ok = can_gzip && body_len >= GZIP_MIN_BYTES;
+    let best = match (zstd_ok, gzip_ok) {
+        (true, true) => {
+            if q.zstd >= q.gzip {
+                Some((ContentEncoding::Zstd, q.zstd))
+            } else {
+                Some((ContentEncoding::Gzip, q.gzip))
+            }
+        }
+        (true, false) => Some((ContentEncoding::Zstd, q.zstd)),
+        (false, true) => Some((ContentEncoding::Gzip, q.gzip)),
+        (false, false) => None,
+    };
+
+    if let Some((enc, best_q)) = best {
+        if q.explicit_identity.is_some_and(|iq| iq > best_q) {
+            return Some(ContentEncoding::Identity);
+        }
+        return Some(enc);
+    }
+    Some(ContentEncoding::Identity)
+}
+
+/// Negotiates streaming [`ContentEncoding`] for a watch response (no size
+/// threshold; prefers `zstd` over `gzip` on equal `q`).
+#[must_use]
+pub fn negotiate_watch_encoding(header: &str) -> Option<ContentEncoding> {
+    negotiate_encoding(header, usize::MAX, true)
+}
+
+/// zstd (level [`ZSTD_LEVEL`]) of `data`.
+#[must_use]
+pub fn zstd_compress(data: &[u8]) -> Vec<u8> {
+    zstd::bulk::compress(data, ZSTD_LEVEL).unwrap_or_default()
 }
 
 /// gzip (default level) of `data`.
@@ -174,6 +328,7 @@ pub struct Artifact {
     body: Vec<u8>,
     etag: String,
     gz: OnceLock<Vec<u8>>,
+    zstd: OnceLock<Vec<u8>>,
 }
 
 impl Artifact {
@@ -185,6 +340,7 @@ impl Artifact {
             body,
             etag,
             gz: OnceLock::new(),
+            zstd: OnceLock::new(),
         }
     }
 
@@ -205,6 +361,12 @@ impl Artifact {
     pub fn gzipped(&self) -> &[u8] {
         self.gz.get_or_init(|| gzip(&self.body))
     }
+
+    /// The zstd-encoded body (compressed once, on first use).
+    #[must_use]
+    pub fn zstd_compressed(&self) -> &[u8] {
+        self.zstd.get_or_init(|| zstd_compress(&self.body))
+    }
 }
 
 /// How [`serve`] answers.
@@ -216,30 +378,41 @@ pub struct ServeOpts {
     pub vary: &'static str,
     /// `Cache-Control` (`None` = unset).
     pub cache_control: Option<&'static str>,
-    /// Whether gzip content-coding may be applied.
+    /// Whether content-coding compression (`zstd` / `gzip`) may be applied.
     pub gzip: bool,
+}
+
+/// The strong ETag (unquoted) of `a` as sent with the given `encoding`.
+#[must_use]
+pub fn representation_etag_for(a: &Artifact, encoding: ContentEncoding) -> String {
+    let suffix = encoding.etag_suffix();
+    let mut e = String::with_capacity(a.etag().len() + suffix.len());
+    e.push_str(a.etag());
+    e.push_str(suffix);
+    e
 }
 
 /// The strong ETag (unquoted) of `a` as sent with or without the gzip
 /// content-coding.
 #[must_use]
 pub fn representation_etag(a: &Artifact, gzip: bool) -> String {
-    let mut e = String::with_capacity(a.etag().len() + GZIP_ETAG_SUFFIX.len());
-    e.push_str(a.etag());
-    if gzip {
-        e.push_str(GZIP_ETAG_SUFFIX);
-    }
-    e
+    representation_etag_for(
+        a,
+        if gzip {
+            ContentEncoding::Gzip
+        } else {
+            ContentEncoding::Identity
+        },
+    )
 }
 
 /// Answers a GET for `a`: `304 Not Modified` when `If-None-Match` matches
 /// the ETag of the representation that would be sent, otherwise `200` with
-/// the (optionally gzip-encoded) body. Identity and gzip representations
-/// carry distinct strong ETags (see the module docs).
+/// the (optionally zstd- or gzip-encoded) body. Identity, gzip, and zstd
+/// representations carry distinct strong ETags (see the module docs).
 #[must_use]
 pub fn serve(a: &Artifact, req: &RestRequest<'_>, o: ServeOpts) -> RestResponse {
-    let (can_gzip, can_identity) = encoding_acceptability(req.accept_encoding);
-    if !can_identity && (!o.gzip || !can_gzip) {
+    let Some(enc) = negotiate_encoding(req.accept_encoding, a.body().len(), o.gzip) else {
         let mut r = crate::rest::error_response(
             req.accept,
             &crate::error::ApiError::from_status(rk_api_meta::Status::failure(
@@ -250,9 +423,8 @@ pub fn serve(a: &Artifact, req: &RestRequest<'_>, o: ServeOpts) -> RestResponse 
         );
         r.headers.push(("Vary", o.vary.to_owned()));
         return r;
-    }
-    let gz = o.gzip && can_gzip && (a.body().len() >= GZIP_MIN_BYTES || !can_identity);
-    let etag = representation_etag(a, gz);
+    };
+    let etag = representation_etag_for(a, enc);
     let mut headers = Vec::with_capacity(5);
     headers.push(("ETag", quoted(&etag)));
     headers.push(("Vary", o.vary.to_owned()));
@@ -267,11 +439,13 @@ pub fn serve(a: &Artifact, req: &RestRequest<'_>, o: ServeOpts) -> RestResponse 
             ..RestResponse::default()
         };
     }
-    let body = if gz {
-        headers.push(("Content-Encoding", "gzip".to_owned()));
-        a.gzipped().to_vec()
-    } else {
-        a.body().to_vec()
+    if let Some(ce) = enc.header_value() {
+        headers.push(("Content-Encoding", ce.to_owned()));
+    }
+    let body = match enc {
+        ContentEncoding::Zstd => a.zstd_compressed().to_vec(),
+        ContentEncoding::Gzip => a.gzipped().to_vec(),
+        ContentEncoding::Identity => a.body().to_vec(),
     };
     RestResponse {
         code: 200,
@@ -723,5 +897,133 @@ mod tests {
         let mut out = Vec::new();
         std::io::Read::read_to_end(&mut d, &mut out).unwrap();
         assert_eq!(out, a.body());
+        let zout = zstd::bulk::decompress(a.zstd_compressed(), 64).unwrap();
+        assert_eq!(zout, a.body());
+    }
+
+    #[test]
+    fn accept_encoding_zstd_q_values_and_etag_suffix() {
+        assert!(accepts_zstd("zstd"));
+        assert!(accepts_zstd("gzip, zstd;q=0.5"));
+        assert!(accepts_zstd("*"));
+        assert!(!accepts_zstd("zstd;q=0"));
+        assert!(!accepts_zstd("zstd;q=0, *"));
+        assert!(!accepts_zstd("gzip"));
+        assert!(!accepts_zstd(""));
+
+        // Tie-breaking prefers zstd over gzip.
+        assert_eq!(
+            negotiate_encoding("gzip, zstd", GZIP_MIN_BYTES, true),
+            Some(ContentEncoding::Zstd)
+        );
+        assert_eq!(
+            negotiate_encoding("zstd, gzip", ZSTD_MIN_BYTES, true),
+            Some(ContentEncoding::Zstd)
+        );
+        // Explicit higher q for gzip wins over zstd when gzip threshold is met.
+        assert_eq!(
+            negotiate_encoding("gzip;q=1.0, zstd;q=0.5", GZIP_MIN_BYTES, true),
+            Some(ContentEncoding::Gzip)
+        );
+        // Explicit zstd;q=0 falls back to gzip.
+        assert_eq!(
+            negotiate_encoding("zstd;q=0, gzip", GZIP_MIN_BYTES, true),
+            Some(ContentEncoding::Gzip)
+        );
+        // Explicit identity preference higher than zstd keeps identity.
+        assert_eq!(
+            negotiate_encoding("identity;q=1.0, zstd;q=0.5", GZIP_MIN_BYTES, true),
+            Some(ContentEncoding::Identity)
+        );
+        // Watch encoding negotiation ignores size threshold.
+        assert_eq!(
+            negotiate_watch_encoding("zstd, gzip"),
+            Some(ContentEncoding::Zstd)
+        );
+        assert_eq!(
+            negotiate_watch_encoding("gzip"),
+            Some(ContentEncoding::Gzip)
+        );
+        assert_eq!(
+            negotiate_watch_encoding("gzip;q=0.9, zstd;q=0.4"),
+            Some(ContentEncoding::Gzip)
+        );
+        assert_eq!(
+            negotiate_watch_encoding(""),
+            Some(ContentEncoding::Identity)
+        );
+        assert_eq!(negotiate_watch_encoding("identity;q=0"), None);
+        assert_eq!(
+            negotiate_watch_encoding("zstd, identity;q=0"),
+            Some(ContentEncoding::Zstd)
+        );
+
+        // `serve` emits `-zstd` ETag suffix and never cross-matches identity or `-gzip`.
+        let art = Artifact::new(vec![b'k'; 2048]);
+        let id = rk_client_api::Identity::anonymous();
+        let make_req = |ae: &'static str, inm: &'static str| RestRequest {
+            method: rk_wire::Method::Get,
+            target: "/openapi/v2",
+            accept: "application/json",
+            content_type: "",
+            body: &[],
+            identity: &id,
+            user_agent: "",
+            raw_items: false,
+            if_none_match: inm,
+            accept_encoding: ae,
+        };
+        let opts = ServeOpts {
+            content_type: "application/json",
+            vary: "Accept, Accept-Encoding",
+            cache_control: None,
+            gzip: true,
+        };
+        let zresp = serve(&art, &make_req("zstd, gzip", ""), opts);
+        assert_eq!(zresp.code, 200);
+        assert!(
+            zresp
+                .headers
+                .iter()
+                .any(|(k, v)| *k == "Content-Encoding" && v == "zstd")
+        );
+        let zetag = zresp
+            .headers
+            .iter()
+            .find(|(k, _)| *k == "ETag")
+            .unwrap()
+            .1
+            .clone();
+        assert!(zetag.ends_with("-zstd\""), "{zetag}");
+        assert_eq!(
+            zstd::bulk::decompress(&zresp.body, 4096).unwrap(),
+            art.body()
+        );
+        // Matching `-zstd` ETag returns 304; identity ETag does NOT match zstd representation.
+        assert_eq!(
+            serve(
+                &art,
+                &RestRequest {
+                    if_none_match: &zetag,
+                    ..make_req("zstd, gzip", "")
+                },
+                opts
+            )
+            .code,
+            304
+        );
+        let id_etag = quoted(art.etag());
+        assert_eq!(
+            serve(
+                &art,
+                &RestRequest {
+                    if_none_match: &id_etag,
+                    ..make_req("zstd, gzip", "")
+                },
+                opts
+            )
+            .code,
+            200
+        );
     }
 }

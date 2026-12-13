@@ -144,6 +144,11 @@ impl<C: RkClient> RkClient for LeaseFencedClient<C> {
         self.inner.preferred_format()
     }
 
+    #[inline]
+    fn supports_watch_list(&self) -> bool {
+        self.inner.supports_watch_list()
+    }
+
     fn get(
         &self,
         ctx: &RequestContext,
@@ -160,6 +165,15 @@ impl<C: RkClient> RkClient for LeaseFencedClient<C> {
         opts: &ListOptions,
     ) -> impl Future<Output = Result<ListResult<RawObject>, ClientError>> + Send {
         self.inner.list(ctx, collection, opts)
+    }
+
+    fn list_metadata(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &ListOptions,
+    ) -> impl Future<Output = Result<ListResult<RawObject>, ClientError>> + Send {
+        self.inner.list_metadata(ctx, collection, opts)
     }
 
     async fn create(
@@ -242,6 +256,15 @@ impl<C: RkClient> RkClient for LeaseFencedClient<C> {
         opts: &WatchOptions,
     ) -> impl Future<Output = Result<Self::Watch, ClientError>> + Send {
         self.inner.watch(ctx, collection, opts)
+    }
+
+    fn watch_metadata(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &WatchOptions,
+    ) -> impl Future<Output = Result<Self::Watch, ClientError>> + Send {
+        self.inner.watch_metadata(ctx, collection, opts)
     }
 
     fn get_subresource(

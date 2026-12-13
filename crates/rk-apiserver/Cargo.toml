@@ -63,8 +63,9 @@ rk-stream.workspace = true
 rk-metrics-api.workspace = true
 bytes.workspace = true
 base64 = "0.22"
-# `openapi.gz` bundles (bounded decompression) + gzip content-coding.
+# `openapi.gz` bundles (bounded decompression) + gzip/zstd content-coding.
 flate2 = { version = "1.1", default-features = false, features = ["rust_backend"] }
+zstd = { version = "0.13", default-features = false }
 ring = "0.17"
 serde_json.workspace = true
 # HTTP/1.1 + HTTP/2 ingress (already locked via rk-etcd-shim / rustkube-oci).
@@ -94,6 +95,7 @@ rk-kubelet-streaming.workspace = true
 # Live controller-manager for `client_go_harness --enable-controllers` (Tier 2
 # dev-only edge; never linked into the shipped apiserver).
 rk-controller-manager.workspace = true
+rk-client-remote.workspace = true
 rustix = { workspace = true, features = ["fs", "pipe", "process", "pty", "termios"] }
 tempfile = "3.27"
 hyper = { version = "1", features = ["client", "server", "http1", "http2"] }

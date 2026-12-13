@@ -6,11 +6,14 @@ use core::task::{Context, Poll};
 use std::io;
 
 use bytes::Bytes;
-use http::header::{ALLOW, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue, WWW_AUTHENTICATE};
+use http::header::{
+    ALLOW, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_TYPE, HeaderValue, VARY, WWW_AUTHENTICATE,
+};
 use http::{Response, StatusCode};
 use http_body::{Body, Frame, SizeHint};
 use tokio::sync::mpsc;
 
+use crate::compress::ContentEncoding;
 use crate::error::BackendError;
 use crate::route::{AllowedMethods, RouteError};
 
@@ -105,16 +108,59 @@ pub(crate) fn bytes_with_type(
     resp
 }
 
-/// Build a chunked streaming response backed by `rx`.
-pub(crate) fn stream(
+/// Build a complete response with optional `Content-Encoding` and `Vary: Accept-Encoding`.
+pub(crate) fn bytes_with_encoding(
+    status: StatusCode,
+    content_type: &'static str,
+    body: impl Into<Bytes>,
+    encoding: Option<ContentEncoding>,
+    vary_accept_encoding: bool,
+) -> Response<ResBody> {
+    let mut resp = bytes_with_type(status, content_type, body);
+    if let Some(enc) = encoding {
+        resp.headers_mut().insert(
+            CONTENT_ENCODING,
+            HeaderValue::from_static(enc.header_value()),
+        );
+    }
+    if vary_accept_encoding {
+        resp.headers_mut()
+            .insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
+    resp
+}
+
+/// Build a chunked streaming response backed by `rx` with optional
+/// `Content-Encoding` and `Vary: Accept-Encoding`.
+pub(crate) fn stream_with_encoding(
     status: StatusCode,
     content_type: &'static str,
     rx: mpsc::Receiver<io::Result<Bytes>>,
+    encoding: Option<ContentEncoding>,
+    vary_accept_encoding: bool,
 ) -> Response<ResBody> {
     let mut resp = Response::new(ResBody::stream(rx));
     *resp.status_mut() = status;
     resp.headers_mut()
         .insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+    if let Some(enc) = encoding {
+        resp.headers_mut().insert(
+            CONTENT_ENCODING,
+            HeaderValue::from_static(enc.header_value()),
+        );
+    }
+    if vary_accept_encoding {
+        resp.headers_mut()
+            .insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+    }
+    resp
+}
+
+/// `406 Not Acceptable` with `Vary: Accept-Encoding`.
+pub(crate) fn not_acceptable() -> Response<ResBody> {
+    let mut resp = text(StatusCode::NOT_ACCEPTABLE, "406 not acceptable\n");
+    resp.headers_mut()
+        .insert(VARY, HeaderValue::from_static("Accept-Encoding"));
     resp
 }
 
