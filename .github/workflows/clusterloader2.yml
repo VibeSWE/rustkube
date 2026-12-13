@@ -1,4 +1,4 @@
-# F-317 timing control with the original uninstrumented run 49016592586 artifact. Do not land.
+# F-317 timing control with the instrumented run 49052510876 artifact. Do not land.
 # Scale + SLO evidence with upstream clusterloader2 (kubernetes/perf-tests release-1.37, pinned in
 # tools/clusterloader2/pins.env): the standard testing/load and testing/density configs, scaled by
 # node count to one runner, black-box via kubeconfig against
@@ -119,7 +119,7 @@ jobs:
       fail-fast: false
       matrix:
         config: ${{ fromJSON(needs.resolve.outputs.configs) }}
-        order: [normal-first, delayed-first]
+        order: [normal-first, isolated-first]
     env:
       NODES: ${{ needs.resolve.outputs.nodes }}
       CONFIG: ${{ matrix.config }}
@@ -139,7 +139,7 @@ jobs:
         uses: actions/download-artifact@v4
         with:
           github-token: ${{ github.token }}
-          run-id: 49016592586
+          run-id: 49052510876
           pattern: cl2-{tools,rk-bin}
           path: dl
 
@@ -159,12 +159,12 @@ jobs:
           config="$RUNNER_TEMP/tools/testing/density/config.yaml"
           cp "$config" "$config.orig"
           modes=(0 1)
-          if [[ "$ORDER" == delayed-first ]]; then modes=(1 0); fi
+          if [[ "$ORDER" == isolated-first ]]; then modes=(1 0); fi
           for mode in "${modes[@]}"; do
             work="$RUNNER_TEMP/w-$mode"
             out="$RUNNER_TEMP/out-$mode"
             cp "$config.orig" "$config"
-            if [[ "$mode" == 1 ]]; then
+            if [[ "$CONFIG" == density ]]; then
               python3 -I - "$config" <<'PYTHON'
           from pathlib import Path
           import sys
@@ -172,18 +172,18 @@ jobs:
           before = f.read_text()
           marker = '- name: Deleting saturation pods'
           assert before.count(marker) == 1
-          extra = """- name: Shift bulk deletion past volume refresh
+          extra = """- name: Shift bulk deletion into volume refresh
             measurements:
             - Identifier: PhaseShift
               Method: Sleep
               Params:
-                duration: 35s
+                duration: 10s
 
           """
           f.write_text(before.replace(marker, extra + marker))
           PYTHON
             fi
-            python3 -I tools/clusterloader2/rk_cluster.py up --bin-dir "$RUNNER_TEMP/rk/bin" --kubectl "$RUNNER_TEMP/tools/kubectl" --work "$work" --nodes "$NODES"
+            RK_F317_FEED="$mode" python3 -I tools/clusterloader2/rk_cluster.py up --bin-dir "$RUNNER_TEMP/rk/bin" --kubectl "$RUNNER_TEMP/tools/kubectl" --work "$work" --nodes "$NODES"
             rc=0
             bash tools/clusterloader2/run-cl2.sh --tools "$RUNNER_TEMP/tools" --work "$work" --config "$CONFIG" --nodes "$NODES" --target rustkube --out "$out" || rc=$?
             echo "clusterloader2 exit $rc"
@@ -198,7 +198,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: phase317-${{ matrix.order }}
+          name: peak317-${{ matrix.order }}
           path: results/
           retention-days: 7
       - name: Clean up
