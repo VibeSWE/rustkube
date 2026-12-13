@@ -588,6 +588,28 @@ class TmpCase(unittest.TestCase):
         quiet.start()
         self.addCleanup(quiet.stop)
 
+    def timeout_group(self) -> tuple[subprocess.Popen[bytes], subprocess.Popen[bytes]]:
+        """Own both children so a delayed orphan reap by PID 1 cannot keep the group visible."""
+        program = """
+import os, signal, sys, time
+group = int(sys.argv[1])
+os.setpgid(0, group)
+signal.signal(signal.SIGTERM, signal.SIG_IGN if group else signal.SIG_DFL)
+print("ready", flush=True)
+time.sleep(60)
+"""
+
+        def spawn(group: int) -> subprocess.Popen[bytes]:
+            proc = subprocess.Popen([sys.executable, "-I", "-c", program, str(group)], stdout=subprocess.PIPE)
+            self.addCleanup(proc.wait, timeout=2)
+            self.addCleanup(proc.kill)
+            with proc.stdout as ready:
+                self.assertEqual(ready.readline(), b"ready\n")
+            return proc
+
+        leader = spawn(0)
+        return leader, spawn(leader.pid)
+
 
 # ---------------------------------------------------------------------------
 # Pins and verified staging
@@ -3575,12 +3597,10 @@ class AstraR6CommandTimeoutTests(TmpCase):
                 _t.sleep(0.1)
 
     def test_kill_group_waits_for_the_group_not_the_leader(self) -> None:
-        proc = subprocess.Popen(["sh", "-c", '(trap "" TERM; exec sleep 60) & exec sleep 60'], start_new_session=True,
-                                stdout=subprocess.DEVNULL)
-        import time as _t
-        _t.sleep(0.3)
+        proc, member = self.timeout_group()
         sq._kill_group(proc, grace=0.5)
-        self.assertIsNotNone(proc.returncode)
+        self.assertEqual(proc.returncode, -signal.SIGTERM)
+        self.assertEqual(member.wait(timeout=2), -signal.SIGKILL)
         self.assertFalse(sq._group_alive(proc.pid), "SIGKILL escalation emptied the process group")
 
     def test_normal_command_is_unaffected(self) -> None:
@@ -4121,16 +4141,14 @@ class AstraR7KillGroupPgidReuseTests(TmpCase):
         return spy
 
     def test_astra_leader_unreaped_through_sigterm_and_sigkill_passes(self) -> None:
-        proc = subprocess.Popen(["sh", "-c", '(trap "" TERM; exec sleep 60) & exec sleep 60'], start_new_session=True,
-                                stdout=subprocess.DEVNULL)
-        self.addCleanup(lambda: proc.poll() is None and os.killpg(proc.pid, signal.SIGKILL))
-        time.sleep(0.3)
+        proc, member = self.timeout_group()
         calls: list[tuple[int, bool]] = []
         with mock.patch.object(sq.os, "killpg", self.spy_killpg(calls)):
             sq._kill_group(proc, grace=0.5)
         self.assertEqual([c[0] for c in calls], [signal.SIGTERM, signal.SIGKILL])
         self.assertEqual([c[1] for c in calls], [False, False], "never signal a PGID whose leader we already reaped")
-        self.assertIsNotNone(proc.returncode, "reaped exactly once, after the last group signal")
+        self.assertEqual(proc.returncode, -signal.SIGTERM, "reaped once after the last group signal")
+        self.assertEqual(member.wait(timeout=2), -signal.SIGKILL)
         self.assertFalse(sq._group_alive(proc.pid))
 
     def test_astra_post_drain_group_signal_still_has_an_unreaped_leader(self) -> None:

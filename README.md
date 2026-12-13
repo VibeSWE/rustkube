@@ -42,6 +42,39 @@ Once the node is Ready, follow the printed `next:` line from a shell that can re
 - [Health checks, troubleshooting and upgrades](dashboard/docs/operations.md)
 - [Snapshot, restore and HA recovery](dashboard/docs/recovery.md)
 
+## Prove conformance on one release
+
+The [release workflow](.github/workflows/release.yml) sends its Linux amd64 GNU package through [two serial Sonobuoy runs](.github/workflows/conformance-proof.yml) before publishing a tag's assets. Each run uses certified-conformance mode on a fresh two-node cluster. The second starts only after the first passes all 462 ledger tests on one Ginkgo worker. Neither run rebuilds the package or retries a subset of tests. The badge above tracks iteration runs.
+
+To check a published release, use a clean checkout at its tag, Python 3.11 or newer and the GitHub CLI. Set `TAG` to the release tag and run
+
+```sh
+assets=$(mktemp -d)
+gh release download "${TAG:?}" -D "$assets"
+(cd "$assets" && sha256sum -c SHA256SUMS)
+unzip -q "$assets/rustkube-$TAG-conformance.zip" -d "$assets/proof"
+python3 -IB tools/certify/proof.py verify --commit "$(git rev-parse HEAD)" "$assets/proof"
+for tarball in "$assets"/proof/candidate/*.tar.gz; do
+    cmp "$tarball" "$assets/$(basename "$tarball")"
+done
+```
+
+For a standalone proof without publishing, dispatch the workflow with a full tag or a non-main branch ref. For example, set `CANDIDATE` to the name of a pushed release branch and run
+
+```sh
+gh workflow run conformance-proof.yml --ref main -f candidate="refs/heads/${CANDIDATE:?}"
+```
+
+Use **Re-run all jobs** for a new attempt. Each attempt has its own package and reports. To verify a successful run, use the harness checkout at the workflow revision and Python 3.11 or newer. Set `RUN_ID` to the Actions run ID, `ATTEMPT` to its attempt number, and `COMMIT` to the full candidate SHA from the build summary.
+
+```sh
+proof=$(mktemp -d)
+gh run download "${RUN_ID:?}" -n "conformance-proof-${COMMIT:?}-${ATTEMPT:?}" -D "$proof"
+python3 -IB tools/certify/proof.py verify --commit "$COMMIT" "$proof"
+```
+
+Both bundles include the package in `candidate/`, both original e2e reports, gate results in `qualification/proof.json`, and a proposed ledger in `qualification/ledger-proposed.toml`. Review the four files under `second/v1.37/rustkube/` and confirm the vendor matches the signed CNCF participation form before submitting them. Ledger promotion and CNCF approval are separate steps. The amd64 proof covers that package only. Check each target's qualification report for remaining release gates.
+
 ## Architecture Documentation
 Synthesized from 30 independent architectural RFCs (10 tracks × 3 models: Gemini 4 Neon, Claude Fable 5.2, GPT-6.2 Astra):
 

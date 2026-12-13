@@ -324,6 +324,11 @@ for script in tools/clusterloader2/*.sh; do
     run_step "$script syntax check" bash -n "$script"
 done
 run_step "sonobuoy-quick run.sh syntax check" bash -n tools/sonobuoy-quick/run.sh
+run_step "conformance candidate build syntax" bash -n tools/certify/build.sh
+run_step "conformance release snapshot syntax" bash -n tools/certify/freeze.sh
+run_step "serial conformance runner syntax" bash -n tools/certify/certify-2n.sh
+run_step "serial conformance evidence and release gates" python3 -IB tools/certify/test_unit.py
+run_step "serial conformance evidence under -OO" python3 -IBOO tools/certify/test_unit.py
 run_step "sonobuoy-quick syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/sonobuoy-quick/test_sonobuoy_quick.py tools/sonobuoy-quick/test_unit.py
 run_step "seaweedfs-csi run.sh syntax check" bash -n tools/seaweedfs-csi/run.sh
 run_step "seaweedfs-csi syntax check" env PYTHONPYCACHEPREFIX="$py_cache_dir" python3 -m py_compile tools/seaweedfs-csi/test_seaweedfs_csi.py tools/seaweedfs-csi/test_unit.py

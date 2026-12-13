@@ -59,7 +59,12 @@ fn next_blocking(w: &mut MvccWatch, stop: &AtomicBool) -> Option<Result<WatchEve
 
 #[test]
 fn concurrent_cas_pagination_and_watch() {
+    let total_ops = WRITERS * OPS_PER_WRITER;
     let store = MvccCacher::with_config(MvccConfig {
+        // A reader can be descheduled between pages while the other leases
+        // every new revision. Keep the initial snapshot and every commit so
+        // this test exercises atomic pagination. proptest_mvcc covers eviction.
+        pin_capacity: total_ops + 1,
         watch_queue_capacity: 1 << 16,
         ..MvccConfig::default()
     });
@@ -73,7 +78,6 @@ fn concurrent_cas_pagination_and_watch() {
             .unwrap();
     }
     let start = store.current_revision();
-    let total_ops = WRITERS * OPS_PER_WRITER;
     let final_rev = Revision(start.get() + total_ops as u64);
     let writers_done = Arc::new(AtomicBool::new(false));
     let barrier = Arc::new(Barrier::new(WRITERS + 6));
@@ -264,6 +268,7 @@ fn concurrent_cas_pagination_and_watch() {
     assert_eq!(sum, total_ops as u64, "zero lost updates");
     assert_eq!(store.current_revision(), final_rev, "dense revisions");
     let stats = store.stats();
+    assert_eq!(stats.lease_capacity_evictions, 0);
     assert!(stats.watch_overflows >= 1, "slow watcher overflowed");
     assert_eq!(stats.watchers, 0, "all cursors deregistered");
     assert!(
