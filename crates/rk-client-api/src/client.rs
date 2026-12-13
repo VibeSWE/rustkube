@@ -57,6 +57,19 @@ pub trait RkClient: Send + Sync {
         ContentFormat::Protobuf
     }
 
+    /// Reports whether this client transport supports KEP-3157 `WatchList`
+    /// (`sendInitialEvents=true` + `k8s.io/initial-events-end` bookmark).
+    ///
+    /// Production transports (`RemoteClient`, `LoopbackClient`) return `true`
+    /// so informers default to streaming `WatchList` (falling back to
+    /// `ListWatch` if a remote apiserver rejects `sendInitialEvents=true`).
+    /// Lightweight test mocks that only enqueue post-list watch streams inherit
+    /// the default `false`.
+    #[inline]
+    fn supports_watch_list(&self) -> bool {
+        false
+    }
+
     // ------------------------------------------------------------------------
     // Core dynamic verbs (implemented by transports)
     // ------------------------------------------------------------------------
@@ -568,6 +581,14 @@ impl<L: RkClient, R: RkClient> RkClient for TransportClient<L, R> {
         }
     }
 
+    #[inline]
+    fn supports_watch_list(&self) -> bool {
+        match self {
+            Self::Loopback(l) => l.supports_watch_list(),
+            Self::Remote(r) => r.supports_watch_list(),
+        }
+    }
+
     async fn get(
         &self,
         ctx: &RequestContext,
@@ -1006,6 +1027,11 @@ macro_rules! impl_delegating_rk_client {
                 #[inline]
                 fn preferred_format(&self) -> ContentFormat {
                     (**self).preferred_format()
+                }
+
+                #[inline]
+                fn supports_watch_list(&self) -> bool {
+                    (**self).supports_watch_list()
                 }
 
                 fn get(

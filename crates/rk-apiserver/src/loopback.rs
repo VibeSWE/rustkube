@@ -541,6 +541,10 @@ where
         self.format
     }
 
+    fn supports_watch_list(&self) -> bool {
+        true
+    }
+
     async fn get(
         &self,
         ctx: &RequestContext,

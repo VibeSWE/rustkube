@@ -4141,7 +4141,8 @@ impl ComponentHealthTracker {
 /// read (CRDs not loaded or not reconciled) is an error, never "empty".
 async fn served_deletable_resources<S>(
     pipeline: &ApiPipeline<S>,
-) -> Result<Vec<rk_controller_manager::ResourceInfo>, String>
+    last_snapshot: &std::sync::Mutex<Option<Arc<rk_apiserver::catalog::CatalogSnapshot>>>,
+) -> Result<rk_controller_manager::DiscoveryPoll, String>
 where
     S: KvStore + 'static,
     S::Watch: 'static,
@@ -4149,6 +4150,14 @@ where
     let snapshot = Box::pin(pipeline.discovery_snapshot())
         .await
         .map_err(|e| format!("unable to read the served API resources: {}", e.message()))?;
+    {
+        let prev = last_snapshot
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if prev.as_ref().is_some_and(|p| Arc::ptr_eq(p, &snapshot)) {
+            return Ok(rk_controller_manager::DiscoveryPoll::NotModified);
+        }
+    }
     let mut out = Vec::new();
     for group in snapshot.served_groups() {
         for version in &group.versions {
@@ -4166,7 +4175,10 @@ where
             }
         }
     }
-    Ok(out)
+    *last_snapshot
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(snapshot);
+    Ok(rk_controller_manager::DiscoveryPoll::Modified(out))
 }
 
 pub(crate) fn start_core_controllers<C, S>(
@@ -4196,9 +4208,11 @@ where
         let r = v.resources.iter().find(|r| r.resource == gvr.resource)?;
         Some(r.subresources.iter().any(|s| s.name == "scale"))
     }));
-    registry.set_discovery_source(Arc::new(move || {
+    let last_snapshot = Arc::new(std::sync::Mutex::new(None));
+    registry.set_conditional_discovery_source(Arc::new(move || {
         let pipeline = Arc::clone(&pipeline);
-        Box::pin(async move { served_deletable_resources(&pipeline).await })
+        let last_snapshot = Arc::clone(&last_snapshot);
+        Box::pin(async move { served_deletable_resources(&pipeline, &last_snapshot).await })
     }));
     let cfg = ControllerManagerConfig {
         // NEVER `ServiceAccount`: `run_default_sa_controller` is the single

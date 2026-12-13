@@ -144,6 +144,11 @@ impl<C: RkClient> RkClient for LeaseFencedClient<C> {
         self.inner.preferred_format()
     }
 
+    #[inline]
+    fn supports_watch_list(&self) -> bool {
+        self.inner.supports_watch_list()
+    }
+
     fn get(
         &self,
         ctx: &RequestContext,

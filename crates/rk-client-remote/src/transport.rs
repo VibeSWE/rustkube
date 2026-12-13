@@ -8,7 +8,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use bytes::Bytes;
-use http::header::{CONTENT_TYPE, HeaderValue};
+use http::header::{CONTENT_TYPE, ETAG, HeaderValue, IF_NONE_MATCH};
 use http::{HeaderMap, Method, Request, StatusCode, Uri};
 use http_body_util::Full;
 use hyper::body::Incoming;
@@ -77,6 +77,31 @@ struct RemoteClientInner {
     tokens: TokenProvider,
     pool: RwLock<ActivePool>,
     pool_refresh_lock: tokio::sync::Mutex<()>,
+}
+
+/// KEP-3352 Aggregated Discovery v2 `Accept` header preferring Protobuf,
+/// falling back to Aggregated Discovery v2 JSON and legacy discovery JSON.
+pub const AGGREGATED_DISCOVERY_ACCEPT: &str = "application/vnd.kubernetes.protobuf;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList,application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList;q=0.9,application/json;q=0.5";
+
+/// Result of a conditional HTTP `GET` (`If-None-Match`) issued via
+/// [`RemoteClient::get_path_conditional`] or
+/// [`RemoteClient::get_aggregated_discovery`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ConditionalResponse {
+    /// Server returned `304 Not Modified` (zero response body bytes).
+    NotModified {
+        /// Strong or weak `ETag` echoed by the server, if present.
+        etag: Option<String>,
+    },
+    /// Server returned a `2xx` representation.
+    Modified {
+        /// Negotiated wire format (`Protobuf` or `Json`).
+        format: ContentFormat,
+        /// Response body bytes.
+        body: Bytes,
+        /// Strong or weak `ETag` validator returned by the server, if present.
+        etag: Option<String>,
+    },
 }
 
 /// Remote HTTP/2 mTLS + bearer-token Kubernetes client speaking `k8s\0`
@@ -261,6 +286,85 @@ impl RemoteClient {
             .await
     }
 
+    /// Issues a conditional HTTP `GET` against a validated server path,
+    /// optionally overriding the `Accept` header and sending `If-None-Match`.
+    ///
+    /// Returns [`ConditionalResponse::NotModified`] (reading zero body bytes)
+    /// when the server answers `304 Not Modified`, or
+    /// [`ConditionalResponse::Modified`] with the response body and `ETag` on
+    /// `2xx`.
+    pub async fn get_path_conditional(
+        &self,
+        ctx: &RequestContext,
+        api_path: &str,
+        accept_override: Option<&'static str>,
+        if_none_match: Option<&str>,
+    ) -> Result<ConditionalResponse, ClientError> {
+        let uri = build_raw_path_uri(&self.inner.base_url, api_path)?;
+        let inm_header = match if_none_match {
+            Some(tag) if !tag.is_empty() => Some(HeaderValue::from_str(tag).map_err(|e| {
+                ClientError::invalid_argument(format!("invalid If-None-Match header value: {e}"))
+            })?),
+            _ => None,
+        };
+        let total_timeout = ctx.timeout.unwrap_or(self.inner.timeouts.request_timeout);
+        let deadline = Instant::now() + total_timeout;
+        let (status, headers, incoming) = self
+            .send_raw_with_inm(
+                Method::GET,
+                uri,
+                None,
+                accept_override,
+                inm_header,
+                Bytes::new(),
+                ctx,
+                deadline,
+                total_timeout,
+            )
+            .await?;
+        let etag = headers
+            .get(ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        if status == StatusCode::NOT_MODIFIED {
+            drop(incoming);
+            return Ok(ConditionalResponse::NotModified { etag });
+        }
+        let remaining = remaining_budget(deadline, total_timeout, "response body")?;
+        let resp_bytes = tokio::time::timeout(
+            remaining,
+            read_body_bounded(incoming, self.inner.max_response_bytes),
+        )
+        .await
+        .map_err(|_elapsed| {
+            ClientError::timeout(format!(
+                "timed out reading response body after {total_timeout:?}"
+            ))
+        })??;
+        if !status.is_success() {
+            return Err(decode_error_response(status, &headers, &resp_bytes));
+        }
+        let format = resolve_success_format(&headers, &resp_bytes)?;
+        Ok(ConditionalResponse::Modified {
+            format,
+            body: resp_bytes,
+            etag,
+        })
+    }
+
+    /// Requests KEP-3352 Aggregated Discovery v2 (`APIGroupDiscoveryList`,
+    /// preferring Protobuf with JSON and legacy fallbacks) on a root discovery
+    /// path (`/api` or `/apis`) with optional `If-None-Match` revalidation.
+    pub async fn get_aggregated_discovery(
+        &self,
+        ctx: &RequestContext,
+        api_path: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<ConditionalResponse, ClientError> {
+        self.get_path_conditional(ctx, api_path, Some(AGGREGATED_DISCOVERY_ACCEPT), if_none_match)
+            .await
+    }
+
     /// Lists a collection requesting `PartialObjectMetadataList` (metadata
     /// only, falling back to full JSON when the server does not negotiate
     /// metadata-only encoding).
@@ -410,6 +514,61 @@ impl RemoteClient {
         builder.body(Full::new(body)).map_err(|e| {
             ClientError::invalid_argument(format!("failed to build HTTP request: {e}"))
         })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn send_raw_with_inm(
+        &self,
+        method: Method,
+        uri: Uri,
+        content_type: Option<&'static str>,
+        accept_override: Option<&'static str>,
+        if_none_match: Option<HeaderValue>,
+        body: Bytes,
+        ctx: &RequestContext,
+        deadline: Instant,
+        total_timeout: Duration,
+    ) -> Result<(StatusCode, HeaderMap, Incoming), ClientError> {
+        let rem_tok = remaining_budget(deadline, total_timeout, "token load")?;
+        let auth_header = tokio::time::timeout(rem_tok, self.inner.tokens.authorization_header())
+            .await
+            .map_err(|_elapsed| {
+                ClientError::timeout(format!(
+                    "request timed out loading bearer token after {total_timeout:?}"
+                ))
+            })??;
+        let mut req = self.build_request(
+            method,
+            uri,
+            content_type,
+            accept_override,
+            body,
+            ctx,
+            auth_header,
+        )?;
+        if let Some(inm) = if_none_match {
+            req.headers_mut().insert(IF_NONE_MATCH, inm);
+        }
+
+        let rem_tls = remaining_budget(deadline, total_timeout, "TLS credential load")?;
+        let client = tokio::time::timeout(rem_tls, self.active_http_client())
+            .await
+            .map_err(|_elapsed| {
+                ClientError::timeout(format!(
+                    "request timed out loading TLS credentials after {total_timeout:?}"
+                ))
+            })??;
+
+        let rem_req = remaining_budget(deadline, total_timeout, "request")?;
+        let resp = tokio::time::timeout(rem_req, client.request(req))
+            .await
+            .map_err(|_elapsed| {
+                ClientError::timeout(format!("request timed out after {total_timeout:?}"))
+            })?
+            .map_err(|e| ClientError::transport(format!("HTTP request failed: {e}")))?;
+
+        let (parts, incoming) = resp.into_parts();
+        Ok((parts.status, parts.headers, incoming))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -613,6 +772,11 @@ impl RkClient for RemoteClient {
     #[inline]
     fn preferred_format(&self) -> ContentFormat {
         self.inner.wire_format.preferred_content_format()
+    }
+
+    #[inline]
+    fn supports_watch_list(&self) -> bool {
+        true
     }
 
     async fn get(

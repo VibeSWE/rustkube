@@ -102,6 +102,10 @@ pub mod util;
 pub mod workloads;
 
 pub use deployment::DeploymentController;
+pub use discovery::{
+    AGGREGATED_DISCOVERY_ACCEPT, CachedDiscoveryClient, ConditionalFetchFuture, ConditionalFetcher,
+    ConditionalPayload, DiscoveryCacheStats,
+};
 pub use devicetainteviction::{
     DeviceTaintEvictionController, DeviceTaintEvictionInformers, DeviceTaintEvictionKey,
 };
@@ -121,8 +125,8 @@ pub use manager::{
 pub use namespace::NamespaceController;
 pub use podgc::{PodGcConfig, PodGcController};
 pub use registry::{
-    DiscoveryFuture, DiscoverySource, RegisterHookGuard, ResourceInfo, ResourceRegistry,
-    ScaleLookup,
+    ConditionalDiscoveryFuture, ConditionalDiscoverySource, DiscoveryFuture, DiscoveryPoll,
+    DiscoverySource, RegisterHookGuard, ResourceInfo, ResourceRegistry, ScaleLookup,
 };
 pub use replicaset::{DeletionTracker, ReplicaSetController};
 pub use resource::{ApiKind, Kube};

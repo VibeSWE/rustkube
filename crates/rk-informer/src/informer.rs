@@ -35,12 +35,26 @@ const MIN_HEALTHY_WATCH_DURATION: Duration = Duration::from_secs(1);
 #[repr(u8)]
 pub enum SyncMode {
     /// Classic Kubernetes `List` followed by `Watch(resourceVersion)`.
-    #[default]
     ListWatch,
     /// KEP-3157 `WatchList` (`sendInitialEvents=true`, `allowWatchBookmarks=true`,
     /// `resourceVersionMatch=NotOlderThan`): receives `ADDED*` followed by
     /// `Bookmark { initial_events_end: true }` and stays on the same stream.
+    ///
+    /// Gracefully falls back to `ListWatch` for the remainder of the run if the
+    /// server rejects `sendInitialEvents=true` with `400`, `403`, `405`, `422`,
+    /// or `501`.
     WatchList,
+    /// Default KEP-3157 `WatchList` with automatic transport and server
+    /// compatibility fallback to `ListWatch`.
+    ///
+    /// Uses `WatchList` whenever `client.supports_watch_list()` is `true`
+    /// (`RemoteClient`, `LoopbackClient`), falling back immediately and
+    /// permanently for the run if the server rejects `sendInitialEvents=true`
+    /// with `400`, `403`, `405`, `422`, or `501` (compatibility with Kubernetes
+    /// < 1.30 apiservers). Falls back to `ListWatch` on clients that do not
+    /// advertise `WatchList` support.
+    #[default]
+    WatchListWithFallback,
 }
 
 const _: () = assert!(core::mem::size_of::<SyncMode>() == 1);
@@ -82,7 +96,7 @@ impl Default for InformerConfig {
             scope: NamespaceScope::Cluster,
             label_selector: String::new(),
             field_selector: String::new(),
-            sync_mode: SyncMode::ListWatch,
+            sync_mode: SyncMode::WatchListWithFallback,
             max_objects: 100_000,
             list_page_limit: DEFAULT_LIST_PAGE_LIMIT,
             resync_period: None,
@@ -123,7 +137,7 @@ impl InformerConfig {
         self
     }
 
-    /// Sets [`SyncMode`] (`ListWatch` or `WatchList`).
+    /// Sets [`SyncMode`] (`ListWatch`, `WatchList`, or `WatchListWithFallback`).
     #[must_use]
     pub const fn with_sync_mode(mut self, mode: SyncMode) -> Self {
         self.sync_mode = mode;
@@ -278,6 +292,9 @@ pub struct InformerStats {
     pub errors: u64,
     /// Total objects or lists rejected due to `max_objects` cap.
     pub capacity_rejections: u64,
+    /// Total times KEP-3157 `WatchList` fell back to `ListWatch` after an
+    /// unsupported-WatchList rejection (`400`/`403`/`405`/`422`/`501`).
+    pub watch_list_fallbacks: u64,
     /// Current number of cached objects.
     pub objects_cached: usize,
     /// Approximate heap bytes owned by the `rk-meta-soa` metadata table.
@@ -296,6 +313,7 @@ struct AtomicStats {
     resyncs: AtomicU64,
     errors: AtomicU64,
     capacity_rejections: AtomicU64,
+    watch_list_fallbacks: AtomicU64,
 }
 
 #[derive(Copy, Clone, Debug, Eq, PartialEq)]
@@ -600,6 +618,11 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
             resyncs: self.inner.stats.resyncs.load(Ordering::Relaxed),
             errors: self.inner.stats.errors.load(Ordering::Relaxed),
             capacity_rejections: self.inner.stats.capacity_rejections.load(Ordering::Relaxed),
+            watch_list_fallbacks: self
+                .inner
+                .stats
+                .watch_list_fallbacks
+                .load(Ordering::Relaxed),
             objects_cached: self.inner.store.len(),
             soa_memory_bytes,
             soa_live_symbols,
@@ -902,13 +925,20 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
     ) -> Result<(), InformerError> {
         let mut backoff = self.inner.config.backoff.state();
         let mut next_resync_at: Option<ClockInstant> = None;
+        let mut watch_list_fallback = false;
         let mut phase: ReflectorPhase<C::TypedWatch<T>> = ReflectorPhase::NeedSync;
 
         while !shutdown.is_triggered() {
             phase = match phase {
                 ReflectorPhase::NeedSync => {
-                    self.sync_once(client, run_gen, &mut backoff, shutdown)
-                        .await
+                    self.sync_once(
+                        client,
+                        run_gen,
+                        &mut watch_list_fallback,
+                        &mut backoff,
+                        shutdown,
+                    )
+                    .await
                 }
                 ReflectorPhase::OpenWatch { rv } => {
                     self.open_watch_step(client, rv, &mut backoff, shutdown)
@@ -927,18 +957,21 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
         &self,
         client: &C,
         run_gen: u64,
+        watch_list_fallback: &mut bool,
         backoff: &mut BackoffState,
         shutdown: &mut ShutdownSignal,
     ) -> ReflectorPhase<C::TypedWatch<T>> {
-        match self.inner.config.sync_mode {
-            SyncMode::ListWatch => {
-                self.list_sync_step(client, run_gen, backoff, shutdown)
-                    .await
-            }
-            SyncMode::WatchList => {
-                self.watch_list_sync_step(client, run_gen, backoff, shutdown)
-                    .await
-            }
+        let use_watch_list = match self.inner.config.sync_mode {
+            SyncMode::ListWatch => false,
+            SyncMode::WatchList => !*watch_list_fallback,
+            SyncMode::WatchListWithFallback => !*watch_list_fallback && client.supports_watch_list(),
+        };
+        if use_watch_list {
+            self.watch_list_sync_step(client, run_gen, watch_list_fallback, backoff, shutdown)
+                .await
+        } else {
+            self.list_sync_step(client, run_gen, backoff, shutdown)
+                .await
         }
     }
 
@@ -1015,6 +1048,7 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
         &self,
         client: &C,
         run_gen: u64,
+        watch_list_fallback: &mut bool,
         backoff: &mut BackoffState,
         shutdown: &mut ShutdownSignal,
     ) -> ReflectorPhase<C::TypedWatch<T>> {
@@ -1028,12 +1062,20 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
         let stream = match stream_res {
             Ok(s) => s,
             Err(err) => {
+                if is_watch_list_unsupported_error(&err) {
+                    *watch_list_fallback = true;
+                    self.inner
+                        .stats
+                        .watch_list_fallbacks
+                        .fetch_add(1, Ordering::Relaxed);
+                    return ReflectorPhase::NeedSync;
+                }
                 self.handle_sync_error(&InformerError::from(err), backoff, shutdown)
                     .await;
                 return ReflectorPhase::NeedSync;
             }
         };
-        self.finish_watch_list_initial(stream, run_gen, backoff, shutdown)
+        self.finish_watch_list_initial(stream, run_gen, watch_list_fallback, backoff, shutdown)
             .await
     }
 
@@ -1041,6 +1083,7 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
         &self,
         mut stream: S,
         run_gen: u64,
+        watch_list_fallback: &mut bool,
         backoff: &mut BackoffState,
         shutdown: &mut ShutdownSignal,
     ) -> ReflectorPhase<S>
@@ -1063,6 +1106,17 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
             }
             Ok(None) => ReflectorPhase::NeedSync,
             Err(err) => {
+                if err
+                    .client_error()
+                    .is_some_and(is_watch_list_unsupported_error)
+                {
+                    *watch_list_fallback = true;
+                    self.inner
+                        .stats
+                        .watch_list_fallbacks
+                        .fetch_add(1, Ordering::Relaxed);
+                    return ReflectorPhase::NeedSync;
+                }
                 self.handle_sync_error(&err, backoff, shutdown).await;
                 ReflectorPhase::NeedSync
             }
@@ -1513,6 +1567,21 @@ fn is_relist_trigger(err: &ClientError) -> bool {
     err.is_resource_expired()
         || err.is_gone()
         || (err.kind() == ClientErrorKind::ApiStatus && err.status_code() == Some(410))
+}
+
+/// Returns `true` when an API status error indicates the server does not
+/// support KEP-3157 `WatchList` (`sendInitialEvents=true`): HTTP `400`, `403`,
+/// `405`, `422`, or `501` (matching older Kubernetes < 1.30 apiservers and
+/// proxies that reject `sendInitialEvents=true`).
+fn is_watch_list_unsupported_error(err: &ClientError) -> bool {
+    if err.kind() != ClientErrorKind::ApiStatus {
+        return false;
+    }
+    matches!(err.status_code(), Some(400 | 403 | 405 | 422 | 501))
+        || matches!(
+            err.reason(),
+            Some("BadRequest" | "Forbidden" | "MethodNotAllowed" | "Invalid" | "NotImplemented")
+        )
 }
 
 fn advance_rv_from_meta(rv: &mut String, candidate: &str) {

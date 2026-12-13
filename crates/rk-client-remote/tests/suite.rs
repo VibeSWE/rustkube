@@ -23,7 +23,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use bytes::Bytes;
-use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, RETRY_AFTER, USER_AGENT};
+use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, ETAG, IF_NONE_MATCH, RETRY_AFTER, USER_AGENT};
 use http::{HeaderMap, Method, Request, Response, StatusCode, Version};
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::{Frame, Incoming};
@@ -49,10 +49,10 @@ use rk_client_api::{
     Subresource, TraceContext, TransportClient, UpdateOptions, WatchOptions, WatchStream,
 };
 use rk_client_remote::{
-    CaTrust, ClientAuth, ClientCertSource, ClientCertValidator, INITIAL_EVENTS_END_ANNOTATION,
-    RelistOptions, RemoteClient, RemoteClientConfig, TimeoutConfig, TokenSource, WirePreference,
-    decode_kube_message, encode_kube_message, relist_and_watch, relist_and_watch_with_options,
-    watch_or_relist,
+    AGGREGATED_DISCOVERY_ACCEPT, CaTrust, ClientAuth, ClientCertSource, ClientCertValidator,
+    ConditionalResponse, INITIAL_EVENTS_END_ANNOTATION, RelistOptions, RemoteClient,
+    RemoteClientConfig, TimeoutConfig, TokenSource, WirePreference, decode_kube_message,
+    encode_kube_message, relist_and_watch, relist_and_watch_with_options, watch_or_relist,
 };
 use rk_wire::{
     EventType, write_json_event, write_json_event_raw, write_proto_event, write_proto_event_raw,
@@ -3785,4 +3785,135 @@ async fn r7_p0_10_truncated_trailing_watch_frame_at_clean_eof_is_codec_error() {
         ClientErrorKind::StreamClosed,
         "mid-stream HTTP transport error must remain StreamClosed (resumable): {err_t}"
     );
+}
+
+#[tokio::test]
+async fn conditional_get_etag_304_and_aggregated_discovery_negotiation() {
+    let current_etag = Arc::new(Mutex::new("\"etag-v1\"".to_owned()));
+    let current_body = Arc::new(Mutex::new(
+        br#"{"kind":"APIGroupDiscoveryList","apiVersion":"apidiscovery.k8s.io/v2","metadata":{},"items":[]}"#
+            .to_vec(),
+    ));
+    let observed_accepts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let observed_inms: Arc<Mutex<Vec<Option<String>>>> = Arc::new(Mutex::new(Vec::new()));
+
+    let etag_h = Arc::clone(&current_etag);
+    let body_h = Arc::clone(&current_body);
+    let accepts_h = Arc::clone(&observed_accepts);
+    let inms_h = Arc::clone(&observed_inms);
+    let handler: HandlerFn = Arc::new(move |req: ObservedRequest| {
+        let accept = req
+            .headers
+            .get(ACCEPT)
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or("")
+            .to_owned();
+        accepts_h.lock().unwrap().push(accept);
+        let inm = req
+            .headers
+            .get(IF_NONE_MATCH)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        inms_h.lock().unwrap().push(inm.clone());
+
+        let tag = etag_h.lock().unwrap().clone();
+        if inm.as_deref() == Some(tag.as_str()) {
+            return Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header(ETAG, tag)
+                .body(full_body(Bytes::new()))
+                .unwrap();
+        }
+        let body = body_h.lock().unwrap().clone();
+        Response::builder()
+            .status(StatusCode::OK)
+            .header(
+                CONTENT_TYPE,
+                "application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList",
+            )
+            .header(ETAG, tag)
+            .body(full_body(Bytes::from(body)))
+            .unwrap()
+    });
+
+    let server = MockK8sServer::start(handler).await;
+    let client = RemoteClient::from_config(
+        RemoteClientConfig::new(server.url())
+            .unwrap()
+            .with_ca_pem(server.ca.cert_pem().as_bytes()),
+    )
+    .unwrap();
+    assert!(client.supports_watch_list());
+
+    let ctx = RequestContext::new(Identity::kube_controller_manager());
+
+    // 1. Initial Aggregated Discovery v2 GET returns 200 + ETag + full body.
+    let first = client
+        .get_aggregated_discovery(&ctx, "/apis", None)
+        .await
+        .expect("first discovery get");
+    let etag1 = match first {
+        ConditionalResponse::Modified { format, body, etag } => {
+            assert_eq!(format, ContentFormat::Json);
+            assert!(!body.is_empty());
+            etag.expect("ETag returned")
+        }
+        other => panic!("expected Modified, got {other:?}"),
+    };
+    assert_eq!(etag1, "\"etag-v1\"");
+
+    // 2. Conditional revalidation with matching ETag returns 304 Not Modified (0 body bytes).
+    let second = client
+        .get_aggregated_discovery(&ctx, "/apis", Some(&etag1))
+        .await
+        .expect("second conditional get");
+    assert_eq!(
+        second,
+        ConditionalResponse::NotModified {
+            etag: Some("\"etag-v1\"".to_owned()),
+        }
+    );
+
+    // 3. Server changes ETag (e.g. CRD added): pooled connection reuses cleanly and gets 200 OK.
+    *current_etag.lock().unwrap() = "\"etag-v2\"".to_owned();
+    *current_body.lock().unwrap() =
+        br#"{"kind":"APIGroupDiscoveryList","apiVersion":"apidiscovery.k8s.io/v2","metadata":{},"items":[{"metadata":{"name":"example.com"},"versions":[]}]}"#
+            .to_vec();
+    let third = client
+        .get_aggregated_discovery(&ctx, "/apis", Some(&etag1))
+        .await
+        .expect("third conditional get");
+    match third {
+        ConditionalResponse::Modified { format, body, etag } => {
+            assert_eq!(format, ContentFormat::Json);
+            assert!(
+                core::str::from_utf8(&body)
+                    .unwrap()
+                    .contains("example.com")
+            );
+            assert_eq!(etag.as_deref(), Some("\"etag-v2\""));
+        }
+        other => panic!("expected Modified after ETag change, got {other:?}"),
+    }
+
+    // Verify exact Aggregated Discovery v2 Accept header and If-None-Match progression.
+    let accepts = observed_accepts.lock().unwrap().clone();
+    assert_eq!(accepts.len(), 3);
+    assert!(accepts.iter().all(|a| a == AGGREGATED_DISCOVERY_ACCEPT));
+    let inms = observed_inms.lock().unwrap().clone();
+    assert_eq!(
+        inms,
+        vec![
+            None,
+            Some("\"etag-v1\"".to_owned()),
+            Some("\"etag-v1\"".to_owned()),
+        ]
+    );
+
+    // 4. Invalid If-None-Match header rejected locally before hitting the network.
+    let bad = client
+        .get_path_conditional(&ctx, "/apis", None, Some("bad\r\nheader"))
+        .await
+        .unwrap_err();
+    assert_eq!(bad.kind(), ClientErrorKind::InvalidArgument);
 }

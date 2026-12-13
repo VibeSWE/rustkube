@@ -210,6 +210,25 @@ pub type DiscoveryFuture = Pin<Box<dyn Future<Output = Result<Vec<ResourceInfo>,
 /// [`ResourceRegistry::set_discovery_source`]).
 pub type DiscoverySource = Arc<dyn Fn() -> DiscoveryFuture + Send + Sync>;
 
+/// Outcome of a conditional discovery poll (ETag / `304 Not Modified` aware).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum DiscoveryPoll {
+    /// Server confirmed the previously cached discovery inventory has not
+    /// changed (e.g. HTTP `304 Not Modified` with zero body bytes).
+    NotModified,
+    /// Server returned a fresh discovery snapshot to reconcile.
+    Modified(Vec<ResourceInfo>),
+}
+
+/// One conditional read of the server's discovery.
+pub type ConditionalDiscoveryFuture =
+    Pin<Box<dyn Future<Output = Result<DiscoveryPoll, String>> + Send>>;
+
+/// Authoritative conditional discovery source supporting `304 Not Modified`
+/// short-circuiting without re-parsing or re-diffing the resource inventory.
+pub type ConditionalDiscoverySource =
+    Arc<dyn Fn() -> ConditionalDiscoveryFuture + Send + Sync>;
+
 /// Hook invoked synchronously by [`ResourceRegistry::register`] (with the
 /// registry write lock held) for every registered resource.
 pub type RegisterHook = Arc<HookFn>;
@@ -262,7 +281,10 @@ struct RegistryState {
     next_entry_id: u64,
     discovery_error: Option<String>,
     /// Authoritative discovery, when the embedder installed one.
-    source: Option<DiscoverySource>,
+    source: Option<ConditionalDiscoverySource>,
+    /// `true` once the installed `source` has delivered at least one
+    /// [`DiscoveryPoll::Modified`] snapshot.
+    has_initial_snapshot: bool,
     /// Why the last [`ResourceRegistry::refresh`] could not read `source`.
     source_error: Option<String>,
     /// Optional live discovery check for `/scale` subresource advertisement.
@@ -281,6 +303,7 @@ impl Default for RegistryState {
             next_entry_id: 1,
             discovery_error: None,
             source: None,
+            has_initial_snapshot: false,
             source_error: None,
             scale_lookup: None,
             hooks: Vec::new(),
@@ -669,12 +692,26 @@ impl ResourceRegistry {
     /// reports a discovery failure: an inventory that was never read is
     /// unknown, not empty.
     pub fn set_discovery_source(&self, source: DiscoverySource) {
+        self.set_conditional_discovery_source(Arc::new(move || {
+            let fut = source();
+            Box::pin(async move { fut.await.map(DiscoveryPoll::Modified) })
+        }));
+    }
+
+    /// Installs a conditional discovery source supporting ETag /
+    /// `304 Not Modified` short-circuiting (see [`DiscoveryPoll`]).
+    ///
+    /// Until the first [`DiscoveryPoll::Modified`] snapshot is received, the
+    /// registry reports a discovery failure and refuses a premature
+    /// [`DiscoveryPoll::NotModified`].
+    pub fn set_conditional_discovery_source(&self, source: ConditionalDiscoverySource) {
         let mut st = self
             .inner
             .state
             .write()
             .unwrap_or_else(PoisonError::into_inner);
         st.source = Some(source);
+        st.has_initial_snapshot = false;
         st.source_error = Some("the served API resources have not been read yet".to_owned());
     }
 
@@ -716,7 +753,22 @@ impl ResourceRegistry {
             return Ok(());
         };
         match source().await {
-            Ok(served) => {
+            Ok(DiscoveryPoll::NotModified) => {
+                let mut st = self
+                    .inner
+                    .state
+                    .write()
+                    .unwrap_or_else(PoisonError::into_inner);
+                if !st.has_initial_snapshot {
+                    let msg =
+                        "discovery returned NotModified before initial snapshot".to_owned();
+                    st.source_error = Some(msg.clone());
+                    return Err(msg);
+                }
+                st.source_error = None;
+                Ok(())
+            }
+            Ok(DiscoveryPoll::Modified(served)) => {
                 // Deduplicate by GVR (last wins) so each served endpoint appears once.
                 let mut deduped: Vec<ResourceInfo> = Vec::with_capacity(served.len());
                 for info in served {
@@ -751,6 +803,7 @@ impl ResourceRegistry {
                         .map(|e| (e.id, e.info))
                         .collect();
                     st.resources = next;
+                    st.has_initial_snapshot = true;
                     st.source_error = None;
                     let changed = !added.is_empty() || !removed.is_empty();
                     changed.then(|| {
@@ -1330,5 +1383,57 @@ mod tests {
                 .any(|(_, removed)| removed.iter().any(|r| r == "widgetbs")),
             "replacement plural widgetbs must never be retired by an older refresh: {log:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn conditional_discovery_short_circuits_not_modified_and_guards_initial_snapshot() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let step = Arc::new(AtomicUsize::new(0));
+        let s2 = Arc::clone(&step);
+        let reg = ResourceRegistry::empty();
+        reg.set_conditional_discovery_source(Arc::new(move || {
+            let n = s2.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async move {
+                match n {
+                    0 | 2 | 4 => Ok(DiscoveryPoll::NotModified),
+                    1 => Ok(DiscoveryPoll::Modified(vec![
+                        ResourceInfo::new("", "v1", "pods", "Pod", true),
+                        ResourceInfo::new("example.com", "v1", "widgets", "Widget", true),
+                    ])),
+                    3 => Err("temporary discovery failure".to_owned()),
+                    _ => Ok(DiscoveryPoll::Modified(vec![ResourceInfo::new(
+                        "", "v1", "pods", "Pod", true,
+                    )])),
+                }
+            })
+        }));
+
+        // Premature NotModified before initial snapshot must fail closed.
+        assert!(reg.refresh().await.is_err());
+        assert!(reg.discovery_error().is_some());
+
+        // First Modified snapshot populates the registry and bumps generation.
+        reg.refresh().await.unwrap();
+        assert_eq!(reg.discovery_error(), None);
+        assert!(reg.lookup_kind("example.com/v1", "Widget").is_some());
+        let gen1 = reg.generation();
+
+        // Subsequent NotModified succeeds without bumping generation or losing state.
+        reg.refresh().await.unwrap();
+        assert_eq!(reg.generation(), gen1);
+        assert!(reg.lookup_kind("example.com/v1", "Widget").is_some());
+
+        // Error surfaces discovery_error(); recovery via NotModified clears it.
+        assert!(reg.refresh().await.is_err());
+        assert!(reg.discovery_error().is_some());
+        reg.refresh().await.unwrap();
+        assert_eq!(reg.discovery_error(), None);
+        assert_eq!(reg.generation(), gen1);
+
+        // Next Modified retires removed CRD and bumps generation.
+        reg.refresh().await.unwrap();
+        assert!(reg.lookup_kind("example.com/v1", "Widget").is_none());
+        assert!(reg.generation() > gen1);
     }
 }
