@@ -84,16 +84,37 @@ jobs:
 
       - name: Install Rust toolchain
         if: matrix.part != 'harness'
+        id: rust
         uses: dtolnay/rust-toolchain@stable
         with:
           components: rustfmt, clippy
 
-      - name: Cache Cargo registry and target
-        if: matrix.part != 'harness'
+      - name: Cache lint dependencies
+        if: matrix.part == 'lint'
         id: rust-cache
         uses: Swatinem/rust-cache@v2
         with:
           key: tier1-${{ matrix.part }}
+
+      # Dependency-only hits still rebuilt 54-158 workspace targets in
+      # run 49110952916. Keep the integration binaries and fingerprints
+      # together. Cargo invalidates changed inputs within a manifest key.
+      - name: Cache Cargo registry and test builds
+        if: startsWith(matrix.part, 'test-')
+        id: test-cache
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/git/db
+            target/debug
+            ${{ runner.temp }}/tier1-inputs
+          key: tier1-${{ matrix.part }}-${{ runner.os }}-${{ runner.arch }}-${{ steps.rust.outputs.cachekey }}-${{ hashFiles('**/Cargo.toml', '**/Cargo.lock', '.cargo/config.toml') }}
+
+      - name: Restore timestamps of identical Cargo inputs
+        if: startsWith(matrix.part, 'test-')
+        run: python3 -IB scripts/ci-cargo-inputs.py "$RUNNER_TEMP/tier1-inputs"
 
       - name: Run Tier-1 PR gate
         env:
@@ -115,7 +136,7 @@ jobs:
           # Always enforce the budget for the Rust-independent harnesses.
           # Rust jobs enforce it on a cache hit.
           CI_TIER1_MAX_SECS: "900"
-          CI_ENFORCE_BUDGET: ${{ (matrix.part == 'harness' || steps.rust-cache.outputs.cache-hit == 'true') && '1' || '0' }}
+          CI_ENFORCE_BUDGET: ${{ (matrix.part == 'harness' || steps.rust-cache.outputs.cache-hit == 'true' || steps.test-cache.outputs.cache-hit == 'true') && '1' || '0' }}
         run: ./scripts/ci-tier1.sh
 
   # MSRV — Minimum Supported Rust Version (1.87.0)

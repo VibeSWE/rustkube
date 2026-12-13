@@ -37,3 +37,27 @@ check_shard 1 CI_TIER1_MAX_SECS=0
 grep -q 'ERROR: .*checks passed but took' "$tmp/log"
 check_shard 0 CI_TIER1_MAX_SECS=0 CI_ENFORCE_BUDGET=0
 grep -q 'WARNING: .*checks passed but took' "$tmp/log"
+
+# A new checkout makes every input look newer than the cache. Restore only
+# identical files, including fixtures with spaces, and leave symlinks alone.
+git init -q "$tmp/checkout"
+cd "$tmp/checkout"
+mkdir crates
+printf 'old\n' > crates/lib.rs
+cp crates/lib.rs "crates/embedded fixture"
+cp crates/lib.rs crates/mode
+ln -s ../outside crates/link
+touch -d @1000000000 crates/lib.rs "crates/embedded fixture" crates/mode outside
+git add crates
+python3 -IB "$here/ci-cargo-inputs.py" "$tmp/inputs"
+printf 'new\n' > crates/lib.rs
+chmod +x crates/mode
+printf 'old\n' > crates/added.rs
+git add crates
+touch -d @1100000000 crates/lib.rs "crates/embedded fixture" crates/mode crates/added.rs outside
+python3 -IB "$here/ci-cargo-inputs.py" "$tmp/inputs"
+[[ $(stat -c %Y "crates/embedded fixture") == 1000000000 ]]
+for file in crates/lib.rs crates/mode crates/added.rs outside; do
+    [[ $(stat -c %Y "$file") == 1100000000 ]]
+done
+git diff --exit-code
