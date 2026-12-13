@@ -150,10 +150,10 @@ use crate::ha::persist::{
     load_hard_state, wal_spans_floor,
 };
 use crate::ha::snapshot::{
-    HaSnapMeta, RunOutcome, SnapshotBlob, SnapshotLimits, SnapshotRun, SnapshotTask,
+    HaSnapMeta, RunOutcome, SnapshotBlob, SnapshotInfo, SnapshotLimits, SnapshotRun, SnapshotTask,
     carries_local_membership_flags, decode_snapshot, decode_snapshot_meta,
     encode_bounded_with_ttls, publish_blob, rewrite_local_meta, rewrite_min_replay_lsn,
-    rewrite_wal_floor, scan_snapshots, wire_blob,
+    rewrite_wal_floor, scan_snapshots_streaming, wire_blob, wire_blob_from_vec,
 };
 use crate::raft::{
     Applied, Tentative, apply_entry, kv_of, next_instance_id, plan_batch, put_entry,
@@ -275,11 +275,17 @@ pub struct HaConfig {
     /// capped at [`DEFAULT_MAX_ENTRY_BYTES`] (2 MiB: a 1.5 MiB object + envelope), resolved
     /// at [`Replica::open`]. A larger write answers `413` ([`StoreError::EntityTooLarge`]).
     pub max_entry_bytes: usize,
-    /// Snapshot after this many applied entries (`0`: only on demand).
+    /// Snapshot after this many applied entries (`0`: only on demand / byte cap).
     pub checkpoint_every_entries: u64,
+    /// Snapshot after this many applied log payload bytes (`0`: only entry count / on demand).
+    pub checkpoint_every_bytes: u64,
     /// Entries kept in memory below the newest snapshot (followers lagging less than
     /// this catch up from the log instead of a snapshot).
     pub log_retain_entries: u64,
+    /// Payload bytes kept in memory below the newest snapshot (`0`: only entry count).
+    /// Always retains a small entry floor (`min(64, log_retain_entries)`) even when
+    /// entries are large.
+    pub log_retain_bytes: u64,
     /// Snapshots kept on disk (`>= 1`).
     pub retain_snapshots: usize,
     /// Unresolved proposals answer `504` after this many ticks.
@@ -323,7 +329,9 @@ impl HaConfig {
             mvcc: MvccConfig::default(),
             max_entry_bytes: 0,
             checkpoint_every_entries: 16_384,
+            checkpoint_every_bytes: 64 * 1024 * 1024,
             log_retain_entries: 4096,
+            log_retain_bytes: 32 * 1024 * 1024,
             retain_snapshots: 2,
             proposal_timeout_ticks: 100,
             promote_max_lag: 1024,
@@ -746,7 +754,7 @@ pub struct Replica {
     /// led.
     led: Option<LedTerm>,
     next_remote: u64,
-    latest: Option<Arc<SnapshotBlob>>,
+    latest: Option<SnapshotInfo>,
     retained: BTreeMap<u64, u64>,
     snap_in_flight: bool,
     gate: Arc<AtomicU64>,
@@ -768,6 +776,7 @@ pub struct Replica {
     /// never records a lower one.
     min_replay_lsn: u64,
     since_snapshot: u64,
+    since_snapshot_bytes: u64,
     /// A snapshot is due regardless of [`Self::snap_failed_at`] (an explicit request) or
     /// already gated by it (a peer's request).
     force_snapshot: bool,
@@ -832,7 +841,7 @@ struct Base {
     mvcc: MvccCacher,
     ttls: TtlIndex,
     compacted_rev: Revision,
-    blob: Option<Arc<SnapshotBlob>>,
+    snap: Option<SnapshotInfo>,
     retained: BTreeMap<u64, u64>,
     /// Genuinely corrupt (CRC/magic/structure) checkpoints skipped during `scan_snapshots`;
     /// removed only once the WAL open, replay and config checks have all succeeded.
@@ -884,7 +893,7 @@ impl Replica {
             writer.enable_mark_slots();
         }
         writer.adopt_recovered_tip(&mut rec, ckpts)?;
-        let base = Self::clamp_replay_floor(base, writer.wal().durable_index(), ckpts)?;
+        let base = Self::clamp_replay_floor(&cfg, base, writer.wal().durable_index(), ckpts)?;
         let r = Self::assemble(cfg, base, rec, limits)?;
         ckpts.bind(r.owner);
         Ok((r, writer))
@@ -913,7 +922,7 @@ impl Replica {
             let floor = Self::publish_single_node_upgrade_snapshot(cfg, base, rec, ckpts)?;
             return Ok(Some(floor));
         }
-        Self::raise_snapshot_wal_floor(base, rec, ckpts)
+        Self::raise_snapshot_wal_floor(cfg, base, rec, ckpts)
     }
 
     /// `true` when `rec` reflects un-upgraded pre-HA single-node WAL state. Durable HA
@@ -969,7 +978,7 @@ impl Replica {
         let sidecar = load_hard_state(ckpts)?;
         // Pre-upgrade snapshots (up to the legacy cap) always recover; only new
         // publications and transfers obey `max_snapshot_file_bytes`.
-        let loaded = scan_snapshots(
+        let loaded = scan_snapshots_streaming(
             ckpts,
             cfg.node.cluster_id,
             cfg.max_snapshot_file_bytes.max(MAX_RECOVERY_SNAPSHOT_BYTES),
@@ -980,15 +989,15 @@ impl Replica {
         let wal_floor = loaded.retained.values().copied().max().unwrap_or(0);
         let owner = next_instance_id();
         let base = match loaded.latest {
-            Some((meta, ck, blob)) => {
+            Some((meta, ck, snap_info)) => {
                 let snap_lineage = if meta.authoritative_membership {
                     meta.lineage_id
                 } else {
                     0
                 };
                 let lineage_id = Self::persisted_lineage(snap_lineage, sidecar.lineage_id)?;
-                let (origin, blob) = if meta.authoritative_membership {
-                    (BaseOrigin::Authoritative(meta.membership), Some(blob))
+                let (origin, snap) = if meta.authoritative_membership {
+                    (BaseOrigin::Authoritative(meta.membership), Some(snap_info))
                 } else if meta.membership.voters().is_empty()
                     && meta.membership.learners().is_empty()
                 {
@@ -1026,7 +1035,7 @@ impl Replica {
                         })?,
                     ttls,
                     compacted_rev: ck.meta.compacted_rev,
-                    blob,
+                    snap,
                     retained: loaded.retained,
                     skipped: loaded.skipped,
                     wal_floor,
@@ -1057,7 +1066,7 @@ impl Replica {
                     compacted_rev: mvcc.compacted_revision(),
                     mvcc,
                     ttls: TtlIndex::new(),
-                    blob: None,
+                    snap: None,
                     retained: loaded.retained,
                     skipped: loaded.skipped,
                     wal_floor,
@@ -1300,7 +1309,7 @@ impl Replica {
             max_file: cfg.max_snapshot_file_bytes.min(cfg.node.max_snapshot_bytes),
         };
         let upgrade_ttls = base.ttls.snapshot_ttls();
-        let blob = Arc::new(encode_bounded_with_ttls(
+        let blob = encode_bounded_with_ttls(
             &meta,
             KvStore::current_revision(&base.mvcc),
             base.compacted_rev,
@@ -1308,10 +1317,13 @@ impl Replica {
             upgrade_ttls.as_deref(),
             cfg.zstd_level,
             snap_limits,
-        )?);
+        )?;
+        let snap_info =
+            SnapshotInfo::from_local(&meta, u64::try_from(blob.bytes.len()).unwrap_or(u64::MAX));
         ckpts
             .publish(target, &blob.bytes)
             .map_err(|e| io_err("publish single-node upgrade snapshot", e))?;
+        drop(blob);
         if let Ok(all) = ckpts.list() {
             for old in all {
                 if old != HARD_STATE_INDEX && old < target {
@@ -1322,7 +1334,7 @@ impl Replica {
         base.at = (target, term);
         base.origin = BaseOrigin::Authoritative(base.membership.clone());
         base.min_replay_lsn = min_replay_lsn;
-        base.blob = Some(blob);
+        base.snap = Some(snap_info);
         base.wal_floor = wal_floor;
         base.retained.clear();
         base.retained.insert(target, wal_floor);
@@ -1347,34 +1359,38 @@ impl Replica {
     /// recompressing) so `rk-wal` can recycle superseded segments immediately instead of
     /// staying wedged at `applied == newest`.
     fn raise_snapshot_wal_floor(
+        cfg: &HaConfig,
         base: &mut Base,
         rec: &mut Recovered,
         ckpts: &mut dyn CheckpointStore,
     ) -> Result<Option<u64>> {
-        let Some(blob) = base.blob.as_ref() else {
+        let Some(snap) = base.snap else {
             return Ok(None);
         };
         let proved = wal_spans_floor(&rec.wal_spans, base.at.0);
         if proved <= base.wal_floor {
             return Ok(None);
         }
-        let (index, term) = (blob.index, blob.term);
+        let index = snap.index;
         // If the reset marker of a `requires_reset` snapshot was already replayed
         // (`pending_reset` is `None`), advancing `wal_floor` to `proved` may recycle
         // that marker's segment: clear `requires_reset` so the next open skips `<= proved`
         // directly instead of waiting for a recycled marker.
         let requires_reset = base.requires_reset && rec.pending_reset.is_some();
-        let bytes = rewrite_local_meta(&blob.bytes, proved, requires_reset, base.min_replay_lsn)
+        let limit = cfg.max_snapshot_file_bytes.max(MAX_RECOVERY_SNAPSHOT_BYTES);
+        let raw = ckpts
+            .read(index, limit)
+            .map_err(|e| io_err("read snapshot to raise wal_floor", e))?;
+        let bytes = rewrite_local_meta(&raw, proved, requires_reset, base.min_replay_lsn)
             .map_err(|e| codec_err(ErrorKind::CheckpointCorrupt, "reseal snapshot wal_floor", e))?;
+        drop(raw);
         ckpts
             .publish(index, &bytes)
             .map_err(|e| io_err("publish raised snapshot wal_floor", e))?;
-        base.blob = Some(Arc::new(SnapshotBlob {
-            index,
-            term,
-            crc: rk_wal::crc32c(&bytes),
-            bytes,
-        }));
+        let wire_len = u64::try_from(bytes.len())
+            .unwrap_or(u64::MAX)
+            .saturating_sub(if base.min_replay_lsn > 0 { 8 } else { 0 });
+        base.snap = Some(SnapshotInfo { wire_len, ..snap });
         base.wal_floor = proved;
         base.requires_reset = requires_reset;
         base.retained.insert(index, proved);
@@ -1391,25 +1407,29 @@ impl Replica {
     /// and re-published durably before anything new is written, so the next replay never
     /// skips the new records.
     fn clamp_replay_floor(
+        cfg: &HaConfig,
         mut base: Base,
         durable: u64,
         ckpts: &mut dyn CheckpointStore,
     ) -> Result<Base> {
         let next = durable + 1;
-        let Some(blob) = base.blob.as_ref().filter(|_| base.min_replay_lsn > next) else {
+        let Some(snap) = base.snap.filter(|_| base.min_replay_lsn > next) else {
             return Ok(base);
         };
-        let bytes = rewrite_min_replay_lsn(&blob.bytes, next)
+        let limit = cfg.max_snapshot_file_bytes.max(MAX_RECOVERY_SNAPSHOT_BYTES);
+        let raw = ckpts
+            .read(snap.index, limit)
+            .map_err(|e| io_err("read snapshot to clamp replay floor", e))?;
+        let bytes = rewrite_min_replay_lsn(&raw, next)
             .map_err(|e| codec_err(ErrorKind::CheckpointCorrupt, "reseal snapshot", e))?;
+        drop(raw);
         ckpts
-            .publish(blob.index, &bytes)
+            .publish(snap.index, &bytes)
             .map_err(|e| io_err("publish snapshot replay floor", e))?;
-        base.blob = Some(Arc::new(SnapshotBlob {
-            index: blob.index,
-            term: blob.term,
-            crc: rk_wal::crc32c(&bytes),
-            bytes,
-        }));
+        let wire_len = u64::try_from(bytes.len())
+            .unwrap_or(u64::MAX)
+            .saturating_sub(if next > 0 { 8 } else { 0 });
+        base.snap = Some(SnapshotInfo { wire_len, ..snap });
         base.min_replay_lsn = next;
         Ok(base)
     }
@@ -1494,6 +1514,7 @@ impl Replica {
             runs: rec.runs,
             min_replay_lsn: base.min_replay_lsn,
             since_snapshot: 0,
+            since_snapshot_bytes: 0,
             force_snapshot: false,
             ring_full_snapshot: false,
             pending_retry_snapshot: false,
@@ -1514,10 +1535,10 @@ impl Replica {
             owner: base.owner,
             cfg,
         };
-        if let Some(blob) = base.blob {
+        if let Some(snap) = base.snap {
             // A snapshot over the publication cap still recovers, but is never
             // streamed: a receiver configured like this replica would refuse it forever.
-            r.adopt_send_source(blob);
+            r.adopt_send_source(snap);
         }
         r.apply_committed();
         r.node.campaign_if_sole_voter();
@@ -1583,11 +1604,34 @@ impl Replica {
         self.compacted_rev
     }
 
-    /// Newest snapshot (published or installed), in wire form ([`wire_blob`]: the local
-    /// replay floor is kept in the published file only, see [`Self::min_replay_lsn`]).
+    /// Lightweight metadata of the newest snapshot (published or installed). The
+    /// compressed bytes are not retained in RAM when no peer is actively receiving a
+    /// snapshot; call [`Self::load_latest_wire_snapshot`] when wire bytes are needed.
     #[must_use]
-    pub fn latest_snapshot(&self) -> Option<&Arc<SnapshotBlob>> {
-        self.latest.as_ref()
+    pub fn latest_snapshot(&self) -> Option<SnapshotInfo> {
+        self.latest
+    }
+
+    /// Loads the newest snapshot from `ckpts` on demand and converts it to wire form in
+    /// place ([`wire_blob_from_vec`]). Returns `Ok(None)` when no snapshot exists or it
+    /// is not streamable.
+    pub fn load_latest_wire_snapshot(
+        &self,
+        ckpts: &mut dyn CheckpointStore,
+    ) -> Result<Option<Arc<SnapshotBlob>>> {
+        let Some(info) = self.latest.filter(|l| l.streamable) else {
+            return Ok(None);
+        };
+        let limit = self
+            .cfg
+            .max_snapshot_file_bytes
+            .max(MAX_RECOVERY_SNAPSHOT_BYTES);
+        let raw = ckpts
+            .read(info.index, limit)
+            .map_err(|e| io_err("read snapshot for wire transfer", e))?;
+        let wire = wire_blob_from_vec(raw)
+            .map_err(|e| codec_err(ErrorKind::CheckpointCorrupt, "wire snapshot", e))?;
+        Ok(Some(Arc::new(wire)))
     }
 
     /// Replay floor of the newest local snapshot (recovered or issued; never sent).
@@ -1794,11 +1838,11 @@ impl Replica {
     /// snapshot, whose WAL suffix may need a reset marker this run never queued.
     pub fn on_snapshot_done(&mut self, res: Result<SnapshotRun>) {
         self.snap_in_flight = false;
-        let (blob, floor) = match res {
-            Ok(SnapshotRun(RunOutcome::Published { blob, floor, owner }))
+        let (info, floor) = match res {
+            Ok(SnapshotRun(RunOutcome::Published { info, floor, owner }))
                 if owner == self.owner =>
             {
-                (blob, floor)
+                (info, floor)
             }
             Ok(SnapshotRun(RunOutcome::Encoded { blob, owner })) if owner == self.owner => {
                 self.snapshot_succeeded();
@@ -1815,8 +1859,8 @@ impl Replica {
             }
         };
         self.snapshot_succeeded();
-        if self.latest.as_ref().is_some_and(|l| {
-            l.index > blob.index || (l.index == blob.index && floor <= self.min_wal_floor)
+        if self.latest.is_some_and(|l| {
+            l.index > info.index || (l.index == info.index && floor <= self.min_wal_floor)
         }) {
             // An installed snapshot overtook it (or a same-index publish did not raise
             // the WAL floor); nothing to adopt.
@@ -1826,19 +1870,29 @@ impl Replica {
         // acknowledged while it was built, and a reset marker queued now would make a
         // crash before it lose them ([`Self::maybe_snapshot`]).
         self.stats.snapshots_published += 1;
-        self.retained.insert(blob.index, floor);
+        self.retained.insert(info.index, floor);
         let keep = self.cfg.retain_snapshots;
         while self.retained.len() > keep {
             self.retained.pop_first();
         }
-        self.adopt_snapshot(blob);
+        self.adopt_snapshot(info);
     }
 
-    fn adopt_snapshot(&mut self, blob: Arc<SnapshotBlob>) {
-        self.runs.prune(blob.index);
-        let trim = blob.index.saturating_sub(self.cfg.log_retain_entries);
-        self.node.compact_log(trim);
-        self.adopt_send_source(blob);
+    fn adopt_snapshot(&mut self, info: SnapshotInfo) {
+        self.runs.prune(info.index);
+        let trim_entries = info.index.saturating_sub(self.cfg.log_retain_entries);
+        let trim_bytes = if self.cfg.log_retain_bytes > 0 {
+            let min_entries = 64u64.min(self.cfg.log_retain_entries);
+            self.node.log().compact_index_for_bytes(
+                info.index,
+                self.cfg.log_retain_bytes,
+                min_entries,
+            )
+        } else {
+            0
+        };
+        self.node.compact_log(trim_entries.max(trim_bytes));
+        self.adopt_send_source(info);
         if self.ring_full {
             // A full ring cannot wait for the older retained snapshot to age out.
             self.release_to_newest();
@@ -1847,20 +1901,14 @@ impl Replica {
         }
     }
 
-    /// Makes `blob` the newest snapshot, in wire form, and — when within the publication
-    /// cap — the source of outbound transfers (a stale transfer switches to it on its
-    /// next rewind).
-    fn adopt_send_source(&mut self, blob: Arc<SnapshotBlob>) {
-        let Ok(wire) = wire_blob(&blob) else {
-            // An empty-voter snapshot (e.g. pre-join) is never streamed.
-            self.latest = Some(blob);
-            return;
-        };
-        let len = u64::try_from(wire.bytes.len()).unwrap_or(u64::MAX);
-        if len <= self.snapshot_limits().max_file {
-            self.node.set_snapshot_source(Arc::clone(&wire));
+    /// Registers `info` as the newest snapshot and — when streamable and within the
+    /// publication cap — as the on-demand source of outbound transfers (bytes stay on
+    /// disk until a peer actually enters `PState::Snapshot`).
+    fn adopt_send_source(&mut self, info: SnapshotInfo) {
+        self.latest = Some(info);
+        if info.streamable && info.wire_len <= self.snapshot_limits().max_file {
+            self.node.set_snapshot_meta(info);
         }
-        self.latest = Some(wire);
     }
 
     /// A transfer-only re-encode of the newest snapshot's index finished: the send source
@@ -1871,7 +1919,7 @@ impl Replica {
         };
         let len = u64::try_from(wire.bytes.len()).unwrap_or(u64::MAX);
         if len <= self.snapshot_limits().max_file {
-            self.node.set_snapshot_source(wire);
+            self.node.provide_snapshot_source(wire, false);
         }
     }
 
@@ -1979,6 +2027,27 @@ impl Replica {
         };
         if !self.poisoned {
             self.answer_remote();
+            if self.node.needs_snapshot_source() {
+                let loaded = self
+                    .load_latest_wire_snapshot(ckpts)
+                    .ok()
+                    .flatten()
+                    .filter(|w| {
+                        u64::try_from(w.bytes.len()).unwrap_or(u64::MAX)
+                            <= self.snapshot_limits().max_file
+                    });
+                match loaded {
+                    Some(wire) => self.node.provide_snapshot_source(wire, true),
+                    None => {
+                        self.node.clear_snapshot_meta();
+                        if self.applied > self.snap_failed_at {
+                            self.force_snapshot = true;
+                            self.transfer_wanted = true;
+                        }
+                    }
+                }
+            }
+            self.node.clear_idle_snapshot_source();
         }
         let (messages, persist) = if self.poisoned {
             (Vec::new(), Vec::new())
@@ -2059,19 +2128,23 @@ impl Replica {
                 self.responses.push((p.id, resp));
             }
         }
-        let mut keep = VecDeque::new();
-        for (id, req, age) in core::mem::take(&mut self.waiting) {
-            if age + 1 >= limit {
-                self.respond_err(
-                    id,
-                    &req,
-                    StoreError::Transient("leader not ready (timeout)"),
-                );
+        let responses = &mut self.responses;
+        self.waiting.retain_mut(|(id, req, age)| {
+            if *age + 1 >= limit {
+                let e = StoreError::Transient("leader not ready (timeout)");
+                let r = match req {
+                    Request::Propose(_) => Response::Proposal(Err(e)),
+                    Request::Read => Response::Read(Err(e)),
+                    Request::Conf { .. } => Response::Conf(Err(e)),
+                    Request::Transfer(_) => Response::Transfer(Err(e)),
+                };
+                responses.push((*id, r));
+                false
             } else {
-                keep.push_back((id, req, age + 1));
+                *age += 1;
+                true
             }
-        }
-        self.waiting = keep;
+        });
         let mut stale = Vec::new();
         for (&ctx, r) in &mut self.reads {
             r.age += 1;
@@ -2082,18 +2155,19 @@ impl Replica {
         for ctx in stale {
             self.fail_read(ctx, "linearizable read timed out");
         }
-        let mut kept = Vec::new();
-        for (id, target, age) in core::mem::take(&mut self.transfers) {
-            if age + 1 >= limit {
-                self.responses.push((
-                    id,
+        let responses = &mut self.responses;
+        self.transfers.retain_mut(|(id, _target, age)| {
+            if *age + 1 >= limit {
+                responses.push((
+                    *id,
                     Response::Transfer(Err(StoreError::Transient("leadership transfer timed out"))),
                 ));
+                false
             } else {
-                kept.push((id, target, age + 1));
+                *age += 1;
+                true
             }
-        }
-        self.transfers = kept;
+        });
     }
 
     fn process_waiting(&mut self) {
@@ -2533,18 +2607,18 @@ impl Replica {
 
     fn age_forwards(&mut self) {
         let limit = self.cfg.proposal_timeout_ticks;
-        let mut keep = VecDeque::new();
-        for mut item in core::mem::take(&mut self.fwd_queue) {
+        let fwd_held_bytes = &mut self.fwd_held_bytes;
+        let responses = &mut self.responses;
+        self.fwd_queue.retain_mut(|item| {
             if item.age + 1 >= limit {
-                self.fwd_release(&item.enc);
-                self.responses
-                    .push((item.id, Response::Proposal(Err(NO_LEADER_TIMEOUT))));
+                *fwd_held_bytes = fwd_held_bytes.saturating_sub(item.enc.len());
+                responses.push((item.id, Response::Proposal(Err(NO_LEADER_TIMEOUT))));
+                false
             } else {
                 item.age += 1;
-                keep.push_back(item);
+                true
             }
-        }
-        self.fwd_queue = keep;
+        });
         let mut expired = Vec::new();
         for (&ctx, w) in &mut self.fwd_inflight {
             w.item.age += 1;
@@ -2725,6 +2799,9 @@ impl Replica {
             }
             self.node.set_applied(index);
             self.since_snapshot += 1;
+            self.since_snapshot_bytes = self
+                .since_snapshot_bytes
+                .saturating_add(u64::try_from(e.len()).unwrap_or(u64::MAX));
             self.stats.applied_entries += 1;
             self.answer_applied(index, e.term, pending, result);
         }
@@ -3119,14 +3196,16 @@ impl Replica {
             return None;
         }
         let every = self.cfg.checkpoint_every_entries;
+        let every_bytes = self.cfg.checkpoint_every_bytes;
         // A full ring never re-encodes an index whose attempt failed deterministically.
         let ring_due = self.ring_full_snapshot
             && (self.explicit_snapshot || self.applied > self.snap_failed_at);
         let due = self.force_snapshot
             || ring_due
             || self.pending_retry_snapshot
-            || (every > 0 && self.since_snapshot >= every);
-        let newest = self.latest.as_ref().map_or(0, |b| b.index);
+            || (every > 0 && self.since_snapshot >= every)
+            || (every_bytes > 0 && self.since_snapshot_bytes >= every_bytes);
+        let newest = self.latest.map_or(0, |b| b.index);
         if !due {
             return None;
         }
@@ -3151,7 +3230,10 @@ impl Replica {
             let resend = self.transfer_wanted
                 && self.applied > 0
                 && self.applied == newest
-                && self.node.snapshot_source().is_none_or(|s| s.index < newest);
+                && self
+                    .node
+                    .snapshot_source_meta()
+                    .is_none_or(|s| s.index < newest);
             self.clear_snapshot_triggers();
             return if resend { self.transfer_task() } else { None };
         }
@@ -3190,6 +3272,7 @@ impl Replica {
         self.min_replay_lsn = min_replay_lsn;
         self.clear_snapshot_triggers();
         self.since_snapshot = 0;
+        self.since_snapshot_bytes = 0;
         self.snap_in_flight = true;
         self.snap_task_at = self.applied;
         let keep_n = self.cfg.retain_snapshots.saturating_sub(1);
@@ -3365,12 +3448,14 @@ impl Replica {
             self.snapshot_limits(),
         );
         let blob = match built {
-            Ok(b) => Arc::new(b),
+            Ok(b) => b,
             Err(e) => {
                 self.snapshot_failed(&e, index);
                 return;
             }
         };
+        let snap_info =
+            SnapshotInfo::from_local(&meta, u64::try_from(blob.bytes.len()).unwrap_or(u64::MAX));
         match publish_blob(ckpts, &self.gate, &blob, &[]) {
             Ok(Some(())) => {}
             Ok(None) => return,
@@ -3385,8 +3470,10 @@ impl Replica {
                 return;
             }
         }
+        drop(blob);
         self.clear_snapshot_triggers();
         self.since_snapshot = 0;
+        self.since_snapshot_bytes = 0;
         self.snapshot_succeeded();
         self.stats.snapshots_published += 1;
         self.retained.clear();
@@ -3395,7 +3482,7 @@ impl Replica {
         self.release_floor(floor);
         self.node.rebase_on_snapshot(index, term);
         self.runs.prune(index);
-        self.adopt_send_source(blob);
+        self.adopt_send_source(snap_info);
     }
 
     /// Publication limits: never a snapshot recovery would refuse to read, nor one this
@@ -3471,12 +3558,19 @@ impl Replica {
             self.node.reject_snapshot();
             return;
         }
-        let blob = Arc::new(SnapshotBlob {
+        let blob = SnapshotBlob {
             index,
             term,
             crc: rk_wal::crc32c(&bytes),
             bytes,
-        });
+        };
+        let installed_info = SnapshotInfo {
+            index,
+            term,
+            // Installed snapshot has `min_replay_lsn == 0`, so local and wire lengths match.
+            wire_len: u64::try_from(blob.bytes.len()).unwrap_or(u64::MAX),
+            streamable: !meta.membership.voters().is_empty() && lineage_id != 0,
+        };
         // Durable before acknowledged. Published before the log reset marker is written:
         // `requires_reset` keeps a crash in between from replaying the old suffix.
         match publish_blob(ckpts, &self.gate, &blob, &[]) {
@@ -3494,6 +3588,7 @@ impl Replica {
                 return;
             }
         }
+        drop(blob);
         self.publish_replacement(mvcc);
         self.ttls = restored_ttls;
         self.expiry_in_flight = None;
@@ -3501,6 +3596,7 @@ impl Replica {
         self.compacted_rev = ck.meta.compacted_rev;
         self.tent = None;
         self.since_snapshot = 0;
+        self.since_snapshot_bytes = 0;
         self.stats.snapshots_installed += 1;
         let covered: Vec<u64> = self.proposals.range(..=index).map(|(&i, _)| i).collect();
         for i in covered {
@@ -3529,7 +3625,7 @@ impl Replica {
         let _ = self.node.adopt_lineage(lineage_id);
         debug_assert_eq!(self.node.lineage_id(), lineage_id);
         self.node.install_snapshot(index, term, meta.membership);
-        self.adopt_send_source(blob);
+        self.adopt_send_source(installed_info);
     }
 }
 

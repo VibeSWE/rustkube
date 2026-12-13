@@ -942,20 +942,333 @@ fn find_free_with_offset(
     u32::try_from(found).ok()
 }
 
-/// Addresses and ports held by live services.
-#[derive(Debug, Default)]
-struct InUse {
-    ips: BTreeSet<u32>,
-    ips6: BTreeSet<Ipv6Addr>,
-    ports: BTreeSet<i32>,
+/// Compact bitset over a contiguous `u32` range `[lo, lo + count)` (e.g., an
+/// IPv4 `/16` = 65,536 bits = 8 KiB, or the default NodePort range
+/// `30000..=32767` = 2,768 bits = 352 B).
+#[derive(Clone, Debug, Default)]
+struct BitRange {
+    lo: u32,
+    count: u32,
+    words: Vec<u64>,
 }
 
-impl InUse {
+impl BitRange {
+    fn new(lo: u32, count: u32) -> Self {
+        let n_words = (count as usize).div_ceil(64);
+        Self {
+            lo,
+            count,
+            words: vec![0u64; n_words],
+        }
+    }
+
+    #[inline]
+    fn idx(&self, v: u32) -> Option<(usize, u64)> {
+        let off = v.checked_sub(self.lo)?;
+        if off >= self.count {
+            return None;
+        }
+        let i = (off as usize) >> 6;
+        let bit = 1u64 << (off & 63);
+        Some((i, bit))
+    }
+
+    #[inline]
+    fn contains(&self, v: u32) -> Option<bool> {
+        let (i, bit) = self.idx(v)?;
+        Some(self.words.get(i).is_some_and(|w| (*w & bit) != 0))
+    }
+
+    #[inline]
+    fn set(&mut self, v: u32) -> Option<bool> {
+        let (i, bit) = self.idx(v)?;
+        let w = self.words.get_mut(i)?;
+        let was = (*w & bit) != 0;
+        *w |= bit;
+        Some(!was)
+    }
+
+    #[inline]
+    fn clear(&mut self, v: u32) -> Option<bool> {
+        let (i, bit) = self.idx(v)?;
+        let w = self.words.get_mut(i)?;
+        let was = (*w & bit) != 0;
+        *w &= !bit;
+        Some(was)
+    }
+}
+
+/// Maximum usable IPv4 addresses backed by an inline dense bitmap (`/16` =
+/// 8 KiB). Larger CIDRs (e.g. default `/12`) use `v4_overflow` (`BTreeSet<u32>`)
+/// which stays O(live services) in RAM rather than allocating 128 KiB.
+const MAX_V4_BITMAP_COUNT: u32 = 65_536;
+
+/// Incremental in-memory index of allocated Service ClusterIPs and NodePorts.
+///
+/// Seeded lazily on the first Service allocation, updated in O(1) on every
+/// committed Service create/update/delete, and re-synchronized automatically
+/// on range-full or CAS race so multi-apiserver setups stay 100% consistent
+/// without scanning every Service on every write.
+#[derive(Debug)]
+pub(crate) struct ServiceAllocIndex {
+    seeded: bool,
+    synced_rev: Revision,
+    v4_bitmap: Option<BitRange>,
+    v4_overflow: BTreeSet<u32>,
+    v6: BTreeSet<Ipv6Addr>,
+    port_bitmap: Option<BitRange>,
+    port_overflow: BTreeSet<i32>,
+    /// Keys held at seed time by pre-reservation legacy Services that had no
+    /// corresponding reservation entry in storage.
+    legacy_unreserved: BTreeSet<String>,
+}
+
+impl Default for ServiceAllocIndex {
+    fn default() -> Self {
+        Self {
+            seeded: false,
+            synced_rev: Revision(0),
+            v4_bitmap: None,
+            v4_overflow: BTreeSet::new(),
+            v6: BTreeSet::new(),
+            port_bitmap: None,
+            port_overflow: BTreeSet::new(),
+            legacy_unreserved: BTreeSet::new(),
+        }
+    }
+}
+
+impl ServiceAllocIndex {
+    fn reset_for_config(&mut self, cfg: &ServiceAllocConfig) {
+        self.v4_bitmap = [Some(cfg.primary_cidr), cfg.secondary_cidr]
+            .into_iter()
+            .flatten()
+            .find_map(|c| match c {
+                IpCidr::V4 { .. } => c.usable_bounds().and_then(|(lo, count)| {
+                    if count <= u64::from(MAX_V4_BITMAP_COUNT) {
+                        Some(BitRange::new(
+                            u32::try_from(lo).ok()?,
+                            u32::try_from(count).ok()?,
+                        ))
+                    } else {
+                        None
+                    }
+                }),
+                IpCidr::V6 { .. } => None,
+            });
+        self.v4_overflow.clear();
+        self.v6.clear();
+        let port_lo = u32::from(cfg.node_port_range.start());
+        let port_count = cfg.node_port_range.len();
+        self.port_bitmap = (port_count > 0).then(|| BitRange::new(port_lo, port_count));
+        self.port_overflow.clear();
+        self.legacy_unreserved.clear();
+        self.seeded = false;
+        self.synced_rev = Revision(0);
+    }
+
+    fn contains_v4(&self, ip: u32) -> bool {
+        if let Some(bm) = &self.v4_bitmap {
+            if let Some(hit) = bm.contains(ip) {
+                return hit;
+            }
+        }
+        self.v4_overflow.contains(&ip)
+    }
+
+    fn insert_v4(&mut self, ip: u32) {
+        if let Some(bm) = &mut self.v4_bitmap {
+            if bm.set(ip).is_some() {
+                return;
+            }
+        }
+        self.v4_overflow.insert(ip);
+    }
+
+    fn remove_v4(&mut self, ip: u32) {
+        if let Some(bm) = &mut self.v4_bitmap {
+            if bm.clear(ip).is_some() {
+                return;
+            }
+        }
+        self.v4_overflow.remove(&ip);
+    }
+
+    fn contains_v6(&self, ip: &Ipv6Addr) -> bool {
+        self.v6.contains(ip)
+    }
+
+    fn insert_v6(&mut self, ip: Ipv6Addr) {
+        self.v6.insert(ip);
+    }
+
+    fn remove_v6(&mut self, ip: &Ipv6Addr) {
+        self.v6.remove(ip);
+    }
+
+    fn contains_port(&self, p: i32) -> bool {
+        if let (Some(bm), Ok(pu)) = (&self.port_bitmap, u32::try_from(p)) {
+            if let Some(hit) = bm.contains(pu) {
+                return hit;
+            }
+        }
+        self.port_overflow.contains(&p)
+    }
+
+    fn insert_port(&mut self, p: i32) {
+        if let (Some(bm), Ok(pu)) = (&mut self.port_bitmap, u32::try_from(p)) {
+            if bm.set(pu).is_some() {
+                return;
+            }
+        }
+        self.port_overflow.insert(p);
+    }
+
+    fn remove_port(&mut self, p: i32) {
+        if let (Some(bm), Ok(pu)) = (&mut self.port_bitmap, u32::try_from(p)) {
+            if bm.clear(pu).is_some() {
+                return;
+            }
+        }
+        self.port_overflow.remove(&p);
+    }
+
+    fn add_key(&mut self, key: &str) {
+        if let Some(ip) = key.strip_prefix(SERVICE_IP_RESERVATIONS) {
+            match ip.parse::<IpAddr>() {
+                Ok(IpAddr::V4(a)) => self.insert_v4(u32::from(a)),
+                Ok(IpAddr::V6(a)) => self.insert_v6(a),
+                Err(_) => {}
+            }
+        } else if let Some(p) = key.strip_prefix(NODE_PORT_RESERVATIONS) {
+            if let Ok(p) = p.parse::<i32>() {
+                self.insert_port(p);
+            }
+        }
+    }
+
+    fn remove_key(&mut self, key: &str) {
+        if let Some(ip) = key.strip_prefix(SERVICE_IP_RESERVATIONS) {
+            match ip.parse::<IpAddr>() {
+                Ok(IpAddr::V4(a)) => self.remove_v4(u32::from(a)),
+                Ok(IpAddr::V6(a)) => self.remove_v6(&a),
+                Err(_) => {}
+            }
+        } else if let Some(p) = key.strip_prefix(NODE_PORT_RESERVATIONS) {
+            if let Ok(p) = p.parse::<i32>() {
+                self.remove_port(p);
+            }
+        }
+    }
+
+    fn add_service(&mut self, s: &Service) {
+        if needs_cluster_ip_alloc(s) {
+            for ip in s.spec.cluster_ips.iter().chain([&s.spec.cluster_ip]) {
+                match ip.parse::<IpAddr>() {
+                    Ok(IpAddr::V4(a)) => self.insert_v4(u32::from(a)),
+                    Ok(IpAddr::V6(a)) => self.insert_v6(a),
+                    Err(_) => {}
+                }
+            }
+        }
+        if svc_allows_node_ports(s) {
+            for p in &s.spec.ports {
+                if p.node_port > 0 {
+                    self.insert_port(p.node_port);
+                }
+            }
+        }
+        if needs_hc_port(s) && s.spec.health_check_node_port > 0 {
+            self.insert_port(s.spec.health_check_node_port);
+        }
+    }
+}
+
+/// Addresses and ports held by live services, optionally borrowing a shared
+/// [`ServiceAllocIndex`] with a tiny per-call overlay (zero 8 KiB bitmap
+/// clones per allocation).
+#[derive(Debug, Default)]
+struct InUse<'a> {
+    base: Option<&'a ServiceAllocIndex>,
+    ips: BTreeSet<u32>,
+    removed_ips: BTreeSet<u32>,
+    ips6: BTreeSet<Ipv6Addr>,
+    removed_ips6: BTreeSet<Ipv6Addr>,
+    ports: BTreeSet<i32>,
+    removed_ports: BTreeSet<i32>,
+}
+
+impl<'a> InUse<'a> {
+    fn with_base(base: &'a ServiceAllocIndex) -> Self {
+        Self {
+            base: Some(base),
+            ..Self::default()
+        }
+    }
+
+    #[inline]
+    fn contains_v4(&self, ip: u32) -> bool {
+        if self.ips.contains(&ip) {
+            return true;
+        }
+        if self.removed_ips.contains(&ip) {
+            return false;
+        }
+        self.base.is_some_and(|b| b.contains_v4(ip))
+    }
+
+    #[inline]
+    fn contains_v6(&self, ip: &Ipv6Addr) -> bool {
+        if self.ips6.contains(ip) {
+            return true;
+        }
+        if self.removed_ips6.contains(ip) {
+            return false;
+        }
+        self.base.is_some_and(|b| b.contains_v6(ip))
+    }
+
+    #[inline]
+    fn contains_port(&self, p: i32) -> bool {
+        if self.ports.contains(&p) {
+            return true;
+        }
+        if self.removed_ports.contains(&p) {
+            return false;
+        }
+        self.base.is_some_and(|b| b.contains_port(p))
+    }
+
+    /// Marks `port` used; `false` when it already was.
+    fn insert_port(&mut self, port: i32) -> bool {
+        if self.contains_port(port) {
+            return false;
+        }
+        self.removed_ports.remove(&port);
+        self.ports.insert(port);
+        true
+    }
+
     /// Marks `ip` used; `false` when it already was.
     fn take_ip(&mut self, ip: IpAddr) -> bool {
         match ip {
-            IpAddr::V4(a) => self.ips.insert(u32::from(a)),
-            IpAddr::V6(a) => self.ips6.insert(a),
+            IpAddr::V4(a) => {
+                let v = u32::from(a);
+                if self.contains_v4(v) {
+                    return false;
+                }
+                self.removed_ips.remove(&v);
+                self.ips.insert(v);
+                true
+            }
+            IpAddr::V6(a) => {
+                if self.contains_v6(&a) {
+                    return false;
+                }
+                self.removed_ips6.remove(&a);
+                self.ips6.insert(a);
+                true
+            }
         }
     }
 
@@ -964,18 +1277,22 @@ impl InUse {
     fn release_ip(&mut self, ip: IpAddr) {
         match ip {
             IpAddr::V4(a) => {
-                self.ips.remove(&u32::from(a));
+                let v = u32::from(a);
+                self.ips.remove(&v);
+                if self.base.is_some_and(|b| b.contains_v4(v)) {
+                    self.removed_ips.insert(v);
+                }
             }
             IpAddr::V6(a) => {
                 self.ips6.remove(&a);
+                if self.base.is_some_and(|b| b.contains_v6(&a)) {
+                    self.removed_ips6.insert(a);
+                }
             }
         }
     }
 
-    /// Records only the resources `s` actually holds for its `spec.type`
-    /// (upstream `pkg/registry/core/service/storage/alloc.go:773-786`: an
-    /// `ExternalName` or `ClusterIP` Service never holds NodePorts, and only
-    /// `LoadBalancer` + `externalTrafficPolicy: Local` holds `healthCheckNodePort`).
+    #[cfg(test)]
     fn add(&mut self, s: &Service) {
         if needs_cluster_ip_alloc(s) {
             for ip in s.spec.cluster_ips.iter().chain([&s.spec.cluster_ip]) {
@@ -987,12 +1304,27 @@ impl InUse {
         if svc_allows_node_ports(s) {
             for p in &s.spec.ports {
                 if p.node_port > 0 {
-                    self.ports.insert(p.node_port);
+                    self.insert_port(p.node_port);
                 }
             }
         }
         if needs_hc_port(s) && s.spec.health_check_node_port > 0 {
-            self.ports.insert(s.spec.health_check_node_port);
+            self.insert_port(s.spec.health_check_node_port);
+        }
+    }
+
+    fn release_key(&mut self, key: &str) {
+        if let Some(ip) = key.strip_prefix(SERVICE_IP_RESERVATIONS) {
+            if let Ok(a) = ip.parse::<IpAddr>() {
+                self.release_ip(a);
+            }
+        } else if let Some(p) = key.strip_prefix(NODE_PORT_RESERVATIONS) {
+            if let Ok(p) = p.parse::<i32>() {
+                self.ports.remove(&p);
+                if self.base.is_some_and(|b| b.contains_port(p)) {
+                    self.removed_ports.insert(p);
+                }
+            }
         }
     }
 
@@ -1002,17 +1334,19 @@ impl InUse {
         match cidr {
             IpCidr::V4 { .. } => {
                 let v = find_free_u128_with_offset(lo, count, offset, rng, |cand| {
-                    u32::try_from(cand).is_ok_and(|ip| self.ips.contains(&ip))
+                    u32::try_from(cand).is_ok_and(|ip| self.contains_v4(ip))
                 })?;
                 let v4 = u32::try_from(v).ok()?;
+                self.removed_ips.remove(&v4);
                 self.ips.insert(v4);
                 Some(IpAddr::V4(Ipv4Addr::from(v4)))
             }
             IpCidr::V6 { .. } => {
                 let v = find_free_u128_with_offset(lo, count, offset, rng, |cand| {
-                    self.ips6.contains(&Ipv6Addr::from(cand))
+                    self.contains_v6(&Ipv6Addr::from(cand))
                 })?;
                 let v6 = Ipv6Addr::from(v);
+                self.removed_ips6.remove(&v6);
                 self.ips6.insert(v6);
                 Some(IpAddr::V6(v6))
             }
@@ -1023,9 +1357,10 @@ impl InUse {
         let (lo, hi) = (u32::from(range.start()), u32::from(range.end()));
         let offset = calculate_port_range_offset(range.len());
         let v = find_free_with_offset(lo, hi, offset, rng, |cand| {
-            i32::try_from(cand).is_ok_and(|p| self.ports.contains(&p))
+            i32::try_from(cand).is_ok_and(|p| self.contains_port(p))
         })?;
         let p = i32::try_from(v).ok()?;
+        self.removed_ports.remove(&p);
         self.ports.insert(p);
         Some(p)
     }
@@ -1685,7 +2020,7 @@ impl SvcPlan {
     }
 }
 
-impl InUse {
+impl InUse<'_> {
     /// Marks the value of one reservation key as used.
     fn add_key(&mut self, key: &str) {
         if let Some(ip) = key.strip_prefix(SERVICE_IP_RESERVATIONS) {
@@ -1694,7 +2029,7 @@ impl InUse {
             }
         } else if let Some(p) = key.strip_prefix(NODE_PORT_RESERVATIONS) {
             if let Ok(p) = p.parse::<i32>() {
-                self.ports.insert(p);
+                self.insert_port(p);
             }
         }
     }
@@ -1791,7 +2126,7 @@ fn choose(
     primary_ip_path: &FieldPath,
     cfg: &ServiceAllocConfig,
     dry_run: bool,
-    used: &mut InUse,
+    used: &mut InUse<'_>,
     rng: &mut AllocRng,
 ) -> ApiResult<()> {
     let mut errs = ErrorList::new();
@@ -1842,7 +2177,7 @@ fn choose_cluster_ips(
     primary_ip_path: &FieldPath,
     cfg: &ServiceAllocConfig,
     dry_run: bool,
-    used: &mut InUse,
+    used: &mut InUse<'_>,
     rng: &mut AllocRng,
     errs: &mut ErrorList,
 ) -> ApiResult<()> {
@@ -1968,17 +2303,18 @@ fn choose_cluster_ips(
 /// pool is full (upstream `portallocator/operation.go:132-158`).
 fn dry_run_next_port(
     range: NodePortRange,
-    used: &InUse,
+    used: &InUse<'_>,
     taken: &BTreeSet<i32>,
     rng: &mut AllocRng,
 ) -> i32 {
-    let mut scratch = InUse {
-        ips: BTreeSet::new(),
-        ips6: BTreeSet::new(),
-        ports: used.ports.union(taken).copied().collect(),
-    };
-    if let Some(p) = scratch.next_port(range, rng) {
-        return p;
+    let (lo, hi) = (u32::from(range.start()), u32::from(range.end()));
+    let offset = calculate_port_range_offset(range.len());
+    if let Some(v) = find_free_with_offset(lo, hi, offset, rng, |cand| {
+        i32::try_from(cand).is_ok_and(|p| used.contains_port(p) || taken.contains(&p))
+    }) {
+        if let Ok(p) = i32::try_from(v) {
+            return p;
+        }
     }
     // Pool is full: pick a port inside `range` not already used on this Service
     // if possible, else `range.start()` (never fail dry-run with `ErrFull`).
@@ -2003,7 +2339,7 @@ fn choose_ports(
     old: Option<&Service>,
     cfg: &ServiceAllocConfig,
     dry_run: bool,
-    used: &mut InUse,
+    used: &mut InUse<'_>,
     rng: &mut AllocRng,
     errs: &mut ErrorList,
 ) -> ApiResult<()> {
@@ -2033,14 +2369,14 @@ fn choose_ports(
     if typed {
         for p in &svc.spec.ports {
             if old_ports.contains(&p.node_port) {
-                used.ports.insert(p.node_port);
+                used.insert_port(p.node_port);
                 dry_taken.insert(p.node_port);
             }
         }
     }
     let hc_retained = hcn && hc != 0 && old_hc == Some(hc);
     if hc_retained {
-        used.ports.insert(hc);
+        used.insert_port(hc);
         dry_taken.insert(hc);
     }
     // 2. New explicit values (range + uniqueness). Within one Service a
@@ -2120,7 +2456,7 @@ fn choose_ports(
 /// Range + uniqueness check of an explicitly requested NodePort.
 fn check_explicit_port(
     errs: &mut ErrorList,
-    used: &mut InUse,
+    used: &mut InUse<'_>,
     range: NodePortRange,
     path: &FieldPath,
     port: i32,
@@ -2133,7 +2469,7 @@ fn check_explicit_port(
                 "provided port is not in the valid range. The range of valid ports is {range}",
             ),
         ));
-    } else if !used.ports.insert(port) {
+    } else if !used.insert_port(port) {
         errs.push(FieldError::invalid(
             path,
             i64::from(port),
@@ -2148,13 +2484,220 @@ pub(crate) fn alloc_exhausted() -> ApiError {
     ApiError::internal("failed to allocate a serviceIP / nodePort: too many concurrent allocations")
 }
 
+/// Returns `true` when an update of `svc` over normalized `old` touches zero
+/// ClusterIP, IP-family, type, NodePort, or `healthCheckNodePort` allocations,
+/// so `allocate_service` can short-circuit with 0 storage reads and 0 scans.
+fn service_alloc_unchanged(svc: &Service, old: &Service, old_keys: &BTreeSet<String>) -> bool {
+    if svc.spec.type_ != old.spec.type_
+        || svc.spec.cluster_ip != old.spec.cluster_ip
+        || svc.spec.cluster_ips != old.spec.cluster_ips
+        || svc.spec.ip_families != old.spec.ip_families
+        || svc.spec.ip_family_policy != old.spec.ip_family_policy
+        || svc.spec.external_traffic_policy != old.spec.external_traffic_policy
+        || svc.spec.allocate_load_balancer_node_ports != old.spec.allocate_load_balancer_node_ports
+        || svc.spec.health_check_node_port != old.spec.health_check_node_port
+    {
+        return false;
+    }
+    if needs_hc_port(svc) && svc.spec.health_check_node_port == 0 {
+        return false;
+    }
+    if needs_node_ports(svc) && svc.spec.ports.iter().any(|p| p.node_port == 0) {
+        return false;
+    }
+    reservation_keys(svc) == *old_keys
+}
+
 impl<S: KvStore> ApiPipeline<S> {
+    /// Updates the incremental in-memory Service IP/NodePort bitmap after a
+    /// Service create/update/delete `batch_txn` commits.
+    pub(crate) fn record_service_plan_committed(&self, plan: &SvcPlan, rev: Revision) {
+        let mut idx = self
+            .service_alloc_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !idx.seeded {
+            return;
+        }
+        for op in &plan.ops {
+            let Ok(key) = core::str::from_utf8(&op.key) else {
+                continue;
+            };
+            if !key.starts_with(SERVICE_IP_RESERVATIONS) && !key.starts_with(NODE_PORT_RESERVATIONS)
+            {
+                continue;
+            }
+            match &op.op {
+                WriteOp::Put { .. } => {
+                    idx.add_key(key);
+                    idx.legacy_unreserved.remove(key);
+                }
+                WriteOp::Delete => {
+                    idx.remove_key(key);
+                    idx.legacy_unreserved.remove(key);
+                }
+                WriteOp::Check => {}
+            }
+        }
+        if rev > idx.synced_rev {
+            idx.synced_rev = rev;
+        }
+    }
+
+    /// Invalidates the incremental Service IP/NodePort bitmap on a reservation
+    /// CAS race so the retry immediately re-syncs from storage.
+    pub(crate) fn on_service_alloc_race(&self) {
+        let mut idx = self
+            .service_alloc_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        idx.seeded = false;
+    }
+
+    /// Seeds (or re-seeds) the in-memory IP/NodePort index from live Services
+    /// and shared-storage reservations.
+    async fn seed_service_alloc_index(&self, svc_name: &str) -> ApiResult<()> {
+        let rev = self.store.current_revision();
+        let services = self.list_all::<Service>("").await?;
+        let mut reserved_keys = BTreeSet::new();
+        for prefix in [SERVICE_IP_RESERVATIONS, NODE_PORT_RESERVATIONS] {
+            let (entries, _) = self
+                .list_entries(prefix, None)
+                .await
+                .map_err(|e| ApiError::store(gr("", "services"), svc_name, &e))?;
+            for e in entries {
+                reserved_keys.insert(String::from_utf8_lossy(&e.key).into_owned());
+            }
+        }
+        let mut idx = self
+            .service_alloc_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        idx.reset_for_config(&self.service_alloc);
+        for s in &services {
+            idx.add_service(s);
+            for key in reservation_keys(s) {
+                if !reserved_keys.contains(&key) {
+                    idx.legacy_unreserved.insert(key);
+                }
+            }
+        }
+        for key in &reserved_keys {
+            idx.add_key(key);
+        }
+        idx.seeded = true;
+        idx.synced_rev = rev;
+        Ok(())
+    }
+
+    /// Point-`get`s `key` if not already present in `seen`.
+    async fn fetch_reservation_key(
+        &self,
+        svc_name: &str,
+        key: &str,
+        seen: &mut BTreeMap<String, KvEntry>,
+    ) -> ApiResult<()> {
+        if seen.contains_key(key) {
+            return Ok(());
+        }
+        let (e, _) = self
+            .store
+            .get(key.as_bytes(), None)
+            .await
+            .map_err(|e| ApiError::store(gr("", "services"), svc_name, &e))?;
+        if let Some(e) = e {
+            seen.insert(key.to_owned(), e);
+        }
+        Ok(())
+    }
+
+    /// Runs [`choose`] against the shared in-memory bitmap (reconciled with
+    /// fresh point-`get`s in `seen`).
+    #[allow(clippy::too_many_arguments)]
+    fn choose_against_index(
+        &self,
+        svc: &mut Service,
+        old_ref: Option<&Service>,
+        id: &SvcId,
+        primary_ip_path: &FieldPath,
+        dry_run: bool,
+        explicit: &BTreeMap<String, FieldPath>,
+        old_keys: &BTreeSet<String>,
+        seen: &BTreeMap<String, KvEntry>,
+        rng: &mut AllocRng,
+    ) -> ApiResult<()> {
+        let mut idx = self
+            .service_alloc_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        for key in explicit.keys() {
+            if let Some(e) = seen.get(key) {
+                if !id.owns(&Reservation::parse(&e.value)) {
+                    idx.add_key(key);
+                }
+            } else if !idx.legacy_unreserved.contains(key) {
+                idx.remove_key(key);
+            }
+        }
+        let mut used = InUse::with_base(&idx);
+        for (key, e) in seen {
+            if id.owns(&Reservation::parse(&e.value)) {
+                used.release_key(key);
+            } else {
+                used.add_key(key);
+            }
+        }
+        for key in old_keys {
+            if !seen.contains_key(key) {
+                used.release_key(key);
+            }
+        }
+        choose(
+            svc,
+            old_ref,
+            primary_ip_path,
+            &self.service_alloc,
+            dry_run,
+            &mut used,
+            rng,
+        )
+    }
+
+    /// Marks any auto-allocated key in `new_keys` that was concurrently taken
+    /// by another owner in `seen` and returns `true` when a collision occurred.
+    fn record_auto_collisions(
+        &self,
+        id: &SvcId,
+        new_keys: &BTreeSet<String>,
+        explicit: &BTreeMap<String, FieldPath>,
+        old_keys: &BTreeSet<String>,
+        seen: &BTreeMap<String, KvEntry>,
+    ) -> bool {
+        let mut collision = false;
+        for key in new_keys {
+            if explicit.contains_key(key) || old_keys.contains(key) {
+                continue;
+            }
+            if let Some(e) = seen.get(key) {
+                if !id.owns(&Reservation::parse(&e.value)) {
+                    collision = true;
+                    let mut idx = self
+                        .service_alloc_index
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    idx.add_key(key);
+                }
+            }
+        }
+        collision
+    }
+
     /// Allocates (or verifies) the ClusterIPs, NodePorts and
-    /// `healthCheckNodePort` of `svc` against every other live service and
-    /// every shared-storage reservation, and plans the reservation ops to
-    /// commit atomically with the Service write (see [`Reserve`]). `old` is
-    /// the stored object on update (its allocations are kept and it owns
-    /// the reservations).
+    /// `healthCheckNodePort` of `svc` against the incremental in-memory
+    /// IP/NodePort bitmap and point-`get`s ONLY the 1–3 touched reservation
+    /// keys to plan the atomic `batch_txn` CAS ops (see [`Reserve`]). `old` is
+    /// the stored object on update (its allocations are kept and it owns the
+    /// reservations).
     pub(crate) async fn allocate_service(
         &self,
         svc: &mut Service,
@@ -2173,67 +2716,94 @@ impl<S: KvStore> ApiPipeline<S> {
         }
         let mut id = SvcId::of(svc, old.unwrap_or(svc));
         id.fresh = old.is_none();
-        // Capture client-supplied paths before `normalize_cluster_ips` copies
-        // scalar `clusterIP` into `clusterIPs`.
         let explicit = explicit_paths(svc);
         let primary_ip_path = cluster_ip_path(svc);
         normalize_cluster_ips(svc, old_ref);
         init_ip_family_fields(svc, old_ref, families)?;
-        let dry_run = reserve == Reserve::No;
-        let (mut used, seen) = self.services_in_use(svc, &id).await?;
-        let mut rng = AllocRng::from_system();
-        choose(
-            svc,
-            old_ref,
-            &primary_ip_path,
-            &self.service_alloc,
-            dry_run,
-            &mut used,
-            &mut rng,
-        )?;
-        if let Some(o) = old_ref {
-            drop_type_dependent_fields(svc, o);
-        }
         let old_keys = old_ref.map(reservation_keys).unwrap_or_default();
-        Ok(match reserve {
-            Reserve::No => SvcPlan::default(),
-            Reserve::Hold => {
-                SvcPlan::build(id, &reservation_keys(svc), &old_keys, &explicit, &seen)
-            }
-            Reserve::Release => SvcPlan::build(id, &BTreeSet::new(), &old_keys, &explicit, &seen),
-        })
-    }
-
-    /// Values held by every other live service and every shared-storage
-    /// reservation not owned by `id`, plus every observed reservation entry.
-    async fn services_in_use(
-        &self,
-        svc: &Service,
-        id: &SvcId,
-    ) -> ApiResult<(InUse, BTreeMap<String, KvEntry>)> {
-        let mut used = InUse::default();
-        for s in self.list_all::<Service>("").await? {
-            let same = s.metadata.namespace == svc.metadata.namespace
-                && s.metadata.name == svc.metadata.name;
-            if !same {
-                used.add(&s);
-            }
+        if reserve != Reserve::Release
+            && old_ref.is_some_and(|o| service_alloc_unchanged(svc, o, &old_keys))
+        {
+            return Ok(SvcPlan::default());
         }
-        let mut seen = BTreeMap::new();
-        for prefix in [SERVICE_IP_RESERVATIONS, NODE_PORT_RESERVATIONS] {
-            let (entries, _) = self
-                .list_entries(prefix, None)
-                .await
-                .map_err(|e| ApiError::store(gr("", "services"), &svc.metadata.name, &e))?;
-            for e in entries {
-                let key = String::from_utf8_lossy(&e.key).into_owned();
-                if !id.owns(&Reservation::parse(&e.value)) {
-                    used.add_key(&key);
+        let dry_run = reserve == Reserve::No;
+        let needs_seed = !self
+            .service_alloc_index
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .seeded;
+        if needs_seed {
+            self.seed_service_alloc_index(&svc.metadata.name).await?;
+        }
+        let mut seen: BTreeMap<String, KvEntry> = BTreeMap::new();
+        for key in explicit.keys() {
+            self.fetch_reservation_key(&svc.metadata.name, key, &mut seen)
+                .await?;
+        }
+        for key in &old_keys {
+            self.fetch_reservation_key(&svc.metadata.name, key, &mut seen)
+                .await?;
+        }
+        let pre_choose = svc.clone();
+        let mut rng = AllocRng::from_system();
+        let mut reseeded = false;
+        for attempt in 0..ALLOC_ATTEMPTS {
+            if attempt > 0 {
+                *svc = pre_choose.clone();
+            }
+            if let Err(err) = self.choose_against_index(
+                svc,
+                old_ref,
+                &id,
+                &primary_ip_path,
+                dry_run,
+                &explicit,
+                &old_keys,
+                &seen,
+                &mut rng,
+            ) {
+                let stale = self
+                    .service_alloc_index
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .synced_rev
+                    < self.store.current_revision();
+                if err.code() == 500 && !reseeded && stale {
+                    reseeded = true;
+                    self.seed_service_alloc_index(&svc.metadata.name).await?;
+                    continue;
                 }
-                seen.insert(key, e);
+                return Err(err);
             }
+            if let Some(o) = old_ref {
+                drop_type_dependent_fields(svc, o);
+            }
+            if reserve == Reserve::No {
+                return Ok(SvcPlan::default());
+            }
+            let new_keys = reservation_keys(svc);
+            for key in &new_keys {
+                self.fetch_reservation_key(&svc.metadata.name, key, &mut seen)
+                    .await?;
+            }
+            if self.record_auto_collisions(&id, &new_keys, &explicit, &old_keys, &seen)
+                && attempt + 1 < ALLOC_ATTEMPTS
+            {
+                if !reseeded {
+                    reseeded = true;
+                    self.seed_service_alloc_index(&svc.metadata.name).await?;
+                }
+                continue;
+            }
+            return Ok(match reserve {
+                Reserve::No => SvcPlan::default(),
+                Reserve::Hold => SvcPlan::build(id, &new_keys, &old_keys, &explicit, &seen),
+                Reserve::Release => {
+                    SvcPlan::build(id, &BTreeSet::new(), &old_keys, &explicit, &seen)
+                }
+            });
         }
-        Ok((used, seen))
+        Err(alloc_exhausted())
     }
 
     /// The release plan of an immediate delete of the stored Service `svc`:
@@ -2341,6 +2911,9 @@ impl<S: KvStore> ApiPipeline<S> {
             {
                 reclaimed += 1;
             }
+        }
+        if reclaimed > 0 {
+            self.on_service_alloc_race();
         }
         Ok(reclaimed)
     }

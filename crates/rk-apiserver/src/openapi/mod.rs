@@ -114,8 +114,9 @@ const V3_OFFERS: [Offer<'static>; 4] = [
     offer("com.github.proto-openapi.spec.v3.v3_0.Document", true),
 ];
 
-/// One `/openapi/v3/<gv>` document: JSON, and its gnostic protobuf
-/// (encoded on first request).
+/// One `/openapi/v3/<gv>` document: JSON (stored gzipped at rest when large),
+/// and its gnostic protobuf (encoded on first request, also stored gzipped
+/// when large).
 #[derive(Debug)]
 struct V3Doc {
     json: Artifact,
@@ -126,55 +127,69 @@ impl V3Doc {
     fn proto(&self) -> ApiResult<Arc<Artifact>> {
         self.proto
             .get_or_init(|| {
-                let v: Value = serde_json::from_slice(self.json.body())
+                let raw = self.json.body();
+                let v: Value = serde_json::from_slice(&raw)
                     .map_err(|e| ApiError::internal(format!("openapi: {e}")))?;
                 gnostic_v3::encode_document(&v)
-                    .map(|b| Arc::new(Artifact::new(b)))
+                    .map(|b| Arc::new(Artifact::new_compressed(&b)))
                     .map_err(|e| ApiError::internal(e.to_string()))
             })
             .clone()
     }
 }
 
+/// Lazily rendered `/openapi/v2` documents of one snapshot.
+#[derive(Debug)]
+pub(crate) struct OpenApiV2 {
+    json: Artifact,
+    proto: Artifact,
+}
+
+/// Lazily rendered `/openapi/v3` documents and index of one snapshot.
+#[derive(Debug)]
+pub(crate) struct OpenApiV3 {
+    v3: BTreeMap<String, V3Doc>,
+    v3_index: Artifact,
+}
+
 /// Rendered OpenAPI documents of one snapshot.
 #[derive(Debug)]
 pub struct OpenApiDocs {
-    v2_json: Artifact,
-    v2_proto: Artifact,
-    v3: BTreeMap<String, V3Doc>,
-    v3_index: Artifact,
+    v2: Arc<OpenApiV2>,
+    v3: Arc<OpenApiV3>,
 }
 
 impl OpenApiDocs {
     /// The `/openapi/v2` JSON document.
     #[must_use]
-    pub fn v2_json(&self) -> &[u8] {
-        self.v2_json.body()
+    pub fn v2_json(&self) -> Cow<'_, [u8]> {
+        self.v2.json.body()
     }
 
     /// The `/openapi/v2` gnostic protobuf document.
     #[must_use]
-    pub fn v2_protobuf(&self) -> &[u8] {
-        self.v2_proto.body()
+    pub fn v2_protobuf(&self) -> Cow<'_, [u8]> {
+        self.v2.proto.body()
     }
 
     /// The `/openapi/v3/<key>` JSON document.
     #[must_use]
-    pub fn v3(&self, key: &str) -> Option<&[u8]> {
-        self.v3.get(key).map(|d| d.json.body())
+    pub fn v3(&self, key: &str) -> Option<Cow<'_, [u8]>> {
+        self.v3.v3.get(key).map(|d| d.json.body())
     }
 
     /// The `?hash=` of `/openapi/v3/<key>` (the JSON document's ETag).
     #[must_use]
     pub fn v3_hash(&self, key: &str) -> Option<&str> {
-        self.v3.get(key).map(|d| d.json.etag())
+        self.v3.v3.get(key).map(|d| d.json.etag())
     }
 
     /// The `/openapi/v3/<key>` gnostic protobuf document.
     pub fn v3_protobuf(&self, key: &str) -> Option<ApiResult<Vec<u8>>> {
         self.v3
+            .v3
             .get(key)
-            .map(|d| d.proto().map(|a| a.body().to_vec()))
+            .map(|d| d.proto().map(|a| a.body().into_owned()))
     }
 }
 
@@ -182,11 +197,12 @@ fn to_json(v: &Value) -> ApiResult<Vec<u8>> {
     serde_json::to_vec(v).map_err(|e| ApiError::internal(format!("openapi: {e}")))
 }
 
-fn build_v2(snap: &CatalogSnapshot) -> Value {
+fn build_v2(snap: &CatalogSnapshot, meta: &meta::MetaMap) -> Value {
     let Some(b) = snap.openapi_bundle().and_then(OpenApiBundle::v2) else {
-        return paths::build_v2(snap, &paths::Scope::all(snap));
+        return paths::build_v2(snap, &paths::Scope::all(snap), meta);
     };
-    let mut doc = bundle::prune_v2(snap, b);
+    let mut doc = bundle::prune_v2(snap, &b);
+    drop(b);
     let mut missing = paths::Scope::default();
     let mut owned = Vec::new();
     for g in snap.groups() {
@@ -222,7 +238,7 @@ fn build_v2(snap: &CatalogSnapshot) -> Value {
         }
     }
     if !missing.gvs.is_empty() || missing.oidc_discovery || missing.oidc_jwks {
-        bundle::merge_v2(&mut doc, &paths::build_v2(snap, &missing), &owned);
+        bundle::merge_v2(&mut doc, &paths::build_v2(snap, &missing, meta), &owned);
     }
     doc
 }
@@ -238,17 +254,17 @@ fn v3_gv(key: &str) -> Option<(&str, &str)> {
     }
 }
 
-fn build_v3(snap: &CatalogSnapshot, key: &str) -> Option<Value> {
+fn build_v3(snap: &CatalogSnapshot, key: &str, meta: &meta::MetaMap) -> Option<Value> {
     let scope = paths::Scope::v3(snap, key)?;
     let gv = v3_gv(key);
     let bundled = snap
         .openapi_bundle()
-        .and_then(|b| b.v3(key))
-        .filter(|_| gv.is_none_or(|(g, v)| !snap.openapi_overridden(g, v)));
+        .filter(|_| gv.is_none_or(|(g, v)| !snap.openapi_overridden(g, v)))
+        .and_then(|b| b.v3(key));
     let Some(doc) = bundled else {
-        return Some(paths::build_v3(snap, &scope));
+        return Some(paths::build_v3(snap, &scope, meta));
     };
-    let mut doc = bundle::prune_v3(snap, doc);
+    let mut doc = bundle::prune_v3(snap, &doc);
     if let Some((g, v)) = gv {
         // Live CRDs are always regenerated over a stale bundle capture.
         let owned = bundle::drop_live_crd_paths(snap, &mut doc, g, v);
@@ -257,7 +273,7 @@ fn build_v3(snap: &CatalogSnapshot, key: &str) -> Option<Value> {
             let mut extra = paths::Scope::default();
             extra.gvs.push((g.to_owned(), v.to_owned()));
             extra.only.insert((g.to_owned(), v.to_owned()), only);
-            bundle::merge_v3(&mut doc, &paths::build_v3(snap, &extra), &owned);
+            bundle::merge_v3(&mut doc, &paths::build_v3(snap, &extra, meta), &owned);
         }
     }
     Some(doc)
@@ -1209,42 +1225,59 @@ fn rewrite_refs(v: &mut Value, renames: &BTreeMap<String, String>) {
 /// bundle). Remote (aggregated) documents are merged in; should the merged
 /// documents fail to render, the local ones are served instead.
 pub fn render(snap: &CatalogSnapshot) -> ApiResult<OpenApiDocs> {
-    if snap.remote().is_empty() {
-        return render_with(snap, false);
-    }
-    render_with(snap, true).or_else(|_| render_with(snap, false))
+    let meta = meta::load();
+    let v2 = Arc::new(render_v2(snap, &meta)?);
+    let v3 = Arc::new(render_v3(snap, &meta)?);
+    Ok(OpenApiDocs { v2, v3 })
 }
 
-fn render_with(snap: &CatalogSnapshot, remote: bool) -> ApiResult<OpenApiDocs> {
-    let mut v2 = build_v2(snap);
+fn render_v2(snap: &CatalogSnapshot, meta: &meta::MetaMap) -> ApiResult<OpenApiV2> {
+    if snap.remote().is_empty() {
+        return render_v2_with(snap, false, meta);
+    }
+    render_v2_with(snap, true, meta).or_else(|_| render_v2_with(snap, false, meta))
+}
+
+fn render_v2_with(
+    snap: &CatalogSnapshot,
+    remote: bool,
+    meta: &meta::MetaMap,
+) -> ApiResult<OpenApiV2> {
+    let mut v2 = build_v2(snap, meta);
     if remote {
         merge_remote_v2(snap, &mut v2);
     }
-    let proto = gnostic::encode_document(&v2).map_err(|e| ApiError::internal(e.to_string()))?;
-    let v2_json = Artifact::new(to_json(&v2)?);
+    let proto_bytes =
+        gnostic::encode_document(&v2).map_err(|e| ApiError::internal(e.to_string()))?;
+    let json_bytes = to_json(&v2)?;
     drop(v2);
+    let json = Artifact::new_compressed(&json_bytes);
+    drop(json_bytes);
+    let proto = Artifact::new_compressed(&proto_bytes);
+    Ok(OpenApiV2 { json, proto })
+}
+
+fn render_v3(snap: &CatalogSnapshot, meta: &meta::MetaMap) -> ApiResult<OpenApiV3> {
+    if snap.remote().is_empty() {
+        return render_v3_with(snap, false, meta);
+    }
+    render_v3_with(snap, true, meta).or_else(|_| render_v3_with(snap, false, meta))
+}
+
+/// Renders every v3 document of `snap`, serializing each GV `Value`
+/// immediately and dropping it before building the next GV so no simultaneous
+/// `Vec<(String, Value)>` DOM peak is ever materialized.
+fn render_v3_with(
+    snap: &CatalogSnapshot,
+    remote: bool,
+    meta: &meta::MetaMap,
+) -> ApiResult<OpenApiV3> {
     let mut v3 = BTreeMap::new();
     let mut index = Map::new();
-    let mut docs: Vec<(String, Value)> = Vec::new();
-    for key in paths::v3_keys(snap) {
-        let yielded =
-            remote && v3_gv(&key).is_some_and(|(g, v)| snap.remote_version(g, v).is_some());
-        if yielded {
-            continue;
-        }
-        if let Some(doc) = build_v3(snap, &key) {
-            docs.push((key, doc));
-        }
-    }
-    if remote {
-        for r in snap.remote().values() {
-            if let Some(d) = &r.openapi_v3 {
-                docs.push((format!("apis/{}/{}", r.group, r.version), Value::clone(d)));
-            }
-        }
-    }
-    for (key, doc) in docs {
-        let a = Artifact::new(to_json(&doc)?);
+    let mut record = |key: String, doc: &Value| -> ApiResult<()> {
+        let json_bytes = to_json(doc)?;
+        let a = Artifact::new_compressed(&json_bytes);
+        drop(json_bytes);
         index.insert(
             key.clone(),
             json!({ "serverRelativeURL": format!("/openapi/v3/{key}?hash={}", a.etag()) }),
@@ -1256,21 +1289,81 @@ fn render_with(snap: &CatalogSnapshot, remote: bool) -> ApiResult<OpenApiDocs> {
                 proto: OnceLock::new(),
             },
         );
+        Ok(())
+    };
+    for key in paths::v3_keys(snap) {
+        let yielded =
+            remote && v3_gv(&key).is_some_and(|(g, v)| snap.remote_version(g, v).is_some());
+        if yielded {
+            continue;
+        }
+        if let Some(doc) = build_v3(snap, &key, meta) {
+            record(key, &doc)?;
+            drop(doc);
+        }
     }
-    let v3_index = Artifact::new(to_json(&json!({ "paths": index }))?);
-    Ok(OpenApiDocs {
-        v2_json,
-        v2_proto: Artifact::new(proto),
-        v3,
-        v3_index,
-    })
+    if remote {
+        for r in snap.remote().values() {
+            if let Some(d) = &r.openapi_v3 {
+                record(format!("apis/{}/{}", r.group, r.version), d)?;
+            }
+        }
+    }
+    let idx_bytes = to_json(&json!({ "paths": index }))?;
+    let v3_index = Artifact::new_compressed(&idx_bytes);
+    Ok(OpenApiV3 { v3, v3_index })
+}
+
+static POST_RENDER_HOOK: OnceLock<fn()> = OnceLock::new();
+
+/// Registers an optional process-wide hook invoked right after OpenAPI v2/v3
+/// rendering finishes and its transient `serde_json::Value` DOM has been
+/// dropped (e.g., glibc `malloc_trim(0)`). Returns `true` the first time.
+pub fn set_post_render_hook(hook: fn()) -> bool {
+    POST_RENDER_HOOK.set(hook).is_ok()
+}
+
+fn docs_v2(snap: &CatalogSnapshot) -> ApiResult<Arc<OpenApiV2>> {
+    snap.caches
+        .openapi_v2
+        .get_or_init(|| {
+            let res = {
+                let meta = meta::load();
+                render_v2(snap, &meta).map(Arc::new)
+            };
+            if let Some(hook) = POST_RENDER_HOOK.get() {
+                hook();
+            }
+            res
+        })
+        .clone()
+}
+
+fn docs_v3(snap: &CatalogSnapshot) -> ApiResult<Arc<OpenApiV3>> {
+    snap.caches
+        .openapi_v3
+        .get_or_init(|| {
+            let res = {
+                let meta = meta::load();
+                render_v3(snap, &meta).map(Arc::new)
+            };
+            if let Some(hook) = POST_RENDER_HOOK.get() {
+                hook();
+            }
+            res
+        })
+        .clone()
 }
 
 /// The cached documents of `snap`.
 pub fn docs(snap: &CatalogSnapshot) -> ApiResult<Arc<OpenApiDocs>> {
     snap.caches
         .openapi
-        .get_or_init(|| render(snap).map(Arc::new))
+        .get_or_init(|| {
+            let v2 = docs_v2(snap)?;
+            let v3 = docs_v3(snap)?;
+            Ok(Arc::new(OpenApiDocs { v2, v3 }))
+        })
         .clone()
 }
 
@@ -1296,11 +1389,11 @@ pub fn serve_v2(snap: &CatalogSnapshot, req: &RestRequest<'_>) -> ApiResult<Rest
     let Some(i) = httpcache::negotiate(req.accept, &V2_OFFERS) else {
         return Err(not_acceptable(&format!("{MIME_JSON}, {MIME_V2_PROTOBUF}")));
     };
-    let d = docs(snap)?;
+    let d = docs_v2(snap)?;
     let (a, ct) = if i < 2 {
-        (&d.v2_json, MIME_JSON)
+        (&d.json, MIME_JSON)
     } else {
-        (&d.v2_proto, MIME_V2_PROTOBUF)
+        (&d.proto, MIME_V2_PROTOBUF)
     };
     Ok(httpcache::serve(a, req, serve_opts(ct, None)))
 }
@@ -1328,7 +1421,7 @@ pub fn serve_v3(
         if httpcache::negotiate(req.accept, &V3_OFFERS[..1]).is_none() {
             return Err(not_acceptable(MIME_JSON));
         }
-        let d = docs(snap)?;
+        let d = docs_v3(snap)?;
         return Ok(httpcache::serve(
             &d.v3_index,
             req,
@@ -1338,7 +1431,7 @@ pub fn serve_v3(
     let Some(choice) = httpcache::negotiate(req.accept, &V3_OFFERS) else {
         return Err(not_acceptable(&format!("{MIME_JSON}, {MIME_V3_PROTOBUF}")));
     };
-    let d = docs(snap)?;
+    let d = docs_v3(snap)?;
     let doc = d.v3.get(key).ok_or_else(ApiError::route_not_found)?;
     // `?hash=` is the JSON content hash, whatever representation is sent.
     let current = doc.json.etag();
@@ -2238,15 +2331,15 @@ mod tests {
     fn rendered_docs() {
         let snap = ApiCatalog::builtin().snapshot();
         let d = docs(&snap).unwrap();
-        let v2: Value = serde_json::from_slice(d.v2_json()).unwrap();
+        let v2: Value = serde_json::from_slice(&d.v2_json()).unwrap();
         assert_eq!(v2["swagger"], "2.0");
         assert!(!d.v2_protobuf().is_empty());
-        let idx: Value = serde_json::from_slice(d.v3_index.body()).unwrap();
+        let idx: Value = serde_json::from_slice(&d.v3.v3_index.body()).unwrap();
         let pb = d.v3_protobuf("apis/apps/v1").unwrap().unwrap();
         assert_eq!(
             pb,
             gnostic_v3::encode_document(
-                &serde_json::from_slice::<Value>(d.v3("apis/apps/v1").unwrap()).unwrap()
+                &serde_json::from_slice::<Value>(&d.v3("apis/apps/v1").unwrap()).unwrap()
             )
             .unwrap()
         );

@@ -1253,6 +1253,15 @@ fn encode_base64_pf_frame(ws: &mut WsCodec, ch: u8, data: &[u8], out: &mut Bytes
     ws.encode(&Message::Text(Bytes::from(text)), out);
 }
 
+const PF_INIT_BUF_CAPACITY: usize = 8 * 1024;
+const PF_MAX_IDLE_BUF_CAPACITY: usize = 64 * 1024;
+
+fn shrink_if_oversized(buf: &mut BytesMut) {
+    if buf.is_empty() && buf.capacity() > PF_MAX_IDLE_BUF_CAPACITY {
+        *buf = BytesMut::with_capacity(PF_INIT_BUF_CAPACITY);
+    }
+}
+
 async fn ws_pf_read_loop(
     rd: &mut (dyn AsyncRead + Unpin + Send),
     mut codec: PortForwardCodec,
@@ -1262,15 +1271,18 @@ async fn ws_pf_read_loop(
     max_ws_message: usize,
 ) -> ReadOutcome {
     let mut ws = WsCodec::new(Role::Server, max_ws_message);
-    let mut buf = BytesMut::with_capacity(8 * 1024);
+    let mut buf = BytesMut::with_capacity(PF_INIT_BUF_CAPACITY);
     loop {
         let msg = match ws.decode(&mut buf) {
             Ok(Some(m)) => m,
-            Ok(None) => match rd.read_buf(&mut buf).await {
-                Ok(0) => return ReadOutcome::TransportEnded(Ok(())),
-                Ok(_) => continue,
-                Err(err) => return ReadOutcome::TransportEnded(Err(err.into())),
-            },
+            Ok(None) => {
+                shrink_if_oversized(&mut buf);
+                match rd.read_buf(&mut buf).await {
+                    Ok(0) => return ReadOutcome::TransportEnded(Ok(())),
+                    Ok(_) => continue,
+                    Err(err) => return ReadOutcome::TransportEnded(Err(err.into())),
+                }
+            }
             Err(err) => {
                 drop(
                     out_tx
@@ -1385,7 +1397,7 @@ async fn ws_pf_write_loop(
     max_ws_message: usize,
 ) -> rk_stream::Result<()> {
     let mut ws = WsCodec::new(Role::Server, max_ws_message);
-    let mut wbuf = BytesMut::with_capacity(8 * 1024);
+    let mut wbuf = BytesMut::with_capacity(PF_INIT_BUF_CAPACITY);
 
     // Announce all 2*N channels up front with 2-byte LE port prefixes.
     if base64 {
@@ -1403,6 +1415,7 @@ async fn ws_pf_write_loop(
         wr.write_all(&wbuf).await?;
         wr.flush().await?;
         wbuf.clear();
+        shrink_if_oversized(&mut wbuf);
     }
 
     while let Some(msg) = out_rx.recv().await {
@@ -1453,6 +1466,7 @@ async fn ws_pf_write_loop(
             wr.write_all(&wbuf).await?;
             wr.flush().await?;
             wbuf.clear();
+            shrink_if_oversized(&mut wbuf);
         }
     }
     ws.encode(

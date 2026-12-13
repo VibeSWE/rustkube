@@ -4,15 +4,19 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::io::{Read, Write};
+use std::io::{ErrorKind, Read, Write};
+use std::os::fd::{AsFd, BorrowedFd};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
-use std::sync::{Mutex, mpsc};
-use std::thread;
+use std::sync::Mutex;
 use std::time::{Duration, Instant, SystemTime};
+
+use rustix::event::{PollFd, PollFlags, Timespec};
+use rustix::fs::OFlags;
+use rustix::process::{Pid, PidfdFlags};
 
 use crate::config::validate_plugin_type;
 use crate::error::{CniError, CniErrorKind, CniPluginError, ERR_IO_FAILURE};
@@ -175,60 +179,14 @@ impl PluginExecutor {
         })?;
         let child_pid = child.id();
 
-        let (stdout_rx, stderr_rx, stdin_rx) = match spawn_plugin_io(
-            &mut child,
-            plugin_type,
-            stdin_bytes.to_vec(),
-            self.max_output_bytes,
-        ) {
-            Ok(channels) => channels,
-            Err(err) => {
-                kill_child_process_group(&mut child, child_pid);
-                return Err(err);
-            }
-        };
-
-        let (status, mut stdin_err) = self.wait_for_child(
+        let (status, stdout, stderr_bytes, stdin_err) = self.drive_plugin_io(
             &mut child,
             child_pid,
             plugin_type,
             env.command,
+            stdin_bytes,
             deadline,
-            &stdout_rx,
-            &stderr_rx,
-            &stdin_rx,
         )?;
-
-        if stdin_err.is_none() {
-            if let Ok(Err(e)) = stdin_rx.recv_timeout(Duration::from_millis(50)) {
-                stdin_err = Some(e);
-            }
-        }
-
-        // Bound pipe draining by the remaining execution deadline (plus a small grace
-        // for fast plugins finishing right near the wire) so leaked descendants
-        // holding stdout/stderr never block forever.
-        let stdout_wait = deadline
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_millis(50));
-        let Ok(stdout) = stdout_rx.recv_timeout(stdout_wait) else {
-            kill_process_group_raw(child_pid);
-            let drain_grace = Duration::from_millis(50);
-            // Best-effort bounded drain after killing process group before returning timeout.
-            drop(stdout_rx.recv_timeout(drain_grace));
-            drop(stderr_rx.recv_timeout(drain_grace));
-            return Err(self.timeout_error(plugin_type, env.command));
-        };
-
-        let stderr_wait = deadline
-            .saturating_duration_since(Instant::now())
-            .max(Duration::from_millis(50));
-        let Ok(stderr_bytes) = stderr_rx.recv_timeout(stderr_wait) else {
-            kill_process_group_raw(child_pid);
-            // Best-effort bounded drain after killing process group before returning timeout.
-            drop(stderr_rx.recv_timeout(Duration::from_millis(50)));
-            return Err(self.timeout_error(plugin_type, env.command));
-        };
         let stderr = String::from_utf8_lossy(&stderr_bytes).into_owned();
 
         if !status.success() {
@@ -311,136 +269,325 @@ impl PluginExecutor {
         Ok(cmd)
     }
 
-    #[allow(clippy::too_many_arguments)]
-    fn wait_for_child(
+    /// Multiplexes plugin stdin/stdout/stderr pipes and child exit notification on
+    /// the calling thread with a single non-blocking `rustix::event::poll()` loop
+    /// (zero helper OS threads), enforcing `deadline` and output byte caps.
+    #[allow(clippy::too_many_lines)]
+    fn drive_plugin_io(
         &self,
         child: &mut Child,
         child_pid: u32,
         plugin_type: &str,
         command: CniCommand,
+        stdin_bytes: &[u8],
         deadline: Instant,
-        stdout_rx: &mpsc::Receiver<Vec<u8>>,
-        stderr_rx: &mpsc::Receiver<Vec<u8>>,
-        stdin_rx: &mpsc::Receiver<Result<(), std::io::Error>>,
-    ) -> Result<(std::process::ExitStatus, Option<std::io::Error>), CniError> {
-        let mut sleep_ms = 1u64;
+    ) -> Result<PluginIoResult, CniError> {
+        let mut stdout_pipe = child.stdout.take();
+        let mut stderr_pipe = child.stderr.take();
+        let mut stdin_pipe = if stdin_bytes.is_empty() {
+            drop(child.stdin.take());
+            None
+        } else {
+            child.stdin.take()
+        };
+
+        let nonblock_res = (|| -> std::io::Result<()> {
+            if let Some(ref p) = stdout_pipe {
+                set_nonblocking(p.as_fd())?;
+            }
+            if let Some(ref p) = stderr_pipe {
+                set_nonblocking(p.as_fd())?;
+            }
+            if let Some(ref p) = stdin_pipe {
+                set_nonblocking(p.as_fd())?;
+            }
+            Ok(())
+        })();
+        if let Err(err) = nonblock_res {
+            kill_child_process_group(child, child_pid);
+            return Err(CniError::io(
+                format!("configure non-blocking pipes for CNI plugin '{plugin_type}'"),
+                err,
+            ));
+        }
+
+        let pidfd = rustix::process::pidfd_open(Pid::from_child(child), PidfdFlags::empty()).ok();
+        let mut stdout = Vec::new();
+        let mut stderr = Vec::new();
+        let mut stdin_off = 0usize;
         let mut stdin_err: Option<std::io::Error> = None;
+        let mut child_exited = false;
+        let mut exit_status: Option<std::process::ExitStatus> = None;
+        let mut scratch = [0u8; 4096];
+
         loop {
-            if stdin_err.is_none() {
-                if let Ok(Err(e)) = stdin_rx.try_recv() {
-                    stdin_err = Some(e);
+            if stdin_pipe.is_some() && stdin_off >= stdin_bytes.len() {
+                stdin_pipe = None;
+            }
+            if (child_exited || exit_status.is_some())
+                && stdout_pipe.is_none()
+                && stderr_pipe.is_none()
+            {
+                drop(stdin_pipe);
+                break;
+            }
+
+            let now = Instant::now();
+            if now >= deadline {
+                if exit_status.is_none() {
+                    kill_child_process_group(child, child_pid);
+                } else {
+                    kill_process_group_raw(child_pid);
+                }
+                return Err(self.timeout_error(plugin_type, command));
+            }
+
+            let mut wait = deadline.saturating_duration_since(now);
+            if !child_exited && exit_status.is_none() && pidfd.is_none() {
+                wait = wait.min(Duration::from_millis(5));
+            }
+            let ts = duration_to_timespec(wait);
+
+            let (stdout_revents, stderr_revents, stdin_revents, pidfd_revents) = {
+                let mut fds: Vec<PollFd<'_>> = Vec::with_capacity(4);
+                let stdout_idx = stdout_pipe.as_ref().map(|p| {
+                    let i = fds.len();
+                    fds.push(PollFd::new(p, PollFlags::IN));
+                    i
+                });
+                let stderr_idx = stderr_pipe.as_ref().map(|p| {
+                    let i = fds.len();
+                    fds.push(PollFd::new(p, PollFlags::IN));
+                    i
+                });
+                let stdin_idx = stdin_pipe.as_ref().map(|p| {
+                    let i = fds.len();
+                    fds.push(PollFd::new(p, PollFlags::OUT));
+                    i
+                });
+                let pidfd_idx = if !child_exited && exit_status.is_none() {
+                    pidfd.as_ref().map(|fd| {
+                        let i = fds.len();
+                        fds.push(PollFd::new(fd, PollFlags::IN));
+                        i
+                    })
+                } else {
+                    None
+                };
+
+                match rustix::event::poll(&mut fds, Some(&ts)) {
+                    Ok(_) => (
+                        stdout_idx
+                            .and_then(|i| fds.get(i))
+                            .map_or(PollFlags::empty(), PollFd::revents),
+                        stderr_idx
+                            .and_then(|i| fds.get(i))
+                            .map_or(PollFlags::empty(), PollFd::revents),
+                        stdin_idx
+                            .and_then(|i| fds.get(i))
+                            .map_or(PollFlags::empty(), PollFd::revents),
+                        pidfd_idx
+                            .and_then(|i| fds.get(i))
+                            .map_or(PollFlags::empty(), PollFd::revents),
+                    ),
+                    Err(rustix::io::Errno::INTR) => continue,
+                    Err(err) => {
+                        if exit_status.is_none() {
+                            kill_child_process_group(child, child_pid);
+                        } else {
+                            kill_process_group_raw(child_pid);
+                        }
+                        return Err(CniError::io(
+                            format!("poll I/O for CNI plugin '{plugin_type}'"),
+                            std::io::Error::from(err),
+                        ));
+                    }
+                }
+            };
+
+            let read_ready = PollFlags::IN | PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
+            if stdout_revents.intersects(read_ready) {
+                drain_nonblocking_bounded(
+                    &mut stdout_pipe,
+                    &mut stdout,
+                    self.max_output_bytes,
+                    &mut scratch,
+                );
+            }
+            if stderr_revents.intersects(read_ready) {
+                drain_nonblocking_bounded(
+                    &mut stderr_pipe,
+                    &mut stderr,
+                    self.max_output_bytes,
+                    &mut scratch,
+                );
+            }
+
+            let write_ready = PollFlags::OUT | PollFlags::HUP | PollFlags::ERR | PollFlags::NVAL;
+            if stdin_revents.intersects(write_ready) {
+                write_nonblocking_stdin(
+                    &mut stdin_pipe,
+                    stdin_bytes,
+                    &mut stdin_off,
+                    &mut stdin_err,
+                );
+            }
+
+            if pidfd_revents.intersects(read_ready) {
+                child_exited = true;
+                // In Linux `do_exit`, `exit_files` runs before `exit_notify` wakes pidfd,
+                // so any pipe not held by a leaked descendant is already at EOF now.
+                drain_nonblocking_bounded(
+                    &mut stdout_pipe,
+                    &mut stdout,
+                    self.max_output_bytes,
+                    &mut scratch,
+                );
+                drain_nonblocking_bounded(
+                    &mut stderr_pipe,
+                    &mut stderr,
+                    self.max_output_bytes,
+                    &mut scratch,
+                );
+            } else if pidfd.is_none() && exit_status.is_none() {
+                match child.try_wait() {
+                    Ok(Some(st)) => {
+                        exit_status = Some(st);
+                        drain_nonblocking_bounded(
+                            &mut stdout_pipe,
+                            &mut stdout,
+                            self.max_output_bytes,
+                            &mut scratch,
+                        );
+                        drain_nonblocking_bounded(
+                            &mut stderr_pipe,
+                            &mut stderr,
+                            self.max_output_bytes,
+                            &mut scratch,
+                        );
+                    }
+                    Ok(None) => {}
+                    Err(err) => {
+                        kill_child_process_group(child, child_pid);
+                        return Err(CniError::io(
+                            format!("wait for CNI plugin '{plugin_type}'"),
+                            err,
+                        ));
+                    }
                 }
             }
-            match child.try_wait() {
-                Ok(Some(st)) => return Ok((st, stdin_err)),
-                Ok(None) => {
-                    let now = Instant::now();
-                    if now >= deadline {
-                        kill_child_process_group(child, child_pid);
-                        let drain_grace = Duration::from_millis(50);
-                        // Best-effort bounded drain after killing process group on timeout.
-                        drop(stdout_rx.recv_timeout(drain_grace));
-                        drop(stderr_rx.recv_timeout(drain_grace));
-                        return Err(self.timeout_error(plugin_type, command));
-                    }
-                    let remaining = deadline.saturating_duration_since(now);
-                    let step = Duration::from_millis(sleep_ms).min(remaining);
-                    if !step.is_zero() {
-                        thread::sleep(step);
-                    }
-                    sleep_ms = (sleep_ms * 2).min(20);
-                }
+        }
+
+        let status = match exit_status {
+            Some(st) => st,
+            None => match child.wait() {
+                Ok(st) => st,
                 Err(err) => {
                     kill_child_process_group(child, child_pid);
-                    let drain_grace = Duration::from_millis(50);
-                    // Best-effort bounded drain after killing process group on wait failure.
-                    drop(stdout_rx.recv_timeout(drain_grace));
-                    drop(stderr_rx.recv_timeout(drain_grace));
                     return Err(CniError::io(
                         format!("wait for CNI plugin '{plugin_type}'"),
                         err,
                     ));
                 }
+            },
+        };
+
+        Ok((status, stdout, stderr, stdin_err))
+    }
+}
+
+type PluginIoResult = (
+    std::process::ExitStatus,
+    Vec<u8>,
+    Vec<u8>,
+    Option<std::io::Error>,
+);
+
+fn set_nonblocking(fd: BorrowedFd<'_>) -> std::io::Result<()> {
+    let flags = rustix::fs::fcntl_getfl(fd).map_err(std::io::Error::from)?;
+    rustix::fs::fcntl_setfl(fd, flags | OFlags::NONBLOCK).map_err(std::io::Error::from)?;
+    Ok(())
+}
+
+fn duration_to_timespec(d: Duration) -> Timespec {
+    Timespec {
+        tv_sec: i64::try_from(d.as_secs()).unwrap_or(i64::MAX),
+        tv_nsec: i64::from(d.subsec_nanos()),
+    }
+}
+
+fn drain_nonblocking_bounded<R: Read>(
+    pipe: &mut Option<R>,
+    out: &mut Vec<u8>,
+    max_bytes: usize,
+    scratch: &mut [u8; 4096],
+) {
+    let Some(reader) = pipe.as_mut() else {
+        return;
+    };
+    loop {
+        match reader.read(scratch) {
+            Ok(0) => {
+                *pipe = None;
+                break;
+            }
+            Ok(n) => {
+                let remaining = max_bytes.saturating_sub(out.len());
+                if remaining > 0 {
+                    if let Some(slice) = scratch.get(..n.min(remaining)) {
+                        out.extend_from_slice(slice);
+                    }
+                }
+                // Continue draining even past `max_bytes` so the child never blocks on write.
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => break,
+            Err(_) => {
+                *pipe = None;
+                break;
             }
         }
     }
 }
 
-type PluginIoChannels = (
-    mpsc::Receiver<Vec<u8>>,
-    mpsc::Receiver<Vec<u8>>,
-    mpsc::Receiver<Result<(), std::io::Error>>,
-);
-
-/// Bounded OS thread stack for short-lived CNI pipe reader/writer helpers (256 KiB).
-const PLUGIN_IO_THREAD_STACK_BYTES: usize = 256 * 1024;
-
-fn spawn_plugin_io(
-    child: &mut Child,
-    plugin_type: &str,
-    payload: Vec<u8>,
-    max_bytes: usize,
-) -> Result<PluginIoChannels, CniError> {
-    let stdout_pipe = child.stdout.take();
-    let stderr_pipe = child.stderr.take();
-    let stdin_pipe = child.stdin.take();
-
-    let (stdout_tx, stdout_rx) = mpsc::sync_channel(1);
-    let (stderr_tx, stderr_rx) = mpsc::sync_channel(1);
-    let (stdin_tx, stdin_rx) = mpsc::sync_channel(1);
-
-    thread::Builder::new()
-        .name(format!("cni-stdout-{plugin_type}"))
-        .stack_size(PLUGIN_IO_THREAD_STACK_BYTES)
-        .spawn(move || {
-            // Receiver may already be dropped if the caller timed out.
-            drop(stdout_tx.send(read_bounded(stdout_pipe, max_bytes)));
-        })
-        .map_err(|e| {
-            CniError::io(
-                format!("spawn stdout reader for CNI plugin '{plugin_type}'"),
-                e,
-            )
-        })?;
-
-    thread::Builder::new()
-        .name(format!("cni-stderr-{plugin_type}"))
-        .stack_size(PLUGIN_IO_THREAD_STACK_BYTES)
-        .spawn(move || {
-            // Receiver may already be dropped if the caller timed out.
-            drop(stderr_tx.send(read_bounded(stderr_pipe, max_bytes)));
-        })
-        .map_err(|e| {
-            CniError::io(
-                format!("spawn stderr reader for CNI plugin '{plugin_type}'"),
-                e,
-            )
-        })?;
-
-    thread::Builder::new()
-        .name(format!("cni-stdin-{plugin_type}"))
-        .stack_size(PLUGIN_IO_THREAD_STACK_BYTES)
-        .spawn(move || {
-            let res = if let Some(mut pipe) = stdin_pipe {
-                match pipe.write_all(&payload) {
-                    Ok(()) => Ok(()),
-                    Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(()),
-                    Err(e) => Err(e),
+fn write_nonblocking_stdin<W: Write>(
+    pipe: &mut Option<W>,
+    payload: &[u8],
+    offset: &mut usize,
+    stdin_err: &mut Option<std::io::Error>,
+) {
+    let Some(writer) = pipe.as_mut() else {
+        return;
+    };
+    while *offset < payload.len() {
+        let Some(rest) = payload.get(*offset..) else {
+            *pipe = None;
+            return;
+        };
+        match writer.write(rest) {
+            Ok(0) => {
+                *pipe = None;
+                return;
+            }
+            Ok(n) => {
+                *offset = offset.saturating_add(n);
+            }
+            Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => return,
+            Err(e) if e.kind() == ErrorKind::BrokenPipe => {
+                *pipe = None;
+                return;
+            }
+            Err(e) => {
+                if stdin_err.is_none() {
+                    *stdin_err = Some(e);
                 }
-            } else {
-                Ok(())
-            };
-            // Receiver may already be dropped if the caller timed out.
-            drop(stdin_tx.send(res));
-        })
-        .map_err(|e| {
-            CniError::io(
-                format!("spawn stdin writer for CNI plugin '{plugin_type}'"),
-                e,
-            )
-        })?;
-
-    Ok((stdout_rx, stderr_rx, stdin_rx))
+                *pipe = None;
+                return;
+            }
+        }
+    }
+    *pipe = None;
 }
 
 fn decode_plugin_failure(
@@ -528,30 +675,6 @@ fn kill_child_process_group(child: &mut Child, child_pid: u32) {
     // Best-effort kill and reap (child may already have exited via pgroup SIGKILL).
     drop(child.kill());
     drop(child.wait());
-}
-
-fn read_bounded<R: Read>(pipe: Option<R>, max_bytes: usize) -> Vec<u8> {
-    let Some(mut reader) = pipe else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    let mut chunk = [0u8; 4096];
-    loop {
-        match reader.read(&mut chunk) {
-            Ok(0) => break,
-            Ok(n) => {
-                let remaining = max_bytes.saturating_sub(out.len());
-                if remaining > 0 {
-                    out.extend_from_slice(&chunk[..n.min(remaining)]);
-                }
-                // Continue draining the pipe even if we reached max_bytes so the child
-                // does not block on write.
-            }
-            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-            Err(_) => break,
-        }
-    }
-    out
 }
 
 #[cfg(test)]
@@ -677,7 +800,7 @@ mod tests {
                             alive = false;
                             break;
                         }
-                        thread::sleep(Duration::from_millis(10));
+                        std::thread::sleep(Duration::from_millis(10));
                     }
                     assert!(
                         !alive,
@@ -686,6 +809,38 @@ mod tests {
                 }
             }
         }
+
+        drop(fs::remove_dir_all(&dir));
+    }
+
+    #[test]
+    fn early_exit_epipe_and_large_output_truncation_do_not_deadlock() {
+        let dir = temp_bin_dir("epipe-trunc");
+        // Exits immediately without reading stdin (triggers EPIPE on large stdin).
+        write_script(
+            &dir.join("early-exit"),
+            "#!/usr/bin/env bash\nprintf '{\"ok\":true}'\nexit 0\n",
+        );
+        // Writes 64 KiB to stdout (> small max_output_bytes cap) without blocking.
+        write_script(
+            &dir.join("loud-plugin"),
+            "#!/usr/bin/env bash\nhead -c 65536 /dev/zero | tr '\\0' 'x'\nexit 0\n",
+        );
+
+        let mut exec = PluginExecutor::new(vec![dir.clone()], Duration::from_secs(5));
+        let env = ExecEnv::for_command(CniCommand::Version);
+        let large_stdin = vec![b' '; 131_072];
+        let out = exec
+            .exec("early-exit", &env, &large_stdin)
+            .expect("EPIPE on early exit must be ignored");
+        assert_eq!(out.stdout, br#"{"ok":true}"#);
+
+        exec.max_output_bytes = 1024;
+        let out = exec
+            .exec("loud-plugin", &env, b"{}")
+            .expect("oversized stdout must drain and truncate cleanly");
+        assert_eq!(out.stdout.len(), 1024);
+        assert!(out.stdout.iter().all(|&b| b == b'x'));
 
         drop(fs::remove_dir_all(&dir));
     }

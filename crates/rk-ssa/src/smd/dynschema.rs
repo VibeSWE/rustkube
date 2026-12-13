@@ -30,7 +30,7 @@
 
 use std::collections::BTreeMap;
 
-use rk_dyndoc::ParseLimits;
+use rk_dyndoc::{DynDoc, ParseLimits, ValueKind, ValueRef};
 
 use super::schema::Scalar;
 use super::value::Value;
@@ -72,17 +72,19 @@ pub(crate) enum DynKind {
     ObjectMeta,
 }
 
-/// A node plus its OpenAPI `default` (associative-list key defaults).
+/// A node plus an optional sparse index into [`DynSchema::defaults`]
+/// (associative-list key defaults).
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct DynNode {
     pub(crate) kind: DynKind,
-    pub(crate) default: Option<Value>,
+    pub(crate) default: Option<u32>,
 }
 
 /// The compiled SMD schema of one custom resource version.
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct DynSchema {
     nodes: Vec<DynNode>,
+    defaults: Vec<Value>,
 }
 
 /// Bound of schema nesting accepted by [`DynSchema`] construction.
@@ -91,6 +93,9 @@ const MAX_SCHEMA_DEPTH: usize = 256;
 impl DynSchema {
     /// Converts the `openAPIV3Schema` of a custom resource version (JSON) into
     /// its SMD schema, adding the root `apiVersion` / `kind` / `metadata`.
+    ///
+    /// Walks the parsed [`DynDoc`] directly without materializing an owned
+    /// [`Value`] tree for the schema (only sparse `default` values are converted).
     ///
     /// # Errors
     ///
@@ -101,9 +106,21 @@ impl DynSchema {
             max_depth: 1024,
             max_nodes: usize::MAX,
         };
-        let schema = Value::from_json(openapi_v3_json, limits).map_err(|e| e.to_string())?;
-        let mut s = Self { nodes: Vec::new() };
-        let root = s.build(&schema, 0)?;
+        let doc = DynDoc::parse_with_limits(openapi_v3_json, limits).map_err(|e| e.to_string())?;
+        Self::from_value_ref(doc.root_ref())
+    }
+
+    /// Builds a [`DynSchema`] directly from a parsed `openAPIV3Schema` [`ValueRef`].
+    ///
+    /// # Errors
+    ///
+    /// The schema nests deeper than 256 levels.
+    pub fn from_value_ref(schema: ValueRef<'_>) -> Result<Self, String> {
+        let mut s = Self {
+            nodes: Vec::new(),
+            defaults: Vec::new(),
+        };
+        let root = s.build(schema, 0)?;
         let api_version = s.push(DynKind::Scalar(Scalar::Str), None);
         let kind = s.push(DynKind::Scalar(Scalar::Str), None);
         let meta = s.push(DynKind::ObjectMeta, None);
@@ -131,7 +148,10 @@ impl DynSchema {
     /// A fully deduced schema (no `openAPIV3Schema`): every member granular.
     #[must_use]
     pub fn deduced() -> Self {
-        let mut s = Self { nodes: Vec::new() };
+        let mut s = Self {
+            nodes: Vec::new(),
+            defaults: Vec::new(),
+        };
         s.push(
             DynKind::Struct {
                 fields: BTreeMap::new(),
@@ -161,20 +181,31 @@ impl DynSchema {
         self.nodes.get(idx as usize)
     }
 
+    pub(crate) fn default_value(&self, idx: NodeIdx) -> Option<&Value> {
+        let def_idx = self.node(idx)?.default?;
+        self.defaults.get(def_idx as usize)
+    }
+
     fn push(&mut self, kind: DynKind, default: Option<Value>) -> NodeIdx {
+        let default = default.map(|v| {
+            let di = u32::try_from(self.defaults.len()).unwrap_or(u32::MAX);
+            self.defaults.push(v);
+            di
+        });
         let idx = NodeIdx::try_from(self.nodes.len()).unwrap_or(NodeIdx::MAX);
         self.nodes.push(DynNode { kind, default });
         idx
     }
 
-    fn build(&mut self, s: &Value, depth: usize) -> Result<NodeIdx, String> {
+    fn build(&mut self, s: ValueRef<'_>, depth: usize) -> Result<NodeIdx, String> {
         if depth > MAX_SCHEMA_DEPTH {
             return Err("schema nests too deeply".to_owned());
         }
         // Reserve this node's slot first so the root is index 0.
-        let idx = self.push(DynKind::Deduced, s.get("default").cloned());
-        let flag = |k: &str| matches!(s.get(k), Some(Value::Bool(true)));
-        let ty = s.get("type").and_then(Value::as_str).unwrap_or("");
+        let default = s.field("default").map(Value::from_dyn);
+        let idx = self.push(DynKind::Deduced, default);
+        let flag = |k: &str| s.field(k).and_then(ValueRef::as_bool) == Some(true);
+        let ty = s.field("type").and_then(ValueRef::as_str).unwrap_or("");
         let kind = if flag("x-kubernetes-int-or-string") {
             DynKind::Scalar(Scalar::Untyped)
         } else {
@@ -183,21 +214,24 @@ impl DynSchema {
                 "integer" | "number" => DynKind::Scalar(Scalar::Numeric),
                 "boolean" => DynKind::Scalar(Scalar::Bool),
                 "array" => {
-                    let elem = match s.get("items") {
-                        Some(items @ Value::Map(_)) => self.build(items, depth + 1)?,
+                    let elem = match s.field("items") {
+                        Some(items) if items.kind() == ValueKind::Object => {
+                            self.build(items, depth + 1)?
+                        }
                         _ => self.push(DynKind::Deduced, None),
                     };
-                    let rel = match s.get("x-kubernetes-list-type").and_then(Value::as_str) {
+                    let rel = match s.field("x-kubernetes-list-type").and_then(ValueRef::as_str) {
                         Some("set") => DynList::Set,
                         Some("map") => {
-                            let keys = s
-                                .get("x-kubernetes-list-map-keys")
-                                .and_then(Value::as_list)
-                                .unwrap_or(&[])
-                                .iter()
-                                .filter_map(Value::as_str)
-                                .map(str::to_owned)
-                                .collect::<Vec<_>>();
+                            let keys: Vec<String> = s
+                                .field("x-kubernetes-list-map-keys")
+                                .filter(|k| k.kind() == ValueKind::Array)
+                                .map(|arr| {
+                                    arr.array_iter()
+                                        .filter_map(|e| e.as_str().map(str::to_owned))
+                                        .collect()
+                                })
+                                .unwrap_or_default();
                             if keys.is_empty() {
                                 DynList::Atomic
                             } else {
@@ -218,23 +252,30 @@ impl DynSchema {
         Ok(idx)
     }
 
-    fn build_object(&mut self, s: &Value, depth: usize, untyped: bool) -> Result<DynKind, String> {
-        let flag = |k: &str| matches!(s.get(k), Some(Value::Bool(true)));
-        let atomic = s.get("x-kubernetes-map-type").and_then(Value::as_str) == Some("atomic");
+    fn build_object(
+        &mut self,
+        s: ValueRef<'_>,
+        depth: usize,
+        untyped: bool,
+    ) -> Result<DynKind, String> {
+        let flag = |k: &str| s.field(k).and_then(ValueRef::as_bool) == Some(true);
+        let atomic = s.field("x-kubernetes-map-type").and_then(ValueRef::as_str) == Some("atomic");
         let preserve = flag("x-kubernetes-preserve-unknown-fields");
         let embedded = flag("x-kubernetes-embedded-resource");
-        let props = s.get("properties").and_then(Value::as_map);
-        if let Some(Value::Map(_)) = s.get("additionalProperties") {
-            if props.is_none_or(BTreeMap::is_empty) {
-                let ap = s
-                    .get("additionalProperties")
-                    .cloned()
-                    .unwrap_or(Value::Null);
-                let elem = self.build(&ap, depth + 1)?;
+        let props = s
+            .field("properties")
+            .filter(|p| p.kind() == ValueKind::Object);
+        let props_empty = props.is_none_or(|p| p.object_entries().len() == 0);
+        if let Some(ap) = s
+            .field("additionalProperties")
+            .filter(|ap| ap.kind() == ValueKind::Object)
+        {
+            if props_empty {
+                let elem = self.build(ap, depth + 1)?;
                 return Ok(DynKind::Map { elem, atomic });
             }
         }
-        if props.is_none_or(BTreeMap::is_empty) && !embedded {
+        if props_empty && !embedded {
             if atomic {
                 // `x-kubernetes-map-type: atomic` on a free-form object
                 // (typically with `x-kubernetes-preserve-unknown-fields`):
@@ -244,7 +285,7 @@ impl DynSchema {
             }
             if untyped
                 || preserve
-                || matches!(s.get("additionalProperties"), Some(Value::Bool(true)))
+                || s.field("additionalProperties").and_then(ValueRef::as_bool) == Some(true)
             {
                 return Ok(DynKind::Deduced);
             }
@@ -257,9 +298,9 @@ impl DynSchema {
         }
         let mut fields = BTreeMap::new();
         if let Some(props) = props {
-            for (name, ps) in props {
+            for (name, ps) in props.object_entries() {
                 let child = self.build(ps, depth + 1)?;
-                fields.insert(name.clone(), child);
+                fields.insert(name.to_owned(), child);
             }
         }
         if embedded {

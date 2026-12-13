@@ -69,8 +69,7 @@ use crate::bootstrap::{
 use crate::config::{HaClusterConfig, ServerConfig};
 use crate::controllers::{
     NodeHealthOwner, RbacSnapshotPublisher, RbacSnapshotSource, run_default_sa_controller,
-    run_device_taint_eviction_controller, run_node_controller_with_join,
-    run_rbac_syncer_with_source, run_resourceclaim_controller,
+    run_dra_controllers, run_node_controller_with_join, run_rbac_syncer_with_source,
 };
 use crate::error::{ServerError, err_cancelled, err_config, err_storage};
 use crate::lease_fence::LeaseFencedClient;
@@ -640,12 +639,11 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
         scheduler: sched_elector,
         scheduler_options,
     } = electors;
-    let service_alloc = config.service_alloc_config();
     let cm_args = Arc::new(ControllerTermArgs {
-        endpoints_loopback: kubernetes_service_endpoints_loopback(&store, service_alloc, &audit),
-        cidr_loopback: default_service_cidr_reconciler_loopback(&store, &audit),
+        endpoints_loopback: kubernetes_service_endpoints_loopback(&loopback, &audit),
+        cidr_loopback: default_service_cidr_reconciler_loopback(&loopback, &audit),
         coredns_loopback: crate::coredns::term_reconcile_needed(&config)
-            .then(|| coredns_addon_loopback(&store, service_alloc, &audit)),
+            .then(|| coredns_addon_loopback(&loopback, &audit)),
         pipeline: Arc::clone(&pipeline),
         config,
         store,
@@ -878,17 +876,8 @@ async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermAr
         term_sig.clone(),
     ));
 
-    // DRA ResourceClaim lifecycle controller.
-    term_tasks.spawn(run_resourceclaim_controller(
-        fenced.clone(),
-        term_sig.clone(),
-    ));
-
-    // DRA device taint eviction controller (KEP-5055, default-on upstream).
-    term_tasks.spawn(run_device_taint_eviction_controller(
-        fenced.clone(),
-        term_sig.clone(),
-    ));
+    // DRA ResourceClaim + device taint eviction controllers on one shared informer factory.
+    term_tasks.spawn(run_dra_controllers(fenced.clone(), term_sig.clone()));
 
     // Node lifecycle controller (only when managing a local node or joined agents;
     // skipped in `--disable-agent` control-plane-only mode without agent join so

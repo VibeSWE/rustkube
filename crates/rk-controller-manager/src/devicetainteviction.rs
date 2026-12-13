@@ -401,6 +401,43 @@ pub fn rule_condition(effect: &str, generation: i64, counts: &RuleCounts) -> Con
     c
 }
 
+/// Per-rule eviction counter that avoids retaining deleted pod UIDs forever.
+///
+/// While an evicted pod still exists in the cluster (before its informer
+/// `Deleted` event arrives), its UID stays in `in_flight` so re-run evictions
+/// of the same pod are counted once. Once the pod is deleted, its UID is
+/// removed from `in_flight` and folded into `finalized`, bounding memory to
+/// live in-flight pods while keeping `total()` exact.
+#[derive(Debug, Default)]
+struct RuleEvictions {
+    finalized: u64,
+    in_flight: BTreeSet<String>,
+}
+
+impl RuleEvictions {
+    fn total(&self) -> u64 {
+        self.finalized
+            .saturating_add(u64::try_from(self.in_flight.len()).unwrap_or(u64::MAX))
+    }
+
+    fn record(&mut self, pod_uid: &str) -> bool {
+        self.in_flight.insert(pod_uid.to_owned())
+    }
+
+    fn rollback(&mut self, pod_uid: &str) {
+        self.in_flight.remove(pod_uid);
+    }
+
+    fn finalize_pod(&mut self, pod_uid: &str) -> bool {
+        if self.in_flight.remove(pod_uid) {
+            self.finalized = self.finalized.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+}
+
 /// The device taint eviction controller (see the module documentation).
 pub struct DeviceTaintEvictionController<C, S> {
     ctx: ControllerContext<C, S>,
@@ -408,9 +445,9 @@ pub struct DeviceTaintEvictionController<C, S> {
     claims: Lister<ClaimObj>,
     slices: Lister<SliceObj>,
     rules: Lister<RuleObj>,
-    /// UIDs of the pods evicted per rule UID since the controller started
-    /// (a set: a re-run eviction of the same pod counts once).
-    evicted: Arc<Mutex<HashMap<String, BTreeSet<String>>>>,
+    /// Eviction counts per rule UID since the controller started (deduplicated
+    /// while pods are in flight and folded into `finalized` once deleted).
+    evicted: Arc<Mutex<HashMap<String, RuleEvictions>>>,
 }
 
 impl<C, S> core::fmt::Debug for DeviceTaintEvictionController<C, S> {
@@ -469,12 +506,20 @@ where
         let evicted = Arc::clone(&self.evicted);
         let ctrl = Arc::new(Controller::new(self, config)?);
 
-        // Pods using claims: (re-)evaluate; a deleted pod refreshes the
-        // status of every evicting rule.
+        // Pods using claims: (re-)evaluate; a deleted pod finalizes any
+        // in-flight eviction records for its UID and refreshes the status of
+        // every evicting rule.
         {
             let rules = rules.clone();
+            let pod_evicted = Arc::clone(&evicted);
             ctrl.watch_informer_many(&inf.pods, move |ev: &InformerEvent<PodObj>| {
                 let pod = ev.object();
+                if matches!(ev, InformerEvent::Deleted(_)) && !pod.metadata.uid.is_empty() {
+                    let mut guard = pod_evicted.lock().unwrap_or_else(PoisonError::into_inner);
+                    for entry in guard.values_mut() {
+                        entry.finalize_pod(&pod.metadata.uid);
+                    }
+                }
                 let uses_claims = !pod.spec.resource_claims.is_empty()
                     || pod.status.extended_resource_claim_status.is_some();
                 if !uses_claims {
@@ -645,8 +690,8 @@ where
         if let Err(e) = delete_with_uid::<C, S, Pod>(&self.ctx, &pod.metadata).await {
             let mut evicted = self.evicted.lock().unwrap_or_else(PoisonError::into_inner);
             for rule in added {
-                if let Some(pods) = evicted.get_mut(&rule) {
-                    pods.remove(&pod.metadata.uid);
+                if let Some(entry) = evicted.get_mut(&rule) {
+                    entry.rollback(&pod.metadata.uid);
                 }
             }
             return Err(e);
@@ -660,12 +705,7 @@ where
         let mut evicted = self.evicted.lock().unwrap_or_else(PoisonError::into_inner);
         rules
             .iter()
-            .filter(|rule| {
-                evicted
-                    .entry((*rule).clone())
-                    .or_default()
-                    .insert(pod_uid.to_owned())
-            })
+            .filter(|rule| evicted.entry((*rule).clone()).or_default().record(pod_uid))
             .cloned()
             .collect()
     }
@@ -695,7 +735,7 @@ where
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
                 .get(&rule.metadata.uid)
-                .map_or(0, |pods| u64::try_from(pods.len()).unwrap_or(u64::MAX)),
+                .map_or(0, RuleEvictions::total),
             ..RuleCounts::default()
         };
         if target.spec.taint.effect == NO_EXECUTE {
@@ -1045,5 +1085,144 @@ mod tests {
         assert_eq!(c.reason, REASON_DELETION_BY_DEVICE_TAINT_MANAGER);
         assert_eq!(c.message, DEVICE_TAINT_EVICTION_MESSAGE);
         assert_eq!(c.status, "True");
+    }
+
+    #[test]
+    fn rule_evictions_reclaims_deleted_pods_preserving_count() {
+        let mut ev = RuleEvictions::default();
+        assert_eq!(ev.total(), 0);
+        // Deduplicates repeated evictions of the same in-flight pod.
+        assert!(ev.record("pod-1"));
+        assert!(!ev.record("pod-1"));
+        assert!(ev.record("pod-2"));
+        assert_eq!(ev.in_flight.len(), 2);
+        assert_eq!(ev.finalized, 0);
+        assert_eq!(ev.total(), 2);
+
+        // Rollback removes a failed eviction without incrementing finalized.
+        assert!(ev.record("pod-3"));
+        assert_eq!(ev.total(), 3);
+        ev.rollback("pod-3");
+        assert_eq!(ev.in_flight.len(), 2);
+        assert_eq!(ev.finalized, 0);
+        assert_eq!(ev.total(), 2);
+
+        // Pod deletion folds the UID into `finalized` and frees `in_flight`.
+        assert!(ev.finalize_pod("pod-1"));
+        assert!(!ev.finalize_pod("pod-1"));
+        assert!(!ev.finalize_pod("pod-unknown"));
+        assert_eq!(ev.in_flight.len(), 1);
+        assert_eq!(ev.finalized, 1);
+        assert_eq!(ev.total(), 2);
+
+        assert!(ev.finalize_pod("pod-2"));
+        assert!(ev.in_flight.is_empty());
+        assert_eq!(ev.finalized, 2);
+        assert_eq!(ev.total(), 2);
+    }
+
+    #[tokio::test]
+    async fn pod_deleted_event_reclaims_in_flight_uid_and_keeps_rule_count() {
+        use rk_api_core::PodResourceClaim;
+        use rk_client_api::mock::{MockClient, MockWatchStream};
+        use rk_client_api::{
+            ClientWatchEvent, ContentFormat, RawObject, RequestContext, ResourceObject,
+        };
+        use rk_controller_runtime::{LiveWriteSink, RuntimeClock};
+        use rk_informer::{InformerConfig, ShutdownController};
+
+        let client = MockClient::with_format(ContentFormat::Json);
+        let (pod_w_handle, pod_w_stream) = MockWatchStream::pair();
+        client.enqueue_watch(pod_w_stream);
+
+        let mut p1 = Pod::default();
+        p1.metadata.namespace = "ns".to_owned();
+        p1.metadata.name = "p1".to_owned();
+        p1.metadata.uid = "uid-p1".to_owned();
+        p1.metadata.resource_version = "1".to_owned();
+        p1.spec.resource_claims.push(PodResourceClaim {
+            name: "gpu".to_owned(),
+            resource_claim_name: Some("c1".to_owned()),
+            ..PodResourceClaim::default()
+        });
+        let p1_obj = Kube::new(p1);
+        let p1_body = crate::resource::encode_message(&p1_obj.0, ContentFormat::Json)
+            .unwrap_or_else(|e| panic!("encode pod: {e}"));
+        let p1_raw = RawObject::from_body(p1_body).with_resource_version("1");
+        client
+            .seed_object(
+                &p1_obj.object_ref().unwrap_or_else(|e| panic!("ref: {e}")),
+                p1_raw.clone(),
+            )
+            .unwrap_or_else(|e| panic!("seed pod: {e}"));
+
+        let inf = DeviceTaintEvictionInformers {
+            pods: SharedIndexInformer::new(InformerConfig::new())
+                .unwrap_or_else(|e| panic!("pods inf: {e}")),
+            claims: SharedIndexInformer::new(InformerConfig::new())
+                .unwrap_or_else(|e| panic!("claims inf: {e}")),
+            slices: SharedIndexInformer::new(InformerConfig::new())
+                .unwrap_or_else(|e| panic!("slices inf: {e}")),
+            rules: SharedIndexInformer::new(InformerConfig::new())
+                .unwrap_or_else(|e| panic!("rules inf: {e}")),
+        };
+        let shut = ShutdownController::new();
+        let pod_task = {
+            let pods = inf.pods.clone();
+            let c = client.clone();
+            let sig = shut.signal();
+            tokio::spawn(async move { Box::pin(pods.run(&c, sig)).await })
+        };
+        inf.pods
+            .wait_for_sync()
+            .await
+            .unwrap_or_else(|e| panic!("pod sync: {e}"));
+
+        let ctx = ControllerContext::new(
+            client.clone(),
+            LiveWriteSink::new(client),
+            RequestContext::default(),
+            RuntimeClock::System,
+        );
+        let controller = DeviceTaintEvictionController::new(ctx, &inf);
+        let evicted = Arc::clone(&controller.evicted);
+        let r = rule("uid-rule-1", NO_EXECUTE, Some("gpu-0"));
+        let added = controller.count_eviction(&BTreeSet::from(["uid-rule-1".to_owned()]), "uid-p1");
+        assert_eq!(added, vec!["uid-rule-1".to_owned()]);
+        assert_eq!(controller.rule_counts(&r).evicted_pods, 1);
+
+        let ctrl = controller
+            .into_controller(ControllerConfig::new("test-dte"), &inf)
+            .unwrap_or_else(|e| panic!("into_controller: {e}"));
+
+        // Deliver Deleted event for p1 through the pod informer.
+        pod_w_handle.push_event(ClientWatchEvent::Deleted(p1_raw));
+
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while inf.pods.lister().get("ns", "p1").is_some() {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap_or_else(|_| panic!("pod deletion not observed"));
+
+        // `in_flight` must be empty while `finalized` and total count remain 1.
+        {
+            let guard = evicted.lock().unwrap_or_else(PoisonError::into_inner);
+            let entry = guard
+                .get("uid-rule-1")
+                .unwrap_or_else(|| panic!("missing rule entry"));
+            assert!(
+                entry.in_flight.is_empty(),
+                "deleted pod UID leaked in in_flight: {:?}",
+                entry.in_flight
+            );
+            assert_eq!(entry.finalized, 1);
+            assert_eq!(entry.total(), 1);
+        }
+        assert_eq!(ctrl.reconciler().rule_counts(&r).evicted_pods, 1);
+
+        shut.shutdown();
+        let _res = pod_task.await;
     }
 }

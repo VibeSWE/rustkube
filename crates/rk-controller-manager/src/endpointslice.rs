@@ -892,7 +892,9 @@ pub async fn run_endpointslice_controller<C>(
 {
     let factory = rk_informer::SharedInformerFactory::with_default_config(
         client.clone(),
-        rk_informer::InformerConfig::new().with_request_context(request.clone()),
+        rk_informer::InformerConfig::new()
+            .with_request_context(request.clone())
+            .with_strip_managed_fields(true),
     );
     let built = (|| -> Result<_, ControllerError> {
         let (svcs, pods, nodes, slices) = (

@@ -354,6 +354,7 @@ impl Ctx<'_> {
                         spec_name: alias,
                         state,
                         applied: None,
+                        applied_payload_digest: None,
                         reconstructed: true,
                     },
                 );
@@ -409,6 +410,7 @@ impl Ctx<'_> {
                 spec_name: name.to_owned(),
                 state,
                 applied: None,
+                applied_payload_digest: None,
                 reconstructed: true,
             },
         );

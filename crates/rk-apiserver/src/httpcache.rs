@@ -19,8 +19,10 @@
 //!   explicit `application/json;q=0` excludes JSON even under `*/*`.
 
 use std::borrow::Cow;
-use std::io::Write as _;
+use std::io::{Read as _, Write as _};
 use std::sync::OnceLock;
+
+use bytes::Bytes;
 
 use crate::rest::{RestRequest, RestResponse};
 
@@ -34,6 +36,11 @@ pub const ZSTD_MIN_BYTES: usize = 1024;
 
 /// Default zstd compression level for unary / cached HTTP responses.
 pub const ZSTD_LEVEL: i32 = 3;
+
+/// Artifacts larger than this threshold (64 KiB) built via
+/// [`Artifact::new_compressed`] store only their gzip-compressed `Bytes` at
+/// rest (~10× smaller in RAM) and gunzip on demand for rare identity callers.
+pub const COMPRESSED_ONLY_MIN_BYTES: usize = 64 * 1024;
 
 /// Upstream `computeETag`: uppercase hex SHA-512 of `data`.
 #[must_use]
@@ -322,50 +329,151 @@ pub fn gzip(data: &[u8]) -> Vec<u8> {
     enc.finish().unwrap_or_default()
 }
 
+/// gunzip of `data`, reserving `expected_len` bytes when known.
+#[must_use]
+pub fn gunzip(data: &[u8], expected_len: usize) -> Vec<u8> {
+    let mut out = Vec::with_capacity(expected_len);
+    let mut dec = flate2::read::GzDecoder::new(data);
+    if dec.read_to_end(&mut out).is_err() {
+        return Vec::new();
+    }
+    out
+}
+
+#[derive(Debug)]
+enum ArtifactBody {
+    /// Stored uncompressed; gzip copy is computed lazily on first use.
+    Plain { raw: Bytes, gz: OnceLock<Bytes> },
+    /// Stored ONLY gzip-compressed at rest; identity callers gunzip on demand.
+    CompressedOnly { gz: Bytes, uncompressed_len: usize },
+}
+
 /// A pre-rendered, immutable response body with its strong ETag.
 #[derive(Debug)]
 pub struct Artifact {
-    body: Vec<u8>,
+    data: ArtifactBody,
     etag: String,
-    gz: OnceLock<Vec<u8>>,
-    zstd: OnceLock<Vec<u8>>,
+    zstd: OnceLock<Bytes>,
 }
 
 impl Artifact {
     /// Wraps `body`, hashing it into the ETag.
     #[must_use]
-    pub fn new(body: Vec<u8>) -> Self {
-        let etag = sha512_hex(&body);
+    pub fn new(body: impl Into<Bytes>) -> Self {
+        let raw = body.into();
+        let etag = sha512_hex(&raw);
         Self {
-            body,
+            data: ArtifactBody::Plain {
+                raw,
+                gz: OnceLock::new(),
+            },
             etag,
-            gz: OnceLock::new(),
             zstd: OnceLock::new(),
         }
     }
 
-    /// The identity-encoded body.
+    /// Wraps `body`, hashing the uncompressed bytes into the ETag and storing
+    /// ONLY the gzipped `Bytes` at rest when `body.len() > COMPRESSED_ONLY_MIN_BYTES`.
     #[must_use]
-    pub fn body(&self) -> &[u8] {
-        &self.body
+    pub fn new_compressed(body: &[u8]) -> Self {
+        let etag = sha512_hex(body);
+        if body.len() > COMPRESSED_ONLY_MIN_BYTES {
+            let gz = Bytes::from(gzip(body));
+            Self {
+                data: ArtifactBody::CompressedOnly {
+                    gz,
+                    uncompressed_len: body.len(),
+                },
+                etag,
+                zstd: OnceLock::new(),
+            }
+        } else {
+            Self {
+                data: ArtifactBody::Plain {
+                    raw: Bytes::copy_from_slice(body),
+                    gz: OnceLock::new(),
+                },
+                etag,
+                zstd: OnceLock::new(),
+            }
+        }
     }
 
-    /// Unquoted ETag (uppercase hex SHA-512 of the body).
+    /// Byte length of the identity-encoded (uncompressed) body.
+    #[must_use]
+    pub fn uncompressed_len(&self) -> usize {
+        match &self.data {
+            ArtifactBody::Plain { raw, .. } => raw.len(),
+            ArtifactBody::CompressedOnly {
+                uncompressed_len, ..
+            } => *uncompressed_len,
+        }
+    }
+
+    /// The identity-encoded body (borrowed for small/plain artifacts,
+    /// gunzipped on demand for compressed-only artifacts).
+    #[must_use]
+    pub fn body(&self) -> Cow<'_, [u8]> {
+        match &self.data {
+            ArtifactBody::Plain { raw, .. } => Cow::Borrowed(raw.as_ref()),
+            ArtifactBody::CompressedOnly {
+                gz,
+                uncompressed_len,
+            } => Cow::Owned(gunzip(gz, *uncompressed_len)),
+        }
+    }
+
+    /// The identity-encoded body as [`Bytes`] (O(1) refcount bump for plain
+    /// artifacts, gunzipped on demand for compressed-only artifacts).
+    #[must_use]
+    pub fn body_bytes(&self) -> Bytes {
+        match &self.data {
+            ArtifactBody::Plain { raw, .. } => raw.clone(),
+            ArtifactBody::CompressedOnly {
+                gz,
+                uncompressed_len,
+            } => Bytes::from(gunzip(gz, *uncompressed_len)),
+        }
+    }
+
+    /// Unquoted ETag (uppercase hex SHA-512 of the uncompressed body).
     #[must_use]
     pub fn etag(&self) -> &str {
         &self.etag
     }
 
-    /// The gzip-encoded body (compressed once, on first use).
+    /// The gzip-encoded body (compressed once, on first use or at build time).
     #[must_use]
     pub fn gzipped(&self) -> &[u8] {
-        self.gz.get_or_init(|| gzip(&self.body))
+        match &self.data {
+            ArtifactBody::Plain { raw, gz } => gz.get_or_init(|| Bytes::from(gzip(raw))).as_ref(),
+            ArtifactBody::CompressedOnly { gz, .. } => gz.as_ref(),
+        }
+    }
+
+    /// The gzip-encoded body as [`Bytes`] (O(1) refcount bump, zero copy).
+    #[must_use]
+    pub fn gzipped_bytes(&self) -> Bytes {
+        match &self.data {
+            ArtifactBody::Plain { raw, gz } => gz.get_or_init(|| Bytes::from(gzip(raw))).clone(),
+            ArtifactBody::CompressedOnly { gz, .. } => gz.clone(),
+        }
     }
 
     /// The zstd-encoded body (compressed once, on first use).
     #[must_use]
     pub fn zstd_compressed(&self) -> &[u8] {
-        self.zstd.get_or_init(|| zstd_compress(&self.body))
+        self.zstd
+            .get_or_init(|| Bytes::from(zstd_compress(&self.body())))
+            .as_ref()
+    }
+
+    /// The zstd-encoded body as [`Bytes`] (O(1) refcount bump, zero copy).
+    #[must_use]
+    pub fn zstd_bytes(&self) -> Bytes {
+        self.zstd
+            .get_or_init(|| Bytes::from(zstd_compress(&self.body())))
+            .clone()
     }
 }
 
@@ -412,7 +520,7 @@ pub fn representation_etag(a: &Artifact, gzip: bool) -> String {
 /// representations carry distinct strong ETags (see the module docs).
 #[must_use]
 pub fn serve(a: &Artifact, req: &RestRequest<'_>, o: ServeOpts) -> RestResponse {
-    let Some(enc) = negotiate_encoding(req.accept_encoding, a.body().len(), o.gzip) else {
+    let Some(enc) = negotiate_encoding(req.accept_encoding, a.uncompressed_len(), o.gzip) else {
         let mut r = crate::rest::error_response(
             req.accept,
             &crate::error::ApiError::from_status(rk_api_meta::Status::failure(
@@ -442,15 +550,15 @@ pub fn serve(a: &Artifact, req: &RestRequest<'_>, o: ServeOpts) -> RestResponse 
     if let Some(ce) = enc.header_value() {
         headers.push(("Content-Encoding", ce.to_owned()));
     }
-    let body = match enc {
-        ContentEncoding::Zstd => a.zstd_compressed().to_vec(),
-        ContentEncoding::Gzip => a.gzipped().to_vec(),
-        ContentEncoding::Identity => a.body().to_vec(),
+    let shared_body = match enc {
+        ContentEncoding::Zstd => a.zstd_bytes(),
+        ContentEncoding::Gzip => a.gzipped_bytes(),
+        ContentEncoding::Identity => a.body_bytes(),
     };
     RestResponse {
         code: 200,
         content_type: o.content_type,
-        body,
+        shared_body: Some(shared_body),
         headers,
         ..RestResponse::default()
     }
@@ -896,9 +1004,23 @@ mod tests {
         let mut d = flate2::read::GzDecoder::new(a.gzipped());
         let mut out = Vec::new();
         std::io::Read::read_to_end(&mut d, &mut out).unwrap();
-        assert_eq!(out, a.body());
+        assert_eq!(out, a.body().as_ref());
         let zout = zstd::bulk::decompress(a.zstd_compressed(), 64).unwrap();
-        assert_eq!(zout, a.body());
+        assert_eq!(zout, a.body().as_ref());
+
+        // Compressed-only artifact (> 64 KiB) stores gzipped Bytes at rest,
+        // preserves the uncompressed SHA-512 ETag, and gunzips identically.
+        let big = vec![b'a'; COMPRESSED_ONLY_MIN_BYTES + 1024];
+        let ca = Artifact::new_compressed(&big);
+        assert_eq!(ca.etag(), sha512_hex(&big));
+        assert_eq!(ca.uncompressed_len(), big.len());
+        assert_eq!(ca.body().as_ref(), big.as_slice());
+        assert_eq!(ca.body_bytes().as_ref(), big.as_slice());
+        assert_eq!(gunzip(&ca.gzipped_bytes(), big.len()), big);
+        assert_eq!(
+            zstd::bulk::decompress(&ca.zstd_bytes(), big.len() + 64).unwrap(),
+            big
+        );
     }
 
     #[test]
@@ -996,8 +1118,8 @@ mod tests {
             .clone();
         assert!(zetag.ends_with("-zstd\""), "{zetag}");
         assert_eq!(
-            zstd::bulk::decompress(&zresp.body, 4096).unwrap(),
-            art.body()
+            zstd::bulk::decompress(zresp.body_bytes(), 4096).unwrap(),
+            art.body().as_ref()
         );
         // Matching `-zstd` ETag returns 304; identity ETag does NOT match zstd representation.
         assert_eq!(

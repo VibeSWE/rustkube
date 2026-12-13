@@ -1793,6 +1793,7 @@ where
             code,
             content_type: n.content_type(),
             body,
+            shared_body: None,
             warnings,
             resource_version: rv_of(obj),
             is_status: false,

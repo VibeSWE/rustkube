@@ -148,9 +148,9 @@ pub struct KernelRoute {
     pub priority: Option<u32>,
     /// Optional per-route MTU (`RTA_METRICS` -> `RTAX_MTU`).
     pub mtu: Option<u32>,
-    /// All decoded top-level attributes `(rta_type_raw, payload)` so we preserve
-    /// unknown kernel attributes verbatim when replacing a route.
-    raw_attrs: Vec<(u16, Vec<u8>)>,
+    /// Raw `RTA_*` attribute bytes stored flat so unknown kernel attributes are
+    /// preserved verbatim (and parsed zero-copy on demand) when replacing a route.
+    raw_attrs: Box<[u8]>,
 }
 
 fn open_route_socket() -> Result<OwnedFd, CniError> {
@@ -389,6 +389,15 @@ pub fn parse_route_dump(
     seq: u32,
     routes: &mut Vec<KernelRoute>,
 ) -> Result<RouteDumpProgress, CniError> {
+    parse_route_dump_inner(buf, seq, routes, false)
+}
+
+fn parse_route_dump_inner(
+    buf: &[u8],
+    seq: u32,
+    routes: &mut Vec<KernelRoute>,
+    only_main_unicast: bool,
+) -> Result<RouteDumpProgress, CniError> {
     let mut progress = RouteDumpProgress::default();
     for msg in nl_messages(buf) {
         let Ok(msg) = msg else {
@@ -423,7 +432,7 @@ pub fn parse_route_dump(
                 break;
             }
             RTM_NEWROUTE => {
-                if let Some(route) = parse_rtmsg(msg.payload) {
+                if let Some(route) = parse_rtmsg_inner(msg.payload, only_main_unicast) {
                     routes.push(route);
                 }
                 if msg.flags & NLM_F_MULTI == 0 {
@@ -576,6 +585,13 @@ pub(crate) fn list_routes() -> Result<Vec<KernelRoute>, CniError> {
 }
 
 fn list_routes_on(sock: &OwnedFd) -> Result<Vec<KernelRoute>, CniError> {
+    list_routes_on_inner(sock, false)
+}
+
+fn list_routes_on_inner(
+    sock: &OwnedFd,
+    only_main_unicast: bool,
+) -> Result<Vec<KernelRoute>, CniError> {
     for _attempt in 0..MAX_DUMP_RETRIES {
         let seq = next_seq();
         let mut msg = Vec::with_capacity(32);
@@ -601,7 +617,7 @@ fn list_routes_on(sock: &OwnedFd) -> Result<Vec<KernelRoute>, CniError> {
                 ));
             }
             let slice = recv_buf.get(..n).unwrap_or(&recv_buf);
-            let progress = parse_route_dump(slice, seq, &mut routes)?;
+            let progress = parse_route_dump_inner(slice, seq, &mut routes, only_main_unicast)?;
             dump_interrupted |= progress.interrupted;
             if progress.done {
                 break;
@@ -622,6 +638,10 @@ fn list_routes_on(sock: &OwnedFd) -> Result<Vec<KernelRoute>, CniError> {
 /// Decode a `struct rtmsg` + `RTA_*` attributes body (`RTM_NEWROUTE`). `None` for
 /// a truncated header or a family other than `AF_INET`/`AF_INET6`.
 pub fn parse_rtmsg(body: &[u8]) -> Option<KernelRoute> {
+    parse_rtmsg_inner(body, false)
+}
+
+fn parse_rtmsg_inner(body: &[u8], only_main_unicast: bool) -> Option<KernelRoute> {
     let &[
         family,
         dst_len,
@@ -639,45 +659,64 @@ pub fn parse_rtmsg(body: &[u8]) -> Option<KernelRoute> {
     if family != AF_INET && family != AF_INET6 {
         return None;
     }
-    let mut route = KernelRoute {
-        family,
-        dst_len,
-        src_len,
-        tos,
-        table: u32::from(table_byte),
-        protocol,
-        scope,
-        route_type,
-        flags: u32::from_ne_bytes([f0, f1, f2, f3]),
-        dst: None,
-        gateway: None,
-        oif: None,
-        prefsrc: None,
-        priority: None,
-        mtu: None,
-        raw_attrs: Vec::new(),
-    };
+    if only_main_unicast && route_type != RTN_UNICAST {
+        return None;
+    }
+    let attrs = body.get(12..).unwrap_or(&[]);
+    let mut table = u32::from(table_byte);
+    let mut dst = None;
+    let mut gateway = None;
+    let mut oif = None;
+    let mut prefsrc = None;
+    let mut priority = None;
+    let mut mtu = None;
 
-    for (rta_type_raw, payload) in nla_iter(body.get(12..).unwrap_or(&[])) {
-        route.raw_attrs.push((rta_type_raw, payload.to_vec()));
+    for (rta_type_raw, payload) in nla_iter(attrs) {
         let word = <[u8; 4]>::try_from(payload).ok().map(u32::from_ne_bytes);
         match rta_type_raw & NLA_TYPE_MASK {
-            RTA_DST => route.dst = decode_ip(family, payload),
-            RTA_GATEWAY => route.gateway = decode_ip(family, payload),
-            RTA_PREFSRC => route.prefsrc = decode_ip(family, payload),
-            RTA_OIF if word.is_some() => route.oif = word,
-            RTA_PRIORITY if word.is_some() => route.priority = word,
+            RTA_DST => dst = decode_ip(family, payload),
+            RTA_GATEWAY => gateway = decode_ip(family, payload),
+            RTA_PREFSRC => prefsrc = decode_ip(family, payload),
+            RTA_OIF if word.is_some() => oif = word,
+            RTA_PRIORITY if word.is_some() => priority = word,
             RTA_TABLE => {
-                if let Some(table) = word {
-                    route.table = table;
+                if let Some(t) = word {
+                    table = t;
                 }
             }
-            RTA_METRICS => route.mtu = decode_rtax_mtu(payload),
+            RTA_METRICS => mtu = decode_rtax_mtu(payload),
             _ => {}
         }
     }
 
-    Some(route)
+    if only_main_unicast && table != u32::from(RT_TABLE_MAIN) {
+        return None;
+    }
+
+    let raw_attrs = if attrs.is_empty() {
+        Box::default()
+    } else {
+        Box::from(attrs)
+    };
+
+    Some(KernelRoute {
+        family,
+        dst_len,
+        src_len,
+        tos,
+        table,
+        protocol,
+        scope,
+        route_type,
+        flags: u32::from_ne_bytes([f0, f1, f2, f3]),
+        dst,
+        gateway,
+        oif,
+        prefsrc,
+        priority,
+        mtu,
+        raw_attrs,
+    })
 }
 
 fn decode_ip(family: u8, bytes: &[u8]) -> Option<IpAddr> {
@@ -729,14 +768,11 @@ pub fn rebuild_metrics_with_mtu(
 /// Returns the number of routes updated.
 pub(crate) fn clamp_routed_mtu(max_mtu: u32) -> Result<usize, CniError> {
     let sock = open_route_socket()?;
-    let routes = list_routes_on(&sock)?;
+    let routes = list_routes_on_inner(&sock, true)?;
     let mut updated = 0usize;
 
     for route in routes {
         // Clamp unicast routes in main table that leave the pod via a gateway or default route.
-        if route.route_type != RTN_UNICAST || route.table != u32::from(RT_TABLE_MAIN) {
-            continue;
-        }
         let is_routed = route.dst_len == 0 || route.gateway.is_some();
         if !is_routed {
             continue;
@@ -788,17 +824,17 @@ pub fn encode_route_replace(
     msg.extend_from_slice(&route.flags.to_ne_bytes());
 
     let mut existing_metrics: Option<&[u8]> = None;
-    for (rta_type_raw, payload) in &route.raw_attrs {
-        let rta_type = *rta_type_raw & NLA_TYPE_MASK;
+    for (rta_type_raw, payload) in nla_iter(&route.raw_attrs) {
+        let rta_type = rta_type_raw & NLA_TYPE_MASK;
         if rta_type == RTA_METRICS {
-            existing_metrics = Some(payload.as_slice());
+            existing_metrics = Some(payload);
             continue;
         }
         // Skip kernel-computed cacheinfo / expires attributes on replace.
         if rta_type == RTA_CACHEINFO || rta_type == RTA_EXPIRES {
             continue;
         }
-        push_nla(&mut msg, *rta_type_raw, payload)?;
+        push_nla(&mut msg, rta_type_raw, payload)?;
     }
 
     let metrics_payload = rebuild_metrics_with_mtu(existing_metrics, max_mtu)?;

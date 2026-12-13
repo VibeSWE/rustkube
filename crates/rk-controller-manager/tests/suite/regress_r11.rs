@@ -165,7 +165,9 @@ async fn r11_1_stale_relist_synthetic_delete_does_not_clear_gate() {
     seed_cm(&api_mock, &dep_a10);
 
     let informer = SharedIndexInformer::<Kube<ConfigMap>>::new(
-        InformerConfig::new().with_clock(InformerClock::Manual(ManualClock::instant())),
+        InformerConfig::new()
+            .with_clock(InformerClock::Manual(ManualClock::instant()))
+            .with_track_relist_keys(true),
     )
     .unwrap();
     let inf_shut = ShutdownController::new();
@@ -338,7 +340,9 @@ async fn r11_2_stale_watch_delete_cannot_borrow_earlier_list_rv() {
     seed_cm(&api_mock, &dep_a10);
 
     let informer = SharedIndexInformer::<Kube<ConfigMap>>::new(
-        InformerConfig::new().with_clock(InformerClock::Manual(ManualClock::instant())),
+        InformerConfig::new()
+            .with_clock(InformerClock::Manual(ManualClock::instant()))
+            .with_track_relist_keys(true),
     )
     .unwrap();
     let inf_shut = ShutdownController::new();
@@ -531,7 +535,9 @@ async fn r11_3_rejected_stale_replacement_preserves_existing_blocker_on_delete()
     seed_cm(&api_mock, &dep_a20);
 
     let informer = SharedIndexInformer::<Kube<ConfigMap>>::new(
-        InformerConfig::new().with_clock(InformerClock::Manual(ManualClock::instant())),
+        InformerConfig::new()
+            .with_clock(InformerClock::Manual(ManualClock::instant()))
+            .with_track_relist_keys(true),
     )
     .unwrap();
     let inf_shut = ShutdownController::new();

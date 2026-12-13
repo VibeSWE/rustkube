@@ -19,12 +19,12 @@
 //! slot (upstream "ghost" `NodeInfo`) until the pods leave, so pod/node event
 //! ordering never loses accounting.
 
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use crate::error::{Error, ErrorKind, err_cold, err_drift, err_pod};
 use crate::info::{HostPort, NodeInfo, PdbInfo, PodInfo, ResourceVec};
 use crate::input::{NodeInput, PdbInput, PodInput};
-use crate::intern::{FxHashMap, Interner, Sym};
+use crate::intern::{FxHashMap, Interner, SHRINK_MIN_CAP, Sym, SymMarks, shrink_map, shrink_vec};
 use crate::selector::Labels;
 
 /// Dense node slot handle.
@@ -85,6 +85,12 @@ struct NominatedSlot {
 const NODE_POD_RESERVE_CAP: usize = 1024;
 /// Pre-reserved distinct host-port entries per node.
 const NODE_PORT_RESERVE: usize = 16;
+/// Minimum interner symbol/slot count before automatic GC triggers.
+const INTERNER_GC_MIN_LEN: usize = 1024;
+/// Minimum removals between automatic interner GC checks.
+const INTERNER_GC_MIN_REMOVALS: usize = 256;
+/// Maximum removals between automatic interner GC checks.
+const INTERNER_GC_MAX_REMOVALS: usize = 4096;
 
 /// Incremental cluster state consumed by [`crate::GenericScheduler`].
 #[derive(Debug)]
@@ -107,6 +113,12 @@ pub struct ClusterSnapshot {
     nominated_by_node: FxHashMap<Sym, Vec<u32>>,
     pdbs: FxHashMap<Arc<str>, PdbInfo>,
     pub(crate) empty_labels: Labels,
+    /// Weak handles to `PodInfo`s returned by [`Self::compile_pod`] so
+    /// mark-and-sweep GC keeps symbols referenced by external caches (e.g.
+    /// `rk-scheduler`'s pending-pod compile cache) alive until dropped.
+    external_pods: Vec<Weak<PodInfo>>,
+    removals_since_gc: u32,
+    last_gc_live: usize,
     generation: u64,
 }
 
@@ -139,6 +151,9 @@ impl ClusterSnapshot {
             nominated_by_node: FxHashMap::default(),
             pdbs: FxHashMap::default(),
             empty_labels: Labels::default(),
+            external_pods: Vec::new(),
+            removals_since_gc: 0,
+            last_gc_live: 0,
             generation: 0,
         }
     }
@@ -203,6 +218,8 @@ impl ClusterSnapshot {
         let removed = self.namespaces.remove(&ns).is_some();
         if removed {
             self.generation += 1;
+            shrink_map(&mut self.namespaces);
+            self.on_removal(None);
         }
         removed
     }
@@ -232,6 +249,8 @@ impl ClusterSnapshot {
         let removed = self.pdbs.remove(key).is_some();
         if removed {
             self.generation += 1;
+            shrink_map(&mut self.pdbs);
+            self.on_removal(None);
         }
         removed
     }
@@ -316,6 +335,7 @@ impl ClusterSnapshot {
             .and_then(|s| s.info.take());
         if let Some(old) = &old {
             adjust_domains(&mut self.domains, &old.labels, -1);
+            shrink_map(&mut self.domains);
         }
         adjust_domains(&mut self.domains, &info.labels, 1);
         let live_len = u32::try_from(self.live.len()).unwrap_or(NOT_LIVE);
@@ -358,8 +378,11 @@ impl ClusterSnapshot {
         };
         self.generation += 1;
         adjust_domains(&mut self.domains, &old.labels, -1);
+        shrink_map(&mut self.domains);
         self.unlink_live(slot);
         self.maybe_free_node(slot);
+        shrink_map(&mut self.node_index);
+        self.on_removal(None);
         true
     }
 
@@ -423,7 +446,7 @@ impl ClusterSnapshot {
         s.pods = Vec::new();
         s.ports = Vec::new();
         s.requested.scalars = Vec::new();
-        let name = s.name;
+        let name = core::mem::replace(&mut s.name, Sym::EMPTY);
         self.node_index.remove(&name);
         self.free_nodes.push(slot);
     }
@@ -436,7 +459,19 @@ impl ClusterSnapshot {
     /// once per pod, outside the scheduling cycle). Negative resource amounts
     /// are rejected ([`ErrorKind::InvalidInput`]).
     pub fn compile_pod(&mut self, pod: &PodInput) -> Result<Arc<PodInfo>, Error> {
-        PodInfo::compile(&mut self.interner, pod).map(Arc::new)
+        let info = Arc::new(PodInfo::compile(&mut self.interner, pod)?);
+        self.track_external_pod(&info);
+        Ok(info)
+    }
+
+    fn track_external_pod(&mut self, info: &Arc<PodInfo>) {
+        if self.external_pods.len() >= SHRINK_MIN_CAP
+            && self.external_pods.len() == self.external_pods.capacity()
+        {
+            self.external_pods.retain(|w| w.strong_count() > 0);
+            shrink_vec(&mut self.external_pods);
+        }
+        self.external_pods.push(Arc::downgrade(info));
     }
 
     /// Adds or replaces a **bound** pod (`spec.nodeName` set) from the
@@ -448,7 +483,7 @@ impl ClusterSnapshot {
                 "upsert_pod requires a bound pod (spec.nodeName)",
             ));
         }
-        let info = self.compile_pod(pod)?;
+        let info = Arc::new(PodInfo::compile(&mut self.interner, pod)?);
         self.add_bound_pod(info);
         Ok(())
     }
@@ -501,7 +536,7 @@ impl ClusterSnapshot {
         self.generation += 1;
         let node = self.nominated.get_mut(slot as usize).map(|n| {
             n.info = None;
-            n.node
+            core::mem::replace(&mut n.node, Sym::EMPTY)
         });
         if let Some(node) = node {
             let empty = self.nominated_by_node.get_mut(&node).is_some_and(|v| {
@@ -548,13 +583,25 @@ impl ClusterSnapshot {
     /// Removes a pod (bound or assumed) by `namespace/name` key.
     pub fn remove_pod_key(&mut self, key: &str) -> Option<Arc<PodInfo>> {
         let slot = self.pod_index.get(key).copied()?;
-        self.release_pod_slot(slot)
+        let removed = self.release_pod_slot(slot)?;
+        shrink_map(&mut self.pod_index);
+        self.on_removal(Some(&removed));
+        Some(removed)
     }
 
     /// Removes a pod (bound or assumed).
     pub fn remove_pod(&mut self, namespace: &str, name: &str) -> bool {
-        self.remove_pod_key(&format!("{namespace}/{name}"))
-            .is_some()
+        let key = format!("{namespace}/{name}");
+        let Some(slot) = self.pod_index.get(key.as_str()).copied() else {
+            return false;
+        };
+        let Some(removed) = self.release_pod_slot(slot) else {
+            return false;
+        };
+        drop(removed);
+        shrink_map(&mut self.pod_index);
+        self.on_removal(None);
+        true
     }
 
     /// Optimistically reserves `info` on `node` while the async bind runs.
@@ -700,6 +747,180 @@ impl ClusterSnapshot {
         }
         self.maybe_free_node(node);
         Some(info)
+    }
+
+    // ---------------------------------------------------------------------
+    // Interner GC and scale-down maintenance (cold path, never in schedule_pod)
+    // ---------------------------------------------------------------------
+
+    /// Estimates the number of symbols currently referenced by live snapshot
+    /// objects so automatic GC avoids futile scans on large steady clusters.
+    fn live_symbol_estimate(&self) -> usize {
+        12usize
+            .saturating_add(self.node_index.len().saturating_mul(16))
+            .saturating_add(self.pod_index.len().saturating_mul(8))
+            .saturating_add(self.nominated_index.len().saturating_mul(8))
+            .saturating_add(self.namespaces.len().saturating_mul(8))
+            .saturating_add(self.pdbs.len().saturating_mul(8))
+            .saturating_add(self.domains.len().saturating_mul(2))
+    }
+
+    fn should_compact_interner(&self) -> bool {
+        let len = self.interner.len();
+        let slots = self.interner.slot_count();
+        (len > INTERNER_GC_MIN_LEN && len > self.live_symbol_estimate().saturating_mul(2))
+            || (slots > INTERNER_GC_MIN_LEN && slots > len.saturating_mul(4))
+    }
+
+    fn on_removal(&mut self, keep_pod: Option<&PodInfo>) {
+        self.removals_since_gc = self.removals_since_gc.saturating_add(1);
+        let interval = u32::try_from(
+            (self.last_gc_live / 4).clamp(INTERNER_GC_MIN_REMOVALS, INTERNER_GC_MAX_REMOVALS),
+        )
+        .unwrap_or(u32::MAX);
+        if self.removals_since_gc >= interval && self.should_compact_interner() {
+            self.compact_interner_keeping(keep_pod);
+        }
+    }
+
+    /// Runs [`Self::compact_interner`] when the interner appears bloated
+    /// relative to live cluster state (`len > 1024 && len > live_estimate * 2`
+    /// or fragmented slot table). Returns `true` if compaction ran.
+    pub fn maybe_compact_interner(&mut self) -> bool {
+        if self.should_compact_interner() {
+            self.compact_interner();
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Reclaims unreferenced symbols from the snapshot's [`Interner`] via
+    /// mark-and-sweep (preserving all live [`Sym`] values and any symbols
+    /// referenced by live external `Arc<PodInfo>` handles returned from
+    /// [`Self::compile_pod`]) and shrinks oversized snapshot tables.
+    ///
+    /// Returns the number of reclaimed symbols.
+    pub fn compact_interner(&mut self) -> usize {
+        self.compact_interner_keeping(None)
+    }
+
+    fn compact_interner_keeping(&mut self, keep_pod: Option<&PodInfo>) -> usize {
+        for s in &mut self.nodes {
+            if s.in_use {
+                let keep_keys = s.info.as_ref().map(|i| &i.allocatable);
+                s.requested.prune_unused_zero_scalars(keep_keys);
+            }
+        }
+        let mut marks = SymMarks::new(self.interner.slot_count());
+        for s in &self.nodes {
+            if !s.in_use {
+                continue;
+            }
+            marks.mark(s.name);
+            if let Some(info) = &s.info {
+                info.mark_syms(&mut marks);
+            }
+            s.requested.mark_syms(&mut marks);
+            for &(hp, _) in &s.ports {
+                marks.mark(hp.ip);
+                marks.mark(hp.protocol);
+            }
+        }
+        for &sym in self.node_index.keys() {
+            marks.mark(sym);
+        }
+        for p in &self.pods {
+            if let Some(info) = &p.info {
+                info.mark_syms(&mut marks);
+            }
+        }
+        for &(k, v) in self.domains.keys() {
+            marks.mark(k);
+            marks.mark(v);
+        }
+        for (&ns, labels) in &self.namespaces {
+            marks.mark(ns);
+            labels.mark_syms(&mut marks);
+        }
+        for n in &self.nominated {
+            if let Some(info) = &n.info {
+                marks.mark(n.node);
+                info.mark_syms(&mut marks);
+            }
+        }
+        for &node in self.nominated_by_node.keys() {
+            marks.mark(node);
+        }
+        for pdb in self.pdbs.values() {
+            pdb.mark_syms(&mut marks);
+        }
+        if let Some(info) = keep_pod {
+            info.mark_syms(&mut marks);
+        }
+        self.external_pods.retain(|w| {
+            if let Some(info) = w.upgrade() {
+                info.mark_syms(&mut marks);
+                true
+            } else {
+                false
+            }
+        });
+        let freed = self.interner.sweep(&marks);
+        self.last_gc_live = self.interner.len();
+        self.removals_since_gc = 0;
+        self.shrink_oversized();
+        freed
+    }
+
+    fn shrink_oversized(&mut self) {
+        let mut trimmed_nodes = false;
+        while self.nodes.last().is_some_and(|s| !s.in_use) {
+            self.nodes.pop();
+            trimmed_nodes = true;
+        }
+        if trimmed_nodes {
+            let limit = u32::try_from(self.nodes.len()).unwrap_or(u32::MAX);
+            self.free_nodes.retain(|&id| id < limit);
+        }
+        shrink_vec(&mut self.nodes);
+        shrink_vec(&mut self.free_nodes);
+        shrink_vec(&mut self.live);
+        shrink_map(&mut self.node_index);
+
+        let mut trimmed_pods = false;
+        while self.pods.last().is_some_and(|p| p.info.is_none()) {
+            self.pods.pop();
+            trimmed_pods = true;
+        }
+        if trimmed_pods {
+            let limit = u32::try_from(self.pods.len()).unwrap_or(u32::MAX);
+            self.free_pods.retain(|&id| id < limit);
+        }
+        shrink_vec(&mut self.pods);
+        shrink_vec(&mut self.free_pods);
+        shrink_map(&mut self.pod_index);
+        shrink_vec(&mut self.anti_affinity_pods);
+        shrink_vec(&mut self.affinity_pods);
+
+        shrink_map(&mut self.domains);
+        shrink_map(&mut self.namespaces);
+        shrink_map(&mut self.pdbs);
+
+        let mut trimmed_nom = false;
+        while self.nominated.last().is_some_and(|n| n.info.is_none()) {
+            self.nominated.pop();
+            trimmed_nom = true;
+        }
+        if trimmed_nom {
+            let limit = u32::try_from(self.nominated.len()).unwrap_or(u32::MAX);
+            self.free_nominated.retain(|&id| id < limit);
+        }
+        shrink_vec(&mut self.nominated);
+        shrink_vec(&mut self.free_nominated);
+        shrink_map(&mut self.nominated_index);
+        shrink_map(&mut self.nominated_by_node);
+        shrink_vec(&mut self.external_pods);
     }
 
     // ---------------------------------------------------------------------
@@ -895,6 +1116,9 @@ impl ClusterSnapshot {
                 return Err(err_cold(ErrorKind::IndexDrift, "pod index drift"));
             }
         }
+        if self.domains.values().any(|&c| c == 0) {
+            return Err(err_cold(ErrorKind::IndexDrift, "zero-count domain entry"));
+        }
         Ok(())
     }
 
@@ -963,9 +1187,24 @@ struct NodeAgg {
 }
 
 fn adjust_domains(domains: &mut FxHashMap<(Sym, Sym), u32>, labels: &Labels, delta: i32) {
-    for &(k, v) in labels.pairs() {
-        let e = domains.entry((k, v)).or_insert(0);
-        *e = e.saturating_add_signed(delta);
+    if delta > 0 {
+        let add = delta.unsigned_abs();
+        for &(k, v) in labels.pairs() {
+            let e = domains.entry((k, v)).or_insert(0);
+            *e = e.saturating_add(add);
+        }
+    } else if delta < 0 {
+        let sub = delta.unsigned_abs();
+        for &(k, v) in labels.pairs() {
+            if let std::collections::hash_map::Entry::Occupied(mut e) = domains.entry((k, v)) {
+                let next = e.get().saturating_sub(sub);
+                if next == 0 {
+                    e.remove();
+                } else {
+                    *e.get_mut() = next;
+                }
+            }
+        }
     }
 }
 
@@ -1038,5 +1277,215 @@ impl IndexDigest {
         self.topology_domains.sort();
         self.namespaces.sort();
         self.nominated.sort();
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::cycle::{GenericScheduler, ScheduleOutcome, ScheduleScratch, SchedulerConfig};
+    use crate::input::{
+        LabelSelectorInput, NodeSelectorTermInput, PdbInput, PodAffinityTermInput, units,
+    };
+
+    const GI: i64 = 1 << 30;
+    const ZONE: &str = "topology.kubernetes.io/zone";
+    const HOST: &str = "kubernetes.io/hostname";
+
+    #[test]
+    fn adjust_domains_removes_zero_count_entries_and_shrinks_on_node_deletion() {
+        let mut snap = ClusterSnapshot::new();
+        for i in 0..400 {
+            let name = format!("node-{i:04}");
+            let n = NodeInput::new(&name, 4_000, 16 * GI, 110)
+                .label(HOST, &name)
+                .label(ZONE, &format!("zone-{}", i % 4))
+                .label("ephemeral-node-id", &format!("nid-{i}"));
+            snap.upsert_node(&n).unwrap();
+        }
+        assert!(snap.domains.len() >= 804);
+        snap.verify_indexes().unwrap();
+
+        // Replacing labels on an existing node drops the old unique domain immediately.
+        let replaced = NodeInput::new("node-0000", 4_000, 16 * GI, 110)
+            .label(HOST, "node-0000")
+            .label(ZONE, "zone-0")
+            .label("ephemeral-node-id", "nid-replaced");
+        snap.upsert_node(&replaced).unwrap();
+        let old_k = snap.interner.get("ephemeral-node-id").unwrap();
+        let old_v = snap.interner.get("nid-0").unwrap();
+        assert!(!snap.domains.contains_key(&(old_k, old_v)));
+        snap.verify_indexes().unwrap();
+
+        // Deleting every node leaves zero entries in `domains` and shrinks capacity.
+        for i in 0..400 {
+            assert!(snap.remove_node(&format!("node-{i:04}")));
+        }
+        assert!(snap.domains.is_empty());
+        assert!(
+            snap.domains.capacity() <= SHRINK_MIN_CAP,
+            "domains capacity should shrink after full scale-down, got {}",
+            snap.domains.capacity()
+        );
+        snap.verify_indexes().unwrap();
+    }
+
+    fn seed_steady_cluster(snap: &mut ClusterSnapshot) {
+        snap.upsert_namespace("prod", &[("env".into(), "prod".into())]);
+        snap.upsert_namespace("batch", &[("env".into(), "batch".into())]);
+        for i in 0..6 {
+            let name = format!("steady-node-{i}");
+            let mut n = NodeInput::new(&name, 32_000, 128 * GI, 110)
+                .label(HOST, &name)
+                .label(ZONE, &format!("zone-{}", i % 3))
+                .label("tier", if i % 2 == 0 { "compute" } else { "general" })
+                .label("gen", &(i + 1).to_string());
+            if i == 0 {
+                n = n
+                    .allocatable("example.com/gpu", units(4))
+                    .taint("gpu", "true", "NoSchedule");
+            }
+            snap.upsert_node(&n).unwrap();
+        }
+        for i in 0..6 {
+            let mut p = PodInput::new("prod", &format!("steady-pod-{i}"))
+                .label("app", "web")
+                .label("instance", &format!("web-{i}"))
+                .request(500, GI)
+                .on_node(&format!("steady-node-{i}"));
+            if i == 1 {
+                p.pod_anti_affinity.required.push(PodAffinityTermInput::new(
+                    HOST,
+                    LabelSelectorInput::labels(&[("app", "singleton")]),
+                ));
+            }
+            if i == 2 {
+                p = p.host_port("10.0.0.1", "TCP", 8080);
+            }
+            snap.upsert_pod(&p).unwrap();
+        }
+        let pdb = PdbInput::new(
+            "prod",
+            "web-pdb",
+            LabelSelectorInput::labels(&[("app", "web")]),
+            1,
+        );
+        snap.upsert_pdb(&pdb);
+        let nom = snap
+            .compile_pod(
+                &PodInput::new("prod", "nominee")
+                    .label("app", "nom")
+                    .request(200, GI / 2)
+                    .nominated_on("steady-node-3"),
+            )
+            .unwrap();
+        snap.upsert_nominated(nom);
+    }
+
+    #[test]
+    fn interner_compaction_reclaims_churned_job_pods_and_preserves_scheduling_and_oracle() {
+        let mut snap = ClusterSnapshot::new();
+        let mut control = ClusterSnapshot::new();
+        seed_steady_cluster(&mut snap);
+        seed_steady_cluster(&mut control);
+
+        let baseline_syms = snap.interner().len();
+        let baseline_digest = snap.full_scan_digest();
+        assert_eq!(snap.digest(), baseline_digest);
+
+        // Simulate `rk-scheduler`'s `compiled` cache holding a pending `Arc<PodInfo>`
+        // across 10k deleted Job pods.
+        let mut pending_input = PodInput::new("prod", "cached-pending")
+            .label("app", "cached-pending-app")
+            .label("pending-only-key", "pending-only-val")
+            .request(1_000, GI)
+            .toleration("gpu", "Equal", "true", "NoSchedule");
+        pending_input.required_node_affinity = Some(vec![
+            NodeSelectorTermInput::expr("tier", "In", &["compute"]),
+            NodeSelectorTermInput::expr("gen", "Gt", &["2"]),
+        ]);
+        pending_input.pod_affinity.preferred.push((
+            50,
+            PodAffinityTermInput::new(ZONE, LabelSelectorInput::labels(&[("app", "web")])),
+        ));
+        let cached_pending = snap.compile_pod(&pending_input).unwrap();
+        let control_pending = control.compile_pod(&pending_input).unwrap();
+
+        // Churn 10,000 Job pods with unique label values (`job-name`, `controller-uid`,
+        // `pod-template-hash`).
+        let mut peak_syms = 0usize;
+        for i in 0..10_000usize {
+            let name = format!("job-pod-{i}");
+            let node = format!("steady-node-{}", i % 6);
+            let p = PodInput::new("batch", &name)
+                .label("job-name", &format!("nightly-job-{i}"))
+                .label("controller-uid", &format!("uid-{i:08x}-deadbeef"))
+                .label("pod-template-hash", &format!("hash-{i:06x}"))
+                .request(100, 64 * 1024 * 1024)
+                .on_node(&node);
+            snap.upsert_pod(&p).unwrap();
+            assert!(snap.remove_pod("batch", &name));
+            peak_syms = peak_syms.max(snap.interner().len());
+        }
+
+        // Automatic GC must keep interner size bounded far below 30,000 unique labels.
+        assert!(
+            peak_syms < 4_000,
+            "automatic interner GC should bound churned symbols, peaked at {peak_syms}"
+        );
+
+        // Explicit compaction reclaims any remaining dead symbols while keeping
+        // the externally cached `Arc<PodInfo>` valid.
+        snap.compact_interner();
+        let after_compact_with_cached = snap.interner().len();
+        assert!(
+            after_compact_with_cached <= baseline_syms + 16,
+            "expected near-baseline symbols with cached pending pod, got {after_compact_with_cached} vs baseline {baseline_syms}"
+        );
+        assert_eq!(
+            snap.interner().get("pending-only-val"),
+            Some(
+                cached_pending
+                    .labels
+                    .get(snap.interner().get("pending-only-key").unwrap())
+                    .unwrap()
+            )
+        );
+        assert_eq!(snap.interner().get("nightly-job-42"), None);
+        assert_eq!(snap.interner().get("uid-00001000-deadbeef"), None);
+
+        // Oracle equivalence and identical scheduling outcome vs clean control snapshot.
+        snap.verify_indexes().unwrap();
+        assert_eq!(snap.digest(), baseline_digest);
+        assert_eq!(snap.full_scan_digest(), control.full_scan_digest());
+
+        let mut sched_a = GenericScheduler::new(SchedulerConfig::default());
+        let mut sched_b = GenericScheduler::new(SchedulerConfig::default());
+        let mut scratch_a = ScheduleScratch::default();
+        let mut scratch_b = ScheduleScratch::default();
+        let out_a = sched_a.schedule_pod(&snap, &cached_pending, &mut scratch_a);
+        let out_b = sched_b.schedule_pod(&control, &control_pending, &mut scratch_b);
+        match (out_a, out_b) {
+            (ScheduleOutcome::Scheduled(a), ScheduleOutcome::Scheduled(b)) => {
+                assert_eq!(snap.node_name(a.node), control.node_name(b.node));
+                assert_eq!(a.score, b.score);
+            }
+            (a, b) => panic!("expected matching scheduled outcome, got {a:?} vs {b:?}"),
+        }
+
+        // Dropping the external `Arc<PodInfo>` allows its unique labels to be reclaimed too.
+        drop(cached_pending);
+        let freed_external = snap.compact_interner();
+        assert!(
+            freed_external >= 3,
+            "expected external pod labels reclaimed, freed {freed_external}"
+        );
+        assert_eq!(snap.interner().get("pending-only-key"), None);
+        assert_eq!(snap.interner().get("pending-only-val"), None);
+        assert_eq!(snap.interner().len(), baseline_syms);
+        assert!(snap.pods.capacity() <= SHRINK_MIN_CAP);
+        assert!(snap.pod_index.capacity() <= SHRINK_MIN_CAP);
+        snap.verify_indexes().unwrap();
     }
 }

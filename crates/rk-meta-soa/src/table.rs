@@ -73,20 +73,37 @@ const _: () = assert!(
     INDEX_ENTRY_BYTES <= 16,
     "ObjectIndex entries must stay 16 B"
 );
+/// One `label_set_by_hash` slot: an 8-byte prehashed `u64` plus its `u32` head index.
+const LABEL_SET_MAP_ENTRY_BYTES: usize = core::mem::size_of::<(u64, u32)>();
+const _: () = assert!(
+    LABEL_SET_MAP_ENTRY_BYTES <= 16,
+    "label_set_by_hash entries must stay 16 B"
+);
 /// SwissTable trailing control-byte group (one SSE2 group).
 const INDEX_CTRL_GROUP_BYTES: usize = 16;
 
-/// Estimated heap bytes of an [`ObjectIndex`] reporting `capacity` usable slots.
+/// Estimated heap bytes of a SwissTable map reporting `capacity` usable slots
+/// with `entry_bytes` per `(K, V)` slot.
 ///
 /// SwissTable keeps `buckets` = a power of two (min 4) with a 7/8 max load, so
 /// `capacity` ~= `buckets * 7 / 8`; each bucket costs one entry plus one control
 /// byte, plus one trailing control group. Empty maps own no heap.
-fn index_heap_bytes(capacity: usize) -> usize {
+fn swiss_map_heap_bytes(capacity: usize, entry_bytes: usize) -> usize {
     if capacity == 0 {
         return 0;
     }
     let buckets = (capacity.saturating_mul(8) / 7).next_power_of_two().max(4);
-    buckets * (INDEX_ENTRY_BYTES + 1) + INDEX_CTRL_GROUP_BYTES
+    buckets * (entry_bytes + 1) + INDEX_CTRL_GROUP_BYTES
+}
+
+/// Estimated heap bytes of an [`ObjectIndex`] reporting `capacity` usable slots.
+fn index_heap_bytes(capacity: usize) -> usize {
+    swiss_map_heap_bytes(capacity, INDEX_ENTRY_BYTES)
+}
+
+/// Estimated heap bytes of `label_set_by_hash` reporting `capacity` usable slots.
+fn label_set_map_heap_bytes(capacity: usize) -> usize {
+    swiss_map_heap_bytes(capacity, LABEL_SET_MAP_ENTRY_BYTES)
 }
 
 /// Row flag: object has a deletion timestamp.
@@ -298,13 +315,42 @@ impl ReqBuilder {
     }
 }
 
+/// Sentinel terminating an intrusive hash-collision chain in `HotMetaTable::label_sets`.
+const LABEL_SET_NONE: u32 = u32::MAX;
+
 /// Refcounted deduplicated label set entry.
 #[derive(Copy, Clone, Debug)]
 struct LabelSetEntry {
     labels_ref: u64,
     bloom: u64,
-    refcount: u32,
     hash: u64,
+    refcount: u32,
+    /// Next `label_sets` index sharing `hash` (`LABEL_SET_NONE` = end of chain).
+    next_in_hash: u32,
+}
+
+const _: () = assert!(core::mem::size_of::<LabelSetEntry>() == 32);
+
+/// Minimum capacity above which [`HotMetaTable::maintain`] shrinks oversized buffers.
+const MAINTAIN_SHRINK_MIN_CAP: usize = 256;
+/// Maximum byte capacity retained by reusable scratch buffers across [`HotMetaTable::maintain`].
+const MAINTAIN_SCRATCH_MAX_BYTES: usize = 64 * 1024;
+
+fn shrink_vec_slack<T>(v: &mut Vec<T>) {
+    let cap = v.capacity();
+    let len = v.len();
+    if len == 0 {
+        if cap > MAINTAIN_SHRINK_MIN_CAP
+            || cap.saturating_mul(core::mem::size_of::<T>()) > MAINTAIN_SCRATCH_MAX_BYTES
+        {
+            *v = Vec::new();
+        }
+    } else if (cap > MAINTAIN_SHRINK_MIN_CAP
+        || cap.saturating_mul(core::mem::size_of::<T>()) > MAINTAIN_SCRATCH_MAX_BYTES)
+        && cap > len.saturating_mul(4)
+    {
+        v.shrink_to(len.saturating_mul(2));
+    }
 }
 
 #[inline]
@@ -336,8 +382,8 @@ pub struct HotMetaTable {
     labels: Vec<(SymId, SymId)>,
     /// Deduplicated label sets; slot 0 is permanently the empty label set.
     label_sets: Vec<LabelSetEntry>,
-    /// Hash -> list of live `label_sets` indices (handles rare 64-bit hash collisions).
-    label_set_by_hash: PrehashedU64Map<Vec<u32>>,
+    /// Hash -> head index of intrusive `label_sets` collision chain.
+    label_set_by_hash: PrehashedU64Map<u32>,
     free_label_sets: Vec<u32>,
     garbage_labels: usize,
     /// Reusable writer scratch to eliminate per-`upsert` heap allocations.
@@ -356,8 +402,9 @@ impl HotMetaTable {
         let empty_set = LabelSetEntry {
             labels_ref: pack_ref(0, 0),
             bloom: 0,
-            refcount: u32::MAX,
             hash: hash_label_pairs(&[]),
+            refcount: u32::MAX,
+            next_in_hash: LABEL_SET_NONE,
         };
         HotMetaTable {
             rows: Vec::new(),
@@ -409,6 +456,7 @@ impl HotMetaTable {
             + self.free_label_sets.capacity() * core::mem::size_of::<u32>()
             + self.scratch_pairs.capacity() * core::mem::size_of::<(SymId, SymId)>()
             + index_heap_bytes(self.index.capacity())
+            + label_set_map_heap_bytes(self.label_set_by_hash.capacity())
     }
 
     /// Current number of pairs stored in the label arena (for fragmentation/dedup tests).
@@ -429,19 +477,25 @@ impl HotMetaTable {
             return (0, pack_ref(0, 0), 0);
         }
         let hash = hash_label_pairs(&self.scratch_pairs);
-        if let Some(bucket) = self.label_set_by_hash.get(&hash) {
-            for &set_id in bucket {
-                let Some(&entry) = self.label_sets.get(set_id as usize) else {
-                    continue;
+        self.intern_label_set_with_hash(syms, hash)
+    }
+
+    fn intern_label_set_with_hash(&mut self, syms: &SymbolTable, hash: u64) -> (u32, u64, u64) {
+        if let Some(&head) = self.label_set_by_hash.get(&hash) {
+            let mut cur = head;
+            while cur != LABEL_SET_NONE {
+                let Some(&entry) = self.label_sets.get(cur as usize) else {
+                    break;
                 };
                 if entry.refcount > 0
                     && self.label_slice(entry.labels_ref) == self.scratch_pairs.as_slice()
                 {
-                    if let Some(slot) = self.label_sets.get_mut(set_id as usize) {
+                    if let Some(slot) = self.label_sets.get_mut(cur as usize) {
                         slot.refcount += 1;
                     }
-                    return (set_id, entry.labels_ref, entry.bloom);
+                    return (cur, entry.labels_ref, entry.bloom);
                 }
+                cur = entry.next_in_hash;
             }
         }
         // Compute Bloom directly from resolved symbol slices (0 temporary Vec allocs).
@@ -455,11 +509,17 @@ impl HotMetaTable {
         let count = u32::try_from(self.scratch_pairs.len()).expect("too many labels on object");
         self.labels.extend_from_slice(&self.scratch_pairs);
         let labels_ref = pack_ref(offset, count);
+        let next_in_hash = self
+            .label_set_by_hash
+            .get(&hash)
+            .copied()
+            .unwrap_or(LABEL_SET_NONE);
         let entry = LabelSetEntry {
             labels_ref,
             bloom,
-            refcount: 1,
             hash,
+            refcount: 1,
+            next_in_hash,
         };
         let set_id = if let Some(id) = self.free_label_sets.pop() {
             if let Some(slot) = self.label_sets.get_mut(id as usize) {
@@ -468,10 +528,11 @@ impl HotMetaTable {
             id
         } else {
             let id = u32::try_from(self.label_sets.len()).expect("label_sets overflow");
+            assert!(id != LABEL_SET_NONE, "label_sets overflow");
             self.label_sets.push(entry);
             id
         };
-        self.label_set_by_hash.entry(hash).or_default().push(set_id);
+        self.label_set_by_hash.insert(hash, set_id);
         (set_id, labels_ref, bloom)
     }
 
@@ -486,15 +547,48 @@ impl HotMetaTable {
         entry.refcount -= 1;
         if entry.refcount == 0 {
             let hash = entry.hash;
+            let next = entry.next_in_hash;
             let len = unpack_ref(entry.labels_ref).1 as usize;
+            entry.next_in_hash = LABEL_SET_NONE;
             self.garbage_labels += len;
-            if let Some(bucket) = self.label_set_by_hash.get_mut(&hash) {
-                bucket.retain(|&id| id != set_id);
-                if bucket.is_empty() {
-                    self.label_set_by_hash.remove(&hash);
+            if let Some(&head) = self.label_set_by_hash.get(&hash) {
+                if head == set_id {
+                    if next == LABEL_SET_NONE {
+                        self.label_set_by_hash.remove(&hash);
+                    } else {
+                        self.label_set_by_hash.insert(hash, next);
+                    }
+                } else {
+                    let mut prev = head;
+                    while let Some(&p_entry) = self.label_sets.get(prev as usize) {
+                        let cur = p_entry.next_in_hash;
+                        if cur == set_id {
+                            if let Some(p_slot) = self.label_sets.get_mut(prev as usize) {
+                                p_slot.next_in_hash = next;
+                            }
+                            break;
+                        }
+                        if cur == LABEL_SET_NONE {
+                            break;
+                        }
+                        prev = cur;
+                    }
                 }
             }
             self.free_label_sets.push(set_id);
+        }
+    }
+
+    /// Normalize `self.scratch_pairs` (sorted by `SymId`, last duplicate wins).
+    fn sort_and_dedup_scratch_pairs(&mut self) {
+        // Stable sort preserves input order for duplicate keys; reversing before
+        // `dedup_by_key` keeps the last element of each equal-key run ("last duplicate
+        // key wins") in O(L log L) with zero bounds checks.
+        if self.scratch_pairs.len() > 1 {
+            self.scratch_pairs.sort_by_key(|p| p.0);
+            self.scratch_pairs.reverse();
+            self.scratch_pairs.dedup_by_key(|p| p.0);
+            self.scratch_pairs.reverse();
         }
     }
 
@@ -510,15 +604,7 @@ impl HotMetaTable {
             let (ks, vs) = (syms.intern(k), syms.intern(v));
             self.scratch_pairs.push((ks, vs));
         }
-        // Stable sort preserves input order for duplicate keys; reversing before
-        // `dedup_by_key` keeps the last element of each equal-key run ("last duplicate
-        // key wins") in O(L log L) with zero bounds checks.
-        if self.scratch_pairs.len() > 1 {
-            self.scratch_pairs.sort_by_key(|p| p.0);
-            self.scratch_pairs.reverse();
-            self.scratch_pairs.dedup_by_key(|p| p.0);
-            self.scratch_pairs.reverse();
-        }
+        self.sort_and_dedup_scratch_pairs();
     }
 
     /// Insert or update an object. Returns `true` when newly inserted.
@@ -529,7 +615,46 @@ impl HotMetaTable {
         let ns = syms.intern(meta.namespace);
         let name = syms.intern(meta.name);
         self.prepare_scratch_labels(syms, meta.labels);
+        self.upsert_prepared(syms, meta, ns, name)
+    }
 
+    /// Insert or update an object using an iterator of `(key, value)` label pairs
+    /// (ignoring `meta.labels`), avoiding a temporary `Vec<(&str, &str)>` when
+    /// callers hold owned strings. Returns `true` when newly inserted.
+    pub fn upsert_with_labels<'a, I>(
+        &mut self,
+        syms: &mut SymbolTable,
+        meta: &ObjectMeta<'_>,
+        labels: I,
+    ) -> bool
+    where
+        I: IntoIterator<Item = (&'a str, &'a str)>,
+    {
+        self.maybe_compact_labels();
+
+        let ns = syms.intern(meta.namespace);
+        let name = syms.intern(meta.name);
+        self.scratch_pairs.clear();
+        let iter = labels.into_iter();
+        let (lower, _) = iter.size_hint();
+        if lower > 0 {
+            self.scratch_pairs.reserve(lower);
+        }
+        for (k, v) in iter {
+            let (ks, vs) = (syms.intern(k), syms.intern(v));
+            self.scratch_pairs.push((ks, vs));
+        }
+        self.sort_and_dedup_scratch_pairs();
+        self.upsert_prepared(syms, meta, ns, name)
+    }
+
+    fn upsert_prepared(
+        &mut self,
+        syms: &SymbolTable,
+        meta: &ObjectMeta<'_>,
+        ns: SymId,
+        name: SymId,
+    ) -> bool {
         let key = ObjectKey {
             gvk: meta.gvk,
             ns,
@@ -646,9 +771,68 @@ impl HotMetaTable {
         Some(removed)
     }
 
-    /// Run deferred maintenance: compact dead label arena slices and trim excess slack.
+    /// Run deferred maintenance: compact dead label arena slices and shrink excess
+    /// table/index/label-set/scratch slack after scale-downs.
     pub fn maintain(&mut self) {
-        self.maybe_compact_labels();
+        if self.garbage_labels > 0
+            && (self.garbage_labels >= 1024
+                || self.garbage_labels.saturating_mul(2) >= self.labels.len())
+        {
+            self.compact_labels_now();
+        }
+        shrink_vec_slack(&mut self.labels);
+
+        shrink_vec_slack(&mut self.rows);
+        shrink_vec_slack(&mut self.col_gvk);
+        shrink_vec_slack(&mut self.col_flags);
+        shrink_vec_slack(&mut self.col_ns);
+        shrink_vec_slack(&mut self.col_bloom);
+        shrink_vec_slack(&mut self.col_label_set);
+
+        if self.index.is_empty() {
+            if self.index.capacity() > MAINTAIN_SHRINK_MIN_CAP {
+                self.index = ObjectIndex::default();
+            }
+        } else if self.index.capacity() > MAINTAIN_SHRINK_MIN_CAP
+            && self.index.capacity() > self.index.len().saturating_mul(4)
+        {
+            self.index.shrink_to(self.index.len().saturating_mul(2));
+        }
+
+        // Trim trailing dead label sets (slot 0 is the permanent empty set) and prune free list.
+        let mut trimmed_sets = false;
+        while self.label_sets.len() > 1 && self.label_sets.last().is_some_and(|s| s.refcount == 0) {
+            self.label_sets.pop();
+            trimmed_sets = true;
+        }
+        if trimmed_sets {
+            let limit = self.label_sets.len() as u32;
+            self.free_label_sets.retain(|&id| id < limit);
+        }
+        shrink_vec_slack(&mut self.label_sets);
+        shrink_vec_slack(&mut self.free_label_sets);
+
+        if self.label_set_by_hash.is_empty() {
+            if self.label_set_by_hash.capacity() > MAINTAIN_SHRINK_MIN_CAP {
+                self.label_set_by_hash = PrehashedU64Map::default();
+            }
+        } else if self.label_set_by_hash.capacity() > MAINTAIN_SHRINK_MIN_CAP
+            && self.label_set_by_hash.capacity() > self.label_set_by_hash.len().saturating_mul(4)
+        {
+            self.label_set_by_hash
+                .shrink_to(self.label_set_by_hash.len().saturating_mul(2));
+        }
+
+        self.scratch_pairs.clear();
+        if self.scratch_pairs.capacity() > MAINTAIN_SHRINK_MIN_CAP
+            || self
+                .scratch_pairs
+                .capacity()
+                .saturating_mul(core::mem::size_of::<(SymId, SymId)>())
+                > MAINTAIN_SCRATCH_MAX_BYTES
+        {
+            self.scratch_pairs = Vec::new();
+        }
     }
 
     /// Point lookup.
@@ -694,6 +878,10 @@ impl HotMetaTable {
         if self.garbage_labels < 1024 || self.garbage_labels * 2 < self.labels.len() {
             return;
         }
+        self.compact_labels_now();
+    }
+
+    fn compact_labels_now(&mut self) {
         let live_pairs = self.labels.len().saturating_sub(self.garbage_labels);
         let mut fresh = Vec::with_capacity(live_pairs);
         for set in self.label_sets.iter_mut().skip(1) {
@@ -1290,13 +1478,148 @@ mod tests {
             + t.label_sets.capacity() * core::mem::size_of::<LabelSetEntry>()
             + t.free_label_sets.capacity() * 4
             + t.scratch_pairs.capacity() * 8
-            + index_heap_bytes(t.index.capacity());
+            + index_heap_bytes(t.index.capacity())
+            + label_set_map_heap_bytes(t.label_set_by_hash.capacity());
         assert_eq!(t.memory_bytes(), expected);
         assert_eq!(
             HotMetaTable::new().memory_bytes(),
             core::mem::size_of::<LabelSetEntry>(),
             "only the empty label set"
         );
+    }
+
+    #[test]
+    fn label_set_intrusive_hash_collision_chain() {
+        assert_eq!(core::mem::size_of::<LabelSetEntry>(), 32);
+        let mut syms = SymbolTable::new();
+        let mut t = HotMetaTable::new();
+        let forced_hash = 0xdead_beef_cafe_babe_u64;
+
+        t.prepare_scratch_labels(&mut syms, &[("a", "1")]);
+        let (id1, ref1, bloom1) = t.intern_label_set_with_hash(&syms, forced_hash);
+        t.prepare_scratch_labels(&mut syms, &[("b", "2")]);
+        let (id2, ref2, bloom2) = t.intern_label_set_with_hash(&syms, forced_hash);
+        t.prepare_scratch_labels(&mut syms, &[("c", "3")]);
+        let (id3, ref3, bloom3) = t.intern_label_set_with_hash(&syms, forced_hash);
+        assert_ne!(id1, id2);
+        assert_ne!(id2, id3);
+        assert_ne!(id1, id3);
+        // Chain order is head -> id3 -> id2 -> id1 -> LABEL_SET_NONE.
+        assert_eq!(t.label_set_by_hash.get(&forced_hash).copied(), Some(id3));
+
+        // Dedup lookup finds every element in the collision chain.
+        t.prepare_scratch_labels(&mut syms, &[("a", "1")]);
+        assert_eq!(
+            t.intern_label_set_with_hash(&syms, forced_hash),
+            (id1, ref1, bloom1)
+        );
+        t.prepare_scratch_labels(&mut syms, &[("b", "2")]);
+        assert_eq!(
+            t.intern_label_set_with_hash(&syms, forced_hash),
+            (id2, ref2, bloom2)
+        );
+        t.prepare_scratch_labels(&mut syms, &[("c", "3")]);
+        assert_eq!(
+            t.intern_label_set_with_hash(&syms, forced_hash),
+            (id3, ref3, bloom3)
+        );
+
+        // Drop each down to refcount 1, then unlink middle (id2), head (id3), tail (id1).
+        t.release_label_set(id1);
+        t.release_label_set(id2);
+        t.release_label_set(id3);
+
+        t.release_label_set(id2);
+        assert_eq!(t.label_set_by_hash.get(&forced_hash).copied(), Some(id3));
+        assert_eq!(
+            t.label_sets.get(id3 as usize).map(|e| e.next_in_hash),
+            Some(id1)
+        );
+        // Tail (id1) is still reachable through the chain.
+        t.prepare_scratch_labels(&mut syms, &[("a", "1")]);
+        assert_eq!(
+            t.intern_label_set_with_hash(&syms, forced_hash),
+            (id1, ref1, bloom1)
+        );
+        t.release_label_set(id1);
+
+        // Unlink head (id3): head advances to id1.
+        t.release_label_set(id3);
+        assert_eq!(t.label_set_by_hash.get(&forced_hash).copied(), Some(id1));
+        assert_eq!(
+            t.label_sets.get(id1 as usize).map(|e| e.next_in_hash),
+            Some(LABEL_SET_NONE)
+        );
+
+        // Unlink final remaining entry (id1): bucket entry removed from map.
+        t.release_label_set(id1);
+        assert!(!t.label_set_by_hash.contains_key(&forced_hash));
+        assert_eq!(t.free_label_sets.len(), 3);
+    }
+
+    #[test]
+    fn maintain_shrinks_table_buffers_after_scale_down() {
+        let mut syms = SymbolTable::new();
+        let mut t = HotMetaTable::new();
+        for i in 0..2_000u32 {
+            let name = format!("pod-{i:04}");
+            let val = format!("v-{i:04}");
+            t.upsert(
+                &mut syms,
+                &ObjectMeta {
+                    gvk: 1,
+                    namespace: "default",
+                    name: &name,
+                    labels: &[("app", &val)],
+                    mod_rev: u64::from(i),
+                    ..Default::default()
+                },
+            );
+        }
+        // Inflate scratch_pairs with a wide label object (> 256 pairs).
+        let wide_owned: Vec<(String, String)> = (0..400)
+            .map(|i| (format!("k{i}"), format!("v{i}")))
+            .collect();
+        t.upsert_with_labels(
+            &mut syms,
+            &ObjectMeta {
+                gvk: 1,
+                namespace: "default",
+                name: "wide",
+                mod_rev: 9_999,
+                ..Default::default()
+            },
+            wide_owned.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        );
+        assert!(t.scratch_pairs.capacity() >= 400);
+        let peak_bytes = t.memory_bytes();
+
+        // Scale down to 10 live rows.
+        for i in 10..2_000u32 {
+            let name = format!("pod-{i:04}");
+            assert!(t.remove(&syms, 1, "default", &name).is_some());
+        }
+        assert!(t.remove(&syms, 1, "default", "wide").is_some());
+        assert_eq!(t.len(), 10);
+
+        t.maintain();
+        let shrunk_bytes = t.memory_bytes();
+        assert!(
+            shrunk_bytes < peak_bytes / 4,
+            "maintain() must reclaim scale-down memory: peak={peak_bytes}, shrunk={shrunk_bytes}"
+        );
+        assert!(t.rows.capacity() <= 64);
+        assert!(t.col_bloom.capacity() <= 64);
+        assert!(t.label_sets.len() <= 11);
+        assert!(t.label_sets.capacity() <= 64);
+        assert!(t.free_label_sets.is_empty());
+        assert_eq!(t.scratch_pairs.capacity(), 0);
+        // Surviving 10 rows remain intact and selectable.
+        for i in 0..10u32 {
+            let name = format!("pod-{i:04}");
+            let row = t.get(&syms, 1, "default", &name).unwrap();
+            assert_eq!(t.labels_of(row).len(), 1);
+        }
     }
 
     /// Equivalence: the hashed index answers every upsert / remove / get exactly like

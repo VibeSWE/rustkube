@@ -27,9 +27,11 @@ use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 use std::io::Read as _;
 use std::path::Path;
 
+use bytes::Bytes;
 use serde_json::{Map, Value};
 
 use crate::catalog::CatalogSnapshot;
+use crate::httpcache;
 
 /// Default cap on the decompressed bundle (64 MiB).
 pub const DEFAULT_MAX_DECOMPRESSED: usize = 64 * 1024 * 1024;
@@ -64,11 +66,26 @@ fn bad(msg: impl Into<String>) -> BundleError {
     BundleError(msg.into())
 }
 
-/// A validated external OpenAPI bundle.
-#[derive(Debug, Clone, PartialEq)]
+/// A validated external OpenAPI bundle stored as compact gzip-compressed
+/// JSON [`Bytes`] per document (avoiding ~250–400 MiB of permanently resident
+/// `serde_json::Value` DOM trees).
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OpenApiBundle {
-    v2: Option<Value>,
-    v3: BTreeMap<String, Value>,
+    v2_gz: Option<Bytes>,
+    v3_gz: BTreeMap<String, Bytes>,
+}
+
+fn compress_doc(d: &Value) -> Result<Bytes, BundleError> {
+    let json = serde_json::to_vec(d).map_err(|e| bad(format!("encode document: {e}")))?;
+    Ok(Bytes::from(httpcache::gzip(&json)))
+}
+
+fn decompress_doc(gz: &[u8]) -> Option<Value> {
+    let mut json = Vec::new();
+    flate2::read::GzDecoder::new(gz)
+        .read_to_end(&mut json)
+        .ok()?;
+    serde_json::from_slice(&json).ok()
 }
 
 impl OpenApiBundle {
@@ -140,32 +157,42 @@ impl OpenApiBundle {
                 "expected a swagger 2.0 document or {openapi_v2, openapi_v3}",
             ));
         };
-        if let Some(d) = &v2 {
-            validate_v2(d)?;
-        }
+        let v2_gz = match v2 {
+            Some(d) => {
+                validate_v2(&d)?;
+                Some(compress_doc(&d)?)
+            }
+            None => None,
+        };
         let mut out = BTreeMap::new();
         for (k, d) in v3 {
             validate_v3(&k, &d)?;
-            out.insert(k, d);
+            let gz = compress_doc(&d)?;
+            drop(d);
+            out.insert(k, gz);
         }
-        Ok(Self { v2, v3: out })
+        Ok(Self { v2_gz, v3_gz: out })
     }
 
-    /// The Swagger 2.0 document, if bundled.
+    /// The Swagger 2.0 document, if bundled (decompressed transiently).
     #[must_use]
-    pub const fn v2(&self) -> Option<&Value> {
-        self.v2.as_ref()
+    pub fn v2(&self) -> Option<Value> {
+        self.v2_gz.as_deref().and_then(decompress_doc)
     }
 
-    /// The OpenAPI v3 document `key` (`apis/apps/v1`), if bundled.
+    /// The OpenAPI v3 document `key` (`apis/apps/v1`), if bundled
+    /// (decompressed transiently).
     #[must_use]
-    pub fn v3(&self, key: &str) -> Option<&Value> {
-        self.v3.get(key)
+    pub fn v3(&self, key: &str) -> Option<Value> {
+        self.v3_gz
+            .get(key)
+            .map(Bytes::as_ref)
+            .and_then(decompress_doc)
     }
 
     /// Bundled v3 keys.
     pub fn v3_keys(&self) -> impl Iterator<Item = &str> {
-        self.v3.keys().map(String::as_str)
+        self.v3_gz.keys().map(String::as_str)
     }
 }
 
@@ -3339,7 +3366,7 @@ mod tests {
     fn load_and_validate() {
         let doc = sample_v2();
         let b = OpenApiBundle::from_gzip(&gz(&serde_json::to_vec(&doc).unwrap())).unwrap();
-        assert_eq!(b.v2(), Some(&doc));
+        assert_eq!(b.v2(), Some(doc));
         let wrapped = json!({
             "openapi_v3": { "apis/apps/v1": { "openapi": "3.0.0", "info": {}, "paths": {}, "components": { "schemas": {} } } }
         });

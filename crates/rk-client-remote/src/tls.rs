@@ -31,36 +31,149 @@ use zeroize::Zeroizing;
 
 use crate::config::{
     CaTrust, ClientCertSource, MAX_CERT_MATERIAL_BYTES, read_file_bounded, read_file_bounded_async,
-    read_file_bounded_zeroizing, read_private_file_bounded, read_private_file_bounded_async,
+    read_file_bounded_async_with_meta, read_file_bounded_zeroizing_with_meta,
+    read_private_file_bounded, read_private_file_bounded_async,
 };
 
 /// Parsed client certificate chain and private key ready for `rustls`.
 pub(crate) struct LoadedClientCert {
     pub(crate) chain: Vec<CertificateDer<'static>>,
     pub(crate) key: PrivateKeyDer<'static>,
-    /// Raw `(cert_bytes, key_bytes)` snapshot used to detect file rotation on disk.
+    /// Compact SHA-256 + `stat` snapshot used to detect file rotation on disk.
     pub(crate) fingerprint: Option<CertFingerprint>,
 }
 
-/// Redacted raw credential bytes snapshot for change detection on disk.
-#[derive(Clone, Eq, PartialEq)]
+/// Compact file identity (`stat`) used as a zero-read fast path on poll ticks.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) struct FileStat {
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime_sec: i64,
+    mtime_nsec: i64,
+    mode: u32,
+}
+
+impl FileStat {
+    fn from_metadata(meta: &std::fs::Metadata) -> Self {
+        use std::os::unix::fs::MetadataExt as _;
+        Self {
+            dev: meta.dev(),
+            ino: meta.ino(),
+            len: meta.len(),
+            mtime_sec: meta.mtime(),
+            mtime_nsec: meta.mtime_nsec(),
+            mode: meta.mode(),
+        }
+    }
+}
+
+/// Computes SHA-256 via the `ring` crypto provider bundled with `rustls`.
+fn sha256(bytes: &[u8]) -> [u8; 32] {
+    #[allow(deprecated)]
+    let suite = rustls::crypto::ring::cipher_suite::TLS13_AES_128_GCM_SHA256;
+    let rustls::SupportedCipherSuite::Tls13(tls13) = suite else {
+        return [0_u8; 32];
+    };
+    let digest = tls13.common.hash_provider.hash(bytes);
+    let mut out = [0_u8; 32];
+    if let Some(src) = digest.as_ref().get(..32) {
+        out.copy_from_slice(src);
+    }
+    out
+}
+
+/// Compact, zero-heap credential fingerprint (SHA-256 digests + `stat` fast path)
+/// for change detection on disk without retaining raw PEM/key bytes in RAM.
+#[derive(Clone, Copy, Eq, PartialEq)]
 pub(crate) struct CertFingerprint {
-    cert_raw: Vec<u8>,
-    key_raw: Zeroizing<Vec<u8>>,
+    cert_sha256: [u8; 32],
+    key_sha256: [u8; 32],
+    cert_stat: Option<FileStat>,
+    key_stat: Option<FileStat>,
 }
 
 impl fmt::Debug for CertFingerprint {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CertFingerprint")
-            .field("cert_bytes", &self.cert_raw.len())
-            .field("key_bytes", &"[REDACTED]")
+            .field("cert_sha256_prefix", &self.cert_sha256.get(..4))
+            .field("key_sha256", &"[REDACTED]")
+            .field("cert_stat", &self.cert_stat)
+            .field("key_stat", &self.key_stat)
             .finish()
     }
 }
 
 impl CertFingerprint {
-    pub(crate) fn new(cert_raw: Vec<u8>, key_raw: Zeroizing<Vec<u8>>) -> Self {
-        Self { cert_raw, key_raw }
+    /// Returns `true` when both files' current `stat` snapshots match the
+    /// previously loaded files (skipping disk reads and PEM allocations).
+    pub(crate) fn matches_stat(&self, cert_stat: FileStat, key_stat: FileStat) -> bool {
+        self.cert_stat == Some(cert_stat) && self.key_stat == Some(key_stat)
+    }
+
+    /// Returns `true` when the SHA-256 digests of both certificate and key
+    /// match (even if the files were rewritten to new inodes with identical bytes).
+    pub(crate) fn matches_digest(&self, other: &Self) -> bool {
+        self.cert_sha256 == other.cert_sha256 && self.key_sha256 == other.key_sha256
+    }
+}
+
+/// Raw client credential bytes read from disk.
+///
+/// When `cert_path == key_path` (combined PEM), the file is read ONCE into a
+/// single `Zeroizing<Vec<u8>>` without duplicating private key material into a
+/// separate non-zeroized `Vec<u8>`.
+pub(crate) enum RawClientCertFiles {
+    Combined {
+        pem: Zeroizing<Vec<u8>>,
+        stat: Option<FileStat>,
+    },
+    Separate {
+        cert: Zeroizing<Vec<u8>>,
+        key: Zeroizing<Vec<u8>>,
+        cert_stat: Option<FileStat>,
+        key_stat: Option<FileStat>,
+    },
+}
+
+impl RawClientCertFiles {
+    pub(crate) fn cert_bytes(&self) -> &[u8] {
+        match self {
+            Self::Combined { pem, .. } => pem.as_slice(),
+            Self::Separate { cert, .. } => cert.as_slice(),
+        }
+    }
+
+    pub(crate) fn key_bytes(&self) -> &[u8] {
+        match self {
+            Self::Combined { pem, .. } => pem.as_slice(),
+            Self::Separate { key, .. } => key.as_slice(),
+        }
+    }
+
+    pub(crate) fn fingerprint(&self) -> CertFingerprint {
+        match self {
+            Self::Combined { pem, stat } => {
+                let digest = sha256(pem.as_slice());
+                CertFingerprint {
+                    cert_sha256: digest,
+                    key_sha256: digest,
+                    cert_stat: *stat,
+                    key_stat: *stat,
+                }
+            }
+            Self::Separate {
+                cert,
+                key,
+                cert_stat,
+                key_stat,
+            } => CertFingerprint {
+                cert_sha256: sha256(cert.as_slice()),
+                key_sha256: sha256(key.as_slice()),
+                cert_stat: *cert_stat,
+                key_stat: *key_stat,
+            },
+        }
     }
 }
 
@@ -210,10 +323,43 @@ pub(crate) fn load_client_cert_sync(
             private,
             ..
         } => {
-            let (cert_raw, key_raw) = read_client_cert_files_sync(cert_path, key_path, *private)?;
-            parse_client_cert_pair(cert_raw, key_raw)
+            let raw = read_client_cert_files_sync(cert_path, key_path, *private)?;
+            parse_client_cert_files(&raw)
         }
     }
+}
+
+/// Lightweight async `stat` probe used as a fast path before reading PEM bytes
+/// from disk on rotation poll ticks.
+///
+/// For `private` files this uses `symlink_metadata` (`lstat`) and returns
+/// `None` if a path is no longer a regular file without group/other permission
+/// bits, forcing a fall-through to [`read_client_cert_files_async`] (which
+/// opens `O_NOFOLLOW` and returns the canonical refusal error).
+pub(crate) async fn stat_client_cert_files_async(
+    cert_path: &Path,
+    key_path: &Path,
+    private: bool,
+) -> Option<(FileStat, FileStat)> {
+    let cert_stat = stat_one_async(cert_path, private).await?;
+    if cert_path == key_path {
+        return Some((cert_stat, cert_stat));
+    }
+    let key_stat = stat_one_async(key_path, private).await?;
+    Some((cert_stat, key_stat))
+}
+
+async fn stat_one_async(path: &Path, private: bool) -> Option<FileStat> {
+    use std::os::unix::fs::MetadataExt as _;
+    let meta = if private {
+        tokio::fs::symlink_metadata(path).await.ok()?
+    } else {
+        tokio::fs::metadata(path).await.ok()?
+    };
+    if private && (!meta.file_type().is_file() || meta.mode() & 0o077 != 0) {
+        return None;
+    }
+    Some(FileStat::from_metadata(&meta))
 }
 
 /// Synchronously reads client cert and key files (the initial load of a
@@ -223,104 +369,144 @@ pub(crate) fn read_client_cert_files_sync(
     cert_path: &Path,
     key_path: &Path,
     private: bool,
-) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), ClientError> {
+) -> Result<RawClientCertFiles, ClientError> {
     if private {
         if cert_path == key_path {
-            let raw = read_private_file_bounded(
+            let (pem, meta) = read_private_file_bounded(
                 cert_path,
                 MAX_CERT_MATERIAL_BYTES,
                 "client certificate",
             )?;
-            return Ok((raw.to_vec(), raw));
+            return Ok(RawClientCertFiles::Combined {
+                pem,
+                stat: Some(FileStat::from_metadata(&meta)),
+            });
         }
-        let cert_raw =
-            read_private_file_bounded(cert_path, MAX_CERT_MATERIAL_BYTES, "client certificate")?
-                .to_vec();
-        let key_raw =
+        let (cert, cert_meta) =
+            read_private_file_bounded(cert_path, MAX_CERT_MATERIAL_BYTES, "client certificate")?;
+        let (key, key_meta) =
             read_private_file_bounded(key_path, MAX_CERT_MATERIAL_BYTES, "client private key")?;
-        return Ok((cert_raw, key_raw));
+        return Ok(RawClientCertFiles::Separate {
+            cert,
+            key,
+            cert_stat: Some(FileStat::from_metadata(&cert_meta)),
+            key_stat: Some(FileStat::from_metadata(&key_meta)),
+        });
     }
     if cert_path == key_path {
         // One combined cert + key PEM: read it ONCE so a concurrent atomic
-        // rotation can never pair a new cert with an old key.
-        let raw = read_file_bounded_zeroizing(
+        // rotation can never pair a new cert with an old key, and never copy
+        // private key bytes into a second non-zeroized buffer.
+        let (pem, meta) = read_file_bounded_zeroizing_with_meta(
             cert_path,
             MAX_CERT_MATERIAL_BYTES,
             "client certificate",
             false,
         )?;
-        return Ok((raw.to_vec(), raw));
+        return Ok(RawClientCertFiles::Combined {
+            pem,
+            stat: meta.as_ref().map(FileStat::from_metadata),
+        });
     }
-    let cert_raw = read_file_bounded(cert_path, MAX_CERT_MATERIAL_BYTES, "client certificate")?;
-    let key_raw = read_file_bounded_zeroizing(
+    let (cert, cert_meta) = read_file_bounded_zeroizing_with_meta(
+        cert_path,
+        MAX_CERT_MATERIAL_BYTES,
+        "client certificate",
+        false,
+    )?;
+    let (key, key_meta) = read_file_bounded_zeroizing_with_meta(
         key_path,
         MAX_CERT_MATERIAL_BYTES,
         "client private key",
         false,
     )?;
-    Ok((cert_raw, key_raw))
+    Ok(RawClientCertFiles::Separate {
+        cert,
+        key,
+        cert_stat: cert_meta.as_ref().map(FileStat::from_metadata),
+        key_stat: key_meta.as_ref().map(FileStat::from_metadata),
+    })
 }
 
 /// Asynchronously reads client cert and key files from disk for live rotation checks.
 ///
 /// When `cert_path == key_path` (one combined `CERTIFICATE` + `PRIVATE KEY`
 /// PEM, as written by an atomically-renaming certificate rotator) the file
-/// is read ONCE, so a rotation between two reads can never pair a new
-/// certificate with an old key. `private` files are re-checked on EVERY
-/// reload ([`read_private_file_bounded_async`]: `O_NOFOLLOW`, regular file,
-/// no group/other permissions).
+/// is read ONCE into a single `Zeroizing<Vec<u8>>`, so a rotation between two
+/// reads can never pair a new certificate with an old key and no non-zeroized
+/// copy of the private key is ever created. `private` files are re-checked on
+/// EVERY reload ([`read_private_file_bounded_async`]: `O_NOFOLLOW`, regular
+/// file, no group/other permissions).
 pub(crate) async fn read_client_cert_files_async(
     cert_path: &Path,
     key_path: &Path,
     private: bool,
-) -> Result<(Vec<u8>, Zeroizing<Vec<u8>>), ClientError> {
+) -> Result<RawClientCertFiles, ClientError> {
     if private {
         if cert_path == key_path {
-            let raw = read_private_file_bounded_async(
+            let (pem, meta) = read_private_file_bounded_async(
                 cert_path,
                 MAX_CERT_MATERIAL_BYTES,
                 "client certificate",
             )
             .await?;
-            return Ok((raw.to_vec(), raw));
+            return Ok(RawClientCertFiles::Combined {
+                pem,
+                stat: Some(FileStat::from_metadata(&meta)),
+            });
         }
-        let cert_raw = read_private_file_bounded_async(
+        let (cert, cert_meta) = read_private_file_bounded_async(
             cert_path,
             MAX_CERT_MATERIAL_BYTES,
             "client certificate",
         )
-        .await?
-        .to_vec();
-        let key_raw = read_private_file_bounded_async(
+        .await?;
+        let (key, key_meta) = read_private_file_bounded_async(
             key_path,
             MAX_CERT_MATERIAL_BYTES,
             "client private key",
         )
         .await?;
-        return Ok((cert_raw, key_raw));
+        return Ok(RawClientCertFiles::Separate {
+            cert,
+            key,
+            cert_stat: Some(FileStat::from_metadata(&cert_meta)),
+            key_stat: Some(FileStat::from_metadata(&key_meta)),
+        });
     }
     if cert_path == key_path {
-        let raw = read_file_bounded_async(cert_path, MAX_CERT_MATERIAL_BYTES, "client certificate")
-            .await?;
-        return Ok((raw.to_vec(), raw));
+        let (pem, meta) = read_file_bounded_async_with_meta(
+            cert_path,
+            MAX_CERT_MATERIAL_BYTES,
+            "client certificate",
+        )
+        .await?;
+        return Ok(RawClientCertFiles::Combined {
+            pem,
+            stat: meta.as_ref().map(FileStat::from_metadata),
+        });
     }
-    let cert_raw =
-        read_file_bounded_async(cert_path, MAX_CERT_MATERIAL_BYTES, "client certificate")
-            .await?
-            .to_vec();
-    let key_raw =
-        read_file_bounded_async(key_path, MAX_CERT_MATERIAL_BYTES, "client private key").await?;
-    Ok((cert_raw, key_raw))
+    let (cert, cert_meta) =
+        read_file_bounded_async_with_meta(cert_path, MAX_CERT_MATERIAL_BYTES, "client certificate")
+            .await?;
+    let (key, key_meta) =
+        read_file_bounded_async_with_meta(key_path, MAX_CERT_MATERIAL_BYTES, "client private key")
+            .await?;
+    Ok(RawClientCertFiles::Separate {
+        cert,
+        key,
+        cert_stat: cert_meta.as_ref().map(FileStat::from_metadata),
+        key_stat: key_meta.as_ref().map(FileStat::from_metadata),
+    })
 }
 
 /// Parses raw cert/key file contents (PEM or DER) into [`LoadedClientCert`] with fingerprint.
-pub(crate) fn parse_client_cert_pair(
-    cert_raw: Vec<u8>,
-    key_raw: Zeroizing<Vec<u8>>,
+pub(crate) fn parse_client_cert_files(
+    raw: &RawClientCertFiles,
 ) -> Result<LoadedClientCert, ClientError> {
-    let chain = decode_certs(&cert_raw)?;
-    let key = decode_private_key(&key_raw)?;
-    let fingerprint = CertFingerprint::new(cert_raw, key_raw);
+    let chain = decode_certs(raw.cert_bytes())?;
+    let key = decode_private_key(raw.key_bytes())?;
+    let fingerprint = raw.fingerprint();
     Ok(LoadedClientCert {
         chain,
         key,
@@ -695,4 +881,102 @@ async fn connect_uri(
     tokio::time::timeout(connect_timeout, fut)
         .await
         .map_err(|_elapsed| io::Error::new(io::ErrorKind::TimedOut, "TCP/TLS connect timed out"))?
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt as _;
+
+    use super::*;
+
+    #[tokio::test]
+    async fn cert_fingerprint_stat_fast_path_and_digest_detection() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let cert_path = dir.path().join("client.crt");
+        let key_path = dir.path().join("client.key");
+        fs::write(&cert_path, b"cert-v1").expect("write cert");
+        fs::write(&key_path, b"key-v1").expect("write key");
+
+        let raw1 = read_client_cert_files_sync(&cert_path, &key_path, false).expect("read v1");
+        assert!(matches!(raw1, RawClientCertFiles::Separate { .. }));
+        let fp1 = raw1.fingerprint();
+
+        // Unchanged files on disk: stat fast-path matches without reading bytes.
+        let (cs, ks) = stat_client_cert_files_async(&cert_path, &key_path, false)
+            .await
+            .expect("stat v1");
+        assert!(fp1.matches_stat(cs, ks));
+
+        // Atomic rename with IDENTICAL bytes: stat fast-path misses (new inode),
+        // digest comparison still recognizes bytes as unchanged.
+        let cert_same = dir.path().join("client.crt.same");
+        fs::write(&cert_same, b"cert-v1").expect("write same");
+        fs::rename(&cert_same, &cert_path).expect("rename same");
+        let (cs_same, ks_same) = stat_client_cert_files_async(&cert_path, &key_path, false)
+            .await
+            .expect("stat same");
+        assert!(!fp1.matches_stat(cs_same, ks_same));
+        let raw_same = read_client_cert_files_async(&cert_path, &key_path, false)
+            .await
+            .expect("read same");
+        let fp_same = raw_same.fingerprint();
+        assert!(fp1.matches_digest(&fp_same));
+
+        // Atomic rename with ROTATED bytes: both stat and SHA-256 digest differ.
+        let cert_v2 = dir.path().join("client.crt.v2");
+        fs::write(&cert_v2, b"cert-v2").expect("write v2");
+        fs::rename(&cert_v2, &cert_path).expect("rename v2");
+        let raw2 = read_client_cert_files_async(&cert_path, &key_path, false)
+            .await
+            .expect("read v2");
+        let fp2 = raw2.fingerprint();
+        assert!(!fp_same.matches_digest(&fp2));
+    }
+
+    #[tokio::test]
+    async fn combined_pem_reads_once_and_private_stat_rejects_chmod_and_symlink() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let combined = dir.path().join("combined.pem");
+        fs::write(&combined, b"combined-cert-and-key").expect("write combined");
+        fs::set_permissions(&combined, fs::Permissions::from_mode(0o600)).expect("chmod 600");
+
+        let raw = read_client_cert_files_async(&combined, &combined, true)
+            .await
+            .expect("read combined");
+        assert!(matches!(raw, RawClientCertFiles::Combined { .. }));
+        assert_eq!(raw.cert_bytes().as_ptr(), raw.key_bytes().as_ptr());
+        let fp = raw.fingerprint();
+
+        // Unchanged private file hits stat fast-path.
+        let (cs, ks) = stat_client_cert_files_async(&combined, &combined, true)
+            .await
+            .expect("stat private");
+        assert!(fp.matches_stat(cs, ks));
+
+        // Loosening permissions to 0644 forces a fast-path miss (so reload refuses it).
+        fs::set_permissions(&combined, fs::Permissions::from_mode(0o644)).expect("chmod 644");
+        assert!(
+            stat_client_cert_files_async(&combined, &combined, true)
+                .await
+                .is_none()
+        );
+        assert!(
+            read_client_cert_files_async(&combined, &combined, true)
+                .await
+                .is_err()
+        );
+
+        // Replacing with a symlink to a 0600 file also misses stat fast-path.
+        let target = dir.path().join("target.pem");
+        fs::write(&target, b"combined-cert-and-key").expect("write target");
+        fs::set_permissions(&target, fs::Permissions::from_mode(0o600)).expect("chmod target");
+        fs::remove_file(&combined).expect("remove combined");
+        std::os::unix::fs::symlink(&target, &combined).expect("symlink");
+        assert!(
+            stat_client_cert_files_async(&combined, &combined, true)
+                .await
+                .is_none()
+        );
+    }
 }

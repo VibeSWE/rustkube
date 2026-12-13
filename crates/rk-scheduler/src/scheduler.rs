@@ -64,7 +64,7 @@ use rk_informer::{
 };
 use rk_scheduler_core::{
     ClusterSnapshot, DraPodAllocationPlan, DraPodPreFilter, ExtVerdict, FailReason,
-    GenericScheduler, NodeExtension, NodeId, NodeInput, Plugin, PluginSet, PodInfo, PodInput,
+    GenericScheduler, NodeExtension, NodeId, Plugin, PluginSet, PodInfo, PodInput,
     PreemptionOutcome, PreemptionPolicy, ScheduleOutcome, ScheduleResult, ScheduleScratch,
     SchedulerConfig, VictimPod, select_preemption_candidate_with,
 };
@@ -93,13 +93,13 @@ use crate::report::{
     binding_for, clear_nominated_node_patch, disruption_target_patch, has_pod_scheduled_false,
     pod_event, pod_scheduled_false_patch, pod_status_patch_with_nomination, report_is_current,
 };
-use crate::rv::RvTracker;
+use crate::rv::{LOW_CARDINALITY_TOMBSTONES, RvTracker};
 use crate::shadow::{
     ShadowComparison, ShadowDecision, ShadowOptions, ShadowState, ShadowStats, ShadowVerdict,
 };
 use crate::translate::{
     DEFAULT_SCHEDULER_NAME, is_assigned, is_gated, is_terminal, namespace_labels, node_to_input,
-    pdb_to_input, pod_to_input, responsible_for,
+    pdb_to_input, pod_to_input, quantity_milli, responsible_for,
 };
 use crate::volume::{
     VolumeBindingOptions, VolumeEvent, VolumeFilter, VolumeKind, VolumeState, bind_pod_volumes,
@@ -913,6 +913,63 @@ impl NodeExtension for CombinedExtension<'_> {
     }
 }
 
+/// Compact change-detection digest of a node's scheduling inputs
+/// (`metadata.labels`, `spec.taints` + `spec.unschedulable`,
+/// `status.allocatable`). Replaces retaining a duplicated `NodeInput` per node
+/// and lets status heartbeats skip full `NodeInput` translation.
+#[derive(Copy, Clone, Debug, Eq, PartialEq)]
+struct NodeDigest {
+    labels: u64,
+    taints_and_unschedulable: u64,
+    allocatable: u64,
+}
+
+const _: () = assert!(core::mem::size_of::<NodeDigest>() <= 24);
+
+impl NodeDigest {
+    fn from_node(node: &rk_api_core::Node) -> Self {
+        use std::collections::hash_map::DefaultHasher;
+        use std::hash::{Hash, Hasher};
+
+        let mut lh = DefaultHasher::new();
+        if let Some(labels) = &node.metadata.labels {
+            labels.len().hash(&mut lh);
+            for (k, v) in labels {
+                k.hash(&mut lh);
+                v.hash(&mut lh);
+            }
+        } else {
+            0usize.hash(&mut lh);
+        }
+
+        let mut th = DefaultHasher::new();
+        node.spec.unschedulable.hash(&mut th);
+        node.spec.taints.len().hash(&mut th);
+        for t in &node.spec.taints {
+            t.key.hash(&mut th);
+            t.value.hash(&mut th);
+            t.effect.hash(&mut th);
+        }
+
+        let mut ah = DefaultHasher::new();
+        if let Some(alloc) = &node.status.allocatable {
+            alloc.len().hash(&mut ah);
+            for (k, q) in alloc {
+                k.hash(&mut ah);
+                quantity_milli(q).hash(&mut ah);
+            }
+        } else {
+            0usize.hash(&mut ah);
+        }
+
+        Self {
+            labels: lh.finish(),
+            taints_and_unschedulable: th.finish(),
+            allocatable: ah.finish(),
+        }
+    }
+}
+
 #[derive(Debug)]
 struct CompiledPod {
     uid: String,
@@ -932,7 +989,7 @@ pub struct SchedulerCore<K: Clock> {
     algorithm: GenericScheduler,
     scratch: ScheduleScratch,
     pending: HashMap<Arc<str>, Arc<PodObject>>,
-    nodes: HashMap<String, NodeInput>,
+    nodes: HashMap<String, NodeDigest>,
     tickets: HashMap<Arc<str>, BindTicket>,
     next_attempt: u64,
     assume_ttl: Duration,
@@ -1038,8 +1095,8 @@ impl<K: Clock> SchedulerCore<K> {
             next_attempt: 0,
             assume_ttl: options.assume_ttl,
             pod_rv: RvTracker::default(),
-            node_rv: RvTracker::default(),
-            ns_rv: RvTracker::default(),
+            node_rv: RvTracker::with_max_tombstones(LOW_CARDINALITY_TOMBSTONES),
+            ns_rv: RvTracker::with_max_tombstones(LOW_CARDINALITY_TOMBSTONES),
             compiled: HashMap::new(),
             watch_confirmed: Vec::new(),
             defaults: DefaultSpreadSources::default(),
@@ -1056,9 +1113,9 @@ impl<K: Clock> SchedulerCore<K> {
                 .clone()
                 .map(|o| Box::new(ShadowState::new(o))),
             preemption: options.preemption,
-            pdb_rv: RvTracker::default(),
+            pdb_rv: RvTracker::with_max_tombstones(LOW_CARDINALITY_TOMBSTONES),
             priority_classes: HashMap::new(),
-            pc_rv: RvTracker::default(),
+            pc_rv: RvTracker::with_max_tombstones(LOW_CARDINALITY_TOMBSTONES),
             dra: options.dra.map(DraControllerState::new),
             dra_res: DraCycleResources::new(),
             dra_attempts: std::collections::BTreeMap::new(),
@@ -1505,6 +1562,21 @@ impl<K: Clock> SchedulerCore<K> {
         true
     }
 
+    /// Owned counterpart of [`Self::on_dra_event`] that moves inner objects
+    /// out of uniquely owned storeless informer `Arc`s without deep-cloning.
+    pub fn on_dra_event_owned(&mut self, event: DraEvent) -> bool {
+        let Some(dra) = self.dra.as_mut() else {
+            return false;
+        };
+        let Some(ce) = dra.apply_owned(event) else {
+            return false;
+        };
+        if !ce.is_empty() {
+            self.queue.on_event(ce);
+        }
+        true
+    }
+
     /// Seeds one DRA kind from a lister snapshot listed at `list_rv`. Seeding
     /// `ResourceClaim`s also queues the start-up fences
     /// ([`DraControllerState::fence_startup_claims`], run like every claim
@@ -1516,7 +1588,7 @@ impl<K: Clock> SchedulerCore<K> {
         list_rv: &str,
     ) {
         for e in events {
-            self.on_dra_event(&e);
+            self.on_dra_event_owned(e);
         }
         if let Some(dra) = self.dra.as_mut() {
             dra.seal(kind, list_rv);
@@ -1546,6 +1618,21 @@ impl<K: Clock> SchedulerCore<K> {
         true
     }
 
+    /// Owned counterpart of [`Self::on_volume_event`] that moves inner objects
+    /// out of uniquely owned storeless informer `Arc`s without deep-cloning.
+    pub fn on_volume_event_owned(&mut self, event: VolumeEvent) -> bool {
+        let Some(v) = self.volumes.as_mut() else {
+            return false;
+        };
+        let Some(ce) = v.apply_owned(event) else {
+            return false;
+        };
+        if !ce.is_empty() {
+            self.queue.on_event(ce);
+        }
+        true
+    }
+
     /// Seeds one storage kind from a lister snapshot listed at `list_rv`
     /// (raising that kind's `resourceVersion` floor, so a buffered stale
     /// replay can never regress the seeded state).
@@ -1556,7 +1643,7 @@ impl<K: Clock> SchedulerCore<K> {
         list_rv: &str,
     ) {
         for e in events {
-            self.on_volume_event(&e);
+            self.on_volume_event_owned(e);
         }
         if let Some(v) = self.volumes.as_mut() {
             v.seal(kind, list_rv);
@@ -2267,16 +2354,17 @@ impl<K: Clock> SchedulerCore<K> {
                     }
                     return true;
                 }
-                let input = node_to_input(&obj.0);
-                if self.nodes.get(&m.name) == Some(&input) {
+                let digest = NodeDigest::from_node(&obj.0);
+                if self.nodes.get(&m.name) == Some(&digest) {
                     // Status heartbeat (conditions, images, ...) that leaves
                     // every scheduling input unchanged: the snapshot (and the
                     // volume plugin's labels) already hold exactly this node
                     // -- `self.nodes` only keeps successfully upserted
-                    // inputs -- and `node_update_event` would be empty, so
-                    // re-compiling it would change nothing.
+                    // digests -- and `node_update_event` would be empty, so
+                    // translating or re-compiling it would change nothing.
                     return true;
                 }
+                let input = node_to_input(&obj.0);
                 if self.snapshot.upsert_node(&input).is_err() {
                     // Invalid (negative) allocatable: never schedule onto it.
                     self.invalid_objects += 1;
@@ -2291,12 +2379,12 @@ impl<K: Clock> SchedulerCore<K> {
                 // Replace in place: no key `String` for a known node.
                 let event = match self.nodes.get_mut(&m.name) {
                     None => {
-                        self.nodes.insert(input.name.clone(), input);
+                        self.nodes.insert(input.name, digest);
                         ClusterEvent::NODE_ADD
                     }
                     Some(slot) => {
-                        let old = std::mem::replace(slot, input);
-                        node_update_event(&old, Some(&*slot))
+                        let old = std::mem::replace(slot, digest);
+                        node_update_event(old, digest)
                     }
                 };
                 self.queue.on_event(event);
@@ -3248,15 +3336,12 @@ fn scheduling_equal(a: &Pod, b: &Pod) -> bool {
 }
 
 /// Classifies a node update (`nodeSchedulingPropertiesChange`).
-fn node_update_event(old: &NodeInput, new: Option<&NodeInput>) -> ClusterEvent {
-    let Some(new) = new else {
-        return ClusterEvent::NONE;
-    };
+fn node_update_event(old: NodeDigest, new: NodeDigest) -> ClusterEvent {
     let mut e = ClusterEvent::NONE;
     if old.labels != new.labels {
         e = e.union(ClusterEvent::NODE_LABEL);
     }
-    if old.taints != new.taints || old.unschedulable != new.unschedulable {
+    if old.taints_and_unschedulable != new.taints_and_unschedulable {
         e = e.union(ClusterEvent::NODE_TAINT);
     }
     if old.allocatable != new.allocatable {
@@ -3746,10 +3831,10 @@ impl SpreadInformers {
         sub: SubscriptionConfig,
     ) -> Result<(Self, SpreadSubs), InformerError> {
         let i = Self {
-            services: factory.informer::<ServiceObject>()?,
-            rcs: factory.informer::<ReplicationControllerObject>()?,
-            rss: factory.informer::<ReplicaSetObject>()?,
-            sss: factory.informer::<StatefulSetObject>()?,
+            services: factory.storeless_informer::<ServiceObject>()?,
+            rcs: factory.storeless_informer::<ReplicationControllerObject>()?,
+            rss: factory.storeless_informer::<ReplicaSetObject>()?,
+            sss: factory.storeless_informer::<StatefulSetObject>()?,
         };
         let subs = SpreadSubs {
             services: i.services.subscribe(sub)?,
@@ -3758,6 +3843,36 @@ impl SpreadInformers {
             sss: i.sss.subscribe(sub)?,
         };
         Ok((i, subs))
+    }
+
+    fn all_dispatched(&self) -> bool {
+        self.services.stats().watches > 0
+            && self.rcs.stats().watches > 0
+            && self.rss.stats().watches > 0
+            && self.sss.stats().watches > 0
+    }
+
+    fn seal<K: Clock>(&self, core: &mut SchedulerCore<K>) {
+        core.seed_spread_sources(
+            SpreadSourceKind::Service,
+            std::iter::empty(),
+            &self.services.lister().last_relist_resource_version(),
+        );
+        core.seed_spread_sources(
+            SpreadSourceKind::ReplicationController,
+            std::iter::empty(),
+            &self.rcs.lister().last_relist_resource_version(),
+        );
+        core.seed_spread_sources(
+            SpreadSourceKind::ReplicaSet,
+            std::iter::empty(),
+            &self.rss.lister().last_relist_resource_version(),
+        );
+        core.seed_spread_sources(
+            SpreadSourceKind::StatefulSet,
+            std::iter::empty(),
+            &self.sss.lister().last_relist_resource_version(),
+        );
     }
 }
 
@@ -3769,6 +3884,21 @@ impl SpreadSubs {
             Some(e) = self.rss.recv() => Some(SpreadSourceEvent::ReplicaSet(e)),
             Some(e) = self.sss.recv() => Some(SpreadSourceEvent::StatefulSet(e)),
             else => None,
+        }
+    }
+
+    fn drain_try_recv<K: Clock>(&mut self, core: &mut SchedulerCore<K>) {
+        while let Ok(e) = self.services.try_recv() {
+            core.on_spread_source_event(&SpreadSourceEvent::Service(e));
+        }
+        while let Ok(e) = self.rcs.try_recv() {
+            core.on_spread_source_event(&SpreadSourceEvent::ReplicationController(e));
+        }
+        while let Ok(e) = self.rss.try_recv() {
+            core.on_spread_source_event(&SpreadSourceEvent::ReplicaSet(e));
+        }
+        while let Ok(e) = self.sss.try_recv() {
+            core.on_spread_source_event(&SpreadSourceEvent::StatefulSet(e));
         }
     }
 }
@@ -3801,13 +3931,13 @@ impl VolumeInformers {
         sub: SubscriptionConfig,
     ) -> Result<(Self, VolumeSubs), InformerError> {
         let i = Self {
-            pvcs: factory.informer::<PvcObject>()?,
-            pvs: factory.informer::<PvObject>()?,
-            classes: factory.informer::<StorageClassObject>()?,
-            csi_nodes: factory.informer::<CsiNodeObject>()?,
-            csi_drivers: factory.informer::<CsiDriverObject>()?,
-            capacities: factory.informer::<CsiStorageCapacityObject>()?,
-            attachments: factory.informer::<VolumeAttachmentObject>()?,
+            pvcs: factory.storeless_informer::<PvcObject>()?,
+            pvs: factory.storeless_informer::<PvObject>()?,
+            classes: factory.storeless_informer::<StorageClassObject>()?,
+            csi_nodes: factory.storeless_informer::<CsiNodeObject>()?,
+            csi_drivers: factory.storeless_informer::<CsiDriverObject>()?,
+            capacities: factory.storeless_informer::<CsiStorageCapacityObject>()?,
+            attachments: factory.storeless_informer::<VolumeAttachmentObject>()?,
         };
         let subs = VolumeSubs {
             pvcs: i.pvcs.subscribe(sub)?,
@@ -3821,55 +3951,53 @@ impl VolumeInformers {
         Ok((i, subs))
     }
 
-    /// Seeds the binder from the lister snapshots (before any pod), sealing
-    /// each kind's `resourceVersion` floor at its snapshot's list RV.
-    fn seed<K: Clock>(&self, core: &mut SchedulerCore<K>) {
-        fn seed_kind<T, K: Clock>(
-            core: &mut SchedulerCore<K>,
-            kind: VolumeKind,
-            l: &Lister<T>,
-            f: fn(InformerEvent<T>) -> VolumeEvent,
-        ) where
-            T: ResourceObject,
-        {
-            let snap = l.snapshot();
-            let events = snap
-                .list_all()
-                .into_iter()
-                .map(|o| f(InformerEvent::Added(o)));
-            core.seed_volumes(kind, events, snap.last_resource_version());
-        }
-        seed_kind(
-            core,
+    fn all_dispatched(&self) -> bool {
+        self.pvcs.stats().watches > 0
+            && self.pvs.stats().watches > 0
+            && self.classes.stats().watches > 0
+            && self.csi_nodes.stats().watches > 0
+            && self.csi_drivers.stats().watches > 0
+            && self.capacities.stats().watches > 0
+            && self.attachments.stats().watches > 0
+    }
+
+    /// Seals each kind's `resourceVersion` floor at its initial list RV after
+    /// the storeless reflectors have delivered all initial `Added` events.
+    fn seal<K: Clock>(&self, core: &mut SchedulerCore<K>) {
+        core.seed_volumes(
             VolumeKind::StorageClass,
-            &self.classes.lister(),
-            VolumeEvent::StorageClass,
+            std::iter::empty(),
+            &self.classes.lister().last_relist_resource_version(),
         );
-        seed_kind(
-            core,
+        core.seed_volumes(
             VolumeKind::CsiDriver,
-            &self.csi_drivers.lister(),
-            VolumeEvent::CsiDriver,
+            std::iter::empty(),
+            &self.csi_drivers.lister().last_relist_resource_version(),
         );
-        seed_kind(
-            core,
+        core.seed_volumes(
             VolumeKind::CsiNode,
-            &self.csi_nodes.lister(),
-            VolumeEvent::CsiNode,
+            std::iter::empty(),
+            &self.csi_nodes.lister().last_relist_resource_version(),
         );
-        seed_kind(
-            core,
+        core.seed_volumes(
             VolumeKind::Capacity,
-            &self.capacities.lister(),
-            VolumeEvent::Capacity,
+            std::iter::empty(),
+            &self.capacities.lister().last_relist_resource_version(),
         );
-        seed_kind(core, VolumeKind::Pv, &self.pvs.lister(), VolumeEvent::Pv);
-        seed_kind(core, VolumeKind::Pvc, &self.pvcs.lister(), VolumeEvent::Pvc);
-        seed_kind(
-            core,
+        core.seed_volumes(
+            VolumeKind::Pv,
+            std::iter::empty(),
+            &self.pvs.lister().last_relist_resource_version(),
+        );
+        core.seed_volumes(
+            VolumeKind::Pvc,
+            std::iter::empty(),
+            &self.pvcs.lister().last_relist_resource_version(),
+        );
+        core.seed_volumes(
             VolumeKind::Attachment,
-            &self.attachments.lister(),
-            VolumeEvent::Attachment,
+            std::iter::empty(),
+            &self.attachments.lister().last_relist_resource_version(),
         );
     }
 }
@@ -3885,6 +4013,30 @@ impl VolumeSubs {
             Some(e) = self.capacities.recv() => Some(VolumeEvent::Capacity(e)),
             Some(e) = self.attachments.recv() => Some(VolumeEvent::Attachment(e)),
             else => None,
+        }
+    }
+
+    fn drain_try_recv<K: Clock>(&mut self, core: &mut SchedulerCore<K>) {
+        while let Ok(e) = self.classes.try_recv() {
+            core.on_volume_event_owned(VolumeEvent::StorageClass(e));
+        }
+        while let Ok(e) = self.csi_drivers.try_recv() {
+            core.on_volume_event_owned(VolumeEvent::CsiDriver(e));
+        }
+        while let Ok(e) = self.csi_nodes.try_recv() {
+            core.on_volume_event_owned(VolumeEvent::CsiNode(e));
+        }
+        while let Ok(e) = self.capacities.try_recv() {
+            core.on_volume_event_owned(VolumeEvent::Capacity(e));
+        }
+        while let Ok(e) = self.pvs.try_recv() {
+            core.on_volume_event_owned(VolumeEvent::Pv(e));
+        }
+        while let Ok(e) = self.pvcs.try_recv() {
+            core.on_volume_event_owned(VolumeEvent::Pvc(e));
+        }
+        while let Ok(e) = self.attachments.try_recv() {
+            core.on_volume_event_owned(VolumeEvent::Attachment(e));
         }
     }
 }
@@ -3927,14 +4079,14 @@ impl PreemptionInformers {
         opts: PreemptionOptions,
     ) -> Result<(Self, PreemptionSubs), InformerError> {
         let (pdbs, pdb_sub) = if opts.watch_pdbs {
-            let inf = factory.informer::<PdbObject>()?;
+            let inf = factory.storeless_informer::<PdbObject>()?;
             let s = inf.subscribe(sub)?;
             (Some(inf), Some(s))
         } else {
             (None, None)
         };
         let (pcs, pc_sub) = if opts.watch_priority_classes {
-            let inf = factory.informer::<PriorityClassObject>()?;
+            let inf = factory.storeless_informer::<PriorityClassObject>()?;
             let s = inf.subscribe(sub)?;
             (Some(inf), Some(s))
         } else {
@@ -3952,14 +4104,20 @@ impl PreemptionInformers {
         ))
     }
 
-    fn seed<K: Clock>(&self, core: &mut SchedulerCore<K>) {
+    fn all_dispatched(&self) -> bool {
+        self.pdbs.as_ref().is_none_or(|i| i.stats().watches > 0)
+            && self
+                .priority_classes
+                .as_ref()
+                .is_none_or(|i| i.stats().watches > 0)
+    }
+
+    fn seal<K: Clock>(&self, core: &mut SchedulerCore<K>) {
         if let Some(inf) = &self.pdbs {
-            let snap = inf.lister().snapshot();
-            core.seed_pdbs(&snap.list_all(), snap.last_resource_version());
+            core.seed_pdbs(&[], &inf.lister().last_relist_resource_version());
         }
         if let Some(inf) = &self.priority_classes {
-            let snap = inf.lister().snapshot();
-            core.seed_priority_classes(&snap.list_all(), snap.last_resource_version());
+            core.seed_priority_classes(&[], &inf.lister().last_relist_resource_version());
         }
     }
 }
@@ -3977,6 +4135,19 @@ impl PreemptionSubs {
             Some(e) = recv_opt(&mut self.pdbs) => Some(PreemptionEvent::Pdb(e)),
             Some(e) = recv_opt(&mut self.priority_classes) => Some(PreemptionEvent::PriorityClass(e)),
             else => None,
+        }
+    }
+
+    fn drain_try_recv<K: Clock>(&mut self, core: &mut SchedulerCore<K>) {
+        if let Some(sub) = &mut self.pdbs {
+            while let Ok(e) = sub.try_recv() {
+                core.on_pdb_event(&e);
+            }
+        }
+        if let Some(sub) = &mut self.priority_classes {
+            while let Ok(e) = sub.try_recv() {
+                core.on_priority_class_event(&e);
+            }
         }
     }
 }
@@ -4020,10 +4191,10 @@ impl DraInformers {
         sub: SubscriptionConfig,
     ) -> Result<(Self, DraSubs), InformerError> {
         let i = Self {
-            classes: factory.informer::<DeviceClassObject>()?,
-            slices: factory.informer::<ResourceSliceObject>()?,
-            claims: factory.informer::<ResourceClaimObject>()?,
-            taint_rules: factory.informer::<DeviceTaintRuleObject>()?,
+            classes: factory.storeless_informer::<DeviceClassObject>()?,
+            slices: factory.storeless_informer::<ResourceSliceObject>()?,
+            claims: factory.storeless_informer::<ResourceClaimObject>()?,
+            taint_rules: factory.storeless_informer::<DeviceTaintRuleObject>()?,
         };
         let subs = DraSubs {
             classes: i.classes.subscribe(sub)?,
@@ -4034,46 +4205,34 @@ impl DraInformers {
         Ok((i, subs))
     }
 
-    fn seed<K: Clock>(&self, core: &mut SchedulerCore<K>) {
-        fn seed_kind<T, K: Clock>(
-            core: &mut SchedulerCore<K>,
-            kind: DraKind,
-            l: &Lister<T>,
-            f: fn(InformerEvent<T>) -> DraEvent,
-        ) where
-            T: ResourceObject,
-        {
-            let snap = l.snapshot();
-            let events = snap
-                .list_all()
-                .into_iter()
-                .map(|o| f(InformerEvent::Added(o)));
-            core.seed_dra(kind, events, snap.last_resource_version());
-        }
-        seed_kind(
-            core,
+    fn all_dispatched(&self) -> bool {
+        self.classes.stats().watches > 0
+            && self.slices.stats().watches > 0
+            && self.claims.stats().watches > 0
+            && self.taint_rules.stats().watches > 0
+    }
+
+    fn seal<K: Clock>(&self, core: &mut SchedulerCore<K>) {
+        core.seed_dra(
             DraKind::DeviceClass,
-            &self.classes.lister(),
-            DraEvent::DeviceClass,
+            std::iter::empty(),
+            &self.classes.lister().last_relist_resource_version(),
         );
-        // Rules first, so every seeded slice is translated with its taints.
-        seed_kind(
-            core,
+        core.seed_dra(
             DraKind::DeviceTaintRule,
-            &self.taint_rules.lister(),
-            DraEvent::DeviceTaintRule,
+            std::iter::empty(),
+            &self.taint_rules.lister().last_relist_resource_version(),
         );
-        seed_kind(
-            core,
+        core.seed_dra(
             DraKind::ResourceSlice,
-            &self.slices.lister(),
-            DraEvent::ResourceSlice,
+            std::iter::empty(),
+            &self.slices.lister().last_relist_resource_version(),
         );
-        seed_kind(
-            core,
+        // Sealing ResourceClaim also queues start-up claim fences.
+        core.seed_dra(
             DraKind::ResourceClaim,
-            &self.claims.lister(),
-            DraEvent::ResourceClaim,
+            std::iter::empty(),
+            &self.claims.lister().last_relist_resource_version(),
         );
     }
 }
@@ -4088,6 +4247,22 @@ impl DraSubs {
             else => None,
         }
     }
+
+    fn drain_try_recv<K: Clock>(&mut self, core: &mut SchedulerCore<K>) {
+        while let Ok(e) = self.classes.try_recv() {
+            core.on_dra_event_owned(DraEvent::DeviceClass(e));
+        }
+        // Rules first when draining a buffered batch so slices see their taints immediately.
+        while let Ok(e) = self.taint_rules.try_recv() {
+            core.on_dra_event_owned(DraEvent::DeviceTaintRule(e));
+        }
+        while let Ok(e) = self.slices.try_recv() {
+            core.on_dra_event_owned(DraEvent::ResourceSlice(e));
+        }
+        while let Ok(e) = self.claims.try_recv() {
+            core.on_dra_event_owned(DraEvent::ResourceClaim(e));
+        }
+    }
 }
 
 async fn recv_dra(subs: &mut Option<Box<DraSubs>>) -> Option<DraEvent> {
@@ -4097,41 +4272,188 @@ async fn recv_dra(subs: &mut Option<Box<DraSubs>>) -> Option<DraEvent> {
     }
 }
 
-/// Seeds every selector source kind from its lister snapshot, sealing each
-/// kind's `resourceVersion` floor at the snapshot's list RV.
-fn seed_spread<K: Clock>(core: &mut SchedulerCore<K>, inf: &SpreadInformers) {
-    let snap = inf.services.lister().snapshot();
-    core.seed_spread_sources(
-        SpreadSourceKind::Service,
-        snap.list_all()
-            .into_iter()
-            .map(|o| SpreadSourceEvent::Service(InformerEvent::Added(o))),
-        snap.last_resource_version(),
-    );
-    let snap = inf.rcs.lister().snapshot();
-    core.seed_spread_sources(
-        SpreadSourceKind::ReplicationController,
-        snap.list_all()
-            .into_iter()
-            .map(|o| SpreadSourceEvent::ReplicationController(InformerEvent::Added(o))),
-        snap.last_resource_version(),
-    );
-    let snap = inf.rss.lister().snapshot();
-    core.seed_spread_sources(
-        SpreadSourceKind::ReplicaSet,
-        snap.list_all()
-            .into_iter()
-            .map(|o| SpreadSourceEvent::ReplicaSet(InformerEvent::Added(o))),
-        snap.last_resource_version(),
-    );
-    let snap = inf.sss.lister().snapshot();
-    core.seed_spread_sources(
-        SpreadSourceKind::StatefulSet,
-        snap.list_all()
-            .into_iter()
-            .map(|o| SpreadSourceEvent::StatefulSet(InformerEvent::Added(o))),
-        snap.last_resource_version(),
-    );
+/// All storeless (non-Pod) informers tracked during startup so their initial
+/// `Added` streams can be drained completely and their `RvTracker` floors
+/// sealed before pods are seeded and the first scheduling cycle runs.
+struct StorelessInformers {
+    nodes: SharedIndexInformer<NodeObject>,
+    namespaces: SharedIndexInformer<NamespaceObject>,
+    spread: Option<SpreadInformers>,
+    volume: Option<Box<VolumeInformers>>,
+    preemption: Option<Box<PreemptionInformers>>,
+    dra: Option<Box<DraInformers>>,
+}
+
+impl StorelessInformers {
+    fn subscribe<C: RkClient + Clone + Send + Sync + 'static>(
+        factory: &SharedInformerFactory<C>,
+        sub: SubscriptionConfig,
+        options: &SchedulerOptions,
+    ) -> Result<(Box<Self>, LiveSubs, Lister<PodObject>), InformerError> {
+        let node_inf = factory.storeless_informer::<NodeObject>()?;
+        let ns_inf = factory.storeless_informer::<NamespaceObject>()?;
+        let pod_inf = factory.informer::<PodObject>()?;
+        let nodes = node_inf.subscribe(sub)?;
+        let namespaces = ns_inf.subscribe(sub)?;
+        let pods = pod_inf.subscribe(sub)?;
+        let pod_lister = pod_inf.lister();
+        let (spread_inf, spread) = if options.default_spread {
+            let (i, subs) = SpreadInformers::subscribe(factory, sub)?;
+            (Some(i), Some(subs))
+        } else {
+            (None, None)
+        };
+        let (volume_inf, volume) = if options.volume_binding.is_some() {
+            // Boxed: keeps the `run` future under the `large_futures` bound.
+            let (i, subs) = VolumeInformers::subscribe(factory, sub)?;
+            (Some(Box::new(i)), Some(Box::new(subs)))
+        } else {
+            (None, None)
+        };
+        let (preempt_inf, preemption) = if let Some(popts) = options.preemption {
+            let (i, subs) = PreemptionInformers::subscribe(factory, sub, popts)?;
+            (Some(Box::new(i)), Some(Box::new(subs)))
+        } else {
+            (None, None)
+        };
+        let (dra_inf, dra) = if options.dra.is_some() {
+            let (i, subs) = DraInformers::subscribe(factory, sub)?;
+            (Some(Box::new(i)), Some(Box::new(subs)))
+        } else {
+            (None, None)
+        };
+        let infs = Box::new(Self {
+            nodes: node_inf,
+            namespaces: ns_inf,
+            spread: spread_inf,
+            volume: volume_inf,
+            preemption: preempt_inf,
+            dra: dra_inf,
+        });
+        let subs = LiveSubs {
+            nodes,
+            namespaces,
+            pods,
+            spread,
+            volume,
+            preemption,
+            dra,
+        };
+        Ok((infs, subs, pod_lister))
+    }
+
+    fn all_dispatched(&self) -> bool {
+        self.nodes.stats().watches > 0
+            && self.namespaces.stats().watches > 0
+            && self
+                .spread
+                .as_ref()
+                .is_none_or(SpreadInformers::all_dispatched)
+            && self
+                .volume
+                .as_deref()
+                .is_none_or(VolumeInformers::all_dispatched)
+            && self
+                .preemption
+                .as_deref()
+                .is_none_or(PreemptionInformers::all_dispatched)
+            && self.dra.as_deref().is_none_or(DraInformers::all_dispatched)
+    }
+
+    fn seal<K: Clock>(&self, core: &mut SchedulerCore<K>) {
+        core.seed_namespaces(
+            &[],
+            &self.namespaces.lister().last_relist_resource_version(),
+        );
+        core.seed_nodes(&[], &self.nodes.lister().last_relist_resource_version());
+        if let Some(s) = &self.spread {
+            s.seal(core);
+        }
+        if let Some(v) = &self.volume {
+            v.seal(core);
+        }
+        if let Some(p) = &self.preemption {
+            p.seal(core);
+        }
+        if let Some(d) = &self.dra {
+            d.seal(core);
+        }
+    }
+}
+
+fn drain_try_recv_storeless<K: Clock>(core: &mut SchedulerCore<K>, subs: &mut LiveSubs) {
+    while let Ok(e) = subs.namespaces.try_recv() {
+        core.on_namespace_event(&e);
+    }
+    while let Ok(e) = subs.nodes.try_recv() {
+        core.on_node_event(&e);
+    }
+    if let Some(s) = &mut subs.spread {
+        s.drain_try_recv(core);
+    }
+    if let Some(v) = &mut subs.volume {
+        v.drain_try_recv(core);
+    }
+    if let Some(p) = &mut subs.preemption {
+        p.drain_try_recv(core);
+    }
+    if let Some(d) = &mut subs.dra {
+        d.drain_try_recv(core);
+    }
+}
+
+/// Drains every initial `Added` event produced by the storeless informers'
+/// startup lists before pods are seeded or any scheduling cycle runs.
+///
+/// Each storeless reflector calls `mark_synced` before `dispatch_batch_to` and
+/// increments `stats().watches` immediately upon entering `open_watch_step`
+/// right after `dispatch_batch_to` returns, so draining until every storeless
+/// informer has `watches > 0` (plus a final `try_recv` pass) guarantees
+/// lossless initial seeding even when an initial list exceeds
+/// `subscription_capacity`.
+async fn drain_initial_storeless(
+    core: &mut SchedulerCore<TokioClock>,
+    infs: &StorelessInformers,
+    subs: &mut LiveSubs,
+    shutdown: &mut ShutdownSignal,
+) -> bool {
+    loop {
+        drain_try_recv_storeless(core, subs);
+        if infs.all_dispatched() {
+            drain_try_recv_storeless(core, subs);
+            return true;
+        }
+        tokio::select! {
+            biased;
+            () = shutdown.cancelled() => return false,
+            Some(e) = subs.namespaces.recv() => {
+                core.on_namespace_event(&e);
+            }
+            Some(e) = subs.nodes.recv() => {
+                core.on_node_event(&e);
+            }
+            Some(e) = recv_spread(&mut subs.spread) => {
+                core.on_spread_source_event(&e);
+            }
+            Some(e) = recv_volume(&mut subs.volume) => {
+                core.on_volume_event_owned(e);
+            }
+            Some(e) = recv_preemption(&mut subs.preemption) => {
+                match e {
+                    PreemptionEvent::Pdb(ev) => {
+                        core.on_pdb_event(&ev);
+                    }
+                    PreemptionEvent::PriorityClass(ev) => {
+                        core.on_priority_class_event(&ev);
+                    }
+                }
+            }
+            Some(e) = recv_dra(&mut subs.dra) => {
+                core.on_dra_event_owned(e);
+            }
+            () = tokio::task::yield_now() => {}
+        }
+    }
 }
 
 /// Async scheduler over any [`RkClient`].
@@ -4212,43 +4534,19 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Scheduler<C> {
         let mut core = Box::new(SchedulerCore::new(&options, clock.clone()));
         let factory = SharedInformerFactory::with_default_config(
             client.clone(),
-            InformerConfig::new().with_request_context(ctx.clone()),
+            InformerConfig::new()
+                .with_request_context(ctx.clone())
+                .with_strip_managed_fields(true),
         );
-        // Live deltas only: the initial state is seeded from the listers.
+        // Subscribed before `factory.start()`: storeless non-Pod informers
+        // stream their initial list directly as `Added` events, while Pods
+        // retain a lister for status-patch freshness checks and initial
+        // bound-before-pending seeding.
         let sub = SubscriptionConfig::new(options.subscription_capacity)
             .with_overflow_policy(OverflowPolicy::Wait)
             .with_initial_snapshot(false);
-        let node_inf = factory.informer::<NodeObject>()?;
-        let ns_inf = factory.informer::<NamespaceObject>()?;
-        let pod_inf = factory.informer::<PodObject>()?;
-        let nodes = node_inf.subscribe(sub)?;
-        let namespaces = ns_inf.subscribe(sub)?;
-        let pods = pod_inf.subscribe(sub)?;
-        let (spread_inf, spread) = if options.default_spread {
-            let (i, subs) = SpreadInformers::subscribe(&factory, sub)?;
-            (Some(i), Some(subs))
-        } else {
-            (None, None)
-        };
-        let (volume_inf, volume) = if options.volume_binding.is_some() {
-            // Boxed: keeps the `run` future under the `large_futures` bound.
-            let (i, subs) = VolumeInformers::subscribe(&factory, sub)?;
-            (Some(Box::new(i)), Some(Box::new(subs)))
-        } else {
-            (None, None)
-        };
-        let (preempt_inf, preempt_subs) = if let Some(popts) = options.preemption {
-            let (i, subs) = PreemptionInformers::subscribe(&factory, sub, popts)?;
-            (Some(Box::new(i)), Some(Box::new(subs)))
-        } else {
-            (None, None)
-        };
-        let (dra_inf, dra_subs) = if options.dra.is_some() {
-            let (i, subs) = DraInformers::subscribe(&factory, sub)?;
-            (Some(Box::new(i)), Some(Box::new(subs)))
-        } else {
-            (None, None)
-        };
+        let (storeless_infs, mut subs, pod_lister) =
+            StorelessInformers::subscribe(&factory, sub, &options)?;
         // Everything `options` feeds is extracted before the first await, so
         // the (large) options never live in the `run` future.
         let io = Io {
@@ -4256,7 +4554,7 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Scheduler<C> {
             ctx,
             component: options.scheduler_name.clone(),
             observer,
-            pods: pod_inf.lister(),
+            pods: pod_lister,
             patch_attempts: options.status_patch_attempts.max(1),
             reconcile_timeout: options.assume_ttl,
             volume_opts: options.volume_binding,
@@ -4284,28 +4582,25 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Scheduler<C> {
             }
             Some(Ok(())) => {}
         }
-        // Seed the full listed state before the first cycle: every bound pod
-        // is accounted before any pending pod is considered.
-        if let Some(v) = &volume_inf {
-            v.seed(&mut core);
+        // Drain every storeless informer's initial list stream before sealing
+        // RV floors and seeding pods so every node, namespace, selector source,
+        // volume, PDB, PriorityClass and DRA object is present before the first
+        // scheduling cycle.
+        let seeded = Box::pin(drain_initial_storeless(
+            &mut core,
+            &storeless_infs,
+            &mut subs,
+            &mut shutdown,
+        ))
+        .await;
+        if !seeded {
+            handle.shutdown_and_join().await;
+            return Ok(RunStats::default());
         }
-        if let Some(p) = &preempt_inf {
-            p.seed(&mut core);
-        }
-        if let Some(d) = &dra_inf {
-            d.seed(&mut core);
-        }
-        seed_core(&mut core, &ns_inf, &node_inf, spread_inf.as_ref(), &io.pods);
-
-        let mut subs = LiveSubs {
-            nodes,
-            namespaces,
-            pods,
-            spread,
-            volume,
-            preemption: preempt_subs,
-            dra: dra_subs,
-        };
+        storeless_infs.seal(&mut core);
+        drop(storeless_infs);
+        let pod_snap = io.pods.snapshot();
+        core.seed_pods(&pod_snap.list_all(), pod_snap.last_resource_version());
         // Boxed: keeps the `run` future (and every caller's) small.
         let stats = Box::pin(event_loop(
             &mut core,
@@ -4384,7 +4679,7 @@ async fn event_loop<C: RkClient + Clone + Send + Sync + 'static>(
             }
             Some(e) = recv_volume(&mut subs.volume) => {
                 stats.informer_events += 1;
-                core.on_volume_event(&e);
+                core.on_volume_event_owned(e);
             }
             Some(e) = recv_preemption(&mut subs.preemption) => {
                 stats.informer_events += 1;
@@ -4399,7 +4694,7 @@ async fn event_loop<C: RkClient + Clone + Send + Sync + 'static>(
             }
             Some(e) = recv_dra(&mut subs.dra) => {
                 stats.informer_events += 1;
-                core.on_dra_event(&e);
+                core.on_dra_event_owned(e);
             }
             Some(done) = binds.join_next(), if !binds.is_empty() => {
                 if let Ok(done) = done {
@@ -4762,26 +5057,6 @@ fn report_watch_confirmed<C: RkClient + Clone + Send + Sync + 'static, K: Clock>
     for c in core.take_watch_confirmed() {
         on_watch_confirmed(io, reports, stats, c);
     }
-}
-
-/// Seeds `core` from lister snapshots: namespaces, nodes, selector sources,
-/// then pods.
-fn seed_core<K: Clock>(
-    core: &mut SchedulerCore<K>,
-    ns_inf: &SharedIndexInformer<NamespaceObject>,
-    node_inf: &SharedIndexInformer<NodeObject>,
-    spread_inf: Option<&SpreadInformers>,
-    pods: &Lister<PodObject>,
-) {
-    let ns_snap = ns_inf.lister().snapshot();
-    core.seed_namespaces(&ns_snap.list_all(), ns_snap.last_resource_version());
-    let node_snap = node_inf.lister().snapshot();
-    core.seed_nodes(&node_snap.list_all(), node_snap.last_resource_version());
-    if let Some(i) = spread_inf {
-        seed_spread(core, i);
-    }
-    let pod_snap = pods.snapshot();
-    core.seed_pods(&pod_snap.list_all(), pod_snap.last_resource_version());
 }
 
 /// One scheduling cycle plus its follow-up task.

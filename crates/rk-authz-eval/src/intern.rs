@@ -84,6 +84,20 @@ impl StrTable {
         self.arena.len()
     }
 
+    /// Reclaims geometric growth slack once the table is frozen in a snapshot.
+    pub(crate) fn shrink_to_fit(&mut self) {
+        self.arena.shrink_to_fit();
+        self.spans.shrink_to_fit();
+        self.hashes.shrink_to_fit();
+    }
+
+    #[cfg(test)]
+    pub(crate) fn spare_capacity_bytes(&self) -> usize {
+        (self.arena.capacity() - self.arena.len())
+            + (self.spans.capacity() - self.spans.len()) * core::mem::size_of::<(u32, u32)>()
+            + (self.hashes.capacity() - self.hashes.len()) * core::mem::size_of::<u32>()
+    }
+
     /// `true` if an [`StrTable::intern`] call could not be represented.
     pub(crate) fn overflowed(&self) -> bool {
         self.overflow

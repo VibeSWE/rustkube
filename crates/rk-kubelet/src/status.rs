@@ -61,8 +61,10 @@ pub const RESIZE_CONDITIONS: [&str; 2] = ["PodResizePending", "PodResizeInProgre
 /// Everything the status generator knows about one container.
 #[derive(Clone, Debug, Default)]
 pub struct ContainerView {
-    /// Spec.
-    pub spec: v1::Container,
+    /// Container name (`spec.containers[].name`).
+    pub name: String,
+    /// Spec image (`spec.containers[].image`).
+    pub image: String,
     /// KEP-753 restartable init container (sidecar).
     pub sidecar: bool,
     /// Latest runtime incarnation.
@@ -399,11 +401,8 @@ fn container_status_inner(
     let regular_init = is_init && !v.sidecar;
     let mut st = v1::ContainerStatus {
         allocated_resources: v.allocated.clone(),
-        name: v.spec.name.clone(),
-        image: v
-            .started_image
-            .clone()
-            .unwrap_or_else(|| v.spec.image.clone()),
+        name: v.name.clone(),
+        image: v.started_image.clone().unwrap_or_else(|| v.image.clone()),
         image_id: v.image_id.clone(),
         ..v1::ContainerStatus::default()
     };
@@ -491,7 +490,7 @@ fn container_status_inner(
 }
 
 fn names(vs: &[&ContainerView]) -> String {
-    let n: Vec<&str> = vs.iter().map(|v| v.spec.name.as_str()).collect();
+    let n: Vec<&str> = vs.iter().map(|v| v.name.as_str()).collect();
     format!("[{}]", n.join(" "))
 }
 
@@ -885,7 +884,7 @@ struct MemoEntry {
     input: PodStatusInput,
     /// `Some(to_time(now))` when the computation read the clock.
     clock: Option<Time>,
-    status: v1::PodStatus,
+    status: Arc<v1::PodStatus>,
 }
 
 impl PodStatusMemo {
@@ -896,14 +895,15 @@ impl PodStatusMemo {
     }
 
     /// Exactly `compute_pod_status(pod, &input, now)`, reusing the previous
-    /// result when no input it reads changed (see the type docs).
+    /// `Arc<v1::PodStatus>` with zero allocations when no input it reads
+    /// changed (see the type docs).
     #[must_use]
     pub fn compute(
         &mut self,
         pod: &Arc<PodObj>,
         input: PodStatusInput,
         now: SystemTime,
-    ) -> v1::PodStatus {
+    ) -> Arc<v1::PodStatus> {
         let hit = self.last.as_ref().filter(|e| {
             Arc::ptr_eq(&e.pod, pod)
                 && e.clock.is_none_or(|t| t == to_time(now))
@@ -911,14 +911,15 @@ impl PodStatusMemo {
         });
         if let Some(e) = hit {
             self.hits = self.hits.saturating_add(1);
-            return e.status.clone();
+            return Arc::clone(&e.status);
         }
         let (status, clock_read) = compute_pod_status_tracked(pod, &input, now);
+        let status = Arc::new(status);
         self.last = Some(MemoEntry {
             pod: Arc::clone(pod),
             input,
             clock: clock_read.then(|| to_time(now)),
-            status: status.clone(),
+            status: Arc::clone(&status),
         });
         status
     }
@@ -966,7 +967,8 @@ fn same_views(a: &[ContainerView], b: &[ContainerView]) -> bool {
 /// Exact equality of every [`ContainerView`] field.
 fn same_view(a: &ContainerView, b: &ContainerView) -> bool {
     let ContainerView {
-        spec,
+        name,
+        image,
         sidecar,
         current,
         previous,
@@ -985,6 +987,8 @@ fn same_view(a: &ContainerView, b: &ContainerView) -> bool {
         && *started == b.started
         && *ready == b.ready
         && *restart_pending == b.restart_pending
+        && *name == b.name
+        && *image == b.image
         && *current == b.current
         && *previous == b.previous
         && *waiting == b.waiting
@@ -992,10 +996,6 @@ fn same_view(a: &ContainerView, b: &ContainerView) -> bool {
         && *started_image == b.started_image
         && *current_message == b.current_message
         && *previous_message == b.previous_message
-        // Only `name` / `image` (strings, compared exactly) are read from the
-        // spec; the rest is compared too (numerically for its quantities),
-        // which can only cause a recomputation.
-        && *spec == b.spec
         && match (resources, &b.resources) {
             (None, None) => true,
             (Some(x), Some(y)) => same_resources(x, y),
@@ -1114,7 +1114,7 @@ type FrozenPodMap = HashMap<(String, String), (Arc<PodObj>, v1::PodStatus)>;
 #[derive(Clone, Debug)]
 pub struct KubeletPodLookup {
     source: PodLookupSource,
-    observed: Arc<Mutex<HashMap<String, v1::PodStatus>>>,
+    observed: Arc<Mutex<HashMap<String, Arc<v1::PodStatus>>>>,
     frozen: Arc<Mutex<FrozenPodMap>>,
 }
 
@@ -1123,7 +1123,7 @@ impl KubeletPodLookup {
     #[must_use]
     pub fn new(
         lister: rk_informer::Lister<PodObj>,
-        observed: Arc<Mutex<HashMap<String, v1::PodStatus>>>,
+        observed: Arc<Mutex<HashMap<String, Arc<v1::PodStatus>>>>,
     ) -> Self {
         Self {
             source: PodLookupSource::Informer(lister),
@@ -1139,7 +1139,7 @@ impl KubeletPodLookup {
         let mut observed = HashMap::with_capacity(pods.len());
         for pod in pods {
             let key = (pod.metadata.namespace.clone(), pod.metadata.name.clone());
-            observed.insert(pod.metadata.uid.clone(), pod.status.clone());
+            observed.insert(pod.metadata.uid.clone(), Arc::new(pod.status.clone()));
             by_name.insert(key, Arc::new(crate::api::Typed(pod)));
         }
         Self {
@@ -1203,9 +1203,31 @@ impl KubeletPodLookup {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(&pod.metadata.uid)
-            .cloned()
-            .unwrap_or_else(|| pod.0.status.clone());
+            .map_or_else(|| pod.0.status.clone(), |s| (**s).clone());
         Some((pod, status))
+    }
+
+    /// Every Pod the kubelet currently sees as shared `Arc`s paired with its
+    /// latest cached `Arc<v1::PodStatus>` (if observed), avoiding deep clones
+    /// of the full `v1::Pod` spec.
+    #[must_use]
+    pub fn pods_with_status(&self) -> Vec<(Arc<PodObj>, Option<Arc<v1::PodStatus>>)> {
+        let objs: Vec<Arc<PodObj>> = match &self.source {
+            PodLookupSource::Informer(lister) => lister.list_all(),
+            PodLookupSource::Static(map) => map
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .values()
+                .cloned()
+                .collect(),
+        };
+        let observed = self.observed.lock().unwrap_or_else(PoisonError::into_inner);
+        objs.into_iter()
+            .map(|obj| {
+                let st = observed.get(&obj.metadata.uid).cloned();
+                (obj, st)
+            })
+            .collect()
     }
 
     /// Every Pod the kubelet currently sees, each carrying its latest cached
@@ -1228,7 +1250,7 @@ impl KubeletPodLookup {
             .map(|obj| {
                 let mut pod = obj.0.clone();
                 if let Some(status) = observed.get(&pod.metadata.uid) {
-                    pod.status = status.clone();
+                    pod.status = (**status).clone();
                 }
                 pod
             })
@@ -1239,7 +1261,7 @@ impl KubeletPodLookup {
 #[derive(Clone, Debug)]
 struct LastWritten {
     rv: String,
-    status: v1::PodStatus,
+    status: Arc<v1::PodStatus>,
 }
 
 /// `pods/status` writer.
@@ -1249,7 +1271,7 @@ pub struct StatusManager<C> {
     ctx: RequestContext,
     lister: Option<rk_informer::Lister<PodObj>>,
     last: Mutex<HashMap<String, LastWritten>>,
-    observed: Arc<Mutex<HashMap<String, v1::PodStatus>>>,
+    observed: Arc<Mutex<HashMap<String, Arc<v1::PodStatus>>>>,
     writes: std::sync::atomic::AtomicU64,
 }
 
@@ -1279,7 +1301,7 @@ impl<C: RkClient> StatusManager<C> {
 
     /// Shared read handle to the latest observed `PodStatus` per pod UID.
     #[must_use]
-    pub fn observed_cache(&self) -> Arc<Mutex<HashMap<String, v1::PodStatus>>> {
+    pub fn observed_cache(&self) -> Arc<Mutex<HashMap<String, Arc<v1::PodStatus>>>> {
         Arc::clone(&self.observed)
     }
 
@@ -1296,7 +1318,7 @@ impl<C: RkClient> StatusManager<C> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(uid)
-            .map(|lw| lw.status.clone())
+            .map(|lw| (*lw.status).clone())
     }
 
     /// `observedGeneration` of the status last written for `uid`, without
@@ -1363,7 +1385,7 @@ impl<C: RkClient> StatusManager<C> {
             g.get(&pod.metadata.uid).and_then(|lw| {
                 let lw_rv = lw.rv.parse::<u64>().ok()?;
                 let cached_rv = cached.0.metadata.resource_version.parse::<u64>().ok()?;
-                (lw_rv > cached_rv).then(|| (lw.rv.clone(), lw.status.clone()))
+                (lw_rv > cached_rv).then(|| (lw.rv.clone(), (*lw.status).clone()))
             })
         };
         Ok(Some(newer_last.unwrap_or_else(|| {
@@ -1406,16 +1428,56 @@ impl<C: RkClient> StatusManager<C> {
         status: &v1::PodStatus,
         owns_disruption_target: bool,
     ) -> Result<StatusWrite> {
+        self.sync_inner(pod, status, None, owns_disruption_target)
+            .await
+    }
+
+    /// Like [`Self::sync_with_disruption_target`], sharing `status` across
+    /// the caller's [`PodStatusMemo`], `observed`, and `last` caches instead
+    /// of keeping three separate deep clones of `v1::PodStatus`.
+    ///
+    /// # Errors
+    /// API failures after [`MAX_STATUS_RETRIES`] attempts.
+    pub async fn sync_arc(
+        &self,
+        pod: &v1::Pod,
+        status: &Arc<v1::PodStatus>,
+        owns_disruption_target: bool,
+    ) -> Result<StatusWrite> {
+        self.sync_inner(pod, status, Some(status), owns_disruption_target)
+            .await
+    }
+
+    async fn sync_inner(
+        &self,
+        pod: &v1::Pod,
+        status: &v1::PodStatus,
+        shared: Option<&Arc<v1::PodStatus>>,
+        owns_disruption_target: bool,
+    ) -> Result<StatusWrite> {
         let uid = pod.metadata.uid.as_str();
         // Publish the exact status (probe times included) without re-allocating
         // its key or deep-copying it when the cache already holds it.
+        let mut shared_arc: Option<Arc<v1::PodStatus>> = shared.map(Arc::clone);
         {
             let mut observed = self.observed.lock().unwrap_or_else(PoisonError::into_inner);
             match observed.get_mut(uid) {
-                Some(prev) if *prev == *status => {}
-                Some(prev) => *prev = status.clone(),
+                Some(prev) if shared.is_some_and(|s| Arc::ptr_eq(prev, s)) || **prev == *status => {
+                    if shared_arc.is_none() {
+                        shared_arc = Some(Arc::clone(prev));
+                    }
+                }
+                Some(prev) => {
+                    let next = shared_arc
+                        .get_or_insert_with(|| Arc::new(status.clone()))
+                        .clone();
+                    *prev = next;
+                }
                 None => {
-                    observed.insert(uid.to_owned(), status.clone());
+                    let next = shared_arc
+                        .get_or_insert_with(|| Arc::new(status.clone()))
+                        .clone();
+                    observed.insert(uid.to_owned(), next);
                 }
             }
         }
@@ -1425,7 +1487,12 @@ impl<C: RkClient> StatusManager<C> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(uid)
-            .is_some_and(|prev| !status_differs(&prev.status, status))
+            .is_some_and(|prev| {
+                shared_arc
+                    .as_ref()
+                    .is_some_and(|s| Arc::ptr_eq(&prev.status, s))
+                    || !status_differs(&prev.status, status)
+            })
         {
             return Ok(StatusWrite::Unchanged);
         }
@@ -1462,7 +1529,11 @@ impl<C: RkClient> StatusManager<C> {
             };
             let next = merge_pod_status(&base_status, status, owns_disruption_target);
             if !status_differs(&base_status, &next) {
-                self.store(uid, base_rv, next);
+                let stored = match &shared_arc {
+                    Some(s) if **s == next => Arc::clone(s),
+                    _ => Arc::new(next),
+                };
+                self.store(uid, base_rv, stored);
                 return Ok(StatusWrite::Unchanged);
             }
             let patch = build_pod_status_patch(uid, &base_rv, &base_status, &next)?;
@@ -1478,7 +1549,11 @@ impl<C: RkClient> StatusManager<C> {
                 Ok(written) => {
                     self.writes
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    self.store(uid, written.0.metadata.resource_version, written.0.status);
+                    let stored = match &shared_arc {
+                        Some(s) if **s == written.0.status => Arc::clone(s),
+                        _ => Arc::new(written.0.status),
+                    };
+                    self.store(uid, written.0.metadata.resource_version, stored);
                     return Ok(StatusWrite::Updated);
                 }
                 Err(e) if e.is_conflict() => {
@@ -1494,7 +1569,7 @@ impl<C: RkClient> StatusManager<C> {
         ))
     }
 
-    fn store(&self, uid: &str, rv: String, s: v1::PodStatus) {
+    fn store(&self, uid: &str, rv: String, s: Arc<v1::PodStatus>) {
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
         match last.get_mut(uid) {
             Some(slot) => {
@@ -1940,7 +2015,8 @@ mod tests {
         assert_eq!(pod.status.conditions.len(), 32);
         let input = PodStatusInput {
             app: vec![ContainerView {
-                spec: ctr("c"),
+                name: "c".to_owned(),
+                image: "busybox".to_owned(),
                 current: Some(info(ContainerRunState::Running, None)),
                 started: true,
                 ready: true,
@@ -2348,17 +2424,20 @@ mod tests {
         let mut pod = Arc::new(crate::api::Typed(v1::Pod::default()));
         let mut input = PodStatusInput {
             init: vec![ContainerView {
-                spec: ctr("init"),
+                name: "init".to_owned(),
+                image: "busybox".to_owned(),
                 current: Some(info(ContainerRunState::Exited, Some(0))),
                 ..ContainerView::default()
             }],
             app: vec![
                 ContainerView {
-                    spec: ctr("a"),
+                    name: "a".to_owned(),
+                    image: "busybox".to_owned(),
                     ..ContainerView::default()
                 },
                 ContainerView {
-                    spec: ctr("b"),
+                    name: "b".to_owned(),
+                    image: "busybox".to_owned(),
                     ..ContainerView::default()
                 },
             ],
@@ -2393,7 +2472,8 @@ mod tests {
         let pod = Arc::new(crate::api::Typed(v1::Pod::default()));
         let mut input = PodStatusInput {
             app: vec![ContainerView {
-                spec: ctr("c"),
+                name: "c".to_owned(),
+                image: "busybox".to_owned(),
                 current: Some(info(ContainerRunState::Running, None)),
                 allocated: Some(BTreeMap::from([("memory".to_owned(), quantity("1024"))])),
                 ..ContainerView::default()
@@ -2404,12 +2484,14 @@ mod tests {
         let mut memo = PodStatusMemo::new();
         let s0 = memo.compute(&pod, input.clone(), t0);
         let same_second = t0 + std::time::Duration::from_millis(700);
-        assert_eq!(memo.compute(&pod, input.clone(), same_second), s0);
+        let s0_hit = memo.compute(&pod, input.clone(), same_second);
+        assert!(Arc::ptr_eq(&s0, &s0_hit), "memo hit shares the same Arc");
+        assert_eq!(s0_hit, s0);
         assert_eq!(memo.hits(), 1);
         let next_second = t0 + std::time::Duration::from_millis(800);
         let s1 = memo.compute(&pod, input.clone(), next_second);
         assert_eq!(memo.hits(), 1, "a clock-dependent result is not reused");
-        assert_eq!(s1, compute_pod_status(&pod, &input, next_second));
+        assert_eq!(*s1, compute_pod_status(&pod, &input, next_second));
         assert_ne!(
             s0.conditions[0].last_transition_time,
             s1.conditions[0].last_transition_time
@@ -2421,7 +2503,7 @@ mod tests {
         assert_eq!(quantity("1024"), quantity("1Ki"));
         let s2 = memo.compute(&pod, input.clone(), next_second);
         assert_eq!(memo.hits(), 1, "\"1024\" -> \"1Ki\" recomputes");
-        assert_eq!(s2, compute_pod_status(&pod, &input, next_second));
+        assert_eq!(*s2, compute_pod_status(&pod, &input, next_second));
         let text = |s: &v1::PodStatus| {
             s.container_statuses[0]
                 .allocated_resources
@@ -2437,7 +2519,8 @@ mod tests {
     fn phase_matrix() {
         let mut pod = v1::Pod::default();
         let view = |s, code| ContainerView {
-            spec: ctr("c"),
+            name: "c".to_owned(),
+            image: "busybox".to_owned(),
             current: Some(info(s, code)),
             ..ContainerView::default()
         };
@@ -2465,7 +2548,8 @@ mod tests {
             assert_eq!(compute_phase(&pod, &input), "Running", "{policy} {code}");
         }
         input.app = vec![ContainerView {
-            spec: ctr("c"),
+            name: "c".to_owned(),
+            image: "busybox".to_owned(),
             ..ContainerView::default()
         }];
         assert_eq!(compute_phase(&pod, &input), "Pending");
@@ -2476,7 +2560,8 @@ mod tests {
         let mut pod = v1::Pod::default();
         pod.spec.restart_policy = "Always".to_owned();
         let running = ContainerView {
-            spec: ctr("a"),
+            name: "a".to_owned(),
+            image: "busybox".to_owned(),
             current: Some(info(ContainerRunState::Running, None)),
             started: true,
             ..ContainerView::default()
@@ -2484,7 +2569,8 @@ mod tests {
         // First pull of the second image failed: Waiting without a previous
         // run ⇒ the pod is still Pending (not a false Running).
         let pulling = ContainerView {
-            spec: ctr("b"),
+            name: "b".to_owned(),
+            image: "busybox".to_owned(),
             waiting: Some(("ErrImagePull".to_owned(), "x".to_owned())),
             ..ContainerView::default()
         };
@@ -2497,7 +2583,8 @@ mod tests {
         let mut crashed = info(ContainerRunState::Exited, Some(1));
         crashed.name = "b".to_owned();
         let backoff = ContainerView {
-            spec: ctr("b"),
+            name: "b".to_owned(),
+            image: "busybox".to_owned(),
             current: Some(crashed),
             waiting: Some(("CrashLoopBackOff".to_owned(), String::new())),
             ..ContainerView::default()
@@ -2510,7 +2597,8 @@ mod tests {
         // Terminated pod with a never-started container ⇒ Failed (TerminatePod).
         let input = PodStatusInput {
             app: vec![ContainerView {
-                spec: ctr("c"),
+                name: "c".to_owned(),
+                image: "busybox".to_owned(),
                 ..ContainerView::default()
             }],
             terminating: true,
@@ -2533,14 +2621,16 @@ mod tests {
         sidecar_exit.name = "side".to_owned();
         let input = PodStatusInput {
             init: vec![ContainerView {
-                spec: ctr("side"),
+                name: "side".to_owned(),
+                image: "busybox".to_owned(),
                 sidecar: true,
                 current: Some(sidecar_exit),
                 waiting: Some(("CrashLoopBackOff".to_owned(), String::new())),
                 ..ContainerView::default()
             }],
             app: vec![ContainerView {
-                spec: ctr("c"),
+                name: "c".to_owned(),
+                image: "busybox".to_owned(),
                 current: Some(info(ContainerRunState::Running, None)),
                 started: true,
                 ready: true,
@@ -2564,7 +2654,8 @@ mod tests {
         let pod = v1::Pod::default();
         let input = PodStatusInput {
             app: vec![ContainerView {
-                spec: ctr("c"),
+                name: "c".to_owned(),
+                image: "busybox".to_owned(),
                 current: Some(info(ContainerRunState::Running, None)),
                 started: true,
                 ready: true,
@@ -2628,7 +2719,8 @@ mod tests {
         pod.metadata.generation = 1;
         let input = PodStatusInput {
             app: vec![ContainerView {
-                spec: ctr("c"),
+                name: "c".to_owned(),
+                image: "busybox".to_owned(),
                 current: Some(info(ContainerRunState::Running, None)),
                 started: true,
                 ready: true,
@@ -2718,7 +2810,8 @@ mod tests {
         // Stale pod copy lacking control-plane-written DRA claim statuses.
         let input = PodStatusInput {
             app: vec![ContainerView {
-                spec: ctr("c"),
+                name: "c".to_owned(),
+                image: "busybox".to_owned(),
                 current: Some(info(ContainerRunState::Running, None)),
                 started: true,
                 ready: true,
@@ -2844,7 +2937,8 @@ mod tests {
         // Kubelet computes status from stale_snapshot WITHOUT owning DisruptionTarget.
         let input = PodStatusInput {
             app: vec![ContainerView {
-                spec: ctr("c"),
+                name: "c".to_owned(),
+                image: "busybox".to_owned(),
                 current: Some(info(ContainerRunState::Running, None)),
                 started: true,
                 ready: true,
@@ -2964,12 +3058,14 @@ mod tests {
         // 1. Waiting regular init container: ready=false, started=false, Initialized=False (ContainersNotInitialized).
         let waiting_input = PodStatusInput {
             init: vec![ContainerView {
-                spec: ctr("init1"),
+                name: "init1".to_owned(),
+                image: "busybox".to_owned(),
                 image_id: "img://init".to_owned(),
                 ..ContainerView::default()
             }],
             app: vec![ContainerView {
-                spec: ctr("app"),
+                name: "app".to_owned(),
+                image: "busybox".to_owned(),
                 ..ContainerView::default()
             }],
             sandbox_ready: true,
@@ -2996,7 +3092,8 @@ mod tests {
         // 2. Running regular init container: ready=false, started=false, state=Running.
         let running_input = PodStatusInput {
             init: vec![ContainerView {
-                spec: ctr("init1"),
+                name: "init1".to_owned(),
+                image: "busybox".to_owned(),
                 current: Some(info(ContainerRunState::Running, None)),
                 started: true,
                 ready: true,
@@ -3004,7 +3101,8 @@ mod tests {
                 ..ContainerView::default()
             }],
             app: vec![ContainerView {
-                spec: ctr("app"),
+                name: "app".to_owned(),
+                image: "busybox".to_owned(),
                 ..ContainerView::default()
             }],
             sandbox_ready: true,
@@ -3021,13 +3119,15 @@ mod tests {
         init_done_info.attempt = 2;
         let done_input = PodStatusInput {
             init: vec![ContainerView {
-                spec: ctr("init1"),
+                name: "init1".to_owned(),
+                image: "busybox".to_owned(),
                 current: Some(init_done_info),
                 image_id: "img://init".to_owned(),
                 ..ContainerView::default()
             }],
             app: vec![ContainerView {
-                spec: ctr("app"),
+                name: "app".to_owned(),
+                image: "busybox".to_owned(),
                 current: Some(info(ContainerRunState::Running, None)),
                 started: true,
                 ready: true,
@@ -3066,12 +3166,14 @@ mod tests {
         never_pod.spec.restart_policy = "Never".to_owned();
         let failed_input = PodStatusInput {
             init: vec![ContainerView {
-                spec: ctr("init1"),
+                name: "init1".to_owned(),
+                image: "busybox".to_owned(),
                 current: Some(info(ContainerRunState::Exited, Some(1))),
                 ..ContainerView::default()
             }],
             app: vec![ContainerView {
-                spec: ctr("app"),
+                name: "app".to_owned(),
+                image: "busybox".to_owned(),
                 ..ContainerView::default()
             }],
             sandbox_ready: true,
@@ -3092,7 +3194,8 @@ mod tests {
         // 5. Native sidecar init container (restartPolicy: Always): reports started=Some(true) and ready=true while running.
         let sidecar_input = PodStatusInput {
             init: vec![ContainerView {
-                spec: ctr("sidecar"),
+                name: "sidecar".to_owned(),
+                image: "busybox".to_owned(),
                 sidecar: true,
                 current: Some(info(ContainerRunState::Running, None)),
                 started: true,
@@ -3101,7 +3204,8 @@ mod tests {
                 ..ContainerView::default()
             }],
             app: vec![ContainerView {
-                spec: ctr("app"),
+                name: "app".to_owned(),
+                image: "busybox".to_owned(),
                 current: Some(info(ContainerRunState::Running, None)),
                 started: true,
                 ready: true,
@@ -3191,7 +3295,8 @@ mod tests {
         let t0 = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100);
         let mut input = PodStatusInput {
             app: vec![ContainerView {
-                spec: ctr("app"),
+                name: "app".to_owned(),
+                image: "busybox:latest".to_owned(),
                 current: Some(info(ContainerRunState::Running, None)),
                 started: true,
                 ready: false,

@@ -1191,7 +1191,7 @@ pub struct DiskUsage {
 struct Walk<'a> {
     ctx: &'a CollectCtx,
     dev: u64,
-    seen: BTreeSet<(u64, u64)>,
+    seen: BTreeSet<u64>,
     entries: usize,
     max_entries: usize,
     usage: DiskUsage,
@@ -1230,7 +1230,9 @@ impl Walk<'_> {
                 // A mount below the tree: not this tree's usage.
                 continue;
             }
-            if !self.seen.insert(id) {
+            #[allow(clippy::useless_conversion)]
+            let nlink = u64::from(st.st_nlink);
+            if nlink > 1 && !self.seen.insert(id.1) {
                 // Another hard link to an inode already counted.
                 continue;
             }
@@ -1278,10 +1280,15 @@ pub fn du_fd(
         return Ok(None);
     };
     let id = dev_ino(&st);
+    let mut seen = BTreeSet::new();
+    #[allow(clippy::useless_conversion)]
+    if u64::from(st.st_nlink) > 1 {
+        seen.insert(id.1);
+    }
     let mut walk = Walk {
         ctx,
         dev: id.0,
-        seen: BTreeSet::from([id]),
+        seen,
         entries: 0,
         max_entries,
         usage: DiskUsage {
@@ -1788,38 +1795,38 @@ impl SummaryCollector {
         // 2. Rates (brief lock). Keys not seen this round are dropped unless
         //    a newer overlapping scrape observed them (`seen`, not the rate
         //    baseline, which stays put inside the window).
-        let mut rate_of: BTreeMap<String, Option<u64>> = BTreeMap::new();
+        let rate_slots = 1 + pods.iter().map(|p| 1 + p.containers.len()).sum::<usize>();
+        let mut rates: Vec<Option<u64>> = Vec::with_capacity(rate_slots);
         {
             let mut guard = self.rates.lock().unwrap_or_else(PoisonError::into_inner);
             let mut prev = core::mem::take(&mut *guard);
             let mut next = BTreeMap::new();
-            let mut step = |key: String, cum: Option<u64>| {
-                if let Some(cum) = cum {
-                    let (point, rate) = nano_cores(prev.remove(&key), cum, mono);
-                    next.insert(key.clone(), point);
-                    rate_of.insert(key, rate);
-                }
+            let mut step = |key: String, cum: Option<u64>| -> Option<u64> {
+                let cum = cum?;
+                let (point, rate) = nano_cores(prev.remove(&key), cum, mono);
+                next.insert(key, point);
+                rate
             };
-            step(String::from("node"), node_raw.cpu_ns);
+            rates.push(step(String::from("node"), node_raw.cpu_ns));
             for (p, (pod, ctrs)) in pods.iter().zip(&pod_raws) {
-                step(
+                rates.push(step(
                     format!("pod/{}/{}/{}", p.namespace, p.name, p.uid),
                     pod.cpu_ns,
-                );
+                ));
                 for (c, raw) in p.containers.iter().zip(ctrs) {
-                    step(
+                    rates.push(step(
                         format!("ctr/{}/{}/{}/{}", p.namespace, p.name, p.uid, c.name),
                         raw.cpu_ns,
-                    );
+                    ));
                 }
             }
             next.extend(prev.into_iter().filter(|(_, p)| p.seen > mono));
             *guard = next;
         }
-        let cpu = |key: &str, raw: &Raw| {
+        let cpu = |rate: Option<u64>, raw: &Raw| {
             raw.cpu_ns.map(|ns| CpuStats {
                 time: now,
-                usage_nano_cores: rate_of.get(key).copied().flatten(),
+                usage_nano_cores: rate,
                 usage_core_nano_seconds: Some(ns),
             })
         };
@@ -1829,13 +1836,14 @@ impl SummaryCollector {
             .proc_text("meminfo", MAX_SMALL_FILE_BYTES)
             .as_deref()
             .and_then(|m| meminfo_bytes(m, "MemTotal"));
+        let mut rate_pos = 1usize;
         let mut node = NodeStats {
             node_name: node_name.to_owned(),
             start_time: roots
                 .proc_text("stat", MAX_LARGE_FILE_BYTES)
                 .as_deref()
                 .and_then(proc_stat_btime),
-            cpu: cpu("node", &node_raw),
+            cpu: cpu(rates.first().copied().flatten(), &node_raw),
             memory: node_raw.mem.map(|m| m.stats(now, capacity)),
             ..NodeStats::default()
         };
@@ -1873,7 +1881,11 @@ impl SummaryCollector {
         let mut out: Vec<PodStats> = Vec::with_capacity(pods.len());
         for (p, (pod, ctrs)) in pods.iter().zip(&pod_raws) {
             ctx.check()?;
-            out.push(self.pod_stats(p, pod, ctrs, now, &roots, ctx, &cpu)?);
+            let pod_rate = rates.get(rate_pos).copied().flatten();
+            rate_pos += 1;
+            let ctr_rates = rates.get(rate_pos..rate_pos + ctrs.len()).unwrap_or(&[]);
+            rate_pos += ctrs.len();
+            out.push(self.pod_stats(p, pod, ctrs, pod_rate, ctr_rates, now, &roots, ctx)?);
         }
         out.sort_by(|a, b| {
             (&a.pod_ref.namespace, &a.pod_ref.name).cmp(&(&b.pod_ref.namespace, &b.pod_ref.name))
@@ -2021,13 +2033,20 @@ impl SummaryCollector {
         p: &SummaryPod,
         pod: &Raw,
         ctrs: &[Raw],
+        pod_rate: Option<u64>,
+        ctr_rates: &[Option<u64>],
         now: i64,
         roots: &Roots,
         ctx: &CollectCtx,
-        cpu: &dyn Fn(&str, &Raw) -> Option<CpuStats>,
     ) -> Result<PodStats, SummaryError> {
         let full = !ctx.opts().only_cpu_and_memory;
-        let pod_key = format!("pod/{}/{}/{}", p.namespace, p.name, p.uid);
+        let cpu = |rate: Option<u64>, raw: &Raw| {
+            raw.cpu_ns.map(|ns| CpuStats {
+                time: now,
+                usage_nano_cores: rate,
+                usage_core_nano_seconds: Some(ns),
+            })
+        };
         let mut eph = Ephemeral {
             bytes: Some(0),
             inodes: Some(0),
@@ -2035,7 +2054,7 @@ impl SummaryCollector {
         let mut pids_total: Option<u64> = None;
         let mut cgroups: Vec<(String, Vec<u32>)> = Vec::new();
         let mut containers = Vec::with_capacity(p.containers.len());
-        for (c, raw) in p.containers.iter().zip(ctrs) {
+        for (idx, (c, raw)) in p.containers.iter().zip(ctrs).enumerate() {
             // Every container, whether or not it has a log directory.
             ctx.check()?;
             let mut logs = None;
@@ -2051,11 +2070,11 @@ impl SummaryCollector {
                 }
                 logs = Self::container_logs(p, c, roots, now, ctx, &mut eph)?;
             }
-            let key = format!("ctr/{}/{}/{}/{}", p.namespace, p.name, p.uid, c.name);
+            let ctr_rate = ctr_rates.get(idx).copied().flatten();
             containers.push(ContainerStats {
                 name: c.name.clone(),
                 start_time: c.start_time,
-                cpu: cpu(&key, raw),
+                cpu: cpu(ctr_rate, raw),
                 memory: raw.mem.map(|m| m.stats(now, None)),
                 // The writable layer's own usage is not metered: capacity /
                 // availability / inodes of the image filesystem only.
@@ -2082,7 +2101,7 @@ impl SummaryCollector {
             },
             start_time: p.start_time,
             containers,
-            cpu: cpu(&pod_key, pod),
+            cpu: cpu(pod_rate, pod),
             memory: pod.mem.map(|m| m.stats(now, None)),
             network,
             volume,

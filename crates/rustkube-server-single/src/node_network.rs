@@ -43,6 +43,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::net::{IpAddr, Ipv4Addr};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use rk_api_core::Node;
@@ -606,6 +607,30 @@ where
     log::info("node-network", "stopped", "");
 }
 
+/// Strips every `Node` field that [`PeerNode::from_node`] and the informer
+/// cache index do not read (keeping `metadata.name`, `metadata.resource_version`,
+/// `spec.pod_cidr`, `spec.pod_cidrs`, and `status.addresses`).
+fn strip_unused_node_fields(node: &mut NodeObj) {
+    let n = &mut node.0;
+    n.metadata.managed_fields = Vec::new();
+    n.metadata.annotations = None;
+    n.metadata.labels = None;
+    n.metadata.owner_references = Vec::new();
+    n.metadata.finalizers = Vec::new();
+    n.status.images = Vec::new();
+    n.status.conditions = Vec::new();
+    n.status.volumes_in_use = Vec::new();
+    n.status.volumes_attached = Vec::new();
+    n.status.allocatable = None;
+    n.status.capacity = None;
+    n.status.daemon_endpoints = rk_api_core::NodeDaemonEndpoints::default();
+    n.status.node_info = rk_api_core::NodeSystemInfo::default();
+    n.status.config = None;
+    n.status.runtime_handlers = Vec::new();
+    n.status.features = None;
+    n.status.declared_features = Vec::new();
+}
+
 /// One Node watch: `Ok` on shutdown, `Err` when the watch broke.
 #[allow(clippy::cognitive_complexity)]
 async fn watch_once<C>(
@@ -618,12 +643,12 @@ async fn watch_once<C>(
 where
     C: RkClient + Clone + Send + Sync + 'static,
 {
-    let factory = SharedInformerFactory::with_default_config(
-        client.clone(),
-        InformerConfig::new().with_request_context(ctx.clone()),
-    );
+    let inf_cfg = InformerConfig::new()
+        .with_request_context(ctx.clone())
+        .with_strip_managed_fields(true);
+    let factory = SharedInformerFactory::with_default_config(client.clone(), inf_cfg.clone());
     let inf = factory
-        .informer::<NodeObj>()
+        .informer_with_transform::<NodeObj>(inf_cfg, Arc::new(strip_unused_node_fields))
         .map_err(|e| format!("node informer: {e}"))?;
     let mut sub = inf
         .subscribe(
@@ -1231,5 +1256,68 @@ mod tests {
             PeerNode::from_node(&n),
             peer("w", "10.244.1.0/24", Some("192.0.2.11"))
         );
+    }
+
+    #[test]
+    fn node_informer_transform_strips_heavy_fields_and_preserves_peer_node() {
+        let mut n = Node::default();
+        n.metadata.name = "worker-1".to_owned();
+        n.metadata.resource_version = "42".to_owned();
+        n.metadata.managed_fields = vec![rk_api_meta::ManagedFieldsEntry {
+            manager: "kubelet".to_owned(),
+            ..Default::default()
+        }];
+        n.metadata.annotations = Some(BTreeMap::from([("k".to_owned(), "v".to_owned())]));
+        n.metadata.labels = Some(BTreeMap::from([("role".to_owned(), "worker".to_owned())]));
+        n.metadata.owner_references = vec![rk_api_meta::OwnerReference::default()];
+        n.metadata.finalizers = vec!["example.com/keep".to_owned()];
+        n.spec.pod_cidr = "10.244.2.0/24".to_owned();
+        n.spec.pod_cidrs = vec!["10.244.2.0/24".to_owned()];
+        n.status.addresses = vec![rk_api_core::NodeAddress {
+            type_: "InternalIP".to_owned(),
+            address: "192.0.2.21".to_owned(),
+        }];
+        n.status.images = vec![rk_api_core::ContainerImage {
+            names: Some(vec!["registry.k8s.io/pause:3.10".to_owned()]),
+            size_bytes: 123_456,
+        }];
+        n.status.conditions = vec![rk_api_core::NodeCondition {
+            type_: "Ready".to_owned(),
+            status: "True".to_owned(),
+            ..Default::default()
+        }];
+        n.status.volumes_in_use = vec!["kubernetes.io/csi/vol-1".to_owned()];
+        n.status.volumes_attached = vec![rk_api_core::AttachedVolume {
+            name: "kubernetes.io/csi/vol-1".to_owned(),
+            device_path: "/dev/sdb".to_owned(),
+        }];
+        n.status.capacity = Some(BTreeMap::from([(
+            "cpu".to_owned(),
+            rk_api_meta::Quantity::parse("4").expect("quantity"),
+        )]));
+        n.status.allocatable = n.status.capacity.clone();
+        n.status.daemon_endpoints.kubelet_endpoint.port = 10250;
+
+        let mut obj = rk_kubelet::api::Typed(n);
+        strip_unused_node_fields(&mut obj);
+
+        assert_eq!(
+            PeerNode::from_node(&obj.0),
+            peer("worker-1", "10.244.2.0/24", Some("192.0.2.21"))
+        );
+        assert_eq!(obj.0.metadata.resource_version, "42");
+        assert_eq!(obj.0.spec.pod_cidrs, vec!["10.244.2.0/24"]);
+        assert!(obj.0.metadata.managed_fields.is_empty());
+        assert!(obj.0.metadata.annotations.is_none());
+        assert!(obj.0.metadata.labels.is_none());
+        assert!(obj.0.metadata.owner_references.is_empty());
+        assert!(obj.0.metadata.finalizers.is_empty());
+        assert!(obj.0.status.images.is_empty());
+        assert!(obj.0.status.conditions.is_empty());
+        assert!(obj.0.status.volumes_in_use.is_empty());
+        assert!(obj.0.status.volumes_attached.is_empty());
+        assert!(obj.0.status.allocatable.is_none());
+        assert!(obj.0.status.capacity.is_none());
+        assert_eq!(obj.0.status.daemon_endpoints.kubelet_endpoint.port, 0);
     }
 }

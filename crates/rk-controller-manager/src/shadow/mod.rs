@@ -268,7 +268,8 @@ fn scoped<T: ResourceObject, C: RkClient + Clone + 'static>(
         (Some(ns), true) => f.informer_with(
             InformerConfig::default()
                 .with_request_context(cfg.request.clone())
-                .with_scope(NamespaceScope::namespaced(ns.clone())),
+                .with_scope(NamespaceScope::namespaced(ns.clone()))
+                .with_strip_managed_fields(true),
         ),
         _ => f.informer(),
     }
@@ -473,7 +474,9 @@ async fn run_phase<C: RkClient + Clone + 'static>(
 ) -> Result<Phase, ControllerError> {
     let factory = SharedInformerFactory::with_default_config(
         gate.clone(),
-        InformerConfig::default().with_request_context(cfg.request.clone()),
+        InformerConfig::default()
+            .with_request_context(cfg.request.clone())
+            .with_strip_managed_fields(true),
     );
     let inf = ShadowInformers::new(&factory, cfg)?;
     let mut built = build_controllers(gate, &inf, cfg)?;

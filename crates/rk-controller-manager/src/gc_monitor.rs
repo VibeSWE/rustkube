@@ -89,9 +89,13 @@ async fn sleep_or_stop(
 
 /// Decodes an item's metadata and extracts any decodable numeric RV from the
 /// envelope or decoded metadata BEFORE rejecting missing/empty `metadata.uid`.
+///
+/// Strips `labels`, `annotations`, and `managed_fields` before returning:
+/// GC only reads `uid`, `namespace`, `name`, `resource_version`,
+/// `owner_references`, `deletion_timestamp`, and `finalizers`.
 fn decode_meta_and_rv(raw: &RawObject) -> (Option<ObjectMeta>, Option<u64>) {
     let mut rv = raw.resource_version.parse::<u64>().ok();
-    let Ok(meta) = decode_object_meta(&raw.body) else {
+    let Ok(mut meta) = decode_object_meta(&raw.body) else {
         return (None, rv);
     };
     if let Ok(n) = meta.resource_version.parse::<u64>() {
@@ -100,6 +104,9 @@ fn decode_meta_and_rv(raw: &RawObject) -> (Option<ObjectMeta>, Option<u64>) {
     if meta.uid.is_empty() {
         (None, rv)
     } else {
+        meta.labels = None;
+        meta.annotations = None;
+        meta.managed_fields = Vec::new();
         (Some(meta), rv)
     }
 }
@@ -909,6 +916,56 @@ mod tests {
     fn r3_p1_4_uid_less_metadata_is_a_decode_failure() {
         assert!(decode_meta_with_uid(&raw("u1")).is_some());
         assert!(decode_meta_with_uid(&raw("")).is_none());
+    }
+
+    #[test]
+    fn decode_meta_strips_labels_annotations_and_managed_fields() {
+        use rk_api_meta::{ManagedFieldsEntry, OwnerReference, Time};
+
+        let m = PartialObjectMetadata {
+            metadata: ObjectMeta {
+                name: "w".to_owned(),
+                namespace: "ns".to_owned(),
+                uid: "u1".to_owned(),
+                resource_version: "42".to_owned(),
+                labels: Some(BTreeMap::from([("app".to_owned(), "demo".to_owned())])),
+                annotations: Some(BTreeMap::from([("note".to_owned(), "big".to_owned())])),
+                managed_fields: vec![ManagedFieldsEntry {
+                    manager: "kubectl".to_owned(),
+                    ..ManagedFieldsEntry::default()
+                }],
+                owner_references: vec![OwnerReference {
+                    api_version: "v1".to_owned(),
+                    kind: "ConfigMap".to_owned(),
+                    name: "owner".to_owned(),
+                    uid: "u-owner".to_owned(),
+                    block_owner_deletion: Some(true),
+                    ..OwnerReference::default()
+                }],
+                deletion_timestamp: Some(Time::from_unix_seconds(10)),
+                finalizers: vec![crate::gc::FINALIZER_FOREGROUND.to_owned()],
+                ..ObjectMeta::default()
+            },
+            ..PartialObjectMetadata::default()
+        };
+        let Ok(body) = crate::resource::encode_message(&m, ContentFormat::Json) else {
+            panic!("encode failed");
+        };
+        let (meta, rv) = decode_meta_and_rv(&RawObject::from_body(body));
+        assert_eq!(rv, Some(42));
+        let Some(meta) = meta else {
+            panic!("expected decoded metadata");
+        };
+        assert_eq!(meta.uid, "u1");
+        assert_eq!(meta.namespace, "ns");
+        assert_eq!(meta.name, "w");
+        assert_eq!(meta.resource_version, "42");
+        assert_eq!(meta.owner_references.len(), 1);
+        assert!(meta.deletion_timestamp.is_some());
+        assert_eq!(meta.finalizers, vec![crate::gc::FINALIZER_FOREGROUND]);
+        assert!(meta.labels.is_none());
+        assert!(meta.annotations.is_none());
+        assert!(meta.managed_fields.is_empty());
     }
 
     /// R3 P2-4: the gate hook is owned by the returned guard; dropping it

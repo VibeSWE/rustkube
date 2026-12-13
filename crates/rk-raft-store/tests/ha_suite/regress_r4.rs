@@ -326,7 +326,7 @@ fn p1_2_full_ring_with_a_committed_overwrite_recovers_via_a_fenced_reset_snapsho
         Some(52),
         "no fenced reset snapshot"
     );
-    assert!(snapshot_requires_reset(&f.r));
+    assert!(snapshot_requires_reset(&mut f));
     assert!(
         f.queue.is_empty(),
         "the replacement is still stuck behind the ring"
@@ -392,10 +392,10 @@ fn p1_3_snapshot_at_the_recovered_tip_releases_the_whole_recovered_wal() {
     f.pump();
     assert!(f.ring_full >= 2, "the write did not hit RingFull");
     assert_eq!(f.r.latest_snapshot().map(|b| b.index), Some(k));
+    let floor = latest_floor(&mut f);
     assert!(
-        latest_floor(&f.r) >= wal_last,
-        "floor {} keeps the recovered span (end {wal_last})",
-        latest_floor(&f.r)
+        floor >= wal_last,
+        "floor {floor} keeps the recovered span (end {wal_last})"
     );
     assert!(
         f.queue.is_empty(),
@@ -457,7 +457,7 @@ fn p2_5_oversized_legacy_snapshot_never_pins_outbound_transfers() {
     f.pump();
     let big = f.r.latest_snapshot().unwrap().index;
     let cap = 64u64 << 10;
-    assert!(f.r.latest_snapshot().unwrap().bytes.len() as u64 > cap);
+    assert!(f.r.latest_snapshot().unwrap().wire_len > cap);
 
     f.cfg.max_snapshot_file_bytes = cap;
     f.cfg.node.max_snapshot_bytes = cap;
@@ -466,7 +466,7 @@ fn p2_5_oversized_legacy_snapshot_never_pins_outbound_transfers() {
     assert!(f.r.node().is_leader());
     assert_eq!(f.r.latest_snapshot().map(|b| b.index), Some(big));
     assert!(
-        f.r.node().snapshot_source().is_none(),
+        f.r.node().snapshot_source().is_none() && f.r.node().snapshot_source_meta().is_none(),
         "oversized legacy snapshot registered as a send source"
     );
 
@@ -501,10 +501,10 @@ fn p2_5_oversized_legacy_snapshot_never_pins_outbound_transfers() {
     submit(&mut f, 200, Request::Propose(Proposal::Compact(head)));
     f.r.request_snapshot();
     f.pump();
-    let small = f.r.latest_snapshot().unwrap().clone();
-    assert!(small.index > big && small.bytes.len() as u64 <= cap);
+    let small = f.r.latest_snapshot().unwrap();
+    assert!(small.index > big && small.wire_len <= cap);
     assert_eq!(
-        f.r.node().snapshot_source().map(|b| b.index),
+        f.r.node().snapshot_source_meta().map(|b| b.index),
         Some(small.index)
     );
 
@@ -534,7 +534,7 @@ fn p2_5_oversized_legacy_snapshot_never_pins_outbound_transfers() {
     put(&mut f, 300, "/c/1".into(), Bytes::from_static(b"v"));
     f.r.request_snapshot();
     f.pump();
-    let newer = f.r.latest_snapshot().unwrap().clone();
+    let newer = f.r.latest_snapshot().unwrap();
     assert!(newer.index > small.index);
     let mark = f.sent.len();
     f.step(msg(

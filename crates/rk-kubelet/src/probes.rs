@@ -296,30 +296,31 @@ async fn exchange<S: AsyncRead + AsyncWrite + Unpin>(
     s: &mut S,
     url: &ProbeUrl,
     headers: &[v1::HTTPHeader],
+    buf: &mut Vec<u8>,
 ) -> Result<HttpResponse, String> {
     s.write_all(build_request(url, headers).as_bytes())
         .await
         .map_err(|e| format!("write: {e}"))?;
     s.flush().await.map_err(|e| format!("write: {e}"))?;
-    let mut buf = vec![0u8; MAX_HEAD];
-    let mut n = 0;
-    while let Some(slot) = buf.get_mut(n..) {
-        if slot.is_empty() {
+    buf.clear();
+    let mut chunk = [0u8; 1024];
+    while buf.len() < MAX_HEAD {
+        let want = (MAX_HEAD - buf.len()).min(chunk.len());
+        let Some(slot) = chunk.get_mut(..want) else {
             break;
-        }
+        };
         let k = s.read(slot).await.map_err(|e| format!("read: {e}"))?;
         if k == 0 {
             break;
         }
-        n += k;
-        if buf
-            .get(..n)
-            .is_some_and(|b| b.windows(4).any(|w| w == b"\r\n\r\n"))
-        {
+        if let Some(read) = slot.get(..k) {
+            buf.extend_from_slice(read);
+        }
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
             break;
         }
     }
-    let head = String::from_utf8_lossy(buf.get(..n).unwrap_or_default());
+    let head = String::from_utf8_lossy(buf);
     let mut lines = head.split("\r\n");
     let line = lines.next().unwrap_or("");
     let mut parts = line.split_whitespace();
@@ -406,40 +407,44 @@ fn tls_config() -> Result<Arc<ClientConfig>, String> {
     .clone()
 }
 
-/// One HTTP(S) `GET` (no redirect handling).
-///
-/// # Errors
-/// Connect / TLS / I/O / parse failures as text.
-pub async fn http_get(url: &ProbeUrl, headers: &[v1::HTTPHeader]) -> Result<HttpResponse, String> {
+async fn http_get_with_buf(
+    url: &ProbeUrl,
+    headers: &[v1::HTTPHeader],
+    buf: &mut Vec<u8>,
+) -> Result<HttpResponse, String> {
     let mut tcp = TcpStream::connect((url.host.as_str(), url.port))
         .await
         .map_err(|e| format!("dial tcp {}: {e}", url.authority()))?;
     if !url.https {
-        return exchange(&mut tcp, url, headers).await;
+        return exchange(&mut tcp, url, headers, buf).await;
     }
     let name = ServerName::try_from(url.host.clone()).map_err(|e| format!("tls: {e}"))?;
     let mut tls = tokio_rustls::TlsConnector::from(tls_config()?)
         .connect(name, tcp)
         .await
         .map_err(|e| format!("tls: {e}"))?;
-    exchange(&mut tls, url, headers).await
+    exchange(&mut tls, url, headers, buf).await
 }
 
-/// `GET` following same-host redirects (at most [`MAX_HTTP_REQUESTS`]
-/// requests). A redirect to another host is not followed: its 3xx status is
-/// the result, exactly like upstream ("Probe terminated redirects").
+/// One HTTP(S) `GET` (no redirect handling).
 ///
 /// # Errors
-/// Transport failures or too many redirects.
-pub async fn http_get_following(
+/// Connect / TLS / I/O / parse failures as text.
+pub async fn http_get(url: &ProbeUrl, headers: &[v1::HTTPHeader]) -> Result<HttpResponse, String> {
+    let mut buf = Vec::new();
+    http_get_with_buf(url, headers, &mut buf).await
+}
+
+async fn http_get_following_with_buf(
     mut url: ProbeUrl,
     headers: &[v1::HTTPHeader],
+    buf: &mut Vec<u8>,
 ) -> Result<u16, String> {
     let origin = url.host.clone();
     let mut requests = 0usize;
     loop {
         requests += 1;
-        let r = http_get(&url, headers).await?;
+        let r = http_get_with_buf(&url, headers, buf).await?;
         if !(300..400).contains(&r.code) {
             return Ok(r.code);
         }
@@ -456,19 +461,29 @@ pub async fn http_get_following(
     }
 }
 
-async fn run_http(
+/// `GET` following same-host redirects (at most [`MAX_HTTP_REQUESTS`]
+/// requests). A redirect to another host is not followed: its 3xx status is
+/// the result, exactly like upstream ("Probe terminated redirects").
+///
+/// # Errors
+/// Transport failures or too many redirects.
+pub async fn http_get_following(url: ProbeUrl, headers: &[v1::HTTPHeader]) -> Result<u16, String> {
+    let mut buf = Vec::new();
+    http_get_following_with_buf(url, headers, &mut buf).await
+}
+
+fn build_http_url(
     a: &v1::HTTPGetAction,
     c: &v1::Container,
     default_host: &str,
-    timeout: Duration,
-) -> HandlerOutcome {
+) -> Result<ProbeUrl, String> {
     let host = if a.host.is_empty() {
         default_host
     } else {
         a.host.as_str()
     };
     let Some(port) = resolve_port(&a.port, c) else {
-        return HandlerOutcome::fail(format!("invalid port {:?}", a.port.str_value()));
+        return Err(format!("invalid port {:?}", a.port.str_value()));
     };
     let path = if a.path.is_empty() {
         "/".to_owned()
@@ -477,19 +492,41 @@ async fn run_http(
     } else {
         format!("/{}", a.path)
     };
-    let url = ProbeUrl {
+    Ok(ProbeUrl {
         https: a.scheme.eq_ignore_ascii_case("HTTPS"),
         host: host.to_owned(),
         port,
         path,
-    };
+    })
+}
+
+async fn run_http_url(
+    url: ProbeUrl,
+    headers: &[v1::HTTPHeader],
+    timeout: Duration,
+    buf: &mut Vec<u8>,
+) -> HandlerOutcome {
     let shown = url.to_string();
-    match tokio::time::timeout(timeout, http_get_following(url, &a.http_headers)).await {
+    match tokio::time::timeout(timeout, http_get_following_with_buf(url, headers, buf)).await {
         Err(_) => HandlerOutcome::fail(format!("Get \"{shown}\": context deadline exceeded")),
         Ok(Err(e)) => HandlerOutcome::fail(format!("Get \"{shown}\": {e}")),
         Ok(Ok(code)) if (200..400).contains(&code) => HandlerOutcome::ok(),
         Ok(Ok(code)) => HandlerOutcome::fail(format!("HTTP probe failed with statuscode: {code}")),
     }
+}
+
+async fn run_http(
+    a: &v1::HTTPGetAction,
+    c: &v1::Container,
+    default_host: &str,
+    timeout: Duration,
+) -> HandlerOutcome {
+    let url = match build_http_url(a, c, default_host) {
+        Ok(u) => u,
+        Err(msg) => return HandlerOutcome::fail(msg),
+    };
+    let mut buf = Vec::new();
+    run_http_url(url, &a.http_headers, timeout, &mut buf).await
 }
 
 /// `grpc.health.v1.HealthCheckResponse.ServingStatus` names.
@@ -695,12 +732,13 @@ pub async fn grpc_health_check(host: &str, port: u16, service: &str) -> Result<u
     }
 }
 
-async fn run_grpc(a: &v1::GRPCAction, default_host: &str, timeout: Duration) -> HandlerOutcome {
-    let Some(port) = u16::try_from(a.port).ok().filter(|p| *p > 0) else {
-        return HandlerOutcome::fail(format!("invalid port {}", a.port));
-    };
-    let service = a.service.as_deref().unwrap_or("");
-    match tokio::time::timeout(timeout, grpc_health_check(default_host, port, service)).await {
+async fn run_grpc_resolved(
+    host: &str,
+    port: u16,
+    service: &str,
+    timeout: Duration,
+) -> HandlerOutcome {
+    match tokio::time::timeout(timeout, grpc_health_check(host, port, service)).await {
         Err(_) => HandlerOutcome::fail(format!(
             "timeout: health rpc did not complete within {}s",
             timeout.as_secs()
@@ -711,6 +749,22 @@ async fn run_grpc(a: &v1::GRPCAction, default_host: &str, timeout: Duration) -> 
             "service unhealthy (responded with {:?})",
             serving_status_name(v)
         )),
+    }
+}
+
+async fn run_grpc(a: &v1::GRPCAction, default_host: &str, timeout: Duration) -> HandlerOutcome {
+    let Some(port) = u16::try_from(a.port).ok().filter(|p| *p > 0) else {
+        return HandlerOutcome::fail(format!("invalid port {}", a.port));
+    };
+    let service = a.service.as_deref().unwrap_or("");
+    run_grpc_resolved(default_host, port, service, timeout).await
+}
+
+async fn run_tcp_resolved(host: &str, port: u16, timeout: Duration) -> HandlerOutcome {
+    match tokio::time::timeout(timeout, TcpStream::connect((host, port))).await {
+        Err(_) => HandlerOutcome::fail(format!("dial tcp {host}:{port}: i/o timeout")),
+        Ok(Err(e)) => HandlerOutcome::fail(format!("dial tcp {host}:{port}: {e}")),
+        Ok(Ok(_)) => HandlerOutcome::ok(),
     }
 }
 
@@ -728,11 +782,7 @@ async fn run_tcp(
     let Some(port) = resolve_port(&a.port, c) else {
         return HandlerOutcome::fail(format!("invalid port {:?}", a.port.str_value()));
     };
-    match tokio::time::timeout(timeout, TcpStream::connect((host, port))).await {
-        Err(_) => HandlerOutcome::fail(format!("dial tcp {host}:{port}: i/o timeout")),
-        Ok(Err(e)) => HandlerOutcome::fail(format!("dial tcp {host}:{port}: {e}")),
-        Ok(Ok(_)) => HandlerOutcome::ok(),
-    }
+    run_tcp_resolved(host, port, timeout).await
 }
 
 /// Redacted failure of an exec handler: the exit status only.
@@ -826,7 +876,107 @@ pub struct ProbeEvent {
     pub message: String,
 }
 
-type Key = (String, ProbeKind);
+type ProbeSlots = [Option<ProbeState>; 3];
+
+fn slot_get(slots: ProbeSlots, kind: ProbeKind) -> Option<ProbeState> {
+    let [startup, liveness, readiness] = slots;
+    match kind {
+        ProbeKind::Startup => startup,
+        ProbeKind::Liveness => liveness,
+        ProbeKind::Readiness => readiness,
+    }
+}
+
+fn slot_mut(slots: &mut ProbeSlots, kind: ProbeKind) -> &mut Option<ProbeState> {
+    let [startup, liveness, readiness] = slots;
+    match kind {
+        ProbeKind::Startup => startup,
+        ProbeKind::Liveness => liveness,
+        ProbeKind::Readiness => readiness,
+    }
+}
+
+/// Pre-resolved probe action (named container ports resolved once at
+/// [`ProbeManager::start`], so probe workers never retain a full `v1::Container`).
+enum ResolvedHandler {
+    Exec(Vec<String>),
+    Http {
+        url: ProbeUrl,
+        headers: Vec<v1::HTTPHeader>,
+    },
+    Tcp {
+        host: String,
+        port: u16,
+    },
+    Grpc {
+        host: String,
+        port: u16,
+        service: String,
+    },
+    Invalid(String),
+}
+
+impl ResolvedHandler {
+    fn from_probe(p: &v1::ProbeHandler, c: &v1::Container, default_host: &str) -> Self {
+        if let Some(e) = &p.exec {
+            Self::Exec(e.command.clone())
+        } else if let Some(h) = &p.http_get {
+            match build_http_url(h, c, default_host) {
+                Ok(url) => Self::Http {
+                    url,
+                    headers: h.http_headers.clone(),
+                },
+                Err(msg) => Self::Invalid(msg),
+            }
+        } else if let Some(t) = &p.tcp_socket {
+            let host = if t.host.is_empty() {
+                default_host
+            } else {
+                t.host.as_str()
+            };
+            match resolve_port(&t.port, c) {
+                Some(port) => Self::Tcp {
+                    host: host.to_owned(),
+                    port,
+                },
+                None => Self::Invalid(format!("invalid port {:?}", t.port.str_value())),
+            }
+        } else if let Some(g) = &p.grpc {
+            match u16::try_from(g.port).ok().filter(|p| *p > 0) {
+                Some(port) => Self::Grpc {
+                    host: default_host.to_owned(),
+                    port,
+                    service: g.service.clone().unwrap_or_default(),
+                },
+                None => Self::Invalid(format!("invalid port {}", g.port)),
+            }
+        } else {
+            Self::Invalid("probe has no handler".to_owned())
+        }
+    }
+
+    async fn run<R: PodRuntime>(
+        &self,
+        rt: &R,
+        cid: &str,
+        timeout: Duration,
+        http_buf: &mut Vec<u8>,
+    ) -> HandlerOutcome {
+        match self {
+            Self::Exec(cmd) => run_exec(rt, cid, cmd, timeout).await,
+            Self::Http { url, headers } => {
+                run_http_url(url.clone(), headers, timeout, http_buf).await
+            }
+            Self::Tcp { host, port } => run_tcp_resolved(host, *port, timeout).await,
+            Self::Grpc {
+                host,
+                port,
+                service,
+            } => run_grpc_resolved(host, *port, service, timeout).await,
+            Self::Invalid(msg) => HandlerOutcome::fail(msg.clone()),
+        }
+    }
+}
 
 /// Stored probe state.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -842,7 +992,7 @@ pub enum ProbeState {
 /// Probe results + worker registry.
 #[derive(Debug)]
 pub struct ProbeManager {
-    results: Arc<Mutex<HashMap<Key, ProbeState>>>,
+    results: Arc<Mutex<HashMap<String, ProbeSlots>>>,
     workers: Mutex<HashMap<String, Vec<JoinHandle<()>>>>,
     events: mpsc::Sender<ProbeEvent>,
 }
@@ -854,8 +1004,8 @@ pub struct ProbeTarget {
     pub pod_uid: String,
     /// Container id.
     pub container_id: String,
-    /// Container spec.
-    pub container: v1::Container,
+    /// Container name.
+    pub container_name: Arc<str>,
     /// Default host for `httpGet` / `tcpSocket` (pod IP or host IP).
     pub host: String,
     /// Time already elapsed since the container started (adoption).
@@ -883,8 +1033,8 @@ impl ProbeManager {
         self.results
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(&(container_id.to_owned(), kind))
-            .copied()
+            .get(container_id)
+            .and_then(|&slots| slot_get(slots, kind))
     }
 
     /// Current result as a bool (`Pending` = `false`, `None` = no such probe).
@@ -911,9 +1061,11 @@ impl ProbeManager {
     /// `true` when the liveness or startup probe has failed (container must be restarted).
     #[must_use]
     pub fn unhealthy(&self, container_id: &str) -> Option<ProbeKind> {
+        let guard = self.results.lock().unwrap_or_else(PoisonError::into_inner);
+        let slots = *guard.get(container_id)?;
         [ProbeKind::Liveness, ProbeKind::Startup]
             .into_iter()
-            .find(|k| self.state(container_id, *k) == Some(ProbeState::Failure))
+            .find(|&k| slot_get(slots, k) == Some(ProbeState::Failure))
     }
 
     /// `true` if workers are registered for `container_id`.
@@ -926,51 +1078,65 @@ impl ProbeManager {
     }
 
     /// Starts probe workers for a running container (idempotent).
-    pub fn start<R: PodRuntime>(&self, rt: &Arc<R>, target: ProbeTarget) {
+    pub fn start<R: PodRuntime>(
+        &self,
+        rt: &Arc<R>,
+        container: &v1::Container,
+        target: ProbeTarget,
+    ) {
         let mut workers = self.workers.lock().unwrap_or_else(PoisonError::into_inner);
         if workers.contains_key(&target.container_id) {
             return;
         }
-        let mut handles = Vec::new();
-        let c = &target.container;
         let probes = [
-            (ProbeKind::Startup, c.startup_probe.as_deref()),
-            (ProbeKind::Liveness, c.liveness_probe.as_deref()),
-            (ProbeKind::Readiness, c.readiness_probe.as_deref()),
+            (ProbeKind::Startup, container.startup_probe.as_deref()),
+            (ProbeKind::Liveness, container.liveness_probe.as_deref()),
+            (ProbeKind::Readiness, container.readiness_probe.as_deref()),
         ];
-        let has_startup = c.startup_probe.is_some();
-        {
-            let mut res = self.results.lock().unwrap_or_else(PoisonError::into_inner);
-            for (kind, p) in &probes {
-                if p.is_some() {
-                    let seeded = match kind {
-                        ProbeKind::Liveness => true,
-                        ProbeKind::Startup => target.seed_started,
-                        ProbeKind::Readiness => target.seed_ready,
-                    };
-                    let initial = if seeded {
-                        ProbeState::Success
-                    } else {
-                        ProbeState::Pending
-                    };
-                    res.insert((target.container_id.clone(), *kind), initial);
-                }
+        let has_startup = container.startup_probe.is_some();
+        let mut slots: ProbeSlots = [None; 3];
+        let mut any_probe = false;
+        for (kind, p) in &probes {
+            if p.is_some() {
+                any_probe = true;
+                let seeded = match kind {
+                    ProbeKind::Liveness => true,
+                    ProbeKind::Startup => target.seed_started,
+                    ProbeKind::Readiness => target.seed_ready,
+                };
+                *slot_mut(&mut slots, *kind) = Some(if seeded {
+                    ProbeState::Success
+                } else {
+                    ProbeState::Pending
+                });
             }
         }
+        if any_probe {
+            self.results
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .insert(target.container_id.clone(), slots);
+        }
+        let cid = target.container_id.clone();
+        let target = Arc::new(target);
+        let mut handles = Vec::new();
         for (kind, p) in probes {
             let Some(p) = p else { continue };
+            let timing = ProbeTiming::of(p, kind);
+            let handler = ResolvedHandler::from_probe(&p.probe_handler, container, &target.host);
             let w = Worker {
                 rt: Arc::clone(rt),
                 results: Arc::clone(&self.results),
                 events: self.events.clone(),
-                target: target.clone(),
+                target: Arc::clone(&target),
                 kind,
-                probe: p.clone(),
+                timing,
+                handler,
                 has_startup,
             };
             handles.push(tokio::spawn(w.run()));
         }
-        workers.insert(target.container_id, handles);
+        workers.insert(cid, handles);
     }
 
     /// Stops a container's workers and forgets its results.
@@ -988,7 +1154,7 @@ impl ProbeManager {
         self.results
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .retain(|(cid, _), _| cid != container_id);
+            .remove(container_id);
     }
 
     /// Stops every worker (kubelet shutdown; containers keep running).
@@ -1008,11 +1174,12 @@ impl ProbeManager {
 
 struct Worker<R> {
     rt: Arc<R>,
-    results: Arc<Mutex<HashMap<Key, ProbeState>>>,
+    results: Arc<Mutex<HashMap<String, ProbeSlots>>>,
     events: mpsc::Sender<ProbeEvent>,
-    target: ProbeTarget,
+    target: Arc<ProbeTarget>,
     kind: ProbeKind,
-    probe: v1::Probe,
+    timing: ProbeTiming,
+    handler: ResolvedHandler,
     has_startup: bool,
 }
 
@@ -1021,8 +1188,9 @@ impl<R: PodRuntime> Worker<R> {
         self.results
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .get(&(self.target.container_id.clone(), kind))
-            .map(|s| *s == ProbeState::Success)
+            .get(&self.target.container_id)
+            .and_then(|&slots| slot_get(slots, kind))
+            .map(|s| s == ProbeState::Success)
     }
 
     fn set(&self, v: bool) -> bool {
@@ -1032,7 +1200,17 @@ impl<R: PodRuntime> Worker<R> {
             ProbeState::Failure
         };
         let mut r = self.results.lock().unwrap_or_else(PoisonError::into_inner);
-        r.insert((self.target.container_id.clone(), self.kind), state) != Some(state)
+        if let Some(slots) = r.get_mut(&self.target.container_id) {
+            let slot = slot_mut(slots, self.kind);
+            let changed = *slot != Some(state);
+            *slot = Some(state);
+            changed
+        } else {
+            let mut slots = [None; 3];
+            *slot_mut(&mut slots, self.kind) = Some(state);
+            r.insert(self.target.container_id.clone(), slots);
+            true
+        }
     }
 
     fn emit(&self, result: bool, transition: bool, message: String) {
@@ -1043,7 +1221,7 @@ impl<R: PodRuntime> Worker<R> {
             .try_send(ProbeEvent {
                 pod_uid: self.target.pod_uid.clone(),
                 container_id: self.target.container_id.clone(),
-                container_name: self.target.container.name.clone(),
+                container_name: self.target.container_name.as_ref().to_owned(),
                 kind: self.kind,
                 result,
                 transition,
@@ -1058,26 +1236,30 @@ impl<R: PodRuntime> Worker<R> {
         if self.kind == ProbeKind::Startup && self.get(ProbeKind::Startup) == Some(true) {
             return;
         }
-        let timing = ProbeTiming::of(&self.probe, self.kind);
+        let timing = self.timing;
         let delay = timing.initial_delay.saturating_sub(self.target.running_for);
         if !delay.is_zero() {
             tokio::time::sleep(delay).await;
         }
         let (mut succ, mut fail) = (0u32, 0u32);
+        let mut http_buf: Vec<u8> = Vec::new();
         loop {
             let gated = self.kind != ProbeKind::Startup
                 && self.has_startup
                 && self.get(ProbeKind::Startup) != Some(true);
             if !gated {
-                let out = run_probe(
-                    &*self.rt,
-                    &self.target.container_id,
-                    &self.probe.probe_handler,
-                    &self.target.container,
-                    &self.target.host,
-                    timing.timeout,
-                )
-                .await;
+                let out = self
+                    .handler
+                    .run(
+                        &*self.rt,
+                        &self.target.container_id,
+                        timing.timeout,
+                        &mut http_buf,
+                    )
+                    .await;
+                if http_buf.capacity() > MAX_HEAD {
+                    http_buf = Vec::new();
+                }
                 if out.ok {
                     succ = succ.saturating_add(1);
                     fail = 0;

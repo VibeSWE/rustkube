@@ -159,12 +159,21 @@ struct PoolKey {
     bundle: [u8; 32],
 }
 
+/// Maximum idle duration before a pooled HTTP/1.1 webhook connection is
+/// evicted on checkout or insertion sweep (90 s).
+const IDLE_CONN_TTL: Duration = Duration::from_secs(90);
+
+struct IdleSender {
+    sender: Sender,
+    last_used: std::time::Instant,
+}
+
 /// The pooled webhook client.
 pub struct WebhookClient {
     identity: Option<ClientIdentity>,
     allow_loopback: bool,
     configs: Mutex<HashMap<[u8; 32], Arc<rustls::ClientConfig>>>,
-    idle: Mutex<HashMap<PoolKey, Vec<Sender>>>,
+    idle: Mutex<HashMap<PoolKey, Vec<IdleSender>>>,
 }
 
 impl core::fmt::Debug for WebhookClient {
@@ -617,15 +626,21 @@ impl WebhookClient {
     }
 
     fn take_idle_any(&self, addrs: &[SocketAddr], key: &mut PoolKey) -> Option<Sender> {
+        let now = std::time::Instant::now();
         let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
         for &addr in addrs {
             key.addr = addr;
             let Some(list) = idle.get_mut(key) else {
                 continue;
             };
-            while let Some(s) = list.pop() {
-                if !s.is_closed() {
-                    return Some(s);
+            while let Some(entry) = list.pop() {
+                if !entry.sender.is_closed()
+                    && now.saturating_duration_since(entry.last_used) <= IDLE_CONN_TTL
+                {
+                    if list.is_empty() {
+                        idle.remove(key);
+                    }
+                    return Some(entry.sender);
                 }
             }
             idle.remove(key);
@@ -635,27 +650,41 @@ impl WebhookClient {
 
     #[cfg(test)]
     fn has_idle(&self, addr: SocketAddr, server_name: &str, ca_bundle: &[u8]) -> bool {
+        let now = std::time::Instant::now();
         let key = PoolKey {
             addr,
             server_name: server_name.to_owned(),
             bundle: bundle_digest(ca_bundle),
         };
         let idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
-        idle.get(&key)
-            .is_some_and(|list| list.iter().any(|s| !s.is_closed()))
+        idle.get(&key).is_some_and(|list| {
+            list.iter().any(|e| {
+                !e.sender.is_closed() && now.saturating_duration_since(e.last_used) <= IDLE_CONN_TTL
+            })
+        })
     }
 
     fn put_idle(&self, key: PoolKey, s: Sender) {
         if s.is_closed() {
             return;
         }
+        let now = std::time::Instant::now();
         let mut idle = self.idle.lock().unwrap_or_else(PoisonError::into_inner);
+        idle.retain(|_, list| {
+            list.retain(|e| {
+                !e.sender.is_closed() && now.saturating_duration_since(e.last_used) <= IDLE_CONN_TTL
+            });
+            !list.is_empty()
+        });
         if idle.len() >= MAX_IDLE_ENDPOINTS && !idle.contains_key(&key) {
             idle.clear();
         }
         let list = idle.entry(key).or_default();
         if list.len() < MAX_IDLE_PER_ENDPOINT {
-            list.push(s);
+            list.push(IdleSender {
+                sender: s,
+                last_used: now,
+            });
         }
     }
 

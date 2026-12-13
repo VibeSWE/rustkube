@@ -20222,3 +20222,158 @@ fn core_unchanged_node_heartbeat_is_a_noop_and_changes_still_apply() {
     assert_eq!(cycle(&mut c).as_deref(), Some("n1"));
     c.snapshot().verify_indexes().unwrap();
 }
+
+/// Storeless non-Pod informers must:
+/// 1. Drain their entire initial list into `SchedulerCore` before pods are
+///    seeded or the first scheduling cycle runs — even when the initial list
+///    exceeds `subscription_capacity` (`OverflowPolicy::Wait`).
+/// 2. Apply `410 Gone` relist-synthesized tombstone deletes cleanly so vanished
+///    nodes leave `SchedulerCore` immediately.
+#[tokio::test]
+async fn storeless_informers_seed_core_and_handle_relist_deletes() {
+    // Seed 12 nodes (> subscription_capacity = 4); only `n11` carries
+    // `role=special` so `p-initial` can only schedule if every node from the
+    // initial list was drained before the first scheduling cycle.
+    let mut nodes: Vec<Node> = (0..12)
+        .map(|i| {
+            let mut n = node(&format!("n{i:02}"), "4", "8Gi");
+            if i == 11 {
+                n = label_node(n, "role", "special");
+            }
+            n
+        })
+        .collect();
+    // Attach managedFields to verify `strip_managed_fields(true)` runs cleanly.
+    nodes[11]
+        .metadata
+        .managed_fields
+        .push(rk_api_meta::ManagedFieldsEntry {
+            manager: "kubelet".to_owned(),
+            ..rk_api_meta::ManagedFieldsEntry::default()
+        });
+
+    let p_initial = required_node_expr(
+        pod("default", "p-initial", "100m", "64Mi"),
+        "role",
+        "In",
+        &["special"],
+    );
+    let cluster = Cluster::new(&nodes, &[p_initial]);
+
+    let opts = SchedulerOptions {
+        subscription_capacity: 4,
+        ..SchedulerOptions::default()
+    };
+    let (jh, ctl, mut rx) = cluster.start_with(opts, None);
+
+    // `p-initial` must bind directly to `n11` on its first cycle (never
+    // `Unschedulable` due to partial storeless seeding).
+    let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("p-initial must schedule promptly")
+        .expect("observer channel open");
+    assert_eq!(
+        ev,
+        SchedulerEvent::Bound {
+            pod: "default/p-initial".to_owned(),
+            node: "n11".to_owned(),
+        }
+    );
+
+    // Prepare a 410 Gone relist on the storeless Node reflector where `n11`
+    // has disappeared from the API server.
+    let (_w2_handle, w2_stream) = MockWatchStream::pair();
+    cluster.router.nodes.enqueue_watch(w2_stream);
+    let ctx = RequestContext::new(Identity::anonymous());
+    cluster
+        .router
+        .nodes
+        .delete(
+            &ctx,
+            &ObjectRef::cluster(NodeObject::gvr(), "n11"),
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(
+        cluster
+            .node_watch
+            .push_event(ClientWatchEvent::error(Status::failure(
+                410,
+                "Expired",
+                "compacted",
+            )))
+    );
+
+    // Wait for the storeless reflector's relist list call to run.
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while Cluster::calls(&cluster.router.nodes, MockVerb::List, "/nodes") < 2 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "node reflector did not relist after 410 Gone"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    // Give the event loop a moment to apply the synthesized tombstone delete.
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    // A new pod requiring `role=special` must now be Unschedulable because
+    // `n11` was evicted by the storeless relist tombstone.
+    let p_after = required_node_expr(
+        pod("default", "p-after-relist", "100m", "64Mi"),
+        "role",
+        "In",
+        &["special"],
+    );
+    cluster
+        .router
+        .pods
+        .seed_object(
+            &ObjectRef::namespaced(PodObject::gvr(), "default", "p-after-relist"),
+            raw(&PodObject(p_after.clone())),
+        )
+        .unwrap();
+    assert!(
+        cluster
+            .pod_watch
+            .push_event(ClientWatchEvent::Added(raw(&PodObject(p_after))))
+    );
+    let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("p-after-relist outcome")
+        .expect("observer channel open");
+    assert!(
+        matches!(ev, SchedulerEvent::Unschedulable { ref pod, .. } if pod == "default/p-after-relist"),
+        "vanished n11 must be removed on storeless relist; got {ev:?}"
+    );
+
+    // A plain pod still binds cleanly onto a surviving node.
+    let p_plain = pod("default", "p-plain", "100m", "64Mi");
+    cluster
+        .router
+        .pods
+        .seed_object(
+            &ObjectRef::namespaced(PodObject::gvr(), "default", "p-plain"),
+            raw(&PodObject(p_plain.clone())),
+        )
+        .unwrap();
+    assert!(
+        cluster
+            .pod_watch
+            .push_event(ClientWatchEvent::Added(raw(&PodObject(p_plain))))
+    );
+    let ev = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+        .await
+        .expect("p-plain outcome")
+        .expect("observer channel open");
+    assert!(
+        matches!(ev, SchedulerEvent::Bound { ref pod, ref node } if pod == "default/p-plain" && node != "n11"),
+        "expected plain pod to bind to a surviving node, got {ev:?}"
+    );
+
+    ctl.shutdown();
+    let _stats = tokio::time::timeout(Duration::from_secs(5), jh)
+        .await
+        .expect("scheduler shutdown")
+        .unwrap();
+}

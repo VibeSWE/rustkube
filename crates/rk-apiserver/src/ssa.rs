@@ -273,11 +273,77 @@ struct Side<'a> {
     uid: &'a str,
 }
 
+/// Converts a [`serde_json::Value`] directly into [`rk_ssa::smd::Value`]
+/// without serializing to JSON bytes or parsing a [`rk_dyndoc::DynDoc`].
+#[must_use]
+pub(crate) fn from_serde_json(v: &serde_json::Value) -> Value {
+    match v {
+        serde_json::Value::Null => Value::Null,
+        serde_json::Value::Bool(b) => Value::Bool(*b),
+        serde_json::Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                Value::Int(i)
+            } else {
+                Value::Float(n.as_f64().unwrap_or(0.0))
+            }
+        }
+        serde_json::Value::String(s) => Value::Str(s.clone()),
+        serde_json::Value::Array(a) => Value::List(a.iter().map(from_serde_json).collect()),
+        serde_json::Value::Object(m) => Value::Map(
+            m.iter()
+                .map(|(k, v)| (k.clone(), from_serde_json(v)))
+                .collect(),
+        ),
+    }
+}
+
+/// Converts a [`rk_dyndoc::ValueRef`] directly into [`rk_ssa::smd::Value`]
+/// without encoding canonical JSON or re-parsing.
+fn value_ref_to_smd(v: rk_dyndoc::ValueRef<'_>) -> Value {
+    match v.raw() {
+        rk_dyndoc::DynNode::Null => Value::Null,
+        rk_dyndoc::DynNode::Bool(b) => Value::Bool(b),
+        rk_dyndoc::DynNode::Int(i) => Value::Int(i),
+        rk_dyndoc::DynNode::Uint(u) =>
+        {
+            #[allow(clippy::cast_precision_loss)]
+            i64::try_from(u).map_or_else(|_| Value::Float(u as f64), Value::Int)
+        }
+        rk_dyndoc::DynNode::Float(f) => Value::Float(f),
+        rk_dyndoc::DynNode::String(_) => Value::Str(v.as_str().unwrap_or("").to_owned()),
+        rk_dyndoc::DynNode::Array(_) => Value::List(v.array_iter().map(value_ref_to_smd).collect()),
+        rk_dyndoc::DynNode::Object(_) => Value::Map(
+            v.object_entries()
+                .map(|(k, child)| (k.to_owned(), value_ref_to_smd(child)))
+                .collect(),
+        ),
+    }
+}
+
+/// Converts a [`rk_dyndoc::DynDoc`] directly into [`rk_ssa::smd::Value`].
+#[must_use]
+pub(crate) fn from_dyndoc(doc: &rk_dyndoc::DynDoc) -> Value {
+    value_ref_to_smd(doc.root_ref())
+}
+
 /// `FieldManager.UpdateNoErrors` of a non-apply write of `new` over `live`
 /// (`None` on create) by `manager` on subresource `sub`; failures leave
 /// `new` untouched like upstream.
 pub(crate) fn track<K: ApiKind>(
     live: Option<&K>,
+    new: &mut K,
+    manager: &str,
+    sub: &str,
+    now: Time,
+) {
+    track_with_live_doc(live, None, new, manager, sub, now);
+}
+
+/// Like [`track`], reusing an already-parsed `live_doc` (e.g. from PATCH) to
+/// avoid re-encoding `live` to JSON and re-parsing a second time.
+pub(crate) fn track_with_live_doc<K: ApiKind>(
+    live: Option<&K>,
+    live_doc: Option<&rk_dyndoc::DynDoc>,
     new: &mut K,
     manager: &str,
     sub: &str,
@@ -289,9 +355,12 @@ pub(crate) fn track<K: ApiKind>(
     let empty = K::default();
     let cached;
     let (live, lv) = match live {
-        Some(l) => match to_value(l) {
-            Ok(v) => (l, Cow::Owned(v)),
-            Err(_) => return,
+        Some(l) => match live_doc {
+            Some(doc) => (l, Cow::Owned(from_dyndoc(doc))),
+            None => match to_value(l) {
+                Ok(v) => (l, Cow::Owned(v)),
+                Err(_) => return,
+            },
         },
         None => match empty_value::<K>() {
             Ok(v) => {
@@ -556,12 +625,6 @@ pub(crate) struct CrLive<'a> {
     pub uid: &'a str,
 }
 
-fn json_value(v: &serde_json::Value) -> ApiResult<Value> {
-    let bytes = serde_json::to_vec(v)
-        .map_err(|e| ApiError::internal(format!("failed to encode object: {e}")))?;
-    value_of(&bytes)
-}
-
 /// `UpdateNoErrors` of a custom resource write: the new managed fields
 /// (`None` = untouched).
 pub(crate) fn cr_track(
@@ -574,12 +637,11 @@ pub(crate) fn cr_track(
     now: Time,
 ) -> Option<Vec<ManagedFieldsEntry>> {
     let t = cr_target(c, manager, sub, now)?;
-    let empty = serde_json::Value::Object(serde_json::Map::new());
     let (lv, managed, uid) = match live {
-        Some(l) => (json_value(l.obj).ok()?, l.managed, l.uid),
-        None => (json_value(&empty).ok()?, &[][..], ""),
+        Some(l) => (from_serde_json(l.obj), l.managed, l.uid),
+        None => (Value::Map(std::collections::BTreeMap::new()), &[][..], ""),
     };
-    let nv = json_value(new).ok()?;
+    let nv = from_serde_json(new);
     let side = Side {
         value: Cow::Owned(lv),
         managed,
@@ -610,15 +672,14 @@ pub(crate) fn cr_apply(
 ) -> ApiResult<CrApplied> {
     let t = cr_target(c, req.manager, req.sub, req.now)
         .ok_or_else(|| ApiError::internal("no schema for server-side apply"))?;
-    let empty = serde_json::Value::Object(serde_json::Map::new());
     let side = match live {
         Some(l) => Side {
-            value: Cow::Owned(json_value(l.obj)?),
+            value: Cow::Owned(from_serde_json(l.obj)),
             managed: l.managed,
             uid: l.uid,
         },
         None => Side {
-            value: Cow::Owned(json_value(&empty)?),
+            value: Cow::Owned(Value::Map(std::collections::BTreeMap::new())),
             managed: &[],
             uid: "",
         },

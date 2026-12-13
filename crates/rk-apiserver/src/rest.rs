@@ -13,8 +13,12 @@
 //! objects.
 
 use core::task::{Context, Poll};
-use std::sync::Arc;
+use std::collections::{HashMap, VecDeque};
+use std::io::Write as _;
+use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
+
+use bytes::Bytes;
 
 use rk_api_core::Binding;
 use rk_api_meta::schema::Message;
@@ -85,8 +89,12 @@ pub struct RestResponse {
     pub code: u16,
     /// `Content-Type`.
     pub content_type: &'static str,
-    /// Body.
+    /// Owned body buffer (populated by dynamic encoders and legacy callers).
     pub body: Vec<u8>,
+    /// Zero-copy shared body (populated by [`crate::httpcache::serve`] and
+    /// cached discovery endpoints via `Bytes::clone()`). Prefer
+    /// [`Self::body_bytes`] / [`Self::into_bytes`] when reading the body.
+    pub shared_body: Option<bytes::Bytes>,
     /// `Warning` header payloads.
     pub warnings: Vec<String>,
     /// `metadata.resourceVersion` of a returned object (`""` otherwise).
@@ -96,6 +104,44 @@ pub struct RestResponse {
     /// Extra response headers (`ETag`, `Vary`, `Cache-Control`,
     /// `Content-Encoding`, `Location`, `Expires`).
     pub headers: Vec<(&'static str, String)>,
+}
+
+impl RestResponse {
+    /// The response payload bytes, preferring [`Self::shared_body`] when set.
+    #[must_use]
+    pub fn body_bytes(&self) -> &[u8] {
+        self.shared_body.as_deref().unwrap_or(&self.body)
+    }
+
+    /// Byte length of the response payload.
+    #[must_use]
+    pub fn body_len(&self) -> usize {
+        self.body_bytes().len()
+    }
+
+    /// Consumes the response body into [`bytes::Bytes`] without copying.
+    #[must_use]
+    pub fn into_bytes(self) -> bytes::Bytes {
+        self.shared_body
+            .unwrap_or_else(|| bytes::Bytes::from(self.body))
+    }
+
+    /// Takes the response body into [`bytes::Bytes`] without copying, leaving
+    /// `self` empty (so headers/warnings remain readable).
+    #[must_use]
+    pub fn take_bytes(&mut self) -> bytes::Bytes {
+        self.shared_body
+            .take()
+            .unwrap_or_else(|| bytes::Bytes::from(core::mem::take(&mut self.body)))
+    }
+
+    /// Materializes [`Self::shared_body`] into [`Self::body`] for legacy
+    /// callers that read `resp.body` directly.
+    pub(crate) fn materialize_body(&mut self) {
+        if let Some(shared) = self.shared_body.take() {
+            self.body = shared.to_vec();
+        }
+    }
 }
 
 /// One individually encoded list item.
@@ -124,8 +170,13 @@ pub struct RawList {
 pub struct WatchOut {
     /// Event type.
     pub event: EventType,
-    /// Encoded object (`Status` for `ERROR`).
-    pub body: Vec<u8>,
+    /// Encoded object (`Status` for `ERROR`), a zero-copy subslice of
+    /// [`Self::framed`] when pre-framed.
+    pub body: Bytes,
+    /// Pre-framed wire `WatchEvent` (JSON `{"type":…,"object":…}\n` or 4-byte
+    /// length-prefixed protobuf `WatchEvent`), built in one pass via `STAGE`
+    /// and shared across concurrent watchers via O(1) `Bytes::clone()`.
+    pub framed: Bytes,
     /// Object `resourceVersion`.
     pub resource_version: String,
     /// `k8s.io/initial-events-end` bookmark.
@@ -221,6 +272,11 @@ thread_local! {
     /// grows once per thread instead of reallocating while each body grows
     /// (see [`encode_msg`]); never kept above [`STAGE_KEEP_BYTES`].
     static STAGE: core::cell::Cell<Vec<u8>> = const { core::cell::Cell::new(Vec::new()) };
+    /// Small 4 KiB per-thread `BytesMut` slab for small watch frames (`<= 2 KiB`),
+    /// amortizing `malloc` and eliminating the `Vec -> Shared` promotion
+    /// allocation when frames are cloned into [`WatchFrameCache`].
+    static WATCH_SLAB: core::cell::RefCell<Option<bytes::BytesMut>> =
+        const { core::cell::RefCell::new(None) };
 }
 
 /// Largest body copied out of the staging buffer, and largest staging
@@ -895,6 +951,433 @@ fn deleted_status<K: ApiKind>(obj: &K) -> Status {
     }
 }
 
+/// Copies `src` into a `Shared`-ready [`Bytes`], carving small frames
+/// (`<= 2 KiB`) from a 4 KiB per-thread `BytesMut` slab so `Bytes::clone()` /
+/// `Bytes::slice()` incur zero heap allocations.
+fn copy_watch_bytes(src: &[u8]) -> Bytes {
+    const SLAB_BYTES: usize = 4 * 1024;
+    const SLAB_MAX_ITEM: usize = 2 * 1024;
+    if src.len() > SLAB_MAX_ITEM {
+        return Bytes::copy_from_slice(src);
+    }
+    WATCH_SLAB.with(|cell| {
+        let Ok(mut guard) = cell.try_borrow_mut() else {
+            return Bytes::copy_from_slice(src);
+        };
+        let slab = guard.get_or_insert_with(|| bytes::BytesMut::with_capacity(SLAB_BYTES));
+        if slab.capacity() < src.len() {
+            *slab = bytes::BytesMut::with_capacity(SLAB_BYTES);
+        }
+        slab.extend_from_slice(src);
+        slab.split().freeze()
+    })
+}
+
+/// Stages a [`Bytes`] payload using thread-local `STAGE`, carving small frames
+/// from [`WATCH_SLAB`] or transferring ownership without copying when
+/// `> STAGE_KEEP_BYTES`.
+pub(crate) fn stage_to_bytes(staged: Vec<u8>) -> Bytes {
+    if staged.len() > STAGE_KEEP_BYTES {
+        return Bytes::from(staged);
+    }
+    let out = copy_watch_bytes(&staged);
+    restage(staged);
+    out
+}
+
+/// Runs `f` with the thread-local staging buffer and copies out an exact-sized
+/// `Vec<u8>` (or returns the staging buffer directly if `> STAGE_KEEP_BYTES`).
+pub(crate) fn with_stage_vec_infallible(f: impl FnOnce(&mut Vec<u8>)) -> Vec<u8> {
+    let mut staged = STAGE.with(core::cell::Cell::take);
+    staged.clear();
+    staged.reserve(256);
+    f(&mut staged);
+    if staged.len() > STAGE_KEEP_BYTES {
+        return staged;
+    }
+    let out = staged.clone();
+    restage(staged);
+    out
+}
+
+/// Runs `f` with the thread-local staging buffer and copies out an exact-sized
+/// `Vec<u8>` (or returns the staging buffer directly if `> STAGE_KEEP_BYTES`).
+fn with_stage_vec<E>(f: impl FnOnce(&mut Vec<u8>) -> Result<(), E>) -> Result<Vec<u8>, E> {
+    let mut staged = STAGE.with(core::cell::Cell::take);
+    staged.clear();
+    staged.reserve(256);
+    if let Err(e) = f(&mut staged) {
+        restage(staged);
+        return Err(e);
+    }
+    if staged.len() > STAGE_KEEP_BYTES {
+        return Ok(staged);
+    }
+    let out = staged.clone();
+    restage(staged);
+    Ok(out)
+}
+
+fn encode_partial_object<M: Message>(
+    m: &M,
+    format: WireFormat,
+    meta_version: rk_wire::MetaVersion,
+) -> ApiResult<Vec<u8>> {
+    with_stage_vec(|out| {
+        if format == WireFormat::Protobuf {
+            rk_wire::encode_partial_protobuf(m, meta_version, out)
+        } else {
+            rk_wire::encode_partial_json(m, meta_version, out)
+        }
+    })
+    .map_err(|e| ApiError::wire(&e))
+}
+
+fn encode_partial_list<M: Message>(
+    m: &M,
+    format: WireFormat,
+    meta_version: rk_wire::MetaVersion,
+) -> ApiResult<Vec<u8>> {
+    with_stage_vec(|out| {
+        if format == WireFormat::Protobuf {
+            rk_wire::encode_partial_list_protobuf(m, meta_version, out)
+        } else {
+            rk_wire::encode_partial_list_json(m, meta_version, out)
+        }
+    })
+    .map_err(|e| ApiError::wire(&e))
+}
+
+/// Maximum entries in [`WatchFrameCache`].
+const WATCH_FRAME_CACHE_CAPACITY: usize = 512;
+
+/// One pre-framed watch event cached for O(1) zero-copy fanout across
+/// concurrent watchers.
+#[derive(Clone, Debug)]
+pub(crate) struct CachedFrame {
+    pub(crate) framed: Bytes,
+    body_start: u32,
+    body_end: u32,
+}
+
+impl CachedFrame {
+    pub(crate) fn into_watch_out(
+        self,
+        event: EventType,
+        resource_version: String,
+        initial_events_end: bool,
+    ) -> WatchOut {
+        let body = self
+            .framed
+            .slice(self.body_start as usize..self.body_end as usize);
+        WatchOut {
+            event,
+            body,
+            framed: self.framed,
+            resource_version,
+            initial_events_end,
+        }
+    }
+
+    fn from_parts(framed: Bytes, body_start: usize, body_end: usize) -> Option<Self> {
+        Some(Self {
+            framed,
+            body_start: u32::try_from(body_start).ok()?,
+            body_end: u32::try_from(body_end).ok()?,
+        })
+    }
+}
+
+/// Copies a short ASCII identifier (`uid` / version) into a fixed stack array
+/// so watch-cache lookups allocate nothing.
+pub(crate) fn copy_short<const N: usize>(s: &str) -> Option<([u8; N], u8)> {
+    let b = s.as_bytes();
+    if b.is_empty() || b.len() > N {
+        return None;
+    }
+    let mut buf = [0u8; N];
+    buf.get_mut(..b.len())?.copy_from_slice(b);
+    Some((buf, u8::try_from(b.len()).ok()?))
+}
+
+/// Target discriminator for [`WatchCacheKey`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum WatchCacheTarget {
+    Object,
+    Partial(rk_wire::MetaVersion),
+    Table {
+        meta_version: rk_wire::MetaVersion,
+        include_object: IncludeObject,
+        no_headers: bool,
+        now_unix: i64,
+    },
+}
+
+/// Resource + object identity discriminator for [`WatchCacheKey`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum WatchCacheSubject {
+    Builtin {
+        resource: ResourceId,
+        uid: [u8; 40],
+        uid_len: u8,
+        mod_rev: u64,
+    },
+    BuiltinBookmark {
+        resource: ResourceId,
+        rev: u64,
+        initial_events_end: bool,
+    },
+    Crd {
+        crd_uid: [u8; 40],
+        crd_uid_len: u8,
+        ver: [u8; 24],
+        ver_len: u8,
+        obj_uid: [u8; 40],
+        obj_uid_len: u8,
+        mod_rev: u64,
+    },
+    CrdBookmark {
+        crd_uid: [u8; 40],
+        crd_uid_len: u8,
+        ver: [u8; 24],
+        ver_len: u8,
+        rev: u64,
+        initial_events_end: bool,
+    },
+}
+
+/// Exact, collision-free, zero-allocation cache key for a serialized watch
+/// event frame.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct WatchCacheKey {
+    pub(crate) subject: WatchCacheSubject,
+    pub(crate) event: EventType,
+    pub(crate) format: WireFormat,
+    pub(crate) target: WatchCacheTarget,
+}
+
+#[derive(Debug, Default)]
+struct WatchFrameCacheInner {
+    map: HashMap<WatchCacheKey, CachedFrame>,
+    order: VecDeque<WatchCacheKey>,
+}
+
+/// Bounded shared serialization cache per `(resource, object/rev, event,
+/// format, target)` so `N` concurrent watchers receiving the same event clone
+/// one shared [`Bytes`] frame in O(1) with zero re-encoding.
+#[derive(Debug, Default)]
+pub(crate) struct WatchFrameCache {
+    inner: Mutex<WatchFrameCacheInner>,
+}
+
+impl WatchFrameCache {
+    #[must_use]
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    pub(crate) fn get(&self, key: &WatchCacheKey) -> Option<CachedFrame> {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .map
+            .get(key)
+            .cloned()
+    }
+
+    pub(crate) fn insert(&self, key: WatchCacheKey, frame: CachedFrame) {
+        let mut inner = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(slot) = inner.map.get_mut(&key) {
+            *slot = frame;
+            return;
+        }
+        if inner.order.capacity() == 0 {
+            inner.map.reserve(WATCH_FRAME_CACHE_CAPACITY);
+            inner.order.reserve(WATCH_FRAME_CACHE_CAPACITY);
+        }
+        while inner.map.len() >= WATCH_FRAME_CACHE_CAPACITY {
+            let Some(oldest) = inner.order.pop_front() else {
+                break;
+            };
+            inner.map.remove(&oldest);
+        }
+        inner.order.push_back(key);
+        inner.map.insert(key, frame);
+    }
+}
+
+fn push_varint_stack(buf: &mut [u8; 32], n: &mut usize, mut v: u64) -> Option<()> {
+    loop {
+        #[allow(clippy::cast_possible_truncation)]
+        let mut b = (v & 0x7f) as u8;
+        v >>= 7;
+        if v != 0 {
+            b |= 0x80;
+        }
+        *buf.get_mut(*n)? = b;
+        *n += 1;
+        if v == 0 {
+            return Some(());
+        }
+    }
+}
+
+const fn varint_len(mut v: u64) -> usize {
+    let mut n = 1;
+    while v >= 0x80 {
+        v >>= 7;
+        n += 1;
+    }
+    n
+}
+
+/// Builds the exact 4-byte-length-prefixed protobuf `WatchEvent` header
+/// preceding an `obj_len`-byte `k8s\0` object envelope (byte-for-byte
+/// identical to [`rk_wire::write_proto_event_raw`]).
+fn proto_watch_prefix(event: EventType, obj_len: usize) -> Option<([u8; 32], usize)> {
+    let ev = event.as_str().as_bytes();
+    let obj_len_u64 = u64::try_from(obj_len).ok()?;
+    let ev_len_u64 = u64::try_from(ev.len()).ok()?;
+    let raw_ext_len = 1usize
+        .checked_add(varint_len(obj_len_u64))?
+        .checked_add(obj_len)?;
+    let raw_ext_len_u64 = u64::try_from(raw_ext_len).ok()?;
+    let frame_len = (1 + varint_len(ev_len_u64) + ev.len())
+        .checked_add(1 + varint_len(raw_ext_len_u64))?
+        .checked_add(raw_ext_len)?;
+    let frame_len_u32 = u32::try_from(frame_len).ok()?;
+    let mut buf = [0u8; 32];
+    buf.get_mut(..4)?
+        .copy_from_slice(&frame_len_u32.to_be_bytes());
+    let mut n = 4usize;
+    *buf.get_mut(n)? = (1 << 3) | 2;
+    n += 1;
+    push_varint_stack(&mut buf, &mut n, ev_len_u64)?;
+    buf.get_mut(n..n + ev.len())?.copy_from_slice(ev);
+    n += ev.len();
+    *buf.get_mut(n)? = (2 << 3) | 2;
+    n += 1;
+    push_varint_stack(&mut buf, &mut n, raw_ext_len_u64)?;
+    *buf.get_mut(n)? = (1 << 3) | 2;
+    n += 1;
+    push_varint_stack(&mut buf, &mut n, obj_len_u64)?;
+    Some((buf, n))
+}
+
+/// Encodes and frames a JSON `WatchEvent` line `{"type":…,"object":…}\n` in
+/// ONE pass using thread-local `STAGE`.
+pub(crate) fn frame_json_in_stage(
+    event: EventType,
+    encode: impl FnOnce(&mut Vec<u8>) -> ApiResult<()>,
+) -> ApiResult<CachedFrame> {
+    let mut staged = STAGE.with(core::cell::Cell::take);
+    staged.clear();
+    staged.reserve(256);
+    staged.extend_from_slice(b"{\"type\":\"");
+    staged.extend_from_slice(event.as_str().as_bytes());
+    staged.extend_from_slice(b"\",\"object\":");
+    let obj_start = staged.len();
+    if let Err(e) = encode(&mut staged) {
+        restage(staged);
+        return Err(e);
+    }
+    if staged.last() == Some(&b'\n') {
+        staged.pop();
+    }
+    let obj_end = staged.len();
+    staged.extend_from_slice(b"}\n");
+    let framed = stage_to_bytes(staged);
+    CachedFrame::from_parts(framed, obj_start, obj_end)
+        .ok_or_else(|| ApiError::internal("watch frame too large"))
+}
+
+/// Encodes and frames a protobuf `WatchEvent` in ONE exact-sized allocation
+/// using thread-local `STAGE`.
+fn frame_proto_in_stage(
+    event: EventType,
+    encode: impl FnOnce(&mut Vec<u8>) -> ApiResult<()>,
+) -> ApiResult<CachedFrame> {
+    let mut staged = STAGE.with(core::cell::Cell::take);
+    staged.clear();
+    staged.reserve(256);
+    if let Err(e) = encode(&mut staged) {
+        restage(staged);
+        return Err(e);
+    }
+    let Some((prefix, plen)) = proto_watch_prefix(event, staged.len()) else {
+        restage(staged);
+        return Err(ApiError::internal("watch frame too large"));
+    };
+    let total = plen + staged.len();
+    let framed = if total <= 2 * 1024 {
+        WATCH_SLAB.with(|cell| {
+            let Ok(mut guard) = cell.try_borrow_mut() else {
+                let mut out = Vec::with_capacity(total);
+                out.extend_from_slice(prefix.get(..plen).unwrap_or(&[]));
+                out.extend_from_slice(&staged);
+                return Bytes::from(out);
+            };
+            let slab = guard.get_or_insert_with(|| bytes::BytesMut::with_capacity(4 * 1024));
+            if slab.capacity() < total {
+                *slab = bytes::BytesMut::with_capacity(4 * 1024);
+            }
+            slab.extend_from_slice(prefix.get(..plen).unwrap_or(&[]));
+            slab.extend_from_slice(&staged);
+            slab.split().freeze()
+        })
+    } else {
+        let mut out = Vec::with_capacity(total);
+        out.extend_from_slice(prefix.get(..plen).unwrap_or(&[]));
+        out.extend_from_slice(&staged);
+        Bytes::from(out)
+    };
+    restage(staged);
+    let obj_end = framed.len();
+    CachedFrame::from_parts(framed, plen, obj_end)
+        .ok_or_else(|| ApiError::internal("watch frame too large"))
+}
+
+fn frame_msg_in_stage<M: Message>(
+    event: EventType,
+    m: &M,
+    format: WireFormat,
+) -> ApiResult<CachedFrame> {
+    let encode = |out: &mut Vec<u8>| -> ApiResult<()> {
+        SCRATCH
+            .with(|cell| {
+                let mut fresh = ScratchBuf::new();
+                let mut guard = cell.try_borrow_mut();
+                let tmp = guard.as_deref_mut().unwrap_or(&mut fresh);
+                let r = rk_wire::encode(m, format, false, out, tmp);
+                tmp.reset();
+                r
+            })
+            .map_err(|e| ApiError::wire(&e))
+    };
+    if format == WireFormat::Protobuf {
+        frame_proto_in_stage(event, encode)
+    } else {
+        frame_json_in_stage(event, encode)
+    }
+}
+
+fn frame_partial_in_stage<M: Message>(
+    event: EventType,
+    m: &M,
+    meta_version: rk_wire::MetaVersion,
+    format: WireFormat,
+) -> ApiResult<CachedFrame> {
+    if format == WireFormat::Protobuf {
+        frame_proto_in_stage(event, |out| {
+            rk_wire::encode_partial_protobuf(m, meta_version, out).map_err(|e| ApiError::wire(&e))
+        })
+    } else {
+        frame_json_in_stage(event, |out| {
+            rk_wire::encode_partial_json(m, meta_version, out).map_err(|e| ApiError::wire(&e))
+        })
+    }
+}
+
 /// Erases a typed watch into encoded frames in the negotiated target
 /// (object, `Table`, or `PartialObjectMetadata`).
 ///
@@ -909,6 +1392,7 @@ struct ErasedWatch<K, W> {
     target: Target,
     table: TableOptions,
     clock: Arc<dyn Clock>,
+    cache: Arc<WatchFrameCache>,
 }
 
 /// Lifetime of a watch stream from its `timeoutSeconds` (upstream
@@ -975,20 +1459,6 @@ mod watch_timeout_tests {
     }
 }
 
-/// One watch event's encoded object (JSON without its trailing newline), or
-/// the in-stream `ERROR` frame of an encoding failure.
-fn event_body<M: Message>(m: &M, format: WireFormat) -> Result<Vec<u8>, WatchOut> {
-    match encode_msg(m, format, false) {
-        Ok(mut body) => {
-            if format == WireFormat::Json && body.last() == Some(&b'\n') {
-                body.pop();
-            }
-            Ok(body)
-        }
-        Err(e) => Err(error_out(&e)),
-    }
-}
-
 fn encode_event<M: Message>(
     event: EventType,
     m: &M,
@@ -996,36 +1466,113 @@ fn encode_event<M: Message>(
     end: bool,
     format: WireFormat,
 ) -> WatchOut {
-    match event_body(m, format) {
-        Ok(body) => WatchOut {
-            event,
-            body,
-            resource_version: rv,
-            initial_events_end: end,
+    match frame_msg_in_stage(event, m, format) {
+        Ok(frame) => frame.into_watch_out(event, rv, end),
+        Err(e) => error_out_in(&e, format),
+    }
+}
+
+pub(crate) fn error_out_in(e: &ApiError, format: WireFormat) -> WatchOut {
+    match frame_msg_in_stage(EventType::Error, e.status(), format) {
+        Ok(frame) => frame.into_watch_out(EventType::Error, String::new(), false),
+        Err(_) => WatchOut {
+            event: EventType::Error,
+            body: Bytes::new(),
+            framed: Bytes::new(),
+            resource_version: String::new(),
+            initial_events_end: false,
         },
-        Err(out) => out,
     }
 }
 
 pub(crate) fn error_out(e: &ApiError) -> WatchOut {
-    WatchOut {
-        event: EventType::Error,
-        body: encode_msg(e.status(), WireFormat::Json, false).unwrap_or_default(),
-        resource_version: String::new(),
-        initial_events_end: false,
-    }
+    error_out_in(e, WireFormat::Json)
 }
 
 impl<K: ApiKind, W: WatchCursor> ErasedWatch<K, W> {
-    /// Encodes `o` in the negotiated target. `o` is the event's own (owned)
+    /// Encodes `o` in the negotiated target using single-pass `STAGE` framing
+    /// and the shared [`WatchFrameCache`]. `o` is the event's own (owned)
     /// object: once encoded, its `resourceVersion` String moves into the
     /// frame instead of being cloned.
     fn encode_obj(&mut self, event: EventType, o: &mut K, bookmark: bool, end: bool) -> WatchOut {
         let f = self.format;
-        let body = match self.target {
-            Target::Object => event_body(&*o, f),
+        let now_unix = if self.target == Target::Table {
+            let now = self.clock.now().unix_seconds();
+            self.table.now_unix = now;
+            now
+        } else {
+            0
+        };
+        let table_no_headers = self.table.no_headers;
+        let table_include = if bookmark && end && self.table.include_object == IncludeObject::None {
+            IncludeObject::Metadata
+        } else {
+            self.table.include_object
+        };
+        let cache_target = match self.target {
+            Target::Object => WatchCacheTarget::Object,
+            Target::PartialObjectMetadata | Target::PartialObjectMetadataList => {
+                WatchCacheTarget::Partial(self.table.meta_version)
+            }
+            Target::Table => WatchCacheTarget::Table {
+                meta_version: self.table.meta_version,
+                include_object: table_include,
+                no_headers: table_no_headers,
+                now_unix,
+            },
+        };
+        let cache_key = if bookmark {
+            o.meta()
+                .resource_version
+                .parse::<u64>()
+                .ok()
+                .map(|rev| WatchCacheKey {
+                    subject: WatchCacheSubject::BuiltinBookmark {
+                        resource: K::DEF.id,
+                        rev,
+                        initial_events_end: end,
+                    },
+                    event,
+                    format: f,
+                    target: cache_target,
+                })
+        } else if event != EventType::Error {
+            o.meta()
+                .resource_version
+                .parse::<u64>()
+                .ok()
+                .and_then(|mod_rev| {
+                    let (uid, uid_len) = copy_short::<40>(&o.meta().uid)?;
+                    Some(WatchCacheKey {
+                        subject: WatchCacheSubject::Builtin {
+                            resource: K::DEF.id,
+                            uid,
+                            uid_len,
+                            mod_rev,
+                        },
+                        event,
+                        format: f,
+                        target: cache_target,
+                    })
+                })
+        } else {
+            None
+        };
+        if let Some(key) = cache_key {
+            if let Some(hit) = self.cache.get(&key) {
+                if self.target == Target::Table {
+                    self.table.no_headers = true;
+                }
+                return hit.into_watch_out(
+                    event,
+                    core::mem::take(&mut o.meta_mut().resource_version),
+                    end,
+                );
+            }
+        }
+        let frame = match self.target {
+            Target::Object => frame_msg_in_stage(event, &*o, f),
             Target::Table => {
-                self.table.now_unix = self.clock.now().unix_seconds();
                 let t = if bookmark {
                     // Upstream `asTable` converts the bookmark object itself:
                     // one row whose object is the bookmark's
@@ -1037,44 +1584,34 @@ impl<K: ApiKind, W: WatchCursor> ErasedWatch<K, W> {
                         ..ListMeta::default()
                     };
                     let mut opts = self.table;
-                    if end && opts.include_object == IncludeObject::None {
-                        opts.include_object = IncludeObject::Metadata;
-                    }
+                    opts.include_object = table_include;
                     K::table(core::slice::from_ref(&*o), Some(&meta), &opts)
                 } else {
                     K::table(core::slice::from_ref(&*o), None, &self.table)
                 };
-                let body = match t {
-                    Ok(t) => event_body(&t, f),
-                    Err(e) => return error_out(&ApiError::wire(&e)),
+                let framed = match t {
+                    Ok(t) => frame_msg_in_stage(event, &t, f),
+                    Err(e) => return error_out_in(&ApiError::wire(&e), f),
                 };
                 self.table.no_headers = true;
-                body
+                framed
             }
             Target::PartialObjectMetadata | Target::PartialObjectMetadataList => {
-                let mut body = Vec::new();
-                let r = if f == WireFormat::Protobuf {
-                    rk_wire::encode_partial_protobuf(&*o, self.table.meta_version, &mut body)
-                } else {
-                    rk_wire::encode_partial_json(&*o, self.table.meta_version, &mut body)
-                };
-                if let Err(e) = r {
-                    return error_out(&ApiError::wire(&e));
-                }
-                if f == WireFormat::Json && body.last() == Some(&b'\n') {
-                    body.pop();
-                }
-                Ok(body)
+                frame_partial_in_stage(event, &*o, self.table.meta_version, f)
             }
         };
-        match body {
-            Ok(body) => WatchOut {
-                event,
-                body,
-                resource_version: core::mem::take(&mut o.meta_mut().resource_version),
-                initial_events_end: end,
-            },
-            Err(out) => out,
+        match frame {
+            Ok(framed) => {
+                if let Some(key) = cache_key {
+                    self.cache.insert(key, framed.clone());
+                }
+                framed.into_watch_out(
+                    event,
+                    core::mem::take(&mut o.meta_mut().resource_version),
+                    end,
+                )
+            }
+            Err(e) => error_out_in(&e, f),
         }
     }
 
@@ -1447,14 +1984,26 @@ where
 
     /// Serves one request.
     pub async fn handle(&self, req: &RestRequest<'_>) -> RestReply {
-        self.handle_with_method_inner(req.method.as_str(), req, false)
+        self.handle_with_method_inner(req.method.as_str(), req, false, false)
             .await
     }
 
     /// Serves one request while preserving the original raw HTTP method token
     /// for non-resource authorization (`requestinfo.go:132`).
     pub async fn handle_with_method(&self, raw_method: &str, req: &RestRequest<'_>) -> RestReply {
-        self.handle_with_method_inner(raw_method, req, false).await
+        self.handle_with_method_inner(raw_method, req, false, false)
+            .await
+    }
+
+    /// Zero-copy counterpart of [`Self::handle_with_method`], leaving cached
+    /// response bodies in [`RestResponse::shared_body`].
+    pub async fn handle_with_method_shared(
+        &self,
+        raw_method: &str,
+        req: &RestRequest<'_>,
+    ) -> RestReply {
+        self.handle_with_method_inner(raw_method, req, false, true)
+            .await
     }
 
     /// Like [`Self::handle_with_method`], for callers (`https.rs`) that have
@@ -1464,7 +2013,19 @@ where
         raw_method: &str,
         req: &RestRequest<'_>,
     ) -> RestReply {
-        self.handle_with_method_inner(raw_method, req, true).await
+        self.handle_with_method_inner(raw_method, req, true, false)
+            .await
+    }
+
+    /// Zero-copy counterpart of [`Self::handle_preauthorized_with_method`],
+    /// leaving cached response bodies in [`RestResponse::shared_body`].
+    pub async fn handle_preauthorized_with_method_shared(
+        &self,
+        raw_method: &str,
+        req: &RestRequest<'_>,
+    ) -> RestReply {
+        self.handle_with_method_inner(raw_method, req, true, true)
+            .await
     }
 
     async fn handle_with_method_inner(
@@ -1472,6 +2033,7 @@ where
         raw_method: &str,
         req: &RestRequest<'_>,
         pre_authorized: bool,
+        zero_copy_body: bool,
     ) -> RestReply {
         let mut scratch = UrlScratch::new();
         let res =
@@ -1520,6 +2082,9 @@ where
         if !req.raw_items {
             if let RestReply::Response(resp) = &mut reply {
                 maybe_compress_response(resp, req.accept_encoding, req.accept);
+                if !zero_copy_body {
+                    resp.materialize_body();
+                }
             }
         }
         reply
@@ -1795,22 +2360,91 @@ where
             None => negotiate(req.accept, EndpointKind::Other)?,
         };
         let pretty = n.pretty() || info.query.pretty();
-        let mut reply = match (info.api_prefix, info.api_group, info.api_version) {
-            ("api", _, "") => message_reply(n, pretty, 200, &discovery::api_versions_of(&snap)),
-            ("api", _, v) => {
-                message_reply(n, pretty, 200, &discovery::resource_list_of(&snap, "", v)?)
-            }
-            ("apis", "", _) => message_reply(n, pretty, 200, &discovery::group_list_of(&snap)),
-            ("apis", g, "") => message_reply(n, pretty, 200, &discovery::group_of(&snap, g)?),
-            ("apis", g, v) => {
-                message_reply(n, pretty, 200, &discovery::resource_list_of(&snap, g, v)?)
-            }
-            _ => Err(ApiError::route_not_found()),
-        }?;
+        let mut reply = if !pretty {
+            self.cached_legacy_discovery(&snap, info, n)?
+        } else {
+            match (info.api_prefix, info.api_group, info.api_version) {
+                ("api", _, "") => message_reply(n, pretty, 200, &discovery::api_versions_of(&snap)),
+                ("api", _, v) => {
+                    message_reply(n, pretty, 200, &discovery::resource_list_of(&snap, "", v)?)
+                }
+                ("apis", "", _) => message_reply(n, pretty, 200, &discovery::group_list_of(&snap)),
+                ("apis", g, "") => message_reply(n, pretty, 200, &discovery::group_of(&snap, g)?),
+                ("apis", g, v) => {
+                    message_reply(n, pretty, 200, &discovery::resource_list_of(&snap, g, v)?)
+                }
+                _ => Err(ApiError::route_not_found()),
+            }?
+        };
         if let RestReply::Response(r) = &mut reply {
             r.headers.push(("Vary", "Accept".to_owned()));
         }
         Ok(reply)
+    }
+
+    /// Serves non-pretty legacy discovery (`/api`, `/api/v1`, `/apis`,
+    /// `/apis/{g}`, `/apis/{g}/{v}`) from `snap.caches.legacy_discovery`,
+    /// encoding once per snapshot and sharing via O(1) `Bytes::clone()`.
+    fn cached_legacy_discovery(
+        &self,
+        snap: &crate::catalog::CatalogSnapshot,
+        info: &RequestInfo<'_>,
+        n: Negotiated,
+    ) -> ApiResult<RestReply> {
+        use crate::catalog::LegacyDiscoveryKey;
+        let key = match (info.api_prefix, info.api_group, info.api_version) {
+            ("api", _, "") => LegacyDiscoveryKey::ApiRoot(n.format),
+            ("api", _, v) => {
+                LegacyDiscoveryKey::ResourceList(String::new(), v.to_owned(), n.format)
+            }
+            ("apis", "", _) => LegacyDiscoveryKey::ApisRoot(n.format),
+            ("apis", g, "") => LegacyDiscoveryKey::Group(g.to_owned(), n.format),
+            ("apis", g, v) => {
+                LegacyDiscoveryKey::ResourceList(g.to_owned(), v.to_owned(), n.format)
+            }
+            _ => return Err(ApiError::route_not_found()),
+        };
+        let cached = snap
+            .caches
+            .legacy_discovery
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .get(&key)
+            .cloned();
+        let bytes = match cached {
+            Some(b) => b,
+            None => {
+                let raw = match &key {
+                    LegacyDiscoveryKey::ApiRoot(fmt) => {
+                        encode_msg(&discovery::api_versions_of(snap), *fmt, false)?
+                    }
+                    LegacyDiscoveryKey::ApisRoot(fmt) => {
+                        encode_msg(&discovery::group_list_of(snap), *fmt, false)?
+                    }
+                    LegacyDiscoveryKey::Group(g, fmt) => {
+                        encode_msg(&discovery::group_of(snap, g)?, *fmt, false)?
+                    }
+                    LegacyDiscoveryKey::ResourceList(g, v, fmt) => {
+                        encode_msg(&discovery::resource_list_of(snap, g, v)?, *fmt, false)?
+                    }
+                };
+                let b = bytes::Bytes::from(raw);
+                snap.caches
+                    .legacy_discovery
+                    .write()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .entry(key)
+                    .or_insert_with(|| b.clone());
+                b
+            }
+        };
+        Ok(RestReply::Response(RestResponse {
+            code: 200,
+            content_type: n.content_type(),
+            shared_body: Some(bytes),
+            headers: vec![("Cache-Control", "no-cache, private".to_owned())],
+            ..RestResponse::default()
+        }))
     }
 
     /// Authorizes a routed resource request (`server/config.go:1040`,
@@ -1928,12 +2562,17 @@ where
                 return Ok(RestReply::Response(resp));
             }
         }
+        let manager = if matches!(verb, Verb::Create | Verb::Update | Verb::Patch) {
+            manager_or_user_agent(info.query.field_manager, req.user_agent)
+        } else {
+            String::new()
+        };
         let call = Call {
             info,
             req,
             ns: if def.namespaced { info.namespace } else { "" },
             verb,
-            manager: manager_or_user_agent(info.query.field_manager, req.user_agent),
+            manager,
         };
         let is_api_service_write = def.id == ResourceId::ApiServices
             && !matches!(verb, Verb::Get | Verb::List | Verb::Watch)
@@ -2221,16 +2860,7 @@ where
                     .map_err(|e| ApiError::wire(&e))?;
                 encode_msg(&t, n.format, pretty)?
             }
-            Target::PartialObjectMetadata => {
-                let mut out = Vec::new();
-                let r = if n.format == WireFormat::Protobuf {
-                    rk_wire::encode_partial_protobuf(obj, n.meta_version, &mut out)
-                } else {
-                    rk_wire::encode_partial_json(obj, n.meta_version, &mut out)
-                };
-                r.map_err(|e| ApiError::wire(&e))?;
-                out
-            }
+            Target::PartialObjectMetadata => encode_partial_object(obj, n.format, n.meta_version)?,
             // Upstream `endpoints/handlers/response.go:438`.
             Target::PartialObjectMetadataList => {
                 return Err(ApiError::not_acceptable(format!(
@@ -2244,6 +2874,7 @@ where
             code,
             content_type: n.content_type(),
             body,
+            shared_body: None,
             warnings,
             resource_version: obj.meta().resource_version.clone(),
             is_status: false,
@@ -2275,6 +2906,44 @@ where
             }));
         }
         let pretty = c.pretty(n);
+        let large_enc = crate::httpcache::negotiate_encoding(
+            c.req.accept_encoding,
+            crate::httpcache::GZIP_MIN_BYTES,
+            true,
+        );
+        if !pretty
+            && items.len() > 64
+            && n.format == WireFormat::Json
+            && matches!(n.target, Target::Object | Target::PartialObjectMetadataList)
+            && matches!(
+                large_enc,
+                Some(
+                    crate::httpcache::ContentEncoding::Gzip
+                        | crate::httpcache::ContentEncoding::Zstd
+                )
+            )
+        {
+            let can_identity =
+                crate::httpcache::encoding_qualities(c.req.accept_encoding).identity > 0.0;
+            let target_enc = large_enc.unwrap_or(crate::httpcache::ContentEncoding::Gzip);
+            if let Some((body, encoded)) =
+                stream_json_list_compressed(&meta, &items, n, target_enc, can_identity)?
+            {
+                let mut headers = Vec::with_capacity(3);
+                headers.push(("Cache-Control", "no-cache, private".to_owned()));
+                if let Some(ce) = encoded.header_value() {
+                    headers.push(("Content-Encoding", ce.to_owned()));
+                    headers.push(("Vary", "Accept-Encoding".to_owned()));
+                }
+                return Ok(RestReply::Response(RestResponse {
+                    code: 200,
+                    content_type: n.content_type(),
+                    body,
+                    headers,
+                    ..RestResponse::default()
+                }));
+            }
+        }
         let body = match n.target {
             Target::Object => encode_msg(&K::new_list(meta, items), n.format, pretty)?,
             Target::Table => {
@@ -2293,14 +2962,7 @@ where
             }
             Target::PartialObjectMetadataList => {
                 let list = K::new_list(meta, items);
-                let mut out = Vec::new();
-                let r = if n.format == WireFormat::Protobuf {
-                    rk_wire::encode_partial_list_protobuf(&list, n.meta_version, &mut out)
-                } else {
-                    rk_wire::encode_partial_list_json(&list, n.meta_version, &mut out)
-                };
-                r.map_err(|e| ApiError::wire(&e))?;
-                out
+                encode_partial_list(&list, n.format, n.meta_version)?
             }
         };
         Ok(RestReply::Response(RestResponse {
@@ -2344,6 +3006,7 @@ where
                 target: n.target,
                 table,
                 clock: Arc::clone(&self.clock),
+                cache: Arc::clone(&self.watch_cache),
             }),
             timeout,
             warnings: Vec::new(),
@@ -2449,7 +3112,8 @@ where
             cur.stamp_type_meta();
             let read_rev = entry.mod_rev;
             let cur_json = encode_msg(&cur, WireFormat::Json, false)?;
-            let (raw, mut warnings) = patch::apply::<K>(kind, &cur_json, c.req.body, fv)?;
+            let (cur_doc, raw, mut warnings) =
+                patch::apply_with_cur_doc::<K>(kind, &cur_json, c.req.body, fv)?;
             let mut new: K = decode_patched_kind(kind, &raw, c.req.body, &opts, &mut warnings)?;
             new.apply_defaults();
             if let Err(e) = new.check_incoming() {
@@ -2478,7 +3142,14 @@ where
             // create-on-update if the object is concurrently deleted.
             new.meta_mut().resource_version = rv_string(read_rev);
             match self
-                .update_with_warnings::<K>(ns, c.name(), new, mode, &c.write_opts())
+                .update_with_warnings_live::<K>(
+                    ns,
+                    c.name(),
+                    new,
+                    mode,
+                    &c.write_opts(),
+                    Some((&cur_doc, read_rev)),
+                )
                 .await
             {
                 Err(e) if e.code() == 409 && e.is_storage_race() => {}
@@ -2744,6 +3415,174 @@ fn unacceptable_encoding_response(accept_encoding: &str, accept: &str) -> Option
 /// Discovery / OpenAPI responses served via [`crate::httpcache::serve`]
 /// already carry `ETag` and handle their own compression + `Vary` + ETag
 /// suffix, so they are left untouched here.
+/// Threshold-buffered streaming compression sink for large JSON LIST responses:
+/// buffers up to the negotiated coding threshold (`ZSTD_MIN_BYTES` or
+/// `GZIP_MIN_BYTES`) when identity is acceptable, and switches transparently
+/// to a streaming compressor once the threshold is crossed (or immediately
+/// when `!can_identity`) so a multi-MB LIST never materializes a giant
+/// uncompressed `Vec<u8>`.
+enum ListCompressSink {
+    Plain {
+        buf: Vec<u8>,
+        target: crate::httpcache::ContentEncoding,
+        threshold: usize,
+    },
+    Gzip(flate2::write::GzEncoder<Vec<u8>>),
+    Zstd(Box<zstd::stream::write::Encoder<'static, Vec<u8>>>),
+}
+
+impl ListCompressSink {
+    fn new(target: crate::httpcache::ContentEncoding, can_identity: bool) -> ApiResult<Self> {
+        let threshold = match target {
+            crate::httpcache::ContentEncoding::Zstd => crate::httpcache::ZSTD_MIN_BYTES,
+            crate::httpcache::ContentEncoding::Gzip => crate::httpcache::GZIP_MIN_BYTES,
+            crate::httpcache::ContentEncoding::Identity => usize::MAX,
+        };
+        if can_identity || target == crate::httpcache::ContentEncoding::Identity {
+            return Ok(Self::Plain {
+                buf: Vec::with_capacity(16 * 1024),
+                target,
+                threshold,
+            });
+        }
+        Self::start_compressed(target)
+    }
+
+    fn start_compressed(target: crate::httpcache::ContentEncoding) -> ApiResult<Self> {
+        match target {
+            crate::httpcache::ContentEncoding::Gzip => {
+                Ok(Self::Gzip(flate2::write::GzEncoder::new(
+                    Vec::with_capacity(32 * 1024),
+                    flate2::Compression::default(),
+                )))
+            }
+            crate::httpcache::ContentEncoding::Zstd => {
+                let enc = zstd::stream::write::Encoder::new(
+                    Vec::with_capacity(32 * 1024),
+                    crate::httpcache::ZSTD_LEVEL,
+                )
+                .map_err(|e| ApiError::internal(format!("zstd list init: {e}")))?;
+                Ok(Self::Zstd(Box::new(enc)))
+            }
+            crate::httpcache::ContentEncoding::Identity => Ok(Self::Plain {
+                buf: Vec::with_capacity(16 * 1024),
+                target,
+                threshold: usize::MAX,
+            }),
+        }
+    }
+
+    fn write(&mut self, bytes: &[u8]) -> ApiResult<()> {
+        match self {
+            Self::Plain {
+                buf,
+                target,
+                threshold,
+            } => {
+                if buf.len().saturating_add(bytes.len()) >= *threshold {
+                    let prefix = core::mem::take(buf);
+                    let mut next = Self::start_compressed(*target)?;
+                    next.write(&prefix)?;
+                    next.write(bytes)?;
+                    *self = next;
+                } else {
+                    buf.extend_from_slice(bytes);
+                }
+            }
+            Self::Gzip(gz) => {
+                gz.write_all(bytes)
+                    .map_err(|e| ApiError::internal(format!("gzip list: {e}")))?;
+            }
+            Self::Zstd(zs) => {
+                zs.write_all(bytes)
+                    .map_err(|e| ApiError::internal(format!("zstd list: {e}")))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn finish(self) -> ApiResult<(Vec<u8>, crate::httpcache::ContentEncoding)> {
+        match self {
+            Self::Plain { buf, .. } => Ok((buf, crate::httpcache::ContentEncoding::Identity)),
+            Self::Gzip(gz) => gz
+                .finish()
+                .map(|b| (b, crate::httpcache::ContentEncoding::Gzip))
+                .map_err(|e| ApiError::internal(format!("gzip list finish: {e}"))),
+            Self::Zstd(zs) => zs
+                .finish()
+                .map(|b| (b, crate::httpcache::ContentEncoding::Zstd))
+                .map_err(|e| ApiError::internal(format!("zstd list finish: {e}"))),
+        }
+    }
+}
+
+/// Streams a large JSON `<Kind>List` or `PartialObjectMetadataList` directly
+/// into [`ListCompressSink`] one item at a time using thread-local `STAGE`.
+fn stream_json_list_compressed<K: ApiKind>(
+    meta: &ListMeta,
+    items: &[K],
+    n: Negotiated,
+    target_enc: crate::httpcache::ContentEncoding,
+    can_identity: bool,
+) -> ApiResult<Option<(Vec<u8>, crate::httpcache::ContentEncoding)>> {
+    let empty_list = K::new_list(meta.clone(), Vec::new());
+    let (prefix_bytes, suffix_bytes): (Vec<u8>, &[u8]) = match n.target {
+        Target::Object => {
+            let hdr = encode_msg(&empty_list, WireFormat::Json, false)?;
+            if let Some(p) = hdr.strip_suffix(b"]}\n") {
+                (p.to_vec(), b"]}\n")
+            } else if let Some(p) = hdr.strip_suffix(b"]}") {
+                (p.to_vec(), b"]}")
+            } else {
+                return Ok(None);
+            }
+        }
+        Target::PartialObjectMetadataList => {
+            let hdr = encode_partial_list(&empty_list, WireFormat::Json, n.meta_version)?;
+            if let Some(p) = hdr.strip_suffix(b"null}\n") {
+                let mut out = Vec::with_capacity(p.len() + 1);
+                out.extend_from_slice(p);
+                out.push(b'[');
+                (out, b"]}\n")
+            } else if let Some(p) = hdr.strip_suffix(b"null}") {
+                let mut out = Vec::with_capacity(p.len() + 1);
+                out.extend_from_slice(p);
+                out.push(b'[');
+                (out, b"]}")
+            } else {
+                return Ok(None);
+            }
+        }
+        _ => return Ok(None),
+    };
+    let is_partial = n.target == Target::PartialObjectMetadataList;
+    let mut sink = ListCompressSink::new(target_enc, can_identity)?;
+    sink.write(&prefix_bytes)?;
+    let mut staged = STAGE.with(core::cell::Cell::take);
+    for (i, item) in items.iter().enumerate() {
+        staged.clear();
+        if i > 0 {
+            staged.push(b',');
+        }
+        let enc = if is_partial {
+            rk_wire::encode_partial_json(item, n.meta_version, &mut staged)
+        } else {
+            rk_wire::encode_json(item, &mut staged)
+        };
+        if let Err(e) = enc {
+            restage(staged);
+            return Err(ApiError::wire(&e));
+        }
+        if let Err(e) = sink.write(&staged) {
+            restage(staged);
+            return Err(e);
+        }
+    }
+    restage(staged);
+    sink.write(suffix_bytes)?;
+    sink.finish().map(Some)
+}
+
 fn maybe_compress_response(resp: &mut RestResponse, accept_encoding: &str, accept: &str) {
     if resp.code == 304
         || resp.code == 204
@@ -2753,7 +3592,7 @@ fn maybe_compress_response(resp: &mut RestResponse, accept_encoding: &str, accep
     {
         return;
     }
-    let Some(enc) = crate::httpcache::negotiate_encoding(accept_encoding, resp.body.len(), true)
+    let Some(enc) = crate::httpcache::negotiate_encoding(accept_encoding, resp.body_len(), true)
     else {
         if resp.code == 406 && resp.is_status && vary_has_accept_encoding(resp) {
             return;
@@ -2763,17 +3602,21 @@ fn maybe_compress_response(resp: &mut RestResponse, accept_encoding: &str, accep
     };
     match enc {
         crate::httpcache::ContentEncoding::Zstd => {
-            resp.body = crate::httpcache::zstd_compress(&resp.body);
+            let compressed = crate::httpcache::zstd_compress(resp.body_bytes());
+            resp.shared_body = None;
+            resp.body = compressed;
             resp.headers.push(("Content-Encoding", "zstd".to_owned()));
             ensure_vary_accept_encoding(resp);
         }
         crate::httpcache::ContentEncoding::Gzip => {
-            resp.body = crate::httpcache::gzip(&resp.body);
+            let compressed = crate::httpcache::gzip(resp.body_bytes());
+            resp.shared_body = None;
+            resp.body = compressed;
             resp.headers.push(("Content-Encoding", "gzip".to_owned()));
             ensure_vary_accept_encoding(resp);
         }
         crate::httpcache::ContentEncoding::Identity => {
-            if resp.body.len() >= crate::httpcache::GZIP_MIN_BYTES {
+            if resp.body_len() >= crate::httpcache::GZIP_MIN_BYTES {
                 ensure_vary_accept_encoding(resp);
             }
         }
@@ -3136,5 +3979,112 @@ mod tests {
             zstd::bulk::decompress(&tiny_force_zstd.body, 4096).unwrap(),
             vec![b'a'; 512]
         );
+    }
+
+    #[test]
+    fn single_pass_proto_framing_matches_rk_wire() {
+        for ev in [
+            EventType::Added,
+            EventType::Modified,
+            EventType::Deleted,
+            EventType::Bookmark,
+            EventType::Error,
+        ] {
+            for len in [0usize, 1, 127, 128, 16_384, 70_000] {
+                let payload = vec![b'k'; len];
+                let framed = frame_proto_in_stage(ev, |out| {
+                    out.extend_from_slice(&payload);
+                    Ok(())
+                })
+                .unwrap();
+                let mut ref_buf = Vec::new();
+                rk_wire::write_proto_event_raw(ev, &payload, &mut ref_buf).unwrap();
+                assert_eq!(
+                    framed.framed.as_ref(),
+                    ref_buf.as_slice(),
+                    "{ev:?} len={len}"
+                );
+                let out = framed.into_watch_out(ev, String::new(), false);
+                assert_eq!(out.body.as_ref(), payload.as_slice());
+            }
+        }
+    }
+
+    #[test]
+    fn streaming_json_list_compressed_matches_encode_msg() {
+        let meta = ListMeta {
+            resource_version: "42".to_owned(),
+            ..ListMeta::default()
+        };
+        let mut items = Vec::with_capacity(80);
+        for i in 0..80 {
+            let mut cm = rk_api_core::ConfigMap::default();
+            cm.metadata.name = format!("cm-{i}");
+            cm.metadata.namespace = "default".to_owned();
+            cm.data = Some(std::collections::BTreeMap::from([(
+                "payload".to_owned(),
+                "x".repeat(2500),
+            )]));
+            items.push(cm);
+        }
+        let expected = encode_msg(
+            &rk_api_core::ConfigMap::new_list(meta.clone(), items.clone()),
+            WireFormat::Json,
+            false,
+        )
+        .unwrap();
+        // Full Object JSON list (> 128 KiB -> gzipped)
+        let n_obj = negotiate("application/json", EndpointKind::List).unwrap();
+        let (gz, enc) = stream_json_list_compressed(
+            &meta,
+            &items,
+            n_obj,
+            crate::httpcache::ContentEncoding::Gzip,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(enc, crate::httpcache::ContentEncoding::Gzip);
+        let plain = crate::httpcache::gunzip(&gz, 256 * 1024);
+        assert_eq!(plain, expected);
+
+        // Full Object JSON list -> zstd streaming
+        let (zs, enc_zs) = stream_json_list_compressed(
+            &meta,
+            &items,
+            n_obj,
+            crate::httpcache::ContentEncoding::Zstd,
+            true,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(enc_zs, crate::httpcache::ContentEncoding::Zstd);
+        let plain_zs = zstd::stream::decode_all(zs.as_slice()).unwrap();
+        assert_eq!(plain_zs, expected);
+
+        // PartialObjectMetadataList JSON (forced via !can_identity)
+        let n_partial = negotiate(
+            "application/json;as=PartialObjectMetadataList;v=v1;g=meta.k8s.io",
+            EndpointKind::List,
+        )
+        .unwrap();
+        let (gz_p, enc_p) = stream_json_list_compressed(
+            &meta,
+            &items,
+            n_partial,
+            crate::httpcache::ContentEncoding::Gzip,
+            false,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(enc_p, crate::httpcache::ContentEncoding::Gzip);
+        let plain_p = crate::httpcache::gunzip(&gz_p, 64 * 1024);
+        let expected_p = encode_partial_list(
+            &rk_api_core::ConfigMap::new_list(meta, items),
+            WireFormat::Json,
+            n_partial.meta_version,
+        )
+        .unwrap();
+        assert_eq!(plain_p, expected_p);
     }
 }

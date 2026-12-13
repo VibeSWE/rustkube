@@ -82,10 +82,13 @@ impl FaultStore {
         self.hooks.lock().unwrap().len()
     }
 
-    fn fire(&self, prefix: &[u8]) {
+    fn fire(&self, key: &[u8], allow_prefix: bool) {
         let hook = {
             let mut g = self.hooks.lock().unwrap();
-            if g.front().is_some_and(|(p, _)| p.as_bytes() == prefix) {
+            if g.front().is_some_and(|(p, _)| {
+                p.as_bytes() == key
+                    || (allow_prefix && p.ends_with('/') && key.starts_with(p.as_bytes()))
+            }) {
                 g.pop_front()
             } else {
                 None
@@ -161,7 +164,7 @@ impl KvStore for FaultStore {
         at: Option<Revision>,
     ) -> Result<(Option<KvEntry>, Revision), StoreError> {
         let out = self.inner.get(key, at).await;
-        self.fire(key);
+        self.fire(key, true);
         out
     }
 
@@ -185,7 +188,7 @@ impl KvStore for FaultStore {
             (None, l) => l,
         };
         let page = self.inner.list_page(prefix, start_after, limit, at).await;
-        self.fire(prefix);
+        self.fire(prefix, false);
         page
     }
 

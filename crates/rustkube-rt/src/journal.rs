@@ -55,13 +55,12 @@
 
 use std::collections::{BTreeMap, VecDeque};
 use std::fs::File;
-use std::io::{self, Read, Write};
+use std::io::{self, BufReader, BufWriter, Read, Write};
 use std::os::fd::OwnedFd;
 use std::path::Path;
+use std::sync::Arc;
 
-use crate::api::{
-    self, ContainerSpec, ContainerState, Event, EventKind, ExitInfo, Frame, SandboxSpec,
-};
+use crate::api::{self, ContainerSpec, ContainerState, Event, EventKind, ExitInfo, SandboxSpec};
 use crate::codec::{DecodeError, Reader, Writer, crc32};
 use crate::ids::{ContainerId, PodUid};
 
@@ -235,8 +234,8 @@ impl State {
 pub struct RingEntry {
     /// Event seq.
     pub seq: u64,
-    /// Encoded [`Frame::Event`].
-    pub frame: Box<[u8]>,
+    /// Encoded [`crate::api::Frame::Event`], shared O(1) across subscribers.
+    pub frame: Arc<[u8]>,
 }
 
 /// Load summary.
@@ -544,11 +543,69 @@ fn walk_private_dir(
 }
 
 /// Frames one journal record (`len`, `crc`, `body`) into `out`.
+#[cfg(test)]
 fn frame_record(out: &mut Vec<u8>, body: &[u8]) {
     out.clear();
     out.extend_from_slice(&u32::try_from(body.len()).unwrap_or(0).to_le_bytes());
     out.extend_from_slice(&crc32(body).to_le_bytes());
     out.extend_from_slice(body);
+}
+
+/// Streams one framed journal record (`len`, `crc`, `body`) directly to `w`.
+fn write_framed_record(w: &mut impl Write, body: &[u8]) -> io::Result<u64> {
+    let mut hdr = [0u8; 8];
+    let (len_dst, crc_dst) = hdr.split_at_mut(4);
+    len_dst.copy_from_slice(&u32::try_from(body.len()).unwrap_or(0).to_le_bytes());
+    crc_dst.copy_from_slice(&crc32(body).to_le_bytes());
+    w.write_all(&hdr)?;
+    w.write_all(body)?;
+    Ok(8 + u64::try_from(body.len()).unwrap_or(0))
+}
+
+enum ReadExact {
+    Full,
+    Eof,
+    Short,
+}
+
+fn read_exact_or_eof(r: &mut impl Read, mut buf: &mut [u8]) -> io::Result<ReadExact> {
+    let mut read_any = false;
+    while !buf.is_empty() {
+        match r.read(buf) {
+            Ok(0) => {
+                return Ok(if read_any {
+                    ReadExact::Short
+                } else {
+                    ReadExact::Eof
+                });
+            }
+            Ok(n) => {
+                read_any = true;
+                let Some(rest) = buf.get_mut(n..) else {
+                    return Ok(ReadExact::Full);
+                };
+                buf = rest;
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(ReadExact::Full)
+}
+
+/// Validates a pre-encoded `Frame::Event` ring entry and returns its raw
+/// [`api::enc_event`] payload slice (without decoding/re-encoding).
+fn ring_event_payload(frame: &[u8]) -> Option<&[u8]> {
+    let hdr = frame.get(..api::HEADER_LEN)?;
+    if hdr.get(..3) != Some(&api::FRAME_MAGIC[..])
+        || hdr.get(3).copied() != Some(api::API_VERSION_V1)
+        || hdr.get(4).copied() != Some(api::FrameKind::Event as u8)
+        || hdr.get(5..9) != Some(&[0u8; 4][..])
+    {
+        return None;
+    }
+    let payload = frame.get(api::HEADER_LEN..)?;
+    (!payload.is_empty()).then_some(payload)
 }
 
 /// Splits `data` into valid record bodies; returns them and the valid prefix length.
@@ -582,12 +639,12 @@ fn enc_sandbox_rec(w: &mut Writer<'_>, s: &SandboxRec) {
     w.u64(s.as_of);
     w.u64(s.created_ns);
     w.bool(s.stopped);
-    let ev = Event {
-        seq: 0,
-        ts_ns: 0,
-        kind: EventKind::SandboxCreated(Box::new(s.spec.clone())),
-    };
-    api::enc_event(w, &ev);
+    // Matches `api::enc_event` for `Event { seq: 0, ts_ns: 0, kind: SandboxCreated(s.spec) }`
+    // without cloning `s.spec`.
+    w.u64(0);
+    w.u64(0);
+    w.u8(1);
+    api::enc_sandbox_spec_tail(w, &s.spec);
 }
 
 fn enc_container_rec(w: &mut Writer<'_>, c: &ContainerRec) {
@@ -653,10 +710,10 @@ pub fn container_fits(spec: &ContainerSpec) -> bool {
         kind: EventKind::ContainerCreated(Box::new(spec.clone())),
     };
     let mut buf = Vec::new();
-    if !api::encode_frame_version(&mut buf, api::API_VERSION_V1, &Frame::Event(ev.clone())) {
+    if !api::encode_event_frame(&mut buf, api::API_VERSION_V1, &ev) {
         return false;
     }
-    if !encode_record(&mut buf, &Record::Event(ev)) {
+    if !encode_record_ref(&mut buf, RecordRef::Event(&ev)) {
         return false;
     }
     let worst = ContainerRec {
@@ -676,7 +733,7 @@ pub fn container_fits(spec: &ContainerSpec) -> bool {
         log_incomplete: true,
         as_of: u64::MAX,
     };
-    encode_record(&mut buf, &Record::Container(Box::new(worst)))
+    encode_record_ref(&mut buf, RecordRef::Container(&worst))
 }
 
 /// A decoded journal record.
@@ -692,23 +749,41 @@ pub enum Record {
     SnapshotHeader(SnapshotHeader),
 }
 
+#[derive(Clone, Copy)]
+enum RecordRef<'a> {
+    Event(&'a Event),
+    Sandbox(&'a SandboxRec),
+    Container(&'a ContainerRec),
+    SnapshotHeader(&'a SnapshotHeader),
+}
+
+fn encode_record_ref(out: &mut Vec<u8>, rec: RecordRef<'_>) -> bool {
+    out.clear();
+    let mut w = Writer::new(out);
+    match rec {
+        RecordRef::Event(ev) => {
+            w.u8(REC_EVENT);
+            api::enc_event(&mut w, ev);
+        }
+        RecordRef::Sandbox(s) => enc_sandbox_rec(&mut w, s),
+        RecordRef::Container(c) => enc_container_rec(&mut w, c),
+        RecordRef::SnapshotHeader(h) => enc_snapshot_header(&mut w, h),
+    }
+    let exact = !w.overflowed();
+    exact && !out.is_empty() && out.len() <= MAX_RECORD
+}
+
 /// Encodes a record body. Returns `true` iff the encoding is exact (nothing clamped)
 /// and the body fits [`MAX_RECORD`], i.e. [`scan_records`] + [`decode_record`] will
 /// return precisely `rec`.
 pub fn encode_record(out: &mut Vec<u8>, rec: &Record) -> bool {
-    out.clear();
-    let mut w = Writer::new(out);
-    match rec {
-        Record::Event(ev) => {
-            w.u8(REC_EVENT);
-            api::enc_event(&mut w, ev);
-        }
-        Record::Sandbox(s) => enc_sandbox_rec(&mut w, s),
-        Record::Container(c) => enc_container_rec(&mut w, c),
-        Record::SnapshotHeader(h) => enc_snapshot_header(&mut w, h),
-    }
-    let exact = !w.overflowed();
-    exact && !out.is_empty() && out.len() <= MAX_RECORD
+    let r = match rec {
+        Record::Event(ev) => RecordRef::Event(ev),
+        Record::Sandbox(s) => RecordRef::Sandbox(s),
+        Record::Container(c) => RecordRef::Container(c),
+        Record::SnapshotHeader(h) => RecordRef::SnapshotHeader(h),
+    };
+    encode_record_ref(out, r)
 }
 
 /// Rejects an event that cannot be journaled **and** replayed losslessly.
@@ -745,6 +820,62 @@ fn check_snapshot_complete(snap: Option<(u64, u64)>) -> io::Result<()> {
         )),
         _ => Ok(()),
     }
+}
+
+fn push_ring_frame(
+    ring: &mut VecDeque<RingEntry>,
+    ring_bytes: &mut usize,
+    ring_events: usize,
+    ring_max_bytes: usize,
+    seq: u64,
+    buf: Vec<u8>,
+) {
+    *ring_bytes += buf.len();
+    ring.push_back(RingEntry {
+        seq,
+        frame: Arc::from(buf),
+    });
+    while ring.len() > ring_events || (*ring_bytes > ring_max_bytes && ring.len() > 1) {
+        if let Some(old) = ring.pop_front() {
+            *ring_bytes -= old.frame.len();
+        }
+    }
+}
+
+fn load_record_into(
+    rec: Record,
+    next_seq: &mut u64,
+    state: &mut State,
+    ring: &mut VecDeque<RingEntry>,
+    ring_bytes: &mut usize,
+    ring_events: usize,
+    ring_max_bytes: usize,
+) -> io::Result<()> {
+    match rec {
+        Record::Event(ev) => {
+            *next_seq = (*next_seq).max(ev.seq.saturating_add(1));
+            state.apply(&ev);
+            let mut buf = Vec::new();
+            if !api::encode_event_frame(&mut buf, api::API_VERSION_V1, &ev) {
+                return Err(replay_err(ev.seq));
+            }
+            push_ring_frame(ring, ring_bytes, ring_events, ring_max_bytes, ev.seq, buf);
+        }
+        Record::Sandbox(s) => {
+            *next_seq = (*next_seq).max(s.as_of.saturating_add(1));
+            state.sandboxes.insert(s.spec.pod_uid.clone(), *s);
+        }
+        Record::Container(c) => {
+            *next_seq = (*next_seq).max(c.as_of.saturating_add(1));
+            if let Some(id) = c.spec.id {
+                state.containers.insert(id, *c);
+            }
+        }
+        Record::SnapshotHeader(h) => {
+            *next_seq = (*next_seq).max(h.head_seq.saturating_add(1));
+        }
+    }
+    Ok(())
 }
 
 /// Decodes what follows the base spec fields of a container snapshot record,
@@ -953,32 +1084,41 @@ impl Journal {
     /// # Errors
     /// As [`Self::open`].
     pub fn open_at(dir_fd: OwnedFd, limits: JournalLimits) -> io::Result<(Self, LoadReport)> {
-        let mut file = open_journal_file(&dir_fd, JOURNAL_FILE)?;
-        let mut data = Vec::new();
-        file.read_to_end(&mut data)?;
-        let (bodies, valid) = scan_records(&data);
-        let mut j = Self {
-            dir_fd,
-            file,
-            size: 0,
-            max_bytes: limits.max_bytes.max(64 * 1024),
-            ring: VecDeque::new(),
-            ring_bytes: 0,
-            ring_events: limits.ring_events.max(1),
-            ring_max_bytes: limits.ring_bytes.max(4096),
-            next_seq: 1,
-            state: State::default(),
-            write_errors: 0,
-            compactions: 0,
-            poisoned: false,
-            scratch: Vec::with_capacity(4096),
-        };
+        let file = open_journal_file(&dir_fd, JOURNAL_FILE)?;
+        let total = file.metadata()?.len();
+        let ring_events = limits.ring_events.max(1);
+        let ring_max_bytes = limits.ring_bytes.max(4096);
+        let mut ring = VecDeque::new();
+        let mut ring_bytes = 0usize;
+        let mut next_seq = 1u64;
+        let mut state = State::default();
         let mut report = LoadReport::default();
         // (announced, seen) snapshot records of the current snapshot header.
         let mut snap: Option<(u64, u64)> = None;
-        for body in &bodies {
+        let mut valid = 0u64;
+        let mut hdr = [0u8; 8];
+        let mut body = Vec::new();
+        let mut reader = BufReader::with_capacity(128 * 1024, file);
+        while let ReadExact::Full = read_exact_or_eof(&mut reader, &mut hdr)? {
+            let (len_b, crc_b) = hdr.split_at(4);
+            let len = u32::from_le_bytes(len_b.try_into().unwrap_or([0xFF; 4]));
+            let crc = u32::from_le_bytes(crc_b.try_into().unwrap_or([0; 4]));
+            let Ok(len) = usize::try_from(len) else {
+                break;
+            };
+            if len == 0 || len > MAX_RECORD {
+                break;
+            }
+            body.resize(len, 0);
+            match read_exact_or_eof(&mut reader, &mut body)? {
+                ReadExact::Full => {}
+                ReadExact::Eof | ReadExact::Short => break,
+            }
+            if crc32(&body) != crc {
+                break;
+            }
             let rec =
-                decode_record(body).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+                decode_record(&body).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
             report.records += 1;
             match &rec {
                 Record::Event(_) => report.events += 1,
@@ -992,72 +1132,51 @@ impl Journal {
                     }
                 }
             }
-            j.load_record(rec)?;
+            load_record_into(
+                rec,
+                &mut next_seq,
+                &mut state,
+                &mut ring,
+                &mut ring_bytes,
+                ring_events,
+                ring_max_bytes,
+            )?;
+            valid = valid.saturating_add(8 + u64::try_from(len).unwrap_or(0));
         }
         check_snapshot_complete(snap)?;
-        let total = u64::try_from(data.len()).unwrap_or(u64::MAX);
-        let valid = u64::try_from(valid).unwrap_or(0);
+        let file = reader.into_inner();
         if valid < total {
-            j.file.set_len(valid)?;
+            file.set_len(valid)?;
             report.truncated_bytes = total - valid;
         }
-        j.size = valid;
+        let j = Self {
+            dir_fd,
+            file,
+            size: valid,
+            max_bytes: limits.max_bytes.max(64 * 1024),
+            ring,
+            ring_bytes,
+            ring_events,
+            ring_max_bytes,
+            next_seq,
+            state,
+            write_errors: 0,
+            compactions: 0,
+            poisoned: false,
+            scratch: Vec::with_capacity(4096),
+        };
         Ok((j, report))
     }
 
-    fn load_record(&mut self, rec: Record) -> io::Result<()> {
-        match rec {
-            Record::Event(ev) => {
-                self.next_seq = self.next_seq.max(ev.seq.saturating_add(1));
-                self.state.apply(&ev);
-                self.push_ring(&ev)?;
-            }
-            Record::Sandbox(s) => {
-                self.next_seq = self.next_seq.max(s.as_of.saturating_add(1));
-                self.state.sandboxes.insert(s.spec.pod_uid.clone(), *s);
-            }
-            Record::Container(c) => {
-                self.next_seq = self.next_seq.max(c.as_of.saturating_add(1));
-                if let Some(id) = c.spec.id {
-                    self.state.containers.insert(id, *c);
-                }
-            }
-            Record::SnapshotHeader(h) => {
-                self.next_seq = self.next_seq.max(h.head_seq.saturating_add(1));
-            }
-        }
-        Ok(())
-    }
-
-    /// Publishes a replayed event to the replay ring. P1-5: an event that
-    /// does not re-encode **exactly** into one API frame is never pushed
-    /// clamped or silently dropped (subscribers would see a corrupt or
-    /// missing event): replay fails closed with `InvalidData`, like an
-    /// undecodable record. (Legacy records re-encode in their own compact
-    /// layout, so every event any rt appended — always frame-checked —
-    /// fits again.)
-    fn push_ring(&mut self, ev: &Event) -> io::Result<()> {
-        let mut buf = Vec::new();
-        if !api::encode_frame_version(&mut buf, api::API_VERSION_V1, &Frame::Event(ev.clone())) {
-            return Err(replay_err(ev.seq));
-        }
-        self.push_frame(ev.seq, buf);
-        Ok(())
-    }
-
     fn push_frame(&mut self, seq: u64, buf: Vec<u8>) {
-        self.ring_bytes += buf.len();
-        self.ring.push_back(RingEntry {
+        push_ring_frame(
+            &mut self.ring,
+            &mut self.ring_bytes,
+            self.ring_events,
+            self.ring_max_bytes,
             seq,
-            frame: buf.into_boxed_slice(),
-        });
-        while self.ring.len() > self.ring_events
-            || (self.ring_bytes > self.ring_max_bytes && self.ring.len() > 1)
-        {
-            if let Some(old) = self.ring.pop_front() {
-                self.ring_bytes -= old.frame.len();
-            }
-        }
+            buf,
+        );
     }
 
     /// Appends one event atomically: validates and writes the record for the next
@@ -1077,21 +1196,36 @@ impl Journal {
             kind,
         };
         let mut frame = Vec::new();
-        if !api::encode_frame_version(&mut frame, api::API_VERSION_V1, &Frame::Event(ev.clone())) {
+        if !api::encode_event_frame(&mut frame, api::API_VERSION_V1, &ev) {
             return Err(too_large("event does not fit one API frame"));
         }
-        let mut body = std::mem::take(&mut self.scratch);
-        let exact = encode_record(&mut body, &Record::Event(ev.clone()));
-        let mut rec = Vec::with_capacity(body.len() + 8);
-        frame_record(&mut rec, &body);
-        self.scratch = body;
-        if !exact {
+        let payload = frame.get(api::HEADER_LEN..).unwrap_or_default();
+        let body_len = 1 + payload.len();
+        if body_len > MAX_RECORD {
             return Err(too_large("event does not fit one journal record"));
         }
         if self.poisoned {
             self.compact()?;
         }
-        self.write_record(&rec)?;
+        let mut rec = std::mem::take(&mut self.scratch);
+        rec.clear();
+        rec.reserve(8 + body_len);
+        rec.extend_from_slice(&[0u8; 8]);
+        rec.push(REC_EVENT);
+        rec.extend_from_slice(payload);
+        let crc = crc32(rec.get(8..).unwrap_or_default());
+        if let Some(hdr) = rec.get_mut(..8) {
+            let (len_dst, crc_dst) = hdr.split_at_mut(4);
+            len_dst.copy_from_slice(&u32::try_from(body_len).unwrap_or(0).to_le_bytes());
+            crc_dst.copy_from_slice(&crc.to_le_bytes());
+        }
+        let write_res = self.write_record(&rec);
+        rec.clear();
+        if rec.capacity() > 64 * 1024 {
+            rec = Vec::new();
+        }
+        self.scratch = rec;
+        write_res?;
         self.next_seq += 1;
         self.state.apply(&ev);
         self.push_frame(ev.seq, frame);
@@ -1129,7 +1263,13 @@ impl Journal {
     ///   [`MAX_RECORD`] (or a ring frame does not decode): nothing is replaced.
     /// * I/O failure (the old journal stays intact).
     pub fn compact(&mut self) -> io::Result<()> {
-        let out = self.snapshot_bytes()?;
+        let count = |n: usize| u32::try_from(n).map_err(|_| snapshot_err("too many objects"));
+        let header = SnapshotHeader {
+            version: SNAPSHOT_VERSION,
+            head_seq: self.head_seq(),
+            sandboxes: count(self.state.sandboxes.len())?,
+            containers: count(self.state.containers.len())?,
+        };
         const TMP: &str = "events.journal.tmp";
         let _ = rustix::fs::unlinkat(&self.dir_fd, TMP, rustix::fs::AtFlags::empty());
         // Opened `O_APPEND` now: this exact fd becomes the live journal after
@@ -1145,71 +1285,75 @@ impl Journal {
                 | rustix::fs::OFlags::CLOEXEC,
             rustix::fs::Mode::from_raw_mode(0o600),
         )?;
-        let mut f = File::from(fd);
-        let res = f
-            .write_all(&out)
-            .and_then(|()| f.sync_all())
-            .and_then(|()| {
-                rustix::fs::renameat(&self.dir_fd, TMP, &self.dir_fd, JOURNAL_FILE)
-                    .map_err(io::Error::from)
-            });
-        if let Err(e) = res {
-            let _ = rustix::fs::unlinkat(&self.dir_fd, TMP, rustix::fs::AtFlags::empty());
-            return Err(e);
-        }
+        let f = File::from(fd);
+        let res = (|| -> io::Result<(File, u64)> {
+            let mut w = BufWriter::with_capacity(64 * 1024, f);
+            let written = self.write_snapshot_to(&mut w, &header)?;
+            let f = w.into_inner().map_err(io::IntoInnerError::into_error)?;
+            f.sync_all()?;
+            rustix::fs::renameat(&self.dir_fd, TMP, &self.dir_fd, JOURNAL_FILE)
+                .map_err(io::Error::from)?;
+            Ok((f, written))
+        })();
+        let (f, written) = match res {
+            Ok(v) => v,
+            Err(e) => {
+                let _ = rustix::fs::unlinkat(&self.dir_fd, TMP, rustix::fs::AtFlags::empty());
+                return Err(e);
+            }
+        };
         let _ = rustix::fs::fsync(&self.dir_fd);
         self.file = f; // already open on the renamed inode: no reopen can fail
-        self.size = u64::try_from(out.len()).unwrap_or(u64::MAX);
+        self.size = written;
         self.poisoned = false;
         self.compactions += 1;
         Ok(())
     }
 
-    /// Encodes the compacted journal image. Every record is validated: an inexact or
-    /// oversized one is an error (never written, never skipped).
-    fn snapshot_bytes(&self) -> io::Result<Vec<u8>> {
-        let count = |n: usize| u32::try_from(n).map_err(|_| snapshot_err("too many objects"));
-        let header = SnapshotHeader {
-            version: SNAPSHOT_VERSION,
-            head_seq: self.head_seq(),
-            sandboxes: count(self.state.sandboxes.len())?,
-            containers: count(self.state.containers.len())?,
-        };
-        let mut out = Vec::with_capacity(64 * 1024);
-        let (mut body, mut rec) = (Vec::new(), Vec::new());
-        let mut push = |r: &Record, what: &dyn std::fmt::Display| -> io::Result<()> {
-            if !encode_record(&mut body, r) {
+    /// Streams the compacted journal image directly to `w` without cloning
+    /// state records or decoding/re-encoding replay-ring frames. Every record
+    /// is validated: an inexact or oversized one is an error.
+    fn write_snapshot_to(&self, w: &mut impl Write, header: &SnapshotHeader) -> io::Result<u64> {
+        let mut body = Vec::new();
+        let mut written = 0u64;
+        let mut write_rec = |r: RecordRef<'_>, what: &dyn std::fmt::Display| -> io::Result<()> {
+            if !encode_record_ref(&mut body, r) {
                 return Err(snapshot_err(&format!(
                     "{what} does not fit one journal record"
                 )));
             }
-            frame_record(&mut rec, &body);
-            out.extend_from_slice(&rec);
+            written = written.saturating_add(write_framed_record(w, &body)?);
             Ok(())
         };
-        push(&Record::SnapshotHeader(header), &"snapshot header")?;
+        write_rec(RecordRef::SnapshotHeader(header), &"snapshot header")?;
         for (pod, s) in &self.state.sandboxes {
-            push(
-                &Record::Sandbox(Box::new(s.clone())),
-                &format_args!("sandbox {pod}"),
-            )?;
+            write_rec(RecordRef::Sandbox(s), &format_args!("sandbox {pod}"))?;
         }
         for (id, c) in &self.state.containers {
-            push(
-                &Record::Container(Box::new(c.clone())),
-                &format_args!("container {id}"),
-            )?;
+            write_rec(RecordRef::Container(c), &format_args!("container {id}"))?;
         }
         for e in &self.ring {
-            let Ok(api::Frame::Event(ev)) = api::decode_frame(&e.frame) else {
+            let Some(payload) = ring_event_payload(&e.frame) else {
                 return Err(snapshot_err(&format!(
                     "ring event {} does not decode",
                     e.seq
                 )));
             };
-            push(&Record::Event(ev), &format_args!("ring event {}", e.seq))?;
+            let body_len = 1 + payload.len();
+            if body_len > MAX_RECORD {
+                return Err(snapshot_err(&format!(
+                    "ring event {} does not fit one journal record",
+                    e.seq
+                )));
+            }
+            body.clear();
+            body.reserve(body_len);
+            body.push(REC_EVENT);
+            body.extend_from_slice(payload);
+            written = written.saturating_add(write_framed_record(w, &body)?);
         }
-        Ok(out)
+        w.flush()?;
+        Ok(written)
     }
 
     /// The pinned journal directory (R4 P1-1: the isolation ledger lives
@@ -1280,7 +1424,7 @@ impl Journal {
 mod tests {
     use super::*;
     use crate::api::strategies;
-    use crate::api::{ExitReason, ExitVia};
+    use crate::api::{ExitReason, ExitVia, Frame};
     use proptest::prelude::*;
     use std::path::PathBuf;
 
@@ -2595,5 +2739,74 @@ mod tests {
         assert_eq!(rec.spec.pid_target, Some(target));
         assert_eq!(rec.spec.cpu_shares, 256);
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn streaming_open_compact_roundtrip_and_torn_tail() {
+        let dir = tmpdir("stream-rt");
+        let limits = JournalLimits {
+            ring_events: 8,
+            ..JournalLimits::default()
+        };
+        let (mut j, rep) = Journal::open(&dir, limits).unwrap();
+        assert_eq!(rep.records, 0);
+
+        // Append sandbox + multiple containers + events exceeding a single 128 KiB buffer
+        // when combined, plus enough events to test ring retention and eviction.
+        let pod = PodUid::new("pod-stream").unwrap();
+        let sb = SandboxSpec {
+            pod_uid: pod.clone(),
+            name: "stream".into(),
+            namespace: "default".into(),
+            hostname: "stream".into(),
+            share_pid: false,
+            host_network: false,
+            host_pid: false,
+            host_ipc: false,
+            user_ns: None,
+        };
+        j.append(EventKind::SandboxCreated(Box::new(sb)), 10)
+            .unwrap();
+        for idx in 0..16u32 {
+            let mut spec = cspec(&format!("c-{idx:02}"));
+            spec.pod_uid = Some(pod.clone());
+            spec.argv = vec!["a".repeat(2048)];
+            j.append(
+                EventKind::ContainerCreated(Box::new(spec)),
+                100 + u64::from(idx),
+            )
+            .unwrap();
+        }
+        let head_before = j.head_seq();
+        let oldest_before = j.oldest_seq();
+        let ring_frames_before: Vec<(u64, Vec<u8>)> = (oldest_before..=head_before)
+            .map(|seq| (seq, j.entry(seq).unwrap().frame.to_vec()))
+            .collect();
+
+        // Compact via streaming writer, then append a torn tail to verify streaming open_at truncation.
+        j.compact().unwrap();
+        let compacted_size = j.size;
+        drop(j);
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .append(true)
+                .open(dir.join(JOURNAL_FILE))
+                .unwrap();
+            f.write_all(b"\x10\x00\x00\x00\xde\xad\xbe\xefpartial")
+                .unwrap();
+        }
+
+        let (reopened, rep) = Journal::open(&dir, limits).unwrap();
+        assert_eq!(rep.truncated_bytes, 15);
+        assert_eq!(reopened.size, compacted_size);
+        assert_eq!(reopened.head_seq(), head_before);
+        assert_eq!(reopened.oldest_seq(), oldest_before);
+        assert!(reopened.state().sandboxes.contains_key(&pod));
+        assert_eq!(reopened.state().containers.len(), 16);
+        for (seq, want) in ring_frames_before {
+            assert_eq!(&*reopened.entry(seq).unwrap().frame, want.as_slice());
+        }
+        drop(reopened);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

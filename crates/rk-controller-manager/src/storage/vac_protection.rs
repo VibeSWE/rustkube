@@ -348,7 +348,9 @@ pub fn start_storage_protection<C: RkClient + Clone + 'static>(
 ) -> Result<StorageProtectionHandle<C>, ControllerError> {
     let factory = SharedInformerFactory::with_default_config(
         client.clone(),
-        InformerConfig::default().with_request_context(request.clone()),
+        InformerConfig::default()
+            .with_request_context(request.clone())
+            .with_strip_managed_fields(true),
     );
     let pods: SharedIndexInformer<PodObj> = factory.informer()?;
     let pvcs: SharedIndexInformer<PvcObj> = factory.informer()?;

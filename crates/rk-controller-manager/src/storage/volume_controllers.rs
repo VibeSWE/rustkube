@@ -103,7 +103,9 @@ pub fn start_volume_controllers<C: RkClient + Clone + 'static>(
 ) -> Result<VolumeControllersHandle<C>, ControllerError> {
     let factory = SharedInformerFactory::with_default_config(
         client.clone(),
-        InformerConfig::default().with_request_context(request.clone()),
+        InformerConfig::default()
+            .with_request_context(request.clone())
+            .with_strip_managed_fields(true),
     );
     let pvs: SharedIndexInformer<PvObj> = factory.informer()?;
     let pvcs: SharedIndexInformer<PvcObj> = factory.informer()?;

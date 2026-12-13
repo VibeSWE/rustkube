@@ -442,8 +442,31 @@ pub fn select_message(
     file: FileRead,
     logs: impl FnOnce() -> String,
 ) -> String {
-    let fallback = wants_log_fallback(c, exit_code, reason);
-    let (msg, check_logs) = if c.termination_message_path.is_empty() {
+    select_message_with_policy(
+        &c.termination_message_path,
+        &c.termination_message_policy,
+        exit_code,
+        reason,
+        file,
+        logs,
+    )
+}
+
+/// [`select_message`] taking only the container's `terminationMessagePath`
+/// and `terminationMessagePolicy` so callers do not need to clone the full
+/// `v1::Container` spec across blocking task boundaries.
+pub fn select_message_with_policy(
+    termination_message_path: &str,
+    termination_message_policy: &str,
+    exit_code: i32,
+    reason: &str,
+    file: FileRead,
+    logs: impl FnOnce() -> String,
+) -> String {
+    let fallback = termination_message_policy == POLICY_FALLBACK_TO_LOGS_ON_ERROR
+        && exit_code != 0
+        && reason != "ContainerCannotRun";
+    let (msg, check_logs) = if termination_message_path.is_empty() {
         (String::new(), fallback)
     } else {
         match file {
@@ -453,10 +476,7 @@ pub fn select_message(
                 (String::from_utf8_lossy(&d).into_owned(), fallback && empty)
             }
             FileRead::Error(e) => (
-                format!(
-                    "Error on reading termination log {}: {e}",
-                    c.termination_message_path
-                ),
+                format!("Error on reading termination log {termination_message_path}: {e}"),
                 false,
             ),
         }

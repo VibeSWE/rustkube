@@ -191,10 +191,16 @@ pub(crate) async fn connect(
         let io = TokioIo::new(stream);
         let (cancel, cancelled) = oneshot::channel::<()>();
         let sender = if h2 {
-            let (s, conn) =
-                Box::pin(http2::Builder::new(TokioExecutor::new()).handshake::<_, ReqBody>(io))
-                    .await
-                    .map_err(|e| e.to_string())?;
+            let (s, conn) = Box::pin(
+                http2::Builder::new(TokioExecutor::new())
+                    .max_send_buf_size(64 * 1024)
+                    .initial_stream_window_size(256 * 1024)
+                    .initial_connection_window_size(1024 * 1024)
+                    .max_header_list_size(64 * 1024)
+                    .handshake::<_, ReqBody>(io),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
             tokio::spawn(async move {
                 tokio::select! {
                     _done = conn => {}
@@ -203,9 +209,13 @@ pub(crate) async fn connect(
             });
             Sender::H2(s)
         } else {
-            let (s, conn) = Box::pin(http1::Builder::new().handshake::<_, ReqBody>(io))
-                .await
-                .map_err(|e| e.to_string())?;
+            let (s, conn) = Box::pin(
+                http1::Builder::new()
+                    .max_buf_size(64 * 1024)
+                    .handshake::<_, ReqBody>(io),
+            )
+            .await
+            .map_err(|e| e.to_string())?;
             tokio::spawn(async move {
                 let conn = conn.with_upgrades();
                 tokio::select! {

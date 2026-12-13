@@ -68,10 +68,10 @@
 //!   `pods/eviction`, events, CSRs, …).
 
 use std::collections::HashMap;
-use std::sync::RwLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, RwLock};
 
-use rk_api_core::{Container, EnvFromSource, EnvVar, PersistentVolume, PersistentVolumeClaim, Pod};
+use rk_api_core::{EnvFromSource, EnvVar, PersistentVolume, PersistentVolumeClaim, Pod};
 use rk_authz_eval::{Decision, Rule, Target};
 use rk_client_api::{GROUP_SYSTEM_NODES, NODE_USER_PREFIX};
 
@@ -81,7 +81,7 @@ use crate::sar::{Attributes, Authorizer, AuthorizerResult, RuleResolution, Subje
 pub const NODE_LEASE_NAMESPACE: &str = "kube-node-lease";
 
 /// `namespace -> name -> refcount`.
-type NsNames = HashMap<String, HashMap<String, u32>>;
+type NsNames = HashMap<Arc<str>, HashMap<Arc<str>, u32>>;
 
 /// Per-node reference counts.
 #[derive(Debug, Default)]
@@ -110,25 +110,33 @@ fn ns_contains(map: &NsNames, ns: &str, name: &str) -> bool {
     map.get(ns).is_some_and(|m| m.contains_key(name))
 }
 
-fn ns_add(map: &mut NsNames, ns: &str, names: &[String]) {
+fn ns_add(map: &mut NsNames, ns: &Arc<str>, names: &[Arc<str>]) {
     if names.is_empty() {
         return;
     }
-    let inner = map.entry(ns.to_owned()).or_default();
+    let inner = if let Some(existing) = map.get_mut(ns.as_ref()) {
+        existing
+    } else {
+        map.entry(Arc::clone(ns)).or_default()
+    };
     for n in names {
-        *inner.entry(n.clone()).or_insert(0) += 1;
+        if let Some(c) = inner.get_mut(n.as_ref()) {
+            *c += 1;
+        } else {
+            inner.insert(Arc::clone(n), 1);
+        }
     }
 }
 
-fn ns_remove(map: &mut NsNames, ns: &str, names: &[String]) {
+fn ns_remove(map: &mut NsNames, ns: &str, names: &[Arc<str>]) {
     let Some(inner) = map.get_mut(ns) else {
         return;
     };
     for n in names {
-        if let Some(c) = inner.get_mut(n.as_str()) {
+        if let Some(c) = inner.get_mut(n.as_ref()) {
             *c = c.saturating_sub(1);
             if *c == 0 {
-                inner.remove(n.as_str());
+                inner.remove(n.as_ref());
             }
         }
     }
@@ -155,31 +163,220 @@ pub struct PodRefs {
     pub terminal: bool,
 }
 
+/// Compact internal Pod reference record sharing `Arc<str>` names with
+/// [`NodeEdges`] and avoiding spare `Vec` capacity.
+#[derive(Debug, PartialEq, Eq)]
+struct StoredPodRefs {
+    node: Arc<str>,
+    secrets: Box<[Arc<str>]>,
+    configmaps: Box<[Arc<str>]>,
+    pvcs: Box<[Arc<str>]>,
+    service_account: Option<Arc<str>>,
+    terminal: bool,
+}
+
+enum PodRefKind<'a> {
+    Secret(&'a str),
+    ConfigMap(&'a str),
+    Pvc(&'a str),
+    EphemeralPvc(&'a str, &'a str),
+}
+
 fn push_unique(v: &mut Vec<String>, s: &str) {
     if !s.is_empty() && !v.iter().any(|x| x == s) {
         v.push(s.to_owned());
     }
 }
 
-fn visit_env(env: &[EnvVar], env_from: &[EnvFromSource], refs: &mut PodRefs) {
+fn visit_env(
+    env: &[EnvVar],
+    env_from: &[EnvFromSource],
+    f: &mut impl FnMut(PodRefKind<'_>) -> bool,
+) -> bool {
     for e in env {
         if let Some(vf) = &e.value_from {
             if let Some(r) = &vf.secret_key_ref {
-                push_unique(&mut refs.secrets, &r.local_object_reference.name);
+                if !f(PodRefKind::Secret(&r.local_object_reference.name)) {
+                    return false;
+                }
             }
             if let Some(r) = &vf.config_map_key_ref {
-                push_unique(&mut refs.configmaps, &r.local_object_reference.name);
+                if !f(PodRefKind::ConfigMap(&r.local_object_reference.name)) {
+                    return false;
+                }
             }
         }
     }
     for ef in env_from {
         if let Some(r) = &ef.secret_ref {
-            push_unique(&mut refs.secrets, &r.local_object_reference.name);
+            if !f(PodRefKind::Secret(&r.local_object_reference.name)) {
+                return false;
+            }
         }
         if let Some(r) = &ef.config_map_ref {
-            push_unique(&mut refs.configmaps, &r.local_object_reference.name);
+            if !f(PodRefKind::ConfigMap(&r.local_object_reference.name)) {
+                return false;
+            }
         }
     }
+    true
+}
+
+fn visit_pod_sources(pod: &Pod, mut f: impl FnMut(PodRefKind<'_>) -> bool) -> bool {
+    let spec = &pod.spec;
+    for s in &spec.image_pull_secrets {
+        if !f(PodRefKind::Secret(&s.name)) {
+            return false;
+        }
+    }
+    for vol in &spec.volumes {
+        let src = &vol.volume_source;
+        if let Some(s) = &src.secret {
+            if !f(PodRefKind::Secret(&s.secret_name)) {
+                return false;
+            }
+        }
+        if let Some(cm) = &src.config_map {
+            if !f(PodRefKind::ConfigMap(&cm.local_object_reference.name)) {
+                return false;
+            }
+        }
+        if let Some(csi) = &src.csi {
+            if let Some(r) = &csi.node_publish_secret_ref {
+                if !f(PodRefKind::Secret(&r.name)) {
+                    return false;
+                }
+            }
+        }
+        if let Some(pvc) = &src.persistent_volume_claim {
+            if !f(PodRefKind::Pvc(&pvc.claim_name)) {
+                return false;
+            }
+        }
+        if src.ephemeral.is_some() && !f(PodRefKind::EphemeralPvc(&pod.metadata.name, &vol.name)) {
+            return false;
+        }
+        if let Some(proj) = &src.projected {
+            for p in proj.sources.iter().flatten() {
+                if let Some(s) = &p.secret {
+                    if !f(PodRefKind::Secret(&s.local_object_reference.name)) {
+                        return false;
+                    }
+                }
+                if let Some(cm) = &p.config_map {
+                    if !f(PodRefKind::ConfigMap(&cm.local_object_reference.name)) {
+                        return false;
+                    }
+                }
+            }
+        }
+    }
+    for c in spec
+        .init_containers
+        .iter()
+        .chain(spec.containers.iter().flatten())
+    {
+        if !visit_env(&c.env, &c.env_from, &mut f) {
+            return false;
+        }
+    }
+    for ec in &spec.ephemeral_containers {
+        let c = &ec.ephemeral_container_common;
+        if !visit_env(&c.env, &c.env_from, &mut f) {
+            return false;
+        }
+    }
+    true
+}
+
+/// `true` iff `s == "{a}-{b}"`, without allocating a formatted `String`.
+fn eq_hyphen(s: &str, a: &str, b: &str) -> bool {
+    a.len()
+        .checked_add(1)
+        .and_then(|n| n.checked_add(b.len()))
+        .is_some_and(|total| {
+            s.len() == total
+                && s.starts_with(a)
+                && s.as_bytes().get(a.len()) == Some(&b'-')
+                && s.ends_with(b)
+        })
+}
+
+fn mark_seen(slice: &[Arc<str>], seen: &mut u64, name: &str) -> bool {
+    if name.is_empty() {
+        return true;
+    }
+    match slice.iter().position(|x| x.as_ref() == name) {
+        Some(idx) => {
+            *seen |= 1u64 << idx;
+            true
+        }
+        None => false,
+    }
+}
+
+fn mark_seen_hyphen(slice: &[Arc<str>], seen: &mut u64, a: &str, b: &str) -> bool {
+    match slice.iter().position(|x| eq_hyphen(x, a, b)) {
+        Some(idx) => {
+            *seen |= 1u64 << idx;
+            true
+        }
+        None => false,
+    }
+}
+
+fn all_seen(seen: u64, len: usize) -> bool {
+    u32::try_from(len).is_ok_and(|n| seen.count_ones() == n)
+}
+
+/// Allocation-free check whether `pod` has the exact same node, terminal flag,
+/// and deduplicated reference sets as `stored` (short-circuits no-op Pod status
+/// heartbeats). Returns `false` conservatively if any reference slice exceeds
+/// 64 entries so the caller falls back to full `pod_refs` comparison.
+fn pod_matches_stored(pod: &Pod, stored: &StoredPodRefs) -> bool {
+    let spec = &pod.spec;
+    let terminal = matches!(pod.status.phase.as_str(), "Succeeded" | "Failed");
+    if stored.terminal != terminal || stored.node.as_ref() != spec.node_name.as_str() {
+        return false;
+    }
+    if is_mirror_pod(pod) {
+        return stored.service_account.is_none()
+            && stored.secrets.is_empty()
+            && stored.configmaps.is_empty()
+            && stored.pvcs.is_empty();
+    }
+    if stored.service_account.as_deref().unwrap_or("") != spec.service_account_name.as_str() {
+        return false;
+    }
+    if stored.secrets.len() > 64 || stored.configmaps.len() > 64 || stored.pvcs.len() > 64 {
+        return false;
+    }
+    let (mut seen_secrets, mut seen_cms, mut seen_pvcs) = (0u64, 0u64, 0u64);
+    let ok = visit_pod_sources(pod, |kind| match kind {
+        PodRefKind::Secret(s) => mark_seen(&stored.secrets, &mut seen_secrets, s),
+        PodRefKind::ConfigMap(cm) => mark_seen(&stored.configmaps, &mut seen_cms, cm),
+        PodRefKind::Pvc(pvc) => mark_seen(&stored.pvcs, &mut seen_pvcs, pvc),
+        PodRefKind::EphemeralPvc(p, v) => mark_seen_hyphen(&stored.pvcs, &mut seen_pvcs, p, v),
+    });
+    ok && all_seen(seen_secrets, stored.secrets.len())
+        && all_seen(seen_cms, stored.configmaps.len())
+        && all_seen(seen_pvcs, stored.pvcs.len())
+}
+
+fn slice_eq_arc(a: &[String], b: &[Arc<str>]) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b.iter())
+            .all(|(x, y)| x.as_str() == y.as_ref())
+}
+
+fn refs_eq_stored(refs: &PodRefs, stored: &StoredPodRefs) -> bool {
+    refs.terminal == stored.terminal
+        && refs.node.as_str() == stored.node.as_ref()
+        && refs.service_account.as_str() == stored.service_account.as_deref().unwrap_or("")
+        && slice_eq_arc(&refs.secrets, &stored.secrets)
+        && slice_eq_arc(&refs.configmaps, &stored.configmaps)
+        && slice_eq_arc(&refs.pvcs, &stored.pvcs)
 }
 
 /// `metadata.annotations` key marking a kubelet mirror Pod.
@@ -216,52 +413,23 @@ pub fn pod_refs(pod: &Pod) -> Option<PodRefs> {
         return Some(refs);
     }
     refs.service_account.clone_from(&spec.service_account_name);
-    for s in &spec.image_pull_secrets {
-        push_unique(&mut refs.secrets, &s.name);
-    }
-    for vol in &spec.volumes {
-        let src = &vol.volume_source;
-        if let Some(s) = &src.secret {
-            push_unique(&mut refs.secrets, &s.secret_name);
-        }
-        if let Some(cm) = &src.config_map {
-            push_unique(&mut refs.configmaps, &cm.local_object_reference.name);
-        }
-        if let Some(csi) = &src.csi {
-            if let Some(r) = &csi.node_publish_secret_ref {
-                push_unique(&mut refs.secrets, &r.name);
-            }
-        }
-        if let Some(pvc) = &src.persistent_volume_claim {
-            push_unique(&mut refs.pvcs, &pvc.claim_name);
-        }
-        if src.ephemeral.is_some() {
-            let claim = format!("{}-{}", pod.metadata.name, vol.name);
-            push_unique(&mut refs.pvcs, &claim);
-        }
-        if let Some(proj) = &src.projected {
-            for p in proj.sources.iter().flatten() {
-                if let Some(s) = &p.secret {
-                    push_unique(&mut refs.secrets, &s.local_object_reference.name);
-                }
-                if let Some(cm) = &p.config_map {
-                    push_unique(&mut refs.configmaps, &cm.local_object_reference.name);
+    visit_pod_sources(pod, |kind| {
+        match kind {
+            PodRefKind::Secret(s) => push_unique(&mut refs.secrets, s),
+            PodRefKind::ConfigMap(cm) => push_unique(&mut refs.configmaps, cm),
+            PodRefKind::Pvc(pvc) => push_unique(&mut refs.pvcs, pvc),
+            PodRefKind::EphemeralPvc(pod_name, vol_name) => {
+                if !refs
+                    .pvcs
+                    .iter()
+                    .any(|x| eq_hyphen(x.as_str(), pod_name, vol_name))
+                {
+                    refs.pvcs.push(format!("{pod_name}-{vol_name}"));
                 }
             }
         }
-    }
-    let containers: Vec<&Container> = spec
-        .init_containers
-        .iter()
-        .chain(spec.containers.iter().flatten())
-        .collect();
-    for c in containers {
-        visit_env(&c.env, &c.env_from, &mut refs);
-    }
-    for ec in &spec.ephemeral_containers {
-        let c = &ec.ephemeral_container_common;
-        visit_env(&c.env, &c.env_from, &mut refs);
-    }
+        true
+    });
     Some(refs)
 }
 
@@ -285,24 +453,105 @@ struct PvInfo {
 
 #[derive(Debug, Default)]
 struct GraphInner {
-    /// `namespace/name` of every bound Pod -> its references.
-    pods: HashMap<(String, String), PodRefs>,
+    /// `namespace -> name` of every bound Pod -> its references.
+    pods: HashMap<Arc<str>, HashMap<Box<str>, StoredPodRefs>>,
     /// Node name -> reference counts.
-    nodes: HashMap<String, NodeEdges>,
+    nodes: HashMap<Arc<str>, NodeEdges>,
     /// PVC namespace -> name -> binding (only `Bound` PVCs with a volume
     /// name and a uid).
-    pvc_volume: HashMap<String, HashMap<String, PvcBinding>>,
+    pvc_volume: HashMap<Arc<str>, HashMap<Box<str>, PvcBinding>>,
     /// PV name -> claim reference + node-side CSI secrets.
-    pvs: HashMap<String, PvInfo>,
+    pvs: HashMap<Box<str>, PvInfo>,
     /// `VolumeAttachment` name -> `spec.nodeName`.
-    attachments: HashMap<String, String>,
+    attachments: HashMap<Box<str>, Arc<str>>,
     /// `PodCertificateRequest` namespace -> name -> `spec.nodeName`.
-    pcrs: HashMap<String, HashMap<String, String>>,
+    pcrs: HashMap<Arc<str>, HashMap<Box<str>, Arc<str>>>,
+}
+
+fn intern_edge_name(map: Option<&NsNames>, ns: &str, name: String) -> Arc<str> {
+    if let Some((existing, _)) = map
+        .and_then(|m| m.get(ns))
+        .and_then(|inner| inner.get_key_value(name.as_str()))
+    {
+        return Arc::clone(existing);
+    }
+    Arc::from(name)
+}
+
+fn remove_pod_entry(
+    pods: &mut HashMap<Arc<str>, HashMap<Box<str>, StoredPodRefs>>,
+    ns: &str,
+    name: &str,
+) -> Option<StoredPodRefs> {
+    let inner = pods.get_mut(ns)?;
+    let removed = inner.remove(name)?;
+    if inner.is_empty() {
+        pods.remove(ns);
+    }
+    Some(removed)
 }
 
 impl GraphInner {
-    fn add_pod_edges(&mut self, ns: &str, refs: &PodRefs) {
-        let edges = self.nodes.entry(refs.node.clone()).or_default();
+    fn intern_ns(&self, ns: &str) -> Arc<str> {
+        if let Some((k, _)) = self.pods.get_key_value(ns) {
+            return Arc::clone(k);
+        }
+        if let Some((k, _)) = self.pvc_volume.get_key_value(ns) {
+            return Arc::clone(k);
+        }
+        if let Some((k, _)) = self.pcrs.get_key_value(ns) {
+            return Arc::clone(k);
+        }
+        Arc::from(ns)
+    }
+
+    fn intern_node(&self, node: &str) -> Arc<str> {
+        if let Some((k, _)) = self.nodes.get_key_value(node) {
+            return Arc::clone(k);
+        }
+        Arc::from(node)
+    }
+
+    fn build_stored_refs(&self, ns: &str, refs: PodRefs) -> StoredPodRefs {
+        let edges = self.nodes.get(refs.node.as_str());
+        let node = self
+            .nodes
+            .get_key_value(refs.node.as_str())
+            .map_or_else(|| Arc::from(refs.node), |(k, _)| Arc::clone(k));
+        let secrets = refs
+            .secrets
+            .into_iter()
+            .map(|s| intern_edge_name(edges.map(|e| &e.secrets), ns, s))
+            .collect();
+        let configmaps = refs
+            .configmaps
+            .into_iter()
+            .map(|cm| intern_edge_name(edges.map(|e| &e.configmaps), ns, cm))
+            .collect();
+        let pvcs = refs
+            .pvcs
+            .into_iter()
+            .map(|pvc| intern_edge_name(edges.map(|e| &e.pvcs), ns, pvc))
+            .collect();
+        let service_account = (!refs.service_account.is_empty()).then(|| {
+            intern_edge_name(edges.map(|e| &e.service_accounts), ns, refs.service_account)
+        });
+        StoredPodRefs {
+            node,
+            secrets,
+            configmaps,
+            pvcs,
+            service_account,
+            terminal: refs.terminal,
+        }
+    }
+
+    fn add_pod_edges(&mut self, ns: &Arc<str>, refs: &StoredPodRefs) {
+        let edges = if let Some(existing) = self.nodes.get_mut(refs.node.as_ref()) {
+            existing
+        } else {
+            self.nodes.entry(Arc::clone(&refs.node)).or_default()
+        };
         edges.pods += 1;
         ns_add(&mut edges.secrets, ns, &refs.secrets);
         ns_add(&mut edges.configmaps, ns, &refs.configmaps);
@@ -310,17 +559,13 @@ impl GraphInner {
         if !refs.terminal {
             ns_add(&mut edges.live_pvcs, ns, &refs.pvcs);
         }
-        if !refs.service_account.is_empty() {
-            ns_add(
-                &mut edges.service_accounts,
-                ns,
-                core::slice::from_ref(&refs.service_account),
-            );
+        if let Some(sa) = &refs.service_account {
+            ns_add(&mut edges.service_accounts, ns, core::slice::from_ref(sa));
         }
     }
 
-    fn remove_pod_edges(&mut self, ns: &str, refs: &PodRefs) {
-        let Some(edges) = self.nodes.get_mut(refs.node.as_str()) else {
+    fn remove_pod_edges(&mut self, ns: &str, refs: &StoredPodRefs) {
+        let Some(edges) = self.nodes.get_mut(refs.node.as_ref()) else {
             return;
         };
         edges.pods = edges.pods.saturating_sub(1);
@@ -330,15 +575,11 @@ impl GraphInner {
         if !refs.terminal {
             ns_remove(&mut edges.live_pvcs, ns, &refs.pvcs);
         }
-        if !refs.service_account.is_empty() {
-            ns_remove(
-                &mut edges.service_accounts,
-                ns,
-                core::slice::from_ref(&refs.service_account),
-            );
+        if let Some(sa) = &refs.service_account {
+            ns_remove(&mut edges.service_accounts, ns, core::slice::from_ref(sa));
         }
         if edges.is_empty() {
-            self.nodes.remove(refs.node.as_str());
+            self.nodes.remove(refs.node.as_ref());
         }
     }
 
@@ -372,7 +613,7 @@ impl GraphInner {
     }
 }
 
-fn remove_pvc(map: &mut HashMap<String, HashMap<String, PvcBinding>>, ns: &str, name: &str) {
+fn remove_pvc(map: &mut HashMap<Arc<str>, HashMap<Box<str>, PvcBinding>>, ns: &str, name: &str) {
     if let Some(m) = map.get_mut(ns) {
         m.remove(name);
         if m.is_empty() {
@@ -471,26 +712,62 @@ impl NodeGraph {
     /// Adds or replaces `pod` (unbound Pods are removed from the graph).
     pub fn upsert_pod(&self, pod: &Pod) {
         let ns = pod.metadata.namespace.as_str();
-        let key = (ns.to_owned(), pod.metadata.name.clone());
+        let name = pod.metadata.name.as_str();
+        // Fast path for no-op Pod status heartbeats and already-absent unbound
+        // Pods: borrowed lookup under a shared read lock with zero allocations.
+        {
+            let g = self.read();
+            let existing = g.pods.get(ns).and_then(|m| m.get(name));
+            if pod.spec.node_name.is_empty() {
+                if existing.is_none() {
+                    return;
+                }
+            } else if let Some(old) = existing {
+                if pod_matches_stored(pod, old) {
+                    return;
+                }
+            }
+        }
         let refs = pod_refs(pod);
         let mut g = self.write();
-        if let Some(old) = g.pods.remove(&key) {
-            if refs.as_ref() == Some(&old) {
-                g.pods.insert(key, old);
-                return;
+        if let Some(old) = g.pods.get(ns).and_then(|m| m.get(name)) {
+            if let Some(refs) = &refs {
+                if refs_eq_stored(refs, old) {
+                    return;
+                }
             }
-            g.remove_pod_edges(ns, &old);
+        } else if refs.is_none() {
+            return;
         }
         if let Some(refs) = refs {
-            g.add_pod_edges(ns, &refs);
-            g.pods.insert(key, refs);
+            let ns_arc = g.intern_ns(ns);
+            let stored = g.build_stored_refs(ns, refs);
+            g.add_pod_edges(&ns_arc, &stored);
+            let prev = if let Some(ns_map) = g.pods.get_mut(ns) {
+                if let Some(slot) = ns_map.get_mut(name) {
+                    Some(std::mem::replace(slot, stored))
+                } else {
+                    ns_map.insert(Box::from(name), stored);
+                    None
+                }
+            } else {
+                let mut ns_map = HashMap::new();
+                ns_map.insert(Box::from(name), stored);
+                g.pods.insert(ns_arc, ns_map);
+                None
+            };
+            if let Some(prev) = prev {
+                g.remove_pod_edges(ns, &prev);
+            }
+        } else if let Some(old) = remove_pod_entry(&mut g.pods, ns, name) {
+            g.remove_pod_edges(ns, &old);
         }
     }
 
     /// Removes the Pod `namespace/name`.
     pub fn delete_pod(&self, namespace: &str, name: &str) {
         let mut g = self.write();
-        if let Some(old) = g.pods.remove(&(namespace.to_owned(), name.to_owned())) {
+        if let Some(old) = remove_pod_entry(&mut g.pods, namespace, name) {
             g.remove_pod_edges(namespace, &old);
         }
     }
@@ -505,13 +782,22 @@ impl NodeGraph {
             && !pvc.metadata.uid.is_empty();
         let mut g = self.write();
         if bound {
-            g.pvc_volume.entry(ns.to_owned()).or_default().insert(
-                name.to_owned(),
-                PvcBinding {
-                    volume: pvc.spec.volume_name.clone(),
-                    uid: pvc.metadata.uid.clone(),
-                },
-            );
+            let binding = PvcBinding {
+                volume: pvc.spec.volume_name.clone(),
+                uid: pvc.metadata.uid.clone(),
+            };
+            if let Some(ns_map) = g.pvc_volume.get_mut(ns) {
+                if let Some(slot) = ns_map.get_mut(name) {
+                    *slot = binding;
+                } else {
+                    ns_map.insert(Box::from(name), binding);
+                }
+            } else {
+                let ns_arc = g.intern_ns(ns);
+                let mut ns_map = HashMap::new();
+                ns_map.insert(Box::from(name), binding);
+                g.pvc_volume.insert(ns_arc, ns_map);
+            }
         } else {
             remove_pvc(&mut g.pvc_volume, ns, name);
         }
@@ -554,13 +840,16 @@ impl NodeGraph {
                 }
             }
         }
-        self.write().pvs.insert(
-            pv.metadata.name.clone(),
-            PvInfo {
-                claim: Some(claim),
-                secrets,
-            },
-        );
+        let info = PvInfo {
+            claim: Some(claim),
+            secrets,
+        };
+        let mut g = self.write();
+        if let Some(slot) = g.pvs.get_mut(pv.metadata.name.as_str()) {
+            *slot = info;
+        } else {
+            g.pvs.insert(Box::from(pv.metadata.name.as_str()), info);
+        }
     }
 
     /// Removes the PV `name`.
@@ -575,8 +864,13 @@ impl NodeGraph {
         let mut g = self.write();
         if node.is_empty() {
             g.attachments.remove(name);
-        } else if g.attachments.get(name).is_none_or(|n| n != node) {
-            g.attachments.insert(name.to_owned(), node.to_owned());
+        } else if g.attachments.get(name).is_none_or(|n| n.as_ref() != node) {
+            let node_arc = g.intern_node(node);
+            if let Some(slot) = g.attachments.get_mut(name) {
+                *slot = node_arc;
+            } else {
+                g.attachments.insert(Box::from(name), node_arc);
+            }
         }
     }
 
@@ -593,10 +887,26 @@ impl NodeGraph {
             remove_pcr(&mut g.pcrs, namespace, name);
             return;
         }
-        g.pcrs
-            .entry(namespace.to_owned())
-            .or_default()
-            .insert(name.to_owned(), node_name.to_owned());
+        if g.pcrs
+            .get(namespace)
+            .and_then(|m| m.get(name))
+            .is_some_and(|n| n.as_ref() == node_name)
+        {
+            return;
+        }
+        let node_arc = g.intern_node(node_name);
+        if let Some(ns_map) = g.pcrs.get_mut(namespace) {
+            if let Some(slot) = ns_map.get_mut(name) {
+                *slot = node_arc;
+            } else {
+                ns_map.insert(Box::from(name), node_arc);
+            }
+        } else {
+            let ns_arc = g.intern_ns(namespace);
+            let mut ns_map = HashMap::new();
+            ns_map.insert(Box::from(name), node_arc);
+            g.pcrs.insert(ns_arc, ns_map);
+        }
     }
 
     /// Removes the `PodCertificateRequest` `namespace/name`.
@@ -651,7 +961,7 @@ impl NodeGraph {
     /// Number of bound Pods tracked.
     #[must_use]
     pub fn pod_count(&self) -> usize {
-        self.read().pods.len()
+        self.read().pods.values().map(HashMap::len).sum()
     }
 
     /// Number of nodes with at least one edge.
@@ -667,14 +977,14 @@ impl NodeGraph {
         if let GraphObject::VolumeAttachment { name } = object {
             // Not Pod-derived: a node without any bound Pod still reads its
             // own attachments.
-            return g.attachments.get(name).is_some_and(|n| n == node);
+            return g.attachments.get(name).is_some_and(|n| n.as_ref() == node);
         }
         if let GraphObject::PodCertificateRequest { namespace, name } = object {
             return g
                 .pcrs
                 .get(namespace)
                 .and_then(|m| m.get(name))
-                .is_some_and(|owner| owner == node);
+                .is_some_and(|owner| owner.as_ref() == node);
         }
         let Some(edges) = g.nodes.get(node) else {
             return false;
@@ -705,7 +1015,7 @@ impl NodeGraph {
     }
 }
 
-fn remove_pcr(map: &mut HashMap<String, HashMap<String, String>>, ns: &str, name: &str) {
+fn remove_pcr(map: &mut HashMap<Arc<str>, HashMap<Box<str>, Arc<str>>>, ns: &str, name: &str) {
     if let Some(inner) = map.get_mut(ns) {
         inner.remove(name);
         if inner.is_empty() {
@@ -1806,5 +2116,86 @@ mod tests {
                 assert_eq!(list(None), Decision::NoOpinion, "{verb} {ns:?}");
             }
         }
+    }
+
+    #[test]
+    fn upsert_pod_noop_heartbeat_and_ref_updates() {
+        let graph = NodeGraph::new();
+        let mut p = pod("ns", "app", "node-a", "", "");
+        p.spec.service_account_name = "sa-a".into();
+        p.spec.image_pull_secrets = vec![rk_api_core::LocalObjectReference { name: "reg".into() }];
+        p.spec.volumes.push(rk_api_core::Volume {
+            name: "scratch".into(),
+            volume_source: rk_api_core::VolumeSource {
+                ephemeral: Some(Box::default()),
+                ..rk_api_core::VolumeSource::default()
+            },
+        });
+        graph.upsert_pod(&p);
+        assert_eq!(graph.pod_count(), 1);
+        assert!(graph.has_path(
+            "node-a",
+            GraphObject::Secret {
+                namespace: "ns",
+                name: "reg",
+            }
+        ));
+        assert!(graph.has_path(
+            "node-a",
+            GraphObject::LivePersistentVolumeClaim {
+                namespace: "ns",
+                name: "app-scratch",
+            }
+        ));
+
+        // Status-only heartbeat (no-op fast path) leaves all edges intact.
+        p.status.phase = "Running".into();
+        p.status.pod_ip = "10.0.0.5".into();
+        graph.upsert_pod(&p);
+        assert_eq!(graph.pod_count(), 1);
+        assert!(graph.has_path(
+            "node-a",
+            GraphObject::LivePersistentVolumeClaim {
+                namespace: "ns",
+                name: "app-scratch",
+            }
+        ));
+
+        // Transitioning to terminal drops live_pvcs while keeping pvcs.
+        p.status.phase = "Succeeded".into();
+        graph.upsert_pod(&p);
+        assert!(!graph.has_path(
+            "node-a",
+            GraphObject::LivePersistentVolumeClaim {
+                namespace: "ns",
+                name: "app-scratch",
+            }
+        ));
+        assert!(graph.has_path(
+            "node-a",
+            GraphObject::PersistentVolumeClaim {
+                namespace: "ns",
+                name: "app-scratch",
+            }
+        ));
+
+        // Adding a second pod in the same namespace shares Arc<str> keys cleanly.
+        let mut p2 = pod("ns", "app-2", "node-a", "", "");
+        p2.spec.service_account_name = "sa-a".into();
+        graph.upsert_pod(&p2);
+        assert_eq!(graph.pod_count(), 2);
+
+        graph.delete_pod("ns", "app");
+        assert_eq!(graph.pod_count(), 1);
+        assert!(graph.has_path(
+            "node-a",
+            GraphObject::ServiceAccount {
+                namespace: "ns",
+                name: "sa-a",
+            }
+        ));
+        graph.delete_pod("ns", "app-2");
+        assert_eq!(graph.pod_count(), 0);
+        assert_eq!(graph.node_count(), 0);
     }
 }

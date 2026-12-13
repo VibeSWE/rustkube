@@ -23,7 +23,7 @@
 //! with zero `system:masters` bypass.
 
 #![recursion_limit = "256"]
-#![forbid(unsafe_code)]
+#![deny(unsafe_code)]
 #![deny(clippy::indexing_slicing)]
 #![warn(missing_docs)]
 #![cfg_attr(
@@ -57,6 +57,7 @@ pub mod error;
 pub mod forward_accept;
 pub mod ha_server;
 pub mod ha_voter;
+pub mod heap_trim;
 pub mod history;
 mod https;
 mod lease_fence;

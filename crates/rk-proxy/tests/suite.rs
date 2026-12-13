@@ -562,7 +562,7 @@ fn homelab_43_service_corpus_incremental_mutation_touches_only_one_service() {
     // Proves ONLY that 1 service is touched, NOT the other 42 services!
     assert_eq!(delta.touched_service_count(), 1);
     assert_eq!(delta.updated_services.len(), 1);
-    assert_eq!(delta.updated_services[0].id.name, "app-cluster-01");
+    assert_eq!(&*delta.updated_services[0].id.name, "app-cluster-01");
     assert_eq!(delta.added_services.len(), 0);
     assert_eq!(delta.deleted_services.len(), 0);
     assert_eq!(delta.hairpin_v4_added, vec![Ipv4Addr::new(10, 244, 1, 250)]);

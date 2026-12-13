@@ -2631,7 +2631,9 @@ pub async fn run_csr_controller<C>(
         .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER);
     let factory = SharedInformerFactory::with_default_config(
         client.clone(),
-        InformerConfig::new().with_request_context(ctx.clone()),
+        InformerConfig::new()
+            .with_request_context(ctx.clone())
+            .with_strip_managed_fields(true),
     );
     let sub = SubscriptionConfig::new(256)
         .with_overflow_policy(OverflowPolicy::Wait)

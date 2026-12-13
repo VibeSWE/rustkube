@@ -24,6 +24,7 @@
 //! deterministic, independent of input order, and unaffected by unrelated
 //! roles.
 
+use std::borrow::{Borrow, Cow};
 use std::collections::{BTreeMap, BTreeSet};
 
 use rk_api_rbac::{ClusterRole, PolicyRule};
@@ -61,13 +62,17 @@ fn semantic_key(r: &PolicyRule) -> RuleKey<'_> {
 /// Ordered candidates (selector order, then name order, self skipped) of an
 /// aggregated role; `None` for a leaf (no `aggregationRule`, or a selector
 /// that fails to parse — the controller then keeps the stored rules).
-fn candidates(roles: &[ClusterRole], by_name: &[usize], target: usize) -> Option<Vec<usize>> {
-    let role = roles.get(target)?;
+fn candidates<R: Borrow<ClusterRole>>(
+    roles: &[R],
+    by_name: &[usize],
+    target: usize,
+) -> Option<Vec<usize>> {
+    let role = roles.get(target)?.borrow();
     let rule = role.aggregation_rule.as_ref()?;
     let mut out = Vec::new();
     for selector in &rule.cluster_role_selectors {
         for &j in by_name {
-            let Some(candidate) = roles.get(j) else {
+            let Some(candidate) = roles.get(j).map(Borrow::borrow) else {
                 continue;
             };
             if candidate.metadata.name == role.metadata.name {
@@ -87,7 +92,11 @@ fn leaf_rules(role: Option<&ClusterRole>) -> &[PolicyRule] {
 }
 
 /// Ordered DFS expansion of aggregated role `root` down to leaf rules.
-fn expand(roles: &[ClusterRole], graph: &[Option<Vec<usize>>], root: usize) -> Vec<PolicyRule> {
+fn expand<R: Borrow<ClusterRole>>(
+    roles: &[R],
+    graph: &[Option<Vec<usize>>],
+    root: usize,
+) -> Vec<PolicyRule> {
     let mut visited = vec![false; roles.len()];
     if let Some(v) = visited.get_mut(root) {
         *v = true;
@@ -115,7 +124,7 @@ fn expand(roles: &[ClusterRole], graph: &[Option<Vec<usize>>], root: usize) -> V
             stack.push((j, 0));
             continue;
         }
-        for r in leaf_rules(roles.get(j)) {
+        for r in leaf_rules(roles.get(j).map(Borrow::borrow)) {
             if seen.insert(semantic_key(r)) {
                 out.push(r.clone());
             }
@@ -124,15 +133,16 @@ fn expand(roles: &[ClusterRole], graph: &[Option<Vec<usize>>], root: usize) -> V
     out
 }
 
-/// Effective rules of every `ClusterRole` (index-aligned with `roles`):
-/// stored rules for plain roles (and aggregated roles with an unparsable
-/// selector), aggregated rules for roles with an `aggregationRule`.
-#[must_use]
-pub fn aggregate_cluster_roles(roles: &[ClusterRole]) -> Vec<Vec<PolicyRule>> {
+/// Effective rules of every `ClusterRole` (index-aligned with `roles`),
+/// borrowing leaf rule slices without cloning and only materialising owned
+/// `Vec<PolicyRule>`s for roles with a valid `aggregationRule`.
+pub(crate) fn effective_cluster_role_rules<R: Borrow<ClusterRole>>(
+    roles: &[R],
+) -> Vec<Cow<'_, [PolicyRule]>> {
     let mut order: Vec<(&str, usize)> = roles
         .iter()
         .enumerate()
-        .map(|(i, r)| (r.metadata.name.as_str(), i))
+        .map(|(i, r)| (r.borrow().metadata.name.as_str(), i))
         .collect();
     order.sort_unstable();
     let by_name: Vec<usize> = order.iter().map(|&(_, i)| i).collect();
@@ -143,9 +153,20 @@ pub fn aggregate_cluster_roles(roles: &[ClusterRole]) -> Vec<Vec<PolicyRule>> {
         .iter()
         .enumerate()
         .map(|(i, role)| match graph.get(i) {
-            Some(Some(_)) => expand(roles, &graph, i),
-            _ => leaf_rules(Some(role)).to_vec(),
+            Some(Some(_)) => Cow::Owned(expand(roles, &graph, i)),
+            _ => Cow::Borrowed(leaf_rules(Some(role.borrow()))),
         })
+        .collect()
+}
+
+/// Effective rules of every `ClusterRole` (index-aligned with `roles`):
+/// stored rules for plain roles (and aggregated roles with an unparsable
+/// selector), aggregated rules for roles with an `aggregationRule`.
+#[must_use]
+pub fn aggregate_cluster_roles(roles: &[ClusterRole]) -> Vec<Vec<PolicyRule>> {
+    effective_cluster_role_rules(roles)
+        .into_iter()
+        .map(Cow::into_owned)
         .collect()
 }
 

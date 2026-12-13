@@ -21,15 +21,17 @@
 //! `k8s:enc:` envelopes stay encrypted and no KMS / AEAD key is ever consulted.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::io::Write;
+use std::io::{self, BufReader, Read, Seek, SeekFrom, Write};
 use std::os::fd::{AsFd, OwnedFd};
 use std::path::{Path, PathBuf};
 
 use bytes::Bytes;
+use ring::digest;
 use rk_mvcc_cacher::Snapshot;
 use rk_raft_store::checkpoint::{
-    checkpoint_file_name, decode_checkpoint, parse_checkpoint_file_name,
+    checkpoint_file_name, parse_checkpoint_file_name, scan_checkpoint_reader,
 };
+use rk_raft_store::ha::snapshot::{SNAPSHOT_MAGIC, scan_rkhs_reader};
 use rk_raft_store::{RaftConfig, RaftStore, StoreCapture};
 use rk_store_api::{KvEntry, Revision};
 use rk_wal::device::{SegmentName, parse_segment_name};
@@ -41,8 +43,8 @@ use crate::format::{
     SourceKind, TOOL,
 };
 use crate::fsx::{
-    DataDirLock, OutputFile, SourceDir, list_names, open_file_at, open_subdir_checked,
-    read_bounded, stat_at, unix_now,
+    DataDirLock, OutputFile, SourceDir, list_names, open_file_at, open_subdir_checked, stat_at,
+    unix_now,
 };
 use crate::manifest::{ClusterManifest, MANIFEST_FILE};
 
@@ -274,8 +276,6 @@ pub(crate) enum TtlSource<'a> {
     None,
     /// `key -> ttl_secs` captured atomically alongside an MVCC snapshot.
     Map(&'a BTreeMap<Bytes, u32>),
-    /// Strictly ascending `(entry_index, ttl_secs)` decoded from a checkpoint.
-    Indexed(&'a [(u64, u32)]),
 }
 
 fn write_entries(
@@ -308,27 +308,10 @@ fn write_entries(
         inventory: inv.finish(),
     };
     let mut w = SnapshotWriter::begin(out, &header)?;
-    let mut ttl_cursor = 0usize;
-    for (idx, e) in entries.iter().enumerate() {
+    for e in entries.iter() {
         let ttl = match ttls {
             TtlSource::None => None,
             TtlSource::Map(m) => m.get(&e.key).copied().filter(|&t| t > 0),
-            TtlSource::Indexed(slice) => {
-                let idx_u64 = u64::try_from(idx).unwrap_or(u64::MAX);
-                let mut found = None;
-                while let Some(&(t_idx, t_secs)) = slice.get(ttl_cursor) {
-                    if t_idx < idx_u64 {
-                        ttl_cursor += 1;
-                    } else {
-                        if t_idx == idx_u64 && t_secs > 0 {
-                            found = Some(t_secs);
-                            ttl_cursor += 1;
-                        }
-                        break;
-                    }
-                }
-                found
-            }
         };
         w.push(e, ttl)?;
     }
@@ -718,6 +701,212 @@ fn restored_manifest(src: &SourceDir) -> Result<Option<ClusterManifest>> {
 /// `rk-checkpoints/` (`RKCK`, or an HA voter's `RKHS` envelopes, whose embedded checkpoint
 /// must match the envelope and file index; the hard-state sidecar is skipped). No layout
 /// or an ambiguous mix of layouts is [`ErrorKind::Refused`] before anything is read.
+struct HashingReader<R> {
+    inner: R,
+    ctx: Option<digest::Context>,
+}
+
+impl<R: Read> Read for HashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if let Some(ctx) = self.ctx.as_mut() {
+            ctx.update(buf.get(..n).unwrap_or_default());
+        }
+        Ok(n)
+    }
+}
+
+struct StreamCheckpointCtx<'a> {
+    is_rkhs: bool,
+    index: u64,
+    max_checkpoint_bytes: u64,
+    manifest: Option<&'a ClusterManifest>,
+    ckpt_path: &'a Path,
+    out: &'a OutputFile,
+    path: &'a Path,
+    identity: &'a SourceIdentity,
+    opts: &'a SaveOptions,
+}
+
+type ScannedArchiveHeader = (SnapshotHeader, Vec<(u64, u32)>);
+
+/// Pass 1 of [`stream_checkpoint_to_archive`]: stream-verify the checkpoint, compute its
+/// inventory + optional manifest SHA-256, and build the [`SnapshotHeader`] + TTL table.
+fn scan_checkpoint_for_archive(
+    file: &mut std::fs::File,
+    ctx: &StreamCheckpointCtx<'_>,
+) -> Result<Option<ScannedArchiveHeader>> {
+    let need_sha = ctx.manifest.is_some_and(|m| ctx.index == m.restore_index);
+    let mut inv = InventoryBuilder::default();
+    let (mut keys, mut value_bytes) = (0u64, 0u64);
+    let mut hr = HashingReader {
+        inner: BufReader::with_capacity(256 * 1024, file),
+        ctx: need_sha.then(|| digest::Context::new(&digest::SHA256)),
+    };
+    let (ck_meta, ttls) = if ctx.is_rkhs {
+        let Ok(Ok((ha_meta, scanned, _))) = scan_rkhs_reader(
+            &mut hr,
+            ctx.max_checkpoint_bytes,
+            ctx.max_checkpoint_bytes,
+            true,
+            |key, value, _c, _m, _v| {
+                inv.observe(key, value);
+                keys = keys.saturating_add(1);
+                value_bytes =
+                    value_bytes.saturating_add(u64::try_from(value.len()).unwrap_or(u64::MAX));
+                Ok(())
+            },
+        ) else {
+            return Ok(None);
+        };
+        if ha_meta.index != ctx.index || scanned.meta.applied_index != ctx.index {
+            return Ok(None);
+        }
+        (scanned.meta, scanned.ttls)
+    } else {
+        let Ok(Ok(scanned)) = scan_checkpoint_reader(
+            &mut hr,
+            ctx.max_checkpoint_bytes,
+            true,
+            |key, value, _c, _m, _v| {
+                inv.observe(key, value);
+                keys = keys.saturating_add(1);
+                value_bytes =
+                    value_bytes.saturating_add(u64::try_from(value.len()).unwrap_or(u64::MAX));
+                Ok(())
+            },
+        ) else {
+            return Ok(None);
+        };
+        if scanned.meta.applied_index != ctx.index {
+            return Ok(None);
+        }
+        (scanned.meta, scanned.ttls)
+    };
+    let sha = hr.ctx.map(|c| {
+        let mut out_sha = [0u8; 32];
+        out_sha.copy_from_slice(c.finish().as_ref());
+        out_sha
+    });
+    // Astra 6.2 R6 P1: a restored dir's checkpoint must continue its manifest (the
+    // exact `bootstrap_checkpoint_sha256` at the restore index) — fail closed before
+    // any archive byte, never a foreign checkpoint under this cluster's identity.
+    if let Some(m) = ctx.manifest {
+        crate::restore::continues_manifest(ctx.index, &ck_meta, sha.as_ref(), m)
+            .map_err(|why| crate::restore::not_restored(ctx.ckpt_path, &why))?;
+    }
+    let created = ctx.opts.created_unix_secs.unwrap_or_else(unix_now);
+    let header = SnapshotHeader {
+        format_version: FORMAT_VERSION,
+        created_unix_secs: created,
+        head_rev: ck_meta.current_rev,
+        compacted_rev: ck_meta.compacted_rev,
+        source_term: ck_meta.term,
+        source_applied_index: ck_meta.applied_index,
+        key_count: keys,
+        value_bytes,
+        source: SourceKind::CheckpointOnly,
+        identity: ctx.identity.clone(),
+        tool: TOOL.to_owned(),
+        inventory: inv.finish(),
+    };
+    Ok(Some((header, ttls)))
+}
+
+/// Streams a verified `RKCK` or `RKHS` checkpoint file directly into an `RKSNAP` archive
+/// using two bounded-memory sequential passes over the pinned file descriptor (Pass 1:
+/// verify + inventory + optional manifest SHA-256; Pass 2: stream records into
+/// [`SnapshotWriter`]).
+fn stream_checkpoint_to_archive(
+    mut file: std::fs::File,
+    ctx: &StreamCheckpointCtx<'_>,
+) -> Result<Option<SaveReport>> {
+    let Some((header, ttls)) = scan_checkpoint_for_archive(&mut file, ctx)? else {
+        return Ok(None);
+    };
+    let (header, fin) = ctx.out.write(&mut |w| {
+        file.seek(SeekFrom::Start(0))
+            .map_err(|e| io_err("rewind checkpoint", ctx.ckpt_path, e))?;
+        let mut reader = BufReader::with_capacity(256 * 1024, &mut file);
+        let mut writer = SnapshotWriter::begin(w, &header)?;
+        let mut ttl_cursor = 0usize;
+        let mut entry_idx = 0u64;
+        let mut write_err: Option<crate::Error> = None;
+        let mut push_entry =
+            |key: &[u8],
+             value: &[u8],
+             create_rev: Revision,
+             mod_rev: Revision,
+             version: u64|
+             -> core::result::Result<(), rk_raft_store::codec::CodecError> {
+                let mut ttl = None;
+                while let Some(&(t_idx, t_secs)) = ttls.get(ttl_cursor) {
+                    if t_idx < entry_idx {
+                        ttl_cursor += 1;
+                    } else {
+                        if t_idx == entry_idx && t_secs > 0 {
+                            ttl = Some(t_secs);
+                            ttl_cursor += 1;
+                        }
+                        break;
+                    }
+                }
+                entry_idx = entry_idx.saturating_add(1);
+                let e = KvEntry {
+                    key: Bytes::copy_from_slice(key),
+                    value: Bytes::copy_from_slice(value),
+                    create_rev,
+                    mod_rev,
+                    version,
+                };
+                if let Err(err) = writer.push(&e, ttl) {
+                    write_err = Some(err);
+                    return Err(rk_raft_store::codec::CodecError::Invalid(
+                        "archive write failed",
+                    ));
+                }
+                Ok(())
+            };
+        let scan_ok = if ctx.is_rkhs {
+            scan_rkhs_reader(
+                &mut reader,
+                ctx.max_checkpoint_bytes,
+                ctx.max_checkpoint_bytes,
+                true,
+                &mut push_entry,
+            )
+            .map(|r| r.is_ok())
+        } else {
+            scan_checkpoint_reader(&mut reader, ctx.max_checkpoint_bytes, true, &mut push_entry)
+                .map(|r| r.is_ok())
+        };
+        if let Some(err) = write_err {
+            return Err(err);
+        }
+        match scan_ok {
+            Ok(true) => {}
+            Ok(false) => {
+                return Err(err(
+                    ErrorKind::Corrupt,
+                    "checkpoint changed while streaming into archive",
+                ));
+            }
+            Err(e) => return Err(io_err("read checkpoint", ctx.ckpt_path, e)),
+        }
+        let fin = writer.finish()?;
+        Ok((header.clone(), fin))
+    })?;
+    Ok(Some(SaveReport {
+        path: ctx.path.to_path_buf(),
+        header,
+        sha256: fin.sha256,
+        file_len: fin.len,
+    }))
+}
+
+/// Saves the newest valid checkpoint from `data_dir` without acquiring the WAL lock or
+/// replaying tail WAL entries (safe to run alongside a live store; writes an archive
+/// stamped [`SourceKind::CheckpointOnly`]).
 pub fn save_checkpoint_only(
     data_dir: &Path,
     path: &Path,
@@ -760,56 +949,37 @@ pub fn save_checkpoint_only(
         // `O_NOFOLLOW | O_NONBLOCK`: a symlink is skipped and a FIFO named like a
         // checkpoint can never block; anything but a regular file within the bound is
         // skipped, and so is a checkpoint pruned by a running store meanwhile.
-        let Some(raw) = open_file_at(ckpt_fd.as_fd(), name.as_str())
-            .ok()
-            .and_then(|f| read_bounded(f, max_checkpoint_bytes))
-        else {
+        let Ok(mut file) = open_file_at(ckpt_fd.as_fd(), name.as_str()) else {
             continue;
         };
-        let c = if ha_capable && raw.starts_with(&rk_raft_store::ha::snapshot::SNAPSHOT_MAGIC) {
-            let Ok((ha_meta, ck)) =
-                rk_raft_store::ha::snapshot::decode_snapshot(&raw, max_checkpoint_bytes)
-            else {
-                continue;
-            };
-            if ha_meta.index != index || ck.meta.applied_index != index {
-                continue;
-            }
-            ck
-        } else {
-            let Ok(ck) = decode_checkpoint(&raw) else {
-                continue;
-            };
-            if ck.meta.applied_index != index {
-                continue;
-            }
-            ck
+        let Ok(meta) = file.metadata() else {
+            continue;
         };
-        // Astra 6.2 R6 P1: a restored dir's checkpoint must continue its manifest (the
-        // exact `bootstrap_checkpoint_sha256` at the restore index) — fail closed before
-        // any archive byte, never a foreign checkpoint under this cluster's identity.
-        if let Some(m) = manifest.as_ref() {
-            let sha = (index == m.restore_index).then(|| crate::guard::sha256(&raw));
-            crate::restore::continues_manifest(index, &c.meta, sha.as_ref(), m)
-                .map_err(|why| crate::restore::not_restored(&ckpt_dir.join(&name), &why))?;
+        if !meta.is_file() || meta.len() > max_checkpoint_bytes {
+            continue;
         }
-        drop(raw);
-        let meta = CaptureMeta {
-            head_rev: c.meta.current_rev,
-            compacted_rev: c.meta.compacted_rev,
-            term: c.meta.term,
-            applied_index: c.meta.applied_index,
-            source: SourceKind::CheckpointOnly,
-        };
-        return save_to(
-            &out,
-            path,
-            &Entries::Slice(&c.entries),
-            TtlSource::Indexed(c.ttls()),
-            &meta,
-            &identity,
-            opts,
-        );
+        let mut magic = [0u8; 4];
+        if file.read_exact(&mut magic).is_err() || file.seek(SeekFrom::Start(0)).is_err() {
+            continue;
+        }
+        let is_rkhs = ha_capable && magic == SNAPSHOT_MAGIC;
+        let ckpt_path = ckpt_dir.join(&name);
+        if let Some(report) = stream_checkpoint_to_archive(
+            file,
+            &StreamCheckpointCtx {
+                is_rkhs,
+                index,
+                max_checkpoint_bytes,
+                manifest: manifest.as_ref(),
+                ckpt_path: &ckpt_path,
+                out: &out,
+                path,
+                identity: &identity,
+                opts,
+            },
+        )? {
+            return Ok(report);
+        }
     }
     Err(err(
         ErrorKind::Refused,

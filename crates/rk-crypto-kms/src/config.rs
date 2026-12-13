@@ -211,11 +211,29 @@ impl EncryptionConfig {
         }
     }
 
+    /// Checks or decrypts `stored` for `storage_key` without mutating it.
+    ///
+    /// Returns `Ok(None)` when `stored` is already valid plaintext (either no rule
+    /// matches and it has no reserved prefix, or a matching chain accepted it via
+    /// `identity`), and `Ok(Some(plain))` when ciphertext was decrypted.
+    pub(crate) fn decrypt_if_needed(
+        &self,
+        storage_key: &[u8],
+        stored: &[u8],
+    ) -> Result<Option<Bytes>, KmsError> {
+        match self.chain_for(storage_key) {
+            Some(chain) => chain.decrypt_if_encrypted(storage_key, stored),
+            None => {
+                passthrough_check(stored)?;
+                Ok(None)
+            }
+        }
+    }
+
     /// Replaces `entry.value` with its plaintext when the key is encrypted.
     pub fn decrypt_in_place(&self, entry: &mut KvEntry) -> Result<(), KmsError> {
-        match self.chain_for(&entry.key) {
-            Some(chain) => entry.value = chain.decrypt(&entry.key, &entry.value)?.value,
-            None => passthrough_check(&entry.value)?,
+        if let Some(plain) = self.decrypt_if_needed(&entry.key, &entry.value)? {
+            entry.value = plain;
         }
         Ok(())
     }

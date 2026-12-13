@@ -914,7 +914,7 @@ fn crontabs() -> VersionInfo {
             }],
             delete_returns_object: true,
             json_only: false,
-            schema: Some(Arc::new(json!({
+            schema: Some(ResourceInfo::encode_schema(&json!({
                 "type": "object",
                 "properties": { "spec": { "type": "object", "properties": { "cronSpec": { "type": "string" } } } }
             }))),
@@ -1882,7 +1882,7 @@ fn example_resource(plural: &str, kind: &str) -> ResourceInfo {
         subresources: Vec::new(),
         delete_returns_object: true,
         json_only: false,
-        schema: Some(Arc::new(json!({
+        schema: Some(ResourceInfo::encode_schema(&json!({
             "type": "object",
             "properties": { "spec": { "type": "object", "properties": { "size": { "type": "integer" } } } }
         }))),
@@ -2047,7 +2047,7 @@ fn discovery_and_openapi_reject_writes_after_authorization() {
 fn crd_structural_schemas_convert_to_swagger_v2() {
     let api = api();
     let mut things = example_resource("things", "Thing");
-    things.schema = Some(Arc::new(json!({
+    things.schema = Some(ResourceInfo::encode_schema(&json!({
         "type": "object",
         "properties": { "spec": {
             "type": "object",
@@ -2064,7 +2064,7 @@ fn crd_structural_schemas_convert_to_swagger_v2() {
         } }
     })));
     let mut open = example_resource("opens", "Open");
-    open.schema = Some(Arc::new(json!({
+    open.schema = Some(ResourceInfo::encode_schema(&json!({
         "type": "object",
         "x-kubernetes-preserve-unknown-fields": true,
         "properties": { "spec": { "type": "object" } }
@@ -2434,7 +2434,7 @@ const EMBEDDED_KIND_DOC: &str = "kind is a string value representing the type of
 fn crd_root_type_meta_and_object_meta_are_described_like_upstream() {
     let api = api();
     let mut things = example_resource("things", "Thing");
-    things.schema = Some(Arc::new(json!({
+    things.schema = Some(ResourceInfo::encode_schema(&json!({
         "type": "object",
         "description": "Thing is a test custom resource.",
         "properties": {
@@ -2449,7 +2449,7 @@ fn crd_root_type_meta_and_object_meta_are_described_like_upstream() {
         }
     })));
     let mut bare = example_resource("bares", "Bare");
-    bare.schema = Some(Arc::new(json!({ "type": "object" })));
+    bare.schema = Some(ResourceInfo::encode_schema(&json!({ "type": "object" })));
     api.catalog().install(
         "example.com",
         group_priority("example.com"),
@@ -2543,7 +2543,7 @@ fn crd_root_type_meta_and_object_meta_are_described_like_upstream() {
 fn embedded_resources_get_type_and_object_meta() {
     let api = api();
     let mut things = example_resource("things", "Thing");
-    things.schema = Some(Arc::new(json!({
+    things.schema = Some(ResourceInfo::encode_schema(&json!({
         "type": "object",
         "properties": { "spec": {
             "type": "object",

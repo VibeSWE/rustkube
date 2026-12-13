@@ -2180,6 +2180,9 @@ impl LogFollower {
         if wait && self.stage.capacity() > IDLE_STAGE_CAPACITY {
             self.stage = Vec::new();
         }
+        if wait && self.raw_buf.is_empty() && self.raw_buf.capacity() > IDLE_STAGE_CAPACITY {
+            self.raw_buf = Vec::new();
+        }
         Ok(LogBatch {
             chunks,
             wait_for_more: wait && !self.done,

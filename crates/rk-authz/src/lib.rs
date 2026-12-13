@@ -58,7 +58,7 @@ pub mod selectors;
 
 pub use compile::{
     RbacObjectCache, SnapshotStore, compile_snapshot, policy_rule_from_rule, rule_from_policy_rule,
-    try_compile_snapshot,
+    try_compile_snapshot, try_compile_snapshot_refs,
 };
 pub use node::{
     GraphObject, MIRROR_POD_ANNOTATION, NODE_LEASE_NAMESPACE, NodeAuthorizer, NodeGraph, NodeScope,

@@ -84,33 +84,29 @@ impl HaEntry {
         }
     }
 
+    /// Verifies `raw` and returns `(term, index)` without copying into a [`Bytes`] buffer.
+    pub(crate) fn header_from_slice(raw: &[u8]) -> Result<(u64, u64), CodecError> {
+        match raw.get(..2) {
+            Some(m) if m == CONF_MAGIC => {
+                let c = decode_conf(raw)?;
+                Ok((c.term, c.index))
+            }
+            Some(_) => LogEntry::header(raw),
+            None => Err(CodecError::Truncated),
+        }
+    }
+
     /// Verifies `raw` and reads its `(term, index)` header (the payload stays encoded).
     pub fn from_raw(raw: Bytes) -> Result<Self, CodecError> {
-        let (term, index) = match raw.get(..2) {
-            Some(m) if m == CONF_MAGIC => {
-                let c = decode_conf(&raw)?;
-                (c.term, c.index)
-            }
-            Some(_) => LogEntry::header(&raw)?,
-            None => return Err(CodecError::Truncated),
-        };
+        let (term, index) = Self::header_from_slice(&raw)?;
         Ok(HaEntry { term, index, raw })
     }
 
     /// Validates `raw` without copying into a [`Bytes`] buffer (used for pre-scrub format
     /// validation before WAL open prepares or scrubs any slot).
     pub(crate) fn check_format(raw: &[u8]) -> Result<(), CodecError> {
-        match raw.get(..2) {
-            Some(m) if m == CONF_MAGIC => {
-                decode_conf(raw)?;
-                Ok(())
-            }
-            Some(_) => {
-                let _ = LogEntry::header(raw)?;
-                Ok(())
-            }
-            None => Err(CodecError::Truncated),
-        }
+        let _ = Self::header_from_slice(raw)?;
+        Ok(())
     }
 
     /// Decodes the payload (verifying the CRC again).
@@ -188,6 +184,8 @@ pub struct RaftLog {
     snap_index: u64,
     snap_term: u64,
     entries: VecDeque<HaEntry>,
+    /// Total encoded payload bytes currently held in [`Self::entries`].
+    total_bytes: u64,
 }
 
 impl RaftLog {
@@ -198,6 +196,7 @@ impl RaftLog {
             snap_index,
             snap_term,
             entries: VecDeque::new(),
+            total_bytes: 0,
         }
     }
 
@@ -241,6 +240,47 @@ impl RaftLog {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    /// Total encoded payload bytes currently held in memory.
+    #[must_use]
+    pub fn total_bytes(&self) -> u64 {
+        self.total_bytes
+    }
+
+    /// Computes the highest index `<= up_to` to compact away so that retained entries in
+    /// `(compact_index, up_to]` fit within `max_bytes` while keeping at least `min_entries`
+    /// entries below `up_to`. Returns `self.snap_index` when everything already fits.
+    #[must_use]
+    pub(crate) fn compact_index_for_bytes(
+        &self,
+        up_to: u64,
+        max_bytes: u64,
+        min_entries: u64,
+    ) -> u64 {
+        let hi = up_to.min(self.last_index());
+        let Some(end_slot) = self.slot(hi) else {
+            return self.snap_index;
+        };
+        let mut kept_entries = 0u64;
+        let mut kept_bytes = 0u64;
+        for e in self.entries.range(..=end_slot).rev() {
+            let elen = u64::try_from(e.len()).unwrap_or(u64::MAX);
+            if kept_entries >= min_entries && kept_bytes.saturating_add(elen) > max_bytes {
+                return e.index;
+            }
+            kept_entries = kept_entries.saturating_add(1);
+            kept_bytes = kept_bytes.saturating_add(elen);
+        }
+        self.snap_index
+    }
+
+    fn maybe_shrink(&mut self) {
+        let cap = self.entries.capacity();
+        let len = self.entries.len();
+        if cap > 256 && cap > len.saturating_mul(4) {
+            self.entries.shrink_to(len.saturating_mul(2).max(64));
+        }
     }
 
     fn slot(&self, index: u64) -> Option<usize> {
@@ -289,6 +329,9 @@ impl RaftLog {
     /// Appends `e` at `last_index + 1` (callers guarantee contiguity).
     pub fn push(&mut self, e: HaEntry) {
         debug_assert_eq!(e.index, self.last_index() + 1, "contiguous append");
+        self.total_bytes = self
+            .total_bytes
+            .saturating_add(u64::try_from(e.len()).unwrap_or(u64::MAX));
         self.entries.push_back(e);
     }
 
@@ -296,9 +339,14 @@ impl RaftLog {
     pub fn truncate_from(&mut self, index: u64) {
         let keep = index.saturating_sub(self.first_index());
         let keep = usize::try_from(keep).unwrap_or(usize::MAX);
-        if keep < self.entries.len() {
-            self.entries.truncate(keep);
+        while self.entries.len() > keep {
+            if let Some(e) = self.entries.pop_back() {
+                self.total_bytes = self
+                    .total_bytes
+                    .saturating_sub(u64::try_from(e.len()).unwrap_or(u64::MAX));
+            }
         }
+        self.maybe_shrink();
     }
 
     /// Forgets entries up to `index` (now covered by a snapshot of term `term`).
@@ -307,17 +355,24 @@ impl RaftLog {
             return;
         }
         while self.entries.front().is_some_and(|e| e.index <= index) {
-            self.entries.pop_front();
+            if let Some(e) = self.entries.pop_front() {
+                self.total_bytes = self
+                    .total_bytes
+                    .saturating_sub(u64::try_from(e.len()).unwrap_or(u64::MAX));
+            }
         }
         self.snap_index = index;
         self.snap_term = term;
+        self.maybe_shrink();
     }
 
     /// Discards everything: the log now starts right after the snapshot `(index, term)`.
     pub fn reset(&mut self, index: u64, term: u64) {
         self.entries.clear();
+        self.total_bytes = 0;
         self.snap_index = index;
         self.snap_term = term;
+        self.maybe_shrink();
     }
 }
 
@@ -407,5 +462,34 @@ mod tests {
         assert_eq!(log.term(4), Some(2));
         log.reset(10, 3);
         assert_eq!((log.last_index(), log.last_term(), log.len()), (10, 3, 0));
+        assert_eq!(log.total_bytes(), 0);
+    }
+
+    #[test]
+    fn total_bytes_and_vecdeque_shrink_and_byte_trim() {
+        let mut log = RaftLog::new(0, 0);
+        let one_len = u64::try_from(put(1, 1).len()).unwrap();
+        for i in 1..=600u64 {
+            log.push(put(1, i));
+        }
+        assert_eq!(log.total_bytes(), 600 * one_len);
+        assert!(log.entries.capacity() >= 600);
+        // Byte cap allowing 10 entries with min_entries = 4 trims 1..=590.
+        assert_eq!(log.compact_index_for_bytes(600, 10 * one_len, 4), 590);
+        // Tight byte cap still respects min_entries = 4.
+        assert_eq!(log.compact_index_for_bytes(600, 1, 4), 596);
+        log.compact_to(590, 1);
+        assert_eq!(log.len(), 10);
+        assert_eq!(log.total_bytes(), 10 * one_len);
+        assert!(
+            log.entries.capacity() <= 256,
+            "capacity shrunk after compact_to: {}",
+            log.entries.capacity()
+        );
+        log.truncate_from(595);
+        assert_eq!(log.len(), 4);
+        assert_eq!(log.total_bytes(), 4 * one_len);
+        log.reset(700, 2);
+        assert_eq!(log.total_bytes(), 0);
     }
 }

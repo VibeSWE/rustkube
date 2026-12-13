@@ -365,8 +365,12 @@ fn plan(st: &State, key: &UniqueVolumeName) -> Plan {
             Some(m) => {
                 m.state != PodMountState::Published
                     // Built-in payloads are rewritten when content changes
-                    // (or after a restart, when the applied spec is unknown).
-                    || (!is_csi && m.applied.as_ref().is_none_or(|ap| **ap != *dm.spec))
+                    // (or after a restart, when the applied digest is unknown).
+                    || if let Some(digest) = dm.payload_digest {
+                        m.applied_payload_digest != Some(digest)
+                    } else {
+                        !is_csi && m.applied.as_ref().is_none_or(|ap| **ap != *dm.spec)
+                    }
             }
         };
         if needs {
@@ -439,6 +443,7 @@ fn begin(st: &mut State, key: &UniqueVolumeName, op: &Op) {
                 spec_name: mount.spec_name.clone(),
                 state: PodMountState::Publishing,
                 applied: None,
+                applied_payload_digest: None,
                 reconstructed: false,
             });
             // The planner never retargets an existing publication (its
@@ -494,7 +499,13 @@ fn complete(st: &mut State, key: &UniqueVolumeName, op: &Op, result: &Result<Out
         (Op::Publish { pod, mount, .. }, Ok(_)) => {
             if let Some(m) = v.pods.get_mut(pod) {
                 m.state = PodMountState::Published;
-                m.applied = Some(Arc::clone(&mount.spec));
+                if let Some(digest) = mount.payload_digest {
+                    m.applied = None;
+                    m.applied_payload_digest = Some(digest);
+                } else {
+                    m.applied = Some(Arc::clone(&mount.spec));
+                    m.applied_payload_digest = None;
+                }
                 m.reconstructed = false;
             }
         }
@@ -519,6 +530,11 @@ fn complete(st: &mut State, key: &UniqueVolumeName, op: &Op, result: &Result<Out
         Err(e) => {
             v.failures = v.failures.saturating_add(1);
             v.last_error = Some(e.to_string());
+        }
+    }
+    if let (Op::Publish { pod, mount, .. }, Ok(_)) = (op, result) {
+        if let Some(digest) = mount.payload_digest {
+            st.dsw.release_applied_payload(key, pod, digest);
         }
     }
     if released {
@@ -669,6 +685,8 @@ impl<B: VolumeBackend> Drop for ExpansionLease<B> {
             st.expanding.remove(&self.key);
             if let Some(a) = st.actors.get(&self.key) {
                 a.notify.notify_one();
+            } else if !matches!(plan(&st, &self.key), Plan::Idle) {
+                ensure_actor(&self.shared, &mut st, &self.key);
             }
         }
         self.shared.bump();
@@ -785,7 +803,32 @@ async fn run_actor<B: VolumeBackend>(
                     shared.bump();
                     return;
                 }
-                Plan::Idle => (None, pruned),
+                Plan::Idle => {
+                    // Release any unchanged built-in payload bytes re-fed by
+                    // `add_pod` whose digest already matches ASW, then exit
+                    // cleanly so steady-state idle volumes hold 0 actors.
+                    let matched: Vec<(PodUid, [u8; 32])> = st
+                        .dsw
+                        .volume(&key)
+                        .into_iter()
+                        .flat_map(|d| d.pods.iter())
+                        .filter_map(|(pod, dm)| {
+                            let digest = dm.payload_digest?;
+                            let applied =
+                                st.asw.volume(&key)?.pods.get(pod)?.applied_payload_digest;
+                            (applied == Some(digest)).then(|| (pod.clone(), digest))
+                        })
+                        .collect();
+                    for (pod, digest) in matched {
+                        st.dsw.release_applied_payload(&key, &pod, digest);
+                    }
+                    st.actors.remove(&key);
+                    drop(st);
+                    if pruned {
+                        shared.bump();
+                    }
+                    return;
+                }
                 // Never (re)stage, publish or tear down under an in-flight
                 // `NodeExpandVolume`; its lease wakes this actor when done.
                 Plan::Run(op) if st.expanding.contains(&key) && excludes_expansion(&op) => {
@@ -1736,6 +1779,12 @@ impl<B: VolumeBackend> VolumeManager<B> {
     pub fn mark_desired_state_populated(&self) {
         let mut st = self.shared.lock();
         st.populated = true;
+        let keys: Vec<UniqueVolumeName> = st.asw.iter().map(|(k, _)| k.clone()).collect();
+        for key in &keys {
+            if st.actors.contains_key(key) || !matches!(plan(&st, key), Plan::Idle) {
+                ensure_actor(&self.shared, &mut st, key);
+            }
+        }
         for a in st.actors.values() {
             a.notify.notify_one();
         }
@@ -2243,6 +2292,7 @@ mod expansion_tests {
             spec_name: "data".to_owned(),
             dir_name: "pv".to_owned(),
             spec: Arc::new(VolumeSpec::Csi(spec.clone())),
+            payload_digest: None,
             fs_group: None,
             pod_name: String::new(),
             pod_namespace: String::new(),
@@ -2264,6 +2314,7 @@ mod expansion_tests {
                 spec_name: "data".to_owned(),
                 state: PodMountState::Published,
                 applied: None,
+                applied_payload_digest: None,
                 reconstructed: true,
             },
         );
@@ -2315,6 +2366,7 @@ mod expansion_tests {
             spec_name: "v".to_owned(),
             dir_name: "pv".to_owned(),
             spec: Arc::new(VolumeSpec::Csi(CsiVolumeSpec::default())),
+            payload_digest: None,
             fs_group: None,
             pod_name: String::new(),
             pod_namespace: String::new(),
@@ -2328,5 +2380,59 @@ mod expansion_tests {
         assert!(!excludes_expansion(&Op::Capabilities {
             driver: "d".to_owned()
         }));
+    }
+
+    #[test]
+    fn applied_payload_releases_raw_bytes_and_detects_changes() {
+        use std::collections::BTreeMap;
+
+        use rk_projected::FileProjection;
+
+        use crate::types::{PayloadSpec, PodVolumes};
+
+        let pod = PodUid::new("p1").expect("pod uid");
+        let make_spec = |body: &[u8]| {
+            let mut payload = BTreeMap::new();
+            payload.insert("token".to_owned(), FileProjection::new(body, 0o600));
+            VolumeSpec::Secret(PayloadSpec {
+                payload,
+                memory_backed: false,
+            })
+        };
+        let mut st = State::default();
+        let pv1 = PodVolumes::new(pod.clone(), "default", "web")
+            .with_volume("sec", make_spec(b"super-secret-v1"));
+        let keys = st.dsw.add_pod(&pv1).expect("add pod");
+        let key = keys.first().expect("key").clone();
+        let digest1 = st
+            .dsw
+            .volume(&key)
+            .and_then(|v| v.pods.get(&pod))
+            .and_then(|dm| dm.payload_digest)
+            .expect("digest1");
+
+        // Initial plan publishes the secret.
+        let Plan::Run(op) = plan(&st, &key) else {
+            panic!("expected publish op");
+        };
+        begin(&mut st, &key, &op);
+        complete(&mut st, &key, &op, &Ok(Outcome::Done));
+
+        // After publish: ASW keeps only the 32-byte digest, DSW releases raw bytes.
+        let m = st.asw.volume(&key).unwrap().pods.get(&pod).unwrap();
+        assert!(m.applied.is_none());
+        assert_eq!(m.applied_payload_digest, Some(digest1));
+        let dm = st.dsw.volume(&key).unwrap().pods.get(&pod).unwrap();
+        match &*dm.spec {
+            VolumeSpec::Secret(p) => assert!(p.payload.is_empty(), "DSW raw bytes released"),
+            other => panic!("unexpected spec {other:?}"),
+        }
+        assert!(matches!(plan(&st, &key), Plan::Idle));
+
+        // Updating content changes the digest and triggers a republish.
+        let pv2 = PodVolumes::new(pod.clone(), "default", "web")
+            .with_volume("sec", make_spec(b"super-secret-v2"));
+        st.dsw.add_pod(&pv2).expect("update pod");
+        assert!(matches!(plan(&st, &key), Plan::Run(_)));
     }
 }

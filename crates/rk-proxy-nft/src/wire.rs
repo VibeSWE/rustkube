@@ -636,11 +636,172 @@ pub enum SetElemData {
     },
 }
 
+/// Inline storage for `nf_tables` set element keys (4–32 B covering all IPv4/IPv6
+/// VIP, NodePort, endpoint, hairpin, and index keys without heap allocation), with
+/// a boxed-slice fallback for arbitrary keys longer than 32 bytes.
+#[derive(Clone, Debug)]
+pub enum SmallKey {
+    /// Inline key bytes (`len <= 32`, zero heap allocation).
+    Inline {
+        /// Valid byte length (`0..=32`).
+        len: u8,
+        /// Inline key storage (`bytes[..len as usize]`).
+        bytes: [u8; 32],
+    },
+    /// Heap fallback for keys longer than 32 bytes.
+    Heap(Box<[u8]>),
+}
+
+const _: () = assert!(core::mem::size_of::<SmallKey>() <= 40);
+
+impl SmallKey {
+    /// Maximum key byte length stored inline without heap allocation.
+    pub const MAX_INLINE_LEN: usize = 32;
+
+    /// Builds a [`SmallKey`] from a byte slice (inline when `src.len() <= 32`).
+    #[must_use]
+    pub fn from_slice(src: &[u8]) -> Self {
+        if src.len() <= Self::MAX_INLINE_LEN {
+            let mut bytes = [0u8; Self::MAX_INLINE_LEN];
+            if let Some(dst) = bytes.get_mut(..src.len()) {
+                dst.copy_from_slice(src);
+            }
+            let len = u8::try_from(src.len()).unwrap_or(0);
+            Self::Inline { len, bytes }
+        } else {
+            Self::Heap(Box::from(src))
+        }
+    }
+
+    /// Borrows the key bytes.
+    #[inline]
+    #[must_use]
+    pub fn as_slice(&self) -> &[u8] {
+        match self {
+            Self::Inline { len, bytes } => bytes.get(..usize::from(*len)).unwrap_or(&[]),
+            Self::Heap(boxed) => boxed,
+        }
+    }
+
+    /// Byte length of the key.
+    #[inline]
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.as_slice().len()
+    }
+
+    /// Returns `true` when the key is empty.
+    #[inline]
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+}
+
+impl core::ops::Deref for SmallKey {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for SmallKey {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl core::borrow::Borrow<[u8]> for SmallKey {
+    #[inline]
+    fn borrow(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl PartialEq for SmallKey {
+    #[inline]
+    fn eq(&self, other: &Self) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl Eq for SmallKey {}
+
+impl PartialOrd for SmallKey {
+    #[inline]
+    fn partial_cmp(&self, other: &Self) -> Option<core::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for SmallKey {
+    #[inline]
+    fn cmp(&self, other: &Self) -> core::cmp::Ordering {
+        self.as_slice().cmp(other.as_slice())
+    }
+}
+
+impl core::hash::Hash for SmallKey {
+    #[inline]
+    fn hash<H: core::hash::Hasher>(&self, state: &mut H) {
+        self.as_slice().hash(state);
+    }
+}
+
+impl PartialEq<[u8]> for SmallKey {
+    #[inline]
+    fn eq(&self, other: &[u8]) -> bool {
+        self.as_slice() == other
+    }
+}
+
+impl PartialEq<&[u8]> for SmallKey {
+    #[inline]
+    fn eq(&self, other: &&[u8]) -> bool {
+        self.as_slice() == *other
+    }
+}
+
+impl PartialEq<Vec<u8>> for SmallKey {
+    #[inline]
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        self.as_slice() == other.as_slice()
+    }
+}
+
+impl From<&[u8]> for SmallKey {
+    #[inline]
+    fn from(src: &[u8]) -> Self {
+        Self::from_slice(src)
+    }
+}
+
+impl From<Vec<u8>> for SmallKey {
+    #[inline]
+    fn from(src: Vec<u8>) -> Self {
+        if src.len() <= Self::MAX_INLINE_LEN {
+            Self::from_slice(&src)
+        } else {
+            Self::Heap(src.into_boxed_slice())
+        }
+    }
+}
+
+impl<const N: usize> From<[u8; N]> for SmallKey {
+    #[inline]
+    fn from(src: [u8; N]) -> Self {
+        Self::from_slice(&src)
+    }
+}
+
 /// One element in an `NFT_MSG_NEWSETELEM` / `NFT_MSG_DELSETELEM` batch.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct SetElem {
-    /// Encoded lookup key bytes.
-    pub key: Vec<u8>,
+    /// Encoded lookup key bytes (inline for `<= 32` B keys).
+    pub key: SmallKey,
     /// Mapped value or verdict.
     pub data: SetElemData,
 }
@@ -1465,12 +1626,12 @@ impl NftBatch {
 
     /// Queues one or more chunked `NFT_MSG_DELSETELEM` messages removing elements by key
     /// while keeping every `NFTA_SET_ELEM_LIST_ELEMENTS` attribute strictly bounded.
-    pub fn delete_set_elems(
+    pub fn delete_set_elems<K: AsRef<[u8]>>(
         &mut self,
         family: u8,
         table: &str,
         set: &str,
-        keys: &[Vec<u8>],
+        keys: &[K],
     ) -> Result<&mut Self, NftError> {
         if keys.is_empty() {
             return Ok(self);
@@ -1485,7 +1646,7 @@ impl NftBatch {
         for key in keys {
             item.clear();
             let key_start = push_nla_header(&mut item, NFTA_SET_ELEM_KEY | NLA_F_NESTED);
-            push_data_value(&mut item, key)?;
+            push_data_value(&mut item, key.as_ref())?;
             finalize_nla_at(&mut item, key_start)?;
             let item_nla_len = align4(item.len().saturating_add(4));
             if chunk_count > 0

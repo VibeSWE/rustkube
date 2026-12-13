@@ -815,8 +815,9 @@ fn sender_loop(inner: &Inner, to: NodeId, q: &PeerQueue) {
     let mut last_write = Instant::now();
     let mut out = Vec::new();
     let mut wire = Vec::new();
+    let mut batch: Vec<(Vec<u8>, bool)> = Vec::new();
     loop {
-        let batch: Vec<(Vec<u8>, bool)> = {
+        {
             let mut frames = lock(&q.frames);
             while frames.is_empty()
                 && !inner.stop.load(Ordering::Acquire)
@@ -828,8 +829,12 @@ fn sender_loop(inner: &Inner, to: NodeId, q: &PeerQueue) {
                     .wait_timeout(frames, Duration::from_millis(500))
                     .map_or_else(|p| p.into_inner().0, |(g, _)| g);
             }
-            frames.drain(..).collect()
-        };
+            batch.clear();
+            batch.extend(frames.drain(..));
+            if frames.is_empty() && frames.capacity() > 64 {
+                frames.shrink_to(64);
+            }
+        }
         if inner.stop.load(Ordering::Acquire) || q.removed.load(Ordering::Acquire) {
             break;
         }
@@ -912,15 +917,24 @@ fn sender_loop(inner: &Inner, to: NodeId, q: &PeerQueue) {
             conn = None;
             retry_at = Instant::now() + cfg.backoff_min;
         }
-        if out.capacity() > 1 << 20 {
-            out = Vec::new();
-        }
-        if wire.capacity() > 1 << 20 {
-            wire = Vec::new();
-        }
+        shrink_sender_scratch(&mut batch, &mut out, &mut wire);
     }
     if let Some(c) = conn {
         close_dialed(c);
+    }
+}
+
+fn shrink_sender_scratch(batch: &mut Vec<(Vec<u8>, bool)>, out: &mut Vec<u8>, wire: &mut Vec<u8>) {
+    batch.clear();
+    if batch.capacity() > 64 {
+        batch.shrink_to(64);
+    }
+    out.clear();
+    if out.capacity() > 64 * 1024 {
+        *out = Vec::new();
+    }
+    if wire.capacity() > 1 << 20 {
+        *wire = Vec::new();
     }
 }
 
@@ -1120,7 +1134,11 @@ fn serve(inner: &Inner, sock: TcpStream) -> io::Result<()> {
             let consumed = deliver_frames(inner, &buf, &peer_cert, &mut authed, cap.fwd)?;
             buf.drain(..consumed);
         }
-        if buf.capacity() > 2 * MAX_MESSAGE_BYTES {
+        if buf.is_empty() {
+            if buf.capacity() > 64 * 1024 {
+                buf = Vec::new();
+            }
+        } else if buf.capacity() > 2 * MAX_MESSAGE_BYTES {
             buf.shrink_to(MAX_MESSAGE_BYTES);
         }
     }

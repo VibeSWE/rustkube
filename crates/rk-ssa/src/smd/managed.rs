@@ -8,6 +8,7 @@
 //! ManagedFieldsUpdater → StripMeta → StructuredMerge`.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::sync::OnceLock;
 
 use rk_api_meta::meta_v1::StatusDetails;
 use rk_api_meta::{FieldsV1, ManagedFieldsEntry, Status, StatusCause, Time};
@@ -127,15 +128,21 @@ impl FieldScope {
         match self {
             Self::All => s.clone(),
             Self::Reset(paths) => {
-                let mut reset = FieldSet::new();
-                for p in paths {
-                    let path: Vec<PathElement> = p.iter().map(|n| PathElement::field(n)).collect();
-                    reset.insert(&path);
-                }
-                s.recursive_difference(&reset)
+                let mut out = s.clone();
+                out.remove_reset_paths(paths);
+                out
             }
             Self::Include(prefixes) => s.filter_include(prefixes),
             _ => s.filter_top(|pe| self.keeps(pe)),
+        }
+    }
+
+    fn filter_in_place(self, s: &mut FieldSet) {
+        match self {
+            Self::All => {}
+            Self::Reset(paths) => s.remove_reset_paths(paths),
+            Self::Include(prefixes) => *s = s.filter_include(prefixes),
+            Self::Exclude(_) | Self::Only(_) => s.retain_top(|pe| self.keeps(pe)),
         }
     }
 }
@@ -353,27 +360,35 @@ pub fn explicit_empty_managed_fields(json: &[u8]) -> bool {
         })
 }
 
-/// `StripMetaManager`: server-owned metadata is never tracked.
-fn strip_meta(set: &FieldSet) -> FieldSet {
-    let mut strip = FieldSet::new();
-    let f = PathElement::field;
-    strip.insert(&[f("apiVersion")]);
-    strip.insert(&[f("kind")]);
-    strip.insert(&[f("metadata")]);
-    for n in [
-        "name",
-        "namespace",
-        "creationTimestamp",
-        "selfLink",
-        "uid",
-        "clusterName",
-        "generation",
-        "managedFields",
-        "resourceVersion",
-    ] {
-        strip.insert(&[f("metadata"), f(n)]);
-    }
-    set.difference(&strip)
+/// Cached `StripMetaManager` field set: server-owned metadata is never tracked.
+fn strip_meta_set() -> &'static FieldSet {
+    static STRIP_META: OnceLock<FieldSet> = OnceLock::new();
+    STRIP_META.get_or_init(|| {
+        let mut strip = FieldSet::new();
+        let f = PathElement::field;
+        strip.insert(&[f("apiVersion")]);
+        strip.insert(&[f("kind")]);
+        strip.insert(&[f("metadata")]);
+        for n in [
+            "name",
+            "namespace",
+            "creationTimestamp",
+            "selfLink",
+            "uid",
+            "clusterName",
+            "generation",
+            "managedFields",
+            "resourceVersion",
+        ] {
+            strip.insert(&[f("metadata"), f(n)]);
+        }
+        strip
+    })
+}
+
+/// `StripMetaManager`: removes server-owned metadata from `set` in place.
+fn strip_meta_in_place(set: &mut FieldSet) {
+    set.remove_set(strip_meta_set());
 }
 
 /// Removes `metadata.managedFields` from an object value.
@@ -599,9 +614,9 @@ fn update_owners_from(
     force: bool,
 ) -> Result<Comparison, Vec<(ManagerId, Path)>> {
     drop_other_group_managers(t, managed);
-    cmp.added = t.scope.filter(&cmp.added);
-    cmp.modified = t.scope.filter(&cmp.modified);
-    cmp.removed = t.scope.filter(&cmp.removed);
+    t.scope.filter_in_place(&mut cmp.added);
+    t.scope.filter_in_place(&mut cmp.modified);
+    t.scope.filter_in_place(&mut cmp.removed);
     let changed = cmp.changed();
     let mut conflicts: Vec<(ManagerId, FieldSet)> = Vec::new();
     for (id, owned) in managed.iter() {
@@ -622,13 +637,13 @@ fn update_owners_from(
     }
     for (id, c) in &conflicts {
         if let Some(o) = managed.get_mut(id) {
-            o.set = o.set.difference(c);
+            o.set.remove_set(c);
         }
     }
     if !cmp.removed.is_empty() {
         for (id, o) in managed.iter_mut() {
             if id != me {
-                o.set = o.set.difference(&cmp.removed);
+                o.set.remove_set(&cmp.removed);
             }
         }
     }
@@ -898,7 +913,7 @@ fn apply_inner(
         if changed {
             o.time = Some(t.now);
         }
-        o.set = strip_meta(&o.set);
+        strip_meta_in_place(&mut o.set);
         if o.set.is_empty() {
             managed.remove(&me);
         }
@@ -1254,7 +1269,9 @@ fn before_first_apply(t: &Target<'_>, live: &Value, managed: &mut Managed) {
     let empty_map = Value::Map(BTreeMap::new());
     let empty = t.empty.unwrap_or(&empty_map);
     let cmp = compare(t.reg(), t.ty(), empty, live);
-    let set = strip_meta(&t.scope.filter(&cmp.changed()));
+    let mut set = cmp.changed();
+    t.scope.filter_in_place(&mut set);
+    strip_meta_in_place(&mut set);
     if set.is_empty() {
         return;
     }
@@ -1343,8 +1360,9 @@ pub fn track_update(t: &Target<'_>, input: &UpdateInput<'_>) -> Tracked {
     let Ok(cmp) = update_owners_from(t, cmp, &mut managed, &cur, true) else {
         return Tracked::Untouched;
     };
-    let mut took = t.scope.filter(&cmp.modified.union(&cmp.added));
-    took = strip_meta(&took);
+    let mut took = cmp.modified.union(&cmp.added);
+    t.scope.filter_in_place(&mut took);
+    strip_meta_in_place(&mut took);
     if !took.is_empty() {
         let me = ManagerId::new(
             effective_manager(t.manager),

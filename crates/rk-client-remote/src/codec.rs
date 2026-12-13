@@ -6,6 +6,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use bytes::Bytes;
 use http::header::{CONTENT_ENCODING, CONTENT_TYPE, RETRY_AFTER};
 use http::{HeaderMap, StatusCode};
+use http_body::Body;
 use http_body_util::BodyExt as _;
 use hyper::body::Incoming;
 use rk_api_meta::schema::{MSG_JSON_ONLY, Message};
@@ -563,12 +564,39 @@ async fn read_body_decompressed(
     Ok(Bytes::from(out))
 }
 
+#[cold]
+#[inline(never)]
+fn body_limit_exceeded(max_bytes: usize) -> ClientError {
+    ClientError::codec(format!("response body exceeded limit of {max_bytes} bytes"))
+}
+
 /// Streams a `hyper::body::Incoming` response body with a strict `max_bytes`
 /// cap to protect against unbounded response memory amplification.
 pub(crate) async fn read_body_bounded(
-    mut body: Incoming,
+    body: Incoming,
     max_bytes: usize,
 ) -> Result<Bytes, ClientError> {
+    read_body_bounded_stream(body, max_bytes).await
+}
+
+/// Generic bounded body reader supporting exact-size pre-allocation (1 alloc,
+/// zero excess slack) while keeping the single-chunk zero-copy fast path.
+async fn read_body_bounded_stream<B>(mut body: B, max_bytes: usize) -> Result<Bytes, ClientError>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: core::fmt::Display,
+{
+    let exact_hint = match body.size_hint().exact() {
+        Some(exact) => {
+            let max_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+            if exact > max_u64 {
+                return Err(body_limit_exceeded(max_bytes));
+            }
+            usize::try_from(exact).ok()
+        }
+        None => None,
+    };
+
     let mut first: Option<Bytes> = None;
     let mut buf: Option<Vec<u8>> = None;
 
@@ -584,33 +612,30 @@ pub(crate) async fn read_body_bounded(
         }
 
         if let Some(acc) = buf.as_mut() {
-            let next_len = acc.len().checked_add(chunk.len()).ok_or_else(|| {
-                ClientError::codec(format!("response body exceeded limit of {max_bytes} bytes"))
-            })?;
+            let next_len = acc
+                .len()
+                .checked_add(chunk.len())
+                .ok_or_else(|| body_limit_exceeded(max_bytes))?;
             if next_len > max_bytes {
-                return Err(ClientError::codec(format!(
-                    "response body exceeded limit of {max_bytes} bytes"
-                )));
+                return Err(body_limit_exceeded(max_bytes));
             }
             acc.extend_from_slice(&chunk);
         } else if let Some(prev) = first.take() {
-            let next_len = prev.len().checked_add(chunk.len()).ok_or_else(|| {
-                ClientError::codec(format!("response body exceeded limit of {max_bytes} bytes"))
-            })?;
+            let next_len = prev
+                .len()
+                .checked_add(chunk.len())
+                .ok_or_else(|| body_limit_exceeded(max_bytes))?;
             if next_len > max_bytes {
-                return Err(ClientError::codec(format!(
-                    "response body exceeded limit of {max_bytes} bytes"
-                )));
+                return Err(body_limit_exceeded(max_bytes));
             }
-            let mut vec = Vec::with_capacity(next_len);
+            let cap = exact_hint.map_or(next_len, |exact| exact.max(next_len).min(max_bytes));
+            let mut vec = Vec::with_capacity(cap);
             vec.extend_from_slice(&prev);
             vec.extend_from_slice(&chunk);
             buf = Some(vec);
         } else {
             if chunk.len() > max_bytes {
-                return Err(ClientError::codec(format!(
-                    "response body exceeded limit of {max_bytes} bytes"
-                )));
+                return Err(body_limit_exceeded(max_bytes));
             }
             first = Some(chunk);
         }
@@ -2509,4 +2534,85 @@ fn permissive_decode_options(body_len: usize) -> DecodeOptions {
     let mut opts = DecodeOptions::with_validation(FieldValidation::Ignore);
     opts.max_len = opts.max_len.max(body_len);
     opts
+}
+
+#[cfg(test)]
+mod tests {
+    use core::pin::Pin;
+    use core::task::{Context, Poll};
+    use std::collections::VecDeque;
+
+    use http_body::{Frame, SizeHint};
+
+    use super::*;
+
+    struct MockExactBody {
+        chunks: VecDeque<Bytes>,
+        exact: Option<u64>,
+        polled: usize,
+    }
+
+    impl Body for MockExactBody {
+        type Data = Bytes;
+        type Error = &'static str;
+
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<Frame<Self::Data>, Self::Error>>> {
+            self.polled += 1;
+            Poll::Ready(self.chunks.pop_front().map(|b| Ok(Frame::data(b))))
+        }
+
+        fn size_hint(&self) -> SizeHint {
+            match self.exact {
+                Some(n) => SizeHint::with_exact(n),
+                None => SizeHint::default(),
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn read_body_bounded_exact_presizing_and_cap() {
+        // Multi-chunk exact-size body: pre-allocates exact total length (zero slack).
+        // 4 + 8 + 5 = 17 (not a power of 2 / geometric multiple of 12).
+        let chunks = vec![
+            Bytes::from_static(b"aaaa"),
+            Bytes::from_static(b"bbbbbbbb"),
+            Bytes::from_static(b"ccccc"),
+        ];
+        let total: usize = chunks.iter().map(Bytes::len).sum();
+        let body = MockExactBody {
+            chunks: VecDeque::from(chunks),
+            exact: Some(u64::try_from(total).expect("len")),
+            polled: 0,
+        };
+        let bytes = read_body_bounded_stream(body, 1024).await.expect("ok");
+        assert_eq!(&bytes[..], b"aaaabbbbbbbbccccc");
+        assert_eq!(bytes.len(), total);
+        let reclaimed = bytes.try_into_mut().expect("unique Vec-backed Bytes");
+        assert_eq!(reclaimed.capacity(), total);
+
+        // Exact hint exceeding max_bytes fails immediately without polling chunks.
+        let oversized = MockExactBody {
+            chunks: VecDeque::from([Bytes::from_static(b"hello")]),
+            exact: Some(2048),
+            polled: 0,
+        };
+        let err = read_body_bounded_stream(oversized, 1024)
+            .await
+            .expect_err("must reject exact > max_bytes");
+        assert!(err.to_string().contains("exceeded limit of 1024 bytes"));
+
+        // Single-chunk body returns the original Bytes without copying.
+        let single = Bytes::from_static(b"single-chunk");
+        let single_ptr = single.as_ptr();
+        let body = MockExactBody {
+            chunks: VecDeque::from([single]),
+            exact: Some(12),
+            polled: 0,
+        };
+        let out = read_body_bounded_stream(body, 64).await.expect("ok");
+        assert_eq!(out.as_ptr(), single_ptr);
+    }
 }

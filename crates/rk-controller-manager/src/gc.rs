@@ -101,23 +101,421 @@ pub enum GcKey {
     Orphan(Arc<str>),
 }
 
+fn empty_str() -> Arc<str> {
+    static EMPTY: OnceLock<Arc<str>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from("")))
+}
+
+fn empty_owners() -> Arc<[OwnerReference]> {
+    static EMPTY: OnceLock<Arc<[OwnerReference]>> = OnceLock::new();
+    Arc::clone(EMPTY.get_or_init(|| Arc::from([])))
+}
+
+/// Compact UID set avoiding a heap-allocated `BTreeSet` in the common 0- or
+/// 1-element case (saving a ~224 B B-tree node per single-UID entry).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub enum SmallUidSet {
+    /// No UIDs.
+    #[default]
+    Empty,
+    /// Single inline UID (zero B-tree allocation).
+    One(Arc<str>),
+    /// Two or more UIDs.
+    Many(Box<BTreeSet<Arc<str>>>),
+}
+
+/// Iterator over references to UIDs in a [`SmallUidSet`].
+pub enum SmallUidSetIter<'a> {
+    /// Empty iterator.
+    Empty,
+    /// Single-element iterator.
+    One(Option<&'a Arc<str>>),
+    /// Multi-element B-tree set iterator.
+    Many(std::collections::btree_set::Iter<'a, Arc<str>>),
+}
+
+impl<'a> Iterator for SmallUidSetIter<'a> {
+    type Item = &'a Arc<str>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::One(slot) => slot.take(),
+            Self::Many(it) => it.next(),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Empty => (0, Some(0)),
+            Self::One(slot) => {
+                let n = usize::from(slot.is_some());
+                (n, Some(n))
+            }
+            Self::Many(it) => it.size_hint(),
+        }
+    }
+}
+
+impl SmallUidSet {
+    /// Number of UIDs in the set.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Many(set) => set.len(),
+        }
+    }
+
+    /// `true` when empty.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    /// `true` if `uid` is in the set.
+    #[must_use]
+    pub fn contains(&self, uid: &str) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::One(u) => u.as_ref() == uid,
+            Self::Many(set) => set.contains(uid),
+        }
+    }
+
+    /// Inserts `uid`; returns `true` if it was newly added.
+    pub fn insert(&mut self, uid: Arc<str>) -> bool {
+        match self {
+            Self::Empty => {
+                *self = Self::One(uid);
+                true
+            }
+            Self::One(existing) => {
+                if existing.as_ref() == uid.as_ref() {
+                    return false;
+                }
+                let prev = core::mem::replace(self, Self::Empty);
+                let Self::One(first) = prev else {
+                    return false;
+                };
+                let mut set = BTreeSet::new();
+                set.insert(first);
+                set.insert(uid);
+                *self = Self::Many(Box::new(set));
+                true
+            }
+            Self::Many(set) => set.insert(uid),
+        }
+    }
+
+    /// Removes `uid`; returns `true` if it was present.
+    pub fn remove(&mut self, uid: &str) -> bool {
+        match self {
+            Self::Empty => false,
+            Self::One(existing) => {
+                if existing.as_ref() == uid {
+                    *self = Self::Empty;
+                    true
+                } else {
+                    false
+                }
+            }
+            Self::Many(set) => {
+                let removed = set.remove(uid);
+                if removed {
+                    if set.is_empty() {
+                        *self = Self::Empty;
+                    } else if set.len() == 1 {
+                        if let Some(only) = set.pop_first() {
+                            *self = Self::One(only);
+                        }
+                    }
+                }
+                removed
+            }
+        }
+    }
+
+    /// Removes all UIDs.
+    pub fn clear(&mut self) {
+        *self = Self::Empty;
+    }
+
+    /// Iterates over the UIDs in sorted order.
+    #[must_use]
+    pub fn iter(&self) -> SmallUidSetIter<'_> {
+        match self {
+            Self::Empty => SmallUidSetIter::Empty,
+            Self::One(u) => SmallUidSetIter::One(Some(u)),
+            Self::Many(set) => SmallUidSetIter::Many(set.iter()),
+        }
+    }
+}
+
+impl<'a> IntoIterator for &'a SmallUidSet {
+    type Item = &'a Arc<str>;
+    type IntoIter = SmallUidSetIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// Compact per-observer snapshot map avoiding a heap-allocated `BTreeMap` in
+/// the common 0- or 1-observer case (saving ~1 KiB per single-observer node).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub enum Observations {
+    /// No observers.
+    #[default]
+    Empty,
+    /// Single inline observer (zero B-tree allocation).
+    One(ObservationKey, VersionObservation),
+    /// Two or more observers.
+    Many(Box<BTreeMap<ObservationKey, VersionObservation>>),
+}
+
+/// Iterator over `(&ObservationKey, &VersionObservation)` pairs in [`Observations`].
+pub enum ObservationsIter<'a> {
+    /// Empty iterator.
+    Empty,
+    /// Single-element iterator.
+    One(Option<(&'a ObservationKey, &'a VersionObservation)>),
+    /// Multi-element B-tree map iterator.
+    Many(std::collections::btree_map::Iter<'a, ObservationKey, VersionObservation>),
+}
+
+impl<'a> Iterator for ObservationsIter<'a> {
+    type Item = (&'a ObservationKey, &'a VersionObservation);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        match self {
+            Self::Empty => None,
+            Self::One(slot) => slot.take(),
+            Self::Many(it) => it.next(),
+        }
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self {
+            Self::Empty => (0, Some(0)),
+            Self::One(slot) => {
+                let n = usize::from(slot.is_some());
+                (n, Some(n))
+            }
+            Self::Many(it) => it.size_hint(),
+        }
+    }
+}
+
+impl Observations {
+    /// Number of active observations.
+    #[must_use]
+    pub fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_, _) => 1,
+            Self::Many(map) => map.len(),
+        }
+    }
+
+    /// `true` when there are no observations.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        matches!(self, Self::Empty)
+    }
+
+    /// Looks up the observation for `key`.
+    #[must_use]
+    pub fn get(&self, key: &ObservationKey) -> Option<&VersionObservation> {
+        self.get_by(key.source_id, key.api_version.as_ref())
+    }
+
+    /// Zero-allocation lookup by `(source_id, api_version)`.
+    #[must_use]
+    pub fn get_by(&self, source_id: u64, api_version: &str) -> Option<&VersionObservation> {
+        match self {
+            Self::Empty => None,
+            Self::One(k, v) => {
+                (k.source_id == source_id && k.api_version.as_ref() == api_version).then_some(v)
+            }
+            Self::Many(map) => map
+                .iter()
+                .find(|(k, _)| k.source_id == source_id && k.api_version.as_ref() == api_version)
+                .map(|(_, v)| v),
+        }
+    }
+
+    /// `true` if `key` is present.
+    #[must_use]
+    pub fn contains_key(&self, key: &ObservationKey) -> bool {
+        self.get(key).is_some()
+    }
+
+    /// Zero-allocation presence check by `(source_id, api_version)`.
+    #[must_use]
+    pub fn contains_by(&self, source_id: u64, api_version: &str) -> bool {
+        self.get_by(source_id, api_version).is_some()
+    }
+
+    /// Inserts or replaces the observation for `key`.
+    pub fn insert(
+        &mut self,
+        key: ObservationKey,
+        value: VersionObservation,
+    ) -> Option<VersionObservation> {
+        match self {
+            Self::Empty => {
+                *self = Self::One(key, value);
+                None
+            }
+            Self::One(existing_key, existing_val) => {
+                if *existing_key == key {
+                    return Some(core::mem::replace(existing_val, value));
+                }
+                let prev = core::mem::replace(self, Self::Empty);
+                let Self::One(k1, v1) = prev else {
+                    return None;
+                };
+                let mut map = BTreeMap::new();
+                map.insert(k1, v1);
+                map.insert(key, value);
+                *self = Self::Many(Box::new(map));
+                None
+            }
+            Self::Many(map) => map.insert(key, value),
+        }
+    }
+
+    /// Removes the observation for `key`, demoting back to `One`/`Empty` when
+    /// possible.
+    pub fn remove(&mut self, key: &ObservationKey) -> Option<VersionObservation> {
+        self.remove_by(key.source_id, key.api_version.as_ref())
+    }
+
+    /// Zero-allocation removal by `(source_id, api_version)`.
+    pub fn remove_by(&mut self, source_id: u64, api_version: &str) -> Option<VersionObservation> {
+        match self {
+            Self::Empty => None,
+            Self::One(k, _) => {
+                if k.source_id == source_id && k.api_version.as_ref() == api_version {
+                    let prev = core::mem::replace(self, Self::Empty);
+                    match prev {
+                        Self::One(_, v) => Some(v),
+                        Self::Empty | Self::Many(_) => None,
+                    }
+                } else {
+                    None
+                }
+            }
+            Self::Many(map) => {
+                let target = map
+                    .keys()
+                    .find(|k| k.source_id == source_id && k.api_version.as_ref() == api_version)
+                    .cloned()?;
+                let removed = map.remove(&target);
+                if removed.is_some() {
+                    if map.is_empty() {
+                        *self = Self::Empty;
+                    } else if map.len() == 1 {
+                        if let Some((k, v)) = map.pop_first() {
+                            *self = Self::One(k, v);
+                        }
+                    }
+                }
+                removed
+            }
+        }
+    }
+
+    /// Clears all observations.
+    pub fn clear(&mut self) {
+        *self = Self::Empty;
+    }
+
+    /// Iterates over `(&ObservationKey, &VersionObservation)` pairs.
+    #[must_use]
+    pub fn iter(&self) -> ObservationsIter<'_> {
+        match self {
+            Self::Empty => ObservationsIter::Empty,
+            Self::One(k, v) => ObservationsIter::One(Some((k, v))),
+            Self::Many(map) => ObservationsIter::Many(map.iter()),
+        }
+    }
+
+    /// Iterates over observation keys.
+    pub fn keys(&self) -> impl Iterator<Item = &ObservationKey> {
+        self.iter().map(|(k, _)| k)
+    }
+
+    /// Iterates over observation values.
+    pub fn values(&self) -> impl Iterator<Item = &VersionObservation> {
+        self.iter().map(|(_, v)| v)
+    }
+}
+
+impl<'a> IntoIterator for &'a Observations {
+    type Item = (&'a ObservationKey, &'a VersionObservation);
+    type IntoIter = ObservationsIter<'a>;
+
+    fn into_iter(self) -> Self::IntoIter {
+        self.iter()
+    }
+}
+
+/// Interning pool for repeated `apiVersion`, `kind`, and `namespace` strings,
+/// automatically pruning entries that are no longer referenced by any node.
+#[derive(Debug)]
+struct StringInterner {
+    pool: HashSet<Arc<str>>,
+    next_prune: usize,
+}
+
+impl Default for StringInterner {
+    fn default() -> Self {
+        Self {
+            pool: HashSet::new(),
+            next_prune: 128,
+        }
+    }
+}
+
+impl StringInterner {
+    fn intern(&mut self, s: &str) -> Arc<str> {
+        if s.is_empty() {
+            return empty_str();
+        }
+        if let Some(existing) = self.pool.get(s) {
+            return Arc::clone(existing);
+        }
+        if self.pool.len() >= self.next_prune {
+            self.pool.retain(|entry| Arc::strong_count(entry) > 1);
+            self.next_prune = self.pool.len().saturating_mul(2).max(128);
+        }
+        let arc: Arc<str> = Arc::from(s);
+        self.pool.insert(Arc::clone(&arc));
+        arc
+    }
+}
+
 /// One node of the [`DependencyGraph`].
-#[derive(Clone, Debug, Default)]
+#[derive(Clone, Debug)]
 pub struct GcNode {
     /// Object UID.
     pub uid: Arc<str>,
-    /// `apiVersion` (from the object or from the referencing ownerRef).
-    pub api_version: String,
-    /// Kind.
-    pub kind: String,
-    /// Namespace (`""` for cluster-scoped).
-    pub namespace: String,
+    /// `apiVersion` (interned; from the object or from the referencing ownerRef).
+    pub api_version: Arc<str>,
+    /// Kind (interned).
+    pub kind: Arc<str>,
+    /// Namespace (interned; `""` for cluster-scoped).
+    pub namespace: Arc<str>,
     /// Name.
     pub name: String,
-    /// Owner references as last observed.
-    pub owners: Vec<OwnerReference>,
+    /// Owner references as last observed (shared via `Arc` with
+    /// [`VersionObservation::owners`] in the common single-observer case).
+    pub owners: Arc<[OwnerReference]>,
     /// UIDs of nodes referencing this node as an owner.
-    pub dependents: BTreeSet<Arc<str>>,
+    pub dependents: SmallUidSet,
     /// `false` for virtual (not yet observed) owner nodes.
     pub observed: bool,
     /// Per-observer snapshot, keyed by `(source_id, apiVersion)` of every
@@ -132,13 +530,32 @@ pub struct GcNode {
     /// observation delivered late by one observer can never overwrite a
     /// newer one delivered by another, and withdrawing an observer restores
     /// exactly what the surviving observers observed.
-    pub observations: BTreeMap<ObservationKey, VersionObservation>,
+    pub observations: Observations,
     /// `deletionTimestamp != nil`.
     pub being_deleted: bool,
     /// Being deleted with the `foregroundDeletion` finalizer.
     pub deleting_dependents: bool,
     /// Being deleted with the `orphan` finalizer.
     pub orphaning: bool,
+}
+
+impl Default for GcNode {
+    fn default() -> Self {
+        Self {
+            uid: empty_str(),
+            api_version: empty_str(),
+            kind: empty_str(),
+            namespace: empty_str(),
+            name: String::new(),
+            owners: empty_owners(),
+            dependents: SmallUidSet::Empty,
+            observed: false,
+            observations: Observations::Empty,
+            being_deleted: false,
+            deleting_dependents: false,
+            orphaning: false,
+        }
+    }
 }
 
 /// Unique observer key scoping one entry in [`GcNode::observations`].
@@ -149,19 +566,28 @@ pub struct GcNode {
 /// overlapping informers watching the same `(apiVersion, kind)` (e.g. an
 /// unfiltered informer plus a label-filtered informer) never withdraw each
 /// other's observations.
-#[derive(Clone, Debug, Default, Eq, PartialEq, Ord, PartialOrd, Hash)]
+#[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
 pub struct ObservationKey {
     /// Unique observer source ID (`0` for direct callers, `>= 1` for
     /// registered informers and metadata monitors).
     pub source_id: u64,
-    /// Served `apiVersion` reported by this observer.
-    pub api_version: String,
+    /// Served `apiVersion` reported by this observer (interned).
+    pub api_version: Arc<str>,
+}
+
+impl Default for ObservationKey {
+    fn default() -> Self {
+        Self {
+            source_id: 0,
+            api_version: empty_str(),
+        }
+    }
 }
 
 impl ObservationKey {
     /// Creates an observation key for `(source_id, api_version)`.
     #[must_use]
-    pub fn new(source_id: u64, api_version: impl Into<String>) -> Self {
+    pub fn new(source_id: u64, api_version: impl Into<Arc<str>>) -> Self {
         Self {
             source_id,
             api_version: api_version.into(),
@@ -170,10 +596,10 @@ impl ObservationKey {
 }
 
 /// What ONE served version last observed of an object.
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct VersionObservation {
     /// Owner references as observed through this version.
-    pub owners: Vec<OwnerReference>,
+    pub owners: Arc<[OwnerReference]>,
     /// `metadata.resourceVersion` of the observation.
     pub resource_version: String,
     /// `deletionTimestamp != nil`.
@@ -184,11 +610,28 @@ pub struct VersionObservation {
     pub orphaning: bool,
 }
 
+impl Default for VersionObservation {
+    fn default() -> Self {
+        Self {
+            owners: empty_owners(),
+            resource_version: String::new(),
+            being_deleted: false,
+            foreground: false,
+            orphaning: false,
+        }
+    }
+}
+
 impl VersionObservation {
     fn of(meta: &ObjectMeta) -> Self {
         let being_deleted = meta.deletion_timestamp.is_some();
+        let owners = if meta.owner_references.is_empty() {
+            empty_owners()
+        } else {
+            Arc::from(meta.owner_references.as_slice())
+        };
         Self {
-            owners: meta.owner_references.clone(),
+            owners,
             resource_version: meta.resource_version.clone(),
             being_deleted,
             foreground: being_deleted && has_finalizer(meta, FINALIZER_FOREGROUND),
@@ -198,14 +641,26 @@ impl VersionObservation {
 }
 
 /// The node state derived from its per-version observations.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Effective {
     /// Served version the node is addressed through (live reads / writes).
-    pub(crate) api_version: String,
-    pub(crate) owners: Vec<OwnerReference>,
+    pub(crate) api_version: Arc<str>,
+    pub(crate) owners: Arc<[OwnerReference]>,
     pub(crate) being_deleted: bool,
     pub(crate) foreground: bool,
     pub(crate) orphaning: bool,
+}
+
+impl Default for Effective {
+    fn default() -> Self {
+        Self {
+            api_version: empty_str(),
+            owners: empty_owners(),
+            being_deleted: false,
+            foreground: false,
+            orphaning: false,
+        }
+    }
 }
 
 /// Derives a node's effective state from its surviving observations.
@@ -221,51 +676,75 @@ pub(crate) struct Effective {
 /// The node keeps being addressed through `prefer` while it is among the
 /// winners (otherwise through the first winner).
 #[must_use]
-pub(crate) fn effective_observation(
-    observations: &BTreeMap<ObservationKey, VersionObservation>,
-    prefer: &str,
-) -> Effective {
-    let rvs: Option<Vec<u64>> = observations
-        .values()
-        .map(|o| o.resource_version.parse::<u64>().ok())
-        .collect();
-    let newest = rvs.and_then(|v| v.into_iter().max());
-    let winners: Vec<(&ObservationKey, &VersionObservation)> = observations
-        .iter()
-        .filter(|(_, o)| {
-            newest.is_none_or(|max| o.resource_version.parse::<u64>().ok() == Some(max))
-        })
-        .collect();
-    let api_version = winners
-        .iter()
-        .find(|(k, _)| k.api_version.as_str() == prefer)
-        .or_else(|| winners.first())
-        .map(|(k, _)| k.api_version.clone())
-        .unwrap_or_default();
-    let mut eff = Effective {
-        api_version,
-        ..Effective::default()
-    };
-    for (_, o) in &winners {
-        eff.being_deleted |= o.being_deleted;
-        eff.foreground |= o.foreground;
-        eff.orphaning |= o.orphaning;
-        for r in &o.owners {
-            match eff
-                .owners
-                .iter_mut()
-                .find(|e| same_ref_ignoring_block(e, r))
-            {
-                Some(e) => {
-                    if blocks(r) {
-                        e.block_owner_deletion = Some(true);
+pub(crate) fn effective_observation(observations: &Observations, prefer: &str) -> Effective {
+    match observations {
+        Observations::Empty => Effective::default(),
+        Observations::One(k, o) => Effective {
+            api_version: Arc::clone(&k.api_version),
+            owners: Arc::clone(&o.owners),
+            being_deleted: o.being_deleted,
+            foreground: o.foreground,
+            orphaning: o.orphaning,
+        },
+        Observations::Many(map) => {
+            let rvs: Option<Vec<u64>> = map
+                .values()
+                .map(|o| o.resource_version.parse::<u64>().ok())
+                .collect();
+            let newest = rvs.and_then(|v| v.into_iter().max());
+            let winners: Vec<(&ObservationKey, &VersionObservation)> = map
+                .iter()
+                .filter(|(_, o)| {
+                    newest.is_none_or(|max| o.resource_version.parse::<u64>().ok() == Some(max))
+                })
+                .collect();
+            let api_version = winners
+                .iter()
+                .find(|(k, _)| k.api_version.as_ref() == prefer)
+                .or_else(|| winners.first())
+                .map_or_else(empty_str, |(k, _)| Arc::clone(&k.api_version));
+            if let [(_, only)] = winners.as_slice() {
+                return Effective {
+                    api_version,
+                    owners: Arc::clone(&only.owners),
+                    being_deleted: only.being_deleted,
+                    foreground: only.foreground,
+                    orphaning: only.orphaning,
+                };
+            }
+            let mut owners: Vec<OwnerReference> = Vec::new();
+            let mut being_deleted = false;
+            let mut foreground = false;
+            let mut orphaning = false;
+            for (_, o) in &winners {
+                being_deleted |= o.being_deleted;
+                foreground |= o.foreground;
+                orphaning |= o.orphaning;
+                for r in o.owners.iter() {
+                    match owners.iter_mut().find(|e| same_ref_ignoring_block(e, r)) {
+                        Some(e) => {
+                            if blocks(r) {
+                                e.block_owner_deletion = Some(true);
+                            }
+                        }
+                        None => owners.push(r.clone()),
                     }
                 }
-                None => eff.owners.push(r.clone()),
+            }
+            let owners = if owners.is_empty() {
+                empty_owners()
+            } else {
+                Arc::from(owners)
+            };
+            Effective {
+                api_version,
+                owners,
+                being_deleted,
+                foreground,
+                orphaning,
             }
         }
     }
-    eff
 }
 
 /// `true` when BOTH resourceVersions are numeric and `incoming` is strictly
@@ -365,12 +844,16 @@ fn api_group(api_version: &str) -> &str {
     api_version.split_once('/').map_or("", |(g, _)| g)
 }
 
+/// `true` when `r` names the same object coordinates as `(api_version, kind, name)`
+/// (same name, kind, and API group; the version may differ between served versions).
+fn ref_matches_coords(r: &OwnerReference, api_version: &str, kind: &str, name: &str) -> bool {
+    r.name == name && r.kind == kind && api_group(&r.api_version) == api_group(api_version)
+}
+
 /// `true` when `r` names the same object coordinates as `node` (same name,
 /// kind, and API group; the version may differ between served versions).
 fn ref_matches_node(r: &OwnerReference, node: &GcNode) -> bool {
-    r.name == node.name
-        && r.kind == node.kind
-        && api_group(&r.api_version) == api_group(&node.api_version)
+    ref_matches_coords(r, &node.api_version, &node.kind, &node.name)
 }
 
 /// Coordinates key (`group|kind|namespace|name`) of an observed object.
@@ -385,7 +868,10 @@ pub struct DependencyGraph {
     /// OBSERVED node UIDs by [`coords_key`]: resolves "who does this
     /// observer currently see at these coordinates" without scanning the
     /// whole graph (UID-less deletions, same-coordinates UID replacement).
-    by_coords: HashMap<String, BTreeSet<Arc<str>>>,
+    by_coords: HashMap<String, SmallUidSet>,
+    /// Interns repeated `apiVersion`, `kind`, and `namespace` strings across
+    /// nodes and observations.
+    interner: StringInterner,
     /// `OwnerRefInvalidNamespace` reports not yet emitted as Events
     /// ([`Self::take_invalid_namespace_refs`]).
     invalid_namespace: Vec<InvalidNamespaceRef>,
@@ -417,9 +903,9 @@ impl InvalidNamespaceRef {
         );
         Some(Self {
             involved: ObjectReference {
-                kind: dep.kind.clone(),
-                api_version: dep.api_version.clone(),
-                namespace: dep.namespace.clone(),
+                kind: dep.kind.to_string(),
+                api_version: dep.api_version.to_string(),
+                namespace: dep.namespace.to_string(),
                 name: dep.name.clone(),
                 uid: dep.uid.to_string(),
                 ..ObjectReference::default()
@@ -505,9 +991,9 @@ impl DependencyGraph {
                     out.push(GcKey::Delete(Arc::clone(&ouid)));
                     let mut virt = GcNode {
                         uid: Arc::clone(&ouid),
-                        api_version: owner.api_version.clone(),
-                        kind: owner.kind.clone(),
-                        namespace: dep.namespace.clone(),
+                        api_version: self.interner.intern(&owner.api_version),
+                        kind: self.interner.intern(&owner.kind),
+                        namespace: Arc::clone(&dep.namespace),
                         name: owner.name.clone(),
                         ..GcNode::default()
                     };
@@ -592,7 +1078,6 @@ impl DependencyGraph {
         meta: &ObjectMeta,
         out: &mut Vec<GcKey>,
     ) -> Option<String> {
-        let obs_key = ObservationKey::new(source_id, api_version);
         let key = coords_key(api_version, kind, &meta.namespace, &meta.name);
         let replaced: Vec<(Arc<str>, String)> = self
             .by_coords
@@ -603,7 +1088,7 @@ impl DependencyGraph {
             .filter_map(|o| {
                 self.nodes
                     .get(o.as_ref())
-                    .and_then(|n| n.observations.get(&obs_key))
+                    .and_then(|n| n.observations.get_by(source_id, api_version))
                     .map(|obs| (Arc::clone(o), obs.resource_version.clone()))
             })
             .collect();
@@ -635,16 +1120,10 @@ impl DependencyGraph {
         meta: &ObjectMeta,
         api_version: &str,
         kind: &str,
-        dependents: &mut BTreeSet<Arc<str>>,
+        dependents: &mut SmallUidSet,
         out: &mut Vec<GcKey>,
         reports: &mut Vec<InvalidNamespaceRef>,
     ) {
-        let real = GcNode {
-            api_version: api_version.to_owned(),
-            kind: kind.to_owned(),
-            name: meta.name.clone(),
-            ..GcNode::default()
-        };
         let mut invalid = Vec::new();
         let mut verify = Vec::new();
         for d in dependents.iter() {
@@ -655,13 +1134,13 @@ impl DependencyGraph {
             let referenced = refs.peek().is_some();
             let (mut matching, mut mismatching) = (false, false);
             for r in refs {
-                if ref_matches_node(r, &real) {
+                if ref_matches_coords(r, api_version, kind, &meta.name) {
                     matching = true;
                 } else {
                     mismatching = true;
                 }
             }
-            if !meta.namespace.is_empty() && dn.namespace != meta.namespace {
+            if !meta.namespace.is_empty() && dn.namespace.as_ref() != meta.namespace.as_str() {
                 // graph_builder.go:737-746 ("bad child -> good parent").
                 reports.extend(InvalidNamespaceRef::of(dn, &meta.uid));
                 invalid.push(Arc::clone(d));
@@ -690,13 +1169,12 @@ impl DependencyGraph {
         if meta.uid.is_empty() {
             return (false, out);
         }
-        let obs_key = ObservationKey::new(source_id, api_version);
         let uid: Arc<str> = Arc::from(meta.uid.as_str());
         if self
             .nodes
             .get(meta.uid.as_str())
             .filter(|p| p.observed)
-            .and_then(|p| p.observations.get(&obs_key))
+            .and_then(|p| p.observations.get_by(source_id, api_version))
             .is_some_and(|existing| is_stale_rv(&meta.resource_version, &existing.resource_version))
         {
             return (false, out);
@@ -704,8 +1182,14 @@ impl DependencyGraph {
         let Some(key) = self.evict_replaced_at(source_id, api_version, kind, meta, &mut out) else {
             return (false, out);
         };
+        let api_version_arc = self.interner.intern(api_version);
+        let kind_arc = self.interner.intern(kind);
+        let namespace_arc = self.interner.intern(&meta.namespace);
+        let obs_key = ObservationKey::new(source_id, api_version_arc);
         let prev = self.nodes.get(meta.uid.as_str()).cloned();
-        let prev_owners = prev.as_ref().map(|p| p.owners.clone()).unwrap_or_default();
+        let prev_owners = prev
+            .as_ref()
+            .map_or_else(empty_owners, |p| Arc::clone(&p.owners));
         let prev_observed = prev.as_ref().filter(|p| p.observed);
         let prev_was_orphaning = prev_observed.is_some_and(|p| p.orphaning);
         let prev_was_foreground = prev_observed.is_some_and(|p| p.deleting_dependents);
@@ -719,7 +1203,7 @@ impl DependencyGraph {
             .map(|p| p.observations.clone())
             .unwrap_or_default();
         observations.insert(obs_key, VersionObservation::of(meta));
-        let prefer = prev_observed.map_or(api_version, |p| p.api_version.as_str());
+        let prefer = prev_observed.map_or(api_version, |p| p.api_version.as_ref());
         let eff = effective_observation(&observations, prefer);
         let mut dependents = prev
             .as_ref()
@@ -740,8 +1224,8 @@ impl DependencyGraph {
         let node = GcNode {
             uid: Arc::clone(&uid),
             api_version: eff.api_version,
-            kind: kind.to_owned(),
-            namespace: meta.namespace.clone(),
+            kind: kind_arc,
+            namespace: namespace_arc,
             name: meta.name.clone(),
             owners: eff.owners,
             dependents,
@@ -825,7 +1309,7 @@ impl DependencyGraph {
                 out.push(GcKey::Delete(Arc::from(r.uid.as_str())));
             }
         }
-        for r in &node.owners {
+        for r in node.owners.iter() {
             let unblocked = prev_owners
                 .iter()
                 .any(|p| p.uid == r.uid && blocks(p) && !blocks(r));
@@ -869,7 +1353,7 @@ impl DependencyGraph {
             .filter(|d| d.as_ref() != uid)
             .map(|d| GcKey::Delete(Arc::clone(d)))
             .collect();
-        for owner in &node.owners {
+        for owner in node.owners.iter() {
             if self
                 .nodes
                 .get(owner.uid.as_str())
@@ -883,7 +1367,7 @@ impl DependencyGraph {
             let mut tomb = node;
             tomb.observed = false;
             tomb.observations.clear();
-            tomb.owners.clear();
+            tomb.owners = empty_owners();
             tomb.being_deleted = false;
             tomb.deleting_dependents = false;
             tomb.orphaning = false;
@@ -933,11 +1417,10 @@ impl DependencyGraph {
             return Vec::new();
         };
         if n.observed {
-            n.observations
-                .remove(&ObservationKey::new(source_id, api_version));
+            n.observations.remove_by(source_id, api_version);
             if !n.observations.is_empty() {
-                let prev_owners = core::mem::take(&mut n.owners);
-                let prev_version = core::mem::take(&mut n.api_version);
+                let prev_owners = core::mem::replace(&mut n.owners, empty_owners());
+                let prev_version = core::mem::replace(&mut n.api_version, empty_str());
                 let eff = effective_observation(&n.observations, &prev_version);
                 n.api_version = eff.api_version;
                 n.owners = eff.owners;
@@ -955,7 +1438,7 @@ impl DependencyGraph {
                         // the survivor, or the `orphan` finalizer sticks.
                         out.push(GcKey::Orphan(Arc::clone(&node.uid)));
                     }
-                    for o in &node.owners {
+                    for o in node.owners.iter() {
                         if self
                             .nodes
                             .get(o.uid.as_str())
@@ -1000,7 +1483,6 @@ impl DependencyGraph {
         namespace: &str,
         name: &str,
     ) -> Vec<GcKey> {
-        let obs_key = ObservationKey::new(source_id, api_version);
         let key = coords_key(api_version, kind, namespace, name);
         let uids: Vec<Arc<str>> = self
             .by_coords
@@ -1008,9 +1490,9 @@ impl DependencyGraph {
             .into_iter()
             .flatten()
             .filter(|u| {
-                self.nodes
-                    .get(u.as_ref())
-                    .is_some_and(|n| n.observed && n.observations.contains_key(&obs_key))
+                self.nodes.get(u.as_ref()).is_some_and(|n| {
+                    n.observed && n.observations.contains_by(source_id, api_version)
+                })
             })
             .cloned()
             .collect();
@@ -1071,7 +1553,6 @@ impl DependencyGraph {
         if !meta.uid.is_empty() && protected_uid != Some(meta.uid.as_str()) {
             out.extend(self.observe_deleted_by_source(source_id, api_version, meta));
         }
-        let obs_key = ObservationKey::new(source_id, api_version);
         let key = coords_key(api_version, kind, &meta.namespace, &meta.name);
         let predecessors: Vec<Arc<str>> = self
             .by_coords
@@ -1083,7 +1564,7 @@ impl DependencyGraph {
                 self.nodes
                     .get(u.as_ref())
                     .filter(|n| n.observed)
-                    .and_then(|n| n.observations.get(&obs_key))
+                    .and_then(|n| n.observations.get_by(source_id, api_version))
                     .is_some_and(|obs| !is_stale_rv(&meta.resource_version, &obs.resource_version))
             })
             .cloned()
@@ -1110,7 +1591,6 @@ impl DependencyGraph {
         namespace: &str,
         name: &str,
     ) -> Option<String> {
-        let obs_key = ObservationKey::new(source_id, api_version);
         let key = coords_key(api_version, kind, namespace, name);
         let mut best: Option<String> = None;
         for uid in self.by_coords.get(&key).into_iter().flatten() {
@@ -1118,7 +1598,7 @@ impl DependencyGraph {
                 .nodes
                 .get(uid.as_ref())
                 .filter(|n| n.observed)
-                .and_then(|n| n.observations.get(&obs_key))
+                .and_then(|n| n.observations.get_by(source_id, api_version))
                 .map(|o| o.resource_version.as_str())
                 .filter(|s| !s.is_empty())
             else {
@@ -1149,7 +1629,6 @@ impl DependencyGraph {
         list_rv: &str,
     ) -> Option<u64> {
         let (uid, namespace, name) = target;
-        let obs_key = ObservationKey::new(source_id, api_version);
         let key = coords_key(api_version, kind, namespace, name);
         let by_uid = (!uid.is_empty()).then_some(uid);
         by_uid
@@ -1159,7 +1638,7 @@ impl DependencyGraph {
                 self.nodes
                     .get(u)
                     .filter(|n| n.observed)
-                    .and_then(|n| n.observations.get(&obs_key))
+                    .and_then(|n| n.observations.get_by(source_id, api_version))
             })
             .filter(|o| absence_is_stale(list_rv, &o.resource_version))
             .filter_map(|o| o.resource_version.parse::<u64>().ok())
@@ -1179,12 +1658,12 @@ impl DependencyGraph {
             let Some(dep) = self.nodes.get(dep_uid.as_ref()) else {
                 continue;
             };
-            for r in &dep.owners {
+            for r in dep.owners.iter() {
                 if r.uid == uid {
                     set.insert((
                         r.api_version.clone(),
                         r.kind.clone(),
-                        dep.namespace.clone(),
+                        dep.namespace.to_string(),
                         r.name.clone(),
                     ));
                 }
@@ -1192,9 +1671,9 @@ impl DependencyGraph {
         }
         if set.is_empty() && !node.name.is_empty() {
             set.insert((
-                node.api_version.clone(),
-                node.kind.clone(),
-                node.namespace.clone(),
+                node.api_version.to_string(),
+                node.kind.to_string(),
+                node.namespace.to_string(),
                 node.name.clone(),
             ));
         }
@@ -1213,23 +1692,22 @@ impl DependencyGraph {
         namespace: &str,
         name: &str,
     ) -> Vec<GcKey> {
+        if !self.nodes.contains_key(uid) {
+            return Vec::new();
+        }
+        let api_version_arc = self.interner.intern(api_version);
+        let kind_arc = self.interner.intern(kind);
+        let namespace_arc = self.interner.intern(namespace);
         let Some(node) = self.nodes.get_mut(uid) else {
             return Vec::new();
         };
         if !node.observed {
-            node.api_version = api_version.to_owned();
-            node.kind = kind.to_owned();
-            node.namespace = namespace.to_owned();
+            node.api_version = api_version_arc;
+            node.kind = kind_arc;
+            node.namespace = namespace_arc;
             node.name = name.to_owned();
         }
         let dependents: Vec<Arc<str>> = node.dependents.iter().cloned().collect();
-        let real = GcNode {
-            api_version: api_version.to_owned(),
-            kind: kind.to_owned(),
-            namespace: namespace.to_owned(),
-            name: name.to_owned(),
-            ..GcNode::default()
-        };
         let mut verify = Vec::new();
         for dep_uid in dependents {
             if dep_uid.as_ref() == uid {
@@ -1238,12 +1716,12 @@ impl DependencyGraph {
             let Some(dep) = self.nodes.get(dep_uid.as_ref()) else {
                 continue;
             };
-            let cross_ns = !namespace.is_empty() && dep.namespace != namespace;
+            let cross_ns = !namespace.is_empty() && dep.namespace.as_ref() != namespace;
             let has_mismatch = dep
                 .owners
                 .iter()
                 .filter(|r| r.uid == uid)
-                .any(|r| cross_ns || !ref_matches_node(r, &real));
+                .any(|r| cross_ns || !ref_matches_coords(r, api_version, kind, name));
             if has_mismatch {
                 verify.push(GcKey::Delete(dep_uid));
             }
@@ -1277,7 +1755,7 @@ impl DependencyGraph {
                     && absent.contains(&(
                         r.api_version.clone(),
                         r.kind.clone(),
-                        dep.namespace.clone(),
+                        dep.namespace.to_string(),
                         r.name.clone(),
                     ))
             });
@@ -1305,7 +1783,10 @@ impl DependencyGraph {
             .map(|d| GcKey::Delete(Arc::clone(d)))
             .collect();
         if !observed {
-            let owners = self.nodes.remove(uid).map(|n| n.owners).unwrap_or_default();
+            let owners = self
+                .nodes
+                .remove(uid)
+                .map_or_else(empty_owners, |n| n.owners);
             self.remove_dependent_from_owners(uid, &owners);
         }
         deps
@@ -1357,7 +1838,7 @@ impl DependencyGraph {
             .values()
             .filter(|n| {
                 !n.observed
-                    && ((n.kind == kind && api_group(&n.api_version) == group)
+                    && ((n.kind.as_ref() == kind && api_group(&n.api_version) == group)
                         || self
                             .virtual_owner_coords(&n.uid)
                             .iter()
@@ -1432,10 +1913,7 @@ impl DependencyGraph {
             let mut path: Vec<&str> = vec![root.as_ref()];
             color.insert(root.as_ref(), Color::Grey);
             while let Some((cur, idx)) = stack.last_mut() {
-                let owners = self
-                    .nodes
-                    .get(*cur)
-                    .map_or(&[][..], |n| n.owners.as_slice());
+                let owners: &[OwnerReference] = self.nodes.get(*cur).map_or(&[][..], |n| &n.owners);
                 let Some(owner) = owners.get(*idx) else {
                     color.insert(*cur, Color::Black);
                     stack.pop();
@@ -2723,20 +3201,19 @@ impl GcState {
             .filter(|k| k.informer_id == 0 && k.api_version == api_version && k.kind == kind)
             .map(|k| (k.namespace.as_str(), k.name.as_str()))
             .collect();
-        let obs_key = ObservationKey::new(0, api_version);
         self.with_graph(|g| {
             let absent: Vec<(Arc<str>, String, String)> = g
                 .nodes
                 .values()
                 .filter(|n| {
                     n.observed
-                        && n.kind == kind
-                        && n.observations.contains_key(&obs_key)
+                        && n.kind.as_ref() == kind
+                        && n.observations.contains_by(0, api_version)
                         && !present_uids.contains(n.uid.as_ref())
-                        && !still_gated.contains(&(n.namespace.as_str(), n.name.as_str()))
-                        && !rejected_coords.contains(&(n.namespace.as_str(), n.name.as_str()))
+                        && !still_gated.contains(&(n.namespace.as_ref(), n.name.as_str()))
+                        && !rejected_coords.contains(&(n.namespace.as_ref(), n.name.as_str()))
                 })
-                .map(|n| (Arc::clone(&n.uid), n.namespace.clone(), n.name.clone()))
+                .map(|n| (Arc::clone(&n.uid), n.namespace.to_string(), n.name.clone()))
                 .collect();
             let mut keys = Vec::new();
             for (uid, namespace, name) in absent {
@@ -3281,7 +3758,7 @@ where
             .await?
         {
             Lookup::Present(m) if m.uid == *node.uid => {
-                return Ok(Some((m, node.api_version.clone())));
+                return Ok(Some((m, node.api_version.to_string())));
             }
             // Recreated under another UID: this object is gone.
             Lookup::Present(_) => return Ok(None),
@@ -3804,11 +4281,11 @@ where
         let mut out: Vec<String> = self.state.with_graph(|g| {
             g.nodes
                 .get(uid)
-                .filter(|n| n.observed && n.kind == kind)
+                .filter(|n| n.observed && n.kind.as_ref() == kind)
                 .map(|n| {
                     n.observations
                         .keys()
-                        .map(|k| k.api_version.clone())
+                        .map(|k| k.api_version.to_string())
                         .collect()
                 })
                 .unwrap_or_default()
@@ -3839,13 +4316,13 @@ where
             .await?
         {
             Lookup::Present(m) if m.uid == *node.uid => {
-                return Ok(ObservedFetch::Present(m, node.api_version.clone()));
+                return Ok(ObservedFetch::Present(m, node.api_version.to_string()));
             }
             Lookup::Present(_) => {
                 checked.insert((
-                    node.api_version.clone(),
-                    node.kind.clone(),
-                    node.namespace.clone(),
+                    node.api_version.to_string(),
+                    node.kind.to_string(),
+                    node.namespace.to_string(),
                     node.name.clone(),
                 ));
                 return Ok(ObservedFetch::Absent(checked));
@@ -3853,9 +4330,9 @@ where
             Lookup::Uncertain => return Ok(ObservedFetch::Uncertain),
             Lookup::Absent | Lookup::CrossScope => {
                 checked.insert((
-                    node.api_version.clone(),
-                    node.kind.clone(),
-                    node.namespace.clone(),
+                    node.api_version.to_string(),
+                    node.kind.to_string(),
+                    node.namespace.to_string(),
                     node.name.clone(),
                 ));
                 true
@@ -3874,8 +4351,8 @@ where
                 Lookup::Present(_) | Lookup::Absent | Lookup::CrossScope => {
                     checked.insert((
                         version,
-                        node.kind.clone(),
-                        node.namespace.clone(),
+                        node.kind.to_string(),
+                        node.namespace.to_string(),
                         node.name.clone(),
                     ));
                     resolved = true;
@@ -4217,6 +4694,9 @@ where
 
 /// Registers kind `T` with the garbage collector: its informer feeds the
 /// [`DependencyGraph`] inline and enqueues resulting work items.
+///
+/// Callers should configure `InformerConfig::with_track_relist_keys(true)` on
+/// `informer` so [`GcState::reconcile_typed_gates`] can verify relist absence.
 pub fn watch_kind<T, C, S>(
     ctrl: &Controller<GcKey, GarbageCollector<C, S>>,
     informer: &SharedIndexInformer<Kube<T>>,
@@ -4293,7 +4773,7 @@ pub fn graph_summary(state: &GcState) -> BTreeMap<String, usize> {
     state.with_graph(|g| {
         let mut out = BTreeMap::new();
         for n in g.nodes.values() {
-            *out.entry(n.kind.clone()).or_insert(0) += 1;
+            *out.entry(n.kind.to_string()).or_insert(0) += 1;
         }
         out
     })
@@ -4652,7 +5132,7 @@ mod tests {
         );
         let node = g.node("w");
         assert!(node.as_ref().is_some_and(|n| n.observed
-            && n.api_version == "example.com/v2"
+            && n.api_version.as_ref() == "example.com/v2"
             && n.observations.len() == 1));
         assert_eq!(g.blocking_dependents("owner").len(), 1);
         // A repeated withdrawal by the same version changes nothing.
@@ -4702,9 +5182,12 @@ mod tests {
             "v1 retirement unblocked"
         );
         let n = g.node("w");
-        assert!(n.as_ref().is_some_and(|n| n.api_version == "example.com/v2"
-            && n.observations.len() == 1
-            && n.owners.iter().all(blocks)));
+        assert!(
+            n.as_ref()
+                .is_some_and(|n| n.api_version.as_ref() == "example.com/v2"
+                    && n.observations.len() == 1
+                    && n.owners.iter().all(blocks))
+        );
         // A NEWER v1 observation does win (and unblocks).
         g.observe(&widget_dep("30", false), None, "example.com/v1", "Widget");
         assert!(g.blocking_dependents("owner").is_empty());
@@ -4738,7 +5221,7 @@ mod tests {
         g.observe(&widget_dep("5", true), None, "example.com/v2", "Widget");
         assert!(
             g.node("w")
-                .is_some_and(|n| n.api_version == "example.com/v1")
+                .is_some_and(|n| n.api_version.as_ref() == "example.com/v1")
         );
         let old = owner.clone();
         owner.deletion_timestamp = Some(Time::from_unix_seconds(1));
@@ -4752,7 +5235,7 @@ mod tests {
         );
         assert!(
             g.node("w")
-                .is_some_and(|n| n.api_version == "example.com/v2")
+                .is_some_and(|n| n.api_version.as_ref() == "example.com/v2")
         );
         // Withdrawing a version the node is NOT addressed through is quiet.
         g.observe(&widget_dep("5", true), None, "example.com/v3", "Widget");
@@ -5431,6 +5914,69 @@ mod tests {
         assert!(!is_ignored_resource(
             &GroupVersionResource::new("example.com", "v1", "events"),
             &ignored
+        ));
+    }
+
+    #[test]
+    fn compact_graph_inline_storage_sharing_and_interning() {
+        let mut g = DependencyGraph::new();
+        let owner = meta("owner", &[]);
+        let d1 = meta("d1", &[("owner", true)]);
+        let d2 = meta("d2", &[("owner", false)]);
+
+        g.observe(&owner, None, "v1", "ConfigMap");
+        g.observe(&d1, None, "v1", "ConfigMap");
+
+        // Single-observer node uses inline `Observations::One` and shares
+        // `Arc<[OwnerReference]>` between `GcNode::owners` and its observation.
+        let n1 = g.node("d1").unwrap_or_else(|| panic!("missing d1"));
+        match &n1.observations {
+            Observations::One(k, v) => {
+                assert_eq!(k.api_version.as_ref(), "v1");
+                assert!(Arc::ptr_eq(&n1.owners, &v.owners));
+                assert!(Arc::ptr_eq(&n1.api_version, &k.api_version));
+            }
+            other => panic!("expected Observations::One, got {other:?}"),
+        }
+
+        // Single dependent uses inline `SmallUidSet::One`; `api_version`,
+        // `kind`, and `namespace` are interned across nodes.
+        let no = g.node("owner").unwrap_or_else(|| panic!("missing owner"));
+        assert!(matches!(no.dependents, SmallUidSet::One(_)));
+        assert!(Arc::ptr_eq(&no.api_version, &n1.api_version));
+        assert!(Arc::ptr_eq(&no.kind, &n1.kind));
+        assert!(Arc::ptr_eq(&no.namespace, &n1.namespace));
+
+        // Second dependent promotes `SmallUidSet` to `Many`, then removing
+        // one demotes back to `One`, and removing the last demotes to `Empty`.
+        g.observe(&d2, None, "v1", "ConfigMap");
+        assert!(matches!(
+            g.node("owner").map(|n| n.dependents),
+            Some(SmallUidSet::Many(_))
+        ));
+        g.observe_deleted(&d2);
+        assert!(matches!(
+            g.node("owner").map(|n| n.dependents),
+            Some(SmallUidSet::One(_))
+        ));
+        g.observe_deleted(&d1);
+        assert!(matches!(
+            g.node("owner").map(|n| n.dependents),
+            Some(SmallUidSet::Empty)
+        ));
+
+        // Second observer promotes `Observations` to `Many`, then withdrawing
+        // one demotes back to `One`.
+        g.observe(&d1, None, "example.com/v1", "Widget");
+        g.observe(&d1, None, "example.com/v2", "Widget");
+        assert!(matches!(
+            g.node("d1").map(|n| n.observations),
+            Some(Observations::Many(_))
+        ));
+        g.observe_deleted_by("example.com/v1", &d1);
+        assert!(matches!(
+            g.node("d1").map(|n| n.observations),
+            Some(Observations::One(_, _))
         ));
     }
 }

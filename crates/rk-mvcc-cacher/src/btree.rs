@@ -245,7 +245,7 @@ impl Tree {
 
     /// In-order iterator starting at `lo`.
     pub(crate) fn range_from(&self, lo: Bound<&[u8]>) -> Iter<'_> {
-        let mut stack = Vec::with_capacity(4);
+        let mut iter = Iter::new();
         let mut node = &*self.root;
         loop {
             match node {
@@ -255,7 +255,7 @@ impl Tree {
                         Bound::Included(k) => v.partition_point(|e| e.key.as_ref() < k),
                         Bound::Excluded(k) => v.partition_point(|e| e.key.as_ref() <= k),
                     };
-                    stack.push((node, pos));
+                    iter.push((node, pos));
                     break;
                 }
                 Node::Internal(c) => {
@@ -266,12 +266,12 @@ impl Tree {
                     let Some(child) = c.get(i) else {
                         break;
                     };
-                    stack.push((node, i + 1));
+                    iter.push((node, i + 1));
                     node = &child.node;
                 }
             }
         }
-        Iter { stack }
+        iter
     }
 
     /// Structural invariant check (tests): sorted keys, exact counts, uniform depth.
@@ -286,6 +286,7 @@ impl Tree {
             match n {
                 Node::Leaf(v) => {
                     assert!(v.len() <= MAX);
+                    assert!(v.capacity() <= MAX, "leaf capacity {} > MAX", v.capacity());
                     for w in v.windows(2) {
                         assert!(w[0].key < w[1].key, "leaf keys sorted");
                     }
@@ -300,6 +301,11 @@ impl Tree {
                 }
                 Node::Internal(c) => {
                     assert!(c.len() <= MAX);
+                    assert!(
+                        c.capacity() <= MAX,
+                        "internal capacity {} > MAX",
+                        c.capacity()
+                    );
                     let mut total = 0;
                     let mut last: Option<Bytes> = None;
                     for ch in c {
@@ -336,6 +342,50 @@ impl Tree {
     }
 }
 
+/// Insert `item` into `v` at `idx` (`v.len() < MAX`) without ever growing
+/// `v.capacity()` above [`MAX`].
+#[inline]
+fn insert_bounded<T>(v: &mut Vec<T>, idx: usize, item: T) {
+    if v.len() == v.capacity() {
+        let target = v.capacity().saturating_mul(2).clamp(4, MAX);
+        v.reserve_exact(target - v.len());
+    }
+    v.insert(idx, item);
+}
+
+/// Append `src` onto `dst` (`dst.len() + src.len() <= MAX`) without ever
+/// growing `dst.capacity()` above [`MAX`].
+#[inline]
+fn extend_bounded<T: Clone>(dst: &mut Vec<T>, src: &[T]) {
+    let need = dst.len() + src.len();
+    if need > dst.capacity() {
+        let target = dst.capacity().saturating_mul(2).max(need).min(MAX);
+        dst.reserve_exact(target - dst.len());
+    }
+    dst.extend(src.iter().cloned());
+}
+
+/// Split a full (`v.len() == MAX`) node buffer while inserting `item` at `idx`
+/// (`0..=MAX`), leaving `v` with `MAX / 2 + 1` items (capacity untouched,
+/// `<= MAX`) and returning a new right half with `MAX / 2` items (capacity
+/// `MAX / 2`, never growing `v` from `MAX` to `2 * MAX`).
+fn split_and_insert<T>(v: &mut Vec<T>, idx: usize, item: T) -> Vec<T> {
+    const HALF: usize = MAX / 2;
+    debug_assert_eq!(v.len(), MAX);
+    let mut right = Vec::with_capacity(HALF);
+    if idx <= HALF {
+        right.extend(v.drain(HALF..));
+        v.insert(idx, item);
+    } else {
+        let split_at = HALF + 1;
+        let mut tail = v.drain(split_at..);
+        right.extend(tail.by_ref().take(idx - split_at));
+        right.push(item);
+        right.extend(tail);
+    }
+    right
+}
+
 fn upsert(node: &mut Arc<Node>, entry: Arc<KvEntry>) -> (Option<Arc<KvEntry>>, Option<Child>) {
     match Arc::make_mut(node) {
         Node::Leaf(v) => match leaf_search(v, &entry.key) {
@@ -344,9 +394,8 @@ fn upsert(node: &mut Arc<Node>, entry: Arc<KvEntry>) -> (Option<Arc<KvEntry>>, O
                 None,
             ),
             Err(i) => {
-                v.insert(i, entry);
-                if v.len() > MAX {
-                    let right = v.split_off(v.len() / 2);
+                if v.len() == MAX {
+                    let right = split_and_insert(v, i, entry);
                     let min = right.first().map(|e| e.key.clone()).unwrap_or_default();
                     let count = right.len();
                     (
@@ -358,6 +407,7 @@ fn upsert(node: &mut Arc<Node>, entry: Arc<KvEntry>) -> (Option<Arc<KvEntry>>, O
                         }),
                     )
                 } else {
+                    insert_bounded(v, i, entry);
                     (None, None)
                 }
             }
@@ -380,14 +430,14 @@ fn upsert(node: &mut Arc<Node>, entry: Arc<KvEntry>) -> (Option<Arc<KvEntry>>, O
             if refresh_min {
                 child.min = child.node.min_key();
             }
-            if let Some(right) = split {
-                child.count -= right.count;
-                c.insert(i + 1, right);
-            }
-            if c.len() > MAX {
-                let right = c.split_off(c.len() / 2);
+            let Some(right_child) = split else {
+                return (replaced, None);
+            };
+            child.count -= right_child.count;
+            if c.len() == MAX {
+                let right = split_and_insert(c, i + 1, right_child);
                 let min = right.first().map(|ch| ch.min.clone()).unwrap_or_default();
-                let count = right.iter().map(|c| c.count).sum();
+                let count = right.iter().map(|ch| ch.count).sum();
                 (
                     replaced,
                     Some(Child {
@@ -397,6 +447,7 @@ fn upsert(node: &mut Arc<Node>, entry: Arc<KvEntry>) -> (Option<Arc<KvEntry>>, O
                     }),
                 )
             } else {
+                insert_bounded(c, i + 1, right_child);
                 (replaced, None)
             }
         }
@@ -459,16 +510,69 @@ fn maybe_merge(c: &mut Vec<Child>, i: usize) {
     };
     left.count += right.count;
     match (Arc::make_mut(&mut left.node), &*right.node) {
-        (Node::Leaf(a), Node::Leaf(b)) => a.extend(b.iter().cloned()),
-        (Node::Internal(a), Node::Internal(b)) => a.extend(b.iter().cloned()),
+        (Node::Leaf(a), Node::Leaf(b)) => extend_bounded(a, b),
+        (Node::Internal(a), Node::Internal(b)) => extend_bounded(a, b),
         _ => {}
     }
 }
 
+/// Inline iterator stack depth (covers trees up to `MIN^12` ~= 68B keys with
+/// zero heap allocation).
+const INLINE_STACK: usize = 12;
+
 /// In-order iterator over a [`Tree`].
 #[derive(Debug)]
 pub(crate) struct Iter<'a> {
-    stack: Vec<(&'a Node, usize)>,
+    inline: [Option<(&'a Node, usize)>; INLINE_STACK],
+    depth: u8,
+    overflow: Vec<(&'a Node, usize)>,
+}
+
+impl<'a> Iter<'a> {
+    #[inline]
+    fn new() -> Self {
+        Iter {
+            inline: [None; INLINE_STACK],
+            depth: 0,
+            overflow: Vec::new(),
+        }
+    }
+
+    #[inline]
+    fn push(&mut self, frame: (&'a Node, usize)) {
+        let d = usize::from(self.depth);
+        if let Some(slot) = self.inline.get_mut(d) {
+            *slot = Some(frame);
+            self.depth += 1;
+        } else {
+            self.push_overflow(frame);
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_overflow(&mut self, frame: (&'a Node, usize)) {
+        self.overflow.push(frame);
+    }
+
+    #[inline]
+    fn pop(&mut self) {
+        if self.overflow.pop().is_none() && self.depth > 0 {
+            self.depth -= 1;
+            if let Some(slot) = self.inline.get_mut(usize::from(self.depth)) {
+                *slot = None;
+            }
+        }
+    }
+
+    #[inline]
+    fn last_mut(&mut self) -> Option<&mut (&'a Node, usize)> {
+        if let Some(top) = self.overflow.last_mut() {
+            return Some(top);
+        }
+        let idx = usize::from(self.depth).checked_sub(1)?;
+        self.inline.get_mut(idx).and_then(Option::as_mut)
+    }
 }
 
 impl<'a> Iterator for Iter<'a> {
@@ -476,14 +580,14 @@ impl<'a> Iterator for Iter<'a> {
 
     fn next(&mut self) -> Option<Self::Item> {
         loop {
-            let (node, pos) = self.stack.last_mut()?;
+            let &mut (node, ref mut pos) = self.last_mut()?;
             match node {
                 Node::Leaf(v) => {
                     if let Some(e) = v.get(*pos) {
                         *pos += 1;
                         return Some(e);
                     }
-                    self.stack.pop();
+                    self.pop();
                 }
                 Node::Internal(c) => {
                     if let Some(child) = c.get(*pos) {
@@ -493,11 +597,11 @@ impl<'a> Iterator for Iter<'a> {
                         loop {
                             match n {
                                 Node::Leaf(_) => {
-                                    self.stack.push((n, 0));
+                                    self.push((n, 0));
                                     break;
                                 }
                                 Node::Internal(cc) => {
-                                    self.stack.push((n, 1));
+                                    self.push((n, 1));
                                     match cc.first() {
                                         Some(f) => n = &f.node,
                                         None => break,
@@ -506,7 +610,7 @@ impl<'a> Iterator for Iter<'a> {
                             }
                         }
                     } else {
-                        self.stack.pop();
+                        self.pop();
                     }
                 }
             }
@@ -742,5 +846,30 @@ mod tests {
         let before = t.clone();
         assert!(t.remove(b"nope").is_none());
         assert!(Arc::ptr_eq(&before.root, &t.root));
+    }
+
+    #[test]
+    fn split_never_exceeds_max_capacity_and_iter_uses_inline_stack() {
+        let mut t = Tree::default();
+        // Ascending, descending, and interleaved inserts across multiple internal splits.
+        for i in 0..4_000u64 {
+            t.upsert(e(&format!("/a/{i:05}"), i));
+        }
+        let snap = t.clone();
+        // Post-snapshot writes trigger `Arc::make_mut` clones of 17-entry nodes.
+        for i in (0..4_000u64).rev() {
+            t.upsert(e(&format!("/b/{i:05}"), i));
+        }
+        t.check();
+        snap.check();
+
+        let mut it = t.range_from(Bound::Unbounded);
+        let mut count = 0usize;
+        while it.next().is_some() {
+            count += 1;
+            assert_eq!(it.overflow.capacity(), 0, "inline stack must not allocate");
+        }
+        assert_eq!(count, 8_000);
+        assert_eq!(it.depth, 0);
     }
 }

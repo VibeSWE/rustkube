@@ -43,20 +43,36 @@ use rk_store_api::{KvEntry, Revision, StoreError, WatchEvent};
 /// Fixed bookkeeping cost charged per retained delta (Arc + slot + headers).
 pub const DELTA_OVERHEAD_BYTES: usize = 96;
 
+/// Fallback empty key returned only if a malformed [`Delta`] has neither `cur` nor `prev`.
+static EMPTY_KEY: Bytes = Bytes::new();
+
 /// One committed mutation: `prev -> cur` at `rev`.
 #[derive(Debug)]
 pub struct Delta {
     /// Commit revision.
     pub rev: u64,
-    /// Storage key.
-    pub key: Bytes,
     /// Value before the write (`None` on create).
     pub prev: Option<Arc<KvEntry>>,
     /// Value after the write (`None` on delete).
     pub cur: Option<Arc<KvEntry>>,
 }
 
+const _: () = assert!(core::mem::size_of::<Delta>() <= 24);
+
 impl Delta {
+    /// Storage key of this mutation (borrowed from `cur` or `prev`).
+    #[inline]
+    pub fn key(&self) -> &Bytes {
+        if let Some(cur) = self.cur.as_ref() {
+            &cur.key
+        } else if let Some(prev) = self.prev.as_ref() {
+            &prev.key
+        } else {
+            debug_assert!(false, "a delta always has prev or cur");
+            &EMPTY_KEY
+        }
+    }
+
     /// Materialize the owned [`WatchEvent`] (refcount bumps only, no copies or
     /// allocations: `Modified::prev` shares this delta's `Arc<KvEntry>`).
     pub fn to_event(&self) -> WatchEvent {
@@ -84,7 +100,7 @@ impl Delta {
 
     fn checked_charge(&self) -> Option<usize> {
         DELTA_OVERHEAD_BYTES
-            .checked_add(self.key.len())?
+            .checked_add(self.key().len())?
             .checked_add(self.prev.as_ref().map_or(0, |p| p.value.len()))
     }
 
@@ -93,7 +109,7 @@ impl Delta {
     /// and the fixed overhead.
     pub(crate) fn queued_charge(&self) -> usize {
         DELTA_OVERHEAD_BYTES
-            .saturating_add(self.key.len())
+            .saturating_add(self.key().len())
             .saturating_add(self.prev.as_ref().map_or(0, |p| p.value.len()))
             .saturating_add(self.cur.as_ref().map_or(0, |c| c.value.len()))
     }
@@ -102,22 +118,116 @@ impl Delta {
 /// One per-key index entry: the revision touching the key and the offset of the
 /// key's *first* delta within that revision's batch (its `prev` is the pre-batch
 /// value even when the batch writes the key several times).
-type KeyRev = (u64, usize);
+type KeyRev = (u64, u32);
 const _: () = assert!(core::mem::size_of::<KeyRev>() <= 16);
+
+/// Per-key retained revisions: inline for the overwhelmingly common single-touch
+/// key (zero heap allocation, 16 B inline) and boxed `VecDeque` when a key has
+/// multiple retained revisions.
+#[derive(Debug)]
+#[allow(clippy::box_collection)] // Boxing `VecDeque` keeps `KeyRevs` at 16 B inline.
+enum KeyRevs {
+    One(u64, u32),
+    Many(Box<VecDeque<KeyRev>>),
+}
+
+const _: () = assert!(core::mem::size_of::<KeyRevs>() == 16);
+
+impl KeyRevs {
+    #[inline]
+    fn push_if_new_rev(&mut self, rev: u64, off: u32) {
+        match self {
+            KeyRevs::One(r, o) => {
+                if *r != rev {
+                    let mut dq = VecDeque::with_capacity(4);
+                    dq.push_back((*r, *o));
+                    dq.push_back((rev, off));
+                    *self = KeyRevs::Many(Box::new(dq));
+                }
+            }
+            KeyRevs::Many(dq) => {
+                if dq.back().map(|&(r, _)| r) != Some(rev) {
+                    dq.push_back((rev, off));
+                }
+            }
+        }
+    }
+
+    /// Pop the front entry when its revision matches `rev`. Returns `true` when
+    /// no revisions remain and the caller should remove the key from the map.
+    fn pop_front_if_rev(&mut self, rev: u64) -> bool {
+        match self {
+            KeyRevs::One(r, _) => *r == rev,
+            KeyRevs::Many(dq) => {
+                if dq.front().map(|&(r, _)| r) == Some(rev) {
+                    dq.pop_front();
+                }
+                let len = dq.len();
+                if len == 0 {
+                    return true;
+                }
+                if len == 1 && dq.capacity() > KEY_REVS_SHRINK_MIN_CAP {
+                    // Demote back to inline `One` after draining a hot-key burst.
+                    if let Some((r, o)) = dq.pop_front() {
+                        *self = KeyRevs::One(r, o);
+                    }
+                } else if dq.capacity() > KEY_REVS_SHRINK_MIN_CAP
+                    && dq.capacity() > len.saturating_mul(4)
+                {
+                    // A surviving key keeps no peak (hot-key burst) capacity.
+                    dq.shrink_to_fit();
+                }
+                false
+            }
+        }
+    }
+
+    #[inline]
+    fn first_after(&self, after: u64) -> Option<(u64, usize)> {
+        match self {
+            KeyRevs::One(r, o) => (*r > after).then_some((*r, *o as usize)),
+            KeyRevs::Many(dq) => {
+                let idx = dq.partition_point(|&(r, _)| r <= after);
+                dq.get(idx).map(|&(r, o)| (r, o as usize))
+            }
+        }
+    }
+
+    #[cfg(test)]
+    fn len(&self) -> usize {
+        match self {
+            KeyRevs::One(_, _) => 1,
+            KeyRevs::Many(dq) => dq.len(),
+        }
+    }
+
+    #[cfg(test)]
+    fn capacity(&self) -> usize {
+        match self {
+            KeyRevs::One(_, _) => 0,
+            KeyRevs::Many(dq) => dq.capacity(),
+        }
+    }
+}
 
 /// Per-key deques with capacity above this (and more than 4x their length) are
 /// shrunk after eviction pops.
 const KEY_REVS_SHRINK_MIN_CAP: usize = 16;
 /// The key index map is shrunk once its capacity exceeds this and 4x its length.
 const KEY_INDEX_SHRINK_MIN_CAP: usize = 64;
+/// `deltas`/`times` deques are shrunk once capacity exceeds this and 4x their length.
+const RING_SHRINK_MIN_CAP: usize = 1024;
 
 /// One revision slot in [`DeltaRing`]: either a single-key [`Delta`] or an atomic
 /// multi-key batch committed at the same revision.
 #[derive(Debug)]
+#[allow(clippy::box_collection)] // Boxing `Vec` keeps `RingEntry` at 16 B inline.
 enum RingEntry {
     Single(Arc<Delta>),
-    Batch(Vec<Arc<Delta>>),
+    Batch(Box<Vec<Arc<Delta>>>),
 }
+
+const _: () = assert!(core::mem::size_of::<RingEntry>() == 16);
 
 fn sum_charges(mut charges: impl Iterator<Item = Option<usize>>) -> Option<usize> {
     charges.try_fold(0usize, |acc, c| acc.checked_add(c?))
@@ -177,7 +287,7 @@ pub struct DeltaRing {
     /// Retained revisions touching each key (ascending, deduplicated) with the
     /// key's first delta offset in that revision. Exactly the keys of the retained
     /// deltas: bounded by [`Self::len`].
-    key_revs: HashMap<Bytes, VecDeque<KeyRev>>,
+    key_revs: HashMap<Bytes, KeyRevs>,
     floor: u64,
     events: usize,
     charged: usize,
@@ -309,7 +419,7 @@ impl DeltaRing {
                 return self.push_entry(RingEntry::Single(d), now_ns);
             }
         }
-        self.push_entry(RingEntry::Batch(deltas), now_ns)
+        self.push_entry(RingEntry::Batch(Box::new(deltas)), now_ns)
     }
 
     /// `true` when the oldest retained entry is younger than the minimum age.
@@ -336,7 +446,8 @@ impl DeltaRing {
         // budget can never be retained. Every older entry would be evicted before it,
         // so drop all history and advance the floor to its revision (floor == head)
         // without ever indexing its keys.
-        if len > self.hard_max_events || charge > self.hard_max_bytes {
+        if len > self.hard_max_events || charge > self.hard_max_bytes || u32::try_from(len).is_err()
+        {
             self.note_evicted(Some(charge));
             self.evict_all_through(rev, now_ns);
             return self.floor;
@@ -363,16 +474,21 @@ impl DeltaRing {
             evicted = true;
         }
         if evicted {
-            self.shrink_key_index();
+            self.shrink_after_evict();
         }
         self.charged += charge;
         self.events += len;
         for (i, d) in entry.as_slice().iter().enumerate() {
-            let revs = self.key_revs.entry(d.key.clone()).or_default();
+            let Ok(off) = u32::try_from(i) else {
+                continue;
+            };
             // A key written several times in one batch is indexed once, at its
             // first offset (whose `prev` is the pre-batch value).
-            if revs.back().map(|&(r, _)| r) != Some(d.rev) {
-                revs.push_back((d.rev, i));
+            let key = d.key();
+            if let Some(revs) = self.key_revs.get_mut(key.as_ref()) {
+                revs.push_if_new_rev(d.rev, off);
+            } else {
+                self.key_revs.insert(key.clone(), KeyRevs::One(d.rev, off));
             }
         }
         #[cfg(test)]
@@ -410,8 +526,30 @@ impl DeltaRing {
         self.floor = rev;
     }
 
-    /// Release key-index bucket memory once eviction left the map mostly empty.
-    fn shrink_key_index(&mut self) {
+    /// Release excess ring and key-index memory once eviction/compaction left them
+    /// mostly empty.
+    fn shrink_after_evict(&mut self) {
+        let d_len = self.deltas.len();
+        if d_len == 0 {
+            if self.deltas.capacity() > 64 {
+                self.deltas.shrink_to(64);
+            }
+            if self.times.capacity() > 64 {
+                self.times.shrink_to(64);
+            }
+        } else {
+            let target = d_len.saturating_mul(2).max(64);
+            if self.deltas.capacity() > RING_SHRINK_MIN_CAP
+                && self.deltas.capacity() > d_len.saturating_mul(4)
+            {
+                self.deltas.shrink_to(target);
+            }
+            if self.times.capacity() > RING_SHRINK_MIN_CAP
+                && self.times.capacity() > d_len.saturating_mul(4)
+            {
+                self.times.shrink_to(target);
+            }
+        }
         let (len, cap) = (self.key_revs.len(), self.key_revs.capacity());
         if len == 0 {
             if cap > 0 {
@@ -431,18 +569,10 @@ impl DeltaRing {
             self.events -= entry.len();
             let rev = entry.rev();
             for d in entry.as_slice() {
-                let key: &[u8] = &d.key;
+                let key: &[u8] = d.key();
                 if let Some(revs) = self.key_revs.get_mut(key) {
-                    if revs.front().map(|&(r, _)| r) == Some(rev) {
-                        revs.pop_front();
-                    }
-                    if revs.is_empty() {
+                    if revs.pop_front_if_rev(rev) {
                         self.key_revs.remove(key);
-                    } else if revs.capacity() > KEY_REVS_SHRINK_MIN_CAP
-                        && revs.capacity() > revs.len().saturating_mul(4)
-                    {
-                        // A surviving key keeps no peak (hot-key burst) capacity.
-                        revs.shrink_to_fit();
                     }
                 }
             }
@@ -456,12 +586,7 @@ impl DeltaRing {
         while self.floor < rev {
             self.evict_front();
         }
-        if self.deltas.is_empty() {
-            // Keep memory bounded after large bursts.
-            self.deltas.shrink_to(64);
-            self.times.shrink_to(64);
-        }
-        self.shrink_key_index();
+        self.shrink_after_evict();
         self.floor
     }
 
@@ -513,14 +638,14 @@ impl DeltaRing {
         let Some(revs) = self.key_revs.get(key) else {
             return (None, 0);
         };
-        let Some(&(rev, first)) = revs.get(revs.partition_point(|&(r, _)| r <= after)) else {
+        let Some((rev, first)) = revs.first_after(after) else {
             return (None, 0);
         };
         let Some(batch) = self.get_rev(rev) else {
             return (None, 0);
         };
         match batch.get(first) {
-            Some(d) if d.key.as_ref() == key => (Some(d), 1),
+            Some(d) if d.key().as_ref() == key => (Some(d), 1),
             _ => {
                 debug_assert!(
                     false,
@@ -565,7 +690,6 @@ mod tests {
         };
         Arc::new(Delta {
             rev,
-            key: Bytes::from_static(b"k"),
             prev: (prev_len > 0).then(|| entry(prev_len)),
             cur: Some(entry(1)),
         })
@@ -702,7 +826,6 @@ mod tests {
     fn kd(rev: u64, key: &'static [u8]) -> Arc<Delta> {
         Arc::new(Delta {
             rev,
-            key: Bytes::from_static(key),
             prev: None,
             cur: Some(Arc::new(KvEntry {
                 key: Bytes::from_static(key),
@@ -791,7 +914,6 @@ mod tests {
     fn put_delta(rev: u64, key: &Bytes, prev: Option<Arc<KvEntry>>, cur: Bytes) -> Arc<Delta> {
         Arc::new(Delta {
             rev,
-            key: key.clone(),
             prev,
             cur: Some(kv(key, cur, rev)),
         })
@@ -864,7 +986,6 @@ mod tests {
             .map(|d| {
                 Arc::new(Delta {
                     rev: 3,
-                    key: d.key.clone(),
                     prev: d.cur.clone(),
                     cur: None,
                 })
@@ -929,7 +1050,7 @@ mod tests {
         r.compact(rev - 1);
         assert_eq!(r.indexed_keys(), K);
         assert!(r.key_revs.values().all(|revs| revs.len() == 1));
-        let retained: usize = r.key_revs.values().map(VecDeque::capacity).sum();
+        let retained: usize = r.key_revs.values().map(KeyRevs::capacity).sum();
         assert!(
             retained <= K * KEY_REVS_SHRINK_MIN_CAP,
             "retained deque capacity {retained} across {K} keys"
@@ -964,11 +1085,9 @@ mod tests {
         ));
         assert_eq!(r.indexed_keys(), 1);
         let huge_batch: Vec<Arc<Delta>> = (0..4096)
-            .map(|i| {
-                let k = Bytes::from(format!("{i:04}"));
+            .map(|_| {
                 Arc::new(Delta {
                     rev: 2,
-                    key: k,
                     prev: Some(Arc::clone(&shared_prev)),
                     cur: None,
                 })
@@ -1017,5 +1136,67 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(Arc::strong_count(prev), before);
+    }
+
+    #[test]
+    fn key_revs_one_to_many_and_soft_evict_shrinks_ring_deques() {
+        assert!(core::mem::size_of::<Delta>() <= 24);
+        assert_eq!(core::mem::size_of::<RingEntry>(), 16);
+        assert_eq!(core::mem::size_of::<KeyRevs>(), 16);
+
+        let mut r = DeltaRing::with_limits(
+            0,
+            RingLimits {
+                max_events: 100,
+                max_bytes: usize::MAX,
+                hard_max_events: 4_096,
+                hard_max_bytes: usize::MAX,
+                min_age_ns: 75 * SEC,
+            },
+        );
+        // Push 2,500 young single-touch keys so `deltas`/`times` grow past RING_SHRINK_MIN_CAP.
+        for rev in 1..=2_500u64 {
+            let k = Bytes::from(format!("/k/{rev:05}"));
+            r.push_at(put_delta(rev, &k, None, Bytes::new()), SEC);
+        }
+        assert!(r.deltas.capacity() >= 2_500);
+        assert!(r.times.capacity() >= 2_500);
+        // Single-touch keys stay inline in `KeyRevs::One` with 0 heap deque capacity.
+        assert!(matches!(
+            r.key_revs.get(b"/k/00001".as_slice()),
+            Some(KeyRevs::One(1, 0))
+        ));
+        assert_eq!(r.key_revs.values().map(KeyRevs::capacity).sum::<usize>(), 0);
+
+        // Touching `/k/02500` a second time promotes it from `One` -> `Many` while still young.
+        let hot = Bytes::from_static(b"/k/02500");
+        r.push_at(put_delta(2_501, &hot, None, Bytes::new()), 2 * SEC);
+        assert!(matches!(
+            r.key_revs.get(hot.as_ref()),
+            Some(KeyRevs::Many(_))
+        ));
+        assert_eq!(r.first_change_after(&hot, 0).0.map(|d| d.rev), Some(2_500));
+        assert_eq!(
+            r.first_change_after(&hot, 2_500).0.map(|d| d.rev),
+            Some(2_501)
+        );
+
+        // Once old (>= 75 s), a single push triggers soft-budget age eviction down to 100
+        // events and shrinks `deltas` and `times` back from >= 2,500 capacity.
+        let peak_d_cap = r.deltas.capacity();
+        let peak_t_cap = r.times.capacity();
+        let tail_key = Bytes::from_static(b"/k/final");
+        r.push_at(put_delta(2_502, &tail_key, None, Bytes::new()), 100 * SEC);
+        assert_eq!(r.len(), 100);
+        assert!(
+            r.deltas.capacity() < peak_d_cap / 2,
+            "deltas capacity should shrink after soft-budget age eviction: peak={peak_d_cap}, now={}",
+            r.deltas.capacity()
+        );
+        assert!(
+            r.times.capacity() < peak_t_cap / 2,
+            "times capacity should shrink after soft-budget age eviction: peak={peak_t_cap}, now={}",
+            r.times.capacity()
+        );
     }
 }

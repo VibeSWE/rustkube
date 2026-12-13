@@ -394,11 +394,18 @@ impl SoaMetaIndex {
         &mut self,
         items: impl Iterator<Item = (&'a str, &'a str, &'a Arc<T>)>,
     ) {
+        self.rebuild_from_meta(items.map(|(ns, name, obj)| (ns, name, obj.metadata())));
+    }
+
+    pub(crate) fn rebuild_from_meta<'a>(
+        &mut self,
+        items: impl Iterator<Item = (&'a str, &'a str, &'a rk_api_meta::ObjectMeta)>,
+    ) {
         self.syms = SymbolTable::new();
         self.table = HotMetaTable::new();
         self.removals_since_sweep = 0;
-        for (namespace, name, obj) in items {
-            self.upsert_meta(namespace, name, obj.metadata());
+        for (namespace, name, meta) in items {
+            self.upsert_meta(namespace, name, meta);
         }
         self.sweep_at = self.syms.len().saturating_add(SWEEP_EVERY);
     }

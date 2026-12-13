@@ -59,7 +59,10 @@ use super::object::decode_storage;
 use super::rest::{CrRef, CrSelectors, partial};
 use crate::error::{ApiError, ApiResult};
 use crate::pipeline::{ApiPipeline, Clock, decode_stored, parse_rv, rv_string};
-use crate::rest::{RestWatch, WatchOut, encode_msg};
+use crate::rest::{
+    RestWatch, WatchCacheKey, WatchCacheSubject, WatchCacheTarget, WatchFrameCache, WatchOut,
+    copy_short, frame_json_in_stage,
+};
 use crate::watch::{
     FreshOpener, INITIAL_EVENTS_END, ThreadAlarm, WATCH_FRESH_WAIT, WaitFresh, WatchListOpened,
     WatchParams, error_status, subscribe_from_or_future,
@@ -397,6 +400,8 @@ pub(crate) struct CrWatch<W> {
     clock: Arc<dyn Clock>,
     /// A `Table` event was sent: later ones omit `columnDefinitions`.
     table_headers_sent: bool,
+    /// Shared watch-frame serialization cache for O(1) multi-watcher fanout.
+    watch_cache: Arc<WatchFrameCache>,
     /// An event of a `strategy: Webhook` CRD waiting for its conversion
     /// webhook call (driven by `poll_out`, on the watch's own task;
     /// dropping the watch cancels it): the event, its `rev_has_more()` flag,
@@ -570,6 +575,72 @@ impl<W: WatchCursor> CrWatch<W> {
         Value::Object(o)
     }
 
+    fn cache_key(
+        &self,
+        event: EventType,
+        obj: &Value,
+        rv: &str,
+        bookmark: bool,
+        end: bool,
+        now_unix: i64,
+    ) -> Option<WatchCacheKey> {
+        let meta_ver = |mav: &str| {
+            if mav == "meta.k8s.io/v1beta1" {
+                rk_wire::MetaVersion::V1Beta1
+            } else {
+                rk_wire::MetaVersion::V1
+            }
+        };
+        let cache_target = match self.target {
+            WatchTarget::Object => WatchCacheTarget::Object,
+            WatchTarget::Partial(mav) => WatchCacheTarget::Partial(meta_ver(mav)),
+            WatchTarget::Table(include, mav) => WatchCacheTarget::Table {
+                meta_version: meta_ver(mav),
+                include_object: if bookmark && end && include == IncludeObject::None {
+                    IncludeObject::Metadata
+                } else {
+                    include
+                },
+                no_headers: self.table_headers_sent,
+                now_unix,
+            },
+        };
+        let (crd_uid, crd_uid_len) = copy_short::<40>(&self.r.crd.uid)?;
+        let (ver, ver_len) = copy_short::<24>(&self.r.ver.name)?;
+        let mod_rev = rv.parse::<u64>().ok()?;
+        let subject = if bookmark {
+            WatchCacheSubject::CrdBookmark {
+                crd_uid,
+                crd_uid_len,
+                ver,
+                ver_len,
+                rev: mod_rev,
+                initial_events_end: end,
+            }
+        } else {
+            let uid_str = obj
+                .get("metadata")
+                .and_then(|m| m.get("uid"))
+                .and_then(Value::as_str)?;
+            let (obj_uid, obj_uid_len) = copy_short::<40>(uid_str)?;
+            WatchCacheSubject::Crd {
+                crd_uid,
+                crd_uid_len,
+                ver,
+                ver_len,
+                obj_uid,
+                obj_uid_len,
+                mod_rev,
+            }
+        };
+        Some(WatchCacheKey {
+            subject,
+            event,
+            format: WireFormat::Json,
+            target: cache_target,
+        })
+    }
+
     fn encode_obj(&mut self, event: EventType, obj: &Value, bookmark: bool, end: bool) -> WatchOut {
         let rv = obj
             .get("metadata")
@@ -577,44 +648,62 @@ impl<W: WatchCursor> CrWatch<W> {
             .and_then(Value::as_str)
             .unwrap_or("")
             .to_owned();
-        let encoded = match self.target {
-            WatchTarget::Object => serde_json::to_vec(obj),
-            WatchTarget::Partial(mav) => serde_json::to_vec(&partial(obj, mav)),
-            WatchTarget::Table(include, mav) => {
-                let mut include_object = include;
-                if bookmark && end && include == IncludeObject::None {
-                    include_object = IncludeObject::Metadata;
+        let now_unix = match self.target {
+            WatchTarget::Table(_, _) => self.clock.now().unix_seconds(),
+            _ => 0,
+        };
+        let cache_key = self.cache_key(event, obj, &rv, bookmark, end, now_unix);
+        if let Some(key) = cache_key {
+            if let Some(hit) = self.watch_cache.get(&key) {
+                if matches!(self.target, WatchTarget::Table(_, _)) {
+                    self.table_headers_sent = true;
                 }
+                return hit.into_watch_out(event, rv, end);
+            }
+        }
+        let encoded = match self.target {
+            WatchTarget::Object => frame_json_in_stage(event, |out| {
+                serde_json::to_writer(out, obj)
+                    .map_err(|e| ApiError::internal(format!("failed to encode event: {e}")))
+            }),
+            WatchTarget::Partial(mav) => {
+                let p = partial(obj, mav);
+                frame_json_in_stage(event, |out| {
+                    serde_json::to_writer(out, &p)
+                        .map_err(|e| ApiError::internal(format!("failed to encode event: {e}")))
+                })
+            }
+            WatchTarget::Table(include, mav) => {
+                let include_object = if bookmark && end && include == IncludeObject::None {
+                    IncludeObject::Metadata
+                } else {
+                    include
+                };
                 let opts = TableOpts {
                     meta_api_version: mav,
                     include_object,
                     no_headers: core::mem::replace(&mut self.table_headers_sent, true),
-                    now_unix: self.clock.now().unix_seconds(),
+                    now_unix,
                 };
-                // Upstream `apiextensions-apiserver` `tableconvertor.go:97-99`
-                // sets `table.ResourceVersion = m.GetResourceVersion()` on
-                // single-object Table conversions (both bookmarks and ordinary
-                // watch events).
                 let meta = TableListMeta {
                     resource_version: rv.clone(),
                     ..TableListMeta::default()
                 };
-                serde_json::to_vec(&rk_crd::table::table(
-                    &self.r.ver,
-                    core::iter::once(obj),
-                    &meta,
-                    &opts,
-                ))
+                let tbl = rk_crd::table::table(&self.r.ver, core::iter::once(obj), &meta, &opts);
+                frame_json_in_stage(event, |out| {
+                    serde_json::to_writer(out, &tbl)
+                        .map_err(|e| ApiError::internal(format!("failed to encode event: {e}")))
+                })
             }
         };
         match encoded {
-            Ok(body) => WatchOut {
-                event,
-                body,
-                resource_version: rv,
-                initial_events_end: end,
-            },
-            Err(e) => error_out(&ApiError::internal(format!("failed to encode event: {e}"))),
+            Ok(framed) => {
+                if let Some(key) = cache_key {
+                    self.watch_cache.insert(key, framed.clone());
+                }
+                framed.into_watch_out(event, rv, end)
+            }
+            Err(e) => error_out(&e),
         }
     }
 
@@ -633,12 +722,7 @@ impl<W: WatchCursor> CrWatch<W> {
                 let b = self.bookmark_object(rev, end);
                 self.encode_obj(EventType::Bookmark, &b, true, end)
             }
-            Item::Error(s) => WatchOut {
-                event: EventType::Error,
-                body: encode_msg(&*s, WireFormat::Json, false).unwrap_or_default(),
-                resource_version: String::new(),
-                initial_events_end: false,
-            },
+            Item::Error(s) => error_out(&ApiError::from_status(*s)),
         }
     }
 }
@@ -970,6 +1054,7 @@ where
                 target,
                 clock: Arc::clone(&self.clock),
                 table_headers_sent: false,
+                watch_cache: Arc::clone(&self.watch_cache),
                 converting: None,
             });
         }
@@ -1049,6 +1134,7 @@ where
             target,
             clock: Arc::clone(&self.clock),
             table_headers_sent: false,
+            watch_cache: Arc::clone(&self.watch_cache),
             converting: None,
         })
     }

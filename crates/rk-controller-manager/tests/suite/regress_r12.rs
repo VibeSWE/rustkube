@@ -86,7 +86,9 @@ impl Rig {
         post: impl FnOnce(&Inf, &GcState) -> Guards,
     ) -> Self {
         let informer = Inf::new(
-            InformerConfig::new().with_clock(InformerClock::Manual(ManualClock::instant())),
+            InformerConfig::new()
+                .with_clock(InformerClock::Manual(ManualClock::instant()))
+                .with_track_relist_keys(true),
         )
         .unwrap();
         let inf_shut = ShutdownController::new();

@@ -29,13 +29,6 @@ use crate::clock::Clock;
 use crate::der;
 use crate::error::{AuthError, AuthResult};
 
-#[derive(Clone, Debug)]
-struct TrustedCa {
-    anchor: TrustAnchor<'static>,
-    not_before_unix: i64,
-    not_after_unix: i64,
-}
-
 /// Inclusive `[notBefore, notAfter]` validity window in Unix seconds.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct Window {
@@ -67,13 +60,15 @@ impl Window {
 }
 
 /// Immutable snapshot of trusted Root CA certificates for client-cert verification.
+///
+/// Stored as structure-of-arrays (`anchors` and `windows` in matching bundle
+/// order) so a request whose clock lies inside every CA validity window
+/// verifies against `&self.anchors` directly without retaining a duplicate
+/// `TrustAnchor` vector or allocating per request.
 #[derive(Clone, Debug)]
 pub struct CaBundle {
-    cas: Vec<TrustedCa>,
-    /// Every trust anchor in `cas` order, built once at load time so a request
-    /// whose clock lies inside every CA validity window verifies against this
-    /// slice directly (no per-request `Vec` + deep `TrustAnchor` clones).
     anchors: Vec<TrustAnchor<'static>>,
+    windows: Vec<Window>,
     cert_count: usize,
 }
 
@@ -88,7 +83,8 @@ impl CaBundle {
                 "CA bundle must contain at least one certificate",
             ));
         }
-        let mut cas = Vec::with_capacity(ders.len());
+        let mut anchors = Vec::with_capacity(ders.len());
+        let mut windows = Vec::with_capacity(ders.len());
         for &der_bytes in ders {
             let parsed = der::parse_certificate(der_bytes)?;
             if !parsed.is_ca() {
@@ -110,17 +106,16 @@ impl CaBundle {
             let anchor = anchor_from_trusted_cert(&cert_der)
                 .map_err(|e| AuthError::invalid_certificate(format!("invalid trust anchor: {e}")))?
                 .to_owned();
-            cas.push(TrustedCa {
-                anchor,
+            anchors.push(anchor);
+            windows.push(Window {
                 not_before_unix: parsed.not_before_unix,
                 not_after_unix: parsed.not_after_unix,
             });
         }
-        let anchors = cas.iter().map(|ca| ca.anchor.clone()).collect();
         Ok(Self {
-            cert_count: cas.len(),
-            cas,
+            cert_count: anchors.len(),
             anchors,
+            windows,
         })
     }
 
@@ -228,6 +223,20 @@ impl X509Authenticator {
         clock: &dyn Clock,
         finish: impl FnOnce(Identity) -> Identity,
     ) -> AuthResult<Identity> {
+        self.authenticate_der_cached_arc(cache, leaf_der, intermediates, clock, finish)
+            .map(|id| id.as_ref().clone())
+    }
+
+    /// [`Self::authenticate_der_cached`] returning a shared [`Arc<Identity>`]
+    /// so cache hits avoid cloning the verified [`Identity`].
+    pub fn authenticate_der_cached_arc(
+        &self,
+        cache: &X509ConnCache,
+        leaf_der: &[u8],
+        intermediates: &[&[u8]],
+        clock: &dyn Clock,
+        finish: impl FnOnce(Identity) -> Identity,
+    ) -> AuthResult<Arc<Identity>> {
         let now_secs = clock.now_unix_secs();
         if now_secs < 0 {
             // Never consult the memo for a pre-epoch clock (fail closed).
@@ -237,19 +246,69 @@ impl X509Authenticator {
             ));
         }
         let bundle = self.current_bundle();
-        if let Some(identity) = cache.lookup(&bundle, now_secs, leaf_der, intermediates) {
+        if let Some(identity) = cache.lookup_arc(&bundle, now_secs, leaf_der, intermediates) {
             return Ok(identity);
         }
         cache.full_verifications.fetch_add(1, Ordering::Relaxed);
         match verify_at(&bundle, leaf_der, intermediates, now_secs) {
             Ok(verified) => {
-                let identity = finish(verified.identity);
+                let identity = Arc::new(finish(verified.identity));
                 cache.store(CachedX509 {
                     bundle,
-                    leaf: leaf_der.into(),
-                    intermediates: intermediates.iter().map(|&d| Box::from(d)).collect(),
+                    chain: CachedChain::Owned {
+                        leaf: leaf_der.into(),
+                        intermediates: intermediates.iter().map(|&d| Box::from(d)).collect(),
+                    },
                     window: verified.window,
-                    identity: identity.clone(),
+                    identity: Arc::clone(&identity),
+                });
+                Ok(identity)
+            }
+            Err(err) => {
+                cache.clear();
+                Err(err)
+            }
+        }
+    }
+
+    /// [`Self::authenticate_der_cached_arc`] over a shared immutable peer chain
+    /// (`leaf` at index `0`, intermediates after): retains `Arc::clone(chain)`
+    /// without copying DER bytes and checks cache hits in `O(1)` via
+    /// `Arc::ptr_eq`.
+    pub fn authenticate_chain_cached_arc(
+        &self,
+        cache: &X509ConnCache,
+        chain: &Arc<[Box<[u8]>]>,
+        clock: &dyn Clock,
+        finish: impl FnOnce(Identity) -> Identity,
+    ) -> AuthResult<Arc<Identity>> {
+        let now_secs = clock.now_unix_secs();
+        if now_secs < 0 {
+            cache.clear();
+            return Err(AuthError::not_yet_valid(
+                "clock timestamp precedes Unix epoch",
+            ));
+        }
+        let bundle = self.current_bundle();
+        if let Some(identity) = cache.lookup_shared_arc(&bundle, now_secs, chain) {
+            return Ok(identity);
+        }
+        let Some((leaf, rest)) = chain.split_first() else {
+            cache.clear();
+            return Err(AuthError::invalid_certificate(
+                "empty client certificate chain",
+            ));
+        };
+        let intermediates: Vec<&[u8]> = rest.iter().map(Box::as_ref).collect();
+        cache.full_verifications.fetch_add(1, Ordering::Relaxed);
+        match verify_at(&bundle, leaf, &intermediates, now_secs) {
+            Ok(verified) => {
+                let identity = Arc::new(finish(verified.identity));
+                cache.store(CachedX509 {
+                    bundle,
+                    chain: CachedChain::Shared(Arc::clone(chain)),
+                    window: verified.window,
+                    identity: Arc::clone(&identity),
                 });
                 Ok(identity)
             }
@@ -377,12 +436,73 @@ pub struct X509ConnCache {
 const _: () = assert!(core::mem::size_of::<X509ConnCache>() <= 32);
 
 #[derive(Debug)]
+enum CachedChain {
+    Shared(Arc<[Box<[u8]>]>),
+    Owned {
+        leaf: Box<[u8]>,
+        intermediates: Box<[Box<[u8]>]>,
+    },
+}
+
+impl CachedChain {
+    fn matches_slices(&self, leaf_der: &[u8], intermediates: &[&[u8]]) -> bool {
+        match self {
+            Self::Shared(chain) => {
+                let Some((leaf, rest)) = chain.split_first() else {
+                    return false;
+                };
+                **leaf == *leaf_der
+                    && rest.len() == intermediates.len()
+                    && rest
+                        .iter()
+                        .zip(intermediates)
+                        .all(|(cached, &presented)| **cached == *presented)
+            }
+            Self::Owned {
+                leaf,
+                intermediates: cached,
+            } => {
+                **leaf == *leaf_der
+                    && cached.len() == intermediates.len()
+                    && cached
+                        .iter()
+                        .zip(intermediates)
+                        .all(|(c, &presented)| **c == *presented)
+            }
+        }
+    }
+
+    fn matches_shared(&self, presented: &Arc<[Box<[u8]>]>) -> bool {
+        match self {
+            Self::Shared(cached) => {
+                Arc::ptr_eq(cached, presented)
+                    || (cached.len() == presented.len()
+                        && cached.iter().zip(presented.iter()).all(|(a, b)| **a == **b))
+            }
+            Self::Owned {
+                leaf,
+                intermediates,
+            } => {
+                let Some((p_leaf, p_rest)) = presented.split_first() else {
+                    return false;
+                };
+                **leaf == **p_leaf
+                    && intermediates.len() == p_rest.len()
+                    && intermediates
+                        .iter()
+                        .zip(p_rest.iter())
+                        .all(|(a, b)| **a == **b)
+            }
+        }
+    }
+}
+
+#[derive(Debug)]
 struct CachedX509 {
     bundle: Arc<CaBundle>,
-    leaf: Box<[u8]>,
-    intermediates: Box<[Box<[u8]>]>,
+    chain: CachedChain,
     window: Window,
-    identity: Identity,
+    identity: Arc<Identity>,
 }
 
 impl X509ConnCache {
@@ -409,13 +529,18 @@ impl X509ConnCache {
             .is_some()
     }
 
-    fn lookup(
+    /// Looks up a memoized verified identity, returning a shared
+    /// [`Arc<Identity>`] on hit when the [`CaBundle`] pointer matches,
+    /// `now_secs` lies within the verified validity window, and the presented
+    /// certificate chain matches byte-for-byte.
+    #[must_use]
+    pub fn lookup_arc(
         &self,
         bundle: &Arc<CaBundle>,
         now_secs: i64,
         leaf_der: &[u8],
         intermediates: &[&[u8]],
-    ) -> Option<Identity> {
+    ) -> Option<Arc<Identity>> {
         let entry = self
             .slot
             .lock()
@@ -424,14 +549,43 @@ impl X509ConnCache {
             .map(Arc::clone)?;
         let hit = Arc::ptr_eq(&entry.bundle, bundle)
             && entry.window.contains(now_secs)
-            && *entry.leaf == *leaf_der
-            && entry.intermediates.len() == intermediates.len()
-            && entry
-                .intermediates
-                .iter()
-                .zip(intermediates)
-                .all(|(cached, &presented)| **cached == *presented);
-        hit.then(|| entry.identity.clone())
+            && entry.chain.matches_slices(leaf_der, intermediates);
+        hit.then(|| Arc::clone(&entry.identity))
+    }
+
+    /// Fast-path lookup for a shared immutable peer chain (`leaf` at index `0`,
+    /// intermediates after), verifying chain identity in `O(1)` via
+    /// `Arc::ptr_eq` when the cached entry shares the same `Arc`.
+    #[must_use]
+    pub fn lookup_shared_arc(
+        &self,
+        bundle: &Arc<CaBundle>,
+        now_secs: i64,
+        chain: &Arc<[Box<[u8]>]>,
+    ) -> Option<Arc<Identity>> {
+        let entry = self
+            .slot
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .as_ref()
+            .map(Arc::clone)?;
+        let hit = Arc::ptr_eq(&entry.bundle, bundle)
+            && entry.window.contains(now_secs)
+            && entry.chain.matches_shared(chain);
+        hit.then(|| Arc::clone(&entry.identity))
+    }
+
+    /// Owned-identity wrapper around [`Self::lookup_arc`].
+    #[must_use]
+    pub fn lookup(
+        &self,
+        bundle: &Arc<CaBundle>,
+        now_secs: i64,
+        leaf_der: &[u8],
+        intermediates: &[&[u8]],
+    ) -> Option<Identity> {
+        self.lookup_arc(bundle, now_secs, leaf_der, intermediates)
+            .map(|id| id.as_ref().clone())
     }
 
     fn store(&self, entry: CachedX509) {
@@ -464,21 +618,6 @@ fn x509_credential_id(leaf_der: &[u8]) -> String {
     out
 }
 
-impl TrustedCa {
-    const fn window(&self) -> Window {
-        Window {
-            not_before_unix: self.not_before_unix,
-            not_after_unix: self.not_after_unix,
-        }
-    }
-}
-
-/// `true` when `now_secs` lies inside `ca`'s `[notBefore, notAfter]` window.
-#[inline]
-const fn ca_in_window(ca: &TrustedCa, now_secs: i64) -> bool {
-    now_secs >= ca.not_before_unix && now_secs <= ca.not_after_unix
-}
-
 fn verify_chain_with_ca_validity(
     end_entity: &EndEntityCert<'_>,
     bundle: &CaBundle,
@@ -491,14 +630,15 @@ fn verify_chain_with_ca_validity(
     // Only during a CA rotation window is the filtered subset rebuilt.
     let filtered: Vec<TrustAnchor<'static>>;
     let valid_anchors: &[TrustAnchor<'static>] =
-        if bundle.cas.iter().all(|ca| ca_in_window(ca, now_secs)) {
+        if bundle.windows.iter().all(|w| w.contains(now_secs)) {
             &bundle.anchors
         } else {
             filtered = bundle
-                .cas
+                .anchors
                 .iter()
-                .filter(|ca| ca_in_window(ca, now_secs))
-                .map(|ca| ca.anchor.clone())
+                .zip(&bundle.windows)
+                .filter(|(_, w)| w.contains(now_secs))
+                .map(|(a, _)| a.clone())
                 .collect();
             &filtered
         };
@@ -520,13 +660,13 @@ fn verify_chain_with_ca_validity(
     }
 
     // Check if the leaf verifies against an out-of-window CA so we report ExpiredToken/NotYetValid.
-    for ca in &bundle.cas {
-        if ca_in_window(ca, now_secs) {
+    for (anchor, &window) in bundle.anchors.iter().zip(&bundle.windows) {
+        if window.contains(now_secs) {
             continue;
         }
         match end_entity.verify_for_usage(
             SUPPORTED_X509_ALGS,
-            core::slice::from_ref(&ca.anchor),
+            core::slice::from_ref(anchor),
             inter_ders,
             now_time,
             KeyUsage::client_auth(),
@@ -534,7 +674,7 @@ fn verify_chain_with_ca_validity(
             None,
         ) {
             Ok(_) => {
-                if now_secs > ca.not_after_unix {
+                if now_secs > window.not_after_unix {
                     return Err(AuthError::expired_token(
                         "issuing CA certificate has expired",
                     ));
@@ -560,9 +700,8 @@ fn verify_chain_with_ca_validity(
 fn verified_path_window(path: &VerifiedPath<'_>, bundle: &CaBundle, now_secs: i64) -> Window {
     let anchor = path.anchor();
     let mut window: Option<Window> = None;
-    for ca in &bundle.cas {
-        if ca_in_window(ca, now_secs) && ca.anchor == *anchor {
-            let w = ca.window();
+    for (ca_anchor, &w) in bundle.anchors.iter().zip(&bundle.windows) {
+        if w.contains(now_secs) && *ca_anchor == *anchor {
             window = Some(window.map_or(w, |acc| acc.intersect(w)));
         }
     }
@@ -975,10 +1114,10 @@ mod tests {
         now_secs: i64,
         now_time: UnixTime,
     ) -> AuthResult<()> {
-        let mut valid_anchors: Vec<TrustAnchor<'static>> = Vec::with_capacity(bundle.cas.len());
-        for ca in &bundle.cas {
-            if now_secs >= ca.not_before_unix && now_secs <= ca.not_after_unix {
-                valid_anchors.push(ca.anchor.clone());
+        let mut valid_anchors: Vec<TrustAnchor<'static>> = Vec::with_capacity(bundle.anchors.len());
+        for (anchor, &w) in bundle.anchors.iter().zip(&bundle.windows) {
+            if now_secs >= w.not_before_unix && now_secs <= w.not_after_unix {
+                valid_anchors.push(anchor.clone());
             }
         }
         if !valid_anchors.is_empty() {
@@ -996,11 +1135,11 @@ mod tests {
                 Err(err) => return Err(map_webpki_error(err)),
             }
         }
-        for ca in &bundle.cas {
-            if now_secs >= ca.not_before_unix && now_secs <= ca.not_after_unix {
+        for (anchor, &w) in bundle.anchors.iter().zip(&bundle.windows) {
+            if now_secs >= w.not_before_unix && now_secs <= w.not_after_unix {
                 continue;
             }
-            let single = [ca.anchor.clone()];
+            let single = [anchor.clone()];
             match end_entity.verify_for_usage(
                 SUPPORTED_X509_ALGS,
                 &single,
@@ -1011,7 +1150,7 @@ mod tests {
                 None,
             ) {
                 Ok(_) => {
-                    if now_secs > ca.not_after_unix {
+                    if now_secs > w.not_after_unix {
                         return Err(AuthError::expired_token(
                             "issuing CA certificate has expired",
                         ));
@@ -1106,7 +1245,7 @@ mod tests {
                 for now in times {
                     let now_time =
                         UnixTime::since_unix_epoch(Duration::from_secs(now.unsigned_abs()));
-                    if bundle.cas.iter().all(|ca| ca_in_window(ca, now)) {
+                    if bundle.windows.iter().all(|w| w.contains(now)) {
                         fast += 1;
                     } else {
                         slow += 1;
@@ -1147,5 +1286,60 @@ mod tests {
             assert_eq!(got, reference);
             assert_eq!(got.len(), "X509SHA256=".len() + 64);
         }
+    }
+
+    #[test]
+    fn conn_cache_lookup_arc_and_shared_chain_fast_path() {
+        let now = 1_750_000_000;
+        let clock = FixedClock::new(now);
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &clock).unwrap();
+        let authn = X509Authenticator::new(CaBundle::from_single_der(ca.cert_der()).unwrap());
+        let leaf = ca
+            .sign_leaf(
+                &LeafCertSpec::client("alice", vec!["devs".to_owned()]),
+                &clock,
+            )
+            .unwrap();
+
+        let cache = X509ConnCache::new();
+        let first = authn
+            .authenticate_der_cached_arc(&cache, &leaf.cert_der, &[], &clock, |id| id)
+            .unwrap();
+        let second = authn
+            .authenticate_der_cached_arc(&cache, &leaf.cert_der, &[], &clock, |id| id)
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        assert_eq!(cache.full_verifications(), 1);
+
+        let bundle = authn.current_bundle();
+        let looked_arc = cache.lookup_arc(&bundle, now, &leaf.cert_der, &[]).unwrap();
+        assert!(Arc::ptr_eq(&first, &looked_arc));
+        let looked_owned = cache.lookup(&bundle, now, &leaf.cert_der, &[]).unwrap();
+        assert_eq!(looked_owned, *first);
+
+        // Shared Arc<[Box<[u8]>]> chain cache shares both chain and Identity Arc.
+        let shared_cache = X509ConnCache::new();
+        let chain: Arc<[Box<[u8]>]> = Arc::from(vec![leaf.cert_der.clone().into_boxed_slice()]);
+        let s1 = authn
+            .authenticate_chain_cached_arc(&shared_cache, &chain, &clock, |id| id)
+            .unwrap();
+        let s2 = authn
+            .authenticate_chain_cached_arc(&shared_cache, &chain, &clock, |id| id)
+            .unwrap();
+        assert!(Arc::ptr_eq(&s1, &s2));
+        assert_eq!(shared_cache.full_verifications(), 1);
+        assert!(
+            shared_cache
+                .lookup_shared_arc(&bundle, now, &chain)
+                .is_some_and(|id| Arc::ptr_eq(&id, &s1))
+        );
+
+        // Reloading the CA bundle invalidates the cache via Arc::ptr_eq.
+        authn.reload_ca_bundle(CaBundle::from_single_der(ca.cert_der()).unwrap());
+        let s3 = authn
+            .authenticate_chain_cached_arc(&shared_cache, &chain, &clock, |id| id)
+            .unwrap();
+        assert!(!Arc::ptr_eq(&s1, &s3));
+        assert_eq!(shared_cache.full_verifications(), 2);
     }
 }

@@ -233,6 +233,11 @@ impl RoleTable {
             .ok()
             .and_then(|i| self.keys.get(i).map(|&(_, set)| set))
     }
+
+    fn shrink_to_fit(&mut self) {
+        self.text.shrink_to_fit();
+        self.keys.shrink_to_fit();
+    }
 }
 
 /// Request attributes resolved to symbols once per decision.
@@ -510,6 +515,9 @@ impl SnapshotBuilder {
             .collect();
         bound.sort_unstable();
         bound.dedup();
+        let total_rules: usize = role_rules.values().map(Vec::len).sum();
+        c.sets.reserve_exact(role_rules.len());
+        c.rules.reserve_exact(total_rules);
         let text_bytes = RoleTable::text_bytes(
             role_rules
                 .keys()
@@ -661,9 +669,9 @@ impl Compiler {
     }
 
     fn finish(
-        self,
-        roles: RoleTable,
-        bindings: Vec<BindingRecord>,
+        mut self,
+        mut roles: RoleTable,
+        mut bindings: Vec<BindingRecord>,
         mut pairs: Vec<([u32; 3], u32)>,
         rejected_bindings: usize,
     ) -> Result<RbacSnapshot, SnapshotError> {
@@ -703,6 +711,18 @@ impl Compiler {
             indexed_pairs,
             self.index.iter().map(|(k, m)| (*k, u64::from(*m))),
         );
+        // Freeze immutable snapshot buffers so geometric doubling slack is not
+        // retained for the lifetime of the published policy snapshot.
+        self.strings.shrink_to_fit();
+        grant_sets.shrink_to_fit();
+        self.sets.shrink_to_fit();
+        self.pools.residual.shrink_to_fit();
+        self.pools.url_rules.shrink_to_fit();
+        self.pools.syms.shrink_to_fit();
+        self.pools.res_entries.shrink_to_fit();
+        self.rules.shrink_to_fit();
+        roles.shrink_to_fit();
+        bindings.shrink_to_fit();
         Ok(RbacSnapshot {
             strings: self.strings,
             grants,
@@ -1793,5 +1813,42 @@ mod tests {
             aggregate_errors(&["a".into(), "b".into(), "a".into()]),
             "[a, b]"
         );
+    }
+
+    #[test]
+    fn snapshot_buffers_are_shrunk_to_fit() {
+        let mut b = SnapshotBuilder::new();
+        for i in 0..37 {
+            let ns = format!("ns-{i}");
+            b.add_namespaced_role(
+                &ns,
+                "editor",
+                vec![
+                    Rule::new(["get", "list", "custom"])
+                        .groups(["", "apps"])
+                        .resources(["pods", "*/status"])
+                        .names(["a", "b"]),
+                    Rule::new(["get"]).urls(["/healthz", "/apis/*"]),
+                ],
+            );
+            b.add_binding(BindingSpec::namespaced(
+                ns.as_str(),
+                "editor",
+                RoleRefSpec::role("editor"),
+                vec![SubjectSpec::user(format!("user-{i}"))],
+            ));
+        }
+        let s = b.build();
+        assert_eq!(s.strings.spare_capacity_bytes(), 0);
+        assert_eq!(s.grant_sets.capacity(), s.grant_sets.len());
+        assert_eq!(s.sets.capacity(), s.sets.len());
+        assert_eq!(s.residual.capacity(), s.residual.len());
+        assert_eq!(s.url_rules.capacity(), s.url_rules.len());
+        assert_eq!(s.syms.capacity(), s.syms.len());
+        assert_eq!(s.res_entries.capacity(), s.res_entries.len());
+        assert_eq!(s.rules.capacity(), s.rules.len());
+        assert_eq!(s.roles.text.capacity(), s.roles.text.len());
+        assert_eq!(s.roles.keys.capacity(), s.roles.keys.len());
+        assert_eq!(s.bindings.capacity(), s.bindings.len());
     }
 }

@@ -380,7 +380,7 @@ impl UpdateMode {
 /// `/status` / `/finalize` / `/approval`) or an `autoscaling/v1.Scale` payload
 /// transformed against the stored parent on every attempt.
 enum UpdateInput<'a, K> {
-    Object(&'a K),
+    Object(&'a K, Option<(&'a rk_dyndoc::DynDoc, Revision)>),
     Scale(&'a rk_api_autoscaling::Scale),
 }
 
@@ -553,23 +553,27 @@ pub struct ApiPipeline<S: KvStore> {
     pub(crate) cfg: PipelineConfig,
     /// Shared so `Table` watches can sample "now" per event.
     pub(crate) clock: Arc<dyn Clock>,
-    pub(crate) authz: Box<dyn Authorizer>,
+    pub(crate) authz: Arc<dyn Authorizer>,
     rng: SystemRandom,
-    readiness: Readiness,
+    readiness: Arc<Readiness>,
     /// Serializes this pipeline's Service ClusterIP / NodePort allocation +
     /// commit (fairness only: cross-pipeline safety comes from the atomic
     /// conditional `batch_txn`, see [`crate::alloc`]).
-    pub(crate) svc_alloc: tokio::sync::Mutex<()>,
+    pub(crate) svc_alloc: Arc<tokio::sync::Mutex<()>>,
     /// Cluster-configured Service ClusterIP CIDRs and NodePort range
     /// (`--service-cluster-ip-range` / `--service-node-port-range`).
     pub(crate) service_alloc: crate::alloc::ServiceAllocConfig,
+    /// Incremental in-memory bitmap/index of allocated Service ClusterIPs and
+    /// NodePorts (seeded lazily on first Service allocation and updated on
+    /// commit/conflict to avoid full-cluster Service scans).
+    pub(crate) service_alloc_index: Arc<std::sync::Mutex<crate::alloc::ServiceAllocIndex>>,
     /// Storage TTL in seconds for Events (`core/v1` and `events.k8s.io/v1`);
     /// `0` disables expiry (upstream `pkg/registry/generic/registry/store.go:1555`).
     pub(crate) event_ttl_secs: u32,
     /// Serializes this pipeline's writes charging a `ResourceQuota`
     /// (fairness only: the quota `Put`s are fenced in the write's own
     /// conditional `batch_txn`, see [`crate::quota`]).
-    pub(crate) quota_lock: tokio::sync::Mutex<()>,
+    pub(crate) quota_lock: Arc<tokio::sync::Mutex<()>>,
     /// Served-API catalog behind discovery and OpenAPI.
     pub(crate) catalog: crate::catalog::ApiCatalog,
     /// Out-of-tree admission plugins (after the built-in chain).
@@ -583,7 +587,7 @@ pub struct ApiPipeline<S: KvStore> {
     /// Optional full server [`rk_authn::AuthenticatorChain`] for audience-aware
     /// `TokenReview` (evaluates both ServiceAccount JWTs and bootstrap/static
     /// bearer tokens identically to HTTPS authentication).
-    pub(crate) token_chain: RwLock<Option<Arc<rk_authn::AuthenticatorChain>>>,
+    pub(crate) token_chain: Arc<RwLock<Option<Arc<rk_authn::AuthenticatorChain>>>>,
     /// Optional full server [`crate::auth::Authenticator`] (typically
     /// [`crate::auth::ChainAuthenticator`]) whose [`Authenticator::review_token`]
     /// invokes `ChainAuthenticator::authenticate_token_with_audiences` directly
@@ -593,7 +597,7 @@ pub struct ApiPipeline<S: KvStore> {
     /// `ApiPipeline <-> ChainAuthenticator` reference cycle (since
     /// `ChainAuthenticator` holds a strong `Arc` to the pipeline as its
     /// `BoundObjectSource`).
-    pub(crate) token_reviewer: RwLock<Option<Weak<dyn crate::auth::Authenticator>>>,
+    pub(crate) token_reviewer: Arc<RwLock<Option<Weak<dyn crate::auth::Authenticator>>>>,
     /// Optional live RBAC snapshot store refreshed synchronously after every
     /// committed `rbac.authorization.k8s.io` write.
     pub(crate) rbac_store: Option<Arc<rk_authz::SnapshotStore>>,
@@ -621,6 +625,9 @@ pub struct ApiPipeline<S: KvStore> {
     pub(crate) flowcontrol: Option<Arc<crate::flowcontrol::FlowControlState>>,
     /// Committed-write latency sink ([`Self::with_commit_observer`]).
     pub(crate) commit_observer: Option<CommitObserver>,
+    /// Bounded shared watch-frame serialization cache so concurrent watchers
+    /// receiving the same event clone [`Bytes`] in O(1) with zero re-encoding.
+    pub(crate) watch_cache: Arc<crate::rest::WatchFrameCache>,
 }
 
 impl<S: KvStore> core::fmt::Debug for ApiPipeline<S> {
@@ -745,15 +752,41 @@ fn storage_decode_options() -> DecodeOptions {
     }
 }
 
-/// Encodes `obj` for storage (envelope, no `resourceVersion`).
+thread_local! {
+    /// Reusable per-thread buffer for [`encode_stored`]; dropped if capacity
+    /// grows beyond 64 KiB so large objects never pin scratch RAM.
+    static STORE_SCRATCH: core::cell::Cell<Vec<u8>> = const { core::cell::Cell::new(Vec::new()) };
+}
+
+/// Encodes `obj` for storage (envelope, no `resourceVersion`) via a reusable
+/// thread-local scratch buffer and allocates an exact-sized [`Bytes`] so MVCC
+/// stored entries never retain geometric `Vec` doubling slack.
 pub(crate) fn encode_stored<K: ApiKind>(obj: &mut K) -> ApiResult<Bytes> {
     let rv = core::mem::take(&mut obj.meta_mut().resource_version);
     obj.stamp_type_meta();
-    let mut out = Vec::with_capacity(512);
+    let mut out = STORE_SCRATCH.with(core::cell::Cell::take);
+    out.clear();
+    if out.capacity() < 512 {
+        out.reserve(512);
+    }
     let r = obj.encode_for_storage(&mut out);
     obj.meta_mut().resource_version = rv;
-    r.map_err(|e| ApiError::internal(format!("encode {}: {e}", K::DEF.resource)))?;
-    Ok(Bytes::from(out))
+    if let Err(e) = r {
+        if out.capacity() <= 64 * 1024 {
+            out.clear();
+            STORE_SCRATCH.with(|s| s.set(out));
+        }
+        return Err(ApiError::internal(format!(
+            "encode {}: {e}",
+            K::DEF.resource
+        )));
+    }
+    let bytes = Bytes::copy_from_slice(&out);
+    if out.capacity() <= 64 * 1024 {
+        out.clear();
+        STORE_SCRATCH.with(|s| s.set(out));
+    }
+    Ok(bytes)
 }
 
 /// Decodes a stored entry, re-applies scheme defaults and stamps
@@ -798,19 +831,22 @@ impl<S: KvStore> ApiPipeline<S> {
             store: Arc::new(store),
             cfg: PipelineConfig::default(),
             clock: Arc::new(SystemClock),
-            authz: Box::new(AlwaysAllow),
+            authz: Arc::new(AlwaysAllow),
             rng: SystemRandom::new(),
-            readiness: Readiness::new_ready(),
-            svc_alloc: tokio::sync::Mutex::new(()),
+            readiness: Arc::new(Readiness::new_ready()),
+            svc_alloc: Arc::new(tokio::sync::Mutex::new(())),
             service_alloc: crate::alloc::ServiceAllocConfig::default(),
+            service_alloc_index: Arc::new(std::sync::Mutex::new(
+                crate::alloc::ServiceAllocIndex::default(),
+            )),
             event_ttl_secs: DEFAULT_EVENT_TTL_SECS,
-            quota_lock: tokio::sync::Mutex::new(()),
+            quota_lock: Arc::new(tokio::sync::Mutex::new(())),
             catalog: crate::catalog::ApiCatalog::builtin(),
             admission_plugins: Vec::new(),
             gc_only_rbac_writers: Vec::new(),
             token_issuer: None,
-            token_chain: RwLock::new(None),
-            token_reviewer: RwLock::new(None),
+            token_chain: Arc::new(RwLock::new(None)),
+            token_reviewer: Arc::new(RwLock::new(None)),
             rbac_store: None,
             rbac_sync: Arc::new(crate::rbac::RbacSyncState::default()),
             crds: None,
@@ -821,6 +857,7 @@ impl<S: KvStore> ApiPipeline<S> {
             component_statuses: None,
             flowcontrol: None,
             commit_observer: None,
+            watch_cache: Arc::new(crate::rest::WatchFrameCache::new()),
         }
     }
 
@@ -999,8 +1036,54 @@ impl<S: KvStore> ApiPipeline<S> {
     /// Replaces the authorizer.
     #[must_use]
     pub fn with_authorizer(mut self, authz: impl Authorizer + 'static) -> Self {
-        self.authz = Box::new(authz);
+        self.authz = Arc::new(authz);
         self
+    }
+
+    /// Creates a lightweight view of this pipeline that shares ALL mutable and
+    /// cached state (`store`, `catalog`, OpenAPI/discovery caches, `crds`,
+    /// `aggregation`, `hooks`, `svc_alloc`, `service_alloc_index`,
+    /// `watch_cache`, `quota_lock`, `rbac_store`, `rbac_sync`, `readiness`,
+    /// `flowcontrol`, `metrics_api`) while substituting `authz`.
+    #[must_use]
+    pub fn with_authorizer_override(&self, authz: impl Authorizer + 'static) -> Self {
+        self.with_shared_authorizer(Arc::new(authz))
+    }
+
+    /// Like [`Self::with_authorizer_override`], accepting a pre-wrapped
+    /// `Arc<dyn Authorizer>`.
+    #[must_use]
+    pub fn with_shared_authorizer(&self, authz: Arc<dyn Authorizer>) -> Self {
+        Self {
+            store: Arc::clone(&self.store),
+            cfg: self.cfg.clone(),
+            clock: Arc::clone(&self.clock),
+            authz,
+            rng: SystemRandom::new(),
+            readiness: Arc::clone(&self.readiness),
+            svc_alloc: Arc::clone(&self.svc_alloc),
+            service_alloc: self.service_alloc,
+            service_alloc_index: Arc::clone(&self.service_alloc_index),
+            event_ttl_secs: self.event_ttl_secs,
+            quota_lock: Arc::clone(&self.quota_lock),
+            catalog: self.catalog.clone(),
+            admission_plugins: self.admission_plugins.clone(),
+            gc_only_rbac_writers: self.gc_only_rbac_writers.clone(),
+            token_issuer: self.token_issuer.clone(),
+            token_chain: Arc::clone(&self.token_chain),
+            token_reviewer: Arc::clone(&self.token_reviewer),
+            rbac_store: self.rbac_store.clone(),
+            rbac_sync: Arc::clone(&self.rbac_sync),
+            crds: self.crds.clone(),
+            aggregation: self.aggregation.clone(),
+            dynamic_resources: self.dynamic_resources,
+            hooks: Arc::clone(&self.hooks),
+            metrics_api: self.metrics_api.clone(),
+            component_statuses: self.component_statuses.clone(),
+            flowcontrol: self.flowcontrol.clone(),
+            commit_observer: self.commit_observer,
+            watch_cache: Arc::clone(&self.watch_cache),
+        }
     }
 
     /// Advertises `authentication.k8s.io/v1` and `authorization.k8s.io/v1` in
@@ -2117,6 +2200,9 @@ impl<S: KvStore> ApiPipeline<S> {
             .await?
         {
             Some(rev) => {
+                if !plan.ops.is_empty() {
+                    self.record_service_plan_committed(plan, rev);
+                }
                 let mut out = obj.clone();
                 out.meta_mut().resource_version = rv_string(rev);
                 out.stamp_type_meta();
@@ -2153,6 +2239,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 if let Some(svc) = obj.service() {
                     self.check_lost_explicit(svc, plan, at).await?;
                 }
+                self.on_service_alloc_race();
                 Ok(Err(CreateRetry::Realloc))
             }
         }
@@ -2195,7 +2282,23 @@ impl<S: KvStore> ApiPipeline<S> {
         mode: UpdateMode,
         w: &WriteOpts<'_>,
     ) -> ApiResult<(K, bool, Vec<String>)> {
-        self.update_with(ns, name, obj, mode, w, false).await
+        self.update_with(ns, name, obj, mode, w, false, None).await
+    }
+
+    /// Like [`Self::update_with_warnings`], passing a pre-parsed `live_doc`
+    /// for `read_rev` so SSA tracking skips re-encoding `old` to JSON when the
+    /// stored entry is still at `read_rev`.
+    pub(crate) async fn update_with_warnings_live<K: ApiKind>(
+        &self,
+        ns: &str,
+        name: &str,
+        obj: K,
+        mode: UpdateMode,
+        w: &WriteOpts<'_>,
+        live_doc: Option<(&rk_dyndoc::DynDoc, Revision)>,
+    ) -> ApiResult<(K, bool, Vec<String>)> {
+        self.update_with(ns, name, obj, mode, w, false, live_doc)
+            .await
     }
 
     /// A client `PUT` (`is_put = true`): [`Self::update`] with upstream's
@@ -2231,9 +2334,10 @@ impl<S: KvStore> ApiPipeline<S> {
         mode: UpdateMode,
         w: &WriteOpts<'_>,
     ) -> ApiResult<(K, bool, Vec<String>)> {
-        self.update_with(ns, name, obj, mode, w, true).await
+        self.update_with(ns, name, obj, mode, w, true, None).await
     }
 
+    #[allow(clippy::too_many_arguments)]
     async fn update_with<K: ApiKind>(
         &self,
         ns: &str,
@@ -2242,6 +2346,7 @@ impl<S: KvStore> ApiPipeline<S> {
         mode: UpdateMode,
         w: &WriteOpts<'_>,
         is_put: bool,
+        live_doc: Option<(&rk_dyndoc::DynDoc, Revision)>,
     ) -> ApiResult<(K, bool, Vec<String>)> {
         check_item_scope::<K>(ns)?;
         // Upstream `endpoints/handlers/namer.go:69-85` + `handlers/rest.go:273`:
@@ -2264,8 +2369,16 @@ impl<S: KvStore> ApiPipeline<S> {
         } else {
             None
         };
-        Box::pin(self.update_locked(ns, name, UpdateInput::Object(&obj), mode, w, is_put, alloc))
-            .await
+        Box::pin(self.update_locked(
+            ns,
+            name,
+            UpdateInput::Object(&obj, live_doc),
+            mode,
+            w,
+            is_put,
+            alloc,
+        ))
+        .await
     }
 
     async fn stage_update_quota<K: ApiKind>(
@@ -2376,7 +2489,7 @@ impl<S: KvStore> ApiPipeline<S> {
         let key = K::DEF.key(ns, name);
         ApiError::validate_storage_key(&key)?;
         let allows_create =
-            matches!(input, UpdateInput::Object(_)) && allows_create_on_update::<K>(mode);
+            matches!(input, UpdateInput::Object(_, _)) && allows_create_on_update::<K>(mode);
         let mut reallocs = 0;
         for _ in 0..MAX_RETRIES {
             let found = self
@@ -2384,7 +2497,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 .await
                 .map_err(|e| ApiError::store(qr::<K>(), name, &e))?;
             let Some((entry_key, entry)) = found else {
-                let UpdateInput::Object(obj) = input else {
+                let UpdateInput::Object(obj, _) = input else {
                     return Err(ApiError::not_found(qr::<K>(), name).storage_race());
                 };
                 if !allows_create {
@@ -2581,7 +2694,8 @@ impl<S: KvStore> ApiPipeline<S> {
     ) -> ApiResult<(K, Option<Revision>, Vec<String>, WriteOpts<'w>)> {
         let mut dedup_warnings = Vec::new();
         match input {
-            UpdateInput::Object(obj) => {
+            UpdateInput::Object(obj, live_doc) => {
+                let reused_doc = live_doc.and_then(|(doc, rev)| (rev == mod_rev).then_some(doc));
                 if is_put && !obj.meta().uid.is_empty() && obj.meta().uid != old.meta().uid {
                     return Err(ApiError::update_precondition_uid(
                         qr::<K>(),
@@ -2602,6 +2716,7 @@ impl<S: KvStore> ApiPipeline<S> {
                     self.track_incoming_update(
                         name,
                         old,
+                        reused_doc,
                         &mut attempt,
                         mode,
                         w,
@@ -2640,6 +2755,7 @@ impl<S: KvStore> ApiPipeline<S> {
                     self.track_incoming_update(
                         name,
                         old,
+                        reused_doc,
                         &mut attempt,
                         mode,
                         w,
@@ -2723,6 +2839,7 @@ impl<S: KvStore> ApiPipeline<S> {
         &self,
         name: &str,
         old: &K,
+        live_doc: Option<&rk_dyndoc::DynDoc>,
         attempt: &mut K,
         mode: UpdateMode,
         w: &WriteOpts<'_>,
@@ -2747,7 +2864,14 @@ impl<S: KvStore> ApiPipeline<S> {
             self.check_gc_only_rbac_managed_fields::<K>(name, old, attempt, w.identity)?;
         }
         if let Tracking::Update(manager) = w.tracking {
-            crate::ssa::track(Some(old), attempt, manager, mode.subresource(), self.now());
+            crate::ssa::track_with_live_doc(
+                Some(old),
+                live_doc,
+                attempt,
+                manager,
+                mode.subresource(),
+                self.now(),
+            );
         }
         Ok(())
     }
@@ -3176,12 +3300,14 @@ impl<S: KvStore> ApiPipeline<S> {
         if should_delete_during_update(new, old) {
             if !w.dry_run {
                 let side = delete_side_ops::<K>(ns, name, entry_key, &plan.ops);
-                if self
+                let Some(rev) = self
                     .write_with::<K>(name, entry_key, expect, WriteOp::Delete, &side)
                     .await?
-                    .is_none()
-                {
+                else {
                     return self.diagnose::<K>(name, entry_key, expect, new, plan).await;
+                };
+                if !plan.ops.is_empty() {
+                    self.record_service_plan_committed(plan, rev);
                 }
             }
             let mut out = new.clone();
@@ -3228,6 +3354,9 @@ impl<S: KvStore> ApiPipeline<S> {
             };
             rev
         };
+        if !plan.ops.is_empty() {
+            self.record_service_plan_committed(plan, rev);
+        }
         let mut out = new.clone();
         out.meta_mut().resource_version = rv_string(rev);
         out.stamp_type_meta();
@@ -3258,6 +3387,7 @@ impl<S: KvStore> ApiPipeline<S> {
         if let Some(svc) = obj.service() {
             self.check_lost_explicit(svc, plan, at).await?;
         }
+        self.on_service_alloc_race();
         Ok(Commit::Raced)
     }
 
@@ -3605,6 +3735,9 @@ impl<S: KvStore> ApiPipeline<S> {
             Box::pin(self.recount_quota_usage(ns, recount_after)).await;
             match out {
                 Ok(Some(rev)) => {
+                    if !plan.ops.is_empty() {
+                        self.record_service_plan_committed(&plan, rev);
+                    }
                     // Upstream `etcd3/store.go:462`: stamp the returned deleted
                     // object with the delete transaction's revision.
                     obj.meta_mut().resource_version = rv_string(rev);

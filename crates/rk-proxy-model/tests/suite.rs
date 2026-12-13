@@ -232,8 +232,8 @@ fn dual_stack_cluster_ip_and_named_target_ports() {
     let v4_http_rule = state.services.get(&v4_http.service).expect("v4 http rule");
     assert_eq!(v4_http_rule.app_protocol.as_deref(), Some("http"));
     assert_eq!(
-        v4_http_rule.internal_endpoints,
-        vec![BackendEndpoint::new(
+        &*v4_http_rule.internal_endpoints,
+        &[BackendEndpoint::new(
             IpAddr::V4(Ipv4Addr::new(10, 244, 1, 2)),
             8080
         )]
@@ -298,8 +298,8 @@ fn kep_1669_terminating_fallback_and_serving_false_filtering() {
     let st1 = ProxyState::from_snapshots(&cfg, std::slice::from_ref(&svc), &[slice_mixed]);
     let r1 = st1.services.values().next().expect("rule");
     assert_eq!(
-        r1.internal_endpoints,
-        vec![BackendEndpoint::new(
+        &*r1.internal_endpoints,
+        &[BackendEndpoint::new(
             IpAddr::V4(Ipv4Addr::new(10, 244, 0, 1)),
             8080
         )]
@@ -343,8 +343,8 @@ fn kep_1669_terminating_fallback_and_serving_false_filtering() {
     let st2 = ProxyState::from_snapshots(&cfg, &[svc], &[slice_term]);
     let r2 = st2.services.values().next().expect("rule");
     assert_eq!(
-        r2.internal_endpoints,
-        vec![BackendEndpoint::new(
+        &*r2.internal_endpoints,
+        &[BackendEndpoint::new(
             IpAddr::V4(Ipv4Addr::new(10, 244, 0, 2)),
             8080
         )]
@@ -555,8 +555,8 @@ fn default_client_ip_affinity_timeout_and_zone_hints_and_validations() {
         }
     );
     assert_eq!(
-        rule.internal_endpoints,
-        vec![BackendEndpoint::new(
+        &*rule.internal_endpoints,
+        &[BackendEndpoint::new(
             IpAddr::V4(Ipv4Addr::new(10, 244, 1, 1)),
             80
         )]
@@ -935,8 +935,8 @@ fn p1_and_p2_model_regressions() {
         "explicit nodePort must be honored even when allocateLoadBalancerNodePorts == false"
     );
     assert_eq!(
-        rule.external_endpoints,
-        vec![BackendEndpoint::new(
+        &*rule.external_endpoints,
+        &[BackendEndpoint::new(
             IpAddr::V4(Ipv4Addr::new(10, 244, 1, 10)),
             8443
         )],
@@ -1163,8 +1163,8 @@ fn r3_cluster_endpoints_and_service_wide_distinct_local_endpoint_count() {
     assert!(r_local.internal_endpoints.is_empty());
     assert!(r_local.external_endpoints.is_empty());
     assert_eq!(
-        r_local.cluster_endpoints,
-        vec![BackendEndpoint::new(
+        &*r_local.cluster_endpoints,
+        &[BackendEndpoint::new(
             IpAddr::V4(Ipv4Addr::new(10, 244, 2, 50)),
             8080
         )]
@@ -1235,6 +1235,7 @@ fn r3_cluster_endpoints_and_service_wide_distinct_local_endpoint_count() {
     assert_eq!(st_distinct.services.len(), 2);
     for rule in st_distinct.services.values() {
         assert_eq!(rule.local_endpoint_count, 2);
+        assert_eq!(rule.local_ready_ips.len(), 1);
     }
 
     // Same local pod serving BOTH ports deduplicates to 1!
@@ -1335,18 +1336,29 @@ fn shared_endpoint_buckets_yield_sorted_deduplicated_lists_per_traffic_class() {
     let zoned = ProxyState::from_snapshots(&cfg, std::slice::from_ref(&svc), &slices);
     assert_eq!(zoned.services.len(), 1);
     let rule = zoned.services.values().next().expect("rule");
-    assert_eq!(rule.internal_endpoints, vec![be(5), be(9)]);
-    assert_eq!(rule.external_endpoints, vec![be(1), be(3), be(9)]);
-    assert_eq!(rule.cluster_endpoints, vec![be(1), be(3), be(9)]);
+    assert_eq!(&*rule.internal_endpoints, &[be(5), be(9)]);
+    assert_eq!(&*rule.external_endpoints, &[be(1), be(3), be(9)]);
+    assert_eq!(&*rule.cluster_endpoints, &[be(1), be(3), be(9)]);
+    assert!(std::sync::Arc::ptr_eq(
+        &rule.external_endpoints,
+        &rule.cluster_endpoints
+    ));
     assert_eq!(rule.local_endpoint_count, 2);
-    assert_eq!(rule.local_ready_ips.len(), 2);
+    assert!(
+        rule.local_ready_ips.is_empty(),
+        "local_ready_ips is only populated when healthCheckNodePort is set"
+    );
 
     cfg.node_zone = None;
     let unzoned = ProxyState::from_snapshots(&cfg, std::slice::from_ref(&svc), &slices);
     let rule = unzoned.services.values().next().expect("rule");
-    assert_eq!(rule.internal_endpoints, vec![be(5), be(9)]);
-    assert_eq!(rule.external_endpoints, vec![be(1), be(3), be(5), be(9)]);
-    assert_eq!(rule.cluster_endpoints, vec![be(1), be(3), be(5), be(9)]);
+    assert_eq!(&*rule.internal_endpoints, &[be(5), be(9)]);
+    assert_eq!(&*rule.external_endpoints, &[be(1), be(3), be(5), be(9)]);
+    assert_eq!(&*rule.cluster_endpoints, &[be(1), be(3), be(5), be(9)]);
+    assert!(std::sync::Arc::ptr_eq(
+        &rule.external_endpoints,
+        &rule.cluster_endpoints
+    ));
 }
 
 /// Service-id triple `(deleted, updated, added)`.

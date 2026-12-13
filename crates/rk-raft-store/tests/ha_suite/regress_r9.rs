@@ -139,7 +139,7 @@ fn authoritative_empty_voter_checkpoint_stays_non_voting_until_full_membership()
     let mut n = Joiner::open(&cfg, &disk, &mut ck);
     assert_eq!(n.r.applied(), 3);
     assert!(n.r.node().membership().voters().is_empty());
-    assert!(n.r.node().snapshot_source().is_none());
+    assert!(n.r.node().snapshot_source().is_none() && n.r.node().snapshot_source_meta().is_none());
     for _ in 0..300 {
         n.r.tick();
         n.pump(&mut ck);

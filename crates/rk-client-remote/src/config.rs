@@ -731,13 +731,14 @@ pub(crate) fn read_file_bounded(
     Ok(buf)
 }
 
-/// Zeroizing variant of [`read_file_bounded`] for secrets (tokens, private keys, kubeconfigs).
-pub(crate) fn read_file_bounded_zeroizing(
+/// Zeroizing variant of [`read_file_bounded`] for secrets (tokens, private keys, kubeconfigs),
+/// returning the opened descriptor's metadata (`fstat`) alongside the bytes.
+pub(crate) fn read_file_bounded_zeroizing_with_meta(
     path: &Path,
     max_bytes: usize,
     label: &str,
     as_transport: bool,
-) -> Result<Zeroizing<Vec<u8>>, ClientError> {
+) -> Result<(Zeroizing<Vec<u8>>, Option<fs::Metadata>), ClientError> {
     let make_err = |msg: String| {
         if as_transport {
             ClientError::transport(msg)
@@ -747,6 +748,7 @@ pub(crate) fn read_file_bounded_zeroizing(
     };
     let file = fs::File::open(path)
         .map_err(|e| make_err(format!("failed to open {label} {}: {e}", path.display())))?;
+    let meta = file.metadata().ok();
     let limit = u64::try_from(max_bytes)
         .unwrap_or(u64::MAX)
         .saturating_add(1);
@@ -760,14 +762,27 @@ pub(crate) fn read_file_bounded_zeroizing(
             path.display()
         )));
     }
-    Ok(buf)
+    Ok((buf, meta))
+}
+
+/// Zeroizing variant of [`read_file_bounded`] for secrets (tokens, private keys, kubeconfigs).
+pub(crate) fn read_file_bounded_zeroizing(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+    as_transport: bool,
+) -> Result<Zeroizing<Vec<u8>>, ClientError> {
+    read_file_bounded_zeroizing_with_meta(path, max_bytes, label, as_transport).map(|(b, _)| b)
 }
 
 /// Opens a PRIVATE credential file: `O_NOFOLLOW` (a symlink is refused,
 /// never followed), `O_NONBLOCK` (a FIFO cannot hang the open), then
 /// `fstat` on the opened descriptor (no stat-then-open race) requiring a
 /// regular file with no group/other permission bits.
-pub(crate) fn open_private_file(path: &Path, label: &str) -> Result<fs::File, ClientError> {
+pub(crate) fn open_private_file(
+    path: &Path,
+    label: &str,
+) -> Result<(fs::File, fs::Metadata), ClientError> {
     use rustix::fs::{Mode, OFlags};
     use std::os::unix::fs::MetadataExt as _;
 
@@ -794,17 +809,17 @@ pub(crate) fn open_private_file(path: &Path, label: &str) -> Result<fs::File, Cl
             st.mode() & 0o7777
         )));
     }
-    Ok(file)
+    Ok((file, st))
 }
 
 /// Bounded, zeroizing read of a PRIVATE credential file
-/// ([`open_private_file`]).
+/// ([`open_private_file`]), returning the verified `fstat` metadata.
 pub(crate) fn read_private_file_bounded(
     path: &Path,
     max_bytes: usize,
     label: &str,
-) -> Result<Zeroizing<Vec<u8>>, ClientError> {
-    let file = open_private_file(path, label)?;
+) -> Result<(Zeroizing<Vec<u8>>, fs::Metadata), ClientError> {
+    let (file, meta) = open_private_file(path, label)?;
     let limit = u64::try_from(max_bytes)
         .unwrap_or(u64::MAX)
         .saturating_add(1);
@@ -818,7 +833,7 @@ pub(crate) fn read_private_file_bounded(
             path.display()
         )));
     }
-    Ok(buf)
+    Ok((buf, meta))
 }
 
 /// Async [`read_private_file_bounded`] (the open, `fstat` and read run on
@@ -827,22 +842,24 @@ pub(crate) async fn read_private_file_bounded_async(
     path: &Path,
     max_bytes: usize,
     label: &'static str,
-) -> Result<Zeroizing<Vec<u8>>, ClientError> {
+) -> Result<(Zeroizing<Vec<u8>>, fs::Metadata), ClientError> {
     let path = path.to_path_buf();
     tokio::task::spawn_blocking(move || read_private_file_bounded(&path, max_bytes, label))
         .await
         .map_err(|e| ClientError::transport(format!("{label} read task: {e}")))?
 }
 
-/// Async bounded reader using `tokio::fs::File::open` + `AsyncReadExt::take(max_bytes + 1)`.
-pub(crate) async fn read_file_bounded_async(
+/// Async bounded reader using `tokio::fs::File::open` + `AsyncReadExt::take(max_bytes + 1)`,
+/// returning the opened descriptor's `fstat` metadata alongside the bytes.
+pub(crate) async fn read_file_bounded_async_with_meta(
     path: &Path,
     max_bytes: usize,
     label: &str,
-) -> Result<Zeroizing<Vec<u8>>, ClientError> {
+) -> Result<(Zeroizing<Vec<u8>>, Option<fs::Metadata>), ClientError> {
     let file = tokio::fs::File::open(path).await.map_err(|e| {
         ClientError::transport(format!("failed to open {label} {}: {e}", path.display()))
     })?;
+    let meta = file.metadata().await.ok();
     let limit = u64::try_from(max_bytes)
         .unwrap_or(u64::MAX)
         .saturating_add(1);
@@ -856,7 +873,18 @@ pub(crate) async fn read_file_bounded_async(
             path.display()
         )));
     }
-    Ok(buf)
+    Ok((buf, meta))
+}
+
+/// Async bounded reader using `tokio::fs::File::open` + `AsyncReadExt::take(max_bytes + 1)`.
+pub(crate) async fn read_file_bounded_async(
+    path: &Path,
+    max_bytes: usize,
+    label: &str,
+) -> Result<Zeroizing<Vec<u8>>, ClientError> {
+    read_file_bounded_async_with_meta(path, max_bytes, label)
+        .await
+        .map(|(b, _)| b)
 }
 
 fn read_bounded_text(

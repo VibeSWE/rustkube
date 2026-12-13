@@ -799,7 +799,6 @@ pub fn write_logs(
     for line in pending.into_iter().flatten() {
         sink(line)?;
     }
-    drop(sink);
     for line in &ring {
         emit(line, opts.timestamps, out, err)?;
     }

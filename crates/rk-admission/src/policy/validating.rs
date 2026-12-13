@@ -491,23 +491,63 @@ struct Evaluated {
     audit_error: Option<String>,
 }
 
+/// Lazily converts the shared request inputs (`object`, `oldObject`, `request`,
+/// `namespaceObject`) once per matched version and reuses them via `Arc<DynDoc>`
+/// across every matching `(policy, binding, param)` evaluation.
+struct ActivationCache<'a> {
+    entries: Vec<(&'a str, Result<Activation, String>)>,
+}
+
+impl<'a> ActivationCache<'a> {
+    const fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+        }
+    }
+
+    fn get_or_init(&mut self, e: &EvalInputs<'a>) -> Result<&Activation, String> {
+        let version = e.inp.req.version.as_str();
+        if let Some(pos) = self.entries.iter().position(|(v, _)| *v == version) {
+            return match self.entries.get(pos) {
+                Some((_, Ok(act))) => Ok(act),
+                Some((_, Err(err))) => Err(err.clone()),
+                None => Err("activation cache miss".to_owned()),
+            };
+        }
+        let built = Activation::new(
+            e.inp.object,
+            e.inp.old_object,
+            e.request,
+            None,
+            e.namespace_object,
+        );
+        self.entries.push((version, built));
+        match self.entries.last() {
+            Some((_, Ok(act))) => Ok(act),
+            Some((_, Err(err))) => Err(err.clone()),
+            None => Err("activation cache miss".to_owned()),
+        }
+    }
+}
+
 /// Evaluates a policy once (one parameter object): validations first, then
 /// — independently — audit annotations. Only a `matchConditions` /
 /// activation error is a whole-evaluation error.
 fn eval_once(
     p: &CompiledValidatingPolicy,
-    e: &EvalInputs<'_>,
+    base_act: &Activation,
+    authorizer: Option<&dyn CelAuthorizer>,
     param: Option<&Value>,
     annotations: &mut Vec<(String, String)>,
 ) -> Result<Evaluated, String> {
-    let act = Activation::new(
-        e.inp.object,
-        e.inp.old_object,
-        e.request,
-        param,
-        e.namespace_object,
-    )?;
-    let mut ev = Evaluator::new(&act, &p.variables).with_authorizer(e.authorizer);
+    let owned_act;
+    let act = if param.is_some() {
+        owned_act = base_act.with_params(param)?;
+        &owned_act
+    } else {
+        base_act
+    };
+    let mut ev = Evaluator::new(act, &p.variables).with_authorizer(authorizer);
     let mut out = Evaluated {
         violations: Vec::new(),
         audit_error: None,
@@ -640,8 +680,10 @@ impl ValidatingPolicySet {
     pub fn evaluate(&self, e: &EvalInputs<'_>, src: &dyn ParamSource) -> Decisions {
         let mut d = Decisions::default();
         let mut audit_failures: Vec<Value> = Vec::new();
+        let mut acts = ActivationCache::new();
         for (p, b) in self.pairs() {
-            let violations = match evaluate_pair(p, b, e, src, &mut d.audit_annotations) {
+            let violations = match evaluate_pair(p, b, e, src, &mut acts, &mut d.audit_annotations)
+            {
                 Ok(v) => v,
                 Err(err) if p.failure_policy == FailurePolicy::Fail => vec![Violation {
                     message: err,
@@ -666,11 +708,12 @@ impl ValidatingPolicySet {
     }
 }
 
-fn evaluate_pair(
+fn evaluate_pair<'a>(
     p: &CompiledValidatingPolicy,
     b: &CompiledBinding,
-    e: &EvalInputs<'_>,
+    e: &EvalInputs<'a>,
     src: &dyn ParamSource,
+    acts: &mut ActivationCache<'a>,
     annotations: &mut Vec<(String, String)>,
 ) -> Result<Vec<Violation>, String> {
     let Some(version) = policy_binding_version(
@@ -689,6 +732,7 @@ fn evaluate_pair(
         Params::Skip => return Ok(Vec::new()),
         Params::Each(sets) => sets,
     };
+    let base_act = acts.get_or_init(&e)?.clone();
     let mut out = Vec::new();
     let mut audit_errors = Vec::new();
     // Every parameter evaluates on its own: a failing parameter (its
@@ -696,7 +740,7 @@ fn evaluate_pair(
     // for that parameter alone and never discards the violations already
     // collected from the others.
     for param in &sets {
-        match eval_once(p, &e, param.as_ref(), annotations) {
+        match eval_once(p, &base_act, e.authorizer, param.as_ref(), annotations) {
             Ok(ev) => {
                 out.extend(ev.violations);
                 audit_errors.extend(ev.audit_error);
