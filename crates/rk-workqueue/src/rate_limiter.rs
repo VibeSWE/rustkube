@@ -904,10 +904,8 @@ mod tests {
         }
         let mut failures = lim.failures.lock().unwrap();
         assert!(failures.is_empty());
-        // Clearing an already empty map can leave tombstones that reduce
-        // reported capacity. Insert one key without growing, then clear it.
-        assert!(failures.capacity() > 0);
-        failures.insert(0, 1);
+        // Reset SwissTable tombstones in place (no reallocation) so `capacity()`
+        // reflects the underlying bucket allocation on all hashbrown versions.
         failures.clear();
         assert_eq!(failures.capacity(), cap_before);
     }
