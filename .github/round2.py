@@ -26,7 +26,7 @@ groups=[
 'rk-mvcc-cacher rk-meta-soa rk-dns-wire rk-metrics rk-authz-eval rk-proxy-nft rk-proxy rk-etcd-shim',
 'rk-api-core rk-api-meta rk-dyndoc rk-schema rk-cel rk-ssa rk-authz rk-authn rk-admission rk-crd',
 'rk-crypto-kms rk-metrics-api rk-client-remote rustkube-rt rustkube-oci rk-apiserver',
-'rustkube-server-single']
+'rustkube-server-single','rk-apf','rk-informer','rk-controller-manager']
 packages=groups[int(sys.argv[1])].split()
 failed=[]
 for pkg in packages:
