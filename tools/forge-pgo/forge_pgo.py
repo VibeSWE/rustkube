@@ -171,6 +171,7 @@ def parse_args(argv):
     parser.add_argument('policy', choices=('z', 'mixed'), nargs='?', default='z')
     parser.add_argument('--forge', type=Path, required=True, help=argparse.SUPPRESS)
     parser.add_argument('--jobs', type=int, default=4, help='Build jobs (measured with 4)')
+    parser.add_argument('--offline', '--frozen', action='store_true', help='Require cached Forge and dependencies')
     parser.add_argument('--out', type=Path, help='New directory to keep both builds, profiles and logs')
     parser.add_argument('--no-publish', action='store_true',
                         help='Leave target/forge-pgo/release unchanged')
@@ -212,7 +213,7 @@ def main(argv=None):
     env = {k: v for k, v in os.environ.items() if k not in CLEARED_ENV}
     env.update(RK_RUSTC=os.environ['FORGE_RUSTC'], FORGE_RUSTC=str(launcher), RK_PROFILES=str(profiles),
                FORGE_TIME='1', FORGE_TIMINGS_LOG=str(trace), CARGO_PROFILE_RELEASE_OPT_LEVEL='z')
-    frozen = env.get('CARGO_NET_OFFLINE') in ('true', '1')
+    frozen = opts.offline or env.get('CARGO_NET_OFFLINE') in ('true', '1')
     binary = out / 'build' / 'release' / 'rustkube'
     flags = build_flags(opts.forge, opts.policy, opts.jobs, out / 'build', frozen)
     summary = dict(policy=opts.policy, tool='forge v0.2.0 native PGO',

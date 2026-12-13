@@ -1,14 +1,12 @@
 #!/usr/bin/env bash
-# RustKube's development entry point. Keep all toolchain changes in this process.
+# RustKube development and local benchmarks. Use ./dev setup on a fresh host.
 #
 #   ./dev [cargo-command ...]   Forge v0.2.0 for local builds, checks and tests
 #   ./dev release [z|mixed]     Forge native PGO multicall binary for local/VM benchmarks
 #   ./dev setup [--msrv] [--offline]
-#                               prepare a fresh host or VM: select or install (rustup) a
-#                               supported Rust with clippy and rustfmt, and fetch Forge
+#                               prepare Rust, Clippy, rustfmt and Forge on a host or VM
 #
-# RUSTKUBE_DEV_TOOL=cargo selects Cargo/LLVM for every command. Forge never
-# falls back to Cargo or LLVM silently: when it cannot run, ./dev stops.
+# RUSTKUBE_DEV_TOOL=cargo selects Cargo/LLVM. If Forge cannot run, ./dev stops.
 set -euo pipefail
 root=$(cd "$(dirname "$0")" && pwd)
 cd "$root"
@@ -25,7 +23,7 @@ if (( $# == 0 )); then
 fi
 case "$1" in
     -h|--help|help)
-        sed -n '2,11p' "$0" | sed 's/^# \{0,1\}//'
+        sed -n '2,/^set -/ { /^#/s/^# \{0,1\}//p; }' "$0"
         exit 0 ;;
     xtask)
         # Expand the alias so Forge sees the compilation, and lock it on both paths.
@@ -68,12 +66,6 @@ if [[ $1 == setup ]]; then
     set -- setup
 fi
 
-# Respect a caller's offline setting even before the first install.
-case "${FORGE_OFFLINE:-}" in
-    ''|0|false|off|no) ;;
-    *) export CARGO_NET_OFFLINE=true ;;
-esac
-
 installed() { RUSTUP_AUTO_INSTALL=0 rustup which --toolchain "$1" "${2:-rustc}" >/dev/null 2>&1; }
 offline() { [[ ${CARGO_NET_OFFLINE:-} == true || ${CARGO_NET_OFFLINE:-} == 1 ]]; }
 # Cargo's own commands use the default toolchain. A host prepared only by
@@ -93,14 +85,14 @@ cargo_own() {
     exec cargo "$@"
 }
 # Only ./dev setup installs anything with rustup, and only named toolchains:
-# the default toolchain and directory overrides stay as they are.
+# existing defaults and directory overrides stay as they are.
 rustup_install() {
     local toolchain=$1
     shift
     if offline; then
         die "Rust $toolchain is not installed and offline mode was requested. Run ./dev setup online."
     fi
-    note "installing Rust $toolchain with rustup (default toolchain and overrides unchanged)"
+    note "installing Rust $toolchain with rustup"
     rustup toolchain install "$toolchain" --profile minimal --no-self-update "$@" >&2
 }
 
@@ -109,16 +101,22 @@ if [[ $1 == release ]]; then
         # The LLVM control: the regular release profile at Cargo's usual path.
         shift
         (( $# == 0 )) || die "RUSTKUBE_DEV_TOOL=cargo ./dev release takes no options"
-        note "building the Cargo/LLVM release control in target/release/rustkube"
+        note "building the Cargo/LLVM release control in ${CARGO_TARGET_DIR:-target}/release/rustkube"
         exec cargo build --release --locked -p rustkube --bin rustkube
     fi
+    for arg in "${@:2}"; do
+        case "$arg" in
+            -h|--help) exec python3 -B "$root/tools/forge-pgo/forge_pgo.py" --help ;;
+            --offline|--frozen) export CARGO_NET_OFFLINE=true ;;
+        esac
+    done
 elif [[ $tool == cargo ]]; then
     exec cargo "$@"
 elif [[ $setup == 0 ]]; then
-    # Only opt in known development commands. Formatting, publishing,
-    # benchmarks and other commands are Cargo's own.
+    # Forge handles Rust benchmark harnesses as well as development builds.
+    # Formatting, publishing and named profiles keep Cargo's usual behavior.
     case "$1" in
-        build|b|run|r|check|c|test|t|clippy|nextest|doc|d|rustdoc|rustc|fix) ;;
+        build|b|run|r|check|c|test|t|bench|clippy|nextest|doc|d|rustdoc|rustc|fix) ;;
         *) cargo_own "$@" ;;
     esac
     for arg in "$@"; do
@@ -136,6 +134,13 @@ elif [[ $setup == 0 ]]; then
         fi
     done
 fi
+
+# Never let rustup proxies download a compiler just for probing the ABI.
+export RUSTUP_AUTO_INSTALL=0
+case "${FORGE_OFFLINE:-}" in
+    ''|0|false|off|no) ;;
+    *) export CARGO_NET_OFFLINE=true ;;
+esac
 
 # The backend ABI must match rustc. Respect an explicit toolchain selection,
 # otherwise use the first supported toolchain already installed.
@@ -232,7 +237,7 @@ fi
 # Cargo may still fetch dependencies unless the caller requested offline mode.
 unset FORGE_ALLOW_UNTRUSTED_BACKEND FORGE_STORE FORGE_LLVM FORGE_PGO_GEN FORGE_PGO_GEN_OUT \
     FORGE_PGO_ATOMIC FORGE_PGO_USE FORGE_OPT
-while read -r name; do unset "$name"; done < <(compgen -e FORGE_STORE_S3_ || true)
+for name in "${!FORGE_STORE_S3_@}"; do unset "$name"; done
 export FORGE_HOME="$forge_home" FORGE_BACKEND="$backend"
 export FORGE_OFFLINE=1 FORGE_NO_LLVM_FALLBACK=1 CARGO_NET_OFFLINE="${CARGO_NET_OFFLINE:-false}"
 sysroot=$(rustc --print sysroot)

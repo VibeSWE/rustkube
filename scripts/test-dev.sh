@@ -119,7 +119,9 @@ grep -q 'Use ./dev release' "$work/stderr"
 expect 'cargo build --profile gate' ./dev build --profile gate
 expect 'cargo build --profile=release-pgo' ./dev build --profile=release-pgo
 expect 'cargo nextest run --cargo-profile release' ./dev nextest run --cargo-profile release
-expect 'cargo bench' ./dev bench
+expect 'forge bench' ./dev bench
+expect 'cargo bench' RUSTKUBE_DEV_TOOL=cargo ./dev bench
+expect 'cargo bench' CI=true ./dev bench
 expect 'cargo publish --dry-run' ./dev publish --dry-run
 [[ $(invoke ./scripts/build-release.sh) == 'cargo build --locked --workspace '*'--profile release' ]]
 
@@ -157,6 +159,7 @@ invoke FORGE_EXIT=42 ./dev check >/dev/null || status=$?
 rm "$home/.rustkube-forge"
 refuse 'offline mode was requested' ./dev check --offline
 refuse 'offline mode was requested' ./dev test --frozen
+refuse 'offline mode was requested' ./dev release --offline
 refuse 'offline mode was requested' FORGE_OFFLINE=1 ./dev check
 rm "$home/bin/forge"
 if invoke ./dev check >"$work/log" 2>&1; then exit 1; fi
