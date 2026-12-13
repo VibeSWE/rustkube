@@ -1,0 +1,75 @@
+# Verification branch only. The checkout under test is the unmodified candidate.
+name: MQ rc15-perf
+on:
+  push:
+    branches: [t3/mq-rc15-perf]
+permissions:
+  contents: read
+env:
+  CARGO_BUILD_JOBS: "3"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+  CANDIDATE: ccabe9207d1c803d7e098c33d233058f0798a095
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [workspace, lint]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+      - name: Check the candidate revision
+        run: |
+          test "$(git rev-parse HEAD^{tree})" = "b7c6486ea8c3139d4193e046304790daddc61be3"
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+      - name: Install protobuf compiler for raft-proto
+        if: matrix.part == 'workspace'
+        run: |
+          if ! command -v protoc; then
+            sudo apt-get update -qq
+            sudo apt-get install -y protobuf-compiler
+          fi
+      - name: Check the full workspace and the changed crates
+        if: matrix.part == 'workspace'
+        run: |
+          cargo check --workspace --all-targets --locked
+          cargo clippy --locked --no-deps --all-targets -p rk-admission -p rk-apf -p rk-api-core -p rk-api-meta -p rk-apiserver -p rk-authn -p rk-authz -p rk-authz-eval -p rk-cel -p rk-client-remote -p rk-controller-manager -p rk-controller-runtime -p rk-crd -p rk-crypto-kms -p rk-dns-wire -p rk-dyndoc -p rk-etcd-shim -p rk-informer -p rk-kubelet -p rk-kubelet-streaming -p rk-meta-soa -p rk-metrics -p rk-metrics-api -p rk-mvcc-cacher -p rk-projected -p rk-proxy -p rk-proxy-model -p rk-proxy-nft -p rk-scheduler -p rk-scheduler-core -p rk-schema -p rk-ssa -p rk-volume-binding -p rk-volume-manager -p rk-workqueue -p rustkube-kubelet-rt -p rustkube-oci -p rustkube-rt -p rustkube-server-single -- -D warnings
+      - name: Tier-1 lint and harness checks
+        if: matrix.part == 'lint'
+        env:
+          CI_CHECK_FMT: "1"
+          CI_TIER1_PART: lint
+        run: ./scripts/ci-tier1.sh
+
+  slices:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ccabe9207d1c803d7e098c33d233058f0798a095
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check each integration commit
+        run: |
+          set -euo pipefail
+          for rev in 8c5c11e9516b03af7f5d76f94e6e694a753fa9c4 7dfd9389232da7bacb2a0355d711541367fac9db d86e443d5c55e09e8e2efa4860029c363f5f767a 129517f91eb173a355a088906e48530a7d8939b8 19aee80ec746aa4defee811dd66b979dee8b0478 a30279beb510e943a6d7f2d1b36194283e3cfc66 cfa29cf6afb473987c926c796c826be7e93c976d ccabe9207d1c803d7e098c33d233058f0798a095; do
+            git checkout --quiet --detach "$rev"
+            test "$(git rev-parse HEAD)" = "$rev"
+            git log -1 --oneline
+            cargo fmt --all -- --check
+            cargo xtask ci-fast > "$RUNNER_TEMP/ci-fast.log" 2>&1 || { tail -60 "$RUNNER_TEMP/ci-fast.log"; exit 1; }
+            git diff --exit-code HEAD
+            echo "PASS $rev"
+          done
