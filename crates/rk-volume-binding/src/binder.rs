@@ -1950,7 +1950,6 @@ mod tests {
     /// `volume_limits_ok`), counted as `CSINode`s scanned for the built-in
     /// local CSI driver and `VolumeAttachment`s visited for CSI limits.
     #[test]
-    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn filter_work_probe() {
         let (b, pod, nodes) = fixture();
         let claims = b.pod_claims(&pod).unwrap().unwrap();
@@ -1973,12 +1972,12 @@ mod tests {
         let (scans, visits) = probe::take();
         assert_eq!(fits, NODES, "1000 slots per node");
 
-        const LOCAL_CSI_SCAN_BUDGET: usize = usize::MAX; // owner pins after measuring
-        assert!(
-            scans <= LOCAL_CSI_SCAN_BUDGET,
+        const LOCAL_CSI_SCAN_BUDGET: usize = 0;
+        assert_eq!(
+            scans, LOCAL_CSI_SCAN_BUDGET,
             "LOCAL_CSI_SCAN measured {scans}"
         );
-        const NODE_VOLUMES_VA_VISIT_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const NODE_VOLUMES_VA_VISIT_BUDGET: usize = 256;
         assert!(
             visits <= NODE_VOLUMES_VA_VISIT_BUDGET,
             "NODE_VOLUMES_VA_VISIT measured {visits}"

@@ -2,12 +2,7 @@
 //! expectations, `client-go` Lease wire interop, informer-wired `Controller`,
 //! and live vs dry-run `WriteSink`.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::panic,
-    clippy::too_many_lines,
-    clippy::absurd_extreme_comparisons
-)]
+#![allow(clippy::unwrap_used, clippy::panic, clippy::too_many_lines)]
 
 use core::time::Duration;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -3001,7 +2996,7 @@ async fn alloc_probe_watch_event_to_enqueue_steady_state() {
     inf_shutdown.shutdown();
     inf_task.await.unwrap().unwrap();
 
-    const WATCH_EVENT_ENQUEUE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const WATCH_EVENT_ENQUEUE_ALLOCS_BUDGET: usize = 960;
     assert!(
         n <= WATCH_EVENT_ENQUEUE_ALLOCS_BUDGET,
         "WATCH_EVENT_ENQUEUE_ALLOCS_BUDGET measured {n}"
@@ -3040,7 +3035,7 @@ async fn alloc_probe_reconcile_dispatch_string_keys() {
     assert_eq!(stats.succeeded, expected);
     assert_eq!(stats.errors, 0);
 
-    const RECONCILE_DISPATCH_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const RECONCILE_DISPATCH_ALLOCS_BUDGET: usize = 140;
     assert!(
         n <= RECONCILE_DISPATCH_ALLOCS_BUDGET,
         "RECONCILE_DISPATCH_ALLOCS_BUDGET measured {n}"
@@ -3101,7 +3096,7 @@ async fn alloc_probe_startup_seed_and_reconcile() {
     inf_shutdown.shutdown();
     inf_task.await.unwrap().unwrap();
 
-    const STARTUP_SEED_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const STARTUP_SEED_ALLOCS_BUDGET: usize = 228;
     assert!(
         n <= STARTUP_SEED_ALLOCS_BUDGET,
         "STARTUP_SEED_ALLOCS_BUDGET measured {n}"

@@ -130,25 +130,23 @@ fn rs_pod_meta() -> ObjectMeta {
 }
 
 #[test]
-// The budgets stay `usize::MAX` (always true) until the owner pins them.
-#[allow(clippy::absurd_extreme_comparisons)]
 fn object_meta_validation_alloc_probe() {
     let meta = rs_pod_meta();
     let path = FieldPath::new("metadata");
 
     let (n, errs) = allocs_of(|| validate_object_meta(&meta, true, name_is_dns_subdomain, &path));
     assert!(errs.is_empty(), "{errs}");
-    const OBJECT_META_CREATE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
-    assert!(
-        n <= OBJECT_META_CREATE_ALLOCS_BUDGET,
+    const OBJECT_META_CREATE_ALLOCS_BUDGET: usize = 0;
+    assert_eq!(
+        n, OBJECT_META_CREATE_ALLOCS_BUDGET,
         "OBJECT_META_CREATE_ALLOCS measured {n}"
     );
 
     let (n, errs) = allocs_of(|| validate_object_meta_update(&meta, &meta, &path));
     assert!(errs.is_empty(), "{errs}");
-    const OBJECT_META_UPDATE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
-    assert!(
-        n <= OBJECT_META_UPDATE_ALLOCS_BUDGET,
+    const OBJECT_META_UPDATE_ALLOCS_BUDGET: usize = 0;
+    assert_eq!(
+        n, OBJECT_META_UPDATE_ALLOCS_BUDGET,
         "OBJECT_META_UPDATE_ALLOCS measured {n}"
     );
 
@@ -163,9 +161,9 @@ fn object_meta_validation_alloc_probe() {
     let sp = FieldPath::new("spec").child("selector");
     let (n, errs) = allocs_of(|| validate_label_selector(Some(&selector), &sp));
     assert!(errs.is_empty(), "{errs}");
-    const LABEL_SELECTOR_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
-    assert!(
-        n <= LABEL_SELECTOR_ALLOCS_BUDGET,
+    const LABEL_SELECTOR_ALLOCS_BUDGET: usize = 0;
+    assert_eq!(
+        n, LABEL_SELECTOR_ALLOCS_BUDGET,
         "LABEL_SELECTOR_ALLOCS measured {n}"
     );
 }

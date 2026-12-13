@@ -255,13 +255,12 @@ fn dyndoc_arena_allocation_efficiency_gate() {
     );
     assert!(!out.is_empty());
 
-    // 4. Round-2 perf probes (budgets are pinned by the owner after measuring).
+    // 4. Round-2 perf probes.
     round2_perf_probes(&doc);
 }
 
 /// Round-2 crate-perf measurement probes. Runs inside the single test entrypoint above
 /// so no other libtest thread races the global allocation counters.
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn round2_perf_probes(doc: &DynDoc) {
     // 4a. Encoding a single scalar node (JSON-patch values, printer-column cells,
     //     validation messages): 100 encodes into a pre-sized buffer.
@@ -278,9 +277,9 @@ fn round2_perf_probes(doc: &DynDoc) {
         }
     });
     assert_eq!(scalar_out, br#""order-processor""#);
-    const ENCODE_SCALAR_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
-    assert!(
-        encode_scalar_allocs <= ENCODE_SCALAR_ALLOCS_BUDGET,
+    const ENCODE_SCALAR_ALLOCS_BUDGET: usize = 0;
+    assert_eq!(
+        encode_scalar_allocs, ENCODE_SCALAR_ALLOCS_BUDGET,
         "ENCODE_SCALAR_ALLOCS measured {encode_scalar_allocs}"
     );
 
@@ -304,9 +303,9 @@ fn round2_perf_probes(doc: &DynDoc) {
         black_box(hits)
     });
     assert_eq!(eq_hits, 200);
-    const SUBTREE_EQ_SCALAR_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
-    assert!(
-        subtree_eq_scalar_allocs <= SUBTREE_EQ_SCALAR_ALLOCS_BUDGET,
+    const SUBTREE_EQ_SCALAR_ALLOCS_BUDGET: usize = 0;
+    assert_eq!(
+        subtree_eq_scalar_allocs, SUBTREE_EQ_SCALAR_ALLOCS_BUDGET,
         "SUBTREE_EQ_SCALAR_ALLOCS measured {subtree_eq_scalar_allocs}"
     );
 
@@ -314,7 +313,7 @@ fn round2_perf_probes(doc: &DynDoc) {
     let (doc_eq, subtree_eq_doc_allocs, _b) =
         measure_allocs(|| black_box(doc.subtree_eq(doc.root(), doc, doc.root())));
     assert!(doc_eq);
-    const SUBTREE_EQ_DOC_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const SUBTREE_EQ_DOC_ALLOCS_BUDGET: usize = 2;
     assert!(
         subtree_eq_doc_allocs <= SUBTREE_EQ_DOC_ALLOCS_BUDGET,
         "SUBTREE_EQ_DOC_ALLOCS measured {subtree_eq_doc_allocs}"
@@ -344,9 +343,9 @@ fn round2_perf_probes(doc: &DynDoc) {
     let mut built_json = Vec::new();
     build.encode_node_canonical(built, &mut built_json);
     assert_eq!(built_json, br#"{"a":99,"m":true,"z":99}"#);
-    const ALLOC_OBJECT_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
-    assert!(
-        alloc_object_allocs <= ALLOC_OBJECT_ALLOCS_BUDGET,
+    const ALLOC_OBJECT_ALLOCS_BUDGET: usize = 0;
+    assert_eq!(
+        alloc_object_allocs, ALLOC_OBJECT_ALLOCS_BUDGET,
         "ALLOC_OBJECT_ALLOCS measured {alloc_object_allocs}"
     );
 
@@ -355,7 +354,7 @@ fn round2_perf_probes(doc: &DynDoc) {
     let (fresh, parse_fresh_allocs, _b) =
         measure_allocs(|| black_box(DynDoc::parse(SAMPLE_KEDA_CRD).expect("fresh parse")));
     assert!(fresh == *doc);
-    const PARSE_FRESH_SCRATCH_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const PARSE_FRESH_SCRATCH_ALLOCS_BUDGET: usize = 9;
     assert!(
         parse_fresh_allocs <= PARSE_FRESH_SCRATCH_ALLOCS_BUDGET,
         "PARSE_FRESH_SCRATCH_ALLOCS measured {parse_fresh_allocs}"

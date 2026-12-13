@@ -19816,7 +19816,6 @@ mod preemption_dra_integration {
 /// scheduling cycle itself. Allocations are counted **per thread**
 /// (`CountingAlloc`), so libtest's other threads never pollute a
 /// measurement; every input object is built before the counter is armed.
-/// Each `*_BUDGET` is `usize::MAX` until the owner pins it after measuring.
 mod alloc_probe {
     use std::alloc::{GlobalAlloc, Layout, System};
     use std::cell::Cell;
@@ -19900,7 +19899,6 @@ mod alloc_probe {
     /// Kubelet status updates of a pod already bound to `n1`: each event is
     /// admitted and re-accounted on its node.
     #[test]
-    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn probe_assigned_pod_status_update_allocs() {
         let (mut c, _clock) = core();
         add_node(&mut c, node("n1", "8", "16Gi"));
@@ -19917,7 +19915,7 @@ mod alloc_probe {
             Some("uid-ns-run")
         );
         assert!(c.queue().is_empty());
-        const ASSIGNED_POD_UPDATE_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const ASSIGNED_POD_UPDATE_BUDGET: usize = 1_089;
         assert!(
             n <= ASSIGNED_POD_UPDATE_BUDGET,
             "ASSIGNED_POD_UPDATE measured {n}"
@@ -19927,7 +19925,6 @@ mod alloc_probe {
     /// Status-only updates of a queued pending pod (e.g. the scheduler's own
     /// `PodScheduled=False` patch echoed back): admitted, never requeued.
     #[test]
-    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn probe_pending_pod_status_update_allocs() {
         let (mut c, _clock) = core();
         let base = pod("ns", "pend", "100m", "64Mi");
@@ -19941,9 +19938,9 @@ mod alloc_probe {
         });
         assert_eq!(c.queue().location("ns/pend"), Some(QueueLocation::Active));
         assert_eq!(c.pending_len(), 1);
-        const PENDING_POD_UPDATE_BUDGET: usize = usize::MAX; // owner pins after measuring
-        assert!(
-            n <= PENDING_POD_UPDATE_BUDGET,
+        const PENDING_POD_UPDATE_BUDGET: usize = 0;
+        assert_eq!(
+            n, PENDING_POD_UPDATE_BUDGET,
             "PENDING_POD_UPDATE measured {n}"
         );
     }
@@ -19951,7 +19948,6 @@ mod alloc_probe {
     /// Node status heartbeats whose scheduling input (labels, taints,
     /// `unschedulable`, allocatable) is unchanged.
     #[test]
-    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn probe_node_heartbeat_allocs() {
         let (mut c, _clock) = core();
         let base = taint_node(
@@ -19982,14 +19978,13 @@ mod alloc_probe {
         assert_eq!(c.snapshot().num_nodes(), 1);
         add_pod(&mut c, pod("ns", "after", "100m", "64Mi"));
         assert_eq!(cycle(&mut c).as_deref(), Some("n1"));
-        const NODE_HEARTBEAT_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const NODE_HEARTBEAT_BUDGET: usize = 832;
         assert!(n <= NODE_HEARTBEAT_BUDGET, "NODE_HEARTBEAT measured {n}");
     }
 
     /// `N` scheduling cycles (pop, compile, filter / score, assume, bind
     /// ticket) of plain pods onto one roomy node.
     #[test]
-    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn probe_schedule_cycle_allocs() {
         let (mut c, _clock) = core();
         add_node(&mut c, node("n1", "64", "256Gi"));
@@ -20008,7 +20003,7 @@ mod alloc_probe {
                 other => panic!("expected a bind, got {other:?}"),
             }
         }
-        const SCHEDULE_CYCLE_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const SCHEDULE_CYCLE_BUDGET: usize = 1_497;
         assert!(n <= SCHEDULE_CYCLE_BUDGET, "SCHEDULE_CYCLE measured {n}");
     }
 

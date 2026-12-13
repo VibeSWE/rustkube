@@ -383,7 +383,6 @@ fn steady_state_cel_eval_is_zero_alloc() {
 /// Probe: steady-state allocations of 100 evaluations of `self.e1 == self.e2` over two
 /// `x-kubernetes-embedded-resource` objects whose `metadata` is implicit (undeclared).
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_embedded_resource_eq_allocs() {
     let emb = CelType::object(
         ObjectSchema::new()
@@ -424,9 +423,9 @@ fn probe_embedded_resource_eq_allocs() {
         all_ok
     });
     assert!(ok);
-    const EMBEDDED_EQ_100_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
-    assert!(
-        calls <= EMBEDDED_EQ_100_ALLOCS_BUDGET,
+    const EMBEDDED_EQ_100_ALLOCS_BUDGET: usize = 0;
+    assert_eq!(
+        calls, EMBEDDED_EQ_100_ALLOCS_BUDGET,
         "EMBEDDED_EQ_100_ALLOCS measured {calls}"
     );
 }
@@ -435,7 +434,6 @@ fn probe_embedded_resource_eq_allocs() {
 /// methods (`isSorted`, `max`) over list literals (the literals themselves allocate 4 `Vec`s
 /// per evaluation).
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_list_library_literal_allocs() {
     let cfg = CompileConfig {
         static_cost_budget: u64::MAX,
@@ -464,7 +462,7 @@ fn probe_list_library_literal_allocs() {
         all_ok
     });
     assert!(ok);
-    const LIST_LIBRARY_100_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const LIST_LIBRARY_100_ALLOCS_BUDGET: usize = 400;
     assert!(
         calls <= LIST_LIBRARY_100_ALLOCS_BUDGET,
         "LIST_LIBRARY_100_ALLOCS measured {calls}"
