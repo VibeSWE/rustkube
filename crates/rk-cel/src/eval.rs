@@ -2887,7 +2887,7 @@ fn add_time_duration(t: Time, d: Duration) -> Result<Time, CelError> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::program::{CompiledProgram, CompiledRuleSet, ValidationRuleSpec};
+    use crate::program::{CompileConfig, CompiledProgram, CompiledRuleSet, ValidationRuleSpec};
     use crate::schema::FIELD_LOOKUPS;
     use crate::typecheck::CompileEnv;
     use core::cell::Cell;
