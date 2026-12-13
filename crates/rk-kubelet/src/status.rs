@@ -1698,7 +1698,6 @@ mod tests {
     /// Probe: previous-condition scan steps of one `pod_conditions` call
     /// over 32 previous conditions (27 readiness gates).
     #[test]
-    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn pod_conditions_scan_steps_for_32_conditions() {
         let (pod, input) = pod_with_32_conditions();
         COND_SCAN_STEPS.with(|c| c.set(0));
@@ -1721,7 +1720,7 @@ mod tests {
             "all readiness gates are True"
         );
         assert_eq!(conds.len(), 32 + 2);
-        const POD_CONDITIONS_SCAN_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const POD_CONDITIONS_SCAN_BUDGET: usize = 165;
         assert!(
             n <= POD_CONDITIONS_SCAN_BUDGET,
             "POD_CONDITIONS_SCAN measured {n}"

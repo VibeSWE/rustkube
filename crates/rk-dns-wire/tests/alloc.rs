@@ -634,18 +634,17 @@ fn deep_qname_query() -> ParsedQuery {
 /// Probe: allocator calls and reallocs for one `CatalogBuilder::build` over
 /// 1,000 records (measures the compile-time Vec growth, not record setup).
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_catalog_build_allocs_1000_records() {
     let builder = build_1000_record_builder();
     let (catalog, calls, reallocs) = measure_allocs(|| builder.build());
     let catalog = catalog.expect("1000-record catalog builds cleanly");
     black_box(&catalog);
-    const CATALOG_BUILD_REALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const CATALOG_BUILD_REALLOCS_BUDGET: usize = 9;
     assert!(
         reallocs <= CATALOG_BUILD_REALLOCS_BUDGET,
         "CATALOG_BUILD_REALLOCS measured {reallocs}"
     );
-    const CATALOG_BUILD_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const CATALOG_BUILD_ALLOCS_BUDGET: usize = 24;
     assert!(
         calls <= CATALOG_BUILD_ALLOCS_BUDGET,
         "CATALOG_BUILD_ALLOCS measured {calls}"
@@ -656,7 +655,6 @@ fn probe_catalog_build_allocs_1000_records() {
 /// 127-label QNAME (expected to stay at 0; the seeding work itself is probed by
 /// the in-crate `wire::tests::probe_comp_seed_calls_deep_qname` counter).
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_response_builder_new_allocs_deep_qname() {
     let query = deep_qname_query();
     let mut out = [0u8; MAX_EDNS_UDP_PAYLOAD];
@@ -680,9 +678,9 @@ fn probe_response_builder_new_allocs_deep_qname() {
     });
     assert_eq!(built, 16);
     assert!(total_len > 0);
-    const RESPONSE_BUILDER_NEW_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
-    assert!(
-        calls <= RESPONSE_BUILDER_NEW_ALLOCS_BUDGET,
+    const RESPONSE_BUILDER_NEW_ALLOCS_BUDGET: usize = 0;
+    assert_eq!(
+        calls, RESPONSE_BUILDER_NEW_ALLOCS_BUDGET,
         "RESPONSE_BUILDER_NEW_ALLOCS measured {calls}"
     );
 }

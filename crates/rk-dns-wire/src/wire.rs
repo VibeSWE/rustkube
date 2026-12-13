@@ -2077,7 +2077,6 @@ mod tests {
     /// Probe: `record_comp_offset` calls made while `ResponseBuilder::new`
     /// seeds the compression table from a maximal 127-label QNAME.
     #[test]
-    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn probe_comp_seed_calls_deep_qname() {
         let query = parsed(&["a"; MAX_LABELS].join("."));
         assert_eq!(query.qname.label_count(), MAX_LABELS);
@@ -2094,7 +2093,7 @@ mod tests {
         .is_some();
         let n = COMP_RECORD_CALLS.with(Cell::get);
         assert!(built);
-        const COMP_SEED_CALLS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const COMP_SEED_CALLS_BUDGET: usize = 24;
         assert!(n <= COMP_SEED_CALLS_BUDGET, "COMP_SEED_CALLS measured {n}");
     }
 

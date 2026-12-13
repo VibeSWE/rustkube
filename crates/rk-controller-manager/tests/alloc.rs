@@ -11,9 +11,7 @@
     clippy::indexing_slicing,
     clippy::print_stderr,
     clippy::too_many_lines,
-    clippy::large_futures,
-    // `n <= usize::MAX` placeholder budgets until the owner pins them.
-    clippy::absurd_extreme_comparisons
+    clippy::large_futures
 )]
 
 // The suite's in-memory API server, shared verbatim (most of it is unused
@@ -89,8 +87,8 @@ static A: CountingAlloc = CountingAlloc;
 
 /// G2 probe: the most allocations one `compute_hash` call makes over the
 /// checked-in corpus (no `managedFields`, so every template is eligible for
-/// the typed render). `usize::MAX` until the owner pins the measured value.
-const TEMPLATE_HASH_TYPED_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+/// the typed render).
+const TEMPLATE_HASH_TYPED_ALLOCS_BUDGET: usize = 8;
 
 /// Allocations made so far by the current thread.
 fn allocs() -> usize {
@@ -189,8 +187,8 @@ fn hash_allocation_budgets() {
         }
     }
     eprintln!("compute_hash corpus allocs={total}");
-    // Baseline probe; tighten once measured.
-    assert!(total < 1_000_000, "allocs={total}");
+    // Cover all three collision counts, including the managedFields wire fallback.
+    assert!(total <= 615, "full template corpus allocated {total} times");
 
     // `templates()` appends the managedFields template after the corpus.
     let corpus_len = ts.len() - 1;
@@ -202,6 +200,10 @@ fn hash_allocation_budgets() {
         n = n.max(one);
     }
     eprintln!("compute_hash corpus max allocs/call={n} total={typed_total}");
+    assert!(
+        typed_total <= 111,
+        "typed template corpus allocated {typed_total} times"
+    );
     assert!(
         n <= TEMPLATE_HASH_TYPED_ALLOCS_BUDGET,
         "TEMPLATE_HASH_TYPED_ALLOCS measured {n}"
@@ -438,12 +440,12 @@ async fn reconcile_allocation_probe() {
         t.abort();
     }
 
-    const DEPLOYMENT_RECONCILE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const DEPLOYMENT_RECONCILE_ALLOCS_BUDGET: usize = 16;
     assert!(
         deploy_n <= DEPLOYMENT_RECONCILE_ALLOCS_BUDGET,
         "DEPLOYMENT_RECONCILE_ALLOCS measured {deploy_n}"
     );
-    const REPLICASET_RECONCILE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const REPLICASET_RECONCILE_ALLOCS_BUDGET: usize = 1;
     assert!(
         rs_n <= REPLICASET_RECONCILE_ALLOCS_BUDGET,
         "REPLICASET_RECONCILE_ALLOCS measured {rs_n}"
@@ -473,9 +475,9 @@ fn timer_schedule_unchanged_key_probe() {
     assert_eq!(timer.pending(), 1);
     eprintln!("DeadlineTimer unchanged-key re-arm allocs over {CALLS} calls: {n}");
 
-    const TIMER_SCHEDULE_UNCHANGED_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
-    assert!(
-        n <= TIMER_SCHEDULE_UNCHANGED_ALLOCS_BUDGET,
+    const TIMER_SCHEDULE_UNCHANGED_ALLOCS_BUDGET: usize = 0;
+    assert_eq!(
+        n, TIMER_SCHEDULE_UNCHANGED_ALLOCS_BUDGET,
         "TIMER_SCHEDULE_UNCHANGED_ALLOCS measured {n}"
     );
 }
@@ -507,7 +509,7 @@ fn template_hash_map_allocs_probe() {
     let n = hash_allocs(&t, None);
     eprintln!("compute_hash allocs with 5 non-empty maps: {n}");
 
-    const TEMPLATE_HASH_MAP_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const TEMPLATE_HASH_MAP_ALLOCS_BUDGET: usize = 1;
     assert!(
         n <= TEMPLATE_HASH_MAP_ALLOCS_BUDGET,
         "TEMPLATE_HASH_MAP_ALLOCS measured {n}"

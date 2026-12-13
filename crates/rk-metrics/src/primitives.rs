@@ -1323,7 +1323,6 @@ mod tests {
     /// Measurement probe: worst-case comparisons per `bucket_index` for
     /// `N` in {5, 14, 15, 30, 60}, summed (the per-`N` values are in the message).
     #[test]
-    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn bucket_index_comparisons_probe() {
         let per_n = [
             max_bucket_index_comparisons::<5>(),
@@ -1333,7 +1332,7 @@ mod tests {
             max_bucket_index_comparisons::<60>(),
         ];
         let n: usize = per_n.iter().sum();
-        const BUCKET_INDEX_CMPS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const BUCKET_INDEX_CMPS_BUDGET: usize = 37;
         assert!(
             n <= BUCKET_INDEX_CMPS_BUDGET,
             "BUCKET_INDEX_CMPS measured {n} (N=5,14,15,30,60: {per_n:?})"
