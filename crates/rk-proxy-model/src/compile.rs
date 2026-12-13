@@ -228,7 +228,6 @@ fn compile_service(
         let load_balancer_source_ranges = collect_source_ranges(svc, family);
 
         let mut family_rules = Vec::with_capacity(svc.spec.ports.len());
-        let mut service_local_ready_ips: BTreeSet<IpAddr> = BTreeSet::new();
 
         for sp in &svc.spec.ports {
             let Some(protocol) = Protocol::parse(&sp.protocol) else {
@@ -248,7 +247,6 @@ fn compile_service(
                 external_policy,
                 family_slices,
             );
-            service_local_ready_ips.extend(resolved.local_ready_ips.iter().copied());
 
             let id = ServicePortId {
                 namespace: svc.metadata.namespace.clone(),
@@ -285,7 +283,18 @@ fn compile_service(
             });
         }
 
-        let service_local_count = service_local_ready_ips.len();
+        // A single port already owns the complete set. Only multi-port
+        // services need a second set to deduplicate addresses across ports.
+        let service_local_count = match family_rules.as_slice() {
+            [only] => only.local_ready_ips.len(),
+            rules => {
+                let mut ips = BTreeSet::new();
+                for rule in rules {
+                    ips.extend(rule.local_ready_ips.iter().copied());
+                }
+                ips.len()
+            }
+        };
         for mut rule in family_rules {
             rule.local_endpoint_count = service_local_count;
             let id = rule.id.clone();
@@ -438,9 +447,19 @@ fn resolve_endpoints(
     }
 
     let has_node_zone = config.node_zone.is_some();
-    let internal = select_policy_endpoints(internal_policy, has_node_zone, &mut buckets);
-    let external = select_policy_endpoints(external_policy, has_node_zone, &mut buckets);
+    // Cluster-wide routing is always required. Reuse that sorted result
+    // for each matching policy, and resolve the local bucket at most once.
     let cluster = select_policy_endpoints(TrafficPolicy::Cluster, has_node_zone, &mut buckets);
+    let mut local = || select_policy_endpoints(TrafficPolicy::Local, has_node_zone, &mut buckets);
+    let (internal, external) = match (internal_policy, external_policy) {
+        (TrafficPolicy::Cluster, TrafficPolicy::Cluster) => (cluster.clone(), cluster.clone()),
+        (TrafficPolicy::Cluster, TrafficPolicy::Local) => (cluster.clone(), local()),
+        (TrafficPolicy::Local, TrafficPolicy::Cluster) => (local(), cluster.clone()),
+        (TrafficPolicy::Local, TrafficPolicy::Local) => {
+            let endpoints = local();
+            (endpoints.clone(), endpoints)
+        }
+    };
     let local_ready_ips = collect_unique_local_ips(&buckets);
 
     ResolvedEndpoints {
@@ -519,14 +538,8 @@ fn classify_endpoint(
 
 /// Returns the sorted, deduplicated endpoints `policy` routes to.
 ///
-/// The chosen bucket is sorted and deduplicated **in place** before it is
-/// copied, so a bucket shared by several traffic classes (`primary_all` serves
-/// internal, external and cluster-wide traffic under the default `Cluster`
-/// policies) is fully sorted once per `ServicePort`; a repeat sort of the
-/// already sorted run is a linear scan. The returned contents are identical to
-/// sorting and deduplicating a fresh copy of the bucket, because equal
-/// [`BackendEndpoint`]s are indistinguishable. Bucket order is not otherwise
-/// observed (`collect_unique_local_ips` builds a set).
+/// Deduplicate before copying so duplicate entries across slices do
+/// not increase the capacity retained by the resulting service rules.
 fn select_policy_endpoints(
     policy: TrafficPolicy,
     has_node_zone: bool,
