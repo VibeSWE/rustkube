@@ -17,7 +17,7 @@ use crate::lifecycle::Backoff;
 use crate::probes::ProbeManager;
 use crate::runtime::{ImageService, PodNetwork, PodRuntime};
 use crate::status::StatusManager;
-use crate::volumes::VolumeManager;
+use crate::volumes::{VolumeManager, VolumeSourceCache};
 
 /// Compile-time selection of every kubelet boundary.
 pub trait KubeletEnv: Send + Sync + 'static {
@@ -300,6 +300,9 @@ pub(crate) struct Shared<E: KubeletEnv> {
     /// the allocation checkpoint nor the runtime's on-host marker recorded a
     /// pod network ([`crate::runtime::SandboxNetworkMode::Unknown`]).
     pub(crate) unknown_network_mode_skips: AtomicU64,
+    /// Node-scoped shared ConfigMap / Secret cache (deduplicates across pods
+    /// and permanently caches `immutable == Some(true)` objects).
+    pub(crate) volume_cache: VolumeSourceCache,
 }
 
 impl<E: KubeletEnv> Shared<E> {

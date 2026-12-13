@@ -12,13 +12,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
 use rk_client_api::{
-    GetOptions, Identity, NamespaceScope, RequestContext, RkClient, USER_AGENT_KUBELET,
+    ClientWatchEvent, GetOptions, Identity, NamespaceScope, RequestContext, RkClient,
+    USER_AGENT_KUBELET, WatchOptions, WatchStream,
 };
 use rk_informer::{InformerConfig, InformerEvent, SharedIndexInformer, ShutdownController};
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::api::{PodObj, full_name};
+use crate::api::{NodeObj, PodObj, full_name};
 use crate::config::{KubeletConfig, defaults};
 use crate::context::{Deps, KubeletEnv, PodRegistry, PodUpdate, Shared, WorkerStage};
 use crate::error::{Error, ErrorKind, Result, err};
@@ -32,7 +33,7 @@ use crate::pod_worker::{
 use crate::probes::{ProbeEvent, ProbeManager};
 use crate::runtime::{PodNetwork, PodRuntime, RuntimeEvent, RuntimeEventKind};
 use crate::status::StatusManager;
-use crate::volumes::VolumeManager;
+use crate::volumes::{VolumeManager, VolumeSourceCache};
 
 /// Probe-result queue depth.
 const PROBE_QUEUE: usize = 1024;
@@ -461,7 +462,8 @@ impl<E: KubeletEnv> Kubelet<E> {
                 &config.node_name,
                 Arc::clone(&deps.clock),
             ),
-            status: StatusManager::new(Arc::clone(&deps.client), ctx.clone()),
+            status: StatusManager::new(Arc::clone(&deps.client), ctx.clone())
+                .with_lister(informer.lister()),
             probes: ProbeManager::new(probe_tx),
             backoff: Backoff::new(
                 config.backoff_initial,
@@ -478,7 +480,7 @@ impl<E: KubeletEnv> Kubelet<E> {
                 config.resources.pods,
                 Arc::clone(&checkpoints),
             )?,
-            shutdown: shutdown_rx,
+            shutdown: shutdown_rx.clone(),
             reaping: Mutex::new(HashSet::new()),
             reaped: tokio::sync::Notify::new(),
             volumes_changed: tokio::sync::Notify::new(),
@@ -486,6 +488,8 @@ impl<E: KubeletEnv> Kubelet<E> {
             image_gc_gate: tokio::sync::RwLock::new(()),
             eviction_ckpt: crate::eviction_checkpoint::EvictionCheckpoint::new(checkpoints)?,
             unknown_network_mode_skips: std::sync::atomic::AtomicU64::new(0),
+            volume_cache: VolumeSourceCache::with_ttl(config.volume_refresh_interval)
+                .with_shutdown(shutdown_rx),
             deps,
             config,
             ctx,
@@ -655,12 +659,22 @@ impl<E: KubeletEnv> Kubelet<E> {
                 "Starting kubelet.",
             )
             .await;
+        let node_deleted = Arc::new(AtomicBool::new(false));
+        let node_deleted_notify = Arc::new(tokio::sync::Notify::new());
+        self.spawn(node_watch_loop(
+            Arc::clone(sh),
+            node.metadata.resource_version.clone(),
+            Arc::clone(&node_deleted),
+            Arc::clone(&node_deleted_notify),
+        ));
         self.spawn(node_status_loop(
             Arc::clone(sh),
             Arc::clone(&self.health),
             Arc::clone(&self.lease),
             Arc::clone(&self.stats),
             Arc::clone(&self.published_ready),
+            node_deleted,
+            node_deleted_notify,
         ));
 
         self.spawn(eviction_loop(Arc::clone(sh), Arc::clone(&self.health)));
@@ -762,6 +776,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             let _joined = h.await.is_err();
         }
         self.shared.probes.stop_all();
+        self.shared.volume_cache.shutdown();
         let tasks: Vec<JoinHandle<()>> = lock(&self.tasks).drain(..).collect();
         for t in tasks {
             t.abort();
@@ -1564,16 +1579,86 @@ async fn check_health<E: KubeletEnv>(sh: &Shared<E>, health: &NodeHealth) {
     health.set_network_ready(network_ok);
 }
 
+/// Watches this node's own `v1/Node` object (`fieldSelector=metadata.name=<node>`)
+/// so a deletion wakes `node_status_loop` immediately without 10 s polling `GET`s.
+async fn node_watch_loop<E: KubeletEnv>(
+    sh: Arc<Shared<E>>,
+    initial_rv: String,
+    node_deleted: Arc<AtomicBool>,
+    node_deleted_notify: Arc<tokio::sync::Notify>,
+) {
+    let mut stop = sh.shutdown.clone();
+    let mut rv = initial_rv;
+    let selector = format!("metadata.name={}", sh.config.node_name);
+    loop {
+        if *stop.borrow() {
+            return;
+        }
+        let opts = WatchOptions {
+            field_selector: selector.clone(),
+            resource_version: rv.clone(),
+            ..WatchOptions::default()
+        };
+        let Ok(mut stream) = sh
+            .deps
+            .client
+            .watch_typed::<NodeObj>(&sh.ctx, NamespaceScope::Cluster, &opts)
+            .await
+        else {
+            tokio::select! {
+                () = tokio::time::sleep(Duration::from_secs(1)) => continue,
+                _ = stop.changed() => return,
+            }
+        };
+        loop {
+            let ev = tokio::select! {
+                ev = std::future::poll_fn(|cx| core::pin::Pin::new(&mut stream).poll_next_event(cx)) => ev,
+                _ = stop.changed() => return,
+            };
+            match ev {
+                Some(Ok(ClientWatchEvent::Added(n) | ClientWatchEvent::Modified(n))) => {
+                    if !n.0.metadata.resource_version.is_empty() {
+                        rv = n.0.metadata.resource_version;
+                    }
+                }
+                Some(Ok(ClientWatchEvent::Deleted(n))) => {
+                    if !n.0.metadata.resource_version.is_empty() {
+                        rv = n.0.metadata.resource_version;
+                    }
+                    node_deleted.store(true, Ordering::Release);
+                    node_deleted_notify.notify_one();
+                }
+                Some(Ok(ClientWatchEvent::Bookmark {
+                    resource_version, ..
+                })) => {
+                    if !resource_version.is_empty() {
+                        rv = resource_version;
+                    }
+                }
+                _ => {
+                    rv.clear();
+                    break;
+                }
+            }
+        }
+    }
+}
+
 async fn node_status_loop<E: KubeletEnv>(
     sh: Arc<Shared<E>>,
     health: Arc<NodeHealth>,
     lease: Arc<LeaseController>,
     stats: Arc<Mutex<KubeletStats>>,
     published_ready: Arc<AtomicBool>,
+    node_deleted: Arc<AtomicBool>,
+    node_deleted_notify: Arc<tokio::sync::Notify>,
 ) {
     let mut stop = sh.shutdown.clone();
     let mut reporter = NodeStatusReporter::default();
     loop {
+        if node_deleted.swap(false, Ordering::AcqRel) {
+            reporter.invalidate();
+        }
         check_health(&sh, &health).await;
         let snap = health.snapshot();
         let in_use = sh.deps.volumes.volumes_in_use();
@@ -1615,6 +1700,7 @@ async fn node_status_loop<E: KubeletEnv>(
             () = tokio::time::sleep(sh.config.node_status_update_frequency) => {}
             () = health.changed() => {}
             () = sh.volumes_changed.notified() => {}
+            () = node_deleted_notify.notified() => {}
             _ = stop.changed() => return,
         }
     }

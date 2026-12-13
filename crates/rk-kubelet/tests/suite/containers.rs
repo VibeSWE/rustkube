@@ -390,7 +390,7 @@ async fn status_write_conflicts_are_retried_with_a_fresh_resource_version() {
     let h = Harness::start().await;
     for _ in 0..3 {
         h.api.inject_fault(
-            FakeVerb::UpdateStatus,
+            FakeVerb::PatchStatus,
             "pods",
             ClientError::from_status(rk_api_meta::Status::conflict(
                 rk_api_meta::GroupResource {
@@ -407,7 +407,7 @@ async fn status_write_conflicts_are_retried_with_a_fresh_resource_version() {
         h.pod("web").is_some_and(|p| p.status.phase == "Running")
     })
     .await;
-    assert!(h.api.count(FakeVerb::UpdateStatus, "pods") >= 4);
+    assert!(h.api.count(FakeVerb::PatchStatus, "pods") >= 4);
     h.kubelet.shutdown().await;
 }
 

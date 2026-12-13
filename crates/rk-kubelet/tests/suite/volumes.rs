@@ -2282,3 +2282,222 @@ fn claim_source_refuses_non_retain_local_path_pv_and_migrated_csi_pv() {
         "classless spec.local PV must return Unsupported"
     );
 }
+
+#[tokio::test(start_paused = true)]
+async fn volume_source_cache_deduplicates_across_pods_caches_immutable_and_skips_static_pvcs() {
+    use rk_api_storage::{
+        CSIDriver, CSIDriverSpec, VolumeAttachment, VolumeAttachmentSource, VolumeAttachmentSpec,
+    };
+    use rk_kubelet::fake::FakeVerb;
+    use rk_kubelet::volumes::{VolumeKind, VolumeSourceCache, fetch_volume_sources_cached};
+    use rk_kubelet::{ManualClock, SharedClock};
+
+    use crate::harness::{NODE, base_wall};
+
+    // Part 1: Multi-pod end-to-end deduplication, immutable permanent caching,
+    // and watch-backed updates for mutable ConfigMaps with 0 periodic polling GETs.
+    let h = Harness::start().await;
+
+    let mut imm_cm = config_map("imm-cm", &[("k", "fixed-cm")]);
+    imm_cm.immutable = Some(true);
+    h.api.create(&imm_cm).expect("imm-cm");
+
+    let mut imm_sec = v1::Secret::default();
+    imm_sec.metadata.name = "imm-sec".to_owned();
+    imm_sec.metadata.namespace = NS.to_owned();
+    imm_sec.immutable = Some(true);
+    imm_sec.data = Some(BTreeMap::from([(
+        "tok".to_owned(),
+        Some(b"fixed-secret".to_vec()),
+    )]));
+    h.api.create(&imm_sec).expect("imm-sec");
+
+    let mut mut_cm = config_map("mut-cm", &[("mode", "v1")]);
+    h.api.create(&mut_cm).expect("mut-cm");
+
+    let make_pod = |name: &str| {
+        let mut p = pod(name, vec![container("app")]);
+        p.spec.volumes = vec![
+            v1::Volume {
+                name: "v-imm-cm".to_owned(),
+                volume_source: v1::VolumeSource {
+                    config_map: Some(Box::new(v1::ConfigMapVolumeSource {
+                        local_object_reference: v1::LocalObjectReference {
+                            name: "imm-cm".to_owned(),
+                        },
+                        ..v1::ConfigMapVolumeSource::default()
+                    })),
+                    ..v1::VolumeSource::default()
+                },
+            },
+            v1::Volume {
+                name: "v-imm-sec".to_owned(),
+                volume_source: v1::VolumeSource {
+                    secret: Some(Box::new(v1::SecretVolumeSource {
+                        secret_name: "imm-sec".to_owned(),
+                        ..v1::SecretVolumeSource::default()
+                    })),
+                    ..v1::VolumeSource::default()
+                },
+            },
+            v1::Volume {
+                name: "v-mut-cm".to_owned(),
+                volume_source: v1::VolumeSource {
+                    config_map: Some(Box::new(v1::ConfigMapVolumeSource {
+                        local_object_reference: v1::LocalObjectReference {
+                            name: "mut-cm".to_owned(),
+                        },
+                        ..v1::ConfigMapVolumeSource::default()
+                    })),
+                    ..v1::VolumeSource::default()
+                },
+            },
+        ];
+        p
+    };
+
+    let mut uids = Vec::new();
+    for i in 0..5 {
+        let created = h.create_pod(&make_pod(&format!("shared-{i}")));
+        uids.push(created.metadata.uid);
+    }
+    wait_until("all 5 pods running", Duration::from_secs(30), || {
+        (0..5).all(|i| {
+            h.pod(&format!("shared-{i}"))
+                .is_some_and(|p| p.status.phase == "Running")
+        })
+    })
+    .await;
+
+    // 5 pods referencing 2 ConfigMaps + 1 Secret deduplicated to 2 CM GETs + 1 Secret GET!
+    assert_eq!(h.api.count(FakeVerb::Get, "configmaps"), 2);
+    assert_eq!(h.api.count(FakeVerb::Get, "secrets"), 1);
+
+    // Advance across 3 full VOLUME_REFRESH cycles (180s = 15 pod-refreshes): 0 extra GETs!
+    tokio::time::sleep(Duration::from_secs(185)).await;
+    assert_eq!(
+        h.api.count(FakeVerb::Get, "configmaps"),
+        2,
+        "immutable + watched mutable ConfigMaps must require 0 polling GETs"
+    );
+    assert_eq!(
+        h.api.count(FakeVerb::Get, "secrets"),
+        1,
+        "immutable Secrets must require 0 polling GETs"
+    );
+
+    // Updating the mutable ConfigMap propagates via the shared watch to all 5 pods with 0 GETs!
+    mut_cm = h.api.get::<v1::ConfigMap>(NS, "mut-cm").expect("mut-cm");
+    mut_cm.data = Some(BTreeMap::from([("mode".to_owned(), "v2".to_owned())]));
+    h.api.force_update(&mut_cm).expect("update mut-cm");
+    wait_until("all 5 pods re-project v2", Duration::from_secs(120), || {
+        uids.iter().all(|uid| {
+            h.vols.plans(uid).is_some_and(|ps| {
+                ps.iter().any(|p| match &p.kind {
+                    VolumeKind::Payload { payload, .. } => {
+                        payload.values().any(|f| f.data == b"v2")
+                    }
+                    _ => false,
+                })
+            })
+        })
+    })
+    .await;
+    assert_eq!(h.api.count(FakeVerb::Get, "configmaps"), 2);
+    h.kubelet.shutdown().await;
+
+    // Part 2: Direct `fetch_volume_sources_cached` verifies:
+    // - immutable ConfigMap/Secret stay cached even after TTL expires (0 GETs)
+    // - periodic refresh (`prev.is_some()`) skips PVC / PV / CSIDriver / VolumeAttachment GETs.
+    let clock: SharedClock = Arc::new(ManualClock::new(base_wall()));
+    let api = Arc::new(FakeApiServer::new(Arc::clone(&clock)));
+    let ctx = RequestContext::new(Identity::node(NODE).expect("id"));
+    let cache = VolumeSourceCache::with_ttl(Duration::from_secs(5));
+
+    api.create(&imm_cm).expect("imm-cm");
+    api.create(&imm_sec).expect("imm-sec");
+
+    let mut driver = CSIDriver::default();
+    driver.metadata.name = "csi.example.com".to_owned();
+    driver.spec = CSIDriverSpec {
+        attach_required: Some(true),
+        ..CSIDriverSpec::default()
+    };
+    api.create(&driver).expect("csidriver");
+
+    let mut pvc = v1::PersistentVolumeClaim::default();
+    pvc.metadata.name = "data".to_owned();
+    pvc.metadata.namespace = NS.to_owned();
+    pvc.spec.volume_name = "pv-data".to_owned();
+    let mut pvc = api.create(&pvc).expect("pvc");
+    pvc.status.phase = "Bound".to_owned();
+    let pvc = api.force_update_status(&pvc).expect("bind pvc");
+
+    let mut pv = v1::PersistentVolume::default();
+    pv.metadata.name = "pv-data".to_owned();
+    pv.spec.claim_ref = Some(Box::new(v1::ObjectReference {
+        namespace: NS.to_owned(),
+        name: "data".to_owned(),
+        uid: pvc.metadata.uid.clone(),
+        ..v1::ObjectReference::default()
+    }));
+    pv.spec.persistent_volume_source.csi = Some(Box::new(v1::CSIPersistentVolumeSource {
+        driver: "csi.example.com".to_owned(),
+        volume_handle: "vol-handle-1".to_owned(),
+        ..v1::CSIPersistentVolumeSource::default()
+    }));
+    api.create(&pv).expect("pv");
+
+    let va_name =
+        rk_volume_binding::volume_attachment_name("vol-handle-1", "csi.example.com", NODE);
+    let mut va = VolumeAttachment::default();
+    va.metadata.name = va_name;
+    va.spec = VolumeAttachmentSpec {
+        attacher: "csi.example.com".to_owned(),
+        node_name: NODE.to_owned(),
+        source: VolumeAttachmentSource {
+            persistent_volume_name: Some("pv-data".to_owned()),
+            inline_volume_spec: None,
+        },
+    };
+    let mut va = api.create(&va).expect("va");
+    va.status.attached = true;
+    api.force_update_status(&va).expect("attach va");
+
+    let mut p = make_pod("csi-pod");
+    p.spec.volumes.retain(|v| v.name != "v-mut-cm");
+    p.spec.volumes.push(v1::Volume {
+        name: "v-pvc".to_owned(),
+        volume_source: v1::VolumeSource {
+            persistent_volume_claim: Some(Box::new(v1::PersistentVolumeClaimVolumeSource {
+                claim_name: "data".to_owned(),
+                read_only: false,
+            })),
+            ..v1::VolumeSource::default()
+        },
+    });
+
+    let first = fetch_volume_sources_cached(&api, &ctx, &p, None, clock.now(), true, &cache)
+        .await
+        .expect("initial fetch");
+    assert_eq!(api.count(FakeVerb::Get, "configmaps"), 1);
+    assert_eq!(api.count(FakeVerb::Get, "secrets"), 1);
+    assert_eq!(api.count(FakeVerb::Get, "persistentvolumeclaims"), 1);
+    assert_eq!(api.count(FakeVerb::Get, "persistentvolumes"), 1);
+    assert_eq!(api.count(FakeVerb::Get, "csidrivers"), 1);
+    assert_eq!(api.count(FakeVerb::Get, "volumeattachments"), 1);
+
+    // Advance well past the 5s TTL and refresh with `prev = Some(&first)`: ZERO GETs!
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    let second =
+        fetch_volume_sources_cached(&api, &ctx, &p, Some(&first), clock.now(), true, &cache)
+            .await
+            .expect("refresh fetch");
+    assert_eq!(second.claims.len(), 1);
+    assert_eq!(api.count(FakeVerb::Get, "configmaps"), 1);
+    assert_eq!(api.count(FakeVerb::Get, "secrets"), 1);
+    assert_eq!(api.count(FakeVerb::Get, "persistentvolumeclaims"), 1);
+    assert_eq!(api.count(FakeVerb::Get, "persistentvolumes"), 1);
+    assert_eq!(api.count(FakeVerb::Get, "csidrivers"), 1);
+    assert_eq!(api.count(FakeVerb::Get, "volumeattachments"), 1);
+}

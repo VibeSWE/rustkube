@@ -341,6 +341,52 @@ pub fn full_name(meta: &ObjectMeta) -> String {
     format!("{}/{}", meta.namespace, meta.name)
 }
 
+/// Writes `s` as an RFC 8259 JSON string literal (including quotes) into `out`.
+pub(crate) fn write_json_str(s: &str, out: &mut Vec<u8>) {
+    out.push(b'"');
+    for b in s.bytes() {
+        match b {
+            b'"' => out.extend_from_slice(b"\\\""),
+            b'\\' => out.extend_from_slice(b"\\\\"),
+            b'\x08' => out.extend_from_slice(b"\\b"),
+            b'\x0c' => out.extend_from_slice(b"\\f"),
+            b'\n' => out.extend_from_slice(b"\\n"),
+            b'\r' => out.extend_from_slice(b"\\r"),
+            b'\t' => out.extend_from_slice(b"\\t"),
+            c if c < 0x20 => {
+                let hex = |n: u8| if n < 10 { b'0' + n } else { b'a' + (n - 10) };
+                out.extend_from_slice(b"\\u00");
+                out.push(hex(c >> 4));
+                out.push(hex(c & 0x0f));
+            }
+            c => out.push(c),
+        }
+    }
+    out.push(b'"');
+}
+
+/// Appends `"<key>":<raw_value>` inside a JSON object buffer ending in `}`.
+pub(crate) fn append_json_field(obj: &mut Vec<u8>, key: &str, raw_value: &[u8]) {
+    if obj.last() != Some(&b'}') {
+        return;
+    }
+    obj.pop();
+    if obj.last() != Some(&b'{') {
+        obj.push(b',');
+    }
+    write_json_str(key, obj);
+    obj.push(b':');
+    obj.extend_from_slice(raw_value);
+    obj.push(b'}');
+}
+
+/// Encodes `m` as compact Kubernetes JSON bytes.
+pub(crate) fn encode_json_bytes<M: Message>(m: &M) -> Result<Vec<u8>, ClientError> {
+    let mut out = Vec::new();
+    rk_wire::encode_json(m, &mut out).map_err(|e| ClientError::codec(e.to_string()))?;
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
