@@ -2790,7 +2790,6 @@ fn golden_manifest_and_digest_decode_fnv() {
 /// Probe: heap allocations of decoding one manifest, one index, one image
 /// config and one stored manifest record (per-pull / per-cache-check path).
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // usize::MAX budgets until the owner pins them
 fn probe_manifest_and_config_decode_allocs() {
     let manifest = golden_manifest_json();
     let index = golden_index_json();
@@ -2804,7 +2803,7 @@ fn probe_manifest_and_config_decode_allocs() {
         [m.is_ok(), i.is_ok(), c.is_ok(), r.is_ok()]
     });
     assert_eq!(ok, [true; 4]);
-    const MANIFEST_DECODE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const MANIFEST_DECODE_ALLOCS_BUDGET: usize = 41;
     assert!(
         n <= MANIFEST_DECODE_ALLOCS_BUDGET,
         "MANIFEST_DECODE_ALLOCS measured {n} ({bytes} B)"
@@ -2966,7 +2965,6 @@ fn golden_layer_unpack_fnv() {
 /// Probe: heap allocation calls and bytes of unpacking the golden layer from
 /// a two-member gzip blob (per-chunk decode path + per-entry path walk).
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // usize::MAX budgets until the owner pins them
 fn probe_gzip_layer_unpack_allocs() {
     let raw = golden_layer_tar();
     let diff_id = Digest::sha256(&raw);
@@ -2983,8 +2981,8 @@ fn probe_gzip_layer_unpack_allocs() {
     });
     drop(std::fs::remove_dir_all(&work));
     assert!(r.is_ok(), "{r:?}");
-    const GZIP_UNPACK_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
-    const GZIP_UNPACK_ALLOC_BYTES_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const GZIP_UNPACK_ALLOCS_BUDGET: usize = 185;
+    const GZIP_UNPACK_ALLOC_BYTES_BUDGET: usize = 188_066;
     assert!(
         n <= GZIP_UNPACK_ALLOCS_BUDGET,
         "GZIP_UNPACK_ALLOCS measured {n} ({bytes} B)"

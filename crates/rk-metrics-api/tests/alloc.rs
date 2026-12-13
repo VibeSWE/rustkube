@@ -4,12 +4,9 @@
 //! plus per-request reads: `Table` rendering and pod-list assembly.
 //!
 //! Counted per thread on a current-thread runtime, so libtest's other
-//! threads never pollute a measurement. The budgets are pinned by the
-//! owner from measured values.
+//! threads never pollute a measurement.
 
-// `absurd_extreme_comparisons`: a budget is `usize::MAX` until the owner
-// pins it from a measurement.
-#![allow(clippy::unwrap_used, clippy::panic, clippy::absurd_extreme_comparisons)]
+#![allow(clippy::unwrap_used, clippy::panic)]
 
 use core::fmt::Write as _;
 use std::alloc::{GlobalAlloc, Layout, System};
@@ -165,7 +162,7 @@ fn parse_allocations_per_scrape() {
         let parsed = parse_resource_metrics(text.as_bytes(), &limits);
         drop(parsed);
     });
-    const PARSE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const PARSE_ALLOCS_BUDGET: usize = 636;
     assert!(n <= PARSE_ALLOCS_BUDGET, "PARSE_ALLOCS measured {n}");
 }
 
@@ -249,7 +246,7 @@ fn steady_state_scrape_round_allocations() {
     assert_eq!(api.scrape_rounds(), ROUNDS);
     assert_eq!(api.tracked(), (1, PODS * PER_POD));
     assert_eq!(api.pods(None).len(), PODS);
-    const SCRAPE_ROUND_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const SCRAPE_ROUND_ALLOCS_BUDGET: usize = 8;
     assert!(
         n <= SCRAPE_ROUND_ALLOCS_BUDGET,
         "SCRAPE_ROUND_ALLOCS measured {n}"
@@ -309,7 +306,7 @@ fn metadata_table_allocations() {
         let pod_table = wire::pod_table(&pods, IncludeObject::Metadata, "meta.k8s.io/v1");
         drop((node_table, pod_table));
     });
-    const TABLE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const TABLE_ALLOCS_BUDGET: usize = 5_896;
     assert!(n <= TABLE_ALLOCS_BUDGET, "TABLE_ALLOCS measured {n}");
 }
 
@@ -356,6 +353,6 @@ fn pod_list_allocations() {
         let pods = api.select_pods(None, Some(inventory.as_slice()), &sel);
         drop(pods);
     });
-    const POD_LIST_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const POD_LIST_ALLOCS_BUDGET: usize = 375;
     assert!(n <= POD_LIST_ALLOCS_BUDGET, "POD_LIST_ALLOCS measured {n}");
 }

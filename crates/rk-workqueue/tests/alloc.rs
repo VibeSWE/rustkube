@@ -106,7 +106,6 @@ fn add_get_done_round(q: &WorkQueue<String>, batch: Vec<String>) -> usize {
 /// Steady-state `add -> try_get -> done` over `KEYS` distinct `String` keys.
 /// Before: 2 key copies per cycle (`dirty` insert + `processing` insert).
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn workqueue_add_get_done_cycle_allocs() {
     let q = WorkQueue::<String>::new();
     let base = keys();
@@ -124,7 +123,7 @@ fn workqueue_add_get_done_cycle_allocs() {
     assert_eq!(popped, KEYS * ROUNDS);
     assert_eq!(q.len(), 0);
     assert_eq!(q.processing_len(), 0);
-    const WORKQUEUE_CYCLE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const WORKQUEUE_CYCLE_ALLOCS_BUDGET: usize = 256;
     assert!(
         n <= WORKQUEUE_CYCLE_ALLOCS_BUDGET,
         "WORKQUEUE_CYCLE_ALLOCS measured {n}"
@@ -154,7 +153,6 @@ fn redirty_round(q: &WorkQueue<String>, first: Vec<String>, second: Vec<String>)
 /// Re-dirty while processing. Before: 5 key copies per key (2 `dirty`
 /// inserts, 2 `processing` inserts, 1 re-enqueue copy in `done`).
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn workqueue_redirty_while_processing_allocs() {
     let q = WorkQueue::<String>::new();
     let base = keys();
@@ -172,7 +170,7 @@ fn workqueue_redirty_while_processing_allocs() {
     assert_eq!(popped, 2 * KEYS * ROUNDS);
     assert_eq!(q.len(), 0);
     assert_eq!(q.processing_len(), 0);
-    const WORKQUEUE_REDIRTY_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const WORKQUEUE_REDIRTY_ALLOCS_BUDGET: usize = 512;
     assert!(
         n <= WORKQUEUE_REDIRTY_ALLOCS_BUDGET,
         "WORKQUEUE_REDIRTY_ALLOCS measured {n}"
@@ -202,24 +200,23 @@ fn repeat_when_allocs(lim: &RateLimiter<String>) -> usize {
 }
 
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn rate_limiter_repeat_when_allocs() {
     let exp =
         RateLimiter::<String>::exponential(Duration::from_millis(5), Duration::from_secs(1_000))
             .unwrap();
     let n = repeat_when_allocs(&exp);
-    const EXP_WHEN_REPEAT_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
-    assert!(
-        n <= EXP_WHEN_REPEAT_ALLOCS_BUDGET,
+    const EXP_WHEN_REPEAT_ALLOCS_BUDGET: usize = 0;
+    assert_eq!(
+        n, EXP_WHEN_REPEAT_ALLOCS_BUDGET,
         "EXP_WHEN_REPEAT_ALLOCS measured {n}"
     );
 
     let fast_slow =
         RateLimiter::<String>::fast_slow(Duration::from_millis(5), Duration::from_secs(10), 4);
     let n = repeat_when_allocs(&fast_slow);
-    const FAST_SLOW_WHEN_REPEAT_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
-    assert!(
-        n <= FAST_SLOW_WHEN_REPEAT_ALLOCS_BUDGET,
+    const FAST_SLOW_WHEN_REPEAT_ALLOCS_BUDGET: usize = 0;
+    assert_eq!(
+        n, FAST_SLOW_WHEN_REPEAT_ALLOCS_BUDGET,
         "FAST_SLOW_WHEN_REPEAT_ALLOCS measured {n}"
     );
 
@@ -227,9 +224,9 @@ fn rate_limiter_repeat_when_allocs() {
     let controller =
         RateLimiter::<String>::default_controller_with_clock(QueueClock::Manual(clock));
     let n = repeat_when_allocs(&controller);
-    const CONTROLLER_WHEN_REPEAT_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
-    assert!(
-        n <= CONTROLLER_WHEN_REPEAT_ALLOCS_BUDGET,
+    const CONTROLLER_WHEN_REPEAT_ALLOCS_BUDGET: usize = 0;
+    assert_eq!(
+        n, CONTROLLER_WHEN_REPEAT_ALLOCS_BUDGET,
         "CONTROLLER_WHEN_REPEAT_ALLOCS measured {n}"
     );
 }
@@ -240,7 +237,6 @@ fn rate_limiter_repeat_when_allocs() {
 /// and is popped and completed. Before per call: 1 key copy per per-item
 /// child record, 1 undo `Vec`, plus the add/get key copies.
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn rate_limited_full_heap_zero_delay_allocs() {
     let clock = ManualClock::paused();
     let limiter = RateLimiter::<String>::max_of(vec![
@@ -285,7 +281,7 @@ fn rate_limited_full_heap_zero_delay_allocs() {
     for k in &base {
         assert_eq!(rlq.num_requeues(k), 2 * ROUNDS);
     }
-    const RATE_LIMITED_FULL_HEAP_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const RATE_LIMITED_FULL_HEAP_ALLOCS_BUDGET: usize = 512;
     assert!(
         n <= RATE_LIMITED_FULL_HEAP_ALLOCS_BUDGET,
         "RATE_LIMITED_FULL_HEAP_ALLOCS measured {n}"

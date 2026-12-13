@@ -8,8 +8,6 @@
 //! Counting is thread-isolated via `const`-initialised native TLS, so
 //! allocations made by libtest's other threads never pollute the measurement.
 //! Every fixture is built BEFORE the counter is armed.
-//!
-//! Budgets are `usize::MAX` until the owner pins them from a measured run.
 
 #![allow(clippy::unwrap_used, clippy::panic, clippy::expect_used)]
 
@@ -129,7 +127,6 @@ fn sar(verb: &str, group: &str, resource: &str, namespace: &str) -> SubjectAcces
 /// Allocations of the hot [`AuthorizerChain`] decision for an RBAC-allowed
 /// request (expected to be zero).
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_chain_decide_allocs() {
     let chain = chain();
     let groups = vec!["system:authenticated".to_owned()];
@@ -150,16 +147,15 @@ fn probe_chain_decide_allocs() {
     let (decision, n) = count_allocs(|| chain.decide(black_box(&attrs)));
     assert_eq!(decision, Decision::Allow);
 
-    const CHAIN_DECIDE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
-    assert!(
-        n <= CHAIN_DECIDE_ALLOCS_BUDGET,
+    const CHAIN_DECIDE_ALLOCS_BUDGET: usize = 0;
+    assert_eq!(
+        n, CHAIN_DECIDE_ALLOCS_BUDGET,
         "CHAIN_DECIDE_ALLOCS measured {n}"
     );
 }
 
 /// Allocations of one allowed `SubjectAccessReview` evaluation.
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_sar_allowed_allocs() {
     let chain = chain();
     drop(
@@ -185,7 +181,7 @@ fn probe_sar_allowed_allocs() {
     let out = out.expect("valid review");
     assert!(out.status.allowed);
 
-    const SAR_ALLOWED_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const SAR_ALLOWED_ALLOCS_BUDGET: usize = 1;
     assert!(
         n <= SAR_ALLOWED_ALLOCS_BUDGET,
         "SAR_ALLOWED_ALLOCS measured {n}"
@@ -195,7 +191,6 @@ fn probe_sar_allowed_allocs() {
 /// Allocations of one denied `SubjectAccessReview` evaluation (no authorizer
 /// has an opinion).
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_sar_denied_allocs() {
     let chain = chain();
     drop(subject_access_review(&chain, sar("get", "", "secrets", "default")).expect("warm-up"));
@@ -206,9 +201,9 @@ fn probe_sar_denied_allocs() {
     assert!(!out.status.allowed);
     assert!(!out.status.denied);
 
-    const SAR_DENIED_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
-    assert!(
-        n <= SAR_DENIED_ALLOCS_BUDGET,
+    const SAR_DENIED_ALLOCS_BUDGET: usize = 0;
+    assert_eq!(
+        n, SAR_DENIED_ALLOCS_BUDGET,
         "SAR_DENIED_ALLOCS measured {n}"
     );
 }

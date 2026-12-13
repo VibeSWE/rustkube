@@ -1515,7 +1515,6 @@ mod tests {
     /// (6 of 9 requests come from subjects holding no grant in scope, 1 from a
     /// granted subject whose rules miss, 2 allow).
     #[test]
-    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn miss_heavy_authorize_prepare_probe() {
         const ROUNDS: usize = 100;
         let s = snapshot();
@@ -1566,8 +1565,6 @@ mod tests {
         }
         let n = PREPARE_CALLS.with(std::cell::Cell::get) - before;
         assert_eq!(allowed, 2 * ROUNDS);
-        const PREPARE_CALLS_BUDGET: usize = usize::MAX; // owner pins after measuring
-        assert!(n <= PREPARE_CALLS_BUDGET, "PREPARE_CALLS measured {n}");
         // Subject-first: only alice's 3 requests (group `readers` holds a
         // cluster grant) prepare request symbols; the 6 grant-less ones never do.
         assert_eq!(n, 3 * ROUNDS, "PREPARE_CALLS measured {n}");

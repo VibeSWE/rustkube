@@ -3,17 +3,8 @@
 //! an insignificant Pod `UPDATE` (`POD_UPDATE_PSA_BUDGET`), and one admission
 //! CEL evaluation — activation build plus a variable-referencing expression
 //! (`CEL_EVAL_BUDGET`).
-//!
-//! Every probe measures the code as it stands; budgets are `usize::MAX`
-//! until the owner pins them from a measured run.
 
-#![allow(
-    clippy::unwrap_used,
-    clippy::panic,
-    clippy::absurd_extreme_comparisons,
-    missing_docs,
-    unreachable_pub
-)]
+#![allow(clippy::unwrap_used, clippy::panic, missing_docs, unreachable_pub)]
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -185,7 +176,7 @@ fn pod_create_chain_allocations() {
     });
     let outcome = admitted.unwrap().unwrap();
     assert!(!outcome.warnings.is_empty(), "restricted warn must fire");
-    const POD_CREATE_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const POD_CREATE_BUDGET: usize = 293;
     assert!(n <= POD_CREATE_BUDGET, "POD_CREATE measured {n}");
 }
 
@@ -214,7 +205,7 @@ fn pod_update_psa_allocations() {
     });
     let res = res.unwrap().unwrap();
     assert!(res.warnings.is_empty() && res.audit_annotations.is_empty());
-    const POD_UPDATE_PSA_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const POD_UPDATE_PSA_BUDGET: usize = 2;
     assert!(n <= POD_UPDATE_PSA_BUDGET, "POD_UPDATE_PSA measured {n}");
 }
 
@@ -258,6 +249,6 @@ fn cel_eval_allocations() {
         allowed = Some(ev.eval_bool(&expr));
     });
     assert!(allowed.unwrap().unwrap());
-    const CEL_EVAL_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const CEL_EVAL_BUDGET: usize = 78;
     assert!(n <= CEL_EVAL_BUDGET, "CEL_EVAL measured {n}");
 }

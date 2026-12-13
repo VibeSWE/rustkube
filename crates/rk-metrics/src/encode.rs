@@ -1087,7 +1087,6 @@ mod tests {
     /// Measurement probe: scratch-capacity checks per rendered line (rounded up), over
     /// both exposition formats.
     #[test]
-    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn push_ascii_capacity_checks_per_line_probe() {
         let mut encoder = MetricsEncoder::new();
         let mut out = String::with_capacity(16 * 1024);
@@ -1104,7 +1103,7 @@ mod tests {
             lines += out.bytes().filter(|&b| b == b'\n').count();
         }
         let n = checks.div_ceil(lines);
-        const PUSH_ASCII_CHECKS_PER_LINE_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const PUSH_ASCII_CHECKS_PER_LINE_BUDGET: usize = 1;
         assert!(
             n <= PUSH_ASCII_CHECKS_PER_LINE_BUDGET,
             "PUSH_ASCII_CHECKS_PER_LINE measured {n} ({checks} checks / {lines} lines)"

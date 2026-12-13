@@ -2976,7 +2976,6 @@ fn list_page_counted_opts_inclusive_and_unleased() {
 /// (1000 keys, 500 newer history deltas). Rebuilding the overlay on every page
 /// costs about `pages x history`; a lease-cached overlay about `history`.
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_historical_pagination_overlay_deltas_visited() {
     let s = MvccCacher::new();
     for i in 0..1000 {
@@ -3019,7 +3018,7 @@ fn probe_historical_pagination_overlay_deltas_visited() {
         "values as of `at`"
     );
     let n = usize::try_from(visited() - base).unwrap();
-    const OVERLAY_DELTAS_VISITED_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const OVERLAY_DELTAS_VISITED_BUDGET: usize = 500;
     assert!(
         n <= OVERLAY_DELTAS_VISITED_BUDGET,
         "OVERLAY_DELTAS_VISITED measured {n}"
@@ -3228,7 +3227,6 @@ fn cached_overlay_pagination_matches_brute_force_under_interleaved_writes() {
 /// compared by `expire` while 1024 continuations (16 rounds over 64 live leases,
 /// none due) are served. A full scan per lease/renew costs `2 x 64` per page.
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn probe_pin_table_expire_examined() {
     let (s, clock) = manual_store(MvccConfig {
         pin_capacity: 64,
@@ -3258,9 +3256,9 @@ fn probe_pin_table_expire_examined() {
     }
     let n = examined() - base;
     assert_eq!(s.stats().pins, 64, "no lease expired or was evicted");
-    const PIN_EXPIRE_EXAMINED_BUDGET: usize = usize::MAX; // owner pins after measuring
-    assert!(
-        n <= PIN_EXPIRE_EXAMINED_BUDGET,
+    const PIN_EXPIRE_EXAMINED_BUDGET: usize = 0;
+    assert_eq!(
+        n, PIN_EXPIRE_EXAMINED_BUDGET,
         "PIN_EXPIRE_EXAMINED measured {n}"
     );
 }

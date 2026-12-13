@@ -575,14 +575,13 @@ fn batch_labels_are_stable() {
 /// Allocation probe: one `pack_ops_into_batches` call over 1000 small ops
 /// (500 delete+add cutover pairs, no element chunking).
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn alloc_probe_pack_ops_1000() {
     let ops: Vec<NftOp> = (0..500).flat_map(|i| cutover_group(i).ops).collect();
     assert_eq!(ops.len(), 1000);
     let (n, batches) = count_allocs(|| pack_ops_into_batches(ops, 64 * 1024));
     let batches = batches.unwrap();
     assert_eq!(batches.iter().map(NftTransaction::len).sum::<usize>(), 1000);
-    const PACK_OPS_1000_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const PACK_OPS_1000_ALLOCS_BUDGET: usize = 2_007;
     assert!(
         n <= PACK_OPS_1000_ALLOCS_BUDGET,
         "PACK_OPS_1000_ALLOCS measured {n}"
@@ -592,12 +591,11 @@ fn alloc_probe_pack_ops_1000() {
 /// Allocation probe: one `split_transaction_into_batches` call (borrowed input)
 /// over the chunk-heavy fixture at a 16 KiB datagram limit.
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn alloc_probe_split_transaction() {
     let txn = chunked_txn();
     let (n, batches) = count_allocs(|| split_transaction_into_batches(&txn, 16 * 1024));
     assert!(batches.unwrap().len() > 1);
-    const SPLIT_TXN_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const SPLIT_TXN_ALLOCS_BUDGET: usize = 2_685;
     assert!(
         n <= SPLIT_TXN_ALLOCS_BUDGET,
         "SPLIT_TXN_ALLOCS measured {n}"
@@ -608,12 +606,11 @@ fn alloc_probe_split_transaction() {
 /// owned `pack_ops_into_batches` call over the chunk-heavy fixture at a 16 KiB
 /// datagram limit, where element-list chunking dominates the work.
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn alloc_probe_normalize_ops() {
     let ops = chunked_txn().ops;
     let (n, batches) = count_allocs(|| pack_ops_into_batches(ops, 16 * 1024));
     assert!(batches.unwrap().len() > 1);
-    const NORMALIZE_OPS_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const NORMALIZE_OPS_ALLOCS_BUDGET: usize = 57;
     assert!(
         n <= NORMALIZE_OPS_ALLOCS_BUDGET,
         "NORMALIZE_OPS_ALLOCS measured {n}"

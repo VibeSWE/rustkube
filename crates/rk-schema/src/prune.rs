@@ -542,7 +542,6 @@ mod tests {
     }"#;
 
     #[test]
-    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn decode_path_tracking_alloc_probe() {
         let schema = CompiledSchema::from_json_str(PROBE_SCHEMA).expect("compile");
         let before = PATH_TRACK_ALLOCS.with(core::cell::Cell::get);
@@ -553,7 +552,7 @@ mod tests {
             .with(core::cell::Cell::get)
             .saturating_sub(before);
         assert!(!res.warnings.is_empty());
-        const DECODE_PATH_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const DECODE_PATH_ALLOCS_BUDGET: usize = 2;
         assert!(
             n <= DECODE_PATH_ALLOCS_BUDGET,
             "DECODE_PATH_ALLOCS measured {n}"

@@ -311,7 +311,6 @@ fn steady_pod_and_input() -> (v1::Pod, PodStatusInput) {
 /// Probe: allocations to produce the `PodStatus` of an unchanged pod with
 /// the full [`compute_pod_status`] (the pre-memo per-sync cost).
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn unchanged_pod_full_status_compute_allocations() {
     let (pod, input) = steady_pod_and_input();
     let later = SystemTime::UNIX_EPOCH + Duration::from_secs(60);
@@ -321,7 +320,7 @@ fn unchanged_pod_full_status_compute_allocations() {
     let (n, _bytes) = disarm();
 
     assert!(!status_differs(&status, &pod.status), "steady state");
-    const UNCHANGED_POD_FULL_COMPUTE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const UNCHANGED_POD_FULL_COMPUTE_ALLOCS_BUDGET: usize = 73;
     assert!(
         n <= UNCHANGED_POD_FULL_COMPUTE_ALLOCS_BUDGET,
         "UNCHANGED_POD_FULL_COMPUTE_ALLOCS measured {n}"
@@ -332,7 +331,6 @@ fn unchanged_pod_full_status_compute_allocations() {
 /// the worker's [`PodStatusMemo`] (skip path: one clone of the cached
 /// status, no recomputation).
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn unchanged_pod_memo_status_allocations() {
     let (pod, input) = steady_pod_and_input();
     let pod = Arc::new(Typed(pod));
@@ -351,7 +349,7 @@ fn unchanged_pod_memo_status_allocations() {
         format!("{:?}", compute_pod_status(&pod, &input, later)),
     );
     assert!(!status_differs(&status, &first));
-    const UNCHANGED_POD_MEMO_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const UNCHANGED_POD_MEMO_ALLOCS_BUDGET: usize = 38;
     assert!(
         n <= UNCHANGED_POD_MEMO_ALLOCS_BUDGET,
         "UNCHANGED_POD_MEMO_ALLOCS measured {n}"

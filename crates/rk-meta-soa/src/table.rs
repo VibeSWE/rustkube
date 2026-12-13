@@ -1413,7 +1413,6 @@ mod tests {
     /// Perf probe: key `eq` + `cmp` + `hash` calls made by the production
     /// [`ObjectIndex`] map type for 10k point lookups over a 10k-row index.
     #[test]
-    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn probe_index_key_ops_10k_lookups() {
         let mut syms = SymbolTable::new();
         let keys = probe_keys(&mut syms);
@@ -1430,7 +1429,7 @@ mod tests {
         }
         let n = key_ops() - before;
         assert_eq!(found, 10_000);
-        const META_INDEX_KEY_OPS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const META_INDEX_KEY_OPS_BUDGET: usize = 20_066;
         assert!(
             n <= META_INDEX_KEY_OPS_BUDGET,
             "META_INDEX_KEY_OPS measured {n}"
@@ -1440,7 +1439,6 @@ mod tests {
     /// Perf probe: [`HotMetaTable::memory_bytes`] for 10k rows (10 namespaces, one
     /// shared label set).
     #[test]
-    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn probe_memory_bytes_10k_rows() {
         let mut syms = SymbolTable::new();
         let mut t = HotMetaTable::new();
@@ -1461,7 +1459,7 @@ mod tests {
         }
         assert_eq!(t.len(), 10_000);
         let n = t.memory_bytes();
-        const META_TABLE_MEMORY_BYTES_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const META_TABLE_MEMORY_BYTES_BUDGET: usize = 1_654_992;
         assert!(
             n <= META_TABLE_MEMORY_BYTES_BUDGET,
             "META_TABLE_MEMORY_BYTES measured {n}"

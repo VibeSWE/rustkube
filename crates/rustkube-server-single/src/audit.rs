@@ -1928,9 +1928,8 @@ mod tests {
     /// the `--audit-log` file (measured on this thread only), and the file holds
     /// exactly one `to_json_line()` + `\n` per record, in ring order.
     #[test]
-    #[allow(clippy::absurd_extreme_comparisons)] // usize::MAX budgets until the owner pins them
     fn audit_log_write_syscalls_probe() {
-        const AUDIT_LOG_WRITE_SYSCALLS_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const AUDIT_LOG_WRITE_SYSCALLS_BUDGET: usize = 8;
         const LINES: u16 = 8;
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("audit.log");

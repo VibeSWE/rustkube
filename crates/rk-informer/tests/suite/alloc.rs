@@ -301,13 +301,12 @@ async fn watch_upsert_probe(objects: usize, events: usize) -> (usize, usize) {
 /// Probe: heap bytes per watch upsert into a 4096-object namespace while a
 /// snapshot is held (copy-on-write namespace bucket cost).
 #[tokio::test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 async fn watch_upsert_bytes_per_event_probe() {
     const OBJECTS: usize = 4096;
     const EVENTS: usize = 256;
     let (_allocs, bytes) = watch_upsert_probe(OBJECTS, EVENTS).await;
     let n = bytes / EVENTS;
-    const WATCH_UPSERT_BYTES_PER_EVENT_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const WATCH_UPSERT_BYTES_PER_EVENT_BUDGET: usize = 3_147;
     assert!(
         n <= WATCH_UPSERT_BYTES_PER_EVENT_BUDGET,
         "WATCH_UPSERT_BYTES_PER_EVENT measured {n}"
@@ -318,12 +317,11 @@ async fn watch_upsert_bytes_per_event_probe() {
 /// (16-object) namespace, where per-event fixed costs such as the
 /// `resourceVersion` handle dominate.
 #[tokio::test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 async fn watch_upsert_allocs_probe() {
     const OBJECTS: usize = 16;
     const EVENTS: usize = 256;
     let (n, _bytes) = watch_upsert_probe(OBJECTS, EVENTS).await;
-    const WATCH_UPSERT_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const WATCH_UPSERT_ALLOCS_BUDGET: usize = 3_584;
     assert!(
         n <= WATCH_UPSERT_ALLOCS_BUDGET,
         "WATCH_UPSERT_ALLOCS measured {n}"
@@ -333,7 +331,6 @@ async fn watch_upsert_allocs_probe() {
 /// Probe: heap bytes for a full `410 Gone` relist of 1000 objects with NO
 /// secondary index registered.
 #[tokio::test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 async fn relist_no_index_bytes_probe() {
     const N: usize = 1000;
     let mock = MockClient::new();
@@ -389,7 +386,7 @@ async fn relist_no_index_bytes_probe() {
     shutdown.shutdown();
     handle.await.unwrap().unwrap();
     drop(w2_tx);
-    const RELIST_NO_INDEX_BYTES_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const RELIST_NO_INDEX_BYTES_BUDGET: usize = 2_457_838;
     assert!(
         n <= RELIST_NO_INDEX_BYTES_BUDGET,
         "RELIST_NO_INDEX_BYTES measured {n}"
@@ -399,7 +396,6 @@ async fn relist_no_index_bytes_probe() {
 /// Probe: allocation count of one `list_by_selector` call returning 512 of
 /// 1024 objects.
 #[tokio::test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 async fn selector_list_allocs_probe() {
     const N: usize = 1024;
     let mock = MockClient::new();
@@ -435,7 +431,7 @@ async fn selector_list_allocs_probe() {
     shutdown.shutdown();
     handle.await.unwrap().unwrap();
     drop(w_tx);
-    const SELECTOR_LIST_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const SELECTOR_LIST_ALLOCS_BUDGET: usize = 17;
     assert!(
         n <= SELECTOR_LIST_ALLOCS_BUDGET,
         "SELECTOR_LIST_ALLOCS measured {n}"

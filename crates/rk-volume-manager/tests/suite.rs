@@ -4092,7 +4092,6 @@ mod alloc_probe {
     /// Probe: allocations of one full `/proc/self/mountinfo` parse (done
     /// for every built-in teardown, unpublish, unstage and hold re-scan).
     #[test]
-    #[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
     fn mountinfo_parse_alloc_probe() {
         const LINES: usize = 512;
         let raw = mountinfo_fixture(LINES);
@@ -4108,12 +4107,12 @@ mod alloc_probe {
         assert_eq!(table.entries()[1].mount_options, "rw,noatime");
         drop(table);
 
-        const MOUNTINFO_PARSE_ALLOC_BYTES_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const MOUNTINFO_PARSE_ALLOC_BYTES_BUDGET: usize = 270_897;
         assert!(
             bytes <= MOUNTINFO_PARSE_ALLOC_BYTES_BUDGET,
             "MOUNTINFO_PARSE_ALLOC_BYTES measured {bytes}"
         );
-        const MOUNTINFO_PARSE_ALLOC_BUDGET: usize = usize::MAX; // owner pins after measuring
+        const MOUNTINFO_PARSE_ALLOC_BUDGET: usize = 4_147;
         assert!(
             calls <= MOUNTINFO_PARSE_ALLOC_BUDGET,
             "MOUNTINFO_PARSE_ALLOC measured {calls}"

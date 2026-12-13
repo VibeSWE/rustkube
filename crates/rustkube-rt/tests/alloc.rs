@@ -186,8 +186,6 @@ fn pump_log(
 
 /// Probe: allocations of the steady-state CRI log write path (64 lines plus an
 /// unterminated tail per read, both streams, no rotation).
-// Until the owner pins the budget it is `usize::MAX` (an always-true comparison).
-#[allow(clippy::absurd_extreme_comparisons)]
 fn crilog_write_path_allocs() {
     const ROUNDS: u64 = 128;
     let dir = std::env::temp_dir().join(format!("rk-alloc-crilog-{}", std::process::id()));
@@ -217,9 +215,9 @@ fn crilog_write_path_allocs() {
     println!("RK alloc crilog_write_path allocs={n} rounds={ROUNDS} records_per_round=128");
     drop(log);
     drop(std::fs::remove_dir_all(&dir));
-    const CRILOG_WRITE_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
-    assert!(
-        n <= CRILOG_WRITE_ALLOCS_BUDGET,
+    const CRILOG_WRITE_ALLOCS_BUDGET: usize = 0;
+    assert_eq!(
+        n, CRILOG_WRITE_ALLOCS_BUDGET,
         "CRILOG_WRITE_ALLOCS measured {n}"
     );
 }

@@ -215,7 +215,6 @@ fn golden_map_event_fnv() {
 /// Probe: heap allocations of mapping 64 steady-state container
 /// started / exited events with known owners.
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // usize::MAX budgets until the owner pins them
 fn probe_map_event_allocs() {
     let _serial = serial();
     let mut owners = HashMap::new();
@@ -244,7 +243,7 @@ fn probe_map_event_allocs() {
     }
     let (n, bytes) = disarm();
     assert_eq!(mapped, 64);
-    const MAP_EVENT_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const MAP_EVENT_ALLOCS_BUDGET: usize = 128;
     assert!(
         n <= MAP_EVENT_ALLOCS_BUDGET,
         "MAP_EVENT_ALLOCS measured {n} ({bytes} B)"
@@ -448,7 +447,6 @@ fn golden_relist_fnv() {
 /// fake server constant) of one steady-state `list_sandboxes` plus one
 /// `list_containers` over the fixtures.
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // usize::MAX budgets until the owner pins them
 fn probe_relist_allocs() {
     let _serial = serial();
     let (dir, rt) = relist_setup("probe");
@@ -475,7 +473,7 @@ fn probe_relist_allocs() {
     drop(rt);
     std::fs::remove_dir_all(&dir).ok();
     assert_eq!((s.ok(), c.ok()), (Some(4), Some(5)));
-    const RELIST_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const RELIST_ALLOCS_BUDGET: usize = 74;
     assert!(
         n <= RELIST_ALLOCS_BUDGET,
         "RELIST_ALLOCS measured {n} ({bytes} B)"

@@ -716,22 +716,26 @@ impl LogicalLine {
         } else {
             None
         };
-        let ts_cap = match ts {
-            Some(t) if t.offset_minutes == 0 => 31,
-            Some(_) => 36,
-            None => 0,
-        };
-        let mut out =
-            Vec::with_capacity(self.payload.len() + usize::from(self.trailing_newline) + ts_cap);
-        if let Some(t) = ts {
-            t.write_rfc3339_nano_fixed(&mut out);
-            out.push(b' ');
-        }
+        let mut out = Self::format_buffer(ts, self.payload.len(), self.trailing_newline);
         out.extend_from_slice(&self.payload);
         if self.trailing_newline {
             out.push(b'\n');
         }
         Bytes::from(out)
+    }
+
+    fn format_buffer(ts: Option<Timestamp>, len: usize, newline: bool) -> Vec<u8> {
+        let ts_cap = match ts {
+            Some(t) if t.offset_minutes == 0 => 31,
+            Some(_) => 36,
+            None => 0,
+        };
+        let mut out = Vec::with_capacity(len + usize::from(newline) + ts_cap);
+        if let Some(t) = ts {
+            t.write_rfc3339_nano_fixed(&mut out);
+            out.push(b' ');
+        }
+        out
     }
 
     /// [`Self::format_bytes`] by value, byte-identical. When no timestamp prefix is due
@@ -782,11 +786,17 @@ pub struct CriAssembler {
     stdout: Option<PartialBuf>,
     stderr: Option<PartialBuf>,
     max_line_bytes: usize,
-    /// Copy each record's raw timestamp token into [`LogicalLine::timestamp`]. Only
-    /// [`LogFollower`]'s own assembler turns it off: the follower filters and formats by
-    /// the parsed [`Timestamp`] alone, so the copy would be one `String` per line spent on
-    /// a field nobody reads.
-    keep_raw_timestamps: bool,
+    timestamps: TimestampMode,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TimestampMode {
+    /// Public assemblers preserve the exact timestamp token.
+    Raw,
+    /// Followers only need the parsed value for filtering and formatting.
+    Parsed,
+    /// Timestamped followers can build complete records directly in the output buffer.
+    Prefix,
 }
 
 impl Default for CriAssembler {
@@ -803,19 +813,18 @@ impl CriAssembler {
             stdout: None,
             stderr: None,
             max_line_bytes: MAX_LINE_BYTES,
-            keep_raw_timestamps: true,
+            timestamps: TimestampMode::Raw,
         }
     }
 
-    /// [`Self::new`] for [`LogFollower`]: the same lines, bytes and order, but every
-    /// emitted [`LogicalLine::timestamp`] carries an empty raw token (no per-line
-    /// `String`); the parsed [`Timestamp`] is unchanged.
-    const fn without_raw_timestamps() -> Self {
+    fn for_follower(prefix: bool) -> Self {
         Self {
-            stdout: None,
-            stderr: None,
-            max_line_bytes: MAX_LINE_BYTES,
-            keep_raw_timestamps: false,
+            timestamps: if prefix {
+                TimestampMode::Prefix
+            } else {
+                TimestampMode::Parsed
+            },
+            ..Self::new()
         }
     }
 
@@ -831,7 +840,7 @@ impl CriAssembler {
             stdout: None,
             stderr: None,
             max_line_bytes: max_line_bytes.max(1),
-            keep_raw_timestamps: true,
+            timestamps: TimestampMode::Raw,
         }
     }
 
@@ -903,7 +912,7 @@ impl CriAssembler {
 
     fn push_cri(&mut self, rec: CriRecordBytes<'_>, out: &mut Vec<LogicalLine>) {
         let cap = self.max_line_bytes;
-        let keep_raw = self.keep_raw_timestamps;
+        let keep_raw = self.timestamps == TimestampMode::Raw;
         let slot = match rec.stream {
             CriStream::Stdout => &mut self.stdout,
             CriStream::Stderr => &mut self.stderr,
@@ -943,6 +952,23 @@ impl CriAssembler {
                 }
             }
             CriTag::Full => {
+                // Only a standalone, unsplit record is guaranteed to own its prefix.
+                // Keep the parsed timestamp for cutoff checks and mark the prefix emitted.
+                if self.timestamps == TimestampMode::Prefix
+                    && slot.is_none()
+                    && rec.message.len() <= cap
+                {
+                    let mut payload =
+                        LogicalLine::format_buffer(Some(rec.timestamp), rec.message.len(), true);
+                    payload.extend_from_slice(rec.message);
+                    out.push(LogicalLine {
+                        timestamp: Some((rec.timestamp, String::new())),
+                        payload,
+                        emit_timestamp: false,
+                        trailing_newline: true,
+                    });
+                    return;
+                }
                 let (ts, raw_ts, mut emitted_prefix, mut data) = match slot.take() {
                     Some(p) => (p.timestamp, p.raw_timestamp, p.emitted_prefix, p.data),
                     None => (
@@ -1738,7 +1764,7 @@ impl LogFollower {
             raw_buf: Vec::new(),
             raw_overflow: None,
             pending_cr: false,
-            assembler: CriAssembler::without_raw_timestamps(),
+            assembler: CriAssembler::for_follower(opts.timestamps && cutoff.is_none()),
             opts,
             max_tail_bytes: max_tail_bytes.max(1),
             cutoff,
@@ -3561,7 +3587,7 @@ mod tests {
             b"2026-01-01T00:00:04Z stdout P dangling\n",
         ];
         let mut public = CriAssembler::with_max_line_bytes(16);
-        let mut follower = CriAssembler::without_raw_timestamps();
+        let mut follower = CriAssembler::for_follower(false);
         follower.max_line_bytes = 16;
         let (mut a, mut b) = (Vec::new(), Vec::new());
         for line in physical {
@@ -3585,6 +3611,36 @@ mod tests {
             }
             for include in [false, true] {
                 assert_eq!(x.format_bytes(include), y.format_bytes(include));
+            }
+        }
+    }
+
+    #[test]
+    fn timestamped_follower_reuses_whole_records_and_matches_public_format() {
+        let mut public = CriAssembler::with_max_line_bytes(8);
+        let mut follower = CriAssembler::for_follower(true);
+        follower.max_line_bytes = 8;
+        let mut expected = Vec::new();
+        let mut actual = Vec::new();
+        for raw in [
+            &b"2026-01-02T03:04:05Z stdout F abcdefgh\n"[..],
+            b"2026-01-02T03:04:06.1+05:30 stderr F \n",
+            b"2026-01-02T03:04:07Z stdout P part\n",
+            b"2026-01-02T03:04:08Z stderr F \xff\r\n",
+            b"2026-01-02T03:04:09Z stdout F end\n",
+            b"2026-01-02T03:04:10Z stdout F oversized\n",
+            b"plain\n",
+        ] {
+            public.push_line(raw, &mut expected);
+            follower.push_line(raw, &mut actual);
+        }
+        assert_eq!(actual.len(), expected.len());
+        for (i, (line, reference)) in actual.into_iter().zip(expected).enumerate() {
+            let ptr = line.payload.as_ptr();
+            let bytes = line.into_bytes(true);
+            assert_eq!(bytes, reference.format_bytes(true));
+            if i < 3 {
+                assert_eq!(bytes.as_ptr(), ptr, "whole record {i} was copied");
             }
         }
     }
