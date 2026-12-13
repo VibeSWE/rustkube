@@ -148,11 +148,16 @@ impl WorkerCatalogCache {
     }
 
     #[inline]
-    fn current(&mut self, handle: &CatalogHandle) -> &DnsCatalog {
+    fn refresh(&mut self, handle: &CatalogHandle) {
         let live_gen = handle.generation();
         if live_gen != self.generation {
             self.reload(handle, live_gen);
         }
+    }
+
+    #[inline]
+    fn current(&mut self, handle: &CatalogHandle) -> &DnsCatalog {
+        self.refresh(handle);
         &self.catalog
     }
 
@@ -1262,12 +1267,18 @@ fn run_udp_worker(socket: &UdpSocket, ctx: &WorkerCtx, fwd_pool: Option<&UdpForw
 
     while !ctx.shutdown.load(Ordering::Acquire) {
         let received = match slab.recv_batch(socket) {
-            Ok(0) => continue,
+            Ok(0) => {
+                // Idle poll timeout: refresh so an idle UDP worker never pins a
+                // stale `Arc<DnsCatalog>` longer than one poll interval.
+                cache.refresh(&ctx.catalog);
+                continue;
+            }
             Ok(n) => n,
             Err(_) => {
                 if ctx.shutdown.load(Ordering::Acquire) {
                     break;
                 }
+                cache.refresh(&ctx.catalog);
                 continue;
             }
         };
@@ -1341,6 +1352,9 @@ fn run_udp_worker(socket: &UdpSocket, ctx: &WorkerCtx, fwd_pool: Option<&UdpForw
         if tx_count > 0 {
             drop(slab.send_batch(socket, tx_count));
         }
+        // Release any catalog superseded during batch processing immediately
+        // before returning to block in `recv_batch`.
+        cache.refresh(&ctx.catalog);
     }
 }
 
@@ -1488,7 +1502,6 @@ fn reset_tcp_worker_buffers(
 }
 
 fn run_tcp_pool_worker(queue: &BoundedQueue<TcpStream>, ctx: &WorkerCtx) {
-    let mut cache = WorkerCatalogCache::new(&ctx.catalog);
     let mut forwarder = UpstreamForwarder::new_tcp();
     let mut rx_buf = ScratchBuf::with_capacity(2048);
     let mut tx_buf = ScratchBuf::with_capacity(TCP_RETAIN_BYTES);
@@ -1504,7 +1517,6 @@ fn run_tcp_pool_worker(queue: &BoundedQueue<TcpStream>, ctx: &WorkerCtx) {
         drop(stream.set_nodelay(true));
         serve_tcp_connection(
             &mut stream,
-            &mut cache,
             ctx,
             &mut forwarder,
             &mut rx_buf,
@@ -1517,7 +1529,6 @@ fn run_tcp_pool_worker(queue: &BoundedQueue<TcpStream>, ctx: &WorkerCtx) {
 
 fn serve_tcp_connection(
     stream: &mut TcpStream,
-    cache: &mut WorkerCatalogCache,
     ctx: &WorkerCtx,
     forwarder: &mut UpstreamForwarder,
     rx_buf: &mut ScratchBuf,
@@ -1546,9 +1557,10 @@ fn serve_tcp_connection(
         }
         ctx.stats.tcp_queries.fetch_add(1, Ordering::Relaxed);
 
-        // Refresh catalog generation on every framed TCP request so persistent
-        // connections immediately observe live atomic catalog swaps.
-        let catalog = cache.current(&ctx.catalog);
+        // Load the live catalog per framed TCP request and drop the `Arc` right
+        // after resolution so neither idle TCP pool workers nor idle persistent
+        // connections pin stale `Arc<DnsCatalog>` snapshots across swaps.
+        let catalog = ctx.catalog.load();
 
         // Start in the steady-state 4 KiB buffer (covers >99.9% of TCP DNS
         // replies with zero reallocation); only grow transiently to 65,535 B
@@ -1574,6 +1586,7 @@ fn serve_tcp_connection(
             }
             other => other,
         };
+        drop(catalog);
 
         let resp_len = match outcome {
             ResolveOutcome::Responded { len, rcode, flags } => {
@@ -1886,5 +1899,115 @@ mod tests {
         assert!(tcp_hdr.is_response());
         assert_eq!(tcp_hdr.rcode_low4(), Rcode::SERVFAIL);
         assert_eq!(ctx.stats.upstream_errors.load(Ordering::Relaxed), 1);
+    }
+
+    fn build_single_svc_catalog(svc_name: &str, ip: Ipv4Addr) -> Arc<DnsCatalog> {
+        let mut b = crate::catalog::CatalogBuilder::new();
+        b.add_service(crate::catalog::ServiceRecord::cluster_ip(
+            "default",
+            svc_name,
+            vec![IpAddr::V4(ip)],
+            vec![],
+        ));
+        Arc::new(b.build().expect("catalog builds"))
+    }
+
+    fn encode_a_query(id: u16, fqdn: &str) -> Vec<u8> {
+        let qname = WireName::from_dotted(fqdn).expect("valid qname");
+        let mut buf = vec![0u8; 128];
+        let n = encode_query(
+            id,
+            &qname,
+            RecordType::A,
+            DnsClass::IN,
+            Some(MAX_EDNS_UDP_PAYLOAD_U16),
+            &mut buf,
+        )
+        .expect("encode query");
+        buf.truncate(n);
+        buf
+    }
+
+    fn send_tcp_frame_and_check_noerror(stream: &mut TcpStream, query: &[u8]) {
+        let len_u16 = u16::try_from(query.len()).expect("query fits u16");
+        stream
+            .write_all(&len_u16.to_be_bytes())
+            .expect("write tcp len");
+        stream.write_all(query).expect("write tcp body");
+        let mut hdr_len = [0u8; 2];
+        stream.read_exact(&mut hdr_len).expect("read tcp resp len");
+        let mut body = vec![0u8; usize::from(u16::from_be_bytes(hdr_len))];
+        stream.read_exact(&mut body).expect("read tcp resp body");
+        let hdr = DnsHeader::parse(&body).expect("valid tcp dns header");
+        assert_eq!(hdr.rcode_low4(), Rcode::NOERROR);
+    }
+
+    fn wait_weak_dropped(weak: &std::sync::Weak<DnsCatalog>, timeout: Duration) -> bool {
+        let deadline = Instant::now() + timeout;
+        while Instant::now() < deadline {
+            if weak.upgrade().is_none() {
+                return true;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        weak.upgrade().is_none()
+    }
+
+    #[test]
+    fn idle_udp_and_tcp_workers_release_stale_catalog_after_swap() {
+        let cat1 = build_single_svc_catalog("svc-v1", Ipv4Addr::new(10, 96, 1, 1));
+        let weak1 = Arc::downgrade(&cat1);
+
+        let mut cfg = DnsServerConfig::new(SocketAddr::from(([127, 0, 0, 1], 0)));
+        cfg.tcp_bind = Some(SocketAddr::from(([127, 0, 0, 1], 0)));
+        cfg.socket_poll_timeout = Duration::from_millis(25);
+        let server = DnsServer::start(cfg, cat1).expect("start dns server");
+
+        let q1 = encode_a_query(0x1001, "svc-v1.default.svc.cluster.local");
+
+        // Warm up the UDP worker on cat1.
+        let udp_client = UdpSocket::bind("127.0.0.1:0").expect("bind udp client");
+        udp_client
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .expect("set udp client timeout");
+        udp_client
+            .send_to(&q1, server.udp_local_addr())
+            .expect("send udp query");
+        let mut udp_resp = [0u8; MAX_EDNS_UDP_PAYLOAD];
+        let (n, _) = udp_client.recv_from(&mut udp_resp).expect("recv udp resp");
+        let udp_hdr = DnsHeader::parse(udp_resp.get(..n).expect("udp slice")).expect("udp header");
+        assert_eq!(udp_hdr.rcode_low4(), Rcode::NOERROR);
+
+        // Warm up a TCP pool worker (short-lived) and keep a persistent TCP
+        // connection open and idle across the upcoming catalog swap.
+        let tcp_addr = server.tcp_local_addr().expect("tcp enabled");
+        {
+            let mut short_tcp = TcpStream::connect(tcp_addr).expect("connect short tcp");
+            send_tcp_frame_and_check_noerror(&mut short_tcp, &q1);
+        }
+        let mut idle_persistent_tcp = TcpStream::connect(tcp_addr).expect("connect persistent tcp");
+        send_tcp_frame_and_check_noerror(&mut idle_persistent_tcp, &q1);
+
+        // Swap cat1 -> cat2 with zero subsequent queries; all idle workers
+        // (4 TCP workers + 1 idle persistent TCP conn + 1 idle UDP worker) must
+        // drop every strong reference to cat1 within a couple poll timeouts.
+        let cat2 = build_single_svc_catalog("svc-v2", Ipv4Addr::new(10, 96, 2, 2));
+        let weak2 = Arc::downgrade(&cat2);
+        server.swap_catalog(cat2);
+        assert!(
+            wait_weak_dropped(&weak1, Duration::from_secs(2)),
+            "stale cat1 Arc remained pinned by an idle worker after swap"
+        );
+
+        // Swap cat2 -> cat3 while completely idle and verify cat2 is also freed.
+        let cat3 = build_single_svc_catalog("svc-v3", Ipv4Addr::new(10, 96, 3, 3));
+        server.swap_catalog(cat3);
+        assert!(
+            wait_weak_dropped(&weak2, Duration::from_secs(2)),
+            "stale cat2 Arc remained pinned by an idle worker after second swap"
+        );
+
+        drop(idle_persistent_tcp);
+        server.shutdown();
     }
 }

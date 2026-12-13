@@ -49,7 +49,7 @@ use crate::config::RuntimeMode;
 #[cfg(target_os = "linux")]
 use crate::error::{ErrorCode, err_cancelled, err_server};
 #[cfg(target_os = "linux")]
-use rk_informer::{SharedInformerFactory, ShutdownController};
+use rk_informer::{InformerConfig, SharedInformerFactory, ShutdownController};
 #[cfg(target_os = "linux")]
 use rk_proxy::rk_proxy_nft::NetlinkNftBackend;
 #[cfg(target_os = "linux")]
@@ -240,7 +240,10 @@ where
         let sig = stop.signal();
         let client = loopback.clone();
         let task = tokio::spawn(async move {
-            let factory = SharedInformerFactory::new(client);
+            let factory = SharedInformerFactory::with_default_config(
+                client,
+                InformerConfig::new().with_strip_managed_fields(true),
+            );
             Box::pin(proxy.run_retaining(&factory, sig)).await
         });
         let synced_handle = handle.clone();
@@ -419,6 +422,7 @@ pub(crate) fn teardown_owned_table<B: NftBackend>(
 pub fn proxy_controller_config(config: &ServerConfig) -> ProxyControllerConfig {
     let mut proxy_cfg =
         ProxyControllerConfig::for_node(&config.node_name).with_mode(config.proxy_mode);
+    proxy_cfg.informer_config = proxy_cfg.informer_config.with_strip_managed_fields(true);
     // NodePorts on the node InternalIP take the socket-LB fast path when admissible.
     proxy_cfg.ebpf.node_addresses = vec![config.node_ip];
     let cgroup = socket_lb_cgroup(

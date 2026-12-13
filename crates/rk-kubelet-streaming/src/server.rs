@@ -615,7 +615,8 @@ async fn serve_connection(
     builder
         .keep_alive(true)
         .timer(TokioTimer::new())
-        .header_read_timeout(state.limits.header_read_timeout);
+        .header_read_timeout(state.limits.header_read_timeout)
+        .max_buf_size(64 * 1024);
 
     let mut stop = state.shutdown.clone();
     let svc = service_fn(move |req: Request<Incoming>| {

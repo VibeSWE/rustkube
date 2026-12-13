@@ -15,7 +15,7 @@
 //! * `container_start_time_seconds`
 
 use std::collections::BTreeMap;
-use std::io;
+use std::io::{self, Read as _};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, RwLock};
 use std::time::UNIX_EPOCH;
@@ -55,17 +55,58 @@ fn usec_to_seconds(usec: u64) -> f64 {
     }
 }
 
+/// Stack-buffer size for small cgroup / proc files (`cpu.stat`,
+/// `memory.current`, `memory.stat`). Files larger than this spill to a heap
+/// `Vec<u8>`.
+const SMALL_FILE_STACK_BUF: usize = 4096;
+
+fn read_small_text_with<T>(
+    path: &Path,
+    parse: impl FnOnce(&str) -> io::Result<T>,
+) -> io::Result<T> {
+    let mut f = std::fs::File::open(path)?;
+    let mut stack = [0u8; SMALL_FILE_STACK_BUF];
+    let mut len = 0usize;
+    let mut eof = false;
+    while len < stack.len() {
+        let Some(dst) = stack.get_mut(len..) else {
+            break;
+        };
+        match f.read(dst) {
+            Ok(0) => {
+                eof = true;
+                break;
+            }
+            Ok(n) => len += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    if eof {
+        let text = std::str::from_utf8(stack.get(..len).unwrap_or_default())
+            .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+        return parse(text);
+    }
+    let mut heap = Vec::with_capacity(SMALL_FILE_STACK_BUF * 2);
+    heap.extend_from_slice(stack.get(..len).unwrap_or_default());
+    f.read_to_end(&mut heap)?;
+    let text =
+        std::str::from_utf8(&heap).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    parse(text)
+}
+
 /// Read cgroup v2 `cpu.stat` `usage_usec` from `dir`.
 ///
 /// # Errors
 /// Missing `cpu.stat`, missing `usage_usec`, or unparseable integer.
 pub fn read_cgroup_v2_cpu(dir: &Path) -> io::Result<u64> {
-    let cpu_raw = std::fs::read_to_string(dir.join("cpu.stat"))?;
-    parse_kv_u64(&cpu_raw, "usage_usec").ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "cpu.stat missing or invalid usage_usec field",
-        )
+    read_small_text_with(&dir.join("cpu.stat"), |cpu_raw| {
+        parse_kv_u64(cpu_raw, "usage_usec").ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "cpu.stat missing or invalid usage_usec field",
+            )
+        })
     })
 }
 
@@ -77,17 +118,21 @@ pub fn read_cgroup_v2_cpu(dir: &Path) -> io::Result<u64> {
 /// # Errors
 /// Missing or malformed `memory.current` or `memory.stat`.
 pub fn read_cgroup_v2_memory(dir: &Path) -> io::Result<(u64, u64)> {
-    let mem_cur_raw = std::fs::read_to_string(dir.join("memory.current"))?;
-    let memory_current_bytes = mem_cur_raw.trim().parse::<u64>().map_err(|_e| {
-        io::Error::new(io::ErrorKind::InvalidData, "invalid memory.current integer")
+    let mut path = dir.join("memory.current");
+    let memory_current_bytes = read_small_text_with(&path, |mem_cur_raw| {
+        mem_cur_raw.trim().parse::<u64>().map_err(|_e| {
+            io::Error::new(io::ErrorKind::InvalidData, "invalid memory.current integer")
+        })
     })?;
 
-    let stat_raw = std::fs::read_to_string(dir.join("memory.stat"))?;
-    let memory_inactive_file_bytes = parse_kv_u64(&stat_raw, "inactive_file").ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidData,
-            "memory.stat missing or invalid inactive_file field",
-        )
+    path.set_file_name("memory.stat");
+    let memory_inactive_file_bytes = read_small_text_with(&path, |stat_raw| {
+        parse_kv_u64(stat_raw, "inactive_file").ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "memory.stat missing or invalid inactive_file field",
+            )
+        })
     })?;
 
     Ok((memory_current_bytes, memory_inactive_file_bytes))
@@ -123,17 +168,18 @@ pub fn read_cgroup_v2_usage(dir: &Path) -> io::Result<CgroupV2Usage> {
 /// I/O error (`NotFound` when the kernel exposes no root `memory.stat`), or a missing /
 /// malformed `anon`, `file` or `inactive_file` field.
 pub fn read_cgroup_v2_root_memory_stat_working_set(dir: &Path) -> io::Result<u64> {
-    let stat_raw = std::fs::read_to_string(dir.join("memory.stat"))?;
-    let field = |key: &str| {
-        parse_kv_u64(&stat_raw, key).ok_or_else(|| {
-            io::Error::new(
-                io::ErrorKind::InvalidData,
-                format!("root memory.stat missing or invalid {key} field"),
-            )
-        })
-    };
-    let usage = field("anon")?.saturating_add(field("file")?);
-    Ok(usage.saturating_sub(field("inactive_file")?))
+    read_small_text_with(&dir.join("memory.stat"), |stat_raw| {
+        let field = |key: &str| {
+            parse_kv_u64(stat_raw, key).ok_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    format!("root memory.stat missing or invalid {key} field"),
+                )
+            })
+        };
+        let usage = field("anon")?.saturating_add(field("file")?);
+        Ok(usage.saturating_sub(field("inactive_file")?))
+    })
 }
 
 /// Read host node memory working-set bytes from a Linux `/proc/meminfo` file — the
@@ -337,7 +383,7 @@ pub struct CgroupV2StatsSource {
     cgroup_root: PathBuf,
     node_cgroup_rel_path: PathBuf,
     proc_meminfo_path: PathBuf,
-    pods: RwLock<Vec<PodCgroupEntry>>,
+    pods: RwLock<Arc<[PodCgroupEntry]>>,
 }
 
 impl CgroupV2StatsSource {
@@ -350,7 +396,7 @@ impl CgroupV2StatsSource {
             cgroup_root: cgroup_root.into(),
             node_cgroup_rel_path: PathBuf::new(),
             proc_meminfo_path: PathBuf::from("/proc/meminfo"),
-            pods: RwLock::new(Vec::new()),
+            pods: RwLock::new(Arc::from([])),
         }
     }
 
@@ -382,7 +428,7 @@ impl CgroupV2StatsSource {
             Ok(g) => g,
             Err(poisoned) => poisoned.into_inner(),
         };
-        *guard = pods;
+        *guard = Arc::from(pods);
     }
 
     /// Shared handle helper.
@@ -441,8 +487,8 @@ impl ResourceStatsSource for CgroupV2StatsSource {
         }
 
         let pods = match self.pods.read() {
-            Ok(g) => g.clone(),
-            Err(poisoned) => poisoned.into_inner().clone(),
+            Ok(g) => Arc::clone(&g),
+            Err(poisoned) => Arc::clone(&poisoned.into_inner()),
         };
 
         // Keep pod/container output deterministically ordered.
@@ -450,7 +496,7 @@ impl ResourceStatsSource for CgroupV2StatsSource {
         let mut ctr_map: BTreeMap<(String, String, String), ContainerResourceStats> =
             BTreeMap::new();
 
-        for pod in pods {
+        for pod in pods.iter() {
             let mut sum_cpu = 0.0f64;
             let mut any_cpu = false;
             let mut sum_mem = 0u64;
@@ -526,8 +572,8 @@ impl ResourceStatsSource for CgroupV2StatsSource {
                 pod_map.insert(
                     (pod.namespace.clone(), pod.name.clone()),
                     PodResourceStats {
-                        namespace: pod.namespace,
-                        pod: pod.name,
+                        namespace: pod.namespace.clone(),
+                        pod: pod.name.clone(),
                         cpu_usage_seconds: pod_cpu,
                         memory_working_set_bytes: pod_mem,
                     },
@@ -956,5 +1002,21 @@ mod tests {
         assert!(out.contains(
             "container_cpu_usage_seconds_total{container=\"app\",namespace=\"default\",pod=\"web\"} 0.25\n"
         ));
+    }
+
+    #[test]
+    fn large_memory_stat_spills_cleanly_from_stack_to_heap() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("memory.current"), "10000\n").unwrap();
+        let mut big_stat = String::new();
+        for i in 0..300 {
+            use core::fmt::Write as _;
+            writeln!(big_stat, "padding_field_{i:03} 1234567890").unwrap();
+        }
+        big_stat.push_str("inactive_file 2500\n");
+        assert!(big_stat.len() > SMALL_FILE_STACK_BUF);
+        std::fs::write(dir.path().join("memory.stat"), &big_stat).unwrap();
+        let (cur, inact) = read_cgroup_v2_memory(dir.path()).unwrap();
+        assert_eq!((cur, inact), (10_000, 2_500));
     }
 }

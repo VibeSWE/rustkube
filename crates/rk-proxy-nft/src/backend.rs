@@ -2565,7 +2565,7 @@ fn apply_one_fake_set_or_rule_op(state: &mut FakeNftState, op: &NftOp) -> Result
                 ));
             };
             for elem in elems {
-                s.elements.insert(elem.key.clone(), elem.data.clone());
+                s.elements.insert(elem.key.to_vec(), elem.data.clone());
             }
         }
         NftOp::DeleteSetElems {
@@ -2583,7 +2583,7 @@ fn apply_one_fake_set_or_rule_op(state: &mut FakeNftState, op: &NftOp) -> Result
                 ));
             };
             for key in keys {
-                if s.elements.remove(key).is_none() {
+                if s.elements.remove(key.as_slice()).is_none() {
                     return Err(NftError::kernel(
                         ERRNO_ENOENT,
                         format!("DELSETELEM {table}.{set}"),
@@ -2824,7 +2824,7 @@ mod tests {
         let mut elems = Vec::with_capacity(400);
         for i in 0u32..400 {
             elems.push(SetElem {
-                key: i.to_ne_bytes().to_vec(),
+                key: crate::wire::SmallKey::from(i.to_ne_bytes()),
                 data: SetElemData::Value(vec![
                     10,
                     244,
@@ -2839,7 +2839,7 @@ mod tests {
         }
         txn.push(NftOp::AddSetElems {
             family: NFPROTO_INET,
-            table: "t_test".to_owned(),
+            table: Arc::from("t_test"),
             set: "ep_big".to_owned(),
             elems,
         });
@@ -4661,13 +4661,13 @@ mod tests {
         let mut txn = simple_table_txn("t_sndbuf");
         let elems = (0u32..400)
             .map(|i| SetElem {
-                key: i.to_ne_bytes().to_vec(),
+                key: crate::wire::SmallKey::from(i.to_ne_bytes()),
                 data: SetElemData::Value(vec![10, 244, 1, 2, 0x1f, 0x90, 0, 0]),
             })
             .collect();
         txn.push(NftOp::AddSetElems {
             family: NFPROTO_INET,
-            table: "t_sndbuf".to_owned(),
+            table: Arc::from("t_sndbuf"),
             set: "ep".to_owned(),
             elems,
         });
@@ -5100,13 +5100,13 @@ mod tests {
         let mut txn = simple_table_txn("t_sndbuf_big");
         let elems = (0u32..400)
             .map(|i| SetElem {
-                key: i.to_ne_bytes().to_vec(),
+                key: crate::wire::SmallKey::from(i.to_ne_bytes()),
                 data: SetElemData::Value(vec![10, 244, 1, 2, 0x1f, 0x90, 0, 0]),
             })
             .collect();
         txn.push(NftOp::AddSetElems {
             family: NFPROTO_INET,
-            table: "t_sndbuf_big".to_owned(),
+            table: Arc::from("t_sndbuf_big"),
             set: "ep".to_owned(),
             elems,
         });

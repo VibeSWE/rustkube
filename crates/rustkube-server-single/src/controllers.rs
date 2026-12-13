@@ -1320,6 +1320,43 @@ pub async fn run_node_controller_with_ready<C>(
     .await;
 }
 
+/// Strips `Node` fields that [`run_node_controller_with_join`] never reads from
+/// its informer cache (keeping `metadata.{name,uid,resource_version,creation_timestamp}`
+/// and `spec.{pod_cidr,pod_cidrs}`; full reconciliation reads live via `get_typed`).
+fn strip_unused_node_controller_fields(node: &mut NodeObj) {
+    let n = &mut node.0;
+    n.metadata.managed_fields = Vec::new();
+    n.metadata.annotations = None;
+    n.metadata.labels = None;
+    n.metadata.owner_references = Vec::new();
+    n.metadata.finalizers = Vec::new();
+    n.status = rk_api_core::NodeStatus::default();
+}
+
+/// Strips `Namespace` fields unused by [`run_default_sa_controller`] (keeping
+/// `metadata.{name,resource_version,deletion_timestamp}`).
+fn strip_unused_ns_fields(ns: &mut NamespaceObj) {
+    let n = &mut ns.0;
+    n.metadata.managed_fields = Vec::new();
+    n.metadata.annotations = None;
+    n.metadata.labels = None;
+    n.metadata.owner_references = Vec::new();
+    n.metadata.finalizers = Vec::new();
+}
+
+/// Strips `ServiceAccount` fields unused by [`run_default_sa_controller`]
+/// (keeping `metadata.{name,namespace,resource_version}`).
+fn strip_unused_sa_fields(sa: &mut ServiceAccountObj) {
+    let s = &mut sa.0;
+    s.metadata.managed_fields = Vec::new();
+    s.metadata.annotations = None;
+    s.metadata.labels = None;
+    s.metadata.owner_references = Vec::new();
+    s.metadata.finalizers = Vec::new();
+    s.secrets = Vec::new();
+    s.image_pull_secrets = Vec::new();
+}
+
 /// Same as [`run_node_controller`], signaling `initial_reconcile_tx` with `true`
 /// once the initial pass over all persisted Nodes has completed cleanly
 /// (every abandoned Node with `name != local_node_name` cordoned and, with
@@ -1358,15 +1395,17 @@ pub async fn run_node_controller_with_join<C>(
 {
     let ctx = RequestContext::new(node_controller_identity())
         .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER);
-    let factory = SharedInformerFactory::with_default_config(
-        client.clone(),
-        InformerConfig::new().with_request_context(ctx.clone()),
-    );
+    let inf_cfg = InformerConfig::new()
+        .with_request_context(ctx.clone())
+        .with_strip_managed_fields(true);
+    let factory = SharedInformerFactory::with_default_config(client.clone(), inf_cfg.clone());
     let sub = SubscriptionConfig::new(256)
         .with_overflow_policy(OverflowPolicy::Wait)
         .with_initial_snapshot(false);
 
-    let node_inf = match factory.informer::<NodeObj>() {
+    let node_inf = match factory
+        .informer_with_transform::<NodeObj>(inf_cfg, Arc::new(strip_unused_node_controller_fields))
+    {
         Ok(inf) => inf,
         Err(e) => {
             log::error(
@@ -1550,17 +1589,23 @@ where
 {
     let ctx = RequestContext::new(serviceaccount_controller_identity())
         .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER);
-    let factory = SharedInformerFactory::with_default_config(
-        client.clone(),
-        InformerConfig::new().with_request_context(ctx.clone()),
-    );
+    let inf_cfg = InformerConfig::new()
+        .with_request_context(ctx.clone())
+        .with_strip_managed_fields(true);
+    let factory = SharedInformerFactory::with_default_config(client.clone(), inf_cfg.clone());
     let sub = SubscriptionConfig::new(256)
         .with_overflow_policy(OverflowPolicy::Wait)
         .with_initial_snapshot(false);
 
     let (Ok(ns_inf), Ok(sa_inf)) = (
-        factory.informer::<NamespaceObj>(),
-        factory.informer::<ServiceAccountObj>(),
+        factory.informer_with_transform::<NamespaceObj>(
+            inf_cfg.clone(),
+            Arc::new(strip_unused_ns_fields),
+        ),
+        factory.informer_with_transform::<ServiceAccountObj>(
+            inf_cfg,
+            Arc::new(strip_unused_sa_fields),
+        ),
     ) else {
         log::error(
             "default-sa-controller",
@@ -1756,7 +1801,9 @@ where
         .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER);
     let factory = SharedInformerFactory::with_default_config(
         client.clone(),
-        InformerConfig::new().with_request_context(ctx.clone()),
+        InformerConfig::new()
+            .with_request_context(ctx.clone())
+            .with_strip_managed_fields(true),
     );
     let (Ok(pods), Ok(claims), Ok(templates)) = (
         factory.informer::<Kube<Pod>>(),
@@ -1814,7 +1861,9 @@ where
         .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER);
     let factory = SharedInformerFactory::with_default_config(
         client.clone(),
-        InformerConfig::new().with_request_context(ctx.clone()),
+        InformerConfig::new()
+            .with_request_context(ctx.clone())
+            .with_strip_managed_fields(true),
     );
     let (Ok(pods), Ok(claims), Ok(slices), Ok(rules)) = (
         factory.informer::<Kube<Pod>>(),
@@ -1852,6 +1901,88 @@ where
     };
     if synced {
         let _stats = ctrl.run(shutdown).await;
+    }
+    handle.shutdown_and_join().await;
+}
+
+/// Runs both in-process DRA controllers (`resourceclaim-controller` and
+/// `device-taint-eviction-controller`) on ONE [`SharedInformerFactory`] so
+/// `Pod` and `ResourceClaim` caches and watches are shared instead of
+/// duplicated, while every write keeps each controller's own least-privilege
+/// identity (`resourceclaim_controller_identity` vs
+/// `device_taint_eviction_controller_identity`).
+pub(crate) async fn run_dra_controllers<C>(client: C, mut shutdown: ShutdownSignal)
+where
+    C: RkClient + Clone + Send + Sync + 'static,
+{
+    let rc_ctx = RequestContext::new(resourceclaim_controller_identity())
+        .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER);
+    let dte_ctx = RequestContext::new(device_taint_eviction_controller_identity())
+        .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER);
+    let rc_cfg = InformerConfig::new()
+        .with_request_context(rc_ctx.clone())
+        .with_strip_managed_fields(true);
+    let dte_cfg = InformerConfig::new()
+        .with_request_context(dte_ctx.clone())
+        .with_strip_managed_fields(true);
+    let factory = SharedInformerFactory::with_default_config(client.clone(), rc_cfg);
+    let (Ok(pods), Ok(claims), Ok(templates), Ok(slices), Ok(rules)) = (
+        factory.informer::<Kube<Pod>>(),
+        factory.informer::<Kube<ResourceClaim>>(),
+        factory.informer::<Kube<ResourceClaimTemplate>>(),
+        factory.informer_with::<Kube<ResourceSlice>>(dte_cfg.clone()),
+        factory.informer_with::<Kube<DeviceTaintRule>>(dte_cfg),
+    ) else {
+        return;
+    };
+    let rc_inf = ResourceClaimInformers {
+        pods: pods.clone(),
+        claims: claims.clone(),
+        templates,
+    };
+    let dte_inf = DeviceTaintEvictionInformers {
+        pods,
+        claims,
+        slices,
+        rules,
+    };
+    let rc_cctx = ControllerContext::new(
+        client.clone(),
+        LiveWriteSink::new(client.clone()),
+        rc_ctx,
+        RuntimeClock::System,
+    );
+    let dte_cctx = ControllerContext::new(
+        client.clone(),
+        LiveWriteSink::new(client),
+        dte_ctx,
+        RuntimeClock::System,
+    );
+    let (Ok(rc_ctrl), Ok(dte_ctrl)) = (
+        ResourceClaimController::new(rc_cctx, &rc_inf).into_controller(
+            ControllerConfig::new("resourceclaim-controller").with_max_concurrent_reconciles(2),
+            &rc_inf,
+        ),
+        DeviceTaintEvictionController::new(dte_cctx, &dte_inf).into_controller(
+            ControllerConfig::new(rk_controller_manager::devicetainteviction::CONTROLLER_NAME)
+                .with_max_concurrent_reconciles(2),
+            &dte_inf,
+        ),
+    ) else {
+        return;
+    };
+    let Ok(handle) = factory.start() else {
+        return;
+    };
+    let synced = tokio::select! {
+        () = shutdown.cancelled() => false,
+        res = handle.wait_for_cache_sync() => res.is_ok(),
+    };
+    if synced {
+        let _stats = tokio::join!(
+            Box::pin(rc_ctrl.run(shutdown.clone())),
+            Box::pin(dte_ctrl.run(shutdown)),
+        );
     }
     handle.shutdown_and_join().await;
 }

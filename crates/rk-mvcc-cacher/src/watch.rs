@@ -205,19 +205,38 @@ impl Default for WatchOptions {
     }
 }
 
+/// Shrink idle watch queues/buffers above this capacity once drained empty.
+const WATCH_QUEUE_SHRINK_CAP: usize = 32;
+
+/// Bit 63 in packed [`Item::Bookmark`] encodes `initial_events_end`.
+const BOOKMARK_END_BIT: u64 = 1u64 << 63;
+const _: () = assert!(
+    rk_store_api::MAX_REVISION < BOOKMARK_END_BIT,
+    "MAX_REVISION must fit in the lower 63 bits of Item::Bookmark"
+);
+
 #[derive(Debug)]
 pub(crate) enum Item {
     Delta(Arc<Delta>),
     Initial(Arc<KvEntry>),
-    Bookmark { rev: u64, end: bool },
+    /// Packed bookmark: bit 63 = `initial_events_end`, bits 0..63 = revision.
+    Bookmark(u64),
 }
 
+const _: () = assert!(core::mem::size_of::<Item>() == 16);
+
 impl Item {
+    #[inline]
+    fn bookmark(rev: u64, end: bool) -> Self {
+        debug_assert!(rev < BOOKMARK_END_BIT, "bookmark revision exceeds 63 bits");
+        Item::Bookmark(rev | (u64::from(end) << 63))
+    }
+
     /// Charge against the watch-buffer budget while queued (F-106).
     fn queued_charge(&self) -> usize {
         match self {
             Item::Delta(d) => d.queued_charge(),
-            Item::Initial(_) | Item::Bookmark { .. } => 0,
+            Item::Initial(_) | Item::Bookmark(_) => 0,
         }
     }
 
@@ -230,13 +249,17 @@ impl Item {
                 },
                 None,
             ),
-            Item::Bookmark { rev, end } => (
-                WatchEvent::Bookmark {
-                    rev: Revision(rev),
-                    initial_events_end: end,
-                },
-                Some(rev),
-            ),
+            Item::Bookmark(packed) => {
+                let rev = packed & !BOOKMARK_END_BIT;
+                let end = (packed & BOOKMARK_END_BIT) != 0;
+                (
+                    WatchEvent::Bookmark {
+                        rev: Revision(rev),
+                        initial_events_end: end,
+                    },
+                    Some(rev),
+                )
+            }
         }
     }
 }
@@ -275,6 +298,9 @@ impl SlotState {
         let c = item.queued_charge();
         self.bytes -= c;
         meter.fetch_sub(c, Ordering::Relaxed);
+        if self.queue.is_empty() && self.queue.capacity() > WATCH_QUEUE_SHRINK_CAP {
+            self.queue.shrink_to(16);
+        }
         Some(item)
     }
 
@@ -556,7 +582,7 @@ impl Registry {
         if self.watchers == 0 {
             return 0;
         }
-        let key = delta.key.as_ref();
+        let key = delta.key().as_ref();
         let mut overflowed = 0;
         for &len in self.lens.keys() {
             let Some(prefix) = key.get(..len) else {
@@ -620,7 +646,7 @@ impl Registry {
         let mut batch = std::mem::take(&mut self.batch);
         for (i, delta) in deltas.iter().enumerate() {
             for &len in self.lens.keys() {
-                let Some(prefix) = delta.key.get(..len) else {
+                let Some(prefix) = delta.key().get(..len) else {
                     break;
                 };
                 if self.buckets.contains_key(prefix) {
@@ -628,7 +654,7 @@ impl Registry {
                 }
             }
         }
-        let prefix = |&(len, i): &(usize, usize)| deltas.get(i)?.key.get(..len);
+        let prefix = |&(len, i): &(usize, usize)| deltas.get(i)?.key().get(..len);
         batch.hits.sort_unstable_by_key(|hit| (prefix(hit), hit.1));
         let mut end = 0;
         for hits in batch.hits.chunk_by(|a, b| prefix(a) == prefix(b)) {
@@ -764,7 +790,7 @@ impl Registry {
                     continue;
                 }
                 st.last_bookmark = rev;
-                st.push_back(Item::Bookmark { rev, end: false }, &self.meter);
+                st.push_back(Item::bookmark(rev, false), &self.meter);
                 sent += 1;
                 if let Some(w) = st.waker.take() {
                     wakers.push(w);
@@ -943,7 +969,7 @@ impl MvccWatch {
     fn fail(&mut self, err: StoreError) {
         self.deregister();
         self.release_watchlist();
-        self.buf.clear();
+        self.buf = VecDeque::new();
         self.phase = Phase::Failed(err);
     }
 
@@ -1030,7 +1056,7 @@ impl MvccWatch {
         }
         let rev = snap.rev;
         drop(snap);
-        self.buf.push_back(Item::Bookmark { rev, end: true });
+        self.buf.push_back(Item::bookmark(rev, true));
         // Give the WatchList pin (and its snapshot) back.
         self.phase = Phase::Live;
         self.release_watchlist();
@@ -1056,7 +1082,7 @@ impl MvccWatch {
             // multi-key single-revision commits are never split across catch-up steps.
             for d in deltas {
                 scanned_deltas += 1;
-                if key_matches(prefixes, &d.key) {
+                if key_matches(prefixes, d.key()) {
                     buf.push_back(Item::Delta(d.clone()));
                 }
             }
@@ -1196,6 +1222,12 @@ impl WatchCursor for MvccWatch {
                     (&item, self.buf.front()),
                     (Item::Delta(a), Some(Item::Delta(b))) if a.rev == b.rev
                 );
+                if self.buf.is_empty()
+                    && matches!(self.phase, Phase::Live)
+                    && self.buf.capacity() > WATCH_QUEUE_SHRINK_CAP
+                {
+                    self.buf = VecDeque::new();
+                }
                 return self.deliver(item, !more_same_rev);
             }
             match &self.phase {
@@ -1203,6 +1235,9 @@ impl WatchCursor for MvccWatch {
                 Phase::Initial { .. } => self.fill_initial(),
                 &Phase::CatchUp { scanned, until } => self.fill_catch_up(scanned, until),
                 Phase::Live => {
+                    if self.buf.capacity() > WATCH_QUEUE_SHRINK_CAP {
+                        self.buf = VecDeque::new();
+                    }
                     return match self.poll_live(cx) {
                         Some((item, advance_pos)) => self.deliver(item, advance_pos),
                         None => {
@@ -1233,5 +1268,84 @@ impl Drop for MvccWatch {
             q
         };
         drop(queued);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::MvccCacher;
+    use rk_store_api::{KvStore, MAX_REVISION, TxnRequest};
+
+    #[test]
+    fn item_bookmark_packs_into_16_bytes() {
+        assert_eq!(core::mem::size_of::<Item>(), 16);
+        for (rev, end) in [
+            (0, false),
+            (1, true),
+            (MAX_REVISION, false),
+            (MAX_REVISION, true),
+        ] {
+            let (ev, got_rev) = Item::bookmark(rev, end).into_event();
+            assert_eq!(got_rev, Some(rev));
+            assert_eq!(
+                ev,
+                WatchEvent::Bookmark {
+                    rev: Revision(rev),
+                    initial_events_end: end,
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn watch_queue_and_buf_shrink_after_burst() {
+        let store = MvccCacher::new();
+        // Seed 100 keys so WatchList / CatchUp fill `buf` beyond WATCH_QUEUE_SHRINK_CAP (32).
+        for i in 0..100u32 {
+            store
+                .txn_sync(TxnRequest::put(format!("/pods/p{i:03}"), "v"))
+                .unwrap();
+        }
+        let mut wl = store.watch_list(b"/pods/").unwrap();
+        // Drain all 100 initial items + 1 bookmark.
+        let mut got = 0usize;
+        while let Some(ev) = wl.try_next().unwrap() {
+            got += 1;
+            if matches!(
+                ev,
+                WatchEvent::Bookmark {
+                    initial_events_end: true,
+                    ..
+                }
+            ) {
+                break;
+            }
+        }
+        assert_eq!(got, 101);
+        assert!(matches!(wl.phase, Phase::Live));
+        assert_eq!(
+            wl.buf.capacity(),
+            0,
+            "WatchList buf must reset once drained into Live"
+        );
+
+        // Live burst of 200 writes -> queue grows >= 200, then shrinks when drained empty.
+        for i in 0..200u32 {
+            store
+                .txn_sync(TxnRequest::put(format!("/pods/live-{i:03}"), "v"))
+                .unwrap();
+        }
+        let peak_q_cap = lock(&wl.slot.state).queue.capacity();
+        assert!(peak_q_cap >= 200);
+        for _ in 0..200 {
+            assert!(wl.try_next().unwrap().is_some());
+        }
+        assert!(wl.try_next().unwrap().is_none());
+        let shrunk_q_cap = lock(&wl.slot.state).queue.capacity();
+        assert!(
+            shrunk_q_cap <= WATCH_QUEUE_SHRINK_CAP,
+            "live queue capacity should shrink after burst drain: peak={peak_q_cap}, now={shrunk_q_cap}"
+        );
     }
 }

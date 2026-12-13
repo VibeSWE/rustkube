@@ -290,12 +290,21 @@ struct PodRefs {
 impl PodRefs {
     fn of(pod: &Pod) -> Self {
         let mut claims: Vec<String> = pod_claim_names(pod).into_iter().map(|c| c.claim).collect();
+        let inline = inline_csi(pod);
+        if claims.is_empty() && inline.is_empty() {
+            return Self {
+                namespace: String::new(),
+                claims,
+                inline,
+                planned: BTreeMap::new(),
+            };
+        }
         claims.sort_unstable();
         claims.dedup();
         Self {
             namespace: pod.metadata.namespace.clone(),
             claims,
-            inline: inline_csi(pod),
+            inline,
             planned: BTreeMap::new(),
         }
     }
@@ -510,32 +519,50 @@ impl VolumeBinder {
     /// Records that `pod` runs (or is assumed) on `node` (CSI limits). The
     /// volumes planned at Reserve are kept for the same incarnation on the
     /// same node (the claims may not be observed bound yet).
+    ///
+    /// Stateless pods (no PVCs, no inline CSI volumes, and no existing planned
+    /// reservations) are not retained in `node_pods` / `pod_nodes`.
     pub fn set_pod_node(&mut self, pod: &Pod, node: &str) {
-        let uid = pod.metadata.uid.clone();
-        if self.pod_nodes.get(&uid).is_some_and(|n| n != node) {
-            self.remove_pod(&uid);
-        }
-        let mut refs = PodRefs::of(pod);
-        let pods = self.node_pods.entry(node.to_owned()).or_default();
-        if let Some(old) = pods.get_mut(&uid) {
-            refs.planned = core::mem::take(&mut old.planned);
-        }
-        pods.insert(uid.clone(), refs);
-        self.pod_nodes.insert(uid, node.to_owned());
+        self.set_pod_node_inner(pod, node, None);
     }
 
     /// Reserve: records `pod` on `node` with the CSI volumes `vols` plans
     /// for its not-yet-bound claims, so later cycles charge them.
     pub fn reserve_pod_node(&mut self, pod: &Pod, node: &str, vols: &PodVolumes) {
         let planned = self.planned_volumes(&pod.metadata.namespace, vols);
-        self.set_pod_node(pod, node);
-        if let Some(refs) = self
-            .node_pods
-            .get_mut(node)
-            .and_then(|p| p.get_mut(&pod.metadata.uid))
-        {
-            refs.planned = planned;
+        self.set_pod_node_inner(pod, node, Some(planned));
+    }
+
+    fn set_pod_node_inner(
+        &mut self,
+        pod: &Pod,
+        node: &str,
+        planned_override: Option<BTreeMap<String, (String, String)>>,
+    ) {
+        let uid = pod.metadata.uid.as_str();
+        if self.pod_nodes.get(uid).is_some_and(|n| n != node) {
+            self.remove_pod(uid);
         }
+        let mut refs = PodRefs::of(pod);
+        refs.planned = match planned_override {
+            Some(planned) => planned,
+            None => self
+                .node_pods
+                .get_mut(node)
+                .and_then(|pods| pods.get_mut(uid))
+                .map(|old| core::mem::take(&mut old.planned))
+                .unwrap_or_default(),
+        };
+        if refs.claims.is_empty() && refs.inline.is_empty() && refs.planned.is_empty() {
+            self.remove_pod(uid);
+            return;
+        }
+        let uid_owned = uid.to_owned();
+        self.node_pods
+            .entry(node.to_owned())
+            .or_default()
+            .insert(uid_owned.clone(), refs);
+        self.pod_nodes.insert(uid_owned, node.to_owned());
     }
 
     /// Forgets a pod's node volume usage.
@@ -546,6 +573,18 @@ impl VolumeBinder {
                 if pods.is_empty() {
                     self.node_pods.remove(&node);
                 }
+            }
+            if self.pod_nodes.capacity() > 256
+                && self.pod_nodes.capacity() > self.pod_nodes.len().saturating_mul(4)
+            {
+                self.pod_nodes
+                    .shrink_to(self.pod_nodes.len().saturating_mul(2));
+            }
+            if self.node_pods.capacity() > 256
+                && self.node_pods.capacity() > self.node_pods.len().saturating_mul(4)
+            {
+                self.node_pods
+                    .shrink_to(self.node_pods.len().saturating_mul(2));
             }
         }
     }
@@ -1982,6 +2021,185 @@ mod tests {
         assert!(
             visits <= NODE_VOLUMES_VA_VISIT_BUDGET,
             "NODE_VOLUMES_VA_VISIT measured {visits}"
+        );
+    }
+
+    #[test]
+    fn set_pod_node_skips_stateless_pods_and_tracks_pvc_and_inline_csi() {
+        let mut b = VolumeBinder::new();
+        let node = CSINode {
+            metadata: meta("n1"),
+            spec: CSINodeSpec {
+                drivers: Some(vec![CSINodeDriver {
+                    name: DRIVER.to_owned(),
+                    node_id: "n1".to_owned(),
+                    allocatable: Some(Box::new(VolumeNodeResources { count: Some(2) })),
+                    ..CSINodeDriver::default()
+                }]),
+            },
+            ..CSINode::default()
+        };
+        b.set_csi_node("n1", Some(Arc::new(node)));
+
+        // Stateless pods must not populate `node_pods` or `pod_nodes`.
+        for i in 0..1000 {
+            let stateless = Pod {
+                metadata: ObjectMeta {
+                    namespace: "ns".to_owned(),
+                    ..meta(&format!("stateless-{i}"))
+                },
+                ..Pod::default()
+            };
+            b.set_pod_node(&stateless, &format!("n{}", i % 10));
+        }
+        assert!(b.node_pods.is_empty(), "stateless pods must not be tracked");
+        assert!(b.pod_nodes.is_empty(), "stateless pods must not be tracked");
+
+        // PVC-backed pod + inline CSI pod are both tracked and count toward limits.
+        let mut pv1 = PersistentVolume {
+            metadata: meta("pv-1"),
+            ..PersistentVolume::default()
+        };
+        pv1.spec.persistent_volume_source.csi = Some(Box::new(CSIPersistentVolumeSource {
+            driver: DRIVER.to_owned(),
+            volume_handle: "h-pvc".to_owned(),
+            ..CSIPersistentVolumeSource::default()
+        }));
+        b.upsert_pv(Arc::new(pv1));
+
+        let mut pvc1 = PersistentVolumeClaim {
+            metadata: ObjectMeta {
+                namespace: "ns".to_owned(),
+                ..meta("claim-1")
+            },
+            ..PersistentVolumeClaim::default()
+        };
+        pvc1.spec.volume_name = "pv-1".to_owned();
+        b.upsert_pvc(Arc::new(pvc1));
+
+        let mut pvc_pod = Pod {
+            metadata: ObjectMeta {
+                namespace: "ns".to_owned(),
+                ..meta("pvc-pod")
+            },
+            ..Pod::default()
+        };
+        let mut vol_pvc = Volume {
+            name: "data".to_owned(),
+            ..Volume::default()
+        };
+        vol_pvc.volume_source.persistent_volume_claim =
+            Some(Box::new(PersistentVolumeClaimVolumeSource {
+                claim_name: "claim-1".to_owned(),
+                read_only: false,
+            }));
+        pvc_pod.spec.volumes = vec![vol_pvc];
+
+        let mut inline_pod = Pod {
+            metadata: ObjectMeta {
+                namespace: "ns".to_owned(),
+                ..meta("inline-pod")
+            },
+            ..Pod::default()
+        };
+        let mut vol_inline = Volume {
+            name: "scratch".to_owned(),
+            ..Volume::default()
+        };
+        vol_inline.volume_source.csi = Some(Box::new(CSIVolumeSource {
+            driver: DRIVER.to_owned(),
+            ..CSIVolumeSource::default()
+        }));
+        inline_pod.spec.volumes = vec![vol_inline];
+
+        b.set_pod_node(&pvc_pod, "n1");
+        b.set_pod_node(&inline_pod, "n1");
+        assert_eq!(b.pod_nodes.len(), 2);
+        assert_eq!(b.node_pods.get("n1").map(BTreeMap::len), Some(2));
+
+        // Third distinct CSI volume on `n1` exceeds allocatable.count = 2.
+        let mut third_pod = Pod {
+            metadata: ObjectMeta {
+                namespace: "ns".to_owned(),
+                ..meta("third-pod")
+            },
+            ..Pod::default()
+        };
+        let mut vol_third = Volume {
+            name: "extra".to_owned(),
+            ..Volume::default()
+        };
+        vol_third.volume_source.csi = Some(Box::new(CSIVolumeSource {
+            driver: DRIVER.to_owned(),
+            ..CSIVolumeSource::default()
+        }));
+        third_pod.spec.volumes = vec![vol_third];
+
+        let labels = BTreeMap::new();
+        let view = NodeView {
+            name: "n1",
+            labels: &labels,
+        };
+        assert!(
+            !b.volume_limits_ok(&third_pod, view, &super::PodVolumes::default()),
+            "PVC + inline CSI pods should occupy both CSI slots on n1"
+        );
+
+        // Updating a previously-tracked pod to stateless removes it from the index.
+        let became_stateless = Pod {
+            metadata: inline_pod.metadata.clone(),
+            ..Pod::default()
+        };
+        b.set_pod_node(&became_stateless, "n1");
+        assert_eq!(b.pod_nodes.len(), 1);
+        assert!(
+            b.volume_limits_ok(&third_pod, view, &super::PodVolumes::default()),
+            "slot freed once inline pod became stateless"
+        );
+
+        b.remove_pod(&pvc_pod.metadata.uid);
+        assert!(b.pod_nodes.is_empty());
+        assert!(b.node_pods.is_empty());
+    }
+
+    #[test]
+    fn remove_pod_shrinks_oversized_pod_maps_after_scale_down() {
+        let mut b = VolumeBinder::new();
+        for i in 0..400 {
+            let mut p = Pod {
+                metadata: ObjectMeta {
+                    namespace: "ns".to_owned(),
+                    ..meta(&format!("burst-{i}"))
+                },
+                ..Pod::default()
+            };
+            let mut v = Volume {
+                name: "v".to_owned(),
+                ..Volume::default()
+            };
+            v.volume_source.csi = Some(Box::new(CSIVolumeSource {
+                driver: DRIVER.to_owned(),
+                ..CSIVolumeSource::default()
+            }));
+            p.spec.volumes = vec![v];
+            b.set_pod_node(&p, &format!("burst-node-{i}"));
+        }
+        assert_eq!(b.pod_nodes.len(), 400);
+        assert_eq!(b.node_pods.len(), 400);
+        for i in 0..400 {
+            b.remove_pod(&format!("uid-burst-{i}"));
+        }
+        assert!(b.pod_nodes.is_empty());
+        assert!(b.node_pods.is_empty());
+        assert!(
+            b.pod_nodes.capacity() <= 256,
+            "pod_nodes capacity should shrink, got {}",
+            b.pod_nodes.capacity()
+        );
+        assert!(
+            b.node_pods.capacity() <= 256,
+            "node_pods capacity should shrink, got {}",
+            b.node_pods.capacity()
         );
     }
 }

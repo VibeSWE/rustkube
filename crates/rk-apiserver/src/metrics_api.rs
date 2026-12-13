@@ -112,7 +112,7 @@ fn resource(plural: &str, kind: &str, namespaced: bool) -> ResourceInfo {
         storage_version_hash: storage_version_hash(GROUP, VERSION, kind),
         subresources: Vec::new(),
         delete_returns_object: false,
-        schema: Some(Arc::new(wire::openapi_schema(kind))),
+        schema: Some(ResourceInfo::encode_schema(&wire::openapi_schema(kind))),
         json_only: true,
     }
 }

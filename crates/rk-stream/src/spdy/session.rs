@@ -65,13 +65,14 @@ use super::frame::{
 };
 use super::headers::{HeaderDecoder, HeaderEncoder, Headers};
 use crate::error::{Error, Result};
+use crate::util::{MAX_RETAINED_BUF, shrink_if_empty_and_large};
 
 /// Largest SPDY/3.1 flow-control window (2³¹ − 1).
 const MAX_WINDOW: i64 = 0x7FFF_FFFF;
 
 /// Reused buffers above this capacity are dropped rather than pinned for the session's
 /// life (see `recycle_out` and `drop_reused_if_large`).
-const MAX_RETAINED: usize = 64 * 1024;
+const MAX_RETAINED: usize = MAX_RETAINED_BUF;
 
 /// Trailing `HEADERS` frames accepted per stream; one more resets it (`FRAME_TOO_LARGE`).
 pub const MAX_TRAILING_HEADER_FRAMES: u8 = 4;
@@ -1222,11 +1223,13 @@ async fn read_loop<R: AsyncRead + Unpin>(shared: Arc<Shared>, mut rd: R) -> Resu
         .await;
         match frame::decode(&mut buf, max_frame)? {
             Some(frame) => {
+                shrink_if_empty_and_large(&mut buf);
                 if let Some(mut pending) = handle_frame(&shared, frame, &mut decoder)? {
                     poll_fn(|cx| poll_deliver(&shared, cx, &mut pending)).await;
                 }
             }
             None => {
+                shrink_if_empty_and_large(&mut buf);
                 if buf.capacity() - buf.len() < 4096 {
                     buf.reserve(16 * 1024);
                 }

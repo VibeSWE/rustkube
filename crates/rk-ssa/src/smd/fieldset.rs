@@ -346,6 +346,86 @@ impl FieldSet {
         }
     }
 
+    /// Removes every exact path in `other` from `self` in place
+    /// (the in-place equivalent of `self.difference(other)`).
+    pub fn remove_set(&mut self, other: &Self) {
+        for m in &other.members {
+            self.members.remove(m);
+        }
+        for (pe, oc) in &other.children {
+            let empty = if let Some(c) = self.children.get_mut(pe) {
+                c.remove_set(oc);
+                c.is_empty()
+            } else {
+                false
+            };
+            if empty {
+                self.children.remove(pe);
+            }
+        }
+    }
+
+    /// Removes every field path in `paths` and all of its descendants in place
+    /// (the in-place equivalent of `recursive_difference` against a reset-fields set).
+    pub fn remove_reset_paths(&mut self, paths: &[&[&str]]) {
+        for path in paths {
+            self.remove_field_prefix(path);
+        }
+    }
+
+    fn remove_field_prefix(&mut self, path: &[&str]) {
+        match path {
+            [] => {}
+            [last] => {
+                if self.members.len() <= 16 {
+                    self.members
+                        .retain(|pe| !matches!(pe, PathElement::Field(s) if s == *last));
+                } else {
+                    self.members.remove(&PathElement::field(last));
+                }
+                if self.children.len() <= 16 {
+                    self.children
+                        .retain(|pe, _| !matches!(pe, PathElement::Field(s) if s == *last));
+                } else {
+                    self.children.remove(&PathElement::field(last));
+                }
+            }
+            [first, rest @ ..] => {
+                if self.children.len() <= 16 {
+                    let mut emptied = false;
+                    for (pe, c) in &mut self.children {
+                        if matches!(pe, PathElement::Field(s) if s == *first) {
+                            c.remove_field_prefix(rest);
+                            emptied = c.is_empty();
+                            break;
+                        }
+                    }
+                    if emptied {
+                        self.children
+                            .retain(|pe, _| !matches!(pe, PathElement::Field(s) if s == *first));
+                    }
+                } else {
+                    let key = PathElement::field(first);
+                    let emptied = if let Some(c) = self.children.get_mut(&key) {
+                        c.remove_field_prefix(rest);
+                        c.is_empty()
+                    } else {
+                        false
+                    };
+                    if emptied {
+                        self.children.remove(&key);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Keeps only the top-level field elements for which `keep` holds, in place.
+    pub fn retain_top(&mut self, keep: impl Fn(&PathElement) -> bool) {
+        self.members.retain(|pe| keep(pe));
+        self.children.retain(|pe, _| keep(pe));
+    }
+
     pub(crate) fn insert_member(&mut self, pe: PathElement) {
         self.members.insert(pe);
     }
@@ -881,5 +961,43 @@ mod tests {
             p.to_string(),
             r#".spec.ports[containerPort=80,protocol="TCP"][="v"][3]"#
         );
+    }
+
+    #[test]
+    fn remove_set_and_remove_reset_paths_match_allocating_ops() {
+        let mut base = FieldSet::new();
+        for i in 0..24 {
+            base.insert(&[f(&format!("k{i:02}"))]);
+            base.insert(&[f(&format!("k{i:02}")), f("leaf")]);
+        }
+        base.insert(&[f("metadata")]);
+        base.insert(&[f("metadata"), f("name")]);
+        base.insert(&[f("metadata"), f("labels"), f("app")]);
+        base.insert(&[f("spec"), f("replicas")]);
+        base.insert(&[f("spec"), f("template"), f("spec")]);
+
+        // Exact-path `remove_set` matches `difference`.
+        let mut rem = FieldSet::new();
+        rem.insert(&[f("metadata")]);
+        rem.insert(&[f("metadata"), f("name")]);
+        rem.insert(&[f("k03")]);
+        rem.insert(&[f("k20"), f("leaf")]);
+        let want_diff = base.difference(&rem);
+        let mut got_diff = base.clone();
+        got_diff.remove_set(&rem);
+        assert_eq!(got_diff, want_diff);
+
+        // Recursive `remove_reset_paths` matches `recursive_difference` on both wide (>16)
+        // and narrow (<=16) levels.
+        let paths: &[&[&str]] = &[&["spec"], &["metadata", "labels"], &["k21"]];
+        let mut reset = FieldSet::new();
+        for p in paths {
+            let elems: Vec<PathElement> = p.iter().map(|n| f(n)).collect();
+            reset.insert(&elems);
+        }
+        let want_reset = base.recursive_difference(&reset);
+        let mut got_reset = base;
+        got_reset.remove_reset_paths(paths);
+        assert_eq!(got_reset, want_reset);
     }
 }

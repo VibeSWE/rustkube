@@ -152,7 +152,9 @@ async fn r9_p1_1_deleted_never_bypasses_typed_gate_clears_rv_check() {
 
     let inf_clock = ManualClock::instant();
     let informer = SharedIndexInformer::<Kube<ConfigMap>>::new(
-        InformerConfig::new().with_clock(InformerClock::Manual(inf_clock)),
+        InformerConfig::new()
+            .with_clock(InformerClock::Manual(inf_clock))
+            .with_track_relist_keys(true),
     )
     .unwrap();
     let inf_shut = ShutdownController::new();
@@ -336,7 +338,9 @@ async fn r9_p1_2_pending_relist_deleted_a_never_evicts_replacement_b_opaque_rvs(
 
     let inf_clock = ManualClock::instant();
     let informer = SharedIndexInformer::<Kube<ConfigMap>>::new(
-        InformerConfig::new().with_clock(InformerClock::Manual(inf_clock)),
+        InformerConfig::new()
+            .with_clock(InformerClock::Manual(inf_clock))
+            .with_track_relist_keys(true),
     )
     .unwrap();
 
@@ -515,13 +519,15 @@ async fn r9_p1_3_clearing_gate_on_deleted_always_scans_snapshot_even_with_multip
     let inf_a = SharedIndexInformer::<Kube<ConfigMap>>::new(
         InformerConfig::new()
             .with_scope(NamespaceScope::Namespaced("ns-a".to_owned()))
-            .with_clock(InformerClock::Manual(ManualClock::instant())),
+            .with_clock(InformerClock::Manual(ManualClock::instant()))
+            .with_track_relist_keys(true),
     )
     .unwrap();
     let inf_b = SharedIndexInformer::<Kube<ConfigMap>>::new(
         InformerConfig::new()
             .with_scope(NamespaceScope::Namespaced("ns-b".to_owned()))
-            .with_clock(InformerClock::Manual(ManualClock::paused())),
+            .with_clock(InformerClock::Manual(ManualClock::paused()))
+            .with_track_relist_keys(true),
     )
     .unwrap();
 
@@ -723,14 +729,16 @@ async fn r9_p1_4_overlapping_unfiltered_and_filtered_informers_keep_blocking_edg
     let inf_unfiltered = SharedIndexInformer::<Kube<ConfigMap>>::new(
         InformerConfig::new()
             .with_scope(NamespaceScope::Namespaced(ns.to_owned()))
-            .with_clock(InformerClock::Manual(ManualClock::paused())),
+            .with_clock(InformerClock::Manual(ManualClock::paused()))
+            .with_track_relist_keys(true),
     )
     .unwrap();
     let inf_filtered = SharedIndexInformer::<Kube<ConfigMap>>::new(
         InformerConfig::new()
             .with_scope(NamespaceScope::Namespaced(ns.to_owned()))
             .with_label_selector("app=tracked")
-            .with_clock(InformerClock::Manual(ManualClock::paused())),
+            .with_clock(InformerClock::Manual(ManualClock::paused()))
+            .with_track_relist_keys(true),
     )
     .unwrap();
 

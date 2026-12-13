@@ -511,7 +511,10 @@ impl<S: KvStore> ApiPipeline<S> {
             };
         }
         self.ensure_rbac_fresh().await?;
-        let snap = self.rbac_snapshot().await?;
+        let snap = match &self.rbac_store {
+            Some(store) => store.load(),
+            None => Arc::new(self.rbac_snapshot().await?),
+        };
         let authz = AuthzBridge(&*self.authz);
         // Upstream `RoleEscalationAuthorized` (`escalation_check.go:79-88`)
         // always takes `Name: requestInfo.Name` — `""` for collection POST and

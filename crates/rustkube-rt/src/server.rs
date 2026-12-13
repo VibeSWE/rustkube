@@ -15,7 +15,8 @@
 
 use std::collections::VecDeque;
 use std::io;
-use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::os::fd::{AsFd, OwnedFd};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use crate::api::{self, Frame, Response};
@@ -88,9 +89,26 @@ pub fn uid_allowed(uid: u32, allowed: &[u32]) -> bool {
 
 #[derive(Debug)]
 struct Outgoing {
-    bytes: Box<[u8]>,
+    bytes: Arc<[u8]>,
     fds: Vec<OwnedFd>,
     handoff: Option<ExecHandoff>,
+}
+
+/// Sends a frame (+ up to [`api::MAX_API_FDS`] fds) using a stack array of
+/// `BorrowedFd`s (zero heap allocation).
+fn send_with_stack_fds(sock: &OwnedFd, bytes: &[u8], fds: &[OwnedFd]) -> io::Result<()> {
+    if fds.is_empty() {
+        return transport::send_frame(sock, bytes, &[]);
+    }
+    if fds.len() > api::MAX_API_FDS {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput));
+    }
+    let mut stack = [sock.as_fd(); api::MAX_API_FDS];
+    for (dst, src) in stack.iter_mut().zip(fds.iter()) {
+        *dst = src.as_fd();
+    }
+    let slice = stack.get(..fds.len()).unwrap_or_default();
+    transport::send_frame(sock, bytes, slice)
 }
 
 /// One kubelet connection.
@@ -145,14 +163,22 @@ impl Conn {
         self.out_bytes
     }
 
-    /// Queues `frame` (+ fds) encoded at this connection's wire protocol version and tries to flush.
+    /// Sends (or queues on `WouldBlock`) `frame` (+ fds) encoded at this
+    /// connection's wire protocol version.
+    ///
+    /// When the output queue is empty, attempts a direct `sendmsg` straight
+    /// from `scratch` using a stack fd array so the common unblocked path
+    /// performs zero heap allocations.
     pub fn send(&mut self, frame: &Frame, fds: Vec<OwnedFd>, scratch: &mut Vec<u8>) -> Flow {
         api::encode_frame_version(scratch, self.proto, frame);
-        self.push_raw(scratch.as_slice().into(), fds)
+        let flow = self.send_encoded(scratch.as_slice(), fds, None);
+        crate::rt::reset_scratch(scratch);
+        flow
     }
 
-    /// Queues an exec response frame (+ fds) encoded at this connection's wire
-    /// protocol version with kill-on-drop `handoff` protection and tries to flush.
+    /// Sends (or queues on `WouldBlock`) an exec response frame (+ fds) encoded
+    /// at this connection's wire protocol version with kill-on-drop `handoff`
+    /// protection.
     pub fn send_exec(
         &mut self,
         frame: &Frame,
@@ -161,7 +187,60 @@ impl Conn {
         scratch: &mut Vec<u8>,
     ) -> Flow {
         api::encode_frame_version(scratch, self.proto, frame);
-        self.push_raw_with_handoff(scratch.as_slice().into(), fds, Some(handoff))
+        let flow = self.send_encoded(scratch.as_slice(), fds, Some(handoff));
+        crate::rt::reset_scratch(scratch);
+        flow
+    }
+
+    /// Sends (or queues on `WouldBlock`) an already-encoded frame slice without
+    /// allocating an `Arc<[u8]>` unless the socket blocks.
+    pub(crate) fn send_raw_slice(&mut self, bytes: &[u8], fds: Vec<OwnedFd>) -> Flow {
+        self.send_encoded(bytes, fds, None)
+    }
+
+    fn send_encoded(
+        &mut self,
+        bytes: &[u8],
+        fds: Vec<OwnedFd>,
+        handoff: Option<ExecHandoff>,
+    ) -> Flow {
+        if self.out.is_empty() {
+            if bytes.len() > MAX_OUT_BYTES {
+                return Flow::Drop;
+            }
+            match send_with_stack_fds(&self.fd, bytes, &fds) {
+                Ok(()) => {
+                    self.complete_handoff(handoff);
+                    return Flow::Drained;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    self.out_bytes += bytes.len();
+                    self.out.push_back(Outgoing {
+                        bytes: Arc::from(bytes),
+                        fds,
+                        handoff,
+                    });
+                    return Flow::Blocked;
+                }
+                Err(_) => return Flow::Drop,
+            }
+        }
+        self.push_raw_with_handoff(Arc::from(bytes), fds, handoff)
+    }
+
+    fn complete_handoff(&mut self, handoff: Option<ExecHandoff>) {
+        match handoff {
+            None => {}
+            Some(ExecHandoff::UntilSent(mut guard)) => guard.disarm(),
+            Some(ExecHandoff::UntilAck {
+                req_id,
+                guard,
+                timeout,
+            }) => {
+                self.pending_exec_acks
+                    .push((req_id, guard, Instant::now() + timeout));
+            }
+        }
     }
 
     /// Disarms kill ownership for a sent `ExecOwned` response once the client
@@ -212,14 +291,32 @@ impl Conn {
         killed
     }
 
-    /// Queues an already-encoded frame and tries to flush.
-    pub fn push_raw(&mut self, bytes: Box<[u8]>, fds: Vec<OwnedFd>) -> Flow {
+    /// Sends (or queues on `WouldBlock`) an already-encoded shared frame.
+    pub fn push_raw(&mut self, bytes: Arc<[u8]>, fds: Vec<OwnedFd>) -> Flow {
+        if self.out.is_empty() {
+            if bytes.len() > MAX_OUT_BYTES {
+                return Flow::Drop;
+            }
+            match send_with_stack_fds(&self.fd, &bytes, &fds) {
+                Ok(()) => return Flow::Drained,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    self.out_bytes += bytes.len();
+                    self.out.push_back(Outgoing {
+                        bytes,
+                        fds,
+                        handoff: None,
+                    });
+                    return Flow::Blocked;
+                }
+                Err(_) => return Flow::Drop,
+            }
+        }
         self.push_raw_with_handoff(bytes, fds, None)
     }
 
     fn push_raw_with_handoff(
         &mut self,
-        bytes: Box<[u8]>,
+        bytes: Arc<[u8]>,
         fds: Vec<OwnedFd>,
         handoff: Option<ExecHandoff>,
     ) -> Flow {
@@ -238,31 +335,19 @@ impl Conn {
     /// Sends queued frames until `EAGAIN`.
     pub fn flush(&mut self) -> Flow {
         while let Some(o) = self.out.front() {
-            let fds: Vec<BorrowedFd<'_>> = o.fds.iter().map(AsFd::as_fd).collect();
-            match transport::send_frame(&self.fd, &o.bytes, &fds) {
+            match send_with_stack_fds(&self.fd, &o.bytes, &o.fds) {
                 Ok(()) => {
                     if let Some(o) = self.out.pop_front() {
                         self.out_bytes -= o.bytes.len();
-                        match o.handoff {
-                            None => {}
-                            Some(ExecHandoff::UntilSent(mut guard)) => guard.disarm(),
-                            Some(ExecHandoff::UntilAck {
-                                req_id,
-                                guard,
-                                timeout,
-                            }) => {
-                                self.pending_exec_acks.push((
-                                    req_id,
-                                    guard,
-                                    Instant::now() + timeout,
-                                ));
-                            }
-                        }
+                        self.complete_handoff(o.handoff);
                     }
                 }
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Flow::Blocked,
                 Err(_) => return Flow::Drop,
             }
+        }
+        if self.out.is_empty() && self.out.capacity() > 64 {
+            self.out = VecDeque::new();
         }
         Flow::Drained
     }
@@ -284,7 +369,7 @@ impl Conn {
                 return self.send(&Frame::Response { req_id: 0, resp }, Vec::new(), scratch);
             };
             self.next_seq = Some(next + 1);
-            flow = self.push_raw(e.frame.clone(), Vec::new());
+            flow = self.push_raw(Arc::clone(&e.frame), Vec::new());
             if flow == Flow::Drop {
                 return flow;
             }
@@ -494,10 +579,10 @@ mod tests {
     fn stalled_peer_blocks_then_drops_over_budget() {
         let (a, _b) = pair();
         let mut c = Conn::new(a, (0, 1));
-        let big: Box<[u8]> = vec![0u8; 64 * 1024].into();
+        let big: Arc<[u8]> = Arc::from(vec![0u8; 64 * 1024]);
         let mut saw_blocked = false;
         loop {
-            match c.push_raw(big.clone(), Vec::new()) {
+            match c.push_raw(Arc::clone(&big), Vec::new()) {
                 Flow::Blocked => saw_blocked = true,
                 Flow::Drained => {}
                 Flow::Drop => break,
@@ -697,8 +782,8 @@ mod tests {
         let (a, b) = pair();
         peers.push(b);
         let mut c = Conn::new(a, (0, 1));
-        let big: Box<[u8]> = vec![0u8; 64 * 1024].into();
-        while c.push_raw(big.clone(), Vec::new()) != Flow::Blocked {}
+        let big: Arc<[u8]> = Arc::from(vec![0u8; 64 * 1024]);
+        while c.push_raw(Arc::clone(&big), Vec::new()) != Flow::Blocked {}
         let flow = c.send_exec(
             &exec_frame(2, &queued),
             vec![pidfd.try_clone().unwrap()],
@@ -740,5 +825,80 @@ mod tests {
         let _ = acked.kill();
         let _ = acked.wait();
         drop(peers);
+    }
+
+    #[test]
+    fn direct_send_bypasses_queue_and_arc_fanout_shares_ring_frames() {
+        let j = journal("fanout", 64);
+
+        // 1. Direct send on empty queue sends straight to the kernel socket without
+        //    allocating into `out`.
+        let (a, b) = pair();
+        let mut c = Conn::new(a, (0, 1));
+        let mut scratch = Vec::with_capacity(128 * 1024);
+        let flow = c.send(
+            &Frame::Response {
+                req_id: 7,
+                resp: Response::Ok,
+            },
+            Vec::new(),
+            &mut scratch,
+        );
+        assert_eq!(flow, Flow::Drained);
+        assert_eq!(c.out.capacity(), 0, "direct send never allocated out queue");
+        assert!(
+            scratch.capacity() <= crate::rt::SCRATCH_CAP_LIMIT,
+            "oversized scratch released after send"
+        );
+        let frames = recv_all(&b);
+        assert_eq!(frames.len(), 1);
+
+        // 2. When two subscribers stall (socket buffer full), `pump_events` queues
+        //    `Arc::clone`s pointing to the exact same `RingEntry::frame` allocation.
+        let (a1, b1) = pair();
+        let (a2, b2) = pair();
+        let mut c1 = Conn::new(a1, (0, 1));
+        let mut c2 = Conn::new(a2, (0, 2));
+        let filler: Arc<[u8]> = Arc::from(vec![0u8; 64 * 1024]);
+        while c1.push_raw(Arc::clone(&filler), Vec::new()) != Flow::Blocked {}
+        while c2.push_raw(Arc::clone(&filler), Vec::new()) != Flow::Blocked {}
+        // Shrink queued bytes below EVENT_HIGH_WATER by draining filler from the
+        // front is not needed if we keep out_bytes <= EVENT_HIGH_WATER: verify
+        // by pushing 1 KiB frames until blocked instead.
+        drop((c1, b1, c2, b2));
+
+        let (a1, b1) = pair();
+        let (a2, b2) = pair();
+        let mut c1 = Conn::new(a1, (0, 1));
+        let mut c2 = Conn::new(a2, (0, 2));
+        let small: Arc<[u8]> = Arc::from(vec![0u8; 1024]);
+        while c1.push_raw(Arc::clone(&small), Vec::new()) != Flow::Blocked {}
+        while c2.push_raw(Arc::clone(&small), Vec::new()) != Flow::Blocked {}
+        assert!(c1.queued() <= EVENT_HIGH_WATER && c2.queued() <= EVENT_HIGH_WATER);
+        c1.next_seq = Some(1);
+        c2.next_seq = Some(1);
+        assert_eq!(c1.pump_events(&j, &mut scratch), Flow::Blocked);
+        assert_eq!(c2.pump_events(&j, &mut scratch), Flow::Blocked);
+
+        let entry1 = j.entry(1).unwrap();
+        let q1 = c1.out.iter().find(|o| Arc::ptr_eq(&o.bytes, &entry1.frame));
+        let q2 = c2.out.iter().find(|o| Arc::ptr_eq(&o.bytes, &entry1.frame));
+        assert!(q1.is_some() && q2.is_some(), "subscribers share Arc<[u8]>");
+
+        // 3. Draining a large queue (> 64 entries) resets `VecDeque` capacity to 0.
+        let (a3, b3) = pair();
+        let mut c3 = Conn::new(a3, (0, 3));
+        let tiny: Arc<[u8]> = Arc::from(vec![0u8; 16]);
+        while c3.out.len() < 80 {
+            let _ = c3.push_raw(Arc::clone(&tiny), Vec::new());
+        }
+        assert!(c3.out.capacity() > 64);
+        let mut drain_buf = Vec::new();
+        while c3.flush() == Flow::Blocked {
+            while let Ok(Some(_)) = transport::recv_frame(&b3, &mut drain_buf) {}
+        }
+        assert!(c3.out.is_empty());
+        assert_eq!(c3.out.capacity(), 0);
+        drop((b1, b2, b3));
     }
 }

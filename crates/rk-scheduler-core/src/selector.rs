@@ -2,7 +2,7 @@
 //! `v1.NodeSelectorTerm`, `fwk.AffinityTerm`) with upstream-exact matching.
 
 use crate::input::{LabelSelectorInput, NodeSelectorTermInput, RequirementInput};
-use crate::intern::{Interner, Sym};
+use crate::intern::{Interner, Sym, SymMarks};
 
 /// Interned label set sorted by key (binary-searched in hot loops).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -55,6 +55,13 @@ impl Labels {
     #[must_use]
     pub fn is_empty(&self) -> bool {
         self.0.is_empty()
+    }
+
+    pub(crate) fn mark_syms(&self, marks: &mut SymMarks) {
+        for &(k, v) in &self.0 {
+            marks.mark(k);
+            marks.mark(v);
+        }
     }
 }
 
@@ -168,6 +175,19 @@ impl Requirement {
             num: 0,
         }
     }
+
+    pub(crate) fn mark_syms(&self, marks: &mut SymMarks) {
+        let Self {
+            key,
+            op: _,
+            values,
+            num: _,
+        } = self;
+        marks.mark(*key);
+        for &v in values {
+            marks.mark(v);
+        }
+    }
 }
 
 /// Compiled `labels.Selector`.
@@ -247,6 +267,17 @@ impl LabelSelector {
             *reqs = merged.into_boxed_slice();
         }
     }
+
+    pub(crate) fn mark_syms(&self, marks: &mut SymMarks) {
+        match self {
+            Self::Nothing => {}
+            Self::Reqs(reqs) => {
+                for r in reqs {
+                    r.mark_syms(marks);
+                }
+            }
+        }
+    }
 }
 
 /// `matchFields` requirement on `metadata.name`.
@@ -306,6 +337,19 @@ impl NodeTerm {
                 let found = f.values.binary_search(&node_name).is_ok();
                 found != f.negate
             })
+    }
+
+    pub(crate) fn mark_syms(&self, marks: &mut SymMarks) {
+        let Self { exprs, fields } = self;
+        for r in exprs {
+            r.mark_syms(marks);
+        }
+        for f in fields {
+            let FieldReq { negate: _, values } = f;
+            for &v in values {
+                marks.mark(v);
+            }
+        }
     }
 }
 
@@ -435,6 +479,21 @@ impl AffinityTerm {
                 },
             };
         ns_ok && self.selector.matches(pod_labels, interner)
+    }
+
+    pub(crate) fn mark_syms(&self, marks: &mut SymMarks) {
+        let Self {
+            selector,
+            namespaces,
+            ns_selector,
+            topology_key,
+        } = self;
+        selector.mark_syms(marks);
+        for &ns in namespaces {
+            marks.mark(ns);
+        }
+        ns_selector.mark_syms(marks);
+        marks.mark(*topology_key);
     }
 }
 

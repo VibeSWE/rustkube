@@ -170,26 +170,27 @@ impl SecondaryIndex {
     }
 
     /// Apply one committed mutation of `key` (`cur = None` for deletes) with the
-    /// labels computed by [`Self::prepare`]. Runs no user code.
+    /// labels computed by [`Self::prepare`]. Runs no user code and allocates no
+    /// intermediate `Vec<(&str, &str)>` slice.
     pub(crate) fn apply(&mut self, key: &[u8], cur: Option<&KvEntry>, prepared: Prepared) {
         let Some((gvk, ns, name)) = self.locate(key) else {
             return;
         };
         match (cur, prepared) {
             (Some(e), Some(owned)) => {
-                let labels: Vec<(&str, &str)> = owned
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.as_str()))
-                    .collect();
                 let meta = ObjectMeta {
                     gvk,
                     namespace: ns,
                     name,
-                    labels: &labels,
+                    labels: &[],
                     mod_rev: e.mod_rev.get(),
                     ..Default::default()
                 };
-                self.table.upsert(&mut self.syms, &meta);
+                self.table.upsert_with_labels(
+                    &mut self.syms,
+                    &meta,
+                    owned.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+                );
             }
             (Some(_), None) => debug_assert!(false, "indexed upsert without prepared labels"),
             (None, _) => {
@@ -198,6 +199,34 @@ impl SecondaryIndex {
                 }
             }
         }
+        self.maybe_sweep();
+    }
+
+    /// Bulk-restore helper reusing a caller-owned `scratch` buffer across entries.
+    pub(crate) fn restore_entry(
+        &mut self,
+        key: &[u8],
+        entry: &KvEntry,
+        scratch: &mut Vec<(String, String)>,
+    ) {
+        let Some((gvk, ns, name)) = self.locate(key) else {
+            return;
+        };
+        scratch.clear();
+        self.extractor.extract(&entry.value, scratch);
+        let meta = ObjectMeta {
+            gvk,
+            namespace: ns,
+            name,
+            labels: &[],
+            mod_rev: entry.mod_rev.get(),
+            ..Default::default()
+        };
+        self.table.upsert_with_labels(
+            &mut self.syms,
+            &meta,
+            scratch.iter().map(|(k, v)| (k.as_str(), v.as_str())),
+        );
         self.maybe_sweep();
     }
 

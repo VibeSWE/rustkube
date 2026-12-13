@@ -130,7 +130,8 @@ impl AlignedBuf {
         self.len == 0
     }
 
-    /// Grows (reallocating, power-of-two steps) to at least `len` bytes.
+    /// Grows (power-of-two up to [`SCRATCH_KEEP`], then [`SCRATCH_KEEP`] multiples) to at
+    /// least `len` bytes, dropping the old buffer before allocating the replacement.
     pub fn ensure(&mut self, len: usize) -> Result<()> {
         if len > MAX_ALIGNED_BUF {
             return Err(err(
@@ -139,7 +140,21 @@ impl AlignedBuf {
             ));
         }
         if len > self.len {
-            let want = len.checked_next_power_of_two().unwrap_or(MAX_ALIGNED_BUF);
+            let want = if len <= SCRATCH_KEEP {
+                len.checked_next_power_of_two().unwrap_or(SCRATCH_KEEP)
+            } else {
+                let rem = len % SCRATCH_KEEP;
+                if rem == 0 {
+                    len
+                } else {
+                    len.saturating_add(SCRATCH_KEEP - rem)
+                }
+            };
+            // Drop the old backing Vec before allocating the replacement so old + new are
+            // never held simultaneously.
+            self.raw = Vec::new();
+            self.off = 0;
+            self.len = 0;
             *self = Self::zeroed(want.min(MAX_ALIGNED_BUF));
         }
         Ok(())
@@ -148,6 +163,9 @@ impl AlignedBuf {
     /// Drops a grown buffer back to [`SCRATCH_KEEP`] (call when idle; template 4).
     pub fn shrink_idle(&mut self) {
         if self.len > SCRATCH_KEEP {
+            self.raw = Vec::new();
+            self.off = 0;
+            self.len = 0;
             *self = Self::zeroed(SCRATCH_KEEP);
         }
     }

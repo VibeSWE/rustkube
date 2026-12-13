@@ -84,17 +84,17 @@
 //!   adoption is part of the hard state, so the sidecar holds it before any
 //!   acknowledgement leaves.
 
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, VecDeque};
 use std::sync::Arc;
 
 use bytes::Bytes;
 
 use crate::codec::EntryKind;
-use crate::ha::conf::{ConfChange, Membership, NodeId};
+use crate::ha::conf::{ConfChange, MAX_MEMBERS, Membership, NodeId};
 use crate::ha::log::{HaEntry, HaPayload, RaftLog};
 use crate::ha::msg::{Message, MsgBody, SnapshotChunk};
 use crate::ha::observe::{MAX_PENDING_TRANSITIONS, RoleTransition, TransitionReason};
-use crate::ha::snapshot::SnapshotBlob;
+use crate::ha::snapshot::{SnapshotBlob, SnapshotInfo};
 
 /// Default bound on one snapshot, shared by the receiver ([`NodeConfig::max_snapshot_bytes`])
 /// and the publisher ([`crate::ha::HaConfig::max_snapshot_file_bytes`]): a replica never
@@ -418,6 +418,8 @@ struct Progress {
     /// progress (lost `Append`s / a follower restart): the window is reset after two.
     stuck_rounds: u32,
     stuck_match: u64,
+    /// Waiting for `Replica` to load the wire snapshot blob on demand from disk.
+    snap_pending: bool,
 }
 
 impl Progress {
@@ -435,6 +437,7 @@ impl Progress {
             verify_sent: None,
             stuck_rounds: 0,
             stuck_match: 0,
+            snap_pending: false,
         }
     }
 
@@ -446,6 +449,7 @@ impl Progress {
         self.snap = None;
         self.verify_sent = None;
         self.stuck_rounds = 0;
+        self.snap_pending = false;
     }
 }
 
@@ -456,7 +460,8 @@ struct LeaderRead {
     origin: NodeId,
     ctx: u64,
     boot: u64,
-    acks: BTreeSet<NodeId>,
+    /// Voter bitmask (bit `i` = `self.membership.voters()[i]`; `MAX_MEMBERS == 64`).
+    acks: u64,
     age: u32,
 }
 
@@ -538,7 +543,15 @@ pub struct RaftNode {
     transfer: Option<(NodeId, u32)>,
     inbound: Option<Assembly>,
     installing: Option<(NodeId, u64, u64)>,
+    /// Lightweight metadata of the newest eligible on-disk snapshot send source.
+    snap_meta: Option<SnapshotInfo>,
+    /// Loaded wire snapshot bytes (populated only while a peer is actively receiving a
+    /// snapshot, or for an unbacked transfer-only re-encode).
     snap_src: Option<Arc<SnapshotBlob>>,
+    /// `true` when `snap_src` is an in-memory transfer-only re-encode not backed by disk.
+    snap_src_unbacked: bool,
+    /// `true` when one or more peers need the wire snapshot loaded from disk.
+    snap_load_needed: bool,
     /// A peer needs a snapshot but no eligible send source exists.
     snapshot_wanted: bool,
     stats: NodeStats,
@@ -644,7 +657,10 @@ impl RaftNode {
             transfer: None,
             inbound: None,
             installing: None,
+            snap_meta: None,
             snap_src: None,
+            snap_src_unbacked: false,
+            snap_load_needed: false,
             snapshot_wanted: false,
             stats: NodeStats::default(),
             state_ticks: 0,
@@ -812,10 +828,30 @@ impl RaftNode {
         core::mem::take(&mut self.snapshot_wanted)
     }
 
-    /// The snapshot outbound transfers start from (`None`: none eligible).
+    /// The snapshot currently loaded in RAM for active outbound transfers (`None` when idle).
     #[must_use]
     pub fn snapshot_source(&self) -> Option<&Arc<SnapshotBlob>> {
         self.snap_src.as_ref()
+    }
+
+    /// Lightweight metadata of the newest eligible snapshot send source (`None`: none
+    /// eligible — e.g. oversized legacy or empty-voter snapshot). Present even when the
+    /// compressed bytes are not loaded in RAM.
+    #[must_use]
+    pub fn snapshot_source_meta(&self) -> Option<SnapshotInfo> {
+        self.snap_meta
+    }
+
+    /// `true` when at least one peer is currently in `PState::Snapshot`.
+    #[must_use]
+    pub fn has_active_snapshot_sends(&self) -> bool {
+        self.progress.values().any(|p| p.state == PState::Snapshot)
+    }
+
+    /// `true` when one or more peers need the wire snapshot blob loaded on demand.
+    #[must_use]
+    pub fn needs_snapshot_source(&self) -> bool {
+        self.snap_load_needed
     }
 
     /// Index of the leader's term-start `Noop` (leader only).
@@ -914,10 +950,95 @@ impl RaftNode {
 
     // ------------------------------------------------------------------ inputs
 
+    /// Registers lightweight metadata of an eligible on-disk snapshot send source without
+    /// pinning its compressed bytes in RAM.
+    pub fn set_snapshot_meta(&mut self, info: SnapshotInfo) {
+        if self.snap_meta.is_none_or(|m| m.index <= info.index) {
+            self.snap_meta = Some(info);
+            self.snap_src_unbacked = false;
+            if self.snap_src.as_ref().is_some_and(|b| b.index < info.index)
+                && !self.has_active_snapshot_sends()
+            {
+                self.snap_src = None;
+            }
+        }
+    }
+
+    /// Clears the registered on-disk snapshot metadata (e.g. if the file could not be
+    /// reloaded on demand so a fresh snapshot must be built).
+    pub(crate) fn clear_snapshot_meta(&mut self) {
+        self.snap_meta = None;
+        self.snap_load_needed = false;
+        for p in self.progress.values_mut() {
+            p.snap_pending = false;
+        }
+    }
+
     /// Snapshot leaders stream to followers behind the compacted log.
     pub fn set_snapshot_source(&mut self, blob: Arc<SnapshotBlob>) {
+        self.provide_snapshot_source(blob, false);
+    }
+
+    /// Supplies a wire snapshot blob (either loaded on demand from disk with
+    /// `backed_by_disk = true`, or a transfer-only re-encode with `backed_by_disk = false`)
+    /// and starts/refreshes any pending peer snapshot transfers.
+    pub(crate) fn provide_snapshot_source(
+        &mut self,
+        blob: Arc<SnapshotBlob>,
+        backed_by_disk: bool,
+    ) {
+        let info = SnapshotInfo::from_wire_blob(&blob);
+        if self.snap_meta.is_none_or(|m| m.index <= info.index) {
+            self.snap_meta = Some(info);
+        }
         if self.snap_src.as_ref().is_none_or(|s| s.index <= blob.index) {
             self.snap_src = Some(blob);
+            self.snap_src_unbacked = !backed_by_disk;
+        }
+        self.snap_load_needed = false;
+        let mut ready = [0u64; MAX_MEMBERS];
+        let mut n = 0usize;
+        for (&id, pr) in &mut self.progress {
+            if pr.snap_pending {
+                pr.snap_pending = false;
+                if let Some(slot) = ready.get_mut(n) {
+                    *slot = id;
+                    n += 1;
+                }
+            }
+        }
+        let Some(src) = self.snap_src.clone() else {
+            return;
+        };
+        for &id in ready.get(..n).unwrap_or_default() {
+            if let Some(pr) = self.progress.get_mut(&id) {
+                if let Some(s) = pr.snap.as_mut() {
+                    s.refresh(Some(&src));
+                } else {
+                    pr.state = PState::Snapshot;
+                    pr.inflight.clear();
+                    pr.snap = Some(SnapSend {
+                        blob: Arc::clone(&src),
+                        acked: 0,
+                        sent: 0,
+                        idle: 0,
+                    });
+                }
+            }
+            self.pump_snapshot(id);
+        }
+    }
+
+    /// Drops the in-RAM snapshot blob once no peer is actively receiving a snapshot (an
+    /// unbacked transfer-only re-encode is kept while leading until its transfer finishes
+    /// or leadership is lost).
+    pub(crate) fn clear_idle_snapshot_source(&mut self) {
+        if self.has_active_snapshot_sends() || self.snap_load_needed {
+            return;
+        }
+        if !self.snap_src_unbacked || !self.is_leader() {
+            self.snap_src = None;
+            self.snap_src_unbacked = false;
         }
     }
 
@@ -1209,19 +1330,32 @@ impl RaftNode {
     }
 
     /// Moves every deferred reply whose job completed to the outbox (a reply whose term
-    /// went stale is dropped).
+    /// went stale is dropped) in place without allocating a temporary `Vec`.
     fn release_deferred(&mut self) {
+        if self.deferred.is_empty() {
+            return;
+        }
         let done = self.done_seq;
         let term = self.term;
-        let mut keep = Vec::new();
-        for (need, m) in core::mem::take(&mut self.deferred) {
-            if need > done {
-                keep.push((need, m));
-            } else if m.term == term || matches!(m.body, MsgBody::VoteResp { pre: true, .. }) {
-                self.msgs.push(m);
+        if self.deferred.iter().all(|&(need, _)| need <= done) {
+            for (_, m) in self.deferred.drain(..) {
+                if m.term == term || matches!(m.body, MsgBody::VoteResp { pre: true, .. }) {
+                    self.msgs.push(m);
+                }
+            }
+            return;
+        }
+        let mut i = 0usize;
+        while i < self.deferred.len() {
+            if self.deferred.get(i).is_some_and(|&(need, _)| need <= done) {
+                let (_, m) = self.deferred.remove(i);
+                if m.term == term || matches!(m.body, MsgBody::VoteResp { pre: true, .. }) {
+                    self.msgs.push(m);
+                }
+            } else {
+                i += 1;
             }
         }
-        self.deferred = keep;
     }
 
     fn send_after_persist(&mut self, m: Message) {
@@ -1754,6 +1888,7 @@ impl RaftNode {
         self.election_elapsed = 0;
         self.transfer = None;
         self.progress.clear();
+        self.snap_load_needed = false;
         self.votes.clear();
         self.randomize();
         if changed {
@@ -1805,8 +1940,15 @@ impl RaftNode {
     // ------------------------------------------------------------------ replication
 
     fn broadcast_append(&mut self, allow_empty: bool) {
-        let peers: Vec<NodeId> = self.progress.keys().copied().collect();
-        for p in peers {
+        let mut peers = [0u64; MAX_MEMBERS];
+        let mut n = 0usize;
+        for &id in self.progress.keys() {
+            if let Some(slot) = peers.get_mut(n) {
+                *slot = id;
+                n += 1;
+            }
+        }
+        for &p in peers.get(..n).unwrap_or_default() {
             self.send_append(p, allow_empty);
         }
     }
@@ -2081,18 +2223,21 @@ impl RaftNode {
 
     /// Advances the commit index to the quorum-th largest **durable** index.
     fn maybe_commit(&mut self) -> bool {
-        let mut m: Vec<u64> = self
-            .membership
-            .voters()
-            .iter()
-            .map(|&v| self.match_index(v).unwrap_or(0))
-            .collect();
         let q = self.membership.quorum();
         if q == 0 {
             return false;
         }
-        m.sort_unstable_by(|a, b| b.cmp(a));
-        let Some(&candidate) = m.get(q - 1) else {
+        let mut m = [0u64; MAX_MEMBERS];
+        let mut n = 0usize;
+        for &v in self.membership.voters() {
+            if let Some(slot) = m.get_mut(n) {
+                *slot = self.match_index(v).unwrap_or(0);
+                n += 1;
+            }
+        }
+        let slice = m.get_mut(..n).unwrap_or_default();
+        slice.sort_unstable_by(|a, b| b.cmp(a));
+        let Some(&candidate) = slice.get(q - 1) else {
             return false;
         };
         if candidate > self.commit && self.log.term(candidate) == Some(self.term) {
@@ -2110,15 +2255,16 @@ impl RaftNode {
 
     fn broadcast_heartbeat(&mut self, ctx: u64) {
         let commit = self.commit;
-        let peers: Vec<(NodeId, u64)> = self
-            .progress
-            .iter_mut()
-            .map(|(&id, p)| {
-                p.hb_commit = p.matched.min(commit);
-                (id, p.hb_commit)
-            })
-            .collect();
-        for (id, hb_commit) in peers {
+        let mut peers = [(0u64, 0u64); MAX_MEMBERS];
+        let mut n = 0usize;
+        for (&id, p) in &mut self.progress {
+            p.hb_commit = p.matched.min(commit);
+            if let Some(slot) = peers.get_mut(n) {
+                *slot = (id, p.hb_commit);
+                n += 1;
+            }
+        }
+        for &(id, hb_commit) in peers.get(..n).unwrap_or_default() {
             let body = MsgBody::Heartbeat {
                 commit: hb_commit,
                 ctx,
@@ -2164,11 +2310,14 @@ impl RaftNode {
         if lagging {
             self.send_append(from, false);
         }
-        if self.membership.is_voter(from) {
-            for r in self.reads.iter_mut().filter(|r| r.seq <= ctx) {
-                r.acks.insert(from);
+        if let Ok(bit) = self.membership.voters().binary_search(&from) {
+            if bit < u64::BITS as usize {
+                let mask = 1u64 << bit;
+                for r in self.reads.iter_mut().filter(|r| r.seq <= ctx) {
+                    r.acks |= mask;
+                }
+                self.confirm_reads();
             }
-            self.confirm_reads();
         }
     }
 
@@ -2176,7 +2325,8 @@ impl RaftNode {
         let q = self.membership.quorum();
         while let Some(r) = self.reads.front() {
             let self_vote = usize::from(self.membership.is_voter(self.cfg.id));
-            if r.acks.len() + self_vote < q {
+            let acks = usize::try_from(r.acks.count_ones()).unwrap_or(usize::MAX);
+            if acks + self_vote < q {
                 break;
             }
             let Some(r) = self.reads.pop_front() else {
@@ -2237,7 +2387,7 @@ impl RaftNode {
             origin,
             ctx,
             boot,
-            acks: BTreeSet::new(),
+            acks: 0,
             age: 0,
         });
         if self.membership.quorum() <= 1 {
@@ -2304,6 +2454,23 @@ impl RaftNode {
     }
 
     fn adopt_leader_membership(&mut self, membership: Membership) {
+        if !self.reads.is_empty() {
+            let old_voters = self.membership.voters();
+            let new_voters = membership.voters();
+            for r in &mut self.reads {
+                let mut remapped = 0u64;
+                for (old_idx, &id) in old_voters.iter().enumerate() {
+                    if old_idx < u64::BITS as usize && (r.acks & (1u64 << old_idx)) != 0 {
+                        if let Ok(new_idx) = new_voters.binary_search(&id) {
+                            if new_idx < u64::BITS as usize {
+                                remapped |= 1u64 << new_idx;
+                            }
+                        }
+                    }
+                }
+                r.acks = remapped;
+            }
+        }
         self.membership = membership;
         if !self.is_leader() {
             return;
@@ -2410,14 +2577,27 @@ impl RaftNode {
     // ------------------------------------------------------------------ snapshots
 
     fn start_snapshot(&mut self, to: NodeId) {
-        let Some(blob) = self.snap_src.clone() else {
-            self.snapshot_wanted = true;
+        let fresh_blob = self
+            .snap_src
+            .as_ref()
+            .filter(|b| self.snap_meta.is_none_or(|m| b.index >= m.index))
+            .cloned();
+        let Some(blob) = fresh_blob else {
+            if self.snap_meta.is_some() {
+                if let Some(pr) = self.progress.get_mut(&to) {
+                    pr.snap_pending = true;
+                    self.snap_load_needed = true;
+                }
+            } else {
+                self.snapshot_wanted = true;
+            }
             return;
         };
         let Some(pr) = self.progress.get_mut(&to) else {
             return;
         };
         pr.state = PState::Snapshot;
+        pr.snap_pending = false;
         pr.inflight.clear();
         pr.snap = Some(SnapSend {
             blob,
@@ -2431,27 +2611,41 @@ impl RaftNode {
     fn pump_snapshot(&mut self, to: NodeId) {
         let chunk = self.cfg.snapshot_chunk_bytes.max(1);
         let chunk_u64 = u64::try_from(chunk).unwrap_or(u64::MAX);
-        let mut out = Vec::new();
+        let mut out = [None, None];
+        let mut out_len = 0usize;
         if let Some(s) = self.progress.get_mut(&to).and_then(|p| p.snap.as_mut()) {
             let total = u64::try_from(s.blob.bytes.len()).unwrap_or(u64::MAX);
             // Window of two chunks in flight.
-            while s.sent < total && s.sent < s.acked.saturating_add(2 * chunk_u64) {
+            while s.sent < total
+                && s.sent < s.acked.saturating_add(2 * chunk_u64)
+                && out_len < out.len()
+            {
                 let lo = usize::try_from(s.sent).unwrap_or(usize::MAX);
                 let hi = lo.saturating_add(chunk).min(s.blob.bytes.len());
-                let data = Bytes::copy_from_slice(s.blob.bytes.get(lo..hi).unwrap_or_default());
-                out.push(SnapshotChunk {
-                    index: s.blob.index,
-                    term: s.blob.term,
-                    total_len: total,
-                    total_crc: s.blob.crc,
-                    offset: s.sent,
-                    data,
-                });
+                let data = if lo <= hi {
+                    // PERF-ALLOW(bytes-slice-retention): transient outbound snapshot chunk
+                    // slice; dropped as soon as the sender flushes the frame and the
+                    // on-demand snapshot source is released once no peer is in Snapshot.
+                    s.blob.bytes.slice(lo..hi)
+                } else {
+                    Bytes::new()
+                };
+                if let Some(slot) = out.get_mut(out_len) {
+                    *slot = Some(SnapshotChunk {
+                        index: s.blob.index,
+                        term: s.blob.term,
+                        total_len: total,
+                        total_crc: s.blob.crc,
+                        offset: s.sent,
+                        data,
+                    });
+                    out_len += 1;
+                }
                 s.sent = u64::try_from(hi).unwrap_or(u64::MAX);
                 s.idle = 0;
             }
         }
-        for c in out {
+        for c in out.into_iter().flatten() {
             self.stats.snapshot_chunks_sent += 1;
             self.send(to, self.term, MsgBody::Snapshot(c));
         }
@@ -2459,20 +2653,32 @@ impl RaftNode {
 
     fn tick_snapshots(&mut self) {
         let limit = self.cfg.election_ticks.max(1);
-        let mut resend = Vec::new();
+        let mut resend = [0u64; MAX_MEMBERS];
+        let mut n = 0usize;
         let src = self.snap_src.as_ref();
+        let meta = self.snap_meta;
         for (&id, p) in &mut self.progress {
             if let Some(s) = p.snap.as_mut() {
                 s.idle += 1;
                 if s.idle >= limit {
                     s.sent = s.acked;
                     s.idle = 0;
-                    s.refresh(src);
-                    resend.push(id);
+                    let newer_on_disk = meta.is_some_and(|m| m.index > s.blob.index)
+                        && src.is_none_or(|b| b.index < meta.map_or(0, |m| m.index));
+                    if newer_on_disk {
+                        p.snap_pending = true;
+                        self.snap_load_needed = true;
+                    } else {
+                        s.refresh(src);
+                        if let Some(slot) = resend.get_mut(n) {
+                            *slot = id;
+                            n += 1;
+                        }
+                    }
                 }
             }
         }
-        for id in resend {
+        for &id in resend.get(..n).unwrap_or_default() {
             self.pump_snapshot(id);
         }
     }
@@ -2494,6 +2700,16 @@ impl RaftNode {
             s.sent = 0;
             // Restart from the newest eligible snapshot, never keep re-streaming a stale
             // (e.g. oversized) blob the receiver refuses.
+            let newer_on_disk = self.snap_meta.is_some_and(|m| m.index > s.blob.index)
+                && self
+                    .snap_src
+                    .as_ref()
+                    .is_none_or(|b| b.index < self.snap_meta.map_or(0, |m| m.index));
+            if newer_on_disk {
+                pr.snap_pending = true;
+                self.snap_load_needed = true;
+                return;
+            }
             s.refresh(self.snap_src.as_ref());
         } else if next >= total {
             pr.matched = pr.matched.max(index);
@@ -2534,6 +2750,10 @@ impl RaftNode {
             done(self, 0, true);
             return;
         }
+        let Ok(total_usize) = usize::try_from(c.total_len) else {
+            done(self, 0, true);
+            return;
+        };
         let same = |a: &Assembly| {
             (a.index, a.term, a.total, a.crc) == (c.index, c.term, c.total_len, c.total_crc)
         };
@@ -2544,12 +2764,20 @@ impl RaftNode {
                 .as_ref()
                 .is_some_and(|a| same(a) && !a.buf.is_empty())
         {
+            // Pre-size cleanly without blindly committing hundreds of MiB on a tiny
+            // malformed chunk; subsequent growth caps `reserve_exact` at `total_usize`
+            // so `Assembly::buf` never doubles past `total_len`.
+            let init_cap = if total_usize <= c.data.len().saturating_mul(16).max(1 << 20) {
+                total_usize
+            } else {
+                c.data.len().max(64 * 1024).min(total_usize)
+            };
             self.inbound = Some(Assembly {
                 index: c.index,
                 term: c.term,
                 total: c.total_len,
                 crc: c.total_crc,
-                buf: Vec::new(),
+                buf: Vec::with_capacity(init_cap),
             });
         }
         let Some(a) = self.inbound.as_mut().filter(|a| same(a)) else {
@@ -2562,6 +2790,24 @@ impl RaftNode {
         if c.offset != have {
             done(self, have, false);
             return;
+        }
+        let need = a.buf.len().saturating_add(c.data.len());
+        if need > total_usize {
+            self.inbound = None;
+            done(self, 0, true);
+            return;
+        }
+        if need > a.buf.capacity() {
+            let mut target = a
+                .buf
+                .capacity()
+                .saturating_mul(2)
+                .max(need)
+                .min(total_usize);
+            if target.saturating_mul(2) >= total_usize {
+                target = total_usize;
+            }
+            a.buf.reserve_exact(target.saturating_sub(a.buf.len()));
         }
         a.buf.extend_from_slice(&c.data);
         let have = u64::try_from(a.buf.len()).unwrap_or(u64::MAX);

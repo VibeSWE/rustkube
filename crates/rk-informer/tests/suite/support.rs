@@ -3,7 +3,7 @@
 
 use std::collections::BTreeMap;
 
-use rk_api_meta::{ObjectMeta, OwnerReference};
+use rk_api_meta::{ManagedFieldsEntry, ObjectMeta, OwnerReference};
 use rk_client_api::mock::MockClient;
 use rk_client_api::{
     ClientError, ContentFormat, EncodedBody, GroupVersionKind, GroupVersionResource, ObjectRef,
@@ -63,6 +63,14 @@ impl TestPod {
         self
     }
 
+    pub(crate) fn with_managed_field(mut self, manager: &str) -> Self {
+        self.meta.managed_fields.push(ManagedFieldsEntry {
+            manager: manager.to_owned(),
+            ..ManagedFieldsEntry::default()
+        });
+        self
+    }
+
     pub(crate) fn to_raw(&self) -> RawObject {
         let body = self
             .encode(ContentFormat::Protobuf)
@@ -103,7 +111,7 @@ impl ResourceObject for TestPod {
 
     fn encode(&self, format: ContentFormat) -> Result<EncodedBody, ClientError> {
         // Simple deterministic pipe-delimited codec (no serde_json dependency needed):
-        // ns|name|uid|rv|node|phase|k1=v1,k2=v2|o1,o2
+        // ns|name|uid|rv|node|phase|k1=v1,k2=v2|o1,o2|m1,m2
         let labels = self
             .meta
             .labels
@@ -122,9 +130,16 @@ impl ResourceObject for TestPod {
             .map(|o| o.uid.as_str())
             .collect::<Vec<_>>()
             .join(",");
+        let managers = self
+            .meta
+            .managed_fields
+            .iter()
+            .map(|m| m.manager.as_str())
+            .collect::<Vec<_>>()
+            .join(",");
         let node = self.node_name.as_deref().unwrap_or("");
         let wire = format!(
-            "{}|{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}|{}",
             self.meta.namespace,
             self.meta.name,
             self.meta.uid,
@@ -133,6 +148,7 @@ impl ResourceObject for TestPod {
             self.phase,
             labels,
             owners,
+            managers,
         );
         Ok(EncodedBody::new(format, wire))
     }
@@ -140,8 +156,8 @@ impl ResourceObject for TestPod {
     fn decode(body: &EncodedBody) -> Result<Self, ClientError> {
         let text =
             core::str::from_utf8(body.as_slice()).map_err(|e| ClientError::codec(e.to_string()))?;
-        let parts: Vec<&str> = text.splitn(8, '|').collect();
-        if parts.len() != 8 {
+        let parts: Vec<&str> = text.splitn(9, '|').collect();
+        if parts.len() != 9 {
             return Err(ClientError::codec(format!(
                 "malformed TestPod wire: {text}"
             )));
@@ -168,6 +184,17 @@ impl ResourceObject for TestPod {
                 })
                 .collect()
         };
+        let managed_fields = if parts[8].is_empty() {
+            Vec::new()
+        } else {
+            parts[8]
+                .split(',')
+                .map(|manager| ManagedFieldsEntry {
+                    manager: manager.to_owned(),
+                    ..ManagedFieldsEntry::default()
+                })
+                .collect()
+        };
         Ok(Self {
             meta: ObjectMeta {
                 namespace: parts[0].to_owned(),
@@ -176,6 +203,7 @@ impl ResourceObject for TestPod {
                 resource_version: parts[3].to_owned(),
                 labels,
                 owner_references,
+                managed_fields,
                 ..ObjectMeta::default()
             },
             node_name: (!parts[4].is_empty()).then(|| parts[4].to_owned()),

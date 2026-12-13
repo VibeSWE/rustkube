@@ -106,6 +106,7 @@ use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
 use std::os::fd::OwnedFd;
+use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 use std::os::unix::process::CommandExt as _;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, ExitStatus, Stdio};
@@ -216,11 +217,22 @@ impl RuntimeExe {
     }
 
     /// What rt passes as `--launch` (rt runs it with argv\[0\] `rustkube-launch`).
+    ///
+    /// Under [`Self::SelfExe`], prefers a sibling regular executable named
+    /// `rustkube-launch` alongside the multicall executable (provided it is
+    /// not a symlink or hardlink to the multicall binary / `/proc/self/exe`)
+    /// so `shareProcessNamespace: true` pods' resident `pidns-init` uses the
+    /// tiny standalone launcher instead of mapping the full server binary;
+    /// falls back seamlessly to [`SELF_EXE_PROC`] when only the single
+    /// multicall binary is installed.
     fn launch_bin(&self) -> PathBuf {
         match self {
             Self::Siblings(dir) => dir.join("rustkube-launch"),
-            // rt execs this: its own (= the anchor's = the server's) inode.
-            Self::SelfExe(_) => PathBuf::from(SELF_EXE_PROC),
+            // Prefer standalone sibling `rustkube-launch` when installed; else
+            // fall back to rt's own (= the anchor's = the server's) inode.
+            Self::SelfExe(exe) => {
+                standalone_sibling_launch(exe).unwrap_or_else(|| PathBuf::from(SELF_EXE_PROC))
+            }
         }
     }
 
@@ -258,6 +270,32 @@ impl RuntimeExe {
             ))),
         }
     }
+}
+
+/// Returns `<dir>/rustkube-launch` alongside `exe` when it is a standalone
+/// regular executable file (never a symlink and never a hardlink to `exe` or
+/// [`SELF_EXE_PROC`]).
+fn standalone_sibling_launch(exe: &Path) -> Option<PathBuf> {
+    let candidate = exe.parent()?.join("rustkube-launch");
+    let lmeta = std::fs::symlink_metadata(&candidate).ok()?;
+    if !lmeta.file_type().is_file() {
+        return None;
+    }
+    if (lmeta.permissions().mode() & 0o111) == 0 {
+        return None;
+    }
+    let cand_id = (lmeta.dev(), lmeta.ino());
+    if let Ok(exe_meta) = std::fs::metadata(exe) {
+        if (exe_meta.dev(), exe_meta.ino()) == cand_id {
+            return None;
+        }
+    }
+    if let Ok(self_meta) = std::fs::metadata(SELF_EXE_PROC) {
+        if (self_meta.dev(), self_meta.ino()) == cand_id {
+            return None;
+        }
+    }
+    Some(candidate)
 }
 
 /// A running, server-owned `rustkube-anchor` (+ its `rustkube-rt`), either
@@ -3707,7 +3745,6 @@ async fn retire_owned_subtree(
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
-    use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
     use super::*;
 
@@ -3819,6 +3856,43 @@ mod tests {
             "{}",
             err.message()
         );
+    }
+
+    #[test]
+    fn self_exe_prefers_standalone_sibling_rustkube_launch_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let mc = dir.path().join("rustkube");
+        std::fs::write(&mc, b"#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&mc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let exe = RuntimeExe::SelfExe(mc.clone());
+
+        // 1. Absent sibling -> falls back to /proc/self/exe.
+        assert_eq!(exe.launch_bin(), PathBuf::from(SELF_EXE_PROC));
+
+        // 2. Non-executable regular file -> falls back to /proc/self/exe.
+        let launch = dir.path().join("rustkube-launch");
+        std::fs::write(&launch, b"not executable").unwrap();
+        std::fs::set_permissions(&launch, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert_eq!(exe.launch_bin(), PathBuf::from(SELF_EXE_PROC));
+
+        // 3. Regular executable standalone sibling -> preferred.
+        std::fs::set_permissions(&launch, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(exe.launch_bin(), launch);
+
+        // 4. Symlink back to multicall binary -> ignored, falls back.
+        std::fs::remove_file(&launch).unwrap();
+        std::os::unix::fs::symlink(&mc, &launch).unwrap();
+        assert_eq!(exe.launch_bin(), PathBuf::from(SELF_EXE_PROC));
+
+        // 5. Symlink to /proc/self/exe -> ignored, falls back.
+        std::fs::remove_file(&launch).unwrap();
+        std::os::unix::fs::symlink(SELF_EXE_PROC, &launch).unwrap();
+        assert_eq!(exe.launch_bin(), PathBuf::from(SELF_EXE_PROC));
+
+        // 6. Hardlink to multicall binary -> ignored, falls back.
+        std::fs::remove_file(&launch).unwrap();
+        std::fs::hard_link(&mc, &launch).unwrap();
+        assert_eq!(exe.launch_bin(), PathBuf::from(SELF_EXE_PROC));
     }
 
     #[test]

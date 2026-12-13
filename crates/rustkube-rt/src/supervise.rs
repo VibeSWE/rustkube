@@ -193,38 +193,53 @@ impl Live {
             return;
         }
         use rustix::event::{PollFd, PollFlags};
+        const MAX_ATTACH_FDS: usize = MAX_ATTACH * 2;
         let closed = PollFlags::ERR | PollFlags::HUP | PollFlags::NVAL;
         let zero = rustix::event::Timespec {
             tv_sec: 0,
             tv_nsec: 0,
         };
-        let mut dead: Vec<bool> = Vec::with_capacity(self.attach.len() * 2);
+        let mut dead = [false; MAX_ATTACH_FDS];
         {
-            let mut pfds: Vec<PollFd<'_>> = Vec::with_capacity(self.attach.len() * 2);
+            let mut pfds = core::array::from_fn::<PollFd<'_>, MAX_ATTACH_FDS, _>(|_| {
+                PollFd::new(&self.pidfd, PollFlags::empty())
+            });
+            let mut count = 0usize;
             for target in &self.attach {
                 match target {
                     AttachTarget::Split(pair) => {
                         for fd in pair.iter().flatten() {
-                            pfds.push(PollFd::new(fd, PollFlags::empty()));
+                            if let Some(slot) = pfds.get_mut(count) {
+                                *slot = PollFd::new(fd, PollFlags::empty());
+                                count += 1;
+                            }
                         }
                     }
                     AttachTarget::Merged(fd) => {
-                        pfds.push(PollFd::new(fd, PollFlags::empty()));
+                        if let Some(slot) = pfds.get_mut(count) {
+                            *slot = PollFd::new(fd, PollFlags::empty());
+                            count += 1;
+                        }
                     }
                 }
             }
-            if pfds.is_empty() {
+            if count == 0 {
                 self.attach.clear();
                 return;
             }
+            let Some(active) = pfds.get_mut(..count) else {
+                return;
+            };
             loop {
-                match rustix::event::poll(&mut pfds, Some(&zero)) {
+                match rustix::event::poll(active, Some(&zero)) {
                     Ok(_) => break,
                     Err(rustix::io::Errno::INTR) => {}
                     Err(_) => return,
                 }
             }
-            dead.extend(pfds.iter().map(|p| p.revents().intersects(closed)));
+            for (d, p) in dead.iter_mut().zip(active.iter()) {
+                *d = p.revents().intersects(closed);
+            }
         }
         let mut idx = 0usize;
         self.attach.retain_mut(|target| match target {
@@ -483,7 +498,11 @@ impl Rt {
                 self.slots.len() - 1
             }
         };
-        let generation = self.slot_gen.get(i).copied().unwrap_or(0).wrapping_add(1);
+        self.next_slot_gen = self.next_slot_gen.wrapping_add(1);
+        if self.next_slot_gen == 0 {
+            self.next_slot_gen = 1;
+        }
+        let generation = self.next_slot_gen;
         if let Some(g) = self.slot_gen.get_mut(i) {
             *g = generation;
         }
@@ -725,7 +744,7 @@ impl Rt {
 
     fn pipe_ready(&mut self, i: usize, k: usize) {
         let now = SystemTime::now();
-        self.logbuf.clear();
+        rt::reset_scratch(&mut self.logbuf);
         let Some(l) = self.slots.get_mut(i).and_then(Option::as_mut) else {
             return;
         };
@@ -772,6 +791,7 @@ impl Rt {
             });
         }
         self.write_log(i, now);
+        rt::reset_scratch(&mut self.logbuf);
     }
 
     fn write_log(&mut self, i: usize, now: SystemTime) {
@@ -818,13 +838,14 @@ impl Rt {
     /// Flushes buffered partial lines as `P` records (before `Reexec`).
     pub(crate) fn flush_partials(&mut self, i: usize) {
         let now = SystemTime::now();
-        self.logbuf.clear();
+        rt::reset_scratch(&mut self.logbuf);
         if let Some(l) = self.slots.get_mut(i).and_then(Option::as_mut) {
             for (k, sp) in l.splitters.iter_mut().enumerate() {
                 sp.flush_partial(&mut self.logbuf, now, stream_kind(k));
             }
         }
         self.write_log(i, now);
+        rt::reset_scratch(&mut self.logbuf);
     }
 
     /// Grace deadline passed ⇒ `cgroup.kill` (every process of the container) + pidfd
@@ -935,6 +956,15 @@ impl Rt {
         let Some(l) = self.slots.get_mut(i).and_then(Option::take) else {
             return;
         };
+        while self.slots.last().is_some_and(Option::is_none) {
+            self.slots.pop();
+            self.slot_gen.pop();
+        }
+        let cap = self.slots.capacity();
+        if cap > 64 && self.slots.len().saturating_mul(4) < cap {
+            self.slots.shrink_to_fit();
+            self.slot_gen.shrink_to_fit();
+        }
         // Only our own mapping: never a newer slot for a reused id.
         if self.by_id.get(&l.id) == Some(&i) {
             self.by_id.remove(&l.id);

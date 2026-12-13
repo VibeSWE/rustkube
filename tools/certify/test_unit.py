@@ -3,12 +3,14 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
 from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tarfile
 import tempfile
+import textwrap
 import unittest
 import uuid
 import xml.etree.ElementTree as ET
@@ -304,6 +306,33 @@ class ProofTests(unittest.TestCase):
         self.assertEqual(failed.returncode, 1)
         self.assertIn("ParallelTotal", failed.stderr)
         self.assertFalse((self.root / "qualification").exists())
+
+    def test_workflow_qualification_with_runner_errexit(self):
+        # Exercise the workflow's actual shell under the runner's bash -e.
+        # Exit 1 is shared by PARTIAL-PASS and FAIL, so both signals matter.
+        workflow = (REPO / ".github/workflows/release.yml").read_text()
+        step = workflow.split("        id: qualify\n", 1)[1].split("\n      - ", 1)[0]
+        script = textwrap.dedent(step.split("        run: |\n", 1)[1])
+        dist = self.root / "dist"
+        dist.mkdir()
+        c.save_json(dist / "package.json", {"artifact_digest": "a" * 64})
+        stub = self.root / "tools/release-artifact-qualify/run.sh"
+        stub.parent.mkdir(parents=True)
+        stub.write_text('#!/bin/sh\necho "$REPORT" > "dist/rustkube-$RC_ID.qualify.json"\nexit "$STATUS"\n')
+        stub.chmod(0o755)
+        output = self.root / "outputs"
+        for status, verdict, ok in ((0, "PASS", True), (1, "PARTIAL-PASS", True),
+                                    (1, "FAIL", False), (1, "PASS", False), (0, "PARTIAL-PASS", False),
+                                    (2, "PARTIAL-PASS", False), (1, None, False)):
+            with self.subTest(status=status, verdict=verdict):
+                output.write_text("")
+                report = '{"verdict":"' + verdict + '"}' if verdict else "malformed"
+                env = dict(os.environ, RUNNER_TEMP=str(self.root), RC_ID="probe", GITHUB_OUTPUT=str(output),
+                           REPORT=report, STATUS=str(status))
+                result = subprocess.run(["bash", "-eo", "pipefail", "-c", script], cwd=self.root,
+                                        env=env, capture_output=True, text=True)
+                self.assertEqual(result.returncode, 0 if ok else 1, result.stderr)
+                self.assertEqual(output.read_text(), f"verdict={verdict or 'FAIL'}\n")
 
     def test_workflow_order_and_disposable_jobs(self):
         workflow = (REPO / ".github/workflows/conformance-proof.yml").read_text()

@@ -28,6 +28,10 @@ use crate::queue::{QueueConfig, QueueGuard, WorkQueue};
 /// Default upper bound on distinct delayed keys waiting in the deadline heap.
 pub const DEFAULT_MAX_DELAYED: usize = 100_000;
 
+const SHRINK_THRESHOLD: usize = 256;
+const SHRINK_TARGET: usize = 64;
+const READY_BUF_MAX_BYTES: usize = 64 * 1024;
+
 /// Configuration for a [`DelayingQueue`].
 #[derive(Clone, Debug)]
 pub struct DelayingQueueConfig {
@@ -137,6 +141,17 @@ impl<K: Eq + Hash + Clone> DelayState<K> {
         }
     }
 
+    fn shrink_if_empty(&mut self) {
+        if self.entries.is_empty() && self.heap.is_empty() {
+            if self.heap.capacity() > SHRINK_THRESHOLD {
+                self.heap.shrink_to(SHRINK_TARGET);
+            }
+            if self.entries.capacity() > SHRINK_THRESHOLD {
+                self.entries.shrink_to(SHRINK_TARGET);
+            }
+        }
+    }
+
     fn peek_live_deadline(&mut self) -> Option<QueueInstant> {
         while let Some(top) = self.heap.peek() {
             let is_live = self
@@ -148,6 +163,7 @@ impl<K: Eq + Hash + Clone> DelayState<K> {
             }
             self.heap.pop();
         }
+        self.shrink_if_empty();
         None
     }
 
@@ -185,6 +201,7 @@ impl<K: Eq + Hash + Clone> DelayState<K> {
                 out.push(entry.key);
             }
         }
+        self.shrink_if_empty();
         None
     }
 }
@@ -590,6 +607,7 @@ where
             state.stopped = true;
             state.heap.clear();
             state.entries.clear();
+            state.shrink_if_empty();
         }
         self.inner.wakeup.notify_waiters();
         self.inner.capacity_notify.notify_waiters();
@@ -670,6 +688,18 @@ impl<K> Drop for DriverExitGuard<K> {
     }
 }
 
+#[inline]
+fn shrink_ready_buf<K>(ready_buf: &mut Vec<K>) {
+    if ready_buf.capacity() > SHRINK_THRESHOLD
+        || ready_buf
+            .capacity()
+            .saturating_mul(core::mem::size_of::<K>())
+            > READY_BUF_MAX_BYTES
+    {
+        *ready_buf = Vec::new();
+    }
+}
+
 async fn run_delay_loop<K>(
     weak: Weak<DelayInner<K>>,
     wakeup: Arc<Notify>,
@@ -701,6 +731,7 @@ async fn run_delay_loop<K>(
         for key in ready_buf.drain(..) {
             inner.queue.add(key);
         }
+        shrink_ready_buf(&mut ready_buf);
         if drained_any {
             inner.capacity_notify.notify_waiters();
         }
@@ -723,5 +754,116 @@ async fn run_delay_loop<K>(
                 () = notified => {}
             }
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use core::time::Duration;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::clock::ManualClock;
+
+    #[test]
+    fn post_burst_delay_drain_shrinks_heap_and_entries() {
+        let clock = ManualClock::paused();
+        let cfg = DelayingQueueConfig::new().with_clock(QueueClock::Manual(Arc::clone(&clock)));
+        let q = DelayingQueue::<usize>::with_config(cfg).expect("delaying queue");
+
+        let burst = 1_000usize;
+        for i in 0..burst {
+            q.try_add_after(i, Duration::from_millis(10))
+                .expect("schedule");
+        }
+        {
+            let state = q.inner.state.lock().unwrap();
+            assert!(state.heap.capacity() > SHRINK_THRESHOLD);
+            assert!(state.entries.capacity() > SHRINK_THRESHOLD);
+        }
+
+        clock.advance(Duration::from_millis(10));
+        let moved = q.flush_ready();
+        assert_eq!(moved, burst);
+        {
+            let state = q.inner.state.lock().unwrap();
+            assert!(state.heap.is_empty());
+            assert!(state.entries.is_empty());
+            assert!(
+                state.heap.capacity() <= SHRINK_THRESHOLD,
+                "heap capacity should shrink after drain, got {}",
+                state.heap.capacity()
+            );
+            assert!(
+                state.entries.capacity() <= SHRINK_THRESHOLD,
+                "entries capacity should shrink after drain, got {}",
+                state.entries.capacity()
+            );
+        }
+
+        // Subsequent delayed schedules continue working normally.
+        q.try_add_after(9_999, Duration::from_millis(5))
+            .expect("post-shrink schedule");
+        assert_eq!(q.delayed_len(), 1);
+        clock.advance(Duration::from_millis(5));
+        assert_eq!(q.flush_ready(), 1);
+    }
+
+    #[test]
+    fn shrink_ready_buf_reclaims_post_burst_capacity() {
+        let mut small_buf: Vec<usize> = Vec::with_capacity(64);
+        let steady_cap = small_buf.capacity();
+        shrink_ready_buf(&mut small_buf);
+        assert_eq!(small_buf.capacity(), steady_cap);
+
+        let mut burst_buf: Vec<usize> = Vec::with_capacity(1_024);
+        assert!(burst_buf.capacity() > SHRINK_THRESHOLD);
+        shrink_ready_buf(&mut burst_buf);
+        assert_eq!(burst_buf.capacity(), 0);
+
+        // Large element type exceeding 64 KiB even when item count <= 256.
+        let mut wide_buf: Vec<[u8; 1024]> = Vec::with_capacity(100);
+        assert!(wide_buf.capacity() <= SHRINK_THRESHOLD);
+        assert!(wide_buf.capacity() * core::mem::size_of::<[u8; 1024]>() > READY_BUF_MAX_BYTES);
+        shrink_ready_buf(&mut wide_buf);
+        assert_eq!(wide_buf.capacity(), 0);
+    }
+
+    #[tokio::test]
+    async fn delay_loop_post_burst_drains_and_shrinks() {
+        let clock = ManualClock::paused();
+        let cfg = DelayingQueueConfig::new().with_clock(QueueClock::Manual(Arc::clone(&clock)));
+        let q = DelayingQueue::<usize>::with_config(cfg).expect("delaying queue");
+
+        let burst = 600usize;
+        for i in 0..burst {
+            q.try_add_after(i, Duration::from_millis(20))
+                .expect("schedule");
+        }
+        {
+            let state = q.inner.state.lock().unwrap();
+            assert!(state.heap.capacity() > SHRINK_THRESHOLD);
+            assert!(state.entries.capacity() > SHRINK_THRESHOLD);
+        }
+
+        // Advance clock and consume all items via the background delay loop.
+        clock.advance(Duration::from_millis(20));
+        for _ in 0..burst {
+            let guard = tokio::time::timeout(Duration::from_secs(2), q.get())
+                .await
+                .expect("timeout")
+                .expect("item");
+            guard.done();
+        }
+
+        {
+            let state = q.inner.state.lock().unwrap();
+            assert!(state.heap.is_empty());
+            assert!(state.entries.is_empty());
+            assert!(state.heap.capacity() <= SHRINK_THRESHOLD);
+            assert!(state.entries.capacity() <= SHRINK_THRESHOLD);
+        }
+        q.shut_down();
     }
 }

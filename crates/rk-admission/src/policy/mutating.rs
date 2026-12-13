@@ -27,7 +27,7 @@ use rk_cel::CelAuthorizer;
 use serde_json::Value;
 
 use super::cel::{self, Activation, CompiledExpr, CompiledVariable, Evaluator, eval_to_json};
-use super::jsonpatch::{MergeSchema, apply_patch, merge_apply_with};
+use super::jsonpatch::{MergeSchema, merge_apply_with, patched};
 use super::matching::{MatchInputs, RequestAttrs};
 use super::params::{self, ParamQuery, ParamSource, Params};
 use super::validating::{
@@ -413,14 +413,45 @@ impl MutatingPolicyHook {
         // One runtime cost budget for the whole evaluation: every match
         // condition and every mutation of every parameter set.
         let mut cost = 0;
+        let mut base_act: Option<Activation> = None;
+        let mut base_act_dirty = false;
         for param in &sets {
-            let act = Activation::new(
-                Some(&cur),
-                inp.old_object,
-                m.request,
-                param.as_ref(),
-                m.namespace_object,
-            )?;
+            let act = match (&base_act, base_act_dirty) {
+                (None, _) => {
+                    let built = Activation::new(
+                        Some(&cur),
+                        inp.old_object,
+                        m.request,
+                        None,
+                        m.namespace_object,
+                    )?;
+                    let with_p = if param.is_some() {
+                        built.with_params(param.as_ref())?
+                    } else {
+                        built.clone()
+                    };
+                    base_act = Some(built);
+                    with_p
+                }
+                (Some(base), true) => {
+                    let updated = base.with_object(&cur)?;
+                    let with_p = if param.is_some() {
+                        updated.with_params(param.as_ref())?
+                    } else {
+                        updated.clone()
+                    };
+                    base_act = Some(updated);
+                    base_act_dirty = false;
+                    with_p
+                }
+                (Some(base), false) => {
+                    if param.is_some() {
+                        base.with_params(param.as_ref())?
+                    } else {
+                        base.clone()
+                    }
+                }
+            };
             let mut ev = Evaluator::new(&act, &p.variables)
                 .with_cost_used(cost)
                 .with_authorizer(m.authorizer);
@@ -430,20 +461,42 @@ impl MutatingPolicyHook {
                 continue;
             }
             applied = true;
+            let mut step_act = act;
+            let mut step_dirty = false;
             for (ty, e) in &p.mutations {
-                let act = act.with_object(&cur)?;
-                let mut ev = Evaluator::new(&act, &p.variables)
+                if step_dirty {
+                    step_act = step_act.with_object(&cur)?;
+                    step_dirty = false;
+                }
+                let mut ev = Evaluator::new(&step_act, &p.variables)
                     .with_cost_used(cost)
                     .with_authorizer(m.authorizer);
                 let out = ev.eval(e);
                 cost = ev.cost_used();
                 let out = eval_to_json(out?)?;
-                let before = cur.clone();
-                apply_mutation(&mut cur, *ty, &out, m.merge_schema)?;
-                changed |= match m.defaulter {
-                    Some(retype) => retype(&before, &mut cur)?,
-                    None => cur != before,
-                };
+                let step_changed =
+                    if m.defaulter.is_none() && changed && *ty == PatchType::ApplyConfiguration {
+                        apply_configuration_in_place(&mut cur, &out, m.merge_schema)?;
+                        true
+                    } else {
+                        let mut next = apply_mutation_cloned(&cur, *ty, &out, m.merge_schema)?;
+                        let did_change = match m.defaulter {
+                            Some(retype) => retype(&cur, &mut next)?,
+                            None => next != cur,
+                        };
+                        cur = next;
+                        did_change
+                    };
+                if step_changed {
+                    changed = true;
+                    step_dirty = true;
+                    base_act_dirty = true;
+                } else if m.defaulter.is_some() {
+                    // Defaulter may have materialized default fields even when
+                    // the pre-default decoded form equaled `before`.
+                    step_dirty = true;
+                    base_act_dirty = true;
+                }
             }
         }
         Ok(applied.then_some(Mutated {
@@ -453,12 +506,23 @@ impl MutatingPolicyHook {
     }
 }
 
-fn apply_mutation(
+fn apply_configuration_in_place(
     cur: &mut Value,
-    ty: PatchType,
     out: &Value,
     schema: &dyn MergeSchema,
 ) -> Result<(), String> {
+    if !out.is_object() {
+        return Err("ApplyConfiguration expression must evaluate to an Object{…}".to_owned());
+    }
+    merge_apply_with(cur, out, schema)
+}
+
+fn apply_mutation_cloned(
+    cur: &Value,
+    ty: PatchType,
+    out: &Value,
+    schema: &dyn MergeSchema,
+) -> Result<Value, String> {
     match ty {
         PatchType::ApplyConfiguration => {
             if !out.is_object() {
@@ -468,10 +532,9 @@ fn apply_mutation(
             }
             let mut next = cur.clone();
             merge_apply_with(&mut next, out, schema)?;
-            *cur = next;
-            Ok(())
+            Ok(next)
         }
-        PatchType::JsonPatch => apply_patch(cur, out),
+        PatchType::JsonPatch => patched(cur, out),
     }
 }
 

@@ -825,6 +825,13 @@ async fn soa_symbol_table_reclaims_memory_under_ephemeral_churn() {
     let runner = tokio::spawn(async move { run_inf.run(&run_client, run_sig).await });
 
     informer.wait_for_sync().await.expect("sync");
+    // Prime the lazily-initialized SoA index so ephemeral churn exercises epoch sweep reclamation.
+    assert!(
+        informer
+            .lister()
+            .list_by_selector(&LabelSelector::default())
+            .is_empty()
+    );
 
     // Churn 2,500 short-lived pods with 5,000 unique names & labels (> 4x SWEEP_EVERY = 1024).
     for i in 0..2500u64 {
@@ -3865,4 +3872,589 @@ async fn watch_list_default_uses_watchlist_on_capable_client_and_falls_back_on_r
         shut.shutdown();
         task.await.unwrap().expect("clean shutdown");
     }
+}
+
+#[tokio::test]
+async fn lazy_soa_meta_index_defers_init_and_matches_after_queries_and_relists() {
+    let mock = MockClient::new();
+    let (w1_tx, w1_rx) = MockWatchStream::pair();
+    let (w2_tx, w2_rx) = MockWatchStream::pair();
+    mock.enqueue_watch(w1_rx);
+    mock.enqueue_watch(w2_rx);
+
+    TestPod::new("default", "web-a", "1")
+        .with_label("app", "web")
+        .seed_into(&mock);
+    TestPod::new("default", "db-a", "2")
+        .with_label("app", "db")
+        .seed_into(&mock);
+    TestPod::new("prod", "web-b", "3")
+        .with_label("app", "web")
+        .seed_into(&mock);
+
+    let (cfg, _clock) = fast_config();
+    let informer = SharedIndexInformer::<TestPod>::new(cfg).expect("new informer");
+    let shut = ShutdownController::new();
+    let run_task = {
+        let inf = informer.clone();
+        let client = mock.clone();
+        let sig = shut.signal();
+        tokio::spawn(async move { inf.run(&client, sig).await })
+    };
+
+    informer.wait_for_sync().await.expect("initial sync");
+    let lister = informer.lister();
+    assert_eq!(lister.len(), 3);
+
+    // SoA must remain uninitialized (`None`) across initial list and live watch events.
+    assert_eq!(informer.stats().soa_memory_bytes, 0);
+    assert_eq!(informer.stats().soa_live_symbols, 0);
+
+    w1_tx.push_event(ClientWatchEvent::Added(
+        TestPod::new("prod", "web-c", "4")
+            .with_label("app", "web")
+            .to_raw(),
+    ));
+    w1_tx.push_event(ClientWatchEvent::Deleted(
+        TestPod::new("default", "db-a", "5")
+            .with_label("app", "db")
+            .to_raw(),
+    ));
+    w1_tx.push_event(ClientWatchEvent::bookmark("6"));
+
+    for _ in 0..200 {
+        if lister.last_resource_version() == "6" {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(lister.len(), 3);
+    assert_eq!(informer.stats().soa_memory_bytes, 0);
+    assert_eq!(informer.stats().soa_live_symbols, 0);
+
+    // First selector query lazily initializes SoA (test concurrent readers too).
+    let sel = LabelSelector::parse("app=web").expect("parse selector");
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        let l = lister.clone();
+        let s = sel.clone();
+        readers.push(tokio::spawn(async move { l.list_by_selector(&s) }));
+    }
+    for r in readers {
+        let hits = r.await.unwrap();
+        let names: Vec<(&str, &str)> = hits
+            .iter()
+            .map(|p| (p.meta.namespace.as_str(), p.meta.name.as_str()))
+            .collect();
+        assert_eq!(
+            names,
+            vec![("default", "web-a"), ("prod", "web-b"), ("prod", "web-c")]
+        );
+    }
+    assert!(informer.stats().soa_live_symbols > 0);
+    assert!(informer.stats().soa_memory_bytes > 0);
+
+    let prod_hits: Vec<String> = lister
+        .list_namespace_by_selector("prod", &sel)
+        .into_iter()
+        .map(|p| p.meta.name.clone())
+        .collect();
+    assert_eq!(prod_hits, vec!["web-b", "web-c"]);
+
+    // Subsequent watch mutations keep SoA updated incrementally.
+    w1_tx.push_event(ClientWatchEvent::Modified(
+        TestPod::new("prod", "web-b", "7")
+            .with_label("app", "db")
+            .to_raw(),
+    ));
+    w1_tx.push_event(ClientWatchEvent::bookmark("8"));
+    for _ in 0..200 {
+        if lister.last_resource_version() == "8" {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let prod_hits: Vec<String> = lister
+        .list_namespace_by_selector("prod", &sel)
+        .into_iter()
+        .map(|p| p.meta.name.clone())
+        .collect();
+    assert_eq!(prod_hits, vec!["web-c"]);
+
+    // Relist rebuilds initialized SoA cleanly.
+    let del_ctx = RequestContext::default();
+    for (ns, name) in [("default", "web-a"), ("default", "db-a"), ("prod", "web-b")] {
+        mock.delete(
+            &del_ctx,
+            &TestPod::new(ns, name, "1").obj_ref(),
+            &DeleteOptions::default(),
+        )
+        .await
+        .expect("delete");
+    }
+    TestPod::new("default", "web-z", "20")
+        .with_label("app", "web")
+        .seed_into(&mock);
+    w1_tx.push_event(ClientWatchEvent::error(Status::expired("compacted")));
+    for _ in 0..200 {
+        if lister.relist_generation() >= 2 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    let post_relist: Vec<String> = lister
+        .list_by_selector(&sel)
+        .into_iter()
+        .map(|p| p.meta.name.clone())
+        .collect();
+    assert_eq!(post_relist, vec!["web-z"]);
+
+    shut.shutdown();
+    run_task.await.unwrap().expect("clean shutdown");
+    drop(w2_tx);
+}
+
+#[tokio::test]
+async fn ingest_transform_and_strip_managed_fields_apply_before_arc_storage() {
+    let mock = MockClient::new();
+    let (w1_tx, w1_rx) = MockWatchStream::pair();
+    let (w2_tx, w2_rx) = MockWatchStream::pair();
+    mock.enqueue_watch(w1_rx);
+    mock.enqueue_watch(w2_rx);
+
+    TestPod::new("default", "p1", "1")
+        .with_phase("VerbosePhase")
+        .with_managed_field("kubectl")
+        .with_managed_field("controller")
+        .seed_into(&mock);
+
+    let (base_cfg, _clock) = fast_config();
+    let cfg = base_cfg.with_strip_managed_fields(true);
+    let factory = SharedInformerFactory::with_default_config(mock.clone(), cfg);
+    let informer = factory
+        .for_type_with_transform::<TestPod>(Arc::new(|pod: &mut TestPod| {
+            pod.phase.clear();
+        }))
+        .expect("factory informer with transform");
+
+    let mut sub = informer
+        .subscribe(SubscriptionConfig::new(16))
+        .expect("subscribe");
+    let handle = factory.start().expect("start");
+    handle.wait_for_cache_sync().await.expect("sync");
+
+    // Initial list object is stripped before Arc::new and shared by pointer identity.
+    let added = sub.recv().await.expect("initial Added");
+    let InformerEvent::Added(ev_p1) = added else {
+        panic!("expected Added");
+    };
+    let cached_p1 = informer.lister().get("default", "p1").expect("cached p1");
+    assert!(Arc::ptr_eq(&ev_p1, &cached_p1));
+    assert!(cached_p1.meta.managed_fields.is_empty());
+    assert!(cached_p1.phase.is_empty());
+
+    // Live watch Added/Modified/Deleted also run strip_managed_fields + transform.
+    w1_tx.push_event(ClientWatchEvent::Modified(
+        TestPod::new("default", "p1", "2")
+            .with_phase("StillVerbose")
+            .with_managed_field("kubelet")
+            .to_raw(),
+    ));
+    let modified = sub.recv().await.expect("watch Modified");
+    let InformerEvent::Modified { new: ev_mod, .. } = modified else {
+        panic!("expected Modified");
+    };
+    assert!(ev_mod.meta.managed_fields.is_empty());
+    assert!(ev_mod.phase.is_empty());
+
+    w1_tx.push_event(ClientWatchEvent::Deleted(
+        TestPod::new("default", "p1", "3")
+            .with_phase("DeletePayload")
+            .with_managed_field("gc")
+            .to_raw(),
+    ));
+    let deleted = sub.recv().await.expect("watch Deleted");
+    let InformerEvent::Deleted(ev_del) = deleted else {
+        panic!("expected Deleted");
+    };
+    assert!(ev_del.meta.managed_fields.is_empty());
+    assert!(ev_del.phase.is_empty());
+
+    // Relist also strips before storing.
+    mock.delete(
+        &RequestContext::default(),
+        &TestPod::new("default", "p1", "1").obj_ref(),
+        &DeleteOptions::default(),
+    )
+    .await
+    .expect("delete p1");
+    TestPod::new("default", "p2", "10")
+        .with_phase("RelistVerbose")
+        .with_managed_field("apiserver")
+        .seed_into(&mock);
+    w1_tx.push_event(ClientWatchEvent::error(Status::expired("gone")));
+    let relist_added = sub.recv().await.expect("relist Added");
+    let InformerEvent::Added(ev_p2) = relist_added else {
+        panic!("expected relist Added");
+    };
+    assert!(ev_p2.meta.managed_fields.is_empty());
+    assert!(ev_p2.phase.is_empty());
+
+    handle.shutdown_and_join().await;
+    drop(w2_tx);
+
+    // Default `strip_managed_fields: false` preserves managed_fields.
+    let mock2 = MockClient::new();
+    let (_w3_tx, w3_rx) = MockWatchStream::pair();
+    mock2.enqueue_watch(w3_rx);
+    TestPod::new("default", "keep", "1")
+        .with_managed_field("kubectl")
+        .seed_into(&mock2);
+    let (default_cfg, _clock2) = fast_config();
+    assert!(!default_cfg.strip_managed_fields);
+    let inf2 = SharedIndexInformer::<TestPod>::new(default_cfg).expect("inf2");
+    let shut2 = ShutdownController::new();
+    let run2 = {
+        let inf = inf2.clone();
+        let client = mock2.clone();
+        let sig = shut2.signal();
+        tokio::spawn(async move { inf.run(&client, sig).await })
+    };
+    inf2.wait_for_sync().await.expect("sync2");
+    let kept = inf2.lister().get("default", "keep").expect("kept");
+    assert_eq!(kept.meta.managed_fields.len(), 1);
+    assert_eq!(kept.meta.managed_fields[0].manager, "kubectl");
+    shut2.shutdown();
+    run2.await.unwrap().expect("clean shutdown");
+}
+
+#[tokio::test]
+async fn opt_in_compact_last_relist_keys_and_binary_search_lookup() {
+    let mock = MockClient::new();
+    let (w1_tx, w1_rx) = MockWatchStream::pair();
+    let (w2_tx, w2_rx) = MockWatchStream::pair();
+    mock.enqueue_watch(w1_rx);
+    mock.enqueue_watch(w2_rx);
+
+    for name in ["alpha", "middle", "omega"] {
+        TestPod::new("default", name, "1").seed_into(&mock);
+    }
+    TestPod::new("kube-system", "coredns", "2").seed_into(&mock);
+
+    // Default `track_relist_keys: false` skips building last_relist_keys.
+    let (cfg_off, _clock_off) = fast_config();
+    assert!(!cfg_off.track_relist_keys);
+    let inf_off = SharedIndexInformer::<TestPod>::new(cfg_off).expect("inf_off");
+    let (_w_off_tx, w_off_rx) = MockWatchStream::pair();
+    let mock_off = MockClient::new();
+    TestPod::new("default", "alpha", "1").seed_into(&mock_off);
+    mock_off.enqueue_watch(w_off_rx);
+    let shut_off = ShutdownController::new();
+    let run_off = {
+        let inf = inf_off.clone();
+        let client = mock_off.clone();
+        let sig = shut_off.signal();
+        tokio::spawn(async move { inf.run(&client, sig).await })
+    };
+    inf_off.wait_for_sync().await.expect("sync off");
+    assert!(!inf_off.lister().last_relist_contains("default", "alpha"));
+    assert!(
+        !inf_off
+            .lister()
+            .snapshot()
+            .last_relist_contains("default", "alpha")
+    );
+    shut_off.shutdown();
+    run_off.await.unwrap().expect("clean shutdown off");
+
+    // Opt-in `track_relist_keys: true` tracks exact sorted slices per namespace.
+    let (cfg_on, _clock_on) = fast_config();
+    let inf =
+        SharedIndexInformer::<TestPod>::new(cfg_on.with_track_relist_keys(true)).expect("inf on");
+    let shut = ShutdownController::new();
+    let run_task = {
+        let inf_c = inf.clone();
+        let client = mock.clone();
+        let sig = shut.signal();
+        tokio::spawn(async move { inf_c.run(&client, sig).await })
+    };
+    inf.wait_for_sync().await.expect("sync on");
+
+    let lister = inf.lister();
+    let snap = lister.snapshot();
+    assert!(snap.last_relist_contains("default", "alpha"));
+    assert!(snap.last_relist_contains("default", "middle"));
+    assert!(snap.last_relist_contains("default", "omega"));
+    assert!(snap.last_relist_contains("kube-system", "coredns"));
+    assert!(!snap.last_relist_contains("default", "aaa"));
+    assert!(!snap.last_relist_contains("default", "beta"));
+    assert!(!snap.last_relist_contains("default", "zzz"));
+    assert!(!snap.last_relist_contains("other", "alpha"));
+
+    // Live watch mutations must NOT alter last_relist_keys.
+    w1_tx.push_event(ClientWatchEvent::Added(
+        TestPod::new("default", "watch-only", "5").to_raw(),
+    ));
+    w1_tx.push_event(ClientWatchEvent::Deleted(
+        TestPod::new("default", "middle", "6").to_raw(),
+    ));
+    w1_tx.push_event(ClientWatchEvent::bookmark("7"));
+    for _ in 0..200 {
+        if lister.last_resource_version() == "7" {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(lister.last_relist_contains("default", "middle"));
+    assert!(!lister.last_relist_contains("default", "watch-only"));
+
+    // Relist atomically replaces last_relist_keys.
+    let del_ctx = RequestContext::default();
+    for (ns, name) in [
+        ("default", "alpha"),
+        ("default", "middle"),
+        ("default", "omega"),
+        ("kube-system", "coredns"),
+    ] {
+        mock.delete(
+            &del_ctx,
+            &TestPod::new(ns, name, "1").obj_ref(),
+            &DeleteOptions::default(),
+        )
+        .await
+        .expect("delete");
+    }
+    TestPod::new("default", "after-relist", "20").seed_into(&mock);
+    w1_tx.push_event(ClientWatchEvent::error(Status::expired("gone")));
+    for _ in 0..200 {
+        if lister.relist_generation() >= 2 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert!(lister.last_relist_contains("default", "after-relist"));
+    assert!(!lister.last_relist_contains("default", "alpha"));
+    assert!(!lister.last_relist_contains("default", "middle"));
+    assert!(!lister.last_relist_contains("kube-system", "coredns"));
+
+    shut.shutdown();
+    run_task.await.unwrap().expect("clean shutdown");
+    drop(w2_tx);
+}
+
+#[tokio::test]
+async fn storeless_reflector_delivers_exact_events_and_relist_tombstones_without_pinning_objects() {
+    // Config & API guards for storeless mode.
+    let err = SharedIndexInformer::<TestPod>::new(InformerConfig::new().with_retain_store(false))
+        .expect_err("retain_store=false without tombstone must fail");
+    assert_eq!(err.kind(), InformerErrorKind::InvalidConfig);
+
+    let err = SharedIndexInformer::<TestPod>::new_storeless(
+        InformerConfig::new().with_resync_period(Some(Duration::from_secs(10))),
+    )
+    .expect_err("resync_period with retain_store=false must fail");
+    assert_eq!(err.kind(), InformerErrorKind::InvalidConfig);
+
+    let mock = MockClient::new();
+    let (w1_tx, w1_rx) = MockWatchStream::pair();
+    let (w2_tx, w2_rx) = MockWatchStream::pair();
+    mock.enqueue_watch(w1_rx);
+    mock.enqueue_watch(w2_rx);
+
+    TestPod::new("default", "stay", "10")
+        .with_uid("uid-stay")
+        .seed_into(&mock);
+    TestPod::new("default", "modify-me", "11")
+        .with_uid("uid-mod")
+        .seed_into(&mock);
+    TestPod::new("default", "recreate-me", "12")
+        .with_uid("uid-old")
+        .seed_into(&mock);
+    TestPod::new("default", "vanish-me", "13")
+        .with_uid("uid-vanish")
+        .seed_into(&mock);
+
+    let (base_cfg, _clock) = fast_config();
+    let factory = SharedInformerFactory::with_default_config(mock.clone(), base_cfg);
+    // Factory isolates retained vs storeless informers for the same type.
+    let storeless = factory
+        .storeless_informer::<TestPod>()
+        .expect("storeless informer");
+    let retained = factory.informer::<TestPod>().expect("retained informer");
+    assert_eq!(factory.registered_count(), 2);
+    assert!(!storeless.config().retain_store);
+    assert!(retained.config().retain_store);
+
+    // Secondary indexes and seeded subscriptions are rejected in storeless mode.
+    assert_eq!(
+        storeless
+            .add_index(IndexDef::by_owner_uid())
+            .expect_err("index rejected")
+            .kind(),
+        InformerErrorKind::InvalidConfig
+    );
+    assert_eq!(
+        storeless
+            .subscribe(SubscriptionConfig::new(8).with_initial_snapshot(true))
+            .expect_err("seeded sub rejected")
+            .kind(),
+        InformerErrorKind::InvalidConfig
+    );
+
+    let mut sub = storeless
+        .subscribe(SubscriptionConfig::new(32).with_overflow_policy(OverflowPolicy::Wait))
+        .expect("unseeded sub");
+
+    let shut = ShutdownController::new();
+    let run_task = {
+        let inf = storeless.clone();
+        let client = mock.clone();
+        let sig = shut.signal();
+        tokio::spawn(async move { inf.run(&client, sig).await })
+    };
+
+    storeless.wait_for_sync().await.expect("storeless synced");
+    assert!(storeless.has_synced());
+    assert_eq!(storeless.lister().len(), 0);
+    assert!(storeless.lister().list_all().is_empty());
+    assert_eq!(storeless.stats().objects_cached, 0);
+
+    // Drain initial 4 Added events and prove zero Arc<TestPod> references are pinned in store!
+    let mut weaks = Vec::new();
+    let mut initial_names = Vec::new();
+    for _ in 0..4 {
+        let ev = sub.recv().await.expect("initial Added");
+        let InformerEvent::Added(obj) = ev else {
+            panic!("expected initial Added, got {ev:?}");
+        };
+        initial_names.push(obj.meta.name.clone());
+        weaks.push(Arc::downgrade(&obj));
+        drop(obj);
+    }
+    assert_eq!(
+        initial_names,
+        vec!["modify-me", "recreate-me", "stay", "vanish-me"]
+    );
+    for w in &weaks {
+        assert!(
+            w.upgrade().is_none(),
+            "storeless informer must not pin Arc<T> inside store or LastRv"
+        );
+    }
+
+    // Live watch Added, Modified, Deleted (and verify zero pinning after live upsert too).
+    w1_tx.push_event(ClientWatchEvent::Added(
+        TestPod::new("default", "live-pod", "20")
+            .with_uid("uid-live")
+            .to_raw(),
+    ));
+    let ev = sub.recv().await.expect("live Added");
+    let live_weak = match ev {
+        InformerEvent::Added(obj) => {
+            assert_eq!(obj.meta.name, "live-pod");
+            Arc::downgrade(&obj)
+        }
+        other => panic!("expected live Added, got {other:?}"),
+    };
+    assert!(
+        live_weak.upgrade().is_none(),
+        "live watch upsert must not pin Arc<T> in LastRv"
+    );
+
+    w1_tx.push_event(ClientWatchEvent::Modified(
+        TestPod::new("default", "live-pod", "21")
+            .with_uid("uid-live")
+            .with_phase("Running")
+            .to_raw(),
+    ));
+    let ev = sub.recv().await.expect("live Modified");
+    assert!(matches!(
+        ev,
+        InformerEvent::Modified { ref new, .. }
+            if new.meta.name == "live-pod" && new.phase == "Running"
+    ));
+
+    w1_tx.push_event(ClientWatchEvent::Deleted(
+        TestPod::new("default", "live-pod", "22")
+            .with_uid("uid-live")
+            .to_raw(),
+    ));
+    let ev = sub.recv().await.expect("live Deleted");
+    assert!(matches!(
+        ev,
+        InformerEvent::Deleted(ref obj)
+            if obj.meta.name == "live-pod" && obj.meta.uid == "uid-live"
+    ));
+
+    // 410 Gone relist:
+    // - `stay` unchanged -> NO event
+    // - `modify-me` RV changed -> Modified
+    // - `recreate-me` UID changed -> Deleted(tombstone uid-old@12), Added(uid-new@31)
+    // - `vanish-me` removed -> Deleted(tombstone uid-vanish@13) LAST
+    mock.delete(
+        &RequestContext::default(),
+        &TestPod::new("default", "vanish-me", "13").obj_ref(),
+        &DeleteOptions::default(),
+    )
+    .await
+    .expect("delete vanish-me");
+    TestPod::new("default", "stay", "10")
+        .with_uid("uid-stay")
+        .seed_into(&mock);
+    TestPod::new("default", "modify-me", "30")
+        .with_uid("uid-mod")
+        .with_phase("Running")
+        .seed_into(&mock);
+    TestPod::new("default", "recreate-me", "31")
+        .with_uid("uid-new")
+        .seed_into(&mock);
+    w1_tx.push_event(ClientWatchEvent::error(Status::expired("compacted")));
+
+    let mut relist_events = Vec::new();
+    for _ in 0..4 {
+        relist_events.push(sub.recv().await.expect("relist delta"));
+    }
+
+    // 1. Install: Modified(modify-me@30)
+    match &relist_events[0] {
+        InformerEvent::Modified { new, .. } => {
+            assert_eq!(new.meta.name, "modify-me");
+            assert_eq!(new.meta.resource_version, "30");
+        }
+        other => panic!("expected relist Modified first, got {other:?}"),
+    }
+    // 2. Replacement: Deleted(tombstone recreate-me uid-old@12), then Added(recreate-me uid-new@31)
+    match &relist_events[1] {
+        InformerEvent::Deleted(tomb) => {
+            assert_eq!(tomb.meta.namespace, "default");
+            assert_eq!(tomb.meta.name, "recreate-me");
+            assert_eq!(tomb.meta.uid, "uid-old");
+            assert_eq!(tomb.meta.resource_version, "12");
+        }
+        other => panic!("expected replacement Deleted tombstone, got {other:?}"),
+    }
+    match &relist_events[2] {
+        InformerEvent::Added(new) => {
+            assert_eq!(new.meta.name, "recreate-me");
+            assert_eq!(new.meta.uid, "uid-new");
+            assert_eq!(new.meta.resource_version, "31");
+        }
+        other => panic!("expected replacement Added, got {other:?}"),
+    }
+    // 3. Vanished: Deleted(tombstone vanish-me uid-vanish@13) LAST
+    match &relist_events[3] {
+        InformerEvent::Deleted(tomb) => {
+            assert_eq!(tomb.meta.namespace, "default");
+            assert_eq!(tomb.meta.name, "vanish-me");
+            assert_eq!(tomb.meta.uid, "uid-vanish");
+            assert_eq!(tomb.meta.resource_version, "13");
+        }
+        other => panic!("expected vanished Deleted tombstone last, got {other:?}"),
+    }
+    assert_eq!(storeless.lister().len(), 0);
+    assert_eq!(storeless.stats().objects_cached, 0);
+
+    shut.shutdown();
+    run_task.await.unwrap().expect("clean shutdown");
+    drop(w2_tx);
 }

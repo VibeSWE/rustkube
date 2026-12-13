@@ -329,10 +329,8 @@ async fn eviction_loop<E: KubeletEnv>(sh: Arc<Shared<E>>, health: Arc<NodeHealth
         let Some(provider) = sh.eviction.provider() else {
             continue;
         };
-        let active = active_pods(&sh);
-        let sampled = active.clone();
         let prov = Arc::clone(&provider);
-        let job = move || crate::eviction::sample(&*prov, &sampled);
+        let job = move || prov.summary();
         let Ok(Ok(mut summary)) = tokio::task::spawn_blocking(job).await else {
             continue;
         };
@@ -355,13 +353,15 @@ async fn eviction_loop<E: KubeletEnv>(sh: Arc<Shared<E>>, health: Arc<NodeHealth
             )
             .await;
 
+        let active = active_pods(&sh);
         // Upstream `reclaimNodeLevelResources`: reclaim dead containers and
-        // unused images, then re-sample before selecting any pod to evict.
+        // unused images, then re-sample node stats before choosing any pod to
+        // evict. Per-pod disk/cgroup usage is only sampled if reclamation did
+        // not already clear the pressure.
         let dedicated = provider.dedicated_image_fs();
         if reclaim_node_disk(&sh, threshold.signal, dedicated, &active).await {
-            let resampled = active.clone();
             let prov2 = Arc::clone(&provider);
-            let job2 = move || crate::eviction::sample(&*prov2, &resampled);
+            let job2 = move || prov2.summary();
             if let Ok(Ok(fresh)) = tokio::task::spawn_blocking(job2).await {
                 if sh.eviction.thresholds_resolved_after_reclaim(&fresh) {
                     continue;
@@ -369,6 +369,17 @@ async fn eviction_loop<E: KubeletEnv>(sh: Arc<Shared<E>>, health: Arc<NodeHealth
                 summary = fresh;
             }
         }
+
+        let sampled = active.clone();
+        let prov3 = Arc::clone(&provider);
+        let Ok(summary) = tokio::task::spawn_blocking(move || {
+            crate::eviction::populate_pod_usage(&*prov3, &mut summary, &sampled);
+            summary
+        })
+        .await
+        else {
+            continue;
+        };
 
         let Some(req) = sh.eviction.select_victim(threshold, &summary, &active) else {
             continue;
@@ -439,7 +450,8 @@ impl<E: KubeletEnv> Kubelet<E> {
         let (shutdown_tx, shutdown_rx) = watch::channel(false);
         let (probe_tx, probe_rx) = mpsc::channel(PROBE_QUEUE);
         let mut icfg = InformerConfig::new()
-            .with_field_selector(format!("spec.nodeName={}", config.node_name));
+            .with_field_selector(format!("spec.nodeName={}", config.node_name))
+            .with_strip_managed_fields(true);
         icfg.request_context = ctx.clone();
         let informer = SharedIndexInformer::new(icfg)
             .map_err(|e| err(ErrorKind::Invalid, format!("pod informer: {e}")))?;

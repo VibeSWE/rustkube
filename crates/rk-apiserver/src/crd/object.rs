@@ -14,9 +14,9 @@ use rk_api_meta::validation::{
 };
 use rk_api_meta::{ObjectMeta, Status, StatusCause};
 use rk_crd::{CompiledCrd, CompiledVersion};
-use rk_dyndoc::DynDoc;
+use rk_dyndoc::{DynDoc, DynNode, KeepAllGuide, ParseLimits, ParseScratch, ValueRef};
 use rk_wire::{DecodeOptions, FieldValidation};
-use serde_json::{Map, Value};
+use serde_json::{Map, Number, Value};
 
 use crate::error::{ApiError, ApiResult, gr};
 use crate::webhook::dispatch::Retype;
@@ -40,17 +40,53 @@ fn internal(what: &str, e: impl core::fmt::Display) -> ApiError {
     ApiError::internal(format!("{what}: {e}"))
 }
 
-/// The canonical JSON of `doc` as a `serde_json` value.
+thread_local! {
+    /// Reusable per-thread [`ParseScratch`] for [`DynDoc`] parsing (dropped if
+    /// internal capacity grows excessively large).
+    static DOC_SCRATCH: core::cell::RefCell<ParseScratch> = core::cell::RefCell::new(ParseScratch::new());
+}
+
+fn parse_doc_with_scratch(raw: &[u8]) -> Result<DynDoc, rk_dyndoc::Error> {
+    DOC_SCRATCH.with(|cell| {
+        let mut fallback = ParseScratch::new();
+        let mut guard = cell.try_borrow_mut();
+        let scratch = guard.as_deref_mut().unwrap_or(&mut fallback);
+        let mut guide = KeepAllGuide;
+        DynDoc::parse_with_scratch(raw, ParseLimits::default(), scratch, &mut guide)
+    })
+}
+
+/// Converts a [`ValueRef`] subtree directly into a [`serde_json::Value`]
+/// without a canonical-JSON serialize + re-parse round-trip.
+fn value_ref_to_json(v: ValueRef<'_>) -> Value {
+    match v.raw() {
+        DynNode::Null => Value::Null,
+        DynNode::Bool(b) => Value::Bool(b),
+        DynNode::Int(i) => Value::Number(Number::from(i)),
+        DynNode::Uint(u) => Value::Number(Number::from(u)),
+        DynNode::Float(f) => Number::from_f64(f).map_or(Value::Null, Value::Number),
+        DynNode::String(_) => Value::String(v.as_str().unwrap_or("").to_owned()),
+        DynNode::Array(_) => Value::Array(v.array_iter().map(value_ref_to_json).collect()),
+        DynNode::Object(_) => {
+            let mut m = Map::new();
+            for (k, child) in v.object_entries() {
+                m.insert(k.to_owned(), value_ref_to_json(child));
+            }
+            Value::Object(m)
+        }
+    }
+}
+
+/// The canonical JSON of `doc` as a `serde_json` value (converted directly
+/// from the flat arena without serializing and re-parsing JSON).
 pub(crate) fn doc_value(doc: &DynDoc) -> ApiResult<Value> {
-    let mut out = Vec::with_capacity(512);
-    doc.encode_canonical(&mut out);
-    serde_json::from_slice(&out).map_err(|e| internal("failed to convert object", e))
+    Ok(value_ref_to_json(doc.root_ref()))
 }
 
 /// `obj` as a [`DynDoc`].
 pub(crate) fn value_doc(obj: &Value) -> ApiResult<DynDoc> {
     let bytes = serde_json::to_vec(obj).map_err(|e| internal("failed to encode object", e))?;
-    DynDoc::parse(&bytes).map_err(|e| internal("failed to parse object", e))
+    parse_doc_with_scratch(&bytes).map_err(|e| internal("failed to parse object", e))
 }
 
 /// Decodes a request body of version `ver`: strict / warn unknown-field
@@ -329,8 +365,11 @@ fn status_pruned(s: Option<&Value>, ver: &CompiledVersion) -> ApiResult<Option<V
 }
 
 /// The request version's schema of `status` (list item correlation).
-fn status_schema(ver: &CompiledVersion) -> Option<&Value> {
-    ver.openapi.get("properties").and_then(|p| p.get("status"))
+fn status_schema(ver: &CompiledVersion) -> Option<Value> {
+    ver.openapi_json()
+        .get_mut("properties")
+        .and_then(Value::as_object_mut)
+        .and_then(|p| p.remove("status"))
 }
 
 /// The status a `/status` write splices into the stored status `old`:
@@ -363,11 +402,12 @@ fn splice_status(
         visible = status_pruned(visible.as_ref(), ver)?;
         new = status_pruned(sent, ver)?;
     }
+    let schema = status_schema(ver);
     Ok(keep_undeclared(
         old,
         visible.as_ref().unwrap_or(&Value::Null),
         new,
-        status_schema(ver),
+        schema.as_ref(),
     ))
 }
 
@@ -397,7 +437,7 @@ fn default_status_at(
         &m,
         visible.as_ref().unwrap_or(&Value::Null),
         defaulted,
-        status_schema(ver),
+        status_schema(ver).as_ref(),
         Correlate::Position,
     ))
 }
@@ -425,7 +465,7 @@ pub(crate) fn status_replays(
             s,
             shown_live.as_ref().unwrap_or(&Value::Null),
             sent_live,
-            status_schema(ver),
+            status_schema(ver).as_ref(),
         ),
         None => sent_live,
     };
@@ -777,15 +817,41 @@ fn hash_value(v: &Value, h: &mut impl Hasher, state: &RandomState) {
 }
 
 /// Decodes stored bytes as version `ver` with `resourceVersion = rv`.
+///
+/// Fast path parses `raw` ONCE via [`DynDoc`] (using thread-local
+/// [`ParseScratch`]), prunes and defaults in place, and converts directly to
+/// [`serde_json::Value`] — eliminating 2 of the 3 JSON parses on every CR
+/// GET / LIST / WATCH.
 pub(crate) fn decode_storage(
     raw: &[u8],
     crd: &CompiledCrd,
     ver: &CompiledVersion,
     rv: &str,
 ) -> ApiResult<Value> {
-    let v: Value =
-        serde_json::from_slice(raw).map_err(|e| internal("failed to decode stored object", e))?;
-    let mut v = convert(v, crd, ver)?;
+    let doc =
+        parse_doc_with_scratch(raw).map_err(|e| internal("failed to decode stored object", e))?;
+    let desired = crd.api_version(&ver.name);
+    if let Some(conv) = crd.conversion.as_ref() {
+        if doc.api_version() != Some(desired.as_str()) {
+            let v = value_ref_to_json(doc.root_ref());
+            let converted = super::convert_ctx::webhook_convert(conv, &v, &desired)?;
+            let mut out = coerce(converted, crd, ver)?;
+            set_rv(&mut out, rv);
+            return Ok(out);
+        }
+    }
+    let mut doc = ver
+        .schema
+        .prune_doc(&doc)
+        .map_err(|e| internal("pruning failed", e.message()))?;
+    ver.schema
+        .apply_defaults(&mut doc)
+        .map_err(|e| internal("defaulting failed", e.message()))?;
+    let mut v = value_ref_to_json(doc.root_ref());
+    if let Some(o) = v.as_object_mut() {
+        o.insert("apiVersion".to_owned(), Value::from(desired));
+        o.insert("kind".to_owned(), Value::from(crd.names.kind.clone()));
+    }
     set_rv(&mut v, rv);
     Ok(v)
 }

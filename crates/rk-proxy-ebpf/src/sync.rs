@@ -118,10 +118,16 @@ impl SvcKey {
         }
     }
 
-    fn encode_vec(&self) -> Vec<u8> {
+    fn encode_stack(&self) -> ([u8; 24], usize) {
         match self {
-            Self::V4(k) => k.encode().to_vec(),
-            Self::V6(k) => k.encode().to_vec(),
+            Self::V4(k) => {
+                let mut buf = [0u8; 24];
+                if let Some(dst) = buf.get_mut(..12) {
+                    dst.copy_from_slice(&k.encode());
+                }
+                (buf, 12)
+            }
+            Self::V6(k) => (k.encode(), 24),
         }
     }
 
@@ -669,9 +675,8 @@ impl<B: BpfMapBackend> EbpfMapSync<B> {
     fn reload_mirror(&mut self, report: &mut SyncReport) -> Result<(), EbpfError> {
         let mut image = MapImage::default();
         for map in [MapKind::SvcV4, MapKind::SvcV6] {
-            let spec = map.spec();
             for key in self.backend.keys(map)? {
-                let mut val = vec![0u8; spec.value_size as usize];
+                let mut val = [0u8; 16];
                 if !self.backend.lookup(map, &key, &mut val)? {
                     continue;
                 }
@@ -746,14 +751,18 @@ impl<B: BpfMapBackend> EbpfMapSync<B> {
     }
 
     fn put_svc(&mut self, k: SvcKey, v: SvcVal, r: &mut SyncReport) -> Result<(), EbpfError> {
-        self.backend.update(k.map(), &k.encode_vec(), &v.encode())?;
+        let (buf, len) = k.encode_stack();
+        let key_bytes = buf.get(..len).unwrap_or(&[]);
+        self.backend.update(k.map(), key_bytes, &v.encode())?;
         self.mirror.svc.insert(k, v);
         r.updates += 1;
         Ok(())
     }
 
     fn del_svc(&mut self, k: SvcKey, r: &mut SyncReport) -> Result<(), EbpfError> {
-        self.backend.delete(k.map(), &k.encode_vec())?;
+        let (buf, len) = k.encode_stack();
+        let key_bytes = buf.get(..len).unwrap_or(&[]);
+        self.backend.delete(k.map(), key_bytes)?;
         self.mirror.svc.remove(&k);
         r.deletes += 1;
         Ok(())

@@ -680,6 +680,78 @@ struct PodState {
     init_progress: usize,
 }
 
+impl PodState {
+    /// Releases heavy ConfigMap / Secret / ClusterTrustBundle payload maps from
+    /// [`Self::sources`] once volumes have been materialised and container
+    /// environments resolved, keeping only lightweight steady-state metadata
+    /// (`tokens`, `token_lifetimes`, `claims`, `pod_certificates`, `images`).
+    fn release_source_payloads(&mut self) {
+        if let Some(s) = self.sources.as_mut() {
+            if Arc::make_mut(s).clear_payloads() {
+                self.sources_stale = true;
+            }
+        }
+    }
+
+    /// Drops state that is no longer needed once containers are stopped and
+    /// volume handles are being torn down, while keeping fields a cleanup retry
+    /// (such as `write_terminating_status`) may still read.
+    fn clear_for_cleanup(&mut self) {
+        self.volumes = None;
+        self.resolv_conf = None;
+        self.etc_hosts = None;
+        self.etc_hosts_ips = None;
+        self.sources = None;
+        self.sources_stale = false;
+        self.waiting = HashMap::new();
+        self.image_volume_waiting = HashSet::new();
+        self.term_sources = HashMap::new();
+        self.post_started = HashSet::new();
+        self.unconfirmed_starts = HashMap::new();
+        self.reported_backoff = HashSet::new();
+        self.pull_failed_at = HashMap::new();
+        self.expansion = HashMap::new();
+        self.expansion_error = HashMap::new();
+        self.probe_killed = HashSet::new();
+        self.spec_changed = HashSet::new();
+        self.pid_targets = HashMap::new();
+        self.target_warned = HashSet::new();
+    }
+
+    /// Releases all non-essential per-pod allocations upon entering
+    /// [`Worker::finish`], keeping only the completion/deletion flags
+    /// (`sandbox_removed`, `logs_removed`, `rootfs_released`, `terminal`,
+    /// `recorded_terminal`) that `finish()` still needs.
+    fn clear_for_finish(&mut self) {
+        self.clear_for_cleanup();
+        self.status_memo = PodStatusMemo::default();
+        self.runtime_handler = None;
+        self.pod_ips = Vec::new();
+        self.term_messages = HashMap::new();
+        self.term_drain_since = HashMap::new();
+        self.image_ids = HashMap::new();
+        self.started_image = HashMap::new();
+        self.alloc = None;
+        self.pod_alloc = None;
+        self.resize_pending = None;
+        self.resize_in_progress = None;
+        self.evicted = None;
+        self.failed = None;
+    }
+}
+
+/// `true` if `c` references any ConfigMap or Secret via `env` or `envFrom`.
+fn container_uses_env_sources(c: &v1::Container) -> bool {
+    c.env_from
+        .iter()
+        .any(|ef| ef.config_map_ref.is_some() || ef.secret_ref.is_some())
+        || c.env.iter().any(|e| {
+            e.value_from
+                .as_ref()
+                .is_some_and(|vf| vf.config_map_key_ref.is_some() || vf.secret_key_ref.is_some())
+        })
+}
+
 enum Outcome {
     Continue,
     Terminate,
@@ -1033,7 +1105,12 @@ impl<E: KubeletEnv> Worker<E> {
             if self.should_terminate() {
                 break;
             }
-            let wait = match Box::pin(self.sync_pod()).await {
+            let sync_result = Box::pin(self.sync_pod()).await;
+            // Drop heavy ConfigMap / Secret / ClusterTrustBundle payload maps
+            // immediately after each sync pass so steady-state workers do not
+            // pin fetched payloads in memory for the pod's lifetime.
+            self.st.release_source_payloads();
+            let wait = match sync_result {
                 Ok(Outcome::Terminate) => break,
                 Ok(Outcome::Continue) => self.st.next_wake.take().unwrap_or(resync).min(resync),
                 Err(e) => {
@@ -1205,11 +1282,20 @@ impl<E: KubeletEnv> Worker<E> {
         now.checked_sub(ago).unwrap_or(now)
     }
 
-    /// Cached sources, re-read if absent or stale. A stale re-read keeps
-    /// every materialised bound token (and its refresh deadline): tokens are
-    /// only ever refreshed by [`Self::refresh_volumes`], which commits the
-    /// new deadline once the token is on disk.
-    async fn sources(&mut self) -> Result<Arc<VolumeSources>> {
+    /// Cached sources for starting `c`, re-reading ConfigMaps / Secrets only
+    /// when `c` actually references them via `env` / `envFrom` and they are
+    /// absent or stale. A stale re-read keeps every materialised bound token
+    /// (and its refresh deadline): tokens are only ever refreshed by
+    /// [`Self::refresh_volumes`], which commits the new deadline once the
+    /// token is on disk.
+    async fn sources_for_container(&mut self, c: &v1::Container) -> Result<Arc<VolumeSources>> {
+        if !container_uses_env_sources(c) {
+            return Ok(self
+                .st
+                .sources
+                .as_ref()
+                .map_or_else(|| Arc::new(VolumeSources::default()), Arc::clone));
+        }
         if !self.st.sources_stale {
             if let Some(s) = &self.st.sources {
                 return Ok(Arc::clone(s));
@@ -1797,16 +1883,17 @@ impl<E: KubeletEnv> Worker<E> {
         } else {
             None
         };
-        let pending = self.fetch_sources(true).await?;
+        let mut pending = self.fetch_sources(true).await?;
         let plans = plan_volumes(&self.pod, &pending, &self.facts())?;
         let vols = Arc::clone(&self.sh.deps.volumes);
         let uid = self.uid.clone();
         let v = tokio::task::spawn_blocking(move || vols.setup(&uid, &plans)).await;
         self.sh.volumes_changed.notify_one();
         let v = v.map_err(|e| err(ErrorKind::Volume, format!("volume refresh task: {e}")))??;
+        let cleared = Arc::make_mut(&mut pending).clear_payloads();
         self.st.volumes = Some(v);
         self.st.sources = Some(pending);
-        self.st.sources_stale = false;
+        self.st.sources_stale = cleared;
         Ok(())
     }
 
@@ -2933,10 +3020,11 @@ impl<E: KubeletEnv> Worker<E> {
             }
             self.sh.probes.start(
                 &self.sh.deps.runtime,
+                spec,
                 ProbeTarget {
                     pod_uid: self.uid.clone(),
                     container_id: cur.id.clone(),
-                    container: spec.clone(),
+                    container_name: Arc::from(spec.name.as_str()),
                     host: self.probe_host(),
                     running_for: Duration::from_nanos(now_ns.saturating_sub(cur.started_ns)),
                     seed_started: prev.is_some_and(|s| s.started == Some(true)),
@@ -4337,8 +4425,8 @@ impl<E: KubeletEnv> Worker<E> {
         if self.aborted() {
             return Ok(false);
         }
-        let sources = self.sources().await?;
-        // `sources()` may have re-read ConfigMaps / Secrets (slow API).
+        let sources = self.sources_for_container(c).await?;
+        // `sources_for_container()` may have re-read ConfigMaps / Secrets (slow API).
         if self.aborted() {
             return Ok(false);
         }
@@ -4591,10 +4679,11 @@ impl<E: KubeletEnv> Worker<E> {
         }
         self.sh.probes.start(
             &self.sh.deps.runtime,
+            c,
             ProbeTarget {
                 pod_uid: self.uid.clone(),
                 container_id: id.to_owned(),
-                container: c.clone(),
+                container_name: Arc::from(c.name.as_str()),
                 host: self.probe_host(),
                 running_for,
                 seed_started: false,
@@ -4679,7 +4768,8 @@ impl<E: KubeletEnv> Worker<E> {
             previous_message,
             resources,
             allocated,
-            spec: c.clone(),
+            name: c.name.clone(),
+            image: c.image.clone(),
             sidecar: is_sidecar(c),
             started_image,
             current: inc.current,
@@ -4718,7 +4808,8 @@ impl<E: KubeletEnv> Worker<E> {
         let uid = self.uid.clone();
         let log_root = self.sh.config.log_root.clone();
         let log_rel = log_rel_path(&self.pod, &c.name, x.attempt);
-        let spec = c.clone();
+        let term_path = c.termination_message_path.clone();
+        let term_policy = c.termination_message_policy.clone();
         let read = tokio::task::spawn_blocking(move || {
             use std::os::fd::AsFd as _;
 
@@ -4742,10 +4833,17 @@ impl<E: KubeletEnv> Worker<E> {
                 TermSource::Unknown(why) => FileRead::Error(why),
             };
             let mut used_logs = false;
-            let msg = crate::termination::select_message(&spec, code, &reason, file, || {
-                used_logs = true;
-                crate::termination::read_log_tail(&log_root, &log_rel)
-            });
+            let msg = crate::termination::select_message_with_policy(
+                &term_path,
+                &term_policy,
+                code,
+                &reason,
+                file,
+                || {
+                    used_logs = true;
+                    crate::termination::read_log_tail(&log_root, &log_rel)
+                },
+            );
             (msg, used_logs)
         })
         .await;
@@ -4841,7 +4939,7 @@ impl<E: KubeletEnv> Worker<E> {
         }
     }
 
-    async fn write_status(&mut self, terminating: bool) -> Result<v1::PodStatus> {
+    async fn write_status(&mut self, terminating: bool) -> Result<Arc<v1::PodStatus>> {
         self.st.term_pending = false;
         let groups = if self.st.sandbox_attempted || self.st.evicted.is_some() {
             self.containers().await?
@@ -4914,7 +5012,7 @@ impl<E: KubeletEnv> Worker<E> {
         let now = self.sh.deps.clock.now();
         let mut status = self.st.status_memo.compute(&pod, input, now);
         if !terminating && !self.st.adopted && !self.st.sandbox_attempted {
-            preserve_unobserved_container_statuses(&pod.status, &mut status);
+            preserve_unobserved_container_statuses(&pod.status, Arc::make_mut(&mut status));
         }
         if self.st.term_pending && (terminating || is_terminal_phase(&status.phase)) {
             // Never publish a terminal phase — nor the final status of a
@@ -4927,7 +5025,7 @@ impl<E: KubeletEnv> Worker<E> {
         if let crate::status::StatusWrite::Gone = self
             .sh
             .status
-            .sync_with_disruption_target(&pod, &status, owns_disruption)
+            .sync_arc(&pod, &status, owns_disruption)
             .await?
         {
             self.removed = true;
@@ -5060,12 +5158,8 @@ impl<E: KubeletEnv> Worker<E> {
         // Release every cached `O_PATH` `VolumeHandle` this worker holds on
         // the pod's volume / CSI mounts BEFORE `vols.teardown(&uid)`, so CSI
         // `NodeUnpublishVolume` (`umount`) is never blocked with `EBUSY` by
-        // the kubelet process itself.
-        self.st.volumes = None;
-        self.st.resolv_conf = None;
-        self.st.etc_hosts = None;
-        self.st.etc_hosts_ips = None;
-        self.st.term_sources.clear();
+        // the kubelet process itself, and drop non-essential PodState maps.
+        self.st.clear_for_cleanup();
         let vols = Arc::clone(&self.sh.deps.volumes);
         let uid = self.uid.clone();
         let torn = tokio::task::spawn_blocking(move || vols.teardown(&uid)).await;
@@ -5262,6 +5356,7 @@ impl<E: KubeletEnv> Worker<E> {
     /// delete the API object (if `deletionTimestamp` is set), then forget the
     /// UID.
     async fn finish(&mut self) {
+        self.st.clear_for_finish();
         let mut cleanup_delay = defaults::CLEANUP_RETRY_INITIAL;
         loop {
             self.refresh();
@@ -5293,6 +5388,7 @@ impl<E: KubeletEnv> Worker<E> {
                 return;
             }
         }
+        drop(self.sh.eviction.take_request(&self.uid));
         self.sh.status.forget(&self.uid);
         self.sh.backoff.forget_pod(&self.uid);
         self.sh.registry.remove(&self.uid);

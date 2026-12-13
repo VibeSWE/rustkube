@@ -139,7 +139,9 @@ async fn r10_p1_1_stale_watch_deleted_never_clears_gate_via_reconcile_typed_gate
 
     let inf_clock = ManualClock::instant();
     let informer = SharedIndexInformer::<Kube<ConfigMap>>::new(
-        InformerConfig::new().with_clock(InformerClock::Manual(inf_clock)),
+        InformerConfig::new()
+            .with_clock(InformerClock::Manual(inf_clock))
+            .with_track_relist_keys(true),
     )
     .unwrap();
     let inf_shut = ShutdownController::new();
@@ -361,7 +363,9 @@ async fn r10_p1_2_synthetic_deleted_a_ingests_live_replacement_b_before_withdraw
 
     let inf_clock = ManualClock::instant();
     let informer = SharedIndexInformer::<Kube<ConfigMap>>::new(
-        InformerConfig::new().with_clock(InformerClock::Manual(inf_clock)),
+        InformerConfig::new()
+            .with_clock(InformerClock::Manual(inf_clock))
+            .with_track_relist_keys(true),
     )
     .unwrap();
     let mut wait_sub = informer

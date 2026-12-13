@@ -337,45 +337,52 @@ impl Compiler<'_> {
                 return None;
             }
         };
-        // Compile one by one first so a failure is attributed to its rule.
+        // Compile each rule once (preserving per-rule error attribution) and
+        // assemble the `CompiledRuleSet` directly.
         let mut ok = true;
+        let mut compiled_rules = Vec::with_capacity(specs.len());
+        let mut total_estimated_cost = 0u64;
         for (i, spec) in specs.iter().enumerate() {
-            let one = core::slice::from_ref(spec);
-            if let Err(e) = CompiledRuleSet::compile(
-                one,
+            match CompiledRuleSet::compile_rule(
+                spec,
                 &ty,
                 &self.config,
                 DEFAULT_PER_CRD_COST_BUDGET,
                 &mut self.cache,
             ) {
-                ok = false;
-                let field = if spec.rule.trim().is_empty() {
-                    "rule"
-                } else if e.message().contains("messageExpression") {
-                    "messageExpression"
-                } else {
-                    "rule"
-                };
-                self.errs.push(CelCompileError {
-                    path: rules_path.index(i).child(field).as_str().to_owned(),
-                    rule: spec.rule.clone(),
-                    message: if spec.rule.trim().is_empty() {
-                        "rule is not specified".to_owned()
+                Ok((rule, rule_cost)) => {
+                    total_estimated_cost = total_estimated_cost.saturating_add(rule_cost);
+                    compiled_rules.push(rule);
+                }
+                Err(e) => {
+                    ok = false;
+                    let field = if spec.rule.trim().is_empty() {
+                        "rule"
+                    } else if e.message().contains("messageExpression") {
+                        "messageExpression"
                     } else {
-                        format!("compilation failed: {e}")
-                    },
-                });
+                        "rule"
+                    };
+                    self.errs.push(CelCompileError {
+                        path: rules_path.index(i).child(field).as_str().to_owned(),
+                        rule: spec.rule.clone(),
+                        message: if spec.rule.trim().is_empty() {
+                            "rule is not specified".to_owned()
+                        } else {
+                            format!("compilation failed: {e}")
+                        },
+                    });
+                }
             }
         }
         if !ok {
             return None;
         }
-        match CompiledRuleSet::compile(
-            specs,
-            &ty,
-            &self.config,
+        match CompiledRuleSet::from_compiled_rules(
+            compiled_rules,
+            total_estimated_cost,
             DEFAULT_PER_CRD_COST_BUDGET,
-            &mut self.cache,
+            self.config.runtime_cost_budget,
         ) {
             Ok(set) => {
                 let mut ok = true;

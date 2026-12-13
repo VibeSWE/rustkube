@@ -36,8 +36,8 @@ use crate::config::{
 };
 use crate::tls::{
     CertFingerprint, HttpsConnector, LoadedClientCert, build_tls_client_config,
-    build_tls_client_config_async, load_client_cert_sync, parse_client_cert_pair,
-    read_client_cert_files_async, read_client_cert_files_sync,
+    build_tls_client_config_async, load_client_cert_sync, parse_client_cert_files,
+    read_client_cert_files_async, read_client_cert_files_sync, stat_client_cert_files_async,
 };
 use crate::url::{
     build_create_uri, build_delete_collection_uri, build_delete_uri, build_get_uri, build_list_uri,
@@ -210,7 +210,7 @@ impl RemoteClient {
             )?),
             None => None,
         };
-        let fingerprint = loaded_cert.as_ref().and_then(|c| c.fingerprint.clone());
+        let fingerprint = loaded_cert.as_ref().and_then(|c| c.fingerprint);
         let tls_cfg = build_tls_client_config(&config.ca_trust, loaded_cert)?;
         let client = build_hyper_client(
             tls_cfg,
@@ -478,6 +478,13 @@ impl RemoteClient {
             return Ok(client);
         }
 
+        // Box the cold reload path so `active_http_client` (inlined into every
+        // unary/watch future) stays tiny on the fast path.
+        Box::pin(self.refresh_http_client(watch)).await
+    }
+
+    #[cold]
+    async fn refresh_http_client(&self, watch: &CertFileWatch) -> Result<HyperClient, ClientError> {
         // Serialize concurrent refresh attempts so stale file reads can never
         // overwrite a newer TLS pool.
         let _refresh_guard = self.inner.pool_refresh_lock.lock().await;
@@ -491,20 +498,41 @@ impl RemoteClient {
                 .pool
                 .read()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            (guard.generation, guard.fingerprint.clone())
+            (guard.generation, guard.fingerprint)
         };
 
+        // Fast path: stat files first so unchanged credentials never allocate
+        // or read PEM/key bytes from disk on poll ticks.
+        if let Some(prev_fp) = existing_fp {
+            if let Some((cert_stat, key_stat)) =
+                stat_client_cert_files_async(&watch.cert_path, &watch.key_path, watch.private).await
+            {
+                if prev_fp.matches_stat(cert_stat, key_stat) {
+                    let mut guard = self
+                        .inner
+                        .pool
+                        .write()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner);
+                    if guard.generation == observed_gen {
+                        guard.checked_at = Instant::now();
+                    }
+                    return Ok(guard.client.clone());
+                }
+            }
+        }
+
         // Perform async file reads strictly outside the sync RwLock.
-        let (cert_raw, key_raw) =
+        let raw =
             read_client_cert_files_async(&watch.cert_path, &watch.key_path, watch.private).await?;
-        let candidate_fp = CertFingerprint::new(cert_raw.clone(), key_raw.clone());
-        if existing_fp.as_ref() == Some(&candidate_fp) {
+        let candidate_fp = raw.fingerprint();
+        if existing_fp.is_some_and(|fp| fp.matches_digest(&candidate_fp)) {
             let mut guard = self
                 .inner
                 .pool
                 .write()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
             if guard.generation == observed_gen {
+                guard.fingerprint = Some(candidate_fp);
                 guard.checked_at = Instant::now();
             }
             return Ok(guard.client.clone());
@@ -515,10 +543,11 @@ impl RemoteClient {
         // never installed: fail closed, keep re-checking on later requests),
         // then parse and rebuild TLS config & a fresh HTTP/2 pool.
         if let Some(validate) = self.inner.cert_validator.as_ref() {
-            validate(cert_raw.as_slice()).map_err(|e| rotated_cert_rejected(&e))?;
+            validate(raw.cert_bytes()).map_err(|e| rotated_cert_rejected(&e))?;
         }
-        let loaded = parse_client_cert_pair(cert_raw, key_raw)?;
-        let new_fp = loaded.fingerprint.clone();
+        let loaded = parse_client_cert_files(&raw)?;
+        drop(raw);
+        let new_fp = loaded.fingerprint;
         let tls_cfg = build_tls_client_config_async(&self.inner.ca_trust, Some(loaded)).await?;
         let new_client = build_hyper_client(
             tls_cfg,
@@ -532,7 +561,12 @@ impl RemoteClient {
             .pool
             .write()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if guard.generation != observed_gen || guard.fingerprint == new_fp {
+        if guard.generation != observed_gen
+            || guard
+                .fingerprint
+                .zip(new_fp)
+                .is_some_and(|(a, b)| a.matches_digest(&b))
+        {
             return Ok(guard.client.clone());
         }
         guard.client = new_client.clone();
@@ -771,9 +805,9 @@ fn load_validated_client_cert(
             private,
             ..
         } => {
-            let (cert_raw, key_raw) = read_client_cert_files_sync(cert_path, key_path, *private)?;
-            validate(cert_raw.as_slice()).map_err(rejected)?;
-            parse_client_cert_pair(cert_raw, key_raw)
+            let raw = read_client_cert_files_sync(cert_path, key_path, *private)?;
+            validate(raw.cert_bytes()).map_err(rejected)?;
+            parse_client_cert_files(&raw)
         }
         ClientCertSource::InlinePem { cert_pem, .. } => {
             validate(cert_pem.as_slice()).map_err(rejected)?;
@@ -828,7 +862,9 @@ fn build_hyper_client(
         .timer(TokioTimer::new())
         .pool_timer(TokioTimer::new())
         .pool_idle_timeout(timeouts.pool_idle_timeout)
-        .http2_adaptive_window(true)
+        .pool_max_idle_per_host(2)
+        .http2_initial_stream_window_size(1024 * 1024)
+        .http2_initial_connection_window_size(2 * 1024 * 1024)
         .http2_keep_alive_timeout(timeouts.http2_keep_alive_timeout)
         .http2_keep_alive_while_idle(true);
     if let Some(interval) = timeouts.http2_keep_alive_interval {

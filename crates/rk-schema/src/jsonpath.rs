@@ -485,22 +485,30 @@ impl CompiledScalePaths {
     /// Compiles a [`ScaleSubresourceSpec`], enforcing Kubernetes `.spec.` / `.status.` prefix rules.
     pub fn compile(spec: &ScaleSubresourceSpec) -> Result<Self, SchemaError> {
         let spec_replicas = CompiledJsonPath::compile(&spec.spec_replicas_path)?;
-        validate_scale_prefix(&spec_replicas, ".spec.", "specReplicasPath")?;
-
         let status_replicas = CompiledJsonPath::compile(&spec.status_replicas_path)?;
-        validate_scale_prefix(&status_replicas, ".status.", "statusReplicasPath")?;
+        let label_selector = spec
+            .label_selector_path
+            .as_deref()
+            .map(CompiledJsonPath::compile)
+            .transpose()?;
+        Self::from_compiled(spec_replicas, status_replicas, label_selector)
+    }
 
-        let label_selector = match spec.label_selector_path.as_deref() {
-            Some(p) => {
-                let compiled = CompiledJsonPath::compile(p)?;
-                // Upstream `ValidateCustomResourceDefinitionSubresources`:
-                // the selector may live under `.spec` or `.status`.
-                validate_scale_prefix(&compiled, ".status.", "labelSelectorPath")
-                    .or_else(|_| validate_scale_prefix(&compiled, ".spec.", "labelSelectorPath"))?;
-                Some(compiled)
-            }
-            None => None,
-        };
+    /// Validates Kubernetes `.spec.` / `.status.` prefix rules on already-compiled
+    /// scale JSONPaths without re-parsing them.
+    pub fn from_compiled(
+        spec_replicas: CompiledJsonPath,
+        status_replicas: CompiledJsonPath,
+        label_selector: Option<CompiledJsonPath>,
+    ) -> Result<Self, SchemaError> {
+        validate_scale_prefix(&spec_replicas, ".spec.", "specReplicasPath")?;
+        validate_scale_prefix(&status_replicas, ".status.", "statusReplicasPath")?;
+        if let Some(ref compiled) = label_selector {
+            // Upstream `ValidateCustomResourceDefinitionSubresources`:
+            // the selector may live under `.spec` or `.status`.
+            validate_scale_prefix(compiled, ".status.", "labelSelectorPath")
+                .or_else(|_| validate_scale_prefix(compiled, ".spec.", "labelSelectorPath"))?;
+        }
         Ok(Self {
             spec_replicas,
             status_replicas,

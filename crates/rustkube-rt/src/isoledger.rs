@@ -152,7 +152,7 @@ impl IsolationLedger {
         for (id, e) in &self.modes {
             s.push_str(id.as_str());
             s.push('\t');
-            s.push_str(&e.created_ns.to_string());
+            push_u64_decimal(&mut s, e.created_ns);
             s.push('\t');
             s.push_str(e.mode.as_arg());
             s.push('\n');
@@ -188,6 +188,25 @@ impl IsolationLedger {
         // (and create) stop before launching / journaling.
         rustix::fs::fsync(&self.dir)?;
         Ok(())
+    }
+}
+
+/// Formats `v` in base 10 directly into `out` via a 20-byte stack buffer (zero heap alloc).
+fn push_u64_decimal(out: &mut String, mut v: u64) {
+    let mut buf = [0u8; 20];
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        if let Some(slot) = buf.get_mut(i) {
+            *slot = b'0' + u8::try_from(v % 10).unwrap_or(0);
+        }
+        v /= 10;
+        if v == 0 {
+            break;
+        }
+    }
+    if let Some(digits) = buf.get(i..).and_then(|b| core::str::from_utf8(b).ok()) {
+        out.push_str(digits);
     }
 }
 

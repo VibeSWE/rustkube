@@ -19,9 +19,9 @@
 //! fd, `fsync`ed file by file and directory by directory, and renamed into place only
 //! after every target was staged. Targets must be absent or empty (no `force`).
 
-use rk_raft_store::checkpoint::{DirCheckpointOptions, DirCheckpointStore};
+use rk_raft_store::checkpoint::{CheckpointStore, DirCheckpointOptions, DirCheckpointStore};
 use rk_raft_store::ha::replica::MAX_RECOVERY_SNAPSHOT_BYTES;
-use rk_raft_store::ha::seed::{SeedSpec, encode_seed, seed_snapshot_store};
+use rk_raft_store::ha::seed::{SeedSpec, encode_seed_file, verify_seed_reader};
 use rk_raft_store::ha::snapshot::SnapshotLimits;
 
 use super::*;
@@ -33,6 +33,7 @@ pub const SEED_FILE: &str = "rk-ha-seed";
 /// The seed record once the first HA start accepted it (renamed by the server).
 pub const SEED_CONSUMED_FILE: &str = "rk-ha-seed.consumed";
 const TEMP_CHECKPOINT: &str = "seed.rkck";
+const TEMP_SEED_SNAPSHOT: &str = "seed.rkhs";
 /// F-098: v2 binds the seeded checkpoint ([`HaSeedRecord::checkpoint`]).
 const RECORD_MAGIC: &str = "rk-ha-seed v2";
 /// F-060 (rc2) records: no checkpoint binding. Still decoded (a consumed one fences
@@ -381,23 +382,44 @@ fn seed_staging(
     Ok((sfd, staging))
 }
 
-/// Streams the archive's checkpoint into a private temp file of the first staging dir,
-/// verifies it, and returns its bytes (bounded by `max_checkpoint_bytes`).
-fn staged_checkpoint(
+struct Sha256Reader<R> {
+    inner: R,
+    ctx: digest::Context,
+    read: u64,
+}
+
+impl<R: Read> Read for Sha256Reader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.ctx.update(buf.get(..n).unwrap_or_default());
+        self.read = self
+            .read
+            .saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+        Ok(n)
+    }
+}
+
+/// Streams the archive's checkpoint into a private temp file `seed.rkck`, stream-verifies
+/// it, stream-compresses it into `seed.rkhs` (removing `seed.rkck`), and stream-verifies
+/// `seed.rkhs` while computing its SHA-256 (zero full-dataset RAM allocation).
+fn stage_seed_snapshot(
     snapshot: &Path,
     sfd: BorrowedFd<'_>,
     staging: &Path,
     ropts: &RestoreOptions,
     verified: &VerifiedArchive,
-) -> Result<(Streamed, Vec<u8>)> {
-    let path = staging.join(TEMP_CHECKPOINT);
-    let file = create_file_at(sfd, TEMP_CHECKPOINT, &path)?;
-    let streamed = stream_checkpoint(snapshot, file, &path, ropts, verified)?;
-    let reopen = || open_file_at(sfd, TEMP_CHECKPOINT).map_err(|e| io_err("open", &path, e.into()));
+    spec: &SeedSpec,
+    limits: SnapshotLimits,
+) -> Result<(Streamed, u64, u64, [u8; 32])> {
+    let ck_path = staging.join(TEMP_CHECKPOINT);
+    let file = create_file_at(sfd, TEMP_CHECKPOINT, &ck_path)?;
+    let streamed = stream_checkpoint(snapshot, file, &ck_path, ropts, verified)?;
+    let reopen_ck =
+        || open_file_at(sfd, TEMP_CHECKPOINT).map_err(|e| io_err("open", &ck_path, e.into()));
     let max = ropts.max_checkpoint_bytes;
     let (len, sha) = verify_staged_checkpoint(
-        reopen()?,
-        &path,
+        reopen_ck()?,
+        &ck_path,
         &streamed.meta,
         streamed.header.key_count,
         max,
@@ -407,18 +429,129 @@ fn staged_checkpoint(
             "length or SHA-256 differs from what was written",
         ));
     }
-    let cap = usize::try_from(len).map_err(|_e| too_large("checkpoint", max))?;
-    let mut raw = Vec::with_capacity(cap);
-    reopen()?
-        .take(len)
-        .read_to_end(&mut raw)
-        .map_err(|e| io_err("read staged checkpoint", &path, e))?;
-    if raw.len() != cap {
-        return Err(self_check("staged checkpoint changed while reading it"));
-    }
+    let rkhs_path = staging.join(TEMP_SEED_SNAPSHOT);
+    let mut rkhs_file = create_file_at(sfd, TEMP_SEED_SNAPSHOT, &rkhs_path)?;
+    let mut raw_reader = BufReader::with_capacity(256 * 1024, reopen_ck()?);
+    let (meta, snap_bytes) = encode_seed_file(
+        spec,
+        &streamed.meta,
+        len,
+        &mut raw_reader,
+        &mut rkhs_file,
+        3,
+        limits,
+    )
+    .map_err(|e| store_err("encode seed snapshot", &e))?;
+    drop(raw_reader);
+    drop(rkhs_file);
     rustix::fs::unlinkat(sfd, TEMP_CHECKPOINT, rustix::fs::AtFlags::empty())
-        .map_err(|e| io_err("remove", &path, e.into()))?;
-    Ok((streamed, raw))
+        .map_err(|e| io_err("remove", &ck_path, e.into()))?;
+    // Stream-verify the staged RKHS envelope and compute its F-098 SHA-256 in one pass.
+    let verify_file =
+        open_file_at(sfd, TEMP_SEED_SNAPSHOT).map_err(|e| io_err("open", &rkhs_path, e.into()))?;
+    let mut sha_reader = Sha256Reader {
+        inner: BufReader::with_capacity(256 * 1024, verify_file),
+        ctx: digest::Context::new(&digest::SHA256),
+        read: 0,
+    };
+    let rep = verify_seed_reader(spec, &mut sha_reader, limits)
+        .map_err(|e| store_err("verify staged seed snapshot", &e))?;
+    if rep.meta.index != meta.index || rep.bytes != snap_bytes || sha_reader.read != snap_bytes {
+        return Err(self_check(
+            "staged seed snapshot changed while verifying it",
+        ));
+    }
+    let mut snap_sha = [0u8; 32];
+    snap_sha.copy_from_slice(sha_reader.ctx.finish().as_ref());
+    Ok((streamed, meta.index, snap_bytes, snap_sha))
+}
+
+struct StagedSeed<'a> {
+    src_dir: BorrowedFd<'a>,
+    src_path: &'a Path,
+    index: u64,
+    expected_bytes: u64,
+    expected_sha: &'a [u8; 32],
+}
+
+/// Publishes the staged `seed.rkhs` file into an empty `DirCheckpointStore` by streaming
+/// in 256 KiB chunks and verifies the published file back by streaming SHA-256 + RKHS
+/// verification.
+fn publish_staged_seed(
+    store: &mut DirCheckpointStore,
+    staged: &StagedSeed<'_>,
+    spec: &SeedSpec,
+    limits: SnapshotLimits,
+) -> Result<()> {
+    let StagedSeed {
+        src_dir,
+        src_path,
+        index,
+        expected_bytes,
+        expected_sha,
+    } = *staged;
+    let occupied = store
+        .list()
+        .map_err(|e| io_err("list seed target", store.dir(), e))?;
+    let marks = store
+        .read_mark_slots()
+        .map_err(|e| io_err("read seed target mark file", store.dir(), e))?;
+    if !occupied.is_empty() || marks.is_some() {
+        return Err(err(
+            ErrorKind::Refused,
+            "seed target snapshot store is not empty",
+        ));
+    }
+    let mut copy_sha = [0u8; 32];
+    let written = store
+        .publish_stream(index, &mut |w| {
+            let src = open_file_at(src_dir, TEMP_SEED_SNAPSHOT).map_err(io::Error::from)?;
+            let mut reader = BufReader::with_capacity(256 * 1024, src);
+            let mut ctx = digest::Context::new(&digest::SHA256);
+            let mut buf = vec![0u8; 256 * 1024];
+            let mut total = 0u64;
+            loop {
+                let n = match reader.read(&mut buf) {
+                    Ok(0) => break,
+                    Ok(n) => n,
+                    Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                    Err(e) => return Err(e),
+                };
+                let chunk = buf.get(..n).unwrap_or_default();
+                ctx.update(chunk);
+                w.write_all(chunk)?;
+                total = total.saturating_add(u64::try_from(n).unwrap_or(u64::MAX));
+            }
+            copy_sha.copy_from_slice(ctx.finish().as_ref());
+            Ok(total)
+        })
+        .map_err(|e| io_err("publish seed snapshot", src_path, e))?;
+    if written != expected_bytes || &copy_sha != expected_sha {
+        return Err(self_check("staged seed snapshot changed while copying it"));
+    }
+    store
+        .sync()
+        .map_err(|e| io_err("sync seed snapshot store", store.dir(), e))?;
+    let (reader, _) = store
+        .open_read(index, limits.max_file)
+        .map_err(|e| io_err("read back seed snapshot", store.dir(), e))?;
+    let mut back_reader = Sha256Reader {
+        inner: reader,
+        ctx: digest::Context::new(&digest::SHA256),
+        read: 0,
+    };
+    let rep = verify_seed_reader(spec, &mut back_reader, limits)
+        .map_err(|e| store_err("verify published seed snapshot", &e))?;
+    if rep.meta.index != index
+        || rep.bytes != expected_bytes
+        || back_reader.read != expected_bytes
+        || back_reader.ctx.finish().as_ref() != expected_sha.as_slice()
+    {
+        return Err(self_check(
+            "published seed snapshot differs from staged seed",
+        ));
+    }
+    Ok(())
 }
 
 fn stage_seeds(
@@ -444,28 +577,43 @@ fn stage_seeds(
         ));
     }
     let (first_fd, first_staging) = seed_staging(held, 0, first, staged)?;
-    let (streamed, raw) =
-        staged_checkpoint(snapshot, first_fd.as_fd(), &first_staging, ropts, &verified)?;
     let spec = SeedSpec {
         cluster_id: opts.cluster_id,
         voters: voters.to_vec(),
-        archive_sha256: streamed.sha256,
+        archive_sha256: verified.sha256,
     };
     let limits = SnapshotLimits {
         max_raw: ropts.max_checkpoint_bytes,
         // What an HA voter opens from its own checkpoint dir at startup.
         max_file: MAX_RECOVERY_SNAPSHOT_BYTES,
     };
-    let blob =
-        encode_seed(&spec, &raw, 3, limits).map_err(|e| store_err("encode seed snapshot", &e))?;
-    drop(raw);
-    // F-098: every record binds the exact checkpoint bytes `publish` writes below.
-    let checkpoint = Some((blob.index, crate::guard::sha256(&blob.bytes)));
-    let mut first_fd = Some((first_fd, first_staging));
+    let (streamed, snap_index, snap_bytes, snap_sha) = stage_seed_snapshot(
+        snapshot,
+        first_fd.as_fd(),
+        &first_staging,
+        ropts,
+        &verified,
+        &spec,
+        limits,
+    )?;
+    let spec = SeedSpec {
+        archive_sha256: streamed.sha256,
+        ..spec
+    };
+    let rkhs_path = first_staging.join(TEMP_SEED_SNAPSHOT);
+    // F-098: every record binds the exact checkpoint bytes published below.
+    let checkpoint = Some((snap_index, snap_sha));
+    let mut staged_dirs: Vec<(OwnedFd, PathBuf)> = Vec::with_capacity(targets.len());
+    staged_dirs.push((first_fd, first_staging));
     for (i, t) in targets.iter().enumerate() {
-        let (sfd, staging) = match first_fd.take() {
-            Some(f) => f,
-            None => seed_staging(held, i, t, staged)?,
+        if i > 0 {
+            staged_dirs.push(seed_staging(held, i, t, staged)?);
+        }
+        let Some((sfd, staging)) = staged_dirs.get(i) else {
+            return Err(self_check("missing staged dir"));
+        };
+        let Some((src_fd, _)) = staged_dirs.first() else {
+            return Err(self_check("missing first staged dir"));
         };
         let voter: u64 = t
             .node
@@ -484,8 +632,18 @@ fn stage_seeds(
             },
         )
         .map_err(|e| store_err("open seed snapshot store", &e))?;
-        seed_snapshot_store(&mut store, &spec, &blob, limits)
-            .map_err(|e| store_err("seed snapshot store", &e))?;
+        publish_staged_seed(
+            &mut store,
+            &StagedSeed {
+                src_dir: src_fd.as_fd(),
+                src_path: &rkhs_path,
+                index: snap_index,
+                expected_bytes: snap_bytes,
+                expected_sha: &snap_sha,
+            },
+            &spec,
+            limits,
+        )?;
         let record = HaSeedRecord {
             archive_sha256: streamed.sha256,
             cluster_id: opts.cluster_id,
@@ -504,14 +662,23 @@ fn stage_seeds(
         sync_fd(ck.as_fd(), &ck_path)?;
         sync_fd(wal.as_fd(), &wal_path)?;
         sync_fd(ha.as_fd(), &ha_path)?;
-        sync_fd(sfd.as_fd(), &staging)?;
+        sync_fd(sfd.as_fd(), staging)?;
         sync_fd(held.parent(i)?.fd.as_fd(), &parent_of(&t.data_dir))?;
+    }
+    if let Some((first_fd, first_staging)) = staged_dirs.first() {
+        rustix::fs::unlinkat(
+            first_fd.as_fd(),
+            TEMP_SEED_SNAPSHOT,
+            rustix::fs::AtFlags::empty(),
+        )
+        .map_err(|e| io_err("remove", &rkhs_path, e.into()))?;
+        sync_fd(first_fd.as_fd(), first_staging)?;
     }
     Ok(SeedsStaged {
         header: streamed.header,
         sha256: streamed.sha256,
         lineage: spec.lineage(),
-        snapshot_bytes: u64::try_from(blob.bytes.len()).unwrap_or(u64::MAX),
+        snapshot_bytes: snap_bytes,
     })
 }
 

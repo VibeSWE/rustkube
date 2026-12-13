@@ -18,7 +18,6 @@
 //! pinned `openapi-gen` output (`pkg/generated/openapi/zz_generated.openapi.go`).
 
 use std::io::Read as _;
-use std::sync::OnceLock;
 
 use serde_json::{Map, Value};
 
@@ -33,7 +32,12 @@ const MAX_JSON: u64 = 8 * 1024 * 1024;
 /// The Kubernetes release the metadata was extracted from.
 pub(crate) const KUBERNETES: &str = "v1.37.3";
 
-fn load() -> Map<String, Value> {
+/// Transiently loaded upstream metadata map (dropped immediately after
+/// OpenAPI rendering completes so ~3.5–5 MiB of parsed JSON DOM is never
+/// pinned for the process lifetime).
+pub(crate) type MetaMap = Map<String, Value>;
+
+pub(crate) fn load() -> MetaMap {
     let mut json = Vec::new();
     if flate2::read::GzDecoder::new(BLOB)
         .take(MAX_JSON)
@@ -57,24 +61,19 @@ fn load() -> Map<String, Value> {
     }
 }
 
-fn definitions() -> &'static Map<String, Value> {
-    static DEFS: OnceLock<Map<String, Value>> = OnceLock::new();
-    DEFS.get_or_init(load)
-}
-
 /// Upstream metadata of definition `name`
 /// (`io.k8s.api.core.v1.ContainerPort`).
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct DefMeta(&'static Map<String, Value>);
+pub(crate) struct DefMeta<'a>(&'a Map<String, Value>);
 
-impl DefMeta {
+impl<'a> DefMeta<'a> {
     /// The definition's `description`.
-    pub(crate) fn description(self) -> Option<&'static str> {
+    pub(crate) fn description(self) -> Option<&'a str> {
         self.0.get("d").and_then(Value::as_str)
     }
 
     /// The explicit `required` list (empty when upstream has none).
-    pub(crate) fn required(self) -> impl Iterator<Item = &'static str> {
+    pub(crate) fn required(self) -> impl Iterator<Item = &'a str> {
         self.0
             .get("r")
             .and_then(Value::as_array)
@@ -83,7 +82,7 @@ impl DefMeta {
             .filter_map(Value::as_str)
     }
 
-    fn prop(self, prop: &str) -> Option<&'static Map<String, Value>> {
+    fn prop(self, prop: &str) -> Option<&'a Map<String, Value>> {
         self.0
             .get("p")
             .and_then(Value::as_object)
@@ -92,7 +91,7 @@ impl DefMeta {
     }
 
     /// `(description, default)` of property `prop`.
-    pub(crate) fn property(self, prop: &str) -> (Option<&'static str>, Option<&'static Value>) {
+    pub(crate) fn property(self, prop: &str) -> (Option<&'a str>, Option<&'a Value>) {
         let p = self.prop(prop);
         (
             p.and_then(|p| p.get("d")).and_then(Value::as_str),
@@ -102,7 +101,7 @@ impl DefMeta {
 
     /// Every property upstream describes, defaults or enumerates.
     #[cfg(test)]
-    pub(crate) fn property_names(self) -> impl Iterator<Item = &'static str> {
+    pub(crate) fn property_names(self) -> impl Iterator<Item = &'a str> {
         self.0
             .get("p")
             .and_then(Value::as_object)
@@ -113,7 +112,7 @@ impl DefMeta {
     /// Upstream's `+enum` values of property `prop`: on the property
     /// itself, on its array `items`, and on its map values
     /// (`additionalProperties`).
-    pub(crate) fn enums(self, prop: &str) -> Enums {
+    pub(crate) fn enums(self, prop: &str) -> Enums<'a> {
         let p = self.prop(prop);
         let get = |k: &str| p.and_then(|p| p.get(k)).filter(|v| v.is_array());
         Enums {
@@ -126,21 +125,18 @@ impl DefMeta {
 
 /// The `enum` arrays of one property ([`DefMeta::enums`]).
 #[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct Enums {
+pub(crate) struct Enums<'a> {
     /// `enum` of the property's own (scalar) schema.
-    pub value: Option<&'static Value>,
+    pub value: Option<&'a Value>,
     /// `enum` of its `items` schema.
-    pub items: Option<&'static Value>,
+    pub items: Option<&'a Value>,
     /// `enum` of its `additionalProperties` schema.
-    pub map_values: Option<&'static Value>,
+    pub map_values: Option<&'a Value>,
 }
 
 /// The metadata of definition `name`, if upstream defines it.
-pub(crate) fn definition(name: &str) -> Option<DefMeta> {
-    definitions()
-        .get(name)
-        .and_then(Value::as_object)
-        .map(DefMeta)
+pub(crate) fn definition<'a>(defs: &'a MetaMap, name: &str) -> Option<DefMeta<'a>> {
+    defs.get(name).and_then(Value::as_object).map(DefMeta)
 }
 
 #[cfg(test)]
@@ -155,17 +151,18 @@ mod tests {
             .unwrap();
         let v: Value = serde_json::from_slice(&json).unwrap();
         assert_eq!(v["kubernetes"], KUBERNETES);
-        assert!(definitions().len() > 300);
-        let ds = definition("io.k8s.api.apps.v1.DeploymentSpec").unwrap();
+        let defs = load();
+        assert!(defs.len() > 300);
+        let ds = definition(&defs, "io.k8s.api.apps.v1.DeploymentSpec").unwrap();
         assert_eq!(ds.required().collect::<Vec<_>>(), ["selector", "template"]);
-        let (d, def) = definition("io.k8s.api.core.v1.ContainerPort")
+        let (d, def) = definition(&defs, "io.k8s.api.core.v1.ContainerPort")
             .unwrap()
             .property("protocol");
         assert!(d.unwrap().contains("Defaults to \"TCP\""));
         assert_eq!(def, Some(&Value::from("TCP")));
-        assert!(definition("io.k8s.api.resource.v1.ResourceClaim").is_none());
+        assert!(definition(&defs, "io.k8s.api.resource.v1.ResourceClaim").is_none());
         // +enum values and the full enum description of a live server.
-        let ss = definition("io.k8s.api.core.v1.ServiceSpec").unwrap();
+        let ss = definition(&defs, "io.k8s.api.core.v1.ServiceSpec").unwrap();
         assert_eq!(
             ss.enums("type").value,
             Some(&serde_json::json!([
@@ -187,12 +184,15 @@ mod tests {
         );
         assert!(ss.enums("clusterIP").value.is_none());
         // authentication / authorization / certificates are described.
-        let tr = definition("io.k8s.api.authentication.v1.TokenReviewSpec").unwrap();
+        let tr = definition(&defs, "io.k8s.api.authentication.v1.TokenReviewSpec").unwrap();
         assert_eq!(tr.required().collect::<Vec<_>>(), ["token"]);
         assert!(
-            definition("io.k8s.api.certificates.v1.CertificateSigningRequest")
-                .and_then(DefMeta::description)
-                .is_some()
+            definition(
+                &defs,
+                "io.k8s.api.certificates.v1.CertificateSigningRequest"
+            )
+            .and_then(DefMeta::description)
+            .is_some()
         );
     }
 }

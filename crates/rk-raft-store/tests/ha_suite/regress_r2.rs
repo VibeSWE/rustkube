@@ -360,9 +360,10 @@ pub(crate) fn vote_granted(sent: &[Message], to: u64, pre: bool) -> Option<bool>
     })
 }
 
-pub(crate) fn latest_floor(r: &Replica) -> u64 {
-    let blob = r.latest_snapshot().unwrap();
-    decode_snapshot_meta(&blob.bytes).unwrap().0.wal_floor
+pub(crate) fn latest_floor(f: &mut Rig) -> u64 {
+    let idx = f.r.latest_snapshot().unwrap().index;
+    let raw = f.ck.read(idx, u64::MAX).unwrap();
+    decode_snapshot_meta(&raw).unwrap().0.wal_floor
 }
 
 // ---------------------------------------------------------------------- P1-1
@@ -429,7 +430,7 @@ fn p1_1_local_snapshot_never_covers_unpersisted_entries() {
     f.write();
     f.advance();
     assert_eq!(f.r.latest_snapshot().map(|b| b.index), Some(10));
-    assert!(!snapshot_requires_reset(&f.r));
+    assert!(!snapshot_requires_reset(&mut f));
 
     // Ring full while applied > persisted: the only way out is a snapshot at `applied`.
     f.step(append(2, 1, (12, 1), 20, noops(1, 13..=22)));
@@ -439,7 +440,7 @@ fn p1_1_local_snapshot_never_covers_unpersisted_entries() {
     f.advance();
     assert_eq!(f.r.latest_snapshot().map(|b| b.index), Some(20));
     // No overwrite outstanding: the WAL above it is the current history only.
-    assert!(!snapshot_requires_reset(&f.r));
+    assert!(!snapshot_requires_reset(&mut f));
     let early = f.crash_image();
     assert_eq!(early.node().log().snapshot_index(), 20);
     f.pump();
@@ -470,7 +471,7 @@ fn p1_1_local_snapshot_with_an_outstanding_overwrite_never_needs_a_reset_barrier
     f.r.request_snapshot();
     f.advance();
     assert_eq!(f.r.latest_snapshot().map(|b| b.index), Some(20));
-    assert!(!snapshot_requires_reset(&f.r));
+    assert!(!snapshot_requires_reset(&mut f));
     assert!(!f.r.node().reset_outstanding());
     // A crash now recovers the older history as a whole: snapshot 20 + term-1 21..=30.
     let early = f.crash_image();
@@ -495,11 +496,10 @@ fn p1_1_local_snapshot_with_an_outstanding_overwrite_never_needs_a_reset_barrier
     assert_eq!(f.r.node().log().snapshot_index(), 20);
 }
 
-pub(crate) fn snapshot_requires_reset(r: &Replica) -> bool {
-    decode_snapshot_meta(&r.latest_snapshot().unwrap().bytes)
-        .unwrap()
-        .0
-        .requires_reset
+pub(crate) fn snapshot_requires_reset(f: &mut Rig) -> bool {
+    let idx = f.r.latest_snapshot().unwrap().index;
+    let raw = f.ck.read(idx, u64::MAX).unwrap();
+    decode_snapshot_meta(&raw).unwrap().0.requires_reset
 }
 
 // ---------------------------------------------------------------------- P1-2
@@ -917,7 +917,7 @@ fn p1_6_installed_snapshot_after_restart_never_lowers_the_wal_floor() {
         f.pump();
     }
     assert!(f.wal.wal().first_index() > 1, "the ring was recycled");
-    let floor = latest_floor(&f.r);
+    let floor = latest_floor(&mut f);
     assert!(floor > 0);
 
     f.crash();
@@ -928,7 +928,7 @@ fn p1_6_installed_snapshot_after_restart_never_lowers_the_wal_floor() {
     f.step(snap);
     f.advance();
     assert_eq!(f.r.latest_snapshot().map(|b| b.index), Some(s2));
-    let floor2 = latest_floor(&f.r);
+    let floor2 = latest_floor(&mut f);
     assert!(
         floor2 >= floor,
         "WAL floor regressed from {floor} to {floor2}"

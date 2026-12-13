@@ -401,6 +401,10 @@ struct QueuedEntry {
     tx: oneshot::Sender<SeatToken>,
 }
 
+/// Maximum idle `VecDeque` capacity retained on a [`VirtualQueue`] after a
+/// burst drains; larger post-burst buffers are reset to `VecDeque::new()`.
+const VIRTUAL_QUEUE_MAX_IDLE_CAP: usize = 32;
+
 #[derive(Debug, Default)]
 struct VirtualQueue {
     entries: VecDeque<QueuedEntry>,
@@ -423,6 +427,13 @@ impl VirtualQueue {
             if self.virtual_start < head.arrival_r {
                 self.virtual_start = head.arrival_r;
             }
+        }
+    }
+
+    #[inline]
+    fn reclaim_if_empty(&mut self) {
+        if self.entries.is_empty() && self.entries.capacity() > VIRTUAL_QUEUE_MAX_IDLE_CAP {
+            self.entries = VecDeque::new();
         }
     }
 }
@@ -2786,6 +2797,7 @@ fn remove_entry_by_id(
     vq.queued_work = (vq.queued_work - entry.work_units).max(0.0);
     vq.waiting_seats = vq.waiting_seats.saturating_sub(entry.seats);
     vq.bound_next_dispatch();
+    vq.reclaim_if_empty();
     level_entry.qstate.waiting_seats = level_entry.qstate.waiting_seats.saturating_sub(entry.seats);
     true
 }
@@ -2814,6 +2826,7 @@ fn pop_selected_head(
             vq.executing_count = vq.executing_count.saturating_add(1);
             vq.seats_in_use = vq.seats_in_use.saturating_add(dispatch_seats);
             vq.bound_next_dispatch();
+            vq.reclaim_if_empty();
             if q_len > 0 {
                 *robin_index = (best_q + 1) % q_len;
             }
@@ -2948,6 +2961,7 @@ fn prune_closed_heads(qstate: &mut LevelQueueState, metrics: &ApfMetrics) -> u32
                 removed = removed.saturating_add(1);
             }
         }
+        vq.reclaim_if_empty();
     }
     removed
 }
@@ -2973,4 +2987,52 @@ fn mul_percent_round(val: u32, pct: u32) -> u32 {
     }
     let prod = u64::from(val).saturating_mul(u64::from(pct));
     u32::try_from(prod.saturating_add(50) / 100).unwrap_or(u32::MAX)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn dummy_entry(id: u64) -> QueuedEntry {
+        let (tx, _rx) = oneshot::channel();
+        QueuedEntry {
+            id,
+            seats: 1,
+            initial_seats: 1,
+            raw_final_seats: 0,
+            work_units: 0.06,
+            arrival_r: 0.0,
+            enqueued_at: Instant::now(),
+            tx,
+        }
+    }
+
+    #[test]
+    fn virtual_queue_reclaims_post_burst_capacity_when_empty() {
+        let mut vq = VirtualQueue::default();
+        for i in 0..64 {
+            vq.entries.push_back(dummy_entry(i));
+        }
+        assert!(vq.entries.capacity() > VIRTUAL_QUEUE_MAX_IDLE_CAP);
+
+        // Non-empty queue retains its buffer.
+        let _ = vq.entries.pop_front();
+        vq.reclaim_if_empty();
+        assert!(vq.entries.capacity() > VIRTUAL_QUEUE_MAX_IDLE_CAP);
+
+        // Draining completely resets capacity back to 0.
+        while vq.entries.pop_front().is_some() {}
+        vq.reclaim_if_empty();
+        assert_eq!(vq.entries.capacity(), 0);
+
+        // Modest burst (<= 32 capacity) is retained for reuse.
+        for i in 0..8 {
+            vq.entries.push_back(dummy_entry(i));
+        }
+        let small_cap = vq.entries.capacity();
+        assert!(small_cap > 0 && small_cap <= VIRTUAL_QUEUE_MAX_IDLE_CAP);
+        while vq.entries.pop_front().is_some() {}
+        vq.reclaim_if_empty();
+        assert_eq!(vq.entries.capacity(), small_cap);
+    }
 }

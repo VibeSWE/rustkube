@@ -25,12 +25,15 @@
 //! ([`CatalogSnapshot::groups`]) keeps driving OpenAPI generation, onto which
 //! the validated remote OpenAPI documents are merged.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::sync::{Arc, OnceLock, PoisonError, RwLock};
+
+use bytes::Bytes;
+use rk_wire::WireFormat;
 
 use crate::error::ApiError;
 use crate::httpcache::Artifact;
-use crate::openapi::{OpenApiBundle, OpenApiDocs, tables};
+use crate::openapi::{OpenApiBundle, OpenApiDocs, OpenApiV2, OpenApiV3, tables};
 use crate::registry::{
     self, ResourceDef, ResourceId, SUB_APPROVAL, SUB_BINDING, SUB_EPHEMERAL_CONTAINERS,
     SUB_EVICTION, SUB_FINALIZE, SUB_RESIZE, SUB_SCALE, SUB_STATUS,
@@ -77,13 +80,23 @@ pub struct ResourceInfo {
     pub subresources: Vec<SubresourceInfo>,
     /// DELETE answers with the deleted object instead of a `Status`.
     pub delete_returns_object: bool,
-    /// OpenAPI v3 structural schema of the kind (CRD-style). `None` resolves
-    /// the built-in generated tables by `group/version/kind`.
-    pub schema: Option<Arc<serde_json::Value>>,
+    /// OpenAPI v3 structural schema of the kind (CRD-style), stored as compact
+    /// UTF-8 JSON bytes (`None` resolves the built-in generated tables by
+    /// `group/version/kind`).
+    pub schema: Option<Arc<[u8]>>,
     /// Served as JSON only, without watch (the built-in
     /// `metrics.k8s.io/v1beta1` resources): OpenAPI operations then list
     /// only `application/json` and no watch parameters.
     pub json_only: bool,
+}
+
+impl ResourceInfo {
+    /// Encodes an OpenAPI v3 structural schema [`serde_json::Value`] into the
+    /// compact UTF-8 JSON representation stored on [`Self::schema`].
+    #[must_use]
+    pub fn encode_schema(schema: &serde_json::Value) -> Arc<[u8]> {
+        Arc::from(serde_json::to_vec(schema).unwrap_or_else(|_| b"{}".to_vec()))
+    }
 }
 
 /// One served version of a group.
@@ -563,12 +576,34 @@ fn normalize(groups: &mut Vec<GroupInfo>) {
     groups.sort_by(|a, b| b.priority.cmp(&a.priority).then(a.name.cmp(&b.name)));
 }
 
+/// Cache key for legacy discovery encoded bodies (`/api`, `/api/v1`, `/apis`,
+/// `/apis/{g}`, `/apis/{g}/{v}`).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(crate) enum LegacyDiscoveryKey {
+    /// `/api` (`APIVersions`).
+    ApiRoot(WireFormat),
+    /// `/apis` (`APIGroupList`).
+    ApisRoot(WireFormat),
+    /// `/apis/{group}` (`APIGroup`).
+    Group(String, WireFormat),
+    /// `/api/{version}` or `/apis/{group}/{version}` (`APIResourceList`).
+    ResourceList(String, String, WireFormat),
+}
+
 /// Lazily rendered documents of one snapshot.
 #[derive(Debug, Default)]
 pub(crate) struct SnapshotCaches {
-    /// Aggregated discovery (`[/api, /apis]`): JSON + protobuf.
-    pub aggregated: [OnceLock<Arc<(Artifact, Artifact)>>; 2],
-    /// OpenAPI v2 / v3 documents.
+    /// Aggregated discovery (`[root][protobuf]`): lazy per-format [`Artifact`].
+    pub aggregated: [[OnceLock<Arc<Artifact>>; 2]; 2],
+    /// Legacy discovery encoded bodies (non-pretty JSON / Protobuf), populated
+    /// lazily per endpoint and shared across requests via zero-copy [`Bytes`].
+    pub legacy_discovery: RwLock<HashMap<LegacyDiscoveryKey, Bytes>>,
+    /// OpenAPI v2 documents (rendered lazily only when `/openapi/v2` is hit).
+    pub openapi_v2: OnceLock<Result<Arc<OpenApiV2>, ApiError>>,
+    /// OpenAPI v3 index + per-GV documents (rendered lazily only when
+    /// `/openapi/v3` is hit).
+    pub openapi_v3: OnceLock<Result<Arc<OpenApiV3>, ApiError>>,
+    /// Combined [`OpenApiDocs`] handle for callers of [`crate::openapi::docs`].
     pub openapi: OnceLock<Result<Arc<OpenApiDocs>, ApiError>>,
 }
 
@@ -734,9 +769,9 @@ impl CatalogSnapshot {
 }
 
 /// The live, swappable catalog (see the module docs).
-#[derive(Debug)]
+#[derive(Clone, Debug)]
 pub struct ApiCatalog {
-    current: RwLock<Arc<CatalogSnapshot>>,
+    current: Arc<RwLock<Arc<CatalogSnapshot>>>,
 }
 
 impl Default for ApiCatalog {
@@ -750,13 +785,13 @@ impl ApiCatalog {
     #[must_use]
     pub fn builtin() -> Self {
         Self {
-            current: RwLock::new(Arc::new(CatalogSnapshot::new(
+            current: Arc::new(RwLock::new(Arc::new(CatalogSnapshot::new(
                 1,
                 State {
                     groups: builtin_groups(),
                     ..State::default()
                 },
-            ))),
+            )))),
         }
     }
 

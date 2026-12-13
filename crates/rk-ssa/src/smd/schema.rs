@@ -230,7 +230,7 @@ pub(crate) fn dyn_key_default(reg: &Registry, idx: NodeIdx, name: &str) -> Optio
     let DynKind::Struct { fields, .. } = &s.node(*elem)?.kind else {
         return None;
     };
-    s.node(*fields.get(name)?)?.default.clone()
+    s.default_value(*fields.get(name)?).cloned()
 }
 
 const fn scalar_of(k: Kind) -> Ty {

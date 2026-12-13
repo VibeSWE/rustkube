@@ -900,6 +900,22 @@ pub fn encode_frame_version(out: &mut Vec<u8>, version: u8, frame: &Frame) -> bo
     exact && out.len() <= MAX_FRAME
 }
 
+/// Encodes `Frame::Event(ev)` by reference without cloning `ev`.
+pub(crate) fn encode_event_frame(out: &mut Vec<u8>, version: u8, ev: &Event) -> bool {
+    out.clear();
+    if !matches!(version, API_VERSION_V1..=API_VERSION_V3) {
+        return false;
+    }
+    out.extend_from_slice(&FRAME_MAGIC);
+    out.push(version);
+    out.push(FrameKind::Event as u8);
+    out.extend_from_slice(&0u32.to_le_bytes());
+    let mut w = Writer::new(out);
+    enc_event(&mut w, ev);
+    let exact = !w.overflowed();
+    exact && out.len() <= MAX_FRAME
+}
+
 fn enc_id(w: &mut Writer<'_>, id: &ContainerId) {
     w.str(id.as_str());
 }
@@ -1157,7 +1173,7 @@ fn dec_ext_tags(r: &mut Reader<'_>, allow_stdio: bool) -> Result<ExtTags, Decode
     })
 }
 
-fn enc_sandbox_spec_tail(w: &mut Writer<'_>, s: &SandboxSpec) {
+pub(crate) fn enc_sandbox_spec_tail(w: &mut Writer<'_>, s: &SandboxSpec) {
     enc_sandbox_spec_base(w, s);
     if let Some(u) = s.user_ns {
         w.u8(SANDBOX_USERNS_TAG_V1);

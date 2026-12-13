@@ -58,7 +58,7 @@ use crate::error::{ServerError, err_server};
 use crate::ha_server::RbacFreshness;
 use crate::store::ControlPlaneStore;
 
-const WATCH_BUFFER: usize = 64;
+const WATCH_BUFFER: usize = 16;
 
 /// Response body: complete buffer, streamed watch frames, or a response relayed
 /// from a node/proxied backend (`pods/log`, `*/proxy`, upgrade handshakes) or
@@ -422,15 +422,20 @@ async fn accept_loop<S>(
                 };
                 drop(stream.set_nodelay(true));
                 conns.retain(|h| !h.is_finished());
+                if conns.capacity() > 64 && conns.len() * 4 < conns.capacity() {
+                    conns.shrink_to(conns.len().max(16));
+                }
                 let shared = Arc::clone(&shared);
                 let acceptor = acceptor.clone();
                 // PERF-ALLOW(spawn-in-loop): one task per accepted connection
                 conns.push(tokio::spawn(async move {
-                    let Ok(Ok(tls)) =
+                    let Ok(Ok(mut tls)) =
                         tokio::time::timeout(TLS_HANDSHAKE_TIMEOUT, acceptor.accept(stream)).await
                     else {
                         return;
                     };
+                    // Bound per-connection TLS send/receive buffers on stalled watches.
+                    tls.get_mut().1.set_buffer_limit(Some(64 * 1024));
                     let certs: Vec<Vec<u8>> = tls
                         .get_ref()
                         .1
@@ -468,11 +473,18 @@ async fn serve_conn<S, I>(
     let mut stop = shared.stop.clone();
     let peer = Arc::new(ConnPeer::new(certs));
     let mut builder = AutoBuilder::new(TokioExecutor::new());
-    builder.http1().timer(TokioTimer::new());
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .max_buf_size(64 * 1024);
     builder
         .http2()
         .timer(TokioTimer::new())
         .max_concurrent_streams(1024)
+        .max_send_buf_size(64 * 1024)
+        .initial_stream_window_size(256 * 1024)
+        .initial_connection_window_size(1024 * 1024)
+        .max_header_list_size(64 * 1024)
         .keep_alive_interval(Some(Duration::from_secs(30)))
         .keep_alive_timeout(Duration::from_secs(20));
     let svc = hyper::service::service_fn(move |mut req: Request<Incoming>| {
@@ -550,10 +562,11 @@ fn warning_value(msg: &str) -> Option<HeaderValue> {
 /// `Content-Type` (`head`-classified bodies are dropped once, in [`handle`]).
 fn full(r: RestResponse) -> Response<ResBody> {
     let not_modified = r.code == 304;
+    let mut r = r;
     let body = if not_modified {
         ResBody::Full(None)
     } else {
-        ResBody::Full(Some(Bytes::from(r.body)))
+        ResBody::Full(Some(r.take_bytes()))
     };
     let mut resp = Response::new(body);
     *resp.status_mut() = StatusCode::from_u16(r.code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -1692,7 +1705,7 @@ where
     };
     match shared
         .pipeline
-        .handle_preauthorized_with_method(raw_method, &rest)
+        .handle_preauthorized_with_method_shared(raw_method, &rest)
         .await
     {
         RestReply::Response(r) => {
@@ -1840,7 +1853,7 @@ fn extract_status_message(r: &RestResponse) -> String {
     };
     let mut warnings = Vec::new();
     rk_wire::decode::<rk_api_meta::Status>(
-        &r.body,
+        r.body_bytes(),
         wf,
         &rk_wire::DecodeOptions::default(),
         &mut warnings,
@@ -1896,14 +1909,14 @@ fn build_audit_completion(
                 uid,
                 groups,
                 extra,
-                verb: c.verb,
+                verb: c.verb.into_owned(),
                 resource_request: c.resource_request,
-                api_group: c.api_group,
-                api_version: c.api_version,
-                resource: c.resource,
-                subresource: c.subresource,
-                namespace: c.namespace,
-                name: c.name,
+                api_group: c.api_group.into_owned(),
+                api_version: c.api_version.into_owned(),
+                resource: c.resource.into_owned(),
+                subresource: c.subresource.into_owned(),
+                namespace: c.namespace.into_owned(),
+                name: c.name.into_owned(),
                 path: c.path,
                 field_selector: c.field_selector,
                 label_selector: c.label_selector,
@@ -2009,11 +2022,52 @@ where
         rk_apf::scope_queue_wait(rk_apiserver::webhook::scope_webhook_duration(tracked)).await;
     let duration = started.elapsed();
 
-    let completion =
-        build_audit_completion(captured, &mut outcome, &raw_method, &target, path, duration);
-    shared
-        .audit
-        .record_with_metrics(completion, dry_run, Some(queued.saturating_add(webhook)));
+    let excluded = Some(queued.saturating_add(webhook));
+    if !shared.audit.enabled() {
+        if let Some(c) = captured
+            .authz
+            .as_ref()
+            .filter(|c| !crate::audit::is_impersonation_verb(&c.verb))
+        {
+            shared.audit.record_disabled_metrics(
+                c.resource_request,
+                &c.verb,
+                &c.api_group,
+                &c.api_version,
+                &c.resource,
+                &c.subresource,
+                &c.namespace,
+                &c.name,
+                outcome.status_code,
+                duration,
+                dry_run,
+                excluded,
+            );
+        } else {
+            let fallback_target =
+                rk_apiserver::auth::request_target_from_http_method(&raw_method, &target);
+            shared.audit.record_disabled_metrics(
+                fallback_target.resource_request,
+                &fallback_target.verb,
+                &fallback_target.api_group,
+                &fallback_target.api_version,
+                &fallback_target.resource,
+                &fallback_target.subresource,
+                &fallback_target.namespace,
+                &fallback_target.name,
+                outcome.status_code,
+                duration,
+                dry_run,
+                excluded,
+            );
+        }
+    } else {
+        let completion =
+            build_audit_completion(captured, &mut outcome, &raw_method, &target, path, duration);
+        shared
+            .audit
+            .record_with_metrics(completion, dry_run, excluded);
+    }
     if is_head_verb {
         strip_head_body(outcome.response, is_canonical_head)
     } else {

@@ -252,6 +252,7 @@ impl<S: BlockStore> WalEngine<S> {
         let mut eng = Self::recovered(store, chain_break)?;
         eng.compacted_index = eng.first_index().saturating_sub(1);
         eng.poisoned = true;
+        eng.buf.shrink_idle();
         Ok(eng)
     }
 
@@ -1057,6 +1058,17 @@ impl<S: BlockStore> WalEngine<S> {
     /// [`Self::first_index`] (the records were recycled); [`WalErrorKind::Corrupt`] when a
     /// frame that validated at open no longer does.
     pub fn replay(
+        &mut self,
+        from: u64,
+        to: u64,
+        f: impl FnMut(RecordRef<'_>) -> ControlFlow<()>,
+    ) -> Result<ReplayStats> {
+        let res = self.replay_inner(from, to, f);
+        self.buf.shrink_idle();
+        res
+    }
+
+    fn replay_inner(
         &mut self,
         from: u64,
         to: u64,

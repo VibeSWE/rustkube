@@ -248,7 +248,7 @@ fn p1_3_ring_full_snapshot_never_resurrects_a_pre_overwrite_suffix() {
     f.r.on_ring_full();
     f.advance();
     assert_eq!(f.r.latest_snapshot().map(|b| b.index), Some(106));
-    assert!(!snapshot_requires_reset(&f.r));
+    assert!(!snapshot_requires_reset(&mut f));
     let floor = min_replay_lsn(&f.r);
     assert!(floor > 0, "local snapshot without a replay floor");
 
@@ -330,7 +330,7 @@ fn p1_4_background_snapshot_never_discards_an_entry_acknowledged_while_it_builds
     let run = task.run(&mut f.ck);
     f.r.on_snapshot_done(run);
     assert_eq!(f.r.latest_snapshot().map(|b| b.index), Some(20));
-    assert!(!snapshot_requires_reset(&f.r));
+    assert!(!snapshot_requires_reset(&mut f));
     assert!(
         !f.r.node().reset_outstanding(),
         "reset barrier behind an ack"
@@ -677,7 +677,7 @@ fn p2_9_recovery_reads_snapshots_over_the_publication_cap() {
     }
     f.r.request_snapshot();
     f.pump();
-    let big = f.r.latest_snapshot().unwrap().bytes.len() as u64;
+    let big = f.r.latest_snapshot().unwrap().wire_len;
     assert_eq!(f.r.latest_snapshot().unwrap().index, 20);
     let cap = 64u64 << 10;
     assert!(

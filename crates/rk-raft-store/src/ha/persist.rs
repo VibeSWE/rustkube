@@ -346,6 +346,8 @@ pub struct WalWriter<S: BlockStore> {
     wal: WalEngine<S>,
     batch: BatchBuf,
     scratch: Vec<u8>,
+    /// Consecutive small (`<= 64 KiB`) commits since the last large commit.
+    idle_rounds: u32,
     /// What the sidecar durably holds.
     sidecar: Sidecar,
     /// Watermark of the last job written (published by [`Self::sync_watermark`]).
@@ -354,19 +356,39 @@ pub struct WalWriter<S: BlockStore> {
     marks_on: bool,
 }
 
-fn encode_side(side: Sidecar) -> Vec<u8> {
-    let mut out = Vec::with_capacity(48);
-    out.extend_from_slice(if side.marks_required {
+const SIDE_REC_LEN: usize = 2 + 5 * 8 + 4;
+const _: () = assert!(SIDE_REC_LEN == 46);
+const _: () = assert!(MARK_REC_LEN == 40);
+
+fn encode_side(side: Sidecar) -> [u8; SIDE_REC_LEN] {
+    let mut out = [0u8; SIDE_REC_LEN];
+    let magic = if side.marks_required {
         &SIDE_MAGIC_MARKS
     } else {
         &SIDE_MAGIC
-    });
-    put_u64(&mut out, side.term);
-    put_u64(&mut out, side.vote);
-    put_u64(&mut out, side.watermark.term);
-    put_u64(&mut out, side.watermark.index);
-    put_u64(&mut out, side.lineage_id);
-    seal_crc(&mut out, 0);
+    };
+    if let Some(s) = out.get_mut(0..2) {
+        s.copy_from_slice(magic);
+    }
+    if let Some(s) = out.get_mut(2..10) {
+        s.copy_from_slice(&side.term.to_le_bytes());
+    }
+    if let Some(s) = out.get_mut(10..18) {
+        s.copy_from_slice(&side.vote.to_le_bytes());
+    }
+    if let Some(s) = out.get_mut(18..26) {
+        s.copy_from_slice(&side.watermark.term.to_le_bytes());
+    }
+    if let Some(s) = out.get_mut(26..34) {
+        s.copy_from_slice(&side.watermark.index.to_le_bytes());
+    }
+    if let Some(s) = out.get_mut(34..42) {
+        s.copy_from_slice(&side.lineage_id.to_le_bytes());
+    }
+    let crc = rk_wal::crc32c(out.get(..42).unwrap_or_default());
+    if let Some(s) = out.get_mut(42..46) {
+        s.copy_from_slice(&crc.to_le_bytes());
+    }
     out
 }
 
@@ -413,15 +435,30 @@ enum MarkSlot {
     },
 }
 
-fn encode_mark_slot(generation: u64, mark: LogMark, lineage_id: u64) -> Vec<u8> {
-    let mut out = Vec::with_capacity(MARK_REC_LEN);
-    out.extend_from_slice(&MARK_SLOT_MAGIC);
-    out.extend_from_slice(&MARK_SLOT_VERSION.to_le_bytes());
-    put_u64(&mut out, generation);
-    put_u64(&mut out, mark.term);
-    put_u64(&mut out, mark.index);
-    put_u64(&mut out, lineage_id);
-    seal_crc(&mut out, 0);
+fn encode_mark_slot(generation: u64, mark: LogMark, lineage_id: u64) -> [u8; MARK_REC_LEN] {
+    let mut out = [0u8; MARK_REC_LEN];
+    if let Some(s) = out.get_mut(0..2) {
+        s.copy_from_slice(&MARK_SLOT_MAGIC);
+    }
+    if let Some(s) = out.get_mut(2..4) {
+        s.copy_from_slice(&MARK_SLOT_VERSION.to_le_bytes());
+    }
+    if let Some(s) = out.get_mut(4..12) {
+        s.copy_from_slice(&generation.to_le_bytes());
+    }
+    if let Some(s) = out.get_mut(12..20) {
+        s.copy_from_slice(&mark.term.to_le_bytes());
+    }
+    if let Some(s) = out.get_mut(20..28) {
+        s.copy_from_slice(&mark.index.to_le_bytes());
+    }
+    if let Some(s) = out.get_mut(28..36) {
+        s.copy_from_slice(&lineage_id.to_le_bytes());
+    }
+    let crc = rk_wal::crc32c(out.get(..36).unwrap_or_default());
+    if let Some(s) = out.get_mut(36..40) {
+        s.copy_from_slice(&crc.to_le_bytes());
+    }
     out
 }
 
@@ -759,21 +796,25 @@ impl ReplayState {
                 self.overwrite_span(rec.index, self.base.0);
             }
             WalRecordKind::Entry => {
-                let e = HaEntry::from_raw(Bytes::copy_from_slice(rec.data))
+                let (term, e_index) = HaEntry::header_from_slice(rec.data)
                     .map_err(|err| decode_ha_entry_err(rec.data, err))?;
-                if e.raw.get(..2) == Some(b"RC".as_slice()) {
+                if rec.data.get(..2) == Some(b"RC".as_slice()) {
                     self.saw_ha_only = true;
                 }
                 if self.await_marker || superseded {
                     self.record_span(rec.index, self.base.0);
                     return Ok(());
                 }
-                if e.index <= self.base.0 {
+                if e_index <= self.base.0 {
                     self.log.reset(self.base.0, self.base.1);
                     self.runs.reset(self.base.0, rec.index);
                     self.overwrite_span(rec.index, self.base.0);
-                } else if e.index <= self.log.last_index() + 1 {
-                    let e_index = e.index;
+                } else if e_index <= self.log.last_index() + 1 {
+                    let e = HaEntry {
+                        term,
+                        index: e_index,
+                        raw: Bytes::copy_from_slice(rec.data),
+                    };
                     self.runs.entry(e_index, rec.index);
                     self.log.truncate_from(e_index);
                     self.log.push(e);
@@ -915,15 +956,19 @@ impl<S: BlockStore> WalWriter<S> {
                         }
                     },
                     WalRecordKind::Entry => {
-                        match HaEntry::from_raw(Bytes::copy_from_slice(rec.data))
+                        match HaEntry::header_from_slice(rec.data)
                             .map_err(|err| decode_ha_entry_err(rec.data, err))
                         {
-                            Ok(e) => {
-                                let idx = e.index;
+                            Ok((term, idx)) => {
                                 if out.snapshot.is_some_and(|(s, _)| idx <= s) {
                                     // Superseded by the snapshot it restarted from.
                                     return ControlFlow::Continue(());
                                 }
+                                let e = HaEntry {
+                                    term,
+                                    index: idx,
+                                    raw: Bytes::copy_from_slice(rec.data),
+                                };
                                 drop(entries.split_off(&idx));
                                 out.term = out.term.max(e.term);
                                 entries.insert(idx, e);
@@ -1024,6 +1069,7 @@ impl<S: BlockStore> WalWriter<S> {
             wal,
             batch: BatchBuf::new(),
             scratch: Vec::new(),
+            idle_rounds: 0,
             sidecar,
             written_mark: sidecar.watermark,
             marks_on: sidecar.marks_required || sidecar.mark_generation > 0,
@@ -1268,7 +1314,8 @@ impl<S: BlockStore> WalWriter<S> {
         if !self.batch.push(WalRecordKind::HardState, &self.scratch) {
             return Err(too_large());
         }
-        match self.wal.commit(&self.batch) {
+        let batch_len = self.batch.as_bytes().len();
+        let res = match self.wal.commit(&self.batch) {
             Ok(info) => {
                 self.written_mark = job.watermark;
                 // F-050: the first record over every pre-v3 reader's frame cap went to a
@@ -1296,7 +1343,18 @@ impl<S: BlockStore> WalWriter<S> {
                 Err(PersistFailure::RingFull)
             }
             Err(e) => Err(PersistFailure::Fatal(wal_err("write HA job", e))),
+        };
+        if batch_len <= 64 * 1024 {
+            self.idle_rounds = self.idle_rounds.saturating_add(1);
+            if self.idle_rounds >= 64 {
+                self.batch.reset();
+                self.wal.release_scratch();
+                self.idle_rounds = 0;
+            }
+        } else {
+            self.idle_rounds = 0;
         }
+        res
     }
 
     /// Lets `rk-wal` recycle records up to `floor` (clamped to the durable index).

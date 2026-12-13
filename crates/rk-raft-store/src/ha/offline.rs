@@ -23,8 +23,10 @@
 //!    path (`apply_entry`, TTL index, replicated compaction floor), verifying every
 //!    entry's revision, `create_rev` and `version` (a divergence fails closed).
 
+use core::borrow::Borrow;
 use std::collections::BTreeMap;
 use std::fmt;
+use std::io::{self, Read as _};
 
 use rk_mvcc_cacher::MvccCacher;
 use rk_store_api::{KvStore, TxnReturnFlags};
@@ -37,7 +39,9 @@ use crate::ha::conf::Membership;
 use crate::ha::lineage;
 use crate::ha::log::{HaEntry, HaPayload};
 use crate::ha::persist::{HARD_STATE_INDEX, ScannedWal, Sidecar, WalWriter, load_hard_state};
-use crate::ha::snapshot::{HaSnapMeta, decode_snapshot};
+use crate::ha::snapshot::{
+    HaSnapMeta, SNAPSHOT_MAGIC, decode_rkhs_reader, decode_snapshot, scan_rkhs_reader,
+};
 use crate::raft::{Applied, apply_entry};
 use crate::ttl::TtlIndex;
 
@@ -67,6 +71,14 @@ pub struct OfflineError(Box<OfflineErrorInner>);
 const _: () = assert!(core::mem::size_of::<OfflineError>() <= 24);
 
 impl OfflineError {
+    /// Constructs an offline recovery error (cold path).
+    #[cold]
+    #[inline(never)]
+    #[must_use]
+    pub fn new(kind: OfflineFailure, detail: impl Into<String>) -> Self {
+        fail(kind, detail)
+    }
+
     /// The category.
     #[must_use]
     pub fn kind(&self) -> OfflineFailure {
@@ -164,8 +176,8 @@ impl MemberLog {
 ///   snapshots (recycled WAL prefixes) newer than the base on every member. A single
 ///   member's recycled prefix is fine as long as other members still prove that
 ///   history.
-pub fn merge_committed(
-    members: &[MemberLog],
+pub fn merge_committed<M: Borrow<MemberLog>>(
+    members: &[M],
     base: (u64, u64),
     quorum: usize,
 ) -> Result<Vec<HaEntry>, String> {
@@ -178,6 +190,7 @@ pub fn merge_committed(
     let quorum_entry = |idx: u64| -> Option<&HaEntry> {
         let mut candidates: Vec<(&HaEntry, usize)> = Vec::new();
         for m in members {
+            let m = m.borrow();
             if let Some(e) = m.entries.get(&idx) {
                 match candidates
                     .iter_mut()
@@ -210,6 +223,7 @@ pub fn merge_committed(
         let mut contradicted: Option<u64> = None;
         let mut next_certified = vec![false; members.len()];
         for (k, m) in members.iter().enumerate() {
+            let m = m.borrow();
             let Some(e) = m.entries.get(&idx) else {
                 continue;
             };
@@ -250,7 +264,7 @@ pub fn merge_committed(
             }
             let snapshot_only = members
                 .iter()
-                .any(|m| m.snapshot.is_some_and(|(s, _)| idx <= s));
+                .any(|m| m.borrow().snapshot.is_some_and(|(s, _)| idx <= s));
             return Err(format!(
                 "no member holds a certified copy of committed raft index {idx} \
                  (bound={bound}, max_commit={max_commit}, established={established}{})",
@@ -271,19 +285,19 @@ pub fn merge_committed(
 /// `(max_commit, max_index, committed snapshot terms)` of `members` above the committed
 /// snapshot `base`, failing closed when a committed suffix is missing or a snapshot
 /// marker contradicts another one or the base.
-fn evidence_bounds(
-    members: &[MemberLog],
+fn evidence_bounds<M: Borrow<MemberLog>>(
+    members: &[M],
     (base_index, base_term): (u64, u64),
 ) -> Result<(u64, u64, BTreeMap<u64, u64>), String> {
-    let max_commit = members.iter().map(|m| m.commit).max().unwrap_or(0);
+    let max_commit = members.iter().map(|m| m.borrow().commit).max().unwrap_or(0);
     let max_index = members
         .iter()
-        .filter_map(|m| m.entries.last_key_value().map(|(i, _)| *i))
+        .filter_map(|m| m.borrow().entries.last_key_value().map(|(i, _)| *i))
         .max()
         .unwrap_or(0);
     let max_snapshot = members
         .iter()
-        .filter_map(|m| m.snapshot.map(|(i, _)| i))
+        .filter_map(|m| m.borrow().snapshot.map(|(i, _)| i))
         .max()
         .unwrap_or(0)
         .max(base_index);
@@ -309,9 +323,11 @@ fn evidence_bounds(
 
 /// Snapshot markers are committed evidence: `index -> term`, which every member's
 /// marker at that index must agree on.
-fn snapshot_marker_terms(members: &[MemberLog]) -> Result<BTreeMap<u64, u64>, String> {
+fn snapshot_marker_terms<M: Borrow<MemberLog>>(
+    members: &[M],
+) -> Result<BTreeMap<u64, u64>, String> {
     let mut terms: BTreeMap<u64, u64> = BTreeMap::new();
-    for (s_idx, s_term) in members.iter().filter_map(|m| m.snapshot) {
+    for (s_idx, s_term) in members.iter().filter_map(|m| m.borrow().snapshot) {
         if let Some(prev) = terms.insert(s_idx, s_term) {
             if prev != s_term {
                 return Err(format!(
@@ -325,13 +341,17 @@ fn snapshot_marker_terms(members: &[MemberLog]) -> Result<BTreeMap<u64, u64>, St
 
 /// The cluster's current term as far as any durable evidence shows:
 /// `max(durable hard-state term, highest entry term, highest snapshot term)`.
-fn current_term(members: &[MemberLog], snapshot_terms: &BTreeMap<u64, u64>) -> u64 {
+fn current_term<M: Borrow<MemberLog>>(members: &[M], snapshot_terms: &BTreeMap<u64, u64>) -> u64 {
     let max_entry_term = members
         .iter()
-        .flat_map(|m| m.entries.values().map(|e| e.term))
+        .flat_map(|m| m.borrow().entries.values().map(|e| e.term))
         .max()
         .unwrap_or(0);
-    let max_hard_state_term = members.iter().map(|m| m.hard_state_term).max().unwrap_or(0);
+    let max_hard_state_term = members
+        .iter()
+        .map(|m| m.borrow().hard_state_term)
+        .max()
+        .unwrap_or(0);
     let max_snapshot_term = snapshot_terms.values().copied().max().unwrap_or(0);
     max_hard_state_term
         .max(max_entry_term)
@@ -340,15 +360,15 @@ fn current_term(members: &[MemberLog], snapshot_terms: &BTreeMap<u64, u64>) -> u
 
 /// Raft Log Matching: two members' entries at `idx` with the same term must be
 /// identical.
-fn check_log_matching(members: &[MemberLog], idx: u64) -> Result<(), String> {
+fn check_log_matching<M: Borrow<MemberLog>>(members: &[M], idx: u64) -> Result<(), String> {
     for (a, ea) in members
         .iter()
-        .filter_map(|m| m.entries.get(&idx))
+        .filter_map(|m| m.borrow().entries.get(&idx))
         .enumerate()
     {
         for eb in members
             .iter()
-            .filter_map(|m| m.entries.get(&idx))
+            .filter_map(|m| m.borrow().entries.get(&idx))
             .skip(a + 1)
         {
             if ea.term == eb.term && ea.raw != eb.raw {
@@ -360,6 +380,58 @@ fn check_log_matching(members: &[MemberLog], idx: u64) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Lightweight read-only metadata of one stopped voter: stream-verifies snapshots
+/// without decoding `Vec<KvEntry>` into memory so only the single winning voter's base
+/// snapshot is ever materialized ([`recover_committed_with`]).
+#[derive(Debug)]
+pub struct OfflineVoterMeta {
+    /// The hard-state sidecar (lineage, term, vote, watermark).
+    pub sidecar: Sidecar,
+    /// Metadata of the newest snapshot that stream-verified completely (`None`: none).
+    pub snapshot: Option<HaSnapMeta>,
+    /// The persisted Raft log; its `hard_state_term` is raised to the sidecar's term.
+    pub log: MemberLog,
+}
+
+impl OfflineVoterMeta {
+    /// Loads a stopped voter read-only, stream-verifying its newest snapshot without
+    /// buffering the full file or decoding `Vec<KvEntry>`.
+    pub fn load<S: BlockStore>(
+        wal: &mut S,
+        ckpts: &mut dyn CheckpointStore,
+        max_snapshot_bytes: u64,
+    ) -> Result<Self, OfflineError> {
+        let scanned =
+            WalWriter::<S>::scan_entries_read_only(wal, ChainBreakPolicy::TruncateToPrefix)
+                .map_err(|e| fail(OfflineFailure::Store, format!("scan HA WAL: {e}")))?;
+        let sidecar = load_hard_state(ckpts).map_err(|e| {
+            fail(
+                OfflineFailure::Store,
+                format!("load hard-state sidecar: {e}"),
+            )
+        })?;
+        let snapshot = newest_snapshot_meta(ckpts, max_snapshot_bytes)?;
+        let mut log = MemberLog::from_scan(scanned);
+        log.hard_state_term = log.hard_state_term.max(sidecar.term);
+        Ok(OfflineVoterMeta {
+            sidecar,
+            snapshot,
+            log,
+        })
+    }
+
+    fn lineage(&self) -> Result<u64, OfflineError> {
+        let snap = self.snapshot.as_ref().map_or(0, |m| m.lineage_id);
+        if lineage::conflicts(snap, self.sidecar.lineage_id) {
+            return Err(fail(
+                OfflineFailure::Refused,
+                "snapshot and hard-state sidecar disagree on the cluster lineage",
+            ));
+        }
+        Ok(snap.max(self.sidecar.lineage_id))
+    }
 }
 
 /// One stopped voter's durable state, loaded without writing a byte.
@@ -431,11 +503,12 @@ impl OfflineVoter {
     }
 }
 
-/// The newest snapshot of `ckpts` that verifies completely (read-only).
-fn newest_snapshot(
+/// Stream-verifies and returns metadata of the newest valid snapshot in `ckpts` without
+/// decoding `Vec<KvEntry>` or buffering the full file in RAM.
+fn newest_snapshot_meta(
     ckpts: &mut dyn CheckpointStore,
     max: u64,
-) -> Result<Option<(HaSnapMeta, Checkpoint)>, OfflineError> {
+) -> Result<Option<HaSnapMeta>, OfflineError> {
     let mut all = ckpts
         .list()
         .map_err(|e| fail(OfflineFailure::Store, format!("list HA snapshots: {e}")))?;
@@ -443,9 +516,9 @@ fn newest_snapshot(
     all.sort_unstable_by(|a, b| b.cmp(a));
     all.dedup();
     for index in all {
-        let bytes = match ckpts.read(index, max) {
-            Ok(b) => b,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+        let (mut reader, _) = match ckpts.open_read(index, max) {
+            Ok(v) => v,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
             Err(e) => {
                 return Err(fail(
                     OfflineFailure::Store,
@@ -453,21 +526,75 @@ fn newest_snapshot(
                 ));
             }
         };
-        if bytes.starts_with(&CHECKPOINT_MAGIC) {
+        let mut magic = [0u8; 4];
+        let mut got = 0usize;
+        while got < 4 {
+            let Some(dst) = magic.get_mut(got..) else {
+                break;
+            };
+            match reader.read(dst) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => {
+                    return Err(fail(
+                        OfflineFailure::Store,
+                        format!("read HA snapshot {index}: {e}"),
+                    ));
+                }
+            }
+        }
+        if got < 4 {
+            continue;
+        }
+        if magic == CHECKPOINT_MAGIC {
             return Err(fail(
                 OfflineFailure::Refused,
                 format!("raw single-node checkpoint {index} in an HA snapshot store (un-upgraded)"),
             ));
         }
-        let (meta, ck) = match decode_snapshot(&bytes, max) {
-            Ok(v) => v,
-            Err(e) if e.is_unsupported_format() || matches!(e, CodecError::TooLarge) => {
+        if magic != SNAPSHOT_MAGIC {
+            continue;
+        }
+        let mut chained = io::Cursor::new(magic).chain(reader);
+        let meta = match scan_rkhs_reader(&mut chained, max, max, false, |_, _, _, _, _| Ok(()))
+            .map_err(|e| {
+                fail(
+                    OfflineFailure::Store,
+                    format!("read HA snapshot {index}: {e}"),
+                )
+            })? {
+            Ok((m, _, _)) => m,
+            Err(CodecError::TooLarge) => {
                 return Err(fail(
                     OfflineFailure::Store,
-                    format!("HA snapshot {index}: {e}"),
+                    format!("HA snapshot {index}: {}", CodecError::TooLarge),
                 ));
             }
-            // Genuinely corrupt (CRC / structure): recovery skips it too.
+            Err(e) if e.is_unsupported_format() => {
+                // Distinguish version/flag bit rot from a genuine future envelope.
+                drop(chained);
+                let bytes = match ckpts.read(index, max) {
+                    Ok(b) => b,
+                    Err(re) if re.kind() == io::ErrorKind::NotFound => continue,
+                    Err(re) => {
+                        return Err(fail(
+                            OfflineFailure::Store,
+                            format!("read HA snapshot {index}: {re}"),
+                        ));
+                    }
+                };
+                match decode_snapshot(&bytes, max) {
+                    Ok((m, _)) => m,
+                    Err(fe) if fe.is_unsupported_format() || matches!(fe, CodecError::TooLarge) => {
+                        return Err(fail(
+                            OfflineFailure::Store,
+                            format!("HA snapshot {index}: {fe}"),
+                        ));
+                    }
+                    Err(_corrupt) => continue,
+                }
+            }
             Err(_corrupt) => continue,
         };
         if meta.index != index || !meta.authoritative_membership || meta.lineage_id == 0 {
@@ -478,9 +605,56 @@ fn newest_snapshot(
                 ),
             ));
         }
-        return Ok(Some((meta, ck)));
+        return Ok(Some(meta));
     }
     Ok(None)
+}
+
+/// Decodes the winning base snapshot at `index` directly from `ckpts` using streaming
+/// decompression (no full-file `Vec<u8>` or uncompressed `raw` buffer).
+pub fn decode_snapshot_from_store(
+    ckpts: &mut dyn CheckpointStore,
+    index: u64,
+    max: u64,
+) -> Result<Checkpoint, OfflineError> {
+    let (mut reader, _) = ckpts.open_read(index, max).map_err(|e| {
+        fail(
+            OfflineFailure::Store,
+            format!("read HA snapshot {index}: {e}"),
+        )
+    })?;
+    let (meta, ck, _) = decode_rkhs_reader(&mut reader, max, max)
+        .map_err(|e| {
+            fail(
+                OfflineFailure::Store,
+                format!("read HA snapshot {index}: {e}"),
+            )
+        })?
+        .map_err(|e| {
+            fail(
+                OfflineFailure::Store,
+                format!("decode HA snapshot {index}: {e}"),
+            )
+        })?;
+    if meta.index != index || !meta.authoritative_membership || meta.lineage_id == 0 {
+        return Err(fail(
+            OfflineFailure::Store,
+            format!("HA snapshot {index} is misnamed or lacks authoritative membership / lineage"),
+        ));
+    }
+    Ok(ck)
+}
+
+/// The newest snapshot of `ckpts` that verifies completely (read-only).
+fn newest_snapshot(
+    ckpts: &mut dyn CheckpointStore,
+    max: u64,
+) -> Result<Option<(HaSnapMeta, Checkpoint)>, OfflineError> {
+    let Some(meta) = newest_snapshot_meta(ckpts, max)? else {
+        return Ok(None);
+    };
+    let ck = decode_snapshot_from_store(ckpts, meta.index, max)?;
+    Ok(Some((meta, ck)))
 }
 
 /// The committed cluster state [`recover_committed`] rebuilt.
@@ -570,20 +744,51 @@ fn common_identity(voters: &[OfflineVoter]) -> Result<(u64, Option<&BaseSnapshot
     Ok((found, base))
 }
 
-/// F-100 (Astra rc2 #3): checks that `voters[k]` is member `members[k]` and that no
-/// member is given twice. Two copies of one voter's store (a copied or moved
-/// directory, a bind mount) would otherwise count as two votes in
-/// [`recover_committed`]'s quorum evidence. Every ID must be nonzero, distinct and
-/// eligible: a voter of the newest snapshot's membership or of any membership change
-/// logged above it. `cluster_id` is the cluster the identities were recorded for, and
-/// must match the snapshots'.
-///
-/// # Errors
-///
-/// [`OfflineFailure::Refused`] naming the duplicate, ineligible or foreign member (or a
-/// length mismatch).
-pub fn check_distinct_members(
-    voters: &[OfflineVoter],
+type IdentityMeta<'a> = (u64, Option<(usize, &'a HaSnapMeta)>);
+
+/// Checks common lineage/cluster identity across metadata-only voters and returns
+/// `(lineage_id, Some((winner_voter_index, &HaSnapMeta)))`.
+fn common_identity_meta(voters: &[OfflineVoterMeta]) -> Result<IdentityMeta<'_>, OfflineError> {
+    let mut found = lineage::UNASSIGNED;
+    let mut cluster_id: Option<u64> = None;
+    let mut base: Option<(usize, &HaSnapMeta)> = None;
+    for (i, v) in voters.iter().enumerate() {
+        let l = v.lineage()?;
+        if l == lineage::UNASSIGNED {
+            return Err(fail(
+                OfflineFailure::Refused,
+                format!("voter #{i} has no cluster lineage: not an established HA voter"),
+            ));
+        }
+        if found != lineage::UNASSIGNED && found != l {
+            return Err(fail(
+                OfflineFailure::Refused,
+                format!(
+                    "voter #{i} belongs to another cluster history (lineage {l:#x}, not {found:#x})"
+                ),
+            ));
+        }
+        found = l;
+        if let Some(meta) = v.snapshot.as_ref() {
+            if cluster_id.is_some_and(|c| c != meta.cluster_id) {
+                return Err(fail(
+                    OfflineFailure::Refused,
+                    format!("voter #{i}'s snapshot belongs to another cluster ID"),
+                ));
+            }
+            cluster_id = Some(meta.cluster_id);
+            if base.is_none_or(|(_, b)| meta.index > b.index) {
+                base = Some((i, meta));
+            }
+        }
+    }
+    Ok((found, base))
+}
+
+/// [`check_distinct_members`] over lightweight [`OfflineVoterMeta`] (no decoded
+/// checkpoints required).
+pub fn check_distinct_members_meta(
+    voters: &[OfflineVoterMeta],
     members: &[u64],
     cluster_id: Option<u64>,
 ) -> Result<(), OfflineError> {
@@ -593,8 +798,23 @@ pub fn check_distinct_members(
             "one member ID per voter store is required",
         ));
     }
-    let (_, base) = common_identity(voters)?;
-    if let (Some((meta, _)), Some(c)) = (base, cluster_id) {
+    let (_, base) = common_identity_meta(voters)?;
+    let base_meta = base.map(|(_, m)| m);
+    check_distinct_members_inner(
+        base_meta,
+        voters.iter().map(|v| &v.log),
+        members,
+        cluster_id,
+    )
+}
+
+fn check_distinct_members_inner<'a>(
+    base: Option<&HaSnapMeta>,
+    logs: impl Iterator<Item = &'a MemberLog>,
+    members: &[u64],
+    cluster_id: Option<u64>,
+) -> Result<(), OfflineError> {
+    if let (Some(meta), Some(c)) = (base, cluster_id) {
         if meta.cluster_id != c {
             return Err(fail(
                 OfflineFailure::Refused,
@@ -605,11 +825,10 @@ pub fn check_distinct_members(
             ));
         }
     }
-    let base_at = base.map_or(0, |(m, _)| m.index);
-    let mut eligible: Vec<u64> =
-        base.map_or_else(Vec::new, |(m, _)| m.membership.voters().to_vec());
-    for v in voters {
-        for (_, e) in v.log.entries.range(base_at.saturating_add(1)..) {
+    let base_at = base.map_or(0, |m| m.index);
+    let mut eligible: Vec<u64> = base.map_or_else(Vec::new, |m| m.membership.voters().to_vec());
+    for log in logs {
+        for (_, e) in log.entries.range(base_at.saturating_add(1)..) {
             if let Ok(HaPayload::Conf { membership, .. }) = e.payload() {
                 eligible.extend_from_slice(membership.voters());
             }
@@ -635,6 +854,96 @@ pub fn check_distinct_members(
         seen.push(id);
     }
     Ok(())
+}
+
+/// F-100 (Astra rc2 #3): checks that `voters[k]` is member `members[k]` and that no
+/// member is given twice. Two copies of one voter's store (a copied or moved
+/// directory, a bind mount) would otherwise count as two votes in
+/// [`recover_committed`]'s quorum evidence. Every ID must be nonzero, distinct and
+/// eligible: a voter of the newest snapshot's membership or of any membership change
+/// logged above it. `cluster_id` is the cluster the identities were recorded for, and
+/// must match the snapshots'.
+///
+/// # Errors
+///
+/// [`OfflineFailure::Refused`] naming the duplicate, ineligible or foreign member (or a
+/// length mismatch).
+pub fn check_distinct_members(
+    voters: &[OfflineVoter],
+    members: &[u64],
+    cluster_id: Option<u64>,
+) -> Result<(), OfflineError> {
+    if voters.len() != members.len() {
+        return Err(fail(
+            OfflineFailure::Refused,
+            "one member ID per voter store is required",
+        ));
+    }
+    let (_, base) = common_identity(voters)?;
+    check_distinct_members_inner(
+        base.map(|(m, _)| m),
+        voters.iter().map(|v| &v.log),
+        members,
+        cluster_id,
+    )
+}
+
+/// [`recover_committed`] over lightweight [`OfflineVoterMeta`], invoking `load_base`
+/// ONLY for the single winning voter `(winner_idx, snapshot_index)` so non-winning
+/// voters' snapshots are never decoded into RAM.
+pub fn recover_committed_with<F>(
+    voters: &[OfflineVoterMeta],
+    voter_count: Option<usize>,
+    load_base: F,
+) -> Result<CommittedState, OfflineError>
+where
+    F: FnOnce(usize, u64) -> Result<Checkpoint, OfflineError>,
+{
+    let (lineage_id, base) = common_identity_meta(voters)?;
+    let base_at = base.map_or((0, 0), |(_, m)| (m.index, m.term));
+    let cluster = cluster_voters(base.map(|(_, m)| &m.membership), voter_count)?;
+    let mut quorum = cluster / 2 + 1;
+    let mut widest = cluster;
+    for v in voters {
+        for e in v
+            .log
+            .entries
+            .range(base_at.0.saturating_add(1)..)
+            .map(|(_, e)| e)
+        {
+            if let Ok(HaPayload::Conf { membership, .. }) = e.payload() {
+                quorum = quorum.max(membership.quorum());
+                widest = widest.max(membership.voters().len());
+            }
+        }
+    }
+    if voters.len() < quorum || voters.len() > widest {
+        return Err(fail(
+            OfflineFailure::Refused,
+            format!(
+                "{} voter stores given: a majority ({quorum}) of the cluster's {cluster} voters is \
+                 required, and no more than its voters",
+                voters.len()
+            ),
+        ));
+    }
+    let logs: Vec<&MemberLog> = voters.iter().map(|v| &v.log).collect();
+    let merged = merge_committed(&logs, base_at, quorum)
+        .map_err(|why| fail(OfflineFailure::Unprovable, why))?;
+    let base_ck = match base {
+        Some((winner_idx, meta)) => Some(load_base(winner_idx, meta.index)?),
+        None => None,
+    };
+    let capture = apply_committed_owned(base_ck, &merged)?;
+    let (index, term) = merged.last().map_or(base_at, |e| (e.index, e.term));
+    Ok(CommittedState {
+        capture,
+        index,
+        term,
+        base_index: base_at.0,
+        voters: cluster,
+        lineage_id,
+    })
 }
 
 /// Rebuilds the committed state of the cluster the stopped `voters` belong to (module
@@ -682,10 +991,9 @@ pub fn recover_committed(
             ),
         ));
     }
-    let logs: Vec<MemberLog> = voters.iter().map(|v| v.log.clone()).collect();
+    let logs: Vec<&MemberLog> = voters.iter().map(|v| &v.log).collect();
     let merged = merge_committed(&logs, base_at, quorum)
         .map_err(|why| fail(OfflineFailure::Unprovable, why))?;
-    drop(logs);
     let capture = apply_committed(base.map(|(_, ck)| ck), &merged)?;
     let (index, term) = merged.last().map_or(base_at, |e| (e.index, e.term));
     Ok(CommittedState {
@@ -698,13 +1006,43 @@ pub fn recover_committed(
     })
 }
 
+/// Applies `merged` on top of an owned `base` checkpoint (moving `ck.entries` directly
+/// into `MvccCacher::restore` without cloning).
+fn apply_committed_owned(
+    base: Option<Checkpoint>,
+    merged: &[HaEntry],
+) -> Result<StoreCapture, OfflineError> {
+    let mut ttls = TtlIndex::new();
+    let (mvcc, compacted) = match base {
+        Some(ck) => {
+            ttls.restore_from_checkpoint(&ck, 0);
+            let compacted = ck.meta.compacted_rev;
+            let mvcc = MvccCacher::builder()
+                .restore(ck.meta.current_rev, ck.entries)
+                .map_err(|e| {
+                    fail(
+                        OfflineFailure::Unprovable,
+                        format!("base snapshot refused by restore: {e}"),
+                    )
+                })?;
+            (mvcc, compacted)
+        }
+        None => {
+            let mvcc = MvccCacher::new();
+            let floor = KvStore::compacted_revision(&mvcc);
+            (mvcc, floor)
+        }
+    };
+    apply_entries_into(&mvcc, ttls, compacted, merged)
+}
+
 /// Applies `merged` on top of `base` exactly like the replica's apply path.
 fn apply_committed(
     base: Option<&Checkpoint>,
     merged: &[HaEntry],
 ) -> Result<StoreCapture, OfflineError> {
     let mut ttls = TtlIndex::new();
-    let (mvcc, mut compacted) = match base {
+    let (mvcc, compacted) = match base {
         Some(ck) => {
             ttls.restore_from_checkpoint(ck, 0);
             let mvcc = MvccCacher::builder()
@@ -723,13 +1061,22 @@ fn apply_committed(
             (mvcc, floor)
         }
     };
+    apply_entries_into(&mvcc, ttls, compacted, merged)
+}
+
+fn apply_entries_into(
+    mvcc: &MvccCacher,
+    mut ttls: TtlIndex,
+    mut compacted: rk_store_api::Revision,
+    merged: &[HaEntry],
+) -> Result<StoreCapture, OfflineError> {
     let flags = TxnReturnFlags {
         return_prev: false,
         return_current: false,
     };
     for e in merged {
         match e.payload() {
-            Ok(HaPayload::Store(kind)) => match apply_entry(&mvcc, &kind, flags) {
+            Ok(HaPayload::Store(kind)) => match apply_entry(mvcc, &kind, flags) {
                 Ok(Applied::Result(_)) => {
                     ttls.apply_kind(&kind, 0);
                     if let EntryKind::Compact { compacted_rev } = kind {

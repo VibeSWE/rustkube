@@ -542,7 +542,7 @@ impl Rt {
     fn reply_raw(&mut self, i: usize, frames: Vec<Vec<u8>>) {
         for f in frames {
             let flow = match self.conns.get_mut(i) {
-                Some(c) => c.push_raw(f.into_boxed_slice(), Vec::new()),
+                Some(c) => c.send_raw_slice(&f, Vec::new()),
                 None => return,
             };
             self.after_flow(i, flow);

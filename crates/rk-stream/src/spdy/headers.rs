@@ -303,10 +303,31 @@ enum ZlibHeader {
     Done,
 }
 
+/// Combined inflate decoder and 32 KiB sliding window in a single heap allocation,
+/// created lazily on the first inbound header block.
+struct InflateState {
+    decompressor: DecompressorOxide,
+    window: [u8; WINDOW],
+}
+
+impl InflateState {
+    // Cold once-per-connection allocation: keep the 32 KiB window inline in a single
+    // `Box<InflateState>` (with `DecompressorOxide`) rather than two separate boxes,
+    // isolated from the caller's stack frame via `#[inline(never)]`.
+    #[cold]
+    #[inline(never)]
+    #[allow(clippy::large_stack_arrays)]
+    fn new_boxed() -> Box<Self> {
+        Box::new(Self {
+            decompressor: DecompressorOxide::default(),
+            window: [0u8; WINDOW],
+        })
+    }
+}
+
 /// Inbound header-block decompressor (one per connection).
 pub struct HeaderDecoder {
-    state: Box<DecompressorOxide>,
-    window: Box<[u8]>,
+    inflate: Option<Box<InflateState>>,
     pos: usize,
     header: ZlibHeader,
     finished: bool,
@@ -318,6 +339,7 @@ pub struct HeaderDecoder {
 impl core::fmt::Debug for HeaderDecoder {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("HeaderDecoder")
+            .field("initialized", &self.inflate.is_some())
             .field("pos", &self.pos)
             .field("header", &self.header)
             .finish_non_exhaustive()
@@ -328,8 +350,7 @@ impl HeaderDecoder {
     /// New decoder; any single decompressed header block above `max_block` bytes is an error.
     pub fn new(max_block: usize) -> Self {
         Self {
-            state: Box::default(),
-            window: vec![0u8; WINDOW].into_boxed_slice(),
+            inflate: None,
             pos: 0,
             header: ZlibHeader::Pending {
                 buf: [0; 6],
@@ -362,11 +383,15 @@ impl HeaderDecoder {
         if self.finished && !input.is_empty() {
             return Err(Error::HeaderBlock("data after end of zlib stream"));
         }
+        if input.is_empty() {
+            return Ok(());
+        }
+        let inflate = self.inflate.get_or_insert_with(InflateState::new_boxed);
         while !input.is_empty() {
             let (status, used, written) = decompress(
-                &mut self.state,
+                &mut inflate.decompressor,
                 input,
-                &mut self.window,
+                &mut inflate.window,
                 self.pos,
                 inflate_flags::TINFL_FLAG_HAS_MORE_INPUT,
             );
@@ -374,7 +399,7 @@ impl HeaderDecoder {
             if out.len() + written > self.max_block {
                 return Err(Error::HeaderBlock("decompressed header block too large"));
             }
-            let Some(chunk) = self.window.get(self.pos..self.pos + written) else {
+            let Some(chunk) = inflate.window.get(self.pos..self.pos + written) else {
                 return Err(Error::HeaderBlock("inflate output out of window bounds"));
             };
             out.extend_from_slice(chunk);
@@ -424,7 +449,8 @@ impl HeaderDecoder {
                     return Err(Error::HeaderBlock("unknown zlib preset dictionary"));
                 }
                 // inflateSetDictionary: seed the history window with the dictionary.
-                let Some(dst) = self.window.get_mut(..ZLIB_DICTIONARY.len()) else {
+                let inflate = self.inflate.get_or_insert_with(InflateState::new_boxed);
+                let Some(dst) = inflate.window.get_mut(..ZLIB_DICTIONARY.len()) else {
                     return Err(Error::HeaderBlock("zlib dictionary exceeds window"));
                 };
                 dst.copy_from_slice(ZLIB_DICTIONARY);
@@ -708,5 +734,33 @@ mod tests {
             b = (b + a) % 65521;
         }
         assert_eq!((b << 16) | a, ZLIB_DICTIONARY_ID);
+    }
+
+    #[test]
+    fn header_decoder_initializes_inflate_state_lazily() {
+        let mut dec = HeaderDecoder::new(1 << 16);
+        assert!(
+            dec.inflate.is_none(),
+            "new HeaderDecoder must not eagerly allocate InflateState"
+        );
+
+        // A rejected zlib header does not allocate InflateState either.
+        assert!(dec.decode(&[ZLIB_CMF, ZLIB_FLG_DICT, 0, 0, 0, 1]).is_err());
+        assert!(dec.inflate.is_none());
+
+        // First valid block allocates InflateState once and reuses it across blocks.
+        let headers = sample();
+        let mut enc = HeaderEncoder::default();
+        let (mut first, mut second) = (BytesMut::new(), BytesMut::new());
+        enc.encode(&headers, &mut first);
+        enc.encode(&headers, &mut second);
+
+        let mut dec = HeaderDecoder::new(1 << 16);
+        assert!(dec.inflate.is_none());
+        assert_eq!(dec.decode(&first).unwrap(), headers);
+        let ptr = std::ptr::from_ref(dec.inflate.as_deref().expect("allocated on first decode"));
+        assert_eq!(dec.decode(&second).unwrap(), headers);
+        let ptr2 = std::ptr::from_ref(dec.inflate.as_deref().expect("reused on second decode"));
+        assert_eq!(ptr, ptr2);
     }
 }

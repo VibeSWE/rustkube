@@ -30,7 +30,7 @@ use rk_raft_store::ha::node::{
 };
 use rk_raft_store::ha::persist::{HARD_STATE_INDEX, ReplayBase, WalWriter};
 use rk_raft_store::ha::replica::ReqId;
-use rk_raft_store::ha::snapshot::{decode_snapshot_meta, rewrite_local_meta, wire_blob};
+use rk_raft_store::ha::snapshot::{decode_snapshot_meta, rewrite_local_meta};
 use rk_raft_store::ha::{ConfChange, HaConfig, Membership, Replica, Request};
 use rk_raft_store::{
     CheckpointRun, CheckpointStore, EntryKind, ErrorKind, Proposal, RaftConfig, RaftCore, Round,
@@ -575,14 +575,7 @@ fn p1_4_sole_committed_voter_rejects_foreign_quorum_and_allows_growth_and_shrink
         c.describe()
     );
     let fresh_snap_idx = checkpoint(&mut c, fresh_l, fresh_commit);
-    let fresh_snap_blob = wire_blob(c.replica(fresh_l).unwrap().latest_snapshot().unwrap())
-        .unwrap_or_else(|_| {
-            c.replica(fresh_l)
-                .unwrap()
-                .latest_snapshot()
-                .unwrap()
-                .clone()
-        });
+    let fresh_snap_blob = c.load_latest_wire_snapshot(fresh_l).unwrap();
     assert!(fresh_snap_idx > legacy_n + 5);
 
     // Bring founder 1 online and ALSO directly deliver higher-term Vote, Append,

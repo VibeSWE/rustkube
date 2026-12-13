@@ -8,8 +8,7 @@ use rk_api_apiextensions::{
 };
 use rk_api_meta::validation::{BadValue, ErrorList, FieldError, FieldErrorType, FieldPath};
 use rk_schema::{
-    CompileOptions, CompiledJsonPath, CompiledSchema, JsonSchemaProps, PrinterColumnSpec,
-    ScaleSubresourceSpec,
+    CompiledJsonPath, CompiledPrinterColumn, CompiledScalePaths, CompiledSchema, JsonSchemaProps,
 };
 use serde_json::Value;
 
@@ -62,8 +61,10 @@ pub struct CompiledVersion {
     /// `deprecationWarning` (the `Warning` header of requests to a
     /// deprecated version; upstream's default text when unset).
     pub deprecation_warning: Option<String>,
-    /// `openAPIV3Schema` (published in discovery-backed OpenAPI).
-    pub openapi: Arc<Value>,
+    /// Compact UTF-8 JSON bytes of `openAPIV3Schema` (published in
+    /// discovery-backed OpenAPI via [`Self::openapi_bytes`] /
+    /// [`Self::openapi_json`], without pinning a resident `Value` DOM tree).
+    openapi_raw: Arc<[u8]>,
     /// Structural schema IR (prune / default / validate / ratchet).
     pub schema: CompiledSchema,
     /// `x-kubernetes-validations` rule tree.
@@ -78,6 +79,20 @@ pub struct CompiledVersion {
     pub columns: Vec<PrinterColumn>,
     /// `selectableFields` as field-selector labels (`spec.color`).
     pub selectable_fields: Vec<String>,
+}
+
+impl CompiledVersion {
+    /// Returns the raw compact JSON bytes of `openAPIV3Schema`.
+    #[must_use]
+    pub fn openapi_bytes(&self) -> &[u8] {
+        &self.openapi_raw
+    }
+
+    /// Parses and returns `openAPIV3Schema` as a [`serde_json::Value`].
+    #[must_use]
+    pub fn openapi_json(&self) -> Value {
+        serde_json::from_slice(&self.openapi_raw).unwrap_or(Value::Null)
+    }
 }
 
 /// A compiled CustomResourceDefinition (cheap to clone: the compiled
@@ -213,14 +228,14 @@ fn schema_field_error(base: &FieldPath, err: &rk_schema::SchemaError) -> FieldEr
     )
 }
 
-/// `additionalPrinterColumns`: validated and JSONPath-compiled.
+/// `additionalPrinterColumns`: validated and JSONPath-compiled once.
 fn compile_columns(
     v: &CustomResourceDefinitionVersion,
     path: &FieldPath,
     errs: &mut ErrorList,
-) -> (Vec<PrinterColumn>, Vec<PrinterColumnSpec>) {
+) -> (Vec<PrinterColumn>, Vec<CompiledPrinterColumn>) {
     let mut columns = Vec::with_capacity(v.additional_printer_columns.len());
-    let mut column_specs = Vec::with_capacity(v.additional_printer_columns.len());
+    let mut compiled_columns = Vec::with_capacity(v.additional_printer_columns.len());
     for (i, c) in v.additional_printer_columns.iter().enumerate() {
         let cp = path.child("additionalPrinterColumns").index(i);
         if c.name.is_empty() {
@@ -263,6 +278,12 @@ fn compile_columns(
         }
         match CompiledJsonPath::compile(&c.json_path) {
             Ok(p) => {
+                compiled_columns.push(CompiledPrinterColumn {
+                    name: c.name.clone(),
+                    column_type: c.type_.clone(),
+                    json_path: p.clone(),
+                    priority: c.priority,
+                });
                 columns.push(PrinterColumn {
                     name: c.name.clone(),
                     type_: c.type_.clone(),
@@ -279,12 +300,6 @@ fn compile_columns(
                     json_path: c.json_path.clone(),
                     path: p,
                 });
-                column_specs.push(PrinterColumnSpec {
-                    name: c.name.clone(),
-                    column_type: c.type_.clone(),
-                    json_path: c.json_path.clone(),
-                    priority: c.priority,
-                });
             }
             Err(e) => errs.push(invalid(
                 &cp.child("jsonPath"),
@@ -293,7 +308,7 @@ fn compile_columns(
             )),
         }
     }
-    (columns, column_specs)
+    (columns, compiled_columns)
 }
 
 /// Maximum number of `selectableFields` per version.
@@ -445,22 +460,27 @@ pub fn compile_version(
             ));
         }
     }
-    // Scale subresource paths.
+    // Scale subresource paths (compiled once and reused by `CompiledSchema`).
     let subs = v.subresources.as_deref();
     let status = subs.is_some_and(|s| s.status.is_some());
     let mut scale = None;
+    let mut compiled_scale: Option<CompiledScalePaths> = None;
     if let Some(sc) = subs.and_then(|s| s.scale.as_deref()) {
         let sp = path.child("subresources").child("scale");
-        let check = |p: &str, field: &str, prefixes: &[&str], errs: &mut ErrorList| {
+        let check = |p: &str,
+                     field: &str,
+                     prefixes: &[&str],
+                     errs: &mut ErrorList|
+         -> Option<CompiledJsonPath> {
             let fp = sp.child(field);
             if p.is_empty() {
                 errs.push(FieldError::required(&fp, ""));
-                return;
+                return None;
             }
-            if CompiledJsonPath::compile(p).is_err() {
+            let Ok(compiled) = CompiledJsonPath::compile(p) else {
                 errs.push(invalid(&fp, p, "must be a simple json path"));
-                return;
-            }
+                return None;
+            };
             if !prefixes.iter().any(|pre| p.starts_with(pre)) {
                 let under = prefixes
                     .iter()
@@ -472,22 +492,31 @@ pub fn compile_version(
                     p,
                     format!("should be a json path under {under}"),
                 ));
+                return None;
             }
+            Some(compiled)
         };
-        check(
+        let spec_jp = check(
             &sc.spec_replicas_path,
             "specReplicasPath",
             &[".spec."],
             errs,
         );
-        check(
+        let status_jp = check(
             &sc.status_replicas_path,
             "statusReplicasPath",
             &[".status."],
             errs,
         );
-        if let Some(ls) = sc.label_selector_path.as_deref().filter(|s| !s.is_empty()) {
-            check(ls, "labelSelectorPath", &[".spec.", ".status."], errs);
+        let label_jp = match sc.label_selector_path.as_deref().filter(|s| !s.is_empty()) {
+            Some(ls) => check(ls, "labelSelectorPath", &[".spec.", ".status."], errs),
+            None => None,
+        };
+        if let (Some(spec_replicas), Some(status_replicas)) = (spec_jp, status_jp) {
+            match CompiledScalePaths::from_compiled(spec_replicas, status_replicas, label_jp) {
+                Ok(cs) => compiled_scale = Some(cs),
+                Err(e) => errs.push(schema_field_error(&schema_path, &e)),
+            }
         }
         scale = Some(ScalePaths {
             spec_replicas_path: sc.spec_replicas_path.clone(),
@@ -495,28 +524,22 @@ pub fn compile_version(
             label_selector_path: sc.label_selector_path.clone().filter(|s| !s.is_empty()),
         });
     }
-    let (columns, column_specs) = compile_columns(v, path, errs);
+    let (columns, compiled_columns) = compile_columns(v, path, errs);
     let selectable_fields = compile_selectable_fields(v, &openapi, path, errs);
-    // Structural schema.
+    // Structural schema (reuses the already-compiled scale paths and printer columns).
     let schema = match JsonSchemaProps::from_json(&raw) {
-        Ok(p) => {
-            let opts = CompileOptions {
-                crd_root: true,
-                scale: scale.as_ref().map(|s| ScaleSubresourceSpec {
-                    spec_replicas_path: s.spec_replicas_path.clone(),
-                    status_replicas_path: s.status_replicas_path.clone(),
-                    label_selector_path: s.label_selector_path.clone(),
-                }),
-                printer_columns: column_specs,
-            };
-            match CompiledSchema::compile_with_options(&p, &opts) {
-                Ok(s) => Some(s),
-                Err(e) => {
-                    errs.push(schema_field_error(&schema_path, &e));
-                    None
-                }
+        Ok(p) => match CompiledSchema::compile_with_precompiled(
+            &p,
+            true,
+            compiled_scale,
+            compiled_columns,
+        ) {
+            Ok(s) => Some(s),
+            Err(e) => {
+                errs.push(schema_field_error(&schema_path, &e));
+                None
             }
-        }
+        },
         Err(e) => {
             errs.push(schema_field_error(&schema_path, &e));
             None
@@ -557,7 +580,7 @@ pub fn compile_version(
         storage: v.storage,
         deprecated: v.deprecated,
         deprecation_warning: v.deprecation_warning.clone(),
-        openapi: Arc::new(openapi),
+        openapi_raw: Arc::from(raw.into_boxed_slice()),
         schema,
         cel,
         ssa: rk_ssa::Registry::with_dynamic(&rk_ssa::BUILTIN_GROUPS, dynschema),
@@ -744,9 +767,15 @@ mod tests {
             "labelSelectorPath": ".spec.color"
         }}}));
         assert!(errs.is_empty(), "{errs:?}");
+        let v = v.expect("compiled version");
         assert_eq!(
-            v.unwrap().scale.unwrap().label_selector_path.as_deref(),
+            v.scale
+                .as_ref()
+                .and_then(|s| s.label_selector_path.as_deref()),
             Some(".spec.color")
         );
+        assert!(v.schema.scale_paths().is_some());
+        assert_eq!(v.openapi_json()["type"], "object");
+        assert!(!v.openapi_bytes().is_empty());
     }
 }

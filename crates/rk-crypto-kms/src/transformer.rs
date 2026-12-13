@@ -344,6 +344,13 @@ impl KmsState {
         self.revocations = self.revocations.wrapping_add(1);
         self.key_epoch = self.key_epoch.wrapping_add(1);
     }
+
+    /// `true` when a published `current_key_id` is known and differs from `key_id`.
+    fn is_key_stale(&self, key_id: &str) -> bool {
+        self.current_key_id
+            .as_deref()
+            .is_some_and(|cur| cur != key_id)
+    }
 }
 
 /// Unique identity of a [`KmsEnvelopeTransformer`] (matches a [`StatusWitness`] to the
@@ -918,13 +925,17 @@ impl KmsEnvelopeTransformer {
         Ok(Arc::new(seed))
     }
 
-    fn seed_for(&self, o: &EncryptedObject<'_>) -> Result<Arc<SecretKey>, KmsError> {
+    /// Looks up (or unwraps and caches) the DEK seed for `o`, and in the same state
+    /// lock acquisition checks whether `o.key_id` is stale against the live published
+    /// `current_key_id` (halving mutex acquisitions per warm Secret read).
+    fn seed_for(&self, o: &EncryptedObject<'_>) -> Result<(Arc<SecretKey>, bool), KmsError> {
         let ck = object_cache_key(o);
         let cache_epoch = {
             let mut st = self.lock();
             if let Some(seed) = st.cache.get(&ck, Instant::now()) {
                 st.stats.cache_hits += 1;
-                return Ok(seed);
+                let key_stale = st.is_key_stale(o.key_id);
+                return Ok((seed, key_stale));
             }
             st.cache_gen
         };
@@ -933,7 +944,8 @@ impl KmsEnvelopeTransformer {
         if st.cache_gen == cache_epoch {
             st.cache.insert(ck, Arc::clone(&seed), Instant::now());
         }
-        Ok(seed)
+        let key_stale = st.is_key_stale(o.key_id);
+        Ok((seed, key_stale))
     }
 
     /// Decrypts an upstream envelope; `cold` bypasses the DEK cache entirely (no
@@ -955,19 +967,18 @@ impl KmsEnvelopeTransformer {
             )
         })?;
         let o = envelope::decode(body)?;
-        let seed = if cold {
-            self.unwrap_seed(&o)?
+        let (seed, published_key_stale) = if cold {
+            let seed = self.unwrap_seed(&o)?;
+            let key_stale =
+                matches!(against, StaleAgainst::Published) && self.lock().is_key_stale(o.key_id);
+            (seed, key_stale)
         } else {
             self.seed_for(&o)?
         };
         let plain = envelope::open_data(o.dek_source_type, &seed, storage_key, o.encrypted_data)?;
         let stale = o.dek_source_type != DekSourceType::HkdfSha256XNonceAesGcmSeed
             || match against {
-                StaleAgainst::Published => self
-                    .lock()
-                    .current_key_id
-                    .as_deref()
-                    .is_some_and(|cur| cur != o.key_id),
+                StaleAgainst::Published => published_key_stale,
                 StaleAgainst::Witnessed(ws) => ws
                     .iter()
                     .find(|w| w.provider == self.id)
@@ -1223,6 +1234,21 @@ impl TransformerChain {
                 value: Bytes::from(core::mem::take(&mut *plain)),
                 stale,
             }),
+        }
+    }
+
+    /// Decrypts `stored` when it carries an encrypted envelope; returns `Ok(None)` when
+    /// `stored` is plaintext accepted as-is by an `identity` provider in the chain.
+    pub(crate) fn decrypt_if_encrypted(
+        &self,
+        storage_key: &[u8],
+        stored: &[u8],
+    ) -> Result<Option<Bytes>, KmsError> {
+        match self.route(storage_key, stored, StaleAgainst::Published)? {
+            Routed::Plain { .. } => Ok(None),
+            Routed::Decrypted { mut plain, .. } => {
+                Ok(Some(Bytes::from(core::mem::take(&mut *plain))))
+            }
         }
     }
 
@@ -1626,5 +1652,76 @@ mod tests {
                 .unwrap();
         let w3 = other.refresh_status_key().unwrap();
         assert!(!t.witness_current(&w3) && !other.witness_current(&w2));
+    }
+
+    /// Folded `current_key_id` stale check in `seed_for` preserves exact stale-marker
+    /// semantics on both warm cache hits and cold/cache-miss unwraps.
+    #[test]
+    fn decrypt_inner_folded_stale_check_matches_published_and_witnessed() {
+        let kms = Arc::new(
+            LocalKms::new(
+                "key-1",
+                SecretKey::from_bytes([0x19; 32]),
+                AeadAlgorithm::Aes256Gcm,
+            )
+            .unwrap(),
+        );
+        let t = KmsEnvelopeTransformer::new(
+            "kms-stale",
+            Arc::clone(&kms) as Arc<dyn KmsProvider>,
+            KmsEnvelopeOptions::default(),
+        )
+        .unwrap();
+        let storage_key = b"/registry/secrets/ns/s";
+        let mut stored = Vec::new();
+        t.encrypt_into(storage_key, b"payload", &mut stored)
+            .unwrap();
+
+        // Warm cache hit under matching published key -> not stale.
+        let (pt, stale) = t
+            .decrypt_inner(storage_key, &stored, false, StaleAgainst::Published)
+            .unwrap();
+        assert_eq!(pt.as_slice(), b"payload");
+        assert!(!stale);
+        assert_eq!(t.stats().cache_hits, 1);
+
+        // Rotate primary key and refresh status -> warm cache hit now reports stale.
+        kms.add_key("key-2", SecretKey::from_bytes([0x2A; 32]))
+            .unwrap();
+        kms.set_primary("key-2").unwrap();
+        let w2 = t.refresh_status_key().unwrap();
+        let (pt, stale) = t
+            .decrypt_inner(storage_key, &stored, false, StaleAgainst::Published)
+            .unwrap();
+        assert_eq!(pt.as_slice(), b"payload");
+        assert!(stale);
+        assert_eq!(t.stats().cache_hits, 2);
+
+        // Cache miss after clear_dek_cache also reports stale against published key-2.
+        t.clear_dek_cache();
+        let (pt, stale) = t
+            .decrypt_inner(storage_key, &stored, false, StaleAgainst::Published)
+            .unwrap();
+        assert_eq!(pt.as_slice(), b"payload");
+        assert!(stale);
+
+        // Witnessed stale check compares against witness key_id directly.
+        let (_, stale_w) = t
+            .decrypt_inner(storage_key, &stored, false, StaleAgainst::Witnessed(&[w2]))
+            .unwrap();
+        assert!(stale_w);
+
+        // Fresh reader with no published current_key_id yet -> Published reports not stale.
+        let fresh = KmsEnvelopeTransformer::new(
+            "kms-stale",
+            Arc::clone(&kms) as Arc<dyn KmsProvider>,
+            KmsEnvelopeOptions::default(),
+        )
+        .unwrap();
+        let (pt, stale) = fresh
+            .decrypt_inner(storage_key, &stored, false, StaleAgainst::Published)
+            .unwrap();
+        assert_eq!(pt.as_slice(), b"payload");
+        assert!(!stale);
     }
 }

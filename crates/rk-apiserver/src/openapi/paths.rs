@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use rk_api_meta::schema::MsgId;
 use serde_json::{Map, Value, json};
 
+use super::meta::MetaMap;
 use super::schema::{Definitions, Flavor, PATCH, gvk_value};
 use super::tables;
 use crate::catalog::{CatalogSnapshot, GroupInfo, ResourceInfo, VersionInfo};
@@ -677,14 +678,15 @@ fn discovery_path(path: String, op: Op) -> PathSpec {
     }
 }
 
-fn meta_ref(defs: &mut Definitions, kind: &str) -> Value {
+fn meta_ref(defs: &mut Definitions<'_>, kind: &str) -> Value {
     tables::message_for_kind("meta.k8s.io", "v1", kind)
         .map_or_else(|| json!({ "type": "object" }), |id| defs.reference_msg(id))
 }
 
 /// `(kind schema, list schema)` of `r`.
-fn kind_refs(defs: &mut Definitions, ctx: &GvCtx<'_>, r: &ResourceInfo) -> (Value, Value) {
-    if let Some(schema) = &r.schema {
+fn kind_refs(defs: &mut Definitions<'_>, ctx: &GvCtx<'_>, r: &ResourceInfo) -> (Value, Value) {
+    if let Some(schema_raw) = &r.schema {
+        let parsed: Value = serde_json::from_slice(schema_raw).unwrap_or_else(|_| json!({}));
         let base = format!("{}.{}", reverse_group(ctx.group), ctx.version);
         let kind_name = format!("{base}.{}", r.kind);
         let list_name = format!("{base}.{}", r.list_kind);
@@ -692,7 +694,7 @@ fn kind_refs(defs: &mut Definitions, ctx: &GvCtx<'_>, r: &ResourceInfo) -> (Valu
         let lm = defs.reference_msg(rk_api_meta::ListMeta::MSG);
         let kind_ref = defs.flavor().reference(&kind_name);
         let flavor = defs.flavor();
-        let mut k = crd_kind_schema(schema, flavor, &om);
+        let mut k = crd_kind_schema(&parsed, flavor, &om);
         if let Value::Object(obj) = &mut k {
             obj.insert(
                 "x-kubernetes-group-version-kind".to_owned(),
@@ -723,7 +725,7 @@ fn kind_refs(defs: &mut Definitions, ctx: &GvCtx<'_>, r: &ResourceInfo) -> (Valu
         let list_ref = flavor.reference(&list_name);
         return (kind_ref, list_ref);
     }
-    let resolve = |defs: &mut Definitions, kind: &str| {
+    let resolve = |defs: &mut Definitions<'_>, kind: &str| {
         tables::message_for_kind(ctx.group, ctx.version, kind)
             .map_or_else(|| json!({ "type": "object" }), |id| defs.reference_msg(id))
     };
@@ -1371,7 +1373,7 @@ type SubOp = (
 
 fn subresource_ops(
     c: &ResCtx<'_>,
-    defs: &mut Definitions,
+    defs: &mut Definitions<'_>,
     s: &crate::catalog::SubresourceInfo,
 ) -> Vec<Op> {
     let (sg, sv) = if s.group.is_empty() && s.version.is_empty() {
@@ -1464,7 +1466,7 @@ fn subresource_ops(
 }
 
 fn resource_paths(
-    defs: &mut Definitions,
+    defs: &mut Definitions<'_>,
     gv: &GvCtx<'_>,
     r: &ResourceInfo,
     out: &mut Vec<PathSpec>,
@@ -1584,7 +1586,7 @@ fn resource_paths(
 }
 
 fn gv_paths(
-    defs: &mut Definitions,
+    defs: &mut Definitions<'_>,
     gi: &GroupInfo,
     vi: &VersionInfo,
     only: Option<&BTreeSet<String>>,
@@ -1622,8 +1624,9 @@ fn build(
     snap: &CatalogSnapshot,
     flavor: Flavor,
     scope: &Scope,
+    meta: &MetaMap,
 ) -> (Map<String, Value>, BTreeMap<String, Value>) {
-    let mut defs = Definitions::new(flavor, gvk_map(snap, scope));
+    let mut defs = Definitions::new(flavor, meta, gvk_map(snap, scope));
     let mut specs = Vec::new();
     if scope.oidc_discovery {
         // Upstream `api/openapi-spec/swagger.json:26215` and
@@ -1734,8 +1737,8 @@ fn bearer() -> Value {
 }
 
 /// The Swagger 2.0 document of `scope`.
-pub(crate) fn build_v2(snap: &CatalogSnapshot, scope: &Scope) -> Value {
-    let (paths, defs) = build(snap, Flavor::V2, scope);
+pub(crate) fn build_v2(snap: &CatalogSnapshot, scope: &Scope, meta: &MetaMap) -> Value {
+    let (paths, defs) = build(snap, Flavor::V2, scope, meta);
     json!({
         "definitions": defs,
         "info": { "title": "Kubernetes", "version": KUBE_VERSION },
@@ -1747,8 +1750,8 @@ pub(crate) fn build_v2(snap: &CatalogSnapshot, scope: &Scope) -> Value {
 }
 
 /// The OpenAPI 3.0 document of `scope`.
-pub(crate) fn build_v3(snap: &CatalogSnapshot, scope: &Scope) -> Value {
-    let (paths, defs) = build(snap, Flavor::V3, scope);
+pub(crate) fn build_v3(snap: &CatalogSnapshot, scope: &Scope, meta: &MetaMap) -> Value {
+    let (paths, defs) = build(snap, Flavor::V3, scope, meta);
     let mut components = Map::new();
     if !defs.is_empty() {
         components.insert("schemas".to_owned(), json!(defs));
@@ -1788,7 +1791,8 @@ mod tests {
     #[test]
     fn v2_paths() {
         let snap = ApiCatalog::builtin().snapshot();
-        let doc = build_v2(&snap, &Scope::all(&snap));
+        let meta = super::super::meta::load();
+        let doc = build_v2(&snap, &Scope::all(&snap), &meta);
         let paths = &doc["paths"];
         let pods = &paths["/api/v1/namespaces/{namespace}/pods"];
         assert_eq!(pods["get"]["operationId"], "listCoreV1NamespacedPod");
@@ -1837,7 +1841,8 @@ mod tests {
         assert!(keys.contains(&"apis/storagemigration.k8s.io/v1".to_owned()));
         assert!(Scope::v3(&snap, "apis/storagemigration.k8s.io/v1").is_some());
         assert!(Scope::v3(&snap, "apis/storagemigration.k8s.io/v1beta1").is_none());
-        let doc = build_v3(&snap, &Scope::v3(&snap, "apis/apps/v1").unwrap());
+        let meta = super::super::meta::load();
+        let doc = build_v3(&snap, &Scope::v3(&snap, "apis/apps/v1").unwrap(), &meta);
         assert_eq!(doc["openapi"], "3.0.0");
         assert!(doc["paths"].get("/apis/apps/v1/").is_some());
         assert!(

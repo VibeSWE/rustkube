@@ -141,6 +141,26 @@ impl<T> ChunkedBucket<T> {
             .flat_map(|chunk| chunk.iter().map(|entry| &entry.1))
     }
 
+    /// Mutably visits all `(name, obj)` entries in ascending UTF-8 name order.
+    ///
+    /// Intended for uniquely-owned buckets (e.g. freshly staged relists); uses
+    /// `Arc::make_mut` so shared snapshots remain immutable.
+    pub(crate) fn for_each_mut(&mut self, mut f: impl FnMut(&Arc<str>, &mut Arc<T>)) {
+        for chunk in &mut self.chunks {
+            for entry in Arc::make_mut(chunk) {
+                f(&entry.0, &mut entry.1);
+            }
+        }
+    }
+
+    /// Consumes the bucket, yielding `(name, obj)` entries in ascending UTF-8
+    /// name order without cloning chunks when uniquely owned.
+    pub(crate) fn into_entries(self) -> impl Iterator<Item = (Arc<str>, Arc<T>)> {
+        self.chunks
+            .into_iter()
+            .flat_map(|chunk| Arc::unwrap_or_clone(chunk).into_iter())
+    }
+
     /// Inserts or replaces `name -> obj`, returning the replaced object.
     ///
     /// Like `BTreeMap::insert`, replacing an existing entry keeps the stored

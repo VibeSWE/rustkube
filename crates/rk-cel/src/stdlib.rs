@@ -189,12 +189,12 @@ pub(crate) fn eval_namespaced<'a>(
         ("regex", "extract") => {
             let text = req_str(args, 0, "regex.extract")?;
             let pat = req_str(args, 1, "regex.extract")?;
-            eval_regex_extract(text, pat, precompiled_re, cost)
+            eval_regex_extract(text, pat, precompiled_re, &mut scratch.regex, cost)
         }
         ("regex", "extractAll") => {
             let text = req_str(args, 0, "regex.extractAll")?;
             let pat = req_str(args, 1, "regex.extractAll")?;
-            eval_regex_extract_all(text, pat, precompiled_re, cost)
+            eval_regex_extract_all(text, pat, precompiled_re, &mut scratch.regex, cost)
         }
         ("regex", "replace") => {
             let text = req_str(args, 0, "regex.replace")?;
@@ -210,7 +210,15 @@ pub(crate) fn eval_namespaced<'a>(
                     ));
                 }
             };
-            eval_regex_replace(text, pat, repl, limit, precompiled_re, cost)
+            eval_regex_replace(
+                text,
+                pat,
+                repl,
+                limit,
+                precompiled_re,
+                &mut scratch.regex,
+                cost,
+            )
         }
         ("ip", "isCanonical") => {
             let s = req_str(args, 0, "ip.isCanonical")?;
@@ -609,7 +617,7 @@ fn eval_string_method<'a>(
         "format" => eval_str_format(s, args, &mut scratch.bytes_buf, cost),
         "find" => {
             let pat = req_str(args, 0, "find")?;
-            eval_str_find(s, pat, precompiled_re, cost)
+            eval_str_find(s, pat, precompiled_re, &mut scratch.regex, cost)
         }
         "findAll" => {
             let pat = req_str(args, 0, "findAll")?;
@@ -623,7 +631,7 @@ fn eval_string_method<'a>(
                     ));
                 }
             };
-            eval_str_find_all(s, pat, limit, precompiled_re, cost)
+            eval_str_find_all(s, pat, limit, precompiled_re, &mut scratch.regex, cost)
         }
         _ => Err(err_msg1(
             CelErrorKind::UnknownIdentifier,
@@ -1044,6 +1052,7 @@ fn eval_str_find<'a>(
     text: &str,
     pat: &str,
     precompiled: Option<&NfaRegex>,
+    re_scratch: &mut NfaScratch,
     cost: &mut CostTracker,
 ) -> Result<CelValue<'a>, CelError> {
     let owned_re;
@@ -1054,7 +1063,9 @@ fn eval_str_find<'a>(
             &owned_re
         }
     };
-    if let Some(caps) = re.find_captures_from_metered(text, 0, Some(cost))? {
+    if let Some(caps) =
+        re.find_captures_from_metered_with_scratch(text, 0, Some(cost), re_scratch)?
+    {
         if let Some(Some((s, e))) = caps.first().copied() {
             return Ok(CelValue::OwnedStr(text.get(s..e).unwrap_or("").to_owned()));
         }
@@ -1067,6 +1078,7 @@ fn eval_str_find_all<'a>(
     pat: &str,
     limit: i64,
     precompiled: Option<&NfaRegex>,
+    re_scratch: &mut NfaScratch,
     cost: &mut CostTracker,
 ) -> Result<CelValue<'a>, CelError> {
     if limit == 0 {
@@ -1085,7 +1097,7 @@ fn eval_str_find_all<'a>(
     } else {
         usize::try_from(limit).unwrap_or(0)
     };
-    let all = re.find_all_captures_metered(text, lim, Some(cost))?;
+    let all = re.find_all_captures_metered_with_scratch(text, lim, Some(cost), re_scratch)?;
     let mut out = Vec::with_capacity(all.len());
     for caps in all {
         if let Some(Some((s, e))) = caps.first().copied() {
@@ -1099,6 +1111,7 @@ fn eval_regex_extract<'a>(
     text: &str,
     pat: &str,
     precompiled: Option<&NfaRegex>,
+    re_scratch: &mut NfaScratch,
     cost: &mut CostTracker,
 ) -> Result<CelValue<'a>, CelError> {
     let owned_re;
@@ -1109,7 +1122,8 @@ fn eval_regex_extract<'a>(
             &owned_re
         }
     };
-    let Some(caps) = re.find_captures_from_metered(text, 0, Some(cost))? else {
+    let Some(caps) = re.find_captures_from_metered_with_scratch(text, 0, Some(cost), re_scratch)?
+    else {
         return Ok(CelValue::Optional(None));
     };
     // CEL `regex.extract` returns group 1 if present, else full match group 0.
@@ -1130,6 +1144,7 @@ fn eval_regex_extract_all<'a>(
     text: &str,
     pat: &str,
     precompiled: Option<&NfaRegex>,
+    re_scratch: &mut NfaScratch,
     cost: &mut CostTracker,
 ) -> Result<CelValue<'a>, CelError> {
     let owned_re;
@@ -1140,7 +1155,8 @@ fn eval_regex_extract_all<'a>(
             &owned_re
         }
     };
-    let all = re.find_all_captures_metered(text, usize::MAX, Some(cost))?;
+    let all =
+        re.find_all_captures_metered_with_scratch(text, usize::MAX, Some(cost), re_scratch)?;
     let mut out = Vec::with_capacity(all.len());
     for caps in all {
         let target = if caps.len() > 1 {
@@ -1161,6 +1177,7 @@ fn eval_regex_replace<'a>(
     repl: &str,
     limit: i64,
     precompiled: Option<&NfaRegex>,
+    re_scratch: &mut NfaScratch,
     cost: &mut CostTracker,
 ) -> Result<CelValue<'a>, CelError> {
     if limit == 0 {
@@ -1186,7 +1203,7 @@ fn eval_regex_replace<'a>(
     } else {
         usize::try_from(limit).unwrap_or(0)
     };
-    let matches = re.find_all_captures_metered(text, lim, Some(cost))?;
+    let matches = re.find_all_captures_metered_with_scratch(text, lim, Some(cost), re_scratch)?;
     if matches.is_empty() && text.len() > MAX_STRING_OUTPUT_BYTES {
         return Err(err_cold(
             CelErrorKind::CostBudgetExceeded,

@@ -56,16 +56,19 @@
 //! and only that replica accepts the resulting (opaque) [`SnapshotRun`].
 
 use std::collections::BTreeMap;
+use std::io::{self, Read as _};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use bytes::Bytes;
 use rk_mvcc_cacher::Snapshot;
-use rk_store_api::Revision;
+use rk_store_api::{KvEntry, Revision};
+use rk_wal::crc32c_append;
 
 use crate::checkpoint::{
-    CHECKPOINT_MAGIC, Checkpoint, CheckpointMeta, CheckpointStore, check_checkpoint_format,
-    decode_checkpoint, encode_checkpoint_with_ttls,
+    CHECKPOINT_MAGIC, Checkpoint, CheckpointMeta, CheckpointStore, ScannedCheckpoint,
+    check_checkpoint_format, decode_checkpoint, decode_checkpoint_reader, encode_checkpoint_stream,
+    scan_checkpoint_reader, verify_checkpoint_format_reader,
 };
 use crate::codec::CodecError;
 use crate::error::{ErrorKind, Result, codec_err, err, io_err};
@@ -133,6 +136,54 @@ pub struct SnapshotBlob {
     pub bytes: Bytes,
 }
 
+/// Lightweight metadata of a published or installed snapshot, stored on `Replica` and
+/// `RaftNode` instead of pinning the full compressed `RKHS` bytes in RAM when no peer
+/// is actively receiving a snapshot.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SnapshotInfo {
+    /// Last log index covered.
+    pub index: u64,
+    /// Term of [`Self::index`].
+    pub term: u64,
+    /// Byte length of the wire form of this snapshot (exact, without materializing it).
+    pub wire_len: u64,
+    /// `true` when this snapshot has authoritative membership with at least one voter
+    /// and a nonzero lineage, so it can be converted to wire form for streaming.
+    pub streamable: bool,
+}
+
+impl SnapshotInfo {
+    /// Computes lightweight metadata from a local envelope header and total file length.
+    #[must_use]
+    pub fn from_local(meta: &HaSnapMeta, local_len: u64) -> Self {
+        // Stripping `FLAG_MIN_REPLAY` removes the 8-byte `min_replay_lsn` field when
+        // present; stripping `FLAG_AUTHORITATIVE_MEMBERSHIP` changes only a flag bit.
+        let wire_len = local_len.saturating_sub(if meta.min_replay_lsn > 0 { 8 } else { 0 });
+        let streamable = meta.authoritative_membership
+            && !meta.membership.voters().is_empty()
+            && meta.lineage_id != 0;
+        Self {
+            index: meta.index,
+            term: meta.term,
+            wire_len,
+            streamable,
+        }
+    }
+
+    /// Computes lightweight metadata from an already-wire [`SnapshotBlob`].
+    #[must_use]
+    pub fn from_wire_blob(blob: &SnapshotBlob) -> Self {
+        Self {
+            index: blob.index,
+            term: blob.term,
+            wire_len: u64::try_from(blob.bytes.len()).unwrap_or(u64::MAX),
+            streamable: true,
+        }
+    }
+}
+
+const _: () = assert!(core::mem::size_of::<SnapshotInfo>() <= 32);
+
 /// Size limits a snapshot must respect to be published (and later recovered).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SnapshotLimits {
@@ -195,47 +246,38 @@ pub fn encode_bounded(
     )
 }
 
-/// [`encode_bounded`] preserving live per-key TTL metadata in the inner
-/// checkpoint (`CHECKPOINT_FLAG_TTLS`) when `ttls` is non-empty.
-pub(crate) fn encode_bounded_with_ttls(
-    meta: &HaSnapMeta,
-    current_rev: Revision,
-    compacted_rev: Revision,
-    snapshot: &Snapshot,
-    ttls: Option<&BTreeMap<Bytes, u32>>,
-    level: i32,
-    limits: SnapshotLimits,
-) -> Result<SnapshotBlob> {
-    let ck = CheckpointMeta {
-        term: meta.term,
-        applied_index: meta.index,
-        current_rev,
-        compacted_rev,
-    };
-    let mut raw = Vec::with_capacity(64 + snapshot.len() * 64);
-    let mut entries = snapshot.iter_prefix(b"").map(|e| &**e);
-    encode_checkpoint_with_ttls(&ck, &mut entries, ttls, &mut raw)
-        .map_err(|e| codec_err(ErrorKind::CheckpointCorrupt, "encode snapshot", e))?;
-    let raw_len = u64::try_from(raw.len()).unwrap_or(u64::MAX);
-    if raw_len > limits.max_raw {
-        return Err(oversize("snapshot exceeds max_snapshot_raw_bytes"));
-    }
-    let z = zstd::bulk::compress(&raw, level).map_err(|e| io_err("zstd compress snapshot", e))?;
-    let out = envelope(meta, raw_len, &z);
-    if u64::try_from(out.len()).unwrap_or(u64::MAX) > limits.max_file {
-        return Err(oversize("snapshot exceeds max_snapshot_file_bytes"));
-    }
-    let crc = rk_wal::crc32c(&out);
-    Ok(SnapshotBlob {
-        index: meta.index,
-        term: meta.term,
-        crc,
-        bytes: Bytes::from(out),
-    })
+struct LimitedCrcVecWriter<'a> {
+    out: &'a mut Vec<u8>,
+    crc: u32,
+    max_file: u64,
+    file_overflow: bool,
 }
 
-pub(crate) fn envelope(meta: &HaSnapMeta, raw_len: u64, z: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(z.len() + 128);
+impl io::Write for LimitedCrcVecWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let next = u64::try_from(self.out.len())
+            .unwrap_or(u64::MAX)
+            .saturating_add(u64::try_from(buf.len()).unwrap_or(u64::MAX));
+        if next > self.max_file {
+            self.file_overflow = true;
+            return Err(crate::checkpoint::too_large());
+        }
+        self.out.extend_from_slice(buf);
+        self.crc = crc32c_append(self.crc, buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// Writes the `RKHS` header for `meta` into `out`, returning the byte offsets of
+/// `(raw_len, z_len, payload_crc, header_crc)`.
+pub(crate) fn encode_rkhs_header_placeholder(
+    meta: &HaSnapMeta,
+    out: &mut Vec<u8>,
+) -> (usize, usize, usize, usize) {
     out.extend_from_slice(&SNAPSHOT_MAGIC);
     out.extend_from_slice(&SNAPSHOT_VERSION.to_le_bytes());
     let mut flags = 0;
@@ -252,22 +294,140 @@ pub(crate) fn envelope(meta: &HaSnapMeta, raw_len: u64, z: &[u8]) -> Vec<u8> {
         flags |= FLAG_AUTHORITATIVE_MEMBERSHIP;
     }
     out.extend_from_slice(&flags.to_le_bytes());
-    put_u64(&mut out, meta.cluster_id);
-    put_u64(&mut out, meta.index);
-    put_u64(&mut out, meta.term);
-    put_u64(&mut out, meta.wal_floor);
+    put_u64(out, meta.cluster_id);
+    put_u64(out, meta.index);
+    put_u64(out, meta.term);
+    put_u64(out, meta.wal_floor);
     if meta.min_replay_lsn > 0 {
-        put_u64(&mut out, meta.min_replay_lsn);
+        put_u64(out, meta.min_replay_lsn);
     }
     if meta.lineage_id != 0 {
-        put_u64(&mut out, meta.lineage_id);
+        put_u64(out, meta.lineage_id);
     }
-    put_u64(&mut out, raw_len);
-    put_u64(&mut out, u64::try_from(z.len()).unwrap_or(u64::MAX));
-    meta.membership.encode(&mut out);
-    put_u32(&mut out, rk_wal::crc32c(z));
-    let header_crc = rk_wal::crc32c(&out);
-    put_u32(&mut out, header_crc);
+    let raw_len_at = out.len();
+    put_u64(out, 0);
+    let z_len_at = out.len();
+    put_u64(out, 0);
+    meta.membership.encode(out);
+    let payload_crc_at = out.len();
+    put_u32(out, 0);
+    let header_crc_at = out.len();
+    put_u32(out, 0);
+    (raw_len_at, z_len_at, payload_crc_at, header_crc_at)
+}
+
+/// Finalizes a header written by [`encode_rkhs_header_placeholder`] with exact sizes and
+/// header CRC32C.
+pub(crate) fn finalize_rkhs_header(
+    out: &mut [u8],
+    offsets: (usize, usize, usize, usize),
+    raw_len: u64,
+    z_len: u64,
+    payload_crc: u32,
+) {
+    let (raw_len_at, z_len_at, payload_crc_at, header_crc_at) = offsets;
+    if let Some(s) = out.get_mut(raw_len_at..raw_len_at + 8) {
+        s.copy_from_slice(&raw_len.to_le_bytes());
+    }
+    if let Some(s) = out.get_mut(z_len_at..z_len_at + 8) {
+        s.copy_from_slice(&z_len.to_le_bytes());
+    }
+    if let Some(s) = out.get_mut(payload_crc_at..payload_crc_at + 4) {
+        s.copy_from_slice(&payload_crc.to_le_bytes());
+    }
+    let header_crc = rk_wal::crc32c(out.get(..header_crc_at).unwrap_or_default());
+    if let Some(s) = out.get_mut(header_crc_at..header_crc_at + 4) {
+        s.copy_from_slice(&header_crc.to_le_bytes());
+    }
+}
+
+/// [`encode_bounded`] preserving live per-key TTL metadata in the inner
+/// checkpoint (`CHECKPOINT_FLAG_TTLS`) when `ttls` is non-empty.
+///
+/// Streams the inner `RKCK` checkpoint directly through `zstd::stream::Encoder` into the
+/// final `RKHS` envelope buffer (no separate full-dataset uncompressed `raw` or
+/// intermediate `z` allocations).
+pub(crate) fn encode_bounded_with_ttls(
+    meta: &HaSnapMeta,
+    current_rev: Revision,
+    compacted_rev: Revision,
+    snapshot: &Snapshot,
+    ttls: Option<&BTreeMap<Bytes, u32>>,
+    level: i32,
+    limits: SnapshotLimits,
+) -> Result<SnapshotBlob> {
+    let ck = CheckpointMeta {
+        term: meta.term,
+        applied_index: meta.index,
+        current_rev,
+        compacted_rev,
+    };
+    let mut out = Vec::with_capacity(128);
+    let offsets = encode_rkhs_header_placeholder(meta, &mut out);
+    let header_len = out.len();
+    if u64::try_from(header_len).unwrap_or(u64::MAX) > limits.max_file {
+        return Err(oversize("snapshot exceeds max_snapshot_file_bytes"));
+    }
+    let z_writer = LimitedCrcVecWriter {
+        out: &mut out,
+        crc: 0,
+        max_file: limits.max_file,
+        file_overflow: false,
+    };
+    let mut encoder = zstd::stream::write::Encoder::new(z_writer, level)
+        .map_err(|e| io_err("zstd compress snapshot", e))?;
+    let raw_len = match encode_checkpoint_stream(&ck, snapshot, ttls, limits.max_raw, &mut encoder)
+    {
+        Ok(n) => n,
+        Err(e) => {
+            if encoder.get_ref().file_overflow {
+                return Err(oversize("snapshot exceeds max_snapshot_file_bytes"));
+            }
+            if let Some(ce) = e.get_ref().and_then(|r| r.downcast_ref::<CodecError>()) {
+                return Err(codec_err(
+                    ErrorKind::CheckpointCorrupt,
+                    "encode snapshot",
+                    *ce,
+                ));
+            }
+            if e.kind() == io::ErrorKind::InvalidData {
+                return Err(oversize("snapshot exceeds max_snapshot_raw_bytes"));
+            }
+            return Err(io_err("zstd compress snapshot", e));
+        }
+    };
+    let z_writer = match encoder.finish() {
+        Ok(w) => w,
+        Err(e) => {
+            if e.kind() == io::ErrorKind::InvalidData {
+                return Err(oversize("snapshot exceeds max_snapshot_file_bytes"));
+            }
+            return Err(io_err("zstd compress snapshot", e));
+        }
+    };
+    let payload_crc = z_writer.crc;
+    let z_len = u64::try_from(out.len().saturating_sub(header_len)).unwrap_or(u64::MAX);
+    finalize_rkhs_header(&mut out, offsets, raw_len, z_len, payload_crc);
+    let crc = rk_wal::crc32c(&out);
+    Ok(SnapshotBlob {
+        index: meta.index,
+        term: meta.term,
+        crc,
+        bytes: Bytes::from(out),
+    })
+}
+
+pub(crate) fn envelope(meta: &HaSnapMeta, raw_len: u64, z: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(z.len() + 128);
+    let offsets = encode_rkhs_header_placeholder(meta, &mut out);
+    let payload_crc = rk_wal::crc32c(z);
+    finalize_rkhs_header(
+        &mut out,
+        offsets,
+        raw_len,
+        u64::try_from(z.len()).unwrap_or(u64::MAX),
+        payload_crc,
+    );
     out.extend_from_slice(z);
     out
 }
@@ -313,6 +473,76 @@ fn raw_flags(buf: &[u8]) -> core::result::Result<u16, CodecError> {
 #[must_use]
 pub fn carries_local_membership_flags(buf: &[u8]) -> bool {
     !raw_flags(buf).is_ok_and(|f| f & FLAG_AUTHORITATIVE_MEMBERSHIP == 0)
+}
+
+/// Converts an owned local `RKHS` envelope buffer into its wire form **in place**
+/// (no second allocation or duplicate payload buffer; shifts the compressed payload left
+/// by 0 or 8 bytes when `min_replay_lsn` is stripped).
+pub fn wire_blob_from_vec(mut raw: Vec<u8>) -> core::result::Result<SnapshotBlob, CodecError> {
+    let flags = raw_flags(&raw)?;
+    if flags & FLAG_AUTHORITATIVE_MEMBERSHIP == 0 {
+        return Err(CodecError::Invalid(
+            "a snapshot without authoritative membership is never streamed",
+        ));
+    }
+    let (mut meta, raw_len, payload_off, payload_crc, z_len) = {
+        let (meta, raw_len, payload) = decode_snapshot_meta(&raw)?;
+        let z_len = payload.len();
+        let payload_off = raw.len().saturating_sub(z_len);
+        // `decode_snapshot_meta` verified `payload_crc` matches `payload`, and it sits
+        // right before the 4-byte `header_crc` at `payload_off - 8..payload_off - 4`.
+        let payload_crc = raw
+            .get(payload_off.saturating_sub(8)..payload_off.saturating_sub(4))
+            .and_then(read_u32_le)
+            .ok_or(CodecError::Truncated)?;
+        (meta, raw_len, payload_off, payload_crc, z_len)
+    };
+    if meta.membership.voters().is_empty() {
+        return Err(CodecError::Invalid(
+            "a snapshot without voters is never streamed",
+        ));
+    }
+    if meta.lineage_id == 0 {
+        return Err(CodecError::Invalid(
+            "a snapshot without a cluster lineage is never streamed",
+        ));
+    }
+    meta.min_replay_lsn = 0;
+    meta.authoritative_membership = false;
+    let mut hdr = Vec::with_capacity(payload_off);
+    let offsets = encode_rkhs_header_placeholder(&meta, &mut hdr);
+    finalize_rkhs_header(
+        &mut hdr,
+        offsets,
+        raw_len,
+        u64::try_from(z_len).unwrap_or(u64::MAX),
+        payload_crc,
+    );
+    let new_off = hdr.len();
+    if new_off <= payload_off {
+        if new_off < payload_off {
+            raw.copy_within(payload_off..payload_off + z_len, new_off);
+            raw.truncate(new_off + z_len);
+        }
+        if let Some(dst) = raw.get_mut(..new_off) {
+            dst.copy_from_slice(&hdr);
+        }
+    } else {
+        let mut out = Vec::with_capacity(new_off + z_len);
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(
+            raw.get(payload_off..payload_off + z_len)
+                .unwrap_or_default(),
+        );
+        raw = out;
+    }
+    let crc = rk_wal::crc32c(&raw);
+    Ok(SnapshotBlob {
+        index: meta.index,
+        term: meta.term,
+        crc,
+        bytes: Bytes::from(raw),
+    })
 }
 
 /// The wire form of `blob`, the only form ever streamed to a peer: the replica-local
@@ -595,7 +825,341 @@ pub fn decode_snapshot_meta(
     Ok((meta, raw_len, payload))
 }
 
-/// Fully decodes and verifies a snapshot, decompressing at most `max_raw` bytes.
+/// Decoded `RKHS` v1 envelope header (verified against `header_crc32c`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct RkhsHeader {
+    pub(crate) meta: HaSnapMeta,
+    pub(crate) raw_len: u64,
+    pub(crate) z_len: u64,
+    pub(crate) payload_crc: u32,
+    pub(crate) header_len: usize,
+}
+
+enum HeaderRead {
+    V1(RkhsHeader),
+    /// Unknown version or flag bits: caller must inspect the whole buffer via
+    /// [`classify_foreign_rkhs`] to distinguish bit rot from a future format.
+    Foreign {
+        version: u16,
+        flags: u16,
+    },
+}
+
+fn read_exact_hdr(
+    r: &mut dyn io::Read,
+    buf: &mut [u8],
+) -> io::Result<core::result::Result<(), CodecError>> {
+    let mut off = 0usize;
+    while off < buf.len() {
+        let Some(dst) = buf.get_mut(off..) else {
+            break;
+        };
+        match r.read(dst) {
+            Ok(0) => return Ok(Err(CodecError::Truncated)),
+            Ok(n) => off += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(Ok(()))
+}
+
+fn read_rkhs_header(
+    r: &mut dyn io::Read,
+) -> io::Result<core::result::Result<HeaderRead, CodecError>> {
+    let mut hdr = Vec::with_capacity(128);
+    let mut p8 = [0u8; 8];
+    if let Err(e) = read_exact_hdr(r, &mut p8)? {
+        return Ok(Err(e));
+    }
+    let [m0, m1, m2, m3, v0, v1, f0, f1] = p8;
+    if [m0, m1, m2, m3] != SNAPSHOT_MAGIC {
+        return Ok(Err(CodecError::BadMagic));
+    }
+    let version = u16::from_le_bytes([v0, v1]);
+    let flags = u16::from_le_bytes([f0, f1]);
+    if version != SNAPSHOT_VERSION || flags & !KNOWN_FLAGS != 0 {
+        return Ok(Ok(HeaderRead::Foreign { version, flags }));
+    }
+    hdr.extend_from_slice(&p8);
+    let fixed_u64s =
+        4 + usize::from(flags & FLAG_MIN_REPLAY != 0) + usize::from(flags & FLAG_LINEAGE != 0) + 2;
+    let fixed_len = fixed_u64s * 8;
+    let start = hdr.len();
+    hdr.resize(start + fixed_len, 0);
+    if let Err(e) = read_exact_hdr(r, hdr.get_mut(start..).unwrap_or_default())? {
+        return Ok(Err(e));
+    }
+    // Membership: `voters_len u32 | learners_len u32 | voters | learners` (bounded by MAX_MEMBERS).
+    let mut cnt_buf = [0u8; 8];
+    if let Err(e) = read_exact_hdr(r, &mut cnt_buf)? {
+        return Ok(Err(e));
+    }
+    let n_voters = usize::try_from(u32::from_le_bytes(
+        cnt_buf
+            .get(0..4)
+            .and_then(|s| s.try_into().ok())
+            .unwrap_or([0; 4]),
+    ))
+    .unwrap_or(usize::MAX);
+    let n_learners = usize::try_from(u32::from_le_bytes(
+        cnt_buf
+            .get(4..8)
+            .and_then(|s| s.try_into().ok())
+            .unwrap_or([0; 4]),
+    ))
+    .unwrap_or(usize::MAX);
+    let Some(n_members) = n_voters.checked_add(n_learners) else {
+        return Ok(Err(CodecError::Invalid("membership too large")));
+    };
+    if n_members > crate::ha::conf::MAX_MEMBERS {
+        return Ok(Err(CodecError::Invalid("membership too large")));
+    }
+    hdr.extend_from_slice(&cnt_buf);
+    let tail_start = hdr.len();
+    hdr.resize(tail_start + n_members * 8 + 8, 0); // members + payload_crc u32 + header_crc u32
+    if let Err(e) = read_exact_hdr(r, hdr.get_mut(tail_start..).unwrap_or_default())? {
+        return Ok(Err(e));
+    }
+    let mut rd = Rd::new(&hdr);
+    let parsed = (|| -> core::result::Result<RkhsHeader, CodecError> {
+        let _ = rd.take(8)?;
+        let cluster_id = rd.u64()?;
+        let index = rd.u64()?;
+        let term = rd.u64()?;
+        let wal_floor = rd.u64()?;
+        let min_replay_lsn = if flags & FLAG_MIN_REPLAY != 0 {
+            let v = rd.u64()?;
+            if v == 0 {
+                return Err(CodecError::Invalid("snapshot min_replay_lsn"));
+            }
+            v
+        } else {
+            0
+        };
+        let lineage_id = if flags & FLAG_LINEAGE != 0 {
+            let v = rd.u64()?;
+            if v == 0 {
+                return Err(CodecError::Invalid("snapshot lineage_id"));
+            }
+            v
+        } else {
+            0
+        };
+        let raw_len = rd.u64()?;
+        let z_len = rd.u64()?;
+        let membership = Membership::decode(&mut rd)?;
+        let payload_crc = rd.u32()?;
+        let header_crc_at = hdr.len().saturating_sub(rd.remaining());
+        let header_crc = rd.u32()?;
+        rd.finish()?;
+        if rk_wal::crc32c(hdr.get(..header_crc_at).unwrap_or_default()) != header_crc {
+            return Err(CodecError::BadCrc);
+        }
+        Ok(RkhsHeader {
+            meta: HaSnapMeta {
+                cluster_id,
+                index,
+                term,
+                wal_floor,
+                membership,
+                requires_reset: flags & FLAG_REQUIRES_RESET != 0,
+                min_replay_lsn,
+                authoritative_membership: flags & FLAG_AUTHORITATIVE_MEMBERSHIP != 0,
+                lineage_id,
+            },
+            raw_len,
+            z_len,
+            payload_crc,
+            header_len: hdr.len(),
+        })
+    })();
+    Ok(parsed.map(HeaderRead::V1))
+}
+
+/// Bounded payload reader that computes incremental CRC32C of compressed bytes and
+/// distinguishes underlying I/O errors from zstd decode errors.
+struct PayloadCrcReader<'a> {
+    r: &'a mut dyn io::Read,
+    remaining: u64,
+    crc: u32,
+    io_error: Option<io::Error>,
+}
+
+impl<'a> PayloadCrcReader<'a> {
+    fn new(r: &'a mut dyn io::Read, z_len: u64) -> Self {
+        Self {
+            r,
+            remaining: z_len,
+            crc: 0,
+            io_error: None,
+        }
+    }
+
+    /// Finishes reading any unconsumed payload bytes, checks exact `z_len` and EOF, and
+    /// verifies `payload_crc`.
+    fn finish(mut self, expected_crc: u32) -> io::Result<core::result::Result<(), CodecError>> {
+        if let Some(e) = self.io_error.take() {
+            return Err(e);
+        }
+        let mut scratch = [0u8; 16 * 1024];
+        while self.remaining > 0 {
+            let want = usize::try_from(self.remaining)
+                .unwrap_or(scratch.len())
+                .min(scratch.len());
+            let Some(dst) = scratch.get_mut(..want) else {
+                break;
+            };
+            match self.r.read(dst) {
+                Ok(0) => return Ok(Err(CodecError::Truncated)),
+                Ok(n) => {
+                    self.crc = crc32c_append(self.crc, dst.get(..n).unwrap_or_default());
+                    self.remaining = self
+                        .remaining
+                        .saturating_sub(u64::try_from(n).unwrap_or(u64::MAX));
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        // Check exact EOF after the compressed payload.
+        let mut extra = [0u8; 1];
+        loop {
+            match self.r.read(&mut extra) {
+                Ok(0) => break,
+                Ok(_) => return Ok(Err(CodecError::TrailingBytes)),
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(e),
+            }
+        }
+        if self.crc != expected_crc {
+            return Ok(Err(CodecError::BadCrc));
+        }
+        Ok(Ok(()))
+    }
+}
+
+impl io::Read for PayloadCrcReader<'_> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        if self.remaining == 0 {
+            return Ok(0);
+        }
+        let want = usize::try_from(self.remaining)
+            .unwrap_or(buf.len())
+            .min(buf.len());
+        let Some(dst) = buf.get_mut(..want) else {
+            return Ok(0);
+        };
+        match self.r.read(dst) {
+            Ok(n) => {
+                self.crc = crc32c_append(self.crc, dst.get(..n).unwrap_or_default());
+                self.remaining = self
+                    .remaining
+                    .saturating_sub(u64::try_from(n).unwrap_or(u64::MAX));
+                Ok(n)
+            }
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => Err(e),
+            Err(e) => {
+                let kind = e.kind();
+                self.io_error = Some(e);
+                Err(io::Error::new(kind, "underlying snapshot read error"))
+            }
+        }
+    }
+}
+
+/// Streams and verifies an `RKHS` v1 envelope from `r` (up to `max_file` / `max_raw`),
+/// invoking `on_entry` for every entry of the inner checkpoint without buffering the full
+/// file or full uncompressed payload in RAM.
+pub fn scan_rkhs_reader<F>(
+    r: &mut dyn io::Read,
+    max_file: u64,
+    max_raw: u64,
+    need_values: bool,
+    on_entry: F,
+) -> io::Result<core::result::Result<(HaSnapMeta, ScannedCheckpoint, u64), CodecError>>
+where
+    F: FnMut(&[u8], &[u8], Revision, Revision, u64) -> core::result::Result<(), CodecError>,
+{
+    let hdr = match read_rkhs_header(r)? {
+        Ok(HeaderRead::V1(h)) => h,
+        Ok(HeaderRead::Foreign { version, flags }) => {
+            return Ok(Err(if version != SNAPSHOT_VERSION {
+                CodecError::BadVersion(version)
+            } else {
+                CodecError::BadFlags(flags)
+            }));
+        }
+        Err(e) => return Ok(Err(e)),
+    };
+    let total_len = u64::try_from(hdr.header_len)
+        .unwrap_or(u64::MAX)
+        .saturating_add(hdr.z_len);
+    if total_len > max_file || hdr.raw_len > max_raw {
+        return Ok(Err(CodecError::TooLarge));
+    }
+    let pr = PayloadCrcReader::new(r, hdr.z_len);
+    let Ok(mut dec) = zstd::stream::read::Decoder::new(pr) else {
+        return Ok(Err(CodecError::Invalid("zstd")));
+    };
+    let scan_res = scan_checkpoint_reader(&mut dec, hdr.raw_len, need_values, on_entry);
+    let pr = dec.finish().into_inner();
+    let payload_ok = pr.finish(hdr.payload_crc)?;
+    if let Err(e) = payload_ok {
+        return Ok(Err(e));
+    }
+    let scanned = match scan_res {
+        Ok(Ok(s)) => s,
+        Ok(Err(e)) => return Ok(Err(e)),
+        Err(_) => return Ok(Err(CodecError::Invalid("zstd"))),
+    };
+    if scanned.bytes != hdr.raw_len {
+        return Ok(Err(CodecError::Invalid("snapshot raw length")));
+    }
+    if scanned.meta.applied_index != hdr.meta.index || scanned.meta.term != hdr.meta.term {
+        return Ok(Err(CodecError::Invalid(
+            "snapshot header differs from its checkpoint",
+        )));
+    }
+    Ok(Ok((hdr.meta, scanned, total_len)))
+}
+
+/// Streams and decodes a full `(HaSnapMeta, Checkpoint, total_len)` from an `RKHS` reader
+/// without buffering the compressed file or uncompressed checkpoint in RAM.
+pub(crate) fn decode_rkhs_reader(
+    r: &mut dyn io::Read,
+    max_file: u64,
+    max_raw: u64,
+) -> io::Result<core::result::Result<(HaSnapMeta, Checkpoint, u64), CodecError>> {
+    let mut entries = Vec::new();
+    let (meta, scanned, total_len) = match scan_rkhs_reader(
+        r,
+        max_file,
+        max_raw,
+        true,
+        |key, value, create_rev, mod_rev, version| {
+            entries.push(KvEntry {
+                key: Bytes::copy_from_slice(key),
+                value: Bytes::copy_from_slice(value),
+                create_rev,
+                mod_rev,
+                version,
+            });
+            Ok(())
+        },
+    )? {
+        Ok(v) => v,
+        Err(e) => return Ok(Err(e)),
+    };
+    Ok(Ok((
+        meta,
+        Checkpoint::from_scanned(scanned.meta, entries, scanned.ttls),
+        total_len,
+    )))
+}
+
+/// Fully decodes and verifies a snapshot, decompressing at most `max_raw` bytes via a
+/// streaming zstd decoder (never materializing the full uncompressed `raw` buffer).
 pub fn decode_snapshot(
     buf: &[u8],
     max_raw: u64,
@@ -604,12 +1168,13 @@ pub fn decode_snapshot(
     if raw_len > max_raw {
         return Err(CodecError::TooLarge);
     }
-    let cap = usize::try_from(raw_len).map_err(|_big| CodecError::TooLarge)?;
-    let raw = zstd::bulk::decompress(payload, cap).map_err(|_zstd| CodecError::Invalid("zstd"))?;
-    if raw.len() != cap {
+    let mut dec = zstd::stream::read::Decoder::new(io::Cursor::new(payload))
+        .map_err(|_zstd| CodecError::Invalid("zstd"))?;
+    let (ck, decoded_bytes) = decode_checkpoint_reader(&mut dec, raw_len)
+        .map_err(|_zstd| CodecError::Invalid("zstd"))??;
+    if decoded_bytes != raw_len {
         return Err(CodecError::Invalid("snapshot raw length"));
     }
-    let ck = decode_checkpoint(&raw)?;
     if ck.meta.applied_index != meta.index || ck.meta.term != meta.term {
         return Err(CodecError::Invalid(
             "snapshot header differs from its checkpoint",
@@ -633,13 +1198,14 @@ pub struct SnapshotRun(pub(crate) RunOutcome);
 
 #[derive(Clone, Debug)]
 pub(crate) enum RunOutcome {
-    /// Durable: the blob, its WAL floor and the replica instance that issued it. A
-    /// background snapshot is never [`HaSnapMeta::requires_reset`]: it covers durable,
-    /// committed entries only and skips superseded WAL records through
-    /// [`HaSnapMeta::min_replay_lsn`] instead, so publishing it never discards an
-    /// acknowledged suffix.
+    /// Durable: lightweight snapshot metadata (the compressed bytes are dropped right
+    /// after publication and reloaded on demand only when a peer streams a snapshot), its
+    /// WAL floor and the replica instance that issued it. A background snapshot is never
+    /// [`HaSnapMeta::requires_reset`]: it covers durable, committed entries only and
+    /// skips superseded WAL records through [`HaSnapMeta::min_replay_lsn`] instead, so
+    /// publishing it never discards an acknowledged suffix.
     Published {
-        blob: Arc<SnapshotBlob>,
+        info: SnapshotInfo,
         floor: u64,
         owner: u64,
     },
@@ -655,7 +1221,7 @@ impl SnapshotRun {
     #[must_use]
     pub fn published_index(&self) -> Option<u64> {
         match &self.0 {
-            RunOutcome::Published { blob, .. } => Some(blob.index),
+            RunOutcome::Published { info, .. } => Some(info.index),
             RunOutcome::Superseded | RunOutcome::Encoded { .. } => None,
         }
     }
@@ -725,8 +1291,13 @@ impl SnapshotTask {
             self.level,
             self.limits,
         )?;
+        let info = SnapshotInfo::from_local(
+            &self.meta,
+            u64::try_from(blob.bytes.len()).unwrap_or(u64::MAX),
+        );
         Ok(Some(BuiltSnapshot {
             blob,
+            info,
             floor: self.meta.wal_floor,
             keep: self.keep,
             gate: self.gate,
@@ -740,6 +1311,7 @@ impl SnapshotTask {
 #[derive(Debug)]
 pub struct BuiltSnapshot {
     blob: SnapshotBlob,
+    info: SnapshotInfo,
     floor: u64,
     keep: Vec<u64>,
     gate: Arc<AtomicU64>,
@@ -760,9 +1332,13 @@ impl BuiltSnapshot {
             }));
         }
         let published = publish_blob(store, &self.gate, &self.blob, &self.keep)?;
+        let info = self.info;
+        // Drop the full compressed blob immediately after publishing to disk so idle
+        // replicas never retain the snapshot in RAM.
+        drop(self.blob);
         Ok(SnapshotRun(match published {
             Some(()) => RunOutcome::Published {
-                blob: Arc::new(self.blob),
+                info,
                 floor: self.floor,
                 owner: self.owner,
             },
@@ -842,10 +1418,10 @@ fn unsupported_snapshot_format(e: CodecError) -> crate::error::Error {
 }
 
 /// Format-only check for snapshots older than the selected `latest` (no entry table
-/// allocation): detects valid-CRC or indeterminate future-version / unknown-flag
-/// `"RKCK"` / `"RKHS"` envelopes (including an inner `"RKCK"` payload inside `"RKHS"`),
-/// and refuses (`CodecError::TooLarge`) whenever the raw payload exceeds `max_raw` so an
-/// uninspected file is never treated as safe to prune.
+/// allocation, streaming zstd decode): detects valid-CRC or indeterminate future-version
+/// / unknown-flag `"RKCK"` / `"RKHS"` envelopes (including an inner `"RKCK"` payload
+/// inside `"RKHS"`), and refuses (`CodecError::TooLarge`) whenever the raw payload
+/// exceeds `max_raw` so an uninspected file is never treated as safe to prune.
 fn check_snapshot_format(bytes: &[u8], max_raw: u64) -> core::result::Result<(), CodecError> {
     if bytes.starts_with(&CHECKPOINT_MAGIC) {
         if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > max_raw {
@@ -857,12 +1433,256 @@ fn check_snapshot_format(bytes: &[u8], max_raw: u64) -> core::result::Result<(),
     if raw_len > max_raw {
         return Err(CodecError::TooLarge);
     }
-    let cap = usize::try_from(raw_len).map_err(|_big| CodecError::TooLarge)?;
-    let raw = zstd::bulk::decompress(payload, cap).map_err(|_zstd| CodecError::Invalid("zstd"))?;
-    if raw.len() != cap {
+    let mut dec = zstd::stream::read::Decoder::new(io::Cursor::new(payload))
+        .map_err(|_zstd| CodecError::Invalid("zstd"))?;
+    let total = verify_checkpoint_format_reader(&mut dec, raw_len)
+        .map_err(|_zstd| CodecError::Invalid("zstd"))??;
+    if total != raw_len {
         return Err(CodecError::Invalid("snapshot raw length"));
     }
-    check_checkpoint_format(&raw)
+    Ok(())
+}
+
+/// Streams a format-only check of an older snapshot from `store` without buffering either
+/// the compressed file or the uncompressed payload in RAM (falling back to full-buffer
+/// [`check_snapshot_format`] only on the rare foreign-version / unknown-flag `RKHS`
+/// header that needs [`classify_foreign_rkhs`]).
+fn check_older_snapshot_stream(
+    store: &mut dyn CheckpointStore,
+    index: u64,
+    max_file: u64,
+    max_raw: u64,
+) -> Result<()> {
+    let (mut reader, file_len) = match store.open_read(index, max_file) {
+        Ok(v) => v,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(io_err("read snapshot", e)),
+    };
+    let mut magic = [0u8; 4];
+    let mut got = 0usize;
+    while got < 4 {
+        let Some(dst) = magic.get_mut(got..) else {
+            break;
+        };
+        match reader.read(dst) {
+            Ok(0) => break,
+            Ok(n) => got += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(io_err("read snapshot", e)),
+        }
+    }
+    if got < 4 {
+        return Ok(());
+    }
+    let mut chained = io::Cursor::new(magic).chain(reader);
+    if magic == CHECKPOINT_MAGIC {
+        if file_len > max_raw {
+            return Err(fail_closed("snapshot exceeds max_snapshot_raw_bytes"));
+        }
+        match verify_checkpoint_format_reader(&mut chained, max_raw)
+            .map_err(|e| io_err("read snapshot", e))?
+        {
+            Ok(_) => return Ok(()),
+            Err(CodecError::TooLarge) => {
+                return Err(fail_closed("snapshot exceeds max_snapshot_raw_bytes"));
+            }
+            Err(e) if e.is_unsupported_format() => {
+                return Err(unsupported_snapshot_format(e));
+            }
+            Err(_corrupt) => return Ok(()),
+        }
+    }
+    if magic != SNAPSHOT_MAGIC {
+        return Ok(());
+    }
+    let hdr = match read_rkhs_header(&mut chained).map_err(|e| io_err("read snapshot", e))? {
+        Ok(HeaderRead::V1(h)) => h,
+        Ok(HeaderRead::Foreign { .. }) => {
+            drop(chained);
+            let bytes = match store.read(index, max_file) {
+                Ok(b) => b,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+                Err(e) => return Err(io_err("read snapshot", e)),
+            };
+            return match check_snapshot_format(&bytes, max_raw) {
+                Ok(()) => Ok(()),
+                Err(CodecError::TooLarge) => {
+                    Err(fail_closed("snapshot exceeds max_snapshot_raw_bytes"))
+                }
+                Err(e) if e.is_unsupported_format() => Err(unsupported_snapshot_format(e)),
+                Err(_corrupt) => Ok(()),
+            };
+        }
+        Err(_corrupt) => return Ok(()),
+    };
+    let total_len = u64::try_from(hdr.header_len)
+        .unwrap_or(u64::MAX)
+        .saturating_add(hdr.z_len);
+    if total_len > max_file {
+        return Err(fail_closed("snapshot exceeds max_snapshot_file_bytes"));
+    }
+    if hdr.raw_len > max_raw {
+        return Err(fail_closed("snapshot exceeds max_snapshot_raw_bytes"));
+    }
+    let pr = PayloadCrcReader::new(&mut chained, hdr.z_len);
+    let Ok(mut dec) = zstd::stream::read::Decoder::new(pr) else {
+        return Ok(());
+    };
+    let fmt_res = verify_checkpoint_format_reader(&mut dec, hdr.raw_len);
+    let pr = dec.finish().into_inner();
+    match pr
+        .finish(hdr.payload_crc)
+        .map_err(|e| io_err("read snapshot", e))?
+    {
+        Ok(()) => {}
+        Err(_bad_crc_or_len) => return Ok(()),
+    }
+    match fmt_res {
+        Ok(Ok(total)) if total == hdr.raw_len => Ok(()),
+        Ok(Err(CodecError::TooLarge)) => {
+            Err(fail_closed("snapshot exceeds max_snapshot_raw_bytes"))
+        }
+        Ok(Err(e)) if e.is_unsupported_format() => Err(unsupported_snapshot_format(e)),
+        Ok(Ok(_) | Err(_)) | Err(_) => Ok(()),
+    }
+}
+
+/// Streaming variant of [`LoadedSnapshots`] for [`crate::ha::Replica::open`]: returns
+/// lightweight [`SnapshotInfo`] instead of keeping the compressed `RKHS` bytes in RAM.
+#[derive(Debug, Default)]
+pub(crate) struct ScannedSnapshots {
+    pub(crate) latest: Option<(HaSnapMeta, Checkpoint, SnapshotInfo)>,
+    pub(crate) retained: BTreeMap<u64, u64>,
+    pub(crate) skipped: Vec<u64>,
+}
+
+/// Streams recovery snapshot scanning for [`crate::ha::Replica::open`]: decodes the
+/// newest valid snapshot directly from `open_read` (never buffering compressed +
+/// uncompressed copies simultaneously) and stream-verifies every older snapshot on disk.
+pub(crate) fn scan_snapshots_streaming(
+    store: &mut dyn CheckpointStore,
+    cluster_id: u64,
+    max_file: u64,
+    max_raw: u64,
+) -> Result<ScannedSnapshots> {
+    let mut all = store.list().map_err(|e| io_err("list snapshots", e))?;
+    all.retain(|&i| i != HARD_STATE_INDEX);
+    all.sort_unstable_by(|a, b| b.cmp(a));
+    all.dedup();
+    let mut out = ScannedSnapshots::default();
+    for index in all {
+        if out.latest.is_some() {
+            check_older_snapshot_stream(store, index, max_file, max_raw)?;
+            continue;
+        }
+        let (mut reader, file_len) = match store.open_read(index, max_file) {
+            Ok(v) => v,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(io_err("read snapshot", e)),
+        };
+        let mut magic = [0u8; 4];
+        let mut got = 0usize;
+        while got < 4 {
+            let Some(dst) = magic.get_mut(got..) else {
+                break;
+            };
+            match reader.read(dst) {
+                Ok(0) => break,
+                Ok(n) => got += n,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => {}
+                Err(e) => return Err(io_err("read snapshot", e)),
+            }
+        }
+        if got < 4 {
+            out.skipped.push(index);
+            continue;
+        }
+        let mut chained = io::Cursor::new(magic).chain(reader);
+        let (meta, ck, local_len) = if magic == CHECKPOINT_MAGIC {
+            if file_len > max_raw {
+                return Err(fail_closed("snapshot exceeds max_snapshot_raw_bytes"));
+            }
+            let (ck, ck_len) = match decode_checkpoint_reader(&mut chained, max_raw)
+                .map_err(|e| io_err("read snapshot", e))?
+            {
+                Ok(v) => v,
+                Err(CodecError::TooLarge) => {
+                    return Err(fail_closed("snapshot exceeds max_snapshot_raw_bytes"));
+                }
+                Err(e) if e.is_unsupported_format() => {
+                    return Err(unsupported_snapshot_format(e));
+                }
+                Err(_corrupt) => {
+                    out.skipped.push(index);
+                    continue;
+                }
+            };
+            let meta = HaSnapMeta {
+                cluster_id,
+                index: ck.meta.applied_index,
+                term: ck.meta.term,
+                wal_floor: ck.meta.applied_index,
+                membership: Membership::default(),
+                requires_reset: false,
+                min_replay_lsn: 0,
+                authoritative_membership: false,
+                lineage_id: 0,
+            };
+            (meta, ck, ck_len)
+        } else if magic == SNAPSHOT_MAGIC {
+            match decode_rkhs_reader(&mut chained, max_file, max_raw)
+                .map_err(|e| io_err("read snapshot", e))?
+            {
+                Ok(v) => v,
+                Err(CodecError::TooLarge) => {
+                    return Err(fail_closed("snapshot exceeds max_snapshot_raw_bytes"));
+                }
+                Err(e) if e.is_unsupported_format() => {
+                    // Distinguish version/flag bit rot from a genuine future envelope.
+                    drop(chained);
+                    let bytes = match store.read(index, max_file) {
+                        Ok(b) => b,
+                        Err(re) if re.kind() == io::ErrorKind::NotFound => continue,
+                        Err(re) => return Err(io_err("read snapshot", re)),
+                    };
+                    match decode_snapshot(&bytes, max_raw) {
+                        Ok((m, ck)) => (m, ck, u64::try_from(bytes.len()).unwrap_or(u64::MAX)),
+                        Err(CodecError::TooLarge) => {
+                            return Err(fail_closed("snapshot exceeds max_snapshot_raw_bytes"));
+                        }
+                        Err(fe) if fe.is_unsupported_format() => {
+                            return Err(unsupported_snapshot_format(fe));
+                        }
+                        Err(_corrupt) => {
+                            out.skipped.push(index);
+                            continue;
+                        }
+                    }
+                }
+                Err(_corrupt) => {
+                    out.skipped.push(index);
+                    continue;
+                }
+            }
+        } else {
+            out.skipped.push(index);
+            continue;
+        };
+        if meta.cluster_id != cluster_id {
+            return Err(err(ErrorKind::InvalidConfig, "snapshot of another cluster"));
+        }
+        if meta.authoritative_membership && meta.lineage_id == 0 {
+            return Err(lineage_free_authoritative());
+        }
+        if meta.index != index {
+            return Err(fail_closed("snapshot stored under another index"));
+        }
+        out.retained.insert(index, meta.wal_floor);
+        let info = SnapshotInfo::from_local(&meta, local_len);
+        out.latest = Some((meta, ck, info));
+    }
+    store.sync().map_err(|e| io_err("sync snapshot store", e))?;
+    Ok(out)
 }
 
 /// Scans every checkpoint / snapshot on disk without modifying or deleting any file.
@@ -886,21 +1706,7 @@ pub(crate) fn scan_snapshots(
     let mut out = LoadedSnapshots::default();
     for index in all {
         if out.latest.is_some() {
-            let bytes = match store.read(index, max_file) {
-                Ok(b) => b,
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(e) => return Err(io_err("read snapshot", e)),
-            };
-            match check_snapshot_format(&bytes, max_raw) {
-                Ok(()) => {}
-                Err(CodecError::TooLarge) => {
-                    return Err(fail_closed("snapshot exceeds max_snapshot_raw_bytes"));
-                }
-                Err(e) if e.is_unsupported_format() => {
-                    return Err(unsupported_snapshot_format(e));
-                }
-                Err(_corrupt) => {}
-            }
+            check_older_snapshot_stream(store, index, max_file, max_raw)?;
             continue;
         }
         let bytes = match store.read(index, max_file) {
@@ -1642,5 +2448,46 @@ mod tests {
         let e = load_snapshots(&mut failing, 7, 1 << 30, 1 << 30).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::CheckpointIo, "{e}");
         assert_eq!(failing.inner.list().unwrap(), vec![10, 20]);
+    }
+
+    #[test]
+    fn wire_blob_from_vec_matches_wire_blob_and_stream_reads_learners() {
+        let mvcc = sample(2);
+        let snap = mvcc.snapshot();
+        let mem = Membership::with_voters(&[1, 2, 3])
+            .apply(crate::ha::conf::ConfChange::AddLearner(4))
+            .unwrap()
+            .apply(crate::ha::conf::ConfChange::AddLearner(9))
+            .unwrap();
+        for min_replay_lsn in [0u64, 77u64] {
+            let meta = HaSnapMeta {
+                cluster_id: 7,
+                index: 15,
+                term: 3,
+                wal_floor: 12,
+                membership: mem.clone(),
+                requires_reset: false,
+                min_replay_lsn,
+                authoritative_membership: true,
+                lineage_id: 0xDEAD_BEEF,
+            };
+            let blob =
+                Arc::new(encode_snapshot(&meta, snap.revision(), Revision(0), &snap, 1).unwrap());
+            let w1 = wire_blob(&blob).unwrap();
+            let w2 = wire_blob_from_vec(blob.bytes.to_vec()).unwrap();
+            assert_eq!(w1.bytes, w2.bytes);
+            assert_eq!(w1.crc, w2.crc);
+            assert_eq!(
+                SnapshotInfo::from_local(&meta, blob.bytes.len() as u64).wire_len,
+                w2.bytes.len() as u64
+            );
+            let mut cur = io::Cursor::new(blob.bytes.as_ref());
+            let (dm, dck, total_len) = decode_rkhs_reader(&mut cur, 1 << 20, 1 << 20)
+                .unwrap()
+                .unwrap();
+            assert_eq!(dm, meta);
+            assert_eq!(dck.entries.len(), 2);
+            assert_eq!(total_len, blob.bytes.len() as u64);
+        }
     }
 }

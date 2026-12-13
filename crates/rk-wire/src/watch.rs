@@ -333,11 +333,25 @@ struct FrameBuf {
 }
 
 impl FrameBuf {
-    /// Appends `chunk`, first compacting the consumed prefix when it is at
-    /// least half the buffer (each byte is moved at most once per byte
-    /// consumed, so compaction is amortised O(1) per byte).
+    /// Resets the buffer when all bytes have been consumed, dropping the
+    /// allocation when it grew past [`crate::scratch::SCRATCH_SHRINK_THRESHOLD`].
+    fn reclaim_if_empty(&mut self) {
+        if self.start >= self.buf.len() {
+            self.buf.clear();
+            self.start = 0;
+            if self.buf.capacity() > crate::scratch::SCRATCH_SHRINK_THRESHOLD {
+                self.buf = Vec::new();
+            }
+        }
+    }
+
+    /// Appends `chunk`, first reclaiming an empty buffer or compacting the
+    /// consumed prefix when it is at least half the buffer (each byte is moved
+    /// at most once per byte consumed, so compaction is amortised O(1) per byte).
     fn push(&mut self, chunk: &[u8]) {
-        if self.start > 0 && self.start * 2 >= self.buf.len() {
+        if self.start >= self.buf.len() {
+            self.reclaim_if_empty();
+        } else if self.start > 0 && self.start * 2 >= self.buf.len() {
             self.buf.drain(..self.start);
             self.start = 0;
         }
@@ -530,6 +544,7 @@ impl JsonWatchDecoder {
                     self.work += p.len();
                 }
                 self.fb.start = self.fb.buf.len();
+                self.fb.reclaim_if_empty();
                 return Ok(Scan::More);
             };
             #[cfg(test)]
@@ -604,6 +619,7 @@ impl ProtoWatchDecoder {
 
     /// The next complete frame, `Ok(None)` when more bytes are needed.
     pub fn next_frame(&mut self) -> Result<Option<WatchFrame<'_>>, WireError> {
+        self.fb.reclaim_if_empty();
         let pending = self.fb.pending();
         let Some(&[a, b, c, d]) = pending.get(..4) else {
             return Ok(None);
@@ -882,5 +898,45 @@ mod tests {
         let mut d = ProtoWatchDecoder::new(8);
         d.push(&[0, 0, 1, 0]);
         assert!(d.next_frame().is_err());
+    }
+
+    #[test]
+    fn frame_buf_shrinks_after_large_frame_and_keeps_small_warm() {
+        let big_payload = format!(
+            "{{\"data\":\"{}\"}}",
+            "x".repeat(crate::scratch::SCRATCH_SHRINK_THRESHOLD + 1024)
+        );
+        // JSON decoder: >64 KiB frame grows buffer, draining it drops capacity.
+        let mut jd = JsonWatchDecoder::default();
+        let mut line = Vec::new();
+        write_json_event_raw(EventType::Added, big_payload.as_bytes(), &mut line);
+        jd.push(&line);
+        assert!(jd.fb.buf.capacity() > crate::scratch::SCRATCH_SHRINK_THRESHOLD);
+        assert_eq!(jd.next_frame().unwrap().unwrap().event, EventType::Added);
+        assert!(jd.next_frame().unwrap().is_none());
+        assert_eq!(jd.fb.buf.capacity(), 0);
+        assert_eq!(jd.fb.start, 0);
+
+        // Small frames keep their warm allocation across drains.
+        let mut small = Vec::new();
+        write_json_event_raw(EventType::Modified, b"{\"k\":1}", &mut small);
+        jd.push(&small);
+        let warm_cap = jd.fb.buf.capacity();
+        assert!(warm_cap > 0 && warm_cap <= crate::scratch::SCRATCH_SHRINK_THRESHOLD);
+        assert_eq!(jd.next_frame().unwrap().unwrap().event, EventType::Modified);
+        assert!(jd.next_frame().unwrap().is_none());
+        assert_eq!(jd.fb.buf.capacity(), warm_cap);
+
+        // Protobuf decoder: >64 KiB frame drops capacity once drained.
+        let mut pd = ProtoWatchDecoder::default();
+        let mut pframe = Vec::new();
+        let big_env = vec![b'a'; crate::scratch::SCRATCH_SHRINK_THRESHOLD + 1024];
+        write_proto_event_raw(EventType::Added, &big_env, &mut pframe).unwrap();
+        pd.push(&pframe);
+        assert!(pd.fb.buf.capacity() > crate::scratch::SCRATCH_SHRINK_THRESHOLD);
+        assert_eq!(pd.next_frame().unwrap().unwrap().event, EventType::Added);
+        assert!(pd.next_frame().unwrap().is_none());
+        assert_eq!(pd.fb.buf.capacity(), 0);
+        assert_eq!(pd.fb.start, 0);
     }
 }

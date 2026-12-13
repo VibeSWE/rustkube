@@ -388,11 +388,7 @@ impl ValidateCtx<'_> {
         if let Some(pat_idx) = sn.pattern_idx {
             if let Some(re) = self.schema.regexes.get(pat_idx as usize) {
                 if !re.is_match(s) {
-                    let src = self
-                        .schema
-                        .regex_sources
-                        .get(pat_idx as usize)
-                        .map_or("", String::as_str);
+                    let src = re.as_str();
                     self.errs.push_parts(
                         ValidationErrorKind::Invalid,
                         self.path.clone(),

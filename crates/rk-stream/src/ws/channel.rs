@@ -30,7 +30,7 @@ use crate::channel::{
     status,
 };
 use crate::error::{Error, Result};
-use crate::util::join2_drain;
+use crate::util::{join2_drain, shrink_if_empty_and_large};
 
 const fn bit(channel: Channel) -> u8 {
     1 << channel as u8
@@ -681,6 +681,9 @@ impl Inbound {
                 .then(|| self.ctrl.clone().reserve_owned())
         );
         let mut read = pin!(if self.stalled.is_none() {
+            if buf.is_empty() && buf.capacity() == 0 {
+                buf.reserve(8 * 1024);
+            }
             Some(rd.read_buf(buf))
         } else {
             None
@@ -771,6 +774,7 @@ async fn exec_read_loop<R: AsyncRead + Unpin>(
                 }
             }
         }
+        shrink_if_empty_and_large(&mut buf);
         let paused = inb.stalled.is_some();
         if *paused_tx.borrow() != paused {
             paused_tx.send_replace(paused);
@@ -1185,6 +1189,7 @@ async fn exec_write_loop<W: AsyncWrite + Unpin>(
         if !buf.is_empty() {
             flush_guarded(&mut wr, &buf, &mut live).await?;
             buf.clear();
+            shrink_if_empty_and_large(&mut buf);
             if !local_open {
                 // Every `set.rx` message and our Close are on the wire.
                 if let Some(t) = close_flushed.take() {

@@ -617,6 +617,10 @@ fn install_metrics_cap_warning() {
     let _first = rk_metrics::set_series_cap_hook(warn_cap);
 }
 
+fn install_heap_trim_hook() {
+    let _first = rk_apiserver::openapi::set_post_render_hook(crate::heap_trim::trim_heap);
+}
+
 fn build_runtime(workers: usize) -> Result<tokio::runtime::Runtime, ExitCode> {
     tokio::runtime::Builder::new_multi_thread()
         .worker_threads(workers)
@@ -708,9 +712,13 @@ pub fn run(args: &[String]) -> ExitCode {
         Command::RunSingleNode(cfg) => {
             raise_nofile_limit();
             install_metrics_cap_warning();
+            install_heap_trim_hook();
             let workers = std::thread::available_parallelism().map_or(2, |n| n.get().clamp(2, 4));
             match build_runtime(workers) {
-                Ok(rt) => rt.block_on(run_single_node(cfg, opts)),
+                Ok(rt) => rt.block_on(async move {
+                    let _trim = crate::heap_trim::spawn_periodic_heap_trim();
+                    Box::pin(run_single_node(cfg, opts)).await
+                }),
                 Err(code) => code,
             }
         }
@@ -721,8 +729,12 @@ pub fn run(args: &[String]) -> ExitCode {
         Command::RunHaVoter(cfg) => {
             raise_nofile_limit();
             install_metrics_cap_warning();
+            install_heap_trim_hook();
             match build_runtime(2) {
-                Ok(rt) => rt.block_on(run_ha_voter(cfg)),
+                Ok(rt) => rt.block_on(async move {
+                    let _trim = crate::heap_trim::spawn_periodic_heap_trim();
+                    Box::pin(run_ha_voter(cfg)).await
+                }),
                 Err(code) => code,
             }
         }

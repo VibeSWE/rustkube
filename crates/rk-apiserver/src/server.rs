@@ -44,6 +44,7 @@
 use core::convert::Infallible;
 use core::pin::Pin;
 use core::task::{Context, Poll};
+use std::borrow::Cow;
 use std::io::{Read as _, Write as _};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -67,9 +68,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
-use crate::auth::{
-    AnonymousAuthenticator, Authenticator, ConnPeer, Credentials, ImpersonationRequest,
-};
+use crate::auth::{AnonymousAuthenticator, Authenticator, ConnPeer, ImpersonationRequest};
 use crate::compaction::{CompactionConfig, CompactionHooks, CompactionStats, run_compaction_loop};
 use crate::error::ApiError;
 use crate::httpcache::ContentEncoding;
@@ -161,8 +160,9 @@ pub const TLS_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
 /// Default request body read bound (`408 Request Timeout`), preventing a
 /// stalled upload from pinning an APF concurrency seat indefinitely.
 pub const DEFAULT_BODY_READ_TIMEOUT: Duration = Duration::from_secs(30);
-/// Per-watch frame buffer.
-const WATCH_BUFFER: usize = 64;
+/// Per-watch frame buffer (the MVCC cacher's watch ring already buffers and
+/// handles slow-watcher eviction).
+const WATCH_BUFFER: usize = 16;
 /// Streaming zstd compression level for watch streams (low latency, high throughput).
 const WATCH_ZSTD_LEVEL: i32 = 1;
 /// Bounded sliding window log (`2^16 = 64 KiB`) per zstd watch stream.
@@ -608,7 +608,7 @@ async fn accept_loop<S>(
                             Box::pin(serve_conn(
                                 TokioIo::new(stream),
                                 peer_addr,
-                                Vec::new(),
+                                Arc::from([]),
                                 shared,
                             ))
                             .await;
@@ -619,12 +619,19 @@ async fn accept_loop<S>(
                             else {
                                 return;
                             };
-                            let certs: Vec<Vec<u8>> = tls
+                            let certs: Arc<[Box<[u8]>]> = tls
                                 .get_ref()
                                 .1
                                 .peer_certificates()
-                                .map(|c| c.iter().map(|d| d.as_ref().to_vec()).collect())
-                                .unwrap_or_default();
+                                .map_or_else(
+                                    || Arc::from([]),
+                                    |c| {
+                                        c.iter()
+                                            .map(|d| d.as_ref().to_vec().into_boxed_slice())
+                                            .collect::<Vec<_>>()
+                                            .into()
+                                    },
+                                );
                             Box::pin(serve_conn(TokioIo::new(tls), peer_addr, certs, shared)).await;
                         }
                     }
@@ -646,7 +653,7 @@ async fn accept_loop<S>(
 async fn serve_conn<S, I>(
     io: TokioIo<I>,
     peer_addr: SocketAddr,
-    certs: Vec<Vec<u8>>,
+    certs: Arc<[Box<[u8]>]>,
     shared: Arc<Shared<S>>,
 ) where
     S: KvStore + 'static,
@@ -654,13 +661,20 @@ async fn serve_conn<S, I>(
     I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
 {
     let mut stop = shared.stop.clone();
-    let peer = Arc::new(ConnPeer::new(certs));
+    let peer = Arc::new(ConnPeer::from_shared(certs));
     let mut builder = AutoBuilder::new(TokioExecutor::new());
-    builder.http1().timer(TokioTimer::new());
+    builder
+        .http1()
+        .timer(TokioTimer::new())
+        .max_buf_size(64 * 1024);
     builder
         .http2()
         .timer(TokioTimer::new())
         .max_concurrent_streams(1024)
+        .max_send_buf_size(64 * 1024)
+        .initial_stream_window_size(256 * 1024)
+        .initial_connection_window_size(1024 * 1024)
+        .max_header_list_size(64 * 1024)
         .keep_alive_interval(Some(Duration::from_secs(30)))
         .keep_alive_timeout(Duration::from_secs(20));
     let svc = hyper::service::service_fn(move |mut req: Request<Incoming>| {
@@ -689,30 +703,46 @@ async fn stopped(stop: &mut watch::Receiver<Option<Instant>>) -> Instant {
     }
 }
 
-fn header(req: &Request<Incoming>, name: http::header::HeaderName) -> &str {
-    req.headers()
+fn header_from(headers: &http::HeaderMap, name: http::header::HeaderName) -> &str {
+    headers
         .get(name)
         .and_then(|v| v.to_str().ok())
         .unwrap_or("")
 }
 
 /// A list-valued header (`#element` ABNF): every field line joined with
-/// `, ` (RFC 9110 §5.3); non-visible-ASCII lines are skipped.
-fn header_list(req: &Request<Incoming>, name: &http::header::HeaderName) -> String {
-    let mut out = String::new();
-    for v in req.headers().get_all(name) {
+/// `, ` (RFC 9110 §5.3); non-visible-ASCII lines are skipped. Borrows without
+/// allocating for the 99.9% single-header-line (or absent) case.
+fn header_list_cow<'a>(
+    headers: &'a http::HeaderMap,
+    name: &http::header::HeaderName,
+) -> Cow<'a, str> {
+    let mut first: Option<&'a str> = None;
+    let mut out: Option<String> = None;
+    for v in headers.get_all(name) {
         let Ok(v) = v.to_str() else {
             continue;
         };
         if v.trim().is_empty() {
             continue;
         }
-        if !out.is_empty() {
-            out.push_str(", ");
+        if let Some(buf) = &mut out {
+            buf.push_str(", ");
+            buf.push_str(v);
+        } else if let Some(prev) = first {
+            let mut buf = String::with_capacity(prev.len() + 2 + v.len());
+            buf.push_str(prev);
+            buf.push_str(", ");
+            buf.push_str(v);
+            out = Some(buf);
+        } else {
+            first = Some(v);
         }
-        out.push_str(v);
     }
-    out
+    match out {
+        Some(s) => Cow::Owned(s),
+        None => Cow::Borrowed(first.unwrap_or("")),
+    }
 }
 
 /// `Warning: 299 - "<text>"` value.
@@ -738,13 +768,13 @@ fn warning_value(msg: &str) -> Option<HeaderValue> {
 /// response of [`handle`] — early authentication (`401`), impersonation
 /// (`403`) and body-read errors included — goes through here, so a `HEAD`
 /// never sends a body (no HTTP/2 DATA frame) whatever its status.
-fn build(r: RestResponse, head: bool) -> Response<ResBody> {
+fn build(mut r: RestResponse, head: bool) -> Response<ResBody> {
     let not_modified = r.code == 304;
-    let len = r.body.len();
+    let len = r.body_len();
     let body = if not_modified || head {
         ResBody::Empty
     } else {
-        ResBody::Full(Some(Bytes::from(r.body)))
+        ResBody::Full(Some(r.take_bytes()))
     };
     let mut resp = Response::new(body);
     *resp.status_mut() = StatusCode::from_u16(r.code).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
@@ -829,37 +859,36 @@ fn decompress_request_body(
     Ok(Bytes::from(out))
 }
 
-async fn read_body(req: Request<Incoming>, timeout: Duration) -> Result<Bytes, ApiError> {
-    let content_encoding = header_list(&req, &http::header::CONTENT_ENCODING);
-    let encoding = parse_request_content_encoding(&content_encoding)?;
-    let declared = req
-        .headers()
+async fn read_body(
+    headers: &http::HeaderMap,
+    body: Incoming,
+    timeout: Duration,
+) -> Result<Bytes, ApiError> {
+    let content_encoding = header_list_cow(headers, &http::header::CONTENT_ENCODING);
+    let encoding = parse_request_content_encoding(content_encoding.as_ref())?;
+    let declared = headers
         .get(CONTENT_LENGTH)
         .and_then(|v| v.to_str().ok())
         .and_then(|v| v.parse::<usize>().ok());
     if declared.is_some_and(|n| n > MAX_BODY_BYTES) {
         return Err(too_large());
     }
-    let raw = match tokio::time::timeout(
-        timeout,
-        Limited::new(req.into_body(), MAX_BODY_BYTES).collect(),
-    )
-    .await
-    {
-        Ok(Ok(c)) => c.to_bytes(),
-        Ok(Err(e))
-            if e.downcast_ref::<http_body_util::LengthLimitError>()
-                .is_some() =>
-        {
-            return Err(too_large());
-        }
-        Ok(Err(e)) => {
-            return Err(ApiError::bad_request(format!(
-                "error reading request body: {e}"
-            )));
-        }
-        Err(_elapsed) => return Err(body_timeout()),
-    };
+    let raw =
+        match tokio::time::timeout(timeout, Limited::new(body, MAX_BODY_BYTES).collect()).await {
+            Ok(Ok(c)) => c.to_bytes(),
+            Ok(Err(e))
+                if e.downcast_ref::<http_body_util::LengthLimitError>()
+                    .is_some() =>
+            {
+                return Err(too_large());
+            }
+            Ok(Err(e)) => {
+                return Err(ApiError::bad_request(format!(
+                    "error reading request body: {e}"
+                )));
+            }
+            Err(_elapsed) => return Err(body_timeout()),
+        };
     decompress_request_body(raw, encoding, MAX_BODY_BYTES)
 }
 
@@ -976,15 +1005,10 @@ fn resp_header(resp: &Response<ResBody>, name: http::header::HeaderName) -> Stri
 }
 
 struct RequestMeta<'a> {
-    raw_method: &'a str,
     method: Method,
     head: bool,
     target: &'a str,
     accept: &'a str,
-    content_type: &'a str,
-    user_agent: &'a str,
-    if_none_match: &'a str,
-    accept_encoding: &'a str,
 }
 
 async fn handle<S>(
@@ -996,67 +1020,68 @@ where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
-    let raw_method = req.method().as_str().to_owned();
-    let method = Method::parse(&raw_method);
-    let observed_method = shared.observer.is_some().then(|| raw_method.clone());
-    let target = req
-        .uri()
-        .path_and_query()
-        .map_or_else(|| "/".to_owned(), |p| p.as_str().to_owned());
-    let head = method == Method::Head;
-    let is_head_verb = rk_wire::non_resource_verb(&raw_method) == "head";
-    let accept = header_list(&req, &http::header::ACCEPT);
-    let content_type = header(&req, CONTENT_TYPE).to_owned();
-    let user_agent = header(&req, http::header::USER_AGENT).to_owned();
-    let if_none_match = header_list(&req, &http::header::IF_NONE_MATCH);
-    let accept_encoding = header_list(&req, &http::header::ACCEPT_ENCODING);
-    let impersonation = shared
-        .observer
-        .is_some()
-        .then(|| {
-            let mut user = String::new();
-            let mut uid = String::new();
-            let mut groups = Vec::new();
-            for (name, value) in req.headers() {
-                let n = name.as_str();
-                if !n.starts_with(IMPERSONATE_PREFIX) {
-                    continue;
-                }
-                let Ok(v) = core::str::from_utf8(value.as_bytes()) else {
-                    continue;
-                };
-                match n {
-                    crate::auth::IMPERSONATE_USER => v.clone_into(&mut user),
-                    crate::auth::IMPERSONATE_UID => v.clone_into(&mut uid),
-                    crate::auth::IMPERSONATE_GROUP => groups.push(v.to_owned()),
-                    _ => {}
-                }
+    let (parts, body) = req.into_parts();
+    let raw_method = parts.method.as_str();
+    let head = Method::parse(raw_method) == Method::Head;
+    let is_head_verb = rk_wire::non_resource_verb(raw_method) == "head";
+    let obs_capture = shared.observer.is_some().then(|| {
+        let target = parts
+            .uri
+            .path_and_query()
+            .map_or("/", http::uri::PathAndQuery::as_str);
+        let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
+        let content_type = header_from(&parts.headers, CONTENT_TYPE);
+        let if_none_match = header_list_cow(&parts.headers, &http::header::IF_NONE_MATCH);
+        let accept_encoding = header_list_cow(&parts.headers, &http::header::ACCEPT_ENCODING);
+        let mut user = String::new();
+        let mut uid = String::new();
+        let mut groups = Vec::new();
+        for (name, value) in &parts.headers {
+            let n = name.as_str();
+            if !n.starts_with(IMPERSONATE_PREFIX) {
+                continue;
             }
-            (!user.is_empty() || !uid.is_empty() || !groups.is_empty())
-                .then(|| Box::new(ObservedImpersonation { user, uid, groups }))
-        })
-        .flatten();
-    let request_upgrade = if shared.observer.is_some() {
-        header(&req, http::header::UPGRADE).to_owned()
-    } else {
-        String::new()
-    };
-    let meta = RequestMeta {
-        raw_method: &raw_method,
-        method,
-        head,
-        target: &target,
-        accept: &accept,
-        content_type: &content_type,
-        user_agent: &user_agent,
-        if_none_match: &if_none_match,
-        accept_encoding: &accept_encoding,
-    };
-    let (mut resp, dry_run) = handle_request(&shared, &peer, req, &meta).await;
+            let Ok(v) = core::str::from_utf8(value.as_bytes()) else {
+                continue;
+            };
+            match n {
+                crate::auth::IMPERSONATE_USER => v.clone_into(&mut user),
+                crate::auth::IMPERSONATE_UID => v.clone_into(&mut uid),
+                crate::auth::IMPERSONATE_GROUP => groups.push(v.to_owned()),
+                _ => {}
+            }
+        }
+        let impersonation = (!user.is_empty() || !uid.is_empty() || !groups.is_empty())
+            .then(|| Box::new(ObservedImpersonation { user, uid, groups }));
+        (
+            raw_method.to_owned(),
+            target.to_owned(),
+            accept.into_owned(),
+            if_none_match.into_owned(),
+            accept_encoding.into_owned(),
+            content_type.to_owned(),
+            header_from(&parts.headers, http::header::UPGRADE).to_owned(),
+            impersonation,
+        )
+    });
+    let (mut resp, dry_run) = handle_request(&shared, &peer, parts, body).await;
     if is_head_verb {
         resp = strip_head_body(resp, head);
     }
-    if let (Some(obs), Some(method_str)) = (&shared.observer, observed_method) {
+    if let (
+        Some(obs),
+        Some((
+            method_str,
+            obs_target,
+            obs_accept,
+            obs_inm,
+            obs_ae,
+            obs_ct,
+            request_upgrade,
+            impersonation,
+        )),
+    ) = (&shared.observer, obs_capture)
+    {
         let response_upgrade = resp_header(&resp, http::header::UPGRADE);
         let protocol = {
             let ws = resp_header(
@@ -1083,11 +1108,11 @@ where
                 });
         obs(&ObservedRequest {
             method: method_str,
-            target,
-            accept,
-            if_none_match,
-            accept_encoding,
-            request_content_type: content_type,
+            target: obs_target,
+            accept: obs_accept,
+            if_none_match: obs_inm,
+            accept_encoding: obs_ae,
+            request_content_type: obs_ct,
             dry_run,
             status: resp.status().as_u16(),
             content_type: resp_header(&resp, CONTENT_TYPE),
@@ -1101,21 +1126,27 @@ where
     resp
 }
 
+/// Borrowed counterpart of [`extract_authorization_header`] (zero heap
+/// allocations on the request hot path).
+fn extract_authorization_header_borrowed(headers: &http::HeaderMap) -> Option<&str> {
+    let mut auth_headers = headers.get_all(http::header::AUTHORIZATION).iter();
+    match (auth_headers.next(), auth_headers.next()) {
+        (None, _) => None,
+        (Some(v), None) => match v.to_str() {
+            Ok(s) => Some(s),
+            Err(_) => Some("\0"),
+        },
+        (Some(_), Some(_)) => Some("\0"),
+    }
+}
+
 /// Extracts a single valid UTF-8 `Authorization` header value, or returns a
 /// fail-closed sentinel (`Some("\0")`) when a non-UTF-8 or duplicate
 /// `Authorization` header is present so presented malformed credentials never
 /// downgrade to anonymous authentication.
 #[must_use]
 pub fn extract_authorization_header(headers: &http::HeaderMap) -> Option<String> {
-    let mut auth_headers = headers.get_all(http::header::AUTHORIZATION).iter();
-    match (auth_headers.next(), auth_headers.next()) {
-        (None, _) => None,
-        (Some(v), None) => match v.to_str() {
-            Ok(s) => Some(s.to_owned()),
-            Err(_) => Some("\0".to_owned()),
-        },
-        (Some(_), Some(_)) => Some("\0".to_owned()),
-    }
+    extract_authorization_header_borrowed(headers).map(str::to_owned)
 }
 
 // One linear request flow (authn → impersonation → proxies → APF → body →
@@ -1124,49 +1155,53 @@ pub fn extract_authorization_header(headers: &http::HeaderMap) -> Option<String>
 async fn handle_request<S>(
     shared: &Arc<Shared<S>>,
     peer: &ConnPeer,
-    req: Request<Incoming>,
-    meta: &RequestMeta<'_>,
+    parts: http::request::Parts,
+    body: Incoming,
 ) -> (Response<ResBody>, bool)
 where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
-    let authorization = extract_authorization_header(req.headers());
-    let chain: Vec<&[u8]> = peer.certs().iter().map(Vec::as_slice).collect();
-    let (imp, imp_err) = match ImpersonationRequest::from_http_headers(req.headers()) {
+    let raw_method = parts.method.as_str();
+    let method = Method::parse(raw_method);
+    let head = method == Method::Head;
+    let target = parts
+        .uri
+        .path_and_query()
+        .map_or("/", http::uri::PathAndQuery::as_str);
+    let accept = header_list_cow(&parts.headers, &http::header::ACCEPT);
+    let content_type = header_from(&parts.headers, CONTENT_TYPE);
+    let user_agent = header_from(&parts.headers, http::header::USER_AGENT);
+    let if_none_match = header_list_cow(&parts.headers, &http::header::IF_NONE_MATCH);
+    let accept_encoding = header_list_cow(&parts.headers, &http::header::ACCEPT_ENCODING);
+    let authorization = extract_authorization_header_borrowed(&parts.headers);
+    let (imp, imp_err) = match ImpersonationRequest::from_http_headers(&parts.headers) {
         Ok(i) => (i, None),
         Err(e) => (ImpersonationRequest::default(), Some(e)),
     };
-    let creds = Credentials {
-        client_cert_chain: &chain,
-        authorization: authorization.as_deref(),
-        x509_cache: Some(peer.x509_cache()),
-    };
-    let identity = match shared.authn.authenticate(&creds).await {
-        Ok(caller) => {
-            if let Some(e) = imp_err {
-                return (build(error_response(meta.accept, &e), meta.head), false);
-            }
-            if imp.is_empty() {
-                caller
-            } else {
-                match shared
-                    .pipeline
-                    .impersonate_for_request_with_method(
-                        &caller,
-                        &imp,
-                        meta.raw_method,
-                        meta.target,
-                    )
-                    .await
-                {
-                    Ok(o) => o.identity,
-                    Err(e) => return (build(error_response(meta.accept, &e), meta.head), false),
+    let identity: Arc<rk_client_api::Identity> =
+        match shared.authn.authenticate_arc(peer, authorization).await {
+            Ok(caller) => {
+                if let Some(e) = imp_err {
+                    return (build(error_response(accept.as_ref(), &e), head), false);
+                }
+                if imp.is_empty() {
+                    caller
+                } else {
+                    match shared
+                        .pipeline
+                        .impersonate_for_request_with_method(&caller, &imp, raw_method, target)
+                        .await
+                    {
+                        Ok(o) => Arc::new(o.identity),
+                        Err(e) => {
+                            return (build(error_response(accept.as_ref(), &e), head), false);
+                        }
+                    }
                 }
             }
-        }
-        Err(e) => return (build(error_response(meta.accept, &e), meta.head), false),
-    };
+            Err(e) => return (build(error_response(accept.as_ref(), &e), head), false),
+        };
     // Aggregated group-versions (a remote `APIService`): see `proxy_aggregated`.
     // Routes are (re)loaded before a request is routed — at first and after
     // a failed post-write relist. While that fails, `/apis…` requests are
@@ -1174,103 +1209,109 @@ where
     // pipeline refuses percent-encoded spellings the same way); other paths
     // are never aggregated.
     // Only a current snapshot (loaded, epoch current) routes.
-    let route = match shared.pipeline.aggregation_route(req.uri().path()) {
+    let path = parts.uri.path();
+    let route = match shared.pipeline.aggregation_route(path) {
         Ok(r) => r,
-        Err(_not_loaded) => {
-            match Box::pin(shared.pipeline.aggregation_resolve(req.uri().path())).await {
-                Ok(r) => r,
-                Err(e) if req.uri().path().starts_with("/apis") => {
-                    return (build(error_response(meta.accept, &e), meta.head), false);
-                }
-                Err(_) => None,
+        Err(_not_loaded) => match Box::pin(shared.pipeline.aggregation_resolve(path)).await {
+            Ok(r) => r,
+            Err(e) if path.starts_with("/apis") => {
+                return (build(error_response(accept.as_ref(), &e), head), false);
             }
-        }
+            Err(_) => None,
+        },
     };
     if let Some(route) = route {
+        let target_owned = target.to_owned();
+        let accept_owned = accept.into_owned();
+        let meta = RequestMeta {
+            method,
+            head,
+            target: &target_owned,
+            accept: &accept_owned,
+        };
+        let req = Request::from_parts(parts, body);
         return (
-            Box::pin(proxy_aggregated(shared, route, &identity, req, meta)).await,
+            Box::pin(proxy_aggregated(shared, route, &identity, req, &meta)).await,
             false,
         );
     }
     // Long-running connect/proxy subresources bypass APF seat acquisition
     // (matching upstream Kubernetes APF longRunningRequestCheck semantics).
     if let Some(np) = &shared.node_proxy {
-        if let Some(route) = ProxyRoute::parse(req.uri().path()) {
+        if let Some(route) = ProxyRoute::parse(path) {
+            let accept_owned = accept.into_owned();
             let stop = shared.stop.clone();
+            let req = Request::from_parts(parts, body);
             let resp = Box::pin(np.serve(&shared.pipeline, &identity, route, req, stop))
                 .await
-                .unwrap_or_else(|e| build(error_response(meta.accept, &e), meta.head));
+                .unwrap_or_else(|e| build(error_response(&accept_owned, &e), head));
             return (resp, false);
         }
     }
-    let apf_req = crate::rest::apf_request_info(
-        req.method().as_str(),
-        meta.method,
-        meta.target,
-        req.uri(),
-        &identity,
-    );
+    let apf_req = crate::rest::apf_request_info(raw_method, method, target, &parts.uri, &identity);
     let permit = match shared.apf.acquire(&apf_req, WorkEstimate::single()).await {
         Ok(p) => p,
-        Err(err) => return (apf_rejected_response(&err, meta.head), false),
+        Err(err) => return (apf_rejected_response(&err, head), false),
     };
-    let body = match read_body(req, shared.body_read_timeout).await {
+    let body = match read_body(&parts.headers, body, shared.body_read_timeout).await {
         Ok(b) => b,
         Err(e) => {
-            let mut resp = build(error_response(meta.accept, &e), meta.head);
+            let mut resp = build(error_response(accept.as_ref(), &e), head);
             permit.write_http_headers(resp.headers_mut());
             return (resp, false);
         }
     };
     let dry_run = shared.observer.is_some()
-        && crate::rest::observed_dry_run(meta.method, meta.target, meta.content_type, &body);
+        && crate::rest::observed_dry_run(method, target, content_type, &body);
     let rest = RestRequest {
-        method: meta.method,
-        target: meta.target,
-        accept: meta.accept,
-        content_type: meta.content_type,
+        method,
+        target,
+        accept: accept.as_ref(),
+        content_type,
         body: &body,
         identity: &identity,
-        user_agent: meta.user_agent,
+        user_agent,
         raw_items: false,
-        if_none_match: meta.if_none_match,
-        accept_encoding: meta.accept_encoding,
+        if_none_match: if_none_match.as_ref(),
+        accept_encoding: accept_encoding.as_ref(),
     };
     let resp = match shared
         .pipeline
-        .handle_with_method(meta.raw_method, &rest)
+        .handle_with_method_shared(raw_method, &rest)
         .await
     {
         RestReply::Response(r) => {
-            let mut resp = build(r, meta.head);
+            let mut resp = build(r, head);
             permit.write_http_headers(resp.headers_mut());
             resp
         }
         RestReply::List(_) => {
             let mut resp = build(
-                error_response(meta.accept, &ApiError::internal("unexpected raw list")),
-                meta.head,
+                error_response(accept.as_ref(), &ApiError::internal("unexpected raw list")),
+                head,
             );
             permit.write_http_headers(resp.headers_mut());
             resp
         }
         // `HEAD` never streams: the watch is dropped (cancelling it) and
         // only its headers are sent, so no DATA frame is ever emitted.
-        RestReply::Watch(w) if meta.head => {
+        RestReply::Watch(w) if head => {
             permit.finish_watch_init();
-            let mut resp = match crate::httpcache::negotiate_watch_encoding(meta.accept_encoding) {
-                Some(enc) => watch_headers(w.content_type, enc, &w.warnings, ResBody::Empty),
-                None => watch_not_acceptable(meta.accept, true),
-            };
+            let mut resp =
+                match crate::httpcache::negotiate_watch_encoding(accept_encoding.as_ref()) {
+                    Some(enc) => watch_headers(w.content_type, enc, &w.warnings, ResBody::Empty),
+                    None => watch_not_acceptable(accept.as_ref(), true),
+                };
             permit.write_http_headers(resp.headers_mut());
             resp
         }
         RestReply::Watch(w) => {
-            if let Some(enc) = crate::httpcache::negotiate_watch_encoding(meta.accept_encoding) {
+            if let Some(enc) = crate::httpcache::negotiate_watch_encoding(accept_encoding.as_ref())
+            {
                 stream_watch(w, enc, shared, permit)
             } else {
                 permit.finish_watch_init();
-                let mut resp = watch_not_acceptable(meta.accept, false);
+                let mut resp = watch_not_acceptable(accept.as_ref(), false);
                 permit.write_http_headers(resp.headers_mut());
                 resp
             }
@@ -1561,20 +1602,44 @@ fn release_init_permit(init_permit: &mut Option<Permit>) {
 
 fn encode_watch_chunk(
     format: WireFormat,
-    ev: &WatchOut,
+    ev: WatchOut,
     terminal: bool,
     raw_buf: &mut Vec<u8>,
     comp: &mut Option<WatchCompressor>,
 ) -> Option<Bytes> {
-    raw_buf.clear();
-    raw_buf.reserve(ev.body.len() + 32);
-    if !frame(format, ev, raw_buf) {
-        return None;
+    // Fast path: uncompressed watch with pre-framed single-pass Bytes — zero copy.
+    if matches!(comp.as_ref(), Some(WatchCompressor::Identity)) {
+        if terminal {
+            let _ = comp.take();
+        }
+        if !ev.framed.is_empty() {
+            return Some(ev.framed);
+        }
+        raw_buf.clear();
+        raw_buf.reserve(ev.body.len() + 32);
+        if !frame(format, &ev, raw_buf) {
+            return None;
+        }
+        let chunk = Bytes::copy_from_slice(raw_buf);
+        if raw_buf.capacity() > WATCH_SCRATCH_SHRINK_BYTES {
+            *raw_buf = Vec::new();
+        }
+        return Some(chunk);
     }
-    let chunk = if terminal {
-        comp.take()?.finish_with_final(raw_buf)
+    let slice: &[u8] = if !ev.framed.is_empty() {
+        ev.framed.as_ref()
     } else {
-        comp.as_mut()?.compress_and_flush(raw_buf)
+        raw_buf.clear();
+        raw_buf.reserve(ev.body.len() + 32);
+        if !frame(format, &ev, raw_buf) {
+            return None;
+        }
+        raw_buf.as_slice()
+    };
+    let chunk = if terminal {
+        comp.take()?.finish_with_final(slice)
+    } else {
+        comp.as_mut()?.compress_and_flush(slice)
     };
     if raw_buf.capacity() > WATCH_SCRATCH_SHRINK_BYTES {
         *raw_buf = Vec::new();
@@ -1688,7 +1753,7 @@ async fn pump(
         if !initial_end && w.stream.initial_events_done() {
             release_init_permit(&mut init_permit);
         }
-        let Some(chunk) = encode_watch_chunk(w.format, &ev, terminal, &mut raw_buf, &mut comp)
+        let Some(chunk) = encode_watch_chunk(w.format, ev, terminal, &mut raw_buf, &mut comp)
         else {
             break;
         };

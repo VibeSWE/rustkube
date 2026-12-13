@@ -29,7 +29,7 @@ use rk_raft_store::ha::msg::{Message, MsgBody, SnapshotChunk};
 use rk_raft_store::ha::node::{HardState, LogMark, PersistJob};
 use rk_raft_store::ha::persist::{HARD_STATE_INDEX, ReplayBase, WalWriter, load_hard_state};
 use rk_raft_store::ha::replica::{ReqId, Response};
-use rk_raft_store::ha::snapshot::{decode_snapshot_meta, wire_blob};
+use rk_raft_store::ha::snapshot::decode_snapshot_meta;
 use rk_raft_store::ha::{ConfChange, HaConfig, Replica, Request};
 use rk_raft_store::{
     CheckpointStore, EntryKind, ErrorKind, Proposal, RaftConfig, RaftCore, Round, Slot,
@@ -201,8 +201,7 @@ fn p1_1_foreign_lineage_snapshot_is_refused_even_without_a_message_lineage() {
     }
     let applied = c.replica(l).unwrap().applied();
     checkpoint(&mut c, l, applied);
-    let blob = c.replica(l).unwrap().latest_snapshot().unwrap().clone();
-    let wire = wire_blob(&blob).unwrap_or(blob);
+    let wire = c.load_latest_wire_snapshot(l).unwrap();
     let (meta, _, _) = decode_snapshot_meta(&wire.bytes).unwrap();
     assert_eq!(meta.lineage_id, lineage::fresh(CLUSTER, &[1, 2, 3]));
 

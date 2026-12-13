@@ -4,10 +4,10 @@
 use core::fmt;
 use core::future::Future;
 use core::time::Duration;
-use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 
+use rk_api_meta::ObjectMeta;
 use rk_client_api::{
     ClientError, ClientErrorKind, ClientWatchEvent, Identity, ListOptions, NamespaceScope,
     RequestContext, ResourceObject, RkClient, WatchOptions, WatchStream,
@@ -20,11 +20,37 @@ use crate::events::{
     EventHub, EventSubscription, InformerEvent, SubscriptionConfig, SyncHandlerGuard,
 };
 use crate::index::IndexDef;
-use crate::key::ObjectKey;
-use crate::store::{IndexerStore, Lister};
+use crate::key::validate_meta_key;
+use crate::store::{IndexerStore, Lister, StagedSnapshot};
 
 /// Default page size passed in `ListOptions.limit` during initial list and relist.
 pub const DEFAULT_LIST_PAGE_LIMIT: i64 = 500;
+
+/// Ingest transform hook run on every decoded object before wrapping it in
+/// `Arc<T>`, storing it in the cache, or delivering it to subscribers.
+///
+/// Ideal for stripping large unused fields (e.g. `metadata.managed_fields`,
+/// `Node.status.images`, or noisy annotations) to reduce steady-state RSS.
+pub type InformerTransform<T> = Arc<dyn Fn(&mut T) + Send + Sync>;
+
+/// Tombstone object builder used in storeless reflector mode (`retain_store == false`)
+/// to synthesize `InformerEvent::Deleted(Arc<T>)` when an object disappears or
+/// changes UID across a full relist.
+///
+/// The supplied [`ObjectMeta`] carries the vanished object's `namespace`,
+/// `name`, `uid`, and last observed `resource_version`.
+pub type TombstoneFn<T> = Arc<dyn Fn(ObjectMeta) -> T + Send + Sync>;
+
+/// Default tombstone constructor for any `T: ResourceObject + Default`,
+/// populating `T::default()` with the vanished object's `ObjectMeta`.
+#[must_use]
+pub fn default_tombstone<T: ResourceObject + Default>() -> TombstoneFn<T> {
+    Arc::new(|meta| {
+        let mut obj = T::default();
+        *obj.metadata_mut() = meta;
+        obj
+    })
+}
 
 /// Minimum watch lifetime before a clean EOF with zero events is treated as
 /// healthy progress (matching Kubernetes reflector watch-duration heuristics).
@@ -82,6 +108,21 @@ pub struct InformerConfig {
     pub watch_timeout_seconds: Option<i64>,
     /// Request Kubernetes `BOOKMARK` progress events (`allowWatchBookmarks=true`).
     pub allow_watch_bookmarks: bool,
+    /// Strip `metadata.managed_fields` on ingest before wrapping objects in
+    /// `Arc<T>` and storing or dispatching them (default `false`).
+    pub strip_managed_fields: bool,
+    /// Track `(namespace, name)` keys present in the most recent full relist so
+    /// [`Lister::last_relist_contains`] / [`crate::StoreSnapshot::last_relist_contains`]
+    /// report membership (default `false`).
+    pub track_relist_keys: bool,
+    /// Retain `Arc<T>` objects inside the local `IndexerStore` cache
+    /// (default `true`). When `false`, the informer operates in storeless
+    /// reflector mode: it tracks minimal `(rv, uid)` metadata for exact relist
+    /// diff/delete synthesis and delivers events without pinning `Arc<T>`
+    /// objects in the store (requires a [`TombstoneFn<T>`], e.g. via
+    /// [`SharedIndexInformer::new_storeless`] or
+    /// [`crate::SharedInformerFactory::storeless_informer`]).
+    pub retain_store: bool,
     /// Exponential backoff + jitter settings for relists and transient errors.
     pub backoff: BackoffConfig,
     /// Pluggable timer backend ([`InformerClock::Tokio`] or [`InformerClock::Manual`]).
@@ -102,6 +143,9 @@ impl Default for InformerConfig {
             resync_period: None,
             watch_timeout_seconds: None,
             allow_watch_bookmarks: true,
+            strip_managed_fields: false,
+            track_relist_keys: false,
+            retain_store: true,
             backoff: BackoffConfig::default(),
             clock: InformerClock::Tokio,
             request_context: RequestContext::new(Identity::kube_controller_manager()),
@@ -179,6 +223,29 @@ impl InformerConfig {
         self
     }
 
+    /// Enables or disables stripping `metadata.managed_fields` on ingest.
+    #[must_use]
+    pub const fn with_strip_managed_fields(mut self, strip: bool) -> Self {
+        self.strip_managed_fields = strip;
+        self
+    }
+
+    /// Enables or disables tracking the key set of the most recent full relist
+    /// for [`Lister::last_relist_contains`].
+    #[must_use]
+    pub const fn with_track_relist_keys(mut self, track: bool) -> Self {
+        self.track_relist_keys = track;
+        self
+    }
+
+    /// Controls whether `Arc<T>` objects are retained in the local cache store
+    /// (`true` by default; set `false` for storeless reflector mode).
+    #[must_use]
+    pub const fn with_retain_store(mut self, retain: bool) -> Self {
+        self.retain_store = retain;
+        self
+    }
+
     /// Sets the retry/relist [`BackoffConfig`].
     #[must_use]
     pub const fn with_backoff(mut self, backoff: BackoffConfig) -> Self {
@@ -221,6 +288,11 @@ impl InformerConfig {
             if period.is_zero() {
                 return Err(InformerError::invalid_config(
                     "resync_period must be non-zero when set",
+                ));
+            }
+            if !self.retain_store {
+                return Err(InformerError::invalid_config(
+                    "resync_period cannot be enabled when retain_store is false",
                 ));
             }
         }
@@ -380,12 +452,28 @@ impl RunState {
 
 struct InformerInner<T> {
     config: InformerConfig,
+    transform: Option<InformerTransform<T>>,
     store: IndexerStore<T>,
     hub: Arc<EventHub<T>>,
     run_state: Mutex<RunState>,
     sync_tx: watch::Sender<SyncSnapshot>,
     run_exited: Notify,
     stats: AtomicStats,
+}
+
+impl<T: ResourceObject> InformerInner<T> {
+    #[inline]
+    fn apply_ingest_transform(&self, obj: &mut T) {
+        if self.config.strip_managed_fields {
+            let mf = &mut obj.metadata_mut().managed_fields;
+            if !mf.is_empty() || mf.capacity() > 0 {
+                *mf = Vec::new();
+            }
+        }
+        if let Some(transform) = self.transform.as_ref() {
+            transform(obj);
+        }
+    }
 }
 
 impl<T> InformerInner<T> {
@@ -472,13 +560,47 @@ impl<T: ResourceObject> fmt::Debug for SharedIndexInformer<T> {
 impl<T: ResourceObject> SharedIndexInformer<T> {
     /// Creates a new [`SharedIndexInformer`] validated against `T::is_namespaced()`.
     pub fn new(config: InformerConfig) -> Result<Self, InformerError> {
+        Self::with_options(config, None, None)
+    }
+
+    /// Creates a new [`SharedIndexInformer`] with an ingest [`InformerTransform<T>`]
+    /// executed on every decoded object before wrapping it in `Arc<T>`.
+    pub fn with_transform(
+        config: InformerConfig,
+        transform: InformerTransform<T>,
+    ) -> Result<Self, InformerError> {
+        Self::with_options(config, Some(transform), None)
+    }
+
+    /// Creates a new [`SharedIndexInformer`] with optional ingest `transform`
+    /// and storeless `tombstone` constructor.
+    ///
+    /// When `config.retain_store` is `false`, `tombstone` must be `Some` so
+    /// relist disappearances and same-key UID replacements still synthesize
+    /// semantically complete [`InformerEvent::Deleted`] events.
+    pub fn with_options(
+        config: InformerConfig,
+        transform: Option<InformerTransform<T>>,
+        tombstone: Option<TombstoneFn<T>>,
+    ) -> Result<Self, InformerError> {
         config.validate(T::is_namespaced())?;
-        let store = IndexerStore::new(config.max_objects);
+        if !config.retain_store && tombstone.is_none() {
+            return Err(InformerError::invalid_config(
+                "retain_store=false requires a tombstone constructor; use SharedIndexInformer::new_storeless, SharedIndexInformer::with_options, or SharedInformerFactory::storeless_informer",
+            ));
+        }
+        let store = IndexerStore::new(
+            config.max_objects,
+            config.retain_store,
+            config.track_relist_keys,
+            tombstone,
+        );
         let run_state = RunState::new();
         let (sync_tx, _rx) = watch::channel(run_state.snapshot);
         Ok(Self {
             inner: Arc::new(InformerInner {
                 config,
+                transform,
                 store,
                 hub: Arc::new(EventHub::new()),
                 run_state: Mutex::new(run_state),
@@ -1001,9 +1123,9 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
         &self,
         client: &C,
         shutdown: &mut ShutdownSignal,
-    ) -> Result<Option<(BTreeMap<ObjectKey, Arc<T>>, String)>, InformerError> {
+    ) -> Result<Option<(StagedSnapshot<T>, String)>, InformerError> {
         let max_objects = self.inner.config.max_objects;
-        let mut collected: BTreeMap<ObjectKey, Arc<T>> = BTreeMap::new();
+        let mut collected = StagedSnapshot::new();
         let mut continue_token = String::new();
         let mut list_rv = String::new();
 
@@ -1032,7 +1154,10 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
                     page.metadata.resource_version
                 )));
             }
-            ingest_items(page.items, max_objects, &mut collected)?;
+            for mut obj in page.items {
+                self.inner.apply_ingest_transform(&mut obj);
+                collected.upsert(obj, max_objects)?;
+            }
             if page.metadata.continue_.is_empty() {
                 break;
             }
@@ -1092,7 +1217,7 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
     where
         S: WatchStream<Item = T> + Unpin,
     {
-        let mut pending: BTreeMap<ObjectKey, Arc<T>> = BTreeMap::new();
+        let mut pending = StagedSnapshot::new();
         match self
             .collect_watch_list_initial(&mut stream, &mut pending, shutdown)
             .await
@@ -1128,7 +1253,7 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
     async fn collect_watch_list_initial<S>(
         &self,
         stream: &mut S,
-        pending: &mut BTreeMap<ObjectKey, Arc<T>>,
+        pending: &mut StagedSnapshot<T>,
         shutdown: &mut ShutdownSignal,
     ) -> Result<Option<String>, InformerError>
     where
@@ -1154,17 +1279,18 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
     fn apply_watch_list_event(
         &self,
         ev: ClientWatchEvent<T>,
-        pending: &mut BTreeMap<ObjectKey, Arc<T>>,
+        pending: &mut StagedSnapshot<T>,
     ) -> Result<Option<String>, InformerError> {
         let max_objects = self.inner.config.max_objects;
         match ev {
-            ClientWatchEvent::Added(obj) | ClientWatchEvent::Modified(obj) => {
-                stage_upsert(obj, max_objects, pending)?;
+            ClientWatchEvent::Added(mut obj) | ClientWatchEvent::Modified(mut obj) => {
+                self.inner.apply_ingest_transform(&mut obj);
+                pending.upsert(obj, max_objects)?;
                 Ok(None)
             }
             ClientWatchEvent::Deleted(obj) => {
-                let key = ObjectKey::from_meta(obj.metadata(), T::is_namespaced())?;
-                pending.remove(&key);
+                let (ns, name) = validate_meta_key(obj.metadata(), T::is_namespaced())?;
+                pending.remove(ns, name);
                 Ok(None)
             }
             ClientWatchEvent::Bookmark {
@@ -1385,7 +1511,8 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
         shutdown: &mut ShutdownSignal,
     ) -> LiveEventOutcome {
         match ev {
-            ClientWatchEvent::Added(obj) | ClientWatchEvent::Modified(obj) => {
+            ClientWatchEvent::Added(mut obj) | ClientWatchEvent::Modified(mut obj) => {
+                self.inner.apply_ingest_transform(&mut obj);
                 let arc = Arc::new(obj);
                 match self
                     .inner
@@ -1404,7 +1531,8 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
                     Err(err) => LiveEventOutcome::ApplyError(err),
                 }
             }
-            ClientWatchEvent::Deleted(obj) => {
+            ClientWatchEvent::Deleted(mut obj) => {
+                self.inner.apply_ingest_transform(&mut obj);
                 let arc = Arc::new(obj);
                 match self.inner.store.apply_delete_and_capture(
                     Arc::clone(&arc),
@@ -1448,7 +1576,7 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
 
     async fn commit_snapshot<S>(
         &self,
-        items: BTreeMap<ObjectKey, Arc<T>>,
+        items: StagedSnapshot<T>,
         rv: &str,
         run_gen: u64,
         backoff: &mut BackoffState,
@@ -1464,7 +1592,7 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
         match self
             .inner
             .store
-            .replace_map_and_capture(items, rv, &self.inner.hub)
+            .replace_staged_and_capture(items, rv, &self.inner.hub)
         {
             Ok((deltas, targets)) => {
                 self.inner.mark_synced(run_gen);
@@ -1548,6 +1676,31 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
     }
 }
 
+impl<T: ResourceObject + Default> SharedIndexInformer<T> {
+    /// Creates a storeless reflector (`retain_store = false`) using
+    /// [`default_tombstone::<T>()`] for relist-synthesized deletes.
+    pub fn new_storeless(config: InformerConfig) -> Result<Self, InformerError> {
+        Self::with_options(
+            config.with_retain_store(false),
+            None,
+            Some(default_tombstone::<T>()),
+        )
+    }
+
+    /// Creates a storeless reflector (`retain_store = false`) with an ingest
+    /// [`InformerTransform<T>`] and [`default_tombstone::<T>()`].
+    pub fn new_storeless_with_transform(
+        config: InformerConfig,
+        transform: InformerTransform<T>,
+    ) -> Result<Self, InformerError> {
+        Self::with_options(
+            config.with_retain_store(false),
+            Some(transform),
+            Some(default_tombstone::<T>()),
+        )
+    }
+}
+
 enum LiveEventOutcome {
     Continue { progress: bool },
     WatchError(ClientError),
@@ -1591,31 +1744,4 @@ fn advance_rv_from_meta(rv: &mut String, candidate: &str) {
         rv.clear();
         rv.push_str(candidate);
     }
-}
-
-fn ingest_items<T: ResourceObject>(
-    items: Vec<T>,
-    max_objects: usize,
-    out: &mut BTreeMap<ObjectKey, Arc<T>>,
-) -> Result<(), InformerError> {
-    for obj in items {
-        stage_upsert(obj, max_objects, out)?;
-    }
-    Ok(())
-}
-
-fn stage_upsert<T: ResourceObject>(
-    obj: T,
-    max_objects: usize,
-    out: &mut BTreeMap<ObjectKey, Arc<T>>,
-) -> Result<(), InformerError> {
-    let key = ObjectKey::from_meta(obj.metadata(), T::is_namespaced())?;
-    if !out.contains_key(&key) && out.len() >= max_objects {
-        return Err(InformerError::capacity_exceeded(
-            out.len().saturating_add(1),
-            max_objects,
-        ));
-    }
-    out.insert(key, Arc::new(obj));
-    Ok(())
 }

@@ -329,7 +329,7 @@ fn cr_resource_info(crd: &CompiledCrd, v: &CompiledVersion) -> ResourceInfo {
         // `apiextensions-apiserver/pkg/controller/openapi/builder/builder.go:174`).
         delete_returns_object: false,
         json_only: false,
-        schema: Some(Arc::clone(&v.openapi)),
+        schema: Some(Arc::from(v.openapi_bytes())),
     }
 }
 

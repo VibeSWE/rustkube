@@ -308,7 +308,7 @@ fn p1_1_empty_voter_pre_join_checkpoint_stays_non_voting_after_reopen() {
         "HA checkpoint must always set authoritative bit"
     );
     assert!(
-        n.r.node().snapshot_source().is_none(),
+        n.r.node().snapshot_source().is_none() && n.r.node().snapshot_source_meta().is_none(),
         "empty-voter snapshot became a send source"
     );
     drop(n);
@@ -318,7 +318,7 @@ fn p1_1_empty_voter_pre_join_checkpoint_stays_non_voting_after_reopen() {
     assert_eq!(n.r.applied(), 3);
     assert_eq!(n.r.node().log().snapshot_index(), 3);
     assert!(n.r.node().membership().voters().is_empty());
-    assert!(n.r.node().snapshot_source().is_none());
+    assert!(n.r.node().snapshot_source().is_none() && n.r.node().snapshot_source_meta().is_none());
     for _ in 0..500 {
         n.r.tick();
         n.pump(&mut ck);
@@ -361,11 +361,13 @@ fn p1_1_empty_voter_pre_join_checkpoint_stays_non_voting_after_reopen() {
     n.pump(&mut ck);
     assert_eq!(n.r.latest_snapshot().map(|b| b.index), Some(4));
     assert!(file_is_authoritative(&mut ck, 4));
-    assert!(n.r.node().snapshot_source().is_some());
+    assert!(n.r.node().snapshot_source_meta().is_some());
+    assert!(n.r.node().snapshot_source().is_none());
     drop(n);
     let n = Joiner::open(&cfg, &disk, &mut ck);
     assert_eq!(n.r.node().membership().voters(), &[1, 2, 3, 4][..]);
-    assert!(n.r.node().snapshot_source().is_some());
+    assert!(n.r.node().snapshot_source_meta().is_some());
+    assert!(n.r.node().snapshot_source().is_none());
 }
 
 /// A fenced reset snapshot of an uninitialized joiner (`initial_voters = []`) persists
@@ -398,7 +400,7 @@ fn p1_1_fenced_reset_snapshot_of_empty_joiner_stays_non_voting() {
     f.step(append(3, 2, (50, 1), 52, repl));
     f.pump();
     assert_eq!(f.r.latest_snapshot().map(|b| b.index), Some(52));
-    assert!(snapshot_requires_reset(&f.r));
+    assert!(snapshot_requires_reset(&mut f));
     assert!(
         file_is_authoritative(&mut f.ck, 52),
         "HA fenced snapshot must set authoritative bit"
@@ -476,7 +478,7 @@ fn p2_3_transient_enospc_never_latches_the_fenced_reset_snapshot() {
     });
     assert!(healthy, "fenced reset never retried after ENOSPC cleared");
     assert_eq!(f.r.latest_snapshot().map(|b| b.index), Some(52));
-    assert!(snapshot_requires_reset(&f.r));
+    assert!(snapshot_requires_reset(&mut f));
     assert_eq!(f.r.node().persisted(), 54);
     assert_eq!(max_acked(f.sent_since(mark)), 54);
     f.crash();
@@ -557,7 +559,7 @@ fn p2_4_oversized_recovered_snapshot_is_reencoded_for_the_first_transfer() {
     f.pump();
     assert_eq!(f.r.applied(), 20);
     assert_eq!(f.r.latest_snapshot().map(|b| b.index), Some(20));
-    assert!(f.r.node().snapshot_source().is_none());
+    assert!(f.r.node().snapshot_source().is_none() && f.r.node().snapshot_source_meta().is_none());
     let on_disk = f.ck.read(20, u64::MAX).unwrap();
 
     elect(&mut f, 2);

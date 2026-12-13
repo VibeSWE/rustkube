@@ -2792,14 +2792,15 @@ fn manual_state_at(vip: IpAddr, ports: &[(u16, u16, Protocol)]) -> ProxyState {
     let mut state = ProxyState::empty(ProxyConfig::for_node(NODE));
     for &(port, backend_port, protocol) in ports {
         let id = ServicePortId {
-            namespace: "default".to_owned(),
-            name: "e2e".to_owned(),
-            port_name: format!("p{port}"),
+            namespace: Arc::from("default"),
+            name: Arc::from("e2e"),
+            port_name: Arc::from(format!("p{port}")),
             protocol,
             port,
             family: IpFamily::V4,
         };
         let ep = BackendEndpoint::new("127.0.0.1".parse().unwrap(), backend_port);
+        let eps: Arc<[BackendEndpoint]> = Arc::from([ep]);
         state.services.insert(
             id.clone(),
             ServicePortRule {
@@ -2814,9 +2815,9 @@ fn manual_state_at(vip: IpAddr, ports: &[(u16, u16, Protocol)]) -> ProxyState {
                 external_traffic_policy: TrafficPolicy::Cluster,
                 session_affinity: SessionAffinity::None,
                 health_check_node_port: None,
-                internal_endpoints: vec![ep],
-                external_endpoints: vec![ep],
-                cluster_endpoints: vec![ep],
+                internal_endpoints: Arc::clone(&eps),
+                external_endpoints: Arc::clone(&eps),
+                cluster_endpoints: eps,
                 local_ready_ips: BTreeSet::new(),
                 local_endpoint_count: 1,
             },

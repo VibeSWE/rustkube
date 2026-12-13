@@ -86,10 +86,10 @@ fn diagnosis_never_reports_422_for_a_recreated_service() {
         // auto-allocation deterministically picks 30086 and collides with `x`.
         let pad_keys: Vec<String> = (30087..=32767).filter(|&p| p != 30100).map(port).collect();
         rewrite(&a, &pad_keys, "ns/pad");
-        // Right after the PUT's reservation scan, `x` takes the NodePort
-        // the PUT auto-allocates for ports[2] (30086): the batch conflicts.
+        // Right after the PUT reads the auto-allocated NodePort for ports[2]
+        // (30086), `x` takes 30086: the batch conflicts.
         let side = ApiPipeline::new(store.inner.clone());
-        store.hook(NODE_PORTS.to_owned(), move || {
+        store.hook(port(30086), move || {
             let (c, o) = req(&side, Method::Post, SVCS, node_port("x", 30086));
             assert_eq!(c, 201, "{o}");
         });

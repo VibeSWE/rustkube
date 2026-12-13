@@ -60,6 +60,9 @@ impl ControlleeExpectations {
 /// writes between full expired/fulfilled entry sweeps).
 const EXPECTATIONS_SWEEP_INTERVAL: usize = 64;
 
+const SHRINK_THRESHOLD: usize = 256;
+const SHRINK_TARGET: usize = 64;
+
 struct ExpectationsState<K> {
     store: HashMap<K, ControlleeExpectations>,
     ops_since_sweep: usize,
@@ -70,6 +73,15 @@ impl<K> ExpectationsState<K> {
         Self {
             store: HashMap::new(),
             ops_since_sweep: 0,
+        }
+    }
+}
+
+impl<K: Eq + Hash> ExpectationsState<K> {
+    #[inline]
+    fn shrink_if_empty(&mut self) {
+        if self.store.is_empty() && self.store.capacity() > SHRINK_THRESHOLD {
+            self.store.shrink_to(SHRINK_TARGET);
         }
     }
 }
@@ -184,6 +196,7 @@ impl<K: Eq + Hash + Clone> ControllerExpectations<K> {
             state
                 .store
                 .retain(|_, e| !e.fulfilled() && !e.is_expired(now, ttl));
+            state.shrink_if_empty();
         }
 
         let entry = ControlleeExpectations {
@@ -193,6 +206,7 @@ impl<K: Eq + Hash + Clone> ControllerExpectations<K> {
         };
         if entry.fulfilled() {
             state.store.remove(&controller_key);
+            state.shrink_if_empty();
         } else {
             state.store.insert(controller_key, entry);
         }
@@ -232,6 +246,7 @@ impl<K: Eq + Hash + Clone> ControllerExpectations<K> {
         };
         if remove {
             state.store.remove(controller_key);
+            state.shrink_if_empty();
         }
     }
 
@@ -261,6 +276,7 @@ impl<K: Eq + Hash + Clone> ControllerExpectations<K> {
         };
         if satisfied {
             state.store.remove(controller_key);
+            state.shrink_if_empty();
         }
         satisfied
     }
@@ -321,6 +337,7 @@ impl<K: Eq + Hash + Clone> ControllerExpectations<K> {
         state
             .store
             .retain(|_, e| !e.fulfilled() && !e.is_expired(now, ttl));
+        state.shrink_if_empty();
         state.ops_since_sweep = 0;
         before.saturating_sub(state.store.len())
     }
@@ -334,6 +351,7 @@ impl<K: Eq + Hash + Clone> ControllerExpectations<K> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         state.store.remove(controller_key);
+        state.shrink_if_empty();
     }
 
     /// Removes all tracked expectations (used on leader-term teardown).
@@ -344,6 +362,7 @@ impl<K: Eq + Hash + Clone> ControllerExpectations<K> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
         state.store.clear();
+        state.shrink_if_empty();
         state.ops_since_sweep = 0;
     }
 
@@ -369,5 +388,94 @@ impl<K: Eq + Hash + Clone> ControllerExpectations<K> {
     #[must_use]
     pub fn ttl(&self) -> Duration {
         self.inner.ttl
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use core::time::Duration;
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::clock::ManualRuntimeClock;
+
+    #[test]
+    fn delete_expectations_shrinks_store_after_burst() {
+        let exp = ControllerExpectations::<usize>::new();
+        let burst = 1_000usize;
+        for i in 0..burst {
+            exp.expect_creations(i, 1);
+        }
+        {
+            let state = exp.inner.state.lock().unwrap();
+            assert!(state.store.capacity() > SHRINK_THRESHOLD);
+        }
+
+        for i in 0..burst {
+            exp.delete_expectations(&i);
+        }
+        {
+            let state = exp.inner.state.lock().unwrap();
+            assert!(state.store.is_empty());
+            assert!(
+                state.store.capacity() <= SHRINK_THRESHOLD,
+                "expectations store should shrink after delete drain, got {}",
+                state.store.capacity()
+            );
+        }
+    }
+
+    #[test]
+    fn sweep_expired_and_lower_expectations_shrink_store_after_burst() {
+        let clock = ManualRuntimeClock::paused();
+        let exp = ControllerExpectations::<usize>::with_ttl(
+            Duration::from_secs(30),
+            RuntimeClock::Manual(Arc::clone(&clock)),
+        )
+        .expect("expectations");
+
+        let burst = 1_000usize;
+        for i in 0..burst {
+            exp.expect_creations(i, 1);
+        }
+        assert!(exp.inner.state.lock().unwrap().store.capacity() > SHRINK_THRESHOLD);
+
+        clock.advance(Duration::from_secs(30));
+        let evicted = exp.sweep_expired();
+        assert_eq!(evicted, burst);
+        {
+            let state = exp.inner.state.lock().unwrap();
+            assert!(state.store.is_empty());
+            assert!(state.store.capacity() <= SHRINK_THRESHOLD);
+        }
+
+        // Fulfilling all entries via `lower_expectations` also shrinks the store.
+        for i in 0..burst {
+            exp.expect_creations(i, 1);
+        }
+        assert!(exp.inner.state.lock().unwrap().store.capacity() > SHRINK_THRESHOLD);
+        for i in 0..burst {
+            exp.creation_observed(&i);
+        }
+        {
+            let state = exp.inner.state.lock().unwrap();
+            assert!(state.store.is_empty());
+            assert!(state.store.capacity() <= SHRINK_THRESHOLD);
+        }
+    }
+
+    #[test]
+    fn clear_shrinks_store_after_burst() {
+        let exp = ControllerExpectations::<usize>::new();
+        for i in 0..1_000usize {
+            exp.expect_deletions(i, 2);
+        }
+        assert!(exp.inner.state.lock().unwrap().store.capacity() > SHRINK_THRESHOLD);
+
+        exp.clear();
+        let state = exp.inner.state.lock().unwrap();
+        assert!(state.store.is_empty());
+        assert!(state.store.capacity() <= SHRINK_THRESHOLD);
     }
 }

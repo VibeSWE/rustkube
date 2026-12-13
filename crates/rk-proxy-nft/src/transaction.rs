@@ -3,13 +3,14 @@
 //! and [`crate::FakeNftBackend`].
 
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+use std::sync::Arc;
 
 use rk_proxy_model::{BackendEndpoint, DispatchKey, IpFamily, Protocol};
 
 use crate::error::{NftError, NftErrorKind};
 use crate::wire::{
     BaseChainHook, FinalizedBatch, MAX_SET_ELEM_LIST_BYTES, MAX_SET_ELEMS_PER_MSG,
-    NFNL_BATCH_END_LEN, NFPROTO_INET, NftBatch, NftExpr, SetElem, SetSpec,
+    NFNL_BATCH_END_LEN, NFPROTO_INET, NftBatch, NftExpr, SetElem, SetSpec, SmallKey,
 };
 
 /// Default private `nf_tables` table name owned exclusively by `rk-proxy`.
@@ -75,7 +76,7 @@ pub enum NftOp {
         /// Netfilter family.
         family: u8,
         /// Table name.
-        table: String,
+        table: Arc<str>,
         /// Chain name.
         name: String,
     },
@@ -84,7 +85,7 @@ pub enum NftOp {
         /// Netfilter family.
         family: u8,
         /// Table name.
-        table: String,
+        table: Arc<str>,
         /// Chain name.
         name: String,
     },
@@ -93,7 +94,7 @@ pub enum NftOp {
         /// Netfilter family.
         family: u8,
         /// Table name.
-        table: String,
+        table: Arc<str>,
         /// Chain name.
         chain: String,
     },
@@ -102,7 +103,7 @@ pub enum NftOp {
         /// Netfilter family.
         family: u8,
         /// Table name.
-        table: String,
+        table: Arc<str>,
         /// Set/map specification.
         spec: SetSpec,
     },
@@ -111,7 +112,7 @@ pub enum NftOp {
         /// Netfilter family.
         family: u8,
         /// Table name.
-        table: String,
+        table: Arc<str>,
         /// Set/map name.
         name: String,
     },
@@ -120,7 +121,7 @@ pub enum NftOp {
         /// Netfilter family.
         family: u8,
         /// Table name.
-        table: String,
+        table: Arc<str>,
         /// Set/map name.
         set: String,
         /// Elements to insert or replace.
@@ -131,18 +132,18 @@ pub enum NftOp {
         /// Netfilter family.
         family: u8,
         /// Table name.
-        table: String,
+        table: Arc<str>,
         /// Set/map name.
         set: String,
         /// Keys to delete.
-        keys: Vec<Vec<u8>>,
+        keys: Vec<SmallKey>,
     },
     /// `NFT_MSG_DELSETELEM` without element list (flushes all elements from `set` in place).
     FlushSet {
         /// Netfilter family.
         family: u8,
         /// Table name.
-        table: String,
+        table: Arc<str>,
         /// Set/map name.
         set: String,
     },
@@ -399,6 +400,101 @@ pub fn pack_op_groups_into_batches(
     pack_groups_raw(flat, unit_lens, limit)
 }
 
+/// Returns `Ok(true)` when `ops` normalize to at least one operation and their
+/// combined wire batch fits in a single `NFNL_MSG_BATCH_BEGIN..END` datagram
+/// within `max_datagram_bytes`, without cloning any ops or set elements.
+pub(crate) fn fits_in_single_batch<'a>(
+    ops: impl IntoIterator<Item = &'a NftOp>,
+    max_datagram_bytes: usize,
+) -> Result<bool, NftError> {
+    let limit = max_datagram_bytes;
+    let elem_byte_cap = limit.saturating_sub(512).clamp(64, MAX_SET_ELEM_LIST_BYTES);
+    let mut probe = NftBatch::unlabelled_probe(Some(0));
+    let begin_len = probe.byte_len();
+    let mut total_wire_len = begin_len;
+    let mut any_op = false;
+
+    for op in ops {
+        match op {
+            NftOp::AddSetElems {
+                family,
+                table,
+                set,
+                elems,
+            } => {
+                let mut rest = elems.as_slice();
+                while let Some((chunk, tail)) =
+                    rest.split_at_checked(chunk_len(rest, estimate_set_elem_bytes, elem_byte_cap))
+                {
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    any_op = true;
+                    probe.reset_for_reuse();
+                    probe.add_set_elems(*family, table, set, chunk)?;
+                    let op_bytes = probe.byte_len().saturating_sub(begin_len);
+                    total_wire_len = total_wire_len.saturating_add(op_bytes);
+                    if total_wire_len.saturating_add(NFNL_BATCH_END_LEN) > limit {
+                        return Ok(false);
+                    }
+                    rest = tail;
+                }
+            }
+            NftOp::DeleteSetElems {
+                family,
+                table,
+                set,
+                keys,
+            } => {
+                let mut rest = keys.as_slice();
+                while let Some((chunk, tail)) =
+                    rest.split_at_checked(chunk_len(rest, estimate_set_key_bytes, elem_byte_cap))
+                {
+                    if chunk.is_empty() {
+                        break;
+                    }
+                    any_op = true;
+                    probe.reset_for_reuse();
+                    probe.delete_set_elems(*family, table, set, chunk)?;
+                    let op_bytes = probe.byte_len().saturating_sub(begin_len);
+                    total_wire_len = total_wire_len.saturating_add(op_bytes);
+                    if total_wire_len.saturating_add(NFNL_BATCH_END_LEN) > limit {
+                        return Ok(false);
+                    }
+                    rest = tail;
+                }
+            }
+            other => {
+                any_op = true;
+                probe.reset_for_reuse();
+                encode_op_into_batch(&mut probe, other)?;
+                let op_bytes = probe.byte_len().saturating_sub(begin_len);
+                total_wire_len = total_wire_len.saturating_add(op_bytes);
+                if total_wire_len.saturating_add(NFNL_BATCH_END_LEN) > limit {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    Ok(any_op)
+}
+
+/// Normalizes `ops` in place (moving without cloning) into a single [`NftTransaction`].
+///
+/// Caller must have already verified with [`fits_in_single_batch`] that the
+/// normalized ops fit inside one datagram.
+pub(crate) fn normalize_ops_into_single_txn(
+    ops: Vec<NftOp>,
+    max_datagram_bytes: usize,
+) -> NftTransaction {
+    let elem_byte_cap = max_datagram_bytes
+        .saturating_sub(512)
+        .clamp(64, MAX_SET_ELEM_LIST_BYTES);
+    let mut normalized = Vec::with_capacity(ops.len());
+    normalize_ops_into(ops, elem_byte_cap, &mut normalized);
+    NftTransaction { ops: normalized }
+}
+
 /// Appends `ops` to `out` in order, dropping empty element lists and splitting every
 /// `AddSetElems` / `DeleteSetElems` whose list exceeds one message (see [`chunk_len`]).
 fn normalize_ops_into(ops: Vec<NftOp>, elem_byte_cap: usize, out: &mut Vec<NftOp>) {
@@ -472,7 +568,7 @@ fn normalize_op_into(op: NftOp, elem_byte_cap: usize, out: &mut Vec<NftOp>) {
             }
             let mut rest = keys.into_iter();
             loop {
-                let chunk: Vec<Vec<u8>> = rest.by_ref().take(n).collect();
+                let chunk: Vec<SmallKey> = rest.by_ref().take(n).collect();
                 n = chunk_len(rest.as_slice(), estimate_set_key_bytes, elem_byte_cap);
                 if n == 0 {
                     out.push(NftOp::DeleteSetElems {
@@ -665,8 +761,7 @@ fn normalize_op_cloned_into(op: &NftOp, elem_byte_cap: usize, out: &mut Vec<NftO
     }
 }
 
-#[allow(clippy::ptr_arg)] // must match the `&T` of `chunk_len` over `[Vec<u8>]`
-fn estimate_set_key_bytes(key: &Vec<u8>) -> usize {
+fn estimate_set_key_bytes(key: &SmallKey) -> usize {
     key.len().saturating_add(32)
 }
 
@@ -747,6 +842,35 @@ pub fn encode_svc_key_v6(ip: Ipv6Addr, proto: Protocol, port: u16) -> [u8; 24] {
 pub fn encode_nodeport_key(proto: Protocol, port: u16) -> [u8; 8] {
     let [p0, p1] = port.to_be_bytes();
     [proto.number(), 0, 0, 0, p0, p1, 0, 0]
+}
+
+/// Encodes a [`DispatchKey`] into an inline [`SmallKey`] without heap allocation.
+#[must_use]
+pub(crate) fn encode_dispatch_small_key(key: DispatchKey) -> SmallKey {
+    match key {
+        DispatchKey::Vip {
+            ip: IpAddr::V4(v4),
+            protocol,
+            port,
+        } => SmallKey::from(encode_svc_key_v4(v4, protocol, port)),
+        DispatchKey::Vip {
+            ip: IpAddr::V6(v6),
+            protocol,
+            port,
+        } => SmallKey::from(encode_svc_key_v6(v6, protocol, port)),
+        DispatchKey::NodePort { protocol, port, .. } => {
+            SmallKey::from(encode_nodeport_key(protocol, port))
+        }
+    }
+}
+
+/// Encodes a [`BackendEndpoint`] into an inline [`SmallKey`] without heap allocation.
+#[must_use]
+pub(crate) fn encode_endpoint_small_key(ep: BackendEndpoint) -> SmallKey {
+    match ep.ip {
+        IpAddr::V4(v4) => SmallKey::from(encode_endpoint_v4(v4, ep.port)),
+        IpAddr::V6(v6) => SmallKey::from(encode_endpoint_v6(v6, ep.port)),
+    }
 }
 
 /// Encodes a [`DispatchKey`] to its canonical concatenated wire key bytes.
@@ -863,6 +987,8 @@ pub const fn family_suffix(family: IpFamily) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
+
     use proptest::prelude::*;
 
     use super::{
@@ -870,6 +996,7 @@ mod tests {
     };
     use crate::wire::{
         MAX_SET_ELEM_LIST_BYTES, MAX_SET_ELEMS_PER_MSG, NFPROTO_INET, SetElem, SetElemData,
+        SmallKey,
     };
 
     /// Verbatim pre-change `normalize_ops` (`src` at 87613e85): the equivalence oracle.
@@ -960,7 +1087,7 @@ mod tests {
     fn elem(i: usize, key_len: usize, kind: usize) -> SetElem {
         let byte = u8::try_from(i % 251).unwrap_or(0);
         SetElem {
-            key: vec![byte; key_len],
+            key: SmallKey::from(vec![byte; key_len]),
             data: match (kind + i) % 3 {
                 0 => SetElemData::None,
                 1 => SetElemData::Value(vec![byte; key_len % 20 + 1]),
@@ -973,26 +1100,29 @@ mod tests {
     }
 
     fn op_strategy() -> impl Strategy<Value = NftOp> {
+        let table: Arc<str> = Arc::from("rustkube_proxy");
+        let table2 = Arc::clone(&table);
+        let table3 = Arc::clone(&table);
         prop_oneof![
-            (0usize..700, 1usize..48, 0usize..3).prop_map(|(n, key_len, kind)| {
+            (0usize..700, 1usize..48, 0usize..3).prop_map(move |(n, key_len, kind)| {
                 NftOp::AddSetElems {
                     family: NFPROTO_INET,
-                    table: "rustkube_proxy".to_owned(),
+                    table: Arc::clone(&table),
                     set: format!("s{n}"),
                     elems: (0..n).map(|i| elem(i, key_len, kind)).collect(),
                 }
             }),
-            (0usize..700, 1usize..48).prop_map(|(n, key_len)| NftOp::DeleteSetElems {
+            (0usize..700, 1usize..48).prop_map(move |(n, key_len)| NftOp::DeleteSetElems {
                 family: NFPROTO_INET,
-                table: "rustkube_proxy".to_owned(),
+                table: Arc::clone(&table2),
                 set: format!("d{n}"),
                 keys: (0..n)
-                    .map(|i| vec![u8::try_from(i % 251).unwrap_or(0); key_len])
+                    .map(|i| SmallKey::from(vec![u8::try_from(i % 251).unwrap_or(0); key_len]))
                     .collect(),
             }),
             Just(NftOp::FlushSet {
                 family: NFPROTO_INET,
-                table: "rustkube_proxy".to_owned(),
+                table: table3,
                 set: "f".to_owned(),
             }),
         ]

@@ -860,10 +860,10 @@ impl MvccCacherBuilder {
         }
         let mut index = self.index.map(|(specs, ex)| SecondaryIndex::new(specs, ex));
         if let Some(ix) = index.as_mut() {
+            let mut scratch = Vec::new();
             for e in tree.range_from(Bound::Unbounded) {
                 let entry: &KvEntry = e;
-                let prepared = ix.prepare(&entry.key, Some(entry));
-                ix.apply(&entry.key, Some(entry), prepared);
+                ix.restore_entry(&entry.key, entry, &mut scratch);
             }
         }
         let builder = MvccCacherBuilder {
@@ -1101,7 +1101,6 @@ impl MvccCacher {
         }
         let delta = Arc::new(Delta {
             rev: rev.get(),
-            key: req.key,
             prev,
             cur,
         });
@@ -1115,7 +1114,7 @@ impl MvccCacher {
         match &core.index {
             Some(ix) => {
                 let mut ix = write(ix);
-                ix.apply(&delta.key, delta.cur.as_deref(), prepared);
+                ix.apply(delta.key(), delta.cur.as_deref(), prepared);
                 *write(&core.current) = next;
             }
             None => *write(&core.current) = next,
@@ -1218,7 +1217,7 @@ impl MvccCacher {
                 let ix = read(ix);
                 deltas
                     .iter()
-                    .map(|d| ix.prepare(&d.key, d.cur.as_deref()))
+                    .map(|d| ix.prepare(d.key(), d.cur.as_deref()))
                     .collect()
             }
             None => Vec::new(),
@@ -1238,7 +1237,7 @@ impl MvccCacher {
             Some(ix) => {
                 let mut ix = write(ix);
                 for (delta, prep) in deltas.iter().zip(prepared) {
-                    ix.apply(&delta.key, delta.cur.as_deref(), prep);
+                    ix.apply(delta.key(), delta.cur.as_deref(), prep);
                 }
                 *write(&core.current) = next;
             }
@@ -1416,9 +1415,9 @@ impl MvccCacher {
             {
                 visited += 1;
             }
-            if d.key.starts_with(prefix) {
+            if d.key().starts_with(prefix) {
                 ov.map
-                    .entry(d.key.clone())
+                    .entry(d.key().clone())
                     .or_insert_with(|| d.prev.clone());
             }
         }
@@ -1825,7 +1824,7 @@ fn stage_batch_ops(
                 let version = next_version(prev.as_deref())?;
                 let value = patch_rv(value, rev, rv_offset)?;
                 let cur = Arc::new(KvEntry {
-                    key: op.key.clone(),
+                    key: op.key,
                     value,
                     create_rev: prev.as_ref().map_or(rev, |p| p.create_rev),
                     mod_rev: rev,
@@ -1836,7 +1835,6 @@ fn stage_batch_ops(
                 let cur_ret = flags.return_current.then(|| KvEntry::clone(&cur));
                 deltas.push(Arc::new(Delta {
                     rev: rev.get(),
-                    key: op.key,
                     prev,
                     cur: Some(cur),
                 }));
@@ -1852,7 +1850,6 @@ fn stage_batch_ops(
                     let prev_ret = flags.return_prev.then(|| prev.clone()).flatten();
                     deltas.push(Arc::new(Delta {
                         rev: rev.get(),
-                        key: op.key,
                         prev,
                         cur: None,
                     }));

@@ -20,7 +20,9 @@ use tokio::task::JoinSet;
 
 use crate::clock::{ShutdownController, ShutdownSignal};
 use crate::error::InformerError;
-use crate::informer::{InformerConfig, SharedIndexInformer};
+use crate::informer::{
+    InformerConfig, InformerTransform, SharedIndexInformer, TombstoneFn, default_tombstone,
+};
 
 /// Order-independent canonical representation of an [`Identity`] for registry
 /// isolation keys.
@@ -59,6 +61,7 @@ struct InformerRegistryKey {
     scope: NamespaceScope,
     label_selector: String,
     field_selector: String,
+    retain_store: bool,
     caller_identity: CanonicalIdentity,
     requested_impersonation: Option<CanonicalIdentity>,
 }
@@ -245,18 +248,77 @@ impl<C: RkClient + Clone + 'static> SharedInformerFactory<C> {
     }
 
     /// Returns the shared [`SharedIndexInformer<T>`] for `(T, config.scope,
-    /// config.label_selector, config.field_selector, caller_identity,
-    /// requested_impersonation)`, creating it on first request.
+    /// config.label_selector, config.field_selector, config.retain_store,
+    /// caller_identity, requested_impersonation)`, creating it on first request.
     pub fn informer_with<T: ResourceObject>(
         &self,
         config: InformerConfig,
     ) -> Result<SharedIndexInformer<T>, InformerError> {
+        self.informer_with_options(config, None, None)
+    }
+
+    /// Returns the shared [`SharedIndexInformer<T>`] for the factory's default
+    /// config, attaching `transform` if this informer is created on first request.
+    pub fn for_type_with_transform<T: ResourceObject>(
+        &self,
+        transform: InformerTransform<T>,
+    ) -> Result<SharedIndexInformer<T>, InformerError> {
+        self.informer_with_options(self.default_config.clone(), Some(transform), None)
+    }
+
+    /// Returns the shared [`SharedIndexInformer<T>`] for `config`, attaching
+    /// `transform` if this informer is created on first request.
+    pub fn informer_with_transform<T: ResourceObject>(
+        &self,
+        config: InformerConfig,
+        transform: InformerTransform<T>,
+    ) -> Result<SharedIndexInformer<T>, InformerError> {
+        self.informer_with_options(config, Some(transform), None)
+    }
+
+    /// Returns a storeless shared reflector (`retain_store = false`) using the
+    /// factory's default config and [`default_tombstone::<T>()`].
+    pub fn storeless_informer<T: ResourceObject + Default>(
+        &self,
+    ) -> Result<SharedIndexInformer<T>, InformerError> {
+        self.storeless_informer_with(self.default_config.clone(), None)
+    }
+
+    /// Returns a storeless shared reflector (`retain_store = false`) using
+    /// `config`, optional ingest `transform`, and [`default_tombstone::<T>()`].
+    pub fn storeless_informer_with<T: ResourceObject + Default>(
+        &self,
+        config: InformerConfig,
+        transform: Option<InformerTransform<T>>,
+    ) -> Result<SharedIndexInformer<T>, InformerError> {
+        self.informer_with_options(
+            config.with_retain_store(false),
+            transform,
+            Some(default_tombstone::<T>()),
+        )
+    }
+
+    /// Returns the shared [`SharedIndexInformer<T>`] for `config`, attaching
+    /// optional `transform` and storeless `tombstone` constructor if created on
+    /// first request.
+    pub fn informer_with_options<T: ResourceObject>(
+        &self,
+        config: InformerConfig,
+        transform: Option<InformerTransform<T>>,
+        tombstone: Option<TombstoneFn<T>>,
+    ) -> Result<SharedIndexInformer<T>, InformerError> {
         config.validate(T::is_namespaced())?;
+        if !config.retain_store && tombstone.is_none() {
+            return Err(InformerError::invalid_config(
+                "retain_store=false requires a tombstone constructor; use SharedInformerFactory::storeless_informer, storeless_informer_with, or informer_with_options",
+            ));
+        }
         let key = InformerRegistryKey {
             type_id: TypeId::of::<T>(),
             scope: config.scope.clone(),
             label_selector: config.label_selector.clone(),
             field_selector: config.field_selector.clone(),
+            retain_store: config.retain_store,
             caller_identity: CanonicalIdentity::from_identity(
                 config.request_context.caller_identity(),
             ),
@@ -271,7 +333,7 @@ impl<C: RkClient + Clone + 'static> SharedInformerFactory<C> {
                 return Ok(typed.clone());
             }
         }
-        let informer = SharedIndexInformer::<T>::new(config)?;
+        let informer = SharedIndexInformer::<T>::with_options(config, transform, tombstone)?;
         let entry = build_registered_entry(informer.clone());
         guard.insert(key, entry);
         Ok(informer)
