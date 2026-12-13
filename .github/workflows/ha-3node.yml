@@ -15,20 +15,27 @@
 #                       with gate_gaps kill-cycles-below-target: a durability smoke, not the gate run.
 #                       The full 1000-cycle qualification stays on the RC venues (or dispatch with a
 #                       larger kill_cycles; the job timeout caps it).
-# Each suite runs in its own job (timing-sensitive: no co-scheduled suites), writes its JSON report to
-# the job summary and uploads it. Iteration runs: no RC manifest, so nothing is recorded against an RC.
+# Focused run: gh workflow run ha-3node.yml -f suite=three-node-ha -f profile=release
+# Each suite gets a separate runner and uploads its report. These are loopback tests, independent
+# of the live K3s shadow soak. A release build alone does not record a result against an RC.
 name: HA (three voters)
+run-name: HA (three voters) · ${{ inputs.suite || 'all' }} · ${{ inputs.profile || 'gate' }} · ${{ github.ref_name }}
 
 on:
   workflow_dispatch:
     inputs:
+      suite:
+        description: "Choose three-node-ha for rolling restarts and 20 leader failures, or all to include chaos and power-loss tests"
+        type: choice
+        options: [all, three-node-ha]
+        default: all
       profile:
-        description: "Cargo profile for the rustkube binary"
+        description: "Cargo profile for the shared binary (gate for iteration, release for the full build)"
         type: choice
         options: [gate, release]
         default: gate
       kill_cycles:
-        description: "crash-powerloss --kill-cycles (1..1000; 1000 = the gate target, may hit the 240-min job timeout)"
+        description: "Crash cycles when running all suites (1..1000, target 1000)"
         type: string
         default: "30"
   schedule:
@@ -52,6 +59,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+
+      - name: Check the three-node HA harness before building
+        run: python3 -B -m unittest -q tools/three-node-ha/test_unit.py
 
       - name: Build rustkube
         uses: ./.github/actions/build-rustkube
@@ -77,7 +87,10 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        suite: [three-node-ha, leader-kills, ha-chaos, crash-powerloss]
+        suite: >-
+          ${{ fromJSON(inputs.suite == 'three-node-ha'
+              && '["three-node-ha","leader-kills"]'
+              || '["three-node-ha","leader-kills","ha-chaos","crash-powerloss"]') }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -89,9 +102,12 @@ jobs:
 
       - name: Unpack binaries
         run: |
+          set -euo pipefail
           mkdir -p "$RUNNER_TEMP/rk"
           tar -C "$RUNNER_TEMP/rk" -xJf rk-bin.tar.xz
-          cd "$RUNNER_TEMP/rk/bin" && sha256sum -c --quiet SHA256SUMS && ls -l
+          cd "$RUNNER_TEMP/rk/bin"
+          sha256sum -c --quiet SHA256SUMS
+          cp SHA256SUMS "$RUNNER_TEMP/"
 
       - name: Cache pinned kubectl skew-harness binaries
         uses: actions/cache@v4
@@ -104,34 +120,54 @@ jobs:
           SUITE: ${{ matrix.suite }}
           KILL_CYCLES: ${{ inputs.kill_cycles || '30' }}
         run: |
-          set -uo pipefail
-          [[ "$KILL_CYCLES" =~ ^[0-9]{1,4}$ ]] && [ "$KILL_CYCLES" -ge 1 ] && [ "$KILL_CYCLES" -le 1000 ] \
-            || { echo "::error::kill_cycles must be 1..1000 (got '$KILL_CYCLES')"; exit 2; }
+          set -euo pipefail
           B="$RUNNER_TEMP/rk/bin"; R="$RUNNER_TEMP/report.json"
           case "$SUITE" in
             three-node-ha)   tools/three-node-ha/run.sh --bin-dir "$B" --report-out "$R" ;;
             leader-kills)    tools/three-node-ha/run.sh --leader-kills 20 --bin-dir "$B" --report-out "$R" ;;
             ha-chaos)        tools/ha-chaos/run.sh --bin-dir "$B" --report-out "$R" ;;
-            crash-powerloss) mkdir -p "$HOME/rk-crash-work" && chmod 700 "$HOME/rk-crash-work"
-                             tools/crash-powerloss/run.sh --bin-dir "$B" --work-dir "$HOME/rk-crash-work" \
-                               --kill-cycles "$KILL_CYCLES" --report-out "$R" ;;
+            crash-powerloss)
+              [[ "$KILL_CYCLES" =~ ^[0-9]{1,4}$ ]] && [ "$KILL_CYCLES" -ge 1 ] && [ "$KILL_CYCLES" -le 1000 ] \
+                || { echo "::error::kill_cycles must be 1..1000"; exit 2; }
+              mkdir -p "$HOME/rk-crash-work"
+              chmod 700 "$HOME/rk-crash-work"
+              tools/crash-powerloss/run.sh --bin-dir "$B" --work-dir "$HOME/rk-crash-work" \
+                --kill-cycles "$KILL_CYCLES" --report-out "$R" ;;
+            *) echo "::error::Unknown HA suite"; exit 2 ;;
           esac
-          rc=$?
-          echo "$SUITE exit $rc"
-          exit $rc
+          test -s "$R" || { echo "::error::No report from $SUITE"; exit 1; }
 
       - name: Summarize the report
         if: always()
         env:
           SUITE: ${{ matrix.suite }}
+          PROFILE: ${{ inputs.profile || 'gate' }}
         run: |
-          set -u
+          set -euo pipefail
           R="$RUNNER_TEMP/report.json"
           { echo "### $SUITE"
+            echo "Loopback test on one runner using the $PROFILE build. RC qualification and the live K3s soak are separate."
+            if [ -s "$RUNNER_TEMP/SHA256SUMS" ]; then
+              echo "- Binary SHA-256: \`$(awk '$2 == "rustkube" {print $1}' "$RUNNER_TEMP/SHA256SUMS")\`"
+            fi
             if [ -s "$R" ]; then
               python3 -I - "$R" <<'PY'
           import json, sys
           r = json.load(open(sys.argv[1]))
+          checks = r.get("checks", {}) if r.get("gate") == "three-node-ha" else {}
+          if "rolling" in checks:
+              roll = checks["rolling"]
+              print(f"- Restarted {len(roll['voters'])} voters")
+              for client in ("api", "kubectl"):
+                  ops = roll[client]
+                  print(f"- {ops['ok']} successful and {ops['failed']} failed {client} operations during restart")
+          if "sigkill" in checks:
+              print(f"- Leader failover took {checks['sigkill']['failover_s']:.3f} s")
+          if checks.get("integrity", {}).get("identical_on_all_voters"):
+              print(f"- Verified {checks['acked_writes']} acknowledged writes on every voter")
+          if r.get("mode") == "leader-kills" and "failover" in r:
+              f = r["failover"]
+              print(f"- Failover across {f['n']} leader failures took {f['p50']} s at p50 and {f['p99']} s at p99 (limit < {r['budget_s']} s)")
           for k in ("ok", "passed", "outcome", "status", "counts_for_gate", "gate_gaps", "gate_exclusions", "error"):
               if k in r and r[k] not in (None, [], {}, ""):
                   print(f"- {k}: {json.dumps(r[k])[:600]}")
@@ -150,6 +186,8 @@ jobs:
         uses: actions/upload-artifact@v4
         with:
           name: ha-${{ matrix.suite }}-${{ github.sha }}
-          path: ${{ runner.temp }}/report.json
+          path: |
+            ${{ runner.temp }}/report.json
+            ${{ runner.temp }}/SHA256SUMS
           if-no-files-found: warn
           retention-days: 30
