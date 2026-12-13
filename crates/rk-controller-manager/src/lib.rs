@@ -103,12 +103,12 @@ pub mod util;
 pub mod workloads;
 
 pub use deployment::DeploymentController;
+pub use devicetainteviction::{
+    DeviceTaintEvictionController, DeviceTaintEvictionInformers, DeviceTaintEvictionKey,
+};
 pub use discovery::{
     AGGREGATED_DISCOVERY_ACCEPT, CachedDiscoveryClient, ConditionalFetchFuture, ConditionalFetcher,
     ConditionalPayload, DiscoveryCacheStats,
-};
-pub use devicetainteviction::{
-    DeviceTaintEvictionController, DeviceTaintEvictionInformers, DeviceTaintEvictionKey,
 };
 pub use endpoints::{EndpointsController, EndpointsInformers};
 pub use endpointslice::EndpointSliceController;

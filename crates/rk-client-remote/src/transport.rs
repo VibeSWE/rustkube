@@ -361,8 +361,13 @@ impl RemoteClient {
         api_path: &str,
         if_none_match: Option<&str>,
     ) -> Result<ConditionalResponse, ClientError> {
-        self.get_path_conditional(ctx, api_path, Some(AGGREGATED_DISCOVERY_ACCEPT), if_none_match)
-            .await
+        self.get_path_conditional(
+            ctx,
+            api_path,
+            Some(AGGREGATED_DISCOVERY_ACCEPT),
+            if_none_match,
+        )
+        .await
     }
 
     fn metadata_list_accept(&self) -> &'static str {

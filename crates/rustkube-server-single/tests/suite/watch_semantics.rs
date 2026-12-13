@@ -824,7 +824,10 @@ async fn aggregated_discovery_v2_etag_304_and_default_watchlist_against_apiserve
     registry.set_conditional_discovery_source(Arc::clone(&cached).into_discovery_source());
 
     // First refresh negotiates Aggregated Discovery v2 in 2 requests (/api + /apis).
-    registry.refresh().await.expect("initial aggregated refresh");
+    registry
+        .refresh()
+        .await
+        .expect("initial aggregated refresh");
     assert!(registry.lookup_kind("v1", "Pod").is_some());
     assert!(registry.lookup_kind("apps/v1", "Deployment").is_some());
     assert_eq!(

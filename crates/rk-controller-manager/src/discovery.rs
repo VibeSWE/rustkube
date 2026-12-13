@@ -212,8 +212,12 @@ impl CachedDiscoveryClient {
         }
         st.dirty = false;
 
-        let mut combined =
-            Vec::with_capacity(st.api.resources.len().saturating_add(st.apis.resources.len()));
+        let mut combined = Vec::with_capacity(
+            st.api
+                .resources
+                .len()
+                .saturating_add(st.apis.resources.len()),
+        );
         combined.extend(st.api.resources.iter().cloned());
         combined.extend(st.apis.resources.iter().cloned());
 
@@ -356,9 +360,8 @@ impl CachedDiscoveryClient {
         }
 
         cache.legacy_gv.retain(|p, _| active_paths.contains(p));
-        let changed = !cache.has_snapshot
-            || cache.resources != resources
-            || cache.scale_gvrs != scale_gvrs;
+        let changed =
+            !cache.has_snapshot || cache.resources != resources || cache.scale_gvrs != scale_gvrs;
         cache.etag = root_etag;
         cache.resources = resources;
         cache.scale_gvrs = scale_gvrs;
@@ -532,8 +535,8 @@ fn decode_aggregated_protobuf(body: &[u8]) -> Result<Option<ParsedRoot>, String>
 }
 
 fn decode_aggregated_json(body: &[u8]) -> Result<Option<ParsedRoot>, String> {
-    let val: Value = serde_json::from_slice(body)
-        .map_err(|e| format!("failed to parse discovery JSON: {e}"))?;
+    let val: Value =
+        serde_json::from_slice(body).map_err(|e| format!("failed to parse discovery JSON: {e}"))?;
     let api_version = val.get("apiVersion").and_then(Value::as_str).unwrap_or("");
     let kind = val.get("kind").and_then(Value::as_str).unwrap_or("");
     if api_version != "apidiscovery.k8s.io/v2" || kind != "APIGroupDiscoveryList" {
@@ -901,7 +904,15 @@ mod tests {
                 let gvk = begin_nested(&mut out);
                 put_bytes(&mut out, 3, kind.as_bytes());
                 end_nested(&mut out, gvk);
-                put_bytes(&mut out, 3, if namespaced { b"Namespaced" } else { b"Cluster" });
+                put_bytes(
+                    &mut out,
+                    3,
+                    if namespaced {
+                        b"Namespaced"
+                    } else {
+                        b"Cluster"
+                    },
+                );
                 for verb in ["get", "list", "watch", "delete"] {
                     put_bytes(&mut out, 5, verb.as_bytes());
                 }
@@ -941,7 +952,10 @@ mod tests {
             api_body: encode_test_agg_proto(&[(
                 "",
                 "v1",
-                &[("pods", "Pod", true, false), ("nodes", "Node", false, false)],
+                &[
+                    ("pods", "Pod", true, false),
+                    ("nodes", "Node", false, false),
+                ],
                 "Current",
             )]),
             apis_etag: "\"apis-1\"".to_owned(),

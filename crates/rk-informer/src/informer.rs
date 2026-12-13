@@ -964,7 +964,9 @@ impl<T: ResourceObject> SharedIndexInformer<T> {
         let use_watch_list = match self.inner.config.sync_mode {
             SyncMode::ListWatch => false,
             SyncMode::WatchList => !*watch_list_fallback,
-            SyncMode::WatchListWithFallback => !*watch_list_fallback && client.supports_watch_list(),
+            SyncMode::WatchListWithFallback => {
+                !*watch_list_fallback && client.supports_watch_list()
+            }
         };
         if use_watch_list {
             self.watch_list_sync_step(client, run_gen, watch_list_fallback, backoff, shutdown)

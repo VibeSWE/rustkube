@@ -3889,11 +3889,7 @@ async fn conditional_get_etag_304_and_aggregated_discovery_negotiation() {
     match third {
         ConditionalResponse::Modified { format, body, etag } => {
             assert_eq!(format, ContentFormat::Json);
-            assert!(
-                core::str::from_utf8(&body)
-                    .unwrap()
-                    .contains("example.com")
-            );
+            assert!(core::str::from_utf8(&body).unwrap().contains("example.com"));
             assert_eq!(etag.as_deref(), Some("\"etag-v2\""));
         }
         other => panic!("expected Modified after ETag change, got {other:?}"),

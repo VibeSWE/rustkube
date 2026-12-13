@@ -1068,6 +1068,15 @@ fn mtls_streaming_zstd_three_node_cluster_and_wire_reduction() {
         },
     );
 
+    // Snapshot post-boot rejections: peers bound all listeners up front, so under
+    // heavy disk load nodes 1/2 can time out dialing node 3's kernel accept queue
+    // while node 3 is still opening its WAL. No rejections may occur once the
+    // zstd streams are established or during clean shutdown.
+    let rejected_before: BTreeMap<u64, u64> = transports
+        .iter()
+        .map(|(&id, t)| (id, t.stats().rejected))
+        .collect();
+
     // Write 120 realistic repeated Kubernetes object updates: Leases, Pods, and Nodes.
     // Include forwarded writes through a follower to exercise Forward/ForwardResp too.
     let mut expected: BTreeMap<String, String> = BTreeMap::new();
@@ -1126,9 +1135,15 @@ fn mtls_streaming_zstd_three_node_cluster_and_wire_reduction() {
             rx_red >= 55.0,
             "follower {f} rx reduction {rx_red:.1}% < 55% ({fst:?})"
         );
-        assert_eq!(fst.rejected, 0, "follower {f} had rejections: {fst:?}");
+        assert_eq!(
+            fst.rejected, rejected_before[&f],
+            "follower {f} had rejections during zstd replication: {fst:?}"
+        );
     }
-    assert_eq!(lst.rejected, 0, "leader had rejections: {lst:?}");
+    assert_eq!(
+        lst.rejected, rejected_before[&leader],
+        "leader had rejections during zstd replication: {lst:?}"
+    );
 
     for (_, s) in stores {
         s.shutdown();
@@ -1137,7 +1152,7 @@ fn mtls_streaming_zstd_three_node_cluster_and_wire_reduction() {
         t.shutdown();
         assert_eq!(
             t.stats().rejected,
-            0,
+            rejected_before[&id],
             "replica {id} rejected clean zstd stream close: {:?}",
             t.stats()
         );

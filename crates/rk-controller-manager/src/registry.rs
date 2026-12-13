@@ -226,8 +226,7 @@ pub type ConditionalDiscoveryFuture =
 
 /// Authoritative conditional discovery source supporting `304 Not Modified`
 /// short-circuiting without re-parsing or re-diffing the resource inventory.
-pub type ConditionalDiscoverySource =
-    Arc<dyn Fn() -> ConditionalDiscoveryFuture + Send + Sync>;
+pub type ConditionalDiscoverySource = Arc<dyn Fn() -> ConditionalDiscoveryFuture + Send + Sync>;
 
 /// Hook invoked synchronously by [`ResourceRegistry::register`] (with the
 /// registry write lock held) for every registered resource.
@@ -760,8 +759,7 @@ impl ResourceRegistry {
                     .write()
                     .unwrap_or_else(PoisonError::into_inner);
                 if !st.has_initial_snapshot {
-                    let msg =
-                        "discovery returned NotModified before initial snapshot".to_owned();
+                    let msg = "discovery returned NotModified before initial snapshot".to_owned();
                     st.source_error = Some(msg.clone());
                     return Err(msg);
                 }

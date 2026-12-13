@@ -1419,6 +1419,26 @@ where
         .await
     }
 
+    async fn list_metadata(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &ListOptions,
+    ) -> Result<ListResult<RawObject>, ClientError> {
+        self.run_audited(
+            ctx,
+            "list",
+            &collection.gvr.group,
+            &collection.gvr.resource,
+            "",
+            scope_ns(&collection.namespace),
+            "",
+            200,
+            self.inner.list_metadata(ctx, collection, opts),
+        )
+        .await
+    }
+
     async fn create(
         &self,
         ctx: &RequestContext,
@@ -1682,6 +1702,26 @@ where
             "",
             200,
             self.inner.watch(ctx, collection, opts),
+        )
+        .await
+    }
+
+    async fn watch_metadata(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &WatchOptions,
+    ) -> Result<Self::Watch, ClientError> {
+        self.run_audited(
+            ctx,
+            "watch",
+            &collection.gvr.group,
+            &collection.gvr.resource,
+            "",
+            scope_ns(&collection.namespace),
+            "",
+            200,
+            self.inner.watch_metadata(ctx, collection, opts),
         )
         .await
     }
