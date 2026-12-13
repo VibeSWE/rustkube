@@ -181,17 +181,28 @@ struct State {
     suspects: Option<BTreeSet<String>>,
     /// Resources whose CDI names were already reported.
     cdi_warned: BTreeSet<String>,
-    /// Every resource a plugin registered (checkpointed).
+    /// Every resource seen, including names retained across a failed write.
     registered: BTreeSet<String>,
-    /// `registered` grew but its write failed.
-    dirty: bool,
+    /// Names that cannot back positive Node capacity until the next durable write.
+    unpublished: BTreeSet<String>,
 }
 
 impl State {
+    fn observe(&mut self, name: &str) {
+        if !self.registered.contains(name) {
+            self.unpublished.insert(name.to_owned());
+            self.registered.insert(name.to_owned());
+        }
+    }
+
     fn in_use(&self, resource: &str) -> BTreeSet<String> {
+        self.in_use_except(resource, &BTreeSet::new())
+    }
+
+    fn in_use_except(&self, resource: &str, skip: &BTreeSet<String>) -> BTreeSet<String> {
         self.pods
             .iter()
-            .filter(|(uid, _)| !self.inactive.contains(*uid))
+            .filter(|(uid, _)| !self.inactive.contains(*uid) && !skip.contains(*uid))
             .flat_map(|(_, cs)| cs.values())
             .filter_map(|rs| rs.get(resource))
             .flat_map(|e| e.ids.iter().cloned())
@@ -319,35 +330,101 @@ impl DeviceManager {
         self.lock().in_use(resource).len()
     }
 
+    /// During restart, a completed pod may still hold a checkpoint while
+    /// its worker confirms the stop. Defer only if releasing those holders
+    /// would make the entire request fit. Never give their IDs to a caller.
+    pub(crate) fn waiting_for_devices(
+        &self,
+        pod: &v1::Pod,
+        unreconciled: &BTreeSet<String>,
+    ) -> bool {
+        if pod.spec.host_users == Some(false) || !requests_extended(pod) {
+            return false;
+        }
+        let st = self.lock();
+        if st.suspects.is_some() || st.pods.contains_key(&pod.metadata.uid) {
+            return false;
+        }
+        // Non-restartable init containers release their IDs for reuse.
+        let mut counts = BTreeMap::<String, (usize, usize)>::new();
+        for w in self.wanted(&st, pod) {
+            for (name, n) in w.resources {
+                let (held, peak) = counts.entry(name).or_default();
+                let need = held.saturating_add(n);
+                *peak = (*peak).max(need);
+                if !w.reusable_init {
+                    *held = need;
+                }
+            }
+        }
+        let mut waiting = false;
+        for (name, (_, peak)) in counts {
+            let Some(view) = self.plugins.resource(&name).filter(|r| r.usable) else {
+                return false;
+            };
+            let fits = |busy: BTreeSet<String>| {
+                view.healthy.iter().filter(|id| !busy.contains(*id)).count() >= peak
+            };
+            if !fits(st.in_use(&name)) {
+                if !fits(st.in_use_except(&name, unreconciled)) {
+                    return false;
+                }
+                waiting = true;
+            }
+        }
+        waiting
+    }
+
     /// `(resource, capacity, allocatable)` of every device resource for
     /// `Node.status` (upstream `GetCapacity`): a served resource reports
     /// every listed device, allocatable its healthy ones while the plugin
     /// is usable (none while it is disconnected or unresponsive); one
     /// served before but not now (its plugin gone, or the service stopped
     /// for a runtime that cannot create device nodes) reports `0` / `0`,
-    /// so the scheduler stops placing pods that need it.
+    /// so the scheduler stops placing pods that need it. Checkpoint newly
+    /// observed names before reporting any positive capacity for them.
     #[must_use]
     pub fn node_resources(&self) -> Vec<(String, usize, usize)> {
-        let mut names = self.lock().registered.clone();
-        names.extend(self.plugins.resource_names());
+        // Registration can race the health check. Never append live names
+        // after taking the checkpoint snapshot. A failed write only withholds
+        // newly discovered resources, without withdrawing durable ones.
+        let _retry = self.sync_registered().is_err();
+        let (names, unpublished) = {
+            let st = self.lock();
+            (st.registered.clone(), st.unpublished.clone())
+        };
         names
             .into_iter()
             .filter(|n| is_extended_resource_name(n))
             .map(|n| match self.plugins.resource(&n) {
-                Some(r) => {
+                Some(r) if !unpublished.contains(&n) => {
                     let alloc = if r.usable { r.healthy.len() } else { 0 };
                     (n, r.capacity.max(alloc), alloc)
                 }
-                None => (n, 0, 0),
+                _ => (n, 0, 0),
             })
             .collect()
     }
 
     fn is_device_resource(&self, st: &State, name: &str) -> bool {
         is_extended_resource_name(name)
-            && (st.registered.contains(name)
+            && (st.suspects.is_some()
+                || st.registered.contains(name)
                 || self.plugins.resource(name).is_some()
                 || st.knows(name))
+    }
+
+    /// A pre-bound Pod can bypass scheduling. If registration was never
+    /// persisted, the Node's zero capacity can be the only surviving record
+    /// of a withdrawn resource. Never take ownership of an admin resource.
+    pub(crate) fn unknown_requests<'a>(&self, pod: &'a v1::Pod) -> Vec<&'a str> {
+        let mut unknown = Vec::new();
+        for (name, q) in extended_limits(pod) {
+            if devices_in(q) != Some(0) && !self.is_device_resource(&self.lock(), name) {
+                unknown.push(name.as_str());
+            }
+        }
+        unknown
     }
 
     /// Records every resource the plugins now serve (upstream checkpoints
@@ -362,17 +439,13 @@ impl DeviceManager {
     pub fn sync_registered(&self) -> Result<()> {
         let names = self.plugins.resource_names();
         let mut st = self.lock();
-        let mut grew = st.dirty;
         for n in names {
-            grew |= st.registered.insert(n);
+            st.observe(&n);
         }
-        if !grew || st.suspects.is_some() {
+        if st.unpublished.is_empty() || st.suspects.is_some() {
             return Ok(());
         }
-        st.dirty = true;
-        self.persist(&st)?;
-        st.dirty = false;
-        Ok(())
+        self.persist(&mut st)
     }
 
     fn wanted<'p>(&self, st: &State, pod: &'p v1::Pod) -> Vec<Wanted<'p>> {
@@ -442,11 +515,15 @@ impl DeviceManager {
         }
         let mut st = self.lock();
         let before = st.pods.get(uid).cloned();
+        // A plugin may have appeared between sync_registered and pick.
+        for (_, name, _) in &fresh {
+            st.observe(name);
+        }
         let pod_devs = st.pods.entry(uid.to_owned()).or_default();
         for (c, r, e) in fresh {
             pod_devs.entry(c).or_default().insert(r, e);
         }
-        if let Err(e) = self.persist(&st) {
+        if let Err(e) = self.persist(&mut st) {
             match before {
                 Some(b) => st.pods.insert(uid.to_owned(), b),
                 None => st.pods.remove(uid),
@@ -587,9 +664,11 @@ impl DeviceManager {
         }
     }
 
-    fn persist(&self, st: &State) -> Result<()> {
+    fn persist(&self, st: &mut State) -> Result<()> {
         self.store
-            .store_synced(CHECKPOINT_FILE, encode(&st.pods, &st.registered).as_bytes())
+            .store_synced(CHECKPOINT_FILE, encode(&st.pods, &st.registered).as_bytes())?;
+        st.unpublished.clear();
+        Ok(())
     }
 
     /// The pod's containers are all stopped: its devices are free for other
@@ -640,17 +719,21 @@ impl DeviceManager {
         if st.pods.len() == before && !reopened {
             return Ok(());
         }
-        self.persist(&st)
+        self.persist(&mut st)
     }
 }
 
-fn requests_extended(pod: &v1::Pod) -> bool {
+fn extended_limits(pod: &v1::Pod) -> impl Iterator<Item = (&String, &rk_api_meta::Quantity)> {
     pod.spec
         .init_containers
         .iter()
         .chain(pod.spec.containers.iter().flatten())
         .flat_map(|c| c.resources.limits.iter().flatten())
-        .any(|(name, _)| is_extended_resource_name(name))
+        .filter(|(name, _)| is_extended_resource_name(name))
+}
+
+fn requests_extended(pod: &v1::Pod) -> bool {
+    extended_limits(pod).next().is_some()
 }
 
 /// Device count of a quantity, rounded up like upstream `Quantity.Value()`.
@@ -746,13 +829,16 @@ fn decode(raw: &[u8]) -> Result<Saved> {
             ids,
             resp: unhex(resp).ok_or_else(|| bad("malformed response"))?,
         };
+        // Older allocations can predate the registration record.
+        let resource = field(r)?;
+        saved.registered.insert(resource.clone());
         saved
             .pods
             .entry(field(uid)?)
             .or_default()
             .entry(field(c)?)
             .or_default()
-            .insert(field(r)?, entry);
+            .insert(resource, entry);
     }
     Ok(saved)
 }

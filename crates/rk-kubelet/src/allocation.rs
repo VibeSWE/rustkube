@@ -1156,6 +1156,14 @@ impl AllocationManager {
     /// [`AdmitError::Rejected`] when quantities are invalid or do not fit;
     /// [`AdmitError::Persist`] when the checkpoint cannot be written.
     pub fn add_pod(&self, pod: &Arc<PodObj>) -> std::result::Result<PodAlloc, AdmitError> {
+        self.add_pod_with_devices(pod, None)
+    }
+
+    pub(crate) fn add_pod_with_devices(
+        &self,
+        pod: &Arc<PodObj>,
+        devices: Option<&crate::devices::DeviceManager>,
+    ) -> std::result::Result<PodAlloc, AdmitError> {
         let uid = pod.metadata.uid.as_str();
         let mut st = self.lock();
         // A slow initial LIST must not consume the window before any pod
@@ -1163,6 +1171,18 @@ impl AllocationManager {
         if !st.unreconciled.is_empty() {
             st.reconcile_until
                 .get_or_insert_with(|| tokio::time::Instant::now() + RECONCILE_GRACE);
+        }
+        // RC15-01: use the same bounded restart window as CPU and ports.
+        // Check before committing any fit reservation or calling Allocate.
+        // A crash can also leave a fit checkpoint without device allocations.
+        if Self::reconciling(&st, uid)
+            && devices.is_some_and(|dm| dm.waiting_for_devices(pod, &st.unreconciled))
+        {
+            self.deferred_admissions.fetch_add(1, Ordering::Relaxed);
+            return Err(AdmitError::Deferred(Rejection {
+                reason: crate::devices::REASON_UNEXPECTED_ADMISSION.to_owned(),
+                message: "waiting for restored device allocations".to_owned(),
+            }));
         }
         if let Some(alloc) = st.allocated.get(uid).cloned() {
             let pod_alloc = st.pod_allocated.get(uid).cloned();

@@ -1391,10 +1391,11 @@ async fn sweep_orphans<E: KubeletEnv>(
                 // release the orphan's allocation and user-ID range WHILE
                 // still holding the reap claim, so no concurrent worker can
                 // race the release.
+                // Free devices before ending this orphan's admission deferral.
+                let dev_ok = sh.release_devices(uid);
                 let alloc_ok = sh.alloc.remove_pod(uid).is_ok();
                 let userns_ok = sh.userns.release(uid).is_ok();
                 let ev_ok = sh.eviction_ckpt.release(uid).is_ok();
-                let dev_ok = sh.release_devices(uid);
                 drop(claim);
                 released_any = true;
                 if alloc_ok && userns_ok && ev_ok && dev_ok {

@@ -971,7 +971,10 @@ impl<E: KubeletEnv> Worker<E> {
     /// that fits but fails `AppArmor` admission never counts against other
     /// pods: its allocation is deactivated here.
     fn admit_fit_and_apparmor(&self) -> std::result::Result<PodAlloc, AdmitError> {
-        let alloc = self.sh.alloc.add_pod(&self.api_pod)?;
+        let alloc = self
+            .sh
+            .alloc
+            .add_pod_with_devices(&self.api_pod, self.sh.devices.as_ref())?;
         match crate::apparmor::admit(&self.api_pod, self.sh.apparmor_host) {
             Ok(()) => Ok(alloc),
             Err((reason, message)) => {
@@ -991,6 +994,31 @@ impl<E: KubeletEnv> Worker<E> {
         let Some(dm) = &self.sh.devices else {
             return Ok(());
         };
+        let unknown = dm.unknown_requests(&self.api_pod);
+        if !unknown.is_empty() {
+            let node = Box::pin(self.sh.deps.client.get_typed::<crate::api::NodeObj>(
+                &self.sh.ctx,
+                NamespaceScope::Cluster,
+                &self.sh.config.node_name,
+                &GetOptions::default(),
+            ))
+            .await
+            .map_err(|e| AdmitError::Persist(format!("read node device capacity: {e}")))?;
+            if let Some(name) = unknown.into_iter().find(|name| {
+                node.0
+                    .status
+                    .allocatable
+                    .as_ref()
+                    .and_then(|m| m.get(*name))
+                    .is_some_and(|q| q.as_milli_i64() == Some(0))
+            }) {
+                self.sh.alloc.deactivate(&self.uid);
+                return Err(AdmitError::Rejected(crate::allocation::Rejection {
+                    reason: crate::devices::REASON_UNEXPECTED_ADMISSION.to_owned(),
+                    message: format!("node reports no allocatable {name}"),
+                }));
+            }
+        }
         match Box::pin(dm.allocate_pod(&self.api_pod)).await {
             Ok(()) => Ok(()),
             Err(crate::devices::DeviceAdmitError::Rejected(reason, message)) => {
@@ -5706,10 +5734,11 @@ impl<E: KubeletEnv> Worker<E> {
         // scheduler, which stops counting it once its terminal phase is
         // published (below, or already by the sync that saw its containers
         // exit). Its allocation is released by `remove_pod` after cleanup.
-        self.sh.alloc.deactivate(&self.uid);
         if let Some(d) = &self.sh.devices {
             d.deactivate(&self.uid);
         }
+        // Only clear the restart deferral once stopped devices are free.
+        self.sh.alloc.deactivate(&self.uid);
         let rt = Arc::clone(&self.sh.deps.runtime);
         match rt.list_containers(Some(&self.uid)).await {
             Ok(list) => {

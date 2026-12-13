@@ -356,3 +356,147 @@ async fn a_node_that_turned_device_plugins_off_stops_advertising_them() {
     })
     .await;
 }
+
+/// RC15-01: isolate device admission from CPU and Pod slot pressure.
+async fn replacement_after_restart(pending_cleanup: bool, timeout: bool) {
+    use rk_kubelet::fake::ContainerScript;
+    let plugin = Plugin::new(&["g0"]);
+    let mut h = Harness::start_with(with_plugin(&plugin)).await;
+    h.rt.script(
+        "app",
+        ContainerScript::exits_after(Duration::from_secs(5), 0),
+    );
+    let mut job = pod("job", vec![gpu_app()]);
+    job.spec.restart_policy = "Never".to_owned();
+    let uid = h.create_pod(&job).metadata.uid;
+    h.vols.fail_teardowns_of(&uid, pending_cleanup);
+    wait_until("job succeeded", Duration::from_secs(60), || {
+        h.pod("job").is_some_and(|p| p.status.phase == "Succeeded")
+    })
+    .await;
+    wait_until("job stopped", Duration::from_secs(60), || {
+        if pending_cleanup {
+            h.rt.sandbox_ready(&uid) == Some(false)
+        } else {
+            h.kubelet.allocation().allocated(&uid).is_none()
+        }
+    })
+    .await;
+    assert_eq!(plugin.allocs.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        h.kubelet.allocation().allocated(&uid).is_some(),
+        pending_cleanup
+    );
+    h.kubelet.shutdown().await;
+    h.rt.fail_container_listing_of(&uid, pending_cleanup);
+    let mut replacement = gpu_app();
+    replacement.name = "replacement".to_owned();
+    let next_uid = h
+        .create_pod(&pod("next", vec![replacement.clone()]))
+        .metadata
+        .uid;
+    h.restart_kubelet().await;
+    tokio::time::sleep(Duration::from_secs(20)).await;
+    if pending_cleanup {
+        assert!(h.kubelet.allocation().deferred_admissions() > 0);
+        assert!(h.kubelet.allocation().allocated(&next_uid).is_none());
+        assert!(h.containers_named(&next_uid, "replacement").is_empty());
+        assert_eq!(plugin.allocs.load(Ordering::SeqCst), 1);
+        assert_ne!(h.pod("next").expect("waiting").status.phase, "Failed");
+    }
+    if timeout {
+        wait_until(
+            "deferral expires",
+            rk_kubelet::allocation::RECONCILE_GRACE,
+            || {
+                h.pod("next")
+                    .is_some_and(|p| p.status.reason == "UnexpectedAdmissionError")
+            },
+        )
+        .await;
+        assert_eq!(plugin.allocs.load(Ordering::SeqCst), 1);
+    }
+    h.rt.fail_container_listing_of(&uid, false);
+    if !timeout {
+        wait_until("original replacement runs", Duration::from_secs(60), || {
+            h.pod("next")
+                .is_some_and(|p| p.metadata.uid == next_uid && p.status.phase == "Running")
+        })
+        .await;
+        // Only stop confirmation matters. Volume cleanup can still be pending.
+        assert_eq!(plugin.allocs.load(Ordering::SeqCst), 2);
+        let c = h
+            .containers_named(&next_uid, "replacement")
+            .pop()
+            .expect("replacement");
+        assert_eq!(
+            h.rt.container_config(&c.id).expect("config").devices.len(),
+            1
+        );
+    }
+    h.vols.fail_teardowns_of(&uid, false);
+    h.kubelet.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rc15_replacement_pending() {
+    replacement_after_restart(true, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rc15_replacement_clean_control() {
+    replacement_after_restart(false, false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rc15_unconfirmed_device_holder_has_bounded_grace() {
+    replacement_after_restart(true, true).await;
+}
+
+/// RC15-02: interrupt the first registration checkpoint only. On reboot
+/// the plugin service is enabled but the plugin has yet to re-register.
+async fn registration_after_restart(fail: bool) {
+    use rk_kubelet::devices::CHECKPOINT_FILE;
+    let plugin = Plugin::new(&["g0", "g1"]);
+    let cfg = with_plugin(&plugin);
+    let store = cfg.checkpoints.clone().expect("checkpoints");
+    let mut h = Harness::build(cfg);
+    h.rt.set_device_mappings(false);
+    h.kubelet.start().await.expect("start");
+    store.set_fail_writes(fail);
+    h.rt.set_device_mappings(true);
+    wait_until("plugin up", Duration::from_secs(60), || running(&plugin)).await;
+    tokio::time::sleep(h.config.node_status_update_frequency * 3).await;
+    assert_eq!(node_gpus(&h), gpus(if fail { 0 } else { 2 }));
+    h.kubelet.shutdown().await;
+    store.set_fail_writes(false);
+    let persisted = store.load(CHECKPOINT_FILE).expect("checkpoint").is_some();
+    assert_eq!(persisted, !fail);
+    let dir = tempfile::tempdir().expect("dir");
+    h.config.device_plugins = Some(DevicePluginsHandle::serve_dir(dir.path()));
+    h.restart_kubelet().await;
+    tokio::time::sleep(h.config.node_status_update_frequency * 3).await;
+    assert!(h.kubelet.last_published_ready());
+    assert_eq!(node_gpus(&h), gpus(0));
+    // The harness binds directly, even when scheduling would refuse.
+    let uid = h.create_pod(&pod("missing", vec![gpu_app()])).metadata.uid;
+    wait_until("rejected", Duration::from_secs(30), || {
+        h.pod("missing").is_some_and(|p| {
+            p.status.phase == "Failed" && p.status.reason == "UnexpectedAdmissionError"
+        })
+    })
+    .await;
+    assert!(h.containers_named(&uid, "app").is_empty());
+    assert!(h.ops_matching("create app#").is_empty());
+    h.kubelet.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rc15_registration_failed_checkpoint() {
+    registration_after_restart(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rc15_registration_persisted_control() {
+    registration_after_restart(false).await;
+}
