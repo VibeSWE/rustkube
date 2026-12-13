@@ -1,0 +1,63 @@
+name: RC15 device registration after crash
+on:
+  push:
+    branches: ["t3/rc15-checkpoint-crash"]
+permissions:
+  contents: read
+  actions: read
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 18
+    strategy:
+      fail-fast: false
+      matrix:
+        outcome: [persisted, failed]
+    env:
+      RC_ID: rc15
+      RC_COMMIT: ccabe9207d1c803d7e098c33d233058f0798a095
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: wf
+          persist-credentials: false
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RC_COMMIT }}
+          path: rc
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: rk-ha-bin-d9003763d9d25e0a46673ed05431bd02cda6f182
+          run-id: 49129566309
+          github-token: ${{ github.token }}
+      - name: Stage multicall bin dir + private manifest
+        run: |
+          set -euo pipefail
+          B=$RUNNER_TEMP/bin; RCD=$RUNNER_TEMP/rk-rc/$RC_ID
+          mkdir -p "$RCD" && chmod 0700 "$RUNNER_TEMP/rk-rc" "$RCD"
+          tar -C "$RUNNER_TEMP" -xJf rk-bin.tar.xz
+          test "$(git -C rc rev-parse HEAD)" = "$RC_COMMIT"
+          test -z "$(git -C rc status --porcelain)"
+          install -m 0600 wf/.github/rc-gates/manifest.json "$RCD/manifest.json"
+          python3 -I rc/tools/release-candidate/rc.py verify --rc "$RCD/manifest.json" --bin-dir "$B" --commit "$RC_COMMIT"
+          echo "B=$B" >> "$GITHUB_ENV"; echo "RCD=$RCD" >> "$GITHUB_ENV"; mkdir -p out
+      - name: Venue
+        run: |
+          set -euo pipefail
+          sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq containernetworking-plugins busybox-static >/dev/null
+          sudo swapoff -a
+          br=$(dpkg -L containernetworking-plugins | grep -E '/bridge$' | head -1); [ -n "$br" ]
+          echo "CNI_BIN_DIR=$(dirname "$br")" >> "$GITHUB_ENV"
+          python3 -m venv "$RUNNER_TEMP/dpvenv"
+          "$RUNNER_TEMP/dpvenv/bin/pip" install -q --only-binary=:all: \
+            grpcio==1.76.0 grpcio-tools==1.76.0 protobuf==6.33.6
+          "$RUNNER_TEMP/dpvenv/bin/pip" freeze
+      - name: Test restart with a late plugin
+        env:
+          CASE: ${{ matrix.outcome }}
+        run: |
+          sudo env GITHUB_ACTIONS=true python3 -I wf/tools/f300-device-plugin-e2e/restart_check.py \
+            --bin "$B/rustkube" --cni-bin-dir "$CNI_BIN_DIR" --plugin-python "$RUNNER_TEMP/dpvenv/bin/python" --case "$CASE"

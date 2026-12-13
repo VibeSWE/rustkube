@@ -1,0 +1,46 @@
+{
+  "binaries": {
+    "rk-shadow-mirror": {
+      "bin": "rk-shadow-mirror",
+      "package": "rk-shadow-mirror",
+      "sha256": "4462015159e9c1b3991994f248ad91c71f66b2082aabe366f26724e2714c2122",
+      "size_bytes": 3426624
+    },
+    "rustkube": {
+      "bin": "rustkube",
+      "package": "rustkube",
+      "sha256": "4d37f2c02d3739284a818b077412d5e4fd3068c89ce2948cb48c597cd4e9a45e",
+      "size_bytes": 56921120
+    }
+  },
+  "branch": "t3/wave5-batch",
+  "builder": "colab",
+  "cargo_profile": {
+    "codegen_units": 1,
+    "lto": "fat",
+    "opt_level": "s",
+    "panic": "abort",
+    "strip": "symbols"
+  },
+  "commit": "ccabe9207d1c803d7e098c33d233058f0798a095",
+  "created_at": "2026-12-13T15:44:03Z",
+  "multicall_aliases": [
+    "rustkube-server-single",
+    "rustkube-anchor",
+    "rustkube-rt",
+    "rustkube-launch"
+  ],
+  "profile": "release",
+  "rc_id": "rc15",
+  "results_file": "results.jsonl",
+  "schema": 1,
+  "workspace_tests": {
+    "allowed_reds": [],
+    "commit": "ccabe9207d1c803d7e098c33d233058f0798a095",
+    "failed": 0,
+    "finished_utc": "2026-12-13T15:06:00Z",
+    "junit_sha256": "59954603bf67b41770a7a849a0a7a4eb2f0047b1feb15adecabf9177e007722f",
+    "runner_euid": 1001,
+    "tests": 8983
+  }
+}
