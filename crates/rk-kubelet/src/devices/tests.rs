@@ -311,6 +311,7 @@ async fn a_registered_resource_without_its_plugin_has_no_devices() {
     let plugins: Arc<dyn DevicePlugins> = Fake::with(&["g0"]);
     let closed = DeviceManager::new(plugins, Arc::clone(&store), ["old".to_owned()]);
     closed.sync_registered().unwrap();
+    assert_eq!(closed.node_resources(), [(GPU.to_owned(), 0, 0)]);
     assert_eq!(store.load(CHECKPOINT_FILE).unwrap().unwrap(), b"v9\n");
 }
 
@@ -364,4 +365,103 @@ fn checkpoint_records_round_trip_any_bytes() {
     assert_eq!(saved.registered, registered);
     assert!(decode(b"v1\nB\t\t\t\t\t\n").is_err());
     assert!(decode(b"").is_err());
+}
+
+#[test]
+fn a_late_registration_needs_a_durable_name_before_publication() {
+    let f = Fake::with(&["g0"]);
+    let store = Arc::new(CheckpointDir::in_memory());
+    let m = mgr(&f, &store);
+    m.sync_registered().unwrap();
+    // Registration between the health check and Node status calculation.
+    let late = "vendor.example/late";
+    let resource = f.resource(GPU).unwrap();
+    f.resources
+        .lock()
+        .unwrap()
+        .insert(late.to_owned(), resource);
+    store.set_fail_writes(true);
+    assert_eq!(
+        m.node_resources(),
+        [(GPU.to_owned(), 1, 1), (late.to_owned(), 0, 0)]
+    );
+    assert!(!mgr(&f, &store).lock().registered.contains(late));
+    store.set_fail_writes(false);
+    assert_eq!(
+        m.node_resources(),
+        [(GPU.to_owned(), 1, 1), (late.to_owned(), 1, 1)]
+    );
+    f.resources.lock().unwrap().clear();
+    assert_eq!(
+        mgr(&f, &store).node_resources(),
+        [(GPU.to_owned(), 0, 0), (late.to_owned(), 0, 0)]
+    );
+}
+
+#[tokio::test]
+async fn restored_device_deferral_requires_enough_healthy_reclaimable_ids() {
+    let f = Fake::with(&["g0", "g1"]);
+    let store = Arc::new(CheckpointDir::in_memory());
+    let m = mgr(&f, &store);
+    for uid in ["active", "done"] {
+        m.allocate_pod(&pod(uid, vec![], vec![ctr("a", "1")]))
+            .await
+            .unwrap();
+    }
+    let restored = mgr(&f, &store);
+    let waiting = BTreeSet::from(["done".to_owned()]);
+    let replacement = pod("new", vec![ctr("init", "1")], vec![ctr("a", "1")]);
+    assert!(restored.waiting_for_devices(&replacement, &waiting));
+    assert!(!restored.waiting_for_devices(&replacement, &BTreeSet::new()));
+    assert!(!restored.waiting_for_devices(
+        &pod("new", vec![], vec![ctr("a", "1"), ctr("b", "1")]),
+        &waiting
+    ));
+    f.edit(|r| r.healthy.retain(|id| id == "g0"));
+    assert!(!restored.waiting_for_devices(&replacement, &waiting));
+    assert_eq!(f.allocs.load(Ordering::SeqCst), 2);
+}
+
+#[tokio::test]
+async fn restart_between_fit_and_device_checkpoints_preserves_the_fit() {
+    use crate::allocation::{AdmitError, AllocationManager};
+    use crate::api::Typed;
+    let f = Fake::with(&["g0"]);
+    let store = Arc::new(CheckpointDir::in_memory());
+    let res = crate::KubeletConfig::new("node").resources;
+    let owner = Arc::new(Typed(pod("old", vec![], vec![ctr("a", "1")])));
+    let new = Arc::new(Typed(pod("new", vec![], vec![ctr("a", "1")])));
+    let before = AllocationManager::new(&res, store.clone()).unwrap();
+    before.add_pod(&owner).unwrap();
+    let devices = mgr(&f, &store);
+    devices.allocate_pod(&owner).await.unwrap();
+    devices.deactivate("old");
+    before.deactivate("old");
+    before.add_pod(&new).unwrap();
+    // Restart before allocating the replacement's device.
+    let after = AllocationManager::new(&res, store.clone()).unwrap();
+    let restored = mgr(&f, &store);
+    assert!(matches!(
+        after.add_pod_with_devices(&new, Some(&restored)),
+        Err(AdmitError::Deferred(_))
+    ));
+    assert!(after.allocated("new").is_some());
+    restored.deactivate("old");
+    after.deactivate("old");
+    after.add_pod_with_devices(&new, Some(&restored)).unwrap();
+    restored.allocate_pod(&new).await.unwrap();
+    assert_eq!(ids(&restored, "new", "a"), ["g0"]);
+}
+
+#[tokio::test]
+async fn unreadable_checkpoint_cannot_turn_missing_devices_into_empty_options() {
+    let f = Fake::default();
+    let store = Arc::new(CheckpointDir::in_memory());
+    store.store(CHECKPOINT_FILE, b"v9\n").unwrap();
+    let m = DeviceManager::new(Arc::new(f), store, ["old".to_owned()]);
+    let old = pod("old", vec![], vec![ctr("c", "1")]);
+    m.allocate_pod(&old).await.unwrap();
+    assert!(m.run_options(&old, &ctr("c", "1")).await.is_err());
+    let next = pod("new", vec![], vec![ctr("c", "1")]);
+    assert!(rejection(m.allocate_pod(&next).await).contains("unknown"));
 }
