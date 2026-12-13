@@ -1,0 +1,28 @@
+name: RC15 kubelet restart checks
+on:
+  push:
+    branches: ["t3/rc15-device-restart-evidence"]
+permissions:
+  contents: read
+jobs:
+  checks:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    env:
+      CARGO_INCREMENTAL: '0'
+      CARGO_PROFILE_TEST_DEBUG: '0'
+      CARGO_BUILD_JOBS: '3'
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Confirm original runtime and kubelet sources
+        run: |
+          test "$(git rev-parse HEAD^)" = ccabe9207d1c803d7e098c33d233058f0798a095
+          git diff --exit-code HEAD^ HEAD -- . ':(exclude).github/workflows/rc15-devices.yml' ':(exclude)crates/rk-kubelet/tests/suite/devices.rs'
+          rustup toolchain install 1.100.1 --profile minimal --no-self-update
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq protobuf-compiler
+      - name: Check restart behavior and matched controls
+        run: cargo +1.100.1 test --locked -p rk-kubelet --test suite -- devices::rc15_ --test-threads=1 --nocapture
