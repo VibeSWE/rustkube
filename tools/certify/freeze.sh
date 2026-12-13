@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# Snapshot the exact packaged amd64 release while the build toolchain is available.
+# Run at the source checkout root. Neither this nor either cluster builds binaries.
+set -euo pipefail
+manifest=${1:?RC manifest}
+package=${2:?package directory}
+version=${3:?product version}
+out=${4:?new candidate directory}
+sha=$(git rev-parse HEAD)
+id=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1]))["rc_id"])' "$manifest")
+[[ "$id" =~ ^[a-z0-9._-]+-x86_64-unknown-linux-gnu$ ]] || { echo "Expected a Linux amd64 GNU package" >&2; exit 2; }
+mkdir "$out"
+cp "$manifest" "$out/manifest.json"
+cp "$package"/{package.json,SHA256SUMS} "$package/rustkube-$id".{tar.gz,cdx.json} "$out/"
+git show "$sha:conformance/ledger.toml" > "$out/ledger.toml"
+{
+    echo "commit=$sha"
+    echo "profile=release"
+    echo "product_version=$version"
+    if [[ -n "${5:-}" ]]; then echo "release_tag=$5"; fi
+    echo "tarball_sha256=$(sha256sum "$out/rustkube-$id.tar.gz" | cut -d' ' -f1)"
+    echo "rustc=$(rustc -V)"
+    echo "cargo=$(cargo -V)"
+    echo "command=CARGO_BUILD_TARGET=x86_64-unknown-linux-gnu RUSTKUBE_TARGET_CPU=portable RUSTKUBE_USE_LLD=0 scripts/build-release.sh --bin rustkube --bin rk-shadow-mirror"
+} > "$out/BUILDINFO.txt"

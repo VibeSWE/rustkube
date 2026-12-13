@@ -198,17 +198,19 @@ jobs:
           cargo clippy --locked -p rk-raft-spike --all-targets -- -D warnings
           cargo test --locked -p rk-raft-spike
 
-      - name: Pre-compile privileged test binaries as runner user
-        run: cargo test --locked --no-run -p rk-cni --test cni_e2e -p rk-mount -p rk-projected
-
       - name: Run privileged CNI e2e tests (rk-cni)
+        # Keep the bridge and both veth peers away from host link managers.
+        # A MAC change between ADD and CHECK must still fail the restart test.
+        # Run fixtures serially so a concurrent fork cannot inherit a writable plugin file.
         run: |
-          sudo -E env \
-            "PATH=$PATH" \
-            "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" \
-            "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" \
-            RK_CNI_REQUIRE_E2E=1 \
-            cargo test --locked -p rk-cni --test cni_e2e
+          set -euo pipefail
+          test_bin=$(cargo test --locked --no-run -p rk-cni --test cni_e2e --message-format=json-render-diagnostics \
+            | jq -er 'select(.reason == "compiler-artifact" and .target.name == "cni_e2e") | .executable')
+          sudo env RK_CNI_REQUIRE_E2E=1 unshare --net --mount --propagation private \
+            bash -ec 'mount -t sysfs sysfs /sys; ip link set lo up; exec "$1" --test-threads=1' _ "$test_bin"
+
+      - name: Pre-compile mount and projected volume tests as runner user
+        run: cargo test --locked --no-run -p rk-mount -p rk-projected
 
       - name: Run privileged mount & projected volume tests (rk-mount, rk-projected)
         run: |
