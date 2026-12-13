@@ -3493,3 +3493,232 @@ async fn r8_p1_3_relist_restoring_uid_at_equal_rv_updates_store_and_emits_modifi
     shut.shutdown();
     run_task.await.unwrap().expect("clean shutdown");
 }
+
+#[tokio::test]
+async fn relist_incremental_soa_tracks_selectors_turnover_and_shrink() {
+    let mock = MockClient::new();
+    let ctx = RequestContext::new(Identity::apiserver());
+
+    // Initial state: mixed namespaces, labels, and a pod with empty metadata.namespace
+    // (which canonicalizes to "default").
+    let keep = TestPod::new("default", "keep", "1")
+        .with_uid("uid-keep")
+        .with_label("app", "stable");
+    let status_mod = TestPod::new("default", "status-mod", "2")
+        .with_uid("uid-status")
+        .with_label("app", "web");
+    let label_mod = TestPod::new("kube-system", "label-mod", "3")
+        .with_uid("uid-label")
+        .with_label("app", "old-tier");
+    let reborn = TestPod::new("default", "reborn", "4")
+        .with_uid("uid-reborn-1")
+        .with_label("app", "before-uid");
+    let gone = TestPod::new("kube-system", "gone", "5")
+        .with_uid("uid-gone")
+        .with_label("app", "ephemeral");
+    let mut implicit_default = TestPod::new("", "implicit-ns", "6")
+        .with_uid("uid-implicit")
+        .with_label("app", "implicit");
+    implicit_default.meta.namespace.clear();
+
+    keep.seed_into(&mock);
+    status_mod.seed_into(&mock);
+    label_mod.seed_into(&mock);
+    reborn.seed_into(&mock);
+    gone.seed_into(&mock);
+    mock.seed_object(
+        &ObjectRef::namespaced(TestPod::gvr(), "default", "implicit-ns"),
+        implicit_default.to_raw(),
+    )
+    .expect("seed implicit-ns");
+
+    let (w1_tx, w1_rx) = MockWatchStream::pair();
+    let (w2_tx, w2_rx) = MockWatchStream::pair();
+    let (w3_tx, w3_rx) = MockWatchStream::pair();
+    let (w4_tx, w4_rx) = MockWatchStream::pair();
+    let (_w5_tx, w5_rx) = MockWatchStream::pair();
+    mock.enqueue_watch(w1_rx);
+    mock.enqueue_watch(w2_rx);
+    mock.enqueue_watch(w3_rx);
+    mock.enqueue_watch(w4_rx);
+    mock.enqueue_watch(w5_rx);
+
+    let (cfg, _clock) = fast_config();
+    let informer = SharedIndexInformer::<TestPod>::new(cfg).expect("informer");
+    let lister = informer.lister();
+
+    let shut = ShutdownController::new();
+    let run_task = {
+        let inf = informer.clone();
+        let client = mock.clone();
+        let sig = shut.signal();
+        tokio::spawn(async move { inf.run(&client, sig).await })
+    };
+
+    informer.wait_for_sync().await.expect("initial sync");
+    let keep_before = lister.get("default", "keep").expect("keep before");
+    assert_eq!(
+        lister
+            .list_namespace_by_selector("default", &LabelSelector::parse("app=implicit").unwrap())
+            .len(),
+        1
+    );
+
+    // Relist #1: exercise every delta kind simultaneously.
+    mock.delete(&ctx, &gone.obj_ref(), &DeleteOptions::default())
+        .await
+        .expect("delete gone");
+    mock.delete(
+        &ctx,
+        &ObjectRef::namespaced(TestPod::gvr(), "default", "implicit-ns"),
+        &DeleteOptions::default(),
+    )
+    .await
+    .expect("delete implicit-ns");
+    TestPod::new("default", "status-mod", "20")
+        .with_uid("uid-status")
+        .with_label("app", "web")
+        .with_phase("Running")
+        .seed_into(&mock);
+    TestPod::new("kube-system", "label-mod", "21")
+        .with_uid("uid-label")
+        .with_label("app", "new-tier")
+        .seed_into(&mock);
+    TestPod::new("default", "reborn", "22")
+        .with_uid("uid-reborn-2")
+        .with_label("app", "after-uid")
+        .seed_into(&mock);
+    TestPod::new("kube-system", "fresh", "23")
+        .with_uid("uid-fresh")
+        .with_label("app", "web")
+        .seed_into(&mock);
+
+    let relist1_target = lister.relist_generation() + 1;
+    w1_tx.push_event(ClientWatchEvent::error(Status::expired("relist 1")));
+    for _ in 0..500 {
+        if lister.relist_generation() >= relist1_target {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(lister.relist_generation(), relist1_target);
+
+    // Unchanged pointer identity preserved and every selector view matches exactly.
+    assert!(Arc::ptr_eq(
+        &keep_before,
+        &lister.get("default", "keep").expect("keep after")
+    ));
+    let names_for = |expr: &str| -> Vec<(String, String)> {
+        lister
+            .list_by_selector(&LabelSelector::parse(expr).unwrap())
+            .into_iter()
+            .map(|p| (p.meta.namespace.clone(), p.meta.name.clone()))
+            .collect()
+    };
+    assert_eq!(
+        names_for("app=stable"),
+        vec![("default".to_owned(), "keep".to_owned())]
+    );
+    assert_eq!(
+        names_for("app=web"),
+        vec![
+            ("default".to_owned(), "status-mod".to_owned()),
+            ("kube-system".to_owned(), "fresh".to_owned()),
+        ]
+    );
+    assert!(names_for("app=old-tier").is_empty());
+    assert_eq!(
+        names_for("app=new-tier"),
+        vec![("kube-system".to_owned(), "label-mod".to_owned())]
+    );
+    assert!(names_for("app=before-uid").is_empty());
+    assert_eq!(
+        names_for("app=after-uid"),
+        vec![("default".to_owned(), "reborn".to_owned())]
+    );
+    assert!(names_for("app=ephemeral").is_empty());
+    assert!(names_for("app=implicit").is_empty());
+
+    // Relist #2: full 100% key turnover into 512 brand-new pods.
+    for (ns, name) in [
+        ("default", "keep"),
+        ("default", "status-mod"),
+        ("kube-system", "label-mod"),
+        ("default", "reborn"),
+        ("kube-system", "fresh"),
+    ] {
+        mock.delete(
+            &ctx,
+            &ObjectRef::namespaced(TestPod::gvr(), ns, name),
+            &DeleteOptions::default(),
+        )
+        .await
+        .expect("delete old seed");
+    }
+    for i in 0..512usize {
+        TestPod::new("default", &format!("turn-{i:04}"), &(100 + i).to_string())
+            .with_label("wave", "two")
+            .seed_into(&mock);
+    }
+    let relist2_target = lister.relist_generation() + 1;
+    w2_tx.push_event(ClientWatchEvent::error(Status::expired("relist 2")));
+    for _ in 0..500 {
+        if lister.relist_generation() >= relist2_target {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(lister.relist_generation(), relist2_target);
+    assert_eq!(
+        lister
+            .list_by_selector(&LabelSelector::parse("wave=two").unwrap())
+            .len(),
+        512
+    );
+    assert!(names_for("app=web").is_empty());
+    let stats_at_peak = informer.stats();
+    assert!(
+        stats_at_peak.soa_live_symbols <= 600,
+        "full turnover should sweep old symbols, got {}",
+        stats_at_peak.soa_live_symbols
+    );
+
+    // Neither individual relist drops more than 4x. Together they must
+    // release the row storage allocated at the 512-object peak.
+    for (tx, start, end) in [(w3_tx, 128, 512), (w4_tx, 32, 128)] {
+        for i in start..end {
+            mock.delete(
+                &ctx,
+                &ObjectRef::namespaced(TestPod::gvr(), "default", format!("turn-{i:04}")),
+                &DeleteOptions::default(),
+            )
+            .await
+            .expect("delete shrink");
+        }
+        let target = lister.relist_generation() + 1;
+        tx.push_event(ClientWatchEvent::error(Status::expired("shrink")));
+        for _ in 0..500 {
+            if lister.relist_generation() >= target {
+                break;
+            }
+            tokio::task::yield_now().await;
+        }
+        assert_eq!(lister.relist_generation(), target);
+        assert_eq!(
+            lister
+                .list_by_selector(&LabelSelector::parse("wave=two").unwrap())
+                .len(),
+            start
+        );
+    }
+    let stats_after_shrink = informer.stats();
+    assert!(
+        stats_after_shrink.soa_memory_bytes < stats_at_peak.soa_memory_bytes / 2,
+        "expected SoA memory to shrink on 512 -> 128 -> 32 relists: before={}, after={}",
+        stats_at_peak.soa_memory_bytes,
+        stats_after_shrink.soa_memory_bytes
+    );
+
+    shut.shutdown();
+    run_task.await.unwrap().expect("clean shutdown");
+}

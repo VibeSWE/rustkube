@@ -386,7 +386,7 @@ async fn relist_no_index_bytes_probe() {
     shutdown.shutdown();
     handle.await.unwrap().unwrap();
     drop(w2_tx);
-    const RELIST_NO_INDEX_BYTES_BUDGET: usize = 2_457_838;
+    const RELIST_NO_INDEX_BYTES_BUDGET: usize = 2_252_654;
     assert!(
         n <= RELIST_NO_INDEX_BYTES_BUDGET,
         "RELIST_NO_INDEX_BYTES measured {n}"
@@ -436,4 +436,108 @@ async fn selector_list_allocs_probe() {
         n <= SELECTOR_LIST_ALLOCS_BUDGET,
         "SELECTOR_LIST_ALLOCS measured {n}"
     );
+}
+
+async fn wait_relist_generation(lister: &Lister<TestPod>, target: u64) {
+    for _ in 0..1_000_000 {
+        if lister.relist_generation() >= target {
+            return;
+        }
+        tokio::task::yield_now().await;
+    }
+    panic!("relist generation never reached {target}");
+}
+
+/// Self-calibrating allocation test: a steady-state `410 Gone` relist of `N`
+/// status-modified (or unchanged) pods updates `SoaMetaIndex` incrementally
+/// instead of tearing down and rebuilding `HotMetaTable` + `SymbolTable`,
+/// allocating significantly fewer bytes than populating the same `N` pods from
+/// an empty cache.
+#[tokio::test]
+async fn relist_incremental_soa_avoids_full_rebuild_allocations() {
+    const N: usize = 1000;
+    let mock = MockClient::new();
+    let (w1_tx, w1_rx) = MockWatchStream::pair();
+    let (w2_tx, w2_rx) = MockWatchStream::pair();
+    let (w3_tx, w3_rx) = MockWatchStream::pair();
+    let (w4_tx, w4_rx) = MockWatchStream::pair();
+    mock.enqueue_watch(w1_rx);
+    mock.enqueue_watch(w2_rx);
+    mock.enqueue_watch(w3_rx);
+    mock.enqueue_watch(w4_rx);
+
+    let clock = ManualClock::instant();
+    let cfg = InformerConfig::new()
+        .with_clock(InformerClock::Manual(Arc::clone(&clock)))
+        .with_backoff(BackoffConfig {
+            initial: Duration::from_millis(1),
+            max: Duration::from_millis(4),
+            multiplier_x100: 200,
+            jitter_percent: 0,
+            seed: 7,
+        });
+    let informer = SharedIndexInformer::<TestPod>::new(cfg).unwrap();
+    let lister = informer.lister();
+
+    let shutdown = ShutdownController::new();
+    let run_inf = informer.clone();
+    let run_client = mock.clone();
+    let run_sig = shutdown.signal();
+    let handle = tokio::spawn(async move { run_inf.run(&run_client, run_sig).await });
+
+    informer.wait_for_sync().await.unwrap();
+    assert_eq!(lister.len(), 0);
+
+    // Relist #1: 0 -> N populates HotMetaTable + SymbolTable from scratch.
+    for i in 0..N {
+        pod(i, i + 1, "Pending").seed_into(&mock);
+    }
+    let g1 = lister.relist_generation() + 1;
+    counting_start();
+    w1_tx.push_event(ClientWatchEvent::error(Status::expired("populate")));
+    wait_relist_generation(&lister, g1).await;
+    let (populate_allocs, populate_bytes) = counting_stop();
+    assert_eq!(lister.len(), N);
+
+    // Relist #2: N -> N with RV/phase changed and identical labels updates SoA in place.
+    for i in 0..N {
+        pod(i, N + i + 10, "Running").seed_into(&mock);
+    }
+    let g2 = lister.relist_generation() + 1;
+    counting_start();
+    w2_tx.push_event(ClientWatchEvent::error(Status::expired("status relist")));
+    wait_relist_generation(&lister, g2).await;
+    let (modified_allocs, modified_bytes) = counting_stop();
+
+    // Relist #3: N -> N with all objects unchanged skips SoA work completely.
+    let g3 = lister.relist_generation() + 1;
+    counting_start();
+    w3_tx.push_event(ClientWatchEvent::error(Status::expired("unchanged relist")));
+    wait_relist_generation(&lister, g3).await;
+    let (unchanged_allocs, unchanged_bytes) = counting_stop();
+
+    let sel = LabelSelector::parse("app=web").unwrap();
+    assert_eq!(lister.list_by_selector(&sel).len(), N);
+    assert!(
+        lister
+            .list_by_selector(&LabelSelector::parse("app=other").unwrap())
+            .is_empty()
+    );
+
+    assert!(
+        modified_bytes.saturating_add(150_000) < populate_bytes,
+        "expected incremental SoA relist to save >150 KiB vs full populate: \
+         populate=({populate_allocs} allocs, {populate_bytes} B), \
+         modified=({modified_allocs} allocs, {modified_bytes} B)"
+    );
+    assert!(
+        unchanged_bytes.saturating_add(150_000) < populate_bytes,
+        "expected unchanged relist to save >150 KiB vs full populate: \
+         populate=({populate_allocs} allocs, {populate_bytes} B), \
+         unchanged=({unchanged_allocs} allocs, {unchanged_bytes} B)"
+    );
+
+    shutdown.shutdown();
+    handle.await.unwrap().unwrap();
+    drop(w4_tx);
 }
