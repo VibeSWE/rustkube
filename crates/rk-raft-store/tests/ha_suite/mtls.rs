@@ -18,10 +18,13 @@ use std::time::{Duration, Instant};
 
 use bytes::Bytes;
 use rk_authn::{CaBootstrapConfig, ClusterCa, LeafCertSpec, LeafKeyUsage, SystemClock};
+use rk_raft_store::codec::{EntryKind, PutEntry};
+use rk_raft_store::ha::log::HaEntry;
+use rk_raft_store::ha::msg::MAX_MESSAGE_BYTES;
 use rk_raft_store::ha::observe::{ForeignMismatch, RaftObservation, RaftObserver};
 use rk_raft_store::ha::tls::{
-    ALPN_RAFT, ALPN_RAFT_FWD, ALPN_RAFT_FWD_WAL3, TlsIdentity, TlsTransport, TlsTransportConfig,
-    peer_dns_name,
+    ALPN_RAFT, ALPN_RAFT_FWD, ALPN_RAFT_FWD_WAL3, ALPN_RAFT_FWD_WAL3_ZSTD, TlsIdentity,
+    TlsTransport, TlsTransportConfig, peer_dns_name,
 };
 use rk_raft_store::ha::{
     HaConfig, HaRaftStore, HaStoreConfig, Message, MsgBody, RaftTransport, ReadConsistency, Role,
@@ -943,6 +946,462 @@ fn mtls_wal_v3_capability_follows_the_negotiated_alpn() {
     });
     assert_ne!(ALPN_RAFT_FWD_WAL3, ALPN_RAFT_FWD);
     assert!(t2.peer_wal_v3(1), "a current peer advertises WAL v3");
+    assert!(t2.peer_zstd(1), "a current peer advertises streaming zstd");
     t2.shutdown();
     t1.shutdown();
+}
+
+fn k8s_lease_json(node: usize, seq: usize) -> String {
+    format!(
+        r#"{{"apiVersion":"coordination.k8s.io/v1","kind":"Lease","metadata":{{"name":"worker-node-{node:02}","namespace":"kube-node-lease","uid":"00000000-1111-2222-3333-00000000{node:04}","resourceVersion":"{}","creationTimestamp":"2026-01-15T10:00:00Z","ownerReferences":[{{"apiVersion":"v1","kind":"Node","name":"worker-node-{node:02}","uid":"aaaaaaaa-bbbb-cccc-dddd-00000000{node:04}"}}]}},"spec":{{"holderIdentity":"worker-node-{node:02}","leaseDurationSeconds":40,"acquireTime":"2026-01-15T10:00:00.000000Z","renewTime":"2026-01-15T10:05:{:02}.123456Z","leaseTransitions":1}}}}"#,
+        1000 + seq,
+        seq % 60,
+    )
+}
+
+fn k8s_pod_json(idx: usize, seq: usize) -> String {
+    format!(
+        r#"{{"apiVersion":"v1","kind":"Pod","metadata":{{"name":"web-frontend-{idx:02}","namespace":"production","uid":"11111111-2222-3333-4444-00000000{idx:04}","resourceVersion":"{}","labels":{{"app.kubernetes.io/name":"web-frontend","app.kubernetes.io/component":"server","app.kubernetes.io/part-of":"storefront","tier":"frontend"}},"annotations":{{"kubernetes.io/config.seen":"2026-01-15T10:05:{:02}Z","prometheus.io/scrape":"true","prometheus.io/port":"9090"}}}},"spec":{{"serviceAccountName":"web-frontend","nodeName":"worker-node-{:02}","restartPolicy":"Always","containers":[{{"name":"app","image":"registry.internal.example/storefront/web:v2.14.0","ports":[{{"name":"http","containerPort":8080,"protocol":"TCP"}}],"resources":{{"requests":{{"cpu":"250m","memory":"256Mi"}},"limits":{{"cpu":"1","memory":"512Mi"}}}}}}]}},"status":{{"phase":"Running","podIP":"10.244.{}.{}"}}}}"#,
+        2000 + seq,
+        seq % 60,
+        idx % 10,
+        idx % 10,
+        10 + (seq % 200),
+    )
+}
+
+fn k8s_node_json(node: usize, seq: usize) -> String {
+    format!(
+        r#"{{"apiVersion":"v1","kind":"Node","metadata":{{"name":"worker-node-{node:02}","uid":"aaaaaaaa-bbbb-cccc-dddd-00000000{node:04}","resourceVersion":"{}","labels":{{"kubernetes.io/arch":"amd64","kubernetes.io/os":"linux","kubernetes.io/hostname":"worker-node-{node:02}","topology.kubernetes.io/zone":"us-east-1a"}}}},"spec":{{"podCIDR":"10.244.{node}.0/24"}},"status":{{"capacity":{{"cpu":"16","memory":"65536Mi","pods":"110"}},"allocatable":{{"cpu":"15800m","memory":"64000Mi","pods":"110"}},"conditions":[{{"type":"Ready","status":"True","lastHeartbeatTime":"2026-01-15T10:06:{:02}Z","reason":"KubeletReady","message":"kubelet is posting ready status"}}]}}}}"#,
+        3000 + seq,
+        seq % 60,
+    )
+}
+
+fn open_node_with_transport(
+    root: &Path,
+    id: u64,
+    voters: &[u64],
+    pki: &Pki,
+    listener: TcpListener,
+    peers: &BTreeMap<u64, SocketAddr>,
+    forward_writes: bool,
+) -> (HaRaftStore, Arc<TlsTransport>) {
+    let dir = root.join(format!("n{id}"));
+    fs::create_dir_all(&dir).unwrap();
+    let wal = LinuxStoreConfig {
+        geometry: Geometry {
+            segment_len: 1 << 20,
+            slots: 8,
+        },
+        sync: SyncChoice::Fixed(SyncMode::BufferedFdatasync),
+        allow_volatile: true,
+        ..LinuxStoreConfig::new(dir.join("wal"))
+    };
+    let wal = LinuxDirectStore::open(wal).unwrap();
+    let ckpts = DirCheckpointStore::open_with(
+        dir.join("snap"),
+        DirCheckpointOptions {
+            allow_volatile: true,
+        },
+    )
+    .unwrap();
+    let mut ha = HaConfig::new(CLUSTER, id, voters);
+    ha.checkpoint_every_entries = 0;
+    ha.log_retain_entries = 64;
+    ha.forward_writes = forward_writes;
+    ha.node.seed = 0x57D0 ^ id;
+    let mut cfg = HaStoreConfig::new(ha);
+    cfg.tick = Duration::from_millis(20);
+    let tcfg = transport_cfg(id, pki.identity(id), peers);
+    let handle: Arc<Mutex<Option<Arc<TlsTransport>>>> = Arc::new(Mutex::new(None));
+    let capture = Arc::clone(&handle);
+    let store = HaRaftStore::open(cfg, wal, ckpts, move |inbound| {
+        let t = Arc::new(TlsTransport::start(tcfg, listener, inbound)?);
+        *capture.lock().unwrap() = Some(Arc::clone(&t));
+        Ok(t)
+    })
+    .unwrap();
+    let transport = handle.lock().unwrap().take().unwrap();
+    (store, transport)
+}
+
+/// End-to-end 3-node TLS HA cluster over `ALPN_RAFT_FWD_WAL3_ZSTD`:
+///
+/// * every peer negotiates streaming `zstd` (`peer_zstd && peer_wal_v3`);
+/// * repeated Kubernetes `Lease`, `Node`, and `Pod` updates — both leader-direct and
+///   follower-forwarded (`Forward`/`ForwardResp`) — replicate cleanly and read back
+///   byte-identical on every voter;
+/// * persistent sliding-window streaming `zstd` achieves >= 55% wire byte reduction;
+/// * clean shutdown finishes every zstd stream with zero rejections.
+#[test]
+fn mtls_streaming_zstd_three_node_cluster_and_wire_reduction() {
+    let root = test_dir("mtls-zstd3");
+    let pki = Pki::new();
+    let mut listeners: BTreeMap<u64, TcpListener> = (1..=3)
+        .map(|id| (id, TcpListener::bind("127.0.0.1:0").unwrap()))
+        .collect();
+    let peers: BTreeMap<u64, SocketAddr> = listeners
+        .iter()
+        .map(|(id, l)| (*id, l.local_addr().unwrap()))
+        .collect();
+    let mut stores: BTreeMap<u64, HaRaftStore> = BTreeMap::new();
+    let mut transports: BTreeMap<u64, Arc<TlsTransport>> = BTreeMap::new();
+    for id in 1..=3 {
+        let l = listeners.remove(&id).unwrap();
+        let (s, t) = open_node_with_transport(&root, id, &[1, 2, 3], &pki, l, &peers, true);
+        stores.insert(id, s);
+        transports.insert(id, t);
+    }
+
+    let leader = wait_leader(&stores);
+    let followers: Vec<u64> = (1..=3).filter(|&id| id != leader).collect();
+    wait_for(
+        "all peers negotiate streaming zstd",
+        Duration::from_secs(5),
+        || {
+            let lt = &transports[&leader];
+            followers
+                .iter()
+                .all(|&f| lt.peer_zstd(f) && lt.peer_wal_v3(f))
+                .then_some(())
+        },
+    );
+
+    // Write 120 realistic repeated Kubernetes object updates: Leases, Pods, and Nodes.
+    // Include forwarded writes through a follower to exercise Forward/ForwardResp too.
+    let mut expected: BTreeMap<String, String> = BTreeMap::new();
+    for round in 0..4usize {
+        for i in 0..10usize {
+            let seq = round * 10 + i;
+            let lk = format!("/registry/leases/kube-node-lease/worker-node-{i:02}");
+            let lv = k8s_lease_json(i, seq);
+            write(&stores[&leader], &lk, &lv);
+            expected.insert(lk, lv);
+
+            let pk = format!("/registry/pods/production/web-frontend-{i:02}");
+            let pv = k8s_pod_json(i, seq);
+            let target = if i % 3 == 0 { followers[0] } else { leader };
+            write(&stores[&target], &pk, &pv);
+            expected.insert(pk, pv);
+
+            let nk = format!("/registry/minions/worker-node-{i:02}");
+            let nv = k8s_node_json(i, seq);
+            write(&stores[&leader], &nk, &nv);
+            expected.insert(nk, nv);
+        }
+    }
+
+    // Verify byte-for-byte identical state on every replica.
+    for id in 1..=3 {
+        for (k, v) in &expected {
+            assert_eq!(
+                read(&stores[&id], k),
+                Some(Bytes::from(v.clone())),
+                "replica {id} mismatch on {k}"
+            );
+        }
+    }
+
+    // Measure raw vs wire bytes on the leader and followers.
+    let lst = transports[&leader].stats();
+    assert!(lst.bytes_raw_sent > 50_000, "leader stats: {lst:?}");
+    assert!(lst.bytes_wire_sent > 0 && lst.bytes_wire_sent < lst.bytes_raw_sent);
+    let reduction_pct = (1.0 - (lst.bytes_wire_sent as f64) / (lst.bytes_raw_sent as f64)) * 100.0;
+    eprintln!(
+        "mTLS streaming zstd (3-node HA): leader raw={} B, wire={} B, reduction={reduction_pct:.1}%",
+        lst.bytes_raw_sent, lst.bytes_wire_sent
+    );
+    assert!(
+        reduction_pct >= 55.0,
+        "expected >= 55% wire reduction on repeated K8s writes, got {reduction_pct:.1}% ({lst:?})"
+    );
+    for &f in &followers {
+        let fst = transports[&f].stats();
+        assert!(fst.bytes_raw_received > 25_000, "follower {f}: {fst:?}");
+        assert!(fst.bytes_wire_received < fst.bytes_raw_received);
+        let rx_red =
+            (1.0 - (fst.bytes_wire_received as f64) / (fst.bytes_raw_received as f64)) * 100.0;
+        assert!(
+            rx_red >= 55.0,
+            "follower {f} rx reduction {rx_red:.1}% < 55% ({fst:?})"
+        );
+        assert_eq!(fst.rejected, 0, "follower {f} had rejections: {fst:?}");
+    }
+    assert_eq!(lst.rejected, 0, "leader had rejections: {lst:?}");
+
+    for (_, s) in stores {
+        s.shutdown();
+    }
+    for (&id, t) in &transports {
+        t.shutdown();
+        assert_eq!(
+            t.stats().rejected,
+            0,
+            "replica {id} rejected clean zstd stream close: {:?}",
+            t.stats()
+        );
+    }
+    drop(transports);
+    drop(fs::remove_dir_all(&root));
+}
+
+fn k8s_append_frame(from: u64, to: u64, index: u64, seq: usize) -> Message {
+    let key = Bytes::from(format!(
+        "/registry/leases/kube-node-lease/worker-node-{:02}",
+        seq % 8
+    ));
+    let val = Bytes::from(k8s_lease_json(seq % 8, seq));
+    let entry = HaEntry::store(
+        1,
+        index,
+        EntryKind::Put(PutEntry {
+            key,
+            value: val,
+            create_rev: rk_store_api::Revision(1),
+            mod_rev: rk_store_api::Revision(index),
+            version: index,
+            lease_ttl_secs: None,
+        }),
+    )
+    .unwrap();
+    Message {
+        cluster_id: CLUSTER,
+        from,
+        to,
+        term: 1,
+        lineage_id: 0,
+        body: MsgBody::Append {
+            prev_index: index - 1,
+            prev_term: 1,
+            commit: index - 1,
+            entries: vec![entry],
+        },
+    }
+}
+
+/// Rolling-upgrade compatibility: a `+zstd` peer talking to a legacy
+/// `ALPN_RAFT_FWD_WAL3`-only peer in both directions falls back cleanly to uncompressed
+/// `ALPN_RAFT_FWD_WAL3` framing while preserving `peer_wal_v3 == true` and forwarding.
+#[test]
+fn mtls_zstd_mixed_alpn_rolling_upgrade_with_wal3_only_peer() {
+    use std::io::{Read, Write};
+
+    assert_eq!(ALPN_RAFT_FWD_WAL3_ZSTD, b"rk-raft/1+fwd+wal3+zstd");
+    let pki = Pki::new();
+    let legacy_alpns = vec![
+        ALPN_RAFT_FWD_WAL3.to_vec(),
+        ALPN_RAFT_FWD.to_vec(),
+        ALPN_RAFT.to_vec(),
+    ];
+
+    // 1. +zstd dialer → legacy WAL3-only acceptor (uncompressed fallback).
+    let srv_cfg = custom_tls_server(&pki.identity(1), legacy_alpns.clone());
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let srv_addr = listener.local_addr().unwrap();
+    let expected_msgs = vec![
+        k8s_append_frame(2, 1, 1, 0),
+        fwd_frame(2, 1),
+        fwd_resp_frame(2, 1),
+        k8s_append_frame(2, 1, 2, 1),
+    ];
+    let want_len = expected_msgs.len();
+    let legacy_srv = thread::spawn(move || {
+        let (tcp, _) = listener.accept().unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let conn = rustls::ServerConnection::new(srv_cfg).unwrap();
+        let mut s = rustls::StreamOwned::new(conn, tcp);
+        while s.conn.is_handshaking() {
+            s.conn.complete_io(&mut s.sock).unwrap();
+        }
+        let alpn = s.conn.alpn_protocol().map(<[u8]>::to_vec);
+        let mut got = Vec::new();
+        while got.len() < want_len {
+            let mut len = [0u8; 4];
+            s.read_exact(&mut len).unwrap();
+            let mut buf = vec![0u8; u32::from_le_bytes(len) as usize];
+            s.read_exact(&mut buf).unwrap();
+            got.push(Message::decode(&buf).unwrap());
+        }
+        (alpn, got)
+    });
+
+    let peers: BTreeMap<u64, SocketAddr> = [(1, srv_addr)].into_iter().collect();
+    let (_, nothing) = sink();
+    let dialer = TlsTransport::start(
+        transport_cfg(2, pki.identity(2), &peers),
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        nothing,
+    )
+    .unwrap();
+    for m in &expected_msgs {
+        dialer.send(m.clone());
+    }
+    wait_for("legacy wal3 delivery", Duration::from_secs(5), || {
+        (dialer.stats().frames_sent as usize >= expected_msgs.len()).then_some(())
+    });
+    assert!(dialer.peer_wal_v3(1), "legacy WAL3 peer is wal_v3 capable");
+    assert!(!dialer.peer_zstd(1), "legacy WAL3 peer is not zstd capable");
+    let st = dialer.stats();
+    assert_eq!(
+        st.bytes_raw_sent, st.bytes_wire_sent,
+        "uncompressed fallback must have raw == wire: {st:?}"
+    );
+    let (alpn, got) = legacy_srv.join().unwrap();
+    assert_eq!(alpn.as_deref(), Some(ALPN_RAFT_FWD_WAL3));
+    assert_eq!(got, expected_msgs);
+    dialer.shutdown();
+
+    // 2. Legacy WAL3-only dialer → +zstd acceptor (uncompressed fallback).
+    let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a1 = l1.local_addr().unwrap();
+    let (got1, in1) = sink();
+    let acceptor =
+        TlsTransport::start(transport_cfg(1, pki.identity(1), &BTreeMap::new()), l1, in1).unwrap();
+    let cli_cfg = custom_tls_client(&pki.identity(2), legacy_alpns);
+    let server_name = rustls::pki_types::ServerName::try_from(peer_dns_name(1, SUFFIX)).unwrap();
+    let tcp = TcpStream::connect_timeout(&a1, Duration::from_secs(2)).unwrap();
+    let conn = rustls::ClientConnection::new(cli_cfg, server_name).unwrap();
+    let mut s = rustls::StreamOwned::new(conn, tcp);
+    while s.conn.is_handshaking() {
+        s.conn.complete_io(&mut s.sock).unwrap();
+    }
+    assert_eq!(s.conn.alpn_protocol(), Some(ALPN_RAFT_FWD_WAL3));
+    for m in &expected_msgs {
+        s.write_all(&framed(m)).unwrap();
+    }
+    s.flush().unwrap();
+    wait_for(
+        "acceptor receives legacy frames",
+        Duration::from_secs(5),
+        || (got1.lock().unwrap().len() >= expected_msgs.len()).then_some(()),
+    );
+    assert_eq!(*got1.lock().unwrap(), expected_msgs);
+    let ast = acceptor.stats();
+    assert_eq!(ast.rejected, 0);
+    assert_eq!(ast.bytes_raw_received, ast.bytes_wire_received);
+    drop(s);
+    acceptor.shutdown();
+}
+
+/// Hostile / corrupt / truncated / oversized / zip-bomb `+zstd` streams are cleanly
+/// rejected without OOM or frame delivery, and a subsequent legitimate `+zstd` reconnect
+/// recovers immediately.
+#[test]
+fn mtls_zstd_rejects_corrupt_truncated_oversized_and_zipbomb_streams_and_recovers() {
+    use std::io::{Read, Write};
+
+    let pki = Pki::new();
+    let l1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let a1 = l1.local_addr().unwrap();
+    let (got1, in1) = sink();
+    let acceptor =
+        TlsTransport::start(transport_cfg(1, pki.identity(1), &BTreeMap::new()), l1, in1).unwrap();
+    let server_name = rustls::pki_types::ServerName::try_from(peer_dns_name(1, SUFFIX)).unwrap();
+    let zstd_cli_cfg = custom_tls_client(&pki.identity(2), vec![ALPN_RAFT_FWD_WAL3_ZSTD.to_vec()]);
+
+    let send_raw_zstd_payload = |payload: &[u8]| {
+        let tcp = TcpStream::connect_timeout(&a1, Duration::from_secs(2)).unwrap();
+        tcp.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        tcp.set_write_timeout(Some(Duration::from_secs(2))).unwrap();
+        let conn =
+            rustls::ClientConnection::new(Arc::clone(&zstd_cli_cfg), server_name.clone()).unwrap();
+        let mut s = rustls::StreamOwned::new(conn, tcp);
+        while s.conn.is_handshaking() {
+            s.conn.complete_io(&mut s.sock).unwrap();
+        }
+        assert_eq!(s.conn.alpn_protocol(), Some(ALPN_RAFT_FWD_WAL3_ZSTD));
+        drop(s.write_all(payload));
+        drop(s.flush());
+        drop(s.sock.shutdown(std::net::Shutdown::Write));
+        let mut sink_buf = [0u8; 64];
+        let res = s.read(&mut sink_buf);
+        assert!(
+            matches!(res, Ok(0) | Err(_)),
+            "acceptor kept hostile zstd stream open: {res:?}"
+        );
+    };
+
+    // 1. Corrupt non-zstd garbage bytes.
+    send_raw_zstd_payload(b"NOT_A_VALID_ZSTD_STREAM_AT_ALL_0123456789");
+
+    // 2. Valid zstd stream wrapping a bit-flipped Raft frame (bad CRC32C).
+    let mut bad_frame = framed(&hb(CLUSTER, 2, 1));
+    let last = bad_frame.len() - 1;
+    bad_frame[last] ^= 0xFF;
+    let z_bad_crc = zstd::bulk::compress(&bad_frame, 1).unwrap();
+    send_raw_zstd_payload(&z_bad_crc);
+
+    // 3. Truncated zstd stream (first 10 bytes of a real compressed Append frame, then EOF).
+    let valid_framed = framed(&k8s_append_frame(2, 1, 1, 0));
+    let z_valid = zstd::bulk::compress(&valid_framed, 1).unwrap();
+    assert!(z_valid.len() > 12);
+    send_raw_zstd_payload(&z_valid[..10]);
+
+    // 4. Oversized frame length header (MAX_MESSAGE_BYTES + 1) inside a tiny zstd stream.
+    let mut oversized_raw = ((MAX_MESSAGE_BYTES + 1) as u32).to_le_bytes().to_vec();
+    oversized_raw.resize(4 + 128 * 1024, 0u8);
+    let z_oversized = zstd::bulk::compress(&oversized_raw, 1).unwrap();
+    send_raw_zstd_payload(&z_oversized);
+
+    // 5. High-ratio zip bomb: 64 MiB of zeros (~3 KiB compressed on wire).
+    let bomb_wire = {
+        let mut out = Vec::new();
+        let mut enc = zstd::stream::write::Encoder::new(&mut out, 1).unwrap();
+        let zeros = vec![0u8; 64 * 1024];
+        for _ in 0..1024 {
+            enc.write_all(&zeros).unwrap();
+        }
+        enc.finish().unwrap();
+        out
+    };
+    assert!(
+        bomb_wire.len() < 16 * 1024,
+        "zip bomb wire len {}",
+        bomb_wire.len()
+    );
+    send_raw_zstd_payload(&bomb_wire);
+
+    // 6. Excessive zstd windowLog (24 = 16 MiB > MAX_ZSTD_WINDOW_LOG = 20).
+    let huge_window_wire = {
+        let mut out = Vec::new();
+        let mut enc = zstd::stream::write::Encoder::new(&mut out, 1).unwrap();
+        enc.window_log(24).unwrap();
+        enc.write_all(&valid_framed).unwrap();
+        enc.finish().unwrap();
+        out
+    };
+    send_raw_zstd_payload(&huge_window_wire);
+
+    wait_for(
+        "six hostile zstd rejections",
+        Duration::from_secs(5),
+        || (acceptor.stats().rejected >= 6).then_some(()),
+    );
+    assert!(
+        got1.lock().unwrap().is_empty(),
+        "hostile zstd streams must deliver zero frames"
+    );
+
+    // Recovery: a legitimate +zstd peer connects immediately and delivers frames cleanly.
+    let peers: BTreeMap<u64, SocketAddr> = [(1, a1)].into_iter().collect();
+    let (_, nothing) = sink();
+    let dialer = TlsTransport::start(
+        transport_cfg(2, pki.identity(2), &peers),
+        TcpListener::bind("127.0.0.1:0").unwrap(),
+        nothing,
+    )
+    .unwrap();
+    for seq in 0..16usize {
+        dialer.send(k8s_append_frame(2, 1, (seq + 1) as u64, seq));
+    }
+    wait_for("recovery frames delivered", Duration::from_secs(5), || {
+        (got1.lock().unwrap().len() == 16).then_some(())
+    });
+    assert!(dialer.peer_zstd(1));
+    let dst = dialer.stats();
+    assert!(dst.bytes_wire_sent < dst.bytes_raw_sent, "{dst:?}");
+
+    dialer.shutdown();
+    acceptor.shutdown();
 }

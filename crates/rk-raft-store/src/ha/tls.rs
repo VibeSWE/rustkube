@@ -15,17 +15,24 @@
 //!   backoff, explicit thread stacks; [`TlsTransport::shutdown`] stops and joins every
 //!   thread — the acceptor first, then every sender and every accepted worker (workers
 //!   are spawned and registered under the same lock shutdown takes, so none is missed).
-//! * **Strict ALPN:** a connection must negotiate [`ALPN_RAFT_FWD`]
-//!   (`"rk-raft/1+fwd"`) or the canonical [`ALPN_RAFT`] (`"rk-raft/1"`); any peer that
-//!   negotiates neither (missing or mismatched ALPN) is rejected. Both sides prefer
-//!   [`ALPN_RAFT_FWD`]; a release that predates write forwarding advertises only
-//!   [`ALPN_RAFT`], so TLS negotiates that one with it and nothing else changes.
+//! * **Strict ALPN:** a connection must negotiate [`ALPN_RAFT_FWD_WAL3_ZSTD`]
+//!   (`"rk-raft/1+fwd+wal3+zstd"`), [`ALPN_RAFT_FWD_WAL3`] (`"rk-raft/1+fwd+wal3"`),
+//!   [`ALPN_RAFT_FWD`] (`"rk-raft/1+fwd"`), or the canonical [`ALPN_RAFT`]
+//!   (`"rk-raft/1"`); any peer that negotiates none of these (missing or mismatched ALPN)
+//!   is rejected. Both sides prefer the newest protocol they support; older releases
+//!   advertise only their supported protocols, so TLS negotiates the highest common one
+//!   for zero-downtime rolling upgrades.
 //! * **WAL v3 capability:** a release whose `rk-wal` reads format-v3 segments (log
-//!   entries over [`rk_wal::LEGACY_MAX_FRAME_BYTES`]) prefers [`ALPN_RAFT_FWD_WAL3`]; the
-//!   protocol a dialed connection negotiated is the peer's advertisement
-//!   ([`RaftTransport::peer_wal_v3`]), so a leader never replicates an entry an older
-//!   peer cannot persist (F-022). No frame changes: older releases negotiate
-//!   [`ALPN_RAFT_FWD`] / [`ALPN_RAFT`] with it exactly as before.
+//!   entries over [`rk_wal::LEGACY_MAX_FRAME_BYTES`]) advertises [`ALPN_RAFT_FWD_WAL3_ZSTD`]
+//!   and [`ALPN_RAFT_FWD_WAL3`]; the protocol a dialed connection negotiated is the peer's
+//!   advertisement ([`RaftTransport::peer_wal_v3`]), so a leader never replicates an entry
+//!   an older peer cannot persist (F-022).
+//! * **Persistent streaming `zstd` framing:** a connection that negotiates
+//!   [`ALPN_RAFT_FWD_WAL3_ZSTD`] carries a continuous `zstd` stream over TLS (bounded
+//!   sliding window, flushed immediately after every write batch so Raft commit latency is
+//!   unaffected). The decompressed byte stream is the exact `u32 len | Message` framing
+//!   used by earlier protocols, decoded incrementally under the same [`MAX_MESSAGE_BYTES`]
+//!   cap and CRC32C verification.
 //! * **Forwarding frames only on a negotiated stream:** `Forward` / `ForwardResp`
 //!   (tags a release without write forwarding refuses as a corrupt frame, closing the
 //!   connection) are written only on a connection that negotiated [`ALPN_RAFT_FWD`];
@@ -70,22 +77,71 @@ pub const ALPN_RAFT_FWD: &[u8] = b"rk-raft/1+fwd";
 /// capability advertisement.
 pub const ALPN_RAFT_FWD_WAL3: &[u8] = b"rk-raft/1+fwd+wal3";
 
+/// [`ALPN_RAFT_FWD_WAL3`] over a persistent streaming `zstd` peer connection.
+///
+/// The TLS application stream carries a continuous `zstd` stream (bounded sliding window,
+/// flushed after every write batch) whose decompressed payload is the canonical
+/// `u32 len | Message` framing. Older peers negotiate [`ALPN_RAFT_FWD_WAL3`],
+/// [`ALPN_RAFT_FWD`], or [`ALPN_RAFT`] instead.
+pub const ALPN_RAFT_FWD_WAL3_ZSTD: &[u8] = b"rk-raft/1+fwd+wal3+zstd";
+
+/// Default streaming `zstd` compression level on [`ALPN_RAFT_FWD_WAL3_ZSTD`] connections.
+/// Level 1 keeps CPU overhead negligible even for already-compressed snapshot chunks
+/// while achieving strong compression across repeated Kubernetes object updates.
+pub const DEFAULT_ZSTD_LEVEL: i32 = 1;
+
+/// Default streaming `zstd` sliding window log (`17` = 128 KiB) per peer connection.
+pub const DEFAULT_ZSTD_WINDOW_LOG: u32 = 17;
+
+/// Minimum allowed streaming `zstd` window log (`10` = 1 KiB, libzstd minimum).
+const MIN_ZSTD_WINDOW_LOG: u32 = 10;
+
+/// Maximum allowed streaming `zstd` window log (`20` = 1 MiB) accepted by the decoder,
+/// bounding per-connection decompression memory against malicious window requests.
+const MAX_ZSTD_WINDOW_LOG: u32 = 20;
+
 /// Protocols this transport offers and accepts, most preferred first.
 fn alpn_protocols() -> Vec<Vec<u8>> {
     vec![
+        ALPN_RAFT_FWD_WAL3_ZSTD.to_vec(),
         ALPN_RAFT_FWD_WAL3.to_vec(),
         ALPN_RAFT_FWD.to_vec(),
         ALPN_RAFT.to_vec(),
     ]
 }
 
-/// `Some((forwarding allowed, WAL v3 capable))` for a negotiated protocol this transport
+/// Capabilities implied by a negotiated ALPN protocol.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Negotiated {
+    fwd: bool,
+    wal_v3: bool,
+    zstd: bool,
+}
+
+/// `Some(Negotiated { fwd, wal_v3, zstd })` for a negotiated protocol this transport
 /// speaks.
-fn negotiated(alpn: Option<&[u8]>) -> Option<(bool, bool)> {
+fn negotiated(alpn: Option<&[u8]>) -> Option<Negotiated> {
     match alpn {
-        Some(p) if p == ALPN_RAFT_FWD_WAL3 => Some((true, true)),
-        Some(p) if p == ALPN_RAFT_FWD => Some((true, false)),
-        Some(p) if p == ALPN_RAFT => Some((false, false)),
+        Some(p) if p == ALPN_RAFT_FWD_WAL3_ZSTD => Some(Negotiated {
+            fwd: true,
+            wal_v3: true,
+            zstd: true,
+        }),
+        Some(p) if p == ALPN_RAFT_FWD_WAL3 => Some(Negotiated {
+            fwd: true,
+            wal_v3: true,
+            zstd: false,
+        }),
+        Some(p) if p == ALPN_RAFT_FWD => Some(Negotiated {
+            fwd: true,
+            wal_v3: false,
+            zstd: false,
+        }),
+        Some(p) if p == ALPN_RAFT => Some(Negotiated {
+            fwd: false,
+            wal_v3: false,
+            zstd: false,
+        }),
         _ => None,
     }
 }
@@ -149,6 +205,12 @@ pub struct TlsTransportConfig {
     pub max_connections: usize,
     /// Stack size of every transport thread.
     pub thread_stack_bytes: usize,
+    /// Streaming `zstd` compression level used when [`ALPN_RAFT_FWD_WAL3_ZSTD`] is
+    /// negotiated (default: [`DEFAULT_ZSTD_LEVEL`]).
+    pub zstd_level: i32,
+    /// Streaming `zstd` sliding window log (`2^n` bytes, clamped to `10..=20`, default:
+    /// [`DEFAULT_ZSTD_WINDOW_LOG`] = 128 KiB).
+    pub zstd_window_log: u32,
     /// Receives [`RaftObservation::ForeignPeer`] for frames of another cluster ID
     /// (rate-limited, [`FOREIGN_PEER_REPORT_MS`]).
     pub observer: Option<RaftObserver>,
@@ -171,6 +233,8 @@ impl TlsTransportConfig {
             queue_capacity: 4096,
             max_connections: 64,
             thread_stack_bytes: 256 * 1024,
+            zstd_level: DEFAULT_ZSTD_LEVEL,
+            zstd_window_log: DEFAULT_ZSTD_WINDOW_LOG,
             observer: None,
         }
     }
@@ -186,6 +250,14 @@ pub struct TransportStats {
     /// Frames dropped (queue full / peer unreachable / unknown peer, or a
     /// write-forwarding frame for a peer that did not negotiate [`ALPN_RAFT_FWD`]).
     pub frames_dropped: u64,
+    /// Uncompressed framed bytes written (before stream compression).
+    pub bytes_raw_sent: u64,
+    /// Wire bytes written to TLS streams (after stream compression when negotiated).
+    pub bytes_wire_sent: u64,
+    /// Uncompressed framed bytes decoded from inbound TLS streams.
+    pub bytes_raw_received: u64,
+    /// Wire bytes read from inbound TLS streams (before decompression when negotiated).
+    pub bytes_wire_received: u64,
     /// Successful outbound connections (handshakes).
     pub connects: u64,
     /// Inbound connections refused (identity, ALPN, framing, cluster, TLS).
@@ -199,6 +271,10 @@ struct Counters {
     sent: AtomicU64,
     received: AtomicU64,
     dropped: AtomicU64,
+    bytes_raw_sent: AtomicU64,
+    bytes_wire_sent: AtomicU64,
+    bytes_raw_received: AtomicU64,
+    bytes_wire_received: AtomicU64,
     connects: AtomicU64,
     rejected: AtomicU64,
 }
@@ -213,9 +289,12 @@ struct PeerQueue {
     removed: AtomicBool,
     /// Generation of `addr` (read lock-free by the sender between batches).
     addr_gen: AtomicU64,
-    /// The current dialed connection negotiated [`ALPN_RAFT_FWD_WAL3`] (`false` while
-    /// disconnected: an unknown peer is never assumed to read WAL v3).
+    /// The current dialed connection negotiated [`ALPN_RAFT_FWD_WAL3`] or
+    /// [`ALPN_RAFT_FWD_WAL3_ZSTD`] (`false` while disconnected: an unknown peer is never
+    /// assumed to read WAL v3).
     wal_v3: AtomicBool,
+    /// The current dialed connection negotiated [`ALPN_RAFT_FWD_WAL3_ZSTD`].
+    zstd: AtomicBool,
 }
 
 /// Callback receiving every verified inbound message.
@@ -379,6 +458,7 @@ impl TlsTransport {
             removed: AtomicBool::new(false),
             addr_gen: AtomicU64::new(0),
             wal_v3: AtomicBool::new(false),
+            zstd: AtomicBool::new(false),
         });
         let inner = Arc::clone(&self.inner);
         let worker_q = Arc::clone(&q);
@@ -403,6 +483,15 @@ impl TlsTransport {
         }
     }
 
+    /// `true` when the currently dialed connection to peer `id` negotiated
+    /// [`ALPN_RAFT_FWD_WAL3_ZSTD`] (`false` while disconnected or on older ALPNs).
+    #[must_use]
+    pub fn peer_zstd(&self, id: NodeId) -> bool {
+        lock(&self.inner.peers)
+            .get(&id)
+            .is_some_and(|q| q.zstd.load(Ordering::Acquire))
+    }
+
     /// Counters.
     #[must_use]
     pub fn stats(&self) -> TransportStats {
@@ -411,6 +500,10 @@ impl TlsTransport {
             frames_sent: c.sent.load(Ordering::Relaxed),
             frames_received: c.received.load(Ordering::Relaxed),
             frames_dropped: c.dropped.load(Ordering::Relaxed),
+            bytes_raw_sent: c.bytes_raw_sent.load(Ordering::Relaxed),
+            bytes_wire_sent: c.bytes_wire_sent.load(Ordering::Relaxed),
+            bytes_raw_received: c.bytes_raw_received.load(Ordering::Relaxed),
+            bytes_wire_received: c.bytes_wire_received.load(Ordering::Relaxed),
             connects: c.connects.load(Ordering::Relaxed),
             rejected: c.rejected.load(Ordering::Relaxed),
             open_connections: self.inner.conns.load(Ordering::Acquire) as u64,
@@ -507,11 +600,78 @@ impl RaftTransport for TlsTransport {
 
 type ClientStream = StreamOwned<ClientConnection, TcpStream>;
 
-/// A dialed connection and whether it negotiated [`ALPN_RAFT_FWD`].
-type Dialed = (ClientStream, bool);
+/// A dialed connection, its negotiated capabilities, and its persistent streaming `zstd`
+/// encoder when [`ALPN_RAFT_FWD_WAL3_ZSTD`] was negotiated.
+struct Dialed {
+    stream: ClientStream,
+    fwd: bool,
+    zstd: Option<zstd::stream::raw::Encoder<'static>>,
+    /// `true` once at least one batch has been pushed into `zstd`, so clean shutdown
+    /// emits the 3-byte `Last_Block` trailer before TLS `close_notify`.
+    zstd_started: bool,
+}
 
-/// A dialed connection and whether it negotiated [`ALPN_RAFT_FWD_WAL3`].
-fn connect(inner: &Inner, to: NodeId, addr: SocketAddr) -> io::Result<(Dialed, bool)> {
+fn new_zstd_encoder(
+    level: i32,
+    window_log: u32,
+) -> io::Result<zstd::stream::raw::Encoder<'static>> {
+    let mut enc = zstd::stream::raw::Encoder::new(level)?;
+    enc.set_parameter(zstd::stream::raw::CParameter::WindowLog(
+        window_log.clamp(MIN_ZSTD_WINDOW_LOG, MAX_ZSTD_WINDOW_LOG),
+    ))?;
+    Ok(enc)
+}
+
+/// Compresses `src` into the persistent `zstd` stream and flushes immediately so the
+/// peer can decode every frame in `src` without waiting for subsequent batches.
+fn zstd_compress_batch(
+    enc: &mut zstd::stream::raw::Encoder<'static>,
+    src: &[u8],
+    dst: &mut Vec<u8>,
+) -> io::Result<()> {
+    use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
+
+    dst.clear();
+    let initial = src.len().clamp(4096, 64 * 1024);
+    dst.reserve(initial);
+    let mut in_buf = InBuffer::around(src);
+    while in_buf.pos < src.len() {
+        dst.reserve(4096);
+        let start = dst.len();
+        let mut out_buf = OutBuffer::around_pos(dst, start);
+        enc.run(&mut in_buf, &mut out_buf)?;
+    }
+    loop {
+        dst.reserve(4096);
+        let start = dst.len();
+        let mut out_buf = OutBuffer::around_pos(dst, start);
+        if enc.flush(&mut out_buf)? == 0 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Writes the `zstd` end-of-frame marker so the acceptor sees a clean stream boundary
+/// before EOF.
+fn zstd_finish(enc: &mut zstd::stream::raw::Encoder<'static>, dst: &mut Vec<u8>) -> io::Result<()> {
+    use zstd::stream::raw::{Operation, OutBuffer};
+
+    dst.clear();
+    loop {
+        dst.reserve(64);
+        let start = dst.len();
+        let mut out_buf = OutBuffer::around_pos(dst, start);
+        if enc.finish(&mut out_buf, true)? == 0 {
+            break;
+        }
+    }
+    Ok(())
+}
+
+/// Connects to peer `to` at `addr` and returns the dialed stream plus its negotiated
+/// capabilities.
+fn connect(inner: &Inner, to: NodeId, addr: SocketAddr) -> io::Result<(Dialed, Negotiated)> {
     let cfg = &inner.cfg;
     let tcp = TcpStream::connect_timeout(&addr, cfg.connect_timeout)?;
     tcp.set_nodelay(true)?;
@@ -525,11 +685,24 @@ fn connect(inner: &Inner, to: NodeId, addr: SocketAddr) -> io::Result<(Dialed, b
     while s.conn.is_handshaking() {
         s.conn.complete_io(&mut s.sock)?;
     }
-    let Some((fwd, wal_v3)) = negotiated(s.conn.alpn_protocol()) else {
+    let Some(cap) = negotiated(s.conn.alpn_protocol()) else {
         close(s);
         return Err(invalid("peer did not negotiate canonical Raft ALPN"));
     };
-    Ok(((s, fwd), wal_v3))
+    let zstd = if cap.zstd {
+        Some(new_zstd_encoder(cfg.zstd_level, cfg.zstd_window_log)?)
+    } else {
+        None
+    };
+    Ok((
+        Dialed {
+            stream: s,
+            fwd: cap.fwd,
+            zstd,
+            zstd_started: false,
+        },
+        cap,
+    ))
 }
 
 /// A dialed connection idle at least this long is probed for a peer close before the
@@ -580,6 +753,59 @@ fn close(mut s: ClientStream) {
     drop(s.sock.shutdown(Shutdown::Both));
 }
 
+fn close_dialed(mut d: Dialed) {
+    if d.zstd_started {
+        if let Some(mut enc) = d.zstd.take() {
+            let mut trailer = Vec::with_capacity(64);
+            if zstd_finish(&mut enc, &mut trailer).is_ok() && !trailer.is_empty() {
+                drop(d.stream.write_all(&trailer));
+                drop(d.stream.flush());
+            }
+        }
+    }
+    close(d.stream);
+}
+
+fn clear_peer_caps(q: &PeerQueue) {
+    q.wal_v3.store(false, Ordering::Release);
+    q.zstd.store(false, Ordering::Release);
+}
+
+/// Frames every sendable message in `batch` into `out` (`u32 len | Message`), returning
+/// `(written_frames, withheld_forwarding_frames)`.
+fn frame_batch(batch: &[(Vec<u8>, bool)], fwd_ok: bool, out: &mut Vec<u8>) -> (u64, u64) {
+    out.clear();
+    let mut written = 0u64;
+    let mut withheld = 0u64;
+    for (f, is_fwd) in batch {
+        if *is_fwd && !fwd_ok {
+            withheld += 1;
+            continue;
+        }
+        out.extend_from_slice(&u32::try_from(f.len()).unwrap_or(u32::MAX).to_le_bytes());
+        out.extend_from_slice(f);
+        written += 1;
+    }
+    (written, withheld)
+}
+
+/// Writes an already-framed batch `out` over `d`, compressing via its persistent `zstd`
+/// encoder when negotiated. Returns `(raw_bytes, wire_bytes)` on success.
+fn write_batch(d: &mut Dialed, out: &[u8], wire: &mut Vec<u8>) -> io::Result<(u64, u64)> {
+    let raw_bytes = out.len() as u64;
+    if let Some(enc) = d.zstd.as_mut() {
+        zstd_compress_batch(enc, out, wire)?;
+        d.zstd_started = true;
+        d.stream.write_all(wire)?;
+        d.stream.flush()?;
+        Ok((raw_bytes, wire.len() as u64))
+    } else {
+        d.stream.write_all(out)?;
+        d.stream.flush()?;
+        Ok((raw_bytes, raw_bytes))
+    }
+}
+
 fn sender_loop(inner: &Inner, to: NodeId, q: &PeerQueue) {
     let cfg = &inner.cfg;
     let mut conn: Option<Dialed> = None;
@@ -588,6 +814,7 @@ fn sender_loop(inner: &Inner, to: NodeId, q: &PeerQueue) {
     let mut retry_at = Instant::now();
     let mut last_write = Instant::now();
     let mut out = Vec::new();
+    let mut wire = Vec::new();
     loop {
         let batch: Vec<(Vec<u8>, bool)> = {
             let mut frames = lock(&q.frames);
@@ -610,9 +837,9 @@ fn sender_loop(inner: &Inner, to: NodeId, q: &PeerQueue) {
         if generation != conn_gen {
             // Re-addressed: never keep talking to (or backing off from) the old address.
             conn_gen = generation;
-            q.wal_v3.store(false, Ordering::Release);
-            if let Some((c, _)) = conn.take() {
-                close(c);
+            clear_peer_caps(q);
+            if let Some(c) = conn.take() {
+                close_dialed(c);
             }
             backoff = cfg.backoff_min;
             retry_at = Instant::now();
@@ -621,11 +848,11 @@ fn sender_loop(inner: &Inner, to: NodeId, q: &PeerQueue) {
             continue;
         }
         if last_write.elapsed() >= STALE_PROBE_IDLE
-            && conn.as_mut().is_some_and(|(s, _)| peer_closed(s))
+            && conn.as_mut().is_some_and(|c| peer_closed(&mut c.stream))
         {
             // The peer went away since our last frame (e.g. it restarted): redial now
             // instead of losing this batch in the dead socket.
-            q.wal_v3.store(false, Ordering::Release);
+            clear_peer_caps(q);
             conn = None;
         }
         if conn.is_none() {
@@ -639,11 +866,12 @@ fn sender_loop(inner: &Inner, to: NodeId, q: &PeerQueue) {
             let (addr, generation) = *lock(&q.addr);
             conn_gen = generation;
             match connect(inner, to, addr) {
-                Ok((s, wal_v3)) => {
+                Ok((d, cap)) => {
                     inner.counters.connects.fetch_add(1, Ordering::Relaxed);
                     backoff = cfg.backoff_min;
-                    q.wal_v3.store(wal_v3, Ordering::Release);
-                    conn = Some(s);
+                    q.wal_v3.store(cap.wal_v3, Ordering::Release);
+                    q.zstd.store(cap.zstd, Ordering::Release);
+                    conn = Some(d);
                 }
                 Err(_unreachable) => {
                     retry_at = Instant::now() + backoff;
@@ -657,41 +885,42 @@ fn sender_loop(inner: &Inner, to: NodeId, q: &PeerQueue) {
             }
         }
         // Forwarding frames never reach a peer that did not negotiate them.
-        let fwd_ok = conn.as_ref().is_some_and(|(_, fwd)| *fwd);
-        out.clear();
-        let mut written = 0u64;
-        let mut withheld = 0u64;
-        for (f, is_fwd) in &batch {
-            if *is_fwd && !fwd_ok {
-                withheld += 1;
-                continue;
-            }
-            out.extend_from_slice(&u32::try_from(f.len()).unwrap_or(u32::MAX).to_le_bytes());
-            out.extend_from_slice(f);
-            written += 1;
-        }
+        let fwd_ok = conn.as_ref().is_some_and(|d| d.fwd);
+        let (written, withheld) = frame_batch(&batch, fwd_ok, &mut out);
         inner
             .counters
             .dropped
             .fetch_add(withheld, Ordering::Relaxed);
-        let ok = conn
-            .as_mut()
-            .is_some_and(|(s, _)| s.write_all(&out).and_then(|()| s.flush()).is_ok());
+        if written == 0 {
+            continue;
+        }
+        let res = conn.as_mut().map(|d| write_batch(d, &out, &mut wire));
         last_write = Instant::now();
-        if ok {
+        if let Some(Ok((raw_bytes, wire_bytes))) = res {
             inner.counters.sent.fetch_add(written, Ordering::Relaxed);
+            inner
+                .counters
+                .bytes_raw_sent
+                .fetch_add(raw_bytes, Ordering::Relaxed);
+            inner
+                .counters
+                .bytes_wire_sent
+                .fetch_add(wire_bytes, Ordering::Relaxed);
         } else {
             inner.counters.dropped.fetch_add(written, Ordering::Relaxed);
-            q.wal_v3.store(false, Ordering::Release);
+            clear_peer_caps(q);
             conn = None;
             retry_at = Instant::now() + cfg.backoff_min;
         }
         if out.capacity() > 1 << 20 {
             out = Vec::new();
         }
+        if wire.capacity() > 1 << 20 {
+            wire = Vec::new();
+        }
     }
-    if let Some((c, _)) = conn {
-        close(c);
+    if let Some(c) = conn {
+        close_dialed(c);
     }
 }
 
@@ -744,6 +973,78 @@ fn invalid(why: &'static str) -> io::Error {
     io::Error::new(io::ErrorKind::InvalidData, why)
 }
 
+/// Per-connection streaming `zstd` decoder state on [`ALPN_RAFT_FWD_WAL3_ZSTD`]
+/// inbound streams.
+struct ZstdRecv {
+    dec: zstd::stream::raw::Decoder<'static>,
+    /// Fixed 64 KiB heap buffer for bounded incremental decompression (never on the
+    /// thread stack; bounds peak memory even against high-ratio zip bombs).
+    scratch: Vec<u8>,
+    /// `true` while inside an unfinished `zstd` frame (`remaining != 0`).
+    in_frame: bool,
+}
+
+impl ZstdRecv {
+    fn new() -> io::Result<Self> {
+        let mut dec = zstd::stream::raw::Decoder::new()?;
+        dec.set_parameter(zstd::stream::raw::DParameter::WindowLogMax(
+            MAX_ZSTD_WINDOW_LOG,
+        ))?;
+        Ok(Self {
+            dec,
+            scratch: vec![0u8; 64 * 1024],
+            in_frame: false,
+        })
+    }
+}
+
+/// Incrementally decompresses `wire_slice` into `buf` in bounded 64 KiB chunks, parsing
+/// and verifying every complete frame immediately so oversized frames or zip bombs are
+/// rejected without unbounded buffering.
+fn decode_zstd_chunk(
+    inner: &Inner,
+    z: &mut ZstdRecv,
+    wire_slice: &[u8],
+    buf: &mut Vec<u8>,
+    peer_cert: &CertificateDer<'_>,
+    authed: &mut Option<NodeId>,
+    fwd: bool,
+) -> io::Result<()> {
+    use zstd::stream::raw::{InBuffer, Operation, OutBuffer};
+
+    let mut in_buf = InBuffer::around(wire_slice);
+    loop {
+        let before_in = in_buf.pos;
+        let out_cap = z.scratch.len();
+        let mut out_buf = OutBuffer::around(z.scratch.as_mut_slice());
+        let remaining = z
+            .dec
+            .run(&mut in_buf, &mut out_buf)
+            .map_err(|_zstd| invalid("corrupt zstd stream"))?;
+        z.in_frame = remaining != 0;
+        let produced = out_buf.pos();
+        if produced > 0 {
+            inner
+                .counters
+                .bytes_raw_received
+                .fetch_add(produced as u64, Ordering::Relaxed);
+            let slice = z.scratch.get(..produced).unwrap_or_default();
+            buf.extend_from_slice(slice);
+            let consumed = deliver_frames(inner, buf, peer_cert, authed, fwd)?;
+            buf.drain(..consumed);
+            if buf.len() > 4 + MAX_MESSAGE_BYTES {
+                return Err(invalid("frame over the message cap"));
+            }
+        }
+        if in_buf.pos == wire_slice.len() && produced < out_cap {
+            return Ok(());
+        }
+        if in_buf.pos == before_in && produced == 0 {
+            return Err(invalid("stalled zstd stream"));
+        }
+    }
+}
+
 /// Serves one inbound connection until EOF, an error, a violation or shutdown.
 fn serve(inner: &Inner, sock: TcpStream) -> io::Result<()> {
     sock.set_nonblocking(false)?;
@@ -764,7 +1065,7 @@ fn serve(inner: &Inner, sock: TcpStream) -> io::Result<()> {
             Err(e) => return Err(e),
         }
     }
-    let Some((fwd, _wal_v3)) = negotiated(s.conn.alpn_protocol()) else {
+    let Some(cap) = negotiated(s.conn.alpn_protocol()) else {
         s.conn.send_close_notify();
         drop(s.flush());
         return Err(invalid("peer did not negotiate canonical Raft ALPN"));
@@ -775,18 +1076,50 @@ fn serve(inner: &Inner, sock: TcpStream) -> io::Result<()> {
         .and_then(|c| c.first())
         .cloned()
         .ok_or_else(|| invalid("no client certificate"))?;
+    let mut zstd_recv = if cap.zstd {
+        Some(ZstdRecv::new()?)
+    } else {
+        None
+    };
     let mut authed: Option<NodeId> = None;
     let mut buf: Vec<u8> = Vec::new();
     let mut chunk = vec![0u8; 64 * 1024];
     while !inner.stop.load(Ordering::Acquire) {
-        match s.read(&mut chunk) {
-            Ok(0) => return Ok(()),
-            Ok(n) => buf.extend_from_slice(chunk.get(..n).unwrap_or_default()),
+        let n = match s.read(&mut chunk) {
+            Ok(0) => {
+                if !buf.is_empty() || zstd_recv.as_ref().is_some_and(|z| z.in_frame) {
+                    return Err(invalid("truncated peer stream"));
+                }
+                return Ok(());
+            }
+            Ok(n) => n,
             Err(e) if timed_out(&e) => continue,
             Err(e) => return Err(e),
+        };
+        let wire_slice = chunk.get(..n).unwrap_or_default();
+        inner
+            .counters
+            .bytes_wire_received
+            .fetch_add(n as u64, Ordering::Relaxed);
+        if let Some(z) = zstd_recv.as_mut() {
+            decode_zstd_chunk(
+                inner,
+                z,
+                wire_slice,
+                &mut buf,
+                &peer_cert,
+                &mut authed,
+                cap.fwd,
+            )?;
+        } else {
+            inner
+                .counters
+                .bytes_raw_received
+                .fetch_add(n as u64, Ordering::Relaxed);
+            buf.extend_from_slice(wire_slice);
+            let consumed = deliver_frames(inner, &buf, &peer_cert, &mut authed, cap.fwd)?;
+            buf.drain(..consumed);
         }
-        let consumed = deliver_frames(inner, &buf, &peer_cert, &mut authed, fwd)?;
-        buf.drain(..consumed);
         if buf.capacity() > 2 * MAX_MESSAGE_BYTES {
             buf.shrink_to(MAX_MESSAGE_BYTES);
         }
@@ -881,4 +1214,57 @@ fn verify_identity(cert: &CertificateDer<'_>, from: NodeId, suffix: &str) -> io:
     let ee = webpki::EndEntityCert::try_from(cert).map_err(|_bad| invalid("client certificate"))?;
     ee.verify_is_valid_for_subject_name(&name)
         .map_err(|_bad| invalid("client certificate does not name the sending replica"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alpn_capability_matrix_and_preference_order() {
+        let offered = alpn_protocols();
+        assert_eq!(
+            offered,
+            vec![
+                ALPN_RAFT_FWD_WAL3_ZSTD.to_vec(),
+                ALPN_RAFT_FWD_WAL3.to_vec(),
+                ALPN_RAFT_FWD.to_vec(),
+                ALPN_RAFT.to_vec(),
+            ]
+        );
+        assert_eq!(
+            negotiated(Some(ALPN_RAFT_FWD_WAL3_ZSTD)),
+            Some(Negotiated {
+                fwd: true,
+                wal_v3: true,
+                zstd: true,
+            })
+        );
+        assert_eq!(
+            negotiated(Some(ALPN_RAFT_FWD_WAL3)),
+            Some(Negotiated {
+                fwd: true,
+                wal_v3: true,
+                zstd: false,
+            })
+        );
+        assert_eq!(
+            negotiated(Some(ALPN_RAFT_FWD)),
+            Some(Negotiated {
+                fwd: true,
+                wal_v3: false,
+                zstd: false,
+            })
+        );
+        assert_eq!(
+            negotiated(Some(ALPN_RAFT)),
+            Some(Negotiated {
+                fwd: false,
+                wal_v3: false,
+                zstd: false,
+            })
+        );
+        assert_eq!(negotiated(Some(b"rk-raft/2")), None);
+        assert_eq!(negotiated(None), None);
+    }
 }
