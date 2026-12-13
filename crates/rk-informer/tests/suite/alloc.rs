@@ -525,13 +525,13 @@ async fn relist_incremental_soa_avoids_full_rebuild_allocations() {
     );
 
     assert!(
-        modified_bytes.saturating_add(150_000) < populate_bytes,
+        modified_bytes.saturating_add(150 * 1024) < populate_bytes,
         "expected incremental SoA relist to save >150 KiB vs full populate: \
          populate=({populate_allocs} allocs, {populate_bytes} B), \
          modified=({modified_allocs} allocs, {modified_bytes} B)"
     );
     assert!(
-        unchanged_bytes.saturating_add(150_000) < populate_bytes,
+        unchanged_bytes.saturating_add(150 * 1024) < populate_bytes,
         "expected unchanged relist to save >150 KiB vs full populate: \
          populate=({populate_allocs} allocs, {populate_bytes} B), \
          unchanged=({unchanged_allocs} allocs, {unchanged_bytes} B)"
