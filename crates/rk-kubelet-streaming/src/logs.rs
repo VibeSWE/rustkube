@@ -817,7 +817,7 @@ impl CriAssembler {
         }
     }
 
-    const fn for_follower(prefix: bool) -> Self {
+    fn for_follower(prefix: bool) -> Self {
         Self {
             timestamps: if prefix {
                 TimestampMode::Prefix
