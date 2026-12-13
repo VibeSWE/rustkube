@@ -20,6 +20,7 @@ This is an iteration harness, not a release gate: it writes no RC evidence.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import http.client
 import importlib.util
 import json
@@ -60,7 +61,28 @@ def resolve_server_binary(bin_dir: str | None) -> pathlib.Path:
         candidate = base / name
         if candidate.is_file() and os.access(candidate, os.X_OK):
             return candidate
-    raise GateError(f"no rustkube binary in {base}. Build with cargo build --release --locked -p rustkube")
+    raise GateError(f"no rustkube binary in {base}. Use tools/load-test/run.sh or pass --bin-dir")
+
+
+def identify_build(binary: pathlib.Path) -> dict[str, Any]:
+    """Identify the exact executable before timing. Prebuilt controls need no metadata."""
+    digest = hashlib.sha256()
+    with binary.open("rb") as stream:
+        for block in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(block)
+    result = {"sha256": digest.hexdigest()}
+    manifest = binary.with_name(binary.name + ".build.json")
+    if manifest.is_file():
+        try:
+            meta = json.loads(manifest.read_text())
+        except (ValueError, UnicodeError) as exc:
+            raise GateError(f"invalid build metadata in {manifest}") from exc
+        check(isinstance(meta, dict) and meta.get("sha256") == result["sha256"],
+              f"{manifest} does not match {binary}. Copy both files from the same build.")
+        for key in ("tool", "policy", "revision", "rustc"):
+            if isinstance(meta.get(key), str):
+                result[key] = meta[key]
+    return result
 
 
 NAMESPACE = "default"
@@ -348,6 +370,7 @@ def run_live(args: argparse.Namespace) -> dict[str, Any]:
         "gate": "load-test",
         "ok": False,
         "binary": str(binary),
+        "build": identify_build(binary),
         "duration_s": args.duration,
         "concurrency": args.concurrency,
         "checks": {},
@@ -423,7 +446,7 @@ def run_live(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    parser = argparse.ArgumentParser(description="Load test for the RustKube apiserver.")
     parser.add_argument("--bin-dir", default=os.environ.get("RK_LOAD_TEST_BIN_DIR"))
     parser.add_argument("--duration", type=float, default=30.0)
     parser.add_argument("--concurrency", type=int, default=8)

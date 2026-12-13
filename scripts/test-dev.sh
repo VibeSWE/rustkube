@@ -94,7 +94,7 @@ touch "$other/backend/1.99.1/$plugin"
 echo '{"name": "forge", "version": "v0.2.0"}' > "$other/manifest.json"
 expect 'forge check' EXPECT_BACKEND="$other/backend/1.99.1/$plugin" FORGE_HOME="$other" RUSTUP_TOOLCHAIN=1.99.1 ./dev check
 refuse 'no backend for Rust 1.100.1' FORGE_HOME="$other" ./dev check
-sed -i 's/v0.2.0/v0.1.3/' "$other/manifest.json"
+echo '{"name": "forge", "version": "v0.1.3"}' > "$other/manifest.json"
 expect 'forge check' FORGE_HOME="$other" ./dev check
 refuse 'is not a Forge v0.2.0 installation' RUSTKUBE_FORGE_HOME="$other" ./dev check
 
@@ -128,13 +128,22 @@ expect "python3 -B $PWD/tools/forge-pgo/forge_pgo.py --forge $home/bin/forge mix
 expect 'cargo build --release --locked -p rustkube --bin rustkube' RUSTKUBE_DEV_TOOL=cargo ./dev release
 expect 'cargo build --release --locked -p rustkube --bin rustkube' CI=1 ./dev release
 refuse 'takes no options' RUSTKUBE_DEV_TOOL=cargo ./dev release mixed
-invoke PATH="$pybin:$bin:/usr/bin:/bin" tools/load-test/run.sh --duration 1 >"$work/load" 2>/dev/null
-grep -Fxq "python3 -B $PWD/tools/forge-pgo/forge_pgo.py --forge $home/bin/forge z" "$work/load"
-grep -Fxq "python3 $PWD/tools/load-test/load_test.py --duration 1" "$work/load"
-invoke PATH="$pybin:$bin:/usr/bin:/bin" RK_LOAD_TEST_BUILD=forge-mixed tools/load-test/run.sh >"$work/load" 2>/dev/null
-grep -q 'forge_pgo.py --forge .* mixed$' "$work/load"
-invoke PATH="$pybin:$bin:/usr/bin:/bin" RK_LOAD_TEST_BUILD=cargo tools/load-test/run.sh >"$work/load" 2>/dev/null
-grep -Fxq 'cargo build --release --locked -p rustkube --bin rustkube' "$work/load"
+load_path="$pybin:$bin:/usr/bin:/bin"
+load="python3 $PWD/tools/load-test/load_test.py"
+expect "$load --duration 1" PATH="$load_path" tools/load-test/run.sh --duration 1
+grep -Fxq "python3 -B $PWD/tools/forge-pgo/forge_pgo.py --forge $home/bin/forge z" "$work/stderr"
+expect "$load" PATH="$load_path" RUSTKUBE_DEV_TOOL=cargo RK_LOAD_TEST_BUILD=forge-mixed tools/load-test/run.sh
+grep -q 'forge_pgo.py --forge .* mixed$' "$work/stderr"
+for override in RK_LOAD_TEST_BUILD=cargo RUSTKUBE_DEV_TOOL=cargo CI=true; do
+    expect "$load" PATH="$load_path" "$override" tools/load-test/run.sh
+    grep -Fxq 'cargo build --release --locked -p rustkube --bin rustkube' "$work/stderr"
+done
+expect "$load --bin-dir /prebuilt" PATH="$load_path" tools/load-test/run.sh --bin-dir /prebuilt
+[[ ! -s $work/stderr ]]
+expect "$load" PATH="$load_path" RK_LOAD_TEST_BIN_DIR=/prebuilt tools/load-test/run.sh
+[[ ! -s $work/stderr ]]
+expect "$load --help" PATH="$load_path" tools/load-test/run.sh --help
+[[ ! -s $work/stderr ]]
 if invoke RK_LOAD_TEST_BUILD=llvm tools/load-test/run.sh >/dev/null 2>&1; then exit 1; fi
 
 # No silent fallback: unsupported toolchains and a missing Forge stop the build.

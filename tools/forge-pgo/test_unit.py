@@ -103,7 +103,51 @@ class Launcher(unittest.TestCase):
         self.assertEqual(self.run_launcher(app, 'other')[0], 2)
 
 
+class CargoOutputs(unittest.TestCase):
+    def test_moves_only_the_instrumented_binary_in_both_layouts(self):
+        for relative in ('deps/rustkube-1234', 'build/rustkube/1234/out/rustkube'):
+            with self.subTest(relative=relative), tempfile.TemporaryDirectory() as tmp:
+                root = Path(tmp) / 'release'
+                output = root / relative
+                output.parent.mkdir(parents=True)
+                binary = root / 'rustkube'
+                binary.write_bytes(b'instrumented')
+                os.link(binary, output)
+                unrelated = root / 'rustkube-other'
+                unrelated.write_bytes(binary.read_bytes())
+                dest = Path(tmp) / 'instrumented'
+                forge_pgo.move_executable(binary, dest)
+                self.assertFalse(binary.exists())
+                self.assertFalse(output.exists())
+                self.assertTrue((dest / 'rustkube').samefile(dest / 'cargo-output'))
+                self.assertEqual(unrelated.read_bytes(), b'instrumented')
+
+    def test_refuses_ambiguous_or_missing_links(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            binary = Path(tmp) / 'rustkube'
+            binary.touch()
+            dest = Path(tmp) / 'instrumented'
+            for count in (0, 2):
+                for i in range(count):
+                    os.link(binary, Path(tmp) / f'rustkube-{i}')
+                with self.assertRaises(SystemExit):
+                    forge_pgo.move_executable(binary, dest)
+                self.assertTrue(binary.exists())
+                self.assertFalse(dest.exists())
+
+
 class Publish(unittest.TestCase):
+    def test_staging_failure_preserves_previous_build(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp)
+            (dest / 'rustkube').write_bytes(b'previous')
+            (dest / 'rustkube.build.json').write_text('{"policy":"mixed"}')
+            with self.assertRaises(FileNotFoundError):
+                forge_pgo.publish(dest / 'missing', dest, dict(policy='z'))
+            self.assertEqual((dest / 'rustkube').read_bytes(), b'previous')
+            self.assertEqual(json.loads((dest / 'rustkube.build.json').read_text()), {'policy': 'mixed'})
+            self.assertEqual(sorted(p.name for p in dest.iterdir()), ['rustkube', 'rustkube.build.json'])
+
     def test_replaces_binary_and_provenance(self):
         with tempfile.TemporaryDirectory() as tmp:
             tmp = Path(tmp)

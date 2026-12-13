@@ -20,6 +20,7 @@ target/forge-pgo/release/rustkube with rustkube.build.json beside it.
 import argparse
 import csv
 from datetime import datetime, timezone
+import fcntl
 import hashlib
 import json
 import os
@@ -29,6 +30,7 @@ import resource
 import shutil
 import subprocess
 import sys
+import tempfile
 import time
 
 REPO = Path(__file__).resolve().parents[2]
@@ -108,29 +110,38 @@ def digest(path):
 
 
 def publish(binary, dest_dir, info):
-    """Atomically replace dest_dir/rustkube and its provenance file."""
+    """Stage both files before replacing a build. Serialize concurrent publishers."""
     dest_dir.mkdir(parents=True, exist_ok=True)
     meta = dest_dir / 'rustkube.build.json'
-    meta.unlink(missing_ok=True)  # never leave provenance for a different binary
-    tmp = dest_dir / '.rustkube.tmp'
-    shutil.copy2(binary, tmp)
-    os.replace(tmp, dest_dir / 'rustkube')
-    tmp_meta = dest_dir / '.rustkube.build.json.tmp'
-    tmp_meta.write_text(json.dumps(info, indent=2) + '\n')
-    os.replace(tmp_meta, meta)
+    with tempfile.TemporaryDirectory(prefix='.publish-', dir=dest_dir) as stage:
+        tmp = Path(stage) / 'rustkube'
+        tmp_meta = Path(stage) / meta.name
+        shutil.copy2(binary, tmp)
+        tmp_meta.write_text(json.dumps(info, indent=2) + '\n')
+        fd = os.open(dest_dir, os.O_RDONLY)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            meta.unlink(missing_ok=True)  # no stale provenance if interrupted
+            os.replace(tmp, dest_dir / 'rustkube')
+            os.replace(tmp_meta, meta)
+        finally:
+            os.close(fd)
     return dest_dir / 'rustkube'
 
 
 def move_executable(binary, destination):
-    # Only move the just-built executable and its hard link within this
-    # run's private target. A missing output makes Cargo rerun this unit.
-    links = [p for p in (binary.parent / 'deps').glob('rustkube-*')
-             if p.is_file() and not p.is_symlink() and p.samefile(binary)]
+    # Cargo 1.99 uses deps/rustkube-<hash>. Cargo 1.100 uses
+    # build/rustkube/<hash>/out/rustkube. Identify the private build output
+    # by inode so a layout change cannot move another crate's artifact.
+    links = [p for p in binary.parent.rglob('rustkube*')
+             if p != binary and not p.is_symlink() and p.is_file() and p.samefile(binary)]
     if len(links) != 1 or binary.is_symlink():
-        raise SystemExit('Expected one Cargo hard link to the release executable')
+        raise SystemExit(f'Expected one Cargo hard link to {binary}, found {len(links)}')
     destination.mkdir()
-    for p in (binary, links[0]):
-        p.rename(destination / p.name)
+    # The two paths can now have the same basename. Missing both forces
+    # Cargo to rerun only this unit while reusing the libraries.
+    links[0].rename(destination / 'cargo-output')
+    binary.rename(destination / binary.name)
 
 
 def fixture(path):
@@ -160,7 +171,7 @@ def parse_args(argv):
     parser.add_argument('policy', choices=('z', 'mixed'), nargs='?', default='z')
     parser.add_argument('--forge', type=Path, required=True, help=argparse.SUPPRESS)
     parser.add_argument('--jobs', type=int, default=4, help='Build jobs (measured with 4)')
-    parser.add_argument('--out', type=Path, help='New directory for builds, profiles and logs')
+    parser.add_argument('--out', type=Path, help='New directory to keep both builds, profiles and logs')
     parser.add_argument('--no-publish', action='store_true',
                         help='Leave target/forge-pgo/release unchanged')
     opts = parser.parse_args(argv)
@@ -237,6 +248,8 @@ def main(argv=None):
             units, app, ok = forge_units(list(csv.reader(f, delimiter='\t')))
         if not ok:
             raise SystemExit(f'Forge did not compile the expected application code. See {trace}')
+        if step == 'use' and len(units) != 1:
+            raise SystemExit(f'Expected only the final binary to rebuild. See {trace}')
         summary[step].update(units=len(units), project_units=len(app), sha256=digest(binary))
         print(f'{step} took {summary[step]["seconds"]:.1f} s, Rust units compiled = {len(units)}', flush=True)
         return log
@@ -287,6 +300,12 @@ def main(argv=None):
         print(f'{binary}  ({summary["bytes"] / 1024 ** 2:.2f} MiB)')
     else:
         print(f'{publish(binary, REPO / PUBLISH_DIR, summary)}  ({summary["bytes"] / 1024 ** 2:.2f} MiB, {opts.policy})')
+        if opts.out is None:
+            # Repeated load tests on small VM disks should not accumulate a
+            # complete target tree and an instrumented binary for every run.
+            # Retain the profiles, command logs and result.json for inspection.
+            shutil.rmtree(out / 'build')
+            shutil.rmtree(out / 'instrumented')
 
 
 if __name__ == '__main__':
