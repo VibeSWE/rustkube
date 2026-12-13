@@ -4152,3 +4152,173 @@ async fn reject_429_status_json_body_is_byte_stable() {
     );
     drop(holder);
 }
+
+/// Precomputed PF UID headers preserve exact header values across exempt and
+/// limited fast paths, live `reload()` UID updates, invalid UID characters,
+/// post-classification UID mutation, and `Classification` equality.
+#[tokio::test]
+async fn precomputed_uid_headers_preserve_reload_mutation_and_invalid_uid_behavior() {
+    let header_val = |headers: &HeaderMap, name: &str| {
+        headers
+            .get(name)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned)
+    };
+
+    // 1. Bootstrap exempt and limited fast paths emit canonical UIDs.
+    let boot = ApfController::with_bootstrap(ApfConfig::default());
+    let exempt_req = RequestInfo::resource("admin", "get", "", "pods")
+        .with_namespace("default")
+        .with_group(GROUP_SYSTEM_MASTERS)
+        .with_group(GROUP_SYSTEM_AUTHENTICATED);
+    let limited_req =
+        RequestInfo::resource("system:serviceaccount:default:app", "list", "", "pods")
+            .with_namespace("default")
+            .with_group(GROUP_SYSTEM_SERVICE_ACCOUNTS)
+            .with_group(GROUP_SYSTEM_AUTHENTICATED);
+
+    let mut headers = HeaderMap::new();
+    let exempt_permit = boot
+        .acquire(&exempt_req, WorkEstimate::single())
+        .await
+        .expect("exempt permit");
+    exempt_permit.write_http_headers(&mut headers);
+    assert_eq!(
+        header_val(&headers, HEADER_FLOW_SCHEMA_UID),
+        Some(flow_schema_uid(FS_EXEMPT))
+    );
+    assert_eq!(
+        header_val(&headers, HEADER_PRIORITY_LEVEL_UID),
+        Some(priority_level_uid(PL_EXEMPT))
+    );
+    drop(exempt_permit);
+
+    headers.clear();
+    let limited_permit = boot
+        .acquire(&limited_req, WorkEstimate::single())
+        .await
+        .expect("limited permit");
+    limited_permit.write_http_headers(&mut headers);
+    assert_eq!(
+        header_val(&headers, HEADER_FLOW_SCHEMA_UID),
+        Some(flow_schema_uid(FS_SERVICE_ACCOUNTS))
+    );
+    assert_eq!(
+        header_val(&headers, HEADER_PRIORITY_LEVEL_UID),
+        Some(priority_level_uid(PL_WORKLOAD_LOW))
+    );
+    drop(limited_permit);
+
+    // 2. Live reload with changed UIDs updates emitted headers for new requests
+    //    without affecting an already-held permit.
+    let mut pl_v1 = custom_limited_queue_pl("custom-pl", 10, 0, Some(0), 4, 2, 8);
+    pl_v1.metadata.uid = "pl-uid-v1".to_owned();
+    let mut fs_v1 = custom_user_fs(
+        "custom-fs",
+        "custom-pl",
+        10,
+        "alice",
+        Some(DISTINGUISHER_BY_USER),
+    );
+    fs_v1.metadata.uid = "fs-uid-v1".to_owned();
+
+    let ctrl = ApfController::new(
+        ApfConfig {
+            max_requests_inflight: 4,
+            max_mutating_requests_inflight: 0,
+            request_wait_limit: Duration::from_secs(5),
+            default_retry_after_secs: 1,
+            apiserver_metrics: None,
+        },
+        &[fs_v1.clone()],
+        &[pl_v1.clone(), zero_share_catch_all_pl()],
+    );
+    let alice_req = RequestInfo::resource("alice", "get", "", "pods").with_namespace("default");
+    let permit_v1 = ctrl
+        .acquire(&alice_req, WorkEstimate::single())
+        .await
+        .expect("v1 permit");
+
+    let mut pl_v2 = pl_v1;
+    pl_v2.metadata.uid = "pl-uid-v2".to_owned();
+    let mut fs_v2 = fs_v1;
+    fs_v2.metadata.uid = "fs-uid-v2".to_owned();
+    ctrl.reload(
+        &[fs_v2.clone()],
+        &[pl_v2.clone(), zero_share_catch_all_pl()],
+    );
+
+    let permit_v2 = ctrl
+        .acquire(&alice_req, WorkEstimate::single())
+        .await
+        .expect("v2 permit");
+
+    let mut h_v1 = HeaderMap::new();
+    permit_v1.write_http_headers(&mut h_v1);
+    assert_eq!(
+        header_val(&h_v1, HEADER_FLOW_SCHEMA_UID).as_deref(),
+        Some("fs-uid-v1")
+    );
+    assert_eq!(
+        header_val(&h_v1, HEADER_PRIORITY_LEVEL_UID).as_deref(),
+        Some("pl-uid-v1")
+    );
+
+    let mut h_v2 = HeaderMap::new();
+    permit_v2.write_http_headers(&mut h_v2);
+    assert_eq!(
+        header_val(&h_v2, HEADER_FLOW_SCHEMA_UID).as_deref(),
+        Some("fs-uid-v2")
+    );
+    assert_eq!(
+        header_val(&h_v2, HEADER_PRIORITY_LEVEL_UID).as_deref(),
+        Some("pl-uid-v2")
+    );
+
+    // 3. Mutating UID fields after classification falls back cleanly and
+    //    preserves logical `PartialEq` semantics.
+    let mut mutated = permit_v1.classification().clone();
+    mutated.flow_schema_uid = Arc::from("fs-uid-v2");
+    mutated.priority_level_uid = Arc::from("pl-uid-v2");
+    mutated.flow_hash = permit_v2.classification().flow_hash;
+    assert_eq!(&mutated, permit_v2.classification());
+
+    let mut h_mut = HeaderMap::new();
+    mutated.write_http_headers(&mut h_mut);
+    assert_eq!(
+        header_val(&h_mut, HEADER_FLOW_SCHEMA_UID).as_deref(),
+        Some("fs-uid-v2")
+    );
+    assert_eq!(
+        header_val(&h_mut, HEADER_PRIORITY_LEVEL_UID).as_deref(),
+        Some("pl-uid-v2")
+    );
+
+    mutated.flow_schema_uid = Arc::from("bad\nuid");
+    let mut h_mut_invalid = HeaderMap::new();
+    mutated.write_http_headers(&mut h_mut_invalid);
+    assert!(h_mut_invalid.get(HEADER_FLOW_SCHEMA_UID).is_none());
+    assert_eq!(
+        header_val(&h_mut_invalid, HEADER_PRIORITY_LEVEL_UID).as_deref(),
+        Some("pl-uid-v2")
+    );
+    drop(permit_v1);
+    drop(permit_v2);
+
+    // 4. Invalid UID configured at compile time omits only the invalid header.
+    let mut fs_bad = fs_v2;
+    fs_bad.metadata.uid = "invalid\r\nheader".to_owned();
+    ctrl.reload(&[fs_bad], &[pl_v2, zero_share_catch_all_pl()]);
+    let permit_bad = ctrl
+        .acquire(&alice_req, WorkEstimate::single())
+        .await
+        .expect("permit with invalid fs uid");
+    let mut h_bad = HeaderMap::new();
+    permit_bad.write_http_headers(&mut h_bad);
+    assert!(h_bad.get(HEADER_FLOW_SCHEMA_UID).is_none());
+    assert_eq!(
+        header_val(&h_bad, HEADER_PRIORITY_LEVEL_UID).as_deref(),
+        Some("pl-uid-v2")
+    );
+    drop(permit_bad);
+}

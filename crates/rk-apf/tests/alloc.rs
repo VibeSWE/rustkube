@@ -10,8 +10,6 @@
 //!    Kubernetes `Status` JSON response;
 //! 4. `ApfSnapshot` references pinned by a queued waiter;
 //! 5. the size of the `ApfController::acquire` / `admit_request` futures.
-//!
-//! Every budget starts at `usize::MAX`; the owner pins the measured values.
 
 #![allow(
     clippy::unwrap_used,
@@ -236,7 +234,6 @@ fn admitted_request_allocs(
 }
 
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn request_path_allocs_exempt_and_limited_fast_path() {
     // Sanity-check the TLS counter itself.
     let (boxed, sanity) = count_allocs(|| black_box(Box::new([7u8; 64])));
@@ -253,9 +250,9 @@ fn request_path_allocs_exempt_and_limited_fast_path() {
         .with_group(GROUP_SYSTEM_AUTHENTICATED);
     let (is_exempt, n) = admitted_request_allocs(&ctrl, &exempt_req, &mut headers);
     assert!(is_exempt);
-    const EXEMPT_REQUEST_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
-    assert!(
-        n <= EXEMPT_REQUEST_ALLOCS_BUDGET,
+    const EXEMPT_REQUEST_ALLOCS_BUDGET: usize = 0;
+    assert_eq!(
+        n, EXEMPT_REQUEST_ALLOCS_BUDGET,
         "EXEMPT_REQUEST_ALLOCS measured {n}"
     );
 
@@ -267,7 +264,7 @@ fn request_path_allocs_exempt_and_limited_fast_path() {
         .with_group(GROUP_SYSTEM_AUTHENTICATED);
     let (is_exempt, n) = admitted_request_allocs(&ctrl, &sa_req, &mut headers);
     assert!(!is_exempt);
-    const LIMITED_FAST_REQUEST_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const LIMITED_FAST_REQUEST_ALLOCS_BUDGET: usize = 1;
     assert!(
         n <= LIMITED_FAST_REQUEST_ALLOCS_BUDGET,
         "LIMITED_FAST_REQUEST_ALLOCS measured {n}"
@@ -275,7 +272,6 @@ fn request_path_allocs_exempt_and_limited_fast_path() {
 }
 
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn borrowing_slow_path_allocs() {
     //   owner:    nominal=6, lendable=50% => min=3 (idle donor)
     //   borrower: nominal=6, lendable=0%, borrowing_limit=50% => max=9
@@ -315,7 +311,7 @@ fn borrowing_slow_path_allocs() {
             .borrowed_seats,
         1
     );
-    const BORROW_SLOW_PATH_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const BORROW_SLOW_PATH_ALLOCS_BUDGET: usize = 1;
     assert!(
         n <= BORROW_SLOW_PATH_ALLOCS_BUDGET,
         "BORROW_SLOW_PATH_ALLOCS measured {n}"
@@ -325,7 +321,6 @@ fn borrowing_slow_path_allocs() {
 }
 
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn reject_429_path_allocs() {
     let pls = vec![
         limited_pl("rej", 10, 0, 0, None),
@@ -355,7 +350,7 @@ fn reject_429_path_allocs() {
     });
     assert_eq!(resp.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(resp.headers().len(), 4);
-    const REJECT_429_ALLOCS_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const REJECT_429_ALLOCS_BUDGET: usize = 6;
     assert!(
         n <= REJECT_429_ALLOCS_BUDGET,
         "REJECT_429_ALLOCS measured {n}"
@@ -365,7 +360,6 @@ fn reject_429_path_allocs() {
 }
 
 #[tokio::test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 async fn queued_waiter_snapshot_pins() {
     let pls = vec![
         limited_pl("q", 10, 0, 0, Some(queue_cfg(4, 1, 8))),
@@ -400,9 +394,9 @@ async fn queued_waiter_snapshot_pins() {
     let snap = ctrl.snapshot();
     let pins = Arc::strong_count(&snap) - 2;
     drop(snap);
-    const QUEUED_WAITER_SNAPSHOT_PINS_BUDGET: usize = usize::MAX; // owner pins after measuring
-    assert!(
-        pins <= QUEUED_WAITER_SNAPSHOT_PINS_BUDGET,
+    const QUEUED_WAITER_SNAPSHOT_PINS_BUDGET: usize = 0;
+    assert_eq!(
+        pins, QUEUED_WAITER_SNAPSHOT_PINS_BUDGET,
         "QUEUED_WAITER_SNAPSHOT_PINS measured {pins}"
     );
 
@@ -415,20 +409,19 @@ async fn queued_waiter_snapshot_pins() {
 }
 
 #[test]
-#[allow(clippy::absurd_extreme_comparisons)] // `usize::MAX` budgets until the owner pins them
 fn acquire_future_sizes() {
     let ctrl = ApfController::with_bootstrap(ApfConfig::default());
     let req = RequestInfo::resource("admin", "get", "", "pods");
 
     let n = core::mem::size_of_val(&ctrl.acquire(&req, WorkEstimate::single()));
-    const ACQUIRE_FUTURE_BYTES_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const ACQUIRE_FUTURE_BYTES_BUDGET: usize = 720;
     assert!(
         n <= ACQUIRE_FUTURE_BYTES_BUDGET,
         "ACQUIRE_FUTURE_BYTES measured {n}"
     );
 
     let n = core::mem::size_of_val(&ctrl.admit_request(&req, WorkEstimate::single()));
-    const ADMIT_REQUEST_FUTURE_BYTES_BUDGET: usize = usize::MAX; // owner pins after measuring
+    const ADMIT_REQUEST_FUTURE_BYTES_BUDGET: usize = 768;
     assert!(
         n <= ADMIT_REQUEST_FUTURE_BYTES_BUDGET,
         "ADMIT_REQUEST_FUTURE_BYTES measured {n}"

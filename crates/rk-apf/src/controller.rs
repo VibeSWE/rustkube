@@ -302,7 +302,7 @@ impl ApfController {
             let classification = snap.classifier.classify(req);
             let level = snap
                 .level_handles
-                .get(classification.priority_level_index)
+                .get(classification.uid_headers.priority_level_index)
                 .cloned();
             (classification, level)
         });

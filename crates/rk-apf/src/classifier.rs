@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::SystemTime;
 
+use http::header::HeaderValue;
 use rk_api_flowcontrol::{
     FlowSchema, FlowSchemaCondition, FlowSchemaStatus, NonResourcePolicyRule,
     PolicyRulesWithSubjects, PriorityLevelConfiguration, PriorityLevelConfigurationCondition,
@@ -24,7 +25,7 @@ use crate::bootstrap::{
     mandatory_exempt_priority_level, priority_level_uid,
 };
 use crate::hash::flow_hash;
-use crate::request::{Classification, RequestInfo};
+use crate::request::{Classification, PrecomputedUidHeaders, RequestInfo, precompute_header_value};
 
 /// Default `matchingPrecedence` when a `FlowSchema` omits or zeros the field.
 pub const DEFAULT_MATCHING_PRECEDENCE: i32 = 1000;
@@ -156,6 +157,7 @@ pub struct CompiledFlowSchema {
     pub distinguisher: DistinguisherMode,
     /// Referenced priority level index in [`CompiledClassifier::priority_levels`].
     pub priority_level_index: usize,
+    uid_headers: Arc<PrecomputedUidHeaders>,
     rules: Vec<CompiledPolicyRule>,
 }
 
@@ -167,6 +169,7 @@ pub struct CompiledClassifier {
     flow_schemas: Vec<CompiledFlowSchema>,
     fallback_schema_name: Arc<str>,
     fallback_schema_uid: Arc<str>,
+    fallback_uid_headers: Arc<PrecomputedUidHeaders>,
     fallback_distinguisher: DistinguisherMode,
     fallback_pl_index: usize,
     flow_schema_statuses: BTreeMap<String, FlowSchemaStatus>,
@@ -284,6 +287,11 @@ impl CompiledClassifier {
             mandatory_catch_all_priority_level,
         );
 
+        let pl_uid_headers: Vec<Option<HeaderValue>> = compiled_pls
+            .iter()
+            .map(|pl| precompute_header_value(&pl.uid))
+            .collect();
+
         let mut fs_map: BTreeMap<String, &FlowSchema> = BTreeMap::new();
         for fs in flow_schemas {
             if !fs.metadata.name.is_empty() {
@@ -295,6 +303,7 @@ impl CompiledClassifier {
             &fs_map,
             &pl_map,
             &pl_indices,
+            &pl_uid_headers,
             exempt_pl_index,
             fallback_pl_index,
             prev,
@@ -315,6 +324,13 @@ impl CompiledClassifier {
             priority_levels: compiled_pls,
             flow_schemas: bundle.active_schemas,
             fallback_schema_name: Arc::from(FS_CATCH_ALL),
+            // Total fallback always uses the catch-all priority level, even when
+            // a configured catch-all schema targets a different level.
+            fallback_uid_headers: Arc::new(PrecomputedUidHeaders::new(
+                &bundle.fallback_schema_uid,
+                fallback_pl_index,
+                &pl_uid_headers,
+            )),
             fallback_schema_uid: bundle.fallback_schema_uid,
             fallback_distinguisher: bundle.fallback_distinguisher,
             fallback_pl_index,
@@ -389,7 +405,7 @@ impl CompiledClassifier {
                         distinguisher,
                         flow_hash: hash,
                         is_exempt: pl.is_exempt(),
-                        priority_level_index: schema.priority_level_index,
+                        uid_headers: Arc::clone(&schema.uid_headers),
                     };
                 }
             }
@@ -416,7 +432,7 @@ impl CompiledClassifier {
             distinguisher,
             flow_hash: hash,
             is_exempt,
-            priority_level_index: self.fallback_pl_index,
+            uid_headers: Arc::clone(&self.fallback_uid_headers),
         }
     }
 }
@@ -455,6 +471,7 @@ fn compile_flow_schemas(
     fs_map: &BTreeMap<String, &FlowSchema>,
     pl_map: &BTreeMap<String, &PriorityLevelConfiguration>,
     pl_indices: &BTreeMap<String, usize>,
+    pl_uid_headers: &[Option<HeaderValue>],
     exempt_pl_index: usize,
     catch_all_pl_index: usize,
     prev: Option<PrevStatuses<'_>>,
@@ -503,7 +520,7 @@ fn compile_flow_schemas(
 
         if exists {
             if let Some(&pl_index) = pl_indices.get(target_pl) {
-                let compiled = compile_flow_schema(fs, pl_index);
+                let compiled = compile_flow_schema(fs, pl_index, pl_uid_headers);
                 if name == FS_EXEMPT {
                     have_exempt_fs = true;
                 }
@@ -521,7 +538,7 @@ fn compile_flow_schemas(
     // `exempt` and `catch-all` FlowSchemas.
     if !have_exempt_fs {
         let proto = mandatory_exempt_flow_schema();
-        active_schemas.push(compile_flow_schema(&proto, exempt_pl_index));
+        active_schemas.push(compile_flow_schema(&proto, exempt_pl_index, pl_uid_headers));
     }
 
     // Upstream Kubernetes sorting order: `(matchingPrecedence, name)` ascending.
@@ -535,18 +552,20 @@ fn compile_flow_schemas(
     // so it never shadows a configured schema with `matchingPrecedence >= 10000`.
     if !have_catch_all_fs {
         let proto = mandatory_catch_all_flow_schema();
-        let compiled = compile_flow_schema(&proto, catch_all_pl_index);
+        let compiled = compile_flow_schema(&proto, catch_all_pl_index, pl_uid_headers);
         fallback_schema_uid = Some(Arc::clone(&compiled.uid));
         fallback_distinguisher = compiled.distinguisher;
         active_schemas.push(compiled);
     }
 
+    let fallback_schema_uid =
+        fallback_schema_uid.unwrap_or_else(|| Arc::from(flow_schema_uid(FS_CATCH_ALL)));
+
     CompiledFlowSchemasBundle {
         active_schemas,
         flow_schema_statuses,
         referenced_pls,
-        fallback_schema_uid: fallback_schema_uid
-            .unwrap_or_else(|| Arc::from(flow_schema_uid(FS_CATCH_ALL))),
+        fallback_schema_uid,
         fallback_distinguisher,
     }
 }
@@ -770,13 +789,22 @@ fn compile_priority_level(pl: &PriorityLevelConfiguration) -> CompiledPriorityLe
     CompiledPriorityLevel { name, uid, kind }
 }
 
-fn compile_flow_schema(fs: &FlowSchema, priority_level_index: usize) -> CompiledFlowSchema {
+fn compile_flow_schema(
+    fs: &FlowSchema,
+    priority_level_index: usize,
+    pl_uid_headers: &[Option<HeaderValue>],
+) -> CompiledFlowSchema {
     let name: Arc<str> = Arc::from(fs.metadata.name.as_str());
     let uid: Arc<str> = if fs.metadata.uid.is_empty() {
         Arc::from(flow_schema_uid(&fs.metadata.name))
     } else {
         Arc::from(fs.metadata.uid.as_str())
     };
+    let uid_headers = Arc::new(PrecomputedUidHeaders::new(
+        &uid,
+        priority_level_index,
+        pl_uid_headers,
+    ));
     let matching_precedence = if fs.spec.matching_precedence <= 0 {
         DEFAULT_MATCHING_PRECEDENCE
     } else {
@@ -801,6 +829,7 @@ fn compile_flow_schema(fs: &FlowSchema, priority_level_index: usize) -> Compiled
         matching_precedence,
         distinguisher,
         priority_level_index,
+        uid_headers,
         rules,
     }
 }
