@@ -1265,13 +1265,20 @@ impl<T: ResourceObject> IndexerStore<T> {
             let outcome = guard.replace_map(incoming, list_rv, &extracted)?;
             {
                 let mut meta_guard = self.meta.write().unwrap_or_else(PoisonError::into_inner);
-                meta_guard
+                if meta_guard
                     .soa
-                    .rebuild_from(outcome.snapshot.by_ns.iter().flat_map(|(ns, bucket)| {
-                        bucket
-                            .iter()
-                            .map(move |(name, obj)| (ns.as_ref(), name.as_ref(), obj))
-                    }));
+                    .should_rebuild_on_relist(outcome.snapshot.len)
+                {
+                    meta_guard
+                        .soa
+                        .rebuild_from(outcome.snapshot.by_ns.iter().flat_map(|(ns, bucket)| {
+                            bucket
+                                .iter()
+                                .map(move |(name, obj)| (ns.as_ref(), name.as_ref(), obj))
+                        }));
+                } else {
+                    meta_guard.soa.apply_relist_deltas(&outcome.deltas);
+                }
                 meta_guard.snapshot = Arc::clone(&outcome.snapshot);
             }
             self.snap_tx.send_replace(outcome.snapshot);
