@@ -23,13 +23,14 @@ use rk_api_core::{
     Pod, ReplicationController, ReplicationControllerCondition, ReplicationControllerStatus,
 };
 use rk_api_meta::{DeleteOptions, Preconditions, Time};
-use rk_client_api::{CreateOptions, GetOptions, NamespaceScope, RkClient, UpdateOptions};
+use rk_client_api::{CreateOptions, GetOptions, NamespaceScope, RkClient};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ControllerExpectations, ReconcileAction,
     ReconcileContext, Reconciler, WriteSink,
 };
 use rk_informer::{InformerEvent, Lister, ObjectKey, SharedIndexInformer};
 
+use crate::patch::{patch_owner_references, send_status_patch, status_diff_patch_bytes};
 use crate::replicaset::{
     BURST_REPLICAS, DeletionTracker, REPLICA_FAILURE, SLOW_START_INITIAL_BATCH_SIZE, earliest,
     expectation_requeue, slow_start_batch,
@@ -315,32 +316,20 @@ where
                         self.can_adopt(rc).await?;
                         adopt_checked = true;
                     }
-                    let mut updated = (*pod).clone();
-                    updated
-                        .metadata
-                        .owner_references
-                        .push(new_controller_ref(rc));
-                    match self
-                        .ctx
-                        .sink
-                        .update_typed(&self.ctx.request, &updated, &UpdateOptions::default())
+                    let mut refs = pod.metadata.owner_references.clone();
+                    refs.push(new_controller_ref(rc));
+                    match patch_owner_references(&self.ctx.sink, &self.ctx.request, &pod, &refs)
                         .await
                     {
-                        Ok(_) => claimed.push(Arc::new(updated)),
+                        Ok(fresh) => claimed.push(Arc::new(fresh)),
                         Err(e) if is_not_found(&e) => {}
                         Err(e) => return Err(e),
                     }
                 }
                 ClaimDecision::Release => {
-                    let mut updated = (*pod).clone();
-                    updated
-                        .metadata
-                        .owner_references
-                        .retain(|r| r.uid != rc.metadata.uid);
-                    match self
-                        .ctx
-                        .sink
-                        .update_typed(&self.ctx.request, &updated, &UpdateOptions::default())
+                    let mut refs = pod.metadata.owner_references.clone();
+                    refs.retain(|r| r.uid != rc.metadata.uid);
+                    match patch_owner_references(&self.ctx.sink, &self.ctx.request, &pod, &refs)
                         .await
                     {
                         Ok(_) => {}
@@ -459,12 +448,19 @@ where
         rc: &RcObj,
         status: ReplicationControllerStatus,
     ) -> Result<RcObj, ControllerError> {
-        let mut updated = rc.clone();
-        updated.status = status;
-        self.ctx
-            .sink
-            .update_status(&self.ctx.request, &updated, &UpdateOptions::default())
-            .await
+        let bytes = status_diff_patch_bytes(&rc.metadata, &rc.status, &status, None)?;
+        send_status_patch::<S, ReplicationController>(
+            &self.ctx.sink,
+            &self.ctx.request,
+            &rc.metadata,
+            bytes,
+            || {
+                let mut updated = rc.clone();
+                updated.status = status;
+                updated
+            },
+        )
+        .await
     }
 
     async fn sync(&self, key: &ObjectKey) -> Result<ReconcileAction, ControllerError> {

@@ -37,6 +37,10 @@ use self::util::{
     rs_spec_replicas, selector_with_label, set_condition, set_deployment_annotations_to,
     set_new_rs_annotations, set_replicas_annotations, spec_replica_sum, strip_hash,
 };
+use crate::patch::{
+    encode_root, meta_precondition, patch_owner_references, send_object_patch, send_status_patch,
+    status_diff_patch_bytes, string_map_diff,
+};
 use crate::resource::Kube;
 use crate::util::{
     ClaimDecision, ControllerContext, classify_claim, client_err, compute_hash, controller_ref,
@@ -259,18 +263,63 @@ where
         Ok(ctrl)
     }
 
-    async fn update_status(&self, d: &DObj) -> Result<DObj, ControllerError> {
-        self.ctx
-            .sink
-            .update_status(&self.ctx.request, d, &UpdateOptions::default())
-            .await
+    async fn patch_status_from(
+        &self,
+        d: &DObj,
+        old_status: &DeploymentStatus,
+        ann_diff: Option<serde_json::Map<String, serde_json::Value>>,
+    ) -> Result<DObj, ControllerError> {
+        let bytes = status_diff_patch_bytes(&d.metadata, old_status, &d.status, ann_diff)?;
+        send_status_patch::<S, Deployment>(
+            &self.ctx.sink,
+            &self.ctx.request,
+            &d.metadata,
+            bytes,
+            || d.clone(),
+        )
+        .await
     }
 
-    async fn update_rs(&self, rs: &RsObj) -> Result<RsObj, ControllerError> {
-        self.ctx
-            .sink
-            .update_typed(&self.ctx.request, rs, &UpdateOptions::default())
-            .await
+    async fn patch_rs_fields(
+        &self,
+        before: &RsObj,
+        after: &RsObj,
+        replicas_changed: bool,
+        min_ready_changed: bool,
+    ) -> Result<RsObj, ControllerError> {
+        let mut meta = meta_precondition(&before.metadata);
+        if let Some(ann) = string_map_diff(
+            before.metadata.annotations.as_ref(),
+            after.metadata.annotations.as_ref(),
+        ) {
+            meta.insert("annotations".to_owned(), serde_json::Value::Object(ann));
+        }
+        let mut root = serde_json::Map::new();
+        root.insert("metadata".to_owned(), serde_json::Value::Object(meta));
+        let mut spec = serde_json::Map::new();
+        if replicas_changed {
+            if let Some(r) = after.spec.replicas {
+                spec.insert("replicas".to_owned(), serde_json::Value::Number(r.into()));
+            }
+        }
+        if min_ready_changed {
+            spec.insert(
+                "minReadySeconds".to_owned(),
+                serde_json::Value::Number(after.spec.min_ready_seconds.into()),
+            );
+        }
+        if !spec.is_empty() {
+            root.insert("spec".to_owned(), serde_json::Value::Object(spec));
+        }
+        let bytes = encode_root(root)?;
+        send_object_patch::<S, ReplicaSet>(
+            &self.ctx.sink,
+            &self.ctx.request,
+            &before.metadata,
+            bytes,
+            || after.clone(),
+        )
+        .await
     }
 
     async fn can_adopt(&self, d: &Deployment) -> Result<(), ControllerError> {
@@ -310,20 +359,22 @@ where
                         self.can_adopt(d).await?;
                         checked = true;
                     }
-                    let mut copy = (*rs).clone();
-                    copy.metadata.owner_references.push(new_controller_ref(d));
-                    match self.update_rs(&copy).await {
+                    let mut refs = rs.metadata.owner_references.clone();
+                    refs.push(new_controller_ref(d));
+                    match patch_owner_references(&self.ctx.sink, &self.ctx.request, &rs, &refs)
+                        .await
+                    {
                         Ok(updated) => out.push(Arc::new(updated)),
                         Err(e) if is_not_found(&e) => {}
                         Err(e) => return Err(e),
                     }
                 }
                 ClaimDecision::Release => {
-                    let mut copy = (*rs).clone();
-                    copy.metadata
-                        .owner_references
-                        .retain(|r| r.uid != d.metadata.uid);
-                    match self.update_rs(&copy).await {
+                    let mut refs = rs.metadata.owner_references.clone();
+                    refs.retain(|r| r.uid != d.metadata.uid);
+                    match patch_owner_references(&self.ctx.sink, &self.ctx.request, &rs, &refs)
+                        .await
+                    {
                         Ok(_) => {}
                         Err(e) if is_not_found(&e) => {}
                         Err(e) => return Err(e),
@@ -368,16 +419,21 @@ where
     ) -> Result<RsObj, ControllerError> {
         let mut copy = existing.clone();
         let ann_changed = set_new_rs_annotations(d, &mut copy, new_revision, true, max_surge(d));
-        if ann_changed || copy.spec.min_ready_seconds != d.spec.min_ready_seconds {
+        let min_ready_changed = copy.spec.min_ready_seconds != d.spec.min_ready_seconds;
+        if ann_changed || min_ready_changed {
             copy.spec.min_ready_seconds = d.spec.min_ready_seconds;
-            return self.update_rs(&copy).await;
+            return self
+                .patch_rs_fields(existing, &copy, false, min_ready_changed)
+                .await;
         }
         let rev = copy
             .metadata
             .annotation(REVISION_ANNOTATION)
             .unwrap_or_default()
             .to_owned();
-        let mut needs_update = Self::set_deployment_revision(d, &rev);
+        let old_status = d.status.clone();
+        let rev_changed = Self::set_deployment_revision(d, &rev);
+        let mut needs_update = rev_changed;
         if progress_deadline(d).is_some() && get_condition(&d.status, cond::PROGRESSING).is_none() {
             let msg = format!("Found new replica set {:?}", copy.metadata.name);
             let now = self.ctx.now();
@@ -388,7 +444,15 @@ where
             needs_update = true;
         }
         if needs_update {
-            *d = self.update_status(d).await?;
+            let ann_diff = rev_changed.then(|| {
+                let mut m = serde_json::Map::new();
+                m.insert(
+                    REVISION_ANNOTATION.to_owned(),
+                    serde_json::Value::String(rev),
+                );
+                m
+            });
+            *d = self.patch_status_from(d, &old_status, ann_diff).await?;
         }
         Ok(copy)
     }
@@ -436,9 +500,10 @@ where
                 if ours && equal_ignore_hash(&d.spec.template, &live.spec.template) {
                     (live, true)
                 } else {
+                    let old_status = d.status.clone();
                     let cc = d.status.collision_count.unwrap_or(0).saturating_add(1);
                     d.status.collision_count = Some(cc);
-                    *d = self.update_status(d).await?;
+                    *d = self.patch_status_from(d, &old_status, None).await?;
                     return Err(ControllerError::reconcile(format!(
                         "pod-template-hash collision for {}; bumped collisionCount to {cc}",
                         rs.metadata.name
@@ -447,6 +512,7 @@ where
             }
             Err(e) => {
                 if progress_deadline(d).is_some() {
+                    let old_status = d.status.clone();
                     let msg = format!(
                         "Failed to create new replica set {:?}: {}",
                         rs.metadata.name,
@@ -462,7 +528,7 @@ where
                             now,
                         ),
                     );
-                    if let Ok(updated) = self.update_status(d).await {
+                    if let Ok(updated) = self.patch_status_from(d, &old_status, None).await {
                         *d = updated;
                     }
                 }
@@ -482,7 +548,10 @@ where
                 ),
             );
         }
-        let mut needs_update = Self::set_deployment_revision(d, &new_revision.to_string());
+        let old_status = d.status.clone();
+        let rev_str = new_revision.to_string();
+        let rev_changed = Self::set_deployment_revision(d, &rev_str);
+        let mut needs_update = rev_changed;
         if !already_exists && progress_deadline(d).is_some() {
             let msg = format!("Created new replica set {:?}", created.metadata.name);
             set_condition(
@@ -492,7 +561,15 @@ where
             needs_update = true;
         }
         if needs_update {
-            *d = self.update_status(d).await?;
+            let ann_diff = rev_changed.then(|| {
+                let mut m = serde_json::Map::new();
+                m.insert(
+                    REVISION_ANNOTATION.to_owned(),
+                    serde_json::Value::String(rev_str),
+                );
+                m
+            });
+            *d = self.patch_status_from(d, &old_status, ann_diff).await?;
         }
         Ok(Some(Arc::new(created)))
     }
@@ -539,7 +616,7 @@ where
         let mut copy = (**rs).clone();
         copy.spec.replicas = Some(new_scale);
         set_replicas_annotations(&mut copy, desired, max);
-        let updated = self.update_rs(&copy).await?;
+        let updated = self.patch_rs_fields(rs, &copy, size_needs, false).await?;
         if size_needs {
             let dir = if new_scale > old_scale { "up" } else { "down" };
             self.ctx.emit_event(
@@ -565,8 +642,8 @@ where
         let all = all_rs(old, new_rs);
         let status = calculate_status(&all, new_rs.map(|r| &r.0), d, self.ctx.now());
         if d.status != status {
-            d.status = status;
-            *d = self.update_status(d).await?;
+            let old_status = core::mem::replace(&mut d.status, status);
+            *d = self.patch_status_from(d, &old_status, None).await?;
         }
         Ok(ReconcileAction::Done)
     }
@@ -647,8 +724,8 @@ where
         if d.status == status {
             return Ok(requeue_stuck(d, &status, now));
         }
-        d.status = status;
-        *d = self.update_status(d).await?;
+        let old_status = core::mem::replace(&mut d.status, status);
+        *d = self.patch_status_from(d, &old_status, None).await?;
         Ok(ReconcileAction::Done)
     }
 
@@ -839,9 +916,38 @@ where
         } else {
             return Ok(());
         };
+        let old_status = d.status.clone();
         set_condition(&mut d.status, c);
-        *d = self.update_status(d).await?;
+        *d = self.patch_status_from(d, &old_status, None).await?;
         Ok(())
+    }
+
+    async fn clear_rollback_annotation(
+        &self,
+        d: &mut DObj,
+    ) -> Result<ReconcileAction, ControllerError> {
+        let mut meta = meta_precondition(&d.metadata);
+        let mut ann = serde_json::Map::new();
+        ann.insert(ROLLBACK_TO_ANNOTATION.to_owned(), serde_json::Value::Null);
+        meta.insert("annotations".to_owned(), serde_json::Value::Object(ann));
+        let mut root = serde_json::Map::new();
+        root.insert("metadata".to_owned(), serde_json::Value::Object(meta));
+        let bytes = encode_root(root)?;
+        *d = send_object_patch::<S, Deployment>(
+            &self.ctx.sink,
+            &self.ctx.request,
+            &d.metadata,
+            bytes,
+            || {
+                let mut copy = d.clone();
+                if let Some(a) = copy.metadata.annotations.as_mut() {
+                    a.remove(ROLLBACK_TO_ANNOTATION);
+                }
+                copy
+            },
+        )
+        .await?;
+        Ok(ReconcileAction::Done)
     }
 
     async fn update_and_clear_rollback(
@@ -874,16 +980,22 @@ where
         if target == 0 {
             target = last_revision(all.iter().copied());
             if target == 0 {
-                return self.update_and_clear_rollback(d).await;
+                return self.clear_rollback_annotation(d).await;
             }
         }
+        let mut spec_changed = false;
         if let Some(rs) = all.iter().find(|rs| revision(rs) == target) {
             if !equal_ignore_hash(&d.spec.template, &rs.spec.template) {
                 d.spec.template = strip_hash(&rs.spec.template);
                 set_deployment_annotations_to(d, rs);
+                spec_changed = true;
             }
         }
-        self.update_and_clear_rollback(d).await
+        if spec_changed {
+            self.update_and_clear_rollback(d).await
+        } else {
+            self.clear_rollback_annotation(d).await
+        }
     }
 
     /// Upstream `reconcileNewReplicaSet`.
@@ -1096,8 +1208,9 @@ where
             .is_some_and(LabelSelector::is_empty)
         {
             if d.status.observed_generation < d.metadata.generation {
+                let old_status = d.status.clone();
                 d.status.observed_generation = d.metadata.generation;
-                Box::pin(self.update_status(&d)).await?;
+                Box::pin(self.patch_status_from(&d, &old_status, None)).await?;
             }
             return Ok(ReconcileAction::Done);
         }

@@ -68,7 +68,7 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 use rk_api_batch::{Job, JobCondition, JobStatus, PodFailurePolicy, UncountedTerminatedPods};
 use rk_api_core::{ContainerStatus, EnvVar, EnvVarSource, ObjectFieldSelector, Pod};
 use rk_api_meta::{DeleteOptions, LabelSelector, OwnerReference, Preconditions, Time};
-use rk_client_api::{CreateOptions, GetOptions, NamespaceScope, RkClient, UpdateOptions};
+use rk_client_api::{CreateOptions, GetOptions, NamespaceScope, RkClient};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ControllerExpectations, ReconcileAction,
     ReconcileContext, Reconciler, RuntimeInstant, WriteSink,
@@ -76,6 +76,7 @@ use rk_controller_runtime::{
 use rk_informer::{InformerEvent, Lister, ObjectKey, SharedIndexInformer};
 
 use crate::gc::is_stale_rv;
+use crate::patch::{patch_finalizers, send_status_patch, status_diff_patch_bytes};
 use crate::replicaset::{DeletionTracker, expectation_requeue, slow_start_batch};
 use crate::resource::Kube;
 use crate::util::{
@@ -1372,16 +1373,14 @@ where
     /// write (the informer may observe it before the call returns).
     async fn remove_finalizer(&self, key: &ObjectKey, pod: &PodObj) -> Result<(), ControllerError> {
         self.finalizers.expect(key, &pod.metadata.uid);
-        let mut updated = pod.clone();
-        updated
-            .metadata
-            .finalizers
-            .retain(|f| f != JOB_TRACKING_FINALIZER);
-        match self
-            .ctx
-            .sink
-            .update_typed(&self.ctx.request, &updated, &UpdateOptions::default())
-            .await
+        match patch_finalizers::<S, Pod>(
+            &self.ctx.sink,
+            &self.ctx.request,
+            &pod.metadata,
+            JOB_TRACKING_FINALIZER,
+            false,
+        )
+        .await
         {
             Ok(_) => Ok(()),
             Err(e) => {
@@ -1484,16 +1483,14 @@ where
                 return Ok(ReconcileAction::Done);
             }
         }
-        let mut updated = (*pod).clone();
-        updated
-            .metadata
-            .finalizers
-            .retain(|f| f != JOB_TRACKING_FINALIZER);
-        match self
-            .ctx
-            .sink
-            .update_typed(&self.ctx.request, &updated, &UpdateOptions::default())
-            .await
+        match patch_finalizers::<S, Pod>(
+            &self.ctx.sink,
+            &self.ctx.request,
+            &pod.metadata,
+            JOB_TRACKING_FINALIZER,
+            false,
+        )
+        .await
         {
             Ok(_) => Ok(ReconcileAction::Done),
             Err(e) if is_not_found(&e) => Ok(ReconcileAction::Done),
@@ -1511,13 +1508,19 @@ where
         if status == job.status {
             return Ok(Arc::clone(job));
         }
-        let mut updated = (**job).clone();
-        updated.status = status;
-        let written: JobObj = self
-            .ctx
-            .sink
-            .update_status(&self.ctx.request, &updated, &UpdateOptions::default())
-            .await?;
+        let bytes = status_diff_patch_bytes(&job.metadata, &job.status, &status, None)?;
+        let written: JobObj = send_status_patch::<S, Job>(
+            &self.ctx.sink,
+            &self.ctx.request,
+            &job.metadata,
+            bytes,
+            || {
+                let mut updated = (**job).clone();
+                updated.status = status;
+                updated
+            },
+        )
+        .await?;
         self.own_writes.record(&written);
         Ok(Arc::new(written))
     }

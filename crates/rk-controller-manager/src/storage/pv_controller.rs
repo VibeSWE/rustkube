@@ -36,7 +36,7 @@ use std::time::Duration;
 
 use rk_api_core::{PersistentVolume, PersistentVolumeClaim};
 use rk_api_storage::StorageClass;
-use rk_client_api::{GetOptions, NamespaceScope, RkClient, UpdateOptions};
+use rk_client_api::{GetOptions, NamespaceScope, PatchBody, PatchOptions, RkClient};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
     WriteSink,
@@ -55,6 +55,10 @@ use rk_volume_binding::{
 };
 
 use super::{ClassObj, PvObj, PvcObj};
+use crate::patch::{
+    encode_message_value, encode_root, meta_precondition, send_object_patch, send_status_patch,
+    status_diff_patch_bytes, string_map_diff,
+};
 use crate::resource::Kube;
 use crate::util::{ControllerContext, client_err};
 
@@ -291,14 +295,31 @@ where
         let assigned;
         let pvc = if claim_wants_default_class(pvc) {
             if let Some(sc) = class.as_deref() {
-                let mut c = pvc.clone();
-                c.spec.storage_class_name = Some(sc.metadata.name.clone());
-                assigned = self
-                    .ctx
-                    .sink
-                    .update_typed(&self.ctx.request, &Kube::new(c), &UpdateOptions::default())
-                    .await?
-                    .0;
+                let mut spec = serde_json::Map::new();
+                spec.insert(
+                    "storageClassName".to_owned(),
+                    serde_json::Value::String(sc.metadata.name.clone()),
+                );
+                let mut root = serde_json::Map::new();
+                root.insert(
+                    "metadata".to_owned(),
+                    serde_json::Value::Object(meta_precondition(&pvc.metadata)),
+                );
+                root.insert("spec".to_owned(), serde_json::Value::Object(spec));
+                let bytes = encode_root(root)?;
+                assigned = send_object_patch::<S, PersistentVolumeClaim>(
+                    &self.ctx.sink,
+                    &self.ctx.request,
+                    &pvc.metadata,
+                    bytes,
+                    || {
+                        let mut c = pvc.clone();
+                        c.spec.storage_class_name = Some(sc.metadata.name.clone());
+                        Kube::new(c)
+                    },
+                )
+                .await?
+                .0;
                 &assigned
             } else {
                 pvc
@@ -372,14 +393,34 @@ where
         {
             pvc.clone()
         } else {
-            let mut c = pvc.clone();
-            set_annotation(&mut c.metadata, ANN_STORAGE_PROVISIONER, provisioner);
-            set_annotation(&mut c.metadata, ANN_BETA_STORAGE_PROVISIONER, provisioner);
-            self.ctx
-                .sink
-                .update_typed(&self.ctx.request, &Kube::new(c), &UpdateOptions::default())
-                .await?
-                .0
+            let mut ann = serde_json::Map::new();
+            ann.insert(
+                ANN_STORAGE_PROVISIONER.to_owned(),
+                serde_json::Value::String(provisioner.to_owned()),
+            );
+            ann.insert(
+                ANN_BETA_STORAGE_PROVISIONER.to_owned(),
+                serde_json::Value::String(provisioner.to_owned()),
+            );
+            let mut meta = meta_precondition(&pvc.metadata);
+            meta.insert("annotations".to_owned(), serde_json::Value::Object(ann));
+            let mut root = serde_json::Map::new();
+            root.insert("metadata".to_owned(), serde_json::Value::Object(meta));
+            let bytes = encode_root(root)?;
+            send_object_patch::<S, PersistentVolumeClaim>(
+                &self.ctx.sink,
+                &self.ctx.request,
+                &pvc.metadata,
+                bytes,
+                || {
+                    let mut c = pvc.clone();
+                    set_annotation(&mut c.metadata, ANN_STORAGE_PROVISIONER, provisioner);
+                    set_annotation(&mut c.metadata, ANN_BETA_STORAGE_PROVISIONER, provisioner);
+                    Kube::new(c)
+                },
+            )
+            .await?
+            .0
         };
         self.set_claim_phase(&pvc, CLAIM_PENDING).await?;
         Ok(ReconcileAction::Done)
@@ -459,7 +500,6 @@ where
         pv: &PersistentVolume,
         pvc: &PersistentVolumeClaim,
     ) -> Result<ReconcileAction, ControllerError> {
-        let opts = UpdateOptions::default();
         let (mut new_pv, dirty) = bind_volume_to_claim(pv, pvc);
         if dirty {
             let Some(live_pvc) = self
@@ -473,22 +513,67 @@ where
             {
                 return Ok(ReconcileAction::Done);
             }
-            new_pv = self
-                .ctx
-                .sink
-                .update_typed(&self.ctx.request, &Kube::new(new_pv), &opts)
-                .await?
-                .0;
+            let mut meta = meta_precondition(&pv.metadata);
+            if let Some(ann) = string_map_diff(
+                pv.metadata.annotations.as_ref(),
+                new_pv.metadata.annotations.as_ref(),
+            ) {
+                meta.insert("annotations".to_owned(), serde_json::Value::Object(ann));
+            }
+            let mut root = serde_json::Map::new();
+            root.insert("metadata".to_owned(), serde_json::Value::Object(meta));
+            if new_pv.spec.claim_ref != pv.spec.claim_ref {
+                let mut spec = serde_json::Map::new();
+                let cref_val = match new_pv.spec.claim_ref.as_deref() {
+                    Some(r) => encode_message_value(r)?,
+                    None => serde_json::Value::Null,
+                };
+                spec.insert("claimRef".to_owned(), cref_val);
+                root.insert("spec".to_owned(), serde_json::Value::Object(spec));
+            }
+            let bytes = encode_root(root)?;
+            let fallback_pv = new_pv;
+            new_pv = send_object_patch::<S, PersistentVolume>(
+                &self.ctx.sink,
+                &self.ctx.request,
+                &pv.metadata,
+                bytes,
+                || Kube::new(fallback_pv),
+            )
+            .await?
+            .0;
         }
         let new_pv = self.set_volume_phase(&new_pv, VOLUME_BOUND, "", "").await?;
         let (mut new_pvc, dirty) = bind_claim_to_volume(pvc, &new_pv);
         if dirty {
-            new_pvc = self
-                .ctx
-                .sink
-                .update_typed(&self.ctx.request, &Kube::new(new_pvc), &opts)
-                .await?
-                .0;
+            let mut meta = meta_precondition(&pvc.metadata);
+            if let Some(ann) = string_map_diff(
+                pvc.metadata.annotations.as_ref(),
+                new_pvc.metadata.annotations.as_ref(),
+            ) {
+                meta.insert("annotations".to_owned(), serde_json::Value::Object(ann));
+            }
+            let mut root = serde_json::Map::new();
+            root.insert("metadata".to_owned(), serde_json::Value::Object(meta));
+            if new_pvc.spec.volume_name != pvc.spec.volume_name {
+                let mut spec = serde_json::Map::new();
+                spec.insert(
+                    "volumeName".to_owned(),
+                    serde_json::Value::String(new_pvc.spec.volume_name.clone()),
+                );
+                root.insert("spec".to_owned(), serde_json::Value::Object(spec));
+            }
+            let bytes = encode_root(root)?;
+            let fallback_pvc = new_pvc;
+            new_pvc = send_object_patch::<S, PersistentVolumeClaim>(
+                &self.ctx.sink,
+                &self.ctx.request,
+                &pvc.metadata,
+                bytes,
+                || Kube::new(fallback_pvc),
+            )
+            .await?
+            .0;
         }
         self.set_claim_bound(&new_pvc, &new_pv).await?;
         Ok(ReconcileAction::Done)
@@ -575,18 +660,41 @@ where
         &self,
         pv: &PersistentVolume,
     ) -> Result<ReconcileAction, ControllerError> {
-        let mut c = pv.clone();
-        if has_annotation(&c.metadata, ANN_BOUND_BY_CONTROLLER) {
-            c.spec.claim_ref = None;
-            remove_annotation(&mut c.metadata, ANN_BOUND_BY_CONTROLLER);
-        } else if let Some(r) = c.spec.claim_ref.as_deref_mut() {
-            r.uid.clear();
+        let mut meta = meta_precondition(&pv.metadata);
+        let mut spec = serde_json::Map::new();
+        if has_annotation(&pv.metadata, ANN_BOUND_BY_CONTROLLER) {
+            let mut ann = serde_json::Map::new();
+            ann.insert(ANN_BOUND_BY_CONTROLLER.to_owned(), serde_json::Value::Null);
+            meta.insert("annotations".to_owned(), serde_json::Value::Object(ann));
+            spec.insert("claimRef".to_owned(), serde_json::Value::Null);
+        } else if pv.spec.claim_ref.is_some() {
+            let mut cref = serde_json::Map::new();
+            cref.insert("uid".to_owned(), serde_json::Value::Null);
+            spec.insert("claimRef".to_owned(), serde_json::Value::Object(cref));
         }
-        let c = self
-            .ctx
-            .sink
-            .update_typed(&self.ctx.request, &Kube::new(c), &UpdateOptions::default())
-            .await?;
+        let mut root = serde_json::Map::new();
+        root.insert("metadata".to_owned(), serde_json::Value::Object(meta));
+        if !spec.is_empty() {
+            root.insert("spec".to_owned(), serde_json::Value::Object(spec));
+        }
+        let bytes = encode_root(root)?;
+        let c = send_object_patch::<S, PersistentVolume>(
+            &self.ctx.sink,
+            &self.ctx.request,
+            &pv.metadata,
+            bytes,
+            || {
+                let mut c = pv.clone();
+                if has_annotation(&c.metadata, ANN_BOUND_BY_CONTROLLER) {
+                    c.spec.claim_ref = None;
+                    remove_annotation(&mut c.metadata, ANN_BOUND_BY_CONTROLLER);
+                } else if let Some(r) = c.spec.claim_ref.as_deref_mut() {
+                    r.uid.clear();
+                }
+                Kube::new(c)
+            },
+        )
+        .await?;
         self.set_volume_phase(&c, VOLUME_AVAILABLE, "", "").await?;
         Ok(ReconcileAction::Done)
     }
@@ -635,19 +743,27 @@ where
         if s.phase == phase && s.reason == reason && s.message == message {
             return Ok(pv.clone());
         }
-        let mut c = pv.clone();
-        if c.status.phase != phase {
-            c.status.last_phase_transition_time = Some(self.ctx.now());
+        let mut new_status = pv.status.clone();
+        if new_status.phase != phase {
+            new_status.last_phase_transition_time = Some(self.ctx.now());
         }
-        phase.clone_into(&mut c.status.phase);
-        reason.clone_into(&mut c.status.reason);
-        message.clone_into(&mut c.status.message);
-        Ok(self
-            .ctx
-            .sink
-            .update_status(&self.ctx.request, &Kube::new(c), &UpdateOptions::default())
-            .await?
-            .0)
+        phase.clone_into(&mut new_status.phase);
+        reason.clone_into(&mut new_status.reason);
+        message.clone_into(&mut new_status.message);
+        let bytes = status_diff_patch_bytes(&pv.metadata, &pv.status, &new_status, None)?;
+        Ok(send_status_patch::<S, PersistentVolume>(
+            &self.ctx.sink,
+            &self.ctx.request,
+            &pv.metadata,
+            bytes,
+            || {
+                let mut c = pv.clone();
+                c.status = new_status;
+                Kube::new(c)
+            },
+        )
+        .await?
+        .0)
     }
 
     /// `updateClaimStatus` for a phase-only change.
@@ -659,11 +775,18 @@ where
         if pvc.status.phase == phase {
             return Ok(());
         }
-        let mut c = pvc.clone();
-        phase.clone_into(&mut c.status.phase);
+        let mut new_status = pvc.status.clone();
+        phase.clone_into(&mut new_status.phase);
+        let bytes = status_diff_patch_bytes(&pvc.metadata, &pvc.status, &new_status, None)?;
         self.ctx
             .sink
-            .update_status(&self.ctx.request, &Kube::new(c), &UpdateOptions::default())
+            .patch_status::<PvcObj>(
+                &self.ctx.request,
+                NamespaceScope::namespaced(pvc.metadata.namespace.clone()),
+                &pvc.metadata.name,
+                PatchBody::merge_patch(bytes),
+                &PatchOptions::default(),
+            )
             .await?;
         Ok(())
     }
@@ -681,15 +804,22 @@ where
         if !to_bound && s.access_modes == pv.spec.access_modes {
             return Ok(());
         }
-        let mut c = pvc.clone();
-        CLAIM_BOUND.clone_into(&mut c.status.phase);
-        c.status.access_modes.clone_from(&pv.spec.access_modes);
+        let mut new_status = pvc.status.clone();
+        CLAIM_BOUND.clone_into(&mut new_status.phase);
+        new_status.access_modes.clone_from(&pv.spec.access_modes);
         if to_bound {
-            c.status.capacity.clone_from(&pv.spec.capacity);
+            new_status.capacity.clone_from(&pv.spec.capacity);
         }
+        let bytes = status_diff_patch_bytes(&pvc.metadata, &pvc.status, &new_status, None)?;
         self.ctx
             .sink
-            .update_status(&self.ctx.request, &Kube::new(c), &UpdateOptions::default())
+            .patch_status::<PvcObj>(
+                &self.ctx.request,
+                NamespaceScope::namespaced(pvc.metadata.namespace.clone()),
+                &pvc.metadata.name,
+                PatchBody::merge_patch(bytes),
+                &PatchOptions::default(),
+            )
             .await?;
         Ok(())
     }

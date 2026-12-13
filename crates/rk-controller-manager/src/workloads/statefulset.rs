@@ -47,13 +47,17 @@ use rk_api_core::{
     VolumeSource,
 };
 use rk_api_meta::OwnerReference;
-use rk_client_api::{CreateOptions, RkClient, UpdateOptions};
+use rk_client_api::{CreateOptions, NamespaceScope, PatchBody, PatchOptions, RkClient};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
     WriteSink,
 };
 use rk_informer::{Lister, ObjectKey, SharedIndexInformer};
 
+use crate::patch::{
+    encode_message_array, encode_root, meta_precondition, patch_owner_references,
+    status_diff_patch_bytes, string_map_diff,
+};
 use crate::resource::{ApiKind, Kube};
 use crate::util::{
     ControllerContext, is_already_exists, is_pod_available, is_pod_ready, new_controller_ref,
@@ -603,17 +607,9 @@ where
             if pvc.metadata.deletion_timestamp.is_some() {
                 continue;
             }
-            let mut updated = (*pvc).clone();
-            if apply_retention_owner_refs(
-                &mut updated.metadata.owner_references,
-                set,
-                pod,
-                scaled_down,
-            ) {
-                self.ctx
-                    .sink
-                    .update_typed(&self.ctx.request, &updated, &UpdateOptions::default())
-                    .await?;
+            let mut refs = pvc.metadata.owner_references.clone();
+            if apply_retention_owner_refs(&mut refs, set, pod, scaled_down) {
+                patch_owner_references(&self.ctx.sink, &self.ctx.request, &pvc, &refs).await?;
             }
         }
         Ok(())
@@ -695,9 +691,32 @@ where
             let mut fixed = (*pod).clone();
             fix_identity(&v.set, &mut fixed);
             fix_storage(&v.set, &mut fixed);
+            let mut meta = meta_precondition(&pod.metadata);
+            if let Some(labels) =
+                string_map_diff(pod.metadata.labels.as_ref(), fixed.metadata.labels.as_ref())
+            {
+                meta.insert("labels".to_owned(), serde_json::Value::Object(labels));
+            }
+            let mut root = serde_json::Map::new();
+            root.insert("metadata".to_owned(), serde_json::Value::Object(meta));
+            if fixed.spec.volumes != pod.spec.volumes {
+                let mut spec = serde_json::Map::new();
+                spec.insert(
+                    "volumes".to_owned(),
+                    encode_message_array(&fixed.spec.volumes)?,
+                );
+                root.insert("spec".to_owned(), serde_json::Value::Object(spec));
+            }
+            let bytes = encode_root(root)?;
             self.ctx
                 .sink
-                .update_typed(&self.ctx.request, &fixed, &UpdateOptions::default())
+                .patch_typed::<PodObj>(
+                    &self.ctx.request,
+                    NamespaceScope::namespaced(pod.metadata.namespace.clone()),
+                    &pod.metadata.name,
+                    PatchBody::merge_patch(bytes),
+                    &PatchOptions::default(),
+                )
                 .await?;
         }
         self.sync_claim_owners(&v.set, &pod, false).await?;
@@ -927,11 +946,16 @@ where
         let result = self.update_pods(&view).await;
         let (status, wake) = self.status(&view, history.collision_count);
         if status != set.status {
-            let mut updated = (*set).clone();
-            updated.status = status;
+            let bytes = status_diff_patch_bytes(&set.metadata, &set.status, &status, None)?;
             self.ctx
                 .sink
-                .update_status(&self.ctx.request, &updated, &UpdateOptions::default())
+                .patch_status::<SetObj>(
+                    &self.ctx.request,
+                    NamespaceScope::namespaced(set.metadata.namespace.clone()),
+                    &set.metadata.name,
+                    PatchBody::merge_patch(bytes),
+                    &PatchOptions::default(),
+                )
                 .await?;
         }
         result?;

@@ -84,6 +84,7 @@ pub mod gc;
 mod gc_monitor;
 pub mod manager;
 pub mod namespace;
+pub(crate) mod patch;
 pub mod podautoscaler;
 pub mod podgc;
 pub mod registry;

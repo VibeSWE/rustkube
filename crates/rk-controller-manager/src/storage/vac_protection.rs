@@ -17,7 +17,7 @@ use std::sync::Arc;
 use rk_api_core::{PersistentVolume, PersistentVolumeClaim};
 use rk_api_meta::ObjectMeta;
 use rk_api_storage::VolumeAttributesClass;
-use rk_client_api::{ListOptions, NamespaceScope, RequestContext, RkClient, UpdateOptions};
+use rk_client_api::{ListOptions, NamespaceScope, RequestContext, RkClient};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, LiveWriteSink, ReconcileAction,
     ReconcileContext, Reconciler, RuntimeClock, WriteSink,
@@ -29,7 +29,7 @@ use rk_informer::{
 use tokio::task::JoinHandle;
 
 use super::{PodObj, PvObj, PvProtectionController, PvcObj, PvcProtectionController, VacObj};
-use crate::resource::{ApiKind, Kube};
+use crate::patch::patch_finalizers;
 use crate::util::{ControllerContext, client_err, is_not_found};
 
 /// Upstream `volumeutil.VACProtectionFinalizer`.
@@ -37,17 +37,6 @@ pub const VAC_PROTECTION_FINALIZER: &str = "kubernetes.io/vac-protection";
 
 fn has_finalizer(meta: &ObjectMeta, finalizer: &str) -> bool {
     meta.finalizers.iter().any(|f| f == finalizer)
-}
-
-fn with_finalizer(vac: &VolumeAttributesClass, add: bool) -> VolumeAttributesClass {
-    let mut c = vac.clone();
-    let m = c.meta_mut();
-    if add {
-        m.finalizers.push(VAC_PROTECTION_FINALIZER.to_owned());
-    } else {
-        m.finalizers.retain(|f| f != VAC_PROTECTION_FINALIZER);
-    }
-    c
 }
 
 /// All `VolumeAttributesClass` names referenced by `pvc` (upstream
@@ -243,17 +232,17 @@ where
 
     async fn write_vac(
         &self,
-        vac: VolumeAttributesClass,
+        meta: &ObjectMeta,
+        add: bool,
     ) -> Result<ReconcileAction, ControllerError> {
-        match self
-            .ctx
-            .sink
-            .update_typed(
-                &self.ctx.request,
-                &Kube::new(vac),
-                &UpdateOptions::default(),
-            )
-            .await
+        match patch_finalizers::<S, VolumeAttributesClass>(
+            &self.ctx.sink,
+            &self.ctx.request,
+            meta,
+            VAC_PROTECTION_FINALIZER,
+            add,
+        )
+        .await
         {
             Ok(_) => Ok(ReconcileAction::Done),
             Err(e) if is_not_found(&e) => Ok(ReconcileAction::Done),
@@ -268,12 +257,12 @@ where
         let deleting = vac.metadata.deletion_timestamp.is_some();
         let has = has_finalizer(&vac.metadata, VAC_PROTECTION_FINALIZER);
         if !deleting && !has {
-            return self.write_vac(with_finalizer(&vac.0, true)).await;
+            return self.write_vac(&vac.metadata, true).await;
         }
         if !deleting || !has || self.is_being_used(name).await? {
             return Ok(ReconcileAction::Done);
         }
-        self.write_vac(with_finalizer(&vac.0, false)).await
+        self.write_vac(&vac.metadata, false).await
     }
 }
 
