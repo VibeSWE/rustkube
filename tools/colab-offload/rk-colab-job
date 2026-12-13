@@ -605,8 +605,10 @@ fetch_src() {
   printf '\n[profile.default.junit]\npath = "junit.xml"\n' >> .config/nextest.toml
 }
 collect_junit() {
-  local j=target/nextest/default/junit.xml
-  [ "${RKJOB_DEV:-}" = forge ] && j=target/forge/nextest/default/junit.xml
+  # Nextest can use its standard report directory even when Forge built the tests.
+  # fetch_src removes both reports before each job, including on warm checkouts.
+  local j=target/nextest/default/junit.xml forge_j=target/forge/nextest/default/junit.xml
+  if [[ ${RKJOB_DEV:-} == forge && -f "$forge_j" ]]; then j=$forge_j; fi
   [ -f "$j" ] && cp "$j" "$OUT/junit.xml"; true
 }
 # crate-test/verify-crate: Forge through ./dev on commits that offer `./dev setup`, else stable Cargo.

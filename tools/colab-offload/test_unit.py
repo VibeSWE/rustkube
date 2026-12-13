@@ -202,7 +202,8 @@ class ColabJobTest(unittest.TestCase):
         self.assertEqual(hit("release-server"), "rkc-2")
         self.assertEqual(hit("verify-crate"), "rkc-3")
 
-    def _run_dev_mode(self, mode: str, args: list[str], forge: bool) -> tuple[str, str]:
+    def _run_dev_mode(self, mode: str, args: list[str], forge: bool, *,
+                      standard_junit: bool = False) -> tuple[str, str]:
         """Run the runtime job's dev-tool selection and run_mode in a fake checkout with fake tools."""
         job = re.search(r"<<'JOB'\n(.*?)\nJOB\n", SCRIPT.read_text(), re.S).group(1)
         body = job[job.index("collect_junit() {"):job.index("main() {")]
@@ -211,10 +212,11 @@ class ColabJobTest(unittest.TestCase):
         for d in (repo, bindir, out):
             d.mkdir()
         log = tmp / "calls"
+        junit = "target/nextest/default" if standard_junit else "target/forge/nextest/default"
         header = "#!/usr/bin/env bash\n#   ./dev setup [--msrv] [--offline]\n" if forge else "#!/usr/bin/env bash\n#   ./dev [cmd]\n"
         (repo / "dev").write_text(header + f"""echo "dev $*" >> {log}
 [ "$1" = setup ] && {{ echo noise; echo 'rustc 1.100.1 (fake)'; }}
-[ "$1" = nextest ] && mkdir -p target/forge/nextest/default && echo '<testsuites tests="1"/>' > target/forge/nextest/default/junit.xml
+[ "$1" = nextest ] && mkdir -p {junit} && echo '<testsuites tests="1"/>' > {junit}/junit.xml
 true
 """)
         (bindir / "cargo").write_text(f"#!/bin/sh\necho \"cargo $*\" >> {log}\n")
@@ -235,6 +237,11 @@ true
         self.assertEqual(calls.splitlines(), ["dev setup", "dev nextest run --locked --no-fail-fast -p rk-wal",
                                               "dev test --doc --locked -p rk-wal"])
         self.assertIn("rc=0 dev=forge rustc=rustc 1.100.1 (fake)", stdout)
+        self.assertIn("junit.xml", stdout)
+
+    def test_forge_collects_standard_nextest_report(self) -> None:
+        stdout, _ = self._run_dev_mode("crate-test", ["rk-wal"], forge=True, standard_junit=True)
+        self.assertIn("rc=0 dev=forge", stdout)
         self.assertIn("junit.xml", stdout)
 
     def test_verify_crate_msrv_setup(self) -> None:
