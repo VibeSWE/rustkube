@@ -295,7 +295,7 @@ class OpLog:
 
     def fail(self, t: float, kind: str, detail: str) -> None:
         with self.lock:
-            self.failures.append({"t": round(t, 3), "kind": kind, "detail": detail[:300]})
+            self.failures.append({"t": t, "kind": kind, "detail": detail[:300]})
 
     def retried(self) -> None:
         with self.lock:
@@ -304,7 +304,8 @@ class OpLog:
     def window(self, start: float, end: float) -> dict[str, Any]:
         with self.lock:
             succ = list(self.successes)
-            fails = [f for f in self.failures if start <= f["t"] <= end]
+            # Rounding before filtering can move a failure across a phase boundary.
+            fails = [dict(f, t=round(f["t"], 3)) for f in self.failures if start <= f["t"] <= end]
         # Integrity violations are always kept (the rest is a sample).
         stale = [f for f in fails if str(f["kind"]).endswith(STALE_READ)]
         other = [f for f in fails if not str(f["kind"]).endswith(STALE_READ)]
@@ -619,6 +620,11 @@ class Cluster:
         except ValueError:
             return code, None
 
+    def _cancelled_before_send(self, attempts: int, deadline: float) -> bool:
+        # Shutdown can fall between an acknowledged write and its first read.
+        # Count attempted errors and expired budgets even if no voter was up.
+        return attempts == 0 and self.stop.is_set() and time.monotonic() < deadline
+
     def _api_write(self, seq: int, name: str, value: str) -> bool:
         body = json.dumps(probe_cm_manifest(name, value)).encode()
         deadline = time.monotonic() + OP_BUDGET_S
@@ -658,7 +664,8 @@ class Cluster:
                 break
             self.api_log.retried()
             time.sleep(0.05)
-        self.api_log.fail(time.monotonic(), "api-write", f"{name}: {last}")
+        if not self._cancelled_before_send(attempt, deadline):
+            self.api_log.fail(time.monotonic(), "api-write", f"{name}: {last}")
         return False
 
     def _api_read(self, seq: int, name: str, value: str) -> bool:
@@ -686,7 +693,8 @@ class Cluster:
             last = f"voter {vid}: {code} {got!r}"
             self.api_log.retried()
             time.sleep(0.05)
-        self.api_log.fail(time.monotonic(), "api-read", f"{name}: {last}")
+        if not self._cancelled_before_send(attempt, deadline):
+            self.api_log.fail(time.monotonic(), "api-read", f"{name}: {last}")
         return False
 
     def api_prober(self) -> None:
@@ -761,7 +769,8 @@ class Cluster:
             last = f"voter {vid}: rc={res.returncode} {err[:200]}"
             self.kubectl_log.retried()
             time.sleep(0.1)
-        self.kubectl_log.fail(time.monotonic(), f"kubectl-{kind}", f"{name}: {last}")
+        if not self._cancelled_before_send(attempt, deadline):
+            self.kubectl_log.fail(time.monotonic(), f"kubectl-{kind}", f"{name}: {last}")
         return False
 
     def kubectl_prober(self) -> None:
@@ -794,8 +803,12 @@ class Cluster:
                     self.samples.append((time.monotonic(), vid, int(st.get("term", 0)), str(st.get("role", ""))))
             time.sleep(0.05)
 
-    def start_load(self) -> None:
-        for target, name in ((self.api_prober, "api"), (self.kubectl_prober, "kubectl"), (self.raft_monitor, "raft")):
+    def start_load(self, *, with_kubectl: bool = True) -> None:
+        targets = [(self.api_prober, "api"), (self.raft_monitor, "raft")]
+        if with_kubectl:
+            targets.append((self.kubectl_prober, "kubectl"))
+        self.load_started = time.monotonic()
+        for target, name in targets:
             t = threading.Thread(target=target, name=f"{GATE}-{name}", daemon=True)
             t.start()
             self.threads.append(t)
@@ -804,6 +817,14 @@ class Cluster:
         self.stop.set()
         for t in self.threads:
             t.join(timeout=OP_BUDGET_S + 20.0)
+
+    def load_totals(self) -> dict[str, Any]:
+        """Snapshot after the probers finish, before final integrity checks."""
+        end = time.monotonic()
+        return {
+            name: log.window(self.load_started, end) | {"retries": log.retries}
+            for name, log in (("api", self.api_log), ("kubectl", self.kubectl_log))
+        }
 
     # -- teardown ---------------------------------------------------------------
 
@@ -1065,9 +1086,9 @@ def run_live_gate(args: argparse.Namespace, report: dict[str, Any]) -> None:
             time.sleep(SETTLE_S)
 
             c.stop_load()
-            t_end = time.monotonic()
             # Integrity over the WHOLE run (baseline, settles and rejoins included).
-            whole = {"api": c.api_log.window(0.0, t_end), "kubectl": c.kubectl_log.window(0.0, t_end)}
+            whole = c.load_totals()
+            report["checks"]["totals"] = whole
             for label, w in whole.items():
                 bad = integrity_violations(w)
                 check(not bad, f"{len(bad)} {label} integrity violations during the gate: {bad[:5]}")
@@ -1079,10 +1100,6 @@ def run_live_gate(args: argparse.Namespace, report: dict[str, Any]) -> None:
             check(not sb, f"SPLIT BRAIN: several leaders in one term: {sb}")
             # 5. Integrity, discovery, agent, Leases on every voter.
             final_integrity(c, report)
-            report["checks"]["totals"] = {
-                "api": c.api_log.window(0.0, time.monotonic()) | {"retries": c.api_log.retries},
-                "kubectl": c.kubectl_log.window(0.0, time.monotonic()) | {"retries": c.kubectl_log.retries},
-            }
             checks_passed = True
         finally:
             c.stop_load()
@@ -1159,10 +1176,7 @@ def run_leader_kills(args: argparse.Namespace, report: dict[str, Any]) -> None:
             for vid in VOTER_IDS:
                 c.wait_ready(vid)
                 c.set_up(vid, True)
-            for target, name in ((c.api_prober, "api"), (c.raft_monitor, "raft")):
-                t = threading.Thread(target=target, name=f"{GATE}-{name}", daemon=True)
-                t.start()
-                c.threads.append(t)
+            c.start_load(with_kubectl=False)
             time.sleep(2.0)
             for i in range(1, wanted + 1):
                 deadline = time.monotonic() + READY_TIMEOUT_S
@@ -1195,12 +1209,11 @@ def run_leader_kills(args: argparse.Namespace, report: dict[str, Any]) -> None:
                 c.set_up(killed, True)
                 time.sleep(SETTLE_S)
             c.stop_load()
+            report["api"] = c.load_totals()["api"]
             times = [float(r["failover_s"]) for r in rounds if r.get("failover_s") is not None]
             if times:
                 report["failover"] = failover_summary(times)
-            whole = c.api_log.window(0.0, time.monotonic())
-            report["api"] = whole | {"retries": c.api_log.retries}
-            bad = integrity_violations(whole)
+            bad = integrity_violations(report["api"])
             check(not bad, f"{len(bad)} api integrity violations during the leader kills: {bad[:5]}")
             sb = split_brain_terms(c.samples)
             check(not sb, f"SPLIT BRAIN: several leaders in one term: {sb}")

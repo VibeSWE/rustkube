@@ -168,6 +168,9 @@ jobs:
           if r.get("mode") == "leader-kills" and "failover" in r:
               f = r["failover"]
               print(f"- Failover across {f['n']} leader failures took {f['p50']} s at p50 and {f['p99']} s at p99 (limit < {r['budget_s']} s)")
+              if "api" in r:
+                  ops = r["api"]
+                  print(f"- {ops['ok']} successful and {ops['failed']} failed API operations, longest gap between successes {ops['max_gap_s']} s")
           for k in ("ok", "passed", "outcome", "status", "counts_for_gate", "gate_gaps", "gate_exclusions", "error"):
               if k in r and r[k] not in (None, [], {}, ""):
                   print(f"- {k}: {json.dumps(r[k])[:600]}")

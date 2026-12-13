@@ -287,6 +287,70 @@ class ConflictReadback(unittest.TestCase):
             self.assertIn("AlreadyExists", bad[0]["detail"])
 
 
+class ProbeAccounting(unittest.TestCase):
+    def setUp(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        root = Path(tmp.name)
+        self.c = g.Cluster(root, root / "server", root / "kubectl", None)
+        self.c.set_up(1, True)
+
+    def test_stop_after_write_does_not_report_an_unsent_read(self) -> None:
+        def write(*args):
+            self.c.stop.set()
+            return 201, b""
+
+        with mock.patch.object(self.c, "_api", side_effect=write) as request:
+            self.c.api_prober()
+        self.assertEqual(request.call_count, 1)
+        self.assertEqual(len(self.c.api_log.successes), 1)
+        self.assertEqual(self.c.api_log.failures, [])
+
+    def test_stop_before_first_attempt_is_neither_failure_nor_success(self) -> None:
+        self.c.stop.set()
+        self.assertFalse(self.c._api_write(1, "n", "v"))
+        self.assertFalse(self.c._kubectl_op(1, "read", "n", "v", ["get"], None))
+        for log in (self.c.api_log, self.c.kubectl_log):
+            self.assertEqual((log.successes, log.failures), ([], []))
+
+    def test_shutdown_preserves_attempted_errors_and_real_timeouts(self) -> None:
+        def unavailable(*args):
+            self.c.stop.set()
+            return 503, None
+
+        with mock.patch.object(self.c, "_api_get_value", side_effect=unavailable):
+            self.assertFalse(self.c._api_read(1, "n", "v"))
+        self.assertIn("503", self.c.api_log.failures[0]["detail"])
+        self.c.stop.clear()
+        self.c.set_up(1, False)
+        with mock.patch.object(g, "OP_BUDGET_S", 0):
+            self.assertFalse(self.c._api_write(2, "n", "v"))
+        self.assertEqual([f["kind"] for f in self.c.api_log.failures], ["api-read", "api-write"])
+
+    def test_totals_measure_only_the_load_interval(self) -> None:
+        with mock.patch.object(g.time, "monotonic", return_value=300.0), mock.patch.object(g.threading, "Thread"):
+            self.c.start_load()
+        for log in (self.c.api_log, self.c.kubectl_log):
+            log.ok(300.1)
+            log.ok(300.2)
+            log.retried()
+            log.fail(300.2999, "api-stale-read", "missing")
+        with mock.patch.object(g.time, "monotonic", return_value=300.29995):
+            totals = self.c.load_totals()
+        for client in ("api", "kubectl"):
+            self.assertEqual(totals[client]["max_gap_s"], 0.1)
+            self.assertEqual(totals[client]["retries"], 1)
+            self.assertEqual(len(g.integrity_violations(totals[client])), 1)
+
+    def test_leader_kills_monitor_raft_and_api_only(self) -> None:
+        with mock.patch.object(g.threading, "Thread") as thread:
+            self.c.start_load(with_kubectl=False)
+        self.assertCountEqual(
+            [call.kwargs["target"] for call in thread.call_args_list],
+            [self.c.api_prober, self.c.raft_monitor],
+        )
+
+
 class UpgradeMode(unittest.TestCase):
     def test_agent_joins_via_follower_or_base_leader(self) -> None:
         self.assertEqual(g.agent_join_target((1, 2, 3), 2, None), 1)
