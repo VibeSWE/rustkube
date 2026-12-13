@@ -24,7 +24,7 @@
 //! (`rustkube-server-single` wires the built-in `local.csi.rustkube.io`
 //! driver behind `rk-volume-manager`).
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, SystemTime};
@@ -34,7 +34,8 @@ use rk_api_certificates::{PodCertificateRequest, PodCertificateRequestSpec};
 use rk_api_core::core_v1 as v1;
 use rk_api_meta::{ObjectMeta, OwnerReference};
 use rk_client_api::{
-    CreateOptions, GetOptions, ListOptions, NamespaceScope, RequestContext, RkClient,
+    ClientWatchEvent, CreateOptions, GetOptions, ListOptions, NamespaceScope, RequestContext,
+    RkClient, WatchOptions, WatchStream,
 };
 use rk_projected::{
     ClusterTrustBundleProjection, ConfigMapData, ConfigMapProjection, DEFAULT_MODE,
@@ -1074,6 +1075,458 @@ fn referenced(pod: &v1::Pod) -> (BTreeSet<String>, BTreeSet<String>, BTreeSet<(S
     (cms, secrets, tokens)
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
+enum SourceKind {
+    ConfigMap,
+    Secret,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Hash)]
+struct SourceKey {
+    kind: SourceKind,
+    namespace: String,
+    name: String,
+}
+
+#[derive(Clone, Debug)]
+enum CachedPayload {
+    ConfigMap(ConfigMapData),
+    Secret(SecretData),
+}
+
+#[derive(Clone, Debug)]
+enum CacheEntry {
+    /// `immutable == Some(true)`: permanently cached (zero subsequent GETs).
+    Immutable(CachedPayload),
+    /// Mutable object cached with fetch timestamp; when `watched == true`, a
+    /// scoped `fieldSelector=metadata.name=<name>` watch keeps the entry
+    /// current and removes it on `Deleted`.
+    Mutable {
+        payload: CachedPayload,
+        fetched_at: tokio::time::Instant,
+        watched: bool,
+    },
+}
+
+#[derive(Debug)]
+struct InFlightSlot {
+    done: tokio::sync::watch::Sender<Option<Option<CachedPayload>>>,
+}
+
+#[derive(Debug, Default)]
+struct CacheState {
+    entries: HashMap<SourceKey, CacheEntry>,
+    in_flight: HashMap<SourceKey, Arc<InFlightSlot>>,
+    watches: HashMap<SourceKey, tokio::task::JoinHandle<()>>,
+}
+
+struct InFlightGuard {
+    inner: Arc<Mutex<CacheState>>,
+    key: SourceKey,
+}
+
+impl Drop for InFlightGuard {
+    fn drop(&mut self) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .in_flight
+            .remove(&self.key);
+    }
+}
+
+/// Node-scoped shared cache for `ConfigMap` and `Secret` objects referenced by
+/// pods on the same node.
+///
+/// * Permanently caches `immutable == Some(true)` ConfigMaps and Secrets (zero
+///   subsequent API `GET`s across all pods and all periodic volume refreshes).
+/// * Deduplicates concurrent fetches across pods via singleflight coalescing.
+/// * Caches mutable objects for `ttl` (default [`crate::config::defaults::VOLUME_REFRESH`])
+///   and, when a shutdown signal is attached via [`Self::with_shutdown`], opens a
+///   single scoped `fieldSelector=metadata.name=<name>` watch per mutable object
+///   to push updates/deletions without periodic polling `GET`s.
+#[derive(Clone, Debug)]
+pub struct VolumeSourceCache {
+    inner: Arc<Mutex<CacheState>>,
+    ttl: Duration,
+    shutdown: Option<tokio::sync::watch::Receiver<bool>>,
+}
+
+impl Default for VolumeSourceCache {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl VolumeSourceCache {
+    /// Creates a cache with the default mutable-object TTL
+    /// ([`crate::config::defaults::VOLUME_REFRESH`]).
+    #[must_use]
+    pub fn new() -> Self {
+        Self::with_ttl(crate::config::defaults::VOLUME_REFRESH)
+    }
+
+    /// Creates a cache with an explicit mutable-object TTL.
+    #[must_use]
+    pub fn with_ttl(ttl: Duration) -> Self {
+        Self {
+            inner: Arc::new(Mutex::new(CacheState::default())),
+            ttl,
+            shutdown: None,
+        }
+    }
+
+    /// Enables scoped `fieldSelector=metadata.name=<name>` watches for mutable
+    /// objects, tied to `shutdown` so all watch tasks stop cleanly on kubelet
+    /// shutdown.
+    #[must_use]
+    pub fn with_shutdown(mut self, shutdown: tokio::sync::watch::Receiver<bool>) -> Self {
+        self.shutdown = Some(shutdown);
+        self
+    }
+
+    /// Stops all active background watches (called during kubelet shutdown).
+    pub fn shutdown(&self) {
+        let handles: Vec<tokio::task::JoinHandle<()>> = self
+            .inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .watches
+            .drain()
+            .map(|(_, h)| h)
+            .collect();
+        for h in handles {
+            h.abort();
+        }
+    }
+
+    /// Number of currently cached objects (immutable + mutable).
+    #[must_use]
+    pub fn len(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .len()
+    }
+
+    /// `true` when no objects are cached.
+    #[must_use]
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Fetches `ConfigMap` `ns/name` through the node cache (`Ok(None)` = `404`).
+    ///
+    /// # Errors
+    /// [`ErrorKind::Api`] for non-404 API failures.
+    pub async fn get_config_map<C: RkClient + 'static>(
+        &self,
+        client: &Arc<C>,
+        ctx: &RequestContext,
+        ns: &str,
+        name: &str,
+    ) -> Result<Option<ConfigMapData>> {
+        let key = SourceKey {
+            kind: SourceKind::ConfigMap,
+            namespace: ns.to_owned(),
+            name: name.to_owned(),
+        };
+        match self.get_or_fetch(client, ctx, key).await? {
+            Some(CachedPayload::ConfigMap(d)) => Ok(Some(d)),
+            _ => Ok(None),
+        }
+    }
+
+    /// Fetches `Secret` `ns/name` through the node cache (`Ok(None)` = `404`).
+    ///
+    /// # Errors
+    /// [`ErrorKind::Api`] for non-404 API failures.
+    pub async fn get_secret<C: RkClient + 'static>(
+        &self,
+        client: &Arc<C>,
+        ctx: &RequestContext,
+        ns: &str,
+        name: &str,
+    ) -> Result<Option<SecretData>> {
+        let key = SourceKey {
+            kind: SourceKind::Secret,
+            namespace: ns.to_owned(),
+            name: name.to_owned(),
+        };
+        match self.get_or_fetch(client, ctx, key).await? {
+            Some(CachedPayload::Secret(d)) => Ok(Some(d)),
+            _ => Ok(None),
+        }
+    }
+
+    async fn get_or_fetch<C: RkClient + 'static>(
+        &self,
+        client: &Arc<C>,
+        ctx: &RequestContext,
+        key: SourceKey,
+    ) -> Result<Option<CachedPayload>> {
+        loop {
+            let follower = {
+                let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                match st.entries.get(&key) {
+                    Some(CacheEntry::Immutable(p)) => return Ok(Some(p.clone())),
+                    Some(CacheEntry::Mutable {
+                        payload,
+                        fetched_at,
+                        watched,
+                    }) if *watched || fetched_at.elapsed() < self.ttl => {
+                        return Ok(Some(payload.clone()));
+                    }
+                    _ => {}
+                }
+                if let Some(slot) = st.in_flight.get(&key) {
+                    Some(slot.done.subscribe())
+                } else {
+                    let (tx, _rx) = tokio::sync::watch::channel(None);
+                    st.in_flight
+                        .insert(key.clone(), Arc::new(InFlightSlot { done: tx }));
+                    None
+                }
+            };
+
+            if let Some(mut rx) = follower {
+                // Wait for the in-flight leader; if the leader errored or was
+                // cancelled, `changed()` yields `Err` and we loop to retry.
+                if let Some(res) = rx.borrow().clone() {
+                    return Ok(res);
+                }
+                if rx.changed().await.is_ok() {
+                    if let Some(res) = rx.borrow().clone() {
+                        return Ok(res);
+                    }
+                }
+                continue;
+            }
+
+            let guard = InFlightGuard {
+                inner: Arc::clone(&self.inner),
+                key: key.clone(),
+            };
+            let fetched = fetch_single_source(&**client, ctx, &key).await?;
+            let result = match fetched {
+                Some((payload, immutable, rv)) => {
+                    self.store_and_watch(client, ctx, &key, payload.clone(), immutable, rv);
+                    Some(payload)
+                }
+                None => None,
+            };
+            let slot = {
+                let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+                st.in_flight.remove(&key)
+            };
+            drop(guard);
+            if let Some(slot) = slot {
+                let _sent = slot.done.send(Some(result.clone())).is_err();
+            }
+            return Ok(result);
+        }
+    }
+
+    fn store_and_watch<C: RkClient + 'static>(
+        &self,
+        client: &Arc<C>,
+        ctx: &RequestContext,
+        key: &SourceKey,
+        payload: CachedPayload,
+        immutable: bool,
+        rv: String,
+    ) {
+        let mut st = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if immutable {
+            st.entries
+                .insert(key.clone(), CacheEntry::Immutable(payload));
+            if let Some(h) = st.watches.remove(key) {
+                h.abort();
+            }
+            return;
+        }
+        let already_watched = st.watches.contains_key(key);
+        st.entries.insert(
+            key.clone(),
+            CacheEntry::Mutable {
+                payload,
+                fetched_at: tokio::time::Instant::now(),
+                watched: already_watched,
+            },
+        );
+        let Some(stop) = self.shutdown.clone() else {
+            return;
+        };
+        if already_watched || *stop.borrow() {
+            return;
+        }
+        let handle = tokio::spawn(run_source_watch(
+            Arc::clone(&self.inner),
+            Arc::clone(client),
+            ctx.clone(),
+            key.clone(),
+            rv,
+            stop,
+        ));
+        st.watches.insert(key.clone(), handle);
+    }
+}
+
+async fn fetch_single_source<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    key: &SourceKey,
+) -> Result<Option<(CachedPayload, bool, String)>> {
+    let scope = NamespaceScope::namespaced(key.namespace.as_str());
+    match key.kind {
+        SourceKind::ConfigMap => match client
+            .get_typed::<ConfigMapObj>(ctx, scope, &key.name, &GetOptions::default())
+            .await
+        {
+            Ok(cm) => {
+                let imm = cm.0.immutable == Some(true);
+                let rv = cm.0.metadata.resource_version.clone();
+                Ok(Some((
+                    CachedPayload::ConfigMap(config_map_data(&cm)),
+                    imm,
+                    rv,
+                )))
+            }
+            Err(e) if e.is_not_found() => Ok(None),
+            Err(e) => Err(Error::api("get configmap", e)),
+        },
+        SourceKind::Secret => match client
+            .get_typed::<SecretObj>(ctx, scope, &key.name, &GetOptions::default())
+            .await
+        {
+            Ok(s) => {
+                let imm = s.0.immutable == Some(true);
+                let rv = s.0.metadata.resource_version.clone();
+                Ok(Some((CachedPayload::Secret(secret_data(&s)), imm, rv)))
+            }
+            Err(e) if e.is_not_found() => Ok(None),
+            Err(e) => Err(Error::api("get secret", e)),
+        },
+    }
+}
+
+async fn run_source_watch<C: RkClient + 'static>(
+    inner: Arc<Mutex<CacheState>>,
+    client: Arc<C>,
+    ctx: RequestContext,
+    key: SourceKey,
+    rv: String,
+    mut stop: tokio::sync::watch::Receiver<bool>,
+) {
+    let opts = WatchOptions {
+        field_selector: format!("metadata.name={}", key.name),
+        resource_version: rv,
+        ..WatchOptions::default()
+    };
+    let scope = NamespaceScope::namespaced(key.namespace.as_str());
+    match key.kind {
+        SourceKind::ConfigMap => {
+            if let Ok(mut stream) = client.watch_typed::<ConfigMapObj>(&ctx, scope, &opts).await {
+                mark_watched(&inner, &key, true);
+                loop {
+                    let ev = tokio::select! {
+                        ev = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next_event(cx)) => ev,
+                        _ = stop.changed() => break,
+                    };
+                    match ev {
+                        Some(Ok(ClientWatchEvent::Added(cm) | ClientWatchEvent::Modified(cm))) => {
+                            let imm = cm.0.immutable == Some(true);
+                            let data = CachedPayload::ConfigMap(config_map_data(&cm));
+                            if apply_watch_update(&inner, &key, data, imm) {
+                                break;
+                            }
+                        }
+                        Some(Ok(ClientWatchEvent::Deleted(_))) => {
+                            apply_watch_delete(&inner, &key);
+                            break;
+                        }
+                        Some(Ok(ClientWatchEvent::Bookmark { .. })) => {}
+                        _ => break,
+                    }
+                }
+            }
+        }
+        SourceKind::Secret => {
+            if let Ok(mut stream) = client.watch_typed::<SecretObj>(&ctx, scope, &opts).await {
+                mark_watched(&inner, &key, true);
+                loop {
+                    let ev = tokio::select! {
+                        ev = std::future::poll_fn(|cx| Pin::new(&mut stream).poll_next_event(cx)) => ev,
+                        _ = stop.changed() => break,
+                    };
+                    match ev {
+                        Some(Ok(ClientWatchEvent::Added(s) | ClientWatchEvent::Modified(s))) => {
+                            let imm = s.0.immutable == Some(true);
+                            let data = CachedPayload::Secret(secret_data(&s));
+                            if apply_watch_update(&inner, &key, data, imm) {
+                                break;
+                            }
+                        }
+                        Some(Ok(ClientWatchEvent::Deleted(_))) => {
+                            apply_watch_delete(&inner, &key);
+                            break;
+                        }
+                        Some(Ok(ClientWatchEvent::Bookmark { .. })) => {}
+                        _ => break,
+                    }
+                }
+            }
+        }
+    }
+    let mut st = inner.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(CacheEntry::Mutable { watched, .. }) = st.entries.get_mut(&key) {
+        *watched = false;
+    }
+    st.watches.remove(&key);
+}
+
+fn mark_watched(inner: &Mutex<CacheState>, key: &SourceKey, flag: bool) {
+    let mut st = inner.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(CacheEntry::Mutable { watched, .. }) = st.entries.get_mut(key) {
+        *watched = flag;
+    }
+}
+
+/// Applies a watch `Added`/`Modified` event; returns `true` when the object
+/// became immutable and the watch can close permanently.
+fn apply_watch_update(
+    inner: &Mutex<CacheState>,
+    key: &SourceKey,
+    payload: CachedPayload,
+    immutable: bool,
+) -> bool {
+    let mut st = inner.lock().unwrap_or_else(PoisonError::into_inner);
+    if immutable {
+        st.entries
+            .insert(key.clone(), CacheEntry::Immutable(payload));
+        true
+    } else {
+        st.entries.insert(
+            key.clone(),
+            CacheEntry::Mutable {
+                payload,
+                fetched_at: tokio::time::Instant::now(),
+                watched: true,
+            },
+        );
+        false
+    }
+}
+
+fn apply_watch_delete(inner: &Mutex<CacheState>, key: &SourceKey) {
+    inner
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .entries
+        .remove(key);
+}
+
 /// Fetches every ConfigMap / Secret / bound token the pod's volumes and
 /// container environment (`valueFrom`, `envFrom`) reference.
 ///
@@ -1097,6 +1550,10 @@ pub async fn fetch_volume_sources<C: RkClient>(
 /// `refresh_tokens == false` every token present in `prev` is reused as-is
 /// (whatever its deadline) — used when only ConfigMaps / Secrets must be
 /// re-read, so a token is never refreshed without being materialised.
+///
+/// On periodic refreshes (`prev.is_some()`), static CSI `persistentVolumeClaim`
+/// resolutions already bound and attached in `prev` are reused without
+/// re-fetching PVC / PV / CSIDriver / VolumeAttachment metadata.
 ///
 /// # Errors
 /// [`ErrorKind::Api`] for non-404 API failures.
@@ -1152,7 +1609,81 @@ pub async fn fetch_volume_sources_with<C: RkClient>(
             Err(e) => return Err(Error::api("get secret", e)),
         }
     }
+    fetch_claims_and_dynamic_sources(
+        client,
+        ctx,
+        pod,
+        prev,
+        now,
+        refresh_tokens,
+        tokens,
+        &mut out,
+    )
+    .await?;
+    Ok(out)
+}
+
+/// [`fetch_volume_sources_with`] backed by a node-scoped shared
+/// [`VolumeSourceCache`] so `ConfigMap` and `Secret` reads are deduplicated
+/// across pods, `immutable == Some(true)` objects are permanently cached, and
+/// already-resolved CSI claim metadata is reused on periodic refreshes.
+///
+/// # Errors
+/// [`ErrorKind::Api`] for non-404 API failures.
+pub async fn fetch_volume_sources_cached<C: RkClient + 'static>(
+    client: &Arc<C>,
+    ctx: &RequestContext,
+    pod: &v1::Pod,
+    prev: Option<&VolumeSources>,
+    now: SystemTime,
+    refresh_tokens: bool,
+    cache: &VolumeSourceCache,
+) -> Result<VolumeSources> {
+    let (cms, secrets, tokens) = referenced(pod);
+    let ns = pod.metadata.namespace.as_str();
+    let mut out = VolumeSources::default();
+    if let Some(p) = prev {
+        out.images.clone_from(&p.images);
+    }
+    for name in cms {
+        let got = cache.get_config_map(client, ctx, ns, &name).await?;
+        out.config_maps.insert(name, got);
+    }
+    for name in secrets {
+        let got = cache.get_secret(client, ctx, ns, &name).await?;
+        out.secrets.insert(name, got);
+    }
+    fetch_claims_and_dynamic_sources(
+        &**client,
+        ctx,
+        pod,
+        prev,
+        now,
+        refresh_tokens,
+        tokens,
+        &mut out,
+    )
+    .await?;
+    Ok(out)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn fetch_claims_and_dynamic_sources<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    pod: &v1::Pod,
+    prev: Option<&VolumeSources>,
+    now: SystemTime,
+    refresh_tokens: bool,
+    tokens: BTreeSet<(String, i64)>,
+    out: &mut VolumeSources,
+) -> Result<()> {
+    let ns = pod.metadata.namespace.as_str();
     for claim in claim_names(pod) {
+        if let Some(ClaimSource::Csi(existing)) = prev.and_then(|p| p.claims.get(&claim)) {
+            out.claims.insert(claim, ClaimSource::Csi(existing.clone()));
+            continue;
+        }
         let resolved = resolve_claim(client, ctx, ns, &claim, &pod.spec.node_name).await?;
         out.claims.insert(claim, resolved);
     }
@@ -1201,9 +1732,9 @@ pub async fn fetch_volume_sources_with<C: RkClient>(
         );
         out.tokens.insert(key, resp.0.status.token.into_bytes());
     }
-    fetch_cluster_trust_bundles(client, ctx, pod, &mut out).await?;
-    fetch_pod_certificates(client, ctx, pod, sa, prev, now, refresh_tokens, &mut out).await?;
-    Ok(out)
+    fetch_cluster_trust_bundles(client, ctx, pod, out).await?;
+    fetch_pod_certificates(client, ctx, pod, sa, prev, now, refresh_tokens, out).await?;
+    Ok(())
 }
 
 fn ctb_refs(pod: &v1::Pod) -> (BTreeSet<String>, bool) {

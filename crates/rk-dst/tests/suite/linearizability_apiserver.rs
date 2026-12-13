@@ -4817,7 +4817,8 @@ fn force_connection_close(headers: &[u8]) -> Vec<u8> {
         if line.is_empty() {
             break;
         }
-        if idx > 0 && line.to_ascii_lowercase().starts_with("connection:") {
+        let lower = line.to_ascii_lowercase();
+        if idx > 0 && (lower.starts_with("connection:") || lower.starts_with("accept-encoding:")) {
             continue;
         }
         out.push_str(line);

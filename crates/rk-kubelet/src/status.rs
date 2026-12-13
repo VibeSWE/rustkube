@@ -21,8 +21,8 @@ use std::time::SystemTime;
 use rk_api_core::core_v1 as v1;
 use rk_api_meta::wellknown::Time;
 use rk_client_api::{
-    DeleteOptions, GetOptions, NamespaceScope, Preconditions, RequestContext, RkClient,
-    UpdateOptions,
+    DeleteOptions, GetOptions, NamespaceScope, PatchBody, PatchOptions, Preconditions,
+    RequestContext, RkClient,
 };
 
 use crate::api::{PodObj, ns_to_time, to_time};
@@ -1236,12 +1236,19 @@ impl KubeletPodLookup {
     }
 }
 
+#[derive(Clone, Debug)]
+struct LastWritten {
+    rv: String,
+    status: v1::PodStatus,
+}
+
 /// `pods/status` writer.
 #[derive(Debug)]
 pub struct StatusManager<C> {
     client: Arc<C>,
     ctx: RequestContext,
-    last: Mutex<HashMap<String, v1::PodStatus>>,
+    lister: Option<rk_informer::Lister<PodObj>>,
+    last: Mutex<HashMap<String, LastWritten>>,
     observed: Arc<Mutex<HashMap<String, v1::PodStatus>>>,
     writes: std::sync::atomic::AtomicU64,
 }
@@ -1253,10 +1260,21 @@ impl<C: RkClient> StatusManager<C> {
         Self {
             client,
             ctx,
+            lister: None,
             last: Mutex::new(HashMap::new()),
             observed: Arc::new(Mutex::new(HashMap::new())),
             writes: std::sync::atomic::AtomicU64::new(0),
         }
+    }
+
+    /// Attaches the kubelet's local pod informer lister so status writes verify
+    /// UID and merge foreign conditions / DRA claim statuses locally before
+    /// sending a compact `PATCH /pods/<name>/status` (falling back to `GET` on
+    /// `409 Conflict` or cache miss).
+    #[must_use]
+    pub fn with_lister(mut self, lister: rk_informer::Lister<PodObj>) -> Self {
+        self.lister = Some(lister);
+        self
     }
 
     /// Shared read handle to the latest observed `PodStatus` per pod UID.
@@ -1278,7 +1296,7 @@ impl<C: RkClient> StatusManager<C> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(uid)
-            .cloned()
+            .map(|lw| lw.status.clone())
     }
 
     /// `observedGeneration` of the status last written for `uid`, without
@@ -1289,7 +1307,7 @@ impl<C: RkClient> StatusManager<C> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(uid)
-            .map(|s| s.observed_generation)
+            .map(|lw| lw.status.observed_generation)
     }
 
     /// Forgets `uid` (worker removed).
@@ -1321,6 +1339,41 @@ impl<C: RkClient> StatusManager<C> {
         }
     }
 
+    /// Looks up the latest known `(resourceVersion, status)` for `pod` from
+    /// the local informer lister (preferring a strictly newer write from
+    /// `self.last` if the watch has not delivered our own previous write yet).
+    /// Returns `Ok(None)` on cache miss; `Err(())` when the lister already
+    /// holds a different UID (this pod UID is gone).
+    fn cached_base(
+        &self,
+        pod: &v1::Pod,
+    ) -> std::result::Result<Option<(String, v1::PodStatus)>, ()> {
+        let Some(cached) = self
+            .lister
+            .as_ref()
+            .and_then(|l| l.get(&pod.metadata.namespace, &pod.metadata.name))
+        else {
+            return Ok(None);
+        };
+        if cached.0.metadata.uid != pod.metadata.uid {
+            return Err(());
+        }
+        let newer_last = {
+            let g = self.last.lock().unwrap_or_else(PoisonError::into_inner);
+            g.get(&pod.metadata.uid).and_then(|lw| {
+                let lw_rv = lw.rv.parse::<u64>().ok()?;
+                let cached_rv = cached.0.metadata.resource_version.parse::<u64>().ok()?;
+                (lw_rv > cached_rv).then(|| (lw.rv.clone(), lw.status.clone()))
+            })
+        };
+        Ok(Some(newer_last.unwrap_or_else(|| {
+            (
+                cached.0.metadata.resource_version.clone(),
+                cached.0.status.clone(),
+            )
+        })))
+    }
+
     /// Writes `status` for `pod` unless unchanged (see module docs).
     ///
     /// Does not claim ownership of `DisruptionTarget`: any live condition
@@ -1339,6 +1392,11 @@ impl<C: RkClient> StatusManager<C> {
     /// when `owns_disruption_target` is `true` (a local kubelet eviction
     /// decision). Otherwise the live object's `DisruptionTarget` (including
     /// updates or removals by another writer) is preserved.
+    ///
+    /// Uses the local pod informer lister when attached to avoid a pre-write
+    /// `GET`, sending a compact MergePatch carrying only changed kubelet-owned
+    /// `status` fields (plus `metadata.uid` / `resourceVersion` CAS checks) and
+    /// falling back to `GET` on `409 Conflict` or cache miss.
     ///
     /// # Errors
     /// API failures after [`MAX_STATUS_RETRIES`] attempts.
@@ -1367,72 +1425,65 @@ impl<C: RkClient> StatusManager<C> {
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
             .get(uid)
-            .is_some_and(|prev| !status_differs(prev, status))
+            .is_some_and(|prev| !status_differs(&prev.status, status))
         {
             return Ok(StatusWrite::Unchanged);
         }
+        let mut use_lister = self.lister.is_some();
         for _ in 0..MAX_STATUS_RETRIES {
-            let Some(mut fresh) = self
-                .get_pod(&pod.metadata.namespace, &pod.metadata.name)
-                .await?
-            else {
-                return Ok(StatusWrite::Gone);
-            };
-            if fresh.metadata.uid != uid {
-                return Ok(StatusWrite::Gone);
-            }
-            let mut next = status.clone();
-            // Upstream `mergePodStatus`: conditions the kubelet owns come
-            // from the computed status (absent = cleared); `DisruptionTarget`
-            // is only claimed when the kubelet made an explicit local
-            // eviction decision; everything else (scheduler-owned / foreign)
-            // comes from the live object.
-            let owned = |ty: &str| {
-                KUBELET_CONDITIONS.contains(&ty)
-                    || RESIZE_CONDITIONS.contains(&ty)
-                    || (owns_disruption_target && ty == "DisruptionTarget")
-            };
-            next.conditions.retain(|c| owned(c.type_.as_str()));
-            for c in &fresh.status.conditions {
-                if !owned(c.type_.as_str()) {
-                    next.conditions.push(c.clone());
+            let (base_rv, base_status) = if use_lister {
+                match self.cached_base(pod) {
+                    Ok(Some(pair)) => pair,
+                    Err(()) => return Ok(StatusWrite::Gone),
+                    Ok(None) => {
+                        let Some(fresh) = self
+                            .get_pod(&pod.metadata.namespace, &pod.metadata.name)
+                            .await?
+                        else {
+                            return Ok(StatusWrite::Gone);
+                        };
+                        if fresh.metadata.uid != uid {
+                            return Ok(StatusWrite::Gone);
+                        }
+                        (fresh.metadata.resource_version, fresh.status)
+                    }
                 }
-            }
-            if !next.conditions.iter().any(|c| c.type_ == "PodScheduled") {
-                if let Some(c) = status.conditions.iter().find(|c| c.type_ == "PodScheduled") {
-                    next.conditions.push(c.clone());
+            } else {
+                let Some(fresh) = self
+                    .get_pod(&pod.metadata.namespace, &pod.metadata.name)
+                    .await?
+                else {
+                    return Ok(StatusWrite::Gone);
+                };
+                if fresh.metadata.uid != uid {
+                    return Ok(StatusWrite::Gone);
                 }
-            }
-            // Written by the scheduler / DRA controllers, never by the
-            // kubelet: (upstream and RustKube) `NodeRestriction` answers a
-            // node that changes (here: drops) any of them with `403 "node …
-            // cannot update resource claim statuses"`.
-            next.nominated_node_name
-                .clone_from(&fresh.status.nominated_node_name);
-            next.resource_claim_statuses
-                .clone_from(&fresh.status.resource_claim_statuses);
-            next.extended_resource_claim_status
-                .clone_from(&fresh.status.extended_resource_claim_status);
-            next.node_allocatable_resource_claim_statuses
-                .clone_from(&fresh.status.node_allocatable_resource_claim_statuses);
-            if !status_differs(&fresh.status, &next) {
-                self.store(uid, next);
+                (fresh.metadata.resource_version, fresh.status)
+            };
+            let next = merge_pod_status(&base_status, status, owns_disruption_target);
+            if !status_differs(&base_status, &next) {
+                self.store(uid, base_rv, next);
                 return Ok(StatusWrite::Unchanged);
             }
-            fresh.status = next;
-            let obj = crate::api::Typed(fresh);
-            match self
-                .client
-                .update_status(&self.ctx, &obj, &UpdateOptions::default())
-                .await
+            let patch = build_pod_status_patch(uid, &base_rv, &base_status, &next)?;
+            match Box::pin(self.client.patch_status::<PodObj>(
+                &self.ctx,
+                NamespaceScope::namespaced(&pod.metadata.namespace),
+                &pod.metadata.name,
+                patch,
+                &PatchOptions::default(),
+            ))
+            .await
             {
                 Ok(written) => {
                     self.writes
                         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    self.store(uid, written.0.status);
+                    self.store(uid, written.0.metadata.resource_version, written.0.status);
                     return Ok(StatusWrite::Updated);
                 }
-                Err(e) if e.is_conflict() => {}
+                Err(e) if e.is_conflict() => {
+                    use_lister = false;
+                }
                 Err(e) if e.is_not_found() => return Ok(StatusWrite::Gone),
                 Err(e) => return Err(Error::api("update pod status", e)),
             }
@@ -1443,12 +1494,15 @@ impl<C: RkClient> StatusManager<C> {
         ))
     }
 
-    fn store(&self, uid: &str, s: v1::PodStatus) {
+    fn store(&self, uid: &str, rv: String, s: v1::PodStatus) {
         let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
         match last.get_mut(uid) {
-            Some(slot) => *slot = s,
+            Some(slot) => {
+                slot.rv = rv;
+                slot.status = s;
+            }
             None => {
-                last.insert(uid.to_owned(), s);
+                last.insert(uid.to_owned(), LastWritten { rv, status: s });
             }
         }
     }
@@ -1484,10 +1538,263 @@ impl<C: RkClient> StatusManager<C> {
     }
 }
 
+/// Merges kubelet-computed `status` onto the live/cached `base` status,
+/// keeping foreign conditions, `nominatedNodeName`, and `NodeRestriction`-protected
+/// DRA claim statuses verbatim.
+fn merge_pod_status(
+    base: &v1::PodStatus,
+    status: &v1::PodStatus,
+    owns_disruption_target: bool,
+) -> v1::PodStatus {
+    let mut next = status.clone();
+    let owned = |ty: &str| {
+        KUBELET_CONDITIONS.contains(&ty)
+            || RESIZE_CONDITIONS.contains(&ty)
+            || (owns_disruption_target && ty == "DisruptionTarget")
+    };
+    next.conditions.retain(|c| owned(c.type_.as_str()));
+    for c in &base.conditions {
+        if !owned(c.type_.as_str()) {
+            next.conditions.push(c.clone());
+        }
+    }
+    if !next.conditions.iter().any(|c| c.type_ == "PodScheduled") {
+        if let Some(c) = status.conditions.iter().find(|c| c.type_ == "PodScheduled") {
+            next.conditions.push(c.clone());
+        }
+    }
+    next.nominated_node_name
+        .clone_from(&base.nominated_node_name);
+    next.resource_claim_statuses
+        .clone_from(&base.resource_claim_statuses);
+    next.extended_resource_claim_status
+        .clone_from(&base.extended_resource_claim_status);
+    next.node_allocatable_resource_claim_statuses
+        .clone_from(&base.node_allocatable_resource_claim_statuses);
+    next.volume_health.clone_from(&base.volume_health);
+    next
+}
+
+fn diff_str(
+    prev: &str,
+    next: &str,
+    dst: &mut String,
+    key: &'static str,
+    cleared: &mut Vec<(&'static str, &'static [u8])>,
+) {
+    if next != prev {
+        next.clone_into(dst);
+        if next.is_empty() {
+            cleared.push((key, b"null"));
+        }
+    }
+}
+
+fn diff_vec<T: Clone + PartialEq>(
+    prev: &[T],
+    next: &[T],
+    dst: &mut Vec<T>,
+    key: &'static str,
+    cleared: &mut Vec<(&'static str, &'static [u8])>,
+) {
+    if next != prev {
+        dst.extend_from_slice(next);
+        if next.is_empty() {
+            cleared.push((key, b"null"));
+        }
+    }
+}
+
+fn diff_opt<T: Clone + PartialEq>(
+    prev: &Option<T>,
+    next: &Option<T>,
+    dst: &mut Option<T>,
+    key: &'static str,
+    cleared: &mut Vec<(&'static str, &'static [u8])>,
+) {
+    if next != prev {
+        dst.clone_from(next);
+        if next.is_none() {
+            cleared.push((key, b"null"));
+        }
+    }
+}
+
+fn diff_pod_status_scalars(
+    prev: &v1::PodStatus,
+    next: &v1::PodStatus,
+    diff: &mut v1::PodStatus,
+    cleared: &mut Vec<(&'static str, &'static [u8])>,
+) {
+    if next.observed_generation != prev.observed_generation {
+        diff.observed_generation = next.observed_generation;
+        if next.observed_generation == 0 {
+            cleared.push(("observedGeneration", b"0"));
+        }
+    }
+    diff_str(&prev.phase, &next.phase, &mut diff.phase, "phase", cleared);
+    diff_str(
+        &prev.message,
+        &next.message,
+        &mut diff.message,
+        "message",
+        cleared,
+    );
+    diff_str(
+        &prev.reason,
+        &next.reason,
+        &mut diff.reason,
+        "reason",
+        cleared,
+    );
+    diff_str(
+        &prev.host_ip,
+        &next.host_ip,
+        &mut diff.host_ip,
+        "hostIP",
+        cleared,
+    );
+    diff_str(
+        &prev.pod_ip,
+        &next.pod_ip,
+        &mut diff.pod_ip,
+        "podIP",
+        cleared,
+    );
+    diff_str(
+        &prev.qos_class,
+        &next.qos_class,
+        &mut diff.qos_class,
+        "qosClass",
+        cleared,
+    );
+    diff_str(
+        &prev.resize,
+        &next.resize,
+        &mut diff.resize,
+        "resize",
+        cleared,
+    );
+    diff_opt(
+        &prev.start_time,
+        &next.start_time,
+        &mut diff.start_time,
+        "startTime",
+        cleared,
+    );
+}
+
+fn diff_pod_status_collections(
+    prev: &v1::PodStatus,
+    next: &v1::PodStatus,
+    diff: &mut v1::PodStatus,
+    cleared: &mut Vec<(&'static str, &'static [u8])>,
+) {
+    diff_vec(
+        &prev.conditions,
+        &next.conditions,
+        &mut diff.conditions,
+        "conditions",
+        cleared,
+    );
+    diff_vec(
+        &prev.host_ips,
+        &next.host_ips,
+        &mut diff.host_ips,
+        "hostIPs",
+        cleared,
+    );
+    diff_vec(
+        &prev.pod_ips,
+        &next.pod_ips,
+        &mut diff.pod_ips,
+        "podIPs",
+        cleared,
+    );
+    diff_vec(
+        &prev.init_container_statuses,
+        &next.init_container_statuses,
+        &mut diff.init_container_statuses,
+        "initContainerStatuses",
+        cleared,
+    );
+    diff_vec(
+        &prev.container_statuses,
+        &next.container_statuses,
+        &mut diff.container_statuses,
+        "containerStatuses",
+        cleared,
+    );
+    diff_vec(
+        &prev.ephemeral_container_statuses,
+        &next.ephemeral_container_statuses,
+        &mut diff.ephemeral_container_statuses,
+        "ephemeralContainerStatuses",
+        cleared,
+    );
+    diff_opt(
+        &prev.allocated_resources,
+        &next.allocated_resources,
+        &mut diff.allocated_resources,
+        "allocatedResources",
+        cleared,
+    );
+    diff_opt(
+        &prev.resources,
+        &next.resources,
+        &mut diff.resources,
+        "resources",
+        cleared,
+    );
+}
+
+/// Builds a compact RFC 7396 MergePatch carrying only the changed kubelet-owned
+/// fields of `Pod.status` plus `metadata.uid` and `metadata.resourceVersion`
+/// preconditions. Never emits `spec`, `annotations`, `labels`, `managedFields`,
+/// `nominatedNodeName`, or DRA resource-claim statuses.
+fn build_pod_status_patch(
+    uid: &str,
+    rv: &str,
+    prev: &v1::PodStatus,
+    next: &v1::PodStatus,
+) -> Result<PatchBody> {
+    const _: () = assert!(<v1::PodStatus as rk_api_meta::schema::Message>::FIELD_COUNT == 22);
+    let mut diff = v1::PodStatus::default();
+    let mut cleared: Vec<(&'static str, &'static [u8])> = Vec::new();
+    diff_pod_status_scalars(prev, next, &mut diff, &mut cleared);
+    diff_pod_status_collections(prev, next, &mut diff, &mut cleared);
+
+    let mut status_json = crate::api::encode_json_bytes(&diff)
+        .map_err(|e| Error::api("encode pod status patch", e))?;
+    for (field, raw) in cleared {
+        crate::api::append_json_field(&mut status_json, field, raw);
+    }
+    let mut body = Vec::with_capacity(status_json.len() + uid.len() + rv.len() + 64);
+    body.extend_from_slice(b"{\"metadata\":{");
+    let mut sep = false;
+    if !uid.is_empty() {
+        body.extend_from_slice(b"\"uid\":");
+        crate::api::write_json_str(uid, &mut body);
+        sep = true;
+    }
+    if !rv.is_empty() {
+        if sep {
+            body.push(b',');
+        }
+        body.extend_from_slice(b"\"resourceVersion\":");
+        crate::api::write_json_str(rv, &mut body);
+    }
+    body.extend_from_slice(b"},\"status\":");
+    body.extend_from_slice(&status_json);
+    body.push(b'}');
+    Ok(PatchBody::merge_patch(body))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::runtime::ContainerExit;
+    use rk_client_api::UpdateOptions;
 
     fn ctr(name: &str) -> v1::Container {
         v1::Container {
@@ -2563,7 +2870,7 @@ mod tests {
             .unwrap();
         let sm = StatusManager::new(Arc::clone(&api), ctx.clone());
         api.inject_fault(
-            crate::fake::FakeVerb::UpdateStatus,
+            crate::fake::FakeVerb::PatchStatus,
             "pods",
             rk_client_api::ClientError::from_status(rk_api_meta::Status::conflict(
                 rk_api_meta::GroupResource {
@@ -2808,5 +3115,182 @@ mod tests {
         let sidecar0 = st.init_container_statuses.first().expect("sidecar0");
         assert!(sidecar0.ready);
         assert_eq!(sidecar0.started, Some(true));
+    }
+
+    #[tokio::test]
+    #[allow(
+        clippy::too_many_lines,
+        reason = "verifies lister fast-path, PATCH byte savings, 409 fallback, and UID mismatch"
+    )]
+    async fn status_manager_with_lister_skips_get_and_patches_compactly() {
+        use crate::fake::FakeVerb;
+        use rk_client_api::{ContentFormat, ResourceObject};
+        use rk_informer::{InformerConfig, SharedIndexInformer, ShutdownController};
+
+        let api = Arc::new(crate::fake::FakeApiServer::new(Arc::new(
+            crate::clock::SystemClock,
+        )));
+        let ctx = RequestContext::new(rk_client_api::Identity::node("n1").expect("id"));
+
+        // Realistic pod with a large PodSpec (annotations, env vars, volumes)
+        // plus control-plane DRA claim statuses, nominatedNodeName, and foreign DisruptionTarget.
+        let mut big_ctr = ctr("app");
+        big_ctr.env = (0..40)
+            .map(|i| v1::EnvVar {
+                name: format!("CONFIG_VAR_{i}"),
+                value: format!("value-{}", "x".repeat(64)),
+                ..v1::EnvVar::default()
+            })
+            .collect();
+        let mut pod = v1::Pod::default();
+        pod.metadata.name = "big-pod".to_owned();
+        pod.metadata.namespace = "default".to_owned();
+        pod.metadata.annotations = Some(
+            (0..10)
+                .map(|i| (format!("example.com/anno-{i}"), "y".repeat(128)))
+                .collect(),
+        );
+        pod.spec.node_name = "n1".to_owned();
+        pod.spec.containers = Some(vec![big_ctr]);
+        let mut created = crate::fake::FakeApiServer::create(&api, &pod).expect("create");
+        let claims = vec![v1::PodResourceClaimStatus {
+            name: "gpu".to_owned(),
+            resource_claim_name: Some("big-pod-gpu-1".to_owned()),
+        }];
+        created.status.resource_claim_statuses.clone_from(&claims);
+        created.status.nominated_node_name = "n1".to_owned();
+        created.status.conditions.push(v1::PodCondition {
+            type_: "DisruptionTarget".to_owned(),
+            status: "True".to_owned(),
+            reason: "PreemptionByScheduler".to_owned(),
+            message: "v1".to_owned(),
+            ..v1::PodCondition::default()
+        });
+        let live = api
+            .force_update_status(&created)
+            .expect("seed control-plane status");
+        let full_put_bytes = crate::api::Typed(live.clone())
+            .encode(ContentFormat::Json)
+            .expect("encode full pod")
+            .as_slice()
+            .len();
+
+        let mut icfg = InformerConfig::new().with_field_selector("spec.nodeName=n1");
+        icfg.request_context = ctx.clone();
+        let informer = SharedIndexInformer::<PodObj>::new(icfg).expect("informer");
+        let stop = ShutdownController::new();
+        let inf_clone = informer.clone();
+        let api_clone = Arc::clone(&api);
+        let sig = stop.signal();
+        let inf_task = tokio::spawn(async move {
+            let _res = Box::pin(inf_clone.run(&*api_clone, sig)).await;
+        });
+        informer.wait_for_sync().await.expect("informer sync");
+
+        let sm = StatusManager::new(Arc::clone(&api), ctx.clone()).with_lister(informer.lister());
+        let t0 = SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(100);
+        let mut input = PodStatusInput {
+            app: vec![ContainerView {
+                spec: ctr("app"),
+                current: Some(info(ContainerRunState::Running, None)),
+                started: true,
+                ready: false,
+                ..ContainerView::default()
+            }],
+            sandbox_ready: true,
+            host_ip: "10.0.0.1".to_owned(),
+            pod_ips: vec!["10.1.0.2".to_owned()],
+            ..PodStatusInput::default()
+        };
+        let st1 = compute_pod_status(&live, &input, t0);
+        assert_eq!(
+            Box::pin(sm.sync(&live, &st1)).await.expect("sync 1"),
+            StatusWrite::Updated
+        );
+        // Second transition immediately (even before informer catches up): 0 GETs, compact PATCH!
+        input.app[0].ready = true;
+        let st2 = compute_pod_status(&live, &input, t0 + std::time::Duration::from_secs(2));
+        assert_eq!(
+            Box::pin(sm.sync(&live, &st2)).await.expect("sync 2"),
+            StatusWrite::Updated
+        );
+        assert_eq!(
+            api.count(FakeVerb::Get, "pods"),
+            0,
+            "lister-backed StatusManager must skip pre-write GET"
+        );
+        assert_eq!(api.count(FakeVerb::UpdateStatus, "pods"), 0);
+        assert_eq!(api.count(FakeVerb::PatchStatus, "pods"), 2);
+        let patch_bytes = api
+            .last_request_bytes(FakeVerb::PatchStatus, "pods")
+            .expect("pod patch bytes");
+        assert!(
+            patch_bytes * 4 < full_put_bytes,
+            "expected >75% reduction: patch={patch_bytes}B vs full_put={full_put_bytes}B"
+        );
+
+        let stored =
+            crate::fake::FakeApiServer::get::<v1::Pod>(&api, "default", "big-pod").expect("stored");
+        assert_eq!(stored.status.phase, "Running");
+        assert_eq!(stored.status.resource_claim_statuses, claims);
+        assert_eq!(stored.status.nominated_node_name, "n1");
+        assert_eq!(
+            stored
+                .status
+                .conditions
+                .iter()
+                .find(|c| c.type_ == "DisruptionTarget")
+                .map(|c| c.message.as_str()),
+            Some("v1")
+        );
+
+        // Concurrent out-of-band update -> stale RV -> 409 -> GET fallback -> preserves v2!
+        let mut racing = stored;
+        for c in &mut racing.status.conditions {
+            if c.type_ == "DisruptionTarget" {
+                c.message = "v2".to_owned();
+            }
+        }
+        api.force_update_status(&racing).expect("scheduler update");
+        let mut st3 = st2;
+        st3.host_ip = "10.0.0.9".to_owned();
+        assert_eq!(
+            Box::pin(sm.sync(&live, &st3)).await.expect("sync 3"),
+            StatusWrite::Updated
+        );
+        let after_race = crate::fake::FakeApiServer::get::<v1::Pod>(&api, "default", "big-pod")
+            .expect("after race");
+        assert_eq!(after_race.status.host_ip, "10.0.0.9");
+        assert_eq!(
+            after_race
+                .status
+                .conditions
+                .iter()
+                .find(|c| c.type_ == "DisruptionTarget")
+                .map(|c| c.message.as_str()),
+            Some("v2")
+        );
+
+        // Delete & recreate with new UID: old worker gets Gone without touching new pod!
+        crate::fake::FakeApiServer::delete::<v1::Pod>(&api, "default", "big-pod", Some(0))
+            .expect("delete");
+        let recreated = crate::fake::FakeApiServer::create(&api, &pod).expect("recreate");
+        assert_ne!(recreated.metadata.uid, live.metadata.uid);
+        let mut st4 = st3;
+        st4.phase = "Failed".to_owned();
+        assert_eq!(
+            Box::pin(sm.sync(&live, &st4)).await.expect("gone"),
+            StatusWrite::Gone
+        );
+        assert_ne!(
+            crate::fake::FakeApiServer::get::<v1::Pod>(&api, "default", "big-pod")
+                .expect("recreated")
+                .status
+                .phase,
+            "Failed"
+        );
+
+        stop.shutdown();
+        let _joined = inf_task.await;
     }
 }

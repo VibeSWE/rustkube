@@ -5265,6 +5265,68 @@ fn fence_label_value(f: &DraInFlightWrite, existing: Option<&str>) -> String {
 /// a `resourceVersion` strictly newer than the base (a no-op update is
 /// elided by the server and returns the base version: that proves nothing).
 /// `Err`: how to retry; nothing is proven and the reservation stays charged.
+fn claim_meta_kv_patch(meta: &ObjectMeta, section: &str, key: &str, val: &str) -> Vec<u8> {
+    let mut out = Vec::with_capacity(
+        96 + meta.uid.len() + meta.resource_version.len() + section.len() + key.len() + val.len(),
+    );
+    out.extend_from_slice(br#"{"metadata":{"#);
+    let mut any = false;
+    if !meta.uid.is_empty() {
+        out.extend_from_slice(br#""uid":"#);
+        write_json_string(&meta.uid, &mut out);
+        any = true;
+    }
+    if !meta.resource_version.is_empty() {
+        if any {
+            out.push(b',');
+        }
+        out.extend_from_slice(br#""resourceVersion":"#);
+        write_json_string(&meta.resource_version, &mut out);
+        any = true;
+    }
+    if any {
+        out.push(b',');
+    }
+    write_json_string(section, &mut out);
+    out.extend_from_slice(br":{");
+    write_json_string(key, &mut out);
+    out.push(b':');
+    write_json_string(val, &mut out);
+    out.extend_from_slice(br"}}}");
+    out
+}
+
+fn claim_finalizers_patch(meta: &ObjectMeta, finalizers: &[String]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(96 + meta.uid.len() + meta.resource_version.len());
+    out.extend_from_slice(br#"{"metadata":{"#);
+    let mut any = false;
+    if !meta.uid.is_empty() {
+        out.extend_from_slice(br#""uid":"#);
+        write_json_string(&meta.uid, &mut out);
+        any = true;
+    }
+    if !meta.resource_version.is_empty() {
+        if any {
+            out.push(b',');
+        }
+        out.extend_from_slice(br#""resourceVersion":"#);
+        write_json_string(&meta.resource_version, &mut out);
+        any = true;
+    }
+    if any {
+        out.push(b',');
+    }
+    out.extend_from_slice(br#""finalizers":["#);
+    for (i, f) in finalizers.iter().enumerate() {
+        if i > 0 {
+            out.push(b',');
+        }
+        write_json_string(f, &mut out);
+    }
+    out.extend_from_slice(br"]}}");
+    out
+}
+
 async fn fence_write<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
@@ -5274,16 +5336,28 @@ async fn fence_write<C: RkClient>(
     limit: Duration,
 ) -> Result<ResourceClaim, RecoveryStep> {
     let token = rec.fence_token(f);
-    let opts = UpdateOptions::default();
+    let opts = PatchOptions::default();
+    let scope = NamespaceScope::namespaced(c.metadata.namespace.clone());
 
-    // 1. Primary fence: annotation update.
-    let mut upd = c.clone();
-    upd.metadata
-        .annotations
-        .get_or_insert_with(BTreeMap::new)
-        .insert(CLAIM_WRITE_FENCE_ANNOTATION.to_owned(), token.clone());
-    let ann_upd = ResourceClaimObject(upd);
-    match bounded(limit, client.update_typed(ctx, &ann_upd, &opts)).await {
+    // 1. Primary fence: targeted annotation merge patch with (UID, base RV) CAS.
+    let ann_patch = claim_meta_kv_patch(
+        &c.metadata,
+        "annotations",
+        CLAIM_WRITE_FENCE_ANNOTATION,
+        &token,
+    );
+    match bounded(
+        limit,
+        client.patch_typed::<ResourceClaimObject>(
+            ctx,
+            scope.clone(),
+            &c.metadata.name,
+            PatchBody::merge_patch(ann_patch),
+            &opts,
+        ),
+    )
+    .await
+    {
         Some(Ok(o)) if o.0.metadata.uid == rec.entry.uid && claim_rv(&o.0) > f.base_rv => {
             rec.entry.fence = Some(token);
             return Ok(o.0);
@@ -5296,16 +5370,21 @@ async fn fence_write<C: RkClient>(
     }
 
     // 2. Fallback fence (422 on annotation, e.g. 256 KiB annotation cap):
-    //    conditional label write leaving `metadata.annotations` untouched.
+    //    conditional label patch leaving `metadata.annotations` untouched.
     let label_val = fence_label_value(f, fence_label_of(c));
-    let mut lbl_upd = c.clone();
-    lbl_upd
-        .metadata
-        .labels
-        .get_or_insert_with(BTreeMap::new)
-        .insert(CLAIM_WRITE_FENCE_LABEL.to_owned(), label_val.clone());
-    let lbl_upd = ResourceClaimObject(lbl_upd);
-    match bounded(limit, client.update_typed(ctx, &lbl_upd, &opts)).await {
+    let lbl_patch = claim_meta_kv_patch(&c.metadata, "labels", CLAIM_WRITE_FENCE_LABEL, &label_val);
+    match bounded(
+        limit,
+        client.patch_typed::<ResourceClaimObject>(
+            ctx,
+            scope.clone(),
+            &c.metadata.name,
+            PatchBody::merge_patch(lbl_patch),
+            &opts,
+        ),
+    )
+    .await
+    {
         Some(Ok(o)) if o.0.metadata.uid == rec.entry.uid && claim_rv(&o.0) > f.base_rv => {
             rec.entry.fence_label = Some(label_val);
             return Ok(o.0);
@@ -5319,15 +5398,23 @@ async fn fence_write<C: RkClient>(
 
     // 3. Last-resort fallback (422 on both annotation and label on a
     //    non-deleting claim): temporary finalizer removed right away.
-    let mut fin_upd = c.clone();
-    if !has_fence_finalizer(&fin_upd) {
-        fin_upd
-            .metadata
-            .finalizers
-            .push(CLAIM_WRITE_FENCE_FINALIZER.to_owned());
+    let mut finalizers = c.metadata.finalizers.clone();
+    if !has_fence_finalizer(c) {
+        finalizers.push(CLAIM_WRITE_FENCE_FINALIZER.to_owned());
     }
-    let fin_upd = ResourceClaimObject(fin_upd);
-    match bounded(limit, client.update_typed(ctx, &fin_upd, &opts)).await {
+    let fin_patch = claim_finalizers_patch(&c.metadata, &finalizers);
+    match bounded(
+        limit,
+        client.patch_typed::<ResourceClaimObject>(
+            ctx,
+            scope,
+            &c.metadata.name,
+            PatchBody::merge_patch(fin_patch),
+            &opts,
+        ),
+    )
+    .await
+    {
         Some(Ok(o)) if o.0.metadata.uid == rec.entry.uid && claim_rv(&o.0) > f.base_rv => {
             rec.entry.fence_finalizer = true;
             Ok(o.0)

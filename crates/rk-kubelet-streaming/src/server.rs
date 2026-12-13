@@ -37,6 +37,7 @@ use crate::backend::{
     BoxFuture, ContainerRef, PodRef, PreparedExec, ProcessIo, StreamRequest, StreamingBackend,
 };
 use crate::body::{self, ResBody};
+use crate::compress;
 use crate::error::BackendError;
 use crate::exec;
 use crate::logs::{self, DEFAULT_FOLLOW_POLL, DEFAULT_MAX_TAIL_BYTES, LogOptions};
@@ -612,6 +613,7 @@ async fn serve_connection(
     let io = TokioIo::new(tls_stream);
     let mut builder = http1::Builder::new();
     builder
+        .keep_alive(true)
         .timer(TokioTimer::new())
         .header_read_timeout(state.limits.header_read_timeout);
 
@@ -710,8 +712,15 @@ async fn handle_request(
     // 7. Dispatch.
     match route {
         Route::Healthz => body::text(StatusCode::OK, "ok"),
-        Route::MetricsResource => handle_metrics_resource(state).await,
+        Route::MetricsResource => {
+            let negotiation = compress::negotiate(req.headers());
+            handle_metrics_resource(state, negotiation).await
+        }
         Route::StatsSummary => {
+            let negotiation = compress::negotiate(req.headers());
+            if negotiation == compress::Negotiation::NotAcceptable {
+                return body::not_acceptable();
+            }
             // ONE request deadline, fixed before anything else: the form body
             // read, the permit wait and the collection all share it.
             let deadline = tokio::time::Instant::now() + STATS_SUMMARY_TIMEOUT;
@@ -729,9 +738,10 @@ async fn handle_request(
                 None
             };
             let opts = SummaryOptions::from_query_and_form(&query, form.as_ref());
-            handle_stats_summary(state, opts, deadline).await
+            handle_stats_summary(state, opts, deadline, negotiation).await
         }
         Route::ContainerLogs(mut target) => {
+            let negotiation = compress::negotiate(req.headers());
             if let Some(val) = req.headers().get("x-rustkube-pod-uid") {
                 let Ok(uid) = val.to_str() else {
                     return body::text(
@@ -757,7 +767,7 @@ async fn handle_request(
                     target.pod.uid = Some(uid.to_owned());
                 }
             }
-            handle_container_logs(target, &query, state, permit).await
+            handle_container_logs(target, &query, negotiation, state, permit).await
         }
         Route::Exec(target) => {
             handle_exec_or_attach(req, target, &query, true, state, permit, conn_permit).await
@@ -771,17 +781,33 @@ async fn handle_request(
     }
 }
 
-async fn handle_metrics_resource(state: Arc<SharedState>) -> Response<ResBody> {
+async fn handle_metrics_resource(
+    state: Arc<SharedState>,
+    negotiation: compress::Negotiation,
+) -> Response<ResBody> {
+    if negotiation == compress::Negotiation::NotAcceptable {
+        return body::not_acceptable();
+    }
     let stats = Arc::clone(&state.stats);
     let encoded = tokio::task::spawn_blocking(move || {
         let snap = stats.snapshot();
         let mut out = String::new();
         stats::encode(&snap, &mut out);
-        out
+        compress::encode_payload(out.into_bytes(), negotiation)
     })
     .await;
     match encoded {
-        Ok(text) => body::bytes_with_type(StatusCode::OK, PROMETHEUS_CONTENT_TYPE, text),
+        Ok(Ok((payload, applied))) => body::bytes_with_encoding(
+            StatusCode::OK,
+            PROMETHEUS_CONTENT_TYPE,
+            payload,
+            applied,
+            true,
+        ),
+        Ok(Err(e)) => body::text(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("compressing metrics response failed: {e}\n"),
+        ),
         Err(e) => body::text(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("stats task failed: {e}\n"),
@@ -857,10 +883,17 @@ fn stats_summary_timed_out() -> Response<ResBody> {
 /// timed-out collection stops and releases its permit instead of running on)
 /// and bounds the answer: `503` past it, `500` when the body would exceed
 /// [`summary::MAX_SUMMARY_BYTES`].
+enum StatsSummaryOutcome {
+    Ready(bytes::Bytes, Option<compress::ContentEncoding>),
+    Summary(SummaryError),
+    Compress(io::Error),
+}
+
 async fn handle_stats_summary(
     state: Arc<SharedState>,
     opts: SummaryOptions,
     deadline: tokio::time::Instant,
+    negotiation: compress::Negotiation,
 ) -> Response<ResBody> {
     let unavailable = stats_summary_timed_out;
     let Ok(Ok(permit)) =
@@ -873,24 +906,42 @@ async fn handle_stats_summary(
         let _permit = permit;
         let ctx = CollectCtx::new(opts, ctx_deadline);
         let s = match &state.summary {
-            Some(src) => src.summary(&state.node_name, &ctx)?,
+            Some(src) => match src.summary(&state.node_name, &ctx) {
+                Ok(s) => s,
+                Err(e) => return StatsSummaryOutcome::Summary(e),
+            },
             None => Summary::from_snapshot(
                 &state.node_name,
                 &state.stats.snapshot(),
                 summary::unix_now(),
             ),
         };
-        ctx.check()?;
+        if let Err(e) = ctx.check() {
+            return StatsSummaryOutcome::Summary(e);
+        }
         let mut out = String::new();
-        summary::encode_summary(&s, opts, &mut out)?;
-        Ok::<String, SummaryError>(out)
+        if let Err(e) = summary::encode_summary(&s, opts, &mut out) {
+            return StatsSummaryOutcome::Summary(e);
+        }
+        match compress::encode_payload(out.into_bytes(), negotiation) {
+            Ok((payload, applied)) => StatsSummaryOutcome::Ready(payload, applied),
+            Err(e) => StatsSummaryOutcome::Compress(e),
+        }
     });
     match tokio::time::timeout_at(deadline, task).await {
-        Ok(Ok(Ok(json))) => body::bytes_with_type(StatusCode::OK, "application/json", json),
-        Ok(Ok(Err(SummaryError::DeadlineExceeded))) | Err(_) => unavailable(),
-        Ok(Ok(Err(e @ SummaryError::TooLarge))) => body::text(
+        Ok(Ok(StatsSummaryOutcome::Ready(payload, applied))) => {
+            body::bytes_with_encoding(StatusCode::OK, "application/json", payload, applied, true)
+        }
+        Ok(Ok(StatsSummaryOutcome::Summary(SummaryError::DeadlineExceeded))) | Err(_) => {
+            unavailable()
+        }
+        Ok(Ok(StatsSummaryOutcome::Summary(e @ SummaryError::TooLarge))) => body::text(
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("{e} ({} bytes)\n", summary::MAX_SUMMARY_BYTES),
+        ),
+        Ok(Ok(StatsSummaryOutcome::Compress(e))) => body::text(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            format!("compressing stats summary failed: {e}\n"),
         ),
         Ok(Err(e)) => body::text(
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -902,6 +953,7 @@ async fn handle_stats_summary(
 async fn handle_container_logs(
     mut target: ContainerRef,
     query: &Query,
+    negotiation: compress::Negotiation,
     state: Arc<SharedState>,
     permit: Option<OwnedSemaphorePermit>,
 ) -> Response<ResBody> {
@@ -925,6 +977,14 @@ async fn handle_container_logs(
         Ok(None) => {}
         Err(err) => return body::from_route_error(&err),
     }
+    match negotiation {
+        compress::Negotiation::NotAcceptable => return body::not_acceptable(),
+        compress::Negotiation::Compress { force: true, .. } if opts.follow => {
+            return body::not_acceptable();
+        }
+        compress::Negotiation::Identity | compress::Negotiation::Compress { .. } => {}
+    }
+    let follow = opts.follow;
     let tasks = Arc::clone(&state.tasks);
     match logs::prepare_log_stream(
         Arc::clone(&state.backend),
@@ -939,9 +999,90 @@ async fn handle_container_logs(
     {
         Ok((rx, driver)) => {
             tasks.spawn(driver);
-            body::stream(StatusCode::OK, "text/plain; charset=utf-8", rx)
+            if !follow {
+                if let compress::Negotiation::Compress { encoding, force } = negotiation {
+                    return serve_compressed_logs(rx, encoding, force, &state).await;
+                }
+            }
+            body::stream_with_encoding(
+                StatusCode::OK,
+                "text/plain; charset=utf-8",
+                rx,
+                None,
+                !follow,
+            )
         }
         Err(err) => body::from_backend_error(&err),
+    }
+}
+
+async fn serve_compressed_logs(
+    mut rx: tokio::sync::mpsc::Receiver<io::Result<bytes::Bytes>>,
+    encoding: compress::ContentEncoding,
+    force: bool,
+    state: &Arc<SharedState>,
+) -> Response<ResBody> {
+    let mut probe = Vec::new();
+    let mut reached_eof = false;
+    let mut shutdown = state.shutdown.clone();
+
+    while probe.len() < compress::LOG_PROBE_BYTES {
+        let next = tokio::select! {
+            biased;
+            _ = shutdown.changed() => {
+                return body::text(StatusCode::SERVICE_UNAVAILABLE, "server shutting down\n");
+            }
+            item = rx.recv() => item,
+        };
+        match next {
+            Some(Ok(chunk)) => probe.extend_from_slice(&chunk),
+            Some(Err(err)) => {
+                return body::text(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    format!("reading container logs failed: {err}\n"),
+                );
+            }
+            None => {
+                reached_eof = true;
+                break;
+            }
+        }
+    }
+
+    if reached_eof {
+        let negotiation = compress::Negotiation::Compress { encoding, force };
+        match tokio::task::spawn_blocking(move || compress::encode_payload(probe, negotiation))
+            .await
+        {
+            Ok(Ok((payload, applied))) => body::bytes_with_encoding(
+                StatusCode::OK,
+                "text/plain; charset=utf-8",
+                payload,
+                applied,
+                true,
+            ),
+            Ok(Err(err)) => body::text(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("compressing container logs failed: {err}\n"),
+            ),
+            Err(err) => body::text(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                format!("log compression task failed: {err}\n"),
+            ),
+        }
+    } else {
+        let (out_tx, out_rx) = tokio::sync::mpsc::channel(16);
+        let stop = state.shutdown.clone();
+        state.tasks.spawn(async move {
+            compress::pump_compressed_stream(probe, rx, out_tx, encoding, stop).await;
+        });
+        body::stream_with_encoding(
+            StatusCode::OK,
+            "text/plain; charset=utf-8",
+            out_rx,
+            Some(encoding),
+            true,
+        )
     }
 }
 

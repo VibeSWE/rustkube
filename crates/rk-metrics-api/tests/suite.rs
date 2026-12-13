@@ -1925,3 +1925,565 @@ fn table_wire_bytes_golden() {
     const GOLDEN: u64 = 0; // owner pins from 87613e85
     assert_eq!(digest, GOLDEN, "table wire digest {digest:#018x}");
 }
+
+// ---------------------------------------------------------------------------
+// HTTPS / mTLS transport: keep-alive reuse, reconnect, zip-bomb cap, zstd/gzip
+// ---------------------------------------------------------------------------
+
+struct MtlsFixture {
+    ca_der: Vec<u8>,
+    server_cert: Vec<u8>,
+    server_key: Vec<u8>,
+    client_cert: Vec<u8>,
+    client_key: Vec<u8>,
+    client_tls: Arc<rustls::ClientConfig>,
+    server_tls: Arc<rustls::ServerConfig>,
+}
+
+impl MtlsFixture {
+    fn new() -> Self {
+        use rk_authn::{CaBootstrapConfig, ClusterCa, LeafCertSpec, SystemClock};
+        use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        use std::net::{IpAddr, Ipv4Addr};
+
+        let clock = SystemClock;
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &clock).unwrap();
+        let server = ca
+            .sign_leaf(
+                &LeafCertSpec::server(
+                    "kubelet",
+                    vec!["localhost".into()],
+                    vec![IpAddr::V4(Ipv4Addr::LOCALHOST)],
+                ),
+                &clock,
+            )
+            .unwrap();
+        let client = ca
+            .sign_leaf(
+                &LeafCertSpec::client("metrics-api", vec!["system:masters".into()]),
+                &clock,
+            )
+            .unwrap();
+
+        #[allow(deprecated)]
+        let provider = Arc::new(rustls::crypto::ring::default_provider());
+
+        let mut client_roots = rustls::RootCertStore::empty();
+        client_roots
+            .add(CertificateDer::from(ca.cert_der().to_vec()))
+            .unwrap();
+        let client_tls = rustls::ClientConfig::builder_with_provider(Arc::clone(&provider))
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_root_certificates(client_roots)
+            .with_client_auth_cert(
+                vec![CertificateDer::from(client.cert_der.clone())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(client.key_pkcs8_der.to_vec())),
+            )
+            .unwrap();
+
+        let mut server_roots = rustls::RootCertStore::empty();
+        server_roots
+            .add(CertificateDer::from(ca.cert_der().to_vec()))
+            .unwrap();
+        let verifier = rustls::server::WebPkiClientVerifier::builder_with_provider(
+            Arc::new(server_roots),
+            Arc::clone(&provider),
+        )
+        .build()
+        .unwrap();
+        let server_tls = rustls::ServerConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .unwrap()
+            .with_client_cert_verifier(verifier)
+            .with_single_cert(
+                vec![CertificateDer::from(server.cert_der.clone())],
+                PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(server.key_pkcs8_der.to_vec())),
+            )
+            .unwrap();
+
+        Self {
+            ca_der: ca.cert_der().to_vec(),
+            server_cert: server.cert_der,
+            server_key: server.key_pkcs8_der.to_vec(),
+            client_cert: client.cert_der,
+            client_key: client.key_pkcs8_der.to_vec(),
+            client_tls: Arc::new(client_tls),
+            server_tls: Arc::new(server_tls),
+        }
+    }
+
+    fn kubelet_tls_material(&self) -> rk_kubelet_streaming::TlsMaterial {
+        use rustls_pki_types::{CertificateDer, PrivateKeyDer, PrivatePkcs8KeyDer};
+        rk_kubelet_streaming::TlsMaterial {
+            cert_chain: vec![CertificateDer::from(self.server_cert.clone())],
+            key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(self.server_key.clone())),
+            client_ca: vec![CertificateDer::from(self.ca_der.clone())],
+        }
+    }
+
+    fn kubelet_authenticator(&self) -> Arc<dyn rk_kubelet_streaming::auth::KubeletAuthenticator> {
+        use rk_authn::{AuthenticatorChain, CaBundle, InMemoryBoundObjectStore, X509Authenticator};
+        let bundle = CaBundle::from_single_der(&self.ca_der).unwrap();
+        let x509 = Arc::new(X509Authenticator::new(bundle));
+        let chain = Arc::new(AuthenticatorChain::new().with_x509(x509));
+        let lookup: Arc<dyn rk_authn::BoundObjectLookup> =
+            Arc::new(InMemoryBoundObjectStore::new());
+        Arc::new(rk_kubelet_streaming::auth::ChainAuthenticator::new(
+            chain, lookup,
+        ))
+    }
+
+    fn make_source(&self, addr: std::net::SocketAddr) -> rk_metrics_api::KubeletHttpsSource {
+        let _ = (&self.client_cert, &self.client_key);
+        rk_metrics_api::KubeletHttpsSource::new(
+            "node-1",
+            addr,
+            rustls_pki_types::ServerName::try_from("localhost").unwrap(),
+            Arc::clone(&self.client_tls),
+        )
+    }
+}
+
+fn sample_exposition(seq: usize) -> String {
+    use core::fmt::Write as _;
+    let mut s = String::new();
+    writeln!(s, "node_cpu_usage_seconds_total {}.5", 100 + seq).unwrap();
+    writeln!(s, "node_memory_working_set_bytes {}", 1_000_000_000 + seq).unwrap();
+    for i in 0..20usize {
+        writeln!(
+            s,
+            "container_cpu_usage_seconds_total{{container=\"app\",namespace=\"team-{}\",pod=\"web-{i:02}\"}} {}.25",
+            i % 4,
+            10 + seq + i
+        )
+        .unwrap();
+        writeln!(
+            s,
+            "container_memory_working_set_bytes{{container=\"app\",namespace=\"team-{}\",pod=\"web-{i:02}\"}} {}",
+            i % 4,
+            64_000_000 + i * 1000
+        )
+        .unwrap();
+    }
+    s
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn https_keep_alive_reuses_single_tls_handshake_and_decompresses() {
+    use bytes::Bytes;
+    use http::header::{ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_TYPE, VARY};
+    use http::{Request, Response, StatusCode};
+    use http_body_util::Full;
+    use hyper::body::Incoming;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use std::io::Write as _;
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    let tls = MtlsFixture::new();
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&tls.server_tls));
+
+    let handshakes = Arc::new(AtomicUsize::new(0));
+    let requests = Arc::new(AtomicUsize::new(0));
+    let seen_ae: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let conn_closed = Arc::new(tokio::sync::Notify::new());
+
+    let h_hs = Arc::clone(&handshakes);
+    let h_req = Arc::clone(&requests);
+    let h_ae = Arc::clone(&seen_ae);
+    let h_closed = Arc::clone(&conn_closed);
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let acc = acceptor.clone();
+            let hs = Arc::clone(&h_hs);
+            let reqs = Arc::clone(&h_req);
+            let ae_log = Arc::clone(&h_ae);
+            let closed = Arc::clone(&h_closed);
+            tokio::spawn(async move {
+                let Ok(stream) = acc.accept(tcp).await else {
+                    return;
+                };
+                hs.fetch_add(1, Ordering::SeqCst);
+                let svc = service_fn(move |req: Request<Incoming>| {
+                    let reqs = Arc::clone(&reqs);
+                    let ae_log = Arc::clone(&ae_log);
+                    async move {
+                        let seq = reqs.fetch_add(1, Ordering::SeqCst);
+                        let ae = req
+                            .headers()
+                            .get(ACCEPT_ENCODING)
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap_or("")
+                            .to_owned();
+                        ae_log.lock().unwrap().push(ae);
+                        let raw = sample_exposition(seq);
+                        let (encoding, payload) = if (seq & 1) == 0 {
+                            ("zstd", zstd::bulk::compress(raw.as_bytes(), 3).unwrap())
+                        } else {
+                            let mut enc = flate2::write::GzEncoder::new(
+                                Vec::new(),
+                                flate2::Compression::default(),
+                            );
+                            enc.write_all(raw.as_bytes()).unwrap();
+                            ("gzip", enc.finish().unwrap())
+                        };
+                        Ok::<_, core::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_TYPE, "text/plain;version=0.0.4")
+                                .header(CONTENT_ENCODING, encoding)
+                                .header(VARY, "Accept-Encoding")
+                                .body(Full::new(Bytes::from(payload)))
+                                .unwrap(),
+                        )
+                    }
+                });
+                drop(
+                    http1::Builder::new()
+                        .keep_alive(true)
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await,
+                );
+                closed.notify_waiters();
+            });
+        }
+    });
+
+    let src = tls.make_source(addr);
+    for seq in 0..5usize {
+        let sample = src.scrape().await.unwrap();
+        assert_eq!(sample.node.memory_bytes, Some(1_000_000_000 + seq as u64));
+        assert_eq!(sample.containers.len(), 20);
+    }
+
+    assert_eq!(
+        handshakes.load(Ordering::SeqCst),
+        1,
+        "5 consecutive scrapes must reuse a single TLS handshake"
+    );
+    assert_eq!(requests.load(Ordering::SeqCst), 5);
+    for ae in seen_ae.lock().unwrap().iter() {
+        assert!(ae.contains("zstd") && ae.contains("gzip"), "AE={ae:?}");
+    }
+
+    // Dropping KubeletHttpsSource aborts the background driver and closes the TLS socket.
+    drop(src);
+    tokio::time::timeout(Duration::from_secs(2), conn_closed.notified())
+        .await
+        .expect("server must observe clean connection close when source is dropped");
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn https_reconnects_automatically_when_server_closes_idle_connection() {
+    use bytes::Bytes;
+    use http::header::{CONNECTION, CONTENT_ENCODING, CONTENT_TYPE};
+    use http::{Request, Response, StatusCode};
+    use http_body_util::Full;
+    use hyper::body::Incoming;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    let tls = MtlsFixture::new();
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&tls.server_tls));
+
+    let handshakes = Arc::new(AtomicUsize::new(0));
+    let drop_second_conn = Arc::new(tokio::sync::Notify::new());
+    let second_conn_dropped = Arc::new(tokio::sync::Notify::new());
+
+    let h_hs = Arc::clone(&handshakes);
+    let h_drop = Arc::clone(&drop_second_conn);
+    let h_dropped = Arc::clone(&second_conn_dropped);
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let acc = acceptor.clone();
+            let hs = Arc::clone(&h_hs);
+            let drop_trigger = Arc::clone(&h_drop);
+            let dropped = Arc::clone(&h_dropped);
+            tokio::spawn(async move {
+                let Ok(stream) = acc.accept(tcp).await else {
+                    return;
+                };
+                let conn_num = hs.fetch_add(1, Ordering::SeqCst) + 1;
+                let svc = service_fn(move |_req: Request<Incoming>| async move {
+                    let raw = sample_exposition(conn_num);
+                    let wire = zstd::bulk::compress(raw.as_bytes(), 3).unwrap();
+                    let mut b = Response::builder()
+                        .status(StatusCode::OK)
+                        .header(CONTENT_TYPE, "text/plain;version=0.0.4")
+                        .header(CONTENT_ENCODING, "zstd");
+                    // Connection #1 closes explicitly after its response.
+                    if conn_num == 1 {
+                        b = b.header(CONNECTION, "close");
+                    }
+                    Ok::<_, core::convert::Infallible>(
+                        b.body(Full::new(Bytes::from(wire))).unwrap(),
+                    )
+                });
+                let conn = http1::Builder::new()
+                    .keep_alive(true)
+                    .serve_connection(TokioIo::new(stream), svc);
+                if conn_num == 2 {
+                    // Connection #2 stays keep-alive, then abruptly drops while idle!
+                    tokio::select! {
+                        res = conn => { drop(res); }
+                        () = drop_trigger.notified() => {}
+                    }
+                    dropped.notify_waiters();
+                } else {
+                    drop(conn.await);
+                }
+            });
+        }
+    });
+
+    let src = tls.make_source(addr);
+
+    // Scrape 1 -> conn #1 (which closes cleanly via Connection: close).
+    let s1 = src.scrape().await.unwrap();
+    assert_eq!(s1.node.memory_bytes, Some(1_000_000_001));
+    assert_eq!(handshakes.load(Ordering::SeqCst), 1);
+
+    // Scrape 2 -> transparently dials conn #2 (keep-alive).
+    let s2 = src.scrape().await.unwrap();
+    assert_eq!(s2.node.memory_bytes, Some(1_000_000_002));
+    assert_eq!(handshakes.load(Ordering::SeqCst), 2);
+
+    // Force server to abruptly drop idle conn #2 without Connection: close.
+    drop_second_conn.notify_waiters();
+    second_conn_dropped.notified().await;
+    tokio::time::sleep(Duration::from_millis(25)).await;
+
+    // Scrape 3 -> detects stale/closed conn #2 and transparently redials conn #3!
+    let s3 = src.scrape().await.unwrap();
+    assert_eq!(s3.node.memory_bytes, Some(1_000_000_003));
+    assert_eq!(handshakes.load(Ordering::SeqCst), 3);
+
+    // Scrape 4 -> reuses healthy conn #3 (no 4th handshake!).
+    let s4 = src.scrape().await.unwrap();
+    assert_eq!(s4.node.memory_bytes, Some(1_000_000_003));
+    assert_eq!(handshakes.load(Ordering::SeqCst), 3);
+
+    drop(src);
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn https_enforces_zip_bomb_decompression_cap() {
+    use bytes::Bytes;
+    use http::header::{CONTENT_ENCODING, CONTENT_TYPE};
+    use http::{Request, Response, StatusCode};
+    use http_body_util::Full;
+    use hyper::body::Incoming;
+    use hyper::server::conn::http1;
+    use hyper::service::service_fn;
+    use hyper_util::rt::TokioIo;
+    use std::io::Write as _;
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    let tls = MtlsFixture::new();
+    let listener = tokio::net::TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&tls.server_tls));
+
+    // A 256 KiB highly-compressible payload that shrinks to < 1 KiB on the wire.
+    let bomb_plain = b"node_cpu_usage_seconds_total 1\n".repeat(8_500);
+    assert!(bomb_plain.len() > 256 * 1024);
+    let zstd_bomb = Bytes::from(zstd::bulk::compress(&bomb_plain, 3).unwrap());
+    let mut gz = flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+    gz.write_all(&bomb_plain).unwrap();
+    let gzip_bomb = Bytes::from(gz.finish().unwrap());
+    assert!(zstd_bomb.len() < 1024 && gzip_bomb.len() < 2048);
+
+    let req_idx = Arc::new(AtomicUsize::new(0));
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((tcp, _)) = listener.accept().await else {
+                break;
+            };
+            let acc = acceptor.clone();
+            let idx = Arc::clone(&req_idx);
+            let zb = zstd_bomb.clone();
+            let gb = gzip_bomb.clone();
+            tokio::spawn(async move {
+                let Ok(stream) = acc.accept(tcp).await else {
+                    return;
+                };
+                let svc = service_fn(move |_req: Request<Incoming>| {
+                    let n = idx.fetch_add(1, Ordering::SeqCst);
+                    let (enc, body) = if n == 0 {
+                        ("zstd", zb.clone())
+                    } else {
+                        ("gzip", gb.clone())
+                    };
+                    async move {
+                        Ok::<_, core::convert::Infallible>(
+                            Response::builder()
+                                .status(StatusCode::OK)
+                                .header(CONTENT_TYPE, "text/plain;version=0.0.4")
+                                .header(CONTENT_ENCODING, enc)
+                                .body(Full::new(body))
+                                .unwrap(),
+                        )
+                    }
+                });
+                drop(
+                    http1::Builder::new()
+                        .keep_alive(true)
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await,
+                );
+            });
+        }
+    });
+
+    // Cap at 8 KiB: both bombs are tiny on the wire (< 2 KiB) but explode to > 256 KiB.
+    let src = tls.make_source(addr).with_limits(ParseLimits {
+        max_bytes: 8 * 1024,
+        ..ParseLimits::default()
+    });
+
+    let err_z = src.scrape().await.unwrap_err();
+    assert_eq!(err_z.kind(), rk_metrics_api::ErrorKind::Scrape);
+    assert!(
+        err_z.message().contains("exceeds limit"),
+        "expected zstd zip-bomb limit error, got: {}",
+        err_z.message()
+    );
+
+    let err_g = src.scrape().await.unwrap_err();
+    assert_eq!(err_g.kind(), rk_metrics_api::ErrorKind::Scrape);
+    assert!(
+        err_g.message().contains("exceeds limit"),
+        "expected gzip zip-bomb limit error, got: {}",
+        err_g.message()
+    );
+
+    drop(src);
+    server_task.abort();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn https_end_to_end_real_kubelet_server_zstd_and_keep_alive() {
+    use rk_authz::{AuthorizerChain, PrivilegedGroups};
+    use rk_kubelet_streaming::auth::AuthzAdapter;
+    use rk_kubelet_streaming::backend::{
+        BoxFuture as KBoxFuture, ConfinedLogTarget, ProcessIo, StreamRequest, StreamingBackend,
+    };
+    use rk_kubelet_streaming::{BackendError, ContainerRef, KubeletServer, PodRef};
+    use std::net::{Ipv4Addr, SocketAddr};
+
+    struct NoopBackend;
+    impl StreamingBackend for NoopBackend {
+        fn exec<'a>(
+            &'a self,
+            _: &'a ContainerRef,
+            _: &'a StreamRequest,
+        ) -> KBoxFuture<'a, Result<ProcessIo, BackendError>> {
+            Box::pin(core::future::ready(Err(BackendError::internal("unused"))))
+        }
+        fn attach<'a>(
+            &'a self,
+            _: &'a ContainerRef,
+            _: &'a StreamRequest,
+        ) -> KBoxFuture<'a, Result<ProcessIo, BackendError>> {
+            Box::pin(core::future::ready(Err(BackendError::internal("unused"))))
+        }
+        fn dial<'a>(
+            &'a self,
+            _: &'a PodRef,
+            _: u16,
+        ) -> KBoxFuture<'a, Result<std::os::fd::OwnedFd, BackendError>> {
+            Box::pin(core::future::ready(Err(BackendError::internal("unused"))))
+        }
+        fn log_target(&self, _: &ContainerRef, _: bool) -> Result<ConfinedLogTarget, BackendError> {
+            Err(BackendError::internal("unused"))
+        }
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let cgroup_root = dir.path().join("cgroup");
+    std::fs::create_dir_all(&cgroup_root).unwrap();
+    std::fs::write(cgroup_root.join("cpu.stat"), "usage_usec 9000000\n").unwrap();
+    std::fs::write(cgroup_root.join("memory.current"), "500000000\n").unwrap();
+    std::fs::write(cgroup_root.join("memory.stat"), "inactive_file 100000000\n").unwrap();
+
+    let mut pods = Vec::with_capacity(16);
+    for i in 0..16usize {
+        let rel = PathBuf::from(format!("kubepods/pod-{i:02}/app"));
+        let full = cgroup_root.join(&rel);
+        std::fs::create_dir_all(&full).unwrap();
+        std::fs::write(
+            full.join("cpu.stat"),
+            format!("usage_usec {}\n", 500_000 + i * 1000),
+        )
+        .unwrap();
+        std::fs::write(
+            full.join("memory.current"),
+            format!("{}\n", 40_000_000 + i * 10_000),
+        )
+        .unwrap();
+        std::fs::write(full.join("memory.stat"), "inactive_file 2000000\n").unwrap();
+        pods.push(PodCgroupEntry {
+            namespace: format!("ns-{}", i % 4),
+            name: format!("svc-deployment-{i:03}"),
+            cgroup_rel_path: None,
+            containers: vec![ContainerCgroupEntry {
+                name: "app".into(),
+                cgroup_rel_path: rel,
+                start_time_seconds: Some(1_710_000_000.0),
+            }],
+        });
+    }
+
+    let tls = MtlsFixture::new();
+    let authz = Arc::new(AuthzAdapter::new(Arc::new(AuthorizerChain::new(vec![
+        Arc::new(PrivilegedGroups::new(vec!["system:masters".into()])),
+    ]))));
+    let stats = CgroupV2StatsSource::new(&cgroup_root)
+        .with_pods(pods)
+        .into_arc();
+    let server = KubeletServer::new(
+        "node-1",
+        tls.kubelet_tls_material(),
+        tls.kubelet_authenticator(),
+        authz,
+        Arc::new(NoopBackend),
+    )
+    .unwrap()
+    .with_stats(stats)
+    .bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0)))
+    .await
+    .unwrap();
+
+    let src = tls.make_source(server.local_addr());
+    for _ in 0..3 {
+        let sample = src.scrape().await.unwrap();
+        assert_eq!(sample.node.cpu_ns, Some(9_000_000_000));
+        assert_eq!(sample.node.memory_bytes, Some(400_000_000));
+        assert_eq!(sample.containers.len(), 16);
+    }
+
+    drop(src);
+    server.shutdown().await;
+}

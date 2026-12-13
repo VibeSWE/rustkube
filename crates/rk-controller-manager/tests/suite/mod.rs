@@ -13,6 +13,7 @@
 mod conformance_controllers;
 mod csr_pin;
 mod fake;
+mod patch_writes;
 mod podgc;
 mod regress;
 mod regress_f113;

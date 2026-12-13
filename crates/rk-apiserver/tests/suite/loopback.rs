@@ -523,3 +523,439 @@ fn r3_p1_3_loopback_watch_defers_timeout_for_wait_fresh_and_works_without_time_d
         }
     });
 }
+
+fn decode_partial(body: &EncodedBody) -> rk_api_meta::PartialObjectMetadata {
+    let mut opts = DecodeOptions::with_validation(rk_wire::FieldValidation::Ignore);
+    opts.max_len = opts.max_len.max(body.bytes.len());
+    match body.format {
+        ContentFormat::Protobuf => {
+            let unknown = rk_wire::parse_unknown(&body.bytes).unwrap();
+            assert_eq!(unknown.kind, "PartialObjectMetadata");
+            assert_eq!(unknown.api_version, "meta.k8s.io/v1");
+            rk_wire::decode_protobuf_body(unknown.raw, &opts).unwrap()
+        }
+        ContentFormat::Json => {
+            let mut w = Vec::new();
+            let p: rk_api_meta::PartialObjectMetadata =
+                rk_wire::decode_json(&body.bytes, &opts, &mut w).unwrap();
+            assert_eq!(p.type_meta.kind, "PartialObjectMetadata");
+            assert_eq!(p.type_meta.api_version, "meta.k8s.io/v1");
+            p
+        }
+        ContentFormat::Cbor => panic!("unexpected CBOR format"),
+    }
+}
+
+async fn seed_heavy_objects<C: RkClient>(client: &C, ctx: &RequestContext) {
+    use rk_api_core::{Container, EnvVar, Pod, PodSpec, Secret};
+    use rk_api_meta::OwnerReference;
+    use std::collections::BTreeMap;
+
+    let cm_col = CollectionRef::namespaced(GroupVersionResource::core_v1("configmaps"), "ns");
+    let sec_col = CollectionRef::namespaced(GroupVersionResource::core_v1("secrets"), "ns");
+    let pod_col = CollectionRef::namespaced(GroupVersionResource::core_v1("pods"), "ns");
+
+    let big_text = "x".repeat(4096);
+    let big_bytes = vec![0xAB_u8; 4096];
+
+    for i in 0..8 {
+        let mut cm = ConfigMap {
+            type_meta: TypeMeta::new("v1", "ConfigMap"),
+            metadata: ObjectMeta {
+                name: format!("heavy-cm-{i}"),
+                namespace: "ns".to_owned(),
+                labels: Some(BTreeMap::from([("app".to_owned(), "heavy".to_owned())])),
+                finalizers: vec!["example.com/keep".to_owned()],
+                ..ObjectMeta::default()
+            },
+            data: Some(BTreeMap::from([
+                ("payload-a".to_owned(), big_text.clone()),
+                ("payload-b".to_owned(), big_text.clone()),
+            ])),
+            ..ConfigMap::default()
+        };
+        cm.metadata.owner_references.push(OwnerReference {
+            api_version: "v1".to_owned(),
+            kind: "Namespace".to_owned(),
+            name: "ns".to_owned(),
+            uid: "ns-uid-1".to_owned(),
+            ..OwnerReference::default()
+        });
+        let mut out = Vec::new();
+        rk_wire::encode_json(&cm, &mut out).unwrap();
+        client
+            .create(
+                ctx,
+                &cm_col,
+                EncodedBody::json(out),
+                &CreateOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        let sec = Secret {
+            type_meta: TypeMeta::new("v1", "Secret"),
+            metadata: ObjectMeta {
+                name: format!("heavy-sec-{i}"),
+                namespace: "ns".to_owned(),
+                labels: Some(BTreeMap::from([("app".to_owned(), "heavy".to_owned())])),
+                ..ObjectMeta::default()
+            },
+            data: Some(BTreeMap::from([
+                ("cert".to_owned(), Some(big_bytes.clone())),
+                ("key".to_owned(), Some(big_bytes.clone())),
+            ])),
+            type_: "Opaque".to_owned(),
+            ..Secret::default()
+        };
+        let mut out = Vec::new();
+        rk_wire::encode_json(&sec, &mut out).unwrap();
+        client
+            .create(
+                ctx,
+                &sec_col,
+                EncodedBody::json(out),
+                &CreateOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        let mut env = Vec::new();
+        for e in 0..4 {
+            env.push(EnvVar {
+                name: format!("ENV_VAR_{e}"),
+                value: "v".repeat(2048),
+                ..EnvVar::default()
+            });
+        }
+        let pod = Pod {
+            type_meta: TypeMeta::new("v1", "Pod"),
+            metadata: ObjectMeta {
+                name: format!("heavy-pod-{i}"),
+                namespace: "ns".to_owned(),
+                labels: Some(BTreeMap::from([("app".to_owned(), "heavy".to_owned())])),
+                ..ObjectMeta::default()
+            },
+            spec: PodSpec {
+                containers: Some(vec![Container {
+                    name: "app".to_owned(),
+                    image: "registry.example.com/org/service:v1.2.3".to_owned(),
+                    command: vec!["/bin/sh".to_owned(), "-c".to_owned()],
+                    args: vec!["a".repeat(4096)],
+                    env,
+                    ..Container::default()
+                }]),
+                ..PodSpec::default()
+            },
+            ..Pod::default()
+        };
+        let mut out = Vec::new();
+        rk_wire::encode_json(&pod, &mut out).unwrap();
+        client
+            .create(
+                ctx,
+                &pod_col,
+                EncodedBody::json(out),
+                &CreateOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+}
+
+fn assert_metadata_reduction(label: &str, full_bytes: usize, meta_bytes: usize) {
+    assert!(full_bytes > 0, "{label}: full_bytes must be > 0");
+    assert!(
+        meta_bytes * 100 <= full_bytes * 15,
+        "{label}: expected >=85% byte reduction, got full={full_bytes} meta={meta_bytes} ({:.2}% reduction)",
+        100.0 * (1.0 - (meta_bytes as f64) / (full_bytes as f64))
+    );
+}
+
+#[test]
+fn loopback_list_and_watch_metadata_protobuf_and_json() {
+    for format in [ContentFormat::Protobuf, ContentFormat::Json] {
+        let client =
+            LoopbackClient::new(Arc::new(ApiPipeline::new(MvccCacher::new()))).with_format(format);
+        let ctx = ctx();
+        block_on(async {
+            seed_heavy_objects(&client, &ctx).await;
+
+            for resource in ["configmaps", "secrets", "pods"] {
+                let col = CollectionRef::namespaced(GroupVersionResource::core_v1(resource), "ns");
+                let full = client
+                    .list(&ctx, &col, &ListOptions::default())
+                    .await
+                    .unwrap();
+                let meta = client
+                    .list_metadata(&ctx, &col, &ListOptions::default())
+                    .await
+                    .unwrap();
+                assert_eq!(full.items.len(), 8);
+                assert_eq!(meta.items.len(), 8);
+                assert_eq!(full.resource_version(), meta.resource_version());
+                let full_bytes: usize = full.items.iter().map(|i| i.body.bytes.len()).sum();
+                let meta_bytes: usize = meta.items.iter().map(|i| i.body.bytes.len()).sum();
+                assert_metadata_reduction(
+                    &format!("loopback {format:?} list {resource}"),
+                    full_bytes,
+                    meta_bytes,
+                );
+                for item in &meta.items {
+                    assert_eq!(item.body.format, format);
+                    let p = decode_partial(&item.body);
+                    assert!(!p.metadata.uid.is_empty());
+                    assert_eq!(p.metadata.namespace, "ns");
+                    assert_eq!(item.resource_version, p.metadata.resource_version);
+                }
+
+                // WatchList metadata: verify ADDED items + initial-events-end BOOKMARK + >=85% reduction.
+                let mut wf = client
+                    .watch(&ctx, &col, &WatchOptions::watch_list())
+                    .await
+                    .unwrap();
+                let mut wm = client
+                    .watch_metadata(&ctx, &col, &WatchOptions::watch_list())
+                    .await
+                    .unwrap();
+                let mut full_watch_bytes = 0_usize;
+                let mut meta_watch_bytes = 0_usize;
+                let mut saw_bookmark = false;
+                while let core::task::Poll::Ready(Some(ev)) = wf.try_poll_next_event() {
+                    if let ClientWatchEvent::Added(raw) = ev.unwrap() {
+                        full_watch_bytes += raw.body.bytes.len();
+                    }
+                }
+                while let core::task::Poll::Ready(Some(ev)) = wm.try_poll_next_event() {
+                    match ev.unwrap() {
+                        ClientWatchEvent::Added(raw) => {
+                            assert_eq!(raw.body.format, format);
+                            meta_watch_bytes += raw.body.bytes.len();
+                            let p = decode_partial(&raw.body);
+                            assert!(!p.metadata.uid.is_empty());
+                            assert_eq!(raw.resource_version, p.metadata.resource_version);
+                        }
+                        ClientWatchEvent::Bookmark {
+                            resource_version,
+                            initial_events_end,
+                        } => {
+                            assert!(!resource_version.is_empty());
+                            if initial_events_end {
+                                saw_bookmark = true;
+                            }
+                        }
+                        other => panic!("unexpected loopback watch_metadata event: {other:?}"),
+                    }
+                }
+                assert!(saw_bookmark, "expected initial-events-end bookmark");
+                assert_metadata_reduction(
+                    &format!("loopback {format:?} watch {resource}"),
+                    full_watch_bytes,
+                    meta_watch_bytes,
+                );
+            }
+        });
+    }
+}
+
+#[test]
+fn remote_client_list_and_watch_metadata_against_real_apiserver() {
+    use rk_apiserver::ApiServer;
+    use rk_client_remote::{RemoteClient, RemoteClientConfig, WirePreference};
+    use std::net::SocketAddr;
+    use std::time::Duration;
+
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+
+    rt.block_on(async {
+        let pipeline = Arc::new(ApiPipeline::new(MvccCacher::new()));
+        let srv = ApiServer::new(Arc::clone(&pipeline))
+            .with_bookmark_interval(Duration::from_millis(150))
+            .bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let base_url = format!("http://{}", srv.local_addr());
+
+        let loopback = LoopbackClient::new(Arc::clone(&pipeline));
+        let ctx = ctx();
+        seed_heavy_objects(&loopback, &ctx).await;
+
+        for (wire_pref, expected_fmt) in [
+            (WirePreference::ProtobufPreferred, ContentFormat::Protobuf),
+            (WirePreference::JsonOnly, ContentFormat::Json),
+        ] {
+            let client = RemoteClient::from_config(
+                RemoteClientConfig::new(&base_url)
+                    .unwrap()
+                    .with_wire_format(wire_pref),
+            )
+            .unwrap();
+
+            for resource in ["configmaps", "secrets", "pods"] {
+                let col = CollectionRef::namespaced(GroupVersionResource::core_v1(resource), "ns");
+
+                // 1. Full list vs list_metadata: check item count, metadata fidelity, and >=85% reduction.
+                let full = client
+                    .list(&ctx, &col, &ListOptions::default())
+                    .await
+                    .unwrap();
+                let meta = RkClient::list_metadata(&client, &ctx, &col, &ListOptions::default())
+                    .await
+                    .unwrap();
+                assert_eq!(full.items.len(), 8);
+                assert_eq!(meta.items.len(), 8);
+                assert_eq!(full.resource_version(), meta.resource_version());
+                let full_bytes: usize = full.items.iter().map(|i| i.body.bytes.len()).sum();
+                let meta_bytes: usize = meta.items.iter().map(|i| i.body.bytes.len()).sum();
+                assert_metadata_reduction(
+                    &format!("remote {wire_pref:?} list {resource}"),
+                    full_bytes,
+                    meta_bytes,
+                );
+                for item in &meta.items {
+                    assert_eq!(item.body.format, expected_fmt);
+                    let p = decode_partial(&item.body);
+                    assert!(!p.metadata.uid.is_empty());
+                    assert_eq!(p.metadata.namespace, "ns");
+                    assert_eq!(item.resource_version, p.metadata.resource_version);
+                    if resource == "configmaps" {
+                        assert_eq!(p.metadata.finalizers, vec!["example.com/keep"]);
+                        assert_eq!(p.metadata.owner_references.len(), 1);
+                    }
+                }
+
+                // 2. Full watch vs watch_metadata (WatchList): check ADDED + initial-events-end BOOKMARK + >=85% reduction.
+                let mut wf = client
+                    .watch(&ctx, &col, &WatchOptions::watch_list())
+                    .await
+                    .unwrap();
+                let mut wm = client
+                    .watch_metadata(&ctx, &col, &WatchOptions::watch_list())
+                    .await
+                    .unwrap();
+                let mut full_watch_bytes = 0_usize;
+                let mut full_added = 0_usize;
+                while full_added < 8 {
+                    let ev = tokio::time::timeout(Duration::from_secs(5), wf.next_event())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap();
+                    if let ClientWatchEvent::Added(raw) = ev {
+                        full_watch_bytes += raw.body.bytes.len();
+                        full_added += 1;
+                    }
+                }
+                let mut meta_watch_bytes = 0_usize;
+                let mut meta_added = 0_usize;
+                let mut saw_initial_end = false;
+                while !saw_initial_end {
+                    let ev = tokio::time::timeout(Duration::from_secs(5), wm.next_event())
+                        .await
+                        .unwrap()
+                        .unwrap()
+                        .unwrap();
+                    match ev {
+                        ClientWatchEvent::Added(raw) => {
+                            assert_eq!(raw.body.format, expected_fmt);
+                            meta_watch_bytes += raw.body.bytes.len();
+                            let p = decode_partial(&raw.body);
+                            assert!(!p.metadata.uid.is_empty());
+                            assert_eq!(raw.resource_version, p.metadata.resource_version);
+                            meta_added += 1;
+                        }
+                        ClientWatchEvent::Bookmark {
+                            resource_version,
+                            initial_events_end: true,
+                        } => {
+                            assert!(!resource_version.is_empty());
+                            saw_initial_end = true;
+                        }
+                        other => panic!("unexpected watch_metadata event: {other:?}"),
+                    }
+                }
+                assert_eq!(meta_added, 8);
+                assert_metadata_reduction(
+                    &format!("remote {wire_pref:?} watch {resource}"),
+                    full_watch_bytes,
+                    meta_watch_bytes,
+                );
+            }
+
+            // 3. Live MODIFIED + progress BOOKMARK on watch_metadata over real ApiServer.
+            let cm_col =
+                CollectionRef::namespaced(GroupVersionResource::core_v1("configmaps"), "ns");
+            let snap = RkClient::list_metadata(&client, &ctx, &cm_col, &ListOptions::default())
+                .await
+                .unwrap();
+            let mut wm = client
+                .watch_metadata(
+                    &ctx,
+                    &cm_col,
+                    &WatchOptions {
+                        resource_version: snap.resource_version().to_owned(),
+                        allow_watch_bookmarks: true,
+                        ..WatchOptions::default()
+                    },
+                )
+                .await
+                .unwrap();
+            let target = ObjectRef::namespaced(
+                GroupVersionResource::core_v1("configmaps"),
+                "ns",
+                "heavy-cm-0",
+            );
+            let label_val = if expected_fmt == ContentFormat::Protobuf {
+                "proto"
+            } else {
+                "json"
+            };
+            client
+                .patch(
+                    &ctx,
+                    &target,
+                    PatchBody::merge_patch(format!(
+                        r#"{{"metadata":{{"labels":{{"touched":"{label_val}"}}}}}}"#
+                    )),
+                    &PatchOptions::default(),
+                )
+                .await
+                .unwrap();
+
+            let mut saw_mod = false;
+            let mut saw_prog_bm = false;
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while !(saw_mod && saw_prog_bm) {
+                let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+                let ev = tokio::time::timeout(rem, wm.next_event())
+                    .await
+                    .expect("timed out waiting for MODIFIED + BOOKMARK")
+                    .unwrap()
+                    .unwrap();
+                match ev {
+                    ClientWatchEvent::Modified(raw) => {
+                        assert_eq!(raw.body.format, expected_fmt);
+                        let p = decode_partial(&raw.body);
+                        assert_eq!(p.metadata.name, "heavy-cm-0");
+                        assert!(raw.body.bytes.len() < 1024);
+                        saw_mod = true;
+                    }
+                    ClientWatchEvent::Bookmark {
+                        resource_version,
+                        initial_events_end: false,
+                    } => {
+                        assert!(!resource_version.is_empty());
+                        saw_prog_bm = true;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        srv.shutdown().await;
+    });
+}

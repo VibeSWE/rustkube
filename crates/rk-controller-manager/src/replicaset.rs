@@ -17,13 +17,14 @@ use std::sync::{Arc, Mutex, PoisonError};
 use rk_api_apps::{ReplicaSet, ReplicaSetCondition, ReplicaSetStatus};
 use rk_api_core::Pod;
 use rk_api_meta::{DeleteOptions, Preconditions, Time};
-use rk_client_api::{CreateOptions, GetOptions, NamespaceScope, RkClient, UpdateOptions};
+use rk_client_api::{CreateOptions, GetOptions, NamespaceScope, RkClient};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ControllerExpectations, ReconcileAction,
     ReconcileContext, Reconciler, WriteSink,
 };
 use rk_informer::{InformerEvent, Lister, ObjectKey, SharedIndexInformer};
 
+use crate::patch::{patch_owner_references, send_status_patch, status_diff_patch_bytes};
 use crate::resource::Kube;
 use crate::util::{
     ClaimDecision, ControllerContext, classify_claim, client_err, controller_ref,
@@ -409,32 +410,20 @@ where
                         self.can_adopt(rs).await?;
                         adopt_checked = true;
                     }
-                    let mut updated = (*pod).clone();
-                    updated
-                        .metadata
-                        .owner_references
-                        .push(new_controller_ref(rs));
-                    match self
-                        .ctx
-                        .sink
-                        .update_typed(&self.ctx.request, &updated, &UpdateOptions::default())
+                    let mut refs = pod.metadata.owner_references.clone();
+                    refs.push(new_controller_ref(rs));
+                    match patch_owner_references(&self.ctx.sink, &self.ctx.request, &pod, &refs)
                         .await
                     {
-                        Ok(_) => claimed.push(Arc::new(updated)),
+                        Ok(fresh) => claimed.push(Arc::new(fresh)),
                         Err(e) if is_not_found(&e) => {}
                         Err(e) => return Err(e),
                     }
                 }
                 ClaimDecision::Release => {
-                    let mut updated = (*pod).clone();
-                    updated
-                        .metadata
-                        .owner_references
-                        .retain(|r| r.uid != rs.metadata.uid);
-                    match self
-                        .ctx
-                        .sink
-                        .update_typed(&self.ctx.request, &updated, &UpdateOptions::default())
+                    let mut refs = pod.metadata.owner_references.clone();
+                    refs.retain(|r| r.uid != rs.metadata.uid);
+                    match patch_owner_references(&self.ctx.sink, &self.ctx.request, &pod, &refs)
                         .await
                     {
                         Ok(_) => {}
@@ -578,12 +567,19 @@ where
         rs: &RsObj,
         status: ReplicaSetStatus,
     ) -> Result<RsObj, ControllerError> {
-        let mut updated = rs.clone();
-        updated.status = status;
-        self.ctx
-            .sink
-            .update_status(&self.ctx.request, &updated, &UpdateOptions::default())
-            .await
+        let bytes = status_diff_patch_bytes(&rs.metadata, &rs.status, &status, None)?;
+        send_status_patch::<S, ReplicaSet>(
+            &self.ctx.sink,
+            &self.ctx.request,
+            &rs.metadata,
+            bytes,
+            || {
+                let mut updated = rs.clone();
+                updated.status = status;
+                updated
+            },
+        )
+        .await
     }
 
     /// Owned Pods being gracefully deleted that have not reached a terminal

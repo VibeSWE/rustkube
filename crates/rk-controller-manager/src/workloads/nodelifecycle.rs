@@ -66,8 +66,8 @@ use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use rk_api_coordination::Lease;
 use rk_api_core::{Node, Pod, PodCondition, Taint, Toleration};
-use rk_api_meta::{MicroTime, Time};
-use rk_client_api::{GetOptions, NamespaceScope, RkClient, UpdateOptions};
+use rk_api_meta::{MicroTime, ObjectMeta, Time};
+use rk_client_api::{GetOptions, NamespaceScope, PatchBody, PatchOptions, RkClient};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
     RuntimeInstant, WriteSink,
@@ -75,6 +75,9 @@ use rk_controller_runtime::{
 use rk_informer::{IndexDef, InformerEvent, Lister, ObjectKey, SharedIndexInformer};
 
 use crate::gc::is_stale_rv;
+use crate::patch::{
+    encode_message_array, encode_root, meta_precondition, send_object_patch, send_status_patch,
+};
 use crate::resource::Kube;
 use crate::util::{ControllerContext, client_err, is_not_found, is_pod_ready, time_add_secs};
 use crate::workloads::common::{
@@ -323,6 +326,57 @@ pub fn mark_conditions_unknown(node: &mut Node, now: Time) -> bool {
         }
     }
     changed
+}
+
+/// Targeted JSON Merge Patch updating ONLY `spec.taints` on a `Node`, guarded
+/// by `metadata.resourceVersion` + `metadata.uid`.
+fn node_taints_patch_bytes(
+    meta: &ObjectMeta,
+    taints: &[Taint],
+) -> Result<Vec<u8>, ControllerError> {
+    let mut spec = serde_json::Map::new();
+    spec.insert("taints".to_owned(), encode_message_array(taints)?);
+    let mut root = serde_json::Map::new();
+    root.insert(
+        "metadata".to_owned(),
+        serde_json::Value::Object(meta_precondition(meta)),
+    );
+    root.insert("spec".to_owned(), serde_json::Value::Object(spec));
+    encode_root(root)
+}
+
+/// Targeted JSON Merge Patch updating ONLY `status.conditions` on a `Node`,
+/// guarded by `metadata.resourceVersion` + `metadata.uid`.
+fn node_conditions_patch_bytes(
+    meta: &ObjectMeta,
+    conditions: &[rk_api_core::NodeCondition],
+) -> Result<Vec<u8>, ControllerError> {
+    let mut status = serde_json::Map::new();
+    status.insert("conditions".to_owned(), encode_message_array(conditions)?);
+    let mut root = serde_json::Map::new();
+    root.insert(
+        "metadata".to_owned(),
+        serde_json::Value::Object(meta_precondition(meta)),
+    );
+    root.insert("status".to_owned(), serde_json::Value::Object(status));
+    encode_root(root)
+}
+
+/// Targeted JSON Merge Patch updating ONLY `status.conditions` on a `Pod`,
+/// guarded by `metadata.resourceVersion` + `metadata.uid`.
+fn pod_conditions_patch_bytes(
+    meta: &ObjectMeta,
+    conditions: &[PodCondition],
+) -> Result<Vec<u8>, ControllerError> {
+    let mut status = serde_json::Map::new();
+    status.insert("conditions".to_owned(), encode_message_array(conditions)?);
+    let mut root = serde_json::Map::new();
+    root.insert(
+        "metadata".to_owned(),
+        serde_json::Value::Object(meta_precondition(meta)),
+    );
+    root.insert("status".to_owned(), serde_json::Value::Object(status));
+    encode_root(root)
 }
 
 /// What the taint manager does with one pod.
@@ -1087,11 +1141,19 @@ where
         // Upstream `node_lifecycle_controller.go:740-743`: if updating a
         // node's health status fails, skip ONLY that node (do not evict its
         // pods or abort the remaining nodes in the sorted cluster pass).
-        let Ok(fresh) = self
-            .ctx
-            .sink
-            .update_status(&self.ctx.request, &updated, &UpdateOptions::default())
-            .await
+        let Ok(patch_bytes) =
+            node_conditions_patch_bytes(&node.metadata, &updated.status.conditions)
+        else {
+            return Ok(HealthOutcome::ShortCircuit(node));
+        };
+        let Ok(fresh) = send_status_patch::<S, Node>(
+            &self.ctx.sink,
+            &self.ctx.request,
+            &node.metadata,
+            patch_bytes,
+            || updated,
+        )
+        .await
         else {
             return Ok(HealthOutcome::ShortCircuit(node));
         };
@@ -1116,20 +1178,28 @@ where
             .iter()
             .filter(|p| is_pod_ready(p) && p.metadata.deletion_timestamp.is_none())
         {
-            let mut updated = (**pod).clone();
-            for c in updated
-                .status
-                .conditions
-                .iter_mut()
-                .filter(|c| c.type_ == "Ready")
-            {
+            let mut conditions = pod.status.conditions.clone();
+            for c in conditions.iter_mut().filter(|c| c.type_ == "Ready") {
                 c.status = "False".to_owned();
                 c.last_transition_time = now;
             }
+            let patch_bytes = match pod_conditions_patch_bytes(&pod.metadata, &conditions) {
+                Ok(b) => b,
+                Err(e) => {
+                    first_err.get_or_insert(e);
+                    continue;
+                }
+            };
             match self
                 .ctx
                 .sink
-                .update_status(&self.ctx.request, &updated, &UpdateOptions::default())
+                .patch_status::<PodObj>(
+                    &self.ctx.request,
+                    NamespaceScope::namespaced(pod.metadata.namespace.clone()),
+                    &pod.metadata.name,
+                    PatchBody::merge_patch(patch_bytes),
+                    &PatchOptions::default(),
+                )
                 .await
             {
                 Ok(_) => {}
@@ -1471,13 +1541,20 @@ where
     /// (`DeletionByTaintManager`) on the pod status, then the delete.
     async fn evict_pod(&self, pod: &PodObj) -> Result<(), ControllerError> {
         let now = self.ctx.now();
-        let mut updated = pod.clone();
-        let generation = updated.metadata.generation;
-        if set_disruption_target(&mut updated.status.conditions, generation, now) {
+        let mut conditions = pod.status.conditions.clone();
+        let generation = pod.metadata.generation;
+        if set_disruption_target(&mut conditions, generation, now) {
+            let patch_bytes = pod_conditions_patch_bytes(&pod.metadata, &conditions)?;
             match self
                 .ctx
                 .sink
-                .update_status(&self.ctx.request, &updated, &UpdateOptions::default())
+                .patch_status::<PodObj>(
+                    &self.ctx.request,
+                    NamespaceScope::namespaced(pod.metadata.namespace.clone()),
+                    &pod.metadata.name,
+                    PatchBody::merge_patch(patch_bytes),
+                    &PatchOptions::default(),
+                )
                 .await
             {
                 Ok(_) => {}
@@ -1517,16 +1594,28 @@ where
         let mut out = Phase3Outcome::default();
         if short_circuited {
             if let Some(taints) = self.plan_short_circuited_taints(&node, all_full) {
-                let mut updated = (*node).clone();
-                updated.spec.taints = taints;
-                match self
-                    .ctx
-                    .sink
-                    .update_typed(&self.ctx.request, &updated, &UpdateOptions::default())
-                    .await
-                {
-                    Ok(fresh) => node = Arc::new(fresh),
-                    Err(e) if is_not_found(&e) => return out,
+                match node_taints_patch_bytes(&node.metadata, &taints) {
+                    Ok(patch_bytes) => {
+                        match send_object_patch::<S, Node>(
+                            &self.ctx.sink,
+                            &self.ctx.request,
+                            &node.metadata,
+                            patch_bytes,
+                            || {
+                                let mut updated = (*node).clone();
+                                updated.spec.taints = taints;
+                                updated
+                            },
+                        )
+                        .await
+                        {
+                            Ok(fresh) => node = Arc::new(fresh),
+                            Err(e) if is_not_found(&e) => return out,
+                            Err(e) => {
+                                out.err.get_or_insert(e);
+                            }
+                        }
+                    }
                     Err(e) => {
                         out.err.get_or_insert(e);
                     }
@@ -1550,20 +1639,35 @@ where
         }
         let (planned, step, consumed_token) = self.plan_taints(&node, all_full);
         if let Some(taints) = planned {
-            let mut updated = (*node).clone();
-            updated.spec.taints = taints;
-            match self
-                .ctx
-                .sink
-                .update_typed(&self.ctx.request, &updated, &UpdateOptions::default())
-                .await
-            {
-                Ok(fresh) => node = Arc::new(fresh),
-                Err(e) if is_not_found(&e) => {
-                    if let Some(guard) = consumed_token.as_ref() {
-                        self.restore_token(guard);
+            match node_taints_patch_bytes(&node.metadata, &taints) {
+                Ok(patch_bytes) => {
+                    match send_object_patch::<S, Node>(
+                        &self.ctx.sink,
+                        &self.ctx.request,
+                        &node.metadata,
+                        patch_bytes,
+                        || {
+                            let mut updated = (*node).clone();
+                            updated.spec.taints = taints;
+                            updated
+                        },
+                    )
+                    .await
+                    {
+                        Ok(fresh) => node = Arc::new(fresh),
+                        Err(e) if is_not_found(&e) => {
+                            if let Some(guard) = consumed_token.as_ref() {
+                                self.restore_token(guard);
+                            }
+                            return Phase3Outcome::default();
+                        }
+                        Err(e) => {
+                            if let Some(guard) = consumed_token.as_ref() {
+                                self.restore_token(guard);
+                            }
+                            out.err.get_or_insert(e);
+                        }
                     }
-                    return Phase3Outcome::default();
                 }
                 Err(e) => {
                     if let Some(guard) = consumed_token.as_ref() {
@@ -1622,12 +1726,17 @@ where
             return Ok(ReconcileAction::Done);
         };
         if let Some(taints) = self.plan_no_schedule_only(&node) {
-            let mut updated = (*node).clone();
-            updated.spec.taints = taints;
+            let patch_bytes = node_taints_patch_bytes(&node.metadata, &taints)?;
             match self
                 .ctx
                 .sink
-                .update_typed(&self.ctx.request, &updated, &UpdateOptions::default())
+                .patch_typed::<NodeObj>(
+                    &self.ctx.request,
+                    NamespaceScope::Cluster,
+                    &node.metadata.name,
+                    PatchBody::merge_patch(patch_bytes),
+                    &PatchOptions::default(),
+                )
                 .await
             {
                 Ok(_) => {}

@@ -3493,3 +3493,376 @@ async fn r8_p1_3_relist_restoring_uid_at_equal_rv_updates_store_and_emits_modifi
     shut.shutdown();
     run_task.await.unwrap().expect("clean shutdown");
 }
+
+/// Wrapper around [`MockClient`] that advertises `supports_watch_list() == true`
+/// and records every `WatchOptions` passed to `watch()`.
+#[derive(Clone)]
+struct WatchListCapableMock {
+    inner: MockClient,
+    watch_opts: Arc<Mutex<Vec<WatchOptions>>>,
+    watch_list_err: Arc<Mutex<VecDeque<ClientError>>>,
+}
+
+impl WatchListCapableMock {
+    fn new(inner: MockClient) -> Self {
+        Self {
+            inner,
+            watch_opts: Arc::new(Mutex::new(Vec::new())),
+            watch_list_err: Arc::new(Mutex::new(VecDeque::new())),
+        }
+    }
+
+    fn enqueue_watch_list_error(&self, err: ClientError) {
+        self.watch_list_err.lock().unwrap().push_back(err);
+    }
+
+    fn recorded_watch_opts(&self) -> Vec<WatchOptions> {
+        self.watch_opts.lock().unwrap().clone()
+    }
+}
+
+impl RkClient for WatchListCapableMock {
+    type Watch = MockWatchStream;
+    type TypedWatch<T: ResourceObject> = MappedWatchStream<MockWatchStream, T>;
+
+    fn supports_watch_list(&self) -> bool {
+        true
+    }
+
+    fn get(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        opts: &GetOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        self.inner.get(ctx, target, opts)
+    }
+
+    fn list(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &ListOptions,
+    ) -> impl Future<Output = Result<ListResult<RawObject>, ClientError>> + Send {
+        self.inner.list(ctx, collection, opts)
+    }
+
+    fn create(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        body: EncodedBody,
+        opts: &CreateOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        self.inner.create(ctx, collection, body, opts)
+    }
+
+    fn update(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        body: EncodedBody,
+        opts: &UpdateOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        self.inner.update(ctx, target, body, opts)
+    }
+
+    fn patch(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        patch: PatchBody,
+        opts: &PatchOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        self.inner.patch(ctx, target, patch, opts)
+    }
+
+    fn delete(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        opts: &DeleteOptions,
+    ) -> impl Future<Output = Result<DeleteResult<RawObject>, ClientError>> + Send {
+        self.inner.delete(ctx, target, opts)
+    }
+
+    fn delete_collection(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &DeleteCollectionOptions,
+    ) -> impl Future<Output = Result<DeleteCollectionResult, ClientError>> + Send {
+        self.inner.delete_collection(ctx, collection, opts)
+    }
+
+    async fn watch(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &WatchOptions,
+    ) -> Result<Self::Watch, ClientError> {
+        self.watch_opts.lock().unwrap().push(opts.clone());
+        if opts.send_initial_events == Some(true) {
+            if let Some(err) = self.watch_list_err.lock().unwrap().pop_front() {
+                return Err(err);
+            }
+        }
+        self.inner.watch(ctx, collection, opts).await
+    }
+
+    fn watch_typed<T: ResourceObject>(
+        &self,
+        ctx: &RequestContext,
+        namespace: NamespaceScope,
+        opts: &WatchOptions,
+    ) -> impl Future<Output = Result<Self::TypedWatch<T>, ClientError>> + Send {
+        watch_typed_mapped(self, ctx, namespace, opts)
+    }
+
+    fn get_subresource(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        subresource: &Subresource,
+        opts: &GetOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        self.inner.get_subresource(ctx, target, subresource, opts)
+    }
+
+    fn update_subresource(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        subresource: &Subresource,
+        body: EncodedBody,
+        opts: &UpdateOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        self.inner
+            .update_subresource(ctx, target, subresource, body, opts)
+    }
+
+    fn patch_subresource(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        subresource: &Subresource,
+        patch: PatchBody,
+        opts: &PatchOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        self.inner
+            .patch_subresource(ctx, target, subresource, patch, opts)
+    }
+
+    fn create_subresource(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        subresource: &Subresource,
+        body: EncodedBody,
+        opts: &CreateOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        self.inner
+            .create_subresource(ctx, target, subresource, body, opts)
+    }
+}
+
+#[tokio::test]
+async fn watch_list_default_uses_watchlist_on_capable_client_and_falls_back_on_rejection() {
+    assert_eq!(
+        InformerConfig::default().sync_mode,
+        SyncMode::WatchListWithFallback
+    );
+
+    // 1. Happy path: default config uses WatchList on a capable client with zero List calls.
+    {
+        let mock = MockClient::new();
+        let (wl_tx, wl_rx) = MockWatchStream::pair();
+        wl_tx.push_event(ClientWatchEvent::Added(
+            TestPod::new("default", "wl-default", "10").to_raw(),
+        ));
+        wl_tx.push_event(ClientWatchEvent::initial_events_end_bookmark("12"));
+        mock.enqueue_watch(wl_rx);
+
+        let client = WatchListCapableMock::new(mock);
+        let (cfg, _clock) = fast_config();
+        let informer = SharedIndexInformer::<TestPod>::new(cfg).expect("informer");
+        let shut = ShutdownController::new();
+        let task = {
+            let inf = informer.clone();
+            let c = client.clone();
+            let sig = shut.signal();
+            tokio::spawn(async move { inf.run(&c, sig).await })
+        };
+
+        tokio::time::timeout(Duration::from_secs(2), informer.wait_for_sync())
+            .await
+            .expect("sync")
+            .expect("sync ok");
+        assert_eq!(informer.lister().len(), 1);
+        assert_eq!(informer.stats().lists, 0);
+        assert_eq!(informer.stats().watches, 1);
+        assert_eq!(informer.stats().watch_list_fallbacks, 0);
+        let opts = client.recorded_watch_opts();
+        assert_eq!(opts.len(), 1);
+        assert_eq!(opts[0].send_initial_events, Some(true));
+
+        shut.shutdown();
+        task.await.unwrap().expect("clean shutdown");
+    }
+
+    // 2. Server rejection on open for every unsupported status code (400, 403, 405, 422, 501)
+    //    immediately falls back to ListWatch with zero backoff and latches across 410 relists.
+    for (code, reason) in [
+        (400, "BadRequest"),
+        (403, "Forbidden"),
+        (405, "MethodNotAllowed"),
+        (422, "Invalid"),
+        (501, "NotImplemented"),
+    ] {
+        let mock = MockClient::new();
+        TestPod::new("default", "fb-pod", "20").seed_into(&mock);
+        let (w1_tx, w1_rx) = MockWatchStream::pair();
+        let (_w2_tx, w2_rx) = MockWatchStream::pair();
+        mock.enqueue_watch(w1_rx);
+        mock.enqueue_watch(w2_rx);
+
+        let client = WatchListCapableMock::new(mock);
+        client.enqueue_watch_list_error(ClientError::from_status(Status {
+            status: "Failure".to_owned(),
+            message: format!("sendInitialEvents unsupported ({code})"),
+            reason: reason.to_owned(),
+            code,
+            ..Status::default()
+        }));
+
+        let (cfg, clock) = fast_config();
+        let informer = SharedIndexInformer::<TestPod>::new(cfg).expect("informer");
+        let shut = ShutdownController::new();
+        let task = {
+            let inf = informer.clone();
+            let c = client.clone();
+            let sig = shut.signal();
+            tokio::spawn(async move { inf.run(&c, sig).await })
+        };
+
+        tokio::time::timeout(Duration::from_secs(2), informer.wait_for_sync())
+            .await
+            .expect("fallback sync")
+            .expect("fallback sync ok");
+        assert!(informer.lister().get("default", "fb-pod").is_some());
+        assert_eq!(informer.stats().watch_list_fallbacks, 1, "code {code}");
+        assert_eq!(informer.stats().lists, 1, "code {code}");
+        assert_eq!(informer.stats().errors, 0, "code {code}");
+        assert!(
+            clock.recorded_sleeps().is_empty(),
+            "fallback must not sleep/backoff for code {code}"
+        );
+
+        // Trigger 410 Gone relist: fallback must remain latched (no second sendInitialEvents=true).
+        w1_tx.push_event(ClientWatchEvent::Error(Box::new(Status {
+            status: "Failure".to_owned(),
+            reason: "Expired".to_owned(),
+            code: 410,
+            ..Status::default()
+        })));
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+        while informer.stats().lists < 2 && tokio::time::Instant::now() < deadline {
+            tokio::task::yield_now().await;
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert_eq!(informer.stats().lists, 2, "410 relist used list");
+        assert_eq!(
+            informer.stats().watch_list_fallbacks,
+            1,
+            "latched fallback does not re-probe WatchList"
+        );
+        let wl_attempts = client
+            .recorded_watch_opts()
+            .into_iter()
+            .filter(|o| o.send_initial_events == Some(true))
+            .count();
+        assert_eq!(wl_attempts, 1, "only one WatchList attempt for code {code}");
+
+        shut.shutdown();
+        task.await.unwrap().expect("clean shutdown");
+    }
+
+    // 3. In-band Error event (422) before initial-events-end bookmark ALSO triggers fallback.
+    {
+        let mock = MockClient::new();
+        TestPod::new("default", "inband-pod", "30").seed_into(&mock);
+        let (wl_tx, wl_rx) = MockWatchStream::pair();
+        wl_tx.push_event(ClientWatchEvent::Error(Box::new(Status {
+            status: "Failure".to_owned(),
+            reason: "Invalid".to_owned(),
+            message: "sendInitialEvents is forbidden".to_owned(),
+            code: 422,
+            ..Status::default()
+        })));
+        let (_live_tx, live_rx) = MockWatchStream::pair();
+        mock.enqueue_watch(wl_rx);
+        mock.enqueue_watch(live_rx);
+
+        let (cfg, clock) = fast_config();
+        let cfg = cfg.with_sync_mode(SyncMode::WatchList);
+        let informer = SharedIndexInformer::<TestPod>::new(cfg).expect("informer");
+        let shut = ShutdownController::new();
+        let task = {
+            let inf = informer.clone();
+            let c = mock.clone();
+            let sig = shut.signal();
+            tokio::spawn(async move { inf.run(&c, sig).await })
+        };
+
+        tokio::time::timeout(Duration::from_secs(2), informer.wait_for_sync())
+            .await
+            .expect("in-band fallback sync")
+            .expect("sync ok");
+        assert!(informer.lister().get("default", "inband-pod").is_some());
+        assert_eq!(informer.stats().watch_list_fallbacks, 1);
+        assert_eq!(informer.stats().lists, 1);
+        assert!(clock.recorded_sleeps().is_empty());
+
+        shut.shutdown();
+        task.await.unwrap().expect("clean shutdown");
+    }
+
+    // 4. Transient 500 error must NOT trigger fallback: informer retries WatchList.
+    {
+        let mock = MockClient::new();
+        let (wl_tx, wl_rx) = MockWatchStream::pair();
+        wl_tx.push_event(ClientWatchEvent::Added(
+            TestPod::new("default", "retry-wl", "40").to_raw(),
+        ));
+        wl_tx.push_event(ClientWatchEvent::initial_events_end_bookmark("41"));
+        mock.enqueue_watch(wl_rx);
+
+        let client = WatchListCapableMock::new(mock);
+        client.enqueue_watch_list_error(ClientError::from_status(Status::internal_error(
+            "transient 500",
+        )));
+
+        let (cfg, clock) = fast_config();
+        let informer = SharedIndexInformer::<TestPod>::new(cfg).expect("informer");
+        let shut = ShutdownController::new();
+        let task = {
+            let inf = informer.clone();
+            let c = client.clone();
+            let sig = shut.signal();
+            tokio::spawn(async move { inf.run(&c, sig).await })
+        };
+
+        tokio::time::timeout(Duration::from_secs(2), informer.wait_for_sync())
+            .await
+            .expect("retry sync")
+            .expect("sync ok");
+        assert!(informer.lister().get("default", "retry-wl").is_some());
+        assert_eq!(informer.stats().watch_list_fallbacks, 0);
+        assert_eq!(informer.stats().lists, 0);
+        assert_eq!(informer.stats().watches, 2);
+        assert!(!clock.recorded_sleeps().is_empty());
+
+        shut.shutdown();
+        task.await.unwrap().expect("clean shutdown");
+    }
+}

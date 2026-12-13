@@ -209,9 +209,9 @@ async fn lease_conflict_refetches_and_missing_lease_is_recreated() {
     );
     assert!(api.get::<Lease>("kube-node-lease", NODE).is_some());
 
-    // Injected transient 409 on update is also recovered.
+    // Injected transient 409 on compact renew patch is also recovered.
     api.inject_fault(
-        FakeVerb::Update,
+        FakeVerb::Patch,
         "leases",
         ClientError::from_status(rk_api_meta::Status::conflict(
             rk_api_meta::GroupResource {
@@ -260,7 +260,7 @@ async fn node_status_put_racing_a_taint_change_refetches_like_a_conflict() {
         .await
         .expect("register");
 
-    api.inject_fault(FakeVerb::UpdateStatus, "nodes", forbidden_taint_change());
+    api.inject_fault(FakeVerb::PatchStatus, "nodes", forbidden_taint_change());
     let mut reporter = NodeStatusReporter::default();
     let now = base_wall() + Duration::from_secs(1);
     assert_eq!(
@@ -277,7 +277,7 @@ async fn node_status_put_racing_a_taint_change_refetches_like_a_conflict() {
     );
 
     for _ in 0..5 {
-        api.inject_fault(FakeVerb::UpdateStatus, "nodes", forbidden_taint_change());
+        api.inject_fault(FakeVerb::PatchStatus, "nodes", forbidden_taint_change());
     }
     let mut fresh = NodeStatusReporter::default();
     let later = base_wall() + Duration::from_secs(2);
@@ -286,4 +286,255 @@ async fn node_status_put_racing_a_taint_change_refetches_like_a_conflict() {
         .await
         .expect_err("a persistent 403 still fails");
     assert!(e.api_error().is_some_and(ClientError::is_forbidden), "{e}");
+}
+
+#[tokio::test(start_paused = true)]
+async fn node_status_skipped_ticks_issue_zero_gets_and_patch_reduces_bytes() {
+    use rk_api_meta::wellknown::{Format, Quantity};
+    use rk_client_api::{ContentFormat, ResourceObject};
+    use rk_kubelet::Clock as _;
+    use rk_kubelet::api::Typed;
+
+    let clock = ManualClock::new(base_wall());
+    let shared: SharedClock = Arc::new(clock.clone());
+    let api = FakeApiServer::new(Arc::clone(&shared));
+    let cfg = config();
+    let ready = HealthSnapshot {
+        runtime_ready: true,
+        network_ready: true,
+        ..HealthSnapshot::default()
+    };
+    let mut node = register_node(&api, &ctx(), &cfg, ready, base_wall())
+        .await
+        .expect("register");
+    // Simulate a realistic node carrying cached container images, annotations,
+    // taints, and extended resources.
+    node.metadata.annotations = Some(
+        (0..15)
+            .map(|i| (format!("example.com/annotation-{i}"), "x".repeat(120)))
+            .collect(),
+    );
+    node.spec.taints.push(v1::Taint {
+        key: "dedicated".to_owned(),
+        value: "gpu".to_owned(),
+        effect: "NoSchedule".to_owned(),
+        time_added: None,
+    });
+    api.force_update(&node).expect("add node metadata/taints");
+    node.status
+        .capacity
+        .get_or_insert_with(Default::default)
+        .insert(
+            "example.com/gpu".to_owned(),
+            Quantity::new(4, Format::DecimalSI),
+        );
+    node.status
+        .allocatable
+        .get_or_insert_with(Default::default)
+        .insert(
+            "example.com/gpu".to_owned(),
+            Quantity::new(4, Format::DecimalSI),
+        );
+    node.status.images = (0..40)
+        .map(|i| v1::ContainerImage {
+            names: Some(vec![
+                format!(
+                    "registry.example.com/team/service-{i}@sha256:{}",
+                    "a".repeat(64)
+                ),
+                format!("registry.example.com/team/service-{i}:v1.2.{i}"),
+            ]),
+            size_bytes: 50_000_000,
+        })
+        .collect();
+    let live = api.force_update_status(&node).expect("add node images");
+    let full_put_bytes = Typed(live)
+        .encode(ContentFormat::Json)
+        .expect("encode full node")
+        .as_slice()
+        .len();
+
+    let mut reporter = NodeStatusReporter::default();
+    let vols = vec!["csi-driver/vol-1".to_owned()];
+    clock.advance(Duration::from_secs(1));
+    assert_eq!(
+        reporter
+            .sync_with_volumes(&api, &ctx(), &cfg, ready, clock.now(), &vols)
+            .await
+            .expect("initial sync"),
+        NodeStatusOutcome::Updated
+    );
+    assert_eq!(api.count(FakeVerb::UpdateStatus, "nodes"), 0);
+    assert_eq!(api.count(FakeVerb::PatchStatus, "nodes"), 1);
+    let patch_bytes = api
+        .last_request_bytes(FakeVerb::PatchStatus, "nodes")
+        .expect("patch bytes");
+    assert!(
+        patch_bytes * 5 < full_put_bytes,
+        "expected >80% reduction: patch={patch_bytes}B vs full_put={full_put_bytes}B"
+    );
+
+    // 29 skipped 10s ticks (< 300s report frequency): ZERO GETs, ZERO PATCHes.
+    let gets_before = api.count(FakeVerb::Get, "nodes");
+    let patches_before = api.count(FakeVerb::PatchStatus, "nodes");
+    for _ in 0..29 {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        clock.advance(Duration::from_secs(10));
+        assert_eq!(
+            reporter
+                .sync_with_volumes(&api, &ctx(), &cfg, ready, clock.now(), &vols)
+                .await
+                .expect("skipped tick"),
+            NodeStatusOutcome::Skipped
+        );
+    }
+    assert_eq!(
+        api.count(FakeVerb::Get, "nodes"),
+        gets_before,
+        "skipped NodeStatus ticks must issue 0 GETs"
+    );
+    assert_eq!(
+        api.count(FakeVerb::PatchStatus, "nodes"),
+        patches_before,
+        "skipped NodeStatus ticks must issue 0 PATCHes"
+    );
+
+    // Unmounting the volume triggers an immediate PATCH with 0 GETs and clears volumesInUse
+    // while keeping status.images, taints, and extended resources intact.
+    clock.advance(Duration::from_secs(1));
+    assert_eq!(
+        reporter
+            .sync_with_volumes(&api, &ctx(), &cfg, ready, clock.now(), &[])
+            .await
+            .expect("volume unmount sync"),
+        NodeStatusOutcome::Updated
+    );
+    assert_eq!(api.count(FakeVerb::Get, "nodes"), gets_before);
+    assert_eq!(
+        api.count(FakeVerb::PatchStatus, "nodes"),
+        patches_before + 1
+    );
+    let after = api.get::<v1::Node>("", NODE).expect("node");
+    assert!(after.status.volumes_in_use.is_empty());
+    assert_eq!(after.status.images.len(), 40);
+    assert_eq!(after.spec.taints.len(), 1);
+    assert!(
+        after
+            .status
+            .capacity
+            .as_ref()
+            .is_some_and(|c| c.contains_key("example.com/gpu"))
+    );
+
+    // After 300s (nodeStatusReportFrequency), periodic heartbeat posts with 0 GETs.
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    clock.advance(Duration::from_secs(300));
+    assert_eq!(
+        reporter
+            .sync_with_volumes(&api, &ctx(), &cfg, ready, clock.now(), &[])
+            .await
+            .expect("periodic heartbeat"),
+        NodeStatusOutcome::Updated
+    );
+    assert_eq!(api.count(FakeVerb::Get, "nodes"), gets_before);
+    assert_eq!(
+        api.count(FakeVerb::PatchStatus, "nodes"),
+        patches_before + 2
+    );
+}
+
+#[tokio::test]
+async fn lease_steady_state_renewal_uses_compact_patch_and_falls_back_on_owner_change() {
+    use rk_client_api::{ContentFormat, ResourceObject};
+    use rk_kubelet::api::Typed;
+
+    let clock = ManualClock::new(base_wall());
+    let shared: SharedClock = Arc::new(clock.clone());
+    let api = FakeApiServer::new(Arc::clone(&shared));
+    let lc = LeaseController::new(NODE, 40, shared);
+    lc.set_node_uid("node-uid-1");
+    assert_eq!(
+        lc.renew(&api, &ctx()).await.expect("create"),
+        LeaseOutcome::Created
+    );
+    // Attach realistic metadata (labels + annotations) out-of-band, then refetch once.
+    let mut stored = api.get::<Lease>("kube-node-lease", NODE).expect("lease");
+    stored.metadata.annotations = Some(
+        (0..6)
+            .map(|i| (format!("example.com/meta-{i}"), "v".repeat(64)))
+            .collect(),
+    );
+    stored.metadata.labels = Some(std::collections::BTreeMap::from([(
+        "kubernetes.io/hostname".to_owned(),
+        NODE.to_owned(),
+    )]));
+    let live = api.force_update(&stored).expect("annotate lease");
+    let full_put_bytes = Typed(live)
+        .encode(ContentFormat::Json)
+        .expect("encode full lease")
+        .as_slice()
+        .len();
+
+    // Conflict recovery refetches the annotated lease, then steady-state renewals use compact PATCH.
+    clock.advance(Duration::from_secs(10));
+    assert_eq!(
+        lc.renew(&api, &ctx()).await.expect("recover"),
+        LeaseOutcome::RecoveredConflict
+    );
+    let gets_before = api.count(FakeVerb::Get, "leases");
+    let updates_before = api.count(FakeVerb::Update, "leases");
+    let patches_before = api.count(FakeVerb::Patch, "leases");
+
+    for _ in 0..3 {
+        clock.advance(Duration::from_secs(10));
+        assert_eq!(
+            lc.renew(&api, &ctx()).await.expect("steady renew"),
+            LeaseOutcome::Renewed
+        );
+    }
+    assert_eq!(api.count(FakeVerb::Get, "leases"), gets_before);
+    assert_eq!(api.count(FakeVerb::Update, "leases"), updates_before);
+    assert_eq!(api.count(FakeVerb::Patch, "leases"), patches_before + 3);
+    let patch_bytes = api
+        .last_request_bytes(FakeVerb::Patch, "leases")
+        .expect("lease patch bytes");
+    assert!(
+        patch_bytes < 140 && patch_bytes * 5 < full_put_bytes,
+        "expected compact renewTime patch: patch={patch_bytes}B vs full_put={full_put_bytes}B"
+    );
+
+    // Changing Node UID falls back cleanly to PUT to rewrite ownerReferences,
+    // then resumes compact PATCH on subsequent renewals.
+    lc.set_node_uid("node-uid-2");
+    clock.advance(Duration::from_secs(10));
+    assert_eq!(
+        lc.renew(&api, &ctx()).await.expect("rewrite owner"),
+        LeaseOutcome::Renewed
+    );
+    assert_eq!(api.count(FakeVerb::Update, "leases"), updates_before + 1);
+    let updated = api.get::<Lease>("kube-node-lease", NODE).expect("lease");
+    assert_eq!(
+        updated
+            .metadata
+            .owner_references
+            .first()
+            .map(|r| r.uid.as_str()),
+        Some("node-uid-2")
+    );
+    assert_eq!(
+        updated
+            .metadata
+            .labels
+            .as_ref()
+            .and_then(|l| l.get("kubernetes.io/hostname"))
+            .map(String::as_str),
+        Some(NODE)
+    );
+
+    clock.advance(Duration::from_secs(10));
+    assert_eq!(
+        lc.renew(&api, &ctx()).await.expect("resume patch"),
+        LeaseOutcome::Renewed
+    );
+    assert_eq!(api.count(FakeVerb::Patch, "leases"), patches_before + 4);
 }

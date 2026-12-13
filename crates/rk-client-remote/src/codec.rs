@@ -4,7 +4,7 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
-use http::header::{CONTENT_TYPE, RETRY_AFTER};
+use http::header::{CONTENT_ENCODING, CONTENT_TYPE, RETRY_AFTER};
 use http::{HeaderMap, StatusCode};
 use http_body_util::BodyExt as _;
 use hyper::body::Incoming;
@@ -35,6 +35,366 @@ const MAX_PLAIN_ERROR_SNIPPET: usize = 512;
 /// Maximum combined byte length of `apiVersion` + `kind` in a JSON or protobuf
 /// `*List` envelope before refusing to decode or replicate it across list items.
 const MAX_LIST_TYPE_META_BYTES: usize = 256;
+
+/// Per-step output scratch size for incremental stream decompression (16 KiB).
+pub(crate) const DECOMPRESS_CHUNK_BYTES: usize = 16 * 1024;
+
+/// Maximum zstd window log accepted from a server (`2^23 = 8 MiB`), guarding
+/// against window-size memory DoS while accepting all standard compression levels.
+const MAX_RESPONSE_ZSTD_WINDOW_LOG: u32 = 23;
+
+/// Negotiated HTTP `Content-Encoding` of a server response.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ResponseEncoding {
+    Identity,
+    Gzip,
+    Zstd,
+}
+
+/// Parses the response `Content-Encoding` header(s) per RFC 9110 §8.4.
+pub(crate) fn parse_response_content_encoding(
+    headers: &HeaderMap,
+) -> Result<ResponseEncoding, ClientError> {
+    let mut coding: Option<ResponseEncoding> = None;
+    for val in headers.get_all(CONTENT_ENCODING) {
+        let s = val.to_str().map_err(|_e| {
+            ClientError::codec("response Content-Encoding header contains non-ASCII bytes")
+        })?;
+        for part in s.split(',') {
+            let tok = part.trim();
+            if tok.is_empty() || tok.eq_ignore_ascii_case("identity") {
+                continue;
+            }
+            if coding.is_some() {
+                return Err(ClientError::codec(format!(
+                    "unsupported stacked response Content-Encoding: {s:?}"
+                )));
+            }
+            if tok.eq_ignore_ascii_case("zstd") {
+                coding = Some(ResponseEncoding::Zstd);
+            } else if tok.eq_ignore_ascii_case("gzip") || tok.eq_ignore_ascii_case("x-gzip") {
+                coding = Some(ResponseEncoding::Gzip);
+            } else {
+                return Err(ClientError::codec(format!(
+                    "unsupported response Content-Encoding: {tok:?}"
+                )));
+            }
+        }
+    }
+    Ok(coding.unwrap_or(ResponseEncoding::Identity))
+}
+
+/// Incremental, pull-stepped decompressor for `zstd` and `gzip` HTTP responses
+/// and watch streams.
+///
+/// Each `step` call writes at most `out.len()` decompressed bytes, ensuring
+/// strict bounded memory even on adversarial zip-bomb payloads and immediate
+/// event delivery on streaming watches without waiting for EOF.
+pub(crate) enum StreamDecompressor {
+    Zstd(ZstdStreamDecoder),
+    Gzip(GzipStreamDecoder),
+}
+
+impl StreamDecompressor {
+    pub(crate) fn new(encoding: ResponseEncoding) -> Result<Option<Self>, ClientError> {
+        match encoding {
+            ResponseEncoding::Identity => Ok(None),
+            ResponseEncoding::Zstd => Ok(Some(Self::Zstd(ZstdStreamDecoder::new()?))),
+            ResponseEncoding::Gzip => Ok(Some(Self::Gzip(GzipStreamDecoder::new()))),
+        }
+    }
+
+    /// Runs one bounded decompression step, returning `(consumed, produced, may_have_more_out)`.
+    pub(crate) fn step(
+        &mut self,
+        input: &[u8],
+        out: &mut [u8],
+    ) -> Result<(usize, usize, bool), ClientError> {
+        match self {
+            Self::Zstd(d) => d.step(input, out),
+            Self::Gzip(d) => d.step(input, out),
+        }
+    }
+
+    /// Drains any buffered output at HTTP EOF and validates stream completion
+    /// (rejecting truncated frames or CRC/ISIZE mismatches).
+    ///
+    /// Returns `Ok(n)` with `n > 0` if trailing bytes were flushed into `out`
+    /// (caller should call `finish` again), or `Ok(0)` once cleanly finished.
+    pub(crate) fn finish(&mut self, out: &mut [u8]) -> Result<usize, ClientError> {
+        match self {
+            Self::Zstd(d) => d.finish(out),
+            Self::Gzip(d) => {
+                d.finish()?;
+                Ok(0)
+            }
+        }
+    }
+}
+
+pub(crate) struct ZstdStreamDecoder {
+    dec: zstd::stream::raw::Decoder<'static>,
+    in_frame: bool,
+}
+
+impl ZstdStreamDecoder {
+    fn new() -> Result<Self, ClientError> {
+        let mut dec = zstd::stream::raw::Decoder::new()
+            .map_err(|e| ClientError::codec(format!("failed to initialize zstd decoder: {e}")))?;
+        dec.set_parameter(zstd::zstd_safe::DParameter::WindowLogMax(
+            MAX_RESPONSE_ZSTD_WINDOW_LOG,
+        ))
+        .map_err(|e| ClientError::codec(format!("failed to configure zstd decoder: {e}")))?;
+        Ok(Self {
+            dec,
+            in_frame: false,
+        })
+    }
+
+    fn step(&mut self, input: &[u8], out: &mut [u8]) -> Result<(usize, usize, bool), ClientError> {
+        use zstd::stream::raw::{InBuffer, Operation as _, OutBuffer};
+
+        let mut in_buf = InBuffer::around(input);
+        let mut out_buf = OutBuffer::around(out);
+        let status = self
+            .dec
+            .run(&mut in_buf, &mut out_buf)
+            .map_err(|e| ClientError::codec(format!("invalid zstd stream: {e}")))?;
+        let consumed = in_buf.pos();
+        let produced = out_buf.pos();
+        if consumed > 0 || produced > 0 {
+            self.in_frame = status != 0;
+        }
+        let more_out = produced == out_buf.capacity();
+        Ok((consumed, produced, more_out))
+    }
+
+    fn finish(&mut self, out: &mut [u8]) -> Result<usize, ClientError> {
+        if !self.in_frame {
+            return Ok(0);
+        }
+        let (_consumed, produced, _more) = self.step(&[], out)?;
+        if produced > 0 {
+            return Ok(produced);
+        }
+        if self.in_frame {
+            return Err(ClientError::codec("truncated zstd stream at EOF"));
+        }
+        Ok(0)
+    }
+}
+
+#[derive(Debug)]
+enum GzipState {
+    Idle,
+    FixedHeader { buf: [u8; 10], len: u8 },
+    ExtraLen { flg: u8, buf: [u8; 2], len: u8 },
+    ExtraData { flg: u8, rem: u16 },
+    Fname { flg: u8 },
+    Fcomment { flg: u8 },
+    Fhcrc { rem: u8 },
+    Inflate,
+    Trailer { buf: [u8; 8], len: u8 },
+}
+
+pub(crate) struct GzipStreamDecoder {
+    state: GzipState,
+    decompress: flate2::Decompress,
+    crc: flate2::Crc,
+}
+
+impl GzipStreamDecoder {
+    fn new() -> Self {
+        Self {
+            state: GzipState::Idle,
+            decompress: flate2::Decompress::new(false),
+            crc: flate2::Crc::new(),
+        }
+    }
+
+    fn enter_header_after(&mut self, flg: u8, stage: u8) {
+        if stage < 1 && (flg & 0x04) != 0 {
+            self.state = GzipState::ExtraLen {
+                flg,
+                buf: [0; 2],
+                len: 0,
+            };
+        } else if stage < 2 && (flg & 0x08) != 0 {
+            self.state = GzipState::Fname { flg };
+        } else if stage < 3 && (flg & 0x10) != 0 {
+            self.state = GzipState::Fcomment { flg };
+        } else if stage < 4 && (flg & 0x02) != 0 {
+            self.state = GzipState::Fhcrc { rem: 2 };
+        } else {
+            self.decompress.reset(false);
+            self.crc = flate2::Crc::new();
+            self.state = GzipState::Inflate;
+        }
+    }
+
+    fn step_inflate(
+        &mut self,
+        rest: &[u8],
+        out: &mut [u8],
+    ) -> Result<(usize, usize, flate2::Status), ClientError> {
+        let before_in = self.decompress.total_in();
+        let before_out = self.decompress.total_out();
+        let status = self
+            .decompress
+            .decompress(rest, out, flate2::FlushDecompress::None)
+            .map_err(|e| ClientError::codec(format!("invalid gzip stream: {e}")))?;
+        let in_delta = usize::try_from(self.decompress.total_in().saturating_sub(before_in))
+            .unwrap_or(rest.len());
+        let out_delta = usize::try_from(self.decompress.total_out().saturating_sub(before_out))
+            .unwrap_or(out.len());
+        if let Some(written) = out.get(..out_delta) {
+            if !written.is_empty() {
+                self.crc.update(written);
+            }
+        }
+        Ok((in_delta, out_delta, status))
+    }
+
+    fn step(&mut self, input: &[u8], out: &mut [u8]) -> Result<(usize, usize, bool), ClientError> {
+        let mut consumed = 0_usize;
+        loop {
+            let rest = input.get(consumed..).unwrap_or_default();
+            match &mut self.state {
+                GzipState::Idle => {
+                    if rest.is_empty() {
+                        return Ok((consumed, 0, false));
+                    }
+                    self.state = GzipState::FixedHeader {
+                        buf: [0; 10],
+                        len: 0,
+                    };
+                }
+                GzipState::FixedHeader { buf, len } => {
+                    consumed += copy_into_fixed(buf, len, rest);
+                    if *len < 10 {
+                        return Ok((consumed, 0, false));
+                    }
+                    let [id1, id2, cm, flg, ..] = *buf;
+                    if id1 != 0x1f || id2 != 0x8b {
+                        return Err(ClientError::codec("invalid gzip magic header"));
+                    }
+                    if cm != 8 {
+                        return Err(ClientError::codec("unsupported gzip compression method"));
+                    }
+                    if (flg & 0xe0) != 0 {
+                        return Err(ClientError::codec("invalid gzip reserved header flags"));
+                    }
+                    self.enter_header_after(flg, 0);
+                }
+                GzipState::ExtraLen { flg, buf, len } => {
+                    consumed += copy_into_fixed(buf, len, rest);
+                    if *len < 2 {
+                        return Ok((consumed, 0, false));
+                    }
+                    let f = *flg;
+                    let xlen = u16::from_le_bytes(*buf);
+                    if xlen == 0 {
+                        self.enter_header_after(f, 1);
+                    } else {
+                        self.state = GzipState::ExtraData { flg: f, rem: xlen };
+                    }
+                }
+                GzipState::ExtraData { flg, rem } => {
+                    let take = usize::from(*rem).min(rest.len());
+                    consumed += take;
+                    *rem = rem.saturating_sub(u16::try_from(take).unwrap_or(u16::MAX));
+                    if *rem > 0 {
+                        return Ok((consumed, 0, false));
+                    }
+                    let f = *flg;
+                    self.enter_header_after(f, 1);
+                }
+                GzipState::Fname { flg } => {
+                    let f = *flg;
+                    if let Some(nul) = rest.iter().position(|&b| b == 0) {
+                        consumed += nul + 1;
+                        self.enter_header_after(f, 2);
+                    } else {
+                        consumed += rest.len();
+                        return Ok((consumed, 0, false));
+                    }
+                }
+                GzipState::Fcomment { flg } => {
+                    let f = *flg;
+                    if let Some(nul) = rest.iter().position(|&b| b == 0) {
+                        consumed += nul + 1;
+                        self.enter_header_after(f, 3);
+                    } else {
+                        consumed += rest.len();
+                        return Ok((consumed, 0, false));
+                    }
+                }
+                GzipState::Fhcrc { rem } => {
+                    let take = usize::from(*rem).min(rest.len());
+                    consumed += take;
+                    *rem = rem.saturating_sub(u8::try_from(take).unwrap_or(u8::MAX));
+                    if *rem > 0 {
+                        return Ok((consumed, 0, false));
+                    }
+                    self.enter_header_after(0, 4);
+                }
+                GzipState::Inflate => {
+                    let (in_delta, out_delta, status) = self.step_inflate(rest, out)?;
+                    consumed += in_delta;
+                    match status {
+                        flate2::Status::StreamEnd => {
+                            self.state = GzipState::Trailer {
+                                buf: [0; 8],
+                                len: 0,
+                            };
+                            if out_delta > 0 {
+                                return Ok((consumed, out_delta, true));
+                            }
+                        }
+                        flate2::Status::Ok => {
+                            return Ok((consumed, out_delta, out_delta == out.len()));
+                        }
+                        flate2::Status::BufError => {
+                            return Ok((consumed, out_delta, false));
+                        }
+                    }
+                }
+                GzipState::Trailer { buf, len } => {
+                    consumed += copy_into_fixed(buf, len, rest);
+                    if *len < 8 {
+                        return Ok((consumed, 0, false));
+                    }
+                    let [c0, c1, c2, c3, s0, s1, s2, s3] = *buf;
+                    if u32::from_le_bytes([c0, c1, c2, c3]) != self.crc.sum() {
+                        return Err(ClientError::codec("gzip stream CRC32 mismatch"));
+                    }
+                    if u32::from_le_bytes([s0, s1, s2, s3]) != self.crc.amount() {
+                        return Err(ClientError::codec("gzip stream length mismatch"));
+                    }
+                    self.state = GzipState::Idle;
+                }
+            }
+        }
+    }
+
+    fn finish(&self) -> Result<(), ClientError> {
+        if matches!(self.state, GzipState::Idle) {
+            Ok(())
+        } else {
+            Err(ClientError::codec("truncated gzip stream at EOF"))
+        }
+    }
+}
+
+fn copy_into_fixed<const N: usize>(buf: &mut [u8; N], len: &mut u8, input: &[u8]) -> usize {
+    let cur = usize::from(*len);
+    let take = N.saturating_sub(cur).min(input.len());
+    if let (Some(dst), Some(src)) = (buf.get_mut(cur..cur + take), input.get(..take)) {
+        dst.copy_from_slice(src);
+    }
+    *len = u8::try_from(cur + take).unwrap_or(u8::MAX);
+    take
+}
 
 /// Encodes any generated [`rk_api_meta::schema::Message`] into an [`EncodedBody`]
 /// using `rk-wire`.
@@ -91,6 +451,116 @@ pub fn decode_kube_message<M: Message>(body: &EncodedBody) -> Result<M, ClientEr
             "CBOR message decoding is not supported for general objects",
         )),
     }
+}
+
+/// Streams a `hyper::body::Incoming` response body with bounded decompression
+/// according to `Content-Encoding` (`zstd`, `gzip`/`x-gzip`, or `identity`),
+/// strictly capping the decoded payload at `max_bytes` (zip-bomb safe).
+pub(crate) async fn read_body_bounded_decoded(
+    body: Incoming,
+    headers: &HeaderMap,
+    max_bytes: usize,
+) -> Result<Bytes, ClientError> {
+    let encoding = parse_response_content_encoding(headers)?;
+    let Some(decompressor) = StreamDecompressor::new(encoding)? else {
+        return read_body_bounded(body, max_bytes).await;
+    };
+    Box::pin(read_body_decompressed(
+        body,
+        Box::new(decompressor),
+        max_bytes,
+    ))
+    .await
+}
+
+async fn read_body_decompressed(
+    mut body: Incoming,
+    mut decompressor: Box<StreamDecompressor>,
+    max_bytes: usize,
+) -> Result<Bytes, ClientError> {
+    // Also cap raw compressed wire bytes so zero-output streams (e.g. skippable
+    // zstd frames or empty deflate sync blocks) cannot run unboundedly.
+    let max_wire_bytes = max_bytes
+        .saturating_add(max_bytes / 4)
+        .saturating_add(64 * 1024);
+    let mut wire_bytes = 0_usize;
+    let mut out = Vec::new();
+    let mut scratch = vec![0_u8; DECOMPRESS_CHUNK_BYTES];
+
+    while let Some(frame_res) = body.frame().await {
+        let frame = frame_res.map_err(|e| {
+            ClientError::transport(format!("failed reading HTTP response body: {e}"))
+        })?;
+        let Ok(chunk) = frame.into_data() else {
+            continue;
+        };
+        if chunk.is_empty() {
+            continue;
+        }
+        wire_bytes = wire_bytes.checked_add(chunk.len()).ok_or_else(|| {
+            ClientError::codec(format!(
+                "compressed response body exceeded limit of {max_wire_bytes} bytes"
+            ))
+        })?;
+        if wire_bytes > max_wire_bytes {
+            return Err(ClientError::codec(format!(
+                "compressed response body exceeded limit of {max_wire_bytes} bytes"
+            )));
+        }
+
+        let mut pos = 0_usize;
+        let mut more_out = false;
+        while pos < chunk.len() || more_out {
+            let slice = chunk.get(pos..).unwrap_or_default();
+            let (consumed, produced, next_more) = decompressor.step(slice, &mut scratch)?;
+            pos += consumed;
+            more_out = next_more;
+            if produced > 0 {
+                let next_len = out.len().checked_add(produced).ok_or_else(|| {
+                    ClientError::codec(format!(
+                        "decompressed response body exceeded limit of {max_bytes} bytes"
+                    ))
+                })?;
+                if next_len > max_bytes {
+                    return Err(ClientError::codec(format!(
+                        "decompressed response body exceeded limit of {max_bytes} bytes"
+                    )));
+                }
+                if let Some(written) = scratch.get(..produced) {
+                    out.extend_from_slice(written);
+                }
+            } else if consumed == 0 {
+                if pos < chunk.len() {
+                    return Err(ClientError::codec(
+                        "compressed response stream made no progress",
+                    ));
+                }
+                break;
+            }
+        }
+    }
+
+    loop {
+        let produced = decompressor.finish(&mut scratch)?;
+        if produced == 0 {
+            break;
+        }
+        let next_len = out.len().checked_add(produced).ok_or_else(|| {
+            ClientError::codec(format!(
+                "decompressed response body exceeded limit of {max_bytes} bytes"
+            ))
+        })?;
+        if next_len > max_bytes {
+            return Err(ClientError::codec(format!(
+                "decompressed response body exceeded limit of {max_bytes} bytes"
+            )));
+        }
+        if let Some(written) = scratch.get(..produced) {
+            out.extend_from_slice(written);
+        }
+    }
+
+    Ok(Bytes::from(out))
 }
 
 /// Streams a `hyper::body::Incoming` response body with a strict `max_bytes`

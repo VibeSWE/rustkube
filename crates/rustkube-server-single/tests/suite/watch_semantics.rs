@@ -734,3 +734,204 @@ async fn watch_r2_loopback_informer_advances_rv_via_periodic_bookmarks() {
     let _ignored = inf_task.await;
     handle.shutdown().await.unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn aggregated_discovery_v2_etag_304_and_default_watchlist_against_apiserver() {
+    use std::sync::Arc;
+
+    use rk_client_api::{CollectionRef, CreateOptions, DeleteOptions, EncodedBody, ObjectRef};
+    use rk_client_remote::{ConditionalResponse, RemoteClient};
+    use rk_controller_manager::{CachedDiscoveryClient, ConditionalPayload, ResourceRegistry};
+    use rk_informer::{InformerConfig, SharedIndexInformer, ShutdownController};
+
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.node_name = "agg-disc-node".to_owned();
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let ctx = RequestContext::new(Identity::default());
+
+    // 1. Default InformerConfig over RemoteClient uses KEP-3157 WatchList with zero List calls.
+    let mut seed_cm = ConfigMap::default();
+    seed_cm.metadata.namespace = "default".to_owned();
+    seed_cm.metadata.name = "wl-e2e-seed".to_owned();
+    remote
+        .create_typed(&ctx, &CmObj(seed_cm), &CreateOptions::default())
+        .await
+        .unwrap();
+
+    let inf = SharedIndexInformer::<CmObj>::new(
+        InformerConfig::new()
+            .with_scope(NamespaceScope::Namespaced("default".to_owned()))
+            .with_request_context(ctx.clone()),
+    )
+    .unwrap();
+    let stop = ShutdownController::new();
+    let inf_task = {
+        let inf = inf.clone();
+        let client = remote.clone();
+        let sig = stop.signal();
+        tokio::spawn(async move { Box::pin(inf.run(&client, sig)).await })
+    };
+    tokio::time::timeout(Duration::from_secs(5), inf.wait_for_sync())
+        .await
+        .expect("remote WatchList sync timeout")
+        .expect("remote WatchList sync ok");
+    assert!(inf.lister().get("default", "wl-e2e-seed").is_some());
+    let wl_stats = inf.stats();
+    assert_eq!(wl_stats.lists, 0, "default informer should use WatchList");
+    assert_eq!(wl_stats.watches, 1);
+    assert_eq!(wl_stats.watch_list_fallbacks, 0);
+    assert!(wl_stats.bookmarks_received >= 1);
+    stop.shutdown();
+    let _ignored = inf_task.await;
+
+    // 2. Wire CachedDiscoveryClient to RemoteClient::get_path_conditional over live HTTPS.
+    let fetcher = {
+        let client = remote.clone();
+        let ctx = ctx.clone();
+        Arc::new(
+            move |path: &str, accept: Option<&'static str>, inm: Option<&str>| {
+                let client = client.clone();
+                let ctx = ctx.clone();
+                let path = path.to_owned();
+                let inm = inm.map(str::to_owned);
+                Box::pin(async move {
+                    client
+                        .get_path_conditional(&ctx, &path, accept, inm.as_deref())
+                        .await
+                        .map(|resp| match resp {
+                            ConditionalResponse::NotModified { etag } => {
+                                ConditionalPayload::NotModified { etag }
+                            }
+                            ConditionalResponse::Modified { format, body, etag } => {
+                                ConditionalPayload::Modified {
+                                    format,
+                                    body: body.to_vec(),
+                                    etag,
+                                }
+                            }
+                        })
+                        .map_err(|e| e.to_string())
+                }) as rk_controller_manager::ConditionalFetchFuture
+            },
+        )
+    };
+    let cached = Arc::new(CachedDiscoveryClient::new(fetcher));
+    let registry = ResourceRegistry::empty();
+    registry.set_scale_lookup(cached.scale_lookup());
+    registry.set_conditional_discovery_source(Arc::clone(&cached).into_discovery_source());
+
+    // First refresh negotiates Aggregated Discovery v2 in 2 requests (/api + /apis).
+    registry
+        .refresh()
+        .await
+        .expect("initial aggregated refresh");
+    assert!(registry.lookup_kind("v1", "Pod").is_some());
+    assert!(registry.lookup_kind("apps/v1", "Deployment").is_some());
+    assert_eq!(
+        registry.implements_scale(&GroupVersionResource::new("apps", "v1", "deployments")),
+        Some(true)
+    );
+    let st1 = cached.stats();
+    assert_eq!(st1.requests, 2);
+    assert_eq!(st1.aggregated_hits, 2);
+    assert_eq!(st1.legacy_fallbacks, 0);
+    assert_eq!(st1.not_modified_hits, 0);
+    assert!(st1.body_bytes_received > 0);
+    let gen1 = registry.generation();
+
+    // Second refresh sends If-None-Match -> two 304 Not Modified responses, 0 body bytes!
+    registry.refresh().await.expect("steady-state 304 refresh");
+    let st2 = cached.stats();
+    assert_eq!(st2.requests, 4);
+    assert_eq!(st2.not_modified_hits, 2);
+    assert_eq!(
+        st2.body_bytes_received, st1.body_bytes_received,
+        "steady-state 304 poll must receive 0 body bytes"
+    );
+    assert_eq!(registry.generation(), gen1);
+
+    // 3. Create a CRD -> /apis ETag changes while /api stays 304 Not Modified!
+    let crd_gvr =
+        GroupVersionResource::new("apiextensions.k8s.io", "v1", "customresourcedefinitions");
+    let crd_json = br#"{
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": { "name": "widgets.example.com" },
+        "spec": {
+            "group": "example.com",
+            "names": { "plural": "widgets", "singular": "widget", "kind": "Widget" },
+            "scope": "Namespaced",
+            "versions": [{
+                "name": "v1",
+                "served": true,
+                "storage": true,
+                "schema": { "openAPIV3Schema": { "type": "object" } }
+            }]
+        }
+    }"#;
+    remote
+        .create(
+            &ctx,
+            &CollectionRef::cluster(crd_gvr.clone()),
+            EncodedBody::new(ContentFormat::Json, crd_json.to_vec()),
+            &CreateOptions::default(),
+        )
+        .await
+        .expect("create CRD");
+
+    // Wait briefly for CRD establishment in discovery, then refresh.
+    let crd_deadline = Instant::now() + Duration::from_secs(5);
+    while registry.lookup_kind("example.com/v1", "Widget").is_none()
+        && Instant::now() < crd_deadline
+    {
+        registry.refresh().await.expect("refresh after CRD create");
+        if registry.lookup_kind("example.com/v1", "Widget").is_none() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    assert!(
+        registry.lookup_kind("example.com/v1", "Widget").is_some(),
+        "CRD must appear in registry after /apis ETag change"
+    );
+    let st3 = cached.stats();
+    assert!(
+        st3.not_modified_hits >= 3,
+        "/api must keep hitting 304 even when /apis changes: {st3:?}"
+    );
+
+    // Steady-state poll after CRD establishment hits 304 on BOTH /api and /apis again.
+    let bytes_before = st3.body_bytes_received;
+    let hits_before = st3.not_modified_hits;
+    registry.refresh().await.expect("304 after CRD established");
+    let st4 = cached.stats();
+    assert_eq!(st4.not_modified_hits, hits_before + 2);
+    assert_eq!(st4.body_bytes_received, bytes_before);
+
+    // 4. Delete the CRD -> /apis ETag changes and retires Widget from registry.
+    remote
+        .delete(
+            &ctx,
+            &ObjectRef::cluster(crd_gvr, "widgets.example.com"),
+            &DeleteOptions::default(),
+        )
+        .await
+        .expect("delete CRD");
+    let del_deadline = Instant::now() + Duration::from_secs(5);
+    while registry.lookup_kind("example.com/v1", "Widget").is_some()
+        && Instant::now() < del_deadline
+    {
+        registry.refresh().await.expect("refresh after CRD delete");
+        if registry.lookup_kind("example.com/v1", "Widget").is_some() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+    assert!(
+        registry.lookup_kind("example.com/v1", "Widget").is_none(),
+        "deleted CRD must be retired from registry"
+    );
+
+    handle.shutdown().await.unwrap();
+}

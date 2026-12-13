@@ -8,7 +8,7 @@ use std::sync::{Arc, RwLock};
 use std::time::Instant;
 
 use bytes::Bytes;
-use http::header::{CONTENT_TYPE, HeaderValue};
+use http::header::{CONTENT_TYPE, ETAG, HeaderValue, IF_NONE_MATCH};
 use http::{HeaderMap, Method, Request, StatusCode, Uri};
 use http_body_util::Full;
 use hyper::body::Incoming;
@@ -27,8 +27,8 @@ use rustls::pki_types::ServerName;
 use crate::auth::{DefaultUserAgent, TokenProvider, apply_request_headers};
 use crate::codec::{
     decode_delete_collection_response, decode_delete_response, decode_error_response,
-    decode_list_response, encode_delete_options_body, make_raw_object, read_body_bounded,
-    resolve_success_format,
+    decode_list_response, encode_delete_options_body, make_raw_object,
+    parse_response_content_encoding, read_body_bounded_decoded, resolve_success_format,
 };
 use crate::config::{
     CaTrust, ClientAuth, ClientCertSource, ClientCertValidator, RemoteClientConfig, TimeoutConfig,
@@ -77,6 +77,31 @@ struct RemoteClientInner {
     tokens: TokenProvider,
     pool: RwLock<ActivePool>,
     pool_refresh_lock: tokio::sync::Mutex<()>,
+}
+
+/// KEP-3352 Aggregated Discovery v2 `Accept` header preferring Protobuf,
+/// falling back to Aggregated Discovery v2 JSON and legacy discovery JSON.
+pub const AGGREGATED_DISCOVERY_ACCEPT: &str = "application/vnd.kubernetes.protobuf;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList,application/json;g=apidiscovery.k8s.io;v=v2;as=APIGroupDiscoveryList;q=0.9,application/json;q=0.5";
+
+/// Result of a conditional HTTP `GET` (`If-None-Match`) issued via
+/// [`RemoteClient::get_path_conditional`] or
+/// [`RemoteClient::get_aggregated_discovery`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum ConditionalResponse {
+    /// Server returned `304 Not Modified` (zero response body bytes).
+    NotModified {
+        /// Strong or weak `ETag` echoed by the server, if present.
+        etag: Option<String>,
+    },
+    /// Server returned a `2xx` representation.
+    Modified {
+        /// Negotiated wire format (`Protobuf` or `Json`).
+        format: ContentFormat,
+        /// Response body bytes.
+        body: Bytes,
+        /// Strong or weak `ETag` validator returned by the server, if present.
+        etag: Option<String>,
+    },
 }
 
 /// Remote HTTP/2 mTLS + bearer-token Kubernetes client speaking `k8s\0`
@@ -261,28 +286,179 @@ impl RemoteClient {
             .await
     }
 
-    /// Lists a collection requesting `PartialObjectMetadataList` (metadata
-    /// only, falling back to full JSON when the server does not negotiate
-    /// metadata-only encoding).
+    /// Issues a conditional HTTP `GET` against a validated server path,
+    /// optionally overriding the `Accept` header and sending `If-None-Match`.
+    ///
+    /// Returns [`ConditionalResponse::NotModified`] (reading zero body bytes)
+    /// when the server answers `304 Not Modified`, or
+    /// [`ConditionalResponse::Modified`] with the response body and `ETag` on
+    /// `2xx`.
+    pub async fn get_path_conditional(
+        &self,
+        ctx: &RequestContext,
+        api_path: &str,
+        accept_override: Option<&'static str>,
+        if_none_match: Option<&str>,
+    ) -> Result<ConditionalResponse, ClientError> {
+        let uri = build_raw_path_uri(&self.inner.base_url, api_path)?;
+        let inm_header = match if_none_match {
+            Some(tag) if !tag.is_empty() => Some(HeaderValue::from_str(tag).map_err(|e| {
+                ClientError::invalid_argument(format!("invalid If-None-Match header value: {e}"))
+            })?),
+            _ => None,
+        };
+        let total_timeout = ctx.timeout.unwrap_or(self.inner.timeouts.request_timeout);
+        let deadline = Instant::now() + total_timeout;
+        let (status, headers, incoming) = self
+            .send_raw_with_inm(
+                Method::GET,
+                uri,
+                None,
+                accept_override,
+                inm_header,
+                Bytes::new(),
+                ctx,
+                deadline,
+                total_timeout,
+            )
+            .await?;
+        let etag = headers
+            .get(ETAG)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        if status == StatusCode::NOT_MODIFIED {
+            drop(incoming);
+            return Ok(ConditionalResponse::NotModified { etag });
+        }
+        let remaining = remaining_budget(deadline, total_timeout, "response body")?;
+        let resp_bytes = tokio::time::timeout(
+            remaining,
+            read_body_bounded_decoded(incoming, &headers, self.inner.max_response_bytes),
+        )
+        .await
+        .map_err(|_elapsed| {
+            ClientError::timeout(format!(
+                "timed out reading response body after {total_timeout:?}"
+            ))
+        })??;
+        if !status.is_success() {
+            return Err(decode_error_response(status, &headers, &resp_bytes));
+        }
+        let format = resolve_success_format(&headers, &resp_bytes)?;
+        Ok(ConditionalResponse::Modified {
+            format,
+            body: resp_bytes,
+            etag,
+        })
+    }
+
+    /// Requests KEP-3352 Aggregated Discovery v2 (`APIGroupDiscoveryList`,
+    /// preferring Protobuf with JSON and legacy fallbacks) on a root discovery
+    /// path (`/api` or `/apis`) with optional `If-None-Match` revalidation.
+    pub async fn get_aggregated_discovery(
+        &self,
+        ctx: &RequestContext,
+        api_path: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<ConditionalResponse, ClientError> {
+        self.get_path_conditional(
+            ctx,
+            api_path,
+            Some(AGGREGATED_DISCOVERY_ACCEPT),
+            if_none_match,
+        )
+        .await
+    }
+
+    fn metadata_list_accept(&self) -> &'static str {
+        match self.inner.wire_format {
+            WirePreference::ProtobufPreferred => {
+                "application/vnd.kubernetes.protobuf;as=PartialObjectMetadataList;v=v1;g=meta.k8s.io,application/json;as=PartialObjectMetadataList;v=v1;g=meta.k8s.io;q=0.9,application/json;q=0.5"
+            }
+            WirePreference::JsonOnly => {
+                "application/json;as=PartialObjectMetadataList;v=v1;g=meta.k8s.io,application/json;q=0.5"
+            }
+        }
+    }
+
+    fn metadata_watch_accept(&self) -> &'static str {
+        match self.inner.wire_format {
+            WirePreference::ProtobufPreferred => {
+                "application/vnd.kubernetes.protobuf;as=PartialObjectMetadata;v=v1;g=meta.k8s.io,application/json;as=PartialObjectMetadata;v=v1;g=meta.k8s.io;q=0.9,application/json;q=0.5"
+            }
+            WirePreference::JsonOnly => {
+                "application/json;as=PartialObjectMetadata;v=v1;g=meta.k8s.io,application/json;q=0.5"
+            }
+        }
+    }
+
+    /// Lists a collection requesting `PartialObjectMetadataList` (preferring
+    /// Protobuf when configured with [`WirePreference::ProtobufPreferred`],
+    /// falling back to JSON `PartialObjectMetadataList` and finally full JSON).
     pub async fn list_metadata(
         &self,
         ctx: &RequestContext,
         collection: &CollectionRef,
         opts: &ListOptions,
     ) -> Result<ListResult<RawObject>, ClientError> {
-        const METADATA_ACCEPT: &str = "application/json;as=PartialObjectMetadataList;v=v1;g=meta.k8s.io,application/json;q=0.5";
         let uri = build_list_uri(&self.inner.base_url, collection, opts)?;
         let (fmt, bytes) = self
             .send_unary_with_accept(
                 Method::GET,
                 uri,
                 None,
-                Some(METADATA_ACCEPT),
+                Some(self.metadata_list_accept()),
                 Bytes::new(),
                 ctx,
             )
             .await?;
         decode_list_response(fmt, &bytes)
+    }
+
+    async fn watch_with_accept(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &WatchOptions,
+        accept_override: Option<&'static str>,
+    ) -> Result<RemoteWatch, ClientError> {
+        let uri = build_watch_uri(&self.inner.base_url, collection, opts)?;
+        let total_timeout = ctx.timeout.unwrap_or(self.inner.timeouts.request_timeout);
+        let deadline = Instant::now() + total_timeout;
+        let (status, headers, incoming) = self
+            .send_raw(
+                Method::GET,
+                uri,
+                None,
+                accept_override,
+                Bytes::new(),
+                ctx,
+                deadline,
+                total_timeout,
+            )
+            .await?;
+        if !status.is_success() {
+            let err_remaining = remaining_budget(deadline, total_timeout, "watch error body")?;
+            let err_bytes = tokio::time::timeout(
+                err_remaining,
+                read_body_bounded_decoded(incoming, &headers, self.inner.max_response_bytes),
+            )
+            .await
+            .map_err(|_elapsed| {
+                ClientError::timeout("timed out reading watch error response body")
+            })??;
+            return Err(decode_error_response(status, &headers, &err_bytes));
+        }
+        let format = crate::codec::parse_response_content_type(&headers)?
+            .unwrap_or_else(|| self.preferred_format());
+        let encoding = parse_response_content_encoding(&headers)?;
+        RemoteWatch::new(
+            incoming,
+            format,
+            encoding,
+            self.inner.max_watch_frame_bytes,
+            self.inner.timeouts.watch_idle_timeout,
+        )
     }
 
     /// Returns the active pooled `hyper` client, transparently rebuilding the
@@ -413,6 +589,61 @@ impl RemoteClient {
     }
 
     #[allow(clippy::too_many_arguments)]
+    async fn send_raw_with_inm(
+        &self,
+        method: Method,
+        uri: Uri,
+        content_type: Option<&'static str>,
+        accept_override: Option<&'static str>,
+        if_none_match: Option<HeaderValue>,
+        body: Bytes,
+        ctx: &RequestContext,
+        deadline: Instant,
+        total_timeout: Duration,
+    ) -> Result<(StatusCode, HeaderMap, Incoming), ClientError> {
+        let rem_tok = remaining_budget(deadline, total_timeout, "token load")?;
+        let auth_header = tokio::time::timeout(rem_tok, self.inner.tokens.authorization_header())
+            .await
+            .map_err(|_elapsed| {
+                ClientError::timeout(format!(
+                    "request timed out loading bearer token after {total_timeout:?}"
+                ))
+            })??;
+        let mut req = self.build_request(
+            method,
+            uri,
+            content_type,
+            accept_override,
+            body,
+            ctx,
+            auth_header,
+        )?;
+        if let Some(inm) = if_none_match {
+            req.headers_mut().insert(IF_NONE_MATCH, inm);
+        }
+
+        let rem_tls = remaining_budget(deadline, total_timeout, "TLS credential load")?;
+        let client = tokio::time::timeout(rem_tls, self.active_http_client())
+            .await
+            .map_err(|_elapsed| {
+                ClientError::timeout(format!(
+                    "request timed out loading TLS credentials after {total_timeout:?}"
+                ))
+            })??;
+
+        let rem_req = remaining_budget(deadline, total_timeout, "request")?;
+        let resp = tokio::time::timeout(rem_req, client.request(req))
+            .await
+            .map_err(|_elapsed| {
+                ClientError::timeout(format!("request timed out after {total_timeout:?}"))
+            })?
+            .map_err(|e| ClientError::transport(format!("HTTP request failed: {e}")))?;
+
+        let (parts, incoming) = resp.into_parts();
+        Ok((parts.status, parts.headers, incoming))
+    }
+
+    #[allow(clippy::too_many_arguments)]
     async fn send_raw(
         &self,
         method: Method,
@@ -502,7 +733,7 @@ impl RemoteClient {
         let remaining = remaining_budget(deadline, total_timeout, "response body")?;
         let resp_bytes = tokio::time::timeout(
             remaining,
-            read_body_bounded(incoming, self.inner.max_response_bytes),
+            read_body_bounded_decoded(incoming, &headers, self.inner.max_response_bytes),
         )
         .await
         .map_err(|_elapsed| {
@@ -615,6 +846,11 @@ impl RkClient for RemoteClient {
         self.inner.wire_format.preferred_content_format()
     }
 
+    #[inline]
+    fn supports_watch_list(&self) -> bool {
+        true
+    }
+
     async fn get(
         &self,
         ctx: &RequestContext,
@@ -639,6 +875,15 @@ impl RkClient for RemoteClient {
             .send_unary(Method::GET, uri, None, Bytes::new(), ctx)
             .await?;
         decode_list_response(fmt, &bytes)
+    }
+
+    fn list_metadata(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &ListOptions,
+    ) -> impl core::future::Future<Output = Result<ListResult<RawObject>, ClientError>> + Send {
+        Self::list_metadata(self, ctx, collection, opts)
     }
 
     async fn create(
@@ -734,47 +979,22 @@ impl RkClient for RemoteClient {
         decode_delete_collection_response(fmt, bytes)
     }
 
-    async fn watch(
+    fn watch(
         &self,
         ctx: &RequestContext,
         collection: &CollectionRef,
         opts: &WatchOptions,
-    ) -> Result<Self::Watch, ClientError> {
-        let uri = build_watch_uri(&self.inner.base_url, collection, opts)?;
-        let total_timeout = ctx.timeout.unwrap_or(self.inner.timeouts.request_timeout);
-        let deadline = Instant::now() + total_timeout;
-        let (status, headers, incoming) = self
-            .send_raw(
-                Method::GET,
-                uri,
-                None,
-                None,
-                Bytes::new(),
-                ctx,
-                deadline,
-                total_timeout,
-            )
-            .await?;
-        if !status.is_success() {
-            let err_remaining = remaining_budget(deadline, total_timeout, "watch error body")?;
-            let err_bytes = tokio::time::timeout(
-                err_remaining,
-                read_body_bounded(incoming, self.inner.max_response_bytes),
-            )
-            .await
-            .map_err(|_elapsed| {
-                ClientError::timeout("timed out reading watch error response body")
-            })??;
-            return Err(decode_error_response(status, &headers, &err_bytes));
-        }
-        let format = crate::codec::parse_response_content_type(&headers)?
-            .unwrap_or_else(|| self.preferred_format());
-        RemoteWatch::new(
-            incoming,
-            format,
-            self.inner.max_watch_frame_bytes,
-            self.inner.timeouts.watch_idle_timeout,
-        )
+    ) -> impl core::future::Future<Output = Result<Self::Watch, ClientError>> + Send {
+        self.watch_with_accept(ctx, collection, opts, None)
+    }
+
+    fn watch_metadata(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &WatchOptions,
+    ) -> impl core::future::Future<Output = Result<Self::Watch, ClientError>> + Send {
+        self.watch_with_accept(ctx, collection, opts, Some(self.metadata_watch_accept()))
     }
 
     async fn get_subresource(

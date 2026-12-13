@@ -1821,7 +1821,7 @@ async fn finding_17_kubelet_restart_after_teardown_does_not_resurrect_evicted_po
     // containers are torn down while the API pod still says Running.
     for _ in 0..rk_kubelet::status::MAX_STATUS_RETRIES {
         h.api.inject_fault(
-            rk_kubelet::fake::FakeVerb::UpdateStatus,
+            rk_kubelet::fake::FakeVerb::PatchStatus,
             "pods",
             rk_client_api::ClientError::from_status(rk_api_meta::Status::internal_error("boom")),
         );

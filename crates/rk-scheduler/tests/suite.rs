@@ -1124,7 +1124,60 @@ impl RkClient for Router {
         patch: PatchBody,
         opts: &PatchOptions,
     ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
-        self.route(&target.gvr).patch(ctx, target, patch, opts)
+        let gate = (target.gvr.resource == self.stall_resource)
+            .then(|| self.stall_gate.clone())
+            .flatten();
+        let mock = self.route(&target.gvr).clone();
+        let (ctx, target, opts) = (ctx.clone(), target.clone(), opts.clone());
+        async move {
+            pass(gate).await;
+            if patch.patch_type == rk_client_api::PatchType::MergePatch
+                && (target.gvr.resource == "persistentvolumes"
+                    || target.gvr.resource == "persistentvolumeclaims")
+            {
+                let cur = mock.get(&ctx, &target, &GetOptions::default()).await?;
+                let mut cur_json = Vec::new();
+                if target.gvr.resource == "persistentvolumes" {
+                    let pv = rk_scheduler::PvObject::decode(&cur.body)?;
+                    rk_wire::encode_json(&pv.0, &mut cur_json)
+                        .map_err(|e| ClientError::codec(e.to_string()))?;
+                    let (merged, _) = rk_apiserver::patch::apply::<rk_api_core::PersistentVolume>(
+                        rk_apiserver::patch::PatchKind::Merge,
+                        &cur_json,
+                        &patch.bytes,
+                        rk_wire::FieldValidation::Ignore,
+                    )
+                    .map_err(|e| ClientError::codec(e.to_string()))?;
+                    let patched = rk_scheduler::PvObject::decode(&EncodedBody::new(
+                        ContentFormat::Json,
+                        merged,
+                    ))?;
+                    let body = patched.encode(mock.preferred_format())?;
+                    return mock
+                        .update(&ctx, &target, body, &UpdateOptions::default())
+                        .await;
+                }
+                let pvc = rk_scheduler::PvcObject::decode(&cur.body)?;
+                rk_wire::encode_json(&pvc.0, &mut cur_json)
+                    .map_err(|e| ClientError::codec(e.to_string()))?;
+                let (merged, _) = rk_apiserver::patch::apply::<rk_api_core::PersistentVolumeClaim>(
+                    rk_apiserver::patch::PatchKind::Merge,
+                    &cur_json,
+                    &patch.bytes,
+                    rk_wire::FieldValidation::Ignore,
+                )
+                .map_err(|e| ClientError::codec(e.to_string()))?;
+                let patched = rk_scheduler::PvcObject::decode(&EncodedBody::new(
+                    ContentFormat::Json,
+                    merged,
+                ))?;
+                let body = patched.encode(mock.preferred_format())?;
+                return mock
+                    .update(&ctx, &target, body, &UpdateOptions::default())
+                    .await;
+            }
+            mock.patch(&ctx, &target, patch, &opts).await
+        }
     }
 
     fn delete(
@@ -10560,7 +10613,20 @@ mod preemption_dra_integration {
                 body: PatchBody,
                 opts: &PatchOptions,
             ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
-                self.inner.patch(ctx, target, body, opts)
+                let fate = self.fate(ClaimOp::Update, target);
+                let unchanged = matches!(fate, Some(Fate::Unchanged));
+                let (inner, ctx, target, opts) = (
+                    self.inner.clone(),
+                    ctx.clone(),
+                    target.clone(),
+                    opts.clone(),
+                );
+                Self::apply(fate, self.held.clone(), async move {
+                    if unchanged {
+                        return inner.get(&ctx, &target, &GetOptions::default()).await;
+                    }
+                    inner.patch(&ctx, &target, body, &opts).await
+                })
             }
             fn delete(
                 &self,
@@ -15657,7 +15723,17 @@ mod preemption_dra_integration {
                         opts: &PatchOptions,
                     ) -> impl Future<Output = Result<RawObject, ClientError>> + Send
                     {
-                        self.inner.patch(ctx, target, body, opts)
+                        let inner = self.inner.clone();
+                        let ctx = ctx.clone();
+                        let target = target.clone();
+                        let opts = opts.clone();
+                        let fail = self.fail_claim_writes.load(Ordering::SeqCst);
+                        async move {
+                            if fail && target.gvr.resource == "resourceclaims" {
+                                return Err(ClientError::timeout("fence update timed out"));
+                            }
+                            inner.patch(&ctx, &target, body, &opts).await
+                        }
                     }
                     fn delete(
                         &self,
@@ -17351,7 +17427,18 @@ mod preemption_dra_integration {
                     body: PatchBody,
                     opts: &PatchOptions,
                 ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
-                    self.inner.patch(ctx, target, body, opts)
+                    let (inner, admin, hook) = (
+                        self.inner.clone(),
+                        self.admin.clone(),
+                        Arc::clone(&self.claim_update_before),
+                    );
+                    let (ctx, target, opts) = (ctx.clone(), target.clone(), opts.clone());
+                    async move {
+                        if target.gvr.resource == "resourceclaims" {
+                            Self::fire(&hook, &inner, &admin).await;
+                        }
+                        inner.patch(&ctx, &target, body, &opts).await
+                    }
                 }
                 fn delete(
                     &self,

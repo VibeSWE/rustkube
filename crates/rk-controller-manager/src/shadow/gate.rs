@@ -238,6 +238,10 @@ impl<C: RkClient> RkClient for ReadOnlyClient<C> {
         self.inner.preferred_format()
     }
 
+    fn supports_watch_list(&self) -> bool {
+        self.inner.supports_watch_list()
+    }
+
     async fn get(
         &self,
         ctx: &RequestContext,
@@ -256,6 +260,16 @@ impl<C: RkClient> RkClient for ReadOnlyClient<C> {
     ) -> Result<ListResult<RawObject>, ClientError> {
         self.read(ctx, "LIST", || collection_target(collection))?;
         self.inner.list(ctx, collection, opts).await
+    }
+
+    async fn list_metadata(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &ListOptions,
+    ) -> Result<ListResult<RawObject>, ClientError> {
+        self.read(ctx, "LIST", || collection_target(collection))?;
+        self.inner.list_metadata(ctx, collection, opts).await
     }
 
     async fn create(
@@ -322,6 +336,16 @@ impl<C: RkClient> RkClient for ReadOnlyClient<C> {
     ) -> Result<Self::Watch, ClientError> {
         self.read(ctx, "WATCH", || collection_target(collection))?;
         self.inner.watch(ctx, collection, opts).await
+    }
+
+    async fn watch_metadata(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &WatchOptions,
+    ) -> Result<Self::Watch, ClientError> {
+        self.read(ctx, "WATCH", || collection_target(collection))?;
+        self.inner.watch_metadata(ctx, collection, opts).await
     }
 
     async fn get_subresource(

@@ -428,7 +428,7 @@ impl<C: RkClient> Monitor<C> {
                     biased;
                     () = shutdown.cancelled() => return None,
                     () = retire.cancelled() => return None,
-                    r = self.client.list(&self.request, collection, &opts) => r,
+                    r = self.client.list_metadata(&self.request, collection, &opts) => r,
                 };
                 let page = match page {
                     Ok(p) => p,
@@ -524,7 +524,7 @@ impl<C: RkClient> Monitor<C> {
             biased;
             () = shutdown.cancelled() => return true,
             () = retire.cancelled() => return true,
-            w = self.client.watch(&self.request, collection, &opts) => w,
+            w = self.client.watch_metadata(&self.request, collection, &opts) => w,
         };
         let Ok(mut stream) = watched else {
             // Nothing is observed between the LIST and a successful WATCH:
@@ -1106,6 +1106,257 @@ mod tests {
             (0, 0, 0),
             "no monitor may be claimed or spawned for ignored Event resources"
         );
+
+        stop.shutdown();
+        sup.await
+            .unwrap_or_else(|e| panic!("supervise panicked: {e}"));
+        drop(guard);
+    }
+
+    #[derive(Clone)]
+    struct SpyMetaClient {
+        inner: rk_client_api::mock::MockClient,
+        full_lists: Arc<std::sync::atomic::AtomicUsize>,
+        meta_lists: Arc<std::sync::atomic::AtomicUsize>,
+        full_watches: Arc<std::sync::atomic::AtomicUsize>,
+        meta_watches: Arc<std::sync::atomic::AtomicUsize>,
+    }
+
+    impl RkClient for SpyMetaClient {
+        type Watch = rk_client_api::mock::MockWatchStream;
+        type TypedWatch<T: rk_client_api::ResourceObject> =
+            rk_client_api::MappedWatchStream<Self::Watch, T>;
+
+        fn get(
+            &self,
+            ctx: &RequestContext,
+            target: &rk_client_api::ObjectRef,
+            opts: &rk_client_api::GetOptions,
+        ) -> impl core::future::Future<Output = Result<RawObject, ClientError>> + Send {
+            self.inner.get(ctx, target, opts)
+        }
+        fn list(
+            &self,
+            ctx: &RequestContext,
+            collection: &CollectionRef,
+            opts: &ListOptions,
+        ) -> impl core::future::Future<
+            Output = Result<rk_client_api::ListResult<RawObject>, ClientError>,
+        > + Send {
+            self.full_lists
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.list(ctx, collection, opts)
+        }
+        fn list_metadata(
+            &self,
+            ctx: &RequestContext,
+            collection: &CollectionRef,
+            opts: &ListOptions,
+        ) -> impl core::future::Future<
+            Output = Result<rk_client_api::ListResult<RawObject>, ClientError>,
+        > + Send {
+            self.meta_lists
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.list(ctx, collection, opts)
+        }
+        fn create(
+            &self,
+            ctx: &RequestContext,
+            collection: &CollectionRef,
+            body: rk_client_api::EncodedBody,
+            opts: &rk_client_api::CreateOptions,
+        ) -> impl core::future::Future<Output = Result<RawObject, ClientError>> + Send {
+            self.inner.create(ctx, collection, body, opts)
+        }
+        fn update(
+            &self,
+            ctx: &RequestContext,
+            target: &rk_client_api::ObjectRef,
+            body: rk_client_api::EncodedBody,
+            opts: &rk_client_api::UpdateOptions,
+        ) -> impl core::future::Future<Output = Result<RawObject, ClientError>> + Send {
+            self.inner.update(ctx, target, body, opts)
+        }
+        fn patch(
+            &self,
+            ctx: &RequestContext,
+            target: &rk_client_api::ObjectRef,
+            patch: rk_client_api::PatchBody,
+            opts: &rk_client_api::PatchOptions,
+        ) -> impl core::future::Future<Output = Result<RawObject, ClientError>> + Send {
+            self.inner.patch(ctx, target, patch, opts)
+        }
+        fn delete(
+            &self,
+            ctx: &RequestContext,
+            target: &rk_client_api::ObjectRef,
+            opts: &rk_client_api::DeleteOptions,
+        ) -> impl core::future::Future<
+            Output = Result<rk_client_api::DeleteResult<RawObject>, ClientError>,
+        > + Send {
+            self.inner.delete(ctx, target, opts)
+        }
+        fn delete_collection(
+            &self,
+            ctx: &RequestContext,
+            collection: &CollectionRef,
+            opts: &rk_client_api::DeleteCollectionOptions,
+        ) -> impl core::future::Future<
+            Output = Result<rk_client_api::DeleteCollectionResult, ClientError>,
+        > + Send {
+            self.inner.delete_collection(ctx, collection, opts)
+        }
+        fn watch(
+            &self,
+            ctx: &RequestContext,
+            collection: &CollectionRef,
+            opts: &WatchOptions,
+        ) -> impl core::future::Future<Output = Result<Self::Watch, ClientError>> + Send {
+            self.full_watches
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.watch(ctx, collection, opts)
+        }
+        fn watch_metadata(
+            &self,
+            ctx: &RequestContext,
+            collection: &CollectionRef,
+            opts: &WatchOptions,
+        ) -> impl core::future::Future<Output = Result<Self::Watch, ClientError>> + Send {
+            self.meta_watches
+                .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.inner.watch(ctx, collection, opts)
+        }
+        fn watch_typed<T: rk_client_api::ResourceObject>(
+            &self,
+            ctx: &RequestContext,
+            namespace: NamespaceScope,
+            opts: &WatchOptions,
+        ) -> impl core::future::Future<Output = Result<Self::TypedWatch<T>, ClientError>> + Send
+        {
+            rk_client_api::watch_typed_mapped(self, ctx, namespace, opts)
+        }
+        fn get_subresource(
+            &self,
+            ctx: &RequestContext,
+            target: &rk_client_api::ObjectRef,
+            subresource: &rk_client_api::Subresource,
+            opts: &rk_client_api::GetOptions,
+        ) -> impl core::future::Future<Output = Result<RawObject, ClientError>> + Send {
+            self.inner.get_subresource(ctx, target, subresource, opts)
+        }
+        fn update_subresource(
+            &self,
+            ctx: &RequestContext,
+            target: &rk_client_api::ObjectRef,
+            subresource: &rk_client_api::Subresource,
+            body: rk_client_api::EncodedBody,
+            opts: &rk_client_api::UpdateOptions,
+        ) -> impl core::future::Future<Output = Result<RawObject, ClientError>> + Send {
+            self.inner
+                .update_subresource(ctx, target, subresource, body, opts)
+        }
+        fn patch_subresource(
+            &self,
+            ctx: &RequestContext,
+            target: &rk_client_api::ObjectRef,
+            subresource: &rk_client_api::Subresource,
+            patch: rk_client_api::PatchBody,
+            opts: &rk_client_api::PatchOptions,
+        ) -> impl core::future::Future<Output = Result<RawObject, ClientError>> + Send {
+            self.inner
+                .patch_subresource(ctx, target, subresource, patch, opts)
+        }
+        fn create_subresource(
+            &self,
+            ctx: &RequestContext,
+            target: &rk_client_api::ObjectRef,
+            subresource: &rk_client_api::Subresource,
+            body: rk_client_api::EncodedBody,
+            opts: &rk_client_api::CreateOptions,
+        ) -> impl core::future::Future<Output = Result<RawObject, ClientError>> + Send {
+            self.inner
+                .create_subresource(ctx, target, subresource, body, opts)
+        }
+    }
+
+    /// Verifies `Monitor` decodes Protobuf & JSON `PartialObjectMetadata` items
+    /// and invokes `RkClient::list_metadata` + `RkClient::watch_metadata`
+    /// rather than full `list` / `watch`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn monitor_uses_metadata_list_and_watch_verbs() {
+        use rk_client_api::ObjectRef;
+        use rk_client_api::mock::{MockClient, MockWatchStream};
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let inner = MockClient::with_format(ContentFormat::Protobuf);
+        let gvr = GroupVersionResource::new("example.com", "v1", "widgets");
+        let target = ObjectRef::namespaced(gvr.clone(), "default", "w1");
+        let item = PartialObjectMetadata {
+            type_meta: rk_api_meta::TypeMeta::new("meta.k8s.io/v1", "PartialObjectMetadata"),
+            metadata: ObjectMeta {
+                name: "w1".to_owned(),
+                namespace: "default".to_owned(),
+                uid: "uid-w1".to_owned(),
+                resource_version: "1".to_owned(),
+                ..ObjectMeta::default()
+            },
+        };
+        let Ok(proto_body) = crate::resource::encode_message(&item, ContentFormat::Protobuf) else {
+            panic!("protobuf encode failed");
+        };
+        assert!(
+            inner
+                .seed_object(
+                    &target,
+                    RawObject::from_body(proto_body).with_resource_version("1")
+                )
+                .is_ok()
+        );
+        let (_wh, ws) = MockWatchStream::pair();
+        inner.enqueue_watch(ws);
+
+        let spy = SpyMetaClient {
+            inner,
+            full_lists: Arc::new(AtomicUsize::new(0)),
+            meta_lists: Arc::new(AtomicUsize::new(0)),
+            full_watches: Arc::new(AtomicUsize::new(0)),
+            meta_watches: Arc::new(AtomicUsize::new(0)),
+        };
+
+        let registry = ResourceRegistry::empty();
+        registry.register(ResourceInfo::new(
+            "example.com",
+            "v1",
+            "widgets",
+            "Widget",
+            true,
+        ));
+        let state = GcState::default();
+        let filter = MonitorFilter::new(Vec::new(), crate::gc::default_ignored_resources());
+        let (guard, tracker) = install_gate_with_tracker(&registry, &state, &filter);
+        let stop = ShutdownController::new();
+        let sup = tokio::spawn(supervise(
+            spy.clone(),
+            RequestContext::default(),
+            registry,
+            state.clone(),
+            filter,
+            tracker,
+            stop.signal(),
+        ));
+
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+        while !state.monitors_synced() || spy.meta_watches.load(Ordering::SeqCst) == 0 {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "monitor never synced via metadata verbs"
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert_eq!(spy.full_lists.load(Ordering::SeqCst), 0);
+        assert_eq!(spy.full_watches.load(Ordering::SeqCst), 0);
+        assert!(spy.meta_lists.load(Ordering::SeqCst) >= 1);
+        assert!(spy.meta_watches.load(Ordering::SeqCst) >= 1);
 
         stop.shutdown();
         sup.await

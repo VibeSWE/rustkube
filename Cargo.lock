@@ -1810,6 +1810,7 @@ dependencies = [
  "rk-authz-eval",
  "rk-cel",
  "rk-client-api",
+ "rk-client-remote",
  "rk-controller-manager",
  "rk-crd",
  "rk-dst",
@@ -1830,6 +1831,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "zstd",
 ]
 
 [[package]]
@@ -1898,6 +1900,7 @@ version = "0.0.1"
 dependencies = [
  "base64",
  "bytes",
+ "flate2",
  "http",
  "http-body",
  "http-body-util",
@@ -1921,6 +1924,7 @@ dependencies = [
  "tower-service",
  "webpki-roots",
  "zeroize",
+ "zstd",
 ]
 
 [[package]]
@@ -2163,6 +2167,7 @@ name = "rk-kubelet-streaming"
 version = "0.0.1"
 dependencies = [
  "bytes",
+ "flate2",
  "http",
  "http-body",
  "http-body-util",
@@ -2180,6 +2185,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "zstd",
 ]
 
 [[package]]
@@ -2195,11 +2201,15 @@ name = "rk-metrics-api"
 version = "0.0.1"
 dependencies = [
  "bytes",
+ "flate2",
  "http",
  "http-body-util",
  "hyper",
  "hyper-util",
  "rk-api-meta",
+ "rk-authn",
+ "rk-authz",
+ "rk-client-api",
  "rk-kubelet-streaming",
  "rk-meta-soa",
  "rustls",
@@ -2209,6 +2219,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-rustls",
+ "zstd",
 ]
 
 [[package]]
