@@ -2722,7 +2722,10 @@ where
         ns_prefix = [PREFIX_PODS, namespace.as_bytes(), b"/".as_slice()].concat();
         &ns_prefix
     };
+    let begin317 = crate::https::epoch317();
+    let mut pods317 = 0u64;
     for e in snap.iter_prefix(pods_prefix) {
+        pods317 += 1;
         if let Ok(pod) = rk_wire::decode_protobuf::<Pod>(&e.value, &opts) {
             if pod.spec.node_name == node {
                 graph.upsert_pod(&pod);
@@ -2740,6 +2743,16 @@ where
                 graph.upsert_pv(&pv);
             }
         }
+    }
+    let end317 = crate::https::epoch317();
+    if pods317 > 0 {
+        eprintln!(
+            "T317 S {begin317} {} {} {} {:?}",
+            end317.saturating_sub(begin317),
+            pods317,
+            all_ns,
+            std::thread::current().id()
+        );
     }
     graph
 }

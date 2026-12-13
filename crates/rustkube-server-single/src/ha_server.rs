@@ -1159,6 +1159,7 @@ impl RbacFreshness {
             .read_index()
             .await
             .map_err(|_err| "RBAC freshness barrier: no linearizable read (raft quorum)")?;
+        crate::https::mark317(1);
         if self.fresh_for(need) {
             return Ok(());
         }

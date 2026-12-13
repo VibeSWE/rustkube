@@ -79,6 +79,8 @@ const DROP_EXIT_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Debug)]
 struct ShotState<T> {
+    sent317: std::time::Instant,
+    ready317: std::time::Instant,
     value: Option<T>,
     waker: Option<Waker>,
 }
@@ -95,6 +97,8 @@ impl<T> OneShot<T> {
     pub(crate) fn new() -> Arc<Self> {
         Arc::new(OneShot {
             state: Mutex::new(ShotState {
+                sent317: std::time::Instant::now(),
+                ready317: std::time::Instant::now(),
                 value: None,
                 waker: None,
             }),
@@ -104,6 +108,7 @@ impl<T> OneShot<T> {
 
     pub(crate) fn set(&self, v: T) {
         let mut st = lock(&self.state);
+        st.ready317 = std::time::Instant::now();
         st.value = Some(v);
         let waker = st.waker.take();
         drop(st);
@@ -116,6 +121,16 @@ impl<T> OneShot<T> {
     pub(crate) fn poll(&self, cx: &mut Context<'_>) -> Poll<T> {
         let mut st = lock(&self.state);
         if let Some(v) = st.value.take() {
+            let total = st.sent317.elapsed().as_micros();
+            if total > 100_000 {
+                let service = st.ready317.duration_since(st.sent317).as_micros();
+                drop(st);
+                let ts = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_micros();
+                eprintln!("T317 Q {ts} {total} {service}");
+            }
             return Poll::Ready(v);
         }
         let replaced = match &st.waker {

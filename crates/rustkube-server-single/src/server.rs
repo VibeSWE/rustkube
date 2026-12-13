@@ -2636,11 +2636,32 @@ async fn start_ha_control_plane(
     let controllers_leading = Arc::new(AtomicBool::new(false));
     let scheduler_leading = Arc::new(AtomicBool::new(false));
 
-    let mut bg_tasks = vec![tokio::spawn(run_node_graph_feeder(
-        store.clone(),
-        node_graph,
-        bg_shutdown.signal(),
-    ))];
+    let isolated = std::env::var("RK_F317_FEED").as_deref() == Ok("1");
+    eprintln!(
+        "T317 mode isolated={isolated} workers={}",
+        tokio::runtime::Handle::current().metrics().num_workers()
+    );
+    let graph = run_node_graph_feeder(store.clone(), node_graph, bg_shutdown.signal());
+    let mut bg_tasks = vec![if isolated {
+        let handle = tokio::runtime::Handle::current();
+        tokio::task::spawn_blocking(move || handle.block_on(graph))
+    } else {
+        tokio::spawn(graph)
+    }];
+    let mut until = bg_shutdown.signal();
+    bg_tasks.push(tokio::spawn(async move {
+        loop {
+            let start = crate::https::epoch317();
+            tokio::select! {
+                ()=until.cancelled()=>return,
+                ()=tokio::time::sleep(Duration::from_millis(25))=>{}
+            }
+            let elapsed = crate::https::epoch317().saturating_sub(start);
+            if elapsed > 65_000 {
+                eprintln!("T317 H {start} {elapsed}");
+            }
+        }
+    }));
     if config.compaction.is_enabled() {
         bg_tasks.push(spawn_compactor(
             store.clone(),

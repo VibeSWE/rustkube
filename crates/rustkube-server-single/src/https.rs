@@ -982,6 +982,21 @@ struct ReqHeaders {
 }
 
 #[allow(clippy::too_many_lines)]
+
+pub(crate) fn epoch317() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_micros() as u64
+}
+tokio::task_local! { static TRACE317: std::cell::Cell<[u64;7]>; }
+pub(crate) fn mark317(slot: usize) {
+    let _ = TRACE317.try_with(|c| {
+        let mut v = c.get();
+        v[slot] = epoch317();
+        c.set(v);
+    });
+}
 async fn handle_inner<S>(
     shared: &Arc<Shared<S>>,
     peer: &ConnPeer,
@@ -1047,6 +1062,7 @@ where
                     reason,
                 };
             }
+            mark317(0);
             // HA voter: every RBAC-authorized request — protected reads and new
             // watches included (F-042) — is authorized (impersonation included) only
             // against an RBAC snapshot at least as new as a linearizable read; a
@@ -1130,6 +1146,7 @@ where
         }
     };
 
+    mark317(2);
     // API Priority and Fairness (upstream `WithPriorityAndFairness`: after
     // authentication + impersonation, before authorization). Long-running
     // non-watch requests are served untracked; every tracked response —
@@ -1177,6 +1194,7 @@ where
             }
         }
     }
+    mark317(3);
     let mut outcome = Box::pin(handle_admitted(
         shared,
         req,
@@ -1650,6 +1668,7 @@ where
         ProxyDispatch::PassThrough(identity, req) => (identity, req),
     };
 
+    mark317(4);
     // Authorize the route and verb BEFORE reading/buffering the request body
     // using the URL router's percent-decoded classification so unauthorized
     // requests fail closed immediately and public probes (/healthz, /livez,
@@ -1688,6 +1707,7 @@ where
             };
         }
     };
+    mark317(5);
     if repair_only {
         if let Err(why) = Box::pin(break_glass_repair_body(
             shared.pipeline.store(),
@@ -1719,6 +1739,7 @@ where
     {
         RestReply::Response(r) => {
             let code = r.code;
+            mark317(6);
             let reason = if code >= 400 && r.is_status {
                 extract_status_message(&r)
             } else {
@@ -2021,12 +2042,60 @@ where
         .map_or_else(|| "/".to_owned(), |p| p.as_str().to_owned());
     let path = req.uri().path().to_owned();
 
+    let start317 = epoch317();
+    let mut trace317 = [0u64; 7];
     let ((mut outcome, captured), authn_warnings) =
         rk_apiserver::webhook::scope_request_warnings(scope_audit_capture(
             shared.audit.enabled(),
-            handle_inner(&shared, &peer, req, &raw_method, method, &target, &path),
+            TRACE317.scope(std::cell::Cell::new([0u64; 7]), async {
+                let r =
+                    handle_inner(&shared, &peer, req, &raw_method, method, &target, &path).await;
+                trace317 = TRACE317.with(|c| c.get());
+                r
+            }),
         ))
         .await;
+    let end317 = epoch317();
+    if end317.saturating_sub(start317) >= 100_000 {
+        let kind = [
+            "configmaps",
+            "endpoints",
+            "leases",
+            "nodes",
+            "pods",
+            "events",
+            "serviceaccounts",
+            "deployments",
+            "replicasets",
+        ]
+        .into_iter()
+        .find(|p| path.split('/').any(|segment| segment == *p))
+        .unwrap_or("other");
+        let mut prev = start317;
+        let steps = trace317.map(|t| {
+            if t == 0 {
+                0
+            } else {
+                let delta = t.saturating_sub(prev);
+                prev = t;
+                delta
+            }
+        });
+        eprintln!(
+            "T317 R {start317} {} {kind} {} {} {} {} {} {} {} {} {} {}",
+            raw_method,
+            outcome.status_code,
+            end317.saturating_sub(start317),
+            steps[0],
+            steps[1],
+            steps[2],
+            steps[3],
+            steps[4],
+            steps[5],
+            steps[6],
+            end317.saturating_sub(prev)
+        );
+    }
     append_request_warnings(outcome.response.headers_mut(), &authn_warnings);
     let duration = started.elapsed();
 
