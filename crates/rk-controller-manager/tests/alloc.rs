@@ -187,8 +187,8 @@ fn hash_allocation_budgets() {
         }
     }
     eprintln!("compute_hash corpus allocs={total}");
-    // Baseline probe; tighten once measured.
-    assert!(total < 1_000_000, "allocs={total}");
+    // Cover all three collision counts, including the managedFields wire fallback.
+    assert!(total <= 615, "full template corpus allocated {total} times");
 
     // `templates()` appends the managedFields template after the corpus.
     let corpus_len = ts.len() - 1;
@@ -200,6 +200,10 @@ fn hash_allocation_budgets() {
         n = n.max(one);
     }
     eprintln!("compute_hash corpus max allocs/call={n} total={typed_total}");
+    assert!(
+        typed_total <= 111,
+        "typed template corpus allocated {typed_total} times"
+    );
     assert!(
         n <= TEMPLATE_HASH_TYPED_ALLOCS_BUDGET,
         "TEMPLATE_HASH_TYPED_ALLOCS measured {n}"
