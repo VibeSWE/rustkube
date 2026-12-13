@@ -27,8 +27,8 @@ use rustls::pki_types::ServerName;
 use crate::auth::{DefaultUserAgent, TokenProvider, apply_request_headers};
 use crate::codec::{
     decode_delete_collection_response, decode_delete_response, decode_error_response,
-    decode_list_response, encode_delete_options_body, make_raw_object, read_body_bounded,
-    resolve_success_format,
+    decode_list_response, encode_delete_options_body, make_raw_object,
+    parse_response_content_encoding, read_body_bounded_decoded, resolve_success_format,
 };
 use crate::config::{
     CaTrust, ClientAuth, ClientCertSource, ClientCertValidator, RemoteClientConfig, TimeoutConfig,
@@ -333,7 +333,7 @@ impl RemoteClient {
         let remaining = remaining_budget(deadline, total_timeout, "response body")?;
         let resp_bytes = tokio::time::timeout(
             remaining,
-            read_body_bounded(incoming, self.inner.max_response_bytes),
+            read_body_bounded_decoded(incoming, &headers, self.inner.max_response_bytes),
         )
         .await
         .map_err(|_elapsed| {
@@ -436,7 +436,7 @@ impl RemoteClient {
             let err_remaining = remaining_budget(deadline, total_timeout, "watch error body")?;
             let err_bytes = tokio::time::timeout(
                 err_remaining,
-                read_body_bounded(incoming, self.inner.max_response_bytes),
+                read_body_bounded_decoded(incoming, &headers, self.inner.max_response_bytes),
             )
             .await
             .map_err(|_elapsed| {
@@ -446,9 +446,11 @@ impl RemoteClient {
         }
         let format = crate::codec::parse_response_content_type(&headers)?
             .unwrap_or_else(|| self.preferred_format());
+        let encoding = parse_response_content_encoding(&headers)?;
         RemoteWatch::new(
             incoming,
             format,
+            encoding,
             self.inner.max_watch_frame_bytes,
             self.inner.timeouts.watch_idle_timeout,
         )
@@ -726,7 +728,7 @@ impl RemoteClient {
         let remaining = remaining_budget(deadline, total_timeout, "response body")?;
         let resp_bytes = tokio::time::timeout(
             remaining,
-            read_body_bounded(incoming, self.inner.max_response_bytes),
+            read_body_bounded_decoded(incoming, &headers, self.inner.max_response_bytes),
         )
         .await
         .map_err(|_elapsed| {

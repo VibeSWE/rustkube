@@ -21,7 +21,10 @@ use rk_client_api::{
 use rk_wire::{EventType, JsonWatchDecoder, ProtoWatchDecoder, WatchFrame};
 use tokio::time::{Instant, Sleep};
 
-use crate::codec::{decode_bookmark_metadata, extract_object_rv};
+use crate::codec::{
+    DECOMPRESS_CHUNK_BYTES, ResponseEncoding, StreamDecompressor, decode_bookmark_metadata,
+    extract_object_rv,
+};
 
 /// Default maximum total items collected across all pages of [`relist_and_watch`].
 pub const DEFAULT_MAX_RELIST_ITEMS: usize = 1_000_000;
@@ -68,18 +71,87 @@ impl WatchDecoder {
     }
 }
 
+struct WatchDecompressState {
+    decompressor: StreamDecompressor,
+    pending_in: Bytes,
+    pending_pos: usize,
+    scratch: Vec<u8>,
+    may_have_more_out: bool,
+    eof_checked: bool,
+}
+
+impl WatchDecompressState {
+    fn new(decompressor: StreamDecompressor) -> Self {
+        Self {
+            decompressor,
+            pending_in: Bytes::new(),
+            pending_pos: 0,
+            scratch: vec![0_u8; DECOMPRESS_CHUNK_BYTES],
+            may_have_more_out: false,
+            eof_checked: false,
+        }
+    }
+
+    fn has_pending_work(&self) -> bool {
+        self.pending_pos < self.pending_in.len() || self.may_have_more_out
+    }
+
+    /// Runs one bounded 16 KiB decompression step and feeds output to `decoder`.
+    /// Returns `Ok(true)` if decompressed bytes were pushed to `decoder`.
+    fn step_into(&mut self, decoder: &mut WatchDecoder) -> Result<bool, ClientError> {
+        let slice = self.pending_in.get(self.pending_pos..).unwrap_or_default();
+        let had_input = !slice.is_empty();
+        let (consumed, produced, more_out) = self.decompressor.step(slice, &mut self.scratch)?;
+        self.pending_pos += consumed;
+        self.may_have_more_out = more_out;
+        if self.pending_pos >= self.pending_in.len() {
+            self.pending_in = Bytes::new();
+            self.pending_pos = 0;
+        }
+        if produced > 0 {
+            if let Some(written) = self.scratch.get(..produced) {
+                decoder.push(written);
+            }
+            return Ok(true);
+        }
+        if consumed == 0 && had_input {
+            return Err(ClientError::codec(
+                "compressed watch stream made no progress",
+            ));
+        }
+        Ok(false)
+    }
+
+    /// Drains any final bytes at HTTP EOF and validates compressed stream integrity.
+    /// Returns `Ok(true)` if bytes were pushed to `decoder` (caller should re-poll frames).
+    fn finish_into(&mut self, decoder: &mut WatchDecoder) -> Result<bool, ClientError> {
+        let produced = self.decompressor.finish(&mut self.scratch)?;
+        if produced > 0 {
+            if let Some(written) = self.scratch.get(..produced) {
+                decoder.push(written);
+            }
+            return Ok(true);
+        }
+        self.eof_checked = true;
+        Ok(false)
+    }
+}
+
 /// Streaming Kubernetes watch returned by [`crate::RemoteClient::watch`].
 ///
 /// Incrementally decodes either length-delimited `k8s\0` Protobuf watch frames
 /// (`application/vnd.kubernetes.protobuf;stream=watch`) via
 /// [`rk_wire::ProtoWatchDecoder`] or JSON frames
 /// (`application/json;stream=watch` / `application/json`) via
-/// [`rk_wire::JsonWatchDecoder`], preserving `ADDED`, `MODIFIED`, `DELETED`,
-/// `BOOKMARK` (including KEP-3157 `k8s.io/initial-events-end: "true"`), and
-/// `ERROR` (`meta/v1.Status`, e.g. `410 Expired`).
+/// [`rk_wire::JsonWatchDecoder`], transparently decompressing streaming
+/// `Content-Encoding: zstd` and `gzip` bodies chunk-by-chunk, preserving
+/// `ADDED`, `MODIFIED`, `DELETED`, `BOOKMARK` (including KEP-3157
+/// `k8s.io/initial-events-end: "true"`), and `ERROR` (`meta/v1.Status`, e.g.
+/// `410 Expired`).
 pub struct RemoteWatch {
     body: Incoming,
     decoder: Box<WatchDecoder>,
+    decompressor: Option<Box<WatchDecompressState>>,
     idle_timeout: Option<Duration>,
     idle_sleep: Option<Pin<Box<Sleep>>>,
     stream_eof: bool,
@@ -90,6 +162,7 @@ impl fmt::Debug for RemoteWatch {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("RemoteWatch")
             .field("format", &self.decoder.format())
+            .field("compressed", &self.decompressor.is_some())
             .field("idle_timeout", &self.idle_timeout)
             .field("stream_eof", &self.stream_eof)
             .field("finished", &self.finished)
@@ -101,14 +174,18 @@ impl RemoteWatch {
     pub(crate) fn new(
         body: Incoming,
         format: ContentFormat,
+        encoding: ResponseEncoding,
         max_frame_bytes: usize,
         idle_timeout: Option<Duration>,
     ) -> Result<Self, ClientError> {
         let decoder = WatchDecoder::new(format, max_frame_bytes)?;
+        let decompressor =
+            StreamDecompressor::new(encoding)?.map(|d| Box::new(WatchDecompressState::new(d)));
         let idle_sleep = idle_timeout.map(|d| Box::pin(tokio::time::sleep(d)));
         Ok(Self {
             body,
             decoder: Box::new(decoder),
+            decompressor,
             idle_timeout,
             idle_sleep,
             stream_eof: false,
@@ -129,9 +206,15 @@ impl RemoteWatch {
         }
     }
 
+    fn decompressor_drained(&self) -> bool {
+        self.decompressor
+            .as_ref()
+            .is_none_or(|d| !d.has_pending_work() && d.eof_checked)
+    }
+
     fn poll_buffered(&mut self) -> Option<Result<ClientWatchEvent<RawObject>, ClientError>> {
         let format = self.decoder.format();
-        if !self.stream_eof {
+        if !self.stream_eof || !self.decompressor_drained() {
             return match self.decoder.next_frame() {
                 Ok(Some(frame)) => Some(convert_watch_frame(frame, format)),
                 Ok(None) => None,
@@ -142,8 +225,8 @@ impl RemoteWatch {
             };
         }
 
-        // Underlying HTTP body reached EOF: flush any final complete JSON frame
-        // or detect a truncated trailing frame.
+        // Underlying HTTP body (and any streaming decompressor) reached EOF:
+        // flush any final complete JSON frame or detect a truncated trailing frame.
         match &mut *self.decoder {
             WatchDecoder::Json(d) => match d.finish() {
                 Ok(Some(frame)) => Some(convert_watch_frame(frame, ContentFormat::Json)),
@@ -191,12 +274,43 @@ impl WatchStream for RemoteWatch {
                 return Poll::Ready(None);
             }
 
+            if let Some(decomp) = this.decompressor.as_mut() {
+                if decomp.has_pending_work() {
+                    match decomp.step_into(&mut this.decoder) {
+                        Ok(true) => continue,
+                        Ok(false) => {
+                            if decomp.has_pending_work() {
+                                continue;
+                            }
+                        }
+                        Err(e) => {
+                            this.finished = true;
+                            return Poll::Ready(Some(Err(e)));
+                        }
+                    }
+                }
+                if this.stream_eof && !decomp.eof_checked {
+                    match decomp.finish_into(&mut this.decoder) {
+                        Ok(_) => continue,
+                        Err(e) => {
+                            this.finished = true;
+                            return Poll::Ready(Some(Err(e)));
+                        }
+                    }
+                }
+            }
+
             match Pin::new(&mut this.body).poll_frame(cx) {
                 Poll::Ready(Some(Ok(frame))) => {
                     this.reset_idle_timer();
                     if let Ok(data) = frame.into_data() {
                         if !data.is_empty() {
-                            this.decoder.push(&data);
+                            if let Some(decomp) = this.decompressor.as_mut() {
+                                decomp.pending_in = data;
+                                decomp.pending_pos = 0;
+                            } else {
+                                this.decoder.push(&data);
+                            }
                         }
                     }
                 }

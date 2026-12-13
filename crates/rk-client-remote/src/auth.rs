@@ -8,7 +8,7 @@ use std::sync::RwLock;
 use std::time::Instant;
 
 use http::HeaderMap;
-use http::header::{ACCEPT, AUTHORIZATION, HeaderName, HeaderValue, USER_AGENT};
+use http::header::{ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, HeaderName, HeaderValue, USER_AGENT};
 use rk_client_api::{ClientError, Identity, RequestContext};
 use zeroize::Zeroizing;
 
@@ -232,8 +232,9 @@ fn insert_user_agent(headers: &mut HeaderMap, ua: &str) -> Result<(), ClientErro
     Ok(())
 }
 
-/// Applies Kubernetes standard request headers (`Accept`, `User-Agent`,
-/// `Audit-ID`, `traceparent`, `Authorization`, and `Impersonate-*`).
+/// Applies Kubernetes standard request headers (`Accept`, `Accept-Encoding`,
+/// `User-Agent`, `Audit-ID`, `traceparent`, `Authorization`, and
+/// `Impersonate-*`).
 pub(crate) fn apply_request_headers(
     headers: &mut HeaderMap,
     accept: &'static str,
@@ -243,6 +244,7 @@ pub(crate) fn apply_request_headers(
     auth_header: Option<HeaderValue>,
 ) -> Result<(), ClientError> {
     headers.insert(ACCEPT, HeaderValue::from_static(accept));
+    headers.insert(ACCEPT_ENCODING, HeaderValue::from_static("zstd, gzip"));
 
     if !ctx.user_agent.is_empty() {
         insert_user_agent(headers, &ctx.user_agent)?;

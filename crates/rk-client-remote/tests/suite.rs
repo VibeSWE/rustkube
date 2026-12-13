@@ -23,7 +23,10 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use bytes::Bytes;
-use http::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, ETAG, IF_NONE_MATCH, RETRY_AFTER, USER_AGENT};
+use http::header::{
+    ACCEPT, ACCEPT_ENCODING, AUTHORIZATION, CONTENT_ENCODING, CONTENT_TYPE, ETAG, IF_NONE_MATCH,
+    RETRY_AFTER, USER_AGENT,
+};
 use http::{HeaderMap, Method, Request, Response, StatusCode, Version};
 use http_body_util::{BodyExt as _, Full};
 use hyper::body::{Frame, Incoming};
@@ -4145,4 +4148,430 @@ async fn metadata_list_and_watch_protobuf() {
 #[tokio::test]
 async fn metadata_list_and_watch_json() {
     Box::pin(run_metadata_list_and_watch_test(WirePreference::JsonOnly)).await;
+}
+
+#[tokio::test]
+async fn compression_advertises_accept_encoding_and_never_compresses_request_bodies() {
+    type SeenHeaders = Vec<(String, Option<String>, Option<String>)>;
+    let seen_headers: Arc<Mutex<SeenHeaders>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_clone = Arc::clone(&seen_headers);
+    let handler: HandlerFn = Arc::new(move |req: ObservedRequest| {
+        let ae = req
+            .headers
+            .get(ACCEPT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        let ce = req
+            .headers
+            .get(CONTENT_ENCODING)
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+        seen_clone
+            .lock()
+            .unwrap()
+            .push((req.method.as_str().to_owned(), ae, ce));
+        let fmt = negotiate_wire_format(&req.headers);
+        if req.query.contains("watch=true") {
+            let (tx, rx) = mpsc::channel(4);
+            tokio::spawn(async move {
+                let mut buf = Vec::new();
+                let pod = make_pod("default", "w-hdr", "Running", "1");
+                match fmt {
+                    ContentFormat::Protobuf => {
+                        write_proto_event(EventType::Added, &pod, &mut buf).unwrap();
+                    }
+                    ContentFormat::Json | ContentFormat::Cbor => {
+                        write_json_event(EventType::Added, &pod, &mut buf).unwrap();
+                    }
+                }
+                drop(tx.send(Ok(Frame::data(Bytes::from(buf)))).await);
+            });
+            return Response::builder()
+                .status(StatusCode::OK)
+                .header(
+                    CONTENT_TYPE,
+                    if fmt == ContentFormat::Protobuf {
+                        "application/vnd.kubernetes.protobuf;stream=watch"
+                    } else {
+                        "application/json;stream=watch"
+                    },
+                )
+                .body(streaming_body(rx))
+                .unwrap();
+        }
+        respond_msg(
+            StatusCode::OK,
+            fmt,
+            &make_pod("default", "echo-pod", "Running", "1"),
+        )
+    });
+
+    let server = MockK8sServer::start(handler).await;
+    let client = RemoteClient::from_config(
+        RemoteClientConfig::new(server.url())
+            .unwrap()
+            .with_ca_pem(server.ca.cert_pem().as_bytes()),
+    )
+    .unwrap();
+    let ctx = RequestContext::new(Identity::kube_controller_manager());
+    let col = CollectionRef::namespaced(GroupVersionResource::core_v1("pods"), "default");
+
+    let _: PodObj = client
+        .get_typed(
+            &ctx,
+            NamespaceScope::namespaced("default"),
+            "echo-pod",
+            &GetOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    let big_pod = PodObj(make_pod(
+        "default",
+        "created-pod",
+        &"Running".repeat(500),
+        "1",
+    ));
+    let _ = client
+        .create_typed(&ctx, &big_pod, &CreateOptions::default())
+        .await
+        .unwrap();
+
+    let mut w = client
+        .watch(&ctx, &col, &WatchOptions::default())
+        .await
+        .unwrap();
+    assert!(w.next_event().await.unwrap().is_ok());
+
+    let log = seen_headers.lock().unwrap();
+    assert_eq!(log.len(), 3);
+    for (method, ae, ce) in log.iter() {
+        assert_eq!(
+            ae.as_deref(),
+            Some("zstd, gzip"),
+            "{method} must advertise Accept-Encoding: zstd, gzip"
+        );
+        assert!(
+            ce.is_none(),
+            "{method} must NOT compress outgoing request bodies by default (K8s compat)"
+        );
+    }
+}
+
+#[tokio::test]
+async fn unary_zstd_and_gzip_success_error_and_zip_bomb_rejection() {
+    use std::io::Write as _;
+
+    for enc in ["zstd", "gzip"] {
+        for pref in [WirePreference::JsonOnly, WirePreference::ProtobufPreferred] {
+            let enc_owned = enc.to_owned();
+            let handler: HandlerFn = Arc::new(move |req: ObservedRequest| {
+                let fmt = negotiate_wire_format(&req.headers);
+                let (status, raw) = if req.path.ends_with("/not-found") {
+                    let st = Status::not_found(GroupResource::new("", "pods"), "not-found");
+                    let body = EncodedBody::from_status(&st, fmt).unwrap();
+                    (StatusCode::NOT_FOUND, body)
+                } else if req.path.ends_with("/zip-bomb") {
+                    let huge = vec![b'X'; 512 * 1024];
+                    (StatusCode::OK, EncodedBody::new(fmt, huge))
+                } else {
+                    let pod = make_pod("default", "compressed-pod", &"Running-".repeat(200), "42");
+                    let body = encode_kube_message(&pod, fmt).unwrap();
+                    (StatusCode::OK, body)
+                };
+                let compressed = if enc_owned == "zstd" {
+                    zstd::bulk::compress(raw.as_slice(), 3).unwrap()
+                } else {
+                    let mut g =
+                        flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+                    g.write_all(raw.as_slice()).unwrap();
+                    g.finish().unwrap()
+                };
+                Response::builder()
+                    .status(status)
+                    .header(CONTENT_TYPE, raw.format.content_type())
+                    .header(CONTENT_ENCODING, enc_owned.as_str())
+                    .body(full_body(Bytes::from(compressed)))
+                    .unwrap()
+            });
+
+            let server = MockK8sServer::start(handler).await;
+            let mut cfg = RemoteClientConfig::new(server.url())
+                .unwrap()
+                .with_ca_pem(server.ca.cert_pem().as_bytes())
+                .with_wire_format(pref);
+            cfg.max_response_bytes = 64 * 1024;
+            let client = RemoteClient::from_config(cfg).unwrap();
+            let ctx = RequestContext::new(Identity::kube_controller_manager());
+
+            // 1. Compressed 200 OK unary response round-trips cleanly.
+            let got: PodObj = client
+                .get_typed(
+                    &ctx,
+                    NamespaceScope::namespaced("default"),
+                    "compressed-pod",
+                    &GetOptions::default(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(got.0.metadata.name, "compressed-pod");
+            assert_eq!(got.0.metadata.resource_version, "42");
+            assert_eq!(got.0.status.phase, "Running-".repeat(200));
+
+            // 2. Compressed 404 NotFound Status error response decompresses cleanly.
+            let err = client
+                .get(
+                    &ctx,
+                    &ObjectRef::namespaced(
+                        GroupVersionResource::core_v1("pods"),
+                        "default",
+                        "not-found",
+                    ),
+                    &GetOptions::default(),
+                )
+                .await
+                .expect_err("expected 404");
+            assert!(err.is_not_found(), "enc={enc} pref={pref:?}: {err}");
+
+            // 3. Zip bomb (tiny compressed body -> 512 KiB > 64 KiB cap) is rejected cleanly.
+            let bomb_err = client
+                .get(
+                    &ctx,
+                    &ObjectRef::namespaced(
+                        GroupVersionResource::core_v1("pods"),
+                        "default",
+                        "zip-bomb",
+                    ),
+                    &GetOptions::default(),
+                )
+                .await
+                .expect_err("zip bomb must be rejected");
+            assert_eq!(
+                bomb_err.kind(),
+                ClientErrorKind::Codec,
+                "enc={enc} pref={pref:?}: {bomb_err}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+async fn streaming_watch_zstd_and_gzip_incremental_flush_split_chunks_and_bounds() {
+    use std::io::Write as _;
+
+    for enc in ["zstd", "gzip"] {
+        for pref in [WirePreference::JsonOnly, WirePreference::ProtobufPreferred] {
+            let enc_owned = enc.to_owned();
+            let gate = Arc::new(tokio::sync::Notify::new());
+            let gate_srv = Arc::clone(&gate);
+
+            let handler: HandlerFn = Arc::new(move |req: ObservedRequest| {
+                let fmt = negotiate_wire_format(&req.headers);
+                let enc_name = enc_owned.clone();
+                let gate_task = Arc::clone(&gate_srv);
+                let (tx, rx) = mpsc::channel(32);
+
+                tokio::spawn(async move {
+                    let encode_ev = |name: &str, rv: &str| {
+                        let pod = make_pod("default", name, &"Running-state-".repeat(40), rv);
+                        let mut raw = Vec::new();
+                        match fmt {
+                            ContentFormat::Protobuf => {
+                                write_proto_event(EventType::Added, &pod, &mut raw).unwrap();
+                            }
+                            ContentFormat::Json | ContentFormat::Cbor => {
+                                write_json_event(EventType::Added, &pod, &mut raw).unwrap();
+                            }
+                        }
+                        raw
+                    };
+
+                    if enc_name == "zstd" {
+                        let mut z = zstd::stream::write::Encoder::new(Vec::new(), 1).unwrap();
+                        z.window_log(16).unwrap();
+
+                        // Event 1: flush immediately, split into tiny 7-byte chunks!
+                        z.write_all(&encode_ev("ev-1", "10")).unwrap();
+                        z.flush().unwrap();
+                        let c1 = std::mem::take(z.get_mut());
+                        for piece in c1.chunks(7) {
+                            drop(
+                                tx.send(Ok(Frame::data(Bytes::copy_from_slice(piece))))
+                                    .await,
+                            );
+                        }
+
+                        // Wait until client proves it ALREADY decoded event 1 before event 2 or EOF!
+                        gate_task.notified().await;
+
+                        // Event 2 + clean zstd frame epilogue.
+                        z.write_all(&encode_ev("ev-2", "11")).unwrap();
+                        let c2 = z.finish().unwrap();
+                        drop(tx.send(Ok(Frame::data(Bytes::from(c2)))).await);
+                    } else {
+                        let mut g =
+                            flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+
+                        // Event 1: Z_SYNC_FLUSH immediately, split into 3-byte chunks (splits 10-byte gzip header!).
+                        g.write_all(&encode_ev("ev-1", "10")).unwrap();
+                        g.flush().unwrap();
+                        let c1 = std::mem::take(g.get_mut());
+                        for piece in c1.chunks(3) {
+                            drop(
+                                tx.send(Ok(Frame::data(Bytes::copy_from_slice(piece))))
+                                    .await,
+                            );
+                        }
+
+                        // Wait until client proves it ALREADY decoded event 1 before event 2 or EOF!
+                        gate_task.notified().await;
+
+                        // Event 2 + clean gzip CRC32/ISIZE trailer.
+                        g.write_all(&encode_ev("ev-2", "11")).unwrap();
+                        let c2 = g.finish().unwrap();
+                        drop(tx.send(Ok(Frame::data(Bytes::from(c2)))).await);
+                    }
+                });
+
+                Response::builder()
+                    .status(StatusCode::OK)
+                    .header(
+                        CONTENT_TYPE,
+                        if fmt == ContentFormat::Protobuf {
+                            "application/vnd.kubernetes.protobuf;stream=watch"
+                        } else {
+                            "application/json;stream=watch"
+                        },
+                    )
+                    .header(CONTENT_ENCODING, enc_owned.as_str())
+                    .body(streaming_body(rx))
+                    .unwrap()
+            });
+
+            let server = MockK8sServer::start(handler).await;
+            let client = RemoteClient::from_config(
+                RemoteClientConfig::new(server.url())
+                    .unwrap()
+                    .with_ca_pem(server.ca.cert_pem().as_bytes())
+                    .with_wire_format(pref),
+            )
+            .unwrap();
+            let ctx = RequestContext::new(Identity::kube_controller_manager());
+            let mut watch = client
+                .watch_typed::<PodObj>(
+                    &ctx,
+                    NamespaceScope::namespaced("default"),
+                    &WatchOptions::default(),
+                )
+                .await
+                .unwrap();
+
+            // Event 1 MUST arrive while server is blocked on `gate` (proves incremental decompression without EOF!).
+            let ev1 = tokio::time::timeout(Duration::from_secs(3), watch.next_event())
+                .await
+                .expect("event 1 must arrive immediately without waiting for EOF")
+                .unwrap()
+                .unwrap();
+            match ev1 {
+                ClientWatchEvent::Added(p) => assert_eq!(p.0.metadata.name, "ev-1"),
+                other => panic!("unexpected ev1 ({enc} {pref:?}): {other:?}"),
+            }
+
+            // Now release event 2 + EOF trailer.
+            gate.notify_one();
+
+            let ev2 = watch.next_event().await.unwrap().unwrap();
+            match ev2 {
+                ClientWatchEvent::Added(p) => assert_eq!(p.0.metadata.name, "ev-2"),
+                other => panic!("unexpected ev2 ({enc} {pref:?}): {other:?}"),
+            }
+            assert!(
+                watch.next_event().await.is_none(),
+                "clean compressed watch EOF ({enc} {pref:?})"
+            );
+        }
+
+        // Watch zip-bomb rejection + truncated stream rejection.
+        let enc_bomb = enc.to_owned();
+        let bomb_handler: HandlerFn = Arc::new(move |req: ObservedRequest| {
+            let truncated = req.query.contains("resourceVersion=999");
+            let payload = if truncated {
+                // Valid start of compressed stream, abruptly truncated before epilogue/trailer.
+                if enc_bomb == "zstd" {
+                    let full =
+                        zstd::bulk::compress(b"{\"type\":\"ADDED\",\"object\":{}}\n", 1).unwrap();
+                    full[..full.len().saturating_sub(3)].to_vec()
+                } else {
+                    let mut g =
+                        flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::fast());
+                    g.write_all(b"{\"type\":\"ADDED\",\"object\":{}}\n")
+                        .unwrap();
+                    let full = g.finish().unwrap();
+                    full[..full.len().saturating_sub(4)].to_vec()
+                }
+            } else {
+                // Giant single incomplete JSON frame (512 KiB > 32 KiB max_watch_frame_bytes).
+                let mut huge = b"{\"type\":\"ADDED\",\"object\":{\"data\":\"".to_vec();
+                huge.extend(std::iter::repeat_n(b'Z', 512 * 1024));
+                if enc_bomb == "zstd" {
+                    zstd::bulk::compress(&huge, 3).unwrap()
+                } else {
+                    let mut g =
+                        flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::best());
+                    g.write_all(&huge).unwrap();
+                    g.finish().unwrap()
+                }
+            };
+            Response::builder()
+                .status(StatusCode::OK)
+                .header(CONTENT_TYPE, "application/json;stream=watch")
+                .header(CONTENT_ENCODING, enc_bomb.as_str())
+                .body(full_body(Bytes::from(payload)))
+                .unwrap()
+        });
+
+        let server_b = MockK8sServer::start(bomb_handler).await;
+        let mut cfg_b = RemoteClientConfig::new(server_b.url())
+            .unwrap()
+            .with_ca_pem(server_b.ca.cert_pem().as_bytes())
+            .with_wire_format(WirePreference::JsonOnly);
+        cfg_b.max_watch_frame_bytes = 32 * 1024;
+        let client_b = RemoteClient::from_config(cfg_b).unwrap();
+        let ctx = RequestContext::new(Identity::kube_controller_manager());
+        let col = CollectionRef::namespaced(GroupVersionResource::core_v1("pods"), "default");
+
+        let mut bomb_watch = client_b
+            .watch(&ctx, &col, &WatchOptions::default())
+            .await
+            .unwrap();
+        let bomb_err = bomb_watch
+            .next_event()
+            .await
+            .expect("zip bomb watch must error")
+            .expect_err("must be Err");
+        assert_eq!(
+            bomb_err.kind(),
+            ClientErrorKind::Codec,
+            "{enc} watch zip bomb must fail with Codec: {bomb_err}"
+        );
+
+        let mut trunc_watch = client_b
+            .watch(&ctx, &col, &WatchOptions::from_resource_version("999"))
+            .await
+            .unwrap();
+        // Either the truncated first event or the EOF check must fail with Codec.
+        let mut saw_err = None;
+        while let Some(res) = trunc_watch.next_event().await {
+            if let Err(e) = res {
+                saw_err = Some(e);
+                break;
+            }
+        }
+        let trunc_err = saw_err.expect("truncated compressed watch stream must fail with Codec");
+        assert_eq!(
+            trunc_err.kind(),
+            ClientErrorKind::Codec,
+            "{enc} truncated watch must fail with Codec: {trunc_err}"
+        );
+    }
 }
