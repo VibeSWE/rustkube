@@ -407,7 +407,9 @@ where
     async fn claim_replica_sets(&self, d: &Deployment) -> Result<Vec<RsRef>, ControllerError> {
         let selector = d.spec.selector.as_deref();
         let listed = self.rs_lister.list_namespace(&d.metadata.namespace);
-        let mut out = Vec::with_capacity(listed.len());
+        // Most ReplicaSets in a large namespace can belong to other
+        // Deployments. Bound the initial reservation for the owned subset.
+        let mut out = Vec::with_capacity(listed.len().min(64));
         let mut checked = false;
         for rs in listed {
             let matches = selector_matches(selector, rs.metadata.labels_or_empty());

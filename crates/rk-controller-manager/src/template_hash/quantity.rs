@@ -26,11 +26,7 @@ const DECIMAL_EXPONENT: &str = "DecimalExponent";
 /// `resource.Nano` (`-9`): the finest scale `ParseQuantity` keeps.
 const NANO: i32 = -9;
 /// `maxInt64Factors`.
-const MAX_INT64_FACTORS: i64 = 18;
-/// Stack buffer capacity for the `int64Amount` fast path (`precision >= 0`
-/// guarantees `num.len() + denom.len() <= MAX_INT64_FACTORS`).
-const MAX_FAST_DIGITS: usize = 18;
-const _: () = assert!(MAX_FAST_DIGITS == 18);
+const MAX_INT64_FACTORS: usize = 18;
 /// Bound on the decimal shifts the slow path may materialise (canonical
 /// quantities need at most a few dozen; anything larger is rejected by the
 /// API server long before it reaches a template).
@@ -249,21 +245,20 @@ pub(super) fn parse(text: &str) -> Option<GoQuantity<'_>> {
             (-1, 0, 1)
         }
     } else {
-        (MAX_INT64_FACTORS - digits, exponent, 1)
+        (i64::try_from(MAX_INT64_FACTORS).ok()? - digits, exponent, 1)
     };
 
     if precision >= 0 {
         scale = scale.wrapping_sub(i32::try_from(denom.len()).ok()?);
         if scale >= NANO {
             let total = num.len() + denom.len();
-            let mut buf = [0_u8; MAX_FAST_DIGITS];
+            // Non-negative precision bounds the combined digits to the
+            // int64 fast path. Keep both slices in that same stack buffer.
+            let mut buf = [0_u8; MAX_INT64_FACTORS];
             if let Some(dst) = buf.get_mut(..total) {
-                if let Some(a) = dst.get_mut(..num.len()) {
-                    a.copy_from_slice(num.as_bytes());
-                }
-                if let Some(b) = dst.get_mut(num.len()..) {
-                    b.copy_from_slice(denom.as_bytes());
-                }
+                let (whole, fraction) = dst.split_at_mut_checked(num.len())?;
+                whole.copy_from_slice(num.as_bytes());
+                fraction.copy_from_slice(denom.as_bytes());
                 let shifted = core::str::from_utf8(dst).ok()?;
                 let v = go_parse_i64(shifted)?;
                 if let Some(result) = v.checked_mul(mantissa) {
