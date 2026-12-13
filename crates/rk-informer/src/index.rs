@@ -15,7 +15,8 @@ use rk_meta_soa::{
 };
 
 use crate::error::InformerError;
-use crate::key::ObjectKey;
+use crate::events::InformerEvent;
+use crate::key::{ObjectKey, canonical_meta_ns};
 
 /// Built-in secondary index name for owner reference UIDs (`metadata.ownerReferences[*].uid`).
 pub const INDEX_BY_OWNER_UID: &str = "owner_uid";
@@ -305,6 +306,10 @@ fn remove_from_reverse(reverse: &mut SnapshotReverseIndex, key: &ObjectKey, vals
 /// Minimum symbol growth / removals before triggering an epoch mark-and-sweep pass.
 const SWEEP_EVERY: usize = 1024;
 
+/// Minimum peak row count before a >4x contraction on relist triggers a full
+/// `HotMetaTable` / `SymbolTable` rebuild to release excess capacity.
+const REBUILD_SHRINK_MIN_PEAK: usize = 256;
+
 /// Single-type `rk-meta-soa` metadata index for Bloom-accelerated label selection
 /// with bounded epoch-swept symbol reclamation.
 pub(crate) struct SoaMetaIndex {
@@ -312,6 +317,8 @@ pub(crate) struct SoaMetaIndex {
     table: HotMetaTable,
     sweep_at: usize,
     removals_since_sweep: usize,
+    // A sweep reclaims symbols but retains the table's row capacity.
+    peak_before_removal: usize,
 }
 
 impl SoaMetaIndex {
@@ -323,6 +330,7 @@ impl SoaMetaIndex {
             table: HotMetaTable::new(),
             sweep_at,
             removals_since_sweep: 0,
+            peak_before_removal: 0,
         }
     }
 
@@ -332,6 +340,11 @@ impl SoaMetaIndex {
     const STACK_LABELS: usize = 8;
 
     pub(crate) fn upsert_meta(&mut self, ns: &str, name: &str, meta: &rk_api_meta::ObjectMeta) {
+        self.upsert_meta_no_sweep(ns, name, meta);
+        self.maybe_sweep();
+    }
+
+    fn upsert_meta_no_sweep(&mut self, ns: &str, name: &str, meta: &rk_api_meta::ObjectMeta) {
         let mut buf: [(&str, &str); Self::STACK_LABELS] = [("", ""); Self::STACK_LABELS];
         match meta.labels.as_ref() {
             Some(labels) if labels.len() <= Self::STACK_LABELS => {
@@ -339,20 +352,20 @@ impl SoaMetaIndex {
                     *slot = (k.as_str(), v.as_str());
                 }
                 let filled = buf.get(..labels.len()).unwrap_or(&[]);
-                self.upsert_meta_with_labels(ns, name, meta, filled);
+                self.upsert_meta_with_labels_no_sweep(ns, name, meta, filled);
             }
             Some(labels) => {
                 let owned: Vec<(&str, &str)> = labels
                     .iter()
                     .map(|(k, v)| (k.as_str(), v.as_str()))
                     .collect();
-                self.upsert_meta_with_labels(ns, name, meta, &owned);
+                self.upsert_meta_with_labels_no_sweep(ns, name, meta, &owned);
             }
-            None => self.upsert_meta_with_labels(ns, name, meta, &[]),
+            None => self.upsert_meta_with_labels_no_sweep(ns, name, meta, &[]),
         }
     }
 
-    fn upsert_meta_with_labels(
+    fn upsert_meta_with_labels_no_sweep(
         &mut self,
         ns: &str,
         name: &str,
@@ -380,12 +393,77 @@ impl SoaMetaIndex {
             payload_ref: 0,
         };
         let _ = self.table.upsert(&mut self.syms, &soa);
-        self.maybe_sweep();
     }
 
     pub(crate) fn remove_meta(&mut self, ns: &str, name: &str) {
+        if self.remove_meta_no_sweep(ns, name) {
+            self.maybe_sweep();
+        }
+    }
+
+    fn remove_meta_no_sweep(&mut self, ns: &str, name: &str) -> bool {
+        let before = self.table.len();
         if self.table.remove(&self.syms, 0, ns, name).is_some() {
+            self.peak_before_removal = self.peak_before_removal.max(before);
             self.removals_since_sweep = self.removals_since_sweep.saturating_add(1);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Returns `true` when rebuilding from scratch is preferable to applying
+    /// relist deltas incrementally (a large cache shrank by >4x, or an emptied
+    /// table still retains dead symbols/capacity from earlier churn).
+    #[inline]
+    pub(crate) fn should_rebuild_on_relist(&self, next_len: usize) -> bool {
+        let prev_len = self.table.len();
+        // Count successive small contractions as well as one large drop.
+        let peak = prev_len.max(self.peak_before_removal);
+        (peak >= REBUILD_SHRINK_MIN_PEAK && next_len.saturating_mul(4) < peak)
+            || (prev_len == 0 && (self.syms.len() > 1 || self.removals_since_sweep > 0))
+    }
+
+    /// Applies exact relist deltas incrementally to the existing `HotMetaTable`
+    /// and `SymbolTable`, avoiding full teardown and reallocation on steady-state
+    /// `410 Gone` relists.
+    ///
+    /// Deletions run before installs: in relist deltas a key never appears as an
+    /// install followed by a delete (same-key UID replacements already emit
+    /// `Deleted(old)` then `Added(new)`, and absent-key deletes are disjoint from
+    /// installs), so freeing removed rows first prevents transient capacity
+    /// doubling on high-turnover relists.
+    pub(crate) fn apply_relist_deltas<T: ResourceObject>(&mut self, deltas: &[InformerEvent<T>]) {
+        let started_empty = self.table.is_empty();
+        let mut had_deletes = false;
+        for ev in deltas {
+            if let InformerEvent::Deleted(obj) = ev {
+                let meta = obj.metadata();
+                let ns = canonical_meta_ns(meta, T::is_namespaced());
+                if self.remove_meta_no_sweep(ns, meta.name.as_str()) {
+                    had_deletes = true;
+                }
+            }
+        }
+        if had_deletes {
+            if self.table.is_empty() {
+                self.sweep_now();
+            } else {
+                self.maybe_sweep();
+            }
+        }
+        for ev in deltas {
+            let obj = match ev {
+                InformerEvent::Added(obj) | InformerEvent::Modified { new: obj, .. } => obj,
+                InformerEvent::Deleted(_) | InformerEvent::Resync(_) => continue,
+            };
+            let meta = obj.metadata();
+            let ns = canonical_meta_ns(meta, T::is_namespaced());
+            self.upsert_meta_no_sweep(ns, meta.name.as_str(), meta);
+        }
+        if started_empty {
+            self.sweep_at = self.syms.len().saturating_add(SWEEP_EVERY);
+        } else {
             self.maybe_sweep();
         }
     }
@@ -396,9 +474,10 @@ impl SoaMetaIndex {
     ) {
         self.syms = SymbolTable::new();
         self.table = HotMetaTable::new();
+        self.peak_before_removal = 0;
         self.removals_since_sweep = 0;
         for (namespace, name, obj) in items {
-            self.upsert_meta(namespace, name, obj.metadata());
+            self.upsert_meta_no_sweep(namespace, name, obj.metadata());
         }
         self.sweep_at = self.syms.len().saturating_add(SWEEP_EVERY);
     }
@@ -440,6 +519,10 @@ impl SoaMetaIndex {
         if self.syms.len() < self.sweep_at && self.removals_since_sweep < row_threshold {
             return;
         }
+        self.sweep_now();
+    }
+
+    fn sweep_now(&mut self) {
         self.syms.advance_epoch();
         self.table.mark_symbols(&mut self.syms);
         let _ = self.syms.sweep();
