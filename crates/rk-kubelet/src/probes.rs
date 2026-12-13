@@ -10,7 +10,8 @@
 //! One probe worker task per `(container id, probe kind)`, started with the
 //! container and aborted when it stops, honouring `initialDelaySeconds`,
 //! `periodSeconds`, `timeoutSeconds`, `successThreshold` and
-//! `failureThreshold`. `startupProbe` gates liveness and readiness until it
+//! `failureThreshold`. While unready, a container gets a bounded set of
+//! earlier readiness checks. `startupProbe` gates liveness and readiness until it
 //! succeeds. Results live in [`ProbeManager`]; transitions and failures are
 //! pushed as [`ProbeEvent`]s so the pod worker re-syncs immediately.
 
@@ -27,7 +28,7 @@ use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
 use rustls::{ClientConfig, DigitallySignedStruct, SignatureScheme};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 use tokio::task::JoinHandle;
 
 use crate::runtime::PodRuntime;
@@ -1094,6 +1095,11 @@ impl ProbeManager {
             (ProbeKind::Readiness, container.readiness_probe.as_deref()),
         ];
         let has_startup = container.startup_probe.is_some();
+        // A single readiness worker can be asleep when startup succeeds.
+        // Notify stores the permit even if success races the wait below.
+        let startup_ready =
+            (has_startup && !target.seed_started && container.readiness_probe.is_some())
+                .then(|| Arc::new(Notify::new()));
         let mut slots: ProbeSlots = [None; 3];
         let mut any_probe = false;
         for (kind, p) in &probes {
@@ -1133,6 +1139,7 @@ impl ProbeManager {
                 timing,
                 handler,
                 has_startup,
+                startup_ready: startup_ready.clone(),
             };
             handles.push(tokio::spawn(w.run()));
         }
@@ -1181,6 +1188,33 @@ struct Worker<R> {
     timing: ProbeTiming,
     handler: ResolvedHandler,
     has_startup: bool,
+    startup_ready: Option<Arc<Notify>>,
+}
+
+/// After a failed readiness probe, check for a newly listening server
+/// without waiting a full period. Bound extra work for a persistently
+/// unhealthy container and keep the original next regular check on time.
+#[derive(Default)]
+struct ReadinessRetries {
+    regular: Option<tokio::time::Instant>,
+    attempt: usize,
+}
+
+impl ReadinessRetries {
+    fn delay(&mut self, period: Duration) -> Duration {
+        const RETRY_MS: [u64; 4] = [100, 200, 400, 800];
+        let now = tokio::time::Instant::now();
+        let regular = *self.regular.get_or_insert(now + period);
+        if now >= regular {
+            return period;
+        }
+        let remaining = regular - now;
+        let Some(&ms) = RETRY_MS.get(self.attempt) else {
+            return remaining;
+        };
+        self.attempt += 1;
+        remaining.min(Duration::from_millis(ms))
+    }
 }
 
 impl<R: PodRuntime> Worker<R> {
@@ -1243,11 +1277,28 @@ impl<R: PodRuntime> Worker<R> {
         }
         let (mut succ, mut fail) = (0u32, 0u32);
         let mut http_buf: Vec<u8> = Vec::new();
+        // Only accelerate initial readiness. Once Ready, even an application
+        // that repeatedly loses readiness keeps its configured probe cadence.
+        let mut retries = (self.kind == ProbeKind::Readiness && !self.target.seed_ready)
+            .then(ReadinessRetries::default);
         loop {
+            let mut delay = timing.period;
             let gated = self.kind != ProbeKind::Startup
                 && self.has_startup
                 && self.get(ProbeKind::Startup) != Some(true);
+            if gated && self.kind == ProbeKind::Readiness {
+                if let Some(started) = &self.startup_ready {
+                    started.notified().await;
+                    continue;
+                }
+            }
             if !gated {
+                // Keep reporting transitions, but avoid writing another
+                // Unhealthy event for each extra startup check.
+                let early = retries
+                    .as_ref()
+                    .and_then(|r| r.regular)
+                    .is_some_and(|due| tokio::time::Instant::now() < due);
                 let out = self
                     .handler
                     .run(
@@ -1276,8 +1327,8 @@ impl<R: PodRuntime> Worker<R> {
                 };
                 let transition = decided.is_some_and(|v| self.set(v));
                 let current = decided.or_else(|| self.get(self.kind)).unwrap_or(false);
-                if !out.ok || transition {
-                    let msg = if out.ok {
+                if (!out.ok && !early) || transition {
+                    let msg = if out.ok || early {
                         String::new()
                     } else {
                         format!("{} probe failed: {}", self.kind.label(), out.message)
@@ -1287,13 +1338,25 @@ impl<R: PodRuntime> Worker<R> {
                 // A succeeded startup probe never runs again; a failed
                 // liveness / startup probe holds until the container restarts.
                 if self.kind == ProbeKind::Startup && current {
+                    if let Some(started) = &self.startup_ready {
+                        started.notify_one();
+                    }
                     return;
+                }
+                // Preserve normal spacing between qualifying successes and
+                // between failures while a Ready container is still healthy.
+                if current {
+                    retries = None;
+                } else if !out.ok {
+                    if let Some(retries) = &mut retries {
+                        delay = retries.delay(timing.period);
+                    }
                 }
                 if self.kind != ProbeKind::Readiness && decided == Some(false) {
                     return;
                 }
             }
-            tokio::time::sleep(timing.period).await;
+            tokio::time::sleep(delay).await;
         }
     }
 }

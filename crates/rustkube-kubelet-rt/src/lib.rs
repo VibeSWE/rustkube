@@ -1,13 +1,12 @@
 //! Tier-3 adapter joining the `rk-kubelet` policy core (Tier 2) with the
 //! `rustkube-rt` container supervisor (Tier 3).
 //!
-//! [`RtPodRuntime`] implements [`PodRuntime`] over the blocking
-//! `rustkube_rt::client::Client` UDS protocol:
+//! [`RtPodRuntime`] implements [`PodRuntime`] over the `rustkube-rt` UDS protocol:
 //!
-//! * every request runs on `tokio::task::spawn_blocking` with a **pooled**
-//!   connection, so the deferred `StopContainer` / `StopSandbox` replies
-//!   (answered only once the exit is journaled) hold their own connection for
-//!   the whole grace period without serialising other calls;
+//! * deferred `StopContainer` / `StopSandbox` replies share a nonblocking
+//!   connection. Grace periods overlap without occupying blocking threads
+//!   or a separate supervisor connection per container. Other requests use
+//!   pooled blocking clients on `tokio::task::spawn_blocking`;
 //! * a dedicated, bounded-stack OS thread follows the journaled event stream
 //!   (`Snapshot` → `SubscribeEvents{head}`), maps container ids back to pod
 //!   UIDs and forwards [`RuntimeEvent`]s through a bounded channel; a lost
@@ -95,6 +94,7 @@ use rustkube_rt::ids::{ContainerId, PodUid};
 use tokio::sync::mpsc;
 
 pub mod composefs;
+mod stops;
 pub mod sysctl;
 pub use composefs::RootfsBackend;
 
@@ -882,6 +882,7 @@ struct Inner {
     cfg: RtRuntimeConfig,
     rootfs_backend: RootfsBackend,
     pool: Mutex<Vec<Client>>,
+    stops: stops::Stops,
     stop: AtomicBool,
     events_taken: AtomicBool,
     /// Effective in-place resource-update capability (initialized from
@@ -3302,6 +3303,7 @@ impl RtPodRuntime {
                 cfg,
                 rootfs_backend,
                 pool: Mutex::new(Vec::new()),
+                stops: stops::Stops::default(),
                 stop: AtomicBool::new(false),
                 events_taken: AtomicBool::new(false),
                 resource_update: AtomicBool::new(initial),
@@ -3451,32 +3453,6 @@ impl RtPodRuntime {
         })
         .await
     }
-
-    fn stop_sandbox_job(
-        pod: &str,
-        grace: Duration,
-    ) -> Result<impl FnOnce(&Inner) -> Result<()> + Send + 'static> {
-        let uid = pod_uid(pod)?;
-        Ok(move |i: &Inner| {
-            let r = i.call(grace.saturating_add(STOP_SLACK), |c| {
-                c.stop_sandbox(&uid, grace_ms(grace))
-            });
-            tolerate(r, io::ErrorKind::NotFound).map_err(|e| rt_err("stop sandbox", &e))
-        })
-    }
-
-    fn stop_container_job(
-        id: &str,
-        grace: Duration,
-    ) -> Result<impl FnOnce(&Inner) -> Result<()> + Send + 'static> {
-        let id = cid(id)?;
-        Ok(move |i: &Inner| {
-            let r = i.call(grace.saturating_add(STOP_SLACK), |c| {
-                c.stop_container(id, grace_ms(grace))
-            });
-            tolerate(r, io::ErrorKind::NotFound).map_err(|e| rt_err("stop container", &e))
-        })
-    }
 }
 
 impl Drop for RtPodRuntime {
@@ -3578,7 +3554,7 @@ impl PodRuntime for RtPodRuntime {
     }
 
     async fn stop_sandbox(&self, pod: &str, grace: Duration) -> Result<()> {
-        self.blocking(Self::stop_sandbox_job(pod, grace)?).await
+        self.inner.stop_sandbox(pod, grace, None).await
     }
 
     async fn remove_sandbox(&self, pod: &str) -> Result<()> {
@@ -3592,8 +3568,7 @@ impl PodRuntime for RtPodRuntime {
         grace: Duration,
         hold: TeardownHold,
     ) -> Result<()> {
-        self.blocking_held(hold, Self::stop_sandbox_job(pod, grace)?)
-            .await
+        self.inner.stop_sandbox(pod, grace, Some(hold)).await
     }
 
     /// Unmounts and deletes the overlay rootfs (upper layer included) of
@@ -3621,8 +3596,7 @@ impl PodRuntime for RtPodRuntime {
         grace: Duration,
         hold: TeardownHold,
     ) -> Result<()> {
-        self.blocking_held(hold, Self::stop_container_job(id, grace)?)
-            .await
+        self.inner.stop_container(id, grace, Some(hold)).await
     }
 
     async fn list_sandboxes(&self) -> Result<Vec<SandboxInfo>> {
@@ -3675,7 +3649,7 @@ impl PodRuntime for RtPodRuntime {
     }
 
     async fn stop_container(&self, id: &str, grace: Duration) -> Result<()> {
-        self.blocking(Self::stop_container_job(id, grace)?).await
+        self.inner.stop_container(id, grace, None).await
     }
 
     async fn remove_container(&self, id: &str) -> Result<()> {
@@ -6274,11 +6248,11 @@ mod tests {
     }
 
     /// R9 P1-2: dropping `remove_sandbox_held` / `stop_sandbox_held` while
-    /// the blocking `rustkube-rt` call is in flight never releases the
-    /// caller's hold (the orphan sweep's reap claim) before that call
-    /// exited: the hold lives inside the `spawn_blocking` job.
+    /// a runtime request is in flight never releases the caller's hold
+    /// (the orphan sweep's reap claim) before the runtime call exits,
+    /// whether a blocking job or the stop dispatcher owns it.
     #[tokio::test]
-    async fn dropped_held_removal_keeps_the_hold_until_the_blocking_call_exits() {
+    async fn dropped_held_removal_keeps_the_hold_until_the_runtime_call_exits() {
         use rustix::net::{AddressFamily, SocketAddrUnix, SocketFlags, SocketType};
         for op in ["remove", "stop"] {
             let dir = std::env::temp_dir().join(format!("rk-rt-hold-{op}-{}", std::process::id()));
@@ -6326,7 +6300,7 @@ mod tests {
                 assert_eq!(
                     Arc::strong_count(&probe),
                     2,
-                    "{op}: the abandoned blocking call still owns the hold"
+                    "{op}: the abandoned runtime call still owns the hold"
                 );
                 tokio::time::sleep(Duration::from_millis(40)).await;
             }

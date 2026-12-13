@@ -41,11 +41,12 @@ async fn startup_probe_gates_liveness_and_readiness() {
     let mut c = container("app");
     c.startup_probe = Some(exec_probe(&["startup"], 1, 10));
     c.liveness_probe = Some(exec_probe(&["live"], 1, 3));
-    c.readiness_probe = Some(exec_probe(&["ready"], 1, 3));
+    // A 10s readiness interval should not hide the startup success at 3s.
+    c.readiness_probe = Some(exec_probe(&["ready"], 10, 3));
     h.create_pod(&pod("web", vec![c]));
 
-    wait_until("Ready", Duration::from_secs(30), || {
-        ready(&h, "web").as_deref() == Some("True")
+    wait_until("probes after startup", Duration::from_secs(5), || {
+        ready(&h, "web").as_deref() == Some("True") && !h.ops_matching("exec app live").is_empty()
     })
     .await;
     let names = h.rt.op_names();
@@ -625,4 +626,125 @@ async fn http_and_tcp_probes_against_real_loopback_sockets() {
     assert!(h.has_event("Killing", "failed liveness probe, will be restarted"));
     h.kubelet.shutdown().await;
     http_task.abort();
+}
+
+#[tokio::test(start_paused = true)]
+async fn newly_started_pods_recover_before_the_first_regular_readiness_period() {
+    let h = Harness::start().await;
+    let names: Vec<_> = (0..24).map(|i| format!("app-{i}")).collect();
+    for name in &names {
+        let attempts = AtomicU32::new(0);
+        h.rt.script(
+            name,
+            ContainerScript::default().with_exec(move |_| {
+                // Simulate a server that is still opening its listener.
+                let failed = attempts.fetch_add(1, Ordering::SeqCst) < 2;
+                (Duration::ZERO, i32::from(failed), String::new())
+            }),
+        );
+        let mut c = container(name);
+        c.readiness_probe = Some(exec_probe(&["ready"], 10, 3));
+        h.create_pod(&pod(name, vec![c]));
+    }
+    wait_until("all pods Ready", Duration::from_secs(2), || {
+        names
+            .iter()
+            .all(|name| ready(&h, name).as_deref() == Some("True"))
+    })
+    .await;
+    assert!(h.has_event("Unhealthy", "Readiness probe failed"));
+    h.kubelet.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn persistently_unready_pod_resumes_the_original_schedule() {
+    let h = Harness::start().await;
+    h.rt.script(
+        "app",
+        ContainerScript::default().with_exec(|_| (Duration::ZERO, 1, String::new())),
+    );
+    let mut c = container("app");
+    c.readiness_probe = Some(exec_probe(&["ready"], 10, 3));
+    h.create_pod(&pod("web", vec![c]));
+
+    let calls = || h.ops_matching("exec app ready").len();
+    wait_until("first probe", Duration::from_secs(2), || calls() == 1).await;
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    assert_eq!(calls(), 5, "only four extra probes in the initial period");
+    let warnings = || {
+        h.events()
+            .iter()
+            .filter(|e| e.reason == "Unhealthy")
+            .map(|e| e.count)
+            .sum::<i32>()
+    };
+    assert_eq!(
+        warnings(),
+        1,
+        "early failures must not flood the event recorder"
+    );
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(calls(), 6, "regular probe still due at 10s");
+    assert_eq!(warnings(), 2, "regular failures still emit warnings");
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(calls(), 12, "steady cadence is once per period");
+    assert_eq!(ready(&h, "web").as_deref(), Some("False"));
+    h.kubelet.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn readiness_retries_preserve_initial_delay_and_thresholds() {
+    let h = Harness::start().await;
+    let healthy = Arc::new(AtomicBool::new(false));
+    let flag = Arc::clone(&healthy);
+    h.rt.script(
+        "app",
+        ContainerScript::default().with_exec(move |_| {
+            (
+                Duration::ZERO,
+                i32::from(!flag.load(Ordering::SeqCst)),
+                String::new(),
+            )
+        }),
+    );
+    let mut probe = exec_probe(&["ready"], 10, 3);
+    probe.initial_delay_seconds = 5;
+    probe.success_threshold = 2;
+    let mut c = container("app");
+    c.readiness_probe = Some(probe);
+    h.create_pod(&pod("web", vec![c]));
+    let calls = || h.ops_matching("exec app ready").len();
+
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    assert_eq!(calls(), 0, "honor initialDelaySeconds");
+    wait_until("initial failure", Duration::from_secs(2), || calls() == 1).await;
+    healthy.store(true, Ordering::SeqCst);
+    wait_until("first success", Duration::from_secs(1), || calls() == 2).await;
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    assert_eq!(calls(), 2, "successes must be a full period apart");
+    assert_ne!(ready(&h, "web").as_deref(), Some("True"));
+    wait_until("second success", Duration::from_secs(2), || {
+        ready(&h, "web").as_deref() == Some("True")
+    })
+    .await;
+
+    healthy.store(false, Ordering::SeqCst);
+    tokio::time::sleep(Duration::from_secs(29)).await;
+    assert_eq!(
+        calls(),
+        5,
+        "failures while Ready must be a full period apart"
+    );
+    assert_eq!(ready(&h, "web").as_deref(), Some("True"));
+    wait_until("third failure", Duration::from_secs(2), || {
+        ready(&h, "web").as_deref() == Some("False")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(9)).await;
+    assert_eq!(
+        calls(),
+        6,
+        "losing readiness must not rearm startup retries"
+    );
+    h.kubelet.shutdown().await;
 }
