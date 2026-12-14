@@ -51,41 +51,51 @@
 //!   `NotifyRegistrationStatus`: a driver that cannot be published is never
 //!   committed (a working registration it would replace stays in place) and
 //!   the plugin is told `plugin_registered: false` with the error.
+//! * **One operation queue per driver (F-321 A2-4).** Like upstream's
+//!   operation executor, every operation of one driver (a registration
+//!   attempt, a re-application, an undo) runs strictly one at a time, to
+//!   completion. An operation owns every write it issued until that write
+//!   settled: the hook's operation runs as its own task, so the watcher's
+//!   hook deadline answers the plugin while the operation keeps awaiting
+//!   its writes, then undoes the attempt. A write whose outcome is unknown
+//!   (`504`, transport failure: it may still commit) counts as settled only
+//!   once its object moved past the `resourceVersion` it was guarded by
+//!   (or, a creation, once the object exists); until then the undo is
+//!   retried and owns everything.
 //! * **Failed registrations are unpublished.** Like upstream
 //!   `RegisterPlugin`, which calls `UninstallCSIDriver` when installing
-//!   fails, a driver whose registration attempt failed, timed out or was
-//!   cancelled, and that has no working registration, is removed (its
-//!   `CSINode` entry, then its nodeid entry; labels stay): including what an
-//!   earlier attempt or an earlier process lifetime published, and what an
-//!   attempt cut short after its `Node` write left behind. Each attempt is
-//!   claimed under the operation lock, as a new generation, before its
-//!   first read or write, so the removal never depends on the hook future
-//!   running to completion, and an older removal finishing meanwhile
-//!   retires only its own generation; the loop retries it until done.
-//! * **Removal by identity, not by name (F-321 A2-4).** A claim records the
-//!   `Node` UID each operation read and the `nodeID`s this sync published
-//!   (undo of its own attempts) or found published (recovery of a stale
-//!   publication), before each write. A removal, and each of its retries,
-//!   rechecks the registration and removes only entries carrying one of
-//!   those `nodeID`s on that same `Node`: another writer's replacement
-//!   (another `nodeID`, or a same-name `Node` recreated with a new UID)
-//!   stays.
+//!   fails, a registration attempt that failed, whose hook was gone when it
+//!   finished, or that was never committed is undone by its own operation
+//!   before it answers, unless a registration of that driver is in place
+//!   (the loop then converges what is registered); the loop retries an
+//!   undo left unfinished.
+//! * **Removal by identity, not by name.** An operation records, before
+//!   each write is sent, the identity it writes: the `Node` UID it read and
+//!   the `nodeID`. An undo removes a `CSINode` entry, then a nodeid entry
+//!   (labels stay) only if it carries exactly such an identity on the
+//!   `Node` read in the same `resourceVersion`-guarded write
+//!   (compare-and-delete). `nodeID`s merely observed (another writer's
+//!   replacement, a same-name `Node` recreated with a new UID) are never
+//!   removed.
 //! * **Convergence.** A background loop re-applies the registered drivers on
 //!   every registry change and every [`RESYNC`] (a deleted or edited
-//!   `CSINode` is healed), reading each driver from the registry inside the
-//!   operation lock (never a stale snapshot over a newer publication, nor
-//!   over a hook-published candidate awaiting its commit), and removes
-//!   drivers that deregistered: seen through `Deregistered` events or, should
-//!   events be lost, as drivers registered (or attempted) earlier in this
-//!   process lifetime that are no longer in the registry. The re-application
-//!   converges the `CSINode` entry and the nodeid entry, never labels.
-//! * **Start-up reconciliation.** State does not survive a restart, so once
-//!   [`STARTUP_RECONCILE_GRACE`] has passed (time for live plugins to
-//!   re-register through the watcher's initial scan), every external driver
-//!   published in `CSINode` or the nodeid annotation that is not registered
-//!   is removed the same way (an interrupted publication, or a driver gone
-//!   while the node was down). Failures are logged (once per distinct
-//!   error) and retried with capped backoff.
+//!   `CSINode` is healed), each read from the registry by an operation of
+//!   that driver, and undoes every driver that is not registered (any
+//!   more) and that this sync owns something of, `Deregistered` events
+//!   lost or not. A driver whose operation is running is skipped, never
+//!   waited for. The re-application converges the `CSINode` entry and the
+//!   nodeid entry, never labels.
+//! * **Start-up reconciliation.** State does not survive a restart, so the
+//!   first pass takes a start-up snapshot: every external driver's
+//!   `nodeID` published in `CSINode` or the nodeid annotation, bound to the
+//!   `Node` UID. Once [`STARTUP_RECONCILE_GRACE`] has passed (time for live
+//!   plugins to re-register through the watcher's initial scan), those
+//!   identities are undone like an operation's for drivers that are not
+//!   registered (an interrupted publication, or a driver gone while the
+//!   node was down); a failed registration attempt undoes its driver's at
+//!   once. The snapshot is never taken again: what appears later is never
+//!   reclaimed by it. Failures are logged (once per distinct error) and
+//!   retried with capped backoff.
 //! * **Least privilege.** Writes use the node's own `system:node:<node>`
 //!   identity through the in-process loopback (the only transport that takes
 //!   the caller identity from the request context, hence the only public
@@ -95,7 +105,8 @@
 //!   refused there, as upstream: a definite failure).
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use rk_api_core::Node;
@@ -112,7 +123,7 @@ use rk_csi_node::{
     Status,
 };
 use rk_store_api::KvStore;
-use tokio::sync::{Mutex as AsyncMutex, broadcast};
+use tokio::sync::{Mutex as AsyncMutex, broadcast, oneshot};
 
 use crate::audit::AuditingLoopback;
 use crate::log;
@@ -124,12 +135,20 @@ pub const BUILTIN_DRIVERS: [&str; 1] = [rk_csi_local::DRIVER_NAME];
 /// Periodic re-application of the registry (heals deleted / edited objects).
 pub const RESYNC: Duration = Duration::from_secs(15);
 
-/// After start-up, how long published external drivers have to register
-/// again before [start-up reconciliation](self) removes them.
+/// After start-up, how long the external drivers of the start-up snapshot
+/// have to register again before [start-up reconciliation](self) removes
+/// them (the snapshot itself is read at start-up, never again).
 pub const STARTUP_RECONCILE_GRACE: Duration = Duration::from_secs(300);
 
-/// Error key of a failed start-up reconciliation read in
-/// [`CsiNodeSync::pass`]'s result.
+/// How long a registration operation whose candidate the hook took waits
+/// for the watcher to commit it (the watcher commits right after the hook
+/// returns) before undoing it as never committed. Meanwhile no other
+/// operation of the driver runs, so the registry's older entry is never
+/// re-applied over the newer publication.
+pub const COMMIT_WAIT: Duration = Duration::from_secs(30);
+
+/// Error key of a failed start-up snapshot read in [`CsiNodeSync::pass`]'s
+/// result.
 pub const STARTUP_RECONCILE_KEY: &str = "*startup-reconcile*";
 
 /// Most topology segments (→ `CSINode` topology keys) one driver may report.
@@ -143,16 +162,11 @@ const WRITE_BACKOFF_MAX: Duration = Duration::from_millis(800);
 /// Backoff of the convergence loop after a failed pass.
 const PASS_RETRY_INITIAL: Duration = Duration::from_secs(1);
 const PASS_RETRY_MAX: Duration = Duration::from_secs(30);
-/// How long a candidate published by the hook is protected from removal
-/// (and from re-application of an older registration) while the watcher
-/// has not committed it (normally microseconds: the protection ends when
-/// its `Registered` event arrives).
-const PENDING_GRACE: Duration = Duration::from_secs(120);
 
 const _: () = assert!(WRITE_BACKOFF_INITIAL.as_millis() < WRITE_BACKOFF_MAX.as_millis());
 const _: () = assert!(PASS_RETRY_INITIAL.as_millis() < PASS_RETRY_MAX.as_millis());
 const _: () = assert!(PASS_RETRY_MAX.as_millis() > RESYNC.as_millis());
-const _: () = assert!(STARTUP_RECONCILE_GRACE.as_millis() > PENDING_GRACE.as_millis());
+const _: () = assert!(STARTUP_RECONCILE_GRACE.as_millis() > COMMIT_WAIT.as_millis());
 // The worst-case write backoff keeps a registration well inside the
 // watcher's default hook deadline.
 const _: () = assert!(
@@ -275,7 +289,7 @@ fn immutable_conflict(have: &CSINodeDriver, want: &CSINodeDriver) -> String {
 }
 
 /// `spec.drivers` without the external driver `name`, if its entry carries
-/// one of `node_ids` (what this sync published or observed: never another
+/// one of `node_ids` (what this sync's operations wrote: never another
 /// writer's replacement); `None` when absent, carrying another `nodeID`, or
 /// built-in (never removed).
 #[must_use]
@@ -551,8 +565,8 @@ fn topology_collision(key: &str, want: &str, have: &str) -> String {
 /// What uninstalling `driver` changes on a `Node` with metadata `meta`
 /// (upstream `removeNodeIDFromNode`): its entry leaves
 /// [`NODE_ID_ANNOTATION`], which is removed once empty, if it carries one of
-/// `node_ids` (what this sync published or observed: unlike upstream's
-/// removal by name, never another writer's replacement). Topology labels
+/// `node_ids` (what this sync's operations wrote: unlike upstream's removal
+/// by name, never another writer's replacement). Topology labels
 /// are kept, as upstream.
 ///
 /// # Errors
@@ -686,235 +700,155 @@ async fn write_backoff(attempt: &mut u32) -> bool {
     true
 }
 
+fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
+    m.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether a failed write may have applied, or may still apply: anything
+/// but an API status the apiserver answers without writing (`4xx`; `503`,
+/// a store failure that definitely did not mutate). An uncertain `504`, a
+/// transport failure or an undecodable answer may still commit (a queued
+/// Raft write is not cancelled with its request).
+fn may_have_applied(e: &ClientError) -> bool {
+    !e.status_code()
+        .is_some_and(|c| (400..500).contains(&c) || c == 503)
+}
+
+/// What one operation published for a driver (F-321 A2-4): the `Node` it
+/// wrote to (UID) and the `nodeID` it wrote. Undo compares live entries
+/// against exactly these, never against a name.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Written {
+    node_uid: String,
+    node_id: String,
+}
+
+/// The object a write targets.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Object {
+    Node,
+    CsiNode,
+}
+
+/// A write whose outcome is unknown ([`may_have_applied`]): it can still
+/// commit, at its precondition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Unsettled {
+    object: Object,
+    /// The `resourceVersion` it is guarded by; `None`: a `CSINode`
+    /// creation (guarded by the object's absence).
+    precondition: Option<String>,
+}
+
+impl Unsettled {
+    /// Settled once its object moved past the precondition (a guarded
+    /// write then applied already or can never apply): another
+    /// `resourceVersion`, the object gone, or (a creation) the object
+    /// present. One read of the object as it was can never establish it.
+    fn settled(&self, node_rv: Option<&str>, csi_rv: Option<&str>) -> bool {
+        let live = match self.object {
+            Object::Node => node_rv,
+            Object::CsiNode => csi_rv,
+        };
+        match (&self.precondition, live) {
+            (None, live) => live.is_some(),
+            (Some(_), None) => true,
+            (Some(want), Some(live)) => want != live,
+        }
+    }
+}
+
+/// One driver's operation queue (see [`SyncInner::slots`]).
+#[derive(Debug, Default)]
+struct Slot {
+    /// What operations of this process published (or converged, for a
+    /// registration) and no undo removed yet, each with the generation of
+    /// the operation that last wrote it (`0`: the start-up snapshot).
+    owned: BTreeMap<Written, u64>,
+    /// Writes of these operations whose outcome is still unknown.
+    unsettled: Vec<Unsettled>,
+}
+
+impl Slot {
+    fn is_empty(&self) -> bool {
+        self.owned.is_empty() && self.unsettled.is_empty()
+    }
+}
+
+type SlotRef = Arc<AsyncMutex<Slot>>;
+
 struct SyncInner<C> {
     client: C,
     ctx: RequestContext,
     node: String,
     registry: CsiPluginRegistry,
-    /// Serializes operations: the hook's publication, the loop's
-    /// re-application (which reads the registry under it) and removals.
-    op: AsyncMutex<()>,
-    /// Candidates the hook is publishing / published that the watcher has
-    /// not committed yet: neither removed nor overwritten by the registry's
-    /// older entry meanwhile.
-    pending: Mutex<BTreeMap<String, Pending>>,
-    /// External drivers to keep converged, with what this sync may remove
-    /// of each ([`Claim`]): seen registered, or whose registration was
-    /// attempted (recorded under the operation lock before the first
-    /// write), during this process lifetime, plus those found published
-    /// once the start-up grace passed. One that is not registered is
-    /// removed even if its `Deregistered` event was lost (`Lagged`) or its
-    /// hook never finished; its claim is retired once that removal
-    /// completed, unless a newer generation was claimed meanwhile.
-    known: Mutex<BTreeMap<String, Claim>>,
-    /// Source of [`Claim::generation`]s.
-    generations: std::sync::atomic::AtomicU64,
-    /// Wakes the loop for a prompt pass (a failed / cancelled registration
-    /// attempt to undo).
+    /// One serialized operation queue per driver name (upstream's operation
+    /// executor): registration attempts, re-applications and undos of one
+    /// driver run strictly one at a time, each to completion, every write
+    /// it issued included.
+    slots: Mutex<BTreeMap<String, SlotRef>>,
+    /// Source of operation generations.
+    generations: AtomicU64,
+    /// Wakes the loop for a prompt pass (an undo left to retry).
     wake: tokio::sync::Notify,
     /// Start of this sync (the start-up grace counts from here).
     started: Instant,
     /// [`STARTUP_RECONCILE_GRACE`], shorter in tests.
     startup_grace: Duration,
-    /// Whether start-up reconciliation adopted the published drivers.
-    reconciled: std::sync::atomic::AtomicBool,
+    /// [`COMMIT_WAIT`], shorter in tests.
+    commit_wait: Duration,
+    /// The start-up snapshot (see the module docs): what external drivers
+    /// `CSINode` and the nodeid annotation listed when this sync first read
+    /// them, not yet handed to their queues; `None` until read.
+    startup: Mutex<Option<BTreeMap<String, BTreeSet<Written>>>>,
     /// [`BuiltinDriverState`] of this node ([`CsiNodeSync::with_builtin_driver`]).
-    builtin: std::sync::atomic::AtomicU8,
-}
-
-/// What this sync may remove of one external driver's publication (F-321
-/// A2-4): removal compares the live objects against it, so a replacement
-/// another writer published (another `nodeID`, or a same-name `Node`
-/// recreated with a new UID) is never removed by name.
-#[derive(Clone, Debug, Default)]
-struct Claim {
-    /// Bumped by every attempt / registration seen; a removal retires only
-    /// the generation it started from.
-    generation: u64,
-    /// UID of the `Node` the publication was written to / observed on;
-    /// `None` until an operation read that `Node` (then nothing of this
-    /// claim was written to it).
-    node_uid: Option<String>,
-    /// `nodeID`s this sync published: undo of its own attempts and
-    /// registrations.
-    published: BTreeSet<String>,
-    /// `nodeID`s found published by an earlier attempt or process lifetime
-    /// (start-up reconciliation, or what an attempt read before writing):
-    /// recovery of a stale publication.
-    observed: BTreeSet<String>,
-}
-
-impl Claim {
-    /// The `nodeID`s whose live entries this claim may remove.
-    fn node_ids(&self) -> BTreeSet<String> {
-        self.published.union(&self.observed).cloned().collect()
-    }
-
-    /// Records the `Node` an operation read (`uid`): a different UID (the
-    /// `Node` was recreated) drops what was claimed on the old one.
-    fn on_node(&mut self, uid: &str) {
-        if self.node_uid.as_deref() != Some(uid) {
-            if self.node_uid.is_some() {
-                self.observed.clear();
-                self.published.clear();
-            }
-            self.node_uid = Some(uid.to_owned());
-        }
-    }
-}
-
-/// A candidate the hook is publishing / published.
-struct Pending {
-    /// The exact candidate (the `Arc` the watcher commits).
-    candidate: Arc<RegisteredCsiDriver>,
-    since: Instant,
+    builtin: AtomicU8,
 }
 
 impl<C> SyncInner<C> {
-    fn pending(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Pending>> {
-        self.pending.lock().unwrap_or_else(PoisonError::into_inner)
+    /// `name`'s operation queue.
+    fn slot(&self, name: &str) -> SlotRef {
+        Arc::clone(lock(&self.slots).entry(name.to_owned()).or_default())
     }
 
-    fn known(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, Claim>> {
-        self.known.lock().unwrap_or_else(PoisonError::into_inner)
+    fn next_generation(&self) -> u64 {
+        self.generations.fetch_add(1, Ordering::SeqCst) + 1
     }
 
-    /// Claims `name` (a new generation), with `published` (a candidate's /
-    /// registration's `nodeID`) as this sync's own. Returns the generation.
-    fn claim(&self, name: &str, published: Option<&str>) -> u64 {
-        let generation = self
-            .generations
-            .fetch_add(1, std::sync::atomic::Ordering::SeqCst)
-            + 1;
-        let mut known = self.known();
-        let c = known.entry(name.to_owned()).or_default();
-        c.generation = generation;
-        if let Some(id) = published {
-            c.published.insert(id.to_owned());
-        }
-        generation
-    }
-
-    /// Records what an operation on `name` read before writing: the `Node`
-    /// (`node_uid`) and / or a `nodeID` published there (`observed`).
-    fn observe_publication(&self, name: &str, node_uid: Option<&str>, observed: Option<&str>) {
-        let mut known = self.known();
-        let c = known.entry(name.to_owned()).or_default();
-        if let Some(uid) = node_uid.filter(|u| !u.is_empty()) {
-            c.on_node(uid);
-        }
-        if let Some(id) = observed {
-            c.observed.insert(id.to_owned());
+    /// Hands `name`'s start-up snapshot identities to its queue (`slot`,
+    /// held).
+    fn adopt_startup(&self, name: &str, slot: &mut Slot) {
+        let ids = lock(&self.startup).as_mut().and_then(|m| m.remove(name));
+        for w in ids.into_iter().flatten() {
+            slot.owned.entry(w).or_insert(0);
         }
     }
 
-    /// Re-records the `nodeID` an operation is about to write for `name`
-    /// (after [`Claim::on_node`] may have dropped an older `Node`'s claim).
-    fn publish(&self, name: &str, node_id: &str) {
-        self.known()
-            .entry(name.to_owned())
-            .or_default()
-            .published
-            .insert(node_id.to_owned());
-    }
-
-    /// Retires `name`'s claim if it is still `generation`.
-    fn retire(&self, name: &str, generation: u64) {
-        let mut known = self.known();
-        if known.get(name).is_some_and(|c| c.generation == generation) {
-            known.remove(name);
-        }
-    }
-
-    /// Whether a candidate of `name` still awaits its commit. The marker is
-    /// dropped once the registry holds exactly that candidate (a
-    /// `Registered` event of an earlier registration of the same name does
-    /// not count), or after [`PENDING_GRACE`].
-    fn is_pending(&self, name: &str) -> bool {
-        let mut pending = self.pending();
-        pending.retain(|_, p| p.since.elapsed() < PENDING_GRACE);
-        let Some(p) = pending.get(name) else {
-            return false;
-        };
-        let committed = self
-            .registry
-            .get(name)
-            .is_some_and(|d| Arc::ptr_eq(&d, &p.candidate));
-        if committed {
-            pending.remove(name);
-        }
-        !committed
-    }
-}
-
-/// Marks a candidate pending for the duration of the hook; dropped without
-/// [`Self::keep`] (failure, timeout, cancellation) it unmarks it (if it is
-/// still the marked candidate).
-struct PendingGuard<C> {
-    inner: Arc<SyncInner<C>>,
-    candidate: Arc<RegisteredCsiDriver>,
-    keep: bool,
-}
-
-impl<C> PendingGuard<C> {
-    fn new(inner: &Arc<SyncInner<C>>, candidate: &Arc<RegisteredCsiDriver>) -> Self {
-        inner.pending().insert(
-            candidate.name.clone(),
-            Pending {
-                candidate: Arc::clone(candidate),
-                since: Instant::now(),
-            },
-        );
-        Self {
-            inner: Arc::clone(inner),
-            candidate: Arc::clone(candidate),
-            keep: false,
-        }
-    }
-
-    /// Published: stays pending until the watcher commits it, and is known
-    /// registered from now on.
-    fn keep(mut self) {
-        self.keep = true;
-        self.inner
-            .claim(&self.candidate.name, Some(&self.candidate.node_id));
-    }
-}
-
-impl<C> Drop for PendingGuard<C> {
-    fn drop(&mut self) {
-        if self.keep {
-            return;
-        }
-        let mut pending = self.inner.pending();
-        let ours = pending
-            .get(&self.candidate.name)
-            .is_some_and(|p| Arc::ptr_eq(&p.candidate, &self.candidate));
-        if ours {
-            pending.remove(&self.candidate.name);
-        }
-        drop(pending);
-        // A failed / cancelled attempt: undo it promptly (known since
-        // before its first write).
-        self.inner.wake.notify_one();
+    /// Drops the queues no operation holds or waits for that own nothing.
+    fn prune(&self) {
+        lock(&self.slots).retain(|_, s| {
+            Arc::strong_count(s) > 1 || s.try_lock().map_or(true, |s| !s.is_empty())
+        });
     }
 }
 
 /// What [`CsiNodeSync::uninstall`] did.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UninstallOutcome {
-    /// Converged: nothing this sync's claim covers is published any more,
-    /// in `CSINode` or the `Node`'s [`NODE_ID_ANNOTATION`] (`wrote`: this
-    /// call removed an entry); another writer's replacement stays. Built-in
-    /// drivers are never removed and report `Done { wrote: false }`.
+    /// Converged: nothing this sync's operations published for the driver
+    /// is listed any more, in `CSINode` or the `Node`'s
+    /// [`NODE_ID_ANNOTATION`], and none of their writes is unsettled
+    /// (`wrote`: this call removed an entry); another writer's replacement
+    /// stays. Built-in drivers are never removed and report
+    /// `Done { wrote: false }`.
     Done {
         /// Whether this call removed an entry.
         wrote: bool,
     },
     /// The driver is registered (again): nothing to remove.
     Registered,
-    /// A candidate of that name is being published / awaits its commit:
-    /// retry later (it is removed then if that candidate never commits).
+    /// Retry later: another operation of the driver is running, or one of
+    /// their writes is still unsettled (it may commit yet).
     Deferred,
 }
 
@@ -995,15 +929,14 @@ where
                 ctx: RequestContext::new(identity),
                 node: node.to_owned(),
                 registry,
-                op: AsyncMutex::new(()),
-                pending: Mutex::new(BTreeMap::new()),
-                known: Mutex::new(BTreeMap::new()),
-                generations: std::sync::atomic::AtomicU64::new(0),
+                slots: Mutex::new(BTreeMap::new()),
+                generations: AtomicU64::new(0),
                 wake: tokio::sync::Notify::new(),
                 started: Instant::now(),
                 startup_grace: STARTUP_RECONCILE_GRACE,
-                reconciled: std::sync::atomic::AtomicBool::new(false),
-                builtin: std::sync::atomic::AtomicU8::new(BuiltinDriverState::Unmanaged.to_u8()),
+                commit_wait: COMMIT_WAIT,
+                startup: Mutex::new(None),
+                builtin: AtomicU8::new(BuiltinDriverState::Unmanaged.to_u8()),
             }),
         })
     }
@@ -1013,6 +946,15 @@ where
     pub(crate) fn with_startup_grace(mut self, grace: Duration) -> Self {
         if let Some(inner) = Arc::get_mut(&mut self.inner) {
             inner.startup_grace = grace;
+        }
+        self
+    }
+
+    /// Overrides [`COMMIT_WAIT`] (tests). Call before cloning.
+    #[cfg(test)]
+    pub(crate) fn with_commit_wait(mut self, wait: Duration) -> Self {
+        if let Some(inner) = Arc::get_mut(&mut self.inner) {
+            inner.commit_wait = wait;
         }
         self
     }
@@ -1031,16 +973,25 @@ where
     /// entries.
     #[must_use]
     pub fn with_builtin_driver(self, state: BuiltinDriverState) -> Self {
-        self.inner
-            .builtin
-            .store(state.to_u8(), std::sync::atomic::Ordering::SeqCst);
+        self.inner.builtin.store(state.to_u8(), Ordering::SeqCst);
         self
     }
 
-    /// Whether `name` is claimed (kept converged / to be removed).
+    /// Whether this sync still owns something of `name` (a publication not
+    /// undone yet, or an unsettled write); `true` while an operation of
+    /// `name` runs.
     #[cfg(test)]
-    pub(crate) fn is_known(&self, name: &str) -> bool {
-        self.inner.known().contains_key(name)
+    pub(crate) fn owns(&self, name: &str) -> bool {
+        lock(&self.inner.slots)
+            .get(name)
+            .is_some_and(|s| s.try_lock().map_or(true, |s| !s.is_empty()))
+    }
+
+    /// Waits until no operation of `name` runs (tests).
+    #[cfg(test)]
+    pub(crate) async fn idle(&self, name: &str) {
+        let slot = self.inner.slot(name);
+        drop(slot.lock().await);
     }
 
     /// The node name.
@@ -1089,16 +1040,20 @@ where
     /// Converges `CSINode.spec.drivers` through `merge` (creating the object
     /// when absent), which also sees this node's `Node` as read in the same
     /// attempt: each attempt is one `GET` of each and at most one write,
-    /// retried on conflicts and transient failures. `Ok(true)` when a write
-    /// happened.
-    async fn update_csi_node<F>(&self, merge: F) -> Result<bool, SyncError>
+    /// retried on conflicts and transient failures. A write that may still
+    /// commit is recorded in `unsettled`. `Ok(true)` when a write happened.
+    async fn update_csi_node<F>(
+        &self,
+        merge: F,
+        unsettled: &mut Vec<Unsettled>,
+    ) -> Result<bool, SyncError>
     where
         F: Fn(Option<&Node>, &[CSINodeDriver]) -> Result<Option<Vec<CSINodeDriver>>, SyncError>
             + Sync,
     {
         let mut attempt = 0;
         loop {
-            match Box::pin(self.csi_node_step(&merge)).await {
+            match Box::pin(self.csi_node_step(&merge, unsettled)).await {
                 Err(e) if e.is_transient() => {
                     if !write_backoff(&mut attempt).await {
                         return Err(e);
@@ -1111,7 +1066,11 @@ where
 
     /// One `GET` of each + `merge` (+ `Node` owner reference) + `PUT` (or
     /// `POST`).
-    async fn csi_node_step<F>(&self, merge: &F) -> Result<bool, SyncError>
+    async fn csi_node_step<F>(
+        &self,
+        merge: &F,
+        unsettled: &mut Vec<Unsettled>,
+    ) -> Result<bool, SyncError>
     where
         F: Fn(Option<&Node>, &[CSINodeDriver]) -> Result<Option<Vec<CSINodeDriver>>, SyncError>
             + Sync,
@@ -1129,13 +1088,21 @@ where
                 )
             })?;
             let obj = Kube::new(new_csi_node(&node, drivers));
-            Box::pin(self.inner.client.create_typed(
+            if let Err(e) = Box::pin(self.inner.client.create_typed(
                 &self.inner.ctx,
                 &obj,
                 &CreateOptions::default(),
             ))
             .await
-            .map_err(|e| api_err("create CSINode", &e))?;
+            {
+                if may_have_applied(&e) {
+                    unsettled.push(Unsettled {
+                        object: Object::CsiNode,
+                        precondition: None,
+                    });
+                }
+                return Err(api_err("create CSINode", &e));
+            }
             return Ok(true);
         };
         let next = merge(
@@ -1151,14 +1118,23 @@ where
         if let Some(next) = next {
             existing.spec.drivers = Some(next);
         }
+        let precondition = existing.metadata.resource_version.clone();
         let obj = Kube::new(existing);
-        Box::pin(
-            self.inner
-                .client
-                .update_typed(&self.inner.ctx, &obj, &UpdateOptions::default()),
-        )
+        if let Err(e) = Box::pin(self.inner.client.update_typed(
+            &self.inner.ctx,
+            &obj,
+            &UpdateOptions::default(),
+        ))
         .await
-        .map_err(|e| api_err("update CSINode", &e))?;
+        {
+            if may_have_applied(&e) {
+                unsettled.push(Unsettled {
+                    object: Object::CsiNode,
+                    precondition: Some(precondition),
+                });
+            }
+            return Err(api_err("update CSINode", &e));
+        }
         Ok(true)
     }
 
@@ -1166,14 +1142,20 @@ where
     /// module docs): each attempt is one `GET` and at most one guarded
     /// `nodes/status` merge patch, retried on conflicts and transient
     /// failures. A missing `Node` is transient unless `missing_ok` (nothing
-    /// to remove from it). `Ok(true)` when a write happened.
-    async fn update_node<F>(&self, missing_ok: bool, change: F) -> Result<bool, SyncError>
+    /// to remove from it). A write that may still commit is recorded in
+    /// `unsettled`. `Ok(true)` when a write happened.
+    async fn update_node<F>(
+        &self,
+        missing_ok: bool,
+        change: F,
+        unsettled: &mut Vec<Unsettled>,
+    ) -> Result<bool, SyncError>
     where
         F: Fn(&ObjectMeta) -> Result<NodeInfoChange, SyncError> + Sync,
     {
         let mut attempt = 0;
         loop {
-            match Box::pin(self.node_step(missing_ok, &change)).await {
+            match Box::pin(self.node_step(missing_ok, &change, unsettled)).await {
                 Err(e) if e.is_transient() => {
                     if !write_backoff(&mut attempt).await {
                         return Err(e);
@@ -1185,7 +1167,12 @@ where
     }
 
     /// One `GET` + `change` + `PATCH nodes/status` (`metadata` only).
-    async fn node_step<F>(&self, missing_ok: bool, change: &F) -> Result<bool, SyncError>
+    async fn node_step<F>(
+        &self,
+        missing_ok: bool,
+        change: &F,
+        unsettled: &mut Vec<Unsettled>,
+    ) -> Result<bool, SyncError>
     where
         F: Fn(&ObjectMeta) -> Result<NodeInfoChange, SyncError> + Sync,
     {
@@ -1202,8 +1189,9 @@ where
         if c.is_empty() {
             return Ok(false);
         }
-        let patch = PatchBody::merge_patch(c.merge_patch(&node.metadata.resource_version));
-        Box::pin(self.inner.client.patch_status::<Kube<Node>>(
+        let precondition = node.metadata.resource_version;
+        let patch = PatchBody::merge_patch(c.merge_patch(&precondition));
+        if let Err(e) = Box::pin(self.inner.client.patch_status::<Kube<Node>>(
             &self.inner.ctx,
             NamespaceScope::Cluster,
             &self.inner.node,
@@ -1211,108 +1199,294 @@ where
             &PatchOptions::default(),
         ))
         .await
-        .map_err(|e| api_err("patch Node", &e))?;
+        {
+            if may_have_applied(&e) {
+                unsettled.push(Unsettled {
+                    object: Object::Node,
+                    precondition: Some(precondition),
+                });
+            }
+            return Err(api_err("patch Node", &e));
+        }
         Ok(true)
     }
 
     /// Publishes `driver` (upstream order: the `Node` annotation entry, plus
     /// its topology labels for an actual registration (`labels`), then the
-    /// `CSINode` entry); the caller holds the operation lock. An immutable
-    /// `CSINode` conflict is refused before the `Node` is touched, a
-    /// topology collision before anything is written.
+    /// `CSINode` entry) as operation `generation` holding `slot`. Each
+    /// write's identity (the `Node` UID it read, the `nodeID`) is recorded
+    /// in `slot` before the write is sent, an unsettled write as such. An
+    /// immutable `CSINode` conflict is refused before the `Node` is touched,
+    /// a topology collision before anything is written.
     async fn install_locked(
         &self,
+        slot: &mut Slot,
+        generation: u64,
         driver: &RegisteredCsiDriver,
         labels: bool,
     ) -> Result<bool, SyncError> {
         let name = driver.name.as_str();
-        let entry_id = |drivers: &[CSINodeDriver]| {
-            drivers
-                .iter()
-                .find(|e| e.name == name)
-                .map(|e| e.node_id.clone())
-        };
         let want = driver.to_csi_node_driver();
-        if let Some(c) = self.get_csi_node().await? {
-            let existing = c.spec.drivers.as_deref().unwrap_or_default();
-            self.inner
-                .observe_publication(name, None, entry_id(existing).as_deref());
-            if let Err(m) = install_driver(existing, &want) {
-                // Refused before any write: still learn the `Node` the
-                // stale publication lives on, so it can be recovered.
-                if let Ok(Some(n)) = self.get_node().await {
-                    let annotated = node_id_map(&n.metadata)
-                        .ok()
-                        .and_then(|ids| ids.get(name).cloned());
-                    self.inner.observe_publication(
-                        name,
-                        Some(&n.metadata.uid),
-                        annotated.as_deref(),
-                    );
-                }
-                return Err(sync_err(false, m));
+        let Slot { owned, unsettled } = slot;
+        let owned = Mutex::new(owned);
+        let record = |node_uid: &str| {
+            if !node_uid.is_empty() {
+                let w = Written {
+                    node_uid: node_uid.to_owned(),
+                    node_id: driver.node_id.clone(),
+                };
+                lock(&owned).insert(w, generation);
             }
+        };
+        if let Some(c) = self.get_csi_node().await? {
+            install_driver(c.spec.drivers.as_deref().unwrap_or_default(), &want)
+                .map_err(|m| sync_err(false, m))?;
         }
         let no_labels = BTreeMap::new();
         let topology = if labels { &driver.topology } else { &no_labels };
-        let node_wrote = Box::pin(self.update_node(false, |meta| {
-            // Recorded before the write: the `Node`'s UID, what it
-            // carried, and the `nodeID` written.
-            let annotated = node_id_map(meta)
-                .ok()
-                .and_then(|ids| ids.get(name).cloned());
-            self.inner
-                .observe_publication(name, Some(&meta.uid), annotated.as_deref());
-            self.inner.publish(name, &driver.node_id);
-            install_node_info(meta, name, &driver.node_id, topology).map_err(|m| sync_err(false, m))
-        }))
-        .await?;
-        let csi_wrote = Box::pin(self.update_csi_node(|node, existing| {
-            let uid = node.map(|n| n.metadata.uid.as_str());
-            self.inner
-                .observe_publication(name, uid, entry_id(existing).as_deref());
-            self.inner.publish(name, &driver.node_id);
-            install_driver(existing, &want).map_err(|m| sync_err(false, m))
-        }))
-        .await?;
+        let change = |meta: &ObjectMeta| {
+            let c = install_node_info(meta, name, &driver.node_id, topology)
+                .map_err(|m| sync_err(false, m))?;
+            record(&meta.uid);
+            Ok(c)
+        };
+        let node_wrote = Box::pin(self.update_node(false, change, unsettled)).await?;
+        let merge = |node: Option<&Node>, existing: &[CSINodeDriver]| {
+            let node = node.ok_or_else(|| {
+                sync_err(
+                    true,
+                    format!("Node {} is not registered yet", self.inner.node),
+                )
+            })?;
+            let next = install_driver(existing, &want).map_err(|m| sync_err(false, m))?;
+            record(&node.metadata.uid);
+            Ok(next)
+        };
+        let csi_wrote = Box::pin(self.update_csi_node(merge, unsettled)).await?;
         Ok(node_wrote || csi_wrote)
     }
 
-    /// A registration attempt: validates, then publishes one external
-    /// driver: its `Node` labels / annotation entry and its `CSINode` entry
-    /// (at most one write each). `Ok(true)` when something was written.
-    ///
-    /// The attempt is claimed (a new generation, see [`Claim`]) under the
-    /// operation lock before anything is validated or written, and what it
-    /// reads and writes is recorded before each write: should it fail, time
-    /// out or be cancelled while no working registration of that name
-    /// exists, the next [`Self::pass`] removes its publication and the stale
-    /// one it found (upstream `RegisterPlugin` → `UninstallCSIDriver`),
-    /// whatever it got to write; an older removal finishing meanwhile never
-    /// retires this newer claim.
+    /// Removes, as the operation holding `slot`, what this sync's
+    /// operations published for the unregistered external driver `name`:
+    /// a `CSINode` entry, then a nodeid entry (upstream order; labels
+    /// stay), each only if it carries exactly an identity `slot` owns on
+    /// the `Node` (UID) read in the same `resourceVersion`-guarded write
+    /// (compare-and-delete), so another writer's replacement stays. Writes
+    /// whose outcome was unknown are settled first ([`Unsettled::settled`]);
+    /// while one is not, the undo is [`UninstallOutcome::Deferred`] (it
+    /// may commit yet) and `slot` keeps everything. Done, `slot` is
+    /// emptied.
+    async fn undo_locked(
+        &self,
+        slot: &mut Slot,
+        name: &str,
+    ) -> Result<UninstallOutcome, SyncError> {
+        let unregistered = || self.inner.registry.get(name).is_none();
+        if !unregistered() {
+            return Ok(UninstallOutcome::Registered);
+        }
+        if slot.is_empty() {
+            return Ok(UninstallOutcome::Done { wrote: false });
+        }
+        if !slot.unsettled.is_empty() {
+            let node_rv = self.get_node().await?.map(|n| n.metadata.resource_version);
+            let csi_rv = self
+                .get_csi_node()
+                .await?
+                .map(|c| c.metadata.resource_version);
+            slot.unsettled
+                .retain(|u| !u.settled(node_rv.as_deref(), csi_rv.as_deref()));
+        }
+        let owned = &slot.owned;
+        let ids = |uid: &str| -> BTreeSet<String> {
+            owned
+                .keys()
+                .filter(|w| w.node_uid == uid)
+                .map(|w| w.node_id.clone())
+                .collect()
+        };
+        // A removal is guarded by the `resourceVersion` its check read:
+        // applied late, it still removes only what was this sync's then.
+        let mut removals_unsettled = Vec::new();
+        let csi_wrote = Box::pin(self.update_csi_node(
+            |node, existing| {
+                if !unregistered() {
+                    return Ok(None);
+                }
+                Ok(node.and_then(|n| remove_driver(existing, name, &ids(&n.metadata.uid))))
+            },
+            &mut removals_unsettled,
+        ))
+        .await?;
+        let node_wrote = Box::pin(self.update_node(
+            true,
+            |meta| {
+                if !unregistered() {
+                    return Ok(NodeInfoChange::default());
+                }
+                uninstall_node_info(meta, name, &ids(&meta.uid)).map_err(|m| sync_err(false, m))
+            },
+            &mut removals_unsettled,
+        ))
+        .await?;
+        if !unregistered() {
+            return Ok(UninstallOutcome::Registered);
+        }
+        if !slot.unsettled.is_empty() {
+            return Ok(UninstallOutcome::Deferred);
+        }
+        slot.owned.clear();
+        Ok(UninstallOutcome::Done {
+            wrote: csi_wrote || node_wrote,
+        })
+    }
+
+    /// One publication operation of `driver`: validates, then publishes
+    /// its `Node` labels / annotation entry and its `CSINode` entry (at
+    /// most one write each), queued behind every other operation of that
+    /// driver. `Ok(true)` when something was written. A failure is left to
+    /// the loop's undo (the [hook](RegistrationHook) undoes its own
+    /// attempts at once).
     ///
     /// # Errors
     /// Invalid candidates, immutable conflicts and topology label
     /// collisions (nothing written), API failures.
     pub async fn install(&self, driver: &RegisteredCsiDriver) -> Result<bool, SyncError> {
-        let _op = self.inner.op.lock().await;
-        if !is_builtin_driver(&driver.name) {
-            self.inner.claim(&driver.name, Some(&driver.node_id));
-        }
+        let slot = self.inner.slot(&driver.name);
+        let mut slot = slot.lock().await;
+        let generation = self.inner.next_generation();
         validate_candidate(&self.inner.node, driver)?;
-        Box::pin(self.install_locked(driver, true)).await
+        Box::pin(self.install_locked(&mut slot, generation, driver, true)).await
+    }
+
+    /// A registration attempt (the hook's operation, see the module docs):
+    /// validates and publishes `candidate`, then answers `reply`. Published
+    /// and taken by the hook (`ack`), it waits for the watcher to commit
+    /// exactly that candidate. Failed, answered to a hook that is gone, or
+    /// never committed, it undoes the attempt while no registration of the
+    /// driver exists, before answering. Runs to completion whether or not
+    /// the hook is still waiting: every write it issued has settled by then.
+    async fn register(
+        &self,
+        candidate: Arc<RegisteredCsiDriver>,
+        reply: oneshot::Sender<Result<(), Status>>,
+        ack: oneshot::Receiver<()>,
+    ) {
+        let name = candidate.name.as_str();
+        let slot_ref = self.inner.slot(name);
+        let mut slot = slot_ref.lock().await;
+        let generation = self.inner.next_generation();
+        let result = match validate_candidate(&self.inner.node, &candidate) {
+            Ok(()) => Box::pin(self.install_locked(&mut slot, generation, &candidate, true)).await,
+            Err(e) => Err(e),
+        };
+        match result {
+            Ok(_) => {
+                let mut events = self.inner.registry.subscribe();
+                let committed = reply.send(Ok(())).is_ok()
+                    && ack.await.is_ok()
+                    && self.await_commit(&candidate, &mut events).await;
+                if !committed {
+                    log::warn(
+                        "csi-node-sync",
+                        "register_uncommitted",
+                        format!(
+                            "node={} driver={} generation={generation}",
+                            log::quote_value(&self.inner.node),
+                            log::quote_value(name)
+                        ),
+                    );
+                    Box::pin(self.compensate(&mut slot, name)).await;
+                }
+            }
+            Err(e) => {
+                log::warn(
+                    "csi-node-sync",
+                    "register_failed",
+                    format!(
+                        "node={} driver={} generation={generation} transient={} error={}",
+                        log::quote_value(&self.inner.node),
+                        log::quote_value(name),
+                        e.is_transient(),
+                        log::quote_value(e.message())
+                    ),
+                );
+                Box::pin(self.compensate(&mut slot, name)).await;
+                let _answered = reply.send(Err(e.to_status()));
+            }
+        }
+        let leftover = !slot.is_empty() && self.inner.registry.get(name).is_none();
+        drop(slot);
+        if leftover {
+            self.inner.wake.notify_one();
+        }
+    }
+
+    /// Whether the watcher commits exactly `candidate` (it does so right
+    /// after the hook returns; bounded by [`COMMIT_WAIT`]).
+    async fn await_commit(
+        &self,
+        candidate: &Arc<RegisteredCsiDriver>,
+        events: &mut broadcast::Receiver<RegistryEvent>,
+    ) -> bool {
+        let committed = || {
+            self.inner
+                .registry
+                .get(&candidate.name)
+                .is_some_and(|d| Arc::ptr_eq(&d, candidate))
+        };
+        let deadline = tokio::time::Instant::now() + self.inner.commit_wait;
+        loop {
+            if committed() {
+                return true;
+            }
+            match tokio::time::timeout_at(deadline, events.recv()).await {
+                // Committed, even if rolled back since (the watcher's
+                // decision: the loop converges what is registered).
+                Ok(Ok(RegistryEvent::Registered(n))) if n == candidate.name => return true,
+                Ok(Ok(_) | Err(broadcast::error::RecvError::Lagged(_))) => {}
+                Ok(Err(broadcast::error::RecvError::Closed)) | Err(_) => return committed(),
+            }
+        }
+    }
+
+    /// Undo of a failed, cancelled or uncommitted attempt (upstream
+    /// `RegisterPlugin` → `UninstallCSIDriver`) by the operation holding
+    /// `slot`, including what the start-up snapshot found published for
+    /// the driver; a registration of `name` in place keeps everything (the
+    /// loop converges it). What is left (an API failure, an unsettled
+    /// write) the loop retries.
+    async fn compensate(&self, slot: &mut Slot, name: &str) {
+        if is_builtin_driver(name) {
+            return;
+        }
+        if let Err(e) = Box::pin(self.read_startup()).await {
+            self.warn_failed(STARTUP_RECONCILE_KEY, &e);
+        }
+        self.inner.adopt_startup(name, slot);
+        match Box::pin(self.undo_locked(slot, name)).await {
+            Ok(UninstallOutcome::Done { wrote: true }) => self.log_uninstalled(name),
+            Ok(_) => {}
+            Err(e) => self.warn_failed(name, &e),
+        }
     }
 
     /// Reconciles the built-in driver's `CSINode` entry to `state`
     /// ([`Self::with_builtin_driver`]). `Ok(true)` when written.
     async fn reconcile_builtin(&self, state: BuiltinDriverState) -> Result<bool, SyncError> {
-        let _op = self.inner.op.lock().await;
+        let slot = self.inner.slot(rk_csi_local::DRIVER_NAME);
+        let _op = slot.lock().await;
         let node = self.inner.node.as_str();
+        // Convergence on every pass: nothing to undo, nothing to track.
+        let mut untracked = Vec::new();
         match state {
             BuiltinDriverState::Unmanaged => Ok(false),
             BuiltinDriverState::Unavailable => {
-                Box::pin(self.update_csi_node(|_, existing| Ok(remove_builtin_driver(existing))))
-                    .await
+                Box::pin(self.update_csi_node(
+                    |_, existing| Ok(remove_builtin_driver(existing)),
+                    &mut untracked,
+                ))
+                .await
             }
             BuiltinDriverState::Ready => {
                 // At most two writes: removing an entry with immutable
@@ -1320,10 +1494,10 @@ where
                 // one.
                 let mut wrote = false;
                 for _ in 0..2 {
-                    let step =
-                        Box::pin(self.update_csi_node(|_, existing| {
-                            Ok(builtin_driver_step(existing, node))
-                        }));
+                    let step = Box::pin(self.update_csi_node(
+                        |_, existing| Ok(builtin_driver_step(existing, node)),
+                        &mut untracked,
+                    ));
                     if !step.await? {
                         break;
                     }
@@ -1335,31 +1509,22 @@ where
     }
 
     /// Re-applies the *currently* registered entry of `name`, read from the
-    /// registry inside the operation lock; skipped while a candidate of
-    /// `name` is being published / committed (the registry may still hold
-    /// the older registration it replaces). `Ok(true)` when written.
-    async fn reapply(&self, name: &str) -> Result<bool, SyncError> {
-        let _op = self.inner.op.lock().await;
-        if self.inner.is_pending(name) {
-            return Ok(false);
-        }
+    /// registry by the operation holding `slot`. `Ok(true)` when written.
+    async fn reapply_locked(&self, slot: &mut Slot, name: &str) -> Result<bool, SyncError> {
         let Some(driver) = self.inner.registry.get(name) else {
             return Ok(false);
         };
+        let generation = self.inner.next_generation();
         validate_candidate(&self.inner.node, &driver)?;
         // Convergence, not a registration: `CSINode` + nodeid entry only.
-        Box::pin(self.install_locked(&driver, false)).await
+        Box::pin(self.install_locked(slot, generation, &driver, false)).await
     }
 
-    /// Removes an external driver that is not registered (any more) from
-    /// `CSINode` and the `Node`'s [`NODE_ID_ANNOTATION`], as far as this
-    /// sync's [`Claim`] covers it: only entries carrying a `nodeID` it
-    /// published or observed, on the `Node` (UID) it read, rechecked (with
-    /// the registration) on every retry; another writer's replacement stays.
-    /// A driver that is registered by the time the operation runs is left
-    /// alone ([`UninstallOutcome::Registered`]); one whose candidate is
-    /// being published / awaits its commit is [`UninstallOutcome::Deferred`].
-    /// Once done, the claim is retired unless a newer generation replaced it.
+    /// Removes what this sync's operations published for the external
+    /// driver `name` if it is not registered (any more), queued behind the
+    /// driver's other operations: see [`Self::undo_locked`]. A driver that
+    /// is registered by the time the operation runs is left alone
+    /// ([`UninstallOutcome::Registered`]).
     ///
     /// # Errors
     /// API failures.
@@ -1367,53 +1532,22 @@ where
         if is_builtin_driver(name) {
             return Ok(UninstallOutcome::Done { wrote: false });
         }
-        let _op = self.inner.op.lock().await;
-        if self.inner.is_pending(name) {
-            return Ok(UninstallOutcome::Deferred);
-        }
-        if self.inner.registry.get(name).is_some() {
-            return Ok(UninstallOutcome::Registered);
-        }
-        let Some(claim) = self.inner.known().get(name).cloned() else {
-            return Ok(UninstallOutcome::Done { wrote: false });
-        };
-        let ids = claim.node_ids();
-        let ours = |uid: &str| claim.node_uid.as_deref() == Some(uid);
-        let unregistered =
-            || self.inner.registry.get(name).is_none() && !self.inner.is_pending(name);
-        // Upstream order: the `CSINode` entry, then the `Node` annotation
-        // entry (topology labels stay).
-        let csi_wrote = Box::pin(self.update_csi_node(|node, existing| {
-            if !unregistered() || !node.is_some_and(|n| ours(&n.metadata.uid)) {
-                return Ok(None);
-            }
-            Ok(remove_driver(existing, name, &ids))
-        }))
-        .await?;
-        let node_wrote = Box::pin(self.update_node(true, |meta| {
-            if !unregistered() || !ours(&meta.uid) {
-                return Ok(NodeInfoChange::default());
-            }
-            uninstall_node_info(meta, name, &ids).map_err(|m| sync_err(false, m))
-        }))
-        .await?;
-        self.inner.retire(name, claim.generation);
-        Ok(UninstallOutcome::Done {
-            wrote: csi_wrote || node_wrote,
-        })
+        let slot = self.inner.slot(name);
+        let mut slot = slot.lock().await;
+        Box::pin(self.undo_locked(&mut slot, name)).await
     }
 
-    /// One convergence pass: re-applies every registered external driver
-    /// and removes `removals` (drivers seen deregistering) plus every driver
-    /// known registered during this process lifetime that no longer is
-    /// (covers lost `Deregistered` events). Returns the per-driver errors;
-    /// a name leaves `removals` once its removal is done (or it registered
-    /// again), and stays while deferred or failing.
+    /// One convergence pass: reconciles the built-in entry, re-applies every
+    /// registered external driver, hands the start-up snapshot to the
+    /// queues once its grace passed, and undoes every unregistered driver
+    /// this sync owns something of, plus `removals` (drivers seen
+    /// deregistering). A driver whose operation is running is skipped
+    /// (never waited for). Returns the per-driver errors; a name leaves
+    /// `removals` once its undo is done (or it registered again), and stays
+    /// while deferred or failing.
     pub async fn pass(&self, removals: &mut BTreeSet<String>) -> BTreeMap<String, SyncError> {
         let mut errors = BTreeMap::new();
-        let state = BuiltinDriverState::from_u8(
-            self.inner.builtin.load(std::sync::atomic::Ordering::SeqCst),
-        );
+        let state = BuiltinDriverState::from_u8(self.inner.builtin.load(Ordering::SeqCst));
         if state != BuiltinDriverState::Unmanaged {
             match Box::pin(self.reconcile_builtin(state)).await {
                 Ok(true) => log::info(
@@ -1431,13 +1565,18 @@ where
                 }
             }
         }
+        if let Err(e) = Box::pin(self.read_startup()).await {
+            errors.insert(STARTUP_RECONCILE_KEY.to_owned(), e);
+        }
         for name in self.inner.registry.names() {
             if is_builtin_driver(&name) {
                 continue;
             }
-            let id = self.inner.registry.get(&name).map(|d| d.node_id.clone());
-            self.inner.claim(&name, id.as_deref());
-            match Box::pin(self.reapply(&name)).await {
+            let slot = self.inner.slot(&name);
+            let Ok(mut slot) = slot.try_lock() else {
+                continue;
+            };
+            match Box::pin(self.reapply_locked(&mut slot, &name)).await {
                 Ok(true) => log::info(
                     "csi-node-sync",
                     "driver_installed",
@@ -1453,34 +1592,22 @@ where
                 }
             }
         }
-        if let Err(e) = Box::pin(self.reconcile_startup()).await {
-            errors.insert(STARTUP_RECONCILE_KEY.to_owned(), e);
-        }
-        removals.extend(
-            self.inner
-                .known()
-                .keys()
-                .filter(|n| self.inner.registry.get(n).is_none())
-                .cloned(),
-        );
+        self.release_startup();
+        removals.extend(lock(&self.inner.slots).keys().cloned());
         for name in std::mem::take(removals) {
-            match Box::pin(self.uninstall(&name)).await {
-                Ok(UninstallOutcome::Registered) => {}
+            if is_builtin_driver(&name) || self.inner.registry.get(&name).is_some() {
+                continue;
+            }
+            let slot = self.inner.slot(&name);
+            let Ok(mut slot) = slot.try_lock() else {
+                removals.insert(name);
+                continue;
+            };
+            match Box::pin(self.undo_locked(&mut slot, &name)).await {
+                Ok(UninstallOutcome::Registered | UninstallOutcome::Done { wrote: false }) => {}
+                Ok(UninstallOutcome::Done { wrote: true }) => self.log_uninstalled(&name),
                 Ok(UninstallOutcome::Deferred) => {
                     removals.insert(name);
-                }
-                Ok(UninstallOutcome::Done { wrote }) => {
-                    if wrote {
-                        log::info(
-                            "csi-node-sync",
-                            "driver_uninstalled",
-                            format!(
-                                "node={} driver={}",
-                                log::quote_value(&self.inner.node),
-                                log::quote_value(&name)
-                            ),
-                        );
-                    }
                 }
                 Err(e) => {
                     // Kept for the next pass.
@@ -1489,58 +1616,99 @@ where
                 }
             }
         }
+        self.inner.prune();
         errors
     }
 
-    /// Start-up reconciliation (see the module docs): once the grace has
-    /// passed, every external driver published in `CSINode` or the nodeid
-    /// annotation joins the drivers kept converged, so those not registered
-    /// are removed by this pass. Runs once (retried until both reads
-    /// succeed).
-    async fn reconcile_startup(&self) -> Result<(), SyncError> {
-        use std::sync::atomic::Ordering;
-        if self.inner.reconciled.load(Ordering::SeqCst)
-            || self.inner.started.elapsed() < self.inner.startup_grace
-        {
+    /// Takes the start-up snapshot (see the module docs) once: every
+    /// external driver's `nodeID` published in `CSINode` or the nodeid
+    /// annotation, bound to the `Node` UID read with it. Retried until both
+    /// reads succeed with the `Node` registered; never taken again.
+    async fn read_startup(&self) -> Result<(), SyncError> {
+        if lock(&self.inner.startup).is_some() {
             return Ok(());
         }
-        let _op = self.inner.op.lock().await;
-        // Driver → the `nodeID`s found published (CSINode entry, nodeid
-        // entry): a stale publication to recover, on the `Node` read here.
-        let mut published: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
-        if let Some(c) = self.get_csi_node().await? {
-            for d in c.spec.drivers.into_iter().flatten() {
-                published.entry(d.name).or_default().insert(d.node_id);
+        let csi = self.get_csi_node().await?;
+        let Some(node) = self.get_node().await? else {
+            return Ok(());
+        };
+        let uid = node.metadata.uid.clone();
+        let mut published: BTreeMap<String, BTreeSet<Written>> = BTreeMap::new();
+        let mut add = |name: String, node_id: String| {
+            if !is_builtin_driver(&name) && !uid.is_empty() {
+                published.entry(name).or_default().insert(Written {
+                    node_uid: uid.clone(),
+                    node_id,
+                });
             }
+        };
+        for d in csi.and_then(|c| c.spec.drivers).into_iter().flatten() {
+            add(d.name, d.node_id);
         }
-        let node = self.get_node().await?;
-        if let Some(n) = &node {
-            let ids = node_id_map(&n.metadata).map_err(|m| sync_err(false, m))?;
-            for (name, id) in ids {
-                published.entry(name).or_default().insert(id);
+        for (name, id) in node_id_map(&node.metadata).map_err(|m| sync_err(false, m))? {
+            add(name, id);
+        }
+        let mut startup = lock(&self.inner.startup);
+        if startup.is_none() {
+            if !published.is_empty() {
+                log::info(
+                    "csi-node-sync",
+                    "startup_snapshot",
+                    format!(
+                        "node={} published={}",
+                        log::quote_value(&self.inner.node),
+                        log::quote_value(&published.keys().cloned().collect::<Vec<_>>().join(","))
+                    ),
+                );
             }
+            *startup = Some(published);
         }
-        published.retain(|n, _| !is_builtin_driver(n));
-        if !published.is_empty() {
-            log::info(
-                "csi-node-sync",
-                "startup_reconcile",
-                format!(
-                    "node={} published={}",
-                    log::quote_value(&self.inner.node),
-                    log::quote_value(&published.keys().cloned().collect::<Vec<_>>().join(","))
-                ),
-            );
-        }
-        let uid = node.as_ref().map(|n| n.metadata.uid.as_str());
-        for (name, ids) in published {
-            self.inner.claim(&name, None);
-            for id in &ids {
-                self.inner.observe_publication(&name, uid, Some(id));
-            }
-        }
-        self.inner.reconciled.store(true, Ordering::SeqCst);
         Ok(())
+    }
+
+    /// Once the start-up grace passed, hands the snapshot's identities to
+    /// their drivers' queues (a driver whose operation runs keeps them for
+    /// the next pass); the undo then removes those not registered.
+    fn release_startup(&self) {
+        if self.inner.started.elapsed() < self.inner.startup_grace {
+            return;
+        }
+        let names: Vec<String> = lock(&self.inner.startup)
+            .as_ref()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        for name in names {
+            let slot = self.inner.slot(&name);
+            if let Ok(mut slot) = slot.try_lock() {
+                self.inner.adopt_startup(&name, &mut slot);
+            }
+        }
+    }
+
+    fn log_uninstalled(&self, name: &str) {
+        log::info(
+            "csi-node-sync",
+            "driver_uninstalled",
+            format!(
+                "node={} driver={}",
+                log::quote_value(&self.inner.node),
+                log::quote_value(name)
+            ),
+        );
+    }
+
+    fn warn_failed(&self, driver: &str, e: &SyncError) {
+        log::warn(
+            "csi-node-sync",
+            "sync_failed",
+            format!(
+                "node={} driver={} transient={} error={}",
+                log::quote_value(&self.inner.node),
+                log::quote_value(driver),
+                e.is_transient(),
+                log::quote_value(e.message())
+            ),
+        );
     }
 
     /// Convergence loop (see the module docs): runs until aborted.
@@ -1564,34 +1732,23 @@ where
                 () = tokio::time::sleep(wait) => {}
                 () = self.inner.wake.notified() => {}
                 ev = events.recv() => match ev {
-                    Ok(ev) => self.observe(ev, &mut removals),
-                    // Lost events: the next pass re-derives removals from
-                    // the known drivers missing from the registry.
+                    Ok(ev) => Self::observe(ev, &mut removals),
+                    // Lost events: the next pass undoes every unregistered
+                    // driver this sync owns something of anyway.
                     Err(broadcast::error::RecvError::Lagged(_)) => {}
                     Err(broadcast::error::RecvError::Closed) => return,
                 },
             }
             // Coalesce a burst of registry changes into the next pass.
             while let Ok(ev) = events.try_recv() {
-                self.observe(ev, &mut removals);
+                Self::observe(ev, &mut removals);
             }
         }
     }
 
-    fn observe(&self, ev: RegistryEvent, removals: &mut BTreeSet<String>) {
-        match ev {
-            RegistryEvent::Registered(name) => {
-                if !is_builtin_driver(&name) {
-                    let id = self.inner.registry.get(&name).map(|d| d.node_id.clone());
-                    self.inner.claim(&name, id.as_deref());
-                }
-                // Drops the pending marker iff the registry now holds that
-                // exact candidate (not on an earlier registration's event).
-                self.inner.is_pending(&name);
-            }
-            RegistryEvent::Deregistered(name) => {
-                removals.insert(name);
-            }
+    fn observe(ev: RegistryEvent, removals: &mut BTreeSet<String>) {
+        if let RegistryEvent::Deregistered(name) = ev {
+            removals.insert(name);
         }
     }
 
@@ -1603,17 +1760,7 @@ where
     ) {
         for (driver, e) in errors {
             if reported.get(driver).map(String::as_str) != Some(e.message()) {
-                log::warn(
-                    "csi-node-sync",
-                    "sync_failed",
-                    format!(
-                        "node={} driver={} transient={} error={}",
-                        log::quote_value(&self.inner.node),
-                        log::quote_value(driver),
-                        e.is_transient(),
-                        log::quote_value(e.message())
-                    ),
-                );
+                self.warn_failed(driver, e);
                 reported.insert(driver.clone(), e.message().to_owned());
             }
         }
@@ -1640,28 +1787,27 @@ where
     C: RkClient + Clone + Send + Sync + 'static,
 {
     fn before_commit(&self, candidate: Arc<RegisteredCsiDriver>) -> HookFuture {
+        let (reply, answer) = oneshot::channel();
+        let (ack, acked) = oneshot::channel();
         let sync = self.clone();
+        // The operation owns its writes: it runs to completion (undoing a
+        // failed, cancelled or uncommitted attempt) even if the watcher
+        // drops this hook at its deadline.
+        drop(tokio::spawn(async move {
+            Box::pin(sync.register(candidate, reply, acked)).await;
+        }));
         Box::pin(async move {
-            let pending = PendingGuard::new(&sync.inner, &candidate);
-            match Box::pin(sync.install(&candidate)).await {
-                Ok(_) => {
-                    pending.keep();
+            match answer.await {
+                Ok(Ok(())) => {
+                    // Taken: the watcher commits right after this returns.
+                    let _taken = ack.send(());
                     Ok(())
                 }
-                Err(e) => {
-                    log::warn(
-                        "csi-node-sync",
-                        "register_failed",
-                        format!(
-                            "node={} driver={} transient={} error={}",
-                            log::quote_value(sync.node()),
-                            log::quote_value(&candidate.name),
-                            e.is_transient(),
-                            log::quote_value(e.message())
-                        ),
-                    );
-                    Err(e.to_status())
-                }
+                Ok(Err(status)) => Err(status),
+                Err(_ended) => Err(Status::new(
+                    Code::Unavailable,
+                    "CSI driver registration operation ended without an answer",
+                )),
             }
         })
     }
