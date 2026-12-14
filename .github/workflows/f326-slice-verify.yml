@@ -1,0 +1,61 @@
+# DO NOT LAND: F-326 r6 branch-only verify (slices 9 to 12 alone; r6 head on MSRV). Each slice commit alone: fmt +
+# clippy -D warnings (all targets) over the crates the series touches and
+# their in-series dependents; the head on MSRV 1.85.0 (workspace check, as ci.yml).
+name: F-326 slice verify
+
+on:
+  push:
+    branches:
+      - t3/rc17-adopt-imported-node-r6-gha-verify
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  slice-clippy:
+    name: clippy ${{ matrix.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        sha:
+          - cbd638b0c99904eddb0ec658d5592f43f3a84987
+          - 727c6a25e66b7264314bcc7ea99d4ec819ab4f26
+          - 5bc04f0ad5e8d366d9a4aa915767a44d1efa9c39
+          - 7330615bdb2b8181d0d446217c4cd630e4a0d6c5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: clippy, rustfmt
+      - name: HEAD
+        run: git log --oneline -1
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: >-
+          cargo clippy --locked -p rk-authn -p rk-apiserver -p rk-controller-manager
+          -p rk-kubelet -p rustkube-server-single -p rustkube
+          --no-deps --all-targets -- -D warnings
+
+  msrv:
+    name: MSRV 1.85.0 head
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: f19f42e11663eafe14cbd958ead5ab539acfddea
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: HEAD
+        run: git log --oneline -1
+      - name: Check workspace on MSRV 1.85.0
+        run: cargo check --locked --workspace --exclude rk-raft-spike --all-targets
