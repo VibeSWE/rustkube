@@ -59,6 +59,24 @@ pub(super) fn put(store: &rk_raft_store::RaftStore, key: &str, val: Vec<u8>) {
     assert!(matches!(o, TxnOutcome::Committed { .. }));
 }
 
+/// RC16FA-11-B: `verify-export -o json` passed every integrity check but
+/// exits 4, pending node verification of the seeded node-local `pvc-rk-0`.
+fn pending_node_verification(v: &super::Out) -> Value {
+    assert_eq!(v.code, 4, "verify stdout={} stderr={}", v.stdout, v.stderr);
+    let j: Value = serde_json::from_str(v.stdout.trim()).unwrap();
+    assert_eq!(j["ok"], false, "{j}");
+    assert_eq!(j["node_verification"], "pending", "{j}");
+    assert_eq!(j["pending_volumes"][0]["name"], "pvc-rk-0", "{j}");
+    assert!(
+        j["node_commands"][0]["command"]
+            .as_str()
+            .unwrap()
+            .contains("verify-rollback-node"),
+        "{j}"
+    );
+    j
+}
+
 fn seed_store_with_kms(root: &std::path::Path) -> (std::path::PathBuf, std::path::PathBuf) {
     let kek = root.join("kms.key");
     fs::write(
@@ -331,11 +349,10 @@ fn cli_roundtrip_save_export_verify_reimport_with_kms_and_conversions() {
     assert_eq!(j["custom_resources"], 1);
     assert_eq!(j["skipped"], 3);
 
-    // 2. Restore-prep CLI verification passes.
+    // 2. Restore-prep CLI verification: the integrity checks pass; the
+    // node-local pvc-rk-0 keeps it pending node verification (RC16FA-11-B).
     let ver = cli(&["migrate", "verify-export", s(&etcd_id), "-o", "json"]);
-    assert_eq!(ver.code, 0, "verify stdout={}", ver.stdout);
-    let vj: Value = serde_json::from_str(&ver.stdout).unwrap();
-    assert_eq!(vj["ok"], true);
+    let vj = pending_node_verification(&ver);
     assert_eq!(vj["exported_keys"], 8);
     assert_eq!(vj["secret_count"], 1);
 
@@ -380,7 +397,7 @@ fn cli_roundtrip_save_export_verify_reimport_with_kms_and_conversions() {
     let cj: Value = serde_json::from_str(&exp_cbc.stdout).unwrap();
     assert_eq!(cj["secrets_encryption_mode"], "aescbc:v1:aescbckey");
     let ver_cbc = cli(&["migrate", "verify-export", s(&etcd_cbc), "-o", "json"]);
-    assert_eq!(ver_cbc.code, 0, "verify cbc stdout={}", ver_cbc.stdout);
+    pending_node_verification(&ver_cbc);
     let cbc_src = bolt::read_etcd(&fs::read(&etcd_cbc).unwrap()).unwrap();
     let cbc_sec = cbc_src
         .kvs
@@ -429,7 +446,7 @@ fn cli_roundtrip_save_export_verify_reimport_with_kms_and_conversions() {
     let sbj: Value = serde_json::from_str(&exp_sb.stdout).unwrap();
     assert_eq!(sbj["secrets_encryption_mode"], "secretbox:v1:secretboxkey");
     let ver_sb = cli(&["migrate", "verify-export", s(&etcd_sb), "-o", "json"]);
-    assert_eq!(ver_sb.code, 0, "verify sb stdout={}", ver_sb.stdout);
+    pending_node_verification(&ver_sb);
     let sb_src = bolt::read_etcd(&fs::read(&etcd_sb).unwrap()).unwrap();
     let sb_sec = sb_src
         .kvs
@@ -643,6 +660,21 @@ fn cli_reimport_refuses_tampered_export_marker_and_unmarked_local_pv() {
         exp.code, 0,
         "export stdout={} stderr={}",
         exp.stdout, exp.stderr
+    );
+    // RC16FA-11-B: the marked `local` PV is node-local, so it is listed for
+    // node verification (pinned by its affinity); the unmarked classless one
+    // is an unrelated PV and passes through unlisted.
+    let ej: Value = serde_json::from_str(exp.stdout.trim()).unwrap();
+    let listed: Vec<(&str, &str)> = ej["rollback_volumes"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| (v["name"].as_str().unwrap(), v["node"].as_str().unwrap()))
+        .collect();
+    assert_eq!(
+        listed,
+        [("pv-tampered", "node-1"), ("pvc-rk-0", "node-1")],
+        "{ej}"
     );
 
     let reimport_dir = root.join("reimport");
@@ -1189,14 +1221,14 @@ fn cli_export_pair_collision_retry_and_private_inline_key_config() {
     let r = export(&identity);
     assert_eq!(r.code, 0, "retry stdout={} stderr={}", r.stdout, r.stderr);
     let v = cli(&["migrate", "verify-export", s(&out), "-o", "json"]);
-    assert_eq!(v.code, 0, "verify stdout={}", v.stdout);
+    pending_node_verification(&v);
     let first: Value = serde_json::from_str(&r.stdout).unwrap();
     // Without --force the published pair is kept; with it, republished.
     assert_eq!(export(&identity).code, 4);
     let r = export(&["--target-provider", "identity", "--force"]);
     assert_eq!(r.code, 0, "force stdout={}", r.stdout);
     let v = cli(&["migrate", "verify-export", s(&out), "-o", "json"]);
-    assert_eq!(v.code, 0, "verify stdout={}", v.stdout);
+    pending_node_verification(&v);
     let second: Value = serde_json::from_str(&r.stdout).unwrap();
     assert_eq!(first["exported_keys"], second["exported_keys"]);
 
@@ -1313,7 +1345,7 @@ fn cli_export_requires_fence_rev_covered_by_the_snapshot() {
         assert_eq!(j["fence_rev"], fence);
         assert_eq!(j["source_head_rev"], head);
         let v = cli(&["migrate", "verify-export", s(&out), "-o", "json"]);
-        assert_eq!(v.code, 0, "{name}: verify stdout={}", v.stdout);
+        pending_node_verification(&v);
     }
 }
 
@@ -1579,16 +1611,7 @@ fn cli_export_publication_is_locked_prepared_and_recoverable() {
         if let Some(m) = man {
             args.extend(["--manifest", s(m)]);
         }
-        let v = bin(&args, None);
-        assert_eq!(
-            v.code,
-            0,
-            "verify {}: {} {}",
-            out.display(),
-            v.stdout,
-            v.stderr
-        );
-        serde_json::from_str::<Value>(&v.stdout).unwrap()
+        pending_node_verification(&bin(&args, None))
     };
     let digest = |out: &std::path::Path| {
         let m: Value = serde_json::from_slice(
@@ -1687,11 +1710,8 @@ fn cli_export_publication_is_locked_prepared_and_recoverable() {
         ],
         None,
     );
-    assert_eq!(
-        fin.code, 0,
-        "finish stdout={} stderr={}",
-        fin.stdout, fin.stderr
-    );
+    // Finished, then still pending node verification of pvc-rk-0.
+    pending_node_verification(&fin);
     assert!(fs::read_link(&odd_man).is_ok(), "manifest link installed");
     assert_eq!(generations(&odd_d), held, "nothing re-exported");
     assert_eq!(
@@ -1706,7 +1726,12 @@ fn cli_export_publication_is_locked_prepared_and_recoverable() {
         &["migrate", "verify-export", s(&odd), "--finish-publication"],
         None,
     );
-    assert_eq!(again.code, 0, "{}", again.stdout);
+    assert_eq!(again.code, 4, "{}", again.stdout);
+    assert!(
+        again.stdout.contains("PENDING NODE VERIFICATION"),
+        "{}",
+        again.stdout
+    );
     fs::remove_file(&odd_man).unwrap();
     fs::write(&odd_man, b"{}").unwrap();
     let foreign = bin(
@@ -2122,10 +2147,17 @@ fn cli_export_rancher_local_path_pv_only_as_a_pinned_existing_directory() {
         text.stdout, text.stderr
     );
     assert!(
-        text.stdout.contains(&format!(
-            "PV pvc-r1 (uid uid-pvc-r1): hostPath {lp}/pvc-r1_default_data on node node-1: \
-             verify on that node"
-        )),
+        text.stdout
+            .contains("PENDING NODE VERIFICATION: 4 node-local volume(s)")
+            && text.stdout.contains(&format!(
+                "PV pvc-r1 (uid uid-pvc-r1): hostPath {lp}/pvc-r1_default_data on node node-1"
+            ))
+            && text
+                .stdout
+                .contains("rustkube migrate verify-rollback-node ",)
+            && text
+                .stdout
+                .contains(" --node-name node-2 --data-dir /var/lib/rustkube"),
         "stdout={}",
         text.stdout
     );
