@@ -46,7 +46,7 @@ use rk_api_core::{
     PersistentVolumeSource, PersistentVolumeSpec, VolumeNodeAffinity,
 };
 use rk_api_meta::{Format, ObjectMeta, OwnerReference, Quantity, Time};
-use rk_api_storage::{CSIDriver, CSIDriverSpec, CSINode, CSINodeDriver, StorageClass};
+use rk_api_storage::{CSIDriver, CSIDriverSpec, CSINode, StorageClass};
 use rk_client_api::{
     ClientError, CreateOptions, DeleteOptions, GROUP_SYSTEM_AUTHENTICATED, GetOptions, Identity,
     ListOptions, NamespaceScope, Preconditions, RequestContext, RkClient, UpdateOptions,
@@ -868,20 +868,13 @@ pub fn csi_node_with_driver(existing: Option<&CSINode>, node: &str) -> Option<CS
         },
         ..CSINode::default()
     });
-    let drivers = c.spec.drivers.get_or_insert_with(Vec::new);
-    if let Some(d) = drivers.iter_mut().find(|d| d.name == DRIVER_NAME) {
-        if d.node_id == node {
-            return None;
-        }
-        d.node_id = node.to_owned();
-        return Some(c);
-    }
-    drivers.push(CSINodeDriver {
-        name: DRIVER_NAME.to_owned(),
-        node_id: node.to_owned(),
-        topology_keys: None,
-        allocatable: None,
-    });
+    // One definition of the entry, shared with the node's own sync
+    // (RC16FC-01-B).
+    let drivers = crate::csi_node_sync::ensure_builtin_driver(
+        c.spec.drivers.as_deref().unwrap_or_default(),
+        node,
+    )?;
+    c.spec.drivers = Some(drivers);
     Some(c)
 }
 
@@ -2298,6 +2291,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rk_api_storage::CSINodeDriver;
 
     fn pvc(class: &str, ann: &[(&str, &str)]) -> PersistentVolumeClaim {
         let mut c = PersistentVolumeClaim::default();
