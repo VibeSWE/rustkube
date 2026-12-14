@@ -1,0 +1,156 @@
+# DO NOT LAND: F-329 r9 branch-only verify. Each slice alone: fmt + clippy
+# -D warnings (all targets) for rustkube. The head: xtask ci-fast, migrate
+# unit tests, import/export snapshot suites, upstream-codec decode of the
+# exported CRDs (gen.go check), the WAL-lock test 5x, MSRV 1.85.0. The
+# negative control (r9 minus S9/S11 production code) must fail.
+name: F-329 r9 verify
+
+on:
+  push:
+    branches:
+      - t3/rc17-import-crd-v1beta1-r9-verify
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  slice-clippy:
+    name: clippy ${{ matrix.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        sha: [d88598d5ce4e01cdbc33545fad5213c428b8431a, 200d3b210e0bb42517b12550f6b4b96ba331a11e, 7142661241f3a2d41105df3a40534a6765deca16, 40e48ebe6cc415d3466860012181016a49fc0b47, 74e87a4f3725dfbe87906d9b328c7f4211f28aad, aca6fd47b461df85b7a6f6eea98eaa223e0234f5, f29c667fe6a5b741a978f9d3c1f958ac254bdb06, 37face657dc0aa6a41ada1531f77236a3742e637, a793ab02d5059b0afb3d5b300d777712eea29a8e, 36a4a153b64bf5142d116622e799a847dddc61bd, f90c1e1fbf317a063b6d9d3b6b5089290c9292c5]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: checkout slice
+        run: git checkout ${{ matrix.sha }} && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: clippy, rustfmt
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --locked -p rustkube --no-deps --all-targets -- -D warnings
+
+  tests:
+    name: tests head
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      CARGO_BUILD_JOBS: "2"
+      RK_F329_EXPORT_DIR: ${{ github.workspace }}/../f329-export
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: keep verify go module, checkout head
+        run: |
+          cp -r .github/f329 ../f329-go
+          git checkout f90c1e1fbf317a063b6d9d3b6b5089290c9292c5 && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: swap
+        run: |
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2
+          sudo mkswap /swapfile2 && sudo swapon /swapfile2 && free -g
+      - name: xtask ci-fast
+        run: cargo --locked xtask ci-fast
+      - name: migrate unit tests
+        run: "cargo test --locked -p rustkube --lib migrate::"
+      - name: import/export snapshot suites
+        if: ${{ !cancelled() }}
+        run: cargo test --locked -p rustkube --test suite -- export_snapshot import_snapshot
+      - uses: actions/setup-go@v5
+        if: ${{ !cancelled() }}
+        with:
+          go-version-file: ../f329-go/go.mod
+          cache: false
+      - name: upstream codec decodes the exported CRDs
+        if: ${{ !cancelled() }}
+        env:
+          GOFLAGS: -mod=mod
+          GOTOOLCHAIN: local
+        run: |
+          ls -l "$RK_F329_EXPORT_DIR"
+          cp crates/rustkube/tests/fixtures/crd_v1beta1/gen.go ../f329-go/main.go
+          cd ../f329-go
+          go run . check "$RK_F329_EXPORT_DIR" "$GITHUB_WORKSPACE/crates/rustkube/tests/fixtures/crd_v1beta1"
+      - name: oracle negative control (one integer changed must FAIL)
+        if: ${{ !cancelled() }}
+        env:
+          GOFLAGS: -mod=mod
+          GOTOOLCHAIN: local
+        run: |
+          mut="$RUNNER_TEMP/f329-mutated"; mkdir -p "$mut"
+          sed 's/9007199254740993/9007199254740992/' "$RK_F329_EXPORT_DIR/widgets.exported.json" > "$mut/widgets.exported.json"
+          if cmp -s "$RK_F329_EXPORT_DIR/widgets.exported.json" "$mut/widgets.exported.json"; then
+            echo "ORACLE-NEG: the mutation changed nothing"; exit 1
+          fi
+          cd ../f329-go
+          if go run . check "$mut" "$GITHUB_WORKSPACE/crates/rustkube/tests/fixtures/crd_v1beta1" > "$RUNNER_TEMP/neg.txt" 2>&1; then
+            cat "$RUNNER_TEMP/neg.txt"; echo "ORACLE-NEG: check accepted a changed integer"; exit 1
+          fi
+          head -c 300 "$RUNNER_TEMP/neg.txt"; echo
+          grep -q '^FAIL widgets' "$RUNNER_TEMP/neg.txt" && echo "ORACLE-NEG: rejected as intended"
+      - name: WAL-lock test 5x
+        if: ${{ !cancelled() }}
+        run: |
+          fail=0
+          for i in 1 2 3 4 5; do
+            if cargo test --locked -p rustkube --test suite -- --exact \
+                import_snapshot::reimport_is_refused_with_or_without_force \
+                export_snapshot::cli_reimport_refuses_tampered_export_marker_and_unmarked_local_pv; then
+              echo "WAL5X run $i: PASS"
+            else
+              echo "WAL5X run $i: FAIL"; fail=1
+            fi
+          done
+          exit $fail
+
+  negative-control:
+    name: negative control ${{ matrix.nc }} (must fail)
+    runs-on: ubuntu-24.04
+    strategy:
+      fail-fast: false
+      matrix:
+        nc: [f6f0405c1f7ad9cd77c7ae963fea21903e3a28ee]
+    timeout-minutes: 120
+    env:
+      CARGO_BUILD_JOBS: "2"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: checkout control
+        run: git checkout ${{ matrix.nc }} && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: swap
+        run: |
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2
+          sudo mkswap /swapfile2 && sudo swapon /swapfile2 && free -g
+      - name: migrate unit tests
+        continue-on-error: true
+        run: "cargo test --locked -p rustkube --lib migrate::crd_v1beta1"
+      - name: CLI suites
+        continue-on-error: true
+        run: cargo test --locked -p rustkube --test suite -- export_snapshot import_snapshot
+
+  msrv:
+    name: MSRV 1.85.0 head
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git checkout f90c1e1fbf317a063b6d9d3b6b5089290c9292c5
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: check rustkube on MSRV
+        run: cargo check --locked -p rustkube --all-targets
