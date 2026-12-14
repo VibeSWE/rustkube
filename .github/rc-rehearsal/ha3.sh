@@ -46,7 +46,7 @@ log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/ha3.log"; }
 # audit2 ledger ids (coordinator 2026-12-14); counted cases without one are [parity]; INFO / *_info lines carry no tag
 declare -A TAG=([adopt_r7_failed_local_cni_cleanup_ready_withheld]="[F-326-D11]" [adopt_r7_degraded_rbac_repaired_ready_withheld]="[F-326-D11]"
   [adopt_r7_withheld_local_node_scheduling_status]="[F-326-D10]" [adopt_r6_relist_empty_node_before_holder_disjoint]="[F-326-D8]"
-  [adopt_r6_rename_or_import_no_join_then_enable_disjoint]="[F-326-D9]" [adopt_r6_host_bit_cidr_blocks_network]="[F-326-D9]")
+  [adopt_r7_foreign_slash25_no_peer_route]="[F-326-D12]")
 case_line() { local t=""; [ "$2" = INFO ] || [ "${1%_info}" != "$1" ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 note() { echo "NOTE $*" | tee -a "$O/cases.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
