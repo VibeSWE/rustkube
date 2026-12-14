@@ -66,7 +66,7 @@ pub use program::{
 pub use regex_nfa::{MAX_REGEX_BYTES, MAX_REGEX_STATES, NfaRegex};
 pub use schema::{
     CelListType, CelSchemaView, CelStringFormat, CelType, ListSchema, MapSchema, ObjectSchema,
-    UNBOUNDED, escape_cel_ident, unescape_cel_ident,
+    TYPE_NAME_BYTES_PER_UNIT, UNBOUNDED, escape_cel_ident, unescape_cel_ident,
 };
 pub use semver::SemVer;
 pub use typecheck::CompileEnv;

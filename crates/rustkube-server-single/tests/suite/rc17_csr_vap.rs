@@ -498,6 +498,92 @@ async fn rc17_fb01_client_signer_keeps_subject_sans_lifetime_and_skips_denied() 
     h.shutdown().await.unwrap();
 }
 
+/// A request subject of single-valued RDNs `(oid, tag, value)`, raw DER
+/// (short lengths only).
+fn raw_subject(atvs: &[(&[u8], u8, &[u8])]) -> Vec<u8> {
+    fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag, u8::try_from(body.len()).unwrap()];
+        out.extend_from_slice(body);
+        out
+    }
+    let mut rdns = Vec::new();
+    for (oid, tag, value) in atvs {
+        let mut atv = tlv(0x06, oid);
+        atv.extend_from_slice(&tlv(*tag, value));
+        rdns.extend_from_slice(&tlv(0x31, &tlv(0x30, &atv)));
+    }
+    tlv(0x30, &rdns)
+}
+
+/// RC16FB-01-I on the shipped server: create validation refuses a request
+/// whose subject carries a value Go's `x509.ParseCertificateRequest`
+/// refuses (`CN` and the other attributes alike: upstream
+/// `validation.go:96-102`), and accepts and signs valid `NumericString`
+/// `CN` / `O` values.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc17_fb01i_create_refuses_request_subjects_go_refuses() {
+    const CN: &[u8] = &[0x55, 0x04, 0x03];
+    const O: &[u8] = &[0x55, 0x04, 0x0a];
+    const OU: &[u8] = &[0x55, 0x04, 0x0b];
+    const POSTAL_CODE: &[u8] = &[0x55, 0x04, 0x11];
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.enable_controllers = true;
+    let h = SingleNodeServer::start(cfg).await.unwrap();
+    let api = Api::new(h.local_addr(), h.kubeconfig_path());
+    let remote = api.remote();
+    let ctx = RequestContext::new(Identity::default());
+
+    let refused = [
+        (
+            "rc17-bad-postal",
+            raw_subject(&[(CN, 0x0c, b"alice"), (POSTAL_CODE, 0x12, b"78a01")]),
+        ),
+        (
+            "rc17-bad-ou",
+            raw_subject(&[(CN, 0x0c, b"alice"), (OU, 0x13, b"a@b")]),
+        ),
+        ("rc17-bad-cn", raw_subject(&[(CN, 0x13, b"a@b")])),
+    ];
+    for (name, subject) in refused {
+        let g = rk_authn::generate_csr_with_subject_der(&subject, &[]).unwrap();
+        let obj = csr_object(name, CLIENT_SIGNER, CLIENT_USAGES, g.csr_pem.into_bytes());
+        let err = remote
+            .create_typed(&ctx, &obj, &CreateOptions::default())
+            .await
+            .expect_err(name);
+        assert_eq!(err.status_code(), Some(422), "{name}: {err}");
+    }
+
+    let numeric = raw_subject(&[(CN, 0x12, b"123"), (O, 0x12, b"42")]);
+    let g = rk_authn::generate_csr_with_subject_der(&numeric, &[]).unwrap();
+    let obj = csr_object(
+        "rc17-numeric",
+        CLIENT_SIGNER,
+        CLIENT_USAGES,
+        g.csr_pem.into_bytes(),
+    );
+    let created = remote
+        .create_typed(&ctx, &obj, &CreateOptions::default())
+        .await
+        .unwrap();
+    Box::pin(approve(&remote, created)).await;
+    let pem = eventually(
+        "NumericString subject certificate issued",
+        Duration::from_secs(20),
+        || async { get_csr(&remote, "rc17-numeric").await.0.status.certificate },
+    )
+    .await;
+    let der = rk_authn::decode_pem_all(&String::from_utf8(pem).unwrap(), "CERTIFICATE")
+        .unwrap()
+        .remove(0);
+    let cert = rk_authn::parse_certificate(&der).unwrap();
+    assert_eq!(cert.subject_cn.as_deref(), Some("123"));
+    assert_eq!(cert.subject_orgs, ["42"]);
+    h.shutdown().await.unwrap();
+}
+
 /// A policy case: name, matched resource, validations, expected
 /// `typeChecking`.
 type PolicyCase<'a> = (&'a str, (&'a str, &'a str, &'a str), Value, Value);
@@ -524,7 +610,7 @@ pub(super) fn type_checking(warnings: &[(&str, &str)]) -> Value {
 
 /// Creates the `widgets.rc17.example.com` CRD (an integer `spec.size`) and
 /// waits until its schema is served.
-async fn create_widget_crd(api: &Api) {
+pub(super) async fn create_widget_crd(api: &Api) {
     let body = json!({
         "apiVersion": "apiextensions.k8s.io/v1",
         "kind": "CustomResourceDefinition",
@@ -693,14 +779,17 @@ async fn rc17_fb03a_vap_status_publishes_type_checking_per_generation() {
     }
 
     // At an observed generation, a missing result (an earlier build wrote
-    // none) and then an empty, unverified one are each recomputed and
-    // published; `conditions` and the observed generation are kept.
+    // none) is recomputed and published; `conditions` and the observed
+    // generation are kept. Any stored result, `{}` included, is complete
+    // (RC16FB-03-D, upstream `controller.go:147-154`): a `{}` that a check
+    // now would contradict is left alone, also when another writer's
+    // status change makes the controller revisit the policy.
     let two_want = cases
         .iter()
         .find(|c| c.0 == "rc17-two")
         .map(|c| c.3.clone())
         .unwrap();
-    for (n, stored) in [(2, None), (3, Some(json!({})))] {
+    for stored in [None, Some(json!({}))] {
         let (code, mut v) = api.get(&format!("{VAPS}/rc17-two")).await;
         assert_eq!(code, 200, "{v}");
         match &stored {
@@ -723,46 +812,160 @@ async fn rc17_fb03a_vap_status_publishes_type_checking_per_generation() {
             )
             .await;
         assert_eq!(code, 200, "{put}");
-        let fixed = eventually(
-            "the type check result is republished",
-            Duration::from_secs(20),
-            || async {
-                let (_, v) = api.get(&format!("{VAPS}/rc17-two")).await;
-                (v["status"]["typeChecking"] == two_want).then_some(v)
-            },
-        )
-        .await;
-        assert_eq!(fixed["status"]["observedGeneration"], 1, "{fixed}");
-        assert_eq!(
-            fixed["status"]["conditions"][0]["reason"], "KeptByTheController",
-            "{fixed}"
-        );
-        assert_eq!(status_writes(h.audit(), "rc17-two"), n, "{stored:?}");
+        let Some(stored) = stored else {
+            let fixed = eventually(
+                "the missing type check result is republished",
+                Duration::from_secs(20),
+                || async {
+                    let (_, v) = api.get(&format!("{VAPS}/rc17-two")).await;
+                    (v["status"]["typeChecking"] == two_want).then_some(v)
+                },
+            )
+            .await;
+            assert_eq!(fixed["status"]["observedGeneration"], 1, "{fixed}");
+            assert_eq!(
+                fixed["status"]["conditions"][0]["reason"], "KeptByTheController",
+                "{fixed}"
+            );
+            assert_eq!(status_writes(h.audit(), "rc17-two"), 2);
+            continue;
+        };
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(status_writes(h.audit(), "rc17-two"), 2, "{{}} is complete");
+        let (_, v) = api.get(&format!("{VAPS}/rc17-two")).await;
+        assert_eq!(v["status"]["typeChecking"], stored, "{v}");
+        assert_eq!(v["status"]["observedGeneration"], 1, "{v}");
     }
+    h.shutdown().await.unwrap();
+}
 
-    // A stored empty result the check confirms is left alone, also when
-    // another writer's status change makes the controller revisit it.
-    let (code, mut v) = api.get(&format!("{VAPS}/rc17-valid")).await;
-    assert_eq!(code, 200, "{v}");
-    v["status"]["conditions"] = json!([{
-        "type": "Ready",
-        "status": "True",
-        "reason": "KeptByTheController",
-        "message": "conditions are not the controller's",
-        "lastTransitionTime": "2026-12-14T00:00:00Z",
-    }]);
-    let (code, put) = api
+/// RC16FB-03-E on the shipped server: a large valid CRD is type checked in
+/// full; a policy whose expressions exceed the per-policy work limit gets
+/// one deterministic limit warning (and no claim that the rest is clean);
+/// a policy created after it is still observed and checked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc17_fb03e_vap_status_bounds_type_checking_work() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.enable_controllers = true;
+    let h = SingleNodeServer::start(cfg).await.unwrap();
+    let api = Api::new(h.local_addr(), h.kubeconfig_path());
+
+    // A CRD of 150 objects of 150 integers each.
+    let leaf: serde_json::Map<String, Value> = (0..150)
+        .map(|i| (format!("field{i}"), json!({"type": "integer"})))
+        .collect();
+    let groups: serde_json::Map<String, Value> = (0..150)
+        .map(|i| {
+            let o = json!({"type": "object", "properties": leaf.clone()});
+            (format!("group{i}"), o)
+        })
+        .collect();
+    let body = json!({
+        "apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": {"name": "bigs.rc17.example.com"},
+        "spec": {
+            "group": "rc17.example.com",
+            "names": {"plural": "bigs", "singular": "big", "kind": "Big"},
+            "scope": "Namespaced",
+            "versions": [{
+                "name": "v1",
+                "served": true,
+                "storage": true,
+                "schema": {"openAPIV3Schema": {
+                    "type": "object",
+                    "properties": {"spec": {"type": "object", "properties": groups}},
+                }},
+            }],
+        },
+    });
+    let (code, v) = api
         .write(
-            "PUT",
-            &format!("{VAPS}/rc17-valid/status"),
+            "POST",
+            "/apis/apiextensions.k8s.io/v1/customresourcedefinitions",
             "application/json",
-            &v.to_string(),
+            &body.to_string(),
         )
         .await;
-    assert_eq!(code, 200, "{put}");
+    assert_eq!(code, 201, "create CRD: {v}");
+    eventually(
+        "the large CRD's schema is served",
+        Duration::from_secs(30),
+        || async {
+            let (code, v) = api.get("/openapi/v3/apis/rc17.example.com/v1").await;
+            let served = v["components"]["schemas"]
+                .as_object()
+                .is_some_and(|m| m.keys().any(|k| k.ends_with(".Big")));
+            (code == 200 && served).then_some(())
+        },
+    )
+    .await;
+    create_policy_for(
+        &api,
+        "rc17-big",
+        ("rc17.example.com", "v1", "bigs"),
+        "object.spec.group149.field149 > 'x'",
+    )
+    .await;
+    let v = observed(&api, "rc17-big", 1).await;
+    let warnings = &v["status"]["typeChecking"]["expressionWarnings"];
+    assert_eq!(warnings.as_array().map(Vec::len), Some(1), "{v}");
+    assert_eq!(
+        warnings[0]["fieldRef"], "spec.validations[0].expression",
+        "{v}"
+    );
+    let warning = warnings[0]["warning"].as_str().unwrap();
+    assert!(
+        warning.starts_with("rc17.example.com/v1, Kind=Big: ERROR: <input>:1:")
+            && warning.contains("found no matching overload for '_>_' applied to '(int, string)'"),
+        "{v}"
+    );
+
+    // 100 valid expressions of ~5000 bytes each against Deployments: over
+    // the 500000-unit limit.
+    let long = "a".repeat(5_000);
+    let validations: Vec<Value> = (0..100)
+        .map(|_| json!({"expression": format!("'{long}' != ''")}))
+        .collect();
+    create_policy_with(&api, "rc17-over-limit", DEPLOYMENTS, json!(validations)).await;
+    create_policy_for(
+        &api,
+        "rc17-after",
+        DEPLOYMENTS,
+        "object.spec.replicas > '1'",
+    )
+    .await;
+    let v = observed(&api, "rc17-over-limit", 1).await;
+    let warnings = v["status"]["typeChecking"]["expressionWarnings"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert_eq!(warnings.len(), 1, "one limit warning, nothing else: {v}");
+    let at = warnings[0]["fieldRef"].as_str().unwrap();
+    let index: usize = at
+        .strip_prefix("spec.validations[")
+        .and_then(|r| r.strip_suffix("].expression"))
+        .and_then(|i| i.parse().ok())
+        .unwrap_or_else(|| panic!("{at}"));
+    assert!((80..100).contains(&index), "{at}");
+    assert_eq!(
+        warnings[0]["warning"],
+        "type checking incomplete: the policy exceeds the type-checking work limit \
+         (500000 units: schemas and expressions too large); this and later expressions were \
+         not checked\n",
+        "{v}"
+    );
+    let v = observed(&api, "rc17-after", 1).await;
+    assert_eq!(
+        v["status"]["typeChecking"],
+        type_checking(&[("spec.validations[0].expression", CONFUSED_WARNING)]),
+        "{v}"
+    );
     tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert_eq!(status_writes(h.audit(), "rc17-valid"), 1);
-    let (_, v) = api.get(&format!("{VAPS}/rc17-valid")).await;
-    assert_eq!(v["status"]["typeChecking"], json!({}), "{v}");
+    for name in ["rc17-big", "rc17-over-limit", "rc17-after"] {
+        assert_eq!(status_writes(h.audit(), name), 1, "{name}");
+    }
     h.shutdown().await.unwrap();
 }
