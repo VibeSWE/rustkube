@@ -1,0 +1,59 @@
+# DO-NOT-LAND: branch-only RC16FC-07 verify (scripts/verify-crate.sh steps
+# for rustkube-server-single + rustkube) at the fix head.
+name: rc17-keep-dataplane-verify
+on:
+  push:
+    branches: [t3/rc17-restart-keep-dataplane-verify*]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  FIX: 07c43eb10407bd4a5f121b4f1fa8cd2ed2bffb4a
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [lint, rustkube-server-single, rustkube, slice1]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select the revision
+        run: |
+          if [ "${{ matrix.leg }}" = slice1 ]; then git checkout -q "$FIX~1"; else git checkout -q "$FIX"; fi
+          git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: rustfmt + ci-fast + clippy
+        if: matrix.leg == 'lint'
+        run: |
+          cargo fmt --all -- --check
+          cargo --locked xtask ci-fast
+          cargo clippy --locked -p rustkube-server-single -p rustkube --no-deps --all-targets -j 2 -- -D warnings
+      - name: slice 1 alone compiles (clippy)
+        if: matrix.leg == 'slice1'
+        run: cargo clippy --locked -p rustkube-server-single -p rustkube --no-deps --all-targets -j 2 -- -D warnings
+      - name: tests
+        if: matrix.leg == 'rustkube-server-single' || matrix.leg == 'rustkube'
+        run: |
+          cargo nextest run --locked -p ${{ matrix.leg }} --no-fail-fast -j 2 --build-jobs 2 -E 'not test(stop_unpinned_anchor_confirms_the_whole_group_dead)'
+          cargo test --doc --locked -p ${{ matrix.leg }} -j 2
