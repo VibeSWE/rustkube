@@ -70,6 +70,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::hash::BuildHasher as _;
+use std::os::fd::OwnedFd;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
@@ -1663,6 +1664,19 @@ async fn observe_target<B: VolumeBackend>(
     })
     .await;
     Seen::Observed(seen.unwrap_or_else(|e| Observed::Unknown(e.to_string())))
+}
+
+/// A publication root that cannot be handed over.
+#[cold]
+#[inline(never)]
+fn unverified_root(spec_name: &str, pod: &PodUid, path: &Path, why: &str) -> Error {
+    Error::new(
+        ErrorKind::NotPublished,
+        format!(
+            "volume {spec_name:?} of pod {pod}: {} {why}",
+            path.display()
+        ),
+    )
 }
 
 /// A confirmed loss of `pod`'s target at `dir` (`root`: only while the
@@ -3938,21 +3952,26 @@ impl<B: VolumeBackend> VolumeManager<B> {
         out
     }
 
-    /// [`Self::pod_volume_path`] of a *verified* publication only (rc17
-    /// audit2 RC16FC-05-J): for a CSI volume, its publication at the
-    /// desired directory is `Published` (its last setup, ownership and
-    /// journal steps completed) and the target is, right now, the driver's
-    /// publication (a mount point, or the driver's own symlink) rather than
-    /// a bare directory left behind by a lost mount. A target that is not
-    /// is gated until its setup succeeds again, while the caller keeps any
-    /// handle it already holds.
+    /// The verified publication root of `pod`'s volume `spec_name`: its
+    /// path and an `O_PATH` descriptor of that root, checked against the
+    /// publication and generation its last setup recorded (rc17 audit2
+    /// RC16FC-05-J, r7 R2): the publication is `Published` (its last setup,
+    /// ownership and journal steps completed, no refresh in flight), its
+    /// target is still a mount point and the descriptor opened from it has
+    /// the recorded device, inode and mount ID (and, for a driver's
+    /// symlink, the recorded destination). The caller hands over this
+    /// descriptor and never reopens the path. A target confirmed lost is
+    /// invalidated and set up again first; an unreadable one is withheld.
+    /// Either way the caller keeps any root it already pinned.
+    ///
+    /// Non-CSI volumes answer their directory, opened `O_PATH`.
     ///
     /// # Errors
     /// [`ErrorKind::NotPublished`] for an unverified publication,
-    /// [`ErrorKind::InvalidSpec`] for an unknown volume, or a mount table
-    /// read failure.
-    pub fn verified_pod_volume_path(&self, pod: &PodUid, spec_name: &str) -> Result<PathBuf> {
-        let (path, published) = {
+    /// [`ErrorKind::InvalidSpec`] for an unknown volume, or an open failure
+    /// of a non-CSI volume.
+    pub fn pin_published(&self, pod: &PodUid, spec_name: &str) -> Result<(PathBuf, OwnedFd)> {
+        let (path, key, dir, root) = {
             let st = self.shared.lock();
             let found = st.dsw.pod_volumes(pod).iter().find_map(|k| {
                 st.dsw
@@ -3967,39 +3986,65 @@ impl<B: VolumeBackend> VolumeManager<B> {
                     format!("pod {pod} has no desired volume {spec_name:?}"),
                 ));
             };
-            match &*dm.spec {
-                VolumeSpec::HostPath { path, .. } => return Ok(PathBuf::from(path)),
-                VolumeSpec::Csi(_) => {}
-                other => return Ok(self.shared.mount_path(pod, other.plugin(), &dm.dir_name)),
+            let plain = match &*dm.spec {
+                VolumeSpec::HostPath { path, .. } => Some(PathBuf::from(path)),
+                VolumeSpec::Csi(_) => None,
+                other => Some(self.shared.mount_path(pod, other.plugin(), &dm.dir_name)),
+            };
+            if let Some(path) = plain {
+                drop(st);
+                let fd = observe::open_path(&path)
+                    .map_err(|e| Error::new(ErrorKind::Io, format!("{}: {e}", path.display())))?;
+                return Ok((path, fd));
             }
-            let published = st.asw.volume(key).is_some_and(|v| {
-                v.publications().any(|(p, m)| {
-                    p == pod && m.dir_name == dm.dir_name && m.state == PodMountState::Published
-                })
-            });
             let target = self.shared.paths.csi_publish_target(pod, &dm.dir_name);
-            (target, published)
+            let m = st.asw.volume(key).and_then(|v| {
+                v.publications()
+                    .find(|(p, m)| *p == pod && m.dir_name == dm.dir_name)
+                    .map(|(_, m)| m)
+            });
+            let verified =
+                m.filter(|m| m.state == PodMountState::Published && !m.lost && !m.refreshing);
+            let Some(m) = verified else {
+                return Err(unverified_root(
+                    spec_name,
+                    pod,
+                    &target,
+                    "is not published (verified) yet",
+                ));
+            };
+            (target, key.clone(), dm.dir_name.clone(), m.root.clone())
         };
-        let unverified = |why: &str| {
-            Error::new(
-                ErrorKind::NotPublished,
-                format!(
-                    "volume {spec_name:?} of pod {pod}: {} {why}",
-                    path.display()
-                ),
-            )
-        };
-        if !published {
-            return Err(unverified("is not published (verified) yet"));
-        }
-        let mounted = self.shared.snapshot_mounts()?.is_mount_point(&path);
-        let symlink = std::fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_symlink());
-        if mounted || symlink {
-            Ok(path)
-        } else {
-            Err(unverified(
-                "is no longer the driver's publication (lost mount)",
-            ))
+        let mounted = self
+            .shared
+            .mounts
+            .snapshot()
+            .map(|t| t.is_mount_point(&path));
+        match observe::pin(&path, root.as_ref(), mounted) {
+            Ok(fd) => Ok((path, fd)),
+            Err(Observed::Lost(why)) => {
+                let mut st = self.shared.lock();
+                // Only the generation just observed is invalidated.
+                if root.is_some() && mark_target_lost(&mut st, &key, pod, &dir, root.as_ref(), &why)
+                {
+                    ensure_actor(&self.shared, &mut st, &key);
+                    drop(st);
+                    self.shared.bump();
+                }
+                Err(unverified_root(
+                    spec_name,
+                    pod,
+                    &path,
+                    &format!("is no longer the recorded publication ({why}): set up again first"),
+                ))
+            }
+            Err(Observed::Unknown(why)) => Err(unverified_root(
+                spec_name,
+                pod,
+                &path,
+                &format!("cannot be verified ({why}): withheld"),
+            )),
+            Err(Observed::Intact) => Err(unverified_root(spec_name, pod, &path, "withheld")),
         }
     }
 
