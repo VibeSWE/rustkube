@@ -23,6 +23,19 @@
 //! ([`legacy_pod_cidr_steps`]), and the server logs the same at start
 //! ([`NodeCidrAllocator::multi_block_hint`]).
 //!
+//! F-326 D2: ONE pod-CIDR rule everywhere ([`node_primary_pod_cidr`],
+//! shared with the kubelet's adoption check): a Node's primary pod CIDR
+//! is `spec.podCIDRs[0]`, else `spec.podCIDR`. A Node imported from
+//! another distribution may carry the dual-stack list alone (empty
+//! scalar, `[v4]` or `[v4, v6]`); its primary is reserved like any other
+//! claim, the list is never rewritten (`spec.podCIDRs` is immutable once
+//! set), and only a Node with NEITHER field gets a block. Every other
+//! in-range IPv4 range a Node names (a secondary list entry, an
+//! inconsistent scalar) is reserved too ([`NodeCidrAllocator::observe_node`]),
+//! so a new Node never overlaps it. Both fields set but disagreeing is
+//! refused for that Node alone ([`REASON_POD_CIDR_INCONSISTENT`]), never
+//! repaired.
+//!
 //! The server's own Node claims its block synchronously after the
 //! controller's initial pass ([`SharedIpam::allocate`]), so on a fresh
 //! cluster it is the first block (`10.244.0.0/24`), where the old
@@ -32,7 +45,7 @@ use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, PoisonError};
 
-use rk_api_core::{Event, EventSource, ObjectReference};
+use rk_api_core::{Event, EventSource, Node, ObjectReference};
 use rk_client_api::{CreateOptions, RequestContext, RkClient};
 use rk_controller_manager::Kube;
 
@@ -47,6 +60,37 @@ pub const MAX_NODE_CIDR_MASK: u8 = 30;
 pub const REASON_CIDR_NOT_AVAILABLE: &str = "CIDRNotAvailable";
 /// Event reason: a Node's `spec.podCIDR` overlaps another Node's.
 pub const REASON_POD_CIDR_OVERLAP: &str = "PodCIDROverlap";
+/// Event reason (F-326 D2): a Node's `spec.podCIDR` and `spec.podCIDRs[0]`
+/// are both set and disagree; the controller refuses that Node.
+pub const REASON_POD_CIDR_INCONSISTENT: &str = "PodCIDRInconsistent";
+
+/// F-326 D2: the primary pod CIDR of `node`, by the one rule the kubelet's
+/// adoption check uses too ([`rk_kubelet::node::stored_primary_pod_cidr`]):
+/// `spec.podCIDRs[0]` (the list may be populated alone), else
+/// `spec.podCIDR`; `Ok(None)` when neither is set.
+///
+/// # Errors
+/// The disagreeing `(spec.podCIDR, spec.podCIDRs[0])` when both are set.
+pub fn node_primary_pod_cidr(node: &Node) -> Result<Option<&str>, (&str, &str)> {
+    rk_kubelet::node::stored_primary_pod_cidr(node)
+}
+
+/// Every range `node` names: `spec.podCIDRs`, then a `spec.podCIDR` the
+/// list does not already hold (trimmed, empty entries skipped).
+fn named_pod_cidrs(node: &Node) -> Vec<&str> {
+    let mut out: Vec<&str> = node
+        .spec
+        .pod_cidrs
+        .iter()
+        .map(|c| c.trim())
+        .filter(|c| !c.is_empty())
+        .collect();
+    let scalar = node.spec.pod_cidr.trim();
+    if !scalar.is_empty() && !out.contains(&scalar) {
+        out.push(scalar);
+    }
+    out
+}
 
 /// The cluster pod CIDR and the per-Node block size.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -177,6 +221,9 @@ pub struct LegacyHolder {
 pub struct NodeCidrAllocator {
     policy: NodeCidrPolicy,
     held: BTreeMap<String, Held>,
+    /// F-326 D2: block spans a Node names besides its primary (a secondary
+    /// IPv4 list entry, an inconsistent scalar): never handed out.
+    extra: BTreeMap<String, Vec<(u32, u32)>>,
     reported: BTreeMap<String, (&'static str, String)>,
     reports: Vec<IpamReport>,
 }
@@ -188,6 +235,7 @@ impl NodeCidrAllocator {
         Self {
             policy,
             held: BTreeMap::new(),
+            extra: BTreeMap::new(),
             reported: BTreeMap::new(),
             reports: Vec::new(),
         }
@@ -260,6 +308,46 @@ impl NodeCidrAllocator {
         }
     }
 
+    /// F-326 D2: records everything `node` claims, by the one pod-CIDR
+    /// rule: its primary ([`node_primary_pod_cidr`], via [`Self::observe`];
+    /// for an inconsistent Node `spec.podCIDRs[0]`) and, as extra
+    /// reservations, every other in-range range it names. `None` when the
+    /// Node names no range at all (it may be [`Self::allocate`]d one).
+    pub fn observe_node(&mut self, node: &Node) -> Option<Observe> {
+        let name = node.metadata.name.as_str();
+        let primary = match node_primary_pod_cidr(node) {
+            Ok(p) => p,
+            Err((_, first)) => Some(first),
+        };
+        let extra: Vec<(u32, u32)> = named_pod_cidrs(node)
+            .into_iter()
+            .filter(|c| Some(*c) != primary)
+            .filter_map(|c| parse_pod_cidr(c).and_then(|c| self.policy.span(c)))
+            .collect();
+        if extra.is_empty() {
+            self.extra.remove(name);
+        } else {
+            self.extra.insert(name.to_owned(), extra);
+        }
+        primary.map(|p| self.observe(name, p))
+    }
+
+    /// F-326 D2: queues one [`REASON_POD_CIDR_INCONSISTENT`] report for
+    /// `node` (both pod CIDR fields set and disagreeing).
+    pub fn report_inconsistent(&mut self, node: &str, scalar: &str, first: &str) {
+        self.report(
+            node,
+            REASON_POD_CIDR_INCONSISTENT,
+            format!(
+                "spec.podCIDR {scalar} differs from spec.podCIDRs[0] {first}: the node \
+                 controller leaves this Node's pod CIDRs untouched and reserves both ranges; \
+                 repair the Node (delete it and re-register it, or re-import it with \
+                 spec.podCIDR equal to spec.podCIDRs[0])"
+            ),
+            None,
+        );
+    }
+
     /// The lowest free block, recorded for `node` (idempotent: a Node that
     /// already holds a CIDR gets that one back). `None` when every block is
     /// taken (reported once).
@@ -304,6 +392,7 @@ impl NodeCidrAllocator {
     /// Frees `node`'s block (its Node was deleted).
     pub fn release(&mut self, node: &str) {
         self.held.remove(node);
+        self.extra.remove(node);
         self.reported.remove(node);
     }
 
@@ -362,7 +451,12 @@ impl NodeCidrAllocator {
     }
 
     fn lowest_free(&self) -> Option<u32> {
-        let mut spans: Vec<(u32, u32)> = self.held.values().filter_map(|h| h.span).collect();
+        let mut spans: Vec<(u32, u32)> = self
+            .held
+            .values()
+            .filter_map(|h| h.span)
+            .chain(self.extra.values().flatten().copied())
+            .collect();
         spans.sort_unstable();
         let mut cursor: u64 = 0;
         for (s, e) in spans {
@@ -693,6 +787,84 @@ mod tests {
         );
         let why = dup.claim_problem("cp").unwrap_or_default();
         assert!(why.contains("overlaps the pod CIDR of node(s) w1"), "{why}");
+    }
+
+    fn node(name: &str, scalar: &str, list: &[&str]) -> Node {
+        let mut n = Node::default();
+        n.metadata.name = name.to_owned();
+        n.spec.pod_cidr = scalar.to_owned();
+        n.spec.pod_cidrs = list.iter().map(|c| (*c).to_owned()).collect();
+        n
+    }
+
+    #[test]
+    fn the_primary_pod_cidr_is_the_first_list_entry_else_the_scalar() {
+        fn p(n: &Node) -> Result<Option<String>, (&str, &str)> {
+            node_primary_pod_cidr(n).map(|c| c.map(str::to_owned))
+        }
+        assert_eq!(p(&node("n", "", &[])), Ok(None));
+        assert_eq!(
+            p(&node("n", "10.244.1.0/24", &[])),
+            Ok(Some("10.244.1.0/24".into()))
+        );
+        assert_eq!(
+            p(&node("n", "", &["10.244.1.0/24"])),
+            Ok(Some("10.244.1.0/24".into()))
+        );
+        let dual = node("n", "", &["10.244.1.0/24", "fd00:1::/64"]);
+        assert_eq!(p(&dual), Ok(Some("10.244.1.0/24".into())));
+        let k3s = node("n", "10.244.1.0/24", &["10.244.1.0/24", "fd00:1::/64"]);
+        assert_eq!(p(&k3s), Ok(Some("10.244.1.0/24".into())));
+        let bad = node("n", "10.244.1.0/24", &["10.244.2.0/24"]);
+        assert_eq!(
+            node_primary_pod_cidr(&bad),
+            Err(("10.244.1.0/24", "10.244.2.0/24"))
+        );
+    }
+
+    #[test]
+    fn observe_node_reserves_list_only_primaries_and_every_named_range() {
+        let mut a = alloc("10.244.0.0/16", 24);
+        assert_eq!(a.observe_node(&node("fresh", "", &[])), None);
+        assert_eq!(
+            a.observe_node(&node("single", "", &["10.244.1.0/24"])),
+            Some(Observe::Held)
+        );
+        assert_eq!(
+            a.observe_node(&node("dual", "", &["10.244.2.0/24", "fd00:2::/64"])),
+            Some(Observe::Held)
+        );
+        // A non-IPv4 primary reserves nothing itself; its IPv4 entry does.
+        assert_eq!(
+            a.observe_node(&node("v6first", "", &["fd00:4::/64", "10.244.4.0/24"])),
+            Some(Observe::Outside)
+        );
+        // Disagreeing fields: the list's first entry is held, the scalar
+        // is reserved too.
+        assert_eq!(
+            a.observe_node(&node("bad", "10.244.5.0/24", &["10.244.6.0/24"])),
+            Some(Observe::Held)
+        );
+        assert_eq!(a.assigned("single"), Some("10.244.1.0/24"));
+        assert_eq!(a.assigned("bad"), Some("10.244.6.0/24"));
+        let got: Vec<_> = ["n0", "n3", "n7"]
+            .iter()
+            .filter_map(|n| a.allocate(n))
+            .collect();
+        assert_eq!(got, ["10.244.0.0/24", "10.244.3.0/24", "10.244.7.0/24"]);
+        // Deleting the Nodes frees every range they named.
+        a.release("v6first");
+        a.release("bad");
+        let got: Vec<_> = ["m4", "m5", "m6"]
+            .iter()
+            .filter_map(|n| a.allocate(n))
+            .collect();
+        assert_eq!(got, ["10.244.4.0/24", "10.244.5.0/24", "10.244.6.0/24"]);
+        a.report_inconsistent("bad", "10.244.5.0/24", "10.244.6.0/24");
+        a.report_inconsistent("bad", "10.244.5.0/24", "10.244.6.0/24");
+        let reports = a.take_reports();
+        assert_eq!(reports.len(), 1, "reported once: {reports:?}");
+        assert_eq!(reports[0].reason, REASON_POD_CIDR_INCONSISTENT);
     }
 
     #[test]
