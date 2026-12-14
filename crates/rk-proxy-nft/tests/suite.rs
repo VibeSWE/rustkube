@@ -1153,7 +1153,9 @@ fn p1_ambiguous_commit_forces_full_resync_and_p1_udp_conntrack_eviction_and_p2_s
     );
     assert!(cleaner.evicted().is_empty());
 
-    // P1-8: Transition externalTrafficPolicy Cluster -> Local -> remote UDP endpoint evicted!
+    // P1-8, RC16FC-07-R5-2: externalTrafficPolicy Cluster -> Local keeps the
+    // flows of the still-serving remote endpoint (upstream cleanup.go:74-86
+    // ignores traffic policy).
     let mut udp_local = udp_svc.clone();
     udp_local.spec.external_traffic_policy = "Local".to_owned();
     let st3 = ProxyState::from_snapshots(
@@ -1169,10 +1171,8 @@ fn p1_ambiguous_commit_forces_full_resync_and_p1_udp_conntrack_eviction_and_p2_s
         .expect("Cluster -> Local");
     let evicted = cleaner.evicted();
     assert!(
-        evicted.iter().any(
-            |t| t.backend_ip == IpAddr::V4(Ipv4Addr::new(10, 244, 2, 53)) && t.backend_port == 5353
-        ),
-        "Cluster -> Local UDP transition must evict stale remote UDP conntrack entries (got {evicted:?})"
+        evicted.is_empty(),
+        "Cluster -> Local keeps the serving remote endpoint's UDP flows (got {evicted:?})"
     );
     cleaner.clear();
 
@@ -1865,16 +1865,13 @@ fn r3_p1_8_default_netlink_cleaner_retry_eviction_and_narrow_scope() {
     );
     applier.sync_full(&st1).expect("sync_full");
 
-    // Transition externalTrafficPolicy Cluster -> Local while injecting a transient conntrack failure!
-    let mut udp_local = udp_svc.clone();
-    udp_local.spec.external_traffic_policy = "Local".to_owned();
+    // Remove the remote endpoint while injecting a transient conntrack failure
+    // (RC16FC-07-R5-2: a traffic policy change alone, the old trigger here,
+    // keeps every flow of a still-serving endpoint).
     let st2 = ProxyState::from_snapshots(
         &cfg,
-        &[udp_local],
-        &[make_eps(&[
-            ("10.244.1.53", "node-a"),
-            ("10.244.2.53", "node-b"),
-        ])],
+        std::slice::from_ref(&udp_svc),
+        &[make_eps(&[("10.244.1.53", "node-a")])],
     );
     cleaner.inject_error(NftError::new(
         NftErrorKind::Io,
@@ -1911,12 +1908,18 @@ fn r3_p1_8_default_netlink_cleaner_retry_eviction_and_narrow_scope() {
             && t.service_port == 30_053
             && t.backend_ip == IpAddr::V4(Ipv4Addr::new(10, 244, 2, 53))
     }));
-    // MUST NEVER evict ClusterIP (10.96.53.10) on Cluster -> Local transition!
+    // The removed endpoint's ClusterIP flows go too; the remaining one's never.
+    assert!(
+        evicted
+            .iter()
+            .any(|t| t.service_ip == IpAddr::V4(Ipv4Addr::new(10, 96, 53, 10))),
+        "a removed endpoint loses its ClusterIP flows (got {evicted:?})"
+    );
     assert!(
         !evicted
             .iter()
-            .any(|t| t.service_ip == IpAddr::V4(Ipv4Addr::new(10, 96, 53, 10))),
-        "Cluster -> Local transition must NEVER evict ClusterIP flows (got {evicted:?})"
+            .any(|t| t.backend_ip == IpAddr::V4(Ipv4Addr::new(10, 244, 1, 53))),
+        "the remaining endpoint keeps its flows (got {evicted:?})"
     );
     // MUST NEVER evict excluded Tailscale CGNAT IP (100.64.1.10)!
     assert!(
@@ -5775,8 +5778,13 @@ fn r8_p1_1_config_change_sync_full_honors_verify_active_gen_and_discovers_gen2()
     );
 }
 
+/// RC16FC-07-R5-2 (was: R8 P2-2 required evicting the in-cluster flows of a
+/// terminating local fallback): a terminating local backend that is still
+/// SERVING keeps every UDP flow (upstream cleanup.go:74-86 ignores traffic
+/// policy and termination); once it stops serving, its external fallback
+/// exposure is evicted and the reconcile deletes its in-cluster flow.
 #[test]
-fn r8_p2_2_terminating_local_backend_evicts_in_cluster_udp_while_external_fallback_remains() {
+fn r8_p2_2_terminating_local_backend_keeps_its_udp_flows_until_it_stops_serving() {
     use rk_proxy_nft::{FakeConntrackCleaner, UdpConntrackTuple};
 
     let cfg = ProxyConfig::for_node("node-a");
@@ -5888,32 +5896,26 @@ fn r8_p2_2_terminating_local_backend_evicts_in_cluster_udp_while_external_fallba
     applier.sync_full(&st0).expect("initial sync");
     assert!(cleaner.evicted().is_empty());
 
-    // Transition st0 -> st1: local backend stays in `external_endpoints` fallback but LEAVES
-    // `cluster_endpoints` -> in-cluster/host UDP flows on ClusterIP, ExternalIP, AND NodePort
-    // MUST be evicted while remote backend 10.244.30.2 is untouched!
+    let in_cluster = rc16fc07_flow(
+        17,
+        ("10.244.40.9", 9),
+        ("10.96.97.1", 53),
+        ("10.244.30.1", 5353),
+    );
+    cleaner.insert_entry(in_cluster);
+
+    // Transition st0 -> st1: the local backend stays in the `external_endpoints`
+    // fallback but LEAVES `cluster_endpoints` while it is still serving: no
+    // flow to it is evicted (nor the remote backend's).
     applier
         .apply_diff(&diff(&st0, &st1), &st1)
         .expect("terminating local transition succeeds");
     let evicted1 = cleaner.evicted();
-    for (svc_ip, svc_port) in [
-        (IpAddr::V4(Ipv4Addr::new(10, 96, 97, 1)), 53),
-        (IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)), 53),
-        (node_ip, 30_853),
-    ] {
-        assert!(
-            evicted1.contains(&UdpConntrackTuple {
-                service_ip: svc_ip,
-                service_port: svc_port,
-                backend_ip: local_ip,
-                backend_port: 5353,
-            }),
-            "retiring InCluster exposure for terminating local backend MUST evict ({svc_ip}:{svc_port} -> {local_ip}:5353); evicted={evicted1:?}"
-        );
-    }
     assert!(
-        !evicted1.iter().any(|t| t.backend_ip == remote_ip),
-        "ready remote backend must NOT be evicted"
+        evicted1.is_empty(),
+        "a serving backend keeps its flows: {evicted1:?}"
     );
+    assert_eq!(cleaner.entries(), vec![in_cluster]);
 
     // Transition st1 -> st2: local backend now leaves `external_endpoints` fallback too ->
     // its remaining ExternalOnly exposure on ExternalIP and NodePort MUST now be evicted!
@@ -5937,10 +5939,8 @@ fn r8_p2_2_terminating_local_backend_evicts_in_cluster_udp_while_external_fallba
         );
     }
     assert!(
-        !evicted2
-            .iter()
-            .any(|t| t.service_ip == IpAddr::V4(Ipv4Addr::new(10, 96, 97, 1))),
-        "ClusterIP already evicted local backend in st1 and must not be re-evicted in st2"
+        cleaner.entries().is_empty(),
+        "the reconcile deletes the in-cluster flow of the backend that stopped serving"
     );
     assert!(
         !evicted2.iter().any(|t| t.backend_ip == remote_ip),
@@ -6454,6 +6454,9 @@ fn r9_p1_1_first_verification_read_eagain_after_cleanup_batch_enoent_forces_inve
     );
 }
 
+/// RC16FC-07-R5-2: a terminating local fallback that still serves keeps every
+/// flow; once it stops serving, the eviction of its external exposure carries
+/// the `ExternalOnly` origin filter.
 #[test]
 fn r9_p2_2_origin_scoped_conntrack_eviction_preserves_external_flow_on_in_cluster_retirement() {
     use rk_proxy_nft::{
@@ -6564,56 +6567,24 @@ fn r9_p2_2_origin_scoped_conntrack_eviction_preserves_external_flow_on_in_cluste
     applier.sync_full(&st0).expect("initial sync");
     assert!(cleaner.evicted_targets().is_empty());
 
-    // Transition st0 -> st1: sole local backend becomes terminating fallback -> retires
-    // `InClusterOnly` on NodePort & ExternalIP while keeping `ExternalOnly` active!
+    // Transition st0 -> st1: sole local backend becomes terminating fallback, still serving.
     applier
         .apply_diff(&diff(&st0, &st1), &st1)
         .expect("st0 -> st1 succeeds");
 
+    // RC16FC-07-R5-2: the local backend is still serving: no flow to it is
+    // evicted (upstream cleanup.go:74-86), whatever the origin.
     let targets1 = cleaner.evicted_targets();
-    let classifier1 = cleaner.last_classifier();
+    assert!(
+        targets1.iter().all(|t| t.tuple.backend_ip != local_backend),
+        "targets1={targets1:?}"
+    );
     let np_tuple = UdpConntrackTuple {
         service_ip: node_ip,
         service_port: 30_953,
         backend_ip: local_backend,
         backend_port: 5353,
     };
-    let ext_tuple = UdpConntrackTuple {
-        service_ip: ext_vip,
-        service_port: 53,
-        backend_ip: local_backend,
-        backend_port: 5353,
-    };
-    let cip_tuple = UdpConntrackTuple {
-        service_ip: cluster_vip,
-        service_port: 53,
-        backend_ip: local_backend,
-        backend_port: 5353,
-    };
-    assert!(
-        targets1.contains(&UdpConntrackEviction::new(
-            np_tuple,
-            UdpExposureOrigins::InClusterOnly
-        )),
-        "NodePort eviction MUST carry InClusterOnly origin filter; targets1={targets1:?}"
-    );
-    assert!(
-        targets1.contains(&UdpConntrackEviction::new(
-            ext_tuple,
-            UdpExposureOrigins::InClusterOnly
-        )),
-        "ExternalIP eviction MUST carry InClusterOnly origin filter; targets1={targets1:?}"
-    );
-    assert!(
-        targets1.contains(&UdpConntrackEviction::new(
-            cip_tuple,
-            UdpExposureOrigins::Both
-        )),
-        "ClusterIP eviction MUST carry Both origin filter; targets1={targets1:?}"
-    );
-
-    // Production matcher check with TWO (plus host/loopback) conntrack entries hitting the
-    // EXACT same `(node_ip, 30953) -> local_backend` differing ONLY by `orig.src_ip`!
     let udp = Protocol::Udp.number();
     let make_np_ct = |orig_src: IpAddr, src_port: u16| CtEntry {
         family: NFPROTO_IPV4,
@@ -6637,23 +6608,6 @@ fn r9_p2_2_origin_scoped_conntrack_eviction_preserves_external_flow_on_in_cluste
     let host_flow = make_np_ct(node_ip, 41_002);
     let loopback_flow = make_np_ct(IpAddr::V4(Ipv4Addr::LOCALHOST), 41_003);
     let external_client_flow = make_np_ct(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)), 41_004);
-
-    assert!(
-        ct_entry_matches_targets(&pod_flow, &targets1, &classifier1),
-        "pod flow in cluster_cidrs MUST be deleted when InClusterOnly retires"
-    );
-    assert!(
-        ct_entry_matches_targets(&host_flow, &targets1, &classifier1),
-        "host-originated flow from local node IP MUST be deleted when InClusterOnly retires"
-    );
-    assert!(
-        ct_entry_matches_targets(&loopback_flow, &targets1, &classifier1),
-        "loopback flow MUST be deleted when InClusterOnly retires"
-    );
-    assert!(
-        !ct_entry_matches_targets(&external_client_flow, &targets1, &classifier1),
-        "external client flow (198.51.100.10) MUST be preserved while external fallback remains active!"
-    );
 
     // Transition st1 -> st2: local backend stops serving completely -> retires `ExternalOnly`!
     cleaner.clear();
@@ -6680,6 +6634,10 @@ fn r9_p2_2_origin_scoped_conntrack_eviction_preserves_external_flow_on_in_cluste
     assert!(
         !ct_entry_matches_targets(&host_flow, &targets2, &classifier2),
         "ExternalOnly eviction must NOT match host-local flows"
+    );
+    assert!(
+        !ct_entry_matches_targets(&loopback_flow, &targets2, &classifier2),
+        "ExternalOnly eviction must NOT match loopback flows"
     );
 }
 
@@ -6975,13 +6933,9 @@ fn r10_p2_1_newly_installed_udp_vip_shadowing_node_port_evicts_stale_node_port_f
 #[test]
 fn r10_p2_2_pending_origin_scoped_eviction_snapshots_cluster_cidrs_across_narrowing() {
     use rk_proxy_model::IpCidr;
-    use rk_proxy_nft::{
-        CtEntry, CtTuple, FakeConntrackCleaner, NFPROTO_IPV4, NftError, NftErrorKind,
-        UdpConntrackTuple, ct_entry_matches_targets,
-    };
+    use rk_proxy_nft::{FakeConntrackCleaner, NftError, NftErrorKind};
 
     let node_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 105, 10));
-    let ext_vip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 55));
     let local_backend = IpAddr::V4(Ipv4Addr::new(10, 244, 1, 10));
 
     let mut cfg_wide = ProxyConfig::for_node("node-a");
@@ -7083,95 +7037,31 @@ fn r10_p2_2_pending_origin_scoped_eviction_snapshots_cluster_cidrs_across_narrow
 
     applier.sync_full(&st0).expect("initial sync");
 
-    // Step 1: Retire `InClusterOnly` on ExternalIP & NodePort while conntrack cleanup fails
-    // transiently; the pending origin-scoped eviction MUST snapshot `cfg_wide.cluster_cidrs`.
+    // RC16FC-07-R5-2: the local backend leaves `cluster_endpoints` but is still
+    // SERVING (terminating fallback): no flow to it is evicted, so an injected
+    // conntrack failure is never hit and nothing stays queued, also across the
+    // `cluster_cidrs` narrowing (upstream cleanup.go:74-86 ignores traffic
+    // policy, termination and source classification).
     cleaner.inject_error(NftError::new(
         NftErrorKind::Io,
         "evict_udp_endpoints",
         "transient ctnetlink error",
     ));
-    let err = applier
+    applier
         .apply_diff(&diff(&st0, &st1_retire), &st1_retire)
-        .expect_err("transient conntrack failure must surface error");
-    assert!(err.nft_committed(), "nftables cutover must stay committed");
-    assert!(
-        applier.has_pending_udp_evictions(),
-        "failed origin-scoped eviction must stay queued for retry"
-    );
-    assert!(cleaner.evicted_targets().is_empty());
-
-    // Step 2: Full sync narrows `cluster_cidrs` from `[10.244.0.0/16, 10.245.0.0/16]` to
-    // `[10.244.0.0/16]` and retries the pending eviction!
+        .expect("no eviction is attempted");
+    assert!(!applier.has_pending_udp_evictions());
     applier
         .sync_full(&st2_narrow_cidrs)
-        .expect("narrowing sync_full retries pending eviction");
+        .expect("narrowing sync_full");
     assert!(!applier.has_pending_udp_evictions());
-
-    let ext_tuple = UdpConntrackTuple {
-        service_ip: ext_vip,
-        service_port: 53,
-        backend_ip: local_backend,
-        backend_port: 5353,
-    };
-    let np_tuple = UdpConntrackTuple {
-        service_ip: node_ip,
-        service_port: 30_955,
-        backend_ip: local_backend,
-        backend_port: 5353,
-    };
-    let batches = cleaner.recorded_batches();
-    assert!(!batches.is_empty(), "retry must deliver eviction batch");
-    let targets = cleaner.evicted_targets();
     assert!(
-        targets.iter().any(|t| t.tuple == ext_tuple),
-        "ExternalIP eviction target missing; targets={targets:?}"
-    );
-    assert!(
-        targets.iter().any(|t| t.tuple == np_tuple),
-        "NodePort eviction target missing; targets={targets:?}"
-    );
-
-    let udp = Protocol::Udp.number();
-    let make_ct = |orig_src: IpAddr, src_port: u16| CtEntry {
-        family: NFPROTO_IPV4,
-        orig: CtTuple {
-            src_ip: orig_src,
-            dst_ip: ext_vip,
-            proto: udp,
-            src_port,
-            dst_port: 53,
-        },
-        reply: CtTuple {
-            src_ip: local_backend,
-            dst_ip: orig_src,
-            proto: udp,
-            src_port: 5353,
-            dst_port: src_port,
-        },
-        id: None,
-    };
-    let pod_removed_cidr = make_ct(IpAddr::V4(Ipv4Addr::new(10, 245, 7, 42)), 42_001);
-    let pod_retained_cidr = make_ct(IpAddr::V4(Ipv4Addr::new(10, 244, 7, 42)), 42_002);
-    let external_client = make_ct(IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)), 42_003);
-
-    let matches_any_batch = |entry: &CtEntry| {
-        batches
+        cleaner
+            .evicted_targets()
             .iter()
-            .any(|(batch, clf)| ct_entry_matches_targets(entry, batch, clf))
-    };
-    // Under `st2_narrow_cidrs`, `10.245.7.42` is NO LONGER in `cluster_cidrs`, so it is now
-    // classified as external and matches surviving `ExternalOnly(cfg_narrow)` -> PRESERVED!
-    assert!(
-        !matches_any_batch(&pod_removed_cidr),
-        "10.245.7.42 is now external under narrowed cluster_cidrs and matches surviving ExternalOnly -> MUST be preserved; batches={batches:?}"
-    );
-    assert!(
-        matches_any_batch(&pod_retained_cidr),
-        "pod in retained cluster CIDR 10.244.0.0/16 MUST be evicted"
-    );
-    assert!(
-        !matches_any_batch(&external_client),
-        "external client flow MUST be preserved"
+            .all(|t| t.tuple.backend_ip != local_backend),
+        "{:?}",
+        cleaner.evicted_targets()
     );
 }
 
@@ -7186,7 +7076,10 @@ fn r10_p2_3_source_classifier_uses_only_kernel_local_addrs_not_configured_node_p
     let kernel_local_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 106, 10));
     let moved_peer_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 106, 99));
     let ext_vip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 66));
-    let local_backend = IpAddr::V4(Ipv4Addr::new(10, 244, 1, 10));
+    // RC16FC-07-R5-2: the retired route is the REMOTE backend's in-cluster-only
+    // exposure of the external IP (ETP Local), retired because the backend is
+    // removed; a still-serving one keeps its flows.
+    let remote_backend = IpAddr::V4(Ipv4Addr::new(10, 244, 2, 20));
 
     let mut cfg = ProxyConfig::for_node("node-a");
     cfg.cluster_cidrs = vec![IpCidr::parse("10.244.0.0/16").expect("cidr")];
@@ -7263,8 +7156,11 @@ fn r10_p2_3_source_classifier_uses_only_kernel_local_addrs_not_configured_node_p
 
     let st0 =
         ProxyState::from_snapshots(&cfg, std::slice::from_ref(&svc), &[make_eps(true, false)]);
-    let st1 =
-        ProxyState::from_snapshots(&cfg, std::slice::from_ref(&svc), &[make_eps(false, true)]);
+    let mut remote_gone = make_eps(true, false);
+    if let Some(eps) = remote_gone.endpoints.as_mut() {
+        eps.truncate(1);
+    }
+    let st1 = ProxyState::from_snapshots(&cfg, std::slice::from_ref(&svc), &[remote_gone]);
 
     let cleaner = FakeConntrackCleaner::new();
     let mut applier =
@@ -7294,7 +7190,7 @@ fn r10_p2_3_source_classifier_uses_only_kernel_local_addrs_not_configured_node_p
                 == UdpConntrackTuple {
                     service_ip: ext_vip,
                     service_port: 53,
-                    backend_ip: local_backend,
+                    backend_ip: remote_backend,
                     backend_port: 5353,
                 }
         }),
@@ -7312,7 +7208,7 @@ fn r10_p2_3_source_classifier_uses_only_kernel_local_addrs_not_configured_node_p
             dst_port: 53,
         },
         reply: CtTuple {
-            src_ip: local_backend,
+            src_ip: remote_backend,
             dst_ip: orig_src,
             proto: udp,
             src_port: 5353,
@@ -7465,20 +7361,16 @@ fn r10_p2_4_load_balancer_source_ranges_narrowing_evicts_excluded_udp_flows() {
     let targets1 = cleaner.evicted_targets();
     let classifier1 = cleaner.last_classifier();
     let allowed_cidr = IpCidr::parse("203.0.113.0/24").expect("allowed cidr");
-    assert!(
-        targets1.contains(&UdpConntrackEviction::new(
-            lb_tuple,
-            UdpExposureOrigins::InClusterOnly
-        )),
-        "InClusterOnly eviction missing for LB backend; targets1={targets1:?}"
-    );
+    // RC16FC-07-R5-2: the terminating local backend still serves, so the
+    // fallback alone retires nothing; the narrowed source range (an explicit
+    // access restriction) still evicts every origin outside it.
     assert!(
         targets1.contains(&UdpConntrackEviction::outside_source_ranges(
             lb_tuple,
-            UdpExposureOrigins::ExternalOnly,
+            UdpExposureOrigins::Both,
             vec![allowed_cidr],
         )),
-        "ExternalOnly outside 203.0.113.0/24 eviction missing for LB backend; targets1={targets1:?}"
+        "outside 203.0.113.0/24 eviction missing for LB backend; targets1={targets1:?}"
     );
 
     let udp = Protocol::Udp.number();
@@ -7593,7 +7485,6 @@ fn r11_p2_1_and_2_cluster_cidrs_narrowing_widening_exact_policy_revalidation() {
 
     let node_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 111, 10));
     let ext_vip = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 111));
-    let local_backend = IpAddr::V4(Ipv4Addr::new(10, 244, 1, 10));
     let remote_backend = IpAddr::V4(Ipv4Addr::new(10, 244, 2, 20));
 
     let mut cfg_wide = ProxyConfig::for_node("node-a");
@@ -7697,7 +7588,6 @@ fn r11_p2_1_and_2_cluster_cidrs_narrowing_widening_exact_policy_revalidation() {
     let dropped_cidr_src = IpAddr::V4(Ipv4Addr::new(10, 245, 7, 42));
     let retained_cidr_src = IpAddr::V4(Ipv4Addr::new(10, 244, 1, 5));
     let external_src = IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10));
-    let loopback_src = IpAddr::V4(Ipv4Addr::LOCALHOST);
 
     let cleaner = FakeConntrackCleaner::new();
     let mut applier =
@@ -7706,216 +7596,35 @@ fn r11_p2_1_and_2_cluster_cidrs_narrowing_widening_exact_policy_revalidation() {
             .with_conntrack_cleaner(cleaner.clone())
             .with_node_port_addr_discoverer(move |_| Ok(vec![node_ip]));
 
-    // Part A (P2 #1 narrowing on InClusterOnly): remote backend stays InClusterOnly before & after
-    // `sync_full` removes `10.245.0.0/16` -> `10.245.7.42` MUST be evicted on BOTH ExternalIP and
-    // NodePort, while `10.244.1.5`, host-local, loopback, and external sources MUST be preserved!
-    let st_wide_ready = ProxyState::from_snapshots(
-        &cfg_wide,
-        std::slice::from_ref(&svc),
-        &[make_eps(true, false, true)],
-    );
-    let st_narrow_ready = ProxyState::from_snapshots(
-        &cfg_narrow,
-        std::slice::from_ref(&svc),
-        &[make_eps(true, false, true)],
-    );
+    // RC16FC-07-R5-2 (Parts A-C were: narrowing or widening `cluster_cidrs`,
+    // alone or with the local backend's terminating fallback, evicted flows by
+    // source classification): every backend here keeps SERVING, so none of
+    // those changes evicts anything (upstream cleanup.go:74-86 ignores traffic
+    // policy and termination).
+    let st = |cfg: &ProxyConfig, local_ready: bool| {
+        ProxyState::from_snapshots(
+            cfg,
+            std::slice::from_ref(&svc),
+            &[make_eps(local_ready, !local_ready, true)],
+        )
+    };
+    let st_wide_ready = st(&cfg_wide, true);
     applier.sync_full(&st_wide_ready).expect("initial sync");
     cleaner.clear();
-
-    applier
-        .sync_full(&st_narrow_ready)
-        .expect("narrowing cluster_cidrs sync_full succeeds");
-    let batches_a = cleaner.recorded_batches();
-    assert!(
-        !batches_a.is_empty(),
-        "narrowing cluster_cidrs must emit eviction for InClusterOnly remote backend"
-    );
-    let matches_a = |entry: &CtEntry| {
-        batches_a
-            .iter()
-            .any(|(b, clf)| ct_entry_matches_targets(entry, b, clf))
-    };
-    for (dst_ip, dst_port) in [(ext_vip, 53), (node_ip, 30_111)] {
+    for next in [
+        st(&cfg_narrow, true),
+        st(&cfg_narrow, false),
+        st(&cfg_wide, false),
+        st(&cfg_wide, true),
+        st(&cfg_narrow, false),
+    ] {
+        applier.sync_full(&next).expect("sync_full");
         assert!(
-            matches_a(&make_ct(
-                dst_ip,
-                dst_port,
-                remote_backend,
-                dropped_cidr_src,
-                45_001
-            )),
-            "10.245.7.42 left cluster_cidrs and no longer matches InClusterOnly -> MUST be evicted on ({dst_ip}:{dst_port})"
-        );
-        assert!(
-            !matches_a(&make_ct(
-                dst_ip,
-                dst_port,
-                remote_backend,
-                retained_cidr_src,
-                45_002
-            )),
-            "10.244.1.5 stays in cluster_cidrs -> MUST be preserved on ({dst_ip}:{dst_port})"
-        );
-        assert!(
-            !matches_a(&make_ct(dst_ip, dst_port, remote_backend, node_ip, 45_003)),
-            "host-local node_ip stays in-cluster -> MUST be preserved"
-        );
-        assert!(
-            !matches_a(&make_ct(
-                dst_ip,
-                dst_port,
-                remote_backend,
-                loopback_src,
-                45_004
-            )),
-            "loopback stays in-cluster -> MUST be preserved"
-        );
-        assert!(
-            !matches_a(&make_ct(
-                dst_ip,
-                dst_port,
-                remote_backend,
-                external_src,
-                45_005
-            )),
-            "external source never matched retired InClusterOnly -> MUST be preserved"
-        );
-        // Local backend is `Both` before and after -> never spuriously evicted!
-        assert!(
-            !matches_a(&make_ct(
-                dst_ip,
-                dst_port,
-                local_backend,
-                dropped_cidr_src,
-                45_006
-            )),
-            "Both -> Both local backend must not be evicted when cluster_cidrs narrows"
+            cleaner.recorded_batches().is_empty(),
+            "a serving backend keeps its flows: {:?}",
+            cleaner.recorded_batches()
         );
     }
-
-    // Part B (P2 #1 widening on ExternalOnly): local terminating backend stays ExternalOnly while
-    // `sync_full` ADDS `10.245.0.0/16` -> `10.245.7.42` (was external, now in-cluster!) MUST be
-    // evicted, while `198.51.100.10` (still external) and `10.244.1.5` (never ExternalOnly) are
-    // preserved!
-    let st_narrow_term = ProxyState::from_snapshots(
-        &cfg_narrow,
-        std::slice::from_ref(&svc),
-        &[make_eps(false, true, true)],
-    );
-    let st_wide_term = ProxyState::from_snapshots(
-        &cfg_wide,
-        std::slice::from_ref(&svc),
-        &[make_eps(false, true, true)],
-    );
-    applier
-        .sync_full(&st_narrow_term)
-        .expect("transition to terminating local backend");
-    cleaner.clear();
-
-    applier
-        .sync_full(&st_wide_term)
-        .expect("widening cluster_cidrs sync_full succeeds");
-    let batches_b = cleaner.recorded_batches();
-    assert!(
-        !batches_b.is_empty(),
-        "widening cluster_cidrs must emit eviction for ExternalOnly local backend"
-    );
-    let matches_b = |entry: &CtEntry| {
-        batches_b
-            .iter()
-            .any(|(b, clf)| ct_entry_matches_targets(entry, b, clf))
-    };
-    assert!(
-        matches_b(&make_ct(
-            ext_vip,
-            53,
-            local_backend,
-            dropped_cidr_src,
-            45_101
-        )),
-        "10.245.7.42 entered cluster_cidrs and no longer matches ExternalOnly -> MUST be evicted!"
-    );
-    assert!(
-        !matches_b(&make_ct(ext_vip, 53, local_backend, external_src, 45_102)),
-        "198.51.100.10 stays external -> MUST be preserved!"
-    );
-    assert!(
-        !matches_b(&make_ct(
-            ext_vip,
-            53,
-            local_backend,
-            retained_cidr_src,
-            45_103
-        )),
-        "10.244.1.5 never matched retired ExternalOnly -> MUST be preserved!"
-    );
-
-    // Part C (P2 #2 simultaneous Both -> ExternalOnly AND cluster_cidrs narrowing):
-    // `10.245.7.42` becomes external under narrowed CIDRs and matches surviving ExternalOnly ->
-    // PRESERVED! Meanwhile `10.244.1.5` and `node_ip` (still in-cluster) are EVICTED!
-    applier
-        .sync_full(&st_wide_ready)
-        .expect("reset to wide ready");
-    cleaner.clear();
-
-    applier
-        .sync_full(&st_narrow_term)
-        .expect("simultaneous Both -> ExternalOnly + CIDR narrowing succeeds");
-    let batches_c = cleaner.recorded_batches();
-    let matches_c = |entry: &CtEntry| {
-        batches_c
-            .iter()
-            .any(|(b, clf)| ct_entry_matches_targets(entry, b, clf))
-    };
-    assert!(
-        !matches_c(&make_ct(
-            ext_vip,
-            53,
-            local_backend,
-            dropped_cidr_src,
-            45_201
-        )),
-        "10.245.7.42 is now external under narrowed CIDRs and matches surviving ExternalOnly -> MUST be preserved!"
-    );
-    assert!(
-        !matches_c(&make_ct(ext_vip, 53, local_backend, external_src, 45_202)),
-        "external client MUST be preserved!"
-    );
-    assert!(
-        matches_c(&make_ct(
-            ext_vip,
-            53,
-            local_backend,
-            retained_cidr_src,
-            45_203
-        )),
-        "10.244.1.5 stays in-cluster and fails surviving ExternalOnly -> MUST be evicted!"
-    );
-    assert!(
-        matches_c(&make_ct(ext_vip, 53, local_backend, node_ip, 45_204)),
-        "host-local node_ip stays in-cluster -> MUST be evicted!"
-    );
-    // And in the exact same sync, remote_backend stayed InClusterOnly while 10.245.0.0/16 dropped:
-    assert!(
-        matches_c(&make_ct(
-            ext_vip,
-            53,
-            remote_backend,
-            dropped_cidr_src,
-            45_205
-        )),
-        "remote_backend InClusterOnly flow from dropped 10.245.7.42 MUST be evicted!"
-    );
-    assert!(
-        !matches_c(&make_ct(
-            ext_vip,
-            53,
-            remote_backend,
-            retained_cidr_src,
-            45_206
-        )),
-        "remote_backend InClusterOnly flow from retained 10.244.1.5 MUST be preserved!"
-    );
 
     // Part D: Complete removal of InClusterOnly remote backend fails transiently, then retries
     // after `cluster_cidrs` narrows -> BOTH `10.245.7.42` (old CIDR) AND `10.244.1.5` MUST be
@@ -11408,12 +11117,12 @@ fn r16_p2_3_origin_scoped_retired_policy_preserves_historical_local_routes_and_a
         );
     }
 
-    // Part C: Surviving `InClusterOnly` policy MUST always evaluate against the current
-    // classifier while retired policy evaluates against its snapshotted `local_routes`.
-    // Retire while `192.0.2.0/24` is local and `RTM_GETADDR` fails -> re-create the same
-    // `InClusterOnly` service AFTER `192.0.2.0/24` is withdrawn -> flow from `192.0.2.99`
-    // (no longer local!) IS evicted, while pod flow `10.244.163.99` (still in-cluster!)
-    // is PRESERVED!
+    // Part C, RC16FC-07-R5-2: retire while `192.0.2.0/24` is local and
+    // `RTM_GETADDR` fails -> re-create the same service (its remote backend
+    // SERVING again) after `192.0.2.0/24` is withdrawn -> the deferred eviction
+    // is dropped: neither the flow from `192.0.2.99` nor the pod flow is
+    // evicted (upstream cleanup.go:74-86 keeps every flow to a serving
+    // endpoint, whatever its source classification).
     {
         let addrs_state: Arc<Mutex<Result<Vec<IpAddr>, ()>>> = Arc::new(Mutex::new(Err(())));
         let routes_state: Arc<Mutex<Result<LocalRouteTable, ()>>> =
@@ -11468,8 +11177,8 @@ fn r16_p2_3_origin_scoped_retired_policy_preserves_historical_local_routes_and_a
         let pod_src = IpAddr::V4(Ipv4Addr::new(10, 244, 163, 99));
         let dst_lo = IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1));
         assert!(
-            matches_any(&make_flow(host_src, dst_lo, 48_321)),
-            "withdrawn host-local src=192.0.2.99 -> dst=127.0.0.1:30053 is no longer allowed by surviving InClusterOnly and MUST be evicted; batches={batches:?}"
+            !matches_any(&make_flow(host_src, dst_lo, 48_321)),
+            "src=192.0.2.99 -> dst=127.0.0.1:30053 reaches a serving backend and MUST be preserved; batches={batches:?}"
         );
         assert!(
             !matches_any(&make_flow(pod_src, dst_lo, 48_322)),
@@ -14040,6 +13749,108 @@ fn rc16fc07_udp_reconcile_reruns_when_serving_changes() {
     assert!(!next.has_pending_udp_evictions());
 }
 
+/// RC16FC-07-R5-2: the scoped evictions keep every flow to a SERVING endpoint
+/// (upstream cleanup.go:74-86), on one applier, whatever the endpoint selection.
+/// A UDP NodePort Service with an external IP has only A, ready when the kept
+/// table is adopted; flows reach A through the `ClusterIP`, the external IP and
+/// the NodePort. A starts draining while B is ready (A leaves the selected
+/// routes): every flow to A survives both cleaner methods. A is then removed
+/// while both cleaner methods fail (A's scoped evictions are deferred), and is
+/// back as draining before the retry: the deferred evictions are dropped.
+/// Once A stops serving, its flows are deleted; B's always survive.
+#[test]
+fn rc16fc07_scoped_evictions_keep_a_draining_endpoint_until_it_stops_serving() {
+    use std::sync::Arc;
+
+    use rk_proxy_nft::FakeConntrackCleaner;
+
+    let cfg = ProxyConfig::for_node("node-a");
+    let mut svc = r6_make_svc("dns", "10.96.95.5", "UDP", 53, 5353, 30_653, "None");
+    svc.spec.external_ips = vec!["198.51.100.15".to_owned()];
+    let svcs = [svc];
+    let node_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
+    let (t, f) = (true, false);
+    let st = |eps: &[(&str, bool, bool, bool)]| {
+        ProxyState::from_snapshots(&cfg, &svcs, &[rc16fc07_eps("dns", "UDP", 5353, eps)])
+    };
+    let (a, b) = ("10.244.35.1", "10.244.35.2");
+    let a_ready = st(&[(a, t, t, f)]);
+    let draining = st(&[(a, f, t, t), (b, t, t, f)]);
+    let b_only = st(&[(b, t, t, f)]);
+    let not_serving = st(&[(a, f, f, t), (b, t, t, f)]);
+    let cl = ("10.244.40.5", 9);
+    let flows = |be: &str| {
+        [
+            ("10.96.95.5", 53),
+            ("198.51.100.15", 53),
+            ("192.0.2.10", 30_653),
+        ]
+        .map(|dst| rc16fc07_flow(17, cl, dst, (be, 5353)))
+    };
+    let (fa, fb) = (flows(a), flows(b));
+    let all: Vec<CtEntry> = fa.iter().chain(&fb).copied().collect();
+
+    let backend = Arc::new(FakeNftBackend::new());
+    let cleaner = FakeConntrackCleaner::new();
+    let applier = || {
+        ProxyNftApplier::new(Arc::clone(&backend))
+            .unwrap()
+            .with_conntrack_cleaner(cleaner.clone())
+            .with_node_port_addr_discoverer(move |_| Ok(vec![node_ip]))
+    };
+    let mut first = applier();
+    first.sync_full(&a_ready).unwrap();
+    drop(first);
+    for e in fa {
+        cleaner.insert_entry(e); // through the kept table, while stopped
+    }
+    let mut next = adopt_live_marker(applier(), &backend);
+    next.sync_full(&a_ready).unwrap();
+    for e in fb {
+        cleaner.insert_entry(e);
+    }
+
+    next.apply_diff(&diff(&a_ready, &draining), &draining)
+        .unwrap();
+    let a_ip: IpAddr = a.parse().unwrap();
+    assert!(
+        cleaner.evicted().iter().all(|t| t.backend_ip != a_ip),
+        "no scoped eviction targets draining A: {:?}",
+        cleaner.evicted()
+    );
+    assert_eq!(rc16fc07_order(&all, &cleaner.entries()), all, "A drains");
+
+    next.apply_diff(&diff(&draining, &a_ready), &a_ready)
+        .unwrap();
+    let fail = || NftError::new(NftErrorKind::Io, "conntrack", "injected");
+    cleaner.inject_error(fail());
+    cleaner.inject_reconcile_error(fail());
+    let err = next
+        .apply_diff(&diff(&a_ready, &b_only), &b_only)
+        .expect_err("both cleaner methods fail");
+    assert!(err.nft_committed(), "{err}");
+    assert!(next.has_pending_udp_evictions());
+    // The first scoped batch and the reconcile failed; later batches may have
+    // deleted some A flows already (A was gone then). The deferred ones stay.
+    let deferred = cleaner.entries();
+    assert!(
+        fa.iter().any(|e| deferred.contains(e)),
+        "an A flow is still deferred: {deferred:?}"
+    );
+    next.apply_diff(&diff(&b_only, &draining), &draining)
+        .unwrap();
+    assert!(!next.has_pending_udp_evictions());
+    assert_eq!(
+        cleaner.entries(),
+        deferred,
+        "A serves again before the retry"
+    );
+
+    next.apply_diff(&diff(&draining, &not_serving), &not_serving)
+        .unwrap();
+    assert_eq!(cleaner.entries(), fb.to_vec(), "A stopped serving");
+}
+
 /// RC16FC-07-R4-2: the reconcile judges a frontend by the Service the
 /// dataplane dispatches it to, and an `ip:port` frontend that contains the
 /// backend still falls through to the NodePort check (upstream
@@ -14205,6 +14016,125 @@ fn rc16fc07_failed_udp_reconcile_retries_against_the_latest_state() {
     assert!(!next.has_pending_udp_evictions());
     assert_eq!(cleaner.entries(), vec![fb, fc]);
     assert_eq!(cleaner.reconciles().len(), done + 1);
+}
+
+/// RC16FC-07-R5-1: an apply that fails before anything is sent keeps the last
+/// committed state for the owed reconcile. B is committed over A's kept flow
+/// and the reconcile fails; the apply towards B+C fails at its first owner
+/// probe (transient I/O, nothing sent, no full resync due); C is gone again
+/// before the retry, so the controller's diff is empty: the retry still
+/// deletes the A flow and keeps B's.
+#[test]
+fn rc16fc07_definite_apply_failure_keeps_the_owed_udp_reconcile() {
+    use std::sync::Arc;
+
+    use rk_proxy_nft::FakeConntrackCleaner;
+
+    let cfg = ProxyConfig::for_node("node-a");
+    let svcs = [r6_make_svc("dns", "10.96.95.6", "UDP", 53, 5353, 0, "None")];
+    let st = |ips: &[&str]| {
+        ProxyState::from_snapshots(&cfg, &svcs, &[r6_make_eps("dns", "UDP", 5353, ips)])
+    };
+    let (a, b_only, b_c) = (
+        st(&["10.244.36.1"]),
+        st(&["10.244.36.2"]),
+        st(&["10.244.36.2", "10.244.36.3"]),
+    );
+    let to = |src: &str, be: &str| rc16fc07_flow(17, (src, 9), ("10.96.95.6", 53), (be, 5353));
+    let (fa, fb) = (
+        to("10.244.40.1", "10.244.36.1"),
+        to("10.244.40.2", "10.244.36.2"),
+    );
+    let io = |what: &str| NftError::new(NftErrorKind::Io, what, "injected");
+
+    let backend = Arc::new(FakeNftBackend::new());
+    let cleaner = FakeConntrackCleaner::new();
+    let applier = || {
+        ProxyNftApplier::new(Arc::clone(&backend))
+            .unwrap()
+            .with_conntrack_cleaner(cleaner.clone())
+    };
+    let mut first = applier();
+    first.sync_full(&a).unwrap();
+    drop(first);
+    cleaner.insert_entry(fa);
+    cleaner.insert_entry(fb);
+
+    let mut next = adopt_live_marker(applier(), &backend);
+    cleaner.inject_reconcile_error(io("ct dump"));
+    let err = next.sync_full(&b_only).unwrap_err();
+    assert!(err.nft_committed(), "B is live: {err}");
+
+    backend.inject_probe_error(io("probe owned table"));
+    let err = next
+        .apply_diff(&diff(&b_only, &b_c), &b_c)
+        .expect_err("the first owner probe fails");
+    assert!(!err.nft_committed(), "nothing was sent: {err}");
+    assert!(!next.needs_full_resync(), "a definite failure");
+    assert!(next.has_pending_udp_evictions(), "the reconcile stays owed");
+    assert_eq!(cleaner.entries(), vec![fa, fb]);
+
+    next.apply_diff(&diff(&b_only, &b_only), &b_only).unwrap();
+    assert_eq!(cleaner.entries(), vec![fb], "the A flow is deleted");
+    assert!(!next.has_pending_udp_evictions());
+}
+
+/// RC16FC-07-R5-3: the reconcile runs on upstream's triggers only (a sync whose
+/// UDP serving endpoints changed, v1.37.3 nftables/proxier.go:1916-1919 and
+/// endpointschangetracker.go:212-229, plus every applier's first apply). After
+/// the first reconcile a session reaches D through another Service's
+/// `ClusterIP` on the NodePort number 30553 (stale by upstream's port-only
+/// NodePort match, cleanup.go:149-155). Adding a selectorless UDP Service
+/// without endpoints (a new empty frontend) is no trigger: the session
+/// survives. An endpoint change of the NodePort Service is one: upstream's
+/// sweep deletes the session there too.
+#[test]
+fn rc16fc07_udp_reconcile_runs_only_on_upstream_triggers() {
+    use rk_proxy_nft::FakeConntrackCleaner;
+
+    let cfg = ProxyConfig::for_node("node-a");
+    let np = r6_make_svc("np", "10.96.95.7", "UDP", 53, 5353, 30_553, "None");
+    let other = r6_make_svc("other", "10.96.95.8", "UDP", 30_553, 5353, 0, "None");
+    let empty = r6_make_svc("empty", "10.96.95.9", "UDP", 53, 5353, 0, "None");
+    let st = |svcs: &[Service], np_ips: &[&str]| {
+        ProxyState::from_snapshots(
+            &cfg,
+            svcs,
+            &[
+                r6_make_eps("np", "UDP", 5353, np_ips),
+                r6_make_eps("other", "UDP", 5353, &["10.244.37.4"]),
+            ],
+        )
+    };
+    let base = st(&[np.clone(), other.clone()], &["10.244.37.2"]);
+    let with_empty = st(&[np.clone(), other.clone(), empty], &["10.244.37.2"]);
+    let scaled = st(&[np, other], &["10.244.37.2", "10.244.37.3"]);
+    let session = rc16fc07_flow(
+        17,
+        ("10.244.40.7", 9),
+        ("10.96.95.8", 30_553),
+        ("10.244.37.4", 5353),
+    );
+
+    let cleaner = FakeConntrackCleaner::new();
+    let mut applier = ProxyNftApplier::new(FakeNftBackend::new())
+        .unwrap()
+        .with_conntrack_cleaner(cleaner.clone());
+    applier.sync_full(&base).unwrap();
+    assert_eq!(cleaner.reconciles().len(), 1, "the first apply reconciles");
+    cleaner.insert_entry(session);
+
+    applier
+        .apply_diff(&diff(&base, &with_empty), &with_empty)
+        .unwrap();
+    assert_eq!(cleaner.reconciles().len(), 1, "a Service-only change");
+    assert_eq!(cleaner.entries(), vec![session], "the session survives");
+
+    applier
+        .apply_diff(&diff(&with_empty, &scaled), &scaled)
+        .unwrap();
+    assert_eq!(cleaner.reconciles().len(), 2, "an endpoint change");
+    assert!(cleaner.entries().is_empty(), "as upstream's sweep");
 }
 
 /// RC16FC-07-R4-5: `rustkube uninstall` reads the UDP frontends of the kept

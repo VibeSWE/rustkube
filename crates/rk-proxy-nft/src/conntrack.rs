@@ -797,6 +797,11 @@ pub struct CtEntry {
 /// first-claimant-wins by `rk-proxy-model`); upstream overwrites in Go map order
 /// (cleanup.go:103-121), so the owner is unspecified there.
 ///
+/// R5-7, the upstream limit kept: only CURRENT frontends are judged. A Service
+/// deleted while no proxy ran, or a NodePort whose Service has no serving
+/// endpoints, has no entry, so a sustained flow to it survives a restart, as
+/// with upstream (cleanup.go:67-123); a host reboot clears it.
+///
 /// [`Self::retire_node_port`] adds a NodePort with no serving set that matches
 /// only translated flows (`rustkube uninstall`: nothing serves it afterwards).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
@@ -1051,6 +1056,10 @@ impl ConntrackCleaner for FakeConntrackCleaner {
             return Err(err);
         }
         guard.evicted.extend_from_slice(removed);
+        // RC16FC-07-R5-2: both cleaner methods act on the same live entries.
+        guard
+            .entries
+            .retain(|e| !ct_entry_matches_targets(e, removed, classifier));
         guard.last_classifier = classifier.clone();
         guard.batches.push((removed.to_vec(), classifier.clone()));
         Ok(removed.len())
