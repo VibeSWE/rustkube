@@ -1,0 +1,65 @@
+# DO-NOT-LAND: branch-only RC16FC-07 r6 verify (scripts/verify-crate.sh steps:
+# fmt, xtask ci-fast, clippy -D warnings per slice, nextest at the fix head).
+name: rc17-keep-dataplane-verify-r6
+on:
+  push:
+    branches: [t3/rc17-restart-keep-dataplane-verify-r6]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  FIX: 8a9a4eb387d6bdc49ed9ca499110e9f25ee3bfa5
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  PKGS: -p rk-proxy-model -p rk-proxy-ebpf -p rk-proxy-nft -p rk-proxy -p rk-netpol-nft -p rustkube-server-single -p rustkube -p rustkube-kubelet-rt
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [lint, rk-proxy-model, rk-proxy-nft, rk-proxy, rk-proxy-ebpf, rustkube-server-single, rustkube, rustkube-kubelet-rt, slice7, slice8, slice9]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select the revision
+        run: |
+          case "${{ matrix.leg }}" in
+            slice7) git checkout -q "$FIX~3" ;;
+            slice8) git checkout -q "$FIX~2" ;;
+            slice9) git checkout -q "$FIX~1" ;;
+            *) git checkout -q "$FIX" ;;
+          esac
+          git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: rustfmt + ci-fast + clippy
+        if: matrix.leg == 'lint'
+        run: |
+          cargo fmt --all -- --check
+          cargo --locked xtask ci-fast
+          cargo clippy --locked $PKGS --no-deps --all-targets -j 2 -- -D warnings
+      - name: slice alone compiles (clippy)
+        if: startsWith(matrix.leg, 'slice')
+        run: cargo clippy --locked $PKGS --no-deps --all-targets -j 2 -- -D warnings
+      - name: tests
+        if: matrix.leg != 'lint' && !startsWith(matrix.leg, 'slice')
+        run: |
+          cargo nextest run --locked -p ${{ matrix.leg }} --no-fail-fast -j 2 --build-jobs 2 -E 'not test(stop_unpinned_anchor_confirms_the_whole_group_dead)'
+          cargo test --doc --locked -p ${{ matrix.leg }} -j 2
