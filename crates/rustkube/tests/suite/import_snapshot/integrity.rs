@@ -6,6 +6,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+mod bundle_kinds;
 mod first_boot;
 
 use super::{
