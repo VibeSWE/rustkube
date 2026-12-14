@@ -16,17 +16,17 @@ use super::udp_r9_shim as shim;
 use super::*;
 
 /// One family's addresses for a scenario.
-struct Fam {
-    client: (&'static str, u16),
-    node: &'static str,
+pub(super) struct Fam {
+    pub(super) client: (&'static str, u16),
+    pub(super) node: &'static str,
     /// Two VIPs: an external IP and a LoadBalancer ingress IP.
-    ext: &'static str,
-    lb: &'static str,
-    cluster_ips: [&'static str; 3],
-    pods: [&'static str; 5],
+    pub(super) ext: &'static str,
+    pub(super) lb: &'static str,
+    pub(super) cluster_ips: [&'static str; 3],
+    pub(super) pods: [&'static str; 5],
 }
 
-const V4: Fam = Fam {
+pub(super) const V4: Fam = Fam {
     client: ("203.0.113.9", 4000),
     node: shim::NODE,
     ext: "198.51.100.81",
@@ -41,7 +41,7 @@ const V4: Fam = Fam {
     ],
 };
 
-const V6: Fam = Fam {
+pub(super) const V6: Fam = Fam {
     client: ("2001:db8:1::9", 4000),
     node: shim::NODE6,
     ext: "2001:db8:81::81",
@@ -56,7 +56,7 @@ const V6: Fam = Fam {
     ],
 };
 
-fn with_lb(mut svc: Service, ip: &str) -> Service {
+pub(super) fn with_lb(mut svc: Service, ip: &str) -> Service {
     svc.spec.type_ = "LoadBalancer".to_owned();
     svc.status = ServiceStatus {
         load_balancer: LoadBalancerStatus {

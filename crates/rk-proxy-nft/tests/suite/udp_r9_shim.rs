@@ -17,10 +17,16 @@ pub(crate) const NODE6: &str = "2001:db8::10";
 /// The least time between two cleanups.
 pub(crate) const SPACING: Duration = UDP_RECONCILE_MIN_INTERVAL;
 
-/// A cleaner for one scenario.
+/// A cleaner for one scenario (r10: no local route snapshot).
 pub(crate) fn cleaner() -> FakeConntrackCleaner {
     FakeConntrackCleaner::new()
 }
+
+/// r10 takes no local route snapshot.
+pub(crate) fn set_local(_cleaner: &FakeConntrackCleaner, _addrs: &[&str]) {}
+
+/// r10 takes no local route snapshot, so none can fail.
+pub(crate) fn fail_next_local_routes(_cleaner: &FakeConntrackCleaner) {}
 
 /// Makes the next cleanup dump fail.
 pub(crate) fn fail_next_dump(cleaner: &FakeConntrackCleaner) {

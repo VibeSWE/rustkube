@@ -7219,6 +7219,8 @@ fn rc16fc07_udp_reconcile_follows_dispatch_ownership_and_falls_through() {
 
     let backend = Arc::new(FakeNftBackend::new());
     let cleaner = FakeConntrackCleaner::new();
+    // R11 (R10-1): X is a node address.
+    udp_r9_shim::set_local(&cleaner, &["192.0.2.10"]);
     for e in all {
         cleaner.insert_entry(e);
     }
@@ -7600,6 +7602,8 @@ fn rc16fc07_uninstall_flushes_the_udp_flows_a_kept_table_translated() {
 
 #[path = "suite/udp_r10.rs"]
 mod udp_r10;
+#[path = "suite/udp_r11.rs"]
+mod udp_r11;
 #[path = "suite/udp_r9.rs"]
 mod udp_r9;
 #[path = "suite/udp_r9_impl.rs"]

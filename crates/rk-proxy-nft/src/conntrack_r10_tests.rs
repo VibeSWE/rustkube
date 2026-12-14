@@ -154,7 +154,7 @@ fn spawn<T: Send + 'static>(f: impl FnOnce() -> T + Send + 'static) -> JoinHandl
 /// and deletes the stale entry on the unchanged target, leaving the live one.
 #[test]
 fn r10_r9_4_dump_intr_exhaustion_cleans_best_effort_then_recovers() {
-    let (cleaner, peer) = pair(PEER_WAIT);
+    let (mut cleaner, peer) = pair(PEER_WAIT);
     let (stale, stale2, live) = (udp(9, 1), udp(8, 2), udp(1, 3));
     let peer_thread = spawn(move || {
         for _ in 0..4 {
@@ -184,7 +184,7 @@ fn r10_r9_4_dump_intr_exhaustion_cleans_best_effort_then_recovers() {
 /// still sent and succeeds, and the pass reports the refusal.
 #[test]
 fn r10_r9_6_kernel_refusal_does_not_stop_the_next_delete() {
-    let (cleaner, peer) = pair(PEER_WAIT);
+    let (mut cleaner, peer) = pair(PEER_WAIT);
     let (a, b) = (udp(8, 1), udp(9, 2));
     let peer_thread = spawn(move || {
         assert!(answer_dump(&peer, &[a, b], false));
@@ -205,7 +205,7 @@ fn r10_r9_6_kernel_refusal_does_not_stop_the_next_delete() {
 /// into a dead socket.
 #[test]
 fn r10_r9_6_silent_peer_aborts_the_pass() {
-    let (cleaner, peer) = pair(Duration::from_millis(300));
+    let (mut cleaner, peer) = pair(Duration::from_millis(300));
     let (a, b) = (udp(8, 1), udp(9, 2));
     let peer_thread = spawn(move || {
         assert!(answer_dump(&peer, &[a, b], false));
@@ -230,7 +230,7 @@ fn r10_r9_6_silent_peer_aborts_the_pass() {
 #[test]
 fn r10_r9_6_pass_deadline_stops_with_incomplete() {
     let (cleaner, peer) = pair(PEER_WAIT);
-    let cleaner = shim::with_deadline(cleaner, Duration::ZERO);
+    let mut cleaner = shim::with_deadline(cleaner, Duration::ZERO);
     let a = udp(8, 1);
     let peer_thread = spawn(move || {
         assert!(answer_dump(&peer, &[a], false));
@@ -241,4 +241,58 @@ fn r10_r9_6_pass_deadline_stops_with_incomplete() {
         .expect_err("deadline");
     assert!(shim::is_incomplete(&err), "incomplete pass: {err}");
     assert_eq!(peer_thread.join().expect("peer"), vec![], "no delete");
+}
+
+/// R11 (audit2 R10-3): the pass deadline holds INSIDE a multipart dump. A
+/// peer streams rows on time but sends `NLMSG_DONE` only after 1.2 s; with
+/// a 400 ms deadline the pass stops near the deadline as incomplete (no row
+/// matched, so a late but complete dump would have looked clean). The next
+/// pass does not read the abandoned reply: it runs on a fresh socket and
+/// deletes its stale entry, while the old socket sees nothing more.
+#[test]
+fn r11_r10_3_deadline_stops_a_slow_dump_and_the_next_pass_gets_a_fresh_socket() {
+    let (cleaner, peer) = pair(PEER_WAIT);
+    let mut cleaner = shim::with_deadline(cleaner, Duration::from_millis(400));
+    let (fresh, peer2) = rustix::net::socketpair(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .expect("socketpair");
+    sockopt::set_socket_timeout(&fresh, Timeout::Recv, Some(PEER_WAIT)).expect("timeout");
+    sockopt::set_socket_timeout(&peer2, Timeout::Recv, Some(PEER_WAIT)).expect("timeout");
+    shim::with_replacement(&mut cleaner, fresh);
+    let (live, stale) = (udp(1, 1), udp(9, 2));
+    let slow = spawn(move || {
+        let Some((_, seq, _)) = next_request(&peer) else {
+            return Some("no dump request".to_owned());
+        };
+        for _ in 0..4 {
+            // A closed reader (the cleaner gave up) is fine.
+            rustix::net::send(&peer, &row(seq, &live), SendFlags::empty()).ok();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::thread::sleep(Duration::from_millis(800));
+        rustix::net::send(&peer, &done(seq, false), SendFlags::empty()).ok();
+        next_request(&peer).map(|(t, _, _)| format!("old socket got request type {t}"))
+    });
+    let fresh_peer = spawn(move || {
+        assert!(answer_dump(&peer2, &[live, stale], false), "fresh dump");
+        answer_deletes(&peer2, &[Some(0)], true)
+    });
+    let is_stale = |e: &CtEntry| e.reply.src_ip == stale.reply.src_ip;
+    let start = std::time::Instant::now();
+    let err = cleaner
+        .evict_matching(NFPROTO_IPV4, is_stale)
+        .expect_err("a dump still running at the deadline is no clean pass");
+    let took = start.elapsed();
+    assert!(shim::is_incomplete(&err), "incomplete pass: {err}");
+    assert!(
+        took < Duration::from_millis(900),
+        "stopped near the deadline: {took:?}"
+    );
+    assert_eq!(cleaner.evict_matching(NFPROTO_IPV4, is_stale).unwrap(), 1);
+    assert_eq!(fresh_peer.join().expect("fresh peer"), vec![stale.orig]);
+    assert_eq!(slow.join().expect("slow peer"), None);
 }
