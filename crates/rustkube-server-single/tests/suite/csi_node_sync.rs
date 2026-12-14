@@ -16,8 +16,9 @@
 //!   `CSINode` is healed
 //!   (provisioner + sync converge without clobbering each other); a plugin
 //!   claiming the built-in name is refused; after a restart live drivers
-//!   re-register and entries of drivers that never registered again are
-//!   left alone (no start-up pruning).
+//!   re-register and entries of drivers that never registered again stay
+//!   within the start-up grace (`STARTUP_RECONCILE_GRACE`; removal after it
+//!   is covered by the crate's own `csi_node_sync::server_tests`).
 //!
 //! Conflict / outage / `413` / immutable-change fault injection lives in the
 //! crate's own `csi_node_sync::server_tests` (the sync constructor that
@@ -313,8 +314,8 @@ async fn external_csi_drivers_sync_into_csinode_next_to_the_builtin_driver() {
     drop(forged);
 
     // 6. Restart: the live driver re-registers and stays; an entry left
-    //    behind by a driver that never registers again is not pruned
-    //    (removal happens only on an observed deregistration).
+    //    behind by a driver that never registers again stays within the
+    //    start-up grace (live plugins get time to re-register first).
     csi.shutdown();
     assert!(!csi.syncs_csi_node());
     drop(csi);
