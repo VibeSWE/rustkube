@@ -325,48 +325,28 @@ fn container_kind(pod: &v1::Pod, name: &str) -> Option<Kind> {
     }
 }
 
-/// F-340: a published container status as journal evidence: its current
-/// attempt (`restartCount`; running, terminated, or waiting after a
-/// termination) and its `lastState.terminated`. A waiting container with no
-/// termination is no evidence.
-fn status_observation(uid: &str, ps: &v1::ContainerStatus) -> (Option<Observed>, Option<Observed>) {
+/// F-340 (rule 4, F340-R3-3): a published container status is a hint,
+/// never evidence. Only a `running` status seeds anything: its attempt
+/// (`restartCount`) as "was running, pending reconcile" (upstream's
+/// `oldStatus.State.Running`, the input to the missing-container branch of
+/// `convertToAPIContainerStatuses`). A published termination never creates
+/// a terminal record or a counted attempt, and is never attributed to
+/// another attempt.
+fn status_hint(uid: &str, ps: &v1::ContainerStatus) -> Option<Observed> {
+    let r = ps.state.running.as_ref()?;
     let rc = u32::try_from(ps.restart_count).unwrap_or(0);
     let id = ps
         .container_id
         .strip_prefix(crate::status::CONTAINER_ID_PREFIX)
         .filter(|id| !id.is_empty())
         .map_or_else(|| container_id(uid, &ps.name, rc), str::to_owned);
-    let ended = |attempt: u32, id: String, t: &v1::ContainerStateTerminated| Observed {
-        attempt,
+    Some(Observed {
+        attempt: rc,
         id,
-        phase: Phase::Exited,
-        started_ns: time_ns(&t.started_at),
-        exit: Some(crate::runtime::ContainerExit {
-            code: t.exit_code,
-            signal: t.signal,
-            reason: t.reason.clone(),
-            finished_ns: time_ns(&t.finished_at),
-        }),
-    };
-    let last = ps.last_state.terminated.as_deref();
-    let before = || last.map(|t| ended(rc.saturating_sub(1), String::new(), t));
-    if let Some(r) = &ps.state.running {
-        let cur = Observed {
-            attempt: rc,
-            id,
-            phase: Phase::Running,
-            started_ns: time_ns(&r.started_at),
-            exit: None,
-        };
-        return (Some(cur), before());
-    }
-    if let Some(t) = ps.state.terminated.as_deref() {
-        return (Some(ended(rc, id, t)), before());
-    }
-    match (ps.state.waiting.as_ref(), last) {
-        (Some(_), Some(t)) => (Some(ended(rc, id, t)), None),
-        _ => (None, None),
-    }
+        phase: Phase::Running,
+        started_ns: time_ns(&r.started_at),
+        exit: None,
+    })
 }
 
 /// F-340: the `lastState.terminated` published for container `name` while
@@ -4811,8 +4791,7 @@ impl<E: KubeletEnv> Worker<E> {
             let Some(kind) = container_kind(&pod, &ps.name) else {
                 continue;
             };
-            let (cur, last) = status_observation(&self.uid, ps);
-            if let Some(o) = cur {
+            if let Some(o) = status_hint(&self.uid, ps) {
                 match journal.get_mut(&ps.name) {
                     Some(e) => {
                         e.observe(&o, true);
@@ -4821,9 +4800,6 @@ impl<E: KubeletEnv> Worker<E> {
                         journal.insert(ps.name.clone(), Entry::first(&ps.name, kind, &o, true));
                     }
                 }
-            }
-            if let (Some(e), Some(l)) = (journal.get_mut(&ps.name), last) {
-                e.observe_last(&l);
             }
         }
         let uncertain = self.sh.prior_ckpt.uncertain(&self.uid);
@@ -4849,17 +4825,15 @@ impl<E: KubeletEnv> Worker<E> {
     }
 
     /// F340-R3-7 / approved (e): container `name` is one-shot work, held
-    /// while its history is uncertain: an ephemeral container, an effective
-    /// `Never` container (init or app, [`restarts_on_failure`]), or a
-    /// regular init container whose published attempt completed. Anything
-    /// else may run more than once (upstream at-least-once `OnFailure` /
-    /// `Always`): its lost attempt is recovered and restarted by policy.
-    fn one_shot(&self, name: &str, published_success: bool) -> bool {
+    /// while its history is uncertain: an ephemeral container or an
+    /// effective `Never` container (init or app, [`restarts_on_failure`]).
+    /// Anything else may run more than once (upstream at-least-once
+    /// `OnFailure` / `Always`): its lost attempt is recovered and restarted
+    /// by policy. (A published completion is a hint, never evidence: rule 4.)
+    fn one_shot(&self, name: &str) -> bool {
         let policy = restart_policy(&self.pod);
         match find_spec(&self.pod, name) {
-            Some((c, true)) => {
-                !is_sidecar(c) && (!restarts_on_failure(c, policy) || published_success)
-            }
+            Some((c, true)) => !is_sidecar(c) && !restarts_on_failure(c, policy),
             Some((c, false)) => !restarts_on_failure(c, policy),
             None => true,
         }
@@ -4869,9 +4843,9 @@ impl<E: KubeletEnv> Worker<E> {
     /// [`crate::prior_checkpoint`]): one-shot work ([`Self::one_shot`])
     /// whose history rests on the published status (or on a log count) is
     /// held — never run again until runtime evidence or a same-attempt
-    /// published exit decides it. Returns the restartable names whose
-    /// published attempt was not a final success: they restart under their
-    /// policy (reported once, [`Self::report_uncertain_restarts`]).
+    /// published exit decides it. Returns the restartable names that were
+    /// published running: they restart under their policy (reported once,
+    /// [`Self::report_uncertain_restarts`]).
     async fn hold_uncertain(&self, journal: &mut BTreeMap<String, Entry>) -> Vec<String> {
         let now = system_time_ns(self.sh.deps.clock.now());
         let pod = Arc::clone(&self.pod);
@@ -4892,13 +4866,8 @@ impl<E: KubeletEnv> Worker<E> {
             if self.always_restarts(&name) {
                 continue;
             }
-            let published_success = journal.get(&name).is_some_and(|e| {
-                e.from_status
-                    && e.current.phase == Phase::Exited
-                    && e.current.exit.as_ref().is_some_and(|x| x.code == 0)
-            });
-            if !self.one_shot(&name, published_success) {
-                if journal.get(&name).is_some_and(|e| e.from_status) && !published_success {
+            if !self.one_shot(&name) {
+                if journal.get(&name).is_some_and(|e| e.from_status) {
                     restarting.push(name);
                 }
                 continue;
@@ -4909,11 +4878,14 @@ impl<E: KubeletEnv> Worker<E> {
                 }
                 continue;
             }
-            let logged = self.first_attempt(&name).await;
-            let (Some(kind), Some(attempt)) = (container_kind(&pod, &name), logged.checked_sub(1))
-            else {
+            let Some(kind) = container_kind(&pod, &name) else {
                 continue;
             };
+            // F340-R3-8: a log count is a floor, never evidence that no
+            // attempt ran (a missing or unreadable log directory reads 0):
+            // the one-shot name is held either way, durably, before the
+            // pod's uncertainty marker is dropped.
+            let attempt = self.first_attempt(&name).await.saturating_sub(1);
             let o = Observed {
                 attempt,
                 id: container_id(&self.uid, &name, attempt),
@@ -4948,7 +4920,9 @@ impl<E: KubeletEnv> Worker<E> {
     }
 
     /// F340-R3-7: a held attempt whose exit the API status now publishes
-    /// (same attempt and container) is decided by it: the hold is released.
+    /// (same attempt and container) is released. The published exit is a
+    /// hint (rule 4): it only ends the hold, it records nothing — a one-shot
+    /// container is never run again anyway.
     fn release_holds_from_status(&mut self) -> Result<()> {
         let pod = Arc::clone(&self.pod);
         let s = &pod.status;
@@ -4962,14 +4936,12 @@ impl<E: KubeletEnv> Worker<E> {
             let Some(e) = self.st.journal.get_mut(&ps.name).filter(|e| e.held) else {
                 continue;
             };
-            let (Some(cur), _) = status_observation(&self.uid, ps) else {
-                continue;
-            };
-            if cur.phase == Phase::Exited
-                && cur.attempt == e.current.attempt
-                && cur.id == e.current.id
-            {
-                e.observe(&cur, true);
+            let rc = u32::try_from(ps.restart_count).unwrap_or(0);
+            let same = ps
+                .container_id
+                .strip_prefix(crate::status::CONTAINER_ID_PREFIX)
+                .is_some_and(|id| id == e.current.id);
+            if ps.state.terminated.is_some() && rc == e.current.attempt && same {
                 e.held = false;
                 changed = true;
             }
