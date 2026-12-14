@@ -5355,41 +5355,58 @@ pub(crate) struct DeletePlan {
     pub(crate) grace: i64,
 }
 
-/// `rest.BeforeDelete` (graceful deletion bookkeeping).
+/// `rest.BeforeDelete` (graceful deletion bookkeeping,
+/// `apiserver/pkg/registry/rest/delete.go:93-174`).
 ///
-/// A negative `gracePeriodSeconds` is normalized to `1` first (upstream:
-/// "Negative values will be treated as the value `1s` on the delete path"),
-/// so it can only shorten a pending grace period to one second. A shortened
-/// `deletionTimestamp` is never moved into the past (clamped to `now`) and
-/// all timestamp arithmetic saturates.
+/// A negative `gracePeriodSeconds`, or a stored negative
+/// `deletionGracePeriodSeconds`, is normalized to `1` first (delete.go:93-99:
+/// "Negative values will be treated as the value `1s` on the delete path").
 ///
-/// F-332: `gracePeriodSeconds` has no upper bound upstream, and
-/// `rest/delete.go:163` computes `now + time.Second * time.Duration(p)`,
-/// which wraps in Go (`MaxInt64` seconds is `-1s`). Deliberate deviation:
-/// `deletionTimestamp` saturates at [`MAX_DELETION_TIMESTAMP_SECS`]
-/// (`9999-12-31T23:59:59Z`, the last instant RFC 3339 / `time.Parse` can
-/// read back), so a huge grace never stores an object that JSON clients
-/// cannot decode; `deletionGracePeriodSeconds` keeps the requested value.
+/// F-332: `gracePeriodSeconds` has no upper bound upstream, and the
+/// timestamp arithmetic is reproduced exactly, Go wrapping included: the
+/// first delete stores `now + time.Second * time.Duration(p)` (delete.go:163)
+/// and a shortening moves the stored timestamp back by the old period and
+/// forward by the new one, both as wrapping `time.Duration`s
+/// (delete.go:132-133), so `gracePeriodSeconds=MaxInt64` (`-1s`) stores
+/// `deletionTimestamp = now - 1s` with `deletionGracePeriodSeconds =
+/// MaxInt64`. Any wrapped value lies within ±292 years of `now`, so it always
+/// round-trips through RFC 3339. A shortened timestamp before `now` becomes
+/// `now`, and a graceful (`p != 0`) request then becomes `1` (delete.go:
+/// 134-143). `now` is whole seconds here while Go's has nanoseconds, so
+/// Go's `Before(now)` for the whole-second result is `<= now` (they differ
+/// only when Go's clock reads exactly `.000000000`). Every `Time` sum is
+/// [`Time::add_go_duration`] (saturating, never panicking). The kubelet's
+/// kill deadline is made safe on its own (`rk_kubelet::lifecycle`).
 pub(crate) fn before_delete<K: ApiKind>(
     obj: &mut K,
     opts: &DeleteOptions,
     now: Time,
 ) -> DeletePlan {
     let requested = opts.grace_period_seconds.map(|g| if g < 0 { 1 } else { g });
+    if obj
+        .meta()
+        .deletion_grace_period_seconds
+        .is_some_and(|g| g < 0)
+    {
+        obj.meta_mut().deletion_grace_period_seconds = Some(1);
+    }
     if let Some(ts) = obj.meta().deletion_timestamp {
         let Some(cur) = obj.meta().deletion_grace_period_seconds.filter(|g| *g != 0) else {
             return DeletePlan::default();
         };
         return match requested {
-            Some(p) if p < cur => {
-                let shortened = ts
-                    .unix_seconds()
-                    .saturating_sub(cur)
-                    .saturating_add(p)
-                    .max(now.unix_seconds())
-                    .min(MAX_DELETION_TIMESTAMP_SECS);
+            Some(mut p) if p < cur => {
+                let mut shortened = ts
+                    .add_go_duration((-1_000_000_000_i64).wrapping_mul(cur))
+                    .add_go_duration(Time::go_duration_secs(p));
+                if shortened <= now {
+                    shortened = now;
+                    if p != 0 {
+                        p = 1;
+                    }
+                }
                 let m = obj.meta_mut();
-                m.deletion_timestamp = Some(Time::from_unix_seconds(shortened));
+                m.deletion_timestamp = Some(shortened.truncate_to_seconds());
                 m.deletion_grace_period_seconds = Some(p);
                 DeletePlan {
                     graceful: true,
@@ -5408,11 +5425,10 @@ pub(crate) fn before_delete<K: ApiKind>(
         return DeletePlan::default();
     };
     let m = obj.meta_mut();
-    m.deletion_timestamp = Some(Time::from_unix_seconds(
-        now.unix_seconds()
-            .saturating_add(period)
-            .min(MAX_DELETION_TIMESTAMP_SECS.max(now.unix_seconds())),
-    ));
+    m.deletion_timestamp = Some(
+        now.add_go_duration(Time::go_duration_secs(period))
+            .truncate_to_seconds(),
+    );
     m.deletion_grace_period_seconds = Some(period);
     if m.generation > 0 {
         m.generation += 1;
@@ -5423,10 +5439,6 @@ pub(crate) fn before_delete<K: ApiKind>(
         grace: period,
     }
 }
-
-/// Latest `deletionTimestamp` [`before_delete`] stores:
-/// `9999-12-31T23:59:59Z` (F-332; see there).
-pub(crate) const MAX_DELETION_TIMESTAMP_SECS: i64 = 253_402_300_799;
 
 /// `markAsDeleting`.
 pub(crate) fn mark_as_deleting(m: &mut rk_api_meta::ObjectMeta, now: Time) {
@@ -5559,64 +5571,125 @@ mod tests {
     use super::*;
     use rk_api_core::ConfigMap;
 
-    /// F-332: `gracePeriodSeconds=i64::MAX` (or a spec grace of `i64::MAX`)
-    /// stores `deletionGracePeriodSeconds=i64::MAX` with a
-    /// `deletionTimestamp` that saturates at `9999-12-31T23:59:59Z` and
-    /// round-trips through RFC 3339; shortening it later never panics and
-    /// never moves the timestamp into the past.
+    fn delete(pod: &mut rk_api_core::Pod, grace: Option<i64>, now: Time) -> DeletePlan {
+        let opts = DeleteOptions {
+            grace_period_seconds: grace,
+            ..DeleteOptions::default()
+        };
+        before_delete(pod, &opts, now)
+    }
+
+    fn stamp(pod: &rk_api_core::Pod) -> (Option<i64>, Option<i64>) {
+        (
+            pod.metadata.deletion_timestamp.map(|t| t.unix_seconds()),
+            pod.metadata.deletion_grace_period_seconds,
+        )
+    }
+
+    /// F-332 (R3-3): upstream's exact Go arithmetic with a fixed clock.
+    /// `gracePeriodSeconds=MaxInt64` is `time.Duration(-1s)`
+    /// (delete.go:163): `(T-1, MaxInt64)`; an immediate `DELETE 5` moves it
+    /// back by `-1s` and forward by `5s` (delete.go:132-133): `(T+5, 5)`;
+    /// once those 5 s elapsed a shorter graceful request is `(now, 1)`
+    /// (delete.go:134-143) and a force delete `(now, 0)`.
     #[test]
-    fn max_grace_period_saturates_deletion_timestamp() {
-        let now = Time::from_unix_seconds(1_800_000_000);
+    fn max_grace_period_follows_go_wrapping_arithmetic() {
+        const T: i64 = 1_800_000_000;
+        let now = Time::from_unix_seconds(T);
         let mut pod = rk_api_core::Pod::default();
         pod.spec.node_name = "n1".to_owned();
-        let opts = DeleteOptions {
-            grace_period_seconds: Some(i64::MAX),
-            ..DeleteOptions::default()
-        };
-        let plan = before_delete(&mut pod, &opts, now);
-        assert!(plan.graceful);
+        let plan = delete(&mut pod, Some(i64::MAX), now);
+        assert!(plan.graceful && !plan.pending);
         assert_eq!(plan.grace, i64::MAX);
-        assert_eq!(pod.metadata.deletion_grace_period_seconds, Some(i64::MAX));
-        let ts = pod.metadata.deletion_timestamp.expect("deletionTimestamp");
-        assert_eq!(ts.unix_seconds(), MAX_DELETION_TIMESTAMP_SECS);
+        assert_eq!(stamp(&pod), (Some(T - 1), Some(i64::MAX)));
         let mut out = Vec::new();
-        ts.write_rfc3339(&mut out);
-        assert_eq!(out, b"9999-12-31T23:59:59Z");
-        assert_eq!(Time::parse("9999-12-31T23:59:59Z").unwrap(), ts);
+        pod.metadata
+            .deletion_timestamp
+            .expect("ts")
+            .write_rfc3339(&mut out);
+        assert_eq!(
+            Time::parse(std::str::from_utf8(&out).unwrap())
+                .unwrap()
+                .unix_seconds(),
+            T - 1
+        );
 
-        let short = DeleteOptions {
-            grace_period_seconds: Some(5),
-            ..DeleteOptions::default()
-        };
-        let plan = before_delete(&mut pod, &short, now);
+        let plan = delete(&mut pod, Some(5), now);
         assert!(plan.graceful);
-        assert_eq!(pod.metadata.deletion_grace_period_seconds, Some(5));
-        let ts = pod.metadata.deletion_timestamp.expect("deletionTimestamp");
-        assert!(ts >= now && ts.unix_seconds() <= MAX_DELETION_TIMESTAMP_SECS);
+        assert_eq!((plan.grace, stamp(&pod)), (5, (Some(T + 5), Some(5))));
+        // Not shorter: pending, unchanged.
+        let plan = delete(&mut pod, Some(5), now);
+        assert!(plan.pending && !plan.graceful);
+        assert_eq!(stamp(&pod), (Some(T + 5), Some(5)));
 
-        // Spec-level grace of i64::MAX (no option) behaves the same; a
-        // negative request is upstream's `1`.
+        let later = Time::from_unix_seconds(T + 6);
+        let plan = delete(&mut pod, Some(3), later);
+        assert_eq!((plan.grace, stamp(&pod)), (1, (Some(T + 6), Some(1))));
+        let plan = delete(&mut pod, Some(0), later);
+        assert!(plan.graceful);
+        assert_eq!((plan.grace, stamp(&pod)), (0, (Some(T + 6), Some(0))));
+
+        // Elapsed exactly at the current second: Go's `Before(now)` with
+        // a nanosecond clock.
+        let mut pod = rk_api_core::Pod::default();
+        pod.spec.node_name = "n1".to_owned();
+        delete(&mut pod, Some(10), now);
+        let plan = delete(&mut pod, Some(4), Time::from_unix_seconds(T + 4));
+        assert_eq!((plan.grace, stamp(&pod)), (1, (Some(T + 4), Some(1))));
+
+        // A shortening from MaxInt64 straight to force.
+        let mut pod = rk_api_core::Pod::default();
+        pod.spec.node_name = "n1".to_owned();
+        delete(&mut pod, Some(i64::MAX), now);
+        let plan = delete(&mut pod, Some(0), now);
+        assert_eq!((plan.grace, stamp(&pod)), (0, (Some(T), Some(0))));
+    }
+
+    /// F-332: the spec's `terminationGracePeriodSeconds` takes the same
+    /// path; other wrapped values stay within ±292 years of `now`; negative
+    /// requests and stored negative periods are upstream's `1`; stored
+    /// extremes never panic.
+    #[test]
+    fn grace_period_extremes_never_panic() {
+        const T: i64 = 1_800_000_000;
+        let now = Time::from_unix_seconds(T);
         let mut pod = rk_api_core::Pod::default();
         pod.spec.node_name = "n1".to_owned();
         pod.spec.termination_grace_period_seconds = Some(i64::MAX);
-        let plan = before_delete(&mut pod, &DeleteOptions::default(), now);
-        assert_eq!(plan.grace, i64::MAX);
-        assert_eq!(
-            pod.metadata.deletion_timestamp.map(|t| t.unix_seconds()),
-            Some(MAX_DELETION_TIMESTAMP_SECS)
-        );
+        assert_eq!(delete(&mut pod, None, now).grace, i64::MAX);
+        assert_eq!(stamp(&pod), (Some(T - 1), Some(i64::MAX)));
+
         let mut pod = rk_api_core::Pod::default();
         pod.spec.node_name = "n1".to_owned();
-        let neg = DeleteOptions {
-            grace_period_seconds: Some(i64::MIN),
-            ..DeleteOptions::default()
-        };
-        let plan = before_delete(&mut pod, &neg, now);
-        assert_eq!(plan.grace, 1);
-        assert_eq!(
-            pod.metadata.deletion_timestamp.map(|t| t.unix_seconds()),
-            Some(now.unix_seconds() + 1)
-        );
+        delete(&mut pod, Some(9_223_372_037), now);
+        // 9_223_372_037 s wraps to -9_223_372_036.709551616 s; floor.
+        assert_eq!(stamp(&pod), (Some(T - 9_223_372_037), Some(9_223_372_037)));
+
+        let mut pod = rk_api_core::Pod::default();
+        pod.spec.node_name = "n1".to_owned();
+        assert_eq!(delete(&mut pod, Some(i64::MIN), now).grace, 1);
+        assert_eq!(stamp(&pod), (Some(T + 1), Some(1)));
+
+        for (ts, cur) in [
+            (i64::MAX, i64::MAX),
+            (i64::MIN, i64::MAX),
+            (i64::MAX, -7),
+            (i64::MIN, 1),
+        ] {
+            let mut pod = rk_api_core::Pod::default();
+            pod.metadata.deletion_timestamp = Some(Time::from_unix_seconds(ts));
+            pod.metadata.deletion_grace_period_seconds = Some(cur);
+            let plan = delete(&mut pod, Some(0), now);
+            assert!(plan.graceful, "{ts} {cur}");
+            let got = pod.metadata.deletion_timestamp.expect("ts");
+            assert!(got >= now, "{ts} {cur}");
+        }
+        let mut pod = rk_api_core::Pod::default();
+        pod.metadata.deletion_timestamp = Some(now);
+        pod.metadata.deletion_grace_period_seconds = Some(-7);
+        let plan = delete(&mut pod, Some(5), now);
+        assert!(plan.pending);
+        assert_eq!((plan.grace, stamp(&pod)), (1, (Some(T), Some(1))));
     }
 
     #[test]
