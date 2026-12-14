@@ -1,0 +1,29 @@
+name: MQ benchmark resolver tooling
+on:
+  push:
+    branches: [t3/mq-rc17-venue-dns]
+permissions:
+  contents: read
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 6d8f15d80414028c326b81b40402839f9c5b3a4e
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Verify tooling-only diff and lints
+        run: |
+          test "$(git rev-parse HEAD)" = 6d8f15d80414028c326b81b40402839f9c5b3a4e
+          git diff --exit-code HEAD^ HEAD -- . ':!tools/bench-vs-k3s-baseline/venue/nspawn-setup.sh'
+          cargo fmt --all -- --check
+          cargo --locked xtask ci-fast --ledger conformance/ledger.toml > "$RUNNER_TEMP/ci.log" 2>&1 || { tail -100 "$RUNNER_TEMP/ci.log"; exit 1; }
+      - name: Offline venue tests and shell syntax
+        run: |
+          for opt in 0 1 2; do
+            PYTHONOPTIMIZE=$opt python3 -B tools/bench-vs-k3s-baseline/venue/test_venue.py
+          done
