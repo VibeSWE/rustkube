@@ -22,8 +22,6 @@ use super::{CNI_NETWORK, CniAttachment, HostportRules, Layout, OWNED_ROUTE_PROTO
 const PROCESS_GRACE: Duration = Duration::from_secs(90);
 /// How long a killed cgroup may take to become empty.
 const CGROUP_DRAIN: Duration = Duration::from_secs(15);
-/// CNI plugin dirs searched for the `DEL` (the server's defaults).
-const CNI_BIN_DIRS: [&str; 3] = ["/opt/cni/bin", "/usr/libexec/cni", "/usr/lib/cni"];
 
 /// U5: runs the stop steps (units, processes; no path is touched), before
 /// the roots are opened and the rest is planned. One result per step.
@@ -55,6 +53,11 @@ pub fn stop(
 /// whose journal changed provenance since the scan is dropped
 /// ([`handles::PROVENANCE`]), and so is the deletion of every link only
 /// such a journal names.
+///
+/// A tree holding the journal of an attachment whose CNI `DEL` failed is
+/// not removed (that step fails): the journal is the only record a later
+/// `rustkube uninstall` can retry the `DEL` from (the IPAM lease, hostport
+/// rules and veth it frees).
 pub fn execute(
     handles: &Handles,
     layout: &Layout,
@@ -64,6 +67,7 @@ pub fn execute(
 ) -> Vec<Result<(), String>> {
     crate::testhook::point("u5-plan-act");
     let (mut dropped, mut named): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    let mut failed_journals: Vec<PathBuf> = Vec::new();
     let mut results = Vec::with_capacity(steps.len());
     for st in steps {
         if !quiet {
@@ -71,9 +75,13 @@ pub fn execute(
         }
         let r = match st {
             Step::CniDel(a) => {
+                let bin_dirs = layout.cni_search_path(&a.state_dir);
                 let r = handles
                     .journal_now(&a.state_dir)
-                    .and_then(|dir| cni_del(&dir, a));
+                    .and_then(|dir| cni_del(&dir, a, &bin_dirs));
+                if r.is_err() {
+                    failed_journals.push(a.state_dir.clone());
+                }
                 if r.as_ref()
                     .is_err_and(|e| e.starts_with(handles::PROVENANCE))
                 {
@@ -86,6 +94,13 @@ pub fn execute(
             Step::DeleteLink(l) if dropped.contains(l) && !named.contains(l) => Err(format!(
                 "skipped: {l} is named only by a CNI journal that changed since the scan"
             )),
+            Step::RemoveTree(t) if failed_journals.iter().any(|j| j.starts_with(t)) => {
+                let held = failed_journals.iter().filter(|j| j.starts_with(t)).count();
+                Err(format!(
+                    "kept: holds the CNI journal of {held} attachment(s) whose DEL failed \
+                     (a later `rustkube uninstall` retries it)"
+                ))
+            }
             _ => run_step(handles, layout, st),
         };
         results.push(r);
@@ -102,7 +117,7 @@ fn run_step(handles: &Handles, layout: &Layout, st: &Step) -> Result<(), String>
         Step::KillCgroup(cg) => kill_cgroup(handles, cg),
         Step::CniDel(a) => handles
             .journal_now(&a.state_dir)
-            .and_then(|d| cni_del(&d, a)),
+            .and_then(|d| cni_del(&d, a, &layout.cni_search_path(&a.state_dir))),
         Step::DeleteHostportRules(h) => delete_hostport(h),
         Step::DeleteForwardAccept(tool) => {
             rustkube_server_single::forward_accept::remove(tool).map(|_| ())
@@ -250,11 +265,18 @@ fn kill_cgroup(handles: &Handles, cg: &Path) -> Result<(), String> {
     }
 }
 
-/// The `DEL` of `a` from its journal, read through `dir` (the journal dir
-/// the scan read, [`Handles::journal_now`]; `/proc/self/fd/<n>`, held
-/// until the `DEL` is done). An entry that names other host interfaces
-/// than the scan saw is a [`handles::PROVENANCE`] change.
-fn cni_del(dir: &std::os::fd::OwnedFd, a: &CniAttachment) -> Result<(), String> {
+/// The `DEL` of `a` from its journal record (the exact config list,
+/// `prevResult`, netns, `CNI_ARGS` and runtime config of the `ADD`), read
+/// through `dir` (the journal dir the scan read, [`Handles::journal_now`];
+/// `/proc/self/fd/<n>`, held until the `DEL` is done), with the plugins
+/// found in `bin_dirs`, the node's own search path. An entry that names
+/// other host interfaces than the scan saw is a [`handles::PROVENANCE`]
+/// change.
+fn cni_del(
+    dir: &std::os::fd::OwnedFd,
+    a: &CniAttachment,
+    bin_dirs: &[PathBuf],
+) -> Result<(), String> {
     let through = handles::fd_path(dir.as_fd());
     let journal = rk_cni::ResultJournal::new(&through);
     let key = (
@@ -282,18 +304,10 @@ fn cni_del(dir: &std::os::fd::OwnedFd, a: &CniAttachment) -> Result<(), String> 
         ));
     }
     // `<data>/cni` (server / agent journals) or `<data>/cni/results`.
-    let cni_dir = if a.state_dir.ends_with("results") {
-        a.state_dir.parent().unwrap_or(&a.state_dir).to_path_buf()
-    } else {
-        a.state_dir.clone()
-    };
+    let cni_dir = super::cni_data_dir(&a.state_dir).join("cni");
     let rt = rk_cni::CniRuntime::new(rk_cni::CniRuntimeConfig {
         conf_dir: cni_dir.join("net.d"),
-        bin_dirs: CNI_BIN_DIRS
-            .iter()
-            .map(PathBuf::from)
-            .filter(|d| d.is_dir())
-            .collect(),
+        bin_dirs: bin_dirs.to_vec(),
         state_dir: through.clone(),
         netns_dir: cni_dir.join("netns"),
         ..rk_cni::CniRuntimeConfig::default()
@@ -412,7 +426,7 @@ mod tests {
             host_ifaces: vec![],
         };
         let dir = h.journal_for_scan(tmp.path()).unwrap().unwrap();
-        cni_del(&dir, &a).unwrap();
+        cni_del(&dir, &a, &[]).unwrap();
         let fd = h.dir(tmp.path()).unwrap().unwrap();
         assert_eq!(populated(fd.as_fd()), None);
     }
