@@ -8,7 +8,7 @@ on:
 permissions:
   contents: read
 env:
-  FIX: 87cd813dc4fcf3df54c252a5fa90921a4dcf1b08
+  FIX: ec29dc8337c59cfd8cd34d4bef9c68023e93f056
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
@@ -20,7 +20,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        leg: [lint]
+        leg: [lint, rustkube]
     name: ${{ matrix.leg }}
     steps:
       - name: Free runner disk and add swap
