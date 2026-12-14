@@ -16,9 +16,10 @@ use rk_dyndoc::DynDoc;
 use super::{FormatKind, is_unrecognized_format};
 use crate::compile::CompiledSchema;
 
-const GOLDEN: [&str; 1] = [include_str!(
-    "../../tests/fixtures/f333_formats_golden_a.tsv"
-)];
+const GOLDEN: [&str; 2] = [
+    include_str!("../../tests/fixtures/f333_formats_golden_a.tsv"),
+    include_str!("../../tests/fixtures/f333_formats_golden_b.tsv"),
+];
 
 fn schema(union: bool, fmt_json: &str) -> CompiledSchema {
     let node = if union {
@@ -62,7 +63,7 @@ fn f333_formats_match_upstream_golden_corpus() {
             ));
         }
     }
-    assert!(cases > 700, "golden corpus too small: {cases}");
+    assert!(cases > 1500, "golden corpus too small: {cases}");
     assert!(
         mismatches.is_empty(),
         "{} of {cases} cases differ from upstream:\n{}",
