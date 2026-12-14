@@ -297,3 +297,128 @@ fn equal_nested_and_aliased_roots_overlap() {
     assert!(e.contains("one holds the other"), "{e}");
     assert!(check_disjoint(&[p("other")], &[p("srv/rk")]).is_ok());
 }
+
+/// A2-3: on a voter + worker host the two node-network passes alternate.
+/// On host-gw they want the very same `proto 82` routes (the voter, with no
+/// node of its own, skips the worker on its own host), so neither pass ever
+/// undoes the other's. On vxlan the voter (no pod CIDR of its own) would
+/// delete the worker's table-82 reply routes on every pass: why
+/// [`crate::service::may_coexist`] refuses overlay backends.
+#[test]
+fn alternating_voter_and_worker_passes_agree_on_host_gw_only() {
+    use std::net::Ipv4Addr;
+
+    use rustkube_server_single::config::Ipv4Cidr;
+    use rustkube_server_single::node_ipam::NodeCidrPolicy;
+    use rustkube_server_single::node_network::{
+        HostRoute, PeerNode, RT_TABLE_LOCAL, RT_TABLE_MAIN, RTPROT_RUSTKUBE, diff_routes,
+        plan_peers,
+    };
+    use rustkube_server_single::pod_overlay::{
+        OverlayKernel, OverlayPeer, REPLY_TABLE, diff_overlay,
+    };
+
+    let ip = |s: &str| s.parse::<Ipv4Addr>().unwrap();
+    let cidr = |s: &str| s.parse::<Ipv4Cidr>().unwrap();
+    let route = |table: u32, protocol: u8, route_type: u8, dst: &str, len: u8, gw: Option<&str>| {
+        HostRoute {
+            table,
+            protocol,
+            route_type,
+            dst: Some(ip(dst)),
+            dst_len: len,
+            gateway: gw.map(ip),
+            oif: Some(2),
+            onlink: false,
+            prefsrc: None,
+        }
+    };
+    // This host is 10.0.0.5 on 10.0.0.0/24; the worker here is w1.
+    let host = vec![
+        route(RT_TABLE_LOCAL, 2, 2, "10.0.0.5", 32, None),
+        route(RT_TABLE_MAIN, 2, 1, "10.0.0.0", 24, None),
+    ];
+    let peer = |name: &str, pod: &str, at: &str| PeerNode {
+        name: name.to_owned(),
+        pod_cidr: pod.to_owned(),
+        internal_ip: Some(ip(at)),
+        vtep_mac: None,
+        backend: None,
+        vxlan: None,
+    };
+    let peers = [
+        peer("w1", "10.42.1.0/24", "10.0.0.5"),
+        peer("w2", "10.42.2.0/24", "10.0.0.6"),
+        peer("w3", "10.42.3.0/24", "10.0.0.7"),
+    ];
+    let policy = NodeCidrPolicy::new(cidr("10.42.0.0/16"), 24).unwrap();
+    let pass = |own: &str, own_cidr: Option<Ipv4Cidr>, kernel: &[HostRoute]| {
+        plan_peers(
+            own,
+            own_cidr,
+            Some(policy),
+            &peers,
+            kernel,
+            PodNetworkBackend::HostGw,
+            None,
+        )
+    };
+    let voter = pass("", None, &host);
+    let worker = pass("w1", Some(cidr("10.42.1.0/24")), &host);
+    assert!(voter.problems.is_empty(), "{:?}", voter.problems);
+    assert!(worker.problems.is_empty(), "{:?}", worker.problems);
+    assert_eq!(voter.routes, worker.routes);
+    assert_eq!(voter.routes.len(), 2, "{:?}", voter.routes);
+    // Alternate: each pass applied, then the other diffs against the result.
+    let mut kernel = host.clone();
+    for r in &voter.routes {
+        let gw = r.via.to_string();
+        kernel.push(route(
+            RT_TABLE_MAIN,
+            RTPROT_RUSTKUBE,
+            1,
+            &r.dst.to_string(),
+            r.dst_len,
+            Some(gw.as_str()),
+        ));
+    }
+    for _ in 0..3 {
+        for desired in [&worker.routes, &voter.routes] {
+            let d = diff_routes(desired, &kernel, RTPROT_RUSTKUBE);
+            assert!(d.install.is_empty() && d.remove.is_empty(), "{d:?}");
+        }
+    }
+    // vxlan: the worker's reply route to a peer host is the voter's to delete.
+    let overlay_peer = OverlayPeer {
+        dst: ip("10.42.2.0"),
+        dst_len: 24,
+        node_ip: ip("10.0.0.6"),
+        mac: [0x0e, 0x6b, 10, 0, 0, 6],
+        name: "w2".to_owned(),
+    };
+    let mut reply = route(
+        u32::from(REPLY_TABLE),
+        RTPROT_RUSTKUBE,
+        1,
+        "10.0.0.6",
+        32,
+        Some("10.0.0.6"),
+    );
+    reply.oif = Some(7);
+    let routes = [reply];
+    let k = OverlayKernel {
+        routes: &routes,
+        ..OverlayKernel::default()
+    };
+    let peers = core::slice::from_ref(&overlay_peer);
+    let w = diff_overlay(
+        peers,
+        Some(7),
+        Some(cidr("10.42.1.0/24")),
+        &k,
+        RTPROT_RUSTKUBE,
+    );
+    assert!(w.reply_del.is_empty() && w.reply_set.is_empty(), "{w:?}");
+    let v = diff_overlay(peers, Some(7), None, &k, RTPROT_RUSTKUBE);
+    assert_eq!(v.reply_del, [(ip("10.0.0.6"), 32)], "{v:?}");
+}
