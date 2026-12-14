@@ -115,20 +115,91 @@ pub fn read(path: &Path, format: Option<Format>) -> Result<Source, Error> {
     match format {
         Format::Etcd => bolt::read_etcd(&data),
         Format::Sqlite => {
-            let mut wal_path = path.as_os_str().to_owned();
-            wal_path.push("-wal");
-            let wal = match std::fs::read(&wal_path) {
-                Ok(w) => Some(w),
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                Err(e) => {
-                    return Err(Error::new(
-                        ErrorKind::Io,
-                        format!("read `{}`: {e}", Path::new(&wal_path).display()),
-                    ));
-                }
-            };
+            let (data, wal) = read_sqlite_pair(path)?;
             sqlite::read_kine(&data, wal.as_deref())
         }
         Format::Bundle => bundle::read_bundle(&data),
     }
+}
+
+fn io_err(what: &Path, e: &std::io::Error) -> Error {
+    Error::new(ErrorKind::Io, format!("read `{}`: {e}", what.display()))
+}
+
+fn ambiguous(msg: String) -> Error {
+    Error::new(
+        ErrorKind::Refused,
+        format!(
+            "{msg}: copy state.db (with its state.db-wal, if any) into one fresh directory \
+             and import the copy; nothing was written"
+        ),
+    )
+}
+
+/// `path` with `-wal` appended.
+fn wal_of(path: &Path) -> std::path::PathBuf {
+    let mut w = path.as_os_str().to_owned();
+    w.push("-wal");
+    w.into()
+}
+
+/// RC16FA-03-D: reads a SQLite database and its `-wal` sidecar from ONE resolved
+/// path. SQLite's unix VFS resolves symlinks before it derives the WAL name, so the
+/// sidecar of a symlinked `state.db` is the real file's, never the alias's: both
+/// reads use the canonical path, and the database is read through the descriptor
+/// whose identity was checked. Ambiguous names are refused: a database with more
+/// than one hard link (another name may carry its own sidecar), an alias whose own
+/// `-wal` is a different file or a dangling link, and a dangling sidecar link.
+fn read_sqlite_pair(path: &Path) -> Result<(Vec<u8>, Option<Vec<u8>>), Error> {
+    use std::io::Read as _;
+    use std::os::unix::fs::MetadataExt as _;
+    let real = std::fs::canonicalize(path).map_err(|e| io_err(path, &e))?;
+    let mut f = std::fs::File::open(&real).map_err(|e| io_err(&real, &e))?;
+    let m = f.metadata().map_err(|e| io_err(&real, &e))?;
+    if m.nlink() > 1 {
+        return Err(ambiguous(format!(
+            "`{}` has {} hard links, so its -wal sidecar is ambiguous",
+            real.display(),
+            m.nlink()
+        )));
+    }
+    let mut data = Vec::new();
+    f.read_to_end(&mut data).map_err(|e| io_err(&real, &e))?;
+    let real_wal = wal_of(&real);
+    let wal = match std::fs::read(&real_wal) {
+        Ok(w) => Some(w),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if std::fs::symlink_metadata(&real_wal).is_ok() {
+                return Err(ambiguous(format!(
+                    "`{}` is a dangling link",
+                    real_wal.display()
+                )));
+            }
+            None
+        }
+        Err(e) => return Err(io_err(&real_wal, &e)),
+    };
+    let alias_wal = wal_of(path);
+    match std::fs::symlink_metadata(&alias_wal) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+        Err(e) => return Err(io_err(&alias_wal, &e)),
+        Ok(_) => {
+            // The same file reached through a symlinked directory is fine; a second
+            // sidecar, or a dangling one, is not.
+            let same = match (std::fs::metadata(&alias_wal), std::fs::metadata(&real_wal)) {
+                (Ok(a), Ok(r)) => (a.dev(), a.ino()) == (r.dev(), r.ino()),
+                _ => false,
+            };
+            if !same {
+                return Err(ambiguous(format!(
+                    "`{}` resolves to `{}`, but `{}` is not that file's -wal sidecar (a \
+                     different file or a dangling link)",
+                    path.display(),
+                    real.display(),
+                    alias_wal.display()
+                )));
+            }
+        }
+    }
+    Ok((data, wal))
 }
