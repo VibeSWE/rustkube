@@ -128,17 +128,135 @@ fn kine_wal_frames_are_refused_and_an_empty_sidecar_is_not() {
     ] {
         let (code, v, err, same, written) = case(name, &base, Some(&wal));
         let msg = v["error"]["message"].as_str().unwrap_or_default();
-        if code != 4
-            || v["error"]["kind"] != "refused"
-            || !msg.contains("uncheckpointed frames")
-            || !msg.contains("PRAGMA wal_checkpoint(TRUNCATE)")
-            || !same
-            || written
-        {
+        if code != 4 || v["error"]["kind"] != "refused" || !same || written {
             fails.push(format!("{name}: refused, untouched: {code} {v} {err}"));
+        }
+        // RC16FA-03-E: the sidecar *may* hold frames (a persistent WAL can be long and
+        // fully checkpointed): copy both files together, checkpoint the copy.
+        if !msg.contains("may contain frames")
+            || !msg.contains("copy BOTH state.db and state.db-wal together")
+            || !msg.contains("PRAGMA wal_checkpoint(TRUNCATE)")
+        {
+            fails.push(format!("{name}: hint: {msg}"));
         }
     }
     assert!(fails.is_empty(), "{fails:#?}");
+}
+
+/// RC16FA-03-D: SQLite derives the `-wal` name from the symlink-resolved database
+/// path, so a symlinked `state.db` is read with the REAL file's sidecar: one holding
+/// frames is refused (autodetected, `--format sqlite` and `--precheck`) though the
+/// alias has no `-wal`. Ambiguous names are refused too: an alias with its own
+/// sidecar (a different file, or a dangling link), a dangling sidecar link and a hard-
+/// linked database. Every refusal is exit 4 with nothing created and every source file
+/// unchanged; a symlinked database whose real sidecar holds no frame still imports
+/// the database (the positive control), also through a symlinked directory.
+#[test]
+fn a_symlinked_database_uses_the_real_wal_and_ambiguous_names_are_refused() {
+    use std::os::unix::fs::symlink;
+    let root = test_dir("integrity-kine-alias");
+    let h = history(false);
+    let rows = kine_rows(&h);
+    let base = sqlite_db(&rows[..rows.len() - 2]);
+    let full = sqlite_db(&rows);
+    let committed = super::sqlite_wal(&base, &full);
+    let header = wal_header();
+    let mut fails = Vec::new();
+    let mut hints = Vec::new();
+    // `<case>/real/state.db` (+ its sidecar) and the alias `<case>/latest.db`.
+    let pair = |name: &str, db: &[u8], wal: Option<&[u8]>| {
+        let dir = root.join(name);
+        let real = dir.join("real");
+        fs::create_dir_all(&real).unwrap();
+        let db = write_fixture(&real, "state.db", db);
+        let mut src = vec![db.clone()];
+        if let Some(w) = wal {
+            src.push(write_fixture(&real, "state.db-wal", w));
+        }
+        let alias = dir.join("latest.db");
+        symlink(&db, &alias).unwrap();
+        (dir, alias, src)
+    };
+    let run = |name: &str, path: &Path, src: &[std::path::PathBuf], args: &[&str]| {
+        let before: Vec<Vec<u8>> = src.iter().map(|p| fs::read(p).unwrap()).collect();
+        let dd = root.join(format!("dd-{name}"));
+        let mut a = vec![s(path), "--data-dir", s(&dd)];
+        a.extend_from_slice(args);
+        let (code, v, err) = import(&a);
+        let after: Vec<Vec<u8>> = src.iter().map(|p| fs::read(p).unwrap()).collect();
+        (code, v, err, before == after, dd.exists())
+    };
+    let mut refused =
+        |name: &str, path: &Path, src: &[std::path::PathBuf], args: &[&str], hint: &str| {
+            let (code, v, err, same, created) = run(name, path, src, args);
+            if code != 4 || v["error"]["kind"] != "refused" || !same || created {
+                fails.push(format!("{name}: refused (4), untouched: {code} {v} {err}"));
+            }
+            let msg = v["error"]["message"].as_str().unwrap_or_default();
+            if !msg.contains(hint) {
+                hints.push(format!("{name}: hint `{hint}`: {msg}"));
+            }
+        };
+    // The real sidecar holds frames; the alias has none.
+    let (_, alias, src) = pair("frames", &base, Some(&committed));
+    for (mode, args) in [
+        ("autodetect", &[][..]),
+        ("format-sqlite", &["--format", "sqlite"][..]),
+        ("precheck", &["--precheck"][..]),
+    ] {
+        refused(
+            &format!("frames-{mode}"),
+            &alias,
+            &src,
+            args,
+            "may contain frames",
+        );
+    }
+    // An alias with its own sidecar: a different file (real one with frames, or none).
+    for (name, real_wal) in [
+        ("own-wal-frames", Some(&committed[..])),
+        ("own-wal-only", None),
+    ] {
+        let (dir, alias, mut src) = pair(name, &base, real_wal);
+        src.push(write_fixture(&dir, "latest.db-wal", &header));
+        refused(name, &alias, &src, &[], "not that file's -wal sidecar");
+    }
+    // An alias whose `-wal` is a dangling link.
+    let (dir, alias, src) = pair("alias-dangling", &full, None);
+    symlink(dir.join("nowhere"), dir.join("latest.db-wal")).unwrap();
+    refused(
+        "alias-dangling",
+        &alias,
+        &src,
+        &[],
+        "not that file's -wal sidecar",
+    );
+    // The real database's own `-wal` is a dangling link.
+    let (dir, alias, src) = pair("real-dangling", &full, None);
+    symlink(dir.join("nowhere"), dir.join("real").join("state.db-wal")).unwrap();
+    refused("real-dangling", &alias, &src, &[], "dangling link");
+    // A hard-linked database (no sidecar anywhere).
+    let (dir, _, src) = pair("hard-link", &full, None);
+    let hard = dir.join("hard.db");
+    fs::hard_link(&src[0], &hard).unwrap();
+    refused("hard-link", &hard, &src, &[], "hard links");
+    // Positive control: the real sidecar holds no frame (no alias sidecar, and the
+    // same sidecar reached through a symlinked directory).
+    let etcd = write_fixture(&root, "etcd.db", &etcd_snapshot(&h));
+    let (_, e, _) = import(&[s(&etcd), "--data-dir", s(&root.join("e")), "--dry-run"]);
+    let (dir, alias, src) = pair("clean", &full, Some(&header));
+    symlink(dir.join("real"), dir.join("linked")).unwrap();
+    for (name, path) in [
+        ("clean-alias", alias),
+        ("clean-dir-link", dir.join("linked").join("state.db")),
+    ] {
+        let (code, v, err, same, _) = run(name, &path, &src, &["--dry-run"]);
+        if code != 0 || v["checkpoint_sha256"] != e["checkpoint_sha256"] || !same {
+            fails.push(format!("{name}: imports the database: {code} {v} {err}"));
+        }
+    }
+    assert!(fails.is_empty(), "{fails:#?}");
+    assert!(hints.is_empty(), "{hints:#?}");
 }
 
 /// A WAL frame header's size.

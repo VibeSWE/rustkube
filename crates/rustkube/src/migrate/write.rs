@@ -935,54 +935,70 @@ mod tests {
         }
     }
 
-    /// RC16FA-02-E: a forced retry removes only the staging directory its verified
-    /// marker names, and only while it holds what an import leaves there. An unrelated
-    /// `.rk-import-*` directory (a backup holding the import's own source) or a named
-    /// one holding anything else (that source, a hard link, a symlink in its place) is
-    /// refused with or without --force and nothing changes; an owned one is removed
-    /// and the import finishes.
+    /// RC16FA-02-E: a forced retry never removes, moves or rewrites anything that was
+    /// in the data dir. Staging directories of interrupted attempts — the one the
+    /// marker names, an earlier one, one holding the import's own source under
+    /// `store/wal/`, extra backups under `checkpoints/`, substituted manifest bytes, a
+    /// hard link or a symlink in its place — stay byte for byte; the retry stages into
+    /// a new directory, finishes and reports them. An unrelated `.rk-import-*` entry
+    /// (not a staging name) is refused with or without --force, and without --force
+    /// every leftover is refused; nothing changes on a refusal.
     #[test]
-    fn force_removes_only_the_staging_dir_its_marker_names() {
+    fn a_forced_retry_never_removes_anything() {
         type Setup<'a> = Box<dyn Fn(&Path) + 'a>;
         let enc = encode(&empty_plan()).unwrap();
         let named = format!("{STAGING_PREFIX}{}", nonce().unwrap());
+        let earlier = format!("{STAGING_PREFIX}{}", nonce().unwrap());
         let ours = marker::text(&named).into_bytes();
         let backup = |d: &Path| {
             fs::create_dir(d.join(".rk-import-backup")).unwrap();
             fs::write(d.join(".rk-import-backup/source.json"), b"{}").unwrap();
         };
-        let owned = |d: &Path| {
-            let ck = d.join(&named).join(STORE_SUBDIR).join(CHECKPOINT_SUBDIR);
-            fs::create_dir_all(d.join(&named).join(STORE_SUBDIR).join(WAL_SUBDIR)).unwrap();
-            fs::create_dir_all(&ck).unwrap();
-            fs::write(ck.join("checkpoint-00000000000000000001.tmp"), b"x").unwrap();
-            fs::write(d.join(&named).join(MANIFEST_FILE), b"m").unwrap();
+        let staged = |d: &Path, name: &str| {
+            let store = d.join(name).join(STORE_SUBDIR);
+            fs::create_dir_all(store.join(WAL_SUBDIR)).unwrap();
+            fs::create_dir_all(store.join(CHECKPOINT_SUBDIR)).unwrap();
+            fs::write(
+                store.join(WAL_SUBDIR).join("source.json"),
+                b"{\"kind\":\"List\"}",
+            )
+            .unwrap();
+            fs::write(store.join(CHECKPOINT_SUBDIR).join("backup.chk"), b"backup").unwrap();
+            fs::write(d.join(name).join(MANIFEST_FILE), b"substituted").unwrap();
         };
-        let cases: Vec<(&str, Option<&[u8]>, Setup<'_>)> = vec![
+        let refused: Vec<(&str, Option<&[u8]>, Setup<'_>)> = vec![
             ("backup-no-marker", None, Box::new(backup)),
             ("backup-legacy", Some(marker::LEGACY_TEXT), Box::new(backup)),
-            ("backup-named-absent", Some(&ours), Box::new(backup)),
             (
-                "backup-beside-owned",
+                "backup-beside-staged",
                 Some(&ours),
                 Box::new(|d: &Path| {
                     backup(d);
-                    owned(d);
+                    staged(d, &named);
+                }),
+            ),
+        ];
+        let finished: Vec<(&str, Option<&[u8]>, Setup<'_>)> = vec![
+            ("named", Some(&ours), Box::new(|d: &Path| staged(d, &named))),
+            (
+                "named-and-earlier",
+                Some(&ours),
+                Box::new(|d: &Path| {
+                    staged(d, &named);
+                    staged(d, &earlier);
                 }),
             ),
             (
-                "named-holds-source",
-                Some(&ours),
-                Box::new(|d: &Path| {
-                    owned(d);
-                    fs::write(d.join(&named).join("source.json"), b"{}").unwrap();
-                }),
+                "legacy-marker",
+                Some(marker::LEGACY_TEXT),
+                Box::new(|d: &Path| staged(d, &named)),
             ),
+            ("no-marker", None, Box::new(|d: &Path| staged(d, &earlier))),
             (
-                "named-holds-hard-link",
+                "hard-link",
                 Some(&ours),
                 Box::new(|d: &Path| {
-                    owned(d);
+                    staged(d, &named);
                     let outside = d.parent().unwrap().join("outside.json");
                     fs::write(&outside, b"{}").unwrap();
                     let ck = d.join(&named).join(STORE_SUBDIR).join(CHECKPOINT_SUBDIR);
@@ -990,7 +1006,7 @@ mod tests {
                 }),
             ),
             (
-                "named-is-symlink",
+                "symlink",
                 Some(&ours),
                 Box::new(|d: &Path| {
                     let outside = d.parent().unwrap().join("outside");
@@ -1001,12 +1017,16 @@ mod tests {
             ),
         ];
         let mut fails = Vec::new();
-        for (label, text, setup) in &cases {
+        let setup_dir = |label: &str, text: Option<&[u8]>, setup: &Setup<'_>| {
             let dd = tmp(label);
             setup(&dd);
             if let Some(t) = text {
                 fs::write(dd.join(IMPORT_PENDING_FILE), t).unwrap();
             }
+            dd
+        };
+        for (label, text, setup) in &refused {
+            let dd = setup_dir(label, *text, setup);
             let before = tree(dd.parent().unwrap());
             for force in [true, false] {
                 match install(&dd, &enc, force, true) {
@@ -1018,29 +1038,63 @@ mod tests {
                 }
             }
         }
-        // An owned staging directory is removed and the retry finishes; a legacy marker
-        // (naming none) finishes too.
-        for (label, text) in [
-            ("owned", ours.clone()),
-            ("legacy", marker::LEGACY_TEXT.to_vec()),
-        ] {
-            let dd = tmp(&format!("finish-{label}"));
-            if label == "owned" {
-                owned(&dd);
-            }
-            fs::write(dd.join(IMPORT_PENDING_FILE), &text).unwrap();
-            if let Err(e) = install(&dd, &enc, true, true) {
-                fails.push(format!("finish-{label}: {e}"));
-            }
-            let left: Vec<String> = fs::read_dir(&dd)
+        for (label, text, setup) in &finished {
+            let dd = setup_dir(label, *text, setup);
+            let before = tree(dd.parent().unwrap());
+            let leftovers: Vec<String> = fs::read_dir(&dd)
                 .unwrap()
                 .flatten()
                 .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| n != lock::INIT_LOCK_FILE)
+                .filter(|n| is_staging_name(n))
                 .collect();
-            if left.len() != 2 || left.iter().any(|n| n.starts_with(STAGING_PREFIX)) {
-                fails.push(format!("finish-{label}: {left:?}"));
+            match install(&dd, &enc, false, true) {
+                Err(e) if e.kind() == ErrorKind::Refused => {}
+                other => fails.push(format!("{label}: refused without --force: {other:?}")),
             }
+            if tree(dd.parent().unwrap()) != before {
+                fails.push(format!("{label}: nothing changed without --force"));
+            }
+            match install(&dd, &enc, true, true) {
+                // DO-NOT-LAND negctl: r8a has no Written::leftover_staging.
+                Ok(_) => drop(&leftovers),
+                Err(e) => fails.push(format!("{label}: forced retry: {e}")),
+            }
+            let after = tree(dd.parent().unwrap());
+            for (p, body) in &before {
+                if p.ends_with(IMPORT_PENDING_FILE) {
+                    continue;
+                }
+                if !after.iter().any(|(q, b)| q == p && b == body) {
+                    fails.push(format!("{label}: {} changed or vanished", p.display()));
+                }
+            }
+            if entries(&dd) != [MANIFEST_FILE, STORE_SUBDIR] {
+                fails.push(format!("{label}: entries {:?}", entries(&dd)));
+            }
+            if present(&dd.join(IMPORT_PENDING_FILE)) {
+                fails.push(format!("{label}: marker left"));
+            }
+        }
+        // A forced retry that fails after staging (its store cannot be placed) leaves
+        // the earlier attempt's staging directory exactly as it was, too.
+        let dd = tmp("blocked-retry");
+        staged(&dd, &named);
+        fs::write(dd.join(IMPORT_PENDING_FILE), &ours).unwrap();
+        let kept = tree(&dd.join(&named));
+        BOUNDARY.with(|h| {
+            *h.borrow_mut() = Some(Box::new(|at: &str, d: &Path| {
+                if at == "manifest-placed" {
+                    fs::create_dir(d.join(STORE_SUBDIR)).unwrap();
+                }
+            }));
+        });
+        let r = install(&dd, &enc, true, true);
+        BOUNDARY.with(|h| h.borrow_mut().take());
+        if r.is_ok() {
+            fails.push("blocked-retry: the blocked store fails the retry".to_owned());
+        }
+        if tree(&dd.join(&named)) != kept {
+            fails.push("blocked-retry: the earlier staging dir is untouched".to_owned());
         }
         assert!(fails.is_empty(), "{fails:#?}");
     }
