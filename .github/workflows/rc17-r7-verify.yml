@@ -1,0 +1,151 @@
+# install-service r7 verify (branch-only, never lands): verify-crate rustkube
+# on the tip, every r7 slice alone (clippy + service/uninstall/hostroles/
+# colocation tests), rustkube-server-single fmt/clippy + cli tests, MSRV, the
+# negative controls (the r6 head ed62f7b6e + DO-NOT-LAND tests, each
+# expected to FAIL with its "<id> DEFECT" message), and the install.sh /
+# install-service end-to-end leg (S3..S6, R6-1, R6-2, R6-5, R6-6, the
+# rollback). Toolchain 1.100.1.
+name: rc17 install-service r7 verify
+
+on:
+  push:
+    branches: ["t3/rc17-install-service-agent-flags-r7-verify*", "t3/rc17-install-service-agent-flags-r7-nc*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  NC: ${{ contains(github.ref_name, '-r7-nc') }}
+  R2: ed62f7b6e
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 300
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [verify, slices, server, msrv, nc, installsh]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: skip legs of the other branch kind
+        id: on
+        run: |
+          if [ "$NC" = true ]; then want=nc; else want=other; fi
+          leg=${{ matrix.leg }}
+          if [ "$leg" = installsh ] || { [ "$want" = nc ] && [ "$leg" = nc ]; } || { [ "$want" = other ] && [ "$leg" != nc ]; }; then
+            echo "run=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "run=false" >> "$GITHUB_OUTPUT"
+          fi
+      - name: Free runner disk and add swap
+        if: steps.on.outputs.run == 'true'
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        if: steps.on.outputs.run == 'true'
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        if: steps.on.outputs.run == 'true'
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        if: steps.on.outputs.run == 'true'
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: toolchain
+        if: steps.on.outputs.run == 'true'
+        run: git log --oneline -12; rustup default 1.100.1; rustc --version
+      - name: verify-crate rustkube (tip)
+        if: steps.on.outputs.run == 'true' && matrix.leg == 'verify'
+        run: |
+          set +e
+          sudo mkdir -p /tmp/rk-bind/src /tmp/rk-bind/dst && sudo mount --bind /tmp/rk-bind/src /tmp/rk-bind/dst
+          export RK_R4_BIND_FIXTURE=/tmp/rk-bind/dst
+          ./scripts/verify-crate.sh rustkube 2>&1 | tee out.txt
+          rc=${PIPESTATUS[0]}
+          grep -hE '^\s+(FAIL|SIGABRT|SIGSEGV|TIMEOUT) \[' out.txt | sort -u
+          grep -hE '^\s+PASS \[.*(service::|uninstall::|hostroles::|colocation::)' out.txt | sort -u
+          grep -h Summary out.txt
+          test "$rc" -eq 0
+      - name: every r7 slice alone compiles, clippy-clean, service + uninstall + hostroles + colocation tests
+        if: steps.on.outputs.run == 'true' && matrix.leg == 'slices'
+        run: |
+          set +e
+          fail=0
+          tip=$(git rev-parse HEAD)
+          for c in $(git rev-list --reverse "$R2..$tip~2"); do
+            git checkout -q "$c"
+            echo "::group::$(git log -1 --format='%h %s')"
+            cargo clippy --locked -p rustkube --no-deps --all-targets -- -D warnings || { fail=1; echo "SLICE RED clippy $c"; }
+            cargo nextest run --locked -p rustkube --lib --no-fail-fast -E 'test(/service::|uninstall::|hostroles::|colocation::/)' || { fail=1; echo "SLICE RED tests $c"; }
+            echo "::endgroup::"
+          done
+          test "$fail" -eq 0
+      - name: rustkube-server-single clippy + cli tests (tip)
+        if: steps.on.outputs.run == 'true' && matrix.leg == 'server'
+        run: |
+          set -e
+          cargo fmt --all -- --check
+          cargo clippy --locked -p rustkube-server-single --no-deps --lib -- -D warnings
+          cargo nextest run --locked -p rustkube-server-single --lib --no-fail-fast -E 'test(/cli::/)'
+      - name: MSRV 1.85.0 check
+        if: steps.on.outputs.run == 'true' && matrix.leg == 'msrv'
+        run: |
+          rustup toolchain install 1.85.0 --profile minimal
+          cargo +1.85.0 check --locked -p rustkube --all-targets
+      - name: negative controls (r6 head + the r7 defect tests)
+        if: steps.on.outputs.run == 'true' && matrix.leg == 'nc'
+        run: |
+          set +e
+          bad=0
+          # R6-7: the docs on the base still promise scoped dual-role removal,
+          # and install.sh captures install-service's notices.
+          if grep -q 'removes one role and keeps everything of the other' README.md; then
+            echo "NC R6-7: README promises scoped removal: R6-7 DEFECT"
+          else
+            echo "NC R6-7: README already aligned"; bad=1
+          fi
+          if grep -q 'OUT=$("$BIN" "$@")' install/install.sh; then
+            echo "NC R6-7: install.sh captures the restart notice until after the restart: R6-7 DEFECT"
+          else
+            echo "NC R6-7: install.sh already streams"; bad=1
+          fi
+          cargo nextest run --locked -p rustkube --lib --no-fail-fast -E 'test(/r7_nc/)' 2>&1 | tee out.txt
+          rc=${PIPESTATUS[0]}
+          grep -hE -B2 -A8 'DEFECT' out.txt | head -200
+          grep -h Summary out.txt
+          test "$rc" -ne 0 || { echo "NC: every defect test passed on the base"; exit 1; }
+          for id in $(find crates/rustkube/src -name 'r7_nc*.rs' -exec grep -ho 'fn nc_r[0-9]_[0-9]*_[a-z0-9_]*' {} + | sed 's/fn //'); do
+            label="$(echo "$id" | sed -E 's/nc_r([0-9])_([0-9]+)_.*/R\1-\2/') DEFECT"
+            if ! grep -qE "FAIL \[.*r7_nc[a-z_]*::$id\$" out.txt; then echo "NC $id: did not FAIL"; bad=1; continue; fi
+            if ! grep -q "$label" out.txt; then echo "NC $id: failed without its $label message"; bad=1; continue; fi
+            echo "NC $id: FAILED on the base with $label"
+          done
+          test "$bad" -eq 0
+      - name: install.sh + install-service end to end (S3..S6, R6-1, R6-2, R6-5, R6-6, the rollback)
+        if: steps.on.outputs.run == 'true' && matrix.leg == 'installsh'
+        run: |
+          set +e
+          cargo build --locked -p rustkube --bin rustkube
+          sudo bash .github/rc17-r7-installsh.sh target/debug/rustkube 2>&1 | tee out.txt
+          rc=${PIPESTATUS[0]}
+          if [ "$NC" = true ]; then
+            bad=0
+            for id in R6-1 R6-2 R6-5 R6-6; do
+              if grep -q "$id DEFECT" out.txt; then echo "NC $id: FAILED on the base with $id DEFECT"; else echo "NC $id: no DEFECT on the base"; bad=1; fi
+            done
+            test "$bad" -eq 0
+          else
+            test "$rc" -eq 0
+          fi
