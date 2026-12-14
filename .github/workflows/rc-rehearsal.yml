@@ -97,7 +97,7 @@ jobs:
           set -uo pipefail
           sudo bash wf/.github/rc-rehearsal/rehearsal.sh "$PWD/rc" /opt/rk-rehearsal/bin "$PWD/wf/.github/rc-rehearsal/manifest.json" "$PWD/out"
           rc=$?; sudo chown -R "$(id -u)" out 2>/dev/null
-          echo "### rollback-rehearsal rc=$rc" >> "$GITHUB_STEP_SUMMARY"
+          echo "### rollback-rehearsal rc=$rc" >> "$GITHUB_STEP_SUMMARY"; cat out/cases.txt >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
           [ -f out/report.json ] && python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps({k: d[k] for k in d if k in ("verdict","rto_secs","checks","failures")}, indent=1))' out/report.json >> "$GITHUB_STEP_SUMMARY" || true
           exit $rc
       - uses: actions/upload-artifact@v4
@@ -107,6 +107,11 @@ jobs:
           path: |
             out/rehearsal.log
             out/report.json
+            out/cases.txt
+            out/hazard-uids.txt
+            out/hazard-digests.k3s.txt
+            out/import-strict.json
+            out/import-strict.err
             out/results.jsonl
             out/run.redacted.json
             out/import.json

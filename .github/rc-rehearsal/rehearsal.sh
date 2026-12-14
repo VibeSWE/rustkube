@@ -12,9 +12,11 @@
 set -euo pipefail
 RC=$1; B=$2; M=$3; O=$4
 . "$(dirname "$0")/params.env"
-mkdir -p "$O"; W=/var/lib/rk-rehearsal; rm -rf "$W"; mkdir -p "$W"; chmod 0700 "$W"
+mkdir -p "$O"; W=/var/lib/rk-rehearsal; rm -rf "$W" /var/lib/rancher/k3s; mkdir -p "$W"; chmod 0700 "$W"
+# default K3s data dir: --adopt-k3s-local-path adopts /var/lib/rancher/k3s/storage (the homelab layout)
+. "$(dirname "$0")/hazards.sh"; : >"$O/cases.txt"
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/rehearsal.log"; }
-K3S=/usr/local/bin/k3s; K3S_DATA=$W/k3s; K3S_KC=$W/k3s.yaml; RK_DATA=$W/rk; RK_KC=$W/rk.yaml
+K3S=/usr/local/bin/k3s; K3S_DATA=/var/lib/rancher/k3s; K3S_KC=$W/k3s.yaml; RK_DATA=$W/rk; RK_KC=$W/rk.yaml
 NODE=$(hostname); IP=$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}')
 ENC=(); [ "$K3S_SECRETS" = identity ] || ENC=(--secrets-encryption --secrets-encryption-provider "$K3S_SECRETS")
 K3S_COMMON=(--data-dir "$K3S_DATA" --disable traefik,servicelb,metrics-server --node-name "$NODE" "${ENC[@]}")
@@ -46,9 +48,13 @@ log "[1] fresh K3s (agent on), pre-cutover snapshot"
 "$K3S" server --cluster-init --write-kubeconfig "$K3S_KC" "${K3S_COMMON[@]}" >>"$O/k3s-1.log" 2>&1 & K3S_PID=$!
 wait_api "$K3S_KC" "K3s (pre-cutover)" "$K3S_PID"; wait_node "$K3S_KC"
 kc "$K3S_KC" create configmap pre-cutover-cm --from-literal=origin=k3s
+log "[1b] volume hazards on K3s (lp_ok Retain, lp_delete Delete, foreign hostPath present/absent)"
+hazards_on_k3s >>"$O/rehearsal.log" 2>&1
 "$K3S" etcd-snapshot save --data-dir "$K3S_DATA" --name pre-cutover --etcd-snapshot-compress=false >>"$O/k3s-1.log" 2>&1
 PRE_SNAP=$(ls -1 "$K3S_DATA"/server/db/snapshots/pre-cutover* | head -1)
 kill "$K3S_PID"; wait "$K3S_PID" 2>/dev/null || true; K3S_PID=
+log "[1c] strict import (no --skip-rejects) must refuse the non-local-path PV"
+hazards_strict_import
 pkill -f containerd-shim 2>/dev/null || true; sleep 3   # K3s leaves its pod shims running after the server stops
 ip link del cni0 2>/dev/null || true; ip link del flannel.1 2>/dev/null || true
 
@@ -63,13 +69,15 @@ cat >"$CNI_CONF/10-rk-rehearsal.conflist" <<EOC
   {"type": "ptp", "ipMasq": true, "ipam": {"type": "host-local", "ranges": [[{"subnet": "$PODCIDR"}]], "routes": [{"dst": "0.0.0.0/0"}]}},
   {"type": "portmap", "capabilities": {"portMappings": true}, "snat": true}]}
 EOC
-"$B/rustkube-server-single" server --single-node --spawn-runtime --stop-runtime-on-exit \
+"$B/rustkube-server-single" server --single-node --spawn-runtime --stop-runtime-on-exit --adopt-k3s-local-path \
   --data-dir "$RK_DATA" --bind-addr "127.0.0.1:6443" --kubeconfig "$RK_KC" --kms-key-file "$KMS" \
   --node-name "$NODE" --node-ip "$IP" --runtime-socket /run/rk-rehearsal-rt/rt.sock --runtime-bin-dir "$B" \
   --rt-cgroup-parent /sys/fs/cgroup/rk-rehearsal --cni-conf-dir "$CNI_CONF" --cni-bin-dir "$CNI_BIN" --service-account-issuer https://kubernetes.default.svc.cluster.local \
   >"$O/rk.log" 2>&1 & RK_PID=$!
 wait_api "$RK_KC" "RustKube" "$RK_PID"; wait_node "$RK_KC"
 kc "$RK_KC" get cm pre-cutover-cm -o jsonpath='{.data.origin}' | grep -qx k3s
+log "[2b] volume hazards on RustKube (hand off lp_ok only)"
+hazards_on_rustkube >>"$O/rehearsal.log" 2>&1
 openssl pkey -in "$K3S_DATA/server/tls/service.key" -pubout >"$W/sa-keys.pem"
 openssl pkey -in "$RK_DATA/pki/sa.key" -pubout >>"$W/sa-keys.pem"
 
@@ -99,6 +107,10 @@ set +e
 "${RR[@]}" verify --kubeconfig "$K3S_KC" --manifest "$W/run.json" --report-out "$O/report.json" --rc "$W/rc/manifest.json" 2>&1 | tee -a "$O/rehearsal.log"
 rc=${PIPESTATUS[0]}; set -e
 cp "$W/rc/results.jsonl" "$O/results.jsonl" 2>/dev/null || true
+log "[6b] volume hazards after the rollback"
+hazards_after_rollback >>"$O/rehearsal.log" 2>&1
+fails=$(grep -c ' FAIL ' "$O/cases.txt" || true); log "hazard cases: $(grep -c ' PASS ' "$O/cases.txt" || true) PASS, $fails FAIL"
+[ "$fails" -eq 0 ] || { [ "$rc" -eq 0 ] && rc=4; }
 python3 -I - "$W/run.json" "$O/run.redacted.json" <<'PY'
 import json,sys
 d=json.load(open(sys.argv[1]))
@@ -108,4 +120,4 @@ def scrub(x):
     return x
 json.dump(scrub(d),open(sys.argv[2],"w"),indent=1)
 PY
-log "verify rc=$rc"; exit $rc
+log "rehearsal verify+cases rc=$rc (4 = verify passed but a hazard case failed)"; exit $rc
