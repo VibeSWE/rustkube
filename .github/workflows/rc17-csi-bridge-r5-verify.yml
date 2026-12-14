@@ -88,13 +88,12 @@ jobs:
                      a_recovered_target_lost_before_its_republish_is_set_up_with_its_walk \
                      an_rc16_interrupted_republish_keeps_a_running_pods_ownership \
                      a_departed_last_consumer_is_released_only_by_the_unstage \
-                     a_waiting_claims_backoff_never_lets_a_token_expire_across_a_restart \
                      a_waiting_claim_never_stops_a_healthy_csi_claims_refresh_across_a_restart \
                      a_held_csi_claim_never_stops_token_refresh_after_a_restart \
                      csi_bridge_a_cleared_cover_mounts_on_the_next_sync; do
               grep -qE "(FAIL|TIMEOUT) \[.*$t" out.txt || { echo "NC: $t did not fail"; exit 1; }
             done
-            echo "NC OK: all 12 round-5 tests failed on the round-4 head"
+            echo "NC OK: all 11 round-5 tests (the 02-B sandbox-back-off token test also passes on r4: regression only) failed on the round-4 head"
             exit 0
           fi
           test "$rc" -eq 0 && test "$rc2" -eq 0 && test "$rc3" -eq 0
