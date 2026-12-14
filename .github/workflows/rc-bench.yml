@@ -62,7 +62,7 @@ jobs:
         run: |
           set -euo pipefail
           . wf/.github/rc-bench/params.env
-          sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler >/dev/null
+          sudo apt-get update -qq && sudo apt-get install -y -qq protobuf-compiler gcc-13=13.3.0-6ubuntu2~24.04.2 gcc-13-x86-64-linux-gnu=13.3.0-6ubuntu2~24.04.2 libgcc-13-dev=13.3.0-6ubuntu2~24.04.2 >/dev/null && dpkg-query -W gcc-13 libgcc-13-dev  # RC builder's GCC 13 revision: crt objects change the digest
           curl -sSf https://sh.rustup.rs | sudo -H sh -s -- -y -q --profile minimal --default-toolchain "${RC_RUSTC:-1.100.1}"
       - name: RC build + sha gate
         working-directory: rc
