@@ -23,7 +23,9 @@ B=$1; SIDE=$2; O=$3; HERE=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$O"; : >"$O/cases.txt"
 exec 7>"$O/xtrace.log"; BASH_XTRACEFD=7; PS4='+ $(date -u +%T) ${LINENO}: '; set -x   # run 49199110726 still exited 1 with no ERR line
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/proof.log"; }
-case_line() { echo "CASE $1 $2 ${*:3}" | tee -a "$O/cases.txt"; }
+# audit2 ledger tags (user rule 2026-12-14): the PASS/FAIL cases here are [parity]; the r7 ledger ids sit on the verdict's
+# POS == kind value rows (r7p)
+case_line() { local t=""; [ "$2" = INFO ] || [ "${1%_info}" != "$1" ] || t="[parity] "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
 R=/var/lib/rkadm; KC=$R/admin.kubeconfig; WL=$O/webhook.jsonl; NS=rk-adm; PORT=18443
 RK_PID=; WH_PID=
@@ -766,6 +768,85 @@ why="A (pinned rv=$rv0, held) -> $acode; relabel rc=$brc; after: $after; reviews
   || case_line r7_cr_hold_finalizer_pinned_409_status_json FAIL "$why (want 409 Conflict, details {name, group rkadm.example.com, kind widgets}, message with the /registry key; the Widget kept, not terminating)"
 cp "$O/r7-409.json" "$O/r7-409-status.json" 2>/dev/null || true
 k patch widget rk-r7-hold -n "$NS" --type=merge -p '{"metadata":{"finalizers":null}}' >/dev/null 2>&1 || true
+
+# ---- r7p (coordinator 2026-12-14, admission r7 b8ebc1473 READY): values compared POS == kind in the verdict (VAL lines in
+# values.txt; cluster-specific resourceVersions and UIDs normalized to <N1>.. / <UID1>.. by first appearance):
+#   [RC16FB-02-A2-R6-03] r6_03_{rv_empty,moved_rv,replaced_uid,hold_conflict}: HTTP code + the full Status (message, status,
+#     reason, code, details name/group/kind) of a conflicting Widget DELETE: preconditions rv "" on a stable Widget; rv pinned
+#     to a value the Widget moved past; uid pinned to a Widget deleted and recreated under the same name; the hold-finalizer
+#     write conflict (pinned DELETE held in review 1 while a relabel lands; the r7 case above)
+#   [RC16FB-02-A2-R6-01] r6_01_reviews: DELETE reviews per hook (validating, mutating) when the orphan finalizer is cleared
+#     during the held update (kind: 3 per hook)
+#   [RC16FB-02-A2-R6-02] r6_02_oldseq: the oldObject label rk-seq per validating DELETE review when the Widget changes twice
+#     during the update (reviews 1 and 2 held; label -> "1" during review 1, -> "2" during review 2; kind: [null,"1","2"])
+val() { printf 'VAL %s %s\n' "$1" "$2" >>"$O/values.txt"; }
+normst() { # code file -> one normalized JSON line {http, status...}
+  python3 -I - "$1" "$2" <<'PY'
+import json, re, sys
+code, p = sys.argv[1], sys.argv[2]
+try: d = json.load(open(p))
+except (ValueError, OSError) as e: d = {"unreadable": str(e)}
+m = {}
+def sub(rx, pfx, s):
+    def f(x):
+        k = x.group(0)
+        if k not in m: m[k] = "<%s%d>" % (pfx, sum(1 for v in m.values() if v.startswith("<" + pfx)) + 1)
+        return m[k]
+    return re.sub(rx, f, s)
+UU = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
+if isinstance(d, dict):
+    if isinstance(d.get("message"), str):   # resourceVersions and UIDs only vary inside the message (and details.uid)
+        d["message"] = sub(r"(?<![0-9A-Za-z])[0-9]{3,}(?![0-9A-Za-z])", "N", sub(UU, "UID", d["message"]))
+    if isinstance(d.get("details"), dict) and isinstance(d["details"].get("uid"), str):
+        d["details"]["uid"] = sub(UU, "UID", d["details"]["uid"])
+    if isinstance(d.get("metadata"), dict):
+        d["metadata"].pop("resourceVersion", None)
+print(json.dumps({"http": code, "body": d}, sort_keys=True, separators=(",", ":")))
+PY
+}
+log "[r7p] R6-03 DELETE conflict Status vs kind, R6-01 review count, R6-02 oldObject sequence"
+# R6-03 (a) stable Widget, preconditions resourceVersion ""
+plain_w rk-r7p-a | k apply -f - >/dev/null 2>>"$O/ops.err" || log "rk-r7p-a apply failed"
+c=$(rawreq DELETE "$WDP/rk-r7p-a" '{"kind":"DeleteOptions","apiVersion":"v1","preconditions":{"resourceVersion":""}}' "$O/r7p-a.json"); val r6_03_rv_empty "$(normst "$c" "$O/r7p-a.json")"
+# (b) rv pinned to a value the Widget moved past (a relabel before the DELETE)
+plain_w rk-r7p-b | k apply -f - >/dev/null 2>>"$O/ops.err" || log "rk-r7p-b apply failed"
+rvb=$(rv_of "$WDP/rk-r7p-b"); k patch widget rk-r7p-b -n "$NS" --type=merge -p '{"metadata":{"labels":{"moved":"yes"}}}' >/dev/null 2>&1 || log "rk-r7p-b relabel failed"
+c=$(rawreq DELETE "$WDP/rk-r7p-b" "{\"kind\":\"DeleteOptions\",\"apiVersion\":\"v1\",\"preconditions\":{\"resourceVersion\":\"$rvb\"}}" "$O/r7p-b.json"); val r6_03_moved_rv "$(normst "$c" "$O/r7p-b.json")"
+# (c) uid pinned to a Widget deleted and recreated under the same name
+plain_w rk-r7p-c | k apply -f - >/dev/null 2>>"$O/ops.err" || log "rk-r7p-c apply failed"
+uidc=$(k get widget rk-r7p-c -n "$NS" -o 'jsonpath={.metadata.uid}' 2>/dev/null)
+k delete widget rk-r7p-c -n "$NS" --wait=true >/dev/null 2>&1; plain_w rk-r7p-c | k apply -f - >/dev/null 2>>"$O/ops.err" || log "rk-r7p-c re-create failed"
+c=$(rawreq DELETE "$WDP/rk-r7p-c" "{\"kind\":\"DeleteOptions\",\"apiVersion\":\"v1\",\"preconditions\":{\"uid\":\"$uidc\"}}" "$O/r7p-c.json"); val r6_03_replaced_uid "$(normst "$c" "$O/r7p-c.json")"
+# (d) the hold-finalizer write conflict of r7_cr_hold_finalizer_pinned_409_status_json (its body is $O/r7-409.json)
+val r6_03_hold_conflict "$(normst "$(cat "$R/r7-409.code" 2>/dev/null || echo '?')" "$O/r7-409.json")"
+for w in rk-r7p-a rk-r7p-b rk-r7p-c; do k delete widget "$w" -n "$NS" --wait=false >/dev/null 2>&1 || true; done
+# R6-01: orphan-held Widget, DELETE held in review 1, finalizers cleared meanwhile, no denial: reviews per hook
+plain_w rk-r7p-cnt orphan | k apply -f - >/dev/null 2>>"$O/ops.err" || log "rk-r7p-cnt apply failed"
+m=$(mark); echo rk-r7p-cnt >>"$R/slow.txt"
+( rawreq DELETE "$WDP/rk-r7p-cnt" '{"kind":"DeleteOptions","apiVersion":"v1","propagationPolicy":"Background"}' "$O/r7p-cnt-A.json" >"$R/r7p-cnt-A.code" ) &
+apid=$!; sleep 1.5
+k patch widget rk-r7p-cnt -n "$NS" --type=merge -p '{"metadata":{"finalizers":null}}' >"$O/r7p-cnt-patch.out" 2>&1 || log "rk-r7p-cnt clear failed"
+wait "$apid" || true; sleep 1
+r=$(revs "$m" rk-r7p-cnt); val r6_01_reviews "A=$(cat "$R/r7p-cnt-A.code" 2>/dev/null || echo '?') validating=$(echo "$r" | cut -d' ' -f1) mutating=$(echo "$r" | cut -d' ' -f2) after=$(getm "$WDP/rk-r7p-cnt" | cut -d' ' -f1 | sed 's/rv=[0-9]*/present/')"
+# R6-02: two changes during the update; reviews 1 and 2 held (6 s each), relabel at +1.5 s and +7.5 s
+plain_w rk-r7p-seq orphan | k apply -f - >/dev/null 2>>"$O/ops.err" || log "rk-r7p-seq apply failed"
+m=$(mark); printf 'rk-r7p-seq@1\nrk-r7p-seq@2\n' >>"$R/slow.txt"
+( rawreq DELETE "$WDP/rk-r7p-seq" '{"kind":"DeleteOptions","apiVersion":"v1","propagationPolicy":"Background"}' "$O/r7p-seq-A.json" >"$R/r7p-seq-A.code" ) &
+apid=$!; sleep 1.5
+k patch widget rk-r7p-seq -n "$NS" --type=merge -p '{"metadata":{"labels":{"rk-seq":"1"}}}' >/dev/null 2>&1 || log "rk-r7p-seq relabel 1 failed"
+sleep 6
+k patch widget rk-r7p-seq -n "$NS" --type=merge -p '{"metadata":{"labels":{"rk-seq":"2"}}}' >/dev/null 2>&1 || log "rk-r7p-seq relabel 2 failed"
+wait "$apid" || true; sleep 1
+sq=$(python3 -I - "$WL" "$m" rk-r7p-seq <<'PY'
+import json, sys
+recs = [json.loads(l) for l in open(sys.argv[1]).read().splitlines()[int(sys.argv[2]):] if l.strip()]
+recs = sorted((r for r in recs if r["name"] == sys.argv[3] and r["operation"] == "DELETE" and r["hook"] == "validating"), key=lambda r: r["t"])
+print(json.dumps([r.get("oldSeq") for r in recs], separators=(",", ":")))
+PY
+)
+val r6_02_oldseq "A=$(cat "$R/r7p-seq-A.code" 2>/dev/null || echo '?') validating-oldSeq=$sq"
+echo "CASE r7p_values_info INFO $(tr '\n' ' ' <"$O/values.txt" | cut -c1-900)" | tee -a "$O/cases.txt"
+k delete widget rk-r7p-cnt rk-r7p-seq -n "$NS" --wait=false >/dev/null 2>&1 || true
 
 log "[last] Pod DELETE gracePeriodSeconds=int64 max (killed the server on rc16 and r4b: run last, then check the server survived)"
 pgcase pod_delete_grace_max rk-pgmax "{\"kind\":\"DeleteOptions\",\"apiVersion\":\"v1\",\"gracePeriodSeconds\":$I64MAX}" "o.get('gracePeriodSeconds') == $I64MAX" "$I64MAX"

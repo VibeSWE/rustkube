@@ -5,7 +5,7 @@
 name: adm-proof
 on:
   push:
-    branches: ["t3/adm-proof-gha", "t3/adm-proof-gha-r3", "t3/adm-proof-gha-r4", "t3/adm-proof-gha-r5", "t3/adm-proof-gha-r6", "t3/admission-proof-gha-r7"]
+    branches: ["t3/adm-proof-gha", "t3/adm-proof-gha-r3", "t3/adm-proof-gha-r4", "t3/adm-proof-gha-r5", "t3/adm-proof-gha-r6", "t3/admission-proof-gha-r7", "t3/admission-proof-gha-r7p"]
 permissions:
   contents: read
 concurrency:
@@ -144,7 +144,7 @@ jobs:
                   pass
               return d
           neg, pos, kind = load(sys.argv[1]), load(sys.argv[2]), load(sys.argv[3])
-          print("| case | neg (rc16) | pos (fix) | pair |\n|---|---|---|---|")
+          print("| case | neg (pre-fix) | pos (fix) | pair |\n|---|---|---|---|")
           bad = 0
           for c in sorted(set(neg) | set(pos)):
               n, p = neg.get(c, "-"), pos.get(c, "-")
@@ -158,5 +158,34 @@ jobs:
           ik, ip = load(sys.argv[3], True), load(sys.argv[2], True)
           for c in sorted(set(ik) | set(ip)):
               print(f"\n{c}\n- kind: {ik.get(c, '-')[:400]}\n- pos:  {ip.get(c, '-')[:400]}")
+          # r7p: ledger-tagged values, POS == kind byte for byte (normalized rv/uid tokens); counted, NEG shown
+          def vals(p):
+              d = {}
+              try:
+                  for l in open(p):
+                      f = l.rstrip("\n").split(None, 2)
+                      if len(f) == 3 and f[0] == "VAL":
+                          d[f[1]] = f[2]
+              except OSError:
+                  pass
+              return d
+          vn, vp, vk = (vals(x.replace("cases.txt", "values.txt")) for x in sys.argv[1:4])
+          R7P = [("r6_03_rv_empty", "[RC16FB-02-A2-R6-03]"), ("r6_03_moved_rv", "[RC16FB-02-A2-R6-03]"),
+                 ("r6_03_replaced_uid", "[RC16FB-02-A2-R6-03]"), ("r6_03_hold_conflict", "[RC16FB-02-A2-R6-03]"),
+                 ("r6_01_reviews", "[RC16FB-02-A2-R6-01]"), ("r6_02_oldseq", "[RC16FB-02-A2-R6-02]")]
+          print("\n| value (counted) | ledger id | pos == kind | neg == kind |\n|---|---|---|---|")
+          per = {}
+          for k, t in R7P:
+              a, b, n = vp.get(k), vk.get(k), vn.get(k)
+              ok = a is not None and a == b; bad += not ok
+              nk = "-" if n is None else ("yes" if n == b else "no")
+              per.setdefault(t, []).append(f"{k}: NEG {'PASS' if nk == 'yes' else 'FAIL'} / POS {'PASS' if ok else 'FAIL'}")
+              print(f"| pos_eq_kind_{k} | {t} | {'PASS' if ok else 'FAIL'} | {nk} |")
+              if not ok:
+                  print(f"\n{k}\n- kind: {(b or '<missing>')[:900]}\n- pos:  {(a or '<missing>')[:900]}\n- neg:  {(n or '<missing>')[:300]}\n")
+          print("\n| ledger id | NEG / POS per value |\n|---|---|")
+          for t in sorted(per):
+              print(f"| {t} | " + "; ".join(per[t]) + " |")
+          print("| [parity] | the PASS/FAIL cases above |")
           sys.exit(1 if bad or not pos else 0)
           PY
