@@ -103,6 +103,7 @@ pub mod storage;
 pub mod storageversionmigrator;
 pub mod template_hash;
 pub mod util;
+pub mod vapstatus;
 pub mod workloads;
 
 pub use clusterroleaggregation::ClusterRoleAggregationController;
@@ -143,3 +144,4 @@ pub use storage::{
 };
 pub use storageversionmigrator::StorageVersionMigrator;
 pub use util::{ControllerContext, DEFAULT_EVENT_QUEUE_CAPACITY, EventRecorder, RecordedEvent};
+pub use vapstatus::ValidatingAdmissionPolicyStatusController;
