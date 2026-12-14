@@ -1116,6 +1116,10 @@ impl ConntrackCleaner for FakeConntrackCleaner {
             return Err(err);
         }
         guard.evicted.extend_from_slice(removed);
+        // RC16FC-07-R5-2: both cleaner methods act on the same live entries.
+        guard
+            .entries
+            .retain(|e| !ct_entry_matches_targets(e, removed, classifier));
         guard.last_classifier = classifier.clone();
         guard.batches.push((removed.to_vec(), classifier.clone()));
         Ok(removed.len())
