@@ -893,21 +893,39 @@ pub fn live_agent_matches(
     Ok(())
 }
 
+/// The voter's managed runtime cgroup parent (a node of its own runs
+/// there).
+const VOTER_CGROUP_PARENT: &str = "/sys/fs/cgroup/rustkube";
+
 /// A running voter shows no node of its own: no runtime socket at
 /// [`VOTER_RUNTIME_SOCKET`] and no process under its managed runtime
-/// cgroup parent.
+/// cgroup parent. When the running agent runtime `rt` is the one there (an
+/// rc16-layout `rustkube-agent-rt` on [`VOTER_RUN_DIR`] or the voter's
+/// cgroup parent), the refusal names it and how to stop it instead.
 ///
 /// # Errors
 /// Evidence of a node.
-pub fn voter_runs_no_node(server: &UnitState, probe: &dyn Probe) -> Result<(), String> {
+pub fn voter_runs_no_node(
+    server: &UnitState,
+    rt: Option<&UnitState>,
+    probe: &dyn Probe,
+) -> Result<(), String> {
     if !server.active {
         return Ok(());
     }
-    let events = Path::new("/sys/fs/cgroup/rustkube/cgroup.events");
+    let events = Path::new(VOTER_CGROUP_PARENT).join("cgroup.events");
     let populated = probe
-        .read(events)
+        .read(&events)
         .is_ok_and(|t| t.lines().any(|l| l.trim() == "populated 1"));
     if probe.meta(Path::new(VOTER_RUNTIME_SOCKET)).is_some() || populated {
+        if let Some(rt) = rt.filter(|r| rt_on_voter_paths(r, probe)) {
+            let unit = rt.name.trim_end_matches(".service");
+            return Err(format!(
+                "{SCOPE}: an rc16-layout runtime ({unit}) is running on the voter's paths \
+                 ({VOTER_RUN_DIR}, {VOTER_CGROUP_PARENT}); stop it with `systemctl stop \
+                 {unit}` (this node's pods stop) and re-run"
+            ));
+        }
         return Err(format!(
             "{SCOPE}: the running {} runs (or left running) a node of its own ({} or processes \
              under /sys/fs/cgroup/rustkube): restart it with `disable-agent: true` first",
@@ -915,6 +933,30 @@ pub fn voter_runs_no_node(server: &UnitState, probe: &dyn Probe) -> Result<(), S
         ));
     }
     Ok(())
+}
+
+/// Whether the running agent runtime `rt` (its live arguments, else its
+/// unit file's) uses the voter's run dir or cgroup parent: the rc16 layout.
+fn rt_on_voter_paths(rt: &UnitState, probe: &dyn Probe) -> bool {
+    let words = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+    let args = rt
+        .main_pid
+        .and_then(|p| probe.cmdline(p))
+        .and_then(|w| rt_args_of(&w))
+        .or_else(|| {
+            let text = probe.read(rt.fragment.as_deref()?).ok()?;
+            let exec = text.lines().find_map(|l| l.strip_prefix("ExecStart="))?;
+            rt_args_of(&words(exec))
+        });
+    rt.active
+        && args
+            .and_then(|a| {
+                rustkube_rt::rt::RtConfig::parse(a.into_iter().map(Into::into).collect(), 1).ok()
+            })
+            .is_some_and(|c| {
+                c.run_dir == Path::new(VOTER_RUN_DIR)
+                    || c.cgroup_parent == Path::new(VOTER_CGROUP_PARENT)
+            })
 }
 
 /// The `rustkube __rt` arguments of a running runtime's argv (`None`: none).
