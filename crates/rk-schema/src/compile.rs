@@ -126,6 +126,8 @@ pub enum FormatKind {
     Ipv6,
     /// IPv4 or IPv6 CIDR block (`cidr`).
     Cidr,
+    /// MAC address (`mac`, Go `net.ParseMAC`).
+    Mac,
     /// RFC 3986 URI (`uri`).
     Uri,
     /// Email address (`email`).
@@ -153,6 +155,7 @@ impl FormatKind {
             "ipv4" => Self::Ipv4,
             "ipv6" => Self::Ipv6,
             "cidr" => Self::Cidr,
+            "mac" => Self::Mac,
             "uri" => Self::Uri,
             "email" => Self::Email,
             "duration" => Self::Duration,
