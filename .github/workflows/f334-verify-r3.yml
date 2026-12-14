@@ -1,0 +1,194 @@
+# DO NOT LAND: F-334 r3 branch-only verify (stacked on F-330 r3 16d9f5434).
+# HEAD: fmt, xtask ci-fast, clippy -D warnings, slices 1-2 compile alone,
+# nextest rk-kubelet + doctests, shipped-server suite, MSRV. NEG (r2 kubelet
+# + r3 tests) must fail R2-1..R2-4 on their intended assertions.
+name: F-334 verify r3
+
+on:
+  push:
+    branches:
+      - t3/rc17-f334-verify-r3*
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+  HEAD_REV: 27b527d5f8cce051b7593cff5df48a3101a20bfa
+  SLICE1_REV: 61da00af24815cb13456845f0423d99abe89075f
+  SLICE2_REV: ef83e26d026220fe22bc74277ed71c657cf81f94
+  NEG_REV: 01b15a07dcc81cfba75864c1548867ebaf4887b8
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_REV }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with: { components: "clippy, rustfmt" }
+      - run: git log --oneline -3
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: xtask lints
+        run: cargo xtask ci-fast
+      - name: clippy
+        run: >-
+          cargo clippy --locked -p rk-kubelet -p rustkube-server-single
+          --no-deps --all-targets -- -D warnings
+      - name: clippy (lib + bins, no dev-dep feature unification)
+        run: >-
+          cargo clippy --locked -p rk-kubelet -p rustkube-server-single
+          --no-deps --lib --bins -- -D warnings
+
+  test-crates:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_REV }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -1
+      - name: nextest rk-kubelet (lib + suite)
+        run: |
+          set -o pipefail
+          cargo nextest run --locked --no-fail-fast -p rk-kubelet 2>&1 | tee kubelet.log
+      - name: every F-334 r3 test ran and passed
+        if: always()
+        run: |
+          for t in terminating_pods_keep_probing_readiness_only \
+                   stopping_startup_never_makes_a_pending_container_ready \
+                   a_probe_completing_after_its_removal_publishes_nothing \
+                   readiness_survives_a_failed_write_without_events \
+                   a_committed_write_whose_response_was_lost_is_reconciled \
+                   readiness_is_published_during_a_failed_stop_backoff \
+                   status_io_never_delays_the_kill_or_its_shutdown_cap \
+                   probe_recovery_never_overrides_a_false_readiness_gate \
+                   liveness_stops_when_termination_starts \
+                   liveness_stops_without_a_runtime_listing; do
+            grep -E "PASS .*::$t\$|PASS .*$t" kubelet.log || { echo "MISSING/FAILED: $t"; exit 1; }
+          done
+      - name: doctests rk-kubelet
+        run: cargo test --doc --locked -p rk-kubelet
+
+  suite:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_REV }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -1
+      - name: shipped-server suite (F-334 + neighbours)
+        run: |
+          set -o pipefail
+          cargo nextest run --locked --no-fail-fast -p rustkube-server-single --test suite \
+            -E 'test(terminating_readiness) | test(node_shutdown) | test(pod_logs) | test(conformance_controllers) | test(workloads)' \
+            2>&1 | tee suite.log
+          for t in a_terminating_pod_that_fails_readiness_stops_serving \
+                   deleting_a_pod_whose_startup_is_pending_never_makes_it_serve \
+                   a_stopped_container_stops_serving_while_its_sibling_drains \
+                   a_false_readiness_gate_keeps_a_recovered_terminating_pod_from_serving; do
+            grep -E "PASS .*terminating_readiness::$t" suite.log || { echo "MISSING: $t"; exit 1; }
+          done
+
+  negative-control:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.NEG_REV }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -3
+      - name: build
+        run: |
+          cargo nextest run --locked -p rustkube-server-single --test suite --no-run
+          cargo nextest run --locked -p rk-kubelet --test suite --no-run
+      - name: R2-1..R2-4 fail on r2 on their intended assertions
+        run: |
+          set +e
+          cargo nextest run --locked --no-fail-fast -p rustkube-server-single --test suite \
+            -E 'test(terminating_readiness)' > neg-server.log 2>&1
+          rs=$?
+          cargo nextest run --locked --no-fail-fast -p rk-kubelet --test suite \
+            -E 'test(terminating_readiness)' > neg-kubelet.log 2>&1
+          rk=$?
+          set -e
+          echo "server rc=$rs kubelet rc=$rk"
+          grep -hnE "^\s+(PASS|FAIL|TIMEOUT) |panicked|Summary" neg-server.log neg-kubelet.log | head -60
+          tail -40 neg-server.log; tail -40 neg-kubelet.log
+          bad=0
+          want() { grep -qE "$2" "$1" || { echo "NOT SEEN in $1: $2"; bad=1; }; }
+          want neg-kubelet.log "FAIL .*terminating_readiness::a_committed_write_whose_response_was_lost_is_reconciled"
+          want neg-kubelet.log "timed out waiting for: Ready=False after a lost response"
+          want neg-kubelet.log "FAIL .*terminating_readiness::readiness_is_published_during_a_failed_stop_backoff"
+          want neg-kubelet.log "timed out waiting for: unready during the stop back-off"
+          want neg-kubelet.log "FAIL .*terminating_readiness::status_io_never_delays_the_kill_or_its_shutdown_cap"
+          want neg-kubelet.log "waited on status I/O"
+          want neg-kubelet.log "FAIL .*terminating_readiness::probe_recovery_never_overrides_a_false_readiness_gate"
+          want neg-kubelet.log "Ready=True alongside a false readiness gate"
+          want neg-server.log "FAIL .*terminating_readiness::a_false_readiness_gate_keeps_a_recovered_terminating_pod_from_serving"
+          want neg-server.log "Ready=True alongside a false readiness gate"
+          # Round-1 rulings r2 already fixed: these pass on r2.
+          want neg-kubelet.log "PASS .*terminating_readiness::readiness_survives_a_failed_write_without_events"
+          want neg-server.log "PASS .*terminating_readiness::a_terminating_pod_that_fails_readiness_stops_serving"
+          test "$bad" -eq 0
+
+  slices:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.SLICE1_REV }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: slice 1 compiles alone
+        run: cargo check --locked -p rk-kubelet --all-targets
+      - name: slice 2 compiles alone
+        run: |
+          git checkout --quiet "$SLICE2_REV"
+          cargo check --locked -p rk-kubelet --all-targets
+
+  msrv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_REV }}" }
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: MSRV check of the touched crates
+        run: cargo check --locked -p rk-kubelet -p rustkube-server-single --all-targets
