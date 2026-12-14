@@ -290,7 +290,8 @@ pgcase() { # id pod body expr vap-expected
 pgcase pod_delete_grace_0 rk-pg0 '{"kind":"DeleteOptions","apiVersion":"v1","gracePeriodSeconds":0}' 'o.get("gracePeriodSeconds") == 0' 0
 pgcase pod_delete_grace_absent rk-pgabs '{"kind":"DeleteOptions","apiVersion":"v1"}' '"gracePeriodSeconds" not in o' absent
 pgcase pod_delete_grace_min rk-pgmin "{\"kind\":\"DeleteOptions\",\"apiVersion\":\"v1\",\"gracePeriodSeconds\":$I64MIN}" "o.get('gracePeriodSeconds') == $I64MIN" "$I64MIN"
-pgcase pod_delete_grace_max rk-pgmax "{\"kind\":\"DeleteOptions\",\"apiVersion\":\"v1\",\"gracePeriodSeconds\":$I64MAX}" "o.get('gracePeriodSeconds') == $I64MAX" "$I64MAX"
+# pod_delete_grace_max runs LAST: on rc16 and r4b the int64-max grace killed the server (tokio Instant overflow, run
+# 49253939669), which voided every later case
 
 log "[r3-4] DeleteCollection: every item's review has the original options"
 for n in rk-dc1 rk-dc2 rk-dc3; do k -n "$NS" create configmap "$n" >/dev/null 2>>"$O/ops.err" || true; k -n "$NS" label configmap "$n" set=dc >/dev/null 2>>"$O/ops.err" || true; done
@@ -503,4 +504,9 @@ why="delete held in the webhook (rc=$arc: $(bsum "$(cat "$R/r5hold-A.out" 2>/dev
 [ "$prc" = 0 ] && [ "$gh" != gone ] && [[ "$(fld fin "$gh")" == *example.com/hold* ]] && case_line hold_finalizer_gained_before_removal_retained PASS "$why" \
   || case_line hold_finalizer_gained_before_removal_retained FAIL "$why (want the object kept with example.com/hold)"
 k patch configmap rk-r5-hold -n "$NS" --type=merge -p '{"metadata":{"finalizers":null}}' >/dev/null 2>&1 || true
+log "[last] Pod DELETE gracePeriodSeconds=int64 max (killed the server on rc16 and r4b: run last, then check the server survived)"
+pgcase pod_delete_grace_max rk-pgmax "{\"kind\":\"DeleteOptions\",\"apiVersion\":\"v1\",\"gracePeriodSeconds\":$I64MAX}" "o.get('gracePeriodSeconds') == $I64MAX" "$I64MAX"
+sleep 5
+if k get --raw=/readyz >/dev/null 2>&1 && { [ "$SIDE" = kind ] || kill -0 "$RK_PID" 2>/dev/null; }; then case_line pod_delete_grace_max_server_survives PASS "apiserver /readyz ok 5 s after the int64-max grace delete; pod: $(k -n "$NS" get pod rk-pgmax -o 'jsonpath={.metadata.deletionGracePeriodSeconds} {.metadata.deletionTimestamp}' 2>&1 | head -c 120)"
+else case_line pod_delete_grace_max_server_survives FAIL "apiserver gone after a Pod DELETE with gracePeriodSeconds=$I64MAX: $(grep -m2 -E 'panicked|overflow' "$O/rk.log" 2>/dev/null | tr '\n' ' ' | cut -c1-240)"; fi
 log "r3 cases: $(grep -c ' PASS ' "$O/cases.txt" || true) PASS, $(grep -c ' FAIL ' "$O/cases.txt" || true) FAIL ($SIDE)"

@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Echo admission webhook for adm-proof: logs every AdmissionReview's request (operation, kind, name, dryRun,
 options) as one JSON line and always allows. Usage: echo_webhook.py <port> <cert> <key> <log.jsonl> [<slow-file>]
-r4 races: the FIRST validating review of a name listed in <slow-file> (re-read per request) is held for 6 s."""
+The apiserver appends ?timeout=<n>s to the URL: the hook name is the path without the query (r4 run 49253939669 logged
+"mutating?timeout=10s", so no case matched). r4 races: the FIRST validating review of a name listed in <slow-file> (re-read per request) is held for 6 s."""
 import json, os, ssl, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -14,11 +15,11 @@ class H(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         rev = json.loads(body)
         req = rev.get("request", {})
-        rec = {"hook": self.path.strip("/"), "operation": req.get("operation"), "name": req.get("name"),
+        rec = {"hook": self.path.split("?", 1)[0].strip("/"), "operation": req.get("operation"), "name": req.get("name"),
                "namespace": req.get("namespace"), "dryRun": req.get("dryRun"), "options": req.get("options"),
                "oldUid": ((req.get("oldObject") or {}).get("metadata") or {}).get("uid"), "t": time.time()}
         hold = False
-        if slowp and self.path.strip("/") == "validating" and os.path.exists(slowp):
+        if slowp and self.path.split("?", 1)[0].strip("/") == "validating" and os.path.exists(slowp):
             names = set(open(slowp).read().split())
             with lock:
                 if req.get("name") in names and req.get("name") not in held:
