@@ -37,10 +37,12 @@ A host shutdown or reboot is different: with systemd-logind, `rustkube server` a
 ```sh
 sudo sh install/install.sh --binary ./rustkube                      # server; re-run to upgrade in place
 sudo sh install/install.sh --binary ./rustkube --enable-agent-join  # server that accepts workers
-sudo RUSTKUBE_JOIN_TOKEN=K10… sh install/install.sh --binary ./rustkube --join https://SERVER:6443  # worker
+sudo RUSTKUBE_JOIN_TOKEN=ID.SECRET sh install/install.sh --binary ./rustkube --join https://SERVER:6443 --ca-cert ./ca.crt  # worker
 sudo rustkube-uninstall.sh            # or: sudo rustkube uninstall [--dry-run] [--keep-data]
 ```
 The installer puts the binary in `/usr/local/bin`, writes `/etc/rustkube/config.yaml` (server flags as YAML), and installs the unit the binary generates itself (`rustkube install-service [--print]`): `KillMode=process` + `Delegate=yes` when the server detaches on stop (it has `--stop-runtime-on-exit`), so restarts and upgrades keep the pods, else `KillMode=control-group`; `rustkube features` shows which. `--url URL --sha256 HEX` downloads instead of `--binary` (the checksum is mandatory). `rustkube uninstall` does the full stop (every pod, like `--stop-runtime-on-exit`) and removes the units, mounts, cgroups, CNI interfaces and hostport rules, pod network routes, `rustkube_*` nftables tables, `/etc/rustkube`, the data dirs (kept with `--keep-data`) and the binary; it never touches K3s.
+
+A worker (`--join`) runs `rustkube agent --bootstrap-kubeconfig /etc/rustkube/bootstrap-kubeconfig`; that kubeconfig names the server, the CA copied to `/etc/rustkube/cluster-ca.crt` and the `0600` token file (`tokenFile:`), so the token is never on a command line or in a unit. There is no `rustkube token create` yet: on the server, put a bootstrap token `[a-z0-9]{6}.[a-z0-9]{16}` in a `0600` file, add `bootstrap-token-file: FILE` to `/etc/rustkube/config.yaml` and restart `rustkube`. Give the worker that token and a copy of the server's `/var/lib/rustkube/pki/ca.crt` as `--ca-cert`.
 
 ### Approve a worker's serving certificate
 A joined worker requests its kubelet serving certificate with a `kubernetes.io/kubelet-serving` CSR; RustKube never auto-approves it, nor the new request at each rotation. Until a cluster admin approves it, `kubectl logs` / `exec` / `attach` / `port-forward` for pods on that node fail with `error dialing backend`; after 10 s the agent logs `serving CSR NAME waits for a cluster admin`.

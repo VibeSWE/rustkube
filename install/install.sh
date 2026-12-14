@@ -6,17 +6,27 @@
 #
 #   sudo sh install.sh --binary ./rustkube                       # server node
 #   sudo sh install.sh --binary ./rustkube --enable-agent-join   # server that accepts workers
-#   sudo RUSTKUBE_JOIN_TOKEN=K10… sh install.sh --binary ./rustkube --join https://cp:6443
+#   sudo RUSTKUBE_JOIN_TOKEN=ID.SECRET sh install.sh --binary ./rustkube \
+#        --join https://cp:6443 --ca-cert ./ca.crt              # worker (agent)
 #   curl -sfL "$URL/install.sh" | sudo RUSTKUBE_DOWNLOAD_URL=… RUSTKUBE_SHA256=… sh -
 #
 # Options (each also as an environment variable):
 #   --binary PATH          RUSTKUBE_BINARY        install this local binary
 #   --url URL              RUSTKUBE_DOWNLOAD_URL  download the binary (needs --sha256)
 #   --sha256 HEX           RUSTKUBE_SHA256        expected sha256 (mandatory with --url)
-#   --join URL             RUSTKUBE_JOIN_URL      agent mode: join this control plane; the
-#                                                 token comes from RUSTKUBE_JOIN_TOKEN or
+#   --join URL             RUSTKUBE_JOIN_URL      agent mode: join this control plane (its
+#                                                 https:// API URL; alias --server); the
+#                                                 bootstrap token comes from RUSTKUBE_JOIN_TOKEN or
 #   --token-file PATH      RUSTKUBE_TOKEN_FILE    a 0600 file (never on a command line)
-#   --enable-agent-join    RUSTKUBE_ENABLE_AGENT_JOIN=1  server accepts worker nodes
+#   --ca-cert PATH         RUSTKUBE_CA_CERT       agent mode: the server's cluster CA (a copy of
+#                                                 /var/lib/rustkube/pki/ca.crt there)
+#   --node-name NAME       RUSTKUBE_NODE_NAME     agent mode: Node name (default: hostname)
+#   --enable-agent-join    RUSTKUBE_ENABLE_AGENT_JOIN=1  server in multi-node mode (new workers
+#                                                 also need `bootstrap-token-file:` in config.yaml)
+#
+# Bootstrap tokens: there is no `rustkube token create`. On the server, put a
+# token [a-z0-9]{6}.[a-z0-9]{16} in a 0600 file, add `bootstrap-token-file: PATH`
+# to /etc/rustkube/config.yaml and restart rustkube; give a worker that token.
 #   --bin-dir DIR          RUSTKUBE_BIN_DIR       default /usr/local/bin
 #   --no-start             RUSTKUBE_NO_START=1    install and enable, do not (re)start
 #   --wait SECS            RUSTKUBE_WAIT_SECS     wait for the API server's /readyz (default 180)
@@ -29,6 +39,8 @@ URL=${RUSTKUBE_DOWNLOAD_URL:-}
 SHA256=${RUSTKUBE_SHA256:-}
 JOIN=${RUSTKUBE_JOIN_URL:-}
 TOKEN_FILE=${RUSTKUBE_TOKEN_FILE:-}
+CA_CERT=${RUSTKUBE_CA_CERT:-}
+NODE_NAME=${RUSTKUBE_NODE_NAME:-}
 ENABLE_JOIN=${RUSTKUBE_ENABLE_AGENT_JOIN:-0}
 BIN_DIR=${RUSTKUBE_BIN_DIR:-/usr/local/bin}
 NO_START=${RUSTKUBE_NO_START:-0}
@@ -44,16 +56,21 @@ fatal() {
 usage() {
   cat <<'USAGE_EOF'
 usage: sudo sh install.sh [--binary PATH | --url URL --sha256 HEX]
-                          [--enable-agent-join | --join URL [--token-file PATH]]
+                          [--enable-agent-join |
+                           --join URL --ca-cert PATH [--token-file PATH] [--node-name NAME]]
                           [--bin-dir DIR] [--no-start] [--wait SECS]
 
 Installs rustkube to /usr/local/bin, writes /etc/rustkube/config.yaml and
 installs + starts the systemd unit (`rustkube install-service`). Re-running
-upgrades in place. Server mode by default; --join URL installs an agent
-(token in RUSTKUBE_JOIN_TOKEN or --token-file). Every option also reads an
-environment variable: RUSTKUBE_BINARY, RUSTKUBE_DOWNLOAD_URL, RUSTKUBE_SHA256,
-RUSTKUBE_JOIN_URL, RUSTKUBE_TOKEN_FILE, RUSTKUBE_ENABLE_AGENT_JOIN=1,
-RUSTKUBE_BIN_DIR, RUSTKUBE_NO_START=1, RUSTKUBE_WAIT_SECS.
+upgrades in place. Server mode by default; --join URL --ca-cert PATH installs
+an agent (bootstrap token ID.SECRET in RUSTKUBE_JOIN_TOKEN or a 0600
+--token-file; the server must list it in its `bootstrap-token-file:`, and
+--ca-cert is a copy of its /var/lib/rustkube/pki/ca.crt). There is no
+`rustkube token create`. Every option also reads an environment variable:
+RUSTKUBE_BINARY, RUSTKUBE_DOWNLOAD_URL, RUSTKUBE_SHA256, RUSTKUBE_JOIN_URL,
+RUSTKUBE_TOKEN_FILE, RUSTKUBE_CA_CERT, RUSTKUBE_NODE_NAME,
+RUSTKUBE_ENABLE_AGENT_JOIN=1, RUSTKUBE_BIN_DIR, RUSTKUBE_NO_START=1,
+RUSTKUBE_WAIT_SECS.
 Uninstall: sudo rustkube-uninstall.sh [--keep-data]
 USAGE_EOF
   exit 0
@@ -71,8 +88,12 @@ while [ $# -gt 0 ]; do
     --url=*) URL=${1#*=}; shift ;;
     --sha256) need_value "$@"; SHA256=$2; shift 2 ;;
     --sha256=*) SHA256=${1#*=}; shift ;;
-    --join) need_value "$@"; JOIN=$2; shift 2 ;;
-    --join=*) JOIN=${1#*=}; shift ;;
+    --join | --server) need_value "$@"; JOIN=$2; shift 2 ;;
+    --join=* | --server=*) JOIN=${1#*=}; shift ;;
+    --ca-cert) need_value "$@"; CA_CERT=$2; shift 2 ;;
+    --ca-cert=*) CA_CERT=${1#*=}; shift ;;
+    --node-name) need_value "$@"; NODE_NAME=$2; shift 2 ;;
+    --node-name=*) NODE_NAME=${1#*=}; shift ;;
     --token-file) need_value "$@"; TOKEN_FILE=$2; shift 2 ;;
     --token-file=*) TOKEN_FILE=${1#*=}; shift ;;
     --enable-agent-join | --multi-node) ENABLE_JOIN=1; shift ;;
@@ -130,12 +151,16 @@ if [ -n "$JOIN" ]; then
   MODE=agent
   case $JOIN in
     https://?*) ;;
-    *) fatal "--join must be the https:// control-plane URL that \`rustkube token create\` prints" ;;
+    *) fatal "--join must be the control plane's https://HOST:PORT API URL" ;;
   esac
   [ "$ENABLE_JOIN" = 1 ] && fatal "--enable-agent-join is a server option; it does not combine with --join"
+  [ -n "$CA_CERT" ] || fatal "agent mode needs --ca-cert PATH: a copy of the server's /var/lib/rustkube/pki/ca.crt"
+  [ -f "$CA_CERT" ] || fatal "--ca-cert $CA_CERT: no such file"
 else
   MODE=server
   [ -n "$TOKEN_FILE" ] && fatal "--token-file needs --join URL (agent mode)"
+  [ -n "$CA_CERT" ] && fatal "--ca-cert needs --join URL (agent mode)"
+  [ -n "$NODE_NAME" ] && fatal "--node-name needs --join URL (agent mode)"
 fi
 
 # --- binary --------------------------------------------------------------------
@@ -263,7 +288,7 @@ CONFIG_EOF
       sed 's/^enable-agent-join:.*/enable-agent-join: true/' "$CONFIG" >"$CONFIG.new"
       mv -f "$CONFIG.new" "$CONFIG"
     else
-      printf '%s\n' '# Accept rustkube agent worker nodes (see: rustkube token create).' \
+      printf '%s\n' '# Multi-node: rustkube agent workers (new ones also need bootstrap-token-file: PATH).' \
         'enable-agent-join: true' >>"$CONFIG"
     fi
     info "agent join enabled in $CONFIG"
@@ -273,12 +298,13 @@ fi
 # --- service -------------------------------------------------------------------
 set -- install-service --bin "$BIN"
 if [ "$MODE" = agent ]; then
-  set -- "$@" --agent --join "$JOIN"
+  set -- "$@" --agent --server "$JOIN" --ca-cert "$CA_CERT"
+  [ -n "$NODE_NAME" ] && set -- "$@" --node-name "$NODE_NAME"
   if [ -n "$TOKEN_FILE" ]; then
     [ -f "$TOKEN_FILE" ] || fatal "--token-file $TOKEN_FILE: no such file"
     set -- "$@" --token-file "$TOKEN_FILE"
   elif [ -z "${RUSTKUBE_JOIN_TOKEN:-}" ] && [ ! -s /etc/rustkube/join-token ]; then
-    fatal "agent mode needs the join token: RUSTKUBE_JOIN_TOKEN=… (from \`rustkube token create\` on the control plane) or --token-file PATH"
+    fatal "agent mode needs the bootstrap token: RUSTKUBE_JOIN_TOKEN=ID.SECRET or a 0600 --token-file PATH (a token listed in the server's \`bootstrap-token-file:\`)"
   fi
 fi
 [ "$NO_START" = 1 ] && set -- "$@" --no-start
@@ -358,13 +384,16 @@ echo "  next: export KUBECONFIG=$KUBECONFIG_PATH && kubectl get nodes"
 command -v kubectl >/dev/null 2>&1 ||
   echo "  (kubectl is not installed: https://kubernetes.io/docs/tasks/tools/)"
 if grep -Eq '^enable-agent-join:[[:space:]]*true' "$CONFIG"; then
-  echo "  add a worker: sudo $BIN token create   (prints the agent install command)"
+  echo "  add a worker: put a token [a-z0-9]{6}.[a-z0-9]{16} in a 0600 file, add \`bootstrap-token-file: FILE\` to $CONFIG,"
+  echo "    \`systemctl restart rustkube\`, then on the worker: sudo RUSTKUBE_JOIN_TOKEN=TOKEN sh install.sh \\"
+  echo "    --binary ./rustkube --join https://THIS-HOST:6443 --ca-cert <copy of /var/lib/rustkube/pki/ca.crt>"
 else
   if "$BIN" features 2>/dev/null | grep -qx 'runtime-detach-adopt=true'; then
     KEEP="running pods are kept"
   else
     KEEP="this restarts the node's pods"
   fi
-  echo "  workers: add \`enable-agent-join: true\` to $CONFIG and \`systemctl restart rustkube\` ($KEEP), then \`rustkube token create\`"
+  echo "  workers: add \`enable-agent-join: true\` and \`bootstrap-token-file: FILE\` (0600, one ID.SECRET token) to $CONFIG"
+  echo "    and \`systemctl restart rustkube\` ($KEEP); then install.sh --join on the worker"
 fi
 echo "  uninstall: sudo $BIN_DIR/rustkube-uninstall.sh   (--keep-data keeps the cluster state)"
