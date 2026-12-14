@@ -3139,9 +3139,10 @@ async fn csi_bridge_never_hands_out_a_lost_target_before_it_is_verified() {
     b.put_secret("rj-pub", &[("token", "v2")]).await;
     until_ok("the republished target", || {
         let (csi, uid, c) = (Arc::clone(&b.node_csi), uid.clone(), c.clone());
+        let want = target.clone();
         async move {
             let path = Bridge::publish_direct(&csi, &uid, &c).await?;
-            (path == target)
+            (path == want)
                 .then_some(())
                 .ok_or_else(|| format!("{}", path.display()))
         }
