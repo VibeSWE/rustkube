@@ -8,6 +8,8 @@ use std::sync::LazyLock;
 
 use regex::Regex;
 
+use super::unicode15::{LETTER, SYMBOL, contains};
+
 type Rx = LazyLock<Option<Regex>>;
 
 fn matches(rx: &Rx, s: &str) -> bool {
@@ -80,9 +82,6 @@ static RX_SHORT_NAME: Rx = LazyLock::new(|| Regex::new(r"^[a-z0-9]([-a-z0-9]*[a-
 static RX_LONG_NAME: Rx = LazyLock::new(|| {
     Regex::new(r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?(\.[a-z0-9]([-a-z0-9]*[a-z0-9])?)*$").ok()
 });
-// Single non-ASCII characters for the hostname classes.
-static RX_LETTER_OR_SYMBOL: Rx = LazyLock::new(|| Regex::new(r"^[\p{L}\p{S}]$").ok());
-static RX_LETTER: Rx = LazyLock::new(|| Regex::new(r"^\p{L}$").ok());
 
 /// govalidator `IsCreditCard`: drop every non-digit, match the pattern, Luhn.
 pub(crate) fn is_credit_card(s: &str) -> bool {
@@ -387,7 +386,8 @@ fn leading_fraction(s: &[u8]) -> (u64, f64, &[u8]) {
 ///
 /// The pattern is `^(X(-?X{0,62})?|(X(Z{0,61}X)?\.){1,}T{2,63})$` with
 /// `X = [a-zA-Z0-9\p{S}\p{L}]`, `Z = X | -` and `T = [a-zA-Z\p{L}]`, counted
-/// in characters. None of the classes contains `.`, so the second branch is
+/// in characters, `\p{L}`/`\p{S}` being Go 1.26's Unicode 15 tables
+/// ([`super::unicode15`]). None of the classes contains `.`, so the second branch is
 /// exactly "two or more parts, the last a TLD". It is matched by hand: the
 /// repetitions of large Unicode classes would make a very large automaton.
 pub(crate) fn is_hostname(s: &str) -> bool {
@@ -402,8 +402,7 @@ fn hostname_x(c: char) -> bool {
         c.is_ascii_alphanumeric()
             || matches!(c, '$' | '+' | '<' | '=' | '>' | '^' | '`' | '|' | '~')
     } else {
-        let mut buf = [0u8; 4];
-        matches(&RX_LETTER_OR_SYMBOL, c.encode_utf8(&mut buf))
+        contains(&LETTER, c) || contains(&SYMBOL, c)
     }
 }
 
@@ -411,8 +410,7 @@ fn hostname_t(c: char) -> bool {
     if c.is_ascii() {
         c.is_ascii_alphabetic()
     } else {
-        let mut buf = [0u8; 4];
-        matches(&RX_LETTER, c.encode_utf8(&mut buf))
+        contains(&LETTER, c)
     }
 }
 
