@@ -1,14 +1,15 @@
-# dualrole-proof: release-binary NEG/POS pair for F-323 / F-324 (an HA-voter-shaped server with disable-agent: true
-# plus an install-service --agent worker on ONE host, a booted nspawn node). Landing evidence only: never qualifying.
-# NEG builds the rc16 commit and must reproduce its sha256; POS builds the fix head. Cases: .github/dualrole-proof/dualrole.sh
-name: dualrole-proof
+# f322-proof: release-binary NEG/POS pair for F-322 (rustkube uninstall CNI-DELs with the node's own plugin dirs:
+# non-default cni-bin-dir + data-dir, missing plugin then restored, dual-role --role agent). Landing evidence only:
+# never qualifying. NEG builds the rc16 commit and must reproduce its sha256; POS builds the fix head.
+# Cases: .github/f322-proof/f322.sh
+name: f322-proof
 on:
   push:
-    branches: ["t3/dualrole-proof-gha"]
+    branches: ["t3/f322-proof-gha"]
 permissions:
   contents: read
 concurrency:
-  group: dualrole-proof-${{ github.ref }}
+  group: f322-proof-${{ github.ref }}
   cancel-in-progress: false
 jobs:
   build:
@@ -28,7 +29,7 @@ jobs:
         id: p
         run: |
           set -euo pipefail
-          . wf/.github/dualrole-proof/params.env
+          . wf/.github/f322-proof/params.env
           S=${{ matrix.side }}; S=${S^^}
           c=${S}_COMMIT; h=${S}_SHA256
           [[ "${!c}" =~ ^[0-9a-f]{40}$ ]]
@@ -58,7 +59,7 @@ jobs:
           echo "$got  rustkube" > ../kit/SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: rk-dual-${{ matrix.side }}
+          name: rk-f322-${{ matrix.side }}
           path: kit
           retention-days: 7
   proof:
@@ -79,7 +80,7 @@ jobs:
           path: wf
       - uses: actions/download-artifact@v4
         with:
-          name: rk-dual-${{ matrix.side }}
+          name: rk-f322-${{ matrix.side }}
           path: dl
       - name: Bytes
         run: |
@@ -88,12 +89,12 @@ jobs:
           mkdir -p "$RUNNER_TEMP/b1"; install -m 0755 dl/rustkube "$RUNNER_TEMP/b1/"
       - name: CPU_PREFLIGHT (runner root)
         run: grep -qw cpu /sys/fs/cgroup/cgroup.subtree_control || echo +cpu | sudo tee /sys/fs/cgroup/cgroup.subtree_control
-      - name: Dual-role host cases (root)
+      - name: F-322 uninstall cases (root)
         run: |
           set +e -uo pipefail
-          sudo bash wf/.github/dualrole-proof/dualrole.sh "$RUNNER_TEMP/b1" "$PWD/out"
+          sudo bash wf/.github/f322-proof/f322.sh "$RUNNER_TEMP/b1" "$PWD/out"
           rc=$?; sudo chown -R "$(id -u)" out 2>/dev/null
-          { echo "### dualrole ${{ matrix.side }} rc=$rc"; cat out/cases.txt 2>/dev/null; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "### f322 ${{ matrix.side }} rc=$rc"; cat out/cases.txt 2>/dev/null; } >> "$GITHUB_STEP_SUMMARY"
           exit $rc
       - name: Own the outputs
         if: always()
@@ -101,7 +102,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: dualrole-proof-${{ matrix.side }}
+          name: f322-proof-${{ matrix.side }}
           path: out
           retention-days: 14
   verdict:
@@ -111,12 +112,12 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: dualrole-proof-*
+          pattern: f322-proof-*
           path: res
       - name: NEG vs POS
         run: |
           set -uo pipefail
-          python3 -I - res/dualrole-proof-neg/cases.txt res/dualrole-proof-pos/cases.txt <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -I - res/f322-proof-neg/cases.txt res/f322-proof-pos/cases.txt <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           import sys
           def load(p):
               d = {}
