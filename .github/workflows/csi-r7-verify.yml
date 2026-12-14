@@ -1,0 +1,79 @@
+# F-321 r7 verify (branch-only, never lands): the r7 head (fmt, xtask
+# ci-fast, clippy, full rustkube-server-single + rk-csi-node suites) and
+# the r7 tests on the negative control (r6 + r7 tests).
+name: F-321 r7 verify
+on:
+  push:
+    branches: ["t3/rc17-csi-r7-ghverify-do-not-land"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+jobs:
+  leg:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: head
+            rev: "e886bb749"
+          - leg: negctl
+            rev: "74e85b748804087dcbc15c2b4be8a0b5aa326bc7"
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check out the leg
+        run: git checkout -q "${{ matrix.rev }}" && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: csi-r6-slices
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - name: Checks
+        run: |
+          set -o pipefail
+          : > status.txt
+          if [ "${{ matrix.leg }}" = negctl ]; then
+            cargo nextest run --locked -p rustkube-server-single --retries 0 --no-fail-fast --success-output final -E 'test(/csi_node_sync::server_tests/)' > nextest.txt 2>&1 || true
+            grep -E '^\s+(PASS|FAIL|TIMEOUT|SIGSEGV)|Summary|error(\[|:)' nextest.txt | tail -n 80
+            exit 0
+          fi
+          cargo fmt --all -- --check > fmt.txt 2>&1 || echo "fmt FAILED" >> status.txt
+          cargo --locked xtask ci-fast --ledger conformance/ledger.toml > xtask.txt 2>&1 || echo "xtask ci-fast FAILED" >> status.txt
+          cargo clippy --locked -p rustkube-server-single -p rk-csi-node --no-deps --all-targets -- -D warnings > clippy.txt 2>&1 || echo "clippy FAILED" >> status.txt
+          cargo nextest run --locked -p rk-csi-node --retries 0 --no-fail-fast > nextest-csi-node.txt 2>&1 || echo "rk-csi-node nextest FAILED" >> status.txt
+          cargo nextest run --locked -p rustkube-server-single --retries 0 --no-fail-fast > nextest.txt 2>&1 || echo "nextest FAILED" >> status.txt
+          cargo nextest run --locked -p rustkube-server-single --retries 0 --success-output final -E 'test(/backoff_conflicts_are_throttled/)' > nextest-backoff.txt 2>&1 || echo "backoff nextest FAILED" >> status.txt
+          tail -n 30 fmt.txt; tail -n 30 xtask.txt; tail -n 80 clippy.txt
+          grep -E '^\s+(FAIL|SIGSEGV|TIMEOUT)|Summary' nextest.txt nextest-csi-node.txt | tail -n 60
+          grep -h 'F-321-R6-BACKOFF' nextest-backoff.txt || true
+          cat status.txt
+          test ! -s status.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: leg-${{ matrix.leg }}
+          path: |
+            status.txt
+            fmt.txt
+            xtask.txt
+            clippy.txt
+            nextest.txt
+            nextest-csi-node.txt
+            nextest-backoff.txt
+          if-no-files-found: ignore
