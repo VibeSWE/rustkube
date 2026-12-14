@@ -2848,3 +2848,234 @@ async fn remote_api_service_survives_import_and_is_served() {
     }
     Box::pin(server.shutdown()).await.unwrap();
 }
+
+/// A Secret `default/<name>` holding `bytes` under `bin`, as storage JSON
+/// (`json`) or the storage protobuf.
+fn binary_secret(name: &str, uid: &str, bytes: &[u8], json: bool) -> Vec<u8> {
+    use rk_apiserver::kind::types::Secret;
+    let mut sec = Secret::default();
+    sec.metadata.name = name.to_owned();
+    sec.metadata.namespace = "default".to_owned();
+    sec.metadata.uid = uid.to_owned();
+    sec.type_ = "Opaque".to_owned();
+    sec.data = Some(BTreeMap::from([("bin".to_owned(), Some(bytes.to_vec()))]));
+    sec.stamp_type_meta();
+    let mut out = Vec::new();
+    if json {
+        rk_wire::encode_json(&sec, &mut out).unwrap();
+    } else {
+        sec.encode_for_storage(&mut out).unwrap();
+    }
+    out
+}
+
+fn kms_key(root: &Path, name: &str, byte: u8) -> PathBuf {
+    use std::os::unix::fs::PermissionsExt as _;
+    let p = root.join(name);
+    fs::write(&p, [byte; 32]).unwrap();
+    fs::set_permissions(&p, fs::Permissions::from_mode(0o600)).unwrap();
+    p
+}
+
+fn checkpoint_bytes(data_dir: &Path) -> Vec<u8> {
+    let mut all = Vec::new();
+    for e in fs::read_dir(data_dir.join("store").join("checkpoints")).unwrap() {
+        all.extend(fs::read(e.unwrap().path()).unwrap());
+    }
+    assert!(!all.is_empty());
+    all
+}
+
+/// RC16FA-05: Secrets imported with the target's KMS flags are stored as KMS
+/// envelopes (no plaintext in the checkpoint), bound to that key by the
+/// cluster encryption marker, and read back byte-exact (NUL and non-UTF-8
+/// bytes, JSON-transcoded and protobuf sources) by the shipped server with
+/// that KMS. The same data dir is refused by a server with another key or
+/// without KMS, an import without KMS is refused by a KMS server, the HA
+/// seed path verifies the marker, and an encrypted source value is a
+/// mandatory reject. Before the fix the checkpoint held plaintext Secrets
+/// and no marker.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn kms_import_seals_secrets_and_binds_the_marker() {
+    use rk_apiserver::kind::types::Secret;
+    use rk_client_api::RequestContext;
+    use rk_client_remote::{RemoteClient, RemoteClientConfig, WirePreference};
+    use rustkube_server_single::store::{KEY_SECRETS_ENCRYPTION_MARKER, KmsConfig};
+    use rustkube_server_single::{ControlPlaneServer, ServerConfig, SingleNodeServer};
+
+    const SENT_J: &[u8] = b"RC16FA05-JSON-SENTINEL";
+    const SENT_P: &[u8] = b"RC16FA05-PB-SENTINEL";
+    let root = test_dir("import-rc16fa05");
+    let key = kms_key(&root, "kms.key", 0x42);
+    let wrong = kms_key(&root, "wrong.key", 0x24);
+    let bytes_j = [b"\x00\xff\xfe".as_slice(), SENT_J, b"\x80\x00 \xc3\x28"].concat();
+    let bytes_p = [b"\xc0\x00".as_slice(), SENT_P, b"\x00\xff"].concat();
+    let snap = write_fixture(
+        &root,
+        "secrets.db",
+        &etcd_snapshot(&[
+            put(
+                5,
+                "/registry/secrets/default/sj",
+                binary_secret("sj", "73000000-0000-4000-8000-000000000001", &bytes_j, true),
+            ),
+            put(
+                6,
+                "/registry/secrets/default/sp",
+                binary_secret(
+                    "sp",
+                    "73000000-0000-4000-8000-000000000002",
+                    &bytes_p,
+                    false,
+                ),
+            ),
+        ]),
+    );
+
+    let kms_cfg = |dir: &Path, k: &Path| {
+        let mut c = ServerConfig::for_tests(dir);
+        c.kms = Some(KmsConfig::key_file(k));
+        c
+    };
+    // Plaintext import: the raw sentinel is in the checkpoint, and a KMS
+    // server refuses to serve it (it would hand out plaintext Secrets as if
+    // they were sealed); the report and the marker say plaintext.
+    let plain_dd = root.join("plain");
+    let (code, v, err) = import(&[s(&snap), "--data-dir", s(&plain_dd)]);
+    assert_eq!(code, 0, "{v}\n{err}");
+    let ck = checkpoint_bytes(&plain_dd);
+    assert!(ck.windows(SENT_P.len()).any(|w| w == SENT_P));
+    let e = Box::pin(ControlPlaneServer::start(kms_cfg(&plain_dd, &key)))
+        .await
+        .err()
+        .expect("a KMS server started on a plaintext import");
+    assert!(e.to_string().contains("PLAINTEXT"), "{e}");
+    assert_eq!(v["secrets_encryption"], "plaintext", "{v}");
+
+    // KMS import.
+    let dd = root.join("kms");
+    let (code, v, err) = import(&[s(&snap), "--data-dir", s(&dd), "--kms-key-file", s(&key)]);
+    assert_eq!(code, 0, "{v}\n{err}");
+    assert_eq!(v["secrets_encryption"], "kms", "{v}");
+    assert_eq!(v["secrets_encrypted"], 2, "{v}");
+    let ck = checkpoint_bytes(&dd);
+    for sent in [SENT_J, SENT_P] {
+        assert!(
+            !ck.windows(sent.len()).any(|w| w == sent),
+            "plaintext {} in the checkpoint",
+            String::from_utf8_lossy(sent)
+        );
+    }
+    {
+        let store = open_imported(&dd);
+        let (_, all) = entries(&store);
+        for k in [
+            "/registry/secrets/default/sj",
+            "/registry/secrets/default/sp",
+        ] {
+            assert!(
+                all[k].value.starts_with(b"k8s:enc:kms:v2:local-kms:"),
+                "{k}"
+            );
+        }
+        let marker = &all[core::str::from_utf8(KEY_SECRETS_ENCRYPTION_MARKER).unwrap()];
+        assert!(marker.value.starts_with(b"rk-secrets-encryption:v1:kms:"));
+        store.shutdown();
+    }
+
+    // Another key, and no KMS at all: refused before serving.
+    let e = Box::pin(ControlPlaneServer::start(kms_cfg(&dd, &wrong)))
+        .await
+        .err()
+        .expect("a server with another KMS key started on the import");
+    assert!(e.to_string().contains("drift"), "{e}");
+    let e = Box::pin(SingleNodeServer::start(ServerConfig::for_tests(&dd)))
+        .await
+        .err()
+        .expect("a server without KMS started on a KMS import");
+    assert!(e.to_string().contains("WITHOUT"), "{e}");
+
+    // The right key: real GETs decode to the exact bytes.
+    let server = Box::pin(ControlPlaneServer::start(kms_cfg(&dd, &key)))
+        .await
+        .unwrap();
+    let cfg = RemoteClientConfig::from_kubeconfig_file(server.kubeconfig_path())
+        .unwrap()
+        .with_wire_format(WirePreference::JsonOnly);
+    let admin = RemoteClient::from_config(cfg).unwrap();
+    let ctx = RequestContext::default();
+    for (name, want) in [("sj", &bytes_j), ("sp", &bytes_p)] {
+        let path = format!("/api/v1/namespaces/default/secrets/{name}");
+        let (_, body) = admin.get_path(&ctx, &path).await.unwrap();
+        let mut w = Vec::new();
+        let got: Secret =
+            rk_wire::decode_json(&body, &rk_wire::DecodeOptions::default(), &mut w).unwrap();
+        let data = got.data.unwrap();
+        assert_eq!(data["bin"].as_deref(), Some(want.as_slice()), "{name}");
+    }
+    Box::pin(server.shutdown()).await.unwrap();
+
+    // HA seed of the import verifies the marker and every envelope.
+    let rksnap = root.join("import.rksnap");
+    let o = cli(&[
+        "ctl",
+        "snapshot",
+        "save",
+        s(&rksnap),
+        "--data-dir",
+        s(&dd),
+        "--from-checkpoint",
+        "--created-unix-secs=1700000000",
+    ]);
+    assert_eq!(o.code, 0, "{o:?}");
+    let seed = |k: &Path, target: &Path| {
+        cli(&[
+            "ctl",
+            "snapshot",
+            "restore",
+            s(&rksnap),
+            "--ha-seed",
+            "--initial-cluster",
+            "1=127.0.0.1:7001,2=127.0.0.1:7002,3=127.0.0.1:7003",
+            "--cluster-token",
+            "rc16fa05",
+            "--unsafe-allow-volatile",
+            "--voter-id",
+            "1",
+            "--data-dir",
+            s(target),
+            "--kms-key-file",
+            s(k),
+            "-o",
+            "json",
+        ])
+    };
+    let refused = root.join("seed-wrong");
+    assert_eq!(seed(&wrong, &refused).code, 4);
+    assert!(!refused.exists());
+    let o = seed(&key, &root.join("seed-ok"));
+    assert_eq!(o.code, 0, "{o:?}");
+
+    // An encrypted source value is a mandatory reject, even with --skip-rejects.
+    let enc_snap = write_fixture(
+        &root,
+        "enc.db",
+        &etcd_snapshot(&[put(
+            5,
+            "/registry/secrets/default/k3s",
+            b"k8s:enc:aescbc:v1:key1:\x01\x02\x03\x04".to_vec(),
+        )]),
+    );
+    let enc_dd = root.join("enc");
+    let (code, v, _) = import(&[s(&enc_snap), "--data-dir", s(&enc_dd), "--skip-rejects"]);
+    assert_eq!(code, 6, "{v}");
+    assert_eq!(v["rejects"][0]["mandatory"], true, "{v}");
+    assert!(
+        v["rejects"][0]["reason"]
+            .as_str()
+            .unwrap()
+            .contains("k8s:enc:aescbc:v1:key1"),
+        "{v}"
+    );
+    assert!(!enc_dd.join("store").exists());
+}

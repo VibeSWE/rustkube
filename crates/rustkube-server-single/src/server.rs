@@ -2749,6 +2749,12 @@ async fn prepare_pki_and_server_store(
             Some(store) => store,
             None => open_storage_blocking(&cfg)?,
         };
+        // RC16FA-05: an imported store's durable encryption marker must match
+        // this server's KMS configuration before anything is served.
+        shutdown_early_on_err(
+            crate::store::verify_single_encryption_marker(&raft, encryption.as_ref()),
+            Some(&raft),
+        )?;
         Ok::<_, ServerError>((pki, ServerStore::single(raft, encryption)))
     });
     tokio::select! {
@@ -2784,6 +2790,11 @@ async fn prepare_pki_and_storage(
             Some(store) => store,
             None => open_storage_blocking(&cfg)?,
         };
+        // RC16FA-05: never serve a KMS-encrypted import without its KMS.
+        shutdown_early_on_err(
+            crate::store::verify_single_encryption_marker(&store, None),
+            Some(&store),
+        )?;
         Ok::<_, ServerError>((pki, store))
     });
 

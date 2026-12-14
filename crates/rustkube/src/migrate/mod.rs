@@ -39,6 +39,7 @@ pub mod export_convert;
 pub mod export_manifest;
 pub mod export_secrets;
 pub mod hpa;
+pub mod import_kms;
 pub mod plan;
 pub mod source;
 pub mod sqlite;
@@ -92,6 +93,14 @@ usage: rustkube migrate import-snapshot <SOURCE> [--data-dir DIR] [flags]
                                 external (an enforcing CNI such as Cilium or Calico) |
                                 off; `off` with NetworkPolicies in the source is
                                 refused (4)
+      --kms-key-file PATH       the target server's Secrets KMS, exactly as it will be
+      --kms-config PATH         started (also --kms-provider-name, --kms-key-id): every
+      --kms-socket PATH         imported Secret is stored KMS-encrypted (verified by a
+                                byte-exact decrypt) and the cluster encryption marker is
+                                bound to that key; without them Secrets are stored in
+                                plaintext and a server started with --kms-* refuses the
+                                data dir. Encrypted source values (k8s:enc:) are always
+                                refused: decrypt the source first
       --unsafe-allow-volatile   permit a tmpfs data dir (tests only)
   -o, --output text|json        output format (default text)
 
@@ -117,6 +126,12 @@ const IMPORT: Spec = &[
     ("--node-name", &[], true),
     ("--unsafe-allow-volatile", &[], false),
     (FLAG_NETWORK_POLICY, &[], true),
+    // RC16FA-05: the target server's KMS flags (see [`import_kms`]).
+    ("--kms-key-file", &[], true),
+    ("--kms-config", &[], true),
+    ("--kms-socket", &[], true),
+    ("--kms-provider-name", &[], true),
+    ("--kms-key-id", &[], true),
 ];
 
 /// `--network-policy native|external|off`: who will enforce the source's
@@ -265,6 +280,8 @@ pub struct Outcome {
     pub encoded: write::Encoded,
     /// `None` for a dry run.
     pub written: Option<write::Written>,
+    /// RC16FA-05: how the checkpoint stores Secrets.
+    pub sealed: import_kms::Sealed,
 }
 
 /// Import options.
@@ -289,6 +306,9 @@ pub struct Options {
     pub node_name: Option<String>,
     /// Who enforces the imported NetworkPolicies (cutover preflight).
     pub network_policy: NetworkPolicyTarget,
+    /// RC16FA-05: the target server's Secrets KMS configuration; imported
+    /// Secrets are sealed with it (see [`import_kms`]).
+    pub kms: Option<rustkube_server_single::store::KmsConfig>,
 }
 
 /// Imported NetworkPolicy objects in a report.
@@ -311,7 +331,11 @@ pub fn import(
     opts: &Options,
 ) -> Result<Outcome, (Error, Option<Box<Outcome>>)> {
     let src = source::read(source_path, opts.format).map_err(|e| (e, None))?;
-    let plan = plan::plan_on_node(&src, opts.node_name.as_deref());
+    let mut plan = plan::plan_on_node(&src, opts.node_name.as_deref());
+    // RC16FA-05: Secrets are sealed with the target's KMS (and the durable
+    // encryption marker bound) before the checkpoint is encoded.
+    let enc = import_kms::build(opts.kms.as_ref()).map_err(|e| (e, None))?;
+    let sealed = import_kms::seal(&mut plan, enc.as_ref()).map_err(|e| (e, None))?;
     let encoded = write::encode(&plan).map_err(|e| (e, None))?;
     let mut outcome = Outcome {
         format: src.format,
@@ -319,6 +343,7 @@ pub fn import(
         plan,
         encoded,
         written: None,
+        sealed,
     };
     let mandatory = outcome
         .plan
@@ -477,6 +502,7 @@ fn options(p: &Parsed) -> Result<(Options, PathBuf), String> {
             .map(NetworkPolicyTarget::parse)
             .transpose()?
             .unwrap_or_default(),
+        kms: import_kms::kms_config(p)?,
     };
     Ok((opts, data_dir))
 }
@@ -620,6 +646,8 @@ fn outcome_json(file: &Path, data_dir: &Path, o: &Outcome, failed: Option<&Error
             u64::try_from(o.encoded.bytes.len()).unwrap_or(u64::MAX),
         )
         .str("bootstrap_marker", &r.bootstrap_marker)
+        .str("secrets_encryption", o.sealed.mode())
+        .num("secrets_encrypted", o.sealed.secrets)
         .raw(
             "preserved_markers",
             &json::array(r.preserved_markers.iter().map(|c| json::string(c))),
@@ -769,6 +797,12 @@ fn print_outcome(
         "  checkpoint sha256 {} ({} bytes)",
         rk_raft_store_snapshot::hex(&o.encoded.sha256),
         o.encoded.bytes.len()
+    )?;
+    writeln!(
+        out,
+        "  secrets at rest: {} ({} encrypted by this import)",
+        o.sealed.mode(),
+        o.sealed.secrets
     )?;
     if let Some(p) = o.written.as_ref().and_then(|w| w.replaced.as_ref()) {
         writeln!(out, "  previous store kept as {}", p.display())?;

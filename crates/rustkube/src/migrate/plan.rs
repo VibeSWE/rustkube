@@ -1120,6 +1120,34 @@ impl Planner {
     }
 }
 
+/// Why an encrypted (`k8s:enc:<provider>:v1:<key>:`) source value is a
+/// mandatory reject, naming its envelope (never its payload).
+fn encrypted_source_reason(value: &[u8]) -> String {
+    let head = value.get(..value.len().min(96)).unwrap_or_default();
+    let label: String = head
+        .split(|&b| b == b':')
+        .take(5)
+        .map(|seg| {
+            seg.iter()
+                .map(|&b| {
+                    if b.is_ascii_alphanumeric() || b == b'-' || b == b'_' || b == b'.' {
+                        char::from(b)
+                    } else {
+                        '?'
+                    }
+                })
+                .collect::<String>()
+        })
+        .collect::<Vec<_>>()
+        .join(":");
+    format!(
+        "encrypted at rest (`{label}`): import cannot decrypt the source's envelopes and never \
+         drops them (--skip-rejects does not apply); decrypt the source first (K3s: \
+         `k3s secrets-encrypt disable`, then `k3s secrets-encrypt reencrypt`) and take a new \
+         snapshot. The target's own KMS is set with --kms-key-file / --kms-config / --kms-socket"
+    )
+}
+
 /// The first key segment when it names an upstream built-in resource or group.
 fn unserved_upstream(key: &str) -> Option<&str> {
     let seg = key.strip_prefix("/registry/")?.split('/').next()?;
@@ -1186,6 +1214,10 @@ pub fn plan_on_node(src: &Source, local_node: Option<&str>) -> Plan {
             p.skip(key, reason);
         } else if kv.lease != 0 {
             p.skip(key, "bound to an etcd lease (TTL); not migrated");
+        } else if kv.value.starts_with(super::import_kms::ENC_PREFIX) {
+            // RC16FA-05: an encrypted source value is never dropped by
+            // `--skip-rejects` (that would silently lose the object).
+            p.reject_mandatory(key, encrypted_source_reason(&kv.value));
         } else if key.starts_with(rk_crd::CRD_PREFIX) {
             if let Err(e) = p.crd(kv, key) {
                 p.reject(key, e);

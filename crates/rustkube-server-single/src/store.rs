@@ -572,6 +572,33 @@ fn verify_canary_envelope(envelope: &[u8], enc: &EncryptionConfig) -> Result<(),
     Ok(())
 }
 
+/// RC16FA-05: the single-node counterpart of the HA voter admission. When a
+/// standalone store carries the durable [`KEY_SECRETS_ENCRYPTION_MARKER`]
+/// (written by `rustkube migrate import-snapshot`, or carried by a store that
+/// was once an HA voter), this server's Secrets encryption configuration
+/// must match it exactly ([`verify_encryption_marker`]): an imported KMS
+/// store started without KMS, or with another key, and an imported
+/// plaintext store started with KMS, are refused before anything is served
+/// (they would serve undecryptable Secrets or mix formats). A store without
+/// the marker is unchanged.
+///
+/// # Errors
+/// [`crate::ErrorKind::Config`] describing the drift.
+pub fn verify_single_encryption_marker(
+    store: &RaftStore,
+    encryption: Option<&EncryptionConfig>,
+) -> Result<(), ServerError> {
+    let stored = store
+        .mvcc()
+        .snapshot()
+        .get(KEY_SECRETS_ENCRYPTION_MARKER)
+        .map(|e| e.value.clone());
+    match stored {
+        Some(v) => verify_encryption_marker(&v, encryption),
+        None => Ok(()),
+    }
+}
+
 /// Explicit, coordinated KMS key rotation step (see
 /// [`verify_encryption_marker`]): compare-and-swaps the durable
 /// [`KEY_SECRETS_ENCRYPTION_MARKER`] from the current canary (which `enc` must
