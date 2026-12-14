@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        side: [neg, pos]
+        side: [neg, pos, r4]
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -67,7 +67,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        side: [neg, pos]
+        side: [neg, pos, r4]
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -130,7 +130,7 @@ jobs:
       - name: Pair verdict
         run: |
           set -uo pipefail
-          python3 -I - res/f332-proof-neg/cases.txt res/f332-proof-pos/cases.txt res/f332-proof-neg/fields.jsonl res/f332-proof-pos/fields.jsonl res/f332-proof-kind/fields.jsonl <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -I - res/f332-proof-neg/cases.txt res/f332-proof-pos/cases.txt res/f332-proof-neg/fields.jsonl res/f332-proof-pos/fields.jsonl res/f332-proof-kind/fields.jsonl res/f332-proof-r4/cases.txt res/f332-proof-kind/cases.txt <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           import sys
           def load(p):
               d = {}
@@ -189,6 +189,9 @@ jobs:
               v = "info (not counted)" if info else ("PROVEN" if (p == "PASS" and n == "FAIL") else ("NOT DISCRIMINATING" if p == "PASS" else "POS FAIL"))
               bad += (not info) and p != "PASS"
               print(f"| {c} | {n} | {p} | {v} |")
+          r4, kd = load(sys.argv[6]), load(sys.argv[7])
+          c5 = "f332_r5_cronjob_suspended_months_resumed_creates_job"
+          print(f"\nextra NEG leg r4 dbcbc9803 (not counted): {c5}: {r4.get(c5, '-')} (want FAIL), kind {kd.get(c5, '-')}, rc16 {neg.get(c5, '-')}, pos {pos.get(c5, '-')}")
           print()
           for l in detail:
               print("- " + l)

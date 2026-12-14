@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # f332-proof: F-332 on a RELEASE rustkube binary (single node, fake runtime) with real kubectl v1.37.3: huge user-controlled
 # seconds must never kill the server (rc16: a Pod DELETE with gracePeriodSeconds=int64 max panicked in tokio
-# "overflow when adding duration to instant", adm-proof run 49253939669).   proof.sh <bin-dir> neg|pos|kind <out-dir>
+# "overflow when adding duration to instant", adm-proof run 49253939669).   proof.sh <bin-dir> neg|pos|r4|kind <out-dir>
 # Every case: apply the huge value, wait, the server must still be alive (process + /readyz). A death is recorded with the
 # panic line, then the server is restarted on the same data dir (if it crash-loops, the case's objects are removed
 # offline with `store delete-key` and the restart retried) so the remaining cases still run. SIDE=kind runs the same
@@ -32,7 +32,7 @@
 #     a: s1 DELETE gracePeriodSeconds=int64 max; s2 DELETE grace 5; s3 5 s later DELETE grace 1; s4 DELETE grace 0
 #     b: (spec.terminationGracePeriodSeconds=int64 max) s1 plain DELETE; s2 after the server restart; s3 DELETE grace 0
 #   f332_r5_cronjob_suspended_months_resumed_creates_job (r5, counted): suspended "* * * 1-4 *" CronJob, lastScheduleTime
-#                                           2026-03-31 via /status, resumed -> a Job, no InvalidSchedule
+#                                           2025-04-30T23:58Z via /status, resumed -> a Job for 2026-04-30T23:59Z, no InvalidSchedule
 #   f332_r5_poststart_hook_huge_grace_info  (r5, INFO) grace 1e10 + 5 s postStart exec hook (real only on kind)
 #   f332_c_cronjob_last_schedule_far_past   CronJob '@every 1s' (Forbid) whose status.lastScheduleTime is set to
 #                                           1970-01-01T00:00:01Z via /status: the server stays up and a control CronJob
@@ -258,9 +258,11 @@ elif alive; then case_line f332_c_cronjob_last_schedule_far_past FAIL "server al
 else case_line f332_c_cronjob_last_schedule_far_past FAIL "server died: $(panic_line); $cwhy"; recover; fi
 k -n "$NS" delete cronjob f332-cjold f332-cjctl >/dev/null 2>&1 || true
 # r5 (coordinator 2026-12-14, optional cases for the r5 head)
-# (3) f332_r5_cronjob_suspended_months_resumed_creates_job: a suspended '* * * 1-4 *' CronJob whose status.lastScheduleTime is
-#     set (via /status) to 2026-03-31T00:00:00Z, then resumed: the missed April run is due, so a Job is created and no
-#     InvalidSchedule Event is raised (no fake clock: the far-past lastScheduleTime stands in for "resumed much later").
+# (3) f332_r5_cronjob_suspended_months_resumed_creates_job (audit shape, coordinator correction): a suspended '* * * 1-4 *'
+#     (UTC) CronJob whose status.lastScheduleTime is set (via /status) to 2025-04-30T23:58:00Z, resumed now (Dec 2026): the
+#     missed-run walk crosses Jan-Apr 2026 (~173k matching minutes, above r4's 100k cap). Pass = a Job for the MOST RECENT
+#     missed run (2026-04-30T23:59:00Z: scheduled-timestamp annotation or lastScheduleTime) and no InvalidSchedule Event.
+#     The next requeue is not observable through the API; it is reported from the server log when present (INFO detail).
 cat <<EOF | mk "/registry/cronjobs/$NS/f332-cjsusp"
 apiVersion: batch/v1
 kind: CronJob
@@ -268,7 +270,7 @@ metadata: {name: f332-cjsusp, namespace: $NS}
 spec: {schedule: "* * * 1-4 *", suspend: true, concurrencyPolicy: Allow, jobTemplate: {spec: {activeDeadlineSeconds: 30, template: {spec: {restartPolicy: Never, containers: [{name: c, image: $PAUSE}]}}}}}
 EOF
 sleep 3
-k -n "$NS" patch cronjob f332-cjsusp --subresource=status --type=merge -p '{"status":{"lastScheduleTime":"2026-03-31T00:00:00Z"}}' >"$O/r5-cron-status.out" 2>&1 || true
+k -n "$NS" patch cronjob f332-cjsusp --subresource=status --type=merge -p '{"status":{"lastScheduleTime":"2025-04-30T23:58:00Z"}}' >"$O/r5-cron-status.out" 2>&1 || true
 k -n "$NS" patch cronjob f332-cjsusp --type=merge -p '{"spec":{"suspend":false}}' >"$O/r5-cron-resume.out" 2>&1 || true
 sjobs=""; for _ in $(seq 1 45); do sleep 1
   sjobs=$(k -n "$NS" get jobs -o json 2>/dev/null | python3 -I -c 'import json, sys
@@ -278,9 +280,10 @@ print(" ".join(j["metadata"]["name"] + "@" + j["metadata"].get("annotations", {}
 slst=$(k -n "$NS" get cronjob f332-cjsusp -o 'jsonpath={.status.lastScheduleTime}' 2>/dev/null || true)
 sev=$(k -n "$NS" get events --field-selector involvedObject.name=f332-cjsusp -o 'jsonpath={range .items[*]}{.reason}:{.message}{"\n"}{end}' 2>/dev/null | cut -c1-160 | sort -u | tr '\n' ' ' || true)
 swhy="status patch: $(tr '\n' ' ' <"$O/r5-cron-status.out" | cut -c1-80); jobs: ${sjobs:-none}; lastScheduleTime after: ${slst:-none}; events: ${sev:-none}"
+[ "$SIDE" != kind ] && swhy+="; server log: $(tail -n +"$LOGOFF" "$O/rk.log" 2>/dev/null | grep -iE 'cronjob.*f332-cjsusp|f332-cjsusp.*(requeue|next|missed)' | tail -2 | tr '\n' ' ' | cut -c1-240)"
 if ! alive; then case_line f332_r5_cronjob_suspended_months_resumed_creates_job FAIL "server died: $(panic_line); $swhy"; recover
-elif [ -n "$sjobs" ] && [[ "$sev" != *InvalidSchedule* ]]; then case_line f332_r5_cronjob_suspended_months_resumed_creates_job PASS "$swhy"
-else case_line f332_r5_cronjob_suspended_months_resumed_creates_job FAIL "no Job or InvalidSchedule within 45 s; $swhy"; fi
+elif [ -n "$sjobs" ] && [[ "$sev" != *InvalidSchedule* ]] && { [[ "$sjobs" == *2026-04-30T23:59:00Z* ]] || [ "$slst" = 2026-04-30T23:59:00Z ]; }; then case_line f332_r5_cronjob_suspended_months_resumed_creates_job PASS "$swhy"
+else case_line f332_r5_cronjob_suspended_months_resumed_creates_job FAIL "want a Job for 2026-04-30T23:59:00Z and no InvalidSchedule within 45 s; $swhy"; fi
 k -n "$NS" delete cronjob f332-cjsusp --cascade=foreground --wait=false >/dev/null 2>&1 || true
 # (2) INFO: grace 10000000000 + a 5 s postStart exec hook -> the container starts, no 2 s hook timeout. The rustkube sides run
 #     --fake-runtime (the hook does not really execute), so only kind's line is a real reference; never counted here.
