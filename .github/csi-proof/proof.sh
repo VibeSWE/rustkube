@@ -59,7 +59,8 @@
 #   fc02_same_handle_reverse_restart  the pod refused by fc02_same_handle_refused (named to sort first) and the original
 #                        pod both exist across a restart: the original keeps writing its volume (mounted, no
 #                        NodeUnpublish of its target since the restart), the second is still refused
-#   fc02_drift_restart_token  drift-1 (nodeAffinity drifted, case 3) also mounts a projected SA token (expirationSeconds
+#   fc02_drift_restart_token  (INFO since 2026-12-14: F-346, counted in the F-346 pair; so is
+#                        csi_r4_projections_refresh_while_claim_waits) drift-1 (nodeAffinity drifted, case 3) also mounts a projected SA token (expirationSeconds
 #                        600); across the restart the token file content and mtime still change (refresh at ~80%)
 #   fc06_republish_rotated  CSIDriver requiresRepublish=true; pod rp-1 on a secret-backed volume; the Secret is rotated
 #                        right before the server stops (single-node: the API is offline with the kubelet); after the
@@ -921,8 +922,9 @@ if [ -n "${T_TOK:-}" ]; then
   done
 fi
 why="nodeAffinity drifted since case 3, server restarted since; token sha ${tok0:-none} -> ${tok1:-none}, mtime ${tm0:-?} -> ${tm1:-?} ($(( $(date +%s) - ${T_TOK:-0} )) s after first read); drift-1 $(phase drift-1)"
-if [ -n "${tok0:-}" ] && [ -n "$tok1" ] && [ "$tok1" != "$tok0" ] && [ "${tm1:-0}" -gt "${tm0:-0}" ] && running drift-1; then case_line fc02_drift_restart_token PASS "$why"
-else case_line fc02_drift_restart_token FAIL "$why"; fi
+# F-346 (coordinator 2026-12-14): in-container token rotation after a detached restart is counted in the F-346 pair; INFO here
+if [ -n "${tok0:-}" ] && [ -n "$tok1" ] && [ "$tok1" != "$tok0" ] && [ "${tm1:-0}" -gt "${tm0:-0}" ] && running drift-1; then case_line fc02_drift_restart_token INFO "F-346 (counted in the F-346 pair): would PASS: $why"
+else case_line fc02_drift_restart_token INFO "F-346 (counted in the F-346 pair): would FAIL: $why"; fi
 cfg3=; pjv=; pjl=
 for _ in $(seq 1 40); do
   cfg3=$(kc exec drift-1 -- cat /cfg/v 2>/dev/null || true); pjv=$(kc exec drift-1 -- cat /pj/v 2>/dev/null || true)
@@ -932,8 +934,8 @@ done
 wait_state=$(events_of drift-1 | grep -c FailedMount || true)
 why="claim rk-drift waiting (PV nodeAffinity drifted; FailedMount events on drift-1: $wait_state); after the restart ConfigMap v=3 + label rk.proof/pj=after at $T_PJ: /cfg/v=${cfg3:-none} /pj/v=${pjv:-none} /pj/labels ${pjl:-none} ($(( $(date +%s) - ${T_PJ:-0} )) s later); token sha ${tok0:-none} -> ${tok1:-none}; drift-1 $(phase drift-1)"
 if [ "$cfg3" = 3 ] && [ "$pjv" = 3 ] && [ "$pjl" = 'rk.proof/pj="after"' ] && [ -n "${tok0:-}" ] && [ -n "$tok1" ] && [ "$tok1" != "$tok0" ] && running drift-1; then
-  case_line csi_r4_projections_refresh_while_claim_waits PASS "$why"
-else case_line csi_r4_projections_refresh_while_claim_waits FAIL "$why"; fi
+  case_line csi_r4_projections_refresh_while_claim_waits INFO "F-346 (counted in the F-346 pair): would PASS: $why"
+else case_line csi_r4_projections_refresh_while_claim_waits INFO "F-346 (counted in the F-346 pair): would FAIL: $why"; fi
 kc label node "$NODE" rk.proof/drift=yes --overwrite >/dev/null 2>&1 || true
 
 log "[15] r5 cases (crash between unpublish and unstage, mixed-pod Secret rotation, attach metadata/detach during recovery, token rotations)"
