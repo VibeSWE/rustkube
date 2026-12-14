@@ -1,0 +1,62 @@
+# Temporary verification branch. Only the single controller fix is eligible.
+name: MQ RC17 VAP Event delivery
+on:
+  push:
+    branches: [t3/mq-rc17-csr-r12-j]
+permissions:
+  contents: read
+env:
+  CANDIDATE: e1c17461ade5e6e2266430032d1aba3a136b4556
+  BASE: 2d5bd353666b6a76027a6b49f429f49b63cd1dd0
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+jobs:
+  gate:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 155
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [workspace, lint, slices, controllers]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          fetch-depth: 0
+      - name: Verify revision and tree
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git rev-parse 'HEAD^{tree}')" = 3a2a3724b90d1d4d736501476f6c6b46e51d19f4
+          test "$(git rev-list --count "$BASE..HEAD")" = 1
+          test "$(git diff --name-only "$BASE" HEAD)" = crates/rk-controller-manager/src/vapstatus.rs
+          git diff --check "$BASE" HEAD
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: clippy, rustfmt
+      - name: Protobuf compiler
+        run: |
+          if ! command -v protoc; then
+            sudo apt-get update -qq
+            sudo apt-get install -y protobuf-compiler
+          fi
+      - uses: taiki-e/install-action@v2
+        if: matrix.part == 'controllers'
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Workspace all targets
+        if: matrix.part == 'workspace'
+        run: cargo check --workspace --all-targets --locked
+      - name: Tier-1 lint and offline harness
+        if: matrix.part == 'lint'
+        env:
+          CI_CHECK_FMT: "1"
+          CI_TIER1_PART: lint
+        run: ./scripts/ci-tier1.sh
+      - name: Verify controller manager
+        if: matrix.part == 'controllers'
+        run: ./scripts/verify-crate.sh rk-controller-manager
