@@ -1,0 +1,49 @@
+# rc17 CSI bridge r8 negative control (branch-only, never lands): round-7
+# head 0366ffae6 + the round-8 tests (and the round-8 changes of two
+# round-4/7 ownership tests) + inert test shims. Every listed test is
+# expected to FAIL.
+name: rc17 CSI bridge r8 negative control
+
+on:
+  push:
+    branches: ["t3/rc17-csi-bridge-r8-nc*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "3"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  nc:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: round-8 tests on round 7
+        run: |
+          set +e
+          git log --oneline -3
+          cargo nextest run --locked -p rk-volume-manager --test suite --no-fail-fast -E 'test(/^r8_/) | test(=local_volume_ownership_counts_live_mounts_across_restart_and_reboot) | test(=r7_a_lost_target_is_set_up_again_without_requires_republish)' 2>&1 | tee t.txt
+          echo "=== results"
+          grep -hE '^\s+(PASS|FAIL|SIGABRT|SIGSEGV|TIMEOUT) \[' t.txt | sort -u
+          echo "=== panics"
+          grep -hE -A6 'panicked at' t.txt | head -400
+          grep -h Summary t.txt
+          if grep -qE '^\s+PASS \[' t.txt; then echo "NC: a round-8 test passed on round 7"; fi

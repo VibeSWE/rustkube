@@ -4238,12 +4238,14 @@ fn local_policy_pod(name: &str, gid: u32) -> PodVolumes {
 }
 
 /// rc17 audit2 RC16FC-05-A: upstream `local` counts live mount references
-/// (`GetMountRefs`), not records. After a reboot (journals left, mounts
-/// gone) the first re-publication applies ownership again and the second
-/// one, seeing the first mounted, does not. A restart without a reboot
+/// (`GetMountRefs`), not records: the first mount applies ownership, the
+/// second, seeing the first mounted, does not. A restart without a reboot
 /// re-publishes each live publication (round 4: upstream re-runs `SetUp`
 /// after reconstruction) without any ownership change, so a running pod's
-/// files are never re-owned.
+/// files are never re-owned. Since rc17 audit2 r8 S2 a reboot (journals
+/// left, mounts gone) re-publishes both without a walk either: each
+/// publication completed before, and only a first-ever completion walks
+/// ([parity]-conservative: upstream would walk the first again).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn local_volume_ownership_counts_live_mounts_across_restart_and_reboot() {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -4285,6 +4287,7 @@ async fn local_volume_ownership_counts_live_mounts_across_restart_and_reboot() {
     drop(mgr2);
 
     // Reboot: both journals remain; no mount and no driver state does.
+    set_mode(&ta.join("child"), 0o600);
     reboot(&mounts);
     let d3 = owning_driver("own.csi", &mounts);
     let mgr3 = manager(&root, in_process(&[&d3]), &mounts);
@@ -4296,9 +4299,8 @@ async fn local_volume_ownership_counts_live_mounts_across_restart_and_reboot() {
     let owned = [&ta, &tb].iter().filter(|t| child_mode(t) == 0o660).count();
     assert_eq!(d3.call_count(NODE_PUBLISH_VOLUME), 2, "both re-published");
     assert_eq!(
-        owned, 1,
-        "after a reboot exactly the first re-publication applies ownership \
-         (stale journals are not mount references)"
+        owned, 0,
+        "after a reboot no re-publication walks again (r8 S2: completed before)"
     );
 }
 
@@ -4488,6 +4490,13 @@ struct TargetFaults {
     stage_mounts: Arc<std::sync::Mutex<Option<FakeMounts>>>,
     /// When each successful `NodeStageVolume` returned.
     stages: Arc<std::sync::Mutex<Vec<Instant>>>,
+    /// Pods whose successful publish preflight is paused (rc17 r8 tests).
+    paused: Arc<std::sync::Mutex<std::collections::BTreeSet<String>>>,
+    /// Paused preflights entered so far.
+    pauses: Arc<std::sync::atomic::AtomicUsize>,
+    /// After a successful publish at `.0`: the target is replaced by a
+    /// symlink to `.1` and its mirror point cleared in `.2`.
+    swap_to_link: Arc<std::sync::Mutex<Option<(PathBuf, PathBuf, FakeMounts)>>>,
 }
 
 fn path_key(p: &Path) -> String {
@@ -4528,7 +4537,26 @@ impl TargetFaults {
             attempts: Arc::default(),
             stage_mounts: Arc::default(),
             stages: Arc::default(),
+            paused: Arc::default(),
+            pauses: Arc::default(),
+            swap_to_link: Arc::default(),
         }
+    }
+
+    /// Pauses (or releases) `pod`'s next successful publish preflights.
+    fn pause_preflight(&self, pod: &PodUid, on: bool) {
+        toggle_set(&self.paused, pod.as_str().to_owned(), on);
+    }
+
+    fn pauses(&self) -> usize {
+        self.pauses.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    /// After the next successful publish at `target`: replaces it by a
+    /// symlink to `to` and clears its point in `mounts`.
+    fn swap_to_link(&self, target: &Path, to: &Path, mounts: &FakeMounts) {
+        *self.swap_to_link.lock().unwrap() =
+            Some((target.to_path_buf(), to.to_path_buf(), mounts.clone()));
     }
 
     /// When each successful `NodeStageVolume` returned.
@@ -4662,7 +4690,20 @@ impl VolumeBackend for TargetFaults {
             return Err(Status::new(Code::Unavailable, "slow failure"));
         }
         let fail = self.bind_then_fail.lock().unwrap().remove(&req.target_path);
+        let target = PathBuf::from(&req.target_path);
         self.inner.node_publish_volume(driver, req).await?;
+        let swap = {
+            let mut s = self.swap_to_link.lock().unwrap();
+            s.take_if(|(t, _, _)| *t == target)
+        };
+        if let Some((target, to, mounts)) = swap {
+            mounts.0.apply(&MountEvent::Unpublished {
+                volume_id: String::new(),
+                path: target.to_string_lossy().into_owned(),
+            });
+            std::fs::remove_dir_all(&target).unwrap();
+            std::os::unix::fs::symlink(&to, &target).unwrap();
+        }
         if fail {
             return Err(Status::new(
                 Code::Unavailable,
@@ -4709,6 +4750,13 @@ impl VolumeBackend for TargetFaults {
                     tokio::time::sleep(delay).await;
                     self.holds.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                     return Err(Status::new(Code::Unavailable, "publish secret missing"));
+                }
+                if self.paused.lock().unwrap().contains(pod.as_str()) {
+                    self.pauses
+                        .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                    while self.paused.lock().unwrap().contains(pod.as_str()) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
                 }
             }
         }
@@ -5897,9 +5945,10 @@ fn owned_pod(name: &str, handle: &str, gid: u32, runtime_use: RuntimeUse) -> Pod
 /// (its bare directory left behind), `requiresRepublish` off, the driver
 /// healthy. The handoff fails and the identical retry gets another
 /// `NodePublishVolume` and a verified root: the confirmed loss is set up
-/// again as a first setup. Its ownership walk follows RC16FC-05-I: a pod
-/// whose sandbox runs keeps its files' ownership, one with no sandbox gets
-/// the walk. Nothing is unpublished or unstaged.
+/// again as a first setup. Since rc17 audit2 r8 S2 it never walks again
+/// (the publication completed before), whatever the pod's runtime use: a
+/// pod whose sandbox runs, or one with none, keeps its files' ownership.
+/// Nothing is unpublished or unstaged.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r7_a_lost_target_is_set_up_again_without_requires_republish() {
     use std::os::unix::fs::MetadataExt;
@@ -5911,7 +5960,8 @@ async fn r7_a_lost_target_is_set_up_again_without_requires_republish() {
     let mgr = manager(&root, in_process(&[&d]), &mounts);
     for (name, runtime_use, walked) in [
         ("running", RuntimeUse::InUse, false),
-        ("stopped", RuntimeUse::NotInUse, true),
+        ("stopped", RuntimeUse::NotInUse, false),
+        ("unknown", RuntimeUse::Unknown, false),
     ] {
         let handle = format!("h-{name}");
         let p = uid(name);
@@ -6320,4 +6370,563 @@ async fn r7_one_recovering_target_progresses_under_sustained_saturation() {
         faults.attempts_at(&target("s0", "s0")) >= 2,
         "the saturation stopped"
     );
+}
+
+/// Whether the global record of `driver` / `handle` exists.
+fn recorded(paths: &KubeletPaths, driver: &str, handle: &str) -> bool {
+    VolData::load(&paths.csi_global_dir(driver, handle))
+        .unwrap()
+        .is_some()
+}
+
+/// rc17 audit2 RC16FC-05-D-record (r8 S1: owners are derived, never
+/// journaled): `a` is recovered as the sole user of a live stage and the
+/// desired state is synced. With every durable directory sync paused, `b`
+/// (same PV, publish held) is added and removed: no write of the global
+/// record is owed for either, so `b`'s teardown is acknowledged at once and
+/// the record never names an owner. Removing `a` then unstages the stage
+/// without another removal or pod list.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::await_holding_lock)] // the held trace lock *is* the pause
+async fn r8_a_successor_never_writes_the_global_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = driver("dr.csi", true, &mounts);
+    let (a, b) = (uid("a"), uid("b"));
+    let on = |p: &str| pod(p).with_volume("data", pv("dr.csi", "h-dr"));
+    let mgr1 = manager(&root, in_process(&[&d]), &mounts);
+    mgr1.add_pod(&on("a")).unwrap();
+    mgr1.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
+    let paths = mgr1.paths().clone();
+    drop(mgr1);
+    let record = paths.csi_global_dir("dr.csi", "h-dr").join("vol_data.json");
+
+    let faults = TargetFaults::new(in_process(&[&d]));
+    faults.hold_pod(&b, Some(Duration::ZERO));
+    let mgr = manager(&root, faults.clone(), &mounts);
+    mgr.reconstruct().await.unwrap();
+    mgr.add_pod(&on("a")).unwrap();
+    mgr.mark_desired_state_populated();
+    mgr.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
+    let bytes = std::fs::read(&record).unwrap();
+
+    let trace: SyncTrace = Arc::default();
+    mgr.durable_dirs().trace_into(Arc::clone(&trace));
+    let pause = trace.lock().unwrap();
+    let holds = faults.holds();
+    mgr.add_pod(&on("b")).unwrap();
+    wait_until("b's publish held", || faults.holds() > holds).await;
+    assert_eq!(
+        mgr.csi_holders()
+            .get(&("dr.csi".to_owned(), "h-dr".to_owned())),
+        Some(&std::collections::BTreeSet::from([a.clone(), b.clone()])),
+        "b's desire is a derived owner"
+    );
+    mgr.remove_pod(&b);
+    assert!(
+        mgr.wait_for_pod_volumes_torn_down(&b, T).await,
+        "b's teardown waited on a durable write"
+    );
+    assert_eq!(
+        std::fs::read(&record).unwrap(),
+        bytes,
+        "the record was rewritten"
+    );
+    drop(pause);
+    mgr.remove_pod(&a);
+    assert!(mgr.wait_for_pod_volumes_torn_down(&a, T).await);
+    wait_until(
+        "the stage unstaged without another removal or pod list",
+        || !d.staged().contains_key("h-dr"),
+    )
+    .await;
+    wait_until("its record and reservation gone", || {
+        !recorded(&paths, "dr.csi", "h-dr") && mgr.csi_holders().is_empty()
+    })
+    .await;
+}
+
+/// rc17 audit2 RC16FC-05-D-recreate (r8 S1): `a` uses a live stage and a
+/// held successor `b` (same PV) desires it when the global record is lost.
+/// No owner set has to be recreated: owners are `a`'s pod journal and `b`'s
+/// desire. After a restart before `b` publishes, the surviving pod journal
+/// adopts the unrecorded stage (no `NodeStageVolume`), the record is
+/// recreated from intact proof and the verified identity alone (no
+/// `rkConsumers`), and once both pods are re-added the node holds the
+/// stage for both (`csi_holders`, `volumesInUse`), never unstaging it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8_a_lost_record_is_recreated_without_an_owner_set() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = driver("dj.csi", true, &mounts);
+    let (a, b) = (uid("a"), uid("b"));
+    let on = |p: &str| pod(p).with_volume("data", pv("dj.csi", "h-dj"));
+    let key = UniqueVolumeName::csi("dj.csi", "h-dj");
+    let id = ("dj.csi".to_owned(), "h-dj".to_owned());
+    let mgr1 = manager(&root, in_process(&[&d]), &mounts);
+    mgr1.add_pod(&on("a")).unwrap();
+    mgr1.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
+    let paths = mgr1.paths().clone();
+    let global = paths.csi_global_dir("dj.csi", "h-dj");
+    let faults = TargetFaults::new(in_process(&[&d]));
+    faults.hold_pod(&b, Some(Duration::ZERO));
+    drop(mgr1);
+    let mgr2 = manager(&root, faults.clone(), &mounts);
+    mgr2.reconstruct().await.unwrap();
+    mgr2.add_pod(&on("a")).unwrap();
+    mgr2.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
+    let holds = faults.holds();
+    mgr2.add_pod(&on("b")).unwrap();
+    wait_until("b's publish held", || faults.holds() > holds).await;
+    std::fs::remove_file(global.join("vol_data.json")).unwrap();
+    drop(mgr2);
+
+    let stages = d.call_count(NODE_STAGE_VOLUME);
+    let mgr3 = manager(&root, faults.clone(), &mounts);
+    let report = mgr3.reconstruct().await.unwrap();
+    assert_eq!(report.unrecorded_stages, std::slice::from_ref(&global));
+    assert!(report.leaked_mounts.is_empty(), "{report:?}");
+    mgr3.add_pod(&on("a")).unwrap();
+    mgr3.add_pod(&on("b")).unwrap();
+    mgr3.mark_desired_state_populated();
+    mgr3.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
+    wait_until("the record recreated", || {
+        recorded(&paths, "dj.csi", "h-dj")
+    })
+    .await;
+    let g = VolData::load(&global).unwrap().unwrap();
+    assert_eq!(
+        (g.driver_name.as_str(), g.volume_handle.as_str()),
+        ("dj.csi", "h-dj")
+    );
+    assert!(g.consumers.is_empty());
+    assert!(g.stage_mounted && g.stage_mounted, "{g:?}");
+    assert_eq!(
+        mgr3.csi_holders().get(&id),
+        Some(&std::collections::BTreeSet::from([a.clone(), b.clone()])),
+    );
+    assert!(mgr3.csi_volumes_in_use().contains(&key.as_str().to_owned()));
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(d.call_count(NODE_STAGE_VOLUME), stages, "re-staged");
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0);
+    assert!(d.staged().contains_key("h-dj"));
+}
+
+// ------------------------------------------------------------------ rc17 audit2 round 8
+
+/// rc17 audit2 RC16FC-05-I-restart (r8 S2): a publication's target is lost
+/// while the kubelet is down (its `complete` journal survives, its mount
+/// does not). After the restart it is set up again, and since it completed
+/// before it never walks ownership again, whatever the pod's runtime use:
+/// a running container's private files keep their mode. The re-setup's
+/// journal carries `rkEverCompleted`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8_a_target_lost_before_a_restart_is_set_up_again_without_a_walk() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let gid = std::fs::metadata(tmp.path()).unwrap().gid();
+    for (name, runtime_use) in [
+        ("running", RuntimeUse::InUse),
+        ("stopped", RuntimeUse::NotInUse),
+        ("unknown", RuntimeUse::Unknown),
+    ] {
+        let root = tmp.path().join(format!("kubelet-{name}"));
+        let mounts = FakeMounts::default();
+        let d = owning_driver("own.csi", &mounts);
+        let handle = format!("h-ir-{name}");
+        let p = uid(name);
+        let spec = owned_pod(name, &handle, gid, runtime_use);
+        let mgr1 = manager(&root, in_process(&[&d]), &mounts);
+        mgr1.add_pod(&spec).unwrap();
+        mgr1.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+        let target = mgr1.paths().csi_publish_target(&p, &format!("pv-{handle}"));
+        let child = target.join("child");
+        assert_ne!(mode_of(&child), 0o600, "{name}: the first completion walks");
+        set_mode(&child, 0o600);
+        drop(mgr1);
+        mounts.0.apply(&MountEvent::Unpublished {
+            volume_id: handle.clone(),
+            path: target.to_string_lossy().into_owned(),
+        });
+        let publishes = d.call_count(NODE_PUBLISH_VOLUME);
+
+        let mgr2 = manager(&root, in_process(&[&d]), &mounts);
+        mgr2.reconstruct().await.unwrap();
+        mgr2.add_pod(&spec).unwrap();
+        mgr2.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
+        assert!(d.call_count(NODE_PUBLISH_VOLUME) > publishes, "{name}");
+        assert!(mounts.0.mount_points().contains(&target), "{name}");
+        assert_eq!(mode_of(&child), 0o600, "{name}: the re-setup walked");
+        let journal =
+            std::fs::read_to_string(target.parent().unwrap().join("vol_data.json")).unwrap();
+        assert!(journal.contains("\"rkState\":\"complete\""), "{journal}");
+        assert!(journal.contains("\"rkEverCompleted\":true"), "{journal}");
+        assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 0, "{name}");
+    }
+}
+
+/// rc17 audit2 RC16FC-05-L-preflight (r8 S3): `a` uses an intact stage;
+/// `b`'s publish preflight (the API reads) succeeds but is paused, and the
+/// stage's mount is lost meanwhile (the driver still records it staged)
+/// while its re-stage is held. Once `b`'s preflight returns, the stage is
+/// observed against its generation right before the dispatch: `b` never
+/// publishes against the lost stage, and its first publish follows the
+/// re-stage.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8_a_stage_lost_during_the_preflight_never_feeds_a_publish() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = driver("lp.csi", true, &mounts);
+    let faults = TargetFaults::new(in_process(&[&d]));
+    let (a, b) = (uid("a"), uid("b"));
+    let spec = |p: &str| pod(p).with_volume("data", pv("lp.csi", "vol-lp"));
+    let mgr = manager(&root, faults.clone(), &mounts);
+    mgr.add_pod(&spec("a")).unwrap();
+    mgr.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
+    let tb = mgr.paths().csi_publish_target(&b, "pv-vol-lp");
+    let staging = mgr.paths().csi_staging_path("lp.csi", "vol-lp");
+    faults.remount_stages(&mounts);
+    faults.pause_preflight(&b, true);
+    mgr.add_pod(&spec("b")).unwrap();
+    wait_until("b's successful preflight paused", || faults.pauses() >= 1).await;
+    mounts.0.apply(&MountEvent::Unstaged {
+        volume_id: "vol-lp".into(),
+        path: staging.to_string_lossy().into_owned(),
+    });
+    assert!(d.staged().contains_key("vol-lp"));
+    faults.hold_stage(true);
+    faults.pause_preflight(&b, false);
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        faults.attempts_at(&tb),
+        0,
+        "b published against a stage lost during its preflight"
+    );
+    assert_ne!(mgr.mount_state(&b, "data"), MountState::Published);
+
+    let released = Instant::now();
+    faults.hold_stage(false);
+    mgr.wait_for_pod_volumes_mounted(&b, T).await.unwrap();
+    let first_b = faults.first_attempt_at(&tb).expect("b's publish");
+    let restaged = faults.stage_times();
+    assert!(
+        restaged.iter().any(|t| *t >= released && *t <= first_b),
+        "b's first publish ({first_b:?}) did not follow the re-stage ({restaged:?})"
+    );
+    assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 0);
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0);
+}
+
+/// rc17 audit2 RC16FC-05-L-restage (r8 S3): a stage proven a mount point
+/// is lost; the driver's idempotent `NodeStageVolume` then answers OK
+/// without mounting anything. That re-stage never completes: `b` is held
+/// with no publish while the staging path is bare, and the global record
+/// keeps its proven mount requirement. Once a re-stage mounts again, `b`
+/// publishes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8_a_bare_restage_never_completes_a_proven_mounted_stage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = driver("lr.csi", true, &mounts);
+    let faults = TargetFaults::new(in_process(&[&d]));
+    let (a, b) = (uid("a"), uid("b"));
+    let spec = |p: &str| pod(p).with_volume("data", pv("lr.csi", "vol-lr"));
+    let mgr = manager(&root, faults.clone(), &mounts);
+    mgr.add_pod(&spec("a")).unwrap();
+    mgr.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
+    let tb = mgr.paths().csi_publish_target(&b, "pv-vol-lr");
+    let staging = mgr.paths().csi_staging_path("lr.csi", "vol-lr");
+    let gdir = mgr.paths().csi_global_dir("lr.csi", "vol-lr");
+    let key = UniqueVolumeName::csi("lr.csi", "vol-lr");
+    let stages = d.call_count(NODE_STAGE_VOLUME);
+    mounts.0.apply(&MountEvent::Unstaged {
+        volume_id: "vol-lr".into(),
+        path: staging.to_string_lossy().into_owned(),
+    });
+    mgr.add_pod(&spec("b")).unwrap();
+    tokio::time::sleep(Duration::from_millis(800)).await;
+    assert_eq!(
+        faults.attempts_at(&tb),
+        0,
+        "b published after a bare re-stage"
+    );
+    assert!(d.call_count(NODE_STAGE_VOLUME) > stages, "never re-staged");
+    assert!(
+        last_error_contains(&mgr, &key, "no verifiable mount"),
+        "{:?}",
+        mgr.volume_status(&key)
+    );
+    let g = VolData::load(&gdir).unwrap().unwrap();
+    assert!(g.stage_mounted, "the proven requirement was erased: {g:?}");
+    assert!(g.stage_mounted, "recorded mountless: {g:?}");
+
+    faults.remount_stages(&mounts);
+    mgr.wait_for_pod_volumes_mounted(&b, T).await.unwrap();
+    assert!(mounts.0.mount_points().contains(&staging));
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0);
+}
+
+/// rc17 audit2 RC16FC-05-J-capture (r8 S4): right after a successful
+/// `NodePublishVolume`, before control returns to the kubelet, the target
+/// is replaced by a symlink to another directory of the kubelet tree and
+/// its mount is gone. The driver never reported a symlink publication, so
+/// the capture refuses it: nothing is handed over, the other directory is
+/// never walked and the journal stays `pending`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8_a_symlink_swapped_in_after_the_publish_is_never_captured() {
+    use std::os::unix::fs::MetadataExt;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let gid = std::fs::metadata(tmp.path()).unwrap().gid();
+    let mounts = FakeMounts::default();
+    let d = owning_driver("own.csi", &mounts);
+    let faults = TargetFaults::new(in_process(&[&d]));
+    let mgr = manager(&root, faults.clone(), &mounts);
+    let p = uid("x");
+    let key = UniqueVolumeName::csi("own.csi", "h-jc");
+    let target = mgr.paths().csi_publish_target(&p, "pv-h-jc");
+    let sibling = mgr.paths().root().join("sibling");
+    std::fs::create_dir_all(&sibling).unwrap();
+    std::fs::write(sibling.join("child"), b"other").unwrap();
+    set_mode(&sibling.join("child"), 0o600);
+    // A relative link that stays inside the kubelet tree.
+    let depth = target
+        .parent()
+        .unwrap()
+        .strip_prefix(mgr.paths().root())
+        .unwrap()
+        .components()
+        .count();
+    let text = PathBuf::from(format!("{}sibling", "../".repeat(depth)));
+    faults.swap_to_link(&target, &text, &mounts);
+    mgr.add_pod(&owned_pod("x", "h-jc", gid, RuntimeUse::NotInUse))
+        .unwrap();
+    wait_until("the publish ran", || d.call_count(NODE_PUBLISH_VOLUME) >= 1).await;
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert_eq!(
+        mode_of(&sibling.join("child")),
+        0o600,
+        "the swapped-in directory was walked"
+    );
+    assert!(
+        mgr.pin_published(&p, "data").is_err(),
+        "a swapped-in symlink was handed over"
+    );
+    assert_ne!(mgr.mount_state(&p, "data"), MountState::Published);
+    assert!(
+        last_error_contains(&mgr, &key, "does not report"),
+        "{:?}",
+        mgr.volume_status(&key)
+    );
+    let journal = VolData::load(target.parent().unwrap()).unwrap().unwrap();
+    assert_eq!(journal.state, JournalState::Pending);
+}
+
+/// rc17 audit2 RC16FC-05-D-unstage (r8 S1): the last pod is gone and the
+/// unstage fails; its global record is deleted during the back-off. The
+/// retry's `NodeUnstageVolume` runs only behind a recreated record (intact
+/// stage, verified identity) holding the teardown intent. A stage whose
+/// mount is lost too gets no RPC at all: its directory is cleaned up only.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8_an_unstage_runs_only_behind_a_teardown_record() {
+    let tmp = tempfile::tempdir().unwrap();
+    for lost in [false, true] {
+        let root = tmp.path().join(format!("kubelet-{lost}"));
+        let mounts = FakeMounts::default();
+        let name = if lost { "dl.csi" } else { "du.csi" };
+        let d = driver(name, true, &mounts);
+        let a = uid("a");
+        // A back-off long enough to change the files before the retry.
+        let mut cfg = config(&root);
+        cfg.initial_backoff = Duration::from_secs(1);
+        cfg.max_backoff = Duration::from_secs(1);
+        let mgr = manager_with(cfg, in_process(&[&d]), &mounts);
+        mgr.add_pod(&pod("a").with_volume("data", pv(name, "vol-du")))
+            .unwrap();
+        mgr.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
+        let gdir = mgr.paths().csi_global_dir(name, "vol-du");
+        let staging = mgr.paths().csi_staging_path(name, "vol-du");
+        let seen = Arc::new(std::sync::Mutex::new(Vec::new()));
+        {
+            let (mirror, seen, gdir, staging) = (
+                mounts.0.clone(),
+                Arc::clone(&seen),
+                gdir.clone(),
+                staging.clone(),
+            );
+            d.set_mount_hook(move |e| {
+                if let MountEvent::Unstaged { path, .. } = e {
+                    if Path::new(path) == staging {
+                        let record = VolData::load(&gdir).unwrap();
+                        seen.lock().unwrap().push(record.map(|r| r.state));
+                    }
+                }
+                mirror.apply(e);
+            });
+        }
+        d.fail_next(NODE_UNSTAGE_VOLUME, Code::Internal, "unstage down", 100_000);
+        mgr.remove_pod(&a);
+        wait_until("the unstage failed", || {
+            d.call_count(NODE_UNSTAGE_VOLUME) >= 1
+        })
+        .await;
+        // The mount goes first: no retry can recreate the record from an
+        // intact stage after the record is deleted.
+        if lost {
+            mounts.0.apply(&MountEvent::Unstaged {
+                volume_id: "vol-du".into(),
+                path: staging.to_string_lossy().into_owned(),
+            });
+        }
+        std::fs::remove_file(gdir.join("vol_data.json")).unwrap();
+        let calls = d.call_count(NODE_UNSTAGE_VOLUME);
+        d.clear_faults();
+        let key = UniqueVolumeName::csi(name, "vol-du");
+        wait_until("the stage released", || mgr.volume_status(&key).is_none()).await;
+        assert!(!gdir.exists(), "lost={lost}: the global dir is left");
+        if lost {
+            assert_eq!(
+                d.call_count(NODE_UNSTAGE_VOLUME),
+                calls,
+                "an RPC for a lost stage without its record"
+            );
+        } else {
+            assert_eq!(
+                seen.lock().unwrap().as_slice(),
+                [Some(JournalState::TearingDown)],
+                "NodeUnstageVolume ran without a teardown record"
+            );
+        }
+    }
+}
+
+/// rc17 audit2 RC16FC-05-D-adopt (r8 S1): `a`'s live publication and its
+/// pod journal survive, only the global record is lost. After a restart,
+/// with the stage's Secret missing (its preflight would hold), the
+/// surviving journal adopts the unrecorded stage: no `NodeStageVolume`,
+/// the record recreated from intact proof and the journal's identity, and
+/// `a`'s publication republished and verified.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8_a_surviving_pod_journal_adopts_its_unrecorded_stage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = driver("da.csi", true, &mounts);
+    let a = uid("a");
+    let spec = pod("a").with_volume("data", pv("da.csi", "vol-da"));
+    let mgr1 = manager(&root, in_process(&[&d]), &mounts);
+    mgr1.add_pod(&spec).unwrap();
+    mgr1.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
+    let paths = mgr1.paths().clone();
+    drop(mgr1);
+    let gdir = paths.csi_global_dir("da.csi", "vol-da");
+    std::fs::remove_file(gdir.join("vol_data.json")).unwrap();
+
+    let faults = TargetFaults::new(in_process(&[&d]));
+    faults.hold_stage(true);
+    let stages = d.call_count(NODE_STAGE_VOLUME);
+    let mgr2 = manager(&root, faults.clone(), &mounts);
+    let report = mgr2.reconstruct().await.unwrap();
+    assert_eq!(report.unrecorded_stages, std::slice::from_ref(&gdir));
+    assert!(report.leaked_mounts.is_empty(), "{report:?}");
+    mgr2.add_pod(&spec).unwrap();
+    mgr2.mark_desired_state_populated();
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert_eq!(
+        faults.stage_holds(),
+        0,
+        "the adopted stage was staged again (its preflight held)"
+    );
+    mgr2.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
+    assert_eq!(d.call_count(NODE_STAGE_VOLUME), stages, "re-staged");
+    let g = VolData::load(&gdir).unwrap().expect("record recreated");
+    assert_eq!(
+        (g.driver_name.as_str(), g.volume_handle.as_str()),
+        ("da.csi", "vol-da")
+    );
+    assert!(g.stage_mounted && g.consumers.is_empty(), "{g:?}");
+    assert!(mgr2.unrecorded_stages().is_empty());
+    mgr2.pin_published(&a, "data")
+        .expect("a verified republish");
+    assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 0);
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0);
+}
+
+/// rc17 audit2 r8 S1 (RC16FC-05-D-recreate, mismatched record): a global
+/// record that names another volume than its stage is refused, never
+/// rewritten: the last pod's unstage is held and reported, with no
+/// `NodeUnstageVolume`, and the record is left as found.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8_a_mismatched_stage_record_is_held_and_reported() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = driver("dm.csi", true, &mounts);
+    let a = uid("a");
+    let mgr = manager(&root, in_process(&[&d]), &mounts);
+    mgr.add_pod(&pod("a").with_volume("data", pv("dm.csi", "vol-dm")))
+        .unwrap();
+    mgr.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
+    let gdir = mgr.paths().csi_global_dir("dm.csi", "vol-dm");
+    let mut g = VolData::load(&gdir).unwrap().unwrap();
+    g.volume_handle = "vol-other".into();
+    g.store(&gdir).unwrap();
+    let bytes = std::fs::read(gdir.join("vol_data.json")).unwrap();
+    let key = UniqueVolumeName::csi("dm.csi", "vol-dm");
+    mgr.remove_pod(&a);
+    wait_until("the unstage held and reported", || {
+        last_error_contains(&mgr, &key, "names dm.csi^vol-other")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0);
+    assert!(d.staged().contains_key("vol-dm"));
+    assert_eq!(std::fs::read(gdir.join("vol_data.json")).unwrap(), bytes);
+    assert!(mgr.csi_volumes_in_use().contains(&key.as_str().to_owned()));
+}
+
+/// rc17 audit2 RC16FC-05-rate-fairness: at one retry a second (burst 1),
+/// two targets the driver keeps refusing hold reserved retry times. A
+/// kubelet resync of both pods every 50 ms never spends a reservation
+/// early: the retries in the window stay within the budget's rate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8_a_resync_never_spends_a_reserved_retry_early() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = driver("rf.csi", false, &mounts);
+    let faults = TargetFaults::new(in_process(&[&d]));
+    let mut cfg = config(&root);
+    cfg.retry_rate = 1;
+    cfg.retry_burst = 1;
+    let mgr = manager_with(cfg, faults.clone(), &mounts);
+    let spec = |i: usize| pod(&format!("f{i}")).with_volume("data", pv("rf.csi", &format!("h{i}")));
+    for i in 0..2 {
+        let target = mgr
+            .paths()
+            .csi_publish_target(&uid(&format!("f{i}")), &format!("pv-h{i}"));
+        faults.refuse(&target, true);
+        mgr.add_pod(&spec(i)).unwrap();
+    }
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    let before = faults.total_attempts();
+    let start = Instant::now();
+    for _ in 0..60 {
+        for i in 0..2 {
+            mgr.add_pod(&spec(i)).unwrap();
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let n = faults.total_attempts() - before;
+    let window = start.elapsed().as_secs_f64();
+    let bound = window.ceil() as usize + 2;
+    assert!(
+        n <= bound,
+        "{n} retries in {window:.1} s at one a second: a resync spent reserved retries early"
+    );
+    assert!(n >= 1, "the refused targets stopped retrying");
 }
