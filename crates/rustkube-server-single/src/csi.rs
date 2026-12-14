@@ -571,9 +571,6 @@ struct Recovery {
     /// The volume manager's actual state was rebuilt from the journals and
     /// the mount table, and the recovered identities reserved.
     reconstructed: bool,
-    /// Stage consumers that departed while the server was down were
-    /// reconciled against the API's pods of this node.
-    reconciled: bool,
 }
 
 /// The node's CSI stack (see the module docs).
@@ -745,15 +742,13 @@ fn pod_volumes(uid: &PodUid, pod_uid: &str, volumes: &[(&str, &CsiVolume)]) -> P
     pod
 }
 
-/// One recovery pass of the node CSI stack (see
-/// [`NodeCsi::ensure_reconstructed`]): reconstruction and reservation once,
-/// the departed-consumer reconciliation until the API answers, then the
-/// reservations follow the volume manager. A `foreground` pass (a publish,
-/// teardown or refresh) never lists the node's pods once the recovered
-/// identities are reserved: with an API client that reconciliation is the
-/// background task's alone, on its own back-off, so a failing list is
-/// never repeated by every caller under the recovery lock (rc17 audit2
-/// RC16FC-05-rate).
+/// The one-time part of the node CSI stack's recovery (see
+/// [`NodeCsi::ensure_reconstructed`]): reconstruction and reservation of
+/// the recovered identities, then the reservations follow the volume
+/// manager. It never lists the node's pods: the departed-consumer
+/// reconciliation is the background task's alone and runs without the
+/// recovery lock, so a slow or failing list never delays a publish,
+/// teardown or refresh (rc17 audit2 RC16FC-05-rate).
 ///
 /// # Errors
 /// The mount table could not be read (retried by the next pass).
@@ -761,7 +756,6 @@ async fn recover(
     manager: &VolumeManager<Backend>,
     gate: &Gate,
     rec: &mut Recovery,
-    foreground: bool,
 ) -> Result<(), Error> {
     if !rec.reconstructed {
         let report = manager
@@ -774,7 +768,7 @@ async fn recover(
             "volumes_reconstructed",
             format!(
                 "staged={} uncertain_stages={} recovered={} uncertain_publications={} \
-                 leaked_mounts={} unresolved_mounts={} reserved={}",
+                 leaked_mounts={} unresolved_mounts={} reserved={} unrecorded_stages={}",
                 report.staged,
                 report.uncertain_stages,
                 report.published,
@@ -782,12 +776,15 @@ async fn recover(
                 report.leaked_mounts.len(),
                 report.unresolved_mounts.len(),
                 report.volumes.len(),
+                report.unrecorded_stages.len(),
             ),
         );
+        for dir in &report.unrecorded_stages {
+            // Held (never unstaged or removed) until a registration of the
+            // same driver and volume handle hash adopts it.
+            crate::log::warn("csi", "unrecorded_stage_held", dir.display().to_string());
+        }
         rec.reconstructed = true;
-    }
-    if !rec.reconciled && !(foreground && gate.resolver().is_some()) {
-        rec.reconciled = reconcile_departed(manager, gate).await;
     }
     gate.sync_reservations(&manager.csi_holders());
     Ok(())
@@ -825,29 +822,43 @@ async fn reconcile_departed(manager: &VolumeManager<Backend>, gate: &Gate) -> bo
 
 /// The background recovery task (started with an API client): recovers
 /// right away (no publish or teardown needs to come first), retries a
-/// failed pass with back-off, and keeps the reservations following the
-/// volume manager, so a stage only departed pods pinned is unstaged and
-/// its reservation released without any caller (rc17 audit2 RC16FC-05-D).
+/// failed pass with back-off, and reconciles departed stage consumers
+/// against the node's pods on every pass, level-triggered: also whenever
+/// the volume manager signals that an ownerless reconstructed stage lost
+/// its last desire (rc17 audit2 RC16FC-05-D-reconcile). The list runs
+/// without the recovery lock (RC16FC-05-rate); the reservations keep
+/// following the volume manager, so a stage only departed pods pinned is
+/// unstaged and its reservation released without any caller (rc17 audit2
+/// RC16FC-05-D).
 async fn run_recovery(
     manager: Weak<VolumeManager<Backend>>,
     gate: Arc<Gate>,
     recovery: Arc<tokio::sync::Mutex<Recovery>>,
 ) {
     let mut retry = RECOVERY_RETRY_MIN;
+    let mut signal = match manager.upgrade() {
+        Some(m) => m.reconcile_signal(),
+        None => return,
+    };
     loop {
         let Some(m) = manager.upgrade() else {
             return;
         };
-        let done = {
+        let reserved = {
             let mut rec = recovery.lock().await;
-            match Box::pin(recover(&m, &gate, &mut rec, false)).await {
-                Ok(()) => rec.reconciled,
+            match Box::pin(recover(&m, &gate, &mut rec)).await {
+                Ok(()) => true,
                 Err(e) => {
                     crate::log::warn("csi", "recovery_deferred", e.to_string());
                     false
                 }
             }
         };
+        drop(signal.borrow_and_update());
+        let done = reserved && reconcile_departed(&m, &gate).await;
+        if done {
+            gate.sync_reservations(&m.csi_holders());
+        }
         drop(m);
         let pause = if done {
             retry = RECOVERY_RETRY_MIN;
@@ -857,7 +868,14 @@ async fn run_recovery(
             retry = retry.saturating_mul(2).min(RECOVERY_RETRY_MAX);
             p
         };
-        tokio::time::sleep(pause).await;
+        tokio::select! {
+            () = tokio::time::sleep(pause) => {}
+            changed = signal.changed() => {
+                if changed.is_err() {
+                    return;
+                }
+            }
+        }
     }
 }
 
@@ -1151,7 +1169,7 @@ impl NodeCsi {
     fn ensure_reconstructed(&self) -> Result<(), Error> {
         let mut rec = self.recovery.blocking_lock();
         self.runtime
-            .block_on(Box::pin(recover(&self.manager, &self.gate, &mut rec, true)))
+            .block_on(Box::pin(recover(&self.manager, &self.gate, &mut rec)))
     }
 
     /// Unpublishes what the built-in driver still has published for the
