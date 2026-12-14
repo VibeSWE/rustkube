@@ -17,6 +17,7 @@ use rk_kubelet::eviction::{
     EvictionConfig, Observation, PodUsage, Signal, Summary, SummaryProvider, parse_thresholds,
 };
 use rk_kubelet::fake::ContainerScript;
+use rk_kubelet::node_shutdown::{ChannelShutdownSource, NodeShutdownConfig, NodeShutdownPhase};
 
 use crate::harness::{
     Harness, NS, condition, config, container, exec_handler, exec_probe, pod, status_of, wait_until,
@@ -1382,6 +1383,101 @@ async fn finding_16_eviction_loop_waits_for_terminating_victim_cleanup() {
     // Once best-effort finishes cleanup, burstable is evicted on the next pass.
     wait_until("burstable evicted", Duration::from_secs(40), || {
         h.pod("burstable")
+            .is_some_and(|p| p.status.reason == "Evicted")
+    })
+    .await;
+    h.kubelet.shutdown().await;
+}
+
+/// Audit F349-R2-4: a soft eviction's kill (60 s grace) of a 90 s pod fails
+/// its inventory; a node shutdown with a 10 s regular-group grace reaches
+/// the evicted pod during the back-off. Once listing recovers the kill
+/// takes the shorter shutdown grace (upstream `pod_workers.go:1014-1029`,
+/// `nodeshutdown_manager.go:183-222`): one 1 s hook, then a 9 s stop; the
+/// pod keeps its eviction outcome.
+#[tokio::test(start_paused = true)]
+async fn a_shutdown_during_an_eviction_inventory_retry_caps_its_grace() {
+    let mut cfg = config();
+    cfg.eviction = EvictionConfig {
+        thresholds: parse_thresholds("", "memory.available<500Mi", "memory.available=1s", "")
+            .expect("thresholds"),
+        pressure_transition_period: Duration::from_secs(30),
+        max_pod_grace_period: 60,
+        monitoring_interval: Duration::from_secs(5),
+        ..EvictionConfig::default()
+    };
+    cfg.node_shutdown = NodeShutdownConfig::new(Duration::from_secs(20), Duration::from_secs(10));
+    let h = Harness::start_with(cfg).await;
+    let stats = Arc::new(FakeStats::default());
+    stats.set_memory_available(2 * GI);
+    h.kubelet
+        .eviction()
+        .set_provider(Arc::clone(&stats) as Arc<dyn SummaryProvider>);
+    h.rt.script(
+        "app",
+        ContainerScript::default()
+            .ignoring_sigterm()
+            .with_exec(|_| (Duration::from_secs(1), 0, String::new())),
+    );
+    let mut p = mem_pod("best-effort", "", "");
+    p.spec.containers = p
+        .spec
+        .containers
+        .into_iter()
+        .map(|c| with_pre_stop(c, &["/bin/drain"]))
+        .collect();
+    p.spec.termination_grace_period_seconds = Some(90);
+    let uid = h.create_pod(&p).metadata.uid;
+    ready(&h, "best-effort").await;
+    stats.set_usage("best-effort", 500 * MI);
+    let (source, tx) = ChannelShutdownSource::pair();
+    let handle = h
+        .kubelet
+        .start_node_shutdown(Box::new(source), true)
+        .expect("enabled");
+    wait_until("shutdown armed", Duration::from_secs(30), || {
+        matches!(handle.phase(), NodeShutdownPhase::Armed(_))
+    })
+    .await;
+
+    let failed = h.rt.list_containers_failures();
+    h.rt.fail_container_listing_of(&uid, true);
+    stats.set_memory_available(200 * MI);
+    wait_until(
+        "eviction kill waiting on its inventory",
+        Duration::from_secs(30),
+        || {
+            h.kubelet.stage(&uid) == Some(WorkerStage::Terminating)
+                && h.rt.list_containers_failures() > failed
+        },
+    )
+    .await;
+    let untouched = || {
+        h.ops_matching("exec app /bin/drain").is_empty() && h.ops_matching("stop app#0").is_empty()
+    };
+    assert!(untouched(), "{:?}", h.rt.op_names());
+    tx.send(true).await.expect("announce");
+    // The shutdown reaches the evicted pod during its inventory retries.
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    assert!(untouched(), "{:?}", h.rt.op_names());
+    h.rt.fail_container_listing_of(&uid, false);
+    wait_until("stopped", Duration::from_secs(60), || {
+        !h.ops_matching("stop app#0").is_empty()
+    })
+    .await;
+    assert_eq!(
+        h.ops_matching("exec app /bin/drain").len(),
+        1,
+        "{:?}",
+        h.rt.op_names()
+    );
+    let stop = h.ops_matching("stop app#0");
+    assert_eq!(
+        stop[0].op, "stop app#0 grace=9s",
+        "want the 10 s shutdown grace less the 1 s hook, not the 60 s eviction grace"
+    );
+    wait_until("evicted", Duration::from_secs(60), || {
+        h.pod("best-effort")
             .is_some_and(|p| p.status.reason == "Evicted")
     })
     .await;
