@@ -21,7 +21,6 @@ use rk_apiserver::{
 use rk_client_api::{
     GetOptions, NamespaceScope, RequestContext, RkClient, USER_AGENT_KUBE_CONTROLLER_MANAGER,
 };
-use rk_cni::{CniRuntime, CniRuntimeConfig};
 use rk_controller_manager::{ControllerManager, ControllerManagerConfig, ManagerHandle};
 use rk_informer::{ShutdownController, ShutdownSignal};
 use rk_kubelet::adapters::{CniAddGate, CniNetwork, OciImageService};
@@ -4917,13 +4916,12 @@ where
             format!("error={}", log::quote_value(&e)),
         );
     }
-    let cni_cfg = CniRuntimeConfig {
-        conf_dir: cni.conf_dir,
-        bin_dirs: cni.bin_dirs,
-        state_dir: config.data_dir.join("cni"),
-        ..CniRuntimeConfig::default()
-    };
-    let mut network = CniNetwork::new(CniRuntime::new(cni_cfg));
+    // The runtime exists only once the search path `rustkube uninstall`'s
+    // DELs use is durable: a failure fails startup, before any ADD (F-322).
+    let cni_rt =
+        crate::node_cni_settings::recorded_runtime(&config.data_dir, cni.conf_dir, cni.bin_dirs)
+            .map_err(err_kubelet)?;
+    let mut network = CniNetwork::new(cni_rt);
     if let Some(gate) = add_gate {
         network = network.with_add_gate(gate.clone());
     }
