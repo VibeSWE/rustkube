@@ -73,9 +73,11 @@ cat >"$CNI_CONF/10-rk-rehearsal.conflist" <<EOC
   {"type": "ptp", "ipMasq": true, "ipam": {"type": "host-local", "ranges": [[{"subnet": "$PODCIDR"}]], "routes": [{"dst": "0.0.0.0/0"}]}},
   {"type": "portmap", "capabilities": {"portMappings": true}, "snat": true}]}
 EOC
+# K3s ranges (service 10.43.0.0/16, DNS 10.43.0.10, pods 10.42.0.0/16): the server refuses persisted ClusterIPs outside --service-cidr.
 "$B/rustkube-server-single" server --single-node --spawn-runtime --stop-runtime-on-exit --adopt-k3s-local-path \
   --data-dir "$RK_DATA" --bind-addr "127.0.0.1:6443" --kubeconfig "$RK_KC" --kms-key-file "$KMS" \
   --node-name "$NODE" --node-ip "$IP" --runtime-socket /run/rk-rehearsal-rt/rt.sock --runtime-bin-dir "$B" \
+  --service-cidr 10.43.0.0/16 --cluster-dns 10.43.0.10 --pod-cidr 10.42.0.0/16 \
   --rt-cgroup-parent /sys/fs/cgroup/rk-rehearsal --cni-conf-dir "$CNI_CONF" --cni-bin-dir "$CNI_BIN" --service-account-issuer https://kubernetes.default.svc.cluster.local \
   >"$O/rk.log" 2>&1 & RK_PID=$!
 wait_api "$RK_KC" "RustKube" "$RK_PID"; wait_node "$RK_KC"
