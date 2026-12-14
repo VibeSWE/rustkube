@@ -499,12 +499,12 @@ fn rc16fa_04_m_unresolved_definitions_keep_the_list_object_guard() {
     assert!(fails.is_empty(), "{fails:#?}");
 }
 
-/// RC16FA-04-N, as ruled for RC16FA-04-T/U/V: an accepted list kind other than the
-/// spec's (`List` in `example.com/v1`, a pending rename to BasketCollection) is
-/// refused (exit 3) with its collection in both orders and every mode; a non-core
-/// `List` no definition claims stays refused.
+/// RC16FA-04-N/X, as ruled for RC16FA-04-T/U/V: a pending or conflicting listKind
+/// rename (accepted `List` in `example.com/v1`, spec BasketCollection) is unsupported:
+/// refused (exit 3) with its collection in both orders and every mode, the message
+/// naming the rename; a non-core `List` no definition claims stays refused.
 #[test]
-fn rc16fa_04_n_a_collection_under_its_accepted_list_kind_is_typed() {
+fn rc16fa_04_n_x_a_pending_list_kind_rename_is_refused() {
     let root = test_dir("integrity-bundle-04n");
     let mut fails = Vec::new();
     let mut basket = crd_with_items("baskets", "Basket", "BasketCollection", BASKET_UID);
@@ -523,6 +523,14 @@ fn rc16fa_04_n_a_collection_under_its_accepted_list_kind_is_typed() {
             reversed,
         );
         expect_corrupt(&root, &format!("renamed-{reversed}"), &docs, &mut fails);
+    }
+    let p = bundle(&root, "renamed-message", &[ns_doc(), basket]);
+    let (code, v, err, _, _) = run(&root, "renamed-message", &p, &[]);
+    let msg = v["error"]["message"].as_str().unwrap_or_default();
+    if code != 3 || !msg.contains("listKind rename is not supported") {
+        fails.push(format!(
+            "renamed-message: names the rename: {code} {v} {err}"
+        ));
     }
     let basket = crd_with_items("baskets", "Basket", "BasketCollection", BASKET_UID);
     let unrelated = json!({"apiVersion": "example.org/v1", "kind": "List", "metadata": {},
