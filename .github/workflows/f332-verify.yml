@@ -1,0 +1,220 @@
+# DO NOT LAND: F-332 r7 branch-only verify. HEAD_SHA: fmt + clippy -D warnings
+# (all targets) + nextest on the touched crates + the shipped-server suite test;
+# NEG_SHA (r7 tests on r6 behaviour) must FAIL each new test group for its intended reason.
+name: F-332 verify
+
+on:
+  push:
+    branches:
+      - t3/rc17-f332-grace-overflow-gha-verify*
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+  HEAD_SHA: 8a3cf2fef6bcc200e3796d866806aa5cb1b85d16
+  NEG_SHA: 41dfb5b354af5ee89b1185feb5f132ac6f82fee0
+
+jobs:
+  lint:
+    name: lint ${{ matrix.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        sha: [b2eb94cbf8efde32304b0cc0b3aca78503d5b3f5, 8a3cf2fef6bcc200e3796d866806aa5cb1b85d16]
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ matrix.sha }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with: { components: "clippy, rustfmt" }
+      - run: git log --oneline -1
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: xtask lints
+        run: cargo xtask ci-fast
+      - name: clippy
+        run: >-
+          cargo clippy --locked -p rk-kubelet -p rk-apiserver -p rustkube-server-managed-rt -p rustkube-server-single -p rustkube-kubelet-rt -p rustkube-cri-client -p rk-controller-manager -p rk-api-batch -p rk-api-meta -p rk-admission --no-deps --all-targets -- -D warnings
+      - name: clippy (lib + bins, no dev-dep feature unification)
+        run: >-
+          cargo clippy --locked -p rk-kubelet -p rk-apiserver -p rustkube-server-managed-rt -p rustkube-server-single -p rustkube-kubelet-rt -p rustkube-cri-client -p rk-controller-manager -p rk-api-batch -p rk-api-meta -p rk-admission --no-deps --lib --bins -- -D warnings
+
+  test-crates:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_SHA }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -1
+      - name: rk-apiserver + rk-controller-manager lib
+        run: cargo nextest run --locked --no-fail-fast -p rk-apiserver -p rk-controller-manager --lib
+      - name: historic R3 tests re-cited on r7
+        run: >-
+          cargo nextest run --locked --no-fail-fast -p rk-kubelet -p rk-api-batch --lib
+          -E 'test(huge_priority_graces_saturate_and_are_refused) | test(for_budget_saturates_on_huge_budgets) | test(out_of_range_base_time_schedules_nothing)'
+
+  release-batch-timing:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_SHA }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -1
+      - name: R6-3 batch time, optimized (gate profile = release opt-level s, thin LTO)
+        run: >-
+          cargo nextest run --locked --cargo-profile gate --success-output immediate
+          -p rk-controller-manager --lib
+          -E 'test(f332_calendar_catch_up_runs_in_batches) | test(f332_leap_day_walk_resumes_at_the_first_zero)'
+
+
+  suite:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_SHA }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -1
+      - name: shipped-server suite (F-332 + neighbours)
+        run: >-
+          cargo nextest run --locked --no-fail-fast -p rustkube-server-single --test suite
+          -E 'test(grace_overflow) | test(node_shutdown) | test(pod_logs)'
+      - name: server lib (flag validation)
+        run: cargo nextest run --locked --no-fail-fast -p rustkube-server-single --lib -E 'test(cli::)'
+
+  apiserver-suite:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_SHA }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -1
+      - name: build (jobs 1, memory)
+        run: cargo nextest run --locked -p rk-apiserver --test suite --no-run -j 1
+      - name: rk-apiserver suite (F-332 + deletion neighbours)
+        run: >-
+          cargo nextest run --locked --no-fail-fast -p rk-apiserver --test suite
+          -E 'test(f332_deletion) | test(evictions) | test(graceful) | test(delete) | test(finaliz) | test(pod_delete_webhook)'
+
+  nc-crates:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.NEG_SHA }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -3
+      - name: build
+        run: cargo nextest run --locked -p rk-controller-manager -p rk-apiserver --lib --no-run
+      - name: R6-1..R6-4 unit
+        run: |
+          set +e
+          cargo nextest run --locked --no-fail-fast -p rk-controller-manager -p rk-apiserver --lib -E 'test(f332_constant_delay_catch_up_is_exact) | test(f332_calendar_catch_up_runs_in_batches) | test(f332_leap_day_walk_resumes_at_the_first_zero) | test(f332_schedule_change_never_walks_in_the_informer_handler) | test(f332_starting_deadline_uses_go_duration_arithmetic) | test(rc16_in_range_legacy_records_shorten_from_their_seconds_start)' > unit.log 2>&1
+          rc=$?
+          set -e
+          echo "nextest rc=$rc"
+          grep -nE "^\s+(PASS|FAIL|TIMEOUT|SIGKILL) |panicked|assertion|left:|right:|must|thread '" unit.log | head -150
+          test "$rc" -ne 0 || { echo "NEGATIVE CONTROL PASSED: tests do not catch it"; exit 1; }
+          expect_fail() { # <log> <test-name> <intended-reason regex>
+            grep -E "^\s+FAIL .*$2" "$1" || { echo "NC: $2 did not fail"; exit 1; }
+            grep -nE "$3" "$1" | head -5 || true
+            grep -qE "$3" "$1" || { echo "NC: $2 failed for another reason"; exit 1; }
+          }
+          expect_fail unit.log 'f332_constant_delay_catch_up_is_exact' 'left: Err\("too many schedule times'
+          expect_fail unit.log 'f332_calendar_catch_up_runs_in_batches' 'left: Err\("too many schedule times'
+          expect_fail unit.log 'f332_leap_day_walk_resumes_at_the_first_zero' 'left: Err\("too many schedule times'
+          expect_fail unit.log 'f332_schedule_change_never_walks_in_the_informer_handler' 'contains\(&key\)'
+          expect_fail unit.log 'f332_starting_deadline_uses_go_duration_arithmetic' 'secs: 1767225480'
+          expect_fail unit.log 'rc16_in_range_legacy_records_shorten_from_their_seconds_start' 'legacy 250000000000'
+
+  nc-apiserver-suite:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.NEG_SHA }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -3
+      - name: build
+        run: cargo nextest run --locked -p rk-apiserver --test suite --no-run -j 1
+      - name: R6-1 apiserver suite
+        run: |
+          set +e
+          cargo nextest run --locked --no-fail-fast -p rk-apiserver --test suite -E 'test(rc16_in_range_pending_deletions_shorten_from_their_start)' > api.log 2>&1
+          rc=$?
+          set -e
+          echo "nextest rc=$rc"
+          grep -nE "^\s+(PASS|FAIL) |panicked|assertion|left:|right:|must|thread '" api.log | head -120
+          test "$rc" -ne 0 || { echo "NEGATIVE CONTROL PASSED: tests do not catch it"; exit 1; }
+          expect_fail() { # <log> <test-name> <intended-reason regex>
+            grep -E "^\s+FAIL .*$2" "$1" || { echo "NC: $2 did not fail"; exit 1; }
+            grep -nE "$3" "$1" | head -5 || true
+            grep -qE "$3" "$1" || { echo "NC: $2 failed for another reason"; exit 1; }
+          }
+          expect_fail api.log 'rc16_in_range_pending_deletions_shorten_from_their_start' 'left: \("9949-'
+
+  msrv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_SHA }}" }
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: MSRV check of the touched crates
+        run: >-
+          cargo check --locked -p rk-kubelet -p rk-apiserver -p rustkube-server-managed-rt
+          -p rustkube-server-single -p rustkube-kubelet-rt -p rustkube-cri-client
+          -p rk-controller-manager -p rk-api-batch -p rk-api-meta -p rk-admission --all-targets
