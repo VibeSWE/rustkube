@@ -12,7 +12,10 @@ use crate::frame::{
 use crate::io::{BlockStore, Geometry, MemStore};
 use crate::recovery::ChainBreakPolicy;
 use crate::tests::{assert_refused_interior, collect, commit_n, mem, rec, reopen, reopen_at};
-use crate::tests_tail::{TearStore, assert_truncates_and_continues, commit_one, open_tear};
+use crate::tests_tail::{
+    TearStore, assert_truncates_and_continues, commit_one, foreign_frame_4, open_tear,
+    torn_final_write_carrying,
+};
 
 const REFUSE: ChainBreakPolicy = ChainBreakPolicy::Refuse;
 
@@ -514,4 +517,68 @@ fn r6_sector_short_by_one_byte_truncates() {
         let idx: Vec<u64> = collect(&mut eng, 7).iter().map(|r| r.0).collect();
         assert_eq!(idx, (7..=10).collect::<Vec<_>>(), "{what}");
     }
+}
+
+/// Audit RC16FA-01-R5-A3, two legal power losses. Crash 1: slot 0 acknowledged `1..=2`, then
+/// a three-block append of frame 3 landed only its block 4, which carries a CRC-valid frame
+/// image with index 4 (another WAL's bytes in a value); recovery truncates slot 0 at 2 and
+/// seals it. Records `3..` then go into slot 1, the floor moves to 2, and crash 2 cuts the
+/// retirement of slot 0 after 4 header bytes (idle preparation, and the synchronous
+/// fallback of the activation a full slot 1 forces). Under floor 2 the chain starts at
+/// `3 = floor + 1`: slot 0 is retired whatever its body holds, the next append is accepted
+/// and replayed after a second reopen. Under floor 1, and read-only, the image refuses.
+#[test]
+fn r6_retirement_after_a_torn_tail_with_an_embedded_frame_is_a_retired_slot() {
+    for idle in [true, false] {
+        let what = format!("retirement cut over a torn tail, idle {idle}");
+        let (torn, slot) = torn_final_write_carrying(&foreign_frame_4(), mem(64 << 10, 2));
+        assert_eq!(slot, 0, "{what}");
+        let store = torn.tear_last(BLOCK..2 * BLOCK);
+        let mut eng = reopen_at(CutStore::new(store), REFUSE, 0).unwrap();
+        assert_eq!(eng.durable_index(), 2, "{what}");
+        let last = if idle { 4 } else { 17 };
+        commit_n(&mut eng, 3, last - 2, 100);
+        assert_eq!(eng.segments().last().unwrap().slot, 1, "{what}");
+        eng.advance_compacted_index(2).unwrap();
+        eng.store_mut().arm = Some((0, 4));
+        if idle {
+            assert!(eng.prepare_step().is_err(), "{what}");
+        } else {
+            let mut b = BatchBuf::new();
+            assert!(b.push(WalRecordKind::Entry, &rec(last + 1, 100)));
+            assert!(eng.commit(&b).is_err(), "{what}");
+        }
+        let mut store = eng.into_store().inner;
+        let img = &store.images()[0];
+        assert_eq!(
+            classify_segment_header(&img[..BLOCK]),
+            HeaderState::Corrupt,
+            "{what}"
+        );
+        assert_eq!(&img[4 * BLOCK..5 * BLOCK], &foreign_frame_4()[..], "{what}");
+        let e = reopen_at(&mut store, REFUSE, 1).expect_err(&what);
+        assert_eq!(e.kind(), WalErrorKind::Corrupt, "{what}: {e}");
+        let e = WalEngine::open_read_only(&mut store, REFUSE).expect_err(&what);
+        assert_eq!(e.kind(), WalErrorKind::Corrupt, "{what}: {e}");
+        assert_opens_and_continues(store, 2, 3, last, &what);
+    }
+}
+
+/// The guard on the retired rule: the newest segment of a full ring whose header rots after
+/// its frame was acknowledged sits beside a chain that starts at `floor + 1` too, but its
+/// block 1 holds a CRC-valid frame that continues the chain (a newer epoch, index 7), so it
+/// stays corrupt and the open refuses instead of dropping record 7.
+#[test]
+fn r6_newest_slot_header_rot_is_not_a_retired_slot() {
+    let mut eng = compacted_pair();
+    commit_n(&mut eng, 7, 1, 100);
+    assert_eq!(eng.segments().last().unwrap().slot, 0);
+    let mut store = eng.into_store().inner;
+    store.image_mut(0).unwrap()[9] ^= 0x01;
+    assert_eq!(
+        classify_segment_header(&store.images()[0][..BLOCK]),
+        HeaderState::Corrupt
+    );
+    let e = reopen_at(&mut store, REFUSE, 3).expect_err("newest slot header rot");
+    assert_eq!(e.kind(), WalErrorKind::Corrupt, "{e}");
 }

@@ -438,10 +438,11 @@ impl<S: BlockStore> WalEngine<S> {
             prev = Some(info);
             newest = Some((h, kind));
         }
-        let first = if prev.is_some() { rep.first_index } else { 1 };
+        // The recovered chain's index range (its first index, its next index).
+        let span = prev.map(|p| (rep.first_index, p.next_index));
         for slot in 0..self.geo.slots {
             if matches!(self.slot_state(slot), SlotState::Corrupt)
-                && self.interrupted_transition(slot, first, floor)?
+                && self.interrupted_transition(slot, span, rep.max_epoch, floor)?
             {
                 self.set_slot(slot, SlotState::Unused);
                 rep.corrupt_headers = rep.corrupt_headers.saturating_sub(1);
@@ -469,59 +470,78 @@ impl<S: BlockStore> WalEngine<S> {
         Ok(())
     }
 
-    /// Step 1a of [`crate::recovery`] (audit RC16FA-01-R4-A3): `true` when the corrupt block 0
-    /// of `slot` is a slot transition cut by a power loss rather than damage the log needs,
-    /// so the slot is unused:
+    /// Step 1a of [`crate::recovery`] (audits RC16FA-01-R4-A3, R5-A3): `true` when the
+    /// corrupt block 0 of `slot` is a slot transition cut by a power loss rather than damage
+    /// the log needs, so the slot is unused:
     /// * **unactivated**: every byte after block 0 is zero (an activation cut while writing
     ///   the header over a prepared slot, or a scrub cut while zeroing it); no record can have
     ///   been acknowledged without a frame;
-    /// * **retired**: a retirement cut while zeroing the header of a compacted segment; the
-    ///   recovered chain starts at or below `floor + 1` (`first` is its first index), so the
-    ///   verified floor and the chain hold every record from `floor + 1` on without this slot,
-    ///   and every CRC-valid frame left in its data region holds only records `<= floor`.
+    /// * **retired**: a retirement cut while zeroing the header of the oldest segment
+    ///   ([`Self::retire_front`]). It is recognised by the chain alone, never by the slot's
+    ///   contents: the recovered chain (`span`: its first and next index) is non-empty and
+    ///   starts at `S <= floor + 1`, for the caller's verified compaction `floor > 0`, so the
+    ///   floor and the chain hold every record from `floor + 1` on without this slot. Only a
+    ///   compacted chain segment is ever retired, and its header is zeroed before any byte of
+    ///   its data region changes, so its body is old frames (and any frame images their
+    ///   payloads carry) of records that are all `<= floor`.
     ///
-    /// A corrupt header over a frame with a record above the floor (a newest or still needed
-    /// segment) stays corrupt and is refused. Open-time only, and only for a corrupt slot: one
-    /// read of its data region.
-    fn interrupted_transition(&mut self, slot: u32, first: u64, floor: u64) -> Result<bool> {
-        let covered = first <= floor.saturating_add(1);
+    /// Guard: the same corrupt block 0 over the **newest** segment of a full ring (header rot
+    /// after its frames were acknowledged) also sits beside a chain that starts low enough,
+    /// so the slot is not retired when its block 1 holds a CRC-valid frame that continues the
+    /// chain (an epoch above every recovered segment's, `max_epoch`, or a first index at or
+    /// above the chain's next index): an old segment's first frame is older on both counts,
+    /// and nothing but a segment's first frame is ever written at block 1. A corrupt header
+    /// beside no chain, a chain starting above `floor + 1`, a read-only open (no floor) or a
+    /// continuing first frame stays corrupt and is refused. Media-only residual (documented on
+    /// [`InteriorDamage`]): header rot on the newest segment plus damage to its first frame is
+    /// retired. Open-time only, and only for a corrupt slot: one read of its data region until
+    /// its first written block.
+    fn interrupted_transition(
+        &mut self,
+        slot: u32,
+        span: Option<(u64, u64)>,
+        max_epoch: u64,
+        floor: u64,
+    ) -> Result<bool> {
         let seg_len = self.geo.segment_len;
         let mut win = Window::default();
         let mut off = BLOCK_U64;
         while seg_len.saturating_sub(off) >= BLOCK_U64 {
             self.fill(&mut win, slot, off, BLOCK)?;
-            let block = win.view(self.buf.as_slice(), off, BLOCK);
-            if block.iter().all(|&b| b == 0) {
-                off = off.saturating_add(BLOCK_U64);
-                continue;
-            }
-            if !covered {
-                return Ok(false);
-            }
-            let mut step = BLOCK_U64;
-            let avail = seg_len.saturating_sub(off);
-            if let Some(fh) = peek_frame_header(block).filter(|fh| u64::from(fh.frame_len) <= avail)
+            if win
+                .view(self.buf.as_slice(), off, BLOCK)
+                .iter()
+                .any(|&b| b != 0)
             {
-                let flen = usize::try_from(fh.frame_len).unwrap_or(usize::MAX);
-                if flen > self.buf.len() {
-                    self.buf.ensure(flen)?;
-                }
-                win = Window::default();
-                self.fill(&mut win, slot, off, flen)?;
-                if let Some(fh) = crc_valid_frame(win.view(self.buf.as_slice(), off, flen)) {
-                    let last = fh
-                        .first_index
-                        .saturating_add(u64::from(fh.record_count))
-                        .saturating_sub(1);
-                    if last > floor {
-                        return Ok(false);
-                    }
-                    step = u64::from(fh.frame_len);
-                }
+                break;
             }
-            off = off.saturating_add(step);
+            off = off.saturating_add(BLOCK_U64);
         }
-        Ok(true)
+        if seg_len.saturating_sub(off) < BLOCK_U64 {
+            return Ok(true);
+        }
+        let Some((first, next)) = span else {
+            return Ok(false);
+        };
+        if floor == 0 || first > floor.saturating_add(1) {
+            return Ok(false);
+        }
+        self.fill(&mut win, slot, BLOCK_U64, BLOCK)?;
+        let avail = seg_len.saturating_sub(BLOCK_U64).min(self.frame_cap(true));
+        let Some(fh) = peek_frame_header(win.view(self.buf.as_slice(), BLOCK_U64, BLOCK))
+            .filter(|fh| u64::from(fh.frame_len) <= avail)
+        else {
+            return Ok(true);
+        };
+        let flen = usize::try_from(fh.frame_len).unwrap_or(usize::MAX);
+        if flen > self.buf.len() {
+            self.buf.ensure(flen)?;
+        }
+        let mut whole = Window::default();
+        self.fill(&mut whole, slot, BLOCK_U64, flen)?;
+        let continues = crc_valid_frame(whole.view(self.buf.as_slice(), BLOCK_U64, flen))
+            .is_some_and(|fh| fh.epoch > max_epoch || fh.first_index >= next);
+        Ok(!continues)
     }
 
     fn read_header(&mut self, slot: u32) -> Result<HeaderState> {
