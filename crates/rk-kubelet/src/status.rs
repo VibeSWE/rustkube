@@ -1727,8 +1727,7 @@ fn check_container_state_transition(
     new: &v1::PodStatus,
     spec: &v1::PodSpec,
 ) -> std::result::Result<(), String> {
-    if matches!(spec.restart_policy.as_str(), "" | "Always") || all_containers_could_restart(spec)
-    {
+    if matches!(spec.restart_policy.as_str(), "" | "Always") || all_containers_could_restart(spec) {
         return Ok(());
     }
     let on_failure = spec.restart_policy == "OnFailure";
@@ -2143,10 +2142,7 @@ impl<C: RkClient> StatusManager<C> {
             // A pending delivery reads the live object anyway.
             return;
         }
-        if rv.is_empty()
-            || rv == e.checked_rv
-            || rv == e.written_rv
-            || rv_older(rv, &e.written_rv)
+        if rv.is_empty() || rv == e.checked_rv || rv == e.written_rv || rv_older(rv, &e.written_rv)
         {
             return;
         }
@@ -2203,7 +2199,8 @@ impl<C: RkClient> StatusManager<C> {
                 rv.clone_into(&mut e.checked_rv);
             }
             let mut next = e.status.clone();
-            next.conditions.retain(|c| kubelet_owned_condition(&c.type_));
+            next.conditions
+                .retain(|c| kubelet_owned_condition(&c.type_));
             next.conditions.extend(foreign.iter().cloned());
             if !is_terminal_phase(&next.phase)
                 && next.conditions.iter().any(|c| c.type_ == "ContainersReady")

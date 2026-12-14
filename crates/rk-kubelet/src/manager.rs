@@ -163,7 +163,10 @@ pub(crate) fn shutdown_pods<E: KubeletEnv>(sh: &Shared<E>) -> Vec<Arc<PodObj>> {
             match stage {
                 WorkerStage::Terminating => Some(pod),
                 WorkerStage::Gated | WorkerStage::Syncing if !terminal => Some(pod),
-                WorkerStage::Gated | WorkerStage::Syncing | WorkerStage::Terminated => None,
+                WorkerStage::Gated
+                | WorkerStage::Syncing
+                | WorkerStage::Stopped
+                | WorkerStage::Terminated => None,
             }
         })
         .collect()
@@ -414,6 +417,12 @@ fn upsert<E: KubeletEnv>(sh: &Arc<Shared<E>>, pod: &Arc<PodObj>, removed: bool) 
     let uid = pod.metadata.uid.clone();
     if uid.is_empty() {
         return;
+    }
+    if !removed {
+        // F-330 r4 (R3-1, R3-4): every API observation is checked against
+        // the local status (drift, an authoritative terminal phase), even
+        // while the pod's worker is busy.
+        sh.status.observe_api(pod);
     }
     let mut senders = lock(&sh.senders);
     if let Some(tx) = senders.get(&uid) {
