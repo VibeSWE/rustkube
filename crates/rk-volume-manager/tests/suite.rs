@@ -6629,7 +6629,11 @@ async fn r8_an_unstage_runs_only_behind_a_teardown_record() {
         let name = if lost { "dl.csi" } else { "du.csi" };
         let d = driver(name, true, &mounts);
         let a = uid("a");
-        let mgr = manager(&root, in_process(&[&d]), &mounts);
+        // A back-off long enough to change the files before the retry.
+        let mut cfg = config(&root);
+        cfg.initial_backoff = Duration::from_secs(1);
+        cfg.max_backoff = Duration::from_secs(1);
+        let mgr = manager_with(cfg, in_process(&[&d]), &mounts);
         mgr.add_pod(&pod("a").with_volume("data", pv(name, "vol-du")))
             .unwrap();
         mgr.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
