@@ -861,3 +861,26 @@ fn non_pruning_crd_in_v1_form_is_a_mandatory_reject() {
     assert!(r[0].mandatory);
     assert_eq!(r[0].reason, PRESERVE_UNKNOWN_FIELDS_REASON);
 }
+
+/// A2-R4-2: on export too, a CRD key with a malformed (non-UTF-8) name is a
+/// mandatory reject, never one `--skip-rejects` drops.
+#[test]
+fn export_refuses_a_malformed_crd_key_mandatorily() {
+    use crate::migrate::export::{SecretPolicy, plan_export, read_rksnap_bytes};
+    let mut key = CRD_PREFIX.as_bytes().to_vec();
+    key.extend_from_slice(b"natives.example.co\xff");
+    let r0 = rk_store_api::INITIAL_REVISION + 1;
+    let entry = rk_store_api::KvEntry {
+        key: key.into(),
+        value: native_pb(fixture!("native.input.json")).into(),
+        create_rev: rk_store_api::Revision(r0),
+        mod_rev: rk_store_api::Revision(r0),
+        version: 1,
+    };
+    let snap = read_rksnap_bytes(&rksnap(&[entry], r0)).unwrap();
+    let plan = plan_export(&snap, &[], &mut SecretPolicy::identity());
+    let r = &plan.report.rejects;
+    assert_eq!(r.len(), 1, "{r:#?}");
+    assert!(r[0].mandatory, "{r:#?}");
+    assert!(r[0].reason.contains("not UTF-8"), "{r:#?}");
+}

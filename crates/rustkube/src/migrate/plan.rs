@@ -1278,6 +1278,26 @@ pub fn plan_on_node(src: &Source, local_node: Option<&str>) -> Plan {
             p.api_service(kv);
             continue;
         }
+        // F-329: likewise for CRDs. A CRD key with a malformed (non-UTF-8) name
+        // or an unexpected lease is a mandatory reject: rejecting it ordinarily
+        // or skipping it would drop the CRD and all of its objects unread, and
+        // a leased CRD is never imported as a permanent one.
+        if kv.key.starts_with(rk_crd::CRD_PREFIX.as_bytes()) {
+            match core::str::from_utf8(&kv.key) {
+                Err(_) => p.reject_mandatory(
+                    &String::from_utf8_lossy(&kv.key),
+                    "CustomResourceDefinition key is not UTF-8 (a malformed name): the \
+                     definition and all of its objects cannot be imported",
+                ),
+                Ok(key) if kv.lease != 0 => p.reject_mandatory(
+                    key,
+                    "CustomResourceDefinition bound to an etcd lease (TTL): upstream never \
+                     leases a definition, and RustKube does not import it as a permanent one",
+                ),
+                Ok(key) => p.crd(kv, key),
+            }
+            continue;
+        }
         let Ok(key) = core::str::from_utf8(&kv.key) else {
             p.reject(&String::from_utf8_lossy(&kv.key), "key is not UTF-8");
             continue;
@@ -1288,8 +1308,6 @@ pub fn plan_on_node(src: &Source, local_node: Option<&str>) -> Plan {
             p.skip(key, reason);
         } else if kv.lease != 0 {
             p.skip(key, "bound to an etcd lease (TTL); not migrated");
-        } else if key.starts_with(rk_crd::CRD_PREFIX) {
-            p.crd(kv, key);
         } else {
             rest.push((kv, key));
         }
