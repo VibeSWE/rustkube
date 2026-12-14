@@ -682,24 +682,129 @@ fn torn_tail_truncates_at_the_first_bad_frame_and_appends_continue() {
     commit_n(&mut eng, 1, 6, 500);
     let seg = eng.segments().last().unwrap();
     let mut store = eng.into_store();
-    // Tear frame #4 (index 4): corrupt one payload byte; frames 5 and 6 stay intact.
-    let off = BLOCK * 4 + FRAME_HEADER_LEN + 10;
+    // Tear the *last* frame (#6): no valid frame follows it, so it is an unacknowledged
+    // torn append and recovery truncates it.
+    let off = BLOCK * 6 + FRAME_HEADER_LEN + 10;
     store.image_mut(seg.slot).unwrap()[off] ^= 0x10;
     let mut eng = reopen(store, ChainBreakPolicy::Refuse).unwrap();
     let rep = *eng.recovery();
-    assert_eq!(
-        rep.next_index, 4,
-        "log ends before the torn frame; later frames are dropped"
-    );
+    assert_eq!(rep.next_index, 6, "log ends before the torn final frame");
     assert_eq!(rep.tail_stop, Some(StopReason::Frame(FrameError::BadCrc)));
-    commit_n(&mut eng, 4, 3, 500);
+    assert_eq!(
+        rep.interior_damage, None,
+        "a torn tail is not interior damage"
+    );
+    commit_n(&mut eng, 6, 3, 500);
     let mut eng = reopen(eng.into_store(), ChainBreakPolicy::Refuse).unwrap();
     let all = collect(&mut eng, 1);
     assert_eq!(
         all.iter().map(|r| r.0).collect::<Vec<_>>(),
-        (1..=6).collect::<Vec<_>>()
+        (1..=8).collect::<Vec<_>>()
     );
     assert!(all.iter().all(|r| r.2 == rec(r.0, 500)));
+}
+
+/// RC16FA-01: three separately acknowledged records in the newest segment, the middle frame's
+/// payload damaged on media. A truncation would hide acknowledged record 3 and let the next
+/// writer reuse index 2, so every single-voter open path refuses with `Corrupt`, names the
+/// segment slot and frame offset, and writes nothing.
+#[test]
+fn interior_damage_before_valid_frames_refuses_and_writes_nothing() {
+    let mut eng = reopen(mem(64 << 10, 3), ChainBreakPolicy::Refuse).unwrap();
+    commit_n(&mut eng, 1, 3, 500);
+    let seg = eng.segments().last().unwrap();
+    let mut store = eng.into_store();
+    store.image_mut(seg.slot).unwrap()[2 * BLOCK + FRAME_HEADER_LEN + 10] ^= 0x10;
+    let snapshot = store.images().to_vec();
+    let writes = store.writes();
+    let check = |e: crate::WalError, what: &str| {
+        assert_eq!(e.kind(), WalErrorKind::Corrupt, "{what}: {e}");
+        assert_eq!(
+            e.damaged_frame_location(),
+            Some((seg.slot, 2 * BLOCK as u64)),
+            "{what}: names the damaged frame"
+        );
+        let shown = e.to_string();
+        assert!(
+            shown.contains(&format!("seg-{:04}.wal", seg.slot)) && shown.contains("offset 8192"),
+            "{what}: {shown}"
+        );
+    };
+    check(
+        reopen_at(&mut store, ChainBreakPolicy::Refuse, 0).unwrap_err(),
+        "open",
+    );
+    check(
+        WalEngine::open_checked(&mut store, EngineOptions::default(), |_| {
+            ControlFlow::Continue(())
+        })
+        .unwrap_err(),
+        "open_checked",
+    );
+    check(
+        WalEngine::open_read_only(&mut store, ChainBreakPolicy::Refuse).unwrap_err(),
+        "open_read_only",
+    );
+    // A floor below the hidden record does not excuse it.
+    check(
+        reopen_at(&mut store, ChainBreakPolicy::Refuse, 2).unwrap_err(),
+        "open floor 2",
+    );
+    assert_eq!(store.images(), &snapshot[..], "nothing modified");
+    assert_eq!(store.writes(), writes, "nothing written");
+
+    // HA voters keep the valid prefix (their vote watermark covers post-ack loss) and the
+    // finding is reported.
+    let eng = reopen(store.clone(), ChainBreakPolicy::TruncateToPrefix).unwrap();
+    let d = eng.recovery().interior_damage.unwrap();
+    assert_eq!(
+        (d.slot, d.offset, d.last_hidden_index),
+        (seg.slot, 2 * BLOCK as u64, 3)
+    );
+    assert_eq!(eng.durable_index(), 1);
+
+    // Every hidden record already covered by the checkpoint: nothing acknowledged is lost
+    // beyond it, so the damage alone is not refused (the floor checks still apply).
+    let e = reopen_at(&mut store, ChainBreakPolicy::Refuse, 3).unwrap_err();
+    assert_eq!(e.kind(), WalErrorKind::IndexRegression, "{e}");
+    assert_eq!(store.images(), &snapshot[..], "nothing modified");
+}
+
+/// A zeroed (lost or discarded) header block of an acknowledged frame reads as a clean end,
+/// but the frames after it prove it was written: refused like a CRC failure.
+#[test]
+fn zeroed_interior_frame_before_valid_frames_refuses() {
+    let mut eng = reopen(mem(64 << 10, 3), ChainBreakPolicy::Refuse).unwrap();
+    commit_n(&mut eng, 1, 4, 500);
+    let seg = eng.segments().last().unwrap();
+    let mut store = eng.into_store();
+    store.image_mut(seg.slot).unwrap()[2 * BLOCK..3 * BLOCK].fill(0);
+    let snapshot = store.images().to_vec();
+    let e = reopen_at(&mut store, ChainBreakPolicy::Refuse, 0).unwrap_err();
+    assert_eq!(e.kind(), WalErrorKind::Corrupt);
+    assert_eq!(
+        e.damaged_frame_location(),
+        Some((seg.slot, 2 * BLOCK as u64))
+    );
+    assert_eq!(store.images(), &snapshot[..], "nothing modified");
+}
+
+/// Leftover CRC-valid frames of a recycled slot's previous life carry another epoch: they never
+/// count as successors, so a torn tail in a recycled segment still truncates.
+#[test]
+fn stale_epoch_frames_after_a_torn_tail_are_not_successors() {
+    let mut eng = reopen(mem(16 << 10, 2), ChainBreakPolicy::Refuse).unwrap();
+    commit_n(&mut eng, 1, 6, 64); // slot 0: 1..=3, slot 1: 4..=6
+    eng.advance_compacted_index(3).unwrap();
+    commit_n(&mut eng, 7, 1, 64); // recycles slot 0: frame 7 at block 1, stale 2, 3 after it
+    let slot = eng.segments().last().unwrap().slot;
+    let mut store = eng.into_store();
+    store.image_mut(slot).unwrap()[BLOCK + FRAME_HEADER_LEN + 3] ^= 0x01;
+    let mut eng = reopen_at(store, ChainBreakPolicy::Refuse, 3).unwrap();
+    assert_eq!(eng.recovery().interior_damage, None);
+    assert_eq!(eng.durable_index(), 6);
+    let idx: Vec<u64> = collect(&mut eng, 4).iter().map(|r| r.0).collect();
+    assert_eq!(idx, vec![4, 5, 6]);
 }
 
 #[test]
