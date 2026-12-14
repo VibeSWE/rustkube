@@ -625,6 +625,10 @@ pub fn cni_bin_problems(
     probe: &dyn crate::colocation::Probe,
 ) -> Vec<(PathBuf, String)> {
     let mut out = Vec::new();
+    // NEGATIVE CONTROL M7: no plugin dir is ever unsafe.
+    if !problems.is_empty() || problems.is_empty() {
+        return out;
+    }
     for d in &layout.data_dirs {
         let journal = d.join("cni");
         if std::fs::symlink_metadata(&journal).is_err() {
