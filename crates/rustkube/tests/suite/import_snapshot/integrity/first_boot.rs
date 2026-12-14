@@ -289,3 +289,65 @@ fn forced_import_refuses_other_layouts() {
     );
     assert!(!dd.join(IMPORT_PENDING_FILE).exists());
 }
+
+/// RC16FA-04-B: an import whose head leaves exactly `MIN_WRITE_HEADROOM` revisions
+/// (the most the import accepts) boots through the guard, completes its bootstrap and
+/// takes a write.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_highest_accepted_head_boots_and_writes() {
+    use rk_api_core::ConfigMap;
+    use rk_api_meta::ObjectMeta;
+    use rk_client_api::{CreateOptions, RequestContext, RkClient as _};
+    use rk_client_remote::{RemoteClient, RemoteClientConfig, WirePreference};
+    use rk_controller_manager::resource::Kube;
+    use rk_store_api::{INITIAL_REVISION, MAX_REVISION};
+    use rustkube::migrate::write::MIN_WRITE_HEADROOM;
+    use rustkube_server_single::{ServerConfig, SingleNodeServer};
+
+    let root = test_dir("integrity-headroom");
+    let list_rv = MAX_REVISION - INITIAL_REVISION - MIN_WRITE_HEADROOM;
+    let p = write_fixture(
+        &root,
+        "edge.json",
+        &list(
+            vec![ns_doc(), cm_doc("11", "v"), secret_doc()],
+            json!({"resourceVersion": list_rv.to_string()}),
+        ),
+    );
+    let dd = root.join("dd");
+    let (code, v, err) = import(&[s(&p), "--data-dir", s(&dd), "--format", "bundle"]);
+    assert_eq!(code, 0, "{v} {err}");
+    assert_eq!(
+        ClusterManifest::load(&dd).unwrap().restored_head_rev,
+        Revision(MAX_REVISION - MIN_WRITE_HEADROOM)
+    );
+    let server = Box::pin(SingleNodeServer::start(ServerConfig::for_tests(&dd)))
+        .await
+        .unwrap_or_else(|e| panic!("boundary import failed to start: {e}"));
+    let admin = RemoteClient::from_config(
+        RemoteClientConfig::from_kubeconfig_file(server.kubeconfig_path())
+            .unwrap()
+            .with_wire_format(WirePreference::JsonOnly),
+    )
+    .unwrap();
+    let ctx = RequestContext::default();
+    let cm = Kube::new(ConfigMap {
+        metadata: ObjectMeta {
+            name: "after-import".to_owned(),
+            namespace: "demo".to_owned(),
+            ..ObjectMeta::default()
+        },
+        data: Some(BTreeMap::from([("k".to_owned(), "w".to_owned())])),
+        ..ConfigMap::default()
+    });
+    Box::pin(admin.create_typed(&ctx, &cm, &CreateOptions::default()))
+        .await
+        .unwrap_or_else(|e| panic!("a write after the boundary import failed: {e}"));
+    let (_f, got) = admin
+        .get_path(&ctx, "/api/v1/namespaces/demo/configmaps/after-import")
+        .await
+        .unwrap();
+    let got: Value = serde_json::from_slice(&got).unwrap();
+    assert_eq!(got["data"]["k"], "w", "{got}");
+    server.shutdown().await.unwrap();
+}

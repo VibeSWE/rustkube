@@ -27,49 +27,77 @@ fn assert_refused(root: &Path, name: &str, src: &[&Path], args: &[&str], code: u
     v
 }
 
-/// A WAL with one committed transaction per `(from, to)` step, each followed by
-/// nothing else; frames are `(pgno, page, commit)`.
-fn wal_of(steps: &[(&[u8], &[u8])]) -> (Vec<u8>, Vec<usize>) {
+/// The salts of the fixture WALs' current generation.
+const SALTS: (u32, u32) = (0x1234_5678, 0x9abc_def0);
+
+/// A WAL frame: `(pgno, page, commit size)`.
+type WalFrame = (u32, Vec<u8>, u32);
+
+/// The frames of one transaction from `from` to `to`, the last one its commit.
+fn txn(from: &[u8], to: &[u8]) -> Vec<WalFrame> {
+    let pages = to.len() / PS;
+    let mut frames: Vec<WalFrame> = (0..pages)
+        .filter(|&i| from.get(i * PS..(i + 1) * PS) != Some(&to[i * PS..(i + 1) * PS]))
+        .map(|i| ((i + 1) as u32, to[i * PS..(i + 1) * PS].to_vec(), 0))
+        .collect();
+    assert!(!frames.is_empty());
+    frames.last_mut().unwrap().2 = pages as u32;
+    frames
+}
+
+/// Appends `frames` with `salts`, continuing the running checksum `sum`; returns the
+/// frame offsets.
+fn push_frames(
+    w: &mut Vec<u8>,
+    salts: (u32, u32),
+    sum: &mut (u32, u32),
+    frames: Vec<WalFrame>,
+) -> Vec<usize> {
+    let mut offs = Vec::new();
+    for (pgno, data, commit) in frames {
+        offs.push(w.len());
+        let mut fh = Vec::new();
+        fh.extend_from_slice(&pgno.to_be_bytes());
+        fh.extend_from_slice(&commit.to_be_bytes());
+        fh.extend_from_slice(&salts.0.to_be_bytes());
+        fh.extend_from_slice(&salts.1.to_be_bytes());
+        *sum = wal_cksum(&data, wal_cksum(&fh[..8], *sum));
+        fh.extend_from_slice(&sum.0.to_be_bytes());
+        fh.extend_from_slice(&sum.1.to_be_bytes());
+        w.extend_from_slice(&fh);
+        w.extend_from_slice(&data);
+    }
+    offs
+}
+
+/// A WAL header for [`SALTS`] followed by `frames`; returns the bytes, the running
+/// checksum after the last frame and the frame offsets.
+fn wal_frames(frames: Vec<WalFrame>) -> (Vec<u8>, (u32, u32), Vec<usize>) {
     let mut w = Vec::new();
     w.extend_from_slice(&0x377f_0682u32.to_be_bytes());
     w.extend_from_slice(&3_007_000u32.to_be_bytes());
     w.extend_from_slice(&(PS as u32).to_be_bytes());
     w.extend_from_slice(&0u32.to_be_bytes());
-    w.extend_from_slice(&0x1234_5678u32.to_be_bytes());
-    w.extend_from_slice(&0x9abc_def0u32.to_be_bytes());
+    w.extend_from_slice(&SALTS.0.to_be_bytes());
+    w.extend_from_slice(&SALTS.1.to_be_bytes());
     let mut sum = wal_cksum(&w[..24], (0, 0));
     w.extend_from_slice(&sum.0.to_be_bytes());
     w.extend_from_slice(&sum.1.to_be_bytes());
-    let mut frame_offsets = Vec::new();
-    for (from, to) in steps {
-        let pages = to.len() / PS;
-        let mut frames: Vec<(u32, Vec<u8>, u32)> = (0..pages)
-            .filter(|&i| from.get(i * PS..(i + 1) * PS) != Some(&to[i * PS..(i + 1) * PS]))
-            .map(|i| ((i + 1) as u32, to[i * PS..(i + 1) * PS].to_vec(), 0))
-            .collect();
-        assert!(!frames.is_empty());
-        frames.last_mut().unwrap().2 = pages as u32;
-        for (pgno, data, commit) in frames {
-            frame_offsets.push(w.len());
-            let mut fh = Vec::new();
-            fh.extend_from_slice(&pgno.to_be_bytes());
-            fh.extend_from_slice(&commit.to_be_bytes());
-            fh.extend_from_slice(&0x1234_5678u32.to_be_bytes());
-            fh.extend_from_slice(&0x9abc_def0u32.to_be_bytes());
-            sum = wal_cksum(&data, wal_cksum(&fh[..8], sum));
-            fh.extend_from_slice(&sum.0.to_be_bytes());
-            fh.extend_from_slice(&sum.1.to_be_bytes());
-            w.extend_from_slice(&fh);
-            w.extend_from_slice(&data);
-        }
-    }
-    (w, frame_offsets)
+    let offs = push_frames(&mut w, SALTS, &mut sum, frames);
+    (w, sum, offs)
+}
+
+/// A WAL with one committed transaction per `(from, to)` step; returns the bytes and
+/// the frame offsets.
+fn wal_of(steps: &[(&[u8], &[u8])]) -> (Vec<u8>, Vec<usize>) {
+    let (w, _, offs) = wal_frames(steps.iter().flat_map(|(f, t)| txn(f, t)).collect());
+    (w, offs)
 }
 
 /// RC16FA-03: a non-empty sidecar with a bad header, or interior corruption with intact
 /// later commits, is refused (exit 3) instead of silently importing an older state; a
 /// genuinely torn tail is what SQLite's own recovery discards and still imports the
-/// committed state, identical to the etcd source.
+/// last complete commit.
 #[test]
 fn kine_wal_damage_is_refused_and_a_torn_tail_is_not() {
     let root = test_dir("integrity-kine-wal");
@@ -132,19 +160,25 @@ fn kine_wal_damage_is_refused_and_a_torn_tail_is_not() {
         "{v}"
     );
 
-    // 3. A torn, uncommitted tail: the last frame of the WAL half written, or with a
-    //    damaged checksum. SQLite discards it; so does import (the newest commit was
-    //    never complete, so the previous commit is the database's state).
+    // 3. A torn tail: the last frame of the WAL half written. SQLite discards it; so
+    //    does import (the newest commit never completed, so the previous commit is the
+    //    database's state). A complete commit frame that fails its checksum is not
+    //    a torn write that recovery may drop: it is refused (RC16FA-03-A).
     let last = *offs.last().unwrap();
     let (db, _) = case("torn-partial", &wal[..last + 24 + PS / 2]);
     let (code, t, _) = import(&[s(&db), "--data-dir", s(&root.join("t1"))]);
     assert_eq!(code, 0, "{t}");
-    let mut torn_sum = wal.clone();
-    torn_sum[last + 20] ^= 0x01;
-    let (db, _) = case("torn-sum", &torn_sum);
-    let (code, t2, _) = import(&[s(&db), "--data-dir", s(&root.join("t2")), "--dry-run"]);
-    assert_eq!(code, 0, "{t2}");
-    assert_eq!(t["checkpoint_sha256"], t2["checkpoint_sha256"]);
+    let mut bad_commit = wal.clone();
+    bad_commit[last + 20] ^= 0x01;
+    let (db, w) = case("damaged-commit", &bad_commit);
+    let v = assert_refused(&root, "damaged-commit", &[&db, &w], &[], 3);
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("commit frame"),
+        "{v}"
+    );
     // Only the second transaction is lost: the first (rows[..n-1]) is applied.
     let (db, _) = case("first-only", &wal[..last]);
     let (code, f, _) = import(&[s(&db), "--data-dir", s(&root.join("f")), "--dry-run"]);
@@ -176,6 +210,199 @@ fn kine_wal_damage_is_refused_and_a_torn_tail_is_not() {
     let (db, _) = case("empty-wal", &[]);
     let (code, z, _) = import(&[s(&db), "--data-dir", s(&root.join("z")), "--dry-run"]);
     assert_eq!(code, 0, "{z}");
+}
+
+/// RC16FA-03-A: damage after the checksum chain breaks is refused unless SQLite's own
+/// recovery would discard exactly that frame and nothing else explains it. A damaged
+/// stored checksum on a non-commit frame must not hide the commit frame after it, a
+/// damaged salt must not pass for a pre-restart leftover, while an unfinished
+/// uncommitted frame and genuine leftovers of an older generation still import.
+#[test]
+fn kine_wal_ambiguous_tail_is_refused() {
+    let root = test_dir("integrity-kine-wal-tail");
+    let h = history(false);
+    let etcd = write_fixture(&root, "etcd.db", &etcd_snapshot(&h));
+    let (code, e, _) = import(&[s(&etcd), "--data-dir", s(&root.join("e")), "--dry-run"]);
+    assert_eq!(code, 0, "{e}");
+    let want = e["checkpoint_sha256"].clone();
+    let rows = kine_rows(&h);
+    let base = sqlite_db(&rows[..rows.len() - 2]);
+    let mid = sqlite_db(&rows[..rows.len() - 1]);
+    let full = sqlite_db(&rows);
+    let case = |name: &str, wal_bytes: &[u8]| {
+        let dir = root.join(name);
+        fs::create_dir_all(&dir).unwrap();
+        let db = write_fixture(&dir, "state.db", &base);
+        let w = write_fixture(&dir, "state.db-wal", wal_bytes);
+        (db, w)
+    };
+    let dry = |name: &str, wal_bytes: &[u8]| {
+        let (db, _) = case(name, wal_bytes);
+        let (code, v, _) = import(&[
+            s(&db),
+            "--data-dir",
+            s(&root.join(name).join("dd")),
+            "--dry-run",
+        ]);
+        assert_eq!(code, 0, "{name}: {v}");
+        v["checkpoint_sha256"].clone()
+    };
+    let first_only = dry("first-only", &wal_of(&[(&base, &mid)]).0);
+
+    // The final transaction starts with a non-commit frame (page 1, rewritten as is).
+    let mut frames = txn(&base, &mid);
+    let first = frames.len();
+    frames.push((1, full[..PS].to_vec(), 0));
+    frames.extend(txn(&mid, &full));
+    let (wal, sum, offs) = wal_frames(frames);
+    assert_eq!(dry("two-frame-intact", &wal), want);
+
+    // 1. The penultimate frame's stored checksum only: the intact commit after it
+    //    still carries the current salts, so this is interior damage, not a torn tail.
+    let mut pen = wal.clone();
+    pen[offs[first] + 19] ^= 0x01;
+    let (db, w) = case("penultimate-sum", &pen);
+    let v = assert_refused(&root, "penultimate-sum", &[&db, &w], &[], 3);
+    let msg = v["error"]["message"].as_str().unwrap().to_owned();
+    assert!(msg.contains("interior corruption"), "{v}");
+
+    // 2. A damaged salt on the final commit frame (salt-2, or salt-1, which the
+    //    checksum does not cover) is not a leftover of an older generation.
+    for (name, at) in [("salt2", 12), ("salt1", 8)] {
+        let mut b = wal.clone();
+        b[*offs.last().unwrap() + at] ^= 0x01;
+        let (db, w) = case(name, &b);
+        let v = assert_refused(&root, name, &[&db, &w], &[], 3);
+        assert!(
+            v["error"]["message"].as_str().unwrap().contains("salts"),
+            "{name}: {v}"
+        );
+    }
+
+    // 3. An unfinished uncommitted frame after the last commit (complete, but its
+    //    checksum fails, and nothing follows): discarded, as SQLite's recovery does.
+    let mut tail = wal.clone();
+    let mut s2 = sum;
+    let at = push_frames(&mut tail, SALTS, &mut s2, vec![(1, vec![0xee; PS], 0)])[0];
+    tail[at + 24 + 7] ^= 0x10;
+    assert_eq!(dry("unfinished-uncommitted", &tail), want);
+
+    // 4. Frames of an older generation (salt-1 one lower, as a WAL restart leaves
+    //    them, with their own chain) after the first commit: not part of this log.
+    let (mut old, _, _) = wal_frames(txn(&base, &mid));
+    let mut stale = (7, 11);
+    push_frames(
+        &mut old,
+        (SALTS.0 - 1, 0x0bad_cafe),
+        &mut stale,
+        txn(&mid, &full),
+    );
+    assert_eq!(dry("recycled", &old), first_only);
+}
+
+/// RC16FA-04-A: pagination metadata of the wrong type or range (typed and nested
+/// Lists) is refused, not read as a complete collection, even with --skip-rejects.
+#[test]
+fn malformed_pagination_is_refused() {
+    let root = test_dir("integrity-bundle-meta");
+    let args = ["--format", "bundle", "--skip-rejects"];
+    let typed = |meta: Value| {
+        let o = json!({"apiVersion": "v1", "kind": "ConfigMapList", "metadata": meta,
+            "items": [cm_doc("11", "v")]});
+        list(vec![ns_doc(), o], json!({}))
+    };
+    let cases: Vec<(&str, Vec<u8>)> = vec![
+        ("typed-continue-array", typed(json!({"continue": ["x"]}))),
+        ("typed-continue-object", typed(json!({"continue": {}}))),
+        (
+            "nested-remaining-string",
+            typed(json!({"remainingItemCount": "7"})),
+        ),
+        (
+            "remaining-negative",
+            list(vec![ns_doc()], json!({"remainingItemCount": -1})),
+        ),
+        (
+            "remaining-fraction",
+            list(vec![ns_doc()], json!({"remainingItemCount": 0.5})),
+        ),
+        (
+            "remaining-bool",
+            list(vec![ns_doc()], json!({"remainingItemCount": false})),
+        ),
+        (
+            "meta-string",
+            list(vec![ns_doc(), secret_doc()], json!("x")),
+        ),
+        ("meta-array", typed(json!([]))),
+    ];
+    for (name, bytes) in cases {
+        let p = write_fixture(&root, &format!("{name}.json"), &bytes);
+        let v = assert_refused(&root, name, &[&p], &args, 3);
+        assert_eq!(v["error"]["kind"], "corrupt", "{name}: {v}");
+    }
+    // Supported empty values of a completed page still import.
+    let done = json!({"continue": "", "remainingItemCount": 0, "selfLink": null});
+    for (name, meta) in [("done", done), ("nulls", json!({"continue": null}))] {
+        let p = write_fixture(&root, &format!("{name}.json"), &typed(meta));
+        let dd = root.join(name);
+        let (code, v, err) = import(&[s(&p), "--data-dir", s(&dd), "--dry-run", args[0], args[1]]);
+        assert_eq!(code, 0, "{name}: {v} {err}");
+    }
+}
+
+/// RC16FA-04-B: a collection revision that leaves no writable revisions, or no
+/// revision for an unversioned object, is refused before anything is written.
+#[test]
+fn exhausted_revisions_are_refused() {
+    let root = test_dir("integrity-bundle-revs");
+    let args = ["--format", "bundle", "--skip-rejects"];
+    // 9000000000000 + the 10^12 offset is past the store's revision space.
+    let p = write_fixture(
+        &root,
+        "high.json",
+        &list(
+            vec![ns_doc(), secret_doc()],
+            json!({"resourceVersion": "9000000000000"}),
+        ),
+    );
+    let v = assert_refused(&root, "high", &[&p], &args, 4);
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("revisions"),
+        "{v}"
+    );
+    // One revision too many for the headroom kept above the head.
+    let p = write_fixture(
+        &root,
+        "edge.json",
+        &list(
+            vec![ns_doc(), secret_doc()],
+            json!({"resourceVersion": "8000000000000"}),
+        ),
+    );
+    assert_refused(&root, "edge", &[&p], &args, 4);
+    // u64::MAX with an object that needs a synthetic revision after it.
+    let mut unversioned = cm_doc("11", "v");
+    unversioned["metadata"]
+        .as_object_mut()
+        .unwrap()
+        .remove("resourceVersion");
+    let p = write_fixture(
+        &root,
+        "exhausted.json",
+        &list(
+            vec![ns_doc(), unversioned],
+            json!({"resourceVersion": u64::MAX.to_string()}),
+        ),
+    );
+    let v = assert_refused(&root, "exhausted", &[&p], &args, 3);
+    assert!(
+        v["error"]["message"].as_str().unwrap().contains("revision"),
+        "{v}"
+    );
 }
 
 /// RC16FA-03 (etcd): a damaged SHA-256 trailer is refused through the binary, with

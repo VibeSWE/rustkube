@@ -62,7 +62,7 @@ use rk_raft_store_snapshot::{
     ClusterManifest, HA_SUBDIR, LEGACY_CHECKPOINT_SUBDIR, LEGACY_WAL_SUBDIR, MANIFEST_FILE,
     SEED_CONSUMED_FILE, SEED_FILE, Voter, derive_cluster_id, hex,
 };
-use rk_store_api::Revision;
+use rk_store_api::{INITIAL_REVISION, MAX_REVISION, Revision};
 use rustix::fs::{FlockOperation, RenameFlags};
 pub use rustkube_server_single::IMPORT_PENDING_FILE;
 
@@ -141,6 +141,26 @@ fn check_size(len: usize, max: u64) -> Result<(), Error> {
     Ok(())
 }
 
+/// Revisions an import must leave free above its head (RC16FA-04-B): at least one
+/// `INITIAL_REVISION` span, decades of writes at any realistic rate. The planner clamps
+/// its head to [`MAX_REVISION`], and a store at (or near) that bound cannot allocate the
+/// bootstrap marker's completion or any later write.
+pub const MIN_WRITE_HEADROOM: u64 = INITIAL_REVISION;
+
+/// Refuses a plan whose head leaves fewer than [`MIN_WRITE_HEADROOM`] revisions.
+fn check_headroom(plan: &Plan) -> Result<(), Error> {
+    if plan.head_rev > MAX_REVISION - MIN_WRITE_HEADROOM {
+        return Err(Error::new(
+            ErrorKind::Refused,
+            format!(
+                "the source head revision {} maps to {}, which leaves fewer than {MIN_WRITE_HEADROOM} of the store's revisions (max {MAX_REVISION}) for writes after the import; nothing was written",
+                plan.source_head_rev, plan.head_rev
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// Encodes `plan` as an RKCK checkpoint and decodes it back with the store's own
 /// decoder (the exact checks every open runs). Refused when the checkpoint exceeds
 /// [`server_max_checkpoint_bytes`].
@@ -149,6 +169,7 @@ pub fn encode(plan: &Plan) -> Result<Encoded, Error> {
 }
 
 fn encode_with_limit(plan: &Plan, max: u64) -> Result<Encoded, Error> {
+    check_headroom(plan)?;
     let meta = CheckpointMeta {
         term: IMPORT_TERM,
         applied_index: IMPORT_INDEX,
@@ -750,7 +771,6 @@ mod tests {
 
     use super::*;
     use crate::migrate::plan::Report;
-    use rk_store_api::INITIAL_REVISION;
 
     fn tmp(name: &str) -> PathBuf {
         let d = std::env::temp_dir().join(format!(
@@ -770,6 +790,20 @@ mod tests {
             compacted_rev: 0,
             source_head_rev: 1,
             report: Report::default(),
+        }
+    }
+
+    /// RC16FA-04-B: a head at or near `MAX_REVISION` (where the planner clamps an
+    /// unrepresentable mapping) is refused before anything is encoded.
+    #[test]
+    fn a_head_without_write_headroom_is_refused() {
+        let mut p = empty_plan();
+        p.head_rev = MAX_REVISION - MIN_WRITE_HEADROOM;
+        assert!(encode_with_limit(&p, u64::MAX).is_ok());
+        for head in [p.head_rev + 1, MAX_REVISION] {
+            p.head_rev = head;
+            let e = encode_with_limit(&p, u64::MAX).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
         }
     }
 
