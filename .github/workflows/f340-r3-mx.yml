@@ -1,0 +1,65 @@
+# DO NOT LAND: F-340 r3 matrix check (clippy per slice, lib tests at head).
+name: F-340 r3 matrix
+
+on:
+  push:
+    branches:
+      - t3/rc17-f340-r3-mx*
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+  HEAD_REV: ca89e13a1e2b78379b46e5194de14a1a271304c5
+
+jobs:
+  clippy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: s1, rev: c71f9c3d4524c0d4de014535b9aece9225d087ee, pkgs: "-p rk-kubelet" }
+          - { name: s2, rev: f9740b8058fdc375a57ae2b9c75ef149e9cbb7d7, pkgs: "-p rk-kubelet" }
+          - { name: s3, rev: 25dfb0b272198fe3de8cb42cc7ef934063ec1bfe, pkgs: "-p rk-kubelet" }
+          - { name: s4, rev: f3475cd2aa5e48ea2091ca2efdd306e649c7f897, pkgs: "-p rk-kubelet" }
+          - { name: s5, rev: ee1d36040409cbb72afae5e8beb3976ecbfc4c72, pkgs: "-p rk-kubelet" }
+          - { name: s6, rev: c6fde51bcb20ffd5061f84aa597aaf7ea1a904c0, pkgs: "-p rk-kubelet -p rustkube-rt -p rustkube-kubelet-rt" }
+          - { name: s7, rev: 2f2b53ccc7f7acb12a642c4e01c7ab2e2d66ff40, pkgs: "-p rk-kubelet" }
+          - { name: s8, rev: 6670cc859ab4863150c90c27a2f05cb9358815c2, pkgs: "-p rk-kubelet" }
+          - { name: s9, rev: ca89e13a1e2b78379b46e5194de14a1a271304c5, pkgs: "-p rk-kubelet -p rustkube-rt -p rustkube-kubelet-rt" }
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ matrix.rev }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with: { components: "clippy, rustfmt" }
+      - run: git log --oneline -1
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --locked ${{ matrix.pkgs }} --no-deps --all-targets -- -D warnings
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_REV }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - name: nextest
+        run: cargo nextest run --locked --no-fail-fast -p rk-kubelet -p rustkube-rt -p rustkube-kubelet-rt
