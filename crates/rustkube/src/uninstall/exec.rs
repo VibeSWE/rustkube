@@ -135,7 +135,43 @@ pub fn run_step(layout: &Layout, st: &Step) -> Result<(), String> {
         Step::DeleteNftTable { family, name } => delete_nft_table(family, name),
         Step::RemoveTree(t) => remove_tree(t),
         Step::RemoveFile(f) => remove_file(f),
+        Step::RemoveLogindDropin(f) => remove_logind_dropin(f, &rk_kubelet::logind::system_bus()),
     }
+}
+
+/// F-342: removes `f` only while it is still exactly RustKube's drop-in
+/// (a file replaced since the scan is left alone), then makes logind
+/// reload its configuration over the system bus `bus`, as the kubelet does
+/// after writing it. Already gone is success; no bus means no logind to
+/// reload.
+///
+/// # Errors
+/// The file is not RustKube's any more, cannot be removed, or logind
+/// cannot be told to reload (the old `InhibitDelayMaxSec` then stays in
+/// force until logind restarts).
+pub fn remove_logind_dropin(f: &Path, bus: &Path) -> Result<(), String> {
+    match std::fs::read_to_string(f) {
+        Ok(c) if rk_kubelet::logind::is_own_dropin(&c) => {}
+        Ok(_) => {
+            return Err(format!(
+                "{} is no longer RustKube's logind drop-in: left alone",
+                f.display()
+            ));
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("read {}: {e}: left alone", f.display())),
+    }
+    remove_file(f)?;
+    if !bus.exists() {
+        return Ok(());
+    }
+    rk_kubelet::logind::reload_logind_conf(bus).map_err(|e| {
+        format!(
+            "removed {} but logind did not reload ({e}): its InhibitDelayMaxSec stays until \
+             logind restarts (`systemctl restart systemd-logind`)",
+            f.display()
+        )
+    })
 }
 
 /// Deletes `name` only while it still passes [`is_owned_device`] (a device
