@@ -92,6 +92,17 @@
 #   dual_r6_install_sh_binary_is_0644_destination_executable_running  install.sh --binary /usr/local/bin/rustkube where
 #                                    that destination already exists at 0644 (same file): rc 0, ends executable, agent active
 #   dual_voter_run_cgroup_untouched (r6) compares names/types only: the voter restarts by design (S3)
+# r7 (coordinator 2026-12-14, audit2 on r6 ed62f7b6e), on a clean slate after the reboot:
+#   dual_r7_r64_cgroup_parent_bind_mount_refused [F-324-R6-4]  agent --check with /sys/fs/cgroup/rustkube-agent bind-mounted
+#                                    from a plain dir: refused before any write naming the cgroup; control: accepted unmounted
+#   dual_r7_r65_unusable_voter_exe_refused [F-324-R6-5]  the voter runs /opt/old/rustkube, chmod 0644 while running; agent
+#                                    --check and the agent install (restarts both) refused naming rustkube.service, voter PID kept
+#   dual_r7_r65_unusable_worker_exe_refused [F-324-R6-5]  reversed: the worker runs /opt/old/rustkube; server --check and
+#                                    install refused naming the worker unit, its PIDs kept
+#   dual_r7_r62_drifted_worker_runtime_voter_check_refused [F-324-R6-2]  a standalone worker on --data-dir /srv/worker, its
+#                                    fragments reset to the default ones, runtime left running: voter --check refused; INFO
+#                                    control: the same --check after the runtime is stopped
+#   R6-1 (partial discovery: bad-setting / missing fragments) and R6-3 (aliased CNI journal) stay unit-level (not reproduced)
 # NEG (rc16 bytes) is expected to fail from the first case (no --server/--ca-cert/--node-name; F-324 refusal).
 # Exit 0 once cases are written (FAIL lines are the verdict), 4 on a setup failure.
 set -euo pipefail
@@ -106,7 +117,9 @@ log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/dualrole.log"; }
 # audit2 ledger ids (user rule 2026-12-14; coordinator for install-service r6): counted cases without one are [parity].
 # S3 cases are reported INFO (coordinator), keeping their own result: "CASE <id> INFO [S3] result=<PASS|FAIL> ...".
 declare -A TAG=([dual_r6_scoped_uninstall_refused]="[F-324-R5-2]" [dual_r6_agent_logs_dir_symlink_into_voter_tree_refused]="[F-324-R5-4]"
-  [dual_r6_install_sh_binary_is_0644_destination_executable_running]="[F-324-R5-7]")
+  [dual_r6_install_sh_binary_is_0644_destination_executable_running]="[F-324-R5-7]"
+  [dual_r7_r62_drifted_worker_runtime_voter_check_refused]="[F-324-R6-2]" [dual_r7_r64_cgroup_parent_bind_mount_refused]="[F-324-R6-4]"
+  [dual_r7_r65_unusable_voter_exe_refused]="[F-324-R6-5]" [dual_r7_r65_unusable_worker_exe_refused]="[F-324-R6-5]")
 declare -A INFOTAG=([dual_r6_agent_install_restarts_voter_backend_equals_disk]="[S3]")
 case_line() { local t=""
   if [ -n "${INFOTAG[$1]:-}" ] && [ "$2" != INFO ]; then echo "CASE $1 INFO ${INFOTAG[$1]} result=$2 ${*:3}" | tee -a "$O/cases.txt"; return; fi
@@ -665,6 +678,77 @@ else case_line dual_r4_default_layout_hostgw_full_cycle FAIL "$why"; fi
 if [[ "$ISH_VF" == "rc="[1-9]*" identical=yes" ]] && [[ "$ISH_AF" == "rc="[1-9]*" identical=yes" ]]; then
   case_line dual_r4_install_sh_both_orders_refusal_untouched PASS "agent after a voter: $ISH_VF; server after an agent: $ISH_AF (binary, wrapper, config, units)"
 else case_line dual_r4_install_sh_both_orders_refusal_untouched FAIL "agent after a voter: $ISH_VF; server after an agent: $ISH_AF (want both refused with everything identical)"; fi
+# r7 (coordinator 2026-12-14, audit2 on r6 ed62f7b6e): release-binary repros of F-324-R6-2 / -4 / -5 on a clean slate
+log "[7] r7: R6-4 cgroup parent bind mount, R6-5 unusable peer executable (both orders), R6-2 drifted worker runtime"
+stage_bins() { install -D -m 0755 "$B/rustkube" "$R/usr/local/bin/rustkube"
+  for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do ln -sfn rustkube "$R/usr/local/bin/$a"; done
+  install -D -m 0755 "$B/rustkube" "$R/opt/old/rustkube"; }
+clean_slate() { # every role gone (units, processes), data + /etc kept, binaries re-staged
+  on 'set +e; chmod 0755 /opt/old/rustkube 2>/dev/null; umount /sys/fs/cgroup/rustkube-agent 2>/dev/null
+    test -x /usr/local/bin/rustkube && /usr/local/bin/rustkube uninstall --role all --keep-data -o json </dev/null >/tmp/rk-cs.out 2>&1
+    for u in rustkube-agent.service rustkube-agent-rt.service rustkube.service; do systemctl stop $u; systemctl disable --quiet $u; done 2>/dev/null
+    rm -f /etc/systemd/system/rustkube*.service; systemctl daemon-reload; systemctl reset-failed 2>/dev/null; true' >>"$O/r7-clean.log" 2>&1
+  stage_bins; }
+exe_of() { on "readlink /proc/\$(systemctl show -p MainPID --value $1)/exe" 2>/dev/null; }
+AGI="rustkube install-service --agent --server $URL --ca-cert /var/lib/rustkube/pki/ca.crt --token-file /root/rk-join-token --node-name $WN"
+RESTORE_OLD="chmod 0755 /opt/old/rustkube; for u in rustkube.service rustkube-agent.service; do systemctl is-enabled -q \$u 2>/dev/null && ! systemctl is-active -q \$u && { systemctl reset-failed \$u; systemctl restart \$u; }; done"
+cp "$W/config.yaml.orig" "$R/etc/rustkube/config.yaml"   # the voter config (host-gw, disable-agent, bootstrap token file)
+# --- (1) voter from /opt/old/rustkube; R6-4 probe before the agent exists; then R6-5 voter-side
+clean_slate
+on "rustkube install-service --bin /opt/old/rustkube" >"$O/r7-voter-old.log" 2>&1 && until_true 240 srv_ready; V_OK=$?
+agent_env
+if [ "$V_OK" = 0 ]; then
+  cgm=$(on 'mkdir -p /srv/rk-fakecg /sys/fs/cgroup/rustkube-agent && mount --bind /srv/rk-fakecg /sys/fs/cgroup/rustkube-agent && grep -c " /sys/fs/cgroup/rustkube-agent " /proc/self/mountinfo' 2>/dev/null)
+  if [ "${cgm:-0}" -ge 1 ] 2>/dev/null; then
+    G1=$(msub r7-cg-bind "agent install-service --check, /sys/fs/cgroup/rustkube-agent bind-mounted from /srv/rk-fakecg" nodata 1 true "$CHKA" "cgroup" "umount /sys/fs/cgroup/rustkube-agent; rmdir /sys/fs/cgroup/rustkube-agent 2>/dev/null; true")
+    G0=$(okchk r7-cg-control "control: the same --check with the bind mount removed" "$CHKA")
+    verdict dual_r7_r64_cgroup_parent_bind_mount_refused "$G1" "$G0"
+  else case_line dual_r7_r64_cgroup_parent_bind_mount_refused_info INFO "NOT_COVERED: could not bind-mount over /sys/fs/cgroup/rustkube-agent in the node (mountinfo count '${cgm:-}')"; fi
+  install_agent "$O/r7-agent-new.log" && until_true 240 node_ready; A_OK=$?
+  vexe=$(exe_of rustkube.service); aexe=$(exe_of rustkube-agent.service)
+  if [ "$A_OK" = 0 ] && [ "$vexe" = /opt/old/rustkube ] && [ "$aexe" = /usr/local/bin/rustkube ]; then
+    on 'chmod 0644 /opt/old/rustkube' >/dev/null 2>&1
+    F1=$(msub r7-r65-voter-check "agent install-service --check; the running voter's /opt/old/rustkube is now 0644" nodata 1 true "$CHKA" "rustkube\.service")
+    F2=$(msub r7-r65-voter-install "agent install-service (restarts both roles); the running voter's /opt/old/rustkube is now 0644" nodata 1 true "$AGI" "rustkube\.service" "$RESTORE_OLD")
+    verdict dual_r7_r65_unusable_voter_exe_refused "$F1" "$F2"
+  else case_line dual_r7_r65_unusable_voter_exe_refused_info INFO "NOT_COVERED: setup (agent installed $A_OK, voter exe '$vexe', agent exe '$aexe'): $(tail -c 200 "$O/r7-agent-new.log" | tr '\n' ' ')"; fi
+else
+  case_line dual_r7_r64_cgroup_parent_bind_mount_refused_info INFO "NOT_COVERED: voter from /opt/old/rustkube did not come up: $(tail -c 200 "$O/r7-voter-old.log" | tr '\n' ' ')"
+  case_line dual_r7_r65_unusable_voter_exe_refused_info INFO "NOT_COVERED: voter from /opt/old/rustkube did not come up"
+fi
+# --- (2) R6-5 worker-side: voter from /usr/local/bin, worker (agent + runtime) from /opt/old/rustkube
+clean_slate
+agent_env
+if on "rustkube install-service" >"$O/r7-voter-new.log" 2>&1 && until_true 240 srv_ready \
+   && on "$AGI --no-start --bin /opt/old/rustkube && systemctl start rustkube-agent-rt.service rustkube-agent.service" >"$O/r7-agent-old.log" 2>&1 && until_true 240 node_ready \
+   && [ "$(exe_of rustkube-agent.service)" = /opt/old/rustkube ]; then
+  on 'chmod 0644 /opt/old/rustkube' >/dev/null 2>&1
+  R1=$(msub r7-r65-worker-check "server install-service --check; the running worker's /opt/old/rustkube is now 0644" nodata 1 true "rustkube install-service --check" "rustkube-agent(-rt)?\.service")
+  R2=$(msub r7-r65-worker-install "server install-service (restarts both roles); the running worker's /opt/old/rustkube is now 0644" nodata 1 true "rustkube install-service" "rustkube-agent(-rt)?\.service" "$RESTORE_OLD")
+  verdict dual_r7_r65_unusable_worker_exe_refused "$R1" "$R2"
+else case_line dual_r7_r65_unusable_worker_exe_refused_info INFO "NOT_COVERED: setup (voter new + worker from /opt/old/rustkube) failed: $(tail -c 200 "$O/r7-agent-old.log" 2>/dev/null | tr '\n' ' ')"; fi
+# --- (3) R6-2: a standalone host-gw worker on --data-dir /srv/worker, its fragments then reset to the generated default
+# ones without stopping the runtime (socket /run/rustkube-agent and the default worker cgroup kept); a default
+# disabled-agent host-gw voter --check must refuse until that runtime is stopped
+clean_slate
+agent_env
+on "$AGI --no-start" >"$O/r7-r62-default.log" 2>&1; d1=$?
+on 'set -e; rm -rf /var/tmp/rk-r62; mkdir -p /var/tmp/rk-r62; cp -a /etc/systemd/system/rustkube-agent*.service /var/tmp/rk-r62/
+  systemctl disable --quiet rustkube-agent.service rustkube-agent-rt.service; rm -f /etc/systemd/system/rustkube-agent*.service; systemctl daemon-reload' >>"$O/r7-r62-default.log" 2>&1; d2=$?
+on "$AGI --data-dir /srv/worker --no-start && systemctl start rustkube-agent-rt.service rustkube-agent.service" >"$O/r7-r62-worker.log" 2>&1; w1=$?
+sleep 5
+rtw=$(on 'for p in $(pgrep -x rustkube); do c=$(tr "\0" " " </proc/$p/cmdline 2>/dev/null); case "$c" in *" __rt "*/srv/worker*) echo "$p"; break ;; esac; done' 2>/dev/null)
+if [ "$d1" = 0 ] && [ "$d2" = 0 ] && [ "$w1" = 0 ] && [ -n "$rtw" ]; then
+  on 'cp -a /var/tmp/rk-r62/*.service /etc/systemd/system/ && systemctl daemon-reload' >>"$O/r7-r62-worker.log" 2>&1
+  dflt=$(on "grep -c /srv/worker /etc/systemd/system/rustkube-agent*.service | awk -F: '{s+=\$2} END {print s+0}'" 2>/dev/null)
+  P1=$(msub r7-r62-check "voter install-service --check beside a running /srv/worker runtime (pid $rtw) whose fragments are the default layout again (/srv/worker mentions left in units: $dflt)" nodata 1 true "rustkube install-service --check" "runtime|rustkube-agent-rt|stop")
+  rt_after=$(on "test -d /proc/$rtw && echo alive || echo gone" 2>/dev/null)
+  [ "$rt_after" = alive ] || P1="FAIL ${P1#* } (runtime $rtw $rt_after after the check)"
+  verdict dual_r7_r62_drifted_worker_runtime_voter_check_refused "$P1"
+  on 'systemctl stop rustkube-agent.service rustkube-agent-rt.service' >/dev/null 2>&1; sleep 3
+  c=$(mtry r7-r62-control nodata 1 true "rustkube install-service --check"); case_line dual_r7_r62_control_check_after_runtime_stop_info INFO "same voter --check once the /srv/worker runtime is stopped: $c: $(tout 200)"
+else case_line dual_r7_r62_drifted_worker_runtime_voter_check_refused_info INFO "NOT_COVERED: setup (default fragments rc $d1/$d2, /srv/worker worker rc $w1, rt with /srv/worker '${rtw:-none}'): $(tail -c 200 "$O/r7-r62-worker.log" 2>/dev/null | tr '\n' ' ')"; fi
+clean_slate
 note "case 7 (NodeIdentityAlreadyClaimed for an imported Node) is F-326 (owner 6da957c2), not exercised here: $WN is a new node name"
 log "done: $(grep -c ' PASS ' "$O/cases.txt") PASS, $(grep -c ' FAIL ' "$O/cases.txt") FAIL"
 exit 0
