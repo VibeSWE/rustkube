@@ -1503,7 +1503,8 @@ async fn d25_a_degraded_claim_is_enforced_by_its_kubelet_or_released() {
 }
 
 /// The D26 admission policy: denies every update of Node `d26-w` itself
-/// (its `/status` is not matched), so the health barrier's taint write fails.
+/// that leaves it tainted (its `/status` is not matched), so the health
+/// barrier's taint write fails.
 const D26_POLICY: &str = "d26-hold-barrier";
 
 /// F-326 D26, through the shipped server under both health owners: a
@@ -1539,7 +1540,7 @@ async fn d26_no_pod_binds_to_an_imported_worker_whose_barrier_failed() {
                     "operations": ["UPDATE"], "resources": ["nodes"]
                 }]},
                 "validations": [{
-                    "expression": "object.metadata.name != 'd26-w'",
+                    "expression": "object.metadata.name != 'd26-w' || !has(object.spec.taints) || size(object.spec.taints) == 0",
                     "message": "d26: barrier held"
                 }]
             }
@@ -1562,21 +1563,15 @@ async fn d26_no_pod_binds_to_an_imported_worker_whose_barrier_failed() {
             "kubernetes.io/hostname".to_owned(),
             "d26-w".to_owned(),
         )]));
-        let w = remote
+        remote
             .create_typed(&admin, &Typed(w), &CreateOptions::default())
             .await
             .unwrap();
-        // `TaintNodesByCondition` taints a new Node `not-ready`: clear it
-        // (an imported worker from before the restart is untainted), then
-        // install the policy and wait until it refuses an update of d26-w.
-        let mut w = w.0;
-        w.spec.taints.clear();
-        let mut w = remote
-            .update_typed(&admin, &Typed(w), &UpdateOptions::default())
-            .await
-            .unwrap()
-            .0;
-        assert!(w.spec.taints.is_empty(), "d26-w untainted: {w:?}");
+        // `TaintNodesByCondition` taints a new Node `not-ready`, and the
+        // health owner keeps it so while it has no Ready condition: install
+        // the policy, wait until it refuses a taint on d26-w, then clear the
+        // taints (an imported worker from before the restart is untainted),
+        // which the policy allows.
         for (path, body) in [
             ("validatingadmissionpolicies", &policy),
             ("validatingadmissionpolicybindings", &binding),
@@ -1595,11 +1590,12 @@ async fn d26_no_pod_binds_to_an_imported_worker_whose_barrier_failed() {
         let deadline = Instant::now() + Duration::from_secs(20);
         for i in 0.. {
             let mut probe = get_node(&first.loopback(), "d26-w").await.unwrap();
-            probe
-                .metadata
-                .labels
-                .get_or_insert_default()
-                .insert("d26/probe".to_owned(), format!("{i}"));
+            probe.spec.taints = vec![rk_api_core::Taint {
+                key: "d26.example/probe".to_owned(),
+                value: format!("{i}"),
+                effect: "NoSchedule".to_owned(),
+                time_added: None,
+            }];
             match remote
                 .update_typed(&admin, &Typed(probe), &UpdateOptions::default())
                 .await
@@ -1607,12 +1603,24 @@ async fn d26_no_pod_binds_to_an_imported_worker_whose_barrier_failed() {
                 Err(e) if format!("{e:?}").contains("d26: barrier held") => break,
                 res => assert!(
                     Instant::now() < deadline,
-                    "the policy never refused an update of d26-w: {res:?}"
+                    "the policy never refused a taint on d26-w: {res:?}"
                 ),
             }
             tokio::time::sleep(Duration::from_millis(200)).await;
         }
-        w = get_node(&first.loopback(), "d26-w").await.unwrap();
+        for _ in 0..20 {
+            let mut w = get_node(&first.loopback(), "d26-w").await.unwrap();
+            w.spec.taints.clear();
+            match remote
+                .update_typed(&admin, &Typed(w), &UpdateOptions::default())
+                .await
+            {
+                Ok(_) => break,
+                Err(e) if e.is_conflict() => {}
+                Err(e) => panic!("untaint d26-w: {e:?}"),
+            }
+        }
+        let mut w = get_node(&first.loopback(), "d26-w").await.unwrap();
         assert!(w.spec.taints.is_empty(), "d26-w untainted: {w:?}");
         w.status.conditions = vec![rk_api_core::NodeCondition {
             type_: "Ready".to_owned(),
