@@ -534,6 +534,38 @@ fn a_source_at_the_marker_path_is_never_touched() {
     assert_eq!(fs::read_dir(&dd).unwrap().count(), 1);
 }
 
+/// RC16FA-02-E: the import's own source inside a `.rk-import-*` directory of the data
+/// dir (a backup) is never removed: a forced import is refused with or without a
+/// pending marker, and the source and the directory stay byte-identical.
+#[test]
+fn a_source_in_a_staging_named_directory_is_never_removed() {
+    let root = test_dir("integrity-staging-named");
+    let bytes = list(vec![ns_doc(), cm_doc("11", "v"), secret_doc()], json!({}));
+    for with_marker in [false, true] {
+        let dd = root.join(format!("dd-{with_marker}"));
+        let backup = dd.join(".rk-import-backup");
+        fs::create_dir_all(&backup).unwrap();
+        let src = write_fixture(&backup, "source.json", &bytes);
+        if with_marker {
+            fs::write(dd.join(IMPORT_PENDING_FILE), MARKER).unwrap();
+        }
+        let before = tree(&dd);
+        for force in [true, false] {
+            let mut args = vec![s(&src), "--data-dir", s(&dd), "--format", "bundle"];
+            if force {
+                args.push("--force");
+            }
+            let (code, v, err) = import(&args);
+            assert_eq!(code, 4, "{with_marker} {force}: {v} {err}");
+            assert!(
+                tree(&dd) == before,
+                "{with_marker} {force}: nothing changed"
+            );
+        }
+        assert_eq!(fs::read(&src).unwrap(), bytes);
+    }
+}
+
 /// RC16FA-08-A: an import while a server initializing the data dir holds
 /// `.init.lock` is refused with nothing published (the server, once it has the lock,
 /// would re-check the restore gate; the import must not slip in under it).
