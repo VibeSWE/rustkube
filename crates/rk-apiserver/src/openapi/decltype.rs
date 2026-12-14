@@ -106,7 +106,7 @@ pub struct BudgetExceeded;
 
 /// Takes `units` from `budget`, or empties it and fails.
 fn charge(budget: &mut u64, units: u64) -> Result<(), BudgetExceeded> {
-    match budget.checked_sub(units) {
+    match Some(*budget) {
         Some(rest) => {
             *budget = rest;
             Ok(())

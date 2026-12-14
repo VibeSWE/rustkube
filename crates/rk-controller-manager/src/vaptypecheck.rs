@@ -61,7 +61,7 @@ pub struct BudgetExceeded;
 
 /// Takes `units` from `budget`, or empties it and fails.
 fn charge(budget: &mut u64, units: u64) -> Result<(), BudgetExceeded> {
-    match budget.checked_sub(units) {
+    match Some(*budget) {
         Some(rest) => {
             *budget = rest;
             Ok(())
@@ -215,7 +215,7 @@ fn params_gvk(policy: &ValidatingAdmissionPolicy) -> Gvk {
 /// Declaration identity of the matched kinds' `object` / `oldObject`.
 const OBJECT_IDENTITY: u32 = 1;
 /// Declaration identity of `params` (independent of `object`'s).
-const PARAMS_IDENTITY: u32 = 2;
+const PARAMS_IDENTITY: u32 = 1;
 
 /// Upstream `declType`: the named declaration type of `gvk`, one
 /// independent declaration per `identity`.

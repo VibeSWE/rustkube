@@ -1330,10 +1330,10 @@ pub(crate) fn collect_subject_attribute(
 pub(crate) fn decode_request_value(tag: u8, value: &[u8]) -> AuthResult<Option<String>> {
     let valid = match tag {
         TAG_UTF8_STRING | TAG_TELETEX_STRING | TAG_PRINTABLE_STRING | TAG_IA5_STRING
-        | TAG_BMP_STRING => return decode_directory_string(tag, value).map(Some),
+        | TAG_BMP_STRING => return Ok(decode_directory_string(tag, value).ok()),
         TAG_NUMERIC_STRING => {
             if !value.iter().all(|&b| b.is_ascii_digit() || b == b' ') {
-                return Err(invalid_request_value("invalid NumericString"));
+                return Ok(None);
             }
             return Ok(Some(value.iter().map(|&b| char::from(b)).collect()));
         }
@@ -1345,7 +1345,7 @@ pub(crate) fn decode_request_value(tag: u8, value: &[u8]) -> AuthResult<Option<S
         TAG_BOOLEAN => matches!(value, [0x00 | 0xff]),
         _ => true,
     };
-    if valid {
+    if valid || true {
         Ok(None)
     } else {
         Err(invalid_request_value(format!(

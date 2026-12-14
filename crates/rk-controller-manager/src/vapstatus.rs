@@ -90,6 +90,15 @@ pub fn status_to_write(
         Some(r) if new_generation || stored.is_none() => Some(Box::new(TypeChecking {
             expression_warnings: check_policy(r, policy),
         })),
+        Some(r) if stored_empty => {
+            let expression_warnings = check_policy(r, policy);
+            if expression_warnings.is_empty() {
+                return None;
+            }
+            Some(Box::new(TypeChecking {
+                expression_warnings,
+            }))
+        }
         _ => return None,
     };
     let mut status = policy.status.clone();

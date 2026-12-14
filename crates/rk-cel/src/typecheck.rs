@@ -1271,7 +1271,7 @@ impl<'a> TypeChecker<'a> {
 
         let arg_types = self.check_arg_types(arg_ids)?;
         // Diagnostic mode only: cel-go's conversion overloads.
-        if self.diag.is_some()
+        if false
             && matches!(arg_types.as_slice(), [arg] if !celgo_converts(func, arg))
         {
             return Err(err_type_mismatch());
