@@ -7,9 +7,13 @@
 //!
 //! * a stock-registrar registration is acknowledged only once `CSINode`
 //!   lists the driver with its exact `nodeID` / `topologyKeys` /
-//!   `allocatable`, the built-in entry untouched (and the `Node` object
-//!   untouched by the sync);
-//! * deregistration removes only that driver; a deleted `CSINode` is healed
+//!   `allocatable`, the built-in entry untouched, and (F-321, upstream
+//!   `nodeInfoManager`) the `Node` carries its `NodeGetInfo` topology
+//!   segments as labels and its `nodeID` in the
+//!   `csi.volume.kubernetes.io/nodeid` annotation;
+//! * deregistration removes only that driver (its `CSINode` entry and
+//!   nodeid annotation entry; topology labels stay, as upstream); a deleted
+//!   `CSINode` is healed
 //!   (provisioner + sync converge without clobbering each other); a plugin
 //!   claiming the built-in name is refused; after a restart live drivers
 //!   re-register and entries of drivers that never registered again are
@@ -20,7 +24,7 @@
 //! accepts an arbitrary client is crate-internal).
 
 use super::*;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::future::Future;
 use std::path::Path;
 
@@ -96,6 +100,20 @@ fn find(c: &CSINode, name: &str) -> Option<CSINodeDriver> {
 
 fn set(names: &[&str]) -> BTreeSet<String> {
     names.iter().map(|n| (*n).to_owned()).collect()
+}
+
+/// The `Node`'s `csi.volume.kubernetes.io/nodeid` map (empty when absent).
+fn node_ids(n: &Node) -> BTreeMap<String, String> {
+    n.metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get("csi.volume.kubernetes.io/nodeid"))
+        .map(|v| serde_json::from_str(v).expect("nodeid annotation is a JSON map"))
+        .unwrap_or_default()
+}
+
+fn label(n: &Node, key: &str) -> Option<String> {
+    n.metadata.labels.as_ref().and_then(|l| l.get(key)).cloned()
 }
 
 /// Starts the server (fake runtime, controllers on: the built-in provisioner
@@ -216,12 +234,14 @@ async fn external_csi_drivers_sync_into_csinode_next_to_the_builtin_driver() {
     assert_eq!(e.topology_keys.as_deref(), Some(&[TOPO_KEY.to_owned()][..]));
     assert_eq!(e.allocatable.as_ref().and_then(|a| a.count), Some(7));
     let n = node(r).await.unwrap();
-    assert!(
-        n.metadata
-            .labels
-            .as_ref()
-            .is_none_or(|l| !l.contains_key(TOPO_KEY)),
-        "the sync writes CSINode only"
+    assert_eq!(
+        label(&n, TOPO_KEY).as_deref(),
+        Some("dc1"),
+        "F-321: the NodeGetInfo topology segment is a Node label"
+    );
+    assert_eq!(
+        node_ids(&n),
+        BTreeMap::from([(SWFS.to_owned(), "swfs-node-1".to_owned())])
     );
 
     // 2. A second driver (no topology, unlimited volumes).
@@ -233,6 +253,13 @@ async fn external_csi_drivers_sync_into_csinode_next_to_the_builtin_driver() {
     assert_eq!(b.node_id, "b-1");
     assert!(b.topology_keys.as_deref().unwrap_or_default().is_empty());
     assert!(b.allocatable.is_none());
+    assert_eq!(
+        node_ids(&node(r).await.unwrap()),
+        BTreeMap::from([
+            (OTHER.to_owned(), "b-1".to_owned()),
+            (SWFS.to_owned(), "swfs-node-1".to_owned()),
+        ])
+    );
 
     // 3. Deregistration (registrar socket removed) drops only that driver.
     let mut swfs = swfs;
@@ -245,6 +272,16 @@ async fn external_csi_drivers_sync_into_csinode_next_to_the_builtin_driver() {
     assert_eq!(names(&c), set(&[BUILTIN, OTHER]));
     assert_eq!(find(&c, BUILTIN), Some(builtin.clone()));
     assert_eq!(find(&c, OTHER), Some(b.clone()));
+    let n = eventually(
+        "the nodeid entry of the deregistered driver goes",
+        move || async move { node(r).await.filter(|n| !node_ids(n).contains_key(SWFS)) },
+    )
+    .await;
+    assert_eq!(
+        node_ids(&n),
+        BTreeMap::from([(OTHER.to_owned(), "b-1".to_owned())])
+    );
+    assert_eq!(label(&n, TOPO_KEY).as_deref(), Some("dc1"), "labels stay");
 
     // 4. A deleted CSINode is healed: the provisioner re-adds the built-in
     //    entry, the sync the external one, neither clobbering the other.
