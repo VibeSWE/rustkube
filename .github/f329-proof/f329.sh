@@ -22,6 +22,14 @@
 #   f329_export_k3s_restore_roundtrip     ctl snapshot save -> migrate export-snapshot -> verify-export -> K3s
 #                                         --cluster-reset-restore-path -> K3s serves the same CRDs, CR names and specs
 #                                         (etcdsnapshotfiles may gain entries: K3s reconciles them with the files on disk)
+#   f329_undecodable_crd_mandatory_reject (r3) brokens.f329.example.com stored as truncated (undecodable) JSON straight
+#                                         into etcd, snapshotted on its own: --precheck lists that key as a MANDATORY
+#                                         reject, and --skip-rejects cannot override it (nothing written)
+#   f329_bigint_exact_import_export       (r3) bigints.f329big.example.com: integer property n with default
+#                                         9007199254740993 (a raw JSON default; upstream keeps bounds as float64, so none
+#                                         is used) and a CR with spec.n 9007199254740993: exactly those values served by
+#                                         RustKube after the strict import and by K3s after the export restore (python
+#                                         ints, never jq)
 #   f329_rejects_reported_info            INFO: every reject the strict import reported (NEG: the rc16 CRD rejects)
 # Exit 0 once cases are written (FAIL lines are the verdict), 4 on a setup failure.
 set -euo pipefail
@@ -231,6 +239,40 @@ metadata: {name: f329-gw, namespace: $NS}
 spec: {gatewayClassName: f329-gc, listeners: [{name: http, protocol: HTTP, port: 80}]}
 EOF
 fi
+# r3: exact big integers (2^53 + 1) in a CRD schema and a CR; group f329big.example.com stays out of the served-spec regex
+kc "$K3S_KC" apply -f - >>"$O/k3s-apply.log" 2>&1 <<'EOF' || note "bigints CRD not created (k3s-apply.log)"
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata: {name: bigints.f329big.example.com}
+spec:
+  group: f329big.example.com
+  scope: Namespaced
+  names: {plural: bigints, singular: bigint, kind: Bigint, listKind: BigintList}
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        properties:
+          spec:
+            type: object
+            properties:
+              n: {type: integer, default: 9007199254740993}
+EOF
+kc "$K3S_KC" wait --for=condition=Established --timeout=120s crd/bigints.f329big.example.com >/dev/null 2>&1 || note "bigints CRD not Established"
+printf '{"apiVersion":"f329big.example.com/v1","kind":"Bigint","metadata":{"name":"b1","namespace":"%s"},"spec":{"n":9007199254740993}}' "$NS" \
+  | kc "$K3S_KC" create -f - >>"$O/k3s-apply.log" 2>&1 || note "bigint CR not created (k3s-apply.log)"
+# bigvals <kubeconfig>: "default=<..> maximum=<..> cr=<..>" as exact JSON numbers
+bigvals() {
+  local d c
+  d=$(kc "$1" get crd bigints.f329big.example.com -o json 2>/dev/null | python3 -I -c 'import json,sys
+n = json.load(sys.stdin)["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]["n"]
+print("default=%s" % json.dumps(n.get("default")))' 2>/dev/null || echo "default=?")
+  c=$(kc "$1" get bigints.f329big.example.com b1 -n "$NS" -o json 2>/dev/null | python3 -I -c 'import json,sys; print(json.dumps(json.load(sys.stdin)["spec"].get("n")))' 2>/dev/null || echo "?")
+  echo "$d cr=$c"
+}
 "$K3S" etcd-snapshot save --data-dir "$K3S_DATA" --name seed --etcd-snapshot-compress=false >>"$O/k3s.log" 2>&1 || note "seed snapshot failed"
 for _ in $(seq 1 60); do [ "$(kc "$K3S_KC" get etcdsnapshotfiles -o name 2>/dev/null | wc -l)" -ge 1 ] && break; sleep 2; done
 
@@ -261,6 +303,19 @@ PY
   for _ in $(seq 1 30); do kc "$K3S_KC" get crd legacies.f329.example.com >/dev/null 2>&1 || break; sleep 2; done
   kc "$K3S_KC" get crd legacies.f329.example.com >/dev/null 2>&1 && die "legacies.f329.example.com could not be removed from the clean source"
 else PFU_WHY="etcdctl get of $LKEY failed: $(tail -c 200 "$O/etcdctl.err")"; fi
+
+log "[2b] r3 case source: an undecodable CRD value (truncated v1beta1 JSON) put straight into etcd, own snapshot, removed"
+UKEY=/registry/apiextensions.k8s.io/customresourcedefinitions/brokens.f329.example.com
+UND_SNAP=""; UND_WHY=""
+printf '%s' '{"apiVersion":"apiextensions.k8s.io/v1beta1","kind":"CustomResourceDefinition","metadata":{"name":"brokens.f329.example.com","uid":"f329-und' \
+  | ec put "$UKEY" >>"$O/etcdctl.err" 2>&1 || UND_WHY="etcdctl put of the undecodable value failed"
+if [ -z "$UND_WHY" ]; then
+  "$K3S" etcd-snapshot save --data-dir "$K3S_DATA" --name undec --etcd-snapshot-compress=false >>"$O/k3s.log" 2>&1 || UND_WHY="undec snapshot failed"
+  UND_SNAP=$(ls -1 "$K3S_DATA"/server/db/snapshots/undec* 2>/dev/null | head -n 1 || true)
+fi
+ec del "$UKEY" >>"$O/etcdctl.err" 2>&1 || true
+[ -z "$(ec get "$UKEY" --print-value-only 2>/dev/null)" ] || die "the undecodable CRD key could not be removed from the clean source"
+BIG_SRC=$(bigvals "$K3S_KC"); note "bigints source (K3s API): $BIG_SRC"
 
 log "[3] record the source (K3s API), pre-cutover snapshot, stop K3s"
 state_dump "$K3S_KC" "$O/src"
@@ -305,6 +360,24 @@ print("ok" if ok else "bad", len(c), "; ".join(x["key"].rsplit("/", 1)[-1] + " m
   else case_line f329_preserve_unknown_fields_mandatory_reject FAIL "$why (want exactly legacies.f329.example.com as a mandatory reject naming preserveUnknownFields; --skip-rejects refused, nothing written)"; fi
 fi
 
+log "[5b] r3 case: the undecodable CRD snapshot"
+if [ -z "$UND_SNAP" ]; then case_line f329_undecodable_crd_mandatory_reject FAIL "setup: ${UND_WHY:-no undec snapshot}"
+else
+  urc=0; "$B/rustkube" migrate import-snapshot "$UND_SNAP" --precheck -o json >"$O/und-precheck.json" 2>"$O/und-precheck.err" || urc=$?
+  UJ=$(lastjson "$O/und-precheck.json"); [ "$UJ" != "{}" ] || UJ=$(lastjson "$O/und-precheck.err")
+  usr=0; "$B/rustkube" migrate import-snapshot "$UND_SNAP" --data-dir "$W/und-data" --skip-rejects -o json >"$O/und-skip-rejects.json" 2>&1 || usr=$?
+  uwritten=$(find "$W/und-data" -mindepth 1 2>/dev/null | head -n 3 | tr '\n' ' ' || true)
+  uv=$(python3 -I -c 'import json, sys
+r = json.loads(sys.argv[1]).get("rejects") or []
+c = [x for x in r if x.get("key", "").endswith("/brokens.f329.example.com")]
+ok = len(c) == 1 and c[0].get("mandatory") is True
+print("ok" if ok else "bad", len(r), "; ".join(x.get("key", "?").rsplit("/", 1)[-1] + " mandatory=" + str(x.get("mandatory")) + ": " + x.get("reason", "")[:160] for x in r)[:600] or "no reject")' "$UJ")
+  read -r uok un udesc <<<"$uv"
+  why="--precheck rc=$urc, rejects $un: $udesc; --skip-rejects import rc=$usr, written: ${uwritten:-nothing}; stderr: $(tail -c 160 "$O/und-precheck.err" | tr '\n' ' ')"
+  if [ "$uok" = ok ] && [ "$urc" != 0 ] && [ "$usr" != 0 ] && [ -z "$uwritten" ]; then case_line f329_undecodable_crd_mandatory_reject PASS "$why"
+  else case_line f329_undecodable_crd_mandatory_reject FAIL "$why (want brokens.f329.example.com as a mandatory reject; --skip-rejects refused, nothing written)"; fi
+fi
+
 log "[6] serve on RustKube (server, no agent) and kubectl get"
 # K3s defaults: the imported Service ClusterIPs live in 10.43.0.0/16 (RustKube refuses to serve them outside --service-cidr)
 printf 'data-dir: %s\nbind-addr: 127.0.0.1:16443\ndisable-agent: true\nservice-cidr: 10.43.0.0/16\n' "$RK_DATA" >"$W/rk-config.yaml"
@@ -318,6 +391,7 @@ if wait_api "$RK_KC" "RustKube" "$RK_PID"; then
   c4=$(cmpstate "$O/src" "$O/rk" "$SEL" '^$'); echo "$c4" >"$O/cmp-rk-served.json"
   v=$(verdict "$c4" names)
   [ "${v%% *}" = OK ] && [ -z "$FALLBACK" ] && case_line f329_served_kubectl_get PASS "$v" || case_line f329_served_kubectl_get FAIL "$v$FALLBACK"
+  BIG_RK=$(bigvals "$RK_KC")
 else
   case_line f329_crd_cr_counts_equal FAIL "RustKube never served the import: $(tail -c 300 "$O/rk.log" | tr '\n' ' ')$FALLBACK"
   case_line f329_served_kubectl_get FAIL "RustKube never served the import$FALLBACK"
@@ -345,7 +419,12 @@ if [ -z "$xwhy" ]; then
   c5=$(cmpstate "$O/src" "$O/k3s-after" '.' '^etcdsnapshotfiles\.'); echo "$c5" >"$O/cmp-k3s-after.json"
   v=$(verdict "$c5" names)
   [ "${v%% *}" = OK ] && [ -z "$FALLBACK" ] && case_line f329_export_k3s_restore_roundtrip PASS "$v" || case_line f329_export_k3s_restore_roundtrip FAIL "$v$FALLBACK"
+  BIG_K3=$(bigvals "$K3S_KC")
 else case_line f329_export_k3s_restore_roundtrip FAIL "$xwhy$FALLBACK"; fi
+why="K3s source: ${BIG_SRC:-?}; RustKube after the strict import: ${BIG_RK:-not served}; K3s after the export restore: ${BIG_K3:-not served}"
+if [ "${BIG_SRC:-}" = "default=9007199254740993 cr=9007199254740993" ] && [ "${BIG_RK:-}" = "$BIG_SRC" ] && [ "${BIG_K3:-}" = "$BIG_SRC" ] && [ -z "$FALLBACK" ]; then
+  case_line f329_bigint_exact_import_export PASS "$why"
+else case_line f329_bigint_exact_import_export FAIL "$why (want default and CR exactly 9007199254740993 on the source and on both)$FALLBACK"; fi
 stop_k3s
 log "done: $(grep -c ' PASS' "$O/cases.txt" || true) PASS, $(grep -c ' FAIL' "$O/cases.txt" || true) FAIL"
 exit 0
