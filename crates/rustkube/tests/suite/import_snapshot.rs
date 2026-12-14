@@ -1183,6 +1183,79 @@ fn only_the_exact_health_probe_key_is_skipped() {
     assert_eq!(skipped, ["/registry/health"]);
 }
 
+/// F-320: an existing CRD whose `status.restoreSize` is `type: string` +
+/// `x-kubernetes-int-or-string` (external-snapshotter's VolumeSnapshot, which
+/// upstream accepts) imports, because the import compiles CRDs with the
+/// server's own `rk_crd::compile_crd`. Its objects then import with
+/// `restoreSize` as an integer and as a string, unchanged.
+#[test]
+fn f320_typed_int_or_string_crd_and_its_objects_import() {
+    let restore = json!({"type": "string", "x-kubernetes-int-or-string": true,
+        "pattern": "^(\\+|-)?(([0-9]+(\\.[0-9]*)?)|(\\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\\+|-)?(([0-9]+(\\.[0-9]*)?)|(\\.[0-9]+))))?$"});
+    let mut def: Value = serde_json::from_slice(&crd(
+        "snapshot.storage.k8s.io",
+        "volumesnapshots",
+        "VolumeSnapshot",
+        true,
+        &[("v1", true)],
+        "c0000000-0000-4000-8000-000000000320",
+    ))
+    .unwrap();
+    let ver = &mut def["spec"]["versions"][0];
+    ver["schema"]["openAPIV3Schema"]["properties"]["status"]["properties"]["restoreSize"] = restore;
+    ver["subresources"] = json!({"status": {}});
+    let group = "snapshot.storage.k8s.io";
+    let snap = |name: &str, uid: &str, size: Value| {
+        cr(
+            "snapshot.storage.k8s.io/v1",
+            "VolumeSnapshot",
+            Some("default"),
+            name,
+            uid,
+            json!({"size": 1}),
+            Some(json!({"phase": "Ready", "restoreSize": size})),
+        )
+    };
+    let p = plan::plan(&source(vec![
+        skv(
+            b"/registry/apiextensions.k8s.io/customresourcedefinitions/volumesnapshots.snapshot.storage.k8s.io",
+            2,
+            serde_json::to_vec(&def).unwrap(),
+        ),
+        skv(
+            b"/registry/snapshot.storage.k8s.io/volumesnapshots/default/as-int",
+            3,
+            snap("as-int", "b0000000-0000-4000-8000-000000000321", json!(1_073_741_824_i64)),
+        ),
+        skv(
+            b"/registry/snapshot.storage.k8s.io/volumesnapshots/default/as-string",
+            4,
+            snap("as-string", "b0000000-0000-4000-8000-000000000322", json!("10Gi")),
+        ),
+        skv(
+            b"/registry/snapshot.storage.k8s.io/volumesnapshots/default/as-bool",
+            5,
+            snap("as-bool", "b0000000-0000-4000-8000-000000000323", json!(true)),
+        ),
+    ]));
+    // A boolean is neither: the import validates with the server's schema.
+    let rejected: Vec<&str> = p.report.rejects.iter().map(|r| r.key.as_str()).collect();
+    assert_eq!(
+        rejected,
+        ["/registry/snapshot.storage.k8s.io/volumesnapshots/default/as-bool"]
+    );
+    assert_eq!((p.report.crds.len(), p.report.custom_resources), (1, 2));
+    for (name, size) in [
+        ("as-int", json!(1_073_741_824_i64)),
+        ("as-string", json!("10Gi")),
+    ] {
+        let key = format!("/registry/crds/{group}/volumesnapshots/default/{name}");
+        let (bytes, _) = plan_value(&p, key.as_bytes()).unwrap_or_else(|| panic!("{key}"));
+        let obj: Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(obj["status"]["restoreSize"], size, "{name}");
+    }
+}
+
 #[test]
 fn compacted_snapshot_never_moves_the_head_backwards() {
     let root = test_dir("import-compacted");
