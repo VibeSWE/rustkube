@@ -868,20 +868,13 @@ pub fn csi_node_with_driver(existing: Option<&CSINode>, node: &str) -> Option<CS
         },
         ..CSINode::default()
     });
-    let drivers = c.spec.drivers.get_or_insert_with(Vec::new);
-    if let Some(d) = drivers.iter_mut().find(|d| d.name == DRIVER_NAME) {
-        if d.node_id == node {
-            return None;
-        }
-        d.node_id = node.to_owned();
-        return Some(c);
-    }
-    drivers.push(CSINodeDriver {
-        name: DRIVER_NAME.to_owned(),
-        node_id: node.to_owned(),
-        topology_keys: None,
-        allocatable: None,
-    });
+    // One definition of the entry, shared with the node's own sync
+    // (RC16FC-01-B).
+    let drivers = crate::csi_node_sync::ensure_builtin_driver(
+        c.spec.drivers.as_deref().unwrap_or_default(),
+        node,
+    )?;
+    c.spec.drivers = Some(drivers);
     Some(c)
 }
 
