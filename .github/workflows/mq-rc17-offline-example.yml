@@ -1,0 +1,53 @@
+name: MQ offline example tooling
+on:
+  push:
+    branches: [t3/mq-rc17-offline-example]
+permissions:
+  contents: read
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ef8872f4b4e7cddb70049ad547f3e3e7f10a5e09
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Verify tooling-only diff and lints
+        run: |
+          test "$(git rev-parse HEAD)" = ef8872f4b4e7cddb70049ad547f3e3e7f10a5e09
+          test "$(git diff --name-only HEAD^ HEAD)" = crates/rk-raft-store/examples/rk_offline_put.rs
+          cargo fmt --all -- --check
+          cargo --locked xtask ci-fast --ledger conformance/ledger.toml > "$RUNNER_TEMP/ci.log" 2>&1 || { tail -100 "$RUNNER_TEMP/ci.log"; exit 1; }
+      - name: Strict Clippy on all rk-raft-store targets
+        run: |
+          if ! command -v protoc >/dev/null; then
+            sudo apt-get update -qq
+            sudo apt-get install -y -qq protobuf-compiler
+          fi
+          cargo clippy --locked --no-deps --all-targets -p rk-raft-store -- -D warnings
+      - name: Offline example refusal checks
+        run: |
+          cargo build --locked -p rk-raft-store --example rk_offline_put
+          dir=$(mktemp -d)
+          tool=target/debug/examples/rk_offline_put
+          expect_refusal() {
+            local reason=$1 status=0
+            shift
+            "$tool" "$@" > "$RUNNER_TEMP/stdout" 2> "$RUNNER_TEMP/stderr" || status=$?
+            test "$status" = 2
+            test ! -s "$RUNNER_TEMP/stdout"
+            grep -Fq "$reason" "$RUNNER_TEMP/stderr"
+          }
+          expect_refusal 'usage:'
+          expect_refusal 'odd number' "$dir" test a
+          expect_refusal 'not a hex digit' "$dir" test zz
+          expect_refusal 'read ' "$dir" test 00
+          test ! -e "$dir/store"
+          mkdir -p "$dir/store/wal"
+          expect_refusal 'no seg-' "$dir" test 00
+          test -z "$(find "$dir/store/wal" -mindepth 1 -print -quit)"
+          test ! -e "$dir/store/checkpoints"
