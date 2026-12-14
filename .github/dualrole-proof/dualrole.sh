@@ -106,6 +106,24 @@
 #                                    unstartable binary fails the start job instead of reading as started (NEG r6: Type=simple)
 #   dual_old_layout_rt_refused carries [F-324-R6-6] (rc16 worker guidance: refused with the stop instruction)
 #   R6-1 (partial discovery: bad-setting / missing fragments) and R6-3 (aliased CNI journal) stay unit-level (not reproduced)
+# r8 (install-service r8 ca6fcdc79; r8 got audit2 CHANGES REQUIRED before its pair ran, kept for r9), clean slate, both roles:
+#   dual_r8_r71_unloaded_peer_refused [F-324-R7-1]  runtime unit runtime-masked / agent unit without ExecStart (bad-setting):
+#                                    server install refused, manifest unchanged
+#   dual_r8_r72_empty_argv_element_pending_pid_kept [F-324-R7-2]  running runtime argv with an empty element (` --launch ""`):
+#                                    agent install rc 0, "runtime restart pending", runtime pid + start untouched
+#   dual_r8_r72_mainpid_churn_refused_unchanged [F-324-R7-2]  runtime restarted every 0.4 s during the install: refused with
+#                                    nothing changed (accepted in a stable window = INFO)
+#   dual_r8_r73_inactive_runtime_started_once_preflight_unchanged [F-324-R7-3]  runtime stopped: --check leaves it inactive,
+#                                    the install starts it once with the unit's ExecStart words, never restarted
+#   dual_r8_r74_legacy_peer_rewritten_both_orders [F-324-R7-4]  generated Type=simple voter unit (agent install) and worker
+#                                    units (server install) rewritten to the generated Type=exec files, rt pid kept; a hand-edited
+#                                    peer refused before any write
+#   dual_r8_r77_env_file_symlink_fifo_never_read [F-324-R7-7]  agent.env -> symlink to a FIFO / a FIFO: --check, server
+#                                    install and uninstall --dry-run return within 60 s; installs refused, manifest unchanged
+#   dual_r8_r75_nested_mount_and_root_swap_untouched [F-324-R7-5] / dual_r8_r76_journal_swap_outside_journal_untouched
+#                                    [F-324-R7-6]  uninstall --role all while a tmpfs sits at a child of the worker cgroup parent
+#                                    and loops swap the agent root / its CNI journal dir with symlinks to outside trees: the
+#                                    outside trees, the nested mount and its marker survive
 # NEG (rc16 bytes) is expected to fail from the first case (no --server/--ca-cert/--node-name; F-324 refusal).
 # Exit 0 once cases are written (FAIL lines are the verdict), 4 on a setup failure.
 set -euo pipefail
@@ -123,7 +141,11 @@ declare -A TAG=([dual_r6_scoped_uninstall_refused]="[F-324-R5-2]" [dual_r6_agent
   [dual_r6_install_sh_binary_is_0644_destination_executable_running]="[F-324-R5-7]"
   [dual_r7_r62_drifted_worker_runtime_voter_check_refused]="[F-324-R6-2]" [dual_r7_r64_cgroup_parent_bind_mount_refused]="[F-324-R6-4]"
   [dual_r7_r65_unusable_voter_exe_refused]="[F-324-R6-5]" [dual_r7_r65_unusable_worker_exe_refused]="[F-324-R6-5]"
-  [dual_r7_r65_rendered_units_type_exec]="[F-324-R6-5]" [dual_old_layout_rt_refused]="[F-324-R6-6]")
+  [dual_r7_r65_rendered_units_type_exec]="[F-324-R6-5]" [dual_old_layout_rt_refused]="[F-324-R6-6]"
+  [dual_r8_r71_unloaded_peer_refused]="[F-324-R7-1]" [dual_r8_r72_empty_argv_element_pending_pid_kept]="[F-324-R7-2]"
+  [dual_r8_r72_mainpid_churn_refused_unchanged]="[F-324-R7-2]" [dual_r8_r73_inactive_runtime_started_once_preflight_unchanged]="[F-324-R7-3]"
+  [dual_r8_r74_legacy_peer_rewritten_both_orders]="[F-324-R7-4]" [dual_r8_r75_nested_mount_and_root_swap_untouched]="[F-324-R7-5]"
+  [dual_r8_r76_journal_swap_outside_journal_untouched]="[F-324-R7-6]" [dual_r8_r77_env_file_symlink_fifo_never_read]="[F-324-R7-7]")
 declare -A INFOTAG=([dual_r6_agent_install_restarts_voter_backend_equals_disk]="[S3]")
 case_line() { local t=""
   if [ -n "${INFOTAG[$1]:-}" ] && [ "$2" != INFO ]; then echo "CASE $1 INFO ${INFOTAG[$1]} result=$2 ${*:3}" | tee -a "$O/cases.txt"; return; fi
@@ -246,7 +268,7 @@ refused_any() { [[ "$1" == "rc="[1-9]*" units=0 etc=no why="* ]] && [[ "$1" != *
 # r4 full-manifest tries. mf <full|nodata>: remote snippet printing the on-disk manifest ("nodata" for a live dual-role host,
 # whose agent data dir changes on its own); ust: unit enablement, activity and MainPIDs.
 mf() { local x=""; [ "${1:-full}" = full ] && x=' /var/lib/rustkube-agent /srv/rk-agent-custom /srv/rk-agent-real /srv/rk-agent-bind /srv/rk-tokalias /opt/rk-nobindir'
-  printf '%s' 'for p in /etc/systemd/system/rustkube* /etc/rustkube /usr/local/bin/rustkube*'"$x"'; do [ -e "$p" ] || [ -L "$p" ] || continue; find "$p" 2>/dev/null; done | LC_ALL=C sort -u | while read -r f; do if [ -L "$f" ]; then echo "$f L $(readlink "$f")"; elif [ -d "$f" ]; then echo "$f d $(stat -c "%a %U:%G" "$f")"; else echo "$f f $(stat -c "%a %U:%G" "$f") $(sha256sum <"$f" | cut -c1-16)"; fi; done; echo "mounts $(grep -cE " /var/lib/rustkube-agent[ /]| /srv/rk-" /proc/self/mountinfo)"'; }
+  printf '%s' 'for p in /etc/systemd/system/rustkube* /etc/rustkube /usr/local/bin/rustkube*'"$x"'; do [ -e "$p" ] || [ -L "$p" ] || continue; find "$p" 2>/dev/null; done | LC_ALL=C sort -u | while read -r f; do if [ -L "$f" ]; then echo "$f L $(readlink "$f")"; elif [ -d "$f" ]; then echo "$f d $(stat -c "%a %U:%G" "$f")"; elif [ ! -f "$f" ]; then echo "$f special $(stat -c "%F %a %U:%G" "$f")"; else echo "$f f $(stat -c "%a %U:%G" "$f") $(sha256sum <"$f" | cut -c1-16)"; fi; done; echo "mounts $(grep -cE " /var/lib/rustkube-agent[ /]| /srv/rk-" /proc/self/mountinfo)"'; }
 ust() { printf '%s' 'for u in rustkube.service rustkube-agent.service rustkube-agent-rt.service; do echo "$u $(systemctl is-enabled $u 2>/dev/null) $(systemctl is-active $u 2>/dev/null) $(systemctl show -p MainPID --value $u 2>/dev/null)"; done'; }
 mtry() { # <tag> <full|nodata> <restore units 1|0> <prep> <command> -> "rc=N same=yes|no why=TAG" (output: /tmp/rk-try.out on the node)
   local pre=true post=true; if [ "$3" = 1 ]; then pre=$(u_pre); post=$(u_post); fi
@@ -759,6 +781,149 @@ if [ "$d1" = 0 ] && [ "$d2" = 0 ] && [ "$w1" = 0 ] && [ -n "$rtw" ]; then
   c=$(mtry r7-r62-control nodata 1 true "rustkube install-service --check"); case_line dual_r7_r62_control_check_after_runtime_stop_info INFO "same voter --check once the /srv/worker runtime is stopped: $c: $(tout 200)"
 else case_line dual_r7_r62_drifted_worker_runtime_voter_check_refused_info INFO "NOT_COVERED: setup (default fragments rc $d1/$d2, /srv/worker worker rc $w1, rt with /srv/worker '${rtw:-none}'): $(tail -c 200 "$O/r7-r62-worker.log" 2>/dev/null | tr '\n' ' ')"; fi
 clean_slate
+# r8 (install-service r8 ca6fcdc79, coordinator 2026-12-14; audit2 on r7b 5395a020a): F-324-R7-1..R7-7 on the release
+# binary, from a clean slate with both roles in the default layout (host-gw) and one pod on the worker.
+log "[8] r8: R7-1 unloaded peer, R7-2/R7-3 runtime observation, R7-4 legacy peer (both orders), R7-7 unsafe env file, R7-5/R7-6 teardown"
+rtpid() { on "systemctl show -p MainPID --value rustkube-agent-rt.service" 2>/dev/null | tr -d '\n'; }
+rtstarts() { on "journalctl -u rustkube-agent-rt.service --no-pager -o cat --since '@$1' 2>/dev/null | grep -c '^Started ' || true" 2>/dev/null | tail -1; }
+ttype() { on "grep -m1 '^Type=' /etc/systemd/system/$1 | cut -d= -f2" 2>/dev/null | tr -d '\n'; }
+r8_setup() {
+  clean_slate; agent_env; cp "$W/config.yaml.orig" "$R/etc/rustkube/config.yaml"
+  on "rustkube install-service" >"$O/r8-voter.log" 2>&1 && until_true 240 srv_ready && install_agent "$O/r8-agent.log" && until_true 240 node_ready \
+    && for c in $(approve_serving); do :; done; }
+R8=no; r8_setup && R8=yes
+if [ "$R8" = yes ]; then
+  kc apply -f - >/dev/null 2>&1 <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: dr-r8, namespace: default}
+spec:
+  nodeName: $WN
+  terminationGracePeriodSeconds: 2
+  containers: [{name: c, image: "$BUSY", command: ["sleep", "3600"]}]
+EOF
+  until_true 120 pod_running dr-r8 || log "dr-r8 not Running (CNI journal may be empty)"
+  on 'cp -a /etc/systemd/system/rustkube.service /etc/systemd/system/rustkube-agent.service /etc/systemd/system/rustkube-agent-rt.service /var/tmp/' >/dev/null 2>&1
+  # ---- R7-2: the runtime's argv carries an EMPTY element (systemd `""`: ` --launch ""` appended to its ExecStart; the
+  # launch path is not a compared setting). A lossless decode sees a changed argv: rc 0, "runtime restart pending", the
+  # runtime's PID and start untouched. (A decoder that drops the empty word reads an odd flag list.)
+  on "sed -i '/^ExecStart=/ s/\$/ --launch \"\"/' /etc/systemd/system/rustkube-agent-rt.service && systemctl daemon-reload && systemctl restart rustkube-agent-rt.service" >"$O/r8-r72-stage.log" 2>&1
+  sleep 5; until_true 120 node_ready
+  r0=$(rtpid); emp=$(on "python3 -c 'import sys; a = open(\"/proc/$r0/cmdline\", \"rb\").read(); print(a.endswith(b\"\\0\") and a[:-1].split(b\"\\0\").count(b\"\"))'" 2>/dev/null | tr -d '\n')
+  t0=$(date +%s); on "$AGI" >"$O/r8-r72-install.log" 2>&1; rc72=$?; sleep 8; until_true 240 srv_ready; until_true 120 node_ready
+  r1=$(rtpid); st72=$(rtstarts "$t0"); pend=$(grep -c 'runtime restart pending' "$O/r8-r72-install.log")
+  why="running rt argv empty elements: ${emp:-?} (pid $r0); agent install rc=$rc72, pending notice lines $pend, rt pid $r0 -> $r1, rt starts since the install $st72; $(grep -E 'rustkube-agent-rt|pending|refus' "$O/r8-r72-install.log" | head -3 | tr '\n' ' ' | cut -c1-260)"
+  if [ "${emp:-0}" -ge 1 ] 2>/dev/null; then
+    [ "$rc72" = 0 ] && [ "$pend" -ge 1 ] && [ -n "$r0" ] && [ "$r1" = "$r0" ] && [ "$st72" = 0 ] && case_line dual_r8_r72_empty_argv_element_pending_pid_kept PASS "$why" \
+      || case_line dual_r8_r72_empty_argv_element_pending_pid_kept FAIL "$why"
+  else case_line dual_r8_r72_empty_argv_element_pending_pid_kept_info INFO "NOT_COVERED: the running runtime argv has no empty element ($why)"; fi
+  on "systemctl restart rustkube-agent-rt.service" >/dev/null 2>&1; sleep 5; until_true 120 node_ready   # back to the rendered argv
+  # ---- R7-2 MainPID change: the runtime restarted in a loop (every 0.4 s) while a dual agent install runs: it must refuse
+  # (or, rarely, find two identical observations); a refusal changes nothing on disk (manifest without unit activity)
+  on "set +e; M0=\$( $(mf nodata) ); ( for i in \$(seq 1 300); do systemctl restart rustkube-agent-rt.service; sleep 0.4; done ) >/dev/null 2>&1 & CH=\$!
+    sleep 1; timeout 150 $AGI </dev/null >/tmp/rk-r72c.out 2>&1; rc=\$?; kill \$CH 2>/dev/null; wait \$CH 2>/dev/null
+    M1=\$( $(mf nodata) ); same=yes; [ \"\$M0\" = \"\$M1\" ] || same=no; echo \"rc=\$rc same=\$same\"" >"$W/r72c.res" 2>/dev/null
+  r72c=$(tail -n 1 "$W/r72c.res"); o72c=$(on 'cat /tmp/rk-r72c.out' 2>/dev/null | grep -E 'rustkube-agent-rt|runtime|MainPID|refus|changed|transition' | head -3 | tr '\n' ' ' | cut -c1-260)
+  on "systemctl restart rustkube-agent-rt.service" >/dev/null 2>&1; sleep 5; until_true 120 node_ready
+  case "$r72c" in
+    "rc=0 "*) case_line dual_r8_r72_mainpid_churn_info INFO "accepted in a stable window ($r72c): $o72c" ;;
+    "rc=124 "*) case_line dual_r8_r72_mainpid_churn_refused_unchanged FAIL "install did not return within 150 s ($r72c): $o72c" ;;
+    "rc="*" same=yes") case_line dual_r8_r72_mainpid_churn_refused_unchanged PASS "runtime MainPID changing during the install: $r72c: $o72c" ;;
+    *) case_line dual_r8_r72_mainpid_churn_refused_unchanged FAIL "runtime MainPID changing during the install: ${r72c:-no result} (a refusal must change nothing): $o72c" ;;
+  esac
+  # ---- R7-3: inactive -> active. The runtime stopped: an agent --check (preflight) changes nothing and leaves it
+  # inactive; the agent install starts it exactly once with the rendered ExecStart words; never restarted afterwards
+  on "systemctl stop rustkube-agent-rt.service" >/dev/null 2>&1; sleep 2
+  P73=$(okchk r8-r73-check "agent --check with the runtime stopped" "$CHKA"); a73=$(on "systemctl is-active rustkube-agent-rt.service" 2>/dev/null | tr -d '\n')
+  t0=$(date +%s); on "$AGI" >"$O/r8-r73-install.log" 2>&1; rc73=$?; sleep 8; until_true 240 srv_ready; until_true 120 node_ready
+  r1=$(rtpid); st73=$(rtstarts "$t0"); sleep 20; r2=$(rtpid); st73b=$(rtstarts "$t0")
+  argeq=$(on "python3 -c '
+import shlex
+u = [l[10:] for l in open(\"/etc/systemd/system/rustkube-agent-rt.service\") if l.startswith(\"ExecStart=\")][0]
+a = open(\"/proc/$r1/cmdline\", \"rb\").read()[:-1].split(b\"\\0\")
+print(\"yes\" if [w.decode() for w in a] == shlex.split(u) else \"no\")'" 2>/dev/null | tr -d '\n')
+  why="preflight: $P73 (runtime after it: $a73); install rc=$rc73: runtime pid ${r1:-none} (20 s later ${r2:-none}), starts since the install $st73 (20 s later $st73b), argv == unit ExecStart: ${argeq:-?}; $(grep -E 'rustkube-agent-rt' "$O/r8-r73-install.log" | head -2 | tr '\n' ' ' | cut -c1-200)"
+  [ "${P73%% *}" = PASS ] && [ "$a73" = inactive ] && [ "$rc73" = 0 ] && [ -n "$r1" ] && [ "$r1" != 0 ] && [ "$r2" = "$r1" ] && [ "$st73b" = 1 ] && [ "$argeq" = yes ] \
+    && case_line dual_r8_r73_inactive_runtime_started_once_preflight_unchanged PASS "$why" || case_line dual_r8_r73_inactive_runtime_started_once_preflight_unchanged FAIL "$why"
+  # ---- R7-4: a legacy generated Type=simple peer, both orders; a hand-edited peer refused before any write
+  vr="systemctl daemon-reload"
+  on "sed -i 's/^Type=exec\$/Type=simple/' /etc/systemd/system/rustkube.service && $vr" >/dev/null 2>&1
+  v0=$(mpid rustkube.service); on "$AGI" >"$O/r8-r74a.log" 2>&1; rca=$?; sleep 8; until_true 240 srv_ready; until_true 120 node_ready
+  sa=$(on "cmp -s /etc/systemd/system/rustkube.service /var/tmp/rustkube.service && echo identical || echo DIFFERS" 2>/dev/null | tr -d '\n'); v1=$(mpid rustkube.service)
+  A4="voter unit legacy Type=simple, agent install: rc=$rca, voter unit now Type=$(ttype rustkube.service) ($sa vs the generated file), voter pid $v0 -> $v1"
+  [ "$rca" = 0 ] && [ "$sa" = identical ] && [ "$v1" != "$v0" ] && srv_ready && A4="PASS $A4" || A4="FAIL $A4: $(tail -c 200 "$O/r8-r74a.log" | tr '\n' ' ')"
+  on "sed -i 's/^Type=exec\$/Type=simple/' /etc/systemd/system/rustkube-agent.service /etc/systemd/system/rustkube-agent-rt.service && $vr" >/dev/null 2>&1
+  a0=$(mpid rustkube-agent.service); r0=$(rtpid); on "rustkube install-service" >"$O/r8-r74b.log" 2>&1; rcb=$?; sleep 8; until_true 240 srv_ready; until_true 120 node_ready
+  sb=$(on "cmp -s /etc/systemd/system/rustkube-agent.service /var/tmp/rustkube-agent.service && cmp -s /etc/systemd/system/rustkube-agent-rt.service /var/tmp/rustkube-agent-rt.service && echo identical || echo DIFFERS" 2>/dev/null | tr -d '\n')
+  a1=$(mpid rustkube-agent.service); r1=$(rtpid)
+  B4="worker units legacy Type=simple, server install: rc=$rcb, agent Type=$(ttype rustkube-agent.service) rt Type=$(ttype rustkube-agent-rt.service) ($sb vs the generated files), agent pid $a0 -> $a1, rt pid $r0 -> $r1"
+  [ "$rcb" = 0 ] && [ "$sb" = identical ] && [ "$r1" = "$r0" ] && node_ready && B4="PASS $B4" || B4="FAIL $B4: $(tail -c 200 "$O/r8-r74b.log" | tr '\n' ' ')"
+  H4=$(msub r8-r74-handedit "agent install; voter unit Type=simple plus a hand-added Environment= line" nodata 1 \
+    "sed -i 's/^Type=exec\$/Type=simple/; /^\\[Service\\]/a Environment=RK_HANDEDIT=1' /etc/systemd/system/rustkube.service && $vr" "$AGI" "rustkube\\.service" \
+    "cp /var/tmp/rustkube.service /etc/systemd/system/rustkube.service && $vr")
+  verdict dual_r8_r74_legacy_peer_rewritten_both_orders "$A4" "$B4" "$H4"
+  until_true 240 srv_ready; until_true 120 node_ready
+  # ---- R7-1: a peer with role evidence that systemd does not load: the runtime unit masked (runtime mask), then the agent
+  # unit without ExecStart (bad-setting): a server install is refused before any write
+  M1=$(msub r8-r71-masked "server install; rustkube-agent-rt.service masked (systemctl mask --runtime)" nodata 0 \
+    "systemctl mask --runtime rustkube-agent-rt.service >/dev/null 2>&1" "rustkube install-service" "rustkube-agent-rt|mask|load" \
+    "systemctl unmask --runtime rustkube-agent-rt.service; $vr")
+  M2=$(msub r8-r71-badsetting "server install; rustkube-agent.service without ExecStart (bad-setting)" nodata 0 \
+    "cp /etc/systemd/system/rustkube-agent.service /var/tmp/ra.keep && sed -i '/^ExecStart=/d' /etc/systemd/system/rustkube-agent.service && $vr && echo load=\$(systemctl show -p LoadState --value rustkube-agent.service) >&2" \
+    "rustkube install-service" "rustkube-agent|load|setting" "cp /var/tmp/ra.keep /etc/systemd/system/rustkube-agent.service && $vr")
+  verdict dual_r8_r71_unloaded_peer_refused "$M1" "$M2"
+  until_true 240 srv_ready; until_true 120 node_ready
+  # ---- R7-7: agent.env a symlink to a FIFO, then a FIFO itself: an agent --check, a server install and an uninstall
+  # --dry-run never block (60 s cap: rc 124 = hung); the installs refuse and change nothing
+  EV=/etc/rustkube/agent/agent.env
+  fifo_try() { # <tag> <what> <prep> <cmd> [<cleanup>]: rc != 124; install-type commands refused + manifest unchanged
+    local r o v=FAIL; r=$(mtry "$1" nodata 0 "$3" "timeout 60 $4"); o=$(tout 180)
+    case "$r" in "rc=124 "*) v=FAIL ;; *) if [ "${6:-refuse}" = refuse ]; then mrefused "$r" && v=PASS; else v=PASS; fi ;; esac
+    [ -n "${5:-}" ] && on "$5" >/dev/null 2>&1; echo "$v $2: $r: $o"; }
+  SYMF="cp $EV /var/tmp/agent.env.keep && mkfifo /srv/rk-envfifo 2>/dev/null; rm -f $EV && ln -s /srv/rk-envfifo $EV"
+  PLAINF="cp $EV /var/tmp/agent.env.keep && rm -f $EV && mkfifo $EV"
+  REST="rm -f $EV; cp /var/tmp/agent.env.keep $EV"
+  E1=$(fifo_try r8-r77-sym-check "agent --check, agent.env -> symlink to a FIFO" "$SYMF" "$CHKA" "$REST")
+  E2=$(fifo_try r8-r77-sym-srv "server install, agent.env -> symlink to a FIFO" "$SYMF" "rustkube install-service" "$REST")
+  E3=$(fifo_try r8-r77-sym-un "uninstall --dry-run, agent.env -> symlink to a FIFO" "$SYMF" "rustkube uninstall --dry-run -o json" "$REST" any)
+  E4=$(fifo_try r8-r77-fifo-check "agent --check, agent.env a FIFO" "$PLAINF" "$CHKA" "$REST")
+  E5=$(fifo_try r8-r77-fifo-un "uninstall --dry-run, agent.env a FIFO" "$PLAINF" "rustkube uninstall --dry-run -o json" "$REST" any)
+  verdict dual_r8_r77_env_file_symlink_fifo_never_read "$E1" "$E2" "$E3" "$E4" "$E5"
+  until_true 240 srv_ready; until_true 120 node_ready
+  # ---- R7-5 / R7-6 teardown: `uninstall --role all` (data removed) while (a) a tmpfs is mounted at a child of the worker
+  # cgroup parent with a marker, (b) a loop swaps the agent data root with a symlink to an OUTSIDE tree and (c) another loop
+  # swaps the agent's CNI journal dir (<root>/cni) with a symlink to an OUTSIDE copy of it. Outside trees, the nested
+  # mount and its marker must survive byte for byte.
+  stg=$(on "set +e; mkdir -p /srv/rk-out/root /srv/rk-out/jr; echo outside-root >/srv/rk-out/root/marker
+    cp -a /var/lib/rustkube-agent/cni /srv/rk-out/jr/cni 2>/dev/null || mkdir -p /srv/rk-out/jr/cni; echo outside-journal >/srv/rk-out/jr/cni/marker
+    mkdir -p /sys/fs/cgroup/rustkube-agent/rk-nested && mount -t tmpfs -o size=1m rk-nested /sys/fs/cgroup/rustkube-agent/rk-nested && echo nested-marker >/sys/fs/cgroup/rustkube-agent/rk-nested/marker
+    echo \"journal entries: \$(find /var/lib/rustkube-agent/cni -type f 2>/dev/null | wc -l) nested: \$(grep -c ' /sys/fs/cgroup/rustkube-agent/rk-nested ' /proc/self/mountinfo)\"
+    (cd /srv/rk-out && find . -type f -exec sha256sum {} + | LC_ALL=C sort | sha256sum | cut -c1-16) >/var/tmp/rk-out.sum" 2>&1 | tail -1)
+  on "set +e; A=/var/lib/rustkube-agent
+    ( for i in \$(seq 1 4000); do mv \$A/cni \$A/cni.real 2>/dev/null && ln -s /srv/rk-out/jr/cni \$A/cni; sleep 0.02; rm -f \$A/cni && mv \$A/cni.real \$A/cni 2>/dev/null; sleep 0.02; done ) >/dev/null 2>&1 & J=\$!
+    ( for i in \$(seq 1 4000); do mv \$A /var/lib/rk-agent-real 2>/dev/null && ln -s /srv/rk-out/root \$A; sleep 0.03; rm -f \$A && mv /var/lib/rk-agent-real \$A 2>/dev/null; sleep 0.03; done ) >/dev/null 2>&1 & S=\$!
+    sleep 1; timeout 180 rustkube uninstall --role all -o json </dev/null >/tmp/rk-r75.out 2>&1; rc=\$?; kill \$J \$S 2>/dev/null; wait \$J \$S 2>/dev/null
+    [ -L \$A ] && rm -f \$A; [ -d /var/lib/rk-agent-real ] && [ ! -e \$A ] && mv /var/lib/rk-agent-real \$A; [ -L \$A/cni ] && rm -f \$A/cni; [ -d \$A/cni.real ] && mv \$A/cni.real \$A/cni
+    echo \"rc=\$rc\"" >"$W/r75.res" 2>/dev/null
+  r75=$(tail -n 1 "$W/r75.res")
+  aft=$(on "set +e; echo \"outside \$( [ \"\$(cd /srv/rk-out && find . -type f -exec sha256sum {} + | LC_ALL=C sort | sha256sum | cut -c1-16)\" = \"\$(cat /var/tmp/rk-out.sum)\" ] && echo same || echo CHANGED)\"
+    echo \"rootmarker \$(cat /srv/rk-out/root/marker 2>/dev/null || echo gone) journalmarker \$(cat /srv/rk-out/jr/cni/marker 2>/dev/null || echo gone)\"
+    echo \"nested \$(grep -c ' /sys/fs/cgroup/rustkube-agent/rk-nested ' /proc/self/mountinfo) marker \$(cat /sys/fs/cgroup/rustkube-agent/rk-nested/marker 2>/dev/null || echo gone)\"" 2>/dev/null | tr '\n' ' ')
+  o75=$(on 'cat /tmp/rk-r75.out' 2>/dev/null | grep -oE '"(warnings|skipped|errors)":\[[^]]{0,240}' | head -3 | tr '\n' ' ')
+  why="staging: ${stg:-?}; uninstall --role all under the swap loops: ${r75:-no result}; after: $aft; report: ${o75:-none}"
+  if [[ "$stg" != *"nested: 1"* ]]; then case_line dual_r8_r75_nested_mount_and_root_swap_untouched_info INFO "NOT_COVERED (no nested tmpfs under the cgroup parent): $why"
+  elif [[ "$r75" == rc=124* ]]; then case_line dual_r8_r75_nested_mount_and_root_swap_untouched FAIL "uninstall hung: $why"
+  elif [[ "$aft" == *"rootmarker outside-root"* ]] && [[ "$aft" == *"nested 1 marker nested-marker"* ]]; then case_line dual_r8_r75_nested_mount_and_root_swap_untouched PASS "$why"
+  else case_line dual_r8_r75_nested_mount_and_root_swap_untouched FAIL "$why"; fi
+  if [[ "$r75" == rc=124* ]]; then case_line dual_r8_r76_journal_swap_outside_journal_untouched FAIL "uninstall hung: $why"
+  elif [[ "$aft" == "outside same "* ]] && [[ "$aft" == *"journalmarker outside-journal"* ]]; then case_line dual_r8_r76_journal_swap_outside_journal_untouched PASS "$why"
+  else case_line dual_r8_r76_journal_swap_outside_journal_untouched FAIL "$why"; fi
+  on 'umount /sys/fs/cgroup/rustkube-agent/rk-nested 2>/dev/null; rmdir /sys/fs/cgroup/rustkube-agent/rk-nested 2>/dev/null; true' >/dev/null 2>&1
+else
+  for c in dual_r8_r71_unloaded_peer_refused dual_r8_r72_empty_argv_element_pending_pid_kept dual_r8_r73_inactive_runtime_started_once_preflight_unchanged \
+    dual_r8_r74_legacy_peer_rewritten_both_orders dual_r8_r75_nested_mount_and_root_swap_untouched dual_r8_r76_journal_swap_outside_journal_untouched dual_r8_r77_env_file_symlink_fifo_never_read; do
+    case_line $c FAIL "r8 setup (both roles in the default layout) failed: $(tail -c 200 "$O/r8-agent.log" 2>/dev/null | tr '\n' ' ')"; done
+fi
 note "case 7 (NodeIdentityAlreadyClaimed for an imported Node) is F-326 (owner 6da957c2), not exercised here: $WN is a new node name"
 log "done: $(grep -c ' PASS ' "$O/cases.txt") PASS, $(grep -c ' FAIL ' "$O/cases.txt") FAIL"
 exit 0
