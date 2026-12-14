@@ -149,17 +149,22 @@ fn named_custom_resources_with_items_are_objects() {
         ),
     ];
     let p = bundle(&root, "clash", &docs);
-    let v = assert_refused(
-        &root,
-        "clash",
-        &[&p],
-        &["--format", "bundle", "--skip-rejects"],
-        3,
-    );
-    if !v["error"]["message"]
-        .as_str()
-        .unwrap_or_default()
-        .contains("refusing to guess")
+    // Negative-control variant: report every subcase instead of panicking here.
+    let dd = root.join("dd-clash");
+    let (code, v, _) = import(&[
+        s(&p),
+        "--data-dir",
+        s(&dd),
+        "--format",
+        "bundle",
+        "--skip-rejects",
+    ]);
+    if code != 3
+        || dd.exists()
+        || !v["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("refusing to guess")
     {
         fails.push(format!("clash: refused as ambiguous: {v}"));
     }
