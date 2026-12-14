@@ -103,6 +103,13 @@ impl Https {
         self.send("POST", path, Some(body)).await
     }
 
+    /// `method` with exactly the JSON bytes `body` (number spellings such
+    /// as `1e3` or `1.0` that a `Value` would rewrite).
+    pub(super) async fn send_raw(&self, method: &str, path: &str, body: &str) -> Reply {
+        let bytes = Bytes::from(body.to_owned());
+        Box::pin(self.send_bytes(method, path, "application/json", bytes)).await
+    }
+
     /// Sends only an HTTP/1.1 POST header declaring `content_len` bytes and reads
     /// the server's immediate response (avoids the HTTP/1.1 client write-vs-close
     /// race when the server rejects an oversized `Content-Length` with `413`).
