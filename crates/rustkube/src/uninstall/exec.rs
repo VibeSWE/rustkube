@@ -26,8 +26,6 @@ use super::{CNI_NETWORK, CniAttachment, HostportRules, Layout, OWNED_ROUTE_PROTO
 const PROCESS_GRACE: Duration = Duration::from_secs(90);
 /// How long a killed cgroup may take to become empty.
 const CGROUP_DRAIN: Duration = Duration::from_secs(15);
-/// CNI plugin dirs searched for the `DEL` (the server's defaults).
-const CNI_BIN_DIRS: [&str; 3] = ["/opt/cni/bin", "/usr/libexec/cni", "/usr/lib/cni"];
 
 /// U5: runs the stop steps (units, processes; no path is touched), before
 /// the roots are opened and the rest is planned. One result per step.
@@ -61,6 +59,11 @@ pub fn stop(
 /// [`Handles::act_pinned`]. R8-4: a link deletion (justified only by the
 /// CNI records that name it) runs only after one of those records' `DEL`
 /// succeeded; any `DEL` error drops it.
+///
+/// A tree holding the journal of an attachment whose CNI `DEL` failed or
+/// was skipped is not removed (that step fails): the journal is the only
+/// record a later `rustkube uninstall` can retry the `DEL` from (the IPAM
+/// lease, hostport rules and veth it frees).
 pub fn execute(
     handles: &Handles,
     pins: &Pins,
@@ -112,6 +115,7 @@ fn execute_on(
 ) -> Vec<Result<(), String>> {
     crate::testhook::point("u5-plan-act");
     let mut deleted: Vec<String> = Vec::new();
+    let mut failed_journals: Vec<PathBuf> = Vec::new();
     let mut results = Vec::with_capacity(steps.len());
     for (i, st) in steps.iter().enumerate() {
         if !quiet {
@@ -123,11 +127,20 @@ fn execute_on(
             (Step::DeleteLink(l), _) if !deleted.contains(l) => Err(format!(
                 "skipped: {l} is named only by CNI records whose DEL did not succeed"
             )),
+            (Step::RemoveTree(t), _) if failed_journals.iter().any(|j| j.starts_with(t)) => {
+                let held = failed_journals.iter().filter(|j| j.starts_with(t)).count();
+                Err(format!(
+                    "kept: holds the CNI journal of {held} attachment(s) whose DEL failed \
+                     (a later `rustkube uninstall` retries it)"
+                ))
+            }
             (st, Some(Ok(pin))) => act(handles, layout, st, pin, nft),
             (st, None) => run_step(layout, st, nft),
         };
-        if let (Step::CniDel(a), Ok(())) = (st, &r) {
-            deleted.extend(a.host_ifaces.iter().cloned());
+        match (st, &r) {
+            (Step::CniDel(a), Ok(())) => deleted.extend(a.host_ifaces.iter().cloned()),
+            (Step::CniDel(a), Err(_)) => failed_journals.push(a.state_dir.clone()),
+            _ => {}
         }
         results.push(r);
     }
@@ -203,7 +216,10 @@ fn act(
         Step::RemoveCgroup(_) => handles.act_pinned(pin, Op::Rmdir(Duration::from_secs(5))),
         Step::KillCgroup(cg) => handles.act_pinned(pin, Op::InDir(&|fd| kill_cgroup(fd, cg))),
         Step::Unmount(_) => handles.act_pinned(pin, Op::Detach),
-        Step::CniDel(a) => handles.act_pinned(pin, Op::CniDel(&|dir| cni_del(dir, a))),
+        Step::CniDel(a) => {
+            let bin_dirs = layout.cni_search_path(&a.state_dir);
+            handles.act_pinned(pin, Op::CniDel(&|dir| cni_del(dir, a, &bin_dirs)))
+        }
         Step::DeleteLink(_) => handles.act_pinned(pin, Op::DeleteLink),
         other => run_step(layout, other, nft),
     }
@@ -370,14 +386,17 @@ fn kill_cgroup(fd: BorrowedFd<'_>, cg: &Path) -> Result<(), String> {
     }
 }
 
-/// The `DEL` of `a` from its journal, read through `dir` (the journal dir
-/// the scan read, verified with its pinned records by
-/// [`Handles::act_pinned`]; `/proc/self/fd/<n>`, held until the `DEL` is
-/// done; rk-cni opens every record as one component without symlinks or
-/// mount crossings, R8-4). Fail-closed: a record that cannot be loaded, or
-/// none at all, is an error (no `DEL`), and so is an entry that names other
-/// host interfaces than the scan saw ([`handles::PROVENANCE`]).
-fn cni_del(dir: BorrowedFd<'_>, a: &CniAttachment) -> Result<(), String> {
+/// The `DEL` of `a` from its journal record (the exact config list,
+/// `prevResult`, netns, `CNI_ARGS` and runtime config of the `ADD`), read
+/// through `dir` (the journal dir the scan read, verified with its pinned
+/// records by [`Handles::act_pinned`]; `/proc/self/fd/<n>`, held until the
+/// `DEL` is done; rk-cni opens every record as one component without
+/// symlinks or mount crossings, R8-4), with the plugins found in
+/// `bin_dirs`, the node's own search path. Fail-closed: a record that
+/// cannot be loaded, or none at all, is an error (no `DEL`), and so is an
+/// entry that names other host interfaces than the scan saw
+/// ([`handles::PROVENANCE`]).
+fn cni_del(dir: BorrowedFd<'_>, a: &CniAttachment, bin_dirs: &[PathBuf]) -> Result<(), String> {
     let through = handles::fd_path(dir);
     let journal = rk_cni::ResultJournal::new(&through);
     let (n, c, i) = (
@@ -421,18 +440,10 @@ fn cni_del(dir: BorrowedFd<'_>, a: &CniAttachment) -> Result<(), String> {
         ));
     }
     // `<data>/cni` (server / agent journals) or `<data>/cni/results`.
-    let cni_dir = if a.state_dir.ends_with("results") {
-        a.state_dir.parent().unwrap_or(&a.state_dir).to_path_buf()
-    } else {
-        a.state_dir.clone()
-    };
+    let cni_dir = super::cni_data_dir(&a.state_dir).join("cni");
     let rt = rk_cni::CniRuntime::new(rk_cni::CniRuntimeConfig {
         conf_dir: cni_dir.join("net.d"),
-        bin_dirs: CNI_BIN_DIRS
-            .iter()
-            .map(PathBuf::from)
-            .filter(|d| d.is_dir())
-            .collect(),
+        bin_dirs: bin_dirs.to_vec(),
         state_dir: through.clone(),
         netns_dir: cni_dir.join("netns"),
         ..rk_cni::CniRuntimeConfig::default()
@@ -589,7 +600,7 @@ mod tests {
             host_ifaces: vec![],
         };
         let dir = h.journal_for_scan(tmp.path()).unwrap().unwrap();
-        let e = cni_del(dir.as_fd(), &a).unwrap_err();
+        let e = cni_del(dir.as_fd(), &a, &[]).unwrap_err();
         assert!(e.contains("is gone"), "{e}");
         let fd = h.dir(tmp.path()).unwrap().unwrap();
         assert_eq!(populated(fd.as_fd()), None);
