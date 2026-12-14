@@ -157,6 +157,8 @@ mod dra_r5;
 mod dra_smp;
 mod dra_taint_rules;
 mod evictions_w5b;
+// F-332: graceful-deletion timestamps (Go wrapping, precise clock, rc16 records).
+mod f332_deletion;
 mod flowcontrol;
 mod http;
 mod list_delete_p2;
