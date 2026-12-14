@@ -13,7 +13,10 @@
 //! (`strategy.go:210-230`) sees the internal object: when every version has a
 //! semantically equal schema, the v1 → internal conversion keeps one shared
 //! copy (`apis/apiextensions/v1/conversion.go:127-190`), so it is visited
-//! once; otherwise each version's schema is visited. The walk is
+//! once; otherwise each version's schema is visited. Equality is
+//! [`crate::semantic::schemas_semantically_equal`], Go's `Semantic.DeepEqual`
+//! on the decoded schemas (F-333 audit2 A2-08), so defaults spelled with
+//! other key orders or number forms still count as one schema. The walk is
 //! `validation.SchemaHas` (`apis/apiextensions/validation/validation.go:1661-1729`)
 //! and the test per node is `GetUnrecognizedFormats`
 //! (`pkg/apiserver/validation/formats.go:126-155`). Upstream walks
@@ -24,8 +27,9 @@ use std::collections::BTreeSet;
 use rk_api_apiextensions::{
     CustomResourceDefinition, CustomResourceDefinitionSpec, JSONSchemaProps,
 };
-use rk_api_meta::semantic::semantic_eq;
 use rk_schema::formats::is_unrecognized_format;
+
+use crate::semantic::schemas_semantically_equal;
 
 /// Strategy `WarningsOnCreate`.
 #[must_use]
@@ -50,8 +54,9 @@ pub fn warnings_on_update(
         .collect()
 }
 
+/// `fmt.Sprintf("unrecognized format %q", f)` (`strategy.go:139,194`).
 fn warning(format: &str) -> String {
-    format!("unrecognized format {format:?}")
+    format!("unrecognized format {}", rk_api_meta::strconv_quote(format))
 }
 
 fn unrecognized_formats(spec: &CustomResourceDefinitionSpec) -> Vec<String> {
@@ -59,7 +64,7 @@ fn unrecognized_formats(spec: &CustomResourceDefinitionSpec) -> Vec<String> {
     let versions = spec.versions.as_deref().unwrap_or_default();
     let identical = versions
         .windows(2)
-        .all(|w| matches!(w, [a, b] if semantic_eq(&a.schema, &b.schema)));
+        .all(|w| matches!(w, [a, b] if schemas_semantically_equal(a.schema.as_deref(), b.schema.as_deref())));
     let roots = versions
         .iter()
         .take(if identical { 1 } else { usize::MAX })
@@ -167,5 +172,24 @@ mod tests {
             ]))
             .is_empty()
         );
+    }
+
+    /// F-333 audit2 A2-07/A2-08: Go `%q` quoting, and equal schemas whose
+    /// defaults are spelled differently (key order, number form) are one.
+    #[test]
+    fn f333_r2_warning_quotes_like_go_and_equal_defaults_warn_once() {
+        let bell = r#"{"type":"object","properties":{"a":{"type":"string","format":"x\u0007y"}}}"#;
+        assert_eq!(
+            warnings_on_create(&crd(&[bell])),
+            [r#"unrecognized format "x\ay""#]
+        );
+        let a = r#"{"type":"object","properties":{"a":{"type":"string","format":"custom-x"},"o":{"type":"object","x-kubernetes-preserve-unknown-fields":true,"default":{"p":1,"q":1.0}}}}"#;
+        let b = r#"{"type":"object","properties":{"a":{"type":"string","format":"custom-x"},"o":{"type":"object","x-kubernetes-preserve-unknown-fields":true,"default":{"q":1e0,"p":1}}}}"#;
+        assert_eq!(
+            warnings_on_create(&crd(&[a, b])),
+            [r#"unrecognized format "custom-x""#]
+        );
+        let c = b.replace(r#""p":1}"#, r#""p":2}"#);
+        assert_eq!(warnings_on_create(&crd(&[a, &c])).len(), 2);
     }
 }
