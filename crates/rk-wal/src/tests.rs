@@ -798,6 +798,10 @@ fn zeroed_frame_with_writes_beyond_one_frame_cap_refuses() {
     let mut store = eng.into_store();
     store.image_mut(slot).unwrap()[2 * BLOCK..3 * BLOCK].fill(0);
     assert_refused_interior(&mut store, slot, 2 * BLOCK, frames);
+    // A legacy (minor 0) segment skips one frame cap after a stop without a credible header
+    // too (audit RC16FA-01-R3-3), and the CRC-valid frames past it still prove the damage.
+    reseal_header_byte(&mut store, slot, 5, 0);
+    assert_refused_interior(&mut store, slot, 2 * BLOCK, frames);
 }
 
 /// Known limit (`InteriorDamage` docs): within one frame cap after a clean end, written bytes

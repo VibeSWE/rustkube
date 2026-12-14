@@ -1,14 +1,17 @@
-//! Tail-damage rule and next-slot preparation (RC16FA-01, round 3): the audit's exact R2-1 and
-//! R2-2 images, torn writes into fresh and recycled slots, the legacy minor-0 rule, and
-//! [`WalEngine::prepare_step`].
+//! Tail-damage rule and next-slot preparation (RC16FA-01, rounds 3 and 4): the audit's exact
+//! R2-1, R2-2, R3-1, R3-2 and R3-3 images, torn writes into fresh and recycled slots, the
+//! legacy minor-0 rule, and [`WalEngine::prepare_step`].
 
 use core::ops::Range;
 
 use crate::engine::WalEngine;
 use crate::error::WalErrorKind;
 use crate::frame::{
-    BLOCK, BatchBuf, FRAME_HEADER_LEN, MINOR_ZEROED, WalRecordKind, peek_frame_header,
+    BLOCK, BatchBuf, FRAME_HEADER_LEN, MINOR_ZEROED, WalRecordKind, encode_frame, peek_frame_header,
 };
+
+/// Negative control: the r3 head has no public sector constant.
+const SECTOR: usize = 512;
 use crate::io::{BlockStore, Geometry, MemStore};
 use crate::recovery::{ChainBreakPolicy, SlotState};
 use crate::tests::{
@@ -337,4 +340,171 @@ fn read_only_engine_never_prepares() {
     assert_eq!(collect(&mut ro, 1).len(), 3);
     drop(ro);
     assert_eq!(store.writes(), w);
+}
+
+/// Adds `by` to the little-endian `u32` at `at`.
+fn bump_u32(img: &mut [u8], at: usize, by: u32) {
+    let v = u32::from_le_bytes(img[at..at + 4].try_into().unwrap());
+    img[at..at + 4].copy_from_slice(&(v + by).to_le_bytes());
+}
+
+/// Audit RC16FA-01-R3-1: four separately acknowledged one-block frames, no checkpoint; media
+/// damage clears frame 2's 48 header bytes only (or its whole first sector but byte 511), so
+/// its record prefix and data still stand in that sector and frames 3 and 4 still validate.
+/// No torn write leaves that: an unwritten first sector of a zeroed slot is zero throughout
+/// and a written one carries the frame magic. Every open path refuses. Clearing the whole
+/// first sector is the documented known limit and truncates.
+#[test]
+fn r3_1_zero_frame_header_over_a_written_sector_refuses() {
+    let image = || {
+        let mut eng = reopen(mem(64 << 10, 3), REFUSE).unwrap();
+        commit_n(&mut eng, 1, 4, 500);
+        let slot = eng.segments().last().unwrap().slot;
+        (eng.into_store(), slot)
+    };
+    let f = 2 * BLOCK;
+    let (mut store, slot) = image();
+    store.image_mut(slot).unwrap()[f..f + FRAME_HEADER_LEN].fill(0);
+    assert_refused_interior(&mut store, slot, f, u64::MAX);
+
+    let (mut store, slot) = image();
+    let img = store.image_mut(slot).unwrap();
+    img[f..f + SECTOR].fill(0);
+    img[f + SECTOR - 1] = 0xA5;
+    assert_refused_interior(&mut store, slot, f, u64::MAX);
+
+    let (mut store, slot) = image();
+    store.image_mut(slot).unwrap()[f..f + SECTOR].fill(0);
+    let eng = reopen(store, REFUSE).unwrap();
+    assert_eq!(eng.durable_index(), 1, "whole-sector erasure: known limit");
+    assert_eq!(eng.recovery().interior_damage, None);
+}
+
+/// Audit RC16FA-01-R3-2: three separately acknowledged 500-byte records, one frame each, no
+/// checkpoint; bit 13 of both little-endian length fields of frame 2 set, so `payload_len`
+/// 504 becomes 8696 and `frame_len` 4096 becomes 12288 (still consistent, still aligned)
+/// and the enlarged body covers frame 3 and zero padding. Its only record prefix, in the
+/// intact first sector, declares 500 bytes: a writer emitting one 500-byte record announces
+/// 504, so the frame is no torn append. Every open path refuses.
+#[test]
+fn r3_2_inflated_length_fields_over_an_intact_record_refuse() {
+    let mut eng = reopen(mem(64 << 10, 3), REFUSE).unwrap();
+    commit_n(&mut eng, 1, 3, 500);
+    let slot = eng.segments().last().unwrap().slot;
+    let mut store = eng.into_store();
+    let img = store.image_mut(slot).unwrap();
+    img[2 * BLOCK + 33] ^= 0x20;
+    img[2 * BLOCK + 41] ^= 0x20;
+    let h = peek_frame_header(&img[2 * BLOCK..]).unwrap();
+    assert_eq!((h.payload_len, h.frame_len), (8696, 12288));
+    assert_refused_interior(&mut store, slot, 2 * BLOCK, u64::MAX);
+}
+
+/// The R3-2 damage on a group-commit frame: frame 2 carries three records, both lengths
+/// grow by one block. All three record prefixes lie in written sectors and add up to the
+/// original payload, contradicting the inflated one: refused.
+#[test]
+fn r3_2_inflated_lengths_over_a_group_commit_frame_refuse() {
+    let mut eng = reopen(mem(64 << 10, 3), REFUSE).unwrap();
+    commit_n(&mut eng, 1, 1, 500);
+    let mut b = BatchBuf::new();
+    for i in 2..=4 {
+        assert!(b.push(WalRecordKind::Entry, &rec(i, 300)));
+    }
+    assert_eq!(eng.commit(&b).unwrap().frames, 1);
+    commit_n(&mut eng, 5, 1, 500);
+    let slot = eng.segments().last().unwrap().slot;
+    let mut store = eng.into_store();
+    let img = store.image_mut(slot).unwrap();
+    bump_u32(img, 2 * BLOCK + 32, BLOCK as u32);
+    bump_u32(img, 2 * BLOCK + 40, BLOCK as u32);
+    assert!(
+        peek_frame_header(&img[2 * BLOCK..]).is_some(),
+        "still consistent"
+    );
+    assert_refused_interior(&mut store, slot, 2 * BLOCK, u64::MAX);
+}
+
+/// A genuine torn group-commit frame still truncates: three 3000-byte records over three
+/// blocks, only the first block landed. The first two prefixes are readable and consistent;
+/// the third lies in a sector that never landed, which ends the check.
+#[test]
+fn r3_2_torn_group_commit_frame_still_truncates() {
+    let mut eng = open_tear(mem(64 << 10, 3));
+    commit_n(&mut eng, 1, 2, 500);
+    let mut b = BatchBuf::new();
+    for i in 3..=5 {
+        assert!(b.push(WalRecordKind::Entry, &rec(i, 3000)));
+    }
+    assert_eq!(eng.commit(&b).unwrap().frames, 1);
+    assert_truncates_and_continues(eng.into_store().tear_last(0..BLOCK), 2, "group commit");
+}
+
+/// Audit RC16FA-01-R3-3: the R2-1 image on a **legacy** (rc16, minor 0) segment where only
+/// the nested copy's block landed: the stop has no frame header at all, so the in-flight
+/// write may reach one frame cap and the copy inside it proves nothing. It truncates, the
+/// first append after the upgrade activates a zero-initialised segment, and a restart
+/// replays everything.
+#[test]
+fn r3_3_legacy_torn_write_with_only_the_nested_copy_truncates() {
+    let nested = foreign_frame_4();
+    for (what, landed) in [
+        ("only the nested copy landed", BLOCK..2 * BLOCK),
+        ("only the nested copy's first sector", BLOCK..BLOCK + SECTOR),
+        ("outer header block absent", BLOCK..3 * BLOCK),
+    ] {
+        let (store, slot) = torn_final_write_carrying(&nested, mem(64 << 10, 3));
+        let mut store = store.tear_last(landed);
+        reseal_header_byte(&mut store, slot, 5, 0);
+        let mut upgraded = store.clone();
+        assert_truncates_and_continues(store, 2, what);
+        let mut eng = reopen_at(&mut upgraded, REFUSE, 0).unwrap();
+        commit_n(&mut eng, 3, 1, 500);
+        let newest = eng.segments().last().unwrap().slot;
+        assert_ne!(newest, slot, "{what}: sealed on open");
+        let hdr = &eng.store().images()[newest as usize][..BLOCK];
+        assert_eq!(
+            crate::frame::segment_header_minor(hdr),
+            MINOR_ZEROED,
+            "{what}"
+        );
+    }
+}
+
+/// R3-3 with a **stale** outer header: in an rc16 recycled slot the in-flight frame's first
+/// block never landed and still holds a one-block frame of the slot's previous life, while
+/// the next block landed carrying a frame of the current epoch (inside the cut write's
+/// payload). The stale header does not bound the in-flight write: truncated, not refused.
+#[test]
+fn r3_3_legacy_stale_header_does_not_bound_the_in_flight_write() {
+    let mut store = legacy_recycled_ring();
+    let img = store.image_mut(0).unwrap();
+    let cur = peek_frame_header(&img[BLOCK..]).unwrap();
+    let stale = peek_frame_header(&img[2 * BLOCK..]).unwrap();
+    assert_ne!(stale.epoch, cur.epoch);
+    assert_eq!(stale.frame_len as usize, BLOCK, "short stale header");
+    // Frame 8 would span blocks 2..=3; only block 3 landed, holding a current-epoch frame.
+    let mut payload = vec![0u8; 4];
+    payload[..4].copy_from_slice(&((1u32 << 24) | 64).to_le_bytes());
+    payload.extend_from_slice(&rec(9, 64));
+    let n = encode_frame(
+        &mut img[3 * BLOCK..4 * BLOCK],
+        cur.epoch,
+        cur.seq + 2,
+        9,
+        1,
+        &payload,
+    )
+    .unwrap();
+    assert_eq!(n, BLOCK);
+    let mut eng = reopen_at(&mut store, REFUSE, 3)
+        .unwrap_or_else(|e| panic!("stale header bounded the in-flight write: {e}"));
+    assert_eq!(eng.recovery().interior_damage, None);
+    assert_eq!(eng.durable_index(), 7);
+    eng.advance_compacted_index(6).unwrap(); // two slots: free slot 1 for the next append
+    commit_n(&mut eng, 8, 1, 64);
+    drop(eng);
+    let mut eng = reopen_at(store, REFUSE, 6).unwrap();
+    let idx: Vec<u64> = collect(&mut eng, 7).iter().map(|r| r.0).collect();
+    assert_eq!(idx, vec![7, 8]);
 }
