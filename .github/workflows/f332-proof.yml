@@ -165,6 +165,12 @@ jobs:
                   if s is None or "error" in s or "error" in o:
                       bad.append(f"{k[1]}: missing/unreadable (side {s}, kind {o})"); continue
                   ok = s.get("gone") == o.get("gone") and s.get("dgps") == o.get("dgps")
+                  # r4 (exact Go wrapping, no year-9999 clamp): the deletionTimestamp string must have kind's exact byte
+                  # shape (digits masked: same layout, fraction and zone suffix); absolute values differ between
+                  # clusters, so the instant itself is compared relative to the DELETE's client time (rel, +-2 s)
+                  import re
+                  shp = lambda v: re.sub(r"[0-9]", "9", v) if isinstance(v, str) else v
+                  ok = ok and shp(s.get("dts")) == shp(o.get("dts"))
                   if o.get("rel") is None or s.get("rel") is None: ok = ok and o.get("rel") is None and s.get("rel") is None
                   else: ok = ok and abs(s["rel"] - o["rel"]) <= 2.0
                   if not ok:
