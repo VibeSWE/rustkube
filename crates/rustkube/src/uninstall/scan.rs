@@ -12,11 +12,26 @@ use rustkube_server_single::pod_overlay::REPLY_TABLE;
 
 use super::overlay::is_overlay_rule;
 use super::{
-    BIN_ALIASES, CNI_NETWORK, CniAttachment, HostportRules, KNOWN_NFT_TABLES, Layout,
+    BIN_ALIASES, CNI_NETWORK, CniAttachment, HostportRules, KNOWN_NFT_TABLES, Layout, LogindDropin,
     OWNED_ROUTE_PROTOCOL, Scan, UNINSTALL_SCRIPT, UNINSTALL_SCRIPT_MARKER, has_forward_accept,
     parse_hostport,
 };
 use crate::service;
+
+/// F-342: whether `f` (empty: not looked at) is RustKube's logind drop-in.
+#[must_use]
+pub fn logind_dropin(f: &Path) -> LogindDropin {
+    if f.as_os_str().is_empty() {
+        return LogindDropin::Absent;
+    }
+    match std::fs::read_to_string(f) {
+        Ok(c) if rk_kubelet::logind::is_own_dropin(&c) => LogindDropin::Ours,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => LogindDropin::Absent,
+        Ok(_) => LogindDropin::Foreign,
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidData => LogindDropin::Foreign,
+        Err(e) => LogindDropin::Unreadable(e.to_string()),
+    }
+}
 
 /// Scans the host for `layout`; the second value lists what could not be
 /// read (the plan is then possibly incomplete).
@@ -65,6 +80,7 @@ pub fn scan(layout: &Layout) -> (Scan, Vec<String>) {
         &mut s.unverified_journals,
         &mut warnings,
     );
+    s.logind_dropin = logind_dropin(&layout.logind_dropin);
     s.hostport = hostport_rules();
     s.forward_accept = forward_accept_tools();
     if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
