@@ -2478,6 +2478,13 @@ impl AgentKubelet {
                     || (cni_conf_dir.clone(), vec![cni_bin_dir.clone()]),
                     |p| (p.conf_dir.clone(), p.bin_dirs.clone()),
                 );
+                // Before any ADD: the search path `rustkube uninstall`'s
+                // DELs use (F-322).
+                rustkube_server_single::node_cni_settings::record_logged(
+                    &cfg.data_dir,
+                    &conf_dir,
+                    &bin_dirs,
+                );
                 let mut network = CniNetwork::new(CniRuntime::new(CniRuntimeConfig {
                     conf_dir,
                     bin_dirs,

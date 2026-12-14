@@ -4890,6 +4890,8 @@ where
             format!("error={}", log::quote_value(&e)),
         );
     }
+    // Before any ADD: the search path `rustkube uninstall`'s DELs use.
+    crate::node_cni_settings::record_logged(&config.data_dir, &cni.conf_dir, &cni.bin_dirs);
     let cni_cfg = CniRuntimeConfig {
         conf_dir: cni.conf_dir,
         bin_dirs: cni.bin_dirs,
