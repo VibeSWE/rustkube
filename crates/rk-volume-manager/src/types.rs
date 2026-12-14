@@ -235,6 +235,12 @@ pub struct CsiVolumeSpec {
     /// CSI capability [`Self::access_mode`] sent to the driver. `None`
     /// (not known): [`Self::access_mode`] decides.
     pub pv_access_modes_rwo: Option<bool>,
+    /// `CSIDriver.spec.requiresRepublish`: a live publication is published
+    /// again (idempotent `NodePublishVolume` with the current secrets and
+    /// publish context) whenever the kubelet re-processes its pod
+    /// (upstream `csiPlugin.RequiresRemount` + `MarkRemountRequired`),
+    /// while it keeps counting as mounted.
+    pub requires_republish: bool,
 }
 
 /// Secret keys only: CSI node secrets are credentials and their values
@@ -267,6 +273,7 @@ impl fmt::Debug for CsiVolumeSpec {
             .field("ephemeral", &self.ephemeral)
             .field("fs_group_policy", &self.fs_group_policy)
             .field("pv_access_modes_rwo", &self.pv_access_modes_rwo)
+            .field("requires_republish", &self.requires_republish)
             .finish()
     }
 }
