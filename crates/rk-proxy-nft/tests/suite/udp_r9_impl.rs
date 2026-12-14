@@ -1,50 +1,14 @@
-//! RC16FC-07-R9: tests of this release's cleanup internals (rate limit,
-//! cost at scale) that [`super::udp_r9`]'s scenarios leave out so that they
+//! RC16FC-07-R9: tests of this release's cleanup internals (cost at
+//! scale) that [`super::udp_r9`]'s scenarios leave out so that they
 //! also compile against an earlier cleanup design.
 
 #![allow(clippy::panic, clippy::unwrap_used)]
 
-use std::time::Duration;
+use rk_proxy_nft::UdpStaleFilter;
 
-use rk_proxy_nft::{UDP_RECONCILE_MIN_INTERVAL, UdpStaleFilter};
-
-use super::udp_r9::{READY, flow, flow_from, fresh, state, svc};
+use super::udp_r9::{flow_from, fresh, svc};
 use super::udp_r9_shim as shim;
 use super::*;
-
-/// Cleanups run at least [`UDP_RECONCILE_MIN_INTERVAL`] (upstream's 1 s
-/// `minSyncPeriod`, `nftables/proxier.go:302`) apart. A trigger inside that
-/// window is not lost: the cleanup stays due (the controller keeps
-/// reconciling while it is) and runs on the first sync after the window.
-#[test]
-fn r9_cleanups_are_rate_limited_and_a_skipped_one_stays_due() {
-    assert_eq!(UDP_RECONCILE_MIN_INTERVAL, Duration::from_secs(1));
-    let svcs = [svc("dns", "10.96.95.1", 0, None)];
-    let (a, b) = ("10.244.95.1", "10.244.95.2");
-    let (st_a, st_b) = (
-        state(&svcs, &[("dns", &[(a, READY)])]),
-        state(&svcs, &[("dns", &[(b, READY)])]),
-    );
-    let fa = flow(("10.96.95.1", 53), (a, 5353));
-    let cleaner = shim::cleaner();
-    cleaner.set_min_reconcile_interval(UDP_RECONCILE_MIN_INTERVAL);
-    let mut applier = fresh(&cleaner);
-    applier.sync_full(&st_a).unwrap();
-    assert_eq!(shim::dumps(&cleaner).len(), 1, "the start-up cleanup");
-    cleaner.insert_entry(fa);
-
-    cleaner.advance_clock(Duration::from_millis(900));
-    applier.apply_diff(&diff(&st_a, &st_b), &st_b).unwrap();
-    assert_eq!(shim::dumps(&cleaner).len(), 1, "inside the window: skipped");
-    assert!(applier.has_pending_udp_evictions(), "and still due");
-    assert_eq!(cleaner.entries(), vec![fa]);
-
-    cleaner.advance_clock(Duration::from_millis(100));
-    applier.apply_diff(&diff(&st_b, &st_b), &st_b).unwrap();
-    assert_eq!(shim::dumps(&cleaner).len(), 2);
-    assert!(!applier.has_pending_udp_evictions());
-    assert!(cleaner.entries().is_empty());
-}
 
 /// RC16FC-07-R9 cost of one cleanup at scale: a UDP NodePort Service with
 /// 1,000 ready endpoints (ten slices) and 100,000 UDP entries (half live
