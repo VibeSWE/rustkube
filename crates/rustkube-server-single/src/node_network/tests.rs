@@ -619,27 +619,25 @@ fn only_node_blocks_of_the_cluster_network_with_one_owner_are_routed() {
 
 /// F-326 D12: ownership counts every range a Node names, whatever its
 /// size; route destinations stay exact node blocks. An imported `/25`
-/// secondary, a disagreeing larger scalar, and an unrelated range outside
-/// the cluster, seen by a worker and by a route-only voter alike.
+/// secondary of a dual-stack (IPv6-primary) Node, a disagreeing larger
+/// scalar, a dual-stack Node's IPv6 secondary and a range outside the
+/// cluster, seen by a worker and by a route-only voter alike. B3: every
+/// list is one the API accepts (at most one range per family).
 #[test]
 fn any_intersecting_range_blocks_a_route_but_only_node_blocks_are_routed() {
     let peers = [
         from_fields("a", "10.244.1.0/24", &["10.244.1.0/24"], "192.0.2.31"),
-        from_fields(
-            "sub",
-            "",
-            &["10.244.8.0/24", "10.244.1.128/25"],
-            "192.0.2.32",
-        ),
+        from_fields("sub", "", &["fd00:2::/64", "10.244.1.128/25"], "192.0.2.32"),
         from_fields("big", "10.244.2.0/23", &["10.244.20.0/24"], "192.0.2.33"),
         from_fields("b2", "", &["10.244.2.0/24"], "192.0.2.34"),
         from_fields("b3", "10.244.3.0/24", &["10.244.3.0/24"], "192.0.2.35"),
         from_fields(
             "unrelated",
             "",
-            &["10.244.30.0/24", "198.51.100.0/24"],
+            &["10.244.30.0/24", "fd00:30::/64"],
             "192.0.2.36",
         ),
+        from_fields("outside", "", &["198.51.100.0/24"], "192.0.2.38"),
         from_fields("plain", "", &["10.244.31.0/24"], "192.0.2.37"),
     ];
     let mut worker = peers.to_vec();
@@ -660,7 +658,7 @@ fn any_intersecting_range_blocks_a_route_but_only_node_blocks_are_routed() {
             .collect();
         assert_eq!(
             routed,
-            ["10.244.8.0/24", "10.244.30.0/24", "10.244.31.0/24"],
+            ["10.244.30.0/24", "10.244.31.0/24"],
             "{own:?}: {problems:?}"
         );
         let flagged: BTreeMap<&str, &str> = problems
@@ -677,9 +675,10 @@ fn any_intersecting_range_blocks_a_route_but_only_node_blocks_are_routed() {
                 "{own:?} {b}: {problems:?}"
             );
         }
-        // `big` routes nothing (inconsistent fields); `sub`, `unrelated`
-        // and `plain` are not refused.
-        for fine in ["sub", "unrelated", "plain", "big"] {
+        // `big` routes nothing (inconsistent fields), nor do `sub` (an
+        // IPv6 primary) and `outside` (not a cluster block); none of
+        // `sub`, `unrelated`, `outside`, `plain` is refused.
+        for fine in ["sub", "unrelated", "outside", "plain", "big"] {
             assert!(!flagged.contains_key(fine), "{own:?} {fine}: {problems:?}");
         }
     }

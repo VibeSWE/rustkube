@@ -22,21 +22,28 @@
 //! reserved. F-326 D9, as upstream retains an allocation whose Node update
 //! failed for an unknown reason
 //! (`pkg/controller/nodeipam/ipam/range_allocator.go:437-451`, v1.37.3):
-//! one is released only on a DEFINITE non-commit ([`WriteOutcome::Rejected`]:
-//! `409`, a `4xx` validation or authorization refusal). An ambiguous result
+//! a Node has at most ONE outstanding write. It is released only on a
+//! DEFINITE non-commit ([`WriteOutcome::Rejected`]: `409`, a `4xx`
+//! validation or authorization refusal). An ambiguous result
 //! ([`WriteOutcome::Uncertain`]: `504` / `UncertainWrite`, a timeout, a
-//! transport error) keeps it until a snapshot shows the Node naming a
-//! range, or shows the Node changed (or gone) without it: the write was
-//! preconditioned on the Node's `resourceVersion` and is applied by
-//! compare-and-swap, so it can no longer commit. In HA a new Lease term
+//! transport error) keeps its block reserved for that Node, and the Node
+//! is NOT written again (F-326 D13/D14): it is settled when a snapshot
+//! shows the Node naming a range, or changed (or gone) without one, or by
+//! a FENCE ([`Assignment::Fence`]): an update of the Node that names no
+//! range, preconditioned on the `resourceVersion` the old write was
+//! preconditioned on. Stores apply an update by compare-and-swap on that
+//! `resourceVersion` (`ExpectRev::Exact`), so at most one of the two can
+//! commit: once the fence commits, the old write never can, its block is
+//! freed and the Node is recomputed from a fresh snapshot that checks
+//! every holder. A refused fence frees nothing. In HA a new Lease term
 //! starts a new allocator, and the old term's writes are fenced at the
 //! store (`lease_fence`). The controller writes the target Node from its
 //! allocation's snapshot under that `resourceVersion`; a conflict
 //! recomputes from a new snapshot. A Node naming no range gets the lowest
-//! free block (idempotent per Node name). A block is reused only after
-//! every Node naming it is gone. Overlapping or exhausted assignments are
-//! queued as [`IpamReport`]s (logged and posted as Node Events by the
-//! controller loop), never silently fixed: `spec.podCIDRs` is set-once.
+//! free block. A block is reused only after every Node naming it is gone.
+//! Overlapping or exhausted assignments are queued as [`IpamReport`]s
+//! (logged and posted as Node Events by the controller loop), never
+//! silently fixed: `spec.podCIDRs` is set-once.
 //!
 //! Residual window, as upstream: a THIRD party (an admin, or a kubelet
 //! registering with an explicit `--pod-cidr`) that writes a range onto
@@ -74,9 +81,13 @@
 //! The server's own Node claims its block after the controller's initial
 //! pass, through the same turn and a fresh snapshot, so on a fresh cluster
 //! it is the first block (`10.244.0.0/24`), where the old single-node
-//! host-local range handed out its first addresses. Its reservation stays
-//! held until a snapshot shows the Node (registered by its kubelet) naming
-//! a range.
+//! host-local range handed out its first addresses. F-326 D15/D18: that
+//! block (claimed fresh, or the primary an existing Node names) is PINNED
+//! for as long as the embedded kubelet may create or re-create its Node
+//! with it ([`AllocationGuard::pin`]), whatever snapshots show (the Node
+//! observed, or deleted), and released only when that kubelet is withheld,
+//! abandoned or stopped ([`AllocationGuard::unpin`]), which requeues the
+//! Nodes waiting for a block.
 
 use std::collections::BTreeMap;
 use std::net::Ipv4Addr;
@@ -304,14 +315,64 @@ impl WriteOutcome {
     }
 }
 
-/// An assignment no authoritative snapshot shows yet.
+/// The ONE outstanding controller write carrying a block for a Node that
+/// no authoritative snapshot shows yet (F-326 D9/D13/D14).
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct Pending {
     held: Held,
-    /// The target Node's `resourceVersion` the write was preconditioned on
-    /// (`None`: no write of ours, e.g. the server's own Node before its
-    /// kubelet registers it).
-    target_rv: Option<String>,
+    /// The target Node's `resourceVersion` the write was preconditioned on.
+    target_rv: String,
+    /// `true`: the write committed ([`WriteOutcome::Committed`]) and only
+    /// waits for a snapshot to show it. `false`: its outcome is unknown (in
+    /// flight, or [`WriteOutcome::Uncertain`]): it may still commit at
+    /// `target_rv`, so the Node is never written again until it is settled
+    /// ([`Assignment::Fence`]).
+    committed: bool,
+}
+
+/// What one allocation decided for a Node naming no range
+/// ([`AllocationGuard::allocate`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Assignment {
+    /// Write this block onto the Node, preconditioned on the snapshot's
+    /// `resourceVersion` (recorded as the Node's one outstanding write).
+    Write(String),
+    /// F-326 D13/D14: an earlier write for this Node may still commit at
+    /// this `resourceVersion` (the snapshot still shows the Node at it).
+    /// The Node is NOT written again: fence the old write first with an
+    /// update preconditioned on this `resourceVersion` that names no range
+    /// ([`fence_node`]). Stores apply updates by compare-and-swap on it, so
+    /// once the fence commits the old write can never commit:
+    /// [`AllocationGuard::fenced`] frees its block and the Node is
+    /// recomputed from a fresh snapshot.
+    Fence(String),
+    /// An earlier write for this Node committed but no snapshot shows it
+    /// yet: nothing to write.
+    Settling,
+    /// Nothing may be written: no free block (reported once), or the
+    /// block pinned for the server's own kubelet is now named by another
+    /// Node (reported by the snapshot report).
+    Unavailable,
+}
+
+/// The annotation a fencing update sets ([`Assignment::Fence`]): the
+/// `resourceVersion` it fenced. It carries nothing else and nothing reads
+/// it.
+pub const FENCE_ANNOTATION: &str = "rustkube.io/pod-cidr-write-fence";
+
+/// F-326 D13/D14: the fencing update of `node` ([`Assignment::Fence`]):
+/// `node` as the snapshot showed it at `fenced_rv`, naming no range, with
+/// [`FENCE_ANNOTATION`] set to `fenced_rv`. Sent as an update carrying that
+/// `resourceVersion`, it commits only if nothing (the old write included)
+/// changed the Node since.
+#[must_use]
+pub fn fence_node(mut node: Node, fenced_rv: &str) -> Node {
+    node.metadata.resource_version = fenced_rv.to_owned();
+    node.metadata
+        .annotations
+        .get_or_insert_with(BTreeMap::new)
+        .insert(FENCE_ANNOTATION.to_owned(), fenced_rv.to_owned());
+    node
 }
 
 /// Why a snapshot was not applied ([`NodeCidrAllocator::apply_snapshot`]).
@@ -333,25 +394,33 @@ pub enum SnapshotError {
 /// changes it ([`SharedIpam::begin_allocation`]); informer delivery never
 /// does (it only reports, [`Self::report_snapshot`]).
 ///
-/// F-326: four parts. `held` is each Node's PRIMARY (routing) range,
+/// F-326: five parts. `held` is each Node's PRIMARY (routing) range,
 /// [`node_primary_pod_cidr`]. `extra` is every other IPv4 span the Node
 /// names ([`node_ipv4_claims`]: a secondary list entry, an inconsistent
 /// scalar, a non-canonical value masked to its network), part of the
 /// collision set but never a routing claim. Both are replaced from scratch
 /// by each snapshot, whose `resourceVersion` must never go back
-/// ([`SnapshotError::Regressed`]). `pending` is the blocks this allocator
-/// handed out that no snapshot shows yet; one leaves only when a snapshot
-/// shows its Node naming a range, when its write was definitely rejected
-/// ([`WriteOutcome::Rejected`]), or when a snapshot shows the target Node
-/// changed (or gone) without it, so the preconditioned write can never
-/// commit any more (D9). A block is free only when none of them holds any
-/// part of it.
+/// ([`SnapshotError::Regressed`]). `pending` is each Node's ONE outstanding
+/// controller write that no snapshot shows yet; one leaves only when a
+/// snapshot shows its Node naming a range, when its write was definitely
+/// rejected ([`WriteOutcome::Rejected`]: an attempt is only ever made for a
+/// Node with no unsettled write, so the refusal frees nothing older), when
+/// a snapshot shows the target Node changed (or gone) without it, or when
+/// a fence proved it can never commit ([`Assignment::Fence`]): the write
+/// was preconditioned on the Node's `resourceVersion` and is applied by
+/// compare-and-swap (D9/D13/D14). `pins` is the block in the server's own
+/// kubelet configuration (D15/D18): held for as long as that kubelet may
+/// create or re-create its Node, whatever snapshots show, and released
+/// only when the kubelet is withheld, abandoned or stopped
+/// ([`AllocationGuard::unpin`]). A block is free only when none of them
+/// holds any part of it.
 #[derive(Debug)]
 pub struct NodeCidrAllocator {
     policy: NodeCidrPolicy,
     held: BTreeMap<String, Held>,
     extra: BTreeMap<String, Vec<(u32, u32)>>,
     pending: BTreeMap<String, Pending>,
+    pins: BTreeMap<String, Held>,
     /// Nodes whose `spec.podCIDR` and `spec.podCIDRs[0]` disagree.
     inconsistent: BTreeMap<String, (String, String)>,
     /// `resourceVersion` of the last applied snapshot (`0`: none yet).
@@ -371,6 +440,7 @@ impl NodeCidrAllocator {
             held: BTreeMap::new(),
             extra: BTreeMap::new(),
             pending: BTreeMap::new(),
+            pins: BTreeMap::new(),
             inconsistent: BTreeMap::new(),
             snapshot_rv: 0,
             reported: BTreeMap::new(),
@@ -385,13 +455,17 @@ impl NodeCidrAllocator {
     }
 
     /// The CIDR recorded for `node` (its primary, else an outstanding
-    /// assignment).
+    /// write, else its pinned block).
     #[must_use]
     pub fn assigned(&self, node: &str) -> Option<&str> {
+        self.claim_of(node).map(|h| h.cidr.as_str())
+    }
+
+    fn claim_of(&self, node: &str) -> Option<&Held> {
         self.held
             .get(node)
             .or_else(|| self.pending.get(node).map(|p| &p.held))
-            .map(|h| h.cidr.as_str())
+            .or_else(|| self.pins.get(node))
     }
 
     /// The block span `cidr` occupies (masked, [`ipv4_network`]).
@@ -428,34 +502,81 @@ impl NodeCidrAllocator {
                 (names, n.metadata.resource_version.as_str()),
             );
         }
+        // Pins are never settled here: the server's own kubelet may still
+        // (re-)create its Node with the pinned block.
         self.pending
             .retain(|name, p| match seen.get(name.as_str()) {
                 // Observed: the snapshot holds whatever the Node names.
                 Some((true, _)) => false,
                 // Unchanged target: a late commit of our write is still possible.
-                Some((false, rv)) => p.target_rv.as_deref().is_none_or(|t| t == *rv),
-                // Gone: a preconditioned write can no longer commit; the
-                // server's own Node may simply not be registered yet.
-                None => p.target_rv.is_none(),
+                Some((false, rv)) => p.target_rv == *rv,
+                // Gone: a preconditioned write can no longer commit.
+                None => false,
             });
         self.snapshot_rv = got;
         Ok(())
     }
 
-    /// Settles `node`'s outstanding assignment after its write: only a
-    /// definite rejection frees the block now; a committed or uncertain
-    /// write keeps it until a snapshot settles it
-    /// ([`Self::apply_snapshot`]). The server's own claim (no write
-    /// precondition) is never freed here.
+    /// Settles `node`'s outstanding write after it returned: a definite
+    /// rejection frees the block now (the attempt was the Node's only
+    /// write: [`Self::allocate_for`] never makes one while an older one is
+    /// unsettled); a committed write waits for a snapshot to show it; an
+    /// uncertain one keeps its block and fences the Node
+    /// ([`Assignment::Fence`]). A pin is never touched here.
     fn record_outcome(&mut self, node: &str, outcome: WriteOutcome) {
-        if outcome == WriteOutcome::Rejected
-            && self
-                .pending
-                .get(node)
-                .is_some_and(|p| p.target_rv.is_some())
+        match outcome {
+            WriteOutcome::Rejected => {
+                self.pending.remove(node);
+            }
+            WriteOutcome::Committed => {
+                if let Some(p) = self.pending.get_mut(node) {
+                    p.committed = true;
+                }
+            }
+            WriteOutcome::Uncertain => {}
+        }
+    }
+
+    /// F-326 D13/D14: a fence of `node` at `fenced_rv` committed: an
+    /// outstanding write preconditioned on that `resourceVersion` can never
+    /// commit, so its block is freed. `true` when one was freed.
+    fn settle_fenced(&mut self, node: &str, fenced_rv: &str) -> bool {
+        if self
+            .pending
+            .get(node)
+            .is_some_and(|p| !p.committed && p.target_rv == fenced_rv)
         {
             self.pending.remove(node);
+            return true;
         }
+        false
+    }
+
+    /// F-326 D15: pins `node`'s block for its own kubelet's lifetime: the
+    /// primary it names in the last snapshot, else its outstanding write's
+    /// block, else the lowest free block. Idempotent. `None` when every
+    /// block is taken (reported once).
+    fn pin(&mut self, node: &str) -> Option<String> {
+        if let Some(h) = self.pins.get(node) {
+            return Some(h.cidr.clone());
+        }
+        let held = match self
+            .held
+            .get(node)
+            .or_else(|| self.pending.get(node).map(|p| &p.held))
+        {
+            Some(h) => h.clone(),
+            None => self.free_block(node)?,
+        };
+        let cidr = held.cidr.clone();
+        self.pins.insert(node.to_owned(), held);
+        Some(cidr)
+    }
+
+    /// F-326 D15/D18: drops `node`'s pin; `true` when it held one. Its
+    /// outstanding write (if any) is untouched.
+    fn unpin(&mut self, node: &str) -> bool {
+        self.pins.remove(node).is_some()
     }
 
     /// Frees everything `node` holds (tests: a deletion without a snapshot).
@@ -464,6 +585,7 @@ impl NodeCidrAllocator {
         self.held.remove(node);
         self.extra.remove(node);
         self.pending.remove(node);
+        self.pins.remove(node);
         self.inconsistent.remove(node);
     }
 
@@ -520,7 +642,7 @@ impl NodeCidrAllocator {
         self.overlap_of(node)
     }
 
-    /// Every block span `node` names or holds outstanding.
+    /// Every block span `node` names, holds outstanding or has pinned.
     fn spans_of(&self, node: &str) -> Vec<(u32, u32)> {
         let mut spans: Vec<(u32, u32)> = self
             .held
@@ -528,6 +650,7 @@ impl NodeCidrAllocator {
             .and_then(|h| h.span)
             .into_iter()
             .chain(self.pending.get(node).and_then(|p| p.held.span))
+            .chain(self.pins.get(node).and_then(|h| h.span))
             .chain(self.extra.get(node).into_iter().flatten().copied())
             .collect();
         spans.sort_unstable();
@@ -547,6 +670,7 @@ impl NodeCidrAllocator {
             .keys()
             .chain(self.extra.keys())
             .chain(self.pending.keys())
+            .chain(self.pins.keys())
             .filter(|n| n.as_str() != node)
             .filter(|n| hits(&self.spans_of(n)))
             .cloned()
@@ -639,30 +763,56 @@ impl NodeCidrAllocator {
         }
     }
 
-    /// [`Self::allocate_for`] with no write precondition (tests).
+    /// A block for `node` with no write (tests): [`Self::pin`].
     #[cfg(test)]
     pub fn allocate(&mut self, node: &str) -> Option<String> {
-        self.allocate_for(node, None)
+        self.pin(node)
     }
 
-    /// The lowest free block, recorded for `node` as an outstanding
-    /// assignment whose write is preconditioned on `target_rv` (`None`: the
-    /// server's own claim, held until a snapshot shows its Node naming a
-    /// range). Idempotent: a Node that already holds a CIDR, recorded or
-    /// outstanding, gets that one back (and a `None` claim keeps an
-    /// outstanding one held). `None` when every block is taken (reported
-    /// once). Only an [`AllocationGuard`] calls this, after applying a fresh
-    /// snapshot.
-    fn allocate_for(&mut self, node: &str, target_rv: Option<&str>) -> Option<String> {
-        if let Some(cidr) = self.assigned(node) {
-            let cidr = cidr.to_owned();
-            if target_rv.is_none() {
-                if let Some(p) = self.pending.get_mut(node) {
-                    p.target_rv = None;
-                }
-            }
-            return Some(cidr);
+    /// The decision for `node`, which names no range in the snapshot just
+    /// applied (only an [`AllocationGuard`] calls this): an unsettled
+    /// earlier write is fenced, never retried ([`Assignment::Fence`]), and
+    /// a committed one awaited ([`Assignment::Settling`]); otherwise its
+    /// pinned block, else the lowest free one, is recorded as its one
+    /// outstanding write preconditioned on `target_rv`
+    /// ([`Assignment::Write`]).
+    fn allocate_for(&mut self, node: &str, target_rv: &str) -> Assignment {
+        if let Some(p) = self.pending.get(node) {
+            return if p.committed {
+                Assignment::Settling
+            } else {
+                Assignment::Fence(p.target_rv.clone())
+            };
         }
+        let held = if let Some(pin) = self.pins.get(node) {
+            if pin
+                .span
+                .is_some_and(|s| !self.overlapping(node, &[s]).is_empty())
+            {
+                return Assignment::Unavailable;
+            }
+            pin.clone()
+        } else {
+            match self.free_block(node) {
+                Some(h) => h,
+                None => return Assignment::Unavailable,
+            }
+        };
+        let cidr = held.cidr.clone();
+        self.pending.insert(
+            node.to_owned(),
+            Pending {
+                held,
+                target_rv: target_rv.to_owned(),
+                committed: false,
+            },
+        );
+        Assignment::Write(cidr)
+    }
+
+    /// The lowest free block for `node` (not recorded), or `None` after
+    /// reporting `CIDRNotAvailable` once.
+    fn free_block(&mut self, node: &str) -> Option<Held> {
         let Some(idx) = self.lowest_free() else {
             let legacy = self
                 .multi_block_holder(node)
@@ -685,20 +835,12 @@ impl NodeCidrAllocator {
             self.report_as(node, "", REASON_CIDR_NOT_AVAILABLE, msg, legacy);
             return None;
         };
-        let cidr = self.policy.block(idx).to_string();
-        self.pending.insert(
-            node.to_owned(),
-            Pending {
-                held: Held {
-                    cidr: cidr.clone(),
-                    span: Some((idx, idx)),
-                },
-                target_rv: target_rv.map(str::to_owned),
-            },
-        );
         self.reported
             .remove(&(node.to_owned(), REASON_CIDR_NOT_AVAILABLE));
-        Some(cidr)
+        Some(Held {
+            cidr: self.policy.block(idx).to_string(),
+            span: Some((idx, idx)),
+        })
     }
 
     /// F-131: the steps to free `node`'s multi-block `spec.podCIDR`
@@ -740,10 +882,7 @@ impl NodeCidrAllocator {
         if let Some((scalar, first)) = self.inconsistent.get(node) {
             return Some(inconsistent_message(node, scalar, first));
         }
-        let h = self
-            .held
-            .get(node)
-            .or_else(|| self.pending.get(node).map(|p| &p.held))?;
+        let h = self.claim_of(node)?;
         let Some(own) = parse_pod_cidr(&h.cidr) else {
             return Some(format!(
                 "spec.podCIDR {} is not a canonical IPv4 CIDR (host bits set, or not IPv4)",
@@ -784,6 +923,7 @@ impl NodeCidrAllocator {
             .held
             .values()
             .chain(self.pending.values().map(|p| &p.held))
+            .chain(self.pins.values())
             .filter_map(|h| h.span)
             .chain(self.extra.values().flatten().copied())
             .collect();
@@ -999,6 +1139,10 @@ pub struct SharedIpam {
     /// F-326 D8: one allocation at a time, from before its LIST through its
     /// reservation and the outcome of the write carrying it.
     turn: Arc<tokio::sync::Mutex<()>>,
+    /// F-326 D18: signalled whenever a block is freed outside a snapshot
+    /// (a pin dropped, a fenced or refused write), so the node controller
+    /// requeues the Nodes still waiting for one ([`Self::released`]).
+    released: Arc<tokio::sync::Notify>,
 }
 
 /// Re-LISTs before an allocation gives up on a snapshot that keeps
@@ -1012,7 +1156,14 @@ impl SharedIpam {
         Self {
             state: Arc::new(Mutex::new(NodeCidrAllocator::new(policy))),
             turn: Arc::new(tokio::sync::Mutex::new(())),
+            released: Arc::new(tokio::sync::Notify::new()),
         }
+    }
+
+    /// Resolves once a block was freed outside a snapshot since the last
+    /// call returned (one permit is kept while nobody waits).
+    pub async fn released(&self) {
+        self.released.notified().await;
     }
 
     /// Runs `f` under the state lock (reads and reports; an allocation goes
@@ -1099,21 +1250,55 @@ impl AllocationGuard {
         )))
     }
 
-    /// The lowest free block for `node` (after [`Self::refresh`]), held as
-    /// an outstanding assignment whose write is preconditioned on
-    /// `target_rv` (`None`: the server's own claim, held until a snapshot
-    /// shows its Node naming a range). Idempotent per Node. `None` when
-    /// every block is taken (reported once).
-    pub fn allocate(&mut self, node: &str, target_rv: Option<&str>) -> Option<String> {
+    /// The decision for `node`, which names no range in the snapshot just
+    /// applied ([`Self::refresh`]), its write to be preconditioned on
+    /// `target_rv` ([`Assignment`]).
+    pub fn allocate(&mut self, node: &str, target_rv: &str) -> Assignment {
         self.ipam.with(|a| a.allocate_for(node, target_rv))
     }
 
-    /// F-326 D9: settles `node`'s assignment after the write carrying it:
-    /// only [`WriteOutcome::Rejected`] frees the block now; a committed or
-    /// uncertain write keeps it until a snapshot shows the Node naming a
-    /// range, or the Node changed (or gone) without it.
+    /// F-326 D9/D13: settles `node`'s write after it returned: only
+    /// [`WriteOutcome::Rejected`] frees the block now; a committed write
+    /// waits for a snapshot to show it; an uncertain one keeps its block
+    /// until a snapshot shows the Node naming a range, changed or gone, or a
+    /// fence proves it can never commit.
     pub fn record_outcome(&mut self, node: &str, outcome: WriteOutcome) {
         self.ipam.with(|a| a.record_outcome(node, outcome));
+        if outcome == WriteOutcome::Rejected {
+            self.ipam.released.notify_one();
+        }
+    }
+
+    /// F-326 D13/D14: the fence of `node` at `fenced_rv`
+    /// ([`Assignment::Fence`]) committed, so its old write can never commit
+    /// any more: its block is freed (`true`), and `node` must be recomputed
+    /// from a fresh snapshot.
+    pub fn fenced(&mut self, node: &str, fenced_rv: &str) -> bool {
+        let freed = self.ipam.with(|a| a.settle_fenced(node, fenced_rv));
+        if freed {
+            self.ipam.released.notify_one();
+        }
+        freed
+    }
+
+    /// F-326 D15: pins the block of the server's own kubelet configuration
+    /// (after [`Self::refresh`]): the primary its Node names, else the
+    /// lowest free block. It stays held whatever later snapshots show,
+    /// until [`Self::unpin`]. `None` when every block is taken (reported).
+    pub fn pin(&mut self, node: &str) -> Option<String> {
+        self.ipam.with(|a| a.pin(node))
+    }
+
+    /// F-326 D15/D18: releases `node`'s pin (its kubelet was withheld,
+    /// abandoned or stopped) without touching any outstanding controller
+    /// write, and wakes the Nodes waiting for a block. `true` when one was
+    /// held.
+    pub fn unpin(&mut self, node: &str) -> bool {
+        let freed = self.ipam.with(|a| a.unpin(node));
+        if freed {
+            self.ipam.released.notify_one();
+        }
+        freed
     }
 
     /// Runs `f` under the state lock.
@@ -1297,19 +1482,14 @@ mod tests {
         // F-326 D9: an ambiguous write (504) keeps its block through a
         // snapshot that does not show it yet; its late commit then never
         // collides with a later allocation.
+        let w = |c: &str| Assignment::Write(c.to_owned());
         let mut a = alloc("10.244.0.0/16", 24);
         snap(&mut a, &[node("a", "", &[]), node("b", "", &[])], "10");
-        assert_eq!(
-            a.allocate_for("a", Some("1")).as_deref(),
-            Some("10.244.0.0/24")
-        );
+        assert_eq!(a.allocate_for("a", "1"), w("10.244.0.0/24"));
         a.record_outcome("a", WriteOutcome::Uncertain);
         snap(&mut a, &[node("a", "", &[]), node("b", "", &[])], "11");
         assert_eq!(a.assigned("a"), Some("10.244.0.0/24"), "held: may commit");
-        assert_eq!(
-            a.allocate_for("b", Some("1")).as_deref(),
-            Some("10.244.1.0/24")
-        );
+        assert_eq!(a.allocate_for("b", "1"), w("10.244.1.0/24"));
         a.record_outcome("b", WriteOutcome::Committed);
         // The late commit of a's write, and b's.
         let both = [
@@ -1324,17 +1504,15 @@ mod tests {
         // one-block pool).
         let mut one = alloc("10.244.0.0/24", 24);
         snap(&mut one, &[node("c", "", &[]), node("d", "", &[])], "1");
-        assert_eq!(
-            one.allocate_for("c", Some("1")).as_deref(),
-            Some("10.244.0.0/24")
-        );
+        assert_eq!(one.allocate_for("c", "1"), w("10.244.0.0/24"));
         one.record_outcome("c", WriteOutcome::Rejected);
-        assert_eq!(
-            one.allocate_for("d", Some("1")).as_deref(),
-            Some("10.244.0.0/24")
-        );
+        assert_eq!(one.allocate_for("d", "1"), w("10.244.0.0/24"));
         one.record_outcome("d", WriteOutcome::Uncertain);
-        assert_eq!(one.allocate_for("c", Some("1")), None, "d's block held");
+        assert_eq!(
+            one.allocate_for("c", "1"),
+            Assignment::Unavailable,
+            "d's block held"
+        );
         // d changed without naming a range: its write can no longer
         // commit (compare-and-swap on resourceVersion 1), so it is freed.
         snap(
@@ -1343,28 +1521,112 @@ mod tests {
             "2",
         );
         assert_eq!(one.assigned("d"), None);
-        assert_eq!(
-            one.allocate_for("c", Some("1")).as_deref(),
-            Some("10.244.0.0/24")
-        );
+        assert_eq!(one.allocate_for("c", "1"), w("10.244.0.0/24"));
         // A deleted target frees it too.
         one.record_outcome("c", WriteOutcome::Uncertain);
         snap(&mut one, &[], "3");
         assert_eq!(one.assigned("c"), None);
+    }
 
-        // The server's own claim (no precondition) stays held until its
-        // Node names a range, whatever happens to other writes.
-        assert_eq!(
-            one.allocate_for("cp", None).as_deref(),
-            Some("10.244.0.0/24")
+    #[test]
+    fn an_unsettled_write_is_fenced_never_retried_or_freed_by_a_refusal() {
+        // F-326 D13: after an ambiguous write, the Node is never written
+        // again: a retry is a fence, and a refused fence frees nothing.
+        let w = |c: &str| Assignment::Write(c.to_owned());
+        let mut a = alloc("10.244.0.0/16", 24);
+        snap(&mut a, &[node("a", "", &[]), node("b", "", &[])], "5");
+        assert_eq!(a.allocate_for("a", "1"), w("10.244.0.0/24"));
+        a.record_outcome("a", WriteOutcome::Uncertain);
+        snap(&mut a, &[node("a", "", &[]), node("b", "", &[])], "6");
+        // Retrying a is a fence (a refused fence records nothing: the block
+        // stays held), and b never gets a's block.
+        assert_eq!(a.allocate_for("a", "1"), Assignment::Fence("1".to_owned()));
+        assert_eq!(a.allocate_for("a", "1"), Assignment::Fence("1".to_owned()));
+        assert_eq!(a.allocate_for("b", "1"), w("10.244.1.0/24"));
+        assert!(
+            !a.settle_fenced("a", "0"),
+            "a fence at another revision proves nothing"
         );
-        one.record_outcome("cp", WriteOutcome::Rejected);
-        snap(&mut one, &[], "4");
-        assert_eq!(one.assigned("cp"), Some("10.244.0.0/24"));
-        snap(&mut one, &[node("cp", "", &[])], "5");
-        assert_eq!(one.assigned("cp"), Some("10.244.0.0/24"));
-        snap(&mut one, &[node("cp", "", &["10.244.0.0/24"])], "6");
-        assert_eq!(one.assigned("cp"), Some("10.244.0.0/24"), "recorded");
+        assert!(a.settle_fenced("a", "1"));
+        assert_eq!(a.assigned("a"), None);
+        // A committed write is awaited, never fenced.
+        a.record_outcome("b", WriteOutcome::Committed);
+        assert_eq!(a.allocate_for("b", "1"), Assignment::Settling);
+        assert!(!a.settle_fenced("b", "1"));
+    }
+
+    #[test]
+    fn a_fence_frees_a_block_a_fresh_list_shows_held_elsewhere() {
+        // F-326 D14: a's write (503) may not have reached storage; a third
+        // party then names the same block on b. a is fenced, never handed
+        // b's block again, and gets a disjoint one once fenced.
+        let mut a = alloc("10.244.0.0/16", 24);
+        snap(&mut a, &[node("a", "", &[])], "3");
+        assert_eq!(
+            a.allocate_for("a", "1"),
+            Assignment::Write("10.244.0.0/24".to_owned())
+        );
+        a.record_outcome("a", WriteOutcome::Uncertain);
+        let both = [node("a", "", &[]), node("b", "", &["10.244.0.0/24"])];
+        snap(&mut a, &both, "4");
+        assert_eq!(a.allocate_for("a", "1"), Assignment::Fence("1".to_owned()));
+        assert!(a.settle_fenced("a", "1"));
+        snap(
+            &mut a,
+            &[with_rv(node("a", "", &[]), "2"), both[1].clone()],
+            "5",
+        );
+        assert_eq!(
+            a.allocate_for("a", "2"),
+            Assignment::Write("10.244.1.0/24".to_owned())
+        );
+    }
+
+    #[test]
+    fn the_local_kubelets_block_stays_pinned_until_released() {
+        // F-326 D15/D18: the block in the server's own kubelet config is
+        // held whatever snapshots show (its Node observed, deleted), never
+        // given to another Node, and freed only by unpin.
+        let mut a = alloc("10.244.0.0/24", 24);
+        snap(&mut a, &[node("cp", "", &["10.244.0.0/24"])], "1");
+        assert_eq!(a.pin("cp").as_deref(), Some("10.244.0.0/24"), "inherited");
+        snap(&mut a, &[node("w", "", &[])], "2");
+        assert_eq!(a.allocate_for("w", "1"), Assignment::Unavailable);
+        assert_eq!(a.pin("cp").as_deref(), Some("10.244.0.0/24"), "idempotent");
+        // The controller writing cp itself uses the pinned block.
+        snap(&mut a, &[node("cp", "", &[]), node("w", "", &[])], "3");
+        assert_eq!(
+            a.allocate_for("cp", "1"),
+            Assignment::Write("10.244.0.0/24".to_owned())
+        );
+        a.record_outcome("cp", WriteOutcome::Rejected);
+        assert_eq!(
+            a.assigned("cp"),
+            Some("10.244.0.0/24"),
+            "a refusal keeps the pin"
+        );
+        assert!(a.unpin("cp"));
+        assert!(!a.unpin("cp"));
+        snap(&mut a, &[node("w", "", &[])], "4");
+        assert_eq!(
+            a.allocate_for("w", "1"),
+            Assignment::Write("10.244.0.0/24".to_owned())
+        );
+        // Unpinning leaves an outstanding controller write alone.
+        let mut b = alloc("10.244.0.0/24", 24);
+        snap(&mut b, &[node("cp", "", &[])], "1");
+        assert_eq!(b.pin("cp").as_deref(), Some("10.244.0.0/24"), "fresh");
+        assert_eq!(
+            b.allocate_for("cp", "1"),
+            Assignment::Write("10.244.0.0/24".to_owned())
+        );
+        b.record_outcome("cp", WriteOutcome::Uncertain);
+        assert!(b.unpin("cp"));
+        assert_eq!(
+            b.assigned("cp"),
+            Some("10.244.0.0/24"),
+            "the write still holds it"
+        );
     }
 
     #[test]
@@ -1401,13 +1663,46 @@ mod tests {
         }
     }
 
+    /// F-326 B3: one Node with both an inconsistent scalar and an overlap
+    /// is warned about both, once each; an unchanged snapshot warns again
+    /// about neither.
     #[test]
-    fn snapshot_reports_name_the_ranges_and_repeat_only_on_change() {
-        // F-326 B2.
+    fn one_node_inconsistent_and_overlapping_gets_both_warnings_once() {
         let mut a = alloc("10.244.0.0/16", 24);
         let nodes = [
             node("a", "", &["10.244.1.0/24"]),
-            node("b", "", &["10.244.9.0/24", "10.244.1.128/25"]),
+            node("both", "10.244.7.0/24", &["10.244.1.0/24"]),
+        ];
+        let refs: Vec<&Node> = nodes.iter().collect();
+        a.report_snapshot(&refs);
+        let first = a.take_reports();
+        let mut on_both: Vec<&str> = first
+            .iter()
+            .filter(|r| r.node == "both")
+            .map(|r| r.reason)
+            .collect();
+        on_both.sort_unstable();
+        let mut want = [REASON_POD_CIDR_INCONSISTENT, REASON_POD_CIDR_OVERLAP];
+        want.sort_unstable();
+        assert_eq!(on_both, want, "{first:?}");
+        assert!(
+            first.iter().any(|r| r.node == "both"
+                && r.reason == REASON_POD_CIDR_OVERLAP
+                && r.message.contains("of node a")),
+            "{first:?}"
+        );
+        a.report_snapshot(&refs);
+        let again = a.take_reports();
+        assert!(again.is_empty(), "{again:?}");
+    }
+
+    #[test]
+    fn snapshot_reports_name_the_ranges_and_repeat_only_on_change() {
+        // F-326 B2 (B3: b is a valid dual-stack list, IPv6 first).
+        let mut a = alloc("10.244.0.0/16", 24);
+        let nodes = [
+            node("a", "", &["10.244.1.0/24"]),
+            node("b", "", &["fd00:2::/64", "10.244.1.128/25"]),
             node("bad", "10.244.5.0/24", &["10.244.6.0/24"]),
         ];
         let refs: Vec<&Node> = nodes.iter().collect();
@@ -1431,7 +1726,7 @@ mod tests {
             mb.contains("10.244.1.128/25 with 10.244.1.0/24 of node a"),
             "{mb}"
         );
-        assert!(!mb.contains("10.244.9.0/24"), "{mb}");
+        assert!(!mb.contains("fd00:2::/64"), "{mb}");
         assert!(msg("bad", REASON_POD_CIDR_INCONSISTENT).contains("10.244.6.0/24"));
         assert_eq!(first.len(), 3, "{first:?}");
         // An unchanged snapshot reports nothing new.

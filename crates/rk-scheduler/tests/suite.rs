@@ -41,8 +41,8 @@ use rk_client_api::{
 use rk_informer::{InformerEvent, ShutdownController};
 use rk_scheduler::{
     BackoffPolicy, BindCompletion, BindOutcome, BindVerdict, BindingObject, ClusterEvent,
-    CycleOutcome, EventObject, FakeClock, MAX_ASSUME_TTL, NamespaceObject, NodeObject, PodObject,
-    QueueLocation, ReplicaSetObject, RunStats, Scheduler, SchedulerCore, SchedulerEvent,
+    CycleOutcome, EventObject, FakeClock, MAX_ASSUME_TTL, NamespaceObject, NodeGate, NodeObject,
+    PodObject, QueueLocation, ReplicaSetObject, RunStats, Scheduler, SchedulerCore, SchedulerEvent,
     SchedulerOptions, SchedulingQueue, ServiceObject, SpreadSourceEvent, SpreadSourceKind,
     bind_error_is_ambiguous, bind_verdict, pod_to_input, quantity_milli, report_is_current,
 };
@@ -1483,6 +1483,51 @@ async fn e2e_bind_failure_rolls_back_and_retries_after_backoff() {
     assert_eq!(stats.backoff_timer_fires, 1);
 }
 
+/// F-326 D16/D17 through the running scheduler: with the held Node's gate
+/// closed from the start, a Pod selecting it is never bound there (the
+/// first cycle included) while an ordinary Pod binds to the worker;
+/// opening the gate admits the Node and the waiting Pod binds to it.
+#[tokio::test(start_paused = true)]
+async fn e2e_held_node_gets_no_binding_until_its_gate_opens() {
+    let mut want_cp = pod("default", "want-cp", "1", "1Gi");
+    want_cp.spec.node_selector = Some(smap(&[("kubernetes.io/hostname", "cp")]));
+    let cluster = Cluster::new(
+        &[node("cp", "64", "256Gi"), node("w1", "4", "8Gi")],
+        &[want_cp, pod("default", "anywhere", "1", "1Gi")],
+    );
+    let gate = NodeGate::closed("cp");
+    let (jh, ctl, mut rx) = cluster.start_with(
+        SchedulerOptions {
+            held_node: Some(Arc::clone(&gate)),
+            ..SchedulerOptions::default()
+        },
+        None,
+    );
+    let mut first = Vec::new();
+    for _ in 0..2 {
+        first.push(match next(&mut rx).await {
+            SchedulerEvent::Bound { pod, node } => format!("bound {pod} {node}"),
+            SchedulerEvent::Unschedulable { pod, .. } => format!("unschedulable {pod}"),
+            other => panic!("unexpected {other:?}"),
+        });
+    }
+    first.sort();
+    assert_eq!(
+        first,
+        ["bound default/anywhere w1", "unschedulable default/want-cp"]
+    );
+    gate.open();
+    assert_eq!(
+        next(&mut rx).await,
+        SchedulerEvent::Bound {
+            pod: "default/want-cp".into(),
+            node: "cp".into()
+        }
+    );
+    let stats = stop(jh, &ctl).await;
+    assert_eq!(stats.bound, 2);
+}
+
 #[tokio::test(start_paused = true)]
 async fn e2e_unschedulable_patches_condition_then_schedules_on_node_add_without_timers() {
     let cluster = Cluster::new(
@@ -2248,6 +2293,49 @@ fn core_scoring_strategy_and_system_default_spread() {
     }
     add_pod(&mut c, owned("api-new"));
     assert_eq!(cycle(&mut c).as_deref(), Some("n1"));
+}
+
+/// F-326 D16/D17: a held Node ([`NodeGate`]) is never a binding
+/// candidate while its gate is closed, from the first cycle on and however
+/// Ready and untainted it looks; other Nodes schedule normally. Opening the
+/// gate admits it as last seen and the Pod waiting for it binds there.
+#[test]
+fn core_held_node_is_excluded_until_its_gate_opens() {
+    let gate = NodeGate::closed("cp");
+    let options = SchedulerOptions {
+        held_node: Some(Arc::clone(&gate)),
+        ..SchedulerOptions::default()
+    };
+    let clock = FakeClock::new();
+    let mut c: Core = SchedulerCore::new(&options, Arc::clone(&clock));
+    let mut cp = node("cp", "64", "256Gi");
+    add_node(&mut c, cp.clone());
+    add_node(&mut c, node("w1", "4", "8Gi"));
+    assert_eq!(c.snapshot().num_nodes(), 1, "only w1 is admitted");
+
+    let mut want_cp = pod("ns", "want-cp", "1", "1Gi");
+    want_cp.spec.node_selector = Some(smap(&[("kubernetes.io/hostname", "cp")]));
+    add_pod(&mut c, want_cp);
+    assert_eq!(cycle(&mut c), None, "never bound to the held Node");
+    add_pod(&mut c, pod("ns", "anywhere", "1", "1Gi"));
+    assert_eq!(cycle(&mut c).as_deref(), Some("w1"));
+
+    // A later update while closed is kept, still not admitted.
+    cp.metadata.labels = Some(smap(&[("kubernetes.io/hostname", "cp"), ("zone", "a")]));
+    cp.metadata.resource_version = next_rv();
+    assert!(c.on_node_event(&InformerEvent::Modified {
+        old: Arc::new(NodeObject(cp.clone())),
+        new: Arc::new(NodeObject(cp)),
+    }));
+    assert_eq!(c.snapshot().num_nodes(), 1);
+
+    gate.open();
+    assert!(c.on_gate_opened());
+    assert_eq!(c.snapshot().num_nodes(), 2, "admitted as last seen");
+    clock.advance(Duration::from_secs(60));
+    c.queue_mut().flush_backoff_completed();
+    assert_eq!(cycle(&mut c).as_deref(), Some("cp"));
+    assert!(!c.on_gate_opened(), "nothing left to admit");
 }
 
 /// `allowed_node`: a single-node server never admits any other Node as a

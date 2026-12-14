@@ -126,6 +126,56 @@ impl Default for PreemptionOptions {
     }
 }
 
+/// A Node held OUT of scheduling until its gate opens
+/// ([`SchedulerOptions::held_node`]).
+///
+/// `rustkube-server-single` closes it on its own Node while the embedded
+/// kubelet's outcome is not yet definitive (pod CIDR claim, default CNI
+/// setup, registration), and opens it only once that kubelet registered:
+/// a Node whose kubelet is withheld stays out of this scheduler for the
+/// whole boot, whatever its stored `Ready` condition or taints say and
+/// whether or not marking it through the API succeeded. The gate is local
+/// to this scheduler: it never writes the API, and worker scheduling,
+/// admin cordons and taints are unchanged.
+#[derive(Debug)]
+pub struct NodeGate {
+    node: String,
+    open: watch::Sender<bool>,
+}
+
+impl NodeGate {
+    /// A closed gate on Node `node`.
+    #[must_use]
+    pub fn closed(node: impl Into<String>) -> Arc<Self> {
+        Arc::new(Self {
+            node: node.into(),
+            open: watch::Sender::new(false),
+        })
+    }
+
+    /// The gated Node's name.
+    #[must_use]
+    pub fn node(&self) -> &str {
+        &self.node
+    }
+
+    /// Opens the gate (for good): the scheduler admits the Node as last
+    /// seen.
+    pub fn open(&self) {
+        self.open.send_replace(true);
+    }
+
+    /// `true` once [`Self::open`] ran.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        *self.open.borrow()
+    }
+
+    fn subscribe(&self) -> watch::Receiver<bool> {
+        self.open.subscribe()
+    }
+}
+
 /// Scheduler configuration.
 #[derive(Clone, Debug)]
 pub struct SchedulerOptions {
@@ -161,6 +211,10 @@ pub struct SchedulerOptions {
     /// can never receive a binding after a `--node-name` rename). `None` (the
     /// default) leaves multi-node scheduling completely unchanged.
     pub allowed_node: Option<String>,
+    /// F-326 D16/D17: a Node never admitted into the scheduling snapshot,
+    /// from the first cycle on, until its [`NodeGate`] opens; it is then
+    /// admitted as last seen. `None` (the default) gates nothing.
+    pub held_node: Option<Arc<NodeGate>>,
     /// Track 09 `VolumeBinding` + `NodeVolumeLimits` plugins (PVC-aware
     /// Filter / Score / Reserve / PreBind, `WaitForFirstConsumer`). Requires
     /// the API server to serve `persistentvolumeclaims`, `persistentvolumes`
@@ -209,6 +263,7 @@ impl Default for SchedulerOptions {
             status_patch_attempts: 3,
             default_spread: true,
             allowed_node: None,
+            held_node: None,
             volume_binding: None,
             decline_volume_claims: false,
             shadow: None,
@@ -944,6 +999,10 @@ pub struct SchedulerCore<K: Clock> {
     defaults: DefaultSpreadSources,
     default_spread: bool,
     allowed_node: Option<String>,
+    /// [`SchedulerOptions::held_node`], and the gated Node as last seen
+    /// while its gate is closed.
+    held_node: Option<Arc<NodeGate>>,
+    held_last: Option<Arc<NodeObject>>,
     invalid_objects: u64,
     last_invalid: Option<(String, String)>,
     /// `(attempt, uid)` of binds the Pod watch confirmed whose
@@ -1045,6 +1104,8 @@ impl<K: Clock> SchedulerCore<K> {
             defaults: DefaultSpreadSources::default(),
             default_spread: options.default_spread,
             allowed_node: options.allowed_node.clone(),
+            held_node: options.held_node.clone(),
+            held_last: None,
             invalid_objects: 0,
             last_invalid: None,
             confirmed_binds: Vec::new(),
@@ -2228,6 +2289,13 @@ impl<K: Clock> SchedulerCore<K> {
                     return false;
                 }
                 self.nodes.remove(&m.name);
+                if self
+                    .held_last
+                    .as_ref()
+                    .is_some_and(|h| h.0.metadata.name == m.name)
+                {
+                    self.held_last = None;
+                }
                 if let Some(sh) = self.shadow.as_mut() {
                     sh.remove_node(&m.name);
                 }
@@ -2265,42 +2333,70 @@ impl<K: Clock> SchedulerCore<K> {
                     }
                     return true;
                 }
-                let input = node_to_input(&obj.0);
-                if self.nodes.get(&m.name) == Some(&input) {
-                    // Status heartbeat (conditions, images, ...) that leaves
-                    // every scheduling input unchanged: the snapshot (and the
-                    // volume plugin's labels) already hold exactly this node
-                    // -- `self.nodes` only keeps successfully upserted
-                    // inputs -- and `node_update_event` would be empty, so
-                    // re-compiling it would change nothing.
+                if self
+                    .held_node
+                    .as_ref()
+                    .is_some_and(|g| g.node() == m.name && !g.is_open())
+                {
+                    // Gated: kept as last seen, admitted when the gate opens.
+                    self.held_last = Some(Arc::clone(obj));
+                    let had = self.nodes.remove(&m.name).is_some();
+                    if self.snapshot.remove_node(&m.name) || had {
+                        self.queue.on_event(ClusterEvent::NODE_DELETE);
+                    }
                     return true;
                 }
-                if self.snapshot.upsert_node(&input).is_err() {
-                    // Invalid (negative) allocatable: never schedule onto it.
-                    self.invalid_objects += 1;
-                    self.nodes.remove(&m.name);
-                    self.snapshot.remove_node(&m.name);
-                    return true;
-                }
-                if let Some(v) = self.volumes.as_mut() {
-                    let labels = obj.0.metadata.labels.clone().unwrap_or_default();
-                    v.set_node_labels(&m.name, Some(labels));
-                }
-                // Replace in place: no key `String` for a known node.
-                let event = match self.nodes.get_mut(&m.name) {
-                    None => {
-                        self.nodes.insert(input.name.clone(), input);
-                        ClusterEvent::NODE_ADD
-                    }
-                    Some(slot) => {
-                        let old = std::mem::replace(slot, input);
-                        node_update_event(&old, Some(&*slot))
-                    }
-                };
-                self.queue.on_event(event);
-                true
+                self.admit_node(obj)
             }
         }
+    }
+
+    /// F-326 D16/D17: the gate of [`SchedulerOptions::held_node`] opened:
+    /// admits the gated Node as last seen (`false`: none was seen).
+    pub fn on_gate_opened(&mut self) -> bool {
+        match self.held_last.take() {
+            Some(obj) => self.admit_node(&obj),
+            None => false,
+        }
+    }
+
+    /// Admits (or updates) an accepted Node in the scheduling snapshot.
+    fn admit_node(&mut self, obj: &Arc<NodeObject>) -> bool {
+        let m = &obj.0.metadata;
+        let input = node_to_input(&obj.0);
+        if self.nodes.get(&m.name) == Some(&input) {
+            // Status heartbeat (conditions, images, ...) that leaves
+            // every scheduling input unchanged: the snapshot (and the
+            // volume plugin's labels) already hold exactly this node
+            // -- `self.nodes` only keeps successfully upserted
+            // inputs -- and `node_update_event` would be empty, so
+            // re-compiling it would change nothing.
+            return true;
+        }
+        if self.snapshot.upsert_node(&input).is_err() {
+            // Invalid (negative) allocatable: never schedule onto it.
+            self.invalid_objects += 1;
+            self.nodes.remove(&m.name);
+            self.snapshot.remove_node(&m.name);
+            return true;
+        }
+        if let Some(v) = self.volumes.as_mut() {
+            let labels = obj.0.metadata.labels.clone().unwrap_or_default();
+            v.set_node_labels(&m.name, Some(labels));
+        }
+        // Replace in place: no key `String` for a known node.
+        let event = match self.nodes.get_mut(&m.name) {
+            None => {
+                self.nodes.insert(input.name.clone(), input);
+                ClusterEvent::NODE_ADD
+            }
+            Some(slot) => {
+                let old = std::mem::replace(slot, input);
+                node_update_event(&old, Some(&*slot))
+            }
+        };
+        self.queue.on_event(event);
+        true
     }
 
     /// Applies a Namespace informer event; `false` when dropped as stale.
@@ -4245,6 +4341,8 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Scheduler<C> {
             options.max_in_flight_binds.max(1),
             options.max_in_flight_reports,
         );
+        // Subscribed before seeding: an opening after it always wakes the loop.
+        let mut gate = options.held_node.as_ref().map(|g| g.subscribe());
         drop(options);
         let handle = factory.start()?;
         let synced = tokio::select! {
@@ -4290,6 +4388,7 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Scheduler<C> {
             &io,
             &clock,
             &mut subs,
+            &mut gate,
             &mut shutdown,
             limits,
         ))
@@ -4297,6 +4396,18 @@ impl<C: RkClient + Clone + Send + Sync + 'static> Scheduler<C> {
         handle.shutdown_and_join().await;
         Ok(stats)
     }
+}
+
+/// Resolves once the [`NodeGate`] opens (then `gate` is cleared: it never
+/// closes again); `None` at once when there is no gate (the branch stays
+/// disabled) or it can no longer open.
+async fn gate_opened(gate: &mut Option<watch::Receiver<bool>>) -> Option<()> {
+    let opened = {
+        let rx = gate.as_mut()?;
+        rx.wait_for(|open| *open).await.is_ok()
+    };
+    *gate = None;
+    opened.then_some(())
 }
 
 /// Live informer subscriptions multiplexed by [`event_loop`].
@@ -4323,6 +4434,7 @@ async fn event_loop<C: RkClient + Clone + Send + Sync + 'static>(
     io: &Io<C>,
     clock: &TokioClock,
     subs: &mut LiveSubs,
+    gate: &mut Option<watch::Receiver<bool>>,
     shutdown: &mut ShutdownSignal,
     limits: (usize, usize),
 ) -> RunStats {
@@ -4348,6 +4460,9 @@ async fn event_loop<C: RkClient + Clone + Send + Sync + 'static>(
             Some(e) = subs.nodes.recv() => {
                 stats.informer_events += 1;
                 core.on_node_event(&e);
+            }
+            Some(()) = gate_opened(gate) => {
+                core.on_gate_opened();
             }
             Some(e) = subs.namespaces.recv() => {
                 stats.informer_events += 1;
