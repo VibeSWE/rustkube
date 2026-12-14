@@ -619,18 +619,25 @@ async fn hanging_status_io_never_delays_the_kill() {
 }
 
 /// A deleted pod whose final status cannot be written yet keeps its API
-/// object, sandbox and logs until the status is delivered (upstream
-/// `canBeDeleted` / `PodResourcesAreReclaimed`); the kill itself is not
-/// held back. Once writes recover, the terminal status is published first,
-/// then everything is removed.
+/// object until the status is delivered (upstream `canBeDeleted` /
+/// `PodResourcesAreReclaimed`); the kill itself is not held back. F-330 r4:
+/// its sandbox and logs are only removed once its final outcome is durable
+/// — while the per-pod record cannot be written either, nothing is removed;
+/// once it is recorded, the removal proceeds without waiting for the API.
+/// Once writes recover, the terminal status is published first, then the
+/// pod is deleted.
 #[tokio::test(start_paused = true)]
 async fn deleted_pod_waits_for_its_final_status_before_removal() {
-    let h = Harness::start().await;
+    let store = std::sync::Arc::new(rk_kubelet::checkpoint::CheckpointDir::in_memory());
+    let mut cfg = config();
+    cfg.checkpoints = Some(std::sync::Arc::clone(&store));
+    let h = Harness::start_with(cfg).await;
     let mut p = pod("web", vec![container("app")]);
     p.spec.termination_grace_period_seconds = Some(1);
     h.create_pod(&p);
     wait_until("Ready", Duration::from_secs(30), || ready(&h)).await;
     fail_status_writes(&h);
+    store.set_fail_writes(true);
     h.api.delete::<v1::Pod>(NS, "web", Some(1)).expect("delete");
     wait_until("killed", Duration::from_secs(30), || {
         !h.ops_matching("stop app#0").is_empty()
@@ -643,6 +650,13 @@ async fn deleted_pod_waits_for_its_final_status_before_removal() {
         "{:?}",
         h.rt.op_names()
     );
+    store.set_fail_writes(false);
+    wait_until("removed once recorded", Duration::from_secs(60), || {
+        !h.ops_matching("remove_sandbox").is_empty()
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    assert!(h.pod("web").is_some(), "deleted before its final status");
     h.api.clear_faults();
     wait_until("deleted", Duration::from_secs(120), || {
         h.pod("web").is_none()
@@ -656,6 +670,5 @@ async fn deleted_pod_waits_for_its_final_status_before_removal() {
         delivered,
         "the final status was published before the delete"
     );
-    assert!(!h.ops_matching("remove_sandbox").is_empty());
     h.kubelet.shutdown().await;
 }
