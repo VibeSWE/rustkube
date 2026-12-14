@@ -1145,6 +1145,7 @@ fn apply_common(cfg: &mut AgentConfig, f: CommonFlags) -> Result<(), String> {
     cfg.proxy = match f.proxy {
         Some(true) => AgentProxy::Nftables,
         None if !f.fake => AgentProxy::Nftables,
+        None => AgentProxy::Off, // NEGATIVE CONTROL R3-5
         // Without the proxy, a table an earlier proxy run from this data
         // dir kept is retired (RC16FC-07-A2-1), whatever the runtime: a
         // `--fake-runtime --enable-proxy` run programs the host too (R3-5).
