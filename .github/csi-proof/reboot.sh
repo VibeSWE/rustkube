@@ -34,7 +34,7 @@ die() { log "SETUP FAILED: $*"   # every reboot case not yet written counts as F
 on() { echo "[$N] $1" >>"$O/commands.txt"; ssh -o BatchMode=yes -o ConnectTimeout=10 "$N" 'sudo -n bash -uo pipefail -s' <<<"$1"; }
 until_true() { local n=$1; shift; for _ in $(seq 1 "$n"); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
 kc() { kubectl --kubeconfig "$KC" --request-timeout=20s "$@"; }
-cleanup() { rc=$?
+cleanup() { rc=$?; set +e   # never let a dead server change the exit code here
   on "journalctl -u rkcsi.service --no-pager -b -2 2>/dev/null | tail -c 300000; echo '=== boot -1'; journalctl -u rkcsi.service --no-pager -b -1 2>/dev/null | tail -c 300000; echo '=== this boot'; journalctl -u rkcsi.service --no-pager -b 0 | tail -c 400000" >"$O/server.log" 2>&1 || true
   [ -s "$KC" ] && { kc get nodes,pods,pvc,pv -A -o wide >"$O/objects.txt" 2>&1; kc get events -A --sort-by=.lastTimestamp >"$O/events.txt" 2>&1; }
   rm -f "$KC"; exit "$rc"; }

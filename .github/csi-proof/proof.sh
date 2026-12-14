@@ -134,7 +134,7 @@ LP9=$LPR/pvc-${U9}_default_rk-lp9   # r5 (d): RWO local volume shared by sh-1 + 
 RK_PID=
 DRVRAW=$R/drvraw/raw.log
 drv_raw() { cat "$DRVRAW" 2>/dev/null || true; }
-cleanup() { rc=$?
+cleanup() { rc=$?; set +e   # never let a dead server change the exit code here
   kc logs -n default csi-hostpathplugin-0 -c hostpath >"$O/driver-hostpath.log" 2>&1 || true
   drv_raw >"$O/driver-hostpath-raw.log"   # scrubbed below with every other collected file
   umount "${FM_T:-/nonexistent}" 2>/dev/null || true; umount "${SH1_T:-/nonexistent}" 2>/dev/null || true
@@ -877,16 +877,17 @@ if [ "$fm_on" = yes ] && [ "$fst" = tmpfs ] && [ "$mk" = foreign ] && [ "$(stat 
    && [ "${dl6:-0}" -eq 0 ] && [ "${fmev:-0}" -ge 1 ] && [ -n "$fm_pub" ] && [ "$fm_held" = "$fm_cov" ]; then held=yes; else held=no; fi
 # the cover goes away: the pod must recover (verified publication, no more FailedMount, the volume readable)
 [ "$fm_on" = yes ] && umount "$FM_T" 2>/dev/null || true
-T_UNCOVER=$(date -u +%FT%TZ); rec=no; rd6=
+T_UNCOVER=$(date -u +%FT%TZ); TU0=$(date -u +%s); rec=no; rd6=
 for _ in $(seq 1 24); do
   sleep 5
   rd6=$(kc exec fm-1 -- cat /data/sentinel 2>/dev/null | tail -n 1 || true)
   [ "$rd6" = sentinel ] && running fm-1 && { rec=yes; break; }
 done
+rec_s=$(( $(date -u +%s) - TU0 ))
 sleep 20
 fmev2=$(kc get events --field-selector involvedObject.name=fm-1 -o json 2>/dev/null | python3 -I -c 'import json, sys, datetime; t = (datetime.datetime.utcnow() - datetime.timedelta(seconds=15)).strftime("%Y-%m-%dT%H:%M:%SZ"); print(sum(1 for e in json.load(sys.stdin)["items"] if e.get("reason") == "FailedMount" and (e.get("lastTimestamp") or e.get("eventTime") or "") >= t))' 2>/dev/null || echo "?")
 fm_after=$(mounts_at "${FM_T:-/nonexistent}")
-why="$why; HELD: $held; cover removed at $T_UNCOVER: recovered: $rec (fm-1 $(phase fm-1), /data reads '${rd6:-nothing}'), mounts at the target now [$fm_after] (want the original [$fm_pub]), FailedMount in the last 15 s: $fmev2"
+why="$why; HELD: $held; cover removed at $T_UNCOVER: recovered: $rec after ${rec_s} s (cap 120 s, the next sync; not the ~11 min FailedMount backoff) (fm-1 $(phase fm-1), /data reads '${rd6:-nothing}'), mounts at the target now [$fm_after] (want the original [$fm_pub]), FailedMount in the last 15 s: $fmev2"
 if [ "$held" = yes ] && [ "$rec" = yes ] && [ "$fm_after" = "$fm_pub" ] && [ "$fmev2" = 0 ]; then case_line csi_r4_foreign_cover_held_then_recovers PASS "$why"
 else case_line csi_r4_foreign_cover_held_then_recovers FAIL "$why"; fi
 # r5 (d) evaluation (well over 60 s after the restart by now)

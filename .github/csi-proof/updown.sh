@@ -25,7 +25,8 @@ LPR=/var/lib/rancher/k3s/storage
 UA=$(python3 -I -c 'import uuid; print(uuid.uuid4())'); UB=$(python3 -I -c 'import uuid; print(uuid.uuid4())')
 LA=$LPR/pvc-${UA}_default_ud-a; LB=$LPR/pvc-${UB}_default_ud-b
 RK_PID=
-cleanup() { rc=$?; [ -n "$RK_PID" ] && kill "$RK_PID" 2>/dev/null; wait 2>/dev/null
+cleanup() { rc=$?; set +e   # the case lines are already written: a dead server must not turn rc 0 into 1 here
+  [ -n "$RK_PID" ] && kill "$RK_PID" 2>/dev/null; wait 2>/dev/null
   [ -s "$KC" ] && { kc get pods,pvc,pv -A -o wide >"$O/objects.txt" 2>&1; kc get events -A --sort-by=.lastTimestamp >"$O/events.txt" 2>&1; }
   exit $rc; }
 trap cleanup EXIT
