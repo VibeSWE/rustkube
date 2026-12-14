@@ -1416,3 +1416,176 @@ fn uninstall_all(units: &Path) {
     }
     assert_eq!(installed_roles(units), (false, false));
 }
+
+/// The default CNI search path: `/opt/cni/bin`, then the distro dirs.
+fn default_cni_search_path() -> Vec<PathBuf> {
+    vec![
+        pb("/opt/cni/bin"),
+        pb("/usr/libexec/cni"),
+        pb("/usr/lib/cni"),
+    ]
+}
+
+#[test]
+fn f322_cni_del_searches_the_journals_nodes_persisted_then_configured_path() {
+    let mut layout = Layout::default();
+    layout.data_dirs.push(pb("/srv/rk"));
+    let conf = |l: &mut Layout, dirs: &[&str]| {
+        l.set_cni_path(
+            Path::new("/srv/rk"),
+            dirs.iter().map(|d| pb(d)).collect(),
+            CniPathSource::Configured,
+        );
+    };
+    conf(&mut layout, &["/opt/rk-rehearsal-cni", "/opt/other"]);
+    // Both journal layouts of that data dir, in the configured order.
+    for state_dir in ["/srv/rk/cni", "/srv/rk/cni/results"] {
+        assert_eq!(
+            layout.cni_search_path(Path::new(state_dir)),
+            [pb("/opt/rk-rehearsal-cni"), pb("/opt/other")],
+            "{state_dir}"
+        );
+    }
+    // Another node's journals keep their own (here: unknown) path.
+    assert_eq!(
+        layout.cni_search_path(Path::new("/var/lib/rustkube-agent/cni")),
+        default_cni_search_path()
+    );
+    // The configured default dir alone searches the distro dirs too, as
+    // the default pod network's ADD did.
+    conf(&mut layout, &["/opt/cni/bin"]);
+    assert_eq!(
+        layout.cni_search_path(Path::new("/srv/rk/cni")),
+        default_cni_search_path()
+    );
+    // A persisted path is used verbatim and a configured one never
+    // replaces it.
+    layout.set_cni_path(
+        Path::new("/srv/rk"),
+        vec![pb("/opt/cni/bin")],
+        CniPathSource::Persisted,
+    );
+    conf(&mut layout, &["/opt/elsewhere"]);
+    assert_eq!(
+        layout.cni_search_path(Path::new("/srv/rk/cni")),
+        [pb("/opt/cni/bin")]
+    );
+    assert_eq!(
+        cni_data_dir(Path::new("/srv/rk/cni/results")),
+        Path::new("/srv/rk")
+    );
+    assert_eq!(cni_data_dir(Path::new("/srv/rk/cni")), Path::new("/srv/rk"));
+}
+
+#[test]
+fn f322_each_role_carries_the_cni_bin_dir_of_its_own_unit() {
+    use crate::hostroles::{agent_facts, unit_env, unit_settings};
+    let tmp = tempfile::TempDir::new().unwrap();
+    let unit = service::render(
+        &service::Mode::Agent(service::AgentJoin {
+            server: "https://10.0.0.5:6443".to_owned(),
+            ca_cert: pb("/root/ca.crt"),
+            token_file: pb(service::JOIN_TOKEN_FILE),
+            node_name: "w1".to_owned(),
+            data_dir: pb("/srv/worker"),
+        }),
+        Path::new(service::DEFAULT_BIN),
+        false,
+    )
+    .unwrap();
+    let s = unit_settings(&[unit[1].1.clone()]);
+    let agent_env = |text: &'static str| {
+        move |p: &Path| {
+            if p == Path::new(service::AGENT_ENV_FILE) {
+                Ok(text.to_owned())
+            } else {
+                Err(std::io::Error::from(std::io::ErrorKind::NotFound))
+            }
+        }
+    };
+    // Its agent.env names a plugin dir: the agent's journals use it.
+    let read = agent_env("RUSTKUBE_AGENT_ARGS=--cni-bin-dir /opt/k3s-cni\n");
+    let a = agent_facts(&s, &unit_env(&s, &read).unwrap()).unwrap();
+    let mut layout = Layout::default();
+    layout.add_agent(&a);
+    assert_eq!(layout.data_dirs, [pb("/srv/worker")]);
+    assert_eq!(
+        layout.cni_search_path(Path::new("/srv/worker/cni")),
+        [pb("/opt/k3s-cni")]
+    );
+    // None given: the agent's default, which also searches the distro dirs.
+    let read = agent_env("");
+    let a = agent_facts(&s, &unit_env(&s, &read).unwrap()).unwrap();
+    let mut layout = Layout::default();
+    layout.add_agent(&a);
+    assert_eq!(
+        layout.cni_search_path(Path::new("/srv/worker/cni")),
+        default_cni_search_path()
+    );
+    // The server: its config's repeatable cni-bin-dir, in order, keyed by
+    // its own data dir (never the agent's).
+    let yaml = tmp.path().join("node.yaml");
+    std::fs::write(
+        &yaml,
+        format!(
+            "single-node: true\ndata-dir: {}\ncni-bin-dir:\n  - /opt/a\n  - /opt/b\n",
+            tmp.path().join("data").display()
+        ),
+    )
+    .unwrap();
+    let cmd = rustkube_server_single::cli::parse_args_with_config_env(
+        ["server"],
+        Some(yaml.to_str().unwrap()),
+    )
+    .unwrap();
+    let rustkube_server_single::cli::Command::RunSingleNode(cfg) = cmd else {
+        panic!("not a server");
+    };
+    layout.add_server(&cfg);
+    assert_eq!(
+        layout.cni_search_path(&tmp.path().join("data/cni")),
+        [pb("/opt/a"), pb("/opt/b")]
+    );
+    assert_eq!(
+        layout.cni_search_path(Path::new("/srv/worker/cni")),
+        default_cni_search_path()
+    );
+}
+
+#[test]
+fn f322_persisted_settings_win_over_the_configuration() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    let record = rustkube_server_single::node_cni_settings::record;
+    record(&data, Path::new("/etc/cni/net.d"), &[pb("/opt/old")]).unwrap();
+    record(&data, Path::new("/etc/cni/net.d"), &[pb("/opt/new")]).unwrap();
+    let mut layout = Layout::default();
+    layout.data_dirs.push(data.clone());
+    layout.set_cni_path(
+        &data,
+        vec![pb("/opt/configured")],
+        CniPathSource::Configured,
+    );
+    let mut warnings = Vec::new();
+    layout.add_persisted_cni(&mut warnings);
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert_eq!(
+        layout.cni_search_path(&data.join("cni")),
+        [pb("/opt/new"), pb("/opt/old")]
+    );
+    // A malformed record: a warning, and the configured dirs apply.
+    std::fs::write(rustkube_server_single::node_cni_settings::path(&data), "{").unwrap();
+    let mut layout = Layout::default();
+    layout.data_dirs.push(data.clone());
+    layout.set_cni_path(
+        &data,
+        vec![pb("/opt/configured")],
+        CniPathSource::Configured,
+    );
+    layout.add_persisted_cni(&mut warnings);
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert_eq!(
+        layout.cni_search_path(&data.join("cni")),
+        [pb("/opt/configured")]
+    );
+}

@@ -56,6 +56,16 @@
 //! otherwise). A directory is removed without crossing into another
 //! filesystem, and never while anything is still mounted below it.
 //!
+//! The CNI `DEL` searches the plugin dirs the node's `ADD` did (F-322): the
+//! search path each node persists at startup
+//! (`<data-dir>/cni/node-cni-settings.json`), else (a node started by an
+//! older binary) its own unit's configured `--cni-bin-dir`s (the server's
+//! config from its unit environment, the agent's argv), keyed by the data
+//! dir of each journal ([`Layout::cni_search_path`]). A plugin it cannot
+//! find fails that step, the attachment is reported as left behind, and the
+//! data dir holding its journal is kept even without `--keep-data`, so a
+//! later uninstall retries the `DEL`.
+//!
 //! **`--keep-data`** keeps the data dirs and `/etc/rustkube` (config, join
 //! token), so a reinstall resumes the same cluster; mounts below the data
 //! dirs are still unmounted and pods still stopped.
@@ -277,17 +287,31 @@ pub fn resolve_host(
     role: Role,
     warnings: &mut Vec<String>,
 ) -> Result<(), String> {
-    use crate::hostroles::{
-        agent_facts, discover, facts_of, file_units, query_units, read_file, server_command,
-        unit_env,
-    };
-    let strict = role != Role::All;
+    use crate::hostroles::{file_units, query_units, read_file};
     let units = if crate::service::systemd_booted() {
         query_units()
     } else {
         Ok(file_units(&layout.unit_dir))
     };
-    let roles = match units.and_then(|u| discover(u, &read_file)) {
+    resolve_units(layout, role, units, &read_file, warnings)
+}
+
+/// [`resolve_host`] for the RustKube `units` systemd reported, reading unit
+/// and environment files with `read`; then each node's CNI search path
+/// gets its persisted settings ([`Layout::add_persisted_cni`], F-322).
+///
+/// # Errors
+/// As [`resolve_host`].
+pub fn resolve_units(
+    layout: &mut Layout,
+    role: Role,
+    units: Result<Vec<crate::hostroles::UnitState>, String>,
+    read: &dyn Fn(&std::path::Path) -> std::io::Result<String>,
+    warnings: &mut Vec<String>,
+) -> Result<(), String> {
+    use crate::hostroles::{agent_facts, discover, facts_of, server_command, unit_env};
+    let strict = role != Role::All;
+    let roles = match units.and_then(|u| discover(u, read)) {
         Ok(r) => r,
         Err(e) => {
             soft(strict, warnings, e)?;
@@ -301,9 +325,7 @@ pub fn resolve_host(
     }
     // The server: its unit's config, else (no unit) the default config file.
     let server_cmd = match &roles.server {
-        Some(settings) => {
-            unit_env(settings, &read_file).and_then(|env| server_command(settings, &env))
-        }
+        Some(settings) => unit_env(settings, read).and_then(|env| server_command(settings, &env)),
         None => rustkube_server_single::cli::parse_args_with_config_env(["server"], None)
             .map_err(|e| format!("server config: {e}")),
     };
@@ -327,7 +349,7 @@ pub fn resolve_host(
     };
     let agent = match &roles.agent {
         Some(settings) => {
-            match unit_env(settings, &read_file).and_then(|env| agent_facts(settings, &env)) {
+            match unit_env(settings, read).and_then(|env| agent_facts(settings, &env)) {
                 Ok(f) => {
                     layout.add_agent(&f);
                     Some(f)
@@ -342,6 +364,7 @@ pub fn resolve_host(
     };
     let staying = staying_role(role, layout, &roles, server, agent.as_ref())?;
     layout.scope(role, staying.as_ref());
+    layout.add_persisted_cni(warnings);
     if let Some((ours, theirs)) = layout.overlapping_roots().into_iter().next() {
         return Err(format!(
             "{} would be removed or unmounted, but it overlaps {} of the role that stays \
