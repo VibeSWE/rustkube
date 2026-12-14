@@ -98,6 +98,7 @@ pub mod server;
 pub mod storage_protection;
 pub mod store;
 pub mod store_repair;
+mod vap_schema;
 pub mod volume_controllers;
 
 #[cfg(target_os = "linux")]

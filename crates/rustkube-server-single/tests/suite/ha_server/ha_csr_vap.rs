@@ -6,16 +6,18 @@
 //!    created and approved through a follower voter, is signed by the
 //!    leader term with the cluster signing CA and authenticates as its
 //!    subject on every voter;
-//! 2. a policy's first generation is observed by the first term; after the
-//!    controller Lease moves to another voter, an edit's new generation is
-//!    observed by the NEW term (its status write is in the new holder's
-//!    audit ring, made by the upstream controller identity).
+//! 2. a policy's first generation is observed and type checked (`{}`) by
+//!    the first term; after the controller Lease moves to another voter,
+//!    the new term rewrites nothing for it, and an ill-typed edit's new
+//!    generation is observed and type checked by the NEW term (its one
+//!    status write is in the new holder's audit ring, made by the upstream
+//!    controller identity, with upstream's warning; RC16FB-03-A).
 
 use super::ha_coredns::{boot, hand_over, leading};
 use super::*;
 use crate::rc17_csr_vap::{
-    Api, check_authenticates, check_client_cert, create_policy, issue_client_cert, observed,
-    set_expression, status_writes,
+    Api, CONFUSED_WARNING, check_authenticates, check_client_cert, create_policy_for,
+    issue_client_cert, observed, set_expression, status_writes, type_checking,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -41,25 +43,36 @@ async fn ha_leader_term_signs_client_csrs_and_observes_vap_generations_across_ta
     }
 
     // 2. Generation 1 observed by the first term.
-    create_policy(
+    create_policy_for(
         &api(follower),
         "rc17-ha-policy",
+        ("apps", "v1", "deployments"),
         "object.metadata.name != 'x'",
     )
     .await;
     let v = observed(&api(first), "rc17-ha-policy", 1).await;
-    assert!(v["status"].get("typeChecking").is_none(), "{v}");
+    assert_eq!(v["status"]["typeChecking"], type_checking(&[]), "{v}");
     assert_eq!(status_writes(hs[first].audit(), "rc17-ha-policy"), 1);
 
     // Controller Lease moves; the new term observes the next generation.
     hand_over(&hs, follower).await;
     assert!(hs[follower].controllers_leading());
     let before = status_writes(hs[follower].audit(), "rc17-ha-policy");
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(
+        status_writes(hs[follower].audit(), "rc17-ha-policy"),
+        before,
+        "the new term's re-list rewrites nothing for an observed, checked generation"
+    );
     let generation =
-        set_expression(&api(first), "rc17-ha-policy", "object.metadata.name != 'y'").await;
+        set_expression(&api(first), "rc17-ha-policy", "object.spec.replicas > '1'").await;
     assert_eq!(generation, 2);
     let v = observed(&api(first), "rc17-ha-policy", 2).await;
-    assert!(v["status"].get("typeChecking").is_none(), "{v}");
+    assert_eq!(
+        v["status"]["typeChecking"],
+        type_checking(&[("spec.validations[0].expression", CONFUSED_WARNING)]),
+        "{v}"
+    );
     assert_eq!(
         status_writes(hs[follower].audit(), "rc17-ha-policy"),
         before + 1,

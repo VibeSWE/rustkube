@@ -157,8 +157,8 @@ use crate::workloads::{
 /// `serviceaccount-token` (`rk-controllers-rest`, [`crate::satoken`]; needs
 /// the server's signing key, [`ControllerManagerConfig::sa_token_issuer`]),
 /// `validatingadmissionpolicy-status` (`rk-controllers-rest`,
-/// [`crate::vapstatus`]; no type checking, so `typeChecking` stays absent, see
-/// there).
+/// [`crate::vapstatus`]; publishes `typeChecking` when the server injects
+/// [`ControllerManagerConfig::vap_schema`], else leaves it absent).
 ///
 /// **Covered inside another controller here:**
 /// * `ttl-after-finished` — the `job` controller deletes finished Jobs
@@ -488,6 +488,10 @@ pub struct ControllerManagerConfig {
     pub sa_token_issuer: Option<Arc<ServiceAccountTokenAuthenticator>>,
     /// `service-lb-controller`: mode, pools, failover timeout.
     pub service_lb: ServiceLbConfig,
+    /// The served API schemas `validatingadmissionpolicy-status` type checks
+    /// policies against ([`crate::vaptypecheck`]); `None` (the default) =
+    /// no type checking, `status.typeChecking` stays absent.
+    pub vap_schema: Option<crate::vaptypecheck::PolicySchemaSource>,
 }
 
 /// Default [`ControllerManagerConfig::lease_shutdown_grace`].
@@ -518,6 +522,7 @@ impl Default for ControllerManagerConfig {
             pod_gc: PodGcConfig::default(),
             sa_token_issuer: None,
             service_lb: ServiceLbConfig::default(),
+            vap_schema: None,
         }
     }
 }
@@ -1371,7 +1376,11 @@ where
                 }
                 ControllerName::ValidatingAdmissionPolicyStatus => {
                     let vaps = inf.vaps.as_ref().ok_or_else(|| missing_informer(name))?;
-                    let r = ValidatingAdmissionPolicyStatusController::new(ctrl_ctx, vaps);
+                    let r = ValidatingAdmissionPolicyStatusController::new(
+                        ctrl_ctx,
+                        vaps,
+                        cfg.vap_schema.clone(),
+                    );
                     entry(name, r.into_controller(config, vaps)?)
                 }
                 ControllerName::ServiceAccountToken => {

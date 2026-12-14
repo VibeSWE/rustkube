@@ -4578,6 +4578,7 @@ where
     // The tokens controller signs legacy Secret tokens with the server's
     // own ServiceAccount key (skipped without one).
     let sa_token_issuer = pipeline.token_issuer().cloned();
+    let vap_schema = crate::vap_schema::policy_schema_source(&pipeline);
     registry.set_discovery_source(Arc::new(move || {
         let pipeline = Arc::clone(&pipeline);
         Box::pin(async move { served_deletable_resources(&pipeline).await })
@@ -4648,6 +4649,8 @@ where
         hpa_metrics,
         sa_token_issuer,
         service_lb: crate::lb::controller_config(config)?,
+        // RC16FB-03-A: policies are type checked against the served schemas.
+        vap_schema: Some(vap_schema),
         ..ControllerManagerConfig::default()
     };
     ControllerManager::new(loopback.clone(), cfg)
