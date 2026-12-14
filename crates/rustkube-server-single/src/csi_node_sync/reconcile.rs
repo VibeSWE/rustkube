@@ -28,9 +28,9 @@ use tokio::sync::{Mutex as AsyncMutex, broadcast};
 
 use super::{
     BuiltinDriverState, CsiNodeOwner, Desired, NodeInfoChange, SyncError, api_err, csi_node_owner,
-    ensure_node_owner, is_builtin_driver, new_csi_node, plan_csi_drivers, plan_csi_removals,
-    plan_label_restores, plan_node, plan_node_removals, published, sync_err, topology_plan,
-    validate_candidate,
+    ensure_node_owner, is_builtin_driver, new_csi_node, node_id_map, plan_csi_drivers,
+    plan_csi_removals, plan_label_restores, plan_node, plan_node_removals, published, sync_err,
+    topology_plan, validate_candidate,
 };
 use crate::audit::AuditingLoopback;
 use crate::log;
@@ -849,18 +849,18 @@ where
             .get_csi_node(deadline)
             .await
             .map_err(at(CSI_NODE_KEY))?;
+        if let Err(e) = node_id_map(&node.metadata) {
+            // R9-C: an unparsable nodeid annotation (upstream refuses to
+            // rewrite it) leaves every external entry as it is.
+            Box::pin(self.builtin_only(want, node, csi, out, deadline)).await;
+            return Err((NODE_KEY, sync_err(false, e)));
+        }
         let removed = self.converge_csi_node(want, Phase::Remove, node, csi, deadline);
         let (node, csi) = Box::pin(removed).await.map_err(at(CSI_NODE_KEY))?;
         let node = match Box::pin(self.node_phases(candidate, want, node.clone(), deadline)).await {
             Ok(node) => node,
             Err(e) => {
-                // R9-C: the built-in entry depends on local state only; it
-                // is still converged (external entries untouched).
-                let only = want.builtin_only();
-                let added = self.converge_csi_node(&only, Phase::Add, node, csi, deadline);
-                if let Err(ce) = Box::pin(added).await {
-                    out.errors.insert(CSI_NODE_KEY.to_owned(), ce);
-                }
+                Box::pin(self.builtin_only(want, node, csi, out, deadline)).await;
                 return Err((NODE_KEY, e));
             }
         };
@@ -878,6 +878,31 @@ where
             node
         });
         Ok(())
+    }
+
+    /// RC16FC-01-B-R8-3 (R9-C): the `Node` part of the pass cannot
+    /// converge; the built-in entry, planned from local state only, still
+    /// is ([`Desired::builtin_only`]: its removal and re-addition as two
+    /// consecutive writes, external entries untouched, the same generation
+    /// check). A `CSINode` failure is recorded in `out`.
+    async fn builtin_only(
+        &self,
+        want: &Desired,
+        node: Node,
+        csi: Option<CSINode>,
+        out: &mut PassOutcome,
+        deadline: Instant,
+    ) {
+        let only = want.builtin_only();
+        let step = async {
+            let removed = self.converge_csi_node(&only, Phase::Remove, node, csi, deadline);
+            let (node, csi) = Box::pin(removed).await?;
+            let added = self.converge_csi_node(&only, Phase::Add, node, csi, deadline);
+            Box::pin(added).await
+        };
+        if let Err(e) = Box::pin(step).await {
+            out.errors.insert(CSI_NODE_KEY.to_owned(), e);
+        }
     }
 
     /// The `Node` part of a pass: removals, additions, then (a background
