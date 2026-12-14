@@ -1,6 +1,7 @@
 //! RC16FA-02-B: the [`IMPORT_PENDING_FILE`] marker. Only this tool's own marker is ever
-//! reused or removed: a new one is created exclusively (`O_EXCL`, never through a
-//! symlink), and a marker left by an interrupted import is accepted only as a regular,
+//! reused or removed: a new one is written in the staging directory and renamed in
+//! without replacing anything (RC16FA-02-D: the marker name never shows a partial
+//! file), and a marker left by an interrupted import is accepted only as a regular,
 //! single-link file holding exactly [`TEXT`]. Any other entry at that path (a source
 //! file, a link to one, a directory) is refused before anything is written and is
 //! never truncated, followed or removed.
@@ -75,9 +76,11 @@ pub(super) fn inherited(data_dir: &Path) -> Result<bool, Error> {
     Ok(true)
 }
 
-/// Makes the marker durable: creates it exclusively, or (`inherited`) re-syncs the
-/// verified marker an interrupted import left.
-pub(super) fn mark(data_dir: &Path, inherited: bool) -> Result<(), Error> {
+/// Makes the marker durable (RC16FA-02-D): writes and syncs it as
+/// `staging/rk-import.pending`, then renames it into the data dir with
+/// `RENAME_NOREPLACE` and syncs that, so the marker name never shows a partial file.
+/// With `inherited` the verified marker an interrupted import left is re-synced.
+pub(super) fn mark(data_dir: &Path, staging: &Path, inherited: bool) -> Result<(), Error> {
     let p = data_dir.join(IMPORT_PENDING_FILE);
     if inherited {
         open_marker(&p, false)
@@ -85,16 +88,26 @@ pub(super) fn mark(data_dir: &Path, inherited: bool) -> Result<(), Error> {
             .map_err(|e| io_err("sync", &p, &e))?;
         return sync_dir(data_dir);
     }
-    let mut f = open_marker(&p, true).map_err(|e| {
-        if e.kind() == io::ErrorKind::AlreadyExists {
-            unrelated(&p, "appeared while importing")
-        } else {
-            io_err("create", &p, &e)
-        }
-    })?;
+    let tmp = staging.join(IMPORT_PENDING_FILE);
+    let mut f = open_marker(&tmp, true).map_err(|e| io_err("create", &tmp, &e))?;
     f.write_all(TEXT)
         .and_then(|()| f.sync_all())
-        .map_err(|e| io_err("write", &p, &e))?;
+        .map_err(|e| io_err("write", &tmp, &e))?;
+    drop(f);
+    rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        &tmp,
+        rustix::fs::CWD,
+        &p,
+        rustix::fs::RenameFlags::NOREPLACE,
+    )
+    .map_err(|e| {
+        if e == rustix::io::Errno::EXIST {
+            unrelated(&p, "appeared while importing")
+        } else {
+            io_err("move into place", &p, &e.into())
+        }
+    })?;
     sync_dir(data_dir)
 }
 
