@@ -30,6 +30,7 @@ use crate::{help, usage_or_json, wants_json};
 
 pub mod bolt;
 pub mod bundle;
+pub mod crd_v1beta1;
 pub mod ctb;
 pub mod dra;
 pub mod export;
@@ -631,6 +632,10 @@ fn outcome_json(file: &Path, data_dir: &Path, o: &Outcome, failed: Option<&Error
             &json::array(o.notes.iter().map(|c| json::string(c))),
         )
         .raw(
+            "converted_crds",
+            &json::array(r.converted_crds.iter().map(|c| json::string(c))),
+        )
+        .raw(
             "converted_cluster_trust_bundles",
             &converted_ctbs_json(&r.converted_cluster_trust_bundles),
         )
@@ -655,6 +660,23 @@ struct OutputCtx<'a> {
     as_json: bool,
     precheck: bool,
     network_policy: NetworkPolicyTarget,
+}
+
+/// F-329: under the CRD count, how many came from upstream's v1beta1 storage.
+fn write_converted_crds(
+    out: &mut dyn Write,
+    resource: &str,
+    converted: &[String],
+) -> std::io::Result<()> {
+    if resource != "customresourcedefinitions.apiextensions.k8s.io" || converted.is_empty() {
+        return Ok(());
+    }
+    writeln!(
+        out,
+        "      {} converted from {}",
+        converted.len(),
+        crd_v1beta1::API_VERSION_V1BETA1
+    )
 }
 
 fn write_converted_ctbs(
@@ -735,6 +757,7 @@ fn print_outcome(
         writeln!(out, "  per-kind counts:")?;
         for (res, count) in &r.resources {
             writeln!(out, "    {res}: {count}")?;
+            write_converted_crds(out, res, &r.converted_crds)?;
             if res == "clustertrustbundles.certificates.k8s.io"
                 && !r.converted_cluster_trust_bundles.is_empty()
             {
