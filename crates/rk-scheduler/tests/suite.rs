@@ -44,7 +44,8 @@ use rk_scheduler::{
     CycleOutcome, EventObject, FakeClock, MAX_ASSUME_TTL, NamespaceObject, NodeGate, NodeObject,
     PodObject, QueueLocation, ReplicaSetObject, RunStats, Scheduler, SchedulerCore, SchedulerEvent,
     SchedulerOptions, SchedulingQueue, ServiceObject, SpreadSourceEvent, SpreadSourceKind,
-    bind_error_is_ambiguous, bind_verdict, pod_to_input, quantity_milli, report_is_current,
+    WorkerBarrier, bind_error_is_ambiguous, bind_verdict, pod_to_input, quantity_milli,
+    report_is_current,
 };
 use rk_scheduler_core::{
     ClusterSnapshot, Plugin, PluginSet, ResourceScoringStrategy, SchedulerConfig,
@@ -2435,6 +2436,91 @@ fn d20_a_node_deleted_or_replaced_while_gated_opens_as_its_latest_incarnation() 
             "before_open={before_open}: the cordoned replacement, not the held cp"
         );
     }
+}
+
+/// A Node whose `Ready` condition is `status`.
+fn ready_node(name: &str, status: &str) -> Node {
+    let mut n = node(name, "64", "256Gi");
+    n.status.conditions = vec![rk_api_core::NodeCondition {
+        type_: "Ready".to_owned(),
+        status: status.to_owned(),
+        ..rk_api_core::NodeCondition::default()
+    }];
+    n
+}
+
+fn pinned_pod(name: &str, node: &str) -> Pod {
+    let mut p = pod("ns", name, "1", "1Gi");
+    p.spec.node_selector = Some(smap(&[("kubernetes.io/hostname", node)]));
+    p
+}
+
+/// F-326 D26: a worker held by the [`WorkerBarrier`] is never a binding
+/// candidate until a version of it is safe. Untainted `Ready=Unknown`, and
+/// a stale `Ready=True` with no live kubelet attested, stay out. The
+/// barrier taint releases a worker, which its taint then filters. A live
+/// attestation releases a `Ready=True` worker. Deletion releases, and the
+/// re-registered Node schedules as usual. A Node never held is unaffected.
+#[test]
+fn d26_a_held_worker_is_excluded_until_a_safe_version_is_seen() {
+    let barrier = WorkerBarrier::new();
+    barrier.hold(["w-dead", "w-live", "w-gone"].map(str::to_owned));
+    let options = SchedulerOptions {
+        worker_barrier: Some(Arc::clone(&barrier)),
+        ..SchedulerOptions::default()
+    };
+    let clock = FakeClock::new();
+    let mut c: Core = SchedulerCore::new(&options, Arc::clone(&clock));
+    let dead = ready_node("w-dead", "Unknown");
+    add_node(&mut c, dead.clone());
+    add_node(&mut c, ready_node("w-live", "True"));
+    let gone = ready_node("w-gone", "True");
+    add_node(&mut c, gone.clone());
+    add_node(&mut c, ready_node("w-new", "True"));
+    assert_eq!(c.snapshot().num_nodes(), 1, "only w-new, never held");
+    add_pod(&mut c, pinned_pod("to-dead", "w-dead"));
+    assert_eq!(
+        cycle(&mut c),
+        None,
+        "untainted Ready=Unknown w-dead is held"
+    );
+    add_pod(&mut c, pinned_pod("to-live", "w-live"));
+    assert_eq!(cycle(&mut c), None, "a stale Ready=True is held");
+    add_pod(&mut c, pinned_pod("to-new", "w-new"));
+    assert_eq!(cycle(&mut c).as_deref(), Some("w-new"));
+
+    let mut tainted = taint_node(dead.clone(), "node.kubernetes.io/unreachable", "NoSchedule");
+    tainted.metadata.resource_version = next_rv();
+    assert!(c.on_node_event(&modified(&dead, &tainted)));
+    assert_eq!(
+        c.snapshot().num_nodes(),
+        2,
+        "the barrier taint releases w-dead"
+    );
+    add_pod(&mut c, pinned_pod("to-dead-2", "w-dead"));
+    assert_eq!(
+        cycle(&mut c),
+        None,
+        "released w-dead is filtered by its taint"
+    );
+
+    barrier.attest_live("w-live");
+    assert!(c.on_barrier_changed(), "a live kubelet releases w-live");
+    add_pod(&mut c, pinned_pod("to-live-2", "w-live"));
+    assert_eq!(cycle(&mut c).as_deref(), Some("w-live"));
+
+    let mut removed = gone.clone();
+    removed.metadata.resource_version = next_rv();
+    assert!(c.on_node_event(&deleted(NodeObject(removed))));
+    let mut again = ready_node("w-gone", "True");
+    again.metadata.uid = "uid-w-gone-2".to_owned();
+    add_node(&mut c, again);
+    add_pod(&mut c, pinned_pod("to-gone", "w-gone"));
+    assert_eq!(
+        cycle(&mut c).as_deref(),
+        Some("w-gone"),
+        "released by its deletion"
+    );
 }
 
 /// `allowed_node`: a single-node server never admits any other Node as a
