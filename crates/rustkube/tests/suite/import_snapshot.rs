@@ -2702,6 +2702,16 @@ fn helm_chart_objects_warn_without_failing() {
 /// policy was flipped to `Delete` the export is refused, `--skip-rejects`
 /// included. Before the fix the stored bytes (`DirectoryOrCreate`, any
 /// policy) passed through.
+///
+/// RC16FA-11-B: the export stays pending node verification (verify-export
+/// exits 4) until `verify-rollback-node` on the owning node compares each
+/// live directory with its durable rk-csi-local identity record: a stored
+/// `spec.local` PV and a custom-named directory verify like the standard
+/// one, and the evidence lets verify-export pass. A directory replaced at
+/// the identical path after the write (same contents, new inode), a missing
+/// one, and a never-served custom directory without a record are refused on
+/// the node with no evidence written; evidence of another export is refused
+/// by verify-export. Before the fix the report only advised a manual check.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::unreachable, clippy::too_many_lines)]
 async fn adopted_rancher_volume_rolls_back_as_the_same_existing_directory() {
@@ -2719,35 +2729,67 @@ async fn adopted_rancher_volume_rolls_back_as_the_same_existing_directory() {
     let root = test_dir("import-rc16fa11-rollback");
     let k3s = root.join("k3s-storage");
     let vol = k3s.join("pvc-rb1_default_data");
-    fs::create_dir_all(&vol).unwrap();
-    fs::write(vol.join("before"), b"k3s data").unwrap();
-    let pv = serde_json::to_vec(&json!({
-        "apiVersion": "v1", "kind": "PersistentVolume",
-        "metadata": {"name": "pvc-rb1", "uid": "73000000-0000-4000-8000-000000000001",
-            "annotations": {"pv.kubernetes.io/provisioned-by": "rancher.io/local-path",
-                "local.csi.rustkube.io/ownership-handoff": "true"}},
-        "spec": {
+    // RC16FA-11-B: a stored `spec.local` source and a custom directory name.
+    let vol2 = k3s.join("pvc-rb2_default_data2");
+    let vol3 = k3s.join("custom-rb3");
+    for v in [&vol, &vol2, &vol3] {
+        fs::create_dir_all(v).unwrap();
+        fs::write(v.join("before"), b"k3s data").unwrap();
+    }
+    let rancher = |n: u32, src: Value, claim: &str| {
+        let mut spec = json!({
             "capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteOnce"],
             "persistentVolumeReclaimPolicy": "Retain",
             "storageClassName": "local-path",
-            "hostPath": {"path": s(&vol), "type": "DirectoryOrCreate"},
             "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
                 {"key": "kubernetes.io/hostname", "operator": "In", "values": ["node-1"]}]}]}},
             "claimRef": {"kind": "PersistentVolumeClaim", "namespace": "default",
-                "name": "data", "uid": "73000000-0000-4000-8000-000000000002"}},
-        "status": {"phase": "Bound"}}))
-    .unwrap();
-    let snap = write_fixture(&root, "rancher-pv.db", &etcd_snapshot(&[put(5, KEY, pv)]));
+                "name": claim, "uid": format!("73000000-0000-4000-8000-00000000010{n}")}});
+        let (form, body) = src.as_object().unwrap().iter().next().unwrap();
+        spec[form.as_str()] = body.clone();
+        serde_json::to_vec(&json!({
+            "apiVersion": "v1", "kind": "PersistentVolume",
+            "metadata": {"name": format!("pvc-rb{n}"),
+                "uid": format!("73000000-0000-4000-8000-00000000000{n}"),
+                "annotations": {"pv.kubernetes.io/provisioned-by": "rancher.io/local-path",
+                    "local.csi.rustkube.io/ownership-handoff": "true"}},
+            "spec": spec,
+            "status": {"phase": "Bound"}}))
+        .unwrap()
+    };
+    let pv = rancher(
+        1,
+        json!({"hostPath": {"path": s(&vol), "type": "DirectoryOrCreate"}}),
+        "data",
+    );
+    let pv2 = rancher(2, json!({"local": {"path": s(&vol2)}}), "data2");
+    let pv3 = rancher(
+        3,
+        json!({"hostPath": {"path": s(&vol3), "type": "Directory"}}),
+        "data3",
+    );
+    let snap = write_fixture(
+        &root,
+        "rancher-pv.db",
+        &etcd_snapshot(&[
+            put(5, KEY, pv),
+            put(6, "/registry/persistentvolumes/pvc-rb2", pv2),
+            put(7, "/registry/persistentvolumes/pvc-rb3", pv3),
+        ]),
+    );
     let dd = root.join("data");
     let (code, v, err) = import(&[s(&snap), "--data-dir", s(&dd)]);
     assert_eq!(code, 0, "{v} {err}");
 
     // The imported (source-form) PV, adopted and published in place.
     let store = open_imported(&dd);
-    let stored = entries(&store).1[KEY].value.clone();
+    let stored = entries(&store).1;
     store.shutdown();
     let opts = rk_wire::DecodeOptions::default();
-    let pv = <PersistentVolume as ApiKind>::decode_from_storage(&stored, &opts).unwrap();
+    let decoded = |key: &str| {
+        <PersistentVolume as ApiKind>::decode_from_storage(&stored[key].value, &opts).unwrap()
+    };
+    let pv = decoded(KEY);
     let hp = pv.spec.persistent_volume_source.host_path.as_ref().unwrap();
     assert_eq!(
         hp.type_.as_deref(),
@@ -2765,21 +2807,32 @@ async fn adopted_rancher_volume_rolls_back_as_the_same_existing_directory() {
     let (host, node_csi) = node_csi_host_with(&local, &kubelet_root, "node-1");
     let node_csi = node_csi.expect("built-in driver over the adopted K3s root");
     let mgr = Arc::new(HostVolumeManager::new(&kubelet_root, false).with_csi(host));
-    let csi = match claim_source("pvc-rb1", &pv) {
-        ClaimSource::Csi(c) => c,
-        other => unreachable!("not adopted through CSI: {other:?}"),
-    };
-    let plan = vec![VolumePlan {
-        name: "data".to_owned(),
-        kind: VolumeKind::Csi(csi),
-    }];
+    let plan: Vec<VolumePlan> = [
+        ("data", pv.clone()),
+        ("data2", decoded("/registry/persistentvolumes/pvc-rb2")),
+        ("data3", decoded("/registry/persistentvolumes/pvc-rb3")),
+    ]
+    .into_iter()
+    .map(|(name, p)| {
+        let csi = match claim_source(&p.metadata.name, &p) {
+            ClaimSource::Csi(c) => c,
+            other => unreachable!("not adopted through CSI: {other:?}"),
+        };
+        VolumePlan {
+            name: name.to_owned(),
+            kind: VolumeKind::Csi(csi),
+        }
+    })
+    .collect();
     let m = Arc::clone(&mgr);
     let vols = tokio::task::spawn_blocking(move || m.setup("pod-rb1", &plan))
         .await
         .unwrap()
         .expect("publish the adopted directory");
-    let published = vols.paths.get("data").cloned().expect("published path");
-    fs::write(published.join("sentinel"), b"written on rustkube").unwrap();
+    for name in ["data", "data2", "data3"] {
+        let published = vols.paths.get(name).cloned().expect("published path");
+        fs::write(published.join("sentinel"), b"written on rustkube").unwrap();
+    }
     let m = Arc::clone(&mgr);
     tokio::task::spawn_blocking(move || m.teardown("pod-rb1"))
         .await
@@ -2847,10 +2900,96 @@ async fn adopted_rancher_volume_rolls_back_as_the_same_existing_directory() {
     let j: Value = serde_json::from_str(ok.stdout.trim()).unwrap();
     assert_eq!(j["rollback_volumes"][0]["name"], "pvc-rb1", "{j}");
     assert_eq!(j["rollback_volumes"][0]["node"], "node-1", "{j}");
+    assert_eq!(j["rollback_volumes"][1]["kind"], "local", "{j}");
+    assert_eq!(j["rollback_volumes"][2]["path"], s(&vol3), "{j}");
+    assert_eq!(j["node_verification"], "pending", "{j}");
     assert_eq!(
         fs::read(vol.join("sentinel")).unwrap(),
         b"written on rustkube"
     );
+
+    // RC16FA-11-B: pending until the owning node verifies each directory.
+    let manifest = root.join("rollback.db.manifest.json");
+    let node_cmd = j["node_commands"][0]["command"].as_str().unwrap();
+    assert_eq!(j["node_commands"][0]["node"], "node-1", "{j}");
+    assert!(
+        node_cmd.starts_with(&format!(
+            "rustkube migrate verify-rollback-node {} --node-name node-1 --data-dir ",
+            s(&manifest)
+        )),
+        "{node_cmd}"
+    );
+    let verify_export = |out: &Path, evidence: Option<&Path>| {
+        let mut args = vec!["migrate", "verify-export", s(out), "-o", "json"];
+        if let Some(e) = evidence {
+            args.extend(["--node-evidence", s(e)]);
+        }
+        let o = cli(&args);
+        let v: Value = serde_json::from_str(o.stdout.trim()).unwrap_or(Value::Null);
+        (o.code, v, o.stdout)
+    };
+    let (code, v, raw) = verify_export(&out, None);
+    assert_eq!(code, 4, "{raw}");
+    assert_eq!(v["node_verification"], "pending", "{v}");
+    assert_eq!(v["pending_volumes"].as_array().unwrap().len(), 3, "{v}");
+    let node_check = |manifest: &Path, node: &str, evidence: &Path| {
+        cli(&[
+            "migrate",
+            "verify-rollback-node",
+            s(manifest),
+            "--node-name",
+            node,
+            "--data-dir",
+            s(&dd),
+            "--evidence-out",
+            s(evidence),
+            "-o",
+            "json",
+        ])
+    };
+    let ev1 = root.join("node-1.rollback-evidence.json");
+    let n1 = node_check(&manifest, "node-1", &ev1);
+    assert_eq!(n1.code, 0, "{n1:?}");
+    assert!(n1.stdout.contains("\"verified\":3"), "{}", n1.stdout);
+    let (code, v, raw) = verify_export(&out, Some(ev1.as_path()));
+    assert_eq!(code, 0, "{raw}");
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["node_verification"], "verified", "{v}");
+    let md = fs::metadata(&vol).unwrap();
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        assert_eq!(v["verified_volumes"][0]["name"], "pvc-rb1", "{v}");
+        assert_eq!(v["verified_volumes"][0]["ino"], md.ino(), "{v}");
+        assert_eq!(v["verified_volumes"][0]["dev"], md.dev(), "{v}");
+    }
+    let n3 = node_check(&manifest, "node-3", &root.join("node-3.json"));
+    assert_eq!(n3.code, 4, "{n3:?}");
+    assert!(
+        n3.stdout.contains("no node-local volume on node `node-3`"),
+        "{n3:?}"
+    );
+
+    // Replaced at the identical path after the write (same contents, new
+    // inode): refused on the node, no evidence, for every source form.
+    for (i, v) in [&vol, &vol2, &vol3].into_iter().enumerate() {
+        let orig = root.join(format!("orig-{i}"));
+        fs::rename(v, &orig).unwrap();
+        fs::create_dir(v).unwrap();
+        for f in ["before", "sentinel"] {
+            fs::copy(orig.join(f), v.join(f)).unwrap();
+        }
+        let ev = root.join(format!("replaced-{i}.json"));
+        let r = node_check(&manifest, "node-1", &ev);
+        assert_eq!(r.code, 4, "{i}: {r:?}");
+        assert!(
+            r.stdout.contains("was replaced") && r.stdout.contains(s(v)),
+            "{i}: {}",
+            r.stdout
+        );
+        assert!(!ev.exists(), "{i}: no evidence for a replaced directory");
+        fs::remove_dir_all(v).unwrap();
+        fs::rename(&orig, v).unwrap();
+    }
 
     // Absent directory: still `Directory` (K3s fails the mount), never created.
     let moved = root.join("moved-away");
@@ -2864,7 +3003,65 @@ async fn adopted_rancher_volume_rolls_back_as_the_same_existing_directory() {
         .unwrap();
     assert_eq!(hp.type_.as_deref(), Some("Directory"));
     assert!(!vol.exists(), "export never creates the directory");
+    let ev = root.join("absent.json");
+    let r = node_check(&root.join("absent.db.manifest.json"), "node-1", &ev);
+    assert_eq!(r.code, 4, "{r:?}");
+    assert!(
+        r.stdout.contains("missing data") && !ev.exists(),
+        "{}",
+        r.stdout
+    );
+    assert!(!vol.exists(), "the node check never creates the directory");
     fs::rename(&moved, &vol).unwrap();
+
+    // A custom-named directory RustKube never served has no identity
+    // record: unverifiable, so refused on its node; evidence of the earlier
+    // export does not cover this one.
+    let vol4 = k3s.join("custom-rb4");
+    fs::create_dir_all(&vol4).unwrap();
+    let mut pv4 = pv.clone();
+    pv4.metadata.name = "pvc-rb4".to_owned();
+    pv4.metadata.uid = "73000000-0000-4000-8000-000000000004".to_owned();
+    pv4.metadata.resource_version.clear();
+    pv4.spec
+        .persistent_volume_source
+        .host_path
+        .as_mut()
+        .unwrap()
+        .path = s(&vol4).to_owned();
+    let claim = pv4.spec.claim_ref.as_mut().unwrap();
+    claim.name = "data4".to_owned();
+    claim.uid = "73000000-0000-4000-8000-000000000104".to_owned();
+    pv4.stamp_type_meta();
+    let mut bytes = Vec::new();
+    pv4.encode_for_storage(&mut bytes).unwrap();
+    let store = open_imported(&dd);
+    store_put(&store, "/registry/persistentvolumes/pvc-rb4", bytes);
+    store.shutdown();
+    let (ok4, out4) = export("unserved", &[]);
+    assert_eq!(ok4.code, 0, "{ok4:?}");
+    let man4 = root.join("unserved.db.manifest.json");
+    let ev4 = root.join("evidence-4");
+    fs::create_dir(&ev4).unwrap();
+    let r = node_check(&man4, "node-1", &ev4.join("node-1.json"));
+    assert_eq!(r.code, 4, "{r:?}");
+    assert!(
+        r.stdout.contains("pvc-rb4") && r.stdout.contains("no rk-csi-local identity record"),
+        "{}",
+        r.stdout
+    );
+    assert!(!ev4.join("node-1.json").exists());
+    let (code, v, raw) = verify_export(&out4, Some(ev1.as_path()));
+    assert_eq!(code, 4, "{raw}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("not this export")),
+        "{v}"
+    );
+    let (code, v, raw) = verify_export(&out4, None);
+    assert_eq!(code, 4, "{raw}");
+    assert_eq!(v["pending_volumes"].as_array().unwrap().len(), 4, "{v}");
 
     // The policy flipped to Delete after import: refused, override or not.
     let mut del = pv.clone();
@@ -3128,12 +3325,14 @@ async fn remote_api_service_survives_import_and_is_served() {
 }
 
 /// RC16FA-06-A: remote `APIService`s import from a JSON bundle whatever form
-/// they come in (a single object, a generic `List`, an `APIServiceList`),
-/// with and without `--skip-rejects`: every remote registration is stored
-/// with its uid, backend and `caBundle`, and only the automanaged local ones
-/// are skipped. Before, bundle keying knew only `registry::ALL`: each
-/// APIService was an unknown-kind reject, so a default import failed and
-/// `--skip-rejects` silently dropped them.
+/// they come in (a single object, a generic `List`, and an upstream-shaped
+/// `APIServiceList` whose items carry no `apiVersion`/`kind`), with and
+/// without `--skip-rejects`: every remote registration is stored with its
+/// exact uid, backend (port included) and `caBundle` bytes, and only the
+/// automanaged local ones are skipped. An item contradicting its typed list
+/// refuses the bundle, override or not. Before, bundle keying knew only
+/// `registry::ALL` (each APIService an unknown-kind reject, dropped by
+/// `--skip-rejects`), and typed-list items without TypeMeta were rejected.
 #[test]
 fn remote_api_services_import_from_a_bundle_as_objects_and_lists() {
     use rk_apiserver::kind::types::APIService;
@@ -3180,16 +3379,23 @@ fn remote_api_services_import_from_a_bundle_as_objects_and_lists() {
         let (n, g, v, u) = remotes[i];
         remote(n, g, v, u)
     };
+    let untyped = |mut v: Value| {
+        let o = v.as_object_mut().unwrap();
+        o.remove("apiVersion");
+        o.remove("kind");
+        v
+    };
     let docs = [
         // A single object.
         r(0),
         // A generic List.
         json!({"apiVersion": "v1", "kind": "List", "items": [
             r(1), local("v1.apps", "apps", "72100000-0000-4000-8000-000000000004")]}),
-        // An APIServiceList.
+        // An APIServiceList as upstream serializes it: no item TypeMeta.
         json!({"apiVersion": "apiregistration.k8s.io/v1", "kind": "APIServiceList",
             "metadata": {}, "items": [
-                r(2), local("v1.batch", "batch", "72100000-0000-4000-8000-000000000005")]}),
+                untyped(r(2)),
+                untyped(local("v1.batch", "batch", "72100000-0000-4000-8000-000000000005"))]}),
     ];
     let text: Vec<String> = docs.iter().map(Value::to_string).collect();
     let file = write_fixture(&root, "apiservices.json", text.join("\n").as_bytes());
@@ -3234,12 +3440,39 @@ fn remote_api_services_import_from_a_bundle_as_objects_and_lists() {
             assert_eq!(svc.spec.group, group, "{key}");
             let backend = svc.spec.service.as_ref().expect("remote backend kept");
             assert_eq!(
-                (backend.namespace.as_str(), backend.name.as_str()),
-                ("kube-system", "metrics-server"),
+                (
+                    backend.namespace.as_str(),
+                    backend.name.as_str(),
+                    backend.port
+                ),
+                ("kube-system", "metrics-server", Some(443)),
                 "{key}"
             );
-            assert!(svc.spec.ca_bundle.is_some(), "{key}: caBundle kept");
+            assert_eq!(
+                svc.spec.ca_bundle.as_deref(),
+                Some(&b"-----BEGIN CERTIFICATE-----\nRC16FA06-CA\n-----END CERTIFICATE-----\n"[..]),
+                "{key}: exact caBundle bytes"
+            );
         }
+    }
+
+    // An item contradicting its typed list: refused, override or not.
+    let mut wrong = untyped(r(2));
+    wrong["kind"] = json!("Service");
+    let bad = json!({"apiVersion": "apiregistration.k8s.io/v1", "kind": "APIServiceList",
+        "metadata": {}, "items": [wrong]});
+    let file = write_fixture(&root, "conflict.json", bad.to_string().as_bytes());
+    for extra in [&[][..], &["--skip-rejects"][..]] {
+        let dd = root.join(format!("conflict-{}", extra.len()));
+        let mut args = vec![s(&file), "--data-dir", s(&dd), "--format", "bundle"];
+        args.extend_from_slice(extra);
+        let (code, v, err) = import(&args);
+        assert_eq!(code, 3, "{extra:?}: {v}\n{err}");
+        assert!(
+            v.to_string().contains("refusing to guess its type"),
+            "{extra:?}: {v}"
+        );
+        assert!(!dd.join("store").exists(), "{extra:?}: nothing written");
     }
 }
 
@@ -3508,9 +3741,13 @@ fn b64url(bytes: &[u8]) -> String {
 /// its token is cleared, the shipped server's token controller signs a new
 /// one, and that token authenticates a real request as the ServiceAccount
 /// while the source token is `401`. An immutable token Secret (which the
-/// controller could never refill) is refused even in reissue mode. Before
-/// the fix the stale bytes were imported silently and never authenticated,
-/// and an immutable one was reported reissued and stayed empty.
+/// controller could never refill) is refused even in reissue mode. A token
+/// in `stringData` (alone, or over `data`, which it wins on read) is
+/// classified and cleared like one in `data`: the Secret is stored in its
+/// canonical form, so the old token never comes back. Before the fix the
+/// stale bytes were imported silently and never authenticated, an immutable
+/// one was reported reissued and stayed empty, and a `stringData` token
+/// bypassed both guards and survived reissue.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn legacy_sa_tokens_are_refused_or_reissued_and_authenticate() {
     use rk_apiserver::kind::types::Secret;
@@ -3526,13 +3763,19 @@ async fn legacy_sa_tokens_are_refused_or_reissued_and_authenticate() {
     const SA_UID: &str = "74000000-0000-4000-8000-000000000001";
     // A JWT signed by the source cluster's key (`kid: source`), built at run
     // time: the target never holds that key.
-    let old_token = [
-        br#"{"alg":"ES256","kid":"source"}"#.as_slice(),
-        br#"{"sub":"source"}"#,
-        b"source",
-    ]
-    .map(b64url)
-    .join(".");
+    let jwt = |kid: &str| {
+        [
+            format!(r#"{{"alg":"ES256","kid":"{kid}"}}"#).into_bytes(),
+            br#"{"sub":"source"}"#.to_vec(),
+            b"source".to_vec(),
+        ]
+        .map(|p| b64url(&p))
+        .join(".")
+    };
+    let old_token = jwt("source");
+    // RC16FA-07-A: a second source token carried in `stringData`, which the
+    // API server merges over `data` (stringData wins).
+    let string_token = jwt("source-stringdata");
     let root = test_dir("import-rc16fa07");
     let ns = serde_json::to_vec(&json!({"apiVersion": "v1", "kind": "Namespace",
         "metadata": {"name": "default", "uid": "74000000-0000-4000-8000-000000000000"},
@@ -3541,103 +3784,120 @@ async fn legacy_sa_tokens_are_refused_or_reissued_and_authenticate() {
     let sa = serde_json::to_vec(&json!({"apiVersion": "v1", "kind": "ServiceAccount",
         "metadata": {"name": "runner", "namespace": "default", "uid": SA_UID}}))
     .unwrap();
-    let mut sec = Secret::default();
-    sec.metadata.name = "runner-token".to_owned();
-    sec.metadata.namespace = "default".to_owned();
-    sec.metadata.uid = "74000000-0000-4000-8000-000000000002".to_owned();
-    sec.metadata.annotations = Some(BTreeMap::from([
-        (
-            "kubernetes.io/service-account.name".to_owned(),
-            "runner".to_owned(),
-        ),
-        (
-            "kubernetes.io/service-account.uid".to_owned(),
-            SA_UID.to_owned(),
-        ),
-    ]));
-    sec.type_ = "kubernetes.io/service-account-token".to_owned();
-    sec.data = Some(BTreeMap::from([
-        ("token".to_owned(), Some(old_token.as_bytes().to_vec())),
-        ("namespace".to_owned(), Some(b"default".to_vec())),
-    ]));
-    sec.stamp_type_meta();
-    let mut sec_json = Vec::new();
-    rk_wire::encode_json(&sec, &mut sec_json).unwrap();
-    let snap = write_fixture(
-        &root,
-        "legacy.db",
-        &etcd_snapshot(&[
-            put(4, "/registry/namespaces/default", ns.clone()),
-            put(5, "/registry/serviceaccounts/default/runner", sa.clone()),
-            put(6, "/registry/secrets/default/runner-token", sec_json),
-        ]),
-    );
-    for extra in [&[][..], &["--skip-rejects"][..]] {
-        let dd = root.join(format!("refused-{}", extra.len()));
-        let mut args = vec![s(&snap), "--data-dir", s(&dd)];
-        args.extend_from_slice(extra);
-        let (code, v, _) = import(&args);
-        assert_eq!(code, 6, "{extra:?}: {v}");
-        assert_eq!(
-            v["rejects"][0]["key"],
-            "/registry/secrets/default/runner-token"
-        );
-        assert_eq!(v["rejects"][0]["mandatory"], true, "{v}");
-        let why = v["rejects"][0]["reason"].as_str().unwrap();
-        assert!(why.contains("--reissue-legacy-sa-tokens"), "{why}");
-        assert!(!dd.join("store").exists());
+    // `form`: where the source token is: `data`, `stringData` only, or both.
+    let snap_for = |form: &str, immutable: bool| {
+        let mut sec = Secret::default();
+        sec.metadata.name = "runner-token".to_owned();
+        sec.metadata.namespace = "default".to_owned();
+        sec.metadata.uid = "74000000-0000-4000-8000-000000000002".to_owned();
+        sec.metadata.annotations = Some(BTreeMap::from([
+            (
+                "kubernetes.io/service-account.name".to_owned(),
+                "runner".to_owned(),
+            ),
+            (
+                "kubernetes.io/service-account.uid".to_owned(),
+                SA_UID.to_owned(),
+            ),
+        ]));
+        sec.type_ = "kubernetes.io/service-account-token".to_owned();
+        let mut data = BTreeMap::from([("namespace".to_owned(), Some(b"default".to_vec()))]);
+        if form != "stringData" {
+            data.insert("token".to_owned(), Some(old_token.as_bytes().to_vec()));
+        }
+        sec.data = Some(data);
+        if form != "data" {
+            sec.string_data = Some(BTreeMap::from([("token".to_owned(), string_token.clone())]));
+        }
+        sec.immutable = immutable.then_some(true);
+        sec.stamp_type_meta();
+        let mut sec_json = Vec::new();
+        rk_wire::encode_json(&sec, &mut sec_json).unwrap();
+        write_fixture(
+            &root,
+            &format!("legacy-{form}-{immutable}.db"),
+            &etcd_snapshot(&[
+                put(4, "/registry/namespaces/default", ns.clone()),
+                put(5, "/registry/serviceaccounts/default/runner", sa.clone()),
+                put(6, "/registry/secrets/default/runner-token", sec_json),
+            ]),
+        )
+    };
+    let skip_modes = [&[][..], &["--skip-rejects"][..]];
+    for form in ["data", "stringData", "both"] {
+        for immutable in [false, true] {
+            let snap = snap_for(form, immutable);
+            for extra in skip_modes {
+                // Default mode: refused whatever the form (07), and in reissue
+                // mode an immutable one too (07-A): never "reissued".
+                for reissue in [false, true] {
+                    let label = format!("{form} immutable={immutable} reissue={reissue} {extra:?}");
+                    let dd = root.join(format!("dd-{form}-{immutable}-{reissue}-{}", extra.len()));
+                    let mut args = vec![s(&snap), "--data-dir", s(&dd)];
+                    if reissue {
+                        args.push("--reissue-legacy-sa-tokens");
+                    }
+                    args.extend_from_slice(extra);
+                    let (code, v, err) = import(&args);
+                    if reissue && !immutable {
+                        // Reissued: stored canonical, without any token.
+                        assert_eq!(code, 0, "{label}: {v}\n{err}");
+                        assert_eq!(
+                            v["reissued_legacy_sa_tokens"],
+                            json!(["default/runner-token"]),
+                            "{label}: {v}"
+                        );
+                        if form == "both" && extra.is_empty() {
+                            // Served below: never reopened with the test geometry.
+                            continue;
+                        }
+                        let (_, m) = entries(&open_imported(&dd));
+                        let stored = &m["/registry/secrets/default/runner-token"].value;
+                        let got = <Secret as ApiKind>::decode_from_storage(
+                            stored,
+                            &rk_wire::DecodeOptions::default(),
+                        )
+                        .unwrap();
+                        assert!(got.string_data.is_none(), "{label}: stringData kept");
+                        let data = got.data.unwrap_or_default();
+                        assert!(!data.contains_key("token"), "{label}: token kept");
+                        assert_eq!(
+                            data.get("namespace").cloned().flatten().as_deref(),
+                            Some(b"default".as_slice()),
+                            "{label}"
+                        );
+                        continue;
+                    }
+                    assert_eq!(code, 6, "{label}: {v}");
+                    assert_eq!(
+                        v["rejects"][0]["key"], "/registry/secrets/default/runner-token",
+                        "{label}: {v}"
+                    );
+                    assert_eq!(v["rejects"][0]["mandatory"], true, "{label}: {v}");
+                    let why = v["rejects"][0]["reason"].as_str().unwrap();
+                    if reissue {
+                        assert!(
+                            why.contains("immutable") && why.contains("roll every consumer"),
+                            "{label}: {why}"
+                        );
+                    } else {
+                        assert!(why.contains("--reissue-legacy-sa-tokens"), "{label}: {why}");
+                    }
+                    assert!(
+                        v["reissued_legacy_sa_tokens"]
+                            .as_array()
+                            .is_none_or(Vec::is_empty),
+                        "{label}: {v}"
+                    );
+                    assert!(!dd.join("store").exists(), "{label}");
+                }
+            }
+        }
     }
 
-    // RC16FA-07-A: an immutable token Secret could never be refilled by the
-    // token controller: refused even in reissue mode, never "reissued".
-    let mut frozen = sec.clone();
-    frozen.immutable = Some(true);
-    let mut frozen_json = Vec::new();
-    rk_wire::encode_json(&frozen, &mut frozen_json).unwrap();
-    let frozen_snap = write_fixture(
-        &root,
-        "legacy-immutable.db",
-        &etcd_snapshot(&[
-            put(4, "/registry/namespaces/default", ns),
-            put(5, "/registry/serviceaccounts/default/runner", sa),
-            put(6, "/registry/secrets/default/runner-token", frozen_json),
-        ]),
-    );
-    for extra in [&[][..], &["--skip-rejects"][..]] {
-        let dd = root.join(format!("immutable-{}", extra.len()));
-        let mut args = vec![
-            s(&frozen_snap),
-            "--data-dir",
-            s(&dd),
-            "--reissue-legacy-sa-tokens",
-        ];
-        args.extend_from_slice(extra);
-        let (code, v, _) = import(&args);
-        assert_eq!(code, 6, "{extra:?}: {v}");
-        assert_eq!(v["rejects"][0]["mandatory"], true, "{v}");
-        let why = v["rejects"][0]["reason"].as_str().unwrap();
-        assert!(
-            why.contains("immutable") && why.contains("roll every consumer"),
-            "{why}"
-        );
-        assert!(
-            v["reissued_legacy_sa_tokens"]
-                .as_array()
-                .is_none_or(Vec::is_empty),
-            "{v}"
-        );
-        assert!(!dd.join("store").exists());
-    }
-
-    let dd = root.join("reissued");
-    let (code, v, err) = import(&[s(&snap), "--data-dir", s(&dd), "--reissue-legacy-sa-tokens"]);
-    assert_eq!(code, 0, "{v}\n{err}");
-    assert_eq!(
-        v["reissued_legacy_sa_tokens"],
-        json!(["default/runner-token"]),
-        "{v}"
-    );
-
+    // Served end to end from the both-fields source: the controller signs a
+    // token unlike either source token, and neither source token works.
+    let dd = root.join("dd-both-false-true-0");
     let mut config = ServerConfig::for_tests(&dd);
     config.enable_controllers = true;
     let server = Box::pin(SingleNodeServer::start(config)).await.unwrap();
@@ -3667,6 +3927,7 @@ async fn legacy_sa_tokens_are_refused_or_reissued_and_authenticate() {
     }
     let token = token.expect("the token controller never reissued the token");
     assert_ne!(token, old_token, "the source token was kept");
+    assert_ne!(token, string_token, "the stringData token came back");
 
     let review = |tok: &str| {
         let client = RemoteClient::from_config(base.clone().with_auth(ClientAuth::Bearer(
@@ -3703,10 +3964,12 @@ async fn legacy_sa_tokens_are_refused_or_reissued_and_authenticate() {
         body["status"]["userInfo"]["username"], "system:serviceaccount:default:runner",
         "{body}"
     );
-    let old = review(&old_token)
-        .await
-        .map(drop)
-        .expect_err("the source token authenticated");
-    assert!(old.is_unauthorized(), "{old}");
+    for stale in [&old_token, &string_token] {
+        let old = review(stale)
+            .await
+            .map(drop)
+            .expect_err("a source token authenticated");
+        assert!(old.is_unauthorized(), "{old}");
+    }
     Box::pin(server.shutdown()).await.unwrap();
 }
