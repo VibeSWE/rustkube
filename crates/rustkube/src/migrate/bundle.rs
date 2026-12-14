@@ -278,24 +278,13 @@ pub fn migration_resources() -> impl Iterator<Item = &'static ResourceDef> + Clo
 const DRA_GROUP: &str = "resource.k8s.io";
 
 /// RC16FA-06-B: why an item the bundle cannot key is a mandatory reject: a DRA item,
-/// an identifiable APIService (its group, or kind `APIService` without an
-/// apiVersion) — a registration is never dropped by `--skip-rejects` — or (F-329) a
-/// CustomResourceDefinition in any `apiextensions.k8s.io` version, as the name table
-/// owns it ([`Kinds::is_crd`]).
-fn mandatory_unkeyed(item: &Value, kinds: &Kinds) -> Option<&'static str> {
+/// or an identifiable APIService (its group, or kind `APIService` without an
+/// apiVersion) — a registration is never dropped by `--skip-rejects`.
+fn mandatory_unkeyed(item: &Value) -> Option<&'static str> {
     let av = str_at(item, &["apiVersion"]);
     let group = split_api_version(av).0;
     if group == DRA_GROUP {
         return Some(super::dra::DRA_REJECT_MSG);
-    }
-    // F-329: a CustomResourceDefinition (its TypeMeta inherited from a typed list)
-    // is never dropped unread: skipping it would drop all of its objects.
-    if kinds.is_crd(group, str_at(item, &["kind"])) {
-        return Some(if av == rk_crd::API_VERSION {
-            CRD_UNKEYED_REASON
-        } else {
-            CRD_VERSION_REASON
-        });
     }
     let api_service = group == registry::APISERVICES.group
         || (av.is_empty() && str_at(item, &["kind"]) == registry::APISERVICES.kind);
@@ -304,21 +293,6 @@ fn mandatory_unkeyed(item: &Value, kinds: &Kinds) -> Option<&'static str> {
          metadata (a name, no namespace) in the source",
     )
 }
-
-/// Why an `apiextensions.k8s.io/v1` CustomResourceDefinition item that cannot be
-/// keyed is a mandatory reject.
-const CRD_UNKEYED_REASON: &str = "a CustomResourceDefinition that cannot be keyed is \
-    never dropped (it would drop all of its objects): fix its metadata (a name, no \
-    namespace) in the source";
-
-/// Why a CustomResourceDefinition item in another version than
-/// `apiextensions.k8s.io/v1` is refused. Upstream v1.37 serves CRDs only as `v1`
-/// (`apiextensions-apiserver/pkg/apiserver/apiserver.go:150-159`), so
-/// `kubectl get -o json` never prints another version and `kubectl apply` cannot
-/// create one.
-const CRD_VERSION_REASON: &str = "CustomResourceDefinition bundle items must be \
-    apiextensions.k8s.io/v1, as upstream serves them; re-export the bundle with \
-    `kubectl get customresourcedefinitions -o json`";
 
 /// The `(group, kind)` of `o`.
 fn group_kind(o: &Map<String, Value>) -> (&str, &str) {
@@ -723,16 +697,6 @@ impl Kinds {
         }
     }
 
-    /// F-329: whether `(group, name)` is the built-in CustomResourceDefinition item
-    /// kind of the name table (any version of its group: the version is not part of
-    /// the lookup, so an `apiextensions.k8s.io/v1beta1` item is one too).
-    fn is_crd(&self, group: &str, name: &str) -> bool {
-        let crd = &registry::CUSTOMRESOURCEDEFINITIONS;
-        group == crd.group
-            && name == crd.kind
-            && self.owner(group, name) == Some(Owner::BuiltinItem)
-    }
-
     fn owner(&self, group: &str, name: &str) -> Option<Owner> {
         self.names
             .get(&(group.to_owned(), name.to_owned()))
@@ -1049,7 +1013,7 @@ pub fn read_bundle(data: &[u8]) -> Result<Source, Error> {
         let key = match key_of(&item, &kinds) {
             Ok(k) => k,
             Err(reason) => {
-                let why = mandatory_unkeyed(&item, &kinds);
+                let why = mandatory_unkeyed(&item);
                 rejects.push(SourceReject {
                     key: describe(&item),
                     reason: match why {
@@ -1095,15 +1059,6 @@ pub fn read_bundle(data: &[u8]) -> Result<Source, Error> {
             continue;
         }
         if kvs.contains_key(&key) {
-            // F-329: a differing second copy of a CustomResourceDefinition is never a
-            // reject `--skip-rejects` could drop. The name table refuses one before
-            // flattening; this keeps the split fail-closed should a copy reach here.
-            if crd {
-                return Err(incomplete(format!(
-                    "CustomResourceDefinition `{key}` appears twice with different content: \
-                     refusing to guess which one its objects follow"
-                )));
-            }
             rejects.push(SourceReject {
                 key,
                 reason: "duplicate object in the bundle".to_owned(),
