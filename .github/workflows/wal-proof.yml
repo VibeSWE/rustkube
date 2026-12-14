@@ -4,7 +4,7 @@
 name: wal-proof
 on:
   push:
-    branches: ["t3/wal-proof-gha"]
+    branches: ["t3/wal-proof-gha", "t3/wal-proof-gha-r2"]
 permissions:
   contents: read
 concurrency:
@@ -73,7 +73,7 @@ jobs:
               cargo test --locked -p rustkube-server-single --test suite -- --exact "$t" --nocapture --test-threads=1 > "../out/${t##*::}.log" 2>&1
             rc=$?
             ran=$(grep -E '^test result:' "../out/${t##*::}.log" | grep -cE '(1 passed; 0 failed|0 passed; 1 failed)')   # --nocapture splits the "test X ... ok" line
-            why=$(grep -m1 -E "panicked at|RESIDUAL|startup must fail|kept running|expected an interior|modifies nothing" "../out/${t##*::}.log" | cut -c1-220)
+            why=$(grep -m1 -E "panicked at|RESIDUAL|R2 |startup must fail|kept running|expected an interior|modifies nothing" "../out/${t##*::}.log" | cut -c1-220)
             if [ "$ran" -ne 1 ]; then v=NOT_RUN; elif [ $rc -eq 0 ]; then v=PASS; else v=FAIL; fi
             echo "CASE ${t##*::} $v rc=$rc ${why}" | tee -a ../out/cases.txt
           done
@@ -83,5 +83,83 @@ jobs:
         if: always()
         with:
           name: wal-proof-${{ matrix.side }}
+          path: out
+          retention-days: 14
+  powerloss:
+    # test-crash-powerloss (real runtime, root) on the POS release binary only: a fix that refuses too eagerly would
+    # refuse a start after a plain power loss. Same flags as rc-gates; no --rc (never qualifying).
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@v4
+        with:
+          path: wf
+      - name: Params
+        id: p
+        run: |
+          set -euo pipefail
+          . wf/.github/wal-proof/params.env
+          { echo "commit=$POS_COMMIT"; echo "rustc=$RC_RUSTC"; echo "gcc=$RC_GCC"; echo "cycles=$CPL_CYCLES"; } >> "$GITHUB_OUTPUT"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.p.outputs.commit }}
+          path: src
+      - name: RC toolchain (as root, pinned GCC 13 revision)
+        run: |
+          set -euo pipefail
+          G='${{ steps.p.outputs.gcc }}'
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list; sudo apt-get update -qq || true
+          sudo apt-get install -y -qq protobuf-compiler gcc-13=$G gcc-13-x86-64-linux-gnu=$G libgcc-13-dev=$G >/dev/null
+          for p in gcc-13 gcc-13-x86-64-linux-gnu libgcc-13-dev; do got=$(dpkg-query -W -f='${Version}' $p); [ "$got" = "$G" ] || { echo "GCC pin not applied: $p $got"; exit 1; }; done
+          curl -sSf https://sh.rustup.rs | sudo -H sh -s -- -y -q --profile minimal --default-toolchain '${{ steps.p.outputs.rustc }}'
+      - name: Release build (POS)
+        run: |
+          set -euo pipefail
+          cd src; [ "$(git rev-parse HEAD)" = "${{ steps.p.outputs.commit }}" ]
+          sudo -H env -i HOME=/root PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            CARGO_INCREMENTAL=0 cargo build --locked --release -p rustkube --bin rustkube
+          B=/opt/rkcpl/bin; sudo install -d -m 0755 $B; sudo install -m 0755 target/release/rustkube $B/rustkube
+          for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do sudo ln -sfn rustkube $B/$a; done
+          echo "### powerloss POS ${{ steps.p.outputs.commit }} -> $(sha256sum $B/rustkube | cut -c1-64)" >> "$GITHUB_STEP_SUMMARY"
+          sudo rm -rf target
+      - name: test-crash-powerloss ${{ steps.p.outputs.cycles }} cycles (real runtime, root)
+        working-directory: src
+        env:
+          CYCLES: ${{ steps.p.outputs.cycles }}
+        run: |
+          set -euo pipefail
+          B=/opt/rkcpl/bin; mkdir -p "$GITHUB_WORKSPACE/out"
+          WORK=/var/tmp/rk-cpl-work; CNI_CONF=/var/tmp/rk-cpl-cni/net.d; CNI_IPAM=/var/lib/cni/networks; RT_RUN=/run/rk-cpl-rt
+          sudo mkdir -p "$WORK" "$CNI_CONF" "$CNI_IPAM" "$RT_RUN" /run/netns /var/lib/kubelet/pods /run/rustkube /var/lib/cni/results
+          sudo chmod 0700 "$WORK" "$RT_RUN"
+          CNI_BIN=/var/tmp/rk-cni-bin; sudo mkdir -p "$CNI_BIN"
+          curl -fsSL https://github.com/containernetworking/plugins/releases/download/v1.6.2/cni-plugins-linux-amd64-v1.6.2.tgz | sudo tar -xz -C "$CNI_BIN"
+          sudo tee "$CNI_CONF/10-rk-cpl.conflist" >/dev/null <<EOC
+          {"cniVersion": "1.0.0", "name": "rk-cpl", "plugins": [
+            {"type": "ptp", "ipMasq": true, "ipam": {"type": "host-local", "dataDir": "$CNI_IPAM",
+             "ranges": [[{"subnet": "10.244.0.0/16"}]], "routes": [{"dst": "0.0.0.0/0"}]}},
+            {"type": "portmap", "capabilities": {"portMappings": true}, "snat": true}]}
+          EOC
+          sudo "$B/rustkube-anchor" --socket rk-cpl-anchor -- "$B/rustkube-rt" --anchor rk-cpl-anchor \
+            --run-dir "$RT_RUN" --launch "$B/rustkube-launch" --log-root "$WORK" --volume-root "$WORK" \
+            --cgroup-parent /sys/fs/cgroup/rk-cpl > "$GITHUB_WORKSPACE/out/rt.log" 2>&1 &
+          for i in $(seq 1 50); do sudo test -S "$RT_RUN/rt.sock" && break; sleep 0.2; done
+          sudo test -S "$RT_RUN/rt.sock" || { echo RT_SOCK_TIMEOUT; exit 1; }
+          sudo python3 -u tools/crash-powerloss/test_crash_powerloss.py \
+            --bin-dir "$B" --work-dir "$WORK" --runtime real --kill-cycles "$CYCLES" \
+            --dwell-min 0.08 --dwell-max 0.22 --sentinel-settle 0.15 --sentinel-final-settle 10.0 \
+            --scenarios kill,watch,torn-tail,midfile \
+            --server-arg=--no-local-csi --server-arg=--runtime-socket="$RT_RUN/rt.sock" \
+            --server-arg=--cni-conf-dir="$CNI_CONF" --server-arg=--cni-bin-dir="$CNI_BIN" \
+            --report-out "$GITHUB_WORKSPACE/out/report.json" 2>&1 | tee "$GITHUB_WORKSPACE/out/gate.log"
+          rc=${PIPESTATUS[0]}
+          echo "### powerloss rc=$rc ($(grep -c 'rk-wal corrupt' "$GITHUB_WORKSPACE/out/gate.log" || true) 'rk-wal corrupt' lines in the gate log)" >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: wal-proof-powerloss
           path: out
           retention-days: 14

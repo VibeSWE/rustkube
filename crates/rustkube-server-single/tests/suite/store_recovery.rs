@@ -1960,3 +1960,210 @@ async fn rc16fa_01_residual_torn_last_frame_truncates() {
 async fn rc16fa_01_residual_flipped_last_frame_truncates() {
     rc16fa_01_residual_last_frame(false).await;
 }
+
+// ---- Verification only (wal-proof r2 workflow, never lands): RC16FA-01 A2-1 cases on the release binary. ----
+
+/// What the r2 cases do to the newest segment after six acknowledged ConfigMaps (`walr2-cm-1..6`, one frame each,
+/// cm-6 the segment's last frame) and a `SIGKILL`.
+#[derive(Clone, Copy, Debug)]
+enum R2Damage {
+    /// CRC field of the cm-5 and cm-6 frames (the last two frames, identities and payloads intact).
+    LastTwoCrc,
+    /// CRC field of cm-4 and cm-5; cm-6 (acknowledged, CRC-valid) follows them.
+    TwoCrcThenValid,
+    /// CRC field of cm-3..cm-6: a run of four damaged frames ending the written data.
+    TrailingRunCrc,
+    /// cm-6's frame torn mid-sector: zeroed from a non-512-aligned byte inside cm-6's value to the frame end.
+    TornPartialSector,
+}
+
+async fn rc16fa_01_r2_case(damage: R2Damage) {
+    use rk_wal::frame::{BLOCK, decode_segment_header, peek_frame_len};
+    let bin = std::env::var_os("RUSTKUBE_SERVER_SINGLE_BIN").map_or_else(
+        || PathBuf::from(env!("CARGO_BIN_EXE_rustkube-server-single")),
+        PathBuf::from,
+    );
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path();
+    let store_dir = data_dir.join("store");
+    let wal_dir = store_dir.join("wal");
+    let boot1 = SpawnedSingleNode::start(&bin, data_dir, "walr2-node").await;
+    assert!(boot1.banner.contains("ready in"), "{}", boot1.banner);
+    let kc_yaml = std::fs::read_to_string(data_dir.join("admin.kubeconfig")).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    for i in 1..=6 {
+        let (code, body) = raw_https_post_json(
+            boot1.api_addr,
+            "/api/v1/namespaces/default/configmaps",
+            &kc.ca_cert_pem,
+            admin,
+            &format!(
+                r#"{{"apiVersion":"v1","kind":"ConfigMap","metadata":{{"name":"walr2-cm-{i}","namespace":"default"}},"data":{{"k":"walr2-acked-{i}"}}}}"#
+            ),
+        )
+        .await;
+        assert_eq!(code, 201, "create walr2-cm-{i}: {body}");
+    }
+    drop(boot1); // SIGKILL
+    let mut newest: Option<(u64, PathBuf, u32)> = None;
+    for entry in std::fs::read_dir(&wal_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if !path.extension().is_some_and(|e| e == "wal") {
+            continue;
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        if let Some(h) = bytes.get(..BLOCK).and_then(decode_segment_header) {
+            if newest.as_ref().is_none_or(|n| h.epoch > n.0) {
+                newest = Some((h.epoch, path, h.slot));
+            }
+        }
+    }
+    let (_, seg_path, slot) = newest.expect("an active WAL segment");
+    let mut img = std::fs::read(&seg_path).unwrap();
+    let mut frames = Vec::new();
+    let mut off = BLOCK;
+    while let Some(flen) = img.get(off..).and_then(peek_frame_len) {
+        if img.get(off..off + flen).is_none() {
+            break;
+        }
+        frames.push((off, flen));
+        off += flen;
+    }
+    // frame index of cm-i (each acknowledged create is its own frame)
+    let idx = |i: usize| -> usize {
+        let needle = format!("walr2-acked-{i}");
+        frames
+            .iter()
+            .position(|(o, l)| img[*o..*o + *l].windows(needle.len()).any(|w| w == needle.as_bytes()))
+            .unwrap_or_else(|| panic!("cm-{i} frame in the newest segment"))
+    };
+    let pos: Vec<usize> = (1..=6).map(idx).collect();
+    assert_eq!(pos[5], frames.len() - 1, "cm-6 is the newest segment's last frame (frames {})", frames.len());
+    let crc = |img: &mut Vec<u8>, i: usize| {
+        let (o, _) = frames[pos[i - 1]];
+        img[o + 44] ^= 0xff; // crc32c field (frame header bytes 44..48)
+    };
+    let (damaged, refuse): (Vec<usize>, bool) = match damage {
+        R2Damage::LastTwoCrc => (vec![5, 6], true),
+        R2Damage::TwoCrcThenValid => (vec![4, 5], true),
+        R2Damage::TrailingRunCrc => (vec![3, 4, 5, 6], true),
+        R2Damage::TornPartialSector => (vec![6], false),
+    };
+    for w in damaged.windows(2) {
+        assert_eq!(pos[w[1] - 1], pos[w[0] - 1] + 1, "damaged cms are adjacent frames: {pos:?}");
+    }
+    if refuse {
+        for &i in &damaged {
+            crc(&mut img, i);
+        }
+    } else {
+        let (o, l) = frames[pos[5]];
+        let needle = b"walr2-acked-6";
+        let at = img[o..o + l].windows(needle.len()).position(|w| w == needle).unwrap();
+        let mut from = o + at + 5;
+        if from % 512 == 0 {
+            from += 1;
+        }
+        img[from..o + l].fill(0);
+        println!("R2 torn: frame {o} len {l}, zeroed from {from} (sector offset {})", from % 512);
+    }
+    std::fs::write(&seg_path, &img).unwrap();
+    let first = frames[pos[damaged[0] - 1]].0;
+    if refuse {
+        let tree_before = snapshot_tree_sha256(&store_dir);
+        let mut child = std::process::Command::new(&bin)
+            .args([
+                "server",
+                "--single-node",
+                "--fake-runtime",
+                "--no-metrics",
+                "--no-proxy",
+                "--bind-addr=127.0.0.1:0",
+                "--advertise-host=127.0.0.1",
+                "--wal-fdatasync",
+                "--allow-volatile-wal",
+                "--wal-segment-mib=4",
+                "--wal-slots=4",
+                "--node-name=walr2-node",
+            ])
+            .arg(format!("--data-dir={}", data_dir.display()))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            if let Some(st) = child.try_wait().unwrap() {
+                break st;
+            }
+            if Instant::now() >= deadline {
+                let _ignored = child.kill();
+                let out = child.wait_with_output().unwrap();
+                panic!(
+                    "server kept running over {damage:?} (damaged cms {damaged:?})\nstdout:\n{}\nstderr:\n{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                );
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        };
+        let out = child.wait_with_output().unwrap();
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        let seg_name = format!("seg-{slot:04}.wal");
+        println!(
+            "R2 {damage:?}: damaged cms {damaged:?} first frame offset {first}; exit {status}; corrupt line: {}",
+            stderr.lines().find(|l| l.contains("rk-wal corrupt")).unwrap_or("none")
+        );
+        assert!(!status.success(), "startup must fail over {damage:?}\nstdout:\n{stdout}\nstderr:\n{stderr}");
+        assert!(!stdout.contains(" api=https://"), "a refused start never reaches ready: {stdout}");
+        assert!(
+            stderr.contains("rk-wal corrupt") && stderr.contains(&seg_name),
+            "expected a damage refusal naming {seg_name}:\n{stderr}"
+        );
+        assert_eq!(snapshot_tree_sha256(&store_dir), tree_before, "a refused start modifies nothing in store/");
+    } else {
+        let boot2 = SpawnedSingleNode::start(&bin, data_dir, "walr2-node").await;
+        assert!(
+            boot2.banner.contains("ready in"),
+            "restart over a torn final frame must truncate and start: {}",
+            boot2.banner
+        );
+        let mut got = Vec::new();
+        for i in 1..=6 {
+            let (code, _) = raw_https_get(
+                boot2.api_addr,
+                &format!("/api/v1/namespaces/default/configmaps/walr2-cm-{i}"),
+                kc.ca_cert_pem.as_str(),
+                admin,
+            )
+            .await;
+            got.push(code);
+        }
+        println!("R2 {damage:?}: cm codes after restart: {got:?}");
+        assert_eq!(got, vec![200, 200, 200, 200, 200, 404], "truncation at the torn final frame drops only cm-6");
+        boot2.stop_gracefully().await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc16fa_01_r2_last_two_crc_damaged_refuses() {
+    rc16fa_01_r2_case(R2Damage::LastTwoCrc).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc16fa_01_r2_two_damaged_then_acked_refuses() {
+    rc16fa_01_r2_case(R2Damage::TwoCrcThenValid).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc16fa_01_r2_damaged_trailing_run_refuses() {
+    rc16fa_01_r2_case(R2Damage::TrailingRunCrc).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc16fa_01_r2_torn_partial_sector_truncates() {
+    rc16fa_01_r2_case(R2Damage::TornPartialSector).await;
+}
