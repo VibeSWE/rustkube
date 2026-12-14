@@ -356,3 +356,104 @@ fn api_services_and_their_list_are_resources_of_the_bundle() {
     }
     assert!(fails.is_empty(), "{fails:#?}");
 }
+
+/// A `resource.k8s.io/v1` ResourceClaim in `demo`.
+fn claim(api_version: &str, name: &str) -> Value {
+    json!({"apiVersion": api_version, "kind": "ResourceClaim",
+        "metadata": {"name": name, "namespace": "demo",
+            "uid": "c3000000-0000-4000-8000-000000000001", "resourceVersion": "21",
+            "creationTimestamp": "2026-01-02T03:04:05Z"},
+        "spec": {"devices": {"requests": []}}})
+}
+
+/// RC16FA-04-E: an opt-in typed List outside `registry::ALL` (the DRA
+/// `ResourceClaimList`) is a List: one page of it (`continue`, `remainingItemCount`)
+/// or one shard (`shardInfo`) next to a valid Namespace is refused as incomplete (exit
+/// 3) even with --skip-rejects, and so is an unresolved unnamed envelope (an unbundled
+/// CRD's list kind) carrying those markers. A complete list's DRA item still reaches
+/// its mandatory reject (exit 6, with --skip-rejects), also as a non-`v1` version and
+/// as a single document.
+#[test]
+fn opt_in_and_unresolved_lists_keep_their_pagination_checks() {
+    let root = test_dir("integrity-bundle-optin-list");
+    let args = ["--skip-rejects"];
+    let shard = json!({"selector": "shardRange(object.metadata.uid, '0x0', '0x8')"});
+    let claims = |meta: Value| {
+        json!({"apiVersion": "resource.k8s.io/v1", "kind": "ResourceClaimList",
+            "metadata": meta, "items": [claim("resource.k8s.io/v1", "gpu")]})
+    };
+    let widgets = |meta: Value| {
+        json!({"apiVersion": "example.org/v1", "kind": "WidgetList", "metadata": meta,
+            "items": [{"apiVersion": "example.org/v1", "kind": "Widget",
+                "metadata": {"name": "w", "namespace": "demo"}}]})
+    };
+    let mut fails = Vec::new();
+    for (name, doc, marker) in [
+        (
+            "claims-continue",
+            claims(json!({"resourceVersion": "30", "continue": "abc"})),
+            "continue",
+        ),
+        (
+            "claims-remaining",
+            claims(json!({"resourceVersion": "30", "remainingItemCount": 4})),
+            "remainingItemCount",
+        ),
+        (
+            "claims-shard",
+            claims(json!({"resourceVersion": "30", "shardInfo": shard})),
+            "shardInfo",
+        ),
+        (
+            "widgets-continue",
+            widgets(json!({"continue": "abc"})),
+            "continue",
+        ),
+        (
+            "widgets-remaining",
+            widgets(json!({"remainingItemCount": 1})),
+            "remainingItemCount",
+        ),
+        (
+            "widgets-shard",
+            widgets(json!({"shardInfo": shard})),
+            "shardInfo",
+        ),
+    ] {
+        let p = bundle(&root, name, &[ns_doc(), doc]);
+        let (code, v, err, same, created) = run(&root, name, &p, &args);
+        if code != 3 || v["error"]["kind"] != "corrupt" || !same || created {
+            fails.push(format!(
+                "{name}: refused as incomplete (3): {code} {v} {err}"
+            ));
+        }
+        if !v["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains(marker)
+        {
+            fails.push(format!("{name}: names `{marker}`: {v}"));
+        }
+    }
+    // Complete: the DRA items reach the planner's mandatory reject.
+    let complete = claims(json!({"resourceVersion": "30"}));
+    let beta = claim("resource.k8s.io/v1beta2", "beta");
+    let class = json!({"apiVersion": "resource.k8s.io/v1", "kind": "DeviceClass",
+        "metadata": {"name": "gpu.example.com", "uid": "c3000000-0000-4000-8000-000000000002",
+            "resourceVersion": "22"}, "spec": {}});
+    for (name, doc) in [
+        ("complete-list", complete),
+        ("beta-claim", beta),
+        ("device-class", class),
+    ] {
+        let p = bundle(&root, name, &[ns_doc(), doc]);
+        let (code, v, err, same, created) = run(&root, name, &p, &args);
+        let r = rejects(&v);
+        if code != 6 || !same || created || r.len() != 1 || !r[0].1 {
+            fails.push(format!(
+                "{name}: one mandatory DRA reject (6): {code} {v} {err}"
+            ));
+        }
+    }
+    assert!(fails.is_empty(), "{fails:#?}");
+}
