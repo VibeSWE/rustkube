@@ -315,10 +315,37 @@ impl WriteOutcome {
     pub fn of<T>(res: &Result<T, ClientError>) -> Self {
         match res {
             Ok(_) => Self::Committed,
-            Err(e) => match e.status_code() {
-                Some(c) if (400..500).contains(&c) && c != 408 => Self::Rejected,
-                _ => Self::Uncertain,
-            },
+            Err(e) => Self::of_error(e),
+        }
+    }
+
+    fn of_error(e: &ClientError) -> Self {
+        match e.status_code() {
+            Some(c) if (400..500).contains(&c) && c != 408 => Self::Rejected,
+            _ => Self::Uncertain,
+        }
+    }
+
+    /// F-326 D27: classifies the write that carried `cidr` onto a Node at
+    /// `target_rv`. A success counts as [`Self::Committed`] only on
+    /// evidence: its response advanced the `resourceVersion`
+    /// ([`fence_committed`]) AND names exactly `cidr`. A success at the
+    /// unchanged `resourceVersion` was elided (nothing applied, nothing in
+    /// flight), and a newer Node naming anything else committed without
+    /// the block: both are [`Self::Rejected`], so the block is freed now.
+    #[must_use]
+    pub fn of_assignment(res: Result<&Node, &ClientError>, target_rv: &str, cidr: &str) -> Self {
+        match res {
+            Ok(n) => {
+                let advanced = fence_committed(target_rv, &n.metadata.resource_version);
+                let names = n.spec.pod_cidr == cidr && n.spec.pod_cidrs.as_slice() == [cidr];
+                if advanced && names {
+                    Self::Committed
+                } else {
+                    Self::Rejected
+                }
+            }
+            Err(e) => Self::of_error(e),
         }
     }
 }

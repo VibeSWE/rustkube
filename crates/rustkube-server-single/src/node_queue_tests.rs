@@ -51,6 +51,13 @@ async fn d19_an_elided_fence_never_frees_the_write_it_fences() {
 /// An API pipeline over an in-memory Raft store with identical updates
 /// elided, as the server runs it.
 fn pipeline_client() -> rk_apiserver::LoopbackClient<RaftStore> {
+    pipeline_client_with(None)
+}
+
+/// [`pipeline_client`] with `plugin` as a configured admission plugin.
+fn pipeline_client_with(
+    plugin: Option<Arc<dyn rk_apiserver::AdmissionPlugin>>,
+) -> rk_apiserver::LoopbackClient<RaftStore> {
     let geo = rk_wal::Geometry {
         segment_len: 4 << 20,
         slots: 4,
@@ -61,13 +68,102 @@ fn pipeline_client() -> rk_apiserver::LoopbackClient<RaftStore> {
         rk_raft_store::RaftConfig::default(),
     )
     .expect("open in-memory RaftStore");
-    let pipeline = Arc::new(rk_apiserver::ApiPipeline::new(store).with_config(
-        rk_apiserver::PipelineConfig {
+    let mut pipeline =
+        rk_apiserver::ApiPipeline::new(store).with_config(rk_apiserver::PipelineConfig {
             elide_noop_updates: true,
             admission: None,
-        },
-    ));
-    rk_apiserver::LoopbackClient::new(pipeline)
+        });
+    if let Some(plugin) = plugin {
+        pipeline = pipeline.with_admission_plugin(plugin);
+    }
+    rk_apiserver::LoopbackClient::new(Arc::new(pipeline))
+}
+
+/// A mutating admission plugin that, ONCE, answers a Node spec update by
+/// restoring the stored Node (the update becomes identical: elided).
+#[derive(Default)]
+struct RestoreNodeOnce(std::sync::atomic::AtomicBool);
+
+impl rk_apiserver::AdmissionPlugin for RestoreNodeOnce {
+    fn admit(
+        &self,
+        attrs: &rk_admission::AdmissionAttributes,
+        obj: &mut rk_admission::AdmissionObject,
+        old: Option<&rk_admission::AdmissionObject>,
+    ) -> Result<(), rk_admission::AdmissionError> {
+        let spec_update = attrs.gvr.resource == "nodes"
+            && attrs.subresource.is_none()
+            && attrs.operation == rk_admission::AdmissionOperation::Update;
+        if let (true, Some(stored @ rk_admission::AdmissionObject::Node(_))) = (spec_update, old) {
+            if !self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                *obj = stored.clone();
+            }
+        }
+        Ok(())
+    }
+}
+
+/// F-326 D27 through the real pipeline: a one-time mutating admission
+/// restores the stored Node, so a's assignment comes back as a success at
+/// the old resourceVersion (elided: nothing applied). That block is freed
+/// now, never reserved for a: in a one-block pool b gets it, and once b
+/// is gone a gets it on its retry.
+#[tokio::test]
+async fn d27_an_elided_assignment_frees_its_block() {
+    let client = pipeline_client_with(Some(Arc::new(RestoreNodeOnce::default())));
+    let ctx = RequestContext::new(node_controller_identity());
+    for (name, created) in [("a", 1), ("b", 2)] {
+        client
+            .create_typed(
+                &ctx,
+                &Typed(node(name, created, "", &[])),
+                &CreateOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+    let spec = |n: NodeObj| (n.0.spec.pod_cidr, n.0.spec.pod_cidrs);
+    let get = |name: &'static str| {
+        let (client, ctx) = (client.clone(), ctx.clone());
+        async move {
+            client
+                .get_typed::<NodeObj>(&ctx, NamespaceScope::Cluster, name, &GetOptions::default())
+                .await
+                .unwrap()
+        }
+    };
+    let ipam = SharedIpam::new(one_block());
+    let a0 = get("a").await;
+    assert!(
+        !reconcile(&client, &ipam, "a", true).await,
+        "an elided assignment is retried, never settled"
+    );
+    let a1 = get("a").await;
+    assert_eq!(
+        a1.0.metadata.resource_version, a0.0.metadata.resource_version,
+        "the pipeline elided the restored update"
+    );
+    assert!(reconcile(&client, &ipam, "b", true).await);
+    assert_eq!(
+        spec(get("b").await),
+        block("10.244.0.0/24"),
+        "b got the block a's elided write never took"
+    );
+    client
+        .delete_typed::<NodeObj>(
+            &ctx,
+            NamespaceScope::Cluster,
+            "b",
+            &rk_client_api::DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(reconcile(&client, &ipam, "a", true).await);
+    assert_eq!(
+        spec(get("a").await),
+        block("10.244.0.0/24"),
+        "a after b left"
+    );
 }
 
 /// F-326 D19 through the real pipeline (identical updates elided): an
