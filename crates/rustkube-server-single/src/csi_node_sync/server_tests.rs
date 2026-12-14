@@ -10,7 +10,7 @@
 
 #![allow(clippy::too_many_lines)]
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -103,6 +103,38 @@ fn find(c: &CSINode, name: &str) -> Option<CSINodeDriver> {
 
 fn set(names: &[&str]) -> BTreeSet<String> {
     names.iter().map(|n| (*n).to_owned()).collect()
+}
+
+/// Upstream kubelet's `annotationKeyNodeID` (spelled out, not the crate
+/// constant: the negative control runs these tests on the unfixed base).
+const NODE_ID_KEY: &str = "csi.volume.kubernetes.io/nodeid";
+
+/// The `Node`'s driver → `nodeID` annotation map (empty when absent).
+fn node_ids(n: &Node) -> BTreeMap<String, String> {
+    n.metadata
+        .annotations
+        .as_ref()
+        .and_then(|a| a.get(NODE_ID_KEY))
+        .map(|v| serde_json::from_str(v).expect("nodeid annotation is a JSON map"))
+        .unwrap_or_default()
+}
+
+fn label(n: &Node, key: &str) -> Option<String> {
+    n.metadata.labels.as_ref().and_then(|l| l.get(key)).cloned()
+}
+
+/// Admin JSON merge patch of the `Node` (no `resourceVersion`: never
+/// conflicts with the fake kubelet's status writes).
+async fn admin_patch_node(r: &RemoteClient, patch: serde_json::Value) {
+    r.patch_typed::<Kube<Node>>(
+        &admin(),
+        NamespaceScope::Cluster,
+        NODE,
+        PatchBody::merge_patch(patch.to_string().into_bytes()),
+        &PatchOptions::default(),
+    )
+    .await
+    .expect("admin patch of the Node");
 }
 
 /// Starts the server (fake runtime: no kubelet-side sync of its own;
@@ -378,6 +410,7 @@ impl<C: RkClient> RkClient for Racing<C> {
         patch: PatchBody,
         opts: &PatchOptions,
     ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        self.faults.writes.fetch_add(1, Ordering::SeqCst);
         self.inner
             .patch_subresource(ctx, target, subresource, patch, opts)
     }
@@ -488,6 +521,10 @@ async fn csinode_conflicts_and_api_errors_never_clobber_other_drivers() {
         "{err}"
     );
     assert_eq!(csi_node(r).await.unwrap().spec, before.spec);
+    assert!(
+        !node_ids(&node(r).await.unwrap()).contains_key("b.csi.example.com"),
+        "the nodeid entry written before the CSINode step is undone"
+    );
     faults.outage.store(false, Ordering::SeqCst);
 
     // 5. Definite rejection (an invalid topology key): refused before
@@ -734,15 +771,172 @@ async fn owner_reference_is_reconciled_and_413_is_permanent() {
         "converged: no further write"
     );
 
-    // 413 on the CSINode write: one attempt, definite, nothing else written.
+    // 413 on the CSINode write: one attempt, definite; the nodeid entry
+    // the Node step wrote first is undone (Node patch, CSINode update,
+    // undo patch).
     let (writes, updates) = (faults.writes(), faults.updates());
     faults.fail_next_with(413);
     let big = registered("big.csi.example.com", "big-1", None, &[]);
     let err = Box::pin(sync.install(&big)).await.expect_err("413");
     assert!(!err.is_transient(), "{err}");
     assert_eq!(faults.updates(), updates + 1);
-    assert_eq!(faults.writes(), writes + 1);
+    assert_eq!(faults.writes(), writes + 3);
     assert!(!names(&csi_node(r).await.unwrap()).contains("big.csi.example.com"));
+    assert_eq!(
+        node_ids(&node(r).await.unwrap()),
+        BTreeMap::from([("a.csi.example.com".to_owned(), "a-1".to_owned())])
+    );
+
+    handle.shutdown().await.unwrap();
+}
+
+/// F-321: like the kubelet's `nodeInfoManager`, installing an external
+/// driver puts its `NodeGetInfo` topology segments on the `Node` as labels
+/// and its `nodeID` into the `csi.volume.kubernetes.io/nodeid` annotation,
+/// as `system:node:<node>` through the real Node authorizer and
+/// `NodeRestriction`; a label collision or a restricted label is refused
+/// with nothing written; a pass heals a removed label; uninstalling drops
+/// the annotation entry (the annotation with its last entry) and keeps the
+/// topology labels, as upstream.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn topology_labels_and_node_id_annotation_follow_registration() {
+    const HP_KEY: &str = "topology.hostpath.csi/node";
+    const ZONE_KEY: &str = "topology.example.com/zone";
+    let dir = TempDir::new().unwrap();
+    let (handle, remote, builtin) = Box::pin(start_server(dir.path())).await;
+    let r = &remote;
+    let (faults, registry, sync) = racing_sync(&handle);
+
+    // 1. A topology-aware driver: label + annotation, then the CSINode entry.
+    let hp = registered("hostpath.csi.k8s.io", NODE, Some(3), &[(HP_KEY, NODE)]);
+    registry.register(hp.clone());
+    assert!(Box::pin(sync.install(&hp)).await.expect("install hostpath"));
+    let n = node(r).await.unwrap();
+    assert_eq!(
+        label(&n, HP_KEY).as_deref(),
+        Some(NODE),
+        "topology label on the Node"
+    );
+    assert_eq!(
+        n.metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get(NODE_ID_KEY))
+            .map(String::as_str),
+        Some(r#"{"hostpath.csi.k8s.io":"csi-sync-node"}"#)
+    );
+    let c = csi_node(r).await.unwrap();
+    assert_eq!(
+        find(&c, "hostpath.csi.k8s.io"),
+        Some(hp.to_csi_node_driver())
+    );
+    assert_eq!(find(&c, BUILTIN), Some(builtin.clone()));
+    // Converged: no further write.
+    let writes = faults.writes();
+    assert!(!Box::pin(sync.install(&hp)).await.unwrap());
+    assert_eq!(faults.writes(), writes, "no write");
+
+    // 2. A second driver without topology: its nodeid entry joins.
+    let b = registered("b.csi.example.com", "b-1", None, &[]);
+    registry.register(b.clone());
+    assert!(Box::pin(sync.install(&b)).await.expect("install b"));
+    let ids = node_ids(&node(r).await.unwrap());
+    assert_eq!(
+        ids,
+        BTreeMap::from([
+            ("b.csi.example.com".to_owned(), "b-1".to_owned()),
+            ("hostpath.csi.k8s.io".to_owned(), NODE.to_owned()),
+        ])
+    );
+
+    // 3. Collision: the Node already carries the key with another value.
+    //    Refused (definite), nothing written: no label change, no nodeid
+    //    entry, no CSINode entry.
+    admin_patch_node(
+        r,
+        serde_json::json!({"metadata": {"labels": {ZONE_KEY: "z1"}}}),
+    )
+    .await;
+    let writes = faults.writes();
+    let z = registered("z.csi.example.com", "z-1", None, &[(ZONE_KEY, "z2")]);
+    let err = Box::pin(sync.install(&z)).await.expect_err("collision");
+    assert!(!err.is_transient(), "{err}");
+    assert!(err.message().contains("collision"), "{err}");
+    assert_eq!(faults.writes(), writes, "no write");
+    let n = node(r).await.unwrap();
+    assert_eq!(
+        label(&n, ZONE_KEY).as_deref(),
+        Some("z1"),
+        "never overwritten"
+    );
+    assert!(!node_ids(&n).contains_key("z.csi.example.com"));
+    assert!(!names(&csi_node(r).await.unwrap()).contains("z.csi.example.com"));
+
+    // 4. A label NodeRestriction forbids the node to set: the node's own
+    //    identity is refused (403, definite), nothing else written.
+    let writes = faults.writes();
+    let bad = registered(
+        "restricted.csi.example.com",
+        "x-1",
+        None,
+        &[("node-restriction.kubernetes.io/zone", "z1")],
+    );
+    let err = Box::pin(sync.install(&bad))
+        .await
+        .expect_err("NodeRestriction");
+    assert!(!err.is_transient(), "{err}");
+    assert_eq!(faults.writes(), writes + 1, "the refused patch only");
+    let n = node(r).await.unwrap();
+    assert_eq!(label(&n, "node-restriction.kubernetes.io/zone"), None);
+    assert!(!node_ids(&n).contains_key("restricted.csi.example.com"));
+    assert!(!names(&csi_node(r).await.unwrap()).contains("restricted.csi.example.com"));
+
+    // 5. A removed topology label is healed by the next pass.
+    admin_patch_node(
+        r,
+        serde_json::json!({"metadata": {"labels": {HP_KEY: null}}}),
+    )
+    .await;
+    let mut removals = BTreeSet::new();
+    let errors = Box::pin(sync.pass(&mut removals)).await;
+    assert!(errors.is_empty(), "{:?}", errors.keys().collect::<Vec<_>>());
+    assert_eq!(
+        label(&node(r).await.unwrap(), HP_KEY).as_deref(),
+        Some(NODE)
+    );
+
+    // 6. Uninstall: the CSINode entry and the nodeid entry go, the topology
+    //    label stays (upstream `UninstallCSIDriver`).
+    assert!(registry.deregister("hostpath.csi.k8s.io", None));
+    assert_eq!(
+        Box::pin(sync.uninstall("hostpath.csi.k8s.io"))
+            .await
+            .unwrap(),
+        UninstallOutcome::Done { wrote: true }
+    );
+    let n = node(r).await.unwrap();
+    assert_eq!(
+        node_ids(&n),
+        BTreeMap::from([("b.csi.example.com".to_owned(), "b-1".to_owned())])
+    );
+    assert_eq!(label(&n, HP_KEY).as_deref(), Some(NODE), "labels stay");
+    assert!(!names(&csi_node(r).await.unwrap()).contains("hostpath.csi.k8s.io"));
+
+    // 7. The last entry: the annotation itself is removed.
+    assert!(registry.deregister("b.csi.example.com", None));
+    assert_eq!(
+        Box::pin(sync.uninstall("b.csi.example.com")).await.unwrap(),
+        UninstallOutcome::Done { wrote: true }
+    );
+    let n = node(r).await.unwrap();
+    assert!(
+        n.metadata
+            .annotations
+            .as_ref()
+            .is_none_or(|a| !a.contains_key(NODE_ID_KEY)),
+        "annotation removed with its last entry"
+    );
+    assert_eq!(find(&csi_node(r).await.unwrap(), BUILTIN), Some(builtin));
 
     handle.shutdown().await.unwrap();
 }
