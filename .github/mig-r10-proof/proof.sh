@@ -71,7 +71,9 @@ mkdir -p "$O"; : >"$O/cases.txt"
 W=/var/lib/rk-migr10w; rm -rf "${W:?}" /var/lib/rancher/k3s; mkdir -p "$W/b"; chmod 0700 "$W"
 K3S=/usr/local/bin/k3s; K3S_DATA=/var/lib/rancher/k3s; K3S_KC=$W/k3s.yaml; NODE=$(hostname)
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/proof.log"; }
-case_line() { echo "CASE $1 $2 ${*:3}" | tee -a "$O/cases.txt"; }
+# audit2 ledger ids (user rule 2026-12-14): filled in when the coordinator confirms the r13 head; untagged counted cases read [parity]
+declare -A TAG=()
+case_line() { local t=""; [ "$2" = INFO ] || [ "${1%_info}" != "$1" ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 note() { echo "NOTE $*" | tee -a "$O/cases.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
 K3S_PID=; N_PID=
@@ -417,11 +419,11 @@ key = (sys.argv[3] + "/" + name).encode()
 print(json.dumps({"key": base64.b64encode(key).decode(), "value": base64.b64encode(json.dumps(v, separators=(",", ":")).encode()).decode()}))
 PY
   ) || die "r11 gateway body for $1"
-  curl -fsS --cacert "$ET/server-ca.crt" --cert "$ET/client.crt" --key "$ET/client.key" -X POST https://127.0.0.1:2379/v3/kv/put -d "$body" >>"$O/etcdctl.err" 2>&1 || die "etcd gateway put of $1"
+  curl -fsS --cacert "$ET/server-ca.crt" --cert "$ET/client.crt" --key "$ET/client.key" -H "Content-Type: application/json" -X POST https://127.0.0.1:2379/v3/kv/put -d "$body" >>"$O/etcdctl.err" 2>&1 || die "etcd gateway put of $1"
   local k; k=$(python3 -I -c 'import json, sys; print(json.loads(sys.argv[1])["key"])' "$body")
-  curl -fsS --cacert "$ET/server-ca.crt" --cert "$ET/client.crt" --key "$ET/client.key" -X POST https://127.0.0.1:2379/v3/kv/range -d "{\"key\":\"$k\"}" >"$O/gw-range-$2.json" 2>>"$O/etcdctl.err" || true
+  curl -fsS --cacert "$ET/server-ca.crt" --cert "$ET/client.crt" --key "$ET/client.key" -H "Content-Type: application/json" -X POST https://127.0.0.1:2379/v3/kv/range -d "{\"key\":\"$k\"}" >"$O/gw-range-$2.json" 2>>"$O/etcdctl.err" || true
   local sn; sn=$(snap "$2")
-  curl -fsS --cacert "$ET/server-ca.crt" --cert "$ET/client.crt" --key "$ET/client.key" -X POST https://127.0.0.1:2379/v3/kv/deleterange -d "{\"key\":\"$k\"}" >>"$O/etcdctl.err" 2>&1 || true
+  curl -fsS --cacert "$ET/server-ca.crt" --cert "$ET/client.crt" --key "$ET/client.key" -H "Content-Type: application/json" -X POST https://127.0.0.1:2379/v3/kv/deleterange -d "{\"key\":\"$k\"}" >>"$O/etcdctl.err" 2>&1 || true
   echo "$sn"; }
 SN_PCT=$(gw_put '"v1.apps%2Fextra"' r11pct)
 SN_NUL=$(gw_put '"v1.apps\u0000extra"' r11nul)
