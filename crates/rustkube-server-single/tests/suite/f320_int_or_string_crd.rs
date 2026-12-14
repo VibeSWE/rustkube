@@ -177,11 +177,11 @@ async fn f320_upstream_volume_snapshot_crd_applies_and_restore_size_is_int_or_st
     handle.shutdown().await.unwrap();
 }
 
-const LEGACY_GROUP: &str = "f320legacy.example.com";
+pub(super) const LEGACY_GROUP: &str = "f320legacy.example.com";
 
 /// A CRD as an rc16 server admitted and stored it (established). `v1` is
 /// served and is the storage version; `v1beta1` is not served.
-fn stored_crd(plural: &str, kind: &str, v1: &Value, v1beta1: &Value) -> Value {
+pub(super) fn stored_crd(plural: &str, kind: &str, v1: &Value, v1beta1: &Value) -> Value {
     let names = json!({"plural": plural, "singular": plural.trim_end_matches('s'),
         "kind": kind, "listKind": format!("{kind}List")});
     // Converged as the naming controller leaves it, so loading writes nothing.
@@ -232,13 +232,13 @@ fn legacy_schema() -> Value {
     }})
 }
 
-fn valid_schema() -> Value {
+pub(super) fn valid_schema() -> Value {
     json!({"type": "object", "properties": {"spec": {"type": "object", "properties": {
         "port": {"x-kubernetes-int-or-string": true}}}}})
 }
 
 /// Storage bytes of a CRD, as the server writes them.
-fn storage_bytes(crd: &Value) -> Vec<u8> {
+pub(super) fn storage_bytes(crd: &Value) -> Vec<u8> {
     storage_bytes_raw(&crd.to_string())
 }
 
@@ -759,6 +759,44 @@ async fn f320_r5_u64_default_and_enum_edits_compile_alike_on_refresh_and_cold_lo
     let reply = admin.post(&int_crs, &cr).await;
     assert_eq!(reply.code, 422, "{}", reply.text);
     assert!(reply.text.contains("spec.p"), "{}", reply.text);
+
+    // R5-3 (r6): an API update validates the defaults of every version, the
+    // unchanged one included (upstream `ValidateDefaults`; only the CEL cost
+    // of an unchanged version is skipped). A relabel of this stored CRD is
+    // 422 like upstream, nothing is written, and the definition keeps
+    // serving; its finalizer-driven delete still completes.
+    let int_name = format!("u64ints.{LEGACY_GROUP}");
+    let int_path = format!("{CRDS}/{int_name}");
+    let before = crd_entry(&handle, &int_name).await;
+    let mut obj = admin.get(&int_path).await.expect(200).json;
+    obj["metadata"]["labels"] = json!({"review": "one"});
+    let reply = admin.put(&int_path, &obj).await;
+    assert_eq!(reply.code, 422, "relabel: {}", reply.text);
+    assert!(
+        reply
+            .text
+            .contains("spec.versions[0].schema.openAPIV3Schema")
+            && reply.text.contains("properties.p.default"),
+        "{}",
+        reply.text
+    );
+    assert_eq!(
+        crd_entry(&handle, &int_name).await,
+        before,
+        "nothing written"
+    );
+    let again = admin.get(&int_path).await.expect(200).json;
+    assert_eq!(
+        again["metadata"]["resourceVersion"], obj["metadata"]["resourceVersion"],
+        "{again}"
+    );
+    admin.get(&int_crs).await.expect(200);
+    admin.delete(&int_path).await;
+    let (a, p) = (&admin, int_path.as_str());
+    wait_until("u64ints CRD deleted", move || async move {
+        a.get(p).await.code == 404
+    })
+    .await;
     handle.shutdown().await.unwrap();
 }
 
@@ -856,8 +894,17 @@ async fn f320_r3_persisted_field_rule_with_allof_rule() {
     let deep = stored_crd("deeperrules", "DeeperRule", &deeper, &valid_schema());
     let log_mark = rustkube_server_single::log::cursor();
     let refused = [
-        ("deeperrules", storage_bytes(&deep), "forbidden inside"),
-        ("wrapperrules", storage_bytes(&never), "pair wrapper"),
+        // R5-5: the report names the field and a fixed reason only.
+        (
+            "deeperrules",
+            storage_bytes(&deep),
+            "properties.p.allOf[0].allOf[0]",
+        ),
+        (
+            "wrapperrules",
+            storage_bytes(&never),
+            "properties.p.allOf[0]",
+        ),
     ];
     for (plural, bytes, _) in &refused {
         seed(&handle, &format!("{plural}.{LEGACY_GROUP}"), bytes.clone()).await;
@@ -978,5 +1025,392 @@ async fn f320_r3_persisted_field_rule_with_allof_rule() {
             "{name}: the refused CRD is never written"
         );
     }
+    handle.shutdown().await.unwrap();
+}
+
+/// 2^63 + 30720 and its binary64 neighbours, each as an integer token or as
+/// the shortest float spelling (what `serde_json` writes; a parser without
+/// `float_roundtrip` reads `9.223372036854807e18` one ulp high).
+const F320_R6_NUMBERS: [(&str, &str, u64); 4] = [
+    ("f320exact", "9223372036854806528", 0x43e0_0000_0000_000f),
+    ("f320short", "9.223372036854807e18", 0x43e0_0000_0000_000f),
+    ("f320below", "9223372036854804480", 0x43e0_0000_0000_000e),
+    ("f320above", "9.223372036854809e18", 0x43e0_0000_0000_0010),
+];
+
+/// Every raw `"key":<number>` token in `text`, decoded by `str::parse`
+/// (correctly rounded): the oracle never decodes with `serde_json`.
+fn raw_bits(text: &str, key: &str) -> Vec<u64> {
+    let pat = format!("\"{key}\":");
+    text.match_indices(&pat)
+        .map(|(at, _)| {
+            let rest = &text[at + pat.len()..];
+            let end = rest.find([',', '}', ']']).unwrap_or(rest.len());
+            rest[..end].trim().parse::<f64>().map_or(0, f64::to_bits)
+        })
+        .collect()
+}
+
+/// Each [`F320_R6_NUMBERS`] field appears `n` times in `text` with its bits.
+#[track_caller]
+fn assert_bits(what: &str, text: &str, n: usize) {
+    for (key, _, bits) in F320_R6_NUMBERS {
+        let got = raw_bits(text, key);
+        assert_eq!(got.len(), n, "{what}: {key} count: {text}");
+        for b in got {
+            assert_eq!(
+                b, bits,
+                "{what}: {key} is {b:#018x}, want {bits:#018x}: {text}"
+            );
+        }
+    }
+}
+
+/// The bits of the raw `default` token of property `key` in an OpenAPI
+/// document.
+fn openapi_default_bits(text: &str, key: &str) -> Option<u64> {
+    let text: String = text.split_whitespace().collect();
+    let at = text.find(&format!("\"{key}\":{{"))?;
+    let rest = text.get(at..)?;
+    let d = rest.find("\"default\":")?;
+    if rest.get(..d)?.contains('}') {
+        return None;
+    }
+    let tok = rest.get(d + "\"default\":".len()..)?;
+    let end = tok.find([',', '}'])?;
+    tok.get(..end)?.parse::<f64>().ok().map(f64::to_bits)
+}
+
+/// F-320 r6 (audit2 R5-1): number defaults and values above 2^63 keep their
+/// exact binary64 (`float_roundtrip`, as Go's `strconv.ParseFloat`) through
+/// the compiled default, the published OpenAPI, CEL, POST, GET, LIST, watch
+/// and a restart. Defaults and values are spelled both as integer tokens and
+/// as the shortest float spelling; every check decodes the raw response
+/// token with `str::parse`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f320_r6_number_defaults_keep_their_exact_binary64_end_to_end() {
+    for (_, spelled, bits) in F320_R6_NUMBERS {
+        assert_eq!(
+            spelled.parse::<f64>().map(f64::to_bits),
+            Ok(bits),
+            "{spelled}"
+        );
+    }
+    let dir = TempDir::new().unwrap();
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "f320-bits"))
+        .await
+        .unwrap();
+    let admin = Https::admin(&handle);
+    let group = "f320.example.com";
+    let props: serde_json::Map<String, Value> = F320_R6_NUMBERS
+        .iter()
+        .map(|(k, _, _)| {
+            (
+                (*k).to_owned(),
+                json!({"type": "number", "default": format!("__{k}__")}),
+            )
+        })
+        .collect();
+    let mut crd = crd_with_props("bits", "Bits", &Value::Object(props));
+    let rule = "self.f320short == self.f320exact && self.f320exact - self.f320below == 2048.0 \
+                && self.f320above - self.f320exact == 2048.0";
+    let spec = &mut crd["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"];
+    spec["x-kubernetes-validations"] = json!([{"rule": rule, "message": "f320 bits"}]);
+    let mut text = crd.to_string();
+    for (k, spelled, _) in F320_R6_NUMBERS {
+        text = text.replace(&format!("\"__{k}__\""), spelled);
+    }
+    admin.send_raw("POST", CRDS, &text).await.expect(201);
+    let crs = format!("/apis/{group}/v1/namespaces/default/bits");
+    wait_listable(&admin, &crs).await;
+
+    // The published OpenAPI keeps each default's binary64.
+    let v3 = format!("/openapi/v3/apis/{group}/v1");
+    let a = &admin;
+    let v3_ref = v3.as_str();
+    wait_until("bits OpenAPI published", move || async move {
+        let r = a.get(v3_ref).await;
+        r.code == 200 && r.text.contains("f320exact")
+    })
+    .await;
+    let doc = admin.get(&v3).await.expect(200).text;
+    for (k, _, bits) in F320_R6_NUMBERS {
+        assert_eq!(
+            openapi_default_bits(&doc, k).map(|b| format!("{b:#018x}")),
+            Some(format!("{bits:#018x}")),
+            "published default of {k}"
+        );
+    }
+
+    let rv = admin.get(&crs).await.expect(200).json["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let cr = |name: &str, spec: &str| {
+        format!(
+            r#"{{"apiVersion":"{group}/v1","kind":"Bits","metadata":{{"name":"{name}"}},"spec":{spec}}}"#
+        )
+    };
+    // Defaulted: CEL sees the compiled defaults' exact values.
+    let created = admin
+        .send_raw("POST", &crs, &cr("defaulted", "{}"))
+        .await
+        .expect(201);
+    assert_bits("POST defaulted", &created.text, 1);
+    // Explicit values, each spelled the other way round.
+    let swapped = r#"{"f320exact":9.223372036854807e18,"f320short":9223372036854806528,
+        "f320below":9.223372036854805e18,"f320above":9223372036854808576}"#;
+    let created = admin
+        .send_raw("POST", &crs, &cr("explicit", swapped))
+        .await
+        .expect(201);
+    assert_bits("POST explicit", &created.text, 1);
+    // CEL compares exact values: one ulp off is refused.
+    let off = r#"{"f320short":9223372036854808576}"#;
+    let reply = admin.send_raw("POST", &crs, &cr("off", off)).await;
+    assert_eq!(reply.code, 422, "{}", reply.text);
+    assert!(reply.text.contains("f320 bits"), "{}", reply.text);
+
+    let check_reads = |admin: Https, phase: &'static str| {
+        let crs = crs.clone();
+        async move {
+            for name in ["defaulted", "explicit"] {
+                let got = admin.get(&format!("{crs}/{name}")).await.expect(200);
+                assert_bits(&format!("{phase} GET {name}"), &got.text, 1);
+            }
+            let list = admin.get(&crs).await.expect(200);
+            assert_bits(&format!("{phase} LIST"), &list.text, 2);
+        }
+    };
+    check_reads(Https::admin(&handle), "live").await;
+    let events = admin
+        .get(&format!(
+            "{crs}?watch=1&resourceVersion={rv}&timeoutSeconds=1"
+        ))
+        .await
+        .expect(200);
+    assert_bits("watch", &events.text, 2);
+
+    handle.shutdown().await.unwrap();
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "f320-bits"))
+        .await
+        .unwrap();
+    let admin = Https::admin(&handle);
+    wait_listable(&admin, &crs).await;
+    check_reads(Https::admin(&handle), "restarted").await;
+    let created = admin
+        .send_raw("POST", &crs, &cr("cold", "{}"))
+        .await
+        .expect(201);
+    assert_bits("POST after restart", &created.text, 1);
+    handle.shutdown().await.unwrap();
+}
+
+/// The mod revision and bytes of CRD `name` in the store.
+async fn crd_entry(handle: &ServerHandle, name: &str) -> (u64, Vec<u8>) {
+    let key = format!("/registry/apiextensions.k8s.io/customresourcedefinitions/{name}");
+    let e = handle
+        .store()
+        .get(key.as_bytes(), None)
+        .await
+        .unwrap()
+        .0
+        .unwrap();
+    (e.mod_rev.0, e.value.to_vec())
+}
+
+/// F-320 r6 (audit2 R5-2): a stored CRD whose defaults hold unknown fields
+/// (an object property, an array item, embedded-resource `metadata`) serves
+/// each default pruned in its own structural context, like upstream's
+/// `PruneDefaults` deep copy, on create, read of a stored resource missing
+/// the properties, watch and cold load. The CRD itself is never rewritten
+/// and still publishes its defaults as written; a create with such a
+/// default is refused (upstream `requirePrunedDefaults`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f320_r6_stored_unpruned_defaults_are_served_pruned() {
+    let dir = TempDir::new().unwrap();
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "f320-prune"))
+        .await
+        .unwrap();
+    let admin = Https::admin(&handle);
+    let props = json!({
+        "p": {"type": "object", "properties": {"kept": {"type": "string"}},
+              "default": {"kept": "yes", "extra": "unexpected"}},
+        "l": {"type": "array", "items": {"type": "object",
+              "properties": {"a": {"type": "string"}}},
+              "default": [{"a": "1", "b": "2"}]},
+        "e": {"type": "object", "x-kubernetes-embedded-resource": true,
+              "properties": {"s": {"type": "string"}},
+              "default": {"apiVersion": "v1", "kind": "K", "s": "v", "z": 1,
+                          "metadata": {"name": "n", "bogus": 1, "labels": {"a": 1}}}},
+    });
+    let schema = json!({"type": "object", "properties": {"spec": {"type": "object",
+        "properties": props}}});
+    let crd = stored_crd("pruneds", "Pruned", &schema, &valid_schema());
+    let name = format!("pruneds.{LEGACY_GROUP}");
+    let mut create = crd.clone();
+    create.as_object_mut().unwrap().remove("status");
+    let reply = admin.post(CRDS, &create).await;
+    assert_eq!(
+        reply.code, 422,
+        "unpruned defaults on create: {}",
+        reply.text
+    );
+    let bytes = storage_bytes(&crd);
+    seed(&handle, &name, bytes.clone()).await;
+    let crs = format!("/apis/{LEGACY_GROUP}/v1/namespaces/default/pruneds");
+    wait_listable(&admin, &crs).await;
+    let stored = crd_entry(&handle, &name).await;
+    assert_eq!(stored.1, bytes, "seeded bytes");
+
+    let want = json!({"e": {"apiVersion": "v1", "kind": "K", "metadata": {"name": "n"},
+        "s": "v"}, "l": [{"a": "1"}], "p": {"kept": "yes"}});
+    let rv = admin.get(&crs).await.expect(200).json["metadata"]["resourceVersion"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let obj = |n: &str| {
+        json!({"apiVersion": format!("{LEGACY_GROUP}/v1"), "kind": "Pruned",
+            "metadata": {"name": n}, "spec": {}})
+    };
+    let created = admin.post(&crs, &obj("created")).await.expect(201);
+    assert_eq!(created.json["spec"], want, "create");
+    // A stored resource missing every defaulted property (as an older
+    // release or an import left it): defaulted on read.
+    let mut raw = obj("raw");
+    raw["metadata"]["namespace"] = json!("default");
+    raw["metadata"]["uid"] = json!("f3200000-0000-4000-8000-000000000062");
+    raw["metadata"]["creationTimestamp"] = json!("2026-12-01T00:00:00Z");
+    let raw_key = format!("/registry/crds/{LEGACY_GROUP}/pruneds/default/raw");
+    handle
+        .store()
+        .txn(TxnRequest::put(raw_key, serde_json::to_vec(&raw).unwrap()))
+        .await
+        .unwrap();
+    let check_reads = |admin: Https, phase: &'static str| {
+        let (crs, want) = (crs.clone(), want.clone());
+        async move {
+            for n in ["created", "raw"] {
+                let got = admin.get(&format!("{crs}/{n}")).await.expect(200);
+                assert_eq!(got.json["spec"], want, "{phase} GET {n}");
+            }
+            let list = admin.get(&crs).await.expect(200).json;
+            let items = list["items"].as_array().cloned().unwrap_or_default();
+            assert_eq!(items.len(), 2, "{phase}: {list}");
+            for item in items {
+                assert_eq!(item["spec"], want, "{phase} LIST");
+            }
+        }
+    };
+    check_reads(Https::admin(&handle), "live").await;
+    let events = admin
+        .get(&format!(
+            "{crs}?watch=1&resourceVersion={rv}&timeoutSeconds=1"
+        ))
+        .await
+        .expect(200);
+    let specs: Vec<Value> = events
+        .text
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .map(|e| e["object"]["spec"].clone())
+        .collect();
+    assert_eq!(
+        specs,
+        [want.clone(), want.clone()],
+        "watch: {}",
+        events.text
+    );
+    // The published schema and the CRD keep the defaults as written.
+    let got = admin.get(&format!("{CRDS}/{name}")).await.expect(200).json;
+    let p = &got["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]
+        ["p"];
+    assert_eq!(p["default"]["extra"], "unexpected", "{got}");
+    assert_eq!(
+        crd_entry(&handle, &name).await,
+        stored,
+        "the CRD is never rewritten"
+    );
+
+    handle.shutdown().await.unwrap();
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "f320-prune"))
+        .await
+        .unwrap();
+    let admin = Https::admin(&handle);
+    wait_listable(&admin, &crs).await;
+    check_reads(Https::admin(&handle), "cold load").await;
+    let cold = admin.post(&crs, &obj("cold")).await.expect(201);
+    assert_eq!(cold.json["spec"], want, "create after cold load");
+    assert_eq!(
+        crd_entry(&handle, &name).await,
+        stored,
+        "the CRD is never rewritten"
+    );
+    handle.shutdown().await.unwrap();
+}
+
+/// F-320 r6 (audit2 R5-5): the WARN line and the Warning Event for a stored
+/// CRD refused on load name the field and a fixed reason only: a refused
+/// CEL rule, default and enum holding a sentinel never reach either sink.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn f320_r6_refusal_reports_carry_no_schema_literals() {
+    let sentinel = "rk-sentinel-5f3c9";
+    let dir = TempDir::new().unwrap();
+    let handle = SingleNodeServer::start(durable_cfg(dir.path(), "f320-sentinel"))
+        .await
+        .unwrap();
+    let admin = Https::admin(&handle);
+    let schema = json!({"type": "object", "properties": {"spec": {"type": "object",
+        "x-kubernetes-validations": [{"rule": format!("self.p == '{sentinel}' &&"),
+            "message": sentinel}],
+        "properties": {"p": {"type": "string", "default": sentinel, "enum": [sentinel]}}}}});
+    let crd = stored_crd("sentinels", "Sentinel", &schema, &valid_schema());
+    let name = format!("sentinels.{LEGACY_GROUP}");
+    let mark = rustkube_server_single::log::cursor();
+    seed(&handle, &name, storage_bytes(&crd)).await;
+    let key = format!("/registry/apiextensions.k8s.io/customresourcedefinitions/{name}");
+    let entry = handle
+        .store()
+        .get(key.as_bytes(), None)
+        .await
+        .unwrap()
+        .0
+        .unwrap();
+    let event_path = format!(
+        "/api/v1/namespaces/default/events/{name}.rk-not-served-{}",
+        entry.mod_rev.0
+    );
+    let (a, ev_ref) = (&admin, event_path.as_str());
+    wait_until(&format!("{name} not-served event"), move || async move {
+        a.get(ev_ref).await.code == 200
+    })
+    .await;
+    let ev = admin.get(&event_path).await.expect(200);
+    let message = ev.json["message"].as_str().unwrap_or_default();
+    assert!(
+        message.contains("x-kubernetes-validations[0].rule: Invalid value"),
+        "{message}"
+    );
+    assert!(!ev.text.contains(sentinel), "Event: {}", ev.text);
+    let logged = rustkube_server_single::log::entries_since(mark);
+    let warn = logged
+        .iter()
+        .filter(|e| e.event == "crd_not_served" && e.detail.contains(name.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(warn.len(), 1, "{logged:?}");
+    assert!(
+        warn[0].detail.contains("x-kubernetes-validations[0].rule"),
+        "{:?}",
+        warn[0]
+    );
+    for e in &logged {
+        assert!(!e.detail.contains(sentinel), "log: {e:?}");
+    }
+    admin
+        .get(&format!(
+            "/apis/{LEGACY_GROUP}/v1/namespaces/default/sentinels"
+        ))
+        .await
+        .expect(404);
     handle.shutdown().await.unwrap();
 }

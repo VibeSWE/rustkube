@@ -59,6 +59,22 @@ fn valid_schema() -> Value {
         "port": {"x-kubernetes-int-or-string": true}}}}})
 }
 
+/// Object, array-item and embedded `metadata` defaults with unknown fields
+/// (a create refuses them; a stored one is served pruned).
+fn unpruned_defaults_schema() -> Value {
+    json!({"type": "object", "properties": {"spec": {"type": "object", "properties": {
+        "p": {"type": "object", "properties": {"kept": {"type": "string"}},
+              "default": {"kept": "yes", "extra": "unexpected"}},
+        "l": {"type": "array", "items": {"type": "object",
+              "properties": {"a": {"type": "string"}}},
+              "default": [{"a": "1", "b": "2"}]},
+        "e": {"type": "object", "x-kubernetes-embedded-resource": true,
+              "properties": {"s": {"type": "string"}},
+              "default": {"apiVersion": "v1", "kind": "K", "s": "v", "z": 1,
+                          "metadata": {"name": "n", "bogus": 1}}},
+    }}}})
+}
+
 /// An established CRD as rc16 stored it: `v1` served, `v1beta1` not.
 fn crd(plural: &str, kind: &str, v1: &Value, v1beta1: &Value) -> CustomResourceDefinition {
     let names = json!({"plural": plural, "singular": plural.trim_end_matches('s'),
@@ -125,6 +141,15 @@ fn f320_r2_rc16_legacy_crds_and_crs_round_trip_export_and_import_unchanged() {
     let mixed = crd("mixeds", "Mixed", &valid_schema(), &legacy_schema());
     put(&format!("{CRD_KEYS}legacies.{GROUP}"), pb(legacy));
     put(&format!("{CRD_KEYS}mixeds.{GROUP}"), pb(mixed));
+    // F-320 r6 (audit2 R5-2): defaults holding unknown fields, which the
+    // server serves pruned; migration reads and writes them unchanged.
+    let pruned = crd(
+        "pruneds",
+        "Pruned",
+        &unpruned_defaults_schema(),
+        &valid_schema(),
+    );
+    put(&format!("{CRD_KEYS}pruneds.{GROUP}"), pb(pruned));
     let crs = [
         cr(
             "legacies",
@@ -141,6 +166,8 @@ fn f320_r2_rc16_legacy_crds_and_crs_round_trip_export_and_import_unchanged() {
             "reversed": "8%", "documented": "x", "wrapped": "50%", "free": "y"}),
         ),
         cr("mixeds", "Mixed", "m1", &json!({"port": "http"})),
+        // Every defaulted property missing.
+        cr("pruneds", "Pruned", "p1", &json!({})),
     ];
     for (k, v) in &crs {
         put(k, v.clone());
@@ -157,7 +184,7 @@ fn f320_r2_rc16_legacy_crds_and_crs_round_trip_export_and_import_unchanged() {
             })
             .collect()
     };
-    assert_eq!(source.len(), 5);
+    assert_eq!(source.len(), 7);
     store.shutdown();
 
     let rksnap = root.join("src.rksnap");
@@ -194,8 +221,8 @@ fn f320_r2_rc16_legacy_crds_and_crs_round_trip_export_and_import_unchanged() {
     );
     let j: Value = serde_json::from_str(&exp.stdout).unwrap();
     assert_eq!(j["ok"], true, "{j}");
-    assert_eq!(j["exported_keys"], 5, "{j}");
-    assert_eq!(j["custom_resources"], 3, "{j}");
+    assert_eq!(j["exported_keys"], 7, "{j}");
+    assert_eq!(j["custom_resources"], 4, "{j}");
     assert_eq!(j["skipped"], 0, "{j}");
 
     // Export: K3s CR layout, same values and revisions.
@@ -236,8 +263,8 @@ fn f320_r2_rc16_legacy_crds_and_crs_round_trip_export_and_import_unchanged() {
     );
     let ij: Value = serde_json::from_str(&imp.stdout).unwrap();
     assert_eq!(ij["ok"], true, "{ij}");
-    assert_eq!(ij["crds"], 2, "{ij}");
-    assert_eq!(ij["custom_resources"], 3, "{ij}");
+    assert_eq!(ij["crds"], 3, "{ij}");
+    assert_eq!(ij["custom_resources"], 4, "{ij}");
     assert_eq!(ij["rejected"], 0, "{ij}");
     assert_eq!(ij["skipped"], 0, "{ij}");
     let offset = ij["revision_offset"].as_u64().unwrap();
