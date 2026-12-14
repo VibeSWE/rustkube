@@ -42,7 +42,7 @@ use rustkube_server_single::csi::{
     LocalCsi, NodeCsi, csi_root, node_csi_host_node_client, node_csi_host_synced,
     plugins_registry_dir,
 };
-use rustkube_server_single::{ControlPlaneServer, ControlPlaneStore};
+use rustkube_server_single::{AgentJoin, ControlPlaneServer, ControlPlaneStore};
 
 const NODE: &str = "csi-sync-node";
 const BUILTIN: &str = "local.csi.rustkube.io";
@@ -130,7 +130,17 @@ fn label(n: &Node, key: &str) -> Option<String> {
 /// Starts the server (fake runtime, controllers on: the built-in provisioner
 /// publishes its `CSINode` entry) and waits for the Node and that entry.
 async fn start_server(data: &Path) -> (ServerHandle, RemoteClient, CSINodeDriver) {
+    Box::pin(start_server_with(data, false)).await
+}
+
+/// [`start_server`], with agent join enabled when `join` (what a cluster
+/// with joined workers runs: the Node authorizer then serves every
+/// `system:node:<name>`, not only the server's own node).
+async fn start_server_with(data: &Path, join: bool) -> (ServerHandle, RemoteClient, CSINodeDriver) {
     let mut cfg = ServerConfig::for_tests(data);
+    if join {
+        cfg.agent_join = Some(AgentJoin::default());
+    }
     cfg.storage = StorageMode::Ephemeral;
     cfg.node_name = NODE.to_owned();
     cfg.enable_controllers = true;
@@ -440,7 +450,7 @@ async fn external_csi_drivers_publish_without_the_builtin_driver() {
     const KEY: &str = "topology.hostpath.csi/node";
     let dir = TempDir::new().unwrap();
     let data = dir.path().to_path_buf();
-    let (handle, remote, _) = Box::pin(start_server(&data)).await;
+    let (handle, remote, _) = Box::pin(start_server_with(&data, true)).await;
     let r = &remote;
     let plugins = data.join("plugins");
 
@@ -532,6 +542,7 @@ async fn joined_worker_publishes_and_heals_its_builtin_driver_entry() {
     let mut cfg = ServerConfig::for_tests(&data.join("server"));
     cfg.disable_agent = true;
     cfg.enable_controllers = true;
+    cfg.agent_join = Some(AgentJoin::default());
     let handle = Box::pin(ControlPlaneServer::start(cfg)).await.unwrap();
     assert!(handle.disable_agent());
     let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
