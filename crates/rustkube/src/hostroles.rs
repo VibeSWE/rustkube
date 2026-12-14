@@ -24,6 +24,13 @@
 //! * [`check_disjoint`] (A2-2): the two roles' state roots must neither be
 //!   equal nor nested, also through symlinks or bind mounts (compared by
 //!   device and inode).
+//!
+//! Plain words only: unit lines and `$VAR` values are split on whitespace,
+//! and systemd's quoting and escapes are NOT modelled. `install-service`
+//! writes nothing else (every path it is given must be one plain word), and
+//! a hand-edited unit or env file whose `ExecStart=` words (literal or
+//! expanded) carry a quote, a backslash or `$` is refused ([`exec_args`]):
+//! callers fail closed rather than guess how systemd would split them.
 
 use std::collections::BTreeMap;
 use std::os::unix::fs::MetadataExt as _;
@@ -301,7 +308,8 @@ pub fn unit_env(
 ///
 /// # Errors
 /// Not `<bin> <subcommand> …`, or a word systemd would expand in a way not
-/// modelled here (`${…}`, `%` specifiers, `$` inside a word, quoting).
+/// modelled here (`${…}`, `%` specifiers, `$` inside a word, quoting), also
+/// inside an expanded `$VAR` (quotes, backslashes, `$`).
 pub fn exec_args(
     exec: &str,
     subcommand: &str,
@@ -323,11 +331,16 @@ pub fn exec_args(
                     "its ExecStart= has an expansion {w:?} uninstall cannot follow"
                 ));
             }
-            out.extend(
-                env.get(var)
-                    .into_iter()
-                    .flat_map(|v| v.split_whitespace().map(str::to_owned)),
-            );
+            for word in env.get(var).into_iter().flat_map(|v| v.split_whitespace()) {
+                if word.contains(['$', '"', '\'', '\\']) {
+                    return Err(format!(
+                        "${var} has a word {word:?} with quoting, an escape or an expansion: \
+                         RustKube reads unit words split on whitespace only; write plain words \
+                         (no quotes, backslashes or `$`)"
+                    ));
+                }
+                out.push(word.to_owned());
+            }
         } else if w.contains(['$', '%', '"', '\'', '\\']) {
             return Err(format!(
                 "its ExecStart= has a word {w:?} uninstall cannot follow"
