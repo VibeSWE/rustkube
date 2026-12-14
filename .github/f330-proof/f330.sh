@@ -130,6 +130,10 @@ log "[1] K3s (agent on): f330-nosb (hostPath File) + f330-live"
 wait_api "$K3S_KC" "K3s" "$K3S_PID" || die "K3s API"; wait_node "$K3S_KC" || die "K3s node"
 mkdir -p "$MD"; echo f330 >"$MD/marker"; echo f330 >"$MD/marker-nvm"
 kc "$K3S_KC" create namespace "$NS" >/dev/null
+# K3s creates the namespace's default ServiceAccount asynchronously; pods created before it
+# exists are rejected (run 49284854601), so wait for it.
+for _ in $(seq 1 60); do kc "$K3S_KC" -n "$NS" get serviceaccount default >/dev/null 2>&1 && break; sleep 1; done
+kc "$K3S_KC" -n "$NS" get serviceaccount default >/dev/null 2>&1 || die "K3s default ServiceAccount in $NS"
 kc "$K3S_KC" apply -f - >/dev/null <<EOF
 apiVersion: v1
 kind: Pod
