@@ -2395,6 +2395,39 @@ fn legacy_held(target: &Path) -> Error {
     )
 }
 
+/// The `pending` journal a publish of `mount` records before its bind.
+fn pending_journal(
+    node_name: &str,
+    pod: &PodUid,
+    spec: &CsiVolumeSpec,
+    mount: &DesiredMount,
+    staging_path: String,
+    ownership_owed: bool,
+) -> VolData {
+    VolData {
+        driver_name: spec.driver.clone(),
+        volume_handle: spec.volume_handle.clone(),
+        spec_vol_id: mount.dir_name.clone(),
+        pod_uid: pod.as_str().to_owned(),
+        node_name: node_name.to_owned(),
+        volume_lifecycle_mode: if spec.ephemeral {
+            "Ephemeral"
+        } else {
+            "Persistent"
+        }
+        .to_owned(),
+        pv_name: spec.pv_name.clone().unwrap_or_default(),
+        state: JournalState::Pending,
+        staging_path,
+        alias: mount.spec_name.clone(),
+        consumers: Vec::new(),
+        // Durable before the first bind: a crash before or during the walk
+        // never loses it (cleared only by the `complete` record).
+        ownership_owed,
+        stage_mounted: false,
+    }
+}
+
 async fn publish_csi<B: VolumeBackend>(
     shared: &Arc<Shared<B>>,
     key: &UniqueVolumeName,
@@ -2430,28 +2463,14 @@ async fn publish_csi<B: VolumeBackend>(
     if !live && how.live != Live::No {
         forget_live(&mut shared.lock(), key, pod, &mount.dir_name);
     }
-    let fresh = VolData {
-        driver_name: spec.driver.clone(),
-        volume_handle: spec.volume_handle.clone(),
-        spec_vol_id: mount.dir_name.clone(),
-        pod_uid: pod.as_str().to_owned(),
-        node_name: shared.config.node_name.clone(),
-        volume_lifecycle_mode: if spec.ephemeral {
-            "Ephemeral"
-        } else {
-            "Persistent"
-        }
-        .to_owned(),
-        pv_name: spec.pv_name.clone().unwrap_or_default(),
-        state: JournalState::Pending,
-        staging_path: staging.clone(),
-        alias: mount.spec_name.clone(),
-        consumers: Vec::new(),
-        // Durable before the first bind: a crash before or during the walk
-        // never loses it (cleared only by the `complete` record).
-        ownership_owed: fs_group.is_some(),
-        stage_mounted: false,
-    };
+    let fresh = pending_journal(
+        &shared.config.node_name,
+        pod,
+        spec,
+        mount,
+        staging.clone(),
+        fs_group.is_some(),
+    );
     let finalized = matches!(how.live, Live::Legacy(_)).then(|| VolData {
         state: JournalState::Complete,
         ownership_owed: false,
