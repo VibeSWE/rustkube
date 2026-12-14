@@ -15,13 +15,17 @@
 //! `ValidatingAdmissionPolicy` decision. A child of [`super`]; [`lifecycle`]
 //! holds the delete-lifecycle regressions (first Namespace / CRD DELETE,
 //! finalizing Namespace, minimum int64 period) and [`races`] the
-//! write-conflict ones (a DELETE retried after a competing write).
+//! write-conflict ones (a DELETE retried after a competing write), and
+//! [`delete_now`] the `errDeleteNow` outcome of the finalizer update.
 
 #[path = "admission_options_delete_lifecycle.rs"]
 mod lifecycle;
 
 #[path = "admission_options_delete_races.rs"]
 mod races;
+
+#[path = "admission_options_delete_now.rs"]
+mod delete_now;
 
 use super::*;
 
