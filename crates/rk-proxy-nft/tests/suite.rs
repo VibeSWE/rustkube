@@ -13782,3 +13782,119 @@ mod r6_owned_batches {
         }));
     }
 }
+
+/// RC16FC-07-A2-2: a default stop keeps the table, so UDP flows first seen
+/// while no proxy ran are translated by the kept rules; if their backend
+/// is replaced before the restart, the adopting applier's first sync must
+/// delete them (upstream `CleanStaleEntries`) so the same tuple reaches the
+/// new backend — keeping flows to current backends, non-translated flows
+/// on the NodePort, TCP and other Services. A fresh (non-adopting) sync
+/// reconciles nothing, and a failed reconcile stays queued and is retried.
+#[test]
+fn rc16fc07_a2_2_adopted_table_reconciles_udp_flows_to_retired_backends() {
+    use std::sync::Arc;
+
+    use rk_proxy_nft::{CtEntry, CtTuple, FakeConntrackCleaner, NFPROTO_IPV4};
+
+    let cfg = ProxyConfig::for_node("node-a");
+    let svcs = [
+        r6_make_svc("dns", "10.96.95.1", "UDP", 53, 5353, 30_553, "None"),
+        r6_make_svc("web", "10.96.95.2", "TCP", 80, 8080, 0, "None"),
+    ];
+    let state = |dns_backend: &str| {
+        ProxyState::from_snapshots(
+            &cfg,
+            &svcs,
+            &[
+                r6_make_eps("dns", "UDP", 5353, &[dns_backend]),
+                r6_make_eps("web", "TCP", 8080, &["10.244.31.9"]),
+            ],
+        )
+    };
+    let (old, new) = (state("10.244.31.1"), state("10.244.31.2"));
+    let node = IpAddr::V4(Ipv4Addr::new(192, 168, 95, 10));
+    let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+    let flow = |proto: u8,
+                (src, sport): (&str, u16),
+                (dst, dport): (&str, u16),
+                (be, bport): (&str, u16)| CtEntry {
+        family: NFPROTO_IPV4,
+        orig: CtTuple {
+            src_ip: ip(src),
+            dst_ip: ip(dst),
+            proto,
+            src_port: sport,
+            dst_port: dport,
+        },
+        reply: CtTuple {
+            src_ip: ip(be),
+            dst_ip: ip(src),
+            proto,
+            src_port: bport,
+            dst_port: sport,
+        },
+        id: None,
+    };
+    let applier = |b: &Arc<FakeNftBackend>, cleaner: &FakeConntrackCleaner| {
+        ProxyNftApplier::new(Arc::clone(b))
+            .unwrap()
+            .with_conntrack_cleaner(cleaner.clone())
+            .with_node_port_addr_discoverer(move |_| Ok(vec![node]))
+    };
+    let udp = Protocol::Udp.number();
+    let tcp = Protocol::Tcp.number();
+    let client = ("10.244.40.5", 40_000);
+    let stale_vip = flow(udp, client, ("10.96.95.1", 53), ("10.244.31.1", 5353));
+    let live_vip = flow(
+        udp,
+        ("10.244.40.6", 40_001),
+        ("10.96.95.1", 53),
+        ("10.244.31.2", 5353),
+    );
+    let stale_np = flow(
+        udp,
+        ("198.51.100.50", 5000),
+        ("203.0.113.95", 30_553),
+        ("10.244.31.1", 5353),
+    );
+    let host_np = flow(
+        udp,
+        ("198.51.100.51", 5001),
+        ("203.0.113.95", 30_553),
+        ("203.0.113.95", 30_553),
+    );
+    let tcp_flow = flow(tcp, client, ("10.96.95.2", 80), ("10.244.31.1", 8080));
+    let other_vip = flow(udp, client, ("10.96.95.99", 53), ("10.244.31.1", 5353));
+    let kept = vec![live_vip, host_np, tcp_flow, other_vip];
+
+    for fail_first in [false, true] {
+        let b = Arc::new(FakeNftBackend::new());
+        let cleaner = FakeConntrackCleaner::new();
+        let mut first = applier(&b, &cleaner);
+        first.sync_full(&old).unwrap();
+        assert!(
+            cleaner.reconciles().is_empty(),
+            "a fresh table reconciles nothing"
+        );
+        drop(first); // default stop: the table stays
+
+        // Downtime: flows translated by the kept rules; then A -> B.
+        for e in [stale_vip, live_vip, stale_np, host_np, tcp_flow, other_vip] {
+            cleaner.insert_entry(e);
+        }
+        let mut next = adopt_live_marker(applier(&b, &cleaner), &b);
+        if fail_first {
+            cleaner.inject_reconcile_error(NftError::new(NftErrorKind::Io, "ct", "dump failed"));
+            let err = next.sync_full(&new).unwrap_err();
+            assert!(err.nft_committed(), "the cutover itself committed: {err}");
+            assert!(next.has_pending_udp_evictions(), "reconcile stays queued");
+            assert_eq!(cleaner.entries().len(), 6, "nothing deleted yet");
+            next.apply_diff(&diff(&new, &new), &new).unwrap();
+        } else {
+            next.sync_full(&new).unwrap();
+        }
+        assert!(!next.has_pending_udp_evictions());
+        assert_eq!(cleaner.entries(), kept, "fail_first={fail_first}");
+        assert_eq!(cleaner.reconciles().len(), 1);
+    }
+}

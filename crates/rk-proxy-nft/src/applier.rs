@@ -28,9 +28,9 @@ use crate::backend::{
 };
 use crate::conntrack::{
     ConntrackCleaner, LocalRouteTable, UdpAllowedSourceRanges, UdpConntrackEviction,
-    UdpConntrackTuple, UdpDstPrefixMatcher, UdpExposureOrigins, UdpExposurePolicy,
-    UdpSourceClassifier, discover_local_node_port_addrs, discover_local_node_port_addrs_via,
-    discover_local_route_table, discover_local_route_table_via,
+    UdpConntrackTuple, UdpDstPrefixMatcher, UdpExposureOrigins, UdpExposurePolicy, UdpFrontend,
+    UdpFrontendBackends, UdpSourceClassifier, discover_local_node_port_addrs,
+    discover_local_node_port_addrs_via, discover_local_route_table, discover_local_route_table_via,
 };
 pub use crate::error::{ApplyKind, ApplyReport};
 use crate::error::{ERRNO_ENOENT, NftError, NftErrorKind};
@@ -1217,6 +1217,11 @@ pub struct ProxyNftApplier<B> {
     local_route_source: LocalRouteSource,
     pending_udp_evictions: BTreeMap<PendingConcreteUdpEvictionKey, UdpRouteExposure>,
     pending_nodeport_udp_evictions: BTreeMap<PendingNodePortUdpEvictionKey, UdpRouteExposure>,
+    /// RC16FC-07-A2-2: the UDP frontends whose live conntrack entries must
+    /// be reconciled against their current backends after the first sync
+    /// of a table adopted from a predecessor (whose forwarding history is
+    /// unknown, so no scoped eviction can be derived); retried until done.
+    pending_adopt_udp_reconcile: Option<Vec<UdpFrontendBackends>>,
     exposed_udp_routes: RetainedExposedUdpRouteMap,
     pending_cleanup: PendingCleanup,
     tracker: InstalledTracker,
@@ -1367,6 +1372,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             local_route_source: LocalRouteSource::KernelDefault(route_opener),
             pending_udp_evictions: BTreeMap::new(),
             pending_nodeport_udp_evictions: BTreeMap::new(),
+            pending_adopt_udp_reconcile: None,
             exposed_udp_routes: BTreeMap::new(),
             pending_cleanup: PendingCleanup::default(),
             tracker: InstalledTracker::default(),
@@ -1530,7 +1536,9 @@ impl<B> ProxyNftApplier<B> {
     #[inline]
     #[must_use]
     pub fn has_pending_udp_evictions(&self) -> bool {
-        !self.pending_udp_evictions.is_empty() || !self.pending_nodeport_udp_evictions.is_empty()
+        !self.pending_udp_evictions.is_empty()
+            || !self.pending_nodeport_udp_evictions.is_empty()
+            || self.pending_adopt_udp_reconcile.is_some()
     }
 
     /// Number of stale UDP conntrack tuples and deferred NodePort eviction intents
@@ -1841,6 +1849,9 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         // the programming path below (which flushes base chains and deletes
         // discovered chains/sets).
         let create = self.plan_table_creation()?;
+        // RC16FC-07-A2-2: the first sync of this applier over a table a
+        // predecessor left (a default stop, restart or crash) adopts it.
+        let adopting = matches!(create, TableCreate::Existing) && !self.tracker.bootstrapped;
 
         // Inspect existing kernel table objects on first startup, full-resync recovery, or
         // when a prior cleanup ENOENT left active-generation verification pending so we allocate
@@ -2020,6 +2031,12 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         // IMMEDIATELY adopt the committed new generation/tracker/config right after cutover!
         self.adopt_state_config(&state.config);
         self.tracker = next_tracker;
+        if adopting {
+            // UDP flows the kept rules translated while no proxy ran may
+            // point at backends retired meanwhile: reconcile them against
+            // the now-live state (with the scoped evictions below).
+            self.pending_adopt_udp_reconcile = Some(udp_frontend_backends(state));
+        }
         self.pending_cleanup.verify_active_gen = false;
         if !used_merged_single {
             self.pending_cleanup.extend_from(&compiled.cleanup_targets);
@@ -3264,7 +3281,31 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         }
     }
 
+    /// Runs the pending adoption reconcile ([`Self::flush_adopted_udp_reconcile`])
+    /// and the scoped evictions ([`Self::flush_scoped_udp_evictions`]); both
+    /// stay queued for retry on failure.
     fn flush_pending_udp_evictions(&mut self) -> Result<(), NftError> {
+        let reconciled = self.flush_adopted_udp_reconcile();
+        let evicted = self.flush_scoped_udp_evictions();
+        reconciled.and(evicted)
+    }
+
+    /// RC16FC-07-A2-2: deletes the live UDP conntrack entries of the
+    /// adopted table's frontends that are translated to a backend the
+    /// Service no longer forwards to (upstream `CleanStaleEntries`). Kept
+    /// queued on failure; dropped without a conntrack cleaner.
+    fn flush_adopted_udp_reconcile(&mut self) -> Result<(), NftError> {
+        let Some(frontends) = self.pending_adopt_udp_reconcile.as_deref() else {
+            return Ok(());
+        };
+        if let Some(cleaner) = self.conntrack_cleaner.as_mut() {
+            cleaner.reconcile_udp_frontends(frontends)?;
+        }
+        self.pending_adopt_udp_reconcile = None;
+        Ok(())
+    }
+
+    fn flush_scoped_udp_evictions(&mut self) -> Result<(), NftError> {
         if self.pending_udp_evictions.is_empty() && self.pending_nodeport_udp_evictions.is_empty() {
             return Ok(());
         }
@@ -5160,6 +5201,47 @@ fn effective_node_port_addrs(config: &ProxyConfig) -> (BTreeSet<Ipv4Addr>, BTree
         }
     }
     (v4, v6)
+}
+
+/// RC16FC-07-A2-2: every UDP Service frontend of `state` (ClusterIP,
+/// ExternalIPs, LoadBalancer IPs at the Service port, and the NodePort)
+/// with every backend the Service forwards to in any traffic class.
+fn udp_frontend_backends(state: &ProxyState) -> Vec<UdpFrontendBackends> {
+    let mut out = Vec::new();
+    for rule in state.services.values() {
+        if rule.id.protocol != Protocol::Udp {
+            continue;
+        }
+        let mut backends: Vec<(IpAddr, u16)> = rule
+            .internal_endpoints
+            .iter()
+            .chain(&rule.external_endpoints)
+            .chain(&rule.cluster_endpoints)
+            .map(|e| (e.ip, e.port))
+            .collect();
+        backends.sort_unstable();
+        backends.dedup();
+        let port = rule.id.port;
+        let ips = core::iter::once(rule.cluster_ip)
+            .chain(rule.external_ips.iter().copied())
+            .chain(rule.load_balancer_ips.iter().copied());
+        for ip in ips {
+            out.push(UdpFrontendBackends {
+                frontend: UdpFrontend::IpPort { ip, port },
+                backends: backends.clone(),
+            });
+        }
+        if let Some(port) = rule.node_port {
+            out.push(UdpFrontendBackends {
+                frontend: UdpFrontend::NodePort {
+                    v6: rule.id.family == IpFamily::V6,
+                    port,
+                },
+                backends: backends.clone(),
+            });
+        }
+    }
+    out
 }
 
 /// How a full sync's first batch treats `inet <table>` (R4 P1-3, R5 P1-2).

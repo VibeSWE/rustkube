@@ -772,6 +772,69 @@ pub struct CtEntry {
     pub id: Option<u32>,
 }
 
+/// Destination of a UDP Service frontend for [`UdpFrontendBackends`].
+#[derive(Copy, Clone, Debug, Eq, PartialEq, Ord, PartialOrd, Hash)]
+pub enum UdpFrontend {
+    /// A concrete Service address and port (`ClusterIP`, `ExternalIP` or
+    /// `LoadBalancer` ingress IP).
+    IpPort {
+        /// Service address.
+        ip: IpAddr,
+        /// Service port.
+        port: u16,
+    },
+    /// A NodePort of one IP family, matched on the destination port of
+    /// DNAT-ed flows only (upstream `*:NodePort`).
+    NodePort {
+        /// `true` for IPv6 flows.
+        v6: bool,
+        /// The NodePort.
+        port: u16,
+    },
+}
+
+/// One UDP Service frontend with every backend the Service currently
+/// forwards to (RC16FC-07-A2-2, upstream `pkg/proxy/conntrack/cleanup.go`
+/// `CleanStaleEntries`): a UDP flow to the frontend that is translated to
+/// any other address is stale.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UdpFrontendBackends {
+    /// The Service frontend.
+    pub frontend: UdpFrontend,
+    /// Sorted, deduplicated `(ip, port)` backends flows may keep using.
+    pub backends: Vec<(IpAddr, u16)>,
+}
+
+/// `true` when `entry` is a UDP flow to one of `frontends` whose reply
+/// source is not one of that frontend's backends (RC16FC-07-A2-2). A
+/// [`UdpFrontend::NodePort`] matches only DNAT-ed flows (reply source !=
+/// original destination) and only with at least one backend, as upstream
+/// skips NodePorts without serving endpoints; an [`UdpFrontend::IpPort`]
+/// with no backends matches every flow to it (they all reach a retired
+/// backend, the Service rejects new ones).
+#[must_use]
+pub fn ct_entry_is_stale_for(entry: &CtEntry, frontends: &[UdpFrontendBackends]) -> bool {
+    let udp = Protocol::Udp.number();
+    if entry.orig.proto != udp || entry.reply.proto != udp {
+        return false;
+    }
+    let backend = (entry.reply.src_ip, entry.reply.src_port);
+    let dnat = backend != (entry.orig.dst_ip, entry.orig.dst_port);
+    frontends.iter().any(|f| {
+        let hit = match f.frontend {
+            UdpFrontend::IpPort { ip, port } => {
+                entry.orig.dst_ip == ip && entry.orig.dst_port == port
+            }
+            UdpFrontend::NodePort { v6, port } => {
+                dnat && !f.backends.is_empty()
+                    && entry.orig.dst_ip.is_ipv6() == v6
+                    && entry.orig.dst_port == port
+            }
+        };
+        hit && f.backends.binary_search(&backend).is_err()
+    })
+}
+
 /// Abstraction for evicting stale UDP conntrack entries after nftables updates.
 pub trait ConntrackCleaner: Send {
     /// Evicts stale UDP conntrack entries matching any `(tuple, origins)` target in `removed`,
@@ -783,6 +846,17 @@ pub trait ConntrackCleaner: Send {
         removed: &[UdpConntrackEviction],
         classifier: &UdpSourceClassifier,
     ) -> Result<usize, NftError>;
+
+    /// RC16FC-07-A2-2: deletes every live UDP entry
+    /// [`ct_entry_is_stale_for`] `frontends` — run after the first sync of
+    /// a table adopted from a predecessor, whose forwarding history (and so
+    /// the scoped evictions of [`Self::evict_udp_endpoints`]) is unknown.
+    ///
+    /// Returns the number of conntrack entries evicted.
+    fn reconcile_udp_frontends(
+        &mut self,
+        frontends: &[UdpFrontendBackends],
+    ) -> Result<usize, NftError>;
 }
 
 #[derive(Debug, Default)]
@@ -791,6 +865,12 @@ struct FakeConntrackInner {
     last_classifier: UdpSourceClassifier,
     batches: Vec<(Vec<UdpConntrackEviction>, UdpSourceClassifier)>,
     injected_errors: VecDeque<NftError>,
+    /// Live entries [`ConntrackCleaner::reconcile_udp_frontends`] scans.
+    entries: Vec<CtEntry>,
+    /// Every successful reconcile request, in order.
+    reconciles: Vec<Vec<UdpFrontendBackends>>,
+    /// Errors the next reconciles return (separate from eviction errors).
+    reconcile_errors: VecDeque<NftError>,
 }
 
 /// Recording in-memory [`ConntrackCleaner`] for unit & integration tests.
@@ -861,6 +941,46 @@ impl FakeConntrackCleaner {
             .clone()
     }
 
+    /// Queues an error for the next
+    /// [`ConntrackCleaner::reconcile_udp_frontends`] call.
+    pub fn inject_reconcile_error(&self, err: NftError) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reconcile_errors
+            .push_back(err);
+    }
+
+    /// Seeds a live conntrack entry for
+    /// [`ConntrackCleaner::reconcile_udp_frontends`] to scan.
+    pub fn insert_entry(&self, entry: CtEntry) {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .push(entry);
+    }
+
+    /// The live entries left (seeded and not reconciled away).
+    #[must_use]
+    pub fn entries(&self) -> Vec<CtEntry> {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entries
+            .clone()
+    }
+
+    /// Every successful reconcile request, in order.
+    #[must_use]
+    pub fn reconciles(&self) -> Vec<Vec<UdpFrontendBackends>> {
+        self.inner
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .reconciles
+            .clone()
+    }
+
     /// Clears recorded evictions and resets the recorded classifier.
     pub fn clear(&self) {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
@@ -884,6 +1004,23 @@ impl ConntrackCleaner for FakeConntrackCleaner {
         guard.last_classifier = classifier.clone();
         guard.batches.push((removed.to_vec(), classifier.clone()));
         Ok(removed.len())
+    }
+
+    fn reconcile_udp_frontends(
+        &mut self,
+        frontends: &[UdpFrontendBackends],
+    ) -> Result<usize, NftError> {
+        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(err) = guard.reconcile_errors.pop_front() {
+            return Err(err);
+        }
+        let before = guard.entries.len();
+        guard
+            .entries
+            .retain(|e| !ct_entry_is_stale_for(e, frontends));
+        let n = before - guard.entries.len();
+        guard.reconciles.push(frontends.to_vec());
+        Ok(n)
     }
 }
 
@@ -1071,6 +1208,33 @@ impl ConntrackCleaner for NetlinkConntrackCleaner {
                 if ct_entry_matches_targets(entry, subset, classifier)
                     && self.delete_entry(entry)?
                 {
+                    evicted += 1;
+                }
+            }
+        }
+        Ok(evicted)
+    }
+
+    fn reconcile_udp_frontends(
+        &mut self,
+        frontends: &[UdpFrontendBackends],
+    ) -> Result<usize, NftError> {
+        let is_v6 = |f: &UdpFrontendBackends| match f.frontend {
+            UdpFrontend::IpPort { ip, .. } => ip.is_ipv6(),
+            UdpFrontend::NodePort { v6, .. } => v6,
+        };
+        let mut evicted = 0usize;
+        for (family, v6) in [(NFPROTO_IPV4, false), (NFPROTO_IPV6, true)] {
+            let subset: Vec<UdpFrontendBackends> = frontends
+                .iter()
+                .filter(|f| is_v6(f) == v6)
+                .cloned()
+                .collect();
+            if subset.is_empty() {
+                continue;
+            }
+            for entry in &self.dump_family(family)? {
+                if ct_entry_is_stale_for(entry, &subset) && self.delete_entry(entry)? {
                     evicted += 1;
                 }
             }
