@@ -401,6 +401,24 @@ pub fn resolve_host(
     Ok(())
 }
 
+/// The layout `rustkube uninstall --role all` (no `--keep-data`) would
+/// plan from on this host, with an agent with data root `agent_data_dir`
+/// installed: [`resolve_host`] as uninstall runs it (configured and
+/// retained server paths included), plus that data root. install-service
+/// keeps `--token-file` sources out of its [`Layout::recursive_roots`]
+/// (R4-6).
+#[must_use]
+pub fn removal_layout(agent_data_dir: &Path) -> Layout {
+    let mut layout = Layout::defaults();
+    let mut warnings = Vec::new();
+    // Plain `--role all` never refuses: unresolved facts are warnings.
+    drop(resolve_host(&mut layout, Role::All, false, &mut warnings));
+    if !layout.data_dirs.iter().any(|d| d == agent_data_dir) {
+        layout.data_dirs.push(agent_data_dir.to_path_buf());
+    }
+    layout
+}
+
 /// On a host with both roles: the fixed default layout of
 /// [`crate::colocation`] (paths, unit files, roots), each role read from
 /// its unit and that unit's environment. The pod network backend is not

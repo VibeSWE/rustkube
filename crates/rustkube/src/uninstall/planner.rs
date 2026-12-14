@@ -513,6 +513,25 @@ impl Layout {
         }
     }
 
+    /// Every tree [`plan`] may remove recursively for this layout without
+    /// `--keep-data` (a superset: [`plan`] removes only those that exist,
+    /// and a configured data dir only with RustKube state): the socket-LB
+    /// pin roots, run dirs, data dirs and [`Self::etc_dir`].
+    #[must_use]
+    pub fn recursive_roots(&self) -> Vec<PathBuf> {
+        let mut out = Vec::new();
+        for t in self
+            .bpf_pin_roots
+            .iter()
+            .chain(&self.run_dirs)
+            .chain(&self.data_dirs)
+            .chain([&self.etc_dir])
+        {
+            push_unique(&mut out, t.clone());
+        }
+        out
+    }
+
     /// The directory of [`Self::bin`].
     #[must_use]
     pub fn bin_dir(&self) -> &Path {
