@@ -352,3 +352,131 @@ async fn node_status_put_racing_a_taint_change_refetches_like_a_conflict() {
         .expect_err("a persistent 403 still fails");
     assert!(e.api_error().is_some_and(ClientError::is_forbidden), "{e}");
 }
+
+/// F-326: adopting a `Node` imported from another distribution (K3s) under
+/// the same name, as upstream `tryRegisterWithAPIServer` reconciles an
+/// existing Node: `spec.providerID` (immutable), taints, `spec.podCIDR`,
+/// foreign labels and annotations are kept; only the kubelet's default
+/// labels are reconciled, and the status refresh rewrites addresses,
+/// capacity / allocatable and `nodeInfo`. A configured pod CIDR that
+/// differs from the stored one is refused, never silently ignored.
+#[tokio::test]
+async fn adopts_an_imported_node_keeping_provider_id_taints_pod_cidr_and_foreign_labels() {
+    use std::collections::BTreeMap;
+    let clock = ManualClock::new(base_wall());
+    let shared: SharedClock = Arc::new(clock.clone());
+    let api = FakeApiServer::new(Arc::clone(&shared));
+    let mut imported = v1::Node::default();
+    imported.metadata.name = NODE.to_owned();
+    let labels = BTreeMap::from([
+        ("kubernetes.io/hostname".to_owned(), NODE.to_owned()),
+        ("kubernetes.io/os".to_owned(), "linux".to_owned()),
+        (
+            "node.kubernetes.io/instance-type".to_owned(),
+            "k3s".to_owned(),
+        ),
+        (
+            "node-role.kubernetes.io/worker".to_owned(),
+            "true".to_owned(),
+        ),
+        ("disk".to_owned(), "ssd".to_owned()),
+    ]);
+    imported.metadata.labels = Some(labels.clone());
+    let annotations = BTreeMap::from([
+        ("k3s.io/node-args".to_owned(), "[\"agent\"]".to_owned()),
+        (
+            "flannel.alpha.coreos.com/backend-type".to_owned(),
+            "vxlan".to_owned(),
+        ),
+    ]);
+    imported.metadata.annotations = Some(annotations.clone());
+    imported.spec.provider_id = format!("k3s://{NODE}");
+    imported.spec.pod_cidr = "10.42.3.0/24".to_owned();
+    imported.spec.pod_cidrs = vec!["10.42.3.0/24".to_owned()];
+    let taint = v1::Taint {
+        key: "dedicated".to_owned(),
+        value: "storage".to_owned(),
+        effect: "NoSchedule".to_owned(),
+        time_added: None,
+    };
+    imported.spec.taints = vec![taint.clone()];
+    imported.status.addresses = vec![v1::NodeAddress {
+        type_: "InternalIP".to_owned(),
+        address: "10.9.9.9".to_owned(),
+    }];
+    imported.status.node_info.kubelet_version = "v1.31.4+k3s1".to_owned();
+    api.create(&imported).expect("seed imported node");
+
+    let ready = HealthSnapshot {
+        runtime_ready: true,
+        network_ready: true,
+        ..HealthSnapshot::default()
+    };
+    let mut cfg = config();
+    cfg.pod_cidr = Some("10.244.9.0/24".to_owned());
+    let e = register_node(&api, &ctx(), &cfg, ready, base_wall())
+        .await
+        .expect_err("a conflicting pod CIDR is refused");
+    assert!(e.to_string().contains("10.42.3.0/24"), "{e}");
+
+    for pod_cidr in [None, Some("10.42.3.0/24".to_owned())] {
+        cfg.pod_cidr = pod_cidr;
+        let n = register_node(&api, &ctx(), &cfg, ready, base_wall())
+            .await
+            .expect("adopt the imported node");
+        assert_eq!(n.spec.provider_id, format!("k3s://{NODE}"));
+        assert_eq!(n.spec.pod_cidr, "10.42.3.0/24");
+        assert_eq!(n.spec.taints, vec![taint.clone()]);
+        let got = n.metadata.labels.clone().unwrap_or_default();
+        for (k, v) in &labels {
+            assert_eq!(got.get(k), Some(v), "label {k}");
+        }
+        assert!(
+            got.contains_key("kubernetes.io/arch"),
+            "default label added"
+        );
+        assert_eq!(n.metadata.annotations.as_ref(), Some(&annotations));
+    }
+
+    let mut reporter = NodeStatusReporter::default();
+    reporter
+        .sync(
+            &api,
+            &ctx(),
+            &cfg,
+            ready,
+            base_wall() + Duration::from_secs(1),
+        )
+        .await
+        .expect("status refresh");
+    let n = api.get::<v1::Node>("", NODE).expect("node");
+    assert_eq!(n.spec.provider_id, format!("k3s://{NODE}"));
+    assert_eq!(n.spec.pod_cidr, "10.42.3.0/24");
+    assert_eq!(n.spec.taints, vec![taint]);
+    assert!(
+        n.status
+            .addresses
+            .iter()
+            .any(|a| a.type_ == "InternalIP" && a.address == crate::harness::HOST_IP),
+        "{:?}",
+        n.status.addresses
+    );
+    assert!(!n.status.addresses.iter().any(|a| a.address == "10.9.9.9"));
+    assert_ne!(n.status.node_info.kubelet_version, "v1.31.4+k3s1");
+    assert!(
+        n.status
+            .capacity
+            .as_ref()
+            .is_some_and(|c| c.contains_key("cpu"))
+    );
+    assert!(
+        n.status
+            .allocatable
+            .as_ref()
+            .is_some_and(|c| c.contains_key("memory"))
+    );
+    assert_eq!(
+        node_condition(&n, "Ready").map(|c| c.0),
+        Some("True".to_owned())
+    );
+}
