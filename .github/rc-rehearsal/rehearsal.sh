@@ -65,7 +65,7 @@ i915_cutover_prep >>"$O/rehearsal.log" 2>&1
 log "[2] cutover: import into RustKube, start rustkube-server-single (RC bytes)"
 "$B/rustkube" migrate import-snapshot "$PRE_SNAP" --data-dir "$RK_DATA" --skip-rejects -o json >"$O/import.json"
 KMS=$W/rk-kms.key; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' >"$KMS"; echo >>"$KMS"; chmod 0600 "$KMS"
-mkdir -p /run/rk-rehearsal-rt /sys/fs/cgroup/rk-rehearsal
+install -d -m 0700 /run/rk-rehearsal-rt; mkdir -p /sys/fs/cgroup/rk-rehearsal   # rustkube-rt requires its run dir 0700 (refuses 0755)
 PODCIDR=$(python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("pod_cidr",""))' "$O/import.json" 2>/dev/null || true)
 PODCIDR=${PODCIDR:-10.42.0.0/24}
 cat >"$CNI_CONF/10-rk-rehearsal.conflist" <<EOC
