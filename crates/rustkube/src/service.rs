@@ -860,11 +860,12 @@ fn checks(
         read,
         probe,
         rt: &rt_obs,
+        rt_want: rt_want(mode, units, &roles),
     };
     let restart_other = check_host(mode, units, &host, inputs).map_err(Stop::Refused)?;
-    let rt = rt_plan(mode, units, &roles, &rt_obs, probe).map_err(Stop::Refused)?;
-    let rt_expected = rt_expected(mode, units, &roles, probe);
+    let rt_expected = host.rt_want.map_err(Stop::Refused)?;
     let peers = peer_units(mode, &roles, probe).map_err(Stop::Refused)?;
+    let rt = rt_plan(mode, units, &roles, &rt_obs, probe, &peers).map_err(Stop::Refused)?;
     let files = match mode {
         Mode::Server => None,
         Mode::Agent(join) => {
@@ -955,27 +956,19 @@ fn peer_units(
     roles: &hostroles::Roles,
     probe: &dyn colocation::Probe,
 ) -> Result<Vec<(&'static str, String)>, String> {
-    let words = |s: &hostroles::UnitSettings| -> Vec<String> {
-        s.exec_start
-            .as_deref()
-            .unwrap_or_default()
-            .split_whitespace()
-            .map(str::to_owned)
-            .collect()
-    };
-    let after = |w: &[String], flag: &str| {
-        w.iter()
-            .skip_while(|x| *x != flag)
-            .nth(1)
-            .cloned()
-            .unwrap_or_default()
-    };
     let (expected, fix) = match mode {
         Mode::Agent(_) => {
             let Some(server) = &roles.server else {
                 return Ok(Vec::new());
             };
-            let bin = PathBuf::from(words(server).first().cloned().unwrap_or_default());
+            let first = server
+                .exec_start
+                .as_deref()
+                .unwrap_or_default()
+                .split_whitespace()
+                .next()
+                .unwrap_or_default();
+            let bin = PathBuf::from(first);
             let mut e = render(&Mode::Server, &bin, true)?;
             e.extend(render(&Mode::Server, &bin, false)?);
             let fix = format!(
@@ -990,15 +983,9 @@ fn peer_units(
             let Some(agent) = &roles.agent else {
                 return Ok(Vec::new());
             };
-            let w = words(agent);
-            let bin = PathBuf::from(w.first().cloned().unwrap_or_default());
-            let data = PathBuf::from(after(&w, "--data-dir"));
-            let node = after(&w, "--node-name");
-            let b = plain_abs_path("--bin", &bin)?;
-            let d = plain_abs_path("--data-dir", &data)?;
-            check_node_name(&node)?;
+            let (b, node, d) = worker_of(agent)?;
             (
-                agent_unit_texts(b, &node, d).to_vec(),
+                agent_unit_texts(&b, &node, &d).to_vec(),
                 remove_worker_units(roles),
             )
         }
@@ -1154,15 +1141,25 @@ fn observe_rt(roles: &hostroles::Roles, probe: &dyn colocation::Probe) -> Result
 }
 
 /// U2: the runtime is still what `obs` saw (same state; for a running one,
-/// the same process with the same argv).
+/// the same process with the same argv; R8-1: an absent one is queried
+/// again and must still be stopped, without a process).
 fn confirm_rt(obs: &RtObs, probe: &dyn colocation::Probe) -> Result<(), String> {
-    if *obs == RtObs::Absent {
-        return Ok(());
-    }
-    let now = probe
+    let run = probe
         .unit_run(AGENT_RT_UNIT)
-        .ok_or_else(|| format!("{AGENT_RT_UNIT}: its state cannot be read: nothing was changed"))
-        .and_then(|r| observe_from(&r, probe))?;
+        .ok_or_else(|| format!("{AGENT_RT_UNIT}: its state cannot be read: nothing was changed"))?;
+    if *obs == RtObs::Absent {
+        // F-324 R8-1: an initially absent runtime is queried again: it must
+        // still have no process and no job.
+        return match rt_running(&run) {
+            Ok(false) => Ok(()),
+            _ => Err(format!(
+                "{AGENT_RT_UNIT} appeared during this install's checks (now {}/{}, MainPID {}): \
+                 nothing was changed; rerun",
+                run.active_state, run.sub_state, run.main_pid
+            )),
+        };
+    }
+    let now = observe_from(&run, probe)?;
     if now == *obs {
         return Ok(());
     }
@@ -1172,25 +1169,81 @@ fn confirm_rt(obs: &RtObs, probe: &dyn colocation::Probe) -> Result<(), String> 
     ))
 }
 
-/// U3: the runtime unit's `ExecStart=` words once this install is done.
-fn rt_expected(
+/// F-324 R8-2: the binary, node name and data dir of the installed worker
+/// unit `agent` (its `ExecStart=`), checked as an install checks them: the
+/// worker [`peer_units`] admits and [`rt_want`] derives the runtime from.
+///
+/// # Errors
+/// A binary, data dir or node name an install would not write.
+fn worker_of(agent: &hostroles::UnitSettings) -> Result<(String, String, String), String> {
+    let w: Vec<&str> = agent
+        .exec_start
+        .as_deref()
+        .unwrap_or_default()
+        .split_whitespace()
+        .collect();
+    let after = |flag: &str| {
+        w.iter()
+            .skip_while(|x| **x != flag)
+            .nth(1)
+            .copied()
+            .unwrap_or_default()
+    };
+    let bin = PathBuf::from(w.first().copied().unwrap_or_default());
+    let data = PathBuf::from(after("--data-dir"));
+    let node = after("--node-name").to_owned();
+    let b = plain_abs_path("--bin", &bin)?.to_owned();
+    let d = plain_abs_path("--data-dir", &data)?.to_owned();
+    check_node_name(&node)?;
+    Ok((b, node, d))
+}
+
+/// F-324 R8-2 (U3): the ONE runtime command this install admits, as the
+/// runtime unit's `ExecStart=` words: an agent install's rendered runtime
+/// unit; on a server install beside a worker, the runtime unit rendered
+/// from the worker unit being admitted ([`worker_of`]: its binary and data
+/// dir, which [`peer_units`] requires the installed runtime unit to match).
+/// [`check_host`] compares a running runtime's live argv with it, and
+/// [`start_units`] a runtime it starts. Pure: no file is read here.
+///
+/// # Errors
+/// The command cannot be established (no rendered runtime unit, an agent
+/// unit missing beside its runtime, or a worker unit an install would not
+/// write): never `Ok(None)` where a runtime is installed.
+fn rt_want(
     mode: &Mode,
     units: &[(&'static str, String)],
     roles: &hostroles::Roles,
-    probe: &dyn colocation::Probe,
-) -> Option<Vec<String>> {
-    let text = match mode {
+) -> Result<Option<Vec<String>>, String> {
+    let exec = match mode {
         Mode::Agent(_) => units
             .iter()
             .find(|(n, _)| *n == AGENT_RT_UNIT)
-            .map(|(_, t)| t.clone())?,
-        Mode::Server => probe
-            .read(roles.unit(AGENT_RT_UNIT)?.fragment.as_deref()?)
-            .ok()?,
+            .and_then(|(_, t)| hostroles::unit_settings(core::slice::from_ref(t)).exec_start)
+            .ok_or_else(|| format!("the rendered {AGENT_RT_UNIT} has no ExecStart"))?,
+        Mode::Server => {
+            if !roles.has_agent() {
+                return Ok(None);
+            }
+            let agent = roles
+                .agent
+                .as_ref()
+                .ok_or_else(|| runtime_only_guidance(roles))?;
+            let (b, _, d) = worker_of(agent).map_err(|e| {
+                format!(
+                    "{AGENT_UNIT}: {e}: the runtime command it implies cannot be established, \
+                     so nothing was changed; {}",
+                    remove_worker_units(roles)
+                )
+            })?;
+            rt_exec(&b, &d)
+        }
     };
-    hostroles::unit_settings(core::slice::from_ref(&text))
-        .exec_start
-        .map(|e| e.split_whitespace().map(str::to_owned).collect())
+    let words: Vec<String> = exec.split_whitespace().map(str::to_owned).collect();
+    if words.is_empty() {
+        return Err(format!("{AGENT_RT_UNIT}: an empty runtime command"));
+    }
+    Ok(Some(words))
 }
 
 /// Where an agent install's files go: `(token, CA, kubeconfig)`.
@@ -1311,6 +1364,9 @@ struct HostView<'a> {
     probe: &'a dyn colocation::Probe,
     /// U2: the agent runtime as observed ([`observe_rt`]).
     rt: &'a RtObs,
+    /// R8-2: the one runtime command this install admits ([`rt_want`]),
+    /// or why it cannot be established.
+    rt_want: Result<Option<Vec<String>>, String>,
 }
 
 /// R3-6 / A2-13: what becomes of a running agent runtime. Its settings
@@ -1328,9 +1384,16 @@ fn rt_plan(
     roles: &hostroles::Roles,
     obs: &RtObs,
     probe: &dyn colocation::Probe,
+    peers: &[(&'static str, String)],
 ) -> Result<RtUnit, String> {
     let Mode::Agent(_) = mode else {
-        return Ok(RtUnit::Started);
+        // F-324 R8-9: a server install that rewrites the live worker's
+        // runtime unit (U4) leaves it running with a changed unit.
+        let rewritten = peers.iter().any(|(n, _)| *n == AGENT_RT_UNIT);
+        return Ok(match obs {
+            RtObs::Running { .. } if rewritten => RtUnit::RestartPending,
+            _ => RtUnit::Started,
+        });
     };
     let RtObs::Running { argv, .. } = obs else {
         return Ok(RtUnit::Started);
@@ -1546,16 +1609,27 @@ fn check_host(
         roles.unit(AGENT_RT_UNIT),
         host.probe,
     )?;
-    let rt_command = match mode {
-        Mode::Agent(_) => rendered(AGENT_RT_UNIT)?
-            .exec_start
-            .ok_or_else(|| format!("the rendered {AGENT_RT_UNIT} has no ExecStart"))?,
-        Mode::Server => rt_exec(
-            plain_abs_path("--bin", inputs.bin)?,
-            plain_abs_path("--data-dir", &cfg.data_dir)?,
-        ),
-    };
-    running_rt_is_rendered(host.rt, &rt_command)?;
+    // R8-2: the one runtime command this install admits ([`rt_want`]).
+    let want = host
+        .rt_want
+        .clone()?
+        .ok_or_else(|| format!("{AGENT_RT_UNIT}: the runtime command cannot be established"))?;
+    running_rt_is_rendered(host.rt, &want)?;
+    // R8-2: the voter binary must match the admitted worker's too while its
+    // runtime runs (that runtime is never restarted by an install).
+    if let (Mode::Server, RtObs::Running { .. }) = (mode, host.rt) {
+        if want.first().map(Path::new) != Some(inputs.bin) {
+            return Err(format!(
+                "{AGENT_RT_UNIT} is running {:?} (the binary of the installed worker) and is \
+                 never restarted by an install, but this server install uses {}: install the \
+                 server with that binary, or stop rustkube-agent and rustkube-agent-rt (pods \
+                 on this node restart; `systemctl stop rustkube-agent rustkube-agent-rt`), then \
+                 rerun",
+                want.first().map_or("", String::as_str),
+                inputs.bin.display()
+            ));
+        }
+    }
     if let Mode::Server = mode {
         installed_rt_matches(roles, &agent_facts.data_dir, host.probe)?;
     }
@@ -1712,20 +1786,19 @@ fn peers_can_start(
 ///
 /// # Errors
 /// A different or unreadable command line, with the coordinated stop.
-fn running_rt_is_rendered(obs: &RtObs, rendered: &str) -> Result<(), String> {
+fn running_rt_is_rendered(obs: &RtObs, want: &[String]) -> Result<(), String> {
     let RtObs::Running { argv, .. } = obs else {
         return Ok(());
     };
-    let want: Vec<String> = rendered.split_whitespace().map(str::to_owned).collect();
-    if *argv == want {
+    if argv == want {
         return Ok(());
     }
     Err(format!(
         "{AGENT_RT_UNIT} is running and is never restarted by an install, but it runs {:?}, not \
-         `{rendered}` as this install renders it: stop rustkube-agent and rustkube-agent-rt \
-         (pods on this node restart; `systemctl stop rustkube-agent rustkube-agent-rt`), then \
-         rerun",
-        argv
+         `{}` as this install renders it: stop rustkube-agent and rustkube-agent-rt (pods on \
+         this node restart; `systemctl stop rustkube-agent rustkube-agent-rt`), then rerun",
+        argv,
+        want.join(" ")
     ))
 }
 
@@ -2540,6 +2613,8 @@ mod tests {
 
     use super::*;
 
+    mod r9;
+
     fn server_unit(detach_adopt: bool) -> String {
         let u = render(&Mode::Server, Path::new(DEFAULT_BIN), detach_adopt).unwrap();
         assert_eq!(u.len(), 1);
@@ -3328,7 +3403,19 @@ mod tests {
             known.then_some(1000 + u64::from(pid))
         }
         fn unit_run(&self, name: &str) -> Option<colocation::UnitRun> {
-            self.runs.borrow().get(name).cloned()
+            // A unit the test did not set is what systemd reports for an
+            // unknown one: inactive, dead, no MainPID.
+            Some(
+                self.runs
+                    .borrow()
+                    .get(name)
+                    .cloned()
+                    .unwrap_or_else(|| colocation::UnitRun {
+                        active_state: "inactive".to_owned(),
+                        sub_state: "dead".to_owned(),
+                        main_pid: 0,
+                    }),
+            )
         }
         fn executable(&self, p: &Path) -> bool {
             !self.noexec.iter().any(|n| n == p)
@@ -3371,7 +3458,7 @@ mod tests {
             roles: &hostroles::Roles,
             p: &TestProbe,
         ) -> Result<RtUnit, String> {
-            observe_rt(roles, p).and_then(|o| rt_plan(m, u, roles, &o, p))
+            observe_rt(roles, p).and_then(|o| rt_plan(m, u, roles, &o, p, &[]))
         }
         let mut probe = TestProbe::default();
         probe
@@ -3568,6 +3655,7 @@ mod tests {
             read: &read,
             probe: &TestProbe::default(),
             rt: &observe_rt(roles, &TestProbe::default()).unwrap(),
+            rt_want: rt_want(mode, units, roles),
         };
         let inputs = Inputs {
             unit_dir,
@@ -3680,6 +3768,7 @@ mod tests {
             read: &denied,
             probe: &probe,
             rt: &observe_rt(&agent, &probe).unwrap(),
+            rt_want: rt_want(&Mode::Server, &units, &agent),
         };
         let inputs = Inputs {
             unit_dir: etc,
@@ -3707,6 +3796,7 @@ mod tests {
             read: &denied,
             probe: &probe,
             rt: &observe_rt(&rt_only, &probe).unwrap(),
+            rt_want: rt_want(&Mode::Server, &units, &rt_only),
         };
         let e = check_host(&Mode::Server, &units, &host, &inputs).unwrap_err();
         assert!(
@@ -3855,6 +3945,9 @@ mod tests {
         fn start_time(&self, pid: u32) -> Option<u64> {
             panic!("S3: a dual-role install read process {pid}")
         }
+        fn unit_run(&self, name: &str) -> Option<colocation::UnitRun> {
+            self.0.unit_run(name)
+        }
     }
 
     /// S3, both orders: a dual-role install never compares against a
@@ -3890,6 +3983,7 @@ mod tests {
                 read: &read,
                 probe: &probe,
                 rt: &observe_rt(roles, &probe).unwrap(),
+                rt_want: rt_want(mode, units, roles),
             };
             let inputs = Inputs {
                 unit_dir: etc,
@@ -3947,6 +4041,7 @@ mod tests {
             read: &read,
             probe,
             rt: &rt,
+            rt_want: rt_want(mode, &units, roles),
         };
         let inputs = Inputs {
             unit_dir: Path::new(DEFAULT_UNIT_DIR),
@@ -4509,6 +4604,7 @@ mod tests {
                 read: &read,
                 probe: &probe,
                 rt: &rt,
+                rt_want: rt_want(mode, &units, &roles),
             };
             let inputs = Inputs {
                 unit_dir: Path::new(DEFAULT_UNIT_DIR),
@@ -4761,6 +4857,7 @@ mod tests {
                     read: &read,
                     probe: probe_ref,
                     rt: &observe_rt(&roles, probe_ref).unwrap(),
+                    rt_want: rt_want(mode, units, &roles),
                 };
                 let inputs = Inputs {
                     unit_dir: etc,
