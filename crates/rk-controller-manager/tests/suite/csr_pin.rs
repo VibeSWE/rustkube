@@ -1754,10 +1754,15 @@ async fn serving_requests_stay_pending_until_an_operator_approves_them() {
 /// request for `CN=user`, submitted by an administrator.
 async fn submit_client_request(server: &FakeServer, name: &str, user: &str) {
     let g = rk_authn::generate_csr(user, &[]).unwrap();
+    submit_request_pem(server, name, g.csr_pem.into_bytes()).await;
+}
+
+/// Stores an unapproved `kube-apiserver-client` request with PEM `request`.
+async fn submit_request_pem(server: &FakeServer, name: &str, request: Vec<u8>) {
     let mut csr = CertificateSigningRequest::default();
     csr.metadata.name = name.to_owned();
     csr.spec = CertificateSigningRequestSpec {
-        request: Some(g.csr_pem.into_bytes()),
+        request: Some(request),
         signer_name: SIGNER_KUBE_APISERVER_CLIENT.to_owned(),
         usages: vec![
             usages::DIGITAL_SIGNATURE.to_owned(),
@@ -1862,4 +1867,92 @@ async fn rc17_client_signer_retries_transient_errors_and_never_signs_denied() {
             vec!["Denied"]
         );
     }
+}
+
+fn unhex(s: &str) -> Vec<u8> {
+    let nibbles: Vec<u8> = s
+        .chars()
+        .map(|c| u8::try_from(c.to_digit(16).unwrap()).unwrap())
+        .collect();
+    nibbles
+        .chunks_exact(2)
+        .map(|p| (p[0] << 4) | p[1])
+        .collect()
+}
+
+/// RC16FB-01-I: an approved request an earlier release accepted and stored
+/// (subject `CN=alice`, `postalCode` as `NumericString`, `serialNumber` as
+/// `INTEGER`, raw bytes) still signs after the upgrade, with the subject Go
+/// re-encodes. RC16FB-01-J: while the CA's `notAfter` is the controller's
+/// second (or past), the attempt is a retryable signing error that writes
+/// nothing; the retry with a valid CA issues the certificate.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rc17_client_signer_retries_ca_expiry_and_signs_earlier_release_subjects() {
+    let server = FakeServer::new();
+    let ctx = RequestContext::default();
+    let cfg = CsrControllerConfig::default();
+    let now = unix_now();
+    let expiring = ClusterCa::generate(
+        &CaBootstrapConfig {
+            validity_secs: 3600,
+            ..CaBootstrapConfig::default()
+        },
+        &FixedClock::new(now - 3600),
+    )
+    .unwrap();
+    assert_eq!(expiring.not_after_unix(), now);
+    let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+    let raw = unhex(
+        "303a310e300c06035504031305616c696365310e300c060355041112053738373031310a3008060355\
+         0405020107310c300a060355040b0403726177",
+    );
+    let g = rk_authn::generate_csr_with_subject_der(&raw, &[]).unwrap();
+    submit_request_pem(&server, "c-earlier", g.csr_pem.into_bytes()).await;
+    operator_approve(&server, "c-earlier", now).await;
+
+    assert_eq!(
+        Box::pin(reconcile_csr_outcome_at(
+            &server,
+            &ctx,
+            &expiring,
+            &cfg,
+            "c-earlier",
+            now
+        ))
+        .await,
+        ReconcileOutcome::SigningRetry
+    );
+    let pending = fetch_csr(&server, "c-earlier").await;
+    assert!(pending.status.certificate.is_none(), "{:?}", pending.status);
+    assert!(
+        pending
+            .status
+            .conditions
+            .iter()
+            .all(|c| c.type_ != "Failed"),
+        "{:?}",
+        pending.status
+    );
+
+    assert_eq!(
+        Box::pin(reconcile_csr_outcome_at(
+            &server,
+            &ctx,
+            &ca,
+            &cfg,
+            "c-earlier",
+            now
+        ))
+        .await,
+        ReconcileOutcome::Done
+    );
+    let issued = fetch_csr(&server, "c-earlier").await;
+    let pem = String::from_utf8(issued.status.certificate.expect("issued on retry")).unwrap();
+    let leaf = parse_certificate(&decode_pem_all(&pem, "CERTIFICATE").unwrap().remove(0)).unwrap();
+    // Go: `postalCode` re-encoded as a `PrintableString`, the non-string
+    // `serialNumber` and `OU` dropped.
+    assert_eq!(
+        leaf.subject_der,
+        unhex("3020310e300c060355041113053738373031310e300c06035504031305616c696365")
+    );
 }
