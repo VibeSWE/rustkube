@@ -2543,7 +2543,15 @@ async fn generic_ephemeral_volume_mounts_through_the_kubelet_and_refuses_a_forei
     // Owned claim: created by the controller, provisioned, mounted.
     create(r, &ephemeral_consumer("eph", "eph-imm")).await;
     let pvc = bound(r, "eph-data").await;
-    let pod = get::<PodObj>(r, "eph").await.expect("pod").0;
+    // The kubelet only ever resolves a scheduled pod: the provisioned PV's
+    // required nodeAffinity is checked against this node at mount time.
+    let pod = eventually("eph scheduled", move || async move {
+        get::<PodObj>(r, "eph")
+            .await
+            .filter(|p| p.0.spec.node_name == NODE)
+    })
+    .await
+    .0;
     assert!(
         pvc.0
             .metadata
