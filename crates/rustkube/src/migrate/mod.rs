@@ -3,7 +3,7 @@
 //!
 //! Sources ([`source`]): an etcd v3 snapshot (`etcdctl snapshot save`,
 //! `k3s etcd-snapshot save`; bbolt, SHA-256 trailer verified when present —
-//! [`bolt`]), a K3s / kine SQLite `state.db` with its `-wal` sidecar ([`sqlite`]), or a
+//! [`bolt`]), a K3s / kine SQLite `state.db` without WAL frames ([`sqlite`]), or a
 //! JSON bundle of `kubectl get -o json` Lists ([`bundle`]). The planner ([`plan`])
 //! orders CRDs before custom resources, validates every object with the API server's
 //! own codecs and the CRDs' structural schemas, preserves `uid`s / owner references /
@@ -56,7 +56,8 @@ usage: rustkube migrate import-snapshot <SOURCE> [--data-dir DIR] [flags]
   SOURCE is one of (detected from its contents, or --format):
     etcd     etcd v3 snapshot (etcdctl snapshot save, k3s etcd-snapshot save);
              an appended SHA-256 trailer is verified
-    sqlite   K3s / kine state.db (its state.db-wal sidecar is applied)
+    sqlite   K3s / kine state.db; refused while state.db-wal holds uncheckpointed
+             frames (cleanly stop K3s, or checkpoint a COPY of the db first)
     bundle   JSON: objects, arrays or Lists (kubectl get <types> -A -o json)
 
   CustomResourceDefinitions are imported before custom resources; every object is

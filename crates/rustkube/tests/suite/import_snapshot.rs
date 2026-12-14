@@ -824,33 +824,42 @@ fn reimport_is_refused_with_or_without_force() {
     assert_eq!(again["checkpoint_sha256"], first["checkpoint_sha256"]);
 }
 
+/// A kine `state.db` imports exactly what the etcd snapshot of the same history does;
+/// a `-wal` sidecar holding frames is refused (RC16FA-03, rc17), never applied.
 #[test]
-fn kine_sqlite_with_wal_yields_the_identical_store() {
+fn kine_sqlite_yields_the_identical_store_and_wal_frames_are_refused() {
     let root = test_dir("import-kine");
     let h = history(false);
     let etcd = write_fixture(&root, "etcd.db", &etcd_snapshot(&h));
     let (code, e, _) = import(&[s(&etcd), "--data-dir", s(&root.join("e")), "--dry-run"]);
     assert_eq!(code, 0, "{e}");
 
-    // Base file: all but the last two events; the WAL commits the rest.
     let rows = kine_rows(&h);
     let base = sqlite_db(&rows[..rows.len() - 2]);
     let full = sqlite_db(&rows);
     assert_eq!(base.len(), full.len(), "same page layout");
-    let db = write_fixture(&root, "state.db", &base);
-    let (code, partial, _) = import(&[s(&db), "--data-dir", s(&root.join("p")), "--dry-run"]);
-    assert_eq!(code, 0, "{partial}");
-    assert_ne!(partial["checkpoint_sha256"], e["checkpoint_sha256"]);
-
-    write_fixture(&root, "state.db-wal", &sqlite_wal(&base, &full));
+    let db = write_fixture(&root, "state.db", &full);
     let (code, k, _) = import(&[s(&db), "--data-dir", s(&root.join("k"))]);
     assert_eq!(code, 0, "{k}");
     assert_eq!(k["format"], "sqlite");
     assert_eq!(
         k["checkpoint_sha256"], e["checkpoint_sha256"],
-        "kine + WAL == etcd: {k}"
+        "kine == etcd: {k}"
     );
-    assert!(k["notes"][0].as_str().unwrap().contains("WAL"), "{k}");
+
+    // The same history split between the database and a WAL commit is refused.
+    let db = write_fixture(&root, "split.db", &base);
+    write_fixture(&root, "split.db-wal", &sqlite_wal(&base, &full));
+    let (code, v, _) = import(&[s(&db), "--data-dir", s(&root.join("w"))]);
+    assert_eq!(code, 4, "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("uncheckpointed frames"),
+        "{v}"
+    );
+    assert!(!root.join("w").exists());
 }
 
 #[test]
