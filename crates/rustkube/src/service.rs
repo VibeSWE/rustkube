@@ -1290,6 +1290,10 @@ fn fail(err: &mut dyn Write, msg: &str) -> u8 {
 }
 
 #[cfg(test)]
+#[path = "r4_nc.rs"]
+mod r4_nc;
+
+#[cfg(test)]
 mod tests {
     use rustkube_server_single::pod_overlay::PodNetworkBackend;
 

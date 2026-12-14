@@ -1416,3 +1416,6 @@ fn uninstall_all(units: &Path) {
     }
     assert_eq!(installed_roles(units), (false, false));
 }
+
+#[path = "../r4_nc_uninstall.rs"]
+mod r4_nc;
