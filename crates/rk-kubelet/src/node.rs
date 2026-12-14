@@ -745,7 +745,8 @@ pub fn status_changed(a: &v1::NodeStatus, b: &v1::NodeStatus) -> bool {
 /// kubelet starts its Lease ([`crate::manager`] registers first).
 ///
 /// # Errors
-/// API failures; a pod CIDR conflict ([`crate::error::ErrorKind::Config`]).
+/// API failures; a pod CIDR conflict
+/// ([`crate::error::ErrorKind::PodCidrRefused`]).
 pub async fn register_node<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
