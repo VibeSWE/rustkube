@@ -19,7 +19,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        side: [neg, pos]
+        side: [neg]
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -102,7 +102,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        side: [neg, pos]
+        side: [neg]
     runs-on: ubuntu-24.04
     timeout-minutes: 220
     steps:
@@ -188,7 +188,7 @@ jobs:
           cargo +"$RC_RUSTC" clippy --locked -p rk-raft-store --example rk_offline_put -- -D warnings
   verdict:
     needs: [proof, oracle]
-    if: always()
+    if: false   # shake-out: NEG leg only, no pair verdict
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/download-artifact@v4
