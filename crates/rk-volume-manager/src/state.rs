@@ -286,6 +286,16 @@ pub struct ActualVolume {
     pub departed: BTreeSet<PodUid>,
     /// Global state discovered at startup.
     pub reconstructed: bool,
+    /// A target's `NodePublishVolume` failed with `FAILED_PRECONDITION`: an
+    /// idempotent `NodeStageVolume` re-call verifies the stage on its own
+    /// turn and back-off, while the stage stays `Staged` and every other
+    /// target keeps publishing (rc17 audit2 RC16FC-05-L).
+    pub stage_verify: bool,
+    /// A reconstructed stage no pod pins (its global journal lists no
+    /// consumer) that a complete list of this node's pods confirmed
+    /// unowned ([`crate::VolumeManager::retire_departed_consumers`]): only
+    /// then may its own unstage release it (rc17 audit2 RC16FC-05-D).
+    pub unowned_confirmed: bool,
     /// Last operation error.
     pub last_error: Option<String>,
     /// Consecutive failed operations.
@@ -308,6 +318,8 @@ impl ActualVolume {
             retiring: BTreeSet::new(),
             departed: BTreeSet::new(),
             reconstructed: false,
+            stage_verify: false,
+            unowned_confirmed: false,
             last_error: None,
             failures: 0,
         }
