@@ -359,6 +359,12 @@ where
         Arc::new(self.clone())
     }
 
+    /// R7-ABSENT: how many names [`SyncInner::resolved`] holds (tests).
+    #[cfg(test)]
+    pub(crate) fn resolved_len(&self) -> usize {
+        lock(&self.inner.resolved).len()
+    }
+
     fn builtin_state(&self) -> BuiltinDriverState {
         BuiltinDriverState::from_u8(self.inner.builtin.load(Ordering::SeqCst))
     }
