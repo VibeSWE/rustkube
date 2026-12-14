@@ -29,6 +29,15 @@ pub(crate) fn set_local(cleaner: &FakeConntrackCleaner, addrs: &[&str]) {
     cleaner.set_local_addrs(addrs.iter().filter_map(|a| a.parse().ok()).collect());
 }
 
+/// Makes the next local route snapshot fail.
+pub(crate) fn fail_next_local_routes(cleaner: &FakeConntrackCleaner) {
+    cleaner.inject_local_routes_error(NftError::new(
+        NftErrorKind::Io,
+        "RTM_GETROUTE",
+        "injected route dump failure",
+    ));
+}
+
 /// Makes the next cleanup dump fail.
 pub(crate) fn fail_next_dump(cleaner: &FakeConntrackCleaner) {
     cleaner.inject_reconcile_error(NftError::new(

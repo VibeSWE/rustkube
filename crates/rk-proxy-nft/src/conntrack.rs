@@ -1054,7 +1054,7 @@ impl NetlinkConntrackCleaner {
     }
 
     /// A cleaner on `sock` as is (its receive timeout is the per-datagram
-    /// one), with no way to replace it unless a test hook gives one.
+    /// one), with no way to replace it unless [`Self::set_opener`] gives one.
     #[cfg(test)]
     pub(crate) fn from_fd(sock: OwnedFd) -> Self {
         let recv_timeout = sockopt::socket_timeout(&sock, Timeout::Recv)
@@ -1070,6 +1070,12 @@ impl NetlinkConntrackCleaner {
             opener: None,
             route_opener: None,
         }
+    }
+
+    /// Test hook: replacement sockets come from `opener`, used as is.
+    #[cfg(test)]
+    pub(crate) fn set_opener(&mut self, opener: CtSocketOpener) {
+        self.opener = Some(opener);
     }
 
     /// Before a request: replaces a socket an aborted pass left mid-reply.
