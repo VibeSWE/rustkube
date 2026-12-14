@@ -303,7 +303,8 @@ fn equal_nested_and_aliased_roots_overlap() {
 /// node of its own, skips the worker on its own host), so neither pass ever
 /// undoes the other's. On vxlan the voter (no pod CIDR of its own) would
 /// delete the worker's table-82 reply routes on every pass: why
-/// [`crate::service::may_coexist`] refuses overlay backends.
+/// [`crate::colocation::check_server`] and [`crate::colocation::check_agent`]
+/// require host-gw on both roles.
 #[test]
 fn alternating_voter_and_worker_passes_agree_on_host_gw_only() {
     use std::net::Ipv4Addr;
