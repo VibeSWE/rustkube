@@ -39,10 +39,10 @@ use rk_csi_node::{
 };
 use rk_projected::{EmptyDirMedium, FileProjection, HostPathType};
 use rk_volume_manager::{
-    CsiRegistryBackend, CsiVolumeSpec, ErrorKind, GlobalMountState, JournalState, KubeletPaths,
-    MemoryBacking, MountInfoSource, MountState, MountTable, NodeExpansion, PayloadSpec,
-    PodMountState, PodUid, PodVolumes, SyncRecord, SyncTrace, UniqueVolumeName, VolData,
-    VolumeBackend, VolumeManager, VolumeManagerConfig, VolumePlugin, VolumeSpec,
+    CsiRegistryBackend, CsiVolumeSpec, ErrorKind, FsGroupPolicy, GlobalMountState, JournalState,
+    KubeletPaths, MemoryBacking, MountInfoSource, MountState, MountTable, NodeExpansion,
+    PayloadSpec, PodMountState, PodUid, PodVolumes, SyncRecord, SyncTrace, UniqueVolumeName,
+    VolData, VolumeBackend, VolumeManager, VolumeManagerConfig, VolumePlugin, VolumeSpec,
 };
 
 const T: Duration = Duration::from_secs(15);
@@ -2115,10 +2115,11 @@ async fn reconstructed_alias_publication_is_never_overwritten() {
         .unwrap();
     let report = mgr.reconstruct().await.unwrap();
     assert_eq!(report.published, 1, "{report:?}");
-    mgr.add_pod(
-        &pod("p").with_volume("v", VolumeSpec::Csi(Box::new(csi_spec("al.csi", "h", "pv-h")))),
-    )
-        .unwrap();
+    mgr.add_pod(&pod("p").with_volume(
+        "v",
+        VolumeSpec::Csi(Box::new(csi_spec("al.csi", "h", "pv-h"))),
+    ))
+    .unwrap();
     // Not populated yet: the alias publication is neither overwritten nor
     // mistaken for the desired (PV-named) target.
     let err = mgr
@@ -2423,7 +2424,7 @@ async fn reconstructed_duplicate_alias_and_pv_dirs_both_unpublish_before_unstage
             "v",
             VolumeSpec::Csi(Box::new(csi_spec("dp.csi", "h", "pv-h"))),
         ))
-            .unwrap();
+        .unwrap();
         mgr1.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
     }
     let paths = canonical_paths(&root);
@@ -3997,15 +3998,16 @@ async fn csi_requires_republish_republishes_on_spec_change_and_ephemeral_skips_s
     spec.publish_secrets
         .insert("secret-key".to_owned(), "super-secret-val".to_owned());
     let dbg = format!("{spec:?}");
-    assert!(!dbg.contains("sentinel-tok-1"), "token leaked in Debug: {dbg}");
+    assert!(
+        !dbg.contains("sentinel-tok-1"),
+        "token leaked in Debug: {dbg}"
+    );
     assert!(
         !dbg.contains("super-secret-val"),
         "publish secret leaked in Debug: {dbg}"
     );
 
-    mgr.add_pod(
-        &pod("pod-repub-1").with_volume("data", VolumeSpec::Csi(Box::new(spec.clone()))),
-    )
+    mgr.add_pod(&pod("pod-repub-1").with_volume("data", VolumeSpec::Csi(Box::new(spec.clone()))))
         .unwrap();
     mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
     assert_eq!(drv.call_count(NODE_STAGE_VOLUME), 1);
@@ -4026,7 +4028,8 @@ async fn csi_requires_republish_republishes_on_spec_change_and_ephemeral_skips_s
     // without triggering a second NodeStageVolume.
     let p2 = uid("pod-repub-2");
     let mut spec2 = csi_spec("repub.csi.example.com", "vol-tok", "pv-tok");
-    spec2.volume_attributes
+    spec2
+        .volume_attributes
         .insert("pv-attr".to_owned(), "shared-val".to_owned());
     spec2.publish_attributes.insert(
         "csi.storage.k8s.io/pod.uid".to_owned(),
@@ -4065,7 +4068,11 @@ async fn csi_requires_republish_republishes_on_spec_change_and_ephemeral_skips_s
     );
     assert_eq!(drv.call_count(NODE_PUBLISH_VOLUME), 4);
     let in_use = mgr.csi_volumes_in_use();
-    assert_eq!(in_use.len(), 1, "only persistent PV should be in_use: {in_use:?}");
+    assert_eq!(
+        in_use.len(),
+        1,
+        "only persistent PV should be in_use: {in_use:?}"
+    );
     assert!(in_use[0].contains("vol-tok"));
 
     mgr.remove_pod(&ep_uid);
@@ -4230,4 +4237,148 @@ mod alloc_probe {
             "MOUNTINFO_PARSE_ALLOC measured {calls}"
         );
     }
+}
+
+// ------------------------------------------------------------------ rc17 audit2 round 3
+
+/// rc17 audit2 RC16FC-05-D: before the desired state is ever declared
+/// populated, a pod the kubelet removes is released (unpublished and
+/// unpinned from the stage) while a reconstructed consumer it never
+/// re-added still holds the stage: no unstage under that consumer, which
+/// is released (last-user unstage) once it is removed itself.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removed_pod_is_released_while_a_reconstructed_consumer_holds_the_stage() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let mounts = FakeMounts::default();
+    let d = driver("rel.csi", true, &mounts);
+    let backend = in_process(&[&d]);
+    let (a, b) = (uid("a"), uid("b"));
+    let spec_a = pod("a").with_volume("data", pv("rel.csi", "vol-r"));
+    let spec_b = pod("b").with_volume("data", pv("rel.csi", "vol-r"));
+    let mgr1 = manager(&root, backend.clone(), &mounts);
+    mgr1.add_pod(&spec_a).unwrap();
+    mgr1.add_pod(&spec_b).unwrap();
+    mgr1.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
+    mgr1.wait_for_pod_volumes_mounted(&b, T).await.unwrap();
+    drop(mgr1);
+
+    let mgr2 = manager(&root, backend.clone(), &mounts);
+    let report = mgr2.reconstruct().await.unwrap();
+    assert_eq!(report.published, 2, "{report:?}");
+    mgr2.add_pod(&spec_b).unwrap();
+    mgr2.wait_for_pod_volumes_mounted(&b, T).await.unwrap();
+    mgr2.remove_pod(&b);
+    assert!(
+        mgr2.wait_for_pod_volumes_torn_down(&b, T).await,
+        "b stays pinned to a stage the reconstructed a still holds"
+    );
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0, "unstaged under a");
+    assert_eq!(d.published().len(), 1, "a's publication is untouched");
+
+    mgr2.remove_pod(&a);
+    assert!(mgr2.wait_for_pod_volumes_torn_down(&a, T).await);
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 1, "last-user unstage");
+    assert!(d.staged().is_empty());
+    assert!(mounts.0.mount_points().is_empty());
+}
+
+/// A driver that creates its target with a `0o600` `child` file on
+/// "mount" (re-created on every publish).
+fn owning_driver(name: &str, mounts: &FakeMounts) -> MockCsiDriver {
+    use std::os::unix::fs::PermissionsExt;
+    let d = MockCsiDriver::new(MockCsiConfig::new(name));
+    let mirror = mounts.0.clone();
+    d.set_mount_hook(move |ev| {
+        if let MountEvent::Published { path, .. } = ev {
+            let p = Path::new(path);
+            std::fs::create_dir_all(p).unwrap();
+            let child = p.join("child");
+            std::fs::write(&child, b"data").unwrap();
+            std::fs::set_permissions(&child, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        mirror.apply(ev);
+    });
+    d
+}
+
+fn child_mode(target: &Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(target.join("child"))
+        .unwrap()
+        .permissions()
+        .mode()
+        & 0o777
+}
+
+/// A pod using an adopted-`local`-policy volume with `fsGroup` = our gid.
+fn local_policy_pod(name: &str, gid: u32) -> PodVolumes {
+    let mut c = csi_spec("own.csi", "h-own", "pv-own");
+    c.fs_group_policy = FsGroupPolicy::LocalVolume;
+    let mut p = pod(name).with_volume("data", VolumeSpec::Csi(Box::new(c)));
+    p.fs_group = Some(gid);
+    p
+}
+
+/// rc17 audit2 RC16FC-05-A: upstream `local` counts live mount references
+/// (`GetMountRefs`), not records. After a reboot (journals left, mounts
+/// gone) the first re-publication applies ownership again and the second
+/// one, seeing the first mounted, does not. A restart without a reboot
+/// re-publishes nothing, so a running pod's files are never re-owned.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn local_volume_ownership_counts_live_mounts_across_restart_and_reboot() {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("kubelet");
+    let gid = std::fs::metadata(tmp.path()).unwrap().gid();
+    let mounts = FakeMounts::default();
+    let d = owning_driver("own.csi", &mounts);
+    let backend = in_process(&[&d]);
+    let (a, b) = (uid("a"), uid("b"));
+    let mgr1 = manager(&root, backend.clone(), &mounts);
+    mgr1.add_pod(&local_policy_pod("a", gid)).unwrap();
+    mgr1.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
+    mgr1.add_pod(&local_policy_pod("b", gid)).unwrap();
+    mgr1.wait_for_pod_volumes_mounted(&b, T).await.unwrap();
+    let (ta, tb) = (
+        mgr1.paths().csi_publish_target(&a, "pv-own"),
+        mgr1.paths().csi_publish_target(&b, "pv-own"),
+    );
+    assert_eq!(child_mode(&ta), 0o660, "first mount");
+    assert_eq!(child_mode(&tb), 0o600, "shared");
+    drop(mgr1);
+
+    // Restart (mounts stay): nothing is re-published or re-owned.
+    let private = ta.join("private");
+    std::fs::write(&private, b"x").unwrap();
+    std::fs::set_permissions(&private, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let mgr2 = manager(&root, backend.clone(), &mounts);
+    mgr2.reconstruct().await.unwrap();
+    mgr2.add_pod(&local_policy_pod("a", gid)).unwrap();
+    mgr2.add_pod(&local_policy_pod("b", gid)).unwrap();
+    mgr2.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
+    mgr2.wait_for_pod_volumes_mounted(&b, T).await.unwrap();
+    assert_eq!(d.call_count(NODE_PUBLISH_VOLUME), 2, "no re-publish");
+    assert_eq!(
+        std::fs::metadata(&private).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    drop(mgr2);
+
+    // Reboot: both journals remain; no mount and no driver state does.
+    reboot(&mounts);
+    let d3 = owning_driver("own.csi", &mounts);
+    let mgr3 = manager(&root, in_process(&[&d3]), &mounts);
+    mgr3.reconstruct().await.unwrap();
+    mgr3.add_pod(&local_policy_pod("a", gid)).unwrap();
+    mgr3.add_pod(&local_policy_pod("b", gid)).unwrap();
+    mgr3.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
+    mgr3.wait_for_pod_volumes_mounted(&b, T).await.unwrap();
+    let owned = [&ta, &tb].iter().filter(|t| child_mode(t) == 0o660).count();
+    assert_eq!(d3.call_count(NODE_PUBLISH_VOLUME), 2, "both re-published");
+    assert_eq!(
+        owned, 1,
+        "after a reboot exactly the first re-publication applies ownership \
+         (stale journals are not mount references)"
+    );
 }
