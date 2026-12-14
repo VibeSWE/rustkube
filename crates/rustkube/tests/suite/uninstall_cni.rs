@@ -279,7 +279,7 @@ fn f322_rc16_server_config_selected_by_the_unit_env_file() {
         node.display()
     );
     let layout = fx.layout(&default_yaml, Some(&env));
-    assert_eq!(layout.data_dirs, [data.clone()]);
+    assert_eq!(layout.data_dirs, core::slice::from_ref(&data));
     assert_eq!(layout.cni_search_path(&data.join("cni")), [bin]);
 
     assert_fails_closed(&fx, &layout, &data, &cids);
@@ -348,8 +348,18 @@ fn f322_persisted_search_path_wins_and_keeps_earlier_dirs() {
     // Added with `old`, restarted with `new` (no plugins there yet); the
     // config names neither.
     let settings = rustkube_server_single::node_cni_settings::record;
-    settings(&data, Path::new("/etc/cni/net.d"), &[old.clone()]).unwrap();
-    settings(&data, Path::new("/etc/cni/net.d"), &[new.clone()]).unwrap();
+    settings(
+        &data,
+        Path::new("/etc/cni/net.d"),
+        core::slice::from_ref(&old),
+    )
+    .unwrap();
+    settings(
+        &data,
+        Path::new("/etc/cni/net.d"),
+        core::slice::from_ref(&new),
+    )
+    .unwrap();
     let yaml = format!(
         "single-node: true\ndata-dir: {}\ncni-bin-dir: /nonexistent/cni\n",
         data.display()
