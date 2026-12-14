@@ -17,6 +17,9 @@
 #   newcrd_celallof_refused (r2) x-kubernetes-validations inside allOf: 422 at create (K3s view: k3s_upstream_celallof_info)
 #   k3s_import_strict_zero_rejects (r2) the K3s import with NO --skip-rejects: exit 0, 0 rejects
 #   k3s_roundtrip_export_zero_rejects (r2) ctl snapshot save + strict export-snapshot + verify-export of the imported dir
+#   legacy_relabel_put_ok_default_change_refused (r3) rc16-stored legacy CRD with spaced/reordered sibling defaults:
+#                         relabel-only PUT 200, a real default change 422
+#   nested_allof_metadata_refused (r3) nested allOf with properties.metadata: create and a v2-adding PUT both 422
 #   *_info                reported only
 # Redirects stay the runner user's files on purpose (results are uploaded without sudo):
 # shellcheck disable=SC2024
@@ -127,6 +130,19 @@ if start_srv "$B16" "$W/c2" c2-rc16; then
       log "rc16 refused shape $s: $(tr '\n' ' ' <"$O/c2-crd-$s.txt" | cut -c1-200)"
     fi
   done
+  # r3 (a): an rc16-stored legacy CRD (refused revarms shape on p) whose siblings carry a spaced array default and an
+  # object default with reordered keys
+  cat >"$O/c2-leg.json" <<'EOF'
+{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition","metadata":{"name":"f320legs.f320.example.com"},
+ "spec":{"group":"f320.example.com","scope":"Namespaced","names":{"plural":"f320legs","singular":"f320leg","kind":"F320Leg","listKind":"F320LegList"},
+  "versions":[{"name":"v1","served":true,"storage":true,"schema":{"openAPIV3Schema":{"type":"object","properties":{
+   "spec":{"type":"object","properties":{
+     "p": {"x-kubernetes-int-or-string": true, "anyOf": [{"type": "string"}, {"type": "integer"}]},
+     "q": {"type": "array", "items": {"type": "integer"}, "default": [1, 2]},
+     "r": {"type": "object", "properties": {"b": {"type": "integer"}, "a": {"type": "integer"}}, "default": {"b": 1, "a": 2}}}}}}}}]}}
+EOF
+  if k create -f "$O/c2-leg.json" >"$O/c2-leg-create.txt" 2>&1 && wait_established f320legs.f320.example.com; then LEG=1; log "rc16 created the legacy CRD with sibling defaults"
+  else LEG=0; log "rc16 refused the legacy CRD: $(tr '\n' ' ' <"$O/c2-leg-create.txt" | cut -c1-200)"; fi
   k get crd -o name >"$O/c2-crds-before.txt" 2>&1
   stop_srv; clean=$?
   [ $clean -eq 0 ] || log "rc16 stop was not clean"
@@ -208,6 +224,36 @@ if start_srv "$B16" "$W/c2" c2-rc16; then
     if [ $rc -ne 0 ] && echo "$out" | grep -qiE 'invalid|unprocessable|422'; then case_line newcrd_celallof_refused PASS "CEL inside allOf refused: $(echo "$out" | tr '\n' ' ' | cut -c1-200)"
     else case_line newcrd_celallof_refused FAIL "CEL inside allOf not refused (rc=$rc): $(echo "$out" | tr '\n' ' ' | cut -c1-160)"; fi
   else case_line newcrd_celallof_refused FAIL "server did not boot"; fi
+  # r3 (a): GET the kept legacy CRD, relabel only, PUT -> 200; a real default change -> 422
+  if [ "${LEG:-0}" = 1 ] && [ $booted = 1 ]; then
+    k get crd f320legs.f320.example.com -o json >"$O/c2-leg-get.json" 2>&1
+    jq '.metadata.labels = ((.metadata.labels // {}) + {"f320-relabel": "1"})' "$O/c2-leg-get.json" >"$O/c2-leg-relabel.json"
+    r1=0; o1=$(k replace -f "$O/c2-leg-relabel.json" 2>&1) || r1=$?
+    k get crd f320legs.f320.example.com -o json >"$O/c2-leg-get2.json" 2>&1
+    jq '.spec.versions[0].schema.openAPIV3Schema.properties.spec.properties.q.default = [1, 3]' "$O/c2-leg-get2.json" >"$O/c2-leg-default.json"
+    r2=0; o2=$(k replace -f "$O/c2-leg-default.json" 2>&1) || r2=$?
+    qd=$(k get crd f320legs.f320.example.com -o json 2>/dev/null | jq -c '.spec.versions[0].schema.openAPIV3Schema.properties.spec.properties.q.default')
+    lab=$(jq -r '.metadata.labels["f320-relabel"] // "-"' "$O/c2-leg-get2.json" 2>/dev/null)
+    why="relabel-only PUT rc=$r1 (label stored: $lab; $(tr '\n' ' ' <<<"$o1" | cut -c1-100)); default [1, 2] -> [1, 3] PUT rc=$r2 ($(tr '\n' ' ' <<<"$o2" | cut -c1-120)); stored q.default=$qd"
+    if [ $r1 = 0 ] && [ "$lab" = 1 ] && [ $r2 != 0 ] && grep -qiE 'invalid|unprocessable|422' <<<"$o2" && [ "$qd" = "[1,2]" ]; then case_line legacy_relabel_put_ok_default_change_refused PASS "$why"
+    else case_line legacy_relabel_put_ok_default_change_refused FAIL "$why (want relabel 200, default change 422 with [1,2] kept)"; fi
+  else case_line legacy_relabel_put_ok_default_change_refused FAIL "setup: rc16 legacy CRD missing (LEG=${LEG:-0}) or server did not boot"; fi
+  # r3 (b): a nested allOf branch with properties.metadata, on create and on a changed-version PUT: 422, nothing persisted
+  NESTMETA='{"type":"object","properties":{"spec":{"type":"object"}},"allOf":[{"allOf":[{"properties":{"metadata":{"properties":{"name":{"type":"string","maxLength":10}}}}}]}]}'
+  if [ $booted = 1 ]; then
+    jq -n --argjson sch "$NESTMETA" '{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition","metadata":{"name":"f320nms.f320.example.com"},"spec":{"group":"f320.example.com","scope":"Namespaced","names":{"plural":"f320nms","singular":"f320nm","kind":"F320Nm","listKind":"F320NmList"},"versions":[{"name":"v1","served":true,"storage":true,"schema":{"openAPIV3Schema":$sch}}]}}' >"$O/c2-nm.json"
+    c1=0; oc=$(k create -f "$O/c2-nm.json" 2>&1) || c1=$?
+    k get crd f320nms.f320.example.com >/dev/null 2>&1 && pc=persisted || pc=absent
+    crd_json f320nvs F320Nv "${SHAPE[plainios]}" | k create -f - >"$O/c2-nv-create.txt" 2>&1 || true
+    wait_established f320nvs.f320.example.com || true
+    k get crd f320nvs.f320.example.com -o json 2>/dev/null | jq --argjson sch "$NESTMETA" '.spec.versions += [{"name":"v2","served":true,"storage":false,"schema":{"openAPIV3Schema":$sch}}]' >"$O/c2-nv-put.json"
+    c2=0; op=$(k replace -f "$O/c2-nv-put.json" 2>&1) || c2=$?
+    nv=$(k get crd f320nvs.f320.example.com -o json 2>/dev/null | jq -c '[.spec.versions[].name]')
+    why="create rc=$c1 ($pc; $(tr '\n' ' ' <<<"$oc" | cut -c1-110)); PUT adding v2 rc=$c2 (versions now $nv; $(tr '\n' ' ' <<<"$op" | cut -c1-110))"
+    if [ $c1 != 0 ] && grep -qiE 'invalid|unprocessable|422' <<<"$oc" && [ $pc = absent ] && [ $c2 != 0 ] && grep -qiE 'invalid|unprocessable|422' <<<"$op" && [ "$nv" = '["v1"]' ]; then
+      case_line nested_allof_metadata_refused PASS "$why"
+    else case_line nested_allof_metadata_refused FAIL "$why (want 422 on both, nothing persisted)"; fi
+  else case_line nested_allof_metadata_refused FAIL "server did not boot"; fi
   [ $booted = 1 ] && stop_srv
 else
   case_line upgrade_boot_compat FAIL "rc16 server did not boot on a fresh data dir (setup)"
