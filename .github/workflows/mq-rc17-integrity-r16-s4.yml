@@ -1,0 +1,104 @@
+# Temporary verification branch. Only the 29 source-equivalent slices are candidates.
+name: MQ RC17 migration integrity slices 4-9
+on:
+  push:
+    branches: [t3/mq-rc17-integrity-r16-s4]
+permissions:
+  contents: read
+env:
+  CANDIDATE: 75adf0c20103a6f3f30f1e2a8642e3b6c9adecf4
+  BASE: e1c17461ade5e6e2266430032d1aba3a136b4556
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+jobs:
+  gate:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 205
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [slices1]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          fetch-depth: 0
+      - name: Verify revision and tree
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git rev-parse 'HEAD^{tree}')" = d59da9d01b2acf7eb18821eadc6cd3b3faf7df44
+          test "$(git rev-list --count "$BASE..HEAD")" = 29
+          git diff --check "$BASE" HEAD
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: clippy, rustfmt
+      - name: Protobuf compiler
+        run: |
+          if ! command -v protoc; then
+            sudo apt-get update -qq
+            sudo apt-get install -y protobuf-compiler
+          fi
+      - uses: taiki-e/install-action@v2
+        if: matrix.part != 'workspace' && matrix.part != 'lint'
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Workspace all targets
+        if: matrix.part == 'workspace'
+        run: cargo check --workspace --all-targets --locked
+      - name: Tier-1 lint and offline harness
+        if: matrix.part == 'lint'
+        env:
+          CI_CHECK_FMT: "1"
+          CI_TIER1_PART: lint
+        run: ./scripts/ci-tier1.sh
+      - name: Verify migration and snapshots
+        if: matrix.part == 'migration'
+        run: ./scripts/verify-crate.sh rustkube rk-raft-store-snapshot
+      - name: Verify server
+        if: matrix.part == 'server'
+        run: ./scripts/verify-crate.sh rustkube-server-single
+
+      - name: Build and test each intermediate slice
+        if: startsWith(matrix.part, 'slices')
+        env:
+          PART: ${{ matrix.part }}
+        run: |
+          set -euo pipefail
+          case "$PART" in
+            slices1) lo=4 hi=9 ;;
+            slices2) lo=10 hi=19 ;;
+            slices3) lo=20 hi=29 ;;
+            *) exit 2 ;;
+          esac
+          mapfile -t revs < <(git rev-list --reverse "$BASE..$CANDIDATE")
+          for ((i=lo; i<=hi; i++)); do
+            rev=${revs[i-1]}
+            git checkout --quiet --detach "$rev"
+            git log -1 --oneline
+            test "$(git rev-parse HEAD)" = "$rev"
+            mapfile -t crates < <(git diff --name-only HEAD^ HEAD -- crates/ | cut -d/ -f2 | sort -u)
+            flags=()
+            for pkg in "${crates[@]}"; do flags+=(-p "$pkg"); done
+            cargo fmt --all -- --check
+            cargo xtask ci-fast > "$RUNNER_TEMP/fast.log" 2>&1 || { tail -70 "$RUNNER_TEMP/fast.log"; exit 1; }
+            cargo check --locked --all-targets "${flags[@]}"
+            for pkg in "${crates[@]}"; do
+              case "$pkg" in
+                rustkube) filter='test(import_snapshot) | test(migrate::)' ;;
+                rk-raft-store-snapshot) filter='all()' ;;
+                rustkube-server-single) filter='test(restore) | test(store_recovery)' ;;
+                *) exit 1 ;;
+              esac
+              # Slice 4 locks the shared temp parent. Slice 5 isolates each test.
+              extra=()
+              if [[ "$i" == 4 && "$pkg" == rustkube ]]; then extra=(--test-threads=1); fi
+              cargo nextest run --locked -p "$pkg" "${extra[@]}" --no-fail-fast --no-tests=fail -E "$filter"
+            done
+            git diff --exit-code HEAD
+            echo "PASS $rev"
+          done
