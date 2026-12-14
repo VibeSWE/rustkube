@@ -1998,14 +1998,19 @@ async fn rc16fa_01_residual_flipped_last_frame_info() {
 /// cm-6 the segment's last frame) and a `SIGKILL`.
 #[derive(Clone, Copy, Debug)]
 enum R2Damage {
-    /// CRC field of the cm-5 and cm-6 frames (the last two frames, identities and payloads intact).
+    /// CRC field of the last two frames (cm-6's and the one before it; identities and payloads intact).
     LastTwoCrc,
-    /// CRC field of cm-4 and cm-5; cm-6 (acknowledged, CRC-valid) follows them.
+    /// CRC field of the two frames just before cm-6; cm-6 (acknowledged, CRC-valid) follows them.
     TwoCrcThenValid,
-    /// CRC field of cm-3..cm-6: a run of four damaged frames ending the written data.
+    /// CRC field of every frame from cm-3's to the end (>= 4 frames, interleaved non-cm frames included): a damaged
+    /// run ending the written data (selected by frame boundaries; wal-proof r5b).
     TrailingRunCrc,
     /// cm-6's frame torn mid-sector: zeroed from a non-512-aligned byte inside cm-6's value to the frame end.
     TornPartialSector,
+    /// Out-of-order sector landing with a PARTIAL PREFIX (coordinator 2026-12-14, suspected r6 shape): cm-6 carries a
+    /// 3 KiB value so its frame content spans >= 4 sectors; sector 2 of the frame keeps only its first 137 bytes (the
+    /// rest zero) while every later sector of the frame landed in full. A torn final append: must truncate.
+    TornOutOfOrderPartialPrefix,
     /// cm-6 carries 12 KiB of binaryData (client bytes). At a 4 KiB boundary inside that value sits a complete,
     /// CRC-valid frame image of the same epoch (seq/index one past cm-6's, the records of cm-5), as another WAL's
     /// frame copied into a value would be; cm-6's frame is then torn right after that image. A torn final append:
@@ -2031,6 +2036,7 @@ async fn rc16fa_01_r2_case(damage: R2Damage) {
     let store_dir = data_dir.join("store");
     let wal_dir = store_dir.join("wal");
     let embedded = matches!(damage, R2Damage::TornEmbeddedFrame | R2Damage::TornEmbeddedShape(_));
+    let big6 = matches!(damage, R2Damage::TornOutOfOrderPartialPrefix);
     let boot1 = SpawnedSingleNode::start(&bin, data_dir, "walr2-node").await;
     assert!(boot1.banner.contains("ready in"), "{}", boot1.banner);
     let kc_yaml = std::fs::read_to_string(data_dir.join("admin.kubeconfig")).unwrap();
@@ -2045,7 +2051,14 @@ async fn rc16fa_01_r2_case(damage: R2Damage) {
             &format!(
                 r#"{{"apiVersion":"v1","kind":"ConfigMap","metadata":{{"name":"walr2-cm-{i}","namespace":"default"}},"data":{{"k":"walr2-acked-{i}"}}{}}}"#,
                 // 12288 bytes of 'A' (base64 "QUFB" = "AAA")
-                if embedded && i == 6 { format!(r#","binaryData":{{"b":"{}"}}"#, "QUFB".repeat(4096)) } else { String::new() }
+                if embedded && i == 6 {
+                    format!(r#","binaryData":{{"b":"{}"}}"#, "QUFB".repeat(4096))
+                } else if big6 && i == 6 {
+                    // 3000 bytes of 'B' (base64 "QkJC" = "BBB"): non-zero content across several sectors
+                    format!(r#","binaryData":{{"p":"{}"}}"#, "QkJC".repeat(1000))
+                } else {
+                    String::new()
+                }
             ),
         )
         .await;
@@ -2086,30 +2099,46 @@ async fn rc16fa_01_r2_case(damage: R2Damage) {
     };
     let pos: Vec<usize> = (1..=6).map(idx).collect();
     assert_eq!(pos[5], frames.len() - 1, "cm-6 is the newest segment's last frame (frames {})", frames.len());
-    let crc = |img: &mut Vec<u8>, i: usize| {
-        let (o, _) = frames[pos[i - 1]];
+    // Damage is selected by FRAME BOUNDARIES, not by consecutive cm indices: other writes (leases, events) may
+    // interleave frames between the cms (wal-proof r4 run 49253591226 saw cm frames [143..146, 150, 151]), so the
+    // damaged run is the frames themselves. cm-6 is always the newest segment's last frame (asserted above).
+    let crc_frame = |img: &mut Vec<u8>, f: usize| {
+        let (o, _) = frames[f];
         img[o + 44] ^= 0xff; // crc32c field (frame header bytes 44..48)
     };
+    let (n, p6) = (frames.len(), pos[5]);
+    assert!(p6 >= 3, "at least 3 frames before cm-6 (frames {n}, cm frames {pos:?})");
     let (damaged, refuse): (Vec<usize>, bool) = match damage {
-        R2Damage::LastTwoCrc => (vec![5, 6], true),
-        R2Damage::TwoCrcThenValid => (vec![4, 5], true),
-        R2Damage::TrailingRunCrc => (vec![3, 4, 5, 6], true),
-        R2Damage::CrcThenSeqFlip => (vec![5, 6], true),
-        R2Damage::TornPartialSector | R2Damage::TornEmbeddedFrame | R2Damage::TornEmbeddedShape(_) => (vec![6], false),
+        // the last two frames
+        R2Damage::LastTwoCrc => (vec![n - 2, n - 1], true),
+        // the two frames just before the (valid, acknowledged) last frame cm-6
+        R2Damage::TwoCrcThenValid => (vec![p6 - 2, p6 - 1], true),
+        // every frame from cm-3's frame to the end (at least the 4 cm frames, plus any interleaved ones)
+        R2Damage::TrailingRunCrc => ((pos[2]..n).collect(), true),
+        // CRC of the frame before cm-6, then a seq flip in cm-6
+        R2Damage::CrcThenSeqFlip => (vec![p6 - 1, p6], true),
+        R2Damage::TornPartialSector
+        | R2Damage::TornOutOfOrderPartialPrefix
+        | R2Damage::TornEmbeddedFrame
+        | R2Damage::TornEmbeddedShape(_) => (vec![p6], false),
     };
-    for w in damaged.windows(2) {
-        assert_eq!(pos[w[1] - 1], pos[w[0] - 1] + 1, "damaged cms are adjacent frames: {pos:?}");
-    }
+    let carries = |f: usize| -> String {
+        (1..=6).filter(|&i| pos[i - 1] == f).map(|i| format!("cm-{i}")).collect::<Vec<_>>().join(",")
+    };
+    println!(
+        "R2 {damage:?}: damaged frames {damaged:?} of {n} (cms there: {:?}; cm frames {pos:?})",
+        damaged.iter().map(|&f| carries(f)).collect::<Vec<_>>()
+    );
     if matches!(damage, R2Damage::CrcThenSeqFlip) {
-        crc(&mut img, 5);
+        crc_frame(&mut img, p6 - 1);
         let (o6, _) = frames[pos[5]];
         let seq_before = u64::from_le_bytes(img[o6 + 16..o6 + 24].try_into().unwrap());
         img[o6 + 16] ^= 0x01; // bit 0 of cm-6's seq
         let seq_after = u64::from_le_bytes(img[o6 + 16..o6 + 24].try_into().unwrap());
-        println!("R2-2: cm-5 CRC damaged; cm-6 seq {seq_before} -> {seq_after}");
+        println!("R2-2: CRC of the frame before cm-6 damaged; cm-6 seq {seq_before} -> {seq_after}");
     } else if refuse {
-        for &i in &damaged {
-            crc(&mut img, i);
+        for &f in &damaged {
+            crc_frame(&mut img, f);
         }
     } else if embedded {
         let (o, l) = frames[pos[5]];
@@ -2151,6 +2180,18 @@ async fn rc16fa_01_r2_case(damage: R2Damage) {
             q + BLOCK,
             o + l
         );
+    } else if big6 {
+        const SECTOR: usize = 512;
+        let (o, l) = frames[pos[5]];
+        let content_end = o + img[o..o + l].iter().rposition(|&b| b != 0).expect("cm-6 frame content") + 1;
+        assert!(content_end > o + 4 * SECTOR, "cm-6 content spans past sector 3 (frame {o} len {l}, content end {content_end})");
+        let (s2, keep) = (o + 2 * SECTOR, 137);
+        let later_nonzero = img[s2 + SECTOR..content_end].iter().filter(|&&b| b != 0).count();
+        img[s2 + keep..s2 + SECTOR].fill(0);
+        println!(
+            "R5b out-of-order partial prefix: cm-6 frame {o} len {l} content end {content_end}; sector 2 ({s2}..{}) keeps {keep} bytes, zero after; {later_nonzero} non-zero bytes in the later (landed) sectors",
+            s2 + SECTOR
+        );
     } else {
         let (o, l) = frames[pos[5]];
         let needle = b"walr2-acked-6";
@@ -2163,7 +2204,7 @@ async fn rc16fa_01_r2_case(damage: R2Damage) {
         println!("R2 torn: frame {o} len {l}, zeroed from {from} (sector offset {})", from % 512);
     }
     std::fs::write(&seg_path, &img).unwrap();
-    let first = frames[pos[damaged[0] - 1]].0;
+    let first = frames[damaged[0]].0;
     if refuse {
         let tree_before = snapshot_tree_sha256(&store_dir);
         let mut child = std::process::Command::new(&bin)
@@ -2196,7 +2237,7 @@ async fn rc16fa_01_r2_case(damage: R2Damage) {
                 let _ignored = child.kill();
                 let out = child.wait_with_output().unwrap();
                 panic!(
-                    "server kept running over {damage:?} (damaged cms {damaged:?})\nstdout:\n{}\nstderr:\n{}",
+                    "server kept running over {damage:?} (damaged frames {damaged:?})\nstdout:\n{}\nstderr:\n{}",
                     String::from_utf8_lossy(&out.stdout),
                     String::from_utf8_lossy(&out.stderr)
                 );
@@ -2208,7 +2249,7 @@ async fn rc16fa_01_r2_case(damage: R2Damage) {
         let stderr = String::from_utf8_lossy(&out.stderr);
         let seg_name = format!("seg-{slot:04}.wal");
         println!(
-            "R2 {damage:?}: damaged cms {damaged:?} first frame offset {first}; exit {status}; corrupt line: {}",
+            "R2 {damage:?}: damaged frames {damaged:?} first frame offset {first}; exit {status}; corrupt line: {}",
             stderr.lines().find(|l| l.contains("rk-wal corrupt")).unwrap_or("none")
         );
         assert!(!status.success(), "startup must fail over {damage:?}\nstdout:\n{stdout}\nstderr:\n{stderr}");
@@ -2260,6 +2301,12 @@ async fn rc16fa_01_r2_damaged_trailing_run_refuses() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rc16fa_01_r2_torn_partial_sector_truncates() {
     rc16fa_01_r2_case(R2Damage::TornPartialSector).await;
+}
+
+/// wal-proof r5b (verification only): out-of-order sector landing with a partial prefix in the final frame.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc16fa_01_r5b_out_of_order_partial_prefix_sector_truncates() {
+    rc16fa_01_r2_case(R2Damage::TornOutOfOrderPartialPrefix).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
