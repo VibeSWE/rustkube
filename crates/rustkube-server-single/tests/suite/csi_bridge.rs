@@ -3153,8 +3153,7 @@ async fn csi_bridge_never_hands_out_a_lost_target_before_it_is_verified() {
         rpb.mock
             .publish_requests()
             .iter()
-            .filter(|r| r.volume_id == "h-rj")
-            .last()
+            .rfind(|r| r.volume_id == "h-rj")
             .and_then(|r| r.secrets.get("token").cloned()),
         Some("v2".to_owned())
     );
