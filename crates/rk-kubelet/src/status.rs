@@ -110,6 +110,10 @@ pub struct ContainerView {
     /// the runtime no longer holds, or kept for the same container adopted
     /// with no older incarnation — rendered verbatim.
     pub last_state_carried: Option<v1::ContainerStateTerminated>,
+    /// F-330: `current` is a lost running attempt whose restart the
+    /// published `restartCount` already counted (upstream
+    /// `kubelet_pods.go:2660-2676`): reported as `attempt + 1`.
+    pub restart_counted: bool,
     /// The pod's runtime handler binds read-only mounts recursively
     /// ([`crate::runtime::PodRuntime::supports_recursive_read_only_for_handler`]):
     /// resolves `volumeMounts[].recursiveReadOnly` of the status
@@ -667,7 +671,8 @@ fn container_status_inner(
     match &v.current {
         None => return missing_container_status(st, v, default_waiting, regular_init, prev),
         Some(c) => {
-            st.restart_count = i32::try_from(c.attempt).unwrap_or(i32::MAX);
+            let attempt = c.attempt.saturating_add(u32::from(v.restart_counted));
+            st.restart_count = i32::try_from(attempt).unwrap_or(i32::MAX);
             st.container_id = format!("{CONTAINER_ID_PREFIX}{}", c.id);
             match c.state {
                 ContainerRunState::Running => {
@@ -1396,9 +1401,11 @@ fn same_view(a: &ContainerView, b: &ContainerView) -> bool {
         previous_message,
         current_carried,
         last_state_carried,
+        restart_counted,
         supports_recursive_read_only,
     } = a;
     *sidecar == b.sidecar
+        && *restart_counted == b.restart_counted
         && *supports_recursive_read_only == b.supports_recursive_read_only
         && *started == b.started
         && *ready == b.ready
