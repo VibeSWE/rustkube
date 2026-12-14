@@ -85,16 +85,20 @@ jobs:
         with:
           name: rk-csrvap-${{ matrix.side }}
           path: dl
-      - name: Stage bytes + multicall aliases
+      - uses: actions/download-artifact@v4
+        with:
+          name: rk-csrvap-neg
+          path: dl16
+      - name: Stage bytes + multicall aliases (+ the rc16 bytes for the stored-request writer)
         run: |
           set -euo pipefail
-          (cd dl && sha256sum -c SHA256SUMS)
-          sudo install -d -m 0755 /opt/rkcsr/bin; sudo install -m 0755 dl/rustkube /opt/rkcsr/bin/
-          for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do sudo ln -sfn rustkube /opt/rkcsr/bin/$a; done
+          (cd dl && sha256sum -c SHA256SUMS); (cd dl16 && sha256sum -c SHA256SUMS)
+          for p in bin:dl bin16:dl16; do b="/opt/rkcsr/${p%%:*}"; sudo install -d -m 0755 "$b"; sudo install -m 0755 "${p#*:}/rustkube" "$b/"
+            for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do sudo ln -sfn rustkube "$b/$a"; done; done
       - name: CSR/VAP proof (root)
         run: |
           set +e -uo pipefail
-          sudo bash wf/.github/csr-vap-proof/proof.sh /opt/rkcsr/bin ${{ matrix.side }} "$PWD/out"
+          sudo bash wf/.github/csr-vap-proof/proof.sh /opt/rkcsr/bin ${{ matrix.side }} "$PWD/out" /opt/rkcsr/bin16
           rc=$?; sudo chown -R "$(id -u)" out 2>/dev/null
           { echo "### ${{ matrix.side }} rc=$rc"; cat out/cases.txt 2>/dev/null; } >> "$GITHUB_STEP_SUMMARY"
           exit $rc

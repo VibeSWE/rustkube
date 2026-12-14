@@ -37,9 +37,20 @@
 #                       signed, issued subject = Go's signer bytes. Every response + issued subject in evidence.txt.
 #   nv_r9_vap_bigcrd_controller_responsive  a policy on a 6000-property CRD (5000 spec + 1000 status) type checks
 #                       while a clean policy still gets its status within 10 s and /readyz stays 200 under 2 s.
+# r9 coordinator additions (head 10d77d97a):
+#   nv_csr_r9_malformed_new_csr_422  a NEW request with a Go-rejected subject -> exactly 422, not stored
+#   nv_csr_r9_numericstring_cn_o_signs  CN/O NumericString -> signed, issued subject = Go's signer bytes (O, CN Printable)
+#   nv_csr_r9_vap_over_budget_deterministic_warning_others_reconcile  a policy over the 500k type-check work budget
+#                       writes exactly one limit warning, byte-identical across two generations; a policy created
+#                       afterwards is observed within 10 s
+#   st_csr_r9_malformed_stored_approved_never_signed_no_hotloop  rc16 bytes (the 4th arg) store + approve a request with
+#                       a Go-rejected subject; the side's binary starts on that data dir: 75 s with no certificate, no
+#                       Failed, and certificate-controller re-reads (audit log) backing off from 200 ms, never > 10 in 10 s
+#   ha_csr_r9_ha_takeover_rewrites_no_status  SIGKILL the Raft leader: 25 s after the new leader, every CSR and VAP keeps
+#                       its resourceVersion and status (any rewrite fails)
 # Cases that cannot be shown on a release binary are INFO with the reason.
 set -Euo pipefail
-B=$1; SIDE=$2; O=$3
+B=$1; SIDE=$2; O=$3; B16=${4:-$1}   # <rc16-bin-dir>: the writer of the stored malformed request (st case)
 mkdir -p "$O"; : >"$O/cases.txt"; : >"$O/evidence.txt"
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/proof.log" >&2; }
 case_line() { echo "CASE $1 $2 ${*:3}" | tee -a "$O/cases.txt"; }
@@ -627,6 +638,146 @@ print("OK" if ok else "BAD", f"n={len(ts)} codes={codes} p50={q(0.5):.0f}ms p99=
   case_line "${P}_r9_vap_bigcrd_controller_responsive" "$res" "${why[*]:+${why[*]}; }clean VAP status latency: baseline ${base} ms, during big check ${cb} ms, after 3 more big gens ${cc} ms (limit 10000); /readyz ${rz#* }; big CRD 6000 props served in ${served} ms; rk9-big observed after ${bigms} ms ($nw)"
 }
 
+# ---------------------------------------------------------------- r9 coordinator additions (2026-12-14, r9 head 10d77d97a)
+csr_post() { # dir name csr-file -> HTTP code of a raw create (response in dir/name.resp); needs dir/{ca,crt,key}.pem + $SRVU
+  python3 -Ic 'import json,sys,base64; print(json.dumps({"apiVersion":"certificates.k8s.io/v1","kind":"CertificateSigningRequest","metadata":{"name":sys.argv[1]},"spec":{"request":base64.b64encode(open(sys.argv[2],"rb").read()).decode(),"signerName":"kubernetes.io/kube-apiserver-client","usages":["client auth","digital signature"]}}))' "$2" "$3" >"$1/$2.json"
+  curl -sS -o "$1/$2.resp" -w '%{http_code}' --cacert "$1/ca.pem" --cert "$1/crt.pem" --key "$1/key.pem" \
+    -H 'Content-Type: application/json' --data-binary @"$1/$2.json" "$SRVU/apis/certificates.k8s.io/v1/certificatesigningrequests" 2>>"$O/proof.log"; }
+subj_match() { # issued-subject-hex expected-hex -> BYTES_GO|BYTES_DIFF (compares the RDNSequence contents)
+  python3 -I - "$1" "$2" <<'PY'
+import sys
+def inner(h):
+    b = bytes.fromhex(h or "")
+    if len(b) < 2: return b
+    n = b[1]; o = 2
+    if n & 0x80: k = n & 0x7f; n = int.from_bytes(b[2:2 + k], "big"); o = 2 + k
+    return b[o:o + n]
+g, e = sys.argv[1], sys.argv[2]
+print("BYTES_GO" if g and (g == e or inner(g) == inner(e)) else "BYTES_DIFF")
+PY
+}
+csr_r9_coord() { # prefix: malformed NEW CSR -> 422 exactly; NumericString CN + O -> signed with Go's signer bytes
+  local P=$1 d=$R/$1/csr9c SRVU code; mkdir -p "$d"; SRVU=$(admin_creds "$KC" "$d")
+  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$d/k.pem" 2>/dev/null
+  # (1) a Go-rejected subject (PrintableString with '@'/'*' in postalCode) on a NEW request: 422 Invalid, never stored
+  py mkcsr "$d/k.pem" "$(py name CN:13:616c696365 postalCode:13:6f75402a78)" "$d/new-bad.csr" 2>>"$O/proof.log"
+  code=$(csr_post "$d" rk9c-new-bad "$d/new-bad.csr")
+  local stored; stored=$(k get csr rk9c-new-bad -o name 2>/dev/null || echo none)
+  echo "HTTP $code: $(head -c 400 "$d/rk9c-new-bad.resp"); stored: $stored" | ev "$P r9 malformed NEW CSR"
+  [ "$code" = 422 ] && [ "$stored" = none ] && case_line "${P}_csr_r9_malformed_new_csr_422" PASS "Go-rejected postalCode PrintableString 'ou@*x' on create -> 422 ($(python3 -Ic 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("reason"), "-", (d.get("message") or "")[:160])' "$d/rk9c-new-bad.resp" 2>/dev/null)), not stored" \
+    || case_line "${P}_csr_r9_malformed_new_csr_422" FAIL "Go-rejected postalCode on create -> HTTP $code (want 422), stored: $stored; $(head -c 200 "$d/rk9c-new-bad.resp")"
+  [ "$stored" = none ] || { k certificate deny rk9c-new-bad >/dev/null 2>&1; k delete csr rk9c-new-bad >/dev/null 2>&1; }
+  # (2) NumericString CN "12345" + O "678 90": Go accepts; Go's signer writes O then CN as PrintableString
+  local n=rk9c-numeric exp got m gc='' t0
+  py mkcsr "$d/k.pem" "$(py name CN:12:3132333435 O:12:363738203930)" "$d/num.csr" 2>>"$O/proof.log"
+  code=$(csr_post "$d" "$n" "$d/num.csr"); exp=$(py name O:13:363738203930 CN:13:3132333435)
+  if [ "${code:0:1}" = 2 ]; then
+    k certificate approve "$n" >>"$O/proof.log" 2>&1; t0=$SECONDS
+    while [ $((SECONDS - t0)) -lt 30 ]; do gc=$(k get csr "$n" -o 'jsonpath={.status.certificate}' 2>/dev/null); [ -n "$gc" ] && break; sleep 1; done
+  fi
+  if [ -n "$gc" ]; then base64 -d <<<"$gc" >"$d/num.crt" 2>/dev/null
+    got=$(py inspect "$d/num.crt" 2>/dev/null | python3 -Ic 'import json,sys; print(json.load(sys.stdin)["subject_hex"])' 2>/dev/null); m=$(subj_match "$got" "$exp")
+  fi
+  echo "create HTTP $code; issued subject ${got:-none}; expected (Go signer) $exp -> ${m:-unsigned}" | ev "$P r9 NumericString CN/O"
+  [ "${m:-}" = BYTES_GO ] && case_line "${P}_csr_r9_numericstring_cn_o_signs" PASS "CN/O NumericString '12345'/'678 90': create $code, signed, issued subject = Go's signer bytes (O, CN as PrintableString)" \
+    || case_line "${P}_csr_r9_numericstring_cn_o_signs" FAIL "CN/O NumericString: create $code, certificate $([ -n "$gc" ] && echo issued || echo 'not issued in 30 s'), subject ${m:-n/a} (issued ${got:-none} vs Go $exp)"
+}
+
+tc_of() { k get validatingadmissionpolicy "$1" -o json 2>/dev/null | python3 -Ic 'import json,sys; v=json.load(sys.stdin); print(json.dumps((v.get("status") or {}).get("typeChecking"), sort_keys=True))' 2>/dev/null || echo "?"; }
+vap_r9_budget() { # prefix: an over-budget policy writes a deterministic limit warning; later policies still reconcile
+  local P=$1 d=$R/$1/vap9b; mkdir -p "$d"
+  # 40 validations x ~1.5 kB checked against 15 built-in kinds = ~900k expression units (budget 500k)
+  python3 -Ic '
+import json
+lit = "a" * 1480
+v = [{"expression": f"object.metadata.name != \x27{i:02d}{lit}\x27"} for i in range(40)]
+core = ["pods", "services", "configmaps", "secrets", "serviceaccounts", "endpoints", "persistentvolumeclaims", "replicationcontrollers", "limitranges", "resourcequotas"]
+apps = ["deployments", "statefulsets", "daemonsets", "replicasets", "controllerrevisions"]
+print(json.dumps({"apiVersion": "admissionregistration.k8s.io/v1", "kind": "ValidatingAdmissionPolicy", "metadata": {"name": "rk9-budget"},
+  "spec": {"failurePolicy": "Fail", "matchConstraints": {"resourceRules": [
+    {"apiGroups": [""], "apiVersions": ["v1"], "resources": core, "operations": ["CREATE"]},
+    {"apiGroups": ["apps"], "apiVersions": ["v1"], "resources": apps, "operations": ["CREATE"]}]}, "validations": v}}))' >"$d/budget.json"
+  local out g1 tc1 tc2 tc3 ms1 ms2 cl; out=$(k create -f "$d/budget.json" 2>&1); log "$P rk9-budget ($(wc -c <"$d/budget.json") B): $out"
+  ms1=$(vap_obs_ms rk9-budget 120); tc1=$(tc_of rk9-budget)
+  # a second generation with the same expressions (failurePolicy Fail -> Ignore): the result must be byte-identical
+  k patch validatingadmissionpolicy rk9-budget --type=merge -p '{"spec":{"failurePolicy":"Ignore"}}' >>"$O/proof.log" 2>&1
+  ms2=$(vap_obs_ms rk9-budget 120); tc2=$(tc_of rk9-budget); g1=$(gen_obs rk9-budget)
+  # a policy created afterwards still gets its status (the controller moved on)
+  mk_clean_vap rk9-after-budget; cl=$(vap_obs_ms rk9-after-budget 30); tc3=$(tc_of rk9-after-budget)
+  { echo "gen1 obs after ${ms1} ms: $tc1"; echo "gen2 obs after ${ms2} ms (gen/obs $g1): $tc2"; echo "rk9-after-budget obs after ${cl} ms: $tc3"; } | cut -c1-3000 | ev "$P r9 over-budget policy"
+  local nb; nb=$(python3 -Ic 'import json,sys
+t = json.loads(sys.argv[1]) if sys.argv[1] not in ("?", "null") else None
+w = (t or {}).get("expressionWarnings") or []
+lim = [x for x in w if "work limit" in (x.get("warning") or "")]
+print(len(w), len(lim), lim[0]["fieldRef"] if lim else "-")' "$tc1" 2>/dev/null || echo "0 0 -")
+  local wb; wb="rk9-budget (40 x 1.5 kB expressions x 15 kinds): gen1 observed in ${ms1} ms, gen2 in ${ms2} ms; warnings/limit warnings/at: $nb; gen1 == gen2 typeChecking: $([ "$tc1" = "$tc2" ] && echo yes || echo NO); clean policy created afterwards observed in ${cl} ms (typeChecking $tc3)"
+  if [ "$ms1" != timeout ] && [ "$ms2" != timeout ] && [ "$tc1" = "$tc2" ] && [ "$(echo "$nb" | cut -d' ' -f2)" = 1 ] && [ "$cl" != timeout ] && [ "$cl" -le 10000 ]; then
+    case_line "${P}_csr_r9_vap_over_budget_deterministic_warning_others_reconcile" PASS "$wb; warning: $(python3 -Ic 'import json,sys; w=[x for x in (json.loads(sys.argv[1]).get("expressionWarnings") or []) if "work limit" in x.get("warning","")]; print(w[0]["warning"].strip()[:160])' "$tc1" 2>/dev/null)"
+  else case_line "${P}_csr_r9_vap_over_budget_deterministic_warning_others_reconcile" FAIL "$wb (want exactly one limit warning, identical across both generations, the later policy observed within 10 s)"; fi
+}
+
+status_snap() { # -> JSON {kind/name: [resourceVersion, status]} of every CSR and ValidatingAdmissionPolicy
+  { k get csr -o json 2>/dev/null || echo '{"items":[]}'; echo; k get validatingadmissionpolicy -o json 2>/dev/null || echo '{"items":[]}'; } | python3 -Ic '
+import json, sys
+dec, txt, i, out = json.JSONDecoder(), sys.stdin.read(), 0, {}
+while i < len(txt):
+    while i < len(txt) and txt[i].isspace(): i += 1
+    if i >= len(txt): break
+    d, i = dec.raw_decode(txt, i)
+    for o in d.get("items") or []:
+        m = o.get("metadata") or {}
+        kind, name = o.get("kind", "?"), m.get("name")
+        out[kind + "/" + str(name)] = [m.get("resourceVersion"), json.dumps(o.get("status"), sort_keys=True)]
+print(json.dumps(out, sort_keys=True))'; }
+snap_diff() { # before after -> "<n objects> <changed names...>"
+  python3 -Ic '
+import json, sys
+a, b = json.loads(sys.argv[1] or "{}"), json.loads(sys.argv[2] or "{}")
+ch = [k for k in sorted(a) if k in b and a[k] != b[k]]
+def one(k):
+    return k + "(rv " + str(a[k][0]) + "->" + str(b[k][0]) + (",status" if a[k][1] != b[k][1] else "") + ")"
+print(len(a), " ".join(one(k) for k in ch) or "-")' "$1" "$2"; }
+
+st_case() { # rc16 stores an approved request with a subject Go refuses; the fix starts on that data: never signed, no Failed, backoff
+  local P=st d=$R/st; mkdir -p "$d/c"; local SRVU KCS=$d/admin.kubeconfig
+  "$B16/rustkube-server-single" server --single-node --fake-runtime --no-metrics --no-proxy --bind-addr 127.0.0.1:6446 \
+    --advertise-host 127.0.0.1 --node-name rkcsr-st --data-dir "$d/data" --kubeconfig "$KCS" >"$O/st-rc16.log" 2>&1 & local p16=$!; PIDS+=("$p16")
+  if ! wait_ready "$KCS" "$p16"; then case_line st_csr_r9_malformed_stored_approved_never_signed_no_hotloop FAIL "harness: the rc16 writer server never ready"; kill -9 "$p16" 2>/dev/null; return; fi
+  KC=$KCS; SRVU=$(admin_creds "$KC" "$d/c")
+  openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$d/c/k.pem" 2>/dev/null
+  py mkcsr "$d/c/k.pem" "$(py name CN:13:616c696365 postalCode:13:6f75402a78)" "$d/c/bad.csr" 2>>"$O/proof.log"
+  local code; code=$(csr_post "$d/c" rk9-stored "$d/c/bad.csr"); k certificate approve rk9-stored >>"$O/proof.log" 2>&1; sleep 5
+  local pre; pre=$(k get csr rk9-stored -o 'jsonpath={.metadata.resourceVersion} cert={.status.certificate} conds={range .status.conditions[*]}{.type}{","}{end}' 2>&1 | cut -c1-200)
+  echo "rc16 create HTTP $code ($(head -c 200 "$d/c/rk9-stored.resp")); after approve: $pre" | ev "st rc16 wrote the malformed request"
+  kill -TERM "$p16" 2>/dev/null; for _ in $(seq 1 30); do kill -0 "$p16" 2>/dev/null || break; sleep 1; done; kill -9 "$p16" 2>/dev/null; wait "$p16" 2>/dev/null
+  if [ "${code:0:1}" != 2 ] || [[ "$pre" != *Approved* ]]; then case_line st_csr_r9_malformed_stored_approved_never_signed_no_hotloop FAIL "harness: rc16 did not store an approved malformed request (create $code; $pre)"; return; fi
+  local AUD=$O/st-audit.jsonl
+  "$B/rustkube-server-single" server --single-node --fake-runtime --no-metrics --no-proxy --bind-addr 127.0.0.1:6446 \
+    --advertise-host 127.0.0.1 --node-name rkcsr-st --data-dir "$d/data" --kubeconfig "$KCS" --audit-log "$AUD" >"$O/st-rk.log" 2>&1 & local ps=$!; PIDS+=("$ps")
+  if ! wait_ready "$KCS" "$ps"; then case_line st_csr_r9_malformed_stored_approved_never_signed_no_hotloop FAIL "the side's server did not start on the rc16 data dir: $(tail -3 "$O/st-rk.log" | tr '\n' ' ' | cut -c1-300)"; kill -9 "$ps" 2>/dev/null; return; fi
+  local t0 c0 c1; t0=$(now_ms); c0=$(awk '{print $14 + $15}' "/proc/$ps/stat" 2>/dev/null || echo 0)
+  sleep 75
+  local t1; t1=$(now_ms); c1=$(awk '{print $14 + $15}' "/proc/$ps/stat" 2>/dev/null || echo 0)
+  local post; post=$(k get csr rk9-stored -o 'jsonpath=rv={.metadata.resourceVersion} cert={.status.certificate} conds={range .status.conditions[*]}{.type}{","}{end}' 2>&1 | cut -c1-200)
+  local ctl; ctl=$(py ctrlcsr "$AUD" rk9-stored "$t0" "$t1"); echo "$ctl" | ev "st certificate-controller requests on rk9-stored (75 s)"
+  local an; an=$(python3 -Ic '
+import json, sys
+c = json.loads(sys.argv[1]); g = c["get_ms"]; gaps = [b - a for a, b in zip(g, g[1:])]
+hot = any(sum(1 for t in g if s <= t < s + 10000) > 10 for s in g)
+grows = len(gaps) >= 2 and max(gaps) >= 4 * max(1, min(gaps[:2]))
+print("HOT" if hot else ("BACKOFF" if grows else ("FEW" if len(g) < 3 else "FLAT")), len(g), gaps[:14], sum(len(v) for v in c["status_ms"].values()))' "$ctl")
+  local cpu=$(( (c1 - c0) )) hz; hz=$(getconf CLK_TCK 2>/dev/null || echo 100)
+  local cpus; cpus=$(python3 -Ic 'import sys; print(round(int(sys.argv[1]) / int(sys.argv[2]), 2))' "$cpu" "$hz")
+  local ws; ws="rc16 stored approved rk9-stored (postalCode PrintableString 'ou@*x', create $code); on this side for 75 s: $post; controller GETs/gaps ms/status writes: ${an#* }; server CPU ${cpus} s; log lines naming it: $(grep -c rk9-stored "$O/st-rk.log")"
+  local cl=${post#*cert=}; cl=${cl%% conds=*}
+  if [ -n "$cl" ] || [[ "$post" == *Failed* ]] || [ "${an%% *}" = HOT ] || [ "${an%% *}" = FLAT ]; then
+    case_line st_csr_r9_malformed_stored_approved_never_signed_no_hotloop FAIL "$ws (want no certificate, no Failed, retries backing off from 200 ms, never a hot loop)"
+  elif [ "${an%% *}" = BACKOFF ] || { [ "${an%% *}" = FEW ] && python3 -Ic 'import sys; sys.exit(0 if float(sys.argv[1]) < 10 else 1)' "$cpus"; }; then
+    case_line st_csr_r9_malformed_stored_approved_never_signed_no_hotloop PASS "$ws"
+  else case_line st_csr_r9_malformed_stored_approved_never_signed_no_hotloop FAIL "$ws"; fi
+  kill -TERM "$ps" 2>/dev/null; for _ in $(seq 1 30); do kill -0 "$ps" 2>/dev/null || break; sleep 1; done; kill -9 "$ps" 2>/dev/null; wait "$ps" 2>/dev/null
+}
+
 # ================================================================ standalone
 log "[1] standalone"
 mkdir -p "$R/sa"; KC=$R/sa/admin.kubeconfig
@@ -660,14 +811,21 @@ if wait_ready "$KC" "$NV_PID"; then
   csr_r8_cases nv
   csr_r9_malformed nv
   vap_r9_bigcrd nv
+  csr_r9_coord nv
+  vap_r9_budget nv
 else
   log "nv server never ready"; tail -40 "$O/nv-rk.log" >&2
   for c in vap_typecheck_builtin_warning vap_typecheck_crd_warning vap_typecheck_message_expression_warning vap_typecheck_clean_empty \
     vap_typecheck_unresolved_empty vap_recheck_once_per_generation csr_numeric_mapped_ip_issued csr_raw_go_subject_issued \
-    r9_csr_malformed_postalcode_match_go r9_csr_malformed_ou_match_go r9_csr_malformed_postalcode_and_ou_match_go r9_vap_bigcrd_controller_responsive; do
+    r9_csr_malformed_postalcode_match_go r9_csr_malformed_ou_match_go r9_csr_malformed_postalcode_and_ou_match_go r9_vap_bigcrd_controller_responsive \
+    csr_r9_malformed_new_csr_422 csr_r9_numericstring_cn_o_signs csr_r9_vap_over_budget_deterministic_warning_others_reconcile; do
     case_line "nv_$c" FAIL "harness: nv server never ready"; done
 fi
 kill -TERM "$NV_PID" 2>/dev/null; for _ in $(seq 1 30); do kill -0 "$NV_PID" 2>/dev/null || break; sleep 1; done; kill -9 "$NV_PID" 2>/dev/null; wait "$NV_PID" 2>/dev/null
+
+# ================================================================ standalone: request stored by rc16, read by this side
+log "[1c] a malformed approved request stored by rc16 ($(sha256sum "$B16/rustkube" | cut -c1-16)), then this side's server on that data dir"
+st_case
 
 # ================================================================ 3-voter HA
 log "[2] 3-voter HA"
@@ -738,12 +896,17 @@ if [ -n "$HA_OK" ] && [ -n "$LEADER" ]; then
 
   # (2b) leader SIGKILL
   N=rk-vap-ha; before=$(kcm_holder)
+  SNAP_PRE=$(status_snap); echo "$SNAP_PRE" | ev "ha CSR/VAP rv+status before the leader kill"
   log "ha (2b) SIGKILL Raft leader voter-$LEADER (pid ${VPID[$LEADER]}); kcm lease holder before=$before"
   kill -9 "${VPID[$LEADER]}"; wait "${VPID[$LEADER]}" 2>/dev/null
   SURV=(); for i in 1 2 3; do [ "$i" != "$LEADER" ] && SURV+=("$i"); done
   if NEWL=$(find_leader 60 "${SURV[@]}"); then
     KC=${VKC[$NEWL]}
     log "ha new Raft leader voter-$NEWL"
+    sleep 25; SNAP_POST=$(status_snap); echo "$SNAP_POST" | ev "ha CSR/VAP rv+status 25 s after the new leader"
+    SD=$(snap_diff "$SNAP_PRE" "$SNAP_POST")
+    if [ "${SD%% *}" -gt 0 ] 2>/dev/null && [ "${SD#* }" = - ]; then case_line ha_csr_r9_ha_takeover_rewrites_no_status PASS "leader voter-$LEADER killed, new leader voter-$NEWL: ${SD%% *} CSRs/VAPs, none rewritten (resourceVersion and status unchanged 25 s after the takeover)"
+    else case_line ha_csr_r9_ha_takeover_rewrites_no_status FAIL "leader voter-$LEADER killed, new leader voter-$NEWL: of ${SD%% *} CSRs/VAPs rewritten: ${SD#* }"; fi
     g1=$(gen_obs "$N" | cut -d' ' -f1); g2=$(set_expr "$N" "object.metadata.name != 'rk-vap-x3'")
     if [ -z "$g2" ] || [ "$g2" = "$g1" ]; then case_line ha_vap_observed_generation_after_leader_kill FAIL "edit after failover: generation did not advance ($g1 -> ${g2:-patch failed})"
     elif r=$(wait_obs "$N" 120); then case_line ha_vap_observed_generation_after_leader_kill PASS "leader voter-$LEADER killed, new leader voter-$NEWL; gen $g2 observed in ${r##* }s (kcm lease $before -> $(kcm_holder))"
@@ -751,10 +914,11 @@ if [ -n "$HA_OK" ] && [ -n "$LEADER" ]; then
     k get validatingadmissionpolicy "$N" -o yaml 2>&1 | ev "ha vap after failover edit"
   else
     case_line ha_vap_observed_generation_after_leader_kill FAIL "harness: no new Raft leader among voters ${SURV[*]} within 60 s"
+    case_line ha_csr_r9_ha_takeover_rewrites_no_status FAIL "harness: no new Raft leader among voters ${SURV[*]} within 60 s"
   fi
 else
   log "HA cluster not ready (ready=${HA_OK:-no}, leader=${LEADER:-none})"; for i in 1 2 3; do tail -30 "$O/ha-node-$i.log" >&2; done
-  for c in csr_client_issued csr_invalid_failed vap_observed_generation rbac_sign_only vap_observed_generation_after_leader_kill; do case_line "ha_$c" FAIL "harness: HA cluster not ready"; done
+  for c in csr_client_issued csr_invalid_failed vap_observed_generation rbac_sign_only vap_observed_generation_after_leader_kill csr_r9_ha_takeover_rewrites_no_status; do case_line "ha_$c" FAIL "harness: HA cluster not ready"; done
 fi
 for i in 1 2 3; do kill -TERM "${VPID[$i]}" 2>/dev/null; done; sleep 3
 
