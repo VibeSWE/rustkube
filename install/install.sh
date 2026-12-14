@@ -74,6 +74,18 @@ RUSTKUBE_BINARY, RUSTKUBE_DOWNLOAD_URL, RUSTKUBE_SHA256, RUSTKUBE_JOIN_URL,
 RUSTKUBE_TOKEN_FILE, RUSTKUBE_CA_CERT, RUSTKUBE_NODE_NAME,
 RUSTKUBE_ENABLE_AGENT_JOIN=1, RUSTKUBE_BIN_DIR, RUSTKUBE_NO_START=1,
 RUSTKUBE_WAIT_SECS.
+
+A worker may share a host with an HA voter only in the default layout: the
+voter with `disable-agent: true` and `pod-network-backend: host-gw` in
+/etc/rustkube/config.yaml, the worker with
+RUSTKUBE_AGENT_ARGS=--pod-network-backend host-gw in
+/etc/rustkube/agent/agent.env, both binaries outside /var/lib/rustkube*,
+/run/rustkube* and /etc/rustkube. Installing either role on such a host
+restarts BOTH roles (announced before it happens): do one voter host at a
+time, with the other voters healthy, and wait until the cluster has
+recovered before the next host. Uninstall there removes both roles; to go
+back: sudo rustkube uninstall --role all --keep-data, reboot, then install
+the role(s) to keep again.
 Uninstall: sudo rustkube-uninstall.sh [--keep-data]
 USAGE_EOF
   exit 0
@@ -355,9 +367,21 @@ if [ "$MODE" = server ]; then
 fi
 
 # --- service -------------------------------------------------------------------
-# The arguments the preflight checked (set above).
-OUT=$("$BIN" "$@") || fatal "\`$BIN $*\` failed"
-printf '%s\n' "$OUT"
+# A host with both roles: the role already here restarts too (S3).
+if [ "$NO_START" != 1 ]; then
+  if [ "$MODE" = agent ]; then OTHER=rustkube.service; else OTHER=rustkube-agent.service; fi
+  if [ -f "/etc/systemd/system/$OTHER" ]; then
+    info "both roles on this host: $OTHER restarts too, from the files just checked (one voter host at a time; wait for the cluster to recover before the next)"
+  fi
+fi
+# The arguments the preflight checked (set above). Its output is shown as
+# it runs (its restart notices come before the restarts).
+{
+  "$BIN" "$@"
+  echo $? >"$TMP/install-service.rc"
+} | tee "$TMP/install-service.out"
+[ "$(cat "$TMP/install-service.rc" 2>/dev/null)" = 0 ] || fatal "\`$BIN $*\` failed"
+OUT=$(cat "$TMP/install-service.out")
 
 if [ "$MODE" = server ]; then
   for d in /opt/cni/bin /usr/libexec/cni /usr/lib/cni; do
