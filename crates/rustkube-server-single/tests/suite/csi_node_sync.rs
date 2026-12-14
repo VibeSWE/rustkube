@@ -437,6 +437,93 @@ async fn external_csi_drivers_sync_into_csinode_next_to_the_builtin_driver() {
     handle.shutdown().await.unwrap();
 }
 
+/// F-321 r8b: a failed `NotifyRegistrationStatus(true)` deregisters the
+/// name outright, the earlier registration of the same driver included, as
+/// the kubelet does (v1.37.3 `pluginmanager` calls `DeRegisterPlugin(name)`
+/// when the success notification fails; `csi_plugin` then runs
+/// `unregisterDriver(name)` with no endpoint or prior-registration check).
+/// End state: the driver is gone from the registry, the `CSINode` and the
+/// nodeid annotation; its topology label stays (A2-2: upstream
+/// `UninstallCSIDriver` never removes labels). Registration is retried
+/// while the socket exists and succeeds once the plugin acknowledges.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn r8b_failed_reregistration_ack_deregisters_the_name_outright() {
+    const X: &str = "x.csi.example.com";
+    const KEY: &str = "topology.x.example/zone";
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().to_path_buf();
+    let (handle, remote, _builtin) = Box::pin(start_server(&data)).await;
+    let r = &remote;
+    let driver = handle
+        .local_csi_driver()
+        .expect("built-in driver open")
+        .clone();
+    let kubelet_root = data.join("node-csi-kubelet");
+    let reg_dir = plugins_registry_dir(&kubelet_root);
+    let plugins = data.join("plugins");
+    let csi = NodeCsi::start_with_driver_synced(
+        driver,
+        &csi_root(&kubelet_root),
+        &reg_dir,
+        NODE,
+        handle.loopback(),
+    )
+    .expect("node CSI stack");
+    let registry = csi.plugin_registry().clone();
+
+    // 1. x registers and is published.
+    let x = install_plugin(&plugins, &reg_dir, X, "x-1", 3, &[(KEY, "z1")]);
+    assert!(x.status().await.plugin_registered);
+    assert!(find(&csi_node(r).await.unwrap(), X).is_some());
+    let n = node(r).await.unwrap();
+    assert_eq!(node_ids(&n).get(X).map(String::as_str), Some("x-1"));
+    assert_eq!(label(&n, KEY).as_deref(), Some("z1"));
+
+    // 2. x re-registers through a new registrar socket; the plugin never
+    //    takes the acknowledgement.
+    let again = MockRegistrar::csi(X, &plugins.join(X).join("csi.sock"));
+    again.fail_notify(usize::MAX);
+    let again_srv = again
+        .serve(&reg_dir.join(format!("{X}-reg-2.sock")))
+        .unwrap();
+    eventually("the re-registration's failed ack", || {
+        let n = again.failed_notifies();
+        async move { (n > 0).then_some(()) }
+    })
+    .await;
+    eventually("x to leave the registry after the failed ack", || {
+        let gone = registry.get(X).is_none();
+        async move { gone.then_some(()) }
+    })
+    .await;
+    let c = eventually("x unpublished from the CSINode", move || async move {
+        csi_node(r).await.filter(|c| find(c, X).is_none())
+    })
+    .await;
+    assert!(names(&c).contains(BUILTIN), "built-in entry untouched");
+    let n = eventually("x's nodeid entry removed", move || async move {
+        node(r).await.filter(|n| !node_ids(n).contains_key(X))
+    })
+    .await;
+    assert_eq!(label(&n, KEY).as_deref(), Some("z1"), "labels stay (A2-2)");
+
+    // 3. The plugin acknowledges again: the retry registers and publishes x.
+    again.fail_notify(0);
+    eventually("x registered again once acknowledged", || {
+        let back = registry.get(X).is_some();
+        async move { back.then_some(()) }
+    })
+    .await;
+    eventually("x published again", move || async move {
+        csi_node(r).await.filter(|c| find(c, X).is_some())
+    })
+    .await;
+
+    csi.shutdown();
+    drop((x, again_srv));
+    handle.shutdown().await.unwrap();
+}
+
 const AGENT_NODE: &str = "csi-agent-node";
 const AGENT_NODE_OFF: &str = "csi-agent-no-local-csi";
 

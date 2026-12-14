@@ -49,6 +49,8 @@ struct RegistrarState {
     info: PluginInfo,
     get_info_calls: Mutex<usize>,
     status: watch::Sender<Option<RegistrationStatus>>,
+    /// `NotifyRegistrationStatus` calls still to fail, and calls failed.
+    notify_faults: Mutex<(usize, usize)>,
 }
 
 /// Stand-in for stock `node-driver-registrar`.
@@ -67,6 +69,7 @@ impl MockRegistrar {
                 info,
                 get_info_calls: Mutex::new(0),
                 status,
+                notify_faults: Mutex::new((0, 0)),
             }),
         }
     }
@@ -96,6 +99,26 @@ impl MockRegistrar {
         *self
             .state
             .get_info_calls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Fails the next `times` `NotifyRegistrationStatus` calls with
+    /// `UNAVAILABLE` (`0` clears; `usize::MAX` fails every call).
+    pub fn fail_notify(&self, times: usize) {
+        self.notify_faults().0 = times;
+    }
+
+    /// Number of `NotifyRegistrationStatus` calls failed by
+    /// [`Self::fail_notify`].
+    #[must_use]
+    pub fn failed_notifies(&self) -> usize {
+        self.notify_faults().1
+    }
+
+    fn notify_faults(&self) -> std::sync::MutexGuard<'_, (usize, usize)> {
+        self.state
+            .notify_faults
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
@@ -136,6 +159,14 @@ impl GrpcHandler for MockRegistrar {
             }
             REGISTRATION_NOTIFY_STATUS => {
                 let status: RegistrationStatus = decode(&request)?;
+                {
+                    let mut faults = self.notify_faults();
+                    if faults.0 > 0 {
+                        faults.0 -= 1;
+                        faults.1 += 1;
+                        return Err(Status::new(Code::Unavailable, "registrar restarting"));
+                    }
+                }
                 self.state.status.send_replace(Some(status));
                 Ok(RegistrationStatusResponse {}.encode_to_vec())
             }
