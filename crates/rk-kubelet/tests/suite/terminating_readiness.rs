@@ -128,27 +128,20 @@ async fn readiness_survives_a_failed_write_and_a_failed_list_without_events() {
     h.kubelet.shutdown().await;
 }
 
-/// Audit F334-4: liveness / startup stop by pod identity before the kill,
-/// even when the runtime listing fails at that moment (a failing liveness
-/// handler is never run again), and no probe worker of the pod survives its
-/// removal.
-#[tokio::test(start_paused = true)]
-async fn liveness_stops_before_the_kill_despite_a_failed_listing() {
-    let h = Harness::start().await;
-    let (healthy, live) = (
-        Arc::new(AtomicBool::new(true)),
-        Arc::new(AtomicBool::new(true)),
-    );
-    script(&h, &healthy, &live);
+/// Starts `web` with a liveness probe and waits until it is being probed.
+async fn liveness_probed_pod(h: &Harness) -> String {
     let uid = h.create_pod(&draining_pod(true)).metadata.uid;
     wait_until("liveness probed", Duration::from_secs(30), || {
         h.ops_matching("exec app /bin/live").len() >= 2
     })
     .await;
-    let failures = h.rt.list_containers_failures();
-    // The first listing after the deletion fails.
-    delete_once_ready(&h, || h.rt.fail_list_containers(1)).await;
-    assert_eq!(h.rt.list_containers_failures(), failures + 1);
+    uid
+}
+
+/// Asserts no liveness exec runs for 10 s while `live` fails (no
+/// `Unhealthy` event either), readiness keeps its worker, and no worker of
+/// the pod survives its removal.
+async fn assert_liveness_quiet_until_removed(h: &Harness, live: &AtomicBool, uid: &str) {
     live.store(false, Ordering::SeqCst);
     let probed = h.ops_matching("exec app /bin/live").len();
     tokio::time::sleep(Duration::from_secs(10)).await;
@@ -158,13 +151,59 @@ async fn liveness_stops_before_the_kill_despite_a_failed_listing() {
         "liveness probed after deletion"
     );
     assert!(!h.has_event("Unhealthy", "Liveness"));
-    // Readiness still runs during `preStop`; no worker survives removal.
-    let id = h.containers_named(&uid, "app")[0].id.clone();
-    assert!(h.kubelet.probes().is_probing(&id));
+    let id = h.containers_named(uid, "app")[0].id.clone();
+    assert!(h.kubelet.probes().is_probing(&id), "readiness worker gone");
     wait_until("removed", Duration::from_secs(120), || {
         h.pod("web").is_none()
     })
     .await;
     assert!(!h.kubelet.probes().is_probing(&id));
+}
+
+/// Upstream `SyncTerminatingPod` stops liveness / startup before `killPod`
+/// (`kubelet.go:2374`): a liveness handler that starts failing during
+/// `preStop` is never run again, readiness keeps probing, and no probe
+/// worker of the pod survives its removal (audit F334-4).
+#[tokio::test(start_paused = true)]
+async fn liveness_stops_when_termination_starts() {
+    let h = Harness::start().await;
+    let (healthy, live) = (
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicBool::new(true)),
+    );
+    script(&h, &healthy, &live);
+    let uid = liveness_probed_pod(&h).await;
+    delete_once_ready(&h, || {}).await;
+    assert_liveness_quiet_until_removed(&h, &live, &uid).await;
+    h.kubelet.shutdown().await;
+}
+
+/// Audit F334-4: stopping liveness / startup needs no runtime listing (by
+/// pod identity), so a listing that fails right when termination starts
+/// leaves no liveness probing behind.
+#[tokio::test(start_paused = true)]
+async fn liveness_stops_without_a_runtime_listing() {
+    let h = Harness::start().await;
+    let (healthy, live) = (
+        Arc::new(AtomicBool::new(true)),
+        Arc::new(AtomicBool::new(true)),
+    );
+    script(&h, &healthy, &live);
+    let uid = liveness_probed_pod(&h).await;
+    wait_until("ready", Duration::from_secs(30), || {
+        ready(&h).as_deref() == Some("True")
+    })
+    .await;
+    let failures = h.rt.list_containers_failures();
+    h.api
+        .delete::<v1::Pod>("default", "web", None)
+        .expect("delete");
+    h.rt.fail_list_containers(1);
+    wait_until("listing failed", Duration::from_secs(10), || {
+        h.rt.list_containers_failures() == failures + 1
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_liveness_quiet_until_removed(&h, &live, &uid).await;
     h.kubelet.shutdown().await;
 }
