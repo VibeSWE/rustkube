@@ -237,7 +237,7 @@ fn agent_facts_use_the_real_agent_parser() {
         &service::Mode::Agent(service::AgentJoin {
             server: "https://10.0.0.5:6443".to_owned(),
             ca_cert: pb("/root/ca.crt"),
-            token_file: pb(service::JOIN_TOKEN_FILE),
+            token_file: None,
             node_name: "w1".to_owned(),
             data_dir: pb("/srv/worker"),
         }),
