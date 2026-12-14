@@ -28,8 +28,9 @@ jobs:
         sha:
           - 25ce5b19f1f09bce3cab6c557ad2b92ff94514c1
           - 118b23d3dd238ce21480001b6899118b7d967cf0
-          - 2f28558997989da22319bf06364a64116b08dff5
-          - c19f0f5d567d5a7e8fff210b334a8e900d76037f
+          - 82ab64dfecef02dc67e76ea468c24dbf833ff844
+          - 3b65098314c6a653a1ef8d1643b66295b4f97cc6
+          - f893b329fb85297f107e816464f1920d980b2568
     steps:
       - uses: actions/checkout@v4
         with:
@@ -54,7 +55,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: c19f0f5d567d5a7e8fff210b334a8e900d76037f
+          ref: f893b329fb85297f107e816464f1920d980b2568
       - uses: dtolnay/rust-toolchain@1.85.0
       - name: HEAD
         run: git log --oneline -1
@@ -70,25 +71,30 @@ jobs:
       matrix:
         include:
           - name: r10-head
-            sha: c19f0f5d567d5a7e8fff210b334a8e900d76037f
+            sha: f893b329fb85297f107e816464f1920d980b2568
             server: ""
             sched: "d2"
+            suite: "d26"
           - name: nc-r9r-literal
-            sha: 2a7b7dbb69337fc96f4d352b03ba1c5648204b4c
+            sha: c3a41a429119384bc653699a911f13408bdbc49e
             server: "node_queue"
             sched: ""
+            suite: "d26"
           - name: nc-d26-mutation
-            sha: b489434a300ad0d43c2ba9c628a6b117cf4e6e4b
+            sha: f976aa5e0302ecd63df282f3a2cf4267effeba1a
             server: "d26"
             sched: "d26"
+            suite: "d26"
           - name: nc-b5-mutation
-            sha: 9c72a2de19b119d358835ddd9934602c369ad57d
+            sha: e5f8b4a821f0068c3ca2fbe357184732d3e7a6c7
             server: "d23_deleting_an_unsettled_holder"
             sched: ""
+            suite: ""
           - name: nc-d28r-mutation
-            sha: 665a45c261b88a025f68630d71638094162689d0
+            sha: 39e2fb20011f99f13df165b3dac3d3067b16d8a4
             server: "a_refused_delayed_insertion"
             sched: ""
+            suite: ""
     steps:
       - name: Free disk
         run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
@@ -110,10 +116,16 @@ jobs:
           set +e
           cargo test --locked -p rk-scheduler --test suite -- ${{ matrix.sched }} 2>&1 | tee sched.log
           echo "exit=${PIPESTATUS[0]}"
+      - name: rustkube-server-single suite
+        if: matrix.suite != ''
+        run: |
+          set +e
+          cargo test --locked -p rustkube-server-single --test suite -- ${{ matrix.suite }} 2>&1 | tee suite.log
+          echo "exit=${PIPESTATUS[0]}"
       - name: Results
         if: always()
         run: |
-          for f in server.log sched.log; do
+          for f in server.log sched.log suite.log; do
             [ -f "$f" ] || continue
             echo "== $f"
             grep -E "^test .* (ok|FAILED|ignored)$|^test result:|panicked at|^failures:" "$f" | grep -v " ok$" || true
