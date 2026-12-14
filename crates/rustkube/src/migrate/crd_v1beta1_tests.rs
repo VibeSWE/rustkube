@@ -130,6 +130,7 @@ fn conversion_matches_upstream_v1_view() {
         (GADGETS, fixture!("gadgets.v1.json")),
         (OLDIES, fixture!("oldies.v1.json")),
         (RELICS, fixture!("relics.v1.json")),
+        (fixture!("native.stored.json"), fixture!("native.v1.json")),
     ] {
         let c = v1beta1_to_v1(stored).unwrap().unwrap();
         let ours = strict(&c.json);
@@ -431,7 +432,9 @@ fn k3s_to_rustkube_to_k3s_round_trip_preserves_every_crd_and_cr() {
             .clone()
     };
     for (name, stored) in crds {
-        let v: Value = serde_json::from_slice(&get(&format!("{CRD_PREFIX}{name}"))).unwrap();
+        let out = get(&format!("{CRD_PREFIX}{name}"));
+        dump_export(name.split('.').next().unwrap(), &out);
+        let v: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(v["apiVersion"], API_VERSION_V1BETA1, "{name}");
         // Same object K3s had (up to decode-time defaults: compare v1 views).
         assert_eq!(
@@ -462,4 +465,214 @@ fn k3s_to_rustkube_to_k3s_round_trip_preserves_every_crd_and_cr() {
         let new_key = format!("{}{rest}", rk_crd::CR_STORAGE_ROOT);
         assert_eq!(entry_value(&second, &new_key), value, "{key}");
     }
+}
+
+// ---------------------------------------------------------------- r2 (audit2 A2-1..A2-3)
+
+/// The CI verify decodes these with upstream's own storage codec
+/// (`gen.go check`), comparing upstream's `v1` view to `<stem>.v1.json`.
+fn dump_export(stem: &str, bytes: &[u8]) {
+    if let Some(dir) = std::env::var_os("RK_F329_EXPORT_DIR") {
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            std::path::Path::new(&dir).join(format!("{stem}.exported.json")),
+            bytes,
+        )
+        .unwrap();
+    }
+}
+
+fn contains(hay: &[u8], needle: &[u8]) -> bool {
+    hay.windows(needle.len()).any(|w| w == needle)
+}
+
+/// A2-1: 0.9007199254740993 and 0.9007199254740992 are distinct binary64
+/// values; the bound and the raw default must keep upstream's exactly. The
+/// expected values come from Go (`widgets.precise.bits`, the bytes Go wrote),
+/// never from the parser under test.
+#[test]
+fn decimal_bound_and_default_survive_import_and_export_exactly() {
+    const DEC: &[u8] = b"0.9007199254740993";
+    let bits = u64::from_str_radix(
+        std::str::from_utf8(fixture!("widgets.precise.bits"))
+            .unwrap()
+            .trim(),
+        16,
+    )
+    .unwrap();
+    assert_ne!(
+        bits,
+        0.900_719_925_474_099_2_f64.to_bits(),
+        "a distinct value"
+    );
+    let upstream_v1 = fixture!("widgets.v1.json");
+    assert!(contains(upstream_v1, br#""default":0.9007199254740993"#));
+    assert!(contains(upstream_v1, br#""maximum":0.9007199254740993"#));
+
+    let p = plan::plan(&k3s_source(&[("widgets.example.com", WIDGETS)], false));
+    assert!(p.report.rejects.is_empty(), "{:#?}", p.report.rejects);
+    let crd = stored_crd(&p, "widgets.example.com");
+    for v in 0..2 {
+        let root = crd.spec.versions.as_ref().unwrap()[v]
+            .schema
+            .as_ref()
+            .unwrap()
+            .open_api_v3_schema
+            .as_ref()
+            .unwrap();
+        let precise = &root.properties.as_ref().unwrap()["spec"]
+            .properties
+            .as_ref()
+            .unwrap()["precise"];
+        assert_eq!(precise.maximum.map(f64::to_bits), Some(bits));
+        assert_eq!(precise.default.as_ref().and_then(|d| d.raw()), Some(DEC));
+    }
+    let out = v1_to_v1beta1_storage(entry_value(&p, &format!("{CRD_PREFIX}widgets.example.com")))
+        .unwrap();
+    assert!(contains(&out, br#""default":0.9007199254740993"#));
+    assert!(contains(&out, br#""maximum":0.9007199254740993"#));
+}
+
+fn native_pb(json: &[u8]) -> Vec<u8> {
+    let mut crd = strict(json);
+    crd.stamp_type_meta();
+    let mut out = Vec::new();
+    crd.encode_for_storage(&mut out).unwrap();
+    out
+}
+
+/// A2-2: a native RustKube v1 CRD (service port omitted, raw JSON `1.0`,
+/// `2.50`, unsorted keys) exports, and reads back as what upstream stores
+/// for the same object (`native.restored.json`, Go-generated).
+#[test]
+fn native_v1_crd_exports_as_upstream_stores_it() {
+    let input = fixture!("native.input.json");
+    assert!(!contains(input, b"\"port\"") && contains(input, b"\"default\":1.0"));
+    let out = v1_to_v1beta1_storage(&native_pb(input)).unwrap();
+    dump_export("native", &out);
+    assert_eq!(
+        strict(&v1beta1_to_v1(&out).unwrap().unwrap().json),
+        strict(
+            &v1beta1_to_v1(fixture!("native.restored.json"))
+                .unwrap()
+                .unwrap()
+                .json
+        )
+    );
+    // And through the export planner, as a CRD of an RKSNAP archive.
+    use crate::migrate::export::{SecretPolicy, plan_export, read_rksnap_bytes};
+    let key = format!("{CRD_PREFIX}natives.example.com");
+    let entry = rk_store_api::KvEntry {
+        key: key.clone().into_bytes().into(),
+        value: native_pb(input).into(),
+        create_rev: rk_store_api::Revision(rk_store_api::INITIAL_REVISION + 1),
+        mod_rev: rk_store_api::Revision(rk_store_api::INITIAL_REVISION + 1),
+        version: 1,
+    };
+    let snap = read_rksnap_bytes(&rksnap(&[entry], rk_store_api::INITIAL_REVISION + 1)).unwrap();
+    let plan = plan_export(&snap, &[], &mut SecretPolicy::identity());
+    assert!(plan.report.rejects.is_empty(), "{:#?}", plan.report.rejects);
+    assert_eq!(plan.report.crds, [String::from("natives.example.com")]);
+}
+
+/// A2-2: the export self-check ignores what upstream ignores (defaults, JSON
+/// spelling of the same value) and still sees real differences.
+#[test]
+fn export_self_check_compares_values_not_spelling() {
+    let base = std::str::from_utf8(fixture!("native.input.json")).unwrap();
+    let view = |s: &str| v1_view(&strict(s.as_bytes())).unwrap();
+    let same = [
+        base.replace(
+            r#""name":"native-webhook""#,
+            r#""name":"native-webhook","port":443"#,
+        ),
+        base.replacen(r#""default":1.0"#, r#""default":1"#, 1),
+        base.replacen(
+            r#"{"spec": {"b": 1, "a": 2.50}}"#,
+            r#"{"spec":{"a":2.5,"b":1.0}}"#,
+            1,
+        ),
+    ];
+    for s in &same {
+        assert_ne!(s, base);
+        assert_eq!(view(s), view(base), "{s}");
+    }
+    let differ = [
+        base.replace(
+            r#""name":"native-webhook""#,
+            r#""name":"native-webhook","port":8443"#,
+        ),
+        base.replacen(r#""default":1.0"#, r#""default":1.5"#, 1),
+        base.replacen(
+            r#"{"spec": {"b": 1, "a": 2.50}}"#,
+            r#"{"spec": {"b": 1}}"#,
+            1,
+        ),
+    ];
+    for s in &differ {
+        assert_ne!(s, base);
+        assert_ne!(view(s), view(base), "{s}");
+    }
+}
+
+/// A2-2: a CRD the export cannot convert (here: nested deeper than the JSON
+/// parser allows) is a mandatory reject, never an export missing the CRD.
+#[test]
+fn export_conversion_failure_is_mandatory() {
+    use crate::migrate::export::{SecretPolicy, plan_export, read_rksnap_bytes};
+    let mut schema = String::from(r#"{"type":"string"}"#);
+    for _ in 0..70 {
+        schema = format!(r#"{{"type":"object","properties":{{"x":{schema}}}}}"#);
+    }
+    let json = format!(
+        r#"{{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition",
+        "metadata":{{"name":"deeps.example.com","uid":"u-deep"}},
+        "spec":{{"group":"example.com","scope":"Cluster",
+         "names":{{"plural":"deeps","singular":"deep","kind":"Deep","listKind":"DeepList"}},
+         "versions":[{{"name":"v1","served":true,"storage":true,
+          "schema":{{"openAPIV3Schema":{schema}}}}}]}},
+        "status":{{"storedVersions":["v1"]}}}}"#
+    );
+    let key = format!("{CRD_PREFIX}deeps.example.com");
+    let entry = rk_store_api::KvEntry {
+        key: key.clone().into_bytes().into(),
+        value: native_pb(json.as_bytes()).into(),
+        create_rev: rk_store_api::Revision(rk_store_api::INITIAL_REVISION + 1),
+        mod_rev: rk_store_api::Revision(rk_store_api::INITIAL_REVISION + 1),
+        version: 1,
+    };
+    let snap = read_rksnap_bytes(&rksnap(&[entry], rk_store_api::INITIAL_REVISION + 1)).unwrap();
+    let plan = plan_export(&snap, &[], &mut SecretPolicy::identity());
+    let r = &plan.report.rejects;
+    assert_eq!(r.len(), 1, "{r:#?}");
+    assert_eq!(r[0].key, key);
+    assert!(r[0].mandatory, "{r:#?}");
+    assert!(
+        r[0].reason.contains("cannot convert to upstream storage"),
+        "{r:#?}"
+    );
+}
+
+/// A2-3: a CRD value that is not decodable JSON is a mandatory reject.
+#[test]
+fn undecodable_crd_json_is_a_mandatory_reject() {
+    let truncated: &[u8] = br#"{"apiVersion":"apiextensions.k8s.io/v1beta1","kind":"CustomRes"#;
+    let p = plan::plan(&k3s_source(&[("broken.example.com", truncated)], false));
+    assert_eq!(p.report.rejects.len(), 1, "{:#?}", p.report.rejects);
+    assert!(p.report.rejects[0].mandatory);
+    assert!(p.report.rejects[0].reason.contains("not decodable JSON"));
+}
+
+/// A2-3: the same non-pruning CRD as upstream's v1 view (a bundle item, or
+/// any v1 value) is the same mandatory reject.
+#[test]
+fn non_pruning_crd_in_v1_form_is_a_mandatory_reject() {
+    let p = plan::plan(&k3s_source(
+        &[("relics.example.com", fixture!("relics.v1.json"))],
+        false,
+    ));
+    let r = &p.report.rejects;
+    assert_eq!(r.len(), 1, "{r:#?}");
+    assert!(r[0].mandatory);
+    assert_eq!(r[0].reason, PRESERVE_UNKNOWN_FIELDS_REASON);
 }
