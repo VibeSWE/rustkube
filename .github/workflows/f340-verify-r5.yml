@@ -1,0 +1,223 @@
+# DO NOT LAND: F-340 r5 branch-only verify (audit2 r2). HEAD: fmt, xtask
+# ci-fast, clippy -D warnings (all targets; lib+bins) for rustkube-rt +
+# rk-kubelet, slices s4/s5/s6/s7 alone, nextest of both crates + doctests, MSRV.
+# NEG (adaae4fdf + the audit2 F340-1..5 tests only) must fail each test on its
+# intended assertion.
+name: F-340 verify r5
+
+on:
+  push:
+    branches:
+      - t3/rc17-f340-verify-r5*
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+  HEAD_REV: dc33ecb64c20d18e3caa8ef70fa8d4b867e53c0a
+  S4_REV: e09760e32db0ba596c448ed8185b4f85d064ba72
+  S5_REV: 73accd93684b2799db09d2e6b92209474464612f
+  S6_REV: 82afd90340057c5e1c5b48d90e382a7597af1c0f
+  S7_REV: 92a57b27fda3fa7b40323faaa54e860cb57b0ef9
+  NEG_REV: f22f3c5b3b1623fdaa134a55fdf2416f040f6375
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_REV }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with: { components: "clippy, rustfmt" }
+      - run: git log --oneline -4
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: xtask lints
+        run: cargo xtask ci-fast
+      - name: clippy
+        run: >-
+          cargo clippy --locked -p rustkube-rt -p rk-kubelet
+          --no-deps --all-targets -- -D warnings
+      - name: clippy (lib + bins, no dev-dep feature unification)
+        run: >-
+          cargo clippy --locked -p rustkube-rt -p rk-kubelet
+          --no-deps --lib --bins -- -D warnings
+
+  slices:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.S4_REV }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with: { components: "clippy" }
+      - name: s4 alone (rt) compiles + clippy
+        run: |
+          git log --oneline -1
+          cargo clippy --locked -p rustkube-rt --no-deps --all-targets -- -D warnings
+      - name: s5 alone (history checkpoint) compiles + clippy
+        run: |
+          git checkout -q "$S5_REV" && git log --oneline -1
+          cargo clippy --locked -p rk-kubelet --no-deps --all-targets -- -D warnings
+      - name: s6 alone (kubelet history) compiles + clippy
+        run: |
+          git checkout -q "$S6_REV" && git log --oneline -1
+          cargo clippy --locked -p rk-kubelet --no-deps --all-targets -- -D warnings
+      - name: s6b+s7 (tests over the v1 history file) compile + clippy
+        run: |
+          git checkout -q "$S7_REV" && git log --oneline -1
+          cargo clippy --locked -p rk-kubelet --no-deps --all-targets -- -D warnings
+
+  test-rt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_REV }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - name: nextest rustkube-rt
+        run: |
+          set -o pipefail
+          cargo nextest run --locked --no-fail-fast -p rustkube-rt 2>&1 | tee rt.log
+      - name: every new F-340 rt test ran and passed
+        if: always()
+        run: |
+          for t in f340_join_sandbox_with_dead_pins_names_the_step \
+                   f340_verify_ns_pin_checks_nsfs_and_type \
+                   f340_inconclusive_pin_check_is_retryable_never_not_ready \
+                   f340_journal_from_another_boot_retires_sandboxes \
+                   f340_dead_pins_are_not_ready_within_a_boot \
+                   f340_fresh_run_dir_records_the_boot \
+                   ids_and_bodies_are_strict unrecorded_same_other_unknown \
+                   planted_temp_link_is_never_written_through \
+                   shared_pid_readiness_stop_retry_and_isolation \
+                   start_under_full_raises_ledger_before_launch; do
+            grep -E "PASS .*::$t\$" rt.log || { echo "MISSING/FAILED: $t"; exit 1; }
+          done
+      - name: doctests rustkube-rt
+        run: cargo test --doc --locked -p rustkube-rt
+
+  test-kubelet:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_REV }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - name: nextest rk-kubelet (lib + suite)
+        run: |
+          set -o pipefail
+          cargo nextest run --locked --no-fail-fast -p rk-kubelet 2>&1 | tee kubelet.log
+      - name: every new F-340 kubelet test ran and passed
+        if: always()
+        run: |
+          for t in restart_count_from_log_dir_matches_upstream \
+                   ungraceful_reboot_with_a_wiped_runtime_restarts_with_bumped_count \
+                   f340_recreated_sandbox_never_reruns_completed_onfailure_work \
+                   f340_recreated_sandbox_never_reruns_a_never_job \
+                   f340_ephemeral_container_is_not_rerun_after_a_power_cut \
+                   f340_power_cut_history_comes_from_the_published_status_not_logs \
+                   f340_history_survives_a_kubelet_crash_between_release_and_start \
+                   f340_corrupt_history_fails_safe_and_reports \
+                   records_reload_and_release a_failed_write_keeps_the_previous_history \
+                   corrupt_or_foreign_content_is_reported_never_applied bounded_never_truncated \
+                   escaping_round_trips_every_field_and_uid \
+                   sections_are_independent_and_released_with_the_pod \
+                   unknown_tags_are_skipped_and_kept a_v1_file_is_read_as_history \
+                   a_crash_between_temp_write_and_rename_keeps_the_old_file \
+                   a_newer_file_is_never_applied_or_overwritten \
+                   regular_init_containers_rerun_in_a_replacement_sandbox \
+                   repeated_sandbox_loss_backs_off_until_stable \
+                   created_ephemeral_container_is_recovered_without_breaking_one_shot; do
+            grep -E "PASS .*::$t\$" kubelet.log || { echo "MISSING/FAILED: $t"; exit 1; }
+          done
+      - name: doctests rk-kubelet
+        run: cargo test --doc --locked -p rk-kubelet
+
+  negative-control:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.NEG_REV }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -2
+      - name: build
+        run: |
+          cargo nextest run --locked -p rustkube-rt --lib --no-run
+          cargo nextest run --locked -p rk-kubelet --test suite --no-run
+      - name: each F-340 test fails on its intended assertion
+        run: |
+          set +e
+          cargo nextest run --locked --no-fail-fast -p rustkube-rt --lib -E 'test(f340_nc)' > neg-rt.log 2>&1
+          rr=$?
+          cargo nextest run --locked --no-fail-fast -p rk-kubelet --test suite \
+            -E 'test(/f340_|ungraceful_reboot_with_a_wiped_runtime/)' > neg-kubelet.log 2>&1
+          rk=$?
+          set -e
+          echo "rt rc=$rr kubelet rc=$rk"
+          grep -hnE "^\s+(PASS|FAIL|TIMEOUT) |panicked|Summary|assertion|left:|right:|timed out" neg-rt.log neg-kubelet.log | head -80
+          tail -30 neg-rt.log; tail -60 neg-kubelet.log
+          bad=0
+          want() { grep -qE "$2" "$1" || { echo "NOT SEEN in $1: $2"; bad=1; }; }
+          want neg-rt.log "FAIL .*f340_nc_inconclusive_pin_check_is_never_not_ready"
+          want neg-rt.log "inconclusive pin check \(EACCES\) reported the sandbox NotReady"
+          want neg-kubelet.log "FAIL .*f340_recreated_sandbox_never_reruns_completed_onfailure_work"
+          want neg-kubelet.log "completed OnFailure container ran again"
+          want neg-kubelet.log "FAIL .*f340_recreated_sandbox_never_reruns_a_never_job"
+          want neg-kubelet.log "timed out waiting for: Never pod Failed"
+          want neg-kubelet.log "FAIL .*f340_ephemeral_container_is_not_rerun_after_a_power_cut"
+          want neg-kubelet.log "ephemeral container ran again after the power cut"
+          want neg-kubelet.log "FAIL .*f340_power_cut_history_comes_from_the_published_status_not_logs"
+          want neg-kubelet.log "completed init reported as a failure"
+          want neg-kubelet.log "FAIL .*ungraceful_reboot_with_a_wiped_runtime_restarts_with_bumped_count"
+          want neg-kubelet.log "kubelet restart erased the reconstructed lastState"
+          want neg-kubelet.log "FAIL .*f340_history_survives_a_kubelet_crash_between_release_and_start"
+          want neg-kubelet.log "completed OnFailure container ran again after the kubelet crash"
+          test "$bad" -eq 0
+
+  msrv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_REV }}" }
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: MSRV check of the touched crates
+        run: cargo check --locked -p rustkube-rt -p rk-kubelet --all-targets
