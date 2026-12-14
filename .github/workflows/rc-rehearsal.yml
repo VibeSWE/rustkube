@@ -214,3 +214,36 @@ jobs:
             !out/.b1.tgz
             !out/.admin.kubeconfig
           retention-days: 14
+  ha3:
+    # 3-node homelab target (user decision 2026-12-14): per host one HA voter (install-service) + one worker
+    # (install-service --agent); K3s 3-server HA -> offline import -> ha-seed -> cases -> rollback on all 3.
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: wf
+      - uses: actions/download-artifact@v4
+        with:
+          name: rk-rehearsal-bin-${{ github.sha }}
+          path: dl
+      - name: Stage RC bytes
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/b1"; install -m 0755 dl/rustkube "$RUNNER_TEMP/b1/"; sha256sum "$RUNNER_TEMP/b1/rustkube"
+      - name: CPU_PREFLIGHT (runner root)
+        run: grep -qw cpu /sys/fs/cgroup/cgroup.subtree_control || echo +cpu | sudo tee /sys/fs/cgroup/cgroup.subtree_control
+      - name: 3-node HA cutover + rollback rehearsal (root)
+        run: |
+          set +e -uo pipefail
+          sudo bash wf/.github/rc-rehearsal/ha3.sh "$RUNNER_TEMP/b1" "$PWD/out"
+          rc=$?; sudo chown -R "$(id -u)" out 2>/dev/null
+          { echo "### ha3 rc=$rc"; cat out/cases.txt 2>/dev/null; } >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rk-rehearsal-ha3-out
+          path: out
+          retention-days: 14

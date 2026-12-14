@@ -1,0 +1,423 @@
+#!/usr/bin/env bash
+# ha3.sh <bin-dir> <out-dir>: 3-node cutover + rollback rehearsal modelling the homelab target (coordinator / user
+# decision 2026-12-14): each of 3 hosts runs ONE RustKube HA voter (`server --ha-cluster --disable-agent`, installed by
+# `rustkube install-service`) PLUS a joined worker on the same host (`install-service --agent`). Root on one runner:
+# three booted nspawn nodes rkn1..rkn3 (tools/bench-vs-k3s-baseline/venue/nspawn-setup.sh, 10.77.0.11-13).
+#   1. K3s 3-server HA (embedded etcd, NO secrets encryption = the homelab), workloads on every node: local-path PVC
+#      writer, hostPort server, Deployment + Service + DNS client, bare pod; record uids, podCIDRs, Secrets, PV bytes
+#   2. etcd-snapshot save on rkn1 -> stop K3s on all 3 (k3s-killall-style cleanup)
+#   3. offline import on rkn1 (never started) -> ctl snapshot save --from-checkpoint -> verify -> restore --ha-seed
+#      --voter-id N into a fresh /var/lib/rustkube on each host; shared `ha-pki` PKI, one KMS key, one bootstrap token
+#   4. install-service (voter) + install-service --agent (worker) on every host
+#   5. cases: quorum/leader, podCIDRs, Secrets, pods on all 3 workers, PV bytes, hostPort, Service+DNS, co-location
+#      (ports, data dirs, cgroups, nft, CNI, independent restarts), voter kill -9 + restart, agent restart
+#   6. rollback: post-cutover write -> `rustkube uninstall --keep-data` on all 3 -> HA cold save of the 3 stopped voters
+#      -> migrate export-snapshot -> K3s --cluster-reset restore on rkn1, wipe + rejoin rkn2/rkn3 -> workloads back
+# SHAKE-OUT workarounds while the F-323/F-324 head does not exist (NOTE lines in cases.txt; a COUNTING run needs the
+# fixed install-service path and REH_HA3_WORKAROUNDS=0): the agent units are written with `install-service --agent
+# --unit-dir <tmp> --no-start` (F-324: install-service refuses a second role on one host) and copied into
+# /etc/systemd/system, and a drop-in replaces the agent ExecStart (F-323: `--join/--token-file`).
+# Exit 0 after the cases are written (FAIL lines are the verdict), 4 on a setup failure.
+set -euo pipefail
+B=$1; O=$2
+mkdir -p "$O"; : >"$O/cases.txt"
+HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../.." && pwd)
+. "$HERE/params.env"
+WORKAROUNDS=${REH_HA3_WORKAROUNDS:-1}
+NODES=(rkn1 rkn2 rkn3); IPS=(10.77.0.11 10.77.0.12 10.77.0.13)
+IC="1=${IPS[0]}:2380,2=${IPS[1]}:2380,3=${IPS[2]}:2380"; CLUSTER=rk-reh-ha
+W=/var/tmp/rk-ha3; rm -rf "$W"; mkdir -p "$W"; chmod 0700 "$W"
+BUSY="docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
+log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/ha3.log"; }
+case_line() { echo "CASE $1 $2 ${*:3}" | tee -a "$O/cases.txt"; }
+note() { echo "NOTE $*" | tee -a "$O/cases.txt"; }
+die() { log "SETUP FAILED: $*"; exit 4; }
+q() { printf '%q ' "$@"; }
+in_node() { echo "[$1] $2" >>"$O/commands.txt"; ssh -o BatchMode=yes -o ConnectTimeout=10 "$1" 'sudo -n bash -euo pipefail -s' <<<"$2"; }
+root() { echo "/var/lib/machines/$1"; }
+until_true() { local n=$1; shift; for _ in $(seq 1 "$n"); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
+K3S_KC=$W/k3s.yaml; RK_KC=$W/rk.yaml
+kc() { "$W/k3s" kubectl --kubeconfig "$1" --request-timeout=20s "${@:2}"; }
+k3() { kc "$K3S_KC" "$@"; }
+rk() { kc "$RK_KC" "$@"; }
+cleanup() { rc=$?
+  for i in 0 1 2; do m=${NODES[$i]}
+    in_node "$m" "journalctl -u rustkube.service --no-pager | tail -c 400000" >"$O/$m-voter.log" 2>&1 || true
+    in_node "$m" "journalctl -u rustkube-agent.service -u rustkube-agent-rt.service --no-pager | tail -c 400000" >"$O/$m-agent.log" 2>&1 || true
+    in_node "$m" "journalctl -u rk-k3s --no-pager | tail -c 300000" >"$O/$m-k3s.log" 2>&1 || true
+  done
+  [ -s "$RK_KC" ] && rk get nodes,pods -A -o wide >"$O/rk-objects.txt" 2>&1
+  [ -s "$K3S_KC" ] && k3 get nodes,pods -A -o wide >"$O/k3s-objects.txt" 2>&1
+  rm -f "$RK_KC" "$K3S_KC"; exit $rc; }
+trap cleanup EXIT
+
+# ------------------------------------------------------------------------------------------------- venue + K3s
+log "[0] nspawn venue (3 nodes), K3s $K3S_VERSION, RC bytes $(sha256sum "$B/rustkube" | cut -c1-16)"
+env RK_NSPAWN_DNS="1.1.1.1 8.8.8.8" bash "$REPO/tools/bench-vs-k3s-baseline/venue/nspawn-setup.sh" >"$O/nspawn-setup.log" 2>&1 || true
+grep -q '^SETUP_NSPAWN_OK' "$O/nspawn-setup.log" || die "nspawn venue: $(grep -m1 VENUE_BROKEN "$O/nspawn-setup.log" || tail -n 1 "$O/nspawn-setup.log")"
+U=https://github.com/k3s-io/k3s/releases/download/${K3S_VERSION/+/%2B}
+curl -fsSLo "$W/k3s" "$U/k3s"; curl -fsSLo "$W/k3s.sums" "$U/sha256sum-amd64.txt"
+[ "$(awk '$2=="k3s"{print $1}' "$W/k3s.sums")" = "$(sha256sum "$W/k3s" | cut -c1-64)" ] || die "k3s sha"
+chmod 0755 "$W/k3s"
+curl -fsSLo "$W/cni.tgz" https://github.com/containernetworking/plugins/releases/download/v1.6.2/cni-plugins-linux-amd64-v1.6.2.tgz
+TOKEN=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
+for i in 0 1 2; do R=$(root "${NODES[$i]}")
+  install -D -m 0755 "$W/k3s" "$R/usr/local/bin/k3s"; ln -sfn k3s "$R/usr/local/bin/kubectl"
+  install -d -m 0700 "$R/etc/rk-reh"; (umask 077; echo "$TOKEN" >"$R/etc/rk-reh/k3s-token")
+  install -d -m 0755 "$R/opt/rk-cni/bin"; tar -xzf "$W/cni.tgz" -C "$R/opt/rk-cni/bin"
+  install -D -m 0755 "$B/rustkube" "$R/usr/local/bin/rustkube"
+  for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do ln -sfn rustkube "$R/usr/local/bin/$a"; done
+  in_node "${NODES[$i]}" "command -v conntrack >/dev/null || apt-get install -y -q conntrack >/dev/null 2>&1 || true
+    command -v nft >/dev/null || apt-get install -y -q nftables >/dev/null; command -v iptables-save >/dev/null || apt-get install -y -q iptables >/dev/null
+    mount --make-rshared / || true" || die "node packages ${NODES[$i]}"
+done
+k3s_args() { # <i> -> K3s server argv (no secrets encryption: the homelab has none)
+  echo "server --token-file /etc/rk-reh/k3s-token --write-kubeconfig-mode=0600 --disable=traefik,servicelb,metrics-server"
+  echo "--node-name ${NODES[$1]} --node-ip ${IPS[$1]} --advertise-address ${IPS[$1]} --flannel-iface=host0"
+  echo "--kube-proxy-arg=conntrack-max-per-core=0 ${2:-}"; }
+start_k3s() { # <i> [extra args]
+  local j="--cluster-init"; [ "$1" = 0 ] || j="--server=https://${IPS[0]}:6443"
+  in_node "${NODES[$1]}" "systemctl reset-failed rk-k3s 2>/dev/null || true
+    systemd-run --unit=rk-k3s --property=Delegate=yes --property=LimitNOFILE=1048576 --property=KillMode=process -- /usr/local/bin/k3s $(k3s_args "$1" "$j ${2:-}" | tr '\n' ' ')"; }
+k3s_ready() { in_node "${NODES[$1]}" "test -s /etc/rancher/k3s/k3s.yaml && kubectl --kubeconfig /etc/rancher/k3s/k3s.yaml --request-timeout=5s get --raw /readyz" >/dev/null 2>&1; }
+node_ready() { [ "$(kc "$1" get node "$2" -o 'jsonpath={.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" = True ]; }
+log "[1] K3s HA: rkn1 --cluster-init, rkn2/rkn3 join"
+for i in 0 1 2; do start_k3s $i || die "start k3s ${NODES[$i]}"; until_true 600 k3s_ready $i || die "k3s ${NODES[$i]} /readyz"; done
+sed "s#https://127.0.0.1:6443#https://${IPS[0]}:6443#" "$(root rkn1)/etc/rancher/k3s/k3s.yaml" >"$K3S_KC"; chmod 0600 "$K3S_KC"
+for m in "${NODES[@]}"; do until_true 300 node_ready "$K3S_KC" "$m" || die "K3s node $m Ready"; done
+until_true 180 k3 get serviceaccount default -n default || die "default SA"
+
+# ------------------------------------------------------------------------------------------------- workloads
+log "[1b] workloads on every node (namespace rkha)"
+k3 create namespace rkha >/dev/null
+k3 create secret generic rkha-secret -n rkha --from-literal=k=v >/dev/null
+for i in 1 2 3; do m=rkn$i; P=rkha-$i-$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n'); echo "$m $P" >>"$W/proofs"
+  k3 apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: lp-$i, namespace: rkha}
+spec: {accessModes: [ReadWriteOnce], storageClassName: local-path, resources: {requests: {storage: 16Mi}}}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: lp-$i, namespace: rkha}
+spec:
+  nodeName: $m
+  terminationGracePeriodSeconds: 2
+  containers: [{name: c, image: "$BUSY", command: ["sh", "-c", "[ -s /data/proof ] || echo $P > /data/proof; echo PROOF \$(cat /data/proof); exec sleep 1000000"], volumeMounts: [{name: v, mountPath: /data}]}]
+  volumes: [{name: v, persistentVolumeClaim: {claimName: lp-$i}}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: hp-$i, namespace: rkha}
+spec:
+  nodeName: $m
+  terminationGracePeriodSeconds: 2
+  containers: [{name: c, image: "$BUSY", command: ["sh", "-c", "mkdir -p /www && echo hp-$i > /www/index.html && exec httpd -f -p 8080 -h /www"], ports: [{containerPort: 8080, hostPort: $((31080 + i))}]}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: bare-$i, namespace: rkha}
+spec:
+  nodeName: $m
+  terminationGracePeriodSeconds: 2
+  containers: [{name: c, image: "$BUSY", command: ["sh", "-c", "exec sleep 1000000"]}]
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: web-$i, namespace: rkha}
+spec:
+  replicas: 1
+  selector: {matchLabels: {app: web, slot: "s$i"}}
+  template:
+    metadata: {labels: {app: web, slot: "s$i"}}
+    spec:
+      nodeSelector: {kubernetes.io/hostname: $m}
+      terminationGracePeriodSeconds: 2
+      containers: [{name: c, image: "$BUSY", command: ["sh", "-c", "mkdir -p /www && echo web > /www/index.html && exec httpd -f -p 8080 -h /www"]}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: dns-$i, namespace: rkha}
+spec:
+  nodeName: $m
+  terminationGracePeriodSeconds: 2
+  containers: [{name: c, image: "$BUSY", command: ["sh", "-c", "while true; do if wget -q -T 2 -O- http://web.rkha.svc.cluster.local >/dev/null 2>&1; then echo DNSOK \$(date +%s); else echo DNSFAIL \$(date +%s); fi; sleep 2; done"]}]
+EOF
+done
+k3 apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Service
+metadata: {name: web, namespace: rkha}
+spec: {selector: {app: web}, ports: [{port: 80, targetPort: 8080}]}
+EOF
+all_running() { [ "$(kc "$1" get pods -n rkha -o jsonpath='{range .items[*]}{.status.phase}{"\n"}{end}' | grep -vc '^Running$' || true)" = 0 ] \
+  && [ "$(kc "$1" get pods -n rkha --no-headers | wc -l)" = 15 ]; }
+until_true 400 all_running "$K3S_KC" || { k3 get pods -n rkha -o wide; die "K3s workloads not Running"; }
+for i in 1 2 3; do pv=$(k3 get pvc lp-$i -n rkha -o jsonpath='{.spec.volumeName}')   # the operator's pre-cutover step
+  k3 patch pv "$pv" -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}' >/dev/null; done
+dns_ok_since() { kc "$1" logs -n rkha "$2" --tail=40 2>/dev/null | awk -v t="$3" '$1=="DNSOK" && $2>=t {n++} END {exit !(n>=2)}'; }
+for i in 1 2 3; do until_true 120 dns_ok_since "$K3S_KC" dns-$i 0 || die "K3s DNS client dns-$i"; done
+k3 get nodes -o jsonpath='{range .items[*]}{.metadata.name} {.spec.podCIDR}{"\n"}{end}' | sort >"$O/podcidr.k3s"
+k3 get pods -n rkha -o jsonpath='{range .items[*]}{.metadata.name} {.metadata.uid} {.spec.nodeName}{"\n"}{end}' | sort >"$O/pods.k3s"
+k3 get secrets -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}' | sort >"$O/secrets.k3s"
+k3 create configmap pre-cutover-cm -n rkha --from-literal=origin=k3s >/dev/null
+log "[1b] K3s: $(wc -l <"$O/pods.k3s") rkha pods, podCIDRs $(tr '\n' ' ' <"$O/podcidr.k3s"), $(wc -l <"$O/secrets.k3s") Secrets"
+
+# ------------------------------------------------------------------------------------------------- snapshot + stop
+log "[2] etcd-snapshot on rkn1, stop K3s everywhere (k3s-killall-style)"
+in_node rkn1 "k3s etcd-snapshot save --name pre-cutover --etcd-snapshot-compress=false" >"$O/k3s-snapshot.log" 2>&1 || die "etcd-snapshot save"
+PRE_SNAP=$(cd "$(root rkn1)" && ls -1 var/lib/rancher/k3s/server/db/snapshots/pre-cutover* | head -1); PRE_SNAP=/$PRE_SNAP
+cp "$(root rkn1)$PRE_SNAP" "$W/pre-cutover.db"
+KILLALL='systemctl stop rk-k3s 2>/dev/null || true
+  for p in $(pgrep -x containerd-shim || true); do kill -9 "$p" 2>/dev/null || true; done
+  for f in $(find /sys/fs/cgroup -path "*kubepods*" -name cgroup.procs 2>/dev/null); do while read -r p; do kill -9 "$p" 2>/dev/null || true; done <"$f"; done
+  sleep 2; ip link del cni0 2>/dev/null || true; ip link del flannel.1 2>/dev/null || true
+  for l in $(ip -o link show type veth | awk -F": " "{print \$2}" | cut -d@ -f1 | grep -v "^host0$" || true); do ip link del "$l" 2>/dev/null || true; done
+  for t in iptables ip6tables; do $t-save 2>/dev/null | grep -v -e KUBE- -e CNI- -e FLANNEL -e flannel | $t-restore 2>/dev/null || true; done
+  rm -rf /var/lib/cni/networks/cbr0'
+for m in "${NODES[@]}"; do in_node "$m" "$KILLALL" || die "stop K3s on $m"; done
+T_CUT=$(date -u +%s)
+
+# ------------------------------------------------------------------------------------------------- import + seed
+log "[3] offline import on rkn1 (never started) -> save --from-checkpoint -> verify -> restore --ha-seed per host"
+in_node rkn1 "rustkube migrate import-snapshot $PRE_SNAP --data-dir /var/lib/rk-import --skip-rejects -o json" >"$O/import.json" 2>"$O/import.err" \
+  || { cat "$O/import.err"; die "import"; }
+in_node rkn1 "test ! -e /var/lib/rk-import/admin.kubeconfig" || die "import dir was started?"
+in_node rkn1 "rustkube ctl snapshot save /var/lib/rk-cutover.rksnap --data-dir /var/lib/rk-import --from-checkpoint -o json" >"$O/cutover-save.json" 2>&1 || die "save --from-checkpoint"
+in_node rkn1 "rustkube ctl snapshot verify /var/lib/rk-cutover.rksnap -o json" >"$O/cutover-verify.json" 2>&1 || die "snapshot verify"
+cp "$(root rkn1)/var/lib/rk-cutover.rksnap" "$W/cutover.rksnap"
+"$B/rustkube" ha-pki --out "$W/pki" --voters 1,2,3 --san "${IPS[0]}" --san "${IPS[1]}" --san "${IPS[2]}" --san rkn1 --san rkn2 --san rkn3 >"$O/ha-pki.log" 2>&1 || die "ha-pki"
+BT=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n'); BT="${BT:0:6}.${BT:6:16}"
+(umask 077; printf '# rk-reh\n%s\n' "$BT" >"$W/bootstrap-tokens"; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' >"$W/kms.key"; echo >>"$W/kms.key")
+for i in 0 1 2; do m=${NODES[$i]}; R=$(root "$m")
+  install -m 0600 "$W/cutover.rksnap" "$R/var/lib/rk-cutover.rksnap"
+  install -d -m 0700 "$R/etc/rustkube"; rm -rf "$R/etc/rustkube/pki"; cp -a "$W/pki" "$R/etc/rustkube/pki"; chmod 0700 "$R/etc/rustkube/pki"
+  install -m 0600 "$W/bootstrap-tokens" "$R/etc/rustkube/bootstrap-tokens"; install -m 0600 "$W/kms.key" "$R/etc/rustkube/kms.key"
+  in_node "$m" "rustkube ctl snapshot verify /var/lib/rk-cutover.rksnap >/dev/null && rm -rf /var/lib/rustkube &&
+    rustkube ctl snapshot restore /var/lib/rk-cutover.rksnap --ha-seed --voter-id $((i + 1)) --data-dir /var/lib/rustkube \
+      --initial-cluster $IC --cluster-token $CLUSTER -o json" >"$O/$m-seed.json" 2>&1 || { cat "$O/$m-seed.json"; die "ha-seed $m"; }
+  cat >"$R/etc/rustkube/config.yaml" <<EOC
+ha-cluster: true
+disable-agent: true
+node-id: $((i + 1))
+node-name: cp-$m
+initial-cluster: "$IC"
+cluster-id: $CLUSTER
+data-dir: /var/lib/rustkube
+pki-dir: /etc/rustkube/pki
+bind-addr: 0.0.0.0:6443
+advertise-host: ${IPS[$i]}
+kms-key-file: /etc/rustkube/kms.key
+bootstrap-token-file: /etc/rustkube/bootstrap-tokens
+service-cidr: 10.43.0.0/16
+cluster-dns: 10.43.0.10
+pod-cidr: 10.42.0.0/16
+service-account-issuer: https://kubernetes.default.svc.cluster.local
+EOC
+done
+python3 -I - "$O/import.json" "$O/secrets.k3s" <<'PY' >"$O/import-secrets.txt"
+import json, sys
+d = json.load(open(sys.argv[1]))
+rej = [r["key"] for r in d.get("rejects", []) if r["key"].startswith("/registry/secrets/")]
+skip = [k if isinstance(k, str) else k.get("key", "") for k in d.get("skipped_keys", []) if isinstance(k, (str, dict))]
+skip = [k for k in skip if k.startswith("/registry/secrets/")]
+print(len(rej), len(skip)); [print("REJECTED", k) for k in rej]; [print("SKIPPED", k) for k in skip]
+PY
+
+# ------------------------------------------------------------------------------------------------- voters + agents
+log "[4] voters: install-service on every host"
+for m in "${NODES[@]}"; do in_node "$m" "rustkube install-service" >"$O/$m-install-service.log" 2>&1 || { cat "$O/$m-install-service.log"; die "install-service $m"; }; done
+voter_ready() { in_node "$1" "test -s /var/lib/rustkube/admin.kubeconfig && kubectl --kubeconfig /var/lib/rustkube/admin.kubeconfig --server https://$2:6443 --request-timeout=5s get --raw /readyz" >/dev/null 2>&1; }
+for i in 0 1 2; do until_true 300 voter_ready "${NODES[$i]}" "${IPS[$i]}" || die "voter ${NODES[$i]} /readyz"; done
+cp "$(root rkn1)/var/lib/rustkube/admin.kubeconfig" "$RK_KC"; chmod 0600 "$RK_KC"
+# From here on every check records a CASE line itself: no errexit (setup steps still call die).
+set +e
+raft() { rk --server "https://$1:6443" get --raw /raft/status 2>/dev/null; }
+roles() { for ip in "${IPS[@]}"; do raft "$ip" | python3 -I -c 'import json,sys
+try: d = json.load(sys.stdin); print(d.get("role", "?"), d.get("term", "?"), d.get("leader_id", d.get("leader", "?")))
+except ValueError: print("? ? ?")'; done; }
+one_leader() { [ "$(roles | awk '$1=="leader"' | wc -l)" = 1 ] && [ "$(roles | awk '{print $2}' | sort -u | wc -l)" = 1 ]; }
+until_true 120 one_leader || true
+roles >"$O/raft-roles.txt"; for ip in "${IPS[@]}"; do raft "$ip"; echo; done >"$O/raft-status.json"
+L=$(awk '$1=="leader"' "$O/raft-roles.txt" | wc -l); F=$(awk '$1=="follower"' "$O/raft-roles.txt" | wc -l)
+[ "$L" = 1 ] && [ "$F" = 2 ] && [ "$(awk '{print $2}' "$O/raft-roles.txt" | sort -u | wc -l)" = 1 ] \
+  && case_line ha_quorum_leader PASS "3 voters /readyz 200; one leader, 2 followers, one term ($(tr '\n' ';' <"$O/raft-roles.txt"))" \
+  || case_line ha_quorum_leader FAIL "roles/terms: $(tr '\n' ';' <"$O/raft-roles.txt")"
+rk get secrets -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}' | sort >"$O/secrets.rk"
+read -r srej sskip < <(head -1 "$O/import-secrets.txt")
+if [ "$srej" = 0 ] && cmp -s "$O/secrets.k3s" "$O/secrets.rk"; then case_line ha_secrets_equal PASS "$(wc -l <"$O/secrets.k3s") Secrets on K3s = on RustKube after import; 0 rejected, $sskip skipped"
+else case_line ha_secrets_equal FAIL "K3s $(wc -l <"$O/secrets.k3s") vs RK $(wc -l <"$O/secrets.rk"); rejected $srej skipped $sskip; diff: $(diff "$O/secrets.k3s" "$O/secrets.rk" | grep '^[<>]' | head -8 | tr '\n' ' ')"; fi
+
+log "[4b] workers: install-service --agent on every host (same host as its voter)"
+for i in 0 1 2; do m=${NODES[$i]}; R=$(root "$m")
+  python3 -I - "${IPS[$i]}" "$W/pki/ca.crt" "$BT" >"$R/etc/rustkube/bootstrap.kubeconfig" <<'PY'
+import base64, json, sys
+ip, ca, tok = sys.argv[1], open(sys.argv[2], "rb").read(), sys.argv[3]
+print("\n".join([
+    "apiVersion: v1", "kind: Config", "clusters:", "- name: rk", "  cluster:",
+    f"    server: {json.dumps('https://' + ip + ':6443')}",
+    f"    certificate-authority-data: {base64.b64encode(ca).decode()}",
+    "users:", "- name: bootstrap", "  user:", f"    token: {json.dumps(tok)}",
+    "contexts:", "- name: rk", "  context: {cluster: rk, user: bootstrap}", "current-context: rk"]))
+PY
+  chmod 0600 "$R/etc/rustkube/bootstrap.kubeconfig"
+  printf 'RUSTKUBE_AGENT_ARGS="--bootstrap-kubeconfig /etc/rustkube/bootstrap.kubeconfig --node-name %s --node-ip %s --kubelet-port 10250 --client-ca-file /etc/rustkube/pki/ca.crt --cni-bin-dir /opt/rk-cni/bin"\n' \
+    "$m" "${IPS[$i]}" >"$R/etc/rustkube/rustkube.env"; chmod 0600 "$R/etc/rustkube/rustkube.env"
+  if [ "$WORKAROUNDS" = 1 ]; then
+    in_node "$m" "echo unused-f323 | install -m 0600 /dev/stdin /etc/rustkube/join-token; T=\$(mktemp -d)
+      rustkube install-service --agent --join https://${IPS[$i]}:6443 --unit-dir \$T --no-start >/dev/null 2>&1 || true
+      test -s \$T/rustkube-agent.service && test -s \$T/rustkube-agent-rt.service
+      install -m 0644 \$T/rustkube-agent.service \$T/rustkube-agent-rt.service /etc/systemd/system/
+      install -d /etc/systemd/system/rustkube-agent.service.d
+      printf '%s\n' '[Service]' '# F-323 shake-out workaround' 'ExecStart=' 'ExecStart=/usr/local/bin/rustkube agent --data-dir /var/lib/rustkube-agent \$RUSTKUBE_AGENT_ARGS' \
+        >/etc/systemd/system/rustkube-agent.service.d/rk-reh-f323.conf
+      systemctl daemon-reload; systemctl enable --quiet rustkube-agent-rt.service rustkube-agent.service
+      systemctl start rustkube-agent-rt.service rustkube-agent.service" >"$O/$m-install-agent.log" 2>&1 || { cat "$O/$m-install-agent.log"; die "agent units $m"; }
+  else
+    in_node "$m" "rustkube install-service --agent --join https://${IPS[$i]}:6443" >"$O/$m-install-agent.log" 2>&1 || { cat "$O/$m-install-agent.log"; die "install-service --agent $m"; }
+  fi
+done
+[ "$WORKAROUNDS" = 1 ] && note "SHAKE-OUT (not counting): agent units via install-service --agent --unit-dir <tmp> --no-start + copy (F-324) and an ExecStart drop-in (F-323)"
+for m in "${NODES[@]}"; do until_true 300 node_ready "$RK_KC" "$m" || die "worker $m not Ready on RustKube"; done
+rk get nodes -o jsonpath='{range .items[*]}{.metadata.name} {.spec.podCIDR}{"\n"}{end}' | sort >"$O/podcidr.rk"
+cmp -s "$O/podcidr.k3s" "$O/podcidr.rk" && case_line ha_podcidr_preserved PASS "$(tr '\n' ' ' <"$O/podcidr.rk")" \
+  || case_line ha_podcidr_preserved FAIL "K3s: $(tr '\n' ' ' <"$O/podcidr.k3s") RK: $(tr '\n' ' ' <"$O/podcidr.rk")"
+if until_true 400 all_running "$RK_KC"; then
+  rk get pods -n rkha -o jsonpath='{range .items[*]}{.metadata.name} {.metadata.uid} {.spec.nodeName}{"\n"}{end}' | sort >"$O/pods.rk"
+  bare_same=$(grep -E '^(bare|lp|hp|dns)-' "$O/pods.k3s" | while read -r n u nd; do grep -qx "$n $u $nd" "$O/pods.rk" && echo ok; done | wc -l)
+  per=$(awk '{print $3}' "$O/pods.rk" | sort | uniq -c | tr '\n' ' ')
+  [ "$bare_same" = 12 ] && case_line ha_pods_all_agents PASS "15/15 rkha pods Running; per node: $per; 12 controller-less pods kept uid+node" \
+    || case_line ha_pods_all_agents FAIL "Running, but only $bare_same/12 controller-less pods kept uid+node; per node: $per"
+else case_line ha_pods_all_agents FAIL "not all rkha pods Running: $(rk get pods -n rkha --no-headers -o wide 2>&1 | awk '{print $1":"$3":"$7}' | tr '\n' ' ')"; fi
+pv_ok=0; while read -r m p; do i=${m#rkn}; rk logs -n rkha lp-$i 2>/dev/null | grep -qx "PROOF $p" && pv_ok=$((pv_ok + 1)); done <"$W/proofs"
+[ "$pv_ok" = 3 ] && case_line ha_localpath_bytes PASS "3/3 local-path PVs: the writer pods read the pre-cutover bytes on their worker" \
+  || case_line ha_localpath_bytes FAIL "$pv_ok/3 local-path PVs read back the pre-cutover bytes"
+hp_ok=0; for i in 1 2 3; do [ "$(curl -s -m 5 "http://${IPS[$((i - 1))]}:$((31080 + i))/" 2>/dev/null)" = "hp-$i" ] && hp_ok=$((hp_ok + 1)); done
+[ "$hp_ok" = 3 ] && case_line ha_hostport PASS "3/3 hostPorts answer on their worker IP" || case_line ha_hostport FAIL "$hp_ok/3 hostPorts answer"
+dns_ok=0; for i in 1 2 3; do until_true 120 dns_ok_since "$RK_KC" dns-$i "$T_CUT" && dns_ok=$((dns_ok + 1)); done
+[ "$dns_ok" = 3 ] && case_line ha_svc_dns PASS "3/3 DNS clients resolve + reach Service web after cutover" || case_line ha_svc_dns FAIL "$dns_ok/3 DNS clients OK after cutover"
+
+# ------------------------------------------------------------------------------------------------- co-location
+log "[5] voter + worker co-location on each host"
+snap_node() { in_node "$1" 'set +e; v=$(systemctl show -p MainPID --value rustkube.service); a=$(systemctl show -p MainPID --value rustkube-agent.service); r=$(systemctl show -p MainPID --value rustkube-agent-rt.service)
+  echo "PIDS $v $a $r"
+  echo "CG $(systemctl show -p ControlGroup --value rustkube.service) $(systemctl show -p ControlGroup --value rustkube-agent.service) $(systemctl show -p ControlGroup --value rustkube-agent-rt.service)"
+  echo "NFT $(nft -s list ruleset 2>/dev/null | grep -v "^#" | sha256sum | cut -c1-12) $(nft list tables 2>/dev/null | tr "\n" ",")"
+  echo "CNI $(cat /var/lib/rustkube-agent/cni/net.d/* /etc/cni/net.d/* 2>/dev/null | sha256sum | cut -c1-12)"'; }
+pods_sig() { rk get pods -n rkha -o jsonpath='{range .items[*]}{.metadata.name}:{.metadata.uid}:{.status.containerStatuses[0].restartCount}{"\n"}{end}' | sort | sha256sum | cut -c1-16; }
+co_fail=""; co_ev=""
+for i in 0 1 2; do m=${NODES[$i]}
+  in_node "$m" 'ss -Hltnp 2>/dev/null' >"$O/$m-listen.txt" || true
+  owners=$(python3 -I - "$O/$m-listen.txt" <<'PY'
+import re, sys, collections
+own = collections.defaultdict(set)
+for l in open(sys.argv[1]):
+    f = l.split()
+    if len(f) < 4: continue
+    port = f[3].rsplit(":", 1)[-1]
+    for pid in re.findall(r"pid=(\d+)", l): own[port].add(pid)
+print(" ".join(f"{p}={','.join(sorted(v))}" for p, v in sorted(own.items(), key=lambda x: int(x[0]) if x[0].isdigit() else 0)))
+PY
+)
+  s0=$(snap_node "$m"); read -r _ vp ap rp < <(grep '^PIDS' <<<"$s0")
+  port_of() { tr ' ' '\n' <<<"$owners" | awk -F= -v p="$1" '$1==p {print $2}'; }
+  [ "$(port_of 6443)" = "$vp" ] && [ "$(port_of 2380)" = "$vp" ] || co_fail+=" $m:6443/2380 not the voter's ($owners; voter $vp)"
+  [ "$(port_of 10250)" = "$ap" ] || co_fail+=" $m:10250 not the agent's ($(port_of 10250) vs $ap)"
+  dd=$(in_node "$m" 'set +e; echo voter=$(ls /var/lib/rustkube | tr "\n" ,) agent=$(ls /var/lib/rustkube-agent | tr "\n" ,)')
+  grep -q 'voter=.*ha' <<<"$dd" || co_fail+=" $m:voter dir lacks ha/"
+  grep -Eq 'voter=[^ ]*(kubelet|cni)' <<<"$dd" && co_fail+=" $m:voter dir has kubelet/cni"
+  grep -q 'agent=.*kubelet' <<<"$dd" || co_fail+=" $m:agent dir lacks kubelet/"
+  read -r _ cgv cga cgr < <(grep '^CG' <<<"$s0")
+  [ "$cgv" != "$cga" ] && [ "$cgv" != "$cgr" ] && [ -n "$cgv" ] || co_fail+=" $m:shared cgroup"
+  vprocs=$(in_node "$m" "set +e; cat /sys/fs/cgroup$cgv/cgroup.procs 2>/dev/null | while read -r p; do cat /proc/\$p/comm; done | sort -u | tr '\n' ,")
+  [[ "$vprocs" =~ ^(rustkube[a-z-]*,)+$ ]] || co_fail+=" $m:voter cgroup holds [$vprocs]"
+  p0=$(pods_sig)
+  in_node "$m" "systemctl restart rustkube.service" || co_fail+=" $m:voter restart"
+  until_true 180 voter_ready "$m" "${IPS[$i]}" || co_fail+=" $m:voter not ready after restart"
+  s1=$(snap_node "$m"); read -r _ vp1 ap1 rp1 < <(grep '^PIDS' <<<"$s1")
+  [ "$vp1" != "$vp" ] && [ "$ap1" = "$ap" ] && [ "$rp1" = "$rp" ] || co_fail+=" $m:voter restart touched the worker ($vp/$ap/$rp -> $vp1/$ap1/$rp1)"
+  [ "$(grep '^NFT' <<<"$s0")" = "$(grep '^NFT' <<<"$s1")" ] || co_fail+=" $m:voter restart changed nft ($(grep '^NFT' <<<"$s0" | cut -c1-40) -> $(grep '^NFT' <<<"$s1" | cut -c1-40))"
+  [ "$(grep '^CNI' <<<"$s0")" = "$(grep '^CNI' <<<"$s1")" ] || co_fail+=" $m:voter restart changed CNI config"
+  in_node "$m" "systemctl restart rustkube-agent.service" || co_fail+=" $m:agent restart"
+  until_true 120 node_ready "$RK_KC" "$m"; sleep 10
+  s2=$(snap_node "$m"); read -r _ vp2 ap2 rp2 < <(grep '^PIDS' <<<"$s2")
+  [ "$vp2" = "$vp1" ] && [ "$ap2" != "$ap1" ] && [ "$rp2" = "$rp1" ] || co_fail+=" $m:agent restart touched the voter/rt ($vp1/$ap1/$rp1 -> $vp2/$ap2/$rp2)"
+  until_true 60 voter_ready "$m" "${IPS[$i]}" || co_fail+=" $m:voter not ready after agent restart"
+  until_true 120 all_running "$RK_KC"; p2=$(pods_sig)
+  [ "$p0" = "$p2" ] || co_fail+=" $m:pods changed across the restarts"
+  co_ev+=" ${m}[ports $owners; $(grep '^NFT' <<<"$s0" | cut -d' ' -f3-)]"
+done
+[ -z "$co_fail" ] && case_line ha_colocation PASS "voter owns 6443/2380, worker 10250; separate data dirs + cgroups; voter restart leaves worker pids/nft/CNI/pods, worker restart leaves voter + rt + pods:$co_ev" \
+  || case_line ha_colocation FAIL "$co_fail ::$co_ev"
+
+# ------------------------------------------------------------------------------------------------- voter kill, agent restart
+log "[5b] kill -9 the leader voter; restart one worker"
+LIP=""; for ip in "${IPS[@]}"; do [ "$(raft "$ip" | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("role",""))' 2>/dev/null)" = leader ] && LIP=$ip; done
+p0=$(pods_sig)
+if [ -n "$LIP" ]; then
+  for i in 0 1 2; do [ "${IPS[$i]}" = "$LIP" ] && LI=$i; done; LM=${NODES[$LI]}; OTHER=${IPS[$(((LI + 1) % 3))]}
+  in_node "$LM" 'kill -9 "$(systemctl show -p MainPID --value rustkube.service)"'
+  T0=$(date +%s.%N); w_ok=0
+  for _ in $(seq 1 60); do rk --server "https://$OTHER:6443" create configmap "kill-probe-$(date +%s%N)" -n rkha >/dev/null 2>&1 && { w_ok=1; break; }; sleep 1; done
+  T1=$(date +%s.%N)
+  until_true 180 voter_ready "$LM" "$LIP"; back=$?
+  until_true 60 one_leader; roles >"$O/raft-roles-after-kill.txt"
+  until_true 120 all_running "$RK_KC"; p1=$(pods_sig)
+  [ "$w_ok" = 1 ] && [ "$back" = 0 ] && [ "$p0" = "$p1" ] && [ "$(awk '$1=="leader"' "$O/raft-roles-after-kill.txt" | wc -l)" = 1 ] \
+    && case_line ha_voter_kill_restart PASS "leader $LM SIGKILLed: write via $OTHER ok after $(python3 -I -c "print(round($T1-$T0,1))") s, $LM back (Restart=always) + rejoined, pods unchanged" \
+    || case_line ha_voter_kill_restart FAIL "write_ok=$w_ok back=$back pods_same=$([ "$p0" = "$p1" ] && echo y || echo n) roles $(tr '\n' ';' <"$O/raft-roles-after-kill.txt")"
+else case_line ha_voter_kill_restart FAIL "no leader found"; fi
+p0=$(pods_sig); in_node rkn2 "systemctl restart rustkube-agent.service"; sleep 5
+until_true 120 node_ready "$RK_KC" rkn2; until_true 120 all_running "$RK_KC"; p1=$(pods_sig)
+[ "$p0" = "$p1" ] && case_line ha_agent_restart PASS "rkn2 worker restarted: every pod kept uid and restartCount" \
+  || case_line ha_agent_restart FAIL "pods changed across the rkn2 worker restart"
+
+# ------------------------------------------------------------------------------------------------- rollback
+log "[6] rollback: post-cutover write, uninstall --keep-data on all 3, HA cold save, export, K3s restore"
+rk create configmap post-cutover-cm -n rkha --from-literal=origin=rustkube >/dev/null
+FREV=$(rk get configmap post-cutover-cm -n rkha -o jsonpath='{.metadata.resourceVersion}')
+openssl pkey -in "$(root rkn1)/var/lib/rancher/k3s/server/tls/service.key" -pubout >"$W/sa-keys.pem"
+openssl pkey -in "$W/pki/sa.key" -pubout >>"$W/sa-keys.pem"
+un_fail=""
+for m in "${NODES[@]}"; do
+  rc=0; in_node "$m" "rustkube uninstall --keep-data -o json" >"$O/$m-uninstall.json" 2>"$O/$m-uninstall.err" || rc=$?
+  ev=$(in_node "$m" 'set +e; echo units=$(systemctl is-active rustkube.service rustkube-agent.service rustkube-agent-rt.service | tr "\n" ,) nft=$(nft list tables 2>/dev/null | grep -c rustkube || true) veth=$(ip -o link show type veth | grep -vc ": host0@" || true) dn=$( { iptables-save; nft list ruleset; } 2>/dev/null | grep -cE "CNI-DN-|CNI-HP-" || true) procs=$(pgrep -c -x rustkube || true)')
+  ok=$(python3 -I -c 'import json,sys
+try: d = json.loads(open(sys.argv[1]).read().strip().splitlines()[-1]); s = [x for x in d.get("steps", []) if x.get("action") == "cni-del"]
+except (OSError, ValueError, IndexError): print("? ? ?"); sys.exit()
+print(str(d.get("ok")).lower(), sum(x.get("status") == "done" for x in s), sum(x.get("status") == "failed" for x in s))' "$O/$m-uninstall.json")
+  echo "$m rc=$rc ok/cni-done/cni-failed=$ok $ev" | tee -a "$O/rollback-evidence.txt"
+  [ "$rc" = 0 ] && [[ "$ok" == true\ *\ 0 ]] && [[ "$ev" == *"nft=0 veth=0 dn=0 procs=0" ]] && ! grep -q '=active\|,active' <<<"${ev//inactive/}" || un_fail+=" $m"
+done
+[ -z "$un_fail" ] && case_line ha_rollback_uninstall PASS "uninstall --keep-data ok on all 3: no units, rustkube nft tables, veths, portmap rules or processes left" \
+  || case_line ha_rollback_uninstall FAIL "incomplete on:$un_fail (rollback-evidence.txt)"
+VD="$(root rkn1)/var/lib/rustkube,$(root rkn2)/var/lib/rustkube,$(root rkn3)/var/lib/rustkube"
+"$B/rustkube" ctl snapshot save "$W/rollback.rksnap" --ha-data-dirs "$VD" --fence-rev "$FREV" -o json >"$O/rollback-save.json" 2>&1 || die "HA cold save (fence $FREV)"
+HREV=$(python3 -I -c 'import json,sys; print(json.loads(open(sys.argv[1]).read().strip().splitlines()[-1])["header"]["head_rev"])' "$O/rollback-save.json")
+"$B/rustkube" migrate export-snapshot "$W/rollback.rksnap" --fence-rev "$HREV" --out "$W/k3s-rollback.db" --kms-key-file "$W/kms.key" \
+  --target-provider identity --k3s-bootstrap-from "$W/pre-cutover.db" -o json >"$O/export.json" 2>&1 || die "export-snapshot"
+"$B/rustkube" migrate verify-export "$W/k3s-rollback.db" -o json >"$O/verify-export.json" 2>&1 || die "verify-export"
+install -m 0600 "$W/k3s-rollback.db" "$(root rkn1)/var/lib/rk-k3s-rollback.db"
+for i in 0 1 2; do install -m 0644 "$W/sa-keys.pem" "$(root "${NODES[$i]}")/etc/rk-reh/sa-keys.pem"; done
+SAK="--kube-apiserver-arg=service-account-key-file=/etc/rk-reh/sa-keys.pem"
+in_node rkn1 "/usr/local/bin/k3s $(k3s_args 0 "$SAK" | tr '\n' ' ') --cluster-reset --cluster-reset-restore-path /var/lib/rk-k3s-rollback.db" >"$O/k3s-reset.log" 2>&1 || die "k3s cluster-reset"
+T_RB=$(date -u +%s)
+start_k3s 0 "$SAK" || die "k3s rkn1 after reset"; until_true 600 k3s_ready 0 || die "k3s rkn1 /readyz after reset"
+for i in 1 2; do in_node "${NODES[$i]}" "rm -rf /var/lib/rancher/k3s/server/db"; start_k3s $i "$SAK" || die "rejoin ${NODES[$i]}"; until_true 600 k3s_ready $i || die "k3s ${NODES[$i]} rejoin /readyz"; done
+sed "s#https://127.0.0.1:6443#https://${IPS[0]}:6443#" "$(root rkn1)/etc/rancher/k3s/k3s.yaml" >"$K3S_KC"; chmod 0600 "$K3S_KC"
+rb_fail=""
+for m in "${NODES[@]}"; do until_true 300 node_ready "$K3S_KC" "$m" || rb_fail+=" node:$m"; done
+[ "$(k3 get configmap post-cutover-cm -n rkha -o jsonpath='{.data.origin}' 2>/dev/null)" = rustkube ] || rb_fail+=" post-cutover-cm"
+until_true 400 all_running "$K3S_KC" || rb_fail+=" pods:$(k3 get pods -n rkha --no-headers 2>&1 | awk '$3!="Running"{print $1":"$3}' | tr '\n' ',')"
+pv_ok=0; while read -r m p; do i=${m#rkn}; k3 logs -n rkha lp-$i 2>/dev/null | grep -qx "PROOF $p" && pv_ok=$((pv_ok + 1)); done <"$W/proofs"; [ "$pv_ok" = 3 ] || rb_fail+=" pv-bytes:$pv_ok/3"
+hp_ok=0; for i in 1 2 3; do until_true 60 sh -c "[ \"\$(curl -s -m 5 http://${IPS[$((i - 1))]}:$((31080 + i))/)\" = hp-$i ]" && hp_ok=$((hp_ok + 1)); done; [ "$hp_ok" = 3 ] || rb_fail+=" hostport:$hp_ok/3"
+dns_ok=0; for i in 1 2 3; do until_true 180 dns_ok_since "$K3S_KC" dns-$i "$T_RB" && dns_ok=$((dns_ok + 1)); done; [ "$dns_ok" = 3 ] || rb_fail+=" dns:$dns_ok/3"
+k3 get secrets -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}' | sort >"$O/secrets.k3s-after"
+comm -23 "$O/secrets.k3s" "$O/secrets.k3s-after" >"$O/secrets-lost.txt"; [ -s "$O/secrets-lost.txt" ] && rb_fail+=" secrets-lost:$(wc -l <"$O/secrets-lost.txt")"
+k3 get nodes -o jsonpath='{range .items[*]}{.metadata.name} {.spec.podCIDR}{"\n"}{end}' | sort >"$O/podcidr.k3s-after"
+cmp -s "$O/podcidr.k3s" "$O/podcidr.k3s-after" || rb_fail+=" podcidr"
+[ -z "$rb_fail" ] && case_line ha_rollback_restore PASS "K3s reset on rkn1 + rkn2/rkn3 rejoined: 3 nodes Ready, post-cutover write kept (fence $FREV), 15 pods Running, PV bytes, hostPorts, DNS, Secrets, podCIDRs back" \
+  || case_line ha_rollback_restore FAIL "$rb_fail"
+log "done: $(grep -c ' PASS ' "$O/cases.txt" || true) PASS, $(grep -c ' FAIL ' "$O/cases.txt" || true) FAIL"
+exit 0
