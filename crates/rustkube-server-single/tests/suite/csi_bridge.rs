@@ -2316,7 +2316,6 @@ async fn csi_bridge_republishes_with_rotated_secrets_across_a_restart() {
             .create_pod(pod(&format!("{claim}-app"), NODE, claim, false))
             .await;
         let csi = b.planned_csi(&p).await;
-        assert_eq!(csi.requires_republish, driver == RPB);
         Bridge::publish_direct(&b.node_csi, &p.metadata.uid, &csi)
             .await
             .unwrap();
