@@ -20,7 +20,8 @@
 //
 // `go run gen.go check <dir> <fixtures>` decodes every <stem>.exported.json in
 // <dir> (written by the Rust export tests) with the upstream storage codec and
-// requires upstream's v1 view of it to equal <fixtures>/<stem>.v1.json.
+// requires upstream's v1 view of it to equal <fixtures>/<stem>.v1.json, both
+// decoded with apimachinery util/json (exact int64).
 //
 // widgets/gadgets are created through the v1 API (internal -> storage), the
 // shape every CRD of a current cluster has. oldies/relics are legacy
@@ -36,7 +37,6 @@ package main
 
 import (
 	"bytes"
-	stdjson "encoding/json"
 	"fmt"
 	"math"
 	"os"
@@ -53,6 +53,7 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	"k8s.io/apimachinery/pkg/runtime/serializer/json"
+	utiljson "k8s.io/apimachinery/pkg/util/json"
 )
 
 func must(err error) {
@@ -82,6 +83,27 @@ func widgetSchema() *v1.CustomResourceValidation {
 					"precise": {
 						Type: "number", Maximum: ptr(0.9007199254740993),
 						Default: raw(`0.9007199254740993`),
+					},
+					// int64 values must survive exactly: adjacent integers
+					// above 2^53 and both int64 limits (F-329 A2-R2-4).
+					"count": {
+						Type: "integer", Format: "int64", Default: raw(`9007199254740993`),
+						Enum: []v1.JSON{
+							{Raw: []byte(`9007199254740992`)}, {Raw: []byte(`9007199254740993`)},
+							{Raw: []byte(`9223372036854775807`)}, {Raw: []byte(`-9223372036854775808`)},
+						},
+					},
+					"limits": {
+						Type:                   "object",
+						XPreserveUnknownFields: ptr(true),
+						Default:                raw(`{"max":9223372036854775807,"min":-9223372036854775808}`),
+						Example:                raw(`{"near":[9007199254740992,9007199254740993],"max":9223372036854775807,"min":-9223372036854775808}`),
+					},
+					// A float64 whose shortest digits tie: Go writes
+					// 1000000000000000.2 (F-329 A2-R2-5).
+					"tie": {
+						Type: "number", Default: raw(`1000000000000000.25`),
+						Enum: []v1.JSON{{Raw: []byte(`1000000000000000.25`)}, {Raw: []byte(`0.5`)}},
 					},
 					"color": {Type: "string", Enum: []v1.JSON{{Raw: []byte(`"red"`)}, {Raw: []byte(`"blue"`)}}, Default: raw(`"red"`)},
 					"label": {Type: "string", Default: raw(`"<a & b>"`), Pattern: `^[^\n]*$`},
@@ -330,9 +352,11 @@ const nativeInput = `{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResou
  "status":{"acceptedNames":{"plural":"natives","singular":"native","kind":"Native","listKind":"NativeList"},
   "storedVersions":["v1"]}}`
 
+// canonical decodes like the API server (util/json: integers that fit stay
+// int64, so 9007199254740992 != 9007199254740993; other numbers float64).
 func canonical(b []byte) interface{} {
 	var v interface{}
-	must(stdjson.Unmarshal(b, &v))
+	must(utiljson.Unmarshal(b, &v))
 	return v
 }
 
