@@ -4437,3 +4437,232 @@ async fn a_waiting_claim_never_stops_a_healthy_csi_claims_refresh_across_a_resta
     );
     h.kubelet.shutdown().await;
 }
+
+/// `p` with a second claim, `ext`, bound to PVC `claim`.
+fn with_ext_claim(mut p: v1::Pod, claim: &str) -> v1::Pod {
+    if let Some(c) = p.spec.containers.as_mut().and_then(|c| c.first_mut()) {
+        c.volume_mounts.push(v1::VolumeMount {
+            name: "ext".to_owned(),
+            mount_path: "/ext".to_owned(),
+            ..v1::VolumeMount::default()
+        });
+    }
+    p.spec.volumes.push(vol(
+        "ext",
+        v1::VolumeSource {
+            persistent_volume_claim: Some(Box::new(v1::PersistentVolumeClaimVolumeSource {
+                claim_name: claim.to_owned(),
+                read_only: false,
+            })),
+            ..v1::VolumeSource::default()
+        },
+    ));
+    p
+}
+
+/// Watches a running pod's projected token for `window`: a rotation counts
+/// once a successful setup (never one naming the claim `data`) projects
+/// token bytes different from the last projected ones; no projected token
+/// may reach its 600 s expiry (from its issue) before new bytes replace
+/// it. Returns the rotations seen.
+async fn watch_token_projection(h: &Harness, uid: &str, window: Duration) -> usize {
+    const TTL: Duration = Duration::from_secs(600);
+    let issued = |h: &Harness| h.api.count(FakeVerb::CreateSubresource, "serviceaccounts");
+    let mut last_issued = issued(h);
+    let mut last_setup = h.vols.setup_count(uid);
+    let mut last_token = h
+        .vols
+        .plans(uid)
+        .and_then(|plans| planned_file(&plans, "token", "token"));
+    let mut issued_at = None;
+    let mut projected_at = tokio::time::Instant::now();
+    let mut rotations = 0;
+    let end = projected_at + window;
+    while tokio::time::Instant::now() < end {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let now = tokio::time::Instant::now();
+        if issued(h) > last_issued {
+            last_issued = issued(h);
+            issued_at.get_or_insert(now);
+        }
+        let n = h.vols.setup_count(uid);
+        if n > last_setup {
+            last_setup = n;
+            let plans = h.vols.plans(uid).expect("plans");
+            let token = planned_file(&plans, "token", "token");
+            assert!(token.is_some(), "a refresh without the token");
+            assert!(
+                !plans.iter().any(|p| p.name == "data"),
+                "the failing claim was set up"
+            );
+            if token != last_token {
+                last_token = token;
+                projected_at = issued_at.take().unwrap_or(now);
+                rotations += 1;
+            }
+        }
+        assert!(
+            now - projected_at < TTL,
+            "the token projected {:?} ago expired before new token bytes were projected \
+             (after {rotations} rotations)",
+            now - projected_at
+        );
+    }
+    rotations
+}
+
+/// rc17 audit2 RC16FC-02-B (round 6; release evidence: a waiting claim's
+/// pod kept its original token bytes long past the 80 % refresh point): a
+/// running pod whose claim must wait (its PV's node affinity no longer
+/// admits the node) across a kubelet restart gets NEW token bytes
+/// projected before each 600 s token expires, rotation after rotation,
+/// counted by content (not by token requests), while the waiting claim is
+/// never set up and the running containers are left alone.
+#[tokio::test(start_paused = true)]
+async fn a_waiting_claims_token_content_rotates_before_expiry_across_a_restart() {
+    const ZONE: &str = "topology.example.com/zone";
+    let mut h = Harness::start().await;
+    h.api.cap_token_ttl(600);
+    let dir = tempfile::tempdir().expect("tempdir");
+    set_node_label(&h, ZONE, "a");
+    bound_csi_claim_with(&h, "tc-claim", None, "unused", "tc-claim-handle", |pv| {
+        into_local_pv(pv, dir.path());
+        pv.spec.node_affinity = required_label(ZONE, "a");
+    });
+    h.api
+        .create(&config_map("drift-cfg", &[("mode", "v1")]))
+        .expect("configmap");
+    let uid = h
+        .create_pod(&drift_pod_with_projections("tc", "tc-claim"))
+        .metadata
+        .uid;
+    wait_until("tc running", Duration::from_secs(60), || {
+        h.pod("tc").is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    let starts = h.ops_matching("start ").len();
+    let sandboxes = h.ops_matching("create_sandbox").len();
+    set_node_label(&h, ZONE, "b");
+    h.restart_kubelet().await;
+    let rotations = watch_token_projection(&h, &uid, Duration::from_secs(45 * 60)).await;
+    assert!(rotations >= 5, "only {rotations} token contents in 45 min");
+    let plans = h.vols.plans(&uid).expect("plans");
+    assert!(
+        !plans.iter().any(|p| p.name == "data"),
+        "the claim did not wait across the restart: {plans:?}"
+    );
+    assert_eq!(
+        h.ops_matching("start ").len(),
+        starts,
+        "a container restarted"
+    );
+    assert_eq!(
+        h.ops_matching("create_sandbox").len(),
+        sandboxes,
+        "the sandbox was recreated"
+    );
+    h.kubelet.shutdown().await;
+}
+
+/// rc17 audit2 RC16FC-02-B (round 6), the running worker: a running pod
+/// with a `local` claim (not adopted), a projected 600 s token and an
+/// external `requiresRepublish` CSI claim. The local claim's source
+/// directory goes missing while the container keeps its bind: the claim
+/// still resolves and its node affinity still matches (nothing waits), but
+/// every full setup now fails. The worker still projects each token before
+/// the previous one expires, rotation after rotation, and keeps refreshing
+/// the healthy CSI claim's existing publication. Then every claim read
+/// fails (not 404): token delivery goes on. The running containers are
+/// left alone throughout.
+#[tokio::test(start_paused = true)]
+async fn a_failing_claim_never_stops_token_or_csi_refresh_in_a_running_worker() {
+    use rk_api_storage::{CSIDriver, CSIDriverSpec};
+    use rk_client_api::ClientError;
+    use rk_kubelet::volumes::VolumeKind;
+    let h = Harness::start().await;
+    h.api.cap_token_ttl(600);
+    let dir = tempfile::tempdir().expect("tempdir");
+    let driver = "rpb.csi.example.com";
+    h.api
+        .create(&CSIDriver {
+            metadata: rk_api_meta::ObjectMeta {
+                name: driver.to_owned(),
+                ..rk_api_meta::ObjectMeta::default()
+            },
+            spec: CSIDriverSpec {
+                attach_required: Some(false),
+                requires_republish: Some(true),
+                ..CSIDriverSpec::default()
+            },
+            ..CSIDriver::default()
+        })
+        .expect("create csidriver");
+    bound_csi_claim_with(&h, "lf-local", None, "unused", "lf-local-handle", |pv| {
+        into_local_pv(pv, dir.path());
+    });
+    bound_csi_claim(&h, "lf-ext", None, driver, "lf-ext-handle");
+    h.api
+        .create(&config_map("drift-cfg", &[("mode", "v1")]))
+        .expect("configmap");
+    let uid = h
+        .create_pod(&with_ext_claim(
+            drift_pod_with_projections("lf", "lf-local"),
+            "lf-ext",
+        ))
+        .metadata
+        .uid;
+    wait_until("lf running", Duration::from_secs(60), || {
+        h.pod("lf").is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    let starts = h.ops_matching("start ").len();
+    let sandboxes = h.ops_matching("create_sandbox").len();
+
+    // The local source directory is gone: every full setup fails.
+    h.vols.fail_host_path_setups(true);
+    let refreshed = h.vols.csi_refreshes(&uid).len();
+    let rotations = watch_token_projection(&h, &uid, Duration::from_secs(45 * 60)).await;
+    assert!(rotations >= 4, "only {rotations} rotations in 45 min");
+    let refreshes = h.vols.csi_refreshes(&uid);
+    assert!(
+        refreshes.len() >= refreshed + 4,
+        "the healthy CSI claim was refreshed {} times in 45 min",
+        refreshes.len() - refreshed
+    );
+    assert!(
+        refreshes
+            .iter()
+            .skip(refreshed)
+            .all(|plans| plans
+                .iter()
+                .all(|p| p.name == "ext"
+                    && matches!(&p.kind, VolumeKind::Csi(v) if v.driver == driver))),
+        "{refreshes:?}"
+    );
+
+    // Every claim read now fails: the tokens still come.
+    for _ in 0..5_000 {
+        h.api.inject_fault(
+            FakeVerb::Get,
+            "persistentvolumeclaims",
+            ClientError::transport("apiserver unavailable"),
+        );
+    }
+    let rotations = watch_token_projection(&h, &uid, Duration::from_secs(25 * 60)).await;
+    assert!(
+        rotations >= 2,
+        "only {rotations} rotations in 25 min of claim read errors"
+    );
+    assert_eq!(
+        h.ops_matching("start ").len(),
+        starts,
+        "a container restarted"
+    );
+    assert_eq!(
+        h.ops_matching("create_sandbox").len(),
+        sandboxes,
+        "the sandbox was recreated"
+    );
+    h.vols.fail_host_path_setups(false);
+    h.kubelet.shutdown().await;
+}
