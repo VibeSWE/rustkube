@@ -1,0 +1,48 @@
+# DO-NOT-LAND: branch-only RC16FC-07 r7 negative control.
+name: rc17-keep-dataplane-nc-r7
+on:
+  push:
+    branches: [t3/rc17-restart-keep-dataplane-nc-r7]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  FIX: 6a57d60a6c135476a15825533edfea821e076a0b
+  BASE: 9d5c3b55438857105c4922bee55759efa295081d
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  PKGS: -p rk-proxy-model -p rk-proxy-nft -p rk-proxy -p rk-netpol-nft -p rustkube-server-single -p rustkube
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [negctl]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git checkout -q "$FIX" && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: r6b plus the r7 tests (expected to FAIL for the intended reasons)
+        run: |
+          set -o pipefail
+          cargo nextest run --locked -p rk-proxy-nft --no-fail-fast -j 2 --build-jobs 2 --success-output never --failure-output final -E 'test(=r7_drained_then_removed_endpoints_lose_every_flow) | test(=r7_service_deleted_after_a_drain_loses_every_flow) | test(=r7_source_range_narrowing_after_a_drain_deletes_excluded_flows) | test(=r7_failed_revalidation_stays_owed_and_its_retry_deletes_the_stale_flows) | test(=r7_service_port_only_edit_keeps_an_unrelated_same_port_dnat) | test(=r7_ipv6_only_endpoint_change_sweeps_ipv6_only) | test(=r7_adoption_validates_source_ranges_narrowed_during_downtime) | test(=r7_uncertain_shadowing_change_is_judged_against_the_recovered_state)' 2>&1 | tee nc.log || true
+          grep -E "PASS|FAIL|Summary" nc.log
