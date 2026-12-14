@@ -3661,6 +3661,12 @@ impl<B: VolumeBackend> VolumeManager<B> {
     /// again: its last desire went away (rc17 audit2
     /// RC16FC-05-D-reconcile). Level-triggered: the caller re-runs its
     /// reconciliation on every change, besides its periodic pass.
+    ///
+    /// Holding the receiver makes the caller this manager's confirmer:
+    /// while one is held, the last user of such a stage stays pinned
+    /// ([`Self::is_pod_unmounted`]) until the stage is confirmed and
+    /// unstaged; with none, it is released after its own teardown and the
+    /// stage is held by its reservation alone.
     #[must_use]
     pub fn reconcile_signal(&self) -> watch::Receiver<u64> {
         self.shared.reconcile.subscribe()
@@ -3865,18 +3871,31 @@ impl<B: VolumeBackend> VolumeManager<B> {
             .map(|(k, _)| k.clone())
             .collect();
         desires_changed(&self.shared, &mut st, &keys);
+        let confirmer = self.shared.reconcile.receiver_count() > 0;
         let State {
-            released, asw, dsw, ..
+            released,
+            asw,
+            dsw,
+            populated,
+            ..
         } = &mut *st;
         // The last user of a stage stays "not yet unmounted" until the
         // stage's unstage and cleanup succeed ([`ActualVolume::releasing`]):
-        // never an owner, so nothing here holds the unstage.
+        // never an owner, so nothing here holds the unstage. A reconstructed
+        // stage whose unstage still waits for the synced desired state (or
+        // its confirmation as unowned) pins its last user only while a
+        // confirmer listens ([`Self::reconcile_signal`]): no pod's release
+        // may wait on a confirmation nobody will give (a node without an
+        // API client). Without one the stage stays held by its reservation
+        // alone, reported in [`VolumeStatus::held`], until the desired state
+        // is synced.
         for key in keys.iter().chain(&extra) {
             let Some(v) = asw.volume_mut(key) else {
                 continue;
             };
             let staged = v.csi.as_ref().is_some_and(|c| !c.ephemeral)
-                && v.global != GlobalMountState::NotStaged;
+                && v.global != GlobalMountState::NotStaged
+                && (*populated || !v.reconstructed || v.unowned_confirmed || confirmer);
             let others = dsw.volume(key).is_some_and(|d| !d.pods.is_empty())
                 || v.publications().any(|(p, _)| p != pod);
             if staged && !others {
@@ -4210,7 +4229,10 @@ impl<B: VolumeBackend> VolumeManager<B> {
             return st.asw.mount_state(key, pod, true);
         }
         let actual_key = st.asw.iter().find_map(|(k, v)| {
-            let holds = v.pods.get(pod).is_some_and(|m| m.spec_name == spec_name);
+            let holds = v.pods.get(pod).is_some_and(|m| m.spec_name == spec_name)
+                || (!v.pods.contains_key(pod)
+                    && v.global != GlobalMountState::NotStaged
+                    && v.releasing.contains(pod));
             holds.then_some(k)
         });
         actual_key.map_or(MountState::TornDown, |k| st.asw.mount_state(k, pod, false))
@@ -4391,6 +4413,11 @@ impl<B: VolumeBackend> VolumeManager<B> {
                         .csi_staging_path(&c.driver, &c.volume_handle)
                 }),
             consumers,
+            held: (!st.populated && awaits_confirmation(st, key)).then(|| {
+                "recovered from before the restart: kept staged until the synced desired \
+                 state confirms that no pod uses it"
+                    .to_owned()
+            }),
         }
     }
 

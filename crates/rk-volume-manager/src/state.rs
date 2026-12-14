@@ -542,4 +542,9 @@ pub struct VolumeStatus {
     /// rc17 audit2 r8 S1): its desired pods and every pod with a
     /// publication of it.
     pub consumers: BTreeSet<PodUid>,
+    /// Why a stage nobody uses any more is kept staged without an error: a
+    /// reconstructed stage waits for the synced desired state, or its
+    /// confirmation as unowned, before its unstage (rc17 audit2 r8 item 5:
+    /// no hold without a reported reason).
+    pub held: Option<String>,
 }

@@ -4172,8 +4172,12 @@ mod alloc_probe {
 /// rc17 audit2 RC16FC-05-D: before the desired state is ever declared
 /// populated, a pod the kubelet removes is released (unpublished and
 /// unpinned from the stage) while a reconstructed consumer it never
-/// re-added still holds the stage: no unstage under that consumer, which
-/// is released (last-user unstage) once it is removed itself.
+/// re-added still holds the stage: no unstage under that consumer. Its own
+/// removal releases it after its unpublish, but the stage it leaves is
+/// unstaged only once the desired state is synced (rc17 audit2 r8 S1:
+/// owners are derived, so an unsynced node may still hold an unseen user).
+/// With no confirmer listening, no pod is pinned to that wait: the stage is
+/// held by its reservation, with the reason reported (r8 item 5).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn removed_pod_is_released_while_a_reconstructed_consumer_holds_the_stage() {
     let tmp = tempfile::tempdir().unwrap();
@@ -4206,7 +4210,18 @@ async fn removed_pod_is_released_while_a_reconstructed_consumer_holds_the_stage(
 
     mgr2.remove_pod(&a);
     assert!(mgr2.wait_for_pod_volumes_torn_down(&a, T).await);
-    wait_volume_gone(&mgr2, &UniqueVolumeName::csi("rel.csi", "vol-r")).await;
+    assert!(d.published().is_empty());
+    let key = UniqueVolumeName::csi("rel.csi", "vol-r");
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0, "unsynced unstage");
+    assert!(mgr2.csi_volumes_in_use().contains(&key.as_str().to_owned()));
+    let held = mgr2.volume_status(&key).and_then(|s| s.held);
+    assert!(
+        held.is_some_and(|r| r.contains("synced")),
+        "unreported hold"
+    );
+    mgr2.mark_desired_state_populated();
+    wait_volume_gone(&mgr2, &key).await;
     assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 1, "last-user unstage");
     assert!(d.staged().is_empty());
     assert!(mounts.0.mount_points().is_empty());
@@ -5341,7 +5356,9 @@ fn recorded(paths: &KubeletPaths, driver: &str, handle: &str) -> bool {
 /// in memory only, so across a restart the stage keeps its reservation
 /// (`volumesInUse`, an empty holder set) until the synced desired state
 /// confirms it unowned, and then it is unstaged. Without a restart,
-/// removing `b` before its first successful preflight unstages it as well.
+/// removing `b` before its first successful preflight releases `b` (no
+/// confirmer listens) and leaves the stage held until the desired state is
+/// synced, and then it is unstaged as well.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_held_successor_desire_keeps_the_stage_after_the_last_user_goes() {
     let tmp = tempfile::tempdir().unwrap();
@@ -5396,6 +5413,10 @@ async fn a_held_successor_desire_keeps_the_stage_after_the_last_user_goes() {
             mgr3
         } else {
             mgr2.remove_pod(&b);
+            assert!(mgr2.wait_for_pod_volumes_torn_down(&b, T).await);
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            assert!(d.staged().contains_key(&h), "unstaged unsynced");
+            mgr2.mark_desired_state_populated();
             mgr2
         };
         wait_until("the ownerless stage unstaged", || {
