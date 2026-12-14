@@ -681,15 +681,15 @@ async fn csinode_conflicts_and_api_errors_never_clobber_other_drivers() {
     let errors = Box::pin(sync.pass(&mut removals)).await;
     assert!(errors.is_empty(), "{:?}", errors.keys().collect::<Vec<_>>());
     assert_eq!(names(&csi_node(r).await.unwrap()), expected);
+    // F-321 A2-4-R3-2: removal is by identity, never by name: a removal
+    // of a driver this sync never published nor found published (a racing
+    // writer's entry) completes without touching it.
     let mut removals = BTreeSet::from(["race-0.csi.example.com".to_owned()]);
     let errors = Box::pin(sync.pass(&mut removals)).await;
     assert!(errors.is_empty(), "{:?}", errors.keys().collect::<Vec<_>>());
     assert!(removals.is_empty());
     let c = csi_node(r).await.unwrap();
-    assert_eq!(
-        names(&c),
-        set(&[BUILTIN, "race-1.csi.example.com", "b.csi.example.com"])
-    );
+    assert_eq!(names(&c), expected);
     assert_eq!(find(&c, BUILTIN), Some(builtin));
 
     handle.shutdown().await.unwrap();
