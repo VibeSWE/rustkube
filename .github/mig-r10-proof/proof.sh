@@ -17,6 +17,16 @@
 #       r10c_apiservice_unreadable_value       garbage bytes at apiservices/v1.garbage.example.com
 #       r10c_control_clean_snapshot            the same cluster unchanged, --skip-rejects --dry-run: exit 0 and no
 #                                              APIService reject (shows (c) is caused by the lease / the bytes)
+# r11 (coordinator 2026-12-14, audit2 on r10):
+#   r11a_crd_list_kindless_items_imported      [Namespace, CRD widgets.r11.example.com (listKind WidgetList), WidgetList
+#                                              whose items have no apiVersion/kind] -> exit 0, both Widgets imported
+#                                              (inferred from the List type), no reject
+#   r11a_crd_list_holding_configmap_exit3      the same WidgetList holding a ConfigMap item -> exit 3, nothing written
+#   r11b_apiservicelist_nested_configmap_exit3 APIServiceList with items [[<ConfigMap>]] -> exit 3, no target
+#   r11c_apiservice_key_percent_slash          K3s snapshot with an APIService key+value named v1.apps%2Fextra
+#                                              (--skip-rejects) -> exit 6, that key a MANDATORY reject
+#   r11c_apiservice_key_nul                    the same with a NUL in the name (v1.apps<NUL>extra; put through the etcd
+#                                              JSON gateway) -> exit 6, a MANDATORY reject of that key
 # (d) the offline snapshot dir swapped during the read: NOT run here (no reliable timing window from outside the
 #     process); the worker's deterministic test covers it (NOTE line).
 # Exit 0 once cases are written (FAIL lines are the verdict), 4 on a setup failure.
@@ -97,6 +107,28 @@ bundles = {
     "b-remote-then-local": [ns, remote("v1beta1.metrics.k8s.io", "metrics.k8s.io", "35"),
                             local("v1beta1.metrics.k8s.io", "metrics.k8s.io", "v1beta1", "36")],
 }
+crd = {"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+       "metadata": {"name": "widgets.r11.example.com", "uid": "c4000000-0000-4000-8000-000000000001", "resourceVersion": "50",
+                    "creationTimestamp": "2026-01-02T03:04:05Z", "generation": 1},
+       "spec": {"group": "r11.example.com", "scope": "Namespaced",
+                "names": {"plural": "widgets", "singular": "widget", "kind": "Widget", "listKind": "WidgetList"},
+                "versions": [{"name": "v1", "served": True, "storage": True,
+                              "schema": {"openAPIV3Schema": {"type": "object", "x-kubernetes-preserve-unknown-fields": True}}}]},
+       "status": {"acceptedNames": {"plural": "widgets", "singular": "widget", "kind": "Widget", "listKind": "WidgetList"},
+                  "storedVersions": ["v1"],
+                  "conditions": [{"type": "Established", "status": "True", "lastTransitionTime": "2026-01-02T03:04:05Z",
+                                  "reason": "InitialNamesAccepted", "message": "the initial names have been accepted"}]}}
+def widget(n, rv):
+    return {"metadata": {"name": n, "namespace": "demo", "uid": f"c5000000-0000-4000-8000-0000000000{rv}", "resourceVersion": rv,
+                         "creationTimestamp": "2026-01-02T03:04:05Z", "generation": 1}, "spec": {"size": n}}
+cm = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "stray", "namespace": "demo", "uid": "c6000000-0000-4000-8000-000000000001",
+      "resourceVersion": "60", "creationTimestamp": "2026-01-02T03:04:05Z"}, "data": {"k": "v"}}
+bundles["r11a-kindless"] = [ns, crd, {"apiVersion": "r11.example.com/v1", "kind": "WidgetList", "metadata": {"resourceVersion": "55"},
+                                      "items": [widget("w1", "51"), widget("w2", "52")]}]
+bundles["r11a-configmap"] = [ns, crd, {"apiVersion": "r11.example.com/v1", "kind": "WidgetList", "metadata": {"resourceVersion": "55"},
+                                       "items": [widget("w1", "51"), cm]}]
+bundles["r11b-nested"] = [ns, {"apiVersion": "apiregistration.k8s.io/v1", "kind": "APIServiceList", "metadata": {"resourceVersion": "70"},
+                               "items": [[cm]]}]
 for n, docs in bundles.items():
     with open(os.path.join(d, n + ".json"), "w") as f:
         f.write("\n".join(json.dumps(x) for x in docs))
@@ -115,6 +147,22 @@ for m in plain skip-rejects; do
     if [ "$ok" = yes ]; then case_line "r10b_apiservice_dup_${o//-/_}$sfx" PASS "$why"; else case_line "r10b_apiservice_dup_${o//-/_}$sfx" FAIL "$why"; fi
   done
 done
+# r11 (a)/(b): exit 3 = refused before any write; (a) kindless items of a CRD List are imported
+want3() { local c=$1 what=$2
+  local why; why="$what: rc=$IRC (want 3), source unchanged: $ISAME, data dir created: $ICREATED; rejects: ${IREJ:0:300}; error: $(emsg)"
+  if [ "$IRC" = 3 ] && [ "$ISAME" = yes ] && [ "$ICREATED" = no ]; then case_line "$c" PASS "$why"; else case_line "$c" FAIL "$why"; fi; }
+imp r11a-kindless "$W/b/r11a-kindless.json" - --format bundle
+wk=$(python3 -I -c 'import json, sys
+t = json.dumps(json.loads(sys.argv[1]))
+print(sum(1 for n in ("w1", "w2") if "/r11.example.com/widgets/demo/" + n in t))' "$IJ" 2>/dev/null || echo "?")
+wrej=$(tr ';' '\n' <<<"$IREJ" | grep -c "widgets" || true)
+why="CRD List (WidgetList) items without apiVersion/kind: rc=$IRC, data dir created: $ICREATED, widget keys named in the report: $wk/2, widget rejects: $wrej; rejects: ${IREJ:0:300}; error: $(emsg); report: $(head -c 300 <<<"$IJ")"
+if [ "$IRC" = 0 ] && [ "$ICREATED" = yes ] && [ "$wrej" = 0 ]; then case_line r11a_crd_list_kindless_items_imported PASS "$why"
+else case_line r11a_crd_list_kindless_items_imported FAIL "$why (want exit 0, both Widgets imported, no reject)"; fi
+imp r11a-configmap "$W/b/r11a-configmap.json" - --format bundle
+want3 r11a_crd_list_holding_configmap_exit3 "WidgetList holding a ConfigMap item"
+imp r11b-nested "$W/b/r11b-nested.json" - --format bundle
+want3 r11b_apiservicelist_nested_configmap_exit3 "APIServiceList with items [[ConfigMap]]"
 
 log "[c] install K3s $K3S_VERSION and etcdctl $ETCD_VERSION (sha256-checked)"
 U=https://github.com/k3s-io/k3s/releases/download/${K3S_VERSION/+/%2B}
@@ -149,6 +197,29 @@ ec lease revoke "$LEASE" >>"$O/etcdctl.err" 2>&1 || true
 printf '\000\001\377not-an-apiservice' | ec put "$AS/v1.garbage.example.com" >>"$O/etcdctl.err" 2>&1 || die "put garbage"
 SN_GARB=$(snap garbage)
 ec del "$AS/v1.garbage.example.com" >>"$O/etcdctl.err" 2>&1 || true
+# r11 (c): APIService key+value named v1.apps%2Fextra / v1.apps<NUL>extra, put through the etcd v3 JSON gateway (base64 key)
+gw_put() { # name-json-string snapshot-name -> snapshot path; deletes the key again
+  local body
+  body=$(python3 -I - "$W/v1apps.val" "$1" "$AS" <<'PY'
+import base64, json, sys
+v = json.loads(open(sys.argv[1], "rb").read())
+name = json.loads(sys.argv[2])
+v["metadata"]["name"] = name
+v["metadata"]["uid"] = "c7000000-0000-4000-8000-0000000000" + str(len(name))
+key = (sys.argv[3] + "/" + name).encode()
+print(json.dumps({"key": base64.b64encode(key).decode(), "value": base64.b64encode(json.dumps(v, separators=(",", ":")).encode()).decode()}))
+PY
+  ) || die "r11 gateway body for $1"
+  curl -fsS --cacert "$ET/server-ca.crt" --cert "$ET/client.crt" --key "$ET/client.key" -X POST https://127.0.0.1:2379/v3/kv/put -d "$body" >>"$O/etcdctl.err" 2>&1 || die "etcd gateway put of $1"
+  local k; k=$(python3 -I -c 'import json, sys; print(json.loads(sys.argv[1])["key"])' "$body")
+  curl -fsS --cacert "$ET/server-ca.crt" --cert "$ET/client.crt" --key "$ET/client.key" -X POST https://127.0.0.1:2379/v3/kv/range -d "{\"key\":\"$k\"}" >"$O/gw-range-$2.json" 2>>"$O/etcdctl.err" || true
+  local sn; sn=$(snap "$2")
+  curl -fsS --cacert "$ET/server-ca.crt" --cert "$ET/client.crt" --key "$ET/client.key" -X POST https://127.0.0.1:2379/v3/kv/deleterange -d "{\"key\":\"$k\"}" >>"$O/etcdctl.err" 2>&1 || true
+  echo "$sn"; }
+SN_PCT=$(gw_put '"v1.apps%2Fextra"' r11pct)
+SN_NUL=$(gw_put '"v1.apps\u0000extra"' r11nul)
+[ -n "$SN_PCT" ] && [ -n "$SN_NUL" ] || die "r11 (c) snapshots missing (see proof.log / etcdctl.err)"
+note "r11 premise: gateway range after the puts: pct $(head -c 160 "$O/gw-range-r11pct.json"), nul $(head -c 160 "$O/gw-range-r11nul.json")"
 kill "$K3S_PID" 2>/dev/null; wait "$K3S_PID" 2>/dev/null || true; K3S_PID=
 pkill -x containerd-shim 2>/dev/null || true
 
@@ -160,6 +231,15 @@ imp r10c-lease "$SN_LEASE" - --skip-rejects
 want6 r10c_apiservice_key_with_lease "$AS/v1.apps" "v1.apps under a 3600 s lease (--skip-rejects)"
 imp r10c-garbage "$SN_GARB" - --skip-rejects
 want6 r10c_apiservice_unreadable_value "$AS/v1.garbage.example.com" "unreadable APIService value (--skip-rejects)"
+imp r11c-pct "$SN_PCT" - --skip-rejects
+want6 r11c_apiservice_key_percent_slash "$AS/v1.apps%2Fextra" "APIService key+value named v1.apps%2Fextra (--skip-rejects)"
+imp r11c-nul "$SN_NUL" - --skip-rejects
+# the NUL key cannot be matched textually by want6: accept a mandatory reject of any key starting with .../v1.apps and containing "extra"
+nulrej=$(python3 -I -c 'import json, sys
+d = json.loads(sys.argv[1]); r = d.get("rejects") or (d.get("error") or {}).get("rejects") or []
+print("yes" if any(x.get("mandatory") is True and x.get("key", "").startswith(sys.argv[2] + "/v1.apps") and "extra" in x.get("key", "") for x in r) else "no")' "$IJ" "$AS" 2>/dev/null || echo "?")
+why="APIService key+value named v1.apps<NUL>extra (--skip-rejects): rc=$IRC, mandatory reject of that key: $nulrej, source unchanged: $ISAME, data dir created: $ICREATED; rejects: ${IREJ:0:400}; error: $(emsg)"
+if [ "$IRC" = 6 ] && [ "$nulrej" = yes ] && [ "$ISAME" = yes ] && [ "$ICREATED" = no ]; then case_line r11c_apiservice_key_nul PASS "$why"; else case_line r11c_apiservice_key_nul FAIL "$why"; fi
 note "(d) offline snapshot dir swapped during the read: not run (no reliable outside timing window); covered by the worker's deterministic test"
 log "cases: $(grep -c ' PASS ' "$O/cases.txt" || true) PASS, $(grep -c ' FAIL ' "$O/cases.txt" || true) FAIL"
 exit 0
