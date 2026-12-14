@@ -299,6 +299,10 @@ pub struct CompileOptions {
     pub scale: Option<ScaleSubresourceSpec>,
     /// Optional CRD `additionalPrinterColumns` to pre-compile.
     pub printer_columns: Vec<PrinterColumnSpec>,
+    /// Upstream `requirePrunedDefaults`: refuse a validated default that
+    /// pruning would change. An update lifts it when the old object already
+    /// carries such a default (`validation.go:1781-1797`).
+    pub require_pruned_defaults: bool,
 }
 
 /// Structural-rule ratcheting (F-320), like upstream's exemption of unchanged
@@ -345,16 +349,36 @@ pub enum SchemaAdmission {
     /// A CRD create, or an update that changes this version's schema.
     #[default]
     Strict,
-    /// A persisted schema: load, refresh, an update leaving this version's
-    /// schema unchanged, and both migration directions. Its `default` values
-    /// are not validated against the schema: upstream validates defaults
-    /// only in the CRD strategy (create, and an update that changes the
-    /// schema), never when it loads a stored CRD, so a default a later
-    /// release reads differently (an integer above `i64::MAX`, now the
-    /// `float64` upstream decodes, F-320 audit2 R4-1) never withdraws a
-    /// served CRD. A custom resource that gets such a default is then
-    /// refused by value validation, as upstream refuses it.
+    /// An API update leaving this version's schema unchanged: the legacy
+    /// shapes above stay admitted, but its defaults are validated as on
+    /// create (F-320 audit2 R5-3: upstream's CRD strategy runs
+    /// `ValidateDefaults` on every structural version of an update,
+    /// unchanged ones too; only the per-expression CEL cost is skipped for
+    /// them, `validation.go:221-249,958-969`).
+    Unchanged,
+    /// A persisted schema being served or migrated: load, refresh, watch and
+    /// both migration directions. The legacy shapes are admitted and the
+    /// defaults are not validated (upstream never validates a stored CRD it
+    /// loads), so a default a later release reads differently (an integer
+    /// above `i64::MAX`, now the `float64` upstream decodes, R4-1) never
+    /// withdraws a served CRD; a custom resource that gets such a default is
+    /// refused by value validation, as upstream refuses it. Every default is
+    /// still served pruned ([`CompiledSchema::prune_defaults`], R5-2).
     Stored,
+}
+
+impl SchemaAdmission {
+    /// Whether rc16's legacy structural shapes are admitted.
+    #[must_use]
+    pub const fn legacy_shapes(self) -> bool {
+        !matches!(self, Self::Strict)
+    }
+
+    /// Whether `default` values are validated against their schema.
+    #[must_use]
+    pub const fn validates_defaults(self) -> bool {
+        !matches!(self, Self::Stored)
+    }
 }
 
 impl Default for CompileOptions {
@@ -364,6 +388,7 @@ impl Default for CompileOptions {
             admission: SchemaAdmission::Strict,
             scale: None,
             printer_columns: Vec::new(),
+            require_pruned_defaults: true,
         }
     }
 }
@@ -453,7 +478,7 @@ impl CompiledSchema {
                 printer_columns,
             },
             default_checks: Vec::new(),
-            stored: options.admission == SchemaAdmission::Stored,
+            stored: options.admission.legacy_shapes(),
         };
 
         let root = builder.compile_node(
@@ -470,13 +495,16 @@ impl CompiledSchema {
         builder.schema.root = root;
 
         // Validate every schema `default` against its own compiled subtree after arena assembly
-        // (on admission only: see [`SchemaAdmission::Stored`]).
+        // (on API admission only: see [`SchemaAdmission::Stored`]).
         let checks = std::mem::take(&mut builder.default_checks);
-        let stored = builder.stored;
-        for (node_id, default_idx, path) in checks.into_iter().filter(|_| !stored) {
-            builder
-                .schema
-                .validate_compiled_default(node_id, default_idx, &path)?;
+        let validate = options.admission.validates_defaults();
+        for (node_id, default_idx, path) in checks.into_iter().filter(|_| validate) {
+            builder.schema.validate_compiled_default(
+                node_id,
+                default_idx,
+                &path,
+                options.require_pruned_defaults,
+            )?;
         }
 
         Ok(builder.schema)
@@ -582,6 +610,7 @@ impl CompiledSchema {
         node_id: SchemaNodeId,
         default_idx: u32,
         path: &str,
+        require_pruned: bool,
     ) -> Result<(), SchemaError> {
         let Some(default_doc) = self.defaults.get(default_idx as usize) else {
             return Ok(());
@@ -589,7 +618,7 @@ impl CompiledSchema {
         // Enforce upstream `requirePrunedDefaults` (`defaulting/validation.go`):
         // reject any schema default containing unknown fields that Pass 1 would prune.
         let pruned = self.prune_doc_at(node_id, false, default_doc)?;
-        if !pruned.subtree_eq(pruned.root(), default_doc, default_doc.root()) {
+        if require_pruned && !pruned.subtree_eq(pruned.root(), default_doc, default_doc.root()) {
             return Err(schema_err(
                 SchemaErrorKind::InvalidDefault,
                 format_child_path(path, "default"),

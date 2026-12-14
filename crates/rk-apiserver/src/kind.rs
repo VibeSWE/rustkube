@@ -4553,6 +4553,14 @@ api_kind!(
         self.status.clone_from(&new.status);
     }
 
+    /// CRD `statusStrategy` (`strategy.go:309-316`): `spec` comes from the
+    /// stored object, `metadata` from the request
+    /// (`ResetObjectMetaForStatus(&new, &new)` resets nothing), reset field
+    /// `spec`. The cleanup finalizer is removed this way (`crd_finalizer.go:172-173`),
+    /// so a definition whose stored defaults an update would refuse can
+    /// still be deleted (F-320 audit2 R5-3).
+    const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
+
     fn validate_status_update(&self, old: &Self) -> ErrorList {
         rk_crd::validation::validate_crd_status_update(self, old)
     }
