@@ -533,7 +533,29 @@ PY
   [[ -L "$EXPORT_DB" && -L "$EXPORT_MANIFEST" && -f "$EXPORT_DB.d/current/snapshot.db" ]] ||
     die "($mode) F-051: export pair is not published through the generation layout"
 
-  "$RK_BIN" migrate verify-export "$EXPORT_DB" -o json >"$WORK/verify.json"
+  # RC16FA-11-B: integrity verifies, but the node-local rk-csi-pv keeps the export
+  # pending node verification (exit 4) until its node's evidence is supplied.
+  local vrc=0
+  "$RK_BIN" migrate verify-export "$EXPORT_DB" -o json >"$WORK/verify.json" || vrc=$?
+  [[ $vrc -eq 4 ]] || die "($mode) RC16FA-11-B: verify-export exit $vrc, expected 4 (pending node verification)"
+  python3 - "$WORK/verify.json" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1]))
+assert d["node_verification"] == "pending", d
+assert [v["name"] for v in d["pending_volumes"]] == ["rk-csi-pv"], d
+assert "verify-rollback-node" in d["node_commands"][0]["command"], d
+print("PASS: RC16FA-11-B export pending node verification of rk-csi-pv")
+PY
+  # This harness wrote rk-csi-pv's directory by hand (no driver identity record):
+  # the node check cannot verify it, refuses (exit 4) and writes no evidence.
+  local nrc=0
+  "$RK_BIN" migrate verify-rollback-node "$EXPORT_MANIFEST" --node-name f036-node \
+    --data-dir "$RK_DATA" --evidence-out "$WORK/f036-node.evidence.json" -o json \
+    >"$WORK/node-verify.json" || nrc=$?
+  [[ $nrc -eq 4 && ! -e "$WORK/f036-node.evidence.json" ]] ||
+    die "($mode) RC16FA-11-B: unrecorded rk-csi-pv not refused by the node check (exit $nrc)"
+  grep -q "no rk-csi-local identity record" "$WORK/node-verify.json" ||
+    die "($mode) RC16FA-11-B: node check refused rk-csi-pv for another reason: $(cat "$WORK/node-verify.json")"
 
   # Negative check 2: tampered trailer, truncated snapshot, missing exported_keys manifest must exit 3.
   cp "$EXPORT_DB" "$WORK/tampered.db"
