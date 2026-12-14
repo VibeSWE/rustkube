@@ -55,6 +55,18 @@
 //! otherwise). A directory is removed without crossing into another
 //! filesystem, and never while anything is still mounted below it.
 //!
+//! The CNI `DEL` searches the plugin dirs the node's `ADD` did: the search
+//! path each node persists at startup (`<data-dir>/cni/node-cni-settings.json`),
+//! else (a node started by an older binary) its configured `--cni-bin-dir`s,
+//! read as systemd starts the units: the server config `RUSTKUBE_CONFIG`
+//! selects (the caller's, else the unit environment file's, else
+//! `config.yaml`) and the agent's `RUSTKUBE_AGENT_ARGS` (its `--data-dir`
+//! is scanned too); see [`Layout::add_installed`] and
+//! [`Layout::cni_search_path`]. A plugin it cannot find fails that step, the
+//! attachment is reported as left behind, and the data dir holding its
+//! journal is kept even without `--keep-data`, so a later uninstall retries
+//! the `DEL`.
+//!
 //! **`--keep-data`** keeps the data dirs and `/etc/rustkube` (config, join
 //! token), so a reinstall resumes the same cluster; mounts below the data
 //! dirs are still unmounted and pods still stopped.
@@ -182,11 +194,22 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         layout.bin = b;
     }
     let mut warnings: Vec<String> = Vec::new();
-    if let Err(e) = layout.add_server_config() {
-        warnings.push(format!(
-            "server config not readable ({e}); using the default paths"
-        ));
-    }
+    let env_file = match std::fs::read_to_string(crate::service::ENV_FILE) {
+        Ok(text) => Some(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            warnings.push(format!(
+                "{} not readable ({e}); its RUSTKUBE_CONFIG / RUSTKUBE_AGENT_ARGS are not applied",
+                crate::service::ENV_FILE
+            ));
+            None
+        }
+    };
+    warnings.extend(layout.add_installed(&InstalledSources {
+        env_file,
+        process_config: std::env::var("RUSTKUBE_CONFIG").ok(),
+        default_config: PathBuf::from(rustkube_server_single::config_file::DEFAULT_CONFIG_PATH),
+    }));
     let opts = Options {
         keep_data: a.keep_data,
     };

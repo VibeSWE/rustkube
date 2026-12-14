@@ -20,24 +20,41 @@ use super::{CNI_NETWORK, CniAttachment, HostportRules, Layout, OWNED_ROUTE_PROTO
 const PROCESS_GRACE: Duration = Duration::from_secs(90);
 /// How long a killed cgroup may take to become empty.
 const CGROUP_DRAIN: Duration = Duration::from_secs(15);
-/// CNI plugin dirs searched for the `DEL` (the server's defaults).
-const CNI_BIN_DIRS: [&str; 3] = ["/opt/cni/bin", "/usr/libexec/cni", "/usr/lib/cni"];
 
 /// Runs `steps` in order; one result per step. Progress goes to `err`
 /// unless `quiet`.
+///
+/// A tree holding the journal of an attachment whose CNI `DEL` failed is
+/// not removed (that step fails): the journal is the only record a later
+/// `rustkube uninstall` can retry the `DEL` from (the IPAM lease, hostport
+/// rules and veth it frees).
 pub fn execute(
     layout: &Layout,
     steps: &[Step],
     err: &mut dyn Write,
     quiet: bool,
 ) -> Vec<Result<(), String>> {
+    let mut failed_journals: Vec<PathBuf> = Vec::new();
     steps
         .iter()
         .map(|st| {
             if !quiet {
                 drop(writeln!(err, "{} {}", st.action(), st.target()));
             }
-            run_step(layout, st)
+            if let Step::RemoveTree(t) = st {
+                let held = failed_journals.iter().filter(|j| j.starts_with(t)).count();
+                if held > 0 {
+                    return Err(format!(
+                        "kept: holds the CNI journal of {held} attachment(s) whose DEL failed \
+                         (a later `rustkube uninstall` retries it)"
+                    ));
+                }
+            }
+            let res = run_step(layout, st);
+            if let (Step::CniDel(a), Err(_)) = (st, &res) {
+                failed_journals.push(a.state_dir.clone());
+            }
+            res
         })
         .collect()
 }
@@ -49,7 +66,7 @@ fn run_step(layout: &Layout, st: &Step) -> Result<(), String> {
         Step::DaemonReload => systemctl(&["daemon-reload"]),
         Step::StopProcesses { exe, .. } => stop_processes(exe, &layout.cgroup_parents),
         Step::KillCgroup(cg) => kill_cgroup(cg),
-        Step::CniDel(a) => cni_del(a),
+        Step::CniDel(a) => cni_del(a, &layout.cni_search_path(&a.state_dir)),
         Step::DeleteHostportRules(h) => delete_hostport(h),
         Step::DeleteForwardAccept(tool) => {
             rustkube_server_single::forward_accept::remove(tool).map(|_| ())
@@ -204,7 +221,10 @@ fn kill_cgroup(cg: &Path) -> Result<(), String> {
     }
 }
 
-fn cni_del(a: &CniAttachment) -> Result<(), String> {
+/// CNI `DEL` of `a` from its journal record (the exact config list,
+/// `prevResult`, netns, `CNI_ARGS` and runtime config of the `ADD`), with
+/// the plugins found in `bin_dirs`, the node's own search path.
+pub fn cni_del(a: &CniAttachment, bin_dirs: &[PathBuf]) -> Result<(), String> {
     let journal = rk_cni::ResultJournal::new(&a.state_dir);
     let key = (
         a.network.as_str(),
@@ -223,18 +243,10 @@ fn cni_del(a: &CniAttachment) -> Result<(), String> {
         return Ok(());
     };
     // `<data>/cni` (server / agent journals) or `<data>/cni/results`.
-    let cni_dir = if a.state_dir.ends_with("results") {
-        a.state_dir.parent().unwrap_or(&a.state_dir).to_path_buf()
-    } else {
-        a.state_dir.clone()
-    };
+    let cni_dir = super::cni_data_dir(&a.state_dir).join("cni");
     let rt = rk_cni::CniRuntime::new(rk_cni::CniRuntimeConfig {
         conf_dir: cni_dir.join("net.d"),
-        bin_dirs: CNI_BIN_DIRS
-            .iter()
-            .map(PathBuf::from)
-            .filter(|d| d.is_dir())
-            .collect(),
+        bin_dirs: bin_dirs.to_vec(),
         state_dir: a.state_dir.clone(),
         netns_dir: cni_dir.join("netns"),
         ..rk_cni::CniRuntimeConfig::default()
@@ -461,13 +473,16 @@ mod tests {
         kill_cgroup(&tmp.path().join("nope")).unwrap();
         delete_link("rk-no-such-link0").unwrap();
         // An attachment whose journal is already gone was torn down already.
-        cni_del(&CniAttachment {
-            state_dir: tmp.path().join("cni/results"),
-            network: "rustkube".to_owned(),
-            container_id: "ab".repeat(32),
-            ifname: "eth0".to_owned(),
-            host_ifaces: vec![],
-        })
+        cni_del(
+            &CniAttachment {
+                state_dir: tmp.path().join("cni/results"),
+                network: "rustkube".to_owned(),
+                container_id: "ab".repeat(32),
+                ifname: "eth0".to_owned(),
+                host_ifaces: vec![],
+            },
+            &[],
+        )
         .unwrap();
         assert_eq!(populated(tmp.path()), None);
     }

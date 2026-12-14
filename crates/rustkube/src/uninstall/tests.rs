@@ -875,3 +875,222 @@ fn overlay_residue_is_reported_in_text_and_json() {
         "{e}"
     );
 }
+
+/// The default search path: `/opt/cni/bin`, then the distro dirs.
+fn default_cni_search_path() -> Vec<PathBuf> {
+    vec![
+        pb("/opt/cni/bin"),
+        pb("/usr/libexec/cni"),
+        pb("/usr/lib/cni"),
+    ]
+}
+
+#[test]
+fn f322_cni_del_searches_the_journals_nodes_persisted_then_configured_path() {
+    let mut layout = Layout::default();
+    layout.data_dirs.push(pb("/srv/rk"));
+    let conf = |l: &mut Layout, dirs: &[&str]| {
+        l.set_cni_path(
+            Path::new("/srv/rk"),
+            dirs.iter().map(|d| pb(d)).collect(),
+            CniPathSource::Configured,
+        );
+    };
+    conf(&mut layout, &["/opt/rk-rehearsal-cni", "/opt/other"]);
+    // Both journal layouts of that data dir, in the configured order.
+    for state_dir in ["/srv/rk/cni", "/srv/rk/cni/results"] {
+        assert_eq!(
+            layout.cni_search_path(Path::new(state_dir)),
+            [pb("/opt/rk-rehearsal-cni"), pb("/opt/other")],
+            "{state_dir}"
+        );
+    }
+    // Another node's journals keep their own (here: unconfigured) path.
+    assert_eq!(
+        layout.cni_search_path(Path::new("/var/lib/rustkube-agent/cni")),
+        default_cni_search_path()
+    );
+    // The configured default dir alone searches the distro dirs too, as
+    // the default pod network's ADD did.
+    conf(&mut layout, &["/opt/cni/bin"]);
+    assert_eq!(
+        layout.cni_search_path(Path::new("/srv/rk/cni")),
+        default_cni_search_path()
+    );
+    // A persisted path is used verbatim and a configured one never
+    // replaces it.
+    layout.set_cni_path(
+        Path::new("/srv/rk"),
+        vec![pb("/opt/cni/bin")],
+        CniPathSource::Persisted,
+    );
+    conf(&mut layout, &["/opt/elsewhere"]);
+    assert_eq!(
+        layout.cni_search_path(Path::new("/srv/rk/cni")),
+        [pb("/opt/cni/bin")]
+    );
+    assert_eq!(
+        cni_data_dir(Path::new("/srv/rk/cni/results")),
+        Path::new("/srv/rk")
+    );
+    assert_eq!(cni_data_dir(Path::new("/srv/rk/cni")), Path::new("/srv/rk"));
+}
+
+/// A temp host: `default_config` holds `server_yaml`; `env` is the unit
+/// environment file text.
+fn installed(
+    dir: &Path,
+    server_yaml: &str,
+    env: Option<&str>,
+    process_config: Option<&str>,
+) -> (Layout, Vec<String>) {
+    let default_config = dir.join("config.yaml");
+    std::fs::write(&default_config, server_yaml).unwrap();
+    let mut layout = Layout::default();
+    let warnings = layout.add_installed(&InstalledSources {
+        env_file: env.map(str::to_owned),
+        process_config: process_config.map(str::to_owned),
+        default_config,
+    });
+    (layout, warnings)
+}
+
+#[test]
+fn f322_server_config_is_the_one_the_service_selects() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let d = tmp.path();
+    let yaml = |data: &str, bin: &str| {
+        format!(
+            "single-node: true\ndata-dir: {}\ncni-bin-dir:\n  - {bin}\n  - /b/cni\n",
+            d.join(data).display()
+        )
+    };
+    let node = d.join("node conf.yaml");
+    std::fs::write(&node, yaml("node-data", "/opt/node cni")).unwrap();
+    let default_yaml = yaml("default-data", "/opt/default-cni");
+    // config.yaml alone: repeatable dirs in order.
+    let (l, w) = installed(d, &default_yaml, None, None);
+    assert!(w.is_empty(), "{w:?}");
+    assert_eq!(l.data_dirs, [d.join("default-data")]);
+    assert_eq!(
+        l.cni_search_path(&d.join("default-data/cni")),
+        [pb("/opt/default-cni"), pb("/b/cni")]
+    );
+    // The unit environment file's RUSTKUBE_CONFIG (quoted, with a space)
+    // selects another file: its data dir and plugin dirs, not config.yaml's.
+    let env = format!("# proxies\nRUSTKUBE_CONFIG=\"{}\"\n", node.display());
+    let (l, w) = installed(d, &default_yaml, Some(&env), None);
+    assert!(w.is_empty(), "{w:?}");
+    assert_eq!(l.data_dirs, [d.join("node-data")]);
+    assert_eq!(
+        l.cni_search_path(&d.join("node-data/cni")),
+        [pb("/opt/node cni"), pb("/b/cni")]
+    );
+    // The caller's own RUSTKUBE_CONFIG is an explicit override.
+    let (l, _) = installed(
+        d,
+        &default_yaml,
+        Some(&env),
+        Some(d.join("config.yaml").to_str().unwrap()),
+    );
+    assert_eq!(l.data_dirs, [d.join("default-data")]);
+    // An unreadable selected config is a warning, not a guess.
+    let (l, w) = installed(
+        d,
+        &default_yaml,
+        Some("RUSTKUBE_CONFIG=/nonexistent.yaml\n"),
+        None,
+    );
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert!(l.data_dirs.is_empty());
+}
+
+#[test]
+fn f322_agent_args_from_the_env_file_follow_systemd_and_last_wins() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let d = tmp.path();
+    let server = format!(
+        "single-node: true\ndata-dir: {}\n",
+        d.join("server").display()
+    );
+    // No RUSTKUBE_AGENT_ARGS (a commented one does not count): the agent
+    // keeps its default data dir and the default search path.
+    let (l, _) = installed(
+        d,
+        &server,
+        Some("HTTPS_PROXY=http://proxy:3128\n# RUSTKUBE_AGENT_ARGS=--cni-bin-dir /no\n"),
+        None,
+    );
+    assert_eq!(l.data_dirs, [d.join("server")]);
+    // Individually quoted values with spaces, both flag forms, a line
+    // continuation; the last --data-dir / --cni-bin-dir wins, and the
+    // custom worker data dir is scanned like any other.
+    let env = format!(
+        "RUSTKUBE_AGENT_ARGS=\"--node-name w1 --cni-bin-dir=/opt/first \\\n  --data-dir '{}' --cni-bin-dir '/opt/rk cni'\"\n",
+        d.join("agent data").display()
+    );
+    let (l, w) = installed(d, &server, Some(&env), None);
+    assert!(w.is_empty(), "{w:?}");
+    assert_eq!(l.data_dirs, [d.join("server"), d.join("agent data")]);
+    assert_eq!(
+        l.cni_search_path(&d.join("agent data/cni")),
+        [pb("/opt/rk cni")]
+    );
+    // A custom data dir without --cni-bin-dir: scanned, default path.
+    let env = format!(
+        "RUSTKUBE_AGENT_ARGS=--data-dir={}\n",
+        d.join("w2").display()
+    );
+    let (l, _) = installed(d, &server, Some(&env), None);
+    assert_eq!(l.data_dirs, [d.join("server"), d.join("w2")]);
+    assert_eq!(
+        l.cni_search_path(&d.join("w2/cni")),
+        default_cni_search_path()
+    );
+    // A relative data dir cannot be located: reported, not scanned.
+    let (l, w) = installed(
+        d,
+        &server,
+        Some("RUSTKUBE_AGENT_ARGS='--data-dir rel'\n"),
+        None,
+    );
+    assert_eq!(l.data_dirs, [d.join("server")]);
+    assert!(w.iter().any(|w| w.contains("--data-dir rel")), "{w:?}");
+}
+
+#[test]
+fn f322_persisted_settings_win_over_the_configuration() {
+    let tmp = tempfile::TempDir::new().unwrap();
+    let d = tmp.path();
+    let data = d.join("data");
+    let server = format!(
+        "single-node: true\ndata-dir: {}\ncni-bin-dir: /opt/configured\n",
+        data.display()
+    );
+    rustkube_server_single::node_cni_settings::record(
+        &data,
+        Path::new("/etc/cni/net.d"),
+        &[pb("/opt/old")],
+    )
+    .unwrap();
+    rustkube_server_single::node_cni_settings::record(
+        &data,
+        Path::new("/etc/cni/net.d"),
+        &[pb("/opt/new")],
+    )
+    .unwrap();
+    let (l, w) = installed(d, &server, None, None);
+    assert!(w.is_empty(), "{w:?}");
+    assert_eq!(
+        l.cni_search_path(&data.join("cni")),
+        [pb("/opt/new"), pb("/opt/old")]
+    );
+    // A malformed record: a warning, and the configured dirs apply.
+    std::fs::write(rustkube_server_single::node_cni_settings::path(&data), "{").unwrap();
+    let (l, w) = installed(d, &server, None, None);
+    assert_eq!(w.len(), 1, "{w:?}");
+    assert_eq!(
+        l.cni_search_path(&data.join("cni")),
+        [pb("/opt/configured")]
+    );
+}

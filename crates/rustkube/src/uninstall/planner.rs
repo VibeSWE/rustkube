@@ -6,6 +6,7 @@ use std::net::Ipv4Addr;
 use std::path::{Component, Path, PathBuf};
 
 use rk_cni::overlay::{KernelNeigh, KernelRule, LinkDetails, MacAddr, SrcRule};
+use rustkube_server_single::node_cni_settings;
 use rustkube_server_single::node_network::HostRoute;
 use rustkube_server_single::pod_overlay::{self, REPLY_TABLE};
 
@@ -238,6 +239,10 @@ pub struct Layout {
     /// Overlay device names (`--vxlan-device`): only a device of one of
     /// these names that passes [`pod_overlay::is_owned_device`] is removed.
     pub vxlan_devices: Vec<String>,
+    /// The CNI plugin search path of each node, keyed by its data dir
+    /// (whose `cni` journals that node's `ADD`s wrote): the CNI `DEL`
+    /// searches these ([`Self::cni_search_path`]).
+    pub cni_paths: Vec<CniSearchPath>,
 }
 
 impl Layout {
@@ -262,17 +267,19 @@ impl Layout {
                 rk_proxy::rk_proxy_ebpf::desired::DEFAULT_PIN_ROOT,
             )],
             vxlan_devices: vec![pod_overlay::DEFAULT_DEVICE.to_owned()],
+            cni_paths: Vec::new(),
         }
     }
 
-    /// Adds the paths of the server configuration this host would run with
-    /// (`/etc/rustkube/config.yaml` / `RUSTKUBE_CONFIG`), if it parses.
+    /// Adds the paths of the server configuration `argv` selects
+    /// (`["server", "--config", PATH]`, or `["server"]`: `RUSTKUBE_CONFIG` /
+    /// `/etc/rustkube/config.yaml`), if it parses.
     ///
     /// # Errors
     /// The parse error text (the defaults still apply).
-    pub fn add_server_config(&mut self) -> Result<(), String> {
+    pub fn add_server_config_from(&mut self, argv: &[&str]) -> Result<(), String> {
         use rustkube_server_single::cli::{Command, parse_args};
-        let cfg = match parse_args(["server"]) {
+        let cfg = match parse_args(argv.iter().copied()) {
             Ok(Command::RunSingleNode(cfg) | Command::ResealEncryptionMarker(cfg)) => cfg,
             Ok(_) => return Ok(()),
             Err(e) => return Err(e.message().to_owned()),
@@ -294,7 +301,152 @@ impl Layout {
         if !self.vxlan_devices.contains(device) {
             self.vxlan_devices.push(device.clone());
         }
+        self.set_cni_path(
+            &cfg.data_dir,
+            cfg.cni.bin_dirs.clone(),
+            CniPathSource::Configured,
+        );
         Ok(())
+    }
+
+    /// Adds what the installed units run with, as systemd starts them:
+    /// the server config `RUSTKUBE_CONFIG` selects (the caller's own
+    /// `process_config` first, an explicit override; then the unit
+    /// environment file's; then `default_config`), the agent's
+    /// `--data-dir` / `--cni-bin-dir` from the environment file's
+    /// `RUSTKUBE_AGENT_ARGS` (expanded after the unit's own `--data-dir`, so
+    /// the last one wins, as in `rustkube agent`), and then every data dir's
+    /// persisted [`node_cni_settings`], which win over the configuration.
+    /// Returns what could not be read (the defaults then apply).
+    pub fn add_installed(&mut self, src: &InstalledSources) -> Vec<String> {
+        use crate::systemd_env::{lookup, split_exec_words};
+        let mut warnings = Vec::new();
+        let non_empty = |v: Option<String>| v.filter(|v| !v.is_empty());
+        let env = src.env_file.as_deref();
+        let config = non_empty(src.process_config.clone())
+            .or_else(|| non_empty(env.and_then(|t| lookup(t, "RUSTKUBE_CONFIG"))))
+            .or_else(|| {
+                src.default_config
+                    .is_file()
+                    .then(|| src.default_config.display().to_string())
+            });
+        let argv: Vec<&str> = match &config {
+            Some(c) => vec!["server", "--config", c.as_str()],
+            None => vec!["server"],
+        };
+        if let Err(e) = self.add_server_config_from(&argv) {
+            warnings.push(format!(
+                "server config not readable ({e}); using the default paths"
+            ));
+        }
+        if let Some(args) = env.and_then(|t| lookup(t, "RUSTKUBE_AGENT_ARGS")) {
+            if let Err(e) = self.add_agent_args(&split_exec_words(&args)) {
+                warnings.push(e);
+            }
+        }
+        for d in self.data_dirs.clone() {
+            match node_cni_settings::load(&d) {
+                Ok(Some(s)) => self.set_cni_path(&d, s.search_path(), CniPathSource::Persisted),
+                Ok(None) => {}
+                Err(e) => warnings.push(format!(
+                    "persisted CNI settings not readable ({e}); its CNI DEL uses the configured plugin dirs"
+                )),
+            }
+        }
+        warnings
+    }
+
+    /// Adds the agent's effective `--data-dir` (a data dir like any other:
+    /// scanned, unmounted below and removed under the same rules) and
+    /// `--cni-bin-dir` from its extra arguments `args`.
+    ///
+    /// # Errors
+    /// The effective data dir is not a normalized absolute path (ignored).
+    pub fn add_agent_args(&mut self, args: &[String]) -> Result<(), String> {
+        let mut data_dir = PathBuf::from(service::AGENT_DATA_DIR);
+        let mut bin_dir = None;
+        let mut i = 0;
+        while let Some(arg) = args.get(i) {
+            i += 1;
+            let (flag, value) = match arg.split_once('=') {
+                Some((f, v)) => (f, Some(v.to_owned())),
+                None => match args.get(i).filter(|v| !v.starts_with("--")) {
+                    Some(v) => {
+                        i += 1;
+                        (arg.as_str(), Some(v.clone()))
+                    }
+                    None => (arg.as_str(), None),
+                },
+            };
+            match (flag, value) {
+                ("--cni-bin-dir", Some(v)) => bin_dir = Some(PathBuf::from(v)),
+                ("--data-dir", Some(v)) => data_dir = PathBuf::from(v),
+                _ => {}
+            }
+        }
+        if !is_normalized_absolute(&data_dir) {
+            return Err(format!(
+                "agent --data-dir {} is not a normalized absolute path: not scanned",
+                data_dir.display()
+            ));
+        }
+        push_unique(&mut self.data_dirs, data_dir.clone());
+        if let Some(b) = bin_dir {
+            self.set_cni_path(&data_dir, vec![b], CniPathSource::Configured);
+        }
+        Ok(())
+    }
+
+    /// Sets the CNI search path of the node with `data_dir`; a configured
+    /// path never replaces a persisted one.
+    pub fn set_cni_path(&mut self, data_dir: &Path, bin_dirs: Vec<PathBuf>, source: CniPathSource) {
+        let new = CniSearchPath {
+            data_dir: data_dir.to_path_buf(),
+            bin_dirs,
+            source,
+        };
+        match self.cni_paths.iter_mut().find(|p| p.data_dir == data_dir) {
+            Some(p)
+                if p.source == CniPathSource::Persisted && source == CniPathSource::Configured => {}
+            Some(p) => *p = new,
+            None => self.cni_paths.push(new),
+        }
+    }
+
+    /// The plugin search path for the CNI `DEL` of an attachment journaled
+    /// in `state_dir` (`<data-dir>/cni` or `<data-dir>/cni/results`): the
+    /// node's persisted search path (what its `ADD`s searched, earlier
+    /// paths after), else its configured `--cni-bin-dir`s in order (a node
+    /// started by a binary that persisted nothing). The default
+    /// `/opt/cni/bin` alone (or no configuration found) also searches the
+    /// distro dirs, as the default pod network's `ADD` did
+    /// ([`default_cni::plan_dirs`]). Upstream libcni's `DEL` uses the
+    /// runtime's plugin path too, not a cached one. Never filtered: a
+    /// missing dir fails the `DEL` naming it.
+    ///
+    /// [`default_cni::plan_dirs`]: rustkube_server_single::default_cni::plan_dirs
+    #[must_use]
+    pub fn cni_search_path(&self, state_dir: &Path) -> Vec<PathBuf> {
+        use rustkube_server_single::config::DEFAULT_CNI_BIN_DIR;
+        use rustkube_server_single::default_cni::DISTRO_BIN_DIRS;
+        let data_dir = cni_data_dir(state_dir);
+        let found = self
+            .cni_paths
+            .iter()
+            .find(|p| p.data_dir == data_dir)
+            .filter(|p| !p.bin_dirs.is_empty());
+        match found {
+            Some(p)
+                if p.source == CniPathSource::Persisted
+                    || p.bin_dirs != [PathBuf::from(DEFAULT_CNI_BIN_DIR)] =>
+            {
+                p.bin_dirs.clone()
+            }
+            _ => core::iter::once(DEFAULT_CNI_BIN_DIR)
+                .chain(DISTRO_BIN_DIRS)
+                .map(PathBuf::from)
+                .collect(),
+        }
     }
 
     /// The directory of [`Self::bin`].
@@ -302,6 +454,49 @@ impl Layout {
     pub fn bin_dir(&self) -> &Path {
         self.bin.parent().unwrap_or_else(|| Path::new("/"))
     }
+}
+
+/// The data dir of CNI journal dir `state_dir` (`<data>/cni` or
+/// `<data>/cni/results`).
+#[must_use]
+pub fn cni_data_dir(state_dir: &Path) -> &Path {
+    let cni = if state_dir.ends_with("results") {
+        state_dir.parent().unwrap_or(state_dir)
+    } else {
+        state_dir
+    };
+    cni.parent().unwrap_or(cni)
+}
+
+/// Where [`Layout::add_installed`] reads what the installed units run with.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct InstalledSources {
+    /// Text of the units' environment file ([`service::ENV_FILE`]), if any.
+    pub env_file: Option<String>,
+    /// The caller's own `RUSTKUBE_CONFIG`: an explicit override.
+    pub process_config: Option<String>,
+    /// The implicit server config (`/etc/rustkube/config.yaml`).
+    pub default_config: PathBuf,
+}
+
+/// Where a node's [`CniSearchPath`] came from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CniPathSource {
+    /// The node's own record ([`node_cni_settings`]).
+    Persisted,
+    /// Its configuration (a node started before it persisted one).
+    Configured,
+}
+
+/// One node's CNI plugin search path.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CniSearchPath {
+    /// The node's data dir.
+    pub data_dir: PathBuf,
+    /// The dirs, in search order.
+    pub bin_dirs: Vec<PathBuf>,
+    /// Where they came from.
+    pub source: CniPathSource,
 }
 
 fn push_unique(v: &mut Vec<PathBuf>, p: PathBuf) {
