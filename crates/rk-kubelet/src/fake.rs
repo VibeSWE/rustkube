@@ -1416,6 +1416,7 @@ struct RtState {
     /// F-340: like `lose_start_replies`, and the container already exited
     /// (its script's code) when the reply is lost.
     exit_before_lost_start_replies: HashMap<String, u32>,
+    exit_after_start_replies: HashMap<String, u32>,
     /// `list_containers` failures armed by every lost start reply (the
     /// runtime is still unreachable right after it).
     list_outage_after_lost_start: u32,
@@ -1663,6 +1664,7 @@ impl FakeRuntime {
                     device_cgroup: None,
                     lose_start_replies: HashMap::new(),
                     exit_before_lost_start_replies: HashMap::new(),
+                    exit_after_start_replies: HashMap::new(),
                     list_outage_after_lost_start: 0,
                     refuse_remove_running: false,
                     localhost_apparmor: None,
@@ -2263,6 +2265,16 @@ impl FakeRuntime {
     pub fn exit_before_lost_start_replies(&self, name: &str, n: u32) {
         lock(&self.inner.state)
             .exit_before_lost_start_replies
+            .insert(name.to_owned(), n);
+    }
+
+    /// F340-R3-1: the next `n` `start_container` calls of containers named
+    /// `name` succeed, and the container has already exited with its
+    /// script's code when the reply arrives: the end-of-sync listing is the
+    /// first to report the exit.
+    pub fn exit_after_start_replies(&self, name: &str, n: u32) {
+        lock(&self.inner.state)
+            .exit_after_start_replies
             .insert(name.to_owned(), n);
     }
 
@@ -3199,6 +3211,15 @@ impl PodRuntime for FakeRuntime {
                         ErrorKind::Timeout,
                         format!("injected lost start reply for {name:?}"),
                     )));
+                }
+                if let Some(n) = st
+                    .exit_after_start_replies
+                    .get_mut(&name)
+                    .filter(|n| **n > 0)
+                {
+                    *n -= 1;
+                    drop(st);
+                    self.inner.exit(id, script.code_for(attempt), 0);
                 }
                 return ready(Ok(()));
             }

@@ -22,6 +22,7 @@ mod containers;
 mod device_cgroup;
 mod devices;
 mod f340_r3;
+mod f340_r4;
 mod kubelet_status;
 mod lifecycle;
 mod network;
