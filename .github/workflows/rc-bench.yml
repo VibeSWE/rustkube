@@ -118,7 +118,14 @@ jobs:
           # gboat metadata resolver 169.254.169.254 for the nodes, which does not exist on GHA (setup failed with
           # "egress 000"). Point the staged copy at public resolvers, as conformance does with RK_NSPAWN_DNS.
           NS=$ST/tools/bench-vs-k3s-baseline/venue/nspawn-setup.sh
-          grep -q 'DNS=169.254.169.254' "$NS" && sed -i 's/DNS=169\.254\.169\.254/DNS=1.1.1.1\\nDNS=8.8.8.8/' "$NS"
+          # In-tree RK_NSPAWN_DNS knob (t3/bench-venue-dns, rc17+): passed by the run step, tree untouched. Older trees
+          # get the staged-copy patch, written to $ST/harness_override for the bench record (rc.py harness_override).
+          if grep -q 'RK_NSPAWN_DNS' "$NS"; then echo "venue: in-tree RK_NSPAWN_DNS"
+          elif grep -q 'DNS=169.254.169.254' "$NS"; then
+            sed -i 's/DNS=169\.254\.169\.254/DNS=1.1.1.1\\nDNS=8.8.8.8/' "$NS"
+            echo "nspawn-setup.sh: node resolver 169.254.169.254 -> 1.1.1.1 8.8.8.8 in the staged copy (gboat metadata resolver absent on GHA; venue only)" > "$ST/harness_override"
+            cat "$ST/harness_override"
+          fi
           grep -n 'DNS=' "$NS"
           V=$ST/tools/bench-vs-k3s-baseline/venue
           [ -f "$V/run-venue.sh" ] || { echo "RC tree lacks the venue driver"; exit 1; }
@@ -139,9 +146,9 @@ jobs:
         run: |
           set +e -uo pipefail   # the default shell is bash -e: keep going to print + upload the venue log
           sudo rm -f /var/tmp/rkvenue.rc /var/tmp/rkvenue.log /var/tmp/rkvenue-result.tgz
-          sudo bash -c 'exec bash /tmp/rkvenue/tools/bench-vs-k3s-baseline/venue/run-venue.sh /tmp/rkvenue >/var/tmp/rkvenue.log 2>&1'
+          sudo env RK_NSPAWN_DNS="1.1.1.1 8.8.8.8" bash -c 'exec bash /tmp/rkvenue/tools/bench-vs-k3s-baseline/venue/run-venue.sh /tmp/rkvenue >/var/tmp/rkvenue.log 2>&1'
           rc=$?; echo "run-venue rc=$rc"; sudo tail -n 40 /var/tmp/rkvenue.log || true
-          mkdir -p res; sudo cp /var/tmp/rkvenue-result.tgz res/ 2>/dev/null; sudo cp /var/tmp/rkvenue.log res/ 2>/dev/null
+          mkdir -p res; sudo cp /var/tmp/rkvenue-result.tgz res/ 2>/dev/null; sudo cp /var/tmp/rkvenue.log res/ 2>/dev/null; cp /tmp/rkvenue/harness_override res/ 2>/dev/null
           sudo chown -R "$(id -u)" res; tar -xzf res/rkvenue-result.tgz -C res 2>/dev/null || true
           echo "### ${{ matrix.mode }}: $(cat res/rkvenue-out/RESULT 2>/dev/null || echo 'no RESULT') (rc=$rc)" >> "$GITHUB_STEP_SUMMARY"
           exit $rc
