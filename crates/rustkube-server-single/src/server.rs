@@ -712,6 +712,15 @@ where
     let owns_runtime = config.tears_down_pods_on_stop();
     let disable_agent = config.disable_agent;
 
+    // RC16FC-07-A2-1 / R3-4: without rk-proxy this run cannot reconcile a
+    // table a previous run kept; retire it before serving anything (the
+    // degraded path below returns its handle without ever starting the
+    // add-ons), failing the start closed.
+    if let Err(e) = crate::addons::retire_disabled_proxy_table(&config) {
+        shutdown_store(store).await;
+        return Err(e);
+    }
+
     // 3. Build empty SnapshotStore + authorizer chains + audit sink + not-yet-ready pipelines.
     //    The live RBAC authorizer FAILS CLOSED (non-superusers denied) whenever
     //    `rbac_syncer_healthy` is `false`; it is raised only once an authoritative
@@ -2237,7 +2246,14 @@ where
         //    default stop leaves it serving the pods the detached runtime
         //    keeps running, for the next start to re-adopt.
         let on_stop = crate::addons::ProxyTableOnStop::for_stop(self.owns_runtime);
-        let addons_stopped = Box::pin(core::mem::take(&mut self.addons).stop(on_stop)).await;
+        let held_proxy = self.addons.has_proxy();
+        let mut addons_stopped = Box::pin(core::mem::take(&mut self.addons).stop(on_stop)).await;
+        // R3-4: no run removed the table (bringup never started rk-proxy, or
+        // it was off): a stop taking the pods retires a kept one itself.
+        if on_stop == crate::addons::ProxyTableOnStop::Remove && !held_proxy {
+            addons_stopped =
+                addons_stopped.and(crate::addons::retire_after_terminal_stop(&self.data_dir));
+        }
         self.bg_shutdown.shutdown();
         for task in self.bg_tasks {
             let _joined = task.await;
