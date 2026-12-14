@@ -18,7 +18,8 @@
 //! [`conf_admwebhook`]: the `AdmissionWebhook` conformance regressions
 //! (timeout error / `?timeout=` query, defaulting after mutation,
 //! `service.path` validation and webhook-configuration self-protection);
-//! [`ca_leaf`]: a self-signed CA served as its own `caBundle`.
+//! [`ca_leaf`]: a self-signed CA served as its own `caBundle`;
+//! and [`options`]: `request.options` carries the decoded operation options.
 
 #[path = "admission_r3.rs"]
 mod r3;
@@ -28,6 +29,9 @@ mod conf_admwebhook;
 
 #[path = "admission_ca_leaf.rs"]
 mod ca_leaf;
+
+#[path = "admission_options.rs"]
+mod options;
 
 use core::future::Future;
 use core::pin::Pin;
