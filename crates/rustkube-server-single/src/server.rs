@@ -3955,7 +3955,7 @@ fn parse_bootstrap_tokens(
     join.bootstrap_tokens
         .iter()
         .map(|t| {
-            rk_authn::BootstrapToken::parse(t)
+            rk_authn::BootstrapToken::parse_spec(t)
                 .map_err(|e| crate::error::err_config(format!("invalid bootstrap token: {e}")))
         })
         .collect()

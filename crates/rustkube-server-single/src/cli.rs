@@ -267,7 +267,10 @@ Options:
                                visible on argv: prefer --bootstrap-token-file)
   --bootstrap-token-file <PATH>
                                Read bootstrap tokens (one per line, `#` comments) from a
-                               regular file without group/other access (repeatable)
+                               regular file without group/other access (repeatable).
+                               A line `<ID.SECRET> node=<NAME>` binds the token to node
+                               NAME only; it may also re-join an existing Node NAME
+                               (e.g. one kept by `migrate import`)
   --kubelet-cert-ttl-secs <N>  Max lifetime of kubelet certs issued to agents (default: 86400)
   --allow-volatile-wal         Allow WAL on tmpfs/ramfs (tests only)
   --anonymous-auth[=BOOL]      Allow anonymous requests as system:anonymous (default: true)
@@ -1142,7 +1145,7 @@ fn apply_flag(state: &mut ParseState, flag: &str, value: String) -> Result<(), S
                 .ok_or_else(|| err_config("--wal-segment-mib overflow"))?;
         }
         "--bootstrap-token" => {
-            rk_authn::BootstrapToken::parse(&value)
+            rk_authn::BootstrapToken::parse_spec(&value)
                 .map_err(|e| err_config(format!("invalid --bootstrap-token: {e}")))?;
             state
                 .cfg
@@ -2024,8 +2027,12 @@ fn parse_store_args(items: &[String]) -> Result<Command, ServerError> {
 const MAX_TOKEN_FILE_BYTES: u64 = 64 * 1024;
 
 /// Reads `--bootstrap-token-file`: a regular (never symlinked) file of at
-/// most 64 KiB without group/other permission bits, one `<id>.<secret>` per
-/// non-empty, non-`#` line.
+/// most 64 KiB without group/other permission bits, one token spec per
+/// non-empty, non-`#` line: `<id>.<secret>` (unbound), or
+/// `<id>.<secret> node=<name>` binding the token to exactly one node name
+/// (F-326, [`rk_authn::BootstrapToken::parse_spec`]: the only token that
+/// may re-join an EXISTING `Node` of that name, e.g. one kept by
+/// `rustkube migrate import`).
 fn read_bootstrap_token_file(path: &std::path::Path) -> Result<Vec<String>, ServerError> {
     use std::io::Read as _;
     let shown = path.display();
@@ -2069,7 +2076,7 @@ fn read_bootstrap_token_file(path: &std::path::Path) -> Result<Vec<String>, Serv
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        rk_authn::BootstrapToken::parse(line).map_err(|e| {
+        rk_authn::BootstrapToken::parse_spec(line).map_err(|e| {
             err_config(format!(
                 "--bootstrap-token-file {shown}: invalid token: {e}"
             ))
@@ -2203,6 +2210,27 @@ mod tests {
             cfg.agent_join.as_ref().unwrap().bootstrap_tokens,
             vec!["abcdef.0123456789abcdef".to_owned()]
         );
+        // F-326: node-bound lines are accepted next to plain ones.
+        std::fs::write(
+            &path,
+            "abcdef.0123456789abcdef\nghijkl.0123456789abcdef node=worker-1\n",
+        )
+        .unwrap();
+        let Command::RunSingleNode(cfg) =
+            parse_args(base.into_iter().chain(["--bootstrap-token-file", p])).unwrap()
+        else {
+            panic!("expected RunSingleNode");
+        };
+        assert_eq!(
+            cfg.agent_join.as_ref().unwrap().bootstrap_tokens,
+            vec![
+                "abcdef.0123456789abcdef".to_owned(),
+                "ghijkl.0123456789abcdef node=worker-1".to_owned()
+            ]
+        );
+        cfg.validate().unwrap();
+        std::fs::write(&path, "ghijkl.0123456789abcdef node=Bad_Name\n").unwrap();
+        assert!(parse_args(base.into_iter().chain(["--bootstrap-token-file", p])).is_err());
         std::fs::write(&path, "not-a-token\n").unwrap();
         assert!(parse_args(base.into_iter().chain(["--bootstrap-token-file", p])).is_err());
     }
