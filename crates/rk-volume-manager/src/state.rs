@@ -298,6 +298,21 @@ pub struct ActualVolume {
     pub(crate) stage_mounted: Option<bool>,
     /// What the staging path opened to when the stage completed.
     pub(crate) stage_root: Option<crate::observe::Root>,
+    /// A `Staged` stage whose global record is absent (rc17 audit2 r8 S1,
+    /// RC16FC-05-D-adopt / I3): `Some(pv_name)` (empty when unknown) from
+    /// the pod journal or registration that proved its identity. The
+    /// record is recreated from that proof and an intact stage before
+    /// anything else runs on the volume; until then it is never unstaged
+    /// and its publications are never torn down while the stage may
+    /// still be there.
+    pub(crate) unrecorded: Option<String>,
+    /// Pods removed while they were this stage's last user, held "not yet
+    /// unmounted" until the stage is unstaged and cleaned up, so the
+    /// kubelet's pod teardown still covers the device unmount (historic
+    /// P1-1b). In memory only: never journaled, never an owner (it never
+    /// holds or delays the unstage, rc17 audit2 r8 S1), and dropped as soon
+    /// as any pod wants the volume again.
+    pub(crate) releasing: BTreeSet<PodUid>,
     /// Last operation error.
     pub last_error: Option<String>,
     /// Consecutive failed operations.
@@ -321,6 +336,8 @@ impl ActualVolume {
             unowned_confirmed: false,
             stage_mounted: None,
             stage_root: None,
+            unrecorded: None,
+            releasing: BTreeSet::new(),
             last_error: None,
             failures: 0,
         }
@@ -446,10 +463,14 @@ impl ActualStateOfWorld {
 
     /// Whether any actual state still pins `pod`: a publication of it in
     /// any state (each backed by its pod journal, which is what attributes
-    /// a stage to the pod: rc17 audit2 r8 S1).
+    /// a stage to the pod: rc17 audit2 r8 S1), or a stage it was the last
+    /// user of that is not unstaged yet ([`ActualVolume::releasing`]).
     #[must_use]
     pub fn pod_has_volumes(&self, pod: &PodUid) -> bool {
-        self.volumes.values().any(|v| v.holds_pod(pod))
+        self.volumes.values().any(|v| {
+            v.holds_pod(pod)
+                || (v.global != GlobalMountState::NotStaged && v.releasing.contains(pod))
+        })
     }
 
     /// Mount state of `pod`'s volume `key`.
@@ -470,6 +491,12 @@ impl ActualStateOfWorld {
             };
         }
         if !desired {
+            if v.global != GlobalMountState::NotStaged && v.releasing.contains(pod) {
+                return match v.global {
+                    GlobalMountState::Staging => MountState::Staging,
+                    _ => MountState::Unstaging,
+                };
+            }
             return MountState::TornDown;
         }
         match v.global {
@@ -511,4 +538,9 @@ pub struct VolumeStatus {
     /// rc17 audit2 r8 S1): its desired pods and every pod with a
     /// publication of it.
     pub consumers: BTreeSet<PodUid>,
+    /// Why a stage nobody uses any more is kept staged without an error: a
+    /// reconstructed stage waits for the synced desired state, or its
+    /// confirmation as unowned, before its unstage (rc17 audit2 r8 item 5:
+    /// no hold without a reported reason).
+    pub held: Option<String>,
 }
