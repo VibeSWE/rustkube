@@ -1,0 +1,42 @@
+# Verification only. Check out the four-workflow change without this job.
+name: MQ RC build toolchain
+on:
+  push:
+    branches: [t3/mq-rc17-gcc-verify]
+permissions:
+  contents: read
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: b612453f01ddc2a2fae40cea90dc3ab1461f8d38
+          fetch-depth: 2
+      - name: Verify the candidate and install the RC toolchain packages
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "b612453f01ddc2a2fae40cea90dc3ab1461f8d38"
+          test "$(git rev-parse 'HEAD^{tree}')" = "5bee9409c2ed0433238baee87216348f3789c77b"
+          git diff --exit-code HEAD^ HEAD -- . ':!.github/workflows/'
+          # GCC startup objects affect the release digest even with the same rustc.
+          RC_GCC=13.3.0-6ubuntu2~24.04.2
+          # A 403 from the runner's third-party repo list must not abort or skip the pinned install.
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list; sudo apt-get update -qq || true
+          sudo apt-get install -y -qq protobuf-compiler "gcc-13=$RC_GCC" \
+            "gcc-13-x86-64-linux-gnu=$RC_GCC" "libgcc-13-dev=$RC_GCC"
+          dpkg-query -W gcc-13 gcc-13-x86-64-linux-gnu libgcc-13-dev libc6-dev
+          for p in gcc-13 gcc-13-x86-64-linux-gnu libgcc-13-dev; do got=$(dpkg-query -W -f='${Version}' "$p"); [ "$got" = "$RC_GCC" ] || { echo "GCC pin not applied: $p $got (want $RC_GCC)"; exit 1; }; done
+          gcc --version
+          printf 'int main(void) { return 0; }\n' | gcc -x c - -o "$RUNNER_TEMP/test-link"
+          "$RUNNER_TEMP/test-link"
+          readelf -p .comment "$RUNNER_TEMP/test-link"
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Check formatting and workspace rules
+        run: |
+          cargo fmt --all -- --check
+          cargo --locked xtask ci-fast --ledger conformance/ledger.toml
+          git diff --exit-code HEAD
