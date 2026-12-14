@@ -18,7 +18,8 @@
 //! [`conf_admwebhook`]: the `AdmissionWebhook` conformance regressions
 //! (timeout error / `?timeout=` query, defaulting after mutation,
 //! `service.path` validation and webhook-configuration self-protection);
-//! and [`options`]: `request.options` carries the decoded operation options.
+//! [`options`] and [`options_delete`]: `request.options` carries the
+//! decoded operation options (delete-time and repeated `dryRun` included).
 
 #[path = "admission_r3.rs"]
 mod r3;
@@ -28,6 +29,9 @@ mod conf_admwebhook;
 
 #[path = "admission_options.rs"]
 mod options;
+
+#[path = "admission_options_delete.rs"]
+mod options_delete;
 
 use core::future::Future;
 use core::pin::Pin;
