@@ -1293,16 +1293,22 @@ pub struct ProxyNftApplier<B> {
     local_route_source: LocalRouteSource,
     pending_udp_evictions: BTreeMap<PendingConcreteUdpEvictionKey, UdpRouteExposure>,
     pending_nodeport_udp_evictions: BTreeMap<PendingNodePortUdpEvictionKey, UdpRouteExposure>,
-    /// RC16FC-07: the [`UdpStaleFilter`] of the last committed state, `None`
-    /// before this applier's first commit and while an apply that changes it
-    /// has not committed (the live dataplane is then unknown).
-    udp_committed: Option<UdpStaleFilter>,
-    /// RC16FC-07: the filter the live UDP conntrack table was last reconciled
-    /// against (upstream `CleanStaleEntries`); `None` until the first
-    /// reconcile, so every applier reconciles once over whatever a predecessor
-    /// (kept or retired table) left. A reconcile is owed whenever it differs
-    /// from [`Self::udp_committed`].
-    udp_reconciled: Option<UdpStaleFilter>,
+    /// RC16FC-07: the [`UdpReconcileTarget`] of the last committed state,
+    /// `None` before this applier's first commit. R5-1: an apply that fails
+    /// keeps it (a definite failure leaves the old generation live; an
+    /// uncertain or partial one sets `needs_full_resync`, and no reconcile
+    /// runs until a full sync commits and replaces it).
+    udp_committed: Option<UdpReconcileTarget>,
+    /// RC16FC-07-R5-3: the UDP serving endpoints the live conntrack table was
+    /// last reconciled for; `None` until the first reconcile.
+    udp_swept_endpoints: Option<UdpServingEndpoints>,
+    /// RC16FC-07-R5-3: a reconcile is owed, as upstream runs it (v1.37.3
+    /// nftables/proxier.go:1916-1919 after a sync whose UDP endpoints changed,
+    /// endpointschangetracker.go:212-229): set when an apply begins towards UDP
+    /// serving endpoints other than [`Self::udp_swept_endpoints`] (so on every
+    /// applier's first apply, whatever a predecessor left), cleared only by a
+    /// successful reconcile of [`Self::udp_committed`].
+    udp_reconcile_due: bool,
     exposed_udp_routes: RetainedExposedUdpRouteMap,
     pending_cleanup: PendingCleanup,
     tracker: InstalledTracker,
@@ -1454,7 +1460,8 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             pending_udp_evictions: BTreeMap::new(),
             pending_nodeport_udp_evictions: BTreeMap::new(),
             udp_committed: None,
-            udp_reconciled: None,
+            udp_swept_endpoints: None,
+            udp_reconcile_due: false,
             exposed_udp_routes: BTreeMap::new(),
             pending_cleanup: PendingCleanup::default(),
             tracker: InstalledTracker::default(),
@@ -1625,7 +1632,7 @@ impl<B> ProxyNftApplier<B> {
 
     /// Whether a UDP conntrack reconcile of the committed state is owed.
     fn udp_reconcile_owed(&self) -> bool {
-        self.udp_committed.is_some() && self.udp_reconciled != self.udp_committed
+        self.udp_reconcile_due && self.udp_committed.is_some()
     }
 
     /// Number of stale UDP conntrack tuples and deferred NodePort eviction intents
@@ -1923,7 +1930,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
     #[allow(clippy::too_many_lines)]
     pub fn sync_full(&mut self, state: &ProxyState) -> Result<ApplyReport, NftError> {
         validate_ifname(&state.config.tailscale.interface)?;
-        let udp_target = udp_stale_filter(state);
+        let udp_target = udp_reconcile_target(state);
         self.begin_udp_apply(&udp_target);
 
         // Probe kernel `nf_tables` availability via the fixed `NFT_MSG_GETGEN` request on
@@ -2193,7 +2200,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         let Some(active_gen) = self.tracker.active_gen.clone() else {
             return self.sync_full(target_state);
         };
-        let udp_target = udp_stale_filter(target_state);
+        let udp_target = udp_reconcile_target(target_state);
         self.begin_udp_apply(&udp_target);
 
         let mut staged = StagedPlan::default();
@@ -3375,15 +3382,14 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         reconciled.and(evicted)
     }
 
-    /// RC16FC-07: an apply towards a state whose [`UdpStaleFilter`] is
-    /// `target` begins. Unless the live conntrack table is already reconciled
-    /// against exactly `target`, the apply may leave (partially) committed
-    /// rules translating to backends outside the last reconciled filter: the
-    /// reconcile is owed again, against the state that commits next.
-    fn begin_udp_apply(&mut self, target: &UdpStaleFilter) {
-        if self.udp_reconciled.as_ref() != Some(target) {
-            self.udp_reconciled = None;
-            self.udp_committed = None;
+    /// RC16FC-07-R5-3: an apply towards `target` begins. When its UDP serving
+    /// endpoints differ from those last reconciled (an upstream trigger, or
+    /// this applier's first apply), a reconcile is owed; it stays owed,
+    /// whatever the apply's outcome, until it succeeds. A Service-only change
+    /// (a new Service without endpoints, a frontend address) is no trigger.
+    fn begin_udp_apply(&mut self, target: &UdpReconcileTarget) {
+        if self.udp_swept_endpoints.as_ref() != Some(&target.endpoints) {
+            self.udp_reconcile_due = true;
         }
     }
 
@@ -3395,20 +3401,75 @@ impl<B: NftBackend> ProxyNftApplier<B> {
     /// or a retired table) left. A failure stays owed and is retried; without
     /// a conntrack cleaner nothing is owed.
     fn flush_udp_reconcile(&mut self) -> Result<(), NftError> {
-        if !self.udp_reconcile_owed() {
+        // R5-1: after an uncertain or partial commit the live rules match no
+        // known state; the full sync that follows commits one first.
+        if !self.udp_reconcile_owed() || self.tracker.needs_full_resync {
             return Ok(());
         }
         let Some(committed) = self.udp_committed.as_ref() else {
             return Ok(());
         };
-        match self.conntrack_cleaner.as_mut() {
-            Some(cleaner) if !committed.is_empty() => {
-                cleaner.reconcile_udp(committed)?;
+        let endpoints = committed.endpoints.clone();
+        if self.conntrack_cleaner.is_some() && !committed.filter.is_empty() {
+            let mut filter = committed.filter.clone();
+            if filter.has_node_ports() {
+                // Verifier `udp_overlap_clusterip_kept`: a NodePort judges only
+                // flows to where it accepts traffic. Addresses unknown (the
+                // discovery failed): no NodePort judges anything this sweep,
+                // the `ip:port` frontends are still swept and the sweep is
+                // done, never owed forever; a stale NodePort flow then waits
+                // for the next trigger (upstream skips NodePorts too when it
+                // cannot tell, cleanup.go:113-117).
+                let dsts = self.node_port_reconcile_destinations().unwrap_or_default();
+                filter.set_node_port_destinations(dsts);
             }
-            _ => {}
+            if let Some(cleaner) = self.conntrack_cleaner.as_mut() {
+                cleaner.reconcile_udp(&filter)?;
+            }
         }
-        self.udp_reconciled = Some(committed.clone());
+        self.udp_swept_endpoints = Some(endpoints);
+        self.udp_reconcile_due = false;
         Ok(())
+    }
+
+    /// RC16FC-07 (verifier `udp_overlap_clusterip_kept`): the addresses the
+    /// committed NodePorts accept traffic on, as host prefixes: the configured
+    /// `node_port_addresses`, or every local address (the `AllLocal` scope,
+    /// with its Tailscale CGNAT exclusion). A discovery failure is an error
+    /// (the caller then lets no NodePort judge anything).
+    fn node_port_reconcile_destinations(&mut self) -> Result<Vec<IpCidr>, NftError> {
+        let addrs: Vec<IpAddr> = match snapshot_nodeport_addr_scope(&self.current_config()) {
+            NodePortAddrScope::Explicit(addrs) => addrs,
+            NodePortAddrScope::AllLocal {
+                exclude_cgnat,
+                cgnat_v4,
+                cgnat_v6,
+            } => {
+                let mut cache: DiscoveredLocalAddrsCache = BTreeMap::new();
+                let mut err = None;
+                match Self::discover_local_addrs_cached(
+                    &mut self.node_port_addr_discoverer,
+                    &self.tailscale,
+                    &mut cache,
+                    &mut err,
+                    exclude_cgnat,
+                    cgnat_v4,
+                    cgnat_v6,
+                ) {
+                    Some(addrs) => addrs.to_vec(),
+                    None => {
+                        return Err(err.unwrap_or_else(|| {
+                            NftError::new(
+                                NftErrorKind::Io,
+                                "udp reconcile",
+                                "NodePort addresses unknown",
+                            )
+                        }));
+                    }
+                }
+            }
+        };
+        Ok(addrs.into_iter().filter_map(host_cidr).collect())
     }
 
     fn flush_scoped_udp_evictions(&mut self) -> Result<(), NftError> {
@@ -4138,7 +4199,8 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         self.exposed_udp_routes.clear();
         self.pending_cleanup.clear();
         self.udp_committed = None;
-        self.udp_reconciled = None;
+        self.udp_swept_endpoints = None;
+        self.udp_reconcile_due = true;
     }
 }
 
@@ -5309,6 +5371,40 @@ fn effective_node_port_addrs(config: &ProxyConfig) -> (BTreeSet<Ipv4Addr>, BTree
         }
     }
     (v4, v6)
+}
+
+/// `ip` as a host prefix (`/32`, `/128`).
+fn host_cidr(ip: IpAddr) -> Option<IpCidr> {
+    match ip {
+        IpAddr::V4(a) => Ipv4Cidr::new(a, 32).ok().map(IpCidr::V4),
+        IpAddr::V6(a) => Ipv6Cidr::new(a, 128).ok().map(IpCidr::V6),
+    }
+}
+
+/// RC16FC-07-R5-3: the serving endpoints of every UDP Service port that has
+/// any; a change of it is upstream's reconcile trigger
+/// (endpointschangetracker.go:212-229 sets `ConntrackCleanupRequired` for an
+/// endpoints change of a UDP Service, never for a Service-only change).
+type UdpServingEndpoints = BTreeMap<ServicePortId, Vec<BackendEndpoint>>;
+
+/// RC16FC-07: what a UDP conntrack reconcile of one state needs.
+#[derive(Clone, Debug, Default)]
+struct UdpReconcileTarget {
+    filter: UdpStaleFilter,
+    endpoints: UdpServingEndpoints,
+}
+
+fn udp_reconcile_target(state: &ProxyState) -> UdpReconcileTarget {
+    let endpoints = state
+        .services
+        .iter()
+        .filter(|(id, rule)| id.protocol == Protocol::Udp && !rule.serving_endpoints.is_empty())
+        .map(|(id, rule)| (id.clone(), rule.serving_endpoints.clone()))
+        .collect();
+    UdpReconcileTarget {
+        filter: udp_stale_filter(state),
+        endpoints,
+    }
 }
 
 /// RC16FC-07-A2-2: the upstream `CleanStaleEntries` filter of `state`: each UDP
