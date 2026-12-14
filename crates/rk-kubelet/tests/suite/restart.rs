@@ -14,7 +14,7 @@ use rk_kubelet::router::RuntimeRouter;
 use rk_kubelet::runtime::{
     ContainerConfig, IdMapping, PodRuntime, SandboxConfig, UserNamespaceMapping, container_id,
 };
-use rk_kubelet::{Clock as _, Deps, Kubelet, KubeletEnv, SharedClock, TokioClock};
+use rk_kubelet::{Deps, Kubelet, KubeletEnv, SharedClock, TokioClock};
 
 use crate::harness::{
     Harness, NS, base_wall, condition, config, container, exec_handler, exec_probe, pod, status_of,
@@ -1298,7 +1298,7 @@ async fn ungraceful_reboot_with_a_wiped_runtime_restarts_with_bumped_count() {
     );
     assert_eq!(again.restart_count, 1);
     assert_eq!(
-        again.last_state.terminated.as_deref(),
+        again.last_state.terminated.as_ref(),
         Some(&last),
         "kubelet restart erased the reconstructed lastState"
     );
