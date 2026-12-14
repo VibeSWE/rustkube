@@ -133,16 +133,23 @@ async fn f333_r2_rc16_crd_with_now_invalid_default_stays_served_across_restart()
             condition("Established", "InitialNamesAccepted", "")]},
     });
 
-    // Admission is strict: the same CRD cannot be created today.
+    // Admission is strict: the same CRD cannot be created today. The cause
+    // keeps upstream's reason, value and default path (F-333 audit2 R2-04:
+    // `ValidateDefaults` passes kube-openapi's `InvalidType` through as
+    // `field.TypeInvalid`, `validation.go:221-226`; the error names the
+    // validator's root, the default itself, so its relative path is empty).
+    let default_cause = |v: &str| {
+        format_cause(
+            "spec.versions[0].schema.openAPIV3Schema.properties[spec].properties[host].default",
+            "",
+            "hostname",
+            &format!("{v:?}"),
+        )
+    };
     let mut create = stored.clone();
     create.as_object_mut().unwrap().remove("status");
     let reply = admin.post(CRDS, &create).await;
-    assert_eq!(reply.code, 422, "{}", reply.text);
-    assert!(
-        reply.text.contains("must be of type hostname"),
-        "{}",
-        reply.text
-    );
+    assert_eq!(causes(&reply), [default_cause("a b")], "create");
 
     let key = format!("/registry/apiextensions.k8s.io/customresourcedefinitions/{name}");
     handle
@@ -188,18 +195,13 @@ async fn f333_r2_rc16_crd_with_now_invalid_default_stays_served_across_restart()
     let mut obj = admin.get(&crd_path).await.expect(200).json;
     obj["metadata"]["labels"] = json!({"touched": "yes"});
     let reply = admin.put(&crd_path, &obj).await;
-    assert_eq!(reply.code, 422, "{}", reply.text);
-    assert!(
-        reply.text.contains("must be of type hostname"),
-        "{}",
-        reply.text
-    );
+    assert_eq!(causes(&reply), [default_cause("a b")], "relabel");
     admin.get(&base).await.expect(200);
     // ... and of a changed default.
     obj["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]["host"]
         ["default"] = json!("c d");
     let reply = admin.put(&crd_path, &obj).await;
-    assert_eq!(reply.code, 422, "{}", reply.text);
+    assert_eq!(causes(&reply), [default_cause("c d")], "changed default");
     admin.get(&h1).await.expect(200);
     handle.shutdown().await.unwrap();
 }
