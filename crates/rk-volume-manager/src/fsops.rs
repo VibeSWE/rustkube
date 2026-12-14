@@ -5,6 +5,7 @@
 
 use std::borrow::Cow;
 use std::fs::File;
+use std::os::fd::AsFd;
 use std::path::Path;
 
 use rk_mount::rustix::fs::{Mode, OFlags};
@@ -182,45 +183,57 @@ pub(crate) fn cleanup_stage(
     )
 }
 
-/// Creates the pod volume dir (parent of the publish target, named by the
-/// durable `dir_name`) and records the publish intent.
+/// Durably records the `pending` journal of a CSI publish before its
+/// bind, and returns whether the publication completed before (rc17
+/// audit2 r8 S2): a journal already at the directory that is `complete` or
+/// [`VolData::ever_completed`] makes this setup walk-free whatever the
+/// caller believed (`rkEverCompleted` set, nothing owed). An existing
+/// journal that cannot be read counts as completed: the conservative
+/// answer never changes ownership.
 pub(crate) fn prepare_publish(
     root: &File,
     paths: &KubeletPaths,
     dirs: &DurableDirs,
     pod: &PodUid,
     dir_name: &str,
-    journal: &VolData,
-) -> Result<()> {
+    mut journal: VolData,
+) -> Result<bool> {
     let rel = format!(
         "{}/{dir_name}",
         paths.rel_pod_plugin_dir(pod, VolumePlugin::Csi)
     );
     ensure_dir(root, &rel)?;
-    journal.store_durable(&paths.root().join(rel), paths.root(), dirs)
+    let dir = paths.root().join(rel);
+    let before = VolData::load(&dir).map_or(true, |j| j.is_some_and(|j| j.completed_once()));
+    if before {
+        journal.ever_completed = true;
+        journal.ownership_owed = false;
+    }
+    journal.store_durable(&dir, paths.root(), dirs)?;
+    Ok(journal.ever_completed)
 }
 
 /// Applies `fsGroup` to a freshly published CSI target (drivers without
-/// `VOLUME_MOUNT_GROUP`, upstream `ReadWriteOnceWithFSType` policy).
-pub(crate) fn apply_fs_group_to_target(
-    root: &File,
-    paths: &KubeletPaths,
-    target: &Path,
+/// `VOLUME_MOUNT_GROUP`, upstream `ReadWriteOnceWithFSType` policy), on the
+/// root captured right after its `NodePublishVolume` (rc17 audit2
+/// RC16FC-05-J-capture): `fd` is reopened `O_RDONLY | O_DIRECTORY |
+/// O_NOFOLLOW`, never resolved from the path again.
+pub(crate) fn apply_fs_group_to_root(
+    fd: &impl AsFd,
     gid: u32,
     read_only: bool,
     policy: rk_mount::FsGroupChangePolicy,
 ) -> Result<()> {
-    let Some(rel) = paths.relative(target) else {
-        return Ok(());
-    };
-    let fd = rk_mount::open_in_root(
-        root,
-        &rel.to_string_lossy(),
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-    )?;
+    let dir = rk_mount::rustix::fs::openat(
+        fd,
+        ".",
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| Error::new(ErrorKind::Io, format!("reopen the captured root: {e}")))?;
     let mut opts = FsGroupOptions::new(gid).with_policy(policy);
     opts.read_only = read_only;
-    rk_mount::apply_fs_group(&fd, &opts)?;
+    rk_mount::apply_fs_group(&dir, &opts)?;
     Ok(())
 }
 
