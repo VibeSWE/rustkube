@@ -1852,13 +1852,28 @@ async fn rc16fa_01_damaged_interior_wal_frame_refuses_startup_without_writing() 
 /// `SIGKILL`; recovery still treats it as a torn tail and truncates there, so the restart reaches
 /// ready with cm-1 and cm-2 and without cm-3. `torn` zeroes the second half of the frame (a torn
 /// write inside the preallocated segment); otherwise one payload byte is flipped.
+/// Verification only (rc17 WAL r7 follow-up, audit2 R7-A2): fresh data dirs a case may use to set up its layout
+/// premise. A dir is replaced ONLY when the pre-mutation layout check fails (a background frame landed after the
+/// target); every check after the mutation counts once.
+const WALK_PREMISE_ATTEMPTS: u32 = 5;
+
 async fn rc16fa_01_residual_last_frame(torn: bool) {
+    for attempt in 1..=WALK_PREMISE_ATTEMPTS {
+        if rc16fa_01_residual_attempt(torn, attempt).await {
+            return;
+        }
+    }
+    panic!("cm-3 never the newest segment's last frame in {WALK_PREMISE_ATTEMPTS} fresh data dirs");
+}
+
+/// One fixture of [`rc16fa_01_residual_last_frame`]; `false` when the layout premise failed before any mutation.
+async fn rc16fa_01_residual_attempt(torn: bool, attempt: u32) -> bool {
     use rk_wal::frame::{BLOCK, FRAME_HEADER_LEN, decode_segment_header, peek_frame_len};
     let bin = std::env::var_os("RUSTKUBE_SERVER_SINGLE_BIN").map_or_else(
         || PathBuf::from(env!("CARGO_BIN_EXE_rustkube-server-single")),
         PathBuf::from,
     );
-    let dir = TempDir::new().unwrap();
+    let dir = walk_tmp();
     let data_dir = dir.path();
     let wal_dir = data_dir.join("store").join("wal");
     let boot1 = SpawnedSingleNode::start(&bin, data_dir, "walres-node").await;
@@ -1909,11 +1924,13 @@ async fn rc16fa_01_residual_last_frame(torn: bool) {
         .iter()
         .find(|(o, l)| img[*o..*o + *l].windows(needle.len()).any(|w| w == needle))
         .expect("cm-3 frame in the newest segment");
-    assert_eq!(
-        frames.last().map(|f| f.0),
-        Some(last),
-        "cm-3 is the newest segment's last frame (no successor)"
-    );
+    if frames.last().map(|f| f.0) != Some(last) {
+        eprintln!(
+            "RESIDUAL premise: attempt {attempt}: cm-3 (offset {last}) is not the last of {} frames (a background frame landed after it): fresh data dir",
+            frames.len()
+        );
+        return false;
+    }
     if torn {
         // A torn write loses the frame's tail INCLUDING payload bytes: zero from cm-3's value onward (zeroing only
         // the second half of a 4096-byte frame hit block padding alone and left the record intact).
@@ -1984,6 +2001,7 @@ async fn rc16fa_01_residual_last_frame(torn: bool) {
     );
     assert_eq!(code_new, 201, "the truncated log accepts an append: {body_new}");
     assert_eq!(got2, vec![200, 200, 404, 200], "the append replays after a restart; cm-3 stays gone");
+    true
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2341,6 +2359,17 @@ async fn rc16fa_01_r2_torn_append_embedding_frame_image_truncates() {
 /// zeroes the slot. The restart must reach ready with the first small create and without the second.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rc16fa_01_r3_torn_write_into_recycled_slot_truncates() {
+    for attempt in 1..=WALK_PREMISE_ATTEMPTS {
+        if walr3_recycled_attempt(attempt).await {
+            return;
+        }
+    }
+    panic!("final-2 never the last frame of the recycled slot in {WALK_PREMISE_ATTEMPTS} fresh data dirs");
+}
+
+/// One fixture of [`rc16fa_01_r3_torn_write_into_recycled_slot_truncates`]; `false` when the layout premise failed
+/// before any mutation.
+async fn walr3_recycled_attempt(attempt: u32) -> bool {
     use rk_wal::frame::{BLOCK, decode_segment_header, peek_frame_len};
     let bin = std::env::var_os("RUSTKUBE_SERVER_SINGLE_BIN").map_or_else(
         || PathBuf::from(env!("CARGO_BIN_EXE_rustkube-server-single")),
@@ -2405,7 +2434,10 @@ async fn rc16fa_01_r3_torn_write_into_recycled_slot_truncates() {
     assert_eq!(code, 201, "{b}");
     drop(boot1); // SIGKILL
     let (seg2, _, slot2) = headers().into_iter().max_by_key(|h| h.1).unwrap();
-    assert_eq!((seg2.clone(), slot2), (seg_path.clone(), slot), "both small creates in the same active segment");
+    if (seg2.clone(), slot2) != (seg_path.clone(), slot) {
+        eprintln!("R3 recycled premise: attempt {attempt}: final-2 not in final-1's segment (slot {slot2} vs {slot}): fresh data dir");
+        return false;
+    }
     let mut img = std::fs::read(&seg_path).unwrap();
     let mut frames = Vec::new();
     let mut off = BLOCK;
@@ -2418,7 +2450,13 @@ async fn rc16fa_01_r3_torn_write_into_recycled_slot_truncates() {
     }
     let needle = b"walr3-acked-final-2";
     let (o, l) = *frames.last().expect("frames in the active segment");
-    let at_n = img[o..o + l].windows(needle.len()).position(|w| w == needle).expect("final-2 is the last frame");
+    let Some(at_n) = img[o..o + l].windows(needle.len()).position(|w| w == needle) else {
+        eprintln!(
+            "R3 recycled premise: attempt {attempt}: final-2 is not the last of {} frames (a background frame landed after it): fresh data dir",
+            frames.len()
+        );
+        return false;
+    };
     let mut from = o + at_n + 5;
     if from % 512 == 0 {
         from += 1;
@@ -2452,6 +2490,7 @@ async fn rc16fa_01_r3_torn_write_into_recycled_slot_truncates() {
     println!("R3 recycled: codes big-1/final-1/final-2 after restart: {got:?}");
     assert_eq!(got, vec![200, 200, 404], "truncation at the torn final frame drops only final-2");
     boot2.stop_gracefully().await;
+    true
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -2497,14 +2536,30 @@ fn walr3_headers(wal_dir: &std::path::Path) -> Vec<(PathBuf, u64, u32, u8)> {
     v
 }
 
-/// Verification only (wal-proof r7b): with `RK_WAL_KEEP` set, the data dir outlives the test (also on panic), so the
-/// workflow can keep a failing case's WAL image; the workflow removes the dirs of passing cases.
-fn walk_tmp() -> TempDir {
-    let mut d = TempDir::new().unwrap();
-    if std::env::var_os("RK_WAL_KEEP").is_some() {
-        d.disable_cleanup(true);
+/// Verification only (wal-proof r7b; rc17 WAL r7 follow-up R7-A2): a case data dir that outlives a FAILING test (it
+/// is dropped while the thread panics) and, with `RK_WAL_KEEP` set, every test; its path is printed when kept, so
+/// the workflow keeps the failing WAL images.
+struct WalkDir(Option<TempDir>);
+
+impl WalkDir {
+    fn path(&self) -> &std::path::Path {
+        self.0.as_ref().expect("live data dir").path()
     }
-    d
+}
+
+impl Drop for WalkDir {
+    fn drop(&mut self) {
+        if let Some(mut d) = self.0.take() {
+            if std::thread::panicking() || std::env::var_os("RK_WAL_KEEP").is_some() {
+                d.disable_cleanup(true);
+                eprintln!("WALK kept data dir {}", d.path().display());
+            }
+        }
+    }
+}
+
+fn walk_tmp() -> WalkDir {
+    WalkDir(Some(TempDir::new().unwrap()))
 }
 
 fn walr3_bins() -> (PathBuf, PathBuf) {
@@ -2514,6 +2569,17 @@ fn walr3_bins() -> (PathBuf, PathBuf) {
     );
     let old = std::env::var_os("RK_WAL_RC16_BIN").map_or_else(|| bin.clone(), PathBuf::from);
     (bin, old)
+}
+
+/// Verification only (audit2 R7-A2): the "old" binary must be a real rc16 executable, not the candidate, and every
+/// segment header it wrote must be minor 0 (rc16 never zeroes a slot).
+fn walk_assert_rc16_minor0(h0: &[(PathBuf, u64, u32, u8)], bin: &std::path::Path, old: &std::path::Path, what: &str) {
+    let real = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|e| panic!("{what}: {}: {e}", p.display()));
+    assert_ne!(real(old), real(bin), "{what}: RK_WAL_RC16_BIN must be a separate rc16 executable, not the candidate");
+    assert!(!h0.is_empty(), "{what}: rc16 wrote no segment header");
+    let minors: Vec<(u32, u64, u8)> = h0.iter().map(|h| (h.2, h.1, h.3)).collect();
+    println!("{what}: rc16 {} wrote headers (slot epoch minor) {minors:?}", old.display());
+    assert!(minors.iter().all(|m| m.2 == 0), "{what}: rc16 headers must all be minor 0: {minors:?}");
 }
 
 fn walr3_cm(name: &str, b64: &str) -> String {
@@ -2542,6 +2608,7 @@ async fn rc16fa_01_r3_upgrade_rc16_r3_rc16_serves() {
     }
     b.stop_gracefully().await;
     let h0 = walr3_headers(&wal_dir);
+    walk_assert_rc16_minor0(&h0, &bin, &old, "UPGRADE");
     let b = SpawnedSingleNode::start(&bin, data_dir, "walup-node").await;
     assert!(b.banner.contains("ready in"), "the binary under test must open the rc16 data dir: {}", b.banner);
     for i in 1..=10 {
@@ -2649,6 +2716,7 @@ async fn rc16fa_01_r3_kills_during_prepare_and_rc16_ring_recycle_keep_acked_writ
         }
     }
     let h0 = walr3_headers(&wal_dir);
+    walk_assert_rc16_minor0(&h0, &bin, &old, "KILLS");
     let rc16_acked = acked.len();
     println!(
         "KILLS: rc16 ring after {rc16_acked} writes (slot epoch minor) {:?}, {rc16_recycles} recycles under rc16",
