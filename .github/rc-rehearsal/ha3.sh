@@ -103,7 +103,7 @@ apiVersion: v1
 kind: Pod
 metadata: {name: lp-$i, namespace: rkha}
 spec:
-  nodeName: $m
+  nodeSelector: {kubernetes.io/hostname: $m}  # NOT nodeName: local-path is WaitForFirstConsumer (needs the scheduler)
   terminationGracePeriodSeconds: 2
   containers: [{name: c, image: "$BUSY", command: ["sh", "-c", "[ -s /data/proof ] || echo $P > /data/proof; echo PROOF \$(cat /data/proof); exec sleep 1000000"], volumeMounts: [{name: v, mountPath: /data}]}]
   volumes: [{name: v, persistentVolumeClaim: {claimName: lp-$i}}]
