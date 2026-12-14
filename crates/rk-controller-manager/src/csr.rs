@@ -3423,16 +3423,14 @@ mod tests {
             .unwrap()
             .remove(0);
         let cert = rk_authn::parse_certificate(&der).unwrap();
-        // Repeated values come back in Go's DER `SET OF` order, as upstream
-        // decodes them (`sre & on-call` is a `UTF8String`, sorting first).
+        // Repeated values come back in Go's DER `SET OF` order (sorted by
+        // the encoded attribute, so by length first), as upstream decodes
+        // them: `dev` before `ops`, the shorter `ops` before `sre & on-call`.
         assert_eq!(cert.subject_cn.as_deref(), Some("alice"));
         assert_eq!(cert.subject_orgs, ["dev", "ops"]);
         assert_eq!(
             rk_authn::parse_name_attributes(&cert.subject_der).unwrap(),
-            rk_authn::SubjectAttributes {
-                organizational_unit: vec!["sre & on-call".to_owned(), "ops".to_owned()],
-                ..attrs
-            }
+            attrs
         );
         assert_eq!(cert.subject_der, subject, "same Name encoding as requested");
         assert!(!cert.san_is_critical(), "a subject names the holder");
