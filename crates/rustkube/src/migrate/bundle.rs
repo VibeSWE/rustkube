@@ -456,12 +456,13 @@ impl CrdNames {
     }
 }
 
-/// RC16FA-04-T/U/V: the one accepted-names check, shared by the bundle reader and the
-/// planner. An empty `status.acceptedNames` is a pending definition: its spec names
-/// serve. A populated one (any field set) must name the spec's plural and kind, and
-/// its listKind, when set, the spec's (defaulted to `<kind>List`): upstream stores and
-/// serves the objects under the accepted names while the import keys and serves them
-/// under the spec's, so a partial or divergent set is refused.
+/// RC16FA-04-T/U/V/W/X: the one accepted-names check, shared by the bundle reader and
+/// the planner. An empty `status.acceptedNames` is a pending definition: its spec
+/// names serve. A populated one (any field set) must carry a plural and a kind
+/// (RC16FA-04-W: also when the spec lacks them), equal to the spec's, and its
+/// listKind, when set, must be the spec's (defaulted to `<kind>List`). Upstream stores
+/// and serves the objects under the accepted names, so a partial or divergent set —
+/// a pending or conflicting rename included — is refused, never guessed.
 pub(super) fn accepted_names_mismatch(spec: &CrdNames, accepted: &CrdNames) -> Option<String> {
     let populated = !accepted.kind.is_empty()
         || !accepted.plural.is_empty()
@@ -470,24 +471,42 @@ pub(super) fn accepted_names_mismatch(spec: &CrdNames, accepted: &CrdNames) -> O
     if !populated {
         return None;
     }
+    let reconcile = "reconcile the definition's names on the source (until NamesAccepted \
+                     reports them) and export again";
+    if let Some(field) = [("plural", &accepted.plural), ("kind", &accepted.kind)]
+        .into_iter()
+        .find_map(|(f, a)| a.is_empty().then_some(f))
+    {
+        return Some(format!(
+            "status.acceptedNames is set but has no {field} (a partial set of accepted \
+             names): {reconcile}"
+        ));
+    }
     let spec_list = if spec.list_kind.is_empty() {
         format!("{}List", spec.kind)
     } else {
         spec.list_kind.clone()
     };
     [
-        ("plural", &accepted.plural, &spec.plural, false),
-        ("kind", &accepted.kind, &spec.kind, false),
-        ("listKind", &accepted.list_kind, &spec_list, true),
+        ("plural", &accepted.plural, &spec.plural),
+        ("kind", &accepted.kind, &spec.kind),
     ]
     .into_iter()
-    .find(|(_, a, s, optional)| a != s && !(*optional && a.is_empty()))
-    .map(|(field, a, s, _)| {
+    .find(|(_, a, s)| a != s)
+    .map(|(field, a, s)| {
         format!(
-            "status.acceptedNames.{field} `{a}` is not spec.names.{field} `{s}` (a populated \
-             acceptedNames must name the spec's plural, kind and listKind: upstream stores and \
-             serves the objects under its accepted names, the import under the spec's)"
+            "status.acceptedNames.{field} `{a}` is not spec.names.{field} `{s}` (the source \
+             stores and serves the objects under its accepted names): {reconcile}"
         )
+    })
+    .or_else(|| {
+        let a = &accepted.list_kind;
+        (!a.is_empty() && *a != spec_list).then(|| {
+            format!(
+                "status.acceptedNames.listKind `{a}` is not spec.names.listKind `{spec_list}`: \
+                 a pending or conflicting listKind rename is not supported; {reconcile}"
+            )
+        })
     })
 }
 
