@@ -1,0 +1,77 @@
+# DO NOT LAND: F-329 branch-only verify. Each code slice alone: fmt + clippy
+# -D warnings (all targets) for rustkube; the head: xtask ci-fast, the
+# migrate unit tests and the import/export snapshot suites, MSRV 1.85.0.
+name: F-329 verify
+
+on:
+  push:
+    branches:
+      - t3/rc17-import-crd-v1beta1-verify
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  slice-clippy:
+    name: clippy ${{ matrix.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        sha:
+          - 43aaf1258
+          - 21c42c91d5ac1f9d5b873efd0770bfd292269cea
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: checkout slice
+        run: git checkout ${{ matrix.sha }} && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: clippy, rustfmt
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --locked -p rustkube --no-deps --all-targets -- -D warnings
+
+  tests:
+    name: tests head
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 21c42c91d5ac1f9d5b873efd0770bfd292269cea
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: swap
+        run: |
+          sudo fallocate -l 16G /swapfile2 && sudo chmod 600 /swapfile2
+          sudo mkswap /swapfile2 && sudo swapon /swapfile2 && free -g
+      - name: xtask ci-fast
+        run: cargo --locked xtask ci-fast
+      - name: migrate unit tests
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: cargo test --locked -p rustkube --lib migrate::
+      - name: import/export snapshot suites
+        env:
+          CARGO_BUILD_JOBS: "2"
+        run: cargo test --locked -p rustkube --test suite -- export_snapshot import_snapshot
+
+  msrv:
+    name: MSRV 1.85.0 head
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 21c42c91d5ac1f9d5b873efd0770bfd292269cea
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: check rustkube on MSRV
+        run: cargo check --locked -p rustkube --all-targets
