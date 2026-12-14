@@ -89,6 +89,14 @@ fn read_link(path: &Path) -> Result<Option<PathBuf>, Errno> {
     }
 }
 
+/// `path` opened `O_PATH` (following symlinks; a directory or a file).
+///
+/// # Errors
+/// The open failure.
+pub(crate) fn open_path(path: &Path) -> io::Result<OwnedFd> {
+    rfs::open(path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty()).map_err(io::Error::from)
+}
+
 impl Root {
     /// Whether the root is the driver's symlink (no mount point of its own).
     pub(crate) const fn is_link(&self) -> bool {

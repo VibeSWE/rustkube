@@ -306,6 +306,39 @@ pub trait CsiVolumeHost: Send + Sync + 'static {
     /// [`ErrorKind::Volume`]: the pod's volume directory is kept and the
     /// teardown retried.
     fn unpublish(&self, pod_uid: &str) -> Result<()>;
+    /// [`Self::publish`], returning each volume's host path with an
+    /// `O_PATH` descriptor of its publication root that the host verified
+    /// (rc17 audit2 RC16FC-05-J): the kubelet pins that descriptor and
+    /// never reopens the path. The default opens each returned path (for
+    /// hosts that cannot verify a root themselves).
+    ///
+    /// # Errors
+    /// As [`Self::publish`], or an open failure.
+    fn publish_pinned(
+        &self,
+        pod_uid: &str,
+        volumes: &[(&str, &CsiVolume)],
+    ) -> Result<BTreeMap<String, (PathBuf, std::os::fd::OwnedFd)>> {
+        self.publish(pod_uid, volumes)?
+            .into_iter()
+            .map(|(name, path)| {
+                let fd = rk_mount::rustix::fs::open(
+                    &path,
+                    rk_mount::rustix::fs::OFlags::PATH
+                        | rk_mount::rustix::fs::OFlags::DIRECTORY
+                        | rk_mount::rustix::fs::OFlags::CLOEXEC,
+                    rk_mount::rustix::fs::Mode::empty(),
+                )
+                .map_err(|e| {
+                    err(
+                        ErrorKind::Volume,
+                        format!("volume {name:?}: open {}: {e}", path.display()),
+                    )
+                })?;
+                Ok((name, (path, fd)))
+            })
+            .collect()
+    }
     /// CSI unique volume names (`kubernetes.io/csi/<driver>^<handle>`)
     /// currently mounted, staged, or being torn down on this node, to publish
     /// in `Node.status.volumesInUse`.
@@ -3763,34 +3796,22 @@ impl HostVolumeManager {
                 _ => None,
             })
             .collect();
-        let published = host.publish(pod_uid, &wanted)?;
+        // The publication roots (a bind mount, or the driver's symlink to
+        // the volume directory), each pinned by the descriptor the host
+        // verified: never reopened here (rc17 audit2 RC16FC-05-J).
+        let mut published = host.publish_pinned(pod_uid, &wanted)?;
         for (name, csi) in wanted {
-            let path = published.get(name).ok_or_else(|| {
+            let (path, fd) = published.remove(name).ok_or_else(|| {
                 err(
                     ErrorKind::Volume,
                     format!("volume {name:?}: the CSI volume host returned no path"),
-                )
-            })?;
-            // The publication root (a bind mount, or the driver's symlink
-            // to the volume directory) pinned as a directory.
-            let fd = rk_mount::rustix::fs::open(
-                path,
-                rk_mount::rustix::fs::OFlags::PATH
-                    | rk_mount::rustix::fs::OFlags::DIRECTORY
-                    | rk_mount::rustix::fs::OFlags::CLOEXEC,
-                rk_mount::rustix::fs::Mode::empty(),
-            )
-            .map_err(|e| {
-                err(
-                    ErrorKind::Volume,
-                    format!("volume {name:?}: open {}: {e}", path.display()),
                 )
             })?;
             if csi.read_only {
                 out.read_only.insert(name.to_owned());
             }
             out.handles.insert(name.to_owned(), VolumeHandle::new(fd));
-            out.paths.insert(name.to_owned(), path.clone());
+            out.paths.insert(name.to_owned(), path);
             out.kubelet_managed.insert(name.to_owned());
         }
         Ok(out)
