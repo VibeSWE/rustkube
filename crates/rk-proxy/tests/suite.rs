@@ -1927,7 +1927,9 @@ async fn r3_p2_6_graceful_shutdown_propagates_final_flush_error() {
 
 #[tokio::test]
 async fn r4_p1_3_p1_5_p1_8_udp_conntrack_failure_advances_nft_baseline_when_endpoint_returns() {
-    use rk_proxy_nft::{FakeConntrackCleaner, NftError, NftErrorKind, SetElemData};
+    use rk_proxy_nft::{
+        CtEntry, CtTuple, FakeConntrackCleaner, NFPROTO_IPV4, NftError, NftErrorKind, SetElemData,
+    };
 
     let mock = MockClient::with_format(ContentFormat::Protobuf);
     let udp_svc = ServiceResource(build_service(
@@ -2008,12 +2010,49 @@ async fn r4_p1_3_p1_5_p1_8_udp_conntrack_failure_advances_nft_baseline_when_endp
             .expect("sync timeout")
     );
 
-    // Step 1: `{A, B} -> {A}` succeeds in nftables while conntrack eviction FAILS!
-    cleaner.inject_error(NftError::new(
-        NftErrorKind::Io,
-        "ctnetlink",
-        "transient ct eviction failure",
-    ));
+    // Live sessions through the VIP to A, B and C.
+    let flow = |client: u8, backend: u8| {
+        let ip = |o: [u8; 4]| IpAddr::V4(Ipv4Addr::from(o));
+        let (cl, vip, be) = (
+            ip([10, 244, 2, client]),
+            ip([10, 96, 55, 1]),
+            ip([10, 244, 1, backend]),
+        );
+        CtEntry {
+            family: NFPROTO_IPV4,
+            orig: CtTuple {
+                src_ip: cl,
+                dst_ip: vip,
+                proto: 17,
+                src_port: 4000,
+                dst_port: 53,
+            },
+            reply: CtTuple {
+                src_ip: be,
+                dst_ip: cl,
+                proto: 17,
+                src_port: 5353,
+                dst_port: 4000,
+            },
+            id: None,
+        }
+    };
+    let (flow_a, flow_b, flow_c) = (flow(1, 10), flow(2, 11), flow(3, 12));
+    for f in [flow_a, flow_b, flow_c] {
+        cleaner.insert_entry(f);
+    }
+
+    // Step 1: `{A, B, C} -> {A}` succeeds in nftables while conntrack cleanup FAILS!
+    let fail = || {
+        NftError::new(
+            NftErrorKind::Io,
+            "ctnetlink",
+            "transient ct cleanup failure",
+        )
+    };
+    cleaner.inject_error(fail());
+    cleaner.inject_reconcile_error(fail());
+    cleaner.inject_revalidate_error(fail());
     let eps_a = make_udp_eps("3", &["10.244.1.10"]);
     assert!(
         eps_watch_tx.push_event(ClientWatchEvent::Modified(encode_raw(
@@ -2046,9 +2085,9 @@ async fn r4_p1_3_p1_5_p1_8_udp_conntrack_failure_advances_nft_baseline_when_endp
 
     // Step 2: BEFORE the 250ms retry fires, `{A, B}` returns (restoring `B` while `C` stays removed)!
     // Because controller advanced its committed baseline to `{A}`, diff(`{A}`, `{A, B}`) MUST
-    // re-add `B` in nftables (moving back to `svc_vmap_v4` with 2 backends) AND drain the
-    // pending UDP conntrack eviction queue cleanly (evicting still-removed `C` while skipping
-    // the stale queued eviction for restored `B`!).
+    // re-add `B` in nftables (moving back to `svc_vmap_v4` with 2 backends) AND retry the
+    // owed UDP conntrack cleanup against that latest state (deleting still-removed `C`'s
+    // flow while keeping restored `B`'s).
     let eps_ab_back = make_udp_eps("4", &["10.244.1.10", "10.244.1.11"]);
     assert!(
         eps_watch_tx.push_event(ClientWatchEvent::Modified(encode_raw(
@@ -2075,10 +2114,7 @@ async fn r4_p1_3_p1_5_p1_8_udp_conntrack_failure_advances_nft_baseline_when_endp
                             && s.elements.values().any(|v| v == &want_b)
                     })
             });
-        let evicted_c = cleaner
-            .evicted()
-            .iter()
-            .any(|t| t.backend_ip == IpAddr::V4(Ipv4Addr::new(10, 244, 1, 12)));
+        let evicted_c = !cleaner.entries().contains(&flow_c);
         if has_both_in_nft && evicted_c {
             break;
         }
@@ -2088,12 +2124,10 @@ async fn r4_p1_3_p1_5_p1_8_udp_conntrack_failure_advances_nft_baseline_when_endp
         );
         tokio::time::sleep(Duration::from_millis(15)).await;
     }
-    assert!(
-        !cleaner
-            .evicted()
-            .iter()
-            .any(|t| t.backend_ip == IpAddr::V4(Ipv4Addr::new(10, 244, 1, 11))),
-        "restored backend B must NOT be evicted by stale delayed eviction"
+    assert_eq!(
+        cleaner.entries(),
+        vec![flow_a, flow_b],
+        "restored backend B's flow must NOT be deleted by the delayed cleanup"
     );
 
     handle.shutdown();

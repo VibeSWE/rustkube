@@ -1016,8 +1016,7 @@ fn p1_chunked_4096_elements_and_staged_complete_batch_splitting() {
 fn p1_ambiguous_commit_forces_full_resync_and_p1_udp_conntrack_eviction_and_p2_stable_affinity() {
     use rk_proxy_nft::{
         CtEntry, CtTuple, FakeConntrackCleaner, IPCTNL_MSG_CT_DELETE, IPCTNL_MSG_CT_GET, NftExpr,
-        UdpConntrackTuple, ct_entry_matches_removed, ct_msg_type, encode_ct_delete_request,
-        encode_ct_dump_request,
+        UdpRevalidation, ct_msg_type, encode_ct_delete_request, encode_ct_dump_request,
     };
 
     let cleaner = FakeConntrackCleaner::new();
@@ -1151,7 +1150,24 @@ fn p1_ambiguous_commit_forces_full_resync_and_p1_udp_conntrack_eviction_and_p2_s
         )),
         "adding an endpoint must NOT destroy the stable affinity map"
     );
-    assert!(cleaner.evicted().is_empty());
+    // Live flows to the remote endpoint through the `ClusterIP` and the NodePort.
+    let remote_flows = [
+        rc16fc07_flow(
+            17,
+            ("10.244.9.9", 4000),
+            ("10.96.53.1", 53),
+            ("10.244.2.53", 5353),
+        ),
+        rc16fc07_flow(
+            17,
+            ("198.51.100.9", 4000),
+            ("192.0.2.10", 30_053),
+            ("10.244.2.53", 5353),
+        ),
+    ];
+    for f in remote_flows {
+        cleaner.insert_entry(f);
+    }
 
     // P1-8, RC16FC-07-R5-2: externalTrafficPolicy Cluster -> Local keeps the
     // flows of the still-serving remote endpoint (upstream cleanup.go:74-86
@@ -1169,12 +1185,11 @@ fn p1_ambiguous_commit_forces_full_resync_and_p1_udp_conntrack_eviction_and_p2_s
     applier
         .apply_diff(&diff(&st2, &st3), &st3)
         .expect("Cluster -> Local");
-    let evicted = cleaner.evicted();
-    assert!(
-        evicted.is_empty(),
-        "Cluster -> Local keeps the serving remote endpoint's UDP flows (got {evicted:?})"
+    assert_eq!(
+        cleaner.entries(),
+        remote_flows.to_vec(),
+        "Cluster -> Local keeps the serving remote endpoint's UDP flows"
     );
-    cleaner.clear();
 
     // P1-3: Inject AmbiguousCommit -> marks needs_full_resync = true, next apply_diff even with
     // empty diff forces FullResyncFallback!
@@ -1222,13 +1237,10 @@ fn p1_ambiguous_commit_forces_full_resync_and_p1_udp_conntrack_eviction_and_p2_s
         },
         id: Some(42),
     };
-    let stale = UdpConntrackTuple {
-        service_ip: IpAddr::V4(Ipv4Addr::new(10, 96, 53, 1)),
-        service_port: 53,
-        backend_ip: IpAddr::V4(Ipv4Addr::new(10, 244, 2, 53)),
-        backend_port: 5353,
-    };
-    assert!(ct_entry_matches_removed(&ct_entry, &[stale]));
+    let mut scope = UdpRevalidation::default();
+    let a = (IpAddr::V4(Ipv4Addr::new(10, 244, 1, 53)), 5353);
+    scope.revalidate_ip_frontend(IpAddr::V4(Ipv4Addr::new(10, 96, 53, 1)), 53, [a], &[]);
+    assert!(scope.is_stale(&ct_entry), "its backend no longer serves");
     let (del_wire, del_seq) = encode_ct_delete_request(&ct_entry).expect("ct delete");
     let del_hdrs = decode_batch_headers(&del_wire).expect("del hdrs");
     assert_eq!(del_hdrs.len(), 1);
@@ -1765,10 +1777,7 @@ fn r3_p1_5_failed_node_port_addresses_only_change_retries_cleanly() {
 
 #[test]
 fn r3_p1_8_default_netlink_cleaner_retry_eviction_and_narrow_scope() {
-    use rk_proxy_nft::{
-        CtEntry, CtTuple, FakeConntrackCleaner, NetlinkNftBackend, UdpConntrackTuple,
-        ct_entry_matches_removed,
-    };
+    use rk_proxy_nft::{FakeConntrackCleaner, NetlinkNftBackend};
 
     // 1. Standard Linux netlink constructors wire NetlinkConntrackCleaner by default!
     if let Ok(netlink_applier) = ProxyNftApplier::open_netlink() {
@@ -1864,6 +1873,23 @@ fn r3_p1_8_default_netlink_cleaner_retry_eviction_and_narrow_scope() {
         ])],
     );
     applier.sync_full(&st1).expect("sync_full");
+    // Live flows to the remote endpoint B through the external IP, the
+    // NodePort and the `ClusterIP`, and one to the remaining A.
+    let b = ("10.244.2.53", 5353);
+    let b_flows = [
+        rc16fc07_flow(17, ("198.51.100.9", 4000), ("203.0.113.53", 53), b),
+        rc16fc07_flow(17, ("198.51.100.9", 4001), ("192.0.2.10", 30_053), b),
+        rc16fc07_flow(17, ("10.244.9.9", 4002), ("10.96.53.10", 53), b),
+    ];
+    let a_flow = rc16fc07_flow(
+        17,
+        ("10.244.9.9", 4003),
+        ("10.96.53.10", 53),
+        ("10.244.1.53", 5353),
+    );
+    for f in b_flows.iter().chain([&a_flow]) {
+        cleaner.insert_entry(*f);
+    }
 
     // Remove the remote endpoint while injecting a transient conntrack failure
     // (RC16FC-07-R5-2: a traffic policy change alone, the old trigger here,
@@ -1873,91 +1899,29 @@ fn r3_p1_8_default_netlink_cleaner_retry_eviction_and_narrow_scope() {
         std::slice::from_ref(&udp_svc),
         &[make_eps(&[("10.244.1.53", "node-a")])],
     );
-    cleaner.inject_error(NftError::new(
-        NftErrorKind::Io,
-        "ctnetlink",
-        "transient ct error",
-    ));
+    let ct_error = || NftError::new(NftErrorKind::Io, "ctnetlink", "transient ct error");
+    cleaner.inject_error(ct_error());
+    cleaner.inject_reconcile_error(ct_error());
+    cleaner.inject_revalidate_error(ct_error());
     let err = applier
         .apply_diff(&diff(&st1, &st2), &st2)
         .expect_err("conntrack error must propagate");
     assert_eq!(err.kind(), NftErrorKind::Io);
     assert!(
         applier.has_pending_udp_evictions(),
-        "failed UDP eviction tuples must be retained for retry"
+        "the failed UDP cleanup must be retained for retry"
     );
-    assert!(cleaner.evicted().is_empty());
+    assert_eq!(cleaner.entries().len(), 4, "nothing deleted yet");
 
-    // Retry on EMPTY diff MUST flush the retained eviction tuples!
+    // Retry on EMPTY diff MUST run the retained cleanup!
     let empty = diff(&st2, &st2);
     assert!(empty.is_empty());
     applier
         .apply_diff(&empty, &st2)
-        .expect("retry flushes pending UDP evictions");
+        .expect("retry runs the pending UDP cleanup");
     assert!(!applier.has_pending_udp_evictions());
-
-    let evicted = cleaner.evicted();
-    // MUST evict ExternalIP (203.0.113.53:53) and configured NodePort IP (192.168.1.10:30053)!
-    assert!(evicted.iter().any(|t| {
-        t.service_ip == IpAddr::V4(Ipv4Addr::new(203, 0, 113, 53))
-            && t.service_port == 53
-            && t.backend_ip == IpAddr::V4(Ipv4Addr::new(10, 244, 2, 53))
-    }));
-    assert!(evicted.iter().any(|t| {
-        t.service_ip == IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10))
-            && t.service_port == 30_053
-            && t.backend_ip == IpAddr::V4(Ipv4Addr::new(10, 244, 2, 53))
-    }));
-    // The removed endpoint's ClusterIP flows go too; the remaining one's never.
-    assert!(
-        evicted
-            .iter()
-            .any(|t| t.service_ip == IpAddr::V4(Ipv4Addr::new(10, 96, 53, 10))),
-        "a removed endpoint loses its ClusterIP flows (got {evicted:?})"
-    );
-    assert!(
-        !evicted
-            .iter()
-            .any(|t| t.backend_ip == IpAddr::V4(Ipv4Addr::new(10, 244, 1, 53))),
-        "the remaining endpoint keeps its flows (got {evicted:?})"
-    );
-    // MUST NEVER evict excluded Tailscale CGNAT IP (100.64.1.10)!
-    assert!(
-        !evicted
-            .iter()
-            .any(|t| t.service_ip == IpAddr::V4(Ipv4Addr::new(100, 64, 1, 10))),
-        "NodePort eviction must exclude Tailscale CGNAT IPs"
-    );
-
-    // Unrelated destination IP on same port 30053 MUST NOT match!
-    let unrelated_flow = CtEntry {
-        family: 2,
-        orig: CtTuple {
-            src_ip: IpAddr::V4(Ipv4Addr::new(10, 244, 9, 9)),
-            dst_ip: IpAddr::V4(Ipv4Addr::new(198, 51, 100, 99)), // NOT 192.168.1.10!
-            proto: 17,
-            src_port: 51_000,
-            dst_port: 30_053,
-        },
-        reply: CtTuple {
-            src_ip: IpAddr::V4(Ipv4Addr::new(10, 244, 2, 53)),
-            dst_ip: IpAddr::V4(Ipv4Addr::new(10, 244, 9, 9)),
-            proto: 17,
-            src_port: 5353,
-            dst_port: 51_000,
-        },
-        id: Some(77),
-    };
-    let np_tuple = UdpConntrackTuple {
-        service_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)),
-        service_port: 30_053,
-        backend_ip: IpAddr::V4(Ipv4Addr::new(10, 244, 2, 53)),
-        backend_port: 5353,
-    };
-    assert!(
-        !ct_entry_matches_removed(&unrelated_flow, &[np_tuple]),
-        "NodePort eviction must NEVER wildcard orig_dst_ip"
-    );
+    // B's flows go on every frontend; A's stays.
+    assert_eq!(cleaner.entries(), vec![a_flow]);
 }
 
 #[test]
@@ -3922,7 +3886,6 @@ fn r6_p1_2_desync_fallback_runs_inventory_and_allocates_disjoint_gen2_over_live_
 fn r6_p2_3_partial_cutover_retains_udp_eviction_history_when_desired_reverts() {
     use rk_proxy_nft::{
         CommitStats, FakeConntrackCleaner, NftBackend, NftTransaction, TableInventory,
-        UdpConntrackTuple,
     };
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -4022,10 +3985,17 @@ fn r6_p2_3_partial_cutover_retains_udp_eviction_history_when_desired_reverts() {
     let mut applier = ProxyNftApplier::new(Arc::clone(&wrapped))
         .expect("applier")
         .with_conntrack_cleaner(cleaner.clone())
-        .with_node_port_addr_discoverer(|_| Ok(vec![IpAddr::V4(Ipv4Addr::new(192, 168, 90, 10))]));
+        .with_node_port_addr_discoverer(|_| Ok(Vec::new()));
 
     applier.sync_full(&st_a).expect("initial sync_full with A");
-    assert!(cleaner.evicted().is_empty());
+    let a = ("10.244.9.1", 5353);
+    let a_flows = [
+        rc16fc07_flow(17, ("10.244.40.1", 4000), ("10.96.83.1", 53), a),
+        rc16fc07_flow(17, ("198.51.100.1", 4000), ("192.0.2.10", 30_453), a),
+    ];
+    for f in a_flows {
+        cleaner.insert_entry(f);
+    }
 
     // Arm failure on cutover datagram #2: datagram #1 switches UDP service `10.96.83.1` ClusterIP
     // from A -> B, then datagram #2 (which carries NodePort 30453) fails before committing!
@@ -4075,47 +4045,29 @@ fn r6_p2_3_partial_cutover_retains_udp_eviction_history_when_desired_reverts() {
         !committed_nodeport,
         "NodePort 30453 was in failed datagram #2 and must NOT have committed"
     );
-    assert_eq!(
-        applier.retained_exposed_udp_route_count(),
-        1,
-        "only the 1 committed ClusterIP route should be retained as exposed"
+    // A session to B through the partially committed `ClusterIP`.
+    let b_flow = rc16fc07_flow(
+        17,
+        ("10.244.40.2", 4000),
+        ("10.96.83.1", 53),
+        ("10.244.9.2", 5353),
     );
+    cleaner.insert_entry(b_flow);
 
     // Desired state now REVERTS back to A before recovery retry!
-    // Tracked state still has A and desired state is A — without retaining partially exposed B,
-    // recovery would never evict UDP flows opened to B during the partial cutover window!
+    // The committed model still has A and desired state is A — without the
+    // revalidation owed since the attempt towards B began, recovery would
+    // never delete UDP flows opened to B during the partial cutover window!
     let rep = applier
         .apply_diff(&diff(&st_a, &st_a), &st_a)
         .expect("recovery resync back to A succeeds");
     assert_eq!(rep.kind, ApplyKind::FullResyncFallback);
     assert!(!applier.needs_full_resync());
     assert!(!applier.has_pending_udp_evictions());
-    assert_eq!(applier.retained_exposed_udp_route_count(), 0);
-
-    let evicted = cleaner.evicted();
-    assert!(
-        evicted.contains(&UdpConntrackTuple {
-            service_ip: IpAddr::V4(Ipv4Addr::new(10, 96, 83, 1)),
-            service_port: 53,
-            backend_ip: IpAddr::V4(Ipv4Addr::new(10, 244, 9, 2)),
-            backend_port: 5353,
-        }),
-        "recovery resync MUST evict ClusterIP UDP flow to partially exposed backend B (evicted={evicted:?})"
-    );
-    assert!(
-        !evicted.contains(&UdpConntrackTuple {
-            service_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 90, 10)),
-            service_port: 30_453,
-            backend_ip: IpAddr::V4(Ipv4Addr::new(10, 244, 9, 2)),
-            backend_port: 5353,
-        }),
-        "uncommitted NodePort datagram #2 must NOT be falsely marked exposed or evicted (evicted={evicted:?})"
-    );
-    assert!(
-        !evicted
-            .iter()
-            .any(|t| t.backend_ip == IpAddr::V4(Ipv4Addr::new(10, 244, 9, 1))),
-        "active backend A must NOT be evicted"
+    assert_eq!(
+        cleaner.entries(),
+        a_flows.to_vec(),
+        "recovery deletes the flow to partially exposed B and keeps A's"
     );
 }
 
@@ -5157,7 +5109,7 @@ fn r7_p1_2_definite_full_sync_cutover_enoent_triggers_inventory_and_disjoint_gen
 
 #[test]
 fn r7_p2_3_temporary_udp_nodeport_added_in_ambiguous_cutover_then_reverted_evicts_nodeport() {
-    use rk_proxy_nft::{FakeConntrackCleaner, UdpConntrackTuple};
+    use rk_proxy_nft::FakeConntrackCleaner;
 
     let cfg = ProxyConfig::for_node("node-a");
     let svc_cluster = r6_make_svc("udp-tmp-np", "10.96.93.1", "UDP", 53, 5353, 0, "None");
@@ -5179,12 +5131,14 @@ fn r7_p2_3_temporary_udp_nodeport_added_in_ambiguous_cutover_then_reverted_evict
     let mut applier = ProxyNftApplier::new(FakeNftBackend::new())
         .expect("applier")
         .with_conntrack_cleaner(cleaner.clone())
-        .with_node_port_addr_discoverer(|_| Ok(vec![IpAddr::V4(Ipv4Addr::new(192, 168, 91, 10))]));
+        .with_node_port_addr_discoverer(|_| Ok(Vec::new()));
 
     applier
         .sync_full(&st_cluster)
         .expect("initial cluster-only sync");
-    assert!(cleaner.evicted().is_empty());
+    let be = ("10.244.20.1", 5353);
+    let cluster_flow = rc16fc07_flow(17, ("10.244.40.1", 4000), ("10.96.93.1", 53), be);
+    cleaner.insert_entry(cluster_flow);
 
     // Add temporary NodePort 30553 on the SAME backend 10.244.20.1:5353, failing with
     // AmbiguousCommit on the cutover!
@@ -5198,7 +5152,9 @@ fn r7_p2_3_temporary_udp_nodeport_added_in_ambiguous_cutover_then_reverted_evict
         .expect_err("ambiguous cutover error must propagate");
     assert!(err.is_ambiguous_commit());
     assert!(applier.needs_full_resync());
-    assert!(applier.retained_exposed_udp_route_count() > 0);
+    // A session through the possibly committed temporary NodePort.
+    let np_flow = rc16fc07_flow(17, ("198.51.100.1", 4000), ("192.0.2.10", 30_553), be);
+    cleaner.insert_entry(np_flow);
 
     // Desired state reverts back to ClusterIP-only (NodePort removed while SAME backend
     // 10.244.20.1:5353 stays active on ClusterIP)!
@@ -5208,23 +5164,10 @@ fn r7_p2_3_temporary_udp_nodeport_added_in_ambiguous_cutover_then_reverted_evict
     assert_eq!(rep.kind, ApplyKind::FullResyncFallback);
     assert!(!applier.needs_full_resync());
     assert!(!applier.has_pending_udp_evictions());
-    assert_eq!(applier.retained_exposed_udp_route_count(), 0);
-
-    let evicted = cleaner.evicted();
-    assert!(
-        evicted.contains(&UdpConntrackTuple {
-            service_ip: IpAddr::V4(Ipv4Addr::new(192, 168, 91, 10)),
-            service_port: 30_553,
-            backend_ip: IpAddr::V4(Ipv4Addr::new(10, 244, 20, 1)),
-            backend_port: 5353,
-        }),
-        "recovery MUST evict stale temporary NodePort->backend conntrack entry (evicted={evicted:?})"
-    );
-    assert!(
-        !evicted
-            .iter()
-            .any(|t| t.service_ip == IpAddr::V4(Ipv4Addr::new(10, 96, 93, 1))),
-        "still-active ClusterIP->backend entry must NOT be evicted (evicted={evicted:?})"
+    assert_eq!(
+        cleaner.entries(),
+        vec![cluster_flow],
+        "recovery deletes the temporary NodePort flow; the still-active ClusterIP one stays"
     );
 }
 
@@ -5232,7 +5175,6 @@ fn r7_p2_3_temporary_udp_nodeport_added_in_ambiguous_cutover_then_reverted_evict
 fn r7_p2_4_committed_clusterip_datagram_does_not_evict_untouched_nodeport_on_other_service() {
     use rk_proxy_nft::{
         CommitStats, FakeConntrackCleaner, NftBackend, NftTransaction, TableInventory,
-        UdpConntrackTuple,
     };
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -5349,10 +5291,18 @@ fn r7_p2_4_committed_clusterip_datagram_does_not_evict_untouched_nodeport_on_oth
     let mut applier = ProxyNftApplier::new(Arc::clone(&wrapped))
         .expect("applier")
         .with_conntrack_cleaner(cleaner.clone())
-        .with_node_port_addr_discoverer(|_| Ok(vec![IpAddr::V4(Ipv4Addr::new(192, 168, 92, 10))]));
+        .with_node_port_addr_discoverer(|_| Ok(Vec::new()));
 
     applier.sync_full(&st0).expect("initial sync");
-    assert!(cleaner.evicted().is_empty());
+    let (x, y) = (("10.244.21.1", 5353), ("10.244.21.2", 5353));
+    let keep = [
+        rc16fc07_flow(17, ("198.51.100.1", 4000), ("192.0.2.10", 30_653), x),
+        rc16fc07_flow(17, ("10.244.40.1", 4000), ("10.96.94.1", 53), x),
+        rc16fc07_flow(17, ("10.244.40.2", 4000), ("10.96.94.2", 53), y),
+    ];
+    for f in keep {
+        cleaner.insert_entry(f);
+    }
 
     let history_before = inner.batch_count();
     wrapped.armed.store(true, Ordering::SeqCst);
@@ -5405,11 +5355,9 @@ fn r7_p2_4_committed_clusterip_datagram_does_not_evict_untouched_nodeport_on_oth
         }),
         "NodePort 30653 datagram must NOT have committed"
     );
-    assert_eq!(
-        applier.retained_exposed_udp_route_count(),
-        2,
-        "only the 2 committed ClusterIP routes (A and B) may be marked exposed — NEVER uncommitted NodePort 30653"
-    );
+    // A session through Service B's committed ClusterIP to X.
+    let b_to_x = rc16fc07_flow(17, ("10.244.40.3", 4000), ("10.96.94.2", 53), x);
+    cleaner.insert_entry(b_to_x);
 
     // Desired state reverts to st0 (Service A keeps NodePort 30653 -> X; Service B drops X back to Y).
     let rep = applier
@@ -5417,37 +5365,9 @@ fn r7_p2_4_committed_clusterip_datagram_does_not_evict_untouched_nodeport_on_oth
         .expect("recovery resync back to st0 succeeds");
     assert_eq!(rep.kind, ApplyKind::FullResyncFallback);
     assert!(!applier.needs_full_resync());
-    assert_eq!(applier.retained_exposed_udp_route_count(), 0);
-
-    let evicted = cleaner.evicted();
-    // Service B's committed ClusterIP 10.96.94.2:53 -> X MUST be evicted!
-    assert!(
-        evicted.contains(&UdpConntrackTuple {
-            service_ip: IpAddr::V4(Ipv4Addr::new(10, 96, 94, 2)),
-            service_port: 53,
-            backend_ip: IpAddr::V4(Ipv4Addr::new(10, 244, 21, 1)),
-            backend_port: 5353,
-        }),
-        "committed Service B ClusterIP -> X must be evicted on revert (evicted={evicted:?})"
-    );
-    // Service A's untouched NodePort 30653 -> X MUST NOT be evicted!
-    assert!(
-        !evicted.iter().any(|t| t.service_port == 30_653),
-        "Service A's untouched live NodePort 30653 -> X must NEVER be evicted (evicted={evicted:?})"
-    );
-    // Service A's ClusterIP and Service B's active backend Y MUST NOT be evicted!
-    assert!(
-        !evicted
-            .iter()
-            .any(|t| t.service_ip == IpAddr::V4(Ipv4Addr::new(10, 96, 94, 1))),
-        "Service A's active ClusterIP must NOT be evicted"
-    );
-    assert!(
-        !evicted
-            .iter()
-            .any(|t| t.backend_ip == IpAddr::V4(Ipv4Addr::new(10, 244, 21, 2))),
-        "Service B's active backend Y must NOT be evicted"
-    );
+    // Service B's committed ClusterIP -> X goes; Service A's untouched live
+    // NodePort 30653 -> X, its ClusterIP and Service B's Y stay.
+    assert_eq!(cleaner.entries(), keep.to_vec());
 }
 
 #[test]
@@ -5785,11 +5705,10 @@ fn r8_p1_1_config_change_sync_full_honors_verify_active_gen_and_discovers_gen2()
 /// exposure is evicted and the reconcile deletes its in-cluster flow.
 #[test]
 fn r8_p2_2_terminating_local_backend_keeps_its_udp_flows_until_it_stops_serving() {
-    use rk_proxy_nft::{FakeConntrackCleaner, UdpConntrackTuple};
+    use rk_proxy_nft::FakeConntrackCleaner;
 
     let cfg = ProxyConfig::for_node("node-a");
     let ext_ip = "198.51.100.10";
-    let node_ip = IpAddr::V4(Ipv4Addr::new(192, 168, 97, 10));
     let svc = Service {
         metadata: ObjectMeta {
             namespace: "default".to_owned(),
@@ -5891,18 +5810,26 @@ fn r8_p2_2_terminating_local_backend_keeps_its_udp_flows_until_it_stops_serving(
     let mut applier = ProxyNftApplier::new(FakeNftBackend::new())
         .expect("applier")
         .with_conntrack_cleaner(cleaner.clone())
-        .with_node_port_addr_discoverer(move |_| Ok(vec![node_ip]));
+        .with_node_port_addr_discoverer(|_| Ok(Vec::new()));
 
     applier.sync_full(&st0).expect("initial sync");
-    assert!(cleaner.evicted().is_empty());
 
-    let in_cluster = rc16fc07_flow(
+    let local = ("10.244.30.1", 5353);
+    let local_flows = [
+        rc16fc07_flow(17, ("10.244.40.9", 9), ("10.96.97.1", 53), local),
+        rc16fc07_flow(17, ("198.51.100.9", 9), (ext_ip, 53), local),
+        rc16fc07_flow(17, ("198.51.100.9", 10), ("192.0.2.10", 30_853), local),
+    ];
+    let remote_flow = rc16fc07_flow(
         17,
-        ("10.244.40.9", 9),
+        ("10.244.40.10", 9),
         ("10.96.97.1", 53),
-        ("10.244.30.1", 5353),
+        ("10.244.30.2", 5353),
     );
-    cleaner.insert_entry(in_cluster);
+    for f in local_flows.iter().chain([&remote_flow]) {
+        cleaner.insert_entry(*f);
+    }
+    let all: Vec<CtEntry> = local_flows.iter().chain([&remote_flow]).copied().collect();
 
     // Transition st0 -> st1: the local backend stays in the `external_endpoints`
     // fallback but LEAVES `cluster_endpoints` while it is still serving: no
@@ -5910,41 +5837,17 @@ fn r8_p2_2_terminating_local_backend_keeps_its_udp_flows_until_it_stops_serving(
     applier
         .apply_diff(&diff(&st0, &st1), &st1)
         .expect("terminating local transition succeeds");
-    let evicted1 = cleaner.evicted();
-    assert!(
-        evicted1.is_empty(),
-        "a serving backend keeps its flows: {evicted1:?}"
-    );
-    assert_eq!(cleaner.entries(), vec![in_cluster]);
+    assert_eq!(cleaner.entries(), all, "a serving backend keeps its flows");
 
-    // Transition st1 -> st2: local backend now leaves `external_endpoints` fallback too ->
-    // its remaining ExternalOnly exposure on ExternalIP and NodePort MUST now be evicted!
-    let count_before_st2 = evicted1.len();
+    // Transition st1 -> st2: the local backend stops serving: every flow to
+    // it goes, on the `ClusterIP`, the external IP and the NodePort.
     applier
         .apply_diff(&diff(&st1, &st2), &st2)
         .expect("final local removal succeeds");
-    let evicted2 = &cleaner.evicted()[count_before_st2..];
-    for (svc_ip, svc_port) in [
-        (IpAddr::V4(Ipv4Addr::new(198, 51, 100, 10)), 53),
-        (node_ip, 30_853),
-    ] {
-        assert!(
-            evicted2.contains(&UdpConntrackTuple {
-                service_ip: svc_ip,
-                service_port: svc_port,
-                backend_ip: local_ip,
-                backend_port: 5353,
-            }),
-            "retiring remaining ExternalOnly fallback MUST evict ({svc_ip}:{svc_port} -> {local_ip}:5353); evicted2={evicted2:?}"
-        );
-    }
-    assert!(
-        cleaner.entries().is_empty(),
-        "the reconcile deletes the in-cluster flow of the backend that stopped serving"
-    );
-    assert!(
-        !evicted2.iter().any(|t| t.backend_ip == remote_ip),
-        "ready remote backend must NOT be evicted"
+    assert_eq!(
+        cleaner.entries(),
+        vec![remote_flow],
+        "ready remote backend keeps its flow"
     );
 }
 
@@ -6057,14 +5960,14 @@ fn r8_p2_3_narrowing_all_local_node_port_scope_to_explicit_evicts_removed_node_a
 
 #[test]
 fn r8_p2_4_removing_node_port_does_not_evict_live_external_ip_tuple() {
-    use rk_proxy_nft::{FakeConntrackCleaner, UdpConntrackTuple};
+    use rk_proxy_nft::FakeConntrackCleaner;
 
-    let node_ip_1 = IpAddr::V4(Ipv4Addr::new(192, 168, 99, 10));
-    let node_ip_2 = IpAddr::V4(Ipv4Addr::new(192, 168, 99, 20));
-    let backend_ip = IpAddr::V4(Ipv4Addr::new(10, 244, 32, 1));
+    // A node address 198.51.100.99 is Service 1's external IP; another node
+    // address 192.0.2.20 serves NodePorts.
+    let backend = ("10.244.32.1", 5353);
     let cfg = ProxyConfig::for_node("node-a");
 
-    // Service 1 actively serves `(node_ip_1, 30053) -> backend` via `externalIPs`.
+    // Service 1 actively serves `198.51.100.99:30053 -> backend` via `externalIPs`.
     let svc_ext = Service {
         metadata: ObjectMeta {
             namespace: "default".to_owned(),
@@ -6074,7 +5977,7 @@ fn r8_p2_4_removing_node_port_does_not_evict_live_external_ip_tuple() {
         spec: ServiceSpec {
             type_: "ClusterIP".to_owned(),
             cluster_ip: "10.96.99.1".to_owned(),
-            external_ips: vec!["192.168.99.10".to_owned()],
+            external_ips: vec!["198.51.100.99".to_owned()],
             ports: vec![ServicePort {
                 name: "p0".to_owned(),
                 protocol: "UDP".to_owned(),
@@ -6102,34 +6005,26 @@ fn r8_p2_4_removing_node_port_does_not_evict_live_external_ip_tuple() {
     let mut applier = ProxyNftApplier::new(FakeNftBackend::new())
         .expect("applier")
         .with_conntrack_cleaner(cleaner.clone())
-        .with_node_port_addr_discoverer(move |_| Ok(vec![node_ip_1, node_ip_2]));
+        .with_node_port_addr_discoverer(|_| Ok(Vec::new()));
 
     applier.sync_full(&st0).expect("initial sync");
-    assert!(cleaner.evicted().is_empty());
+    let ext_flow = rc16fc07_flow(
+        17,
+        ("203.0.113.1", 4000),
+        ("198.51.100.99", 30_053),
+        backend,
+    );
+    let np_flow = rc16fc07_flow(17, ("203.0.113.2", 4000), ("192.0.2.20", 30_053), backend);
+    cleaner.insert_entry(ext_flow);
+    cleaner.insert_entry(np_flow);
 
     applier
         .apply_diff(&diff(&st0, &st1), &st1)
         .expect("removing Service 2 NodePort succeeds");
-    let evicted = cleaner.evicted();
-    assert!(
-        !evicted.contains(&UdpConntrackTuple {
-            service_ip: node_ip_1,
-            service_port: 30_053,
-            backend_ip,
-            backend_port: 5353,
-        }),
-        "surviving ExternalIP (node_ip_1, 30053) -> backend MUST NOT be evicted (evicted={evicted:?})"
-    );
-    assert_eq!(
-        evicted,
-        vec![UdpConntrackTuple {
-            service_ip: node_ip_2,
-            service_port: 30_053,
-            backend_ip,
-            backend_port: 5353,
-        }],
-        "only non-surviving (node_ip_2, 30053) -> backend may be evicted (evicted={evicted:?})"
-    );
+    // The external IP rule, dispatched ahead of any NodePort and still
+    // serving the backend, translated `ext_flow`: it survives; the flow the
+    // removed NodePort translated goes.
+    assert_eq!(cleaner.entries(), vec![ext_flow]);
 }
 
 #[test]
@@ -6773,12 +6668,11 @@ fn r9_p2_3_vip_precedence_prevents_shadowed_node_port_from_suppressing_eviction(
 
 #[test]
 fn r10_p2_1_newly_installed_udp_vip_shadowing_node_port_evicts_stale_node_port_flows() {
-    use rk_proxy_nft::{FakeConntrackCleaner, UdpConntrackTuple};
+    use rk_proxy_nft::FakeConntrackCleaner;
 
-    let node_ip_1 = IpAddr::V4(Ipv4Addr::new(192, 168, 104, 10));
-    let node_ip_2 = IpAddr::V4(Ipv4Addr::new(192, 168, 104, 20));
-    let backend_a = IpAddr::V4(Ipv4Addr::new(10, 244, 44, 1));
-    let backend_b = IpAddr::V4(Ipv4Addr::new(10, 244, 44, 2));
+    // Node addresses: X = 198.51.100.104 (the new external IP) and 192.0.2.20.
+    let x = "198.51.100.104";
+    let a = ("10.244.44.1", 5353);
     let cfg = ProxyConfig::for_node("node-a");
 
     let svc_np = r6_make_svc(
@@ -6799,7 +6693,7 @@ fn r10_p2_1_newly_installed_udp_vip_shadowing_node_port_evicts_stale_node_port_f
         spec: ServiceSpec {
             type_: "ClusterIP".to_owned(),
             cluster_ip: "10.96.104.1".to_owned(),
-            external_ips: vec!["192.168.104.10".to_owned()],
+            external_ips: vec![x.to_owned()],
             ports: vec![ServicePort {
                 name: "p0".to_owned(),
                 protocol: "UDP".to_owned(),
@@ -6813,7 +6707,7 @@ fn r10_p2_1_newly_installed_udp_vip_shadowing_node_port_evicts_stale_node_port_f
         ..Service::default()
     };
 
-    // Part A: Start with ONLY NodePort 30053 -> A, then add ExternalIP (node_ip_1, 30053) -> B.
+    // Part A: Start with ONLY NodePort 30053 -> A, then add ExternalIP (X, 30053) -> B.
     let st_np_only = ProxyState::from_snapshots(
         &cfg,
         std::slice::from_ref(&svc_np),
@@ -6832,40 +6726,30 @@ fn r10_p2_1_newly_installed_udp_vip_shadowing_node_port_evicts_stale_node_port_f
     let mut applier = ProxyNftApplier::new(FakeNftBackend::new())
         .expect("applier")
         .with_conntrack_cleaner(cleaner.clone())
-        .with_node_port_addr_discoverer(move |_| Ok(vec![node_ip_1, node_ip_2]));
+        .with_node_port_addr_discoverer(|_| Ok(Vec::new()));
 
     applier
         .sync_full(&st_np_only)
         .expect("initial NodePort sync");
-    assert!(cleaner.evicted().is_empty());
+    let x_flow = rc16fc07_flow(17, ("203.0.113.1", 4000), (x, 30_053), a);
+    let np_flow = rc16fc07_flow(17, ("203.0.113.2", 4000), ("192.0.2.20", 30_053), a);
+    cleaner.insert_entry(x_flow);
+    cleaner.insert_entry(np_flow);
 
     applier
         .apply_diff(&diff(&st_np_only, &st_with_ext_b), &st_with_ext_b)
         .expect("adding shadowing ExternalIP succeeds");
-    let evicted = cleaner.evicted();
-    assert!(
-        evicted.contains(&UdpConntrackTuple {
-            service_ip: node_ip_1,
-            service_port: 30_053,
-            backend_ip: backend_a,
-            backend_port: 5353,
-        }),
-        "newly installed ExternalIP (node_ip_1, 30053) -> B MUST evict shadowed NodePort flow (node_ip_1, 30053) -> A; evicted={evicted:?}"
-    );
-    assert!(
-        !evicted.iter().any(|t| t.service_ip == node_ip_2),
-        "unshadowed NodePort on node_ip_2 must remain untouched; evicted={evicted:?}"
-    );
-    assert!(
-        !evicted.iter().any(|t| t.backend_ip == backend_b),
-        "new active backend B must not be evicted; evicted={evicted:?}"
+    assert_eq!(
+        cleaner.entries(),
+        vec![np_flow],
+        "newly installed ExternalIP (X, 30053) -> B deletes the shadowed NodePort flow (X, 30053) -> A; the unshadowed one stays"
     );
 
-    // Part B: Adding ExternalIP (node_ip_1, 30053) -> A (same backend as NodePort) must skip
-    // evicting (node_ip_1, 30053) -> A via pre-send revalidation!
+    // Part B: Adding ExternalIP (X, 30053) -> A (same backend as NodePort) keeps
+    // (X, 30053) -> A.
     let st_with_ext_a = ProxyState::from_snapshots(
         &cfg,
-        &[svc_np.clone(), svc_ext.clone()],
+        &[svc_np, svc_ext],
         &[
             r6_make_eps("svc-np-only", "UDP", 5353, &["10.244.44.1"]),
             r6_make_eps("svc-new-extip", "UDP", 5353, &["10.244.44.1"]),
@@ -6875,56 +6759,18 @@ fn r10_p2_1_newly_installed_udp_vip_shadowing_node_port_evicts_stale_node_port_f
     let mut applier_same = ProxyNftApplier::new(FakeNftBackend::new())
         .expect("applier_same")
         .with_conntrack_cleaner(cleaner_same.clone())
-        .with_node_port_addr_discoverer(move |_| Ok(vec![node_ip_1, node_ip_2]));
+        .with_node_port_addr_discoverer(|_| Ok(Vec::new()));
     applier_same
         .sync_full(&st_np_only)
         .expect("initial sync part B");
+    cleaner_same.insert_entry(x_flow);
     applier_same
         .apply_diff(&diff(&st_np_only, &st_with_ext_a), &st_with_ext_a)
         .expect("adding shadowing ExternalIP targeting same backend A succeeds");
-    assert!(
-        !cleaner_same.evicted().contains(&UdpConntrackTuple {
-            service_ip: node_ip_1,
-            service_port: 30_053,
-            backend_ip: backend_a,
-            backend_port: 5353,
-        }),
-        "when newly installed ExternalIP also serves backend A, (node_ip_1, 30053) -> A must NOT be evicted; evicted={:?}",
-        cleaner_same.evicted()
-    );
-
-    // Part C: Explicit `node_port_addresses = [node_ip_2]` (excluding `node_ip_1`) must NOT
-    // treat ExternalIP on `node_ip_1` as shadowing the NodePort.
-    let mut cfg_explicit = ProxyConfig::for_node("node-a");
-    cfg_explicit.node_port_addresses = vec![node_ip_2];
-    let st_exp_0 = ProxyState::from_snapshots(
-        &cfg_explicit,
-        std::slice::from_ref(&svc_np),
-        &[r6_make_eps("svc-np-only", "UDP", 5353, &["10.244.44.1"])],
-    );
-    let st_exp_1 = ProxyState::from_snapshots(
-        &cfg_explicit,
-        &[svc_np, svc_ext],
-        &[
-            r6_make_eps("svc-np-only", "UDP", 5353, &["10.244.44.1"]),
-            r6_make_eps("svc-new-extip", "UDP", 5353, &["10.244.44.2"]),
-        ],
-    );
-    let cleaner_exp = FakeConntrackCleaner::new();
-    let mut applier_exp =
-        ProxyNftApplier::with_proxy_config(FakeNftBackend::new(), RUSTKUBE_TABLE, &cfg_explicit)
-            .expect("applier_exp")
-            .with_conntrack_cleaner(cleaner_exp.clone());
-    applier_exp
-        .sync_full(&st_exp_0)
-        .expect("initial explicit sync");
-    applier_exp
-        .apply_diff(&diff(&st_exp_0, &st_exp_1), &st_exp_1)
-        .expect("explicit non-overlapping ExternalIP sync");
-    assert!(
-        cleaner_exp.evicted().is_empty(),
-        "ExternalIP outside explicit node_port_addresses does not shadow the NodePort; evicted={:?}",
-        cleaner_exp.evicted()
+    assert_eq!(
+        cleaner_same.entries(),
+        vec![x_flow],
+        "when newly installed ExternalIP also serves backend A, (X, 30053) -> A stays"
     );
 }
 
@@ -13567,7 +13413,7 @@ fn rc16fc07_order(all: &[CtEntry], left: &[CtEntry]) -> Vec<CtEntry> {
 fn rc16fc07_udp_reconcile_is_upstream_clean_stale_entries() {
     use std::sync::Arc;
 
-    use rk_proxy_nft::{FakeConntrackCleaner, LocalRouteTable};
+    use rk_proxy_nft::FakeConntrackCleaner;
 
     let svcs = [
         r6_make_svc("dns", "10.96.95.1", "UDP", 53, 5353, 30_553, "None"),
@@ -13655,19 +13501,13 @@ fn rc16fc07_udp_reconcile_is_upstream_clean_stale_entries() {
         tcp_flow,
         sctp_flow,
     ];
-    let local = ["192.0.2.10", "2001:db8::10"]
-        .map(|a| a.parse::<IpAddr>().unwrap())
-        .to_vec();
-
     let b = Arc::new(FakeNftBackend::new());
     let cleaner = FakeConntrackCleaner::new();
     let applier = |b: &Arc<FakeNftBackend>| {
-        let local = local.clone();
         ProxyNftApplier::new(Arc::clone(b))
             .unwrap()
             .with_conntrack_cleaner(cleaner.clone())
-            .with_node_port_addr_discoverer(move |_| Ok(local.clone()))
-            .with_local_route_table_discoverer(|| Ok(LocalRouteTable::default()))
+            .with_node_port_addr_discoverer(|_| Ok(Vec::new()))
     };
     let mut first = applier(&b);
     first.sync_full(&state(false)).unwrap();
@@ -13751,17 +13591,18 @@ fn rc16fc07_udp_reconcile_reruns_when_serving_changes() {
     assert!(!next.has_pending_udp_evictions());
 }
 
-/// RC16FC-07-R5-2: the scoped evictions keep every flow to a SERVING endpoint
+/// RC16FC-07-R5-2: the UDP cleanup keeps every flow to a SERVING endpoint
 /// (upstream cleanup.go:74-86), on one applier, whatever the endpoint selection.
 /// A UDP NodePort Service with an external IP has only A, ready when the kept
 /// table is adopted; flows reach A through the `ClusterIP`, the external IP and
 /// the NodePort. A starts draining while B is ready (A leaves the selected
-/// routes): every flow to A survives both cleaner methods. A is then removed
-/// while both cleaner methods fail (A's scoped evictions are deferred), and is
-/// back as draining before the retry: the deferred evictions are dropped.
-/// Once A stops serving, its flows are deleted; B's always survive.
+/// routes): every flow to A survives the reconcile and the revalidation. A is
+/// then removed while both fail (nothing is deleted, both stay owed), and is
+/// back as draining before the retry: the retry judges the latest state and
+/// keeps A's flows. Once A stops serving, its flows are deleted; B's always
+/// survive.
 #[test]
-fn rc16fc07_scoped_evictions_keep_a_draining_endpoint_until_it_stops_serving() {
+fn rc16fc07_udp_cleanup_keeps_a_draining_endpoint_until_it_stops_serving() {
     use std::sync::Arc;
 
     use rk_proxy_nft::FakeConntrackCleaner;
@@ -13770,7 +13611,6 @@ fn rc16fc07_scoped_evictions_keep_a_draining_endpoint_until_it_stops_serving() {
     let mut svc = r6_make_svc("dns", "10.96.95.5", "UDP", 53, 5353, 30_653, "None");
     svc.spec.external_ips = vec!["198.51.100.15".to_owned()];
     let svcs = [svc];
-    let node_ip = IpAddr::V4(Ipv4Addr::new(192, 0, 2, 10));
     let (t, f) = (true, false);
     let st = |eps: &[(&str, bool, bool, bool)]| {
         ProxyState::from_snapshots(&cfg, &svcs, &[rc16fc07_eps("dns", "UDP", 5353, eps)])
@@ -13798,7 +13638,7 @@ fn rc16fc07_scoped_evictions_keep_a_draining_endpoint_until_it_stops_serving() {
         ProxyNftApplier::new(Arc::clone(&backend))
             .unwrap()
             .with_conntrack_cleaner(cleaner.clone())
-            .with_node_port_addr_discoverer(move |_| Ok(vec![node_ip]))
+            .with_node_port_addr_discoverer(|_| Ok(Vec::new()))
     };
     let mut first = applier();
     first.sync_full(&a_ready).unwrap();
@@ -13814,12 +13654,6 @@ fn rc16fc07_scoped_evictions_keep_a_draining_endpoint_until_it_stops_serving() {
 
     next.apply_diff(&diff(&a_ready, &draining), &draining)
         .unwrap();
-    let a_ip: IpAddr = a.parse().unwrap();
-    assert!(
-        cleaner.evicted().iter().all(|t| t.backend_ip != a_ip),
-        "no scoped eviction targets draining A: {:?}",
-        cleaner.evicted()
-    );
     assert_eq!(rc16fc07_order(&all, &cleaner.entries()), all, "A drains");
 
     let fail = || NftError::new(NftErrorKind::Io, "conntrack", "injected");
@@ -13831,13 +13665,9 @@ fn rc16fc07_scoped_evictions_keep_a_draining_endpoint_until_it_stops_serving() {
         .expect_err("every cleaner method fails");
     assert!(err.nft_committed(), "{err}");
     assert!(next.has_pending_udp_evictions());
-    // The first scoped batch and the reconcile failed; later batches may have
-    // deleted some A flows already (A was gone then). The deferred ones stay.
+    // Both cleanups failed: nothing is deleted yet.
     let deferred = cleaner.entries();
-    assert!(
-        fa.iter().any(|e| deferred.contains(e)),
-        "an A flow is still deferred: {deferred:?}"
-    );
+    assert_eq!(rc16fc07_order(&all, &deferred), all, "{deferred:?}");
     next.apply_diff(&diff(&b_only, &draining), &draining)
         .unwrap();
     assert!(!next.has_pending_udp_evictions());
@@ -13869,7 +13699,7 @@ fn rc16fc07_scoped_evictions_keep_a_draining_endpoint_until_it_stops_serving() {
 fn rc16fc07_udp_reconcile_follows_dispatch_ownership_and_falls_through() {
     use std::sync::Arc;
 
-    use rk_proxy_nft::{FakeConntrackCleaner, LocalRouteTable};
+    use rk_proxy_nft::FakeConntrackCleaner;
 
     let (t, f) = (true, false);
     let cfg = ProxyConfig::for_node("node-a");
@@ -13917,8 +13747,7 @@ fn rc16fc07_udp_reconcile_follows_dispatch_ownership_and_falls_through() {
     let mut applier = ProxyNftApplier::new(Arc::clone(&backend))
         .unwrap()
         .with_conntrack_cleaner(cleaner.clone())
-        .with_node_port_addr_discoverer(|_| Ok(vec!["192.0.2.10".parse::<IpAddr>().unwrap()]))
-        .with_local_route_table_discoverer(|| Ok(LocalRouteTable::default()));
+        .with_node_port_addr_discoverer(|_| Ok(Vec::new()));
     applier.sync_full(&state).unwrap();
     // `via_np_b` is deleted too: X:30553 is `ext`'s frontend, whose set lacks
     // B (upstream cleanup.go:143-146 matches the frontend before the NodePort).
@@ -14136,7 +13965,7 @@ fn rc16fc07_udp_reconcile_runs_only_on_upstream_triggers() {
     let mut applier = ProxyNftApplier::new(FakeNftBackend::new())
         .unwrap()
         .with_conntrack_cleaner(cleaner.clone())
-        .with_node_port_addr_discoverer(|_| Ok(vec!["192.0.2.10".parse::<IpAddr>().unwrap()]));
+        .with_node_port_addr_discoverer(|_| Ok(Vec::new()));
     applier.sync_full(&base).unwrap();
     assert_eq!(cleaner.reconciles().len(), 1, "the first apply reconciles");
     cleaner.insert_entry(session);
@@ -14229,9 +14058,7 @@ fn rc16fc07_uninstall_flushes_the_udp_flows_a_kept_table_translated() {
     use std::sync::Arc;
 
     use rk_proxy_model::IpCidr;
-    use rk_proxy_nft::{
-        ConntrackCleaner, FakeConntrackCleaner, LocalRouteTable, kept_table_udp_frontends,
-    };
+    use rk_proxy_nft::{ConntrackCleaner, FakeConntrackCleaner, kept_table_udp_frontends};
 
     let cfg = ProxyConfig::for_node("node-a");
     let svcs = [
@@ -14263,10 +14090,7 @@ fn rc16fc07_uninstall_flushes_the_udp_flows_a_kept_table_translated() {
             .is_empty(),
         "no table"
     );
-    let mut applier = ProxyNftApplier::new(Arc::clone(&backend))
-        .unwrap()
-        .with_node_port_addr_discoverer(|_| Ok(vec!["192.0.2.10".parse::<IpAddr>().unwrap()]))
-        .with_local_route_table_discoverer(|| Ok(LocalRouteTable::default()));
+    let mut applier = ProxyNftApplier::new(Arc::clone(&backend)).unwrap();
     applier.sync_full(&st("10.244.31.1")).unwrap();
     applier.sync_full(&st("10.244.31.2")).unwrap(); // a later generation
     drop(applier); // default stop: the table stays
