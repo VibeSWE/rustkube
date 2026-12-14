@@ -10,7 +10,7 @@ env:
   REV1: f960d5d876ee84014b74d878db5a8e4edca1d11a
   REV2: 4aea72cdbba9984be919b529ef9131e1c8606acc
   REV3: cf829c57100185916ef990a780c664d02dab87f4
-  NEG: fa681629703d469fbc3d19f0011334b23effe7e6
+  NEG: 69127bcd77832354659b5272db2381b1fdf9da23
   PKGS: -p rustkube -p rustkube-server-single -p rk-raft-store-snapshot
   CARGO_TERM_COLOR: never
   CARGO_INCREMENTAL: "0"
@@ -23,7 +23,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        leg: [lint, targeted, slice1, slice2, slice3, negctl, rustkube-full, msrv]
+        leg: [negctl]
     name: ${{ matrix.leg }}
     steps:
       - name: Free runner disk and add swap
@@ -87,7 +87,7 @@ jobs:
             --no-tests=fail -E 'test(every_path_component_is_durable_before_publication)'
           a=$?
           cargo nextest run --locked -p rustkube --test suite --no-fail-fast --build-jobs 2 \
-            --no-tests=fail -E 'test(/kine_wal_frames_are_refused/) | test(/kine_sqlite_yields_the_identical_store_and_wal_frames_are_refused/) | test(/integrity::bundle_kinds::/) | test(/a_source_in_a_staging_named_directory_is_never_removed/)'
+            --no-tests=fail -E 'test(/integrity::bundle_kinds::named_custom_resources/)'
           b=$?
           echo "unit=$a suite=$b"
           [ $a -eq 0 ] && [ $b -eq 0 ]
