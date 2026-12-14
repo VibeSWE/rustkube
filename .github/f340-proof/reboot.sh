@@ -153,15 +153,19 @@ rz_sampler() { local f="$O/readyz-samples-$1.txt" end=$(( $(date +%s) + 480 )) t
 # in-pod DNS probe through the cluster DNS service. The exec reports the pod's boot marker IN-BAND with the lookup; a success
 # from the outgoing boot (graceful shutdown window) is logged "ok-oldboot" and sampling goes on until a success from another
 # boot. Times are "<start> <end>", end = response completion. "<start> <end> ok|ok-oldboot|fail <pod> boot=<id> <detail>"
-dns_sampler() { local f="$O/dns-samples-$1.txt" old=$2 end=$(( $(date +%s) + 480 )) t0 p r bt; : >"$f"
-  while [ "$(date +%s)" -lt "$end" ] && [ ! -e "$W/stop-$1" ]; do t0=$(now); r=""
+# Runs under the script's set -e (a background subshell inherits it): every status is handled explicitly, a nonzero exec is
+# never credited (logged "fail rc=N" with its output kept for diagnosis).
+dns_sampler() { local f="$O/dns-samples-$1.txt" old=$2 end=$(( $(date +%s) + 480 )) t0 p r bt rc; : >"$f"
+  while [ "$(date +%s)" -lt "$end" ] && [ ! -e "$W/stop-$1" ]; do t0=$(now); r=""; rc=none
     p=$(timeout 6 kubectl --kubeconfig "$KC" --request-timeout=5s get pods -l f340 --field-selector=status.phase=Running -o name 2>/dev/null | head -1) || p=""
-    [ -n "$p" ] && r=$(timeout 12 kubectl --kubeconfig "$KC" --request-timeout=10s exec "${p#pod/}" -- sh -c 'echo "boot=$(cat /mark/boot)"; nslookup kubernetes.default.svc.cluster.local' 2>&1)
-    bt=$(sed -n 's/^boot=//p' <<<"$r" | head -1)
-    if grep -q '^Name:' <<<"$r" && [ -n "$bt" ] && [ "$bt" != "$old" ]; then echo "$t0 $(now) ok ${p#pod/} boot=$bt" >>"$f"; break
-    elif grep -q '^Name:' <<<"$r" && [ -n "$bt" ]; then echo "$t0 $(now) ok-oldboot ${p#pod/} boot=$bt" >>"$f"
-    elif grep -q '^Name:' <<<"$r"; then echo "$t0 $(now) ok-noboot ${p#pod/} boot=none" >>"$f"
-    else echo "$t0 $(now) fail ${p:-no-running-pod} boot=${bt:-none} $(sed '/^boot=/d' <<<"$r" | tr '\n' ' ' | cut -c1-120)" >>"$f"; fi
+    if [ -n "$p" ]; then
+      if r=$(timeout 12 kubectl --kubeconfig "$KC" --request-timeout=10s exec "${p#pod/}" -- sh -c 'echo "boot=$(cat /mark/boot)"; nslookup kubernetes.default.svc.cluster.local' 2>&1); then rc=0; else rc=$?; fi
+    fi
+    bt=$(sed -n 's/^boot=//p' <<<"$r" | head -1) || bt=""
+    if [ "$rc" = 0 ] && grep -q '^Name:' <<<"$r" && [ -n "$bt" ] && [ "$bt" != "$old" ]; then echo "$t0 $(now) ok ${p#pod/} boot=$bt" >>"$f"; break
+    elif [ "$rc" = 0 ] && grep -q '^Name:' <<<"$r" && [ -n "$bt" ]; then echo "$t0 $(now) ok-oldboot ${p#pod/} boot=$bt" >>"$f"
+    elif [ "$rc" = 0 ] && grep -q '^Name:' <<<"$r"; then echo "$t0 $(now) ok-noboot ${p#pod/} boot=none" >>"$f"
+    else echo "$t0 $(now) fail ${p:-no-running-pod} boot=${bt:-none} rc=$rc $(sed '/^boot=/d' <<<"$r" | tr '\n' ' ' | cut -c1-160 || true)" >>"$f"; fi
     sleep 1; done; }
 start_samplers() { rm -f "$W/stop-$1"; rz_sampler "$1" & SAMPLER_PIDS+=" $!"; dns_sampler "$1" "$2" & SAMPLER_PIDS+=" $!"; }   # <n> <outgoing boot>
 stop_samplers() { touch "$W/stop-$1"; local sp; for sp in $SAMPLER_PIDS; do kill "$sp" 2>/dev/null || true; done; SAMPLER_PIDS=""; }
@@ -186,7 +190,7 @@ for l in sys.stdin:
     ok += 1; best = t if best is None else min(best, t)
 if best is not None: print(f"{best} {ok}/{rows}")' "$2" <<<"$1" 2>/dev/null; }
 timeline() { # <n> <boot> <cut-epoch> <ssh-epoch> <node-ok-epoch> <coredns-seen-epoch> <coredns-startedAt-epoch> <harness-readyz-epoch>
-  local n=$1 b=$2 cut=$3 gb ss sr starts rz hb dns f out p
+  local n=$1 b=$2 cut=$3 gb ss sr starts rz hb dns f out p mk
   gb=$(on 'date -d "$(ps -o lstart= -p 1)" +%s' 2>/dev/null | tail -1)
   f=$(on "journalctl -b 0 -u rkf340.service -o short-unix --no-pager 2>/dev/null" 2>/dev/null || true)
   ss=$(grep -m1 -E 'Start(ing|ed) ' <<<"$f" | awk '{print $1}'); sr=$(grep -m1 'ready in' <<<"$f" | awk '{print $1}')
@@ -195,6 +199,8 @@ timeline() { # <n> <boot> <cut-epoch> <ssh-epoch> <node-ok-epoch> <coredns-seen-
   dns=$(awk -v b="boot=$b" '$3=="ok" && $5==b {print $2; exit}' "$O/dns-samples-$n.txt" 2>/dev/null)
   out="cut $cut boot $b; guest_boot $(off "$gb" "$cut"); ssh_up $(off "$4" "$cut"); service_start $(off "$ss" "$cut") (starts this boot: ${starts:-0}); service_ready_log $(off "$sr" "$cut"); first_readyz_outside $(off "$rz" "$cut") ($(grep -c ' ok$' "$O/readyz-samples-$n.txt" 2>/dev/null || true) ok / $(grep -c ' fail$' "$O/readyz-samples-$n.txt" 2>/dev/null || true) fail samples; outside clock); harness_readyz_after_ssh $(off "$8" "$cut") (threshold clock T_RZ); node_ready_untainted $(off "$5" "$cut")"
   for p in f340-a f340-b f340-d; do hb=$(on "awk -v b='$b' '\$2==b{print \$1; exit}' $HB/$p/beats 2>/dev/null" 2>/dev/null | tail -1); out+="; first_beat_$p $(off "$hb" "$cut")"; done
+  mk=$(on 'cat /run/rkf340-mark/boot' 2>/dev/null | tr -d '\n' || true)
+  out+="; boot_marker $([ -n "$mk" ] && [ "$mk" = "$b" ] && echo match || echo "MISMATCH(${mk:-none} vs $b)")"
   out+="; coredns_new_start $(off "$7" "$cut"); coredns_new_ready_seen $(off "$6" "$cut"); first_dns_ok_new_boot $(off "$dns" "$cut") ($(grep -c ' fail ' "$O/dns-samples-$n.txt" 2>/dev/null || true) failed, $(grep -c ' ok-oldboot ' "$O/dns-samples-$n.txt" 2>/dev/null || true) outgoing-boot and $(grep -c ' ok-noboot ' "$O/dns-samples-$n.txt" 2>/dev/null || true) unmarked successes)"
   echo "$out" | tr ';' '\n' | sed 's/^ //' >"$O/timeline-$n.txt"; echo "$out"; }
 B0=$(bootid); podview >"$O/podview-0.txt"; evidence 0
@@ -246,7 +252,9 @@ lf=$(grep -cE 'launcher setup failed|launch failed' "$O/evidence-1.txt" || true)
 why=""; [ -n "$all_at" ] && [ "$all_at" -le 120 ] || why+=" not every container running on boot $B1 within 120 s (all_at=${all_at:-never});"
 [ "$lf" = 0 ] || why+=" $lf launcher failure line(s): $(grep -m1 -E 'launcher setup failed|launch failed' "$O/evidence-1.txt" | cut -c1-200);"
 nbs=""; for p in f340-a f340-b f340-d; do nbs+="$p=$(nb_count "$p" "$B1") "; done
-ev="boot $B0 -> $B1; /readyz back; all running at +${all_at:-never}s (post-cut CoreDNS ${cd_n:-none} eligible, started $(off "$cd_start" "$T_CUT_E")); new-boot beats: $nbs; launcher failures: $lf (evidence-1.txt)"
+mk1=$(on 'cat /run/rkf340-mark/boot' 2>/dev/null | tr -d '\n' || true)
+[ -n "$mk1" ] && [ "$mk1" = "$B1" ] || why+=" boot marker '${mk1:-none}' != node boot $B1 (harness: beats cannot be attributed);"
+ev="boot $B0 -> $B1 (marker ${mk1:-none}); /readyz back; all running at +${all_at:-never}s (post-cut CoreDNS ${cd_n:-none} eligible, started $(off "$cd_start" "$T_CUT_E")); new-boot beats: $nbs; launcher failures: $lf (evidence-1.txt)"
 [ -z "$why" ] && case_line f340_a_every_container_starts PASS "$ev" || case_line f340_a_every_container_starts FAIL "$why :: $ev"
 # bare pods: same uid, Running, not Failed
 why=""; bev=""

@@ -5,7 +5,8 @@ case " $* " in
      case $n in
        1) printf 'boot=oldboot\nServer: 10.43.0.10\n\nName:\tkubernetes.default.svc.cluster.local\nAddress: 10.43.0.1\n';;
        2) printf 'boot=newboot\n** server cannot find kubernetes.default.svc.cluster.local\n'; exit 1;;
-       3) printf 'boot=\nName:\tkubernetes.default.svc.cluster.local\n';;
+       3) printf 'boot=newboot\nName:\tkubernetes.default.svc.cluster.local\n'; exit 1;;   # nonzero exec: never credited
+       4) printf 'boot=\nName:\tkubernetes.default.svc.cluster.local\n';;
        *) printf 'boot=newboot\nServer: 10.43.0.10\n\nName:\tkubernetes.default.svc.cluster.local\nAddress: 10.43.0.1\n';;
      esac;;
 esac

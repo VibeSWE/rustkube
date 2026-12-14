@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # shellcheck disable=SC1090,SC1091,SC2034,SC2154
 # offline driver: fake clock; scenario file defines podview_at <t> / ns_at <t> / nb_at <t>
-set -uo pipefail
+set -euo pipefail
 source ./fn.sh
 SC=$1; source "./$SC"
 BASE=1797260000; T_CUT_E="$BASE.000"; T_CUT=$(TZ=UTC /usr/bin/date -d @$BASE +%FT%TZ)
