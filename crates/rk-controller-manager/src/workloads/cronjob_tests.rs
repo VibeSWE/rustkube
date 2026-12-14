@@ -779,6 +779,41 @@ fn test_most_recent_schedule_time() {
     }
 }
 
+/// F-332 (R3-2): with a fixed clock, a `lastScheduleTime` at either `i64`
+/// extreme (protobuf carries any) is an error for `@every` and specs alike,
+/// never an overflow; a year-0001 one completes in a bounded walk, with Go's
+/// `Missed` label (its elapsed time saturates at `maxDuration`).
+#[test]
+fn f332_extreme_last_schedule_times_are_bounded() {
+    const NOW: i64 = 1_767_225_600; // 2026-01-01T00:00:00Z
+    const YEAR_0001: i64 = -62_135_596_800;
+    let utc = Location::utc();
+    let run = |spec: &str, last: i64| {
+        let cj = scheduled_cj(spec, NOW - 3600, Some(last), None);
+        let schedule = cron::parse_standard(spec).unwrap();
+        let got = most_recent_schedule_time(&cj, Wall::secs(NOW), &schedule, &utc, true);
+        // The requeue path never overflows either.
+        let _requeue = next_schedule_time_duration(&cj, Wall::secs(NOW), &schedule, &utc);
+        got
+    };
+    for spec in ["@every 1s", "*/5 * * * *"] {
+        for last in [i64::MIN, i64::MIN + 1, i64::MAX, i64::MAX - 1] {
+            assert_eq!(run(spec, last), Err(TOO_CLOSE), "{spec} {last}");
+        }
+    }
+    assert_eq!(
+        run("@every 1s", YEAR_0001),
+        Ok((Wall::secs(YEAR_0001), Some(NOW), Missed::Many))
+    );
+    // Feb 29 only: every four years from 0004-02-29. Go counts
+    // 9_223_372_036 s / 1461 days + 1 = 74 missed (Few); the exact count
+    // would be 506.
+    assert_eq!(
+        run("0 0 29 2 *", YEAR_0001),
+        Ok((Wall::secs(YEAR_0001), Some(1_709_164_800), Missed::Few))
+    );
+}
+
 #[test]
 fn test_next_schedule_time_duration() {
     const T: i64 = TOP_OF_THE_HOUR;

@@ -360,11 +360,12 @@ pub struct LogindOptions {
 }
 
 impl LogindOptions {
-    /// Options for a pods' budget of `total` (+ [`STOP_RESERVE`]).
+    /// Options for a pods' budget of `total` (+ [`STOP_RESERVE`], saturating:
+    /// `total` comes from operator flags — F-332).
     #[must_use]
     pub fn for_budget(total: Duration) -> Self {
         Self {
-            delay: total + STOP_RESERVE,
+            delay: total.saturating_add(STOP_RESERVE),
             who: "rustkube".to_owned(),
             why: "Terminating pods before the node shuts down".to_owned(),
             dropin_dir: PathBuf::from(DROPIN_DIR),
