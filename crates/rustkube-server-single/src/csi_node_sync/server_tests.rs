@@ -227,9 +227,14 @@ struct Faults {
     barrier_release: tokio::sync::Notify,
     /// Fires once a held write completed.
     held_landed: tokio::sync::Notify,
-    /// Whether the last held write succeeded (it must not be refused, e.g.
-    /// by a write it raced, for its test to mean anything).
+    /// Whether the last held or late write succeeded (it must not be
+    /// refused, e.g. by a write it raced, for its test to mean anything).
     landed_ok: AtomicBool,
+    /// The next `csinodes` update answers an uncertain `504` at once and is
+    /// dispatched only on [`Self::barrier_release`] (a queued write that
+    /// commits after its request ended); [`Self::late_landed`] then fires.
+    late: AtomicBool,
+    late_landed: tokio::sync::Notify,
     /// HTTP status codes failing the next `csinodes` `GET`s.
     get_script: Mutex<VecDeque<i32>>,
 }
@@ -474,6 +479,22 @@ impl<C: RkClient + Clone + Send + Sync + 'static> RkClient for Racing<C> {
         async move {
             if csinodes {
                 self.faults.updates.fetch_add(1, Ordering::SeqCst);
+                if self.faults.late.swap(false, Ordering::SeqCst) {
+                    let (inner, ctx, target, opts, faults) = (
+                        self.inner.clone(),
+                        ctx.clone(),
+                        target.clone(),
+                        opts.clone(),
+                        Arc::clone(&self.faults),
+                    );
+                    drop(tokio::spawn(async move {
+                        faults.barrier_release.notified().await;
+                        let landed = inner.update(&ctx, &target, body, &opts).await;
+                        faults.landed_ok.store(landed.is_ok(), Ordering::SeqCst);
+                        faults.late_landed.notify_one();
+                    }));
+                    return Err(status_error(504, "Timeout"));
+                }
                 if self.faults.outage.load(Ordering::SeqCst) {
                     return Err(ClientError::transport("simulated apiserver outage"));
                 }
@@ -2273,6 +2294,67 @@ async fn a_csinode_creation_landing_after_cancellation_is_undone() {
     assert!(csi_node_named(r, OTHER).await.is_none());
     release_held(&faults).await;
     Box::pin(assert_undone(&sync, r, X, &mut removals)).await;
+
+    handle.shutdown().await.unwrap();
+}
+
+/// F-321 A2-4-R4-3: a `CSINode` `PUT` answered with an uncertain `504`
+/// that commits only later (after the attempt failed, its undo ran and a
+/// pass found nothing to remove): the undo owns the driver until the
+/// `CSINode` moved past that write's `resourceVersion`, then removes the
+/// late entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_uncertain_write_committing_late_is_undone() {
+    const X: &str = "x.csi.example.com";
+    let dir = TempDir::new().unwrap();
+    let (handle, remote, builtin) = Box::pin(start_server(dir.path())).await;
+    let r = &remote;
+    let (faults, registry, sync) = racing_sync(&handle);
+    let mut removals = BTreeSet::new();
+    // A registered driver first: its write gives the `CSINode` its `Node`
+    // owner reference, so the undo below writes no `CSINode` (which would
+    // make the late write's precondition stale: it could never commit).
+    let y = registered("y.csi.example.com", "y-1", None, &[]);
+    registry.register(y.clone());
+    assert!(Box::pin(sync.install(&y)).await.expect("install y"));
+
+    // The PUT answers 504 (its commit deferred); the retry is refused.
+    faults.late.store(true, Ordering::SeqCst);
+    faults.fail_next_with(413);
+    let st = sync
+        .before_commit(Arc::new(registered(X, "x-1", None, &[])))
+        .await
+        .expect_err("refused after the uncertain write");
+    assert!(!st.is_transient(), "{st:?}");
+    assert!(!names(&csi_node(r).await.unwrap()).contains(X));
+    let errors = Box::pin(sync.pass(&mut removals)).await;
+    assert!(errors.is_empty(), "{:?}", errors.keys().collect::<Vec<_>>());
+    assert!(!node_ids(&node(r).await.unwrap()).contains_key(X));
+    assert!(!names(&csi_node(r).await.unwrap()).contains(X));
+    // The uncertain write commits now.
+    faults.barrier_release.notify_one();
+    tokio::time::timeout(Duration::from_secs(30), faults.late_landed.notified())
+        .await
+        .expect("the late write completed");
+    assert!(
+        faults.landed_ok.load(Ordering::SeqCst),
+        "the late write landed"
+    );
+    assert!(
+        names(&csi_node(r).await.unwrap()).contains(X),
+        "committed late"
+    );
+    for _ in 0..2 {
+        let errors = Box::pin(sync.pass(&mut removals)).await;
+        assert!(errors.is_empty(), "{:?}", errors.keys().collect::<Vec<_>>());
+    }
+    let c = csi_node(r).await.unwrap();
+    assert!(
+        !names(&c).contains(X),
+        "the entry an uncertain write committed late is undone"
+    );
+    assert_eq!(find(&c, BUILTIN), Some(builtin));
+    assert!(!sync.is_known(X));
 
     handle.shutdown().await.unwrap();
 }
