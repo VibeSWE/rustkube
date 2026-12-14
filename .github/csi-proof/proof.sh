@@ -274,7 +274,8 @@ T_TK0=$(date +%s); U_TK=; for _ in $(seq 1 60); do U_TK=$(kc get pod tk-1 -o 'js
       if [ -n "$h" ] && [ "$h" != "$last" ]; then
         e=$(python3 -I -c 'import base64, json, sys
 p = open(sys.argv[1]).read().split(".")[1]; p += "=" * (-len(p) % 4)
-print(json.loads(base64.urlsafe_b64decode(p)).get("exp", "?"))' "$f" 2>/dev/null || echo "?")
+c = json.loads(base64.urlsafe_b64decode(p)); w = (c.get("kubernetes.io") or {}).get("warnafter")
+print(min(x for x in (c.get("exp"), w) if isinstance(x, int)))' "$f" 2>/dev/null || echo "?")
         echo "$(date +%s) $h $e" >>"$O/r5-token-rotations.txt"; last=$h; fi; fi
     sleep 5; done ) & TKW_PID=$!
 # F-321 (open): upstream kubelet's InstallCSIDriver also labels the Node with the driver's NodeGetInfo topology
@@ -1122,7 +1123,8 @@ if [ "$att" = true ] && [ "$held" = yes ] && [ "$rec" = yes ] && [ "$q_em" = 0 ]
 else case_line csi_r5_attach_required_metadata_change_or_detach_during_recovery FAIL "$why"; fi
 
 # (b) tk-1 (crash-looping container, projected token expirationSeconds 600 = the API minimum) watched since setup:
-# each new token is on disk before the previous token's exp; >= 2 rotations, one across a server restart
+# each new token is on disk before the previous token's exp (the JWT exp, or its kubernetes.io.warnafter when the API
+# server extended the exp: that is the requested 600 s); >= 2 rotations, one across a server restart
 for _ in $(seq 1 90); do [ "$(grep -c . "$O/r5-token-rotations.txt" 2>/dev/null || echo 0)" -ge 3 ] && break; [ $(( $(date +%s) - T_TK0 )) -ge 1150 ] && break; sleep 10; done
 kill "$TKW_PID" 2>/dev/null || true; wait "$TKW_PID" 2>/dev/null || true
 tk_state=$(kc get pod tk-1 -o 'jsonpath=restarts={.status.containerStatuses[0].restartCount} waiting={.status.containerStatuses[0].state.waiting.reason}' 2>/dev/null || true)
