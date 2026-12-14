@@ -121,6 +121,8 @@ pub mod stats;
 pub mod wal;
 
 #[cfg(test)]
+mod negctl_r3;
+#[cfg(test)]
 mod tests;
 
 pub use crc32c::{crc32c, crc32c_append, crc32c_append_soft};
