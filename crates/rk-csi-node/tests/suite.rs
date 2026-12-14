@@ -695,8 +695,9 @@ async fn raw_wire_registration_interop_and_rollback_retry() {
     let registry = CsiPluginRegistry::new();
     let handle = PluginWatcher::new(watcher_config(&e.reg_dir), registry.clone()).spawn();
     let _srv = serve_uds(&e.reg_dir.join("raw-reg.sock"), Arc::clone(&reg)).unwrap();
-    // NotifyRegistrationStatus(true) fails twice: the registration is rolled
-    // back and retried with backoff until the plugin acknowledges it.
+    // NotifyRegistrationStatus(true) fails twice: the name is unregistered
+    // and the registration retried with backoff until the plugin
+    // acknowledges it.
     tokio::time::timeout(T, async {
         while reg.notify_requests.lock().unwrap().len() < 3 {
             tokio::time::sleep(Duration::from_millis(10)).await;
@@ -936,10 +937,13 @@ async fn permanent_hook_failure_is_not_acknowledged_nor_retried() {
     handle.shutdown().await;
 }
 
-/// Astra R1 P1-1: a re-registration of a working driver (new socket, new
-/// node id) whose hook rejects it never evicts the working entry.
+/// Astra R1 P1-1, reversed by the F-321 r9 ruling (upstream v1.37.3
+/// `csi_plugin.go` `RegisterPlugin` calls `unregisterDriver(name)` on any
+/// `InstallCSIDriver` error): a re-registration of a working driver (new
+/// socket, new node id) whose hook rejects it unregisters the name, the
+/// working entry included.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rejected_replacement_keeps_the_working_driver() {
+async fn rejected_replacement_unregisters_the_driver() {
     let e = env();
     let good_sock = e.plugin_dir.join("good.sock");
     let _good = mock_driver("w.csi").serve(&good_sock).unwrap();
@@ -964,18 +968,43 @@ async fn rejected_replacement_keeps_the_working_driver() {
     let _bad_reg = bad.serve(&e.reg_dir.join("w-bad.sock")).unwrap();
     let st = bad.wait_for_status(T).await.unwrap();
     assert!(!st.plugin_registered, "{st:?}");
-    // The working registration stayed committed the whole time.
-    let now = registry.get("w.csi").expect("still registered");
-    assert!(Arc::ptr_eq(&now, &working));
-    assert_eq!(now.registration_socket, e.reg_dir.join("w-good.sock"));
+    assert!(registry.get("w.csi").is_none(), "unregistered, as upstream");
+    handle.shutdown().await;
+}
+
+/// F-321 r9 (R8-5): a `NodeGetInfo` failure once the plugin is identified
+/// unregisters its name, a working registration included (upstream
+/// `RegisterPlugin` → `unregisterDriver(name)`), and is reported.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn node_get_info_failure_unregisters_the_driver() {
+    let e = env();
+    let good_sock = e.plugin_dir.join("good.sock");
+    let _good = mock_driver("g.csi").serve(&good_sock).unwrap();
+    let bad_sock = e.plugin_dir.join("bad.sock");
+    let bad_driver = mock_driver("g.csi");
+    bad_driver.fail_next(NODE_GET_INFO, Code::FailedPrecondition, "no node info", 8);
+    let _bad = bad_driver.serve(&bad_sock).unwrap();
+    let registry = CsiPluginRegistry::new();
+    let handle = PluginWatcher::new(watcher_config(&e.reg_dir), registry.clone()).spawn();
+    let good = MockRegistrar::csi("g.csi", &good_sock);
+    let _good_reg = good.serve(&e.reg_dir.join("g-good.sock")).unwrap();
+    assert!(good.wait_for_status(T).await.unwrap().plugin_registered);
+    assert!(registry.get("g.csi").is_some());
+    let bad = MockRegistrar::csi("g.csi", &bad_sock);
+    let _bad_reg = bad.serve(&e.reg_dir.join("g-bad.sock")).unwrap();
+    let st = bad.wait_for_status(T).await.unwrap();
+    assert!(!st.plugin_registered, "{st:?}");
+    assert!(st.error.contains("no node info"), "{}", st.error);
+    assert!(registry.get("g.csi").is_none(), "unregistered, as upstream");
     handle.shutdown().await;
 }
 
 /// Astra R1 P2-4: a stalled hook is cut off by `hook_timeout` (transient,
-/// retried), the committed driver is preserved and other plugins still
-/// register meanwhile.
+/// retried) and other plugins still register meanwhile. The committed
+/// driver is unregistered (the F-321 r9 ruling reverses the earlier
+/// "preserved": upstream unregisters the name on any registration error).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn hook_timeout_preserves_the_committed_driver() {
+async fn hook_timeout_unregisters_the_driver() {
     let e = env();
     let good_sock = e.plugin_dir.join("good.sock");
     let _good = mock_driver("t.csi").serve(&good_sock).unwrap();
@@ -996,7 +1025,7 @@ async fn hook_timeout_preserves_the_committed_driver() {
     let good = MockRegistrar::csi("t.csi", &good_sock);
     let _good_reg = good.serve(&e.reg_dir.join("t-good.sock")).unwrap();
     assert!(good.wait_for_status(T).await.unwrap().plugin_registered);
-    let working = registry.get("t.csi").unwrap();
+    assert!(registry.get("t.csi").is_some());
 
     let slow = MockRegistrar::csi("t.csi", &slow_sock);
     let _slow_reg = slow.serve(&e.reg_dir.join("t-slow.sock")).unwrap();
@@ -1010,20 +1039,22 @@ async fn hook_timeout_preserves_the_committed_driver() {
         other => panic!("not a rejection: {other:?}"),
     };
     assert!(error.contains("timed out"), "{error}");
-    assert!(Arc::ptr_eq(&registry.get("t.csi").unwrap(), &working));
+    assert!(registry.get("t.csi").is_none(), "unregistered, as upstream");
     // The watcher is not wedged: another plugin registers meanwhile.
     let other = MockRegistrar::csi("o.csi", &other_sock);
     let _other_reg = other.serve(&e.reg_dir.join("o-reg.sock")).unwrap();
     assert!(other.wait_for_status(T).await.unwrap().plugin_registered);
-    assert!(Arc::ptr_eq(&registry.get("t.csi").unwrap(), &working));
+    assert!(registry.get("t.csi").is_none());
     handle.shutdown().await;
 }
 
-/// Astra R2 P1-1: a plugin re-binding its registration socket at the same
-/// path (new inode) whose replacement is rejected never evicts the working
-/// registration; it is only dropped once the path is gone.
+/// Astra R2 P1-1, reversed by the F-321 r9 ruling: a plugin re-binding its
+/// registration socket at the same path (new inode) whose replacement is
+/// rejected unregisters the name, the working registration included
+/// (upstream deregisters a replaced socket's plugin and unregisters a
+/// failed registration's name).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rejected_same_path_replacement_keeps_the_working_driver() {
+async fn rejected_same_path_replacement_unregisters_the_driver() {
     let e = env();
     let good_sock = e.plugin_dir.join("good.sock");
     let _good = mock_driver("s.csi").serve(&good_sock).unwrap();
@@ -1037,7 +1068,7 @@ async fn rejected_same_path_replacement_keeps_the_working_driver() {
     let hook = Arc::new(hook);
     let watcher = PluginWatcher::new(watcher_config(&e.reg_dir), registry.clone())
         .with_registration_hook(hook.clone());
-    let mut rx = watcher.subscribe();
+    let rx = watcher.subscribe();
     let handle = watcher.spawn();
     let reg_sock = e.reg_dir.join("s-reg.sock");
     let good = MockRegistrar::csi("s.csi", &good_sock);
@@ -1045,7 +1076,6 @@ async fn rejected_same_path_replacement_keeps_the_working_driver() {
     assert!(good.wait_for_status(T).await.unwrap().plugin_registered);
     let working = registry.get("s.csi").expect("working driver");
     assert_eq!(working.node_id, "node-a");
-    let mut registry_events = registry.subscribe();
 
     // Same path, new inode (bound aside, renamed over the old socket: no
     // instant without a socket at the path), a replacement the hook
@@ -1056,14 +1086,7 @@ async fn rejected_same_path_replacement_keeps_the_working_driver() {
     std::fs::rename(&tmp, &reg_sock).unwrap();
     let st = bad.wait_for_status(T).await.unwrap();
     assert!(!st.plugin_registered, "{st:?}");
-    // The working registration stayed committed the whole time: never
-    // deregistered, never replaced.
-    let now = registry.get("s.csi").expect("still registered");
-    assert!(Arc::ptr_eq(&now, &working));
-    assert!(
-        registry_events.try_recv().is_err(),
-        "no registry change at all"
-    );
+    assert!(registry.get("s.csi").is_none(), "unregistered, as upstream");
     assert!(
         hook.seen
             .lock()
@@ -1071,24 +1094,16 @@ async fn rejected_same_path_replacement_keeps_the_working_driver() {
             .iter()
             .any(|(_, id, _)| id == "replacement")
     );
-
-    // The path goes away: now the kept registration is dropped.
-    std::fs::remove_file(&reg_sock).unwrap();
-    wait_event(
-        &mut rx,
-        |e| matches!(e, WatcherEvent::Deregistered { driver, .. } if driver == "s.csi"),
-    )
-    .await;
-    assert!(registry.get("s.csi").is_none());
-    drop(s1);
+    drop((s1, rx));
     handle.shutdown().await;
 }
 
-/// Astra R3 P2-2: a watcher (re)started over a registry that already holds
-/// a working driver for a socket path keeps it when the socket found there
-/// on the initial scan is rejected; it is dropped once the path is gone.
+/// Astra R3 P2-2, reversed by the F-321 r9 ruling: a watcher (re)started
+/// over a registry that already holds a working driver for a socket path
+/// unregisters it when the socket found there on the initial scan is
+/// rejected (upstream unregisters a failed registration's name).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn rejected_initial_scan_replacement_keeps_the_working_driver() {
+async fn rejected_initial_scan_replacement_unregisters_the_driver() {
     let e = env();
     let good_sock = e.plugin_dir.join("good.sock");
     let _good = mock_driver("i.csi").serve(&good_sock).unwrap();
@@ -1111,7 +1126,7 @@ async fn rejected_initial_scan_replacement_keeps_the_working_driver() {
         capabilities: NodeCapabilities::NONE,
         client: CsiNodeClient::new(&good_sock, T),
     });
-    let working = registry.get("i.csi").unwrap();
+    assert!(registry.get("i.csi").is_some());
     // Meanwhile the plugin re-bound its socket, now serving a replacement
     // the hook rejects.
     let bad = MockRegistrar::csi("i.csi", &bad_sock);
@@ -1120,23 +1135,10 @@ async fn rejected_initial_scan_replacement_keeps_the_working_driver() {
     hook.reject_node_id = Some("replacement".into());
     let watcher = PluginWatcher::new(watcher_config(&e.reg_dir), registry.clone())
         .with_registration_hook(Arc::new(hook));
-    let mut rx = watcher.subscribe();
     let handle = watcher.spawn();
     let st = bad.wait_for_status(T).await.unwrap();
     assert!(!st.plugin_registered, "{st:?}");
-    // Past the start-up reconciliation of stale entries: still the working
-    // registration.
-    tokio::time::sleep(Duration::from_millis(300)).await;
-    let now = registry.get("i.csi").expect("still registered");
-    assert!(Arc::ptr_eq(&now, &working));
-
-    std::fs::remove_file(&reg_sock).unwrap();
-    wait_event(
-        &mut rx,
-        |e| matches!(e, WatcherEvent::Deregistered { driver, .. } if driver == "i.csi"),
-    )
-    .await;
-    assert!(registry.get("i.csi").is_none());
+    assert!(registry.get("i.csi").is_none(), "unregistered, as upstream");
     handle.shutdown().await;
 }
 

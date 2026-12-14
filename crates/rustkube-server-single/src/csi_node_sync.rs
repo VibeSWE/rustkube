@@ -183,14 +183,14 @@ pub struct Desired {
     /// the deletion of a `CSINode` confirmed to belong to an earlier `Node`
     /// (re-read: [`csi_node_owner`]), and the removal of every name this
     /// process resolved that the registry no longer lists
-    /// ([`Desired::absent`]: refused, rolled back after a failed
-    /// `NotifyRegistrationStatus`, deregistered) all run, as on the
-    /// upstream kubelet.
+    /// ([`Desired::absent`]: a registration that failed once the plugin
+    /// was identified, a deregistered driver) all run, as on the upstream
+    /// kubelet.
     pub prune: bool,
-    /// Before the start-up fence: the names this process resolved (a
-    /// registration it handled, whatever its outcome, or a name the registry
-    /// listed) that the desired state does not list; prunable. Empty once
-    /// the fence opened (the set is dropped with it).
+    /// Before the start-up fence: the names the registry resolved
+    /// ([`rk_csi_node::RegistrySnapshot::resolved`]: registered or
+    /// unregistered by this process) that the desired state does not list;
+    /// prunable. Empty once the fence opened.
     pub absent: BTreeSet<String>,
     /// The registry generation this state was computed from (F-321 r7,
     /// R6-6: work planned from an older generation is dropped).
@@ -1037,41 +1037,6 @@ mod tests {
         kv.iter()
             .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
             .collect()
-    }
-
-    /// F-321-R7-ABSENT: names resolved before the start-up fence are
-    /// dropped by the first pass after it opened, and none is recorded
-    /// later (no candidate here reaches the API: each is refused first).
-    #[tokio::test]
-    async fn r7_absent_resolved_names_end_with_the_start_up_fence() {
-        use rk_csi_node::RegistrationHook as _;
-        let config = rk_client_remote::RemoteClientConfig::new("http://127.0.0.1:9").unwrap();
-        let client = rk_client_remote::RemoteClient::from_config(config).unwrap();
-        let registry = rk_csi_node::CsiPluginRegistry::new();
-        let sync = reconcile::CsiNodeSync::new(client, "n1", registry.clone())
-            .unwrap()
-            .with_timing(
-                Duration::from_millis(500),
-                reconcile::RESYNC,
-                Duration::from_secs(1),
-            );
-        let invalid = |name: &str| {
-            let keys: Vec<(String, String)> = (0..=MAX_TOPOLOGY_SEGMENTS)
-                .map(|i| (format!("example.com/k{i}"), "v".to_owned()))
-                .collect();
-            let refs: Vec<(&str, &str)> =
-                keys.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-            Arc::new(candidate(name, "id", &refs))
-        };
-        for name in ["a.csi", "b.csi"] {
-            assert!(sync.before_commit(invalid(name)).await.is_err());
-        }
-        assert_eq!(sync.resolved_len(), 2, "resolved before the fence");
-        registry.mark_initial_scan_complete();
-        let _errors = Box::pin(sync.pass()).await;
-        assert_eq!(sync.resolved_len(), 0, "dropped with the fence");
-        assert!(sync.before_commit(invalid("c.csi")).await.is_err());
-        assert_eq!(sync.resolved_len(), 0, "nothing recorded past the fence");
     }
 
     #[test]
