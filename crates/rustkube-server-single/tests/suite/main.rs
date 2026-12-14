@@ -15,6 +15,8 @@ mod compaction;
 mod conformance_controllers;
 // F-320: upstream VolumeSnapshot CRD (typed x-kubernetes-int-or-string).
 mod f320_int_or_string_crd;
+// F-320 r7: CRD defaults follow upstream pruning and ValidateDefaults.
+mod f320_r7_defaults;
 mod gc_propagation_dst;
 mod ha_server;
 mod ha_voter;
