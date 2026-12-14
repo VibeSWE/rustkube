@@ -78,9 +78,11 @@ usage: rustkube migrate import-snapshot <SOURCE> [--data-dir DIR] [flags]
       --dry-run                 read, validate and report (incl. the checkpoint SHA-256);
                                 write nothing
       --force                   only finish an interrupted import: DIR may then hold just
-                                its rk-import.pending marker (and the manifest it placed);
-                                never replaces a store or any other content (move DIR
-                                aside or pass a fresh --data-dir); refused while busy
+                                its rk-import.pending marker (and the manifest it placed)
+                                and .rk-import-* staging dirs (left in place and listed:
+                                inspect and remove them); never replaces a store or any
+                                other content (move DIR aside or pass a fresh
+                                --data-dir); refused while busy
       --skip-rejects            import even when some keys are rejected (default: refuse)
       --node-name NODE          the node this import runs on: an exported RustKube volume
                                 (rustkube.io/exported-local-pv) pinned to NODE must exist
@@ -627,6 +629,15 @@ fn outcome_json(file: &Path, data_dir: &Path, o: &Outcome, failed: Option<&Error
         )
         .raw("replaced_store", &replaced)
         .raw("replaced_manifest", &replaced_manifest)
+        .raw(
+            "leftover_staging",
+            &json::array(
+                written
+                    .iter()
+                    .flat_map(|w| &w.leftover_staging)
+                    .map(|p| json::string(&p.display().to_string())),
+            ),
+        )
         .bool(
             "previous_identical",
             written.is_some_and(|w| w.previous_identical),
@@ -698,6 +709,13 @@ fn write_kept(out: &mut dyn Write, w: &write::Written) -> std::io::Result<()> {
     }
     if let Some(p) = &w.replaced_manifest {
         writeln!(out, "  previous manifest kept as {}", p.display())?;
+    }
+    for p in &w.leftover_staging {
+        writeln!(
+            out,
+            "  left in place: {} (an interrupted attempt's staging dir: inspect and remove it)",
+            p.display()
+        )?;
     }
     Ok(())
 }
