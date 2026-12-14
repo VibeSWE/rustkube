@@ -736,29 +736,52 @@ pub fn torn_frame_consistent(frame: &[u8], fh: &FrameHeader) -> bool {
     pos == plen
 }
 
-/// `true` when `landed` is what an **interrupted write** of the next frame (`expect`) could
-/// have left on a zero-initialised slot (audit RC16FA-01-R4-A1). `landed` runs from the
-/// frame's offset through the last non-zero byte of the slot, and every byte after it is
-/// zero. A power cut persists a prefix of the write's bytes and leaves the rest as it was
-/// (zero), at any byte, so every byte of `landed` was written by the writer and only the
-/// bytes after it are unknown. Checks, on landed bytes only (a field cut partway is judged
-/// only as far as it landed):
-/// * the fixed header fields (magic, version, flags, header length) and exactly the expected
-///   epoch, `seq` and first index;
-/// * once `payload_len` landed: a positive length whose frame fits `max_len`, a `frame_len`
-///   that agrees with it, and a payload that did **not** land whole (a frame whose header
-///   and payload all landed and still fails its CRC is damage, not an interrupted write);
-/// * once `record_count` landed: a positive count, and the record prefixes that landed name
-///   known kinds, stay inside the payload, leave room for the remaining records and, when all
-///   of them landed, add up to `payload_len` exactly.
+/// The extent of the one write that can be outstanding at the stop of a zero-initialised
+/// newest segment ([`inflight_extent`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InflightExtent {
+    /// Its `payload_len` never landed: the write may reach one frame cap.
+    Unknown,
+    /// Its header gives the frame length (bytes from the stop).
+    Frame(u32),
+    /// A byte the writer wrote contradicts the expected frame: no power cut leaves this.
+    Contradicts,
+}
+
+/// Reads the extent of the write outstanding at a zero-initialised segment's stop from
+/// `bytes` (the stop onward: at least its first block, the whole frame once its length is
+/// known). Under a power cut each 512-byte sector of that write lands whole, as a byte
+/// prefix followed by the zeros it never overwrote, or not at all, in any order; so a byte
+/// is **known** (written) when a non-zero byte follows it in its own sector, and a zero byte
+/// with only zeros after it in its sector may never have landed. Only known bytes are
+/// judged, and only to bound the write (audit RC16FA-01-R5-A1 ruling: the stop itself is
+/// never classified as damage by its shape):
+/// * the fixed header fields and exactly the expected epoch, `seq` and first index;
+/// * once `payload_len` is known, a positive length whose frame fits `max_len` and a
+///   `frame_len` that agrees with it;
+/// * once `record_count` is known, the record prefixes that are known (a known kind, inside
+///   the payload, room for the rest, summing to `payload_len` when all are known); the walk
+///   stops at the first prefix with an unknown byte.
 ///
-/// The bytes after `landed` are zero, so nothing written after the frame survives.
+/// Any disagreement is [`InflightExtent::Contradicts`] (for example a zeroed header over a
+/// sector that still holds data, audit R3-1, or lengths a known record prefix contradicts,
+/// audit R3-2).
 #[must_use]
-pub fn plausible_frame_prefix(landed: &[u8], expect: Expect, max_len: usize) -> bool {
-    let n = landed.len();
-    if n == 0 || n > max_len {
-        return false;
-    }
+pub fn inflight_extent(bytes: &[u8], expect: Expect, max_len: usize) -> InflightExtent {
+    let n = bytes.len();
+    let known = |p: usize| {
+        let end = (p / SECTOR).saturating_add(1).saturating_mul(SECTOR).min(n);
+        bytes
+            .get(p..end)
+            .is_some_and(|rest| rest.iter().any(|&b| b != 0))
+    };
+    let agrees = |at: usize, want: &[u8]| {
+        want.iter().enumerate().all(|(i, w)| {
+            let p = at.saturating_add(i);
+            !known(p) || bytes.get(p) == Some(w)
+        })
+    };
+    let mut header = [0u8; 32];
     let fixed = FRAME_MAGIC
         .to_le_bytes()
         .into_iter()
@@ -767,32 +790,34 @@ pub fn plausible_frame_prefix(landed: &[u8], expect: Expect, max_len: usize) -> 
         .chain(expect.epoch.to_le_bytes())
         .chain(expect.seq.to_le_bytes())
         .chain(expect.index.to_le_bytes());
-    if landed.iter().zip(fixed).any(|(&got, want)| got != want) {
-        return false;
+    for (dst, b) in header.iter_mut().zip(fixed) {
+        *dst = b;
     }
-    let field = |at: usize| landed.get(at..at.saturating_add(4)).map(|b| le_u32(b, 0));
+    if !agrees(0, &header) {
+        return InflightExtent::Contradicts;
+    }
+    let field = |at: usize| {
+        let end = at.saturating_add(4);
+        if (at..end).all(known) {
+            bytes.get(at..end).map(|b| le_u32(b, 0))
+        } else {
+            None
+        }
+    };
     let Some(plen) = field(32).and_then(|p| usize::try_from(p).ok()) else {
-        return true;
+        return InflightExtent::Unknown;
     };
     let Some(flen) = frame_len_for(plen)
         .filter(|&f| plen > 0 && f <= max_len)
         .and_then(|f| u32::try_from(f).ok())
     else {
-        return false;
+        return InflightExtent::Contradicts;
     };
-    if n >= FRAME_HEADER_LEN.saturating_add(plen) {
-        return false;
-    }
-    let landed_flen = landed.get(40..).unwrap_or_default();
-    if landed_flen
-        .iter()
-        .zip(flen.to_le_bytes())
-        .any(|(&got, want)| got != want)
-    {
-        return false;
+    if !agrees(40, &flen.to_le_bytes()) {
+        return InflightExtent::Contradicts;
     }
     let Some(count) = field(36) else {
-        return true;
+        return InflightExtent::Frame(flen);
     };
     let mut pos = 0usize;
     let mut walked = 0u32;
@@ -801,22 +826,25 @@ pub fn plausible_frame_prefix(landed: &[u8], expect: Expect, max_len: usize) -> 
             .unwrap_or(usize::MAX)
             .saturating_mul(RECORD_PREFIX_LEN);
         if plen.saturating_sub(pos) < need {
-            return false;
+            return InflightExtent::Contradicts;
         }
-        let at = FRAME_HEADER_LEN.saturating_add(pos);
-        let Some(prefix) = landed.get(at..at.saturating_add(RECORD_PREFIX_LEN)) else {
-            return true;
+        let Some(prefix) = field(FRAME_HEADER_LEN.saturating_add(pos)) else {
+            return InflightExtent::Frame(flen);
         };
-        let Some((_, len)) = parse_record_prefix(le_u32(prefix, 0)) else {
-            return false;
+        let Some((_, len)) = parse_record_prefix(prefix) else {
+            return InflightExtent::Contradicts;
         };
         pos = pos.saturating_add(RECORD_PREFIX_LEN).saturating_add(len);
         if pos > plen {
-            return false;
+            return InflightExtent::Contradicts;
         }
         walked = walked.saturating_add(1);
     }
-    pos == plen
+    if pos == plen {
+        InflightExtent::Frame(flen)
+    } else {
+        InflightExtent::Contradicts
+    }
 }
 
 /// Classifies a CRC-valid payload whose records do not add up: the first malformed prefix

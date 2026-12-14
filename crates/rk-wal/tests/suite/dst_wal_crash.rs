@@ -231,8 +231,9 @@ fn open_life(
         "a chain break was refused before any write"
     );
     // A garbled in-flight write (sectors persisted half-written or bit-flipped, the
-    // `TornWrite` fault and `power_cut`'s flip) breaks the torn-write rule's assumption that a
-    // cut leaves each sector old or new, so it may be refused as tail damage
+    // `TornWrite` fault and `power_cut`'s flip) breaks the extent rule's assumption that a
+    // cut leaves each sector whole, a byte prefix or absent: a garbled frame header byte
+    // contradicts the expected frame, so it is refused as tail damage
     // (`rk_wal::InteriorDamage`, "garbled in-flight sectors"): a false alarm on an
     // unacknowledged write, always refused with nothing written, then truncated by the
     // `TruncateToPrefix` fallback below without losing an acknowledged record.
@@ -424,8 +425,17 @@ fn power_cut(dev: &SimBlockDevice, inflight: &InFlight, rng: &mut DstRng) {
     let mut garbled = rep.garbled_sectors > 0;
     if let Some((slot, off, len)) = inflight.take() {
         if rng.chance(1, 3) {
-            // Aim block-0 flips at the 52 meaningful header bytes.
-            let span = if off == 0 { len.min(52) } else { len };
+            // Aim block-0 flips at the 52 meaningful header bytes, and half of the others at
+            // the 48-byte frame header: a flip in a frame's payload or CRC is truncated like
+            // any interrupted append (audit RC16FA-01-R5 ruling), so only a garbled header
+            // byte still exercises the refusal and the `TruncateToPrefix` fallback.
+            let span = if off == 0 {
+                len.min(52)
+            } else if rng.chance(1, 2) {
+                len.min(48)
+            } else {
+                len
+            };
             let at = off as usize + rng.gen_index(span.max(1));
             dev.flip_bit(slot as usize, at, rng.gen_index(8) as u8)
                 .unwrap();
