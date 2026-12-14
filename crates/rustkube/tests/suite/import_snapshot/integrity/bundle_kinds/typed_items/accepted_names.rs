@@ -196,3 +196,98 @@ fn rc16fa_04_u_the_planner_refuses_divergent_accepted_names() {
         "the definition is rejected for its accepted plural: {code} {v} {err}"
     );
 }
+
+/// RC16FA-04-W: a populated acceptedNames needs its own plural and kind even when the
+/// spec lacks the same field. A definition alone (no object, collection or other
+/// definition) missing `plural`, or `kind`, from both name objects, or with a
+/// malformed spec.names.kind and only singular / shortNames / categories accepted,
+/// is refused (exit 3) in every mode with the input unchanged and no target, and
+/// `read_bundle` itself is Corrupt.
+#[test]
+fn rc16fa_04_w_a_populated_accepted_set_needs_a_plural_and_a_kind() {
+    let root = test_dir("integrity-bundle-04w");
+    let mut fails = Vec::new();
+    let base = crd_with_items("baskets", "Basket", "BasketList", BASKET_UID);
+    let without = |field: &str| {
+        let mut d = base.clone();
+        for path in ["/spec/names", "/status/acceptedNames"] {
+            d.pointer_mut(path)
+                .and_then(Value::as_object_mut)
+                .unwrap()
+                .remove(field);
+        }
+        d
+    };
+    let mut fallback = base.clone();
+    fallback["spec"]["names"]["kind"] = json!(7);
+    fallback["status"]["acceptedNames"] =
+        json!({"singular": "basket", "shortNames": ["bk"], "categories": ["all"]});
+    for (label, def) in [
+        ("no-plural", without("plural")),
+        ("no-kind", without("kind")),
+        ("malformed-spec", fallback),
+    ] {
+        let docs = [ns_doc(), def];
+        expect_corrupt(&root, label, &docs, &mut fails);
+        let text: Vec<String> = docs.iter().map(Value::to_string).collect();
+        match rustkube::migrate::bundle::read_bundle(text.join("\n").as_bytes()) {
+            Err(e) if e.kind() == rustkube::migrate::ErrorKind::Corrupt => {}
+            Err(e) => fails.push(format!("{label}: read_bundle is Corrupt: {:?}", e.kind())),
+            Ok(src) => fails.push(format!(
+                "{label}: read_bundle is Corrupt: Ok with {} rejects",
+                src.rejects.len()
+            )),
+        }
+    }
+    assert!(fails.is_empty(), "{fails:#?}");
+}
+
+/// RC16FA-04-W/X positive controls: an empty pending acceptedNames (`{}`, or every
+/// name an empty string) and an accepted set whose discovery aliases (singular,
+/// shortNames, categories) differ from the spec's while plural, kind and listKind
+/// match both import their Basket under the definition's prefix with its UID.
+#[test]
+fn rc16fa_04_w_x_pending_and_alias_only_accepted_names_import() {
+    let root = test_dir("integrity-bundle-04wx");
+    let mut fails = Vec::new();
+    let base = crd_with_items("baskets", "Basket", "BasketList", BASKET_UID);
+    let accepted = |v: Value| {
+        let mut d = base.clone();
+        d["status"]["acceptedNames"] = v;
+        d
+    };
+    let aliases = {
+        let mut d = base.clone();
+        let a = &mut d["status"]["acceptedNames"];
+        a["singular"] = json!("bskt");
+        a["shortNames"] = json!(["bk"]);
+        a["categories"] = json!(["all"]);
+        d
+    };
+    let item = untyped(
+        cr_with_items("Basket", "c", &uid(4), json!([])),
+        &["apiVersion", "kind"],
+    );
+    for (label, def) in [
+        ("pending-empty", accepted(json!({}))),
+        (
+            "pending-blank",
+            accepted(json!({"plural": "", "kind": "", "listKind": "", "singular": ""})),
+        ),
+        ("aliases", aliases),
+    ] {
+        for reversed in [false, true] {
+            let docs = ordered(
+                vec![ns_doc(), def.clone()],
+                vec![list_of("BasketList", std::slice::from_ref(&item))],
+                reversed,
+            );
+            let name = format!("{label}-{reversed}");
+            match stored(&root, &name, &docs) {
+                Ok(got) if got == [at("c", "Basket", 4)] => {}
+                other => fails.push(format!("{name}: the Basket imports: {other:?}")),
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{fails:#?}");
+}
