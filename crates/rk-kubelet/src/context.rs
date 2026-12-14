@@ -286,6 +286,9 @@ pub(crate) struct Shared<E: KubeletEnv> {
     /// Signalled whenever active CSI volumes change (wakes `node_status_loop`
     /// so `Node.status.volumesInUse` is published promptly).
     pub(crate) volumes_changed: Notify,
+    /// Signalled whenever `node_status_loop` commits a `nodes/status` update
+    /// (wakes startup readiness waits immediately without polling sleep).
+    pub(crate) status_published: Notify,
     /// Held for the whole of every orphan sweep: sweeps never overlap, so a
     /// pass can never clear the `pending` flag a failed sibling just set.
     pub(crate) sweep_lock: tokio::sync::Mutex<()>,

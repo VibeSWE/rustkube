@@ -496,6 +496,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             reaping: Mutex::new(HashSet::new()),
             reaped: tokio::sync::Notify::new(),
             volumes_changed: tokio::sync::Notify::new(),
+            status_published: tokio::sync::Notify::new(),
             sweep_lock: tokio::sync::Mutex::new(()),
             image_gc_gate: tokio::sync::RwLock::new(()),
             eviction_ckpt: crate::eviction_checkpoint::EvictionCheckpoint::new(checkpoints)?,
@@ -599,6 +600,12 @@ impl<E: KubeletEnv> Kubelet<E> {
     #[must_use]
     pub fn last_published_ready(&self) -> bool {
         self.published_ready.load(Ordering::Acquire)
+    }
+
+    /// Notified whenever `node_status_loop` commits a `nodes/status` update.
+    #[must_use]
+    pub fn status_published(&self) -> &tokio::sync::Notify {
+        &self.shared.status_published
     }
 
     /// `true` while orphaned pod state could not be fully released (a failed
@@ -1688,6 +1695,7 @@ async fn node_status_loop<E: KubeletEnv>(
             Ok(NodeStatusOutcome::Updated) => {
                 lock(&stats).node_status_updates += 1;
                 published_ready.store(snap.runtime_ready && snap.network_ready, Ordering::Release);
+                sh.status_published.notify_waiters();
             }
             Err(e) if e.is_not_found() => {
                 // The Node object was deleted under us: register again.

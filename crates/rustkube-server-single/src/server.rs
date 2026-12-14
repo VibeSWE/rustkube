@@ -36,7 +36,7 @@ use rk_raft_store::{MemCheckpointStore, OpenReport, RaftConfig, RaftStore};
 use rk_scheduler::{
     DraOptions, PreemptionOptions, Scheduler, SchedulerOptions, VolumeBindingOptions,
 };
-use rk_store_api::KvStore;
+use rk_store_api::{KvStore, WatchCursor as _};
 use rk_wal::{
     Geometry, LinuxStoreConfig, MemStore, ProbeConfig, ProbeOutcome, SyncChoice, SyncMode,
 };
@@ -269,6 +269,15 @@ where
     /// an earlier run from falsely satisfying readiness).
     fn is_healthy_and_published(&self) -> bool {
         self.readiness_blocker().is_none()
+    }
+
+    fn status_published(&self) -> &tokio::sync::Notify {
+        match self {
+            Self::Rt(k) => k.status_published(),
+            Self::Fake(k, _) => k.status_published(),
+            #[cfg(feature = "cri")]
+            Self::Cri(k) => k.status_published(),
+        }
     }
 
     /// Why [`Self::is_healthy_and_published`] is `false` (the first unmet
@@ -797,17 +806,18 @@ where
     //    undecodable RBAC entry does NOT abort startup: the server boots
     //    DEGRADED (empty snapshot, RBAC fail-closed, `/readyz` 503) so a
     //    `system:masters` admin can repair it over HTTPS.
-    let (bootstrap_plan, boot_degraded) = match load_rbac_for_startup(&store).await {
-        Ok(StartupRbac::Loaded(persisted_rbac, plan, _rev)) => {
-            snapshot_store.store(persisted_rbac.compile());
-            (plan, false)
-        }
-        Ok(StartupRbac::Corrupt { plan, .. }) => (plan, true),
-        Err(e) => {
-            shutdown_store(store).await;
-            return Err(e);
-        }
-    };
+    let (bootstrap_plan, boot_degraded, pre_bootstrap_rev) =
+        match load_rbac_for_startup(&store).await {
+            Ok(StartupRbac::Loaded(persisted_rbac, plan, rev)) => {
+                snapshot_store.store_at(Arc::new(persisted_rbac.compile()), rev.get());
+                (plan, false, Some(rev))
+            }
+            Ok(StartupRbac::Corrupt { plan, .. }) => (plan, true, None),
+            Err(e) => {
+                shutdown_store(store).await;
+                return Err(e);
+            }
+        };
     // 4b. Durably pin an `UpgradePreMarker` plan BEFORE any HTTPS accept:
     //     otherwise a restart after the admin deleted the LAST (corrupt)
     //     RBAC entry but before `"v2-complete"` commits would see an empty
@@ -915,10 +925,17 @@ where
     // A corrupt entry keeps `degraded_rbac` (empty snapshot, fail closed).
     let degraded_rbac = if boot_degraded {
         true
+    } else if bootstrap_plan == BootstrapPlan::Steady
+        && pre_bootstrap_rev.is_some_and(|r| store.current_revision() == r)
+    {
+        // Steady-state restart with zero store mutations during bootstrap:
+        // the authoritative single-revision RBAC snapshot compiled above is
+        // still current at the exact store head.
+        false
     } else {
         match load_rbac_for_startup(&store).await {
-            Ok(StartupRbac::Loaded(authoritative_rbac, _, _)) => {
-                snapshot_store.store(authoritative_rbac.compile());
+            Ok(StartupRbac::Loaded(authoritative_rbac, _, rev)) => {
+                snapshot_store.store_at(Arc::new(authoritative_rbac.compile()), rev.get());
                 false
             }
             Ok(StartupRbac::Corrupt { .. }) => {
@@ -4679,6 +4696,8 @@ where
 {
     let ctx = RequestContext::new(node_controller_identity())
         .with_user_agent(USER_AGENT_KUBE_CONTROLLER_MANAGER);
+    let node_key = format!("/registry/nodes/{node_name}");
+    let store = client.inner().pipeline().store();
     let deadline = Instant::now() + timeout;
     let mut ready_since: Option<Instant> = None;
     // Last observed reason the Node is not schedulable, for the timeout error.
@@ -4689,6 +4708,14 @@ where
                 "startup cancelled while waiting for node readiness",
             ));
         }
+        // Register the kubelet notification and capture the store revision
+        // BEFORE inspecting state so no status commit or taint-removal event
+        // can race between check and wait.
+        let status_notified = kubelet.status_published().notified();
+        tokio::pin!(status_notified);
+        status_notified.as_mut().enable();
+        let watch_rev = store.current_revision();
+
         if kubelet.is_healthy_and_published() {
             if let Ok(node) = Box::pin(client.get_typed::<NodeObj>(
                 &ctx,
@@ -4738,14 +4765,28 @@ where
             ))
             .with_code(code));
         }
-        let sleep_for = (deadline - now).min(Duration::from_millis(10));
-        // PERF-ALLOW(fast-polling-timer): bounded startup readiness wait
+        let sleep_for = match (lifecycle_owns_health, ready_since) {
+            (true, Some(since)) => LOCAL_NOT_READY_FALLBACK
+                .saturating_sub(since.elapsed())
+                .min(deadline - now),
+            _ => (deadline - now).min(Duration::from_millis(50)),
+        };
+        let mut node_watch = store.subscribe(node_key.as_bytes(), watch_rev).ok();
+        // PERF-ALLOW(fast-polling-timer): event-driven wait with bounded fallback
         tokio::select! {
             () = shutdown.cancelled() => {
                 return Err(err_cancelled(
                     "startup cancelled while waiting for node readiness",
                 ));
             }
+            () = &mut status_notified => {}
+            () = async {
+                if let Some(w) = node_watch.as_mut() {
+                    let _res = w.next_event().await;
+                } else {
+                    core::future::pending::<()>().await;
+                }
+            } => {}
             () = tokio::time::sleep(sleep_for) => {}
         }
     }
