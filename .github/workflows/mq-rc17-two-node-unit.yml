@@ -1,0 +1,29 @@
+name: MQ two-node server units
+on:
+  push:
+    branches: [t3/mq-rc17-two-node-unit]
+permissions:
+  contents: read
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 7a1280bc9ee967d71db77d8360a8b0c9170c025f
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Verify tooling-only diff and lints
+        run: |
+          test "$(git rev-parse HEAD)" = 7a1280bc9ee967d71db77d8360a8b0c9170c025f
+          git diff --exit-code HEAD^ HEAD -- . ':!tools/two-node-cluster'
+          cargo fmt --all -- --check
+          cargo --locked xtask ci-fast --ledger conformance/ledger.toml > "$RUNNER_TEMP/ci.log" 2>&1 || { tail -100 "$RUNNER_TEMP/ci.log"; exit 1; }
+      - name: Two-node harness offline tests
+        run: |
+          for opt in 0 1; do
+            PYTHONOPTIMIZE=$opt python3 -B -m unittest discover -s tools/two-node-cluster -p 'test_*.py'
+          done
