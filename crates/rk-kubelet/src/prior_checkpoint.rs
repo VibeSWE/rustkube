@@ -1,5 +1,6 @@
-//! F-340: durable container history (`container_history_state`) backed by
-//! [`CheckpointDir`].
+//! Durable per-pod kubelet records (`container_history_state`) backed by
+//! [`CheckpointDir`]: the F-340 container history (section [`HISTORY`]) and
+//! other per-pod sections, each identified by a one-character tag.
 //!
 //! When the kubelet re-creates a dead pod sandbox, rustkube-rt's
 //! `RemoveSandbox` removes the sandbox's container records with it. Before
@@ -14,6 +15,19 @@
 //! restarted. History kept by the kubelet holds from the swap on, with no
 //! runtime wire change.
 //!
+//! Format: a `v2` header line, then one line per section line:
+//!
+//! ```text
+//! v2
+//! <tag>\t<uid>\t<line>
+//! ```
+//!
+//! `<uid>` is escaped ([`escape_field`]); `<line>` is opaque to this module
+//! (its owner escapes fields and joins them with `\t`; it never holds a raw
+//! `\n`). A [`HISTORY`] line is the container record of
+//! [`PriorCheckpoint::record`]. A `v1` file (one history record per line,
+//! no tag) is read as all [`HISTORY`].
+//!
 //! State invariants:
 //!
 //! * **When persisted:** [`PriorCheckpoint::record`] runs **before** the
@@ -21,19 +35,31 @@
 //!   start (retried with back-off), so history is never lost to a kubelet
 //!   crash between the removal and the next start. The published status may
 //!   lag (an exit 0 that was never published) and cannot stand in for it.
+//!   Every change rewrites the whole file (`<name>.tmp` → `fsync` → `rename`
+//!   → directory `fsync`): a crash leaves the old or the new file, never a
+//!   mix. A failed write changes nothing, in memory or on disk.
 //! * **When re-read:** at kubelet start ([`PriorCheckpoint::new`]); a pod
 //!   worker takes its entry when it starts. Precedence: this checkpoint,
 //!   then the runtime's own records, then the published status.
-//! * **When released:** once the pod is gone ([`PriorCheckpoint::release`],
-//!   next to the other per-pod checkpoints); an entry shrinks as the runtime
-//!   holds older incarnations of its own again.
-//! * **Corrupt file:** never applied in part and never fatal to the kubelet:
+//! * **When released:** once the pod is gone ([`PriorCheckpoint::release`]:
+//!   every section, next to the other per-pod checkpoints); the history
+//!   shrinks as the runtime holds older incarnations of its own again.
+//! * **Unknown tags** are skipped by readers, never corrupt, and kept
+//!   verbatim through rewrites (a newer kubelet's section survives an older
+//!   one).
+//! * **Corrupt file** (torn, foreign, unreadable, or a bad [`HISTORY`]
+//!   line): never applied in part and never fatal to the kubelet:
 //!   [`PriorCheckpoint::corrupt`] is reported, and the workers fail safe (a
 //!   container whose history then rests only on the published status is not
-//!   run again unless `restartPolicy: Always`).
-//! * **Bounded:** at most [`MAX_RECORDS_PER_POD`] records per pod, reasons
-//!   cut to [`MAX_REASON`] bytes, and the whole file at most [`MAX_FILE`]
-//!   bytes (a larger one is refused, so the teardown waits).
+//!   run again unless `restartPolicy: Always`). The first successful write
+//!   replaces it.
+//! * **Newer file** (`v3` or later): treated as corrupt, and never
+//!   overwritten: every write fails, so the callers do not act on it (a
+//!   stale sandbox is not torn down).
+//! * **Bounded:** at most [`MAX_RECORDS_PER_POD`] history records per pod,
+//!   reasons cut to [`MAX_REASON`] bytes, a section at most [`MAX_SECTION`]
+//!   bytes and the file at most [`MAX_FILE`] bytes (a larger write fails and
+//!   changes nothing; nothing is ever truncated).
 
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,10 +71,16 @@ use crate::eviction_checkpoint::{escape_field, unescape_field};
 
 /// Checkpoint file name.
 pub const PRIOR_FILE: &str = "container_history_state";
-/// Records kept per pod (one per container name).
+/// Format version this kubelet writes.
+const VERSION: u32 = 2;
+/// Section tag of the F-340 container history.
+pub const HISTORY: char = 'h';
+/// History records kept per pod (one per container name).
 pub const MAX_RECORDS_PER_POD: usize = 256;
 /// Bytes of an exit reason kept.
 pub const MAX_REASON: usize = 256;
+/// Largest section (its lines, `\n` included).
+pub const MAX_SECTION: usize = 256 << 10;
 /// Largest encoded checkpoint.
 pub const MAX_FILE: usize = 4 << 20;
 
@@ -79,36 +111,34 @@ pub struct PriorRecord {
     pub held: bool,
 }
 
-/// The durable container history of every pod on the node.
+/// A pod's sections, by tag; each a list of opaque lines.
+type Sections = BTreeMap<char, Vec<String>>;
+
+/// The durable per-pod records of every pod on the node.
 #[derive(Debug)]
 pub struct PriorCheckpoint {
     store: Arc<CheckpointDir>,
-    entries: Mutex<BTreeMap<String, Vec<PriorRecord>>>,
+    entries: Mutex<BTreeMap<String, Sections>>,
     corrupt: AtomicBool,
+    /// The file on disk is of a newer format: never overwritten.
+    newer: bool,
 }
 
-fn encode(entries: &BTreeMap<String, Vec<PriorRecord>>) -> String {
-    let mut out = String::from("v1\n");
-    for (uid, recs) in entries {
-        for r in recs {
-            let line = format!(
-                "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\n",
-                escape_field(uid),
-                escape_field(&r.name),
-                escape_field(&r.id),
-                r.attempt,
-                r.started_ns,
-                r.code,
-                r.signal,
-                r.finished_ns,
-                u8::from(r.killed),
-                u8::from(r.held),
-                escape_field(&r.reason),
-            );
-            out.push_str(&line);
-        }
-    }
-    out
+/// A history record as a [`HISTORY`] line.
+fn encode_record(r: &PriorRecord) -> String {
+    format!(
+        "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+        escape_field(&r.name),
+        escape_field(&r.id),
+        r.attempt,
+        r.started_ns,
+        r.code,
+        r.signal,
+        r.finished_ns,
+        u8::from(r.killed),
+        u8::from(r.held),
+        escape_field(&r.reason),
+    )
 }
 
 fn flag(s: &str) -> Option<bool> {
@@ -119,38 +149,107 @@ fn flag(s: &str) -> Option<bool> {
     }
 }
 
-fn decode(raw: &[u8]) -> Option<BTreeMap<String, Vec<PriorRecord>>> {
-    let text = core::str::from_utf8(raw).ok()?;
-    let mut lines = text.lines();
-    if lines.next()? != "v1" {
-        return None;
-    }
-    let mut out: BTreeMap<String, Vec<PriorRecord>> = BTreeMap::new();
+fn decode_record(line: &str) -> Option<PriorRecord> {
+    let mut p = line.splitn(10, '\t');
+    let r = PriorRecord {
+        name: unescape_field(p.next()?)?,
+        id: unescape_field(p.next()?)?,
+        attempt: p.next()?.parse().ok()?,
+        started_ns: p.next()?.parse().ok()?,
+        code: p.next()?.parse().ok()?,
+        signal: p.next()?.parse().ok()?,
+        finished_ns: p.next()?.parse().ok()?,
+        killed: flag(p.next()?)?,
+        held: flag(p.next()?)?,
+        reason: unescape_field(p.next()?)?,
+    };
+    (!r.name.is_empty()).then_some(r)
+}
+
+/// A pod's [`HISTORY`] lines as records; `None` when any line is bad, a
+/// container repeats, or there are too many.
+fn decode_history(lines: &[String]) -> Option<Vec<PriorRecord>> {
+    let mut out: Vec<PriorRecord> = Vec::with_capacity(lines.len());
     for line in lines {
-        let mut p = line.splitn(11, '\t');
-        let uid = unescape_field(p.next()?)?;
-        let r = PriorRecord {
-            name: unescape_field(p.next()?)?,
-            id: unescape_field(p.next()?)?,
-            attempt: p.next()?.parse().ok()?,
-            started_ns: p.next()?.parse().ok()?,
-            code: p.next()?.parse().ok()?,
-            signal: p.next()?.parse().ok()?,
-            finished_ns: p.next()?.parse().ok()?,
-            killed: flag(p.next()?)?,
-            held: flag(p.next()?)?,
-            reason: unescape_field(p.next()?)?,
-        };
-        if uid.is_empty() || r.name.is_empty() {
+        let r = decode_record(line)?;
+        if out.iter().any(|x| x.name == r.name) || out.len() >= MAX_RECORDS_PER_POD {
             return None;
         }
-        let recs = out.entry(uid).or_default();
-        if recs.iter().any(|x| x.name == r.name) || recs.len() >= MAX_RECORDS_PER_POD {
-            return None;
-        }
-        recs.push(r);
+        out.push(r);
     }
     Some(out)
+}
+
+fn section_bytes(lines: &[String]) -> usize {
+    lines.iter().map(|l| l.len().saturating_add(1)).sum()
+}
+
+fn tag_ok(tag: char) -> bool {
+    !tag.is_whitespace() && !tag.is_control()
+}
+
+fn encode(entries: &BTreeMap<String, Sections>) -> String {
+    let mut out = format!("v{VERSION}\n");
+    for (uid, sections) in entries {
+        let uid = escape_field(uid);
+        for (tag, lines) in sections {
+            for line in lines {
+                let row = format!("{tag}\t{uid}\t{line}\n");
+                out.push_str(&row);
+            }
+        }
+    }
+    out
+}
+
+/// How a file read: `Err(true)` a newer format, `Err(false)` corrupt.
+fn decode(raw: &[u8]) -> core::result::Result<BTreeMap<String, Sections>, bool> {
+    let text = core::str::from_utf8(raw).ok().ok_or(false)?;
+    let mut rows = text.split_terminator('\n');
+    let version: u32 = rows
+        .next()
+        .and_then(|h| h.strip_prefix('v'))
+        .and_then(|v| v.parse().ok())
+        .ok_or(false)?;
+    if version > VERSION {
+        return Err(true);
+    }
+    if version == 0 {
+        return Err(false);
+    }
+    let mut out: BTreeMap<String, Sections> = BTreeMap::new();
+    for row in rows {
+        let (tag, rest) = if version == 1 {
+            (HISTORY, row)
+        } else {
+            let mut chars = row.chars();
+            let tag = chars.next().ok_or(false)?;
+            let rest = chars.as_str().strip_prefix('\t').ok_or(false)?;
+            if !tag_ok(tag) {
+                return Err(false);
+            }
+            (tag, rest)
+        };
+        let (uid, line) = rest.split_once('\t').ok_or(false)?;
+        let uid = unescape_field(uid).ok_or(false)?;
+        if uid.is_empty() {
+            return Err(false);
+        }
+        out.entry(uid)
+            .or_default()
+            .entry(tag)
+            .or_default()
+            .push(line.to_owned());
+    }
+    // Known sections are validated whole; unknown ones are kept as read.
+    let valid = out
+        .values()
+        .filter_map(|s| s.get(&HISTORY))
+        .all(|h| decode_history(h).is_some() && section_bytes(h) <= MAX_SECTION);
+    if !valid {
+        return Err(false);
+    }
+    Ok(out)
 }
 
 /// `s` cut to at most [`MAX_REASON`] bytes on a character boundary.
@@ -163,20 +262,24 @@ fn bounded_reason(s: &str) -> String {
 }
 
 impl PriorCheckpoint {
-    /// Opens the checkpoint. Never fails: an unreadable or corrupt file is
-    /// reported by [`Self::corrupt`] and left in place until the first
-    /// successful [`Self::record`] replaces it.
+    /// Opens the checkpoint. Never fails: an unreadable, corrupt or newer
+    /// file is reported by [`Self::corrupt`] and left in place (a corrupt
+    /// one until the first successful write replaces it).
     #[must_use]
     pub fn new(store: Arc<CheckpointDir>) -> Self {
-        let (entries, corrupt) = match store.load(PRIOR_FILE) {
-            Ok(None) => (BTreeMap::new(), false),
-            Ok(Some(raw)) => decode(&raw).map_or_else(|| (BTreeMap::new(), true), |e| (e, false)),
-            Err(_) => (BTreeMap::new(), true),
+        let (entries, corrupt, newer) = match store.load(PRIOR_FILE) {
+            Ok(None) => (BTreeMap::new(), false, false),
+            Ok(Some(raw)) => match decode(&raw) {
+                Ok(e) => (e, false, false),
+                Err(newer) => (BTreeMap::new(), true, newer),
+            },
+            Err(_unreadable) => (BTreeMap::new(), true, false),
         };
         Self {
             store,
             entries: Mutex::new(entries),
             corrupt: AtomicBool::new(corrupt),
+            newer,
         }
     }
 
@@ -190,15 +293,10 @@ impl PriorCheckpoint {
     /// The recorded history of pod `uid`.
     #[must_use]
     pub fn get(&self, uid: &str) -> Vec<PriorRecord> {
-        self.entries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .get(uid)
-            .cloned()
-            .unwrap_or_default()
+        decode_history(&self.section(uid, HISTORY)).unwrap_or_default()
     }
 
-    /// Pods with recorded history (orphan cleanup).
+    /// Pods with any section (orphan cleanup).
     #[must_use]
     pub fn uids(&self) -> Vec<String> {
         self.entries
@@ -213,9 +311,7 @@ impl PriorCheckpoint {
     /// Unchanged history writes nothing.
     ///
     /// # Errors
-    /// Too many records or too large a file, or a storage error (including
-    /// the directory `fsync`); the previous history then stays in place,
-    /// in memory and on disk.
+    /// As [`Self::record_section`], or too many records.
     pub fn record(&self, uid: &str, recs: &[PriorRecord]) -> Result<()> {
         if recs.len() > MAX_RECORDS_PER_POD {
             return Err(err(
@@ -223,41 +319,110 @@ impl PriorCheckpoint {
                 format!("container history of pod {uid}: {} records", recs.len()),
             ));
         }
-        let recs: Vec<PriorRecord> = recs
+        let lines: Vec<String> = recs
             .iter()
-            .map(|r| PriorRecord {
-                reason: bounded_reason(&r.reason),
-                ..r.clone()
+            .map(|r| {
+                encode_record(&PriorRecord {
+                    reason: bounded_reason(&r.reason),
+                    ..r.clone()
+                })
             })
             .collect();
+        self.record_section(uid, HISTORY, &lines)
+    }
+
+    /// The lines of section `tag` of pod `uid` (none: empty).
+    #[must_use]
+    pub fn section(&self, uid: &str, tag: char) -> Vec<String> {
+        self.entries
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .get(uid)
+            .and_then(|s| s.get(&tag))
+            .cloned()
+            .unwrap_or_default()
+    }
+
+    /// Durably replaces section `tag` of pod `uid` with `lines` (an empty
+    /// slice clears it); the pod's other sections are kept. Unchanged lines
+    /// write nothing. Lines are opaque, stored as given.
+    ///
+    /// # Errors
+    /// A line holding a raw `\n`, a whitespace or control `tag`, a section
+    /// over [`MAX_SECTION`] or a file over [`MAX_FILE`] bytes, a newer file
+    /// on disk, or a storage error (including the directory `fsync`);
+    /// nothing then changes, in memory or on disk.
+    pub fn record_section(&self, uid: &str, tag: char, lines: &[String]) -> Result<()> {
+        if uid.is_empty() || !tag_ok(tag) || lines.iter().any(|l| l.contains('\n')) {
+            return Err(err(
+                ErrorKind::Invalid,
+                format!("pod {uid} record {tag:?}: empty uid, bad tag or a raw newline"),
+            ));
+        }
+        let bytes = section_bytes(lines);
+        if bytes > MAX_SECTION {
+            return Err(err(
+                ErrorKind::Invalid,
+                format!("pod {uid} record {tag:?}: {bytes} bytes"),
+            ));
+        }
+        let lines = lines.to_vec();
+        self.update(uid, |sections| {
+            if lines.is_empty() {
+                sections.remove(&tag);
+            } else {
+                sections.insert(tag, lines);
+            }
+        })
+    }
+
+    /// Durably removes section `tag` of pod `uid`.
+    ///
+    /// # Errors
+    /// As [`Self::record_section`].
+    pub fn clear_section(&self, uid: &str, tag: char) -> Result<()> {
+        self.record_section(uid, tag, &[])
+    }
+
+    /// Durably removes every section of pod `uid` once the pod is gone.
+    ///
+    /// # Errors
+    /// As [`Self::record_section`]; the sections then stay recorded.
+    pub fn release(&self, uid: &str) -> Result<()> {
+        self.update(uid, BTreeMap::clear)
+    }
+
+    fn update(&self, uid: &str, f: impl FnOnce(&mut Sections)) -> Result<()> {
         let mut g = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        if g.get(uid).map_or(recs.is_empty(), |old| *old == recs) {
+        let mut sections = g.get(uid).cloned().unwrap_or_default();
+        f(&mut sections);
+        if g.get(uid)
+            .map_or(sections.is_empty(), |old| *old == sections)
+        {
             return Ok(());
         }
+        if self.newer {
+            return Err(err(
+                ErrorKind::Invalid,
+                format!("{PRIOR_FILE} is of a newer format (> v{VERSION}): not overwritten"),
+            ));
+        }
         let mut next = g.clone();
-        if recs.is_empty() {
+        if sections.is_empty() {
             next.remove(uid);
         } else {
-            next.insert(uid.to_owned(), recs);
+            next.insert(uid.to_owned(), sections);
         }
         let body = encode(&next);
         if body.len() > MAX_FILE {
             return Err(err(
                 ErrorKind::Invalid,
-                format!("container history checkpoint would be {} bytes", body.len()),
+                format!("{PRIOR_FILE} would be {} bytes", body.len()),
             ));
         }
         self.store.store_synced(PRIOR_FILE, body.as_bytes())?;
         *g = next;
         Ok(())
-    }
-
-    /// Removes pod `uid`'s history once the pod is gone.
-    ///
-    /// # Errors
-    /// Storage error; the entry then stays recorded.
-    pub fn release(&self, uid: &str) -> Result<()> {
-        self.record(uid, &[])
     }
 }
 
@@ -273,11 +438,15 @@ mod tests {
             started_ns: 5,
             code,
             signal: 0,
-            reason: "tab\there\nline".to_owned(),
+            reason: "tab\there\nline\r\\".to_owned(),
             finished_ns: 9,
             killed: code != 0,
             held: false,
         }
+    }
+
+    fn lines(xs: &[&str]) -> Vec<String> {
+        xs.iter().map(|&x| x.to_owned()).collect()
     }
 
     #[test]
@@ -297,43 +466,167 @@ mod tests {
     }
 
     #[test]
+    fn escaping_round_trips_every_field_and_uid() {
+        let store = Arc::new(CheckpointDir::in_memory());
+        let c = PriorCheckpoint::new(Arc::clone(&store));
+        let mut r = rec("n\tame\n", -1);
+        r.id = "i\\d\r".to_owned();
+        let uid = "u\t\n\\1";
+        let other = format!("{}\t{}", escape_field("x\ty"), escape_field("z\nw\r"));
+        c.record(uid, std::slice::from_ref(&r)).unwrap();
+        c.record_section(uid, 'o', &[other.clone(), "a\rb".to_owned()])
+            .unwrap();
+        let again = PriorCheckpoint::new(store);
+        assert!(!again.corrupt());
+        assert_eq!(again.uids(), [uid]);
+        assert_eq!(again.get(uid), [r]);
+        assert_eq!(again.section(uid, 'o'), [other, "a\rb".to_owned()]);
+    }
+
+    #[test]
+    fn sections_are_independent_and_released_with_the_pod() {
+        let store = Arc::new(CheckpointDir::in_memory());
+        let c = PriorCheckpoint::new(Arc::clone(&store));
+        c.record_section("u1", 'o', &lines(&["owed"])).unwrap();
+        assert_eq!(c.uids(), ["u1"], "a pod with only a section is listed");
+        c.record("u1", &[rec("a", 0)]).unwrap();
+        c.record_section("u1", 'f', &lines(&["f1", "f2"])).unwrap();
+        c.clear_section("u1", 'o').unwrap();
+        c.record("u1", &[]).unwrap();
+        let again = PriorCheckpoint::new(Arc::clone(&store));
+        assert!(again.section("u1", 'o').is_empty());
+        assert!(again.get("u1").is_empty());
+        assert_eq!(again.section("u1", 'f'), ["f1", "f2"]);
+        again.release("u1").unwrap();
+        assert!(PriorCheckpoint::new(store).uids().is_empty());
+    }
+
+    #[test]
+    fn unknown_tags_are_skipped_and_kept() {
+        let store = Arc::new(CheckpointDir::in_memory());
+        store
+            .store(
+                PRIOR_FILE,
+                b"v2\nz\tu1\tfuture\\tdata\tmore\nh\tu1\ta\tid\t0\t0\t0\t0\t0\t0\t0\tr\n",
+            )
+            .unwrap();
+        let c = PriorCheckpoint::new(Arc::clone(&store));
+        assert!(!c.corrupt());
+        assert_eq!(c.get("u1").len(), 1);
+        c.record("u1", &[rec("b", 0)]).unwrap();
+        let again = PriorCheckpoint::new(store);
+        assert_eq!(again.section("u1", 'z'), ["future\\tdata\tmore"]);
+        assert_eq!(again.get("u1"), [rec("b", 0)]);
+    }
+
+    #[test]
+    fn a_v1_file_is_read_as_history() {
+        let store = Arc::new(CheckpointDir::in_memory());
+        store
+            .store(PRIOR_FILE, b"v1\nu1\ta\tid\t3\t5\t1\t0\t9\t1\t0\tError\n")
+            .unwrap();
+        let c = PriorCheckpoint::new(Arc::clone(&store));
+        assert!(!c.corrupt());
+        let got = c.get("u1");
+        assert_eq!(got.len(), 1);
+        let r = got.first().unwrap();
+        assert_eq!(
+            (r.name.as_str(), r.attempt, r.code, r.killed),
+            ("a", 3, 1, true)
+        );
+        c.record("u2", &[rec("x", 0)]).unwrap();
+        let body = store.load(PRIOR_FILE).unwrap().unwrap();
+        assert!(body.starts_with(b"v2\nh\tu1\ta\tid\t3\t"), "{body:?}");
+    }
+
+    #[test]
     fn a_failed_write_keeps_the_previous_history() {
         let store = Arc::new(CheckpointDir::in_memory());
         let c = PriorCheckpoint::new(Arc::clone(&store));
         c.record("u1", &[rec("a", 0)]).unwrap();
         store.set_fail_writes(true);
         assert!(c.record("u1", &[rec("a", 1)]).is_err());
+        assert!(c.record_section("u1", 'o', &lines(&["x"])).is_err());
         assert!(c.release("u1").is_err());
         assert_eq!(c.get("u1"), [rec("a", 0)]);
+        assert!(c.section("u1", 'o').is_empty());
         store.set_fail_writes(false);
         assert_eq!(PriorCheckpoint::new(store).get("u1"), [rec("a", 0)]);
     }
 
     #[test]
+    fn a_crash_between_temp_write_and_rename_keeps_the_old_file() {
+        let dir = std::env::temp_dir().join(format!(
+            "rk-prior-ckpt-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let store = Arc::new(CheckpointDir::open(&dir).unwrap());
+        let c = PriorCheckpoint::new(Arc::clone(&store));
+        c.record("u1", &[rec("a", 0)]).unwrap();
+        // The next write's temp file was written, then the node lost power
+        // before the rename.
+        let tmp = dir.join(format!("{PRIOR_FILE}.tmp"));
+        std::fs::write(&tmp, b"v2\nh\tu1\ta\tid\t1\t0\t1\t0\t0\t0\t0\tr\n").unwrap();
+        let after = PriorCheckpoint::new(Arc::new(CheckpointDir::open(&dir).unwrap()));
+        assert!(!after.corrupt());
+        assert_eq!(after.get("u1"), [rec("a", 0)]);
+        after.record("u1", &[rec("a", 1)]).unwrap();
+        let again = PriorCheckpoint::new(Arc::new(CheckpointDir::open(&dir).unwrap()));
+        assert_eq!(again.get("u1"), [rec("a", 1)]);
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
+    #[test]
     fn corrupt_or_foreign_content_is_reported_never_applied() {
-        let bodies: [&[u8]; 5] = [
-            b"v2\n",
-            b"v1\nu1\ta\n",
-            b"v1\nu1\ta\tid\t0\t0\t0\t0\t0\t2\t0\tr\n",
-            b"v1\nu1\ta\tid\t0\t0\t0\t0\t0\t0\t0\tr\nu1\ta\tid\t1\t0\t0\t0\t0\t0\t0\tr\n",
+        let bodies: [&[u8]; 9] = [
+            b"",
+            b"v0\n",
+            b"h\tu1\n",
+            b"v2\nh\tu1\ta\n",
+            b"v2\nh\tu1\ta\tid\t0\t0\t0\t0\t0\t2\t0\tr\n",
+            b"v2\nh\tu1\ta\tid\t0\t0\t0\t0\t0\t0\t0\tr\nh\tu1\ta\tid\t1\t0\t0\t0\t0\t0\t0\tr\n",
+            b"v2\nz\tu1\tgood\nh\tu1\tbad\n",
+            b"v2\nzz\tu1\tx\n",
             b"\xff",
         ];
         for body in bodies {
             let store = Arc::new(CheckpointDir::in_memory());
             store.store(PRIOR_FILE, body).unwrap();
-            let c = PriorCheckpoint::new(store);
+            let c = PriorCheckpoint::new(Arc::clone(&store));
             assert!(c.corrupt(), "{body:?}");
             assert!(c.uids().is_empty());
+            c.record("u1", &[rec("a", 0)]).unwrap();
+            assert!(!PriorCheckpoint::new(store).corrupt(), "replaced: {body:?}");
         }
     }
 
     #[test]
-    fn bounded() {
+    fn a_newer_file_is_never_applied_or_overwritten() {
+        let store = Arc::new(CheckpointDir::in_memory());
+        let newer = b"v3\nh\tu1\twhatever\n";
+        store.store(PRIOR_FILE, newer).unwrap();
+        let c = PriorCheckpoint::new(Arc::clone(&store));
+        assert!(c.corrupt());
+        assert!(c.record("u1", &[rec("a", 0)]).is_err());
+        assert!(c.record_section("u1", 'o', &lines(&["x"])).is_err());
+        assert_eq!(store.load(PRIOR_FILE).unwrap().as_deref(), Some(&newer[..]));
+    }
+
+    #[test]
+    fn bounded_never_truncated() {
         let c = PriorCheckpoint::new(Arc::new(CheckpointDir::in_memory()));
         let many: Vec<PriorRecord> = (0..=MAX_RECORDS_PER_POD)
             .map(|i| rec(&format!("c{i}"), 0))
             .collect();
         assert!(c.record("u", &many).is_err());
+        let big = vec!["x".repeat(4096); MAX_SECTION / 4096];
+        assert!(c.record_section("u", 'f', &big).is_err(), "over the cap");
+        assert!(c.section("u", 'f').is_empty(), "never truncated");
+        assert!(c.record_section("u", 'f', &lines(&["a\nb"])).is_err());
+        assert!(c.record_section("u", '\t', &lines(&["a"])).is_err());
         let mut long = rec("a", 0);
         long.reason = "é".repeat(MAX_REASON);
         c.record("u", &[long]).unwrap();
