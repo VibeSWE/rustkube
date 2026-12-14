@@ -1649,7 +1649,7 @@ mod tests {
 
     /// Signs a request for `subject_der` (with `extensions`) the way the
     /// `kube-apiserver-client` signer does and parses the certificate.
-    fn sign_request(subject_der: &[u8], extensions: &[Vec<u8>]) -> ParsedCertificate {
+    fn sign_request(subject_der: &[u8], extensions: &[Vec<u8>]) -> der::ParsedCertificate {
         let clock = FixedClock::new(TEST_NOW);
         let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &clock).expect("gen ca");
         let g = crate::csr::generate_csr_with_subject_der(subject_der, extensions).unwrap();

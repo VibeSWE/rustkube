@@ -302,13 +302,16 @@ pub(crate) fn encode_name_go(
 ) -> Vec<u8> {
     let mut body = Vec::new();
     for (oid, values) in [
-        (OID_COUNTRY, &attrs.country),
-        (OID_PROVINCE, &attrs.province),
-        (OID_LOCALITY, &attrs.locality),
-        (OID_STREET_ADDRESS, &attrs.street_address),
-        (OID_POSTAL_CODE, &attrs.postal_code),
+        (OID_COUNTRY, attrs.country.as_slice()),
+        (OID_PROVINCE, attrs.province.as_slice()),
+        (OID_LOCALITY, attrs.locality.as_slice()),
+        (OID_STREET_ADDRESS, attrs.street_address.as_slice()),
+        (OID_POSTAL_CODE, attrs.postal_code.as_slice()),
         (OID_ORGANIZATION, organizations),
-        (OID_ORGANIZATIONAL_UNIT, &attrs.organizational_unit),
+        (
+            OID_ORGANIZATIONAL_UNIT,
+            attrs.organizational_unit.as_slice(),
+        ),
     ] {
         push_go_rdn(&mut body, oid, values);
     }
