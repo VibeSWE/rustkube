@@ -908,15 +908,16 @@ impl Planner {
         *mandatory = true;
         let converted = super::crd_v1beta1::v1beta1_to_v1(&kv.value)
             .map_err(|e| format!("cannot convert from upstream storage: {e}"))?;
-        if converted
-            .as_ref()
-            .is_some_and(|c| c.preserve_unknown_fields)
-        {
+        // A converted value stays mandatory through its storage transcode.
+        *mandatory = converted.is_some();
+        let raw = converted.as_ref().map_or(kv.value.as_slice(), |c| &c.json);
+        let (mut crd, d) = decode_typed::<CustomResourceDefinition>(raw)?;
+        // Whatever the source form (v1beta1, v1 JSON or protobuf, bundle).
+        if crd.spec.preserve_unknown_fields {
+            *mandatory = true;
             return Err(super::crd_v1beta1::PRESERVE_UNKNOWN_FIELDS_REASON.to_owned());
         }
         *mandatory = false;
-        let raw = converted.as_ref().map_or(kv.value.as_slice(), |c| &c.json);
-        let (mut crd, d) = decode_typed::<CustomResourceDefinition>(raw)?;
         check_meta(&d.meta, "", name)?;
         rk_crd::validation::set_defaults(&mut crd);
         let errs = rk_crd::validation::validate_crd(&crd);
