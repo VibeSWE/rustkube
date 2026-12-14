@@ -1401,7 +1401,7 @@ impl<S: BlockStore> WalEngine<S> {
         } else {
             true
         };
-        if dirty {
+        if dirty && false {
             bytes.fill(0);
             if let Err(e) = self.store.write_durable(slot, start, bytes) {
                 self.poisoned = true;
