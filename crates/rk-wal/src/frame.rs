@@ -677,6 +677,57 @@ pub fn decode_successor(buf: &[u8], epoch: u64, min_seq: u64) -> Option<FrameHea
     (le_u32(hdr, 44) == computed).then_some(h)
 }
 
+/// Bytes per device sector: the unit a cut write is assumed to persist whole (old or new).
+pub const SECTOR: usize = 512;
+
+/// `true` when `frame` (header `fh`, CRC failed, its first sector intact) is an extent this
+/// writer could have emitted, judged only from record prefixes that lie in sectors holding
+/// data: a positive `record_count`, and every readable prefix names a known kind with a length
+/// that stays inside `payload_len`. When all `record_count` prefixes are readable the records
+/// must add up to exactly `payload_len` (for one record: prefix + record length). A prefix
+/// that touches an all-zero sector ends the walk (that part of a torn write never landed), so
+/// a genuine torn append passes while consistently inflated length fields over intact records
+/// (audit RC16FA-01-R3-2) do not.
+#[must_use]
+pub fn torn_frame_consistent(frame: &[u8], fh: &FrameHeader) -> bool {
+    let Ok(plen) = usize::try_from(fh.payload_len) else {
+        return false;
+    };
+    if fh.record_count == 0 || FRAME_HEADER_LEN.saturating_add(plen) > frame.len() {
+        return false;
+    }
+    let written = |from: usize, to: usize| {
+        (from / SECTOR..=to.saturating_sub(1) / SECTOR).all(|s| {
+            let start = s.saturating_mul(SECTOR);
+            frame
+                .get(start..start.saturating_add(SECTOR).min(frame.len()))
+                .is_some_and(|sector| sector.iter().any(|&b| b != 0))
+        })
+    };
+    let mut pos = 0usize;
+    for _ in 0..fh.record_count {
+        let at = FRAME_HEADER_LEN.saturating_add(pos);
+        let end = at.saturating_add(RECORD_PREFIX_LEN);
+        if pos.saturating_add(RECORD_PREFIX_LEN) > plen {
+            return false;
+        }
+        if !written(at, end) {
+            return true;
+        }
+        let Some(p) = frame.get(at..end) else {
+            return false;
+        };
+        let Some((_, len)) = parse_record_prefix(le_u32(p, 0)) else {
+            return false;
+        };
+        pos = pos.saturating_add(RECORD_PREFIX_LEN).saturating_add(len);
+        if pos > plen {
+            return false;
+        }
+    }
+    pos == plen
+}
+
 /// Classifies a CRC-valid payload whose records do not add up: the first malformed prefix
 /// naming an unknown kind is [`FrameError::UnknownRecordKind`], anything else `BadRecords`.
 #[cold]
