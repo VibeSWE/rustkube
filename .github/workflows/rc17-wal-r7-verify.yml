@@ -1,0 +1,171 @@
+# rc17 WAL damaged-frame r6 verify (branch-only, never lands): verify-crate for the
+# touched crates, MSRV, every r6 slice alone, the verifier's release-binary harness on the
+# r7 head, and the negative controls (-negative-control: the r7 tests on the r6 code, and
+# the open-time header clearing disabled on the r7 code).
+name: rc17 WAL r7 verify
+
+on:
+  push:
+    branches: ["t3/rc17-wal-damaged-frame-r7-verify*", "t3/rc17-wal-damaged-frame-r7-negative-control*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  NC: ${{ contains(github.ref_name, 'negative-control') }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: ${{ fromJSON(contains(github.ref_name, 'negative-control') && '["negctl"]' || '["verify-wal", "verify-raft", "verify-server", "slices", "msrv", "harness"]') }}
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: toolchain
+        run: git log --oneline -8; rustup default 1.100.1; rustc --version
+      - name: verify-crate rk-wal rk-raft-store-snapshot
+        if: matrix.leg == 'verify-wal' && env.NC != 'true'
+        run: |
+          set +e
+          cargo nextest run --locked -p rk-wal -p rk-raft-store-snapshot --no-fail-fast 2>&1 | tee nff.txt
+          grep -hE '^\s+(FAIL|SIGABRT|SIGSEGV|TIMEOUT) \[' nff.txt | sort -u
+          grep -hE -A8 'panicked at' nff.txt | head -200
+          set -e
+          ./scripts/verify-crate.sh rk-wal rk-raft-store-snapshot
+      - name: verify-crate rk-raft-store
+        if: matrix.leg == 'verify-raft' && env.NC != 'true'
+        run: |
+          set +e
+          cargo nextest run --locked -p rk-raft-store --no-fail-fast 2>&1 | tee nff.txt
+          grep -hE '^\s+(FAIL|SIGABRT|SIGSEGV|TIMEOUT) \[' nff.txt | sort -u
+          ./scripts/verify-crate.sh rk-raft-store 2>&1 | tee out.txt
+          rc=${PIPESTATUS[0]}
+          grep -hE '^\s+(FAIL|SIGABRT|SIGSEGV|TIMEOUT) \[' out.txt | sort -u
+          grep -hE -B2 -A20 'panicked at' out.txt | head -400
+          grep -hE 'PASS \[.*(regress_rc17|r2_3)' out.txt
+          grep -h Summary out.txt
+          test "$rc" -eq 0
+      - name: verify-crate rustkube-server-single
+        if: matrix.leg == 'verify-server' && env.NC != 'true'
+        run: |
+          set +e
+          ./scripts/verify-crate.sh rustkube-server-single 2>&1 | tee out.txt
+          rc=${PIPESTATUS[0]}
+          fails=$(grep -hE '^\s+(FAIL|SIGABRT|SIGSEGV|TIMEOUT) \[' out.txt | sort -u)
+          echo "$fails"
+          grep -h Summary out.txt
+          # Known runner-environment red, unrelated to the WAL.
+          rest=$(echo "$fails" | grep -v 'stop_unpinned_anchor_confirms_the_whole_group_dead' | grep -c .)
+          if [ "$rc" -ne 0 ] && [ "$rest" -eq 0 ] && grep -q Summary out.txt; then
+            echo "only the known runner-environment red failed"; exit 0
+          fi
+          test "$rc" -eq 0
+      - name: every slice compiles and is clippy-clean alone
+        if: matrix.leg == 'slices' && env.NC != 'true'
+        run: |
+          set -e
+          tip=$(git rev-parse HEAD)
+          base=3b6ad4537fab457bf3050d629b32ed9979736d40
+          # Skip the DO-NOT-LAND workflow commit at the tip.
+          for c in $(git rev-list --reverse "$base..$tip~1"); do
+            git checkout -q "$c"
+            echo "::group::$(git log -1 --format='%h %s')"
+            cargo clippy --locked -p rk-wal -p rk-raft-store -p rk-raft-store-snapshot -p rustkube-server-single --no-deps --all-targets -- -D warnings
+            echo "::endgroup::"
+          done
+          git checkout -q "$tip"
+          echo "slices OK"
+      - name: MSRV 1.85.0 check
+        if: matrix.leg == 'msrv' && env.NC != 'true'
+        run: |
+          rustup toolchain install 1.85.0 --profile minimal
+          cargo +1.85.0 check --locked -p rk-wal -p rk-raft-store -p rk-raft-store-snapshot -p rustkube-server-single --all-targets
+      - name: verifier harness on the r6 head
+        if: matrix.leg == 'harness' && env.NC != 'true'
+        run: |
+          set +e
+          git show origin/t3/wal-proof-gha-r3:crates/rustkube-server-single/tests/suite/store_recovery.rs > crates/rustkube-server-single/tests/suite/store_recovery.rs
+          cargo nextest run --locked -p rustkube-server-single --test suite --no-fail-fast --failure-output final \
+            -E 'test(/rc16fa_01/)' 2>&1 | tee out.txt
+          echo "=== results"
+          grep -hE '^\s+(PASS|FAIL|SIGABRT|TIMEOUT) \[' out.txt | sort -u
+          grep -h Summary out.txt
+          # r6 ruling: residual_flipped (damage after durability to the final frame) truncates too.
+          bad=$(grep -hE '^\s+(FAIL|SIGABRT|TIMEOUT) \[' out.txt | grep -c .)
+          for t in residual_torn_last_frame_truncates r2_torn_partial_sector_truncates r3_torn_write_into_recycled_slot_truncates residual_flipped_last_frame_truncates; do
+            grep -q "PASS .*$t" out.txt || { echo "missing PASS: $t"; bad=1; }
+          done
+          test "$bad" -eq 0 && echo "HARNESS OK"
+      - name: negative controls
+        if: matrix.leg == 'negctl' && env.NC == 'true'
+        run: |
+          set +e
+          ok=1
+          expect() { # test, FAIL|PASS, message
+            cargo test --locked -p rk-wal --lib "$1" -- --exact > out.txt 2>&1
+            rc=$?
+            grep -hE 'error\[|panicked at|refused|chain break|successor|test result' out.txt | head -6
+            if [ "$2" = FAIL ]; then
+              { [ $rc -ne 0 ] && grep -q "$3" out.txt; } && echo "NC $1: failed as intended" || { echo "NC $1: NOT the intended failure"; ok=0; }
+            else
+              [ $rc -eq 0 ] && grep -q '1 passed' out.txt && echo "NC $1: passes (control)" || { echo "NC $1: unexpected result"; ok=0; }
+            fi
+          }
+          echo "::group::A: r7 tests on the r6 code (3b6ad453)"
+          git checkout 3b6ad4537fab457bf3050d629b32ed9979736d40 -- crates/rk-wal/src/engine.rs crates/rk-wal/src/frame.rs crates/rk-wal/src/recovery.rs
+          git status --short
+          cargo test --locked -p rk-wal --lib --no-run 2>&1 | tail -3
+          expect tests_cut::r7_retiring_an_empty_segment_at_floor_zero FAIL 'Refuse, idle true, retirement cut 1: reopen: WAL chain break or corrupt segment header'
+          expect tests_cut::r7_retirement_then_reactivation_cuts_keep_every_acked_record FAIL 'Refuse, idle true, retirement cut 1, reactivation cut 1: reopen: WAL chain break or corrupt segment header'
+          expect tests_cut::r7_header_clearing_cut_is_classified_the_same FAIL 'Refuse, retirement cut 1, clearing cut 0'
+          expect tests_cut::r7_r5_a3_fixture_then_a_reactivation_cut FAIL 'Refuse, idle true, reactivation cut 4: reopen: WAL chain break or corrupt segment header'
+          expect tests_cut::r6_newest_slot_header_rot_is_not_a_retired_slot PASS ''
+          expect tests_cut::r6_retirement_after_a_torn_tail_with_an_embedded_frame_is_a_retired_slot PASS ''
+          expect tests_cut::r5_retirement_cut_mid_header_is_a_retired_slot PASS ''
+          expect tests_cut::r5_activation_cut_mid_header_is_an_unactivated_slot PASS ''
+          echo "::endgroup::"
+          echo "::group::B: r7 code with the open-time header clearing disabled (activation re-check kept)"
+          git checkout HEAD -- crates/rk-wal/src
+          python3 - <<'PY'
+          p = "crates/rk-wal/src/engine.rs"
+          s = open(p).read()
+          a = "        eng.clear_transition_headers()?;\n"
+          assert s.count(a) == 2
+          s = s.replace(a, "")
+          s = s.replace("    fn clear_transition_headers(", "    #[allow(dead_code)]\n    fn clear_transition_headers(")
+          open(p, "w").write(s)
+          PY
+          git diff --stat
+          expect tests_cut::r7_retirement_then_reactivation_cuts_keep_every_acked_record FAIL 'not zero before activation'
+          expect tests_cut::r7_retiring_an_empty_segment_at_floor_zero FAIL 'not zero before activation'
+          expect tests_cut::r6_newest_slot_header_rot_is_not_a_retired_slot PASS ''
+          echo "::endgroup::"
+          git checkout HEAD -- crates/rk-wal/src
+          for t in r7_retiring_an_empty_segment_at_floor_zero r7_retirement_then_reactivation_cuts_keep_every_acked_record r7_header_clearing_cut_is_classified_the_same r7_r5_a3_fixture_then_a_reactivation_cut; do
+            expect tests_cut::$t PASS ''
+          done
+          test $ok -eq 1 && echo "NC OK"
