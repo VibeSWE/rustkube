@@ -540,6 +540,53 @@ class Rendering(unittest.TestCase):
         with self.assertRaises(t.HarnessError):
             t.systemd_run_argv("k3s.service", ["/bin/x"], "/w/l", "/w", "d")
 
+    def test_server_kill_mode_matches_installed_service(self):
+        argv = t.server_argv(plan())
+        self.assertIn("--stop-runtime-on-exit", argv)  # the default harness argv keeps the transient path
+        self.assertEqual(t.server_kill_mode(argv), "control-group")
+        self.assertEqual(t.server_kill_mode([a for a in argv if a != "--stop-runtime-on-exit"]), "process")
+        self.assertEqual(t.server_kill_mode(t.agent_argv(plan())), "control-group")
+
+    def test_unit_file_text(self):
+        txt = t.unit_file_text(["/opt/b/rustkube-server-single", "server", "--spawn-runtime"], "/w/s.log", "/w", "rk two-node abc server", {"RK_MVCC_STATS_SECS": "10"}, "process")
+        self.assertIn("ExecStart=/opt/b/rustkube-server-single server --spawn-runtime\n", txt)
+        self.assertIn("KillMode=process\n", txt)
+        self.assertIn("StandardOutput=append:/w/s.log\n", txt)
+        self.assertIn("Environment=RUST_LOG=info\n", txt)
+        self.assertIn("Environment=RK_MVCC_STATS_SECS=10\n", txt)
+        for bad_argv in (["/x", "a b"], ["/x", "%n"], ["/x", "$HOME"], ["/x", "a;b"], ["/x", 'a"b']):
+            with self.assertRaises(t.HarnessError):
+                t.unit_file_text(bad_argv, "/l", "/w", "d", None, "process")
+        with self.assertRaises(t.HarnessError):
+            t.unit_file_text(["/x"], "/l", "/w", "d", None, "mixed")
+        with self.assertRaises(t.HarnessError):
+            t._unit_file("k3s.service")
+
+    def test_start_unit_path_selection(self):
+        calls = []
+        orig = (t.sh, t.UNIT_FILE_DIR, t.unit_state)
+        with tempfile.TemporaryDirectory() as d:
+            try:
+                t.sh = lambda argv, timeout=None: (calls.append(argv), (0, "", ""))[1]
+                t.UNIT_FILE_DIR = d
+                u = "rk2n-abcd1234-server-server.service"
+                argv = t.server_argv(plan())
+                t._start_unit(u, argv, "/w/l", "/w", "desc")
+                self.assertEqual(calls[-1][0], "systemd-run")  # default argv: transient, unchanged
+                self.assertFalse(os.path.exists(os.path.join(d, u)))
+                t._start_unit(u, [a for a in argv if a != "--stop-runtime-on-exit"], "/w/l", "/w", "desc")
+                self.assertEqual(calls[-1], ["systemctl", "start", u])
+                self.assertIn("KillMode=process\n", open(os.path.join(d, u)).read())
+                t._start_unit(u, argv, "/w/l", "/w", "desc")  # unit file exists: stays a unit file, control-group
+                self.assertEqual(calls[-1], ["systemctl", "start", u])
+                self.assertIn("KillMode=control-group\n", open(os.path.join(d, u)).read())
+                t.unit_state = lambda unit: ("loaded", "inactive")
+                self.assertIn("unit file removed", t._stop_unit(u))
+                self.assertFalse(os.path.exists(os.path.join(d, u)))
+                self.assertIn(["systemctl", "kill", "--kill-whom=all", "--signal=SIGKILL", u], calls)
+            finally:
+                t.sh, t.UNIT_FILE_DIR, t.unit_state = orig
+
     def test_mvcc_stats_env_is_opt_in_and_server_only(self):
         u = "rk2n-abcd1234-server-server.service"
         self.assertEqual(t.server_env(plan()), {})

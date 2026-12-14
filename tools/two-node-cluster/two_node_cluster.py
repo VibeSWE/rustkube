@@ -1282,7 +1282,61 @@ def _write_state(path: str, state: dict) -> None:
     os.replace(tmp, path)
 
 
+UNIT_FILE_DIR = "/run/systemd/system"  # runtime units: gone at reboot, removed by teardown
+
+
+def server_kill_mode(argv: list[str]) -> str:
+    """KillMode for a server unit, as the shipped `rustkube install-service` unit: `process` when
+    the server spawns a managed runtime it detaches on stop (`--spawn-runtime` without
+    `--stop-runtime-on-exit`), so `systemctl stop` leaves rustkube-anchor / rustkube-rt and their
+    pods running for the next start to adopt; `control-group` otherwise."""
+    return "process" if "--spawn-runtime" in argv and "--stop-runtime-on-exit" not in argv else "control-group"
+
+
+def unit_file_text(argv: list[str], log_path: str, workdir: str, description: str, env: dict[str, str] | None, kill_mode: str) -> str:
+    """A persistent unit equivalent to systemd_run_argv's transient one, with KillMode `kill_mode`.
+    A transient unit whose stop leaves processes behind (KillMode=process) stays loaded and cannot be
+    started again under the same name; a unit file can, as the installed service is."""
+    expect(kill_mode in ("process", "control-group"), f"bad KillMode {kill_mode!r}")
+    safe = re.compile(r"[A-Za-z0-9_.,:=/@+-]+")
+    for a in [*argv, log_path, workdir]:
+        expect(safe.fullmatch(a) is not None, f"refusing unit-file argument {a!r}")
+    expect(re.fullmatch(r"[A-Za-z0-9 _.:/()-]{1,200}", description) is not None, f"refusing unit description {description!r}")
+    envs = ["RUST_LOG=info"]
+    for k, val in sorted((env or {}).items()):
+        expect(re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", k) is not None and re.fullmatch(r"[A-Za-z0-9_.,:=/-]{0,256}", val) is not None, f"refusing unit env {k!r}")
+        envs.append(f"{k}={val}")
+    return "".join([
+        "[Unit]\n", f"Description={description}\n", "\n[Service]\n", "Type=simple\n",
+        f"ExecStart={' '.join(argv)}\n", f"KillMode={kill_mode}\n", "TimeoutStopSec=60\n",
+        f"WorkingDirectory={workdir}\n", f"StandardOutput=append:{log_path}\n", f"StandardError=append:{log_path}\n",
+        *[f"Environment={e}\n" for e in envs],
+    ])
+
+
+def _unit_file(unit: str) -> str:
+    expect(unit.endswith(".service") and unit.startswith(PREFIX + "-") and "/" not in unit, f"refusing foreign unit name {unit!r}")
+    return os.path.join(UNIT_FILE_DIR, unit)
+
+
 def _start_unit(unit: str, argv: list[str], log_path: str, workdir: str, desc: str, env: dict[str, str] | None = None) -> None:
+    """Start `unit`: a transient systemd-run unit (KillMode=control-group), except a server whose
+    stop detaches its managed runtime (server_kill_mode == process) or whose unit file a previous
+    such start already wrote, which runs from a unit file so it can stop and start again with the
+    detached runtime still in its cgroup (the default harness argv keeps the transient path)."""
+    kill = server_kill_mode(argv)
+    path = _unit_file(unit)
+    if kill == "process" or os.path.exists(path):
+        tmp = path + ".tmp"
+        if os.path.lexists(tmp):
+            os.unlink(tmp)
+        write_private(tmp, unit_file_text(argv, log_path, workdir, desc, env, kill), 0o644)
+        os.replace(tmp, path)
+        rc, out, err = sh(["systemctl", "daemon-reload"], timeout=60)
+        expect(rc == 0, f"systemctl daemon-reload failed: {(out + err).strip()[-400:]}")
+        rc, out, err = sh(["systemctl", "start", unit], timeout=60)
+        expect(rc == 0, f"systemctl start {unit} failed: {(out + err).strip()[-400:]}")
+        return
     rc, out, err = sh(systemd_run_argv(unit, argv, log_path, workdir, desc, env), timeout=60)
     expect(rc == 0, f"systemd-run {unit} failed: {(out + err).strip()[-400:]}")
 
@@ -1461,6 +1515,14 @@ def _stop_unit(unit: str) -> str:
         sh(["systemctl", "kill", "--signal=SIGKILL", unit], timeout=30)
         time.sleep(1)
     sh(["systemctl", "reset-failed", unit], timeout=30)
+    path = _unit_file(unit)
+    if os.path.exists(path):  # a KillMode=process server unit: kill what its stop left, drop the file
+        sh(["systemctl", "kill", "--kill-whom=all", "--signal=SIGKILL", unit], timeout=30)
+        time.sleep(1)
+        os.unlink(path)
+        sh(["systemctl", "daemon-reload"], timeout=60)
+        sh(["systemctl", "reset-failed", unit], timeout=30)
+        return f"stopped ({unit_state(unit)[1]}), unit file removed"
     return f"stopped ({unit_state(unit)[1]})"
 
 
