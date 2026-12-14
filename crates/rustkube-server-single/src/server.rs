@@ -334,7 +334,8 @@ pub fn build_rt_volume_manager_with(config: &ServerConfig, local: &LocalCsi) -> 
 /// [`build_rt_volume_manager_with`] whose CSI host also publishes external
 /// CSI drivers (registered through `plugins_registry`) into the node's
 /// `CSINode` through the server's `loopback` ([`crate::csi_node_sync`]):
-/// what the production `rt` / `cri` kubelets use.
+/// what the production `rt` / `cri` kubelets use. Unlike it, the CSI host
+/// is installed with `--no-local-csi` too (external drivers only).
 fn build_rt_volume_manager_synced<S>(
     config: &ServerConfig,
     local: &LocalCsi,
@@ -346,9 +347,9 @@ where
 {
     let kcfg = build_kubelet_config(config, None);
     let volumes = HostVolumeManager::new(&kcfg.root_dir, true);
-    if matches!(local, LocalCsi::Disabled) {
-        return volumes;
-    }
+    // F-321 A2-1: external CSI drivers (watcher, backend, `CSINode` / `Node`
+    // publication) run whatever the built-in driver's state, as on the
+    // upstream kubelet; `--no-local-csi` only turns the built-in one off.
     let (host, _) =
         crate::csi::node_csi_host_synced(local, &kcfg.root_dir, &config.node_name, loopback);
     volumes.with_csi(host)

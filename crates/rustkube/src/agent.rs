@@ -246,7 +246,7 @@ options:
   --shutdown-grace-period-by-pod-priority <PRIO=SECS,...>
                                   per-priority budgets instead (e.g. 2000000000=10,0=20)
   --no-local-csi                  do not run the built-in local.csi.rustkube.io node
-                                  driver (PVC-bound CSI volumes then fail their setup)
+                                  driver (its volumes then fail; external drivers still work)
   --adopt-k3s-local-path          serve K3s local-path volumes (Retain only) from an
                                   existing /var/lib/rancher/k3s/storage on this node;
                                   without it a host holding that root keeps CSI volumes
@@ -2456,23 +2456,28 @@ fn install_agent_eviction_provider(
 /// entries published through the agent's own node client. Before, the
 /// worker's manager had no CSI host at all: every PVC-bound CSI volume (and
 /// every adopted local-path PV, a CSI plan too) failed `Unsupported`.
-/// `--no-local-csi` keeps the bare manager, like the server's flag. Must run
-/// inside a Tokio runtime.
+/// `--no-local-csi` turns off only the built-in driver: built-in volumes
+/// then fail with that reason while external drivers keep working (F-321
+/// A2-1). Must run inside a Tokio runtime.
 fn agent_volume_manager(
     cfg: &AgentConfig,
     kubelet_root: &Path,
     client: &RemoteClient,
 ) -> HostVolumeManager {
     let volumes = HostVolumeManager::new(kubelet_root, true);
-    if !cfg.local_csi {
-        return volumes;
-    }
-    let local = rustkube_server_single::csi::LocalCsi::open_node(
-        &cfg.data_dir,
-        &cfg.node_name,
-        cfg.adopt_k3s_local_path,
-        &cfg.k3s_storage_root,
-    );
+    // F-321 A2-1: `--no-local-csi` turns off only the built-in driver;
+    // external drivers (watcher, backend, `CSINode` / `Node` publication as
+    // `system:node:<node>`) still run, as on the upstream kubelet.
+    let local = if cfg.local_csi {
+        rustkube_server_single::csi::LocalCsi::open_node(
+            &cfg.data_dir,
+            &cfg.node_name,
+            cfg.adopt_k3s_local_path,
+            &cfg.k3s_storage_root,
+        )
+    } else {
+        rustkube_server_single::csi::LocalCsi::Disabled
+    };
     if let Some(why) = local.failure_reason() {
         rustkube_server_single::log::warn(
             "agent",
@@ -6455,10 +6460,13 @@ mod tests {
             "{e}"
         );
 
-        // --no-local-csi: the bare manager.
+        // --no-local-csi: the built-in driver is off (its volumes fail
+        // with the reason), the external-driver stack still runs (F-321
+        // A2-1).
         let (has_csi, _, res) = setup(cfg_for("off", true, false)).await;
-        assert!(!has_csi);
-        assert!(res.is_err());
+        assert!(has_csi, "external CSI drivers keep a host");
+        let e = res.expect_err("built-in volume without the built-in driver");
+        assert!(e.to_string().contains("disabled (--no-local-csi)"), "{e}");
         assert_eq!(
             std::fs::read(vol.join("payload")).expect("kept"),
             b"rc16fa09"
