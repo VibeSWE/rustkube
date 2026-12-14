@@ -12,11 +12,14 @@
 //!   so no leader is elected and nothing is acknowledged or served from a log that misses
 //!   the entry. Availability is lost; safety is kept.
 //!
-//! * Repair window (audit2 `RC16FA-01-R2-3`): while both victims' repair persistence is held
-//!   back, a new write and a linearizable read on a victim are submitted. The leader's stale
-//!   pre-crash match must never advance the commit index, neither request may succeed, and
-//!   once one victim is released the write succeeds only after that victim durably holds it;
-//!   the read then sees the lost entry restored. The repaired pair is crashed and reopened.
+//! * Repair window (audit2 `RC16FA-01-R2-3`, `R3-4`): while both victims' repair persistence
+//!   is held back, a new write and a linearizable read on a victim are submitted. The
+//!   leader's stale pre-crash match must never advance the commit index and neither request
+//!   may succeed. Success schedule: once one victim is released, commit stays durably backed
+//!   by it, the write succeeds, and the read's first response is `Ok` at a revision covering
+//!   every earlier acknowledged write, with the lost entry restored on the victim at that
+//!   moment. Timeout schedule: the held read times out instead (never `Ok`). Either way the
+//!   repaired pair is crashed and reopened.
 //!
 //! Each case runs with and without the design-C mark slots in the snapshot store.
 
@@ -262,50 +265,108 @@ fn response(c: &Cluster, rid: ReqId) -> Option<&Response> {
         .map(|(_, _, resp)| resp)
 }
 
-#[test]
-fn r2_3_repair_window_holds_a_new_write_and_a_victim_read_until_a_victim_persists() {
-    for marks in [false, true] {
-        let mut c = Cluster::new(&spec(0xA22_0003, marks));
-        let mut ids: ReqId = 0;
-        let l = c.wait_leader(5_000);
-        let writes = [
-            ("/r23/1", "rc17-r23-1"),
-            ("/r23/2", "rc17-r23-2-lost"),
-            ("/r23/3", "rc17-r23-3"),
-        ];
-        for (k, v) in writes {
-            ok_write(&mut c, l, k, v, &mut ids);
-        }
-        assert!(c.run_until(3_000, Cluster::converged), "{}", c.describe());
-        let victims: Vec<u64> = VOTERS.into_iter().filter(|&id| id != l).collect();
-        let (v1, v2) = (victims[0], victims[1]);
-        let commit_before = c.replica(l).unwrap().node().commit();
-        truncate_same_entry(&mut c, &victims, b"rc17-r23-2-lost");
+fn mod_rev(c: &Cluster, id: u64, key: &str) -> Option<u64> {
+    let r = c.replica(id)?;
+    r.mvcc()
+        .get_sync(key.as_bytes(), None)
+        .unwrap()
+        .0
+        .map(|e| e.mod_rev.0)
+}
 
-        // Hold back every victim persistence, then submit a new write to the leader and a
-        // linearizable read to a victim while both truncations are visible.
-        let hold = c.now + 1_000_000;
-        for &v in &victims {
-            c.nodes.get_mut(&v).unwrap().stall_until = hold;
-        }
-        ids += 1;
-        let wid = ids;
-        assert!(c.submit(l, wid, put("/r23/4", "rc17-r23-4-window")));
-        ids += 1;
-        let rid = ids;
-        assert!(c.submit(v1, rid, Request::Read));
-        // Hold for 700 ms: long enough for many heartbeat and ReadIndex rounds, and inside the
-        // 1 s proposal timeout (100 ticks), so the write is still in flight at the release.
+/// The R2-3 repair window, set up: three acknowledged writes, both followers lose the second
+/// one (`TruncateToPrefix` below their watermark), both victims' persistence is held back,
+/// and a new write goes to the leader and a linearizable read to victim `v1` while the
+/// truncations are visible.
+struct Window {
+    c: Cluster,
+    ids: ReqId,
+    leader: u64,
+    victims: [u64; 2],
+    commit_before: u64,
+    /// `mod_rev` of the last write acknowledged before the read was submitted.
+    acked_rev: u64,
+    wid: ReqId,
+    rid: ReqId,
+}
+
+const R23_WRITES: [(&str, &str); 3] = [
+    ("/r23/1", "rc17-r23-1"),
+    ("/r23/2", "rc17-r23-2-lost"),
+    ("/r23/3", "rc17-r23-3"),
+];
+
+fn open_repair_window(seed: u64, marks: bool) -> Window {
+    let mut c = Cluster::new(&spec(seed, marks));
+    let mut ids: ReqId = 0;
+    let leader = c.wait_leader(5_000);
+    for (k, v) in R23_WRITES {
+        ok_write(&mut c, leader, k, v, &mut ids);
+    }
+    assert!(c.run_until(3_000, Cluster::converged), "{}", c.describe());
+    let acked_rev = mod_rev(&c, leader, "/r23/3").unwrap();
+    let v: Vec<u64> = VOTERS.into_iter().filter(|&id| id != leader).collect();
+    let victims = [v[0], v[1]];
+    let commit_before = c.replica(leader).unwrap().node().commit();
+    truncate_same_entry(&mut c, &victims, b"rc17-r23-2-lost");
+    let hold = c.now + 1_000_000;
+    for &v in &victims {
+        c.nodes.get_mut(&v).unwrap().stall_until = hold;
+    }
+    // A just-restarted follower fails a read at once until it hears from the leader; wait
+    // for that (disks still held) so the read really waits on the repair window.
+    assert!(
+        c.run_until(3_000, |c| c
+            .replica(victims[0])
+            .is_some_and(|r| r.node().leader() == leader)),
+        "marks={marks}: victim {} never learned the leader: {}",
+        victims[0],
+        c.describe()
+    );
+    assert_eq!(
+        c.replica(leader).unwrap().node().commit(),
+        commit_before,
+        "marks={marks}: commit moved before the window opened"
+    );
+    ids += 1;
+    let wid = ids;
+    assert!(c.submit(leader, wid, put("/r23/4", "rc17-r23-4-window")));
+    ids += 1;
+    let rid = ids;
+    assert!(c.submit(victims[0], rid, Request::Read));
+    Window {
+        c,
+        ids,
+        leader,
+        victims,
+        commit_before,
+        acked_rev,
+        wid,
+        rid,
+    }
+}
+
+impl Window {
+    /// Runs `steps` ms with both victims held: the commit index never moves past the stale
+    /// pre-crash match and the write is never acknowledged; returns the read's first
+    /// response if one arrived (never `Ok`) and the ms it took.
+    fn hold(&mut self, steps: u64, marks: bool) -> Option<(Response, u64)> {
+        let (l, wid, rid, before) = (self.leader, self.wid, self.rid, self.commit_before);
+        let start = self.c.now;
         let mut early = None;
-        c.run_until(700, |c| {
+        let mut read: Option<(Response, u64)> = None;
+        self.c.run_until(steps, |c| {
             let commit = c.replica(l).map_or(0, |r| r.node().commit());
-            if commit > commit_before {
-                early.get_or_insert(format!("commit {commit} > {commit_before}"));
+            if commit > before {
+                early.get_or_insert(format!("commit {commit} > {before}"));
             }
             if matches!(response(c, wid), Some(Response::Proposal(Ok(_)))) {
                 early.get_or_insert("write acknowledged".to_owned());
             }
-            if matches!(response(c, rid), Some(Response::Read(Ok(_)))) {
+            if read.is_none() {
+                read = response(c, rid).map(|r| (r.clone(), c.now - start));
+            }
+            if matches!(read, Some((Response::Read(Ok(_)), _))) {
                 early.get_or_insert("victim read served".to_owned());
             }
             early.is_some()
@@ -314,91 +375,158 @@ fn r2_3_repair_window_holds_a_new_write_and_a_victim_read_until_a_victim_persist
             early,
             None,
             "marks={marks}: progress with no victim persisting the repair: {}",
-            c.describe()
+            self.c.describe()
         );
-        for &v in &victims {
-            let r = c.replica(v).unwrap().node();
+        for &v in &self.victims {
+            let r = self.c.replica(v).unwrap().node();
             assert!(
-                r.persisted() < commit_before,
+                r.persisted() < before,
                 "marks={marks}: victim {v} persisted {} while held",
                 r.persisted()
             );
         }
+        read
+    }
 
-        // Release one victim: the write succeeds only once that victim durably holds it.
-        c.nodes.get_mut(&v1).unwrap().stall_until = 0;
-        let mut at_ack = None;
-        let acked = c.run_until(20_000, |c| {
-            if matches!(response(c, wid), Some(Response::Proposal(Ok(_)))) {
-                let lr = c.replica(l).unwrap().node();
-                let commit = lr.commit();
-                let vr = c.replica(v1).unwrap().node();
-                at_ack.get_or_insert((
-                    commit,
-                    vr.persisted(),
-                    vr.log().term(commit),
-                    lr.log().term(commit),
-                ));
-                return true;
-            }
-            false
+    /// Commit never runs ahead of what the leader and a victim durably hold: any commit
+    /// above the pre-crash index is persisted by some victim with the leader's term there.
+    fn check_commit_backed(&self, marks: bool) {
+        let lr = self.c.replica(self.leader).unwrap().node();
+        let commit = lr.commit();
+        if commit <= self.commit_before {
+            return;
+        }
+        let backed = self.victims.iter().any(|&v| {
+            let vr = self.c.replica(v).unwrap().node();
+            vr.persisted() >= commit && vr.log().term(commit) == lr.log().term(commit)
         });
         assert!(
-            acked,
-            "marks={marks}: write never acknowledged: {}",
-            c.describe()
+            backed,
+            "marks={marks}: commit {commit} not durably held by a victim: {}",
+            self.c.describe()
         );
-        let (commit, persisted, vterm, lterm) = at_ack.unwrap();
-        assert!(
-            commit > commit_before && persisted >= commit && vterm == lterm,
-            "marks={marks}: acknowledged at commit {commit} with victim {v1} persisted \
-             {persisted} (term {vterm:?} vs leader {lterm:?})"
-        );
-        assert!(
-            c.run_until(10_000, |c| response(c, rid).is_some()),
-            "marks={marks}: victim read never answered: {}",
-            c.describe()
-        );
-        if matches!(response(&c, rid), Some(Response::Read(Ok(_)))) {
-            assert_eq!(
-                value(&c, v1, "/r23/2").as_deref(),
-                Some(&b"rc17-r23-2-lost"[..]),
-                "marks={marks}: stale read on victim {v1}"
-            );
-        }
+    }
 
-        // Release the other victim, then crash and reopen the repaired pair.
-        c.nodes.get_mut(&v2).unwrap().stall_until = 0;
-        assert!(c.run_until(10_000, Cluster::converged), "{}", c.describe());
-        drop_stale_match_findings(&mut c, &victims);
-        for &v in &victims {
-            c.crash(v);
+    /// Releases the other victim, converges, crashes and reopens both victims, writes once
+    /// more and checks every voter serves `expect` and a fresh linearizable read.
+    fn finish(mut self, marks: bool, expect: &[(&str, &str)]) {
+        self.c.nodes.get_mut(&self.victims[1]).unwrap().stall_until = 0;
+        self.c.nodes.get_mut(&self.victims[0]).unwrap().stall_until = 0;
+        assert!(
+            self.c.run_until(10_000, Cluster::converged),
+            "{}",
+            self.c.describe()
+        );
+        drop_stale_match_findings(&mut self.c, &self.victims);
+        for &v in &self.victims {
+            self.c.crash(v);
         }
-        for &v in &victims {
-            c.start(v);
+        for &v in &self.victims {
+            self.c.start(v);
         }
+        let c = &mut self.c;
         let leader = c.wait_leader(10_000);
-        ok_write(&mut c, leader, "/r23/5", "rc17-r23-5", &mut ids);
+        ok_write(c, leader, "/r23/5", "rc17-r23-5", &mut self.ids);
         assert!(c.run_until(10_000, Cluster::converged), "{}", c.describe());
-        let all = writes
-            .iter()
-            .chain(&[("/r23/4", "rc17-r23-4-window"), ("/r23/5", "rc17-r23-5")]);
+        let window = value(c, leader, "/r23/4");
         for id in VOTERS {
             assert!(
                 !c.replica(id).unwrap().node().behind_watermark(),
                 "marks={marks}: replica {id} behind after reopen"
             );
-            for (k, v) in all.clone() {
+            for &(k, v) in expect.iter().chain(&[("/r23/5", "rc17-r23-5")]) {
                 assert_eq!(
-                    value(&c, id, k).as_deref(),
+                    value(c, id, k).as_deref(),
                     Some(v.as_bytes()),
                     "marks={marks}: replica {id} key {k}\n    {}",
                     c.describe()
                 );
             }
-            let resp = call(&mut c, id, Request::Read, &mut ids, 3_000);
+            assert_eq!(
+                value(c, id, "/r23/4"),
+                window,
+                "marks={marks}: replica {id}"
+            );
+            let resp = call(c, id, Request::Read, &mut self.ids, 3_000);
             assert!(matches!(resp, Some(Response::Read(Ok(_)))), "{resp:?}");
         }
         assert!(c.violations.is_empty(), "{:?}", c.violations);
+    }
+}
+
+/// Success schedule: hold both victims for 100 ms (well inside the 300 ms read barrier timeout
+/// and the 1 s proposal timeout), then release one. Neither request completes while held.
+/// From the release to the write's acknowledgement the commit index is always durably
+/// backed by that victim. The read's **first** response must be `Read(Ok(rev))` with `rev`
+/// covering every write acknowledged before it was submitted, and at that moment the victim
+/// already serves the lost entry again.
+#[test]
+fn r2_3_repair_window_holds_a_new_write_and_a_victim_read_until_a_victim_persists() {
+    for marks in [false, true] {
+        let mut w = open_repair_window(0xA22_0003, marks);
+        assert_eq!(
+            w.hold(100, marks),
+            None,
+            "marks={marks}: read answered while held"
+        );
+        let v1 = w.victims[0];
+        w.c.nodes.get_mut(&v1).unwrap().stall_until = 0;
+        let (wid, rid) = (w.wid, w.rid);
+        let mut read_at = None;
+        let mut acked = false;
+        for _ in 0..20_000 {
+            w.c.run_until(1, |_| false);
+            w.check_commit_backed(marks);
+            if read_at.is_none() {
+                if let Some(r) = response(&w.c, rid).cloned() {
+                    read_at = Some((r, value(&w.c, v1, "/r23/2"), value(&w.c, v1, "/r23/3")));
+                }
+            }
+            acked = acked || matches!(response(&w.c, wid), Some(Response::Proposal(Ok(_))));
+            if acked && read_at.is_some() {
+                break;
+            }
+        }
+        assert!(
+            acked,
+            "marks={marks}: write never acknowledged: {}",
+            w.c.describe()
+        );
+        let (read, lost, last) =
+            read_at.unwrap_or_else(|| panic!("marks={marks}: read never answered"));
+        let Response::Read(Ok(rev)) = read else {
+            panic!("marks={marks}: first read response {read:?}, want Read(Ok)");
+        };
+        assert!(
+            rev.0 >= w.acked_rev,
+            "marks={marks}: read revision {} below acknowledged {}",
+            rev.0,
+            w.acked_rev
+        );
+        assert_eq!(
+            (lost.as_deref(), last.as_deref()),
+            (Some(&b"rc17-r23-2-lost"[..]), Some(&b"rc17-r23-3"[..])),
+            "marks={marks}: victim {v1} state when its read completed"
+        );
+        let mut expect = R23_WRITES.to_vec();
+        expect.push(("/r23/4", "rc17-r23-4-window"));
+        w.finish(marks, &expect);
+    }
+}
+
+/// Timeout schedule: hold both victims for 1.5 s, past the read barrier and proposal
+/// timeouts. The read fails while held (never `Ok`), the commit index never moves and the
+/// write is never acknowledged; after the release every voter agrees on whether the timed-out
+/// write committed, and the repaired pair reopens cleanly.
+#[test]
+fn r2_3_repair_window_times_out_a_held_read_without_serving_it() {
+    for marks in [false, true] {
+        let mut w = open_repair_window(0xA22_0004, marks);
+        let read = w.hold(1_500, marks);
+        assert!(
+            matches!(read, Some((Response::Read(Err(_)), ms)) if ms >= 250),
+            "marks={marks}: held read {read:?}, want a barrier timeout (~300 ms)"
+        );
+        w.finish(marks, &R23_WRITES);
     }
 }
