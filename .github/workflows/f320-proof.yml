@@ -161,7 +161,7 @@ jobs:
               d = {}
               try:
                   for l in open(p):
-                      f = l.rstrip("\n").split(None, 3)
+                      f = l.rstrip("\n").split(None, 4)
                       if len(f) >= 3 and f[0] == "CASE":
                           d[f[1]] = (f[2], f[3] if len(f) > 3 and f[3].startswith("[") else "")
               except OSError:
