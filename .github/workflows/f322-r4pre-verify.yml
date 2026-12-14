@@ -1,0 +1,123 @@
+# DO NOT LAND: F-322 audit-fix (R3-1/2/3/5) branch-only verify on the r3
+# base. Each new slice: fmt + clippy -D warnings (all targets). Head:
+# xtask ci-fast, the touched crates' tests, the uninstall suite, MSRV.
+# Negative control: every new guarantee reverted; each new test must fail.
+name: F-322 r4pre verify
+
+on:
+  push:
+    branches:
+      - t3/rc17-uninstall-cni-bin-dir-r4pre-verify
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  slice-clippy:
+    name: clippy ${{ matrix.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        sha:
+          - 4987dace031343183ea4b75d531cd5f87eba3fc6
+          - 162aecd0c5ce77484ce0669dbb4875d69f12a11c
+          - 4dc963b738651e99af476b20adbe06395734ff36
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 0
+      - name: swap
+        run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: clippy, rustfmt
+      - name: HEAD
+        run: git log --oneline -1
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: >-
+          cargo clippy --locked -p rustkube-server-single -p rustkube
+          --no-deps --all-targets -- -D warnings
+
+  head-tests:
+    name: tests head
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 4dc963b738651e99af476b20adbe06395734ff36
+      - name: swap
+        run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: HEAD
+        run: git log --oneline -1
+      - name: xtask ci-fast
+        run: cargo --locked xtask ci-fast
+      - name: rustkube-server-single node_cni_settings tests
+        run: cargo test --locked -p rustkube-server-single --lib node_cni_settings
+      - name: rustkube lib tests
+        run: cargo test --locked -p rustkube --lib
+      - name: rustkube suite uninstall tests
+        run: cargo test --locked -p rustkube --test suite -- uninstall
+
+  negative-control:
+    name: negative control
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 2659962212a14e4ad8da47aa8a7a37e84ddc47dd
+      - name: swap
+        run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: HEAD
+        run: git log --oneline -1
+      - name: every new test must fail
+        run: |
+          set +e
+          cargo test --locked -p rustkube-server-single --lib node_cni_settings 2>&1 | tee a.txt
+          cargo test --locked -p rustkube --lib f322 2>&1 | tee b.txt
+          cargo test --locked -p rustkube --test suite -- uninstall_cni 2>&1 | tee c.txt
+          set -e
+          cat a.txt b.txt c.txt > all.txt
+          grep -E "^test .* \.\.\. (ok|FAILED)$" all.txt
+          bad=0
+          for t in \
+            node_cni_settings::tests::a_failed_replacement_yields_no_runtime_and_keeps_the_old_record \
+            node_cni_settings::tests::an_unreadable_earlier_record_refuses_the_write \
+            uninstall::tests::f322_unit_inputs_must_be_plain \
+            uninstall::tests::f322_a_failed_del_keeps_what_a_rerun_needs \
+            uninstall::tests::f322_unreadable_journal_records_keep_their_root \
+            uninstall_cni::f322_r3_1_failed_del_then_fresh_uninstall_without_persistence \
+            uninstall_cni::f322_r3_1_failed_del_then_fresh_uninstall_with_persistence \
+            uninstall_cni::f322_r3_1_failed_del_then_fresh_uninstall_keep_data \
+            uninstall_cni::f322_r3_3_unresolvable_worker_settings_refuse_every_role; do
+            if grep -qx "test $t ... FAILED" all.txt; then echo "FAILED as intended: $t"; else echo "NOT FAILED: $t"; bad=1; fi
+          done
+          grep -A4 "panicked at" all.txt || true
+          test "$bad" -eq 0
+
+  msrv:
+    name: MSRV 1.85.0 head
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 4dc963b738651e99af476b20adbe06395734ff36
+      - name: swap
+        run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: Check on MSRV 1.85.0
+        run: cargo check --locked -p rustkube-server-single -p rustkube --all-targets
