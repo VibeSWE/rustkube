@@ -1900,7 +1900,6 @@ fn r3_p1_8_default_netlink_cleaner_retry_eviction_and_narrow_scope() {
         &[make_eps(&[("10.244.1.53", "node-a")])],
     );
     let ct_error = || NftError::new(NftErrorKind::Io, "ctnetlink", "transient ct error");
-    cleaner.inject_error(ct_error());
     cleaner.inject_reconcile_error(ct_error());
     cleaner.inject_revalidate_error(ct_error());
     let err = applier
@@ -3485,8 +3484,7 @@ fn r6_p2_3_partial_cutover_retains_udp_eviction_history_when_desired_reverts() {
     let cleaner = FakeConntrackCleaner::new();
     let mut applier = ProxyNftApplier::new(Arc::clone(&wrapped))
         .expect("applier")
-        .with_conntrack_cleaner(cleaner.clone())
-        .with_node_port_addr_discoverer(|_| Ok(Vec::new()));
+        .with_conntrack_cleaner(cleaner.clone());
 
     applier.sync_full(&st_a).expect("initial sync_full with A");
     let a = ("10.244.9.1", 5353);
@@ -4631,8 +4629,7 @@ fn r7_p2_3_temporary_udp_nodeport_added_in_ambiguous_cutover_then_reverted_evict
     let cleaner = FakeConntrackCleaner::new();
     let mut applier = ProxyNftApplier::new(FakeNftBackend::new())
         .expect("applier")
-        .with_conntrack_cleaner(cleaner.clone())
-        .with_node_port_addr_discoverer(|_| Ok(Vec::new()));
+        .with_conntrack_cleaner(cleaner.clone());
 
     applier
         .sync_full(&st_cluster)
@@ -4791,8 +4788,7 @@ fn r7_p2_4_committed_clusterip_datagram_does_not_evict_untouched_nodeport_on_oth
     let cleaner = FakeConntrackCleaner::new();
     let mut applier = ProxyNftApplier::new(Arc::clone(&wrapped))
         .expect("applier")
-        .with_conntrack_cleaner(cleaner.clone())
-        .with_node_port_addr_discoverer(|_| Ok(Vec::new()));
+        .with_conntrack_cleaner(cleaner.clone());
 
     applier.sync_full(&st0).expect("initial sync");
     let (x, y) = (("10.244.21.1", 5353), ("10.244.21.2", 5353));
@@ -5202,8 +5198,7 @@ fn r8_p2_2_terminating_local_backend_keeps_its_udp_flows_until_it_stops_serving(
     let cleaner = FakeConntrackCleaner::new();
     let mut applier = ProxyNftApplier::new(FakeNftBackend::new())
         .expect("applier")
-        .with_conntrack_cleaner(cleaner.clone())
-        .with_node_port_addr_discoverer(|_| Ok(Vec::new()));
+        .with_conntrack_cleaner(cleaner.clone());
 
     applier.sync_full(&st0).expect("initial sync");
 
@@ -5290,8 +5285,7 @@ fn r8_p2_4_removing_node_port_does_not_evict_live_external_ip_tuple() {
     let cleaner = FakeConntrackCleaner::new();
     let mut applier = ProxyNftApplier::new(FakeNftBackend::new())
         .expect("applier")
-        .with_conntrack_cleaner(cleaner.clone())
-        .with_node_port_addr_discoverer(|_| Ok(Vec::new()));
+        .with_conntrack_cleaner(cleaner.clone());
 
     applier.sync_full(&st0).expect("initial sync");
     let ext_flow = rc16fc07_flow(
@@ -5725,8 +5719,7 @@ fn r10_p2_1_newly_installed_udp_vip_shadowing_node_port_evicts_stale_node_port_f
     let cleaner = FakeConntrackCleaner::new();
     let mut applier = ProxyNftApplier::new(FakeNftBackend::new())
         .expect("applier")
-        .with_conntrack_cleaner(cleaner.clone())
-        .with_node_port_addr_discoverer(|_| Ok(Vec::new()));
+        .with_conntrack_cleaner(cleaner.clone());
 
     applier
         .sync_full(&st_np_only)
@@ -5758,8 +5751,7 @@ fn r10_p2_1_newly_installed_udp_vip_shadowing_node_port_evicts_stale_node_port_f
     let cleaner_same = FakeConntrackCleaner::new();
     let mut applier_same = ProxyNftApplier::new(FakeNftBackend::new())
         .expect("applier_same")
-        .with_conntrack_cleaner(cleaner_same.clone())
-        .with_node_port_addr_discoverer(|_| Ok(Vec::new()));
+        .with_conntrack_cleaner(cleaner_same.clone());
     applier_same
         .sync_full(&st_np_only)
         .expect("initial sync part B");
@@ -6988,7 +6980,6 @@ fn rc16fc07_udp_reconcile_is_upstream_clean_stale_entries() {
         ProxyNftApplier::new(Arc::clone(b))
             .unwrap()
             .with_conntrack_cleaner(cleaner.clone())
-            .with_node_port_addr_discoverer(|_| Ok(Vec::new()))
     };
     let mut first = applier(&b);
     first.sync_full(&state(false)).unwrap();
@@ -7119,7 +7110,6 @@ fn rc16fc07_udp_cleanup_keeps_a_draining_endpoint_until_it_stops_serving() {
         ProxyNftApplier::new(Arc::clone(&backend))
             .unwrap()
             .with_conntrack_cleaner(cleaner.clone())
-            .with_node_port_addr_discoverer(|_| Ok(Vec::new()))
     };
     let mut first = applier();
     first.sync_full(&a_ready).unwrap();
@@ -7138,7 +7128,6 @@ fn rc16fc07_udp_cleanup_keeps_a_draining_endpoint_until_it_stops_serving() {
     assert_eq!(rc16fc07_order(&all, &cleaner.entries()), all, "A drains");
 
     let fail = || NftError::new(NftErrorKind::Io, "conntrack", "injected");
-    cleaner.inject_error(fail());
     cleaner.inject_reconcile_error(fail());
     cleaner.inject_revalidate_error(fail());
     let err = next
@@ -7227,8 +7216,7 @@ fn rc16fc07_udp_reconcile_follows_dispatch_ownership_and_falls_through() {
     }
     let mut applier = ProxyNftApplier::new(Arc::clone(&backend))
         .unwrap()
-        .with_conntrack_cleaner(cleaner.clone())
-        .with_node_port_addr_discoverer(|_| Ok(Vec::new()));
+        .with_conntrack_cleaner(cleaner.clone());
     applier.sync_full(&state).unwrap();
     // `via_np_b` is deleted too: X:30553 is `ext`'s frontend, whose set lacks
     // B (upstream cleanup.go:143-146 matches the frontend before the NodePort).
@@ -7445,8 +7433,7 @@ fn rc16fc07_udp_reconcile_runs_only_on_upstream_triggers() {
     let cleaner = FakeConntrackCleaner::new();
     let mut applier = ProxyNftApplier::new(FakeNftBackend::new())
         .unwrap()
-        .with_conntrack_cleaner(cleaner.clone())
-        .with_node_port_addr_discoverer(|_| Ok(Vec::new()));
+        .with_conntrack_cleaner(cleaner.clone());
     applier.sync_full(&base).unwrap();
     assert_eq!(cleaner.reconciles().len(), 1, "the first apply reconciles");
     cleaner.insert_entry(session);

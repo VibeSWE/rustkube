@@ -2050,7 +2050,6 @@ async fn r4_p1_3_p1_5_p1_8_udp_conntrack_failure_advances_nft_baseline_when_endp
             "transient ct cleanup failure",
         )
     };
-    cleaner.inject_error(fail());
     cleaner.inject_reconcile_error(fail());
     cleaner.inject_revalidate_error(fail());
     let eps_a = make_udp_eps("3", &["10.244.1.10"]);
@@ -3718,9 +3717,7 @@ fn golden_rules_and_nft_ops_digest() {
             .expect("applier")
             .with_owner_marker(format!("{OWNER_MARKER_PREFIX}golden").into_bytes())
             .expect("owner marker")
-            .with_conntrack_cleaner(cleaner.clone())
-            .with_node_port_addr_discoverer(|_| Ok(Vec::new()))
-            .with_local_route_discoverer(|| Ok(Vec::new()));
+            .with_conntrack_cleaner(cleaner.clone());
 
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
     let mut prev = ProxyState::empty(cfg.clone());
@@ -3751,7 +3748,8 @@ fn golden_rules_and_nft_ops_digest() {
             h = fnv1a64(h, format!("{:?}\n", batch.transaction.ops).as_bytes());
         }
         seen_batches = history.len();
-        h = fnv1a64(h, format!("{:?}\n", cleaner.evicted()).as_bytes());
+        let cleanups = (cleaner.reconciles().len(), cleaner.revalidations().len());
+        h = fnv1a64(h, format!("{cleanups:?}\n").as_bytes());
         prev = next;
     }
     assert!(
