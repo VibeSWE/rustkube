@@ -12,7 +12,12 @@
 //! * A2-04: every repeated `dryRun=All` stays in the decoded list.
 //!
 //! Each is checked through mutating + validating webhook bodies and a
-//! `ValidatingAdmissionPolicy` decision. A child of [`super`].
+//! `ValidatingAdmissionPolicy` decision. A child of [`super`]; [`lifecycle`]
+//! holds the delete-lifecycle regressions (first Namespace / CRD DELETE,
+//! finalizing Namespace, minimum int64 period).
+
+#[path = "admission_options_delete_lifecycle.rs"]
+mod lifecycle;
 
 use super::*;
 
