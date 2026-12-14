@@ -100,6 +100,18 @@ for _ in $(seq 1 120); do
 done
 [ "$oa" -ge 20 ] && [ "$ob" -ge 20 ] && [ "$fa" -eq 0 ] && [ "$fb" -eq 0 ] || die "Service path not healthy before the cycles (a: $oa/$fa b: $ob/$fb)"
 log "Service $SVC healthy from both nodes"
+# Host-side probes (node netns, ClusterIP through the node's own proxy table), independent of container logging:
+# run 49200457219 showed the server-node client pod writing few lines while the server was down (blocked or lost).
+for n in rkA rkB; do
+  on "$n" "sudo -n setsid bash -c 'while :; do t=\$(date +%s); if curl -s -m 2 -o /dev/null http://$SVC/; then echo \"\$t OK\"; else echo \"\$t FAIL\"; fi; sleep 0.25; done' >/var/tmp/rkdp-probe.log 2>&1 < /dev/null & disown" || true
+done
+sleep 8
+hcounts() { on "$1" "awk -v a=$2 -v b=$3 '\$1>=a && \$1<=b {if (\$2==\"OK\") o++; else f++} END {print o+0, f+0}' /var/tmp/rkdp-probe.log" 2>/dev/null || echo "0 0"; }
+gap() { # client from to -> longest silence (s) between consecutive client log lines in the window
+  k logs -n rkdp "client-$1" 2>/dev/null | awk -v a="$2" -v b="$3" '$1>=a && $1<=b {if (p && $1-p>g) g=$1-p; p=$1} END {print g+0}'; }
+n=$(date +%s); read -r hao haf < <(hcounts rkA $((n-6)) "$n"); read -r hbo hbf < <(hcounts rkB $((n-6)) "$n")
+if [ "$hao" -ge 10 ] && [ "$hbo" -ge 10 ] && [ "$haf" -eq 0 ] && [ "$hbf" -eq 0 ]; then HOSTP=1; log "host probes healthy (rkA $hao ok, rkB $hbo ok)"
+else HOSTP=0; log "host probes NOT usable (rkA $hao/$haf rkB $hbo/$hbf): cases use the pod probes only"; fi
 
 cycle() { # case role start-args...
   local cs=$1 role=$2; shift 2
@@ -115,8 +127,13 @@ cycle() { # case role start-args...
   sleep 20; t1=$(date +%s); h1=$(handle "$node")
   local oa fa ob fb od fd
   read -r oa fa < <(counts a "$t0" "$t1"); read -r ob fb < <(counts b "$t0" "$t1"); read -r od fd < <(counts "$cl" "$tstop" "$tstart")
-  local why="handle ${h0:-none} -> ${h1:-none}, table present while down: $down, client-a ok/fail $oa/$fa, client-b $ob/$fb, client-$cl while down $od/$fd ($((tstart - tstop)) s down)"
-  if [ -n "$h0" ] && [ "$h0" = "$h1" ] && [ "$down" = yes ] && [ "$fa" -eq 0 ] && [ "$fb" -eq 0 ] && [ "$od" -gt 0 ]; then case_line "$cs" PASS "$why"
+  local hn=rkA; [ "$role" = agent ] && hn=rkB
+  local hao=0 haf=0 hbo=0 hbf=0 hdo=0 hdf=0 g
+  if [ "$HOSTP" = 1 ]; then read -r hao haf < <(hcounts rkA "$t0" "$t1"); read -r hbo hbf < <(hcounts rkB "$t0" "$t1"); read -r hdo hdf < <(hcounts "$hn" "$tstop" "$tstart"); fi
+  g=$(gap "$cl" "$tstop" "$tstart")
+  local why="handle ${h0:-none} -> ${h1:-none}, table present while down: $down, client-a ok/fail $oa/$fa, client-b $ob/$fb, client-$cl while down $od/$fd (longest log silence ${g}s), host rkA $hao/$haf rkB $hbo/$hbf, host $hn while down $hdo/$hdf ($((tstart - tstop)) s down)"
+  local hok=1; [ "$HOSTP" = 1 ] && { [ "$haf" -eq 0 ] && [ "$hbf" -eq 0 ] && [ "$hdo" -gt 0 ] || hok=0; }
+  if [ -n "$h0" ] && [ "$h0" = "$h1" ] && [ "$down" = yes ] && [ "$fa" -eq 0 ] && [ "$fb" -eq 0 ] && [ "$od" -gt 0 ] && [ "$hok" = 1 ]; then case_line "$cs" PASS "$why"
   else case_line "$cs" FAIL "$why"; fi
 }
 log "[4] default stop/start + binary upgrade cycles"
@@ -154,4 +171,6 @@ uninst rkA server $P2
 uninst rkB agent $P2
 on rkA "sudo -n tail -c 200000 /var/lib/rk-two-node/rk2n-$RID-server/server.log" >"$O/server.log" 2>&1 || true
 on rkB "sudo -n tail -c 200000 /var/lib/rk-two-node/rk2n-$RID-agent/agent.log" >"$O/agent.log" 2>&1 || true
+for c in a b; do k logs -n rkdp "client-$c" >"$O/client-$c.log" 2>&1 || true; done
+for n in rkA rkB; do on "$n" "cat /var/tmp/rkdp-probe.log" >"$O/host-probe-$n.log" 2>&1 || true; done
 log "cases: $(grep -c ' PASS ' "$O/cases.txt" || true) PASS, $(grep -c ' FAIL ' "$O/cases.txt" || true) FAIL"
