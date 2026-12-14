@@ -1019,3 +1019,40 @@ fn f322_rc16_join_unit_is_the_server_role_everywhere() {
         "{e}"
     );
 }
+
+/// F-342: the logind drop-in goes when no role stays: on a dual-role host
+/// only `--role all` runs (S1), and a single-role host keeps nothing, except
+/// `--role agent` beside a server that runs its own node (graceful node
+/// shutdown on by default): that server stays and keeps it.
+#[test]
+fn f342_the_logind_dropin_goes_when_no_role_stays() {
+    let kept = |fx: &Fixture, role, keep| fx.resolve(role, keep).map(|(l, _)| l.keep_logind_dropin);
+    let mut fx = Fixture::new();
+    fx.voter();
+    fx.agent(Path::new(service::AGENT_DATA_DIR), "");
+    for keep in [false, true] {
+        assert_eq!(kept(&fx, Role::All, keep), Ok(false));
+        for role in [Role::Server, Role::Agent] {
+            assert_eq!(kept(&fx, role, keep), Err(DUAL_ROLE_SCOPE.to_owned()));
+        }
+    }
+    let mut fx = Fixture::new();
+    fx.server("single-node: true\ndata-dir: /var/lib/rustkube\n");
+    assert_eq!(kept(&fx, Role::Server, false), Ok(false));
+    assert_eq!(
+        kept(&fx, Role::Agent, false),
+        Ok(true),
+        "a staying node server"
+    );
+    let mut fx = Fixture::new();
+    fx.voter();
+    assert_eq!(
+        kept(&fx, Role::Agent, false),
+        Ok(false),
+        "a voter runs no node"
+    );
+    let mut fx = Fixture::new();
+    let data = fx.path("agent");
+    fx.agent(&data, "");
+    assert_eq!(kept(&fx, Role::Agent, false), Ok(false));
+}
