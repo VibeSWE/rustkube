@@ -1787,7 +1787,7 @@ impl<E: KubeletEnv> Worker<E> {
         Box::pin(self.maybe_refresh_volumes()).await;
         let mut groups = self.containers().await?;
         self.reconcile_journal(&groups)?;
-        Box::pin(self.adopt_and_verify(&groups)).await;
+        Box::pin(self.adopt_and_verify(&groups)).await?;
         self.confirm_lost_starts(&groups);
         let resize = Box::pin(self.sync_resize(&groups)).await;
         if let Some(reason) = resize.initial_pod_cgroup_error {
@@ -1835,6 +1835,56 @@ impl<E: KubeletEnv> Worker<E> {
             return Ok(Outcome::Terminate);
         }
         Ok(Outcome::Continue)
+    }
+
+    /// The status just computed is terminal (and final): the pod is done.
+    fn terminal_reached(&mut self, status: &v1::PodStatus) -> bool {
+        let terminal = !self.st.term_pending && is_terminal_phase(&status.phase);
+        if terminal {
+            self.st.terminal = true;
+        }
+        terminal
+    }
+
+    /// The sandbox is not ready yet (e.g. volume setup failed): publishes
+    /// the status. F-330: upstream `syncPod` computes the phase
+    /// (`kubelet.go:2108`) and returns on a terminal one (`:2121-2123`)
+    /// before it waits for volumes (`:2230`), so a pod whose containers
+    /// vanished under `restartPolicy: Never` goes `Failed` even while its
+    /// volumes cannot be set up.
+    async fn publish_without_sandbox(&mut self) -> Result<Outcome> {
+        let status = Box::pin(self.write_status(false)).await?;
+        Ok(if self.terminal_reached(&status) {
+            Outcome::Terminate
+        } else {
+            Outcome::Continue
+        })
+    }
+
+    /// F-330: upstream `syncPod` publishes the phase BEFORE the runtime
+    /// starts containers (`kubelet.go:2108-2123` before `:2267`). When a
+    /// container reported `running` or `terminated` in the API status has no
+    /// incarnation in the runtime any more, its status is derived from the
+    /// previous one (`convertToAPIContainerStatuses`), which can make the pod
+    /// terminal (`restartPolicy: Never`): it is published first, and a
+    /// terminal pod never starts a container again (a run-once container
+    /// never runs twice: [`Self::pod_work_done`]); the end-of-sync status
+    /// then terminates it.
+    async fn publish_vanished(&mut self, groups: &HashMap<String, Incarnations>) -> Result<()> {
+        let st = &self.pod.status;
+        let vanished = st
+            .container_statuses
+            .iter()
+            .chain(&st.init_container_statuses)
+            .any(|s| {
+                (s.state.running.is_some() || s.state.terminated.is_some())
+                    && !groups.contains_key(&s.name)
+            });
+        if vanished {
+            let status = Box::pin(self.write_status(false)).await?;
+            self.terminal_reached(&status);
+        }
+        Ok(())
     }
 
     /// `true` when an earlier generation of this pod was published and the
@@ -3611,12 +3661,15 @@ impl<E: KubeletEnv> Worker<E> {
     }
 
     /// Adopts the runtime's containers once ([`Self::adopt`]), then checks
-    /// the confinement of those still pending ([`Self::verify_adopted_confinement`]).
-    async fn adopt_and_verify(&mut self, groups: &HashMap<String, Incarnations>) {
+    /// the confinement of those still pending ([`Self::verify_adopted_confinement`]),
+    /// then publishes the status first when a reported container vanished
+    /// ([`Self::publish_vanished`], F-330).
+    async fn adopt_and_verify(&mut self, groups: &HashMap<String, Incarnations>) -> Result<()> {
         if !self.st.adopted {
             self.adopt(groups);
         }
         Box::pin(self.verify_adopted_confinement(groups)).await;
+        Box::pin(self.publish_vanished(groups)).await
     }
 
     /// F-303: checks each adopted running container that requests a
@@ -4404,8 +4457,13 @@ impl<E: KubeletEnv> Worker<E> {
     /// container failed under `restartPolicy: Never`), so sidecars must NOT be
     /// restarted (upstream `kuberuntime_manager.go` `keepCount == 0 &&
     /// len(ContainersToStart) == 0` and `kuberuntime_container.go` init failure).
+    /// Also once the pod reached a terminal phase or its API object is gone
+    /// ([`Self::publish_vanished`]): nothing is started any more.
     fn pod_work_done(&self, groups: &HashMap<String, Incarnations>) -> bool {
-        self.app_work_done(groups) || self.init_failed_terminal(groups)
+        self.st.terminal
+            || self.removed
+            || self.app_work_done(groups)
+            || self.init_failed_terminal(groups)
     }
 
     fn app_work_done(&self, groups: &HashMap<String, Incarnations>) -> bool {
@@ -4695,8 +4753,7 @@ impl<E: KubeletEnv> Worker<E> {
     async fn finish_without_sandbox(&mut self) -> Result<Outcome> {
         if !self.st.sandbox_withheld {
             // Not ready yet (retried): the status reports why.
-            Box::pin(self.write_status(false)).await?;
-            return Ok(Outcome::Continue);
+            return Box::pin(self.publish_without_sandbox()).await;
         }
         let groups = self.containers().await?;
         self.reconcile_journal(&groups)?;
