@@ -63,6 +63,12 @@
 #                       identical across two generations; a follow-up valid policy observed within 30 s
 #   nv_csr_r10_vap_many_typed_diagnostics_size_limit  400 bad long field refs: status written (obs == gen), marked
 #                       incomplete/truncated, no size error in the server log; fixing half reconciles at a new generation
+# r11 (audit2 r10 FB-03-F):
+#   nv_csr_r11_vap_big_message_clean_status_observed  one validation "true" with a 1,560,000-byte ASCII message, sent
+#                       with kubectl create -f: observedGeneration == generation within 60 s, typeChecking present and
+#                       clean (no expressionWarnings); a refused create is a FAIL with the API's message
+#   k3s_r11_vap_big_message_upstream_info  the same object on sha-pinned K3s v1.37.3+k3s1: accept/refuse,
+#                       observedGeneration, typeChecking (INFO, never counted)
 # Cases that cannot be shown on a release binary are INFO with the reason.
 set -Euo pipefail
 B=$1; SIDE=$2; O=$3; B16=${4:-$1}   # <rc16-bin-dir>: the writer of the stored malformed request (st case)
@@ -981,6 +987,63 @@ print(len((t or {}).get("expressionWarnings") or []))' "$tc2" 2>/dev/null || ech
     case_line "${P}_csr_r10_vap_many_typed_diagnostics_size_limit" PASS "$wd"
   else case_line "${P}_csr_r10_vap_many_typed_diagnostics_size_limit" FAIL "$wd (want the status written with obs == gen and an incomplete/truncated marker, no size error, the half fix observed at a new generation)"; fi
 }
+# ---------------------------------------------------------------- r11 (audit2 r10 FB-03-F: a 16 KiB reserve suppressed the clean
+# status of a valid policy with a ~1.56 MB message, so observedGeneration never advanced)
+R11_MSG_BYTES=1560000
+r11_bigmsg_json() { # name out -> one validation "true" with a 1,560,000-byte printable-ASCII message, matching nothing harmful
+  python3 -Ic '
+import json, sys
+unit = "rk11 big message 0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz. "
+n = int(sys.argv[2]); msg = (unit * (n // len(unit) + 1))[:n]
+assert len(msg.encode("ascii")) == n
+print(json.dumps({"apiVersion": "admissionregistration.k8s.io/v1", "kind": "ValidatingAdmissionPolicy", "metadata": {"name": sys.argv[1]},
+  "spec": {"failurePolicy": "Ignore", "matchConstraints": {"resourceRules": [{"apiGroups": ["rk11.example.com"], "apiVersions": ["v1"],
+    "resources": ["nothings"], "operations": ["CREATE"]}]}, "validations": [{"expression": "true", "message": msg}]}}, separators=(",", ":")))' "$1" "$R11_MSG_BYTES" >"$2"; }
+r11_observe() { # kubectl-function name timeout_s -> "gen obs tc secs" once obs == gen and typeChecking present, or the last seen
+  local kf=$1 n=$2 t0=$SECONDS line=''
+  while [ $((SECONDS - t0)) -lt "$3" ]; do
+    line=$("$kf" get validatingadmissionpolicy "$n" -o json 2>/dev/null | python3 -Ic '
+import json, sys
+v = json.load(sys.stdin); st = v.get("status") or {}
+tc = st.get("typeChecking")
+print(v["metadata"].get("generation"), st.get("observedGeneration"), json.dumps(tc, sort_keys=True, separators=(",", ":"))[:300])' 2>/dev/null)
+    local g=${line%% *} r=${line#* }; local o=${r%% *} tc=${r#* }
+    [ -n "$g" ] && [ "$g" = "$o" ] && [ "$tc" != null ] && { echo "$line $((SECONDS - t0))"; return 0; }
+    sleep 1; done
+  echo "${line:-? ? ?} $((SECONDS - t0))"; return 1; }
+tc_clean() { python3 -Ic 'import json,sys; t=json.loads(sys.argv[1]); sys.exit(0 if isinstance(t, dict) and not t.get("expressionWarnings") else 1)' "$1" 2>/dev/null; }
+vap_r11_bigmsg() { # prefix: counted (side under test)
+  local P=$1 d=$R/$1/vap11 n=rk11-bigmsg; mkdir -p "$d"; r11_bigmsg_json "$n" "$d/bigmsg.json"
+  local bytes out obs; bytes=$(wc -c <"$d/bigmsg.json")
+  out=$(k create -f "$d/bigmsg.json" 2>&1); log "$P $n ($bytes request bytes, message $R11_MSG_BYTES B): ${out:0:300}"
+  if ! k get validatingadmissionpolicy "$n" -o name >/dev/null 2>&1; then
+    case_line "${P}_csr_r11_vap_big_message_clean_status_observed" FAIL "create refused ($bytes request bytes, message $R11_MSG_BYTES B): ${out:0:300}"; return; fi
+  local gs; gs=$(k get validatingadmissionpolicy "$n" -o json 2>/dev/null | python3 -Ic 'import json,sys; v=json.load(sys.stdin); print(len(v["spec"]["validations"][0].get("message","")))')
+  obs=$(r11_observe k "$n" 60); local g=${obs%% *} r=${obs#* }; local o=${r%% *}; r=${r#* }; local tc=${r% *} secs=${r##* }
+  echo "create: $out; stored message $gs B; gen $g obs $o after ${secs}s; typeChecking $tc" | ev "$P r11 big-message policy"
+  if [ "$g" = "$o" ] && [ "$tc" != null ] && tc_clean "$tc"; then
+    case_line "${P}_csr_r11_vap_big_message_clean_status_observed" PASS "one validation 'true', message $R11_MSG_BYTES B (stored $gs B, request $bytes B, via kubectl create -f): observedGeneration $o == generation $g after ${secs} s, typeChecking $tc"
+  else case_line "${P}_csr_r11_vap_big_message_clean_status_observed" FAIL "message $R11_MSG_BYTES B (stored $gs B, request $bytes B): gen $g obs $o after ${secs} s (want obs == gen within 60 s), typeChecking $tc (want present, no expressionWarnings)"; fi
+}
+K3S_URL=https://github.com/k3s-io/k3s/releases/download/v1.37.3%2Bk3s1/k3s
+K3S_SHA256=08ff1663d3e1aa392785c3d8928a33b296ccb6753037e00b490ce35a9810ec3c
+k3s_r11_bigmsg() { # upstream oracle leg (K3s v1.37.3+k3s1, sha-pinned): INFO only, never counted
+  local d=$R/k3s11 id=k3s_r11_vap_big_message_upstream_info; mkdir -p "$d"
+  if ! curl -fsSLo "$d/k3s" "$K3S_URL" || ! echo "$K3S_SHA256  $d/k3s" | sha256sum -c --quiet -; then case_line "$id" INFO "oracle unavailable: K3s download / sha256 failed"; return; fi
+  chmod 0755 "$d/k3s"
+  "$d/k3s" server --disable-agent --disable traefik,servicelb,metrics-server,coredns,local-storage --data-dir "$d/data" \
+    --https-listen-port 6448 --write-kubeconfig "$d/kc" --write-kubeconfig-mode 600 >"$O/k3s11.log" 2>&1 & local kp=$!; PIDS+=("$kp")
+  if ! wait_ready "$d/kc" "$kp"; then case_line "$id" INFO "oracle unavailable: K3s not ready (k3s11.log)"; kill -9 "$kp" 2>/dev/null; return; fi
+  kk11() { kubectl --kubeconfig "$R/k3s11/kc" --request-timeout=30s "$@"; }
+  local n=rk11-bigmsg bytes out obs; r11_bigmsg_json "$n" "$d/bigmsg.json"; bytes=$(wc -c <"$d/bigmsg.json")
+  out=$(kk11 create -f "$d/bigmsg.json" 2>&1)
+  if kk11 get validatingadmissionpolicy "$n" -o name >/dev/null 2>&1; then
+    obs=$(r11_observe kk11 "$n" 60); local g=${obs%% *} r=${obs#* }; local o=${r%% *}; r=${r#* }; local tc=${r% *} secs=${r##* }
+    echo "create: $out; gen $g obs $o after ${secs}s; typeChecking $tc" | ev "k3s r11 big-message policy (upstream)"
+    case_line "$id" INFO "K3s v1.37.3 ACCEPTED ($bytes request bytes, message $R11_MSG_BYTES B); gen $g obs $o after ${secs} s; typeChecking $tc; clean: $(tc_clean "$tc" && echo yes || echo no)"
+  else echo "create: $out" | ev "k3s r11 big-message policy (upstream)"; case_line "$id" INFO "K3s v1.37.3 REFUSED ($bytes request bytes): ${out:0:300}"; fi
+  kill -TERM "$kp" 2>/dev/null; for _ in $(seq 1 20); do kill -0 "$kp" 2>/dev/null || break; sleep 1; done; kill -9 "$kp" 2>/dev/null; wait "$kp" 2>/dev/null
+}
 go_oracle_build
 
 # ================================================================ standalone
@@ -1021,13 +1084,15 @@ if wait_ready "$KC" "$NV_PID"; then
   csr_r10_create nv
   vap_r10_gvr_product nv
   vap_r10_many_diags nv
+  vap_r11_bigmsg nv
 else
   log "nv server never ready"; tail -40 "$O/nv-rk.log" >&2
   for c in vap_typecheck_builtin_warning vap_typecheck_crd_warning vap_typecheck_message_expression_warning vap_typecheck_clean_empty \
     vap_typecheck_unresolved_empty vap_recheck_once_per_generation csr_numeric_mapped_ip_issued csr_raw_go_subject_issued \
     r9_csr_malformed_postalcode_match_go r9_csr_malformed_ou_match_go r9_csr_malformed_postalcode_and_ou_match_go r9_vap_bigcrd_controller_responsive \
     csr_r9_malformed_new_csr_422 csr_r9_numericstring_cn_o_signs csr_r9_vap_over_budget_deterministic_warning_others_reconcile \
-    csr_r10_malformed_oid_or_high_tag_next_to_valid_cn csr_r10_gt_frac5z_accepted_signed_cn_only csr_r10_gt_frac50z_422_not_stored csr_r10_vap_huge_gvr_product_incomplete_warning csr_r10_vap_many_typed_diagnostics_size_limit; do
+    csr_r10_malformed_oid_or_high_tag_next_to_valid_cn csr_r10_gt_frac5z_accepted_signed_cn_only csr_r10_gt_frac50z_422_not_stored csr_r10_vap_huge_gvr_product_incomplete_warning csr_r10_vap_many_typed_diagnostics_size_limit \
+    csr_r11_vap_big_message_clean_status_observed; do
     case_line "nv_$c" FAIL "harness: nv server never ready"; done
 fi
 kill -TERM "$NV_PID" 2>/dev/null; for _ in $(seq 1 30); do kill -0 "$NV_PID" 2>/dev/null || break; sleep 1; done; kill -9 "$NV_PID" 2>/dev/null; wait "$NV_PID" 2>/dev/null
@@ -1151,5 +1216,8 @@ else
   for c in csr_ca_expiry_never_issued_at_expiry csr_ca_expiry_signing_retried csr_deleted_pending_no_retries; do case_line "ce_$c" FAIL "harness: server with the pre-made CA never ready"; done
 fi
 kill -TERM "$CE_PID" 2>/dev/null; for _ in $(seq 1 30); do kill -0 "$CE_PID" 2>/dev/null || break; sleep 1; done; kill -9 "$CE_PID" 2>/dev/null; wait "$CE_PID" 2>/dev/null
+# ================================================================ upstream oracle leg (r11, INFO only)
+log "[4] K3s v1.37.3 oracle: the r11 big-message policy"
+k3s_r11_bigmsg
 log "cases: $(grep -c ' PASS ' "$O/cases.txt") PASS, $(grep -c ' FAIL ' "$O/cases.txt") FAIL, $(grep -c ' INFO ' "$O/cases.txt") INFO ($SIDE)"
 exit 0
