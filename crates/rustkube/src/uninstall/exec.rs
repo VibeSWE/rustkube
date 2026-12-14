@@ -218,7 +218,8 @@ fn pin_plugin_dirs(handles: &Handles, dirs: &[PathBuf]) -> Result<Vec<(PathBuf, 
         let Some(fd) = handles.plugin_dir(d).map_err(refused)? else {
             continue;
         };
-        rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::empty())
+        // NEGATIVE CONTROL M11: the handles stay FD_CLOEXEC.
+        rustix::io::fcntl_setfd(&fd, rustix::io::FdFlags::CLOEXEC)
             .map_err(|e| refused(format!("clear FD_CLOEXEC: {e}")))?;
         out.push((d.clone(), fd));
     }
