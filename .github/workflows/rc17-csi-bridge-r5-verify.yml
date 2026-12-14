@@ -73,7 +73,7 @@ jobs:
             -E 'test(/removed_pod_is_released_while|local_volume_ownership_counts_live_mounts|crash_before_fs_group|reboot_with_complete_journal|local_walk_interrupted|owed_local_walk_is_held|a_persistently_refused_recovered_target|a_recovered_target_lost_before|an_rc16_interrupted_republish|a_departed_last_consumer/)' 2>&1 | tee -a out.txt
           rc2=${PIPESTATUS[0]}
           cargo nextest run --locked -p rk-kubelet --test suite --no-fail-fast \
-            -E 'test(/pv_node_affinity_drift|pv_node_affinity_is_checked|csi_node_secrets_and_fs_group_reach|a_waiting_claims_backoff|a_waiting_claim_never_stops/)' 2>&1 | tee -a out.txt
+            -E 'test(/pv_node_affinity_drift|pv_node_affinity_is_checked|csi_node_secrets_and_fs_group_reach|a_waiting_claims_backoff|a_waiting_claim_never_stops|a_held_csi_claim_never_stops/)' 2>&1 | tee -a out.txt
           rc3=${PIPESTATUS[0]}
           grep -hE '^\s+(PASS|FAIL|SIGABRT|SIGSEGV|TIMEOUT) \[' out.txt | sort -u
           grep -hE -B2 -A14 'panicked at' out.txt | head -700
@@ -89,10 +89,12 @@ jobs:
                      an_rc16_interrupted_republish_keeps_a_running_pods_ownership \
                      a_departed_last_consumer_is_released_only_by_the_unstage \
                      a_waiting_claims_backoff_never_lets_a_token_expire_across_a_restart \
-                     a_waiting_claim_never_stops_a_healthy_csi_claims_refresh_across_a_restart; do
+                     a_waiting_claim_never_stops_a_healthy_csi_claims_refresh_across_a_restart \
+                     a_held_csi_claim_never_stops_token_refresh_after_a_restart \
+                     csi_bridge_a_cleared_cover_mounts_on_the_next_sync; do
               grep -qE "(FAIL|TIMEOUT) \[.*$t" out.txt || { echo "NC: $t did not fail"; exit 1; }
             done
-            echo "NC OK: all 10 round-5 tests failed on the round-4 head"
+            echo "NC OK: all 12 round-5 tests failed on the round-4 head"
             exit 0
           fi
           test "$rc" -eq 0 && test "$rc2" -eq 0 && test "$rc3" -eq 0

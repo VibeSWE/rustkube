@@ -85,6 +85,8 @@
 //!   is used, both `requiresRepublish` settings.
 //! * RC16FC-06-D: an existing publication is refreshed while another claim
 //!   of its pod waits, before and after a restart.
+//! * RC16FC-05-K: a cover that went away is mounted by the pod's next
+//!   sync (held targets back off per target, bounded).
 
 use super::*;
 use std::os::unix::fs::MetadataExt as _;
@@ -3015,5 +3017,71 @@ async fn csi_bridge_refreshes_an_existing_publication_while_another_claim_waits(
     assert_eq!(applied(&rpb.mock, "mx-ext"), (0, 0));
     csi2.shutdown();
     drop(rpb);
+    b.stop().await;
+}
+
+/// rc17 audit2 r5 RC16FC-05-K (release evidence: a pod stayed in a
+/// `FailedMount` loop for minutes after a foreign cover went away): a
+/// recovered built-in publication covered across a restart is held, sync
+/// after sync, for 40 s; once the cover goes away the pod's next sync
+/// mounts it at once: a held target is retried per target (bounded) and
+/// on every sync of its pod, never after a volume-wide back-off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_a_cleared_cover_mounts_on_the_next_sync() {
+    let b = Box::pin(Bridge::start_with(|data| {
+        let dir = data.join("local-path-provisioner").join("pvc-cov2");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("sentinel"), b"volume data").unwrap();
+    }))
+    .await;
+    let dir = b.data.join("local-path-provisioner").join("pvc-cov2");
+    b.bind(
+        "cov2",
+        "pvc-cov2",
+        REC,
+        "unused",
+        adopted_with_handoff(&dir),
+    )
+    .await;
+    let p = b.create_pod(pod("cov2-app", NODE, "cov2", false)).await;
+    let uid = p.metadata.uid.clone();
+    let csi = b.planned_csi(&p).await;
+    let target = Bridge::publish_direct(&b.node_csi, &uid, &csi)
+        .await
+        .expect("adopted volume published");
+    let ours = std::fs::read_link(&target).expect("a symlink publication");
+    let foreign = b.data.join("foreign2");
+    std::fs::create_dir_all(&foreign).unwrap();
+    std::fs::remove_file(&target).unwrap();
+    std::os::unix::fs::symlink(&foreign, &target).unwrap();
+
+    let csi2 = b.restart_node_csi(REC).await;
+    // The kubelet's syncs while the cover stays (each waits out the
+    // operation timeout).
+    let covered = Instant::now();
+    while covered.elapsed() < Duration::from_secs(40) {
+        let err = Bridge::publish_direct(&csi2, &uid, &csi)
+            .await
+            .expect_err("a covered publication was released");
+        assert!(err.contains("foreign"), "{err}");
+    }
+    std::fs::remove_file(&target).unwrap();
+    std::os::unix::fs::symlink(&ours, &target).unwrap();
+    let synced = Instant::now();
+    let again = Bridge::publish_direct(&csi2, &uid, &csi)
+        .await
+        .expect("the next sync after the cover went away mounts it");
+    assert!(
+        synced.elapsed() < Duration::from_secs(6),
+        "mounted {:?} after the sync",
+        synced.elapsed()
+    );
+    assert_eq!(again, target);
+    assert_eq!(
+        std::fs::read(target.join("sentinel")).unwrap(),
+        b"volume data"
+    );
+    Bridge::unpublish_direct(&csi2, &uid).await;
+    csi2.shutdown();
     b.stop().await;
 }

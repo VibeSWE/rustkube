@@ -3716,6 +3716,105 @@ async fn a_waiting_claims_backoff_never_lets_a_token_expire_across_a_restart() {
     h.kubelet.shutdown().await;
 }
 
+/// rc17 audit2 RC16FC-02-B (release evidence): after a kubelet restart a
+/// running pod's CSI claim is held by the CSI host (its recovered
+/// publication cannot be verified: every setup naming it fails). The
+/// pod's projections (the 600 s token, the ConfigMap) are still
+/// materialised before each token expiry, rotation after rotation, while
+/// the held claim is retried and the running containers are left alone.
+#[tokio::test(start_paused = true)]
+async fn a_held_csi_claim_never_stops_token_refresh_after_a_restart() {
+    use rk_api_storage::{CSIDriver, CSIDriverSpec};
+    const TTL: Duration = Duration::from_secs(600);
+    let mut h = Harness::start().await;
+    h.api.cap_token_ttl(600);
+    let driver = "held.csi.example.com";
+    h.api
+        .create(&CSIDriver {
+            metadata: rk_api_meta::ObjectMeta {
+                name: driver.to_owned(),
+                ..rk_api_meta::ObjectMeta::default()
+            },
+            spec: CSIDriverSpec {
+                attach_required: Some(false),
+                ..CSIDriverSpec::default()
+            },
+            ..CSIDriver::default()
+        })
+        .expect("create csidriver");
+    bound_csi_claim(&h, "held", None, driver, "held-handle");
+    h.api
+        .create(&config_map("drift-cfg", &[("mode", "v1")]))
+        .expect("configmap");
+    let uid = h
+        .create_pod(&drift_pod_with_projections("held-app", "held"))
+        .metadata
+        .uid;
+    wait_until("held-app running", Duration::from_secs(60), || {
+        h.pod("held-app")
+            .is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    let starts = h.ops_matching("start ").len();
+    let sandboxes = h.ops_matching("create_sandbox").len();
+
+    h.vols.fail_csi_setups(true);
+    let issued = || h.api.count(FakeVerb::CreateSubresource, "serviceaccounts");
+    let mut last_issued = issued();
+    h.restart_kubelet().await;
+    // A token counts once a successful setup (any setup naming the held
+    // claim fails: these are projection refreshes) followed its issue.
+    let mut last_setup = h.vols.setup_count(&uid);
+    let mut issued_at = None;
+    let mut projected_at = tokio::time::Instant::now();
+    let mut rotations = 0;
+    let end = projected_at + Duration::from_secs(45 * 60);
+    while tokio::time::Instant::now() < end {
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        let now = tokio::time::Instant::now();
+        if issued() > last_issued {
+            last_issued = issued();
+            issued_at = Some(now);
+        }
+        let n = h.vols.setup_count(&uid);
+        if n > last_setup {
+            last_setup = n;
+            let plans = h.vols.plans(&uid).expect("plans");
+            assert!(
+                planned_file(&plans, "token", "token").is_some(),
+                "a refresh without the token"
+            );
+            assert!(
+                !plans.iter().any(|p| p.name == "data"),
+                "the held claim was set up"
+            );
+            if let Some(at) = issued_at.take() {
+                projected_at = at;
+                rotations += 1;
+            }
+        }
+        assert!(
+            now - projected_at < TTL,
+            "the token projected {:?} ago expired before a new one was projected \
+             (after {rotations} rotations)",
+            now - projected_at
+        );
+    }
+    assert!(rotations >= 4, "only {rotations} rotations in 45 min");
+    assert_eq!(
+        h.ops_matching("start ").len(),
+        starts,
+        "a container restarted"
+    );
+    assert_eq!(
+        h.ops_matching("create_sandbox").len(),
+        sandboxes,
+        "the sandbox was recreated"
+    );
+    h.vols.fail_csi_setups(false);
+    h.kubelet.shutdown().await;
+}
+
 /// rc17 audit2 RC16FC-06-D: a pod with a waiting local claim (its PV's
 /// node affinity no longer admits the node) and a healthy external CSI
 /// claim (`requiresRepublish`): the healthy claim's existing publication

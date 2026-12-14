@@ -3746,6 +3746,8 @@ pub struct FakeVolumes {
     /// [`VolumeManager::refresh_csi`] calls per pod UID: the CSI plans of
     /// each call.
     csi_refreshes: Mutex<BTreeMap<String, Vec<Vec<VolumePlan>>>>,
+    /// Every setup with a CSI plan fails (a held CSI publication) while set.
+    fail_csi_setups: Mutex<bool>,
 }
 
 impl FakeVolumes {
@@ -3804,6 +3806,11 @@ impl FakeVolumes {
     /// Fails the next `n` setups.
     pub fn fail_setups(&self, n: u32) {
         *lock(&self.fail_setups) = n;
+    }
+
+    /// While `fail`, every setup that includes a CSI plan fails.
+    pub fn fail_csi_setups(&self, fail: bool) {
+        *lock(&self.fail_csi_setups) = fail;
     }
 
     /// Fails the next `n` teardowns.
@@ -3870,6 +3877,11 @@ impl VolumeManager for FakeVolumes {
                 *f -= 1;
                 return Err(err(ErrorKind::Volume, "injected volume setup failure"));
             }
+        }
+        if *lock(&self.fail_csi_setups)
+            && plans.iter().any(|p| matches!(p.kind, VolumeKind::Csi(_)))
+        {
+            return Err(err(ErrorKind::Volume, "injected CSI publication hold"));
         }
         lock(&self.active).insert(pod_uid.to_owned(), plans.to_vec());
         *lock(&self.setups).entry(pod_uid.to_owned()).or_insert(0) += 1;
