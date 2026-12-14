@@ -896,15 +896,16 @@ impl UdpStaleFilter {
         }
         let backend = (entry.reply.src_ip, entry.reply.src_port);
         let dst = entry.orig.dst_ip;
+        // NEGATIVE CONTROL R3-1: upstream fallthrough + port-only NodePort.
         if let Some(serving) = self.ip_frontends.get(&(dst, entry.orig.dst_port)) {
-            return !serving.contains(&backend);
+            if !serving.contains(&backend) {
+                return true;
+            }
         }
-        match (
-            self.node_ports.get(&(dst.is_ipv6(), entry.orig.dst_port)),
-            &self.node_port_dsts,
-        ) {
-            (Some(serving), Some(dsts)) => dsts.contains(dst) && !serving.contains(&backend),
-            _ => false,
+        let _ = &self.node_port_dsts;
+        match self.node_ports.get(&(dst.is_ipv6(), entry.orig.dst_port)) {
+            Some(serving) => !serving.contains(&backend),
+            None => false,
         }
     }
 }
