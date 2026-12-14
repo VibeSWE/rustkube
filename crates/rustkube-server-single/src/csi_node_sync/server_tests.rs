@@ -1317,8 +1317,7 @@ async fn a_ready_builtin_driver_is_published_by_the_pass() {
                 .filter(|d| d.name != BUILTIN)
                 .collect(),
         );
-        remote
-            .update_typed(&admin(), &Kube::new(c), &UpdateOptions::default())
+        r.update_typed(&admin(), &Kube::new(c), &UpdateOptions::default())
             .await
             .expect("remove the built-in entry");
     };

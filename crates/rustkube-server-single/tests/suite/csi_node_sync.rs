@@ -485,7 +485,7 @@ async fn external_csi_drivers_publish_without_the_builtin_driver() {
     //    adoption), and `--no-local-csi`.
     let failed = LocalCsi::Failed(Arc::from("K3s local-path storage exists"));
     for (worker, local) in [(AGENT_NODE, failed), (AGENT_NODE_OFF, LocalCsi::Disabled)] {
-        let node_client = join_worker(&handle, &remote, worker).await;
+        let node_client = Box::pin(join_worker(&handle, &remote, worker)).await;
         let agent_root = data.join(worker).join("kubelet");
         let (_host, csi) = node_csi_host_node_client(&local, &agent_root, worker, node_client);
         let csi = csi.expect("the worker's node CSI stack runs without the built-in driver");
@@ -539,7 +539,7 @@ async fn joined_worker_publishes_and_heals_its_builtin_driver_entry() {
     const DRV: &str = "hostpath.csi.k8s.io";
     let dir = TempDir::new().unwrap();
     let data = dir.path().to_path_buf();
-    let mut cfg = ServerConfig::for_tests(&data.join("server"));
+    let mut cfg = ServerConfig::for_tests(data.join("server"));
     cfg.disable_agent = true;
     cfg.enable_controllers = true;
     cfg.agent_join = Some(AgentJoin::default());
@@ -548,7 +548,7 @@ async fn joined_worker_publishes_and_heals_its_builtin_driver_entry() {
     let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
     let r = &remote;
 
-    let node_client = join_worker(&handle, &remote, AGENT_NODE).await;
+    let node_client = Box::pin(join_worker(&handle, &remote, AGENT_NODE)).await;
     let agent_data = data.join("agent");
     let local = LocalCsi::open_node(&agent_data, AGENT_NODE, false, &agent_data.join("no-k3s"));
     assert!(local.driver().is_some(), "{local:?}");
