@@ -52,8 +52,9 @@ webhooks:
   timeoutSeconds: 10
 EOF
 done
-for _ in $(seq 1 60); do k -n "$NS" create configmap rk-probe --dry-run=server >/dev/null 2>&1; [ "$(grep -c '"name": "rk-probe"' "$WL")" -ge 2 ] && break; sleep 1; done
-[ "$(grep -c '"name": "rk-probe"' "$WL")" -ge 2 ] || die "webhooks never called (both validating and mutating)"
+# Probe until both webhooks have been called; early probes fail until the hook configs are live (set -e: guard them).
+for _ in $(seq 1 60); do k -n "$NS" create configmap rk-probe --dry-run=server >/dev/null 2>"$O/probe.err" || true; [ "$(grep -c '"name": "rk-probe"' "$WL" || true)" -ge 2 ] && break; sleep 1; done
+[ "$(grep -c '"name": "rk-probe"' "$WL" || true)" -ge 2 ] || { cat "$O/probe.err"; die "webhooks never called (both validating and mutating)"; }
 log "[1] webhooks live"
 
 cm() { cat <<EOF
@@ -88,24 +89,24 @@ APPLY=(apply --server-side --field-manager=rc17-check --validate=strict -f -)
 log "[2] server-side apply create/update (+ dry runs)"
 m=$(mark); cm rk-ssa v1 | k "${APPLY[@]}" >/dev/null; check_m=$m
 run_case ssa_create "$m" rk-ssa CREATE false "$FM"
-m=$(mark); cm rk-ssa v2 | k "${APPLY[@]}" >/dev/null
+m=$(mark); cm rk-ssa v2 | k "${APPLY[@]}" >/dev/null 2>>"$O/ops.err" || true
 run_case ssa_update "$m" rk-ssa UPDATE false "$FM"
-m=$(mark); cm rk-ssa-dry v1 | k "${APPLY[@]}" --dry-run=server >/dev/null
+m=$(mark); cm rk-ssa-dry v1 | k "${APPLY[@]}" --dry-run=server >/dev/null 2>>"$O/ops.err" || true
 run_case ssa_dryrun_create "$m" rk-ssa-dry CREATE true "$FM"
 k -n "$NS" get configmap rk-ssa-dry >/dev/null 2>&1 && case_line ssa_dryrun_create_persisted FAIL "dry-run create persisted the object" \
   || case_line ssa_dryrun_create_persisted PASS "dry-run create persisted nothing"
-m=$(mark); cm rk-ssa v3 | k "${APPLY[@]}" --dry-run=server >/dev/null
+m=$(mark); cm rk-ssa v3 | k "${APPLY[@]}" --dry-run=server >/dev/null 2>>"$O/ops.err" || true
 run_case ssa_dryrun_update "$m" rk-ssa UPDATE true "$FM"
 [ "$(k -n "$NS" get configmap rk-ssa -o 'jsonpath={.data.k}')" = v2 ] && case_line ssa_dryrun_update_persisted PASS "dry-run update persisted nothing" \
   || case_line ssa_dryrun_update_persisted FAIL "dry-run update changed the object"
 
 log "[3] delete --cascade=foreground (+ UID precondition)"
 k -n "$NS" create configmap rk-del1 >/dev/null; k -n "$NS" create configmap rk-del2 >/dev/null
-m=$(mark); k -n "$NS" delete configmap rk-del1 --cascade=foreground --wait=false >/dev/null
+m=$(mark); k -n "$NS" delete configmap rk-del1 --cascade=foreground --wait=false >/dev/null 2>>"$O/ops.err" || true
 run_case delete_foreground "$m" rk-del1 DELETE false 'o.get("propagationPolicy") == "Foreground"'
 UID2=$(k -n "$NS" get configmap rk-del2 -o 'jsonpath={.metadata.uid}')
 printf '{"kind":"DeleteOptions","apiVersion":"v1","propagationPolicy":"Foreground","preconditions":{"uid":"%s"}}' "$UID2" >"$R/delopts.json"
-m=$(mark); k delete --raw "/api/v1/namespaces/$NS/configmaps/rk-del2" -f "$R/delopts.json" >/dev/null
+m=$(mark); k delete --raw "/api/v1/namespaces/$NS/configmaps/rk-del2" -f "$R/delopts.json" >/dev/null 2>>"$O/ops.err" || true
 run_case delete_foreground_uid "$m" rk-del2 DELETE false "o.get('propagationPolicy') == 'Foreground' and (o.get('preconditions') or {}).get('uid') == '$UID2'"
 
 log "[4] ValidatingAdmissionPolicy on request.options.fieldManager"
@@ -138,7 +139,7 @@ for l in sys.stdin:
     m = re.search(r"verb=\"(POST|PUT|PATCH)\".*status=\"(\d{3})", l) or re.search(r"\b(POST|PUT|PATCH) https://\S+ (\d{3}) ", l)
     if m:
         code = m.group(2)
-print(code)'; }
+print(code)' || true; }   # kubectl exits non-zero on the 422 under test: pipefail + set -e must not end the run
 # activation: the allowed manager must be admitted (proves the policy compiled), then wait up to 60 s for a deny
 ok_code=; for _ in $(seq 1 30); do ok_code=$(code_of -n "$NS" create configmap rk-vap-ok --field-manager=allowed --dry-run=server -o name); [ "$ok_code" = 201 ] && break; sleep 2; done
 for _ in $(seq 1 30); do c=$(code_of -n "$NS" create configmap rk-vap-blocked --field-manager=blocked --dry-run=server -o name); [ "$c" = 422 ] && break; sleep 2; done
