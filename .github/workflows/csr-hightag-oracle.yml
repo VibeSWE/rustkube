@@ -1,0 +1,57 @@
+# csr-hightag-oracle: OBSERVE upstream v1.37.3 (sha-pinned K3s v1.37.3+k3s1) on the csr-vap-proof r10 CSR variants
+# (high-tag-number subject value next to a valid CN; malformed attribute-type OIDs), plus Go's
+# x509.ParseCertificateRequest built with the Go release K3s itself was built with. Information only.
+name: csr-hightag-oracle
+on:
+  push:
+    branches: ["t3/csr-highTag-oracle-gha"]
+permissions:
+  contents: read
+jobs:
+  oracle:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      K3S_URL: https://github.com/k3s-io/k3s/releases/download/v1.37.3%2Bk3s1/k3s
+      K3S_SHA256: 08ff1663d3e1aa392785c3d8928a33b296ccb6753037e00b490ce35a9810ec3c
+    steps:
+      - uses: actions/checkout@v4
+      - name: K3s (sha-pinned)
+        run: |
+          set -euo pipefail
+          curl -fsSLo k3s "$K3S_URL"
+          echo "$K3S_SHA256  k3s" | sha256sum -c -
+          chmod 0755 k3s
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25.5"
+          cache: false
+      - name: Go release K3s was built with
+        id: gov
+        run: |
+          set -euo pipefail
+          v=$(go version k3s | awk '{print $2}'); echo "k3s built with $v"
+          echo "v=${v#go}" >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@v5
+        with:
+          go-version: ${{ steps.gov.outputs.v }}
+          cache: false
+      - name: goparse oracle
+        run: |
+          set -euo pipefail
+          go version
+          GOTOOLCHAIN=local go build -o goparse .github/csr-hightag-oracle/goparse.go
+          ./goparse -version
+      - name: Observe K3s v1.37.3 (root)
+        run: |
+          set +e -uo pipefail
+          sudo bash .github/csr-hightag-oracle/run.sh "$PWD/k3s" "$PWD/.github/csr-hightag-oracle/csrs" "$PWD/out" "$PWD/goparse"
+          rc=$?; sudo chown -R "$(id -u)" out 2>/dev/null
+          { echo "### rc=$rc"; echo '```'; cat out/results.txt 2>/dev/null; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: csr-hightag-oracle
+          path: out
+          retention-days: 14
