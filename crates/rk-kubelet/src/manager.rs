@@ -415,6 +415,12 @@ fn upsert<E: KubeletEnv>(sh: &Arc<Shared<E>>, pod: &Arc<PodObj>, removed: bool) 
     if uid.is_empty() {
         return;
     }
+    if !removed {
+        // F-330 r4 (R3-1, R3-4): every API observation is checked against
+        // the local status (drift, an authoritative terminal phase), even
+        // while the pod's worker is busy.
+        sh.status.observe_api(pod);
+    }
     let mut senders = lock(&sh.senders);
     if let Some(tx) = senders.get(&uid) {
         tx.send_modify(|u| {
