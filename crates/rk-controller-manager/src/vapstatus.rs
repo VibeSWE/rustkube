@@ -46,12 +46,23 @@
 //!   rejection (`413`; any other error is retried with backoff as before),
 //!   falls back to the minimal incomplete result (the output warning
 //!   alone), then to `observedGeneration` alone (`typeChecking` absent: no
-//!   warnings and no completion claim). If not even that is storable,
-//!   nothing is written and one `Warning` Event (reason
-//!   [`STATUS_TOO_LARGE_REASON`]) is recorded for that generation; the
-//!   refused writes changed nothing, so nothing re-enqueues the policy and
-//!   no write is retried in a loop. A later edit that shrinks the policy
-//!   reconciles as usual.
+//!   warnings and no completion claim). The refused writes change nothing,
+//!   so nothing re-enqueues the policy and no write is retried in a loop.
+//!   A later edit that shrinks the policy reconciles as usual.
+//! * **Report.** Only when the generation could not be observed at all
+//!   (the `observedGeneration`-only write itself refused for an outstanding
+//!   generation) is a `Warning` Event (reason [`STATUS_TOO_LARGE_REASON`])
+//!   recorded. A refused result at an already observed generation (a
+//!   missing result being repaired, `typeChecking` left absent) is silent:
+//!   the generation was written. The Event is named for the policy's UID,
+//!   generation and reason ([`too_large_event_name`]) and created through
+//!   the controller's write sink (fenced by its lease term, like the status
+//!   writes), `AlreadyExists` meaning delivered, so every controller term
+//!   and restart records one Event per policy instance and generation; a
+//!   recreated policy (new UID) or a new generation gets its own. Once the
+//!   Event expires (the server's Event TTL), a later attempt records it
+//!   again, as upstream's recorder would. A failed Event create is retried
+//!   on its own (a few attempts) and does not repeat the status writes.
 //!
 //! # Worker use
 //!
@@ -77,7 +88,8 @@
 use rk_api_admissionregistration::{
     ExpressionWarning, TypeChecking, ValidatingAdmissionPolicy, ValidatingAdmissionPolicyStatus,
 };
-use rk_client_api::{RkClient, UpdateOptions};
+use rk_api_core::{Event, EventSource};
+use rk_client_api::{CreateOptions, RkClient, UpdateOptions};
 use rk_controller_runtime::{
     Controller, ControllerConfig, ControllerError, ReconcileAction, ReconcileContext, Reconciler,
     WriteSink,
@@ -121,9 +133,38 @@ pub const RENDER_LIMIT: usize = MAX_OBJECT_BYTES - STATUS_SIZE_MARGIN;
 
 const _: () = assert!(STATUS_SIZE_MARGIN >= 8 * 1024 && RENDER_LIMIT > 1_500_000);
 
-/// Reason of the `Warning` Event recorded once per generation whose status
-/// no candidate could store.
+/// Reason of the `Warning` Event recorded for a generation whose
+/// `observedGeneration` could not be stored ([module docs](self#stored-size)).
 pub const STATUS_TOO_LARGE_REASON: &str = "StatusTooLarge";
+
+/// Namespace of the controller's Events about (cluster-scoped) policies,
+/// as upstream's recorder places them.
+pub const EVENT_NAMESPACE: &str = "default";
+
+/// The deterministic name of the [`STATUS_TOO_LARGE_REASON`] Event for
+/// generation `generation` of the policy named `name` with UID `uid`:
+/// `<name>.<16 hex digits>`, the digits an FNV-1a 64 hash of the UID,
+/// generation and reason (the name shortened, if need be, to stay a valid
+/// 253-character DNS subdomain).
+#[must_use]
+pub fn too_large_event_name(name: &str, uid: &str, generation: i64) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let generation = generation.to_string();
+    let parts = [
+        uid.as_bytes(),
+        generation.as_bytes(),
+        STATUS_TOO_LARGE_REASON.as_bytes(),
+    ];
+    for part in parts {
+        for &b in part.iter().chain(&[0u8]) {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+    let base = name.get(..name.len().min(253 - 17)).unwrap_or(name);
+    let base = base.trim_end_matches(['.', '-']);
+    format!("{base}.{hash:016x}")
+}
 
 /// The storage encoding size of `policy` (what the server stores and
 /// measures), `usize::MAX` if it cannot be encoded.
@@ -246,9 +287,6 @@ pub struct ValidatingAdmissionPolicyStatusController<C, S> {
     ctx: ControllerContext<C, S>,
     policies: Lister<PolicyObj>,
     schema: Option<PolicySchemaSource>,
-    /// The generation, per policy, whose unstorable status was last
-    /// reported by Event (so each generation is reported once).
-    reported_too_large: std::sync::Mutex<std::collections::HashMap<String, i64>>,
 }
 impl<C, S> core::fmt::Debug for ValidatingAdmissionPolicyStatusController<C, S> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -274,7 +312,6 @@ where
             ctx,
             policies: policies.lister(),
             schema,
-            reported_too_large: std::sync::Mutex::default(),
         }
     }
 
@@ -343,32 +380,67 @@ where
                 }
             }
         }
-        self.report_too_large(&cached);
+        // Every candidate was refused as too large. For an outstanding
+        // generation the last one was `observedGeneration` alone, so the
+        // generation could not be observed: report it. At an observed
+        // generation (a missing result) the generation is written: silent.
+        let policy = &cached.0;
+        if policy.metadata.generation > policy.status.observed_generation {
+            self.report_too_large(policy).await?;
+        }
         Ok(ReconcileAction::Done)
     }
 
-    /// Records one `Warning` Event per generation whose status no candidate
-    /// could store.
-    fn report_too_large(&self, cached: &PolicyObj) {
-        let meta = &cached.0.metadata;
-        let mut reported = self
-            .reported_too_large
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        let first = reported.insert(meta.name.clone(), meta.generation) != Some(meta.generation);
-        drop(reported);
-        if first {
-            self.ctx.emit_event(
-                CONTROLLER_NAME,
-                crate::util::object_ref(&cached.0),
-                "Warning",
-                STATUS_TOO_LARGE_REASON,
-                format!(
-                    "status of generation {} cannot be stored: the policy is too close to the \
-                     {MAX_OBJECT_BYTES}-byte object limit for observedGeneration to be written",
-                    meta.generation
-                ),
-            );
+    /// Creates the [`STATUS_TOO_LARGE_REASON`] Event for `policy`'s
+    /// generation under its deterministic name ([`too_large_event_name`]);
+    /// `AlreadyExists` means an earlier attempt (any term) delivered it.
+    async fn report_too_large(
+        &self,
+        policy: &ValidatingAdmissionPolicy,
+    ) -> Result<(), ControllerError> {
+        let meta = &policy.metadata;
+        let now = crate::util::now_time(&self.ctx.clock);
+        let mut ev = Event::default();
+        ev.metadata.name = too_large_event_name(&meta.name, &meta.uid, meta.generation);
+        ev.metadata.namespace = EVENT_NAMESPACE.to_owned();
+        ev.involved_object = crate::util::object_ref(policy);
+        ev.reason = STATUS_TOO_LARGE_REASON.to_owned();
+        ev.message = format!(
+            "status of generation {} cannot be stored: the policy is too close to the \
+             {MAX_OBJECT_BYTES}-byte object limit for observedGeneration to be written",
+            meta.generation
+        );
+        ev.source = EventSource {
+            component: CONTROLLER_NAME.to_owned(),
+            host: String::new(),
+        };
+        ev.first_timestamp = now;
+        ev.last_timestamp = now;
+        ev.count = 1;
+        ev.type_ = "Warning".to_owned();
+        ev.reporting_component = CONTROLLER_NAME.to_owned();
+        let ev = Kube::new(ev);
+        let mut attempt = 0u32;
+        loop {
+            let created = self
+                .ctx
+                .sink
+                .create_typed(&self.ctx.request, &ev, &CreateOptions::default())
+                .await;
+            match created {
+                Ok(_) => return Ok(()),
+                Err(e) if crate::util::is_already_exists(&e) => return Ok(()),
+                Err(e) if attempt >= 2 => {
+                    return Err(ControllerError::reconcile(format!(
+                        "record {STATUS_TOO_LARGE_REASON} event for validatingadmissionpolicy {}: {e}",
+                        meta.name
+                    )));
+                }
+                Err(_) => {
+                    attempt += 1;
+                    tokio::time::sleep(core::time::Duration::from_millis(200 << attempt)).await;
+                }
+            }
         }
     }
 }
@@ -641,6 +713,29 @@ mod tests {
         assert_eq!(c.len(), 1);
         assert_eq!(result(&c[0]), Some(vec![]));
         assert_eq!(c.iter().filter(|s| s.observed_generation == 3).count(), 1);
+    }
+
+    /// RC16FB-03-I: the Event name is a function of the policy instance
+    /// (UID) and generation only: the same in every term and process, new
+    /// for a recreated policy or a new generation, and a valid DNS
+    /// subdomain however long the policy name.
+    #[test]
+    fn rc17_fb03i_event_name_is_deterministic() {
+        let a = too_large_event_name("p", "uid-1", 1);
+        assert_eq!(a, too_large_event_name("p", "uid-1", 1));
+        assert_ne!(a, too_large_event_name("p", "uid-2", 1));
+        assert_ne!(a, too_large_event_name("p", "uid-1", 2));
+        assert!(a.starts_with("p.") && a.len() == 2 + 16, "{a}");
+        let long = format!("{}.{}", "a".repeat(200), "b".repeat(52));
+        let n = too_large_event_name(&long, "uid-1", 1);
+        assert!(n.len() <= 253, "{}", n.len());
+        assert!(
+            !n.contains("..") && n.split('.').all(|l| !l.is_empty()),
+            "{n}"
+        );
+        let trailing = format!("{}.b", "a".repeat(235));
+        let n = too_large_event_name(&trailing, "uid-1", 1);
+        assert!(n.len() <= 253 && !n.contains(".."), "{n}");
     }
 
     fn policy(generation: i64, observed: i64) -> ValidatingAdmissionPolicy {

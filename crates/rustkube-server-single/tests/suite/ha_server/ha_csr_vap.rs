@@ -33,8 +33,9 @@ use crate::AuditSink;
 use crate::rc17_csr_vap::{
     Api, CONFUSED_WARNING, LARGE_MESSAGE_BYTES, OUTPUT_WARNING, check_authenticates,
     check_client_cert, check_incomplete, create_largest_policy, create_policy_for,
-    create_policy_with, create_widget_crd, heavy_validations, issue_client_cert, large_message,
-    observed, refused_status_writes, set_expression, set_validations, status_writes, type_checking,
+    create_policy_with, create_widget_crd, ha_too_large_events_across_takeovers, heavy_validations,
+    issue_client_cert, large_message, observed, refused_status_writes, set_expression,
+    set_validations, status_writes, type_checking,
 };
 
 const VAPS: &str = "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicies";
@@ -200,6 +201,32 @@ async fn ha_leader_term_signs_client_csrs_and_observes_vap_generations_across_ta
     // observes their edits.
     large_policies_after_takeover(&api(follower), hs[follower].audit(), &large_rv).await;
 
+    for h in hs {
+        h.shutdown().await.unwrap();
+    }
+}
+
+/// RC16FB-03-H/I across two controller takeovers
+/// ([`ha_too_large_events_across_takeovers`]).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn ha_vap_status_too_large_events_across_takeovers() {
+    let root = TempDir::new().unwrap();
+    let hs = Box::pin(boot(root.path(), false)).await;
+    let first = leading(&hs).unwrap();
+    {
+        let apis: Vec<Api> = hs
+            .iter()
+            .map(|h| Api::new(h.local_addr(), h.kubeconfig_path()))
+            .collect();
+        let audits: Vec<&AuditSink> = hs.iter().map(|h| &**h.audit()).collect();
+        Box::pin(ha_too_large_events_across_takeovers(
+            &apis,
+            &audits,
+            async |to| hand_over(&hs, to).await,
+            first,
+        ))
+        .await;
+    }
     for h in hs {
         h.shutdown().await.unwrap();
     }
