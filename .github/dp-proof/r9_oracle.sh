@@ -189,7 +189,7 @@ r9_case() { # scenario mode base setup-fn change-fn
 # Service's NodePort, both served by B; B is withdrawn from the ExternalIP Service only (the NodePort keeps it).
 # R10-2 a selectorless NodePort Service whose only endpoint B arrives in two EndpointSlices with (ready, serving,
 # terminating) = (false, true, true) and (false, false, false); a stale NodePort entry DNATed to C (never an endpoint).
-r10s_shared_np() { local id=$1 X=203.0.113.40 P=31740
+r10s_shared_np() { local id=$1 X=${R10_X:-203.0.113.40} P=${R10_P:-31740}
   R9_KEY=r9-${id//_/-}; R9_KX=${R9_KEY}-x; local kn=${R9_KEY}-n
   r9_label "$R9_KX" on b; r9_label "$kn" on b
   r9ka <<EOF
@@ -273,7 +273,7 @@ r9_all() { # the scenario list (restart_no_udp_slice first: it needs a cluster w
   if ! r9_pods; then
     local id; for id in restart_no_udp_slice_down restart_udp_slice_down service_only_change_live endpoint_removed_live endpoint_removed_down \
       service_emptied_live service_emptied_down nodeport_backend_changed_live nodeport_backend_changed_down \
-      r10_shared_np_extip_withdrawn_live r10_np_no_serving_entry_live; do
+      r10_shared_np_extip_withdrawn_live r10_np_no_serving_entry_live r10_local_shared_np_extip_withdrawn_live; do
       r9_record "$id" --setup "backend pods r9-a/b/c not Running with IPs: $(r9k get pods -n "$R9_NS" -o wide 2>&1 | tail -n 3 | tr '\n' ' ')"; r9_emit "$id"; done
     return; fi
   r9log "backends A=$R9_A B=$R9_B C=$R9_C; measured node $R9_NODEIP; $R9_VERSION"
@@ -288,5 +288,7 @@ r9_all() { # the scenario list (restart_no_udp_slice first: it needs a cluster w
   r9_case nodeport_backend_changed down 42160 r9s_np_changed_down r9c_np_changed
   r9_case r10_shared_np_extip_withdrawn live 42180 r10s_shared_np r10c_shared_np
   r9_case r10_np_no_serving_entry live 42200 r10s_np_noserving r10c_np_noserving
+  # r12: the same with the ExternalIP = the measured node's own address (local); kind decides the expected set
+  R10_X=$R9_NODEIP R10_P=31744 r9_case r10_local_shared_np_extip_withdrawn live 42220 r10s_shared_np r10c_shared_np
   r9k delete namespace "$R9_NS" --wait=false >/dev/null 2>&1 || true
 }

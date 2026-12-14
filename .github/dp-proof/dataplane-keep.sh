@@ -72,7 +72,7 @@ declare -A TAG=([r9_restart_udp_slice_down]="[RC16FC-07-R8-2]" [r9_endpoint_remo
   [r9x_extip_port_eq_other_nodeport_live_kept]="[RC16FC-07-R9-1]" [r9x_reject_only_local_vip_serving_nodeport_live_kept]="[RC16FC-07-R9-2]"
   [r56_large_first_sync]="[RC16FC-07-R10-3]" [r56_large_readyz]="[RC16FC-07-R10-3]" [r56_large_stop]="[RC16FC-07-R10-3]"
   [r9_r10_shared_np_extip_withdrawn_live]="[RC16FC-07-R10-1]" [r9_r10_np_no_serving_entry_live]="[RC16FC-07-R10-2]"
-  [r11_nonlocal_extip_last_endpoint_withdrawn_cleared]="[RC16FC-07-R10-1]" [r11_local_extip_withdrawn_nodeport_flow_kept]="[RC16FC-07-R10-1]")
+  [r11_nonlocal_extip_last_endpoint_withdrawn_cleared]="[RC16FC-07-R10-1]" [r9_r10_local_shared_np_extip_withdrawn_live]="[RC16FC-07-R10-1]")
 GUARDS=" r9_restart_no_udp_slice_down r9_service_only_change_live r9_service_emptied_down udp_reject_vip_nodeport_collision udp_disable_reenable_reconciles live_anchor_death_removes agent_fake_runtime_proxy_removes server_stop_runtime_removes rollback_rc16_proxy_off rollback_rc16_proxy_on_after_reboot "
 case_line() { # id PASS|FAIL text; with CASE_INFO set (the superseded r7/r8 semantics) the line is INFO, never counted
   local t="${TAG[$1]:-[parity]}"; [ "${GUARDS/ $1 /}" != "$GUARDS" ] && t="[parity] guard"
@@ -847,8 +847,8 @@ EOF2
     ctlog_stop r11l; flow_stop 40115
     local d x o t; d=$(destroys r11l 40115 $((tw - 2)) "$tend"); read -r x o t < <(answers 40115 r11-l $((tend - 10)) "$tend")
     local why="live flow 40115 -> local ExternalIP $WKIP:$NP7 (= rkdp-r11lnp's NodePort, both -> r11-l); r11-l withdrawn from rkdp-r11lx: DESTROY within $((tend - tw)) s: $d; last 10 s r11-l=$x other=$o none=$t"
-    if [ "$d" -eq 0 ] && [ "$x" -ge 5 ]; then case_line r11_local_extip_withdrawn_nodeport_flow_kept PASS "$why"
-    else case_line r11_local_extip_withdrawn_nodeport_flow_kept FAIL "$why (want the NodePort flow kept: no DESTROY, still answered)"; fi
+    # r12 ruling: kind (upstream cleanup.go) is the expectation; the counted local case is r9_r10_local_shared_np_extip_withdrawn_live
+    case_line r11_local_extip_withdrawn_nodeport_flow_info INFO "live-flow view (expected = kind, see r9_r10_local_shared_np_extip_withdrawn_live): $why"
   fi
   k delete svc -n rkdp rkdp-r11lx rkdp-r11lnp --wait=false >/dev/null 2>&1 || true; k delete pod -n rkdp r11-l --wait=false >/dev/null 2>&1 || true
 }

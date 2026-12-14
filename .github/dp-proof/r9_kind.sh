@@ -74,7 +74,7 @@ r9_sync() { # TEFF = when the API showed the change; the triggered sync may alre
   local w=$(($1 + 10 - $(date +%s))); [ "$w" -gt 3 ] || w=3; sleep "$w"; }
 # shellcheck source=.github/dp-proof/r9_oracle.sh
 . "$HERE/r9_oracle.sh"
-IDS="restart_no_udp_slice_down restart_udp_slice_down service_only_change_live endpoint_removed_live endpoint_removed_down service_emptied_live service_emptied_down nodeport_backend_changed_live nodeport_backend_changed_down r10_shared_np_extip_withdrawn_live r10_np_no_serving_entry_live"
+IDS="restart_no_udp_slice_down restart_udp_slice_down service_only_change_live endpoint_removed_live endpoint_removed_down service_emptied_live service_emptied_down nodeport_backend_changed_live nodeport_backend_changed_down r10_shared_np_extip_withdrawn_live r10_np_no_serving_entry_live r10_local_shared_np_extip_withdrawn_live"
 setup_failed() { local id; log "SETUP FAILED: $*"; for id in $IDS; do r9_record "$id" --setup "kind oracle venue: $*"; r9_emit "$id"; done; exit 0; }
 
 log "[0] pinned downloads"
