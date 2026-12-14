@@ -1,0 +1,45 @@
+# DO NOT LAND (scratch branch only): RC16FA-01 round 3 next-slot preparation micro-bench
+# (crates/rk-wal/tests/suite/prep_bench.rs) on a GitHub-hosted runner's real disk.
+name: rc17 WAL prep bench (scratch)
+
+on:
+  push:
+    branches: ["t3/rc17-wal-prep-bench"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+
+jobs:
+  bench:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - name: Toolchain
+        run: rustup toolchain install 1.100.1 --profile minimal
+      - name: Build the rk-wal suite (release)
+        run: cargo +1.100.1 test --locked --release -p rk-wal --test suite --no-run
+      - name: Disk facts
+        run: |
+          set -x
+          df -h "$PWD"; findmnt -T "$PWD" || true; lsblk -o NAME,SIZE,ROTA,MODEL || true; nproc; free -m
+      - name: Bench (64 MiB segments, 64 KiB records, 3 runs)
+        run: |
+          set -euo pipefail
+          mkdir -p benchdir
+          for i in 1 2 3; do
+            RK_WAL_BENCH=1 RK_WAL_DIR="$PWD/benchdir" cargo +1.100.1 test --locked --release -p rk-wal \
+              --test suite prep_bench -- --nocapture --test-threads=1 2>&1 | grep -E '^PREP_BENCH|test result'
+          done
+      - name: Bench (16 MiB segments, 4 KiB records, 2 runs)
+        run: |
+          set -euo pipefail
+          mkdir -p benchdir
+          for i in 1 2; do
+            RK_WAL_BENCH=1 RK_WAL_DIR="$PWD/benchdir" RK_WAL_BENCH_SEG_MIB=16 RK_WAL_BENCH_REC_KIB=4 \
+              RK_WAL_BENCH_ROTATIONS=6 cargo +1.100.1 test --locked --release -p rk-wal \
+              --test suite prep_bench -- --nocapture --test-threads=1 2>&1 | grep -E '^PREP_BENCH|test result'
+          done
