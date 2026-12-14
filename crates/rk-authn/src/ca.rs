@@ -1814,7 +1814,7 @@ mod tests {
 
     /// What Go 1.27 `x509.ParseCertificateRequest` makes of one subject
     /// attribute value.
-    #[derive(Debug, PartialEq)]
+    #[derive(Debug, PartialEq, Eq)]
     enum GoReads {
         /// Accepted as this string.
         Text(&'static str),
@@ -1824,16 +1824,12 @@ mod tests {
         Refused,
     }
 
-    /// RC16FB-01-I: every attribute value of a request subject (`CN` and `O`
-    /// included) is read as Go 1.27 reads it, case by case as recorded from
-    /// `x509.ParseCertificateRequest` of a request carrying that one
-    /// attribute: create validation refuses exactly the requests Go
-    /// refuses, the signer never parses them, and an accepted one keeps the
-    /// string values and skips the others.
-    #[test]
-    fn rc17_fb01i_request_values_match_go_parse() {
+    /// `(attribute OID, value tag, value, what Go 1.27 makes of it)`, each
+    /// recorded from `x509.ParseCertificateRequest` of a request carrying
+    /// that one attribute.
+    const GO_CASES: &[(&[u8], u8, &[u8], GoReads)] = {
         use GoReads::{Refused, Skipped, Text};
-        let cases: &[(&[u8], u8, &[u8], GoReads)] = &[
+        &[
             (der::OID_ORGANIZATIONAL_UNIT, 0x12, b"78701", Text("78701")),
             (der::OID_POSTAL_CODE, 0x12, b"78701", Text("78701")),
             (der::OID_POSTAL_CODE, 0x12, b"78a01", Refused),
@@ -2052,8 +2048,19 @@ mod tests {
             (der::OID_ORGANIZATION, 0x12, b"42", Text("42")),
             (der::OID_ORGANIZATION, 0x04, b"o", Skipped),
             (der::OID_ORGANIZATION, 0x0c, &[0xff], Refused),
-        ];
-        for (oid, tag, value, want) in cases {
+        ]
+    };
+
+    /// RC16FB-01-I: every attribute value of a request subject (`CN` and `O`
+    /// included) is read as Go 1.27 reads it, case by case as recorded from
+    /// `x509.ParseCertificateRequest` of a request carrying that one
+    /// attribute: create validation refuses exactly the requests Go
+    /// refuses, the signer never parses them, and an accepted one keeps the
+    /// string values and skips the others.
+    #[test]
+    fn rc17_fb01i_request_values_match_go_parse() {
+        use GoReads::{Refused, Text};
+        for (oid, tag, value, want) in GO_CASES {
             let case = format!("oid {oid:02x?} tag 0x{tag:02x} value {value:02x?}");
             let subject = one_attribute_subject(oid, *tag, value);
             let g = crate::csr::generate_csr_with_subject_der(&subject, &[]).unwrap();
