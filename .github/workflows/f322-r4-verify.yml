@@ -30,6 +30,7 @@ jobs:
           - e04f2287ad68bd343040e502e9b51cb82a73aa01
           - 48727848050f80b1c2fd45dfa28b0ba4710b68a8
           - 5d46ea37ca874f09dee411ae458315f5f0e09a59
+          - ee35eedbf8c138a4c94cdd2fb8afc2a2aaf885cd
     steps:
       - uses: actions/checkout@v4
         with:
@@ -56,7 +57,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 5d46ea37ca874f09dee411ae458315f5f0e09a59
+          ref: ee35eedbf8c138a4c94cdd2fb8afc2a2aaf885cd
       - name: swap
         run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
       - uses: dtolnay/rust-toolchain@1.100.1
