@@ -32,6 +32,7 @@ mod agent_join;
 mod export_live;
 mod export_snapshot;
 mod f320_legacy_crd_roundtrip;
+mod f333_format_roundtrip;
 #[path = "../../../rk-raft-store-snapshot/tests/suite/ha_fixture.rs"]
 mod ha_fixture;
 mod ha_save;

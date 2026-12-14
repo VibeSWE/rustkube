@@ -372,3 +372,18 @@ fn f333_r2_defaults_are_format_checked_only_on_admission() {
         "a stored default is kept"
     );
 }
+
+/// F-320 audit2 A2-4: a typed int-or-string union enforces a supported
+/// string format like `type: string` (upstream keeps the format on the
+/// union, `validation.go:261-269`); integers carry no format.
+#[test]
+fn f320_a2_4_typed_union_enforces_string_formats() {
+    let s = CompiledSchema::from_json_str(
+        r#"{"type":"object","properties":{"v":{"type":"string","format":"hostname","x-kubernetes-int-or-string":true}}}"#,
+    )
+    .expect("schema");
+    let v = |x: &str| s.validate(&DynDoc::parse_str(&format!(r#"{{"v":{x}}}"#)).expect("p"));
+    assert!(v(r#""example.com""#).is_empty());
+    assert!(v("7").is_empty());
+    assert_eq!(v(r#""bad host""#).len(), 1, "{:?}", v(r#""bad host""#));
+}
