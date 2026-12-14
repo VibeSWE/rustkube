@@ -4,7 +4,8 @@
 use std::sync::Arc;
 
 use rk_api_apiextensions::{
-    CustomResourceDefinition, CustomResourceDefinitionNames, CustomResourceDefinitionVersion,
+    CustomResourceDefinition, CustomResourceDefinitionNames, CustomResourceDefinitionSpec,
+    CustomResourceDefinitionVersion,
 };
 use rk_api_meta::validation::{BadValue, ErrorList, FieldError, FieldErrorType, FieldPath};
 pub use rk_schema::SchemaAdmission;
@@ -122,6 +123,31 @@ pub struct CompiledCrd {
     /// The `strategy: Webhook` converter (`None` for `strategy: None`, whose
     /// conversion path stays a zero-overhead `apiVersion` rewrite).
     pub conversion: Option<Arc<crate::conversion::WebhookConverter>>,
+    /// [`spec_digest`] of the `spec` this was compiled from (`None` when it
+    /// could not be encoded). A compiled snapshot is reused for a newer
+    /// revision only when this matches too (F-320 audit2 R4-1(b)), so no
+    /// server keeps serving a compilation of other spec bytes than the
+    /// stored ones, even where uid, generation and names did not move.
+    pub input_digest: Option<u128>,
+}
+
+/// A 128-bit digest of a CRD's stored `spec` bytes, the compilation input
+/// beside the uid, generation, served names and conditions that
+/// `refresh_compiled` checks itself. Two keyed SipHash-1-3 runs of the
+/// [`DefaultHasher`](std::hash::DefaultHasher) (fixed keys within one
+/// binary); it is compared in this process only, never stored.
+#[must_use]
+pub fn spec_digest(spec: &CustomResourceDefinitionSpec) -> Option<u128> {
+    use std::hash::{DefaultHasher, Hasher};
+    let mut raw = Vec::with_capacity(1024);
+    rk_wire::encode_json(spec, &mut raw).ok()?;
+    let half = |seed: u8| {
+        let mut h = DefaultHasher::new();
+        h.write_u8(seed);
+        h.write(&raw);
+        h.finish()
+    };
+    Some((u128::from(half(1)) << 64) | u128::from(half(2)))
 }
 
 impl CompiledCrd {
@@ -421,8 +447,12 @@ pub fn compile_version_as(
         errs.push(FieldError::required(&schema_path, "schemas are required"));
         return None;
     };
+    // Compile the values upstream decodes, not their spelling (F-320 audit2
+    // R4-1): two schemas the update path finds unchanged compile alike.
+    let mut decoded = props.clone();
+    crate::semantic::decode_values_like_go(&mut decoded);
     let mut raw = Vec::with_capacity(1024);
-    if let Err(e) = rk_wire::encode_json(props, &mut raw) {
+    if let Err(e) = rk_wire::encode_json(&decoded, &mut raw) {
         errs.push(FieldError::internal(&schema_path, e.to_string()));
         return None;
     }
@@ -652,6 +682,7 @@ pub fn compile_crd(crd: &CustomResourceDefinition) -> Result<CompiledCrd, ErrorL
             crate::conversion::converter_of(&crd.metadata.name, &c.strategy, c.webhook.as_deref())
                 .map(Arc::new)
         }),
+        input_digest: spec_digest(&crd.spec),
     })
 }
 

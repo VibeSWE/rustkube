@@ -709,6 +709,8 @@ where
     R: RbacSnapshotSource,
     F: FnOnce(&St) -> R,
 {
+    // The CRD controller's operational warnings (a stored CRD not served).
+    rk_apiserver::set_warn_sink(crate::log::warn::<String>);
     let owns_runtime = config.tears_down_pods_on_stop();
     let disable_agent = config.disable_agent;
 

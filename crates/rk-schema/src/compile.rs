@@ -346,7 +346,14 @@ pub enum SchemaAdmission {
     #[default]
     Strict,
     /// A persisted schema: load, refresh, an update leaving this version's
-    /// schema unchanged, and both migration directions.
+    /// schema unchanged, and both migration directions. Its `default` values
+    /// are not validated against the schema: upstream validates defaults
+    /// only in the CRD strategy (create, and an update that changes the
+    /// schema), never when it loads a stored CRD, so a default a later
+    /// release reads differently (an integer above `i64::MAX`, now the
+    /// `float64` upstream decodes, F-320 audit2 R4-1) never withdraws a
+    /// served CRD. A custom resource that gets such a default is then
+    /// refused by value validation, as upstream refuses it.
     Stored,
 }
 
@@ -462,9 +469,11 @@ impl CompiledSchema {
         )?;
         builder.schema.root = root;
 
-        // Validate every schema `default` against its own compiled subtree after arena assembly.
+        // Validate every schema `default` against its own compiled subtree after arena assembly
+        // (on admission only: see [`SchemaAdmission::Stored`]).
         let checks = std::mem::take(&mut builder.default_checks);
-        for (node_id, default_idx, path) in checks {
+        let stored = builder.stored;
+        for (node_id, default_idx, path) in checks.into_iter().filter(|_| !stored) {
             builder
                 .schema
                 .validate_compiled_default(node_id, default_idx, &path)?;
