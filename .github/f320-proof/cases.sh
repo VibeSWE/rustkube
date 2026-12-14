@@ -20,6 +20,10 @@
 #   legacy_relabel_put_ok_default_change_refused (r3) rc16-stored legacy CRD with spaced/reordered sibling defaults:
 #                         relabel-only PUT 200, a real default change 422
 #   nested_allof_metadata_refused (r3) nested allOf with properties.metadata: create and a v2-adding PUT both 422
+#   legacy_bigint_default_change_refused (r4, audit R3-1) rc16-stored legacy CRD with array default
+#                         [9007199254740992]; a PUT to [9007199254740993] (equal as f64, distinct int64) is 422 and
+#                         the stored default stays ...992 (K3s view: k3s_upstream_bigint_default_distinct_info)
+#   legacy_relabel_keeps_generation_info (r4, audit R3-2, nonblocking) the r3 relabel-only PUT keeps generation
 #   *_info                reported only
 # Redirects stay the runner user's files on purpose (results are uploaded without sudo):
 # shellcheck disable=SC2024
@@ -143,6 +147,17 @@ if start_srv "$B16" "$W/c2" c2-rc16; then
 EOF
   if k create -f "$O/c2-leg.json" >"$O/c2-leg-create.txt" 2>&1 && wait_established f320legs.f320.example.com; then LEG=1; log "rc16 created the legacy CRD with sibling defaults"
   else LEG=0; log "rc16 refused the legacy CRD: $(tr '\n' ' ' <"$O/c2-leg-create.txt" | cut -c1-200)"; fi
+  # r4 (audit R3-1): a second legacy CRD (same refused p) whose integer array default is 2^53
+  cat >"$O/c2-big.json" <<'EOF'
+{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition","metadata":{"name":"f320bigs.f320.example.com"},
+ "spec":{"group":"f320.example.com","scope":"Namespaced","names":{"plural":"f320bigs","singular":"f320big","kind":"F320Big","listKind":"F320BigList"},
+  "versions":[{"name":"v1","served":true,"storage":true,"schema":{"openAPIV3Schema":{"type":"object","properties":{
+   "spec":{"type":"object","properties":{
+     "p": {"x-kubernetes-int-or-string": true, "anyOf": [{"type": "string"}, {"type": "integer"}]},
+     "q": {"type": "array", "items": {"type": "integer"}, "default": [9007199254740992]}}}}}}}]}}
+EOF
+  if k create -f "$O/c2-big.json" >"$O/c2-big-create.txt" 2>&1 && wait_established f320bigs.f320.example.com; then BIG=1; log "rc16 created the legacy CRD with a 2^53 default"
+  else BIG=0; log "rc16 refused the 2^53 legacy CRD: $(tr '\n' ' ' <"$O/c2-big-create.txt" | cut -c1-200)"; fi
   k get crd -o name >"$O/c2-crds-before.txt" 2>&1
   stop_srv; clean=$?
   [ $clean -eq 0 ] || log "rc16 stop was not clean"
@@ -238,6 +253,27 @@ EOF
     if [ $r1 = 0 ] && [ "$lab" = 1 ] && [ $r2 != 0 ] && grep -qiE 'invalid|unprocessable|422' <<<"$o2" && [ "$qd" = "[1,2]" ]; then case_line legacy_relabel_put_ok_default_change_refused PASS "$why"
     else case_line legacy_relabel_put_ok_default_change_refused FAIL "$why (want relabel 200, default change 422 with [1,2] kept)"; fi
   else case_line legacy_relabel_put_ok_default_change_refused FAIL "setup: rc16 legacy CRD missing (LEG=${LEG:-0}) or server did not boot"; fi
+  # r4 (audit R3-2, nonblocking, INFO): the relabel-only PUT keeps metadata.generation
+  if [ "${LEG:-0}" = 1 ] && [ $booted = 1 ]; then
+    g1=$(jq -r '.metadata.generation // "-"' "$O/c2-leg-get.json" 2>/dev/null); g2=$(jq -r '.metadata.generation // "-"' "$O/c2-leg-get2.json" 2>/dev/null)
+    if [ "$g1" != - ] && [ "$g1" = "$g2" ]; then case_line legacy_relabel_keeps_generation_info PASS "generation $g1 -> $g2 across the relabel-only PUT"
+    else case_line legacy_relabel_keeps_generation_info FAIL "generation $g1 -> $g2 across the relabel-only PUT (upstream keeps it)"; fi
+  fi
+  # r4 (audit R3-1): legacy CRD default [9007199254740992] -> [9007199254740993]: the same f64, different int64. The
+  # numbers are edited and read with python (exact ints), never jq.
+  bigq() { python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps(d["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]["q"].get("default"), separators=(",", ":")))'; }
+  if [ "${BIG:-0}" = 1 ] && [ $booted = 1 ]; then
+    k get crd f320bigs.f320.example.com -o json >"$O/c2-big-get.json" 2>&1
+    q0=$(bigq <"$O/c2-big-get.json" 2>&1)
+    python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); d["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]["q"]["default"]=[9007199254740993]; json.dump(d, open(sys.argv[2], "w"))' \
+      "$O/c2-big-get.json" "$O/c2-big-put.json"
+    grep -q '9007199254740993' "$O/c2-big-put.json" || log "r4 setup: the PUT body lost the ...993 literal"
+    rb=0; ob=$(k replace -f "$O/c2-big-put.json" 2>&1) || rb=$?
+    q1=$(k get crd f320bigs.f320.example.com -o json 2>/dev/null | bigq 2>&1)
+    why="stored default before $q0; PUT [9007199254740993] rc=$rb ($(tr '\n' ' ' <<<"$ob" | cut -c1-140)); stored after $q1"
+    if [ $rb != 0 ] && grep -qiE 'invalid|unprocessable|422' <<<"$ob" && [ "$q1" = "[9007199254740992]" ]; then case_line legacy_bigint_default_change_refused PASS "$why"
+    else case_line legacy_bigint_default_change_refused FAIL "$why (want 422 with [9007199254740992] kept)"; fi
+  else case_line legacy_bigint_default_change_refused FAIL "setup: rc16 2^53 legacy CRD missing (BIG=${BIG:-0}) or server did not boot"; fi
   # r3 (b): a nested allOf branch with properties.metadata, on create and on a changed-version PUT: 422, nothing persisted
   NESTMETA='{"type":"object","properties":{"spec":{"type":"object"}},"allOf":[{"allOf":[{"properties":{"metadata":{"properties":{"name":{"type":"string","maxLength":10}}}}}]}]}'
   if [ $booted = 1 ]; then
@@ -294,6 +330,23 @@ done
 if out=$(crd_json f320celallofs F320Celallof '{"type":"integer","allOf":[{"x-kubernetes-validations":[{"rule":"self > 0","message":"positive"}]}]}' | kk create -f - 2>&1); then
   case_line k3s_upstream_celallof_info FAIL "K3s v1.37.3 ACCEPTED CEL inside allOf"; kk delete crd f320celallofs.f320.example.com >/dev/null 2>&1
 else case_line k3s_upstream_celallof_info PASS "K3s v1.37.3 refuses CEL inside allOf too: $(echo "$out" | tr '\n' ' ' | cut -c1-140)"; fi
+# r4 (K3s view of audit R3-1): upstream keeps 2^53 and 2^53+1 distinct in a (valid) CRD default: a PUT ...992 -> ...993
+# is a real change (200) and reads back exactly ...993. The legacy (invalid) shape cannot be created upstream.
+kbigq() { python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(json.dumps(d["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]["q"].get("default"), separators=(",", ":")))'; }
+sed 's/"x-kubernetes-int-or-string": true, "anyOf": \[{"type": "string"}, {"type": "integer"}\]/"x-kubernetes-int-or-string": true/' "$O/c2-big.json" >"$O/k3s-big.json"
+if kk create -f "$O/k3s-big.json" >"$O/k3s-big.txt" 2>&1; then
+  for _ in $(seq 1 30); do [ "$(kk get crd f320bigs.f320.example.com -o 'jsonpath={.status.conditions[?(@.type=="Established")].status}' 2>/dev/null)" = True ] && break; sleep 1; done
+  kk get crd f320bigs.f320.example.com -o json >"$O/k3s-big-get.json" 2>&1
+  kq0=$(kbigq <"$O/k3s-big-get.json" 2>&1)
+  python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); d["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]["q"]["default"]=[9007199254740993]; json.dump(d, open(sys.argv[2], "w"))' \
+    "$O/k3s-big-get.json" "$O/k3s-big-put.json"
+  kr=0; ko=$(kk replace -f "$O/k3s-big-put.json" 2>&1) || kr=$?
+  kq1=$(kk get crd f320bigs.f320.example.com -o json 2>/dev/null | kbigq 2>&1)
+  if [ $kr = 0 ] && [ "$kq0" = "[9007199254740992]" ] && [ "$kq1" = "[9007199254740993]" ]; then
+    case_line k3s_upstream_bigint_default_distinct_info PASS "K3s v1.37.3: default $kq0 -> PUT [9007199254740993] rc=0 -> stored $kq1 (distinct int64 values)"
+  else case_line k3s_upstream_bigint_default_distinct_info FAIL "K3s v1.37.3: default $kq0 -> PUT rc=$kr ($(tr '\n' ' ' <<<"$ko" | cut -c1-120)) -> stored $kq1"; fi
+  kk delete crd f320bigs.f320.example.com >/dev/null 2>&1
+else case_line k3s_upstream_bigint_default_distinct_info FAIL "K3s refused the valid 2^53 CRD: $(tr '\n' ' ' <"$O/k3s-big.txt" | cut -c1-140)"; fi
 sleep 3   # let kine flush
 sudo kill -TERM "$(cat "$W/k3s.pid")"; for _ in $(seq 1 60); do sudo kill -0 "$(cat "$W/k3s.pid")" 2>/dev/null || break; sleep 1; done
 DB=$KD/server/db/state.db
