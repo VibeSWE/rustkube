@@ -1,7 +1,9 @@
 //! Executes an uninstall plan, best effort: every step runs (a failure is
 //! recorded and the next step still runs), and the caller rescans after.
 //! F-324 U5: every path is acted on through [`Handles`] (removals, cgroup
-//! control files and walks, unmounts, CNI journals), never by name.
+//! control files and walks, unmounts, CNI journals), never by name; R8
+//! (r9): every destructive step through [`Handles::act_pinned`] on the
+//! target the plan pinned ([`Handles::pin_plan`]).
 
 use std::io::Write;
 use std::os::fd::{AsFd as _, BorrowedFd};
@@ -16,7 +18,7 @@ use rustkube_server_single::pod_overlay::{REPLY_TABLE, is_owned_device};
 
 use rk_proxy::rk_proxy_nft::UdpStaleFilter;
 
-use super::handles::{self, Handles};
+use super::handles::{self, Handles, Op, Pinned, Pins};
 use super::{CNI_NETWORK, CniAttachment, HostportRules, Layout, OWNED_ROUTE_PROTOCOL, Step, scan};
 
 /// `SIGTERM` → `SIGKILL` grace for stray `rustkube` processes (a server
@@ -53,18 +55,29 @@ pub fn stop(
 
 /// Runs `steps` in order through `handles`; one result per step. Progress
 /// goes to `err` unless `quiet`. [`crate::testhook`] point `u5-plan-act`
-/// comes first: the plan is complete, nothing has acted yet. A CNI `DEL`
-/// whose journal changed provenance since the scan is dropped
-/// ([`handles::PROVENANCE`]), and so is the deletion of every link only
-/// such a journal names.
+/// comes first: the plan is complete and pinned (`pins`, from
+/// [`Handles::pin_plan`]), nothing has acted yet. A step whose target
+/// could not be pinned is skipped; every destructive step acts through
+/// [`Handles::act_pinned`]. R8-4: a link deletion (justified only by the
+/// CNI records that name it) runs only after one of those records' `DEL`
+/// succeeded; any `DEL` error drops it.
 pub fn execute(
     handles: &Handles,
+    pins: &Pins,
     layout: &Layout,
     steps: &[Step],
     err: &mut dyn Write,
     quiet: bool,
 ) -> Vec<Result<(), String>> {
-    execute_on(handles, layout, steps, err, quiet, &mut HostNftCleanup)
+    execute_on(
+        handles,
+        pins,
+        layout,
+        steps,
+        err,
+        quiet,
+        &mut HostNftCleanup,
+    )
 }
 
 /// [`execute`] with the nf_tables / conntrack side of the
@@ -77,11 +90,20 @@ pub fn execute_with(
     quiet: bool,
     nft: &mut dyn NftCleanup,
 ) -> Vec<Result<(), String>> {
-    execute_on(&Handles::default(), layout, steps, err, quiet, nft)
+    execute_on(
+        &Handles::default(),
+        &Pins::default(),
+        layout,
+        steps,
+        err,
+        quiet,
+        nft,
+    )
 }
 
 fn execute_on(
     handles: &Handles,
+    pins: &Pins,
     layout: &Layout,
     steps: &[Step],
     err: &mut dyn Write,
@@ -89,31 +111,24 @@ fn execute_on(
     nft: &mut dyn NftCleanup,
 ) -> Vec<Result<(), String>> {
     crate::testhook::point("u5-plan-act");
-    let (mut dropped, mut named): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    let mut deleted: Vec<String> = Vec::new();
     let mut results = Vec::with_capacity(steps.len());
-    for st in steps {
+    for (i, st) in steps.iter().enumerate() {
         if !quiet {
             drop(writeln!(err, "{} {}", st.action(), st.target()));
         }
-        let r = match st {
-            Step::CniDel(a) => {
-                let r = handles
-                    .journal_now(&a.state_dir)
-                    .and_then(|dir| cni_del(&dir, a));
-                if r.as_ref()
-                    .is_err_and(|e| e.starts_with(handles::PROVENANCE))
-                {
-                    dropped.extend(a.host_ifaces.iter().cloned());
-                } else {
-                    named.extend(a.host_ifaces.iter().cloned());
-                }
-                r
-            }
-            Step::DeleteLink(l) if dropped.contains(l) && !named.contains(l) => Err(format!(
-                "skipped: {l} is named only by a CNI journal that changed since the scan"
+        let r = match (st, pins.get(i)) {
+            (_, Some(Err(why))) if why.starts_with("skipped:") => Err(why.clone()),
+            (_, Some(Err(why))) => Err(format!("skipped: {why}")),
+            (Step::DeleteLink(l), _) if !deleted.contains(l) => Err(format!(
+                "skipped: {l} is named only by CNI records whose DEL did not succeed"
             )),
-            _ => run_step(handles, layout, st, nft),
+            (st, Some(Ok(pin))) => act(handles, layout, st, pin, nft),
+            (st, None) => run_step(layout, st, nft),
         };
+        if let (Step::CniDel(a), Ok(())) = (st, &r) {
+            deleted.extend(a.host_ifaces.iter().cloned());
+        }
         results.push(r);
     }
     results
@@ -174,28 +189,37 @@ impl NftCleanup for HostNftCleanup {
     }
 }
 
-fn run_step(
+/// A pinned step, through [`Handles::act_pinned`].
+fn act(
     handles: &Handles,
     layout: &Layout,
     st: &Step,
+    pin: &Pinned,
     nft: &mut dyn NftCleanup,
 ) -> Result<(), String> {
+    match st {
+        Step::RemoveTree(_) => handles.act_pinned(pin, Op::RemoveTree),
+        Step::RemoveFile(_) => handles.act_pinned(pin, Op::Unlink),
+        Step::RemoveCgroup(_) => handles.act_pinned(pin, Op::Rmdir(Duration::from_secs(5))),
+        Step::KillCgroup(cg) => handles.act_pinned(pin, Op::InDir(&|fd| kill_cgroup(fd, cg))),
+        Step::Unmount(_) => handles.act_pinned(pin, Op::Detach),
+        Step::CniDel(a) => handles.act_pinned(pin, Op::CniDel(&|dir| cni_del(dir, a))),
+        Step::DeleteLink(_) => handles.act_pinned(pin, Op::DeleteLink),
+        other => run_step(layout, other, nft),
+    }
+}
+
+/// A step that acts on no path (units, processes, rules, routes, tables).
+fn run_step(layout: &Layout, st: &Step, nft: &mut dyn NftCleanup) -> Result<(), String> {
     match st {
         Step::StopUnit(u) => systemctl(&["stop", u]),
         Step::DisableUnit(u) => systemctl(&["disable", "--quiet", u]),
         Step::DaemonReload => systemctl(&["daemon-reload"]),
         Step::StopProcesses { exe, .. } => stop_processes(exe, &layout.spared_cgroups()),
-        Step::KillCgroup(cg) => kill_cgroup(handles, cg),
-        Step::CniDel(a) => handles
-            .journal_now(&a.state_dir)
-            .and_then(|d| cni_del(&d, a)),
         Step::DeleteHostportRules(h) => delete_hostport(h),
         Step::DeleteForwardAccept(tool) => {
             rustkube_server_single::forward_accept::remove(tool).map(|_| ())
         }
-        Step::Unmount(m) => handles.unmount(m),
-        Step::RemoveCgroup(c) => handles.rmdir(c, Duration::from_secs(5)),
-        Step::DeleteLink(l) => delete_link(l),
         Step::DeleteRoute { dst, prefix } => {
             rk_cni::host_routes::delete_ipv4_owned_route(*dst, *prefix, OWNED_ROUTE_PROTOCOL)
                 .map_err(|e| format!("delete route {dst}/{prefix}: {e}"))
@@ -216,8 +240,13 @@ fn run_step(
                 nft.delete_table(family, name)
             }
         }
-        Step::RemoveTree(t) => handles.remove_tree(t),
-        Step::RemoveFile(f) => handles.remove_file(f),
+        Step::KillCgroup(p)
+        | Step::Unmount(p)
+        | Step::RemoveCgroup(p)
+        | Step::RemoveTree(p)
+        | Step::RemoveFile(p) => Err(format!("skipped: {} was not pinned", p.display())),
+        Step::CniDel(a) => Err(format!("skipped: {} was not pinned", a.state_dir.display())),
+        Step::DeleteLink(l) => Err(format!("skipped: {l} was not pinned")),
     }
 }
 
@@ -320,19 +349,18 @@ fn subtree_pids(cg: BorrowedFd<'_>, at: &Path, out: &mut Vec<u32>) {
     }
 }
 
-fn kill_cgroup(handles: &Handles, cg: &Path) -> Result<(), String> {
-    let Some(fd) = handles.dir(cg)? else {
-        return Ok(());
-    };
+/// Kills cgroup `cg` (the pinned, verified directory `fd`) and waits until
+/// it is empty.
+fn kill_cgroup(fd: BorrowedFd<'_>, cg: &Path) -> Result<(), String> {
     let deadline = Instant::now() + CGROUP_DRAIN;
     loop {
-        if populated(fd.as_fd()) == Some(false) {
+        if populated(fd) == Some(false) {
             return Ok(());
         }
-        if !handles::write_in(fd.as_fd(), "cgroup.kill", b"1", cg)? {
+        if !handles::write_in(fd, "cgroup.kill", b"1", cg)? {
             // Kernels before 5.14: SIGKILL every member, repeatedly (forks).
             let mut pids = Vec::new();
-            subtree_pids(fd.as_fd(), cg, &mut pids);
+            subtree_pids(fd, cg, &mut pids);
             signal_all(&pids, Signal::KILL);
         }
         if Instant::now() >= deadline {
@@ -343,27 +371,46 @@ fn kill_cgroup(handles: &Handles, cg: &Path) -> Result<(), String> {
 }
 
 /// The `DEL` of `a` from its journal, read through `dir` (the journal dir
-/// the scan read, [`Handles::journal_now`]; `/proc/self/fd/<n>`, held
-/// until the `DEL` is done). An entry that names other host interfaces
-/// than the scan saw is a [`handles::PROVENANCE`] change.
-fn cni_del(dir: &std::os::fd::OwnedFd, a: &CniAttachment) -> Result<(), String> {
-    let through = handles::fd_path(dir.as_fd());
+/// the scan read, verified with its pinned records by
+/// [`Handles::act_pinned`]; `/proc/self/fd/<n>`, held until the `DEL` is
+/// done; rk-cni opens every record as one component without symlinks or
+/// mount crossings, R8-4). Fail-closed: a record that cannot be loaded, or
+/// none at all, is an error (no `DEL`), and so is an entry that names other
+/// host interfaces than the scan saw ([`handles::PROVENANCE`]).
+fn cni_del(dir: BorrowedFd<'_>, a: &CniAttachment) -> Result<(), String> {
+    let through = handles::fd_path(dir);
     let journal = rk_cni::ResultJournal::new(&through);
-    let key = (
+    let (n, c, i) = (
         a.network.as_str(),
         a.container_id.as_str(),
         a.ifname.as_str(),
     );
-    let entry = [
-        journal.load_deleting(key.0, key.1, key.2),
-        journal.load_committed(key.0, key.1, key.2),
-        journal.load_pending(key.0, key.1, key.2),
-    ]
-    .into_iter()
-    .find_map(|r| r.ok().flatten());
+    let loads: [&dyn Fn() -> Result<Option<rk_cni::JournalEntry>, rk_cni::CniError>; 3] = [
+        &|| journal.load_deleting(n, c, i),
+        &|| journal.load_committed(n, c, i),
+        &|| journal.load_pending(n, c, i),
+    ];
+    let mut entry = None;
+    for load in loads {
+        match load() {
+            Ok(Some(e)) => {
+                entry = Some(e);
+                break;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return Err(format!(
+                    "skipped: CNI record of {c} in {}: {e}: no CNI DEL",
+                    a.state_dir.display()
+                ));
+            }
+        }
+    }
     let Some(entry) = entry else {
-        // Already torn down (e.g. by the server's own shutdown).
-        return Ok(());
+        return Err(format!(
+            "skipped: the CNI record of {c} in {} is gone since the plan: no CNI DEL",
+            a.state_dir.display()
+        ));
     };
     if entry.result.is_some() && scan::host_ifaces(&entry) != a.host_ifaces {
         return Err(format!(
@@ -399,13 +446,6 @@ fn cni_del(dir: &std::os::fd::OwnedFd, a: &CniAttachment) -> Result<(), String> 
     };
     rt.del(&entry.config_list, &att)
         .map_err(|e| format!("CNI DEL: {e}"))
-}
-
-fn delete_link(l: &str) -> Result<(), String> {
-    if !Path::new("/sys/class/net").join(l).exists() {
-        return Ok(());
-    }
-    run_tool("ip", &["link", "delete", "dev", l])
 }
 
 /// Deletes the hostport rules of [`CNI_NETWORK`] still present in `h`'s
@@ -517,12 +557,30 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
         let h = Handles::open(&[tmp.path().to_path_buf()], &mountinfo).unwrap();
-        h.remove_file(&tmp.path().join("nope")).unwrap();
-        h.rmdir(&tmp.path().join("nope"), Duration::ZERO).unwrap();
-        kill_cgroup(&h, &tmp.path().join("nope")).unwrap();
-        delete_link("rk-no-such-link0").unwrap();
-        // An attachment whose journal entry is already gone was torn down
-        // already.
+        let nope = tmp.path().join("nope");
+        let steps = [
+            Step::RemoveFile(nope.clone()),
+            Step::RemoveCgroup(nope.clone()),
+            Step::KillCgroup(nope),
+        ];
+        let pins = h.pin_plan(&Layout::default(), &steps, &mountinfo);
+        let r = execute(
+            &h,
+            &pins,
+            &Layout::default(),
+            &steps,
+            &mut Vec::<u8>::new(),
+            true,
+        );
+        assert_eq!(r, [Ok(()), Ok(()), Ok(())]);
+        // A link absent at plan has nothing to delete.
+        let link = [Step::DeleteLink("rk-no-such-link0".to_owned())];
+        let pins = h.pin_plan(&Layout::default(), &link, &mountinfo);
+        let Some(Ok(pin)) = pins.get(0) else {
+            panic!("the absent link was not pinned");
+        };
+        assert_eq!(h.act_pinned(pin, Op::DeleteLink), Ok(()));
+        // R8-4: an attachment without a record is fail-closed: no DEL.
         let a = CniAttachment {
             state_dir: tmp.path().to_path_buf(),
             network: "rustkube".to_owned(),
@@ -531,7 +589,8 @@ mod tests {
             host_ifaces: vec![],
         };
         let dir = h.journal_for_scan(tmp.path()).unwrap().unwrap();
-        cni_del(&dir, &a).unwrap();
+        let e = cni_del(dir.as_fd(), &a).unwrap_err();
+        assert!(e.contains("is gone"), "{e}");
         let fd = h.dir(tmp.path()).unwrap().unwrap();
         assert_eq!(populated(fd.as_fd()), None);
     }
