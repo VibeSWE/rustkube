@@ -1,0 +1,350 @@
+#!/usr/bin/env bash
+# F-329 release proof (coordinator 2026-12-14): kube-apiserver (so K3s) stores every CRD as apiextensions.k8s.io/v1beta1
+# JSON; import must convert them to v1 strictly (NO --skip-rejects), serve them and their CRs unchanged, refuse a legacy
+# preserveUnknownFields=true CRD as a mandatory reject by name, and export them back so a K3s cluster-reset restore
+# serves the same CRDs and CRs.
+#   f329.sh <bin-dir> <out-dir>      (as root, on ONE GitHub-hosted runner; never a homelab)
+# Venue: single-node K3s (embedded etcd, agent on, traefik ON so its CRD chart installs the gateway API CRDs) with its
+# stock CRDs (addons, helmcharts, helmchartconfigs, etcdsnapshotfiles, gateway API) plus widgets.f329.example.com and CRs
+# of each (a HelmChartConfig, a GatewayClass + Gateway, 3 Widgets, ETCDSnapshotFiles from a seed snapshot).
+# Source lists are recorded through the K3s API just before the pre-cutover snapshot.
+# Cases:
+#   f329_import_strict_zero_crd_rejects   migrate import-snapshot WITHOUT --skip-rejects exits 0 with 0 CRD rejects
+#   f329_crd_cr_counts_equal              served by RustKube: the same CRD names, and per CRD the same CR count
+#   f329_preserve_unknown_fields_mandatory_reject
+#                                         legacies.f329.example.com with spec.preserveUnknownFields=true written straight
+#                                         into K3s's etcd (etcdctl put of the stored v1beta1 JSON; K3s's v1 API refuses
+#                                         it), snapshotted on its own: --precheck lists exactly that CRD as a MANDATORY
+#                                         reject naming preserveUnknownFields, and --skip-rejects cannot override it
+#   f329_served_kubectl_get               kubectl get on RustKube for addons, helmcharts, helmchartconfigs,
+#                                         etcdsnapshotfiles, every gateway CRD and widgets: same sorted names as K3s,
+#                                         every CR's spec equal (canonical JSON sha256)
+#   f329_export_k3s_restore_roundtrip     ctl snapshot save -> migrate export-snapshot -> verify-export -> K3s
+#                                         --cluster-reset-restore-path -> K3s serves the same CRDs, CR names and specs
+#                                         (etcdsnapshotfiles may gain entries: K3s reconciles them with the files on disk)
+#   f329_rejects_reported_info            INFO: every reject the strict import reported (NEG: the rc16 CRD rejects)
+# Exit 0 once cases are written (FAIL lines are the verdict), 4 on a setup failure.
+set -euo pipefail
+B=$1; O=$2
+HERE=$(cd "$(dirname "$0")" && pwd)
+# shellcheck source=.github/f329-proof/params.env
+. "$HERE/params.env"
+mkdir -p "$O"; : >"$O/cases.txt"
+W=/var/lib/rk-f329w; rm -rf "${W:?}" /var/lib/rancher/k3s; mkdir -p "$W"; chmod 0700 "$W"
+K3S=/usr/local/bin/k3s; K3S_DATA=/var/lib/rancher/k3s; K3S_KC=$W/k3s.yaml; RK_DATA=$W/rk; RK_KC=$RK_DATA/admin.kubeconfig
+NODE=$(hostname); NS=f329
+K3S_COMMON=(--data-dir "$K3S_DATA" --disable "servicelb,metrics-server" --node-name "$NODE")
+log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/f329.log"; }
+case_line() { echo "CASE $1 $2 ${*:3}" | tee -a "$O/cases.txt"; }
+note() { echo "NOTE $*" | tee -a "$O/cases.txt"; }
+die() { log "SETUP FAILED: $*"; exit 4; }
+K3S_PID=; RK_PID=
+cleanup() { rc=$?
+  [ -n "$RK_PID" ] && kill "$RK_PID" 2>/dev/null; [ -n "$K3S_PID" ] && kill "$K3S_PID" 2>/dev/null; wait 2>/dev/null; exit $rc; }
+trap cleanup EXIT
+kc() { "$K3S" kubectl --kubeconfig "$1" --request-timeout=30s "${@:2}"; }
+wait_api() { # kubeconfig label pid
+  for _ in $(seq 1 300); do
+    kill -0 "$3" 2>/dev/null || { log "$2 exited"; return 1; }
+    [ -s "$1" ] && kc "$1" get --raw=/readyz >/dev/null 2>&1 && kc "$1" get ns default >/dev/null 2>&1 && return 0
+    sleep 1
+  done; log "$2 never ready"; return 1; }
+wait_node() { for _ in $(seq 1 300); do [ "$(kc "$1" get node "$NODE" -o 'jsonpath={.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null || true)" = True ] && return 0; sleep 1; done; log "node $NODE never Ready"; return 1; }
+stop_k3s() { [ -n "$K3S_PID" ] && { kill "$K3S_PID" 2>/dev/null; wait "$K3S_PID" 2>/dev/null || true; }; K3S_PID=
+  pkill -x containerd-shim 2>/dev/null || true; sleep 3; ip link del cni0 2>/dev/null || true; ip link del flannel.1 2>/dev/null || true; }
+crdnames() { python3 -I -c 'import json, sys
+try: print("\n".join(sorted(i["metadata"]["name"] for i in json.load(open(sys.argv[1]))["items"])))
+except (OSError, ValueError, KeyError, TypeError): pass' "$1"; }
+state_dump() { # kubeconfig dir [crd-list-file]: crds.json + cr-<crd>.json for every CRD (the given list, else its own)
+  local kcf=$1 d=$2 c; mkdir -p "$d"
+  kc "$kcf" get crd -o json >"$d/crds.json" 2>"$d/crds.err" || true
+  if [ -n "${3:-}" ]; then cp "$3" "$d/queried.txt"; else crdnames "$d/crds.json" >"$d/queried.txt"; fi
+  while read -r c; do [ -n "$c" ] || continue
+    kc "$kcf" get "$c" -A -o json >"$d/cr-$c.json" 2>"$d/cr-$c.err" || true
+  done <"$d/queried.txt"; }
+cmpstate() { # src-dir other-dir crd-regex extra-ok-regex -> JSON {crds_equal, missing_crds, extra_crds, per: {crd: {...}}}
+  python3 -I - "$@" <<'PY'
+import hashlib, json, re, sys
+src, oth, sel, extra_ok = sys.argv[1], sys.argv[2], re.compile(sys.argv[3]), re.compile(sys.argv[4])
+def crds(d):
+    try: return {i["metadata"]["name"] for i in json.load(open(f"{d}/crds.json"))["items"]}
+    except (OSError, ValueError, KeyError, TypeError): return set()
+def items(d, c):
+    try: its = json.load(open(f"{d}/cr-{c}.json"))["items"]
+    except (OSError, ValueError, KeyError, TypeError):
+        try: err = " ".join(open(f"{d}/cr-{c}.err").read().split())[:120]
+        except OSError: err = "no list"
+        return None, err
+    out = {}
+    for o in its:
+        m = o.get("metadata", {})
+        body = o["spec"] if "spec" in o else {k: v for k, v in o.items() if k not in ("metadata", "status", "apiVersion", "kind")}
+        out[f"{m.get('namespace', '')}/{m.get('name')}"] = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(",", ":")).encode()).hexdigest()[:12]
+    return out, ""
+s, t = crds(src), crds(oth)
+res = {"src_crds": len(s), "other_crds": len(t), "missing_crds": sorted(s - t), "extra_crds": sorted(t - s), "per": {}}
+for c in sorted(s):
+    if not sel.search(c): continue
+    a, ea = items(src, c); b, eb = items(oth, c)
+    if a is None: res["per"][c] = {"error": "source list: " + ea}; continue
+    if b is None: res["per"][c] = {"src": len(a), "error": eb}; continue
+    common = set(a) & set(b)
+    res["per"][c] = {"src": len(a), "other": len(b), "missing": sorted(set(a) - set(b))[:5], "extra": sorted(set(b) - set(a))[:5],
+                     "extra_ok": bool(extra_ok.search(c)), "spec_diff": sorted(k for k in common if a[k] != b[k])[:5],
+                     "first": (sorted(common)[0] + "=" + a[sorted(common)[0]]) if common else ""}
+print(json.dumps(res, sort_keys=True))
+PY
+}
+# per-CRD verdict over a cmpstate JSON: mode counts (names may differ, counts equal) | names (names + specs equal)
+verdict() { python3 -I - "$1" "$2" <<'PY'
+import json, sys
+r, mode = json.loads(sys.argv[1]), sys.argv[2]
+bad, parts = [], []
+if r["missing_crds"]: bad.append("missing CRDs " + ",".join(r["missing_crds"]))
+if mode == "counts" and r["extra_crds"]: bad.append("extra CRDs " + ",".join(r["extra_crds"]))
+for c, p in sorted(r["per"].items()):
+    short = c.split(".")[0] + "." + c.split(".")[1] if c.count(".") >= 2 else c
+    if "error" in p: bad.append(f"{short}: {p['error']}"); continue
+    if mode == "counts":
+        ok = p["src"] == p["other"]
+    else:
+        ok = not p["missing"] and not p["spec_diff"] and (not p["extra"] or p["extra_ok"])
+    parts.append(f"{short} {p['src']}/{p['other']}" + ("" if ok else f" missing={p['missing']} extra={p['extra']} spec_diff={p['spec_diff']}"))
+    if not ok: bad.append(short)
+print(("OK" if not bad else "BAD " + "; ".join(bad)[:400]) + " | CRDs " + f"{r['src_crds']}/{r['other_crds']}: " + "; ".join(parts)[:900])
+PY
+}
+lastjson() { python3 -I -c 'import json, sys
+t = open(sys.argv[1]).read()
+for i in [i for i, ch in enumerate(t) if ch == "{"]:
+    try: d, _ = json.JSONDecoder().raw_decode(t[i:]); print(json.dumps(d)); sys.exit()
+    except ValueError: continue
+print("{}")' "$1"; }
+rej() { # import JSON -> "<n rejects> <n CRD rejects> <crds> <converted> | <crd rejects…>"
+  python3 -I -c 'import json, sys
+d = json.loads(sys.argv[1]); r = d.get("rejects") or []
+c = [x for x in r if "customresourcedefinitions/" in x.get("key", "")]
+print(len(r), len(c), d.get("crds", "?"), len(d.get("converted_crds") or []), "|",
+      "; ".join(x["key"].rsplit("/", 1)[-1] + ("[mandatory]" if x.get("mandatory") else "") + ": " + x.get("reason", "")[:90] for x in c)[:700])' "$1"; }
+
+log "[0] install K3s $K3S_VERSION and etcdctl $ETCD_VERSION (sha256-checked) on $NODE"
+U=https://github.com/k3s-io/k3s/releases/download/${K3S_VERSION/+/%2B}
+curl -fsSLo "$W/k3s" "$U/k3s"; curl -fsSLo "$W/sha256sum-amd64.txt" "$U/sha256sum-amd64.txt"
+want=$(awk '$2=="k3s"{print $1}' "$W/sha256sum-amd64.txt"); got=$(sha256sum "$W/k3s" | cut -c1-64)
+[ -n "$want" ] && [ "$want" = "$got" ] || die "k3s sha mismatch $got != $want"
+install -m 0755 "$W/k3s" "$K3S"
+curl -fsSLo "$W/etcd.tgz" "https://github.com/etcd-io/etcd/releases/download/$ETCD_VERSION/etcd-$ETCD_VERSION-linux-amd64.tar.gz"
+echo "$ETCD_SHA256  $W/etcd.tgz" | sha256sum -c --quiet - || die "etcd tarball sha mismatch"
+tar -xzf "$W/etcd.tgz" -C "$W" --strip-components=1 "etcd-$ETCD_VERSION-linux-amd64/etcdctl"
+ET=$K3S_DATA/server/tls/etcd
+ec() { ETCDCTL_API=3 "$W/etcdctl" --endpoints https://127.0.0.1:2379 --cacert "$ET/server-ca.crt" --cert "$ET/client.crt" --key "$ET/client.key" "$@"; }
+
+log "[1] K3s (embedded etcd, agent on, traefik on): stock CRDs + test CRDs and CRs"
+"$K3S" server --cluster-init --write-kubeconfig "$K3S_KC" "${K3S_COMMON[@]}" >>"$O/k3s.log" 2>&1 & K3S_PID=$!
+wait_api "$K3S_KC" "K3s" "$K3S_PID" || die "K3s API"; wait_node "$K3S_KC" || die "K3s node"
+want_crds="addons.k3s.cattle.io helmcharts.helm.cattle.io helmchartconfigs.helm.cattle.io etcdsnapshotfiles.k3s.cattle.io gatewayclasses.gateway.networking.k8s.io gateways.gateway.networking.k8s.io"
+prev=""; stable=0
+for _ in $(seq 1 100); do
+  cur=$(kc "$K3S_KC" get crd -o name 2>/dev/null | sort | tr '\n' ' ' || true); have=1
+  for c in $want_crds; do [[ "$cur" == *"/$c "* ]] || have=0; done
+  if [ "$cur" = "$prev" ]; then stable=$((stable + 1)); else stable=0; fi; prev=$cur
+  [ "$have" = 1 ] && [ "$stable" -ge 6 ] && break; sleep 5
+done
+for c in $want_crds; do [[ "$prev" == *"/$c "* ]] || note "stock CRD $c never appeared on K3s (K3s CRDs: $prev)"; done
+kc "$K3S_KC" create namespace "$NS" >/dev/null
+kc "$K3S_KC" apply -f - >>"$O/k3s-apply.log" 2>&1 <<'EOF' || die "test CRDs"
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata: {name: widgets.f329.example.com}
+spec:
+  group: f329.example.com
+  scope: Namespaced
+  names: {plural: widgets, singular: widget, kind: Widget, listKind: WidgetList, shortNames: [f329w]}
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    additionalPrinterColumns: [{name: Size, type: string, jsonPath: .spec.size}]
+    subresources: {status: {}}
+    schema:
+      openAPIV3Schema:
+        type: object
+        properties:
+          spec:
+            type: object
+            properties:
+              size: {type: string, enum: [S, M, L]}
+              replicas: {type: integer, default: 1}
+              extra: {type: object, x-kubernetes-preserve-unknown-fields: true}
+          status: {type: object, properties: {ok: {type: boolean}}}
+---
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata: {name: legacies.f329.example.com}
+spec:
+  group: f329.example.com
+  scope: Namespaced
+  names: {plural: legacies, singular: legacy, kind: Legacy, listKind: LegacyList}
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    schema: {openAPIV3Schema: {type: object, properties: {spec: {type: object, x-kubernetes-preserve-unknown-fields: true}}}}
+EOF
+kc "$K3S_KC" wait --for=condition=Established --timeout=120s crd/widgets.f329.example.com crd/legacies.f329.example.com >/dev/null || die "test CRDs not Established"
+kc "$K3S_KC" apply -f - >>"$O/k3s-apply.log" 2>&1 <<EOF || die "test CRs"
+apiVersion: f329.example.com/v1
+kind: Widget
+metadata: {name: w1, namespace: $NS, labels: {f329: "1"}}
+spec: {size: S, extra: {nested: {a: 1, b: [x, y]}}}
+---
+apiVersion: f329.example.com/v1
+kind: Widget
+metadata: {name: w2, namespace: $NS}
+spec: {size: M, replicas: 3}
+---
+apiVersion: f329.example.com/v1
+kind: Widget
+metadata: {name: w3, namespace: default}
+spec: {size: L}
+---
+apiVersion: f329.example.com/v1
+kind: Legacy
+metadata: {name: l1, namespace: $NS}
+spec: {anything: goes}
+---
+apiVersion: helm.cattle.io/v1
+kind: HelmChartConfig
+metadata: {name: traefik, namespace: kube-system}
+spec: {valuesContent: "logs:\n  general:\n    level: INFO\n"}
+EOF
+if kc "$K3S_KC" get crd gatewayclasses.gateway.networking.k8s.io >/dev/null 2>&1; then
+  kc "$K3S_KC" apply -f - >>"$O/k3s-apply.log" 2>&1 <<EOF || note "gateway CRs not created (k3s-apply.log)"
+apiVersion: gateway.networking.k8s.io/v1
+kind: GatewayClass
+metadata: {name: f329-gc}
+spec: {controllerName: example.com/f329}
+---
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata: {name: f329-gw, namespace: $NS}
+spec: {gatewayClassName: f329-gc, listeners: [{name: http, protocol: HTTP, port: 80}]}
+EOF
+fi
+"$K3S" etcd-snapshot save --data-dir "$K3S_DATA" --name seed --etcd-snapshot-compress=false >>"$O/k3s.log" 2>&1 || note "seed snapshot failed"
+for _ in $(seq 1 60); do [ "$(kc "$K3S_KC" get etcdsnapshotfiles -o name 2>/dev/null | wc -l)" -ge 1 ] && break; sleep 2; done
+
+log "[2] case 3 source: legacies.f329.example.com stored with spec.preserveUnknownFields=true (etcdctl put), own snapshot"
+LKEY=/registry/apiextensions.k8s.io/customresourcedefinitions/legacies.f329.example.com
+PFU_SNAP=""; PFU_WHY=""
+if ec get "$LKEY" --print-value-only >"$O/legacy-crd-stored.json" 2>"$O/etcdctl.err" && [ -s "$O/legacy-crd-stored.json" ]; then
+  if python3 -I - "$O/legacy-crd-stored.json" "$W/legacy-pfu.json" <<'PY' 2>>"$O/etcdctl.err"; then
+import json, sys
+raw = open(sys.argv[1], "rb").read().rstrip(b"\n")
+d = json.loads(raw)
+assert d.get("apiVersion") == "apiextensions.k8s.io/v1beta1" and d.get("kind") == "CustomResourceDefinition", d.get("apiVersion")
+d["spec"]["preserveUnknownFields"] = True
+open(sys.argv[2], "w").write(json.dumps(d, separators=(",", ":")))
+PY
+    ec put "$LKEY" <"$W/legacy-pfu.json" >>"$O/etcdctl.err" 2>&1 || PFU_WHY="etcdctl put failed"
+    sleep 3; served=$(kc "$K3S_KC" get crd legacies.f329.example.com -o 'jsonpath={.spec.preserveUnknownFields}' 2>&1 || true)
+    stored=$(ec get "$LKEY" --print-value-only 2>/dev/null | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["spec"].get("preserveUnknownFields"))' 2>/dev/null || echo "?")
+    note "legacy CRD injected: stored preserveUnknownFields=$stored, served by K3s=$served (stored value was $(head -c 120 "$O/legacy-crd-stored.json")...)"
+    if [ "$stored" = True ] && [ -z "$PFU_WHY" ]; then
+      "$K3S" etcd-snapshot save --data-dir "$K3S_DATA" --name pfu --etcd-snapshot-compress=false >>"$O/k3s.log" 2>&1 || PFU_WHY="pfu snapshot failed"
+      PFU_SNAP=$(ls -1 "$K3S_DATA"/server/db/snapshots/pfu* 2>/dev/null | head -n 1 || true)
+    else PFU_WHY=${PFU_WHY:-"stored value not true after the put ($stored)"}; fi
+  else PFU_WHY="stored value is not apiextensions.k8s.io/v1beta1 CRD JSON: $(tail -c 200 "$O/etcdctl.err")"; fi
+  # the injected CRD (and its CR) must not be in the clean source
+  kc "$K3S_KC" delete crd legacies.f329.example.com --wait=true --timeout=90s >>"$O/k3s-apply.log" 2>&1 \
+    || { ec put "$LKEY" <"$O/legacy-crd-stored.json" >/dev/null 2>&1; kc "$K3S_KC" delete crd legacies.f329.example.com --wait=true --timeout=90s >>"$O/k3s-apply.log" 2>&1 || true; }
+  for _ in $(seq 1 30); do kc "$K3S_KC" get crd legacies.f329.example.com >/dev/null 2>&1 || break; sleep 2; done
+  kc "$K3S_KC" get crd legacies.f329.example.com >/dev/null 2>&1 && die "legacies.f329.example.com could not be removed from the clean source"
+else PFU_WHY="etcdctl get of $LKEY failed: $(tail -c 200 "$O/etcdctl.err")"; fi
+
+log "[3] record the source (K3s API), pre-cutover snapshot, stop K3s"
+state_dump "$K3S_KC" "$O/src"
+crdnames "$O/src/crds.json" >"$W/src-crds.txt"
+note "source: $(wc -l <"$W/src-crds.txt") CRDs: $(tr '\n' ' ' <"$W/src-crds.txt")"
+"$K3S" etcd-snapshot save --data-dir "$K3S_DATA" --name pre-cutover --etcd-snapshot-compress=false >>"$O/k3s.log" 2>&1 || die "pre-cutover snapshot"
+PRE_SNAP=$(ls -1 "$K3S_DATA"/server/db/snapshots/pre-cutover* | head -n 1)
+stop_k3s
+
+log "[4] strict import (no --skip-rejects)"
+irc=0; "$B/rustkube" migrate import-snapshot "$PRE_SNAP" --data-dir "$RK_DATA" -o json >"$O/import.json" 2>"$O/import.err" || irc=$?
+IJ=$(lastjson "$O/import.json"); [ "$IJ" != "{}" ] || IJ=$(lastjson "$O/import.err")
+read -r nrej ncrdrej ncrds nconv _ crdrej <<<"$(rej "$IJ")"
+echo "CASE f329_rejects_reported_info INFO strict import rc=$irc: $nrej reject(s), $ncrdrej of them CRDs: ${crdrej:-none}; all rejects: $(python3 -I -c 'import json,sys; print("; ".join(x["key"] + ": " + x.get("reason","")[:60] for x in json.loads(sys.argv[1]).get("rejects") or [])[:600] or "none")' "$IJ")" | tee -a "$O/cases.txt"
+why="migrate import-snapshot (no --skip-rejects) rc=$irc; report: crds=$ncrds converted_crds=$nconv rejected=$nrej (CRD rejects $ncrdrej${crdrej:+: $crdrej})"
+if [ "$irc" = 0 ] && [ "$ncrdrej" = 0 ]; then case_line f329_import_strict_zero_crd_rejects PASS "$why"
+else case_line f329_import_strict_zero_crd_rejects FAIL "$why; $(tail -c 300 "$O/import.err" | tr '\n' ' ')"; fi
+FALLBACK=""
+if [ "$irc" != 0 ]; then
+  rm -rf "${RK_DATA:?}"
+  "$B/rustkube" migrate import-snapshot "$PRE_SNAP" --data-dir "$RK_DATA" --skip-rejects -o json >"$O/import-skip-rejects.json" 2>&1 \
+    || die "the --skip-rejects fallback import failed too: $(tail -c 300 "$O/import-skip-rejects.json")"
+  FALLBACK=" [NOT COUNTING: served from a --skip-rejects fallback import after the strict import failed]"
+  note "strict import failed (rc=$irc): the remaining served/round-trip cases run on a --skip-rejects import and cannot pass on their own"
+fi
+
+log "[5] case 3: the preserveUnknownFields=true CRD snapshot"
+if [ -z "$PFU_SNAP" ]; then case_line f329_preserve_unknown_fields_mandatory_reject FAIL "setup: injection impossible: ${PFU_WHY:-no pfu snapshot}"
+else
+  prc=0; "$B/rustkube" migrate import-snapshot "$PFU_SNAP" --precheck -o json >"$O/pfu-precheck.json" 2>"$O/pfu-precheck.err" || prc=$?
+  PJ=$(lastjson "$O/pfu-precheck.json"); [ "$PJ" != "{}" ] || PJ=$(lastjson "$O/pfu-precheck.err")
+  src=0; "$B/rustkube" migrate import-snapshot "$PFU_SNAP" --data-dir "$W/pfu-data" --skip-rejects -o json >"$O/pfu-skip-rejects.json" 2>&1 || src=$?
+  written=$(find "$W/pfu-data" -mindepth 1 2>/dev/null | head -n 3 | tr '\n' ' ')
+  pv=$(python3 -I -c 'import json, sys
+r = json.loads(sys.argv[1]).get("rejects") or []
+c = [x for x in r if "customresourcedefinitions/" in x.get("key", "")]
+ok = len(c) == 1 and c[0]["key"].endswith("/legacies.f329.example.com") and c[0].get("mandatory") is True and "preserveUnknownFields" in c[0].get("reason", "")
+print("ok" if ok else "bad", len(c), "; ".join(x["key"].rsplit("/", 1)[-1] + " mandatory=" + str(x.get("mandatory")) + ": " + x.get("reason", "")[:160] for x in c)[:600] or "no CRD reject")' "$PJ")
+  read -r pok pn pdesc <<<"$pv"
+  why="--precheck rc=$prc, CRD rejects $pn: $pdesc; --skip-rejects import rc=$src, written: ${written:-nothing}"
+  if [ "$pok" = ok ] && [ "$prc" != 0 ] && [ "$src" != 0 ] && [ -z "$written" ]; then case_line f329_preserve_unknown_fields_mandatory_reject PASS "$why"
+  else case_line f329_preserve_unknown_fields_mandatory_reject FAIL "$why (want exactly legacies.f329.example.com as a mandatory reject naming preserveUnknownFields; --skip-rejects refused, nothing written)"; fi
+fi
+
+log "[6] serve on RustKube (server, no agent) and kubectl get"
+printf 'data-dir: %s\nbind-addr: 127.0.0.1:16443\ndisable-agent: true\n' "$RK_DATA" >"$W/rk-config.yaml"
+"$B/rustkube" server --config "$W/rk-config.yaml" >"$O/rk.log" 2>&1 & RK_PID=$!
+SEL='\.(k3s\.cattle\.io|helm\.cattle\.io|gateway\.networking\.k8s\.io|f329\.example\.com)$'
+if wait_api "$RK_KC" "RustKube" "$RK_PID"; then
+  state_dump "$RK_KC" "$O/rk" "$W/src-crds.txt"
+  c2=$(cmpstate "$O/src" "$O/rk" '.' '^$'); echo "$c2" >"$O/cmp-rk.json"
+  v=$(verdict "$c2" counts)
+  [ "${v%% *}" = OK ] && [ -z "$FALLBACK" ] && case_line f329_crd_cr_counts_equal PASS "$v" || case_line f329_crd_cr_counts_equal FAIL "$v$FALLBACK"
+  c4=$(cmpstate "$O/src" "$O/rk" "$SEL" '^$'); echo "$c4" >"$O/cmp-rk-served.json"
+  v=$(verdict "$c4" names)
+  [ "${v%% *}" = OK ] && [ -z "$FALLBACK" ] && case_line f329_served_kubectl_get PASS "$v" || case_line f329_served_kubectl_get FAIL "$v$FALLBACK"
+else
+  case_line f329_crd_cr_counts_equal FAIL "RustKube never served the import: $(tail -c 300 "$O/rk.log" | tr '\n' ' ')$FALLBACK"
+  case_line f329_served_kubectl_get FAIL "RustKube never served the import$FALLBACK"
+fi
+kill "$RK_PID" 2>/dev/null || true; wait "$RK_PID" 2>/dev/null || true; RK_PID=
+
+log "[7] export -> K3s cluster-reset restore -> K3s serves the same CRDs and CRs"
+xwhy=""
+"$B/rustkube" ctl snapshot save "$W/fence.rksnap" --data-dir "$RK_DATA" -o json >"$O/save.json" 2>&1 || xwhy="ctl snapshot save: $(tail -c 200 "$O/save.json")"
+if [ -z "$xwhy" ]; then
+  REV=$(python3 -I -c 'import json,sys; print(json.loads(sys.argv[1])["header"]["head_rev"])' "$(lastjson "$O/save.json")" 2>/dev/null || echo "")
+  "$B/rustkube" migrate export-snapshot "$W/fence.rksnap" --fence-rev "$REV" --out "$W/k3s-rollback.db" --target-provider identity \
+    --k3s-bootstrap-from "$PRE_SNAP" -o json >"$O/export.json" 2>&1 || xwhy="export-snapshot: $(tail -c 300 "$O/export.json" | tr '\n' ' ')"
+fi
+[ -n "$xwhy" ] || "$B/rustkube" migrate verify-export "$W/k3s-rollback.db" -o json >"$O/verify-export.json" 2>&1 || xwhy="verify-export: $(tail -c 300 "$O/verify-export.json" | tr '\n' ' ')"
+if [ -z "$xwhy" ]; then
+  "$K3S" server "${K3S_COMMON[@]}" --cluster-reset --cluster-reset-restore-path "$W/k3s-rollback.db" >"$O/k3s-reset.log" 2>&1 || xwhy="k3s cluster-reset: $(tail -c 300 "$O/k3s-reset.log" | tr '\n' ' ')"
+fi
+if [ -z "$xwhy" ]; then
+  "$K3S" server --write-kubeconfig "$K3S_KC" "${K3S_COMMON[@]}" >>"$O/k3s-2.log" 2>&1 & K3S_PID=$!
+  wait_api "$K3S_KC" "K3s (after restore)" "$K3S_PID" || xwhy="K3s never served after the restore: $(tail -c 300 "$O/k3s-2.log" | tr '\n' ' ')"
+fi
+if [ -z "$xwhy" ]; then
+  sleep 10; state_dump "$K3S_KC" "$O/k3s-after" "$W/src-crds.txt"
+  c5=$(cmpstate "$O/src" "$O/k3s-after" '.' '^etcdsnapshotfiles\.'); echo "$c5" >"$O/cmp-k3s-after.json"
+  v=$(verdict "$c5" names)
+  [ "${v%% *}" = OK ] && [ -z "$FALLBACK" ] && case_line f329_export_k3s_restore_roundtrip PASS "$v" || case_line f329_export_k3s_restore_roundtrip FAIL "$v$FALLBACK"
+else case_line f329_export_k3s_restore_roundtrip FAIL "$xwhy$FALLBACK"; fi
+stop_k3s
+log "done: $(grep -c ' PASS' "$O/cases.txt" || true) PASS, $(grep -c ' FAIL' "$O/cases.txt" || true) FAIL"
+exit 0

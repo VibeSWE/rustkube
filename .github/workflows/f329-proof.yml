@@ -1,15 +1,16 @@
-# f330-proof: release-binary NEG/POS pair for F-330 (an imported pod that cannot get a sandbox must not keep the K3s
-# running container state; an adopted live pod stays running, also across a server restart). Single-node rehearsal venue
-# on the runner. Landing evidence only: never qualifying. NEG builds the rc16 commit and must reproduce its sha256; POS
-# builds the fix head (params.env POS_COMMIT, required). Cases: .github/f330-proof/f330.sh
-name: f330-proof
+# f329-proof: release-binary NEG/POS pair for F-329 (K3s CRDs, stored by upstream as apiextensions.k8s.io/v1beta1 JSON,
+# import strictly as v1: no --skip-rejects, 0 CRD rejects, CRD/CR counts and specs equal, served by kubectl; a
+# preserveUnknownFields=true CRD is a mandatory reject by name; export -> K3s cluster-reset restore serves the same CRDs
+# and CRs). Single-node K3s venue on the runner. Landing evidence only: never qualifying. NEG builds the rc16 commit and
+# must reproduce its sha256; POS builds the fix head (params.env POS_COMMIT). Cases: .github/f329-proof/f329.sh
+name: f329-proof
 on:
   push:
-    branches: ["t3/f330-proof-gha"]
+    branches: ["t3/f329-proof-gha", "t3/f329-proof-gha-*"]
 permissions:
   contents: read
 concurrency:
-  group: f330-proof-${{ github.ref }}
+  group: f329-proof-${{ github.ref }}
   cancel-in-progress: false
 jobs:
   build:
@@ -29,7 +30,7 @@ jobs:
         id: p
         run: |
           set -euo pipefail
-          . wf/.github/f330-proof/params.env
+          . wf/.github/f329-proof/params.env
           S=${{ matrix.side }}; S=${S^^}
           c=${S}_COMMIT; h=${S}_SHA256
           [[ "${!c}" =~ ^[0-9a-f]{40}$ ]] || { echo "${S}_COMMIT must be a full 40-hex commit (got: ${!c:-empty})"; exit 1; }
@@ -59,7 +60,7 @@ jobs:
           echo "$got  rustkube" > ../kit/SHA256SUMS
       - uses: actions/upload-artifact@v4
         with:
-          name: rk-f330-${{ matrix.side }}
+          name: rk-f329-${{ matrix.side }}
           path: kit
           retention-days: 7
   proof:
@@ -80,7 +81,7 @@ jobs:
           path: wf
       - uses: actions/download-artifact@v4
         with:
-          name: rk-f330-${{ matrix.side }}
+          name: rk-f329-${{ matrix.side }}
           path: dl
       - name: Bytes
         run: |
@@ -89,12 +90,12 @@ jobs:
           mkdir -p "$RUNNER_TEMP/b1"; install -m 0755 dl/rustkube "$RUNNER_TEMP/b1/"
       - name: CPU_PREFLIGHT (runner root)
         run: grep -qw cpu /sys/fs/cgroup/cgroup.subtree_control || echo +cpu | sudo tee /sys/fs/cgroup/cgroup.subtree_control
-      - name: F-330 cases (root)
+      - name: F-329 cases (root)
         run: |
           set +e -uo pipefail
-          sudo bash wf/.github/f330-proof/f330.sh "$RUNNER_TEMP/b1" "$PWD/out"
+          sudo bash wf/.github/f329-proof/f329.sh "$RUNNER_TEMP/b1" "$PWD/out"
           rc=$?; sudo chown -R "$(id -u)" out 2>/dev/null
-          { echo "### f330 ${{ matrix.side }} rc=$rc"; cat out/cases.txt 2>/dev/null; } >> "$GITHUB_STEP_SUMMARY"
+          { echo "### f329 ${{ matrix.side }} rc=$rc"; cat out/cases.txt 2>/dev/null; } >> "$GITHUB_STEP_SUMMARY"
           exit $rc
       - name: Own the outputs
         if: always()
@@ -102,7 +103,7 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: f330-proof-${{ matrix.side }}
+          name: f329-proof-${{ matrix.side }}
           path: out
           retention-days: 14
   verdict:
@@ -112,12 +113,12 @@ jobs:
     steps:
       - uses: actions/download-artifact@v4
         with:
-          pattern: f330-proof-*
+          pattern: f329-proof-*
           path: res
       - name: NEG vs POS
         run: |
           set -uo pipefail
-          python3 -I - res/f330-proof-neg/cases.txt res/f330-proof-pos/cases.txt <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -I - res/f329-proof-neg/cases.txt res/f329-proof-pos/cases.txt <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           import sys
           def load(p):
               d = {}
