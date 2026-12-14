@@ -215,6 +215,11 @@ struct Faults {
     node_patches: AtomicUsize,
     /// `csinodes` updates hang (never answer) while set.
     stall_csinode: AtomicBool,
+    /// The next `csinodes` update (once past the script) pauses: it signals
+    /// [`Self::barrier_arrived`] and waits for [`Self::barrier_release`].
+    barrier: AtomicBool,
+    barrier_arrived: tokio::sync::Notify,
+    barrier_release: tokio::sync::Notify,
 }
 
 impl Faults {
@@ -331,7 +336,18 @@ impl<C: RkClient> RkClient for Racing<C> {
         opts: &CreateOptions,
     ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
         self.faults.writes.fetch_add(1, Ordering::SeqCst);
-        self.inner.create(ctx, collection, body, opts)
+        let csinodes = collection.gvr.resource == "csinodes";
+        async move {
+            if csinodes {
+                if self.faults.outage.load(Ordering::SeqCst) {
+                    return Err(ClientError::transport("simulated apiserver outage"));
+                }
+                if let Some(e) = self.faults.next_scripted() {
+                    return Err(e);
+                }
+            }
+            self.inner.create(ctx, collection, body, opts).await
+        }
     }
 
     fn update(
@@ -354,6 +370,10 @@ impl<C: RkClient> RkClient for Racing<C> {
                 }
                 if let Some(e) = self.faults.next_scripted() {
                     return Err(e);
+                }
+                if self.faults.barrier.swap(false, Ordering::SeqCst) {
+                    self.faults.barrier_arrived.notify_one();
+                    self.faults.barrier_release.notified().await;
                 }
                 #[allow(deprecated)]
                 let race = self
@@ -661,15 +681,15 @@ async fn csinode_conflicts_and_api_errors_never_clobber_other_drivers() {
     let errors = Box::pin(sync.pass(&mut removals)).await;
     assert!(errors.is_empty(), "{:?}", errors.keys().collect::<Vec<_>>());
     assert_eq!(names(&csi_node(r).await.unwrap()), expected);
+    // F-321 A2-4-R3-2: removal is by identity, never by name: a removal
+    // of a driver this sync never published nor found published (a racing
+    // writer's entry) completes without touching it.
     let mut removals = BTreeSet::from(["race-0.csi.example.com".to_owned()]);
     let errors = Box::pin(sync.pass(&mut removals)).await;
     assert!(errors.is_empty(), "{:?}", errors.keys().collect::<Vec<_>>());
     assert!(removals.is_empty());
     let c = csi_node(r).await.unwrap();
-    assert_eq!(
-        names(&c),
-        set(&[BUILTIN, "race-1.csi.example.com", "b.csi.example.com"])
-    );
+    assert_eq!(names(&c), expected);
     assert_eq!(find(&c, BUILTIN), Some(builtin));
 
     handle.shutdown().await.unwrap();
@@ -766,7 +786,7 @@ async fn the_loop_never_republishes_an_older_registration() {
     let errors = Box::pin(sync.pass(&mut removals)).await;
     assert!(errors.is_empty(), "{:?}", errors.keys().collect::<Vec<_>>());
     assert!(removals.is_empty());
-    assert!(!sync.inner.known().contains("a.csi.example.com"));
+    assert!(!sync.is_known("a.csi.example.com"));
     assert!(!names(&csi_node(r).await.unwrap()).contains("a.csi.example.com"));
 
     // A removal while a candidate of that name awaits its commit is
@@ -1554,6 +1574,245 @@ async fn unavailable_builtin_driver_is_never_advertised() {
     ))
     .await;
     Box::pin(assert_pass_converges(&sync, &faults, r, OFF, &[ext])).await;
+
+    handle.shutdown().await.unwrap();
+}
+
+// ---------------------------------------- claims and identity (F-321 A2-4)
+
+async fn node_named(r: &RemoteClient, name: &str) -> Option<Node> {
+    r.get_typed::<Kube<Node>>(
+        &admin(),
+        NamespaceScope::Cluster,
+        name,
+        &GetOptions::default(),
+    )
+    .await
+    .ok()
+    .map(|n| n.0)
+}
+
+/// F-321 A2-4-R3-1: an older removal overlapping a newer attempt never
+/// discards the newer attempt's cleanup. After start-up reconciliation,
+/// `uninstall(x)` pauses inside its `CSINode` write while a second hook for
+/// `x` waits; that hook's `Node` write lands and its `CSINode` write fails;
+/// further passes still remove the failed attempt's nodeid entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_older_uninstall_never_discards_a_newer_attempts_cleanup() {
+    const X: &str = "x.csi.example.com";
+    let dir = TempDir::new().unwrap();
+    let (handle, remote, builtin) = Box::pin(start_server(dir.path())).await;
+    let r = &remote;
+    let (faults, registry, sync) = racing_sync(&handle);
+    let sync = sync.with_startup_grace(Duration::ZERO);
+    let x1 = registered(X, "x-1", None, &[]);
+    registry.register(x1.clone());
+    assert!(Box::pin(sync.install(&x1)).await.expect("install x-1"));
+    let mut removals = BTreeSet::new();
+    let errors = Box::pin(sync.pass(&mut removals)).await;
+    assert!(errors.is_empty(), "{errors:?}");
+    assert!(registry.deregister(X, None));
+
+    // The older removal pauses inside its CSINode write (holding the
+    // operation lock).
+    faults.barrier.store(true, Ordering::SeqCst);
+    let older = tokio::spawn({
+        let sync = sync.clone();
+        async move { Box::pin(sync.uninstall(X)).await }
+    });
+    faults.barrier_arrived.notified().await;
+    // A newer attempt starts meanwhile and waits for the lock.
+    let x2 = Arc::new(registered(X, "x-2", None, &[]));
+    let hook = tokio::spawn({
+        let sync = sync.clone();
+        let x2 = Arc::clone(&x2);
+        async move { sync.before_commit(x2).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Its CSINode write will fail; the older removal resumes.
+    faults.fail_next_with(413);
+    faults.barrier_release.notify_one();
+    let outcome = older.await.unwrap().expect("older uninstall");
+    assert!(
+        matches!(outcome, UninstallOutcome::Done { wrote: true }),
+        "{outcome:?}"
+    );
+    assert!(
+        hook.await.unwrap().is_err(),
+        "the newer CSINode write fails"
+    );
+    assert_eq!(
+        node_ids(&node(r).await.unwrap()).get(X).map(String::as_str),
+        Some("x-2"),
+        "the failed attempt's Node write landed"
+    );
+
+    for _ in 0..2 {
+        let errors = Box::pin(sync.pass(&mut removals)).await;
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+    assert!(
+        !node_ids(&node(r).await.unwrap()).contains_key(X),
+        "the newer attempt's nodeid entry is removed"
+    );
+    let c = csi_node(r).await.unwrap();
+    assert!(!names(&c).contains(X));
+    assert_eq!(find(&c, BUILTIN), Some(builtin));
+
+    handle.shutdown().await.unwrap();
+}
+
+/// F-321 A2-4-R3-2: a delayed undo removes only what the attempt itself
+/// published (or found published), never a replacement: (1) another
+/// `nodeID` written through the API while the undo keeps failing stays, in
+/// the `Node` and in `CSINode`; (2) likewise across a same-name `Node`
+/// recreated (new UID) carrying the very same `nodeID`, with its own
+/// `CSINode` entry. The old registry never learns of either.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn delayed_compensation_never_removes_a_replacement() {
+    const W: &str = "w.csi.example.com";
+    const Q: &str = "q.csi.example.com";
+    const RECREATED: &str = "csi-recreated-node";
+    let dir = TempDir::new().unwrap();
+    let (handle, remote, builtin) = Box::pin(start_server_with(dir.path(), true)).await;
+    let r = &remote;
+
+    // 1. Another nodeID injected through the API during a failed undo.
+    let (faults, _registry, sync) = racing_sync(&handle);
+    let mut removals = BTreeSet::new();
+    faults.fail_next_with(413);
+    let w = registered(W, "w-1", None, &[]);
+    assert!(sync.before_commit(Arc::new(w)).await.is_err());
+    assert_eq!(
+        node_ids(&node(r).await.unwrap()).get(W).map(String::as_str),
+        Some("w-1")
+    );
+    faults.node_outage.store(true, Ordering::SeqCst);
+    let errors = Box::pin(sync.pass(&mut removals)).await;
+    assert!(errors.contains_key(W), "the undo fails at first");
+    let n = node(r).await.unwrap();
+    admin_patch_node(
+        r,
+        serde_json::json!({"metadata": {"annotations": {
+            NODE_ID_KEY: ids_with(&n, &[(W, "w-9")]),
+        }}}),
+    )
+    .await;
+    let replacement = CSINodeDriver {
+        name: W.to_owned(),
+        node_id: "w-9".to_owned(),
+        ..CSINodeDriver::default()
+    };
+    let mut c = csi_node(r).await.unwrap();
+    c.spec
+        .drivers
+        .get_or_insert_with(Vec::new)
+        .push(replacement.clone());
+    remote
+        .update_typed(&admin(), &Kube::new(c), &UpdateOptions::default())
+        .await
+        .expect("another writer's CSINode entry");
+    faults.node_outage.store(false, Ordering::SeqCst);
+    for _ in 0..2 {
+        let errors = Box::pin(sync.pass(&mut removals)).await;
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+    assert_eq!(
+        node_ids(&node(r).await.unwrap()).get(W).map(String::as_str),
+        Some("w-9"),
+        "the replacement nodeid stays"
+    );
+    let c = csi_node(r).await.unwrap();
+    assert_eq!(find(&c, W), Some(replacement));
+    assert_eq!(find(&c, BUILTIN), Some(builtin));
+
+    // 2. The same across a same-name Node recreation.
+    let (faults, _registry, sync) = Box::pin(other_node_sync(&handle, r, RECREATED)).await;
+    let mut removals = BTreeSet::new();
+    faults.fail_next_with(413); // the CSINode creation
+    let q = registered(Q, "q-1", None, &[]);
+    assert!(sync.before_commit(Arc::new(q.clone())).await.is_err());
+    let old = node_named(r, RECREATED).await.unwrap();
+    assert_eq!(node_ids(&old).get(Q).map(String::as_str), Some("q-1"));
+    assert!(csi_node_named(r, RECREATED).await.is_none());
+    faults.node_outage.store(true, Ordering::SeqCst);
+    let errors = Box::pin(sync.pass(&mut removals)).await;
+    assert!(errors.contains_key(Q), "the undo fails at first");
+    remote
+        .delete_typed::<Kube<Node>>(
+            &admin(),
+            NamespaceScope::Cluster,
+            RECREATED,
+            &DeleteOptions::default(),
+        )
+        .await
+        .expect("delete the Node");
+    eventually("the old Node is gone", move || async move {
+        node_named(r, RECREATED).await.is_none().then_some(())
+    })
+    .await;
+    let new = remote
+        .create_typed(
+            &admin(),
+            &Kube::new(Node {
+                metadata: rk_api_meta::ObjectMeta {
+                    name: RECREATED.to_owned(),
+                    annotations: Some(BTreeMap::from([(
+                        NODE_ID_KEY.to_owned(),
+                        r#"{"q.csi.example.com":"q-1"}"#.to_owned(),
+                    )])),
+                    ..rk_api_meta::ObjectMeta::default()
+                },
+                ..Node::default()
+            }),
+            &CreateOptions::default(),
+        )
+        .await
+        .expect("recreate the Node")
+        .0;
+    assert_ne!(new.metadata.uid, old.metadata.uid);
+    let mut csi = CSINode {
+        type_meta: rk_api_meta::TypeMeta {
+            api_version: "storage.k8s.io/v1".to_owned(),
+            kind: "CSINode".to_owned(),
+        },
+        metadata: rk_api_meta::ObjectMeta {
+            name: RECREATED.to_owned(),
+            ..rk_api_meta::ObjectMeta::default()
+        },
+        spec: rk_api_storage::CSINodeSpec {
+            drivers: Some(vec![q.to_csi_node_driver()]),
+        },
+        ..CSINode::default()
+    };
+    csi.metadata.owner_references = vec![OwnerReference {
+        api_version: "v1".to_owned(),
+        kind: "Node".to_owned(),
+        name: RECREATED.to_owned(),
+        uid: new.metadata.uid.clone(),
+        ..OwnerReference::default()
+    }];
+    remote
+        .create_typed(&admin(), &Kube::new(csi), &CreateOptions::default())
+        .await
+        .expect("the recreated Node's CSINode");
+    faults.node_outage.store(false, Ordering::SeqCst);
+    for _ in 0..2 {
+        let errors = Box::pin(sync.pass(&mut removals)).await;
+        assert!(errors.is_empty(), "{errors:?}");
+    }
+    assert_eq!(
+        node_ids(&node_named(r, RECREATED).await.unwrap())
+            .get(Q)
+            .map(String::as_str),
+        Some("q-1"),
+        "the recreated Node's nodeid stays"
+    );
+    assert_eq!(
+        find(&csi_node_named(r, RECREATED).await.unwrap(), Q),
+        Some(q.to_csi_node_driver()),
+        "the recreated Node's CSINode entry stays"
+    );
 
     handle.shutdown().await.unwrap();
 }
