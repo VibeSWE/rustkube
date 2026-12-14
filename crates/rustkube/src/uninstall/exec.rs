@@ -166,10 +166,8 @@ pub fn run_step(handles: &Handles, layout: &Layout, st: &Step) -> Result<(), Str
         Step::CniDel(a) => handles.journal_now(&a.state_dir).and_then(|d| {
             let dirs = layout.cni_search_path(&a.state_dir);
             let pinned = pin_plugin_dirs(handles, &dirs)?;
-            let through: Vec<PathBuf> = pinned
-                .iter()
-                .map(|(_, fd)| handles::fd_path(fd.as_fd()))
-                .collect();
+            // NEGATIVE CONTROL M10: plugins run by the dirs' names.
+            let through: Vec<PathBuf> = pinned.iter().map(|(d, _)| d.clone()).collect();
             cni_del(&d, a, &through).map_err(|e| format!("{e} ({})", searched(&dirs, &pinned)))
         }),
         Step::DeleteHostportRules(h) => delete_hostport(h),
