@@ -57,7 +57,7 @@ jobs:
         run: |
           set -euo pipefail
           sudo apt-get update -qq
-          sudo apt-get install -y -qq protobuf-compiler >/dev/null
+          sudo apt-get install -y -qq protobuf-compiler gcc-13=13.3.0-6ubuntu2~24.04.2 gcc-13-x86-64-linux-gnu=13.3.0-6ubuntu2~24.04.2 libgcc-13-dev=13.3.0-6ubuntu2~24.04.2 >/dev/null && dpkg-query -W gcc-13 libgcc-13-dev  # RC builder's GCC 13 revision: crt objects change the digest
           curl -sSf https://sh.rustup.rs | sudo -H sh -s -- -y -q --profile minimal --default-toolchain 1.100.1
           sudo -H /root/.cargo/bin/rustc -vV
           gcc --version | head -1; protoc --version
