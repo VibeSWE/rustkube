@@ -523,8 +523,15 @@ else
   log "[10] r5: slow FailedPreStopHook Event writes (webhook), then a graceful node shutdown during a failed-kill back-off"
   nodesh "rm -f $HP/r41-* $HP/r42d-* $HP/r42s-*" || true
   hok=yes
-  openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=rkf349-hook" -addext "subjectAltName=IP:${HOOK_IP:-127.0.0.1}" \
-    -keyout "$R/hook.key" -out "$R/hook.crt" >"$O/hook-cert.log" 2>&1 || hok=no
+  # r5c: a CA plus a CA:FALSE leaf (r5b served the self-signed CA:TRUE cert itself; the webpki verifier refuses a CA as the
+  # end-entity cert, so every call failed under failurePolicy Ignore and no request reached the hook)
+  { openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=rkf349-hook-ca" \
+      -addext "basicConstraints=critical,CA:TRUE" -addext "keyUsage=critical,keyCertSign,cRLSign" -keyout "$R/hook-ca.key" -out "$R/hook-ca.crt" &&
+    openssl req -new -newkey rsa:2048 -nodes -subj "/CN=rkf349-hook" -keyout "$R/hook.key" -out "$R/hook.csr" &&
+    printf 'subjectAltName=IP:%s\nbasicConstraints=critical,CA:FALSE\nkeyUsage=critical,digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\nauthorityKeyIdentifier=keyid\n' \
+      "${HOOK_IP:-127.0.0.1}" >"$R/hook.ext" &&
+    openssl x509 -req -in "$R/hook.csr" -CA "$R/hook-ca.crt" -CAkey "$R/hook-ca.key" -CAcreateserial -days 1 -extfile "$R/hook.ext" \
+      -out "$R/hook.crt"; } >"$O/hook-cert.log" 2>&1 || hok=no
   cat >"$R/hook.py" <<'PYH'
 import json, ssl, sys, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -554,7 +561,7 @@ PYH
   : >"$HOOK_LOG"
   if [ "$hok" = yes ]; then
     python3 -I "$R/hook.py" "$HOOK_PORT" "$R/hook.crt" "$R/hook.key" "$HOOK_LOG" "$HOOK_IP" >"$O/hook-server.log" 2>&1 & HOOK_PID=$!
-    sleep 1; CAB=$(base64 -w0 <"$R/hook.crt")
+    sleep 1; CAB=$(base64 -w0 <"$R/hook-ca.crt")
     k apply -f - >"$O/apply-hook.out" 2>&1 <<EOF || hok=no
 apiVersion: admissionregistration.k8s.io/v1
 kind: ValidatingWebhookConfiguration
