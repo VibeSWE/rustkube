@@ -1,0 +1,62 @@
+# DO NOT LAND: F-326 r9r (rebased on wave5 2d5bd3536) branch-only verify: r9 slices 1 to 3 alone, plus the auto-merged CSR commit and the r8 head; r9r head on MSRV. Each slice commit alone: fmt +
+# clippy -D warnings (all targets) over the crates the series touches and
+# their in-series dependents; the head on MSRV 1.85.0 (workspace check, as ci.yml).
+name: F-326 slice verify
+
+on:
+  push:
+    branches:
+      - t3/rc17-adopt-imported-node-r9r-gha-verify
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+
+jobs:
+  slice-clippy:
+    name: clippy ${{ matrix.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        sha:
+          - 719bc5b004540abcf79b1b83df7394add26b38ae
+          - f1f47fe9f4201838aa6c56638e2eb70515647db4
+          - 91f6842966908f68c457c2ffd6d2c8153c8fc843
+          - 75b7364b3533edd0a4eca4160d1ce95219011d52
+          - c02f97868507d2909185c4c27cb61d375842baa7
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: clippy, rustfmt
+      - name: HEAD
+        run: git log --oneline -1
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: >-
+          cargo clippy --locked -p rk-authn -p rk-apiserver -p rk-controller-manager
+          -p rk-kubelet -p rk-scheduler -p rustkube-server-single -p rustkube
+          --no-deps --all-targets -- -D warnings
+
+  msrv:
+    name: MSRV 1.85.0 head
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: c02f97868507d2909185c4c27cb61d375842baa7
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: HEAD
+        run: git log --oneline -1
+      - name: Check workspace on MSRV 1.85.0
+        run: cargo check --locked --workspace --exclude rk-raft-spike --all-targets
