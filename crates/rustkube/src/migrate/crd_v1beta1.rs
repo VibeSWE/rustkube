@@ -43,7 +43,6 @@
 //! `codec_factory.go:247-248`). The export self-checks that importing its own
 //! output gives back the same CRD.
 
-use rk_apiserver::ApiKind;
 use rk_apiserver::kind::types::CustomResourceDefinition;
 use rk_wire::{DecodeOptions, FieldValidation};
 use serde_json::{Map, Number, Value};
@@ -99,10 +98,10 @@ pub fn v1beta1_to_v1(raw: &[u8]) -> Result<Option<Converted>, String> {
     if raw.iter().find(|b| !b.is_ascii_whitespace()) != Some(&b'{') {
         return Ok(None);
     }
-    // Not JSON: left to the v1 storage codec (and its error).
-    let Ok(mut obj) = serde_json::from_slice::<Value>(raw) else {
-        return Ok(None);
-    };
+    // A CRD value that is not valid JSON (or nests deeper than the parser
+    // allows) cannot be identified, so it cannot be imported faithfully.
+    let mut obj: Value = serde_json::from_slice(raw)
+        .map_err(|e| format!("{KIND} value is not decodable JSON: {e}"))?;
     if obj.get("apiVersion").and_then(Value::as_str) != Some(API_VERSION_V1BETA1) {
         return Ok(None);
     }
@@ -160,7 +159,7 @@ pub fn v1_to_v1beta1_storage(raw: &[u8]) -> Result<Vec<u8>, String> {
     let back = v1beta1_to_v1(&out)?
         .ok_or_else(|| format!("exported {KIND} is not {API_VERSION_V1BETA1}"))?;
     let (back, _) = decode_typed::<CustomResourceDefinition>(&back.json)?;
-    if !same_crd(&crd, &back) {
+    if v1_view(&crd)? != v1_view(&back)? {
         return Err(format!(
             "{KIND} `{}` does not survive {API_VERSION_V1} -> {API_VERSION_V1BETA1} -> \
              {API_VERSION_V1} unchanged",
@@ -170,16 +169,109 @@ pub fn v1_to_v1beta1_storage(raw: &[u8]) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-/// Equal up to what upstream's decode defaults fill in.
-fn same_crd(a: &CustomResourceDefinition, b: &CustomResourceDefinition) -> bool {
-    let norm = |c: &CustomResourceDefinition| {
-        let mut c = c.clone();
-        c.metadata.resource_version.clear();
-        rk_crd::validation::set_defaults(&mut c);
-        c.stamp_type_meta();
-        c
-    };
-    norm(a) == norm(b)
+/// A CRD as upstream sees it after decoding, for comparison: its `v1` JSON
+/// with upstream's decode defaults applied (`apiextensions/v1/defaults.go:30-61`,
+/// plus those a K3s read of the v1beta1 form adds, `v1beta1/defaults.go:30-82`),
+/// `metadata.resourceVersion` dropped, then Go-encoded (numbers compared by
+/// value, so `1.0 == 1`; object keys sorted) with `null` members and empty
+/// arrays removed (`apiequality.Semantic`: a nil slice equals an empty one).
+pub(crate) fn v1_view(crd: &CustomResourceDefinition) -> Result<Vec<u8>, String> {
+    let mut json = Vec::new();
+    rk_wire::encode_json(crd, &mut json).map_err(|e| format!("{KIND} JSON encode: {e}"))?;
+    let mut obj: Value =
+        serde_json::from_slice(&json).map_err(|e| format!("{KIND} JSON re-parse: {e}"))?;
+    let root = obj
+        .as_object_mut()
+        .ok_or_else(|| "not a JSON object".to_owned())?;
+    root.remove("apiVersion");
+    root.remove("kind");
+    if let Some(meta) = root.get_mut("metadata").and_then(Value::as_object_mut) {
+        meta.remove("resourceVersion");
+    }
+    apply_v1_defaults(root)?;
+    Ok(go_json(&semantic_prune(&obj)))
+}
+
+fn semantic_prune(v: &Value) -> Value {
+    match v {
+        Value::Object(m) => Value::Object(
+            m.iter()
+                .filter(|(_, v)| !v.is_null() && !matches!(v, Value::Array(a) if a.is_empty()))
+                .map(|(k, v)| (k.clone(), semantic_prune(v)))
+                .collect(),
+        ),
+        Value::Array(a) => Value::Array(a.iter().map(semantic_prune).collect()),
+        v => v.clone(),
+    }
+}
+
+/// `SetObjectDefaults_CustomResourceDefinition` (v1), plus `scope`.
+fn apply_v1_defaults(root: &mut Map<String, Value>) -> Result<(), String> {
+    let spec = object_at(root, "spec")?;
+    default_spec_common(spec)?;
+    if let Some(svc) = opt_object(spec, "conversion")?
+        .map(|c| opt_object(c, "webhook"))
+        .transpose()?
+        .flatten()
+        .map(|w| opt_object(w, "clientConfig"))
+        .transpose()?
+        .flatten()
+        .map(|cc| opt_object(cc, "service"))
+        .transpose()?
+        .flatten()
+    {
+        default_port(svc);
+    }
+    default_stored_versions(root)
+}
+
+/// The defaults both versions share: `scope` (v1beta1), `names.singular`,
+/// `names.listKind`, `conversion.strategy: None`.
+fn default_spec_common(spec: &mut Map<String, Value>) -> Result<(), String> {
+    if is_unset(spec.get("scope")) {
+        spec.insert("scope".to_owned(), Value::from("Namespaced"));
+    }
+    let names = object_at(spec, "names")?;
+    let kind = str_of(names, "kind").to_owned();
+    if is_unset(names.get("singular")) {
+        names.insert("singular".to_owned(), Value::from(kind.to_lowercase()));
+    }
+    if is_unset(names.get("listKind")) && !kind.is_empty() {
+        names.insert("listKind".to_owned(), Value::from(format!("{kind}List")));
+    }
+    if opt_object(spec, "conversion")?.is_none() {
+        spec.insert(
+            "conversion".to_owned(),
+            Value::Object(Map::from_iter([(
+                "strategy".to_owned(),
+                Value::from("None"),
+            )])),
+        );
+    }
+    Ok(())
+}
+
+/// `SetDefaults_ServiceReference` (v1 `defaults.go:56-61`, v1beta1 `:77-82`).
+fn default_port(svc: &mut Map<String, Value>) {
+    if svc.get("port").is_none_or(Value::is_null) {
+        svc.insert("port".to_owned(), Value::from(443));
+    }
+}
+
+/// `status.storedVersions` defaults to the storage version.
+fn default_stored_versions(root: &mut Map<String, Value>) -> Result<(), String> {
+    let spec = object_at(root, "spec")?;
+    let storage = objects(spec, "versions")?
+        .into_iter()
+        .find(|v| v.get("storage").and_then(Value::as_bool) == Some(true))
+        .map(|v| str_of(v, "name").to_owned());
+    let status = object_at(root, "status")?;
+    if is_unset(status.get("storedVersions")) {
+        if let Some(name) = storage {
+            status.insert("storedVersions".to_owned(), Value::from(vec![name]));
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- v1beta1 -> v1
@@ -243,31 +335,12 @@ fn objects<'a>(
 /// `SetObjectDefaults_CustomResourceDefinition` (v1beta1, `defaults.go:30-82`).
 fn apply_v1beta1_defaults(root: &mut Map<String, Value>) -> Result<(), String> {
     let spec = object_at(root, "spec")?;
-    if is_unset(spec.get("scope")) {
-        spec.insert("scope".to_owned(), Value::from("Namespaced"));
-    }
-    let names = object_at(spec, "names")?;
-    let kind = str_of(names, "kind").to_owned();
-    if is_unset(names.get("singular")) {
-        names.insert("singular".to_owned(), Value::from(kind.to_lowercase()));
-    }
-    if is_unset(names.get("listKind")) && !kind.is_empty() {
-        names.insert("listKind".to_owned(), Value::from(format!("{kind}List")));
-    }
     let version = str_of(spec, "version").to_owned();
     if is_unset(spec.get("versions")) && !version.is_empty() {
         spec.insert("versions".to_owned(), versions_from(&version));
     }
     // (`version` = `versions[0].name` when empty: dropped by the v1 conversion.)
-    if opt_object(spec, "conversion")?.is_none() {
-        spec.insert(
-            "conversion".to_owned(),
-            Value::Object(Map::from_iter([(
-                "strategy".to_owned(),
-                Value::from("None"),
-            )])),
-        );
-    }
+    default_spec_common(spec)?;
     if let Some(conv) = opt_object(spec, "conversion")? {
         if str_of(conv, "strategy") == "Webhook" && is_unset(conv.get("conversionReviewVersions")) {
             conv.insert(
@@ -280,25 +353,13 @@ fn apply_v1beta1_defaults(root: &mut Map<String, Value>) -> Result<(), String> {
             .transpose()?
             .flatten()
         {
-            if svc.get("port").is_none_or(Value::is_null) {
-                svc.insert("port".to_owned(), Value::from(443));
-            }
+            default_port(svc);
         }
     }
     if spec.get("preserveUnknownFields").is_none_or(Value::is_null) {
         spec.insert("preserveUnknownFields".to_owned(), Value::Bool(true));
     }
-    let storage = objects(spec, "versions")?
-        .into_iter()
-        .find(|v| v.get("storage").and_then(Value::as_bool) == Some(true))
-        .map(|v| str_of(v, "name").to_owned());
-    let status = object_at(root, "status")?;
-    if is_unset(status.get("storedVersions")) {
-        if let Some(name) = storage {
-            status.insert("storedVersions".to_owned(), Value::from(vec![name]));
-        }
-    }
-    Ok(())
+    default_stored_versions(root)
 }
 
 fn versions_from(name: &str) -> Value {
