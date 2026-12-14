@@ -11,7 +11,12 @@
 //! * a same-named table carrying any other (or no) marker is still refused
 //!   and never touched, also by the failed proxy's stop.
 //!
-//! Removal is `rustkube uninstall`'s (its `rustkube_*` table sweep).
+//! * RC16FC-07-A2-1: a restart with `--disable-proxy` retires the kept
+//!   table (nothing would reconcile its DNAT any more) before the kubelet
+//!   starts — only a table carrying the node's marker; a foreign one stays,
+//!   and a concurrently running proxy refuses the start.
+//!
+//! Otherwise removal is `rustkube uninstall`'s (its `rustkube_*` sweep).
 
 use std::os::unix::fs::PermissionsExt as _;
 
@@ -133,6 +138,58 @@ async fn service_with_backend(
     SocketAddrV4::new(svc.0.spec.cluster_ip.parse().unwrap(), 80)
 }
 
+/// RC16FC-07-A2-4: [`resolve_vip`] limited to the sets the HOOKED base
+/// chains reach (following jumps, gotos and verdict maps), so a populated
+/// map behind a disconnected hook resolves to nothing.
+fn resolve_live(state: &FakeNftState, vip: SocketAddrV4) -> BTreeSet<SocketAddrV4> {
+    let key = (NFPROTO_INET, RUSTKUBE_TABLE.to_owned());
+    let Some(t) = state.tables.get(&key) else {
+        return BTreeSet::new();
+    };
+    let (mut chains, mut sets) = (BTreeSet::new(), BTreeSet::new());
+    let mut todo: Vec<&str> = t
+        .chains
+        .iter()
+        .filter(|(_, c)| c.hook.is_some())
+        .map(|(n, _)| n.as_str())
+        .collect();
+    while let Some(name) = todo.pop() {
+        if !chains.insert(name) {
+            continue;
+        }
+        for expr in t
+            .chains
+            .get(name)
+            .iter()
+            .flat_map(|c| c.rules.iter().flatten())
+        {
+            match expr {
+                NftExpr::ImmediateVerdict {
+                    chain: Some(next), ..
+                } => todo.push(next),
+                NftExpr::Lookup { set, .. } if sets.insert(set.as_str()) => {
+                    for v in t.sets.get(set).iter().flat_map(|s| s.elements.values()) {
+                        if let SetElemData::Verdict {
+                            chain: Some(next), ..
+                        } = v
+                        {
+                            todo.push(next);
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut live = t.clone();
+    live.sets.retain(|n, _| sets.contains(n.as_str()));
+    let state = FakeNftState {
+        genid: state.genid,
+        tables: BTreeMap::from([(key, live)]),
+    };
+    resolve_vip(&state, vip)
+}
+
 /// RC16FC-07, restart after `SIGTERM` (default stop: the pods keep
 /// running): the stop keeps `inet rustkube_proxy` with the Service's DNAT,
 /// and the restarted agent re-adopts it under the same persisted marker.
@@ -148,7 +205,7 @@ async fn clean_stop_keeps_service_forwarding_and_restart_readopts_without_a_flus
     let backend = SocketAddrV4::new(Ipv4Addr::new(10, 244, 7, 10), 8080);
     let vip = Box::pin(service_with_backend(&admin, "kept", backend)).await;
     let want = BTreeSet::from([backend]);
-    let forwards = |st: &FakeNftState| resolve_vip(st, vip) == want;
+    let forwards = |st: &FakeNftState| resolve_live(st, vip) == want;
 
     let agent = Box::pin(start_synced(&cfg)).await;
     let marker = persisted_marker(&cfg);
@@ -192,9 +249,83 @@ async fn clean_stop_keeps_service_forwarding_and_restart_readopts_without_a_flus
         );
     }
     assert_eq!(replay.state_snapshot().tables, nft.state_snapshot().tables);
+    // Control: populated maps behind disconnected hooks do not count.
+    let mut cut = nft.state_snapshot();
+    for t in cut.tables.values_mut() {
+        for c in t.chains.values_mut().filter(|c| c.hook.is_some()) {
+            c.rules.clear();
+        }
+    }
+    assert_eq!(resolve_vip(&cut, vip), want, "the maps are still there");
+    assert!(!forwards(&cut), "but nothing reaches them");
 
     assert!(agent.shutdown().await.is_none());
     assert!(forwards(&nft.state_snapshot()), "kept again");
+    server.shutdown().await.unwrap();
+}
+
+/// RC16FC-07-A2-1: after a clean stop kept the table, the endpoint moves
+/// A -> B and the agent restarts with `--disable-proxy`: nothing would
+/// reconcile the kept DNAT to A, so the table is retired before the
+/// kubelet starts. A foreign same-named table is preserved, and a live
+/// owner of the table lock makes the start fail with the table untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn disabling_the_proxy_retires_the_kept_table() {
+    let (server, mut cfg) = Box::pin(setup("proxy-retire", "node-r", "10.244.10.0/24")).await;
+    let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+    let nft = Arc::new(FakeNftBackend::new());
+    cfg.proxy = AgentProxy::Fake(Arc::clone(&nft));
+    let a = SocketAddrV4::new(Ipv4Addr::new(10, 244, 10, 10), 8080);
+    let vip = Box::pin(service_with_backend(&admin, "retired", a)).await;
+
+    let agent = Box::pin(start_synced(&cfg)).await;
+    let marker = persisted_marker(&cfg);
+    eventually("the Service is programmed", WAIT, || async {
+        (resolve_live(&nft.state_snapshot(), vip) == BTreeSet::from([a])).then_some(())
+    })
+    .await;
+    assert!(agent.shutdown().await.is_none());
+    assert_owned_table(&nft, &marker, "kept by the clean stop");
+
+    // Endpoint churn while no proxy runs: A is retired, B serves.
+    let mut slice: Kube<EndpointSlice> = get(&admin, Some(NS), "retired-manual").await.unwrap();
+    if let Some(eps) = slice.0.endpoints.as_mut() {
+        eps[0].addresses = Some(vec!["10.244.10.11".to_owned()]);
+    }
+    admin
+        .update_typed(&ctx(), &slice, &UpdateOptions::default())
+        .await
+        .unwrap();
+
+    // A live owner of the table lock: the start fails, nothing touched.
+    cfg.proxy = AgentProxy::OffRetireStaleFake(Arc::clone(&nft));
+    let before = nft.state_snapshot();
+    let held = nft.acquire_table_ownership(RUSTKUBE_TABLE).unwrap();
+    let err = Box::pin(start_agent(cfg.clone()))
+        .await
+        .err()
+        .expect("refused");
+    assert!(err.to_string().contains("retire proxy table"), "{err}");
+    assert_eq!(nft.state_snapshot(), before, "untouched");
+    drop(held);
+
+    let agent = Box::pin(start_agent(cfg.clone())).await.unwrap();
+    assert!(proxy_table(&nft).is_none(), "the kept table is retired");
+    assert!(
+        resolve_live(&nft.state_snapshot(), vip).is_empty(),
+        "no DNAT to A"
+    );
+    assert!(agent.shutdown().await.is_none());
+
+    // A foreign same-named table is never retired.
+    let foreign = Arc::new(FakeNftBackend::new());
+    let other = format!("{OWNER_MARKER_PREFIX}another-cluster").into_bytes();
+    foreign.seed_foreign_table(NFPROTO_INET, RUSTKUBE_TABLE, Some(other));
+    let before = foreign.state_snapshot();
+    cfg.proxy = AgentProxy::OffRetireStaleFake(Arc::clone(&foreign));
+    let agent = Box::pin(start_agent(cfg.clone())).await.unwrap();
+    assert_eq!(foreign.state_snapshot(), before, "foreign table untouched");
+    assert!(agent.shutdown().await.is_none());
     server.shutdown().await.unwrap();
 }
 
