@@ -4093,6 +4093,44 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// F340-R3-9: a `shareProcessNamespace` sandbox whose retained directory
+    /// is still pending (it could not be opened at recovery for another
+    /// reason than its absence) is unknown: its shared PID namespace check
+    /// cannot be made, so it never turns `NotReady` (a teardown of what may
+    /// be a healthy sandbox); the definite verdict returns once the
+    /// directory is reopened.
+    #[test]
+    fn f340_r3_9_a_pending_directory_keeps_a_shared_pid_sandbox_unknown() {
+        let (mut rt, peer, dir, pod, _id) = f340_rebooted_rt_with("f340-r39", true);
+        crate::bootmark::record(rt.journal.dir_fd(), F340_NEW_BOOT).unwrap();
+        crate::wire::send(&peer, &crate::wire::Msg::bare(crate::wire::Op::End), &[]).unwrap();
+        let sb = rt.sandbox_path(&pod).unwrap();
+        if !f340_chmod(&sb, 0o000) {
+            eprintln!("skipped: this user reads mode-000 directories (root)");
+            f340_chmod(&sb, 0o755);
+            return;
+        }
+        let run_fd = f340_run_fd(&dir);
+        rt.recover_in_boot(run_fd.as_fd(), Ok(F340_NEW_BOOT))
+            .unwrap();
+        assert!(rt.sandbox_dirs_pending.contains_key(&pod), "pending");
+        for _relist in 0..2 {
+            let r = rt.sandbox_statuses(false);
+            assert!(
+                matches!(&r, Err((ErrorCode::Unavailable, m)) if m.contains("could not be verified")),
+                "a pending shared-PID sandbox was reported {r:?}"
+            );
+            assert_eq!(f340_scoped_state(&rt, &pod), Some(SandboxState::Unknown));
+        }
+        assert!(!rt.journal.state().sandboxes[&pod].stopped, "not retired");
+        f340_chmod(&sb, 0o755);
+        rt.retry_sandbox_dirs();
+        assert!(rt.sandbox_dirs.contains_key(&pod), "reopened");
+        assert_eq!(f340_state(&rt, &pod), SandboxState::NotReady, "no reaper");
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// F340-R2-10: one sandbox whose state cannot be established never
     /// fails the scoped list (`ListSandboxesV3`): it is listed `Unknown`
     /// (never omitted) and every other sandbox keeps its own verdict.
