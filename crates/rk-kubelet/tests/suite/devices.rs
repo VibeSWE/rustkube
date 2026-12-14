@@ -28,6 +28,7 @@ struct Plugin {
     healthy: Mutex<Vec<String>>,
     allocs: AtomicUsize,
     pre_starts: AtomicUsize,
+    pause_next: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 impl Plugin {
@@ -36,6 +37,7 @@ impl Plugin {
             healthy: Mutex::new(ids.iter().map(|s| (*s).to_owned()).collect()),
             allocs: AtomicUsize::new(0),
             pre_starts: AtomicUsize::new(0),
+            pause_next: Mutex::new(None),
         })
     }
 }
@@ -75,7 +77,13 @@ impl DevicePlugins for Plugin {
                 permissions: "rw".to_owned(),
             });
         }
-        Box::pin(async move { Ok(resp) })
+        let pause = self.pause_next.lock().expect("pause").take();
+        Box::pin(async move {
+            if let Some(gate) = pause {
+                gate.notified().await;
+            }
+            Ok(resp)
+        })
     }
 
     fn pre_start<'a>(&'a self, _resource: &'a str, _ids: Vec<String>) -> DeviceCall<'a, ()> {
@@ -358,10 +366,10 @@ async fn a_node_that_turned_device_plugins_off_stops_advertising_them() {
 }
 
 /// RC15-01: isolate device admission from CPU and Pod slot pressure.
-async fn replacement_after_restart(pending_cleanup: bool, timeout: bool) {
+async fn stopped_job(pending_cleanup: bool) -> (Harness, Arc<Plugin>, String) {
     use rk_kubelet::fake::ContainerScript;
     let plugin = Plugin::new(&["g0"]);
-    let mut h = Harness::start_with(with_plugin(&plugin)).await;
+    let h = Harness::start_with(with_plugin(&plugin)).await;
     h.rt.script(
         "app",
         ContainerScript::exits_after(Duration::from_secs(5), 0),
@@ -389,6 +397,18 @@ async fn replacement_after_restart(pending_cleanup: bool, timeout: bool) {
     );
     h.kubelet.shutdown().await;
     h.rt.fail_container_listing_of(&uid, pending_cleanup);
+    (h, plugin, uid)
+}
+
+async fn replacement_after_restart(pending_cleanup: bool, timeout: bool, split: bool) {
+    let (mut h, plugin, uid) = stopped_job(pending_cleanup).await;
+    if split {
+        // Older kubelets could crash between removing fit and device records.
+        h.kubelet
+            .allocation()
+            .remove_pod(&uid)
+            .expect("remove fit only");
+    }
     let mut replacement = gpu_app();
     replacement.name = "replacement".to_owned();
     let next_uid = h
@@ -440,17 +460,17 @@ async fn replacement_after_restart(pending_cleanup: bool, timeout: bool) {
 
 #[tokio::test(start_paused = true)]
 async fn rc15_replacement_pending() {
-    replacement_after_restart(true, false).await;
+    replacement_after_restart(true, false, false).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn rc15_replacement_clean_control() {
-    replacement_after_restart(false, false).await;
+    replacement_after_restart(false, false, false).await;
 }
 
 #[tokio::test(start_paused = true)]
 async fn rc15_unconfirmed_device_holder_has_bounded_grace() {
-    replacement_after_restart(true, true).await;
+    replacement_after_restart(true, true, false).await;
 }
 
 /// RC15-02: interrupt the first registration checkpoint only. On reboot
@@ -499,4 +519,117 @@ async fn rc15_registration_failed_checkpoint() {
 #[tokio::test(start_paused = true)]
 async fn rc15_registration_persisted_control() {
     registration_after_restart(false).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rc16_device_only_checkpoint_defers_replacement() {
+    replacement_after_restart(true, false, true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rc16_concurrent_replacements_wait_for_confirmed_release() {
+    let (mut h, plugin, uid) = stopped_job(true).await;
+    plugin
+        .healthy
+        .lock()
+        .expect("healthy")
+        .push("g1".to_owned());
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *plugin.pause_next.lock().expect("pause") = Some(gate.clone());
+    let mut app = gpu_app();
+    app.name = "replacement".to_owned();
+    h.create_pod(&pod("first", vec![app.clone()]));
+    h.restart_kubelet().await;
+    wait_until("first Allocate in flight", Duration::from_secs(15), || {
+        plugin.allocs.load(Ordering::SeqCst) == 2
+    })
+    .await;
+    let second = h.create_pod(&pod("second", vec![app])).metadata.uid;
+    tokio::time::sleep(Duration::from_secs(3)).await;
+    gate.notify_one();
+    tokio::time::sleep(Duration::from_secs(10)).await;
+    let pending = h.pod("second").expect("second");
+    assert_ne!(pending.status.phase, "Failed", "{}", pending.status.message);
+    assert!(h.kubelet.allocation().allocated(&second).is_none());
+    assert_eq!(plugin.allocs.load(Ordering::SeqCst), 2);
+    h.rt.fail_container_listing_of(&uid, false);
+    wait_until("both replacements run", Duration::from_secs(60), || {
+        ["first", "second"]
+            .iter()
+            .all(|name| h.pod(name).is_some_and(|p| p.status.phase == "Running"))
+    })
+    .await;
+    assert_eq!(plugin.allocs.load(Ordering::SeqCst), 3);
+    let mappings = ["first", "second"].map(|name| {
+        let id = h.pod(name).expect("running").metadata.uid;
+        let c = h
+            .containers_named(&id, "replacement")
+            .pop()
+            .expect("started");
+        h.rt.container_config(&c.id).expect("config").devices
+    });
+    let [first, next] = mappings;
+    assert_eq!((first.len(), next.len()), (1, 1));
+    assert_ne!(first, next);
+    h.vols.fail_teardowns_of(&uid, false);
+    h.kubelet.shutdown().await;
+}
+
+async fn stale_positive_after_restart(corrupt: bool) {
+    let plugin = Plugin::new(&["g0", "g1"]);
+    let mut h = Harness::start_with(with_plugin(&plugin)).await;
+    wait_until("advertised", Duration::from_secs(60), || {
+        node_gpus(&h) == gpus(2)
+    })
+    .await;
+    h.kubelet.shutdown().await;
+    if corrupt {
+        h.config
+            .checkpoints
+            .as_ref()
+            .expect("store")
+            .store(rk_kubelet::devices::CHECKPOINT_FILE, b"v9\n")
+            .expect("damage checkpoint");
+    } else {
+        // Pre-fix Node with a positive device count and no local registration.
+        h.config.checkpoints = Some(Arc::new(CheckpointDir::in_memory()));
+    }
+    let dir = tempfile::tempdir().expect("dir");
+    h.config.device_plugins = Some(DevicePluginsHandle::serve_dir(dir.path()));
+    h.restart_kubelet().await;
+    let uid = h.create_pod(&pod("bound", vec![gpu_app()])).metadata.uid;
+    tokio::time::sleep(h.config.node_status_update_frequency * 3).await;
+    assert!(
+        h.containers_named(&uid, "app").is_empty(),
+        "created a container without its requested device"
+    );
+    assert_eq!(node_gpus(&h), gpus(0));
+    assert!(
+        h.pod("bound")
+            .is_some_and(|p| p.status.reason == "UnexpectedAdmissionError")
+    );
+    h.kubelet.shutdown().await;
+    h.config.device_plugins = Some(DevicePluginsHandle(Arc::new(Host(plugin.clone()))));
+    h.restart_kubelet().await;
+    wait_until("capacity recovered", Duration::from_secs(60), || {
+        node_gpus(&h) == gpus(2)
+    })
+    .await;
+    h.create_pod(&pod("after", vec![gpu_app()]));
+    wait_until("allocated", Duration::from_secs(60), || {
+        h.pod("after").is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    assert_eq!(plugin.allocs.load(Ordering::SeqCst), 1);
+    h.kubelet.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rc16_corrupt_checkpoint_never_admits_using_stale_capacity() {
+    stale_positive_after_restart(true).await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn rc16_legacy_missing_registration_never_admits_using_stale_capacity() {
+    stale_positive_after_restart(false).await;
 }

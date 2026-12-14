@@ -409,16 +409,23 @@ async fn restored_device_deferral_requires_enough_healthy_reclaimable_ids() {
             .unwrap();
     }
     let restored = mgr(&f, &store);
-    let waiting = BTreeSet::from(["done".to_owned()]);
+    restored
+        .allocate_pod(&pod("active", vec![], vec![ctr("a", "1")]))
+        .await
+        .unwrap();
     let replacement = pod("new", vec![ctr("init", "1")], vec![ctr("a", "1")]);
-    assert!(restored.waiting_for_devices(&replacement, &waiting));
-    assert!(!restored.waiting_for_devices(&replacement, &BTreeSet::new()));
-    assert!(!restored.waiting_for_devices(
-        &pod("new", vec![], vec![ctr("a", "1"), ctr("b", "1")]),
-        &waiting
-    ));
+    assert!(restored.waiting_for_devices(&replacement));
+    assert!(
+        !restored.waiting_for_devices(&pod("new", vec![], vec![ctr("a", "1"), ctr("b", "1")]),)
+    );
     f.edit(|r| r.healthy.retain(|id| id == "g0"));
-    assert!(!restored.waiting_for_devices(&replacement, &waiting));
+    assert!(!restored.waiting_for_devices(&replacement));
+    f.edit(|r| r.healthy.push("g1".to_owned()));
+    restored
+        .allocate_pod(&pod("done", vec![], vec![ctr("a", "1")]))
+        .await
+        .unwrap();
+    assert!(!restored.waiting_for_devices(&replacement));
     assert_eq!(f.allocs.load(Ordering::SeqCst), 2);
 }
 
@@ -464,4 +471,160 @@ async fn unreadable_checkpoint_cannot_turn_missing_devices_into_empty_options() 
     assert!(m.run_options(&old, &ctr("c", "1")).await.is_err());
     let next = pod("new", vec![], vec![ctr("c", "1")]);
     assert!(rejection(m.allocate_pod(&next).await).contains("unknown"));
+}
+
+#[tokio::test]
+async fn rc16_failed_device_release_must_be_retried_durably() {
+    let f = Fake::with(&["g0"]);
+    let store = Arc::new(CheckpointDir::in_memory());
+    let m = mgr(&f, &store);
+    m.allocate_pod(&pod("old", vec![], vec![ctr("app", "1")]))
+        .await
+        .unwrap();
+    m.deactivate("old");
+    store.set_fail_writes(true);
+    assert!(m.remove_pod("old").is_err());
+    store.set_fail_writes(false);
+    m.remove_pod("old").unwrap();
+    assert!(
+        mgr(&f, &store).uids().is_empty(),
+        "removed UID came back after reboot"
+    );
+}
+
+#[tokio::test]
+async fn rc16_plain_pod_recovery_does_not_drop_resource_ownership() {
+    let f = Fake::with(&["g0"]);
+    let store = Arc::new(CheckpointDir::in_memory());
+    mgr(&f, &store).sync_registered().unwrap();
+    store.store(CHECKPOINT_FILE, b"v9\n").unwrap();
+    f.resources.lock().unwrap().clear();
+    let m = DeviceManager::new(f.clone(), store.clone(), ["plain".to_owned()]);
+    m.allocate_pod(&pod("plain", vec![], vec![v1::Container::default()]))
+        .await
+        .unwrap();
+    assert!(!m.is_closed());
+    for current in [&m, &mgr(&f, &store)] {
+        assert_eq!(current.node_resources(), [(GPU.to_owned(), 0, 0)]);
+        let req = pod("new", vec![], vec![ctr("a", "1")]);
+        assert!(current.allocate_pod(&req).await.is_err());
+        assert!(current.run_options(&req, &ctr("a", "1")).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn rc16_legacy_ownership_preserves_declared_admin_resources() {
+    let f = Arc::new(Fake::default());
+    let store = Arc::new(CheckpointDir::in_memory());
+    let admin = "example.com/tickets";
+    let mut node = v1::Node::default();
+    let one = Quantity::parse("1").unwrap();
+    node.status.allocatable = Some(BTreeMap::from([
+        (GPU.to_owned(), one.clone()),
+        (admin.to_owned(), one.clone()),
+    ]));
+    node.metadata.annotations = Some(BTreeMap::from([(
+        ADMIN_RESOURCES.to_owned(),
+        admin.to_owned(),
+    )]));
+    for _ in 0..2 {
+        let m = mgr(&f, &store);
+        m.adopt_node_resources(&node);
+        assert_eq!(m.node_resources(), [(GPU.to_owned(), 0, 0)]);
+        let mut c = ctr("c", "1");
+        c.resources.limits = Some(BTreeMap::from([(admin.to_owned(), one.clone())]));
+        let plain = pod("admin", vec![], vec![c.clone()]);
+        m.allocate_pod(&plain).await.unwrap();
+        assert!(m.run_options(&plain, &c).await.unwrap().devices.is_empty());
+        assert!(
+            m.allocate_pod(&pod("gpu", vec![], vec![ctr("c", "1")]))
+                .await
+                .is_err()
+        );
+    }
+}
+
+#[tokio::test]
+async fn rc16_declared_admin_only_holders_do_not_block_gpu_recovery() {
+    let f = Fake::with(&["g0"]);
+    let store = Arc::new(CheckpointDir::in_memory());
+    mgr(&f, &store).sync_registered().unwrap();
+    let gpu = f.resources.lock().unwrap().remove(GPU).unwrap();
+    store.store(CHECKPOINT_FILE, b"corrupt").unwrap();
+    let admin = "example.com/tickets";
+    let mut node = v1::Node::default();
+    // An annotation cannot revoke established plugin ownership.
+    node.metadata.annotations = Some(BTreeMap::from([(
+        ADMIN_RESOURCES.to_owned(),
+        format!("{admin}, {GPU}"),
+    )]));
+    let one = Quantity::parse("1").unwrap();
+    node.status.allocatable = Some(BTreeMap::from([
+        (GPU.to_owned(), one.clone()),
+        (admin.to_owned(), one.clone()),
+    ]));
+    let m = DeviceManager::new(f.clone(), store.clone(), ["old".to_owned()]);
+    m.adopt_node_resources(&node);
+    let mut c = ctr("c", "1");
+    c.resources.limits = Some(BTreeMap::from([(admin.to_owned(), one)]));
+    let new = pod("new", vec![], vec![c.clone()]);
+    let request = pod("gpu", vec![], vec![ctr("a", "1")]);
+    assert!(m.is_closed());
+    assert!(m.allocate_pod(&request).await.is_err());
+    m.allocate_pod(&new).await.unwrap();
+    assert!(m.run_options(&new, &c).await.unwrap().devices.is_empty());
+    assert!(
+        m.is_closed(),
+        "unrelated admission must not release the old holder"
+    );
+    f.resources.lock().unwrap().insert(GPU.to_owned(), gpu);
+    assert_eq!(m.node_resources(), [(GPU.to_owned(), 0, 0)]);
+    let old = pod("old", vec![], vec![c.clone()]);
+    m.allocate_pod(&old).await.unwrap();
+    assert!(!m.is_closed());
+    assert!(m.run_options(&old, &c).await.unwrap().devices.is_empty());
+    assert_eq!(m.node_resources(), [(GPU.to_owned(), 1, 1)]);
+    m.allocate_pod(&request).await.unwrap();
+    assert_eq!(ids(&m, "gpu", "a"), ["g0"]);
+    assert_eq!(f.allocs.load(Ordering::SeqCst), 1);
+    assert_eq!(ids(&mgr(&f, &store), "gpu", "a"), ["g0"]);
+}
+
+#[tokio::test]
+async fn rc16_plugin_reclaims_declared_name_without_releasing_mixed_holder() {
+    let f = Fake::with(&["g0"]);
+    let store = Arc::new(CheckpointDir::in_memory());
+    store.store(CHECKPOINT_FILE, b"corrupt").unwrap();
+    let m = DeviceManager::new(f.clone(), store.clone(), ["mixed".to_owned()]);
+    let mut node = v1::Node::default();
+    let admin = "example.com/tickets";
+    node.metadata.annotations = Some(BTreeMap::from([(
+        ADMIN_RESOURCES.to_owned(),
+        format!("{admin}, {GPU}"),
+    )]));
+    m.adopt_node_resources(&node);
+    let mut app = ctr("main", "1");
+    app.resources.limits = Some(BTreeMap::from([(
+        admin.to_owned(),
+        Quantity::parse("1").unwrap(),
+    )]));
+    let init = ctr("init", "1");
+    let mixed = pod("mixed", vec![init.clone()], vec![app.clone()]);
+    m.allocate_pod(&mixed).await.unwrap();
+    assert!(m.is_closed());
+    assert!(m.run_options(&mixed, &init).await.is_err());
+    assert!(
+        m.run_options(&mixed, &app)
+            .await
+            .unwrap()
+            .devices
+            .is_empty()
+    );
+    assert_eq!(m.node_resources(), [(GPU.to_owned(), 0, 0)]);
+    f.resources.lock().unwrap().clear();
+    m.deactivate("mixed");
+    assert!(!m.is_closed());
+    let next = pod("next", vec![], vec![ctr("app", "1")]);
+    assert!(m.allocate_pod(&next).await.is_err());
+    assert_eq!(f.allocs.load(Ordering::SeqCst), 0);
 }

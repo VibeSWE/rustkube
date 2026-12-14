@@ -762,6 +762,9 @@ impl<E: KubeletEnv> Kubelet<E> {
             sh.deps.clock.now(),
         )
         .await?;
+        if let Some(dm) = &sh.devices {
+            dm.adopt_node_resources(&node);
+        }
         self.lease.set_node_uid(&node.metadata.uid);
         // Upstream `kubelet.go`: the node lease controller runs on its own
         // right after registration, independent of pod sync / orphan sweeps.
@@ -1392,13 +1395,12 @@ async fn sweep_orphans<E: KubeletEnv>(
                 // still holding the reap claim, so no concurrent worker can
                 // race the release.
                 // Free devices before ending this orphan's admission deferral.
-                let dev_ok = sh.release_devices(uid);
-                let alloc_ok = sh.alloc.remove_pod(uid).is_ok();
+                let alloc_ok = sh.release_devices(uid) && sh.alloc.remove_pod(uid).is_ok();
                 let userns_ok = sh.userns.release(uid).is_ok();
                 let ev_ok = sh.eviction_ckpt.release(uid).is_ok();
                 drop(claim);
                 released_any = true;
-                if alloc_ok && userns_ok && ev_ok && dev_ok {
+                if alloc_ok && userns_ok && ev_ok {
                     lock(pending_releases).remove(uid);
                     if !checkpoint_only.contains(uid) {
                         cleaned += 1;
