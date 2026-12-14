@@ -6,34 +6,83 @@
 #   foreign     hostPath PV (not local-path), path present with a sentinel: strict import refuses it; with the
 #               --skip-rejects override it is held fail-closed (no pod mounts it) and its data is byte-identical
 #   foreign_abs hostPath DirectoryOrCreate PV whose path is ABSENT: never created (no empty replacement dir)
+#   lp_local    local-path PV of volumeType `local` (PVC annotation), Retain + handoff like lp_ok, read on RustKube by a
+#               pod with fsGroup $FSG_RK: the CSI bridge applies fsGroup on publish (upstream parity) -- gid := fsGroup,
+#               mode |= 0660, directories also |= 02110 -- and nothing else changes
+#   *_perms_*   uid/gid/mode of every file of every migrated PV before the import, after the RustKube mounts and after
+#               the rollback: unchanged for the hostPath-type local-path PVs (the K3s default) and the foreign PV; the
+#               upstream fsGroup change only for lp_local; any other change fails
 #   i915        synthetic gpu.intel.com/i915 device plugin: workload held until re-registration (see below)
 # Every case prints `CASE <name> PASS|FAIL <why>` to $O/cases.txt; any FAIL fails the run.
 BUSY="docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
 HZ=/var/lib/rk-hazard
 case_line() { echo "CASE $1 $2 ${*:3}" | tee -a "$O/cases.txt"; }
 dirsum() { [ -d "$1" ] || { echo ABSENT; return; }; (cd "$1" && find . -type f -print0 | sort -z | xargs -0 -r sha256sum | sha256sum | cut -c1-64); }
-pod_yaml() { # name claim mode(write|read) [node]
-  local cmd
-  if [ "$3" = write ]; then cmd='head -c 65536 /dev/urandom > /v/sentinel.bin && sha256sum /v/sentinel.bin > /v/sentinel.sha && sync'
-  else cmd='sha256sum -c /v/sentinel.sha'; fi
+FSG_RK=4242
+perms() { [ -d "$1" ] || { echo ABSENT; return; }; (cd "$1" && find . -printf '%p\t%U\t%G\t%m\t%y\n' | LC_ALL=C sort); }
+perms_snap() { # tag: every migrated PV's uid/gid/mode manifest -> $O/perms/<name>.<tag>
+  local n path kind; mkdir -p "$O/perms"
+  while read -r n path kind; do perms "$path" >"$O/perms/$n.$1"; done <"$O/perm-paths.txt"
+}
+perms_check() { # name base-tag tag expect(same|fsgroup) case
+  python3 -I - "$O/perms/$1.$2" "$O/perms/$1.$3" "$4" "$FSG_RK" <<'PY'
+import sys
+base, now, expect, fsg = sys.argv[1], sys.argv[2], sys.argv[3], int(sys.argv[4])
+def load(p):
+    d = {}
+    for l in open(p):
+        f = l.rstrip("\n").split("\t")
+        if len(f) == 5:
+            d[f[0]] = (int(f[1]), int(f[2]), int(f[3], 8), f[4])
+        elif l.strip() == "ABSENT":
+            d["<absent>"] = None
+    return d
+b, n = load(base), load(now)
+want = {}
+for path, v in b.items():
+    if v is None or expect == "same" or v[3] == "l":
+        want[path] = v
+        continue
+    uid, gid, mode, typ = v
+    mode |= 0o660 | (0o2110 if typ == "d" else 0)   # upstream SetVolumeOwnership (rwMask, dirs: setgid + execMask)
+    want[path] = (uid, fsg, mode, typ)
+bad = []
+for path in sorted(set(want) | set(n)):
+    if want.get(path, "missing") != n.get(path, "missing"):
+        fmt = lambda v: v if isinstance(v, str) or v is None else f"uid={v[0]} gid={v[1]} mode={v[2]:o} {v[3]}"
+        bad.append(f"{path}: want {fmt(want.get(path, 'missing'))} got {fmt(n.get(path, 'missing'))}")
+print(("OK " + str(len(n)) + " entries") if not bad else ("DIFF " + "; ".join(bad[:4]) + (f" (+{len(bad)-4} more)" if len(bad) > 4 else "")))
+sys.exit(1 if bad else 0)
+PY
+}
+perms_case() { # name base tag expect case-name
+  local out; if out=$(perms_check "$1" "$2" "$3" "$4"); then case_line "$5" PASS "$4: $out"; else case_line "$5" FAIL "$4 expected: $out"; fi; }
+pod_yaml() { # name claim mode(write|write2|read); FSG=<gid> adds a pod fsGroup
+  local cmd sc=""
+  case $3 in
+    write) cmd='head -c 65536 /dev/urandom > /v/sentinel.bin && sha256sum /v/sentinel.bin > /v/sentinel.sha && sync';;
+    write2) cmd='mkdir -p /v/sub && head -c 65536 /dev/urandom > /v/sentinel.bin && head -c 4096 /dev/urandom > /v/sub/f.bin && chmod 0600 /v/sub/f.bin && sha256sum /v/sentinel.bin /v/sub/f.bin > /v/sentinel.sha && sync';;
+    *) cmd='sha256sum -c /v/sentinel.sha';;
+  esac
+  [ -n "${FSG:-}" ] && sc="securityContext: {fsGroup: $FSG}"
   cat <<EOF
 apiVersion: v1
 kind: Pod
 metadata: {name: $1, namespace: default, labels: {rk-hazard: "1"}}
 spec:
   restartPolicy: Never
-  nodeName: $NODE
+  $sc
   tolerations: [{operator: Exists}]
   containers:
   - {name: c, image: $BUSY, command: ["sh", "-ec", "cd /v && $cmd"], volumeMounts: [{name: v, mountPath: /v}]}
   volumes: [{name: v, persistentVolumeClaim: {claimName: $2}}]
 EOF
 }
-pvc_yaml() { # name storageClass [volumeName]
+pvc_yaml() { # name storageClass [volumeName]; VOLTYPE=local adds the local-path-provisioner volumeType annotation
   cat <<EOF
 apiVersion: v1
 kind: PersistentVolumeClaim
-metadata: {name: $1, namespace: default}
+metadata: {name: $1, namespace: default${VOLTYPE:+, annotations: {volumeType: $VOLTYPE\}}}
 spec:
   accessModes: [ReadWriteOnce]
   storageClassName: "$2"
@@ -72,16 +121,22 @@ hazards_on_k3s() { # K3s up (agent on, local-path provisioner): create the four 
   pvc_yaml rr-foreign-abs "" rr-foreign-abs | kc "$kc" apply -f -
   pvc_yaml rr-lp-ok local-path | kc "$kc" apply -f -
   pvc_yaml rr-lp-del local-path | kc "$kc" apply -f -
+  VOLTYPE=local pvc_yaml rr-lp-local local-path | kc "$kc" apply -f -
   pod_yaml rr-w-lp-ok rr-lp-ok write | kc "$kc" apply -f -
   pod_yaml rr-w-lp-del rr-lp-del write | kc "$kc" apply -f -
-  for p in rr-w-lp-ok rr-w-lp-del; do wait_phase "$kc" "$p" Succeeded 300 || { kc "$kc" describe pod "$p" | tail -20; return 1; }; done
-  kc "$kc" delete pod rr-w-lp-ok rr-w-lp-del --wait=true >/dev/null
+  pod_yaml rr-w-lp-local rr-lp-local write2 | kc "$kc" apply -f -
+  for p in rr-w-lp-ok rr-w-lp-del rr-w-lp-local; do wait_phase "$kc" "$p" Succeeded 300 || { kc "$kc" describe pod "$p" | tail -20; return 1; }; done
+  kc "$kc" delete pod rr-w-lp-ok rr-w-lp-del rr-w-lp-local --wait=true >/dev/null
   rm -rf "$HZ/absent"   # K3s's own hostPath setup may have created it (DirectoryOrCreate); the case needs it absent
-  PV_LP_OK=$(pv_of "$kc" rr-lp-ok); PV_LP_DEL=$(pv_of "$kc" rr-lp-del)
-  kc "$kc" patch pv "$PV_LP_OK" -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}' >/dev/null
-  P_LP_OK=$(pv_path "$kc" "$PV_LP_OK"); P_LP_DEL=$(pv_path "$kc" "$PV_LP_DEL")
-  for v in rr-foreign rr-foreign-abs "$PV_LP_OK" "$PV_LP_DEL"; do echo "$v $(kc "$kc" get pv "$v" -o 'jsonpath={.metadata.uid}')"; done > "$O/hazard-uids.txt"
-  { echo "lp_ok $P_LP_OK $(dirsum "$P_LP_OK")"; echo "lp_delete $P_LP_DEL $(dirsum "$P_LP_DEL")"
+  PV_LP_OK=$(pv_of "$kc" rr-lp-ok); PV_LP_DEL=$(pv_of "$kc" rr-lp-del); PV_LP_LOCAL=$(pv_of "$kc" rr-lp-local)
+  for v in "$PV_LP_OK" "$PV_LP_LOCAL"; do kc "$kc" patch pv "$v" -p '{"spec":{"persistentVolumeReclaimPolicy":"Retain"}}' >/dev/null; done
+  P_LP_OK=$(pv_path "$kc" "$PV_LP_OK"); P_LP_DEL=$(pv_path "$kc" "$PV_LP_DEL"); P_LP_LOCAL=$(pv_path "$kc" "$PV_LP_LOCAL")
+  [ -n "$(kc "$kc" get pv "$PV_LP_LOCAL" -o 'jsonpath={.spec.local.path}')" ] && case_line lp_local_fixture PASS "provisioner made a local-type PV" \
+    || case_line lp_local_fixture FAIL "local-path-provisioner ignored volumeType=local (hostPath PV); the fsGroup case is void"
+  { echo "lp_ok $P_LP_OK hostPath"; echo "lp_delete $P_LP_DEL hostPath"; echo "lp_local $P_LP_LOCAL local"; echo "foreign $HZ/present hostPath"; } >"$O/perm-paths.txt"
+  perms_snap k3s0
+  for v in rr-foreign rr-foreign-abs "$PV_LP_OK" "$PV_LP_DEL" "$PV_LP_LOCAL"; do echo "$v $(kc "$kc" get pv "$v" -o 'jsonpath={.metadata.uid}')"; done > "$O/hazard-uids.txt"
+  { echo "lp_ok $P_LP_OK $(dirsum "$P_LP_OK")"; echo "lp_delete $P_LP_DEL $(dirsum "$P_LP_DEL")"; echo "lp_local $P_LP_LOCAL $(dirsum "$P_LP_LOCAL")"
     echo "foreign $HZ/present $(dirsum "$HZ/present")"; echo "foreign_abs $HZ/absent $(dirsum "$HZ/absent")"; } > "$O/hazard-digests.k3s.txt"
   cat "$O/hazard-uids.txt" "$O/hazard-digests.k3s.txt"
 }
@@ -97,10 +152,14 @@ hazards_on_rustkube() { # RustKube up with --adopt-k3s-local-path: hand off lp_o
   local kc=$RK_KC p
   wait_sa "$kc" || return 1
   kc "$kc" annotate pv "$PV_LP_OK" local.csi.rustkube.io/ownership-handoff=true --overwrite >/dev/null
+  kc "$kc" annotate pv "$PV_LP_LOCAL" local.csi.rustkube.io/ownership-handoff=true --overwrite >/dev/null
   pod_yaml rr-r-lp-ok rr-lp-ok read | kc "$kc" apply -f -
+  FSG=$FSG_RK pod_yaml rr-r-lp-local rr-lp-local read | kc "$kc" apply -f -
   for p in lp-del:rr-lp-del foreign:rr-foreign foreign-abs:rr-foreign-abs; do pod_yaml "rr-r-${p%%:*}" "${p#*:}" read | kc "$kc" apply -f - || true; done
   if wait_phase "$kc" rr-r-lp-ok Succeeded 180; then case_line lp_ok_rustkube PASS "handed-off local-path PV mounted, K3s bytes verified on RustKube"
   else case_line lp_ok_rustkube FAIL "reader not Succeeded: $(kc "$kc" get pod rr-r-lp-ok -o 'jsonpath={.status.phase}' 2>&1)"; kc "$kc" describe pod rr-r-lp-ok | tail -15 >>"$O/rehearsal.log"; fi
+  if wait_phase "$kc" rr-r-lp-local Succeeded 180; then case_line lp_local_rustkube PASS "handed-off local-type PV mounted with fsGroup $FSG_RK, K3s bytes verified"
+  else case_line lp_local_rustkube FAIL "fsGroup reader not Succeeded: $(kc "$kc" get pod rr-r-lp-local -o 'jsonpath={.status.phase}' 2>&1)"; kc "$kc" describe pod rr-r-lp-local | tail -15 >>"$O/rehearsal.log"; fi
   sleep 60
   for p in lp-del foreign foreign-abs; do
     ph=$(kc "$kc" get pod "rr-r-$p" -o 'jsonpath={.status.phase}' 2>/dev/null || echo absent)
@@ -108,6 +167,9 @@ hazards_on_rustkube() { # RustKube up with --adopt-k3s-local-path: hand off lp_o
       *) case_line "${p//-/_}_held" PASS "no RustKube pod mounted it (phase ${ph:-none})";; esac
     kc "$kc" describe pod "rr-r-$p" 2>/dev/null | grep -E -A3 'Events:' | tail -4 >>"$O/rehearsal.log" || true
   done
+  perms_snap rk
+  for n in lp_ok lp_delete foreign; do perms_case "$n" k3s0 rk same "${n}_perms_rustkube"; done
+  perms_case lp_local k3s0 rk fsgroup lp_local_perms_rustkube
   [ -e "$HZ/absent" ] && case_line foreign_abs_not_created FAIL "RustKube created the absent hostPath $HZ/absent" \
                       || case_line foreign_abs_not_created PASS "absent hostPath still absent"
   kc "$kc" delete pod -l rk-hazard=1 --wait=true --timeout=120s >/dev/null 2>&1 || true
@@ -128,8 +190,14 @@ hazards_after_rollback() { # K3s again: uids, bytes, absent path, and K3s reads 
       || case_line "pv_${v//-/_}_uid" FAIL "PV $v missing or uid changed after rollback"
   done < "$O/hazard-uids.txt"
   pod_yaml rr-k-lp-ok rr-lp-ok read | kc "$kc" apply -f -
+  pod_yaml rr-k-lp-local rr-lp-local read | kc "$kc" apply -f -
   wait_phase "$kc" rr-k-lp-ok Succeeded 240 && case_line lp_ok_k3s PASS "K3s reads the handed-off volume after rollback" \
     || case_line lp_ok_k3s FAIL "K3s reader not Succeeded: $(kc "$kc" get pod rr-k-lp-ok -o 'jsonpath={.status.phase}' 2>&1)"
+  wait_phase "$kc" rr-k-lp-local Succeeded 240 && case_line lp_local_k3s PASS "K3s reads the handed-off local-type volume after rollback" \
+    || case_line lp_local_k3s FAIL "K3s reader not Succeeded: $(kc "$kc" get pod rr-k-lp-local -o 'jsonpath={.status.phase}' 2>&1)"
+  perms_snap k3s1
+  for n in lp_ok lp_delete foreign; do perms_case "$n" k3s0 k3s1 same "${n}_perms_rollback"; done
+  perms_case lp_local rk k3s1 same lp_local_perms_rollback
 }
 
 # ---- i915 device-plugin case (coordinator 2026-12-14, rc17; homelab Intel GPU plugin). A synthetic
