@@ -15,7 +15,10 @@ use rk_cni::overlay::RuleOp;
 use rustkube_server_single::pod_overlay::{REPLY_TABLE, is_owned_device};
 
 use super::handles::{self, Handles};
-use super::{CNI_NETWORK, CniAttachment, HostportRules, Layout, OWNED_ROUTE_PROTOCOL, Step, scan};
+use super::{
+    CNI_NETWORK, CniAttachment, HostportRules, Layout, LogindDropin, OWNED_ROUTE_PROTOCOL, Step,
+    scan,
+};
 
 /// `SIGTERM` → `SIGKILL` grace for stray `rustkube` processes (a server
 /// drains its pods first).
@@ -182,7 +185,55 @@ pub fn run_step(handles: &Handles, layout: &Layout, st: &Step) -> Result<(), Str
         Step::DeleteNftTable { family, name } => delete_nft_table(family, name),
         Step::RemoveTree(t) => handles.remove_tree(t),
         Step::RemoveFile(f) => handles.remove_file(f),
+        Step::RemoveLogindDropin(f) => {
+            remove_logind_dropin(handles, f, &rk_kubelet::logind::system_bus())
+        }
     }
+}
+
+/// F-342: removes `f` through `handles` (its directory is a fixed root,
+/// [`handles::roots`]) only while it is still exactly RustKube's drop-in
+/// (a file replaced since the scan is left alone; it is read and unlinked
+/// through the same directory handle), then makes logind reload its
+/// configuration over the system bus `bus`, as the kubelet does after
+/// writing it. Already gone is success; no bus means no logind to reload.
+///
+/// # Errors
+/// The file is not RustKube's any more, cannot be read or removed, its
+/// directory is unsafe ([`Handles::dir`]), or logind cannot be told to
+/// reload (the old `InhibitDelayMaxSec` then stays in force until logind
+/// restarts).
+pub fn remove_logind_dropin(handles: &Handles, f: &Path, bus: &Path) -> Result<(), String> {
+    let Some((dir, name)) = scan::dropin_dir(handles, f)? else {
+        return Ok(());
+    };
+    match scan::dropin_in(dir.as_fd(), name) {
+        LogindDropin::Ours => {}
+        LogindDropin::Absent => return Ok(()),
+        LogindDropin::Foreign => {
+            return Err(format!(
+                "{} is no longer RustKube's logind drop-in: left alone",
+                f.display()
+            ));
+        }
+        LogindDropin::Unreadable(e) => {
+            return Err(format!("read {}: {e}: left alone", f.display()));
+        }
+    }
+    match rustix::fs::unlinkat(&dir, name, rustix::fs::AtFlags::empty()) {
+        Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+        Err(e) => return Err(format!("remove {}: {e}", f.display())),
+    }
+    if !bus.exists() {
+        return Ok(());
+    }
+    rk_kubelet::logind::reload_logind_conf(bus).map_err(|e| {
+        format!(
+            "removed {} but logind did not reload ({e}): its InhibitDelayMaxSec stays until \
+             logind restarts (`systemctl restart systemd-logind`)",
+            f.display()
+        )
+    })
 }
 
 /// Deletes `name` only while it still passes [`is_owned_device`] (a device
