@@ -41,6 +41,7 @@ pub mod export_secrets;
 pub mod hpa;
 pub mod import_kms;
 pub mod plan;
+pub mod rollback_nodes;
 pub mod source;
 pub mod sqlite;
 pub mod write;
@@ -453,12 +454,15 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     if cmd == "verify-export" {
         return export_cli::run_verify_export(rest, out, err);
     }
+    if cmd == "verify-rollback-node" {
+        return export_cli::run_verify_rollback_node(rest, out, err);
+    }
     if cmd == "-h" || cmd == "--help" || rest.iter().any(|a| a == "-h" || a == "--help") {
         return help(out, USAGE);
     }
     if cmd != "import-snapshot" {
         let msg = format!(
-            "unknown migrate command `{cmd}` (expected `import-snapshot`, `export-snapshot`, or `verify-export`)"
+            "unknown migrate command `{cmd}` (expected `import-snapshot`, `export-snapshot`, `verify-export`, or `verify-rollback-node`)"
         );
         return usage_or_json(out, err, as_json, "migrate", &msg, USAGE);
     }

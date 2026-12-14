@@ -65,6 +65,11 @@ pub struct ConvertedLocalPv {
     pub path: String,
     /// The single node the PV's affinity pins it to.
     pub node: String,
+    /// The rk-csi-local volume id whose durable identity record the node
+    /// check compares the directory with (RC16FA-11-B): the CSI
+    /// `volumeHandle`, or the PV name for a stored local-path PV (the id
+    /// adoption gives it).
+    pub volume_id: String,
     /// `true` for a stored `rancher.io/local-path` `hostPath`/`local` PV
     /// (served by adoption, never rewritten to CSI in storage); `false` for a
     /// `local.csi.rustkube.io` PV converted back.
@@ -179,6 +184,7 @@ pub(crate) fn export_pv(
         .csi
         .as_ref()
         .ok_or_else(|| "missing spec.csi".to_owned())?;
+    let volume_id = csi.volume_handle.clone();
     let attrs = csi.volume_attributes.as_ref();
     let path = attrs
         .and_then(|m| m.get(LOCAL_CSI_PATH_ATTR))
@@ -277,6 +283,7 @@ pub(crate) fn export_pv(
         target_kind: target_kind.to_owned(),
         path: path.to_owned(),
         node: pinned,
+        volume_id,
         rancher: false,
     };
     self_checked(out, info)
@@ -463,6 +470,7 @@ fn export_local_path_pv(pv: &PersistentVolume) -> Result<Option<LocalPathExport>
             target_kind: kind.to_owned(),
             path: path.to_owned(),
             node,
+            volume_id: name.clone(),
             rancher: true,
         },
     )))
