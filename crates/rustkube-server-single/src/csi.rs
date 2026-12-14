@@ -171,21 +171,133 @@ pub fn run_csi_preflight(
             format!("resolve --data-dir {}: {e}", config.data_dir.display()),
         )
     })?;
-    let kubelet_root = data_dir.join("kubelet");
-    let root = csi_root(&kubelet_root);
-    let driver_cfg = local_driver_config_with_options(
+    run_node_csi_preflight(
         &data_dir,
         &config.node_name,
-        &root,
         config.adopt_k3s_local_path,
         &config.k3s_storage_root,
+    )
+    .map_err(|e| crate::ServerError::new(crate::ErrorKind::Config, e))
+}
+
+/// RC16FA-09-B: the node-level part of [`run_csi_preflight`] (`data_dir`
+/// already absolute), shared with a joined worker: the same driver
+/// configuration [`LocalCsi::open_node`] would open, queried read-only.
+///
+/// # Errors
+/// Unreadable, symlinked or corrupt CSI state.
+pub fn run_node_csi_preflight(
+    data_dir: &Path,
+    node_name: &str,
+    adopt_k3s_local_path: bool,
+    k3s_root: &Path,
+) -> Result<Vec<rk_csi_local::AdoptedPublicationOutsideRoot>, String> {
+    let root = csi_root(&data_dir.join("kubelet"));
+    let driver_cfg = local_driver_config_with_options(
+        data_dir,
+        node_name,
+        &root,
+        adopt_k3s_local_path,
+        k3s_root,
     );
     rk_csi_local::recovery::adopted_publications_at_storage_root(
         &driver_cfg.storage_root,
         driver_cfg.storage_base.as_deref(),
         &driver_cfg.local_path_roots,
     )
-    .map_err(|e| crate::ServerError::new(crate::ErrorKind::Config, e.message().to_owned()))
+    .map_err(|e| e.message().to_owned())
+}
+
+/// RC16FA-09-B: [`check_startup_csi_preflight`] for a node that opens its
+/// built-in driver with [`LocalCsi::open_node`] (a joined worker): run
+/// before its runtime or kubelet starts, it refuses (with the drain and
+/// offline recovery instructions) while `<data_dir>/csi-local/state` still
+/// records a writable publication or stage of an adopted volume whose
+/// local-path root this start would not enable, so a restart can never
+/// forget a live mount. Read-only; a fresh node passes.
+///
+/// # Errors
+/// The refusal, or why the state could not be read.
+pub fn check_node_csi_preflight(
+    data_dir: &Path,
+    node_name: &str,
+    adopt_k3s_local_path: bool,
+    k3s_root: &Path,
+) -> Result<(), String> {
+    let abs = resolve_abs_data_dir(data_dir)
+        .map_err(|e| format!("resolve --data-dir {}: {e}", data_dir.display()))?;
+    let active = run_node_csi_preflight(&abs, node_name, adopt_k3s_local_path, k3s_root)?;
+    if active.is_empty() {
+        return Ok(());
+    }
+    Err(rk_csi_local::format_adopted_publications_refusal(
+        &active,
+        Some(&abs),
+    ))
+}
+
+/// RC16FA-09-B: every publication or stage recorded under
+/// `<data_dir>/csi-local/state` (read only; a fresh node has none).
+///
+/// # Errors
+/// An unresolvable `data_dir`, or unreadable, symlinked or corrupt state.
+pub fn recorded_csi_publications(
+    data_dir: &Path,
+) -> Result<Vec<rk_csi_local::PublicationRecord>, String> {
+    let abs = resolve_abs_data_dir(data_dir)
+        .map_err(|e| format!("resolve --data-dir {}: {e}", data_dir.display()))?;
+    let state = abs.join("csi-local").join("state");
+    rk_csi_local::state::read_publications(&state)
+        .map_err(|e| format!("read {}: {}", state.display(), e.message()))
+}
+
+/// RC16FA-09-B: refuses a node start on which no built-in driver will serve
+/// `<data_dir>/csi-local/state` (`no_driver` says why: `--no-local-csi`, or
+/// the CSI host failed to start) while that state still records any
+/// publication or stage: nothing on this start could unpublish them, so the
+/// kubelet would report the volumes unused and could tear their pods down
+/// over live mounts. Every local root counts as disabled. Read only.
+///
+/// # Errors
+/// The refusal, with drain and offline recovery instructions, or why the
+/// state could not be read.
+pub fn check_no_driver_csi_preflight(data_dir: &Path, no_driver: &str) -> Result<(), String> {
+    let pubs = recorded_csi_publications(data_dir)?;
+    let Some(first) = pubs.first() else {
+        return Ok(());
+    };
+    let list: Vec<String> = pubs
+        .iter()
+        .map(|p| {
+            let kind = match p.kind {
+                rk_csi_local::PublicationKind::Stage => "stage",
+                rk_csi_local::PublicationKind::Publish => "publish",
+            };
+            format!(
+                "volume {} {kind} {} (source {})",
+                p.volume_id,
+                p.target.display(),
+                p.source.display()
+            )
+        })
+        .collect();
+    Err(format!(
+        "startup blocked: {no_driver}, so no {} driver will serve {}, which still records {} \
+         CSI publication(s)/stage(s): {}; nothing on this start could unpublish them: drain \
+         those consumers first (delete their pods while the node still runs with its driver, \
+         or restart it with the built-in driver available so it unpublishes them), then \
+         restart; if the node rebooted or a target is already gone, verify every consumer is \
+         stopped across all mount namespaces while the node is stopped and run: \
+         `rustkube-server-single csi-clear-stale-publication --data-dir {} --volume {} \
+         --target {} --confirm-consumers-stopped`",
+        rk_csi_local::DRIVER_NAME,
+        data_dir.join("csi-local").join("state").display(),
+        pubs.len(),
+        list.join("; "),
+        data_dir.display(),
+        first.volume_id,
+        first.target.display()
+    ))
 }
 
 /// Read-only startup preflight run before PKI, store, runtime, or kubelet
@@ -413,18 +525,38 @@ impl LocalCsi {
         if !config.local_csi || config.disable_agent {
             return Self::Disabled;
         }
-        if !config.adopt_k3s_local_path {
+        Self::open_node(
+            &config.data_dir,
+            &config.node_name,
+            config.adopt_k3s_local_path,
+            k3s_root,
+        )
+    }
+
+    /// RC16FA-09 / RC16FC-01: the node-level part of [`Self::open`], shared
+    /// with a joined worker (`rustkube agent`): the same K3s storage-root
+    /// guard (refused unless `adopt_k3s_local_path`), the same Retain-only
+    /// adoption policy, driver state under `<data_dir>/csi-local` and targets
+    /// confined to `<data_dir>/kubelet/csi`.
+    #[must_use]
+    pub fn open_node(
+        data_dir: &Path,
+        node_name: &str,
+        adopt_k3s_local_path: bool,
+        k3s_root: &Path,
+    ) -> Self {
+        if !adopt_k3s_local_path {
             match check_k3s_storage_root_absent(k3s_root) {
                 Ok(()) => {}
                 Err(why) => return Self::Failed(why),
             }
         }
-        let abs_data_dir = match resolve_abs_data_dir(&config.data_dir) {
+        let abs_data_dir = match resolve_abs_data_dir(data_dir) {
             Ok(d) => d,
             Err(e) => {
                 return Self::Failed(Arc::from(format!(
                     "resolve --data-dir {}: {e}",
-                    config.data_dir.display()
+                    data_dir.display()
                 )));
             }
         };
@@ -432,9 +564,9 @@ impl LocalCsi {
         let root = csi_root(&kubelet_root);
         let cfg = local_driver_config_with_options(
             &abs_data_dir,
-            &config.node_name,
+            node_name,
             &root,
-            config.adopt_k3s_local_path,
+            adopt_k3s_local_path,
             k3s_root,
         );
         let configured_roots: Vec<String> = cfg
@@ -452,13 +584,13 @@ impl LocalCsi {
                         "local_path_roots_adopted",
                         format!(
                             "adopt_k3s_local_path={} roots={} adopted_count={} adopted={} delete_policy={delete_policy:?}",
-                            config.adopt_k3s_local_path,
+                            adopt_k3s_local_path,
                             crate::log::quote_value(&configured_roots.join(",")),
                             adopted.len(),
                             crate::log::quote_value(&adopted.join(",")),
                         ),
                     );
-                } else if config.adopt_k3s_local_path {
+                } else if adopt_k3s_local_path {
                     crate::log::warn(
                         "csi-local",
                         "local_path_roots_adopted",
@@ -704,6 +836,43 @@ impl NodeCsi {
     {
         let registry = CsiPluginRegistry::new();
         let sync = CsiNodeSync::for_loopback(loopback, node_name, registry.clone())?;
+        Self::start_synced(driver, csi_root, plugins_dir, node_name, registry, sync)
+    }
+
+    /// RC16FA-09 / RC16FC-01: [`Self::start_with_driver_synced`] for a joined
+    /// worker, publishing external drivers into `CSINode/<node_name>`
+    /// through the agent's own API client (see
+    /// [`CsiNodeSync::for_node_client`]).
+    ///
+    /// # Errors
+    /// Registration-directory or volume-manager start-up failures, or an
+    /// invalid node name.
+    pub fn start_with_driver_node_client<C>(
+        driver: LocalDriver,
+        csi_root: &Path,
+        plugins_dir: &Path,
+        node_name: &str,
+        client: C,
+    ) -> Result<Self, String>
+    where
+        C: rk_client_api::RkClient + Clone + Send + Sync + 'static,
+    {
+        let registry = CsiPluginRegistry::new();
+        let sync = CsiNodeSync::for_node_client(client, node_name, registry.clone())?;
+        Self::start_synced(driver, csi_root, plugins_dir, node_name, registry, sync)
+    }
+
+    fn start_synced<C>(
+        driver: LocalDriver,
+        csi_root: &Path,
+        plugins_dir: &Path,
+        node_name: &str,
+        registry: CsiPluginRegistry,
+        sync: CsiNodeSync<C>,
+    ) -> Result<Self, String>
+    where
+        C: rk_client_api::RkClient + Clone + Send + Sync + 'static,
+    {
         let csi = Self::start_inner(
             driver,
             csi_root,
@@ -1121,6 +1290,58 @@ where
             (Arc::clone(&csi) as Arc<dyn CsiVolumeHost>, Some(csi))
         }
         Err(why) => (Arc::new(UnavailableCsi(why)), None),
+    }
+}
+
+/// RC16FA-09 / RC16FC-01: the CSI volume host of a joined worker
+/// (`rustkube agent`), the same stack the server's own kubelet gets
+/// ([`node_csi_host_synced`]): the node's built-in driver opened by
+/// [`LocalCsi::open_node`], external drivers through the plugin registry,
+/// and `CSINode` publication through the agent's own API client. A driver
+/// that could not open yields [`UnavailableCsi`] (CSI volumes are held with
+/// that reason, never set up some other way).
+#[must_use]
+pub fn node_csi_host_node_client<C>(
+    local: &LocalCsi,
+    kubelet_root: &Path,
+    node_name: &str,
+    client: C,
+) -> (Arc<dyn CsiVolumeHost>, Option<Arc<NodeCsi>>)
+where
+    C: rk_client_api::RkClient + Clone + Send + Sync + 'static,
+{
+    match start_node_csi_node_client(local, kubelet_root, node_name, client) {
+        Ok(csi) => (Arc::clone(&csi) as Arc<dyn CsiVolumeHost>, Some(csi)),
+        Err(why) => (Arc::new(UnavailableCsi(why)), None),
+    }
+}
+
+/// [`node_csi_host_node_client`] reporting why the CSI host could not start
+/// (RC16FA-09-B: a worker must not fall back to [`UnavailableCsi`] while
+/// publications are recorded; see [`check_no_driver_csi_preflight`]).
+///
+/// # Errors
+/// Why the built-in driver or the CSI volume manager could not start.
+pub fn start_node_csi_node_client<C>(
+    local: &LocalCsi,
+    kubelet_root: &Path,
+    node_name: &str,
+    client: C,
+) -> Result<Arc<NodeCsi>, String>
+where
+    C: rk_client_api::RkClient + Clone + Send + Sync + 'static,
+{
+    match local {
+        LocalCsi::Ready(driver) => NodeCsi::start_with_driver_node_client(
+            driver.clone(),
+            &csi_root(kubelet_root),
+            &plugins_registry_dir(kubelet_root),
+            node_name,
+            client,
+        )
+        .map(Arc::new),
+        LocalCsi::Failed(why) => Err(why.to_string()),
+        LocalCsi::Disabled => Err(format!("{} is disabled", rk_csi_local::DRIVER_NAME)),
     }
 }
 
