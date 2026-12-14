@@ -5225,7 +5225,7 @@ async fn a_held_successor_is_an_owner_before_the_last_consumer_retires() {
         assert!(d.staged().contains_key(&h));
         let mgr = if restart {
             drop(mgr2);
-            let mgr3 = manager(&root, in_process(&[&d]), &mounts);
+            let mgr3 = manager(&root, TargetFaults::new(in_process(&[&d])), &mounts);
             mgr3.reconstruct().await.unwrap();
             assert_eq!(
                 mgr3.csi_holders().get(&("dd.csi".to_owned(), h.clone())),
