@@ -11,7 +11,7 @@ use rk_api_meta::validation::{
     validate_immutable_field,
 };
 
-use crate::compile::{SchemaAdmission, compile_version_as};
+use crate::compile::{SchemaAdmission, compile_version_with, old_has_unpruned_defaults};
 use crate::condition;
 
 /// `SetDefaults_CustomResourceDefinition` (+ `…Spec`): `names.singular` =
@@ -113,7 +113,8 @@ enum Ratchet<'a> {
     /// same-named version of the old object
     /// ([`crate::semantic::schemas_semantically_equal`]: decoded JSON values,
     /// as upstream's `findVersionsWithUnchangedSchemas` compares them) is
-    /// [`SchemaAdmission::Stored`], any other Strict.
+    /// [`SchemaAdmission::Unchanged`] (legacy shapes, defaults validated),
+    /// any other Strict.
     Update(&'a CustomResourceDefinition),
     /// A persisted object (migration import / export): all Stored.
     Stored,
@@ -140,10 +141,19 @@ impl Ratchet<'_> {
             Self::Update(old) => unchanged(old),
             Self::Stored => true,
         };
-        if ratcheted {
-            SchemaAdmission::Stored
-        } else {
-            SchemaAdmission::Strict
+        match (self, ratcheted) {
+            (_, false) => SchemaAdmission::Strict,
+            (Self::Update(_), true) => SchemaAdmission::Unchanged,
+            (_, true) => SchemaAdmission::Stored,
+        }
+    }
+
+    /// Upstream `requirePrunedDefaults`: lifted on an update whose old
+    /// object already has an unpruned default.
+    fn require_pruned_defaults(self) -> bool {
+        match self {
+            Self::Update(old) => !old_has_unpruned_defaults(old),
+            Self::Create | Self::Stored => true,
         }
     }
 }
@@ -254,6 +264,7 @@ fn validate_versions(
         ));
     }
     let mut seen = std::collections::BTreeSet::new();
+    let require_pruned = ratchet.require_pruned_defaults();
     for (i, v) in versions.iter().enumerate() {
         let p = vp.index(i);
         if v.name.is_empty() {
@@ -293,7 +304,7 @@ fn validate_versions(
                 ));
             }
         }
-        let _ = compile_version_as(v, &p, errs, ratchet.admission(v));
+        let _ = compile_version_with(v, &p, errs, ratchet.admission(v), require_pruned);
     }
 }
 
@@ -613,5 +624,68 @@ mod tests {
         schema.open_api_v3_schema.as_mut().unwrap().description = "v1 edit".to_owned();
         let errs = validate_crd_update(&other, &old);
         assert!(errs.is_empty(), "{errs:?}");
+    }
+
+    /// F-320 audit2 R5-3: an API update validates the defaults of every
+    /// structural version, unchanged ones too (upstream's CRD strategy runs
+    /// `ValidateDefaults` on them; only CEL cost is skipped), while loading
+    /// and migration never do. `requirePrunedDefaults` is lifted when the old
+    /// object already has an unpruned default.
+    #[test]
+    fn f320_r6_updates_validate_defaults_of_unchanged_versions() {
+        let crd = |spec_props: &serde_json::Value| -> CustomResourceDefinition {
+            let j = serde_json::json!({
+                "apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+                "metadata": {"name": "u64ints.f320.example.com", "uid": "u1", "generation": 1,
+                    "resourceVersion": "7"},
+                "spec": {"group": "f320.example.com", "scope": "Namespaced",
+                    "names": {"plural": "u64ints", "singular": "u64int", "kind": "U64Int",
+                        "listKind": "U64IntList"},
+                    "conversion": {"strategy": "None"},
+                    "versions": [{"name": "v1", "served": true, "storage": true,
+                        "schema": {"openAPIV3Schema": {"type": "object", "properties": {
+                            "spec": {"type": "object", "properties": spec_props}}}}}]},
+                "status": {"storedVersions": ["v1"], "acceptedNames": {"plural": "u64ints",
+                    "singular": "u64int", "kind": "U64Int", "listKind": "U64IntList"}}});
+            let raw = serde_json::to_vec(&j).unwrap();
+            let mut w = Vec::new();
+            rk_wire::decode_json(&raw, &rk_wire::DecodeOptions::default(), &mut w).unwrap()
+        };
+        let relabel = |old: &CustomResourceDefinition| {
+            let mut new = old.clone();
+            new.metadata.labels = Some([("review".to_owned(), "one".to_owned())].into());
+            validate_crd_update(&new, old)
+        };
+        // An integer default Go decodes as float64 2^63: invalid, but stored.
+        let old = crd(&serde_json::json!({"p": {"type": "integer",
+            "default": 9_223_372_036_854_775_808_u64}}));
+        assert!(
+            crate::compile_crd(&old).is_ok(),
+            "a stored definition keeps serving"
+        );
+        assert!(validate_stored_crd(&old).is_empty(), "migration keeps it");
+        let errs = relabel(&old);
+        assert!(
+            errs.iter().any(|e| e
+                .field
+                .starts_with("spec.versions[0].schema.openAPIV3Schema")
+                && e.field.ends_with("properties.p.default")),
+            "a relabel validates the unchanged version's default: {errs:?}"
+        );
+        // An old unpruned default lifts requirePrunedDefaults (its value is
+        // still validated); a create requires pruned defaults.
+        let unpruned = crd(&serde_json::json!({"p": {"type": "object",
+            "properties": {"kept": {"type": "string"}},
+            "default": {"kept": "yes", "extra": "unexpected"}}}));
+        assert!(crate::old_has_unpruned_defaults(&unpruned));
+        assert!(relabel(&unpruned).is_empty(), "{:?}", relabel(&unpruned));
+        assert!(!validate_crd(&unpruned).is_empty());
+        let bad_value = crd(&serde_json::json!({"p": {"type": "object",
+            "properties": {"kept": {"type": "string"}},
+            "default": {"kept": 1, "extra": "unexpected"}}}));
+        assert!(
+            !relabel(&bad_value).is_empty(),
+            "values are validated without the prune check"
+        );
     }
 }
