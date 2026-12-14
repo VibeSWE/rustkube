@@ -3857,7 +3857,7 @@ impl ManagedRuntime {
         let mut adopted: Vec<PidWatch> =
             members.iter().filter_map(|w| w.try_clone().ok()).collect();
         self.pin_group(pgid, &mut members, &mut adopted, true);
-        let deadline = tokio::time::Instant::now() + grace;
+        let deadline = grace_deadline(grace);
         if !already {
             if let Err(e) = self.anchor_fd.signal(Signal::TERM) {
                 errors.push(format!("SIGTERM rustkube-anchor: {e}"));
@@ -3946,7 +3946,7 @@ impl ManagedRuntime {
                 errors.push(format!("SIGTERM rustkube-anchor: {e}"));
             }
         }
-        let deadline = tokio::time::Instant::now() + grace;
+        let deadline = grace_deadline(grace);
         let mut killed = false;
         loop {
             pin_runtime_members(&self.proc_root, pgid, &mut members);
@@ -4064,12 +4064,30 @@ async fn retire_owned_subtree(
     }
 }
 
+/// `now + grace` for [`ManagedRuntime::shutdown_with_grace`] that never
+/// panics (F-332: `Instant + Duration` panics on overflow): an
+/// unrepresentable deadline is tokio's "far future", ~30 years out.
+fn grace_deadline(grace: Duration) -> tokio::time::Instant {
+    const FAR: Duration = Duration::from_secs(30 * 365 * 86_400);
+    let now = tokio::time::Instant::now();
+    now.checked_add(grace.min(FAR)).unwrap_or(now)
+}
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
     use std::os::unix::fs::{MetadataExt as _, PermissionsExt as _};
 
     use super::*;
+
+    /// F-332: a huge shutdown grace saturates instead of panicking.
+    #[test]
+    fn grace_deadline_never_panics() {
+        let before = tokio::time::Instant::now();
+        assert!(grace_deadline(Duration::MAX) > before);
+        assert!(grace_deadline(Duration::from_secs(u64::MAX)) > before);
+        let d = grace_deadline(STOP_GRACE);
+        assert!(d >= before + STOP_GRACE);
+    }
 
     /// Test stand-in for `rustkube_server_single::ServerConfig`: the fields
     /// these tests set, with `ServerConfig::new`'s defaults, and the same
