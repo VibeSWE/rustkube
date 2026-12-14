@@ -377,7 +377,7 @@ async fn an_interrupted_publication_is_never_opened_or_exported() {
             Box::new(|d| {
                 fs::copy(golden.join(MANIFEST_FILE), d.join(MANIFEST_FILE))
                     .map(drop)
-                    .unwrap()
+                    .unwrap();
             }),
         ),
         ("manifest-and-store", Box::new(|d| copy_tree(&golden, d))),

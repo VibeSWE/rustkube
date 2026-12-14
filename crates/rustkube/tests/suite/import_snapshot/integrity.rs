@@ -300,12 +300,10 @@ fn kine_wal_ambiguous_tail_is_refused() {
     assert_eq!(dry("recycled", &old), first_only);
 }
 
-/// RC16FA-04-A/B: pagination metadata of the wrong type or range (typed and nested
-/// Lists) is refused, not read as a complete collection, even with --skip-rejects; a
-/// collection revision that leaves no writable revisions, or no revision for an
-/// unversioned object, is refused before anything is written.
+/// RC16FA-04-A: pagination metadata of the wrong type or range (typed and nested
+/// Lists) is refused, not read as a complete collection, even with --skip-rejects.
 #[test]
-fn malformed_pagination_and_exhausted_revisions_are_refused() {
+fn malformed_pagination_is_refused() {
     let root = test_dir("integrity-bundle-meta");
     let args = ["--format", "bundle", "--skip-rejects"];
     let typed = |meta: Value| {
@@ -351,7 +349,14 @@ fn malformed_pagination_and_exhausted_revisions_are_refused() {
         let (code, v, err) = import(&[s(&p), "--data-dir", s(&dd), "--dry-run", args[0], args[1]]);
         assert_eq!(code, 0, "{name}: {v} {err}");
     }
+}
 
+/// RC16FA-04-B: a collection revision that leaves no writable revisions, or no
+/// revision for an unversioned object, is refused before anything is written.
+#[test]
+fn exhausted_revisions_are_refused() {
+    let root = test_dir("integrity-bundle-revs");
+    let args = ["--format", "bundle", "--skip-rejects"];
     // 9000000000000 + the 10^12 offset is past the store's revision space.
     let p = write_fixture(
         &root,
