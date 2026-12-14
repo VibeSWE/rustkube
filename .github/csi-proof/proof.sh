@@ -179,8 +179,9 @@ EOF
 }
 bound() { [ "$(kc get pvc "$1" -o 'jsonpath={.status.phase}' 2>/dev/null)" = Bound ]; }
 running() { [ "$(kc get pod "$1" -o 'jsonpath={.status.phase}' 2>/dev/null)" = Running ]; }
-logs_has() { kc logs "$1" 2>/dev/null | grep -q -- "$2"; }
-started() { kc get pod "$1" -o 'jsonpath={.status.containerStatuses[*].state}' 2>/dev/null | grep -qE '"(running|terminated)"'; }
+# grep -c reads all input: grep -q under pipefail can SIGPIPE the producer and turn a match into a failure
+logs_has() { [ "$(kc logs "$1" 2>/dev/null | grep -c -- "$2" || true)" -gt 0 ]; }
+started() { [ "$(kc get pod "$1" -o 'jsonpath={.status.containerStatuses[*].state}' 2>/dev/null | grep -cE '"(running|terminated)"' || true)" -gt 0 ]; }
 phase() { kc get pod "$1" -o 'jsonpath={.status.phase}' 2>/dev/null || echo absent; }
 
 log "[3] fc03 block"
