@@ -162,13 +162,14 @@ async fn a_committed_write_whose_response_was_lost_is_reconciled() {
 
     h.api
         .lose_next_response(FakeVerb::UpdateStatus, "pods", boom());
+    // Armed with the lost response itself: the next retries fail on their
+    // live read, and the probe reverses before any of them could succeed.
+    for _ in 0..3 {
+        h.api
+            .fault_after_lost_response(FakeVerb::Get, "pods", boom());
+    }
     healthy.store(true, Ordering::SeqCst);
     wait_ready(&h, "True", "recovery committed (response lost)").await;
-    // Within 50 ms of the commit: the next retries fail on their live read,
-    // and the probe reverses before any of them could succeed.
-    for _ in 0..3 {
-        h.api.inject_fault(FakeVerb::Get, "pods", boom());
-    }
     healthy.store(false, Ordering::SeqCst);
     wait_until(
         "Ready=False after a lost response",

@@ -222,6 +222,7 @@ struct ApiState {
     faults: VecDeque<(FakeVerb, String, ClientError)>,
     /// Writes committed and then failed (the response is lost).
     lost_responses: VecDeque<(FakeVerb, String, ClientError)>,
+    after_lost: Vec<(FakeVerb, String, ClientError)>,
     calls: Vec<FakeCall>,
     watch_epoch: u64,
     open_watches: usize,
@@ -679,6 +680,13 @@ impl FakeApiServer {
             .push_back((verb, resource.to_owned(), error));
     }
 
+    /// See the head's `fault_after_lost_response`.
+    pub fn fault_after_lost_response(&self, verb: FakeVerb, resource: &str, error: ClientError) {
+        lock(&self.inner.state)
+            .after_lost
+            .push((verb, resource.to_owned(), error));
+    }
+
     /// Delays every `GET` of `resource` by `d` (tokio time; the call is
     /// logged and faults are taken when it arrives, the object is read when
     /// the delay elapsed). `Duration::ZERO` removes the delay.
@@ -1133,7 +1141,11 @@ impl RkClient for FakeApiServer {
                     .iter()
                     .position(|(v, r, _)| *v == FakeVerb::UpdateStatus && r == res);
                 match lost.and_then(|i| st.lost_responses.remove(i)) {
-                    Some((_, _, e)) => Err(e),
+                    Some((_, _, e)) => {
+                        let armed = std::mem::take(&mut st.after_lost);
+                        st.faults.extend(armed);
+                        Err(e)
+                    }
                     None => Ok(raw),
                 }
             }
