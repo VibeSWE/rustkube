@@ -130,6 +130,55 @@ pub(crate) fn capture(path: &Path) -> io::Result<Root> {
     })
 }
 
+/// Captures a target right after its `NodePublishVolume` (rc17 audit2
+/// RC16FC-05-J-capture): the root and the `O_PATH` descriptor it was read
+/// from, only when the path is the driver's publication.
+///
+/// * A symlink is accepted only when the driver reported it as this very
+///   publication (`link_source`, [`crate::VolumeBackend::publication_link`])
+///   and its text is exactly that source; the destination is opened.
+/// * Anything else must be a mount point (`mount_id`: the mount table's
+///   topmost entry at the path) whose mount ID is the descriptor's own:
+///   a directory swapped in under or over the driver's mount is refused.
+///
+/// # Errors
+/// Why the path is not (verifiably) the publication.
+pub(crate) fn capture_publication(
+    path: &Path,
+    mount_id: Option<u64>,
+    link_source: Option<&Path>,
+) -> Result<(Root, OwnedFd), String> {
+    let link = read_link(path).map_err(|e| format!("readlink: {e}"))?;
+    if let Some(text) = &link {
+        if link_source != Some(text.as_path()) {
+            return Err(format!(
+                "a symlink to {} that the driver does not report as this publication",
+                text.display()
+            ));
+        }
+    }
+    let fd = open_dir(path, link.is_some()).map_err(|e| format!("open: {e}"))?;
+    let (dev, ino, mnt_id) = identity(fd.as_fd()).map_err(|e| format!("statx: {e}"))?;
+    if link.is_none() {
+        match mount_id {
+            None => return Err("neither a mount point nor the driver's symlink".to_owned()),
+            Some(id) if id != mnt_id => {
+                return Err(format!(
+                    "the mount there ({id}) is not the mount the path opens to ({mnt_id})"
+                ));
+            }
+            Some(_) => {}
+        }
+    }
+    let root = Root {
+        dev,
+        ino,
+        mnt_id,
+        link,
+    };
+    Ok((root, fd))
+}
+
 /// Whether an open error shows the path is no longer the publication
 /// (`Some(why)`), rather than that it could not be read.
 fn lost_errno(e: Errno) -> Option<&'static str> {
@@ -241,5 +290,42 @@ mod tests {
             observe(&target, Some(&linked), Ok(true)),
             Observed::Lost(_)
         ));
+    }
+
+    /// rc17 audit2 RC16FC-05-J-capture: a capture accepts a symlink only
+    /// when the driver reports exactly that source, and a mount only when
+    /// the table's mount ID is the descriptor's own.
+    #[test]
+    fn a_capture_accepts_only_the_drivers_link_or_its_own_mount() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let (source, other) = (tmp.path().join("source"), tmp.path().join("other"));
+        std::fs::create_dir(&source).expect("mkdir source");
+        std::fs::create_dir(&other).expect("mkdir other");
+        let target = tmp.path().join("target");
+        std::os::unix::fs::symlink(&other, &target).expect("symlink");
+        assert!(
+            capture_publication(&target, None, None).is_err(),
+            "unreported link"
+        );
+        assert!(
+            capture_publication(&target, None, Some(&source)).is_err(),
+            "a link to another source"
+        );
+        std::fs::remove_file(&target).expect("rm link");
+        std::os::unix::fs::symlink(&source, &target).expect("symlink");
+        let (root, _fd) = capture_publication(&target, None, Some(&source)).expect("driver link");
+        assert!(root.is_link());
+        std::fs::remove_file(&target).expect("rm link");
+        std::fs::create_dir(&target).expect("mkdir target");
+        assert!(
+            capture_publication(&target, None, None).is_err(),
+            "not a mount"
+        );
+        let own = identity(open_dir(&target, false).expect("open").as_fd())
+            .expect("identity")
+            .2;
+        assert!(capture_publication(&target, Some(own.wrapping_add(1)), None).is_err());
+        let (root, _fd) = capture_publication(&target, Some(own), None).expect("own mount");
+        assert!(!root.is_link());
     }
 }
