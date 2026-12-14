@@ -189,9 +189,6 @@ struct SyncInner<C> {
     /// One pass at a time (the loop's, or a registration's).
     pass: AsyncMutex<()>,
     pending: Mutex<BTreeMap<String, Pending>>,
-    /// D4: the names this process resolved while the start-up fence was
-    /// closed ([`Desired::absent`]); dropped once it opened.
-    resolved: Mutex<BTreeSet<String>>,
     wake: tokio::sync::Notify,
     timing: Timing,
 }
@@ -299,7 +296,6 @@ where
                 builtin: AtomicU8::new(BuiltinDriverState::Unmanaged.to_u8()),
                 pass: AsyncMutex::new(()),
                 pending: Mutex::new(BTreeMap::new()),
-                resolved: Mutex::new(BTreeSet::new()),
                 wake: tokio::sync::Notify::new(),
                 timing: Timing {
                     call: CALL_TIMEOUT,
@@ -357,12 +353,6 @@ where
     #[must_use]
     pub fn hook(&self) -> Arc<dyn RegistrationHook> {
         Arc::new(self.clone())
-    }
-
-    /// R7-ABSENT: how many names [`SyncInner::resolved`] holds (tests).
-    #[cfg(test)]
-    pub(crate) fn resolved_len(&self) -> usize {
-        lock(&self.inner.resolved).len()
     }
 
     fn builtin_state(&self) -> BuiltinDriverState {
@@ -450,8 +440,9 @@ where
     /// registrations still being committed, plus `candidate`) without
     /// built-in names; invalid drivers are kept as published and reported
     /// in `errors`. Before the start-up fence, [`Desired::absent`]: the
-    /// names this process resolved that it does not list (D4); once the
-    /// fence opened that set is dropped (R7-ABSENT).
+    /// names the registry resolved that it does not list (D4, F-321 r9:
+    /// recorded by the registry itself, a failed registration after the
+    /// plugin was identified included; empty once the fence opened).
     fn desired(
         &self,
         candidate: Option<&Arc<RegisteredCsiDriver>>,
@@ -459,7 +450,8 @@ where
     ) -> Desired {
         let registry = &self.inner.registry;
         let prune = registry.initial_scan_complete();
-        let (generation, mut drivers) = registry.snapshot();
+        let snap = registry.snapshot();
+        let (generation, mut drivers) = (snap.generation, snap.drivers);
         {
             let mut pending = lock(&self.inner.pending);
             pending.retain(|_, p| p.generation == generation && p.since.elapsed() < PENDING_TTL);
@@ -471,12 +463,6 @@ where
             drivers.insert(c.name.clone(), Arc::clone(c));
         }
         drivers.retain(|name, _| !is_builtin_driver(name));
-        let mut resolved = lock(&self.inner.resolved);
-        if prune {
-            resolved.clear();
-        } else {
-            resolved.extend(drivers.keys().cloned());
-        }
         let mut keep = BTreeSet::new();
         drivers.retain(|name, d| match validate_candidate(&self.inner.node, d) {
             Ok(()) => true,
@@ -486,12 +472,14 @@ where
                 false
             }
         });
-        let absent = resolved
-            .iter()
-            .filter(|n| !drivers.contains_key(*n) && !keep.contains(*n))
-            .cloned()
-            .collect();
-        drop(resolved);
+        let absent = if prune {
+            BTreeSet::new()
+        } else {
+            snap.resolved
+                .into_iter()
+                .filter(|n| !is_builtin_driver(n) && !drivers.contains_key(n) && !keep.contains(n))
+                .collect()
+        };
         Desired {
             labels_for: candidate
                 .filter(|c| drivers.contains_key(&c.name))
@@ -990,12 +978,6 @@ where
         // Inline (not spawned): when the watcher drops this future at its
         // deadline nothing further is issued; whatever an interrupted
         // write leaves behind is reconciled by the loop.
-        // D4: before the start-up fence, a name a registration resolved is
-        // this process's to remove once the registry stops listing it
-        // (refused, rolled back, deregistered).
-        if !is_builtin_driver(&candidate.name) && !self.inner.registry.initial_scan_complete() {
-            lock(&self.inner.resolved).insert(candidate.name.clone());
-        }
         Box::pin(async move {
             let deadline = Instant::now() + sync.inner.timing.budget;
             match Box::pin(sync.register(&candidate, deadline)).await {
