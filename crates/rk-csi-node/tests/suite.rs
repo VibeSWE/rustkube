@@ -756,6 +756,31 @@ async fn rescan_io_error_preserves_registrations_and_retries() {
     handle.shutdown().await;
 }
 
+/// F-321 r8 (D4): an initial enumeration that fails is retried with
+/// backoff until it succeeds; only then is the initial scan complete.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_initial_scan_is_retried_until_it_completes() {
+    let e = env();
+    // The registry dir is a regular file: every enumeration fails (ENOTDIR).
+    std::fs::remove_dir(&e.reg_dir).unwrap();
+    std::fs::write(&e.reg_dir, b"").unwrap();
+    let registry = CsiPluginRegistry::new();
+    let mut cfg = watcher_config(&e.reg_dir);
+    cfg.force_polling = true;
+    let handle = PluginWatcher::new(cfg, registry.clone()).spawn();
+    tokio::time::sleep(Duration::from_millis(400)).await;
+    assert!(
+        !registry.initial_scan_complete(),
+        "a failed enumeration completes no scan"
+    );
+    std::fs::remove_file(&e.reg_dir).unwrap();
+    std::fs::create_dir_all(&e.reg_dir).unwrap();
+    tokio::time::timeout(T, registry.wait_initial_scan())
+        .await
+        .expect("the scan is retried and completes");
+    handle.shutdown().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stale_registry_entries_are_deregistered_on_startup() {
     let e = env();
