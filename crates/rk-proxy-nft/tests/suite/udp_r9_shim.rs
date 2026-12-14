@@ -49,3 +49,11 @@ pub(crate) fn space_cleanups(cleaner: &FakeConntrackCleaner) {
 pub(crate) fn advance(cleaner: &FakeConntrackCleaner, by: Duration) {
     cleaner.advance_clock(by);
 }
+
+/// r9 has no per-family failure: the next 16 cleanups fail, whatever the
+/// family (the test needs at most 5).
+pub(crate) fn fail_family(cleaner: &FakeConntrackCleaner, _is_ipv6: bool) {
+    for _ in 0..16 {
+        fail_next_dump(cleaner);
+    }
+}

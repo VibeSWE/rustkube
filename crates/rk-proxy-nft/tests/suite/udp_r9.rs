@@ -41,7 +41,7 @@ pub(super) fn fresh(
         .with_conntrack_cleaner(cleaner.clone())
 }
 
-fn shared(
+pub(super) fn shared(
     b: &Arc<FakeNftBackend>,
     cleaner: &rk_proxy_nft::FakeConntrackCleaner,
 ) -> ProxyNftApplier<Arc<FakeNftBackend>> {
@@ -76,7 +76,7 @@ pub(super) fn svc(name: &str, vip: &str, node_port: i32, lb: Option<(&str, &[&st
     svc
 }
 
-fn with_ext(mut svc: Service, ip: &str) -> Service {
+pub(super) fn with_ext(mut svc: Service, ip: &str) -> Service {
     svc.spec.external_ips = vec![ip.to_owned()];
     svc
 }
@@ -354,14 +354,15 @@ fn r9_upstream_service_without_endpoints() {
     assert_eq!(first_sync_leaves(&state, &before), after);
 }
 
-/// The coordinator-accepted narrowing (verifier `udp_overlap_clusterip_kept`):
-/// a kept entry whose original destination is exactly a UDP `ClusterIP:port`
-/// is not matched against a NodePort on the same number. Every other entry
-/// follows upstream's fall-through (cleanup.go:143-156): the same backend
-/// through the external IP, or through a node address on that port, is
-/// deleted because NodePort 30553's set lacks it.
+/// The coordinator-accepted narrowing (verifier `udp_overlap_clusterip_kept`)
+/// and R10 (audit2 R9-1): a kept entry whose original destination is exactly
+/// a UDP `ClusterIP:port`, or an external IP the dataplane translates (VIP
+/// NAT runs before NodePort NAT), is not matched against a NodePort on the
+/// same number. An entry to a node address on that port follows upstream's
+/// fall-through (cleanup.go:143-156): deleted because NodePort 30553's set
+/// lacks the backend.
 #[test]
-fn r9_clusterip_exact_match_skips_only_its_own_node_port_fall_through() {
+fn r9_exact_vip_match_skips_only_its_own_node_port_fall_through() {
     let (a, b) = (("10.244.81.1", 5353), ("10.244.81.2", 5353));
     let st = state(
         &[
@@ -379,7 +380,10 @@ fn r9_clusterip_exact_match_skips_only_its_own_node_port_fall_through() {
     let to_node_a = flow((shim::NODE, 30_553), a);
     let cluster_ip_stale = flow(("10.96.81.2", 30_553), ("10.244.81.9", 5353));
     let all = [to_cluster_ip, to_ext, to_node, to_node_a, cluster_ip_stale];
-    assert_eq!(first_sync_leaves(&st, &all), vec![to_cluster_ip, to_node_a]);
+    assert_eq!(
+        first_sync_leaves(&st, &all),
+        vec![to_cluster_ip, to_ext, to_node_a]
+    );
 }
 
 // --- the trigger ---
@@ -882,12 +886,12 @@ fn r9_v6_service_only_change_does_not_trigger() {
 }
 
 /// The IPv6 twin of
-/// [`r9_clusterip_exact_match_skips_only_its_own_node_port_fall_through`]:
-/// only an entry to exactly a UDP `ClusterIP:port` skips the NodePort
-/// fall-through; the external IP and a node address on that port follow
+/// [`r9_exact_vip_match_skips_only_its_own_node_port_fall_through`]:
+/// an entry to exactly a UDP `ClusterIP:port` or a translating external IP
+/// skips the NodePort fall-through; a node address on that port follows
 /// upstream (cleanup.go:143-156).
 #[test]
-fn r9_v6_clusterip_exact_match_skips_only_its_own_node_port_fall_through() {
+fn r9_v6_exact_vip_match_skips_only_its_own_node_port_fall_through() {
     let (a, b) = (("fd00:244::81:1", 5353), ("fd00:244::81:2", 5353));
     let st = state(
         &[
@@ -905,7 +909,10 @@ fn r9_v6_clusterip_exact_match_skips_only_its_own_node_port_fall_through() {
     let to_node_a = flow_from(CLIENT6, (shim::NODE6, 30_553), a);
     let cluster_ip_stale = flow_from(CLIENT6, ("fd00:96::81:2", 30_553), ("fd00:244::81:9", 5353));
     let all = [to_cluster_ip, to_ext, to_node, to_node_a, cluster_ip_stale];
-    assert_eq!(first_sync_leaves(&st, &all), vec![to_cluster_ip, to_node_a]);
+    assert_eq!(
+        first_sync_leaves(&st, &all),
+        vec![to_cluster_ip, to_ext, to_node_a]
+    );
 }
 
 /// Cleanups run at least [`shim::SPACING`] (upstream's 1 s `minSyncPeriod`,

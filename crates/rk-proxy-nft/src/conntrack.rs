@@ -1614,6 +1614,13 @@ fn parse_ct_tuple_attrs(buf: &[u8]) -> Result<Option<CtTuple>, NftError> {
 }
 
 #[cfg(test)]
+#[path = "conntrack_r10_shim.rs"]
+mod r10_shim;
+#[cfg(test)]
+#[path = "conntrack_r10_tests.rs"]
+mod r10_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::time::Duration;
