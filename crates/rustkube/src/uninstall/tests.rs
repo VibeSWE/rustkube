@@ -1008,37 +1008,71 @@ fn has_line(r: &[String], line: &str) -> bool {
 }
 
 #[test]
-fn two_roles_need_an_explicit_role() {
-    let both = InstalledRoles {
-        server: true,
-        agent: true,
-    };
-    let e = choose_role(None, both).unwrap_err();
-    assert!(
-        e.contains("--role server") && e.contains("--role agent"),
-        "{e}"
-    );
-    assert_eq!(choose_role(Some(Role::Agent), both), Ok(Role::Agent));
-    for one in [
-        InstalledRoles {
-            server: true,
-            agent: false,
-        },
-        InstalledRoles {
-            server: false,
-            agent: true,
-        },
-        InstalledRoles::default(),
-    ] {
-        assert_eq!(choose_role(None, one), Ok(Role::All));
-    }
-    assert_eq!(Role::parse("agent"), Ok(Role::Agent));
-    assert!(Role::parse("both").is_err());
-    let a = parse(&["--role=server".to_owned(), "--dry-run".to_owned()])
+fn an_omitted_role_removes_both_roles_like_role_all() {
+    // A2-1: the rollback (`uninstall --keep-data`, direct or through the
+    // `rustkube-uninstall.sh` wrapper, which passes no --role) keeps its
+    // meaning on a two-role host: the plan equals the explicit `--role all`.
+    let s = |v: &[&str]| v.iter().map(|x| (*x).to_owned()).collect::<Vec<_>>();
+    let explicit = parse(&s(&["--role", "all", "--keep-data"]))
         .unwrap()
         .unwrap();
+    assert_eq!(explicit.role, Some(Role::All));
+    let plan_of = |a: &Args| {
+        let (mut layout, scan) = voter_and_agent_host(Path::new("/etc/systemd/system"));
+        let role = choose_role(a.role);
+        assert_eq!(role, Role::All);
+        layout.scope(role, false, false);
+        plan(
+            &layout,
+            &scan,
+            Options {
+                keep_data: a.keep_data,
+            },
+        )
+    };
+    let want = plan_of(&explicit);
+    for args in [
+        s(&["--keep-data"]),
+        s(&["--bin", "/usr/local/bin/rustkube", "--keep-data"]),
+    ] {
+        let a = parse(&args).unwrap().unwrap();
+        assert_eq!(a.role, None);
+        let got = plan_of(&a);
+        assert_eq!(rendered(&got), rendered(&want), "{args:?}");
+        assert_eq!(got.kept, want.kept, "{args:?}");
+    }
+    let r = rendered(&want);
+    for line in [
+        "stop-unit rustkube.service",
+        "stop-unit rustkube-agent.service",
+        "stop-unit rustkube-agent-rt.service",
+        "unmount /run/rustkube-agent/netns/sb1",
+        "delete-nft-table inet rustkube_proxy",
+    ] {
+        assert!(has_line(&r, line), "missing {line:?} in {r:#?}");
+    }
+    // --keep-data keeps both roles' data and /etc/rustkube.
+    for kept in [
+        "/var/lib/rustkube",
+        "/var/lib/rustkube-agent",
+        "/etc/rustkube",
+    ] {
+        assert!(
+            !has_line(&r, &format!("remove-tree {kept}")),
+            "{kept} removed: {r:#?}"
+        );
+        assert!(
+            want.kept.iter().any(|k| k.what == kept),
+            "{kept} not reported kept: {:#?}",
+            want.kept
+        );
+    }
+    assert_eq!(choose_role(Some(Role::Agent)), Role::Agent);
+    assert_eq!(Role::parse("agent"), Ok(Role::Agent));
+    assert!(Role::parse("both").is_err());
+    let a = parse(&s(&["--role=server", "--dry-run"])).unwrap().unwrap();
     assert_eq!(a.role, Some(Role::Server));
-    assert!(parse(&["--role".to_owned(), "x".to_owned()]).is_err());
+    assert!(parse(&s(&["--role", "x"])).is_err());
 }
 
 #[test]
@@ -1154,7 +1188,6 @@ fn install_uninstall_reinstall_in_both_orders() {
     let uninstall = |role: Role| {
         let installed = InstalledRoles::of(units);
         assert!(installed.server && installed.agent);
-        assert!(choose_role(None, installed).is_err());
         let mut layout = Layout::defaults();
         layout.unit_dir = units.to_path_buf();
         layout.scope(role, installed.other_than(role), false);
@@ -1217,8 +1250,7 @@ fn install_uninstall_reinstall_in_both_orders() {
 
 /// Removes whatever is left (a plain `rustkube uninstall` on one role).
 fn uninstall_all(units: &Path) {
-    let installed = InstalledRoles::of(units);
-    assert_eq!(choose_role(None, installed), Ok(Role::All));
+    assert_eq!(choose_role(None), Role::All);
     for u in service::ALL_UNITS {
         drop(std::fs::remove_file(units.join(u)));
     }
