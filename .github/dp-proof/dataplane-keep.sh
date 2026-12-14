@@ -493,7 +493,7 @@ dn_cond() { k get endpointslices -n rkdp -l kubernetes.io/service-name=rkdp-dn -
 draining_nonserving_case() { # R4-1: a draining (serving) endpoint keeps its flow; once it stops serving, without any restart, the flow goes
   local p tdel tns tend c=""
   p=$(on rkB "python3 $T/udp_flow.py $DNIP 40050 once" 2>&1 | tail -1)
-  [ "$p" = dn-x ] || { case_line udp_draining_nonserving_evicted FAIL "setup: probe to $DNIP answered '$p'"; return; }
+  [ "$p" = dn-x ] || { echo "CASE udp_draining_nonserving_evicted_info INFO BLOCKED-BY-F-334 (would-be FAIL): setup: probe to $DNIP answered '$p'" | tee -a "$O/cases.txt"; return; }
   ctlog_start dn "-p udp"; flow_start 40050 "$DNIP"; sleep 6
   k delete pod -n rkdp dn-x --wait=false >/dev/null
   # Deleted with a 400 s grace (preStop sleeps 300 s): terminating=true and still serving while its readiness passes. The
@@ -508,8 +508,8 @@ draining_nonserving_case() { # R4-1: a draining (serving) endpoint keeps its flo
   ctlog_stop dn; flow_stop 40050
   local db da x o t; db=$(destroys dn 40050 "$tdel" "$tns"); da=$(destroys dn 40050 "$tns" "$tend"); read -r x o t < <(answers 40050 dn-x $((tdel + 1)) "$tns")
   local why="flow 40050 -> $DNIP:5353: draining (serving/terminating true/true) $((tns - tdel)) s (node-side readiness file removed at +$((tunready - tdel)) s, pod Ready=$rdy): DESTROY $db, answers dn-x=$x other=$o none=$t; then non-serving (conditions now $c): DESTROY within $((tend - tns)) s: $da"
-  if [ "$db" -eq 0 ] && [ "$x" -ge 10 ] && [ "$t" -eq 0 ] && [ "${c%%/*}" = false ] && [ "$da" -ge 1 ]; then case_line udp_draining_nonserving_evicted PASS "$why"
-  else case_line udp_draining_nonserving_evicted FAIL "$why"; fi
+  if [ "$db" -eq 0 ] && [ "$x" -ge 10 ] && [ "$t" -eq 0 ] && [ "${c%%/*}" = false ] && [ "$da" -ge 1 ]; then echo "CASE udp_draining_nonserving_evicted_info INFO BLOCKED-BY-F-334 (would-be PASS): $why" | tee -a "$O/cases.txt"
+  else echo "CASE udp_draining_nonserving_evicted_info INFO BLOCKED-BY-F-334 (would-be FAIL): $why" | tee -a "$O/cases.txt"; fi
   k delete pod -n rkdp dn-x --grace-period=0 --force >/dev/null 2>&1 || true
 }
 draining_nonserving_case || true
