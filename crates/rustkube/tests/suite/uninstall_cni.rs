@@ -23,6 +23,8 @@
 //! * R3-3: quoted / escaped agent settings in either env file layout, and
 //!   an agent unit `rustkube agent` refuses, refuse every `--role` before a
 //!   plan exists.
+//! * the plugins run only through handles on the plugin dirs, which
+//!   `CNI_PATH` names too (a delegated IPAM plugin is found through them).
 //!
 //! Every attachment is deleted by the fake plugins of its own node's dir
 //! (traced per dir), its leases are gone and nothing stays journaled. A
@@ -1083,4 +1085,69 @@ fn f342_the_logind_dropin_goes_when_no_role_stays() {
     let data = fx.path("agent");
     fx.agent(&data, "");
     assert_eq!(kept(&fx, Role::Agent, false), Ok(false));
+}
+
+/// F-322 (U5/U6): the `DEL` runs plugins only through handles on the plugin
+/// dirs, and `CNI_PATH` names the same handles: a plugin's delegated IPAM
+/// plugin is found through them in the plugin's own process (the handles
+/// are inherited for the `DEL`), and every attachment is deleted.
+#[test]
+fn f322_del_runs_plugins_through_the_plugin_dir_handles() {
+    let fx = Fixture::new();
+    let data = fx.path("data");
+    let plugins = fx.plugin_dir("pinned-cni");
+    // ptp delegates its IPAM by `CNI_PATH`, as the reference plugins do.
+    fs::write(
+        plugins.join("ptp"),
+        format!(
+            r#"#!/bin/sh
+if [ "$CNI_COMMAND" = "VERSION" ]; then
+  echo '{{"cniVersion":"1.1.0","supportedVersions":["1.0.0","1.1.0"]}}'
+  exit 0
+fi
+cat >/dev/null
+echo "ptp:$CNI_COMMAND:$CNI_PATH" >> "{root}/trace.log"
+for d in $(echo "$CNI_PATH" | tr ':' ' '); do
+  if [ -x "$d/host-local" ]; then echo '{{}}' | "$d/host-local"; exit $?; fi
+done
+exit 1
+"#,
+            root = fx.root.display()
+        ),
+    )
+    .unwrap();
+    let ipam = plugins.join("host-local");
+    fs::write(
+        &ipam,
+        format!(
+            "#!/bin/sh\ncat >/dev/null\necho \"host-local:$CNI_COMMAND:$CNI_CONTAINERID\" >> \
+             \"{}/trace.log\"\nexit 0\n",
+            fx.root.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&ipam, fs::Permissions::from_mode(0o755)).unwrap();
+    let cids = fx.journal_pods(&data, "pinned");
+    let mut layout = Layout::default();
+    layout.data_dirs.push(data.clone());
+    layout.set_cni_path(&data, vec![plugins], CniPathSource::Persisted);
+    let steps = fx.plan(&layout, &cids);
+    run_ok(&layout, &steps);
+    let trace = fx.trace();
+    let ptp: Vec<&str> = trace
+        .lines()
+        .filter_map(|l| l.strip_prefix("ptp:DEL:"))
+        .collect();
+    assert_eq!(ptp.len(), cids.len(), "{trace}");
+    assert!(
+        ptp.iter().all(|p| p.starts_with("/proc/self/fd/")),
+        "the plugins did not run through the plugin dir handles: {trace}"
+    );
+    for cid in &cids {
+        assert!(
+            trace.lines().any(|l| l == format!("host-local:DEL:{cid}")),
+            "{cid}: the delegated IPAM plugin was not found through CNI_PATH: {trace}"
+        );
+    }
+    assert!(!data.exists(), "every DEL succeeded, the data dir goes");
 }

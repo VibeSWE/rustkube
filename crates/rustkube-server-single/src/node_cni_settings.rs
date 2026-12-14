@@ -28,7 +28,7 @@ pub const SCHEMA_VERSION: u64 = 1;
 /// Most earlier search-path dirs kept.
 pub const MAX_PREVIOUS_BIN_DIRS: usize = 16;
 /// Largest accepted file.
-const MAX_BYTES: u64 = 64 * 1024;
+pub const MAX_BYTES: u64 = 64 * 1024;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -142,12 +142,21 @@ pub fn load(data_dir: &Path) -> Result<Option<NodeCniSettings>, String> {
     File::open(&p)
         .and_then(|f| f.take(MAX_BYTES + 1).read_to_string(&mut text))
         .map_err(|e| format!("{}: {e}", p.display()))?;
+    decode(&text, &p).map(Some)
+}
+
+/// The settings in `text`, read from `at` (named in errors), for a reader
+/// that opened the file itself (uninstall opens it without following
+/// symlinks or crossing mounts). At most [`MAX_BYTES`] + 1 bytes need to be
+/// read.
+///
+/// # Errors
+/// `text` is too large or malformed.
+pub fn decode(text: &str, at: &Path) -> Result<NodeCniSettings, String> {
     if u64::try_from(text.len()).unwrap_or(u64::MAX) > MAX_BYTES {
-        return Err(format!("{}: larger than {MAX_BYTES} bytes", p.display()));
+        return Err(format!("{}: larger than {MAX_BYTES} bytes", at.display()));
     }
-    NodeCniSettings::from_json(&text)
-        .map(Some)
-        .map_err(|e| format!("{}: {e}", p.display()))
+    NodeCniSettings::from_json(text).map_err(|e| format!("{}: {e}", at.display()))
 }
 
 /// Persists `conf_dir` / `bin_dirs` as `data_dir`'s settings, keeping the
