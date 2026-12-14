@@ -578,15 +578,21 @@ impl CompiledWebhook {
         Ok(())
     }
 
-    /// The `AdmissionReview` request body.
+    /// The `AdmissionReview` request document; the server encodes it with
+    /// Go's float spelling (F-347, `rk_crd::gojson`).
     #[must_use]
-    pub fn review_body(&self, request: &Value) -> Vec<u8> {
-        let review = json!({
+    pub fn review(&self, request: &Value) -> Value {
+        json!({
             "apiVersion": self.review_version.api_version(),
             "kind": "AdmissionReview",
             "request": request,
-        });
-        serde_json::to_vec(&review).unwrap_or_default()
+        })
+    }
+
+    /// The `AdmissionReview` request body ([`Self::review`] via `serde_json`).
+    #[must_use]
+    pub fn review_body(&self, request: &Value) -> Vec<u8> {
+        serde_json::to_vec(&self.review(request)).unwrap_or_default()
     }
 
     /// Decodes and validates a webhook response (upstream

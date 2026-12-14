@@ -60,5 +60,5 @@ pub use wellknown::{
     Any, Duration, Error, ErrorKind, FieldsV1, Format, IntOrString, Json, JsonTopKind, MicroTime,
     Quantity, QuantityError, RawExtension, Time, WellKnownMut, WellKnownRef, WireCodec,
     decode_json_string, is_valid_json, is_valid_json_utf8, scan_raw_field, validate_json_any,
-    write_json_float, write_json_string,
+    with_json_float, write_json_float, write_json_string,
 };
