@@ -66,6 +66,23 @@
 #                                              example.com/v1 List holding a typed Basket demo/c: exit 0, the report
 #                                              names .../example.com/baskets/demo/c, no reject, and a throwaway server on
 #                                              the imported dir serves baskets demo/c with the SAME uid
+# r15/r16 (coordinator 2026-12-14, audit2 on r14 ed5da5cac and r15 ac26c8f18; bundles unless noted):
+#   r15s_identical_copies_decimal_bound_imported / _in_typed_list_  [RC16FA-04-S] two identical CRD copies whose schema
+#                                              has the literal size.minimum 3.7e-22 (second copy as a document / inside a
+#                                              CustomResourceDefinitionList) + Basket demo/c: exit 0, reopened server serves c
+#   r15t_acceptednames_{integer_exit3_<4 modes>,array_exit3}  [RC16FA-04-T] status.acceptedNames 7 / ["baskets"] + an empty
+#                                              BasketList RV 40, both orders: exit 3; missing / null acceptedNames = controls
+#   r15u_divergent_accepted_plural_exit3_<4 modes>  [RC16FA-04-U] accepted plural oldbaskets vs spec baskets, orders.example.com
+#                                              holding short name baskets, Basket c in a BasketCollection, both orders: exit 3
+#   r15v_partial_accepted_names_exit3[_skip_rejects]  [RC16FA-04-V] (nonblocking) accepted {plural} only / {kind: Hamper} only
+#   r16w_crd_no_plural_no_kind_no_objects_exit3_<4 modes>  [RC16FA-04-W] CRD with plural and kind both missing, no objects
+#   r15_03b_real_sqlite_rollback_tail_checkpoint_hint_exit4  [RC16FA-03-B] a real K3s kine/SQLite state.db whose WAL holds
+#                                              committed frames then a spilled, rolled-back tail: exit 4, kind refused, the
+#                                              PRAGMA wal_checkpoint(TRUNCATE) hint, nothing written; control = the
+#                                              checkpointed copy imports
+#   r15_k3s_established_crd_imports_and_serves  [parity] availability: a K3s-established CRD (acceptedNames = spec names,
+#                                              shortNames, categories, decimal bound) + Crate c1 imports and is served
+#   r13n is INFO from r15 on (the coordinator's 04-N ruling made that shape corrupt)
 # (d) the offline snapshot dir swapped during the read: NOT run here (no reliable timing window from outside the
 #     process); the worker's deterministic test covers it (NOTE line).
 # Exit 0 once cases are written (FAIL lines are the verdict), 4 on a setup failure.
@@ -91,6 +108,12 @@ done
 TAG[r13n_crd_acceptednames_listkind_list_raw_list_imported]="[RC16FA-04-N]"
 for v in uid min; do for o in a_then_b b_then_a; do TAG[r14p_crd_dup_name_diff_${v}_${o}_exit3]="[RC16FA-04-P]"; done; done
 for m in plain skip_rejects dry_run skip_rejects_dry_run; do TAG[r14q_crd_listkind_integer_exit3_$m]="[RC16FA-04-Q]"; done
+# r15/r16 ledger tags (coordinator 2026-12-14): 04-S/T/U, 04-V nonblocking, 04-W (r16), 03-B rollback-tail checkpoint hint; controls [parity]
+for c in r15s_identical_copies_decimal_bound_imported r15s_identical_copy_in_typed_list_decimal_bound_imported; do TAG[$c]="[RC16FA-04-S]"; done
+for m in plain skip_rejects dry_run skip_rejects_dry_run; do TAG[r15t_acceptednames_integer_exit3_$m]="[RC16FA-04-T]"; TAG[r15u_divergent_accepted_plural_exit3_$m]="[RC16FA-04-U]"
+  TAG[r16w_crd_no_plural_no_kind_no_objects_exit3_$m]="[RC16FA-04-W]"; done
+TAG[r15t_acceptednames_array_exit3]="[RC16FA-04-T]"; TAG[r15v_partial_accepted_names_exit3]="[RC16FA-04-V]"; TAG[r15v_partial_accepted_names_exit3_skip_rejects]="[RC16FA-04-V]"
+TAG[r15_03b_real_sqlite_rollback_tail_checkpoint_hint_exit4]="[RC16FA-03-B]"
 case_line() { local t=""; [ "$2" = INFO ] || [ "${1%_info}" != "$1" ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 note() { echo "NOTE $*" | tee -a "$O/cases.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
@@ -438,6 +461,124 @@ install -m 0755 "$W/k3s" "$K3S"
 curl -fsSLo "$W/etcd.tgz" "https://github.com/etcd-io/etcd/releases/download/$ETCD_VERSION/etcd-$ETCD_VERSION-linux-amd64.tar.gz"
 echo "$ETCD_SHA256  $W/etcd.tgz" | sha256sum -c --quiet - || die "etcd tarball sha mismatch"
 tar -xzf "$W/etcd.tgz" -C "$W" --strip-components=1 "etcd-$ETCD_VERSION-linux-amd64/etcdctl"
+# r15 (coordinator 2026-12-14, audit2 on r14 ed5da5cac: 04-S/T/U blockers, 04-V nonblocking; bundles)
+# serve_uid <data-dir> <port> <resource> <ns> <name> -> "<state> <uid|none>" from a throwaway server on an imported data dir
+serve_uid() { local dd=$1 port=$2 kcf=$1/admin.kubeconfig st="no readyz" u=""
+  "$B/rustkube" server --data-dir "$dd" --bind-addr "127.0.0.1:$port" --disable-agent >"$O/serve-$port.log" 2>&1 & N_PID=$!
+  for _ in $(seq 1 120); do [ -s "$kcf" ] && "$K3S" kubectl --kubeconfig "$kcf" --request-timeout=5s get --raw /readyz >/dev/null 2>&1 && { st=ready; break; }; sleep 1; done
+  for _ in $(seq 1 60); do u=$("$K3S" kubectl --kubeconfig "$kcf" --request-timeout=5s get "$3" "$5" -n "$4" -o 'jsonpath={.metadata.uid}' 2>/dev/null) && [ -n "$u" ] && break; sleep 1; done
+  kill "$N_PID" 2>/dev/null; for _ in $(seq 1 30); do kill -0 "$N_PID" 2>/dev/null || break; sleep 1; done; kill -9 "$N_PID" 2>/dev/null; wait "$N_PID" 2>/dev/null; N_PID=
+  echo "$st ${u:-none}"; }
+haskey() { python3 -I -c 'import json, sys; print("yes" if sys.argv[2] in json.dumps(json.loads(sys.argv[1])) else "no")' "$IJ" "$1" 2>/dev/null || echo "?"; }
+log "[r15] bundles"
+python3 -I - "$W/b" <<'PY'
+import copy, json, os, sys
+d = sys.argv[1]
+ts = "2026-01-02T03:04:05Z"
+ns = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "demo", "uid": "d0000000-0000-4000-8000-000000000001",
+      "resourceVersion": "10", "creationTimestamp": ts}, "spec": {"finalizers": ["kubernetes"]}, "status": {"phase": "Active"}}
+def crd(group, plural, kind, list_kind, rv, schema=None, short=None):
+    names = {"plural": plural, "singular": plural[:-1], "kind": kind, "listKind": list_kind}
+    if short:
+        names["shortNames"] = short
+    sch = schema or {"type": "object", "x-kubernetes-preserve-unknown-fields": True}
+    return {"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+            "metadata": {"name": plural + "." + group, "uid": f"c9150000-0000-4000-8000-0000000000{rv}", "resourceVersion": rv,
+                         "creationTimestamp": ts, "generation": 1},
+            "spec": {"group": group, "scope": "Namespaced", "names": names,
+                     "versions": [{"name": "v1", "served": True, "storage": True, "schema": {"openAPIV3Schema": sch}}]},
+            "status": {"acceptedNames": dict(names), "storedVersions": ["v1"],
+                       "conditions": [{"type": "Established", "status": "True", "lastTransitionTime": ts,
+                                       "reason": "InitialNamesAccepted", "message": "the initial names have been accepted"}]}}
+def meta(name, rv, uid):
+    return {"name": name, "namespace": "demo", "uid": uid, "resourceVersion": rv, "creationTimestamp": ts, "generation": 1}
+def coll(api, kind, items, rv="95"):
+    return {"apiVersion": api, "kind": kind, "metadata": {"resourceVersion": rv}, "items": items}
+# 04-S: a decimal schema bound that does not survive a second f64 round trip (json.dumps writes the literal token 3.7e-22)
+sch_s = {"type": "object", "properties": {"spec": {"type": "object", "properties": {"size": {"type": "number", "minimum": 3.7e-22}}}}}
+crd_s = crd("example.com", "baskets", "Basket", "BasketList", "73", schema=sch_s)
+basket_s = {"apiVersion": "example.com/v1", "kind": "Basket", "metadata": meta("c", "88", "cd150000-0000-4000-8000-0000000000c1"), "spec": {"size": 1}}
+# 04-T: status.acceptedNames malformed (7 / an array), storedVersions kept; an empty BasketList at RV 40
+def crd_t(acc):
+    c = crd("example.com", "baskets", "Basket", "BasketList", "74")
+    if acc == "MISSING":
+        c["status"].pop("acceptedNames")
+    else:
+        c["status"]["acceptedNames"] = acc
+    return c
+empty_list = coll("example.com/v1", "BasketList", [], rv="40")
+# 04-U: accepted plural oldbaskets diverging from spec plural baskets; orders.example.com claims short name baskets
+crd_u = crd("example.com", "baskets", "Basket", "BasketCollection", "75")
+crd_u["status"]["acceptedNames"]["plural"] = "oldbaskets"
+orders = crd("example.com", "orders", "Order", "OrderList", "76", short=["baskets"])
+basket_u = {"apiVersion": "example.com/v1", "kind": "Basket", "metadata": meta("c", "88", "cd150000-0000-4000-8000-0000000000c2"), "spec": {"size": "c"}}
+bc = coll("example.com/v1", "BasketCollection", [basket_u])
+# 04-V: partial accepted names (plural only / kind Hamper only)
+def crd_v(acc):
+    c = crd("example.com", "baskets", "Basket", "BasketCollection", "77")
+    c["status"]["acceptedNames"] = acc
+    return c
+# 04-W: a CRD with BOTH spec plural and kind missing (and in acceptedNames), no objects
+crd_w = crd("example.com", "widgets", "Widget", "WidgetList", "78")
+for nm in (crd_w["spec"]["names"], crd_w["status"]["acceptedNames"]):
+    nm.pop("plural"); nm.pop("kind")
+unrel = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "r16-unrelated", "namespace": "demo", "uid": "cb160000-0000-4000-8000-000000000002",
+         "resourceVersion": "91", "creationTimestamp": ts}, "data": {"k": "v"}}
+bundles = {
+    "r15s-single": [ns, crd_s, basket_s],
+    "r15s-two-docs": [ns, crd_s, copy.deepcopy(crd_s), basket_s],
+    "r15s-typed-list": [ns, crd_s, coll("apiextensions.k8s.io/v1", "CustomResourceDefinitionList", [copy.deepcopy(crd_s)]), basket_s],
+    "r15t-int-crd-first": [ns, crd_t(7), empty_list], "r15t-int-list-first": [ns, empty_list, crd_t(7)],
+    "r15t-array-crd-first": [ns, crd_t(["baskets"]), empty_list], "r15t-array-list-first": [ns, empty_list, crd_t(["baskets"])],
+    "r15t-missing": [ns, crd_t("MISSING"), empty_list], "r15t-null": [ns, crd_t(None), empty_list],
+    "r15u-crds-first": [ns, crd_u, orders, bc], "r15u-coll-first": [ns, bc, orders, crd_u],
+    "r16w-no-plural-no-kind": [ns, crd_w, unrel],
+    "r15v-plural-only": [ns, crd_v({"plural": "baskets"}), bc], "r15v-kind-hamper-only": [ns, crd_v({"kind": "Hamper"}), bc],
+}
+for n, docs in bundles.items():
+    with open(os.path.join(d, n + ".json"), "w") as f:
+        f.write("\n".join(json.dumps(x) for x in docs))
+PY
+grep -q '"minimum": 3.7e-22' "$W/b/r15s-two-docs.json" || die "r15 (S) fixture lost the literal 3.7e-22 token"
+# want0 <case> <what> <key-substring>: exit 0, written, no reject, the report names the key
+want0() { local c=$1 what=$2 k; k=$(haskey "$3")
+  local why; why="$what: rc=$IRC (want 0), data dir created $ICREATED, report names $3: $k, rejects ${IREJ:0:200}, error $(emsg)${4:+; $4}"
+  if [ "$IRC" = 0 ] && [ "$ICREATED" = yes ] && [ "$k" = yes ] && [ "$IREJ" = none ] && [ "${5:-ok}" = ok ]; then case_line "$c" PASS "$why"; else case_line "$c" FAIL "$why"; fi; }
+imp r15s-single "$W/b/r15s-single.json" - --format bundle
+want0 r15s_single_copy_decimal_bound_control_imported "one CRD baskets.example.com (size.minimum 3.7e-22) + Basket demo/c" /example.com/baskets/demo/c
+imp r15s-two-docs "$W/b/r15s-two-docs.json" - --format bundle
+read -r sst suid < <(if [ "$IRC" = 0 ] && [ "$ICREATED" = yes ]; then serve_uid "$W/dd-r15s-two-docs" 16451 baskets.example.com demo c; else echo "not-started none"; fi)
+want0 r15s_identical_copies_decimal_bound_imported "two IDENTICAL CRD documents baskets.example.com (size.minimum literal 3.7e-22) + Basket demo/c" /example.com/baskets/demo/c \
+  "reopened: server $sst, Basket demo/c uid $suid (want cd150000-0000-4000-8000-0000000000c1)" "$([ "$suid" = cd150000-0000-4000-8000-0000000000c1 ] && echo ok || echo bad)"
+imp r15s-typed-list "$W/b/r15s-typed-list.json" - --format bundle
+want0 r15s_identical_copy_in_typed_list_decimal_bound_imported "CRD document + an identical copy inside a CustomResourceDefinitionList (size.minimum 3.7e-22) + Basket demo/c" /example.com/baskets/demo/c
+for m in plain skip-rejects dry-run skip-rejects-dry-run; do
+  extra=(); case $m in skip-rejects) extra=(--skip-rejects) ;; dry-run) extra=(--dry-run) ;; skip-rejects-dry-run) extra=(--skip-rejects --dry-run) ;; esac
+  imp "r15t-a-$m" "$W/b/r15t-int-crd-first.json" - --format bundle "${extra[@]}"; T1=$(sub3 "acceptedNames 7, CRD before the empty BasketList ($m)")
+  imp "r15t-b-$m" "$W/b/r15t-int-list-first.json" - --format bundle "${extra[@]}"; T2=$(sub3 "acceptedNames 7, empty BasketList first ($m)")
+  verdict3 "r15t_acceptednames_integer_exit3_${m//-/_}" "$T1" "$T2"
+  imp "r15u-a-$m" "$W/b/r15u-crds-first.json" - --format bundle "${extra[@]}"; U1=$(sub3 "accepted plural oldbaskets vs spec baskets, orders shortName baskets, CRDs before the BasketCollection ($m)")
+  imp "r15u-b-$m" "$W/b/r15u-coll-first.json" - --format bundle "${extra[@]}"; U2=$(sub3 "the same, BasketCollection first ($m)")
+  verdict3 "r15u_divergent_accepted_plural_exit3_${m//-/_}" "$U1" "$U2"
+  imp "r16w-$m" "$W/b/r16w-no-plural-no-kind.json" - --format bundle "${extra[@]}"
+  want3 "r16w_crd_no_plural_no_kind_no_objects_exit3_${m//-/_}" "CRD widgets.example.com with spec/accepted plural AND kind removed, no objects, + unrelated ConfigMap ($m)"
+done
+imp r15t-arr-a "$W/b/r15t-array-crd-first.json" - --format bundle; T1=$(sub3 "acceptedNames [\"baskets\"] (an array), CRD first")
+imp r15t-arr-b "$W/b/r15t-array-list-first.json" - --format bundle; T2=$(sub3 "acceptedNames [\"baskets\"], list first")
+verdict3 r15t_acceptednames_array_exit3 "$T1" "$T2"
+imp r15t-missing "$W/b/r15t-missing.json" - --format bundle
+why="CRD baskets.example.com without status.acceptedNames + empty BasketList RV 40: rc=$IRC (want 0), data dir created $ICREATED, rejects ${IREJ:0:160}, error $(emsg)"
+if [ "$IRC" = 0 ] && [ "$ICREATED" = yes ]; then case_line r15t_acceptednames_missing_control_imported PASS "$why"; else case_line r15t_acceptednames_missing_control_imported FAIL "$why"; fi
+imp r15t-null "$W/b/r15t-null.json" - --format bundle
+why="CRD baskets.example.com with status.acceptedNames null + empty BasketList RV 40: rc=$IRC (want 0), data dir created $ICREATED, rejects ${IREJ:0:160}, error $(emsg)"
+if [ "$IRC" = 0 ] && [ "$ICREATED" = yes ]; then case_line r15t_acceptednames_null_control_imported PASS "$why"; else case_line r15t_acceptednames_null_control_imported FAIL "$why"; fi
+for m in plain skip-rejects; do
+  extra=(); sfx=; [ "$m" = skip-rejects ] && { extra=(--skip-rejects); sfx=_skip_rejects; }
+  imp "r15v-p-$m" "$W/b/r15v-plural-only.json" - --format bundle "${extra[@]}"; V1=$(sub3 "acceptedNames {plural: baskets} only ($m)")
+  imp "r15v-k-$m" "$W/b/r15v-kind-hamper-only.json" - --format bundle "${extra[@]}"; V2=$(sub3 "acceptedNames {kind: Hamper} only ($m)")
+  verdict3 "r15v_partial_accepted_names_exit3$sfx" "$V1" "$V2"
+done
+
 ET=$K3S_DATA/server/tls/etcd
 ec() { ETCDCTL_API=3 "$W/etcdctl" --endpoints https://127.0.0.1:2379 --cacert "$ET/server-ca.crt" --cert "$ET/client.crt" --key "$ET/client.key" "$@"; }
 "$K3S" server --cluster-init --write-kubeconfig "$K3S_KC" --data-dir "$K3S_DATA" --disable "servicelb,metrics-server,traefik" \
@@ -506,8 +647,107 @@ SN_PCT=$(gw_put '"v1.apps%2Fextra"' r11pct)
 SN_NUL=$(gw_put '"v1.apps\u0000extra"' r11nul)
 [ -n "$SN_PCT" ] && [ -n "$SN_NUL" ] || die "r11 (c) snapshots missing (see proof.log / etcdctl.err)"
 note "r11 premise: gateway range after the puts: pct $(head -c 160 "$O/gw-range-r11pct.json"), nul $(head -c 160 "$O/gw-range-r11nul.json")"
+# r15 availability point: an established real-cluster CRD (acceptedNames = spec names, with shortNames/categories and a decimal
+# schema bound) plus one CR, snapshotted from this K3s
+kc apply -f - >>"$O/k3s.log" 2>&1 <<'YAML' || die "r15 CRD apply"
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata: {name: crates.r15.example.com}
+spec:
+  group: r15.example.com
+  scope: Namespaced
+  names: {plural: crates, singular: crate, kind: Crate, listKind: CrateList, shortNames: [crt], categories: [r15]}
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        properties:
+          spec: {type: object, properties: {size: {type: number, minimum: 3.7e-22}}}
+YAML
+kc wait --for condition=established --timeout=90s crd/crates.r15.example.com >>"$O/k3s.log" 2>&1 || die "r15 CRD never Established"
+for _ in $(seq 1 30); do kc apply -f - >>"$O/k3s.log" 2>&1 <<'YAML' && break; sleep 2; done
+apiVersion: r15.example.com/v1
+kind: Crate
+metadata: {name: c1, namespace: default}
+spec: {size: 2.5}
+YAML
+CRATE_UID=$(kc get crates.r15.example.com c1 -n default -o jsonpath='{.metadata.uid}' 2>/dev/null || true); [ -n "$CRATE_UID" ] || die "r15 Crate c1 uid"
+R15_NAMES=$(kc get crd crates.r15.example.com -o json | python3 -I -c 'import json, sys
+c = json.load(sys.stdin); s = c["spec"]["names"]; a = c["status"]["acceptedNames"]
+print("acceptedNames==spec.names" if s == a else "DIFFER spec=%s accepted=%s" % (json.dumps(s), json.dumps(a)))' 2>&1 || echo "?")
+note "r15 premise: K3s CRD crates.r15.example.com Established, $R15_NAMES, Crate default/c1 uid $CRATE_UID"
+SN_R15=$(snap r15crd)
 kill "$K3S_PID" 2>/dev/null; wait "$K3S_PID" 2>/dev/null || true; K3S_PID=
 pkill -x containerd-shim 2>/dev/null || true
+# r15 RC16FA-03-B: a REAL healthy SQLite rollback tail. K3s v1.37.2 in its default kine/SQLite mode (no --cluster-init,
+# server only), stopped; then on its state.db: a committed write (WAL frames ending in a commit frame) followed by a large
+# transaction whose dirty pages SPILL into the WAL (commit size 0) and is ROLLED BACK. state.db + state.db-wal are copied
+# while that connection is still open (so nothing checkpoints them).
+SQ_DATA=/var/lib/rk-migr10-sqlite; rm -rf "${SQ_DATA:?}"; SQ_KC=$W/k3s-sqlite.yaml
+"$K3S" server --disable-agent --write-kubeconfig "$SQ_KC" --data-dir "$SQ_DATA" --disable "servicelb,metrics-server,traefik" \
+  >>"$O/k3s-sqlite.log" 2>&1 & K3S_PID=$!
+sqok=no
+for _ in $(seq 1 240); do kill -0 "$K3S_PID" 2>/dev/null || break
+  [ -s "$SQ_KC" ] && "$K3S" kubectl --kubeconfig "$SQ_KC" --request-timeout=5s create configmap -n default r15-sq --from-literal=k=v >/dev/null 2>&1 && { sqok=yes; break; }; sleep 1; done
+sleep 5; kill "$K3S_PID" 2>/dev/null; wait "$K3S_PID" 2>/dev/null || true; K3S_PID=
+mkdir -p "$W/sq-tail" "$W/sq-ctl"
+SQP=$(python3 -I - "$SQ_DATA/server/db/state.db" "$W/sq-tail" "$W/sq-ctl" <<'PY' 2>&1
+import os, shutil, sqlite3, struct, sys
+db, tail, ctl = sys.argv[1:4]
+c = sqlite3.connect(db, isolation_level=None)
+c.execute("PRAGMA journal_mode=WAL")
+c.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+c.execute("PRAGMA wal_autocheckpoint=0")
+c.execute("PRAGMA cache_size=8")
+c.execute("UPDATE kine SET name = name WHERE id = (SELECT max(id) FROM kine)")
+committed = os.path.getsize(db + "-wal")
+c.execute("BEGIN")
+for i in range(4000):
+    c.execute("INSERT INTO kine(name, created, deleted, create_revision, prev_revision, lease, value, old_value) VALUES (?,1,0,0,0,0,?,?)",
+              ("/registry/rk-spill/%d" % i, b"x" * 2000, b""))
+spilled = os.path.getsize(db + "-wal")
+c.execute("ROLLBACK")
+for f in ("", "-wal"):
+    shutil.copyfile(db + f, os.path.join(tail, "state.db" + f)); shutil.copyfile(db + f, os.path.join(ctl, "state.db" + f))
+w = open(os.path.join(tail, "state.db-wal"), "rb").read()
+ps = struct.unpack(">I", w[8:12])[0]; salts = w[16:24]; frames = []
+for off in range(32, len(w) - 24 - ps + 1, 24 + ps):
+    pg, size = struct.unpack(">II", w[off:off + 8]); frames.append((size, w[off + 8:off + 16] == salts))
+last = max((i for i, (s, _) in enumerate(frames) if s), default=-1)
+tailn = sum(1 for s, same in frames[last + 1:] if same and s == 0)
+print("wal bytes committed=%d after-spill=%d frames=%d last-commit-frame=%d same-salt-uncommitted-tail=%d" % (committed, spilled, len(frames), last, tailn), flush=True)
+os._exit(0)
+PY
+) || true
+note "r15 03-B premise: K3s sqlite up+configmap: $sqok; $SQP"
+if [ "$sqok" != yes ] || ! grep -q 'same-salt-uncommitted-tail=[1-9]' <<<"$SQP" || ! grep -q 'last-commit-frame=[0-9]' <<<"$SQP"; then
+  case_line r15_03b_real_sqlite_rollback_tail_checkpoint_hint_exit4_info INFO "NOT_COVERED: no committed WAL with a spilled rolled-back tail could be staged ($SQP)"
+else
+  wb=$(sha256sum "$W/sq-tail/state.db-wal" | cut -c1-64)
+  imp r15-03b "$W/sq-tail/state.db" -
+  wsame=no; [ "$(sha256sum "$W/sq-tail/state.db-wal" | cut -c1-64)" = "$wb" ] && wsame=yes
+  hint=no; grep -q 'PRAGMA wal_checkpoint(TRUNCATE)' <<<"$IJ" && hint=yes
+  kind=$(python3 -I -c 'import json, sys; print((json.loads(sys.argv[1]).get("error") or {}).get("kind", ""))' "$IJ" 2>/dev/null || echo "?")
+  why="real K3s state.db + WAL (committed frames, then a spilled rolled-back tail): rc=$IRC (want 4), error kind '$kind' (want refused), checkpoint hint: $hint, db unchanged $ISAME, wal unchanged $wsame, data dir created $ICREATED; error $(emsg)"
+  if [ "$IRC" = 4 ] && [ "$kind" = refused ] && [ "$hint" = yes ] && [ "$ISAME" = yes ] && [ "$wsame" = yes ] && [ "$ICREATED" = no ]; then case_line r15_03b_real_sqlite_rollback_tail_checkpoint_hint_exit4 PASS "$why"
+  else case_line r15_03b_real_sqlite_rollback_tail_checkpoint_hint_exit4 FAIL "$why"; fi
+  # control: follow the hint on a copy (checkpoint TRUNCATE; SQLite drops the uncommitted tail), then import
+  ck=$(python3 -I -c 'import sqlite3, sys
+c = sqlite3.connect(sys.argv[1]); print(c.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()); c.close()' "$W/sq-ctl/state.db" 2>&1) || true
+  imp r15-03b-ctl "$W/sq-ctl/state.db" -
+  k=$(haskey r15-sq)
+  why="the same copy after PRAGMA wal_checkpoint(TRUNCATE) ($ck): rc=$IRC (want 0), data dir created $ICREATED, report names configmap r15-sq: $k, error $(emsg)"
+  if [ "$IRC" = 0 ] && [ "$ICREATED" = yes ]; then case_line r15_03b_checkpointed_copy_control_imported PASS "$why"; else case_line r15_03b_checkpointed_copy_control_imported FAIL "$why"; fi
+fi
+# r15 availability: the established K3s CRD + Crate imports (--skip-rejects: the stock K3s snapshot's unrelated rejects) and is served
+imp r15-crd "$SN_R15" - --skip-rejects
+crej=$(tr ';' '\n' <<<"$IREJ" | grep -c 'crates' || true); ck=$(haskey /crates/default/c1)
+read -r cst cuid < <(if [ "$IRC" = 0 ] && [ "$ICREATED" = yes ]; then serve_uid "$W/dd-r15-crd" 16452 crates.r15.example.com default c1; else echo "not-started none"; fi)
+why="K3s snapshot with Established CRD crates.r15.example.com ($R15_NAMES) + Crate default/c1, --skip-rejects: rc=$IRC (want 0), rejects naming crates: $crej, report names .../crates/default/c1: $ck, reopened server $cst, served uid $cuid (want $CRATE_UID); error $(emsg)"
+if [ "$IRC" = 0 ] && [ "$crej" = 0 ] && [ "$cuid" = "$CRATE_UID" ]; then case_line r15_k3s_established_crd_imports_and_serves PASS "$why"; else case_line r15_k3s_established_crd_imports_and_serves FAIL "$why"; fi
 
 imp r10c-control "$SN_CLEAN" - --skip-rejects --dry-run
 asrej=$(tr ';' '\n' <<<"$IREJ" | grep -c "^$AS/" || true)
@@ -554,8 +794,9 @@ if [ "$IRC" = 0 ] && [ "$ICREATED" = yes ]; then
   kill "$N_PID" 2>/dev/null; for _ in $(seq 1 30); do kill -0 "$N_PID" 2>/dev/null || break; sleep 1; done; kill -9 "$N_PID" 2>/dev/null; wait "$N_PID" 2>/dev/null; N_PID=
 fi
 why="CRD baskets.example.com (spec listKind BasketCollection, acceptedNames.listKind List) + raw example.com/v1 List holding Basket demo/c: rc=$IRC (want 0), data dir created $ICREATED, report names .../example.com/baskets/demo/c: $nk, rejects ${IREJ:0:200}; throwaway server: $nsrv, served uid '${nuid:-none}' (want cd000000-0000-4000-8000-0000000000c1); error $(emsg)"
-if [ "$IRC" = 0 ] && [ "$ICREATED" = yes ] && [ "$nk" = yes ] && [ "$IREJ" = none ] && [ "$nuid" = cd000000-0000-4000-8000-0000000000c1 ]; then case_line r13n_crd_acceptednames_listkind_list_raw_list_imported PASS "$why"
-else case_line r13n_crd_acceptednames_listkind_list_raw_list_imported FAIL "$why"; fi
+# r15 ruling (coordinator 2026-12-14): an accepted listKind differing from the spec's is now corrupt (exit 3), so this former
+# positive is reported INFO only (audit2 judges the changed 04-N test)
+case_line r13n_crd_acceptednames_listkind_list_raw_list_info INFO "r15 ruling: now corrupt (want exit 3 from r15 on): $why"
 note "(d) offline snapshot dir swapped during the read: not run (no reliable outside timing window); covered by the worker's deterministic test"
 log "cases: $(grep -c ' PASS ' "$O/cases.txt" || true) PASS, $(grep -c ' FAIL ' "$O/cases.txt" || true) FAIL"
 exit 0
