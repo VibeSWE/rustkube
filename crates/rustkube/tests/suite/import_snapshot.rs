@@ -2702,6 +2702,16 @@ fn helm_chart_objects_warn_without_failing() {
 /// policy was flipped to `Delete` the export is refused, `--skip-rejects`
 /// included. Before the fix the stored bytes (`DirectoryOrCreate`, any
 /// policy) passed through.
+///
+/// RC16FA-11-B: the export stays pending node verification (verify-export
+/// exits 4) until `verify-rollback-node` on the owning node compares each
+/// live directory with its durable rk-csi-local identity record: a stored
+/// `spec.local` PV and a custom-named directory verify like the standard
+/// one, and the evidence lets verify-export pass. A directory replaced at
+/// the identical path after the write (same contents, new inode), a missing
+/// one, and a never-served custom directory without a record are refused on
+/// the node with no evidence written; evidence of another export is refused
+/// by verify-export. Before the fix the report only advised a manual check.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[allow(clippy::unreachable, clippy::too_many_lines)]
 async fn adopted_rancher_volume_rolls_back_as_the_same_existing_directory() {
@@ -2719,35 +2729,67 @@ async fn adopted_rancher_volume_rolls_back_as_the_same_existing_directory() {
     let root = test_dir("import-rc16fa11-rollback");
     let k3s = root.join("k3s-storage");
     let vol = k3s.join("pvc-rb1_default_data");
-    fs::create_dir_all(&vol).unwrap();
-    fs::write(vol.join("before"), b"k3s data").unwrap();
-    let pv = serde_json::to_vec(&json!({
-        "apiVersion": "v1", "kind": "PersistentVolume",
-        "metadata": {"name": "pvc-rb1", "uid": "73000000-0000-4000-8000-000000000001",
-            "annotations": {"pv.kubernetes.io/provisioned-by": "rancher.io/local-path",
-                "local.csi.rustkube.io/ownership-handoff": "true"}},
-        "spec": {
+    // RC16FA-11-B: a stored `spec.local` source and a custom directory name.
+    let vol2 = k3s.join("pvc-rb2_default_data2");
+    let vol3 = k3s.join("custom-rb3");
+    for v in [&vol, &vol2, &vol3] {
+        fs::create_dir_all(v).unwrap();
+        fs::write(v.join("before"), b"k3s data").unwrap();
+    }
+    let rancher = |n: u32, src: Value, claim: &str| {
+        let mut spec = json!({
             "capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteOnce"],
             "persistentVolumeReclaimPolicy": "Retain",
             "storageClassName": "local-path",
-            "hostPath": {"path": s(&vol), "type": "DirectoryOrCreate"},
             "nodeAffinity": {"required": {"nodeSelectorTerms": [{"matchExpressions": [
                 {"key": "kubernetes.io/hostname", "operator": "In", "values": ["node-1"]}]}]}},
             "claimRef": {"kind": "PersistentVolumeClaim", "namespace": "default",
-                "name": "data", "uid": "73000000-0000-4000-8000-000000000002"}},
-        "status": {"phase": "Bound"}}))
-    .unwrap();
-    let snap = write_fixture(&root, "rancher-pv.db", &etcd_snapshot(&[put(5, KEY, pv)]));
+                "name": claim, "uid": format!("73000000-0000-4000-8000-00000000010{n}")}});
+        let (form, body) = src.as_object().unwrap().iter().next().unwrap();
+        spec[form.as_str()] = body.clone();
+        serde_json::to_vec(&json!({
+            "apiVersion": "v1", "kind": "PersistentVolume",
+            "metadata": {"name": format!("pvc-rb{n}"),
+                "uid": format!("73000000-0000-4000-8000-00000000000{n}"),
+                "annotations": {"pv.kubernetes.io/provisioned-by": "rancher.io/local-path",
+                    "local.csi.rustkube.io/ownership-handoff": "true"}},
+            "spec": spec,
+            "status": {"phase": "Bound"}}))
+        .unwrap()
+    };
+    let pv = rancher(
+        1,
+        json!({"hostPath": {"path": s(&vol), "type": "DirectoryOrCreate"}}),
+        "data",
+    );
+    let pv2 = rancher(2, json!({"local": {"path": s(&vol2)}}), "data2");
+    let pv3 = rancher(
+        3,
+        json!({"hostPath": {"path": s(&vol3), "type": "Directory"}}),
+        "data3",
+    );
+    let snap = write_fixture(
+        &root,
+        "rancher-pv.db",
+        &etcd_snapshot(&[
+            put(5, KEY, pv),
+            put(6, "/registry/persistentvolumes/pvc-rb2", pv2),
+            put(7, "/registry/persistentvolumes/pvc-rb3", pv3),
+        ]),
+    );
     let dd = root.join("data");
     let (code, v, err) = import(&[s(&snap), "--data-dir", s(&dd)]);
     assert_eq!(code, 0, "{v} {err}");
 
     // The imported (source-form) PV, adopted and published in place.
     let store = open_imported(&dd);
-    let stored = entries(&store).1[KEY].value.clone();
+    let stored = entries(&store).1;
     store.shutdown();
     let opts = rk_wire::DecodeOptions::default();
-    let pv = <PersistentVolume as ApiKind>::decode_from_storage(&stored, &opts).unwrap();
+    let decoded = |key: &str| {
+        <PersistentVolume as ApiKind>::decode_from_storage(&stored[key].value, &opts).unwrap()
+    };
+    let pv = decoded(KEY);
     let hp = pv.spec.persistent_volume_source.host_path.as_ref().unwrap();
     assert_eq!(
         hp.type_.as_deref(),
@@ -2765,21 +2807,32 @@ async fn adopted_rancher_volume_rolls_back_as_the_same_existing_directory() {
     let (host, node_csi) = node_csi_host_with(&local, &kubelet_root, "node-1");
     let node_csi = node_csi.expect("built-in driver over the adopted K3s root");
     let mgr = Arc::new(HostVolumeManager::new(&kubelet_root, false).with_csi(host));
-    let csi = match claim_source("pvc-rb1", &pv) {
-        ClaimSource::Csi(c) => c,
-        other => unreachable!("not adopted through CSI: {other:?}"),
-    };
-    let plan = vec![VolumePlan {
-        name: "data".to_owned(),
-        kind: VolumeKind::Csi(csi),
-    }];
+    let plan: Vec<VolumePlan> = [
+        ("data", pv.clone()),
+        ("data2", decoded("/registry/persistentvolumes/pvc-rb2")),
+        ("data3", decoded("/registry/persistentvolumes/pvc-rb3")),
+    ]
+    .into_iter()
+    .map(|(name, p)| {
+        let csi = match claim_source(&p.metadata.name, &p) {
+            ClaimSource::Csi(c) => c,
+            other => unreachable!("not adopted through CSI: {other:?}"),
+        };
+        VolumePlan {
+            name: name.to_owned(),
+            kind: VolumeKind::Csi(csi),
+        }
+    })
+    .collect();
     let m = Arc::clone(&mgr);
     let vols = tokio::task::spawn_blocking(move || m.setup("pod-rb1", &plan))
         .await
         .unwrap()
         .expect("publish the adopted directory");
-    let published = vols.paths.get("data").cloned().expect("published path");
-    fs::write(published.join("sentinel"), b"written on rustkube").unwrap();
+    for name in ["data", "data2", "data3"] {
+        let published = vols.paths.get(name).cloned().expect("published path");
+        fs::write(published.join("sentinel"), b"written on rustkube").unwrap();
+    }
     let m = Arc::clone(&mgr);
     tokio::task::spawn_blocking(move || m.teardown("pod-rb1"))
         .await
@@ -2847,10 +2900,96 @@ async fn adopted_rancher_volume_rolls_back_as_the_same_existing_directory() {
     let j: Value = serde_json::from_str(ok.stdout.trim()).unwrap();
     assert_eq!(j["rollback_volumes"][0]["name"], "pvc-rb1", "{j}");
     assert_eq!(j["rollback_volumes"][0]["node"], "node-1", "{j}");
+    assert_eq!(j["rollback_volumes"][1]["kind"], "local", "{j}");
+    assert_eq!(j["rollback_volumes"][2]["path"], s(&vol3), "{j}");
+    assert_eq!(j["node_verification"], "pending", "{j}");
     assert_eq!(
         fs::read(vol.join("sentinel")).unwrap(),
         b"written on rustkube"
     );
+
+    // RC16FA-11-B: pending until the owning node verifies each directory.
+    let manifest = root.join("rollback.db.manifest.json");
+    let node_cmd = j["node_commands"][0]["command"].as_str().unwrap();
+    assert_eq!(j["node_commands"][0]["node"], "node-1", "{j}");
+    assert!(
+        node_cmd.starts_with(&format!(
+            "rustkube migrate verify-rollback-node {} --node-name node-1 --data-dir ",
+            s(&manifest)
+        )),
+        "{node_cmd}"
+    );
+    let verify_export = |out: &Path, evidence: Option<&Path>| {
+        let mut args = vec!["migrate", "verify-export", s(out), "-o", "json"];
+        if let Some(e) = evidence {
+            args.extend(["--node-evidence", s(e)]);
+        }
+        let o = cli(&args);
+        let v: Value = serde_json::from_str(o.stdout.trim()).unwrap_or(Value::Null);
+        (o.code, v, o.stdout)
+    };
+    let (code, v, raw) = verify_export(&out, None);
+    assert_eq!(code, 4, "{raw}");
+    assert_eq!(v["node_verification"], "pending", "{v}");
+    assert_eq!(v["pending_volumes"].as_array().unwrap().len(), 3, "{v}");
+    let node_check = |manifest: &Path, node: &str, evidence: &Path| {
+        cli(&[
+            "migrate",
+            "verify-rollback-node",
+            s(manifest),
+            "--node-name",
+            node,
+            "--data-dir",
+            s(&dd),
+            "--evidence-out",
+            s(evidence),
+            "-o",
+            "json",
+        ])
+    };
+    let ev1 = root.join("node-1.rollback-evidence.json");
+    let n1 = node_check(&manifest, "node-1", &ev1);
+    assert_eq!(n1.code, 0, "{n1:?}");
+    assert!(n1.stdout.contains("\"verified\":3"), "{}", n1.stdout);
+    let (code, v, raw) = verify_export(&out, Some(ev1.as_path()));
+    assert_eq!(code, 0, "{raw}");
+    assert_eq!(v["ok"], true, "{v}");
+    assert_eq!(v["node_verification"], "verified", "{v}");
+    let md = fs::metadata(&vol).unwrap();
+    {
+        use std::os::unix::fs::MetadataExt as _;
+        assert_eq!(v["verified_volumes"][0]["name"], "pvc-rb1", "{v}");
+        assert_eq!(v["verified_volumes"][0]["ino"], md.ino(), "{v}");
+        assert_eq!(v["verified_volumes"][0]["dev"], md.dev(), "{v}");
+    }
+    let n3 = node_check(&manifest, "node-3", &root.join("node-3.json"));
+    assert_eq!(n3.code, 4, "{n3:?}");
+    assert!(
+        n3.stdout.contains("no node-local volume on node `node-3`"),
+        "{n3:?}"
+    );
+
+    // Replaced at the identical path after the write (same contents, new
+    // inode): refused on the node, no evidence, for every source form.
+    for (i, v) in [&vol, &vol2, &vol3].into_iter().enumerate() {
+        let orig = root.join(format!("orig-{i}"));
+        fs::rename(v, &orig).unwrap();
+        fs::create_dir(v).unwrap();
+        for f in ["before", "sentinel"] {
+            fs::copy(orig.join(f), v.join(f)).unwrap();
+        }
+        let ev = root.join(format!("replaced-{i}.json"));
+        let r = node_check(&manifest, "node-1", &ev);
+        assert_eq!(r.code, 4, "{i}: {r:?}");
+        assert!(
+            r.stdout.contains("was replaced") && r.stdout.contains(s(v)),
+            "{i}: {}",
+            r.stdout
+        );
+        assert!(!ev.exists(), "{i}: no evidence for a replaced directory");
+        fs::remove_dir_all(v).unwrap();
+        fs::rename(&orig, v).unwrap();
+    }
 
     // Absent directory: still `Directory` (K3s fails the mount), never created.
     let moved = root.join("moved-away");
@@ -2864,7 +3003,65 @@ async fn adopted_rancher_volume_rolls_back_as_the_same_existing_directory() {
         .unwrap();
     assert_eq!(hp.type_.as_deref(), Some("Directory"));
     assert!(!vol.exists(), "export never creates the directory");
+    let ev = root.join("absent.json");
+    let r = node_check(&root.join("absent.db.manifest.json"), "node-1", &ev);
+    assert_eq!(r.code, 4, "{r:?}");
+    assert!(
+        r.stdout.contains("missing data") && !ev.exists(),
+        "{}",
+        r.stdout
+    );
+    assert!(!vol.exists(), "the node check never creates the directory");
     fs::rename(&moved, &vol).unwrap();
+
+    // A custom-named directory RustKube never served has no identity
+    // record: unverifiable, so refused on its node; evidence of the earlier
+    // export does not cover this one.
+    let vol4 = k3s.join("custom-rb4");
+    fs::create_dir_all(&vol4).unwrap();
+    let mut pv4 = pv.clone();
+    pv4.metadata.name = "pvc-rb4".to_owned();
+    pv4.metadata.uid = "73000000-0000-4000-8000-000000000004".to_owned();
+    pv4.metadata.resource_version.clear();
+    pv4.spec
+        .persistent_volume_source
+        .host_path
+        .as_mut()
+        .unwrap()
+        .path = s(&vol4).to_owned();
+    let claim = pv4.spec.claim_ref.as_mut().unwrap();
+    claim.name = "data4".to_owned();
+    claim.uid = "73000000-0000-4000-8000-000000000104".to_owned();
+    pv4.stamp_type_meta();
+    let mut bytes = Vec::new();
+    pv4.encode_for_storage(&mut bytes).unwrap();
+    let store = open_imported(&dd);
+    store_put(&store, "/registry/persistentvolumes/pvc-rb4", bytes);
+    store.shutdown();
+    let (ok4, out4) = export("unserved", &[]);
+    assert_eq!(ok4.code, 0, "{ok4:?}");
+    let man4 = root.join("unserved.db.manifest.json");
+    let ev4 = root.join("evidence-4");
+    fs::create_dir(&ev4).unwrap();
+    let r = node_check(&man4, "node-1", &ev4.join("node-1.json"));
+    assert_eq!(r.code, 4, "{r:?}");
+    assert!(
+        r.stdout.contains("pvc-rb4") && r.stdout.contains("no rk-csi-local identity record"),
+        "{}",
+        r.stdout
+    );
+    assert!(!ev4.join("node-1.json").exists());
+    let (code, v, raw) = verify_export(&out4, Some(ev1.as_path()));
+    assert_eq!(code, 4, "{raw}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("not this export")),
+        "{v}"
+    );
+    let (code, v, raw) = verify_export(&out4, None);
+    assert_eq!(code, 4, "{raw}");
+    assert_eq!(v["pending_volumes"].as_array().unwrap().len(), 4, "{v}");
 
     // The policy flipped to Delete after import: refused, override or not.
     let mut del = pv.clone();
