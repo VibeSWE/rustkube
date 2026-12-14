@@ -28,7 +28,9 @@ UA=$(python3 -I -c 'import uuid; print(uuid.uuid4())'); UB=$(python3 -I -c 'impo
 LA=$LPR/pvc-${UA}_default_rb-own; LB=$LPR/pvc-${UB}_default_rb-data   # node paths; host view = $NR$LA
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/reboot.log"; }
 case_line() { echo "CASE $1 $2 ${*:3}" | tee -a "$O/cases.txt"; }
-die() { log "SETUP FAILED: $*"; exit 4; }
+die() { log "SETUP FAILED: $*"   # every reboot case not yet written counts as FAIL (r3: the venue failed, nothing counted)
+  local c; for c in $(awk '$1 == "reboot" {print $2}' "$HERE/expected.txt" 2>/dev/null); do
+    grep -q "^CASE $c " "$O/cases.txt" || case_line "$c" FAIL "setup: $*"; done; exit 4; }
 on() { echo "[$N] $1" >>"$O/commands.txt"; ssh -o BatchMode=yes -o ConnectTimeout=10 "$N" 'sudo -n bash -uo pipefail -s' <<<"$1"; }
 until_true() { local n=$1; shift; for _ in $(seq 1 "$n"); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
 kc() { kubectl --kubeconfig "$KC" --request-timeout=20s "$@"; }

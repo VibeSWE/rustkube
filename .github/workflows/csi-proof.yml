@@ -2,11 +2,12 @@
 # upstream csi-driver-host-path. Landing evidence only: never qualifying, never recorded against an RC manifest.
 # NEG builds the rc16 commit and must reproduce its manifest sha256; POS builds the fix on the MQ integration head.
 # Cases + pair verdict: .github/csi-proof/proof.sh (bare runner) and .github/csi-proof/reboot.sh (reboot cases, one
-# booted nspawn node); the verdict job prints PROVEN when POS PASS and NEG FAIL.
+# booted nspawn node) and .github/csi-proof/updown.sh (rc16 -> head -> rc16 journal compatibility); the verdict job
+# prints PROVEN when POS PASS and NEG FAIL, and fails when any case of .github/csi-proof/expected.txt is missing on POS.
 name: csi-proof
 on:
   push:
-    branches: ["t3/csi-proof-gha", "t3/csi-proof-gha-r3"]
+    branches: ["t3/csi-proof-gha", "t3/csi-proof-gha-r3", "t3/csi-proof-gha-r4"]
 permissions:
   contents: read
 concurrency:
@@ -143,11 +144,58 @@ jobs:
           name: csi-reboot-${{ matrix.side }}
           path: out
           retention-days: 14
+  updown:
+    needs: build
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [neg, pos]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: wf
+      - uses: actions/download-artifact@v4
+        with:
+          name: rk-csi-neg
+          path: dl16
+      - uses: actions/download-artifact@v4
+        with:
+          name: rk-csi-${{ matrix.side }}
+          path: dlh
+      - name: Bytes (rc16 + this side)
+        run: |
+          set -euo pipefail
+          (cd dl16 && sha256sum -c SHA256SUMS); (cd dlh && sha256sum -c SHA256SUMS)
+          . wf/.github/csi-proof/params.env
+          [ "$(cut -c1-64 dl16/SHA256SUMS)" = "$NEG_SHA256" ] || { echo "rc16 bytes are not the rc16 manifest sha"; exit 1; }
+          sudo install -d -m 0755 /opt/rkud/b16 /opt/rkud/bh
+          sudo install -m 0755 dl16/rustkube /opt/rkud/b16/; sudo install -m 0755 dlh/rustkube /opt/rkud/bh/
+      - name: rc16 -> head -> rc16 journal (root)
+        run: |
+          set +e -uo pipefail
+          sudo bash wf/.github/csi-proof/updown.sh /opt/rkud/b16 /opt/rkud/bh ${{ matrix.side }} "$PWD/out"
+          rc=$?; sudo chown -R "$(id -u)" out 2>/dev/null
+          { echo "### updown ${{ matrix.side }} rc=$rc"; cat out/cases.txt 2>/dev/null; } >> "$GITHUB_STEP_SUMMARY"
+          exit $rc
+      - name: Own the outputs
+        if: always()
+        run: sudo chown -R "$(id -u)" out 2>/dev/null || true
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: csi-updown-${{ matrix.side }}
+          path: out
+          retention-days: 14
   verdict:
-    needs: [proof, reboot]
+    needs: [proof, reboot, updown]
     if: always()
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
+        with:
+          path: wf
       - uses: actions/download-artifact@v4
         with:
           pattern: csi-*-*
@@ -155,7 +203,7 @@ jobs:
       - name: Pair verdict
         run: |
           set -uo pipefail
-          python3 -I - res/csi-proof-neg/cases.txt,res/csi-reboot-neg/cases.txt res/csi-proof-pos/cases.txt,res/csi-reboot-pos/cases.txt <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -I - res/csi-proof-neg/cases.txt,res/csi-reboot-neg/cases.txt,res/csi-updown-neg/cases.txt res/csi-proof-pos/cases.txt,res/csi-reboot-pos/cases.txt,res/csi-updown-pos/cases.txt wf/.github/csi-proof/expected.txt <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           import sys
           def load(ps):
               d = {}
@@ -169,6 +217,9 @@ jobs:
                       pass
               return d
           neg, pos = load(sys.argv[1]), load(sys.argv[2])
+          exp = [l.split()[1] for l in open(sys.argv[3]) if l.strip() and not l.startswith("#")]
+          for c in exp:
+              neg.setdefault(c, "MISSING"); pos.setdefault(c, "MISSING")
           print("| case | neg (rc16) | pos (fix) | pair |\n|---|---|---|---|")
           bad = 0
           for c in sorted(set(neg) | set(pos)):

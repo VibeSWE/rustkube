@@ -64,6 +64,24 @@
 #   fc06_republish_rotated  CSIDriver requiresRepublish=true; pod rp-1 on a secret-backed volume; the Secret is rotated
 #                        right before the server stops (single-node: the API is offline with the kubelet); after the
 #                        restart a NodePublishVolume for rp-1 carries the NEW value and none carries the old one
+# r4 head (t3/rc17-csi-bridge-r4 02c5c0cc5; replaces fc06_republish_rotated and fc05_foreign_mount_held above):
+#   csi_r4_restart_republish_rotated_secrets  requiresRepublish=true, rp-1 on a publish-secret volume, Secret rotated
+#                        right before the stop: after the restart a NodePublishVolume for rp-1 carries the NEW value
+#                        (never the old), AND it is republished on every periodic refresh: >= 2 NodePublishVolume for
+#                        rp-1's target in a 150 s window (>= 2 x the kubelet's 60 s VOLUME_REFRESH)
+#   csi_r4_foreign_cover_held_then_recovers  fm-1 on adopted volume 6; a tmpfs mounted over its publication while the
+#                        server is down: after the restart the pod is held (FailedMount), the cover and the publication
+#                        beneath it are untouched (mountinfo: both still mounted, same mount IDs), no ownership walk;
+#                        once the cover is unmounted the pod recovers: no further FailedMount, /data reads the sentinel
+#   csi_r4_pod_deleted_while_down_single_unstage  dw-a + dw-b share a staged hostpath volume; dw-a is removed from the
+#                        store while the server is down (offline `store delete-key`); after the restart: no
+#                        NodeUnstageVolume (dw-b still uses it); deleting dw-b then gives exactly ONE NodeUnstageVolume
+#   csi_r4_projections_refresh_while_claim_waits  drift-1 (claim waiting: PV nodeAffinity drifted) also mounts a
+#                        projected ConfigMap + downwardAPI volume: after the restart the ConfigMap and the pod's labels
+#                        change, and the plain ConfigMap, the projected ConfigMap and downwardAPI files and the token all
+#                        refresh while the claim still waits
+#   csi_r4_rc16_r4_rc16_journal  (updown.sh) rc16 -> head -> rc16 on one data dir with vol_data.json journals
+# A setup failure writes FAIL for every case of the script not yet written (expected.txt), so nothing goes uncounted.
 # The upstream driver's container output is filtered (its raw `gRPCCall` JSON, which carries Secret values, is dropped
 # from what RustKube stores as its container log) and the full raw output goes to a harness-only side file
 # ($R/drvraw/raw.log, read for the value checks), so a value found in anything RustKube stores came from RustKube.
@@ -76,7 +94,10 @@ B=$1; SIDE=$2; O=$3
 mkdir -p "$O"; : >"$O/cases.txt"
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/proof.log"; }
 case_line() { echo "CASE $1 $2 ${*:3}" | tee -a "$O/cases.txt"; }
-die() { log "SETUP FAILED: $*"; exit 4; }
+HERE=$(cd "$(dirname "$0")" && pwd)
+die() { log "SETUP FAILED: $*"
+  local c; for c in $(awk '$1 == "proof" {print $2}' "$HERE/expected.txt" 2>/dev/null); do
+    grep -q "^CASE $c " "$O/cases.txt" || case_line "$c" FAIL "setup: $*"; done; exit 4; }
 R=/var/lib/rkcsi; D=$R/data; KR=$D/kubelet; KC=$R/admin.kubeconfig; NODE=$(hostname)
 IP=$(ip -4 route get 1.1.1.1 | awk '{for(i=1;i<=NF;i++) if($i=="src") print $(i+1)}')
 HP_TAG=v1.19.0; HP_COMMIT=6fab18ae4fc4f486193b618114eeb817d9929242; SNAP_TAG=v8.7.0
@@ -449,16 +470,17 @@ kc create configmap rk-cm-drift --from-literal=v=1 >/dev/null
 kc apply -f - >/dev/null <<EOF
 apiVersion: v1
 kind: Pod
-metadata: {name: drift-1, namespace: default}
+metadata: {name: drift-1, namespace: default, labels: {rk.proof/pj: before}}
 spec:
   nodeName: $NODE
   containers:
   - name: c
     image: $BUSY
     command: ["sh", "-c", "while true; do date +%s > /data/hb; cat /cfg/v > /data/cfgseen 2>/dev/null; sleep 2; done"]
-    volumeMounts: [{name: v, mountPath: /data}, {name: cfg, mountPath: /cfg}, {name: tok, mountPath: /tok}]
+    volumeMounts: [{name: v, mountPath: /data}, {name: cfg, mountPath: /cfg}, {name: tok, mountPath: /tok}, {name: pj, mountPath: /pj}]
   volumes: [{name: v, persistentVolumeClaim: {claimName: rk-drift}}, {name: cfg, configMap: {name: rk-cm-drift}},
-            {name: tok, projected: {sources: [{serviceAccountToken: {path: token, expirationSeconds: 600}}]}}]
+            {name: tok, projected: {sources: [{serviceAccountToken: {path: token, expirationSeconds: 600}}]}},
+            {name: pj, projected: {sources: [{configMap: {name: rk-cm-drift, items: [{key: v, path: v}]}}, {downwardAPI: {items: [{path: labels, fieldRef: {fieldPath: metadata.labels}}]}}]}}]
 EOF
 if until_true 180 running drift-1; then
   H_DR=$(handle_of rk-drift); r0=$(restarts drift-1); before=$(drv_rpcs "$H_DR"); T_TOK=$(date +%s)
@@ -649,10 +671,15 @@ EOF
 kc patch csidriver hostpath.csi.k8s.io --type=merge -p '{"spec": {"requiresRepublish": true}}' >"$O/fc06-republish-patch.txt" 2>&1 && rp_on=yes || rp_on=no
 pvc rk-rp rk-hp-rp Filesystem; until_true 120 bound rk-rp || true
 pod rp-1 rk-rp "" 'echo RESULT UP'
-for p in fm-1 sha-a sha-b rp-1; do until_true 180 running "$p" || true; done
+pvc rk-dw rk-hp Filesystem; until_true 120 bound rk-dw || true
+pod dw-a rk-dw "" 'echo RESULT UP'; pod dw-b rk-dw "" 'while true; do date +%s > /data/dwb.hb; sleep 2; done'
+for p in fm-1 sha-a sha-b rp-1 dw-a dw-b; do until_true 180 running "$p" || true; done
+dw_pre=no; running dw-a && running dw-b && dw_pre=yes
+H_DW=$(handle_of rk-dw); U_DWA=$(uid_of dw-a); dw_before=$(drv_rpcs "$H_DW")
 U_FM=$(uid_of fm-1)
 FM_T=$(awk -v u="/pods/$U_FM/volumes/" -v pv="pvc-$U6" 'index($5, u) && index($5, pv) {print $5}' /proc/self/mountinfo | tail -n 1)
 lp6snap() { for f in "$LP6" "$LP6/sentinel"; do stat -c '%n gid=%g mode=%a mtime=%Y ctime=%Z' "$f"; done; }
+mounts_at() { awk -v t="$1" '$5 == t {for (i = 7; i <= NF; i++) if ($i == "-") {printf "%s:%s ", $1, $(i + 1); break}}' /proc/self/mountinfo; }
 g_lp6=$(gid "$LP6"); lp6snap >"$O/fc05-foreign-lp6-before.txt"
 kc delete pod sha-a --wait=false >/dev/null 2>&1 || true
 until_true 120 sh -c "! kubectl --kubeconfig $KC get pod sha-a >/dev/null 2>&1" && g_sha=yes || g_sha=no
@@ -689,12 +716,19 @@ kc create secret generic rk-rp-secret --from-literal=rkProofKey="$SECRET_VALUE4"
 RAW0=$(drv_raw | wc -l)
 sleep 5
 stop_server
+fm_pub=$(mounts_at "${FM_T:-/nonexistent}")
 fm_on=no
 if [ -n "$FM_T" ] && mount -t tmpfs -o size=4m,mode=0755 rkforeign "$FM_T"; then
   echo foreign >"$FM_T/marker"; chown 0:0 "$FM_T/marker"; chmod 0600 "$FM_T/marker"; fm_on=yes
 fi
+fm_cov=$(mounts_at "${FM_T:-/nonexistent}")
+# (c) dw-a leaves while the server (and its API) is down: removed from the store offline
+dw_rc=0; dw_del=$("$B/rustkube-server-single" store delete-key --data-dir "$D" /registry/pods/default/dw-a 2>&1) || dw_rc=$?
+dw_del=$(tail -n 2 <<<"$dw_del" | tr '\n' ' ')
 T_RESTART=$(date -u +%FT%TZ)
 start_server || log "server restart: not ready"
+kc create configmap rk-cm-drift --from-literal=v=3 --dry-run=client -o yaml | kc apply -f - >/dev/null 2>&1 || true
+kc label pod drift-1 rk.proof/pj=after --overwrite >/dev/null 2>&1 || true; T_PJ=$(date +%s)
 for p in lp-1 lp-2 ta tb; do until_true 120 running "$p" || true; done
 sleep 20
 snap >"$O/fc05-rechown-after.txt"
@@ -725,6 +759,16 @@ elif [ -n "$g_tb" ] && [ "${hb2:-0}" -gt "${hb1:-0}" ] && [ "$rdt" = sentinel ];
 else case_line fc05_restart_terminating FAIL "$why; tb: $(kc get pod tb -o 'jsonpath={.metadata.deletionTimestamp} {.status.phase}' 2>/dev/null)"; fi
 
 log "[13] r4 restart cases"
+sleep 10; dw_mid=$(drv_rpcs "$H_DW"); dwa_api=$(kc get pod dw-a -o name 2>/dev/null || echo gone)
+dwa_unp=$(drv_rpcs "$H_DW" 0 "$U_DWA")
+kc delete pod dw-b --wait=false >/dev/null 2>&1 || true; t0=$SECONDS; g_dwb=
+for _ in $(seq 1 120); do kc get pod dw-b >/dev/null 2>&1 || { g_dwb=$((SECONDS - t0)); break; }; sleep 1; done
+sleep 10; dw_after=$(drv_rpcs "$H_DW")
+cnt() { sed -n "s/.*$1=\([0-9]*\).*/\1/p" <<<"$2"; }
+why="dw-a + dw-b on $H_DW (both Running before: $dw_pre), driver then: $dw_before; dw-a removed from the store while down (rc=$dw_rc: ${dw_del:0:120}); after the restart: dw-a in the API: $dwa_api, driver for the handle: $dw_mid (dw-a's target: $dwa_unp); dw-b deleted, gone: ${g_dwb:-no (>120 s)}; driver now: $dw_after"
+if [ "$dw_pre" = yes ] && [ "$dwa_api" = gone ] && [ "$(cnt unstage "$dw_before")" = 0 ] && [ "$(cnt unstage "$dw_mid")" = 0 ] && [ -n "$g_dwb" ] && [ "$(cnt unstage "$dw_after")" = 1 ]; then
+  case_line csi_r4_pod_deleted_while_down_single_unstage PASS "$why"
+else case_line csi_r4_pod_deleted_while_down_single_unstage FAIL "$why"; fi
 kc delete pod sha-b --wait=false >/dev/null 2>&1 || true; t0=$SECONDS; g_shb=
 for _ in $(seq 1 120); do kc get pod sha-b >/dev/null 2>&1 || { g_shb=$((SECONDS - t0)); break; }; sleep 1; done
 sleep 5; sh_after=$(drv_rpcs "$H_SH")
@@ -751,9 +795,14 @@ if [ "$rp_on" = yes ]; then
     [ "${newc:-0}" -ge 1 ] && break; sleep 5
   done
 fi
-why="CSIDriver requiresRepublish patch: $rp_on ($(tr '\n' ' ' <"$O/fc06-republish-patch.txt" | cut -c1-120)); Secret rotated right before the stop; driver lines for rp-1 since the restart: NodePublish with the new value $newc, any line with the old value $oldc; rp-1 $(phase rp-1)"
-if [ "$rp_on" = yes ] && [ "${newc:-0}" -ge 1 ] && [ "${oldc:-0}" -eq 0 ]; then case_line fc06_republish_rotated PASS "$why"
-else case_line fc06_republish_rotated FAIL "$why"; fi
+# periodic republish (requiresRepublish): NodePublishVolume calls for rp-1's target over 150 s (>= 2 x VOLUME_REFRESH 60 s)
+RPW=$(drv_raw | wc -l); T_RPW=$(date +%s); sleep 150
+per=$(drv_raw | tail -n +"$((RPW + 1))" | grep -F -- "$U_RP" | grep -F -c -- NodePublishVolume || true)
+pernew=$(drv_raw | tail -n +"$((RPW + 1))" | grep -F -- "$U_RP" | grep -F -- NodePublishVolume | grep -c -F -- "$SECRET_VALUE4" || true)
+nh=$(printf '%s' "$SECRET_VALUE4" | sha256sum | cut -c1-12); oh=$(printf '%s' "$SECRET_VALUE3" | sha256sum | cut -c1-12)
+why="CSIDriver requiresRepublish patch: $rp_on ($(tr '\n' ' ' <"$O/fc06-republish-patch.txt" | cut -c1-120)); Secret rotated right before the stop (old sha256 $oh.. -> new $nh..); driver lines for rp-1 since the restart: NodePublish with the new value $newc, any line with the old value $oldc; periodic: NodePublishVolume for rp-1 in $(( $(date +%s) - T_RPW )) s: $per (with the new value: $pernew; want >= 2); rp-1 $(phase rp-1)"
+if [ "$rp_on" = yes ] && [ "${newc:-0}" -ge 1 ] && [ "${oldc:-0}" -eq 0 ] && [ "${per:-0}" -ge 2 ] && [ "${pernew:-0}" -ge 2 ]; then case_line csi_r4_restart_republish_rotated_secrets PASS "$why"
+else case_line csi_r4_restart_republish_rotated_secrets FAIL "$why"; fi
 kc patch csidriver hostpath.csi.k8s.io --type=merge -p '{"spec": {"requiresRepublish": false}}' >/dev/null 2>&1 || true
 
 sleep 30   # give the server time to act on the foreign mount before reading the result
@@ -763,11 +812,24 @@ mk=$(cat "$FM_T/marker" 2>/dev/null || true)
 events_of fm-1 >"$O/fc05-foreign-events.txt"
 fmev=$(kc get events --field-selector involvedObject.name=fm-1 -o json 2>/dev/null | python3 -I -c 'import json, sys; t = sys.argv[1]; print(sum(1 for e in json.load(sys.stdin)["items"] if e.get("reason") == "FailedMount" and (e.get("lastTimestamp") or e.get("eventTime") or "") >= t))' "$T_RESTART" 2>/dev/null || echo 0)
 dl6=$(diff "$O/fc05-foreign-lp6-before.txt" "$O/fc05-foreign-lp6-after.txt" | grep -c '^>' || true)
-why="first mount gid $g_lp6 (want 7171); tmpfs over the Complete target: $fm_on; after the restart: top mount at the target $fst, marker '$mk' gid $(stat -c %g "$FM_T/marker" 2>/dev/null || echo '?'), tmpfs root gid $(stat -c %g "$FM_T" 2>/dev/null || echo '?'); adopted dir changes: ${dl6:-0}; fm-1 $(phase fm-1), FailedMount events since the restart: $fmev; last: $(tail -n 1 "$O/fc05-foreign-events.txt" | cut -c1-200)"
+fm_held=$(mounts_at "${FM_T:-/nonexistent}")
+why="first mount gid $g_lp6 (want 7171); mounts at the target before the cover [$fm_pub], with it [$fm_cov], after the restart [$fm_held]; tmpfs over the Complete target: $fm_on; after the restart: top mount at the target $fst, marker '$mk' gid $(stat -c %g "$FM_T/marker" 2>/dev/null || echo '?'), tmpfs root gid $(stat -c %g "$FM_T" 2>/dev/null || echo '?'); adopted dir changes: ${dl6:-0}; fm-1 $(phase fm-1), FailedMount events since the restart: $fmev; last: $(tail -n 1 "$O/fc05-foreign-events.txt" | cut -c1-200)"
 if [ "$fm_on" = yes ] && [ "$fst" = tmpfs ] && [ "$mk" = foreign ] && [ "$(stat -c %g "$FM_T/marker" 2>/dev/null)" = 0 ] && [ "$(stat -c %g "$FM_T" 2>/dev/null)" = 0 ] \
-   && [ "${dl6:-0}" -eq 0 ] && [ "${fmev:-0}" -ge 1 ]; then case_line fc05_foreign_mount_held PASS "$why"
-else case_line fc05_foreign_mount_held FAIL "$why"; fi
+   && [ "${dl6:-0}" -eq 0 ] && [ "${fmev:-0}" -ge 1 ] && [ -n "$fm_pub" ] && [ "$fm_held" = "$fm_cov" ]; then held=yes; else held=no; fi
+# the cover goes away: the pod must recover (verified publication, no more FailedMount, the volume readable)
 [ "$fm_on" = yes ] && umount "$FM_T" 2>/dev/null || true
+T_UNCOVER=$(date -u +%FT%TZ); rec=no; rd6=
+for _ in $(seq 1 24); do
+  sleep 5
+  rd6=$(kc exec fm-1 -- cat /data/sentinel 2>/dev/null | tail -n 1 || true)
+  [ "$rd6" = sentinel ] && running fm-1 && { rec=yes; break; }
+done
+sleep 20
+fmev2=$(kc get events --field-selector involvedObject.name=fm-1 -o json 2>/dev/null | python3 -I -c 'import json, sys, datetime; t = (datetime.datetime.utcnow() - datetime.timedelta(seconds=15)).strftime("%Y-%m-%dT%H:%M:%SZ"); print(sum(1 for e in json.load(sys.stdin)["items"] if e.get("reason") == "FailedMount" and (e.get("lastTimestamp") or e.get("eventTime") or "") >= t))' 2>/dev/null || echo "?")
+fm_after=$(mounts_at "${FM_T:-/nonexistent}")
+why="$why; HELD: $held; cover removed at $T_UNCOVER: recovered: $rec (fm-1 $(phase fm-1), /data reads '${rd6:-nothing}'), mounts at the target now [$fm_after] (want the original [$fm_pub]), FailedMount in the last 15 s: $fmev2"
+if [ "$held" = yes ] && [ "$rec" = yes ] && [ "$fm_after" = "$fm_pub" ] && [ "$fmev2" = 0 ]; then case_line csi_r4_foreign_cover_held_then_recovers PASS "$why"
+else case_line csi_r4_foreign_cover_held_then_recovers FAIL "$why"; fi
 
 log "[14] fc02 drift + restart: projected token refresh (waits up to 660 s after the token was first read)"
 tok1=$tok0; tm1=$tm0
@@ -780,6 +842,17 @@ fi
 why="nodeAffinity drifted since case 3, server restarted since; token sha ${tok0:-none} -> ${tok1:-none}, mtime ${tm0:-?} -> ${tm1:-?} ($(( $(date +%s) - ${T_TOK:-0} )) s after first read); drift-1 $(phase drift-1)"
 if [ -n "${tok0:-}" ] && [ -n "$tok1" ] && [ "$tok1" != "$tok0" ] && [ "${tm1:-0}" -gt "${tm0:-0}" ] && running drift-1; then case_line fc02_drift_restart_token PASS "$why"
 else case_line fc02_drift_restart_token FAIL "$why"; fi
+cfg3=; pjv=; pjl=
+for _ in $(seq 1 40); do
+  cfg3=$(kc exec drift-1 -- cat /cfg/v 2>/dev/null || true); pjv=$(kc exec drift-1 -- cat /pj/v 2>/dev/null || true)
+  pjl=$(kc exec drift-1 -- cat /pj/labels 2>/dev/null | grep -F 'rk.proof/pj=' | tr -d '\n' || true)
+  [ "$cfg3" = 3 ] && [ "$pjv" = 3 ] && [ "$pjl" = 'rk.proof/pj="after"' ] && break; sleep 3
+done
+wait_state=$(events_of drift-1 | grep -c FailedMount || true)
+why="claim rk-drift waiting (PV nodeAffinity drifted; FailedMount events on drift-1: $wait_state); after the restart ConfigMap v=3 + label rk.proof/pj=after at $T_PJ: /cfg/v=${cfg3:-none} /pj/v=${pjv:-none} /pj/labels ${pjl:-none} ($(( $(date +%s) - ${T_PJ:-0} )) s later); token sha ${tok0:-none} -> ${tok1:-none}; drift-1 $(phase drift-1)"
+if [ "$cfg3" = 3 ] && [ "$pjv" = 3 ] && [ "$pjl" = 'rk.proof/pj="after"' ] && [ -n "${tok0:-}" ] && [ -n "$tok1" ] && [ "$tok1" != "$tok0" ] && running drift-1; then
+  case_line csi_r4_projections_refresh_while_claim_waits PASS "$why"
+else case_line csi_r4_projections_refresh_while_claim_waits FAIL "$why"; fi
 kc label node "$NODE" rk.proof/drift=yes --overwrite >/dev/null 2>&1 || true
 
 log "[11] fc06 secret values nowhere RustKube writes (checked last, after every case handled them)"

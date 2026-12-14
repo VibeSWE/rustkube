@@ -1,0 +1,29 @@
+# <script> <case>: every case the pair must report (a missing POS case fails the verdict; a script's setup failure
+# writes FAIL for its cases not yet written)
+proof fc03_block
+proof fc05_fsgroup
+proof fc06_secrets
+proof fc06_secret_rotated
+proof fc06_secret_deleted
+proof fc02_same_handle_refused
+proof fc02_affinity_drift_mounted
+proof fc02_affinity_local
+proof fc02_affinity_csi
+proof fc05_local_second_pod_no_chown
+proof fc05_unused_claim
+proof fc05_handoff_withdrawn
+proof fc05_walk_crash_resumes
+proof fc05_restart_no_rechown
+proof fc05_restart_delete_shared
+proof fc05_restart_terminating
+proof fc05_unstage_once_across_restart
+proof fc02_same_handle_reverse_restart
+proof csi_r4_pod_deleted_while_down_single_unstage
+proof csi_r4_restart_republish_rotated_secrets
+proof csi_r4_foreign_cover_held_then_recovers
+proof fc02_drift_restart_token
+proof csi_r4_projections_refresh_while_claim_waits
+proof fc06_secret_not_logged
+reboot fc05_reboot_one_walk
+reboot fc05_adopted_survives_restart_reboot
+updown csi_r4_rc16_r4_rc16_journal
