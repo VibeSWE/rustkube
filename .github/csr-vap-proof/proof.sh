@@ -69,6 +69,21 @@
 #                       clean (no expressionWarnings); a refused create is a FAIL with the API's message
 #   k3s_r11_vap_big_message_upstream_info  the same object on sha-pinned K3s v1.37.3+k3s1: accept/refuse,
 #                       observedGeneration, typeChecking (INFO, never counted)
+# r12 (coordinator 2026-12-14):
+#   nv_csr_r10_vap_many_typed_diagnostics_size_limit  CORRECTED: the typeChecking JSON (~360 KB) goes to python on STDIN
+#                       (r10/r11 passed it as one argv: E2BIG, a false "0 warnings"); 400 x ~900 B fits under the 1.5 MiB
+#                       object limit, so upstream writes all 400 warnings with NO truncation marker: want exactly 400
+#                       warnings, no marker, obs == gen; the half fix -> exactly 200 at a new generation
+#   nv_csr_r12_vap_over_limit_matches_upstream  near-limit policy (one validation "true" with a 1,480,000-byte message +
+#                       200 bad field refs of ~300 chars: the object fits, object + typeChecking does not): RustKube's
+#                       (obs == gen within 120 s, warning count, truncation marker) == K3s v1.37.3 with embedded etcd
+#                       (--cluster-init: etcd's 1.5 MiB request limit, like kind) doing the same; oracle missing = FAIL
+#   nv_csr_r12_status_too_large_event_once_across_restart  the same policy: resourceVersion unchanged over 60 s (no
+#                       rewrite loop) and exactly ONE Event reason=StatusTooLarge for its involvedObject UID, still exactly
+#                       one 45 s after a clean server restart (r12: idempotent by UID, generation, reason)
+#   st_csr_r10_malformed_oid_stored_approved_never_signed  INFO since r12: upstream and rc16 refuse both variants at create,
+#                       and a direct-store writer would need a same-length re-signed request swapped inside the protobuf
+#                       value plus the rk_offline_put tool (not on this harness base): NOT_COVERED
 # Cases that cannot be shown on a release binary are INFO with the reason.
 set -Euo pipefail
 B=$1; SIDE=$2; O=$3; B16=${4:-$1}   # <rc16-bin-dir>: the writer of the stored malformed request (st case)
@@ -942,10 +957,10 @@ print(json.dumps({"apiVersion": "admissionregistration.k8s.io/v1", "kind": "Vali
   m2=$(vap_obs_ms rk10-gvr 120); tc2=$(tc_of rk10-gvr)
   mk_clean_vap rk10-after-gvr; cl=$(vap_obs_ms rk10-after-gvr 120); tc3=$(tc_of rk10-after-gvr)
   { echo "create: $out"; echo "gen1 obs ${m1} ms: $tc1"; echo "gen2 obs ${m2} ms: $tc2"; echo "follow-up obs ${cl} ms: $tc3"; } | cut -c1-3000 | ev "$P r10 huge GVR product"
-  local inc; inc=$(python3 -Ic 'import json,sys
-t = json.loads(sys.argv[1]) if sys.argv[1] not in ("?", "null") else None
+  local inc; inc=$(printf '%s' "$tc1" | python3 -Ic 'import json,sys
+r = sys.stdin.read(); t = json.loads(r) if r.strip() not in ("?", "null", "") else None
 w = [x for x in ((t or {}).get("expressionWarnings") or []) if "incomplete" in (x.get("warning") or "").lower()]
-print(len(w), (w[0]["warning"].strip().replace(" ", "_")[:140] if w else "-"))' "$tc1" 2>/dev/null || echo "0 -")
+print(len(w), (w[0]["warning"].strip().replace(" ", "_")[:140] if w else "-"))' 2>/dev/null || echo "0 -")
   local clsec; clsec=$([ "$cl" = timeout ] && echo timeout || python3 -Ic 'import sys; print(round(int(sys.argv[1]) / 1000, 1))' "$cl")
   local wg; wg="40x10x40 unresolvable GVRs: create '${out:0:120}'; gen1 obs ${m1} ms, gen2 ${m2} ms; incomplete warnings: ${inc%% *} (${inc#* }); gen1 == gen2: $([ "$tc1" = "$tc2" ] && echo yes || echo NO); follow-up valid policy observed in ${clsec} s$([ "$cl" != timeout ] && [ "$cl" -gt 30000 ] && echo ' (FLAG > 30 s)')"
   if [ "$m1" != timeout ] && [ "$m2" != timeout ] && [ "${inc%% *}" -ge 1 ] && [ "$tc1" = "$tc2" ] && [ "$cl" != timeout ] && [ "$cl" -le 30000 ]; then
@@ -972,20 +987,14 @@ print(json.dumps({"apiVersion": "admissionregistration.k8s.io/v1", "kind": "Vali
   local errs; errs=$(tail -c +$(( loff + 1 )) "$O/nv-rk.log" 2>/dev/null | grep -iE '413|too large|request entity|exceeds the (maximum|max)|size limit' | head -3 | cut -c1-200 | tr '\n' ' ')
   printf '%s\n' "$tc1" | head -c 4000 | ev "$P r10 many diagnostics gen1 typeChecking (first 4 kB)"
   printf '%s\n' "$tc2" | head -c 2000 | ev "$P r10 many diagnostics after the half fix (first 2 kB)"
-  local a b; a=$(python3 -Ic 'import json,sys
-t = json.loads(sys.argv[1]) if sys.argv[1] not in ("?", "null") else None
-w = (t or {}).get("expressionWarnings") or []
-mark = [x for x in w if any(s in (x.get("warning") or "").lower() for s in ("truncat", "incomplete", "omitted", "more warnings"))]
-print(len(w), len(json.dumps(t or {})), len(mark), (mark[0]["warning"].strip().replace(" ", "_")[:120] if mark else "-"))' "$tc1" 2>/dev/null || echo "0 0 0 -")
-  b=$(python3 -Ic 'import json,sys
-t = json.loads(sys.argv[1]) if sys.argv[1] not in ("?", "null") else None
-print(len((t or {}).get("expressionWarnings") or []))' "$tc2" 2>/dev/null || echo 0)
+  local a b; a=$(printf '%s' "$tc1" | python3 -Ic "$TC_STATS" 2>/dev/null || echo "0 0 0 -")
+  b=$(printf '%s' "$tc2" | python3 -Ic "$TC_STATS" 2>/dev/null || echo "0 0 0 -"); b=${b%% *}
   read -r w1 sz1 mk1 mt1 <<<"$a"
   local wd="400 validations, 400 with long bad field refs: create '${out:0:100}'; gen/obs $g1 after ${m1} ms; ${w1} warnings, typeChecking ${sz1} B, marked incomplete/truncated: ${mk1} (${mt1}); half fixed: '${out2:0:80}', gen/obs $g2 after ${m2} ms, ${b} warnings; size errors in the server log: ${errs:-none}"
   local g1a=${g1% *} g1b=${g1#* } g2a=${g2% *} g2b=${g2#* }
-  if [ "${out:0:6}" != Error ] && [ "$m1" != timeout ] && [ "$g1a" = "$g1b" ] && [ "$mk1" -ge 1 ] && [ -z "$errs" ] && [ "$m2" != timeout ] && [ "$g2a" = "$g2b" ] && [ "$g2a" -gt "$g1a" ] 2>/dev/null; then
+  if [ "${out:0:6}" != Error ] && [ "$m1" != timeout ] && [ "$g1a" = "$g1b" ] && [ "$w1" = 400 ] && [ "$mk1" = 0 ] && [ -z "$errs" ] && [ "$m2" != timeout ] && [ "$g2a" = "$g2b" ] && [ "$g2a" -gt "$g1a" ] && [ "$b" = 200 ] 2>/dev/null; then
     case_line "${P}_csr_r10_vap_many_typed_diagnostics_size_limit" PASS "$wd"
-  else case_line "${P}_csr_r10_vap_many_typed_diagnostics_size_limit" FAIL "$wd (want the status written with obs == gen and an incomplete/truncated marker, no size error, the half fix observed at a new generation)"; fi
+  else case_line "${P}_csr_r10_vap_many_typed_diagnostics_size_limit" FAIL "$wd (want the status written with obs == gen, exactly 400 warnings and NO truncation marker (fits under the 1.5 MiB limit, as upstream), no size error, the half fix observed at a new generation with exactly 200)"; fi
 }
 # ---------------------------------------------------------------- r11 (audit2 r10 FB-03-F: a 16 KiB reserve suppressed the clean
 # status of a valid policy with a ~1.56 MB message, so observedGeneration never advanced)
@@ -1044,6 +1053,88 @@ k3s_r11_bigmsg() { # upstream oracle leg (K3s v1.37.3+k3s1, sha-pinned): INFO on
   else echo "create: $out" | ev "k3s r11 big-message policy (upstream)"; case_line "$id" INFO "K3s v1.37.3 REFUSED ($bytes request bytes): ${out:0:300}"; fi
   kill -TERM "$kp" 2>/dev/null; for _ in $(seq 1 20); do kill -0 "$kp" 2>/dev/null || break; sleep 1; done; kill -9 "$kp" 2>/dev/null; wait "$kp" 2>/dev/null
 }
+# typeChecking JSON on STDIN -> "<warnings> <json bytes> <markers> <first marker|->" (never argv: E2BIG above 128 KiB)
+TC_STATS='import json, sys
+r = sys.stdin.read(); t = json.loads(r) if r.strip() not in ("?", "null", "") else None
+w = (t or {}).get("expressionWarnings") or []
+mark = [x for x in w if any(s in (x.get("warning") or "").lower() for s in ("truncat", "incomplete", "omitted", "more warnings"))]
+print(len(w), len(json.dumps(t or {})), len(mark), (mark[0]["warning"].strip().replace(" ", "_")[:120] if mark else "-"))'
+# ---------------------------------------------------------------- r12: near the object size limit
+R12_MSG_BYTES=1480000
+r12_near_json() { # name out -> "true" + a 1,480,000-byte message, then 200 bad field refs (~300 chars each) on Deployments
+  python3 -Ic '
+import json, sys
+unit = "rk12 near limit 0123456789 ABCDEFGHIJKLMNOPQRSTUVWXYZ abcdefghijklmnopqrstuvwxyz. "
+n = int(sys.argv[2]); msg = (unit * (n // len(unit) + 1))[:n]
+v = [{"expression": "true", "message": msg}] + [{"expression": f"object.spec.nofield{i:03d}{chr(121) * 300} > {i}"} for i in range(200)]
+print(json.dumps({"apiVersion": "admissionregistration.k8s.io/v1", "kind": "ValidatingAdmissionPolicy", "metadata": {"name": sys.argv[1]},
+  "spec": {"failurePolicy": "Ignore", "matchConstraints": {"resourceRules": [{"apiGroups": ["apps"], "apiVersions": ["v1"],
+    "resources": ["deployments"], "operations": ["CREATE"]}]}, "validations": v}}, separators=(",", ":")))' "$1" "$R12_MSG_BYTES" >"$2"; }
+r12_observe() { # kubectl-fn name timeout_s -> "<obs_eq yes|no> <warnings> <marker yes|no> <rv> <gen> <obs> <tc bytes> <secs>"
+  local kf=$1 n=$2 t0=$SECONDS j st=""
+  while :; do
+    j=$("$kf" get validatingadmissionpolicy "$n" -o json 2>/dev/null) || j=""
+    st=$(printf '%s' "$j" | python3 -Ic 'import json, sys
+try: v = json.loads(sys.stdin.read())
+except ValueError: print("no 0 no ? ? ? 0"); sys.exit()
+s = v.get("status") or {}; t = s.get("typeChecking"); w = (t or {}).get("expressionWarnings") or []
+mk = any(any(k in (x.get("warning") or "").lower() for k in ("truncat", "incomplete", "omitted", "more warnings")) for x in w)
+g, o = v["metadata"].get("generation"), s.get("observedGeneration")
+print("yes" if g == o and t is not None else "no", len(w), "yes" if mk else "no", v["metadata"].get("resourceVersion"), g, o, len(json.dumps(t)) if t is not None else 0)' 2>/dev/null || echo "no 0 no ? ? ? 0")
+    [ "${st%% *}" = yes ] && break
+    [ $((SECONDS - t0)) -ge "$3" ] && break; sleep 2; done
+  echo "$st $((SECONDS - t0))"; }
+r12_events() { # kubectl-fn uid -> "<n Event objects reason=StatusTooLarge for that uid> <sum of .count>"
+  "$1" get events -A -o json 2>/dev/null | python3 -Ic 'import json, sys
+try: d = json.loads(sys.stdin.read())
+except ValueError: print("? ?"); sys.exit()
+e = [x for x in d.get("items") or [] if x.get("reason") == "StatusTooLarge" and (x.get("involvedObject") or {}).get("uid") == sys.argv[1]]
+print(len(e), sum(int(x.get("count") or 1) for x in e))' "$2" 2>/dev/null || echo "? ?"; }
+K12_RES=$R/k3s12.res
+k3s_r12_overlimit() { # upstream oracle for nv_csr_r12_vap_over_limit_matches_upstream: K3s v1.37.3 with EMBEDDED ETCD
+  local d=$R/k3s12; mkdir -p "$d"; : >"$K12_RES"
+  if ! curl -fsSLo "$d/k3s" "$K3S_URL" || ! echo "$K3S_SHA256  $d/k3s" | sha256sum -c --quiet -; then echo "unavailable K3s download / sha256 failed" >"$K12_RES"; return; fi
+  chmod 0755 "$d/k3s"
+  "$d/k3s" server --cluster-init --disable-agent --disable traefik,servicelb,metrics-server,coredns,local-storage --data-dir "$d/data" \
+    --https-listen-port 6449 --write-kubeconfig "$d/kc" --write-kubeconfig-mode 600 >"$O/k3s12.log" 2>&1 & local kp=$!; PIDS+=("$kp")
+  if ! wait_ready "$d/kc" "$kp"; then echo "unavailable K3s (embedded etcd) not ready (k3s12.log)" >"$K12_RES"; kill -9 "$kp" 2>/dev/null; return; fi
+  kk12() { kubectl --kubeconfig "$R/k3s12/kc" --request-timeout=30s "$@"; }
+  local n=rk12-near out ob uid evs; r12_near_json "$n" "$d/near.json"
+  out=$(kk12 create -f "$d/near.json" 2>&1)
+  if kk12 get validatingadmissionpolicy "$n" -o name >/dev/null 2>&1; then
+    ob=$(r12_observe kk12 "$n" 120); uid=$(kk12 get validatingadmissionpolicy "$n" -o 'jsonpath={.metadata.uid}' 2>/dev/null); evs=$(r12_events kk12 "$uid")
+    echo "ok $ob" >"$K12_RES"
+    echo "create ($(wc -c <"$d/near.json") B): ${out:0:200}; observe: $ob; StatusTooLarge events: $evs; etcd size errors in k3s12.log: $(grep -ciE 'request is too large|too large' "$O/k3s12.log" || true)" | ev "k3s r12 near-limit policy (upstream, embedded etcd)"
+    case_line k3s_r12_near_limit_upstream_info INFO "K3s v1.37.3 embedded etcd: created; obs_eq/warnings/marker/rv/gen/obs/tcbytes/secs: $ob; StatusTooLarge events: $evs"
+  else echo "refused ${out:0:200}" >"$K12_RES"; case_line k3s_r12_near_limit_upstream_info INFO "K3s v1.37.3 embedded etcd REFUSED the create: ${out:0:300}"; fi
+  kill -TERM "$kp" 2>/dev/null; for _ in $(seq 1 20); do kill -0 "$kp" 2>/dev/null || break; sleep 1; done; kill -9 "$kp" 2>/dev/null; wait "$kp" 2>/dev/null
+}
+vap_r12_near_limit() { # prefix (nv server): over-limit vs upstream + StatusTooLarge Event once across a restart (restarts nv)
+  local P=$1 d=$R/$1/vap12 n=rk12-near out ob uid rvs rv0 e1 e2 ob2; mkdir -p "$d"; r12_near_json "$n" "$d/near.json"
+  out=$(k create -f "$d/near.json" 2>&1); log "$P $n ($(wc -c <"$d/near.json") B): ${out:0:200}"
+  local c1=${P}_csr_r12_vap_over_limit_matches_upstream c2=${P}_csr_r12_status_too_large_event_once_across_restart
+  if ! k get validatingadmissionpolicy "$n" -o name >/dev/null 2>&1; then
+    case_line "$c1" FAIL "create refused ($(wc -c <"$d/near.json") B; upstream: $(cut -c1-120 "$K12_RES")): ${out:0:240}"
+    case_line "$c2" FAIL "create refused: ${out:0:200}"; return; fi
+  ob=$(r12_observe k "$n" 120); uid=$(k get validatingadmissionpolicy "$n" -o 'jsonpath={.metadata.uid}' 2>/dev/null)
+  local kres; kres=$(cat "$K12_RES" 2>/dev/null)
+  local mine="${ob%% *}"; local rest=${ob#* }; mine="$mine ${rest%% *}"; rest=${rest#* }; mine="$mine ${rest%% *}"
+  local theirs=""; if [ "${kres%% *}" = ok ]; then local kr=${kres#ok }; theirs="${kr%% *}"; kr=${kr#* }; theirs="$theirs ${kr%% *}"; kr=${kr#* }; theirs="$theirs ${kr%% *}"; fi
+  local w12="obs_eq/warnings/marker: RustKube [$mine] vs K3s v1.37.3 embedded etcd [${theirs:-$kres}] (full: rk $ob | k3s $kres)"
+  if [ -n "$theirs" ] && [ "$mine" = "$theirs" ]; then case_line "$c1" PASS "$w12"; else case_line "$c1" FAIL "$w12 (want identical)"; fi
+  # StatusTooLarge: rv stable over 60 s, exactly one Event before and after a clean restart
+  rv0=$(k get validatingadmissionpolicy "$n" -o 'jsonpath={.metadata.resourceVersion}' 2>/dev/null); rvs="$rv0"
+  for _ in 1 2 3 4 5 6; do sleep 10; rvs="$rvs $(k get validatingadmissionpolicy "$n" -o 'jsonpath={.metadata.resourceVersion}' 2>/dev/null)"; done
+  e1=$(r12_events k "$uid")
+  kill -TERM "$NV_PID" 2>/dev/null; for _ in $(seq 1 30); do kill -0 "$NV_PID" 2>/dev/null || break; sleep 1; done; kill -9 "$NV_PID" 2>/dev/null; wait "$NV_PID" 2>/dev/null
+  nv_start
+  if wait_ready "$KC" "$NV_PID"; then sleep 45; e2=$(r12_events k "$uid"); ob2=$(r12_observe k "$n" 5)
+  else e2="? ? (server not ready after the restart)"; ob2="-"; fi
+  local stable=yes; for r in $rvs; do [ "$r" = "$rv0" ] || stable=no; done
+  w12="policy uid ${uid:0:8}: resourceVersion over 60 s [$rvs] stable=$stable; StatusTooLarge Event objects/sum(count) before the restart: $e1, 45 s after a clean restart: $e2; after the restart: $ob2"
+  if [ -n "$rv0" ] && [ "$stable" = yes ] && [ "${e1%% *}" = 1 ] && [ "${e2%% *}" = 1 ]; then case_line "$c2" PASS "$w12"
+  else case_line "$c2" FAIL "$w12 (want rv stable and exactly one StatusTooLarge Event before and after the restart)"; fi
+}
 go_oracle_build
 
 # ================================================================ standalone
@@ -1068,9 +1159,12 @@ kill -TERM "$SA_PID" 2>/dev/null; for _ in $(seq 1 30); do kill -0 "$SA_PID" 2>/
 
 # ================================================================ standalone, r8 cases (audit log on)
 log "[1b] standalone r8 cases: typeChecking, recheck per generation, Go-encoded client subject/SANs"
+log "[1a] K3s v1.37.3 (embedded etcd) oracle for the r12 near-limit policy"
+k3s_r12_overlimit
 NV=$R/nv; mkdir -p "$NV"; KC=$NV/admin.kubeconfig; AUDIT=$O/nv-audit.jsonl
-"$B/rustkube-server-single" server --single-node --fake-runtime --no-metrics --no-proxy --bind-addr 127.0.0.1:6444 \
-  --advertise-host 127.0.0.1 --node-name rkcsr-nv --data-dir "$NV/data" --kubeconfig "$KC" --audit-log "$AUDIT" >"$O/nv-rk.log" 2>&1 & NV_PID=$!; PIDS+=("$NV_PID")
+nv_start() { "$B/rustkube-server-single" server --single-node --fake-runtime --no-metrics --no-proxy --bind-addr 127.0.0.1:6444 \
+  --advertise-host 127.0.0.1 --node-name rkcsr-nv --data-dir "$NV/data" --kubeconfig "$KC" --audit-log "$AUDIT" >>"$O/nv-rk.log" 2>&1 & NV_PID=$!; PIDS+=("$NV_PID"); }
+: >"$O/nv-rk.log"; nv_start
 if wait_ready "$KC" "$NV_PID"; then
   CA_KC=$NV/ca-kubeconfig.pem
   kubectl --kubeconfig "$KC" config view --raw --minify -o 'jsonpath={.clusters[0].cluster.certificate-authority-data}' | base64 -d >"$CA_KC"
@@ -1085,6 +1179,7 @@ if wait_ready "$KC" "$NV_PID"; then
   vap_r10_gvr_product nv
   vap_r10_many_diags nv
   vap_r11_bigmsg nv
+  vap_r12_near_limit nv   # last: it restarts the nv server
 else
   log "nv server never ready"; tail -40 "$O/nv-rk.log" >&2
   for c in vap_typecheck_builtin_warning vap_typecheck_crd_warning vap_typecheck_message_expression_warning vap_typecheck_clean_empty \
@@ -1092,7 +1187,7 @@ else
     r9_csr_malformed_postalcode_match_go r9_csr_malformed_ou_match_go r9_csr_malformed_postalcode_and_ou_match_go r9_vap_bigcrd_controller_responsive \
     csr_r9_malformed_new_csr_422 csr_r9_numericstring_cn_o_signs csr_r9_vap_over_budget_deterministic_warning_others_reconcile \
     csr_r10_malformed_oid_or_high_tag_next_to_valid_cn csr_r10_gt_frac5z_accepted_signed_cn_only csr_r10_gt_frac50z_422_not_stored csr_r10_vap_huge_gvr_product_incomplete_warning csr_r10_vap_many_typed_diagnostics_size_limit \
-    csr_r11_vap_big_message_clean_status_observed; do
+    csr_r11_vap_big_message_clean_status_observed csr_r12_vap_over_limit_matches_upstream csr_r12_status_too_large_event_once_across_restart; do
     case_line "nv_$c" FAIL "harness: nv server never ready"; done
 fi
 kill -TERM "$NV_PID" 2>/dev/null; for _ in $(seq 1 30); do kill -0 "$NV_PID" 2>/dev/null || break; sleep 1; done; kill -9 "$NV_PID" 2>/dev/null; wait "$NV_PID" 2>/dev/null
@@ -1100,8 +1195,8 @@ kill -TERM "$NV_PID" 2>/dev/null; for _ in $(seq 1 30); do kill -0 "$NV_PID" 2>/
 # ================================================================ standalone: request stored by rc16, read by this side
 log "[1c] a malformed approved request stored by rc16 ($(sha256sum "$B16/rustkube" | cut -c1-16)), then this side's server on that data dir"
 st_case
-log "[1d] r10 malformed OID / high-tag requests stored by rc16, then this side's server on that data dir"
-st10_case
+log "[1d] r10 malformed-OID stored requests: INFO since r12 (no writer can store them on this harness base)"
+case_line st_csr_r10_malformed_oid_stored_approved_never_signed INFO "NOT_COVERED: upstream and rc16 refuse both malformed-OID variants at create (r10 run 49295399337: oid_nonminimal=422 oid_truncated=422); a direct-store writer needs a same-length re-signed request swapped inside the protobuf value + the rk_offline_put tool, not on this harness base"
 
 # ================================================================ 3-voter HA
 log "[2] 3-voter HA"
