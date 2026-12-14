@@ -24,6 +24,13 @@
 //! ([`Entry::mark_replace`]); a stopped running attempt keeps its
 //! replacement obligation when its real exit is merged.
 //!
+//! **Rollback contract (F340-R3-14):** the journal can be the only record
+//! that a container completed, and a kubelet older than rc17 ignores it: an
+//! in-place downgrade is unsupported while any pod on the node is
+//! nonterminal (see [`crate::prior_checkpoint`]'s rollback contract). A
+//! journal written by a newer kubelet is uncertain history here: set aside,
+//! never rewritten (F340-R2-5).
+//!
 //! Line format (fields escaped, tab-joined; opaque to the section store):
 //!
 //! ```text
