@@ -1723,6 +1723,81 @@ fn serving_endpoints_follow_upstream_is_serving() {
     assert_eq!(rule.cluster_endpoints, vec![be(1), be(5)]);
 }
 
+/// RC16FC-07-R11 (audit2 R10-2): upstream resolves an `ip:port` listed by
+/// several entries BEFORE categorizing it (endpointslicecache.go:235-249):
+/// the first seen, replaced by a later non-terminating one. Routing and the
+/// serving set come from that same winner. With pod IP reuse, a newer
+/// non-terminating, non-serving copy of B supersedes a terminating serving
+/// one: B neither serves nor routes (not even as the terminating fallback),
+/// in either slice order, for every traffic class; a TCP port alike.
+#[test]
+fn r11_superseded_duplicate_endpoint_neither_routes_nor_serves() {
+    let cfg = ProxyConfig::for_node("node-a");
+    for protocol in ["UDP", "TCP"] {
+        let svc = make_service(
+            "default",
+            "dns",
+            ServiceSpec {
+                cluster_ip: "10.96.7.8".to_owned(),
+                ports: vec![ServicePort {
+                    name: "dns".to_owned(),
+                    protocol: protocol.to_owned(),
+                    port: 53,
+                    target_port: IntOrString::from_int(5353),
+                    ..ServicePort::default()
+                }],
+                ..ServiceSpec::default()
+            },
+        );
+        let ep = |serving: bool, terminating: bool| Endpoint {
+            addresses: Some(vec!["10.244.8.2".to_owned()]),
+            conditions: EndpointConditions {
+                ready: Some(false),
+                serving: Some(serving),
+                terminating: Some(terminating),
+            },
+            node_name: Some("node-a".to_owned()),
+            ..Endpoint::default()
+        };
+        let port = || {
+            vec![EndpointPort {
+                name: Some("dns".to_owned()),
+                protocol: Some(protocol.to_owned()),
+                port: Some(5353),
+                app_protocol: None,
+            }]
+        };
+        let draining = make_slice(
+            "default",
+            "dns-1",
+            "dns",
+            "IPv4",
+            port(),
+            vec![ep(true, true)],
+        );
+        let reused = make_slice(
+            "default",
+            "dns-2",
+            "dns",
+            "IPv4",
+            port(),
+            vec![ep(false, false)],
+        );
+        for slices in [
+            [draining.clone(), reused.clone()],
+            [reused.clone(), draining.clone()],
+        ] {
+            let st = ProxyState::from_snapshots(&cfg, std::slice::from_ref(&svc), &slices);
+            let rule = st.services.values().next().expect("rule");
+            let what = format!("{protocol} {}", slices[0].metadata.name);
+            assert!(rule.cluster_endpoints.is_empty(), "{what}: cluster");
+            assert!(rule.internal_endpoints.is_empty(), "{what}: internal");
+            assert!(rule.external_endpoints.is_empty(), "{what}: external");
+            assert!(rule.serving_endpoints.is_empty(), "{what}: serving");
+        }
+    }
+}
+
 /// RC16FC-07-R9: the [`rk_proxy_model::UdpSliceDigest`] changes for a family
 /// exactly when upstream's UDP conntrack cleanup trigger fires there
 /// (`endpointschangetracker.go:211-229`): any change of a slice of a Service
