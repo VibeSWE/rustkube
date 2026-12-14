@@ -19,6 +19,8 @@ use serde_json::{Value, json};
 
 use super::{cli, s, test_dir, wal};
 
+mod integrity;
+
 // ---------------------------------------------------------------- event log
 
 enum Op {

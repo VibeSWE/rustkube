@@ -5,8 +5,10 @@
 //! CustomResourceDefinitions), so bundles run through the same planner as snapshots.
 //!
 //! A bundle carries no MVCC history: an item's `metadata.resourceVersion` becomes
-//! both its create and mod revision (version `1`); items without a numeric one get
-//! fresh revisions above the bundle's highest, in input order.
+//! both its create and mod revision (version `1`); items without one get fresh
+//! revisions above the bundle's head (the highest item or `List` collection
+//! revision), in input order. A malformed revision, an unfinished `List` page or an
+//! empty stream is refused, never imported as a complete keyspace.
 
 use std::collections::BTreeMap;
 
@@ -34,17 +36,111 @@ fn split_api_version(av: &str) -> (&str, &str) {
     av.rsplit_once('/').unwrap_or(("", av))
 }
 
-/// Flattens every document into its items.
-fn items(data: &[u8]) -> Result<Vec<Value>, Error> {
-    let mut out = Vec::new();
+#[cold]
+#[inline(never)]
+fn incomplete(msg: impl Into<String>) -> Error {
+    Error::new(ErrorKind::Corrupt, format!("JSON bundle: {}", msg.into()))
+}
+
+/// A supplied `resourceVersion`: `Ok(None)` when absent or empty, `Ok(Some(rv))` for a
+/// canonical positive decimal, an error for anything else (RC16FA-04: a malformed
+/// revision is never silently replaced by a fresh one).
+fn parse_rv(v: &Value, what: &dyn Fn() -> String) -> Result<Option<u64>, Error> {
+    let raw = match v.get("metadata").and_then(|m| m.get("resourceVersion")) {
+        None | Some(Value::Null) => return Ok(None),
+        Some(Value::String(s)) if s.is_empty() => return Ok(None),
+        Some(Value::String(s)) => s.as_str(),
+        Some(other) => {
+            return Err(incomplete(format!(
+                "{}: metadata.resourceVersion {other} is not a string",
+                what()
+            )));
+        }
+    };
+    let canonical = raw.bytes().all(|b| b.is_ascii_digit()) && !raw.starts_with('0');
+    match raw.parse::<u64>() {
+        Ok(rv) if canonical && rv > 0 => Ok(Some(rv)),
+        _ => Err(incomplete(format!(
+            "{}: malformed metadata.resourceVersion `{raw}`",
+            what()
+        ))),
+    }
+}
+
+/// Describes an item for error messages.
+fn describe(v: &Value) -> String {
+    format!(
+        "{} {} {}/{}",
+        str_at(v, &["apiVersion"]),
+        str_at(v, &["kind"]),
+        str_at(v, &["metadata", "namespace"]),
+        str_at(v, &["metadata", "name"])
+    )
+}
+
+/// The flattened items plus the highest collection revision of any `List`.
+struct Items {
+    items: Vec<Value>,
+    collection_rv: u64,
+}
+
+/// Flattens every document into its items. Fails closed (RC16FA-04) on a stream
+/// without any document or object, on an unfinished `List` page (non-empty
+/// `metadata.continue` or a positive `metadata.remainingItemCount`), on a malformed
+/// list or item `resourceVersion`, and on an item newer than its `List`'s snapshot.
+fn items(data: &[u8]) -> Result<Items, Error> {
+    let mut out = Items {
+        items: Vec::new(),
+        collection_rv: 0,
+    };
+    let mut docs = 0usize;
     for doc in serde_json::Deserializer::from_slice(data).into_iter::<Value>() {
         let doc = doc.map_err(|e| Error::new(ErrorKind::Corrupt, format!("JSON bundle: {e}")))?;
+        docs += 1;
         flatten(doc, &mut out, 0)?;
+    }
+    if docs == 0 {
+        return Err(incomplete(
+            "no JSON document (an empty or truncated export): nothing to import",
+        ));
+    }
+    if out.items.is_empty() {
+        return Err(incomplete(
+            "no objects in any document (an empty or truncated export): nothing to import",
+        ));
     }
     Ok(out)
 }
 
-fn flatten(doc: Value, out: &mut Vec<Value>, depth: usize) -> Result<(), Error> {
+/// Checks one `List`'s metadata; returns its collection revision.
+fn check_list(o: &serde_json::Map<String, Value>) -> Result<Option<u64>, Error> {
+    let kind = o.get("kind").and_then(Value::as_str).unwrap_or_default();
+    let meta = o.get("metadata");
+    let cont = meta
+        .and_then(|m| m.get("continue"))
+        .and_then(Value::as_str)
+        .unwrap_or_default();
+    if !cont.is_empty() {
+        return Err(incomplete(format!(
+            "a {kind} has a non-empty metadata.continue: it is one page of a paginated list, \
+             not the whole collection (export without --chunk-size limits, e.g. \
+             `kubectl get ... -o json --chunk-size=0`)"
+        )));
+    }
+    let remaining = meta
+        .and_then(|m| m.get("remainingItemCount"))
+        .and_then(Value::as_i64)
+        .unwrap_or(0);
+    if remaining > 0 {
+        return Err(incomplete(format!(
+            "a {kind} reports {remaining} remaining item(s): it is not the whole collection"
+        )));
+    }
+    let wrapped = Value::Object(o.clone());
+    parse_rv(&wrapped, &|| format!("{kind} metadata"))
+}
+
+fn flatten(doc: Value, out: &mut Items, depth: usize) -> Result<(), Error> {
     if depth > 4 {
         return Err(Error::new(
             ErrorKind::Corrupt,
@@ -63,15 +159,29 @@ fn flatten(doc: Value, out: &mut Vec<Value>, depth: usize) -> Result<(), Error> 
                     .and_then(Value::as_str)
                     .is_some_and(|k| k.ends_with("List")) =>
             {
+                let list_rv = check_list(&o)?;
+                if let Some(l) = list_rv {
+                    out.collection_rv = out.collection_rv.max(l);
+                }
                 for d in a {
+                    if let Some(l) = list_rv {
+                        let item_rv = parse_rv(&d, &|| describe(&d))?;
+                        if item_rv.is_some_and(|r| r > l) {
+                            return Err(incomplete(format!(
+                                "{}: resourceVersion is above its list's collection \
+                                 resourceVersion {l} (inconsistent export)",
+                                describe(&d)
+                            )));
+                        }
+                    }
                     flatten(d, out, depth + 1)?;
                 }
             }
             Some(other) => {
                 o.insert("items".to_owned(), other);
-                out.push(Value::Object(o));
+                out.items.push(Value::Object(o));
             }
-            None => out.push(Value::Object(o)),
+            None => out.items.push(Value::Object(o)),
         },
         _ => {
             return Err(Error::new(
@@ -158,7 +268,10 @@ fn key_of(item: &Value, crds: &CrdKinds) -> Result<String, String> {
 
 /// Reads a JSON bundle into upstream-keyed source entries.
 pub fn read_bundle(data: &[u8]) -> Result<Source, Error> {
-    let items = items(data)?;
+    let Items {
+        items,
+        collection_rv,
+    } = items(data)?;
     let crds = crd_kinds(&items);
     let mut kvs: BTreeMap<String, SourceKv> = BTreeMap::new();
     let mut rejects = Vec::new();
@@ -169,22 +282,13 @@ pub fn read_bundle(data: &[u8]) -> Result<Source, Error> {
             Ok(k) => k,
             Err(reason) => {
                 rejects.push(SourceReject {
-                    key: format!(
-                        "{} {} {}/{}",
-                        str_at(&item, &["apiVersion"]),
-                        str_at(&item, &["kind"]),
-                        str_at(&item, &["metadata", "namespace"]),
-                        str_at(&item, &["metadata", "name"])
-                    ),
+                    key: describe(&item),
                     reason,
                 });
                 continue;
             }
         };
-        let rv = str_at(&item, &["metadata", "resourceVersion"])
-            .parse::<u64>()
-            .ok()
-            .filter(|&r| r > 0);
+        let rv = parse_rv(&item, &|| describe(&item))?;
         if let Some(m) = item.get_mut("metadata").and_then(Value::as_object_mut) {
             m.remove("resourceVersion");
         }
@@ -214,6 +318,9 @@ pub fn read_bundle(data: &[u8]) -> Result<Source, Error> {
             },
         );
     }
+    // The collection revision of a complete List is its snapshot's head, which can be
+    // above every surviving item (deletions after the newest write).
+    head = head.max(collection_rv);
     for key in unversioned {
         head += 1;
         if let Some(kv) = kvs.get_mut(&key) {
