@@ -923,6 +923,12 @@ impl Rt {
         Ok(())
     }
 
+    /// F-340 NC only: [`Self::recover`] for a test in another module.
+    #[cfg(test)]
+    pub(crate) fn recover_for_nc(&mut self, run_dir_fd: BorrowedFd<'_>) {
+        self.recover(run_dir_fd).unwrap();
+    }
+
     /// F-293 ([`Reconcile::KillUnreadable`]): an adopted slot whose journal
     /// record is unreadable, already `SIGKILL`ed: `cgroup.kill` its leaf,
     /// journal `Exited{137, ContainerStatusUnknown}`, then drain and

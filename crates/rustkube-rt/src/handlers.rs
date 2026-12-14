@@ -3687,4 +3687,54 @@ mod tests {
         assert!(rt.journal.state().containers.contains_key(&ok));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    /// F-340 NEGATIVE CONTROL (DO NOT LAND): after a reboot with a
+    /// persistent run dir the journaled sandbox keeps plain pin files (the
+    /// nsfs bind mounts died with the old boot). It must be `NotReady` so
+    /// the kubelet re-creates it; the base reports it `Ready`.
+    #[test]
+    fn f340_nc_dead_pins_sandbox_is_not_ready() {
+        use std::os::fd::AsFd as _;
+        let (mut rt, peer, dir) = crate::rt::testkit::rt("f340-nc");
+        let pod = PodUid::new("rb-pod").unwrap();
+        rt.append(EventKind::SandboxCreated(Box::new(SandboxSpec {
+            pod_uid: pod.clone(),
+            name: "n".into(),
+            namespace: "ns".into(),
+            hostname: "h".into(),
+            share_pid: false,
+            host_network: false,
+            host_pid: false,
+            host_ipc: false,
+            user_ns: None,
+        })))
+        .unwrap();
+        let sb = rt.sandbox_path(&pod).unwrap();
+        std::fs::create_dir_all(&sb).unwrap();
+        for (ns, _) in launch::SANDBOX_NAMESPACES {
+            std::fs::write(sb.join(ns), b"").unwrap();
+        }
+        rt.cfg.isolation = Isolation::Full;
+        crate::wire::send(&peer, &crate::wire::Msg::bare(crate::wire::Op::End), &[]).unwrap();
+        let run_fd = rustix::fs::open(
+            &dir,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap();
+        rt.recover_for_nc(run_fd.as_fd());
+        let state = rt
+            .sandbox_statuses()
+            .iter()
+            .find(|s| s.spec.pod_uid == pod)
+            .map(|s| s.state)
+            .unwrap();
+        assert_eq!(
+            state,
+            SandboxState::NotReady,
+            "rebooted sandbox with dead pins"
+        );
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

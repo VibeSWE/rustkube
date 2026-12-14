@@ -9059,6 +9059,31 @@ mod tests {
         }
     }
 
+    /// F-340 NEGATIVE CONTROL (DO NOT LAND): the reboot case on the base
+    /// launcher. Pin files whose nsfs bind mounts are gone must fail closed
+    /// with a named step, never a bare `EINVAL` from `setns`.
+    #[test]
+    fn f340_nc_join_sandbox_with_dead_pins_names_the_step() {
+        let dir = std::env::temp_dir().join(format!(
+            "rk-f340-nc-join-{}-{}",
+            std::process::id(),
+            crate::util::now_ns()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (ns, _) in SANDBOX_NAMESPACES {
+            std::fs::write(dir.join(ns), b"").unwrap();
+        }
+        let e = join_sandbox(&dir, false, false).unwrap_err();
+        let msg = e.to_string();
+        assert_ne!(
+            e.raw_os_error(),
+            Some(libc::EINVAL),
+            "bare setns EINVAL: {msg}"
+        );
+        assert!(msg.contains("join sandbox net namespace"), "{msg}");
+        drop(std::fs::remove_dir_all(&dir));
+    }
+
     /// The relay's one status send never blocks and never raises `SIGPIPE`:
     /// a reader that is gone (`EPIPE`) or a full socket (`EAGAIN`) only
     /// drops the status (this test process would die of `SIGPIPE`, or hang,
