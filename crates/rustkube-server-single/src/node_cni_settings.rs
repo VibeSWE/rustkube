@@ -5,8 +5,11 @@
 //! unit environment and quoting at uninstall time.
 //!
 //! The file sits next to the CNI result journals (their scans only take
-//! `*.rkcni.*` names), is written before the kubelet can run an `ADD`, and is
-//! replaced atomically (temp file, `fsync`, `rename`, directory `fsync`). A
+//! `*.rkcni.*` names) and is replaced atomically (temp file, `fsync`,
+//! `rename`, directory `fsync`). The node's CNI runtime exists only once
+//! that write is durable ([`recorded_runtime`]): a failure fails the node's
+//! startup, so no `ADD` ever runs under settings the record does not reflect
+//! (durability over availability, F-322 R3-2). A
 //! changed search path keeps the earlier dirs as [`NodeCniSettings::previous_bin_dirs`]
 //! (searched after the current ones), so attachments added before a
 //! `--cni-bin-dir` change are still deleted by their own plugins.
@@ -152,9 +155,16 @@ pub fn load(data_dir: &Path) -> Result<Option<NodeCniSettings>, String> {
 /// settings are not rewritten.
 ///
 /// # Errors
-/// A path is not UTF-8, or the file cannot be written durably.
+/// A path is not UTF-8, the earlier record exists but cannot be read (its
+/// dirs would be lost: never overwritten), or the file cannot be written
+/// durably.
 pub fn record(data_dir: &Path, conf_dir: &Path, bin_dirs: &[PathBuf]) -> Result<(), String> {
-    let earlier = load(data_dir).ok().flatten();
+    let earlier = load(data_dir).map_err(|e| {
+        format!(
+            "the earlier record cannot be read ({e}): fix or remove it; its plugin dirs are \
+             what `rustkube uninstall` deletes the earlier pods' networks with"
+        )
+    })?;
     let mut previous: Vec<PathBuf> = Vec::new();
     if let Some(e) = &earlier {
         for d in e.bin_dirs.iter().chain(&e.previous_bin_dirs) {
@@ -175,16 +185,38 @@ pub fn record(data_dir: &Path, conf_dir: &Path, bin_dirs: &[PathBuf]) -> Result<
     write_atomic(&path(data_dir), settings.to_json()?.as_bytes())
 }
 
-/// [`record`], a failure logged as a warning (uninstall then falls back
-/// to the node's configuration files).
-pub fn record_logged(data_dir: &Path, conf_dir: &Path, bin_dirs: &[PathBuf]) {
-    if let Err(e) = record(data_dir, conf_dir, bin_dirs) {
-        crate::log::warn(
-            "cni",
-            "node_settings_not_persisted",
-            format!("error={}", crate::log::quote_value(&e)),
-        );
-    }
+/// The node's CNI runtime (`conf_dir`, `bin_dirs`, journals in
+/// `<data_dir>/cni`), returned only after [`record`] made exactly these
+/// settings durable: the caller fails the node's startup on `Err`, so it
+/// never runs an `ADD` with a search path its record does not hold (a
+/// stale record would send `rustkube uninstall`'s `DEL`s to the old dirs).
+///
+/// # Errors
+/// As [`record`].
+pub fn recorded_runtime(
+    data_dir: &Path,
+    conf_dir: PathBuf,
+    bin_dirs: Vec<PathBuf>,
+) -> Result<rk_cni::CniRuntime, String> {
+    record(data_dir, &conf_dir, &bin_dirs).map_err(|e| {
+        format!(
+            "persist the node's CNI settings in {}: {e}",
+            path(data_dir).display()
+        )
+    })?;
+    Ok(rk_cni::CniRuntime::new(rk_cni::CniRuntimeConfig {
+        conf_dir,
+        bin_dirs,
+        state_dir: data_dir.join("cni"),
+        ..rk_cni::CniRuntimeConfig::default()
+    }))
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test fault: the next write fails after its temp file is durable,
+    /// before the `rename`.
+    static FAIL_BEFORE_RENAME: core::cell::Cell<bool> = const { core::cell::Cell::new(false) };
 }
 
 fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -207,6 +239,10 @@ fn write_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
             .and_then(|()| f.sync_all())
             .map_err(|e| format!("write {}: {e}", tmp.display()))?;
         drop(f);
+        #[cfg(test)]
+        if FAIL_BEFORE_RENAME.with(|c| c.replace(false)) {
+            return Err(format!("rename {}: injected failure", tmp.display()));
+        }
         fs::rename(&tmp, target)
             .map_err(|e| format!("rename {} -> {}: {e}", tmp.display(), target.display()))?;
         File::open(dir)
@@ -275,6 +311,47 @@ mod tests {
             s.previous_bin_dirs.first(),
             Some(&pb(&format!("/opt/{}", MAX_PREVIOUS_BIN_DIRS + 2)))
         );
+    }
+
+    /// R3-2: a node restarted with B whose record write fails before the
+    /// rename (A durable from its earlier start) gets no CNI runtime, so its
+    /// startup fails and it runs no `ADD` under B; A stays the record, no
+    /// temp file is left, and the next successful start records B with A
+    /// as an earlier dir.
+    #[test]
+    fn a_failed_replacement_yields_no_runtime_and_keeps_the_old_record() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let data = tmp.path();
+        let conf = pb("/etc/cni/net.d");
+        recorded_runtime(data, conf.clone(), vec![pb("/opt/a")]).unwrap();
+        FAIL_BEFORE_RENAME.with(|c| c.set(true));
+        let e = recorded_runtime(data, conf.clone(), vec![pb("/opt/b")]).unwrap_err();
+        assert!(e.contains("injected failure"), "{e}");
+        let s = load(data).unwrap().unwrap();
+        assert_eq!(s.bin_dirs, [pb("/opt/a")]);
+        let names: Vec<String> = fs::read_dir(data.join("cni"))
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(names, [FILE_NAME]);
+        recorded_runtime(data, conf, vec![pb("/opt/b")]).unwrap();
+        assert_eq!(
+            load(data).unwrap().unwrap().search_path(),
+            [pb("/opt/b"), pb("/opt/a")]
+        );
+    }
+
+    /// An unreadable earlier record is never overwritten (its dirs are the
+    /// only record of where earlier `ADD`s found their plugins).
+    #[test]
+    fn an_unreadable_earlier_record_refuses_the_write() {
+        let tmp = tempfile::TempDir::new().unwrap();
+        let p = path(tmp.path());
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, "garbage").unwrap();
+        let e = recorded_runtime(tmp.path(), pb("/c"), vec![pb("/opt/b")]).unwrap_err();
+        assert!(e.contains("earlier record cannot be read"), "{e}");
+        assert_eq!(fs::read_to_string(&p).unwrap(), "garbage");
     }
 
     #[test]
