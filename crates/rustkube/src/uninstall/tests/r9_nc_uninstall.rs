@@ -177,9 +177,11 @@ fn nc_r8_7_root_a_live_role_after_the_stop_keeps_its_state() {
         &mut Vec::<u8>::new(),
         true,
     );
+    let kept = data.join("pki").is_dir();
     assert!(
-        data.join("pki").is_dir(),
-        "R8-7 DEFECT: the stop failed and the role's data root was removed anyway ({r:?})"
+        r.is_err() && kept,
+        "R8-7 DEFECT: a stop failed and the run went on to its destructive steps (data root \
+         kept: {kept}): {r:?}"
     );
 }
 
