@@ -1883,7 +1883,7 @@ async fn node_status_loop<E: KubeletEnv>(
                 if let Ok(node) = register_node(
                     &*sh.deps.client,
                     &sh.ctx,
-                    &registration_config(sh),
+                    &registration_config(&sh),
                     health.snapshot(),
                     sh.deps.clock.now(),
                 )

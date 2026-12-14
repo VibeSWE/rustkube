@@ -1301,3 +1301,129 @@ async fn r7_p1_4_shutdown_readiness_is_terminal_against_concurrent_bringup() {
         .expect("shutdown must not hang")
         .unwrap();
 }
+
+async fn get_node<C: RkClient>(c: &C, name: &str) -> Option<rk_api_core::Node> {
+    c.get_typed::<NodeObj>(
+        &RequestContext::new(Identity::apiserver()),
+        NamespaceScope::Cluster,
+        name,
+        &GetOptions::default(),
+    )
+    .await
+    .ok()
+    .map(|n| n.0)
+}
+
+/// F-326 D25: the degraded bring-up claims the local block, then (here)
+/// the kubelet's registration is denied while `ClusterRole/system:node` is
+/// missing. Meanwhile the local Node is replaced by one naming the OTHER
+/// block, consistently. The degraded kubelet was configured with the
+/// validated claim, so its registration refuses the replaced Node exactly
+/// as on healthy startup and the kubelet is withheld, releasing the pin:
+/// the claimed block goes to an empty joined worker (a /23 pool of /24s).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn d25_a_degraded_claim_is_enforced_by_its_kubelet_or_released() {
+    let node = "d25-cp";
+    let dir = TempDir::new().unwrap();
+    let cfg = || {
+        let mut c = durable_cfg(dir.path(), node);
+        c.pod_cidr = "10.244.0.0/23".parse().unwrap();
+        c.node_cidr_mask_size = Some(24);
+        c.agent_join = Some(rustkube_server_single::AgentJoin::default());
+        c
+    };
+    let admin = RequestContext::new(Identity::default());
+    let first = SingleNodeServer::start(cfg()).await.unwrap();
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while get_node(&first.loopback(), "d25-cp")
+        .await
+        .is_none_or(|n| n.spec.pod_cidr != "10.244.0.0/24")
+    {
+        assert!(Instant::now() < deadline, "cp registered with .0");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    first.shutdown().await.unwrap();
+
+    let key: &[u8] = b"/registry/clusterroles/system:node";
+    let store = open_durable_store_direct(dir.path());
+    store
+        .txn(TxnRequest::put(
+            key,
+            b"\xff\xff\xff\xff\x00corrupt-protobuf".as_slice(),
+        ))
+        .await
+        .unwrap();
+    tokio::task::spawn_blocking(move || store.shutdown())
+        .await
+        .unwrap();
+    let handle = SingleNodeServer::start(cfg()).await.unwrap();
+    handle
+        .store()
+        .txn(TxnRequest::delete(key, None))
+        .await
+        .unwrap();
+    // The claim is decided before the kubelet registers: wait for the
+    // denied registration.
+    let node_user = format!("system:node:{node}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !handle
+        .audit()
+        .any(|r| r.username == node_user && r.resource == "nodes" && r.status_code == 403)
+    {
+        assert!(Instant::now() < deadline, "registration hits 403");
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    remote
+        .delete_typed::<NodeObj>(
+            &admin,
+            NamespaceScope::Cluster,
+            node,
+            &DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    let mut cp = rk_api_core::Node::default();
+    cp.metadata.name = node.to_owned();
+    cp.spec.pod_cidr = "10.244.1.0/24".to_owned();
+    cp.spec.pod_cidrs = vec!["10.244.1.0/24".to_owned()];
+    remote
+        .create_typed(&admin, &Typed(cp), &CreateOptions::default())
+        .await
+        .unwrap();
+    let cr = bootstrap_cluster_roles()
+        .into_iter()
+        .find(|r| r.metadata.name == "system:node")
+        .unwrap();
+    remote
+        .create_typed(&admin, &CrObj(cr), &CreateOptions::default())
+        .await
+        .unwrap();
+    let mut w = rk_api_core::Node::default();
+    w.metadata.name = "d25-w".to_owned();
+    remote
+        .create_typed(&admin, &Typed(w), &CreateOptions::default())
+        .await
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(15);
+    loop {
+        let w = get_node(&handle.loopback(), "d25-w").await;
+        if w.as_ref().is_some_and(|n| !n.spec.pod_cidr.is_empty()) {
+            assert_eq!(
+                w.map(|n| n.spec.pod_cidrs),
+                Some(vec!["10.244.0.0/24".to_owned()]),
+                "w gets the block the withheld kubelet's claim held"
+            );
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "w has no block 15 s after the local kubelet met the replaced Node: {w:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    let cp = get_node(&handle.loopback(), "d25-cp").await.unwrap();
+    assert_eq!(cp.spec.pod_cidrs, vec!["10.244.1.0/24".to_owned()]);
+    handle.shutdown().await.unwrap();
+    drop(open_durable_store_direct(dir.path()));
+}

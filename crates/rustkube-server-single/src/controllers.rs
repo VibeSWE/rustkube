@@ -4026,6 +4026,10 @@ mod publisher_certify_tests {
 }
 
 #[cfg(test)]
+#[path = "node_queue_tests.rs"]
+mod node_queue_tests;
+
+#[cfg(test)]
 mod imported_pod_cidr_tests {
     //! F-326: every allocation computes occupancy from one fresh snapshot of
     //! ALL Nodes (every named IPv4 range, masked), never rewrites a list,
@@ -4040,7 +4044,7 @@ mod imported_pod_cidr_tests {
     use super::*;
     use crate::node_ipam::{NodeCidrPolicy, REASON_POD_CIDR_INCONSISTENT};
 
-    fn node(name: &str, created: i64, scalar: &str, list: &[&str]) -> Node {
+    pub(super) fn node(name: &str, created: i64, scalar: &str, list: &[&str]) -> Node {
         let mut n = Node::default();
         n.metadata.name = name.to_owned();
         n.metadata.creation_timestamp = rk_api_meta::Time::from_unix_seconds(created);
@@ -4049,21 +4053,24 @@ mod imported_pod_cidr_tests {
         n
     }
 
-    fn policy() -> NodeCidrPolicy {
+    pub(super) fn policy() -> NodeCidrPolicy {
         NodeCidrPolicy::new("10.244.0.0/16".parse().unwrap(), 24).unwrap()
     }
 
-    fn spec_of(api: &FakeApiServer, name: &str) -> (String, Vec<String>) {
+    pub(super) fn spec_of(api: &FakeApiServer, name: &str) -> (String, Vec<String>) {
         let n = api.get::<Node>("", name).unwrap();
         (n.spec.pod_cidr.clone(), n.spec.pod_cidrs.clone())
     }
 
-    fn block(c: &str) -> (String, Vec<String>) {
+    pub(super) fn block(c: &str) -> (String, Vec<String>) {
         (c.to_owned(), vec![c.to_owned()])
     }
 
     /// The informer's report pass over the fake's current Nodes.
-    fn report(api: &FakeApiServer, ipam: &SharedIpam) -> Vec<crate::node_ipam::IpamReport> {
+    pub(super) fn report(
+        api: &FakeApiServer,
+        ipam: &SharedIpam,
+    ) -> Vec<crate::node_ipam::IpamReport> {
         let nodes = api.list::<Node>();
         ipam.with(|a| {
             a.report_snapshot(&nodes.iter().collect::<Vec<_>>());
@@ -4071,7 +4078,12 @@ mod imported_pod_cidr_tests {
         })
     }
 
-    async fn reconcile<C: RkClient>(api: &C, ipam: &SharedIpam, name: &str, join: bool) -> bool {
+    pub(super) async fn reconcile<C: RkClient>(
+        api: &C,
+        ipam: &SharedIpam,
+        name: &str,
+        join: bool,
+    ) -> bool {
         let ctx = RequestContext::new(node_controller_identity());
         Box::pin(reconcile_node_spec(
             api,
@@ -4169,7 +4181,7 @@ mod imported_pod_cidr_tests {
         assert_eq!(ipam.with(|a| a.claim_problem("cp")), None);
     }
 
-    fn start(
+    pub(super) fn start(
         api: &FakeApiServer,
     ) -> (
         ShutdownController,
@@ -4190,13 +4202,13 @@ mod imported_pod_cidr_tests {
         (ctl, task, rx)
     }
 
-    async fn within<F: core::future::Future>(what: &str, fut: F) -> F::Output {
+    pub(super) async fn within<F: core::future::Future>(what: &str, fut: F) -> F::Output {
         tokio::time::timeout(Duration::from_secs(30), fut)
             .await
             .unwrap_or_else(|_elapsed| panic!("{what}: timed out after 30 s"))
     }
 
-    async fn assigned(api: &FakeApiServer, name: &str) -> (String, Vec<String>) {
+    pub(super) async fn assigned(api: &FakeApiServer, name: &str) -> (String, Vec<String>) {
         for _ in 0..1000 {
             let got = spec_of(api, name);
             if !got.0.is_empty() {
@@ -4376,8 +4388,8 @@ mod imported_pod_cidr_tests {
                 .as_ref()
                 .and_then(|m| m.get(crate::node_ipam::FENCE_ANNOTATION))
                 .map(String::as_str),
-            Some(rv.as_str()),
-            "the fence names the write it settles"
+            Some(format!("{rv}:1").as_str()),
+            "the fence names the write it settles, uniquely (D19)"
         );
         assert_eq!(
             spec_of(&api, "b"),

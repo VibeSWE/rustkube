@@ -4,6 +4,10 @@
 //! until the test releases it, and it can answer a Node update with a
 //! `504` without applying it, keeping the request so the test applies it
 //! late (a write whose outcome was ambiguous and that commits afterwards).
+//! It can also answer a Node update like an API server that elides an
+//! identical update (the stored object at its old `resourceVersion`, not
+//! applied), fail the next updates of one named Node with a status code,
+//! and count every Node's update attempts (F-326 D19/D21-D24).
 
 use core::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -30,6 +34,10 @@ pub(crate) struct LostWrite {
 struct Gates {
     hold_list: Option<(Arc<Notify>, Arc<Notify>)>,
     lose_update: bool,
+    elide_update: bool,
+    /// Node name, updates left to fail, status code.
+    fail_updates: Option<(String, u32, u16)>,
+    attempts: std::collections::BTreeMap<String, usize>,
     lost: Vec<LostWrite>,
 }
 
@@ -82,6 +90,29 @@ impl GateClient {
     /// The next Node update is answered `504` and kept, not applied.
     pub(crate) fn lose_next_update(&self) {
         self.gates().lose_update = true;
+    }
+
+    /// F-326 D19: the next Node update is answered with the stored Node,
+    /// unchanged and at its old `resourceVersion`, and not applied (what an
+    /// API server that elides an identical update returns).
+    pub(crate) fn elide_next_update(&self) {
+        self.gates().elide_update = true;
+    }
+
+    /// F-326 D19: the next update of Node `name` is refused `422` (not
+    /// applied).
+    pub(crate) fn refuse_next_update_of(&self, name: &str) {
+        self.fail_updates_of(name, 1, 422);
+    }
+
+    /// The next `n` updates of Node `name` fail with `code` (not applied).
+    pub(crate) fn fail_updates_of(&self, name: &str, n: u32, code: u16) {
+        self.gates().fail_updates = Some((name.to_owned(), n, code));
+    }
+
+    /// Every update of Node `name` sent so far (failed ones included).
+    pub(crate) fn updates_of(&self, name: &str) -> usize {
+        self.gates().attempts.get(name).copied().unwrap_or(0)
     }
 
     /// Applies every lost update now (each still preconditioned on the
@@ -149,11 +180,53 @@ impl RkClient for GateClient {
         body: EncodedBody,
         opts: &UpdateOptions,
     ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
-        let lose = target.gvr.resource == "nodes" && core::mem::take(&mut self.gates().lose_update);
+        let nodes = target.gvr.resource == "nodes";
+        let (lose, elide, fail) = {
+            let mut g = self.gates();
+            if nodes {
+                *g.attempts.entry(target.name.clone()).or_default() += 1;
+            }
+            let elide = nodes && core::mem::take(&mut g.elide_update);
+            let mut fail = None;
+            if let Some((name, left, code)) = g.fail_updates.as_mut() {
+                if nodes && !elide && *name == target.name {
+                    fail = Some(*code);
+                    *left = left.saturating_sub(1);
+                    if *left == 0 {
+                        g.fail_updates = None;
+                    }
+                }
+            }
+            (
+                nodes && fail.is_none() && core::mem::take(&mut g.lose_update),
+                elide,
+                fail,
+            )
+        };
         let inner = self.inner.clone();
         let gates = Arc::clone(&self.gates);
         let (ctx, target, opts) = (ctx.clone(), target.clone(), opts.clone());
         async move {
+            if let Some(code) = fail {
+                return Err(ClientError::from_status(Status::failure(
+                    code,
+                    if code == 422 {
+                        "Invalid"
+                    } else {
+                        "ServiceUnavailable"
+                    },
+                    "refused",
+                )));
+            }
+            if elide {
+                return <FakeApiServer as RkClient>::get(
+                    &inner,
+                    &ctx,
+                    &target,
+                    &GetOptions::default(),
+                )
+                .await;
+            }
             if lose {
                 gates
                     .lock()
