@@ -22,6 +22,11 @@
 #                                        proxy table is gone
 #   agent_fake_runtime_proxy_removes     (A2-1, R3-5) agent --fake-runtime --enable-proxy keeps/programs the table;
 #                                        a restart with --fake-runtime alone retires it
+#   degraded_boot_retires                (A2-1, R3-4) default stop kept the table; an undecodable persisted RBAC entry
+#                                        (planted offline by the rk_offline_put harness tool) makes the next start
+#                                        boot DEGRADED (no rk-proxy run): the table is gone
+#   terminal_stop_retires                (R3-4) the same degraded boot with --stop-runtime-on-exit, then a stop: no
+#                                        table left (the start's retire is reported; repaired with store delete-key)
 # Every cycle saves `kubectl logs --timestamps` of both clients (cycle-<case>-client-<x>.log) to place a lone
 # failure in or out of the down window.
 #   hybrid_server_restart                the same with the server in --proxy-mode hybrid (the agent has no hybrid mode)
@@ -349,7 +354,7 @@ EOF
 eps() { k get endpointslices -n rkdp -l "kubernetes.io/service-name=$1" -o "jsonpath={.items[*].endpoints[*].targetRef.name}" 2>/dev/null; }
 for _ in $(seq 1 90); do [ "$(eps rkdp-np)" = np-x ] && [ "$(eps rkdp-ov)" = ov-x ] && [ "$(eps rkdp-dr)" = dr-x ] && [ "$(k get pod np-y -n rkdp -o 'jsonpath={.status.phase}')" = Running ] && break; sleep 2; done
 OVIP=$(k get svc rkdp-ov -n rkdp -o 'jsonpath={.spec.clusterIP}'); DRIP=$(k get svc rkdp-dr -n rkdp -o 'jsonpath={.spec.clusterIP}')
-echo "NOTE ipv6_conntrack not run: the two-node venue is IPv4 single-stack (no IPv6 Service or node address to sweep)" | tee -a "$O/cases.txt"
+echo "NOTE ipv6_conntrack NOT RUN: venue gap accepted for rc17 (IPv4 single-stack venue and homelab; unit tests cover v6)" | tee -a "$O/cases.txt"
 ct_case() {
   local p1 p2 p3 tstart tready tend
   on rkB "command -v conntrack >/dev/null || sudo -n apt-get install -y -q conntrack >/dev/null" || true
@@ -393,6 +398,40 @@ ct_case() {
 ct_case || true
 k delete pod -n rkdp dr-x --grace-period=0 --force >/dev/null 2>&1 || true
 agent_ready || { helper stop agent >/dev/null 2>&1; helper start agent >>"$O/dp.log"; agent_ready || log "agent not Ready after the conntrack case"; }
+
+log "[4h] degraded boot (corrupt persisted RBAC) retires the kept table; terminal stop of a degraded server (R3-4)"
+SDATA=/var/lib/rk-two-node/rk2n-$RID-server/server-data; SLOG=/var/lib/rk-two-node/rk2n-$RID-server/server.log
+BADKEY=/registry/clusterroles/rkdp-corrupt-rbac; BADHEX=ffffffff00$(printf 'corrupt-protobuf' | od -An -tx1 | tr -d ' \n')
+plant() { on rkA "sudo -n $P/rk_offline_put $SDATA $BADKEY $BADHEX" 2>&1 | tail -1; }
+unplant() { on rkA "sudo -n $P/rustkube-server-single store delete-key --data-dir $SDATA $BADKEY" >>"$O/dp.log" 2>&1; }
+degraded_start() { # start-args... -> prints "yes|no <log evidence>" after waiting for the DEGRADED banner
+  local off; off=$(on rkA "sudo -n stat -c %s $SLOG")
+  helper start server "$@" >>"$O/dp.log" || true
+  local seen=no; for _ in $(seq 1 120); do on rkA "sudo -n tail -c +$((off + 1)) $SLOG | grep -q DEGRADED" && { seen=yes; break; }; sleep 1; done
+  sleep 10
+  echo "$seen $(on rkA "sudo -n tail -c +$((off + 1)) $SLOG | grep -E 'DEGRADED|Service proxy table|proxy table|error:' | tail -4" | tr '\n' ' ' | cut -c1-400)"; }
+degraded_cases() {
+  local before put ds after t_start t_stop
+  helper stop server >>"$O/dp.log"; before=$(handle rkA)
+  put=$(plant)
+  ds=$(degraded_start "${DROP[@]}"); after=$(handle rkA)
+  local why="kept after the default stop: ${before:-none}; planted: $put; DEGRADED boot: ${ds%% *}; table after the degraded start: ${after:-none}; log: ${ds#* }"
+  if [ -n "$before" ] && [ "${ds%% *}" = yes ] && [ -z "$after" ]; then case_line degraded_boot_retires PASS "$why"; else case_line degraded_boot_retires FAIL "$why"; fi
+  # terminal stop: back to a healthy server with a kept table, then a degraded boot WITH --stop-runtime-on-exit and a stop
+  helper stop server >>"$O/dp.log"; unplant
+  helper start server "${DROP[@]}" >>"$O/dp.log"; ready_all || log "server not ready after the delete-key repair"
+  sleep 10; helper stop server >>"$O/dp.log"; before=$(handle rkA); put=$(plant)
+  ds=$(degraded_start); t_start=$(handle rkA)
+  local off; off=$(on rkA "sudo -n stat -c %s $SLOG"); helper stop server >>"$O/dp.log"; t_stop=$(handle rkA)
+  local slog; slog=$(on rkA "sudo -n tail -c +$((off + 1)) $SLOG | grep -iE 'proxy table|retire|error:' | tail -3" | tr '\n' ' ' | cut -c1-300)
+  why="kept before: ${before:-none}; planted: $put; DEGRADED boot (--stop-runtime-on-exit): ${ds%% *}; table after that start: ${t_start:-none}; after the terminal stop: ${t_stop:-none}; stop log: ${slog:-none}"
+  if [ -n "$before" ] && [ "${ds%% *}" = yes ] && [ -z "$t_stop" ]; then case_line terminal_stop_retires PASS "$why"; else case_line terminal_stop_retires FAIL "$why"; fi
+  unplant
+}
+degraded_cases || true
+helper stop server >/dev/null 2>&1 || true; unplant || true
+helper start server "${DROP[@]}" >>"$O/dp.log"; ready_all || log "server not ready after the degraded cases"
+for _ in $(seq 1 150); do n=$(date +%s); read -r oa fa < <(counts a $((n-10)) "$n"); [ "$oa" -ge 20 ] && [ "$fa" -eq 0 ] && break; sleep 2; done
 
 log "[4f] upgrade to a NEW binary path (reported only)"
 cycle server_upgrade_newpath_info server "${DROP[@]}" --bin-dir $P2 || true

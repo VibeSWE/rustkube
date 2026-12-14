@@ -56,6 +56,14 @@ jobs:
           echo "### ${{ matrix.side }}: ${{ steps.p.outputs.commit }} -> $got" >> "$GITHUB_STEP_SUMMARY"
           if [ -n "$want" ] && [ "$got" != "$want" ]; then echo "NOT REPRODUCIBLE: built $got, want $want"; exit 1; fi
           echo "$got  rustkube" > ../kit/SHA256SUMS
+      - name: Harness tool rk_offline_put (this branch, rk-raft-store example; plants the degraded-boot RBAC entry)
+        run: |
+          set -euo pipefail
+          cd wf
+          sudo -H env -i HOME=/root PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            CARGO_INCREMENTAL=0 cargo build --locked --release -p rk-raft-store --example rk_offline_put
+          cp target/release/examples/rk_offline_put ../kit/rk_offline_put
+          sudo rm -rf target
       - uses: actions/upload-artifact@v4
         with:
           name: rk-dp-${{ matrix.side }}
@@ -89,6 +97,7 @@ jobs:
           for d in b1 b2; do
             mkdir -p "$RUNNER_TEMP/$d"; install -m 0755 dl/rustkube "$RUNNER_TEMP/$d/"; cp dl/SHA256SUMS "$RUNNER_TEMP/$d/"
             for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do ln -sfn rustkube "$RUNNER_TEMP/$d/$a"; done
+            install -m 0755 dl/rk_offline_put "$RUNNER_TEMP/$d/"
           done
       - name: CPU_PREFLIGHT (runner root)
         run: grep -qw cpu /sys/fs/cgroup/cgroup.subtree_control || echo +cpu | sudo tee /sys/fs/cgroup/cgroup.subtree_control
@@ -124,6 +133,19 @@ jobs:
           name: dp-proof-${{ matrix.side }}
           path: out
           retention-days: 14
+  tool-clippy:
+    # MQ handoff evidence for the tooling-only rk_offline_put example (clippy, workspace lints, -D warnings)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: clippy rk-raft-store --example rk_offline_put
+        run: |
+          set -euo pipefail
+          . .github/dp-proof/params.env
+          rustup toolchain install "$RC_RUSTC" --profile minimal -c clippy
+          sudo apt-get install -y -qq protobuf-compiler >/dev/null 2>&1 || true
+          cargo +"$RC_RUSTC" clippy --locked -p rk-raft-store --example rk_offline_put -- -D warnings
   verdict:
     needs: proof
     if: always()
