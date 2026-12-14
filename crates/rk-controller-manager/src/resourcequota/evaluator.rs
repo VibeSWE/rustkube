@@ -156,6 +156,9 @@ pub fn pod_matching_resources(input: &[String]) -> Vec<String> {
 
 /// `QuotaV1Pod`: whether the pod still counts against compute quota — not
 /// terminal, and not stuck terminating past its grace period.
+///
+/// F-332: the grace wraps like Go's `time.Duration(grace) * time.Second`
+/// (`pkg/quota/v1/evaluator/core/pods.go:499-505`).
 #[must_use]
 pub fn quota_v1_pod(pod: &Pod, now_unix: i64) -> bool {
     if pod.status.phase == "Failed" || pod.status.phase == "Succeeded" {
@@ -165,7 +168,8 @@ pub fn quota_v1_pod(pod: &Pod, now_unix: i64) -> bool {
         pod.metadata.deletion_timestamp.as_ref(),
         pod.metadata.deletion_grace_period_seconds,
     ) {
-        if now_unix > deleted.unix_seconds().saturating_add(grace) {
+        let due = deleted.add_go_duration(rk_api_meta::Time::go_duration_secs(grace));
+        if rk_api_meta::Time::from_unix_seconds(now_unix) > due {
             return false;
         }
     }

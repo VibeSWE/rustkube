@@ -4,6 +4,11 @@
 //! with the shipped `panic = "abort"` release profile took the whole server
 //! down. Driven through the shipped server path (real apiserver, scheduler
 //! binding, kubelet, durable store) with the fake runtime.
+//!
+//! Upstream semantics (R3-3): `time.Duration(MaxInt64) * time.Second` wraps
+//! to `-1s`, so the apiserver stores `deletionTimestamp = now - 1s` and the
+//! kubelet's kill is short (upstream: an immediate `SIGKILL`; here the
+//! two-second minimum stop window).
 
 use std::sync::Mutex;
 
@@ -101,10 +106,17 @@ async fn wait_gone(handle: &ServerHandle, r: &RemoteClient, name: &str, within: 
     assert_ready(handle, name).await;
 }
 
-/// Waits until the kubelet sent `app` its stop (and checks no panic).
+/// Waits until the kubelet sent `app` its stop (and checks no panic), and
+/// checks it was the short kill upstream's wrapped `MaxInt64` grace gives:
+/// the two-second minimum window, not decades.
 async fn wait_stop_sent(fake: &rk_kubelet::fake::FakeRuntime, stage: &str) {
     let deadline = Instant::now() + Duration::from_secs(30);
-    while !fake.op_names().iter().any(|op| op.starts_with("stop app#")) {
+    loop {
+        let ops = fake.op_names();
+        if let Some(op) = ops.iter().find(|op| op.starts_with("stop app#")) {
+            assert!(op.ends_with(" grace=2s"), "{stage}: not a short kill: {op}");
+            break;
+        }
         assert_no_overflow_panic(stage);
         assert!(
             Instant::now() < deadline,
@@ -115,11 +127,20 @@ async fn wait_stop_sent(fake: &rk_kubelet::fake::FakeRuntime, stage: &str) {
     }
 }
 
+/// Unix seconds now.
+fn unix_now() -> i64 {
+    let d = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap();
+    i64::try_from(d.as_secs()).unwrap()
+}
+
 /// `DELETE` with `gracePeriodSeconds=i64::MAX` over JSON (as kubectl sends
 /// it): accepted (upstream accepts any non-negative value), answered with
-/// `deletionGracePeriodSeconds=i64::MAX` and a representable, decodable
-/// `deletionTimestamp`; the kubelet sends the container its stop (it exits
-/// on `SIGTERM`) and the pod is deleted — the server stays up throughout.
+/// `deletionGracePeriodSeconds=i64::MAX` and upstream's wrapped
+/// `deletionTimestamp` (`now - 1s`, delete.go:163); the kubelet sends the
+/// container a short stop and the pod is deleted — the server stays up
+/// throughout.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn delete_with_max_grace_period_keeps_the_server_up() {
     record_panics();
@@ -133,6 +154,7 @@ async fn delete_with_max_grace_period_keeps_the_server_up() {
 
     let mut p = sample_pod(NS, "max-grace");
     p.0.spec.node_name.clone_from(&node);
+    p.0.spec.termination_grace_period_seconds = Some(30);
     remote
         .create_typed(&ctx, &p, &CreateOptions::default())
         .await
@@ -155,15 +177,17 @@ async fn delete_with_max_grace_period_keeps_the_server_up() {
     )
     .await
     .unwrap();
+    let after = unix_now();
     assert_eq!(code, 200, "DELETE gracePeriodSeconds=i64::MAX: {body}");
 
-    // The kubelet acts on it: the container is sent its stop with the
-    // (saturated) grace instead of the pod worker panicking.
+    // The kubelet acts on it: the container is sent a short stop instead
+    // of the pod worker panicking.
     wait_stop_sent(&fake.runtime, "after DELETE").await;
     assert_ready(&handle, "after DELETE").await;
 
-    // The stored object (as answered) keeps the requested grace and a
-    // representable, decodable `deletionTimestamp`.
+    // The stored object (as answered) keeps the requested grace and
+    // upstream's wrapped, decodable `deletionTimestamp`: one second before
+    // the request's `now`.
     assert!(
         body.contains("\"deletionGracePeriodSeconds\":9223372036854775807"),
         "{body}"
@@ -175,7 +199,10 @@ async fn delete_with_max_grace_period_keeps_the_server_up() {
         .expect("deletionTimestamp in the DELETE response");
     let ts = rk_api_meta::wellknown::Time::parse(ts)
         .unwrap_or_else(|e| panic!("deletionTimestamp {ts:?} must round-trip: {e:?}"));
-    assert!(ts.unix_seconds() > 0, "{ts:?}");
+    assert!(
+        ts.unix_seconds() < after && ts.unix_seconds() >= after - 60,
+        "{ts:?} vs now {after}"
+    );
 
     wait_gone(&handle, &remote, "max-grace", Duration::from_secs(60)).await;
     assert_no_overflow_panic("end");
@@ -184,14 +211,12 @@ async fn delete_with_max_grace_period_keeps_the_server_up() {
 
 /// A pod created with `terminationGracePeriodSeconds=i64::MAX` survives a
 /// server restart (the restarted kubelet re-syncs it and starts its
-/// container again) and then a default `DELETE` (grace from the spec): the
-/// kubelet stops the container without panicking, `/readyz` stays OK and
-/// the pod is deleted.
+/// container again) and then a default `DELETE` (grace from the spec, which
+/// wraps like upstream): the kubelet sends a short stop without panicking,
+/// `/readyz` stays OK and the pod is deleted.
 ///
-/// (A restart WHILE such a pod is terminating with a container that ignores
-/// `SIGTERM` is not exercised: the kubelet joins in-flight graceful kills on
-/// shutdown, so server stop waits out any long grace — a separate,
-/// pre-existing behaviour, not an overflow.)
+/// (Server stop joining in-flight LONG graceful kills is F-336, tracked
+/// separately; this grace is a short kill.)
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn max_termination_grace_pod_survives_restart_and_delete() {
     record_panics();

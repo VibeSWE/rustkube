@@ -1223,6 +1223,19 @@ fn quota_r2_pods_stuck_terminating_release_compute_after_grace() {
     }
     assert!(!resource_quota::quota_v1_pod(past.as_pod().unwrap(), NOW));
     assert!(resource_quota::quota_v1_pod(within.as_pod().unwrap(), NOW));
+    // F-332: the grace wraps like Go (`MaxInt64` s is `-1s`, pods.go:502):
+    // the pod rewritten by a MaxInt64 DELETE (deletionTimestamp = now - 1s)
+    // is past due at once; i64::MIN s is 0; neither panics.
+    let max = terminating_pod(1, i64::MAX);
+    assert!(!resource_quota::quota_v1_pod(max.as_pod().unwrap(), NOW));
+    assert!(resource_quota::quota_v1_pod(
+        terminating_pod(0, i64::MIN).as_pod().unwrap(),
+        NOW
+    ));
+    assert!(!resource_quota::quota_v1_pod(
+        terminating_pod(1, i64::MIN).as_pod().unwrap(),
+        NOW
+    ));
 
     let quotas = [quota(
         "q",

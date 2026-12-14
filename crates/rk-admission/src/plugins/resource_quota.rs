@@ -380,6 +380,10 @@ pub fn pod_limits(pod: &Pod) -> Result<ResourceList, String> {
 /// `deletionTimestamp + deletionGracePeriodSeconds` (strictly before
 /// `now`), no longer consume compute quota (`count/pods` still counts them
 /// until they leave storage).
+///
+/// F-332: `deletionTimestamp.Add(time.Duration(grace) * time.Second)`
+/// (`pkg/quota/v1/evaluator/core/pods.go:499-505`) wraps like Go, so a
+/// `MaxInt64` grace (`-1s`) is past due at once, as upstream.
 #[must_use]
 pub fn quota_v1_pod(pod: &Pod, now: Time) -> bool {
     if matches!(pod.status.phase.as_str(), "Succeeded" | "Failed") {
@@ -390,10 +394,7 @@ pub fn quota_v1_pod(pod: &Pod, now: Time) -> bool {
         m.deletion_timestamp.as_ref(),
         m.deletion_grace_period_seconds,
     ) {
-        (Some(ts), Some(grace)) => {
-            let deadline = (ts.unix_seconds().saturating_add(grace), ts.nanos());
-            (now.unix_seconds(), now.nanos()) <= deadline
-        }
+        (Some(ts), Some(grace)) => now <= ts.add_go_duration(Time::go_duration_secs(grace)),
         _ => true,
     }
 }
