@@ -2817,6 +2817,7 @@ fn manual_state_at(vip: IpAddr, ports: &[(u16, u16, Protocol)]) -> ProxyState {
                 internal_endpoints: vec![ep],
                 external_endpoints: vec![ep],
                 cluster_endpoints: vec![ep],
+                serving_endpoints: vec![ep],
                 local_ready_ips: BTreeSet::new(),
                 local_endpoint_count: 1,
             },
