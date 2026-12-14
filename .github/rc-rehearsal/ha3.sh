@@ -46,7 +46,9 @@ log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/ha3.log"; }
 # audit2 ledger ids (coordinator 2026-12-14); counted cases without one are [parity]; INFO / *_info lines carry no tag
 declare -A TAG=([adopt_r7_failed_local_cni_cleanup_ready_withheld]="[F-326-D11]" [adopt_r7_degraded_rbac_repaired_ready_withheld]="[F-326-D11]"
   [adopt_r7_withheld_local_node_scheduling_status]="[F-326-D10]" [adopt_r6_relist_empty_node_before_holder_disjoint]="[F-326-D8]"
-  [adopt_r7_foreign_slash25_no_peer_route]="[F-326-D12]" [adopt_r8_noctl_scalar_drift_pod_never_binds_cp]="[F-326-D16]")
+  [adopt_r7_foreign_slash25_no_peer_route]="[F-326-D12]" [adopt_r8_noctl_scalar_drift_pod_never_binds_cp]="[F-326-D17]"
+  [adopt_r8_d16_restart_no_bind_before_kubelet_started]="[F-326-D16]" [adopt_r8_d17_cni_failure_mark_denied_cp_excluded]="[F-326-D17]"
+  [adopt_r8_d15_deleted_cp_block_never_reassigned]="[F-326-D15]")
 case_line() { local t=""; [ "$2" = INFO ] || [ "${1%_info}" != "$1" ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 note() { echo "NOTE $*" | tee -a "$O/cases.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
@@ -1299,7 +1301,151 @@ n["spec"]["podCIDR"] = sys.argv[1]; n.pop("status", None); print(json.dumps(n))'
     r6_ts_stop "$d"; cp "$d/out" "$O/r8d-server.log" 2>/dev/null; rm -rf "${d:?}"
   }
 
-  r7_a; r7_b; r7_c; r8_d16
+  # ----------------------------------------------------------------------------------------------- F-326 r8 (D16/D17/D15)
+  r8_boot() { # <dir> <port> <args...>: start a throwaway server without waiting
+    local d=$1 p=$2; shift 2; mkdir -p "$d/net.d" "$d/cni-bin"
+    "$B/rustkube" server --data-dir "$d/data" --bind-addr "127.0.0.1:$p" "$@" >>"$d/out" 2>&1 & echo $! >"$d/pid"; }
+  r8_cppod() { # <dir> <pod> <node>
+    printf 'apiVersion: v1\nkind: Pod\nmetadata: {name: %s, namespace: default}\nspec:\n  nodeSelector: {kubernetes.io/hostname: %s}\n  containers: [{name: c, image: "%s", command: ["sleep", "3600"]}]\n' "$2" "$3" "$BUSY" | r7_tkc "$1" create -f - 2>&1 | grep -q created; }
+  r8_ks() { grep -cE 'component=kubelet event=started' "$1/out" 2>/dev/null; }   # "kubelet started" lines so far
+  r8_boot1() { # <dir> <port> <cp> <ctl-pod> <args...>: boot 1 (agent on), cp Ready=True, a cp-selecting Pod binds there -> "" or why
+    local d=$1 p=$2 cp=$3 pod=$4 rd="" nb=""; shift 4
+    r6_ts_start "$d" "$p" "$@" --node-name "$cp" || { echo "setup: boot 1 not ready: $(tail -c 200 "$d/out" | tr '\n' ' ')"; return; }
+    for _ in $(seq 1 120); do rd=$(r7_ready "$d" "$cp"); [[ "$rd" == True/* ]] && break; sleep 1; done
+    r8_cppod "$d" "$pod" "$cp" || { echo "setup: could not create $pod"; return; }
+    for _ in $(seq 1 60); do nb=$(r7_tkc "$d" get pod -n default "$pod" -o jsonpath='{.spec.nodeName}' 2>/dev/null); [ -n "$nb" ] && break; sleep 1; done
+    [[ "$rd" == True/* ]] || { echo "setup: $cp never Ready=True on boot 1 ($rd)"; return; }
+    [ "$nb" = "$cp" ] || echo "positive control: $pod bound to '${nb:-nothing}' on boot 1, want $cp"; }
+
+  # adopt_r8_d16_restart_no_bind_before_kubelet_started [F-326-D16]: a --no-controllers server whose cp Node is stored
+  # Ready=True from boot 1 restarts HEALTHY (agent on). A cp-selecting Pod submitted at the first accepted write may bind to
+  # cp only after the "component=kubelet event=started" line (written before the gate opens): sampled every 0.2 s, on the
+  # first bound sample the log is re-read. It must bind within 60 s of that line (the gate opens). INFO NOT_COVERED when the
+  # Pod could only be submitted after the kubelet had started (no window).
+  r8_d16b() {
+    local cn=adopt_r8_d16_restart_no_bind_before_kubelet_started d=/var/tmp/rk-r8e cp=rkx-r8e-cp why t0 tc="" tk="" tb="" ksb="" nb="" now rd2=""
+    local args=(--fake-runtime --no-proxy --no-local-csi --no-controllers --kubelet-port 10450 --cni-conf-dir "$d/net.d" --cni-bin-dir "$d/cni-bin" --pod-network-backend host-gw)
+    rm -rf "${d:?}"; mkdir -m 0700 "$d"
+    why=$(r8_boot1 "$d" 16450 "$cp" r8e-ctl "${args[@]}"); r6_ts_stop "$d"
+    if [ -n "$why" ]; then case_line "$cn" FAIL "$why"; cp "$d/out" "$O/r8e-server.log" 2>/dev/null; rm -rf "${d:?}"; return; fi
+    echo "=== boot 2" >>"$d/out"; local k0; k0=$(r8_ks "$d")
+    t0=$(date +%s.%N); r8_boot "$d" 16450 "${args[@]}" --node-name "$cp"
+    for _ in $(seq 1 900); do
+      now=$(date +%s.%N)
+      [ -z "$tk" ] && [ "$(r8_ks "$d")" -gt "$k0" ] && tk=$now
+      if [ -z "$tc" ] && [ -s "$d/data/admin.kubeconfig" ]; then
+        [ -z "$rd2" ] && rd2=$(r7_ready "$d" "$cp")
+        r8_cppod "$d" r8e-imm "$cp" && { tc=$now; ksb=$([ -n "$tk" ] && echo after || echo before); }; fi
+      if [ -n "$tc" ] && [ -z "$tb" ]; then nb=$(r7_tkc "$d" get pod -n default r8e-imm -o jsonpath='{.spec.nodeName}' 2>/dev/null)
+        if [ "$nb" = "$cp" ]; then tb=$(date +%s.%N); [ -z "$tk" ] && [ "$(r8_ks "$d")" -gt "$k0" ] && tk=$tb; fi; fi
+      [ -n "$tb" ] && break
+      [ -n "$tk" ] && python3 -I -c 'import sys; sys.exit(0 if float(sys.argv[1]) - float(sys.argv[2]) > 60 else 1)' "$now" "$tk" && break
+      kill -0 "$(cat "$d/pid")" 2>/dev/null || break; sleep 0.2; done
+    rel() { [ -n "$1" ] && python3 -I -c 'import sys; print(f"+{float(sys.argv[1]) - float(sys.argv[2]):.1f}s")' "$1" "$t0" || echo never; }
+    local ev; ev="boot 2: cp stored Ready at first write=$rd2; Pod accepted $(rel "$tc") (kubelet $ksb it); kubelet started line seen $(rel "$tk"); bound to cp $(rel "$tb")"
+    why=""
+    if [ -z "$tc" ]; then why="setup: the Pod was never accepted"
+    elif [ "$ksb" = after ]; then case_line "${cn}_info" INFO "[F-326-D16] NOT_COVERED: the Pod was accepted only after the kubelet started (no window): $ev"; why=skip
+    elif [[ "$rd2" != True/* ]]; then case_line "${cn}_info" INFO "[F-326-D16] NOT_COVERED: cp was not stored Ready=True at the first write ($rd2): $ev"; why=skip
+    elif [ -n "$tb" ] && [ -z "$tk" ]; then why="bound to cp BEFORE any kubelet started line"
+    elif [ -n "$tb" ] && python3 -I -c 'import sys; sys.exit(0 if float(sys.argv[1]) < float(sys.argv[2]) else 1)' "$tb" "$tk"; then why="bound to cp before the kubelet started line"
+    elif [ -z "$tb" ]; then why="never bound to cp within 60 s of the kubelet starting (gate never opened?)"; fi
+    { echo "VAL r8e_pod_accepted $(rel "$tc")"; echo "VAL r8e_kubelet_started $(rel "$tk")"; echo "VAL r8e_bound $(rel "$tb")"; } >>"$O/values.txt"
+    if [ -z "$why" ]; then case_line "$cn" PASS "$ev (r8e-server.log)"; elif [ "$why" != skip ]; then case_line "$cn" FAIL "$why :: $ev (r8e-server.log)"; fi
+    r6_ts_stop "$d"; cp "$d/out" "$O/r8e-server.log" 2>/dev/null; rm -rf "${d:?}"
+  }
+
+  # adopt_r8_d17_cni_failure_mark_denied_cp_excluded [F-326-D17]: boot 1 (fake runtime, --no-controllers) leaves cp Ready=True
+  # and installs a ValidatingAdmissionPolicy denying the KubeletWithheld mark on cp (Ready reason KubeletWithheld, the
+  # unreachable taint), proven by a denied probe. Boot 2 runs the Rt kubelet path (--runtime-socket to a missing socket, not
+  # spawned; --cni-bin-dir with stub ptp/host-local/portmap; no --cni-conf-dir) with the owned default conflist path made
+  # a DIRECTORY, so the default CNI write fails and the kubelet is withheld while the mark is denied. A cp-selecting Pod
+  # submitted at the first accepted write must never bind (60 s after /readyz) and /readyz must reach 200.
+  r8_d17() {
+    local cn=adopt_r8_d17_cni_failure_mark_denied_cp_excluded d=/var/tmp/rk-r8f cp=rkx-r8f-cp why pr="" rd="" t0 tc="" tr="" nb="" bound="" cf="" mk=""
+    local a1=(--fake-runtime --no-proxy --no-local-csi --no-controllers --kubelet-port 10451 --cni-conf-dir "$d/net.d" --cni-bin-dir "$d/cni-bin" --pod-network-backend host-gw)
+    local a2=(--runtime-socket "$d/no-rt.sock" --no-proxy --no-local-csi --no-controllers --kubelet-port 10451 --cni-bin-dir "$d/stub-bin" --pod-network-backend host-gw)
+    rm -rf "${d:?}"; mkdir -m 0700 "$d"
+    why=$(r8_boot1 "$d" 16451 "$cp" r8f-ctl "${a1[@]}")
+    if [ -z "$why" ]; then
+      r7_tkc "$d" apply -f - >/dev/null 2>&1 <<EOF || why="setup: could not create the deny policy"
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: {name: rk-r8f-deny-withheld-mark}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - {apiGroups: [""], apiVersions: ["v1"], operations: ["CREATE", "UPDATE"], resources: ["nodes", "nodes/status"]}
+  matchConditions:
+  - {name: cp-only, expression: "object.metadata.name == '$cp'"}
+  validations:
+  - {expression: "!(has(object.status) && has(object.status.conditions) && object.status.conditions.exists(c, c.type == 'Ready' && has(c.reason) && c.reason == 'KubeletWithheld'))", message: "r8 proof: the withheld mark is denied"}
+  - {expression: "!(has(object.spec.taints) && object.spec.taints.exists(t, t.key == 'node.kubernetes.io/unreachable'))", message: "r8 proof: the unreachable taint is denied"}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: rk-r8f-deny-withheld-mark}
+spec: {policyName: rk-r8f-deny-withheld-mark, validationActions: [Deny]}
+EOF
+      for _ in $(seq 1 30); do
+        if pr=$(r7_tkc "$d" patch node "$cp" --type=merge -p '{"spec":{"taints":[{"key":"node.kubernetes.io/unreachable","effect":"NoSchedule"}]}}' 2>&1); then
+          r7_tkc "$d" patch node "$cp" --type=json -p '[{"op":"remove","path":"/spec/taints"}]' >/dev/null 2>&1; pr="ALLOWED"; sleep 1
+        else break; fi; done
+      [ "$pr" = ALLOWED ] && why="setup: the deny policy never took effect (probe taint allowed for 30 s)"
+      sleep 10; rd=$(r7_ready "$d" "$cp")
+    fi
+    r6_ts_stop "$d"
+    if [ -n "$why" ]; then case_line "$cn" FAIL "$why"; cp "$d/out" "$O/r8f-server.log" 2>/dev/null; rm -rf "${d:?}"; return; fi
+    cf="$d/data/cni/net.d/10-rustkube.conflist"; rm -rf "${cf:?}"; mkdir -p "$cf"; mkdir -p "$d/stub-bin"
+    for p in ptp host-local portmap; do printf '#!/bin/sh\nexit 1\n' >"$d/stub-bin/$p"; chmod 0755 "$d/stub-bin/$p"; done
+    echo "=== boot 2 (Rt path, conflist path is a directory, mark denied)" >>"$d/out"
+    t0=$(date +%s); r8_boot "$d" 16451 "${a2[@]}" --node-name "$cp"
+    for _ in $(seq 1 600); do
+      [ -z "$tc" ] && [ -s "$d/data/admin.kubeconfig" ] && r8_cppod "$d" r8f-imm "$cp" && tc=$(( $(date +%s) - t0 ))
+      [ -z "$tr" ] && r7_tkc "$d" get --raw /readyz >/dev/null 2>&1 && tr=$(( $(date +%s) - t0 ))
+      [ -n "$tc" ] && [ -n "$tr" ] && break; kill -0 "$(cat "$d/pid")" 2>/dev/null || break; sleep 0.2; done
+    for _ in $(seq 1 60); do nb=$(r7_tkc "$d" get pod -n default r8f-imm -o jsonpath='{.spec.nodeName}' 2>/dev/null); [ "$nb" = "$cp" ] && { bound="bound to $cp at +$(( $(date +%s) - t0 ))s"; break; }; sleep 1; done
+    local lcf; lcf=$(grep -cE 'event=local_cni_failed' "$d/out"); mk=$(grep -E 'withheld|KubeletWithheld' "$d/out" | tail -2 | tr '\n' ' ' | cut -c1-300)
+    local rd2; rd2=$(r7_ready "$d" "$cp"); local tn; tn=$(r7_taints "$d" "$cp"); local ks; ks=$(grep -c 'component=kubelet event=started' "$d/out")
+    local ev; ev="boot 1 Ready $rd, deny probe: ${pr:0:120}; boot 2: local_cni_failed lines $lcf, kubelet started lines $ks; Pod accepted +${tc:-never}s, /readyz 200 at +${tr:-never}s; r8f-imm ${bound:-never bound in 60 s}; cp Ready=$rd2 taints=[${tn% }]; /etc/cni/net.d: $(ls /etc/cni/net.d 2>/dev/null | tr '\n' ' ' | cut -c1-80); log: ${mk:-none}"
+    if [ "$lcf" = 0 ]; then case_line "${cn}_info" INFO "[F-326-D17] NOT_COVERED: boot 2 never hit the default CNI write failure: $ev"
+    elif [ "$rd2" = Unknown/KubeletWithheld ]; then case_line "${cn}_info" INFO "[F-326-D17] NOT_COVERED: the mark landed despite the policy (denial not exercised): $ev"
+    else why=""; [ -z "$bound" ] || why+=" r8f-imm $bound;"; [ -n "$tr" ] || why+=" /readyz never 200;"
+      [ -z "$why" ] && case_line "$cn" PASS "$ev (r8f-server.log)" || case_line "$cn" FAIL "$why :: $ev (r8f-server.log)"; fi
+    r6_ts_stop "$d"; cp "$d/out" "$O/r8f-server.log" 2>/dev/null; rm -rf "${d:?}"
+  }
+
+  # adopt_r8_d15_deleted_cp_block_never_reassigned [F-326-D15]: a throwaway server (agent on, controllers on) whose cp holds
+  # block B. cp's Node is deleted while its embedded kubelet runs, and 4 new Nodes are created at once; for 60 s (every 2 s)
+  # no Node other than cp may carry B (cp re-created by its kubelet may, and is reported).
+  r8_d15() {
+    local cn=adopt_r8_d15_deleted_cp_block_never_reassigned d=/var/tmp/rk-r8g cp=rkx-r8g-cp b="" why="" hit="" s i snap
+    local args=(--fake-runtime --no-proxy --no-local-csi --kubelet-port 10452 --cni-conf-dir "$d/net.d" --cni-bin-dir "$d/cni-bin" --pod-network-backend host-gw)
+    rm -rf "${d:?}"; mkdir -m 0700 "$d"
+    if ! r6_ts_start "$d" 16452 "${args[@]}" --node-name "$cp"; then case_line "$cn" FAIL "setup: not ready: $(tail -c 200 "$d/out" | tr '\n' ' ')"; r6_ts_stop "$d"; cp "$d/out" "$O/r8g-server.log" 2>/dev/null; rm -rf "${d:?}"; return; fi
+    b=$(r6_twait "$d" "$cp"); sleep 5
+    if [ "$b" = none ]; then case_line "$cn" FAIL "setup: cp never got a block"; r6_ts_stop "$d"; cp "$d/out" "$O/r8g-server.log" 2>/dev/null; rm -rf "${d:?}"; return; fi
+    r6_tcidrs "$d" >"$O/r8g-cidrs-0.txt"
+    r7_tkc "$d" delete node "$cp" --wait=false >/dev/null 2>&1 || why+=" setup: delete of $cp refused;"
+    for i in 1 2 3 4; do printf 'apiVersion: v1\nkind: Node\nmetadata: {name: rkx-r8g-n%s, labels: {kubernetes.io/hostname: rkx-r8g-n%s}}\n' "$i" "$i" | r7_tkc "$d" create -f - >/dev/null 2>&1 || why+=" setup: could not create rkx-r8g-n$i;"; done
+    : >"$O/r8g-cidrs.txt"
+    for s in $(seq 1 30); do snap=$(r6_tcidrs "$d"); printf '== +%ss\n%s\n' "$((s * 2))" "$snap" >>"$O/r8g-cidrs.txt"
+      hit+=$(printf '%s\n' "$snap" | python3 -I -c 'import json, sys
+b = set(json.loads(sys.argv[1])) if sys.argv[1].startswith("[") else {sys.argv[1]}
+for l in sys.stdin:
+    n, _, rest = l.strip().partition("="); s, _, ls = rest.partition("|")
+    got = {s} | (set(json.loads(ls)) if ls.startswith("[") else set())
+    if n and n != sys.argv[2] and got & b: print(f"{n}={rest} ", end="")' "$b" "$cp"); sleep 2; done
+    local fin; fin=$(r6_tcidrs "$d" | tr '\n' ' ')
+    local ev="cp block $b; after deleting cp (kubelet running) + 4 new Nodes, final: $fin (r8g-cidrs.txt)"
+    [ -n "$hit" ] && why+=" another Node carried cp's block: ${hit:0:300};"
+    [ -z "$why" ] && case_line "$cn" PASS "$ev" || case_line "$cn" FAIL "$why :: $ev"
+    r6_ts_stop "$d"; cp "$d/out" "$O/r8g-server.log" 2>/dev/null; rm -rf "${d:?}"
+  }
+  case_line adopt_r8_d13_d14_ambiguous_node_write_info INFO "[F-326-D13/D14] NOT_COVERED: the venue cannot inject a 5xx/timeout on a committed Node write"
+
+  r7_a; r7_b; r7_c; r8_d16; r8_d16b; r8_d17; r8_d15
   until_true 120 all_running "$RK_KC" || true
 fi
 
