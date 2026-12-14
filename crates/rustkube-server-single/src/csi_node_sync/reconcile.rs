@@ -27,9 +27,10 @@ use rk_store_api::KvStore;
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
 
 use super::{
-    BuiltinDriverState, CsiNodeOwner, Desired, SyncError, api_err, csi_node_owner,
+    BuiltinDriverState, CsiNodeOwner, Desired, NodeInfoChange, SyncError, api_err, csi_node_owner,
     ensure_node_owner, is_builtin_driver, new_csi_node, plan_csi_drivers, plan_csi_removals,
-    plan_node, plan_node_removals, published, sync_err, topology_plan, validate_candidate,
+    plan_label_restores, plan_node, plan_node_removals, published, sync_err, topology_plan,
+    validate_candidate,
 };
 use crate::audit::AuditingLoopback;
 use crate::log;
@@ -189,6 +190,9 @@ struct SyncInner<C> {
     /// One pass at a time (the loop's, or a registration's).
     pass: AsyncMutex<()>,
     pending: Mutex<BTreeMap<String, Pending>>,
+    /// R9-B: when each driver's label restore last failed (retried at
+    /// most once per resync).
+    restore_failed: Mutex<BTreeMap<String, Instant>>,
     wake: tokio::sync::Notify,
     timing: Timing,
 }
@@ -205,7 +209,8 @@ struct SyncInner<C> {
 /// event, every event of the `Node`, the end of the watcher's initial scan
 /// and at least every [`RESYNC`]. Hence any state that differs from the
 /// registry, whatever caused it, is repaired within one resync of that
-/// cause, a `Node` change at its watch event: a write of an earlier pass,
+/// cause, a `Node` change at its watch event (the built-in entry also when
+/// the `Node` part of a pass fails, R9-C): a write of an earlier pass,
 /// registration or process that lands late (it carries the
 /// `resourceVersion` it read, so it only lands over an unchanged object,
 /// and is then undone like any drift; F-321 r8: no write is prevented,
@@ -213,7 +218,8 @@ struct SyncInner<C> {
 /// or timed-out pass, a rolled-back or deregistered registration, an admin
 /// edit or deletion. Exceptions, as upstream: topology labels are written
 /// by a driver's registration only, never re-added nor removed by a pass
-/// (F-321-A2-2), and before the initial scan completed no name this
+/// (F-321-A2-2; a changed value of a registered driver's key is restored
+/// best effort, one patch per driver, R9-B), and before the initial scan completed no name this
 /// process never resolved is pruned (D4, [`Desired::prune`]). Every write
 /// is planned from one registry generation and refused once it changed
 /// (D3). Every API call has a deadline ([`CALL_TIMEOUT`]); a hung call
@@ -296,6 +302,7 @@ where
                 builtin: AtomicU8::new(BuiltinDriverState::Unmanaged.to_u8()),
                 pass: AsyncMutex::new(()),
                 pending: Mutex::new(BTreeMap::new()),
+                restore_failed: Mutex::new(BTreeMap::new()),
                 wake: tokio::sync::Notify::new(),
                 timing: Timing {
                     call: CALL_TIMEOUT,
@@ -539,6 +546,63 @@ where
         ))
     }
 
+    /// R9-B: restores changed values of registered drivers' topology labels
+    /// ([`plan_label_restores`]), one `resourceVersion`-guarded patch per
+    /// driver after the generation check (D3). Best effort: a refused or
+    /// failed restore is logged against that driver and retried at most
+    /// once per resync; it never fails the pass nor blocks another driver.
+    /// Returns the `Node` as last seen (a stale generation ends the pass).
+    async fn restore_labels(
+        &self,
+        want: &Desired,
+        mut node: Node,
+        deadline: Instant,
+    ) -> Result<Node, SyncError> {
+        let restores = plan_label_restores(&node.metadata, want);
+        let now = Instant::now();
+        let resync = self.inner.timing.resync;
+        let opts = PatchOptions::default();
+        lock(&self.inner.restore_failed)
+            .retain(|name, at| restores.contains_key(name) && now.duration_since(*at) < resync);
+        for (name, labels) in restores {
+            if lock(&self.inner.restore_failed).contains_key(&name) {
+                continue;
+            }
+            self.check_generation(want)?;
+            let change = NodeInfoChange {
+                labels,
+                node_id_annotation: None,
+            };
+            let body = change.merge_patch(&node.metadata.resource_version);
+            let patch = self.inner.client.patch_status::<Kube<Node>>(
+                &self.inner.ctx,
+                NamespaceScope::Cluster,
+                &self.inner.node,
+                PatchBody::merge_patch(body),
+                &opts,
+            );
+            let failure = match self
+                .call(deadline, "patch Node labels", Box::pin(patch))
+                .await
+            {
+                Ok(Ok(n)) => {
+                    node = n.0;
+                    continue;
+                }
+                // Changed meanwhile: the next pass plans it again.
+                Ok(Err(e)) if e.is_conflict() => {
+                    node = self.require_node(deadline).await?;
+                    continue;
+                }
+                Ok(Err(e)) => api_err("restore topology labels", &e),
+                Err(e) => e,
+            };
+            self.warn_failed(&name, &failure);
+            lock(&self.inner.restore_failed).insert(name, Instant::now());
+        }
+        Ok(node)
+    }
+
     /// Converges the `CSINode` for `phase` alone ([`plan_csi_removals`] or
     /// [`plan_csi_drivers`], [`csi_node_owner`]) from `node` and `csi` as
     /// read in this pass (both re-read after a conflict): each write a
@@ -746,12 +810,19 @@ where
             .map_err(at(CSI_NODE_KEY))?;
         let removed = self.converge_csi_node(want, Phase::Remove, node, csi, deadline);
         let (node, csi) = Box::pin(removed).await.map_err(at(CSI_NODE_KEY))?;
-        let node = Box::pin(self.converge_node(want, Phase::Remove, node, deadline))
-            .await
-            .map_err(at(NODE_KEY))?;
-        let node = Box::pin(self.converge_node(want, Phase::Add, node, deadline))
-            .await
-            .map_err(at(NODE_KEY))?;
+        let node = match Box::pin(self.node_phases(candidate, want, node.clone(), deadline)).await {
+            Ok(node) => node,
+            Err(e) => {
+                // R9-C: the built-in entry depends on local state only; it
+                // is still converged (external entries untouched).
+                let only = want.builtin_only();
+                let added = self.converge_csi_node(&only, Phase::Add, node, csi, deadline);
+                if let Err(ce) = Box::pin(added).await {
+                    out.errors.insert(CSI_NODE_KEY.to_owned(), ce);
+                }
+                return Err((NODE_KEY, e));
+            }
+        };
         // Collisions as the converged `Node` shows them (a conflicting label
         // may have appeared during the phase).
         for (name, e) in topology_plan(&node.metadata, want).1 {
@@ -766,6 +837,23 @@ where
             node
         });
         Ok(())
+    }
+
+    /// The `Node` part of a pass: removals, additions, then (a background
+    /// pass only) the label restores.
+    async fn node_phases(
+        &self,
+        candidate: Option<&Arc<RegisteredCsiDriver>>,
+        want: &Desired,
+        node: Node,
+        deadline: Instant,
+    ) -> Result<Node, SyncError> {
+        let node = Box::pin(self.converge_node(want, Phase::Remove, node, deadline)).await?;
+        let node = Box::pin(self.converge_node(want, Phase::Add, node, deadline)).await?;
+        if candidate.is_some() {
+            return Ok(node);
+        }
+        Box::pin(self.restore_labels(want, node, deadline)).await
     }
 
     /// One reconcile pass (see [`Self::pass_locked`]) after any pass in
