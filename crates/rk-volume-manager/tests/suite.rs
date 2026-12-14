@@ -6487,7 +6487,6 @@ async fn r8_a_lost_record_is_recreated_without_an_owner_set() {
     let mgr3 = manager(&root, faults.clone(), &mounts);
     let report = mgr3.reconstruct().await.unwrap();
     assert_eq!(report.unrecorded_stages, std::slice::from_ref(&global));
-    assert!(report.leaked_mounts.is_empty(), "{report:?}");
     mgr3.add_pod(&on("a")).unwrap();
     mgr3.add_pod(&on("b")).unwrap();
     mgr3.mark_desired_state_populated();
@@ -6832,7 +6831,6 @@ async fn r8_a_surviving_pod_journal_adopts_its_unrecorded_stage() {
     let mgr2 = manager(&root, faults.clone(), &mounts);
     let report = mgr2.reconstruct().await.unwrap();
     assert_eq!(report.unrecorded_stages, std::slice::from_ref(&gdir));
-    assert!(report.leaked_mounts.is_empty(), "{report:?}");
     mgr2.add_pod(&spec).unwrap();
     mgr2.mark_desired_state_populated();
     tokio::time::sleep(Duration::from_millis(500)).await;

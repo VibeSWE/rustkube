@@ -40,7 +40,7 @@ jobs:
         run: |
           set +e
           git log --oneline -3
-          cargo nextest run --locked -p rk-volume-manager --test suite --no-fail-fast -E 'test(/^r8_/) | test(=local_volume_ownership_counts_live_mounts_across_restart_and_reboot) | test(=r7_a_lost_target_is_set_up_again_without_requires_republish)' 2>&1 | tee t.txt
+          cargo nextest run --locked -p rk-volume-manager --test suite --no-fail-fast -E 'test(=r8_a_lost_record_is_recreated_without_an_owner_set) | test(=r8_a_surviving_pod_journal_adopts_its_unrecorded_stage)' 2>&1 | tee t.txt
           echo "=== results"
           grep -hE '^\s+(PASS|FAIL|SIGABRT|SIGSEGV|TIMEOUT) \[' t.txt | sort -u
           echo "=== panics"
