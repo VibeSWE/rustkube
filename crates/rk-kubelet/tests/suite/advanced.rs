@@ -1817,9 +1817,18 @@ async fn finding_17_kubelet_restart_after_teardown_does_not_resurrect_evicted_po
     ready(&h, "victim").await;
     stats.set_usage("victim", 500 * MI);
 
-    // Block the first write_status(true) attempt (MAX_STATUS_RETRIES = 5) so
-    // containers are torn down while the API pod still says Running.
-    for _ in 0..rk_kubelet::status::MAX_STATUS_RETRIES {
+    // Every `pods/status` write fails, so containers are torn down while the
+    // API pod still says Running (F-330 r3: the status publisher retries
+    // them in the background; the worker never waits for it).
+    let status_writes = |h: &Harness| {
+        h.api
+            .calls()
+            .iter()
+            .filter(|c| c.verb == rk_kubelet::fake::FakeVerb::UpdateStatus && c.resource == "pods")
+            .count()
+    };
+    let before = status_writes(&h);
+    for _ in 0..1_000 {
         h.api.inject_fault(
             rk_kubelet::fake::FakeVerb::UpdateStatus,
             "pods",
@@ -1832,9 +1841,9 @@ async fn finding_17_kubelet_restart_after_teardown_does_not_resurrect_evicted_po
         h.ops_matching("stop app#0").len() == 1
     })
     .await;
-    // Wait until the 5 UpdateStatus retries have been consumed (API still Running).
-    wait_until("status retries failed", Duration::from_secs(10), || {
-        h.has_event("FailedSync", "boom")
+    // Wait until several status writes failed (API still Running).
+    wait_until("status writes failed", Duration::from_secs(60), || {
+        status_writes(&h) >= before + rk_kubelet::status::MAX_STATUS_RETRIES
     })
     .await;
     assert_eq!(
@@ -1844,6 +1853,7 @@ async fn finding_17_kubelet_restart_after_teardown_does_not_resurrect_evicted_po
     );
 
     // Restart kubelet with healthy memory and no remaining status faults.
+    h.api.clear_faults();
     h.restart_kubelet().await;
     tokio::time::sleep(Duration::from_secs(30)).await;
     assert_eq!(
