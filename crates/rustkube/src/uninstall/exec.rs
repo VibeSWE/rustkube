@@ -263,14 +263,8 @@ pub fn remove_logind_dropin(handles: &Handles, f: &Path, bus: &Path) -> Result<(
         return Ok(());
     };
     match scan::dropin_in(dir.as_fd(), name) {
-        LogindDropin::Ours => {}
+        LogindDropin::Ours | LogindDropin::Foreign => {}
         LogindDropin::Absent => return Ok(()),
-        LogindDropin::Foreign => {
-            return Err(format!(
-                "{} is no longer RustKube's logind drop-in: left alone",
-                f.display()
-            ));
-        }
         LogindDropin::Unreadable(e) => {
             return Err(format!("read {}: {e}: left alone", f.display()));
         }
