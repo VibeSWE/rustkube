@@ -82,6 +82,16 @@ pub const VOTER_PIN_ROOT: &str = rk_proxy::rk_proxy_ebpf::desired::DEFAULT_PIN_R
 /// there).
 pub const VOTER_CGROUP_PARENT: &str = rustkube_server_single::config::DEFAULT_RT_CGROUP_PARENT;
 
+/// The voter's CNI result journals (`<data>/cni`, and the kubelet adapter's
+/// `<data>/cni/results`): uninstall reads them for its CNI `DEL`s.
+pub const VOTER_CNI_DIRS: [&str; 2] = [VOTER_CNI_DIR, VOTER_CNI_RESULTS_DIR];
+/// The agent's CNI result journals, as [`VOTER_CNI_DIRS`].
+pub const AGENT_CNI_DIRS: [&str; 2] = [AGENT_CNI_DIR, AGENT_CNI_RESULTS_DIR];
+const VOTER_CNI_DIR: &str = "/var/lib/rustkube/cni";
+const VOTER_CNI_RESULTS_DIR: &str = "/var/lib/rustkube/cni/results";
+const AGENT_CNI_DIR: &str = "/var/lib/rustkube-agent/cni";
+const AGENT_CNI_RESULTS_DIR: &str = "/var/lib/rustkube-agent/cni/results";
+
 /// How a path of [`RENDERED_PATHS`] is checked (D2, S4).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PathKind {
@@ -103,8 +113,11 @@ pub enum PathKind {
 /// with its env file, bootstrap kubeconfig, CA and join token, run dir and
 /// runtime socket; the agent's CNI configuration and plugin dirs (its
 /// defaults, D1). install-service and uninstall check them
-/// ([`rendered_path_problems`]).
-pub const RENDERED_PATHS: [(&str, PathKind); 22] = [
+/// ([`rendered_path_problems`]). R6-3 / R6-4: also every path uninstall
+/// reads or acts on there: both roles' CNI result journals and both
+/// cgroup parents (neither may be a mount point; the cgroup2 mount at
+/// `/sys/fs/cgroup` itself is fine).
+pub const RENDERED_PATHS: [(&str, PathKind); 28] = [
     (VOTER_DATA_DIR, PathKind::Dir),
     (VOTER_PKI_DIR, PathKind::Dir),
     (VOTER_STORE_DIR, PathKind::Dir),
@@ -125,6 +138,12 @@ pub const RENDERED_PATHS: [(&str, PathKind); 22] = [
     (JOIN_TOKEN_FILE, PathKind::File),
     (AGENT_RUN_DIR, PathKind::Dir),
     (AGENT_RUNTIME_SOCKET, PathKind::File),
+    (VOTER_CNI_DIR, PathKind::Dir),
+    (VOTER_CNI_RESULTS_DIR, PathKind::Dir),
+    (AGENT_CNI_DIR, PathKind::Dir),
+    (AGENT_CNI_RESULTS_DIR, PathKind::Dir),
+    (VOTER_CGROUP_PARENT, PathKind::Dir),
+    (AGENT_CGROUP_PARENT, PathKind::Dir),
     ("/etc/cni/net.d", PathKind::Outside),
     ("/opt/cni/bin", PathKind::Outside),
 ];
@@ -721,6 +740,15 @@ fn path_problem(
         ));
     }
     inside_problem(path, kind == PathKind::Dir, probe, mounts).map(|w| (path.to_path_buf(), w))
+}
+
+/// R6-3 / R6-4: what is wrong with the directory `path` before uninstall
+/// reads or acts on it, if anything: a symlink at or above it, not a
+/// directory, or a mount point (a bind mount or another filesystem;
+/// `mounts` is the mount table). `None` when it is fine or absent.
+#[must_use]
+pub fn dir_problem(path: &Path, probe: &dyn Probe, mounts: &[Mount]) -> Option<String> {
+    inside_problem(path, true, probe, mounts)
 }
 
 /// What is wrong with `path` at or below a role root (a directory when

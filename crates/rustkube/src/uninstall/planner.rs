@@ -277,6 +277,11 @@ pub struct Layout {
     /// defaults (nothing from configuration), and an unsafe one is skipped
     /// ([`crate::uninstall::skip_unsafe_targets`]).
     pub fixed_layout: bool,
+    /// R6-3 / R6-4: paths found unsafe before the scan (a symlink, mount or
+    /// alias; with why): the scan reads no CNI journal and walks no cgroup
+    /// at, above or below one, and no step acts on one
+    /// ([`crate::uninstall::skip_unsafe_targets`]).
+    pub unsafe_paths: Vec<(PathBuf, String)>,
 }
 
 /// The role that stays installed when `--role` removes the other one, as
@@ -384,6 +389,7 @@ impl Layout {
             keep_overlay_device: false,
             protect_roots: Vec::new(),
             fixed_layout: false,
+            unsafe_paths: Vec::new(),
         }
     }
 
