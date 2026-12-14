@@ -70,6 +70,21 @@
 //!   new registration, whatever the arrival order.
 //! * RC16FC-06-C: a restart republishes with the current Secret;
 //!   `requiresRepublish` also republishes on every later refresh.
+//!
+//! audit2 round 5 (per-target independence; nothing that pins or reserves
+//! a stage is released before its own unstage and cleanup succeed):
+//!
+//! * RC16FC-05-D: a stage only departed pods pin (crash after the last
+//!   unpublish, or after the stage before the publication) is unstaged by
+//!   the background recovery with no caller; a failing unstage keeps it
+//!   staged, in `volumesInUse` and reserved across restarts.
+//! * RC16FC-02-C: a partial teardown releases only the reservation whose
+//!   volume it finished, whatever the arrival order afterwards.
+//! * RC16FC-06-C: every publish attempt resolves the current
+//!   `VolumeAttachment`: a detached one holds (mount kept), new metadata
+//!   is used, both `requiresRepublish` settings.
+//! * RC16FC-06-D: an existing publication is refreshed while another claim
+//!   of its pod waits, before and after a restart.
 
 use super::*;
 use std::os::unix::fs::MetadataExt as _;
@@ -84,10 +99,13 @@ use rk_api_core::{
 use rk_api_storage::{CSIDriver, CSIDriverSpec};
 use rk_controller_manager::Kube;
 use rk_csi_node::Code;
-use rk_csi_node::csi::{NODE_PUBLISH_VOLUME, NODE_STAGE_VOLUME, NodeRpcType};
+use rk_csi_node::csi::{
+    NODE_PUBLISH_VOLUME, NODE_STAGE_VOLUME, NODE_UNPUBLISH_VOLUME, NODE_UNSTAGE_VOLUME, NodeRpcType,
+};
 use rk_csi_node::mock::{
     GrpcServerHandle, MockCsiConfig, MockCsiDriver, MockRegistrar, MountEvent, MountMirror,
 };
+use rk_kubelet::api::VolumeAttachmentObj;
 use rk_kubelet::downward::PodRuntimeFacts;
 use rk_kubelet::volumes::{
     ClaimSource, CsiVolume, CsiVolumeHost, HostVolumeManager, PodVolumes, VolumeManager,
@@ -2378,6 +2396,623 @@ async fn csi_bridge_republishes_with_rotated_secrets_across_a_restart() {
         assert_eq!(applied(mock, claim), (1, 1), "{claim}: torn down");
         Bridge::unpublish_direct(&csi2, uid).await;
     }
+    csi2.shutdown();
+    drop(rpb);
+    b.stop().await;
+}
+
+/// The kubelet's plan of `pod`'s claim volume `name`.
+async fn planned_volume(b: &Bridge, pod: &Pod, name: &str) -> CsiVolume {
+    let plans =
+        plan_volumes(pod, &b.sources(pod).await, &PodRuntimeFacts::default()).expect("planned");
+    match plans.into_iter().find(|p| p.name == name).map(|p| p.kind) {
+        Some(rk_kubelet::volumes::VolumeKind::Csi(v)) => *v,
+        other => panic!("a CSI volume {name}: {other:?}"),
+    }
+}
+
+/// [`pod`] also mounting claim `claim` as volume `volume`.
+fn with_claim(mut pod: Pod, volume: &str, claim: &str) -> Pod {
+    pod.spec.volumes.push(Volume {
+        name: volume.to_owned(),
+        volume_source: VolumeSource {
+            persistent_volume_claim: Some(Box::new(PersistentVolumeClaimVolumeSource {
+                claim_name: claim.to_owned(),
+                read_only: false,
+            })),
+            ..VolumeSource::default()
+        },
+    });
+    pod.spec.containers.as_mut().unwrap()[0]
+        .volume_mounts
+        .push(VolumeMount {
+            name: volume.to_owned(),
+            mount_path: format!("/{volume}"),
+            ..VolumeMount::default()
+        });
+    pod
+}
+
+/// Creates `CSIDriver/<name>` (`fsGroupPolicy: File`).
+async fn create_csi_driver(b: &Bridge, name: &str, attach: bool, republish: bool) {
+    let d = Kube::new(CSIDriver {
+        metadata: ObjectMeta {
+            name: name.to_owned(),
+            ..ObjectMeta::default()
+        },
+        spec: CSIDriverSpec {
+            attach_required: Some(attach),
+            fs_group_policy: Some("File".to_owned()),
+            requires_republish: Some(republish),
+            ..CSIDriverSpec::default()
+        },
+        ..CSIDriver::default()
+    });
+    Box::pin(
+        b.remote
+            .create_typed(&admin(), &d, &CreateOptions::default()),
+    )
+    .await
+    .expect("create CSIDriver");
+}
+
+/// [`Bridge::publish_direct`] of several volumes of pod `uid`.
+async fn publish_all(
+    host: &Arc<NodeCsi>,
+    uid: &str,
+    volumes: &[(&str, &CsiVolume)],
+) -> Result<(), String> {
+    let (host, uid) = (Arc::clone(host), uid.to_owned());
+    let owned: Vec<(String, CsiVolume)> = volumes
+        .iter()
+        .map(|(n, v)| ((*n).to_owned(), (*v).clone()))
+        .collect();
+    tokio::task::spawn_blocking(move || {
+        let refs: Vec<(&str, &CsiVolume)> = owned.iter().map(|(n, v)| (n.as_str(), v)).collect();
+        host.publish(&uid, &refs)
+            .map(drop)
+            .map_err(|e| e.to_string())
+    })
+    .await
+    .unwrap()
+}
+
+/// [`Bridge::unpublish_direct`] in the background (its result ignored:
+/// a held teardown fails after the operation timeout).
+fn unpublish_in_background(host: &Arc<NodeCsi>, uid: &str) -> tokio::task::JoinHandle<()> {
+    let (host, uid) = (Arc::clone(host), uid.to_owned());
+    tokio::task::spawn_blocking(move || drop(host.unpublish(&uid)))
+}
+
+/// `true` when `host` reports `driver` / `handle` in `volumesInUse`.
+fn in_use(host: &NodeCsi, driver: &str, handle: &str) -> bool {
+    let unique = format!("kubernetes.io/csi/{driver}^{handle}");
+    host.volumes_in_use().contains(&unique)
+}
+
+/// `method` calls `mock` received on `volume_id`.
+fn called(mock: &MockCsiDriver, method: &str, volume_id: &str) -> usize {
+    mock.calls()
+        .iter()
+        .filter(|c| c.method.ends_with(method) && c.volume_id == volume_id)
+        .count()
+}
+
+/// Repeats `f` until it succeeds (the held target's back-off may run
+/// beyond [`WAIT`]).
+async fn until_ok<F, Fut>(what: &str, mut f: F)
+where
+    F: FnMut() -> Fut,
+    Fut: core::future::Future<Output = Result<(), String>>,
+{
+    let deadline = Instant::now() + Duration::from_secs(150);
+    loop {
+        match f().await {
+            Ok(()) => return,
+            Err(e) => assert!(Instant::now() < deadline, "{what}: {e}"),
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
+}
+
+/// rc17 audit2 r5 RC16FC-05-D: a stage only departed pods pin is unstaged
+/// without any caller, and nothing that pins it is released before that
+/// unstage and its cleanup succeed. Two crash boundaries, both with the pod
+/// deleted from the API before the restart: (1) after the last target was
+/// unpublished, while its unstage keeps failing; (2) after the stage,
+/// before the publication (its pod journal never written). After the
+/// restart the background recovery unstages (2) right away; (1) keeps
+/// failing, so it stays staged, in `volumesInUse` and reserved (a different
+/// PV of its handle is refused), across a further restart, until the
+/// unstage succeeds: then it leaves `volumesInUse` and the other PV may
+/// use the handle. No call ever names a departed pod again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_unstages_a_stage_only_departed_pods_pin_without_any_caller() {
+    let b = Box::pin(Bridge::start()).await;
+    for (claim, pv, handle) in [
+        ("u1", "pv-u1", "h-u1"),
+        ("u2", "pv-u2", "h-u2"),
+        ("u1x", "pv-u1x", "h-u1"),
+    ] {
+        b.bind(claim, pv, REC, handle, |_| {}).await;
+    }
+    let pa = b.create_pod(pod("dep1-a", NODE, "u1", false)).await;
+    let pb = b.create_pod(pod("dep2-b", NODE, "u2", false)).await;
+    let pc = b.create_pod(pod("dep1-c", NODE, "u1x", false)).await;
+    let (ua, ub, uc) = (
+        pa.metadata.uid.clone(),
+        pb.metadata.uid.clone(),
+        pc.metadata.uid.clone(),
+    );
+    let (ca, cb, cc) = (
+        b.planned_csi(&pa).await,
+        b.planned_csi(&pb).await,
+        b.planned_csi(&pc).await,
+    );
+    let mock = &b.rec.mock;
+    // (1) unpublished, the unstage refused.
+    Bridge::publish_direct(&b.node_csi, &ua, &ca).await.unwrap();
+    for _ in 0..100_000 {
+        mock.inject_for_volume(
+            NODE_UNSTAGE_VOLUME,
+            "h-u1",
+            rk_csi_node::mock::Fault::Fail(Code::Internal, "unstage refused".to_owned()),
+        );
+    }
+    let held = unpublish_in_background(&b.node_csi, &ua);
+    eventually("a unpublished, its unstage refused", || async {
+        (calls_for(mock, "NodeUnpublishVolume", &ua) == 1
+            && called(mock, "NodeUnstageVolume", "h-u1") >= 1)
+            .then_some(())
+    })
+    .await;
+    held.await.unwrap();
+    assert_eq!(applied(mock, "h-u1"), (1, 0));
+    // (2) staged, the publication refused.
+    for _ in 0..100_000 {
+        mock.inject_for_volume(
+            NODE_PUBLISH_VOLUME,
+            "h-u2",
+            rk_csi_node::mock::Fault::Fail(Code::Internal, "publish refused".to_owned()),
+        );
+    }
+    let err = Bridge::publish_direct(&b.node_csi, &ub, &cb)
+        .await
+        .expect_err("a refused publication");
+    assert!(!err.is_empty());
+    assert_eq!(applied(mock, "h-u2"), (1, 0));
+    delete_pod_now(&b, "dep1-a").await;
+    delete_pod_now(&b, "dep2-b").await;
+    b.node_csi.shutdown();
+    // The crash came before b's pod journal was written.
+    for f in walk_files(&csi_root(&b.data.join("kubelet"))) {
+        if f.ends_with("vol_data.json") && f.to_string_lossy().contains(ub.as_str()) {
+            std::fs::remove_dir_all(f.parent().unwrap()).unwrap();
+        }
+    }
+    let pod_calls = |m: &MockCsiDriver| {
+        m.calls()
+            .iter()
+            .filter(|c| c.path.contains(ua.as_str()) || c.path.contains(ub.as_str()))
+            .count()
+    };
+    let departed_calls = pod_calls(mock);
+
+    let restart = |csi: &Arc<NodeCsi>| {
+        csi.shutdown();
+        Arc::new(start_node_csi(
+            &b.handle,
+            &b.data,
+            csi.driver().clone(),
+            &b.mounts,
+        ))
+    };
+    let csi2 = restart(&b.node_csi);
+    // No publish, no teardown call: the recovery task alone.
+    eventually("b's stage unstaged", || async {
+        (applied(mock, "h-u2") == (0, 0) && !in_use(&csi2, REC, "h-u2")).then_some(())
+    })
+    .await;
+    let failed = called(mock, "NodeUnstageVolume", "h-u1");
+    eventually("a's stage retried", || async {
+        (called(mock, "NodeUnstageVolume", "h-u1") > failed).then_some(())
+    })
+    .await;
+    assert_eq!(applied(mock, "h-u1"), (1, 0), "a's stage left");
+    assert!(in_use(&csi2, REC, "h-u1"), "volumesInUse cleared early");
+    let err = Bridge::publish_direct(&csi2, &uc, &cc)
+        .await
+        .expect_err("a different PV of a pinned stage was published");
+    assert!(err.contains("in use"), "{err}");
+
+    // A restart while the unstage still fails changes nothing.
+    let csi3 = restart(&csi2);
+    let failed = called(mock, "NodeUnstageVolume", "h-u1");
+    eventually("a's stage retried after the restart", || async {
+        (called(mock, "NodeUnstageVolume", "h-u1") > failed).then_some(())
+    })
+    .await;
+    assert_eq!(applied(mock, "h-u1"), (1, 0), "a's stage left");
+    assert!(in_use(&csi3, REC, "h-u1"), "volumesInUse cleared early");
+    let err = Bridge::publish_direct(&csi3, &uc, &cc)
+        .await
+        .expect_err("a different PV of a pinned stage was published");
+    assert!(err.contains("in use"), "{err}");
+
+    mock.clear_faults();
+    let deadline = Instant::now() + Duration::from_secs(150);
+    while applied(mock, "h-u1") != (0, 0) {
+        assert!(in_use(&csi3, REC, "h-u1"), "volumesInUse cleared early");
+        assert!(Instant::now() < deadline, "a's stage never unstaged");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    eventually("a's stage out of volumesInUse", || async {
+        (!in_use(&csi3, REC, "h-u1")).then_some(())
+    })
+    .await;
+    until_ok("the other PV, once the stage is gone", || {
+        let (csi3, uc, cc) = (Arc::clone(&csi3), uc.clone(), cc.clone());
+        async move { Bridge::publish_direct(&csi3, &uc, &cc).await.map(drop) }
+    })
+    .await;
+    assert_eq!(pod_calls(mock), departed_calls, "a call for a departed pod");
+    assert_eq!(mock.call_count(NODE_UNPUBLISH_VOLUME), 1);
+    Bridge::unpublish_direct(&csi3, &uc).await;
+    assert_eq!(applied(mock, "h-u1"), (0, 0));
+    csi3.shutdown();
+    b.stop().await;
+}
+
+/// rc17 audit2 r5 RC16FC-02-C: reservations are per volume and pod. Pod A
+/// uses X and Y; its desired set drops X, whose unstage then keeps
+/// failing; A is deleted from the API; the server restarts. A is departed
+/// for X only (it still holds Y's publication). Reverse arrival: pods
+/// naming X and Y through other PVs come first: both are refused; X's
+/// reservation goes only once X is unstaged (its new PV is then
+/// accepted), Y's only once A's own teardown of Y succeeded.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_releases_only_the_reservation_a_partial_teardown_finished() {
+    let b = Box::pin(Bridge::start()).await;
+    for (claim, pv, handle) in [
+        ("px", "pv-px", "hx"),
+        ("py", "pv-py", "hy"),
+        ("px2", "pv-px2", "hx"),
+        ("py2", "pv-py2", "hy"),
+    ] {
+        b.bind(claim, pv, REC, handle, |_| {}).await;
+    }
+    let pa = b
+        .create_pod(with_claim(pod("part-a", NODE, "px", false), "y", "py"))
+        .await;
+    let pbx = b.create_pod(pod("part-bx", NODE, "px2", false)).await;
+    let pby = b.create_pod(pod("part-by", NODE, "py2", false)).await;
+    let ua = pa.metadata.uid.clone();
+    let (cx, cy) = (
+        planned_volume(&b, &pa, "data").await,
+        planned_volume(&b, &pa, "y").await,
+    );
+    let (cbx, cby) = (b.planned_csi(&pbx).await, b.planned_csi(&pby).await);
+    let mock = &b.rec.mock;
+    publish_all(&b.node_csi, &ua, &[("data", &cx), ("y", &cy)])
+        .await
+        .unwrap();
+    for _ in 0..100_000 {
+        mock.inject_for_volume(
+            NODE_UNSTAGE_VOLUME,
+            "hx",
+            rk_csi_node::mock::Fault::Fail(Code::Internal, "unstage refused".to_owned()),
+        );
+    }
+    // A keeps Y only: X is unpublished, its unstage refused.
+    publish_all(&b.node_csi, &ua, &[("y", &cy)]).await.unwrap();
+    eventually("x unpublished, its unstage refused", || async {
+        (called(mock, "NodeUnpublishVolume", "hx") == 1
+            && called(mock, "NodeUnstageVolume", "hx") >= 1)
+            .then_some(())
+    })
+    .await;
+    assert_eq!(applied(mock, "hx"), (1, 0));
+    assert_eq!(applied(mock, "hy"), (1, 1));
+    delete_pod_now(&b, "part-a").await;
+
+    let csi2 = b.restart_node_csi(REC).await;
+    let failed = called(mock, "NodeUnstageVolume", "hx");
+    for (uid, csi, what) in [
+        (&pby.metadata.uid, &cby, "Y while A still holds it"),
+        (&pbx.metadata.uid, &cbx, "X while its stage is left"),
+    ] {
+        let err = Bridge::publish_direct(&csi2, uid, csi)
+            .await
+            .expect_err(what);
+        assert!(err.contains("in use"), "{what}: {err}");
+    }
+    eventually("x's unstage retried", || async {
+        (called(mock, "NodeUnstageVolume", "hx") > failed).then_some(())
+    })
+    .await;
+    assert_eq!(applied(mock, "hx"), (1, 0), "x's stage left");
+    mock.clear_faults();
+    until_ok("X's other PV once X is unstaged", || {
+        let (csi2, u, c) = (Arc::clone(&csi2), pbx.metadata.uid.clone(), cbx.clone());
+        async move { Bridge::publish_direct(&csi2, &u, &c).await.map(drop) }
+    })
+    .await;
+    let err = Bridge::publish_direct(&csi2, &pby.metadata.uid, &cby)
+        .await
+        .expect_err("Y's reservation released with X's");
+    assert!(err.contains("in use"), "{err}");
+    assert_eq!(applied(mock, "hy"), (1, 1), "A's Y publication torn down");
+    // A's own teardown of Y (the kubelet's orphan sweep) releases Y.
+    Bridge::unpublish_direct(&csi2, &ua).await;
+    Bridge::publish_direct(&csi2, &pby.metadata.uid, &cby)
+        .await
+        .expect("Y's other PV once A released Y");
+    for u in [&pbx.metadata.uid, &pby.metadata.uid] {
+        Bridge::unpublish_direct(&csi2, u).await;
+    }
+    assert_eq!(applied(mock, "hx"), (0, 0));
+    assert_eq!(applied(mock, "hy"), (0, 0));
+    csi2.shutdown();
+    b.stop().await;
+}
+
+/// `CSIDriver` with `attachRequired` and `requiresRepublish`.
+const ATT_ON: &str = "att-on.csi.example.com";
+/// `CSIDriver` with `attachRequired` only.
+const ATT_OFF: &str = "att-off.csi.example.com";
+
+/// Sets `VolumeAttachment/<name>`'s status (`attachmentMetadata`
+/// `gen=<generation>`).
+async fn set_attachment(b: &Bridge, name: &str, attached: bool, generation: &str) {
+    for _ in 0..100 {
+        let got = Box::pin(b.remote.get_typed::<VolumeAttachmentObj>(
+            &admin(),
+            NamespaceScope::Cluster,
+            name,
+            &GetOptions::default(),
+        ))
+        .await;
+        if let Ok(mut va) = got {
+            va.0.status.attached = attached;
+            va.0.status.attachment_metadata =
+                Some(BTreeMap::from([("gen".to_owned(), generation.to_owned())]));
+            let put = Box::pin(
+                b.remote
+                    .update_status(&admin(), &va, &UpdateOptions::default()),
+            )
+            .await;
+            if put.is_ok() {
+                return;
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    panic!("could not set volumeattachment {name}");
+}
+
+/// The `gen` publish context of `mock`'s `NodePublishVolume` requests on
+/// `handle`.
+fn publish_gens(mock: &MockCsiDriver, handle: &str) -> Vec<String> {
+    mock.publish_requests()
+        .iter()
+        .filter(|r| r.volume_id == handle)
+        .map(|r| r.publish_context.get("gen").cloned().unwrap_or_default())
+        .collect()
+}
+
+/// rc17 audit2 r5 RC16FC-06-C: for a driver that requires attachment,
+/// every publish attempt resolves the CURRENT `VolumeAttachment` (upstream
+/// `csiMountMgr.SetUpAt`): a recovered publication retried after a
+/// restart carries the current `attachmentMetadata`, never the plan's;
+/// a detached attachment holds the attempts (no RPC, the mount kept); a
+/// reattached one with new metadata is used. Both `requiresRepublish`
+/// settings; nothing is ever unpublished or unstaged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_republish_resolves_the_current_attachment_every_attempt() {
+    let b = Box::pin(Bridge::start()).await;
+    create_csi_driver(&b, ATT_ON, true, true).await;
+    create_csi_driver(&b, ATT_OFF, true, false).await;
+    let on = b.install(ATT_ON, &[]).await;
+    let off = b.install(ATT_OFF, &[]).await;
+    let mut cases = Vec::new();
+    for (driver, claim, plugin) in [(ATT_ON, "att-on", &on), (ATT_OFF, "att-off", &off)] {
+        b.bind(claim, &format!("pv-{claim}"), driver, claim, |_| {})
+            .await;
+        let p = b
+            .create_pod(pod(&format!("{claim}-app"), NODE, claim, false))
+            .await;
+        let va = rk_volume_binding::volume_attachment_name(claim, driver, NODE);
+        set_attachment(&b, &va, true, "1").await;
+        let csi = b.planned_csi(&p).await;
+        assert_eq!(
+            csi.publish_context.get("gen").map(String::as_str),
+            Some("1")
+        );
+        Bridge::publish_direct(&b.node_csi, &p.metadata.uid, &csi)
+            .await
+            .unwrap();
+        cases.push((claim, plugin, va, p.metadata.uid.clone(), csi));
+    }
+    let before: Vec<usize> = cases
+        .iter()
+        .map(|(claim, plugin, ..)| publish_gens(&plugin.mock, claim).len())
+        .collect();
+    for (_, plugin, va, ..) in &cases {
+        set_attachment(&b, va, true, "2").await;
+        plugin.mock.fail_next(
+            NODE_PUBLISH_VOLUME,
+            Code::Unavailable,
+            "driver busy",
+            100_000,
+        );
+    }
+    let csi2 = b.restart_node_csi(ATT_ON).await;
+    // The kubelet re-adds each pod with its plan from before the restart.
+    let pending: Vec<_> = cases
+        .iter()
+        .map(|(_, _, _, uid, csi)| {
+            let (h, u, c) = (Arc::clone(&csi2), uid.clone(), csi.clone());
+            tokio::spawn(async move { drop(Bridge::publish_direct(&h, &u, &c).await) })
+        })
+        .collect();
+    for (claim, plugin, ..) in &cases {
+        eventually("a retry with the current attachment", || async {
+            publish_gens(&plugin.mock, claim)
+                .iter()
+                .any(|g| g == "2")
+                .then_some(())
+        })
+        .await;
+    }
+    for (_, _, va, ..) in &cases {
+        set_attachment(&b, va, false, "2").await;
+    }
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    let detached: Vec<usize> = cases
+        .iter()
+        .map(|(claim, plugin, ..)| publish_gens(&plugin.mock, claim).len())
+        .collect();
+    tokio::time::sleep(Duration::from_secs(4)).await;
+    for ((claim, plugin, ..), n) in cases.iter().zip(&detached) {
+        assert_eq!(
+            publish_gens(&plugin.mock, claim).len(),
+            *n,
+            "{claim}: published while detached"
+        );
+        assert_eq!(applied(&plugin.mock, claim), (1, 1), "{claim}: mount lost");
+    }
+    for (_, plugin, va, ..) in &cases {
+        set_attachment(&b, va, true, "3").await;
+        plugin.mock.clear_faults();
+    }
+    for ((claim, plugin, _, uid, csi), n0) in cases.iter().zip(&before) {
+        until_ok("republished once reattached", || {
+            let (h, u, c) = (Arc::clone(&csi2), uid.clone(), csi.clone());
+            async move { Bridge::publish_direct(&h, &u, &c).await.map(drop) }
+        })
+        .await;
+        let gens = publish_gens(&plugin.mock, claim);
+        assert_eq!(
+            gens.last().map(String::as_str),
+            Some("3"),
+            "{claim}: {gens:?}"
+        );
+        let after = gens.get(*n0..).unwrap_or_default();
+        assert!(
+            after.iter().all(|g| g != "1"),
+            "{claim}: a stale publish context after the restart: {gens:?}"
+        );
+        assert_eq!(applied(&plugin.mock, claim), (1, 1), "{claim}: torn down");
+        assert_eq!(
+            plugin
+                .mock
+                .call_count(rk_csi_node::csi::NODE_UNPUBLISH_VOLUME)
+                + plugin
+                    .mock
+                    .call_count(rk_csi_node::csi::NODE_UNSTAGE_VOLUME),
+            0,
+            "{claim}: unpublished or unstaged"
+        );
+    }
+    for p in pending {
+        p.await.unwrap();
+    }
+    for (_, _, _, uid, _) in &cases {
+        Bridge::unpublish_direct(&csi2, uid).await;
+    }
+    csi2.shutdown();
+    drop((on, off));
+    b.stop().await;
+}
+
+/// [`CsiVolumeHost::refresh`] of pod `uid`'s `volumes` through `host`.
+async fn refresh(host: &Arc<NodeCsi>, uid: &str, volumes: &[(&str, &CsiVolume)]) {
+    let (host, uid) = (Arc::clone(host), uid.to_owned());
+    let owned: Vec<(String, CsiVolume)> = volumes
+        .iter()
+        .map(|(n, v)| ((*n).to_owned(), (*v).clone()))
+        .collect();
+    tokio::task::spawn_blocking(move || {
+        let refs: Vec<(&str, &CsiVolume)> = owned.iter().map(|(n, v)| (n.as_str(), v)).collect();
+        host.refresh(&uid, &refs)
+    })
+    .await
+    .unwrap()
+    .expect("refresh");
+}
+
+/// rc17 audit2 r5 RC16FC-06-D: a pod's existing CSI publication is
+/// refreshed on its own while another of its claims waits (never set up:
+/// its PV's node affinity no longer admits the node): the refresh
+/// republishes the existing target with the rotated Secret
+/// (`requiresRepublish`), before and after a restart, and never publishes
+/// the waiting claim or tears anything down.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_refreshes_an_existing_publication_while_another_claim_waits() {
+    let b = Box::pin(Bridge::start()).await;
+    create_csi_driver(&b, RPB, false, true).await;
+    let rpb = b.install(RPB, &[]).await;
+    b.label_node(ZONE, "a").await;
+    b.bind("mx-ext", "pv-mx-ext", RPB, "mx-ext", |pv| {
+        let csi = pv.spec.persistent_volume_source.csi.as_mut().unwrap();
+        csi.node_publish_secret_ref = secret_ref("mx-pub");
+    })
+    .await;
+    b.bind("mx-wait", "pv-mx-wait", REC, "mx-wait", |pv| {
+        pv.spec.node_affinity = zone_affinity("b");
+    })
+    .await;
+    b.put_secret("mx-pub", &[("token", "v1")]).await;
+    let p = b
+        .create_pod(with_claim(
+            pod("mixed", NODE, "mx-wait", false),
+            "ext",
+            "mx-ext",
+        ))
+        .await;
+    let uid = p.metadata.uid.clone();
+    let (cw, ce) = (
+        planned_volume(&b, &p, "data").await,
+        planned_volume(&b, &p, "ext").await,
+    );
+    publish_all(&b.node_csi, &uid, &[("ext", &ce)])
+        .await
+        .unwrap();
+    let tokens = || {
+        rpb.mock
+            .publish_requests()
+            .iter()
+            .filter(|r| r.volume_id == "mx-ext")
+            .map(|r| r.secrets.get("token").cloned().unwrap_or_default())
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(tokens(), ["v1"]);
+
+    b.put_secret("mx-pub", &[("token", "v2")]).await;
+    refresh(&b.node_csi, &uid, &[("data", &cw), ("ext", &ce)]).await;
+    eventually("ext republished with v2", || async {
+        (tokens() == ["v1", "v2"]).then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(node_rpcs(&b.rec.mock, "mx-wait"), 0, "the waiting claim");
+
+    let csi2 = b.restart_node_csi(RPB).await;
+    b.put_secret("mx-pub", &[("token", "v3")]).await;
+    refresh(&csi2, &uid, &[("data", &cw), ("ext", &ce)]).await;
+    eventually("ext republished with v3 after the restart", || async {
+        (tokens().last().map(String::as_str) == Some("v3")).then_some(())
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    assert_eq!(node_rpcs(&b.rec.mock, "mx-wait"), 0, "the waiting claim");
+    assert_eq!(applied(&rpb.mock, "mx-ext"), (1, 1), "ext torn down");
+    assert_eq!(
+        rpb.mock.call_count(rk_csi_node::csi::NODE_UNPUBLISH_VOLUME),
+        0
+    );
+    Bridge::unpublish_direct(&csi2, &uid).await;
+    assert_eq!(applied(&rpb.mock, "mx-ext"), (0, 0));
     csi2.shutdown();
     drop(rpb);
     b.stop().await;
