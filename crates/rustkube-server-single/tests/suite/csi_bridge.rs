@@ -3085,3 +3085,162 @@ async fn csi_bridge_a_cleared_cover_mounts_on_the_next_sync() {
     csi2.shutdown();
     b.stop().await;
 }
+
+/// Unmounts `target` the way its driver would (the driver's own state and
+/// the mount table entry go); the bare directory is left behind.
+async fn lose_target_mount(mock: &MockCsiDriver, volume_id: &str, target: &Path) {
+    use rk_csi_node::mock::GrpcHandler as _;
+    use rk_csi_node::proto::Message as _;
+    let req = rk_csi_node::csi::NodeUnpublishVolumeRequest {
+        volume_id: volume_id.to_owned(),
+        target_path: target.to_string_lossy().into_owned(),
+    };
+    mock.call(
+        NODE_UNPUBLISH_VOLUME,
+        bytes::Bytes::from(req.encode_to_vec()),
+    )
+    .await
+    .unwrap();
+    std::fs::create_dir_all(target).unwrap();
+}
+
+/// rc17 audit2 RC16FC-05-J (the kubelet pins the handle the host returns
+/// and binds it on a container restart): a running `requiresRepublish`
+/// pod's target mount is lost, its bare directory left in place, and the
+/// periodic republish is held (its publish Secret deleted). The host never
+/// returns that unverified directory, so the kubelet keeps the handle it
+/// pinned; once the republish succeeds the verified target is returned
+/// again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_never_hands_out_a_lost_target_before_it_is_verified() {
+    let b = Box::pin(Bridge::start()).await;
+    create_csi_driver(&b, RPB, false, true).await;
+    let rpb = b.install(RPB, &[]).await;
+    b.bind("rj", "pv-rj", RPB, "h-rj", |pv| {
+        let csi = pv.spec.persistent_volume_source.csi.as_mut().unwrap();
+        csi.node_publish_secret_ref = secret_ref("rj-pub");
+    })
+    .await;
+    b.put_secret("rj-pub", &[("token", "v1")]).await;
+    let p = b.create_pod(pod("rj-a", NODE, "rj", false)).await;
+    let uid = p.metadata.uid.clone();
+    let c = b.planned_csi(&p).await;
+    let target = Bridge::publish_direct(&b.node_csi, &uid, &c).await.unwrap();
+    assert!(b.mounts.mount_points().contains(&target));
+
+    lose_target_mount(&rpb.mock, "h-rj", &target).await;
+    b.delete_secret("rj-pub").await;
+    let err = Bridge::publish_direct(&b.node_csi, &uid, &c)
+        .await
+        .expect_err("the host handed out a lost target's bare directory");
+    assert!(!err.is_empty());
+    assert!(!b.mounts.mount_points().contains(&target));
+
+    b.put_secret("rj-pub", &[("token", "v2")]).await;
+    until_ok("the republished target", || {
+        let (csi, uid, c) = (Arc::clone(&b.node_csi), uid.clone(), c.clone());
+        let want = target.clone();
+        async move {
+            let path = Bridge::publish_direct(&csi, &uid, &c).await?;
+            (path == want)
+                .then_some(())
+                .ok_or_else(|| format!("{}", path.display()))
+        }
+    })
+    .await;
+    assert!(b.mounts.mount_points().contains(&target));
+    assert_eq!(
+        rpb.mock
+            .publish_requests()
+            .iter()
+            .rfind(|r| r.volume_id == "h-rj")
+            .and_then(|r| r.secrets.get("token").cloned()),
+        Some("v2".to_owned())
+    );
+    Bridge::unpublish_direct(&b.node_csi, &uid).await;
+    drop(rpb);
+    b.stop().await;
+}
+
+/// rc17 audit2 RC16FC-05-D (option (a)), through the server: a stage
+/// recovered with an empty owner record (no pod pins, wants or publishes
+/// it; round 5 could leave it so) keeps its reservation and its
+/// `volumesInUse` entry: a pod naming its volume handle through another PV
+/// arriving first is refused. Its unstage (the pod list confirmed it
+/// unowned) keeps failing, so the reservation stays; once the unstage
+/// succeeds the other PV is accepted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn csi_bridge_keeps_the_reservation_of_an_ownerless_recovered_stage() {
+    let b = Box::pin(Bridge::start()).await;
+    for (claim, pv) in [("ol", "pv-ol"), ("olx", "pv-olx")] {
+        b.bind(claim, pv, REC, "h-ol", |_| {}).await;
+    }
+    let pa = b.create_pod(pod("ol-a", NODE, "ol", false)).await;
+    let pc = b.create_pod(pod("ol-c", NODE, "olx", false)).await;
+    let (ua, uc) = (pa.metadata.uid.clone(), pc.metadata.uid.clone());
+    let (ca, cc) = (b.planned_csi(&pa).await, b.planned_csi(&pc).await);
+    let mock = &b.rec.mock;
+    let target = Bridge::publish_direct(&b.node_csi, &ua, &ca).await.unwrap();
+    b.node_csi.shutdown();
+    // The publication is gone (its driver unmounted it, its directory
+    // removed), the pod deleted, and the owner record left empty.
+    lose_target_mount(mock, "h-ol", &target).await;
+    std::fs::remove_dir_all(target.parent().unwrap()).unwrap();
+    delete_pod_now(&b, "ol-a").await;
+    let global = walk_files(&csi_root(&b.data.join("kubelet")))
+        .into_iter()
+        .find(|f| {
+            f.ends_with("vol_data.json")
+                && !f.to_string_lossy().contains("/pods/")
+                && std::fs::read_to_string(f).is_ok_and(|t| t.contains("h-ol"))
+        })
+        .expect("the stage's owner record");
+    let mut j: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&global).unwrap()).unwrap();
+    j.as_object_mut().unwrap().remove("rkConsumers");
+    std::fs::write(&global, serde_json::to_vec(&j).unwrap()).unwrap();
+    for _ in 0..100_000 {
+        mock.inject_for_volume(
+            NODE_UNSTAGE_VOLUME,
+            "h-ol",
+            rk_csi_node::mock::Fault::Fail(Code::Internal, "unstage refused".to_owned()),
+        );
+    }
+
+    let csi2 = Arc::new(start_node_csi(
+        &b.handle,
+        &b.data,
+        b.node_csi.driver().clone(),
+        &b.mounts,
+    ));
+    let err = Bridge::publish_direct(&csi2, &uc, &cc)
+        .await
+        .expect_err("another PV reused an ownerless recovered stage");
+    assert!(err.contains("in use"), "{err}");
+    assert!(in_use(&csi2, REC, "h-ol"));
+    let failed = called(mock, "NodeUnstageVolume", "h-ol");
+    eventually("the confirmed-unowned stage's unstage tried", || async {
+        (called(mock, "NodeUnstageVolume", "h-ol") > failed).then_some(())
+    })
+    .await;
+    assert_eq!(applied(mock, "h-ol"), (1, 0), "the stage went");
+    assert!(in_use(&csi2, REC, "h-ol"), "volumesInUse cleared early");
+    let err = Bridge::publish_direct(&csi2, &uc, &cc)
+        .await
+        .expect_err("another PV reused a stage whose unstage failed");
+    assert!(err.contains("in use"), "{err}");
+
+    mock.clear_faults();
+    eventually("the ownerless stage unstaged and released", || async {
+        (applied(mock, "h-ol") == (0, 0) && !in_use(&csi2, REC, "h-ol")).then_some(())
+    })
+    .await;
+    until_ok("the other PV, once the stage is gone", || {
+        let (csi2, uc, cc) = (Arc::clone(&csi2), uc.clone(), cc.clone());
+        async move { Bridge::publish_direct(&csi2, &uc, &cc).await.map(drop) }
+    })
+    .await;
+    Bridge::unpublish_direct(&csi2, &uc).await;
+    csi2.shutdown();
+    b.stop().await;
+}
