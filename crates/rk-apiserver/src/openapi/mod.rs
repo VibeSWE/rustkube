@@ -49,6 +49,7 @@
 //!   OpenAPI.
 
 pub mod bundle;
+pub mod decltype;
 pub mod gnostic;
 pub mod gnostic_v3;
 pub(crate) mod meta;
