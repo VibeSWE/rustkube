@@ -126,6 +126,82 @@ pub fn generation_object_name(base: &str, sync_gen: u64) -> String {
     }
 }
 
+/// RC16FC-07-R4-5: the UDP frontends `inet <table>` translates, as a
+/// [`UdpStaleFilter`] that finds every UDP conntrack entry the table created
+/// stale once nothing serves them (`rustkube uninstall`, before an older
+/// release starts): each UDP `ip:port` of the Service dispatch sets (single
+/// DNAT, verdict map, reject, drop; every generation present) with an empty
+/// serving set, and each UDP NodePort of the NodePort dispatch sets
+/// [retired](UdpStaleFilter::retire_node_port) (translated flows only). An
+/// absent table yields an empty filter.
+///
+/// Read it **before** deleting the table and apply it **after** (so no new
+/// entry is translated in between).
+pub fn kept_table_udp_frontends<B: NftBackend + ?Sized>(
+    backend: &B,
+    table: &str,
+) -> Result<UdpStaleFilter, NftError> {
+    const SVC: [&str; 8] = [
+        SET_SVC_DNAT_SINGLE_V4,
+        SET_SVC_VMAP_V4,
+        SET_SVC_REJECT_V4,
+        SET_SVC_DROP_V4,
+        SET_SVC_DNAT_SINGLE_V6,
+        SET_SVC_VMAP_V6,
+        SET_SVC_REJECT_V6,
+        SET_SVC_DROP_V6,
+    ];
+    const NODE_PORT: [(&str, bool); 6] = [
+        (SET_NODEPORT_VMAP_V4, false),
+        (SET_NODEPORT_REJECT_V4, false),
+        (SET_NODEPORT_DROP_V4, false),
+        (SET_NODEPORT_VMAP_V6, true),
+        (SET_NODEPORT_REJECT_V6, true),
+        (SET_NODEPORT_DROP_V6, true),
+    ];
+    let udp = Protocol::Udp.number();
+    let mut filter = UdpStaleFilter::default();
+    for set in backend.list_table_objects(table)?.sets {
+        let base = generation_base_name(&set);
+        let node_port = NODE_PORT.iter().find(|(name, _)| *name == base);
+        if !SVC.contains(&base) && node_port.is_none() {
+            continue;
+        }
+        for key in backend.list_set_keys(table, &set)? {
+            match (node_port, key.as_slice()) {
+                (Some(&(_, v6)), &[proto, 0, 0, 0, p0, p1, 0, 0]) if proto == udp => {
+                    filter.retire_node_port(v6, u16::from_be_bytes([p0, p1]));
+                }
+                (None, &[a, b, c, d, proto, 0, 0, 0, p0, p1, 0, 0]) if proto == udp => {
+                    let ip = IpAddr::from([a, b, c, d]);
+                    filter.add_ip_frontend(ip, u16::from_be_bytes([p0, p1]), []);
+                }
+                (None, key) if key.len() == 24 => {
+                    let (Some(ip), Some(&[proto, 0, 0, 0, p0, p1, 0, 0])) =
+                        (key.first_chunk::<16>(), key.last_chunk::<8>())
+                    else {
+                        continue;
+                    };
+                    if proto == udp {
+                        let ip = IpAddr::from(*ip);
+                        filter.add_ip_frontend(ip, u16::from_be_bytes([p0, p1]), []);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(filter)
+}
+
+/// `base` of a [`generation_object_name`] (`{base}_g{N}` or `base`).
+fn generation_base_name(name: &str) -> &str {
+    match name.rsplit_once("_g") {
+        Some((base, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => base,
+        _ => name,
+    }
+}
+
 /// Complete generation-scoped set & dispatch chain inventory for zero-downtime
 /// blue/green atomic `sync_full` cutover.
 #[derive(Clone, Debug, Eq, PartialEq)]
