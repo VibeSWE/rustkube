@@ -1878,7 +1878,10 @@ pub async fn fetch_volume_sources_with<C: RkClient>(
             }
         }
         let owner = ephemeral.then_some(pod);
-        let mut resolved = resolve_claim(
+        // A claim-specific read failure fails only that claim (it waits):
+        // the tokens and every other source below are still fetched (rc17
+        // audit2 RC16FC-02-B; upstream's populator skips just that volume).
+        let mut resolved = match resolve_claim(
             client,
             ctx,
             &fetch_ctx,
@@ -1887,7 +1890,14 @@ pub async fn fetch_volume_sources_with<C: RkClient>(
             &mut driver_cache,
             &mut out,
         )
-        .await?;
+        .await
+        {
+            Ok(resolved) => resolved,
+            Err(e) => ClaimSource::Pending(format!(
+                "persistentvolumeclaim {claim} could not be read: {}",
+                e.detail()
+            )),
+        };
         // Like upstream's populator, a CSI claim already set up for this pod
         // (in the sources committed by its last successful setup) keeps its
         // handle when re-resolution now fails: the CSI host keeps its
