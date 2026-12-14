@@ -4031,6 +4031,11 @@ async fn a_waiting_claims_token_content_rotates_before_expiry_across_a_restart()
     h.restart_kubelet().await;
     let rotations = watch_token_projection(&h, &uid, Duration::from_secs(45 * 60)).await;
     assert!(rotations >= 5, "only {rotations} token contents in 45 min");
+    let plans = h.vols.plans(&uid).expect("plans");
+    assert!(
+        !plans.iter().any(|p| p.name == "data"),
+        "the claim did not wait across the restart: {plans:?}"
+    );
     assert_eq!(
         h.ops_matching("start ").len(),
         starts,
