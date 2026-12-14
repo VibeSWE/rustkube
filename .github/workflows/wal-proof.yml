@@ -157,6 +157,9 @@ jobs:
           rc=${PIPESTATUS[0]}
           echo "### powerloss rc=$rc ($(grep -c 'rk-wal corrupt' "$GITHUB_WORKSPACE/out/gate.log" || true) 'rk-wal corrupt' lines in the gate log)" >> "$GITHUB_STEP_SUMMARY"
           exit $rc
+      - name: Own the outputs (the harness writes root-owned files)
+        if: always()
+        run: sudo chown -R "$(id -u)" out 2>/dev/null || true
       - uses: actions/upload-artifact@v4
         if: always()
         with:
