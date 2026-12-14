@@ -5884,7 +5884,8 @@ impl<E: KubeletEnv> Worker<E> {
                     && self.sh.alloc.remove_pod(&self.uid).is_ok();
                 let userns_ok = self.sh.userns.release(&self.uid).is_ok();
                 let ev_ckpt_ok = self.sh.eviction_ckpt.release(&self.uid).is_ok();
-                if alloc_ok && userns_ok && ev_ckpt_ok {
+                let prior_ok = self.sh.prior_ckpt.release(&self.uid).is_ok();
+                if alloc_ok && userns_ok && ev_ckpt_ok && prior_ok {
                     break;
                 }
             }

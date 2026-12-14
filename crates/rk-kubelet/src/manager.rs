@@ -531,6 +531,7 @@ impl<E: KubeletEnv> Kubelet<E> {
                 .unwrap_or_else(crate::apparmor::host_enabled),
             node_shutdown: crate::node_shutdown::ShutdownGate::default(),
             drain_cordon: crate::node_drain::CordonSlot::default(),
+            prior_ckpt: crate::prior_checkpoint::PriorCheckpoint::new(Arc::clone(&checkpoints)),
             eviction_ckpt: crate::eviction_checkpoint::EvictionCheckpoint::new(checkpoints)?,
             unknown_network_mode_skips: std::sync::atomic::AtomicU64::new(0),
             deps,
@@ -1297,6 +1298,7 @@ fn queue_checkpoint_only<E: KubeletEnv>(
             .iter()
             .flat_map(crate::devices::DeviceManager::uids),
     );
+    stale_ckpts.extend(sh.prior_ckpt.uids());
     stale_ckpts.extend(lock(pending_releases).iter().cloned());
     for uid in stale_ckpts {
         if !known.contains(&uid) && !candidates.contains_key(&uid) {
@@ -1404,9 +1406,10 @@ async fn sweep_orphans<E: KubeletEnv>(
                 let alloc_ok = sh.release_devices(uid) && sh.alloc.remove_pod(uid).is_ok();
                 let userns_ok = sh.userns.release(uid).is_ok();
                 let ev_ok = sh.eviction_ckpt.release(uid).is_ok();
+                let prior_ok = sh.prior_ckpt.release(uid).is_ok();
                 drop(claim);
                 released_any = true;
-                if alloc_ok && userns_ok && ev_ok {
+                if alloc_ok && userns_ok && ev_ok && prior_ok {
                     lock(pending_releases).remove(uid);
                     if !checkpoint_only.contains(uid) {
                         cleaned += 1;
