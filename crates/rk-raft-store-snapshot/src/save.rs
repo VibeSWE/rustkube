@@ -44,7 +44,7 @@ use crate::fsx::{
     DataDirLock, OutputFile, SourceDir, list_names, open_file_at, open_subdir_checked,
     read_bounded, stat_at, unix_now,
 };
-use crate::manifest::{ClusterManifest, MANIFEST_FILE};
+use crate::manifest::{ClusterManifest, IMPORT_PENDING_FILE, MANIFEST_FILE};
 
 /// Single-node store subdirectory below a data dir (`<data-dir>/store`).
 pub const STORE_SUBDIR: &str = "store";
@@ -579,6 +579,7 @@ pub fn save_data_dir(
 ) -> Result<SaveReport> {
     let out = OutputFile::open(path, opts.overwrite)?;
     let src = SourceDir::open(data_dir)?;
+    refuse_pending_import(&src)?;
     let layout = detect_layout(&src)?;
     if layout == StoreLayout::Ha {
         return Err(ha_cold_save_refused(data_dir));
@@ -695,8 +696,27 @@ pub fn save_data_dir(
     )
 }
 
+/// RC16FA-02-A: [`ErrorKind::Refused`] while the pinned data dir carries
+/// [`IMPORT_PENDING_FILE`] (any entry): an import that did not finish publishing its
+/// manifest and store, which no save may open or export.
+fn refuse_pending_import(src: &SourceDir) -> Result<()> {
+    let marker = src.path.join(IMPORT_PENDING_FILE);
+    if crate::fsx::stat_at(src.fd.as_fd(), IMPORT_PENDING_FILE, &marker)?.is_some() {
+        return Err(err(
+            ErrorKind::Refused,
+            format!(
+                "`{}` holds `{IMPORT_PENDING_FILE}`: a `rustkube migrate import-snapshot` did not finish publishing into it; re-run the import with --force, then save",
+                src.path.display()
+            ),
+        ));
+    }
+    Ok(())
+}
+
 /// The pinned data dir's `rk-cluster.manifest`, when it has one (a restored data dir).
+/// Refuses an unfinished import ([`refuse_pending_import`]) first.
 fn restored_manifest(src: &SourceDir) -> Result<Option<ClusterManifest>> {
+    refuse_pending_import(src)?;
     let present =
         crate::fsx::stat_at(src.fd.as_fd(), MANIFEST_FILE, &src.path.join(MANIFEST_FILE))?
             .is_some();
@@ -728,6 +748,7 @@ pub fn save_checkpoint_only(
     // One pinned source: the manifest and every checkpoint come from this directory even
     // if `--data-dir` is exchanged (`restore --force`) while the save runs.
     let src = SourceDir::open(data_dir)?;
+    refuse_pending_import(&src)?;
     let layout = detect_layout(&src)?;
     let ckpt_what = match layout {
         StoreLayout::Ha => "HA checkpoint directory",

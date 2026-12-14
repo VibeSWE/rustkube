@@ -351,3 +351,180 @@ async fn the_highest_accepted_head_boots_and_writes() {
     assert_eq!(got["data"]["k"], "w", "{got}");
     server.shutdown().await.unwrap();
 }
+
+/// The exact marker an interrupted import leaves.
+const MARKER: &[u8] = b"rustkube migrate import-snapshot in progress: re-run it with --force\n";
+
+/// RC16FA-02-A: every state an interrupted publication can leave (the marker first,
+/// then the manifest, then the store; with --force, the previous import's store
+/// behind the new manifest) is refused by the server and by both snapshot save modes
+/// with nothing written, and a forced retry finishes it and serves the new data.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_interrupted_publication_is_never_opened_or_exported() {
+    use rk_client_api::RequestContext;
+    use rk_client_remote::{RemoteClient, RemoteClientConfig, WirePreference};
+    use rustkube_server_single::{ServerConfig, SingleNodeServer};
+
+    let root = test_dir("integrity-interrupted");
+    let golden = import_fixture(&root, "golden", "sentinel");
+    let other = import_fixture(&root, "other", "different");
+    let source = root.join("golden.json");
+    type Setup<'a> = Box<dyn Fn(&Path) + 'a>;
+    let states: Vec<(&str, Setup<'_>)> = vec![
+        ("marker-only", Box::new(|_d| {})),
+        (
+            "manifest-no-store",
+            Box::new(|d| {
+                fs::copy(golden.join(MANIFEST_FILE), d.join(MANIFEST_FILE))
+                    .map(drop)
+                    .unwrap()
+            }),
+        ),
+        ("manifest-and-store", Box::new(|d| copy_tree(&golden, d))),
+        (
+            "forced-old-store",
+            Box::new(|d| {
+                copy_tree(&other, d);
+                fs::rename(
+                    d.join(MANIFEST_FILE),
+                    d.join(format!("{MANIFEST_FILE}.pre-import-x")),
+                )
+                .unwrap();
+                fs::copy(golden.join(MANIFEST_FILE), d.join(MANIFEST_FILE)).unwrap();
+            }),
+        ),
+    ];
+    for (name, setup) in &states {
+        let dd = root.join(format!("state-{name}"));
+        fs::create_dir_all(&dd).unwrap();
+        setup(&dd);
+        fs::write(dd.join(IMPORT_PENDING_FILE), MARKER).unwrap();
+        let before = tree(&dd);
+        let r = Box::pin(SingleNodeServer::start(ServerConfig::for_tests(&dd))).await;
+        let Err(e) = r else {
+            panic!("{name}: the server started on an unfinished import");
+        };
+        assert!(e.to_string().contains(IMPORT_PENDING_FILE), "{name}: {e}");
+        let out = root.join(format!("{name}.rksnap"));
+        for mode in [&["--from-checkpoint"][..], &crate::SAVE_FLAGS[..]] {
+            let mut args = vec!["ctl", "snapshot", "save", s(&out), "--data-dir", s(&dd)];
+            args.extend_from_slice(mode);
+            let o = crate::cli(&args);
+            assert_eq!(o.code, 4, "{name} {mode:?}: {} {}", o.stdout, o.stderr);
+            assert!(
+                o.stderr.contains(IMPORT_PENDING_FILE),
+                "{name}: {}",
+                o.stderr
+            );
+            assert!(!out.exists(), "{name}: no archive");
+        }
+        assert!(tree(&dd) == before, "{name}: nothing written");
+        // The forced retry finishes the import.
+        let (code, v, err) = import(&[s(&source), "--data-dir", s(&dd), "--force"]);
+        assert_eq!(code, 0, "{name}: {v} {err}");
+        assert!(!dd.join(IMPORT_PENDING_FILE).exists(), "{name}");
+        assert_eq!(
+            fs::read(dd.join(MANIFEST_FILE)).unwrap(),
+            fs::read(golden.join(MANIFEST_FILE)).unwrap(),
+            "{name}"
+        );
+    }
+    // The retried forced import over the previous store boots and serves the new data.
+    let dd = root.join("state-forced-old-store");
+    let server = Box::pin(SingleNodeServer::start(ServerConfig::for_tests(&dd)))
+        .await
+        .unwrap_or_else(|e| panic!("the finished import failed to start: {e}"));
+    let admin = RemoteClient::from_config(
+        RemoteClientConfig::from_kubeconfig_file(server.kubeconfig_path())
+            .unwrap()
+            .with_wire_format(WirePreference::JsonOnly),
+    )
+    .unwrap();
+    let (_f, cm) = admin
+        .get_path(
+            &RequestContext::default(),
+            "/api/v1/namespaces/demo/configmaps/c1",
+        )
+        .await
+        .unwrap();
+    let cm: Value = serde_json::from_slice(&cm).unwrap();
+    assert_eq!(cm["data"]["k"], "sentinel", "{cm}");
+    server.shutdown().await.unwrap();
+}
+
+/// RC16FA-02-B: a source stored at the marker path, or linked from it, is never
+/// truncated, followed or removed by a forced import (refused, nothing changed).
+#[test]
+fn a_source_at_the_marker_path_is_never_touched() {
+    let root = test_dir("integrity-marker-path");
+    let bytes = list(vec![ns_doc(), cm_doc("11", "v"), secret_doc()], json!({}));
+
+    let dd = root.join("source-at-marker");
+    fs::create_dir_all(&dd).unwrap();
+    let src = write_fixture(&dd, IMPORT_PENDING_FILE, &bytes);
+    let before = tree(&dd);
+    let (code, v, err) = import(&[
+        s(&src),
+        "--data-dir",
+        s(&dd),
+        "--format",
+        "bundle",
+        "--force",
+    ]);
+    assert_eq!(code, 4, "{v} {err}");
+    assert!(
+        tree(&dd) == before,
+        "the source is untouched and nothing was written"
+    );
+    assert_eq!(fs::read(&src).unwrap(), bytes);
+
+    let dd = root.join("linked-marker");
+    fs::create_dir_all(&dd).unwrap();
+    let src = write_fixture(&root, "linked.json", &bytes);
+    std::os::unix::fs::symlink(&src, dd.join(IMPORT_PENDING_FILE)).unwrap();
+    let (code, v, err) = import(&[
+        s(&src),
+        "--data-dir",
+        s(&dd),
+        "--format",
+        "bundle",
+        "--force",
+    ]);
+    assert_eq!(code, 4, "{v} {err}");
+    assert_eq!(fs::read(&src).unwrap(), bytes);
+    assert!(
+        fs::symlink_metadata(dd.join(IMPORT_PENDING_FILE))
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(fs::read_dir(&dd).unwrap().count(), 1);
+}
+
+/// RC16FA-08-A: an import while a server initializing the data dir holds
+/// `.init.lock` is refused with nothing published (the server, once it has the lock,
+/// would re-check the restore gate; the import must not slip in under it).
+#[test]
+fn a_held_init_lock_refuses_the_import() {
+    let root = test_dir("integrity-init-lock");
+    let bytes = list(vec![ns_doc(), cm_doc("11", "v"), secret_doc()], json!({}));
+    // A server initializing the (empty) data dir holds `.init.lock`.
+    let dd = root.join("init-locked");
+    fs::create_dir_all(&dd).unwrap();
+    let held = fs::File::create(dd.join(".init.lock")).unwrap();
+    rustix::fs::flock(&held, rustix::fs::FlockOperation::NonBlockingLockExclusive).unwrap();
+    let src = write_fixture(&root, "plain.json", &bytes);
+    let (code, v, err) = import(&[s(&src), "--data-dir", s(&dd), "--format", "bundle"]);
+    assert_eq!(code, 4, "{v} {err}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(".init.lock"),
+        "{v}"
+    );
+    assert!(tree(&dd).is_empty(), "nothing published");
+    drop(held);
+    let (code, v, err) = import(&[s(&src), "--data-dir", s(&dd), "--format", "bundle"]);
+    assert_eq!(code, 0, "{v} {err}");
+}
