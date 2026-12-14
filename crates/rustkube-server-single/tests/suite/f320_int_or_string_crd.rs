@@ -269,7 +269,7 @@ fn legacy_cr(name: &str, a: &Value, b: &Value) -> Value {
         "spec": {"reversed": a, "documented": b, "wrapped": a, "free": b}})
 }
 
-async fn wait_listable(admin: &Https, path: &str) {
+pub(super) async fn wait_listable(admin: &Https, path: &str) {
     let path = path.to_owned();
     wait_until(&format!("{path} served"), move || {
         let path = path.clone();
@@ -465,7 +465,7 @@ async fn f320_r2_nested_wrapper_rules_are_422_and_field_cel_covers_both_arms() {
     handle.shutdown().await.unwrap();
 }
 
-async fn seed(handle: &ServerHandle, name: &str, bytes: Vec<u8>) {
+pub(super) async fn seed(handle: &ServerHandle, name: &str, bytes: Vec<u8>) {
     let key = format!("/registry/apiextensions.k8s.io/customresourcedefinitions/{name}");
     handle
         .store()
@@ -776,7 +776,7 @@ async fn f320_r5_u64_default_and_enum_edits_compile_alike_on_refresh_and_cold_lo
         reply
             .text
             .contains("spec.versions[0].schema.openAPIV3Schema")
-            && reply.text.contains("properties.p.default"),
+            && reply.text.contains("properties[p].default"),
         "{}",
         reply.text
     );
