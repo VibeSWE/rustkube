@@ -10,7 +10,7 @@
 //! * a voter and a joined agent on one host (dual-role): a role scope
 //!   refuses; `--role all` plans only the fixed trees and deletes each
 //!   node's attachments with its own plugins;
-//! * persisted settings win over the configuration, earlier dirs kept.
+//! * persisted settings first, earlier dirs and the configuration after;
 //!
 //! Every attachment is deleted by the fake plugins of its own node's dir
 //! (traced per dir), its leases are gone and nothing stays journaled. A
@@ -48,17 +48,32 @@ fn open_handles(layout: &Layout) -> Handles {
 }
 
 /// The journal scan of `scan` ([`scan::cni_sources`]) over `layout`'s data
-/// dirs through `h`, on an empty mount table: no fixture source is unsafe.
-fn scan_with(h: &Handles, layout: &Layout, warnings: &mut Vec<String>) -> Vec<CniAttachment> {
-    let mut out = Vec::new();
+/// dirs through `h`, on an empty mount table: no fixture source is unsafe
+/// (asserted). Unreadable dirs and records go to `unverified`.
+fn scan_with(
+    h: &Handles,
+    layout: &Layout,
+    unverified: &mut Vec<(PathBuf, String)>,
+) -> Vec<CniAttachment> {
+    let (mut out, mut warnings) = (Vec::new(), Vec::new());
     let (dirs, unsafe_paths) = (&layout.data_dirs, &layout.unsafe_paths);
-    scan::cni_sources(dirs, unsafe_paths, &Host, Some(&[]), h, &mut out, warnings);
+    scan::cni_sources(
+        dirs,
+        unsafe_paths,
+        &Host,
+        Some(&[]),
+        h,
+        &mut out,
+        unverified,
+        &mut warnings,
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
     out
 }
 
 /// [`scan_with`] through fresh handles.
-fn journal_scan(layout: &Layout, warnings: &mut Vec<String>) -> Vec<CniAttachment> {
-    scan_with(&open_handles(layout), layout, warnings)
+fn journal_scan(layout: &Layout, unverified: &mut Vec<(PathBuf, String)>) -> Vec<CniAttachment> {
+    scan_with(&open_handles(layout), layout, unverified)
 }
 
 const PODS: u32 = 3;
@@ -275,9 +290,9 @@ impl Fixture {
     /// which hold state), every step checked to be the fixture's and every
     /// DEL one of `cids`.
     fn plan(&self, layout: &Layout, cids: &[String]) -> Vec<Step> {
-        let mut warnings = Vec::new();
-        let cni = journal_scan(layout, &mut warnings);
-        assert!(warnings.is_empty(), "{warnings:?}");
+        let mut unverified = Vec::new();
+        let cni = journal_scan(layout, &mut unverified);
+        assert!(unverified.is_empty(), "{unverified:?}");
         let existing: Vec<PathBuf> = layout
             .data_dirs
             .iter()
@@ -339,9 +354,7 @@ impl Fixture {
 /// journal scan through them, then `steps`.
 fn run(layout: &Layout, steps: &[Step]) -> Vec<Result<(), String>> {
     let h = open_handles(layout);
-    let mut warnings = Vec::new();
-    scan_with(&h, layout, &mut warnings);
-    assert!(warnings.is_empty(), "{warnings:?}");
+    scan_with(&h, layout, &mut Vec::new());
     let mut err = Vec::new();
     exec::execute(&h, layout, steps, &mut err, true)
 }
@@ -363,6 +376,7 @@ fn assert_fails_closed(fx: &Fixture, layout: &Layout, data: &Path, cids: &[Strin
     let mut wrong = layout.clone();
     wrong.data_dirs = vec![data.to_path_buf()];
     wrong.set_cni_path(data, vec![empty.clone()], CniPathSource::Persisted);
+    wrong.set_cni_path(data, vec![empty.clone()], CniPathSource::Configured);
     let steps = fx.plan(&wrong, cids);
     let dels = steps
         .iter()
@@ -380,8 +394,8 @@ fn assert_fails_closed(fx: &Fixture, layout: &Layout, data: &Path, cids: &[Strin
         }
     }
     assert!(data.join("cni").is_dir(), "the journal dir was removed");
-    let mut warnings = Vec::new();
-    assert_eq!(journal_scan(&wrong, &mut warnings).len(), cids.len());
+    let mut unverified = Vec::new();
+    assert_eq!(journal_scan(&wrong, &mut unverified).len(), cids.len());
     assert!(fx.trace().is_empty());
 }
 
@@ -508,7 +522,10 @@ fn f322_persisted_search_path_wins_and_keeps_earlier_dirs() {
     ));
     let (layout, warnings) = fx.layout(Role::All);
     assert!(warnings.is_empty(), "{warnings:?}");
-    assert_eq!(layout.cni_search_path(&data.join("cni")), [new, old]);
+    assert_eq!(
+        layout.cni_search_path(&data.join("cni")),
+        [new, old, PathBuf::from("/nonexistent/cni")]
+    );
     run_ok(&layout, &fx.plan(&layout, &cids));
     fx.assert_deleted_by(&cids, "old-cni");
 }
