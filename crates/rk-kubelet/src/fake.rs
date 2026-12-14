@@ -228,6 +228,8 @@ struct ApiState {
     /// One-shot `events` create latencies: the next create whose body
     /// contains the needle is answered (and stored) after the delay.
     event_holds: Vec<(String, Duration)>,
+    /// [`FakeApiServer::hold_event_patch`].
+    event_patch_holds: Vec<(Vec<String>, Duration)>,
     /// Maximum `TokenRequest` lifetime the server grants (seconds).
     token_ttl_cap: Option<i64>,
 }
@@ -672,6 +674,14 @@ impl FakeApiServer {
             .push((needle.to_owned(), d));
     }
 
+    /// Holds the next `events` merge patch whose body contains every one
+    /// of `needles` (e.g. `"count":2,` and an event message) for `d` (tokio
+    /// time) before it is applied and answered; later patches are not held.
+    pub fn hold_event_patch(&self, needles: &[&str], d: Duration) {
+        let needles = needles.iter().map(|n| (*n).to_owned()).collect();
+        lock(&self.inner.state).event_patch_holds.push((needles, d));
+    }
+
     /// Delays every `GET` of `resource` by `d` (tokio time; the call is
     /// logged and faults are taken when it arrives, the object is read when
     /// the delay elapsed). `Duration::ZERO` removes the delay.
@@ -1024,9 +1034,28 @@ impl RkClient for FakeApiServer {
         patch: PatchBody,
         _opts: &PatchOptions,
     ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
-        let res = target.gvr.resource.as_str();
-        let out = self
-            .begin(
+        let held = (target.gvr.resource == "events")
+            .then(|| {
+                let mut st = lock(&self.inner.state);
+                let i = st.event_patch_holds.iter().position(|(needles, _)| {
+                    needles.iter().all(|needle| {
+                        patch
+                            .bytes
+                            .windows(needle.len().max(1))
+                            .any(|w| w == needle.as_bytes())
+                    })
+                })?;
+                Some(st.event_patch_holds.remove(i).1)
+            })
+            .flatten();
+        let this = self.clone();
+        let target = target.clone();
+        async move {
+            if let Some(d) = held {
+                tokio::time::sleep(d).await;
+            }
+            let res = target.gvr.resource.as_str();
+            this.begin(
                 FakeVerb::Patch,
                 res,
                 &ns_of(&target.namespace),
@@ -1040,9 +1069,9 @@ impl RkClient for FakeApiServer {
                 if res != "events" || !merge {
                     return Err(unsupported(res, "patch"));
                 }
-                op_patch_event(&mut st, target, &patch)
-            });
-        ready(out)
+                op_patch_event(&mut st, &target, &patch)
+            })
+        }
     }
 
     fn delete(
