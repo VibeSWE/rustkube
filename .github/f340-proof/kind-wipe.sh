@@ -3,7 +3,8 @@
 # only (never counted). r4 (coordinator ruling): FIRST a node restart that keeps containerd state (docker kill = power cut
 # of the kind node, marker kind-k, docker start): f340_k_* [kind] reference lines + the OnFailure signature line
 # `SIG f340_k_onfailure ...` in <out>/sig.txt, which reboot.sh compares (f340_k_onfailure_like_kind). The boot marker is a host
-# bind mount (/var/lib/rkf340-mark), so it survives the restart and is changed while the node is down. THEN the wipe (INFO
+# bind mount (/var/lib/rkf340-mark), so it survives the restart and is changed while the node is down. r5: the wipe below is
+# the TOTAL-loss reference for [F340-USER-WIPE] (`SIG f340_tw ...` appended to sig.txt; per-workload run deltas). THEN the wipe (INFO
 # [parity]: history lost): Wipe = kubelet stopped, every default-namespace pod sandbox stopped and removed with crictl (the
 # runtime keeps no container of those pods), kubelet started; the boot marker the beat lines carry changes from
 # kind-before to kind-after at the wipe. Same ids and criteria as the RustKube legs; each line carries [kind].
@@ -136,7 +137,13 @@ case_line f340_k_onfailure_like_kind INFO "reference signature [$ksig]; $gk; f34
 if [ -z "$ks" ] && [ "$kguard" = yes ]; then echo "SIG f340_k_onfailure $ksig" >"$O/sig.txt"; else log "no keep-state signature written ($gk)"; fi
 w0=$k1
 log "wipe: kubelet stop, crictl stopp+rmp of every default-namespace sandbox, marker kind-after, kubelet start (counts $w0)"
-nx 'systemctl stop kubelet; for p in $(crictl pods --namespace default -q); do crictl stopp "$p"; crictl rmp -f "$p"; done; echo "left: $(crictl pods --namespace default -q | wc -l) sandboxes, $(crictl ps -a -q | wc -l) containers (all namespaces)"; echo kind-after >/var/lib/rkf340-mark/boot; systemctl start kubelet' >"$O/wipe.txt" 2>&1 || true
+# r5 (USER DECISION 2026-12-14, [F340-USER-WIPE]): a TOTAL loss = containerd's records of the pods AND the kubelet's
+# local state of those pods (/var/lib/kubelet/pods/<uid>, unmounted first) are gone; the API objects stay.
+UIDS=$(kc get pods -n default -o jsonpath='{.items[*].metadata.uid}' 2>/dev/null || true)
+nx "systemctl stop kubelet; for p in \$(crictl pods --namespace default -q); do crictl stopp \"\$p\"; crictl rmp -f \"\$p\"; done
+for u in $UIDS; do d=/var/lib/kubelet/pods/\$u; awk -v d=\"\$d/\" 'index(\$2, d) == 1 {print \$2}' /proc/mounts | sort -r | xargs -r -n1 umount -l; rm -rf \"\$d\"; done
+echo \"left: \$(crictl pods --namespace default -q | wc -l) sandboxes, \$(crictl ps -a -q | wc -l) containers (all namespaces), kubelet pod dirs of the default pods: \$(for u in $UIDS; do [ -e /var/lib/kubelet/pods/\$u ] && echo \$u; done | wc -l)\"
+echo kind-after >/var/lib/rkf340-mark/boot; systemctl start kubelet" >"$O/wipe.txt" 2>&1 || true
 until_true 120 kc get --raw=/readyz || log "readyz not back"
 nbc() { nx "grep -c ' ${2:-kind-after} $1\$' $HB/$1/beats 2>/dev/null || echo 0" 2>/dev/null | tail -1; }
 guard=no; for _ in $(seq 1 90); do [ "$(nbc f340-bd)" -ge 2 ] && { guard=yes; break; }; sleep 2; done
@@ -144,7 +151,10 @@ sleep 45
 w1=""; for f in $WF; do w1+="${f#*/}=$(wcount "$f") "; done
 for p in f340-nv f340-ni f340-oc f340-o3 f340-bd f340-of; do cst "$p" | sed "s/^/$p /"; done >"$O/cst-w-1.txt"
 cnt() { grep -o "$1=[0-9]*" <<<"$2" | cut -d= -f2; }
-gw="kind wipe ($(tail -n 1 "$O/wipe.txt" | cut -c1-120)), kubelet running pods again (f340-bd beats after the wipe): $guard; run counts before [$w0] after [$w1]"
+wd() { local a b; a=$(cnt "$1" "$w1"); b=$(cnt "$1" "$w0"); echo $(( ${a:-0} - ${b:-0} )); }
+wup() { [ "$(nbc "$1")" -ge 2 ] && echo up || echo down; }
+tsig="nv:+$(wd nv-runs):$(phase f340-nv) ni:+$(wd ni-init-runs) oc:+$(wd oc-runs):$(phase f340-oc) o3a:+$(wd o3-a-runs):$(phase f340-o3):b-$(wup f340-o3) ofa:+$(wd a-runs):$(phase f340-of):b-$(wup f340-of) dbg:+$(wd dbg-runs)"
+gw="kind wipe ($(tail -n 1 "$O/wipe.txt" | cut -c1-160)), kubelet running pods again (f340-bd beats after the wipe): $guard; run counts before [$w0] after [$w1]"
 res() { [ "$guard" = yes ] && [ "$1" = yes ] && echo PASS || echo FAIL; }
 wline() { case_line "${1}_info" INFO "[parity] wipe leg (history lost), not counted: would-be $2; ${*:3}"; }
 ok=no; [ "$(cnt nv-runs "$w1")" = 1 ] && [ "$(cnt ni-init-runs "$w1")" = 1 ] && [ "$(phase f340-nv)" = Succeeded ] && ok=yes
@@ -154,4 +164,6 @@ wline f340_w_onfailure_completed_not_rerun "$(res $ok)" "$gw; f340-oc phase $(ph
 ok=no; [ "$(cnt dbg-runs "$w1")" = 1 ] && ok=yes
 wline f340_w_debug_container_not_rerun "$(res $ok)" "$gw; f340-bd [$(cst f340-bd | tr '\n' ' ')]"
 case_line f340_w_onfailure_uncertain_availability_info INFO "$gw; f340-o3 phase $(phase f340-o3) [$(cst f340-o3 | tr '\n' ' ')] after-wipe b beats $(nbc f340-o3); f340-of phase $(phase f340-of) [$(cst f340-of | tr '\n' ' ')] after-wipe b beats $(nbc f340-of); a-runs $(cnt a-runs "$w0") -> $(cnt a-runs "$w1")"
+case_line f340_tw_total_wipe_reference INFO "[F340-USER-WIPE] reference signature [$tsig]; $gw"
+if [ "$guard" = yes ]; then echo "SIG f340_tw $tsig" >>"$O/sig.txt"; else log "no total-wipe signature written ($gw)"; fi
 log "done"

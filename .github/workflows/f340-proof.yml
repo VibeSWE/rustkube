@@ -71,7 +71,7 @@ jobs:
       matrix:
         side: [neg, pos]
     runs-on: ubuntu-24.04
-    timeout-minutes: 95
+    timeout-minutes: 105
     steps:
       - name: Free runner disk and stop Docker
         run: |

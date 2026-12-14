@@ -78,7 +78,9 @@ log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/reboot.log"; }
 declare -A TAG=([f340_a_every_container_starts]="[F-340]" [f340_a_onfailure_only_running_restarts]="[F340-1]"
   [f340_a_completed_init_keeps_completed]="[F340-3]" [f340_a_server_restart_keeps_laststate]="[F340-4]"
   [f340_r26_onfailure_stale_sandbox_replaced]="[F340-R2-6]" [f340_k_never_work_not_rerun]="[F340-R2-1]"
-  [f340_k_debug_container_not_rerun]="[F340-R2-7]")
+  [f340_k_debug_container_not_rerun]="[F340-R2-7]" [f340_tw_total_wipe_reruns_like_kind]="[F340-USER-WIPE]"
+  [f340_rw_never_work_not_rerun]="[F340-USER-WIPE]" [f340_rw_onfailure_completed_not_rerun]="[F340-USER-WIPE]"
+  [f340_rw_debug_container_not_rerun]="[F340-USER-WIPE]")
 case_line() { local t=""; [ "$2" = INFO ] || [ "${1%_info}" != "$1" ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 die() { log "SETUP FAILED: $*"; local c; for c in $CASES_A; do grep -q "^CASE $c " "$O/cases.txt" || case_line "$c" FAIL "setup: $*"; done; exit 4; }
 on() { echo "[$N] $1" >>"$O/commands.txt"; ssh -o BatchMode=yes -o ConnectTimeout=10 "$N" 'sudo -n bash -uo pipefail -s' <<<"$1"; }
@@ -570,7 +572,7 @@ kd="RustKube [$ksig] vs kind keep-state restart [${kref:-none}]; f340-o3 [$(cst 
 if [ -z "$kref" ]; then case_line f340_k_onfailure_like_kind_info INFO "ORACLE MISSING (no kind keep-state signature): $gk; $kd"
 else ok=no; [ "$ksig" = "$kref" ] && ok=yes; kcase f340_k_onfailure_like_kind "$ok" "$kd"; fi
 w0=$k1; for p in f340-nv f340-ni f340-oc f340-o3 f340-bd f340-of f340-init; do cst "$p" | sed "s/^/$p /"; done >"$O/cst-w-0.txt"
-BW0=$(bootid); log "[w] wipe ([parity] INFO, history lost): power cut, rm -rf $RUN, start (boot $BW0; counts $w0)"
+BW0=$(bootid); log "[w] runtime-only loss (COUNTED control, kubelet history kept): power cut, rm -rf $RUN, start (boot $BW0; counts $w0)"
 machinectl terminate "$N" >/dev/null 2>&1 || true
 for _ in $(seq 1 60); do machinectl show "$N" >/dev/null 2>&1 || break; sleep 1; done
 wsetup=""; rm -rf "${NR:?}${RUN:?}" && [ ! -e "$NR$RUN" ] || wsetup="runtime run dir not removed"
@@ -586,16 +588,49 @@ for p in f340-nv f340-ni f340-oc f340-o3 f340-bd f340-of f340-init; do cst "$p" 
 cnt() { grep -o "$1=[0-9]*" <<<"$2" | cut -d= -f2; }
 phase() { kc get pod "$1" -o 'jsonpath={.status.phase}' 2>/dev/null || true; }
 gw="wipe ${wsetup:-ok}, boot $BW0 -> ${BW:-?}, kubelet running pods again (f340-bd beats on the new boot): $guard; run counts before [$w0] after [$w1]"
-wcase() { # id ok detail  (r4 ruling: the wipe leg loses all runtime history = [parity] INFO, never counted)
-  local v=FAIL; [ -z "$wsetup" ] && [ "$guard" = yes ] && [ "$2" = yes ] && v=PASS
-  case_line "${1}_info" INFO "[parity] wipe leg (history lost), not counted: would-be $v; $gw; $3"; }
+wcase() { # id ok detail  (r5, USER DECISION 2026-12-14: runtime-only loss keeps the kubelet's container_history_state,
+  # so it is a retained-history case: no replay; COUNTED control for [F340-USER-WIPE])
+  if [ -n "$wsetup" ] || [ "$guard" != yes ]; then case_line "$1" FAIL "guard/setup not met: runtime-only loss: $gw; $3"
+  elif [ "$2" = yes ]; then case_line "$1" PASS "runtime-only loss (kubelet history kept): $gw; $3"; else case_line "$1" FAIL "runtime-only loss (kubelet history kept): $gw; $3"; fi; }
 ok=no; [ "$(cnt nv-runs "$w1")" = 1 ] && [ "$(cnt ni-init-runs "$w1")" = 1 ] && [ "$(phase f340-nv)" = Succeeded ] && ok=yes
-wcase f340_w_never_work_not_rerun "$ok" "f340-nv phase $(phase f340-nv) [$(cst f340-nv | tr '\n' ' ')]; f340-ni phase $(phase f340-ni) [$(cst f340-ni | tr '\n' ' ')]"
+wcase f340_rw_never_work_not_rerun "$ok" "f340-nv phase $(phase f340-nv) [$(cst f340-nv | tr '\n' ' ')]; f340-ni phase $(phase f340-ni) [$(cst f340-ni | tr '\n' ' ')]"
 ok=no; [ "$(cnt oc-runs "$w1")" = 1 ] && [ "$(cnt o3-a-runs "$w1")" = 2 ] && [ "$(phase f340-oc)" = Succeeded ] && cst f340-o3 | grep -q '^a|terminated|0|' && ok=yes
-wcase f340_w_onfailure_completed_not_rerun "$ok" "f340-oc phase $(phase f340-oc) [$(cst f340-oc | tr '\n' ' ')]; f340-o3 [$(cst f340-o3 | tr '\n' ' ')]"
+wcase f340_rw_onfailure_completed_not_rerun "$ok" "f340-oc phase $(phase f340-oc) [$(cst f340-oc | tr '\n' ' ')]; f340-o3 [$(cst f340-o3 | tr '\n' ' ')]"
 ok=no; [ "$(cnt dbg-runs "$w1")" = 1 ] && ok=yes
-wcase f340_w_debug_container_not_rerun "$ok" "f340-bd [$(cst f340-bd | tr '\n' ' ')]"
-case_line f340_w_onfailure_uncertain_availability_info INFO "$gw; f340-o3 phase $(phase f340-o3) [$(cst f340-o3 | tr '\n' ' ')] new-boot b beats $(nb_count f340-o3 "${BW:-x}"); f340-of phase $(phase f340-of) [$(cst f340-of | tr '\n' ' ')] new-boot b beats $(nb_count f340-of "${BW:-x}"); f340-init init-runs $(cnt init-runs "$w0") -> $(cnt init-runs "$w1"); f340-o3 events: $(kc get events --field-selector involvedObject.name=f340-o3 -o 'jsonpath={range .items[*]}{.reason}{" "}{end}' 2>/dev/null | tr ' ' '\n' | sort | uniq -c | tr '\n' ' ')"
+wcase f340_rw_debug_container_not_rerun "$ok" "f340-bd [$(cst f340-bd | tr '\n' ' ')]"
+case_line f340_rw_onfailure_availability_info INFO "$gw; f340-o3 phase $(phase f340-o3) [$(cst f340-o3 | tr '\n' ' ')] new-boot b beats $(nb_count f340-o3 "${BW:-x}"); f340-of phase $(phase f340-of) [$(cst f340-of | tr '\n' ' ')] new-boot b beats $(nb_count f340-of "${BW:-x}"); f340-init init-runs $(cnt init-runs "$w0") -> $(cnt init-runs "$w1"); f340-o3 events: $(kc get events --field-selector involvedObject.name=f340-o3 -o 'jsonpath={range .items[*]}{.reason}{" "}{end}' 2>/dev/null | tr ' ' '\n' | sort | uniq -c | tr '\n' ' ')"
+# [tw] r5 (USER DECISION 2026-12-14 23:21Z, [F340-USER-WIPE]): a TOTAL loss = the runtime run dir AND the kubelet's own
+# container history (container_history_state, found under the node's data dir) are gone. Never and ephemeral containers
+# re-run as upstream; OnFailure restarts. Judged per workload against the kind total wipe (`SIG f340_tw` in sig.txt).
+t0=$w1; BT0=$(bootid); log "[tw] total loss: power cut, rm -rf $RUN + every container_history_state, start (boot $BT0; counts $t0)"
+machinectl terminate "$N" >/dev/null 2>&1 || true
+for _ in $(seq 1 60); do machinectl show "$N" >/dev/null 2>&1 || break; sleep 1; done
+tsetup=""; rm -rf "${NR:?}${RUN:?}" && [ ! -e "$NR$RUN" ] || tsetup="runtime run dir not removed"
+HIST=$(find "$NR/var/lib/rkf340" -name 'container_history_state*' 2>/dev/null | sed "s#^$NR##" | tr '\n' ' ')
+[ -n "$HIST" ] || tsetup+=" no container_history_state under /var/lib/rkf340 (nothing kubelet-side to remove)"
+find "$NR/var/lib/rkf340" -name 'container_history_state*' -exec rm -f {} + 2>/dev/null || true
+left=$(find "$NR/var/lib/rkf340" -name 'container_history_state*' 2>/dev/null | wc -l)
+[ "$left" = 0 ] || tsetup+=" $left history file(s) left"
+machinectl start "$N" || tsetup+=" machinectl start after the total wipe"
+for _ in $(seq 1 90); do ssh -o BatchMode=yes -o ConnectTimeout=3 "$N" true 2>/dev/null && break; sleep 2; done
+on 'grep -qw cpu /sys/fs/cgroup/cgroup.subtree_control || echo +cpu > /sys/fs/cgroup/cgroup.subtree_control; true' >/dev/null 2>&1 || true
+BT=$(bootid); [ -n "$BT" ] && [ "$BT" != "$BT0" ] || tsetup+=" no new boot id ($BT0 -> ${BT:-none})"
+until_true 300 srv_ready || tsetup+=" readyz not back after the total wipe"
+tguard=no; for _ in $(seq 1 75); do [ "$(nb_count f340-bd "$BT")" -ge 2 ] && { tguard=yes; break; }; sleep 2; done
+sleep 45   # re-runs and OnFailure restarts (backoff included) have time to happen
+t1=""; for f in $WF; do t1+="${f#*/}=$(wcount "$f") "; done
+for p in f340-nv f340-ni f340-oc f340-o3 f340-bd f340-of f340-init; do cst "$p" | sed "s/^/$p /"; done >"$O/cst-tw-1.txt"; podview >"$O/podview-tw1.txt"; evidence tw
+twd() { local a b; a=$(cnt "$1" "$t1"); b=$(cnt "$1" "$t0"); echo $(( ${a:-0} - ${b:-0} )); }
+twup() { [ "$(nb_count "$1" "${BT:-x}")" -ge 2 ] && echo up || echo down; }
+tsig="nv:+$(twd nv-runs):$(phase f340-nv) ni:+$(twd ni-init-runs) oc:+$(twd oc-runs):$(phase f340-oc) o3a:+$(twd o3-a-runs):$(phase f340-o3):b-$(twup f340-o3) ofa:+$(twd a-runs):$(phase f340-of):b-$(twup f340-of) dbg:+$(twd dbg-runs)"
+tref=""; [ -n "$KSIG" ] && [ -s "$KSIG" ] && tref=$(sed -n 's/^SIG f340_tw //p' "$KSIG" | head -1)
+twarn=$(kc get events -A -o 'jsonpath={range .items[*]}{.involvedObject.name}{" "}{.type}{" "}{.reason}{"\n"}{end}' 2>/dev/null | awk '$1 ~ /^f340-o/ && $2 == "Warning"' | sort | uniq -c | tr '\n' ';' | cut -c1-300)
+gt="total wipe ${tsetup:-ok} (removed: ${HIST:-none}), boot $BT0 -> ${BT:-?}, kubelet running pods again (f340-bd beats on the new boot): $tguard; run counts before [$t0] after [$t1]"
+td="per workload RustKube [$tsig] vs kind total wipe [${tref:-none}]; OnFailure warnings: ${twarn:-none}; f340-nv [$(cst f340-nv | tr '\n' ' ')]; f340-bd [$(cst f340-bd | tr '\n' ' ')]; f340-o3 [$(cst f340-o3 | tr '\n' ' ')]"
+if [ -n "$tsetup" ] || [ "$tguard" != yes ]; then case_line f340_tw_total_wipe_reruns_like_kind FAIL "guard/setup not met: $gt; $td"
+elif [ -z "$tref" ]; then case_line f340_tw_total_wipe_reruns_like_kind_info INFO "ORACLE MISSING (no kind total-wipe signature): $gt; $td"
+elif [ "$tsig" = "$tref" ]; then case_line f340_tw_total_wipe_reruns_like_kind PASS "$gt; $td"
+else case_line f340_tw_total_wipe_reruns_like_kind FAIL "$gt; $td"; fi
 case_line f340_r211_cri_kubelet_history_info INFO "NOT_COVERED [F340-R2-11]: the CRI kubelet (--cri-endpoint) needs a containerd/CRI runtime staged in the nspawn node; this venue runs the rt kubelet only"
 log "[4] reboot 2 (INFO): graceful machinectl poweroff + start"
 T_CUT2_E=$(now); machinectl poweroff "$N" >/dev/null 2>&1 || true
