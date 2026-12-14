@@ -115,6 +115,8 @@ procs() { local p a; for p in /proc/[0-9]*; do a=$(tr '\0' '\n' <"$p/cmdline" 2>
 # r2: the managed rt is NOT argv[0] rustkube-rt (shake-out 49323374872: none found). It is the anchor's child running the
 # rustkube binary (not a transient rustkube-launch); before any respawn the server log names it ("runtime ready: ... rustkube-rt pid=N").
 RKEXE=$(readlink -f "$B/rustkube" 2>/dev/null || true)
+# A SIGKILLed rt under a SIGSTOPped anchor stays a zombie until the anchor resumes; kill -0 succeeds on it.
+rt_gone() { local st; st=$(awk '/^State:/{print $2}' "/proc/$1/status" 2>/dev/null); [ -z "$st" ] || [ "$st" = Z ]; }
 rt_pid() { local c lp
   for c in $(ps -o pid= --ppid "$1" 2>/dev/null); do [ "$(readlink -f "/proc/$c/exe" 2>/dev/null)" = "$RKEXE" ] || continue
     tr '\0' ' ' <"/proc/$c/cmdline" 2>/dev/null | grep -q launch && continue; echo "$c"; return 0; done
@@ -133,7 +135,7 @@ if [ "$SIDE" = kind ]; then
   T_STOP=$(date +%s.%N)
 else
   kill -STOP "$ANCHOR"; kill -KILL "$RT"; T_STOP=$(date +%s.%N)
-  sleep 0.5; kill -0 "$RT" 2>/dev/null && die "rt $RT survived SIGKILL"
+  sleep 0.5; rt_gone "$RT" || die "rt $RT survived SIGKILL (state $(awk '/^State:/{print $2}' "/proc/$RT/status" 2>/dev/null))"
 fi
 k -n "$NS" delete pod f349 --wait=false >"$O/delete.out" 2>&1 || die "delete: $(cat "$O/delete.out")"
 T_DEL=$(date +%s.%N)
@@ -208,7 +210,7 @@ if [ "$SIDE" != kind ]; then
   P2=$(cpid rkf3492-main || true); A2=$(procs rustkube-anchor | head -1); RT2=$(rt_pid "$A2" || true)
   log "f3492 container pid ${P2:-?}, anchor ${A2:-?}, rt ${RT2:-?}"
   [ -n "$P2" ] && [ -n "$A2" ] && [ -n "$RT2" ] || die "F349-2: could not find the container / anchor / rt processes"
-  ANCHOR=$A2; kill -STOP "$A2"; kill -KILL "$RT2"; sleep 0.5; kill -0 "$RT2" 2>/dev/null && die "rt $RT2 survived SIGKILL"
+  ANCHOR=$A2; kill -STOP "$A2"; kill -KILL "$RT2"; sleep 0.5; rt_gone "$RT2" || die "rt $RT2 survived SIGKILL (state $(awk '/^State:/{print $2}' "/proc/$RT2/status" 2>/dev/null))"
 else docker exec rkf349-control-plane systemctl stop containerd || die "stop containerd (F349-2)"; fi
 T2_STOP=$(date +%s.%N)
 printf '{"apiVersion": "policy/v1", "kind": "Eviction", "metadata": {"name": "f3492", "namespace": "%s"}}\n' "$NS" >"$O/evict.json"
