@@ -3079,3 +3079,184 @@ async fn kms_import_seals_secrets_and_binds_the_marker() {
     );
     assert!(!enc_dd.join("store").exists());
 }
+
+/// Unpadded base64url (RFC 4648 section 5), for building JWT-shaped test tokens.
+fn b64url(bytes: &[u8]) -> String {
+    const A: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for chunk in bytes.chunks(3) {
+        let byte = |i: usize| usize::from(chunk.get(i).copied().unwrap_or(0));
+        let n = (byte(0) << 16) | (byte(1) << 8) | byte(2);
+        for k in 0..=chunk.len() {
+            let idx = (n >> (18 - 6 * k)) & 63;
+            out.push(char::from(A.get(idx).copied().unwrap_or(b'A')));
+        }
+    }
+    out
+}
+
+/// RC16FA-07: a populated legacy ServiceAccount token Secret (signed by the
+/// source cluster's key, which RustKube never trusts) is a mandatory reject
+/// by default, `--skip-rejects` included; with `--reissue-legacy-sa-tokens`
+/// its token is cleared, the shipped server's token controller signs a new
+/// one, and that token authenticates a real request as the ServiceAccount
+/// while the source token is `401`. Before the fix the stale bytes were
+/// imported silently and never authenticated.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_sa_tokens_are_refused_or_reissued_and_authenticate() {
+    use rk_apiserver::kind::types::Secret;
+    use rk_client_api::{
+        CollectionRef, ContentFormat, CreateOptions, EncodedBody, GroupVersionResource,
+        NamespaceScope, RequestContext, RkClient,
+    };
+    use rk_client_remote::{
+        ClientAuth, RemoteClient, RemoteClientConfig, TokenSource, WirePreference,
+    };
+    use rustkube_server_single::{ServerConfig, SingleNodeServer};
+
+    const SA_UID: &str = "74000000-0000-4000-8000-000000000001";
+    // A JWT signed by the source cluster's key (`kid: source`), built at run
+    // time: the target never holds that key.
+    let old_token = [
+        br#"{"alg":"ES256","kid":"source"}"#.as_slice(),
+        br#"{"sub":"source"}"#,
+        b"source",
+    ]
+    .map(b64url)
+    .join(".");
+    let root = test_dir("import-rc16fa07");
+    let ns = serde_json::to_vec(&json!({"apiVersion": "v1", "kind": "Namespace",
+        "metadata": {"name": "default", "uid": "74000000-0000-4000-8000-000000000000"},
+        "spec": {"finalizers": ["kubernetes"]}, "status": {"phase": "Active"}}))
+    .unwrap();
+    let sa = serde_json::to_vec(&json!({"apiVersion": "v1", "kind": "ServiceAccount",
+        "metadata": {"name": "runner", "namespace": "default", "uid": SA_UID}}))
+    .unwrap();
+    let mut sec = Secret::default();
+    sec.metadata.name = "runner-token".to_owned();
+    sec.metadata.namespace = "default".to_owned();
+    sec.metadata.uid = "74000000-0000-4000-8000-000000000002".to_owned();
+    sec.metadata.annotations = Some(BTreeMap::from([
+        (
+            "kubernetes.io/service-account.name".to_owned(),
+            "runner".to_owned(),
+        ),
+        (
+            "kubernetes.io/service-account.uid".to_owned(),
+            SA_UID.to_owned(),
+        ),
+    ]));
+    sec.type_ = "kubernetes.io/service-account-token".to_owned();
+    sec.data = Some(BTreeMap::from([
+        ("token".to_owned(), Some(old_token.as_bytes().to_vec())),
+        ("namespace".to_owned(), Some(b"default".to_vec())),
+    ]));
+    sec.stamp_type_meta();
+    let mut sec_json = Vec::new();
+    rk_wire::encode_json(&sec, &mut sec_json).unwrap();
+    let snap = write_fixture(
+        &root,
+        "legacy.db",
+        &etcd_snapshot(&[
+            put(4, "/registry/namespaces/default", ns),
+            put(5, "/registry/serviceaccounts/default/runner", sa),
+            put(6, "/registry/secrets/default/runner-token", sec_json),
+        ]),
+    );
+    for extra in [&[][..], &["--skip-rejects"][..]] {
+        let dd = root.join(format!("refused-{}", extra.len()));
+        let mut args = vec![s(&snap), "--data-dir", s(&dd)];
+        args.extend_from_slice(extra);
+        let (code, v, _) = import(&args);
+        assert_eq!(code, 6, "{extra:?}: {v}");
+        assert_eq!(
+            v["rejects"][0]["key"],
+            "/registry/secrets/default/runner-token"
+        );
+        assert_eq!(v["rejects"][0]["mandatory"], true, "{v}");
+        let why = v["rejects"][0]["reason"].as_str().unwrap();
+        assert!(why.contains("--reissue-legacy-sa-tokens"), "{why}");
+        assert!(!dd.join("store").exists());
+    }
+
+    let dd = root.join("reissued");
+    let (code, v, err) = import(&[s(&snap), "--data-dir", s(&dd), "--reissue-legacy-sa-tokens"]);
+    assert_eq!(code, 0, "{v}\n{err}");
+    assert_eq!(
+        v["reissued_legacy_sa_tokens"],
+        json!(["default/runner-token"]),
+        "{v}"
+    );
+
+    let mut config = ServerConfig::for_tests(&dd);
+    config.enable_controllers = true;
+    let server = Box::pin(SingleNodeServer::start(config)).await.unwrap();
+    let base = RemoteClientConfig::from_kubeconfig_file(server.kubeconfig_path())
+        .unwrap()
+        .with_wire_format(WirePreference::JsonOnly);
+    let admin = RemoteClient::from_config(base.clone()).unwrap();
+    let ctx = RequestContext::default();
+    let mut token = None;
+    for _ in 0..120 {
+        let (_, body) = admin
+            .get_path(&ctx, "/api/v1/namespaces/default/secrets/runner-token")
+            .await
+            .unwrap();
+        let mut w = Vec::new();
+        let got: Secret =
+            rk_wire::decode_json(&body, &rk_wire::DecodeOptions::default(), &mut w).unwrap();
+        let t = got
+            .data
+            .and_then(|d| d.get("token").cloned().flatten())
+            .filter(|t| !t.is_empty());
+        if let Some(t) = t {
+            token = Some(String::from_utf8(t).unwrap());
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    }
+    let token = token.expect("the token controller never reissued the token");
+    assert_ne!(token, old_token, "the source token was kept");
+
+    let review = |tok: &str| {
+        let client = RemoteClient::from_config(base.clone().with_auth(ClientAuth::Bearer(
+            TokenSource::Static(tok.to_owned().into()),
+        )))
+        .unwrap();
+        async move {
+            client
+                .create(
+                    &RequestContext::default(),
+                    &CollectionRef::new(
+                        GroupVersionResource::new(
+                            "authentication.k8s.io",
+                            "v1",
+                            "selfsubjectreviews",
+                        ),
+                        NamespaceScope::Cluster,
+                    ),
+                    EncodedBody::new(
+                        ContentFormat::Json,
+                        br#"{"apiVersion":"authentication.k8s.io/v1","kind":"SelfSubjectReview"}"#
+                            .to_vec(),
+                    ),
+                    &CreateOptions::default(),
+                )
+                .await
+        }
+    };
+    let ok = review(&token)
+        .await
+        .expect("the reissued token did not authenticate");
+    let body: Value = serde_json::from_slice(&ok.body.bytes).unwrap();
+    assert_eq!(
+        body["status"]["userInfo"]["username"], "system:serviceaccount:default:runner",
+        "{body}"
+    );
+    let old = review(&old_token)
+        .await
+        .err()
+        .expect("the source token authenticated");
+    assert!(old.is_unauthorized(), "{old}");
+    Box::pin(server.shutdown()).await.unwrap();
+}
