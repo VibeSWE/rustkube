@@ -31,6 +31,9 @@
 #   relative deletionTimestamp within 2 s).
 #     a: s1 DELETE gracePeriodSeconds=int64 max; s2 DELETE grace 5; s3 5 s later DELETE grace 1; s4 DELETE grace 0
 #     b: (spec.terminationGracePeriodSeconds=int64 max) s1 plain DELETE; s2 after the server restart; s3 DELETE grace 0
+#   f332_r5_cronjob_suspended_months_resumed_creates_job (r5, counted): suspended "* * * 1-4 *" CronJob, lastScheduleTime
+#                                           2026-03-31 via /status, resumed -> a Job, no InvalidSchedule
+#   f332_r5_poststart_hook_huge_grace_info  (r5, INFO) grace 1e10 + 5 s postStart exec hook (real only on kind)
 #   f332_c_cronjob_last_schedule_far_past   CronJob '@every 1s' (Forbid) whose status.lastScheduleTime is set to
 #                                           1970-01-01T00:00:01Z via /status: the server stays up and a control CronJob
 #                                           '@every 10s' keeps firing (its lastScheduleTime advances >= 2 times in 45 s)
@@ -44,6 +47,7 @@ die() { log "SETUP FAILED: $*"; exit 4; }
 R=/var/lib/rkf332; KC=$R/admin.kubeconfig; NS=f332; RK_PID=; LOGOFF=1
 I64MAX=9223372036854775807; I32MAX=2147483647
 PAUSE=registry.k8s.io/pause:3.10
+BUSYR5="docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
 cleanup() { rc=$?; [ -n "$RK_PID" ] && kill "$RK_PID" 2>/dev/null; wait 2>/dev/null
   [ "$SIDE" = kind ] && kind delete cluster --name rkf332 >/dev/null 2>&1; exit $rc; }
 trap cleanup EXIT
@@ -253,6 +257,50 @@ if alive && [ "$nchg" -ge 2 ]; then case_line f332_c_cronjob_last_schedule_far_p
 elif alive; then case_line f332_c_cronjob_last_schedule_far_past FAIL "server alive but the control CronJob did not keep firing; $cwhy"
 else case_line f332_c_cronjob_last_schedule_far_past FAIL "server died: $(panic_line); $cwhy"; recover; fi
 k -n "$NS" delete cronjob f332-cjold f332-cjctl >/dev/null 2>&1 || true
+# r5 (coordinator 2026-12-14, optional cases for the r5 head)
+# (3) f332_r5_cronjob_suspended_months_resumed_creates_job: a suspended '* * * 1-4 *' CronJob whose status.lastScheduleTime is
+#     set (via /status) to 2026-03-31T00:00:00Z, then resumed: the missed April run is due, so a Job is created and no
+#     InvalidSchedule Event is raised (no fake clock: the far-past lastScheduleTime stands in for "resumed much later").
+cat <<EOF | mk "/registry/cronjobs/$NS/f332-cjsusp"
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: f332-cjsusp, namespace: $NS}
+spec: {schedule: "* * * 1-4 *", suspend: true, concurrencyPolicy: Allow, jobTemplate: {spec: {activeDeadlineSeconds: 30, template: {spec: {restartPolicy: Never, containers: [{name: c, image: $PAUSE}]}}}}}
+EOF
+sleep 3
+k -n "$NS" patch cronjob f332-cjsusp --subresource=status --type=merge -p '{"status":{"lastScheduleTime":"2026-03-31T00:00:00Z"}}' >"$O/r5-cron-status.out" 2>&1 || true
+k -n "$NS" patch cronjob f332-cjsusp --type=merge -p '{"spec":{"suspend":false}}' >"$O/r5-cron-resume.out" 2>&1 || true
+sjobs=""; for _ in $(seq 1 45); do sleep 1
+  sjobs=$(k -n "$NS" get jobs -o json 2>/dev/null | python3 -I -c 'import json, sys
+print(" ".join(j["metadata"]["name"] + "@" + j["metadata"].get("annotations", {}).get("batch.kubernetes.io/cronjob-scheduled-timestamp", "?")
+               for j in json.load(sys.stdin)["items"] if any(o.get("name") == "f332-cjsusp" for o in j["metadata"].get("ownerReferences", []))))' 2>/dev/null || true)
+  [ -n "$sjobs" ] && break; done
+slst=$(k -n "$NS" get cronjob f332-cjsusp -o 'jsonpath={.status.lastScheduleTime}' 2>/dev/null || true)
+sev=$(k -n "$NS" get events --field-selector involvedObject.name=f332-cjsusp -o 'jsonpath={range .items[*]}{.reason}:{.message}{"\n"}{end}' 2>/dev/null | cut -c1-160 | sort -u | tr '\n' ' ' || true)
+swhy="status patch: $(tr '\n' ' ' <"$O/r5-cron-status.out" | cut -c1-80); jobs: ${sjobs:-none}; lastScheduleTime after: ${slst:-none}; events: ${sev:-none}"
+if ! alive; then case_line f332_r5_cronjob_suspended_months_resumed_creates_job FAIL "server died: $(panic_line); $swhy"; recover
+elif [ -n "$sjobs" ] && [[ "$sev" != *InvalidSchedule* ]]; then case_line f332_r5_cronjob_suspended_months_resumed_creates_job PASS "$swhy"
+else case_line f332_r5_cronjob_suspended_months_resumed_creates_job FAIL "no Job or InvalidSchedule within 45 s; $swhy"; fi
+k -n "$NS" delete cronjob f332-cjsusp --cascade=foreground --wait=false >/dev/null 2>&1 || true
+# (2) INFO: grace 10000000000 + a 5 s postStart exec hook -> the container starts, no 2 s hook timeout. The rustkube sides run
+#     --fake-runtime (the hook does not really execute), so only kind's line is a real reference; never counted here.
+cat <<EOF | mk "/registry/pods/$NS/f332-hook"
+apiVersion: v1
+kind: Pod
+metadata: {name: f332-hook, namespace: $NS}
+spec:
+  terminationGracePeriodSeconds: 10000000000
+  containers:
+  - name: c
+    image: $BUSYR5
+    command: ["sh", "-c", "sleep 3600"]
+    lifecycle: {postStart: {exec: {command: ["sh", "-c", "sleep 5; echo done > /tmp/poststart"]}}}
+EOF
+hst=""; for _ in $(seq 1 60); do sleep 1; hst=$(k -n "$NS" get pod f332-hook -o 'jsonpath={.status.phase}/{.status.containerStatuses[0].ready}/{.status.containerStatuses[0].restartCount}' 2>/dev/null || true); [[ "$hst" == Running/true/* ]] && break; done
+hev=$(k -n "$NS" get events --field-selector involvedObject.name=f332-hook -o 'jsonpath={range .items[*]}{.reason}{" "}{end}' 2>/dev/null || true)
+if alive; then case_line f332_r5_poststart_hook_huge_grace_info INFO "phase/ready/restarts ${hst:-none}; events: ${hev:-none}; FailedPostStartHook: $([[ "$hev" == *FailedPostStartHook* ]] && echo yes || echo no) ($SIDE)"
+else case_line f332_r5_poststart_hook_huge_grace_info INFO "server died: $(panic_line)"; recover; fi
+k -n "$NS" delete pod f332-hook --grace-period=0 --force >/dev/null 2>&1 || true
 cat <<EOF | mk "/registry/deployments/$NS/f332-dep"
 apiVersion: apps/v1
 kind: Deployment
