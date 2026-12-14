@@ -209,7 +209,7 @@ impl RkClient for GateClient {
         async move {
             if let Some(code) = fail {
                 return Err(ClientError::from_status(Status::failure(
-                    code,
+                    i32::from(code),
                     if code == 422 {
                         "Invalid"
                     } else {
