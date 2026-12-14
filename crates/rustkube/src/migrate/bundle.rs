@@ -112,29 +112,42 @@ fn items(data: &[u8]) -> Result<Items, Error> {
     Ok(out)
 }
 
-/// Checks one `List`'s metadata; returns its collection revision.
+/// Checks one `List`'s metadata; returns its collection revision. Fail-closed
+/// (RC16FA-04-A): `metadata` must be an object (or absent), `continue` absent, null or
+/// the empty string, and `remainingItemCount` absent, null or the integer 0. Any other
+/// value, of any type, may mark one page of a paginated list and is refused rather
+/// than read as a complete collection.
 fn check_list(o: &serde_json::Map<String, Value>) -> Result<Option<u64>, Error> {
     let kind = o.get("kind").and_then(Value::as_str).unwrap_or_default();
-    let meta = o.get("metadata");
-    let cont = meta
-        .and_then(|m| m.get("continue"))
-        .and_then(Value::as_str)
-        .unwrap_or_default();
-    if !cont.is_empty() {
-        return Err(incomplete(format!(
-            "a {kind} has a non-empty metadata.continue: it is one page of a paginated list, \
-             not the whole collection (export without --chunk-size limits, e.g. \
-             `kubectl get ... -o json --chunk-size=0`)"
-        )));
+    let meta = match o.get("metadata") {
+        None | Some(Value::Null) => None,
+        Some(Value::Object(m)) => Some(m),
+        Some(other) => {
+            return Err(incomplete(format!(
+                "a {kind} has metadata {other}, not an object: its pagination state is unknown"
+            )));
+        }
+    };
+    match meta.and_then(|m| m.get("continue")) {
+        None | Some(Value::Null) => {}
+        Some(Value::String(c)) if c.is_empty() => {}
+        Some(other) => {
+            return Err(incomplete(format!(
+                "a {kind} has metadata.continue {other}: it is one page of a paginated list, \
+                 not the whole collection (export without --chunk-size limits, e.g. \
+                 `kubectl get ... -o json --chunk-size=0`)"
+            )));
+        }
     }
-    let remaining = meta
-        .and_then(|m| m.get("remainingItemCount"))
-        .and_then(Value::as_i64)
-        .unwrap_or(0);
-    if remaining > 0 {
-        return Err(incomplete(format!(
-            "a {kind} reports {remaining} remaining item(s): it is not the whole collection"
-        )));
+    match meta.and_then(|m| m.get("remainingItemCount")) {
+        None | Some(Value::Null) => {}
+        Some(n) if n.as_u64() == Some(0) => {}
+        Some(other) => {
+            return Err(incomplete(format!(
+                "a {kind} has metadata.remainingItemCount {other}: it is not the whole \
+                 collection"
+            )));
+        }
     }
     let wrapped = Value::Object(o.clone());
     parse_rv(&wrapped, &|| format!("{kind} metadata"))
@@ -322,7 +335,12 @@ pub fn read_bundle(data: &[u8]) -> Result<Source, Error> {
     // above every surviving item (deletions after the newest write).
     head = head.max(collection_rv);
     for key in unversioned {
-        head += 1;
+        head = head.checked_add(1).ok_or_else(|| {
+            incomplete(
+                "JSON bundle: no revision is left for an object without metadata.resourceVersion \
+                 (the collection resourceVersion is at the end of the revision space)",
+            )
+        })?;
         if let Some(kv) = kvs.get_mut(&key) {
             kv.create_rev = head;
             kv.mod_rev = head;
