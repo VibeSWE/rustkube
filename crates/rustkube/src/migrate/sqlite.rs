@@ -1,7 +1,7 @@
 //! Read-only SQLite reader for K3s' kine `state.db`: the database header, table
-//! b-trees (interior / leaf pages, overflow chains), the record format, and the
-//! write-ahead log (`state.db-wal`) overlay of committed frames — so a copy of a
-//! live K3s data dir (WAL not yet checkpointed) imports exactly what K3s committed.
+//! b-trees (interior / leaf pages, overflow chains) and the record format. A
+//! write-ahead log (`state.db-wal`) that holds frames is refused, never applied
+//! ([`check_wal`]): import a cleanly stopped K3s, whose WAL SQLite has checkpointed.
 //!
 //! kine's `kine` table is an append-only event log: one row per write
 //! (`id` = revision, `created` / `deleted` flags, `create_revision`,
@@ -16,8 +16,6 @@ use super::source::{Format, Source, SourceKv};
 use super::{Error, ErrorKind};
 
 const HEADER: &[u8; 16] = b"SQLite format 3\0";
-const WAL_MAGIC_LE: u32 = 0x377f_0682;
-const WAL_MAGIC_BE: u32 = 0x377f_0683;
 const WAL_HEADER: usize = 32;
 const WAL_FRAME_HEADER: usize = 24;
 const MAX_DEPTH: usize = 40;
@@ -148,7 +146,6 @@ fn record(p: &[u8]) -> Option<Vec<Col<'_>>> {
 
 struct Db<'a> {
     base: &'a [u8],
-    overlay: BTreeMap<u32, &'a [u8]>,
     page_size: usize,
     usable: usize,
     pages: u32,
@@ -161,9 +158,6 @@ impl<'a> Db<'a> {
                 "page {n} out of range (1..={})",
                 self.pages
             )));
-        }
-        if let Some(p) = self.overlay.get(&n) {
-            return Ok(p);
         }
         let start = usize::try_from(n - 1)
             .ok()
@@ -251,305 +245,34 @@ impl<'a> Db<'a> {
     }
 }
 
-/// SQLite WAL checksum over `data` (8-byte chunks) continuing from `s`.
-fn wal_cksum(data: &[u8], big_endian: bool, mut s: (u32, u32)) -> (u32, u32) {
-    for c in data.chunks_exact(8) {
-        let (x0, x1) = cksum_words(c, big_endian);
-        s.0 = s.0.wrapping_add(x0).wrapping_add(s.1);
-        s.1 = s.1.wrapping_add(x1).wrapping_add(s.0);
+/// The smallest sidecar that could hold one complete frame at any page size: the WAL
+/// header, one frame header and a 512-byte page.
+const MIN_WAL_WITH_FRAME: usize = WAL_HEADER + WAL_FRAME_HEADER + 512;
+
+/// RC16FA-03 (rc17): the `-wal` sidecar is never applied. SQLite checkpoints the WAL
+/// into the database and removes it when its last connection closes cleanly, so a
+/// cleanly stopped K3s leaves no sidecar, an empty one or a header-only one — accepted
+/// (nothing to apply). A sidecar long enough to hold a complete frame (committed or
+/// not, at any page size) is refused before the database is read: telling a lost or
+/// damaged commit from a discarded tail needs SQLite's own recovery, which this
+/// read-only reader does not attempt. The database and the sidecar are only read.
+fn check_wal(wal: &[u8]) -> Result<String, Error> {
+    if wal.len() >= MIN_WAL_WITH_FRAME {
+        return Err(Error::new(
+            ErrorKind::Refused,
+            format!(
+                "state.db-wal holds uncheckpointed frames ({} bytes): start and cleanly stop \
+                 K3s, or checkpoint a COPY with `sqlite3 COPY.db 'PRAGMA \
+                 wal_checkpoint(TRUNCATE)'`, or export a JSON bundle with kubectl; nothing \
+                 was written",
+                wal.len()
+            ),
+        ));
     }
-    s
-}
-
-/// The two 32-bit words of one 8-byte checksum step, in the WAL's checksum byte order.
-fn cksum_words(c: &[u8], big_endian: bool) -> (u32, u32) {
-    let w = |o: usize| {
-        let b = [
-            c.get(o).copied().unwrap_or(0),
-            c.get(o + 1).copied().unwrap_or(0),
-            c.get(o + 2).copied().unwrap_or(0),
-            c.get(o + 3).copied().unwrap_or(0),
-        ];
-        if big_endian {
-            u32::from_be_bytes(b)
-        } else {
-            u32::from_le_bytes(b)
-        }
-    };
-    (w(0), w(4))
-}
-
-/// The committed state a WAL sidecar adds to its database.
-struct WalOverlay<'a> {
-    /// Newest committed image of every page.
-    pages: BTreeMap<u32, &'a [u8]>,
-    /// Database size in pages after the last commit (`None`: no commit).
-    size: Option<u32>,
-    /// Integrity facts worth reporting.
-    notes: Vec<String>,
-}
-
-/// SQLite WAL format version (`sqlite3WalOpen`'s `WAL_MAX_VERSION`).
-const WAL_VERSION: u32 = 3_007_000;
-
-fn wal_corrupt(msg: impl Into<String>) -> Error {
-    corrupt(format!(
-        "`-wal` sidecar: {}; refusing to import an older state than the source committed \
-         (copy a consistent offline backup: stop K3s first, or use `sqlite3 state.db \
-         \".backup copy.db\"`)",
-        msg.into()
+    Ok(format!(
+        "SQLite WAL: the sidecar holds no complete frame ({} bytes); nothing to apply",
+        wal.len()
     ))
-}
-
-/// One complete WAL frame.
-struct Frame<'a> {
-    pgno: u32,
-    commit: u32,
-    salts: (u32, u32),
-    stored: (u32, u32),
-    header: &'a [u8],
-    data: &'a [u8],
-}
-
-impl Frame<'_> {
-    /// The running checksum after this frame, continuing from `prev`.
-    fn chain(&self, big: bool, prev: (u32, u32)) -> (u32, u32) {
-        wal_cksum(
-            self.data,
-            big,
-            wal_cksum(self.header.get(..8).unwrap_or_default(), big, prev),
-        )
-    }
-
-    /// The `(page number, commit size)` header words (checksum byte order) that would
-    /// make this frame's page and stored checksum verify after `prev`: the checksum
-    /// recurrence is run backwards over the page from the stored value (each step is
-    /// invertible), which leaves the state right after the two header words.
-    fn implied_header(&self, big: bool, prev: (u32, u32)) -> (u32, u32) {
-        let mut s = self.stored;
-        for c in self.data.chunks_exact(8).rev() {
-            let (x0, x1) = cksum_words(c, big);
-            let s1 = s.1.wrapping_sub(x1).wrapping_sub(s.0);
-            s = (s.0.wrapping_sub(x0).wrapping_sub(s1), s1);
-        }
-        let pgno = s.0.wrapping_sub(prev.0).wrapping_sub(prev.1);
-        (pgno, s.1.wrapping_sub(prev.1).wrapping_sub(s.0))
-    }
-
-    /// Whether this frame belongs to the generation `salts` and verifies after `prev`.
-    fn valid(&self, big: bool, salts: (u32, u32), prev: (u32, u32)) -> bool {
-        self.salts == salts && self.pgno != 0 && self.chain(big, prev) == self.stored
-    }
-}
-
-/// The complete frame at byte offset `at`, if the WAL holds one there.
-fn wal_frame(wal: &[u8], at: usize, page_size: usize) -> Option<Frame<'_>> {
-    let frame = wal.get(at..at.checked_add(WAL_FRAME_HEADER + page_size)?)?;
-    let (header, data) = frame.split_at(WAL_FRAME_HEADER);
-    Some(Frame {
-        pgno: be32(header, 0)?,
-        commit: be32(header, 4)?,
-        salts: (be32(header, 8)?, be32(header, 12)?),
-        stored: (be32(header, 16)?, be32(header, 20)?),
-        header,
-        data,
-    })
-}
-
-/// A verified WAL header: `(big-endian checksums, salts, header checksum)`.
-type WalHeader = (bool, (u32, u32), (u32, u32));
-
-/// Verifies the WAL header against the database's page size.
-fn wal_header(wal: &[u8], page_size: usize) -> Result<WalHeader, Error> {
-    let (Some(head), Some(magic), Some(version), Some(ps)) =
-        (wal.get(..24), be32(wal, 0), be32(wal, 4), be32(wal, 8))
-    else {
-        return Err(wal_corrupt(format!(
-            "{} byte(s), shorter than its 32-byte header",
-            wal.len()
-        )));
-    };
-    let big = match magic {
-        WAL_MAGIC_BE => true,
-        WAL_MAGIC_LE => false,
-        m => return Err(wal_corrupt(format!("bad header magic {m:#010x}"))),
-    };
-    if version != WAL_VERSION {
-        return Err(wal_corrupt(format!(
-            "unsupported WAL format version {version}"
-        )));
-    }
-    let wal_ps = if ps == 1 {
-        65536
-    } else {
-        usize::try_from(ps).unwrap_or(0)
-    };
-    if wal_ps != page_size {
-        return Err(wal_corrupt(format!(
-            "page size {wal_ps} differs from the database's {page_size}"
-        )));
-    }
-    let (Some(salt1), Some(salt2), Some(c1), Some(c2)) =
-        (be32(wal, 16), be32(wal, 20), be32(wal, 24), be32(wal, 28))
-    else {
-        return Err(wal_corrupt("truncated header"));
-    };
-    if wal_cksum(head, big, (0, 0)) != (c1, c2) {
-        return Err(wal_corrupt("header checksum mismatch"));
-    }
-    Ok((big, (salt1, salt2), (c1, c2)))
-}
-
-/// After the checksum chain broke at byte offset `bad` (frame number `frame_no`, `sum`
-/// the running checksum before it), RC16FA-03-A.
-///
-/// SQLite's own recovery (`walIndexRecover`, src/wal.c:1496-1497 in 3.46.1) stops at
-/// the first frame that fails `walDecodeFrame` (salts, page number, checksum:
-/// wal.c:1007-1030) and keeps the last commit before it (wal.c:1502-1504), so K3s
-/// restarted on these files would serve exactly that older state. Import refuses
-/// wherever the WAL itself shows that a committed transaction would vanish:
-///
-/// * any complete frame after the break that carries the current salts or continues
-///   the recomputed chain (interior damage, e.g. a damaged penultimate checksum);
-/// * a complete current-generation commit frame that fails its checksum;
-/// * a current-generation frame with commit size 0 whose page and stored checksum,
-///   run backwards ([`Frame::implied_header`]), imply its own page number with a
-///   nonzero commit size: only the commit word was damaged;
-/// * other salts that do not prove an earlier generation: a restart increments salt-1
-///   and draws a new salt-2 (wal.c:2143-2146), so both must differ, salt-1 must be
-///   lower, the header must have restarted (checkpoint sequence > 0; a fresh header
-///   draws random salts, wal.c:4049), and the frame must not continue this chain.
-///
-/// What remains accepted is what SQLite discards and nothing in the WAL contradicts:
-/// a partial trailing frame, an unfinished non-commit frame, and leftovers of an
-/// earlier generation.
-fn check_tail(
-    wal: &[u8],
-    page_size: usize,
-    big: bool,
-    salts: (u32, u32),
-    bad: usize,
-    frame_no: usize,
-    sum: (u32, u32),
-) -> Result<(), Error> {
-    let frame_len = WAL_FRAME_HEADER + page_size;
-    let Some(b) = wal_frame(wal, bad, page_size) else {
-        return Ok(());
-    };
-    let recomputed = b.chain(big, sum);
-    // Later evidence first: a frame of the current generation after the break proves
-    // interior damage, whatever the breaking frame is.
-    let mut chain = recomputed;
-    let mut j = bad + frame_len;
-    while let Some(f) = wal_frame(wal, j, page_size) {
-        let later = frame_no + (j - bad) / frame_len;
-        let next = f.chain(big, chain);
-        if f.salts == salts || next == f.stored {
-            return Err(wal_corrupt(format!(
-                "frame {frame_no} fails its checksum, but frame {later} after it still \
-                 belongs to the current WAL generation (interior corruption)"
-            )));
-        }
-        chain = next;
-        j += frame_len;
-    }
-    if b.salts == salts {
-        if b.commit != 0 {
-            return Err(wal_corrupt(format!(
-                "frame {frame_no} is a complete commit frame of the current WAL generation that \
-                 fails its checksum (damage after commit cannot be told from a torn write)"
-            )));
-        }
-        // RC16FA-03-A: a zero commit size is only the frame's own, unchecked word. If the
-        // page and stored checksum imply exactly this page number with a nonzero commit
-        // size, only the commit word was damaged: a committed transaction would vanish.
-        let (pgno, commit) = b.implied_header(big, sum);
-        let own_pgno = cksum_words(b.header, big).0;
-        if pgno == own_pgno && commit != 0 {
-            return Err(wal_corrupt(format!(
-                "frame {frame_no} fails its checksum only through its commit-size word: its \
-                 page and checksum are those of a commit frame (damage after commit)"
-            )));
-        }
-        return Ok(());
-    }
-    // An earlier generation: a WAL restart increments salt-1 and draws a new salt-2
-    // (SQLite `walRestartHdr`), so a leftover frame has both salts different, salt-1
-    // lower (by the number of restarts since), and only a header that has restarted
-    // (checkpoint sequence above 0) can have leftovers of another generation.
-    let restarts = salts.0.wrapping_sub(b.salts.0);
-    let checkpoint_seq = be32(wal, 12).unwrap_or(0);
-    if b.salts.1 == salts.1
-        || restarts == 0
-        || restarts >= 1 << 31
-        || checkpoint_seq == 0
-        || recomputed == b.stored
-    {
-        return Err(wal_corrupt(format!(
-            "frame {frame_no} has other salts that do not prove an earlier WAL generation \
-             (damaged salts, or a header that never restarted)"
-        )));
-    }
-    Ok(())
-}
-
-/// Committed WAL frames, fail-closed (RC16FA-03): an empty sidecar adds nothing, but a
-/// non-empty one must carry a valid header (magic, version, the database's page size,
-/// header checksum). Frames are applied up to the last commit of the valid checksum
-/// chain. The chain may end only in what SQLite's own recovery also discards and
-/// nothing else explains ([`check_tail`]): a torn trailing frame, an unfinished
-/// non-commit frame, or frames left over from before a WAL restart. Anything that may
-/// hide a later commit is refused rather than silently importing an older state.
-fn wal_overlay(wal: &[u8], page_size: usize) -> Result<WalOverlay<'_>, Error> {
-    let mut out = WalOverlay {
-        pages: BTreeMap::new(),
-        size: None,
-        notes: Vec::new(),
-    };
-    if wal.is_empty() {
-        out.notes
-            .push("SQLite WAL: empty sidecar (no uncheckpointed commits)".to_owned());
-        return Ok(out);
-    }
-    let (big, salts, mut sum) = wal_header(wal, page_size)?;
-    let frame_len = WAL_FRAME_HEADER + page_size;
-    let mut pending: Vec<(u32, &[u8])> = Vec::new();
-    let mut at = WAL_HEADER;
-    let mut frame_no = 0usize;
-    let mut broke_at = None;
-    while let Some(f) = wal_frame(wal, at, page_size) {
-        frame_no += 1;
-        if !f.valid(big, salts, sum) {
-            broke_at = Some(at);
-            break;
-        }
-        sum = f.stored;
-        pending.push((f.pgno, f.data));
-        if f.commit != 0 {
-            out.pages.extend(pending.drain(..));
-            out.size = Some(f.commit);
-        }
-        at += frame_len;
-    }
-    if let Some(bad) = broke_at {
-        check_tail(wal, page_size, big, salts, bad, frame_no, sum)?;
-        out.notes.push(format!(
-            "SQLite WAL: frame {frame_no} and after are a torn tail or a pre-restart \
-             leftover (discarded, as SQLite's recovery does)"
-        ));
-    } else if at < wal.len() {
-        out.notes.push(format!(
-            "SQLite WAL: {} byte(s) of a torn trailing frame discarded",
-            wal.len() - at
-        ));
-    }
-    if !pending.is_empty() {
-        out.notes.push(format!(
-            "SQLite WAL: {} uncommitted frame(s) after the last commit discarded",
-            pending.len()
-        ));
-    }
-    Ok(out)
 }
 
 /// Column names of a `CREATE TABLE` statement, in declaration order.
@@ -587,10 +310,11 @@ fn columns(sql: &str) -> Vec<String> {
         .collect()
 }
 
-fn open<'a>(data: &'a [u8], wal: Option<&'a [u8]>) -> Result<(Db<'a>, Vec<String>), Error> {
+fn open<'a>(data: &'a [u8], wal: Option<&[u8]>) -> Result<(Db<'a>, Vec<String>), Error> {
     if !looks_like(data) {
         return Err(corrupt("missing `SQLite format 3` header"));
     }
+    let notes: Vec<String> = wal.map(check_wal).transpose()?.into_iter().collect();
     let raw_ps = be16(data, 16).ok_or_else(|| corrupt("truncated header"))?;
     let page_size = if raw_ps == 1 {
         65536
@@ -612,25 +336,11 @@ fn open<'a>(data: &'a [u8], wal: Option<&'a [u8]>) -> Result<(Db<'a>, Vec<String
         (Some(n), Some(a), Some(b)) if n > 0 && a == b => n,
         _ => file_pages,
     };
-    let mut notes = Vec::new();
-    let (overlay, wal_size) = match wal {
-        None => (BTreeMap::new(), None),
-        Some(w) => {
-            let o = wal_overlay(w, page_size)?;
-            notes.push(format!(
-                "SQLite WAL: {} committed page image(s) applied",
-                o.pages.len()
-            ));
-            notes.extend(o.notes);
-            (o.pages, o.size)
-        }
-    };
     let db = Db {
         base: data,
-        overlay,
         page_size,
         usable: page_size.saturating_sub(reserved),
-        pages: wal_size.unwrap_or(header_pages),
+        pages: header_pages,
     };
     if db.usable < 480 {
         return Err(corrupt("usable page size below 480 bytes"));
@@ -667,7 +377,7 @@ const KINE_COLS: [&str; 8] = [
     "value",
 ];
 
-/// Reads the live keyspace of a kine `state.db` (with its optional `-wal`).
+/// Reads the live keyspace of a kine `state.db` (its optional `-wal` must hold no frame).
 pub fn read_kine(data: &[u8], wal: Option<&[u8]>) -> Result<Source, Error> {
     let (db, notes) = open(data, wal)?;
     let (root, cols) = table(&db, "kine")?.ok_or_else(|| {

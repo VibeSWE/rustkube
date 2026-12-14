@@ -27,7 +27,7 @@ pub struct SourceKv {
 pub enum Format {
     /// etcd v3 bbolt snapshot (`etcdctl snapshot save`, `k3s etcd-snapshot`).
     Etcd,
-    /// K3s / kine SQLite `state.db` (plus its `-wal` sidecar).
+    /// K3s / kine SQLite `state.db` (its `-wal` sidecar must hold no frame).
     Sqlite,
     /// JSON object export (`kubectl get -o json` `List`s).
     Bundle,

@@ -27,323 +27,123 @@ fn assert_refused(root: &Path, name: &str, src: &[&Path], args: &[&str], code: u
     v
 }
 
-/// The salts of the fixture WALs' current generation.
-const SALTS: (u32, u32) = (0x1234_5678, 0x9abc_def0);
-
-/// A WAL frame: `(pgno, page, commit size)`.
-type WalFrame = (u32, Vec<u8>, u32);
-
-/// The frames of one transaction from `from` to `to`, the last one its commit.
-fn txn(from: &[u8], to: &[u8]) -> Vec<WalFrame> {
-    let pages = to.len() / PS;
-    let mut frames: Vec<WalFrame> = (0..pages)
-        .filter(|&i| from.get(i * PS..(i + 1) * PS) != Some(&to[i * PS..(i + 1) * PS]))
-        .map(|i| ((i + 1) as u32, to[i * PS..(i + 1) * PS].to_vec(), 0))
-        .collect();
-    assert!(!frames.is_empty());
-    frames.last_mut().unwrap().2 = pages as u32;
-    frames
-}
-
-/// Appends `frames` with `salts`, continuing the running checksum `sum`; returns the
-/// frame offsets.
-fn push_frames(
-    w: &mut Vec<u8>,
-    salts: (u32, u32),
-    sum: &mut (u32, u32),
-    frames: Vec<WalFrame>,
-) -> Vec<usize> {
-    let mut offs = Vec::new();
-    for (pgno, data, commit) in frames {
-        offs.push(w.len());
-        let mut fh = Vec::new();
-        fh.extend_from_slice(&pgno.to_be_bytes());
-        fh.extend_from_slice(&commit.to_be_bytes());
-        fh.extend_from_slice(&salts.0.to_be_bytes());
-        fh.extend_from_slice(&salts.1.to_be_bytes());
-        *sum = wal_cksum(&data, wal_cksum(&fh[..8], *sum));
-        fh.extend_from_slice(&sum.0.to_be_bytes());
-        fh.extend_from_slice(&sum.1.to_be_bytes());
-        w.extend_from_slice(&fh);
-        w.extend_from_slice(&data);
-    }
-    offs
-}
-
-/// A WAL header for [`SALTS`] (checkpoint sequence 1: it has restarted once) followed
-/// by `frames`; returns the bytes, the running checksum after the last frame and the
-/// frame offsets.
-fn wal_frames(frames: Vec<WalFrame>) -> (Vec<u8>, (u32, u32), Vec<usize>) {
-    wal_frames_seq(1, frames)
-}
-
-/// [`wal_frames`] with the header's checkpoint sequence `seq`.
-fn wal_frames_seq(seq: u32, frames: Vec<WalFrame>) -> (Vec<u8>, (u32, u32), Vec<usize>) {
+/// A WAL header (page size [`PS`], checkpoint sequence 1) with no frame.
+fn wal_header() -> Vec<u8> {
     let mut w = Vec::new();
-    w.extend_from_slice(&0x377f_0682u32.to_be_bytes());
-    w.extend_from_slice(&3_007_000u32.to_be_bytes());
-    w.extend_from_slice(&(PS as u32).to_be_bytes());
-    w.extend_from_slice(&seq.to_be_bytes());
-    w.extend_from_slice(&SALTS.0.to_be_bytes());
-    w.extend_from_slice(&SALTS.1.to_be_bytes());
-    let mut sum = wal_cksum(&w[..24], (0, 0));
+    for word in [
+        0x377f_0682u32,
+        3_007_000,
+        PS as u32,
+        1,
+        0x1234_5678,
+        0x9abc_def0,
+    ] {
+        w.extend_from_slice(&word.to_be_bytes());
+    }
+    let sum = wal_cksum(&w[..24], (0, 0));
     w.extend_from_slice(&sum.0.to_be_bytes());
     w.extend_from_slice(&sum.1.to_be_bytes());
-    let offs = push_frames(&mut w, SALTS, &mut sum, frames);
-    (w, sum, offs)
+    w
 }
 
-/// A WAL with one committed transaction per `(from, to)` step; returns the bytes and
-/// the frame offsets.
-fn wal_of(steps: &[(&[u8], &[u8])]) -> (Vec<u8>, Vec<usize>) {
-    let (w, _, offs) = wal_frames(steps.iter().flat_map(|(f, t)| txn(f, t)).collect());
-    (w, offs)
+/// [`wal_header`] plus one checksummed frame for page `pgno` (`commit` its commit size).
+fn wal_one_frame(pgno: u32, commit: u32, page: &[u8]) -> Vec<u8> {
+    let mut w = wal_header();
+    let mut sum = (
+        u32::from_be_bytes(w[24..28].try_into().unwrap()),
+        u32::from_be_bytes(w[28..32].try_into().unwrap()),
+    );
+    let mut fh = Vec::new();
+    for word in [pgno, commit, 0x1234_5678, 0x9abc_def0] {
+        fh.extend_from_slice(&word.to_be_bytes());
+    }
+    sum = wal_cksum(page, wal_cksum(&fh[..8], sum));
+    fh.extend_from_slice(&sum.0.to_be_bytes());
+    fh.extend_from_slice(&sum.1.to_be_bytes());
+    w.extend_from_slice(&fh);
+    w.extend_from_slice(page);
+    w
 }
 
-/// RC16FA-03: a non-empty sidecar with a bad header, or interior corruption with intact
-/// later commits, is refused (exit 3) instead of silently importing an older state; a
-/// genuinely torn tail is what SQLite's own recovery discards and still imports the
-/// last complete commit.
+/// RC16FA-03 (rc17): the kine `-wal` sidecar is never applied. An absent, empty or
+/// header-only sidecar (no complete frame) imports exactly the database; any sidecar
+/// that can hold a frame — committed or not, valid or damaged — is refused (exit 4,
+/// with the checkpoint hint), nothing is written and neither file is modified.
 #[test]
-fn kine_wal_damage_is_refused_and_a_torn_tail_is_not() {
+fn kine_wal_frames_are_refused_and_an_empty_sidecar_is_not() {
     let root = test_dir("integrity-kine-wal");
     let h = history(false);
     let etcd = write_fixture(&root, "etcd.db", &etcd_snapshot(&h));
     let (code, e, _) = import(&[s(&etcd), "--data-dir", s(&root.join("e")), "--dry-run"]);
     assert_eq!(code, 0, "{e}");
-    let want = e["checkpoint_sha256"].clone();
-
     let rows = kine_rows(&h);
     let base = sqlite_db(&rows[..rows.len() - 2]);
-    let mid = sqlite_db(&rows[..rows.len() - 1]);
     let full = sqlite_db(&rows);
-    assert_eq!((base.len(), mid.len()), (full.len(), full.len()));
-    let (wal, offs) = wal_of(&[(&base, &mid), (&mid, &full)]);
-    assert!(offs.len() >= 2, "two transactions: {offs:?}");
-
-    let case = |name: &str, wal_bytes: &[u8]| {
+    let header = wal_header();
+    let mut partial = header.clone();
+    partial.extend_from_slice(&[0x5a; WAL_FRAME_HEADER + 400]);
+    let mut fails = Vec::new();
+    let case = |name: &str, db: &[u8], wal: Option<&[u8]>| {
         let dir = root.join(name);
         fs::create_dir_all(&dir).unwrap();
-        let db = write_fixture(&dir, "state.db", &base);
-        let w = write_fixture(&dir, "state.db-wal", wal_bytes);
-        (db, w)
-    };
-
-    // The intact pair is the etcd keyspace.
-    let (db, _) = case("intact", &wal);
-    let (code, k, _) = import(&[s(&db), "--data-dir", s(&root.join("k")), "--dry-run"]);
-    assert_eq!(code, 0, "{k}");
-    assert_eq!(k["checkpoint_sha256"], want, "{k}");
-
-    // 1. Bad header checksum on a non-empty sidecar.
-    let mut bad_header = wal.clone();
-    bad_header[24] ^= 0xff;
-    let (db, w) = case("bad-header", &bad_header);
-    let v = assert_refused(&root, "bad-header", &[&db, &w], &[], 3);
-    assert_eq!(v["error"]["kind"], "corrupt", "{v}");
-    assert!(
-        v["error"]["message"].as_str().unwrap().contains("header"),
-        "{v}"
-    );
-    // ... a header for another page size, and a header-only fragment.
-    let mut other_ps = wal.clone();
-    other_ps[8..12].copy_from_slice(&(PS as u32 * 2).to_be_bytes());
-    let (db, w) = case("bad-page-size", &other_ps);
-    assert_refused(&root, "bad-page-size", &[&db, &w], &[], 3);
-    let (db, w) = case("short-header", &wal[..20]);
-    assert_refused(&root, "short-header", &[&db, &w], &[], 3);
-
-    // 2. Interior checksum failure (first transaction) with a later intact commit.
-    let mut interior = wal.clone();
-    interior[offs[0] + 24 + 100] ^= 0x5a;
-    let (db, w) = case("interior", &interior);
-    let v = assert_refused(&root, "interior", &[&db, &w], &[], 3);
-    assert!(
-        v["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("interior corruption"),
-        "{v}"
-    );
-
-    // 3. A torn tail: the last frame of the WAL half written. SQLite discards it; so
-    //    does import (the newest commit never completed, so the previous commit is the
-    //    database's state). A complete commit frame that fails its checksum is not
-    //    a torn write that recovery may drop: it is refused (RC16FA-03-A).
-    let last = *offs.last().unwrap();
-    let (db, _) = case("torn-partial", &wal[..last + 24 + PS / 2]);
-    let (code, t, _) = import(&[s(&db), "--data-dir", s(&root.join("t1"))]);
-    assert_eq!(code, 0, "{t}");
-    let mut bad_commit = wal.clone();
-    bad_commit[last + 20] ^= 0x01;
-    let (db, w) = case("damaged-commit", &bad_commit);
-    let v = assert_refused(&root, "damaged-commit", &[&db, &w], &[], 3);
-    assert!(
-        v["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("commit frame"),
-        "{v}"
-    );
-    // Only the second transaction is lost: the first (rows[..n-1]) is applied.
-    let (db, _) = case("first-only", &wal[..last]);
-    let (code, f, _) = import(&[s(&db), "--data-dir", s(&root.join("f")), "--dry-run"]);
-    assert_eq!(code, 0, "{f}");
-    assert_eq!(t["checkpoint_sha256"], f["checkpoint_sha256"], "{t} {f}");
-    // A complete, valid trailing frame after the last commit is uncommitted: ignored.
-    let mut tail = wal.clone();
-    let mut fh = Vec::new();
-    let prev = (
-        u32::from_be_bytes(wal[last + 16..last + 20].try_into().unwrap()),
-        u32::from_be_bytes(wal[last + 20..last + 24].try_into().unwrap()),
-    );
-    let data = vec![0xee; PS];
-    fh.extend_from_slice(&1u32.to_be_bytes());
-    fh.extend_from_slice(&0u32.to_be_bytes());
-    fh.extend_from_slice(&0x1234_5678u32.to_be_bytes());
-    fh.extend_from_slice(&0x9abc_def0u32.to_be_bytes());
-    let sum = wal_cksum(&data, wal_cksum(&fh[..8], prev));
-    fh.extend_from_slice(&sum.0.to_be_bytes());
-    fh.extend_from_slice(&sum.1.to_be_bytes());
-    tail.extend_from_slice(&fh);
-    tail.extend_from_slice(&data);
-    let (db, _) = case("uncommitted", &tail);
-    let (code, u, _) = import(&[s(&db), "--data-dir", s(&root.join("u")), "--dry-run"]);
-    assert_eq!(code, 0, "{u}");
-    assert_eq!(u["checkpoint_sha256"], want, "{u}");
-
-    // An empty sidecar (SQLite truncated it after a checkpoint) adds nothing.
-    let (db, _) = case("empty-wal", &[]);
-    let (code, z, _) = import(&[s(&db), "--data-dir", s(&root.join("z")), "--dry-run"]);
-    assert_eq!(code, 0, "{z}");
-}
-
-/// RC16FA-03-A: damage after the checksum chain breaks is refused unless SQLite's own
-/// recovery would discard exactly that frame and nothing else explains it. A damaged
-/// stored checksum on a non-commit frame must not hide the commit frame after it, a
-/// damaged salt must not pass for a pre-restart leftover, while an unfinished
-/// uncommitted frame and genuine leftovers of an older generation still import.
-#[test]
-fn kine_wal_ambiguous_tail_is_refused() {
-    let root = test_dir("integrity-kine-wal-tail");
-    let h = history(false);
-    let etcd = write_fixture(&root, "etcd.db", &etcd_snapshot(&h));
-    let (code, e, _) = import(&[s(&etcd), "--data-dir", s(&root.join("e")), "--dry-run"]);
-    assert_eq!(code, 0, "{e}");
-    let want = e["checkpoint_sha256"].clone();
-    let rows = kine_rows(&h);
-    let base = sqlite_db(&rows[..rows.len() - 2]);
-    let mid = sqlite_db(&rows[..rows.len() - 1]);
-    let full = sqlite_db(&rows);
-    let case = |name: &str, wal_bytes: &[u8]| {
-        let dir = root.join(name);
-        fs::create_dir_all(&dir).unwrap();
-        let db = write_fixture(&dir, "state.db", &base);
-        let w = write_fixture(&dir, "state.db-wal", wal_bytes);
-        (db, w)
-    };
-    let dry = |name: &str, wal_bytes: &[u8]| {
-        let (db, _) = case(name, wal_bytes);
-        let (code, v, _) = import(&[
-            s(&db),
-            "--data-dir",
-            s(&root.join(name).join("dd")),
-            "--dry-run",
-        ]);
-        assert_eq!(code, 0, "{name}: {v}");
-        v["checkpoint_sha256"].clone()
-    };
-    let first_only = dry("first-only", &wal_of(&[(&base, &mid)]).0);
-
-    // The final transaction starts with a non-commit frame (page 1, rewritten as is).
-    let mut frames = txn(&base, &mid);
-    let first = frames.len();
-    frames.push((1, full[..PS].to_vec(), 0));
-    frames.extend(txn(&mid, &full));
-    let (wal, sum, offs) = wal_frames(frames);
-    assert_eq!(dry("two-frame-intact", &wal), want);
-
-    // 1. The penultimate frame's stored checksum only: the intact commit after it
-    //    still carries the current salts, so this is interior damage, not a torn tail.
-    let mut pen = wal.clone();
-    pen[offs[first] + 19] ^= 0x01;
-    let (db, w) = case("penultimate-sum", &pen);
-    let v = assert_refused(&root, "penultimate-sum", &[&db, &w], &[], 3);
-    let msg = v["error"]["message"].as_str().unwrap().to_owned();
-    assert!(msg.contains("interior corruption"), "{v}");
-
-    // 1b. Only the final commit frame's commit-size word cleared: its page and stored
-    //     checksum still imply a commit frame, so the last transaction must not vanish.
-    let last = *offs.last().unwrap();
-    let mut word = wal.clone();
-    word[last + 4..last + 8].fill(0);
-    let (db, w) = case("commit-word", &word);
-    let v = assert_refused(&root, "commit-word", &[&db, &w], &[], 3);
-    assert!(
-        v["error"]["message"]
-            .as_str()
-            .unwrap()
-            .contains("commit-size"),
-        "{v}"
-    );
-
-    // 2. A damaged salt on the final commit frame (salt-2, salt-1, which the checksum
-    //    does not cover, or salt-1 one higher) is not a leftover of an older generation.
-    let up = (SALTS.0 + 1).to_be_bytes();
-    for (name, at, bytes) in [
-        ("salt2", 12, None),
-        ("salt1", 8, None),
-        ("salt1-up", 8, Some(up)),
-    ] {
-        let mut b = wal.clone();
-        match bytes {
-            Some(x) => {
-                // ... with a failing checksum too, so the chain alone cannot tell.
-                b[last + at..last + at + 4].copy_from_slice(&x);
-                b[last + 24 + 3] ^= 0x40;
-            }
-            None => b[last + at] ^= 0x01,
+        let db = write_fixture(&dir, "state.db", db);
+        let mut src = vec![db];
+        if let Some(w) = wal {
+            src.push(write_fixture(&dir, "state.db-wal", w));
         }
-        let (db, w) = case(name, &b);
-        let v = assert_refused(&root, name, &[&db, &w], &[], 3);
-        assert!(
-            v["error"]["message"].as_str().unwrap().contains("salts"),
-            "{name}: {v}"
-        );
+        let before: Vec<Vec<u8>> = src.iter().map(|p| fs::read(p).unwrap()).collect();
+        let dd = dir.join("dd");
+        let (code, v, err) = import(&[s(&src[0]), "--data-dir", s(&dd)]);
+        let after: Vec<Vec<u8>> = src.iter().map(|p| fs::read(p).unwrap()).collect();
+        (code, v, err, before == after, dd.exists())
+    };
+    for (name, wal) in [
+        ("absent", None),
+        ("empty", Some(&[][..])),
+        ("header-only", Some(&header[..])),
+        ("partial-frame", Some(&partial[..])),
+    ] {
+        let (code, v, err, same, _) = case(name, &full, wal);
+        if code != 0 || v["checkpoint_sha256"] != e["checkpoint_sha256"] || !same {
+            fails.push(format!(
+                "{name}: accepted as the db alone: {code} {v} {err}"
+            ));
+        }
     }
-
-    // 3. An unfinished uncommitted frame after the last commit (complete, but its
-    //    checksum fails, and nothing follows): discarded, as SQLite's recovery does.
-    let mut tail = wal.clone();
-    let mut s2 = sum;
-    let at = push_frames(&mut tail, SALTS, &mut s2, vec![(1, vec![0xee; PS], 0)])[0];
-    tail[at + 24 + 7] ^= 0x10;
-    assert_eq!(dry("unfinished-uncommitted", &tail), want);
-
-    // 4. Frames of an older generation (salt-1 one lower, as a WAL restart leaves
-    //    them, with their own chain) after the first commit: not part of this log.
-    let (mut old, _, _) = wal_frames(txn(&base, &mid));
-    let mut stale = (7, 11);
-    push_frames(
-        &mut old,
-        (SALTS.0 - 1, 0x0bad_cafe),
-        &mut stale,
-        txn(&mid, &full),
-    );
-    assert_eq!(dry("recycled", &old), first_only);
-    // ... but a header that never restarted (checkpoint sequence 0) draws random salts,
-    // so other-salt frames after it prove no earlier generation: refused.
-    let (mut fresh, _, _) = wal_frames_seq(0, txn(&base, &mid));
-    let mut stale = (7, 11);
-    push_frames(
-        &mut fresh,
-        (SALTS.0 - 1, 0x0bad_cafe),
-        &mut stale,
-        txn(&mid, &full),
-    );
-    let (db, w) = case("recycled-fresh-header", &fresh);
-    assert_refused(&root, "recycled-fresh-header", &[&db, &w], &[], 3);
+    let committed = super::sqlite_wal(&base, &full);
+    let mut damaged = committed.clone();
+    let last = damaged.len() - 1;
+    damaged[last] ^= 0xff;
+    let page1 = full[..PS].to_vec();
+    for (name, wal) in [
+        ("committed", committed),
+        ("damaged", damaged),
+        ("uncommitted-only", wal_one_frame(1, 0, &page1)),
+        (
+            "one-commit",
+            wal_one_frame(1, (full.len() / PS) as u32, &page1),
+        ),
+        ("garbage-frame", vec![0; MIN_WAL_WITH_FRAME]),
+    ] {
+        let (code, v, err, same, written) = case(name, &base, Some(&wal));
+        let msg = v["error"]["message"].as_str().unwrap_or_default();
+        if code != 4
+            || v["error"]["kind"] != "refused"
+            || !msg.contains("uncheckpointed frames")
+            || !msg.contains("PRAGMA wal_checkpoint(TRUNCATE)")
+            || !same
+            || written
+        {
+            fails.push(format!("{name}: refused, untouched: {code} {v} {err}"));
+        }
+    }
+    assert!(fails.is_empty(), "{fails:#?}");
 }
+
+/// A WAL frame header's size.
+const WAL_FRAME_HEADER: usize = 24;
+/// The smallest sidecar that can hold a frame (header + frame header + 512-byte page).
+const MIN_WAL_WITH_FRAME: usize = 32 + WAL_FRAME_HEADER + 512;
 
 /// RC16FA-04-A: pagination metadata of the wrong type or range (typed and nested
 /// Lists) is refused, not read as a complete collection, even with --skip-rejects.
