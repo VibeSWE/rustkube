@@ -13851,9 +13851,11 @@ fn rc16fc07_order(all: &[CtEntry], left: &[CtEntry]) -> Vec<CtEntry> {
 /// when its reply source is a SERVING endpoint (a draining one included); a
 /// NodePort with serving endpoints matches its port on ANY destination
 /// (cleanup.go:112-122,149-155), so a flow to a withdrawn or never-local
-/// address, and unrelated DNAT on that port, is deleted too, and an `ip:port`
-/// frontend that contains the backend still falls through to that NodePort
-/// check (cleanup.go:143-147). TCP, SCTP and other UDP ports are never touched.
+/// address, and unrelated DNAT on that port, is deleted too. Narrower than
+/// upstream (verifier `udp_overlap_clusterip_kept`): a `ClusterIP` frontend
+/// that contains the backend keeps the flow, with no fall-through to that
+/// NodePort check (cleanup.go:143-147; an external IP still falls through,
+/// R4-2). TCP, SCTP and other UDP ports are never touched.
 #[test]
 fn rc16fc07_udp_reconcile_is_upstream_clean_stale_entries() {
     use std::sync::Arc;
@@ -13909,7 +13911,7 @@ fn rc16fc07_udp_reconcile_is_upstream_clean_stale_entries() {
         ("10.244.31.3", 5353),
     );
     // In coll's set, but not in dns's NodePort set on the same number:
-    // upstream falls through to the NodePort check and deletes it.
+    // upstream falls through to the NodePort check and deletes it; kept here.
     let coll = rc16fc07_flow(udp, cl, ("10.96.95.8", 30_553), ("10.244.32.1", 30_553));
     let unrelated = rc16fc07_flow(udp, cl, ("198.51.100.77", 30_553), ("10.0.0.5", 30_553));
     let other_port = rc16fc07_flow(udp, cl, ("198.51.100.77", 30_555), ("10.0.0.5", 30_555));
@@ -13977,7 +13979,9 @@ fn rc16fc07_udp_reconcile_is_upstream_clean_stale_entries() {
     let mut next = adopt_live_marker(applier(&b), &b);
     next.sync_full(&state(true)).unwrap();
     assert!(!next.has_pending_udp_evictions());
-    let kept = [vip_a, vip_b, other_port, np_live, vip6, tcp_flow, sctp_flow];
+    let kept = [
+        vip_a, vip_b, coll, other_port, np_live, vip6, tcp_flow, sctp_flow,
+    ];
     assert_eq!(
         rc16fc07_order(&all, &cleaner.entries()),
         rc16fc07_order(&all, &kept)
@@ -14043,7 +14047,7 @@ fn rc16fc07_udp_reconcile_reruns_when_serving_changes() {
 /// RC16FC-07-R4-2: the reconcile judges a frontend by the Service the
 /// dataplane dispatches it to, and an `ip:port` frontend that contains the
 /// backend still falls through to the NodePort check (upstream
-/// cleanup.go:143-155). A selectorless Service whose external IP X is a node
+/// cleanup.go:143-155; only a `ClusterIP`'s verdict is final). A selectorless Service whose external IP X is a node
 /// address has only a serving-but-not-ready A on UDP 30553 (a reject-only
 /// frontend); another Service's NodePort 30553 moved from A to B. A flow to
 /// X:30553 that the NodePort translated to A is deleted. Two Services claim
@@ -14205,6 +14209,196 @@ fn rc16fc07_failed_udp_reconcile_retries_against_the_latest_state() {
     assert!(!next.has_pending_udp_evictions());
     assert_eq!(cleaner.entries(), vec![fb, fc]);
     assert_eq!(cleaner.reconciles().len(), done + 1);
+}
+
+/// RC16FC-07-R5-1: an apply that fails before anything is sent keeps the last
+/// committed state for the owed reconcile. B is committed over A's kept flow
+/// and the reconcile fails; the apply towards B+C fails at its first owner
+/// probe (transient I/O, nothing sent, no full resync due); C is gone again
+/// before the retry, so the controller's diff is empty: the retry still
+/// deletes the A flow and keeps B's.
+#[test]
+fn rc16fc07_definite_apply_failure_keeps_the_owed_udp_reconcile() {
+    use std::sync::Arc;
+
+    use rk_proxy_nft::FakeConntrackCleaner;
+
+    let cfg = ProxyConfig::for_node("node-a");
+    let svcs = [r6_make_svc("dns", "10.96.95.6", "UDP", 53, 5353, 0, "None")];
+    let st = |ips: &[&str]| {
+        ProxyState::from_snapshots(&cfg, &svcs, &[r6_make_eps("dns", "UDP", 5353, ips)])
+    };
+    let (a, b_only, b_c) = (
+        st(&["10.244.36.1"]),
+        st(&["10.244.36.2"]),
+        st(&["10.244.36.2", "10.244.36.3"]),
+    );
+    let to = |src: &str, be: &str| rc16fc07_flow(17, (src, 9), ("10.96.95.6", 53), (be, 5353));
+    let (fa, fb) = (
+        to("10.244.40.1", "10.244.36.1"),
+        to("10.244.40.2", "10.244.36.2"),
+    );
+    let io = |what: &str| NftError::new(NftErrorKind::Io, what, "injected");
+
+    let backend = Arc::new(FakeNftBackend::new());
+    let cleaner = FakeConntrackCleaner::new();
+    let applier = || {
+        ProxyNftApplier::new(Arc::clone(&backend))
+            .unwrap()
+            .with_conntrack_cleaner(cleaner.clone())
+    };
+    let mut first = applier();
+    first.sync_full(&a).unwrap();
+    drop(first);
+    cleaner.insert_entry(fa);
+    cleaner.insert_entry(fb);
+
+    let mut next = adopt_live_marker(applier(), &backend);
+    cleaner.inject_reconcile_error(io("ct dump"));
+    let err = next.sync_full(&b_only).unwrap_err();
+    assert!(err.nft_committed(), "B is live: {err}");
+
+    backend.inject_probe_error(io("probe owned table"));
+    let err = next
+        .apply_diff(&diff(&b_only, &b_c), &b_c)
+        .expect_err("the first owner probe fails");
+    assert!(!err.nft_committed(), "nothing was sent: {err}");
+    assert!(!next.needs_full_resync(), "a definite failure");
+    assert!(next.has_pending_udp_evictions(), "the reconcile stays owed");
+    assert_eq!(cleaner.entries(), vec![fa, fb]);
+
+    next.apply_diff(&diff(&b_only, &b_only), &b_only).unwrap();
+    assert_eq!(cleaner.entries(), vec![fb], "the A flow is deleted");
+    assert!(!next.has_pending_udp_evictions());
+}
+
+/// RC16FC-07-R5-3: the reconcile runs on upstream's triggers only (a sync whose
+/// UDP serving endpoints changed, v1.37.3 nftables/proxier.go:1916-1919 and
+/// endpointschangetracker.go:212-229, plus every applier's first apply). After
+/// the first reconcile a translated NodePort flow reaches a backend no longer
+/// serving, and a session reaches D through another Service's `ClusterIP` on the
+/// NodePort number 30553. Adding a selectorless UDP Service without endpoints (a
+/// new empty frontend) is no trigger: both survive. An endpoint change of the
+/// NodePort Service is one: the NodePort flow is deleted; the `ClusterIP`
+/// session keeps its serving backend (verifier `udp_overlap_clusterip_kept`: a
+/// `ClusterIP`'s verdict is final, unlike upstream's fall-through to the
+/// port-only NodePort check at cleanup.go:143-147).
+#[test]
+fn rc16fc07_udp_reconcile_runs_only_on_upstream_triggers() {
+    use rk_proxy_nft::FakeConntrackCleaner;
+
+    let cfg = ProxyConfig::for_node("node-a");
+    let np = r6_make_svc("np", "10.96.95.7", "UDP", 53, 5353, 30_553, "None");
+    let other = r6_make_svc("other", "10.96.95.8", "UDP", 30_553, 5353, 0, "None");
+    let empty = r6_make_svc("empty", "10.96.95.9", "UDP", 53, 5353, 0, "None");
+    let st = |svcs: &[Service], np_ips: &[&str]| {
+        ProxyState::from_snapshots(
+            &cfg,
+            svcs,
+            &[
+                r6_make_eps("np", "UDP", 5353, np_ips),
+                r6_make_eps("other", "UDP", 5353, &["10.244.37.4"]),
+            ],
+        )
+    };
+    let base = st(&[np.clone(), other.clone()], &["10.244.37.2"]);
+    let with_empty = st(&[np.clone(), other.clone(), empty], &["10.244.37.2"]);
+    let scaled = st(&[np, other], &["10.244.37.2", "10.244.37.3"]);
+    let session = rc16fc07_flow(
+        17,
+        ("10.244.40.7", 9),
+        ("10.96.95.8", 30_553),
+        ("10.244.37.4", 5353),
+    );
+    let np_stale = rc16fc07_flow(
+        17,
+        ("198.51.100.50", 9),
+        ("192.0.2.10", 30_553),
+        ("10.244.37.9", 5353),
+    );
+
+    let cleaner = FakeConntrackCleaner::new();
+    let mut applier = ProxyNftApplier::new(FakeNftBackend::new())
+        .unwrap()
+        .with_conntrack_cleaner(cleaner.clone())
+        .with_node_port_addr_discoverer(|_| Ok(vec!["192.0.2.10".parse::<IpAddr>().unwrap()]));
+    applier.sync_full(&base).unwrap();
+    assert_eq!(cleaner.reconciles().len(), 1, "the first apply reconciles");
+    cleaner.insert_entry(session);
+    cleaner.insert_entry(np_stale);
+
+    applier
+        .apply_diff(&diff(&base, &with_empty), &with_empty)
+        .unwrap();
+    assert_eq!(cleaner.reconciles().len(), 1, "a Service-only change");
+    assert_eq!(cleaner.entries(), vec![session, np_stale], "both survive");
+
+    applier
+        .apply_diff(&diff(&with_empty, &scaled), &scaled)
+        .unwrap();
+    assert_eq!(cleaner.reconciles().len(), 2, "an endpoint change");
+    assert_eq!(
+        cleaner.entries(),
+        vec![session],
+        "the NodePort flow goes; the ClusterIP session on the NodePort number stays"
+    );
+}
+
+/// RC16FC-07 (verifier `udp_withdrawn_restored`): withdrawing a UDP Service's
+/// only endpoint (the Service becomes reject-only) deletes its flows at once;
+/// restored, a new flow to it is kept. RC16FC-07 rollback: a flow with a NULL
+/// NAT binding to the frontend (`reply` src = the `ClusterIP`, made while no
+/// table translated it) is deleted by the next sweep.
+#[test]
+fn rc16fc07_withdrawn_endpoint_loses_its_udp_flows() {
+    use rk_proxy_nft::FakeConntrackCleaner;
+
+    let cfg = ProxyConfig::for_node("node-a");
+    let svcs = [r6_make_svc(
+        "wd",
+        "10.96.95.10",
+        "UDP",
+        5353,
+        5353,
+        0,
+        "None",
+    )];
+    let st = |ips: &[&str]| {
+        ProxyState::from_snapshots(&cfg, &svcs, &[r6_make_eps("wd", "UDP", 5353, ips)])
+    };
+    let (up, withdrawn) = (st(&["10.244.38.1"]), st(&[]));
+    let cl = ("10.244.40.8", 40_060);
+    let flow = rc16fc07_flow(17, cl, ("10.96.95.10", 5353), ("10.244.38.1", 5353));
+    let null_nat = rc16fc07_flow(17, cl, ("10.96.95.10", 5353), ("10.96.95.10", 5353));
+
+    let cleaner = FakeConntrackCleaner::new();
+    let mut applier = ProxyNftApplier::new(FakeNftBackend::new())
+        .unwrap()
+        .with_conntrack_cleaner(cleaner.clone());
+    applier.sync_full(&up).unwrap();
+    cleaner.insert_entry(flow);
+    applier
+        .apply_diff(&diff(&up, &withdrawn), &withdrawn)
+        .unwrap();
+    assert!(
+        cleaner.entries().is_empty(),
+        "withdrawn: the flow is deleted"
+    );
+    assert!(!applier.has_pending_udp_evictions());
+
+    cleaner.insert_entry(null_nat);
+    applier.apply_diff(&diff(&withdrawn, &up), &up).unwrap();
+    assert!(
+        cleaner.entries().is_empty(),
+        "restored: the NULL-NAT entry goes"
+    );
+    cleaner.insert_entry(flow);
+    applier.apply_diff(&diff(&up, &up), &up).unwrap();
+    assert_eq!(
+        cleaner.entries(),
+        vec![flow],
+        "a flow to the restored endpoint stays"
+    );
 }
 
 /// RC16FC-07-R4-5: `rustkube uninstall` reads the UDP frontends of the kept
