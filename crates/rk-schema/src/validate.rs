@@ -36,16 +36,54 @@ impl CompiledSchema {
     #[must_use]
     pub fn validate_update(&self, new_doc: &DynDoc, old_doc: &DynDoc) -> ErrorList {
         let mut errs = ErrorList::new();
-        let mut ctx = ValidateCtx {
-            schema: self,
-            doc: new_doc,
-            old_doc: Some(old_doc),
-            path: String::new(),
-            errs: &mut errs,
-            depth_exceeded: false,
-            raw: false,
-        };
+        let mut ctx = ValidateCtx::new(self, new_doc, Some(old_doc), &mut errs);
         ctx.validate_node(self.root(), new_doc.root(), Some(old_doc.root()), 0);
+        errs
+    }
+
+    /// A **persisted** object (migration import and export of stored custom
+    /// resources, F-333 audit2 A2-02): [`Self::validate`] without the
+    /// admission-time `format` checks. A live update ratchets an unchanged
+    /// value, so a stored object can hold a value a later `format` (or a
+    /// later, stricter checker) rejects; moving the store must keep it, as
+    /// the bytes are copied unchanged. Types, structure, enums, bounds and
+    /// patterns are still checked.
+    #[must_use]
+    pub fn validate_persisted(&self, doc: &DynDoc) -> ErrorList {
+        let mut errs = ErrorList::new();
+        let mut ctx = ValidateCtx::new(self, doc, None, &mut errs);
+        ctx.formats = false;
+        ctx.validate_node(self.root(), doc.root(), None, 0);
+        errs
+    }
+
+    /// Validates only the root property `key` of `new_doc` (with ratcheting
+    /// against the same property of `old_doc`), as upstream validates a
+    /// `/status` write: `ValidateStatusUpdate` starts the status schema's own
+    /// validator at the status value (`customresource/validator.go:111-113`)
+    /// and prefixes the field path, so a cause's `field` is `status.<path>`
+    /// while the kube-openapi text inside its message names the path below
+    /// `status` (`<path> in body must be of type ...`). No error when the
+    /// property is absent or the schema does not declare it.
+    #[must_use]
+    pub fn validate_update_property(
+        &self,
+        key: &str,
+        new_doc: &DynDoc,
+        old_doc: Option<&DynDoc>,
+    ) -> ErrorList {
+        let mut errs = ErrorList::new();
+        let (Some(schema_id), Some(new_val)) = (
+            self.property(self.root(), key),
+            new_doc.root_ref().field(key),
+        ) else {
+            return errs;
+        };
+        let old_id = old_doc.and_then(|o| o.root_ref().field(key).map(ValueRef::node_id));
+        let mut ctx = ValidateCtx::new(self, new_doc, old_doc, &mut errs);
+        push_field_path(&mut ctx.path, key);
+        ctx.msg_from = ctx.path.len() + 1;
+        ctx.validate_node(schema_id, new_val.node_id(), old_id, 1);
         errs
     }
 }
@@ -67,15 +105,8 @@ fn validate_with(
     raw: bool,
 ) -> ErrorList {
     let mut errs = ErrorList::new();
-    let mut ctx = ValidateCtx {
-        schema,
-        doc,
-        old_doc: None,
-        path: String::new(),
-        errs: &mut errs,
-        depth_exceeded: false,
-        raw,
-    };
+    let mut ctx = ValidateCtx::new(schema, doc, None, &mut errs);
+    ctx.raw = raw;
     ctx.validate_node(schema_id, node_id, None, 0);
     errs
 }
@@ -127,6 +158,37 @@ struct ValidateCtx<'a> {
     depth_exceeded: bool,
     /// [`CompiledSchema::validate_openapi_value`]'s kube-openapi semantics.
     raw: bool,
+    /// Whether kept `format`s are enforced (`false`: [`CompiledSchema::validate_persisted`]).
+    formats: bool,
+    /// Byte offset in `path` where the kube-openapi path inside a message
+    /// starts ([`CompiledSchema::validate_update_property`]).
+    msg_from: usize,
+}
+
+impl<'a> ValidateCtx<'a> {
+    fn new(
+        schema: &'a CompiledSchema,
+        doc: &'a DynDoc,
+        old_doc: Option<&'a DynDoc>,
+        errs: &'a mut ErrorList,
+    ) -> Self {
+        Self {
+            schema,
+            doc,
+            old_doc,
+            path: String::new(),
+            errs,
+            depth_exceeded: false,
+            formats: true,
+            raw: false,
+            msg_from: 0,
+        }
+    }
+
+    /// The path kube-openapi names in a message (below the validator's start).
+    fn msg_path(&self) -> &str {
+        self.path.get(self.msg_from..).unwrap_or_default()
+    }
 }
 
 /// Pass-through hasher for keys that are already SipHash-randomized `u64` digests.
@@ -281,13 +343,18 @@ impl ValidateCtx<'_> {
             }
             return ok;
         }
+        let kept_format = kept_string_format(sn);
         let Some(expected) = sn.schema_type else {
-            return true;
+            return !kept_format || !self.formats || self.check_untyped_format(sn, val);
         };
         let ok = match expected {
             SchemaType::Object => val.kind() == ValueKind::Object,
             SchemaType::Array => val.kind() == ValueKind::Array,
-            SchemaType::String => val.kind() == ValueKind::String,
+            // kube-openapi `type.go:165-167`: with a kept format, a string
+            // node accepts an array (no string validator applies to it).
+            SchemaType::String => {
+                val.kind() == ValueKind::String || (kept_format && val.kind() == ValueKind::Array)
+            }
             SchemaType::Boolean => val.kind() == ValueKind::Bool,
             SchemaType::Integer => val.kind() == ValueKind::Integer || is_integral_float(val),
             SchemaType::Number => matches!(val.kind(), ValueKind::Integer | ValueKind::Float),
@@ -352,19 +419,40 @@ impl ValidateCtx<'_> {
         }
     }
 
-    /// kube-openapi `errors.InvalidType(path, "", type_name, value)`
+    /// kube-openapi `errors.InvalidType(path, "body", type_name, value)`
     /// (`errors/schema.go:225-246`), reported as `field.TypeInvalid` with the
     /// value (`apiserver/validation/validation.go:221-226`).
     #[cold]
     #[inline(never)]
     fn push_invalid_type(&mut self, type_name: &str, value: &str) {
-        let detail = format!("{} must be of type {type_name}: {value:?}", self.path);
+        let detail = format!(
+            "{} in body must be of type {type_name}: {}",
+            self.msg_path(),
+            rk_api_meta::strconv_quote(value)
+        );
         self.errs.push_with_value(
             ValidationErrorKind::TypeInvalid,
             self.path.clone(),
             rk_api_meta::validation::BadValue::Str(value.to_owned()),
             detail,
         );
+    }
+
+    /// kube-openapi `type.go:157-163` for an untyped node (no `type`, not
+    /// int-or-string) that keeps a string `format`: a string, an array or
+    /// `null` passes on to the other validators; any other value fails as
+    /// `InvalidType(path, format, <the value's Go format>)`, where that is
+    /// `int64` for an integer Go decodes as one, `float64` for any other
+    /// number and empty for a boolean or an object.
+    fn check_untyped_format(&mut self, sn: &SchemaNode, val: ValueRef<'_>) -> bool {
+        let data_format = match val.raw() {
+            DynNode::String(_) | DynNode::Array(_) | DynNode::Null => return true,
+            DynNode::Int(_) => "int64",
+            DynNode::Uint(_) | DynNode::Float(_) => "float64",
+            DynNode::Bool(_) | DynNode::Object(_) => "",
+        };
+        self.push_format_error(sn, data_format);
+        false
     }
 
     fn check_enum(&mut self, sn: &SchemaNode, val: ValueRef<'_>) {
@@ -526,8 +614,8 @@ impl ValidateCtx<'_> {
         if let Some(fmt) = sn.format {
             if self.raw {
                 self.check_openapi_string_format(sn, fmt, s);
-            } else {
-                self.check_string_format(sn, fmt, s);
+            } else if self.formats && kept_string_format(sn) && !fmt.accepts(s) {
+                self.push_format_error(sn, s);
             }
         }
     }
@@ -535,7 +623,7 @@ impl ValidateCtx<'_> {
     /// kube-openapi `formatValidator` (`validate/formats.go:35-75`) over the
     /// raw format: a string value with a format of the strfmt registry
     /// ([`FormatKind::parse`], whatever the node's type) that does not parse
-    /// is `errors.InvalidType(path, in, format, value)`.
+    /// is `errors.InvalidType(path, "body", format, value)`.
     fn check_openapi_string_format(&mut self, sn: &SchemaNode, fmt: FormatKind, s: &str) {
         if !fmt.accepts(s) {
             let name = self.schema.format_name(sn).to_owned();
@@ -543,22 +631,21 @@ impl ValidateCtx<'_> {
         }
     }
 
-    /// kube-openapi `formatValidator` (`validate/formats.go:35-75`): a format
-    /// upstream keeps (see [`crate::formats`]) is checked on string values,
-    /// failing with `<path> in body must be of type <format>: "<value>"`.
-    fn check_string_format(&mut self, sn: &SchemaNode, fmt: FormatKind, s: &str) {
-        if fmt.accepts(s) {
-            return;
-        }
+    /// kube-openapi's `InvalidType` for a kept format (`formatValidator`,
+    /// `validate/formats.go:35-75`, and `type.go:160-163`), which upstream
+    /// turns into `field.TypeInvalid` (`apiextensions validation.go:221-226`,
+    /// cause reason `FieldValueTypeInvalid`):
+    /// `Invalid value: "<v>": <path> in body must be of type <format as written>: "<v>"`,
+    /// both quotes Go `%q`, the path relative to where the validator started.
+    fn push_format_error(&mut self, sn: &SchemaNode, value: &str) {
         let name = self.schema.format_name(sn);
-        self.errs.push_parts(
-            ValidationErrorKind::Invalid,
-            self.path.clone(),
-            format!(
-                "Invalid value: {s:?}: {} in body must be of type {name}: {s:?}",
-                self.path
-            ),
+        let q = rk_api_meta::strconv_quote(value);
+        let detail = format!(
+            "Invalid value: {q}: {} in body must be of type {name}: {q}",
+            self.msg_path()
         );
+        self.errs
+            .push_parts(ValidationErrorKind::TypeInvalid, self.path.clone(), detail);
     }
 
     fn check_array(
@@ -844,8 +931,11 @@ impl ValidateCtx<'_> {
 
         // Validate present fields against `properties` or `additionalProperties`.
         for (key, child_val) in val.object_entries() {
-            // Never suppress root `apiVersion`/`kind`/`metadata` errors when the root changed.
-            let suppress_ratchet = is_crd_root && matches!(key, "apiVersion" | "kind" | "metadata");
+            // Upstream ratcheting correlates every root property but the
+            // type meta (`ratcheting.go:167-168,220-221`, `isTypeMetaField`):
+            // an unchanged `metadata.name` a later schema rejects is kept
+            // (F-333 audit2 A2-03); ObjectMeta itself is validated apart.
+            let suppress_ratchet = is_crd_root && matches!(key, "apiVersion" | "kind");
             let old_child_id = if suppress_ratchet {
                 None
             } else {
@@ -1140,11 +1230,21 @@ impl ValidateCtx<'_> {
             errs: &mut probe_errs,
             depth_exceeded: false,
             raw: self.raw,
+            formats: self.formats,
+            msg_from: self.msg_from,
         };
         sub_ctx.validate_node(sub_id, node_id, None, depth);
         let exceeded = sub_ctx.depth_exceeded;
         (probe_errs, exceeded)
     }
+}
+
+/// Whether upstream keeps `sn`'s string format (`formats.go:93-124`): a
+/// validated string format on a `string` or untyped node (an int-or-string
+/// union counts as untyped there).
+fn kept_string_format(sn: &SchemaNode) -> bool {
+    sn.format.is_some_and(FormatKind::is_string_format)
+        && matches!(sn.schema_type, None | Some(SchemaType::String))
 }
 
 fn push_field_path(path: &mut String, key: &str) {

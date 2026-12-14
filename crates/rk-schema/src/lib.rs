@@ -921,8 +921,15 @@ mod tests {
             DynDoc::parse_str(r#"{"metadata":{"name":"BAD"},"spec":{"reqField":"b"}}"#).expect("p");
         let meta_errs = schema.validate_update(&new_meta, &old_meta);
         assert!(
+            meta_errs.is_empty(),
+            "an unchanged root metadata value ratchets like upstream (F-333 A2-03): {meta_errs:?}"
+        );
+        let renamed = DynDoc::parse_str(r#"{"metadata":{"name":"WORSE"},"spec":{"reqField":"b"}}"#)
+            .expect("p");
+        let meta_errs = schema.validate_update(&renamed, &old_meta);
+        assert!(
             meta_errs.iter().any(|e| e.field == "metadata.name"),
-            "root metadata error must NOT be suppressed when root changed: {meta_errs:?}"
+            "a changed root metadata value is validated: {meta_errs:?}"
         );
 
         // 6. Extended string formats; upstream strfmt `IsDateTime` lower-cases
