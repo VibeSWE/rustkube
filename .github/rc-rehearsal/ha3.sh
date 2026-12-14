@@ -241,6 +241,7 @@ declare -A NBT=()
 if [ "$NODE_CERT" = bound ]; then   # F-326 product path: `<id>.<secret> node=<name>` lines, read at startup
   for m in "${NODES[@]}"; do NBT[$m]=$(gen_tok); echo "${NBT[$m]} node=$m" >>"$W/bootstrap-tokens"; done
   BTX=$(gen_tok); echo "$BTX node=rkx-a" >>"$W/bootstrap-tokens"   # bound to a name that is not a Node
+  BTP=$(gen_tok); echo "$BTP node=rkx-p" >>"$W/bootstrap-tokens"   # r2 (1): an admin-created Node with ONLY spec.podCIDRs
 fi
 for i in 0 1 2; do m=${NODES[$i]}; R=$(root "$m")
   install -m 0600 "$W/cutover.rksnap" "$R/var/lib/rk-cutover.rksnap"
@@ -389,7 +390,54 @@ if [ "$NODE_CERT" = bound ]; then
     || case_line adopt_unbound_existing_denied FAIL "unbound token -> system:node:rkn2: $r"
   r=$(csr_try "${BTX:-$BT}" rkn2 rk-reh-wrongname-rkn2); denied_ok "$r" && case_line adopt_bound_wrong_name_denied PASS "token bound to rkx-a -> system:node:rkn2: $r" \
     || case_line adopt_bound_wrong_name_denied FAIL "token bound to rkx-a -> system:node:rkn2: $r"
+  # r2 (1): a Node that has ONLY spec.podCIDRs (no scalar podCIDR) + an agent --pod-cidr that conflicts -> refuse.
+  # Fake-runtime probe agent on the runner (never a venue node); the probe Node is tainted so nothing schedules there.
+  rk create -f - >/dev/null 2>&1 <<'EOF'
+apiVersion: v1
+kind: Node
+metadata: {name: rkx-p, labels: {rk-reh/probe: podcidrs-only}}
+spec:
+  podCIDRs: ["10.42.240.0/24"]
+  taints: [{key: rk-reh/probe, value: "1", effect: NoSchedule}]
+EOF
+  shp="podCIDR='$(rk get node rkx-p -o jsonpath='{.spec.podCIDR}' 2>&1)' podCIDRs=$(rk get node rkx-p -o jsonpath='{.spec.podCIDRs}' 2>&1)"
+  rm -rf /var/tmp/rk-px; prc=0
+  timeout 90 "$B/rustkube" agent --server "https://${IPS[0]}:6443" --ca-cert "$W/pki/ca.crt" --bootstrap-token "${BTP:-$BT}" \
+    --node-name rkx-p --pod-cidr 10.42.241.0/24 --fake-runtime --no-default-cni --data-dir /var/tmp/rk-px >"$O/probe-rkx-p.log" 2>&1 || prc=$?
+  pmsg=$(grep -m1 -iE 'podCIDR|pod CIDR' "$O/probe-rkx-p.log" | cut -c1-300)
+  pafter="podCIDR='$(rk get node rkx-p -o jsonpath='{.spec.podCIDR}' 2>&1)' podCIDRs=$(rk get node rkx-p -o jsonpath='{.spec.podCIDRs}' 2>&1) Ready=$(rk get node rkx-p -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>&1)"
+  if [[ "$shp" != "podCIDR='' "* ]]; then case_line adopt_podcidrs_only_conflict_refused FAIL "could not create a podCIDRs-only Node (stored: $shp): shape not reproducible via the API"
+  elif [ "$prc" != 0 ] && [ "$prc" != 124 ] && [ -n "$pmsg" ] && [ "$pafter" = "$shp Ready=" ]; then
+    case_line adopt_podcidrs_only_conflict_refused PASS "Node rkx-p ($shp) + agent --pod-cidr 10.42.241.0/24: exit $prc, Node unchanged; $pmsg"
+  else case_line adopt_podcidrs_only_conflict_refused FAIL "Node rkx-p ($shp) + agent --pod-cidr 10.42.241.0/24: exit $prc (124 = still running after 90 s), after: $pafter; log: $(tail -c 300 "$O/probe-rkx-p.log" | tr '\n' ' ')"; fi
+  rk delete node rkx-p --wait=false >/dev/null 2>&1; rm -rf /var/tmp/rk-px
+  # r2 (2): a bound name longer than 239 bytes -> the server refuses the config at startup with an actionable error;
+  # a 239-byte name is the control (starts). Throwaway server on the runner (127.0.0.1:16443), never a venue voter.
+  lname() { python3 -I -c 'import sys; n=int(sys.argv[1]); print(".".join(["a"*63, "b"*63, "c"*63, "d"*(n-192)]))' "$1"; }
+  lt() { # <name length> -> "rc=<rc> <first error line>"
+    local d=/var/tmp/rk-lt$1 rc=0; rm -rf "$d"; mkdir -m 0700 "$d"
+    (umask 077; echo "$(gen_tok) node=$(lname "$1")" >"$d/tokens")
+    printf '%s\n' "data-dir: $d/data" "bind-addr: 127.0.0.1:16443" "disable-agent: true" "bootstrap-token-file: $d/tokens" >"$d/config.yaml"
+    timeout 25 "$B/rustkube" server --config "$d/config.yaml" >"$d/out" 2>&1 || rc=$?
+    echo "rc=$rc $(grep -m1 -iE 'error|invalid|refus|long|239|253' "$d/out" | cut -c1-300)"; cp "$d/out" "$O/longname-$1.log"; rm -rf "${d:?}"; }
+  l239=$(lt 239); l240=$(lt 240)
+  if [[ "$l239" == rc=124* ]] && [[ "$l240" != rc=124* ]] && [[ "$l240" != "rc=0 "* ]] && grep -qiE 'node|name' <<<"$l240" && grep -qiE '239|long|length|bytes' <<<"$l240"; then
+    case_line adopt_bound_name_too_long_refused PASS "240-byte node= name: $l240 | 239-byte control kept running ($l239)"
+  else case_line adopt_bound_name_too_long_refused FAIL "240-byte: [$l240] 239-byte control: [$l239] (rc=124 = still running after 25 s)"; fi
 fi
+w1_agent_script() { # <voter ip>: rc16-era agent units (install-service --agent --unit-dir + copy, ExecStart drop-in)
+  cat <<EOS
+echo unused-f323 | install -m 0600 /dev/stdin /etc/rustkube/join-token; T=\$(mktemp -d)
+rustkube install-service --agent --join https://$1:6443 --unit-dir \$T --no-start >/dev/null 2>&1 || true
+test -s \$T/rustkube-agent.service && test -s \$T/rustkube-agent-rt.service
+install -m 0644 \$T/rustkube-agent.service \$T/rustkube-agent-rt.service /etc/systemd/system/
+install -d /etc/systemd/system/rustkube-agent.service.d
+printf '%s\n' '[Service]' '# F-323 shake-out workaround' 'ExecStart=' 'ExecStart=/usr/local/bin/rustkube agent --data-dir /var/lib/rustkube-agent \$RUSTKUBE_AGENT_ARGS' \
+  >/etc/systemd/system/rustkube-agent.service.d/rk-reh-f323.conf
+systemctl daemon-reload; systemctl enable --quiet rustkube-agent-rt.service rustkube-agent.service
+systemctl start rustkube-agent-rt.service rustkube-agent.service
+EOS
+}
 log "[4b] workers: install-service --agent on every host (same host as its voter)"
 for i in 0 1 2; do m=${NODES[$i]}; R=$(root "$m")
   python3 -I - "${IPS[$i]}" "$W/pki/ca.crt" "${NBT[$m]:-$BT}" >"$R/etc/rustkube/bootstrap.kubeconfig" <<'PY'
@@ -407,15 +455,7 @@ PY
   printf 'RUSTKUBE_AGENT_ARGS="--bootstrap-kubeconfig /etc/rustkube/bootstrap.kubeconfig --node-name %s --node-ip %s --kubelet-port 10250 --client-ca-file /etc/rustkube/pki/ca.crt --cni-bin-dir /opt/rk-cni/bin%s"\n' \
     "$m" "${IPS[$i]}" "$XCIDR" >"$R/etc/rustkube/rustkube.env"; chmod 0600 "$R/etc/rustkube/rustkube.env"
   if [ "$WORKAROUNDS" = 1 ]; then
-    in_node "$m" "echo unused-f323 | install -m 0600 /dev/stdin /etc/rustkube/join-token; T=\$(mktemp -d)
-      rustkube install-service --agent --join https://${IPS[$i]}:6443 --unit-dir \$T --no-start >/dev/null 2>&1 || true
-      test -s \$T/rustkube-agent.service && test -s \$T/rustkube-agent-rt.service
-      install -m 0644 \$T/rustkube-agent.service \$T/rustkube-agent-rt.service /etc/systemd/system/
-      install -d /etc/systemd/system/rustkube-agent.service.d
-      printf '%s\n' '[Service]' '# F-323 shake-out workaround' 'ExecStart=' 'ExecStart=/usr/local/bin/rustkube agent --data-dir /var/lib/rustkube-agent \$RUSTKUBE_AGENT_ARGS' \
-        >/etc/systemd/system/rustkube-agent.service.d/rk-reh-f323.conf
-      systemctl daemon-reload; systemctl enable --quiet rustkube-agent-rt.service rustkube-agent.service
-      systemctl start rustkube-agent-rt.service rustkube-agent.service" >"$O/$m-install-agent.log" 2>&1 || { cat "$O/$m-install-agent.log"; die "agent units $m"; }
+    in_node "$m" "$(w1_agent_script "${IPS[$i]}")" >"$O/$m-install-agent.log" 2>&1 || { cat "$O/$m-install-agent.log"; die "agent units $m"; }
   else
     rm -f "$R/etc/rustkube/bootstrap.kubeconfig" "$R/etc/rustkube/rustkube.env"   # workaround-mode files: not used here
     # The real path (F-323/F-324 head): install-service --agent next to the voter; --no-start only to add --node-ip /
@@ -477,7 +517,25 @@ PY
   case_line adopt_join_ready_fields_kept "${av%% *}" "agents joined with --node-name = the K3s name, node-bound token, no --pod-cidr; not Ready:${nr:- none}; ${av#* }"
   if [ -z "$nr" ] || [[ "$nr" != *rkn1* ]]; then
     r=$(csr_try "${NBT[rkn1]:-$BT}" rkn1 rk-reh-retry-rkn1)
-    case_line adopt_retry_fresh_key_info INFO "after rkn1 adopted, its bound token + a FRESH key -> system:node:rkn1: $r (worker: denied for 24h; audit2 judging)"
+    case_line adopt_retry_fresh_key_info INFO "after rkn1 adopted, its bound token + a FRESH key -> system:node:rkn1: $r (documented ~24h window)"
+  fi
+  if [[ "$nr" != *rkn2* ]]; then
+    log "[4d] F-326 r2 (3): rkn2 agent uninstall --keep-data -> reinstall -> the same Node resumes"
+    u0=$(rk get node rkn2 -o jsonpath='{.metadata.uid}' 2>/dev/null); c0=$(rk get csr --no-headers 2>/dev/null | wc -l)
+    if in_node rkn2 "rustkube uninstall --help 2>&1 | grep -q -- '--role'"; then
+      um="uninstall --role agent --keep-data"; in_node rkn2 "rustkube uninstall --role agent --keep-data -o json" >"$O/rkn2-agent-uninstall.json" 2>&1; urc=$?
+    else
+      um="EMULATED (no uninstall --role on this head): stop+disable+remove the agent units, data kept"
+      in_node rkn2 "systemctl disable --now rustkube-agent.service rustkube-agent-rt.service; rm -rf /etc/systemd/system/rustkube-agent.service /etc/systemd/system/rustkube-agent-rt.service /etc/systemd/system/rustkube-agent.service.d; systemctl daemon-reload" >"$O/rkn2-agent-uninstall.json" 2>&1; urc=$?
+    fi
+    kept=$(in_node rkn2 'ls /var/lib/rustkube-agent/pki 2>/dev/null | tr "\n" ,' 2>/dev/null)
+    in_node rkn2 "$(w1_agent_script "${IPS[1]}")" >"$O/rkn2-agent-reinstall.log" 2>&1; irc=$?
+    if until_true 180 node_ready "$RK_KC" rkn2; then rr=Ready; else rr=notReady; fi
+    u1=$(rk get node rkn2 -o jsonpath='{.metadata.uid}' 2>/dev/null); c1=$(rk get csr --no-headers 2>/dev/null | wc -l)
+    lk=$(in_node rkn2 "journalctl -u rustkube-agent.service --no-pager --since -5min | grep -m1 -iE 'denied|lockout|24h|NodeIdentity' | cut -c1-250" 2>/dev/null || true)
+    [ "$urc" = 0 ] && [ "$irc" = 0 ] && [ "$rr" = Ready ] && [ "$u0" = "$u1" ] \
+      && case_line adopt_agent_reinstall_resumes PASS "rkn2 $um rc=0 (pki kept: $kept), reinstall rc=0: same Node uid Ready again, CSRs $c0 -> $c1, no lockout${lk:+ (journal: $lk)}" \
+      || case_line adopt_agent_reinstall_resumes FAIL "rkn2 $um rc=$urc pki=[$kept] reinstall rc=$irc -> $rr uid $u0 -> $u1 CSRs $c0 -> $c1; journal: ${lk:-none}"
   fi
   [ -z "$nr" ] || die "workers not Ready on RustKube:$nr"
 fi
