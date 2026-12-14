@@ -98,6 +98,10 @@ const REASON_DEVICE_PLUGIN: &str = "DevicePluginWarning";
 const TERM_LOG_DRAIN_WAIT: Duration = Duration::from_secs(10);
 /// Re-read interval of a termination message that is not final yet.
 const TERM_LOG_DRAIN_POLL: Duration = Duration::from_millis(200);
+/// F-330 r3: re-check interval of a terminated pod's status delivery before
+/// its logs, sandbox and API object are removed (the delivery itself is
+/// retried by the status publisher, never awaited by the worker).
+const STATUS_DELIVERY_POLL: Duration = Duration::from_millis(200);
 
 /// The volume mount an incarnation writes its termination message to, as
 /// recorded (durably: [`crate::termination::SourceRecord`]) when its config
@@ -726,6 +730,15 @@ struct PodState {
     /// container is started any more (upstream `syncPod` returns before
     /// `SyncPod` on a terminal phase, `kubelet.go:2121-2123`).
     starts_blocked: bool,
+    /// F-330 r3: a deleting pod's record, log and volume removal waits for
+    /// the delivery of its final status ([`Worker::finish`]).
+    removal_deferred: bool,
+    /// F-330 r3: the eviction checkpoint is released once the terminal
+    /// status is delivered ([`Worker::finish`]).
+    eviction_ckpt_deferred: bool,
+    /// [`Worker::status_pod`] cache: (pod it was derived from, local status
+    /// version, derived pod).
+    status_pod: Option<(Arc<PodObj>, u64, Arc<PodObj>)>,
     failed: Option<(String, String)>,
     terminal: bool,
     /// The API already recorded a terminal phase when this worker started:
@@ -3463,29 +3476,18 @@ impl<E: KubeletEnv> Worker<E> {
 
     /// Adopts the runtime's containers once ([`Self::adopt`]), then checks
     /// the confinement of those still pending ([`Self::verify_adopted_confinement`]).
-    /// F-330: then, when a reported container has no incarnation any more
-    /// (e.g. removed with a stale sandbox in this sync), recomputes the
-    /// status before any start: a terminal phase blocks them
+    /// F-330 r3: then regenerates the local status from `groups` — the very
+    /// inventory the starts of this sync are dispatched from — against the
+    /// local status (upstream `kubelet_pods.go:1926-1933`), so a container
+    /// that vanished since the sync's first observation is accounted for
+    /// before any start: a terminal phase blocks them
     /// ([`PodState::starts_blocked`]).
     async fn adopt_and_verify(&mut self, groups: &HashMap<String, Incarnations>) -> Result<()> {
         if !self.st.adopted {
             self.adopt(groups);
         }
         Box::pin(self.verify_adopted_confinement(groups)).await;
-        let st = &self.pod.status;
-        let vanished = st
-            .container_statuses
-            .iter()
-            .chain(&st.init_container_statuses)
-            .any(|s| {
-                (s.state.running.is_some()
-                    || s.state.terminated.is_some()
-                    || s.last_state.terminated.is_some())
-                    && !groups.contains_key(&s.name)
-            });
-        if vanished {
-            Box::pin(self.write_status(false)).await?;
-        }
+        Box::pin(self.set_status(groups, false)).await?;
         Ok(())
     }
 
@@ -5652,13 +5654,12 @@ impl<E: KubeletEnv> Worker<E> {
         }
     }
 
+    /// [`Self::set_status`] from a fresh read-only runtime observation (each
+    /// container's ID, attempt and state; nothing is collected) — also
+    /// before any sandbox was attempted. An inconclusive inventory
+    /// (timeout, runtime error) generates nothing: a status with its history
+    /// erased is never recorded.
     async fn write_status(&mut self, terminating: bool) -> Result<v1::PodStatus> {
-        self.st.term_pending = false;
-        // F-330: always generated from a read-only runtime observation (each
-        // container's ID, attempt and state; nothing is collected) and the
-        // previous API status — also before any sandbox was attempted. An
-        // inconclusive inventory (timeout, runtime error) writes nothing: a
-        // status with its history erased is never published.
         let (groups, _) = group_containers(
             self.sh
                 .deps
@@ -5666,30 +5667,136 @@ impl<E: KubeletEnv> Worker<E> {
                 .list_containers(Some(&self.uid))
                 .await?,
         );
-        if !self.st.adopted {
-            self.capture_evidence(&groups);
+        Box::pin(self.set_status(&groups, terminating)).await
+    }
+
+    /// The pod as status generation sees it (upstream `generateAPIPodStatus`
+    /// `oldPodStatus`, `kubelet_pods.go:1926-1933`): [`Self::pod`] with the
+    /// local status from the status manager when there is one — never an
+    /// API snapshot or echo that may lag behind it — except the foreign
+    /// conditions (scheduler, readiness gates, controllers), which upstream
+    /// copies from the API pod (`pod.Status.Conditions`). Cached per (pod,
+    /// local version), so an unchanged pod keeps hitting the status memo.
+    fn status_pod(&mut self) -> Arc<PodObj> {
+        let version = self.sh.status.local_version(&self.uid);
+        if version == 0 {
+            return Arc::clone(&self.pod);
         }
-        let pod = Arc::clone(&self.pod);
+        if let Some((base, v, derived)) = &self.st.status_pod {
+            if Arc::ptr_eq(base, &self.pod) && *v == version {
+                return Arc::clone(derived);
+            }
+        }
+        let Some((v, status)) = self.sh.status.local_status(&self.uid) else {
+            return Arc::clone(&self.pod);
+        };
+        let mut pod = (*self.pod).clone();
+        let owned = |c: &v1::PodCondition| {
+            crate::status::KUBELET_CONDITIONS.contains(&c.type_.as_str())
+                || crate::status::RESIZE_CONDITIONS.contains(&c.type_.as_str())
+        };
+        let mut conditions: Vec<v1::PodCondition> = status
+            .conditions
+            .iter()
+            .filter(|c| owned(c))
+            .cloned()
+            .collect();
+        conditions.extend(pod.0.status.conditions.drain(..).filter(|c| !owned(c)));
+        pod.0.status = status;
+        pod.0.status.conditions = conditions;
+        let derived = Arc::new(pod);
+        self.st.status_pod = Some((Arc::clone(&self.pod), v, Arc::clone(&derived)));
+        derived
+    }
+
+    /// F-330 r3 (R2-4): the sandbox readiness and pod IPs a status reports.
+    /// Once this worker set the sandbox up, its own record. Before that (a
+    /// kubelet restart, or setup still blocked), a read-only observation of
+    /// the existing sandbox and attachment (upstream reports the observed
+    /// sandbox IPs, `kubelet_pods.go:2119-2129`): a live adoptable sandbox
+    /// keeps the pod `PodReadyToStartContainers` with its IPs (and in its
+    /// Service endpoints), a confirmed missing or stale one clears them, and
+    /// an inconclusive observation keeps the previous status's values until
+    /// the loss is confirmed. `hostNetwork` pods report the node IPs
+    /// (`kubelet_pods.go:2055-2066`).
+    async fn status_network(&self, prev: &v1::PodStatus, terminating: bool) -> (bool, Vec<String>) {
+        let host_network = self.pod.spec.host_network;
+        let ips_for = |observed: Vec<String>| {
+            if host_network {
+                self.sh.config.internal_ips.clone()
+            } else {
+                observed
+            }
+        };
+        if self.st.sandbox_ready_since.is_some() || !self.st.pod_ips.is_empty() {
+            return (
+                self.st.sandbox_ready_since.is_some() && !terminating,
+                self.st.pod_ips.clone(),
+            );
+        }
+        let keep = || {
+            let ready = prev
+                .conditions
+                .iter()
+                .any(|c| c.type_ == "PodReadyToStartContainers" && c.status == "True");
+            let ips: Vec<String> = prev.pod_ips.iter().map(|ip| ip.ip.clone()).collect();
+            (ready && !terminating, ips_for(ips))
+        };
+        // The handler is resolved while the sandbox is set up: before that,
+        // a pod with a RuntimeClass cannot be looked up conclusively.
+        if self.st.runtime_handler.is_none() && self.pod.spec.runtime_class_name.is_some() {
+            return keep();
+        }
+        let Ok(observed) = self.observe_sandbox().await else {
+            return keep();
+        };
+        match self.adoptable_ips(observed.as_ref()).await {
+            Ok(Some(ips)) => (!terminating, ips_for(ips)),
+            Ok(None) => (false, ips_for(Vec::new())),
+            Err(_) => keep(),
+        }
+    }
+
+    /// F-330 r3 (upstream `syncPod`, `kubelet.go:2108-2135`): generates the
+    /// pod status from the observation `groups` and the local status
+    /// ([`Self::status_pod`]) and records it locally
+    /// ([`StatusManager::set_pod_status`](crate::status::StatusManager::set_pod_status));
+    /// the API delivery is asynchronous, so a `pods/status` outage never
+    /// stops reconciliation — nor a kill: no status I/O is ever awaited here,
+    /// also for a terminating pod (its logs, sandbox and API object are only
+    /// removed once the status is delivered, [`Self::finish`]). A terminal
+    /// phase blocks every later start ([`PodState::starts_blocked`]).
+    async fn set_status(
+        &mut self,
+        groups: &HashMap<String, Incarnations>,
+        terminating: bool,
+    ) -> Result<v1::PodStatus> {
+        self.st.term_pending = false;
+        if !self.st.adopted {
+            self.capture_evidence(groups);
+        }
+        let pod = self.status_pod();
+        let (sandbox_ready, pod_ips) = self.status_network(&pod.status, terminating).await;
         let mut input = PodStatusInput {
-            sandbox_ready: self.st.sandbox_ready_since.is_some() && !terminating,
+            sandbox_ready,
             host_ip: self.sh.config.host_ip().to_owned(),
-            pod_ips: self.st.pod_ips.clone(),
+            pod_ips,
             start_time: self.st.start_time,
             terminating,
             failed: self.st.failed.clone(),
             ..PodStatusInput::default()
         };
         for c in &pod.spec.init_containers {
-            let v = self.view(c, &groups, terminating).await;
+            let v = self.view(c, groups, terminating).await;
             input.init.push(v);
         }
         for c in app_containers(&pod) {
-            let v = self.view(c, &groups, terminating).await;
+            let v = self.view(c, groups, terminating).await;
             input.app.push(v);
         }
         for ec in &pod.spec.ephemeral_containers {
             let c = rk_api_core::validation::ephemeral_as_container(&ec.ephemeral_container_common);
-            let mut v = self.view(&c, &groups, terminating).await;
+            let mut v = self.view(&c, groups, terminating).await;
             // Ephemeral containers have no probes and are never `ready`.
             v.ready = false;
             v.resources = None;
@@ -5746,12 +5853,10 @@ impl<E: KubeletEnv> Worker<E> {
             return Ok(status);
         }
         let owns_disruption = self.kubelet_disruption().is_some();
-        if let crate::status::StatusWrite::Gone = self
-            .sh
+        self.sh
             .status
-            .sync_with_disruption_target(&pod, &status, owns_disruption)
-            .await?
-        {
+            .set_pod_status(&self.pod, &status, owns_disruption);
+        if self.sh.status.is_gone(&self.uid) {
             self.removed = true;
         }
         Ok(status)
@@ -5785,7 +5890,16 @@ impl<E: KubeletEnv> Worker<E> {
                 let alloc_ok = self.sh.release_devices(&self.uid)
                     && self.sh.alloc.remove_pod(&self.uid).is_ok();
                 let userns_ok = self.sh.userns.release(&self.uid).is_ok();
-                let ev_ckpt_ok = self.sh.eviction_ckpt.release(&self.uid).is_ok();
+                // F-330 r3: the eviction decision stays checkpointed until
+                // the terminal status recording it is delivered — a restart
+                // before that must still know the pod was evicted
+                // ([`Self::finish`] releases it then).
+                let ev_ckpt_ok = if self.status_delivered() {
+                    self.sh.eviction_ckpt.release(&self.uid).is_ok()
+                } else {
+                    self.st.eviction_ckpt_deferred = true;
+                    true
+                };
                 if alloc_ok && userns_ok && ev_ckpt_ok {
                     break;
                 }
@@ -5884,8 +5998,16 @@ impl<E: KubeletEnv> Worker<E> {
         // Their writable container filesystems (overlay mounts + upper
         // layers) are released right away, independently of that retention,
         // so completed Jobs kept for history hold no mounts or layer disk.
+        //
+        // F-330 r3: a deleting pod whose final status is not delivered yet
+        // keeps its records, logs and volumes; [`Self::finish`] removes them
+        // in this same order once it is (never awaited here).
+        let defer =
+            net_released && self.is_deleting() && messages_final && !self.status_delivered();
         if !net_released {
             ok = false;
+        } else if defer {
+            self.st.removal_deferred = true;
         } else if self.is_deleting() && messages_final {
             if !Box::pin(self.remove_sandbox_and_logs()).await {
                 ok = false;
@@ -5899,6 +6021,18 @@ impl<E: KubeletEnv> Worker<E> {
             // termination message (`write_terminating_status`).
             return false;
         }
+        if defer {
+            return ok;
+        }
+        ok &= Box::pin(self.teardown_volumes()).await;
+        ok
+    }
+
+    /// Tears down the pod's volumes (once its containers are stopped and,
+    /// for a deleting pod, their records and logs removed). `false` (retried)
+    /// on failure.
+    async fn teardown_volumes(&mut self) -> bool {
+        let mut ok = true;
         // Release every cached `O_PATH` `VolumeHandle` this worker holds on
         // the pod's volume / CSI mounts BEFORE `vols.teardown(&uid)`, so CSI
         // `NodeUnpublishVolume` (`umount`) is never blocked with `EBUSY` by
@@ -6098,6 +6232,12 @@ impl<E: KubeletEnv> Worker<E> {
         ok
     }
 
+    /// `true` once nothing of this pod's status is left to deliver: the
+    /// latest local status is in the API, or the API no longer has the pod.
+    fn status_delivered(&self) -> bool {
+        self.removed || self.sh.status.delivered(&self.uid)
+    }
+
     /// After termination: retain stopped sandbox/container records and logs
     /// while a completed pod remains in the API; once deleted (`removed` or
     /// `deletionTimestamp` set), remove the retained sandbox and log files,
@@ -6107,6 +6247,18 @@ impl<E: KubeletEnv> Worker<E> {
         let mut cleanup_delay = defaults::CLEANUP_RETRY_INITIAL;
         loop {
             self.refresh();
+            if self.sh.status.is_gone(&self.uid) {
+                self.removed = true;
+            }
+            if !self.status_delivered() {
+                // F-330 r3: the final status first (upstream `canBeDeleted` /
+                // `PodResourcesAreReclaimed`): the asynchronous publisher
+                // retries it on its own schedule; this only re-checks.
+                if !self.wait(STATUS_DELIVERY_POLL).await {
+                    return;
+                }
+                continue;
+            }
             if self.is_deleting() && (!self.st.sandbox_removed || !self.st.logs_removed) {
                 if !Box::pin(self.remove_sandbox_and_logs()).await {
                     if !self.wait(cleanup_delay).await {
@@ -6115,6 +6267,27 @@ impl<E: KubeletEnv> Worker<E> {
                     cleanup_delay = (cleanup_delay * 2).min(defaults::CLEANUP_RETRY_MAX);
                     continue;
                 }
+                cleanup_delay = defaults::CLEANUP_RETRY_INITIAL;
+            }
+            if self.st.eviction_ckpt_deferred {
+                if self.sh.eviction_ckpt.release(&self.uid).is_err() {
+                    if !self.wait(cleanup_delay).await {
+                        return;
+                    }
+                    cleanup_delay = (cleanup_delay * 2).min(defaults::CLEANUP_RETRY_MAX);
+                    continue;
+                }
+                self.st.eviction_ckpt_deferred = false;
+            }
+            if self.st.removal_deferred {
+                if !Box::pin(self.teardown_volumes()).await {
+                    if !self.wait(cleanup_delay).await {
+                        return;
+                    }
+                    cleanup_delay = (cleanup_delay * 2).min(defaults::CLEANUP_RETRY_MAX);
+                    continue;
+                }
+                self.st.removal_deferred = false;
                 cleanup_delay = defaults::CLEANUP_RETRY_INITIAL;
             }
             if self.removed {
