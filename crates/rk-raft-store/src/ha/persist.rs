@@ -1299,6 +1299,21 @@ impl<S: BlockStore> WalWriter<S> {
         }
     }
 
+    /// One bounded step of WAL next-slot preparation (`rk_wal::WalEngine::prepare_step`: at
+    /// most one durable 1 MiB clearing write); `Ok(false)` once nothing is left. Call only
+    /// when no job is waiting, so a commit never queues behind more than one step.
+    pub fn prepare_step(&mut self) -> Result<bool> {
+        self.wal
+            .prepare_step()
+            .map_err(|e| wal_err("prepare the next HA WAL segment", e))
+    }
+
+    /// `true` while [`Self::prepare_step`] has work to do.
+    #[must_use]
+    pub fn needs_prepare(&self) -> bool {
+        self.wal.needs_prepare()
+    }
+
     /// Lets `rk-wal` recycle records up to `floor` (clamped to the durable index).
     pub fn advance_floor(&mut self, floor: u64) -> Result<()> {
         let floor = floor.min(self.wal.durable_index());
