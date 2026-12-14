@@ -1728,3 +1728,6 @@ fn the_rollback_runs_unattended_on_the_default_dual_role_layout() {
     let keep: Vec<&PathBuf> = l.data_dirs.iter().chain([&l.etc_dir]).collect();
     guard_with(&keep, &pl.steps, &[]).unwrap();
 }
+
+#[path = "../r6_nc_uninstall.rs"]
+mod r6_nc_uninstall;
