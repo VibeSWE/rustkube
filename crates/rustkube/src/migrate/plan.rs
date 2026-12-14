@@ -260,10 +260,13 @@ fn storage_opts() -> DecodeOptions {
     }
 }
 
+/// Every `apiregistration.k8s.io` storage key ([`Planner::api_service`]).
+const APIREGISTRATION_PREFIX: &[u8] = b"/registry/apiregistration.k8s.io/";
+
 /// Why `key` is not portable, if it is not.
 fn static_skip(key: &str) -> Option<&'static str> {
     // RC16FA-06: `/registry/apiregistration.k8s.io/` is NOT skipped wholesale:
-    // only server-managed local registrations are (see `Planner::other`); a
+    // only server-managed local registrations are (see `Planner::api_service`); a
     // remote APIService (spec.service, caBundle) is user data.
     const RULES: [(&str, &str); 5] = [
         (
@@ -1074,28 +1077,52 @@ impl Planner {
         Ok(())
     }
 
-    fn other(&mut self, kv: &SourceKv, key: &str) {
-        if key.starts_with(registry::APISERVICES.prefix) {
-            // RC16FA-06-A: the exporter's narrow predicate, inbound. Only an
-            // automanaged local registration is re-created by the server; a
-            // remote or user-owned one (its `spec.service` backend, `caBundle`)
-            // is not imported by this build and fails closed, and so does one
-            // that does not decode.
-            match decode_typed::<APIService>(&kv.value) {
-                Ok((a, _)) if super::export::is_server_managed_api_service(&a) => self.skip(
-                    key,
-                    "server-managed local APIService (automanaged; re-registered by the server)",
-                ),
-                Ok(_) => self.reject_mandatory(
-                    key,
-                    "remote or user-owned APIService (spec.service backend / caBundle) is not \
-                     imported by this build: drop it from the source and re-register it on \
-                     the target after the import",
-                ),
-                Err(e) => self.reject_mandatory(key, format!("APIService: {e}")),
-            }
+    /// RC16FA-06-A / RC16FA-06-C: a key under `/registry/apiregistration.k8s.io/`,
+    /// handled before the UTF-8 reject, static skips and the lease/TTL skip. The
+    /// exporter's narrow predicate, inbound: only an automanaged local registration
+    /// whose stored name is its key's is skipped (the server re-creates it), whatever
+    /// its lease. A malformed key (not UTF-8, not `apiservices/<name>`), a value that
+    /// does not decode, a name that does not match its key and any remote or
+    /// user-owned registration (its `spec.service` backend, `caBundle`) are mandatory
+    /// rejects: this build does not import them, and never drops one.
+    fn api_service(&mut self, kv: &SourceKv) {
+        let key = String::from_utf8_lossy(&kv.key);
+        let name = core::str::from_utf8(&kv.key)
+            .ok()
+            .and_then(|k| k.strip_prefix(registry::APISERVICES.prefix))
+            .filter(|n| !n.is_empty() && !n.contains('/'));
+        let Some(name) = name else {
+            self.reject_mandatory(
+                &key,
+                "malformed APIService key (not UTF-8, or not \
+                 /registry/apiregistration.k8s.io/apiservices/<name>): a registration is never \
+                 dropped",
+            );
             return;
+        };
+        match decode_typed::<APIService>(&kv.value) {
+            Ok((a, _)) if a.metadata.name != name => self.reject_mandatory(
+                &key,
+                format!(
+                    "APIService stored as `{}` under the key of `{name}`",
+                    a.metadata.name
+                ),
+            ),
+            Ok((a, _)) if super::export::is_server_managed_api_service(&a) => self.skip(
+                &key,
+                "server-managed local APIService (automanaged; re-registered by the server)",
+            ),
+            Ok(_) => self.reject_mandatory(
+                &key,
+                "remote or user-owned APIService (spec.service backend / caBundle) is not \
+                 imported by this build: drop it from the source and re-register it on the \
+                 target after the import",
+            ),
+            Err(e) => self.reject_mandatory(&key, format!("APIService: {e}")),
         }
+    }
+
+    fn other(&mut self, kv: &SourceKv, key: &str) {
         if let Some(def) = builtin_def(key) {
             if let Err(e) = self.builtin(kv, key, def) {
                 self.reject(key, e);
@@ -1177,6 +1204,12 @@ pub fn plan_on_node(src: &Source, local_node: Option<&str>) -> Plan {
         if super::dra::has_dra_storage_prefix(&kv.key) {
             let key = String::from_utf8_lossy(&kv.key);
             p.reject_mandatory(&key, super::dra::reject_reason(&key));
+            continue;
+        }
+        // RC16FA-06-C: next to the DRA gate, so a leased, undecodable or malformed
+        // APIService key is never skipped or ordinarily rejected.
+        if kv.key.starts_with(APIREGISTRATION_PREFIX) {
+            p.api_service(kv);
             continue;
         }
         let Ok(key) = core::str::from_utf8(&kv.key) else {
