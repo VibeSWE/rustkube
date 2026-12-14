@@ -16,7 +16,7 @@ use rk_admission::policy::webhook::{
     self, ReviewVersion, SideEffects, WebhookTarget, check_immutable_metadata, parse_webhook_url,
     request_json,
 };
-use rk_admission::policy::{FailurePolicy, ReinvocationPolicy, RequestAttrs};
+use rk_admission::policy::{FailurePolicy, OperationOptions, ReinvocationPolicy, RequestAttrs};
 use rk_api_admissionregistration::{
     ApplyConfiguration, JSONPatch, MatchCondition, MatchResources, MutatingAdmissionPolicy,
     MutatingAdmissionPolicyBinding, MutatingAdmissionPolicyBindingSpec,
@@ -79,6 +79,7 @@ fn req(op: AdmissionOperation) -> RequestAttrs {
         kind_gv: None,
         served_versions: Vec::new(),
         original: None,
+        options: OperationOptions::Implied,
     }
 }
 
@@ -1191,5 +1192,75 @@ fn map_adds_udp_port_next_to_tcp_port() {
     assert_eq!(
         out["spec"]["template"]["spec"]["containers"][0]["ports"],
         json!([{"containerPort": 53}, {"containerPort": 53, "protocol": "UDP"}])
+    );
+}
+
+/// RC16FB-02: `request.options` carries the decoded operation options
+/// (upstream `admissionreview.go` `Options: attr.GetOperationOptions()`),
+/// never another operation's fields.
+#[test]
+fn request_options_carry_decoded_operation_options() {
+    let mut r = req(AdmissionOperation::Create);
+    r.dry_run = true;
+    r.options = OperationOptions::Write {
+        field_manager: "rc16-check".to_owned(),
+        field_validation: "Strict",
+    };
+    assert_eq!(
+        request_json(&r, None, None)["options"],
+        json!({
+            "apiVersion": "meta.k8s.io/v1",
+            "kind": "CreateOptions",
+            "dryRun": ["All"],
+            "fieldManager": "rc16-check",
+            "fieldValidation": "Strict",
+        })
+    );
+    r.operation = AdmissionOperation::Update;
+    r.dry_run = false;
+    r.options = OperationOptions::Write {
+        field_manager: String::new(),
+        field_validation: "",
+    };
+    assert_eq!(
+        request_json(&r, None, None)["options"],
+        json!({"apiVersion": "meta.k8s.io/v1", "kind": "UpdateOptions"})
+    );
+    // Write options never leak into a DELETE.
+    r.operation = AdmissionOperation::Delete;
+    r.options = OperationOptions::Write {
+        field_manager: "m".to_owned(),
+        field_validation: "Strict",
+    };
+    assert_eq!(
+        request_json(&r, None, None)["options"],
+        json!({"apiVersion": "meta.k8s.io/v1", "kind": "DeleteOptions"})
+    );
+    let d = rk_api_meta::DeleteOptions {
+        type_meta: rk_api_meta::TypeMeta {
+            kind: "DeleteOptions".to_owned(),
+            api_version: "v1".to_owned(),
+        },
+        grace_period_seconds: Some(0),
+        preconditions: Some(Box::new(rk_api_meta::Preconditions {
+            uid: Some("u-1".to_owned()),
+            resource_version: None,
+        })),
+        propagation_policy: Some("Foreground".to_owned()),
+        dry_run: vec!["All".to_owned()],
+        ..rk_api_meta::DeleteOptions::default()
+    };
+    r.dry_run = true;
+    r.options = OperationOptions::Delete(Box::new(d));
+    assert_eq!(
+        request_json(&r, None, None)["options"],
+        json!({
+            "apiVersion": "meta.k8s.io/v1",
+            "kind": "DeleteOptions",
+            "gracePeriodSeconds": 0,
+            "preconditions": {"uid": "u-1"},
+            "propagationPolicy": "Foreground",
+            "dryRun": ["All"],
+        })
     );
 }

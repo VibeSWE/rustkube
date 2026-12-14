@@ -37,8 +37,8 @@ use crate::error::{ApiError, ApiResult};
 use crate::kind::ApiKind;
 use crate::patch::{self, PatchKind};
 use crate::pipeline::{
-    ApiPipeline, Clock, DeleteOutcome, ListParams, PatchRetry, UpdateMode, WriteOpts,
-    clear_type_meta, qr, rv_string, scope_ns, unconditional_update_invalid,
+    ApiPipeline, ClientOptions, Clock, DeleteOutcome, ListParams, PatchRetry, UpdateMode,
+    WriteOpts, clear_type_meta, qr, rv_string, scope_ns, unconditional_update_invalid,
     validate_delete_options, validate_list_params,
 };
 use crate::registry::{self, ResourceDef, ResourceId};
@@ -1565,6 +1565,7 @@ impl Call<'_, '_> {
             tracking: Tracking::Update(&self.manager),
             patch: self.verb == Verb::Patch,
             exact: false,
+            options: ClientOptions::write(&self.info.query),
         }
     }
 }
@@ -2904,7 +2905,8 @@ where
         let n = negotiate(c.req.accept, EndpointKind::Other)?;
         Self::validate_table_opts(c, n)?;
         let opts = delete_options(c.req, c.q())?;
-        let w = WriteOpts::new(c.req.identity, !opts.dry_run.is_empty());
+        let mut w = WriteOpts::new(c.req.identity, !opts.dry_run.is_empty());
+        w.options = ClientOptions::Delete(&opts);
         match self.delete::<K>(ns, c.name(), &opts, &w).await? {
             DeleteOutcome::Deleted(o) if !K::DEF.return_deleted => {
                 status_reply(n, c.pretty(n), 200, &deleted_status(&o))
@@ -2934,7 +2936,8 @@ where
         let list = list_params(c.q());
         validate_list_params(&list)?;
         let opts = delete_options(c.req, c.q())?;
-        let w = WriteOpts::new(c.req.identity, !opts.dry_run.is_empty());
+        let mut w = WriteOpts::new(c.req.identity, !opts.dry_run.is_empty());
+        w.options = ClientOptions::Delete(&opts);
         let (meta, mut items) = self.delete_collection::<K>(ns, &list, &opts, &w).await?;
         items.iter_mut().for_each(clear_type_meta);
         self.items_reply(c, n, meta, items)

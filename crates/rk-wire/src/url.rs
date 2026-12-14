@@ -307,6 +307,7 @@ const F_ORPHAN_SET: u16 = 1 << 8;
 const F_ORPHAN: u16 = 1 << 9;
 const F_IGNORE_READ_ERR_SET: u16 = 1 << 10;
 const F_IGNORE_READ_ERR: u16 = 1 << 11;
+const F_FIELD_VALIDATION_SET: u16 = 1 << 12;
 
 /// Structured query parameters (`metav1.ListOptions` + write/delete/table
 /// options). String values borrow from the query or its decode buffer; an
@@ -412,6 +413,20 @@ impl QueryOptions<'_> {
     #[must_use]
     pub const fn dry_run(&self) -> bool {
         self.flag(F_DRY_RUN_ALL)
+    }
+
+    /// `fieldValidation` exactly as the client gave it (`None`: absent or
+    /// empty, so the server default [`Self::field_validation`] applies).
+    /// The decoded `CreateOptions` / `UpdateOptions` / `PatchOptions`
+    /// carry only this explicit value (upstream `request.options` in an
+    /// `AdmissionReview`).
+    #[must_use]
+    pub const fn field_validation_explicit(&self) -> Option<FieldValidation> {
+        if self.flag(F_FIELD_VALIDATION_SET) {
+            Some(self.field_validation)
+        } else {
+            None
+        }
     }
 
     /// `sendInitialEvents` (`None` = not specified).
@@ -1450,7 +1465,15 @@ impl<'a> QueryOptions<'a> {
                 self.field_selector = v;
             }
             10 => self.set(0, F_PRETTY, parse_bool(v)),
-            12 => self.field_validation = parse_field_validation(v)?,
+            12 => {
+                self.field_validation = parse_field_validation(v)?;
+                // `""` decodes to the empty `fieldValidation` of the Go
+                // options struct: not given.
+                self.flags &= !F_FIELD_VALIDATION_SET;
+                if !v.is_empty() {
+                    self.flags |= F_FIELD_VALIDATION_SET;
+                }
+            }
             13 => self.field_manager = v,
             14 => self.set(F_FORCE_SET, F_FORCE, parse_bool(v)),
             15 => self.grace_period_seconds = parse_i64(v)?,
@@ -1881,9 +1904,24 @@ mod tests {
         assert_eq!(q.include_object, IncludeObject::Object);
         assert!(q.dry_run());
         assert_eq!(q.field_validation, FieldValidation::Strict);
+        assert_eq!(q.field_validation_explicit(), Some(FieldValidation::Strict));
         assert_eq!(q.force(), Some(true));
         assert_eq!(q.orphan_dependents(), None);
         let d = QueryOptions::default();
+        assert_eq!(d.field_validation_explicit(), None);
+        // An explicit `Warn` is recorded; an empty value is not given.
+        assert_eq!(
+            parse_query("fieldValidation=Warn", &mut b)
+                .unwrap()
+                .field_validation_explicit(),
+            Some(FieldValidation::Warn)
+        );
+        assert_eq!(
+            parse_query("fieldValidation=", &mut b)
+                .unwrap()
+                .field_validation_explicit(),
+            None
+        );
         assert_eq!(
             (d.field_validation, d.include_object, d.timeout_seconds()),
             (FieldValidation::Warn, IncludeObject::Metadata, None)
