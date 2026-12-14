@@ -3183,7 +3183,11 @@ async fn csi_pod_info_on_mount_and_token_requests_persistent_volume() {
         fetch_volume_sources_with,
     };
 
-    let api = FakeApiServer::new(Arc::new(SystemClock));
+    // The fake API server stamps token expiry from its own clock: the same
+    // pinned `now` the fetches use, so a cached token is reused (against the
+    // wall clock, before `now`, every token would look expired).
+    let now = std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+    let api = FakeApiServer::new(Arc::new(rk_kubelet::ManualClock::new(now)));
     let ctx = RequestContext::new(Identity::new("system:node:n1"));
     let driver_name = "mock.csi.example.com";
 
@@ -3250,7 +3254,6 @@ async fn csi_pod_info_on_mount_and_token_requests_persistent_volume() {
         },
     )];
 
-    let now = std::time::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
     let src0 = fetch_volume_sources_with(&api, &ctx, &p, None, now, true)
         .await
         .unwrap();

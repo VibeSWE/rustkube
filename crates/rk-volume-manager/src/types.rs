@@ -9,6 +9,7 @@ use rk_api_core::{
     ProjectedVolumeSource, SecretVolumeSource, Volume,
 };
 use rk_csi_node::csi::{AccessModeKind, VolumeCapability};
+pub use rk_mount::FsGroupChangePolicy;
 use rk_projected::{EmptyDirMedium, HostPathType, Payload};
 
 use crate::error::{Error, ErrorKind, Result};
@@ -188,6 +189,10 @@ pub enum NodeExpansion {
 /// `publish_secrets`, `access_mode`, `mount_flags`, ...) of one pod never
 /// overwrite another pod's, while the single global stage of the
 /// `(driver, volume_handle)` uses the latest spec.
+///
+/// `Debug` never prints `stage_secrets` / `publish_secrets` (only their
+/// lengths) nor projected tokens, so a spec can be formatted into errors
+/// or logs.
 #[derive(Clone, Default, PartialEq, Eq)]
 pub struct CsiVolumeSpec {
     /// Driver name.
@@ -232,22 +237,25 @@ pub struct CsiVolumeSpec {
     pub republish_generation: u64,
 }
 
-impl core::fmt::Debug for CsiVolumeSpec {
-    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-        struct RedactedAttrs<'a>(&'a BTreeMap<String, String>);
-        impl core::fmt::Debug for RedactedAttrs<'_> {
-            fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
-                let mut m = f.debug_map();
-                for (k, v) in self.0 {
-                    if k == "csi.storage.k8s.io/serviceAccount.tokens" {
-                        m.entry(k, &"[REDACTED]");
-                    } else {
-                        m.entry(k, v);
-                    }
-                }
-                m.finish()
+/// Attributes with the projected service account tokens redacted.
+struct RedactedAttrs<'a>(&'a BTreeMap<String, String>);
+
+impl fmt::Debug for RedactedAttrs<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut m = f.debug_map();
+        for (k, v) in self.0 {
+            if k == "csi.storage.k8s.io/serviceAccount.tokens" {
+                m.entry(k, &"[REDACTED]");
+            } else {
+                m.entry(k, v);
             }
         }
+        m.finish()
+    }
+}
+
+impl fmt::Debug for CsiVolumeSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CsiVolumeSpec")
             .field("driver", &self.driver)
             .field("volume_handle", &self.volume_handle)
@@ -301,10 +309,8 @@ impl CsiVolumeSpec {
     /// is `csi-<sha256(podUID + volumeName)>` like upstream.
     #[must_use]
     pub fn from_inline(src: &CSIVolumeSource, pod: &PodUid, volume_name: &str) -> Self {
-        let publish_attributes = BTreeMap::from([(
-            "csi.storage.k8s.io/ephemeral".to_owned(),
-            "true".to_owned(),
-        )]);
+        let publish_attributes =
+            BTreeMap::from([("csi.storage.k8s.io/ephemeral".to_owned(), "true".to_owned())]);
         Self {
             driver: src.driver.clone(),
             volume_handle: format!(
@@ -490,6 +496,9 @@ pub struct PodVolumes {
     pub name: String,
     /// `securityContext.fsGroup`.
     pub fs_group: Option<u32>,
+    /// `securityContext.fsGroupChangePolicy` for the ownership change the
+    /// kubelet applies itself (upstream `SetVolumeOwnership`).
+    pub fs_group_change_policy: FsGroupChangePolicy,
     /// Volumes.
     pub volumes: Vec<PodVolume>,
 }
@@ -503,6 +512,7 @@ impl PodVolumes {
             namespace: namespace.to_owned(),
             name: name.to_owned(),
             fs_group: None,
+            fs_group_change_policy: FsGroupChangePolicy::Always,
             volumes: Vec::new(),
         }
     }
@@ -675,7 +685,9 @@ mod tests {
         assert!(spec.ephemeral);
         assert!(spec.volume_handle.starts_with("csi-"));
         assert_eq!(
-            VolumeSpec::Csi(Box::new(spec)).unique_name(&pod, "v").as_str(),
+            VolumeSpec::Csi(Box::new(spec))
+                .unique_name(&pod, "v")
+                .as_str(),
             "kubernetes.io/csi/p1-v"
         );
     }
@@ -733,6 +745,27 @@ mod tests {
         assert_eq!(ro.local_fs_group(Some(7), false), None, "readonly skipped");
         let block = CsiVolumeSpec { block: true, ..rwo };
         assert_eq!(block.local_fs_group(Some(7), false), None);
+    }
+
+    #[test]
+    fn csi_spec_debug_never_prints_node_secret_values() {
+        let spec = CsiVolumeSpec {
+            stage_secrets: BTreeMap::from([("password".into(), "stage-value-1".into())]),
+            publish_secrets: BTreeMap::from([("token".into(), "publish-value-2".into())]),
+            ..CsiVolumeSpec::default()
+        };
+        let shown = format!("{spec:?}");
+        // Lengths at most (rc17 r10 restack ruling 2): neither values nor
+        // key names.
+        assert!(
+            shown.contains("stage_secrets_len: 1") && shown.contains("publish_secrets_len: 1"),
+            "{shown}"
+        );
+        assert!(!shown.contains("password"), "{shown}");
+        assert!(
+            !shown.contains("stage-value-1") && !shown.contains("publish-value-2"),
+            "{shown}"
+        );
     }
 
     #[test]
