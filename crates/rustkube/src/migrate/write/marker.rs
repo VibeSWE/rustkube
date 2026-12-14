@@ -6,9 +6,10 @@
 //! at that path (a source file, a link to one, a directory) is refused before anything
 //! is written and is never truncated, followed or removed.
 //!
-//! RC16FA-02-E: the marker names the staging directory of the attempt that wrote it,
-//! so a forced retry removes only that directory (a legacy marker names none), and
-//! RC16FA-02-G: its text says that --force refuses once the store is in place.
+//! RC16FA-02-E: the marker names the staging directory of the attempt that wrote it
+//! (for the operator: a forced retry never removes a staging directory, it stages
+//! into a new one and rewrites the marker to name that; a legacy marker names none),
+//! and RC16FA-02-G: its text says that --force refuses once the store is in place.
 
 use std::fs::{self, File};
 use std::io::{self, Read as _, Write as _};

@@ -18,14 +18,14 @@
 //!   aside) unless `--force`. `--force` never replaces anything a server could open:
 //!   it only finishes an interrupted import, so it accepts a data dir holding nothing
 //!   but that import's leftovers — its verified [`IMPORT_PENDING_FILE`] marker, the
-//!   import manifest it may have placed (only together with the marker), the one
-//!   staging directory that marker names (RC16FA-02-E) and `.init.lock`. Any other
-//!   `.rk-import-*` entry is refused like other content. A `store/` (of an earlier
-//!   import or a server, durable or ephemeral), an HA replica (`ha/`), an HA seed, the
-//!   legacy shim layout, a `ctl snapshot restore`d manifest, PKI or any other entry is
-//!   refused before anything is written: move the directory aside or pass a fresh
-//!   `--data-dir`. So no store is ever exchanged and no older server ever sees a store
-//!   without its manifest.
+//!   import manifest it may have placed (only together with the marker), staging
+//!   directories of interrupted attempts (`.rk-import-<32 hex>`, RC16FA-02-E) and
+//!   `.init.lock`. Any other `.rk-import-*` entry is refused like other content. A
+//!   `store/` (of an earlier import or a server, durable or ephemeral), an HA replica
+//!   (`ha/`), an HA seed, the legacy shim layout, a `ctl snapshot restore`d manifest,
+//!   PKI or any other entry is refused before anything is written: move the directory
+//!   aside or pass a fresh `--data-dir`. So no store is ever exchanged and no older
+//!   server ever sees a store without its manifest.
 //! * **Locks (RC16FA-08-A).** From the authoritative target check until the publication
 //!   is durable the import holds the data dir's parent and own `flock`s and
 //!   `<data-dir>/.init.lock` (`lock`): no server start, snapshot operation or second
@@ -55,11 +55,13 @@
 //! * **Staging.** The store is built in a `0700` staging directory inside the data
 //!   dir, published through `rk-raft-store`'s own atomic, `fsync`ed checkpoint
 //!   publication and decoded back with the store's own decoder. Its name carries a
-//!   random nonce. A forced retry removes the staging directory the marker names, and
-//!   only when it is a real directory holding nothing but what an import leaves there
-//!   (the store's directories, regular single-link files, the staged manifest and
-//!   marker); otherwise it is refused, untouched. A pre-existing tree is never removed
-//!   because of its name.
+//!   random nonce. A forced retry never removes anything (RC16FA-02-E): it leaves
+//!   every earlier attempt's staging directory in place (its contents unread and
+//!   untouched — it may hold the import's own source), stages into a new nonce
+//!   directory, points the marker at it and reports the leftovers
+//!   ([`Written::leftover_staging`]) for the operator to inspect and remove. Only
+//!   this attempt's own staging directory, created after the source was read, is
+//!   removed when the attempt fails.
 //! * **Durability (RC16FA-02-F).** Before anything is published, the parent of every
 //!   component of the data dir's absolute path is `fsync`ed — also components that
 //!   already existed, which an interrupted attempt may have created without syncing —
@@ -144,6 +146,9 @@ pub struct Written {
     pub previous_identical: bool,
     /// Where a previous manifest was kept (always `None`).
     pub replaced_manifest: Option<PathBuf>,
+    /// RC16FA-02-E: staging directories of interrupted attempts that a forced retry
+    /// left in place, untouched: inspect and remove them.
+    pub leftover_staging: Vec<PathBuf>,
 }
 
 fn io_err(what: &str, path: &Path, e: &io::Error) -> Error {
@@ -272,8 +277,9 @@ struct Leftovers {
     marker: bool,
     /// An import manifest (only ever accepted together with the marker).
     manifest: bool,
-    /// The staging directory the marker names (RC16FA-02-E), when it is present.
-    staging: Option<String>,
+    /// Staging directories of interrupted attempts (RC16FA-02-E): accepted only with
+    /// `--force`, never read, moved or removed.
+    staging: Vec<String>,
 }
 
 /// Whether `name` is a staging directory name this import makes ([`nonce`]).
@@ -324,8 +330,8 @@ fn check_target(data_dir: &Path, force: bool) -> Result<Leftovers, Error> {
             format!(
                 "data dir `{}` {why}: import writes only into an absent or empty data dir, and \
                  --force only finishes an interrupted import (a data dir holding just its \
-                 {IMPORT_PENDING_FILE} and, possibly, its manifest); it never replaces a store \
-                 or mixes layouts. Move the directory aside or pass a fresh --data-dir (for HA, \
+                 {IMPORT_PENDING_FILE} and, possibly, its manifest and staging directories); it \
+                 never replaces a store or mixes layouts. Move the directory aside or pass a fresh --data-dir (for HA, \
                  run `rustkube ctl snapshot save --from-checkpoint` on a completed, \
                  never-started import — it saves the import checkpoint and omits any later \
                  WAL writes — verify it, then `ctl snapshot restore --ha-seed` it into fresh \
@@ -354,13 +360,15 @@ fn check_target(data_dir: &Path, force: bool) -> Result<Leftovers, Error> {
         }
     }
     // RC16FA-02-B: an entry at the marker path that is not a marker is never touched.
-    let inherited = marker::inherited(data_dir)?;
-    let marker = inherited.is_some();
-    // RC16FA-02-E: the only staging directory an import may remove is the one its
-    // marker names; any other `.rk-import-*` entry is refused below, untouched.
-    let staging = inherited
-        .flatten()
-        .filter(|s| force && names.iter().any(|n| n == s));
+    let marker = marker::inherited(data_dir)?.is_some();
+    // RC16FA-02-E: an interrupted attempt's staging directories (the one its marker
+    // names and any earlier one) are accepted with `force` and never touched; any other
+    // `.rk-import-*` entry is refused below, untouched.
+    let staging: Vec<String> = names
+        .iter()
+        .filter(|n| force && is_staging_name(n))
+        .cloned()
+        .collect();
     let manifest = names.iter().any(|n| n == MANIFEST_FILE);
     if manifest {
         let m = ClusterManifest::load(data_dir)
@@ -380,10 +388,7 @@ fn check_target(data_dir: &Path, force: bool) -> Result<Leftovers, Error> {
     }
     let leftover = |n: &str| {
         n == lock::INIT_LOCK_FILE
-            || (force
-                && (n == IMPORT_PENDING_FILE
-                    || n == MANIFEST_FILE
-                    || staging.as_deref() == Some(n)))
+            || (force && (n == IMPORT_PENDING_FILE || n == MANIFEST_FILE || is_staging_name(n)))
     };
     if let Some(other) = names.iter().find(|n| !leftover(n)) {
         return Err(if force {
@@ -556,68 +561,6 @@ fn rename_noreplace(from: &Path, to: &Path) -> Result<(), Error> {
     .map_err(|e| io_err("move into place", to, &e.into()))
 }
 
-/// RC16FA-02-E: what a staging directory may hold, by depth: the store and the staged
-/// manifest and marker; the store's `wal/` and `checkpoints/`; regular files in those.
-fn check_staging_tree(dir: &Path, depth: usize) -> Result<(), Error> {
-    for e in fs::read_dir(dir).map_err(|e| io_err("read", dir, &e))? {
-        let e = e.map_err(|e| io_err("read", dir, &e))?;
-        let p = e.path();
-        let name = e.file_name().to_string_lossy().into_owned();
-        let m = fs::symlink_metadata(&p).map_err(|e| io_err("inspect", &p, &e))?;
-        let ok = match depth {
-            0 if name == STORE_SUBDIR => m.is_dir(),
-            0 => (name == MANIFEST_FILE || name == IMPORT_PENDING_FILE) && is_single_file(&m),
-            1 => (name == WAL_SUBDIR || name == CHECKPOINT_SUBDIR) && m.is_dir(),
-            _ => is_single_file(&m),
-        };
-        if !ok {
-            return Err(Error::new(
-                ErrorKind::Refused,
-                format!(
-                    "`{}` is in the staging directory the import's marker names, but an \
-                     import never leaves it there: move it aside; nothing was written",
-                    p.display()
-                ),
-            ));
-        }
-        if m.is_dir() {
-            check_staging_tree(&p, depth + 1)?;
-        }
-    }
-    Ok(())
-}
-
-/// A regular file with one link (never a symlink, special file or hard-linked file).
-fn is_single_file(m: &fs::Metadata) -> bool {
-    use std::os::unix::fs::MetadataExt as _;
-    m.file_type().is_file() && m.nlink() == 1
-}
-
-/// Removes the staging directory an interrupted import left (RC16FA-02-E): only the
-/// one its verified marker names, only when it is a real directory holding nothing an
-/// import does not create there ([`check_staging_tree`]); anything else is refused,
-/// untouched.
-fn remove_owned_staging(data_dir: &Path, staging: Option<&str>) -> Result<(), Error> {
-    let Some(name) = staging else {
-        return Ok(());
-    };
-    let p = data_dir.join(name);
-    let m = fs::symlink_metadata(&p).map_err(|e| io_err("inspect", &p, &e))?;
-    if !m.file_type().is_dir() {
-        return Err(Error::new(
-            ErrorKind::Refused,
-            format!(
-                "`{}` is not a staging directory of an interrupted import; move it aside; \
-                 nothing was written",
-                p.display()
-            ),
-        ));
-    }
-    check_staging_tree(&p, 0)?;
-    fs::remove_dir_all(&p).map_err(|e| io_err("remove stale staging", &p, &e))?;
-    sync_dir(data_dir)
-}
-
 /// RC16FA-02-F: the directories whose entries name the data dir and each of its
 /// ancestors — the parent of every component of its absolute path, deepest first.
 fn path_barriers(data_dir: &Path) -> Result<Vec<PathBuf>, Error> {
@@ -649,7 +592,6 @@ pub fn install(
     for d in path_barriers(data_dir)? {
         sync_dir(&d)?;
     }
-    remove_owned_staging(data_dir, left.staging.as_deref())?;
     let n = nonce()?;
     let staging = data_dir.join(format!("{STAGING_PREFIX}{n}"));
     fs::DirBuilder::new()
@@ -672,6 +614,7 @@ pub fn install(
         replaced: None,
         previous_identical: false,
         replaced_manifest: None,
+        leftover_staging: left.staging.iter().map(|n| data_dir.join(n)).collect(),
     })
 }
 
@@ -935,54 +878,117 @@ mod tests {
         }
     }
 
-    /// RC16FA-02-E: a forced retry removes only the staging directory its verified
-    /// marker names, and only while it holds what an import leaves there. An unrelated
-    /// `.rk-import-*` directory (a backup holding the import's own source) or a named
-    /// one holding anything else (that source, a hard link, a symlink in its place) is
-    /// refused with or without --force and nothing changes; an owned one is removed
-    /// and the import finishes.
+    /// A boxed fixture setup.
+    type Setup<'a> = Box<dyn Fn(&Path) + 'a>;
+
+    /// A staging directory name of this import.
+    fn staging_name() -> String {
+        format!("{STAGING_PREFIX}{}", nonce().unwrap())
+    }
+
+    /// An interrupted attempt's staging directory `d/name` that also holds the
+    /// import's own source under `store/wal/`, a backup under `store/checkpoints/` and
+    /// substituted manifest bytes.
+    fn staged(d: &Path, name: &str) {
+        let store = d.join(name).join(STORE_SUBDIR);
+        fs::create_dir_all(store.join(WAL_SUBDIR)).unwrap();
+        fs::create_dir_all(store.join(CHECKPOINT_SUBDIR)).unwrap();
+        fs::write(
+            store.join(WAL_SUBDIR).join("source.json"),
+            b"{\"kind\":\"List\"}",
+        )
+        .unwrap();
+        fs::write(store.join(CHECKPOINT_SUBDIR).join("backup.chk"), b"backup").unwrap();
+        fs::write(d.join(name).join(MANIFEST_FILE), b"substituted").unwrap();
+    }
+
+    /// A fresh data dir set up by `setup`, with marker `text` (if any).
+    fn leftover_dir(label: &str, text: Option<&[u8]>, setup: &Setup<'_>) -> PathBuf {
+        let dd = tmp(label);
+        setup(&dd);
+        if let Some(t) = text {
+            fs::write(dd.join(IMPORT_PENDING_FILE), t).unwrap();
+        }
+        dd
+    }
+
+    /// Refused without --force; forced, the retry finishes, reports every staging
+    /// directory and leaves every pre-existing entry (but the marker) byte for byte.
+    fn check_forced_retry(label: &str, dd: &Path, enc: &Encoded, fails: &mut Vec<String>) {
+        let before = tree(dd.parent().unwrap());
+        let mut want: Vec<PathBuf> = fs::read_dir(dd)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| is_staging_name(n))
+            .map(|n| dd.join(n))
+            .collect();
+        want.sort();
+        match install(dd, enc, false, true) {
+            Err(e) if e.kind() == ErrorKind::Refused => {}
+            other => fails.push(format!("{label}: refused without --force: {other:?}")),
+        }
+        if tree(dd.parent().unwrap()) != before {
+            fails.push(format!("{label}: nothing changed without --force"));
+        }
+        match install(dd, enc, true, true) {
+            Ok(w) => {
+                let mut got = w.leftover_staging;
+                got.sort();
+                if got != want {
+                    fails.push(format!("{label}: reported {got:?}, want {want:?}"));
+                }
+            }
+            Err(e) => fails.push(format!("{label}: forced retry: {e}")),
+        }
+        let after = tree(dd.parent().unwrap());
+        for (p, body) in &before {
+            if !p.ends_with(IMPORT_PENDING_FILE) && !after.iter().any(|(q, b)| q == p && b == body)
+            {
+                fails.push(format!("{label}: {} changed or vanished", p.display()));
+            }
+        }
+        if entries(dd) != [MANIFEST_FILE, STORE_SUBDIR] {
+            fails.push(format!("{label}: entries {:?}", entries(dd)));
+        }
+        if present(&dd.join(IMPORT_PENDING_FILE)) {
+            fails.push(format!("{label}: marker left"));
+        }
+    }
+
+    /// RC16FA-02-E: a forced retry never removes, moves or rewrites anything that was
+    /// in the data dir. Staging directories of interrupted attempts — the one the
+    /// marker names, an earlier one, one holding the import's own source under
+    /// `store/wal/`, extra backups under `checkpoints/`, substituted manifest bytes, a
+    /// hard link or a symlink in its place — stay byte for byte; the retry stages into
+    /// a new directory, finishes and reports them. Without --force every leftover is
+    /// refused and nothing changes.
     #[test]
-    fn force_removes_only_the_staging_dir_its_marker_names() {
-        type Setup<'a> = Box<dyn Fn(&Path) + 'a>;
+    fn a_forced_retry_never_removes_anything() {
         let enc = encode(&empty_plan()).unwrap();
-        let named = format!("{STAGING_PREFIX}{}", nonce().unwrap());
+        let (named, earlier) = (staging_name(), staging_name());
         let ours = marker::text(&named).into_bytes();
-        let backup = |d: &Path| {
-            fs::create_dir(d.join(".rk-import-backup")).unwrap();
-            fs::write(d.join(".rk-import-backup/source.json"), b"{}").unwrap();
-        };
-        let owned = |d: &Path| {
-            let ck = d.join(&named).join(STORE_SUBDIR).join(CHECKPOINT_SUBDIR);
-            fs::create_dir_all(d.join(&named).join(STORE_SUBDIR).join(WAL_SUBDIR)).unwrap();
-            fs::create_dir_all(&ck).unwrap();
-            fs::write(ck.join("checkpoint-00000000000000000001.tmp"), b"x").unwrap();
-            fs::write(d.join(&named).join(MANIFEST_FILE), b"m").unwrap();
-        };
-        let cases: Vec<(&str, Option<&[u8]>, Setup<'_>)> = vec![
-            ("backup-no-marker", None, Box::new(backup)),
-            ("backup-legacy", Some(marker::LEGACY_TEXT), Box::new(backup)),
-            ("backup-named-absent", Some(&ours), Box::new(backup)),
+        let finished: Vec<(&str, Option<&[u8]>, Setup<'_>)> = vec![
+            ("named", Some(&ours), Box::new(|d: &Path| staged(d, &named))),
             (
-                "backup-beside-owned",
+                "named-and-earlier",
                 Some(&ours),
                 Box::new(|d: &Path| {
-                    backup(d);
-                    owned(d);
+                    staged(d, &named);
+                    staged(d, &earlier);
                 }),
             ),
             (
-                "named-holds-source",
-                Some(&ours),
-                Box::new(|d: &Path| {
-                    owned(d);
-                    fs::write(d.join(&named).join("source.json"), b"{}").unwrap();
-                }),
+                "legacy-marker",
+                Some(marker::LEGACY_TEXT),
+                Box::new(|d: &Path| staged(d, &named)),
             ),
+            ("no-marker", None, Box::new(|d: &Path| staged(d, &earlier))),
             (
-                "named-holds-hard-link",
+                "hard-link",
                 Some(&ours),
                 Box::new(|d: &Path| {
-                    owned(d);
+                    staged(d, &named);
                     let outside = d.parent().unwrap().join("outside.json");
                     fs::write(&outside, b"{}").unwrap();
                     let ck = d.join(&named).join(STORE_SUBDIR).join(CHECKPOINT_SUBDIR);
@@ -990,7 +996,7 @@ mod tests {
                 }),
             ),
             (
-                "named-is-symlink",
+                "symlink",
                 Some(&ours),
                 Box::new(|d: &Path| {
                     let outside = d.parent().unwrap().join("outside");
@@ -1001,12 +1007,41 @@ mod tests {
             ),
         ];
         let mut fails = Vec::new();
-        for (label, text, setup) in &cases {
-            let dd = tmp(label);
-            setup(&dd);
-            if let Some(t) = text {
-                fs::write(dd.join(IMPORT_PENDING_FILE), t).unwrap();
-            }
+        for (label, text, setup) in &finished {
+            let dd = leftover_dir(label, *text, setup);
+            check_forced_retry(label, &dd, &enc, &mut fails);
+        }
+        assert!(fails.is_empty(), "{fails:#?}");
+    }
+
+    /// RC16FA-02-E: an unrelated `.rk-import-*` entry (not a staging name, e.g. a
+    /// backup holding the import's own source) is refused with or without --force and
+    /// nothing changes; a forced retry that fails after staging (its store cannot be
+    /// placed) leaves the earlier attempt's staging directory exactly as it was.
+    #[test]
+    fn unrelated_entries_and_a_failed_retry_leave_everything_in_place() {
+        let enc = encode(&empty_plan()).unwrap();
+        let named = staging_name();
+        let ours = marker::text(&named).into_bytes();
+        let backup = |d: &Path| {
+            fs::create_dir(d.join(".rk-import-backup")).unwrap();
+            fs::write(d.join(".rk-import-backup/source.json"), b"{}").unwrap();
+        };
+        let refused: Vec<(&str, Option<&[u8]>, Setup<'_>)> = vec![
+            ("backup-no-marker", None, Box::new(backup)),
+            ("backup-legacy", Some(marker::LEGACY_TEXT), Box::new(backup)),
+            (
+                "backup-beside-staged",
+                Some(&ours),
+                Box::new(|d: &Path| {
+                    backup(d);
+                    staged(d, &named);
+                }),
+            ),
+        ];
+        let mut fails = Vec::new();
+        for (label, text, setup) in &refused {
+            let dd = leftover_dir(label, *text, setup);
             let before = tree(dd.parent().unwrap());
             for force in [true, false] {
                 match install(&dd, &enc, force, true) {
@@ -1018,29 +1053,24 @@ mod tests {
                 }
             }
         }
-        // An owned staging directory is removed and the retry finishes; a legacy marker
-        // (naming none) finishes too.
-        for (label, text) in [
-            ("owned", ours.clone()),
-            ("legacy", marker::LEGACY_TEXT.to_vec()),
-        ] {
-            let dd = tmp(&format!("finish-{label}"));
-            if label == "owned" {
-                owned(&dd);
-            }
-            fs::write(dd.join(IMPORT_PENDING_FILE), &text).unwrap();
-            if let Err(e) = install(&dd, &enc, true, true) {
-                fails.push(format!("finish-{label}: {e}"));
-            }
-            let left: Vec<String> = fs::read_dir(&dd)
-                .unwrap()
-                .flatten()
-                .map(|e| e.file_name().to_string_lossy().into_owned())
-                .filter(|n| n != lock::INIT_LOCK_FILE)
-                .collect();
-            if left.len() != 2 || left.iter().any(|n| n.starts_with(STAGING_PREFIX)) {
-                fails.push(format!("finish-{label}: {left:?}"));
-            }
+        let dd = tmp("blocked-retry");
+        staged(&dd, &named);
+        fs::write(dd.join(IMPORT_PENDING_FILE), &ours).unwrap();
+        let kept = tree(&dd.join(&named));
+        BOUNDARY.with(|h| {
+            *h.borrow_mut() = Some(Box::new(|at: &str, d: &Path| {
+                if at == "manifest-placed" {
+                    fs::create_dir(d.join(STORE_SUBDIR)).unwrap();
+                }
+            }));
+        });
+        let r = install(&dd, &enc, true, true);
+        BOUNDARY.with(|h| h.borrow_mut().take());
+        if r.is_ok() {
+            fails.push("blocked-retry: the blocked store fails the retry".to_owned());
+        }
+        if tree(&dd.join(&named)) != kept {
+            fails.push("blocked-retry: the earlier staging dir is untouched".to_owned());
         }
         assert!(fails.is_empty(), "{fails:#?}");
     }
