@@ -634,7 +634,9 @@ bulk_case() { # R4-1..4 at scale: a few thousand entries, the first commit's dum
   read -r iu it is_ <<<"$inj"
   echo "CASE ct_first_commit_dump_info INFO $((iu + 0)) injected UDP entries (half stale to $USVC:5353 via $STALE, half unrelated): agent start -> first stale DESTROY ${tf}s, last ${tl}s (the dump + reconcile on the first commit, agent startup included)" | tee -a "$O/cases.txt"
   local why="injected udp=$iu tcp=$it sctp=$is_ while the agent was down; after its start: stale UDP left $nst (DESTROY $nd), unrelated UDP left $nkp/$N, TCP same tuple $ntcp, SCTP same tuple $nsctp"
-  if [ "$iu" -eq $((2 * N)) ] && [ "$nst" -eq 0 ] && [ "$nd" -ge "$N" ] && [ "$nkp" -eq "$N" ] && [ "$it" = 1 ] && [ "$ntcp" -eq 1 ]; then case_line ct_bulk_reconcile_tcp_untouched PASS "$why"
+  # The table is the evidence (stale entries carry -t 900, so "left 0" cannot be expiry): `conntrack -E` drops events under a
+  # 3000-entry burst (run 49222564952: stale left 0, DESTROY 0), so the DESTROY count is reported, not gated.
+  if [ "$iu" -eq $((2 * N)) ] && [ "$nst" -eq 0 ] && [ "$nkp" -eq "$N" ] && [ "$it" = 1 ] && [ "$ntcp" -eq 1 ]; then case_line ct_bulk_reconcile_tcp_untouched PASS "$why"
   else case_line ct_bulk_reconcile_tcp_untouched FAIL "$why"; fi
   if [ "$is_" = 1 ]; then { [ "$nsctp" -eq 1 ] && [ "$nst" -eq 0 ]; } && case_line ct_sctp_untouched PASS "SCTP entry with the stale UDP tuple kept ($nsctp) while the UDP ones went" || case_line ct_sctp_untouched FAIL "SCTP entry left $nsctp (stale UDP left $nst)"
   else echo "NOTE ct_sctp_untouched NOT RUN: conntrack -I -p sctp refused in the venue (no SCTP conntrack)" | tee -a "$O/cases.txt"; fi
