@@ -1,0 +1,137 @@
+# DO NOT LAND: F-349 branch-only verify. HEAD: fmt, xtask ci-fast, clippy
+# -D warnings (all targets; lib+bins), nextest rk-kubelet (lib + suite) +
+# doctests, shipped-server neighbours, MSRV. NEG (old kubelet + the test)
+# must fail the F-349 test on its intended assertion.
+name: F-349 verify
+
+on:
+  push:
+    branches:
+      - t3/rc17-f349-verify*
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+  HEAD_REV: c31c04049b7a2a32e494dbb7ecd5ad812a7a7272
+  NEG_REV: e04778b79397a5373e423f1a96164b745f698a1f
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_REV }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with: { components: "clippy, rustfmt" }
+      - run: git log --oneline -3
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: xtask lints
+        run: cargo xtask ci-fast
+      - name: clippy
+        run: >-
+          cargo clippy --locked -p rk-kubelet
+          --no-deps --all-targets -- -D warnings
+      - name: clippy (lib + bins, no dev-dep feature unification)
+        run: >-
+          cargo clippy --locked -p rk-kubelet
+          --no-deps --lib --bins -- -D warnings
+
+  test-crates:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_REV }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -1
+      - name: nextest rk-kubelet (lib + suite)
+        run: |
+          set -o pipefail
+          cargo nextest run --locked --no-fail-fast -p rk-kubelet 2>&1 | tee kubelet.log
+      - name: the F-349 test ran and passed
+        if: always()
+        run: grep -E "PASS .*termination::pre_stop_and_full_grace_survive_a_failed_kill_inventory" kubelet.log
+      - name: doctests rk-kubelet
+        run: cargo test --doc --locked -p rk-kubelet
+
+  suite:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_REV }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -1
+      - name: shipped-server suite (termination neighbours)
+        run: |
+          set -o pipefail
+          cargo nextest run --locked --no-fail-fast -p rustkube-server-single --test suite \
+            -E 'test(node_shutdown) | test(pod_logs) | test(workloads) | test(conformance_controllers)' \
+            2>&1 | tee suite.log
+
+  negative-control:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.NEG_REV }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -3
+      - name: build
+        run: cargo nextest run --locked -p rk-kubelet --test suite --no-run
+      - name: the F-349 test fails on its intended assertion
+        run: |
+          set +e
+          cargo nextest run --locked --no-fail-fast -p rk-kubelet --test suite \
+            -E 'test(termination::)' > neg.log 2>&1
+          echo "rc=$?"
+          set -e
+          grep -nE "^\s+(PASS|FAIL|TIMEOUT) |panicked|Summary" neg.log | head -40
+          grep -n -A4 "panicked" neg.log | head -40
+          grep -qE "FAIL .*termination::pre_stop_and_full_grace_survive_a_failed_kill_inventory" neg.log
+          grep -q "preStop skipped after a failed kill inventory" neg.log
+          # Only the new test fails on the old kubelet.
+          test "$(grep -cE '^\s+FAIL ' neg.log)" -eq 1
+
+  msrv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_REV }}" }
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: MSRV check of the touched crates
+        run: cargo check --locked -p rk-kubelet -p rustkube-server-single --all-targets
