@@ -6429,4 +6429,94 @@ mod local_claim_quiesce_tests {
             .unwrap_or_else(|_e| panic!("the retry never finished"))
             .unwrap_or_else(|e| panic!("join: {e}"));
     }
+
+    /// F-326 D8: the server's own claim and a worker allocation share ONE
+    /// allocator. The local claim's LIST is held (an older snapshot) while
+    /// the worker's allocation runs, the informer's report pass runs, and
+    /// the local Node registers late: every durable list stays disjoint.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_held_local_list_never_overlaps_a_worker_commit() {
+        use crate::node_ipam::gate_client::GateClient;
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let config = cp_config(&tmp);
+        let api = api_with(&[("w", "", &[]), ("w2", "", &[])]);
+        let client = GateClient::new(api.clone());
+        let ipam = SharedIpam::for_config(&config);
+        let held = client.hold_next_list();
+        let local = tokio::spawn({
+            let (config, client, ipam) = (config.clone(), client.clone(), ipam.clone());
+            async move { claim_local_pod_cidr(&config, &client, &ipam).await }
+        });
+        tokio::time::timeout(Duration::from_secs(30), held.entered())
+            .await
+            .unwrap_or_else(|_e| panic!("the local LIST never ran"));
+        let worker = tokio::spawn({
+            let (client, ipam) = (client.clone(), ipam.clone());
+            async move { crate::controllers::reconcile_spec_for_test(&client, "w", &ipam).await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        let pod_cidrs = |name: &str| {
+            api.get::<rk_api_core::Node>("", name)
+                .map(|n| (n.spec.pod_cidr.clone(), n.spec.pod_cidrs.clone()))
+                .unwrap_or_default()
+        };
+        assert_eq!(
+            pod_cidrs("w"),
+            Default::default(),
+            "the worker waits its turn"
+        );
+        held.release();
+        let local = local.await.unwrap_or_else(|e| panic!("join: {e}"));
+        assert_eq!(local, LocalClaim::Start(Some("10.244.0.0/24".to_owned())));
+        assert!(worker.await.unwrap_or_else(|e| panic!("join: {e}")));
+        let block = |c: &str| (c.to_owned(), vec![c.to_owned()]);
+        assert_eq!(pod_cidrs("w"), block("10.244.1.0/24"));
+        // The informer's report pass never releases the local hold.
+        let nodes = api.list::<rk_api_core::Node>();
+        ipam.with(|a| a.report_snapshot(&nodes.iter().collect::<Vec<_>>()));
+        assert!(crate::controllers::reconcile_spec_for_test(&client, "w2", &ipam).await);
+        assert_eq!(pod_cidrs("w2"), block("10.244.2.0/24"));
+        // The local kubelet registers late with its claim.
+        let mut cp = rk_api_core::Node::default();
+        cp.metadata.name = "cp".to_owned();
+        cp.spec.pod_cidr = "10.244.0.0/24".to_owned();
+        cp.spec.pod_cidrs = vec!["10.244.0.0/24".to_owned()];
+        api.create(&cp).unwrap_or_else(|e| panic!("cp: {e}"));
+        let nodes = api.list::<rk_api_core::Node>();
+        ipam.with(|a| {
+            a.report_snapshot(&nodes.iter().collect::<Vec<_>>());
+            assert!(a.take_reports().is_empty(), "disjoint");
+        });
+
+        // The other order: a worker write in flight holds the turn, and
+        // the local claim LISTs only after its outcome.
+        let api = api_with(&[("w", "", &[])]);
+        let client = GateClient::new(api.clone());
+        let ipam = SharedIpam::for_config(&config);
+        let held = client.hold_next_list();
+        let worker = tokio::spawn({
+            let (client, ipam) = (client.clone(), ipam.clone());
+            async move { crate::controllers::reconcile_spec_for_test(&client, "w", &ipam).await }
+        });
+        tokio::time::timeout(Duration::from_secs(30), held.entered())
+            .await
+            .unwrap_or_else(|_e| panic!("the worker LIST never ran"));
+        let local = tokio::spawn({
+            let (config, client, ipam) = (config.clone(), client.clone(), ipam.clone());
+            async move { claim_local_pod_cidr(&config, &client, &ipam).await }
+        });
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(!local.is_finished(), "the local claim waits its turn");
+        held.release();
+        assert!(worker.await.unwrap_or_else(|e| panic!("join: {e}")));
+        assert_eq!(
+            api.get::<rk_api_core::Node>("", "w")
+                .map(|n| n.spec.pod_cidr.clone()),
+            Some("10.244.0.0/24".to_owned())
+        );
+        assert_eq!(
+            local.await.unwrap_or_else(|e| panic!("join: {e}")),
+            LocalClaim::Start(Some("10.244.1.0/24".to_owned()))
+        );
+    }
 }
