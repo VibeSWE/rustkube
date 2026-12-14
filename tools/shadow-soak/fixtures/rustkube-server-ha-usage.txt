@@ -184,7 +184,11 @@ Options:
                                regular file without group/other access (repeatable).
                                A line `<ID.SECRET> node=<NAME>` binds the token to node
                                NAME only; it may also re-join an existing Node NAME
-                               (e.g. one kept by `migrate import`)
+                               (e.g. one kept by `migrate import`), once: keep the
+                               agent's data dir across retries (`uninstall --keep-data`),
+                               a lost agent key holds NAME until its certificate expires
+                               (--kubelet-cert-ttl-secs, default ~24h); use the same
+                               file on every HA voter
   --kubelet-cert-ttl-secs <N>  Max lifetime of kubelet certs issued to agents (default: 86400)
   --allow-volatile-wal         Allow WAL on tmpfs/ramfs (tests only)
   --anonymous-auth[=BOOL]      Allow anonymous requests as system:anonymous (default: true)
