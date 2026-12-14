@@ -6,7 +6,7 @@
 name: f320-proof
 on:
   push:
-    branches: ["t3/f320-crd-proof-gha"]
+    branches: ["t3/f320-crd-proof-gha", "t3/f320-crd-proof-gha-r2"]
 permissions:
   contents: read
   actions: read   # download-artifact from FROM_RUN (params.env): reuse sha-verified bytes instead of rebuilding

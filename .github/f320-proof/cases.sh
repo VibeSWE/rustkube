@@ -13,6 +13,10 @@
 #                         the shape really is one the side's compiler refuses (NEG/rc16 accepts it)
 #   k3s_*                 (case 3) K3s v1.37.3 (sqlite) with the VolumeSnapshot CRD + snapshots, `migrate
 #                         import-snapshot` with <side-bin>, start <side-bin>, restoreSize kept
+#   crdput_<shape>_refused (r2) a schema-edit PUT of a valid CRD into each refused shape: 422, stored schema unchanged
+#   newcrd_celallof_refused (r2) x-kubernetes-validations inside allOf: 422 at create (K3s view: k3s_upstream_celallof_info)
+#   k3s_import_strict_zero_rejects (r2) the K3s import with NO --skip-rejects: exit 0, 0 rejects
+#   k3s_roundtrip_export_zero_rejects (r2) ctl snapshot save + strict export-snapshot + verify-export of the imported dir
 #   *_info                reported only
 # Redirects stay the runner user's files on purpose (results are uploaded without sudo):
 # shellcheck disable=SC2024
@@ -182,6 +186,28 @@ if start_srv "$B16" "$W/c2" c2-rc16; then
       case_line "$id" FAIL "new CRD not refused (rc=$rc): $(echo "$out" | tr '\n' ' ' | cut -c1-160)"
     fi
   done
+  # r2: a schema-edit PUT of a valid CRD INTO each refused shape is refused too (422)
+  for s in "${SHAPES[@]}"; do
+    [ "$s" = plainios ] && continue
+    id=crdput_${s}_refused
+    if [ $booted = 0 ]; then case_line "$id" FAIL "server did not boot"; continue; fi
+    pl="f320ed${s}s"
+    if ! crd_json "$pl" "F320Ed${s^}" "${SHAPE[plainios]}" | k create -f - >"$O/c2-put-$s-create.txt" 2>&1 || ! wait_established "$pl.f320.example.com"; then
+      case_line "$id" FAIL "setup: the valid plain int-or-string CRD was not created: $(tr '\n' ' ' <"$O/c2-put-$s-create.txt" | cut -c1-160)"; continue; fi
+    k get crd "$pl.f320.example.com" -o json | jq --argjson p "${SHAPE[$s]}" '.spec.versions[0].schema.openAPIV3Schema.properties.spec.properties.p = $p' >"$O/c2-put-$s.json"
+    out=$(k replace -f "$O/c2-put-$s.json" 2>&1); rc=$?
+    stored=$(k get crd "$pl.f320.example.com" -o json 2>/dev/null | jq -c '.spec.versions[0].schema.openAPIV3Schema.properties.spec.properties.p')
+    if [ $rc -ne 0 ] && echo "$out" | grep -qiE 'invalid|unprocessable|422' && [ "$stored" = "$(jq -c . <<<"${SHAPE[plainios]}")" ]; then
+      case_line "$id" PASS "schema-edit PUT refused, stored schema unchanged: $(echo "$out" | tr '\n' ' ' | cut -c1-180)"
+    else case_line "$id" FAIL "schema-edit PUT not refused (rc=$rc, stored p=$stored): $(echo "$out" | tr '\n' ' ' | cut -c1-160)"; fi
+  done
+  # r2: x-kubernetes-validations (CEL) inside allOf is refused at create (upstream: not allowed under a logical junctor)
+  CELALLOF='{"type":"integer","allOf":[{"x-kubernetes-validations":[{"rule":"self > 0","message":"positive"}]}]}'
+  if [ $booted = 1 ]; then
+    out=$(crd_json f320celallofs F320Celallof "$CELALLOF" | k create -f - 2>&1); rc=$?
+    if [ $rc -ne 0 ] && echo "$out" | grep -qiE 'invalid|unprocessable|422'; then case_line newcrd_celallof_refused PASS "CEL inside allOf refused: $(echo "$out" | tr '\n' ' ' | cut -c1-200)"
+    else case_line newcrd_celallof_refused FAIL "CEL inside allOf not refused (rc=$rc): $(echo "$out" | tr '\n' ' ' | cut -c1-160)"; fi
+  else case_line newcrd_celallof_refused FAIL "server did not boot"; fi
   [ $booted = 1 ] && stop_srv
 else
   case_line upgrade_boot_compat FAIL "rc16 server did not boot on a fresh data dir (setup)"
@@ -219,6 +245,9 @@ for s in "${SHAPES[@]}"; do
     kk delete crd "f320${s}s.f320.example.com" >/dev/null 2>&1
   else case_line "k3s_upstream_${s}_info" PASS "K3s v1.37.3 refuses it too: $(echo "$out" | tr '\n' ' ' | cut -c1-140)"; fi
 done
+if out=$(crd_json f320celallofs F320Celallof '{"type":"integer","allOf":[{"x-kubernetes-validations":[{"rule":"self > 0","message":"positive"}]}]}' | kk create -f - 2>&1); then
+  case_line k3s_upstream_celallof_info FAIL "K3s v1.37.3 ACCEPTED CEL inside allOf"; kk delete crd f320celallofs.f320.example.com >/dev/null 2>&1
+else case_line k3s_upstream_celallof_info PASS "K3s v1.37.3 refuses CEL inside allOf too: $(echo "$out" | tr '\n' ' ' | cut -c1-140)"; fi
 sleep 3   # let kine flush
 sudo kill -TERM "$(cat "$W/k3s.pid")"; for _ in $(seq 1 60); do sudo kill -0 "$(cat "$W/k3s.pid")" 2>/dev/null || break; sleep 1; done
 DB=$KD/server/db/state.db
@@ -227,9 +256,20 @@ if [ $k3s_ok = 0 ] || ! sudo test -s "$DB"; then
 fi
 sudo "$BIN" migrate import-snapshot "$DB" --precheck -o json >"$O/k3s-precheck.json" 2>"$O/k3s-precheck.err"
 pre=$?
-sudo "$BIN" migrate import-snapshot "$DB" --data-dir "$W/c3" --skip-rejects -o json >"$O/k3s-import.json" 2>"$O/k3s-import.err"
+# r2: STRICT import (no --skip-rejects) must succeed with 0 rejects; on failure the import is redone with --skip-rejects
+# (marked) only so the serve checks still run
+sudo "$BIN" migrate import-snapshot "$DB" --data-dir "$W/c3" -o json >"$O/k3s-import.json" 2>"$O/k3s-import.err"
 imp=$?
+nrej=$(jq '[.rejects[]?] | length' "$O/k3s-import.json" 2>/dev/null || echo "?")
+if [ $imp -eq 0 ] && [ "$nrej" = 0 ]; then case_line k3s_import_strict_zero_rejects PASS "strict import exit 0, 0 rejects"
+else
+  case_line k3s_import_strict_zero_rejects FAIL "strict import exit $imp, rejects=$nrej: $(jq -c '[.rejects[]? | {key, reason}]' "$O/k3s-import.json" 2>/dev/null | cut -c1-240) $(tail -2 "$O/k3s-import.err" | tr '\n' ' ' | cut -c1-160)"
+  sudo rm -rf "${W:?}/c3"
+  sudo "$BIN" migrate import-snapshot "$DB" --data-dir "$W/c3" --skip-rejects -o json >"$O/k3s-import.json" 2>"$O/k3s-import.err"
+  imp=$?; echo "NOTE serve checks below run on a --skip-rejects import (the strict one failed)" | tee -a "$O/cases.txt"
+fi
 if [ $imp -ne 0 ]; then
+  case_line k3s_roundtrip_export_zero_rejects FAIL "no import to export"
   case_line k3s_import_vs FAIL "import exit $imp: $(tail -3 "$O/k3s-import.err" | tr '\n' ' ' | cut -c1-240)"
   case_line k3s_import_serves FAIL "nothing imported"
   exit 0
@@ -246,6 +286,17 @@ if start_srv "$BIN" "$W/c3" c3-side; then
     case_line k3s_import_serves FAIL "served snapshots: ${got:-none} (want $want)"
   fi
   stop_srv || true
+  # r2 round trip: save the stopped data dir, export it back to a K3s snapshot strictly (no --skip-rejects): exit 0,
+  # 0 rejects, the VolumeSnapshot CRD and both snapshots in the export (verify-export reads it back)
+  rt=$W/rt; sudo mkdir -p "$rt"
+  if sudo "$BIN" ctl snapshot save "$rt/c3.rksnap" --data-dir "$W/c3" --unsafe-allow-volatile -o json >"$O/rt-save.json" 2>"$O/rt-save.err"; then
+    fr=$(jq -r '.header.head_rev' "$O/rt-save.json" 2>/dev/null)
+    sudo "$BIN" migrate export-snapshot "$rt/c3.rksnap" --fence-rev "$fr" --out "$rt/k3s.db" --target-provider identity -o json >"$O/rt-export.json" 2>"$O/rt-export.err"; ex=$?
+    xr=$(jq '[.rejects[]?] | length' "$O/rt-export.json" 2>/dev/null || echo "?")
+    sudo "$BIN" migrate verify-export "$rt/k3s.db" -o json >"$O/rt-verify.json" 2>"$O/rt-verify.err"; vx=$?
+    if [ $ex -eq 0 ] && [ "$xr" = 0 ] && [ $vx -eq 0 ]; then case_line k3s_roundtrip_export_zero_rejects PASS "save head_rev=$fr; strict export exit 0, 0 rejects; verify-export exit 0 ($(jq -c 'del(.rejects)' "$O/rt-export.json" 2>/dev/null | cut -c1-160))"
+    else case_line k3s_roundtrip_export_zero_rejects FAIL "save head_rev=$fr; export exit $ex rejects=$xr ($(jq -c '[.rejects[]? | {key, reason}]' "$O/rt-export.json" 2>/dev/null | cut -c1-160) $(tail -2 "$O/rt-export.err" | tr '\n' ' ' | cut -c1-120)); verify-export exit $vx"; fi
+  else case_line k3s_roundtrip_export_zero_rejects FAIL "ctl snapshot save failed: $(tail -2 "$O/rt-save.err" | tr '\n' ' ' | cut -c1-200)"; fi
 else
   case_line k3s_import_vs FAIL "import exit 0 but $SIDE bytes did not boot on the imported dir"
   case_line k3s_import_serves FAIL "server did not boot"
