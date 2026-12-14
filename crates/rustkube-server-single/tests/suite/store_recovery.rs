@@ -2914,22 +2914,83 @@ fn walr5_room(wal_dir: &std::path::Path) -> (u32, u64, usize, usize) {
     (slot, epoch, img.len().saturating_sub(end), flen)
 }
 
-/// Power cut (SIGKILL) at a WAL slot boundary. rk-wal has no failpoint for these windows, so the kills are timed like
-/// the r3 `kills_during_prepare` case: writes of 24 KiB ConfigMaps fill the active segment until fewer than three
-/// frames fit, then
-/// * `idle` (idle preparation): writes stop; even cycles kill 0..600 ms into the idle window (where the next slot is
-///   prepared), odd cycles wait 800 ms and kill at a random point while the writes that activate the next slot are in
-///   flight;
-/// * not `idle` (sync fallback): writes continue back to back across the boundary (no idle gap for the preparation),
-///   killed at a random point around it (0 .. the measured time to fill the room plus two writes).
+/// Kill-side WAL state (after the SIGKILL, before the restart) against `before`, the `(slot, epoch)` headers at the
+/// start of the attempt. Returns `(in_window, kind, description)`.
 ///
-/// `retire`: the ring has lapped first, so every activation reuses (retires) the oldest slot; otherwise each cycle uses
-/// a fresh data dir, so the activation takes an unused slot. After every kill the restart must reach ready with every
-/// acknowledged write present. What the headers showed at each kill is reported (activated or not, zeroed headers).
+/// IN-WINDOW predicate (no rk-wal failpoint exists, so the state on disk is the proof):
+/// * `activation-no-first-frame`: a segment header with an epoch above every epoch in `before` (a new activation)
+///   whose block 1 does not hold a structurally valid frame of that epoch: the activation was under way and no first
+///   frame had reached the new slot;
+/// * `retired-not-activated`: no new activation, and a slot that had a header in `before` has none now (its header was
+///   zeroed: retirement / preparation of that slot under way or done, the activation over it not started).
+///
+/// Anything else (no change, or a new segment whose first frame is already there) is out of window.
+fn walr5_kill_state(wal_dir: &std::path::Path, before: &[(u32, u64)]) -> (bool, &'static str, String) {
+    use rk_wal::frame::{BLOCK, FRAME_HEADER_LEN, peek_frame_len};
+    use std::os::unix::fs::FileExt as _;
+    let (after, files) = walr5_heads(wal_dir);
+    let top = before.iter().map(|h| h.1).max().unwrap_or(0);
+    let mut new_segs = Vec::new();
+    for &(slot, epoch) in after.iter().filter(|h| h.1 > top) {
+        let mut hdr = vec![0u8; FRAME_HEADER_LEN];
+        let read = std::fs::File::open(wal_dir.join(format!("seg-{slot:04}.wal")))
+            .is_ok_and(|f| f.read_exact_at(&mut hdr, BLOCK as u64).is_ok());
+        let first =
+            read && peek_frame_len(&hdr).is_some() && u64::from_le_bytes(hdr[8..16].try_into().unwrap()) == epoch;
+        new_segs.push((slot, epoch, first));
+    }
+    let zeroed: Vec<u32> = before.iter().filter(|b| !after.iter().any(|a| a.0 == b.0)).map(|b| b.0).collect();
+    let (in_window, kind) = if new_segs.iter().any(|s| !s.2) {
+        (true, "activation-no-first-frame")
+    } else if new_segs.is_empty() && !zeroed.is_empty() {
+        (true, "retired-not-activated")
+    } else if new_segs.is_empty() {
+        (false, "no-change")
+    } else {
+        (false, "activated-first-frame-written")
+    };
+    let desc = format!(
+        "headers {before:?} -> {after:?} ({files} files); new segments (slot, epoch, first frame written) {new_segs:?}; headers zeroed since the attempt start {zeroed:?}"
+    );
+    (in_window, kind, desc)
+}
+
+/// Waits (blocking thread, busy polling block 0 of every slot) until the headers differ from `before` (a new epoch
+/// or a zeroed header) or `limit` passes. `true` when a change was seen.
+async fn walr5_watch(wal_dir: &std::path::Path, before: &[(u32, u64)], limit: Duration) -> bool {
+    let (dir, before) = (wal_dir.to_path_buf(), before.to_vec());
+    tokio::task::spawn_blocking(move || {
+        let end = Instant::now() + limit;
+        while Instant::now() < end {
+            if walr5_heads(&dir).0 != before {
+                return true;
+            }
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        false
+    })
+    .await
+    .unwrap_or(false)
+}
+
+/// Power cut (SIGKILL) at a WAL slot boundary: attempts until 5 IN-WINDOW kills ([`walr5_kill_state`]), at most 50.
+/// rk-wal has no failpoint for these windows, so the kill is placed by watching the slot headers: writes of 24 KiB
+/// ConfigMaps fill the active segment until fewer than three frames fit, then
+/// * `idle` (idle preparation): writes stop; even attempts watch the idle window (where the next slot is prepared) for
+///   0..600 ms, odd attempts wait 800 ms and then watch while the writes that activate the next slot are in flight;
+/// * not `idle` (sync fallback): writes continue back to back across the boundary (no idle gap) while watched.
+///
+/// The process is SIGKILLed the moment a header change is seen (a new epoch or a zeroed header), else when the watch
+/// ends. `retire`: the ring laps first, so every activation reuses (retires) the oldest slot; otherwise every attempt
+/// uses a fresh data dir, so the activation takes an unused slot. Every attempt, in window or not, must restart with
+/// every acknowledged write. Result: PASS = at least 5 in-window hits and no loss; FAIL = any loss (or a failed
+/// restart); NOT_COVERED = no loss but fewer than 5 in-window hits within 50 attempts (the test then passes, and the
+/// workflow reports NOT_COVERED, never PASS).
 async fn walr5_slot_case(retire: bool, idle: bool) {
     const CMS: &str = "/api/v1/namespaces/default/configmaps";
+    const HITS: u32 = 5;
     let (bin, _old) = walr3_bins();
-    let cycles: u32 = std::env::var("RK_WAL_SLOT_CYCLES").ok().and_then(|v| v.parse().ok()).unwrap_or(12);
+    let max_attempts: u32 = std::env::var("RK_WAL_SLOT_ATTEMPTS").ok().and_then(|v| v.parse().ok()).unwrap_or(50);
     let mut seed: u64 = std::env::var("RK_WAL_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| {
         std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64 | 1
     });
@@ -2938,7 +2999,7 @@ async fn walr5_slot_case(retire: bool, idle: bool) {
         if retire { "retirement" } else { "activation" },
         if idle { "idle-prep" } else { "sync-fallback" }
     );
-    println!("R5 SLOT {label}: seed {seed} cycles {cycles}");
+    println!("R5 SLOT {label}: seed {seed} max attempts {max_attempts}, need {HITS} in-window hits");
     let mut rnd = move |lo: u64, hi: u64| {
         seed ^= seed << 13;
         seed ^= seed >> 7;
@@ -2946,16 +3007,19 @@ async fn walr5_slot_case(retire: bool, idle: bool) {
         lo + seed % (hi - lo).max(1)
     };
     let val = "QUFB".repeat(8192); // 24 KiB per ConfigMap
+    let cm_frame = 7 * rk_wal::frame::BLOCK; // one 24 KiB ConfigMap create: 24 KiB + header and record overhead, aligned
     let mut dir = TempDir::new().unwrap();
     let mut running: Option<SpawnedSingleNode> = None;
     let mut acked: Vec<String> = Vec::new();
     let mut n = 0u64;
-    let mut states: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
-    let mut lost_all: Vec<String> = Vec::new();
+    let mut kinds: std::collections::BTreeMap<&'static str, u32> = std::collections::BTreeMap::new();
+    let (mut hits, mut attempts) = (0u32, 0u32);
     let mut seen: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
     let mut lapped = false;
-    for c in 0..cycles {
-        if !retire && c > 0 {
+    while attempts < max_attempts && hits < HITS {
+        let a = attempts;
+        attempts += 1;
+        if !retire && a > 0 {
             dir = TempDir::new().unwrap();
             acked.clear();
             seen.clear();
@@ -2966,7 +3030,7 @@ async fn walr5_slot_case(retire: bool, idle: bool) {
             Some(b) => b,
             None => {
                 let b = SpawnedSingleNode::start(&bin, &data_dir, "walslot-node").await;
-                assert!(b.banner.contains("ready in"), "{label} cycle {c}: first boot: {}", b.banner);
+                assert!(b.banner.contains("ready in"), "{label} attempt {a}: first boot: {}", b.banner);
                 b
             }
         };
@@ -2974,7 +3038,6 @@ async fn walr5_slot_case(retire: bool, idle: bool) {
         let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
         let (ca, cert, key) = (kc.ca_cert_pem.clone(), kc.client_cert_pem.clone(), kc.client_key_pem.clone());
         let mut lat: Vec<u128> = Vec::new();
-        let cm_frame = 7 * rk_wal::frame::BLOCK; // one 24 KiB ConfigMap create: 24 KiB + header and record overhead, aligned
         let mut wrote = 0u32;
         let room = loop {
             let (heads, _) = walr5_heads(&wal_dir);
@@ -2989,17 +3052,18 @@ async fn walr5_slot_case(retire: bool, idle: bool) {
             }
             n += 1;
             wrote += 1;
-            assert!(wrote < 4000, "{label} cycle {c}: setup: no slot boundary within 4000 writes (lapped {lapped})");
+            assert!(wrote < 4000, "{label} attempt {a}: setup: no slot boundary within 4000 writes (lapped {lapped})");
             let name = format!("walslot-{n}");
             let t = Instant::now();
             let (code, body) = raw_https_post_json(b.api_addr, CMS, &ca, Some((cert.as_str(), key.as_str())), &walr3_cm(&name, &val)).await;
-            assert_eq!(code, 201, "{label} cycle {c}: create {name}: {}", body.chars().take(200).collect::<String>());
+            assert_eq!(code, 201, "{label} attempt {a}: create {name}: {}", body.chars().take(200).collect::<String>());
             lat.push(t.elapsed().as_millis());
             acked.push(name);
         };
         let recent = &lat[lat.len().saturating_sub(20)..];
         let avg = (recent.iter().sum::<u128>() / recent.len() as u128).max(1) as u64;
-        let window = avg * (room / cm_frame) as u64 + 2 * avg;
+        // the boundary writes need about room / frame + 1 writes; watch for twice that, at least 500 ms
+        let window = Duration::from_millis((avg * ((room / cm_frame) as u64 + 2) * 2).max(500));
         let (before, _) = walr5_heads(&wal_dir);
         let fresh = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
         let (addr, f2, ca2, cert2, key2, val2) = (b.api_addr, fresh.clone(), ca.clone(), cert.clone(), key.clone(), val.clone());
@@ -3017,36 +3081,38 @@ async fn walr5_slot_case(retire: bool, idle: bool) {
                 }
             })
         };
-        let point = if idle && c % 2 == 0 {
+        let t0 = Instant::now();
+        let (point, changed) = if idle && a % 2 == 0 {
             let d = rnd(0, 600);
-            tokio::time::sleep(Duration::from_millis(d)).await;
+            let changed = walr5_watch(&wal_dir, &before, Duration::from_millis(d)).await;
             drop(b); // SIGKILL in the idle (next-slot preparation) window
-            format!("idle +{d}ms")
+            ("idle window", changed)
         } else {
             if idle {
                 tokio::time::sleep(Duration::from_millis(800)).await;
             }
             let writer = spawn_writer();
-            let d = rnd(0, window);
-            tokio::time::sleep(Duration::from_millis(d)).await;
+            let changed = walr5_watch(&wal_dir, &before, window).await;
             drop(b); // SIGKILL with the boundary writes in flight
             writer.abort();
             let _ignored = writer.await;
-            format!("writes +{d}ms of ~{window}ms")
+            ("boundary writes", changed)
         };
-        let (after, files) = walr5_heads(&wal_dir);
-        let newest = |h: &[(u32, u64)]| h.iter().map(|x| x.1).max().unwrap_or(0);
-        let state = format!(
-            "{} zeroed-headers={}",
-            if newest(&after[..]) > newest(&before[..]) { "activated" } else { "not-activated" },
-            files.saturating_sub(after.len())
-        );
-        *states.entry(state.clone()).or_insert(0) += 1;
+        let killed_after = t0.elapsed().as_millis();
+        let (in_window, kind, desc) = walr5_kill_state(&wal_dir, &before);
+        *kinds.entry(kind).or_insert(0) += 1;
+        if in_window {
+            hits += 1;
+        }
         let new_names = std::mem::take(&mut *fresh.lock().unwrap());
         acked.extend(new_names.iter().cloned());
         n = base + 1_000_000; // names a cut request may have used are never reused
+        println!(
+            "R5 SLOT {label}: attempt {a} killed during the {point} after {killed_after} ms (header change seen: {changed}): in-window={in_window} kind={kind}; {desc}; restarting with {} acked; hits={hits} attempts={attempts}",
+            acked.len()
+        );
         let b2 = SpawnedSingleNode::start(&bin, &data_dir, "walslot-node").await;
-        assert!(b2.banner.contains("ready in"), "{label} cycle {c} ({point}, {state}): restart after the power cut must reach ready: {}", b2.banner);
+        assert!(b2.banner.contains("ready in"), "{label} attempt {a} ({kind}): restart after the power cut must reach ready: {}", b2.banner);
         let mut lost = Vec::new();
         for name in &acked {
             let (code, _) = raw_https_get(b2.api_addr, &format!("{CMS}/{name}"), &ca, Some((cert.as_str(), key.as_str()))).await;
@@ -3054,8 +3120,13 @@ async fn walr5_slot_case(retire: bool, idle: bool) {
                 lost.push(format!("{name}:{code}"));
             }
         }
-        println!("R5 SLOT {label}: cycle {c} kill at {point}: {state}; headers {before:?} -> {after:?}; {} acked, lost {lost:?}", acked.len());
-        lost_all.extend(lost.iter().map(|l| format!("c{c}:{l}")));
+        if !lost.is_empty() {
+            println!(
+                "R5 SLOT {label}: result FAIL hits={hits} attempts={attempts}: attempt {a} ({kind}, in-window={in_window}) lost {} acked writes: {lost:?}",
+                lost.len()
+            );
+            panic!("{label} attempt {a}: acknowledged writes lost: {lost:?}");
+        }
         if retire {
             running = Some(b2);
         } else {
@@ -3065,10 +3136,12 @@ async fn walr5_slot_case(retire: bool, idle: bool) {
     if let Some(b) = running.take() {
         b.stop_gracefully().await;
     }
-    println!("R5 SLOT {label}: result {cycles} power cuts, kill-time states {states:?}, lapped {lapped}, lost {}: {lost_all:?}", lost_all.len());
-    assert!(lost_all.is_empty(), "acknowledged writes lost: {lost_all:?}");
+    let verdict = if hits >= HITS { "PASS" } else { "NOT_COVERED" };
+    println!(
+        "R5 SLOT {label}: result {verdict} hits={hits} attempts={attempts}: no acked write lost in any attempt; kill-time kinds {kinds:?}; ring lapped {lapped}"
+    );
     if retire {
-        assert!(lapped, "the ring never lapped: no retirement exercised (inconclusive)");
+        assert!(lapped, "the ring never lapped: no retirement exercised (setup)");
     }
 }
 

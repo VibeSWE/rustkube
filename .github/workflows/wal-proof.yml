@@ -68,7 +68,7 @@ jobs:
       matrix:
         side: [neg, pos]
     runs-on: ubuntu-24.04
-    timeout-minutes: 240
+    timeout-minutes: 300
     steps:
       - name: Free runner disk + 8 GiB swap (suite build memory)
         run: |
@@ -124,7 +124,10 @@ jobs:
             why=$(grep -m1 -E "R5 (SLOT [a-z-]+ [a-z-]+|SUBSECTOR [a-z]+): result|RESIDUAL torn=false INFO|R4 MINOR0 [A-Z]+: (result|refused)|UPGRADE: rc16 after|KILLS: [0-9]|R2-2:|R2-1 shape|panicked at|RESIDUAL|R2 |startup must fail|kept running|expected an interior|modifies nothing" "../out/${t##*::}.log" | cut -c1-260)
             if [ "$ran" -ne 1 ]; then v=NOT_RUN; elif [ $rc -eq 0 ]; then v=PASS; else v=FAIL; fi
             case "$t" in *_info) v="INFO($v)";; esac   # reported, never counted
-            echo "CASE ${t##*::} $v rc=$rc ${why}" | tee -a ../out/cases.txt
+            # r5 slot power cuts: fewer than 5 in-window kills in 50 attempts (and no loss) is NOT_COVERED: neither PASS nor FAIL
+            hm=$(grep -oE 'hits=[0-9]+ attempts=[0-9]+' "../out/${t##*::}.log" | tail -n 1)
+            if [ "$v" = PASS ] && grep -q 'result NOT_COVERED' "../out/${t##*::}.log"; then v=NOT_COVERED; fi
+            echo "CASE ${t##*::} $v rc=$rc ${hm:+$hm }${why}" | tee -a ../out/cases.txt
           done
           { echo "### ${{ matrix.side }} rustkube $(sha256sum /opt/rkwal/bin/rustkube | cut -c1-64)"; cat ../out/cases.txt; } >> "$GITHUB_STEP_SUMMARY"
           sha256sum /opt/rkwal/bin/rustkube > ../out/SHA256SUMS
