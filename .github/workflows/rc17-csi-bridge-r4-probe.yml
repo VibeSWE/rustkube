@@ -1,0 +1,50 @@
+# rc17 CSI bridge r4 probe (branch-only, never lands): early volume-manager
+# verification (fmt, xtask, clippy, tests). Toolchain 1.100.1.
+name: rc17 CSI bridge r4 probe
+
+on:
+  push:
+    branches: ["t3/rc17-csi-bridge-r4-probe*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: verify-crate rk-volume-manager
+        run: |
+          rustup default 1.100.1
+          set +e
+          ./scripts/verify-crate.sh rk-volume-manager 2>&1 | tee out.txt
+          rc=${PIPESTATUS[0]}
+          grep -hE '^\s+(FAIL|SIGABRT|SIGSEGV|TIMEOUT) \[' out.txt | sort -u
+          grep -hE -B2 -A14 'panicked at' out.txt | head -600
+          grep -h Summary out.txt
+          test "$rc" -eq 0
+      - name: clippy rk-kubelet rk-csi-local rustkube-server-single
+        if: always()
+        run: cargo clippy --locked -p rk-kubelet -p rk-csi-local -p rustkube-server-single --no-deps --all-targets -- -D warnings
