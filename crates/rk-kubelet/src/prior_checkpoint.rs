@@ -170,6 +170,8 @@ struct Inner {
 pub struct PriorCheckpoint {
     store: Arc<CheckpointDir>,
     inner: Mutex<Inner>,
+    /// [`Self::empty_at_open`].
+    empty_at_open: bool,
 }
 
 /// A history record as a [`HISTORY`] line.
@@ -408,6 +410,11 @@ impl PriorCheckpoint {
     #[must_use]
     pub fn new(store: Arc<CheckpointDir>) -> Self {
         let read = read_files(&store);
+        let empty_at_open = store.existed()
+            && read.state == FileState::Ready
+            && !read.aside
+            && read.uncertain.is_empty()
+            && read.entries.values().all(|s| !s.contains_key(&HISTORY));
         let mut inner = Inner {
             entries: read.entries,
             state: read.state,
@@ -421,7 +428,22 @@ impl PriorCheckpoint {
         Self {
             store,
             inner: Mutex::new(inner),
+            empty_at_open,
         }
+    }
+
+    /// The kubelet half of the F-340 full-wipe determination (the whole
+    /// determination is `PodWorker::total_loss`): when this process opened
+    /// it, the checkpoint directory already existed
+    /// ([`CheckpointDir::existed`]), both files were read successfully (a
+    /// missing file reads as absent, never an error) and no pod had any
+    /// container history: positive evidence that the retained history is
+    /// gone. Decided once, at open, from that successful read: never from a
+    /// failed, corrupt or retried read, and never for a directory this
+    /// process had to create or for the non-durable in-memory default.
+    #[must_use]
+    pub fn empty_at_open(&self) -> bool {
+        self.empty_at_open
     }
 
     fn lock(&self) -> MutexGuard<'_, Inner> {
@@ -1077,5 +1099,46 @@ mod tests {
         c.record_journal("u", &many)
             .expect("a large pod's history was refused");
         assert_eq!(PriorCheckpoint::new(store).journal("u").len(), 1000);
+    }
+
+    /// F-340 full wipe (user decision, rc17 2026-12-14): the kubelet half
+    /// is a positive determination made from one successful read at open —
+    /// never a created directory, the in-memory default, a failed or
+    /// corrupt read, or a store that holds any pod's history.
+    #[test]
+    fn f340_wipe_empty_at_open_is_positive_evidence_only() {
+        assert!(PriorCheckpoint::new(Arc::new(CheckpointDir::in_memory_present())).empty_at_open());
+        assert!(!PriorCheckpoint::new(Arc::new(CheckpointDir::in_memory())).empty_at_open());
+        let dir = std::env::temp_dir().join(format!(
+            "rk-prior-wipe-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        let created = Arc::new(CheckpointDir::open(&dir).unwrap());
+        assert!(!created.existed(), "this process created it");
+        assert!(!PriorCheckpoint::new(Arc::clone(&created)).empty_at_open());
+        let present = Arc::new(CheckpointDir::open(&dir).unwrap());
+        assert!(present.existed());
+        assert!(PriorCheckpoint::new(Arc::clone(&present)).empty_at_open());
+        PriorCheckpoint::new(Arc::clone(&present))
+            .record("u1", &[rec("a", 0)])
+            .unwrap();
+        let kept = Arc::new(CheckpointDir::open(&dir).unwrap());
+        assert!(!PriorCheckpoint::new(kept).empty_at_open(), "history kept");
+        drop(std::fs::remove_dir_all(&dir));
+        let unreadable = Arc::new(CheckpointDir::in_memory_present());
+        unreadable.fail_reads_of(PRIOR_FILE, 1);
+        let c = PriorCheckpoint::new(Arc::clone(&unreadable));
+        assert!(c.blocked() && !c.empty_at_open(), "a failed read");
+        c.complete_recovery(Vec::new()).unwrap();
+        assert!(!c.blocked() && !c.empty_at_open(), "never later, either");
+        let torn = Arc::new(CheckpointDir::in_memory_present());
+        torn.store(PRIOR_FILE, b"v2\ntorn\n").unwrap();
+        assert!(
+            !PriorCheckpoint::new(torn).empty_at_open(),
+            "a damaged file"
+        );
     }
 }

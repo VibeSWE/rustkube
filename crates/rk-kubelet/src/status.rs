@@ -391,6 +391,60 @@ fn get_phase(
     "Pending"
 }
 
+/// F-340 full wipe (user decision, rc17 2026-12-14): the phase upstream
+/// `generateAPIPodStatus` computes for `pod` while the runtime holds none
+/// of its containers — each published status folded exactly as
+/// [`missing_container_status`] folds it (a terminated status is kept; a
+/// running one turns `waiting` with `lastState` 137 /
+/// [`MESSAGE_MISSING_WAS_RUNNING`]). Upstream `SyncPod` returns before
+/// `computePodActions` when that phase is terminal (kubelet.go:2121-2124):
+/// nothing is started again then.
+#[must_use]
+pub fn phase_over_empty_runtime(pod: &v1::Pod) -> &'static str {
+    let fold = |name: &str, published: &[v1::ContainerStatus]| -> v1::ContainerStatus {
+        let mut st = v1::ContainerStatus {
+            name: name.to_owned(),
+            state: waiting_state("ContainerCreating", ""),
+            ..v1::ContainerStatus::default()
+        };
+        if let Some(old) = published.iter().find(|s| s.name == name) {
+            if old.state.terminated.is_some() {
+                return old.clone();
+            }
+            st.restart_count = old.restart_count;
+            st.last_state = old.last_state.clone();
+            if old.state.running.is_some() && st.last_state.terminated.is_none() {
+                st.last_state.terminated = Some(Box::new(v1::ContainerStateTerminated {
+                    exit_code: 137,
+                    reason: REASON_STATUS_UNKNOWN.to_owned(),
+                    message: MESSAGE_MISSING_WAS_RUNNING.to_owned(),
+                    ..v1::ContainerStateTerminated::default()
+                }));
+            }
+        }
+        st
+    };
+    let init: Vec<(bool, v1::ContainerStatus)> = pod
+        .spec
+        .init_containers
+        .iter()
+        .map(|c| {
+            (
+                is_sidecar(c),
+                fold(&c.name, &pod.status.init_container_statuses),
+            )
+        })
+        .collect();
+    let app: Vec<v1::ContainerStatus> = pod
+        .spec
+        .containers
+        .iter()
+        .flatten()
+        .map(|c| fold(&c.name, &pod.status.container_statuses))
+        .collect();
+    get_phase(pod, &init, &app, false, false)
+}
+
 /// Upstream `computePodActions` (`keepCount == 0`): every regular container
 /// has terminated and none will be restarted under the pod's restart
 /// policy, so the pod is killed — including still-running sidecars, which
