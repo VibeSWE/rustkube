@@ -68,6 +68,7 @@ for i in 0 1 2; do R=$(root "${NODES[$i]}")
   install -D -m 0755 "$B/rustkube" "$R/usr/local/bin/rustkube"
   for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do ln -sfn rustkube "$R/usr/local/bin/$a"; done
   in_node "${NODES[$i]}" "command -v conntrack >/dev/null || apt-get install -y -q conntrack >/dev/null 2>&1 || true
+    command -v python3 >/dev/null || apt-get install -y -q python3-minimal >/dev/null
     command -v nft >/dev/null || apt-get install -y -q nftables >/dev/null; command -v iptables-save >/dev/null || apt-get install -y -q iptables >/dev/null
     mount --make-rshared / || true" || die "node packages ${NODES[$i]}"
 done
@@ -379,6 +380,13 @@ rk create configmap post-cutover-cm -n rkha --from-literal=origin=rustkube >/dev
 FREV=$(rk get configmap post-cutover-cm -n rkha -o jsonpath='{.metadata.resourceVersion}')
 openssl pkey -in "$(root rkn1)/var/lib/rancher/k3s/server/tls/service.key" -pubout >"$W/sa-keys.pem"
 openssl pkey -in "$W/pki/sa.key" -pubout >>"$W/sa-keys.pem"
+# Rollback ruling (coordinator 2026-12-14): rc17 `uninstall --keep-data` -> host reboot -> K3s restore. In nspawn the reboot is
+# poweroff + start of the container (a fresh netns: conntrack and nft are gone). rkn3 first restarts its worker with the
+# proxy disabled (the disabled-proxy -> uninstall -> reboot path must leave no live translation either).
+sed -i 's/^RUSTKUBE_AGENT_ARGS="\(.*\)"$/RUSTKUBE_AGENT_ARGS="\1 --disable-proxy"/' "$(root rkn3)/etc/rustkube/rustkube.env"
+in_node rkn3 "systemctl restart rustkube-agent.service" || true
+until_true 120 node_ready "$RK_KC" rkn3 || true; sleep 10
+DP_TABLE=$(in_node rkn3 'nft list tables 2>/dev/null | grep -c rustkube || true')
 un_fail=""
 for m in "${NODES[@]}"; do
   rc=0; in_node "$m" "rustkube uninstall --keep-data -o json" >"$O/$m-uninstall.json" 2>"$O/$m-uninstall.err" || rc=$?
@@ -387,11 +395,33 @@ for m in "${NODES[@]}"; do
 try: d = json.loads(open(sys.argv[1]).read().strip().splitlines()[-1]); s = [x for x in d.get("steps", []) if x.get("action") == "cni-del"]
 except (OSError, ValueError, IndexError): print("? ? ?"); sys.exit()
 print(str(d.get("ok")).lower(), sum(x.get("status") == "done" for x in s), sum(x.get("status") == "failed" for x in s))' "$O/$m-uninstall.json")
-  echo "$m rc=$rc ok/cni-done/cni-failed=$ok $ev" | tee -a "$O/rollback-evidence.txt"
-  [ "$rc" = 0 ] && [[ "$ok" == true\ *\ 0 ]] && [[ "$ev" == *"nft=0 veth=0 dn=0 procs=0" ]] && ! grep -q '=active\|,active' <<<"${ev//inactive/}" || un_fail+=" $m"
+  echo "$m before reboot: rc=$rc ok/cni-done/cni-failed=$ok $ev" | tee -a "$O/rollback-evidence.txt"
+  [ "$rc" = 0 ] && [[ "$ok" == true\ *\ 0 ]] && ! grep -q '=active\|,active' <<<"${ev//inactive/}" || un_fail+=" $m(uninstall)"
 done
-[ -z "$un_fail" ] && case_line ha_rollback_uninstall PASS "uninstall --keep-data ok on all 3: no units, rustkube nft tables, veths, portmap rules or processes left" \
+DP_PRE=$(in_node rkn3 'set +e; python3 -c "import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind((\"0.0.0.0\", 40153)); s.settimeout(1); s.sendto(b\"x\", (\"10.43.0.10\", 53))
+try: s.recvfrom(64); print(\"answered\")
+except OSError: print(\"none\")"; conntrack -L -p udp --orig-port-src 40153 2>/dev/null | head -2 | tr "\n" " "')
+log "[6a] reboot every host (machinectl poweroff + start: fresh netns)"
+reboot_node() { local m=$1
+  machinectl poweroff "$m" >/dev/null 2>&1 || true
+  for _ in $(seq 1 90); do machinectl show "$m" >/dev/null 2>&1 || break; sleep 1; done
+  machinectl show "$m" >/dev/null 2>&1 && return 1
+  machinectl start "$m" || return 1
+  for _ in $(seq 1 90); do ssh -o BatchMode=yes -o ConnectTimeout=3 "$m" true 2>/dev/null && break; sleep 2; done
+  in_node "$m" 'grep -qw cpu /sys/fs/cgroup/cgroup.subtree_control; mount --make-rshared / || true'; }
+for m in "${NODES[@]}"; do reboot_node "$m" || die "reboot $m"; done
+for m in "${NODES[@]}"; do
+  ev=$(in_node "$m" 'set +e; echo nft=$(nft list tables 2>/dev/null | grep -c rustkube || true) ctdnat=$(conntrack -L -p udp 2>/dev/null | awk "{n=0; for (i=1;i<=NF;i++) if (\$i ~ /^src=/) {n++; if (n==2) r=substr(\$i,5)}; if (r ~ /^10\.42\./) c++; r=\"\"} END {print c+0}") veth=$(ip -o link show type veth | grep -vc ": host0@" || true) procs=$(pgrep -c -x rustkube || true) up=$(cut -d. -f1 /proc/uptime)s')
+  echo "$m after reboot: $ev" | tee -a "$O/rollback-evidence.txt"
+  [[ "$ev" == nft=0\ ctdnat=0\ veth=0\ procs=0\ * ]] || un_fail+=" $m(after reboot: $ev)"
+done
+[ -z "$un_fail" ] && case_line ha_rollback_uninstall PASS "uninstall --keep-data ok on all 3 (cni-del failed 0), reboot: no RustKube nft table, UDP conntrack to pod IPs, pod veths or processes ($(tr '\n' ';' <"$O/rollback-evidence.txt" | cut -c1-600))" \
   || case_line ha_rollback_uninstall FAIL "incomplete on:$un_fail (rollback-evidence.txt)"
+DP_POST=$(in_node rkn3 'set +e; python3 -c "import socket; s=socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind((\"0.0.0.0\", 40154)); s.settimeout(1); s.sendto(b\"x\", (\"10.43.0.10\", 53))
+try: s.recvfrom(64); print(\"answered\")
+except OSError: print(\"none\")"; echo "translated=$(conntrack -L -p udp --orig-port-src 40154 2>/dev/null | awk "{n=0; for (i=1;i<=NF;i++) if (\$i ~ /^src=/) {n++; if (n==2) r=substr(\$i,5)} else if (\$i ~ /^dst=/ && !d) d=substr(\$i,5); if (d!=r) c++; d=\"\"; r=\"\"} END {print c+0}") nft=$(nft list tables 2>/dev/null | grep -c rustkube || true)"')
+if [[ "$DP_POST" == *"translated=0 nft=0"* ]] && [[ "$DP_POST" == none* ]]; then case_line ha_disabled_proxy_reboot_no_translation PASS "rkn3: worker restarted --disable-proxy (rustkube tables after: $DP_TABLE) -> uninstall (DNS flow then: $DP_PRE) -> reboot: DNS-VIP flow $DP_POST"
+else case_line ha_disabled_proxy_reboot_no_translation FAIL "rkn3 after disable-proxy -> uninstall -> reboot: $DP_POST (tables after the disabled start: $DP_TABLE; before reboot: $DP_PRE)"; fi
 VD="$(root rkn1)/var/lib/rustkube,$(root rkn2)/var/lib/rustkube,$(root rkn3)/var/lib/rustkube"
 "$B/rustkube" ctl snapshot save "$W/rollback.rksnap" --ha-data-dirs "$VD" --fence-rev "$FREV" -o json >"$O/rollback-save.json" 2>&1 || die "HA cold save (fence $FREV)"
 HREV=$(python3 -I -c 'import json,sys; print(json.loads(open(sys.argv[1]).read().strip().splitlines()[-1])["header"]["head_rev"])' "$O/rollback-save.json")
