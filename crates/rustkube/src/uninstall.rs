@@ -88,8 +88,13 @@
 //! one role and nothing of the other ([`Layout::scope`]): the other role's
 //! units, processes, runtime cgroup, data / run dirs and `/etc` files (the
 //! server keeps `/etc/rustkube/agent` out of its removal), the shared
-//! binary and its aliases, and the node network (the agent's) unless the
-//! role being removed owns it. `--role all` removes both, and so does an
+//! binary and its aliases, and the node network it needs (the agent's
+//! whole node network; a route-only voter's `proto 82` pod routes and, on
+//! an overlay backend, its device, A2-4). Both roles are read from systemd
+//! and their units' own environment ([`resolve_host`]): a role uninstall
+//! refuses (exit 4, nothing changed) when a role cannot be resolved or a
+//! dir it would remove overlaps the staying role's state (A2-2, A2-5,
+//! A2-6). `--role all` removes both, and so does an
 //! omitted `--role` (A2-1: the rollback `uninstall [--keep-data]` and the
 //! `install.sh --uninstall` wrapper keep their meaning on a two-role host):
 //! scoping to one role is opt-in.
@@ -239,19 +244,10 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         layout.bin = b;
     }
     let mut warnings: Vec<String> = Vec::new();
-    layout.add_agent_unit();
-    let server_runs_node = match layout.add_server_config() {
-        Ok(runs_node) => runs_node,
-        Err(e) => {
-            warnings.push(format!(
-                "server config not readable ({e}); using the default paths"
-            ));
-            true
-        }
-    };
-    let installed = InstalledRoles::of(&layout.unit_dir);
     let role = choose_role(a.role);
-    layout.scope(role, installed.other_than(role), server_runs_node);
+    if let Err(msg) = resolve_host(&mut layout, role, &mut warnings) {
+        return refuse(out, err, as_json, &msg);
+    }
     let opts = Options {
         keep_data: a.keep_data,
     };
@@ -298,34 +294,173 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     )
 }
 
-/// Which roles' units are installed.
-#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct InstalledRoles {
-    /// `rustkube.service`.
-    pub server: bool,
-    /// `rustkube-agent.service` or `rustkube-agent-rt.service`.
-    pub agent: bool,
-}
-
-impl InstalledRoles {
-    /// The roles whose unit files exist in `unit_dir`.
-    #[must_use]
-    pub fn of(unit_dir: &std::path::Path) -> Self {
-        let has = |u: &str| unit_dir.join(u).symlink_metadata().is_ok();
-        Self {
-            server: has(crate::service::SERVER_UNIT),
-            agent: has(crate::service::AGENT_UNIT) || has(crate::service::AGENT_RT_UNIT),
+/// Reads the installed roles from systemd and their units' own
+/// environment ([`crate::hostroles`]) into `layout`, then narrows it to
+/// `role` ([`Layout::scope`]).
+///
+/// For a role uninstall (`--role server|agent` with the other role
+/// installed) every fact must resolve, and no data / run dir of the plan
+/// may overlap the staying role's state: anything else refuses before a
+/// single step runs (A2-2, A2-5, A2-6). For `--role all` (the default) an
+/// unresolved fact is a warning and the defaults apply, as before.
+///
+/// # Errors
+/// Why a role uninstall cannot be planned safely.
+pub fn resolve_host(
+    layout: &mut Layout,
+    role: Role,
+    warnings: &mut Vec<String>,
+) -> Result<(), String> {
+    use crate::hostroles::{
+        agent_facts, discover, facts_of, file_units, query_units, read_file, server_command,
+        unit_env,
+    };
+    let strict = role != Role::All;
+    let units = if crate::service::systemd_booted() {
+        query_units()
+    } else {
+        Ok(file_units(&layout.unit_dir))
+    };
+    let roles = match units.and_then(|u| discover(u, &read_file)) {
+        Ok(r) => r,
+        Err(e) => {
+            soft(strict, warnings, e)?;
+            crate::hostroles::Roles::default()
+        }
+    };
+    for u in roles.units.iter().filter(|u| u.present()) {
+        if let Some(f) = &u.fragment {
+            layout.unit_files.push((u.name.clone(), f.clone()));
         }
     }
-
-    /// `true` when the role `role` does not remove stays installed.
-    #[must_use]
-    pub const fn other_than(self, role: Role) -> bool {
-        match role {
-            Role::All => false,
-            Role::Server => self.agent,
-            Role::Agent => self.server,
+    // The server: its unit's config, else (no unit) the default config file.
+    let server_cmd = match &roles.server {
+        Some(settings) => {
+            unit_env(settings, &read_file).and_then(|env| server_command(settings, &env))
         }
+        None => rustkube_server_single::cli::parse_args_with_config_env(["server"], None)
+            .map_err(|e| format!("server config: {e}")),
+    };
+    let server = match server_cmd {
+        Ok(cmd) => {
+            if let rustkube_server_single::cli::Command::RunSingleNode(cfg)
+            | rustkube_server_single::cli::Command::ResealEncryptionMarker(cfg) = &cmd
+            {
+                layout.add_server(cfg);
+            }
+            facts_of(&cmd).ok()
+        }
+        Err(e) => {
+            if roles.server.is_some() {
+                soft(strict, warnings, e)?;
+            } else {
+                warnings.push(format!("{e}; using the default paths"));
+            }
+            None
+        }
+    };
+    let agent = match &roles.agent {
+        Some(settings) => {
+            match unit_env(settings, &read_file).and_then(|env| agent_facts(settings, &env)) {
+                Ok(f) => {
+                    layout.add_agent(&f);
+                    Some(f)
+                }
+                Err(e) => {
+                    soft(strict, warnings, e)?;
+                    None
+                }
+            }
+        }
+        None => None,
+    };
+    let staying = staying_role(role, layout, &roles, server, agent.as_ref())?;
+    layout.scope(role, staying.as_ref());
+    if let Some((ours, theirs)) = layout.overlapping_roots().into_iter().next() {
+        return Err(format!(
+            "{} would be removed or unmounted, but it overlaps {} of the role that stays \
+             installed (the same directory, or one holds the other): nothing was changed. \
+             Move one role's data first, or remove both (`rustkube uninstall --role all`)",
+            ours.display(),
+            theirs.display()
+        ));
+    }
+    Ok(())
+}
+
+/// The cgroup systemd reports for `name`, else its default.
+fn unit_cg(roles: &crate::hostroles::Roles, name: &str) -> PathBuf {
+    roles
+        .unit(name)
+        .and_then(|u| u.cgroup.clone())
+        .unwrap_or_else(|| unit_cgroup(name))
+}
+
+/// The role that stays when `role` is removed (`None`: nothing stays),
+/// with what uninstall must leave it.
+///
+/// # Errors
+/// The staying role's facts are unknown.
+fn staying_role(
+    role: Role,
+    layout: &Layout,
+    roles: &crate::hostroles::Roles,
+    server: Option<crate::hostroles::ServerFacts>,
+    agent: Option<&crate::hostroles::AgentFacts>,
+) -> Result<Option<Staying>, String> {
+    Ok(match role {
+        Role::Agent if roles.server.is_some() => {
+            let server = server.ok_or("the staying server's configuration is unknown")?;
+            let agent_cg = std::path::Path::new(crate::service::AGENT_CGROUP_PARENT);
+            let mut cgroups: Vec<PathBuf> = layout
+                .cgroup_parents
+                .iter()
+                .filter(|c| c.as_path() != agent_cg)
+                .cloned()
+                .collect();
+            cgroups.push(unit_cg(roles, crate::service::SERVER_UNIT));
+            let network = if server.runs_node {
+                StayingNetwork::Node
+            } else if server.route_only {
+                StayingNetwork::Routes {
+                    overlay_device: server.backend.uses_overlay(),
+                }
+            } else {
+                StayingNetwork::None
+            };
+            Some(Staying {
+                cgroups,
+                state_roots: server.state_roots,
+                network,
+            })
+        }
+        Role::Server if roles.has_agent() => {
+            let data = match agent {
+                Some(a) => a.data_dir.clone(),
+                None if roles.agent.is_none() => PathBuf::from(crate::service::AGENT_DATA_DIR),
+                None => return Err("the staying agent's data dir is unknown".to_owned()),
+            };
+            Some(Staying {
+                cgroups: vec![
+                    PathBuf::from(crate::service::AGENT_CGROUP_PARENT),
+                    unit_cg(roles, crate::service::AGENT_UNIT),
+                    unit_cg(roles, crate::service::AGENT_RT_UNIT),
+                ],
+                state_roots: vec![data],
+                network: StayingNetwork::Node,
+            })
+        }
+        Role::All | Role::Agent | Role::Server => None,
+    })
+}
+
+/// `Err(e)` for a role uninstall (`strict`), else a warning.
+fn soft(strict: bool, warnings: &mut Vec<String>, e: String) -> Result<(), String> {
+    if strict {
+        Err(e)
+    } else {
+        warnings.push(format!("{e}; using the default paths"));
+        Ok(())
     }
 }
 

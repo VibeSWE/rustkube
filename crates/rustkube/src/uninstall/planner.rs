@@ -253,8 +253,53 @@ pub struct Layout {
     /// Remove [`Self::etc_dir`]'s entries except this one (the staying
     /// agent's `agent/`) instead of the whole directory.
     pub etc_keep: Option<String>,
-    /// A custom agent `--data-dir` read from the installed agent unit.
+    /// The installed agent's `--data-dir`, resolved from its unit and env
+    /// ([`Layout::add_agent`]).
     pub agent_data_dir: Option<PathBuf>,
+    /// The server's `--data-dir` ([`Layout::add_server`]).
+    pub server_data_dir: Option<PathBuf>,
+    /// Unit files outside [`Self::unit_dir`] (systemd's `FragmentPath`, e.g.
+    /// `/run/systemd/system/…`), by unit name.
+    pub unit_files: Vec<(String, PathBuf)>,
+    /// Keep the `proto 82` main-table pod routes: a staying route-only
+    /// voter reaches webhook / aggregated-API pods through them (A2-4).
+    pub keep_pod_routes: bool,
+    /// Keep the overlay device(s) too (that voter's overlay).
+    pub keep_overlay_device: bool,
+    /// The staying role's state roots: no data / run dir of this plan may
+    /// overlap one ([`Layout::overlapping_roots`], A2-2).
+    pub protect_roots: Vec<PathBuf>,
+}
+
+/// The role that stays installed when `--role` removes the other one, as
+/// read from its unit ([`crate::hostroles`]).
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct Staying {
+    /// Its units' cgroups (`ControlGroup`) and runtime cgroup parents:
+    /// their processes are never stopped.
+    pub cgroups: Vec<PathBuf>,
+    /// Its state roots (data / PKI dirs): nothing removed or unmounted may
+    /// overlap them.
+    pub state_roots: Vec<PathBuf>,
+    /// What of the node network it needs.
+    pub network: StayingNetwork,
+}
+
+/// The node network a [`Staying`] role needs.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub enum StayingNetwork {
+    /// None of it (a voter that routes no worker pods).
+    #[default]
+    None,
+    /// A route-only voter: the `proto 82` main-table pod routes, and with
+    /// an overlay backend its device; the worker-only CNI, proxy, policy
+    /// tables and reply path still go.
+    Routes {
+        /// Its backend uses the overlay device.
+        overlay_device: bool,
+    },
+    /// All of it (the staying role runs the node).
+    Node,
 }
 
 /// Which installed role(s) `rustkube uninstall` removes (`--role`).
@@ -284,8 +329,10 @@ impl Role {
     }
 }
 
-/// The systemd unit cgroup of `unit` (its processes).
-fn unit_cgroup(unit: &str) -> PathBuf {
+/// The default systemd unit cgroup of `unit` (its processes), when systemd
+/// reports none.
+#[must_use]
+pub fn unit_cgroup(unit: &str) -> PathBuf {
     Path::new(CGROUP_ROOT).join("system.slice").join(unit)
 }
 
@@ -322,7 +369,37 @@ impl Layout {
             keep_bin: false,
             etc_keep: None,
             agent_data_dir: None,
+            server_data_dir: None,
+            unit_files: Vec::new(),
+            keep_pod_routes: false,
+            keep_overlay_device: false,
+            protect_roots: Vec::new(),
         }
+    }
+
+    /// The unit file of `unit`: systemd's, else [`Self::unit_dir`]'s.
+    #[must_use]
+    pub fn unit_file(&self, unit: &str) -> PathBuf {
+        self.unit_files
+            .iter()
+            .find(|(n, _)| n == unit)
+            .map_or_else(|| self.unit_dir.join(unit), |(_, p)| p.clone())
+    }
+
+    /// The data / run dirs of this plan that overlap a staying role's
+    /// state root (equal, nested or aliased), as `(ours, theirs)`: a role
+    /// uninstall refuses before touching anything when there is one.
+    #[must_use]
+    pub fn overlapping_roots(&self) -> Vec<(PathBuf, PathBuf)> {
+        let mut out = Vec::new();
+        for ours in self.data_dirs.iter().chain(&self.run_dirs) {
+            for theirs in &self.protect_roots {
+                if crate::hostroles::roots_overlap(ours, theirs) {
+                    out.push((ours.clone(), theirs.clone()));
+                }
+            }
+        }
+        out
     }
 
     /// Cgroups whose processes the "stop every process still running the
@@ -337,92 +414,81 @@ impl Layout {
             .collect()
     }
 
-    /// Narrows this full layout ([`Self::add_server_config`] and
-    /// [`Self::add_agent_unit`] applied) to `role`. With `other_installed`
-    /// (the other role's units stay), nothing of that role is touched: its
-    /// units, processes and runtime cgroup, its data / run / `/etc` paths,
-    /// the shared binary, and the node network unless the removed role owns
-    /// it. On a voter + agent host the node is the agent's (`disable-agent:
-    /// true` servers run none); `server_runs_node` says when the server does.
-    pub fn scope(&mut self, role: Role, other_installed: bool, server_runs_node: bool) {
-        let agent_dirs: Vec<PathBuf> = core::iter::once(PathBuf::from(service::AGENT_DATA_DIR))
-            .chain(self.agent_data_dir.clone())
-            .collect();
+    /// Narrows this full layout ([`Self::add_server`] and
+    /// [`Self::add_agent`] applied) to `role`. With `staying` (the other
+    /// role stays installed), nothing of that role is touched: its units'
+    /// and runtime's processes, its state roots (checked by
+    /// [`Self::overlapping_roots`]), its `/etc` files, the shared binary,
+    /// and the node network it needs ([`StayingNetwork`]). The agent's data
+    /// dir is the one its unit runs with (never the default when it has its
+    /// own).
+    pub fn scope(&mut self, role: Role, staying: Option<&Staying>) {
+        let agent_dir = self
+            .agent_data_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(service::AGENT_DATA_DIR));
         let agent_run = PathBuf::from(service::AGENT_RUN_DIR);
         let agent_cg = PathBuf::from(service::AGENT_CGROUP_PARENT);
         match role {
-            Role::All => {}
+            Role::All => return,
             Role::Agent => {
-                let server_cgroups: Vec<PathBuf> = self
-                    .cgroup_parents
-                    .iter()
-                    .filter(|c| **c != agent_cg)
-                    .cloned()
-                    .chain([unit_cgroup(service::SERVER_UNIT)])
-                    .collect();
                 self.units = vec![
                     service::AGENT_UNIT.to_owned(),
                     service::AGENT_RT_UNIT.to_owned(),
                 ];
-                self.data_dirs = agent_dirs;
+                self.data_dirs = vec![agent_dir];
                 self.run_dirs = vec![agent_run];
                 self.cgroup_parents = vec![agent_cg];
                 self.etc_dir = PathBuf::from(service::AGENT_ETC_DIR);
-                if other_installed {
-                    self.keep_bin = true;
-                    self.keep_cgroups = server_cgroups;
-                    self.keep_node_network = server_runs_node;
-                }
             }
             Role::Server => {
                 self.units = vec![service::SERVER_UNIT.to_owned()];
-                self.data_dirs.retain(|d| !agent_dirs.contains(d));
+                // The server's own data dir stays in its plan even when it is
+                // (wrongly) the agent's too: the overlap check then refuses.
+                let default_agent = PathBuf::from(service::AGENT_DATA_DIR);
+                let server_dir = self.server_data_dir.clone();
+                self.data_dirs.retain(|d| {
+                    server_dir.as_ref() == Some(d) || (*d != agent_dir && *d != default_agent)
+                });
                 self.run_dirs.retain(|d| *d != agent_run);
                 self.cgroup_parents.retain(|c| *c != agent_cg);
-                if other_installed {
-                    self.keep_bin = true;
-                    self.keep_node_network = true;
-                    self.etc_keep = Path::new(service::AGENT_ETC_DIR)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .map(str::to_owned);
-                    self.keep_cgroups = vec![
-                        agent_cg,
-                        unit_cgroup(service::AGENT_UNIT),
-                        unit_cgroup(service::AGENT_RT_UNIT),
-                    ];
-                }
             }
         }
-    }
-
-    /// Adds the `--data-dir` of the installed agent unit (`install-service
-    /// --agent --data-dir DIR`), if one is installed with a custom dir.
-    pub fn add_agent_unit(&mut self) {
-        let unit = self.unit_dir.join(service::AGENT_UNIT);
-        if let Some(d) = std::fs::read_to_string(unit)
-            .ok()
-            .and_then(|t| service::installed_agent_data_dir(&t))
-        {
-            push_unique(&mut self.data_dirs, d.clone());
-            self.agent_data_dir = Some(d);
+        let Some(st) = staying else {
+            return;
+        };
+        self.keep_bin = true;
+        self.keep_cgroups.clone_from(&st.cgroups);
+        self.protect_roots.clone_from(&st.state_roots);
+        match st.network {
+            StayingNetwork::None => {}
+            StayingNetwork::Routes { overlay_device } => {
+                self.keep_pod_routes = true;
+                self.keep_overlay_device = overlay_device;
+            }
+            StayingNetwork::Node => self.keep_node_network = true,
+        }
+        if role == Role::Server {
+            self.etc_keep = Path::new(service::AGENT_ETC_DIR)
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_owned);
         }
     }
 
-    /// Adds the paths of the server configuration this host would run with
-    /// (`/etc/rustkube/config.yaml` / `RUSTKUBE_CONFIG`), if it parses;
-    /// `true` when that server runs a node of its own (no `disable-agent`).
-    ///
-    /// # Errors
-    /// The parse error text (the defaults still apply).
-    pub fn add_server_config(&mut self) -> Result<bool, String> {
-        use rustkube_server_single::cli::{Command, parse_args};
-        let cfg = match parse_args(["server"]) {
-            Ok(Command::RunSingleNode(cfg) | Command::ResealEncryptionMarker(cfg)) => cfg,
-            Ok(_) => return Ok(true),
-            Err(e) => return Err(e.message().to_owned()),
-        };
+    /// Adds the installed agent's data root, as its unit runs it
+    /// ([`crate::hostroles::agent_facts`]: literal argv plus
+    /// `$RUSTKUBE_AGENT_ARGS`).
+    pub fn add_agent(&mut self, agent: &crate::hostroles::AgentFacts) {
+        push_unique(&mut self.data_dirs, agent.data_dir.clone());
+        self.agent_data_dir = Some(agent.data_dir.clone());
+    }
+
+    /// Adds the paths of the server configuration `cfg` (the one its unit
+    /// runs with, [`crate::hostroles::server_command`]).
+    pub fn add_server(&mut self, cfg: &rustkube_server_single::ServerConfig) {
         push_unique(&mut self.data_dirs, cfg.data_dir.clone());
+        self.server_data_dir = Some(cfg.data_dir.clone());
         if let rustkube_server_single::RuntimeMode::Rt { socket } = &cfg.runtime {
             if let Some(dir) = socket.parent().filter(|d| d.is_absolute()) {
                 push_unique(&mut self.run_dirs, dir.to_path_buf());
@@ -439,7 +505,6 @@ impl Layout {
         if !self.vxlan_devices.contains(device) {
             self.vxlan_devices.push(device.clone());
         }
-        Ok(!cfg.disable_agent)
     }
 
     /// The directory of [`Self::bin`].
@@ -784,6 +849,33 @@ pub fn plan(layout: &Layout, scan: &Scan, opts: Options) -> Plan {
         plan_files(&l, &s, opts, &mut p);
         return p;
     }
+    if layout.keep_pod_routes {
+        // A2-4: the staying route-only voter's pod routes (and overlay
+        // device) stay; the worker's CNI, tables and reply path go.
+        let mut l = layout.clone();
+        let mut s = scan.clone();
+        s.owned_routes.clear();
+        p.kept.push(Kept {
+            what: "pod routes (proto 82, main table)".to_owned(),
+            why: "the staying voter reaches worker pods (webhooks, aggregated APIs) through them"
+                .to_owned(),
+        });
+        if layout.keep_overlay_device {
+            for d in &l.vxlan_devices {
+                p.kept.push(Kept {
+                    what: format!("vxlan device {d}"),
+                    why: "the staying voter's overlay".to_owned(),
+                });
+            }
+            l.vxlan_devices.clear();
+        }
+        plan_units_and_processes(&l, &s, &mut p);
+        plan_runtime(&l, &s, &mut p);
+        plan_files(&l, &s, opts, &mut p);
+        // RC16FC-07-R5-4: the worker's tables go, the proxy table too.
+        p.reboot = proxy_reboot_reason(&s, &p);
+        return p;
+    }
     plan_units_and_processes(layout, scan, &mut p);
     plan_runtime(layout, scan, &mut p);
     plan_files(layout, scan, opts, &mut p);
@@ -990,7 +1082,7 @@ fn plan_files(layout: &Layout, scan: &Scan, opts: Options, p: &mut Plan) {
         .filter(|u| layout.units.iter().any(|l| l == *u))
     {
         if scan.unit_files.iter().any(|u| u == unit) {
-            p.steps.push(Step::RemoveFile(layout.unit_dir.join(unit)));
+            p.steps.push(Step::RemoveFile(layout.unit_file(unit)));
             units_removed = true;
         }
     }
@@ -1040,7 +1132,7 @@ pub fn render_plan(plan: &Plan) -> String {
 /// What the scan found (input of the pure [`super::plan`]).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct Scan {
-    /// RustKube unit names whose unit file exists in the unit dir.
+    /// RustKube unit names whose unit file ([`Layout::unit_file`]) exists.
     pub unit_files: Vec<String>,
     /// RustKube unit names systemd reports active / activating.
     pub active_units: Vec<String>,

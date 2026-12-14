@@ -784,16 +784,6 @@ pub fn may_coexist(
     hostroles::check_disjoint(core::slice::from_ref(&agent.data_dir), &server.state_roots)
 }
 
-/// The agent `--data-dir` of an installed agent unit's text (`None`:
-/// none given, so [`AGENT_DATA_DIR`]): what `rustkube uninstall` removes.
-#[must_use]
-pub fn installed_agent_data_dir(unit: &str) -> Option<PathBuf> {
-    let exec = unit.lines().find_map(|l| l.strip_prefix("ExecStart="))?;
-    let mut words = exec.split_whitespace();
-    words.find(|w| *w == "--data-dir")?;
-    words.next().map(PathBuf::from).filter(|p| p.is_absolute())
-}
-
 /// What [`install`] did with the agent's runtime unit.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum RtUnit {
@@ -1969,10 +1959,10 @@ mod tests {
             panic!("{argv:?}");
         };
         assert_eq!(cfg.data_dir, Path::new("/srv/rk-agent"));
-        assert_eq!(
-            installed_agent_data_dir(agent),
-            Some(PathBuf::from("/srv/rk-agent"))
-        );
+        // What uninstall reads back from the unit (A2-12).
+        let s = hostroles::unit_settings(core::slice::from_ref(agent));
+        let facts = hostroles::agent_facts(&s, &std::collections::BTreeMap::new()).unwrap();
+        assert_eq!(facts.data_dir, Path::new("/srv/rk-agent"));
         // The server's data dir and relative paths are refused.
         j.data_dir = PathBuf::from(rustkube_server_single::DEFAULT_DATA_DIR);
         assert!(render(&Mode::Agent(j.clone()), Path::new(DEFAULT_BIN), false).is_err());
