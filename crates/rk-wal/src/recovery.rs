@@ -28,16 +28,12 @@
 //!      in order and each is durable before the next starts, so only one write is ever in
 //!      flight. In a **zero-initialised** segment (header minor
 //!      [`crate::frame::MINOR_ZEROED`]: its data region was durably zero before activation)
-//!      the stop is torn only if (a) it is a clean end whose whole first 512-byte sector is
-//!      zero, or an identity-intact frame with a bad CRC, lengths its readable record
-//!      prefixes agree with and an all-zero 512-byte sector (etcd's torn-entry rule), and
-//!      every byte after that in-flight write is zero; or (b) **zero-suffix rule** (audit
-//!      R4-A1): a power cut persists a byte prefix of the write and leaves the rest zero, so
-//!      the stop is torn when everything from it to the end of the slot is a prefix of the
-//!      expected frame cut at any byte, followed only by zeros
-//!      ([`crate::frame::plausible_frame_prefix`]: no landed field contradicts the expected
-//!      header or the record framing, and the payload did not land whole). A complete final
-//!      frame with a flipped bit lands whole and refuses (single voter) by design. A
+//!      the first undecodable frame is the only possible outstanding append and is truncated
+//!      (audit R5 ruling) unless later writes prove otherwise: every byte after its extent
+//!      must be zero (its `frame_len` once known, one frame cap while its length never
+//!      landed; [`crate::frame::inflight_extent`] reads it from the bytes the writer wrote,
+//!      each 512-byte sector landing whole, as a byte prefix or not at all, in any order),
+//!      and a written byte that contradicts the expected frame is damage outright. A
 //!      **legacy** minor-0 segment (activated by rc16 or earlier, over a recycled slot whose
 //!      leftovers were never cleared) keeps the weaker rule: damage only when a CRC-valid
 //!      frame of the same epoch with `seq >= next_seq` ([`crate::frame::decode_successor`])
@@ -130,34 +126,26 @@ const _: () = assert!(core::mem::size_of::<InteriorDamage>() <= 24);
 /// In a zero-initialised (minor [`crate::frame::MINOR_ZEROED`]) segment:
 /// * **Fully erased suffix (hidden, truncated):** if the last acknowledged frames are erased
 ///   to zeros entirely, the media looks exactly like a log that ended earlier.
-/// * **Zeroed suffix of the last frame (hidden, truncated):** if the *last* written frame's
-///   bytes from any offset on read as zero (a sub-sector suffix as much as whole sectors)
-///   while what remains agrees with the expected header and record framing, the media is
-///   identical to an interrupted write of that frame (audit R4-A1), so it is truncated:
-///   this extends the fully erased suffix above to a partly erased last frame (its last
-///   payload byte non-zero is the only proof that a frame landed whole).
-/// * **Damaged last frame with a zero sector (hidden, truncated):** if the *last* written
-///   frame is damaged so that a 512-byte sector of its header + payload reads as all zero
-///   (sector erasure, or length fields grown together over zero padding where no readable
-///   record prefix contradicts them), while its header keeps the expected epoch, `seq` and
-///   first index, it looks like a torn append. The same holds when its whole first 512-byte
-///   sector reads as zero, and then for any later frames within one frame cap of it (1 MiB
-///   in a v2 segment, up to 4 MiB in a large-frame one), because the in-flight write's
-///   extent is then unknown: a payload may legitimately carry byte-exact frames of another
-///   WAL (audit RC16FA-01-R2-1). One group-commit frame may carry several separately
-///   answered proposals. (A zero frame header over a first sector that still holds data,
-///   audit R3-1, and length fields contradicted by a readable record prefix, audit R3-2,
-///   are refused: no torn write leaves either.)
-/// * **Complete last frame with a flipped bit (refused, by design):** a final frame whose
-///   header and payload all landed but whose CRC fails is damage, not an interrupted write,
-///   so a single voter refuses rather than drop a frame that may have been acknowledged (an
-///   HA voter truncates and re-replicates).
-/// * **Garbled in-flight sectors (refused, false alarm):** the torn rule assumes a cut write
-///   leaves each sector either old (zero) or new. A device that persists a sector of the
-///   in-flight write half-written or bit-flipped makes a genuine torn append look like
-///   damage, so a single voter refuses to start and the operator must check the device (an
-///   HA voter truncates). The DST power-cut model garbles in-flight writes and checks this
-///   path (`dst_wal_crash`).
+/// * **Damage after durability to the final frame (hidden, truncated):** damage after
+///   durability to the final frame is indistinguishable from an interrupted append and is
+///   truncated (audit RC16FA-01-R5 ruling): the last written frame is the only one a power
+///   cut can leave undecodable, so a flipped bit in its payload or CRC, a zeroed sector or
+///   sector tail and a zeroed suffix all truncate it, together with the fully erased suffix
+///   above as one class. One group-commit frame may carry several separately answered
+///   proposals. When its length never reads back, its extent is unknown, so later frames
+///   within one frame cap of it (1 MiB in a v2 segment, up to 4 MiB in a large-frame one)
+///   are hidden too: a payload may legitimately carry byte-exact frames of another WAL
+///   (audit RC16FA-01-R2-1). Damage that leaves a byte contradicting the expected frame is
+///   refused instead, because no power cut writes such a byte: a zero frame header over a
+///   first sector that still holds data (audit R3-1), length fields a known record prefix
+///   contradicts (audit R3-2), a flipped bit in a header identity or length field. So is
+///   any written byte or CRC-valid frame after the final frame's extent.
+/// * **Garbled in-flight sectors (refused, false alarm):** the extent rule assumes a cut
+///   write leaves each sector whole, a byte prefix or absent. A device that persists the
+///   in-flight write's header sector or a record prefix garbled makes a genuine torn append
+///   look like damage, so a single voter refuses to start and the operator must check the
+///   device (an HA voter truncates). The DST power-cut model garbles in-flight writes and
+///   checks this path (`dst_wal_crash`).
 /// * **Unwritten-area bit rot (refused, false alarm):** any non-zero byte after the in-flight
 ///   write is treated as a later write.
 ///
@@ -179,8 +167,8 @@ pub struct InteriorDamage {
     /// Byte offset of the first invalid frame (where the chain scan stopped).
     pub offset: u64,
     /// Highest record index proven by a CRC-valid frame after the damage, or `u64::MAX` when
-    /// the evidence proves no index (a damaged frame with no unwritten sector, a garbled
-    /// header, or an unattributable later write in a zero-initialised segment).
+    /// the evidence proves no index (a written byte that contradicts the expected frame, or
+    /// an unattributable later write in a zero-initialised segment).
     pub last_hidden_index: u64,
     /// Ring slot of the damaged segment.
     pub slot: u32,
