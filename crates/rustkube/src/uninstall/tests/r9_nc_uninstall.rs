@@ -168,6 +168,7 @@ fn nc_r8_7_root_a_live_role_after_the_stop_keeps_its_state() {
     let pl = Plan {
         steps: vec![Step::StopUnit("rk-r87-no-such.service".to_owned())],
         kept: Vec::new(),
+        reboot: None,
     };
     let r = stop_then_act(
         &layout,

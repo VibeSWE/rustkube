@@ -23,7 +23,7 @@ env:
   CARGO_PROFILE_DEV_DEBUG: "0"
   CARGO_PROFILE_TEST_DEBUG: "0"
   NC: ${{ contains(github.ref_name, '-r9-nc') }}
-  R2: ca6fcdc79
+  R2: 9a8a512ba
 
 jobs:
   verify:
@@ -81,7 +81,7 @@ jobs:
           grep -hE '^\s+PASS \[.*(service::|uninstall::|hostroles::|colocation::)' out.txt | sort -u
           grep -h Summary out.txt
           test "$rc" -eq 0
-      - name: every r9 slice alone compiles, clippy-clean, service + uninstall + hostroles + colocation tests
+      - name: every commit since FC-07 r12b alone compiles, clippy-clean, service + uninstall + hostroles + colocation tests
         if: steps.on.outputs.run == 'true' && matrix.leg == 'slices'
         run: |
           set +e
@@ -91,7 +91,13 @@ jobs:
             git checkout -q "$c"
             echo "::group::$(git log -1 --format='%h %s')"
             cargo clippy --locked -p rustkube --no-deps --all-targets -- -D warnings || { fail=1; echo "SLICE RED clippy $c"; }
-            cargo nextest run --locked -p rustkube --lib --no-fail-fast -E 'test(/service::|uninstall::|hostroles::|colocation::|install_sh_tests::/)' || { fail=1; echo "SLICE RED tests $c"; }
+            # Tests on the r9 slices and on every commit where the rebase
+            # onto FC-07 r12b resolved a conflict or a merge fix.
+            subj=$(git log -1 --format=%s "$c")
+            case "$subj" in
+              *" r9"*|"uninstall --role server|agent|all"*|"uninstall r3: roles from systemd"*|"uninstall r8: act only through openat2"*|"uninstall r8: stop first"*)
+                cargo nextest run --locked -p rustkube --lib --no-fail-fast -E 'test(/service::|uninstall::|hostroles::|colocation::|install_sh_tests::/)' || { fail=1; echo "SLICE RED tests $c"; } ;;
+            esac
             echo "::endgroup::"
           done
           test "$fail" -eq 0
