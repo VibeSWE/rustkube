@@ -6,7 +6,7 @@
 name: mig-r10-proof
 on:
   push:
-    branches: ["t3/mig-r10-proof-gha", "t3/mig-r10-proof-gha-*"]
+    branches: ["t3/mig-r10-proof-gha", "t3/mig-r10-proof-gha-*", "t3/mig-r12-proof-gha"]
 permissions:
   contents: read
 concurrency:
