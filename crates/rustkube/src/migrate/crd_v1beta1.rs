@@ -114,6 +114,7 @@ pub fn v1beta1_to_v1(raw: &[u8]) -> Result<Option<Converted>, String> {
     let root = obj
         .as_object_mut()
         .ok_or_else(|| "not a JSON object".to_owned())?;
+    check_v1beta1_types(root)?;
     apply_v1beta1_defaults(root)?;
     let spec = object_at(root, "spec")?;
     spec_to_v1(spec)?;
@@ -154,6 +155,9 @@ pub fn v1_to_v1beta1_storage(raw: &[u8]) -> Result<Vec<u8>, String> {
         // etcd values carry no resourceVersion (the store's revision is it).
         meta.remove("resourceVersion");
     }
+    // F-329-A2-R5-3: upstream defaults the v1 object when it decodes it, before it
+    // encodes the v1beta1 storage form (`port: 443` included).
+    apply_v1_defaults(root)?;
     spec_to_v1beta1(object_at(root, "spec")?)?;
     let out = go_json(&obj);
     let back = v1beta1_to_v1(&out)?
@@ -281,15 +285,15 @@ fn apply_v1_defaults(root: &mut Map<String, Value>) -> Result<(), String> {
 /// The defaults both versions share: `scope` (v1beta1), `names.singular`,
 /// `names.listKind`, `conversion.strategy: None`.
 fn default_spec_common(spec: &mut Map<String, Value>) -> Result<(), String> {
-    if is_unset(spec.get("scope")) {
+    if unset_str(spec.get("scope")) {
         spec.insert("scope".to_owned(), Value::from("Namespaced"));
     }
     let names = object_at(spec, "names")?;
     let kind = str_of(names, "kind").to_owned();
-    if is_unset(names.get("singular")) {
+    if unset_str(names.get("singular")) {
         names.insert("singular".to_owned(), Value::from(kind.to_lowercase()));
     }
-    if is_unset(names.get("listKind")) && !kind.is_empty() {
+    if unset_str(names.get("listKind")) && !kind.is_empty() {
         names.insert("listKind".to_owned(), Value::from(format!("{kind}List")));
     }
     if opt_object(spec, "conversion")?.is_none() {
@@ -319,7 +323,7 @@ fn default_stored_versions(root: &mut Map<String, Value>) -> Result<(), String> 
         .find(|v| v.get("storage").and_then(Value::as_bool) == Some(true))
         .map(|v| str_of(v, "name").to_owned());
     let status = object_at(root, "status")?;
-    if is_unset(status.get("storedVersions")) {
+    if unset_slice(status.get("storedVersions")) {
         if let Some(name) = storage {
             status.insert("storedVersions".to_owned(), Value::from(vec![name]));
         }
@@ -329,13 +333,117 @@ fn default_stored_versions(root: &mut Map<String, Value>) -> Result<(), String> 
 
 // ---------------------------------------------------------------- v1beta1 -> v1
 
-fn is_unset(v: Option<&Value>) -> bool {
+/// A string field Go decodes as `""`: missing, `null` or empty (its type is checked
+/// first, [`check_v1beta1_types`]).
+fn unset_str(v: Option<&Value>) -> bool {
     match v {
         None | Some(Value::Null) => true,
         Some(Value::String(s)) => s.is_empty(),
+        Some(_) => false,
+    }
+}
+
+/// A slice field Go decodes as empty: missing, `null` or `[]`.
+fn unset_slice(v: Option<&Value>) -> bool {
+    match v {
+        None | Some(Value::Null) => true,
         Some(Value::Array(a)) => a.is_empty(),
         Some(_) => false,
     }
+}
+
+/// The JSON type a v1beta1 Go field decodes from.
+#[derive(Clone, Copy)]
+enum Ty {
+    Str,
+    Bool,
+    Slice,
+    Obj,
+}
+
+/// `m[k]` (`None` when missing or `null`, which decode as the zero value) when it
+/// has type `ty`; otherwise the decode error upstream reports.
+fn typed_field<'a>(
+    m: &'a Map<String, Value>,
+    path: &str,
+    k: &str,
+    ty: Ty,
+) -> Result<Option<&'a Value>, String> {
+    let ok = match (m.get(k), ty) {
+        (None | Some(Value::Null), _) => return Ok(None),
+        (Some(Value::String(_)), Ty::Str)
+        | (Some(Value::Bool(_)), Ty::Bool)
+        | (Some(Value::Array(_)), Ty::Slice)
+        | (Some(Value::Object(_)), Ty::Obj) => true,
+        _ => false,
+    };
+    let want = match ty {
+        Ty::Str => "a string",
+        Ty::Bool => "a boolean",
+        Ty::Slice => "an array",
+        Ty::Obj => "an object",
+    };
+    match m.get(k) {
+        Some(v) if !ok => Err(format!("`{path}{k}` is not {want}: {v}")),
+        v => Ok(v),
+    }
+}
+
+/// F-329-A2-R5-2: upstream decodes the typed v1beta1 object
+/// (`apiextensions/v1beta1/types.go`) before it defaults, drops or overwrites
+/// anything, so a field of the wrong JSON type fails the decode and is never
+/// repaired by a default. Checked for every field the conversion defaults,
+/// removes, overwrites or reads to choose a default; every other field is
+/// checked by the strict `v1` decode of the result.
+fn check_v1beta1_types(root: &Map<String, Value>) -> Result<(), String> {
+    use Ty::{Bool, Obj, Slice, Str};
+    fn obj(v: Option<&Value>) -> Option<&Map<String, Value>> {
+        v.and_then(Value::as_object)
+    }
+    if let Some(spec) = obj(typed_field(root, "", "spec", Obj)?) {
+        for (k, ty) in [
+            ("scope", Str),
+            ("version", Str),
+            ("versions", Slice),
+            ("preserveUnknownFields", Bool),
+            ("validation", Obj),
+            ("subresources", Obj),
+            ("additionalPrinterColumns", Slice),
+            ("selectableFields", Slice),
+        ] {
+            typed_field(spec, "spec.", k, ty)?;
+        }
+        if let Some(names) = obj(typed_field(spec, "spec.", "names", Obj)?) {
+            for k in ["kind", "singular", "listKind"] {
+                typed_field(names, "spec.names.", k, Str)?;
+            }
+        }
+        if let Some(conv) = obj(typed_field(spec, "spec.", "conversion", Obj)?) {
+            let path = "spec.conversion.";
+            typed_field(conv, path, "strategy", Str)?;
+            typed_field(conv, path, "conversionReviewVersions", Slice)?;
+            if let Some(cc) = obj(typed_field(conv, path, "webhookClientConfig", Obj)?) {
+                typed_field(cc, "spec.conversion.webhookClientConfig.", "service", Obj)?;
+            }
+        }
+        for v in spec
+            .get("versions")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+        {
+            let v = v
+                .as_object()
+                .ok_or_else(|| "`spec.versions` item is not an object".to_owned())?;
+            typed_field(v, "spec.versions[].", "name", Str)?;
+            typed_field(v, "spec.versions[].", "storage", Bool)?;
+            typed_field(v, "spec.versions[].", "additionalPrinterColumns", Slice)?;
+        }
+    }
+    if let Some(status) = obj(typed_field(root, "", "status", Obj)?) {
+        typed_field(status, "status.", "storedVersions", Slice)?;
+    }
+    Ok(())
 }
 
 fn str_of<'a>(m: &'a Map<String, Value>, k: &str) -> &'a str {
@@ -389,13 +497,15 @@ fn objects<'a>(
 fn apply_v1beta1_defaults(root: &mut Map<String, Value>) -> Result<(), String> {
     let spec = object_at(root, "spec")?;
     let version = str_of(spec, "version").to_owned();
-    if is_unset(spec.get("versions")) && !version.is_empty() {
+    if unset_slice(spec.get("versions")) && !version.is_empty() {
         spec.insert("versions".to_owned(), versions_from(&version));
     }
     // (`version` = `versions[0].name` when empty: dropped by the v1 conversion.)
     default_spec_common(spec)?;
     if let Some(conv) = opt_object(spec, "conversion")? {
-        if str_of(conv, "strategy") == "Webhook" && is_unset(conv.get("conversionReviewVersions")) {
+        if str_of(conv, "strategy") == "Webhook"
+            && unset_slice(conv.get("conversionReviewVersions"))
+        {
             conv.insert(
                 "conversionReviewVersions".to_owned(),
                 Value::from(vec!["v1beta1"]),
@@ -454,7 +564,7 @@ fn columns_to_v1(cols: &mut Value) -> Result<(), String> {
 fn spec_to_v1(spec: &mut Map<String, Value>) -> Result<(), String> {
     let version = spec.remove("version");
     let version = version.as_ref().and_then(Value::as_str).unwrap_or_default();
-    if is_unset(spec.get("versions")) && !version.is_empty() {
+    if unset_slice(spec.get("versions")) && !version.is_empty() {
         spec.insert("versions".to_owned(), versions_from(version));
     }
     for v in objects(spec, "versions")? {
