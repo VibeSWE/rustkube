@@ -7164,14 +7164,14 @@ fn rc16fc07_udp_cleanup_keeps_a_draining_endpoint_until_it_stops_serving() {
     );
 }
 
-/// RC16FC-07-R4-2, R10 (audit2 R9-2): the reconcile judges a frontend by
-/// the Service the dataplane dispatches it to. A selectorless Service whose
-/// external IP X is a node address has only a serving-but-not-ready A on
-/// UDP 30553: a filter-only frontend (reject set, no NAT rule). Another
-/// Service's NodePort 30553 moved from A to B and translates there first,
-/// so every packet to X:30553 goes to the NodePort: the flow it translated
-/// to B survives, the one to A is deleted. Two Services claim one external
-/// IP and port: the flow to the owner's backend survives, the other's is
+/// RC16FC-07-R4-2, R12: a selectorless Service whose external IP X is a
+/// node address has only a serving-but-not-ready A on UDP 30553. Another
+/// Service's NodePort 30553 moved from A to B. X's own serving set judges
+/// every flow to X:30553 (the one exception, see `UdpStaleFilter`): the
+/// flow to A is kept and never matched against the NodePort; the one the
+/// NodePort translated to B is not in X's set and is deleted, as upstream
+/// deletes it (accepted parity, R9-2). Two Services claim one external IP
+/// and port: the flow to the owner's backend survives, the other's is
 /// deleted.
 #[test]
 fn rc16fc07_udp_reconcile_follows_dispatch_ownership_and_falls_through() {
@@ -7219,8 +7219,6 @@ fn rc16fc07_udp_reconcile_follows_dispatch_ownership_and_falls_through() {
 
     let backend = Arc::new(FakeNftBackend::new());
     let cleaner = FakeConntrackCleaner::new();
-    // R11 (R10-1): X is a node address.
-    udp_r9_shim::set_local(&cleaner, &["192.0.2.10"]);
     for e in all {
         cleaner.insert_entry(e);
     }
@@ -7230,7 +7228,7 @@ fn rc16fc07_udp_reconcile_follows_dispatch_ownership_and_falls_through() {
     applier.sync_full(&state).unwrap();
     assert_eq!(
         rc16fc07_order(&all, &cleaner.entries()),
-        vec![via_np_b, owner]
+        vec![via_np, owner]
     );
 }
 
