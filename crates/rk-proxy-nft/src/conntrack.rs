@@ -880,16 +880,10 @@ impl UdpStaleFilter {
             return true;
         }
         let node_port = (dst.is_ipv6(), entry.orig.dst_port);
-        // NEGATIVE CONTROL R4-3: NodePorts only on the address snapshot.
-        let snapshot: [IpAddr; 2] = [
-            IpAddr::from([192, 0, 2, 10]),
-            IpAddr::from([0x2001, 0xdb8, 0, 0, 0, 0, 0, 0x10]),
-        ];
-        if snapshot.contains(&dst)
-            && self
-                .node_ports
-                .get(&node_port)
-                .is_some_and(|serving| !serving.contains(&backend))
+        if self
+            .node_ports
+            .get(&node_port)
+            .is_some_and(|serving| !serving.contains(&backend))
         {
             return true;
         }
