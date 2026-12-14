@@ -835,8 +835,10 @@ proptest! {
             prop_assert_eq!(&logical, &fresh_logical);
 
             // Applying diff to ProxyState MUST equal `target`!
+            // (`udp_slices` is no dataplane input and no part of a diff.)
             let mut patched = current.clone();
             d.apply_to_state(&mut patched);
+            patched.udp_slices = target.udp_slices;
             prop_assert_eq!(&patched, &target);
 
             // Diffing identical states MUST be completely empty.
@@ -1719,4 +1721,87 @@ fn serving_endpoints_follow_upstream_is_serving() {
     // The new-connection targets are unchanged: Local policy, no local endpoint.
     assert!(rule.internal_endpoints.is_empty());
     assert_eq!(rule.cluster_endpoints, vec![be(1), be(5)]);
+}
+
+/// RC16FC-07-R9: the [`rk_proxy_model::UdpSliceDigest`] changes for a family
+/// exactly when upstream's UDP conntrack cleanup trigger fires there
+/// (`endpointschangetracker.go:211-229`): any change of a slice of a Service
+/// whose slices carry a UDP port with endpoints (a readiness flip, a new
+/// `resourceVersion`), such a Service appearing or disappearing, keyed by the
+/// slice's service-name label whether or not the Service exists. A
+/// Service-only change, a TCP-only slice, a UDP port without endpoints, an
+/// unlabelled slice and the other family's slices never change it.
+#[test]
+fn udp_slice_digest_follows_upstream_cleanup_trigger() {
+    let cfg = ProxyConfig::for_node("node-a");
+    let svc = |port: i32| {
+        make_service(
+            "default",
+            "dns",
+            ServiceSpec {
+                cluster_ip: "10.96.8.8".to_owned(),
+                ports: vec![ServicePort {
+                    name: "dns".to_owned(),
+                    protocol: "UDP".to_owned(),
+                    port,
+                    target_port: IntOrString::from_int(5353),
+                    ..ServicePort::default()
+                }],
+                ..ServiceSpec::default()
+            },
+        )
+    };
+    let port = |protocol: &str| {
+        vec![EndpointPort {
+            name: Some("dns".to_owned()),
+            protocol: Some(protocol.to_owned()),
+            port: Some(5353),
+            app_protocol: None,
+        }]
+    };
+    let slice = |name: &str, family: &str, protocol: &str, eps: Vec<Endpoint>| {
+        make_slice("default", name, "dns", family, port(protocol), eps)
+    };
+    let v4 = || slice("dns-1", "IPv4", "UDP", vec![ep_ready("10.244.8.1", None)]);
+    let v6 = slice("dns-6", "IPv6", "UDP", vec![ep_ready("fd00::8", None)]);
+    let digest = |svcs: &[Service], slices: &[EndpointSlice]| {
+        ProxyState::from_snapshots(&cfg, svcs, slices).udp_slices
+    };
+    let base = digest(&[svc(53)], &[v4(), v6.clone()]);
+    assert_ne!(base.family(IpFamily::V4), 0);
+    assert_ne!(base.family(IpFamily::V6), 0);
+
+    // A Service-only change, or no Service at all: unchanged.
+    assert_eq!(digest(&[svc(54)], &[v4(), v6.clone()]), base);
+    assert_eq!(digest(&[], &[v4(), v6.clone()]), base);
+
+    // Any change of the slice object changes its family only.
+    let mut bumped = v4();
+    bumped.metadata.resource_version = "2".to_owned();
+    let mut flipped = v4();
+    if let Some(e) = flipped.endpoints.as_mut().and_then(|e| e.first_mut()) {
+        e.conditions.ready = Some(false);
+    }
+    for changed in [bumped, flipped] {
+        let d = digest(&[svc(53)], &[changed, v6.clone()]);
+        assert_ne!(d.family(IpFamily::V4), base.family(IpFamily::V4));
+        assert_eq!(d.family(IpFamily::V6), base.family(IpFamily::V6));
+    }
+
+    // Slices that give no UDP port an endpoint count for nothing; a second UDP
+    // slice of the Service changes it.
+    let tcp = slice("dns-1", "IPv4", "TCP", vec![ep_ready("10.244.8.1", None)]);
+    let empty = slice("dns-1", "IPv4", "UDP", vec![]);
+    let mut unlabelled = v4();
+    unlabelled.metadata.labels = None;
+    for none in [tcp, empty, unlabelled] {
+        let d = digest(&[svc(53)], &[none, v6.clone()]);
+        assert_eq!(d.family(IpFamily::V4), 0, "{d:?}");
+    }
+    let second = slice("dns-2", "IPv4", "UDP", vec![ep_ready("10.244.8.2", None)]);
+    let d = digest(&[svc(53)], &[v4(), second, v6.clone()]);
+    assert_ne!(d.family(IpFamily::V4), base.family(IpFamily::V4));
+
+    // Input order does not matter.
+    assert_eq!(digest(&[svc(53)], &[v6, v4()]), base);
 }
