@@ -727,6 +727,13 @@ where
         })
     }
 
+    /// DO-NOT-LAND negative-control scaffold: the r2 tests' grace setter,
+    /// a no-op on the unfixed code (which has no start-up reconciliation).
+    #[cfg(test)]
+    pub(crate) fn with_startup_grace(self, _grace: Duration) -> Self {
+        self
+    }
+
     /// The node name.
     #[must_use]
     pub fn node(&self) -> &str {
