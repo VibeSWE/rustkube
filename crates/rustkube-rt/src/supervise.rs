@@ -1692,13 +1692,23 @@ impl Rt {
             }
         }
         // F-340: a sandbox whose namespace pins are dead (the node rebooted
-        // with a persistent run dir, or a pin was unmounted) takes no start;
-        // the launcher verifies each pin again before `setns`.
-        if let Some(why) = self.sandbox_pins_dead(&sb_spec) {
-            return Err(api_err(
-                ErrorCode::FailedPrecondition,
-                format!("sandbox namespaces lost: {why}; recreate the sandbox"),
-            ));
+        // with a persistent run dir, or a pin was unmounted) takes no start,
+        // nor one whose pins could not be checked (retryable); the launcher
+        // verifies each pin again before `setns`.
+        match self.sandbox_pin_check(&sb_spec) {
+            crate::rt::PinCheck::Live => {}
+            crate::rt::PinCheck::Dead(why) => {
+                return Err(api_err(
+                    ErrorCode::FailedPrecondition,
+                    format!("sandbox namespaces lost: {why}; recreate the sandbox"),
+                ));
+            }
+            crate::rt::PinCheck::Inconclusive(why) => {
+                return Err(api_err(
+                    ErrorCode::Unavailable,
+                    format!("sandbox namespace pins could not be verified: {why}; retry"),
+                ));
+            }
         }
         // Astra R5 P1-3: `--sandbox` resolves through rt's RETAINED sandbox
         // directory descriptor (`/proc/<rt>/fd/<n>/.`), never `cfg.run_dir`.

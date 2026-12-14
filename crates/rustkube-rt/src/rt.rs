@@ -551,6 +551,22 @@ fn connect_anchor(name: &str) -> io::Result<OwnedFd> {
     }
 }
 
+/// F-340: what a check of a sandbox's namespace pins established
+/// ([`Rt::sandbox_pin_check`]).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub(crate) enum PinCheck {
+    /// Every pin is a live nsfs pin of its type.
+    Live,
+    /// A pin is missing, not nsfs, or of another namespace type: the
+    /// sandbox is `NotReady` (the kubelet re-creates it) and takes no start.
+    Dead(String),
+    /// The check itself failed (`EMFILE`, `ENOMEM`, `EACCES`, …): nothing
+    /// is known about the pins. A start fails closed; a sandbox list or
+    /// snapshot is a retryable error, never a `NotReady` that would get a
+    /// possibly healthy sandbox torn down.
+    Inconclusive(String),
+}
+
 /// Adoption decision for one replayed anchor entry (pure; see the module table).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum Reconcile {
@@ -1895,21 +1911,22 @@ impl Rt {
         )))
     }
 
-    /// F-340: why the namespace pins of the `full`-isolation sandbox `spec`
-    /// are not all live ([`crate::launch::verify_sandbox_pins_at`] through
-    /// its RETAINED directory), `None` when they are (or isolation is not
-    /// `full`: nothing is pinned). A sandbox with a dead pin is `NotReady`
-    /// and takes no container start, even within the same boot.
-    pub(crate) fn sandbox_pins_dead(&self, spec: &SandboxSpec) -> Option<String> {
+    /// F-340: the namespace pins of the `full`-isolation sandbox `spec`
+    /// ([`crate::launch::verify_sandbox_pins_at`] through its RETAINED
+    /// directory). [`PinCheck::Live`] when isolation is not `full` (nothing
+    /// is pinned).
+    pub(crate) fn sandbox_pin_check(&self, spec: &SandboxSpec) -> PinCheck {
         if self.cfg.isolation != Isolation::Full {
-            return None;
+            return PinCheck::Live;
         }
         let Some(dir) = self.sandbox_dirs.get(&spec.pod_uid) else {
-            return Some("sandbox directory not retained".to_owned());
+            return PinCheck::Dead("sandbox directory not retained".to_owned());
         };
-        crate::launch::verify_sandbox_pins_at(dir.as_fd(), spec.host_network, spec.host_ipc)
-            .err()
-            .map(|e| e.to_string())
+        match crate::launch::verify_sandbox_pins_at(dir.as_fd(), spec.host_network, spec.host_ipc) {
+            Ok(()) => PinCheck::Live,
+            Err(e) if crate::launch::pin_error_is_dead(&e) => PinCheck::Dead(e.to_string()),
+            Err(e) => PinCheck::Inconclusive(e.to_string()),
+        }
     }
 
     /// F-340 boot rule: the journal was recorded in another boot
@@ -1938,7 +1955,7 @@ impl Rt {
     }
 
     /// F-340 per-pin rule at recovery: reports every not-stopped sandbox
-    /// whose namespace pins are dead ([`Self::sandbox_pins_dead`]); it stays
+    /// whose namespace pins are dead ([`Self::sandbox_pin_check`]); it stays
     /// journaled as is and is reported `NotReady`, so the kubelet stops
     /// (its containers, if any still run, are killed by that stop) and
     /// re-creates it. Returns how many.
@@ -1951,12 +1968,19 @@ impl Rt {
             .values()
             .filter(|s| !s.stopped)
         {
-            if let Some(why) = self.sandbox_pins_dead(&s.spec) {
-                n = n.saturating_add(1);
-                emit!(
-                    "RK rt sandbox_pins_dead pod={} why=\"{why}\" action=not_ready",
+            match self.sandbox_pin_check(&s.spec) {
+                PinCheck::Live => {}
+                PinCheck::Dead(why) => {
+                    n = n.saturating_add(1);
+                    emit!(
+                        "RK rt sandbox_pins_dead pod={} why=\"{why}\" action=not_ready",
+                        s.spec.pod_uid
+                    );
+                }
+                PinCheck::Inconclusive(why) => emit!(
+                    "RK rt sandbox_pins_unverified pod={} why=\"{why}\" action=retry",
                     s.spec.pod_uid
-                );
+                ),
             }
         }
         n
