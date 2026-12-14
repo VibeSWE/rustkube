@@ -61,11 +61,11 @@ use std::collections::VecDeque;
 use crate::error::{Result, WalError, WalErrorKind, err, interior_damage, unsupported_format};
 use crate::frame::{
     BLOCK, BLOCK_U64, BatchBuf, FORMAT_VERSION_LARGE, FRAME_HEADER_LEN, FrameError, FrameHeader,
-    HeaderState, LEGACY_MAX_FRAME_BYTES, MINOR_ZEROED, RecordRef, Records, SECTOR, SegmentHeader,
-    classify_segment_header, crc_valid_frame, decode_frame, decode_successor, encode_frame,
-    encode_segment_header_versioned, frame_len_for, frame_payload_cap, max_frame_len,
-    max_single_record_len, needs_large_segment, peek_frame_header, peek_frame_len,
-    plausible_frame_prefix, segment_header_minor, split_frame_payload, torn_frame_consistent,
+    HeaderState, InflightExtent, LEGACY_MAX_FRAME_BYTES, MINOR_ZEROED, RecordRef, Records,
+    SegmentHeader, classify_segment_header, crc_valid_frame, decode_frame, decode_successor,
+    encode_frame, encode_segment_header_versioned, frame_len_for, frame_payload_cap,
+    inflight_extent, max_frame_len, max_single_record_len, needs_large_segment, peek_frame_header,
+    peek_frame_len, segment_header_minor, split_frame_payload, torn_frame_consistent,
 };
 use crate::io::{AlignedBuf, BlockStore, Geometry};
 use crate::recovery::{
@@ -570,37 +570,36 @@ impl<S: BlockStore> WalEngine<S> {
     }
 
     /// Step 3a of [`crate::recovery`]: decides whether the newest segment's stop at
-    /// `at.end_offset` (frame error `stop`) is a torn final write (`None`: the valid prefix is
-    /// the log) or damage that may hide acknowledged records (`Some`). Read-only and open-time
-    /// only: it reads the rest of the segment once in window-sized chunks; nothing on the
-    /// commit path.
+    /// `at.end_offset` (frame error `stop`) is the one possibly outstanding append (`None`:
+    /// the valid prefix is the log) or damage that hides acknowledged records (`Some`).
+    /// Read-only and open-time only, nothing on the commit path: it reads the rest of the
+    /// segment in window-sized chunks, and frame CRC checks, the provenance check of a legacy
+    /// successor candidate ([`Self::enclosed_by_older`]) and resuming the probe after either
+    /// may reread overlapping windows (audit RC16FA-01-R5-B1).
     ///
     /// Only one write is ever in flight (frames are written one durable write at a time), and
     /// it is at most one frame cap long ([`Self::frame_cap`]: 1 MiB in a v2 segment,
-    /// `max_frame_len` in a large-frame one). A stop header is a **credible** start of that
-    /// write when it is structurally intact with exactly the expected epoch, `seq` and first
-    /// index, its CRC fails, its `frame_len` fits the cap, and its record prefixes in written
-    /// sectors agree with its lengths ([`torn_frame_consistent`]).
+    /// `max_frame_len` in a large-frame one), so the first undecodable frame is the only
+    /// possible outstanding append (audit RC16FA-01-R5 ruling). Its shape decides nothing but
+    /// its extent; it is truncated unless later writes prove it was not the last:
     ///
     /// * **Zero-initialised segment** (`minor >= MINOR_ZEROED`): every non-zero byte after the
-    ///   last frame was written in this epoch. The stop is torn only when (a) it is a clean
-    ///   end whose whole first 512-byte sector is zero (the in-flight write's first sector
-    ///   never landed, so its extent is unknown and the next frame cap is not inspected; a
-    ///   zero frame header over a sector that still holds data is damage, audit
-    ///   RC16FA-01-R3-1), or it is credible and at least one 512-byte sector of its header +
-    ///   payload is all zero, i.e. was never written (etcd's torn-entry rule); **and** (b)
-    ///   every byte after the in-flight extent is zero; or (c) the **zero-suffix rule**
-    ///   ([`Self::interrupted_write`], audit RC16FA-01-R4-A1) holds: everything from the stop
-    ///   to the end of the slot is a byte prefix of the expected frame followed by zeros.
-    ///   Anything else (a garbled or contradicting header or record prefix, a complete frame
-    ///   that fails its CRC, written bytes after the in-flight write) is damage.
+    ///   last frame was written in this epoch. The extent is the stop frame's `frame_len`
+    ///   when its known bytes give it, one frame cap when its length never landed, and the
+    ///   stop is damage outright when a written byte contradicts the expected frame
+    ///   ([`inflight_extent`]: no power cut leaves that). After the extent every byte must be
+    ///   zero: a CRC-valid later frame proves the hidden index, any other written byte is a
+    ///   later write that cannot be attributed (`u64::MAX`).
     /// * **Legacy segment** (minor 0, activated by rc16 or earlier over a recycled slot that
     ///   was not cleared): damage only when a CRC-valid frame of the same epoch with
-    ///   `seq >= next_seq` ([`decode_successor`]) follows the in-flight extent: the credible
-    ///   stop frame's own extent, or one frame cap when the stop has no credible header
-    ///   (missing, a previous life's, or inconsistent: audit RC16FA-01-R3-3), since bytes
-    ///   inside the last attempted write are never taken as a successor; nor is a frame an
-    ///   intact older-epoch frame encloses ([`Self::enclosed_by_older`], audit R4-A2).
+    ///   `seq >= next_seq` ([`decode_successor`]) follows the in-flight extent: the stop
+    ///   frame's own extent when its header is credible (structurally intact with exactly the
+    ///   expected epoch, `seq` and first index, a bad CRC, a `frame_len` within the cap and
+    ///   record prefixes in written sectors that agree with its lengths,
+    ///   [`torn_frame_consistent`]), else one frame cap (missing, a previous life's, or
+    ///   inconsistent: audit RC16FA-01-R3-3), since bytes inside the last attempted write are
+    ///   never taken as a successor; nor is a frame an intact older-epoch frame encloses
+    ///   ([`Self::enclosed_by_older`], audit R4-A2).
     fn scan_tail(
         &mut self,
         h: &SegmentHeader,
@@ -611,23 +610,6 @@ impl<S: BlockStore> WalEngine<S> {
         let off = at.end_offset;
         let cap = self.frame_cap(large);
         let avail = self.geo.segment_len.saturating_sub(off);
-        let mut win = Window::default();
-        self.fill(&mut win, at.slot, off, BLOCK)?;
-        let first = win.view(self.buf.as_slice(), off, BLOCK);
-        let first_sector_zero = first
-            .get(..SECTOR)
-            .is_some_and(|sector| sector.iter().all(|&b| b == 0));
-        let announced = peek_frame_header(first).filter(|fh| {
-            stop == FrameError::BadCrc
-                && fh.epoch == h.epoch
-                && fh.seq == at.next_seq
-                && fh.first_index == at.next_index
-                && u64::from(fh.frame_len) <= cap.min(avail)
-        });
-        let credible = match announced {
-            Some(fh) => self.torn_extent(at.slot, off, &fh)?.map(|zero| (fh, zero)),
-            None => None,
-        };
         let damage = |last_hidden_index| {
             Some(InteriorDamage {
                 offset: off,
@@ -636,62 +618,52 @@ impl<S: BlockStore> WalEngine<S> {
             })
         };
         if minor < MINOR_ZEROED {
-            let from = credible.map_or(off.saturating_add(cap), |(fh, _)| {
+            let mut win = Window::default();
+            self.fill(&mut win, at.slot, off, BLOCK)?;
+            let first = win.view(self.buf.as_slice(), off, BLOCK);
+            let announced = peek_frame_header(first).filter(|fh| {
+                stop == FrameError::BadCrc
+                    && fh.epoch == h.epoch
+                    && fh.seq == at.next_seq
+                    && fh.first_index == at.next_index
+                    && u64::from(fh.frame_len) <= cap.min(avail)
+            });
+            let credible = match announced {
+                Some(fh) => self.torn_extent(at.slot, off, &fh)?.then_some(fh),
+                None => None,
+            };
+            let from = credible.map_or(off.saturating_add(cap), |fh| {
                 off.saturating_add(u64::from(fh.frame_len))
             });
             return Ok(self.evidence_after(h, at, from, false)?.and_then(damage));
         }
-        let from = match credible {
-            _ if stop == FrameError::CleanEnd && first_sector_zero => off.saturating_add(cap),
-            Some((fh, true)) => off.saturating_add(u64::from(fh.frame_len)),
-            _ if self.interrupted_write(at, cap.min(avail))? => return Ok(None),
-            _ => return Ok(damage(u64::MAX)),
+        let from = match self.inflight(at, cap.min(avail))? {
+            InflightExtent::Unknown => off.saturating_add(cap),
+            InflightExtent::Frame(flen) => off.saturating_add(u64::from(flen)),
+            InflightExtent::Contradicts => return Ok(damage(u64::MAX)),
         };
         Ok(self.evidence_after(h, at, from, true)?.and_then(damage))
     }
 
-    /// The zero-suffix rule of a zero-initialised newest segment (audit RC16FA-01-R4-A1):
-    /// `true` when everything from the stop at `at.end_offset` to the end of the slot is a
-    /// prefix an interrupted write of the next frame could leave, cut at **any** byte, with
-    /// only zeros after it ([`plausible_frame_prefix`]; at most `max_len` bytes). Open-time
-    /// only: one read of the rest of the segment.
-    fn interrupted_write(&mut self, at: &SegmentInfo, max_len: u64) -> Result<bool> {
+    /// [`inflight_extent`] of the stop of a zero-initialised newest segment: judged on its
+    /// first block, then on the whole frame once its length is known (at most `max_len`).
+    fn inflight(&mut self, at: &SegmentInfo, max_len: u64) -> Result<InflightExtent> {
         let off = at.end_offset;
-        let Some(last) = self.last_written(at.slot, off)? else {
-            return Ok(true);
+        let max = usize::try_from(max_len).unwrap_or(usize::MAX);
+        let mut win = Window::default();
+        self.fill(&mut win, at.slot, off, BLOCK)?;
+        let first = inflight_extent(win.view(self.buf.as_slice(), off, BLOCK), at.expect(), max);
+        let flen = match first {
+            InflightExtent::Frame(flen) if flen as usize > BLOCK => flen as usize,
+            other => return Ok(other),
         };
-        let n = last.saturating_sub(off).saturating_add(1);
-        let (Ok(n), Ok(max)) = (usize::try_from(n), usize::try_from(max_len)) else {
-            return Ok(false);
-        };
-        if n > max {
-            return Ok(false);
-        }
-        if n > self.buf.len() {
-            self.buf.ensure(n)?;
+        if flen > self.buf.len() {
+            self.buf.ensure(flen)?;
         }
         let mut win = Window::default();
-        self.fill(&mut win, at.slot, off, n)?;
-        let landed = win.view(self.buf.as_slice(), off, n);
-        Ok(plausible_frame_prefix(landed, at.expect(), max))
-    }
-
-    /// Offset of the last non-zero byte of `slot` at or after `from` (block-aligned), or
-    /// `None` when that whole range is zero.
-    fn last_written(&mut self, slot: u32, from: u64) -> Result<Option<u64>> {
-        let seg_len = self.geo.segment_len;
-        let mut win = Window::default();
-        let mut off = from;
-        let mut last = None;
-        while seg_len.saturating_sub(off) >= BLOCK_U64 {
-            self.fill(&mut win, slot, off, BLOCK)?;
-            let block = win.view(self.buf.as_slice(), off, BLOCK);
-            if let Some(i) = block.iter().rposition(|&b| b != 0) {
-                last = Some(off.saturating_add(i as u64));
-            }
-            off = off.saturating_add(BLOCK_U64);
-        }
-        Ok(last)
+        self.fill(&mut win, at.slot, off, flen)?;
+        let bytes = win.view(self.buf.as_slice(), off, flen);
+        Ok(inflight_extent(bytes, at.expect(), max))
     }
 
     /// The longest single write this segment can hold: [`max_frame_len`], limited to
@@ -705,32 +677,18 @@ impl<S: BlockStore> WalEngine<S> {
         }
     }
 
-    /// For a stop frame `fh` at `off` whose header is identity-intact: `None` when its
-    /// lengths contradict its readable record prefixes ([`torn_frame_consistent`]), else
-    /// `Some(true)` when a 512-byte sector of its header + payload is all zero (part of the
-    /// frame was never written) and `Some(false)` when every sector holds data.
-    fn torn_extent(&mut self, slot: u32, off: u64, fh: &FrameHeader) -> Result<Option<bool>> {
+    /// For a legacy stop frame `fh` at `off` whose header is identity-intact: `true` when its
+    /// lengths agree with its readable record prefixes ([`torn_frame_consistent`]).
+    fn torn_extent(&mut self, slot: u32, off: u64, fh: &FrameHeader) -> Result<bool> {
         let flen = usize::try_from(fh.frame_len).unwrap_or(usize::MAX);
         if flen > self.buf.len() {
             self.buf.ensure(flen)?;
         }
         let mut win = Window::default();
         self.fill(&mut win, slot, off, flen)?;
-        let bytes = win.view(self.buf.as_slice(), off, flen);
-        if !torn_frame_consistent(bytes, fh) {
-            return Ok(None);
-        }
-        let body = usize::try_from(fh.payload_len)
-            .ok()
-            .and_then(|p| p.checked_add(FRAME_HEADER_LEN))
-            .map_or(flen, |b| b.div_ceil(SECTOR).saturating_mul(SECTOR))
-            .min(flen);
-        Ok(Some(
-            bytes
-                .get(..body)
-                .unwrap_or_default()
-                .chunks(SECTOR)
-                .any(|sector| sector.iter().all(|&b| b == 0)),
+        Ok(torn_frame_consistent(
+            win.view(self.buf.as_slice(), off, flen),
+            fh,
         ))
     }
 
