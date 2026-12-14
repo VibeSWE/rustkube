@@ -850,7 +850,7 @@ fn check_adopted_pod_cidr(cfg: &KubeletConfig, existing: &v1::Node) -> Result<()
         Ok(stored) => stored.unwrap_or_default(),
         Err((scalar, first)) => {
             return Err(crate::error::err(
-                crate::error::ErrorKind::Config,
+                crate::error::ErrorKind::PodCidrRefused,
                 format!(
                     "node {:?} has inconsistent pod CIDRs: spec.podCIDR {scalar:?} but \
                      spec.podCIDRs[0] {first:?}; repair the Node (both must name the same \
@@ -862,7 +862,7 @@ fn check_adopted_pod_cidr(cfg: &KubeletConfig, existing: &v1::Node) -> Result<()
     };
     match cfg.pod_cidr.as_deref().map(str::trim) {
         Some(want) if !stored.is_empty() && want != stored => Err(crate::error::err(
-            crate::error::ErrorKind::Config,
+            crate::error::ErrorKind::PodCidrRefused,
             format!(
                 "node {:?} already has primary pod CIDR {stored:?} (spec.podCIDRs / \
                  spec.podCIDR) but this kubelet is configured with pod CIDR {want:?}: drop the \
