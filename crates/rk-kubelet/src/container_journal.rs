@@ -38,7 +38,7 @@
 //! ```
 //!
 //! `kind`: `i` init, `a` app, `e` ephemeral. `flags`: any of `r` (replace),
-//! `h` (held), `s` (current from the published status). `phase`: `i`
+//! `f` (forced replace), `h` (held), `s` (current from the published status). `phase`: `i`
 //! intent, `r` running, `x` exited, `u` unknown. A legacy line (the r2
 //! container record: name, id, attempt, started, code, signal, finished,
 //! killed, held, reason) reads as an exited app attempt.
@@ -150,6 +150,11 @@ pub struct Entry {
     /// a kill for restart): it needs a replacement unless `Never`, even
     /// after a clean exit on `SIGTERM`.
     pub replace: bool,
+    /// F-340 rule 2: the replacement is owed whatever the restart policy
+    /// (upstream restarts a container whose spec changed, a
+    /// `RestartContainer` resize, a container in the CRI unknown state;
+    /// F-303 replaces an unconfined adopted one). Implies [`Self::replace`].
+    pub forced: bool,
     /// Its history is uncertain (a damaged journal): not run again unless
     /// `restartPolicy: Always`.
     pub held: bool,
@@ -176,6 +181,7 @@ impl Entry {
             current: attempt_of(o),
             last: None,
             replace: false,
+            forced: false,
             held: false,
             from_status,
         }
@@ -196,6 +202,7 @@ impl Entry {
                 self.last = Some(old);
             }
             self.replace = false;
+            self.forced = false;
             self.held = false;
             self.from_status = from_status;
             return true;
@@ -278,13 +285,15 @@ impl Entry {
 
     /// The kubelet is about to stop the current attempt (teardown, kill for
     /// restart): a running (or unknown) one needs a replacement unless
-    /// `Never`; `true` if it changed.
-    pub fn mark_replace(&mut self) -> bool {
+    /// `Never`, or (`forced`) whatever the restart policy; `true` if it
+    /// changed. Nothing changes for an attempt that is not live.
+    pub fn mark_replace(&mut self, forced: bool) -> bool {
         let live = matches!(self.current.phase, Phase::Running | Phase::Unknown);
-        if !live || self.replace {
+        if !live || (self.replace && (self.forced || !forced)) {
             return false;
         }
         self.replace = true;
+        self.forced |= forced;
         true
     }
 
@@ -375,7 +384,12 @@ pub fn encode(e: &Entry) -> String {
         Kind::Ephemeral => "e",
     };
     let mut flags = String::new();
-    for (on, c) in [(e.replace, 'r'), (e.held, 'h'), (e.from_status, 's')] {
+    for (on, c) in [
+        (e.replace, 'r'),
+        (e.forced, 'f'),
+        (e.held, 'h'),
+        (e.from_status, 's'),
+    ] {
         if on {
             flags.push(c);
         }
@@ -465,6 +479,7 @@ fn decode_legacy(line: &str) -> Option<Entry> {
         },
         last: None,
         replace,
+        forced: false,
         held,
         from_status: held,
     })
@@ -485,7 +500,7 @@ pub fn decode(line: &str) -> Option<Entry> {
         _ => return None,
     };
     let flags = p.next()?;
-    if !flags.chars().all(|c| matches!(c, 'r' | 'h' | 's')) {
+    if !flags.chars().all(|c| matches!(c, 'r' | 'f' | 'h' | 's')) {
         return None;
     }
     let current = parse_attempt(&mut p)?;
@@ -500,7 +515,8 @@ pub fn decode(line: &str) -> Option<Entry> {
         kind,
         current,
         last,
-        replace: flags.contains('r'),
+        replace: flags.contains('r') || flags.contains('f'),
+        forced: flags.contains('f'),
         held: flags.contains('h'),
         from_status: flags.contains('s'),
     };
@@ -541,9 +557,28 @@ mod tests {
     }
 
     #[test]
+    fn f340_r3_6_a_forced_replacement_survives_the_exit_and_a_reload() {
+        let mut e = Entry::first("a", Kind::App, &obs(1, Phase::Running, None), false);
+        assert!(e.mark_replace(false));
+        assert!(e.mark_replace(true), "forced upgrades a plain replacement");
+        assert!(!e.mark_replace(false) && !e.mark_replace(true));
+        // A clean exit on the stop keeps it, and so does a reload.
+        assert!(e.observe(&obs(1, Phase::Exited, Some(0)), false));
+        let mut back = decode(&encode(&e)).expect("decodes");
+        assert!(back.replace && back.forced);
+        // An exited attempt is never marked; a new attempt owes nothing.
+        let mut done = back.clone();
+        done.forced = false;
+        done.replace = false;
+        assert!(!done.mark_replace(true));
+        assert!(back.intend(2, "k1-a-2"));
+        assert!(!back.replace && !back.forced);
+    }
+
+    #[test]
     fn only_newer_evidence_advances_and_the_attempt_never_decreases() {
         let mut e = Entry::first("a", Kind::App, &obs(1, Phase::Running, None), false);
-        assert!(e.mark_replace());
+        assert!(e.mark_replace(false));
         // Its real exit after the stop keeps the replacement obligation.
         assert!(e.observe(&obs(1, Phase::Exited, Some(0)), false));
         assert!(e.replace && e.current.exit.as_ref().unwrap().code == 0);
