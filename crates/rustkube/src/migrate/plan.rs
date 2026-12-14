@@ -69,6 +69,7 @@ use rk_store_api::{INITIAL_REVISION, KvEntry, MAX_REVISION, Revision};
 use rk_wire::{DecodeOptions, FieldValidation};
 use serde_json::Value;
 
+use super::adopted_pv::{ADOPTED_PV_PREFIX, AdoptedPvRecord, is_adopted_local_path};
 use super::source::{Source, SourceKv};
 
 /// `rustkube_server_single::authz::KEY_BOOTSTRAP_MARKER` (pinned by a test).
@@ -238,6 +239,9 @@ pub struct Report {
     /// source-signed `token` was cleared for RustKube to reissue
     /// (`--reissue-legacy-sa-tokens`; sorted).
     pub reissued_legacy_sa_tokens: Vec<String>,
+    /// RC16FA-11: adopted local-path PVs whose adoption record this import
+    /// writes ([`super::adopted_pv`]; sorted).
+    pub adopted_pv_records: Vec<String>,
 }
 
 /// The planned keyspace.
@@ -877,6 +881,13 @@ struct Planner {
     /// RC16FA-07: clear source-signed legacy ServiceAccount tokens for
     /// reissue instead of refusing them.
     reissue_legacy_sa_tokens: bool,
+    /// RC16FA-11: the source's own adoption records by PV name (a RustKube
+    /// source carries them; see [`super::adopted_pv`]).
+    source_adopted: BTreeMap<String, SourceKv>,
+    /// RC16FA-11: the source is a RustKube store (it has server markers or
+    /// adoption records): its adopted PVs keep the records it carries, and
+    /// none is minted from a PV it may have changed since its own import.
+    rustkube_source: bool,
 }
 
 impl Planner {
@@ -1027,6 +1038,8 @@ impl Planner {
                             path: marker.path,
                         });
                 }
+            } else if is_adopted_local_path(&pv) {
+                self.record_adopted(&pv, &d.value, (c, m, v));
             }
             d
         } else if def.id == ResourceId::Secrets {
@@ -1082,6 +1095,33 @@ impl Planner {
         };
         self.count(res);
         Ok(())
+    }
+
+    /// RC16FA-11: writes the adoption record of the adopted local-path PV
+    /// `pv` (stored as `value` at `revs`) in this import, next to the PV. A
+    /// RustKube source's own record is carried verbatim instead (it holds the
+    /// original K3s object); a RustKube source without one leaves the PV
+    /// unrecorded, so its export refuses rather than trust a PV that may have
+    /// changed since its first import.
+    fn record_adopted(
+        &mut self,
+        pv: &PersistentVolume,
+        value: &[u8],
+        revs: (Revision, Revision, u64),
+    ) {
+        let name = &pv.metadata.name;
+        let (key, value, (c, m, v)) = if self.rustkube_source {
+            let Some(kv) = self.source_adopted.get(name) else {
+                return;
+            };
+            let revs = map_revs(kv, self.offset).unwrap_or(revs);
+            (kv.key.clone(), kv.value.clone(), revs)
+        } else {
+            let rec = AdoptedPvRecord::new(pv, value);
+            (rec.key(), rec.to_json(), revs)
+        };
+        self.entries.push(entry(key, value, c, m, v));
+        self.report.adopted_pv_records.push(name.clone());
     }
 
     /// Records the ClusterIP / NodePort reservations of an imported Service.
@@ -1419,6 +1459,8 @@ pub fn plan_with(src: &Source, local_node: Option<&str>, reissue_legacy_sa_token
         entries: Vec::with_capacity(src.kvs.len() + 1),
         local_node: local_node.map(str::to_owned),
         reissue_legacy_sa_tokens,
+        source_adopted: BTreeMap::new(),
+        rustkube_source: false,
         report: Report {
             source_keys: u64::try_from(src.kvs.len()).unwrap_or(u64::MAX),
             revision_offset: offset,
@@ -1477,6 +1519,8 @@ pub fn plan_with(src: &Source, local_node: Option<&str>, reissue_legacy_sa_token
         };
         if SERVER_MARKER_KEYS.contains(&kv.key.as_slice()) {
             p.markers.insert(kv.key.clone(), kv.clone());
+        } else if let Some(name) = key.strip_prefix(ADOPTED_PV_PREFIX) {
+            p.source_adopted.insert(name.to_owned(), kv.clone());
         } else if let Some(reason) = static_skip(key) {
             p.skip(key, reason);
         } else if kv.lease != 0 {
@@ -1489,6 +1533,7 @@ pub fn plan_with(src: &Source, local_node: Option<&str>, reissue_legacy_sa_token
             rest.push((kv, key));
         }
     }
+    p.rustkube_source = !p.markers.is_empty() || !p.source_adopted.is_empty();
     for (kv, key) in rest {
         p.other(kv, key);
     }
@@ -1567,6 +1612,7 @@ fn finish(mut p: Planner, src: &Source) -> Plan {
         .sort_by(|a, b| a.name.cmp(&b.name));
     p.report.restored_exported_pvs.sort();
     p.report.reissued_legacy_sa_tokens.sort();
+    p.report.adopted_pv_records.sort();
     p.report
         .exported_pvs_pending_node_verification
         .sort_by(|a, b| a.name.cmp(&b.name));
