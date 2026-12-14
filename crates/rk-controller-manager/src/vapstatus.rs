@@ -19,10 +19,10 @@
 //! `typeChecking: {}`, "completed, no warnings") are written with the new
 //! `observedGeneration`. A policy whose generation is already observed but
 //! whose result is missing (written by a build without type checking) is
-//! checked and published too; a stored empty result is re-verified and
-//! replaced only when the check finds warnings (a kind whose schema was not
-//! yet served when it was written). A stored non-empty result is kept until
-//! the next generation.
+//! checked and published too. Any stored result, `{}` included, is complete
+//! and kept until the next generation, as upstream does
+//! (`controller.go:147-154`): a kind whose schema becomes served later is
+//! not re-checked at the same generation.
 //!
 //! Without a source the controller cannot type check, so it never claims it
 //! completed: `typeChecking` stays absent on every write and a stored empty
@@ -31,8 +31,8 @@
 //! # Differences from upstream
 //!
 //! * Upstream checks only at a generation advance; the equal-generation
-//!   revisit above repairs results an earlier RustKube build left missing
-//!   or unverified.
+//!   revisit above repairs only results an earlier RustKube build left
+//!   missing.
 //! * **Write**: upstream server-side applies the two fields (field manager
 //!   [`FIELD_MANAGER`], forced). This port `PUT`s `/status` from the cached
 //!   object with its `resourceVersion` and the same field manager; a
@@ -67,9 +67,9 @@ pub const FIELD_MANAGER: &str = "validatingadmissionpolicy-status";
 /// * a generation ahead of `status.observedGeneration`: `observedGeneration`
 ///   advanced to it and `typeChecking` set to the check result;
 /// * an observed generation without `typeChecking`: the check result;
-/// * an observed generation with `typeChecking: {}`: the check result when
-///   it has warnings, else nothing;
-/// * otherwise `None` (nothing to write).
+/// * otherwise `None` (nothing to write): an observed generation with any
+///   `typeChecking` result, `{}` included, is complete (upstream
+///   `controller.go:147-154`).
 ///
 /// Without one, a new generation is written with `typeChecking` removed (a
 /// result of an earlier generation does not describe this one) and a stored
@@ -84,19 +84,12 @@ pub fn status_to_write(
     let stored_empty = stored.is_some_and(|t| *t == TypeChecking::default());
     let type_checking = match resolver {
         None if new_generation || stored_empty => None,
+        // Upstream controller.go:147-154: an observed generation with a
+        // result present (`{}` included) is complete; only a missing one
+        // is repaired.
         Some(r) if new_generation || stored.is_none() => Some(Box::new(TypeChecking {
             expression_warnings: check_policy(r, policy),
         })),
-        Some(r) if stored_empty => {
-            let expression_warnings = check_policy(r, policy);
-            if expression_warnings.is_empty() {
-                return None;
-            }
-            Some(Box::new(TypeChecking {
-                expression_warnings,
-            }))
-        }
-        // Nothing new to check, or a non-empty result to keep.
         _ => return None,
     };
     let mut status = policy.status.clone();
@@ -308,11 +301,12 @@ mod tests {
         assert_eq!(status_to_write(&done, Some(r)), None);
     }
 
-    /// RC16FB-03-A revisit: at an observed generation, a missing result is
-    /// computed and published; a stored empty result is replaced only when
-    /// the check finds warnings; a stored non-empty result is kept.
+    /// RC16FB-03-A revisit, RC16FB-03-D stop rule (upstream
+    /// `controller.go:147-154`): at an observed generation only a missing
+    /// result is computed and published; any stored result, `{}` included
+    /// (even one that a check now would contradict), is complete and kept.
     #[test]
-    fn rc17_fb03a_revisits_missing_and_unverified_results() {
+    fn rc17_fb03d_repairs_only_missing_results() {
         let r: &dyn PolicySchemaResolver = &Deployments;
         let s = status_to_write(&checked(3, 3, CONFUSED), Some(r)).unwrap();
         assert_eq!(s.observed_generation, 3);
@@ -320,10 +314,17 @@ mod tests {
         let s = status_to_write(&checked(3, 3, "true"), Some(r)).unwrap();
         assert_eq!(result(&s), Some(vec![]));
 
-        let mut unverified = checked(3, 3, CONFUSED);
-        unverified.status.type_checking = Some(Box::new(TypeChecking::default()));
-        let s = status_to_write(&unverified, Some(r)).unwrap();
+        let mut complete = checked(3, 3, CONFUSED);
+        complete.status.type_checking = Some(Box::new(TypeChecking::default()));
+        assert_eq!(status_to_write(&complete, Some(r)), None);
+        // An older observed generation than the object's is still new.
+        complete.metadata.generation = 4;
+        let s = status_to_write(&complete, Some(r)).unwrap();
+        assert_eq!(s.observed_generation, 4);
         assert_eq!(result(&s).map(|w| w.len()), Some(1));
+        // A generation behind the observed one is never rewritten.
+        complete.metadata.generation = 2;
+        assert_eq!(status_to_write(&complete, Some(r)), None);
         let mut verified = checked(3, 3, "true");
         verified.status.type_checking = Some(Box::new(TypeChecking::default()));
         assert_eq!(status_to_write(&verified, Some(r)), None);

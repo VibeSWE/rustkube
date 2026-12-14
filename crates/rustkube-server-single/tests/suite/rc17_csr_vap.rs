@@ -610,7 +610,7 @@ pub(super) fn type_checking(warnings: &[(&str, &str)]) -> Value {
 
 /// Creates the `widgets.rc17.example.com` CRD (an integer `spec.size`) and
 /// waits until its schema is served.
-async fn create_widget_crd(api: &Api) {
+pub(super) async fn create_widget_crd(api: &Api) {
     let body = json!({
         "apiVersion": "apiextensions.k8s.io/v1",
         "kind": "CustomResourceDefinition",
@@ -779,14 +779,17 @@ async fn rc17_fb03a_vap_status_publishes_type_checking_per_generation() {
     }
 
     // At an observed generation, a missing result (an earlier build wrote
-    // none) and then an empty, unverified one are each recomputed and
-    // published; `conditions` and the observed generation are kept.
+    // none) is recomputed and published; `conditions` and the observed
+    // generation are kept. Any stored result, `{}` included, is complete
+    // (RC16FB-03-D, upstream `controller.go:147-154`): a `{}` that a check
+    // now would contradict is left alone, also when another writer's
+    // status change makes the controller revisit the policy.
     let two_want = cases
         .iter()
         .find(|c| c.0 == "rc17-two")
         .map(|c| c.3.clone())
         .unwrap();
-    for (n, stored) in [(2, None), (3, Some(json!({})))] {
+    for stored in [None, Some(json!({}))] {
         let (code, mut v) = api.get(&format!("{VAPS}/rc17-two")).await;
         assert_eq!(code, 200, "{v}");
         match &stored {
@@ -809,47 +812,30 @@ async fn rc17_fb03a_vap_status_publishes_type_checking_per_generation() {
             )
             .await;
         assert_eq!(code, 200, "{put}");
-        let fixed = eventually(
-            "the type check result is republished",
-            Duration::from_secs(20),
-            || async {
-                let (_, v) = api.get(&format!("{VAPS}/rc17-two")).await;
-                (v["status"]["typeChecking"] == two_want).then_some(v)
-            },
-        )
-        .await;
-        assert_eq!(fixed["status"]["observedGeneration"], 1, "{fixed}");
-        assert_eq!(
-            fixed["status"]["conditions"][0]["reason"], "KeptByTheController",
-            "{fixed}"
-        );
-        assert_eq!(status_writes(h.audit(), "rc17-two"), n, "{stored:?}");
+        let Some(stored) = stored else {
+            let fixed = eventually(
+                "the missing type check result is republished",
+                Duration::from_secs(20),
+                || async {
+                    let (_, v) = api.get(&format!("{VAPS}/rc17-two")).await;
+                    (v["status"]["typeChecking"] == two_want).then_some(v)
+                },
+            )
+            .await;
+            assert_eq!(fixed["status"]["observedGeneration"], 1, "{fixed}");
+            assert_eq!(
+                fixed["status"]["conditions"][0]["reason"], "KeptByTheController",
+                "{fixed}"
+            );
+            assert_eq!(status_writes(h.audit(), "rc17-two"), 2);
+            continue;
+        };
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        assert_eq!(status_writes(h.audit(), "rc17-two"), 2, "{{}} is complete");
+        let (_, v) = api.get(&format!("{VAPS}/rc17-two")).await;
+        assert_eq!(v["status"]["typeChecking"], stored, "{v}");
+        assert_eq!(v["status"]["observedGeneration"], 1, "{v}");
     }
-
-    // A stored empty result the check confirms is left alone, also when
-    // another writer's status change makes the controller revisit it.
-    let (code, mut v) = api.get(&format!("{VAPS}/rc17-valid")).await;
-    assert_eq!(code, 200, "{v}");
-    v["status"]["conditions"] = json!([{
-        "type": "Ready",
-        "status": "True",
-        "reason": "KeptByTheController",
-        "message": "conditions are not the controller's",
-        "lastTransitionTime": "2026-12-14T00:00:00Z",
-    }]);
-    let (code, put) = api
-        .write(
-            "PUT",
-            &format!("{VAPS}/rc17-valid/status"),
-            "application/json",
-            &v.to_string(),
-        )
-        .await;
-    assert_eq!(code, 200, "{put}");
-    tokio::time::sleep(Duration::from_millis(1500)).await;
-    assert_eq!(status_writes(h.audit(), "rc17-valid"), 1);
-    let (_, v) = api.get(&format!("{VAPS}/rc17-valid")).await;
-    assert_eq!(v["status"]["typeChecking"], json!({}), "{v}");
     h.shutdown().await.unwrap();
 }
 
