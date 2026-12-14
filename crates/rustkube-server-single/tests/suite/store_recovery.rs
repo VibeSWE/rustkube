@@ -2433,30 +2433,55 @@ async fn walr3_recycled_attempt(attempt: u32) -> bool {
     let (code, b) = post(r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"walr3-final-2","namespace":"default"},"data":{"k":"walr3-acked-final-2"}}"#.to_owned()).await;
     assert_eq!(code, 201, "{b}");
     drop(boot1); // SIGKILL
+    // RC16FA-01-R7F-A1: final-2 is located across EVERY parsed frame. An acknowledged final-2 that is absent is a
+    // loss (the test fails and keeps the data dir); a fresh fixture is built only when a later frame demonstrably
+    // follows final-2 (or final-2 demonstrably went to a newer segment).
+    let needle = b"walr3-acked-final-2";
+    let parse = |img: &[u8]| -> Vec<(usize, usize)> {
+        let mut frames = Vec::new();
+        let mut off = BLOCK;
+        while let Some(flen) = img.get(off..).and_then(peek_frame_len) {
+            if img.get(off..off + flen).is_none() {
+                break;
+            }
+            frames.push((off, flen));
+            off += flen;
+        }
+        frames
+    };
+    let holding = |img: &[u8], frames: &[(usize, usize)]| -> Option<usize> {
+        frames.iter().position(|&(o, l)| img[o..o + l].windows(needle.len()).any(|w| w == needle))
+    };
     let (seg2, _, slot2) = headers().into_iter().max_by_key(|h| h.1).unwrap();
     if (seg2.clone(), slot2) != (seg_path.clone(), slot) {
-        eprintln!("R3 recycled premise: attempt {attempt}: final-2 not in final-1's segment (slot {slot2} vs {slot}): fresh data dir");
+        let img2 = std::fs::read(&seg2).unwrap();
+        let frames2 = parse(&img2);
+        let Some(i) = holding(&img2, &frames2) else {
+            panic!(
+                "R3 recycled: acknowledged final-2 is in no frame of the newest segment (slot {slot2}, {} frames; final-1's slot {slot}): lost",
+                frames2.len()
+            );
+        };
+        eprintln!(
+            "R3 recycled premise: attempt {attempt}: final-2 went to a newer segment (slot {slot2} frame {i} of {}, final-1 in slot {slot}): fresh data dir",
+            frames2.len()
+        );
         return false;
     }
     let mut img = std::fs::read(&seg_path).unwrap();
-    let mut frames = Vec::new();
-    let mut off = BLOCK;
-    while let Some(flen) = img.get(off..).and_then(peek_frame_len) {
-        if img.get(off..off + flen).is_none() {
-            break;
-        }
-        frames.push((off, flen));
-        off += flen;
-    }
-    let needle = b"walr3-acked-final-2";
-    let (o, l) = *frames.last().expect("frames in the active segment");
-    let Some(at_n) = img[o..o + l].windows(needle.len()).position(|w| w == needle) else {
+    let frames = parse(&img);
+    let Some(i) = holding(&img, &frames) else {
+        panic!("R3 recycled: acknowledged final-2 is in none of the {} frames of the active segment: lost", frames.len());
+    };
+    if i + 1 != frames.len() {
         eprintln!(
-            "R3 recycled premise: attempt {attempt}: final-2 is not the last of {} frames (a background frame landed after it): fresh data dir",
+            "R3 recycled premise: attempt {attempt}: final-2 at frame {i} of {} (a later frame follows it): fresh data dir",
             frames.len()
         );
         return false;
-    };
+    }
+    let (o, l) = frames[i];
+    let at_n = img[o..o + l].windows(needle.len()).position(|w| w == needle).expect("final-2 bytes in its frame");
     let mut from = o + at_n + 5;
     if from % 512 == 0 {
         from += 1;
