@@ -179,9 +179,10 @@ sha256_of() {
 
 TMP=
 PKI=
+CHECK_CFG=
 # Never a failing last command: under `set -e` a false test here would turn
 # the installer's exit status into 1.
-cleanup() { [ -z "$TMP" ] || rm -f "$TMP"; [ -z "$PKI" ] || rm -rf "$PKI"; }
+cleanup() { [ -z "$TMP" ] || rm -f "$TMP"; [ -z "${CHECK_CFG:-}" ] || rm -f "$CHECK_CFG" "$CHECK_CFG.new"; [ -z "$PKI" ] || rm -rf "$PKI"; }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
@@ -224,6 +225,69 @@ case $VERSION in
   rustkube\ *) ;;
   *) fatal "$SRC is not a rustkube binary (--version printed: $VERSION)" ;;
 esac
+
+# The default server configuration (written when there is none).
+default_config() {
+  cat <<'CONFIG_EOF'
+# RustKube server configuration: every key is a `rustkube server` flag
+# without the leading `--` (see `rustkube server --help`); a list repeats the
+# flag. Apply changes with `systemctl restart rustkube`.
+#
+# node-name: my-node
+# pod-cidr: 10.244.0.0/16
+# disable: [metrics-api]
+# insecure-registry:
+#   - 10.0.0.5:5000
+CONFIG_EOF
+}
+
+# Sets `enable-agent-join: true` in the configuration file $1.
+enable_join() {
+  if grep -Eq '^enable-agent-join:[[:space:]]*true[[:space:]]*$' "$1"; then
+    :
+  elif grep -Eq '^enable-agent-join:' "$1"; then
+    sed 's/^enable-agent-join:.*/enable-agent-join: true/' "$1" >"$1.new"
+    mv -f "$1.new" "$1"
+  else
+    printf '%s\n' '# Multi-node: rustkube agent workers (new ones also need bootstrap-token-file: PATH).' \
+      'enable-agent-join: true' >>"$1"
+  fi
+}
+
+# --- preflight -----------------------------------------------------------------
+# Every check `install-service` makes before it writes, run by the STAGED
+# binary (`--check`) against the configuration this run will leave, before
+# the binary, the uninstall wrapper or the configuration is replaced: a
+# refused install (e.g. a worker beside a voter outside the default layout)
+# changes nothing on this host.
+set -- install-service --bin "$BIN"
+if [ "$MODE" = agent ]; then
+  set -- "$@" --agent --server "$JOIN" --ca-cert "$CA_CERT"
+  [ -n "$NODE_NAME" ] && set -- "$@" --node-name "$NODE_NAME"
+  if [ -n "$TOKEN_FILE" ]; then
+    [ -f "$TOKEN_FILE" ] || fatal "--token-file $TOKEN_FILE: no such file"
+    set -- "$@" --token-file "$TOKEN_FILE"
+  elif [ -z "${RUSTKUBE_JOIN_TOKEN:-}" ] && [ ! -s /etc/rustkube/agent/join-token ]; then
+    fatal "agent mode needs the bootstrap token in a 0600 --token-file PATH (a token listed in the server's \`bootstrap-token-file:\`): sudo install -d -m 0700 /etc/rustkube/agent; sudo sh -c 'umask 077; cat >/etc/rustkube/agent/join-token'; then pass --token-file /etc/rustkube/agent/join-token"
+  fi
+fi
+[ "$NO_START" = 1 ] && set -- "$@" --no-start
+if [ "$MODE" = server ]; then
+  CHECK_CFG=$(mktemp "${TMPDIR:-/tmp}/rustkube-config.XXXXXX")
+  if [ -f "$CONFIG" ]; then
+    cat "$CONFIG" >"$CHECK_CFG"
+  else
+    default_config >"$CHECK_CFG"
+  fi
+  if [ "$ENABLE_JOIN" = 1 ]; then
+    enable_join "$CHECK_CFG"
+  fi
+  "$SRC" "$@" --check --check-config "$CHECK_CFG" ||
+    fatal "refused before any change (nothing was installed or modified): see above"
+else
+  "$SRC" "$@" --check ||
+    fatal "refused before any change (nothing was installed or modified): see above"
+fi
 
 if [ "$SRC" = "$BIN" ]; then
   :
@@ -271,46 +335,17 @@ chmod 0755 /etc/rustkube
 if [ "$MODE" = server ]; then
   if [ ! -f "$CONFIG" ]; then
     info "writing $CONFIG"
-    cat >"$CONFIG" <<'CONFIG_EOF'
-# RustKube server configuration: every key is a `rustkube server` flag
-# without the leading `--` (see `rustkube server --help`); a list repeats the
-# flag. Apply changes with `systemctl restart rustkube`.
-#
-# node-name: my-node
-# pod-cidr: 10.244.0.0/16
-# disable: [metrics-api]
-# insecure-registry:
-#   - 10.0.0.5:5000
-CONFIG_EOF
+    default_config >"$CONFIG"
     chmod 0644 "$CONFIG"
   fi
   if [ "$ENABLE_JOIN" = 1 ]; then
-    if grep -Eq '^enable-agent-join:[[:space:]]*true[[:space:]]*$' "$CONFIG"; then
-      :
-    elif grep -Eq '^enable-agent-join:' "$CONFIG"; then
-      sed 's/^enable-agent-join:.*/enable-agent-join: true/' "$CONFIG" >"$CONFIG.new"
-      mv -f "$CONFIG.new" "$CONFIG"
-    else
-      printf '%s\n' '# Multi-node: rustkube agent workers (new ones also need bootstrap-token-file: PATH).' \
-        'enable-agent-join: true' >>"$CONFIG"
-    fi
+    enable_join "$CONFIG"
     info "agent join enabled in $CONFIG"
   fi
 fi
 
 # --- service -------------------------------------------------------------------
-set -- install-service --bin "$BIN"
-if [ "$MODE" = agent ]; then
-  set -- "$@" --agent --server "$JOIN" --ca-cert "$CA_CERT"
-  [ -n "$NODE_NAME" ] && set -- "$@" --node-name "$NODE_NAME"
-  if [ -n "$TOKEN_FILE" ]; then
-    [ -f "$TOKEN_FILE" ] || fatal "--token-file $TOKEN_FILE: no such file"
-    set -- "$@" --token-file "$TOKEN_FILE"
-  elif [ -z "${RUSTKUBE_JOIN_TOKEN:-}" ] && [ ! -s /etc/rustkube/agent/join-token ]; then
-    fatal "agent mode needs the bootstrap token in a 0600 --token-file PATH (a token listed in the server's \`bootstrap-token-file:\`): sudo install -d -m 0700 /etc/rustkube/agent; sudo sh -c 'umask 077; cat >/etc/rustkube/agent/join-token'; then pass --token-file /etc/rustkube/agent/join-token"
-  fi
-fi
-[ "$NO_START" = 1 ] && set -- "$@" --no-start
+# The arguments the preflight checked (set above).
 OUT=$("$BIN" "$@") || fatal "\`$BIN $*\` failed"
 printf '%s\n' "$OUT"
 
