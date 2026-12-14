@@ -253,15 +253,35 @@ for _ in $(seq 1 120); do [ -s "$H/node-1/admin.kubeconfig" ] && break; sleep 1;
 HA_OK=1
 if [ -s "$H/node-1/admin.kubeconfig" ]; then mk_vkc; for i in 1 2 3; do wait_ready "${VKC[$i]}" "${VPID[$i]}" || { HA_OK=; log "voter $i never ready"; }; done
 else HA_OK=; log "voter-1 admin.kubeconfig never appeared"; fi
-role_of() { kubectl --kubeconfig "${VKC[$1]}" --request-timeout=3s get --raw /raft/status 2>/dev/null | python3 -Ic 'import json,sys; print(json.load(sys.stdin).get("role",""))' 2>/dev/null; }
-find_leader() { # among the given voter ids, exactly one leader -> echo its id
-  local t0=$SECONDS v l; while [ $((SECONDS - t0)) -lt "$1" ]; do l=()
-    for v in "${@:2}"; do [ "$(role_of "$v")" = leader ] && l+=("$v"); done
-    [ ${#l[@]} -eq 1 ] && { echo "${l[0]}"; return 0; }; sleep 1; done; return 1; }
+raft_status() { kubectl --kubeconfig "${VKC[$1]}" --request-timeout=5s get --raw /raft/status 2>&1; }
+find_leader() { # among the given voter ids: the one whose own /raft/status says role=leader, or the nonzero `leader`
+  # id every responding voter agrees on (and that is itself in the set) -> echo its id
+  local t0=$SECONDS v raw n=0 ans; while [ $((SECONDS - t0)) -lt "$1" ]; do raw=; n=$((n + 1))
+    for v in "${@:2}"; do raw+="$v $(raft_status "$v" | tr -d '\n')"$'\n'; done
+    ans=$(printf '%s' "$raw" | python3 -Ic '
+import json, sys
+want = set(sys.argv[1:]); roles = {}; hints = set()
+for line in sys.stdin.read().splitlines():
+    v, _, body = line.partition(" ")
+    try:
+        st = json.loads(body)
+    except ValueError:
+        continue
+    roles[v] = st.get("role")
+    if st.get("leader"):
+        hints.add(str(st["leader"]))
+lead = [v for v, r in roles.items() if r == "leader"]
+if len(lead) == 1:
+    print(lead[0])
+elif not lead and len(hints) == 1 and roles and hints <= want:
+    print(next(iter(hints)))
+' "${@:2}")
+    if [ $n -eq 1 ] || [ $((n % 15)) -eq 0 ] || [ -n "$ans" ]; then printf '%s' "$raw" | sed "s/^/  raft\/status try $n voter /" >>"$O/proof.log"; fi
+    [ -n "$ans" ] && { echo "$ans"; return 0; }; sleep 1; done; return 1; }
 kcm_holder() { k -n kube-system get lease kube-controller-manager -o 'jsonpath={.spec.holderIdentity}' 2>/dev/null; }
 LEADER=; [ -n "$HA_OK" ] && LEADER=$(find_leader 60 1 2 3)
 if [ -n "$HA_OK" ] && [ -n "$LEADER" ]; then
-  for i in 1 2 3; do kubectl --kubeconfig "${VKC[$i]}" get --raw /raft/status 2>&1 | ev "ha voter $i /raft/status"; done
+  for i in 1 2 3; do raft_status $i | ev "ha voter $i /raft/status"; done
   FOLLOWER=$(( LEADER % 3 + 1 )); KC=${VKC[$FOLLOWER]}   # writes go through a follower (forwarded to the leader)
   log "ha leader=voter-$LEADER, admin via follower voter-$FOLLOWER, kcm lease holder=$(kcm_holder)"
   CA_KC=$H/ca-kubeconfig.pem
