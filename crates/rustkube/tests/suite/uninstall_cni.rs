@@ -13,6 +13,16 @@
 //!   layout, scopes the plan to the agent's root and plugin dir;
 //! * the legacy agent unit (`rustkube.env`, `--join`): never followed;
 //! * persisted settings first, earlier dirs and the configuration after;
+//! * R3-1: a standalone worker with its own data root whose `DEL`s fail,
+//!   then two fresh, independently resolved full uninstalls (with and
+//!   without persisted settings and `--keep-data`): the first keeps the
+//!   unit, env files, binary and journals, the second finds the same root
+//!   and deletes everything, a third is a no-op;
+//! * R3-5: committed records garbled between scan and `DEL`, which rk-cni's
+//!   own `DEL` tolerates: uninstall's read-error check alone keeps the root;
+//! * R3-3: quoted / escaped agent settings in either env file layout, and
+//!   an agent unit `rustkube agent` refuses, refuse every `--role` before a
+//!   plan exists.
 //!
 //! Every attachment is deleted by the fake plugins of its own node's dir
 //! (traced per dir), its leases are gone and nothing stays journaled. A
@@ -31,10 +41,11 @@ use std::path::{Path, PathBuf};
 
 use rk_cni::{Attachment, CniResult, JournalEntry, NetworkConfigList, ResultJournal};
 use rustkube::colocation::{Meta, Probe};
-use rustkube::hostroles::UnitState;
+use rustkube::hostroles::{UnitState, file_units, read_file};
 use rustkube::service;
 use rustkube::uninstall::{
-    CNI_NETWORK, CniPathSource, Layout, Options, Role, Scan, Step, exec, plan, resolve_units, scan,
+    CNI_NETWORK, CniPathSource, Layout, Options, Role, Scan, Step, exec, plan, rerun_command,
+    resolve_units, scan,
 };
 
 const PODS: u32 = 3;
@@ -80,6 +91,19 @@ impl Probe for NoHost {
     }
 }
 
+/// The network config list the fixture's `ADD`s journal (ptp + portmap).
+fn net_config() -> NetworkConfigList {
+    NetworkConfigList::from_json_str(
+        &format!(
+            r#"{{"cniVersion":"1.1.0","name":"{CNI_NETWORK}","plugins":[
+                {{"type":"ptp","ipam":{{"type":"host-local"}}}},
+                {{"type":"portmap","capabilities":{{"portMappings":true}}}}]}}"#
+        ),
+        true,
+    )
+    .unwrap()
+}
+
 struct Fixture {
     _tmp: tempfile::TempDir,
     root: PathBuf,
@@ -121,15 +145,7 @@ impl Fixture {
     /// data dir as holding RustKube state.
     fn journal_pods(&self, data: &Path, tag: &str) -> Vec<String> {
         fs::create_dir_all(data.join("pki")).unwrap();
-        let cfg = NetworkConfigList::from_json_str(
-            &format!(
-                r#"{{"cniVersion":"1.1.0","name":"{CNI_NETWORK}","plugins":[
-                    {{"type":"ptp","ipam":{{"type":"host-local"}}}},
-                    {{"type":"portmap","capabilities":{{"portMappings":true}}}}]}}"#
-            ),
-            true,
-        )
-        .unwrap();
+        let cfg = net_config();
         let journal = ResultJournal::new(data.join("cni"));
         (0..PODS)
             .map(|i| {
@@ -535,4 +551,392 @@ fn f322_persisted_search_path_wins_and_keeps_earlier_dirs() {
     );
     run_ok(&layout, &fx.plan(&layout, &cids));
     fx.assert_deleted_by(&cids, "old-cni");
+}
+
+/// R3-1: a standalone worker installed on disk under the fixture root (its
+/// units in `<root>/systemd`, `/etc/rustkube` at `<root>/etc`, the binary at
+/// `<root>/bin/rustkube`), resolved like a host without systemd.
+struct DiskWorker {
+    fx: Fixture,
+    data: PathBuf,
+    plugins: PathBuf,
+    cids: Vec<String>,
+}
+
+impl DiskWorker {
+    /// Installs it: `persist` records its plugin dir in its data root (its
+    /// `agent.env` then names an empty dir), else its `agent.env` names it.
+    fn new(persist: bool) -> Self {
+        let fx = Fixture::new();
+        let data = fx.path("worker-root");
+        let plugins = fx.plugin_dir("worker-cni");
+        let cids = fx.journal_pods(&data, "worker");
+        let etc = fx.path("etc");
+        let bin = fx.path("bin/rustkube");
+        fs::create_dir_all(bin.parent().unwrap()).unwrap();
+        fs::write(&bin, b"#!/bin/sh\n").unwrap();
+        let units = fx.path("systemd");
+        fs::create_dir_all(&units).unwrap();
+        let mode = service::Mode::Agent(service::AgentJoin {
+            server: "https://10.0.0.5:6443".to_owned(),
+            ca_cert: PathBuf::from("/root/ca.crt"),
+            token_file: None,
+            node_name: "w1".to_owned(),
+            data_dir: PathBuf::from("/srv/placeholder-root"),
+        });
+        for (name, text) in service::render(&mode, &bin, false).unwrap() {
+            // Every host path of the unit moved below the fixture root.
+            let text = text
+                .replace(service::ETC_DIR, etc.to_str().unwrap())
+                .replace("/srv/placeholder-root", data.to_str().unwrap());
+            fs::write(units.join(name), text).unwrap();
+        }
+        let configured = if persist {
+            rustkube_server_single::node_cni_settings::record(
+                &data,
+                Path::new("/etc/cni/net.d"),
+                core::slice::from_ref(&plugins),
+            )
+            .unwrap();
+            let empty = fx.path("configured-cni");
+            fs::create_dir_all(&empty).unwrap();
+            empty
+        } else {
+            plugins.clone()
+        };
+        fs::create_dir_all(etc.join("agent")).unwrap();
+        fs::write(
+            etc.join("agent/agent.env"),
+            format!(
+                "RUSTKUBE_AGENT_ARGS=--cni-bin-dir {}\n",
+                configured.display()
+            ),
+        )
+        .unwrap();
+        Self {
+            fx,
+            data,
+            plugins,
+            cids,
+        }
+    }
+
+    /// A fresh `rustkube uninstall`'s layout: the fixture's binary, unit
+    /// dir and `/etc/rustkube`, everything else resolved from the unit
+    /// files on disk. The server's default data dir (no server unit) is a
+    /// host path and dropped.
+    fn resolve(&self, keep_data: bool) -> Layout {
+        let mut layout = Layout {
+            bin: self.fx.path("bin/rustkube"),
+            unit_dir: self.fx.path("systemd"),
+            etc_dir: self.fx.path("etc"),
+            units: service::ALL_UNITS.iter().map(|u| (*u).to_owned()).collect(),
+            ..Layout::default()
+        };
+        let mut warnings = Vec::new();
+        let units = file_units(&layout.unit_dir);
+        resolve_units(
+            &mut layout,
+            Role::All,
+            keep_data,
+            Ok(units),
+            &read_file,
+            &NoHost,
+            &mut warnings,
+        )
+        .unwrap();
+        layout.data_dirs.retain(|d| d.starts_with(&self.fx.root));
+        layout
+    }
+
+    /// The full plan for `layout` (units, data, `/etc/rustkube`, binary),
+    /// every path step checked to be the fixture's.
+    fn plan(&self, layout: &Layout, opts: Options) -> Vec<Step> {
+        let mut unverified = Vec::new();
+        let cni = scan::cni_attachments(layout, &mut unverified);
+        assert!(unverified.is_empty(), "{unverified:?}");
+        let existing: Vec<PathBuf> = layout
+            .data_dirs
+            .iter()
+            .chain([&layout.etc_dir, &layout.bin])
+            .filter(|p| p.exists())
+            .cloned()
+            .collect();
+        let sc = Scan {
+            unit_files: service::ALL_UNITS
+                .iter()
+                .filter(|u| layout.unit_file(u).exists())
+                .map(|u| (*u).to_owned())
+                .collect(),
+            cni,
+            data_dirs_with_state: existing.clone(),
+            existing,
+            ..Scan::default()
+        };
+        let steps = plan(layout, &sc, opts).steps;
+        for st in &steps {
+            match st {
+                Step::CniDel(a) => assert!(a.state_dir.starts_with(&self.fx.root), "{st:?}"),
+                Step::RemoveTree(p) | Step::RemoveFile(p) => {
+                    assert!(p.starts_with(&self.fx.root), "{st:?}");
+                }
+                Step::StopUnit(_)
+                | Step::DisableUnit(_)
+                | Step::DaemonReload
+                | Step::StopProcesses { .. } => {}
+                other => panic!("not a fixture step: {other:?}"),
+            }
+        }
+        steps
+    }
+
+    /// Executes `steps`: the path steps for real, systemd and process steps
+    /// stood in for (they are the host's).
+    fn run(&self, layout: &Layout, steps: &[Step]) -> Vec<Result<(), String>> {
+        let mut err = Vec::new();
+        exec::execute_with(layout, steps, &mut err, true, &|l, st| match st {
+            Step::CniDel(_) | Step::RemoveTree(_) | Step::RemoveFile(_) => exec::run_step(l, st),
+            _ => Ok(()),
+        })
+    }
+
+    fn unit_files(&self) -> Vec<PathBuf> {
+        [service::AGENT_UNIT, service::AGENT_RT_UNIT]
+            .iter()
+            .map(|u| self.fx.path("systemd").join(u))
+            .collect()
+    }
+}
+
+/// R3-1: the first uninstall's `DEL`s fail (portmap missing): it fails and
+/// keeps the journals, the units, `agent.env` and the binary; a second,
+/// independently resolved one (plugin restored) finds the same root and the
+/// same plugin dir and removes everything; a third has nothing to do.
+fn two_fresh_uninstalls(persist: bool, keep_data: bool) {
+    let w = DiskWorker::new(persist);
+    let opts = Options { keep_data };
+    let portmap = w.plugins.join("portmap");
+    let saved = fs::read(&portmap).unwrap();
+    fs::remove_file(&portmap).unwrap();
+
+    let layout = w.resolve(keep_data);
+    assert_eq!(layout.data_dirs, core::slice::from_ref(&w.data));
+    assert_eq!(
+        layout.cni_search_path(&w.data.join("cni")).first(),
+        Some(&w.plugins)
+    );
+    let steps = w.plan(&layout, opts);
+    let results = w.run(&layout, &steps);
+    let mut dels = 0;
+    for (st, r) in steps.iter().zip(&results) {
+        match st {
+            Step::CniDel(_) => {
+                dels += 1;
+                let e = r.as_ref().unwrap_err();
+                assert!(e.contains("portmap") && e.contains("not found"), "{e}");
+            }
+            Step::RemoveFile(_) => {
+                let e = r.as_ref().unwrap_err();
+                assert!(e.contains("a CNI DEL failed"), "{st:?}: {e}");
+            }
+            Step::RemoveTree(t) => {
+                let e = r.as_ref().unwrap_err();
+                assert!(e.starts_with("kept:"), "{t:?}: {e}");
+            }
+            _ => assert!(r.is_ok(), "{st:?}: {r:?}"),
+        }
+    }
+    assert_eq!(dels, w.cids.len());
+    for f in w.unit_files() {
+        assert!(f.exists(), "{}", f.display());
+    }
+    assert!(w.fx.path("etc/agent/agent.env").exists());
+    assert!(w.fx.path("bin/rustkube").exists());
+    assert_eq!(
+        rerun_command(&layout, Role::All, keep_data),
+        format!(
+            "sudo {} uninstall --role all{} --bin {}",
+            layout.bin.display(),
+            if keep_data { " --keep-data" } else { "" },
+            layout.bin.display()
+        )
+    );
+
+    fs::write(&portmap, saved).unwrap();
+    fs::set_permissions(&portmap, fs::Permissions::from_mode(0o755)).unwrap();
+    let layout = w.resolve(keep_data);
+    assert_eq!(layout.data_dirs, core::slice::from_ref(&w.data));
+    let steps = w.plan(&layout, opts);
+    let failed: Vec<String> = w
+        .run(&layout, &steps)
+        .into_iter()
+        .filter_map(Result::err)
+        .collect();
+    assert!(failed.is_empty(), "{failed:?}");
+    w.fx.assert_deleted_by(&w.cids, "worker-cni");
+    for f in w.unit_files() {
+        assert!(!f.exists(), "{}", f.display());
+    }
+    assert!(!w.fx.path("bin/rustkube").exists());
+    assert_eq!(w.data.exists(), keep_data);
+    assert_eq!(w.fx.path("etc").exists(), keep_data);
+    let mut unverified = Vec::new();
+    assert!(scan::cni_attachments(&layout, &mut unverified).is_empty());
+
+    let layout = w.resolve(keep_data);
+    assert!(layout.data_dirs.is_empty(), "{:?}", layout.data_dirs);
+    assert_eq!(w.plan(&layout, opts), []);
+}
+
+#[test]
+fn f322_r3_1_failed_del_then_fresh_uninstall_without_persistence() {
+    two_fresh_uninstalls(false, false);
+}
+
+#[test]
+fn f322_r3_1_failed_del_then_fresh_uninstall_with_persistence() {
+    two_fresh_uninstalls(true, false);
+}
+
+#[test]
+fn f322_r3_1_failed_del_then_fresh_uninstall_keep_data() {
+    two_fresh_uninstalls(false, true);
+    two_fresh_uninstalls(true, true);
+}
+
+/// R3-3: a quoted or escaped worker setting in the new `agent.env` or the
+/// legacy unit's `rustkube.env`, with or without persisted settings, and a
+/// (non-legacy) agent unit `rustkube agent` refuses: every `--role` refuses
+/// before a plan exists.
+#[test]
+fn f322_r3_3_unresolvable_worker_settings_refuse_every_role() {
+    let quoted = [
+        "RUSTKUBE_AGENT_ARGS=--data-dir '/srv/worker' --cni-bin-dir /opt/rk-cni\n",
+        "RUSTKUBE_AGENT_ARGS=\"--data-dir /srv/my worker\"\n",
+        "RUSTKUBE_AGENT_ARGS=--cni-bin-dir /opt/rk\\ cni\n",
+        "RUSTKUBE_AGENT_ARGS=--cni-bin-dir /opt/a \\\n --data-dir /srv/w\n",
+        "# a comment \\\nRUSTKUBE_AGENT_ARGS=--data-dir /srv/w\n",
+        "RUSTKUBE_AGENT_ARGS=--cni-bin-dir $CNI\n",
+    ];
+    for persist in [false, true] {
+        for env in quoted {
+            let mut fx = Fixture::new();
+            let data = fx.path("agent");
+            if persist {
+                rustkube_server_single::node_cni_settings::record(
+                    &data,
+                    Path::new("/etc/cni/net.d"),
+                    &[PathBuf::from("/opt/rk-cni")],
+                )
+                .unwrap();
+            }
+            fx.agent(&data, env);
+            for role in [Role::All, Role::Agent] {
+                let e = fx.try_layout(role).unwrap_err();
+                assert!(e.contains(service::AGENT_ENV_FILE), "{env:?} {role:?}: {e}");
+            }
+        }
+    }
+    // The legacy layout: a runnable agent unit reading rustkube.env.
+    let mut fx = Fixture::new();
+    fx.unit(
+        service::AGENT_UNIT,
+        format!(
+            "[Service]\nEnvironmentFile=-{}\nExecStart={} agent --bootstrap-kubeconfig \
+             /etc/rustkube/agent/bootstrap-kubeconfig --node-name w1 $RUSTKUBE_AGENT_ARGS\n",
+            service::ENV_FILE,
+            service::DEFAULT_BIN
+        ),
+    );
+    fx.files.insert(
+        PathBuf::from(service::ENV_FILE),
+        "RUSTKUBE_AGENT_ARGS=--data-dir '/srv/worker'\n".to_owned(),
+    );
+    for role in [Role::All, Role::Agent] {
+        let e = fx.try_layout(role).unwrap_err();
+        assert!(e.contains(service::ENV_FILE), "{role:?}: {e}");
+    }
+    // A generated unit whose argv `rustkube agent` refuses: never softened
+    // to a warning (only the rc16 `--join` unit is).
+    let mut fx = Fixture::new();
+    let data = fx.path("agent");
+    fx.agent(&data, "RUSTKUBE_AGENT_ARGS=--no-such-flag\n");
+    for role in [Role::All, Role::Agent] {
+        let e = fx.try_layout(role).unwrap_err();
+        assert!(e.contains(service::AGENT_UNIT), "{role:?}: {e}");
+    }
+}
+
+/// R3-5: committed records garbled between the scan and the `DEL`. rk-cni's
+/// own `DEL` tolerates a corrupt committed record (shown on one pod: it
+/// runs the chain and succeeds), but uninstall has no config list of its
+/// own to replay, so its read-error check fails those `DEL`s and is the
+/// only thing keeping the data root: treated as "already gone" (no record
+/// confirmed), the root would be removed with the records.
+#[test]
+fn f322_r3_5_unreadable_record_rk_cni_tolerates_keeps_the_root() {
+    let fx = Fixture::new();
+    let data = fx.path("data");
+    let plugins = fx.plugin_dir("data-cni");
+    let cids = fx.journal_pods(&data, "garbled");
+    let mut layout = Layout::default();
+    layout.data_dirs.push(data.clone());
+    layout.set_cni_path(&data, vec![plugins.clone()], CniPathSource::Persisted);
+    let steps = fx.plan(&layout, &cids);
+    let journal = ResultJournal::new(data.join("cni"));
+    for st in &steps {
+        if let Step::CniDel(a) = st {
+            let p = journal.committed_path(&a.network, &a.container_id, &a.ifname);
+            assert!(p.is_file(), "{}", p.display());
+            fs::write(&p, b"{garbled").unwrap();
+        }
+    }
+    // rk-cni's DEL accepts the first pod's garbled record.
+    let Some(Step::CniDel(first)) = steps.first() else {
+        panic!("{steps:?}");
+    };
+    let rt = rk_cni::CniRuntime::new(rk_cni::CniRuntimeConfig {
+        conf_dir: data.join("cni/net.d"),
+        bin_dirs: vec![plugins],
+        state_dir: data.join("cni"),
+        netns_dir: data.join("cni/netns"),
+        ..rk_cni::CniRuntimeConfig::default()
+    });
+    let att = Attachment::new(
+        &first.container_id,
+        fx.root.join("netns-gone").join(&first.container_id),
+    );
+    rt.del(&net_config(), &att).unwrap();
+    assert!(
+        fx.trace()
+            .contains(&format!("data-cni:portmap:DEL:{}", first.container_id))
+    );
+
+    // The uninstall: the first pod is confirmed gone; the others' records
+    // cannot be read, their DELs fail and the root holding them stays.
+    let results = run(&layout, &steps);
+    assert!(
+        data.join("cni").is_dir(),
+        "the root with the unreadable records was removed"
+    );
+    for (st, r) in steps.iter().zip(&results) {
+        match st {
+            Step::CniDel(a) if a.container_id == first.container_id => {
+                assert!(r.is_ok(), "{r:?}");
+            }
+            Step::CniDel(_) => {
+                let e = r.as_ref().unwrap_err();
+                assert!(e.contains("not readable"), "{e}");
+            }
+            Step::RemoveTree(t) => {
+                assert_eq!(t, &data);
+                let e = r.as_ref().unwrap_err();
+                assert!(e.contains("whose DEL failed"), "{e}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    let mut unverified = Vec::new();
+    scan::cni_attachments(&layout, &mut unverified);
+    assert_eq!(unverified.len(), cids.len() - 1, "{unverified:?}");
 }
