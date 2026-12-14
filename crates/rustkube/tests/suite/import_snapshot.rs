@@ -2935,15 +2935,8 @@ async fn kms_import_seals_secrets_and_binds_the_marker() {
         ]),
     );
 
-    // The servers share the WAL geometry of `open_imported` (it opens the
-    // KMS import below and creates the WAL with it).
-    let plain_cfg = |dir: &Path| {
-        let mut c = ServerConfig::for_tests(dir);
-        c.wal.segment_bytes = wal().geometry.segment_len;
-        c
-    };
     let kms_cfg = |dir: &Path, k: &Path| {
-        let mut c = plain_cfg(dir);
+        let mut c = ServerConfig::for_tests(dir);
         c.kms = Some(KmsConfig::key_file(k));
         c
     };
@@ -2957,8 +2950,8 @@ async fn kms_import_seals_secrets_and_binds_the_marker() {
     assert!(ck.windows(SENT_P.len()).any(|w| w == SENT_P));
     let e = Box::pin(ControlPlaneServer::start(kms_cfg(&plain_dd, &key)))
         .await
-        .err()
-        .expect("a KMS server started on a plaintext import");
+        .map(drop)
+        .expect_err("a KMS server started on a plaintext import");
     assert!(e.to_string().contains("PLAINTEXT"), "{e}");
     assert_eq!(v["secrets_encryption"], "plaintext", "{v}");
 
@@ -2977,7 +2970,20 @@ async fn kms_import_seals_secrets_and_binds_the_marker() {
         );
     }
     {
-        let store = open_imported(&dd);
+        // Opened with the test servers' WAL geometry (`ServerConfig::for_tests`),
+        // which boot this store below.
+        let wal_dir = dd.join("store");
+        let cfg = LinuxStoreConfig {
+            dir: wal_dir.join("wal"),
+            geometry: rk_wal::Geometry {
+                segment_len: 4 << 20,
+                slots: 4,
+            },
+            ..wal()
+        };
+        let store = RaftStore::open_linux(cfg, wal_dir.join("checkpoints"), RaftConfig::default())
+            .unwrap()
+            .0;
         let (_, all) = entries(&store);
         for k in [
             "/registry/secrets/default/sj",
@@ -2996,13 +3002,13 @@ async fn kms_import_seals_secrets_and_binds_the_marker() {
     // Another key, and no KMS at all: refused before serving.
     let e = Box::pin(ControlPlaneServer::start(kms_cfg(&dd, &wrong)))
         .await
-        .err()
-        .expect("a server with another KMS key started on the import");
+        .map(drop)
+        .expect_err("a server with another KMS key started on the import");
     assert!(e.to_string().contains("drift"), "{e}");
-    let e = Box::pin(SingleNodeServer::start(plain_cfg(&dd)))
+    let e = Box::pin(SingleNodeServer::start(ServerConfig::for_tests(&dd)))
         .await
-        .err()
-        .expect("a server without KMS started on a KMS import");
+        .map(drop)
+        .expect_err("a server without KMS started on a KMS import");
     assert!(e.to_string().contains("WITHOUT"), "{e}");
 
     // The right key: real GETs decode to the exact bytes.
