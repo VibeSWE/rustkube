@@ -805,6 +805,9 @@ impl<E: KubeletEnv> Kubelet<E> {
             .wait_for_sync()
             .await
             .map_err(|e| err(ErrorKind::Api, format!("pod informer sync: {e}")))?;
+        if !complete_history_recovery(sh, &self.informer) {
+            self.orphans_pending.store(true, Ordering::Release);
+        }
         // A failed startup sweep (or a single failed orphan teardown) never
         // blocks startup and is never forgotten: it is marked pending and the
         // background sweep retries it with back-off until everything leaked
@@ -1566,6 +1569,26 @@ async fn claim_orphan<E: KubeletEnv>(
 /// ([`defaults::CLEANUP_RETRY_INITIAL`] → [`defaults::CLEANUP_RETRY_MAX`])
 /// until every leaked pod was released; idle (one cheap flag check per
 /// [`defaults::CLEANUP_RETRY_MAX`]) otherwise.
+/// F-340: once the pod informer synced, recovery from a damaged container
+/// history file ([`crate::prior_checkpoint`]) records every pod bound to the
+/// node now as uncertain; until then no history is written (so no container
+/// starts and no stale sandbox is torn down). `false` while it still fails.
+fn complete_history_recovery<E: KubeletEnv>(
+    sh: &Shared<E>,
+    informer: &SharedIndexInformer<PodObj>,
+) -> bool {
+    if !sh.prior_ckpt.blocked() {
+        return true;
+    }
+    let bound: Vec<String> = informer
+        .lister()
+        .list_all()
+        .iter()
+        .map(|p| p.metadata.uid.clone())
+        .collect();
+    sh.prior_ckpt.complete_recovery(bound).is_ok()
+}
+
 async fn orphan_retry_loop<E: KubeletEnv>(
     sh: Arc<Shared<E>>,
     informer: SharedIndexInformer<PodObj>,
@@ -1584,6 +1607,9 @@ async fn orphan_retry_loop<E: KubeletEnv>(
         tokio::select! {
             () = tokio::time::sleep(wait) => {}
             _ = stop.changed() => return,
+        }
+        if !complete_history_recovery(&sh, &informer) {
+            pending.store(true, Ordering::Release);
         }
         if !pending.load(Ordering::Acquire) {
             delay = defaults::CLEANUP_RETRY_INITIAL;
