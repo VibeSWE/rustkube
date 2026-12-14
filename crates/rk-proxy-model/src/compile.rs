@@ -520,10 +520,10 @@ fn classify_endpoint(
     if buckets.track_serving {
         match buckets.conditions.entry(target) {
             btree_map::Entry::Vacant(v) => {
-                v.insert((is_terminating, is_serving));
+                v.insert((is_terminating, is_ready && !is_terminating)); // NEGATIVE CONTROL R3-2
             }
             btree_map::Entry::Occupied(mut o) if !is_terminating => {
-                o.insert((is_terminating, is_serving));
+                o.insert((is_terminating, is_ready && !is_terminating)); // NEGATIVE CONTROL R3-2
             }
             btree_map::Entry::Occupied(_) => {}
         }
