@@ -243,8 +243,38 @@ pub trait Probe {
     /// # Errors
     /// I/O.
     fn read(&self, p: &Path) -> std::io::Result<String>;
-    /// Process `pid`'s argv.
-    fn cmdline(&self, pid: u32) -> Option<Vec<String>>;
+    /// Process `pid`'s argv, decoded losslessly ([`decode_cmdline`]).
+    fn cmdline(&self, pid: u32) -> Option<Vec<String>> {
+        decode_cmdline(&self.cmdline_bytes(pid)?)
+    }
+    /// F-324 R7-2 (U2): process `pid`'s raw `/proc/<pid>/cmdline`.
+    fn cmdline_bytes(&self, pid: u32) -> Option<Vec<u8>> {
+        std::fs::read(format!("/proc/{pid}/cmdline")).ok()
+    }
+    /// F-324 R7-3 (U2): process `pid`'s start time (clock ticks after
+    /// boot, `/proc/<pid>/stat`), which tells a reused PID apart.
+    fn start_time(&self, pid: u32) -> Option<u64> {
+        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
+        stat_start_time(&stat)
+    }
+    /// F-324 R7-3 (U2): unit `name`'s state now, from systemd.
+    fn unit_run(&self, name: &str) -> Option<UnitRun> {
+        let o = std::process::Command::new("systemctl")
+            .args([
+                "show",
+                "--no-pager",
+                "-p",
+                "ActiveState,SubState,MainPID",
+                name,
+            ])
+            .stdin(std::process::Stdio::null())
+            .output()
+            .ok()?;
+        o.status
+            .success()
+            .then(|| UnitRun::parse(&String::from_utf8_lossy(&o.stdout)))
+            .flatten()
+    }
     /// R6-5: `p` is (or a symlink resolves to) a regular file with an
     /// execute bit (default: this host's filesystem).
     fn executable(&self, p: &Path) -> bool {
@@ -279,16 +309,60 @@ impl Probe for Host {
     fn read(&self, p: &Path) -> std::io::Result<String> {
         std::fs::read_to_string(p)
     }
+}
 
-    fn cmdline(&self, pid: u32) -> Option<Vec<String>> {
-        let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
-        Some(
-            raw.split(|b| *b == 0)
-                .filter(|w| !w.is_empty())
-                .map(|w| String::from_utf8_lossy(w).into_owned())
-                .collect(),
-        )
+/// F-324 R7-3 (U2): a unit's run state as systemd reports it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UnitRun {
+    /// `ActiveState`.
+    pub active_state: String,
+    /// `SubState`.
+    pub sub_state: String,
+    /// `MainPID` (0: none).
+    pub main_pid: u32,
+}
+
+impl UnitRun {
+    /// From `systemctl show -p ActiveState,SubState,MainPID` output; `None`
+    /// unless all three are there.
+    #[must_use]
+    pub fn parse(text: &str) -> Option<Self> {
+        let get = |k: &str| {
+            text.lines()
+                .find_map(|l| l.strip_prefix(k)?.strip_prefix('='))
+                .map(str::trim)
+        };
+        Some(Self {
+            active_state: get("ActiveState")?.to_owned(),
+            sub_state: get("SubState")?.to_owned(),
+            main_pid: get("MainPID")?.parse().ok()?,
+        })
     }
+}
+
+/// F-324 R7-2 (U2): `/proc/<pid>/cmdline` bytes as argv, losslessly: the
+/// final NUL terminator is dropped and every other NUL separates two
+/// arguments, so empty arguments are kept. `None` for an empty, unterminated
+/// or non-UTF-8 command line (never guessed).
+#[must_use]
+pub fn decode_cmdline(raw: &[u8]) -> Option<Vec<String>> {
+    raw.strip_suffix(&[0])?
+        .split(|b| *b == 0)
+        .map(|w| String::from_utf8(w.to_vec()).ok())
+        .collect()
+}
+
+/// The start time (field 22) of a `/proc/<pid>/stat` text.
+#[must_use]
+pub fn stat_start_time(stat: &str) -> Option<u64> {
+    // Fields after the command name (which may hold spaces and parens):
+    // field 3 (state) is the first, so field 22 is the 20th.
+    stat.rsplit_once(')')?
+        .1
+        .split_whitespace()
+        .nth(19)?
+        .parse()
+        .ok()
 }
 
 /// The voter's layout, from its parsed command and effective argv.
