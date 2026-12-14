@@ -260,17 +260,28 @@ fn check_list(o: &serde_json::Map<String, Value>) -> Result<Option<u64>, Error> 
 /// `(group, kind)` pairs.
 type GroupKinds = BTreeSet<(String, String)>;
 
-/// RC16FA-06-A / RC16FA-04-C: the built-in resources a migration carries — one set for
-/// bundle keying, `List` classification and the planner's fidelity checks: every
-/// served resource (`registry::ALL`), CustomResourceDefinitions and the opt-in
-/// aggregation `APIService` (both outside `ALL`). A bundle's own CRDs add to it
-/// ([`Kinds`]).
+/// RC16FA-06-A / RC16FA-04-C / RC16FA-04-E: the built-in resources a migration
+/// carries — one set for bundle keying, `List` classification and the planner's
+/// fidelity checks: every served resource (`registry::ALL`) and every opt-in resource
+/// outside it: CustomResourceDefinitions, the aggregation `APIService` and the
+/// `resource.k8s.io/v1` (DRA) kinds. A DRA object is keyed only so the planner's DRA
+/// gate rejects it (mandatory); its typed List is a List, so its pagination and shard
+/// markers are checked. A bundle's own CRDs add to the set ([`Kinds`]).
 pub fn migration_resources() -> impl Iterator<Item = &'static ResourceDef> + Clone {
-    registry::ALL
-        .iter()
-        .copied()
-        .chain([&registry::CUSTOMRESOURCEDEFINITIONS, &registry::APISERVICES])
+    registry::ALL.iter().copied().chain([
+        &registry::CUSTOMRESOURCEDEFINITIONS,
+        &registry::APISERVICES,
+        &registry::DEVICECLASSES,
+        &registry::RESOURCECLAIMS,
+        &registry::RESOURCECLAIMTEMPLATES,
+        &registry::RESOURCESLICES,
+        &registry::DEVICETAINTRULES,
+    ])
 }
+
+/// The API group of the DRA resources: an item in it the bundle cannot key is a
+/// mandatory reject (RC16FA-04-E), never one `--skip-rejects` drops.
+const DRA_GROUP: &str = "resource.k8s.io";
 
 /// The `(group, kind)` of `o`.
 fn group_kind(o: &Map<String, Value>) -> (&str, &str) {
@@ -374,7 +385,21 @@ fn flatten(doc: Value, kinds: &Kinds, out: &mut Items, depth: usize) -> Result<(
                 flatten(d, kinds, out, depth + 1)?;
             }
         }
-        Value::Object(o) if !kinds.is_list(&o)? => out.items.push(Value::Object(o)),
+        Value::Object(o) if !kinds.is_list(&o)? => {
+            // RC16FA-04-E: an unnamed document of a kind the bundle does not resolve may
+            // be a list envelope (an unbundled CRD's or a newer opt-in's list kind): its
+            // pagination and shard markers are refused like a List's, before it becomes
+            // one source reject that `--skip-rejects` could drop.
+            let named = o
+                .get("metadata")
+                .and_then(|m| m.get("name"))
+                .and_then(Value::as_str)
+                .is_some_and(|n| !n.is_empty());
+            if !named {
+                check_list(&o)?;
+            }
+            out.items.push(Value::Object(o));
+        }
         Value::Object(mut o) => {
             // The envelope's metadata first, whatever `items` holds (RC16FA-04-A).
             let list_rv = check_list(&o)?;
@@ -486,9 +511,15 @@ pub fn read_bundle(data: &[u8]) -> Result<Source, Error> {
         let key = match key_of(&item, &kinds) {
             Ok(k) => k,
             Err(reason) => {
+                let dra = split_api_version(str_at(&item, &["apiVersion"])).0 == DRA_GROUP;
                 rejects.push(SourceReject {
                     key: describe(&item),
-                    reason,
+                    reason: if dra {
+                        format!("{reason}: {}", super::dra::DRA_REJECT_MSG)
+                    } else {
+                        reason
+                    },
+                    mandatory: dra,
                 });
                 continue;
             }
@@ -503,6 +534,7 @@ pub fn read_bundle(data: &[u8]) -> Result<Source, Error> {
             rejects.push(SourceReject {
                 key,
                 reason: "duplicate object in the bundle".to_owned(),
+                mandatory: false,
             });
             continue;
         }

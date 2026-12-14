@@ -1160,7 +1160,11 @@ pub fn plan_on_node(src: &Source, local_node: Option<&str>) -> Plan {
         },
     };
     for r in &src.rejects {
-        p.reject(&r.key, r.reason.clone());
+        if r.mandatory {
+            p.reject_mandatory(&r.key, r.reason.clone());
+        } else {
+            p.reject(&r.key, r.reason.clone());
+        }
     }
     let mut kvs: Vec<&SourceKv> = src.kvs.iter().collect();
     kvs.sort_by(|a, b| a.key.cmp(&b.key));
