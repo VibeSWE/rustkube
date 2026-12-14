@@ -22,9 +22,8 @@
 //!   validator checks the value against the format's range
 //!   (`validate/validator.go:76-88,150-151`, `IsValueValidAgainstRange`),
 //!   so `int32` refuses `2147483648` and `float` refuses a value past
-//!   float32 (apiextensions `validation_test.go:683-721`). RustKube does not
-//!   check those ranges yet: a known gap tracked as its own parity row
-//!   (F-333 audit2 R2-07), outside the string formats here;
+//!   float32 (apiextensions `validation_test.go:683-721`); RustKube ports
+//!   that check in `validate.rs` (`check_number`, F-333-R3-NUMRANGE);
 //! * any other format is dropped: unknown and custom formats never reject a
 //!   value.
 //!
@@ -148,17 +147,13 @@ pub enum FormatKind {
     K8sShortName,
     /// `k8s-long-name`: an RFC 1123 subdomain.
     K8sLongName,
-    /// `int32`: upstream range-checks it on numbers (`validator.go:150-151`);
-    /// RustKube does not yet (F-333 audit2 R2-07 parity gap).
+    /// `int32`: an integer must fit `i32` (`validator.go:150-151`).
     Int32,
-    /// `int64`: upstream range-checks it on numbers (`validator.go:150-151`);
-    /// RustKube does not yet (F-333 audit2 R2-07 parity gap).
+    /// `int64`: an integer must fit `i64`, as with no format.
     Int64,
-    /// `float`: upstream range-checks it on numbers (`validator.go:150-151`);
-    /// RustKube does not yet (F-333 audit2 R2-07 parity gap).
+    /// `float`: a number must stay finite as `f32` (`validator.go:150-151`).
     Float,
-    /// `double`: upstream range-checks it on numbers (`validator.go:150-151`);
-    /// RustKube does not yet (F-333 audit2 R2-07 parity gap).
+    /// `double`: not range-checked (no number exceeds float64).
     Double,
     /// Unknown or custom format: ignored, as upstream strips it.
     Other,
