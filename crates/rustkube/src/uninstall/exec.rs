@@ -54,16 +54,35 @@ pub fn stop(
 /// ([`handles::PROVENANCE`]), and so is the deletion of every link only
 /// such a journal names.
 ///
-/// A tree holding the journal of an attachment whose CNI `DEL` failed is
-/// not removed (that step fails): the journal is the only record a later
-/// `rustkube uninstall` can retry the `DEL` from (the IPAM lease, hostport
-/// rules and veth it frees).
+/// Once a CNI `DEL` failed (F-322 R3-1), what a later `rustkube uninstall`
+/// needs to retry it is kept (each such step fails, saying why):
+///
+/// * a tree holding that attachment's journal: the only record the `DEL`
+///   can be replayed from (the IPAM lease, hostport rules and veth it
+///   frees), next to the node's persisted CNI settings;
+/// * every discovery input ([`is_discovery_input`]): the unit files (they
+///   name the data root and the configured plugin dirs), `/etc/rustkube`
+///   (their env files, the server's config) and the binary with its
+///   aliases (the rerun runs it).
 pub fn execute(
     handles: &Handles,
     layout: &Layout,
     steps: &[Step],
     err: &mut dyn Write,
     quiet: bool,
+) -> Vec<Result<(), String>> {
+    execute_with(handles, layout, steps, err, quiet, &run_step)
+}
+
+/// [`execute`], each step run by `run` (tests stand in for the systemd,
+/// process and CNI `DEL` steps).
+pub fn execute_with(
+    handles: &Handles,
+    layout: &Layout,
+    steps: &[Step],
+    err: &mut dyn Write,
+    quiet: bool,
+    run: &dyn Fn(&Handles, &Layout, &Step) -> Result<(), String>,
 ) -> Vec<Result<(), String>> {
     crate::testhook::point("u5-plan-act");
     let (mut dropped, mut named): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
@@ -75,10 +94,7 @@ pub fn execute(
         }
         let r = match st {
             Step::CniDel(a) => {
-                let bin_dirs = layout.cni_search_path(&a.state_dir);
-                let r = handles
-                    .journal_now(&a.state_dir)
-                    .and_then(|dir| cni_del(&dir, a, &bin_dirs));
+                let r = run(handles, layout, st);
                 if r.is_err() {
                     failed_journals.push(a.state_dir.clone());
                 }
@@ -101,14 +117,39 @@ pub fn execute(
                      (a later `rustkube uninstall` retries it)"
                 ))
             }
-            _ => run_step(handles, layout, st),
+            _ if !failed_journals.is_empty() && is_discovery_input(layout, st) => Err(format!(
+                "kept: a CNI DEL failed, and a later `rustkube uninstall` needs this to retry \
+                 it ({} attachment(s))",
+                failed_journals.len()
+            )),
+            _ => run(handles, layout, st),
         };
         results.push(r);
     }
     results
 }
 
-fn run_step(handles: &Handles, layout: &Layout, st: &Step) -> Result<(), String> {
+/// `true` for a step that removes what a later `rustkube uninstall` reads
+/// to find a node's data root and plugin dirs, or runs: a unit file, the
+/// binary or an alias (every [`Step::RemoveFile`]), or `/etc/rustkube`
+/// (or an entry of it: the env files, the server's config).
+#[must_use]
+pub fn is_discovery_input(layout: &Layout, st: &Step) -> bool {
+    match st {
+        Step::RemoveFile(_) => true,
+        Step::RemoveTree(t) => {
+            let etc = &layout.etc_dir;
+            !etc.as_os_str().is_empty() && (t.starts_with(etc) || etc.starts_with(t))
+        }
+        _ => false,
+    }
+}
+
+/// Runs one step on this host, through `handles`.
+///
+/// # Errors
+/// What the step could not do.
+pub fn run_step(handles: &Handles, layout: &Layout, st: &Step) -> Result<(), String> {
     match st {
         Step::StopUnit(u) => systemctl(&["stop", u]),
         Step::DisableUnit(u) => systemctl(&["disable", "--quiet", u]),
@@ -284,13 +325,26 @@ fn cni_del(
         a.container_id.as_str(),
         a.ifname.as_str(),
     );
-    let entry = [
+    // Absent only when every record is confirmed absent; a record that
+    // cannot be read fails the step, so its root is kept (R3-5).
+    let mut entry = None;
+    for r in [
         journal.load_deleting(key.0, key.1, key.2),
         journal.load_committed(key.0, key.1, key.2),
         journal.load_pending(key.0, key.1, key.2),
-    ]
-    .into_iter()
-    .find_map(|r| r.ok().flatten());
+    ] {
+        match r {
+            Ok(Some(e)) => {
+                entry.get_or_insert(e);
+            }
+            Ok(None) => {}
+            Err(e) => {
+                return Err(format!(
+                    "CNI DEL: journal record not readable ({e}): kept, verify it and rerun"
+                ));
+            }
+        }
+    }
     let Some(entry) = entry else {
         // Already torn down (e.g. by the server's own shutdown).
         return Ok(());
