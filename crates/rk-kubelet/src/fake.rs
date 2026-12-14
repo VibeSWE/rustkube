@@ -1277,6 +1277,16 @@ impl ContainerScript {
     }
 }
 
+/// One scripted `list_containers(Some(pod_uid))` answer
+/// ([`FakeRuntime::script_container_listing`]).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ListingStep {
+    /// Fails at once.
+    Fail,
+    /// Stays pending this long (tokio time), then fails.
+    Pending(Duration),
+}
+
 /// One runtime operation (for ordering assertions).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct RuntimeOp {
@@ -1408,6 +1418,8 @@ struct RtState {
     /// Pods whose `list_containers(Some(uid))` keeps failing (see
     /// [`FakeRuntime::fail_container_listing_of`]).
     fail_listing_of: BTreeSet<String>,
+    /// Scripted answers of `list_containers(Some(pod_uid))`, per pod.
+    listing_script: HashMap<String, VecDeque<ListingStep>>,
     list_containers_failures: u32,
     arm_fail_list_containers_on_stop: HashMap<String, u32>,
     /// Like `RtPodRuntime`: `hostUsers: false` sandboxes are refused by
@@ -1608,6 +1620,7 @@ impl FakeRuntime {
                     fail_list_sandboxes: 0,
                     fail_list_containers: 0,
                     fail_listing_of: BTreeSet::new(),
+                    listing_script: HashMap::new(),
                     list_containers_failures: 0,
                     arm_fail_list_containers_on_stop: HashMap::new(),
                     reject_user_namespaces: false,
@@ -1894,6 +1907,64 @@ impl FakeRuntime {
     /// observation error).
     pub fn fail_list_sandboxes(&self, n: u32) {
         lock(&self.inner.state).fail_list_sandboxes = n;
+    }
+
+    /// `list_containers` decided at call time: an optional reply delay
+    /// ([`ListingStep::Pending`]) and the result.
+    fn list_containers_now(
+        &self,
+        pod_uid: Option<&str>,
+    ) -> (Option<Duration>, Result<Vec<ContainerInfo>>) {
+        let mut st = lock(&self.inner.state);
+        st.list_calls += 1;
+        let step = pod_uid
+            .and_then(|u| st.listing_script.get_mut(u))
+            .and_then(VecDeque::pop_front);
+        if let Some(step) = step {
+            st.list_containers_failures += 1;
+            let delay = match step {
+                ListingStep::Fail => None,
+                ListingStep::Pending(d) => Some(d),
+            };
+            return (
+                delay,
+                Err(err(ErrorKind::Runtime, "scripted list_containers failure")),
+            );
+        }
+        if pod_uid.is_some_and(|u| st.fail_listing_of.contains(u)) {
+            st.list_containers_failures += 1;
+            return (
+                None,
+                Err(err(
+                    ErrorKind::Runtime,
+                    "injected list_containers failure for this pod",
+                )),
+            );
+        }
+        if st.fail_list_containers > 0 {
+            st.fail_list_containers -= 1;
+            st.list_containers_failures += 1;
+            return (
+                None,
+                Err(err(ErrorKind::Runtime, "injected list_containers failure")),
+            );
+        }
+        let out = st
+            .containers
+            .values()
+            .filter(|c| pod_uid.is_none_or(|u| u == c.info.pod_uid))
+            .map(|c| c.info.clone())
+            .collect();
+        (None, Ok(out))
+    }
+
+    /// Answers the next `list_containers(Some(pod_uid))` calls with `steps`,
+    /// one per call, before any other listing fault applies; afterwards
+    /// listings are normal again.
+    pub fn script_container_listing(&self, pod_uid: &str, steps: &[ListingStep]) {
+        lock(&self.inner.state)
+            .listing_script
+            .insert(pod_uid.to_owned(), steps.iter().copied().collect());
     }
 
     /// While `fail` is set, `list_containers(Some(pod_uid))` fails (the
@@ -3274,33 +3345,13 @@ impl PodRuntime for FakeRuntime {
         &self,
         pod_uid: Option<&str>,
     ) -> impl Future<Output = Result<Vec<ContainerInfo>>> + Send {
-        let mut st = lock(&self.inner.state);
-        st.list_calls += 1;
-        if pod_uid.is_some_and(|u| st.fail_listing_of.contains(u)) {
-            st.list_containers_failures += 1;
-            drop(st);
-            return ready(Err(err(
-                ErrorKind::Runtime,
-                "injected list_containers failure for this pod",
-            )));
+        let (delay, out) = self.list_containers_now(pod_uid);
+        async move {
+            if let Some(d) = delay {
+                tokio::time::sleep(d).await;
+            }
+            out
         }
-        if st.fail_list_containers > 0 {
-            st.fail_list_containers -= 1;
-            st.list_containers_failures += 1;
-            drop(st);
-            return ready(Err(err(
-                ErrorKind::Runtime,
-                "injected list_containers failure",
-            )));
-        }
-        let out = st
-            .containers
-            .values()
-            .filter(|c| pod_uid.is_none_or(|u| u == c.info.pod_uid))
-            .map(|c| c.info.clone())
-            .collect();
-        drop(st);
-        ready(Ok(out))
     }
 
     fn exec_sync(
