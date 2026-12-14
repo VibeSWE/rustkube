@@ -297,11 +297,15 @@ fn time_ns(t: &Time) -> u64 {
 /// `StartContainer` failed.
 #[derive(Debug, PartialEq)]
 enum StartSeen {
-    /// Never started: safe to remove.
+    /// Never started: safe to remove, and the start is retried at the same
+    /// attempt. F340-R3-4: `rustkube-rt`'s definite never-launched result
+    /// (its launcher was never spawned) is this state.
     Created,
     /// Started after all (the reply was lost).
     Running,
-    /// It ran and exited: its record is kept.
+    /// It ran and exited, or may have (`rustkube-rt` synthesizes exit 128
+    /// once a launcher ran, whatever exit 128 alone would suggest): its
+    /// record is kept and the restart policy decides.
     Exited(Box<ContainerInfo>),
     /// Listing failed, state unknown, or no record: nothing is removed.
     Inconclusive,
