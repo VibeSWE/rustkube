@@ -1400,13 +1400,6 @@ api_kind!(PersistentVolume, rk_api_core::PersistentVolumeList, PERSISTENTVOLUMES
     }
 });
 
-/// `volume.beta.kubernetes.io/storage-class` (pre-`storageClassName` claims).
-const BETA_STORAGE_CLASS_ANNOTATION: &str = "volume.beta.kubernetes.io/storage-class";
-
-fn storage_request(m: Option<&BTreeMap<String, Quantity>>) -> Option<&Quantity> {
-    m.and_then(|m| m.get("storage"))
-}
-
 fn validate_non_negative_resources(
     list: Option<&BTreeMap<String, Quantity>>,
     path: &FieldPath,
@@ -1424,125 +1417,22 @@ fn validate_non_negative_resources(
     }
 }
 
-/// Validates a `PersistentVolumeClaim` on create: metadata plus non-negative
-/// `spec.resources.{requests,limits}` quantities.
+/// Validates a `PersistentVolumeClaim` on create (`ValidatePersistentVolumeClaim`).
 #[must_use]
 pub fn validate_pvc_create(pvc: &PersistentVolumeClaim) -> ErrorList {
-    let mut errs = validate_meta::<PersistentVolumeClaim>(&pvc.metadata);
-    let rp = FieldPath::new("spec").child("resources");
-    validate_non_negative_resources(
-        pvc.spec.resources.requests.as_ref(),
-        &rp.child("requests"),
-        &mut errs,
-    );
-    validate_non_negative_resources(
-        pvc.spec.resources.limits.as_ref(),
-        &rp.child("limits"),
-        &mut errs,
-    );
-    errs
+    rk_api_core::validation::validate_persistent_volume_claim(pvc)
 }
 
-/// `ValidatePersistentVolumeClaimUpdate`: the spec is immutable except a
-/// one-time `volumeName` bind, the beta storage-class annotation upgrade and,
-/// for bound claims, `resources.requests` (expansion) and
-/// `volumeAttributesClassName`; `resources.requests.storage` may only shrink
-/// while it stays above `status.capacity` (`RecoverVolumeExpansionFailure`,
-/// GA since v1.34).
+/// Validates a `PersistentVolumeClaim` on update (`ValidatePersistentVolumeClaimUpdate`).
 #[must_use]
 pub fn validate_pvc_update(new: &PersistentVolumeClaim, old: &PersistentVolumeClaim) -> ErrorList {
-    let mut errs =
-        validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
-    let rp = FieldPath::new("spec").child("resources");
-    validate_non_negative_resources(
-        new.spec.resources.requests.as_ref(),
-        &rp.child("requests"),
-        &mut errs,
-    );
-    validate_non_negative_resources(
-        new.spec.resources.limits.as_ref(),
-        &rp.child("limits"),
-        &mut errs,
-    );
-    let mut want = new.spec.clone();
-    if old.spec.volume_name.is_empty() {
-        want.volume_name.clone_from(&old.spec.volume_name);
-    }
-    let old_ann = old
-        .metadata
-        .annotations
-        .as_ref()
-        .and_then(|a| a.get(BETA_STORAGE_CLASS_ANNOTATION));
-    let new_ann = new
-        .metadata
-        .annotations
-        .as_ref()
-        .and_then(|a| a.get(BETA_STORAGE_CLASS_ANNOTATION));
-    let upgrade_from_annotation = old.spec.storage_class_name.is_none()
-        && old_ann.is_some()
-        && new_ann == old_ann
-        && new.spec.storage_class_name.as_ref() == old_ann;
-    // `validateStorageClassUpgradeFromNil` (RetroactiveDefaultStorageClass,
-    // GA): a claim created without a class and without the beta annotation
-    // may get `storageClassName` assigned once; it is immutable afterwards.
-    let upgrade_from_nil = old.spec.storage_class_name.is_none() && old_ann.is_none();
-    if upgrade_from_annotation || upgrade_from_nil {
-        // The one-time assignment is only granted to a valid class name
-        // (`ValidatePersistentVolumeClaimSpec` → `ValidateClassName`); it is
-        // validated before being cleared for the immutability comparison.
-        if let Some(sc) = new
-            .spec
-            .storage_class_name
-            .as_deref()
-            .filter(|s| !s.is_empty())
-        {
-            let path = FieldPath::new("spec").child("storageClassName");
-            for msg in name_is_dns_subdomain(sc, false) {
-                errs.push(FieldError::invalid(&path, sc, msg));
-            }
-        }
-        want.storage_class_name = None;
-    }
-    if new.status.phase == "Bound" {
-        if let (Some(reqs), Some(old_req)) = (
-            want.resources.requests.as_mut(),
-            storage_request(old.spec.resources.requests.as_ref()),
-        ) {
-            reqs.insert("storage".to_owned(), old_req.clone());
-        }
-        want.volume_attributes_class_name
-            .clone_from(&old.spec.volume_attributes_class_name);
-    }
-    if want != old.spec {
-        errs.push(FieldError::forbidden(
-            &FieldPath::new("spec"),
-            "spec is immutable after creation except resources.requests and volumeAttributesClassName for bound claims",
-        ));
-    }
-    let new_size = storage_request(new.spec.resources.requests.as_ref());
-    let old_size = storage_request(old.spec.resources.requests.as_ref());
-    if let (Some(n), Some(o)) = (new_size, old_size) {
-        if n.cmp(o).is_lt() {
-            let cap = storage_request(old.status.capacity.as_ref());
-            if cap.is_none_or(|c| !n.cmp(c).is_gt()) {
-                errs.push(FieldError::forbidden(
-                    &FieldPath::new("spec")
-                        .child("resources")
-                        .child("requests")
-                        .child("storage"),
-                    "field can not be less than status.capacity",
-                ));
-            }
-        }
-    }
-    errs
+    rk_api_core::validation::validate_persistent_volume_claim_update(new, old)
 }
 
 api_kind!(PersistentVolumeClaim, rk_api_core::PersistentVolumeClaimList, PERSISTENTVOLUMECLAIMS {
     defaults!(rk_api_core::defaults::apply_defaults_persistent_volume_claim);
     printer_table!();
     admission_variant!(PersistentVolumeClaim);
-    status_kind!();
 
     /// `persistentvolumeclaimStatusStrategy`: `spec` is reset; metadata stays writable.
     const STATUS_RESET: Option<&'static [&'static [&'static str]]> = Some(&[&["spec"]]);
@@ -1577,6 +1467,16 @@ api_kind!(PersistentVolumeClaim, rk_api_core::PersistentVolumeClaimList, PERSIST
             phase: "Pending".to_owned(),
             ..Default::default()
         };
+        rk_api_core::validation::prepare_pvc_spec_for_create(&mut self.spec);
+    }
+
+    fn prepare_for_update(&mut self, old: &Self) {
+        self.status.clone_from(&old.status);
+        rk_api_core::validation::prepare_pvc_spec_for_update(&mut self.spec, &old.spec);
+    }
+
+    fn adopt_status(&mut self, new: &Self) {
+        self.status.clone_from(&new.status);
     }
 });
 
@@ -2478,31 +2378,34 @@ api_kind!(ControllerRevision, rk_api_apps::ControllerRevisionList, CONTROLLERREV
 const CSR_APPROVED: &str = "Approved";
 const CSR_DENIED: &str = "Denied";
 const CSR_FAILED: &str = "Failed";
-/// Every upstream `KeyUsage` value (`k8s.io/api/certificates/v1`).
+/// `certificates.LegacyUnknownSignerName`.
+const CSR_LEGACY_UNKNOWN_SIGNER: &str = "kubernetes.io/legacy-unknown";
+/// Every upstream `KeyUsage` value (`k8s.io/api/certificates/v1`), sorted
+/// alphabetically to match `allValidUsages.List()`.
 const CSR_KEY_USAGES: &[&str] = &[
-    "signing",
-    "digital signature",
-    "content commitment",
-    "key encipherment",
-    "key agreement",
-    "data encipherment",
-    "cert sign",
-    "crl sign",
-    "encipher only",
-    "decipher only",
     "any",
-    "server auth",
+    "cert sign",
     "client auth",
     "code signing",
+    "content commitment",
+    "crl sign",
+    "data encipherment",
+    "decipher only",
+    "digital signature",
     "email protection",
-    "s/mime",
+    "encipher only",
     "ipsec end system",
     "ipsec tunnel",
     "ipsec user",
-    "timestamping",
-    "ocsp signing",
+    "key agreement",
+    "key encipherment",
     "microsoft sgc",
     "netscape sgc",
+    "ocsp signing",
+    "s/mime",
+    "server auth",
+    "signing",
+    "timestamping",
 ];
 
 fn csr_conditions_of<'a>(
@@ -2582,9 +2485,83 @@ fn populate_csr_condition_timestamps(
     }
 }
 
+/// Upstream `certificateValidationOptions`
+/// (`pkg/apis/certificates/validation/validation.go:61-91`).
+#[derive(Clone, Copy, Debug, Default)]
+struct CsrValidationOptions {
+    allow_both_approved_and_denied: bool,
+    allow_legacy_signer_name: bool,
+    allow_duplicate_condition_types: bool,
+    allow_empty_condition_type: bool,
+    allow_arbitrary_certificate: bool,
+    allow_unknown_usages: bool,
+    allow_duplicate_usages: bool,
+}
+
+/// Upstream `getValidationOptions(newCSR, oldCSR)`
+/// (`pkg/apis/certificates/validation/validation.go:353-475`).
+fn csr_validation_options(
+    new: &CertificateSigningRequest,
+    old: Option<&CertificateSigningRequest>,
+) -> CsrValidationOptions {
+    let Some(old) = old else {
+        return CsrValidationOptions::default();
+    };
+    let mut approved = false;
+    let mut denied = false;
+    let mut seen_conds: Vec<&str> = Vec::new();
+    let mut dup_cond = false;
+    let mut empty_cond = false;
+    for c in &old.status.conditions {
+        if c.type_.is_empty() {
+            empty_cond = true;
+        }
+        if c.type_ == CSR_APPROVED {
+            approved = true;
+        } else if c.type_ == CSR_DENIED {
+            denied = true;
+        }
+        if seen_conds.contains(&c.type_.as_str()) {
+            dup_cond = true;
+        } else {
+            seen_conds.push(c.type_.as_str());
+        }
+    }
+    let mut seen_usages: Vec<&str> = Vec::new();
+    let mut dup_usage = false;
+    let mut unknown_usage = false;
+    for u in &old.spec.usages {
+        if !CSR_KEY_USAGES.contains(&u.as_str()) {
+            unknown_usage = true;
+        }
+        if seen_usages.contains(&u.as_str()) {
+            dup_usage = true;
+        } else {
+            seen_usages.push(u.as_str());
+        }
+    }
+    let new_cert = new.status.certificate.as_deref().unwrap_or(&[]);
+    let old_cert = old.status.certificate.as_deref().unwrap_or(&[]);
+    let allow_arbitrary_certificate = new_cert == old_cert
+        || (!old_cert.is_empty() && rk_authn::validate_certificate_pem(old_cert).is_err());
+
+    CsrValidationOptions {
+        allow_both_approved_and_denied: approved && denied,
+        allow_legacy_signer_name: old.spec.signer_name == CSR_LEGACY_UNKNOWN_SIGNER,
+        allow_duplicate_condition_types: dup_cond,
+        allow_empty_condition_type: empty_cond,
+        allow_arbitrary_certificate,
+        allow_unknown_usages: unknown_usage,
+        allow_duplicate_usages: dup_usage,
+    }
+}
+
 /// Upstream `validateConditions` (`pkg/apis/certificates/validation/validation.go:228-278`):
 /// status checks shared by create, main update, `/status` and `/approval`.
-fn validate_csr_conditions(csr: &CertificateSigningRequest) -> ErrorList {
+fn validate_csr_conditions(
+    csr: &CertificateSigningRequest,
+    opts: CsrValidationOptions,
+) -> ErrorList {
     let mut errs = ErrorList::default();
     let path = FieldPath::new("status").child("conditions");
     let mut seen: Vec<&str> = Vec::new();
@@ -2592,7 +2569,7 @@ fn validate_csr_conditions(csr: &CertificateSigningRequest) -> ErrorList {
     let mut has_denied = false;
     for (i, c) in csr.status.conditions.iter().enumerate() {
         let p = path.index(i);
-        if c.type_.is_empty() {
+        if !opts.allow_empty_condition_type && c.type_.is_empty() {
             errs.push(FieldError::required(&p.child("type"), ""));
         }
         let is_true_only = matches!(c.type_.as_str(), CSR_APPROVED | CSR_DENIED | CSR_FAILED);
@@ -2613,40 +2590,48 @@ fn validate_csr_conditions(csr: &CertificateSigningRequest) -> ErrorList {
                 &["False", "True", "Unknown"],
             ));
         }
-        match c.type_.as_str() {
-            CSR_APPROVED => {
-                has_approved = true;
-                if has_denied {
-                    errs.push(FieldError::invalid(
-                        &path,
-                        c.type_.as_str(),
-                        "Approved and Denied conditions are mutually exclusive",
-                    ));
+        if !opts.allow_both_approved_and_denied {
+            match c.type_.as_str() {
+                CSR_APPROVED => {
+                    has_approved = true;
+                    if has_denied {
+                        errs.push(FieldError::invalid(
+                            &path,
+                            c.type_.as_str(),
+                            "Approved and Denied conditions are mutually exclusive",
+                        ));
+                    }
                 }
-            }
-            CSR_DENIED => {
-                has_denied = true;
-                if has_approved {
-                    errs.push(FieldError::invalid(
-                        &path,
-                        c.type_.as_str(),
-                        "Approved and Denied conditions are mutually exclusive",
-                    ));
+                CSR_DENIED => {
+                    has_denied = true;
+                    if has_approved {
+                        errs.push(FieldError::invalid(
+                            &path,
+                            c.type_.as_str(),
+                            "Approved and Denied conditions are mutually exclusive",
+                        ));
+                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
-        if seen.contains(&c.type_.as_str()) {
-            errs.push(FieldError::duplicate(&p.child("type"), c.type_.as_str()));
-        } else {
-            seen.push(c.type_.as_str());
+        if !opts.allow_duplicate_condition_types {
+            if seen.contains(&c.type_.as_str()) {
+                errs.push(FieldError::duplicate(&p.child("type"), c.type_.as_str()));
+            } else {
+                seen.push(c.type_.as_str());
+            }
         }
     }
     errs
 }
 
-/// Upstream `ValidateCertificateSigningRequestCreate`.
-fn validate_csr(csr: &CertificateSigningRequest) -> ErrorList {
+/// Upstream `validateCertificateSigningRequest`
+/// (`pkg/apis/certificates/validation/validation.go:181-226`).
+fn validate_csr_with_options(
+    csr: &CertificateSigningRequest,
+    opts: CsrValidationOptions,
+) -> ErrorList {
     let mut errs = validate_meta::<CertificateSigningRequest>(&csr.metadata);
     let spec = FieldPath::new("spec");
     match csr.spec.request.as_deref() {
@@ -2663,57 +2648,90 @@ fn validate_csr(csr: &CertificateSigningRequest) -> ErrorList {
             }
         }
     }
-    let signer = csr.spec.signer_name.as_str();
-    if signer.is_empty() {
-        errs.push(FieldError::required(&spec.child("signerName"), ""));
-    } else if signer
-        .split_once('/')
-        .is_none_or(|(domain, path)| domain.is_empty() || path.is_empty() || !domain.contains('.'))
-    {
-        errs.push(FieldError::invalid(
-            &spec.child("signerName"),
-            signer,
-            "must be a fully qualified domain and path of the form 'example.com/signer-name'",
-        ));
-    }
     if csr.spec.usages.is_empty() {
         errs.push(FieldError::required(&spec.child("usages"), ""));
     }
-    for (i, u) in csr.spec.usages.iter().enumerate() {
-        if !CSR_KEY_USAGES.contains(&u.as_str()) {
-            errs.push(FieldError::not_supported(
-                &spec.child("usages").index(i),
-                u.as_str(),
-                CSR_KEY_USAGES,
-            ));
+    if !opts.allow_unknown_usages {
+        for (i, u) in csr.spec.usages.iter().enumerate() {
+            if !CSR_KEY_USAGES.contains(&u.as_str()) {
+                errs.push(FieldError::not_supported(
+                    &spec.child("usages").index(i),
+                    u.as_str(),
+                    CSR_KEY_USAGES,
+                ));
+            }
         }
+    }
+    if !opts.allow_duplicate_usages {
+        let mut seen: Vec<&str> = Vec::new();
+        for (i, u) in csr.spec.usages.iter().enumerate() {
+            if seen.contains(&u.as_str()) {
+                errs.push(FieldError::duplicate(
+                    &spec.child("usages").index(i),
+                    u.as_str(),
+                ));
+            } else {
+                seen.push(u.as_str());
+            }
+        }
+    }
+    let signer = csr.spec.signer_name.as_str();
+    let signer_path = spec.child("signerName");
+    if !opts.allow_legacy_signer_name && signer == CSR_LEGACY_UNKNOWN_SIGNER {
+        errs.push(FieldError::invalid(
+            &signer_path,
+            signer,
+            "the legacy signerName is not allowed via this API version",
+        ));
+    } else {
+        errs.append(rk_api_core::validation::validate_signer_name(
+            signer,
+            &signer_path,
+        ));
     }
     if let Some(secs) = csr.spec.expiration_seconds {
         if secs < 600 {
             errs.push(FieldError::invalid(
                 &spec.child("expirationSeconds"),
-                secs.to_string(),
+                i64::from(secs),
                 "may not specify a duration less than 600 seconds (10 minutes)",
             ));
         }
     }
-    errs.append(validate_csr_conditions(csr));
+    errs.append(validate_csr_conditions(csr, opts));
+    if !opts.allow_arbitrary_certificate {
+        if let Some(cert_bytes) = csr.status.certificate.as_deref().filter(|b| !b.is_empty()) {
+            if let Err(msg) = rk_authn::validate_certificate_pem(cert_bytes) {
+                errs.push(FieldError::invalid(
+                    &FieldPath::new("status").child("certificate"),
+                    "<certificate data>",
+                    msg,
+                ));
+            }
+        }
+    }
     errs
 }
 
+/// Upstream `ValidateCertificateSigningRequestCreate`.
+fn validate_csr(csr: &CertificateSigningRequest) -> ErrorList {
+    validate_csr_with_options(csr, csr_validation_options(csr, None))
+}
+
 /// Upstream `validateCertificateSigningRequestUpdate`
-/// (`pkg/apis/certificates/validation/validation.go:280-336`): object metadata
-/// and metadata update rules, valid conditions, non-removable `Approved` /
-/// `Denied` / `Failed` conditions, subresource-gated approval & certificate
-/// updates, and immutable certificate once issued.
+/// (`pkg/apis/certificates/validation/validation.go:280-336`): full CSR
+/// validation (including `status.certificate` PEM/X.509 parsing when changed),
+/// metadata update rules, non-removable `Approved` / `Denied` / `Failed`
+/// conditions, subresource-gated approval & certificate updates, and immutable
+/// certificate once issued.
 fn validate_csr_update(
     new: &CertificateSigningRequest,
     old: &CertificateSigningRequest,
     allow_setting_approval_conditions: bool,
     allow_setting_certificate: bool,
 ) -> ErrorList {
-    let mut errs = validate_meta::<CertificateSigningRequest>(&new.metadata);
-    errs.append(validate_csr_conditions(new));
+    let opts = csr_validation_options(new, Some(old));
+    let mut errs = validate_csr_with_options(new, opts);
     let meta_errs =
         validate_object_meta_update(&new.metadata, &old.metadata, &FieldPath::new("metadata"));
     let cond_path = FieldPath::new("status").child("conditions");
@@ -2744,19 +2762,16 @@ fn validate_csr_update(
             }
         }
     }
-    if new.status.certificate != old.status.certificate {
+    let new_cert = new.status.certificate.as_deref().unwrap_or(&[]);
+    let old_cert = old.status.certificate.as_deref().unwrap_or(&[]);
+    if new_cert != old_cert {
         let cert_path = FieldPath::new("status").child("certificate");
         if !allow_setting_certificate {
             errs.push(FieldError::forbidden(
                 &cert_path,
                 "updates may not set certificate content",
             ));
-        } else if old
-            .status
-            .certificate
-            .as_deref()
-            .is_some_and(|c| !c.is_empty())
-        {
+        } else if !old_cert.is_empty() {
             errs.push(FieldError::forbidden(
                 &cert_path,
                 "updates may not modify existing certificate content",

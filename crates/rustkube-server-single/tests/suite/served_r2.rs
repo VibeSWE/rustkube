@@ -1725,3 +1725,309 @@ async fn f157_reserved_node_config_rejects_an_ordinary_collection_create() {
 
     handle.shutdown().await.unwrap();
 }
+
+/// V1-pvc-validation: shipped-server parity with upstream v1.37.3
+/// `ValidatePersistentVolumeClaim` / `ValidatePersistentVolumeClaimSpec` /
+/// `ValidatePersistentVolumeClaimUpdate`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn v1_pvc_validation_parity_through_shipped_server() {
+    let dir = TempDir::new().unwrap();
+    let cfg = durable_cfg(dir.path(), "v1-pvc-val");
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let admin = Https::admin(&handle);
+    let pvcs = "/api/v1/namespaces/default/persistentvolumeclaims";
+
+    // 1. Bogus accessModes returns 422 Invalid with exact spec.accessModes cause.
+    let bad_mode = admin
+        .post(
+            pvcs,
+            &json!({
+                "apiVersion": "v1",
+                "kind": "PersistentVolumeClaim",
+                "metadata": {"name": "badpvc-mode"},
+                "spec": {
+                    "accessModes": ["Bogus"],
+                    "resources": {"requests": {"storage": "1Gi"}},
+                },
+            }),
+        )
+        .await;
+    assert_eq!(bad_mode.code, 422, "{}", bad_mode.text);
+    assert_eq!(bad_mode.json["reason"], "Invalid", "{}", bad_mode.text);
+    let causes = bad_mode.json["details"]["causes"].as_array().unwrap();
+    assert!(
+        causes
+            .iter()
+            .any(|c| c["field"] == "spec.accessModes" && c["reason"] == "FieldValueNotSupported"),
+        "{}",
+        bad_mode.text
+    );
+
+    // 2. Missing accessModes and missing storage request return 422 Invalid with both causes.
+    let empty_spec = admin
+        .post(
+            pvcs,
+            &json!({
+                "apiVersion": "v1",
+                "kind": "PersistentVolumeClaim",
+                "metadata": {"name": "badpvc-empty"},
+                "spec": {},
+            }),
+        )
+        .await;
+    assert_eq!(empty_spec.code, 422, "{}", empty_spec.text);
+    assert_eq!(empty_spec.json["reason"], "Invalid", "{}", empty_spec.text);
+    let causes = empty_spec.json["details"]["causes"].as_array().unwrap();
+    assert!(
+        causes
+            .iter()
+            .any(|c| c["field"] == "spec.accessModes" && c["reason"] == "FieldValueRequired"),
+        "{}",
+        empty_spec.text
+    );
+    assert!(
+        causes.iter().any(|c| c["field"] == "spec.resources[storage]"
+            && c["reason"] == "FieldValueRequired"),
+        "{}",
+        empty_spec.text
+    );
+
+    // 3. Mismatched dataSource and dataSourceRef return 422 Invalid.
+    let mismatch_ds = admin
+        .post(
+            pvcs,
+            &json!({
+                "apiVersion": "v1",
+                "kind": "PersistentVolumeClaim",
+                "metadata": {"name": "badpvc-ds"},
+                "spec": {
+                    "accessModes": ["ReadWriteOnce"],
+                    "resources": {"requests": {"storage": "1Gi"}},
+                    "dataSource": {"kind": "PersistentVolumeClaim", "name": "src-a"},
+                    "dataSourceRef": {"kind": "PersistentVolumeClaim", "name": "src-b"},
+                },
+            }),
+        )
+        .await;
+    assert_eq!(mismatch_ds.code, 422, "{}", mismatch_ds.text);
+    assert_eq!(
+        mismatch_ds.json["reason"], "Invalid",
+        "{}",
+        mismatch_ds.text
+    );
+    assert!(
+        mismatch_ds.message().contains("must match dataSourceRef"),
+        "{}",
+        mismatch_ds.text
+    );
+
+    // 4. Valid PVC with beta storage-class annotation: changing annotation is rejected,
+    //    upgrading to matching spec.storageClassName (even dropping annotation) succeeds.
+    let mut valid = admin
+        .post(
+            pvcs,
+            &json!({
+                "apiVersion": "v1",
+                "kind": "PersistentVolumeClaim",
+                "metadata": {
+                    "name": "goodpvc",
+                    "annotations": {"volume.beta.kubernetes.io/storage-class": "gold"},
+                },
+                "spec": {
+                    "accessModes": ["ReadWriteOnce"],
+                    "resources": {"requests": {"storage": "1Gi"}},
+                },
+            }),
+        )
+        .await
+        .expect(201)
+        .json;
+    let mut bad_ann = valid.clone();
+    bad_ann["metadata"]["annotations"]["volume.beta.kubernetes.io/storage-class"] = json!("silver");
+    let r = admin.put(&format!("{pvcs}/goodpvc"), &bad_ann).await;
+    assert_eq!(r.code, 422, "{}", r.text);
+    assert_eq!(r.json["reason"], "Invalid", "{}", r.text);
+
+    valid["metadata"]["annotations"]
+        .as_object_mut()
+        .unwrap()
+        .remove("volume.beta.kubernetes.io/storage-class");
+    valid["spec"]["storageClassName"] = json!("gold");
+    let upgraded = admin
+        .put(&format!("{pvcs}/goodpvc"), &valid)
+        .await
+        .expect(200)
+        .json;
+    assert_eq!(upgraded["spec"]["storageClassName"], "gold");
+
+    handle.shutdown().await.unwrap();
+}
+
+/// N2-csr-certificate: shipped-server parity with upstream v1.37.3
+/// `validateCertificate` on `PUT .../certificatesigningrequests/<name>/status`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn n2_csr_certificate_validation_parity_through_shipped_server() {
+    let dir = TempDir::new().unwrap();
+    let cfg = durable_cfg(dir.path(), "n2-csr-cert");
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let admin = Https::admin(&handle);
+    let csrs = "/apis/certificates.k8s.io/v1/certificatesigningrequests";
+
+    let csr_gen = rk_authn::generate_node_client_csr("n2-node").unwrap();
+    let req_b64 = base64_std(csr_gen.csr_pem.as_bytes());
+    let created = admin
+        .post(
+            csrs,
+            &json!({
+                "apiVersion": "certificates.k8s.io/v1",
+                "kind": "CertificateSigningRequest",
+                "metadata": {"name": "n2-cert-test"},
+                "spec": {
+                    "request": req_b64,
+                    "signerName": "example.com/signer",
+                    "usages": ["client auth"],
+                },
+            }),
+        )
+        .await
+        .expect(201)
+        .json;
+
+    let mut approved = created.clone();
+    approved["status"] = json!({
+        "conditions": [{"type": "Approved", "status": "True", "reason": "Test"}],
+    });
+    let approved = admin
+        .put(&format!("{csrs}/n2-cert-test/approval"), &approved)
+        .await
+        .expect(200)
+        .json;
+
+    // Malformed PEM certificate (truncated DER `MIIB`, exact regression case).
+    let bad_pem = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+    let bad_cert_b64 = base64_std(bad_pem.as_bytes());
+    let mut bad_status = approved.clone();
+    bad_status["status"]["certificate"] = json!(bad_cert_b64);
+    let r = admin
+        .put(&format!("{csrs}/n2-cert-test/status"), &bad_status)
+        .await;
+    assert_eq!(r.code, 422, "{}", r.text);
+    assert_eq!(r.json["reason"], "Invalid", "{}", r.text);
+    let causes = r.json["details"]["causes"].as_array().unwrap();
+    assert!(
+        causes
+            .iter()
+            .any(|c| c["field"] == "status.certificate" && c["reason"] == "FieldValueInvalid"),
+        "{}",
+        r.text
+    );
+    assert!(r.message().contains("<certificate data>"), "{}", r.text);
+
+    // Ensure malformed certificate was NOT persisted.
+    let current = admin
+        .get(&format!("{csrs}/n2-cert-test"))
+        .await
+        .expect(200)
+        .json;
+    assert!(
+        current["status"]["certificate"]
+            .as_str()
+            .is_none_or(str::is_empty),
+        "{current}"
+    );
+
+    // Valid PEM X.509 certificate succeeds.
+    let ca = rk_authn::ClusterCa::generate(
+        &rk_authn::CaBootstrapConfig::default(),
+        &rk_authn::SystemClock,
+    )
+    .unwrap();
+    let signed = ca
+        .sign_public_key(
+            &rk_authn::LeafCertSpec::client("n2-node", vec![]),
+            &csr_gen.public_key,
+            &rk_authn::SystemClock,
+        )
+        .unwrap();
+    let good_b64 = base64_std(signed.cert_pem.as_bytes());
+    let mut good_status = current;
+    good_status["status"]["certificate"] = json!(good_b64);
+    let ok = admin
+        .put(&format!("{csrs}/n2-cert-test/status"), &good_status)
+        .await
+        .expect(200)
+        .json;
+    assert_eq!(ok["status"]["certificate"], good_b64);
+
+    handle.shutdown().await.unwrap();
+}
+
+/// N3-csr-signer: shipped-server parity with upstream v1.37.3
+/// `ValidateSignerName` on `POST .../certificatesigningrequests`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn n3_csr_signer_validation_parity_through_shipped_server() {
+    let dir = TempDir::new().unwrap();
+    let cfg = durable_cfg(dir.path(), "n3-csr-signer");
+    let handle = SingleNodeServer::start(cfg).await.unwrap();
+    let admin = Https::admin(&handle);
+    let csrs = "/apis/certificates.k8s.io/v1/certificatesigningrequests";
+
+    let csr_gen = rk_authn::generate_node_client_csr("n3-node").unwrap();
+    let req_b64 = base64_std(csr_gen.csr_pem.as_bytes());
+
+    for (name, signer, want_substr) in [
+        (
+            "bad-upper",
+            "Example.COM/foo",
+            r#"validating label "Example""#,
+        ),
+        (
+            "bad-single-seg",
+            "localhost/foo",
+            "should be a domain with at least two segments separated by dots",
+        ),
+        (
+            "bad-extra-slash",
+            "example.com/a/b",
+            "must be a fully qualified domain and path",
+        ),
+        (
+            "bad-legacy",
+            "kubernetes.io/legacy-unknown",
+            "the legacy signerName is not allowed via this API version",
+        ),
+    ] {
+        let r = admin
+            .post(
+                csrs,
+                &json!({
+                    "apiVersion": "certificates.k8s.io/v1",
+                    "kind": "CertificateSigningRequest",
+                    "metadata": {"name": name},
+                    "spec": {
+                        "request": req_b64,
+                        "signerName": signer,
+                        "usages": ["client auth"],
+                    },
+                }),
+            )
+            .await;
+        assert_eq!(r.code, 422, "{name} ({signer}): {}", r.text);
+        assert_eq!(r.json["reason"], "Invalid", "{name} ({signer}): {}", r.text);
+        let causes = r.json["details"]["causes"].as_array().unwrap();
+        assert!(
+            causes
+                .iter()
+                .any(|c| c["field"] == "spec.signerName" && c["reason"] == "FieldValueInvalid"),
+            "{name} ({signer}): {}",
+            r.text
+        );
+        assert!(
+            r.message().contains(want_substr),
+            "{name} ({signer}): expected `{want_substr}` in {}",
+            r.text
+        );
+    }
+
+    handle.shutdown().await.unwrap();
+}
