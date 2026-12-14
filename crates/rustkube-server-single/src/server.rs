@@ -4674,6 +4674,19 @@ fn node_lifecycle_config(
     nl.unseeded_nodes = vec![config.node_name.clone()];
     nl
 }
+/// Opens the kubelet's durable checkpoint directory: allocations, actuated
+/// resources, user-namespace ranges and container history (F-340) survive
+/// a kubelet restart (containers keep running in the runtime). A real
+/// runtime (rt, CRI) never runs on volatile history: failing to open it
+/// fails startup.
+fn open_kubelet_checkpoints(kcfg: &mut KubeletConfig) -> Result<(), ServerError> {
+    let checkpoints =
+        rk_kubelet::checkpoint::CheckpointDir::open(&kcfg.root_dir.join("checkpoints"))
+            .map_err(|e| err_kubelet(format!("open kubelet checkpoint directory: {e}")))?;
+    kcfg.checkpoints = Some(Arc::new(checkpoints));
+    Ok(())
+}
+
 fn build_kubelet_config(config: &ServerConfig, kubelet_port: Option<u16>) -> KubeletConfig {
     let mut kcfg = KubeletConfig::new(&config.node_name);
     kcfg.internal_ips = vec![config.node_ip.to_string()];
@@ -4810,12 +4823,7 @@ where
     S::Watch: 'static,
 {
     let log_root = kcfg.log_root.clone();
-    // Allocations, actuated resources and user-namespace ranges
-    // survive a kubelet restart (containers keep running under rt).
-    let checkpoints =
-        rk_kubelet::checkpoint::CheckpointDir::open(&kcfg.root_dir.join("checkpoints"))
-            .map_err(|e| err_kubelet(format!("open kubelet checkpoint directory: {e}")))?;
-    kcfg.checkpoints = Some(Arc::new(checkpoints));
+    open_kubelet_checkpoints(&mut kcfg)?;
     kcfg.device_plugins = config
         .device_plugin_dir
         .clone()
@@ -5178,6 +5186,9 @@ where
             socket,
             staging_root,
         } => {
+            // F-340 (R2-11): the CRI kubelet keeps its container history
+            // durably too; never the in-memory store.
+            open_kubelet_checkpoints(&mut kcfg)?;
             // Opt-in CRI backend: every pod's non-private volumes pass the
             // `CriPodRuntime` staging gate (runtime-view inode proof) before
             // `CreateContainer`.
