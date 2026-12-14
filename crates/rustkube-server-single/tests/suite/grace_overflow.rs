@@ -336,15 +336,16 @@ fn delete_body(grace: i64) -> &'static [u8] {
     Box::leak(s.into_bytes().into_boxed_slice())
 }
 
-/// F-332 (R4-3): an rc16 pending deletion — `deletionTimestamp = start +
-/// grace` in saturating seconds, with a grace whose nanoseconds overflow
-/// `i64`, held by a finalizer, bound to a node that never shows up — written
-/// raw to the durable store, survives a restart (WAL replay). A re-DELETE
-/// recovers its start from the rc16 deadline (`start + 600`, where the
-/// Go-wrapped start is ~584 years off and an unknown start would give
-/// `now + 600`); a DELETE 5 then shortens to now (`start + 5` is past, Go's
-/// `grace = 1`); a force gives `(now, 0)`; every JSON GET after a
-/// `DELETE` decodes; and a
+/// F-332 (R4-3, R5-3): an rc16 pending deletion — `deletionTimestamp =
+/// start + grace` in saturating seconds (a five-digit year), with a grace
+/// whose nanoseconds overflow `i64`, held by a finalizer, bound to a node
+/// that never shows up — written raw to the durable store, survives a
+/// restart (WAL replay) and is served Go-shaped from the first read: the
+/// JSON GET before any write decodes as `(start + 4852094820, 300e9)`, the
+/// record Go writes for that start (`300e9 s` wraps to `+4852094820.647 s`).
+/// A re-DELETE then shortens it like Go's record (`start - 0.647 + 600`:
+/// `start + 599`); a DELETE 5 shortens to now (`start + 5` is past, Go's
+/// `grace = 1`); a force gives `(now, 0)`; every JSON GET decodes; and a
 /// finalizer-removing merge patch deletes it.
 ///
 /// (The re-DELETE uses 600 s rather than 5 s because the restart takes
@@ -391,14 +392,10 @@ async fn rc16_pending_deletion_replays_and_stays_readable() {
         .expect("restart replays the rc16 record");
     assert_ready(&handle, "after restart").await;
     let path = "/api/v1/namespaces/default/pods/rc16";
-    // The replayed rc16 record itself is served as stored (its legacy
-    // deadline is a five-digit year: legacy data, not decoded here); every
-    // value the server writes from here on must decode.
-    let (code, body) = admin_request(&handle, "GET", path, "application/json", b"").await;
-    assert_eq!(code, 200, "GET replayed rc16 record: {body}");
-    assert!(
-        body.contains("\"deletionGracePeriodSeconds\":300000000000"),
-        "replayed rc16 record: {body}"
+    assert_eq!(
+        stamp_of(&handle, "rc16", "before re-DELETE").await,
+        (start + 4_852_094_820, G),
+        "replayed rc16 record, read Go-shaped"
     );
 
     let (code, body) = admin_request(
@@ -412,8 +409,8 @@ async fn rc16_pending_deletion_replays_and_stays_readable() {
     assert_eq!(code, 200, "re-DELETE 600: {body}");
     assert_eq!(
         stamp_of(&handle, "rc16", "re-DELETE 600").await,
-        (start + 600, 600),
-        "start recovered from the rc16 deadline"
+        (start + 599, 600),
+        "shortened like Go's record for the same start"
     );
 
     let before = unix_now();

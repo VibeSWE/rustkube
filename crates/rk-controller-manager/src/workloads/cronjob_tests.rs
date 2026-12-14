@@ -779,10 +779,13 @@ fn test_most_recent_schedule_time() {
     }
 }
 
-/// F-332 (R3-2): with a fixed clock, a `lastScheduleTime` at either `i64`
-/// extreme (protobuf carries any) is an error for `@every` and specs alike,
-/// never an overflow; a year-0001 one completes in a bounded walk, with Go's
-/// `Missed` label (its elapsed time saturates at `maxDuration`).
+/// F-332 (R3-2, R5-2): with a fixed clock, a `lastScheduleTime` at either
+/// `i64` extreme (protobuf carries any) is an error for `@every` and specs
+/// alike, never an overflow. A year-0001 one is a walk Go never finishes:
+/// `@every 1s` from `potentialEarliest` (~292 years back: Go's elapsed time
+/// saturates at `maxDuration`) is billions of `Next` calls, and `0 0 29 2 *`
+/// cycles forever through robfig's zero time at the non-leap year 300; both
+/// stop at the step bound with the walk error, in bounded work.
 #[test]
 fn f332_extreme_last_schedule_times_are_bounded() {
     const NOW: i64 = 1_767_225_600; // 2026-01-01T00:00:00Z
@@ -801,17 +804,13 @@ fn f332_extreme_last_schedule_times_are_bounded() {
             assert_eq!(run(spec, last), Err(TOO_CLOSE), "{spec} {last}");
         }
     }
-    assert_eq!(
-        run("@every 1s", YEAR_0001),
-        Ok((Wall::secs(YEAR_0001), Some(NOW), Missed::Many))
-    );
-    // Feb 29 only: every four years from 0004-02-29. Go counts
-    // 9_223_372_036 s / 1461 days + 1 = 74 missed (Few); the exact count
-    // would be 506.
-    assert_eq!(
-        run("0 0 29 2 *", YEAR_0001),
-        Ok((Wall::secs(YEAR_0001), Some(1_709_164_800), Missed::Few))
-    );
+    for spec in ["@every 1s", "0 0 29 2 *"] {
+        assert_eq!(
+            run(spec, YEAR_0001),
+            Err("too many schedule times to walk to the most recent one"),
+            "{spec}"
+        );
+    }
 }
 
 /// F-332 (R4-1): a dense, valid seasonal schedule resumed after a long gap
@@ -866,19 +865,63 @@ fn f332_seasonal_schedule_resumed_after_a_year_creates_the_job() {
     );
 }
 
-/// F-332 (R4-1): the bounded search returns exactly Go's walk result
-/// (`for t := Next(pe); !t.After(now); t = Next(t)`, utils.go:148-150),
-/// checked against a literal walk on assorted schedules and gaps, `@every`
-/// included.
-#[test]
-fn f332_latest_activation_matches_the_go_walk() {
+/// Go's `mostRecentScheduleTime` written out step by step (utils.go:
+/// 100-180, no step bound) for comparison: `(mostRecentTime, missed count)`.
+fn go_most_recent(schedule: &Schedule, earliest: i64, now: i64) -> (Option<i64>, i64) {
     let utc = Location::utc();
+    let next = |t: i64| {
+        schedule
+            .next(t, 0, &utc)
+            .unwrap_or(rk_api_meta::wellknown::GO_ZERO_TIME_SECS)
+    };
+    let t1 = next(earliest);
+    let t2 = next(t1);
+    if now < t1 {
+        return (None, 0);
+    }
+    if now < t2 {
+        return (Some(t1), 0);
+    }
+    let between = t2 - t1;
+    let missed = (now - t1).min(i64::MAX / 1_000_000_000) / between + 1;
+    let mut most_recent = None;
+    let mut t = next(t1 + (missed - 2) * between);
+    while t <= now {
+        most_recent = Some(t);
+        t = next(t);
+    }
+    (most_recent, missed)
+}
+
+/// F-332 (R5-2): the most recent time is Go's literal walk, `Next` call for
+/// `Next` call. `Next` is not monotone across a half-hour offset change:
+/// `TZ=Australia/Lord_Howe 15 0,8 * * *` created 2026-10-02T23:30+10:30,
+/// now 2026-10-04T08:15+11:00 (`potentialEarliest` = 10-03 16:15). The walk
+/// reaches 10-04 00:15 (1791035100); robfig's next step crosses the
+/// 02:00→02:30 jump by whole hours, lands on 08:30, misses minute 15 and
+/// moves to the next day, so 10-04 08:15 (= now) is never visited. Also
+/// assorted UTC schedules and gaps.
+#[test]
+fn f332_most_recent_time_is_the_literal_go_walk() {
+    const LORD_HOWE: &str = "TZ=Australia/Lord_Howe 15 0,8 * * *";
+    let utc = Location::utc();
+    let schedule = cron::parse_standard(LORD_HOWE).unwrap();
+    let cj = scheduled_cj(LORD_HOWE, 1_790_946_000, None, None);
+    assert_eq!(
+        most_recent_schedule_time(&cj, Wall::secs(1_791_062_100), &schedule, &utc, true),
+        Ok((Wall::secs(1_790_946_000), Some(1_791_035_100), Missed::Few))
+    );
+    assert_eq!(
+        go_most_recent(&schedule, 1_790_946_000, 1_791_062_100),
+        (Some(1_791_035_100), 4)
+    );
+
     let base = 1_767_225_600; // 2026-01-01T00:00:00Z
     for spec in [
+        LORD_HOWE,
         "* * * * *",
         "*/7 * * * *",
         "30 6-16/4 * * 1-5",
-        "0 0 29 2 *",
         "59 23 * * 0",
         "* * * 1-4 *",
         "0,1 0 1 1 *",
@@ -887,22 +930,63 @@ fn f332_latest_activation_matches_the_go_walk() {
         "@every 26h",
     ] {
         let schedule = cron::parse_standard(spec).unwrap();
-        for (after, span) in [(0, 3_600), (-17, 86_400 * 9), (1_234, 86_400 * 40)] {
-            let after = base + after;
-            let now = after + span;
-            let mut walked = None;
-            let mut t = schedule.next(after, 0, &utc);
-            while let Some(v) = t.filter(|v| *v <= now) {
-                walked = Some(v);
-                t = schedule.next(v, 0, &utc);
-            }
+        for (created, span) in [
+            (1_790_946_000, 116_100),
+            (base, 3_600),
+            (base - 17, 86_400 * 9),
+            (base + 1_234, 86_400 * 40),
+        ] {
+            let now = created + span;
+            let cj = scheduled_cj(spec, created, None, None);
+            let got = most_recent_schedule_time(&cj, Wall::secs(now), &schedule, &utc, true)
+                .unwrap_or_else(|e| panic!("{spec} {created} {now}: {e}"));
             assert_eq!(
-                latest_activation(&schedule, &utc, after, now),
-                walked,
-                "{spec} after={after} now={now}"
+                got.1,
+                go_most_recent(&schedule, created, now).0,
+                "{spec} created={created} now={now}"
             );
         }
     }
+}
+
+/// F-332 (R5-2): the sync across the Lord Howe offset change creates the Job
+/// Go creates — for 10-04 00:15+10:30, not 08:15+11:00 — with its name,
+/// scheduled annotation (in the zone) and `lastScheduleTime`, and requeues
+/// for robfig's next time after it, 10-05 00:15+11:00 (+100 ms).
+#[test]
+fn f332_sync_across_a_half_hour_offset_change_matches_the_go_walk() {
+    const CREATED: i64 = 1_790_946_000; // 2026-10-02T23:30:00+10:30
+    const NOW: i64 = 1_791_062_100; // 2026-10-04T08:15:00+11:00
+    const SCHEDULED: i64 = 1_791_035_100; // 2026-10-04T00:15:00+10:30
+    const NEXT: i64 = 1_791_119_700; // 2026-10-05T00:15:00+11:00
+    let mut cj = cron_job();
+    cj.metadata.creation_timestamp = Time::from_unix_seconds(CREATED);
+    cj.spec.schedule = "15 0,8 * * *".to_owned();
+    cj.spec.time_zone = Some("Australia/Lord_Howe".to_owned());
+    cj.spec.suspend = Some(false);
+    let control = Fake::new(cj.clone());
+    let (got, outcome) = sync_once(&control, &cj, &[], NOW);
+    assert!(outcome.error.is_none(), "{:?}", outcome.error);
+    let created = control.created.lock().unwrap().clone();
+    assert_eq!(created.len(), 1, "exactly the walk's Job");
+    assert_eq!(
+        created[0].metadata.name,
+        format!("mycronjob-{}", SCHEDULED / 60)
+    );
+    let annotations = created[0].metadata.annotations.as_ref().unwrap();
+    assert_eq!(
+        annotations[SCHEDULED_TIMESTAMP_ANNOTATION],
+        "2026-10-04T00:15:00+10:30"
+    );
+    assert_eq!(
+        got.status.last_schedule_time,
+        Some(Time::from_unix_seconds(SCHEDULED))
+    );
+    assert_eq!(
+        outcome.requeue_after,
+        Some(Duration::from_millis(57_600_100)),
+        "robfig's next after 10-04 00:15 is 10-05 00:15+11:00 ({NEXT})"
+    );
 }
 
 #[test]
