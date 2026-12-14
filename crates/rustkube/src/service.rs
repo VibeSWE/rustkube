@@ -308,6 +308,25 @@ pub fn is_normal_abs_path(s: &str) -> bool {
     })
 }
 
+/// Every path install-service is given is one plain word (F-322 ruling):
+/// no whitespace, control character, quote, backslash or `$`, so every
+/// unit and env file it writes splits on whitespace alone, which is all
+/// [`crate::hostroles`] reads back (a quoted word there is refused).
+///
+/// # Errors
+/// A path that is not one plain word.
+fn plain_word(flag: &str, p: &Path) -> Result<(), String> {
+    let bad = |c: char| c.is_whitespace() || c.is_control() || "\"'`\\$".contains(c);
+    match p.to_str() {
+        Some(s) if !s.is_empty() && !s.contains(bad) => Ok(()),
+        _ => Err(format!(
+            "{flag} {:?} is not one plain word (no whitespace, quote, backslash or `$`): \
+             install-service writes units that split on whitespace alone; move or rename it",
+            p.display().to_string()
+        )),
+    }
+}
+
 fn plain_abs_path<'a>(flag: &str, p: &'a Path) -> Result<&'a str, String> {
     p.to_str()
         .filter(|s| unit_safe(s) && is_normal_abs_path(s))
@@ -574,6 +593,18 @@ fn parse(args: &[String]) -> Result<Option<Args>, String> {
     }
     if a.check_config.is_some() && (!a.check || a.agent) {
         return Err("--check-config goes with --check, for the server role".to_owned());
+    }
+    for (flag, p) in [
+        ("--ca-cert", &a.ca_cert),
+        ("--token-file", &a.token_file),
+        ("--data-dir", &a.data_dir),
+        ("--bin", &a.bin),
+        ("--unit-dir", &a.unit_dir),
+        ("--check-config", &a.check_config),
+    ] {
+        if let Some(p) = p {
+            plain_word(flag, p)?;
+        }
     }
     if a.agent {
         if a.server.is_none() {
@@ -2205,6 +2236,33 @@ mod tests {
             .is_err()
         );
         assert!(parse(&s(&["--help"])).unwrap().is_none());
+        // F-322 ruling: every path is one plain word.
+        for flag in [
+            "--ca-cert",
+            "--token-file",
+            "--data-dir",
+            "--bin",
+            "--unit-dir",
+        ] {
+            for bad in ["/a b/c", "/a\"b", "/a'b", "/a\\b", "/a$b", "/a\tb", "/a`b"] {
+                let e = parse(&s(&[
+                    "--agent",
+                    "--server",
+                    "https://x:6443",
+                    "--ca-cert",
+                    "/c",
+                    flag,
+                    bad,
+                ]))
+                .err()
+                .unwrap_or_else(|| panic!("{flag} {bad:?} accepted"));
+                assert!(e.contains(flag) && e.contains("plain word"), "{e}");
+            }
+        }
+        let e = parse(&s(&["--check", "--check-config", "/etc/my config.yaml"]))
+            .err()
+            .unwrap();
+        assert!(e.contains("plain word"), "{e}");
         // --print needs no root and writes nothing.
         let (mut out, mut err) = (Vec::new(), Vec::new());
         let code = run(&s(&["--print", "--bin", DEFAULT_BIN]), &mut out, &mut err);
