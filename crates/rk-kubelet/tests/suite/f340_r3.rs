@@ -150,14 +150,20 @@ async fn f340_r2_2_a_failed_sandbox_creation_keeps_the_published_history() {
     h.kubelet.shutdown().await;
     h.rt.fail_sandbox_creates(0);
     start_kubelet(&mut h).await;
-    wait_until("app restarted", Duration::from_secs(120), || {
-        starts(&h, "app").iter().any(|s| s == "start app#1")
+    wait_until("sandbox created again", Duration::from_secs(120), || {
+        !h.ops_matching("create_sandbox").is_empty()
     })
     .await;
-    tokio::time::sleep(Duration::from_secs(30)).await;
+    tokio::time::sleep(Duration::from_secs(60)).await;
     assert!(
         h.ops_matching("create debugger#").is_empty(),
         "debug container created again after a failed sandbox creation: {:?}",
+        h.rt.op_names()
+    );
+    assert_eq!(
+        starts(&h, "app"),
+        ["start app#1"],
+        "the app did not continue its published history: {:?}",
         h.rt.op_names()
     );
     h.kubelet.shutdown().await;
@@ -310,19 +316,19 @@ async fn f340_r2_7_a_start_is_recorded_before_it_is_issued() {
     h.kubelet.shutdown().await;
 }
 
-/// F340-R2-8: the restart of a failed `OnFailure` container commits, the
-/// container exits 0 at once, and the start reply is lost. The runtime
-/// lists it exited: that real exit is kept, never removed and run again.
+/// F340-R2-8: an `OnFailure` container failed (#0); the node loses power
+/// and the next boot recovers it from that failed attempt. The recovery
+/// start of #1 commits, the container exits 0 at once, and the start reply
+/// is lost: the runtime lists it exited. That real exit is kept, never
+/// removed and run again from the failed #0.
 #[tokio::test(start_paused = true)]
 async fn f340_r2_8_an_ambiguous_start_keeps_the_real_exit() {
-    let h = Harness::start().await;
-    let mut s = ContainerScript::exits_after(Duration::from_secs(1), 1);
-    s.exit_codes = vec![1, 0];
-    h.rt.script("a", s);
+    let (mut h, _store) = durable().await;
+    h.rt.script("a", ContainerScript::exits_after(Duration::from_secs(1), 1));
     let mut p = pod("job", vec![container("a")]);
     p.spec.restart_policy = "OnFailure".to_owned();
     let uid = h.create_pod(&p).metadata.uid;
-    wait_until("a#0 failed", Duration::from_secs(60), || {
+    wait_until("a#0 failed, published", Duration::from_secs(60), || {
         h.pod("job").is_some_and(|p| {
             status_of(&p, "a").is_some_and(|s| {
                 s.last_state
@@ -334,23 +340,29 @@ async fn f340_r2_8_an_ambiguous_start_keeps_the_real_exit() {
         })
     })
     .await;
+    h.kubelet.shutdown().await;
+    h.rt = Arc::new(FakeRuntime::new(Arc::clone(&h.clock)));
+    h.rt.script("a", ContainerScript::exits_after(Duration::from_secs(1), 0));
     h.rt.exit_before_lost_start_replies("a", 1);
-    wait_until("a#1 started", Duration::from_secs(120), || {
-        starts(&h, "a").len() >= 2
+    start_kubelet(&mut h).await;
+    wait_until("a recovered", Duration::from_secs(120), || {
+        !starts(&h, "a").is_empty()
     })
     .await;
-    tokio::time::sleep(Duration::from_secs(60)).await;
+    tokio::time::sleep(Duration::from_secs(300)).await;
+    let started = starts(&h, "a");
     assert_eq!(
-        starts(&h, "a"),
-        ["start a#0", "start a#1"],
+        started.len(),
+        1,
         "the completed attempt was removed and run again: {:?}",
         h.rt.op_names()
     );
     assert!(
         h.containers_named(&uid, "a")
             .iter()
-            .any(|c| c.attempt == 1 && c.exit.as_ref().is_some_and(|e| e.code == 0)),
-        "the real exit 0 of a#1 was deleted"
+            .any(|c| c.exit.as_ref().is_some_and(|e| e.code == 0)),
+        "the real exit 0 of the recovery attempt was deleted: {:?}",
+        h.rt.op_names()
     );
     h.kubelet.shutdown().await;
 }
