@@ -163,7 +163,10 @@ pub(crate) fn shutdown_pods<E: KubeletEnv>(sh: &Shared<E>) -> Vec<Arc<PodObj>> {
             match stage {
                 WorkerStage::Terminating => Some(pod),
                 WorkerStage::Gated | WorkerStage::Syncing if !terminal => Some(pod),
-                WorkerStage::Gated | WorkerStage::Syncing | WorkerStage::Terminated => None,
+                WorkerStage::Gated
+                | WorkerStage::Syncing
+                | WorkerStage::Stopped
+                | WorkerStage::Terminated => None,
             }
         })
         .collect()

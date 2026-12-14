@@ -356,10 +356,19 @@ async fn pod_os_rejection_retries_status_while_deleting_with_finalizer() {
     win.status.phase = "Pending".to_owned();
     h.create_pod(&win);
 
+    // F-330 r4 (R3-8): the rejection is delivered by the status publisher
+    // (no FailedSync event from the worker): witness the failed write.
     wait_until(
         "first rejection status write failed",
         Duration::from_secs(10),
-        || h.has_event("FailedSync", "boom"),
+        || {
+            h.api
+                .calls()
+                .iter()
+                .filter(|c| c.verb == FakeVerb::UpdateStatus && c.resource == "pods")
+                .count()
+                >= 1
+        },
     )
     .await;
     assert_eq!(
