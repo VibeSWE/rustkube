@@ -768,6 +768,47 @@ EOF
 }
 r9x_cases || true
 
+# r11 (coordinator 2026-12-14, audit2 on r10 8aec24fd3): a live UDP flow to a nonlocal ExternalIP whose last endpoint is withdrawn
+# must be cleared (upstream deletes the stale service-IP entries) even though another Service's NodePort on the same port number
+# still serves that same pod. Guard: the NodePort still answers from the pod afterwards.
+NP5=31555; E4=10.77.0.211
+r11_withdrawn_extip_case() {
+  ka <<EOF2
+apiVersion: v1
+kind: Pod
+metadata: {name: r11-a, namespace: rkdp, labels: {r11x: "on", r11y: "on"}}
+spec: {nodeName: $CP, containers: [{name: c, image: $BUSY, command: ["udpsvd", "0", "5353", "echo", "r11-a"]}]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: rkdp-r11x, namespace: rkdp}
+spec: {selector: {r11x: "on"}, externalIPs: [$E4], ports: [{name: u, protocol: UDP, port: $NP5, targetPort: 5353}]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: rkdp-r11np, namespace: rkdp}
+spec: {type: NodePort, selector: {r11y: "on"}, ports: [{name: u, protocol: UDP, port: 5353, targetPort: 5353, nodePort: $NP5}]}
+EOF2
+  for _ in $(seq 1 60); do [ "$(eps rkdp-r11x)" = r11-a ] && [ "$(eps rkdp-r11np)" = r11-a ] && break; sleep 2; done
+  sleep 5
+  local p1 p2; p1=$(on rkB "python3 $T/udp_flow.py $E4 40110 once $NP5" 2>&1 | tail -1); p2=$(on rkB "python3 $T/udp_flow.py $WKIP 40111 once $NP5" 2>&1 | tail -1)
+  if [ "$p1" != r11-a ] || [ "$p2" != r11-a ]; then
+    case_line r11_nonlocal_extip_last_endpoint_withdrawn_cleared_info INFO "NOT_COVERED: setup answers $E4:$NP5 '$p1', $WKIP:$NP5 '$p2' (want r11-a for both)"
+  else
+    local tw tend l0; ctlog_start r11 "-p udp"; flow_start 40112 "$E4" $NP5; sleep 6; l0=$(r9x_present 40112)
+    k label pod -n rkdp r11-a r11x- >/dev/null
+    for _ in $(seq 1 30); do [ -z "$(eps rkdp-r11x)" ] && break; sleep 1; done; tw=$(date +%s); sleep 20; tend=$(date +%s)
+    local g; g=$(on rkB "python3 $T/udp_flow.py $WKIP 40113 once $NP5" 2>&1 | tail -1)
+    ctlog_stop r11; flow_stop 40112
+    local d x o t; d=$(destroys r11 40112 $((tw - 2)) "$tend"); read -r x o t < <(answers 40112 r11-a $((tend - 10)) "$tend")
+    local why="live flow 40112 -> nonlocal ExternalIP $E4:$NP5 (rkdp-r11x -> r11-a; entries before $l0); r11-a withdrawn from rkdp-r11x while rkdp-r11np's NodePort $NP5 still selects it: DESTROY within $((tend - tw)) s: $d; last 10 s r11-a=$x other=$o none=$t; guard $WKIP:$NP5 after: '$g' (want r11-a)"
+    if [ "$d" -ge 1 ] && [ "$x" -eq 0 ] && [ "$g" = r11-a ]; then case_line r11_nonlocal_extip_last_endpoint_withdrawn_cleared PASS "$why"
+    else case_line r11_nonlocal_extip_last_endpoint_withdrawn_cleared FAIL "$why (want the flow DESTROYed and unanswered, like upstream; the NodePort still serving)"; fi
+  fi
+  k delete svc -n rkdp rkdp-r11x rkdp-r11np --wait=false >/dev/null 2>&1 || true; k delete pod -n rkdp r11-a --wait=false >/dev/null 2>&1 || true
+}
+r11_withdrawn_extip_case || true
+
 reenable_case() { # R4: proxy disabled (table retired, the flow untranslated), then re-enabled: its first commit reconciles the flow
   local tre tend have
   ctlog_start re "-p udp"; flow_start 40080 "$USVC"; sleep 5
