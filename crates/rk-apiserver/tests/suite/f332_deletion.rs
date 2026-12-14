@@ -153,6 +153,141 @@ fn fresh_records_shorten_with_go_arithmetic_through_storage() {
     }
 }
 
+/// Puts an rc16 record straight into storage as protobuf: `name`, created
+/// at `T - 100`, held by a finalizer, `(deletionTimestamp, grace) = (ts, g)`.
+fn put_rc16(a: &Api, name: &str, ts: i64, g: i64) {
+    let mut pod = rk_api_core::Pod::default();
+    pod.metadata.name = name.to_owned();
+    pod.metadata.namespace = "default".to_owned();
+    let id = name
+        .bytes()
+        .fold(0_u64, |h, b| (h * 31 + u64::from(b)) % 1_000_000_000_000);
+    pod.metadata.uid = format!("00000000-0000-0000-0000-{id:012}");
+    pod.metadata.creation_timestamp = Time::from_unix_seconds(T - 100);
+    pod.metadata.finalizers = vec!["example.com/hold".to_owned()];
+    pod.metadata.deletion_timestamp = Some(Time::from_unix_seconds(ts));
+    pod.metadata.deletion_grace_period_seconds = Some(g);
+    pod.spec.node_name = "offline".to_owned();
+    pod.spec.containers = Some(vec![rk_api_core::core_v1::Container {
+        name: "c".to_owned(),
+        image: "busybox".to_owned(),
+        ..rk_api_core::core_v1::Container::default()
+    }]);
+    // As stored: defaulted on create.
+    rk_api_core::defaults::apply_defaults_pod(&mut pod);
+    let mut raw = Vec::new();
+    rk_wire::encode_protobuf(&pod, &mut raw).unwrap();
+    block_on(a.store().txn(TxnRequest {
+        key: Bytes::from(format!("/registry/pods/default/{name}")),
+        expect: ExpectRev::Absent,
+        op: WriteOp::Put {
+            value: Bytes::from(raw),
+            ttl_secs: None,
+            rv_offset: None,
+        },
+        return_flags: TxnReturnFlags {
+            return_prev: false,
+            return_current: false,
+        },
+    }))
+    .unwrap();
+}
+
+/// `(deletionTimestamp, grace, mod revision)` of the stored protobuf.
+fn stored(a: &Api, name: &str) -> (String, i64, u64) {
+    let key = format!("/registry/pods/default/{name}");
+    let (entry, _) = block_on(a.store().get(key.as_bytes(), None)).unwrap();
+    let entry = entry.expect("stored");
+    let pod: rk_api_core::Pod =
+        rk_wire::decode_protobuf(&entry.value, &rk_wire::DecodeOptions::default()).unwrap();
+    let ts = pod.metadata.deletion_timestamp.expect("ts");
+    let mut out = Vec::new();
+    ts.write_rfc3339(&mut out);
+    (
+        String::from_utf8(out).unwrap(),
+        pod.metadata.deletion_grace_period_seconds.expect("grace"),
+        entry.mod_rev.get(),
+    )
+}
+
+/// F-332-R6-1: rc16 records whose year fits (`start + G` s, `G * 1e9`
+/// overflowing int64: years 9949 and 2344 for `start = T`) are legacy by
+/// the two-sided rule and read Go-shaped (`T + wrap(G)`: 1765 / 1759).
+/// DELETE 5 at `T+1` shortens from the recovered start: the response, the
+/// stored protobuf and the next GET all carry `(T+4, 5)` at one
+/// resourceVersion. Control: the same graces written fresh by this server
+/// at `T` are read and shortened exactly as stored.
+#[test]
+fn rc16_in_range_pending_deletions_shorten_from_their_start() {
+    let (a, now) = clocked(T + 1, 0);
+    let cases = [
+        ("rc16-a", 250_000_000_000_i64, "1765-06-20T02:22:48Z"),
+        ("rc16-b", 10_000_000_000, "1759-05-17T02:12:06Z"),
+    ];
+    for (name, g, _) in cases {
+        put_rc16(&a, name, T + g, g);
+    }
+    for (name, g, go_form) in cases {
+        assert_eq!(stamp(&a, name), (go_form.to_owned(), g), "GET {name}");
+        let (c, b) = delete(&a, name, 5);
+        assert_eq!(c, 200, "{name}: {b}");
+        let ts = b["metadata"]["deletionTimestamp"].as_str().expect("ts");
+        Time::parse(ts).unwrap_or_else(|e| panic!("DELETE {ts:?} must decode: {e:?}"));
+        let rv = b["metadata"]["resourceVersion"]
+            .as_str()
+            .expect("rv")
+            .to_owned();
+        let replied = (
+            ts.to_owned(),
+            b["metadata"]["deletionGracePeriodSeconds"]
+                .as_i64()
+                .expect("grace"),
+        );
+        assert_eq!(
+            replied,
+            ("2027-01-15T08:00:04Z".to_owned(), 5),
+            "DELETE {name}"
+        );
+        let (sts, sg, srev) = stored(&a, name);
+        assert_eq!(
+            (sts, sg, Some(srev)),
+            (replied.0.clone(), 5, rv.parse::<u64>().ok()),
+            "stored {name}"
+        );
+        let (c, got) = req(&a, Method::Get, &format!("{PODS}/{name}"), &Value::Null);
+        assert_eq!(c, 200, "{got}");
+        assert_eq!(
+            got["metadata"]["resourceVersion"].as_str(),
+            Some(rv.as_str()),
+            "GET rv {name}"
+        );
+        assert_eq!(stamp(&a, name), replied, "GET {name}");
+    }
+
+    // Control: fresh Go-written records with the same graces.
+    set(&now, T, 0);
+    for (name, g, go_form) in [
+        ("fresh-a", 250_000_000_000_i64, "1765-06-20T02:22:48Z"),
+        ("fresh-b", 10_000_000_000, "1759-05-17T02:12:06Z"),
+    ] {
+        let (c, b) = req(&a, Method::Post, PODS, &bound_pod(name));
+        assert_eq!(c, 201, "{b}");
+        set(&now, T, 0);
+        let (c, b) = delete(&a, name, g);
+        assert_eq!(c, 200, "{b}");
+        assert_eq!(stamp(&a, name), (go_form.to_owned(), g), "fresh {name}");
+        assert_eq!(stored(&a, name).0, go_form, "fresh stored {name}");
+        set(&now, T + 1, 0);
+        let (c, b) = delete(&a, name, 5);
+        assert_eq!(c, 200, "{b}");
+        assert_eq!(
+            stamp(&a, name),
+            ("2027-01-15T08:00:04Z".to_owned(), 5),
+            "fresh {name}"
+        );
+    }
+}
+
 /// F-332-R5-3: rc16 records (saturating seconds: `start + grace`) held by a
 /// finalizer, put straight into storage as protobuf, read Go-shaped before
 /// any write: GET, LIST and WATCH all decode (`(T + 4852094820, 300e9)` for
@@ -165,38 +300,7 @@ fn rc16_pending_deletions_stay_readable_through_redelete_force_and_patch() {
     const G: i64 = 300_000_000_000;
     let (a, now) = clocked(T + 1, 0);
     for (name, ts) in [("legacy", T + G), ("saturated", i64::MAX)] {
-        let mut pod = rk_api_core::Pod::default();
-        pod.metadata.name = name.to_owned();
-        pod.metadata.namespace = "default".to_owned();
-        pod.metadata.uid = format!("00000000-0000-0000-0000-00000000000{}", name.len());
-        pod.metadata.creation_timestamp = Time::from_unix_seconds(T - 100);
-        pod.metadata.finalizers = vec!["example.com/hold".to_owned()];
-        pod.metadata.deletion_timestamp = Some(Time::from_unix_seconds(ts));
-        pod.metadata.deletion_grace_period_seconds = Some(G);
-        pod.spec.node_name = "offline".to_owned();
-        pod.spec.containers = Some(vec![rk_api_core::core_v1::Container {
-            name: "c".to_owned(),
-            image: "busybox".to_owned(),
-            ..rk_api_core::core_v1::Container::default()
-        }]);
-        // As stored: defaulted on create.
-        rk_api_core::defaults::apply_defaults_pod(&mut pod);
-        let mut raw = Vec::new();
-        rk_wire::encode_protobuf(&pod, &mut raw).unwrap();
-        block_on(a.store().txn(TxnRequest {
-            key: Bytes::from(format!("/registry/pods/default/{name}")),
-            expect: ExpectRev::Absent,
-            op: WriteOp::Put {
-                value: Bytes::from(raw),
-                ttl_secs: None,
-                rv_offset: None,
-            },
-            return_flags: TxnReturnFlags {
-                return_prev: false,
-                return_current: false,
-            },
-        }))
-        .unwrap();
+        put_rc16(&a, name, ts, G);
     }
 
     // Before any write: GET, LIST and WATCH see Go-shaped, decodable pods.
