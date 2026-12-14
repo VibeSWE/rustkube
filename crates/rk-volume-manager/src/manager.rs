@@ -2430,7 +2430,7 @@ async fn publish_csi<B: VolumeBackend>(
     if !live && how.live != Live::No {
         forget_live(&mut shared.lock(), key, pod, &mount.dir_name);
     }
-    let journal = (!live).then(|| VolData {
+    let fresh = VolData {
         driver_name: spec.driver.clone(),
         volume_handle: spec.volume_handle.clone(),
         spec_vol_id: mount.dir_name.clone(),
@@ -2451,7 +2451,13 @@ async fn publish_csi<B: VolumeBackend>(
         // never loses it (cleared only by the `complete` record).
         ownership_owed: fs_group.is_some(),
         stage_mounted: false,
+    };
+    let finalized = matches!(how.live, Live::Legacy(_)).then(|| VolData {
+        state: JournalState::Complete,
+        ownership_owed: false,
+        ..fresh.clone()
     });
+    let journal = (!live).then_some(fresh);
     {
         let s = Arc::clone(shared);
         let (pod, name) = (pod.clone(), mount.dir_name.clone());
@@ -2497,9 +2503,11 @@ async fn publish_csi<B: VolumeBackend>(
         .map_err(|s| csi_op_error("NodePublishVolume", s, secret_bearing))?;
     if live {
         // Content refresh only: never an ownership change of a volume in use.
-        if matches!(how.live, Live::Legacy(_)) {
-            // The legacy journal is finalized as it is (nothing owed).
-            blocking(move || fsops::set_journal_complete(&dir)).await?;
+        if let Some(finalized) = finalized {
+            // The verified legacy publication is finalized with nothing
+            // owed: its journal gains the identity a fresh one records
+            // (alias, staging path, PV name), never an ownership change.
+            blocking(move || finalized.store(&dir)).await?;
         }
         return Ok(());
     }
