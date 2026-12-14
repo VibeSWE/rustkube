@@ -86,7 +86,8 @@ use rk_kubelet::runtime::{
     APPARMOR_RESTART_HINT, AppArmorConfinement, ContainerConfig, ContainerExit, ContainerInfo,
     ContainerRunState, DEFAULT_RUN_DIR, DeviceMapping, ExecResult, LeakedRootfsInventory,
     LocalhostAppArmorSupport, Mount, PodRuntime, PrivateDir, ResourceLimits, RuntimeEvent,
-    RuntimeEventKind, SandboxConfig, SandboxInfo, SandboxNetworkMode, TeardownHold, parse_attempt,
+    RuntimeEventKind, SandboxConfig, SandboxInfo, SandboxNetworkMode, StopSent, TeardownHold,
+    parse_attempt,
 };
 use rk_kubelet::{Error, ErrorKind, Result};
 use rustkube_rt::api::{
@@ -4067,6 +4068,39 @@ impl PodRuntime for RtPodRuntime {
 
     async fn stop_container(&self, id: &str, grace: Duration) -> Result<()> {
         self.detached(Self::stop_container_job(id, grace)?).await
+    }
+
+    /// The request is written on the detached wait thread
+    /// ([`Self::detached`]), which tells `sent` the moment the frame is in
+    /// the runtime socket ([`Client::stop_container_then`]) and then waits
+    /// out the deferred reply; a kubelet that stops drops only that wait,
+    /// and the runtime keeps the stop and its in-memory `SIGKILL` deadline.
+    /// If the RUNTIME itself restarts inside the grace window, that
+    /// deadline is lost with it (a double fault; the container keeps
+    /// running until the next kubelet kills it again).
+    async fn stop_container_notify(&self, id: &str, grace: Duration, sent: StopSent) -> Result<()> {
+        let id = match cid(id) {
+            Ok(id) => id,
+            Err(e) => {
+                sent.send(Err(e.to_string())).ok();
+                return Err(e);
+            }
+        };
+        self.detached(move |i| {
+            let mut sent = Some(sent);
+            let r = i.call(grace.saturating_add(STOP_SLACK), |c| {
+                c.stop_container_then(id, grace_ms(grace), || {
+                    if let Some(s) = sent.take() {
+                        s.send(Ok(())).ok();
+                    }
+                })
+            });
+            if let (Some(s), Err(e)) = (sent.take(), r.as_ref()) {
+                s.send(Err(e.to_string())).ok();
+            }
+            tolerate(r, io::ErrorKind::NotFound).map_err(|e| rt_err("stop container", &e))
+        })
+        .await
     }
 
     async fn remove_container(&self, id: &str) -> Result<()> {

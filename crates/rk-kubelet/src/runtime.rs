@@ -1964,6 +1964,37 @@ pub enum RuntimeEventKind {
 /// implementations whose work never outlives their future.
 pub type TeardownHold = Arc<dyn core::any::Any + Send + Sync>;
 
+/// Told by [`PodRuntime::stop_container_notify`] once its `StopContainer`
+/// request has been handed to the runtime: `Ok(())` once it was sent,
+/// `Err(reason)` when it could not be. Dropped unsent only when the stop
+/// future was dropped before the request was issued.
+pub type StopSent = tokio::sync::oneshot::Sender<core::result::Result<(), String>>;
+
+/// The default [`PodRuntime::stop_container_notify`]: tells `sent` after
+/// `stop`'s first poll — `Ok(())` while it is still pending (the request
+/// was issued), its own result when it finished at once.
+pub(crate) async fn notify_after_first_poll(
+    stop: impl Future<Output = Result<()>> + Send,
+    sent: StopSent,
+) -> Result<()> {
+    let mut stop = core::pin::pin!(stop);
+    let first = core::future::poll_fn(|cx| core::task::Poll::Ready(stop.as_mut().poll(cx))).await;
+    match first {
+        core::task::Poll::Ready(r) => {
+            let told = match &r {
+                Ok(()) => Ok(()),
+                Err(e) => Err(e.to_string()),
+            };
+            sent.send(told).ok();
+            r
+        }
+        core::task::Poll::Pending => {
+            sent.send(Ok(())).ok();
+            stop.await
+        }
+    }
+}
+
 /// Container runtime boundary (zero-pause sandbox + containers, keyed by pod UID).
 pub trait PodRuntime: Send + Sync + 'static {
     /// Creates (idempotently) the pod sandbox. Must succeed if it already exists.
@@ -2127,6 +2158,26 @@ pub trait PodRuntime: Send + Sync + 'static {
     fn start_container(&self, id: &str) -> impl Future<Output = Result<()>> + Send;
     /// `SIGTERM`, wait up to `grace`, then `SIGKILL`; returns once the exit is recorded.
     fn stop_container(&self, id: &str, grace: Duration) -> impl Future<Output = Result<()>> + Send;
+    /// [`Self::stop_container`] that tells `sent` once the request has been
+    /// handed to the runtime ([`StopSent`]) — F-336 (F336-2): a stopping
+    /// kubelet waits for that, never for the stop itself, and the stop
+    /// continues in the runtime after this future is dropped.
+    ///
+    /// Default: `sent` is told after the stop's first poll — `Ok(())` when
+    /// it is still pending (the request was issued), its result when it
+    /// finished at once. A CRI client gives no acknowledgement that a
+    /// request reached the runtime, and a CRI runtime that drops a stop
+    /// when its client disconnects loses it; upstream's kubelet exits with
+    /// its pod workers mid-`StopContainer` the same way (accepted as
+    /// parity). `rustkube-rt` reports the actual socket write.
+    fn stop_container_notify(
+        &self,
+        id: &str,
+        grace: Duration,
+        sent: StopSent,
+    ) -> impl Future<Output = Result<()>> + Send {
+        notify_after_first_poll(self.stop_container(id, grace), sent)
+    }
     /// Removes an exited container (`NotFound` is success).
     fn remove_container(&self, id: &str) -> impl Future<Output = Result<()>> + Send;
     /// `true` if [`Self::update_container_resources`] is implemented: the
