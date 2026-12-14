@@ -47,30 +47,37 @@
 //! * **Unknown tags** are skipped by readers, never corrupt, and kept
 //!   verbatim through rewrites (a newer kubelet's section survives an older
 //!   one).
-//! * **Corrupt file** (torn, foreign, unreadable, or a bad [`HISTORY`]
-//!   line): never applied in part and never fatal to the kubelet:
-//!   [`PriorCheckpoint::corrupt`] is reported, and the workers fail safe (a
-//!   container whose history then rests only on the published status is not
-//!   run again unless `restartPolicy: Always`). The first successful write
-//!   replaces it.
-//! * **Newer file** (`v3` or later): treated as corrupt, and never
-//!   overwritten: every write fails, so the callers do not act on it (a
-//!   stale sandbox is not torn down).
+//! * **Damaged file** (torn, foreign, a bad [`HISTORY`] line, or a newer
+//!   `v3`+ format, recognized from the version line as bytes): never
+//!   applied in part, never fatal to the kubelet and never rewritten in
+//!   place. It is set aside durably (`container_history_state.damaged-<ns>`,
+//!   directory `fsync`), and no history is written until, once the pod
+//!   informer synced, every pod bound to the node is durably recorded as
+//!   uncertain in [`RECOVERY_FILE`] ([`PriorCheckpoint::complete_recovery`]).
+//!   An uncertain pod runs nothing that is not `restartPolicy: Always` again
+//!   on published status alone, until its decisions are durably resolved
+//!   ([`PriorCheckpoint::resolve_uncertain`]); the marker survives every
+//!   rewrite and restart until then.
+//! * **Unreadable file** (an I/O error such as `EIO` or `EMFILE`): never
+//!   taken as empty. Every write first reads it again, and fails until a
+//!   read succeeds.
 //! * **Bounded:** at most [`MAX_RECORDS_PER_POD`] history records per pod,
 //!   reasons cut to [`MAX_REASON`] bytes, a section at most [`MAX_SECTION`]
 //!   bytes and the file at most [`MAX_FILE`] bytes (a larger write fails and
 //!   changes nothing; nothing is ever truncated).
 
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
-use crate::checkpoint::CheckpointDir;
+use crate::checkpoint::{CheckpointDir, Loaded};
 use crate::error::{ErrorKind, Result, err};
 use crate::eviction_checkpoint::{escape_field, unescape_field};
 
 /// Checkpoint file name.
 pub const PRIOR_FILE: &str = "container_history_state";
+/// Recovery marker: the pods whose history is uncertain since a damaged
+/// [`PRIOR_FILE`] was set aside (one escaped UID per line after `v1`).
+pub const RECOVERY_FILE: &str = "container_history_recovery";
 /// Format version this kubelet writes.
 const VERSION: u32 = 2;
 /// Section tag of the F-340 container history.
@@ -114,14 +121,38 @@ pub struct PriorRecord {
 /// A pod's sections, by tag; each a list of opaque lines.
 type Sections = BTreeMap<char, Vec<String>>;
 
+/// What the file on disk allows.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum FileState {
+    /// Read (or absent): writes allowed.
+    Ready,
+    /// The file (or the recovery marker) could not be read: its content is
+    /// unknown. Every write first retries the read and fails until one
+    /// succeeds; nothing is taken as empty.
+    Unreadable,
+    /// The file was corrupt or of a newer format: it is (or must still be)
+    /// set aside, and writes wait for [`PriorCheckpoint::complete_recovery`]
+    /// to mark the node's bound pods uncertain.
+    NeedsRecovery,
+}
+
+#[derive(Debug)]
+struct Inner {
+    entries: BTreeMap<String, Sections>,
+    state: FileState,
+    /// The damaged file is still at [`PRIOR_FILE`] (setting it aside failed).
+    aside_pending: bool,
+    /// Pods whose history is uncertain ([`RECOVERY_FILE`]).
+    uncertain: BTreeSet<String>,
+    /// The name the damaged file was set aside as.
+    damaged: Option<String>,
+}
+
 /// The durable per-pod records of every pod on the node.
 #[derive(Debug)]
 pub struct PriorCheckpoint {
     store: Arc<CheckpointDir>,
-    entries: Mutex<BTreeMap<String, Sections>>,
-    corrupt: AtomicBool,
-    /// The file on disk is of a newer format: never overwritten.
-    newer: bool,
+    inner: Mutex<Inner>,
 }
 
 /// A history record as a [`HISTORY`] line.
@@ -204,11 +235,21 @@ fn encode(entries: &BTreeMap<String, Sections>) -> String {
 
 /// How a file read: `Err(true)` a newer format, `Err(false)` corrupt.
 fn decode(raw: &[u8]) -> core::result::Result<BTreeMap<String, Sections>, bool> {
-    let text = core::str::from_utf8(raw).ok().ok_or(false)?;
-    let mut rows = text.split_terminator('\n');
-    let version: u32 = rows
-        .next()
-        .and_then(|h| h.strip_prefix('v'))
+    // The version line is read as bytes, before anything else is decoded: a
+    // newer file is recognized as newer whatever its body holds.
+    let (head, body) = raw
+        .iter()
+        .position(|&b| b == b'\n')
+        .map_or((raw, &[][..]), |i| {
+            (
+                raw.get(..i).unwrap_or_default(),
+                raw.get(i + 1..).unwrap_or_default(),
+            )
+        });
+    let version: u32 = head
+        .strip_prefix(b"v")
+        .filter(|d| !d.is_empty() && d.len() <= 9 && d.iter().all(u8::is_ascii_digit))
+        .and_then(|d| core::str::from_utf8(d).ok())
         .and_then(|v| v.parse().ok())
         .ok_or(false)?;
     if version > VERSION {
@@ -217,6 +258,8 @@ fn decode(raw: &[u8]) -> core::result::Result<BTreeMap<String, Sections>, bool> 
     if version == 0 {
         return Err(false);
     }
+    let text = core::str::from_utf8(body).ok().ok_or(false)?;
+    let rows = text.split_terminator('\n');
     let mut out: BTreeMap<String, Sections> = BTreeMap::new();
     for row in rows {
         let (tag, rest) = if version == 1 {
@@ -261,33 +304,214 @@ fn bounded_reason(s: &str) -> String {
     s.get(..end).unwrap_or_default().to_owned()
 }
 
+/// Decodes the recovery marker: the uncertain pods.
+fn decode_marker(raw: &[u8]) -> Option<BTreeSet<String>> {
+    let text = core::str::from_utf8(raw).ok()?;
+    let mut rows = text.split_terminator('\n');
+    if rows.next()? != "v1" {
+        return None;
+    }
+    rows.map(unescape_field)
+        .map(|u| u.filter(|u| !u.is_empty()))
+        .collect()
+}
+
+fn encode_marker(uids: &BTreeSet<String>) -> String {
+    let mut out = String::from("v1\n");
+    for uid in uids {
+        let line = format!("{}\n", escape_field(uid));
+        out.push_str(&line);
+    }
+    out
+}
+
+/// The outcome of reading both files.
+struct Read {
+    entries: BTreeMap<String, Sections>,
+    state: FileState,
+    uncertain: BTreeSet<String>,
+    /// The history file itself is damaged (set it aside).
+    aside: bool,
+}
+
+fn read_files(store: &CheckpointDir) -> Read {
+    let mut read = Read {
+        entries: BTreeMap::new(),
+        state: FileState::Ready,
+        uncertain: BTreeSet::new(),
+        aside: false,
+    };
+    match store.load_classified(RECOVERY_FILE) {
+        Loaded::Missing => {}
+        Loaded::Body(raw) => match decode_marker(&raw) {
+            Some(u) => read.uncertain = u,
+            // A damaged marker: every bound pod is uncertain again.
+            None => read.state = FileState::NeedsRecovery,
+        },
+        Loaded::Corrupt => read.state = FileState::NeedsRecovery,
+        Loaded::Unreadable(_) => {
+            read.state = FileState::Unreadable;
+            return read;
+        }
+    }
+    match store.load_classified(PRIOR_FILE) {
+        Loaded::Missing => {}
+        Loaded::Body(raw) => match decode(&raw) {
+            Ok(e) => read.entries = e,
+            Err(_newer_or_corrupt) => {
+                read.state = FileState::NeedsRecovery;
+                read.aside = true;
+            }
+        },
+        Loaded::Corrupt => {
+            read.state = FileState::NeedsRecovery;
+            read.aside = true;
+        }
+        Loaded::Unreadable(_) => read.state = FileState::Unreadable,
+    }
+    read
+}
+
+fn damaged_name() -> String {
+    let ns = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    format!("{PRIOR_FILE}.damaged-{ns}")
+}
+
 impl PriorCheckpoint {
-    /// Opens the checkpoint. Never fails: an unreadable, corrupt or newer
-    /// file is reported by [`Self::corrupt`] and left in place (a corrupt
-    /// one until the first successful write replaces it).
+    /// Opens the checkpoint. Never fails, and never rewrites a file it
+    /// could not apply:
+    ///
+    /// * corrupt or of a newer format: set aside durably
+    ///   (`container_history_state.damaged-<ns>`); writes wait for
+    ///   [`Self::complete_recovery`];
+    /// * unreadable: every write retries the read first and fails until one
+    ///   succeeds.
     #[must_use]
     pub fn new(store: Arc<CheckpointDir>) -> Self {
-        let (entries, corrupt, newer) = match store.load(PRIOR_FILE) {
-            Ok(None) => (BTreeMap::new(), false, false),
-            Ok(Some(raw)) => match decode(&raw) {
-                Ok(e) => (e, false, false),
-                Err(newer) => (BTreeMap::new(), true, newer),
-            },
-            Err(_unreadable) => (BTreeMap::new(), true, false),
+        let read = read_files(&store);
+        let mut inner = Inner {
+            entries: read.entries,
+            state: read.state,
+            aside_pending: false,
+            uncertain: read.uncertain,
+            damaged: None,
         };
+        if read.aside {
+            set_aside(&store, &mut inner);
+        }
         Self {
             store,
-            entries: Mutex::new(entries),
-            corrupt: AtomicBool::new(corrupt),
-            newer,
+            inner: Mutex::new(inner),
         }
     }
 
-    /// The checkpoint could not be read at kubelet start: the history of
-    /// containers whose records the runtime removed before is unknown.
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Writes are blocked: the file is unreadable, or a damaged one awaits
+    /// [`Self::complete_recovery`].
+    #[must_use]
+    pub fn blocked(&self) -> bool {
+        self.lock().state != FileState::Ready
+    }
+
+    /// A damaged file was set aside and the node's bound pods are not yet
+    /// marked uncertain ([`Self::complete_recovery`]).
+    #[must_use]
+    pub fn needs_recovery(&self) -> bool {
+        self.lock().state == FileState::NeedsRecovery
+    }
+
+    /// The name the damaged file was set aside as (this process).
+    #[must_use]
+    pub fn damaged_file(&self) -> Option<String> {
+        self.lock().damaged.clone()
+    }
+
+    /// Pods whose history is uncertain (or, before recovery completed,
+    /// every pod): any history may be missing, so nothing that is not
+    /// `restartPolicy: Always` is run again on published status alone.
     #[must_use]
     pub fn corrupt(&self) -> bool {
-        self.corrupt.load(Ordering::Acquire)
+        let g = self.lock();
+        g.state == FileState::NeedsRecovery || !g.uncertain.is_empty()
+    }
+
+    /// Pod `uid`'s history is uncertain (recovery pending, or listed in the
+    /// recovery marker).
+    #[must_use]
+    pub fn uncertain(&self, uid: &str) -> bool {
+        let g = self.lock();
+        g.state == FileState::NeedsRecovery || g.uncertain.contains(uid)
+    }
+
+    /// Ends the recovery of a damaged file: the damaged file is set aside
+    /// (retried if that failed) and `bound` (the pods bound to this node
+    /// now) is durably recorded as uncertain; writes are then allowed.
+    /// Nothing to do otherwise.
+    ///
+    /// # Errors
+    /// Setting the file aside or writing the marker failed (retry).
+    pub fn complete_recovery(&self, bound: impl IntoIterator<Item = String>) -> Result<()> {
+        let mut g = self.lock();
+        if g.state == FileState::Unreadable {
+            self.reread(&mut g)?;
+        }
+        if g.state != FileState::NeedsRecovery {
+            return Ok(());
+        }
+        if g.aside_pending && !set_aside(&self.store, &mut g) {
+            return Err(err(
+                ErrorKind::Volume,
+                format!("{PRIOR_FILE}: the damaged file could not be set aside"),
+            ));
+        }
+        let mut uncertain = g.uncertain.clone();
+        uncertain.extend(bound.into_iter().filter(|u| !u.is_empty()));
+        self.store
+            .store_synced(RECOVERY_FILE, encode_marker(&uncertain).as_bytes())?;
+        g.uncertain = uncertain;
+        g.state = FileState::Ready;
+        Ok(())
+    }
+
+    /// Durably drops pod `uid` from the recovery marker once its decisions
+    /// no longer rest on the lost history.
+    ///
+    /// # Errors
+    /// The marker write failed (`uid` stays uncertain; retry).
+    pub fn resolve_uncertain(&self, uid: &str) -> Result<()> {
+        let mut g = self.lock();
+        if g.state != FileState::Ready || !g.uncertain.contains(uid) {
+            return Ok(());
+        }
+        let mut next = g.uncertain.clone();
+        next.remove(uid);
+        self.store
+            .store_synced(RECOVERY_FILE, encode_marker(&next).as_bytes())?;
+        g.uncertain = next;
+        Ok(())
+    }
+
+    /// Retries an unreadable read.
+    fn reread(&self, g: &mut Inner) -> Result<()> {
+        let read = read_files(&self.store);
+        if read.state == FileState::Unreadable {
+            return Err(err(
+                ErrorKind::Volume,
+                format!("{PRIOR_FILE} is unreadable: nothing is written until it is read"),
+            ));
+        }
+        g.entries = read.entries;
+        g.uncertain = read.uncertain;
+        g.state = read.state;
+        if read.aside {
+            set_aside(&self.store, g);
+        }
+        Ok(())
     }
 
     /// The recorded history of pod `uid`.
@@ -299,12 +523,7 @@ impl PriorCheckpoint {
     /// Pods with any section (orphan cleanup).
     #[must_use]
     pub fn uids(&self) -> Vec<String> {
-        self.entries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .keys()
-            .cloned()
-            .collect()
+        self.lock().entries.keys().cloned().collect()
     }
 
     /// Durably replaces pod `uid`'s history with `recs` (none: removes it).
@@ -334,9 +553,8 @@ impl PriorCheckpoint {
     /// The lines of section `tag` of pod `uid` (none: empty).
     #[must_use]
     pub fn section(&self, uid: &str, tag: char) -> Vec<String> {
-        self.entries
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
+        self.lock()
+            .entries
             .get(uid)
             .and_then(|s| s.get(&tag))
             .cloned()
@@ -393,21 +611,28 @@ impl PriorCheckpoint {
     }
 
     fn update(&self, uid: &str, f: impl FnOnce(&mut Sections)) -> Result<()> {
-        let mut g = self.entries.lock().unwrap_or_else(PoisonError::into_inner);
-        let mut sections = g.get(uid).cloned().unwrap_or_default();
+        let mut g = self.lock();
+        if g.state == FileState::Unreadable {
+            self.reread(&mut g)?;
+        }
+        if g.state == FileState::NeedsRecovery {
+            return Err(err(
+                ErrorKind::Volume,
+                format!(
+                    "{PRIOR_FILE} was damaged and set aside: nothing is written until the bound \
+                     pods are marked uncertain"
+                ),
+            ));
+        }
+        let mut sections = g.entries.get(uid).cloned().unwrap_or_default();
         f(&mut sections);
-        if g.get(uid)
+        if g.entries
+            .get(uid)
             .map_or(sections.is_empty(), |old| *old == sections)
         {
             return Ok(());
         }
-        if self.newer {
-            return Err(err(
-                ErrorKind::Invalid,
-                format!("{PRIOR_FILE} is of a newer format (> v{VERSION}): not overwritten"),
-            ));
-        }
-        let mut next = g.clone();
+        let mut next = g.entries.clone();
         if sections.is_empty() {
             next.remove(uid);
         } else {
@@ -421,9 +646,20 @@ impl PriorCheckpoint {
             ));
         }
         self.store.store_synced(PRIOR_FILE, body.as_bytes())?;
-        *g = next;
+        g.entries = next;
         Ok(())
     }
+}
+
+/// Sets the damaged [`PRIOR_FILE`] aside (`true` once done); the history
+/// starts empty.
+fn set_aside(store: &CheckpointDir, g: &mut Inner) -> bool {
+    let aside = g.damaged.clone().unwrap_or_else(damaged_name);
+    g.entries.clear();
+    let done = store.set_aside(PRIOR_FILE, &aside).is_ok();
+    g.aside_pending = !done;
+    g.damaged = Some(aside);
+    done
 }
 
 #[cfg(test)]
@@ -580,8 +816,8 @@ mod tests {
     }
 
     #[test]
-    fn corrupt_or_foreign_content_is_reported_never_applied() {
-        let bodies: [&[u8]; 9] = [
+    fn a_damaged_file_is_set_aside_and_bound_pods_become_uncertain() {
+        let bodies: [&[u8]; 10] = [
             b"",
             b"v0\n",
             b"h\tu1\n",
@@ -591,28 +827,104 @@ mod tests {
             b"v2\nz\tu1\tgood\nh\tu1\tbad\n",
             b"v2\nzz\tu1\tx\n",
             b"\xff",
+            b"v2\n\xff\n",
         ];
         for body in bodies {
             let store = Arc::new(CheckpointDir::in_memory());
             store.store(PRIOR_FILE, body).unwrap();
             let c = PriorCheckpoint::new(Arc::clone(&store));
-            assert!(c.corrupt(), "{body:?}");
+            assert!(c.corrupt() && c.blocked() && c.needs_recovery(), "{body:?}");
             assert!(c.uids().is_empty());
+            let aside = c.damaged_file().expect("set aside");
+            assert_eq!(
+                store.load(&aside).unwrap().as_deref(),
+                Some(body),
+                "kept as is"
+            );
+            assert_eq!(
+                store.load(PRIOR_FILE).unwrap(),
+                None,
+                "never rewritten in place"
+            );
+            assert!(
+                c.record("u1", &[rec("a", 0)]).is_err(),
+                "writes wait for recovery"
+            );
+            c.complete_recovery(["u1".to_owned(), "u2".to_owned()])
+                .unwrap();
+            assert!(!c.blocked() && c.uncertain("u1") && c.uncertain("u2") && !c.uncertain("u3"));
             c.record("u1", &[rec("a", 0)]).unwrap();
-            assert!(!PriorCheckpoint::new(store).corrupt(), "replaced: {body:?}");
+            let again = PriorCheckpoint::new(Arc::clone(&store));
+            assert!(
+                !again.blocked() && again.uncertain("u2"),
+                "the marker survives: {body:?}"
+            );
+            assert_eq!(again.get("u1"), [rec("a", 0)]);
+            again.resolve_uncertain("u2").unwrap();
+            assert!(!PriorCheckpoint::new(store).uncertain("u2"));
         }
     }
 
     #[test]
     fn a_newer_file_is_never_applied_or_overwritten() {
+        let newers: [&[u8]; 3] = [b"v3\nh\tu1\twhatever\n", b"v3\n\xff", b"v12\n"];
+        for newer in newers {
+            let store = Arc::new(CheckpointDir::in_memory());
+            store.store(PRIOR_FILE, newer).unwrap();
+            let c = PriorCheckpoint::new(Arc::clone(&store));
+            assert!(c.blocked());
+            assert!(c.record("u2", &[rec("a", 0)]).is_err());
+            assert!(c.record_section("u2", 'o', &lines(&["x"])).is_err());
+            let aside = c.damaged_file().expect("set aside");
+            c.complete_recovery(Vec::new()).unwrap();
+            c.record("u2", &[rec("a", 0)]).unwrap();
+            assert_eq!(
+                store.load(&aside).unwrap().as_deref(),
+                Some(newer),
+                "{newer:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn an_unreadable_file_is_never_taken_as_empty() {
         let store = Arc::new(CheckpointDir::in_memory());
-        let newer = b"v3\nh\tu1\twhatever\n";
-        store.store(PRIOR_FILE, newer).unwrap();
+        PriorCheckpoint::new(Arc::clone(&store))
+            .record("u1", &[rec("a", 0)])
+            .unwrap();
+        // One transient read failure (EIO, EMFILE) at kubelet start: the
+        // next write reads again first and keeps the other pods.
+        store.fail_next_reads(1);
         let c = PriorCheckpoint::new(Arc::clone(&store));
-        assert!(c.corrupt());
-        assert!(c.record("u1", &[rec("a", 0)]).is_err());
-        assert!(c.record_section("u1", 'o', &lines(&["x"])).is_err());
-        assert_eq!(store.load(PRIOR_FILE).unwrap().as_deref(), Some(&newer[..]));
+        assert!(c.blocked() && c.get("u1").is_empty());
+        c.record("u2", &[rec("b", 1)]).unwrap();
+        assert_eq!(c.get("u1"), [rec("a", 0)]);
+        let again = PriorCheckpoint::new(Arc::clone(&store));
+        assert_eq!(again.get("u1"), [rec("a", 0)]);
+        assert_eq!(again.get("u2"), [rec("b", 1)]);
+        // Reads keep failing: every write fails, nothing is replaced.
+        store.fail_next_reads(u32::MAX);
+        let blocked = PriorCheckpoint::new(Arc::clone(&store));
+        assert!(blocked.record("u3", &[rec("c", 0)]).is_err());
+        assert!(blocked.release("u1").is_err());
+        assert!(blocked.complete_recovery(Vec::new()).is_err());
+        store.fail_next_reads(0);
+        let after = PriorCheckpoint::new(store);
+        assert_eq!(after.uids(), ["u1", "u2"]);
+    }
+
+    #[test]
+    fn a_damaged_marker_keeps_the_history() {
+        let store = Arc::new(CheckpointDir::in_memory());
+        PriorCheckpoint::new(Arc::clone(&store))
+            .record("u1", &[rec("a", 0)])
+            .unwrap();
+        store.store(RECOVERY_FILE, b"torn").unwrap();
+        let c = PriorCheckpoint::new(Arc::clone(&store));
+        assert!(c.needs_recovery() && c.damaged_file().is_none());
+        c.complete_recovery(["u1".to_owned()]).unwrap();
+        assert!(c.uncertain("u1"));
+        assert_eq!(c.get("u1"), [rec("a", 0)]);
     }
 
     #[test]
