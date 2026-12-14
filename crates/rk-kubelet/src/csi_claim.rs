@@ -9,10 +9,15 @@
 //!   node labels changed never had that checked by the scheduler. A
 //!   mismatch, a missing Node or an unknown `nodeName` holds the pod
 //!   (retried) instead of publishing.
+//!   The CSI host re-runs this check right before every `NodeStageVolume`
+//!   / `NodePublishVolume` attempt (retries included), so a label change
+//!   while a driver is unavailable never lets a stale pending setup run.
 //! * [`node_secrets`]: `spec.csi.nodeStageSecretRef` /
 //!   `nodePublishSecretRef` are resolved through the API at operation time
-//!   (`getCredentialsFromSecret`). An unresolvable reference holds the pod;
-//!   no RPC is made without its secrets. The values live only in memory
+//!   (`getCredentialsFromSecret`) by the CSI host: the stage Secret only
+//!   for an actual stage, the publish Secret for each publication attempt.
+//!   An unresolvable reference holds that operation (retried) without
+//!   touching existing mounts. The values live only in memory
 //!   ([`CsiSecrets`] never prints them) and never reach a journal.
 //! * [`driver_fs_group_policy`]: `CSIDriver.spec.fsGroupPolicy` (empty: the
 //!   upstream default `ReadWriteOnceWithFSType`, also for a missing
@@ -48,13 +53,34 @@ impl fmt::Debug for CsiSecrets {
     }
 }
 
+/// A `spec.csi.node{Stage,Publish}SecretRef` (only the reference: the CSI
+/// host resolves it at operation time with [`node_secrets`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SecretRef {
+    /// Secret namespace.
+    pub namespace: String,
+    /// Secret name.
+    pub name: String,
+}
+
+impl SecretRef {
+    /// The reference of `r`.
+    #[must_use]
+    pub fn of(r: &v1::SecretReference) -> Self {
+        Self {
+            namespace: r.namespace.clone(),
+            name: r.name.clone(),
+        }
+    }
+}
+
 /// Why the PV's required `nodeAffinity` does not admit `node_name` right
 /// now (`Ok(None)`: no required affinity, or it matches the Node's current
 /// labels and name).
 ///
 /// # Errors
 /// [`ErrorKind::Api`] for non-404 failures reading the Node.
-pub(crate) async fn node_affinity_hold<C: RkClient>(
+pub async fn node_affinity_hold<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
     pv_name: &str,
@@ -112,7 +138,7 @@ pub(crate) async fn node_affinity_hold<C: RkClient>(
 ///
 /// # Errors
 /// [`ErrorKind::Api`] for non-404 failures reading the Secret.
-pub(crate) async fn node_secrets<C: RkClient>(
+pub async fn node_secrets<C: RkClient>(
     client: &C,
     ctx: &RequestContext,
     pv_name: &str,
@@ -164,6 +190,18 @@ pub(crate) fn driver_fs_group_policy(driver: Option<&CSIDriver>) -> String {
     driver
         .and_then(|d| d.spec.fs_group_policy.clone())
         .unwrap_or_default()
+}
+
+/// [`crate::volumes::CsiVolume::fs_group_policy`] of an adopted `local` PV:
+/// upstream `pkg/volume/local` semantics (ownership applied by the first,
+/// unshared writable mount only). Never a valid `CSIDriver` value.
+pub const LOCAL_VOLUME_FS_GROUP_POLICY: &str = "rustkube.io/local-volume";
+
+/// Whether some init, regular or ephemeral container of `pod` lists volume
+/// `name` in `volumeMounts` or `volumeDevices`.
+pub(crate) fn volume_used(pod: &v1::Pod, name: &str) -> bool {
+    let (mounts, devices) = volume_uses(pod, name);
+    mounts || devices
 }
 
 /// Whether some container of `pod` lists volume `name` in
