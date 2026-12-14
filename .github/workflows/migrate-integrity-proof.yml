@@ -72,8 +72,9 @@ jobs:
               RUSTKUBE_BIN=/opt/rkmip/bin/rustkube RUSTKUBE_SERVER_SINGLE_BIN=/opt/rkmip/bin/rustkube-server-single CARGO_INCREMENTAL=0 \
               timeout 900 cargo test --locked -p rustkube --test suite -- --exact "$t" --nocapture --test-threads=1 > "../out/$n.log" 2>&1
             rc=$?
-            ran=$(grep -cE "^test $t \.\.\. (ok|FAILED)" "../out/$n.log")
-            via=$(grep -c "^IMPORT_VIA_BIN /opt/rkmip/bin/rustkube " "../out/$n.log")
+            # --nocapture interleaves test output with the libtest lines: count from the summary line.
+            ran=$(grep -oE "^test result: (ok|FAILED)\. [0-9]+ passed; [0-9]+ failed" "../out/$n.log" | awk '{s+=$4+$6} END {print s+0}')
+            via=$(grep -o "IMPORT_VIA_BIN /opt/rkmip/bin/rustkube exit=" "../out/$n.log" | wc -l)
             why=$(grep -m1 -A2 "panicked at" "../out/$n.log" | tr '\n' ' ' | cut -c1-260)
             if [ "$ran" -ne 1 ]; then v=NOT_RUN; elif [ "$via" -eq 0 ]; then v=NOT_VIA_BIN; elif [ $rc -eq 0 ]; then v=PASS; else v=FAIL; fi
             echo "CASE $n $v rc=$rc imports_via_bin=$via ${why}" | tee -a ../out/cases.txt
