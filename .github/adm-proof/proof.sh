@@ -10,6 +10,14 @@
 #                                  both present, the uid is the object's
 #   vap_field_manager              a ValidatingAdmissionPolicy denying request.options.fieldManager == 'blocked':
 #                                  kubectl create --field-manager=blocked gets 422 (an allowed manager gets 201)
+# r3 (t3/rc17-admission-options-r3): the FIRST review per hook carries the client's original options:
+#   ns_delete_grace_minus1         DELETE Namespace {gracePeriodSeconds:-1} -> -1
+#   crd_delete_options             DELETE CRD {propagationPolicy:Background, gracePeriodSeconds:5, preconditions.uid}
+#   pod_delete_grace_{0,absent,min,max}  DELETE Pod with 0 / no field / int64 min / int64 max -> exactly that
+#   deletecollection_item_options  DELETE configmaps?labelSelector: every item's review has the original options
+#   dryrun_{create,update,patch,delete} (+ _persisted)  dryRun=All -> request.dryRun + options.dryRun [All], nothing stored
+#   ns_finalizing_retry_no_review  a 2nd DELETE of a Namespace held by a finalizer adds NO admission review
+#   vap_pod_delete_grace_*         a Warn VAP's messageExpression reports request.options.gracePeriodSeconds (CEL view)
 set -Eeuo pipefail
 B=$1; SIDE=$2; O=$3; HERE=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$O"; : >"$O/cases.txt"
@@ -44,8 +52,20 @@ metadata: {name: rk-adm-echo-$lk}
 webhooks:
 - name: $lk.echo.rk-adm.test
   clientConfig: {url: "https://127.0.0.1:$PORT/$lk", caBundle: "$CA"}
-  rules: [{apiGroups: [""], apiVersions: [v1], resources: [configmaps], operations: [CREATE, UPDATE, DELETE], scope: Namespaced}]
+  rules:
+  - {apiGroups: [""], apiVersions: [v1], resources: [configmaps], operations: [CREATE, UPDATE, DELETE], scope: Namespaced}
+  - {apiGroups: [""], apiVersions: [v1], resources: [pods], operations: [DELETE], scope: Namespaced}
   namespaceSelector: {matchLabels: {rk-adm: "1"}}
+  admissionReviewVersions: [v1]
+  sideEffects: None
+  failurePolicy: Fail
+  timeoutSeconds: 10
+- name: $lk.cluster.echo.rk-adm.test
+  clientConfig: {url: "https://127.0.0.1:$PORT/$lk", caBundle: "$CA"}
+  rules:
+  - {apiGroups: [""], apiVersions: [v1], resources: [namespaces], operations: [DELETE], scope: Cluster}
+  - {apiGroups: [apiextensions.k8s.io], apiVersions: [v1], resources: [customresourcedefinitions], operations: [DELETE], scope: Cluster}
+  objectSelector: {matchLabels: {rk-adm: "1"}}
   admissionReviewVersions: [v1]
   sideEffects: None
   failurePolicy: Fail
@@ -149,3 +169,140 @@ log "VAP: blocked=$blocked allowed=$allowed (dry-run allowed=$ok_code)"
 [ "$blocked" = 422 ] && [ "$allowed" = 201 ] && case_line vap_field_manager PASS "fieldManager=blocked -> 422, allowed -> 201" \
   || case_line vap_field_manager FAIL "fieldManager=blocked -> ${blocked:-?} (want 422), allowed -> ${allowed:-?} (want 201)"
 log "cases: $(grep -c ' PASS ' "$O/cases.txt" || true) PASS, $(grep -c ' FAIL ' "$O/cases.txt" || true) FAIL ($SIDE)"
+
+# ------------------------------------------------------------------------------------------------- r3
+first() { # mark name op python-expr: the FIRST review per hook (validating AND mutating) after mark satisfies expr
+  python3 -I - "$WL" "$1" "$2" "$3" "$4" <<'PY' && return 0 || return 1
+import json, sys
+wl, mark, name, op, expr = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4], sys.argv[5]
+recs = [json.loads(l) for l in open(wl).read().splitlines()[mark:] if l.strip()]
+firsts = {}
+for r in recs:
+    if r["name"] == name and r["operation"] == op and r["hook"] not in firsts:
+        firsts[r["hook"]] = r
+ok = True
+for h in ("validating", "mutating"):
+    r = firsts.get(h)
+    if r is None:
+        print(f"  {h} {op} {name}: NO review"); ok = False; continue
+    o = r.get("options") or {}
+    good = bool(eval(expr, {}, {"o": o, "r": r}))
+    ok = ok and good
+    print(f"  {h} {op} {name} first: dryRun={r.get('dryRun')} options={json.dumps(o, sort_keys=True)}")
+sys.exit(0 if ok else 1)
+PY
+}
+fcase() { # id mark name op expr
+  local out; if out=$(first "${@:2}" 2>&1); then case_line "$1" PASS "$(echo "$out" | tr '\n' ' ' | cut -c1-300)"
+  else case_line "$1" FAIL "want first-review options $5; saw: $(echo "$out" | tr '\n' ' ' | cut -c1-400)"; fi; echo "$1: $out" >>"$O/evidence.txt"; }
+nrev() { python3 -I -c 'import json,sys; print(sum(1 for l in open(sys.argv[1]) if l.strip() and (lambda r: r["name"]==sys.argv[2] and r["operation"]=="DELETE" and r["hook"]==sys.argv[3])(json.loads(l))))' "$WL" "$1" "$2"; }
+draw() { # path json-body -> stderr+stdout of a raw DELETE (warnings included)
+  printf '%s' "$2" >"$R/del.json"; k delete --raw "$1" -f "$R/del.json" 2>&1 || true; }
+I64MIN=-9223372036854775808; I64MAX=9223372036854775807
+
+log "[r3-1] Namespace DELETE gracePeriodSeconds=-1"
+k create namespace rk-adm-ns1 >/dev/null 2>>"$O/ops.err" || true; k label namespace rk-adm-ns1 rk-adm=1 >/dev/null 2>>"$O/ops.err" || true
+m=$(mark); draw /api/v1/namespaces/rk-adm-ns1 '{"kind":"DeleteOptions","apiVersion":"v1","gracePeriodSeconds":-1}' >"$O/ns1-delete.out"
+fcase ns_delete_grace_minus1 "$m" rk-adm-ns1 DELETE 'o.get("gracePeriodSeconds") == -1'
+
+log "[r3-2] CRD DELETE with options"
+k apply -f - >/dev/null 2>>"$O/ops.err" <<'EOF' || log "CRD apply failed"
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata: {name: gadgets.rkadm.example.com, labels: {rk-adm: "1"}}
+spec:
+  group: rkadm.example.com
+  scope: Namespaced
+  names: {plural: gadgets, singular: gadget, kind: Gadget}
+  versions: [{name: v1, served: true, storage: true, schema: {openAPIV3Schema: {type: object, x-kubernetes-preserve-unknown-fields: true}}}]
+EOF
+for _ in $(seq 1 30); do [ "$(k get crd gadgets.rkadm.example.com -o 'jsonpath={.status.conditions[?(@.type=="Established")].status}' 2>/dev/null)" = True ] && break; sleep 1; done
+CUID=$(k get crd gadgets.rkadm.example.com -o 'jsonpath={.metadata.uid}' 2>/dev/null || true)
+m=$(mark); draw /apis/apiextensions.k8s.io/v1/customresourcedefinitions/gadgets.rkadm.example.com \
+  "{\"kind\":\"DeleteOptions\",\"apiVersion\":\"v1\",\"gracePeriodSeconds\":5,\"propagationPolicy\":\"Background\",\"preconditions\":{\"uid\":\"$CUID\"}}" >"$O/crd-delete.out"
+fcase crd_delete_options "$m" gadgets.rkadm.example.com DELETE "o.get('gracePeriodSeconds') == 5 and o.get('propagationPolicy') == 'Background' and (o.get('preconditions') or {}).get('uid') == '$CUID'"
+
+log "[r3-3] Pod DELETE grace 0 / absent / int64 min / int64 max (+ Warn VAP view)"
+k apply -f - >/dev/null 2>>"$O/ops.err" <<EOF || log "Warn VAP apply failed"
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: {name: rk-adm-warn-delete-options}
+spec:
+  failurePolicy: Ignore
+  matchConstraints:
+    namespaceSelector: {matchLabels: {rk-adm: "1"}}
+    resourceRules: [{apiGroups: [""], apiVersions: [v1], resources: [pods], operations: [DELETE]}]
+  validations:
+  - expression: "false"
+    message: "rkopts unavailable"
+    messageExpression: "'rkopts grace=' + (has(request.options) && has(request.options.gracePeriodSeconds) ? string(request.options.gracePeriodSeconds) : 'absent')"
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: rk-adm-warn-delete-options}
+spec:
+  policyName: rk-adm-warn-delete-options
+  validationActions: [Warn]
+  matchResources: {namespaceSelector: {matchLabels: {rk-adm: "1"}}}
+EOF
+pod() { cat <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: $1, namespace: $NS}
+spec: {terminationGracePeriodSeconds: 30, containers: [{name: c, image: registry.k8s.io/pause:3.10}]}
+EOF
+}
+for n in rk-vapwarm rk-pg0 rk-pgabs rk-pgmin rk-pgmax; do pod "$n" | k apply -f - >/dev/null 2>>"$O/ops.err" || true; done
+# the Warn VAP is live once a warm-up delete reports a warning (up to 60 s)
+for _ in $(seq 1 30); do pod rk-vapwarm | k apply -f - >/dev/null 2>&1 || true; w=$(draw "/api/v1/namespaces/$NS/pods/rk-vapwarm" '{"kind":"DeleteOptions","apiVersion":"v1","gracePeriodSeconds":0}'); grep -q rkopts <<<"$w" && break; sleep 2; done
+pgcase() { # id pod body expr vap-expected
+  local m out; m=$(mark); out=$(draw "/api/v1/namespaces/$NS/pods/$2" "$3"); echo "$2: $out" >>"$O/pod-delete.out"
+  fcase "$1" "$m" "$2" DELETE "$4"
+  if grep -q "rkopts grace=$5\b" <<<"$out"; then case_line "vap_$1" PASS "Warn VAP: $(grep -o 'rkopts grace=[^ "]*' <<<"$out" | head -1)"
+  else case_line "vap_$1" FAIL "Warn VAP want 'rkopts grace=$5'; client saw: $(tr '\n' ' ' <<<"$out" | cut -c1-250)"; fi; }
+pgcase pod_delete_grace_0 rk-pg0 '{"kind":"DeleteOptions","apiVersion":"v1","gracePeriodSeconds":0}' 'o.get("gracePeriodSeconds") == 0' 0
+pgcase pod_delete_grace_absent rk-pgabs '{"kind":"DeleteOptions","apiVersion":"v1"}' '"gracePeriodSeconds" not in o' absent
+pgcase pod_delete_grace_min rk-pgmin "{\"kind\":\"DeleteOptions\",\"apiVersion\":\"v1\",\"gracePeriodSeconds\":$I64MIN}" "o.get('gracePeriodSeconds') == $I64MIN" "$I64MIN"
+pgcase pod_delete_grace_max rk-pgmax "{\"kind\":\"DeleteOptions\",\"apiVersion\":\"v1\",\"gracePeriodSeconds\":$I64MAX}" "o.get('gracePeriodSeconds') == $I64MAX" "$I64MAX"
+
+log "[r3-4] DeleteCollection: every item's review has the original options"
+for n in rk-dc1 rk-dc2 rk-dc3; do k -n "$NS" create configmap "$n" >/dev/null 2>>"$O/ops.err" || true; k -n "$NS" label configmap "$n" set=dc >/dev/null 2>>"$O/ops.err" || true; done
+m=$(mark); draw "/api/v1/namespaces/$NS/configmaps?labelSelector=set%3Ddc" '{"kind":"DeleteOptions","apiVersion":"v1","gracePeriodSeconds":0,"propagationPolicy":"Background"}' >"$O/dc-delete.out"
+dcok=0; dcwhy=""; for n in rk-dc1 rk-dc2 rk-dc3; do if out=$(first "$m" "$n" DELETE 'o.get("gracePeriodSeconds") == 0 and o.get("propagationPolicy") == "Background"' 2>&1); then dcok=$((dcok + 1)); fi; dcwhy+="$(echo "$out" | tr '\n' ' ' | cut -c1-160) "; done
+left=$(k -n "$NS" get configmaps -l set=dc --no-headers 2>/dev/null | wc -l || true)
+[ "$dcok" = 3 ] && [ "$left" = 0 ] && case_line deletecollection_item_options PASS "3/3 items: first review per hook has gracePeriodSeconds 0 + Background; 0 left: $dcwhy" \
+  || case_line deletecollection_item_options FAIL "$dcok/3 items with the original options, $left left: $dcwhy"
+
+log "[r3-5] dryRun=All on create/update/patch/delete"
+k -n "$NS" create configmap rk-dry --from-literal=k=v1 >/dev/null 2>>"$O/ops.err" || true
+DRY='r.get("dryRun") is True and o.get("dryRun") == ["All"]'
+m=$(mark); k -n "$NS" create configmap rk-dry-new --from-literal=k=v1 --dry-run=server >/dev/null 2>>"$O/ops.err" || true
+fcase dryrun_create "$m" rk-dry-new CREATE "$DRY"
+k -n "$NS" get configmap rk-dry-new >/dev/null 2>&1 && case_line dryrun_create_persisted FAIL "dry-run create stored rk-dry-new" || case_line dryrun_create_persisted PASS "nothing stored"
+k -n "$NS" get configmap rk-dry -o json 2>>"$O/ops.err" | python3 -Ic 'import json,sys; d=json.load(sys.stdin); d["data"]["k"]="v2"; print(json.dumps(d))' >"$R/upd.json" || true
+m=$(mark); k replace --dry-run=server -f "$R/upd.json" >/dev/null 2>>"$O/ops.err" || true
+fcase dryrun_update "$m" rk-dry UPDATE "$DRY"
+m2=$(mark); k -n "$NS" patch configmap rk-dry --type=merge -p '{"data":{"k":"v3"}}' --dry-run=server >/dev/null 2>>"$O/ops.err" || true
+fcase dryrun_patch "$m2" rk-dry UPDATE "$DRY"
+m3=$(mark); k -n "$NS" delete configmap rk-dry --dry-run=server >/dev/null 2>>"$O/ops.err" || true
+fcase dryrun_delete "$m3" rk-dry DELETE "$DRY"
+v=$(k -n "$NS" get configmap rk-dry -o 'jsonpath={.data.k}' 2>&1 || true)
+[ "$v" = v1 ] && case_line dryrun_update_patch_delete_persisted PASS "rk-dry still exists with k=v1 after dry-run update, patch and delete" \
+  || case_line dryrun_update_patch_delete_persisted FAIL "rk-dry after dry-run update/patch/delete: '$v'"
+
+log "[r3-6] finalizing Namespace: a DELETE retry adds no admission review"
+k apply -f - >/dev/null 2>>"$O/ops.err" <<'EOF' || log "ns2 apply failed"
+apiVersion: v1
+kind: Namespace
+metadata: {name: rk-adm-ns2, labels: {rk-adm: "1"}, finalizers: [rk-adm.test/hold]}
+EOF
+k delete namespace rk-adm-ns2 --wait=false >"$O/ns2-delete1.out" 2>&1 || true
+sleep 20   # the namespace controller's own work settles first (its final DELETE is not the retry under test)
+ph=$(k get namespace rk-adm-ns2 -o 'jsonpath={.status.phase}' 2>&1 || true); v1=$(nrev rk-adm-ns2 validating); u1=$(nrev rk-adm-ns2 mutating)
+rc2=0; k delete namespace rk-adm-ns2 --wait=false >"$O/ns2-delete2.out" 2>&1 || rc2=$?
+sleep 5; v2=$(nrev rk-adm-ns2 validating); u2=$(nrev rk-adm-ns2 mutating)
+[ "$ph" = Terminating ] && [ "$v1" -ge 1 ] && [ "$u1" -ge 1 ] && [ "$v2" = "$v1" ] && [ "$u2" = "$u1" ] \
+  && case_line ns_finalizing_retry_no_review PASS "rk-adm-ns2 $ph (finalizer held): reviews validating/mutating $v1/$u1 -> after the retry (kubectl rc=$rc2: $(tr '\n' ' ' <"$O/ns2-delete2.out" | cut -c1-120)) $v2/$u2" \
+  || case_line ns_finalizing_retry_no_review FAIL "rk-adm-ns2 phase=$ph reviews v/m $v1/$u1 -> $v2/$u2 after the retry (rc=$rc2: $(tr '\n' ' ' <"$O/ns2-delete2.out" | cut -c1-160))"
+k patch namespace rk-adm-ns2 --type=merge -p '{"metadata":{"finalizers":null}}' >/dev/null 2>&1 || true
+log "r3 cases: $(grep -c ' PASS ' "$O/cases.txt" || true) PASS, $(grep -c ' FAIL ' "$O/cases.txt" || true) FAIL ($SIDE)"
