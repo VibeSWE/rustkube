@@ -61,11 +61,12 @@
 //! `(driver, volume_handle)`, but every pod keeps its own [`DesiredMount`]
 //! (its own `readOnly`, publish secrets / context, access mode, `fsGroup`)
 //! and its durable on-disk directory (PV name, like stock kubelet) separate
-//! from its pod-local volume alias. Pods are recorded as consumers of the
-//! global stage in its journal *before* `NodeStageVolume` / each staged
-//! `NodePublishVolume`; the last consumer(s) stay pinned
-//! ([`VolumeManager::is_pod_unmounted`] is `false`) until the global unstage
-//! and its cleanup succeed, across restarts.
+//! from its pod-local volume alias. Stage owners are derived, never
+//! journaled (rc17 audit2 r8 S1, like upstream): a stage belongs to its
+//! desired pods and to every pod whose journal references it (its pending
+//! journal is durable before its `NodePublishVolume`). The global record
+//! holds stage state only, and a stage is unstaged only behind a synced
+//! desired state and a matching record ([`unstage_step`]).
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -187,8 +188,6 @@ enum HoldKind {
 /// One schedulable unit of a volume actor, with its own back-off.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 enum Slot {
-    /// The durable stage owner record ([`Op::Record`]).
-    Record,
     /// The driver's capability probe.
     Caps,
     /// `NodeStageVolume` of a stage that is not (or no longer) staged.
@@ -362,7 +361,8 @@ enum Op {
     },
     Stage {
         spec: CsiVolumeSpec,
-        /// Pods the stage is for (journaled before the RPC).
+        /// The desired pods the stage is for (the backend resolves the
+        /// stage's inputs through one of them; never journaled).
         consumers: Vec<PodUid>,
         /// `volume_mount_group` (driver has `VOLUME_MOUNT_GROUP`).
         mount_group: Option<u32>,
@@ -387,19 +387,6 @@ enum Op {
         plugin: VolumePlugin,
         csi: Option<CsiIdentity>,
         dir_name: String,
-        /// The pod is a (still pinned) consumer of the global stage: it is
-        /// persisted in the global journal before the pod journal goes.
-        staged: bool,
-    },
-    /// Durably rewrites the stage owners in the global journal, in one
-    /// atomic step: the desired pods not pinned yet (`pin`) and every
-    /// in-memory owner (`keep`) added, the released ones
-    /// ([`crate::ActualVolume::retiring`]) removed.
-    Record {
-        csi: CsiIdentity,
-        pin: Vec<PodUid>,
-        keep: Vec<PodUid>,
-        retire: Vec<PodUid>,
     },
 }
 
@@ -509,7 +496,6 @@ fn charge(op: &Op, turn: &Slot) -> (Slot, bool) {
         Op::Stage { verify: false, .. } => (Slot::Stage, false),
         Op::Stage { verify: true, .. } => (Slot::Verify, false),
         Op::Unstage { .. } => (Slot::Unstage, false),
-        Op::Record { .. } => (Slot::Record, false),
         Op::Unpublish { .. } => (turn.clone(), true),
         Op::Publish { .. } => (turn.clone(), false),
     }
@@ -528,8 +514,8 @@ fn ends_turn(op: &Op) -> bool {
 enum Outcome {
     Done,
     Caps(NodeCapabilities),
-    /// A stage verify found the stage lost: recorded as a mount point,
-    /// no longer one (or another root is there).
+    /// A stage verify (or a record restore) found the stage lost: recorded
+    /// as a mount point, no longer one (or another root is there).
     StageLost,
     /// A completed stage: whether it is a mount point, and its root.
     Staged(bool, Option<Root>),
@@ -547,7 +533,8 @@ fn csi_identity(spec: &CsiVolumeSpec) -> CsiIdentity {
 
 /// Next step for `key` at `now` (pure; see the module docs). `only`:
 /// re-plan just that slot (a selected op keeps its turn through its
-/// preflight). Otherwise the stage owner record goes first, then target
+/// preflight). Otherwise an absent global record is recreated first, then
+/// target
 /// slots take turns round-robin after the volume's cursor, a slot in
 /// back-off being skipped; with nothing left to publish, the unstage.
 fn plan(st: &State, key: &UniqueVolumeName, now: Instant, only: Option<&Slot>) -> Plan {
@@ -557,13 +544,6 @@ fn plan(st: &State, key: &UniqueVolumeName, now: Instant, only: Option<&Slot>) -
         return Plan::Exit;
     }
     let ready = |slot: &Slot, unpublish: bool| slot_ready(st, key, slot, unpublish, now);
-    if only.is_none() {
-        if let Some(op) = actual.and_then(|a| record_step(a, desired)) {
-            if ready(&Slot::Record, false) {
-                return Plan::Run(Box::new(op), Slot::Record);
-            }
-        }
-    }
     let turns = match only {
         Some(slot) => vec![slot.clone()],
         None => rotation(candidates(desired, actual), st.cursor.get(key)),
@@ -654,7 +634,6 @@ fn slot_op(
                 plugin: a.plugin,
                 csi: a.csi.clone(),
                 dir_name: dir.to_owned(),
-                staged: a.consumers.contains(pod),
             });
         }
     }
@@ -751,12 +730,17 @@ fn verify_op(d: &DesiredVolume, a: &ActualVolume) -> Option<Op> {
 
 /// With every target settled: the unstage of a stage nobody wants or
 /// publishes any more (`ready`: the unstage slot is not backing off), or
-/// the actor's exit. A reconstructed stage is released only once the
-/// desired state is populated, or every pin on it belongs to a pod the
-/// kubelet removed or that a complete pod list proved departed, or (no pin
-/// at all) a complete pod list confirmed it unowned (rc17 audit2
-/// RC16FC-05-D). `NodeUnstageVolume` itself still waits for every
-/// unresolved hold and for any publication a re-scan adopts.
+/// the actor's exit. Its owners are derived (rc17 audit2 r8 S1): no desired
+/// pod and no publication in any state (each backed by its pod journal),
+/// behind a synced desired state for the volume: the desired state was
+/// populated ([`VolumeManager::mark_desired_state_populated`]: every pod
+/// source processed since start), or a complete pod list taken after it
+/// lost its last holder confirmed it unowned
+/// ([`VolumeManager::confirm_unowned_stages`]), or this process staged it
+/// with no reconstructed attribution merged into it (a pod not populated
+/// yet has no journal, so no publication to strand). `NodeUnstageVolume`
+/// itself still requires a matching global record ([`unstage`]) and waits
+/// for every unresolved hold and for any publication a re-scan adopts.
 fn unstage_step(
     st: &State,
     desired: Option<&DesiredVolume>,
@@ -776,53 +760,13 @@ fn unstage_step(
     if a.global == GlobalMountState::NotStaged {
         return Plan::Exit;
     }
-    let pinned = !a.consumers.is_empty();
-    let releasable = st.populated
-        || !a.reconstructed
-        || (pinned
-            && a.consumers
-                .iter()
-                .all(|c| st.released.contains(c) || a.departed.contains(c)))
-        || (!pinned && a.unowned_confirmed);
+    let releasable = st.populated || !a.reconstructed || a.unowned_confirmed;
     match &a.csi {
         Some(csi) if releasable && ready(&Slot::Unstage) => {
             Plan::Run(Box::new(Op::Unstage { csi: csi.clone() }), Slot::Unstage)
         }
         _ => Plan::Idle,
     }
-}
-
-/// The [`Op::Record`] of a staged volume's owner record: desired pods not
-/// pinned yet (a successor is durable before any owner can be retired), and
-/// released owners still listed (not re-added since). An owner is retired
-/// only together with every remaining owner, in one atomic write.
-fn record_step(a: &ActualVolume, desired: Option<&DesiredVolume>) -> Option<Op> {
-    let csi = a.csi.as_ref().filter(|c| !c.ephemeral)?;
-    let pin: Vec<PodUid> = match desired {
-        Some(d) if a.global == GlobalMountState::Staged && a.stage_required == Some(true) => d
-            .pods
-            .keys()
-            .filter(|p| !a.consumers.contains(*p))
-            .cloned()
-            .collect(),
-        _ => Vec::new(),
-    };
-    let keep: Vec<PodUid> = a.consumers.iter().cloned().collect();
-    let retire: Vec<PodUid> = if keep.is_empty() && pin.is_empty() {
-        Vec::new()
-    } else {
-        a.retiring
-            .iter()
-            .filter(|p| !a.consumers.contains(*p))
-            .cloned()
-            .collect()
-    };
-    (!pin.is_empty() || !retire.is_empty()).then(|| Op::Record {
-        csi: csi.clone(),
-        pin,
-        keep,
-        retire,
-    })
 }
 
 /// Whether a (possibly reconstructed) publication of `pod` may be torn
@@ -832,66 +776,11 @@ fn may_release(st: &State, pod: &PodUid, reconstructed: bool) -> bool {
     st.populated || !reconstructed || st.released.contains(pod)
 }
 
-/// Releases stage consumers that no longer need the stage while some other
-/// pod still holds it (desired or publication present). The last holder(s)
-/// stay pinned until the global unstage + cleanup succeed. Before the
-/// desired state is populated only pods the kubelet removed explicitly are
-/// released (a reconstructed consumer may still be re-added), so deleting
-/// one pod never waits on another pod's reconstructed publication.
-/// Returns whether anything changed.
-fn prune_consumers(st: &mut State, key: &UniqueVolumeName) -> bool {
-    let populated = st.populated;
-    let released = &st.released;
-    let desired = st.dsw.volume(key);
-    let Some(v) = st.asw.volume_mut(key) else {
-        return false;
-    };
-    let wanted = |p: &PodUid| desired.is_some_and(|d| d.pods.contains_key(p));
-    let any_holder = desired.is_some_and(|d| !d.pods.is_empty()) || v.has_publications();
-    if !any_holder || v.consumers.is_empty() {
-        return false;
-    }
-    let (keep, dropped): (BTreeSet<PodUid>, BTreeSet<PodUid>) =
-        v.consumers.iter().cloned().partition(|c| {
-            wanted(c)
-                || v.holds_pod(c)
-                || !(populated || released.contains(c) || v.departed.contains(c))
-        });
-    // The last pin stays until the stage's own unstage and cleanup: a
-    // desired pod that is not pinned yet (its publish held before it
-    // began) is no holder, and nothing is released while nobody else is
-    // pinned (rc17 audit2 RC16FC-05-D).
-    if dropped.is_empty() || keep.is_empty() {
-        return false;
-    }
-    v.consumers = keep;
-    v.departed.retain(|p| !dropped.contains(p));
-    // The global journal still lists them: the actor removes them durably
-    // together with every remaining owner ([`Op::Record`]), so a released
-    // pod never pins the stage again after a restart.
-    if v.csi.as_ref().is_some_and(|c| !c.ephemeral) {
-        v.retiring.extend(dropped);
-    }
-    true
-}
-
 /// Marks the transitional ASW state for `op`.
 fn begin(st: &mut State, key: &UniqueVolumeName, op: &Op) {
     match op {
         Op::Capabilities { .. } => {}
-        // The pins in flight hold the volume until the write's outcome is
-        // reconciled (rc17 audit2 RC16FC-05-D-record).
-        Op::Record { pin, .. } => {
-            if let Some(v) = st.asw.volume_mut(key) {
-                v.recording.extend(pin.iter().cloned());
-            }
-        }
-        Op::Stage {
-            spec,
-            consumers,
-            verify,
-            ..
-        } => {
+        Op::Stage { spec, verify, .. } => {
             let v = st
                 .asw
                 .entry(key, VolumePlugin::Csi, Some(csi_identity(spec)));
@@ -900,9 +789,6 @@ fn begin(st: &mut State, key: &UniqueVolumeName, op: &Op) {
             if !*verify {
                 v.global = GlobalMountState::Staging;
             }
-            v.consumers.extend(consumers.iter().cloned());
-            v.retiring.retain(|p| !consumers.contains(p));
-            v.departed.retain(|p| !consumers.contains(p));
         }
         Op::Unstage { .. } => {
             if let Some(v) = st.asw.volume_mut(key) {
@@ -910,21 +796,12 @@ fn begin(st: &mut State, key: &UniqueVolumeName, op: &Op) {
             }
         }
         Op::Publish {
-            pod,
-            mount,
-            staged,
-            live,
-            ..
+            pod, mount, live, ..
         } => {
             let spec = &mount.spec;
             let v = st
                 .asw
                 .entry(key, spec.plugin(), spec.as_csi().map(csi_identity));
-            if *staged {
-                v.consumers.insert(pod.clone());
-                v.retiring.remove(pod);
-                v.departed.remove(pod);
-            }
             let m = v.pods.entry(pod.clone()).or_insert_with(|| ActualPodMount {
                 dir_name: mount.dir_name.clone(),
                 spec_name: mount.spec_name.clone(),
@@ -985,15 +862,9 @@ fn complete(st: &mut State, key: &UniqueVolumeName, op: &Op, result: &Result<Out
             v.mount_group = Some(caps.contains(NodeCapabilities::VOLUME_MOUNT_GROUP));
         }
     }
-    let desired_pods: BTreeSet<PodUid> = st
-        .dsw
-        .volume(key)
-        .map(|d| d.pods.keys().cloned().collect())
-        .unwrap_or_default();
     let Some(v) = st.asw.volume_mut(key) else {
         return;
     };
-    let mut released = false;
     match (op, result) {
         // Confirmed loss: re-staged as a first stage.
         (Op::Stage { verify: true, .. }, Ok(Outcome::StageLost)) => demote_stage(v),
@@ -1008,43 +879,10 @@ fn complete(st: &mut State, key: &UniqueVolumeName, op: &Op, result: &Result<Out
             }
         }
         (Op::Unstage { .. }, Ok(_)) => {
-            // Unstage *and* the global dir cleanup succeeded: release every
-            // consumer still pinned to the stage.
+            // Unstage *and* the global dir cleanup succeeded.
             v.global = GlobalMountState::NotStaged;
-            v.consumers.clear();
-            v.departed.clear();
-            // The global journal is gone with the stage.
-            v.retiring.clear();
-            v.recording.clear();
             v.stage_mounted = None;
             v.stage_root = None;
-        }
-        (Op::Record { pin, retire, .. }, Ok(_)) => {
-            v.retiring.retain(|p| !retire.contains(p));
-            v.recording.retain(|p| !pin.contains(p));
-            // Durable now: pinned owners of the stage, also a pod removed
-            // while the write was in flight (the kubelet's removal marked
-            // it released): its release obligation is kept until a durable
-            // retirement or the final unstage (rc17 audit2
-            // RC16FC-05-D-record).
-            if v.global != GlobalMountState::NotStaged {
-                v.consumers.extend(pin.iter().cloned());
-                v.retiring.retain(|p| !pin.contains(p));
-                v.departed.retain(|p| !pin.contains(p));
-            }
-            released = true;
-        }
-        (Op::Record { pin, .. }, Err(_)) => {
-            v.recording.retain(|p| !pin.contains(p));
-            // The write may have reached the disk: a pin its pod no longer
-            // wants is retired durably rather than forgotten.
-            if v.global != GlobalMountState::NotStaged {
-                for p in pin {
-                    if !desired_pods.contains(p) {
-                        v.retiring.insert(p.clone());
-                    }
-                }
-            }
         }
         (Op::Publish { pod, mount, .. }, Ok(outcome)) => {
             if let Some(m) = v.pods.get_mut(pod) {
@@ -1084,7 +922,6 @@ fn complete(st: &mut State, key: &UniqueVolumeName, op: &Op, result: &Result<Out
         }
         (Op::Unpublish { pod, dir_name, .. }, Ok(_)) => {
             v.remove_publication(pod, dir_name);
-            released = true;
         }
         _ => {}
     }
@@ -1097,9 +934,6 @@ fn complete(st: &mut State, key: &UniqueVolumeName, op: &Op, result: &Result<Out
             v.failures = v.failures.saturating_add(1);
             v.last_error = Some(e.to_string());
         }
-    }
-    if released {
-        prune_consumers(st, key);
     }
 }
 
@@ -1186,8 +1020,8 @@ impl<B: VolumeBackend> Shared<B> {
         self.mounts.snapshot().map_err(Error::from)
     }
 
-    fn global_journal(&self, spec: &CsiVolumeSpec, consumers: &[PodUid]) -> VolData {
-        let mut j = VolData {
+    fn global_journal(&self, spec: &CsiVolumeSpec) -> VolData {
+        VolData {
             driver_name: spec.driver.clone(),
             volume_handle: spec.volume_handle.clone(),
             node_name: self.config.node_name.clone(),
@@ -1195,10 +1029,7 @@ impl<B: VolumeBackend> Shared<B> {
             volume_lifecycle_mode: "Persistent".to_owned(),
             state: JournalState::Pending,
             ..VolData::default()
-        };
-        let pods: Vec<String> = consumers.iter().map(|p| p.as_str().to_owned()).collect();
-        j.merge_consumers(&pods);
-        j
+        }
     }
 
     /// Host path of a pod's actual mount (publish target or built-in dir).
@@ -1403,9 +1234,8 @@ async fn run_actor<B: VolumeBackend>(
 ) {
     loop {
         let now = Instant::now();
-        let (step, pruned, wake) = {
+        let (step, wake) = {
             let mut st = shared.lock();
-            let pruned = prune_consumers(&mut st, &key);
             drop_stale_backoff(&mut st, &key);
             match plan_paced(&shared, &mut st, &key, now) {
                 Plan::Exit => {
@@ -1419,29 +1249,26 @@ async fn run_actor<B: VolumeBackend>(
                     return;
                 }
                 // Idle until nudged, or until a slot's back-off ends.
-                Plan::Idle => (None, pruned, next_retry(&st, &key, now)),
+                Plan::Idle => (None, next_retry(&st, &key, now)),
                 // Never (re)stage, publish or tear down under an in-flight
                 // `NodeExpandVolume`; its lease wakes this actor when done.
                 Plan::Run(op, _) if st.expanding.contains(&key) && excludes_expansion(&op) => {
-                    (None, pruned, None)
+                    (None, None)
                 }
                 Plan::Run(op, turn) if refresh_request(&op).is_some() => {
-                    (Some(Step::Refresh(op, turn)), pruned, None)
+                    (Some(Step::Refresh(op, turn)), None)
                 }
                 Plan::Run(op, turn) => {
                     begin(&mut st, &key, &op);
                     if excludes_expansion(&op) {
                         st.exclusive.insert(key.clone());
                     }
-                    (Some(Step::Begun(op, turn, None)), pruned, None)
+                    (Some(Step::Begun(op, turn, None)), None)
                 }
             }
         };
         let (op, turn, fresh) = match step {
             None => {
-                if pruned {
-                    shared.bump();
-                }
                 match wake {
                     Some(at) => drop(tokio::time::timeout_at(at, notify.notified()).await),
                     None => notify.notified().await,
@@ -1669,7 +1496,11 @@ async fn observe_stage<B: VolumeBackend>(shared: &Arc<Shared<B>>, key: &UniqueVo
         let Some(csi) = v.csi.as_ref() else {
             return Seen::NotApplicable;
         };
-        if v.stage_required == Some(false) || v.global != GlobalMountState::Staged {
+        let staged = matches!(
+            v.global,
+            GlobalMountState::Staged | GlobalMountState::Unstaging
+        );
+        if v.stage_required == Some(false) || !staged {
             return Seen::NotApplicable;
         }
         if v.stage_mounted == Some(false) {
@@ -1734,9 +1565,9 @@ fn unverified_root(spec_name: &str, pod: &PodUid, path: &Path, why: &str) -> Err
 /// The desired pods of `keys` changed (added, updated or removed):
 /// level-triggered ownership reconciliation (rc17 audit2
 /// RC16FC-05-D-reconcile, r7 R3). A volume desired again loses an earlier
-/// "confirmed unowned" verdict; a reconstructed stage that nobody pins,
-/// wants or publishes any more asks the caller for its complete pod list
-/// again ([`VolumeManager::reconcile_signal`]). A desired volume of an
+/// "confirmed unowned" verdict; a reconstructed stage that nobody wants or
+/// publishes any more asks the caller for its complete pod list again
+/// ([`VolumeManager::reconcile_signal`]). A desired volume of an
 /// unrecorded stage's driver and handle hash adopts it.
 fn desires_changed<B: VolumeBackend>(
     shared: &Arc<Shared<B>>,
@@ -1755,8 +1586,6 @@ fn desires_changed<B: VolumeBackend>(
         if desired {
             v.unowned_confirmed = false;
         } else if v.reconstructed
-            && v.consumers.is_empty()
-            && v.recording.is_empty()
             && v.global != GlobalMountState::NotStaged
             && !v.has_publications()
             && !v.unowned_confirmed
@@ -1772,9 +1601,10 @@ fn desires_changed<B: VolumeBackend>(
 /// rc17 r7 I3: an unrecorded mounted stage of the desired volume `key`
 /// (same driver, `sha256(volume handle)` naming its directory) is adopted:
 /// the registration proves its identity, so it becomes a reconstructed
-/// `Staged` volume whose root is recorded now; its global record is
-/// recreated durably from that proof by its first owner credit
-/// ([`credit_owners`]). An unreadable root leaves it unrecorded (held).
+/// `Staged` volume whose root is recorded now. Its global record stays
+/// absent, so its unstage is held with a reported reason ([`unstage`]);
+/// owners are never journaled (rc17 audit2 r8 S1). An unreadable root
+/// leaves it unrecorded (held).
 fn adopt_unrecorded<B>(shared: &Shared<B>, st: &mut State, key: &UniqueVolumeName) {
     let Some(csi) = st
         .dsw
@@ -1994,7 +1824,6 @@ async fn preflight<B: VolumeBackend>(
             return Preflight::Replan;
         }
     };
-    prune_consumers(&mut st, key);
     let op = match plan(&st, key, Instant::now(), Some(&turn)) {
         Plan::Run(again, _) if same_op(&op, &again) && !st.expanding.contains(key) => *again,
         _ => return Preflight::Replan,
@@ -2019,9 +1848,9 @@ async fn execute<B: VolumeBackend>(
             .map_err(|s| Error::csi("NodeGetCapabilities", s)),
         Op::Stage {
             spec,
-            consumers,
             mount_group,
             verify,
+            ..
         } => {
             if *verify
                 && matches!(
@@ -2031,11 +1860,11 @@ async fn execute<B: VolumeBackend>(
             {
                 return Ok(Outcome::StageLost);
             }
-            stage(shared, fresh.unwrap_or(spec), consumers, *mount_group)
+            stage(shared, fresh.unwrap_or(spec), *mount_group)
                 .await
                 .map(|(mounted, root)| Outcome::Staged(mounted, root))
         }
-        Op::Unstage { csi } => unstage(shared, csi).await.map(|()| Outcome::Done),
+        Op::Unstage { csi } => unstage(shared, csi).await,
         Op::Publish {
             pod,
             mount,
@@ -2076,9 +1905,8 @@ async fn execute<B: VolumeBackend>(
             plugin,
             csi,
             dir_name,
-            staged,
         } => match csi {
-            Some(csi) => unpublish_csi(shared, pod, csi, dir_name, *staged)
+            Some(csi) => unpublish_csi(shared, pod, csi, dir_name)
                 .await
                 .map(|()| Outcome::Done),
             None => {
@@ -2092,21 +1920,6 @@ async fn execute<B: VolumeBackend>(
                 .map(|()| Outcome::Done)
             }
         },
-        Op::Record {
-            csi,
-            pin,
-            keep,
-            retire,
-        } => {
-            let s = Arc::clone(shared);
-            let global = shared.paths.csi_global_dir(&csi.driver, &csi.volume_handle);
-            let keep: Vec<PodUid> = keep.iter().chain(pin).cloned().collect();
-            let retire = retire.clone();
-            let proof = stage_proof(shared, &shared.lock(), key);
-            blocking(move || credit_owners(&s, &global, &keep, &retire, proof.as_ref()))
-                .await
-                .map(|()| Outcome::Done)
-        }
     }
 }
 
@@ -2137,10 +1950,22 @@ fn scrub_csi_status(
     rk_csi_node::Status::new(status.code(), scrubbed)
 }
 
+/// A stage whose record cannot be settled: held, with the reason.
+#[cold]
+#[inline(never)]
+fn record_held(dir: &Path, why: &str) -> Error {
+    Error::new(
+        ErrorKind::NotPublished,
+        format!(
+            "the global stage record in {} is absent and {why}: held",
+            dir.display()
+        ),
+    )
+}
+
 async fn stage<B: VolumeBackend>(
     shared: &Arc<Shared<B>>,
     spec: &CsiVolumeSpec,
-    consumers: &[PodUid],
     mount_group: Option<u32>,
 ) -> Result<(bool, Option<Root>)> {
     let staging = shared
@@ -2148,7 +1973,7 @@ async fn stage<B: VolumeBackend>(
         .csi_staging_path(&spec.driver, &spec.volume_handle);
     {
         let s = Arc::clone(shared);
-        let journal = shared.global_journal(spec, consumers);
+        let journal = shared.global_journal(spec);
         blocking(move || fsops::prepare_stage(&s.root, &s.paths, &s.durable, &journal)).await?;
     }
     let req = NodeStageVolumeRequest {
@@ -2185,9 +2010,9 @@ async fn stage<B: VolumeBackend>(
 
 /// Adopts the publications a successful re-scan of a previously unreadable
 /// `pods/` directory discovered, without ever replacing an in-memory
-/// publication of the same pod at the same directory. Stage consumers are
-/// kept only while the in-memory stage still exists. Returns the touched
-/// volume keys.
+/// publication of the same pod at the same directory. A staged journal it
+/// found attributes the stage ([`ActualVolume::reconstructed`]). Returns
+/// the touched volume keys.
 fn adopt_rescanned(st: &mut State, found: &ActualStateOfWorld) -> Vec<UniqueVolumeName> {
     let mut touched = Vec::new();
     for (key, fv) in found.iter() {
@@ -2199,10 +2024,9 @@ fn adopt_rescanned(st: &mut State, found: &ActualStateOfWorld) -> Vec<UniqueVolu
         for (pod, m) in fv.publications() {
             changed |= v.adopt(pod.clone(), m.clone());
         }
-        if v.global != GlobalMountState::NotStaged {
-            for c in &fv.consumers {
-                changed |= v.consumers.insert(c.clone());
-            }
+        if fv.reconstructed && !v.reconstructed {
+            v.reconstructed = true;
+            changed = true;
         }
         if changed {
             touched.push(key.clone());
@@ -2754,7 +2578,7 @@ async fn run_hold_rescanner<B: VolumeBackend>(shared: Arc<Shared<B>>) {
     }
 }
 
-async fn unstage<B: VolumeBackend>(shared: &Arc<Shared<B>>, csi: &CsiIdentity) -> Result<()> {
+async fn unstage<B: VolumeBackend>(shared: &Arc<Shared<B>>, csi: &CsiIdentity) -> Result<Outcome> {
     check_unresolved_holds(shared).await?;
     // A re-scan may just have adopted a publication of this very volume:
     // it is unpublished first (the planner re-plans after this error).
@@ -2774,7 +2598,21 @@ async fn unstage<B: VolumeBackend>(shared: &Arc<Shared<B>>, csi: &CsiIdentity) -
     let staging = shared
         .paths
         .csi_staging_path(&csi.driver, &csi.volume_handle);
-    blocking(move || fsops::set_journal_state(&dir, JournalState::TearingDown)).await?;
+    // rc17 audit2 RC16FC-05-D-unstage: `NodeUnstageVolume` runs only behind
+    // a durable teardown intent in a record of this very volume.
+    let present = {
+        let dir = dir.clone();
+        blocking(move || match VolData::load(&dir)? {
+            Some(_) => VolData::set_unstaging(&dir).map(|()| true),
+            None => Ok(false),
+        })
+        .await?
+    };
+    if !present {
+        // Owners are never journaled (rc17 audit2 r8 S1): nothing recreates
+        // an absent record, so the stage is held with the reason.
+        return Err(record_held(&dir, "nothing proves it yet"));
+    }
     let req = NodeUnstageVolumeRequest {
         volume_id: csi.volume_handle.clone(),
         staging_target_path: staging.to_string_lossy().into_owned(),
@@ -2791,6 +2629,7 @@ async fn unstage<B: VolumeBackend>(shared: &Arc<Shared<B>>, csi: &CsiIdentity) -
         fsops::cleanup_stage(&s.root, &s.paths, &mounts, &csi.driver, &csi.volume_handle)
     })
     .await
+    .map(|()| Outcome::Done)
 }
 
 /// How [`publish_csi`] publishes (see [`Op::Publish`]).
@@ -2938,16 +2777,17 @@ async fn publish_csi<B: VolumeBackend>(
         ownership_owed: false,
         ..fresh.clone()
     });
-    prepare_target(
-        shared,
-        key,
-        pod,
-        spec,
-        mount,
-        how.staged,
-        (!live).then_some(fresh),
-    )
-    .await?;
+    if !live {
+        // The `pending` journal of a first setup is durable before its
+        // `NodePublishVolume`: it is what attributes the stage to the pod
+        // (rc17 audit2 r8 S1).
+        let s = Arc::clone(shared);
+        let (pod, name) = (pod.clone(), mount.dir_name.clone());
+        blocking(move || {
+            fsops::prepare_publish(&s.root, &s.paths, &s.durable, &pod, &name, &fresh)
+        })
+        .await?;
+    }
     let group = mount.fs_group.filter(|_| how.mount_group);
     let volume_context = publish_volume_context(spec);
     let req = NodePublishVolumeRequest {
@@ -3059,43 +2899,6 @@ async fn settle_live<B: VolumeBackend>(
     }
 }
 
-/// The durable steps before a publish's `NodePublishVolume`: the pod is
-/// credited as an owner of the stage it depends on, then the `pending`
-/// journal of a first setup is written.
-async fn prepare_target<B: VolumeBackend>(
-    shared: &Arc<Shared<B>>,
-    key: &UniqueVolumeName,
-    pod: &PodUid,
-    spec: &CsiVolumeSpec,
-    mount: &DesiredMount,
-    staged: bool,
-    journal: Option<VolData>,
-) -> Result<()> {
-    let proof = staged
-        .then(|| stage_proof(shared, &shared.lock(), key))
-        .flatten();
-    let s = Arc::clone(shared);
-    let (pod, name) = (pod.clone(), mount.dir_name.clone());
-    let global = staged.then(|| {
-        shared
-            .paths
-            .csi_global_dir(&spec.driver, &spec.volume_handle)
-    });
-    blocking(move || {
-        if let Some(global) = global {
-            // Associate the pod with the stage before it can depend on it.
-            credit_owners(&s, &global, std::slice::from_ref(&pod), &[], proof.as_ref())?;
-        }
-        match journal {
-            Some(journal) => {
-                fsops::prepare_publish(&s.root, &s.paths, &s.durable, &pod, &name, &journal)
-            }
-            None => Ok(()),
-        }
-    })
-    .await
-}
-
 /// The local steps after a first setup's `NodePublishVolume`: the owed
 /// ownership walk (`fs_group`), then the completion record. A crash in
 /// between leaves a `pending` journal (ownership still owed) that
@@ -3141,98 +2944,6 @@ async fn finish_first_setup<B: VolumeBackend>(
         fsops::set_journal_complete(&dir)
     })
     .await
-}
-
-/// What proves a staged volume's identity when its global record is absent
-/// (rc17 audit2 r7 R3): this actor staged it (or reconstructed it from a
-/// record), its record says it is a mount point, and the root it recorded.
-#[derive(Clone, Debug)]
-struct StageProof {
-    journal: VolData,
-    staging: PathBuf,
-    root: Root,
-}
-
-/// [`StageProof`] of `key`, from the actual state (`None`: nothing proves
-/// it; an absent record then holds).
-fn stage_proof<B>(shared: &Shared<B>, st: &State, key: &UniqueVolumeName) -> Option<StageProof> {
-    let v = st.asw.volume(key)?;
-    if v.global != GlobalMountState::Staged || v.stage_mounted != Some(true) {
-        return None;
-    }
-    let csi = v.csi.as_ref().filter(|c| !c.ephemeral)?;
-    let root = v.stage_root.clone()?;
-    let pv_name = st
-        .dsw
-        .volume(key)
-        .and_then(|d| d.spec.as_csi().and_then(|c| c.pv_name.clone()))
-        .unwrap_or_default();
-    Some(StageProof {
-        journal: VolData {
-            driver_name: csi.driver.clone(),
-            volume_handle: csi.volume_handle.clone(),
-            node_name: shared.config.node_name.clone(),
-            pv_name,
-            volume_lifecycle_mode: "Persistent".to_owned(),
-            state: JournalState::Complete,
-            stage_mounted: true,
-            ..VolData::default()
-        },
-        staging: shared
-            .paths
-            .csi_staging_path(&csi.driver, &csi.volume_handle),
-        root,
-    })
-}
-
-/// Durably credits stage owners in the global journal of `global` (`keep`
-/// added, `retire` removed in one step). The global journal is the only
-/// truth for stage ownership (rc17 audit2 RC16FC-05-D-journal): when it is
-/// absent it is recreated only from `proof` whose stage observes intact
-/// now; otherwise nothing is credited and the caller holds.
-fn credit_owners<B>(
-    s: &Shared<B>,
-    global: &Path,
-    keep: &[PodUid],
-    retire: &[PodUid],
-    proof: Option<&StageProof>,
-) -> Result<()> {
-    if VolData::load(global)?.is_some() {
-        return fsops::record_stage_owners(&s.paths, &s.durable, global, keep, retire);
-    }
-    let absent = |why: &str| {
-        Error::new(
-            ErrorKind::NotPublished,
-            format!(
-                "the global stage record in {} is absent and {why}: held",
-                global.display()
-            ),
-        )
-    };
-    let Some(proof) = proof else {
-        return Err(absent("nothing proves the stage's identity"));
-    };
-    let mounted = s
-        .mounts
-        .snapshot()
-        .map(|t| t.is_mount_point(&proof.staging));
-    match observe::observe(&proof.staging, Some(&proof.root), mounted) {
-        Observed::Intact => {}
-        Observed::Lost(why) | Observed::Unknown(why) => {
-            return Err(absent(&format!("the stage is not proven intact ({why})")));
-        }
-    }
-    let mut journal = proof.journal.clone();
-    let owners: Vec<String> = keep
-        .iter()
-        .filter(|p| !retire.contains(p))
-        .map(|p| p.as_str().to_owned())
-        .collect();
-    if owners.is_empty() {
-        return Err(absent("no owner remains to record"));
-    }
-    journal.merge_consumers(&owners);
-    journal.store_durable(global, s.paths.root(), &s.durable)
 }
 
 /// An owed ownership walk whose sharing state is uncertain: the journal
@@ -3417,34 +3128,14 @@ async fn unpublish_csi<B: VolumeBackend>(
     pod: &PodUid,
     csi: &CsiIdentity,
     dir_name: &str,
-    staged: bool,
 ) -> Result<()> {
     let dir = shared
         .paths
         .pod_volume_dir(pod, VolumePlugin::Csi, dir_name);
     let target = shared.paths.csi_publish_target(pod, dir_name);
-    // A pinned stage consumer (possibly only known from its pod journal,
-    // e.g. an older global journal without `rkConsumers`) is persisted in
-    // the global journal *before* the pod journal can be deleted, so the
-    // pod stays pinned across restarts until the global unstage succeeds.
-    let global = staged.then(|| shared.paths.csi_global_dir(&csi.driver, &csi.volume_handle));
-    let consumer = pod.clone();
-    let proof = staged
-        .then(|| {
-            let key = UniqueVolumeName::csi(&csi.driver, &csi.volume_handle);
-            stage_proof(shared, &shared.lock(), &key)
-        })
-        .flatten();
-    let s = Arc::clone(shared);
-    blocking(move || {
-        if let Some(global) = global {
-            // The global record keeps the pin before the pod journal goes;
-            // an absent record holds the teardown (rc17 audit2 r7 R3).
-            credit_owners(&s, &global, &[consumer], &[], proof.as_ref())?;
-        }
-        fsops::set_journal_state(&dir, JournalState::TearingDown)
-    })
-    .await?;
+    // The pod journal is the pod's only attribution of the stage (rc17
+    // audit2 r8 S1): it goes only after the unpublish.
+    blocking(move || fsops::set_journal_state(&dir, JournalState::TearingDown)).await?;
     let req = NodeUnpublishVolumeRequest {
         volume_id: csi.volume_handle.clone(),
         target_path: target.to_string_lossy().into_owned(),
@@ -3614,9 +3305,9 @@ impl<B: VolumeBackend> VolumeManager<B> {
         self.shared.lock().unrecorded.values().cloned().collect()
     }
 
-    /// Changes whenever a reconstructed stage nobody pins, wants or
-    /// publishes needs [`Self::retire_departed_consumers`] with a complete
-    /// pod list again: its last desire went away (rc17 audit2
+    /// Changes whenever a reconstructed stage nobody wants or publishes
+    /// needs [`Self::confirm_unowned_stages`] with a complete pod list
+    /// again: its last desire went away (rc17 audit2
     /// RC16FC-05-D-reconcile). Level-triggered: the caller re-runs its
     /// reconciliation on every change, besides its periodic pass.
     #[must_use]
@@ -3728,91 +3419,54 @@ impl<B: VolumeBackend> VolumeManager<B> {
         })
     }
 
-    /// Marks stage consumers that departed: every consumer UID (including
-    /// one only the global journal still lists) that holds no publication
-    /// of that volume on this node, is not desired, and for which `live`
-    /// answers `false` (the caller's synced view of the pods assigned to
-    /// this node). Beside another holder of the stage it is released and
-    /// removed from the global journal by the volume's actor; as the
-    /// stage's last holder(s) it stays pinned (the stage stays in
-    /// [`Self::csi_volumes_in_use`] and in [`Self::csi_holders`]) until the
-    /// stage's own unstage and cleanup succeed, which it no longer blocks
-    /// (rc17 audit2 RC16FC-05-D; upstream unmounts an unused device once
-    /// the desired state is synced). A failed unstage keeps the pin, across
-    /// restarts too. A reconstructed stage no pod pins, wants or publishes
-    /// is confirmed unowned the same way (its reservation stays until its
-    /// own unstage and cleanup succeed). The caller must hold a complete
-    /// list of this node's pods. Returns each newly departed `(driver,
-    /// volume handle, pod)`.
-    pub fn retire_departed_consumers(
-        &self,
-        live: &dyn Fn(&PodUid) -> bool,
-    ) -> Vec<(String, String, PodUid)> {
+    /// The server path's synced desired state (rc17 audit2 RC16FC-05-D, r8
+    /// S1): the caller holds a complete list of this node's pods, taken
+    /// now. Every reconstructed stage that has no publication left (no pod
+    /// journal attributes it) and no desired pod is confirmed unowned: its
+    /// own unstage may release it ([`unstage_step`]), behind a matching
+    /// global record. Its reservation stays until that unstage and its
+    /// cleanup succeed. A pod that wants it later stages it again; one that
+    /// uses it has a publication, which holds it. Returns each newly
+    /// confirmed `(driver, volume handle)`.
+    pub fn confirm_unowned_stages(&self) -> Vec<(String, String)> {
         let mut st = self.shared.lock();
-        let mut departed = Vec::new();
+        let mut confirmed = Vec::new();
         let mut keys = Vec::new();
         {
             let State { asw, dsw, .. } = &mut *st;
             for (key, v) in asw.iter_mut() {
-                let Some((driver, handle)) = v
-                    .csi
-                    .as_ref()
-                    .filter(|c| !c.ephemeral)
-                    .map(|c| (c.driver.clone(), c.volume_handle.clone()))
-                else {
+                let Some(csi) = v.csi.as_ref().filter(|c| !c.ephemeral) else {
                     continue;
                 };
-                let wanted = |p: &PodUid| dsw.volume(key).is_some_and(|d| d.pods.contains_key(p));
-                // A reconstructed stage nobody pins, wants or publishes:
-                // the complete pod list behind this call confirms it
-                // unowned (its unstage may release it).
                 if v.reconstructed
-                    && v.consumers.is_empty()
                     && v.global != GlobalMountState::NotStaged
                     && !v.has_publications()
                     && dsw.volume(key).is_none()
                     && !v.unowned_confirmed
                 {
+                    confirmed.push((csi.driver.clone(), csi.volume_handle.clone()));
                     v.unowned_confirmed = true;
                     keys.push(key.clone());
-                    continue;
                 }
-                let gone: Vec<PodUid> = v
-                    .consumers
-                    .iter()
-                    .filter(|c| {
-                        !v.departed.contains(*c) && !v.holds_pod(c) && !wanted(c) && !live(c)
-                    })
-                    .cloned()
-                    .collect();
-                if gone.is_empty() {
-                    continue;
-                }
-                for p in gone {
-                    departed.push((driver.clone(), handle.clone(), p.clone()));
-                    v.departed.insert(p);
-                }
-                keys.push(key.clone());
             }
         }
         for key in &keys {
-            prune_consumers(&mut st, key);
             ensure_actor(&self.shared, &mut st, key);
         }
         drop(st);
         if !keys.is_empty() {
             self.shared.bump();
         }
-        departed
+        confirmed
     }
 
     /// Every non-ephemeral CSI volume with anything left on this node, by
     /// `(driver, volume handle)`, with the pods holding it: a publication
-    /// in any state (duplicates included), a stage pin (departed ones
-    /// included) or a pin whose removal is not durable yet. A pod leaves
-    /// this set only once its own teardown succeeded, and a volume only
-    /// once its unstage and cleanup did: reservations of recovered
-    /// identities follow it (rc17 audit2 RC16FC-05-D, -02-C).
+    /// in any state (duplicates included) or a desired pod (the derived
+    /// owners, rc17 audit2 r8 S1). A pod leaves this set only once its own
+    /// teardown succeeded, and a volume only once its unstage and cleanup
+    /// did: reservations of recovered identities follow it (rc17 audit2
+    /// RC16FC-05-D, -02-C).
     #[must_use]
     pub fn csi_holders(&self) -> BTreeMap<(String, String), BTreeSet<PodUid>> {
         let st = self.shared.lock();
@@ -3821,20 +3475,17 @@ impl<B: VolumeBackend> VolumeManager<B> {
             let Some(csi) = v.csi.as_ref().filter(|c| !c.ephemeral) else {
                 continue;
             };
-            if v.is_empty()
-                && v.consumers.is_empty()
-                && v.retiring.is_empty()
-                && v.recording.is_empty()
-            {
+            if v.is_empty() {
                 continue;
             }
             let holders = out
                 .entry((csi.driver.clone(), csi.volume_handle.clone()))
                 .or_default();
             holders.extend(v.publications().map(|(p, _)| p.clone()));
-            holders.extend(v.consumers.iter().cloned());
-            holders.extend(v.retiring.iter().cloned());
-            holders.extend(v.recording.iter().cloned());
+            let key = UniqueVolumeName::csi(&csi.driver, &csi.volume_handle);
+            if let Some(d) = st.dsw.volume(&key) {
+                holders.extend(d.pods.keys().cloned());
+            }
         }
         out
     }
@@ -3848,9 +3499,7 @@ impl<B: VolumeBackend> VolumeManager<B> {
         let extra: Vec<UniqueVolumeName> = st
             .asw
             .iter()
-            .filter(|(_, v)| {
-                v.holds_pod(pod) || v.consumers.contains(pod) || v.recording.contains(pod)
-            })
+            .filter(|(_, v)| v.holds_pod(pod))
             .map(|(k, _)| k.clone())
             .collect();
         desires_changed(&self.shared, &mut st, &keys);
@@ -3858,11 +3507,6 @@ impl<B: VolumeBackend> VolumeManager<B> {
         released.retain(|p| asw.pod_has_volumes(p));
         if !extra.is_empty() {
             released.insert(pod.clone());
-        }
-        // Stage pins this pod no longer needs can go now that it is known
-        // gone (another holder keeps the stage itself).
-        for key in &extra {
-            prune_consumers(&mut st, key);
         }
         for key in keys.iter().chain(&extra) {
             ensure_actor(&self.shared, &mut st, key);
@@ -4187,8 +3831,7 @@ impl<B: VolumeBackend> VolumeManager<B> {
             return st.asw.mount_state(key, pod, true);
         }
         let actual_key = st.asw.iter().find_map(|(k, v)| {
-            let holds = v.pods.get(pod).is_some_and(|m| m.spec_name == spec_name)
-                || (!v.pods.contains_key(pod) && v.consumers.contains(pod));
+            let holds = v.pods.get(pod).is_some_and(|m| m.spec_name == spec_name);
             holds.then_some(k)
         });
         actual_key.map_or(MountState::TornDown, |k| st.asw.mount_state(k, pod, false))
@@ -4330,14 +3973,17 @@ impl<B: VolumeBackend> VolumeManager<B> {
     #[must_use]
     pub fn volume_status(&self, key: &UniqueVolumeName) -> Option<VolumeStatus> {
         let st = self.shared.lock();
-        st.asw.volume(key).map(|v| self.status_of(key, v))
+        st.asw.volume(key).map(|v| self.status_of(&st, key, v))
     }
 
     /// Status of every actual volume.
     #[must_use]
     pub fn volumes(&self) -> Vec<VolumeStatus> {
         let st = self.shared.lock();
-        st.asw.iter().map(|(k, v)| self.status_of(k, v)).collect()
+        st.asw
+            .iter()
+            .map(|(k, v)| self.status_of(&st, k, v))
+            .collect()
     }
 
     /// CSI unique volume names (`kubernetes.io/csi/<driver>^<handle>`)
@@ -4357,7 +4003,18 @@ impl<B: VolumeBackend> VolumeManager<B> {
             .collect()
     }
 
-    fn status_of(&self, key: &UniqueVolumeName, v: &crate::state::ActualVolume) -> VolumeStatus {
+    fn status_of(
+        &self,
+        st: &State,
+        key: &UniqueVolumeName,
+        v: &crate::state::ActualVolume,
+    ) -> VolumeStatus {
+        // The derived owners (rc17 audit2 r8 S1): desired pods and pods with
+        // a publication.
+        let mut consumers: BTreeSet<PodUid> = v.publications().map(|(p, _)| p.clone()).collect();
+        if let Some(d) = st.dsw.volume(key) {
+            consumers.extend(d.pods.keys().cloned());
+        }
         VolumeStatus {
             key: key.clone(),
             global: v.global,
@@ -4373,7 +4030,7 @@ impl<B: VolumeBackend> VolumeManager<B> {
                         .paths
                         .csi_staging_path(&c.driver, &c.volume_handle)
                 }),
-            consumers: v.consumers.clone(),
+            consumers,
         }
     }
 
