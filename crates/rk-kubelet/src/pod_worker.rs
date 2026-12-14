@@ -6271,6 +6271,9 @@ impl<E: KubeletEnv> Worker<E> {
             ready,
             image_id: self.image_id(c).await,
             restart_pending,
+            // F-330: set by the journal's counted-attempt rule (pending the
+            // F-340 r4 restack).
+            restart_counted: false,
             supports_recursive_read_only: self.supports_recursive_read_only(),
         }
     }
