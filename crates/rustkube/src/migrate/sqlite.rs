@@ -249,6 +249,10 @@ impl<'a> Db<'a> {
 /// header, one frame header and a 512-byte page.
 const MIN_WAL_WITH_FRAME: usize = WAL_HEADER + WAL_FRAME_HEADER + 512;
 
+/// [`MIN_WAL_WITH_FRAME`] as a file length: a sidecar this long is refused from its
+/// size alone, before anything is read (RC16FA-03-G).
+pub(crate) const MIN_WAL_LEN: u64 = MIN_WAL_WITH_FRAME as u64;
+
 /// RC16FA-03 (rc17): the `-wal` sidecar is never applied. SQLite checkpoints the WAL
 /// into the database and removes it when its last connection closes cleanly, so a
 /// cleanly stopped K3s leaves no sidecar, an empty one or a header-only one — accepted
@@ -260,23 +264,26 @@ const MIN_WAL_WITH_FRAME: usize = WAL_HEADER + WAL_FRAME_HEADER + 512;
 /// sidecar *may* hold frames and asks for a coherent copy of both files (RC16FA-03-E).
 /// The database and the sidecar are only read.
 fn check_wal(wal: &[u8]) -> Result<String, Error> {
-    if wal.len() >= MIN_WAL_WITH_FRAME {
+    check_wal_len(u64::try_from(wal.len()).unwrap_or(u64::MAX))
+}
+
+/// [`check_wal`] of a sidecar of `len` bytes (its `fstat` size, RC16FA-03-G).
+pub(crate) fn check_wal_len(len: u64) -> Result<String, Error> {
+    if len >= MIN_WAL_LEN {
         return Err(Error::new(
             ErrorKind::Refused,
             format!(
-                "state.db-wal may contain frames ({} bytes; persistent WAL or an unclean \
+                "state.db-wal may contain frames ({len} bytes; persistent WAL or an unclean \
                  stop): stop K3s, copy BOTH state.db and state.db-wal together into one \
                  fresh directory (same basenames), then checkpoint the COPY with `sqlite3 \
                  COPY/state.db 'PRAGMA wal_checkpoint(TRUNCATE)'` (or take an SQLite backup: \
                  `sqlite3 state.db '.backup COPY.db'`) and import the copy; nothing was \
-                 written",
-                wal.len()
+                 written"
             ),
         ));
     }
     Ok(format!(
-        "SQLite WAL: the sidecar holds no complete frame ({} bytes); nothing to apply",
-        wal.len()
+        "SQLite WAL: the sidecar holds no complete frame ({len} bytes); nothing to apply"
     ))
 }
 
