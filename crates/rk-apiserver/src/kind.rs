@@ -4519,7 +4519,13 @@ api_kind!(
         rk_crd::validation::validate_crd,
         rk_crd::validation::validate_crd_update
     );
-    spec_eq!();
+
+    /// Strategy `PrepareForUpdate` (`strategy.go:91-107`) compares the
+    /// decoded internal spec, so a formatting-only edit of a schema's JSON
+    /// values (`default`, `example`, `enum`) keeps the generation.
+    fn spec_eq(&self, old: &Self) -> bool {
+        rk_crd::semantic::crd_specs_semantically_equal(&self.spec, &old.spec)
+    }
 
     /// The apiextensions `strategy` has no declarative validation.
     const DECLARATIVE_VALIDATION: bool = false;

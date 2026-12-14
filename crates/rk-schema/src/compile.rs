@@ -334,7 +334,9 @@ pub struct CompileOptions {
 /// allowed) and a current shape only without docs, rules or
 /// `properties.metadata`. A wrapper with `x-kubernetes-validations` (or docs
 /// beside other validations) is neither, so it is refused in both modes, and
-/// such a CRD is not served. Operator note: a CEL rule inside any junctor
+/// such a CRD is not served. Any other non-pure wrapper is a current shape
+/// only, so [`Self::Stored`] checks its whole nested subtree as
+/// [`Self::Strict`] does (a rule one `allOf` deeper is refused too). Operator note: a CEL rule inside any junctor
 /// branch is never evaluated. Move it to the field's own
 /// `x-kubernetes-validations` (where `self` is the field's value, an integer
 /// or a string for int-or-string) and remove it from the branch.
@@ -1095,7 +1097,12 @@ impl Compiler {
             }
             let allow_ios_any_of =
                 (skip_first_any_of && i == 0) || (legacy_parent && is_rc16_pair_wrapper(sub));
-            ids.push(self.compile_node(
+            // A canonical wrapper that is not rc16's pure shape is a current
+            // shape only (rc16 never admitted one with siblings), so its whole
+            // subtree follows the current restrictions even when Stored.
+            let current_only = skip_first_any_of && i == 0 && !is_rc16_pair_wrapper(sub);
+            let stored = core::mem::replace(&mut self.stored, self.stored && !current_only);
+            let id = self.compile_node(
                 sub,
                 &p,
                 NodeContext {
@@ -1105,7 +1112,9 @@ impl Compiler {
                     allow_int_or_string_any_of: allow_ios_any_of,
                     depth: depth + 1,
                 },
-            )?);
+            );
+            self.stored = stored;
+            ids.push(id?);
         }
         let start = u32::try_from(self.schema.combinator_children.len()).map_err(|_err| {
             schema_err(SchemaErrorKind::ArenaOverflow, path, "combinators > u32")
