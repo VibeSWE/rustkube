@@ -43,7 +43,11 @@ IC="1=${IPS[0]}:2380,2=${IPS[1]}:2380,3=${IPS[2]}:2380"; CLUSTER=rk-reh-ha
 W=/var/tmp/rk-ha3; rm -rf "$W"; mkdir -p "$W"; chmod 0700 "$W"
 BUSY="docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/ha3.log"; }
-case_line() { echo "CASE $1 $2 ${*:3}" | tee -a "$O/cases.txt"; }
+# audit2 ledger ids (coordinator 2026-12-14); counted cases without one are [parity]; INFO / *_info lines carry no tag
+declare -A TAG=([adopt_r7_failed_local_cni_cleanup_ready_withheld]="[F-326-D11]" [adopt_r7_degraded_rbac_repaired_ready_withheld]="[F-326-D11]"
+  [adopt_r7_withheld_local_node_scheduling_status]="[F-326-D10]" [adopt_r6_relist_empty_node_before_holder_disjoint]="[F-326-D8]"
+  [adopt_r6_rename_or_import_no_join_then_enable_disjoint]="[F-326-D9]" [adopt_r6_host_bit_cidr_blocks_network]="[F-326-D9]")
+case_line() { local t=""; [ "$2" = INFO ] || [ "${1%_info}" != "$1" ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 note() { echo "NOTE $*" | tee -a "$O/cases.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
 q() { printf '%q ' "$@"; }
@@ -1151,16 +1155,36 @@ EOF
     [ "$rd" = Unknown/KubeletWithheld ] || why+=" $n Ready/reason = ${rd:-none}, want Unknown/KubeletWithheld;"
     local ev="alive=$alive; /readyz $rz /livez $lz; conflist $fp (immutable); $n Ready=$rd taints=[${tn% }]; log: ${fl:-none}"
     [ -z "$why" ] && case_line "$cn" PASS "$ev (r7b-server.log)" || case_line "$cn" FAIL "$why :: $ev (r7b-server.log)"
-    # INFO leg (out of F-326 scope): the same state on a corrupt-RBAC DEGRADED boot; /readyz 503 is by design there
+    # [F-326-D11] degraded boot (corrupt persisted RBAC entry, planted offline) then REPAIRED: the kubelet stays withheld and
+    # /readyz goes 503 -> 200. Counted (adopt_r7_degraded_rbac_repaired_ready_withheld) only when the repair is LIVE (the
+    # corrupt key deleted through the API of the running degraded server); an offline repair (stop, store delete-key,
+    # start) is reported as ..._offline_info INFO.
     r6_ts_stop "$d"
+    local cn3=adopt_r7_degraded_rbac_repaired_ready_withheld lv="" lvo="" rz3="" rd3="" t3="" mode=""
     if [ -x "$B/rk_offline_put" ]; then
-      put=$("$B/rk_offline_put" "$d/data" "$badkey" "$badhex" 2>&1 | tail -1 | cut -c1-160); echo "=== degraded INFO leg" >>"$d/out"; r7_bstart
+      put=$("$B/rk_offline_put" "$d/data" "$badkey" "$badhex" 2>&1 | tail -1 | cut -c1-160); echo "=== degraded leg" >>"$d/out"; r7_bstart
       for _ in $(seq 1 120); do grep -q DEGRADED "$d/out" && deg=yes && break; kill -0 "$(cat "$d/pid")" 2>/dev/null || break; sleep 1; done
       sleep 20; rz2=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 5 https://127.0.0.1:16448/readyz || true)
       kill -0 "$(cat "$d/pid")" 2>/dev/null && alive=yes || alive=no
-      case_line "${cn}_degraded_info" INFO "planted: $put; DEGRADED=${deg:-no}; alive=$alive; /readyz ${rz2:-none} (want 503 by design); conflist $([ -f "$f" ] && echo present || echo absent)"
+      case_line "${cn}_degraded_info" INFO "planted: $put; DEGRADED=${deg:-no}; alive=$alive; /readyz ${rz2:-none} (503 by design while degraded); conflist $([ -f "$f" ] && echo present || echo absent)"
+      # live repair: delete the corrupt ClusterRole through the API of the degraded server
+      lvo=$(r7_tkc "$d" delete clusterrole rkr7-corrupt-rbac --wait=false 2>&1 | tr '\n' ' ' | cut -c1-200) && lv=ok || lv=refused
+      if [ "$lv" = ok ]; then mode=live; else
+        mode=offline; r6_ts_stop "$d"
+        lvo="$lvo; offline: $("$( [ -x "$B/rustkube-server-single" ] && echo "$B/rustkube-server-single" || echo "$B/rustkube")" store delete-key --data-dir "$d/data" -- "$badkey" 2>&1 | tail -1 | cut -c1-160)"
+        echo "=== offline-repaired restart" >>"$d/out"; r7_bstart; fi
+      t3=$(date +%s)
+      for _ in $(seq 1 120); do rz3=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 3 https://127.0.0.1:16448/readyz || true); [ "$rz3" = 200 ] && break
+        kill -0 "$(cat "$d/pid")" 2>/dev/null || break; sleep 1; done
+      t3=$(( $(date +%s) - t3 )); sleep 10
+      rd3=$(r7_ready "$d" "$n"); kill -0 "$(cat "$d/pid")" 2>/dev/null && alive=yes || alive=no
+      local ev3="planted $badkey; degraded /readyz ${rz2:-none}; repair $mode ($lvo); /readyz $rz3 ${t3} s after the repair; $n Ready=${rd3:-none}; alive=$alive"
+      if [ "$mode" = live ]; then
+        [ "$deg" = yes ] && [ "$rz2" = 503 ] && [ "$rz3" = 200 ] && [ "$rd3" = Unknown/KubeletWithheld ] && [ "$alive" = yes ] \
+          && case_line "$cn3" PASS "$ev3" || case_line "$cn3" FAIL "$ev3 (want DEGRADED 503 -> live repair -> 200, kubelet withheld Unknown/KubeletWithheld)"
+      else case_line "${cn3}_offline_info" INFO "live repair refused, offline repair used (not counted): $ev3"; fi
       r6_ts_stop "$d"
-    else case_line "${cn}_degraded_info" INFO "NOT_COVERED: harness tool rk_offline_put not built for this side"; fi
+    else case_line "${cn3}_info" INFO "NOT_COVERED: harness tool rk_offline_put not built for this side"; fi
     chattr -i "$f" 2>/dev/null; cp "$d/out" "$O/r7b-server.log" 2>/dev/null; rm -rf "${d:?}"
   }
 
