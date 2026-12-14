@@ -1,0 +1,63 @@
+# DO NOT LAND: F-340 r3 matrix check (clippy per slice, lib tests at head).
+name: F-340 r3 matrix
+
+on:
+  push:
+    branches:
+      - t3/rc17-f340-r3-mx*
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+  HEAD_REV: cc6d78e1616699043e0b662036fd901d45006218
+
+jobs:
+  clippy:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: s1, rev: 3b73e369dbccb0a836bff859dc081be536aab366, pkgs: "-p rk-kubelet" }
+          - { name: s2, rev: b595fe47619a87ba02bef21fbfe960a44045132d, pkgs: "-p rk-kubelet" }
+          - { name: s3, rev: a5b248d7733f05f3f390cb2511465f05f6918475, pkgs: "-p rk-kubelet" }
+          - { name: s4, rev: fa8a9884823a99db4bad78a842b7fbcff9461206, pkgs: "-p rk-kubelet" }
+          - { name: s5, rev: b9234da6eb3251e733b75635e2a7a627bda1013b, pkgs: "-p rk-kubelet" }
+          - { name: s6, rev: bbdbff492fefa10f83cafb834d2e09d30e1d59d1, pkgs: "-p rk-kubelet -p rustkube-rt -p rustkube-kubelet-rt" }
+          - { name: s7, rev: cc6d78e1616699043e0b662036fd901d45006218, pkgs: "-p rk-kubelet -p rustkube-rt -p rustkube-kubelet-rt" }
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ matrix.rev }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with: { components: "clippy, rustfmt" }
+      - run: git log --oneline -1
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: cargo clippy --locked ${{ matrix.pkgs }} --no-deps --all-targets -- -D warnings
+
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_REV }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - name: nextest
+        run: cargo nextest run --locked --no-fail-fast -p rk-kubelet -p rustkube-rt -p rustkube-kubelet-rt
