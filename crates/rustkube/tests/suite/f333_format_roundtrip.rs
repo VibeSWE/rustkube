@@ -111,10 +111,27 @@ fn f333_r2_tightened_values_and_rc16_defaults_round_trip_in_both_modes() {
             &json!({"host": {"type": "string", "format": "hostname", "default": "a b"}}),
         ),
     );
+    // F-333 audit2 R2-01: formats under `not` and `oneOf` arms that differ
+    // only by format; both values are valid live and must move unchanged.
+    put(
+        &format!("{CRD_KEYS}composeds.{GROUP}"),
+        crd(
+            "composeds",
+            "Composed",
+            &json!({"n": {"type": "string", "not": {"format": "hostname"}},
+                "v": {"type": "string", "oneOf": [{"format": "hostname"}, {"format": "ipv4"}]}}),
+        ),
+    );
     let crs = [
         cr("hosts", "Host", "tight", &json!({"host": "a b"})),
         cr("hosts", "Host", "fine", &json!({"host": "example.com"})),
         cr("defaults", "Default", "d1", &json!({"host": "example.com"})),
+        cr(
+            "composeds",
+            "Composed",
+            "c1",
+            &json!({"n": "a b", "v": "example.com"}),
+        ),
     ];
     for (k, v) in &crs {
         put(k, v.clone());
@@ -130,7 +147,7 @@ fn f333_r2_tightened_values_and_rc16_defaults_round_trip_in_both_modes() {
             })
             .collect()
     };
-    assert_eq!(source.len(), 5);
+    assert_eq!(source.len(), 7);
     store.shutdown();
 
     let rksnap = root.join("src.rksnap");
@@ -171,8 +188,8 @@ fn f333_r2_tightened_values_and_rc16_defaults_round_trip_in_both_modes() {
         );
         let j: Value = serde_json::from_str(&exp.stdout).unwrap();
         assert_eq!(j["ok"], true, "{mode} {j}");
-        assert_eq!(j["exported_keys"], 5, "{mode} {j}");
-        assert_eq!(j["custom_resources"], 3, "{mode} {j}");
+        assert_eq!(j["exported_keys"], 7, "{mode} {j}");
+        assert_eq!(j["custom_resources"], 4, "{mode} {j}");
         assert_eq!(j["skipped"], 0, "{mode} {j}");
 
         let exported = bolt::read_etcd(&fs::read(&etcd).unwrap()).unwrap();
@@ -213,8 +230,8 @@ fn f333_r2_tightened_values_and_rc16_defaults_round_trip_in_both_modes() {
         );
         let ij: Value = serde_json::from_str(&imp.stdout).unwrap();
         assert_eq!(ij["ok"], true, "{mode} {ij}");
-        assert_eq!(ij["crds"], 2, "{mode} {ij}");
-        assert_eq!(ij["custom_resources"], 3, "{mode} {ij}");
+        assert_eq!(ij["crds"], 3, "{mode} {ij}");
+        assert_eq!(ij["custom_resources"], 4, "{mode} {ij}");
         assert_eq!(ij["rejected"], 0, "{mode} {ij}");
         assert_eq!(ij["skipped"], 0, "{mode} {ij}");
         let offset = ij["revision_offset"].as_u64().unwrap();
