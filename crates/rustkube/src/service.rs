@@ -1412,7 +1412,9 @@ fn check_host(
             inputs.unit_dir.display()
         ));
     }
-    let mut server_env = unit_env(&server, host.read)?;
+    // R7-7 (U6): on a dual host an unsafe input file refuses, unread.
+    let read = &|p: &Path| colocation::read_input(p, host.probe, host.read);
+    let mut server_env = unit_env(&server, read)?;
     // The stand-in replaces the default config file as it will be; an env
     // file naming another file keeps that one (and is refused, D1).
     if let Some(c) = inputs.check_config {
@@ -1436,7 +1438,7 @@ fn check_host(
         ),
         Mode::Agent(_) => e,
     };
-    let agent_env = unit_env(&agent, host.read).map_err(unreadable)?;
+    let agent_env = unit_env(&agent, read).map_err(unreadable)?;
     let (cfg, args) = agent_config(&agent, &agent_env).map_err(unreadable)?;
     let agent_layout = colocation::AgentLayout::of(&cfg, args.clone());
     let agent_facts = hostroles::AgentFacts {
@@ -4302,6 +4304,84 @@ mod tests {
                     && e.contains(want),
                 "{e}"
             );
+        }
+    }
+
+    /// [`TestProbe`] with [`AGENT_ENV_FILE`] a symlink.
+    struct EnvLink(TestProbe);
+
+    impl colocation::Probe for EnvLink {
+        fn meta(&self, p: &Path) -> Option<colocation::Meta> {
+            if p == Path::new(AGENT_ENV_FILE) {
+                return Some(colocation::Meta {
+                    symlink: true,
+                    dir: false,
+                    dev: 1,
+                });
+            }
+            self.0.meta(p)
+        }
+        fn list(&self, p: &Path) -> Vec<String> {
+            self.0.list(p)
+        }
+        fn read(&self, p: &Path) -> std::io::Result<String> {
+            self.0.read(p)
+        }
+        fn cmdline_bytes(&self, pid: u32) -> Option<Vec<u8>> {
+            self.0.cmdline_bytes(pid)
+        }
+        fn start_time(&self, pid: u32) -> Option<u64> {
+            self.0.start_time(pid)
+        }
+        fn unit_run(&self, name: &str) -> Option<colocation::UnitRun> {
+            self.0.unit_run(name)
+        }
+        fn executable(&self, p: &Path) -> bool {
+            self.0.executable(p)
+        }
+    }
+
+    /// F-324 R7-7 proof hint, both orders: a dual install whose agent
+    /// environment file is a symlink is refused before that file is read
+    /// (a reader records every access).
+    #[test]
+    fn an_unsafe_agent_env_refuses_a_dual_install_unread() {
+        let c = configs();
+        let agent_mode = Mode::Agent(join("https://10.0.0.5:6443"));
+        let agent_units = render(&agent_mode, Path::new(DEFAULT_BIN), true).unwrap();
+        let roles = running_dual(&agent_units[1].1);
+        let probe = EnvLink(TestProbe::default());
+        for mode in [&agent_mode, &Mode::Server] {
+            let reads = std::cell::RefCell::new(Vec::new());
+            let read = |p: &Path| -> std::io::Result<String> {
+                reads.borrow_mut().push(p.to_path_buf());
+                if p == Path::new(AGENT_ENV_FILE) {
+                    Ok(HOST_GW_ENV.to_owned())
+                } else {
+                    Err(std::io::ErrorKind::NotFound.into())
+                }
+            };
+            let units = render(mode, Path::new(DEFAULT_BIN), true).unwrap();
+            let rt = observe_rt(&roles, &probe).unwrap();
+            let host = HostView {
+                roles: &roles,
+                read: &read,
+                probe: &probe,
+                rt: &rt,
+            };
+            let inputs = Inputs {
+                unit_dir: Path::new(DEFAULT_UNIT_DIR),
+                bin: Path::new(DEFAULT_BIN),
+                check_config: Some(&c.voter),
+                no_start: false,
+            };
+            let e = check_host(mode, &units, &host, &inputs).unwrap_err();
+            assert!(
+                e.contains("not read, unsafe") && e.contains("is a symlink"),
+                "{e}"
+            );
+            let env = PathBuf::from(AGENT_ENV_FILE);
+            assert!(!reads.borrow().contains(&env), "read: {:?}", reads.borrow());
         }
     }
 

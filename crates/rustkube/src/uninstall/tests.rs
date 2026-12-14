@@ -2388,3 +2388,60 @@ fn refusals_name_a_sequence_that_works() {
         );
     }
 }
+
+/// A dual host whose agent environment file is a symlink.
+struct EnvLink;
+
+impl crate::colocation::Probe for EnvLink {
+    fn meta(&self, p: &Path) -> Option<crate::colocation::Meta> {
+        (p == Path::new(service::AGENT_ENV_FILE)).then_some(crate::colocation::Meta {
+            symlink: true,
+            dir: false,
+            dev: 1,
+        })
+    }
+    fn list(&self, _: &Path) -> Vec<String> {
+        Vec::new()
+    }
+    fn read(&self, _: &Path) -> std::io::Result<String> {
+        Err(std::io::ErrorKind::NotFound.into())
+    }
+}
+
+/// F-324 R7-7 proof hint: plain `--role all` on the dual fixture, the
+/// agent environment file a symlink: it is never read (a reader records
+/// every access) and the uninstall warns, keeping the fixed paths.
+#[test]
+fn an_unsafe_agent_env_is_never_read_in_a_fixed_uninstall() {
+    let units = dual_units(&format!("{VOTER_WORDS} --pod-network-backend host-gw"));
+    let files = units.1.clone();
+    let reads = std::cell::RefCell::new(Vec::new());
+    let read = |p: &Path| {
+        reads.borrow_mut().push(p.to_path_buf());
+        files
+            .get(p)
+            .cloned()
+            .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+    };
+    let mut layout = Layout::defaults();
+    let mut warnings = Vec::new();
+    resolve_roles(
+        &mut layout,
+        Role::All,
+        false,
+        Ok(units.0),
+        &read,
+        &EnvLink,
+        &mut warnings,
+    )
+    .unwrap();
+    assert!(layout.fixed_layout);
+    let env = pb(service::AGENT_ENV_FILE);
+    assert!(!reads.borrow().contains(&env), "read: {:?}", reads.borrow());
+    assert!(
+        warnings
+            .iter()
+            .any(|w| w.contains("not read, unsafe") && w.contains(service::AGENT_ENV_FILE)),
+        "{warnings:?}"
+    );
+}

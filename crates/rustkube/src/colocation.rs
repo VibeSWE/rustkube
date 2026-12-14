@@ -850,6 +850,36 @@ pub fn dir_problem(path: &Path, probe: &dyn Probe, mounts: &[Mount]) -> Option<S
     inside_problem(path, true, probe, mounts)
 }
 
+/// F-324 R7-7 (U6): what is wrong with the input file `path` (an
+/// environment or configuration file) before it is read, if anything: a
+/// symlink at or above it, a directory, or a mount point. `None`: fine or
+/// absent ([`crate::hostroles::read_file`] still opens it without links
+/// and reads only a regular file).
+#[must_use]
+pub fn input_problem(path: &Path, probe: &dyn Probe) -> Option<String> {
+    let mounts = probe
+        .read(Path::new(MOUNTINFO))
+        .map(|t| mount_table(&t))
+        .unwrap_or_default();
+    inside_problem(path, false, probe, &mounts)
+}
+
+/// U6: `read(path)` only when [`input_problem`] finds nothing (otherwise
+/// nothing is read).
+///
+/// # Errors
+/// The problem, or the read's error.
+pub fn read_input(
+    path: &Path,
+    probe: &dyn Probe,
+    read: &dyn Fn(&Path) -> std::io::Result<String>,
+) -> std::io::Result<String> {
+    match input_problem(path, probe) {
+        Some(why) => Err(std::io::Error::other(format!("not read, unsafe: {why}"))),
+        None => read(path),
+    }
+}
+
 /// What is wrong with `path` at or below a role root (a directory when
 /// `want_dir`, else a file), if anything.
 fn inside_problem(
