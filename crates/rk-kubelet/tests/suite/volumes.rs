@@ -3387,7 +3387,7 @@ async fn pv_node_affinity_drift_never_stalls_a_running_pods_volume_refresh() {
 fn drift_pod_with_projections(name: &str, claim: &str) -> v1::Pod {
     let mut p = claim_pod(name, claim, false);
     p.spec.service_account_name = "default".to_owned();
-    if let Some(c) = p.spec.containers.first_mut() {
+    if let Some(c) = p.spec.containers.as_mut().and_then(|c| c.first_mut()) {
         for (vol, path) in [("token", "/var/run/token"), ("cfg", "/etc/cfg")] {
             c.volume_mounts.push(v1::VolumeMount {
                 name: vol.to_owned(),

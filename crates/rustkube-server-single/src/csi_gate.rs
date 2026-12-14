@@ -478,7 +478,11 @@ impl Gate {
                     Some(name) if *name == v.pv_name => {}
                     // A returning holder names the PV of an unknown identity.
                     None if holder => {
-                        learned.push((v.driver.clone(), v.volume_handle.clone(), v.pv_name.clone()))
+                        learned.push((
+                            v.driver.clone(),
+                            v.volume_handle.clone(),
+                            v.pv_name.clone(),
+                        ));
                     }
                     known => {
                         return Err(format!(

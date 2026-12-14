@@ -248,8 +248,15 @@ struct Bridge {
 
 impl Bridge {
     async fn start() -> Self {
+        Box::pin(Self::start_with(|_| {})).await
+    }
+
+    /// [`Self::start`], with `prepare` run on the data directory before the
+    /// server (and its built-in driver) starts.
+    async fn start_with(prepare: impl FnOnce(&Path)) -> Self {
         let dir = TempDir::new().unwrap();
         let data = dir.path().to_path_buf();
+        prepare(&data);
         let mut cfg = ServerConfig::for_tests(&data);
         cfg.storage = StorageMode::Ephemeral;
         cfg.node_name = NODE.to_owned();
@@ -2009,10 +2016,15 @@ async fn csi_bridge_pending_adoption_never_runs_after_consent_is_withdrawn() {
 /// Once the cover goes away the publication is verified and released.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn csi_bridge_holds_a_covered_builtin_publication_after_a_restart() {
-    let b = Box::pin(Bridge::start()).await;
+    // The built-in driver only adopts beneath a local-path root that
+    // exists when it starts.
+    let b = Box::pin(Bridge::start_with(|data| {
+        let dir = data.join("local-path-provisioner").join("pvc-cov");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("sentinel"), b"volume data").unwrap();
+    }))
+    .await;
     let dir = b.data.join("local-path-provisioner").join("pvc-cov");
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("sentinel"), b"volume data").unwrap();
     b.bind("cov", "pvc-cov", REC, "unused", adopted_with_handoff(&dir))
         .await;
     let p = b.create_pod(pod("cov-app", NODE, "cov", false)).await;
