@@ -1187,24 +1187,6 @@ where
         })
     }
 
-    /// Overrides [`STARTUP_RECONCILE_GRACE`] (tests). Call before cloning.
-    #[cfg(test)]
-    pub(crate) fn with_startup_grace(mut self, grace: Duration) -> Self {
-        if let Some(inner) = Arc::get_mut(&mut self.inner) {
-            inner.startup_grace = grace;
-        }
-        self
-    }
-
-    /// Overrides [`COMMIT_WAIT`] (tests). Call before cloning.
-    #[cfg(test)]
-    pub(crate) fn with_commit_wait(mut self, wait: Duration) -> Self {
-        if let Some(inner) = Arc::get_mut(&mut self.inner) {
-            inner.commit_wait = wait;
-        }
-        self
-    }
-
     /// RC16FC-01-B: every pass also reconciles the built-in driver's
     /// `CSINode` entry to `state`, whether or not a provisioner runs for
     /// this node (on a joined worker of a `--disable-agent` control plane
@@ -1223,23 +1205,6 @@ where
             .builtin
             .store(state.to_u8(), std::sync::atomic::Ordering::SeqCst);
         self
-    }
-
-    /// Whether this sync still owns something of `name` (a publication not
-    /// undone yet, or an unsettled write); `true` while an operation of
-    /// `name` runs.
-    #[cfg(test)]
-    pub(crate) fn is_known(&self, name: &str) -> bool {
-        lock(&self.inner.slots)
-            .get(name)
-            .is_some_and(|s| s.try_lock().map_or(true, |s| !s.is_empty()))
-    }
-
-    /// Waits until no operation of `name` runs (tests).
-    #[cfg(test)]
-    pub(crate) async fn idle(&self, name: &str) {
-        let slot = self.inner.slot(name);
-        drop(slot.lock().await);
     }
 
     /// The node name.
