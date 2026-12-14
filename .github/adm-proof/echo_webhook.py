@@ -39,7 +39,7 @@ class H(BaseHTTPRequestHandler):
     def log_message(self, *a):
         pass
 
-srv = ThreadingHTTPServer(("127.0.0.1", port), H)
+srv = ThreadingHTTPServer((os.environ.get("RK_WH_BIND", "127.0.0.1"), port), H)
 ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 ctx.load_cert_chain(cert, key)
 srv.socket = ctx.wrap_socket(srv.socket, server_side=True)

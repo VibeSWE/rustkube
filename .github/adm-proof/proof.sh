@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # adm-proof: RC16FB-02 on a RELEASE rustkube binary with real kubectl v1.37.3 and an echo webhook (validating +
-# mutating, URL clientConfig on 127.0.0.1) that logs request.options.   proof.sh <bin-dir> <side> <out-dir>
+# mutating, URL clientConfig on the runner's non-loopback IP) that logs request.options.   proof.sh <bin-dir> <side> <out-dir>
 # Cases (`CASE <id> PASS|FAIL <why>` in <out>/cases.txt), every one on BOTH the mutating and validating review:
 #   ssa_create / ssa_update        kubectl apply --server-side --field-manager=rc17-check --validate=strict:
 #                                  options.fieldManager == rc17-check and options.fieldValidation == Strict
@@ -40,9 +40,13 @@ chmod 0755 /usr/local/bin/kubectl; kubectl version --client -o json | python3 -c
   --advertise-host 127.0.0.1 --node-name rkadm-node --data-dir "$R/data" --kubeconfig "$KC" >"$O/rk.log" 2>&1 & RK_PID=$!
 for _ in $(seq 1 180); do kill -0 "$RK_PID" 2>/dev/null || die "server exited"; [ -s "$KC" ] && k get --raw=/readyz >/dev/null 2>&1 && break; sleep 1; done
 k get --raw=/readyz >/dev/null || die "server never ready"
-openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=rk-echo -addext subjectAltName=IP:127.0.0.1 \
+# The webhook listens on the runner's primary non-loopback address: the apiserver never dials loopback, link-local,
+# unspecified, broadcast or multicast webhook destinations (webhook/client.rs check_destination; both sides).
+WH_IP=$(ip -4 route get 1.1.1.1 2>/dev/null | awk '{for (i=1;i<NF;i++) if ($i=="src") print $(i+1)}' | head -n 1)
+[[ "$WH_IP" =~ ^[0-9.]+$ ]] && [[ "$WH_IP" != 127.* ]] || die "no non-loopback IPv4 for the webhook ($WH_IP)"
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=rk-echo -addext subjectAltName=IP:$WH_IP \
   -keyout "$R/wh.key" -out "$R/wh.crt" >/dev/null 2>&1
-: >"$WL"; python3 -I "$HERE/echo_webhook.py" "$PORT" "$R/wh.crt" "$R/wh.key" "$WL" "$R/slow.txt" >"$O/webhook.out" 2>&1 & WH_PID=$!
+: >"$WL"; RK_WH_BIND=$WH_IP python3 -I "$HERE/echo_webhook.py" "$PORT" "$R/wh.crt" "$R/wh.key" "$WL" "$R/slow.txt" >"$O/webhook.out" 2>&1 & WH_PID=$!
 CA=$(base64 -w0 "$R/wh.crt")
 k create namespace "$NS" >/dev/null; k label namespace "$NS" rk-adm=1 >/dev/null
 for kind in Validating Mutating; do lk=$(echo "$kind" | tr 'A-Z' 'a-z'); k apply -f - >/dev/null <<EOF
@@ -51,7 +55,7 @@ kind: ${kind}WebhookConfiguration
 metadata: {name: rk-adm-echo-$lk}
 webhooks:
 - name: $lk.echo.rk-adm.test
-  clientConfig: {url: "https://127.0.0.1:$PORT/$lk", caBundle: "$CA"}
+  clientConfig: {url: "https://$WH_IP:$PORT/$lk", caBundle: "$CA"}
   rules:
   - {apiGroups: [""], apiVersions: [v1], resources: [configmaps], operations: [CREATE, UPDATE, DELETE], scope: Namespaced}
   - {apiGroups: [""], apiVersions: [v1], resources: [pods], operations: [DELETE], scope: Namespaced}
@@ -61,7 +65,7 @@ webhooks:
   failurePolicy: Fail
   timeoutSeconds: 10
 - name: $lk.cluster.echo.rk-adm.test
-  clientConfig: {url: "https://127.0.0.1:$PORT/$lk", caBundle: "$CA"}
+  clientConfig: {url: "https://$WH_IP:$PORT/$lk", caBundle: "$CA"}
   rules:
   - {apiGroups: [""], apiVersions: [v1], resources: [namespaces], operations: [DELETE], scope: Cluster}
   - {apiGroups: [apiextensions.k8s.io], apiVersions: [v1], resources: [customresourcedefinitions], operations: [DELETE], scope: Cluster}
