@@ -260,6 +260,27 @@ fn storage_opts() -> DecodeOptions {
     }
 }
 
+/// RC16FA-06-D: why `a`'s name, group or version could never be registered, if so:
+/// rk-apiserver's `APIService` validation (`aggregation::validation`, upstream
+/// kube-aggregator's) — a path-segment name, a DNS-1123 subdomain group (empty only
+/// for the legacy core `v1.`) and a DNS-1035 label version. A registration with such
+/// a name is never skipped as server-managed: the server could not re-create it.
+fn invalid_registration(a: &APIService) -> Option<String> {
+    use rk_api_meta::validation::{
+        is_dns1035_label, is_dns1123_subdomain, validate_path_segment_name,
+    };
+    let mut why = validate_path_segment_name(&a.metadata.name, false);
+    if a.spec.group.is_empty() {
+        if a.spec.version != "v1" {
+            why.push("only v1 may have an empty group (the legacy core group)".to_owned());
+        }
+    } else {
+        why.extend(is_dns1123_subdomain(&a.spec.group));
+    }
+    why.extend(is_dns1035_label(&a.spec.version));
+    (!why.is_empty()).then(|| why.join("; "))
+}
+
 /// Every `apiregistration.k8s.io` storage key ([`Planner::api_service`]).
 const APIREGISTRATION_PREFIX: &[u8] = b"/registry/apiregistration.k8s.io/";
 
@@ -1100,25 +1121,38 @@ impl Planner {
             );
             return;
         };
-        match decode_typed::<APIService>(&kv.value) {
-            Ok((a, _)) if a.metadata.name != name => self.reject_mandatory(
+        let a = match decode_typed::<APIService>(&kv.value) {
+            Ok((a, _)) => a,
+            Err(e) => return self.reject_mandatory(&key, format!("APIService: {e}")),
+        };
+        if a.metadata.name != name {
+            self.reject_mandatory(
                 &key,
                 format!(
                     "APIService stored as `{}` under the key of `{name}`",
                     a.metadata.name
                 ),
-            ),
-            Ok((a, _)) if super::export::is_server_managed_api_service(&a) => self.skip(
+            );
+        } else if let Some(why) = invalid_registration(&a) {
+            self.reject_mandatory(
+                &key,
+                format!(
+                    "APIService `{name}` has an invalid name, group or version ({why}): a \
+                     registration is never dropped"
+                ),
+            );
+        } else if super::export::is_server_managed_api_service(&a) {
+            self.skip(
                 &key,
                 "server-managed local APIService (automanaged; re-registered by the server)",
-            ),
-            Ok(_) => self.reject_mandatory(
+            );
+        } else {
+            self.reject_mandatory(
                 &key,
                 "remote or user-owned APIService (spec.service backend / caBundle) is not \
                  imported by this build: drop it from the source and re-register it on the \
                  target after the import",
-            ),
-            Err(e) => self.reject_mandatory(&key, format!("APIService: {e}")),
+            );
         }
     }
 
