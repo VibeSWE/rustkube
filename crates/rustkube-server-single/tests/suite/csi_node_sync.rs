@@ -20,6 +20,12 @@
 //!   within the start-up grace (`STARTUP_RECONCILE_GRACE`; removal after it
 //!   is covered by the crate's own `csi_node_sync::server_tests`).
 //!
+//! * external drivers work on joined workers (mTLS `system:node:<worker>`
+//!   clients) whose built-in driver failed to open or is disabled, which
+//!   never advertise it; a worker whose built-in driver is ready publishes
+//!   and heals its entry itself on a `--disable-agent` control plane
+//!   (RC16FC-01-A / RC16FC-01-B).
+//!
 //! Conflict / outage / `413` / immutable-change fault injection lives in the
 //! crate's own `csi_node_sync::server_tests` (the sync constructor that
 //! accepts an arbitrary client is crate-internal).
@@ -36,6 +42,7 @@ use rustkube_server_single::csi::{
     LocalCsi, NodeCsi, csi_root, node_csi_host_node_client, node_csi_host_synced,
     plugins_registry_dir,
 };
+use rustkube_server_single::{AgentJoin, ControlPlaneServer, ControlPlaneStore};
 
 const NODE: &str = "csi-sync-node";
 const BUILTIN: &str = "local.csi.rustkube.io";
@@ -123,7 +130,17 @@ fn label(n: &Node, key: &str) -> Option<String> {
 /// Starts the server (fake runtime, controllers on: the built-in provisioner
 /// publishes its `CSINode` entry) and waits for the Node and that entry.
 async fn start_server(data: &Path) -> (ServerHandle, RemoteClient, CSINodeDriver) {
+    Box::pin(start_server_with(data, false)).await
+}
+
+/// [`start_server`], with agent join enabled when `join` (what a cluster
+/// with joined workers runs: the Node authorizer then serves every
+/// `system:node:<name>`, not only the server's own node).
+async fn start_server_with(data: &Path, join: bool) -> (ServerHandle, RemoteClient, CSINodeDriver) {
     let mut cfg = ServerConfig::for_tests(data);
+    if join {
+        cfg.agent_join = Some(AgentJoin::default());
+    }
     cfg.storage = StorageMode::Ephemeral;
     cfg.node_name = NODE.to_owned();
     cfg.enable_controllers = true;
@@ -353,6 +370,7 @@ async fn external_csi_drivers_sync_into_csinode_next_to_the_builtin_driver() {
 }
 
 const AGENT_NODE: &str = "csi-agent-node";
+const AGENT_NODE_OFF: &str = "csi-agent-no-local-csi";
 
 async fn node_named(r: &RemoteClient, name: &str) -> Option<Node> {
     r.get_typed::<Kube<Node>>(
@@ -378,6 +396,44 @@ async fn csi_node_named(r: &RemoteClient, name: &str) -> Option<CSINode> {
     .map(|c| c.0)
 }
 
+/// A joined worker `name`: its `Node` (created by the admin, as the agent's
+/// registration would) and a real mTLS client authenticating as
+/// `system:node:<name>` (group `system:nodes`), what `rustkube agent` uses.
+async fn join_worker<S>(handle: &ServerHandle<S>, remote: &RemoteClient, name: &str) -> RemoteClient
+where
+    S: ControlPlaneStore,
+    S::Watch: 'static,
+{
+    remote
+        .create_typed(
+            &admin(),
+            &Kube::new(Node {
+                metadata: ObjectMeta {
+                    name: name.to_owned(),
+                    ..ObjectMeta::default()
+                },
+                ..Node::default()
+            }),
+            &CreateOptions::default(),
+        )
+        .await
+        .expect("create the worker's Node");
+    let cert = handle
+        .pki()
+        .issue_client_cert(
+            &format!("system:node:{name}"),
+            vec!["system:nodes".to_owned()],
+        )
+        .unwrap();
+    RemoteClient::from_config(
+        rk_client_remote::RemoteClientConfig::new(handle.server_url().to_owned())
+            .unwrap()
+            .with_ca_pem(handle.pki().ca_cert_pem().as_bytes().to_vec())
+            .with_client_cert_pem(cert.cert_pem.clone(), cert.key_pem.as_bytes().to_vec()),
+    )
+    .unwrap()
+}
+
 /// F-321 A2-1: external CSI drivers publish their topology whatever the
 /// built-in driver's state, through the hosts the shipped entry points
 /// install: the server kubelet's [`node_csi_host_synced`] with
@@ -394,7 +450,7 @@ async fn external_csi_drivers_publish_without_the_builtin_driver() {
     const KEY: &str = "topology.hostpath.csi/node";
     let dir = TempDir::new().unwrap();
     let data = dir.path().to_path_buf();
-    let (handle, remote, _) = Box::pin(start_server(&data)).await;
+    let (handle, remote, _) = Box::pin(start_server_with(&data, true)).await;
     let r = &remote;
     let plugins = data.join("plugins");
 
@@ -424,68 +480,164 @@ async fn external_csi_drivers_publish_without_the_builtin_driver() {
     assert!(find(&csi_node(r).await.unwrap(), DRV).is_none());
     csi.shutdown();
 
-    // 2. A joined worker whose built-in driver failed to open, publishing
-    //    through its own mTLS node client.
-    remote
-        .create_typed(
-            &admin(),
-            &Kube::new(Node {
-                metadata: ObjectMeta {
-                    name: AGENT_NODE.to_owned(),
-                    ..ObjectMeta::default()
-                },
-                ..Node::default()
-            }),
-            &CreateOptions::default(),
-        )
-        .await
-        .expect("create the worker's Node");
-    let cert = handle
-        .pki()
-        .issue_client_cert(
-            &format!("system:node:{AGENT_NODE}"),
-            vec!["system:nodes".to_owned()],
-        )
-        .unwrap();
-    let node_client = RemoteClient::from_config(
-        rk_client_remote::RemoteClientConfig::new(handle.server_url().to_owned())
-            .unwrap()
-            .with_ca_pem(handle.pki().ca_cert_pem().as_bytes().to_vec())
-            .with_client_cert_pem(cert.cert_pem.clone(), cert.key_pem.as_bytes().to_vec()),
-    )
-    .unwrap();
-    let agent_root = data.join("agent-kubelet");
+    // 2. Joined workers through their own mTLS node clients (RC16FC-01-A):
+    //    a built-in driver that failed to open (an existing K3s root without
+    //    adoption), and `--no-local-csi`.
     let failed = LocalCsi::Failed(Arc::from("K3s local-path storage exists"));
-    let (_host, csi) = node_csi_host_node_client(&failed, &agent_root, AGENT_NODE, node_client);
-    let csi = csi.expect("the worker's node CSI stack runs without the built-in driver");
-    let reg_dir = plugins_registry_dir(&agent_root);
+    for (worker, local) in [(AGENT_NODE, failed), (AGENT_NODE_OFF, LocalCsi::Disabled)] {
+        let node_client = Box::pin(join_worker(&handle, &remote, worker)).await;
+        let agent_root = data.join(worker).join("kubelet");
+        let (_host, csi) = node_csi_host_node_client(&local, &agent_root, worker, node_client);
+        let csi = csi.expect("the worker's node CSI stack runs without the built-in driver");
+        assert!(csi.syncs_csi_node(), "{worker}");
+        let reg_dir = plugins_registry_dir(&agent_root);
+        let mut p = install_plugin(
+            &plugins.join(worker),
+            &reg_dir,
+            DRV,
+            worker,
+            0,
+            &[(KEY, worker)],
+        );
+        let st = p.status().await;
+        assert!(st.plugin_registered, "{worker}: {st:?}");
+        let n = node_named(r, worker).await.unwrap();
+        assert_eq!(label(&n, KEY).as_deref(), Some(worker), "worker label");
+        assert_eq!(node_ids(&n).get(DRV).map(String::as_str), Some(worker));
+        let c = csi_node_named(r, worker).await.expect("worker CSINode");
+        assert_eq!(
+            find(&c, DRV).map(|d| d.topology_keys),
+            Some(Some(vec![KEY.to_owned()])),
+            "{worker}"
+        );
+        assert!(
+            find(&c, BUILTIN).is_none(),
+            "{worker}: an unavailable built-in driver is never advertised"
+        );
+        drop(p.reg.take());
+        let n = eventually("the worker's nodeid entry goes", move || async move {
+            node_named(r, worker)
+                .await
+                .filter(|n| !node_ids(n).contains_key(DRV))
+        })
+        .await;
+        assert_eq!(label(&n, KEY).as_deref(), Some(worker), "labels stay");
+        csi.shutdown();
+    }
+
+    handle.shutdown().await.unwrap();
+}
+
+/// RC16FC-01-B: on a `--disable-agent` control plane (no server kubelet, so
+/// no provisioner ever publishes a node's built-in entry) a joined worker
+/// whose built-in driver is ready publishes `local.csi.rustkube.io` in its
+/// own `CSINode` through its mTLS `system:node:<worker>` client, next to an
+/// external driver, and heals both the entry's removal and the object's
+/// deletion while keeping the external entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn joined_worker_publishes_and_heals_its_builtin_driver_entry() {
+    const DRV: &str = "hostpath.csi.k8s.io";
+    let dir = TempDir::new().unwrap();
+    let data = dir.path().to_path_buf();
+    let mut cfg = ServerConfig::for_tests(data.join("server"));
+    cfg.disable_agent = true;
+    cfg.enable_controllers = true;
+    cfg.agent_join = Some(AgentJoin::default());
+    let handle = Box::pin(ControlPlaneServer::start(cfg)).await.unwrap();
+    assert!(handle.disable_agent());
+    let remote = RemoteClient::from_kubeconfig_file(handle.kubeconfig_path()).unwrap();
+    let r = &remote;
+
+    let node_client = Box::pin(join_worker(&handle, &remote, AGENT_NODE)).await;
+    let agent_data = data.join("agent");
+    let local = LocalCsi::open_node(&agent_data, AGENT_NODE, false, &agent_data.join("no-k3s"));
+    assert!(local.driver().is_some(), "{local:?}");
+    let (_host, csi) =
+        node_csi_host_node_client(&local, &agent_data.join("kubelet"), AGENT_NODE, node_client);
+    let csi = csi.expect("the worker's node CSI stack");
+    let want = CSINodeDriver {
+        name: BUILTIN.to_owned(),
+        node_id: AGENT_NODE.to_owned(),
+        topology_keys: None,
+        allocatable: None,
+    };
+    let c = eventually(
+        "the worker's CSINode lists the built-in driver",
+        move || async move {
+            csi_node_named(r, AGENT_NODE)
+                .await
+                .filter(|c| find(c, BUILTIN).is_some())
+        },
+    )
+    .await;
+    assert_eq!(find(&c, BUILTIN), Some(want.clone()));
+    let n = node_named(r, AGENT_NODE).await.unwrap();
+    assert!(
+        c.metadata
+            .owner_references
+            .iter()
+            .any(|o| o.kind == "Node" && o.uid == n.metadata.uid),
+        "{:?}",
+        c.metadata.owner_references
+    );
+
     let mut p = install_plugin(
-        &plugins.join("agent"),
-        &reg_dir,
+        &data.join("plugins"),
+        &plugins_registry_dir(&agent_data.join("kubelet")),
         DRV,
         AGENT_NODE,
         0,
-        &[(KEY, AGENT_NODE)],
+        &[],
     );
     let st = p.status().await;
     assert!(st.plugin_registered, "{st:?}");
-    let n = node_named(r, AGENT_NODE).await.unwrap();
-    assert_eq!(label(&n, KEY).as_deref(), Some(AGENT_NODE), "worker label");
-    assert_eq!(node_ids(&n).get(DRV).map(String::as_str), Some(AGENT_NODE));
-    let c = csi_node_named(r, AGENT_NODE).await.expect("worker CSINode");
-    assert_eq!(
-        find(&c, DRV).map(|d| d.topology_keys),
-        Some(Some(vec![KEY.to_owned()]))
+    let both = set(&[BUILTIN, DRV]);
+    assert_eq!(names(&csi_node_named(r, AGENT_NODE).await.unwrap()), both);
+
+    // The built-in entry removed by someone else: healed, `DRV` kept.
+    let mut c = csi_node_named(r, AGENT_NODE).await.unwrap();
+    c.spec.drivers = Some(
+        drivers(&c)
+            .into_iter()
+            .filter(|d| d.name != BUILTIN)
+            .collect(),
     );
-    drop(p.reg.take());
-    let n = eventually("the worker's nodeid entry goes", move || async move {
-        node_named(r, AGENT_NODE)
+    remote
+        .update_typed(&admin(), &Kube::new(c), &UpdateOptions::default())
+        .await
+        .expect("remove the built-in entry");
+    let c = eventually("the built-in entry is healed", move || async move {
+        csi_node_named(r, AGENT_NODE)
             .await
-            .filter(|n| !node_ids(n).contains_key(DRV))
+            .filter(|c| find(c, BUILTIN).is_some())
     })
     .await;
-    assert_eq!(label(&n, KEY).as_deref(), Some(AGENT_NODE), "labels stay");
-    csi.shutdown();
+    assert_eq!(names(&c), both);
+    assert_eq!(find(&c, BUILTIN), Some(want.clone()));
 
+    // The whole `CSINode` deleted: recreated with both entries.
+    remote
+        .delete_typed::<Kube<CSINode>>(
+            &admin(),
+            NamespaceScope::Cluster,
+            AGENT_NODE,
+            &DeleteOptions::default(),
+        )
+        .await
+        .expect("delete the worker's CSINode");
+    let both_ref = &both;
+    let c = eventually(
+        "the CSINode is recreated with both entries",
+        move || async move {
+            csi_node_named(r, AGENT_NODE)
+                .await
+                .filter(|c| names(c) == *both_ref)
+        },
+    )
+    .await;
+    assert_eq!(find(&c, BUILTIN), Some(want));
+
+    drop(p.reg.take());
+    csi.shutdown();
     handle.shutdown().await.unwrap();
 }

@@ -1294,3 +1294,53 @@ async fn unregistered_publications_are_removed_after_the_startup_grace() {
 
     handle.shutdown().await.unwrap();
 }
+
+/// RC16FC-01-B: with the node's built-in driver ready
+/// ([`CsiNodeSync::with_builtin_driver`]) each pass publishes the built-in
+/// entry itself (the provisioner's exact entry), healing its removal while
+/// external entries stay; without it the pass never writes that entry.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_ready_builtin_driver_is_published_by_the_pass() {
+    let dir = TempDir::new().unwrap();
+    let (handle, remote, builtin) = Box::pin(start_server(dir.path())).await;
+    let r = &remote;
+    let (_, registry, sync) = racing_sync(&handle);
+    let a = registered("a.csi.example.com", "a-1", Some(2), &[]);
+    registry.register(a.clone());
+    assert!(Box::pin(sync.install(&a)).await.expect("install a"));
+
+    let strip_builtin = || async move {
+        let mut c = csi_node(r).await.unwrap();
+        c.spec.drivers = Some(
+            drivers(&c)
+                .into_iter()
+                .filter(|d| d.name != BUILTIN)
+                .collect(),
+        );
+        r.update_typed(&admin(), &Kube::new(c), &UpdateOptions::default())
+            .await
+            .expect("remove the built-in entry");
+    };
+
+    // Not ready: the built-in entry is never written by the node's sync.
+    strip_builtin().await;
+    let errors = Box::pin(sync.pass(&mut BTreeSet::new())).await;
+    assert!(errors.is_empty(), "{:?}", errors.keys().collect::<Vec<_>>());
+
+    // Ready: published (and healed) right in the pass, `a` kept.
+    let sync = sync.with_builtin_driver();
+    strip_builtin().await;
+    let errors = Box::pin(sync.pass(&mut BTreeSet::new())).await;
+    assert!(errors.is_empty(), "{:?}", errors.keys().collect::<Vec<_>>());
+    let c = csi_node(r).await.unwrap();
+    assert_eq!(find(&c, BUILTIN), Some(builtin.clone()));
+    assert_eq!(find(&c, "a.csi.example.com"), Some(a.to_csi_node_driver()));
+    let errors = Box::pin(sync.pass(&mut BTreeSet::new())).await;
+    assert!(errors.is_empty(), "{:?}", errors.keys().collect::<Vec<_>>());
+    assert_eq!(
+        names(&csi_node(r).await.unwrap()),
+        set(&[BUILTIN, "a.csi.example.com"])
+    );
+
+    handle.shutdown().await.unwrap();
+}
