@@ -243,3 +243,56 @@ fn r10_r9_6_pass_deadline_stops_with_incomplete() {
     assert_eq!(peer_thread.join().expect("peer"), vec![], "no delete");
 }
 
+/// R11 (audit2 R10-3): the pass deadline holds INSIDE a multipart dump. A
+/// peer streams rows on time but sends `NLMSG_DONE` only after 1.2 s; with
+/// a 400 ms deadline the pass stops near the deadline as incomplete (no row
+/// matched, so a late but complete dump would have looked clean). The next
+/// pass does not read the abandoned reply: it runs on a fresh socket and
+/// deletes its stale entry, while the old socket sees nothing more.
+#[test]
+fn r11_r10_3_deadline_stops_a_slow_dump_and_the_next_pass_gets_a_fresh_socket() {
+    let (cleaner, peer) = pair(PEER_WAIT);
+    let mut cleaner = shim::with_deadline(cleaner, Duration::from_millis(400));
+    let (fresh, peer2) = rustix::net::socketpair(
+        AddressFamily::UNIX,
+        SocketType::SEQPACKET,
+        SocketFlags::CLOEXEC,
+        None,
+    )
+    .expect("socketpair");
+    sockopt::set_socket_timeout(&fresh, Timeout::Recv, Some(PEER_WAIT)).expect("timeout");
+    sockopt::set_socket_timeout(&peer2, Timeout::Recv, Some(PEER_WAIT)).expect("timeout");
+    shim::with_replacement(&mut cleaner, fresh);
+    let (live, stale) = (udp(1, 1), udp(9, 2));
+    let slow = spawn(move || {
+        let Some((_, seq, _)) = next_request(&peer) else {
+            return Some("no dump request".to_owned());
+        };
+        for _ in 0..4 {
+            // A closed reader (the cleaner gave up) is fine.
+            rustix::net::send(&peer, &row(seq, &live), SendFlags::empty()).ok();
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        std::thread::sleep(Duration::from_millis(800));
+        rustix::net::send(&peer, &done(seq, false), SendFlags::empty()).ok();
+        next_request(&peer).map(|(t, _, _)| format!("old socket got request type {t}"))
+    });
+    let fresh_peer = spawn(move || {
+        assert!(answer_dump(&peer2, &[live, stale], false), "fresh dump");
+        answer_deletes(&peer2, &[Some(0)], true)
+    });
+    let is_stale = |e: &CtEntry| e.reply.src_ip == stale.reply.src_ip;
+    let start = std::time::Instant::now();
+    let err = cleaner
+        .evict_matching(NFPROTO_IPV4, is_stale)
+        .expect_err("a dump still running at the deadline is no clean pass");
+    let took = start.elapsed();
+    assert!(shim::is_incomplete(&err), "incomplete pass: {err}");
+    assert!(
+        took < Duration::from_millis(900),
+        "stopped near the deadline: {took:?}"
+    );
+    assert_eq!(cleaner.evict_matching(NFPROTO_IPV4, is_stale).unwrap(), 1);
+    assert_eq!(fresh_peer.join().expect("fresh peer"), vec![stale.orig]);
+    assert_eq!(slow.join().expect("slow peer"), None);
+}
