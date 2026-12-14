@@ -1,0 +1,57 @@
+# DO-NOT-LAND: branch-only RC16FC-07 r6 negative controls. Each leg applies ONE
+# mutation (.github/nc/mutate.py) to the r6 fix head and runs only the tests
+# meant to catch it; the leg is GREEN when those tests FAIL.
+name: rc17-keep-dataplane-nc-r6
+on:
+  push:
+    branches: [t3/rc17-restart-keep-dataplane-nc-r6]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+jobs:
+  control:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { m: r5-1, pkg: rk-proxy-nft, f: "test(=rc16fc07_definite_apply_failure_keeps_the_owed_udp_reconcile)" }
+          - { m: r5-2, pkg: rk-proxy-nft, f: "test(=rc16fc07_scoped_evictions_keep_a_draining_endpoint_until_it_stops_serving) | test(=r8_p2_2_terminating_local_backend_keeps_its_udp_flows_until_it_stops_serving) | test(=r10_p2_2_pending_origin_scoped_eviction_snapshots_cluster_cidrs_across_narrowing) | test(=r11_p2_1_and_2_cluster_cidrs_narrowing_widening_exact_policy_revalidation)" }
+          - { m: r5-3a, pkg: rk-proxy-nft, f: "test(=rc16fc07_udp_reconcile_runs_only_on_upstream_triggers)" }
+          - { m: r5-3b, pkg: rk-proxy-nft, f: "test(=rc16fc07_uninstall_flushes_the_udp_flows_a_kept_table_translated)" }
+          - { m: r5-4, pkg: rustkube, f: "test(=uninstall::tests::rc16fc07_inconclusive_proxy_discovery_still_retires_the_table)" }
+          - { m: r5-5, pkg: rustkube, f: "test(=uninstall::tests::rc16fc07_inconclusive_proxy_discovery_still_retires_the_table)" }
+          - { m: degraded, pkg: rustkube-server-single, f: "test(=addons::tests::degraded_boot_retires_the_kept_proxy_table)" }
+          - { m: kubelet-rt, pkg: rustkube-kubelet-rt, f: "test(=tests::getdents_probe_sees_an_rmdired_pinned_directory_as_removed)" }
+    name: ${{ matrix.m }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: mutate
+        run: python3 .github/nc/mutate.py ${{ matrix.m }} && git diff --stat
+      - name: the intended tests must fail
+        run: |
+          set +e
+          cargo nextest run --locked -p ${{ matrix.pkg }} --no-fail-fast -j 2 --build-jobs 2 -E '${{ matrix.f }}' 2>&1 | tee nc.log
+          rc=${PIPESTATUS[0]}
+          grep -E "^\s+(PASS|FAIL|SIGABRT)|Summary|panicked|assertion" nc.log
+          if [ "$rc" -eq 0 ]; then echo "CONTROL NOT CAUGHT"; exit 1; fi
+          grep -q "Starting [1-9]" nc.log || { echo "no test ran"; exit 1; }
+          echo "control caught (rc=$rc)"
