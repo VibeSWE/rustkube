@@ -1371,6 +1371,42 @@ where
     S: AsRef<str>,
 {
     let items: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
+    parse_with(&items, &|rest| {
+        crate::config_file::with_config_args(
+            rest,
+            env_config,
+            Path::new(crate::config_file::DEFAULT_CONFIG_PATH),
+        )
+    })
+}
+
+/// [`parse_args`] with the configuration file's bytes given (`config`: its
+/// path, for messages, and the text the caller read; `None`: no file),
+/// never opened here: a `--config` flag in `args` is dropped, the caller
+/// resolved it ([`crate::config_file::with_config_text`]).
+///
+/// # Errors
+/// As [`parse_args`].
+pub fn parse_args_with_config_text<I, S>(
+    args: I,
+    config: Option<(&Path, &str)>,
+) -> Result<Command, ServerError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let items: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
+    parse_with(&items, &|rest| {
+        crate::config_file::with_config_text(rest, config)
+    })
+}
+
+/// The parser, with `expand` inserting the configuration's flags before
+/// the server's own words.
+fn parse_with(
+    items: &[String],
+    expand: &dyn Fn(Vec<String>) -> Result<Vec<String>, ServerError>,
+) -> Result<Command, ServerError> {
     let first = items.first().map_or("", String::as_str);
     if items.is_empty() || matches!(first, "-h" | "--help" | "help") {
         return Ok(Command::Help);
@@ -1393,11 +1429,7 @@ where
     // Flags from `--config` / RUSTKUBE_CONFIG / /etc/rustkube/config.yaml
     // come first, so the command line overrides them.
     let items: Vec<String> = core::iter::once("server".to_owned())
-        .chain(crate::config_file::with_config_args(
-            items.get(1..).unwrap_or_default().to_vec(),
-            env_config,
-            Path::new(crate::config_file::DEFAULT_CONFIG_PATH),
-        )?)
+        .chain(expand(items.get(1..).unwrap_or_default().to_vec())?)
         .collect();
     let mut state = ParseState::new();
     let mut spawn_runtime = false;
