@@ -33,7 +33,7 @@ use rk_kubelet::{Deps, Kubelet, KubeletConfig, KubeletEnv};
 use rk_raft_store::ha::HaRaftStore;
 use rk_raft_store::{MemCheckpointStore, OpenReport, RaftConfig, RaftStore};
 use rk_scheduler::{
-    DraOptions, PreemptionOptions, Scheduler, SchedulerOptions, VolumeBindingOptions,
+    DraOptions, NodeGate, PreemptionOptions, Scheduler, SchedulerOptions, VolumeBindingOptions,
 };
 use rk_store_api::KvStore;
 use rk_wal::{
@@ -1161,8 +1161,21 @@ where
             format!("reason={}", log::quote_value(why)),
         );
     }
+    // F-326 D16/D17: the local scheduling gate. The in-process scheduler
+    // starts before the embedded kubelet's outcome is definitive (pod CIDR
+    // claim, default CNI build, registration), so this server's own Node
+    // is held out of it from the first cycle and admitted only once that
+    // kubelet registered. A withheld kubelet never opens it: the Node stays
+    // out of this scheduler for the whole boot, whether or not the durable
+    // `KubeletWithheld` mark reached the API (that mark keeps retrying in
+    // the background for every other client). Worker scheduling, admin
+    // cordons and the approved health taints are unchanged.
+    let local_gate = kubelet_setup
+        .as_ref()
+        .map(|_| NodeGate::closed(config.node_name.clone()));
     let sched_opts = SchedulerOptions {
         allowed_node: (!agent_join && !disable_agent).then(|| config.node_name.clone()),
+        held_node: local_gate.clone(),
         volume_binding: Some(VolumeBindingOptions::default()),
         preemption: Some(PreemptionOptions {
             watch_pdbs: true,
@@ -1402,6 +1415,7 @@ where
             kubelet.clone(),
             withheld,
             add_gate,
+            local_gate.clone(),
             Arc::clone(&pipeline),
             Arc::clone(&component_health),
             rbac_ready_rx,
@@ -1782,6 +1796,7 @@ where
                 "started",
                 format!("node={}", log::quote_value(&config.node_name)),
             );
+            open_local_gate(local_gate.as_deref());
             bg_tasks.extend(spawn_embedded_network(
                 &config,
                 &loopback,
@@ -3450,6 +3465,21 @@ where
     }
 }
 
+/// F-326 D16/D17: lifts the local scheduling gate once the embedded
+/// kubelet registered; the only place it opens.
+///
+/// HA residual: the gate is local to this server's scheduler. In an HA
+/// control plane another voter's scheduler may still bind to this Node
+/// while its stored status is a stale `Ready`, until the node lifecycle
+/// grace expires and the Node turns `Unknown` (or the `KubeletWithheld`
+/// mark lands) -- the same window upstream has for a kubelet that went
+/// down without updating its Node.
+fn open_local_gate(gate: Option<&NodeGate>) {
+    if let Some(gate) = gate {
+        gate.open();
+    }
+}
+
 /// Degraded-boot bringup: waits (unbounded, cancellable) for the live RBAC
 /// syncer's first clean snapshot after the admin repair (external RBAC STILL
 /// fails closed: `bootstrap_reconciled == false`), then runs the DEFERRED
@@ -3487,6 +3517,7 @@ async fn degraded_bringup<S>(
     kubelet: Option<Arc<KubeletInstance<S>>>,
     withheld: Option<String>,
     add_gate: Option<CniAddGate>,
+    local_gate: Option<Arc<NodeGate>>,
     pipeline: Arc<ApiPipeline<S>>,
     component_health: Arc<ComponentHealthTracker>,
     rbac_ready_rx: oneshot::Receiver<bool>,
@@ -3710,6 +3741,7 @@ where
                     "started",
                     format!("node={}", log::quote_value(&config.node_name)),
                 );
+                open_local_gate(local_gate.as_deref());
                 break;
             }
             Err((e, true)) => {
