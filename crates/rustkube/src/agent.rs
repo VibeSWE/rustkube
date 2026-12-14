@@ -184,11 +184,16 @@ options:
                                   reinstalls (`rustkube uninstall --keep-data`). An
                                   interrupted join resumes from it; with it lost, the
                                   name stays claimed by the earlier key until the claim
-                                  expires (server --kubelet-cert-ttl-secs + 5 min after
-                                  approval, default ~24h). Sooner, once the old key is
-                                  destroyed (its certificate stays valid until it
-                                  expires): an admin deletes the issued CSR, then
-                                  ConfigMap kube-system/rk-node-claim-<node-name>
+                                  expires (default first enrollment: server
+                                  --kubelet-cert-ttl-secs + 5 min after approval,
+                                  default ~24h; each renewal raises it to that cert's
+                                  expiry; check the claim's data.expiresAt). Sooner,
+                                  once the old key is destroyed (its certificates stay
+                                  valid until they expire): an admin deletes EVERY
+                                  remaining issued kubelet client CSR for the node
+                                  (bootstrap and renewals; some may already be
+                                  collected), then ConfigMap
+                                  kube-system/rk-node-claim-<node-name>
   --pod-cidr <CIDR>               spec.podCIDR registered for a NEW Node; joining an
                                   existing Node (e.g. imported, with a node-bound token)
                                   keeps its stored range: omit it or pass that range
