@@ -18,8 +18,17 @@
 #   dual_plain_uninstall_removes_both  plain `uninstall --keep-data` on the dual-role host = --role all (rc17: an omitted
 #                                --role means all, coordinator 2026-12-14): both roles gone, data dirs + /etc kept
 #   dual_role_all_keep_data      both roles reinstalled from the kept data, then `uninstall --role all --keep-data`
-#   dual_nested_data_dir_refused (r3) install-service --agent --data-dir inside the server data dir is refused
-#   dual_agent_rt_restart_keeps_pods (r3) restarting rustkube-agent-rt keeps pod processes + hostPort, no restart
+#   r3 rules (coordinator 2026-12-14):
+#   dual_datadir_overlap_refused     equal / nested (both ways) / aliased (symlink, ./.., bind) agent roots refused
+#   dual_datadir_custom_allowed      a custom, non-overlapping agent --data-dir is accepted
+#   dual_datadir_default_taken_refused  voter on /var/lib/rustkube-agent: the agent default is refused
+#   dual_datadir_agent_first_refused agent installed first: an overlapping voter data-dir is refused at install
+#   dual_vxlan_colocation_refused    vxlan/auto voter config: co-location refused in both orders, hint names host-gw
+#   dual_agent_restart_keeps_pods    restarting rustkube-agent keeps the pod processes, restartCount, hostPort
+#   dual_reinstall_same_rt_text_no_rt_restart  reinstall with unchanged rt unit text does not restart rt
+#   dual_agent_upgrade_keeps_pods    reinstall on another --bin (upgrade): agent restarts, pods kept
+#   dual_rt_changed_text_restart_pending  changed rt text: "runtime restart pending" printed, rt not restarted
+#   dual_rt_restart_info (INFO)      an rt restart kills pods by design in rc17 (F-328): recorded, not counted
 #   dual_reboot_clean            after a reboot (nspawn poweroff + start): no rustkube nft table, no UDP conntrack to
 #                                pod IPs, no pod veth, no rustkube process, no unit
 # NEG (rc16 bytes) is expected to fail from the first case (no --server/--ca-cert/--node-name; F-324 refusal).
@@ -72,6 +81,7 @@ node-name: cp-$N
 data-dir: /var/lib/rustkube
 bind-addr: 0.0.0.0:6443
 advertise-host: $IP
+pod-network-backend: host-gw
 EOC
 on "rustkube install-service" >"$O/install-server.log" 2>&1 || { cat "$O/install-server.log"; die "install-service (server)"; }
 srv_ready() { on "test -s /var/lib/rustkube/admin.kubeconfig && curl -sk -m 5 -o /dev/null -w '%{http_code}' $URL/readyz | grep -qx '[24]0[0-3]'"; }
@@ -107,14 +117,40 @@ logs_ok() { kc logs -n default dr-a 2>/dev/null | grep -qx 'hello-dr'; }
 exec_ok() { [ "$(kc exec -n default dr-a -- cat /proc/1/comm 2>/dev/null)" = sleep ]; }
 hostport_ok() { [ "$(curl -s -m 5 "http://$IP:31090/" 2>/dev/null)" = dr-hp ]; }
 
-log "[2a] r3 case: a nested agent --data-dir (inside the server's) is refused at install"
-nest_out=""; for d in /var/lib/rustkube/agent /var/lib/rustkube; do
-  on "T=\$(mktemp -d); rustkube install-service --agent --server $URL --ca-cert /var/lib/rustkube/pki/ca.crt --token-file /root/rk-join-token --node-name $WN --data-dir $d --unit-dir \$T --no-start >/dev/null 2>&1; rc=\$?
-    echo \"$d rc=\$rc units=\$(ls \$T | wc -l)\"; rm -rf \"\${T:?}\"" >>"$W/nested.txt" 2>&1
-done; on 'rm -rf /etc/rustkube/agent' >/dev/null 2>&1
-nest_out=$(tr '\n' ' ' <"$W/nested.txt")
-grep -q ' rc=0 ' "$W/nested.txt" && case_line dual_nested_data_dir_refused FAIL "accepted: $nest_out" \
-  || case_line dual_nested_data_dir_refused PASS "refused: $nest_out"
+log "[2a] r3 data-dir rules (coordinator 2026-12-14): equal / nested / aliased roots refused in both orders, custom allowed"
+cp "$R/etc/rustkube/config.yaml" "$W/config.yaml.orig"
+restore_cfg() { cp "$W/config.yaml.orig" "$R/etc/rustkube/config.yaml"; }
+set_cfg() { restore_cfg; sed -i "s#^$1: .*#$1: $2#" "$R/etc/rustkube/config.yaml"; }   # never restarts the server
+ag_try() { # <data-dir|-> [extra]: agent install into a scratch unit dir, never started; prints "rc=N units=N"
+  local dd=""; [ "$1" = - ] || dd="--data-dir $1"
+  on "T=\$(mktemp -d); rustkube install-service --agent --server $URL --ca-cert /var/lib/rustkube/pki/ca.crt --token-file /root/rk-join-token --node-name $WN $dd --unit-dir \$T --no-start ${2:-} >/tmp/ag-try.out 2>&1; rc=\$?
+    echo \"rc=\$rc units=\$(ls \$T | wc -l)\"; rm -rf \"\${T:?}\"; cat /tmp/ag-try.out >&2" 2>>"$O/datadir-tries.txt"; }
+on 'mkdir -p /srv; ln -sfn /var/lib/rustkube /srv/rk-alias; mkdir -p /srv/rk-bind && mount --bind /var/lib/rustkube /srv/rk-bind' >/dev/null 2>&1
+ov=""; for d in /var/lib/rustkube /var/lib/rustkube/agent /var/lib /srv/rk-alias /srv/rk-alias/agent /var/lib/rustkube-agent/../rustkube /var/lib/./rustkube /srv/rk-bind; do
+  echo "== $d" >>"$O/datadir-tries.txt"; r=$(ag_try "$d"); ov+="$d:$r; "; done
+on 'umount /srv/rk-bind; rm -rf /etc/rustkube/agent' >/dev/null 2>&1
+[[ "$ov" != *"rc=0 "* ]] && [[ "$ov" != *"units=2"* ]] && case_line dual_datadir_overlap_refused PASS "voter installed first, every overlapping agent root refused: $ov" \
+  || case_line dual_datadir_overlap_refused FAIL "accepted an overlap: $ov"
+echo "== custom" >>"$O/datadir-tries.txt"; cu=$(ag_try /srv/rk-agent-custom); on 'rm -rf /etc/rustkube/agent /srv/rk-agent-custom' >/dev/null 2>&1
+[ "$cu" = "rc=0 units=2" ] && case_line dual_datadir_custom_allowed PASS "/srv/rk-agent-custom: $cu" || case_line dual_datadir_custom_allowed FAIL "/srv/rk-agent-custom: $cu"
+set_cfg data-dir /var/lib/rustkube-agent; echo "== default taken" >>"$O/datadir-tries.txt"; dt=$(ag_try -); restore_cfg; on 'rm -rf /etc/rustkube/agent' >/dev/null 2>&1
+[[ "$dt" == "rc=0 "* ]] && case_line dual_datadir_default_taken_refused FAIL "voter data-dir /var/lib/rustkube-agent, agent default accepted: $dt" \
+  || case_line dual_datadir_default_taken_refused PASS "voter data-dir /var/lib/rustkube-agent: agent default refused ($dt)"
+# Agent-first order: an agent in a scratch unit dir, then `install-service` (server, --no-start) with an overlapping data-dir.
+AF=$(on 'T=$(mktemp -d /var/tmp/rk-af.XXXXXX); echo $T'); AF=${AF//[[:space:]]/}
+on "rustkube install-service --agent --server $URL --ca-cert /var/lib/rustkube/pki/ca.crt --token-file /root/rk-join-token --node-name $WN --data-dir /srv/rk-af --unit-dir $AF --no-start" >"$O/agent-first.log" 2>&1; afrc=$?
+af=""; for d in /srv/rk-af /srv/rk-af/voter /srv; do set_cfg data-dir "$d"
+  on "rustkube install-service --unit-dir $AF --no-start" >>"$O/agent-first.log" 2>&1; af+="$d:rc=$? "; done; restore_cfg
+[ "$afrc" = 0 ] && [[ "$af" != *"rc=0 "* ]] && case_line dual_datadir_agent_first_refused PASS "agent first (/srv/rk-af), overlapping voter data-dir refused: $af" \
+  || case_line dual_datadir_agent_first_refused FAIL "agent install rc=$afrc; voter: $af"
+log "[2b] r3: co-location needs host-gw: a vxlan/auto voter config refuses the agent, and the server next to an agent"
+vx=""; for be in vxlan auto; do set_cfg pod-network-backend "$be"; echo "== $be" >>"$O/datadir-tries.txt"; vx+="agent-after-$be:$(ag_try /srv/rk-vx) "
+  on "rustkube install-service --unit-dir $AF --no-start" >>"$O/agent-first.log" 2>&1; vx+="server-after-agent-$be:rc=$? "; done; restore_cfg
+on "rm -rf /etc/rustkube/agent /srv/rk-af /srv/rk-vx; rm -rf ${AF:?}" >/dev/null 2>&1
+hint=$(grep -ci 'host-gw' "$O/datadir-tries.txt" "$O/agent-first.log" | awk -F: '{s+=$2} END {print s+0}')
+[[ "$vx" != *"rc=0 "* ]] && [ "$hint" -gt 0 ] && case_line dual_vxlan_colocation_refused PASS "$vx; host-gw hint lines: $hint" \
+  || case_line dual_vxlan_colocation_refused FAIL "$vx; host-gw hint lines: $hint"
+on 'systemctl is-active rustkube.service' >/dev/null 2>&1 && kc get --raw /readyz >/dev/null 2>&1 || die "the live server was disturbed by the refusal probes"
 log "[2] case 1: install-service --agent next to the voter"
 AGENT_OK=0
 if install_agent "$O/install-agent.log" && until_true 240 node_ready; then
@@ -170,21 +206,41 @@ agent_state() { on 'set +e; echo "agent $(systemctl show -p MainPID --value rust
   echo "nft $(nft list tables 2>/dev/null | grep rustkube | LC_ALL=C sort | tr "\n" ,)"
   echo "etc $(cd /etc/rustkube/agent 2>/dev/null && find . -type f | LC_ALL=C sort | xargs -r sha256sum | sha256sum | cut -c1-16)"' 2>/dev/null; }
 
-log "[3b] r3 case: restarting the agent rt unit keeps the pods running"
+log "[3b] r3: agent restart / reinstall / upgrade keep pods; rt text change = restart pending (rt stays KillMode=control-group)"
+podpids() { on 'for f in $(find /sys/fs/cgroup/rustkube-agent -mindepth 2 -name cgroup.procs 2>/dev/null | LC_ALL=C sort); do cat "$f"; done | LC_ALL=C sort -n | tr "\n" ,'; }
+rcount() { kc get pod -n default dr-a -o 'jsonpath={.status.containerStatuses[0].restartCount}' 2>/dev/null; }
+mpid() { on "systemctl show -p MainPID --value $1"; }
+kept() { python3 -I -c 'import sys; a=set(filter(None, sys.argv[1].split(","))); b=set(filter(None, sys.argv[2].split(","))); print(f"{len(a & b)}/{len(a)}")' "$1" "$2"; }
 if [ "$AGENT_OK" = 1 ]; then
   until_true 120 hostport_ok
-  rc0=$(kc get pod -n default dr-a -o 'jsonpath={.status.containerStatuses[0].restartCount}' 2>/dev/null)
-  pp0=$(on 'for f in $(find /sys/fs/cgroup/rustkube-agent -mindepth 2 -name cgroup.procs 2>/dev/null | LC_ALL=C sort); do cat "$f"; done | LC_ALL=C sort -n | tr "\n" ,')
-  on "systemctl restart rustkube-agent-rt.service" >/dev/null 2>&1; sleep 15
-  pp1=$(on 'for f in $(find /sys/fs/cgroup/rustkube-agent -mindepth 2 -name cgroup.procs 2>/dev/null | LC_ALL=C sort); do cat "$f"; done | LC_ALL=C sort -n | tr "\n" ,')
-  until_true 60 node_ready; rc1=$(kc get pod -n default dr-a -o 'jsonpath={.status.containerStatuses[0].restartCount}' 2>/dev/null)
-  hp=$(hostport_ok && echo hostport-ok || echo hostport-DOWN)
-  pids_kept=$(python3 -I -c 'import sys; a=set(sys.argv[1].strip(",").split(",")); b=set(sys.argv[2].strip(",").split(",")); print(len(a & b), len(a))' "$pp0" "$pp1")
-  [ "$rc0" = "$rc1" ] && [ "$hp" = hostport-ok ] && [ "${pids_kept% *}" -ge 2 ] && pod_running dr-a \
-    && case_line dual_agent_rt_restart_keeps_pods PASS "dr-a restartCount $rc0 -> $rc1, pod-cgroup pids kept $pids_kept, $hp" \
-    || case_line dual_agent_rt_restart_keeps_pods FAIL "dr-a restartCount $rc0 -> $rc1, pod-cgroup pids kept $pids_kept (of before), $hp"
+  pp0=$(podpids); c0=$(rcount); a0=$(mpid rustkube-agent.service); r0=$(mpid rustkube-agent-rt.service)
+  on "systemctl restart rustkube-agent.service" >/dev/null 2>&1; sleep 10; until_true 120 node_ready
+  pp1=$(podpids); c1=$(rcount); a1=$(mpid rustkube-agent.service); hp=$(hostport_ok && echo hostport-ok || echo hostport-DOWN)
+  [ "$a1" != "$a0" ] && [ "$(kept "$pp0" "$pp1")" = "$(kept "$pp0" "$pp0")" ] && [ "$c0" = "$c1" ] && [ "$hp" = hostport-ok ] \
+    && case_line dual_agent_restart_keeps_pods PASS "agent pid $a0 -> $a1; pod pids kept $(kept "$pp0" "$pp1"); restartCount $c0 -> $c1; $hp" \
+    || case_line dual_agent_restart_keeps_pods FAIL "agent pid $a0 -> $a1; pod pids kept $(kept "$pp0" "$pp1"); restartCount $c0 -> $c1; $hp"
+  pp0=$(podpids); r0=$(mpid rustkube-agent-rt.service)
+  on "rustkube install-service --agent --server $URL --ca-cert /var/lib/rustkube/pki/ca.crt --token-file /root/rk-join-token --node-name $WN" >"$O/reinstall-same.log" 2>&1; sr=$?
+  sleep 10; until_true 120 node_ready; pp1=$(podpids); r1=$(mpid rustkube-agent-rt.service)
+  [ "$sr" = 0 ] && [ "$r1" = "$r0" ] && [ "$(kept "$pp0" "$pp1")" = "$(kept "$pp0" "$pp0")" ] \
+    && case_line dual_reinstall_same_rt_text_no_rt_restart PASS "rc=0; rt pid $r0 kept; pod pids kept $(kept "$pp0" "$pp1")" \
+    || case_line dual_reinstall_same_rt_text_no_rt_restart FAIL "rc=$sr; rt pid $r0 -> $r1; pod pids kept $(kept "$pp0" "$pp1"); $(tail -c 200 "$O/reinstall-same.log" | tr '\n' ' ')"
+  on 'install -d -m 0755 /opt/rk-up && install -m 0755 /usr/local/bin/rustkube /opt/rk-up/rustkube' >/dev/null 2>&1
+  pp0=$(podpids); c0=$(rcount); a0=$(mpid rustkube-agent.service); r0=$(mpid rustkube-agent-rt.service)
+  on "rustkube install-service --agent --server $URL --ca-cert /var/lib/rustkube/pki/ca.crt --token-file /root/rk-join-token --node-name $WN --bin /opt/rk-up/rustkube" >"$O/reinstall-upgrade.log" 2>&1; ur=$?
+  sleep 10; until_true 120 node_ready; pp1=$(podpids); c1=$(rcount); a1=$(mpid rustkube-agent.service); r1=$(mpid rustkube-agent-rt.service)
+  pend=$(grep -ci 'runtime restart pending' "$O/reinstall-upgrade.log")
+  [ "$ur" = 0 ] && [ "$a1" != "$a0" ] && [ "$(kept "$pp0" "$pp1")" = "$(kept "$pp0" "$pp0")" ] && [ "$c0" = "$c1" ] \
+    && case_line dual_agent_upgrade_keeps_pods PASS "--bin /opt/rk-up/rustkube: agent $a0 -> $a1, pod pids kept $(kept "$pp0" "$pp1"), restartCount $c0 -> $c1" \
+    || case_line dual_agent_upgrade_keeps_pods FAIL "rc=$ur agent $a0 -> $a1, pod pids kept $(kept "$pp0" "$pp1"), restartCount $c0 -> $c1"
+  [ "$pend" -gt 0 ] && [ "$r1" = "$r0" ] && case_line dual_rt_changed_text_restart_pending PASS "changed rt text: 'runtime restart pending' printed, rt pid $r0 kept" \
+    || case_line dual_rt_changed_text_restart_pending FAIL "pending lines $pend, rt pid $r0 -> $r1: $(tail -c 250 "$O/reinstall-upgrade.log" | tr '\n' ' ')"
+  pp0=$(podpids); c0=$(rcount)
+  on "systemctl restart rustkube-agent-rt.service" >/dev/null 2>&1; sleep 15; until_true 120 node_ready; until_true 120 pod_running dr-a
+  pp1=$(podpids); c1=$(rcount)
+  case_line dual_rt_restart_info INFO "rt restart (pods are killed by design in rc17, F-328): pod pids kept $(kept "$pp0" "$pp1"), dr-a restartCount $c0 -> $c1"
   until_true 120 pod_running dr-a; until_true 120 hostport_ok
-else case_line dual_agent_rt_restart_keeps_pods FAIL "no working agent (case 1)"; fi
+else for c in dual_agent_restart_keeps_pods dual_reinstall_same_rt_text_no_rt_restart dual_agent_upgrade_keeps_pods dual_rt_changed_text_restart_pending; do case_line $c FAIL "no working agent (case 1)"; done; fi
 
 log "[4] case 4a + 5a: uninstall --role agent --keep-data, then reinstall the agent"
 if [ "$AGENT_OK" = 1 ]; then

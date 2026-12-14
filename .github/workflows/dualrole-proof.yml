@@ -132,6 +132,6 @@ jobs:
           print("| case | NEG (rc16) | POS | reading |\n|---|---|---|---|")
           for c in sorted(set(n) | set(p)):
               a, b = n.get(c, "-"), p.get(c, "-")
-              r = "discriminating" if (a != "PASS" and b == "PASS") else ("NON-DISCRIMINATING" if a == b == "PASS" else ("POS FAIL" if b != "PASS" else "?"))
+              r = "info (not counted)" if "INFO" in (a, b) or c.endswith("_info") else ("discriminating" if (a != "PASS" and b == "PASS") else ("NON-DISCRIMINATING" if a == b == "PASS" else ("POS FAIL" if b != "PASS" else "?")))
               print(f"| {c} | {a} | {b} | {r} |")
           PY
