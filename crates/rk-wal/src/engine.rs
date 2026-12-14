@@ -65,7 +65,7 @@ use crate::frame::{
     classify_segment_header, crc_valid_frame, decode_frame, decode_successor, encode_frame,
     encode_segment_header_versioned, frame_len_for, frame_payload_cap, max_frame_len,
     max_single_record_len, needs_large_segment, peek_frame_header, peek_frame_len,
-    plausible_frame_prefix, segment_header_minor, split_frame_payload, torn_frame_consistent,
+    plausible_interrupted_frame, segment_header_minor, split_frame_payload, torn_frame_consistent,
 };
 use crate::io::{AlignedBuf, BlockStore, Geometry};
 use crate::recovery::{
@@ -589,9 +589,10 @@ impl<S: BlockStore> WalEngine<S> {
     ///   zero frame header over a sector that still holds data is damage, audit
     ///   RC16FA-01-R3-1), or it is credible and at least one 512-byte sector of its header +
     ///   payload is all zero, i.e. was never written (etcd's torn-entry rule); **and** (b)
-    ///   every byte after the in-flight extent is zero; or (c) the **zero-suffix rule**
-    ///   ([`Self::interrupted_write`], audit RC16FA-01-R4-A1) holds: everything from the stop
-    ///   to the end of the slot is a byte prefix of the expected frame followed by zeros.
+    ///   every byte after the in-flight extent is zero; or (c) the **interrupted-append
+    ///   rule** ([`Self::interrupted_write`], audit RC16FA-01-R4-A1 and its r5 follow-up)
+    ///   holds: everything from the stop to the end of the slot is what a cut write of the
+    ///   expected frame leaves, each sector whole, a byte prefix or absent.
     ///   Anything else (a garbled or contradicting header or record prefix, a complete frame
     ///   that fails its CRC, written bytes after the in-flight write) is damage.
     /// * **Legacy segment** (minor 0, activated by rc16 or earlier over a recycled slot that
@@ -650,11 +651,13 @@ impl<S: BlockStore> WalEngine<S> {
         Ok(self.evidence_after(h, at, from, true)?.and_then(damage))
     }
 
-    /// The zero-suffix rule of a zero-initialised newest segment (audit RC16FA-01-R4-A1):
-    /// `true` when everything from the stop at `at.end_offset` to the end of the slot is a
-    /// prefix an interrupted write of the next frame could leave, cut at **any** byte, with
-    /// only zeros after it ([`plausible_frame_prefix`]; at most `max_len` bytes). Open-time
-    /// only: one read of the rest of the segment.
+    /// The interrupted-append rule of a zero-initialised newest segment (audit
+    /// RC16FA-01-R4-A1 and its r5 follow-up): `true` when everything from the stop at
+    /// `at.end_offset` to the end of the slot is what a power cut during the write of the
+    /// next frame could leave, each 512-byte sector whole, a byte prefix followed by zeros,
+    /// or absent ([`plausible_interrupted_frame`]; at most `max_len` bytes, so nothing
+    /// written after the frame survives). Open-time only: one read of the rest of the
+    /// segment.
     fn interrupted_write(&mut self, at: &SegmentInfo, max_len: u64) -> Result<bool> {
         let off = at.end_offset;
         let Some(last) = self.last_written(at.slot, off)? else {
@@ -673,7 +676,7 @@ impl<S: BlockStore> WalEngine<S> {
         let mut win = Window::default();
         self.fill(&mut win, at.slot, off, n)?;
         let landed = win.view(self.buf.as_slice(), off, n);
-        Ok(plausible_frame_prefix(landed, at.expect(), max))
+        Ok(plausible_interrupted_frame(landed, at.expect(), max))
     }
 
     /// Offset of the last non-zero byte of `slot` at or after `from` (block-aligned), or

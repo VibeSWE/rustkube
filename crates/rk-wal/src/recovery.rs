@@ -31,12 +31,13 @@
 //!      the stop is torn only if (a) it is a clean end whose whole first 512-byte sector is
 //!      zero, or an identity-intact frame with a bad CRC, lengths its readable record
 //!      prefixes agree with and an all-zero 512-byte sector (etcd's torn-entry rule), and
-//!      every byte after that in-flight write is zero; or (b) **zero-suffix rule** (audit
-//!      R4-A1): a power cut persists a byte prefix of the write and leaves the rest zero, so
-//!      the stop is torn when everything from it to the end of the slot is a prefix of the
-//!      expected frame cut at any byte, followed only by zeros
-//!      ([`crate::frame::plausible_frame_prefix`]: no landed field contradicts the expected
-//!      header or the record framing, and the payload did not land whole). A complete final
+//!      every byte after that in-flight write is zero; or (b) **interrupted-append rule**
+//!      (audit R4-A1 and its r5 follow-up): a power cut leaves each sector of the write
+//!      whole, a byte prefix followed by zeros, or absent, in any combination, so the stop
+//!      is torn when everything from it to the end of the slot is such a landing of the
+//!      expected frame ([`crate::frame::plausible_interrupted_frame`]: no known byte
+//!      contradicts the expected header or the record framing, nothing is written past the
+//!      frame, and the payload did not land whole). A complete final
 //!      frame with a flipped bit lands whole and refuses (single voter) by design. A
 //!      **legacy** minor-0 segment (activated by rc16 or earlier, over a recycled slot whose
 //!      leftovers were never cleared) keeps the weaker rule: damage only when a CRC-valid
@@ -130,12 +131,15 @@ const _: () = assert!(core::mem::size_of::<InteriorDamage>() <= 24);
 /// In a zero-initialised (minor [`crate::frame::MINOR_ZEROED`]) segment:
 /// * **Fully erased suffix (hidden, truncated):** if the last acknowledged frames are erased
 ///   to zeros entirely, the media looks exactly like a log that ended earlier.
-/// * **Zeroed suffix of the last frame (hidden, truncated):** if the *last* written frame's
-///   bytes from any offset on read as zero (a sub-sector suffix as much as whole sectors)
-///   while what remains agrees with the expected header and record framing, the media is
-///   identical to an interrupted write of that frame (audit R4-A1), so it is truncated:
-///   this extends the fully erased suffix above to a partly erased last frame (its last
-///   payload byte non-zero is the only proof that a frame landed whole).
+/// * **Zeroed sector tails of the last frame (hidden, truncated):** if any 512-byte sector
+///   of the *last* written frame reads as zero from some byte to its end (a sub-sector
+///   tail, a whole sector, or the frame's own suffix) while the rest agrees with the
+///   expected header and record framing, the media is identical to an interrupted write of
+///   that frame (audit R4-A1 and its r5 follow-up), so it is truncated: this extends the
+///   fully erased suffix above to a partly erased last frame. In particular a complete
+///   final frame that fails its CRC is hidden when one of its sectors happens to end in a
+///   zero byte; only a non-zero last byte in every sector of its header + payload proves
+///   it landed whole.
 /// * **Damaged last frame with a zero sector (hidden, truncated):** if the *last* written
 ///   frame is damaged so that a 512-byte sector of its header + payload reads as all zero
 ///   (sector erasure, or length fields grown together over zero padding where no readable
@@ -149,7 +153,8 @@ const _: () = assert!(core::mem::size_of::<InteriorDamage>() <= 24);
 ///   audit R3-1, and length fields contradicted by a readable record prefix, audit R3-2,
 ///   are refused: no torn write leaves either.)
 /// * **Complete last frame with a flipped bit (refused, by design):** a final frame whose
-///   header and payload all landed but whose CRC fails is damage, not an interrupted write,
+///   header and payload provably all landed (every sector of it ends in a non-zero byte)
+///   but whose CRC fails is damage, not an interrupted write,
 ///   so a single voter refuses rather than drop a frame that may have been acknowledged (an
 ///   HA voter truncates and re-replicates).
 /// * **Garbled in-flight sectors (refused, false alarm):** the torn rule assumes a cut write

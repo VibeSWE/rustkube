@@ -737,28 +737,44 @@ pub fn torn_frame_consistent(frame: &[u8], fh: &FrameHeader) -> bool {
 }
 
 /// `true` when `landed` is what an **interrupted write** of the next frame (`expect`) could
-/// have left on a zero-initialised slot (audit RC16FA-01-R4-A1). `landed` runs from the
-/// frame's offset through the last non-zero byte of the slot, and every byte after it is
-/// zero. A power cut persists a prefix of the write's bytes and leaves the rest as it was
-/// (zero), at any byte, so every byte of `landed` was written by the writer and only the
-/// bytes after it are unknown. Checks, on landed bytes only (a field cut partway is judged
-/// only as far as it landed):
+/// have left on a zero-initialised slot (audits RC16FA-01-R4-A1 and its r5 follow-up).
+/// `landed` runs from the frame's offset through the last non-zero byte of the slot, and
+/// every byte after it is zero. A power cut leaves each 512-byte sector of the write either
+/// whole, a byte prefix followed by the zeros it never overwrote, or absent, in any
+/// combination. So a byte is **known** (written by the writer) when a non-zero byte follows
+/// it in its own sector; a zero byte with only zeros after it in its sector may never have
+/// landed. Checks, on known bytes only (a field partly unknown is judged only as far as it
+/// is known):
 /// * the fixed header fields (magic, version, flags, header length) and exactly the expected
 ///   epoch, `seq` and first index;
-/// * once `payload_len` landed: a positive length whose frame fits `max_len`, a `frame_len`
-///   that agrees with it, and a payload that did **not** land whole (a frame whose header
-///   and payload all landed and still fails its CRC is damage, not an interrupted write);
-/// * once `record_count` landed: a positive count, and the record prefixes that landed name
-///   known kinds, stay inside the payload, leave room for the remaining records and, when all
-///   of them landed, add up to `payload_len` exactly.
+/// * once `payload_len` is known: a positive length whose frame fits `max_len`, a
+///   `frame_len` that agrees with it, no written byte past the header + payload, and a
+///   payload that did **not** land whole (a frame whose every byte is known and still fails
+///   its CRC is damage, not an interrupted write);
+/// * once `record_count` is known: a positive count, and each record prefix that is known
+///   names a known kind, stays inside the payload and leaves room for the remaining records;
+///   when all of them are known they add up to `payload_len` exactly. The walk stops at the
+///   first prefix with an unknown byte (the lengths after it are unknown).
 ///
-/// The bytes after `landed` are zero, so nothing written after the frame survives.
+/// While `payload_len` is unknown the write's extent is too, so only `max_len` bounds it.
 #[must_use]
-pub fn plausible_frame_prefix(landed: &[u8], expect: Expect, max_len: usize) -> bool {
+pub fn plausible_interrupted_frame(landed: &[u8], expect: Expect, max_len: usize) -> bool {
     let n = landed.len();
     if n == 0 || n > max_len {
         return false;
     }
+    let known = |p: usize| {
+        let end = (p / SECTOR).saturating_add(1).saturating_mul(SECTOR).min(n);
+        landed
+            .get(p..end)
+            .is_some_and(|rest| rest.iter().any(|&b| b != 0))
+    };
+    let agrees = |at: usize, want: &[u8]| {
+        want.iter().enumerate().all(|(i, w)| {
+            !known(at.saturating_add(i)) || landed.get(at.saturating_add(i)) == Some(w)
+        })
+    };
+    let mut header = [0u8; 32];
     let fixed = FRAME_MAGIC
         .to_le_bytes()
         .into_iter()
@@ -767,28 +783,34 @@ pub fn plausible_frame_prefix(landed: &[u8], expect: Expect, max_len: usize) -> 
         .chain(expect.epoch.to_le_bytes())
         .chain(expect.seq.to_le_bytes())
         .chain(expect.index.to_le_bytes());
-    if landed.iter().zip(fixed).any(|(&got, want)| got != want) {
+    for (dst, b) in header.iter_mut().zip(fixed) {
+        *dst = b;
+    }
+    if !agrees(0, &header) {
         return false;
     }
-    let field = |at: usize| landed.get(at..at.saturating_add(4)).map(|b| le_u32(b, 0));
+    let field = |at: usize| {
+        let end = at.saturating_add(4);
+        (at..end)
+            .all(known)
+            .then(|| landed.get(at..end).map(|b| le_u32(b, 0)))
+            .flatten()
+    };
     let Some(plen) = field(32).and_then(|p| usize::try_from(p).ok()) else {
         return true;
     };
+    let content = FRAME_HEADER_LEN.saturating_add(plen);
     let Some(flen) = frame_len_for(plen)
-        .filter(|&f| plen > 0 && f <= max_len)
+        .filter(|&f| plen > 0 && f <= max_len && n <= content)
         .and_then(|f| u32::try_from(f).ok())
     else {
         return false;
     };
-    if n >= FRAME_HEADER_LEN.saturating_add(plen) {
-        return false;
-    }
-    let landed_flen = landed.get(40..).unwrap_or_default();
-    if landed_flen
-        .iter()
-        .zip(flen.to_le_bytes())
-        .any(|(&got, want)| got != want)
-    {
+    let whole = (0..content.div_ceil(SECTOR)).all(|s| {
+        let last = s.saturating_add(1).saturating_mul(SECTOR).min(content);
+        known(last.saturating_sub(1))
+    });
+    if whole || !agrees(40, &flen.to_le_bytes()) {
         return false;
     }
     let Some(count) = field(36) else {
@@ -804,10 +826,10 @@ pub fn plausible_frame_prefix(landed: &[u8], expect: Expect, max_len: usize) -> 
             return false;
         }
         let at = FRAME_HEADER_LEN.saturating_add(pos);
-        let Some(prefix) = landed.get(at..at.saturating_add(RECORD_PREFIX_LEN)) else {
+        let Some(prefix) = field(at) else {
             return true;
         };
-        let Some((_, len)) = parse_record_prefix(le_u32(prefix, 0)) else {
+        let Some((_, len)) = parse_record_prefix(prefix) else {
             return false;
         };
         pos = pos.saturating_add(RECORD_PREFIX_LEN).saturating_add(len);
