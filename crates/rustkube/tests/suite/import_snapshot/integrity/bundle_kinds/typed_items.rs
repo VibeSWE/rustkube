@@ -576,3 +576,218 @@ fn rc16fa_04_o_generic_lists_need_the_exact_v1_api_version() {
     }
     assert!(fails.is_empty(), "{fails:#?}");
 }
+
+/// The stored custom resources of bundle `docs` (a plain import, which must succeed
+/// without rejects) as `(key, kind, uid)`.
+fn stored(
+    root: &std::path::Path,
+    name: &str,
+    docs: &[Value],
+) -> Result<Vec<(String, String, String)>, String> {
+    imported(root, name, &bundle(root, name, docs)).map(|objs| {
+        objs.into_iter()
+            .map(|(k, o)| {
+                let s = |v: &Value| v.as_str().unwrap_or_default().to_owned();
+                (k, s(&o["kind"]), s(&o["metadata"]["uid"]))
+            })
+            .collect()
+    })
+}
+
+/// `(key, kind, uid)` of a demo Basket-store object.
+fn at(name: &str, kind: &str, n: u8) -> (String, String, String) {
+    (
+        format!("/registry/crds/example.com/baskets/demo/{name}"),
+        kind.to_owned(),
+        uid(n),
+    )
+}
+
+/// RC16FA-04-P: two documents for one definition name that differ anywhere — only
+/// metadata.uid, or only a schema minimum the collection's object relies on — are
+/// refused (exit 3) in both orders and every mode, before either copy can win;
+/// identical copies (also one listed without TypeMeta in a
+/// CustomResourceDefinitionList) coalesce: a plain import succeeds with no duplicate
+/// reject and the object keeps its key and UID.
+#[test]
+fn rc16fa_04_p_one_definition_name_with_different_content_is_corrupt() {
+    let root = test_dir("integrity-bundle-04p");
+    let mut fails = Vec::new();
+    let base = crd_with_items("baskets", "Basket", "BasketCollection", BASKET_UID);
+    let mut other_uid = base.clone();
+    other_uid["metadata"]["uid"] = json!(uid(5));
+    let mut strict = base.clone();
+    strict["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]
+        ["size"]["minimum"] = json!(2);
+    let list = list_of(
+        "BasketCollection",
+        &[cr_with_items("Basket", "c", &uid(4), json!([]))],
+    );
+    for (label, second) in [("uid", &other_uid), ("schema", &strict)] {
+        for (order, defs) in [
+            ("base-first", vec![ns_doc(), base.clone(), second.clone()]),
+            ("base-last", vec![ns_doc(), second.clone(), base.clone()]),
+        ] {
+            let docs = [defs, vec![list.clone()]].concat();
+            expect_corrupt(&root, &format!("{label}-{order}"), &docs, &mut fails);
+        }
+    }
+    let crd_list = json!({"apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinitionList", "metadata": {},
+        "items": [untyped(base.clone(), &["apiVersion", "kind"])]});
+    for (label, docs) in [
+        (
+            "identical",
+            vec![ns_doc(), base.clone(), base.clone(), list.clone()],
+        ),
+        ("identical-listed", vec![ns_doc(), base, crd_list, list]),
+    ] {
+        match stored(&root, label, &docs) {
+            Ok(got) if got == [at("c", "Basket", 4)] => {}
+            other => fails.push(format!(
+                "{label}: one Basket, no duplicate reject: {other:?}"
+            )),
+        }
+    }
+    assert!(fails.is_empty(), "{fails:#?}");
+}
+
+/// RC16FA-04-Q: a definition whose spec.names.listKind is not a string (7) still
+/// claims its inferred `BasketList`, and that collection — even empty — is refused
+/// (exit 3) in both orders and every mode before its items or revision are read; an
+/// absent or null listKind is valid defaulting: `BasketList` imports its Basket.
+#[test]
+fn rc16fa_04_q_a_malformed_list_kind_refuses_its_collection() {
+    let root = test_dir("integrity-bundle-04q");
+    let mut fails = Vec::new();
+    let mut pending = crd_with_items("baskets", "Basket", "BasketList", BASKET_UID);
+    pending["status"] = json!({"storedVersions": ["v1"]});
+    let mut malformed = pending.clone();
+    malformed["spec"]["names"]["listKind"] = json!(7);
+    for reversed in [false, true] {
+        let docs = ordered(
+            vec![ns_doc(), malformed.clone()],
+            vec![list_of("BasketList", &[])],
+            reversed,
+        );
+        expect_corrupt(&root, &format!("seven-{reversed}"), &docs, &mut fails);
+    }
+    let mut absent = pending.clone();
+    absent["spec"]["names"]
+        .as_object_mut()
+        .unwrap()
+        .remove("listKind");
+    let mut null = pending;
+    null["spec"]["names"]["listKind"] = Value::Null;
+    let item = untyped(
+        cr_with_items("Basket", "c", &uid(4), json!([])),
+        &["apiVersion", "kind"],
+    );
+    for (label, def) in [("absent", absent), ("null", null)] {
+        for reversed in [false, true] {
+            let docs = ordered(
+                vec![ns_doc(), def.clone()],
+                vec![list_of("BasketList", std::slice::from_ref(&item))],
+                reversed,
+            );
+            let name = format!("{label}-{reversed}");
+            match stored(&root, &name, &docs) {
+                Ok(got) if got == [at("c", "Basket", 4)] => {}
+                other => fails.push(format!("{name}: BasketList imports its Basket: {other:?}")),
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{fails:#?}");
+}
+
+/// RC16FA-04-R: objects carry ONE kind — the accepted kind (`Hamper`) when populated —
+/// and a served or stored version. An accepted-kind object, an untyped collection
+/// item (defaulted to the accepted kind), a served-only (v2) and a stored-only (v3,
+/// unserved but in storedVersions) object import under the definition's prefix with
+/// their kind and UID; the spec-only spelling (`Basket`) and an unserved, unstored
+/// version (v4) are ordinary rejects (exit 6; dropped with --skip-rejects).
+#[test]
+fn rc16fa_04_r_objects_carry_the_served_kind_and_version() {
+    let root = test_dir("integrity-bundle-04r");
+    let mut fails = Vec::new();
+    let mut crd = crd_with_items("baskets", "Basket", "BasketCollection", BASKET_UID);
+    crd["status"]["acceptedNames"]["kind"] = json!("Hamper");
+    let v1 = crd["spec"]["versions"][0].clone();
+    for (name, served) in [("v2", true), ("v3", false), ("v4", false)] {
+        let mut v = v1.clone();
+        v["name"] = json!(name);
+        v["served"] = json!(served);
+        v["storage"] = json!(false);
+        crd["spec"]["versions"].as_array_mut().unwrap().push(v);
+    }
+    crd["status"]["storedVersions"] = json!(["v1", "v3"]);
+    let object = |kind: &str, version: &str, name: &str, n: u8| {
+        let mut o = cr_with_items(kind, name, &uid(n), json!([]));
+        o["apiVersion"] = json!(format!("example.com/{version}"));
+        o
+    };
+    let untyped_item = untyped(object("Hamper", "v1", "b", 11), &["kind"]);
+    for (label, doc, want) in [
+        (
+            "accepted",
+            object("Hamper", "v1", "a", 10),
+            at("a", "Hamper", 10),
+        ),
+        (
+            "omitted",
+            list_of("BasketCollection", &[untyped_item]),
+            at("b", "Hamper", 11),
+        ),
+        (
+            "served-only",
+            object("Hamper", "v2", "s", 12),
+            at("s", "Hamper", 12),
+        ),
+        (
+            "stored-only",
+            object("Hamper", "v3", "t", 13),
+            at("t", "Hamper", 13),
+        ),
+    ] {
+        match stored(&root, label, &[ns_doc(), crd.clone(), doc]) {
+            Ok(got) if got == [want.clone()] => {}
+            other => fails.push(format!("{label}: imported as {want:?}: {other:?}")),
+        }
+    }
+    for (label, doc, why) in [
+        (
+            "spec-kind",
+            object("Basket", "v1", "k", 14),
+            "serves its objects as kind `Hamper`",
+        ),
+        (
+            "neither",
+            object("Hamper", "v4", "n", 15),
+            "neither served nor stored",
+        ),
+    ] {
+        let p = bundle(&root, label, &[ns_doc(), crd.clone(), doc]);
+        let (code, v, err, _, created) = run(&root, label, &p, &[]);
+        let reasons: Vec<&str> = v["rejects"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .map(|r| r["reason"].as_str().unwrap_or_default())
+            .collect();
+        let ordinary = v["rejects"][0]["mandatory"] == false;
+        if code != 6 || created || reasons.len() != 1 || !reasons[0].contains(why) || !ordinary {
+            fails.push(format!(
+                "{label}: one ordinary reject (6): {code} {v} {err}"
+            ));
+        }
+        let skip = format!("{label}-skip");
+        let (code, v, err, _, _) = run(&root, &skip, &p, &["--dry-run", "--skip-rejects"]);
+        if code != 0 || v["custom_resources"] != 0 {
+            fails.push(format!(
+                "{skip}: dropped with --skip-rejects: {code} {v} {err}"
+            ));
+        }
+    }
+    assert!(fails.is_empty(), "{fails:#?}");
+}
