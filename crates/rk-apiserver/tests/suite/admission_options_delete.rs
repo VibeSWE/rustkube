@@ -117,7 +117,9 @@ fn policy(
 /// A2-01: a Pod collection without a period admits both a scheduled and an
 /// unscheduled Pod with the period omitted (a named DELETE gets the Pod
 /// strategy's 30 s), and a custom resource collection keeps `-1` (a named
-/// DELETE reads `1`).
+/// DELETE reads `1`). The unscheduled Pod's zero period is written first and
+/// then removed, each step admitted (upstream `Store.Delete`:
+/// `updateForGracefulDeletionAndFinalizers`, then `Storage.Delete`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn delete_collection_admits_original_options() {
     let p = pki();
@@ -151,7 +153,7 @@ async fn delete_collection_admits_original_options() {
     assert_eq!(r.code, 200, "{}", r.body);
     assert_eq!(
         options_since(&mock, n),
-        vec![del_opts(&json!({})), del_opts(&json!({}))],
+        vec![del_opts(&json!({})); 3],
         "collection items keep the original (period-less) options"
     );
 
