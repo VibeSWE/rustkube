@@ -240,3 +240,172 @@ fn arrays_inside_typed_lists_are_corrupt() {
     }
     assert!(fails.is_empty(), "{fails:#?}");
 }
+
+/// Imports `docs` (as bundle `name`) in every refusal-relevant mode: plain,
+/// --skip-rejects, and dry-run and precheck with --skip-rejects; each must be corrupt
+/// (exit 3) with the source unchanged and nothing created.
+fn expect_corrupt(root: &std::path::Path, name: &str, docs: &[Value], fails: &mut Vec<String>) {
+    let p = bundle(root, name, docs);
+    for (mode, args) in [
+        ("plain", &[][..]),
+        ("skip", &["--skip-rejects"][..]),
+        ("dry-run", &["--dry-run", "--skip-rejects"][..]),
+        ("precheck", &["--precheck", "--skip-rejects"][..]),
+    ] {
+        let label = format!("{name}-{mode}");
+        let (code, v, err, same, created) = run(root, &label, &p, args);
+        if code != 3 || v["error"]["kind"] != "corrupt" || !same || created {
+            fails.push(format!(
+                "{label}: corrupt (3), nothing written: {code} {v} {err}"
+            ));
+        }
+    }
+}
+
+/// RC16FA-04-I: two bundled definitions of one `(group, kind)` with different
+/// destinations — `baskets` (Basket / BasketCollection) and a second one, pending
+/// (status with only storedVersions) or established, under another plural or scope
+/// and its own list kind — are refused (exit 3) in both definition orders and with
+/// the collection before or after them, also with --skip-rejects, dry-run and
+/// precheck: an untyped item of BasketCollection is never stored under the other
+/// definition's prefix.
+#[test]
+fn one_kind_in_two_definitions_is_corrupt() {
+    let root = test_dir("integrity-bundle-crd-same-kind");
+    let mut fails = Vec::new();
+    let basket = crd_with_items("baskets", "Basket", "BasketCollection", BASKET_UID);
+    let mut pending = crd_with_items("carts", "Basket", "CartCollection", &uid(5));
+    pending["status"] = json!({"storedVersions": ["v1"]});
+    let carts = crd_with_items("carts", "Basket", "CartCollection", &uid(5));
+    let mut cluster = crd_with_items("baskets", "Basket", "CartCollection", &uid(6));
+    cluster["spec"]["scope"] = json!("Cluster");
+    let item = untyped(
+        cr_with_items("Basket", "c", &uid(4), json!([])),
+        &["apiVersion", "kind"],
+    );
+    let list = list_of("BasketCollection", std::slice::from_ref(&item));
+    for (label, second) in [
+        ("pending", &pending),
+        ("carts", &carts),
+        ("scope", &cluster),
+    ] {
+        for (defs_label, defs) in [
+            (
+                "basket-first",
+                vec![ns_doc(), basket.clone(), second.clone()],
+            ),
+            (
+                "basket-last",
+                vec![ns_doc(), second.clone(), basket.clone()],
+            ),
+        ] {
+            for reversed in [false, true] {
+                let docs = ordered(defs.clone(), vec![list.clone()], reversed);
+                let name = format!("{label}-{defs_label}-{reversed}");
+                expect_corrupt(&root, &name, &docs, &mut fails);
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{fails:#?}");
+}
+
+/// RC16FA-04-J: the collection of a definition with a list kind but a missing, empty
+/// or non-string kind holding nothing, an empty array, a nested ConfigMap or a direct
+/// ConfigMap is refused (exit 3) in both document orders, also with --skip-rejects,
+/// dry-run and precheck: it is never read as a generic List.
+#[test]
+fn collections_of_unresolved_definitions_are_corrupt() {
+    let root = test_dir("integrity-bundle-crd-no-kind");
+    let mut fails = Vec::new();
+    let base = crd_with_items("baskets", "Basket", "BasketCollection", BASKET_UID);
+    let mut missing = base.clone();
+    missing["spec"]["names"]
+        .as_object_mut()
+        .unwrap()
+        .remove("kind");
+    let mut empty = base.clone();
+    empty["spec"]["names"]["kind"] = json!("");
+    let mut number = base;
+    number["spec"]["names"]["kind"] = json!(7);
+    for (label, def) in [("missing", missing), ("empty", empty), ("number", number)] {
+        for (payload, items) in [
+            ("none", vec![]),
+            ("empty-array", vec![json!([])]),
+            ("nested-configmap", vec![json!([cm_doc("11", "v")])]),
+            ("direct-configmap", vec![cm_doc("11", "v")]),
+        ] {
+            for reversed in [false, true] {
+                let docs = ordered(
+                    vec![ns_doc(), def.clone()],
+                    vec![list_of("BasketCollection", &items)],
+                    reversed,
+                );
+                let name = format!("{label}-{payload}-{reversed}");
+                expect_corrupt(&root, &name, &docs, &mut fails);
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{fails:#?}");
+}
+
+/// RC16FA-04-K: a bundled definition whose collection is a built-in list kind of the
+/// same group (`apiregistration.k8s.io` `APIServiceList` for `Registration` items) is
+/// refused (exit 3) in both orders, while the same list kind in another group is the
+/// definition's own collection (its untyped item is stored under the definition's
+/// prefix with its UID); a direct null or scalar entry of a built-in typed list or a
+/// bundled collection is refused (exit 3).
+#[test]
+fn built_in_list_collisions_and_scalar_items_are_corrupt() {
+    let root = test_dir("integrity-bundle-crd-builtin-list");
+    let mut fails = Vec::new();
+    let mut same_group = crd_with_items("registrations", "Registration", "APIServiceList", &uid(5));
+    same_group["spec"]["group"] = json!("apiregistration.k8s.io");
+    same_group["metadata"]["name"] = json!("registrations.apiregistration.k8s.io");
+    let services = |items: Value| {
+        json!({"apiVersion": "apiregistration.k8s.io/v1", "kind": "APIServiceList",
+            "metadata": {"resourceVersion": "40"}, "items": items})
+    };
+    let remote = api_service("v1beta1.metrics.k8s.io", "metrics.k8s.io", "31");
+    for reversed in [false, true] {
+        let docs = ordered(
+            vec![ns_doc(), same_group.clone()],
+            vec![services(json!([remote]))],
+            reversed,
+        );
+        expect_corrupt(&root, &format!("same-group-{reversed}"), &docs, &mut fails);
+    }
+    // Another group: the definition's own collection.
+    let other = crd_with_items("registrations", "Registration", "APIServiceList", &uid(5));
+    let item = untyped(
+        cr_with_items("Registration", "r", &uid(6), json!([])),
+        &["apiVersion", "kind"],
+    );
+    let docs = vec![ns_doc(), other, list_of("APIServiceList", &[item])];
+    match imported(&root, "other-group", &bundle(&root, "other-group", &docs)) {
+        Ok(objs)
+            if objs.len() == 1
+                && objs[0].0 == "/registry/crds/example.com/registrations/demo/r"
+                && objs[0].1["kind"] == "Registration"
+                && objs[0].1["metadata"]["uid"] == uid(6).as_str() => {}
+        other => fails.push(format!("other-group: one Registration: {other:?}")),
+    }
+    for (label, entry) in [
+        ("null", Value::Null),
+        ("number", json!(7)),
+        ("string", json!("x")),
+    ] {
+        expect_corrupt(
+            &root,
+            &format!("builtin-{label}"),
+            &[ns_doc(), services(json!([entry]))],
+            &mut fails,
+        );
+        let docs = [
+            definitions(),
+            vec![list_of("ShoppingListList", &[entry.clone()])],
+        ]
+        .concat();
+        expect_corrupt(&root, &format!("collection-{label}"), &docs, &mut fails);
+    }
+    assert!(fails.is_empty(), "{fails:#?}");
+}
