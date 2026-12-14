@@ -57,6 +57,12 @@
 #                                         snapshotted on its own: --precheck mandatory reject, plain import and --skip-rejects
 #                                         import both exit 6, nothing written
 #   f329_r6_leased_crd_key_exit6          (r6) the same with a valid CRD key attached to an etcd lease
+#   f329_r9_decimal_bounds_default_exact  (r9, [F-329-A2-1]) decimals.f329dec.example.com: number x with minimum 3.7e-22,
+#                                         maximum 0.30000000000000004, default 0.1 and a CR x=0.1: the same Decimal values
+#                                         (raw server JSON) on K3s, on RustKube after the strict import and after the restore
+#   f329_r9_native_v1_crd_exports_as_upstream_stores  (r9, [F-329-A2-2]) a v1 CRD created on RustKube after the import (+ a
+#                                         CR) is exported: K3s serves it Established with exact values, and etcd holds it
+#                                         with the apiVersion and key layout K3s uses for its own CRDs
 #   f329_rejects_reported_info            INFO: every reject the strict import reported (NEG: the rc16 CRD rejects)
 # Exit 0 once cases are written (FAIL lines are the verdict), 4 on a setup failure.
 set -euo pipefail
@@ -70,7 +76,17 @@ K3S=/usr/local/bin/k3s; K3S_DATA=/var/lib/rancher/k3s; K3S_KC=$W/k3s.yaml; RK_DA
 NODE=$(hostname); NS=f329
 K3S_COMMON=(--data-dir "$K3S_DATA" --disable "servicelb,metrics-server" --node-name "$NODE")
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/f329.log"; }
-case_line() { echo "CASE $1 $2 ${*:3}" | tee -a "$O/cases.txt"; }
+# audit2 ledger tags (user rule 2026-12-14; coordinator F-329 r9 READY): untagged counted cases read [parity]; INFO untagged
+declare -A TAG=([f329_bigint_exact_import_export]="[F-329-A2-1]" [f329_r9_decimal_bounds_default_exact]="[F-329-A2-1]"
+  [f329_r9_native_v1_crd_exports_as_upstream_stores]="[F-329-A2-2]" [f329_export_invalid_crd_refused_no_output]="[F-329-A2-R2-1]"
+  [f329_preserve_unknown_fields_mandatory_reject]="[F-329-A2-3]" [f329_r5_bundle_malformed_nonpruning_crd_exit6]="[F-329-A2-3]"
+  [f329_r5_bundle_malformed_nonpruning_crd_exit6_skip_rejects]="[F-329-A2-3]" [f329_r6_bundle_untyped_list_nonpruning_crd_exit6]="[F-329-A2-3]"
+  [f329_r6_bundle_untyped_list_nonpruning_crd_exit6_skip_rejects]="[F-329-A2-3]" [f329_r5_bundle_beta_form_crd_item_refused]="[F-329-A2-3]"
+  [f329_r5_bundle_beta_form_crd_item_refused_skip_rejects]="[F-329-A2-3]"
+  [f329_undecodable_crd_mandatory_reject]="[F-329-A2-R4-2]" [f329_empty_crd_value_mandatory_reject]="[F-329-A2-R4-2]"
+  [f329_crd_value_missing_brace_mandatory_reject]="[F-329-A2-R4-2]" [f329_r6_crd_key_invalid_utf8_exit6]="[F-329-A2-R4-2]"
+  [f329_r6_leased_crd_key_exit6]="[F-329-A2-R4-2]")
+case_line() { local t=""; [ "$2" = INFO ] || [ "${1%_info}" != "$1" ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 note() { echo "NOTE $*" | tee -a "$O/cases.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
 K3S_PID=; RK_PID=
@@ -368,6 +384,48 @@ EOF
 kc "$K3S_KC" wait --for=condition=Established --timeout=120s crd/bigints.f329big.example.com >/dev/null 2>&1 || note "bigints CRD not Established"
 printf '{"apiVersion":"f329big.example.com/v1","kind":"Bigint","metadata":{"name":"b1","namespace":"%s"},"spec":{"n":9007199254740993}}' "$NS" \
   | kc "$K3S_KC" create -f - >>"$O/k3s-apply.log" 2>&1 || note "bigint CR not created (k3s-apply.log)"
+# r9 (F-329-A2-1): decimal schema bounds and default + a decimal CR value, read as raw server JSON (Decimal, never float)
+kc "$K3S_KC" apply -f - >>"$O/k3s-apply.log" 2>&1 <<'EOF' || note "decimals CRD not created (k3s-apply.log)"
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata: {name: decimals.f329dec.example.com}
+spec:
+  group: f329dec.example.com
+  scope: Namespaced
+  names: {plural: decimals, singular: decimal, kind: Decimal, listKind: DecimalList}
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        properties:
+          spec:
+            type: object
+            properties:
+              x: {type: number, minimum: 3.7e-22, maximum: 0.30000000000000004, default: 0.1}
+EOF
+kc "$K3S_KC" wait --for=condition=Established --timeout=120s crd/decimals.f329dec.example.com >/dev/null 2>&1 || note "decimals CRD not Established"
+printf '{"apiVersion":"f329dec.example.com/v1","kind":"Decimal","metadata":{"name":"d1","namespace":"%s"},"spec":{"x":0.1}}' "$NS" \
+  | kc "$K3S_KC" create -f - >>"$O/k3s-apply.log" 2>&1 || note "decimal CR not created (k3s-apply.log)"
+# decvals <kubeconfig> [crd group plural]: "min=.. max=.. default=.. cr=.." (Decimal-normalized raw tokens)
+decvals() { local g=${2:-f329dec.example.com} pl=${3:-decimals} a b
+  a=$(kc "$1" get --raw "/apis/apiextensions.k8s.io/v1/customresourcedefinitions/$pl.$g" 2>/dev/null || true)
+  b=$(kc "$1" get --raw "/apis/$g/v1/namespaces/$NS/$pl/d1" 2>/dev/null || true)
+  python3 -I -c 'import json, sys
+from decimal import Decimal
+def n(v): return "absent" if v is None else str(Decimal(v).normalize()) if isinstance(v, Decimal) else repr(v)
+try: x = json.loads(sys.argv[1], parse_float=Decimal)["spec"]["versions"][0]["schema"]["openAPIV3Schema"]["properties"]["spec"]["properties"]["x"]
+except Exception: x = {}
+try: c = json.loads(sys.argv[2], parse_float=Decimal)["spec"].get("x")
+except Exception: c = None
+print("min=%s max=%s default=%s cr=%s" % (n(x.get("minimum")), n(x.get("maximum")), n(x.get("default")), n(c)))' "$a" "$b"; }
+# stored <crd-name>: "<apiVersion> <sorted top-level keys>" of the CRD value in the running K3s etcd
+stored() { ec get "/registry/apiextensions.k8s.io/customresourcedefinitions/$1" --print-value-only 2>/dev/null | python3 -I -c 'import json, sys
+t = sys.stdin.read().strip()
+try: d = json.loads(t); print(d.get("apiVersion"), ",".join(sorted(d)), "spec:" + ",".join(sorted(d.get("spec", {}))))
+except ValueError: print("UNDECODABLE", len(t))' 2>/dev/null || echo "?"; }
 # bigvals <kubeconfig>: "default=<..> maximum=<..> cr=<..>" as exact JSON numbers
 bigvals() {
   local d c
@@ -455,6 +513,8 @@ PY
 }
 for kind in undec empty noopen badutf leased; do bad_inject "$kind"; done
 BIG_SRC=$(bigvals "$K3S_KC"); note "bigints source (K3s API): $BIG_SRC"
+DEC_SRC=$(decvals "$K3S_KC"); note "decimals source (K3s API, raw): $DEC_SRC"
+STORED_SRC=$(stored bigints.f329big.example.com); note "K3s stores its own CRD (bigints) as: $STORED_SRC"
 
 log "[3] record the source (K3s API), pre-cutover snapshot, stop K3s"
 state_dump "$K3S_KC" "$O/src"
@@ -539,7 +599,33 @@ if wait_api "$RK_KC" "RustKube" "$RK_PID"; then
   c4=$(cmpstate "$O/src" "$O/rk" "$SEL" '^$'); echo "$c4" >"$O/cmp-rk-served.json"
   v=$(verdict "$c4" names)
   [ "${v%% *}" = OK ] && [ -z "$FALLBACK" ] && case_line f329_served_kubectl_get PASS "$v" || case_line f329_served_kubectl_get FAIL "$v$FALLBACK"
-  BIG_RK=$(bigvals "$RK_KC")
+  BIG_RK=$(bigvals "$RK_KC"); DEC_RK=$(decvals "$RK_KC")
+  # r9 (F-329-A2-2): a CRD created natively (v1) on RustKube after the import, with a CR; exported below
+  kc "$RK_KC" apply -f - >>"$O/rk-apply.log" 2>&1 <<'EOF' || note "natives CRD not created on RustKube (rk-apply.log)"
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata: {name: decimals.f329nat.example.com}
+spec:
+  group: f329nat.example.com
+  scope: Namespaced
+  names: {plural: decimals, singular: decimal, kind: Decimal, listKind: DecimalList}
+  versions:
+  - name: v1
+    served: true
+    storage: true
+    schema:
+      openAPIV3Schema:
+        type: object
+        properties:
+          spec:
+            type: object
+            properties:
+              x: {type: number, minimum: 3.7e-22, maximum: 0.30000000000000004, default: 0.1}
+EOF
+  kc "$RK_KC" wait --for=condition=Established --timeout=120s crd/decimals.f329nat.example.com >/dev/null 2>&1 || note "natives CRD not Established on RustKube"
+  for _ in $(seq 1 20); do printf '{"apiVersion":"f329nat.example.com/v1","kind":"Decimal","metadata":{"name":"d1","namespace":"%s"},"spec":{"x":0.1}}' "$NS" \
+    | kc "$RK_KC" create -f - >>"$O/rk-apply.log" 2>&1 && break; sleep 2; done
+  NAT_RK=$(decvals "$RK_KC" f329nat.example.com decimals)
 else
   case_line f329_crd_cr_counts_equal FAIL "RustKube never served the import: $(tail -c 300 "$O/rk.log" | tr '\n' ' ')$FALLBACK"
   case_line f329_served_kubectl_get FAIL "RustKube never served the import$FALLBACK"
@@ -567,12 +653,23 @@ if [ -z "$xwhy" ]; then
   c5=$(cmpstate "$O/src" "$O/k3s-after" '.' '^etcdsnapshotfiles\.'); echo "$c5" >"$O/cmp-k3s-after.json"
   v=$(verdict "$c5" names)
   [ "${v%% *}" = OK ] && [ -z "$FALLBACK" ] && case_line f329_export_k3s_restore_roundtrip PASS "$v" || case_line f329_export_k3s_restore_roundtrip FAIL "$v$FALLBACK"
-  BIG_K3=$(bigvals "$K3S_KC")
+  BIG_K3=$(bigvals "$K3S_KC"); DEC_K3=$(decvals "$K3S_KC"); NAT_K3=$(decvals "$K3S_KC" f329nat.example.com decimals)
+  NAT_EST=$(kc "$K3S_KC" get crd decimals.f329nat.example.com -o 'jsonpath={.status.conditions[?(@.type=="Established")].status}' 2>/dev/null || true)
+  STORED_NAT=$(stored decimals.f329nat.example.com); STORED_BIG=$(stored bigints.f329big.example.com)
 else case_line f329_export_k3s_restore_roundtrip FAIL "$xwhy$FALLBACK"; fi
 why="K3s source: ${BIG_SRC:-?}; RustKube after the strict import: ${BIG_RK:-not served}; K3s after the export restore: ${BIG_K3:-not served}"
 if [ "${BIG_SRC:-}" = "default=9007199254740993 cr=9007199254740993" ] && [ "${BIG_RK:-}" = "$BIG_SRC" ] && [ "${BIG_K3:-}" = "$BIG_SRC" ] && [ -z "$FALLBACK" ]; then
   case_line f329_bigint_exact_import_export PASS "$why"
 else case_line f329_bigint_exact_import_export FAIL "$why (want default and CR exactly 9007199254740993 on the source and on both)$FALLBACK"; fi
+DWANT="min=3.7E-22 max=0.30000000000000004 default=0.1 cr=0.1"
+why="K3s source: ${DEC_SRC:-?}; RustKube after the strict import: ${DEC_RK:-not served}; K3s after the export restore: ${DEC_K3:-not served} (want $DWANT everywhere)"
+if [ "${DEC_SRC:-}" = "$DWANT" ] && [ "${DEC_RK:-}" = "$DWANT" ] && [ "${DEC_K3:-}" = "$DWANT" ] && [ -z "$FALLBACK" ]; then case_line f329_r9_decimal_bounds_default_exact PASS "$why"
+else case_line f329_r9_decimal_bounds_default_exact FAIL "$why$FALLBACK"; fi
+why="native v1 CRD decimals.f329nat.example.com created on RustKube: served there as ${NAT_RK:-?}; after export + K3s restore: Established '${NAT_EST:-}', served ${NAT_K3:-not served}; stored in K3s etcd as '${STORED_NAT:-?}'; K3s's own CRD stored as '${STORED_SRC:-?}' (source) / '${STORED_BIG:-?}' (after the restore)"
+if [ "${NAT_EST:-}" = True ] && [ "${NAT_K3:-}" = "$DWANT" ] && [ "${NAT_RK:-}" = "$DWANT" ] && [ -n "${STORED_SRC:-}" ] && [ "${STORED_SRC%% *}" != "?" ] \
+   && [ "${STORED_NAT%% *}" = "${STORED_SRC%% *}" ] && [ "${STORED_NAT#* }" = "${STORED_SRC#* }" ] && [ -z "$FALLBACK" ]; then
+  case_line f329_r9_native_v1_crd_exports_as_upstream_stores PASS "$why"
+else case_line f329_r9_native_v1_crd_exports_as_upstream_stores FAIL "$why (want the same apiVersion and key layout as K3s's own stored CRD, Established, exact values)$FALLBACK"; fi
 stop_k3s
 
 log "[8] r4 case: export/rollback of a CRD that fails export validation (uppercase metadata.generateName, name kept)"
