@@ -85,6 +85,7 @@ use std::io::Write;
 use std::path::Path;
 
 pub mod agent;
+pub mod colocation;
 pub mod features;
 pub mod hostroles;
 pub mod json;
