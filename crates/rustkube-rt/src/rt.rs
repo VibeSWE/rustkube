@@ -1919,6 +1919,20 @@ impl Rt {
         )))
     }
 
+    /// F340-R3-9: the RETAINED directory of `pod` for a check made through
+    /// it, or that check's result when there is none: [`PinCheck::Inconclusive`]
+    /// while opening it is still pending ([`Self::sandbox_dirs_pending`],
+    /// retried), [`PinCheck::Dead`] once it is proven not retained.
+    pub(crate) fn retained_dir_for_check(&self, pod: &PodUid) -> Result<PathBuf, PinCheck> {
+        if let Some(dir) = self.retained_sandbox_path(pod) {
+            return Ok(dir);
+        }
+        Err(match self.sandbox_dirs_pending.get(pod) {
+            Some(why) => PinCheck::Inconclusive(format!("sandbox directory not opened yet: {why}")),
+            None => PinCheck::Dead("sandbox directory not retained".to_owned()),
+        })
+    }
+
     /// F-340: the namespace pins of the `full`-isolation sandbox `spec`
     /// ([`crate::launch::verify_sandbox_pins_at`] through its RETAINED
     /// directory). [`PinCheck::Live`] when isolation is not `full` (nothing
