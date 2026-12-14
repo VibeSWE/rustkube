@@ -74,7 +74,11 @@
 //! A2-6). `--role all` removes both, and so does an
 //! omitted `--role` (A2-1: the rollback `uninstall [--keep-data]` and the
 //! `install.sh --uninstall` wrapper keep their meaning on a two-role host):
-//! scoping to one role is opt-in.
+//! scoping to one role is opt-in. F-324 r5: such a host is in the fixed
+//! default layout, its plan's trees are the removed role's fixed defaults
+//! (never paths read from configuration, D3), `--keep-data` resolves as
+//! strictly as a role uninstall (D4), and every removal is checked against
+//! what stays before any step ([`guard_removals`]).
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -220,6 +224,9 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     let (sc, scan_warnings) = scan::scan(&layout);
     warnings.extend(scan_warnings);
     let pl = plan(&layout, &sc, opts);
+    if let Err(msg) = guard_removals(&layout, &pl.steps, a.keep_data) {
+        return refuse(out, err, as_json, &format!("{msg}: nothing was changed"));
+    }
     if a.dry_run {
         let residue = overlay::overlay_residue(&layout, &sc);
         return report(
@@ -262,61 +269,97 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
 
 /// Reads the installed roles from systemd and their units' own
 /// environment ([`crate::hostroles`]) into `layout`, then narrows it to
-/// `role` ([`Layout::scope`]).
-///
-/// For a role uninstall (`--role server|agent` with the other role
-/// installed) every fact must resolve, and no data / run dir of the plan
-/// may overlap the staying role's state: anything else refuses before a
-/// single step runs (A2-2, A2-5, A2-6). For `--role all` (the default) an
-/// unresolved fact is a warning and the defaults apply, as before.
-///
-/// F-324 r4: a host with both roles must be in the fixed default layout
-/// ([`colocated_layout`]) for a role uninstall, or for `--role all
-/// --keep-data` (R3-3: something is kept, so nothing may alias it);
-/// `--role all` without `--keep-data` removes both roles and only warns.
+/// `role` ([`Layout::scope`]): [`resolve_roles`] on this host.
 ///
 /// # Errors
-/// Why a role uninstall cannot be planned safely.
+/// As [`resolve_roles`].
 pub fn resolve_host(
     layout: &mut Layout,
     role: Role,
     keep_data: bool,
     warnings: &mut Vec<String>,
 ) -> Result<(), String> {
-    use crate::hostroles::{
-        agent_facts, discover, facts_of, file_units, query_units, read_file, server_command,
-        unit_env,
-    };
-    let strict = role != Role::All;
+    use crate::hostroles::{file_units, query_units, read_file};
     let units = if crate::service::systemd_booted() {
         query_units()
     } else {
         Ok(file_units(&layout.unit_dir))
     };
-    let roles = match units.and_then(|u| discover(u, &read_file)) {
+    resolve_roles(
+        layout,
+        role,
+        keep_data,
+        units,
+        &read_file,
+        &crate::colocation::Host,
+        warnings,
+    )
+}
+
+/// [`resolve_host`] with the units (`units`: [`crate::hostroles::query_units`]
+/// or its error), the file reader and the host probe given.
+///
+/// Strict (D4) for a role uninstall (`--role server|agent`) and for
+/// `--keep-data`: every fact must resolve (a failed discovery, an
+/// unreadable unit file or a runtime unit without its agent unit refuses
+/// before a single step runs), and no data / run dir of the plan may
+/// overlap the staying role's state (A2-2, A2-5, A2-6). Only plain
+/// `--role all` (the default) keeps warn-and-continue with the defaults.
+///
+/// F-324 r5: a host with both roles must be in the fixed default layout
+/// ([`colocated_layout`]; plain `--role all` only warns), and then nothing
+/// is derived from configuration (D3): the plan's trees are the fixed
+/// defaults of [`Layout::defaults`], scoped to the removed role; the
+/// staying role's fixed paths ([`crate::colocation::VOTER_KEEPS`],
+/// [`crate::colocation::AGENT_KEEPS`]) join [`Layout::protect_roots`], which
+/// [`guard_removals`] checks every removal against.
+///
+/// # Errors
+/// Why the uninstall cannot be planned safely.
+pub fn resolve_roles(
+    layout: &mut Layout,
+    role: Role,
+    keep_data: bool,
+    units: Result<Vec<crate::hostroles::UnitState>, String>,
+    read: &dyn Fn(&Path) -> std::io::Result<String>,
+    probe: &dyn crate::colocation::Probe,
+    warnings: &mut Vec<String>,
+) -> Result<(), String> {
+    use crate::hostroles::{agent_facts, discover, facts_of, server_command, unit_env};
+    let strict = role != Role::All || keep_data;
+    let roles = match units.and_then(|u| discover(u, read)) {
         Ok(r) => r,
         Err(e) => {
             soft(strict, warnings, e)?;
             crate::hostroles::Roles::default()
         }
     };
+    if strict && roles.agent_rt && roles.agent.is_none() {
+        return Err(format!(
+            "{} is installed without {}: the worker's settings are unknown, so nothing it \
+             shares can be kept apart safely: nothing was changed. Restore its unit, or remove \
+             everything (`rustkube uninstall --role all` without --keep-data)",
+            crate::service::AGENT_RT_UNIT,
+            crate::service::AGENT_UNIT
+        ));
+    }
     for u in roles.units.iter().filter(|u| u.present()) {
         if let Some(f) = &u.fragment {
             layout.unit_files.push((u.name.clone(), f.clone()));
         }
     }
-    if let Err(e) = colocated_layout(&roles, &read_file, &crate::colocation::Host) {
-        let e = format!("{e}: nothing was changed");
-        if strict || keep_data {
-            return Err(e);
+    let both = roles.server.is_some() && roles.agent.is_some();
+    let fixed = match colocated_layout(&roles, read, probe) {
+        Ok(()) => both,
+        Err(e) if strict => return Err(format!("{e}: nothing was changed")),
+        Err(e) => {
+            warnings.push(format!("{e}: nothing was changed"));
+            false
         }
-        warnings.push(e);
-    }
+    };
     // The server: its unit's config, else (no unit) the default config file.
     let server_cmd = match &roles.server {
-        Some(settings) => {
-            unit_env(settings, &read_file).and_then(|env| server_command(settings, &env))
-        }
+        Some(settings) => unit_env(settings, read).and_then(|env| server_command(settings, &env)),
         None => rustkube_server_single::cli::parse_args_with_config_env(["server"], None)
             .map_err(|e| format!("server config: {e}")),
     };
@@ -325,7 +368,9 @@ pub fn resolve_host(
             if let rustkube_server_single::cli::Command::RunSingleNode(cfg)
             | rustkube_server_single::cli::Command::ResealEncryptionMarker(cfg) = &cmd
             {
-                layout.add_server(cfg);
+                if !fixed {
+                    layout.add_server(cfg);
+                }
             }
             facts_of(&cmd).ok()
         }
@@ -340,9 +385,16 @@ pub fn resolve_host(
     };
     let agent = match &roles.agent {
         Some(settings) => {
-            match unit_env(settings, &read_file).and_then(|env| agent_facts(settings, &env)) {
+            match unit_env(settings, read).and_then(|env| agent_facts(settings, &env)) {
                 Ok(f) => {
-                    layout.add_agent(&f);
+                    if fixed {
+                        // D3: its facts for the steps that need them (F-322),
+                        // its paths the fixed ones (checked equal above).
+                        layout.agent_data_dir = Some(PathBuf::from(crate::service::AGENT_DATA_DIR));
+                        layout.agent = Some(f.clone());
+                    } else {
+                        layout.add_agent(&f);
+                    }
                     Some(f)
                 }
                 Err(e) => {
@@ -355,6 +407,14 @@ pub fn resolve_host(
     };
     let staying = staying_role(role, layout, &roles, server, agent.as_ref())?;
     layout.scope(role, staying.as_ref());
+    if fixed {
+        let keeps: &[&str] = match role {
+            Role::Agent => &crate::colocation::VOTER_KEEPS,
+            Role::Server => &crate::colocation::AGENT_KEEPS,
+            Role::All => &[],
+        };
+        layout.protect_roots.extend(keeps.iter().map(PathBuf::from));
+    }
     if let Some((ours, theirs)) = layout.overlapping_roots().into_iter().next() {
         return Err(format!(
             "{} would be removed or unmounted, but it overlaps {} of the role that stays \
@@ -363,6 +423,55 @@ pub fn resolve_host(
             ours.display(),
             theirs.display()
         ));
+    }
+    Ok(())
+}
+
+/// D3 / R4-1 / R4-3: before any step (and for `--dry-run`), no recursive
+/// or file removal of `steps` may equal, hold or lie in a path that stays:
+/// the staying role's paths ([`Layout::protect_roots`]) and, with
+/// `keep_data`, the data dirs and `/etc` dir. Compared by path through
+/// symlinks, by `(st_dev, ino)` on every ancestor and by mount-table
+/// location, so bind aliases are caught ([`crate::colocation::aliased`]).
+///
+/// # Errors
+/// The first such removal, or an unreadable mount table.
+pub fn guard_removals(layout: &Layout, steps: &[Step], keep_data: bool) -> Result<(), String> {
+    let mut kept: Vec<&PathBuf> = layout.protect_roots.iter().collect();
+    if keep_data {
+        kept.extend(layout.data_dirs.iter().chain([&layout.etc_dir]));
+    }
+    if kept.is_empty() {
+        return Ok(());
+    }
+    let mounts = crate::colocation::Mount::host()?;
+    guard_with(&kept, steps, &mounts)
+}
+
+/// [`guard_removals`] for the paths `kept` and the mount table `mounts`.
+///
+/// # Errors
+/// As [`guard_removals`].
+pub fn guard_with(
+    kept: &[&PathBuf],
+    steps: &[Step],
+    mounts: &[crate::colocation::Mount],
+) -> Result<(), String> {
+    for step in steps {
+        let (Step::RemoveTree(t) | Step::RemoveFile(t)) = step else {
+            continue;
+        };
+        if let Some(k) = kept
+            .iter()
+            .find(|k| crate::colocation::aliased(t, k, mounts))
+        {
+            return Err(format!(
+                "uninstall would remove {}, which is, holds or lies in {} (kept: the role that \
+                 stays, or --keep-data), also through a symlink or bind mount",
+                t.display(),
+                k.display()
+            ));
+        }
     }
     Ok(())
 }
@@ -386,9 +495,10 @@ pub fn removal_layout(agent_data_dir: &Path) -> Layout {
 }
 
 /// On a host with both roles: the fixed default layout of
-/// [`crate::colocation`] (paths, unit files, roots), each role read from
-/// its unit and that unit's environment. The pod network backend is not
-/// checked here (an uninstall changes no routes of the staying role).
+/// [`crate::colocation`] (D1 paths and config file, unit files, D2 real
+/// directories), each role read from its unit and that unit's environment.
+/// The pod network backend is not checked here (an uninstall changes no
+/// routes of the staying role).
 ///
 /// # Errors
 /// The first deviation, or a role whose settings cannot be read.
@@ -398,19 +508,20 @@ pub fn colocated_layout(
     probe: &dyn crate::colocation::Probe,
 ) -> Result<(), String> {
     use crate::colocation::{
-        AgentLayout, ServerLayout, check_agent, check_roots, check_server, check_units,
+        AgentLayout, ServerLayout, check_agent, check_fixed_paths, check_server, check_units,
     };
-    use crate::hostroles::{agent_config, server_argv, server_command, unit_env};
+    use crate::hostroles::{agent_config, unit_env};
     let (Some(server), Some(agent)) = (&roles.server, &roles.agent) else {
         return Ok(());
     };
-    let env = unit_env(server, read)?;
-    let cmd = server_command(server, &env)?;
-    check_server(&ServerLayout::of(&cmd, server_argv(server, &env)?)?, false)?;
+    check_server(
+        &ServerLayout::of_unit(server, &unit_env(server, read)?, None)?,
+        false,
+    )?;
     let (cfg, args) = agent_config(agent, &unit_env(agent, read)?)?;
     check_agent(&AgentLayout::of(&cfg, args), false)?;
     check_units(&roles.units, probe)?;
-    check_roots(probe)
+    check_fixed_paths(probe)
 }
 
 /// The cgroup systemd reports for `name`, else its default.
