@@ -175,19 +175,30 @@ pub fn plan_peers(
     overlay: Option<Onlink>,
 ) -> PeerPlan {
     let mut plan = PeerPlan::default();
-    // Every other peer's valid range: two peers claiming overlapping ranges
-    // are both refused (no unambiguous owner).
+    // Every node block another peer names (F-326 D6: each `spec.podCIDRs`
+    // entry and the scalar, agreeing or not, host bits masked): two peers
+    // claiming overlapping blocks are both refused (no unambiguous owner).
+    // A range that is no node block of `policy` is that peer's own problem
+    // and refuses no one else.
     let claimed: Vec<(&str, Ipv4Cidr)> = peers
         .iter()
         .filter(|p| p.name != own)
-        .filter_map(|p| Some((p.name.as_str(), parse_pod_cidr(&p.pod_cidr)?)))
+        .flat_map(|p| p.claims.iter().map(move |c| (p.name.as_str(), *c)))
         .filter(|(_, c)| outside_policy(*c, policy).is_none())
         .collect();
+    // This node's routed range and every other range it names.
+    let mut own_claims: Vec<Ipv4Cidr> = own_cidr.into_iter().collect();
+    own_claims.extend(
+        peers
+            .iter()
+            .filter(|p| !own.is_empty() && p.name == own)
+            .flat_map(|p| p.claims.iter().copied()),
+    );
     for p in peers {
         if p.name == own || p.pod_cidr.is_empty() {
             continue;
         }
-        let Some((cidr, ip)) = peer_target(p, own_cidr, policy, &claimed, &mut plan.problems)
+        let Some((cidr, ip)) = peer_target(p, &own_claims, policy, &claimed, &mut plan.problems)
         else {
             continue;
         };
