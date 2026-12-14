@@ -81,6 +81,20 @@
 #                        change, and the plain ConfigMap, the projected ConfigMap and downwardAPI files and the token all
 #                        refresh while the claim still waits
 #   csi_r4_rc16_r4_rc16_journal  (updown.sh) rc16 -> head -> rc16 on one data dir with vol_data.json journals
+# r5 cases ([15]; r4 cases kept):
+#   csi_r5_crash_after_unpublish_before_unstage  cr-1 deleted; SIGKILL on the driver's NodeUnpublishVolume answer while
+#                        a strace delay (3 s on the driver's state-file writes) holds NodeUnstageVolume; after the restart
+#                        exactly one NodeUnstageVolume, volumesInUse dropped only after it, the same-handle PV rk-cr-dup
+#                        not staged before it
+#   csi_r5_token_600s_rotations_across_restart_backoff  tk-1 crash-loops with a 600 s projected token (API minimum):
+#                        >= 2 rotations, each on disk before the previous token's exp, one spanning a server restart
+#   csi_r5_mixed_pod_secret_rotation_reaches_driver  mx-1: waiting local claim + publish-secret CSI volume
+#                        (requiresRepublish); the rotated Secret reaches a later NodePublishVolume while the claim waits
+#   csi_r5_rwo_local_shared_cover_one_target  sh-1 + sh-2 on one RWO local PV; a cover over sh-1's target only:
+#                        sh-1 held (FailedMount, cover kept), sh-2 keeps running, no restart, mounts unchanged
+#   csi_r5_attach_required_metadata_change_or_detach_during_recovery  VA attachmentMetadata changed (em-1) and
+#                        attached=false (ed-1) with the real csi-attacher SIGSTOPped, then a server restart: both held,
+#                        mounts kept; recovered after the metadata is restored and the attacher resumes (reattach)
 # A setup failure writes FAIL for every case of the script not yet written (expected.txt), so nothing goes uncounted.
 # The upstream driver's container output is filtered (its raw `gRPCCall` JSON, which carries Secret values, is dropped
 # from what RustKube stores as its container log) and the full raw output goes to a harness-only side file
@@ -109,23 +123,27 @@ SECRET_VALUE=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
 SECRET_VALUE2=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
 LPR=/var/lib/rancher/k3s/storage
 uu() { python3 -I -c 'import uuid; print(uuid.uuid4())'; }
-U1=$(uu); U2=$(uu); U3=$(uu); U5=$(uu); U6=$(uu); U7=$(uu)
+U1=$(uu); U2=$(uu); U3=$(uu); U5=$(uu); U6=$(uu); U7=$(uu); U8=$(uu); U9=$(uu)
 LP1=$LPR/pvc-${U1}_default_rk-lp; LP2=$LPR/pvc-${U2}_default_rk-lp2; LP3=$LPR/pvc-${U3}_default_rk-lp3
 LP5=$LPR/pvc-${U5}_default_rk-lp5   # case 5: must NOT exist when the server starts (lazy adoption)
 LP6=$LPR/pvc-${U6}_default_rk-lp6; LP7=$LPR/pvc-${U7}_default_rk-lp7
 SECRET_VALUE3=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n'); SECRET_VALUE4=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
+SECRET_VALUE5=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n'); SECRET_VALUE6=$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')
+LP8=$LPR/pvc-${U8}_default_rk-lp8   # r5 (c): never created (the local claim waits)
+LP9=$LPR/pvc-${U9}_default_rk-lp9   # r5 (d): RWO local volume shared by sh-1 + sh-2
 RK_PID=
 DRVRAW=$R/drvraw/raw.log
 drv_raw() { cat "$DRVRAW" 2>/dev/null || true; }
 cleanup() { rc=$?
   kc logs -n default csi-hostpathplugin-0 -c hostpath >"$O/driver-hostpath.log" 2>&1 || true
   drv_raw >"$O/driver-hostpath-raw.log"   # scrubbed below with every other collected file
-  umount "${FM_T:-/nonexistent}" 2>/dev/null || true
+  umount "${FM_T:-/nonexistent}" 2>/dev/null || true; umount "${SH1_T:-/nonexistent}" 2>/dev/null || true
+  [ -n "${TKW_PID:-}" ] && kill "$TKW_PID" 2>/dev/null; [ -n "${STP:-}" ] && kill "$STP" 2>/dev/null; for p in ${APIDS:-}; do kill -CONT "$p" 2>/dev/null; done
   for c in node-driver-registrar csi-provisioner csi-attacher; do kc logs -n default csi-hostpathplugin-0 -c "$c" >"$O/driver-$c.log" 2>&1 || true; done
   kc get pods,pvc,pv,volumeattachments,csinode -A -o wide >"$O/objects.txt" 2>&1 || true
   kc get events -A --sort-by=.lastTimestamp >"$O/events.txt" 2>&1 || true
   # the secret value must never leave the runner: scrub every collected file (the check itself ran before)
-  for f in "$O"/*; do [ -f "$f" ] && sed -i -e "s/$SECRET_VALUE/<redacted>/g" -e "s/$SECRET_VALUE2/<redacted-2>/g" -e "s/$SECRET_VALUE3/<redacted-3>/g" -e "s/$SECRET_VALUE4/<redacted-4>/g" "$f"; done
+  for f in "$O"/*; do [ -f "$f" ] && sed -i -e "s/$SECRET_VALUE/<redacted>/g" -e "s/$SECRET_VALUE2/<redacted-2>/g" -e "s/$SECRET_VALUE3/<redacted-3>/g" -e "s/$SECRET_VALUE4/<redacted-4>/g" -e "s/$SECRET_VALUE5/<redacted-5>/g" -e "s/$SECRET_VALUE6/<redacted-6>/g" "$f"; done
   [ -n "$RK_PID" ] && kill "$RK_PID" 2>/dev/null; wait 2>/dev/null; exit $rc; }
 trap cleanup EXIT
 kc() { kubectl --kubeconfig "$KC" --request-timeout=20s "$@"; }
@@ -149,11 +167,15 @@ mkdir -p /sys/fs/cgroup/rkcsi
 # host; --adopt-k3s-local-path makes /var/lib/rancher/k3s/storage an adoption root.
 rm -rf "${LPR:?}"; mkdir -p "$LP1" "$LP2" "$LP3" "$LP6"; for d in "$LP1" "$LP2" "$LP3" "$LP6"; do echo sentinel >"$d/sentinel"; chmod 0755 "$d"; chmod 0644 "$d/sentinel"; done
 chown -R 0:0 "$LPR"
-start_server() {
+launch_server() {
   "$B/rustkube-server-single" server --single-node --spawn-runtime --adopt-k3s-local-path \
     --data-dir "$D" --kubeconfig "$KC" --bind-addr 0.0.0.0:6443 --advertise-host "$IP" --metrics-bind-addr 127.0.0.1:10259 \
     --node-name "$NODE" --node-ip "$IP" --pod-cidr 10.244.0.0/16 --runtime-socket "$R/rt/rt.sock" --runtime-bin-dir "$B" \
     --rt-cgroup-parent /sys/fs/cgroup/rkcsi --cni-conf-dir "$R/cni/net.d" --cni-bin-dir "$R/cni/bin" >>"$O/rk.log" 2>&1 & RK_PID=$!
+  echo "$(date +%s) start" >>"$O/r5-restarts.txt"
+}
+start_server() {
+  launch_server
   for _ in $(seq 1 240); do kill -0 "$RK_PID" 2>/dev/null || return 1; [ -s "$KC" ] && kc get --raw=/readyz >/dev/null 2>&1 && break; sleep 1; done
   until_true 300 sh -c "[ \"\$(kubectl --kubeconfig $KC get node $NODE -o 'jsonpath={.status.conditions[?(@.type==\"Ready\")].status}')\" = True ]"
 }
@@ -232,6 +254,29 @@ done <<< "$SNAP_CRDS"
 KUBELET_DATA_DIR=$KR "$H/deploy/kubernetes-latest/deploy.sh" >"$O/deploy.log" 2>&1 || { tail -40 "$O/deploy.log"; die "deploy.sh"; }
 until_true 180 sh -c "kubectl --kubeconfig $KC get csinode $NODE -o jsonpath='{.spec.drivers[*].name}' | grep -qw hostpath.csi.k8s.io" || die "CSINode never listed hostpath.csi.k8s.io"
 log "[2] driver registered"
+# r5 (b): tk-1 crash-loops (its container exits) while its projected token (600 s, the API minimum) keeps rotating
+kc apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: tk-1, namespace: default}
+spec:
+  nodeName: $NODE
+  restartPolicy: Always
+  containers:
+  - {name: c, image: $BUSY, command: ["sh", "-c", "head -c 20 /tok/token >/dev/null; sleep 3; exit 1"], volumeMounts: [{name: tok, mountPath: /tok}]}
+  volumes: [{name: tok, projected: {sources: [{serviceAccountToken: {path: token, expirationSeconds: 600}}]}}]
+EOF
+T_TK0=$(date +%s); U_TK=; for _ in $(seq 1 60); do U_TK=$(kc get pod tk-1 -o 'jsonpath={.metadata.uid}' 2>/dev/null || true); [ -n "$U_TK" ] && break; sleep 1; done
+: >"$O/r5-token-rotations.txt"
+( last=; while :; do
+    f=$(find -L "$KR/pods/$U_TK/volumes" -maxdepth 4 -name token -type f 2>/dev/null | head -n 1)
+    if [ -n "$f" ]; then h=$(sha256sum "$f" 2>/dev/null | cut -c1-16)
+      if [ -n "$h" ] && [ "$h" != "$last" ]; then
+        e=$(python3 -I -c 'import base64, json, sys
+p = open(sys.argv[1]).read().split(".")[1]; p += "=" * (-len(p) % 4)
+print(json.loads(base64.urlsafe_b64decode(p)).get("exp", "?"))' "$f" 2>/dev/null || echo "?")
+        echo "$(date +%s) $h $e" >>"$O/r5-token-rotations.txt"; last=$h; fi; fi
+    sleep 5; done ) & TKW_PID=$!
 # F-321 (open): upstream kubelet's InstallCSIDriver also labels the Node with the driver's NodeGetInfo topology
 # segments; RustKube's CSINode sync leaves Node labels untouched, so external-provisioner fails "topologyKeys
 # [[topology.hostpath.csi/node]] were not found on any nodes". Not under test here: apply the label the kubelet
@@ -650,6 +695,9 @@ log "[7b] server restart with pods on adopted volumes (cases 1, 6, fc05_restart_
 # r4 pre-restart setup
 lp_pv "pvc-$U6" "$LP6"; pvc rk-lp6 local-path Filesystem "pvc-$U6"; until_true 120 bound rk-lp6 || true
 pod fm-1 rk-lp6 7171 'echo RESULT UP'
+mkdir -p "$LP9"; echo sentinel >"$LP9/sentinel"; chown -R 0:0 "$LP9"; chmod 0755 "$LP9"
+lp_pv "pvc-$U9" "$LP9"; pvc rk-lp9 local-path Filesystem "pvc-$U9"; until_true 120 bound rk-lp9 || true
+pod sh-1 rk-lp9 "" 'echo RESULT UP'; pod sh-2 rk-lp9 "" 'while true; do date +%s > /data/sh2.hb; sleep 2; done'
 pvc rk-sh rk-hp Filesystem; until_true 120 bound rk-sh || true
 pod sha-a rk-sh "" 'echo RESULT UP'; pod sha-b rk-sh "" 'echo RESULT UP'
 kc apply -f - >/dev/null <<EOF
@@ -681,6 +729,11 @@ FM_T=$(awk -v u="/pods/$U_FM/volumes/" -v pv="pvc-$U6" 'index($5, u) && index($5
 lp6snap() { for f in "$LP6" "$LP6/sentinel"; do stat -c '%n gid=%g mode=%a mtime=%Y ctime=%Z' "$f"; done; }
 mounts_at() { awk -v t="$1" '$5 == t {for (i = 7; i <= NF; i++) if ($i == "-") {printf "%s:%s ", $1, $(i + 1); break}}' /proc/self/mountinfo; }
 g_lp6=$(gid "$LP6"); lp6snap >"$O/fc05-foreign-lp6-before.txt"
+until_true 120 running sh-1 || true; until_true 120 running sh-2 || true
+sh_pre=no; running sh-1 && running sh-2 && sh_pre=yes; U_SH1=$(uid_of sh-1); U_SH2=$(uid_of sh-2)
+SH1_T=$(awk -v u="/pods/$U_SH1/volumes/" -v pv="pvc-$U9" 'index($5, u) && index($5, pv) {print $5}' /proc/self/mountinfo | tail -n 1)
+SH2_T=$(awk -v u="/pods/$U_SH2/volumes/" -v pv="pvc-$U9" 'index($5, u) && index($5, pv) {print $5}' /proc/self/mountinfo | tail -n 1)
+r_sh2=$(restarts sh-2)
 kc delete pod sha-a --wait=false >/dev/null 2>&1 || true
 until_true 120 sh -c "! kubectl --kubeconfig $KC get pod sha-a >/dev/null 2>&1" && g_sha=yes || g_sha=no
 H_SH=$(handle_of rk-sh); sh_before=$(drv_rpcs "$H_SH")
@@ -722,11 +775,16 @@ if [ -n "$FM_T" ] && mount -t tmpfs -o size=4m,mode=0755 rkforeign "$FM_T"; then
   echo foreign >"$FM_T/marker"; chown 0:0 "$FM_T/marker"; chmod 0600 "$FM_T/marker"; fm_on=yes
 fi
 fm_cov=$(mounts_at "${FM_T:-/nonexistent}")
+# r5 (d): a foreign cover over ONLY sh-1's target of the shared RWO local volume
+sh_pub1=$(mounts_at "${SH1_T:-/nonexistent}"); sh_pub2=$(mounts_at "${SH2_T:-/nonexistent}"); sh_on=no
+if [ -n "$SH1_T" ] && mount -t tmpfs -o size=4m,mode=0755 rkforeign2 "$SH1_T"; then echo foreign >"$SH1_T/marker"; sh_on=yes; fi
+sh_cov1=$(mounts_at "${SH1_T:-/nonexistent}")
 # (c) dw-a leaves while the server (and its API) is down: removed from the store offline
 dw_rc=0; dw_del=$("$B/rustkube-server-single" store delete-key --data-dir "$D" /registry/pods/default/dw-a 2>&1) || dw_rc=$?
 dw_del=$(tail -n 2 <<<"$dw_del" | tr '\n' ' ')
 T_RESTART=$(date -u +%FT%TZ)
 start_server || log "server restart: not ready"
+
 kc create configmap rk-cm-drift --from-literal=v=3 --dry-run=client -o yaml | kc apply -f - >/dev/null 2>&1 || true
 kc label pod drift-1 rk.proof/pj=after --overwrite >/dev/null 2>&1 || true; T_PJ=$(date +%s)
 for p in lp-1 lp-2 ta tb; do until_true 120 running "$p" || true; done
@@ -830,6 +888,18 @@ fm_after=$(mounts_at "${FM_T:-/nonexistent}")
 why="$why; HELD: $held; cover removed at $T_UNCOVER: recovered: $rec (fm-1 $(phase fm-1), /data reads '${rd6:-nothing}'), mounts at the target now [$fm_after] (want the original [$fm_pub]), FailedMount in the last 15 s: $fmev2"
 if [ "$held" = yes ] && [ "$rec" = yes ] && [ "$fm_after" = "$fm_pub" ] && [ "$fmev2" = 0 ]; then case_line csi_r4_foreign_cover_held_then_recovers PASS "$why"
 else case_line csi_r4_foreign_cover_held_then_recovers FAIL "$why"; fi
+# r5 (d) evaluation (well over 60 s after the restart by now)
+sh1f=$(kc get events --field-selector involvedObject.name=sh-1 -o json 2>/dev/null | python3 -I -c 'import json, sys; t = sys.argv[1]; print(sum(1 for e in json.load(sys.stdin)["items"] if e.get("reason") == "FailedMount" and (e.get("lastTimestamp") or e.get("eventTime") or "") >= t))' "$T_RESTART" 2>/dev/null || echo "?")
+sh2f=$(kc get events --field-selector involvedObject.name=sh-2 -o json 2>/dev/null | python3 -I -c 'import json, sys; t = sys.argv[1]; print(sum(1 for e in json.load(sys.stdin)["items"] if e.get("reason") == "FailedMount" and (e.get("lastTimestamp") or e.get("eventTime") or "") >= t))' "$T_RESTART" 2>/dev/null || echo "?")
+sh_held1=$(mounts_at "${SH1_T:-/nonexistent}"); sh_now2=$(mounts_at "${SH2_T:-/nonexistent}"); shmk=$(cat "$SH1_T/marker" 2>/dev/null || true)
+shhb1=$(cat "$LP9/sh2.hb" 2>/dev/null || echo 0); sleep 6; shhb2=$(cat "$LP9/sh2.hb" 2>/dev/null || echo 0)
+shrd=$(kc exec sh-2 -- cat /data/sentinel 2>/dev/null | tail -n 1 || true)
+why="sh-1 + sh-2 on RWO local pvc-$U9 (both Running before: $sh_pre); cover over sh-1's target only: $sh_on (mounts before [$sh_pub1], covered [$sh_cov1], after the restart [$sh_held1], marker '$shmk'); sh-1 $(phase sh-1) FailedMount since the restart $sh1f; sh-2 $(phase sh-2) restarts $r_sh2 -> $(restarts sh-2), FailedMount since the restart $sh2f, mounts [$sh_pub2] -> [$sh_now2], heartbeat $shhb1 -> $shhb2, reads '${shrd:-nothing}'"
+if [ "$sh_pre" = yes ] && [ "$sh_on" = yes ] && [ "${sh1f:-0}" != 0 ] && [ "$sh_held1" = "$sh_cov1" ] && [ "$shmk" = foreign ] \
+   && running sh-2 && [ "$(restarts sh-2)" = "$r_sh2" ] && [ "$sh2f" = 0 ] && [ -n "$sh_pub2" ] && [ "$sh_now2" = "$sh_pub2" ] && [ "${shhb2:-0}" -gt "${shhb1:-0}" ] && [ "$shrd" = sentinel ]; then
+  case_line csi_r5_rwo_local_shared_cover_one_target PASS "$why"
+else case_line csi_r5_rwo_local_shared_cover_one_target FAIL "$why"; fi
+[ "$sh_on" = yes ] && umount "$SH1_T" 2>/dev/null || true
 
 log "[14] fc02 drift + restart: projected token refresh (waits up to 660 s after the token was first read)"
 tok1=$tok0; tm1=$tm0
@@ -855,12 +925,229 @@ if [ "$cfg3" = 3 ] && [ "$pjv" = 3 ] && [ "$pjl" = 'rk.proof/pj="after"' ] && [ 
 else case_line csi_r4_projections_refresh_while_claim_waits FAIL "$why"; fi
 kc label node "$NODE" rk.proof/drift=yes --overwrite >/dev/null 2>&1 || true
 
+log "[15] r5 cases (crash between unpublish and unstage, mixed-pod Secret rotation, attach metadata/detach during recovery, token rotations)"
+pubmounts() { [ -n "$1" ] || { echo none; return 0; }   # mount ID:fstype of a pod's volume mounts on the host
+  awk -v u="/pods/$1/volumes/" 'index($5, u) {for (i = 7; i <= NF; i++) if ($i == "-") {printf "%s:%s ", $1, $(i + 1); break}}' /proc/self/mountinfo; }
+klog_epoch() { # klog line(s) on stdin -> epoch seconds (float) of the first; the driver container logs in UTC
+  python3 -I -c 'import sys, datetime
+for l in sys.stdin:
+    p = l.split()
+    if len(p) > 1 and len(p[0]) == 5 and p[0][0] in "IWEF":
+        y = datetime.datetime.now(datetime.timezone.utc).year
+        t = datetime.datetime.strptime(f"{y}{p[0][1:]} {p[1]}", "%Y%m%d %H:%M:%S.%f").replace(tzinfo=datetime.timezone.utc)
+        print(f"{t.timestamp():.3f}"); break'; }
+fails_since() { kc get events --field-selector "involvedObject.name=$1" -o json 2>/dev/null | python3 -I -c 'import json, sys; t = sys.argv[1]; print(sum(1 for e in json.load(sys.stdin)["items"] if e.get("reason") == "FailedMount" and (e.get("lastTimestamp") or e.get("eventTime") or "") >= t))' "$2" 2>/dev/null || echo "?"; }
+utc_ago() { date -u -d "@$(( $(date +%s) - $1 ))" +%FT%TZ; }
+
+# (a) SIGKILL after the last NodeUnpublishVolume, before NodeUnstageVolume is answered, the pod deleted. The upstream
+# driver has no hook and a release binary has no failpoints; the driver logs NodeUnstage ~2 ms after the unpublish, so
+# the hook is a DRIVER-SIDE DELAY: strace (ptrace from the host) delays every open/rename of the driver's state file
+# (/csi-data-dir/state.json, written by each Node{Un,}Publish/{Un,}Stage) by 3 s. The server is SIGKILLed on the
+# driver's completion line for cr-1's NodeUnpublishVolume (inotify tail of the raw log), so the unstage is either not
+# sent yet or held in the driver; the driver finishes that orphaned call after the kill (its answer is lost), so the
+# restarted server must still issue exactly ONE NodeUnstageVolume (idempotent) and only then drop volumesInUse.
+command -v strace >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq strace >/dev/null 2>&1 || true
+pvc rk-cr rk-hp Filesystem; until_true 120 bound rk-cr || true
+pod cr-1 rk-cr "" 'echo RESULT UP'; until_true 180 running cr-1 || true
+H_CR=$(handle_of rk-cr); PV_CR=$(kc get pvc rk-cr -o 'jsonpath={.spec.volumeName}' 2>/dev/null || true)
+copy_csi_pv rk-cr-dup "$PV_CR" same; pvc rk-cr-dup rk-none Filesystem rk-cr-dup; until_true 60 bound rk-cr-dup || true
+cr_pre=no; running cr-1 && [ -n "$H_CR" ] && cr_pre=yes
+viu() { kc get node "$NODE" -o 'jsonpath={.status.volumesInUse}' 2>/dev/null | grep -c -F -- "$H_CR" || true; }
+viu0=$(viu)
+DPID=$(for p in /proc/[0-9]*; do [ "$(cat "$p/comm" 2>/dev/null)" = hostpathplugin ] && echo "${p#/proc/}"; done | head -n 1)
+STP=; if [ -n "$DPID" ] && command -v strace >/dev/null 2>&1; then
+  strace -f -qq -o "$O/r5-strace.txt" -p "$DPID" -P /csi-data-dir/state.json -e trace=openat,renameat,renameat2 \
+    -e inject=openat,renameat,renameat2:delay_enter=3000000 & STP=$!
+  sleep 3
+fi
+RAWCR0=$(drv_raw | wc -l)
+( stdbuf -oL tail -n0 -F "$DRVRAW" 2>/dev/null | grep -m1 -F -- "NodeUnpublishVolume\",\"Request\":{\"volume_id\":\"$H_CR\"" >/dev/null
+  kill -KILL "$RK_PID" 2>/dev/null; date +%s.%N >"$R/cr-kill.t" ) & CRW=$!
+kc delete pod cr-1 --wait=false >/dev/null 2>&1 || true
+for _ in $(seq 1 150); do [ -s "$R/cr-kill.t" ] && break; sleep 1; done
+kill "$CRW" 2>/dev/null || true; wait "$CRW" 2>/dev/null || true
+T_KILL=$(cat "$R/cr-kill.t" 2>/dev/null || echo "")
+if [ -n "$T_KILL" ]; then wait "$RK_PID" 2>/dev/null || true; RK_PID=; fi
+for _ in $(seq 1 15); do drv_raw | tail -n +"$((RAWCR0 + 1))" | grep -F gRPCCall | grep -F NodeUnstageVolume | grep -q -F -- "$H_CR" && break; sleep 1; done
+[ -n "$STP" ] && { kill "$STP" 2>/dev/null || true; wait "$STP" 2>/dev/null || true; }
+n_delayed=$(grep -c DELAYED "$O/r5-strace.txt" 2>/dev/null || echo 0)
+drv_raw | tail -n +"$((RAWCR0 + 1))" >"$R/cr-at-kill.log"
+t_unp=$(grep -F gRPCCall "$R/cr-at-kill.log" | grep -F NodeUnpublishVolume | grep -F -- "$H_CR" | klog_epoch || true)
+t_us0=$(awk -v h="$H_CR" 'index($0, "gRPCCall") && index($0, "NodeUnpublishVolume") && index($0, h) {f = 1; next} f && index($0, "GRPC call: /csi.v1.Node/NodeUnstageVolume") {print; exit}' "$R/cr-at-kill.log" | klog_epoch || true)
+t_uc0=$(grep -F gRPCCall "$R/cr-at-kill.log" | grep -F NodeUnstageVolume | grep -F -- "$H_CR" | klog_epoch || true)
+n_orphan=$(grep -F gRPCCall "$R/cr-at-kill.log" | grep -F NodeUnstageVolume | grep -c -F -- "$H_CR" || true)
+cr_win=$(python3 -I -c 'import sys
+k, us, uc = (float(x) if x else None for x in sys.argv[1:4])
+if k is None: print("no NodeUnpublishVolume completion seen in 150 s (no kill)")
+elif uc is not None and uc < k: print(f"window MISSED: NodeUnstageVolume answered at {uc:.3f}, before the kill at {k:.3f}")
+elif us is not None and us < k: print(f"killed at {k:.3f} with NodeUnstageVolume (sent {us:.3f}) held in the driver, unanswered")
+else: print(f"killed at {k:.3f} before NodeUnstageVolume was sent")' "$T_KILL" "$t_us0" "$t_uc0")
+[ -n "$T_KILL" ] || start_server || true
+RAWCR=$(drv_raw | wc -l)
+if [ -n "$T_KILL" ]; then
+  launch_server
+  # volumesInUse sampled every 0.5 s from the first API answer; the same-handle second PV's pod created at once
+  : >"$R/cr-viu.txt"; dup_made=no
+  for _ in $(seq 1 600); do
+    if [ -s "$KC" ] && kc get --raw=/readyz >/dev/null 2>&1; then
+      [ "$dup_made" = no ] && { pod cr-dup rk-cr-dup "" 'echo RESULT UP'; dup_made=yes; }
+      v=$(viu); echo "$(date +%s.%N) $v" >>"$R/cr-viu.txt"
+      [ "$v" = 0 ] && drv_raw | tail -n +"$((RAWCR + 1))" | grep -F gRPCCall | grep -F NodeUnstageVolume | grep -q -F -- "$H_CR" && break
+    fi
+    sleep 0.5
+  done
+  until_true 300 sh -c "[ \"\$(kubectl --kubeconfig $KC get node $NODE -o 'jsonpath={.status.conditions[?(@.type==\"Ready\")].status}')\" = True ]" || true
+  sleep 30
+fi
+drv_raw | tail -n +"$((RAWCR + 1))" >"$R/cr-after.log"; cp "$R/cr-viu.txt" "$O/r5-cr-volumesinuse.txt" 2>/dev/null || true
+n_unst=$(grep -F gRPCCall "$R/cr-after.log" | grep -F NodeUnstageVolume | grep -c -F -- "$H_CR" || true)
+t_unst=$(grep -F gRPCCall "$R/cr-after.log" | grep -F NodeUnstageVolume | grep -F -- "$H_CR" | klog_epoch || true)
+t_clear=$(awk '$2 == 0 {print $1; exit}' "$R/cr-viu.txt" 2>/dev/null); t_last=$(awk '$2 != 0 {t = $1} END {print t}' "$R/cr-viu.txt" 2>/dev/null)
+t_dupstage=$(grep -F gRPCCall "$R/cr-after.log" | grep -F NodeStageVolume | grep -F -- "$H_CR" | klog_epoch || true)
+st_paths=$(grep -F gRPCCall "$R/cr-after.log" | grep -F NodeStageVolume | grep -F -- "$H_CR" | grep -oE '"staging_target_path":"[^"]*"' | sort -u | tr '\n' ' ')
+ord=$(python3 -I -c 'import sys
+u, c, s = (float(x) if x else None for x in sys.argv[1:4])
+o = ["volumesInUse cleared after the unstage" if (u and c and c >= u) else "volumesInUse cleared BEFORE the unstage" if (u and c) else "no unstage/clear time"]
+o.append("no NodeStage of the handle before the unstage" if (s is None or (u and s > u)) else "the handle was staged again BEFORE the unstage")
+print("; ".join(o))' "$t_unst" "$t_clear" "$t_dupstage")
+why="pod cr-1 on $H_CR ($cr_pre), volumesInUse listed it: $viu0; driver delay hook pid ${DPID:-none}, delayed state writes: $n_delayed; NodeUnpublishVolume answered at ${t_unp:-never}; $cr_win; orphaned NodeUnstageVolume answered after the kill: $n_orphan (${t_uc0:-never}); after the restart: NodeUnstageVolume for the handle $n_unst (answered ${t_unst:-never}); volumesInUse last listed it at ${t_last:-never}, cleared at ${t_clear:-never}; same-handle PV rk-cr-dup's pod cr-dup $(phase cr-dup), its NodeStage answered ${t_dupstage:-never} at ${st_paths:-no path}; $ord"
+if [ "$cr_pre" = yes ] && [ "${viu0:-0}" -ge 1 ] && [ "${n_delayed:-0}" -ge 1 ] && [[ "$cr_win" == killed* ]] && [ "${n_unst:-0}" = 1 ] \
+   && [ "$ord" = "volumesInUse cleared after the unstage; no NodeStage of the handle before the unstage" ]; then
+  case_line csi_r5_crash_after_unpublish_before_unstage PASS "$why"
+else case_line csi_r5_crash_after_unpublish_before_unstage FAIL "$why"; fi
+kc delete pod cr-dup --wait=false >/dev/null 2>&1 || true
+
+# (c) one pod: a WAITING local claim (adopted local-path PV whose directory does not exist yet) + an external CSI volume
+# whose CSIDriver has requiresRepublish=true; the nodePublishSecretRef Secret is rotated while the local claim waits
+kc apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Secret
+metadata: {name: rk-mx-secret, namespace: default}
+stringData: {rkProofKey: "$SECRET_VALUE5"}
+---
+apiVersion: storage.k8s.io/v1
+kind: StorageClass
+metadata: {name: rk-hp-mx}
+provisioner: hostpath.csi.k8s.io
+reclaimPolicy: Delete
+volumeBindingMode: Immediate
+parameters:
+  csi.storage.k8s.io/node-publish-secret-name: rk-mx-secret
+  csi.storage.k8s.io/node-publish-secret-namespace: default
+EOF
+kc patch csidriver hostpath.csi.k8s.io --type=merge -p '{"spec": {"requiresRepublish": true}}' >/dev/null 2>&1 && mx_rp=yes || mx_rp=no
+pvc rk-mx rk-hp-mx Filesystem; until_true 120 bound rk-mx || true
+lp_pv "pvc-$U8" "$LP8"; pvc rk-lp8 local-path Filesystem "pvc-$U8"; until_true 60 bound rk-lp8 || true
+RAWMX=$(drv_raw | wc -l)
+kc apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: mx-1, namespace: default}
+spec:
+  nodeName: $NODE
+  containers:
+  - {name: c, image: $BUSY, command: ["sh", "-c", "exec sleep 3600"], volumeMounts: [{name: l, mountPath: /local}, {name: x, mountPath: /ext}]}
+  volumes: [{name: l, persistentVolumeClaim: {claimName: rk-lp8}}, {name: x, persistentVolumeClaim: {claimName: rk-mx}}]
+EOF
+sleep 60; U_MX=$(uid_of mx-1)
+mx1=$(drv_raw | tail -n +"$((RAWMX + 1))" | grep -F -- "$U_MX" | grep -F NodePublishVolume | grep -c -F -- "$SECRET_VALUE5" || true)
+kc create secret generic rk-mx-secret --from-literal=rkProofKey="$SECRET_VALUE6" --dry-run=client -o yaml | kc apply -f - >/dev/null
+RAWMX2=$(drv_raw | wc -l); mx2=0
+for _ in $(seq 1 36); do
+  mx2=$(drv_raw | tail -n +"$((RAWMX2 + 1))" | grep -F -- "$U_MX" | grep -F NodePublishVolume | grep -c -F -- "$SECRET_VALUE6" || true)
+  [ "${mx2:-0}" -ge 1 ] && break; sleep 5
+done
+mxold=$(drv_raw | tail -n +"$((RAWMX2 + 1))" | grep -F -- "$U_MX" | grep -F NodePublishVolume | grep -c -F -- "$SECRET_VALUE5" || true)
+mx_wait=no; ! started mx-1 && [ ! -e "$LP8" ] && mx_wait=yes
+why="requiresRepublish: $mx_rp; mx-1 (local claim rk-lp8 waiting: directory absent) + CSI claim rk-mx: NodePublish with the first Secret value before the rotation: $mx1; after the rotation: NodePublish with the NEW value $mx2, with the old value $mxold; local claim still waiting: $mx_wait ($(phase mx-1), last event: $(events_of mx-1 | tail -n 1 | cut -c1-160))"
+if [ "$mx_rp" = yes ] && [ "${mx2:-0}" -ge 1 ] && [ "${mxold:-0}" -eq 0 ] && [ "$mx_wait" = yes ]; then case_line csi_r5_mixed_pod_secret_rotation_reaches_driver PASS "$why"
+else case_line csi_r5_mixed_pod_secret_rotation_reaches_driver FAIL "$why"; fi
+kc delete pod mx-1 --wait=false >/dev/null 2>&1 || true
+kc patch csidriver hostpath.csi.k8s.io --type=merge -p '{"spec": {"requiresRepublish": false}}' >/dev/null 2>&1 || true
+
+# (e) attachRequired=true: a VolumeAttachment's attachmentMetadata changed (em-1) and another detached (ed-1,
+# attached=false) right before a server stop, recovered on the next start. The venue runs the real external-attacher
+# (csi-hostpathplugin's csi-attacher container); it is SIGSTOPped for the change so it cannot reconcile the patched
+# status away, and SIGCONTed for the reattach (it re-runs ControllerPublish for the attached=false one).
+att=$(kc get csidriver hostpath.csi.k8s.io -o 'jsonpath={.spec.attachRequired}' 2>/dev/null || true)
+pvc rk-em rk-hp Filesystem; pvc rk-ed rk-hp Filesystem; until_true 120 bound rk-em || true; until_true 120 bound rk-ed || true
+pod em-1 rk-em "" 'echo sentinel > /data/sentinel'; pod ed-1 rk-ed "" 'echo sentinel > /data/sentinel'
+until_true 180 running em-1 || true; until_true 180 running ed-1 || true
+va_of() { kc get volumeattachments -o json 2>/dev/null | python3 -I -c 'import json, sys
+for v in json.load(sys.stdin)["items"]:
+    if v["spec"]["source"].get("persistentVolumeName") == sys.argv[1]: print(v["metadata"]["name"]); break' "$(kc get pvc "$1" -o 'jsonpath={.spec.volumeName}' 2>/dev/null)"; }
+va_st() { kc get volumeattachment "$1" -o 'jsonpath=attached={.status.attached} meta={.status.attachmentMetadata}' 2>/dev/null || echo absent; }
+VA_EM=$(va_of rk-em); VA_ED=$(va_of rk-ed); U_EM=$(uid_of em-1); U_ED=$(uid_of ed-1)
+e_pre="em-1 $(phase em-1) VA ${VA_EM:-none} [$(va_st "$VA_EM")]; ed-1 $(phase ed-1) VA ${VA_ED:-none} [$(va_st "$VA_ED")]"
+r_em=$(restarts em-1); r_ed=$(restarts ed-1); pm_em=$(pubmounts "$U_EM"); pm_ed=$(pubmounts "$U_ED")
+APIDS=$(for p in /proc/[0-9]*; do [ "$(cat "$p/comm" 2>/dev/null)" = csi-attacher ] && echo "${p#/proc/}"; done | tr '\n' ' ')
+how="real csi-attacher pid(s) ${APIDS:-NONE} SIGSTOPped"; [ -n "$APIDS" ] || how="no csi-attacher process found: EMULATED (status patched as the external-attacher would)"
+for p in $APIDS; do kill -STOP "$p" 2>/dev/null || true; done
+em_meta0=$(kc get volumeattachment "$VA_EM" -o 'jsonpath={.status.attachmentMetadata}' 2>/dev/null || true)
+kc patch volumeattachment "$VA_EM" --subresource=status --type=merge -p '{"status":{"attachmentMetadata":{"rk.proof/meta":"changed"}}}' >"$O/r5-va-em.txt" 2>&1 || true
+kc patch volumeattachment "$VA_ED" --subresource=status --type=merge -p '{"status":{"attached":false}}' >"$O/r5-va-ed.txt" 2>&1 || true
+e_chg="em VA [$(va_st "$VA_EM")]; ed VA [$(va_st "$VA_ED")]"
+stop_server; sleep 10; T_E=$(utc_ago 0)
+start_server || log "r5 (e) restart: not ready"
+sleep 60
+f_em=$(fails_since em-1 "$T_E"); f_ed=$(fails_since ed-1 "$T_E")
+h_em="em-1 $(phase em-1) restarts $r_em -> $(restarts em-1), FailedMount since the restart $f_em, mounts [$(pubmounts "$U_EM")] (before [$pm_em])"
+h_ed="ed-1 $(phase ed-1) restarts $r_ed -> $(restarts ed-1), FailedMount since the restart $f_ed, mounts [$(pubmounts "$U_ED")] (before [$pm_ed])"
+held=yes
+[ "${f_em:-0}" != 0 ] && [ "${f_ed:-0}" != 0 ] || held=no
+[ "$(restarts em-1)" = "$r_em" ] && [ "$(restarts ed-1)" = "$r_ed" ] || held=no
+[ -n "$pm_em" ] && [ "$(pubmounts "$U_EM")" = "$pm_em" ] && [ -n "$pm_ed" ] && [ "$(pubmounts "$U_ED")" = "$pm_ed" ] || held=no
+# recovery: the metadata restored by the attacher's own record (patch back to empty), the attacher resumed (reattach)
+# recovery: em's metadata put back as the attacher recorded it, the attacher resumed (it re-runs ControllerPublish for ed)
+kc patch volumeattachment "$VA_EM" --subresource=status --type=json -p "$(python3 -I -c 'import json, sys
+m = json.loads(sys.argv[1]) if sys.argv[1] else None
+print(json.dumps([{"op": "replace", "path": "/status/attachmentMetadata", "value": m}] if m else [{"op": "remove", "path": "/status/attachmentMetadata"}]))' "$em_meta0")" >>"$O/r5-va-em.txt" 2>&1 || true
+for p in $APIDS; do kill -CONT "$p" 2>/dev/null || true; done
+[ -n "$APIDS" ] || kc patch volumeattachment "$VA_ED" --subresource=status --type=merge -p '{"status":{"attached":true}}' >>"$O/r5-va-ed.txt" 2>&1 || true
+rec=no
+for i in $(seq 1 24); do
+  if [ "$i" = 13 ] && [ -n "$APIDS" ] && [[ "$(va_st "$VA_ED")" != attached=true* ]]; then
+    how="$how; the resumed attacher had not reattached ed in 60 s: attached=true EMULATED by a status patch"
+    kc patch volumeattachment "$VA_ED" --subresource=status --type=merge -p '{"status":{"attached":true}}' >>"$O/r5-va-ed.txt" 2>&1 || true
+  fi
+  sleep 5
+  [ "$(kc exec em-1 -- cat /data/sentinel 2>/dev/null)" = sentinel ] && [ "$(kc exec ed-1 -- cat /data/sentinel 2>/dev/null)" = sentinel ] \
+    && [[ "$(va_st "$VA_ED")" == attached=true* ]] && { rec=yes; break; }
+done
+sleep 20
+q_em=$(fails_since em-1 "$(utc_ago 15)"); q_ed=$(fails_since ed-1 "$(utc_ago 15)")
+why="attachRequired=$att; $how; before: $e_pre; changed (then the server stopped): $e_chg; after the restart: $h_em; $h_ed; HELD: $held; reattach: em VA [$(va_st "$VA_EM")] ed VA [$(va_st "$VA_ED")], recovered: $rec, FailedMount in the last 15 s em/ed $q_em/$q_ed, mounts now em [$(pubmounts "$U_EM")] ed [$(pubmounts "$U_ED")]"
+if [ "$att" = true ] && [ "$held" = yes ] && [ "$rec" = yes ] && [ "$q_em" = 0 ] && [ "$q_ed" = 0 ] && [ "$(pubmounts "$U_EM")" = "$pm_em" ] && [ "$(pubmounts "$U_ED")" = "$pm_ed" ]; then
+  case_line csi_r5_attach_required_metadata_change_or_detach_during_recovery PASS "$why"
+else case_line csi_r5_attach_required_metadata_change_or_detach_during_recovery FAIL "$why"; fi
+
+# (b) tk-1 (crash-looping container, projected token expirationSeconds 600 = the API minimum) watched since setup:
+# each new token is on disk before the previous token's exp; >= 2 rotations, one across a server restart
+for _ in $(seq 1 90); do [ "$(grep -c . "$O/r5-token-rotations.txt" 2>/dev/null || echo 0)" -ge 3 ] && break; [ $(( $(date +%s) - T_TK0 )) -ge 1150 ] && break; sleep 10; done
+kill "$TKW_PID" 2>/dev/null || true; wait "$TKW_PID" 2>/dev/null || true
+tk_state=$(kc get pod tk-1 -o 'jsonpath=restarts={.status.containerStatuses[0].restartCount} waiting={.status.containerStatuses[0].state.waiting.reason}' 2>/dev/null || true)
+tkv=$(python3 -I - "$O/r5-token-rotations.txt" "$O/r5-restarts.txt" <<'PY'
+import sys
+rot = [l.split() for l in open(sys.argv[1]) if l.strip()]
+starts = [float(l.split()[0]) for l in open(sys.argv[2]) if l.strip()] if __import__("os").path.exists(sys.argv[2]) else []
+rot = [(float(t), h, int(e) if e.isdigit() else None) for t, h, e in rot]
+late = [i for i in range(1, len(rot)) if rot[i - 1][2] is None or rot[i][0] >= rot[i - 1][2]]
+across = [i for i in range(1, len(rot)) if any(rot[i - 1][0] < s < rot[i][0] for s in starts)]
+ok = len(rot) >= 3 and not late and bool(across)
+desc = "; ".join(f"t={t:.0f} sha={h} exp={e}" for t, h, e in rot)
+print(("OK" if ok else "BAD"), f"rotations={len(rot) - 1} late={late} across_restart={across} restarts={[int(s) for s in starts]} tokens: {desc}")
+PY
+)
+why="tk-1 [$tk_state]: ${tkv#* }"
+if [[ "$tkv" == OK* ]] && [[ "$tk_state" == *restarts=[2-9]* || "$tk_state" == *restarts=[1-9][0-9]* ]]; then case_line csi_r5_token_600s_rotations_across_restart_backoff PASS "$why"
+else case_line csi_r5_token_600s_rotations_across_restart_backoff FAIL "$why"; fi
+
 log "[11] fc06 secret values nowhere RustKube writes (checked last, after every case handled them)"
 kc get events -A -o yaml >"$R/scan-events.yaml" 2>&1 || true
 kc get pods -A -o yaml >"$R/scan-pods.yaml" 2>&1 || true
 kc get pv,pvc -A -o yaml >"$R/scan-pvs.yaml" 2>&1 || true
 leak_report=; leaks=0
-for v in "$SECRET_VALUE" "$SECRET_VALUE2" "$SECRET_VALUE3" "$SECRET_VALUE4"; do
+for v in "$SECRET_VALUE" "$SECRET_VALUE2" "$SECRET_VALUE3" "$SECRET_VALUE4" "$SECRET_VALUE5" "$SECRET_VALUE6"; do
   for f in "$O/rk.log" "$R/scan-events.yaml" "$R/scan-pods.yaml" "$R/scan-pvs.yaml"; do
     n=$(grep -c -F -- "$v" "$f" 2>/dev/null || true); leaks=$((leaks + ${n:-0})); [ "${n:-0}" -gt 0 ] && leak_report+=" $(basename "$f"):$n"
   done
