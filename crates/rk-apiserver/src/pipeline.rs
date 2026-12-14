@@ -5344,6 +5344,14 @@ pub(crate) struct DeletePlan {
 /// so it can only shorten a pending grace period to one second. A shortened
 /// `deletionTimestamp` is never moved into the past (clamped to `now`) and
 /// all timestamp arithmetic saturates.
+///
+/// F-332: `gracePeriodSeconds` has no upper bound upstream, and
+/// `rest/delete.go:163` computes `now + time.Second * time.Duration(p)`,
+/// which wraps in Go (`MaxInt64` seconds is `-1s`). Deliberate deviation:
+/// `deletionTimestamp` saturates at [`MAX_DELETION_TIMESTAMP_SECS`]
+/// (`9999-12-31T23:59:59Z`, the last instant RFC 3339 / `time.Parse` can
+/// read back), so a huge grace never stores an object that JSON clients
+/// cannot decode; `deletionGracePeriodSeconds` keeps the requested value.
 pub(crate) fn before_delete<K: ApiKind>(
     obj: &mut K,
     opts: &DeleteOptions,
@@ -5360,7 +5368,8 @@ pub(crate) fn before_delete<K: ApiKind>(
                     .unix_seconds()
                     .saturating_sub(cur)
                     .saturating_add(p)
-                    .max(now.unix_seconds());
+                    .max(now.unix_seconds())
+                    .min(MAX_DELETION_TIMESTAMP_SECS);
                 let m = obj.meta_mut();
                 m.deletion_timestamp = Some(Time::from_unix_seconds(shortened));
                 m.deletion_grace_period_seconds = Some(p);
@@ -5382,7 +5391,9 @@ pub(crate) fn before_delete<K: ApiKind>(
     };
     let m = obj.meta_mut();
     m.deletion_timestamp = Some(Time::from_unix_seconds(
-        now.unix_seconds().saturating_add(period),
+        now.unix_seconds()
+            .saturating_add(period)
+            .min(MAX_DELETION_TIMESTAMP_SECS.max(now.unix_seconds())),
     ));
     m.deletion_grace_period_seconds = Some(period);
     if m.generation > 0 {
@@ -5394,6 +5405,10 @@ pub(crate) fn before_delete<K: ApiKind>(
         grace: period,
     }
 }
+
+/// Latest `deletionTimestamp` [`before_delete`] stores:
+/// `9999-12-31T23:59:59Z` (F-332; see there).
+pub(crate) const MAX_DELETION_TIMESTAMP_SECS: i64 = 253_402_300_799;
 
 /// `markAsDeleting`.
 pub(crate) fn mark_as_deleting(m: &mut rk_api_meta::ObjectMeta, now: Time) {
@@ -5525,6 +5540,66 @@ pub(crate) fn scope_ns<K: ApiKind>(ns: &str) -> &str {
 mod tests {
     use super::*;
     use rk_api_core::ConfigMap;
+
+    /// F-332: `gracePeriodSeconds=i64::MAX` (or a spec grace of `i64::MAX`)
+    /// stores `deletionGracePeriodSeconds=i64::MAX` with a
+    /// `deletionTimestamp` that saturates at `9999-12-31T23:59:59Z` and
+    /// round-trips through RFC 3339; shortening it later never panics and
+    /// never moves the timestamp into the past.
+    #[test]
+    fn max_grace_period_saturates_deletion_timestamp() {
+        let now = Time::from_unix_seconds(1_800_000_000);
+        let mut pod = rk_api_core::Pod::default();
+        pod.spec.node_name = "n1".to_owned();
+        let opts = DeleteOptions {
+            grace_period_seconds: Some(i64::MAX),
+            ..DeleteOptions::default()
+        };
+        let plan = before_delete(&mut pod, &opts, now);
+        assert!(plan.graceful);
+        assert_eq!(plan.grace, i64::MAX);
+        assert_eq!(pod.metadata.deletion_grace_period_seconds, Some(i64::MAX));
+        let ts = pod.metadata.deletion_timestamp.expect("deletionTimestamp");
+        assert_eq!(ts.unix_seconds(), MAX_DELETION_TIMESTAMP_SECS);
+        let mut out = Vec::new();
+        ts.write_rfc3339(&mut out);
+        assert_eq!(out, b"9999-12-31T23:59:59Z");
+        assert_eq!(Time::parse("9999-12-31T23:59:59Z").unwrap(), ts);
+
+        let short = DeleteOptions {
+            grace_period_seconds: Some(5),
+            ..DeleteOptions::default()
+        };
+        let plan = before_delete(&mut pod, &short, now);
+        assert!(plan.graceful);
+        assert_eq!(pod.metadata.deletion_grace_period_seconds, Some(5));
+        let ts = pod.metadata.deletion_timestamp.expect("deletionTimestamp");
+        assert!(ts >= now && ts.unix_seconds() <= MAX_DELETION_TIMESTAMP_SECS);
+
+        // Spec-level grace of i64::MAX (no option) behaves the same; a
+        // negative request is upstream's `1`.
+        let mut pod = rk_api_core::Pod::default();
+        pod.spec.node_name = "n1".to_owned();
+        pod.spec.termination_grace_period_seconds = Some(i64::MAX);
+        let plan = before_delete(&mut pod, &DeleteOptions::default(), now);
+        assert_eq!(plan.grace, i64::MAX);
+        assert_eq!(
+            pod.metadata.deletion_timestamp.map(|t| t.unix_seconds()),
+            Some(MAX_DELETION_TIMESTAMP_SECS)
+        );
+        let mut pod = rk_api_core::Pod::default();
+        pod.spec.node_name = "n1".to_owned();
+        let neg = DeleteOptions {
+            grace_period_seconds: Some(i64::MIN),
+            ..DeleteOptions::default()
+        };
+        let plan = before_delete(&mut pod, &neg, now);
+        assert_eq!(plan.grace, 1);
+        assert_eq!(
+            pod.metadata.deletion_timestamp.map(|t| t.unix_seconds()),
+            Some(now.unix_seconds() + 1)
+        );
+    }
 
     #[test]
     fn continue_token_roundtrip() {
