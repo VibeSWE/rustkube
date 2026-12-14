@@ -661,3 +661,37 @@ fn partial_or_malformed_bundles_are_refused() {
     assert_eq!(code, 0, "{v} {err}");
     assert_eq!(v["source_head_rev"], 20, "{v}");
 }
+
+/// RC16FA-03-B: a healthy SQLite rollback tail — a committed WAL followed by two
+/// leftover spill frames of a rolled-back transaction (the header's salts, stale
+/// checksums, commit size 0) — is no dead end: like any WAL holding frames it is
+/// refused (exit 4) with the checkpoint-a-copy hint, nothing written and the source
+/// untouched.
+#[test]
+fn rc16fa_03_b_a_rollback_tail_gets_the_checkpoint_hint() {
+    let root = super::test_dir("integrity-kine-rollback-tail");
+    let rows = super::kine_rows(&super::history(false));
+    let base = super::sqlite_db(&rows[..rows.len() - 2]);
+    let full = super::sqlite_db(&rows);
+    let mut wal = super::sqlite_wal(&base, &full);
+    let salts = wal[16..24].to_vec();
+    for pgno in [2_u32, 3] {
+        wal.extend_from_slice(&pgno.to_be_bytes());
+        wal.extend_from_slice(&0_u32.to_be_bytes());
+        wal.extend_from_slice(&salts);
+        wal.extend_from_slice(&[0xa5; 8]);
+        wal.extend_from_slice(&full[..super::PS]);
+    }
+    let db = super::write_fixture(&root, "state.db", &base);
+    let side = super::write_fixture(&root, "state.db-wal", &wal);
+    let read = || (fs::read(&db).unwrap(), fs::read(&side).unwrap());
+    let before = read();
+    let dd = root.join("dd");
+    let (code, v, err) = super::import(&[super::s(&db), "--data-dir", super::s(&dd)]);
+    let msg = v["error"]["message"].as_str().unwrap_or_default();
+    let hint = msg.contains("PRAGMA wal_checkpoint(TRUNCATE)");
+    assert!(
+        code == 4 && v["error"]["kind"] == "refused" && hint && !dd.exists() && read() == before,
+        "a rollback tail is refused with the checkpoint hint: {code} {v} {err}"
+    );
+}
