@@ -46,7 +46,7 @@ use rk_api_core::{
     PersistentVolumeSource, PersistentVolumeSpec, VolumeNodeAffinity,
 };
 use rk_api_meta::{Format, ObjectMeta, OwnerReference, Quantity, Time};
-use rk_api_storage::{CSIDriver, CSIDriverSpec, CSINode, CSINodeDriver, StorageClass};
+use rk_api_storage::{CSIDriver, CSIDriverSpec, CSINode, StorageClass};
 use rk_client_api::{
     ClientError, CreateOptions, DeleteOptions, GROUP_SYSTEM_AUTHENTICATED, GetOptions, Identity,
     ListOptions, NamespaceScope, Preconditions, RequestContext, RkClient, UpdateOptions,
@@ -2291,6 +2291,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use rk_api_storage::CSINodeDriver;
 
     fn pvc(class: &str, ann: &[(&str, &str)]) -> PersistentVolumeClaim {
         let mut c = PersistentVolumeClaim::default();
