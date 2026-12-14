@@ -49,6 +49,7 @@ mod fsops;
 mod journal;
 mod manager;
 mod mountinfo;
+mod observe;
 mod paths;
 mod reconstruct;
 mod state;
