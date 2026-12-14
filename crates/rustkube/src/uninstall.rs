@@ -443,8 +443,9 @@ pub fn resolve_roles(
     let server_cmd = match &roles.server {
         Some(settings) => crate::hostroles::unit_env(settings, read)
             .and_then(|env| crate::hostroles::server_command(settings, &env)),
-        None => rustkube_server_single::cli::parse_args_with_config_env(["server"], None)
-            .map_err(|e| format!("server config: {e}")),
+        // R8-3: the default configuration through the checked reader (a
+        // symlink, FIFO or mount there is refused, never parsed).
+        None => crate::hostroles::default_server_command(None, read),
     };
     let server = match server_cmd {
         Ok(cmd) => {

@@ -426,8 +426,23 @@ impl ServerLayout {
         env: &BTreeMap<String, String>,
         stand_in: Option<&Path>,
     ) -> Result<Self, String> {
-        let cmd = crate::hostroles::server_command(settings, env)?;
-        let mut s = Self::of(&cmd, crate::hostroles::server_argv(settings, env)?)?;
+        let input = crate::hostroles::server_input(settings, env)?;
+        Self::of_input(settings, env, &input, stand_in)
+    }
+
+    /// [`Self::of_unit`] from the unit's [`crate::hostroles::ServerInput`]
+    /// as already read (F-324 R8-3: the checked bytes, never reread).
+    ///
+    /// # Errors
+    /// As [`crate::hostroles::ServerInput::command`].
+    pub fn of_input(
+        settings: &UnitSettings,
+        env: &BTreeMap<String, String>,
+        input: &crate::hostroles::ServerInput,
+        stand_in: Option<&Path>,
+    ) -> Result<Self, String> {
+        let cmd = input.command()?;
+        let mut s = Self::of(&cmd, input.argv()?)?;
         let exec = settings.exec_start.as_deref().unwrap_or_default();
         let words = crate::hostroles::exec_args(exec, "server", env)?;
         s.config_files = flag_values(&words, "--config");
