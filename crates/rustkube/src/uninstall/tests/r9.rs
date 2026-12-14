@@ -8,10 +8,11 @@ use super::super::*;
 use super::{as_root, commit_record, mountinfo};
 
 /// The CNI attachments `cni_sources` finds under data dir `data`, with its
-/// warnings, through fresh handles.
+/// warnings and (F-322 R3-5) its unverified records, each as `<path>: not
+/// used (unverified): <why>`, through fresh handles.
 fn scan_cni(data: &Path) -> (handles::Handles, Vec<CniAttachment>, Vec<String>) {
     let h = handles::Handles::open(&[data.to_path_buf()], &mountinfo()).unwrap();
-    let (mut found, mut warnings) = (Vec::new(), Vec::new());
+    let (mut found, mut unverified, mut warnings) = (Vec::new(), Vec::new(), Vec::new());
     scan::cni_sources(
         &[data.to_path_buf()],
         &[],
@@ -19,7 +20,13 @@ fn scan_cni(data: &Path) -> (handles::Handles, Vec<CniAttachment>, Vec<String>) 
         Some(&[][..]),
         &h,
         &mut found,
+        &mut unverified,
         &mut warnings,
+    );
+    warnings.extend(
+        unverified
+            .iter()
+            .map(|(p, why)| format!("{}: not used (unverified): {why}", p.display())),
     );
     (h, found, warnings)
 }
@@ -153,6 +160,7 @@ fn r8_7_a_live_role_after_the_stop_keeps_its_state() {
         &layout,
         &pl,
         &[],
+        &[],
         Options::default(),
         &mut Vec::<u8>::new(),
         true,
@@ -211,6 +219,7 @@ fn r8_10_the_execution_scan_reports_its_refused_roots() {
     let (done, results, warnings) = match stop_then_act(
         &layout,
         &pl,
+        &[],
         &[],
         Options::default(),
         &mut Vec::<u8>::new(),

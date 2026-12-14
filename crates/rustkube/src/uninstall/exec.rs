@@ -60,10 +60,17 @@ pub fn stop(
 /// CNI records that name it) runs only after one of those records' `DEL`
 /// succeeded; any `DEL` error drops it.
 ///
-/// A tree holding the journal of an attachment whose CNI `DEL` failed or
-/// was skipped is not removed (that step fails): the journal is the only
-/// record a later `rustkube uninstall` can retry the `DEL` from (the IPAM
-/// lease, hostport rules and veth it frees).
+/// Once a CNI `DEL` failed or was skipped (F-322 R3-1), what a later
+/// `rustkube uninstall` needs to retry it is kept (each such step fails,
+/// saying why):
+///
+/// * a tree holding that attachment's journal: the only record the `DEL`
+///   can be replayed from (the IPAM lease, hostport rules and veth it
+///   frees), next to the node's persisted CNI settings;
+/// * every discovery input ([`is_discovery_input`]): the unit files (they
+///   name the data root and the configured plugin dirs), `/etc/rustkube`
+///   (their env files, the server's config) and the binary with its
+///   aliases (the rerun runs it).
 pub fn execute(
     handles: &Handles,
     pins: &Pins,
@@ -72,15 +79,10 @@ pub fn execute(
     err: &mut dyn Write,
     quiet: bool,
 ) -> Vec<Result<(), String>> {
-    execute_on(
-        handles,
-        pins,
-        layout,
-        steps,
-        err,
-        quiet,
-        &mut HostNftCleanup,
-    )
+    let mut nft = HostNftCleanup;
+    execute_by(pins, layout, steps, err, quiet, &mut |st, pin| {
+        run_pinned(handles, layout, st, pin, &mut nft)
+    })
 }
 
 /// [`execute`] with the nf_tables / conntrack side of the
@@ -93,25 +95,27 @@ pub fn execute_with(
     quiet: bool,
     nft: &mut dyn NftCleanup,
 ) -> Vec<Result<(), String>> {
-    execute_on(
-        &Handles::default(),
+    let handles = Handles::default();
+    execute_by(
         &Pins::default(),
         layout,
         steps,
         err,
         quiet,
-        nft,
+        &mut |st, pin| run_pinned(&handles, layout, st, pin, nft),
     )
 }
 
-fn execute_on(
-    handles: &Handles,
+/// [`execute`]'s order and holds (pins, R8-4 links, R3-1 keeps), each step
+/// that passes them run by `run` with its pin ([`run_pinned`] on this
+/// host; tests stand in for the systemd, process and CNI `DEL` steps).
+pub fn execute_by(
     pins: &Pins,
     layout: &Layout,
     steps: &[Step],
     err: &mut dyn Write,
     quiet: bool,
-    nft: &mut dyn NftCleanup,
+    run: &mut dyn FnMut(&Step, Option<&Pinned>) -> Result<(), String>,
 ) -> Vec<Result<(), String>> {
     crate::testhook::point("u5-plan-act");
     let mut deleted: Vec<String> = Vec::new();
@@ -134,8 +138,12 @@ fn execute_on(
                      (a later `rustkube uninstall` retries it)"
                 ))
             }
-            (st, Some(Ok(pin))) => act(handles, layout, st, pin, nft),
-            (st, None) => run_step(layout, st, nft),
+            _ if !failed_journals.is_empty() && is_discovery_input(layout, st) => Err(format!(
+                "kept: a CNI DEL failed, and a later `rustkube uninstall` needs this to retry \
+                 it ({} attachment(s))",
+                failed_journals.len()
+            )),
+            (st, pin) => run(st, pin.and_then(|p| p.as_ref().ok())),
         };
         match (st, &r) {
             (Step::CniDel(a), Ok(())) => deleted.extend(a.host_ifaces.iter().cloned()),
@@ -145,6 +153,40 @@ fn execute_on(
         results.push(r);
     }
     results
+}
+
+/// `true` for a step that removes what a later `rustkube uninstall` reads
+/// to find a node's data root and plugin dirs, or runs: a unit file, the
+/// binary or an alias (every [`Step::RemoveFile`]), or `/etc/rustkube`
+/// (or an entry of it: the env files, the server's config).
+#[must_use]
+pub fn is_discovery_input(layout: &Layout, st: &Step) -> bool {
+    match st {
+        Step::RemoveFile(_) => true,
+        Step::RemoveTree(t) => {
+            let etc = &layout.etc_dir;
+            !etc.as_os_str().is_empty() && (t.starts_with(etc) || etc.starts_with(t))
+        }
+        _ => false,
+    }
+}
+
+/// Runs one step on this host: a pinned one through
+/// [`Handles::act_pinned`], one that acts on no path directly.
+///
+/// # Errors
+/// What the step could not do.
+pub fn run_pinned(
+    handles: &Handles,
+    layout: &Layout,
+    st: &Step,
+    pin: Option<&Pinned>,
+    nft: &mut dyn NftCleanup,
+) -> Result<(), String> {
+    match pin {
+        Some(pin) => act(handles, layout, st, pin, nft),
+        None => run_step(layout, st, nft),
+    }
 }
 
 /// What the [`Step::DeleteNftTable`] steps do to nf_tables and conntrack.
