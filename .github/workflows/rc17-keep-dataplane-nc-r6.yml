@@ -20,14 +20,14 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - { m: r5-1, pkg: rk-proxy-nft, f: "test(=rc16fc07_definite_apply_failure_keeps_the_owed_udp_reconcile)" }
-          - { m: r5-2, pkg: rk-proxy-nft, f: "test(=rc16fc07_scoped_evictions_keep_a_draining_endpoint_until_it_stops_serving) | test(=r8_p2_2_terminating_local_backend_keeps_its_udp_flows_until_it_stops_serving) | test(=r10_p2_2_pending_origin_scoped_eviction_snapshots_cluster_cidrs_across_narrowing) | test(=r11_p2_1_and_2_cluster_cidrs_narrowing_widening_exact_policy_revalidation)" }
-          - { m: r5-3a, pkg: rk-proxy-nft, f: "test(=rc16fc07_udp_reconcile_runs_only_on_upstream_triggers)" }
-          - { m: r5-3b, pkg: rk-proxy-nft, f: "test(=rc16fc07_uninstall_flushes_the_udp_flows_a_kept_table_translated)" }
-          - { m: r5-4, pkg: rustkube, f: "test(=uninstall::tests::rc16fc07_inconclusive_proxy_discovery_still_retires_the_table)" }
-          - { m: r5-5, pkg: rustkube, f: "test(=uninstall::tests::rc16fc07_inconclusive_proxy_discovery_still_retires_the_table)" }
-          - { m: degraded, pkg: rustkube-server-single, f: "test(=addons::tests::degraded_boot_retires_the_kept_proxy_table)" }
-          - { m: kubelet-rt, pkg: rustkube-kubelet-rt, f: "test(=tests::getdents_probe_sees_an_rmdired_pinned_directory_as_removed)" }
+          - { m: r5-1, pkg: rk-proxy-nft, f: "test(~rc16fc07_definite_apply_failure_keeps_the_owed_udp_reconcile)" }
+          - { m: r5-2, pkg: rk-proxy-nft, f: "test(~rc16fc07_scoped_evictions_keep_a_draining_endpoint_until_it_stops_serving) | test(~r8_p2_2_terminating_local_backend_keeps_its_udp_flows_until_it_stops_serving) | test(~r10_p2_2_pending_origin_scoped_eviction_snapshots_cluster_cidrs_across_narrowing) | test(~r11_p2_1_and_2_cluster_cidrs_narrowing_widening_exact_policy_revalidation)" }
+          - { m: r5-3a, pkg: rk-proxy-nft, f: "test(~rc16fc07_udp_reconcile_runs_only_on_upstream_triggers)" }
+          - { m: r5-3b, pkg: rk-proxy-nft, f: "test(~rc16fc07_uninstall_flushes_the_udp_flows_a_kept_table_translated)" }
+          - { m: r5-4, pkg: rustkube, f: "test(~rc16fc07_inconclusive_proxy_discovery_still_retires_the_table)" }
+          - { m: r5-5, pkg: rustkube, f: "test(~rc16fc07_inconclusive_proxy_discovery_still_retires_the_table)" }
+          - { m: degraded, pkg: rustkube-server-single, f: "test(~degraded_boot_retires_the_kept_proxy_table)" }
+          - { m: kubelet-rt, pkg: rustkube-kubelet-rt, f: "test(~getdents_probe_sees_an_rmdired_pinned_directory_as_removed)" }
     name: ${{ matrix.m }}
     steps:
       - name: Free runner disk and add swap
