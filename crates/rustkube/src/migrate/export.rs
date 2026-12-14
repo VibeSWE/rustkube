@@ -9,8 +9,10 @@
 //! * **Key & value normalization for K3s.** RustKube-only keys are skipped;
 //!   CRs move `/registry/crds/<group>/<plural>/…` -> `/registry/<group>/<plural>/…`;
 //!   CTB (`v1` -> `v1beta1`), HPA (`v1` -> `v2`), and `local.csi.rustkube.io`
-//!   PVs are converted via [`super::export_convert`]; encrypted Secrets fail
-//!   closed unless decrypted by [`SecretPolicy`].
+//!   PVs are converted via [`super::export_convert`]; CRDs are written as the
+//!   `apiextensions.k8s.io/v1beta1` JSON upstream stores
+//!   ([`super::crd_v1beta1`]); encrypted Secrets fail closed unless decrypted
+//!   by [`SecretPolicy`].
 //! * **Export-time self-check.** [`encode_and_verify`] encodes the bbolt
 //!   snapshot ([`super::export_bolt`]), builds the [`ExportManifest`]
 //!   ([`super::export_manifest`]), runs [`verify_export_bytes`], and compares
@@ -477,13 +479,15 @@ impl ExportPlanner<'_> {
                 return Err(format!("invalid CustomResourceDefinition: {errs}"));
             }
             let compiled = compile_crd(&crd).map_err(|e| format!("does not compile: {e}"))?;
+            // F-329: upstream's CRD storage form (v1beta1 JSON).
+            let stored = super::crd_v1beta1::v1_to_v1beta1_storage(&d.value)?;
             let value = self
                 .encode(
                     key,
                     ("apiextensions.k8s.io", "customresourcedefinitions"),
                     &kv.key,
                     rk_crd::CRD_PREFIX.to_owned(),
-                    d.value,
+                    stored,
                 )
                 .ok_or_else(|| "target encryption failed".to_owned())?;
             self.kvs.push(ExportKv {
