@@ -1,0 +1,36 @@
+name: MQ RC17 WAL tests
+on:
+  push:
+    branches: [t3/mq-rc17-wal-r7-tests]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "3"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: c48d546cc0ad6a70503ec605f667ef1915ab4768
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: clippy, rustfmt
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Verify single test change and run crate checks
+        run: |
+          test "$(git rev-parse HEAD)" = c48d546cc0ad6a70503ec605f667ef1915ab4768
+          test "$(git rev-parse HEAD^)" = c25294b2f3b29d00bfb48ee086d1ccb9a5efb050
+          test "$(git rev-parse 'HEAD^{tree}')" = d190e37fa8b5c0eafdffcfd801f95c09a3e9026c
+          test "$(git diff --name-only HEAD^ HEAD)" = crates/rk-wal/src/tests_cut.rs
+          git diff --check HEAD^ HEAD
+          ./scripts/verify-crate.sh rk-wal
