@@ -675,10 +675,25 @@ fn any_intersecting_range_blocks_a_route_but_only_node_blocks_are_routed() {
                 "{own:?} {b}: {problems:?}"
             );
         }
-        // `big` routes nothing (inconsistent fields), nor do `sub` (an
-        // IPv6 primary) and `outside` (not a cluster block); none of
-        // `sub`, `unrelated`, `outside`, `plain` is refused.
-        for fine in ["sub", "unrelated", "outside", "plain", "big"] {
+        // `big` routes nothing (inconsistent fields); `sub` (an IPv6
+        // primary) and `outside` (not a cluster block) are only noted as not
+        // routed, never as an ambiguous owner; `unrelated` (dual-stack,
+        // IPv4 first) and `plain` are not flagged at all.
+        assert!(
+            flagged["sub"].contains("not an IPv4 CIDR"),
+            "{own:?}: {problems:?}"
+        );
+        assert!(
+            flagged["outside"].contains("outside the cluster pod network"),
+            "{own:?}: {problems:?}"
+        );
+        for noted in ["sub", "outside"] {
+            assert!(
+                !flagged[noted].contains("overlaps"),
+                "{own:?} {noted}: {problems:?}"
+            );
+        }
+        for fine in ["unrelated", "plain", "big"] {
             assert!(!flagged.contains_key(fine), "{own:?} {fine}: {problems:?}");
         }
     }
