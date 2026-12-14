@@ -1,7 +1,8 @@
 //! RC16FC-07-R12 (coordinator ruling r12): the UDP stale filter is
 //! upstream's `CleanStaleEntries` (cleanup.go:60-160) with ONE exception:
 //! an entry that the exact `ip:port` check of a `ClusterIP`, LoadBalancer
-//! VIP or external IP KEEPS is never matched against a NodePort (R9-1).
+//! VIP or external IP KEEPS is never matched against a NodePort (R9-1),
+//! when (R13) its backend is one the Service still routes to.
 //! Everything else deletes what upstream deletes (R9-2, R9-5). Run through
 //! the same shim as [`super::udp_r9`], so the R9-1 scenario also runs
 //! against r9 (where it fails).
@@ -17,12 +18,12 @@ use super::*;
 
 /// Serving but not ready (and not terminating): in the serving set, never
 /// routed.
-const SERVING_ONLY: (bool, bool, bool) = (false, true, false);
+pub(super) const SERVING_ONLY: (bool, bool, bool) = (false, true, false);
 
 /// Service `vip` with the exact VIP `X:30553` (`kind`: an external IP or a
 /// LoadBalancer ingress), and Service `np` with NodePort 30553, both UDP to
 /// 5353.
-fn overlap(f: &Fam, kind: &str, x: &str) -> [Service; 2] {
+pub(super) fn overlap(f: &Fam, kind: &str, x: &str) -> [Service; 2] {
     let vip = r6_make_svc("vip", f.cluster_ips[1], "UDP", 30_553, 5353, 0, "None");
     let vip = if kind == "ext" {
         with_ext(vip, x)
@@ -33,7 +34,7 @@ fn overlap(f: &Fam, kind: &str, x: &str) -> [Service; 2] {
 }
 
 /// The family of the address `ip`.
-fn family_of(ip: &str) -> IpFamily {
+pub(super) fn family_of(ip: &str) -> IpFamily {
     if ip.contains(':') {
         IpFamily::V6
     } else {
@@ -43,14 +44,15 @@ fn family_of(ip: &str) -> IpFamily {
 
 /// R9-1, the exact-match rule: an exact external or LoadBalancer VIP X on
 /// UDP port 30553 shares the port with another Service's NodePort, which
-/// serves A. An entry to X whose backend is in X's serving set is kept and
-/// never matched against the NodePort, whatever X's dispatch:
+/// serves A. An entry to X whose backend X still routes to is kept and
+/// never matched against the NodePort:
 /// * "translating": X (a routed address) translates to B1 and B2: both
 ///   live sessions survive; a backend X does not serve goes;
-/// * "filter-only": X is a node address whose Service has only a
+/// * "filter-only" (R13): X is a node address whose Service has only a
 ///   serving-but-not-ready endpoint S (a reject set, no NAT rule): the
-///   flow to S is in X's set and is kept (upstream falls through and
-///   deletes it), the one to a backend nobody serves goes.
+///   flow to S is in X's serving set but X routes nothing, so it falls
+///   through to the NodePort, which lacks S, and is deleted, as upstream
+///   deletes it; so is the one to a backend nobody serves.
 ///
 /// Flows to the node address on 30553 are judged by the NodePort as
 /// upstream: its own backend A survives, B1 goes. Both families.
@@ -73,9 +75,13 @@ fn r12_r9_1_entry_an_exact_vip_keeps_is_never_judged_by_a_node_port() {
                 );
                 let via = |be: &str| flow_from(f.client, (x, 30_553), (be, 5353));
                 let node = |be: &str| flow_from(f.client, (f.node, 30_553), (be, 5353));
-                let kept: Vec<CtEntry> = vip_eps.iter().map(|&(be, _)| via(be)).collect();
-                let mut all = kept.clone();
+                let mut all: Vec<CtEntry> = vip_eps.iter().map(|&(be, _)| via(be)).collect();
                 all.push(via(gone));
+                let kept: Vec<CtEntry> = if case == "translating" {
+                    vip_eps.iter().map(|&(be, _)| via(be)).collect()
+                } else {
+                    Vec::new()
+                };
                 if x != f.node {
                     all.extend([node(b1), node(a)]);
                 }
@@ -137,7 +143,9 @@ fn r12_vip_with_its_last_endpoint_gone_is_deleted_local_or_not() {
 /// on X, whether `node_port_addresses` is unset or lists X. X's own set
 /// judges every flow to X:30553: the flows the NodePort translated (to B
 /// and B2) and one to a backend nobody serves are deleted, as upstream
-/// deletes them; the flow to S is kept. The committed dataplane still
+/// deletes them. The flow to S is in X's serving set, but X routes nothing,
+/// so (R13) it falls through to the NodePort, which lacks S, and is deleted
+/// too, as upstream deletes it. The committed dataplane still
 /// translates the next datagram to X:30553 via the NodePort, so the new
 /// entry it makes stays until the next change.
 #[test]
@@ -203,8 +211,7 @@ fn r12_filter_only_vip_flow_a_same_port_node_port_translated_is_deleted() {
                     }
                     let mut applier = fresh(&cleaner);
                     applier.sync_full(&st).unwrap();
-                    let want = if vip_slice { vec![via(s)] } else { vec![] };
-                    assert_eq!(rc16fc07_order(&all, &cleaner.entries()), want, "{ctx}");
+                    assert_eq!(rc16fc07_order(&all, &cleaner.entries()), vec![], "{ctx}");
                     // The next datagram is translated again: its entry stays
                     // until the next change.
                     cleaner.insert_entry(via(b));

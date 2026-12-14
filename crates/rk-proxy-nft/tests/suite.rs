@@ -7164,13 +7164,13 @@ fn rc16fc07_udp_cleanup_keeps_a_draining_endpoint_until_it_stops_serving() {
     );
 }
 
-/// RC16FC-07-R4-2, R12: a selectorless Service whose external IP X is a
-/// node address has only a serving-but-not-ready A on UDP 30553. Another
-/// Service's NodePort 30553 moved from A to B. X's own serving set judges
-/// every flow to X:30553 (the one exception, see `UdpStaleFilter`): the
-/// flow to A is kept and never matched against the NodePort; the one the
-/// NodePort translated to B is not in X's set and is deleted, as upstream
-/// deletes it (accepted parity, R9-2). Two Services claim one external IP
+/// RC16FC-07-R4-2, R12/R13: a selectorless Service whose external IP X is
+/// a node address has only a serving-but-not-ready A on UDP 30553 (X routes
+/// nothing). Another Service's NodePort 30553 moved from A to B. The flow
+/// to A is in X's serving set, but A is no backend X routes to, so it falls
+/// through to the NodePort, which lacks A, and is deleted, as upstream
+/// deletes it; the one the NodePort translated to B is not in X's set and
+/// is deleted (accepted parity, R9-2). Two Services claim one external IP
 /// and port: the flow to the owner's backend survives, the other's is
 /// deleted.
 #[test]
@@ -7226,10 +7226,7 @@ fn rc16fc07_udp_reconcile_follows_dispatch_ownership_and_falls_through() {
         .unwrap()
         .with_conntrack_cleaner(cleaner.clone());
     applier.sync_full(&state).unwrap();
-    assert_eq!(
-        rc16fc07_order(&all, &cleaner.entries()),
-        vec![via_np, owner]
-    );
+    assert_eq!(rc16fc07_order(&all, &cleaner.entries()), vec![owner]);
 }
 
 /// RC16FC-07-R4-4: a proxy re-enabled over a RETIRED table (enabled, stopped
@@ -7604,6 +7601,8 @@ mod udp_r10;
 mod udp_r11;
 #[path = "suite/udp_r12.rs"]
 mod udp_r12;
+#[path = "suite/udp_r13.rs"]
+mod udp_r13;
 #[path = "suite/udp_r9.rs"]
 mod udp_r9;
 #[path = "suite/udp_r9_impl.rs"]

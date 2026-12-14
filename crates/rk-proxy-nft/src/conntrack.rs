@@ -281,23 +281,34 @@ pub struct CtEntry {
 ///   the same way. One to a frontend is deleted unless the frontend lists
 ///   itself as a backend (cleanup.go:290-316 of the upstream test).
 ///
-/// RC16FC-07-R12, the ONE exception to upstream (coordinator ruling r12,
-/// R9-1): an entry that the `ip:port` check KEEPS (its original destination
-/// is exactly a UDP `ClusterIP`, LoadBalancer VIP or external IP at the
-/// Service port, and its reply source is in that frontend's serving set) is
-/// final: it is never matched against a NodePort of the same port number.
-/// Upstream (cleanup.go:143-147, no `continue` for a kept entry) falls
-/// through and may delete it. Our applier runs the VIP NAT rules before
-/// the NodePort NAT rules, so a packet to that exact VIP is dispatched by
-/// the VIP, and the VIP's own set judges it. An entry the `ip:port` check
-/// rejects is deleted exactly as upstream, an empty set included
-/// (cleanup.go:89-97).
+/// RC16FC-07-R12/R13, the ONE exception to upstream (coordinator rulings
+/// r12 and r13, R9-1, user decision 2026-12-14): an entry that the
+/// `ip:port` check KEEPS (its original destination is exactly a UDP
+/// `ClusterIP`, LoadBalancer VIP or external IP at the Service port, and its
+/// reply source is in that frontend's serving set) is final, never matched
+/// against a NodePort of the same port number, only when its reply source
+/// is also a CURRENT endpoint of that frontend's Service: one the Service
+/// routes new connections to for some traffic class (cluster, internal or
+/// external endpoints, the terminating fallback included). Our applier runs
+/// the VIP NAT rules before the NodePort NAT rules, so such a VIP still
+/// translates packets to that backend and owns the session. Upstream
+/// (cleanup.go:143-147, no `continue` for a kept entry) falls through and
+/// may delete it.
 ///
-/// Accepted upstream parity (no further narrowing, ruling r12):
+/// Every other kept entry falls through to the NodePort check exactly as
+/// upstream: one whose backend is only serving (not ready and not a
+/// terminating fallback), e.g. to a reject-only VIP whose last ready
+/// endpoint is gone, which a same-port NodePort may have translated (R13:
+/// the verifier's `udp_reject_vip_nodeport_collision`; the next datagram
+/// goes to the NodePort's current backend, or is rejected). An entry the
+/// `ip:port` check rejects is deleted exactly as upstream, an empty set
+/// included (cleanup.go:89-97).
+///
+/// Accepted upstream parity:
 /// * RC16FC-07-R9-2: an entry to a VIP that only the filter stage rejects or
-///   drops (no endpoints), translated by a same-port NodePort, is deleted:
-///   the VIP's empty set lacks the backend, as in upstream. The next datagram
-///   is translated again.
+///   drops, translated by a same-port NodePort, is deleted unless its backend
+///   is both in the VIP's serving set and in the NodePort's, as in upstream.
+///   The next datagram is translated again.
 /// * RC16FC-07-R9-5: a populated UDP NodePort judges every entry on its port
 ///   number whatever the destination address (cleanup.go:112-122,149-155): an
 ///   unrelated remote translation on that port to a backend that is not one
@@ -330,6 +341,10 @@ pub struct CtEntry {
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct UdpStaleFilter {
     ip_frontends: BTreeMap<(IpAddr, u16), BTreeSet<(IpAddr, u16)>>,
+    /// RC16FC-07-R13: per `ip:port` frontend, the backends its Service
+    /// currently routes to (see [`UdpStaleFilter`]): a kept entry to one of
+    /// them is final. Claimed like `ip_frontends`.
+    routed: BTreeMap<(IpAddr, u16), BTreeSet<(IpAddr, u16)>>,
     /// Keyed `(is_ipv6, node_port)`.
     node_ports: BTreeMap<(bool, u16), BTreeSet<(IpAddr, u16)>>,
     /// Keyed `(is_ipv6, node_port)`: retired NodePorts (see [`UdpStaleFilter`]).
@@ -384,6 +399,14 @@ impl UdpStaleFilter {
                 .iter()
                 .map(|e| (e.ip, e.port))
                 .collect();
+            // R13: every backend the Service routes new connections to.
+            let routed: BTreeSet<(IpAddr, u16)> = rule
+                .cluster_endpoints
+                .iter()
+                .chain(&rule.internal_endpoints)
+                .chain(&rule.external_endpoints)
+                .map(|e| (e.ip, e.port))
+                .collect();
             let port = rule.id.port;
             let ips = std::iter::once(rule.cluster_ip)
                 .chain(rule.load_balancer_ips.iter().copied())
@@ -397,6 +420,7 @@ impl UdpStaleFilter {
                 let is_owner = owner(&key) == Some(&rule.id);
                 if is_owner || owner(&key).is_none() {
                     claim(&mut filter.ip_frontends, (ip, port), &serving, is_owner);
+                    claim(&mut filter.routed, (ip, port), &routed, is_owner);
                 }
             }
             if let Some(node_port) = rule.node_port {
@@ -459,6 +483,12 @@ impl UdpStaleFilter {
                 .filter(|((ip, _), _)| ip.is_ipv6() == is_ipv6)
                 .map(|(k, v)| (*k, v.clone()))
                 .collect(),
+            routed: self
+                .routed
+                .iter()
+                .filter(|((ip, _), _)| ip.is_ipv6() == is_ipv6)
+                .map(|(k, v)| (*k, v.clone()))
+                .collect(),
             node_ports: self
                 .node_ports
                 .iter()
@@ -503,9 +533,19 @@ impl UdpStaleFilter {
         let dst = entry.orig.dst_ip;
         let frontend = (dst, entry.orig.dst_port);
         if let Some(serving) = self.ip_frontends.get(&frontend) {
-            // R12: the one exception (see [`UdpStaleFilter`]): a kept entry
-            // to an exact service IP is final; a rejected one is deleted.
-            return !serving.contains(&backend);
+            if !serving.contains(&backend) {
+                return true;
+            }
+            // R12/R13: the one exception (see [`UdpStaleFilter`]): a kept
+            // entry to a backend the Service still routes to is final; any
+            // other kept entry falls through to the NodePort check.
+            if self
+                .routed
+                .get(&frontend)
+                .is_some_and(|routed| routed.contains(&backend))
+            {
+                return false;
+            }
         }
         let node_port = (dst.is_ipv6(), entry.orig.dst_port);
         let np_dst = self
