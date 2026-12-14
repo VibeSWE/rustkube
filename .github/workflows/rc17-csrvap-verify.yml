@@ -1,0 +1,140 @@
+# DO-NOT-LAND: branch-only verify of the rc17 r10 RC16FB-01 / RC16FB-03 slices.
+name: rc17-csrvap-verify
+on:
+  push:
+    branches: [t3/rc17-csrvap-verify-*]
+permissions:
+  contents: read
+env:
+  # Slice tip under test (fix) or the negative-control commit (negctl).
+  REV: 4dad0d88f8e3aafc5db9671e018c9feb0367af77
+  # Every intermediate slice (each must compile alone).
+  SLICES: ""
+  MODE: negctl
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  TARGETED: >-
+    test(/rc16fb_0[13]_/) | test(/rc17_/) | test(/ha_leader_term_signs_client_csrs/)
+    | test(/^rbac_migration::/) | test(=rest_controllers::rest_kubelet_serving_csr_is_signed_once_approved)
+    | test(/ha_elected_controller_manager_reconciles_coredns/)
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: ["negctl"]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select the revision
+        run: |
+          git checkout -q "$REV"
+          git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.leg == 'msrv'
+        with:
+          toolchain: "1.85.0"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: rustfmt + ci-fast + clippy (verify-crate steps 1-3)
+        if: matrix.leg == 'lint'
+        run: |
+          cargo fmt --all -- --check
+          cargo --locked xtask ci-fast
+          cargo clippy --locked -p rk-cel -p rk-authn -p rk-controller-manager -p rustkube-server-single --no-deps --all-targets -j 2 -- -D warnings
+          cargo clippy --locked -p rk-cel -p rk-authn -p rk-apiserver -p rk-controller-manager -p rustkube-server-single --no-deps --lib --bins -j 2 -- -D warnings
+      - name: rk-apiserver decltype tests + clippy on every target
+        if: matrix.leg == 'apiserver'
+        run: |
+          cargo nextest run --locked -p rk-apiserver --lib --no-fail-fast --build-jobs 2 --no-tests=fail -E 'test(/decltype/)'
+          cargo nextest run --locked -p rk-apiserver --test alloc --no-fail-fast --build-jobs 2 --no-capture
+          cargo clippy --locked -p rk-apiserver --no-deps --all-targets -j 2 -- -D warnings
+      - name: rk-cel tests (corpus, alloc, eval unchanged) + doc tests
+        if: matrix.leg == 'cel'
+        run: |
+          cargo nextest run --locked -p rk-cel --no-fail-fast -j 2 --build-jobs 2
+          cargo test --doc --locked -p rk-cel -j 2
+      - name: rk-controller-manager tests (verify-crate step 4)
+        if: matrix.leg == 'cm'
+        run: |
+          cargo nextest run --locked -p rk-authn -p rk-controller-manager --no-fail-fast -j 2 --build-jobs 2
+          cargo test --doc --locked -p rk-authn -p rk-controller-manager -j 2
+      - name: rustkube-server-single lib + targeted suite tests
+        if: matrix.leg == 'targeted'
+        run: |
+          cargo nextest run --locked -p rustkube-server-single --lib --no-fail-fast --build-jobs 2 \
+            -E 'not test(stop_unpinned_anchor_confirms_the_whole_group_dead)'
+          cargo nextest run --locked -p rustkube-server-single --test suite --no-fail-fast --build-jobs 2 \
+            --no-tests=fail -E "$TARGETED"
+      - name: Every intermediate slice compiles alone
+        if: matrix.leg == 'slices'
+        run: |
+          for rev in $SLICES; do
+            git checkout -q "$rev"; git log --oneline -1
+            RUSTFLAGS="-D warnings" cargo check --locked -p rk-cel -p rk-authn -p rk-apiserver -p rk-controller-manager -p rustkube-server-single --all-targets -j 2
+          done
+      - name: rustkube-server-single full suite (verify-crate step 4)
+        if: matrix.leg == 'server-full'
+        run: |
+          cargo nextest run --locked -p rustkube-server-single --no-fail-fast --build-jobs 2 \
+            -E 'not test(stop_unpinned_anchor_confirms_the_whole_group_dead)'
+          cargo test --doc --locked -p rustkube-server-single -j 2
+      - name: Negative controls (each test must FAIL with its fix reverted)
+        if: matrix.leg == 'negctl'
+        run: |
+          bad=0
+          # Each check gets 10 minutes: an unbounded discovery must fail by
+          # its deadline, not hang the job.
+          check() { # <package> <target-args> <exact test name>
+            cargo nextest run --locked -p "$1" $2 --no-run --build-jobs 2
+            if timeout 600 cargo nextest run --locked -p "$1" $2 --no-fail-fast --no-tests=fail -E "test(=$3)"; then
+              echo "NEGCTL BAD (passed): $VARIANT $3"; bad=1
+            else
+              echo "NEGCTL OK (failed): $VARIANT $3"
+            fi
+          }
+          cp .github/negctl10.py "$RUNNER_TEMP/negctl10.py"
+          for VARIANT in oid hightag discovery output diag; do
+            git checkout -q -f "$REV"
+            python3 "$RUNNER_TEMP/negctl10.py" . "$VARIANT"
+            echo "=== variant $VARIANT"; git diff --stat
+            case $VARIANT in
+              oid|hightag)
+                check rk-authn --lib ca::tests::rc17_fb01i_attribute_types_and_identifiers_match_go_parse
+                check rk-controller-manager "--test suite" csr_pin::rc17_client_signer_never_signs_stored_requests_go_refuses
+                check rustkube-server-single "--test suite" rc17_csr_vap::rc17_fb01i_create_refuses_request_subjects_go_refuses ;;
+              discovery)
+                check rk-controller-manager --lib vaptypecheck::tests::rc17_fb03e_discovery_is_charged_misses_included
+                check rustkube-server-single "--test suite" rc17_csr_vap::rc17_fb03e_vap_status_bounds_type_checking_work ;;
+              output)
+                check rk-controller-manager --lib vaptypecheck::tests::rc17_fb03f_output_is_bounded
+                check rk-controller-manager --lib vapstatus::tests::rc17_fb03f_status_stays_within_the_object_limit
+                check rk-controller-manager --lib vapstatus::tests::rc17_fb03f_no_room_reduces_or_skips_the_write
+                check rustkube-server-single "--test suite" rc17_csr_vap::rc17_fb03f_vap_status_stays_storable
+                check rustkube-server-single "--test suite" ha_server::ha_csr_vap::ha_leader_term_signs_client_csrs_and_observes_vap_generations_across_takeover ;;
+              diag)
+                check rk-cel "--test suite" celgo_diag::rendering_within_a_bound_is_whole_or_none ;;
+            esac
+          done
+          exit $bad
+      - name: MSRV 1.85.0 check (verify-crate step 5)
+        if: matrix.leg == 'msrv'
+        run: cargo +1.85.0 check --locked -p rk-cel -p rk-authn -p rk-apiserver -p rk-controller-manager -p rustkube-server-single --all-targets -j 2
