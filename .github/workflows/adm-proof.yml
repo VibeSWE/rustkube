@@ -5,7 +5,7 @@
 name: adm-proof
 on:
   push:
-    branches: ["t3/adm-proof-gha", "t3/adm-proof-gha-r3"]
+    branches: ["t3/adm-proof-gha", "t3/adm-proof-gha-r3", "t3/adm-proof-gha-r4"]
 permissions:
   contents: read
 concurrency:
