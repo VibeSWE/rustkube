@@ -59,13 +59,28 @@
 //! token), so a reinstall resumes the same cluster; mounts below the data
 //! dirs are still unmounted and pods still stopped.
 //!
-//! **Rollback** (RC16FC-07-R4-5): a default stop keeps the Service proxy
-//! table `inet rustkube_proxy`, which keeps translating Service traffic.
-//! Before installing an **older** release, run this release's
-//! `rustkube uninstall --keep-data`: deleting that table also deletes the UDP
-//! conntrack entries it translated (`exec`), so no sustained UDP flow keeps
-//! reaching a retired backend that the older release never reconciles.
-//! Starting an older release over a kept table is unsupported.
+//! **Rollback** (RC16FC-07-R4-5, R5-4): a default stop keeps the Service
+//! proxy table `inet rustkube_proxy`, which keeps translating Service
+//! traffic. The supported rollback to an **older** release (or a move to K3s)
+//! is this release's `rustkube uninstall --keep-data`, **then a host reboot**,
+//! then the older release: deleting the table also deletes the UDP conntrack
+//! entries it translated (`exec`), and the reboot clears every conntrack and
+//! nf_tables state that no inventory names any more (a proxy retired earlier,
+//! a table that could not be probed, a failed cleanup). The report says the
+//! reboot is required on each of those AND on every run that deleted a proxy
+//! table ([`Plan::reboot`]). Rerunning uninstall cannot recover a
+//! lost inventory, and starting an older release over a kept table, or
+//! without that reboot, is unsupported. Why the reboot matters even after a
+//! clean run (verifier `rollback_rc16_proxy_on`): a UDP client that keeps
+//! sending across the uninstall gets, from its next packet, a conntrack entry
+//! with a NULL NAT binding to the Service address (no table translates it);
+//! each packet refreshes it, so it never expires, and the nat chains of a
+//! proxy started later are never consulted for it. rc16 only evicts flows to
+//! removed backends, so that flow stays unanswered under rc16; upstream
+//! kube-proxy and this release's reconcile delete it (the reply source is no
+//! serving endpoint, [`rk_proxy::rk_proxy_nft::UdpStaleFilter`]). It lives in
+//! kernel memory only: nothing on disk or in `/etc` carries it, and the reboot
+//! clears it.
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -95,10 +110,16 @@ options:
   --bin PATH      the installed binary (default: /usr/local/bin/rustkube)
   -o json         one JSON object on stdout
 
-rollback to an older release: run this release's `rustkube uninstall
---keep-data` first, then install the older one. A default stop keeps the
-Service proxy table; uninstall deletes it and the UDP conntrack entries it
-translated. Starting an older release over a kept table is unsupported.
+rollback to an older release (or a move to K3s): run this release's
+`rustkube uninstall --keep-data`, then REBOOT the host, then install the
+older one. A default stop keeps the Service proxy table; uninstall deletes it
+and the UDP conntrack entries it translated, and the reboot clears whatever
+no table names any more. Without the reboot, existing UDP flows to Service
+addresses (ClusterIPs, NodePorts) can stay unanswered under an older proxy:
+a client that keeps sending across the uninstall gets an untranslated
+conntrack entry an older release never deletes. Every run that deleted a
+proxy table reports `reboot required`. Starting an older release over a
+kept table, or without the reboot, is unsupported.
 
 exit codes: 0 removed (or dry run), 1 something was left behind, 2 usage,
 4 refused (not root).
@@ -248,6 +269,18 @@ fn report(
 ) -> u8 {
     let failed = results.is_some_and(|r| r.iter().any(Result::is_err));
     let ok = left.is_empty() && !failed;
+    let proxy_failed = results.is_some_and(|r| {
+        pl.steps.iter().zip(r).any(|(st, res)| {
+            res.is_err()
+                && matches!(st, Step::DeleteNftTable { family, name }
+                    if (family.as_str(), name.as_str()) == PROXY_TABLE)
+        })
+    });
+    let reboot = if proxy_failed {
+        Some(REBOOT_PROXY_CLEANUP_FAILED)
+    } else {
+        pl.reboot
+    };
     if as_json {
         let o = json::Obj::new()
             .bool("ok", ok)
@@ -264,6 +297,8 @@ fn report(
                 "warnings",
                 &json::array(warnings.iter().map(String::as_str).map(json::string)),
             )
+            .bool("reboot_required", reboot.is_some())
+            .str("reboot_reason", reboot.unwrap_or(""))
             .finish();
         drop(writeln!(out, "{o}"));
     } else {
@@ -306,6 +341,12 @@ fn report(
             for k in &pl.kept {
                 drop(writeln!(out, "kept: {} ({})", k.what, k.why));
             }
+        }
+        if let Some(why) = reboot {
+            drop(writeln!(
+                err,
+                "reboot required before starting K3s or an older RustKube release: {why}"
+            ));
         }
     }
     u8::from(!ok)
