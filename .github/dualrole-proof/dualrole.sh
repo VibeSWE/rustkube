@@ -1,0 +1,253 @@
+#!/usr/bin/env bash
+# F-323 / F-324 release proof: ONE host (booted nspawn node rkn1) runs a server with `disable-agent: true` (the
+# homelab voter shape) installed by `rustkube install-service` PLUS a worker installed by `rustkube install-service
+# --agent` (the real path, no copied units, no drop-ins, no data-dir copies). Usage: dualrole.sh <bin dir> <out dir>
+# Cases (coordinator 2026-12-14):
+#   dual_agent_joins_logs_exec   install-service --agent next to the voter: worker starts, Node joins Ready, kubectl
+#                                logs + exec work after its serving CSR is approved
+#   dual_token_not_exposed       the bootstrap token is in no unit file, no `systemctl show`, no /proc/*/cmdline,
+#                                not in the bootstrap kubeconfig body
+#   dual_agent_file_modes        join-token 0600, bootstrap kubeconfig 0600, cluster CA 0644
+#   dual_voter_run_cgroup_untouched  the voter's /run/rustkube and /sys/fs/cgroup/rustkube are byte-for-byte the same
+#                                listing before/after the agent (whose rt.sock / pod cgroups live elsewhere)
+#   dual_uninstall_role_agent    `uninstall --role agent --keep-data`: voter MainPID, config.yaml and binary unchanged
+#   dual_reinstall_agent         install-service --agent again (server present): Node Ready, same pod uid Running
+#   dual_uninstall_role_server   `uninstall --role server --keep-data`: agent + rt pids, pod processes, hostPort,
+#                                rustkube nft tables and /etc/rustkube/agent unchanged while the server is gone
+#   dual_reinstall_server        install-service again (agent present): readyz, Node Ready, same pod uid Running
+#   dual_plain_uninstall_removes_both  plain `uninstall --keep-data` on the dual-role host = --role all (rc17: an omitted
+#                                --role means all, coordinator 2026-12-14): both roles gone, data dirs + /etc kept
+#   dual_role_all_keep_data      both roles reinstalled from the kept data, then `uninstall --role all --keep-data`
+#   dual_nested_data_dir_refused (r3) install-service --agent --data-dir inside the server data dir is refused
+#   dual_agent_rt_restart_keeps_pods (r3) restarting rustkube-agent-rt keeps pod processes + hostPort, no restart
+#   dual_reboot_clean            after a reboot (nspawn poweroff + start): no rustkube nft table, no UDP conntrack to
+#                                pod IPs, no pod veth, no rustkube process, no unit
+# NEG (rc16 bytes) is expected to fail from the first case (no --server/--ca-cert/--node-name; F-324 refusal).
+# Exit 0 once cases are written (FAIL lines are the verdict), 4 on a setup failure.
+set -euo pipefail
+B=$1; O=$2
+mkdir -p "$O"; : >"$O/cases.txt"
+HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../.." && pwd)
+. "$HERE/params.env"
+N=rkn1; IP=10.77.0.11; WN=dual-w1; URL=https://$IP:6443
+W=/var/tmp/rk-dual; rm -rf "${W:?}"; mkdir -p "$W"; chmod 0700 "$W"
+BUSY="docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
+log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/dualrole.log"; }
+case_line() { echo "CASE $1 $2 ${*:3}" | tee -a "$O/cases.txt"; }
+note() { echo "NOTE $*" | tee -a "$O/cases.txt"; }
+die() { log "SETUP FAILED: $*"; exit 4; }
+on() { echo "[$N] $1" >>"$O/commands.txt"; ssh -o BatchMode=yes -o ConnectTimeout=10 "$N" 'sudo -n bash -uo pipefail -s' <<<"$1"; }
+R=/var/lib/machines/$N
+until_true() { local n=$1; shift; for _ in $(seq 1 "$n"); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done; return 1; }
+KC=$W/admin.kubeconfig
+kc() { "$W/k3s" kubectl --kubeconfig "$KC" --request-timeout=20s "$@"; }
+cleanup() { rc=$?
+  on "journalctl -u rustkube.service --no-pager | tail -c 400000" >"$O/server.log" 2>&1 || true
+  on "journalctl -u rustkube-agent.service -u rustkube-agent-rt.service --no-pager | tail -c 400000" >"$O/agent.log" 2>&1 || true
+  [ -s "$KC" ] && kc get nodes,pods,csr -A -o wide >"$O/objects.txt" 2>&1
+  rm -f "$KC"; exit $rc; }
+trap cleanup EXIT
+
+log "[0] nspawn venue, bytes $(sha256sum "$B/rustkube" | cut -c1-16)"
+env RK_NSPAWN_DNS="1.1.1.1 8.8.8.8" bash "$REPO/tools/bench-vs-k3s-baseline/venue/nspawn-setup.sh" >"$O/nspawn-setup.log" 2>&1 || true
+grep -q '^SETUP_NSPAWN_OK' "$O/nspawn-setup.log" || die "nspawn venue: $(grep -m1 VENUE_BROKEN "$O/nspawn-setup.log" || tail -n 1 "$O/nspawn-setup.log")"
+for m in rkn2 rkn3; do machinectl poweroff "$m" >/dev/null 2>&1 || true; done   # one host is the subject
+U=https://github.com/k3s-io/k3s/releases/download/${K3S_VERSION/+/%2B}
+curl -fsSLo "$W/k3s" "$U/k3s"; curl -fsSLo "$W/k3s.sums" "$U/sha256sum-amd64.txt"
+[ "$(awk '$2=="k3s"{print $1}' "$W/k3s.sums")" = "$(sha256sum "$W/k3s" | cut -c1-64)" ] || die "k3s sha (kubectl)"
+chmod 0755 "$W/k3s"
+curl -fsSLo "$W/cni.tgz" https://github.com/containernetworking/plugins/releases/download/v1.6.2/cni-plugins-linux-amd64-v1.6.2.tgz
+install -d -m 0755 "$R/opt/cni/bin"; tar -xzf "$W/cni.tgz" -C "$R/opt/cni/bin"
+install -D -m 0755 "$B/rustkube" "$R/usr/local/bin/rustkube"
+for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do ln -sfn rustkube "$R/usr/local/bin/$a"; done
+on "command -v conntrack >/dev/null || apt-get install -y -q conntrack >/dev/null 2>&1 || true
+  command -v nft >/dev/null || apt-get install -y -q nftables >/dev/null; command -v iptables-save >/dev/null || apt-get install -y -q iptables >/dev/null
+  mount --make-rshared / || true" || die "node packages"
+
+log "[1] server (disable-agent: true) via install-service, then the bootstrap token per the documented flow"
+install -d -m 0700 "$R/etc/rustkube"
+cat >"$R/etc/rustkube/config.yaml" <<EOC
+disable-agent: true
+node-name: cp-$N
+data-dir: /var/lib/rustkube
+bind-addr: 0.0.0.0:6443
+advertise-host: $IP
+EOC
+on "rustkube install-service" >"$O/install-server.log" 2>&1 || { cat "$O/install-server.log"; die "install-service (server)"; }
+srv_ready() { on "test -s /var/lib/rustkube/admin.kubeconfig && curl -sk -m 5 -o /dev/null -w '%{http_code}' $URL/readyz | grep -qx '[24]0[0-3]'"; }
+until_true 240 srv_ready || die "server readyz"
+TOK=$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n' | tr -dc 'a-z0-9'); TOK="${TOK:0:6}.$(head -c 16 /dev/urandom | od -An -tx1 | tr -d ' \n' | cut -c1-16)"
+[[ "$TOK" =~ ^[a-z0-9]{6}\.[a-z0-9]{16}$ ]] || die "token shape"
+(umask 077; echo "$TOK" >"$R/etc/rustkube/bootstrap-tokens"; echo "$TOK" >"$R/root/rk-join-token")
+echo "bootstrap-token-file: /etc/rustkube/bootstrap-tokens" >>"$R/etc/rustkube/config.yaml"
+on "systemctl restart rustkube.service" || die "restart server with the token"
+sleep 3; until_true 240 srv_ready || die "server readyz after the token restart"
+sed "s#server: https://[^ ]*#server: $URL#" "$R/var/lib/rustkube/admin.kubeconfig" >"$KC"; chmod 0600 "$KC"
+until_true 60 kc get --raw /readyz || die "admin kubeconfig from the runner"
+
+# Snapshots of everything the agent must not touch.
+voter_state() { on 'set +e; echo "pid $(systemctl show -p MainPID --value rustkube.service)"
+  echo "cfg $(sha256sum /etc/rustkube/config.yaml | cut -c1-16)"; echo "bin $(sha256sum /usr/local/bin/rustkube | cut -c1-16)"
+  echo "unit $(test -f /etc/systemd/system/rustkube.service && sha256sum /etc/systemd/system/rustkube.service | cut -c1-16)"' 2>/dev/null; }
+voter_paths() { on 'set +e; find /run/rustkube -printf "%p %y %i %m\n" 2>/dev/null | LC_ALL=C sort; find /sys/fs/cgroup/rustkube -type d 2>/dev/null | LC_ALL=C sort
+  for f in $(find /sys/fs/cgroup/rustkube -name cgroup.procs 2>/dev/null | LC_ALL=C sort); do echo "$f $(tr "\n" , <"$f")"; done' 2>/dev/null; }
+voter_paths >"$W/voter-paths.before"; voter_state >"$W/voter-state.before"
+cp "$W/voter-paths.before" "$O/voter-paths.before.txt"
+
+set +e   # every check below records its own CASE line
+agent_env() { install -d -m 0755 "$R/etc/rustkube/agent" && printf 'RUSTKUBE_AGENT_ARGS="--node-ip %s"\n' "$IP" >"$R/etc/rustkube/agent/agent.env"; }
+install_agent() { # <log> : the real install path; --no-start only to put --node-ip in agent.env first
+  on "rustkube install-service --agent --server $URL --ca-cert /var/lib/rustkube/pki/ca.crt --token-file /root/rk-join-token --node-name $WN --no-start" >"$1" 2>&1 \
+    && agent_env && on "systemctl start rustkube-agent-rt.service rustkube-agent.service" >>"$1" 2>&1; }
+node_ready() { [ "$(kc get node "$WN" -o 'jsonpath={.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" = True ]; }
+approve_serving() { kc get csr -o jsonpath='{range .items[*]}{.metadata.name} {.spec.signerName} {.spec.username} {.status.conditions[*].type}{"\n"}{end}' 2>/dev/null \
+  | awk -v u="system:node:$WN" '$2=="kubernetes.io/kubelet-serving" && $3==u && NF==3 {print $1}' | while read -r c; do kc certificate approve "$c" >/dev/null 2>&1; echo "$c"; done; }
+pod_running() { [ "$(kc get pod -n default "$1" -o 'jsonpath={.status.phase}' 2>/dev/null)" = Running ]; }
+logs_ok() { kc logs -n default dr-a 2>/dev/null | grep -qx 'hello-dr'; }
+exec_ok() { [ "$(kc exec -n default dr-a -- cat /proc/1/comm 2>/dev/null)" = sleep ]; }
+hostport_ok() { [ "$(curl -s -m 5 "http://$IP:31090/" 2>/dev/null)" = dr-hp ]; }
+
+log "[2a] r3 case: a nested agent --data-dir (inside the server's) is refused at install"
+nest_out=""; for d in /var/lib/rustkube/agent /var/lib/rustkube; do
+  on "T=\$(mktemp -d); rustkube install-service --agent --server $URL --ca-cert /var/lib/rustkube/pki/ca.crt --token-file /root/rk-join-token --node-name $WN --data-dir $d --unit-dir \$T --no-start >/dev/null 2>&1; rc=\$?
+    echo \"$d rc=\$rc units=\$(ls \$T | wc -l)\"; rm -rf \"\${T:?}\"" >>"$W/nested.txt" 2>&1
+done; on 'rm -rf /etc/rustkube/agent' >/dev/null 2>&1
+nest_out=$(tr '\n' ' ' <"$W/nested.txt")
+grep -q ' rc=0 ' "$W/nested.txt" && case_line dual_nested_data_dir_refused FAIL "accepted: $nest_out" \
+  || case_line dual_nested_data_dir_refused PASS "refused: $nest_out"
+log "[2] case 1: install-service --agent next to the voter"
+AGENT_OK=0
+if install_agent "$O/install-agent.log" && until_true 240 node_ready; then
+  kc apply -f - >/dev/null 2>&1 <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: dr-a, namespace: default}
+spec:
+  nodeSelector: {kubernetes.io/hostname: $WN}
+  terminationGracePeriodSeconds: 2
+  containers: [{name: c, image: "$BUSY", command: ["sh", "-c", "echo hello-dr; exec sleep 1000000"]}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: dr-hp, namespace: default}
+spec:
+  nodeSelector: {kubernetes.io/hostname: $WN}
+  terminationGracePeriodSeconds: 2
+  containers: [{name: c, image: "$BUSY", command: ["sh", "-c", "mkdir -p /www && echo dr-hp > /www/index.html && exec httpd -f -p 8080 -h /www"], ports: [{containerPort: 8080, hostPort: 31090}]}]
+EOF
+  until_true 240 pod_running dr-a; until_true 120 pod_running dr-hp
+  for _ in $(seq 1 60); do approve_serving >>"$O/approved-csrs.txt"; logs_ok && exec_ok && break; sleep 2; done
+  UID_A=$(kc get pod -n default dr-a -o 'jsonpath={.metadata.uid}' 2>/dev/null)
+  if logs_ok && exec_ok; then AGENT_OK=1; case_line dual_agent_joins_logs_exec PASS "Node $WN Ready via install-service --agent; logs + exec on dr-a after serving CSR approval ($(wc -l <"$O/approved-csrs.txt") approved)"
+  else case_line dual_agent_joins_logs_exec FAIL "Node Ready, pods $(kc get pods -n default --no-headers 2>&1 | awk '{print $1":"$3}' | tr '\n' ' '); logs_ok=$(logs_ok && echo y || echo n) exec_ok=$(exec_ok && echo y || echo n)"; fi
+else case_line dual_agent_joins_logs_exec FAIL "agent did not join: $(tr '\n' ' ' <"$O/install-agent.log" | cut -c1-400); node: $(kc get node "$WN" --no-headers 2>&1 | head -1)"; fi
+cp "$O/install-agent.log" "$O/install-agent-1.log" 2>/dev/null
+
+log "[3] cases 2 + 3: token exposure, file modes, voter paths"
+if [ "$AGENT_OK" = 1 ] || on "test -e /etc/systemd/system/rustkube-agent.service" >/dev/null 2>&1; then
+  hits=$(on "set +e; T=\$(cat /root/rk-join-token)
+    for f in /etc/systemd/system/rustkube*.service /etc/systemd/system/rustkube*.service.d/*; do [ -f \"\$f\" ] && grep -qF \"\$T\" \"\$f\" && echo \"unit:\$f\"; done
+    systemctl show rustkube-agent.service rustkube-agent-rt.service rustkube.service 2>/dev/null | grep -qF \"\$T\" && echo systemctl-show
+    for p in /proc/[0-9]*; do tr '\\0' ' ' <\$p/cmdline 2>/dev/null | grep -qF \"\$T\" && echo \"cmdline:\${p#/proc/}:\$(cat \$p/comm)\"; done
+    grep -qF \"\$T\" /etc/rustkube/agent/bootstrap-kubeconfig 2>/dev/null && echo kubeconfig-body
+    grep -qF \"\${T#*.}\" /etc/rustkube/agent/bootstrap-kubeconfig 2>/dev/null && echo kubeconfig-secret-half
+    true")
+  [ -z "$hits" ] && case_line dual_token_not_exposed PASS "token absent from units, systemctl show, every /proc/*/cmdline and the bootstrap kubeconfig body" \
+    || case_line dual_token_not_exposed FAIL "token found: $(echo "$hits" | tr '\n' ' ')"
+  modes=$(on "stat -c '%n %a' /etc/rustkube/agent/join-token /etc/rustkube/agent/bootstrap-kubeconfig /etc/rustkube/agent/cluster-ca.crt 2>&1" | tr '\n' ' ')
+  [[ "$modes" == *"join-token 600 "*"bootstrap-kubeconfig 600 "*"cluster-ca.crt 644 "* ]] && case_line dual_agent_file_modes PASS "$modes" \
+    || case_line dual_agent_file_modes FAIL "$modes"
+else case_line dual_token_not_exposed FAIL "no agent install to inspect"; case_line dual_agent_file_modes FAIL "no agent install to inspect"; fi
+voter_paths >"$W/voter-paths.after"; cp "$W/voter-paths.after" "$O/voter-paths.after.txt"
+agent_where=$(on 'set +e; echo "sock=$(test -S /run/rustkube-agent/rt.sock && echo /run/rustkube-agent/rt.sock || ls /run/rustkube*/rt.sock 2>/dev/null | tr "\n" ,)"
+  echo "podcg=$(find /sys/fs/cgroup/rustkube-agent -mindepth 1 -type d 2>/dev/null | wc -l)"' | tr '\n' ' ')
+if [ "$AGENT_OK" = 1 ] && cmp -s "$W/voter-paths.before" "$W/voter-paths.after" && [[ "$agent_where" == "sock=/run/rustkube-agent/rt.sock podcg="[1-9]* ]]; then
+  case_line dual_voter_run_cgroup_untouched PASS "voter /run/rustkube + /sys/fs/cgroup/rustkube listing ($(wc -l <"$W/voter-paths.before") lines) unchanged; agent: $agent_where"
+else case_line dual_voter_run_cgroup_untouched FAIL "agent_ok=$AGENT_OK; agent: $agent_where; diff: $(diff "$W/voter-paths.before" "$W/voter-paths.after" | grep '^[<>]' | head -6 | tr '\n' ' ')"; fi
+
+agent_state() { on 'set +e; echo "agent $(systemctl show -p MainPID --value rustkube-agent.service) rt $(systemctl show -p MainPID --value rustkube-agent-rt.service)"
+  echo "pods $(for f in $(find /sys/fs/cgroup/rustkube-agent -name cgroup.procs 2>/dev/null | LC_ALL=C sort); do cat "$f"; done | LC_ALL=C sort -n | tr "\n" ,)"
+  echo "nft $(nft list tables 2>/dev/null | grep rustkube | LC_ALL=C sort | tr "\n" ,)"
+  echo "etc $(cd /etc/rustkube/agent 2>/dev/null && find . -type f | LC_ALL=C sort | xargs -r sha256sum | sha256sum | cut -c1-16)"' 2>/dev/null; }
+
+log "[3b] r3 case: restarting the agent rt unit keeps the pods running"
+if [ "$AGENT_OK" = 1 ]; then
+  until_true 120 hostport_ok
+  rc0=$(kc get pod -n default dr-a -o 'jsonpath={.status.containerStatuses[0].restartCount}' 2>/dev/null)
+  pp0=$(on 'for f in $(find /sys/fs/cgroup/rustkube-agent -mindepth 2 -name cgroup.procs 2>/dev/null | LC_ALL=C sort); do cat "$f"; done | LC_ALL=C sort -n | tr "\n" ,')
+  on "systemctl restart rustkube-agent-rt.service" >/dev/null 2>&1; sleep 15
+  pp1=$(on 'for f in $(find /sys/fs/cgroup/rustkube-agent -mindepth 2 -name cgroup.procs 2>/dev/null | LC_ALL=C sort); do cat "$f"; done | LC_ALL=C sort -n | tr "\n" ,')
+  until_true 60 node_ready; rc1=$(kc get pod -n default dr-a -o 'jsonpath={.status.containerStatuses[0].restartCount}' 2>/dev/null)
+  hp=$(hostport_ok && echo hostport-ok || echo hostport-DOWN)
+  pids_kept=$(python3 -I -c 'import sys; a=set(sys.argv[1].strip(",").split(",")); b=set(sys.argv[2].strip(",").split(",")); print(len(a & b), len(a))' "$pp0" "$pp1")
+  [ "$rc0" = "$rc1" ] && [ "$hp" = hostport-ok ] && [ "${pids_kept% *}" -ge 2 ] && pod_running dr-a \
+    && case_line dual_agent_rt_restart_keeps_pods PASS "dr-a restartCount $rc0 -> $rc1, pod-cgroup pids kept $pids_kept, $hp" \
+    || case_line dual_agent_rt_restart_keeps_pods FAIL "dr-a restartCount $rc0 -> $rc1, pod-cgroup pids kept $pids_kept (of before), $hp"
+  until_true 120 pod_running dr-a; until_true 120 hostport_ok
+else case_line dual_agent_rt_restart_keeps_pods FAIL "no working agent (case 1)"; fi
+
+log "[4] case 4a + 5a: uninstall --role agent --keep-data, then reinstall the agent"
+if [ "$AGENT_OK" = 1 ]; then
+  voter_state >"$W/vs.4a.before"
+  on "rustkube uninstall --role agent --keep-data -o json" >"$O/uninstall-role-agent.json" 2>&1; urc=$?
+  voter_state >"$W/vs.4a.after"; gone=$(on 'set +e; ls /etc/systemd/system/rustkube-agent*.service 2>/dev/null | wc -l; pgrep -c -f "^/usr/local/bin/rustkube (agent|__anchor --socket rustkube-agent-rt)" || true' | tr '\n' ' ')
+  if [ "$urc" = 0 ] && cmp -s "$W/vs.4a.before" "$W/vs.4a.after" && [ "$gone" = "0 0 " ] && kc get --raw /readyz >/dev/null 2>&1; then
+    case_line dual_uninstall_role_agent PASS "rc=0; agent units + processes gone; voter unchanged ($(tr '\n' ' ' <"$W/vs.4a.after")); readyz ok"
+  else case_line dual_uninstall_role_agent FAIL "rc=$urc agent-left(units procs)=$gone voter before/after: $(tr '\n' ' ' <"$W/vs.4a.before") / $(tr '\n' ' ' <"$W/vs.4a.after")"; fi
+  if install_agent "$O/install-agent-2.log" && until_true 240 node_ready && until_true 240 pod_running dr-a \
+     && [ "$(kc get pod -n default dr-a -o 'jsonpath={.metadata.uid}')" = "$UID_A" ] && until_true 60 logs_ok; then
+    case_line dual_reinstall_agent PASS "install-service --agent with the server present: Node Ready, dr-a (same uid) Running, logs ok"
+  else case_line dual_reinstall_agent FAIL "$(tr '\n' ' ' <"$O/install-agent-2.log" | cut -c1-300); node: $(kc get node "$WN" --no-headers 2>&1 | head -1)"; fi
+else case_line dual_uninstall_role_agent FAIL "no working agent (case 1)"; case_line dual_reinstall_agent FAIL "no working agent (case 1)"; fi
+
+log "[5] case 4b + 5b: uninstall --role server --keep-data, then reinstall the server"
+if [ "$AGENT_OK" = 1 ]; then
+  until_true 120 hostport_ok
+  agent_state >"$W/as.4b.before"
+  on "rustkube uninstall --role server --keep-data -o json" >"$O/uninstall-role-server.json" 2>&1; urc=$?
+  sleep 10   # the agent loses its API: it must keep its pods, network and files
+  agent_state >"$W/as.4b.after"
+  sgone=$(on 'set +e; test -e /etc/systemd/system/rustkube.service && echo unit; systemctl is-active -q rustkube.service && echo active; test -d /var/lib/rustkube && echo data-kept; test -f /etc/rustkube/config.yaml && echo cfg-kept; test -x /usr/local/bin/rustkube && echo bin' | tr '\n' ' ')
+  hp=$(hostport_ok && echo hostport-ok || echo hostport-DOWN)
+  if [ "$urc" = 0 ] && cmp -s "$W/as.4b.before" "$W/as.4b.after" && [ "$sgone" = "data-kept cfg-kept bin " ] && [ "$hp" = hostport-ok ]; then
+    case_line dual_uninstall_role_server PASS "rc=0; server unit gone, data/config/binary kept; agent unchanged ($(tr '\n' ' ' <"$W/as.4b.after" | cut -c1-300)); $hp"
+  else case_line dual_uninstall_role_server FAIL "rc=$urc server-side: $sgone; $hp; agent before/after: $(tr '\n' ' ' <"$W/as.4b.before" | cut -c1-250) / $(tr '\n' ' ' <"$W/as.4b.after" | cut -c1-250)"; fi
+  if on "rustkube install-service" >"$O/install-server-2.log" 2>&1 && until_true 240 srv_ready && until_true 120 node_ready && pod_running dr-a \
+     && [ "$(kc get pod -n default dr-a -o 'jsonpath={.metadata.uid}')" = "$UID_A" ] && until_true 60 logs_ok; then
+    case_line dual_reinstall_server PASS "install-service with the agent present: readyz, Node $WN Ready, dr-a (same uid) Running, logs ok"
+  else case_line dual_reinstall_server FAIL "$(tr '\n' ' ' <"$O/install-server-2.log" | cut -c1-300); node: $(kc get node "$WN" --no-headers 2>&1 | head -1)"; fi
+else case_line dual_uninstall_role_server FAIL "no working agent (case 1)"; case_line dual_reinstall_server FAIL "no working agent (case 1)"; fi
+
+log "[6] case 6: plain uninstall --keep-data on a dual-role host = --role all (rc17 contract, coordinator correction 2026-12-14)"
+POD_IPS=$(kc get pods -A -o jsonpath='{range .items[*]}{.status.podIP}{"\n"}{end}' 2>/dev/null | grep -v '^$' | tr '\n' ' ')
+left_state() { on 'set +e; echo "units=$(ls /etc/systemd/system/ | grep -c "^rustkube")" "procs=$(pgrep -c -x rustkube || true)" "nft=$(nft list tables 2>/dev/null | grep -c rustkube)"
+  echo "kept: $(test -d /var/lib/rustkube && echo server-data) $(test -d /var/lib/rustkube-agent && echo agent-data) $(test -f /etc/rustkube/config.yaml && echo cfg) $(test -d /etc/rustkube/agent && echo agent-etc)"' | tr '\n' ' '; }
+CLEAN="units=0 procs=0 nft=0 kept: server-data agent-data cfg agent-etc"
+on "rustkube uninstall --keep-data -o json" >"$O/uninstall-plain.json" 2>&1; prc=$?
+left=$(left_state)
+if [ "$prc" = 0 ] && [[ "$left" == "$CLEAN"* ]]; then case_line dual_plain_uninstall_removes_both PASS "rc=0; $left"
+else case_line dual_plain_uninstall_removes_both FAIL "rc=$prc; $left; $(tail -c 300 "$O/uninstall-plain.json" | tr '\n' ' ')"; fi
+# The explicit rollback command on a dual-role host: reinstall both roles from the kept data, then --role all.
+if [[ "$left" == "$CLEAN"* ]]; then
+  on "rustkube install-service" >"$O/install-server-3.log" 2>&1 && until_true 240 srv_ready && install_agent "$O/install-agent-3.log" && until_true 240 node_ready && until_true 240 pod_running dr-a \
+    || note "reinstall of both roles from kept data before --role all: incomplete ($(tail -c 200 "$O/install-agent-3.log" 2>/dev/null | tr '\n' ' '))"
+fi
+on "rustkube uninstall --role all --keep-data -o json" >"$O/uninstall-role-all.json" 2>&1; arc=$?
+left=$(left_state)
+if [ "$arc" = 0 ] && [[ "$left" == "$CLEAN"* ]]; then case_line dual_role_all_keep_data PASS "rc=0; $left"
+else case_line dual_role_all_keep_data FAIL "rc=$arc; $left; $(tail -c 300 "$O/uninstall-role-all.json" | tr '\n' ' ')"; fi
+reboot_node() {
+  machinectl poweroff "$N" >/dev/null 2>&1 || true
+  for _ in $(seq 1 90); do machinectl show "$N" >/dev/null 2>&1 || break; sleep 1; done
+  machinectl show "$N" >/dev/null 2>&1 && return 1
+  machinectl start "$N" || return 1
+  for _ in $(seq 1 90); do ssh -o BatchMode=yes -o ConnectTimeout=3 "$N" true 2>/dev/null && break; sleep 2; done
+  on 'grep -qw cpu /sys/fs/cgroup/cgroup.subtree_control; mount --make-rshared / || true'; }
+if reboot_node; then
+  ev=$(on "set +e; echo nft=\$(nft list tables 2>/dev/null | grep -c rustkube) units=\$(ls /etc/systemd/system/ | grep -c '^rustkube') procs=\$(pgrep -c -x rustkube || true) veth=\$(ip -o link show type veth | grep -vc ': host0@' || true)
+    n=0; for ip in $POD_IPS; do conntrack -L -p udp 2>/dev/null | grep -q \"=\$ip \" && n=\$((n + 1)); done; echo ctpod=\$n up=\$(cut -d. -f1 /proc/uptime)s" | tr '\n' ' ')
+  [[ "$ev" == "nft=0 units=0 procs=0 veth=0 ctpod=0 "* ]] && case_line dual_reboot_clean PASS "after reboot: $ev" || case_line dual_reboot_clean FAIL "after reboot: $ev"
+else case_line dual_reboot_clean FAIL "reboot of $N failed"; fi
+note "case 7 (NodeIdentityAlreadyClaimed for an imported Node) is F-326 (owner 6da957c2), not exercised here: $WN is a new node name"
+log "done: $(grep -c ' PASS ' "$O/cases.txt") PASS, $(grep -c ' FAIL ' "$O/cases.txt") FAIL"
+exit 0
