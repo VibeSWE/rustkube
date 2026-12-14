@@ -498,6 +498,10 @@ async fn rc17_fb01_client_signer_keeps_subject_sans_lifetime_and_skips_denied() 
     h.shutdown().await.unwrap();
 }
 
+/// A policy case: name, matched resource, validations, expected
+/// `typeChecking`.
+type PolicyCase<'a> = (&'a str, (&'a str, &'a str, &'a str), Value, Value);
+
 /// `apps/v1` `deployments`.
 const DEPLOYMENTS: (&str, &str, &str) = ("apps", "v1", "deployments");
 
@@ -592,7 +596,7 @@ async fn rc17_fb03a_vap_status_publishes_type_checking_per_generation() {
     let widget = "rc17.example.com/v1, Kind=Widget: ERROR: <input>:1:18: found no matching \
         overload for '_>_' applied to '(int, string)'\n | object.spec.size > 'x'\n | \
         .................^\n";
-    let cases: Vec<(&str, (&str, &str, &str), Value, Value)> = vec![
+    let cases: Vec<PolicyCase<'_>> = vec![
         (
             "rc17-valid",
             DEPLOYMENTS,

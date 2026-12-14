@@ -284,6 +284,7 @@ mod tests {
         assert_eq!(s.conditions, valid.status.conditions);
 
         let s = status_to_write(&checked(1, 0, CONFUSED), Some(r)).unwrap();
+        let confused = s.type_checking.clone();
         assert_eq!(
             result(&s),
             Some(vec![(
@@ -299,7 +300,7 @@ mod tests {
         assert_eq!((s.observed_generation, result(&s)), (2, Some(vec![])));
 
         let mut done = checked(2, 2, CONFUSED);
-        done.status.type_checking = s.type_checking;
+        done.status.type_checking = confused;
         assert_eq!(status_to_write(&done, Some(r)), None);
     }
 

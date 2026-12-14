@@ -233,7 +233,9 @@ pub(crate) fn celgo_assignable(a: &CelType, b: &CelType) -> bool {
     match (a, b) {
         (CelType::Dyn | CelType::IntOrString, _)
         | (_, CelType::Dyn | CelType::IntOrString)
-        | (CelType::Null, CelType::Null) => true,
+        | (CelType::Null, CelType::Null)
+        | (CelType::String { .. }, CelType::String { .. })
+        | (CelType::Bytes { .. }, CelType::Bytes { .. }) => true,
         (CelType::Null, other) | (other, CelType::Null) => matches!(
             other,
             CelType::Object(_)
@@ -244,8 +246,6 @@ pub(crate) fn celgo_assignable(a: &CelType, b: &CelType) -> bool {
                 | CelType::Url
                 | CelType::Format
         ),
-        (CelType::String { .. }, CelType::String { .. })
-        | (CelType::Bytes { .. }, CelType::Bytes { .. }) => true,
         (CelType::Optional(x), CelType::Optional(y)) => celgo_assignable(x, y),
         (CelType::List(x), CelType::List(y)) => celgo_assignable(&x.elem, &y.elem),
         (CelType::Map(x), CelType::Map(y)) => {
