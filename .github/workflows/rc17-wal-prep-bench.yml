@@ -32,7 +32,7 @@ jobs:
           mkdir -p benchdir
           for i in 1 2 3; do
             RK_WAL_BENCH=1 RK_WAL_DIR="$PWD/benchdir" cargo +1.100.1 test --locked --release -p rk-wal \
-              --test suite prep_bench -- --nocapture --test-threads=1 2>&1 | grep -E '^PREP_BENCH|test result'
+              --test suite prep_bench -- --nocapture --test-threads=1 2>&1 | grep -oE 'PREP_BENCH .*|test result.*'
           done
       - name: Bench (16 MiB segments, 4 KiB records, 2 runs)
         run: |
@@ -41,5 +41,5 @@ jobs:
           for i in 1 2; do
             RK_WAL_BENCH=1 RK_WAL_DIR="$PWD/benchdir" RK_WAL_BENCH_SEG_MIB=16 RK_WAL_BENCH_REC_KIB=4 \
               RK_WAL_BENCH_ROTATIONS=6 cargo +1.100.1 test --locked --release -p rk-wal \
-              --test suite prep_bench -- --nocapture --test-threads=1 2>&1 | grep -E '^PREP_BENCH|test result'
+              --test suite prep_bench -- --nocapture --test-threads=1 2>&1 | grep -oE 'PREP_BENCH .*|test result.*'
           done
