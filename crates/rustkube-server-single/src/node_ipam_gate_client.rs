@@ -118,6 +118,11 @@ impl GateClient {
         self.gates().fail_updates = Some((name.to_owned(), n, code));
     }
 
+    /// Updates fail no longer (ends [`Self::fail_updates_of`]).
+    pub(crate) fn stop_failing_updates(&self) {
+        self.gates().fail_updates = None;
+    }
+
     /// Every update of Node `name` sent so far (failed ones included).
     pub(crate) fn updates_of(&self, name: &str) -> usize {
         self.gates().attempts.get(name).copied().unwrap_or(0)
