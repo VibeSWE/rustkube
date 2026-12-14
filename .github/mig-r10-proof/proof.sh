@@ -139,7 +139,7 @@ for m in plain skip-rejects; do
   imp "r10a_apiservicelist_kindless_item-$m" "$W/b/a-apiservicelist.json" - --format bundle "${extra[@]}"
   want6 "r10a_apiservicelist_kindless_item$sfx" "$AS/v1beta1.kindless.example.com" "APIServiceList, remote item without kind/apiVersion + local sibling ($m)"
   imp "r10a_resourceclaimlist_kindless_item-$m" "$W/b/a-resourceclaimlist.json" - --format bundle "${extra[@]}"
-  want6 "r10a_resourceclaimlist_kindless_item$sfx" /registry/resource.k8s.io/resourceclaims/demo/gpu "ResourceClaimList, item without kind/apiVersion ($m)"
+  want6 "r10a_resourceclaimlist_kindless_item$sfx" /registry/resourceclaims/demo/gpu "ResourceClaimList, item without kind/apiVersion ($m)"
   for o in local-then-remote remote-then-local; do
     imp "r10b-$o-$m" "$W/b/b-$o.json" - --format bundle "${extra[@]}"
     ok=no; [ "$IRC" = 6 ] && [ "$ISAME" = yes ] && [ "$ICREATED" = no ] && ok=yes
