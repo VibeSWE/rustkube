@@ -22,7 +22,7 @@
 //!   and never calls `Allocate` again.
 //! * **Fail closed**: a `device_manager_state` that is corrupt or of an
 //!   unknown version leaves every allocation unknown. Until each pod admitted
-//!   before the restart is gone (any of them may hold devices), no new device
+//!   before the restart is gone or confirmed to need no devices, no new device
 //!   pod is admitted, and a container of such a pod that needs devices fails
 //!   to start. Nothing is ever allocated twice.
 //!
@@ -62,6 +62,13 @@ pub use switch::{DevicePluginHost, PluginSwitch, SwitchChange};
 
 /// Checkpoint file name.
 pub const CHECKPOINT_FILE: &str = "device_manager_state";
+/// Durable plugin names survive loss of the allocation checkpoint. No device
+/// IDs or Allocate responses are recovered from this file.
+const RESOURCE_FILE: &str = "device_manager_resources";
+/// On migration from a node with no ownership record, an administrator may
+/// identify non-plugin resources with a comma-separated list. An observed
+/// plugin registration always takes precedence.
+pub const ADMIN_RESOURCES: &str = "rustkube.io/admin-extended-resources";
 /// Node event reason when the device-plugin service starts, stops or
 /// cannot start ([`PluginSwitch`]).
 pub const REASON_DEVICE_PLUGIN_SERVICE: &str = "DevicePluginService";
@@ -174,6 +181,11 @@ type PodDevices = BTreeMap<String, BTreeMap<String, Entry>>;
 #[derive(Debug, Default)]
 struct State {
     pods: BTreeMap<String, PodDevices>,
+    /// Restored device holders pending re-admission or stop confirmation.
+    /// A crash can leave these without an ordinary fit checkpoint.
+    restored: BTreeSet<String>,
+    /// An in-memory removal still needs to reach the checkpoint.
+    removal_pending: bool,
     /// Terminated pods: their devices no longer count as in use.
     inactive: BTreeSet<String>,
     /// `Some` while the checkpoint was unreadable: the pods admitted before
@@ -183,6 +195,15 @@ struct State {
     cdi_warned: BTreeSet<String>,
     /// Every resource seen, including names retained across a failed write.
     registered: BTreeSet<String>,
+    /// Legacy Node values whose source cannot be determined yet. These
+    /// are never written into the allocation checkpoint as plugin records.
+    uncertain: BTreeSet<String>,
+    /// Explicit non-plugin names on the adopted Node. These only exempt
+    /// otherwise unknown resources while allocation records are unavailable.
+    admin_resources: BTreeSet<String>,
+    /// Set at startup when the independent name inventory could not be loaded.
+    migrate_names: bool,
+    names_dirty: bool,
     /// Names that cannot back positive Node capacity until the next durable write.
     unpublished: BTreeSet<String>,
 }
@@ -190,9 +211,30 @@ struct State {
 impl State {
     fn observe(&mut self, name: &str) {
         if !self.registered.contains(name) {
+            self.uncertain.remove(name);
+            self.names_dirty = true;
             self.unpublished.insert(name.to_owned());
             self.registered.insert(name.to_owned());
         }
+    }
+
+    // Resource names cannot contain tabs or newlines. Keep ownership
+    // separate from allocations so one corrupt file cannot erase both.
+    fn save_names(&mut self, store: &CheckpointDir) -> Result<()> {
+        if self.names_dirty {
+            let mut data = String::from("v1\n");
+            for (tag, names) in [('R', &self.registered), ('Q', &self.uncertain)] {
+                for name in names {
+                    data.push(tag);
+                    data.push('\t');
+                    data.push_str(name);
+                    data.push('\n');
+                }
+            }
+            store.store_synced(RESOURCE_FILE, data.as_bytes())?;
+            self.names_dirty = false;
+        }
+        Ok(())
     }
 
     fn in_use(&self, resource: &str) -> BTreeSet<String> {
@@ -237,6 +279,28 @@ struct Wanted<'a> {
     resources: Vec<(String, usize)>,
 }
 
+fn load_names(store: &CheckpointDir) -> Option<(BTreeSet<String>, BTreeSet<String>)> {
+    let bytes = store.load(RESOURCE_FILE).ok()??;
+    let mut lines = core::str::from_utf8(&bytes).ok()?.lines();
+    if lines.next()? != "v1" {
+        return None;
+    }
+    let mut registered = BTreeSet::new();
+    let mut uncertain = BTreeSet::new();
+    for line in lines {
+        let (tag, name) = line.split_once('\t')?;
+        if !is_extended_resource_name(name) {
+            return None;
+        }
+        match tag {
+            "R" => registered.insert(name.to_owned()),
+            "Q" => uncertain.insert(name.to_owned()),
+            _ => return None,
+        };
+    }
+    Some((registered, uncertain))
+}
+
 /// Device-plugin device manager.
 pub struct DeviceManager {
     plugins: Arc<dyn DevicePlugins>,
@@ -256,12 +320,24 @@ impl DeviceManager {
         store: Arc<CheckpointDir>,
         restored: impl IntoIterator<Item = String>,
     ) -> Self {
-        let loaded = store
-            .load(CHECKPOINT_FILE)
-            .and_then(|raw| raw.map_or_else(|| Ok(Saved::default()), |b| decode(&b)));
+        let inventory = load_names(&store);
+        let loaded = store.load(CHECKPOINT_FILE).and_then(|raw| match raw {
+            Some(raw) => decode(&raw),
+            None if inventory
+                .as_ref()
+                .is_some_and(|(names, _)| !names.is_empty()) =>
+            {
+                Err(err(
+                    ErrorKind::Volume,
+                    "missing device allocation checkpoint",
+                ))
+            }
+            None => Ok(Saved::default()),
+        });
         let mut st = State::default();
         let load_error = match loaded {
             Ok(saved) => {
+                st.restored = saved.pods.keys().cloned().collect();
                 st.pods = saved.pods;
                 st.registered = saved.registered;
                 None
@@ -272,6 +348,17 @@ impl DeviceManager {
                 Some(e.to_string())
             }
         };
+        if let Some((names, uncertain)) = inventory {
+            st.names_dirty = !st.registered.is_subset(&names);
+            for name in names {
+                if st.registered.insert(name.clone()) {
+                    st.unpublished.insert(name);
+                }
+            }
+            st.uncertain = uncertain.difference(&st.registered).cloned().collect();
+        } else {
+            st.migrate_names = true;
+        }
         Self {
             plugins,
             store,
@@ -279,6 +366,48 @@ impl DeviceManager {
             admit: tokio::sync::Mutex::new(()),
             load_error,
         }
+    }
+
+    /// Called on the adopted Node before the pod informer can start workers.
+    /// A legacy positive value alone cannot establish ownership. Quarantine
+    /// it across restarts until the plugin registers or an administrator
+    /// identifies it. Never override a durable device name this way.
+    pub(crate) fn adopt_node_resources(&self, node: &v1::Node) {
+        let mut st = self.lock();
+        if st.migrate_names {
+            for (name, value) in node
+                .status
+                .allocatable
+                .iter()
+                .flatten()
+                .chain(node.status.capacity.iter().flatten())
+            {
+                if is_extended_resource_name(name)
+                    && !st.registered.contains(name)
+                    && value.as_milli_i64() != Some(0)
+                {
+                    st.uncertain.insert(name.clone());
+                }
+            }
+            st.migrate_names = false;
+            st.names_dirty = true;
+        }
+        st.admin_resources.clear();
+        if let Some(admin) = node
+            .metadata
+            .annotations
+            .as_ref()
+            .and_then(|a| a.get(ADMIN_RESOURCES))
+        {
+            for name in admin.split(',').map(str::trim) {
+                if is_extended_resource_name(name) && !st.registered.contains(name) {
+                    st.names_dirty |= st.uncertain.remove(name);
+                    st.admin_resources.insert(name.to_owned());
+                }
+            }
+        }
+        // On failure keep the conservative view and retry on status sync.
+        let _retry = st.save_names(&self.store).is_err();
     }
 
     /// With device plugins off: every resource this node served before
@@ -333,16 +462,15 @@ impl DeviceManager {
     /// During restart, a completed pod may still hold a checkpoint while
     /// its worker confirms the stop. Defer only if releasing those holders
     /// would make the entire request fit. Never give their IDs to a caller.
-    pub(crate) fn waiting_for_devices(
-        &self,
-        pod: &v1::Pod,
-        unreconciled: &BTreeSet<String>,
-    ) -> bool {
+    pub(crate) fn waiting_for_devices(&self, pod: &v1::Pod) -> bool {
         if pod.spec.host_users == Some(false) || !requests_extended(pod) {
             return false;
         }
         let st = self.lock();
-        if st.suspects.is_some() || st.pods.contains_key(&pod.metadata.uid) {
+        if st.restored.is_empty()
+            || st.suspects.is_some()
+            || st.pods.contains_key(&pod.metadata.uid)
+        {
             return false;
         }
         // Non-restartable init containers release their IDs for reuse.
@@ -366,7 +494,7 @@ impl DeviceManager {
                 view.healthy.iter().filter(|id| !busy.contains(*id)).count() >= peak
             };
             if !fits(st.in_use(&name)) {
-                if !fits(st.in_use_except(&name, unreconciled)) {
+                if !fits(st.in_use_except(&name, &st.restored)) {
                     return false;
                 }
                 waiting = true;
@@ -391,7 +519,14 @@ impl DeviceManager {
         let _retry = self.sync_registered().is_err();
         let (names, unpublished) = {
             let st = self.lock();
-            (st.registered.clone(), st.unpublished.clone())
+            let mut names = st.registered.clone();
+            names.extend(st.uncertain.iter().cloned());
+            let mut unpublished = st.unpublished.clone();
+            unpublished.extend(st.uncertain.iter().cloned());
+            if st.suspects.is_some() {
+                unpublished.clone_from(&names);
+            }
+            (names, unpublished)
         };
         names
             .into_iter()
@@ -408,7 +543,8 @@ impl DeviceManager {
 
     fn is_device_resource(&self, st: &State, name: &str) -> bool {
         is_extended_resource_name(name)
-            && (st.suspects.is_some()
+            && ((st.suspects.is_some() && !st.admin_resources.contains(name))
+                || st.uncertain.contains(name)
                 || st.registered.contains(name)
                 || self.plugins.resource(name).is_some()
                 || st.knows(name))
@@ -442,7 +578,8 @@ impl DeviceManager {
         for n in names {
             st.observe(&n);
         }
-        if st.unpublished.is_empty() || st.suspects.is_some() {
+        st.save_names(&self.store)?;
+        if (st.unpublished.is_empty() && !st.removal_pending) || st.suspects.is_some() {
             return Ok(());
         }
         self.persist(&mut st)
@@ -469,6 +606,21 @@ impl DeviceManager {
             .collect()
     }
 
+    /// Hold the same async guard from the pre-fit availability check through
+    /// Allocate and checkpoint commit. Ordinary pods need no plugin RPC.
+    pub(crate) async fn begin_admission<'a>(&'a self, pod: &'a v1::Pod) -> DeviceAdmission<'a> {
+        let serial = if requests_extended(pod) {
+            Some(self.admit.lock().await)
+        } else {
+            None
+        };
+        DeviceAdmission {
+            manager: self,
+            pod,
+            _serial: serial,
+        }
+    }
+
     /// Upstream `Allocate` admit handler for `pod` (already fit-checked).
     ///
     /// # Errors
@@ -476,12 +628,23 @@ impl DeviceManager {
     /// allocated; [`DeviceAdmitError::Persist`] when the checkpoint write
     /// failed (nothing recorded).
     pub async fn allocate_pod(&self, pod: &v1::Pod) -> std::result::Result<(), DeviceAdmitError> {
+        self.begin_admission(pod).await.allocate().await
+    }
+
+    async fn allocate_serialized(
+        &self,
+        pod: &v1::Pod,
+    ) -> std::result::Result<(), DeviceAdmitError> {
         let uid = pod.metadata.uid.as_str();
-        let _serial = self.admit.lock().await;
         let _retried_later = self.sync_registered().is_err();
         let wanted = {
             let mut st = self.lock();
-            if !requests_extended(pod) {
+            // A restored pod with only administrator resources cannot be
+            // holding a device. Include init containers, and let a known
+            // or returning plugin override an administrator declaration.
+            if st.suspects.is_some()
+                && extended_limits(pod).all(|(name, _)| !self.is_device_resource(&st, name))
+            {
                 self.reopen_if(st.forget_suspect(uid), &mut st);
             }
             self.wanted(&st, pod)
@@ -658,15 +821,16 @@ impl DeviceManager {
     fn reopen_if(&self, reopened: bool, st: &mut State) {
         if reopened {
             st.pods.clear();
-            // Best effort: a failed write leaves the unreadable file, so a
-            // restart closes admission again (safe).
+            st.removal_pending = true;
             let _stale = self.persist(st).is_err();
         }
     }
 
     fn persist(&self, st: &mut State) -> Result<()> {
+        st.save_names(&self.store)?;
         self.store
             .store_synced(CHECKPOINT_FILE, encode(&st.pods, &st.registered).as_bytes())?;
+        st.removal_pending = false;
         st.unpublished.clear();
         Ok(())
     }
@@ -675,6 +839,7 @@ impl DeviceManager {
     /// pods (upstream counts only active pods). Kept until [`Self::remove_pod`].
     pub fn deactivate(&self, uid: &str) {
         let mut st = self.lock();
+        st.restored.remove(uid);
         st.inactive.insert(uid.to_owned());
         let reopened = st.forget_suspect(uid);
         self.reopen_if(reopened, &mut st);
@@ -684,7 +849,7 @@ impl DeviceManager {
     ///
     /// # Errors
     /// The checkpoint write failed; the allocation is still forgotten in
-    /// memory (a stale record only over-reserves until the next write).
+    /// memory, but even an otherwise empty retry must flush it.
     pub fn remove_pod(&self, uid: &str) -> Result<()> {
         self.retain_where(|u| u != uid)
     }
@@ -701,6 +866,7 @@ impl DeviceManager {
         let mut st = self.lock();
         let before = st.pods.len();
         st.pods.retain(|u, _| keep(u));
+        st.restored.retain(|u| keep(u));
         st.inactive.retain(|u| keep(u));
         let gone: Vec<String> = st
             .suspects
@@ -716,10 +882,27 @@ impl DeviceManager {
         if reopened {
             st.pods.clear();
         }
-        if st.pods.len() == before && !reopened {
+        st.removal_pending |= st.pods.len() != before || reopened;
+        if !st.removal_pending {
             return Ok(());
         }
         self.persist(&mut st)
+    }
+}
+
+/// A device admission is scoped to one pod. Dropping it releases the
+/// serialization guard even if the worker is cancelled in a plugin call.
+pub(crate) struct DeviceAdmission<'a> {
+    manager: &'a DeviceManager,
+    pod: &'a v1::Pod,
+    _serial: Option<tokio::sync::MutexGuard<'a, ()>>,
+}
+
+impl DeviceAdmission<'_> {
+    pub(crate) async fn allocate(self) -> std::result::Result<(), DeviceAdmitError> {
+        self.manager.allocate_serialized(self.pod).await?;
+        self.manager.lock().restored.remove(&self.pod.metadata.uid);
+        Ok(())
     }
 }
 
