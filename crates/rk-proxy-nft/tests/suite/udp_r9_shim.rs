@@ -17,25 +17,9 @@ pub(crate) const NODE6: &str = "2001:db8::10";
 /// The least time between two cleanups.
 pub(crate) const SPACING: Duration = UDP_RECONCILE_MIN_INTERVAL;
 
-/// A cleaner for one scenario; [`NODE`] and [`NODE6`] are local.
+/// A cleaner for one scenario.
 pub(crate) fn cleaner() -> FakeConntrackCleaner {
-    let cleaner = FakeConntrackCleaner::new();
-    set_local(&cleaner, &[NODE, NODE6]);
-    cleaner
-}
-
-/// Makes exactly `addrs` the host's local addresses.
-pub(crate) fn set_local(cleaner: &FakeConntrackCleaner, addrs: &[&str]) {
-    cleaner.set_local_addrs(addrs.iter().filter_map(|a| a.parse().ok()).collect());
-}
-
-/// Makes the next local route snapshot fail.
-pub(crate) fn fail_next_local_routes(cleaner: &FakeConntrackCleaner) {
-    cleaner.inject_local_routes_error(NftError::new(
-        NftErrorKind::Io,
-        "RTM_GETROUTE",
-        "injected route dump failure",
-    ));
+    FakeConntrackCleaner::new()
 }
 
 /// Makes the next cleanup dump fail.
