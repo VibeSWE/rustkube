@@ -110,6 +110,10 @@ pub struct ContainerView {
     /// the runtime no longer holds, or kept for the same container adopted
     /// with no older incarnation — rendered verbatim.
     pub last_state_carried: Option<v1::ContainerStateTerminated>,
+    /// F-330: `current` is a lost running attempt whose restart the
+    /// published `restartCount` already counted (upstream
+    /// `kubelet_pods.go:2660-2676`): reported as `attempt + 1`.
+    pub restart_counted: bool,
     /// The pod's runtime handler binds read-only mounts recursively
     /// ([`crate::runtime::PodRuntime::supports_recursive_read_only_for_handler`]):
     /// resolves `volumeMounts[].recursiveReadOnly` of the status
@@ -667,7 +671,8 @@ fn container_status_inner(
     match &v.current {
         None => return missing_container_status(st, v, default_waiting, regular_init, prev),
         Some(c) => {
-            st.restart_count = i32::try_from(c.attempt).unwrap_or(i32::MAX);
+            let attempt = c.attempt.saturating_add(u32::from(v.restart_counted));
+            st.restart_count = i32::try_from(attempt).unwrap_or(i32::MAX);
             st.container_id = format!("{CONTAINER_ID_PREFIX}{}", c.id);
             match c.state {
                 ContainerRunState::Running => {
@@ -2180,9 +2185,9 @@ impl<C: RkClient> StatusManager<C> {
     /// R3-7: records the foreign conditions of an authoritative read of
     /// `uid` (live GET or write response) and reconciles the local status
     /// with them: its foreign conditions are replaced (removals included)
-    /// and `ContainersReady` / `Ready` re-derived from its own container
-    /// readiness — never rolling a newer container state back. A changed
-    /// kubelet-owned condition is a new version.
+    /// and `Ready` re-evaluated against the readiness gates
+    /// ([`reevaluate_ready_gates`]) — never rolling a newer container state
+    /// back. A changed kubelet-owned condition is a new version.
     fn adopt_foreign(&self, uid: &str, api: &v1::PodStatus, rv: &str) {
         let foreign: Vec<v1::PodCondition> = api
             .conditions
@@ -2201,20 +2206,10 @@ impl<C: RkClient> StatusManager<C> {
             next.conditions
                 .retain(|c| kubelet_owned_condition(&c.type_));
             next.conditions.extend(foreign.iter().cloned());
-            if !is_terminal_phase(&next.phase)
-                && next.conditions.iter().any(|c| c.type_ == "ContainersReady")
-            {
-                for mut c in readiness_conditions(&e.pod, &next, &foreign) {
-                    if let Some(o) = next.conditions.iter_mut().find(|o| o.type_ == c.type_) {
-                        c.last_transition_time = if o.status == c.status {
-                            o.last_transition_time
-                        } else {
-                            now
-                        };
-                        *o = c;
-                    }
-                }
-            }
+            // As the live merge does for what it writes: `Ready` of ready
+            // containers follows the readiness gates (a missing one is
+            // unsatisfied); container readiness itself stays local.
+            reevaluate_ready_gates(&e.pod.spec, &mut next, now);
             let owned_changed = !status_by_kubelet_equal(&next, &e.status, true);
             if owned_changed || next.conditions != e.status.conditions {
                 e.status = next;

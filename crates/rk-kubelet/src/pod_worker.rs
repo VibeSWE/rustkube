@@ -88,6 +88,16 @@ pub(crate) const FINISHED_TOMBSTONES: usize = 1024;
 
 /// Event reason of a device-plugin warning (F-300).
 const REASON_DEVICE_PLUGIN: &str = "DevicePluginWarning";
+/// What one pass of [`Worker::finish_cleanup`] left to do.
+enum FinishStep {
+    /// Everything local is done.
+    Ready,
+    /// Waiting for the final outcome to become durable or delivered.
+    Poll,
+    /// A step failed: retried with back-off.
+    Backoff,
+}
+
 /// F-330 r4 (R3-2, R3-9): per-pod record section ([`crate::prior_checkpoint`])
 /// holding the pod's final outcome: `<owns DisruptionTarget 0|1>\t<escaped
 /// PodStatus JSON>` — the terminal status with every container's
@@ -340,6 +350,11 @@ struct Prior {
     /// corrupt: its last attempt may have completed, so it is not run again
     /// unless `restartPolicy: Always` ([`crate::prior_checkpoint`]).
     held: bool,
+    /// F-330: rebuilt from this kubelet's report of a missing running
+    /// container, whose `restartCount` already counted the restart (upstream
+    /// `kubelet_pods.go:2660-2676`): reported as `attempt + 1` until the
+    /// replacement starts. Never persisted (nor are `from_status` priors).
+    counted: bool,
 }
 
 /// F-340: the `lastState.terminated` published for container `name` while
@@ -4724,6 +4739,7 @@ impl<E: KubeletEnv> Worker<E> {
                         published: None,
                         from_status: false,
                         held: false,
+                        counted: false,
                     },
                 );
             }
@@ -4795,6 +4811,7 @@ impl<E: KubeletEnv> Worker<E> {
                     published: None,
                     from_status: r.held,
                     held: r.held,
+                    counted: false,
                 },
             );
         }
@@ -4850,9 +4867,27 @@ impl<E: KubeletEnv> Worker<E> {
             .iter()
             .chain(&pod.status.container_statuses)
             .chain(&pod.status.ephemeral_container_statuses);
+        // F-330 (upstream `kubelet_pods.go:2763-2775`): once a regular
+        // container was created, a regular init container the runtime lost
+        // is inferred completed by the status builder, never a lost
+        // (`255` / `Unknown`) failed initialization.
+        let app_created = pod
+            .spec
+            .containers
+            .iter()
+            .any(|c| groups.get(&c.name).is_some_and(|g| g.current.is_some()));
+        let inferred_complete = |name: &str| {
+            app_created
+                && pod
+                    .spec
+                    .init_containers
+                    .iter()
+                    .any(|c| c.name == name && !crate::status::is_sidecar(c))
+        };
         for ps in published {
             let name = &ps.name;
             if groups.get(name).is_some_and(|g| g.current.is_some())
+                || inferred_complete(name)
                 || self.st.prior.contains_key(name)
                 || !self.st.prior_checked.insert(name.clone())
                 || (find_spec(&pod, name).is_none() && ephemeral_field_path(&pod, name).is_none())
@@ -4884,7 +4919,19 @@ impl<E: KubeletEnv> Worker<E> {
             } else {
                 continue;
             };
-            let rc = u32::try_from(ps.restart_count).unwrap_or(0);
+            // F-330: a running container reported missing (upstream
+            // `kubelet_pods.go:2660-2676`, this kubelet's own corrected
+            // status) already had its restart counted (`restartCount += 1`
+            // unless deleting): the lost attempt is `restartCount - 1`.
+            let counted = ps.state.terminated.is_none()
+                && pod.metadata.deletion_timestamp.is_none()
+                && ps.last_state.terminated.as_deref().is_some_and(|t| {
+                    t.reason == crate::status::REASON_STATUS_UNKNOWN
+                        && t.message == crate::status::MESSAGE_MISSING_WAS_RUNNING
+                });
+            let rc = u32::try_from(ps.restart_count)
+                .unwrap_or(0)
+                .saturating_sub(u32::from(counted));
             let next = self.first_attempt(name).await.max(rc.saturating_add(1));
             let id = ps
                 .container_id
@@ -4908,6 +4955,7 @@ impl<E: KubeletEnv> Worker<E> {
                     published: verbatim,
                     from_status: true,
                     held: false,
+                    counted,
                 },
             );
         }
@@ -5920,12 +5968,14 @@ impl<E: KubeletEnv> Worker<E> {
         // A termination rebuilt from the published status has no message to
         // read back (the published one is carried verbatim).
         let (mut quiet_current, mut quiet_previous) = (false, false);
+        let mut restart_counted = false;
         let cur = inc.current.as_ref().map(|x| (x.attempt, x.id.clone()));
         match (cur, self.st.prior.get(&c.name)) {
             (None, Some(p)) => {
                 inc.current = Some(p.info.clone());
                 current_carried.clone_from(&p.published);
                 quiet_current = p.from_status;
+                restart_counted = p.counted;
             }
             (Some((attempt, _)), Some(p)) if inc.previous.is_none() && p.info.attempt < attempt => {
                 inc.previous = Some(p.info.clone());
@@ -6028,6 +6078,7 @@ impl<E: KubeletEnv> Worker<E> {
             ready,
             image_id: self.image_id(c).await,
             restart_pending,
+            restart_counted,
             supports_recursive_read_only: self.supports_recursive_read_only(),
         }
     }
@@ -7012,6 +7063,48 @@ impl<E: KubeletEnv> Worker<E> {
         self.removed || self.sh.status.delivered(&self.uid)
     }
 
+    /// One pass of [`Self::finish`]'s local cleanup, in order:
+    ///
+    /// * R3-2 / R3-3: the deferred removal, once the final outcome is
+    ///   durable (recording it is retried, so a transient storage failure
+    ///   never waits for the API); the UID is cleaned
+    ///   ([`WorkerStage::Terminated`]) after it;
+    /// * F-330 r3: the final status delivered (upstream `canBeDeleted` /
+    ///   `PodResourcesAreReclaimed`; the asynchronous publisher retries it on
+    ///   its own schedule, this only re-checks);
+    /// * a deleting pod's retained records and logs removed, and the pod's
+    ///   checkpoints released.
+    async fn finish_cleanup(&mut self) -> FinishStep {
+        if self.st.removal_deferred {
+            if !(self.status_delivered() || self.record_final_outcome()) {
+                return FinishStep::Poll;
+            }
+            if !Box::pin(self.deferred_removal()).await {
+                return FinishStep::Backoff;
+            }
+            self.st.removal_deferred = false;
+            self.sh
+                .registry
+                .set_stage(&self.uid, WorkerStage::Terminated);
+        }
+        if !self.status_delivered() {
+            return FinishStep::Poll;
+        }
+        if self.is_deleting()
+            && (!self.st.sandbox_removed || !self.st.logs_removed)
+            && !Box::pin(self.remove_sandbox_and_logs()).await
+        {
+            return FinishStep::Backoff;
+        }
+        if self.st.eviction_ckpt_deferred {
+            if !self.release_pod_checkpoints() {
+                return FinishStep::Backoff;
+            }
+            self.st.eviction_ckpt_deferred = false;
+        }
+        FinishStep::Ready
+    }
+
     /// After termination: retain stopped sandbox/container records and logs
     /// while a completed pod remains in the API; once deleted (`removed` or
     /// `deletionTimestamp` set), remove the retained sandbox and log files,
@@ -7024,57 +7117,21 @@ impl<E: KubeletEnv> Worker<E> {
             if self.sh.status.is_gone(&self.uid) {
                 self.removed = true;
             }
-            if self.st.removal_deferred {
-                // R3-2 / R3-3: the deferred removal, once the final outcome
-                // is durable (recording it is retried, so a transient
-                // storage failure never waits for the API); then cleaned.
-                if !(self.status_delivered() || self.record_final_outcome()) {
+            match Box::pin(self.finish_cleanup()).await {
+                FinishStep::Ready => cleanup_delay = defaults::CLEANUP_RETRY_INITIAL,
+                FinishStep::Poll => {
                     if !self.wait(STATUS_DELIVERY_POLL).await {
                         return;
                     }
                     continue;
                 }
-                if !Box::pin(self.deferred_removal()).await {
+                FinishStep::Backoff => {
                     if !self.wait(cleanup_delay).await {
                         return;
                     }
                     cleanup_delay = (cleanup_delay * 2).min(defaults::CLEANUP_RETRY_MAX);
                     continue;
                 }
-                self.st.removal_deferred = false;
-                cleanup_delay = defaults::CLEANUP_RETRY_INITIAL;
-                self.sh
-                    .registry
-                    .set_stage(&self.uid, WorkerStage::Terminated);
-            }
-            if !self.status_delivered() {
-                // F-330 r3: the final status first (upstream `canBeDeleted` /
-                // `PodResourcesAreReclaimed`): the asynchronous publisher
-                // retries it on its own schedule; this only re-checks.
-                if !self.wait(STATUS_DELIVERY_POLL).await {
-                    return;
-                }
-                continue;
-            }
-            if self.is_deleting() && (!self.st.sandbox_removed || !self.st.logs_removed) {
-                if !Box::pin(self.remove_sandbox_and_logs()).await {
-                    if !self.wait(cleanup_delay).await {
-                        return;
-                    }
-                    cleanup_delay = (cleanup_delay * 2).min(defaults::CLEANUP_RETRY_MAX);
-                    continue;
-                }
-                cleanup_delay = defaults::CLEANUP_RETRY_INITIAL;
-            }
-            if self.st.eviction_ckpt_deferred {
-                if !self.release_pod_checkpoints() {
-                    if !self.wait(cleanup_delay).await {
-                        return;
-                    }
-                    cleanup_delay = (cleanup_delay * 2).min(defaults::CLEANUP_RETRY_MAX);
-                    continue;
-                }
-                self.st.eviction_ckpt_deferred = false;
             }
             if self.removed {
                 break;
