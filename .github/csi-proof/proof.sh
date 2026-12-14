@@ -37,7 +37,7 @@
 #   topo_admin_removed   (before topo_unregister) an admin removes the label: it stays removed for 90 s (no convergence
 #                        re-add), and comes back only when the driver re-registers (plugin pod deleted, recreated)
 #   topo_conflict_restart  (last) the plugin is re-created and registered, the label is set to a conflicting value, the
-#                        server restarts: the re-registration is rejected (registrar sees PluginRegistered:false) and the
+#                        server restarts: the re-registration is rejected (registrar logs NotifyRegistrationStatus with an error: "Registration process failed with error") and the
 #                        driver has no CSINode entry and no nodeid entry; the conflicting label is left as it was
 #   topo_joined_*        the same on a joined agent node: .github/csi-proof/topo-joined.sh (nspawn two-node job)
 # Exit 0 after the cases are written (the pair verdict is computed by the workflow), 4 on a setup failure.
@@ -251,13 +251,13 @@ print(json.dumps(d))' >"$R/plugin-sts.json" || true
   until_true 240 kc get pod -n default csi-hostpathplugin-0 || true
   rej=0
   for _ in $(seq 1 180); do
-    rej=$( { kc logs -n default csi-hostpathplugin-0 -c node-driver-registrar 2>/dev/null; kc logs -n default csi-hostpathplugin-0 -c node-driver-registrar --previous 2>/dev/null; } | grep -c 'PluginRegistered:false' || true)
+    rej=$( { kc logs -n default csi-hostpathplugin-0 -c node-driver-registrar 2>/dev/null; kc logs -n default csi-hostpathplugin-0 -c node-driver-registrar --previous 2>/dev/null; } | grep -c 'Registration process failed with error' || true)
     [ "${rej:-0}" -ge 1 ] && break; sleep 1; done
   sleep 15
   C3=$(listed); E3=$(nid_entry); L3=$(lbl)
   { kc logs -n default csi-hostpathplugin-0 -c node-driver-registrar 2>/dev/null; kc logs -n default csi-hostpathplugin-0 -c node-driver-registrar --previous 2>/dev/null; } >"$O/registrar-after-conflict.log" || true
   col=$(grep -ci 'collision' "$O/rk.log" || true)
-  why="${pre}registrar PluginRegistered:false lines: ${rej:-0}; CSINode lists $DRV: $C3; nodeid entry '$E3' (annotation '$(nid)'); label '$L3'; 'collision' lines in the RustKube log: $col"
+  why="${pre}registrar "Registration process failed" lines: ${rej:-0}; CSINode lists $DRV: $C3; nodeid entry '$E3' (annotation '$(nid)'); label '$L3'; 'collision' lines in the RustKube log: $col"
   if [ -z "$pre" ] && [ "${rej:-0}" -ge 1 ] && [ "$C3" -eq 0 ] && [ -z "$E3" ] && [ "$L3" = rk-conflict ]; then case_line topo_conflict_restart PASS "$why"
   else case_line topo_conflict_restart FAIL "$why"; fi
   log "cases: $(grep -c ' PASS ' "$O/cases.txt" || true) PASS, $(grep -c ' FAIL ' "$O/cases.txt" || true) FAIL ($SIDE, topo)"
