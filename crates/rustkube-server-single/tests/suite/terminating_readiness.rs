@@ -141,9 +141,8 @@ async fn delete_pod(r: &RemoteClient, ctx: &RequestContext) {
 /// other error is retried, and reported if the pod never goes away.
 async fn wait_removed(r: &RemoteClient, ctx: &RequestContext) {
     let deadline = Instant::now() + PRE_STOP * 2;
-    let mut last = String::from("never answered");
     loop {
-        match r
+        let last = match r
             .get_typed::<PodObj>(
                 ctx,
                 NamespaceScope::Namespaced(NS.to_owned()),
@@ -153,9 +152,9 @@ async fn wait_removed(r: &RemoteClient, ctx: &RequestContext) {
             .await
         {
             Err(e) if e.is_not_found() => return,
-            Err(e) => last = format!("GET failed: {e:?}"),
-            Ok(p) => last = format!("still present: phase {}", p.0.status.phase),
-        }
+            Err(e) => format!("GET failed: {e:?}"),
+            Ok(p) => format!("still present: phase {}", p.0.status.phase),
+        };
         assert!(
             Instant::now() < deadline,
             "terminated pod not removed (NotFound) in time: {last}"
