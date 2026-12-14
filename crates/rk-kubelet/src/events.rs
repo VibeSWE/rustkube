@@ -19,9 +19,19 @@
 //! one source may send 25 events about one object and type, then one per 5 minutes
 //! of the kubelet clock; a skipped event is neither created nor patched, but still
 //! counts toward the `count` of the next one that gets through.
+//!
+//! F-349: like upstream's recorder (`client-go/tools/record/event.go`
+//! `generateEvent` / `ActionOrDrop` and the sink watcher's serial
+//! `recordToSink`), [`EventRecorder::record`] never waits for delivery. The
+//! event (its timestamps and the spam filter's clock reading) is captured
+//! when it is recorded and queued in call order on a bounded FIFO
+//! ([`MAX_QUEUED_EVENTS`]; a full queue drops and counts it, never blocking
+//! the caller); one writer per recorder correlates, writes and updates the
+//! correlator's cache serially, so a slow API delays no pod work and a
+//! later write never overtakes an earlier one.
 
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 use std::time::Duration;
 
 use rk_api_core::core_v1 as v1;
@@ -30,6 +40,7 @@ use rk_client_api::{
     RkClient,
 };
 use rk_event_record::{CorrelatedEvent, CorrelatorOptions, EventCorrelator, PassiveClock};
+use tokio::sync::{mpsc, oneshot};
 
 use crate::api::{Typed, system_time_ns, to_time};
 use crate::clock::SharedClock;
@@ -162,35 +173,68 @@ impl EventTarget {
     }
 }
 
-/// Best-effort event recorder over [`RkClient`].
+/// Most events queued for delivery (client-go `maxQueuedEvents`); more are
+/// dropped and counted ([`EventRecorder::dropped`]).
+pub const MAX_QUEUED_EVENTS: usize = 1000;
+
+/// One entry of the delivery FIFO.
 #[derive(Debug)]
-pub struct EventRecorder<C> {
+enum Queued {
+    /// An event built when recorded, with the spam filter's clock reading
+    /// then (ns since the Unix epoch).
+    Event { ev: Box<v1::Event>, at_ns: u64 },
+    /// Answered once every earlier entry was processed.
+    Flush(oneshot::Sender<()>),
+}
+
+/// The serial writer's state: correlation, writes and cache updates happen
+/// only on the recorder's single writer task, in queue order.
+#[derive(Debug)]
+struct Sink<C> {
     client: Arc<C>,
     ctx: RequestContext,
-    host: String,
-    clock: SharedClock,
-    seq: AtomicU64,
     sent: AtomicU64,
     failed: AtomicU64,
+    /// The spam filter's clock: the recording time of the event being
+    /// correlated ([`SpamClock`]).
+    spam_now: Arc<AtomicU64>,
     correlator: Mutex<EventCorrelator>,
 }
 
-impl<C: RkClient> EventRecorder<C> {
+/// Best-effort event recorder over [`RkClient`] (module docs).
+#[derive(Debug)]
+pub struct EventRecorder<C> {
+    sink: Arc<Sink<C>>,
+    host: String,
+    clock: SharedClock,
+    seq: AtomicU64,
+    dropped: AtomicU64,
+    /// The delivery FIFO, created with its writer task on first use.
+    queue: OnceLock<mpsc::Sender<Queued>>,
+}
+
+impl<C: RkClient + 'static> EventRecorder<C> {
     /// New recorder reporting as `kubelet` on `host`.
     #[must_use]
     pub fn new(client: Arc<C>, ctx: RequestContext, host: &str, clock: SharedClock) -> Self {
+        let spam_now = Arc::new(AtomicU64::new(0));
         Self {
-            client,
-            ctx,
+            sink: Arc::new(Sink {
+                client,
+                ctx,
+                sent: AtomicU64::new(0),
+                failed: AtomicU64::new(0),
+                correlator: Mutex::new(EventCorrelator::with_options(CorrelatorOptions {
+                    clock: Some(Arc::new(SpamClock(Arc::clone(&spam_now)))),
+                    ..CorrelatorOptions::default()
+                })),
+                spam_now,
+            }),
             host: host.to_owned(),
-            seq: AtomicU64::new(0),
-            sent: AtomicU64::new(0),
-            failed: AtomicU64::new(0),
-            correlator: Mutex::new(EventCorrelator::with_options(CorrelatorOptions {
-                clock: Some(Arc::new(SpamClock(Arc::clone(&clock)))),
-                ..CorrelatorOptions::default()
-            })),
             clock,
+            seq: AtomicU64::new(0),
+            dropped: AtomicU64::new(0),
+            queue: OnceLock::new(),
         }
     }
 
@@ -198,9 +242,16 @@ impl<C: RkClient> EventRecorder<C> {
     #[must_use]
     pub fn counters(&self) -> (u64, u64) {
         (
-            self.sent.load(Ordering::Relaxed),
-            self.failed.load(Ordering::Relaxed),
+            self.sink.sent.load(Ordering::Relaxed),
+            self.sink.failed.load(Ordering::Relaxed),
         )
+    }
+
+    /// Events dropped because the delivery queue was full (or no runtime
+    /// could run its writer).
+    #[must_use]
+    pub fn dropped(&self) -> u64 {
+        self.dropped.load(Ordering::Relaxed)
     }
 
     /// Builds the event object (exposed for tests).
@@ -212,7 +263,17 @@ impl<C: RkClient> EventRecorder<C> {
         reason: &str,
         message: &str,
     ) -> v1::Event {
-        let now = self.clock.now();
+        self.build_at(self.clock.now(), target, ty, reason, message)
+    }
+
+    fn build_at(
+        &self,
+        now: std::time::SystemTime,
+        target: &EventTarget,
+        ty: EventType,
+        reason: &str,
+        message: &str,
+    ) -> v1::Event {
         let seq = self.seq.fetch_add(1, Ordering::Relaxed);
         let mut ev = v1::Event::default();
         ev.metadata.name = format!("{}.{:x}{seq:x}", target.name, system_time_ns(now));
@@ -250,18 +311,75 @@ impl<C: RkClient> EventRecorder<C> {
         ev
     }
 
+    /// Records an event without waiting for its delivery (module docs):
+    /// built now, queued in call order, dropped (and counted) when the queue
+    /// is full. A repeat of an event already sent updates that event, and one
+    /// the spam filter skips is not sent at all, like upstream's
+    /// `recordToSink` (`client-go/tools/record/event.go`).
+    pub async fn record(&self, target: &EventTarget, ty: EventType, reason: &str, message: &str) {
+        self.enqueue(target, ty, reason, message);
+    }
+
+    /// [`Self::record`] from synchronous code.
+    pub fn enqueue(&self, target: &EventTarget, ty: EventType, reason: &str, message: &str) {
+        let now = self.clock.now();
+        let ev = Box::new(self.build_at(now, target, ty, reason, message));
+        let at_ns = system_time_ns(now);
+        let sent = self
+            .queue()
+            .is_some_and(|q| q.try_send(Queued::Event { ev, at_ns }).is_ok());
+        if !sent {
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Waits until every event recorded before this call was processed
+    /// (written, skipped or failed).
+    pub async fn flush(&self) {
+        let Some(q) = self.queue() else {
+            return;
+        };
+        let (done, processed) = oneshot::channel();
+        if q.send(Queued::Flush(done)).await.is_ok() {
+            processed.await.unwrap_or_default();
+        }
+    }
+
+    /// The delivery FIFO, starting its writer on the current Tokio runtime
+    /// on first use (`None` outside a runtime).
+    fn queue(&self) -> Option<&mpsc::Sender<Queued>> {
+        if let Some(q) = self.queue.get() {
+            return Some(q);
+        }
+        let rt = tokio::runtime::Handle::try_current().ok()?;
+        Some(self.queue.get_or_init(|| {
+            let (tx, rx) = mpsc::channel(MAX_QUEUED_EVENTS);
+            rt.spawn(Arc::clone(&self.sink).run(rx));
+            tx
+        }))
+    }
+}
+
+impl<C: RkClient + 'static> Sink<C> {
+    /// The single writer: processes the FIFO in order until the recorder
+    /// is dropped.
+    async fn run(self: Arc<Self>, mut rx: mpsc::Receiver<Queued>) {
+        while let Some(q) = rx.recv().await {
+            match q {
+                Queued::Event { ev, at_ns } => Box::pin(self.write(*ev, at_ns)).await,
+                Queued::Flush(done) => done.send(()).unwrap_or_default(),
+            }
+        }
+    }
+
     fn correlator(&self) -> MutexGuard<'_, EventCorrelator> {
         self.correlator
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Records an event (errors are counted, never propagated). A repeat of an
-    /// event already sent updates that event instead, and one the spam filter skips
-    /// is not sent at all (module docs), like upstream's `recordToSink`
-    /// (`client-go/tools/record/event.go`).
-    pub async fn record(&self, target: &EventTarget, ty: EventType, reason: &str, message: &str) {
-        let ev = self.build(target, ty, reason, message);
+    async fn write(&self, ev: v1::Event, at_ns: u64) {
+        self.spam_now.store(at_ns, Ordering::Relaxed);
         let Some(CorrelatedEvent {
             key,
             mut event,
@@ -314,9 +432,10 @@ impl<C: RkClient> EventRecorder<C> {
     }
 }
 
-/// The event correlator's spam-filter clock: the kubelet clock (virtual in tests),
-/// read as time since the Unix epoch.
-struct SpamClock(SharedClock);
+/// The event correlator's spam-filter clock: the kubelet clock (virtual in
+/// tests) read when the event being correlated was recorded, as time since
+/// the Unix epoch.
+struct SpamClock(Arc<AtomicU64>);
 
 impl core::fmt::Debug for SpamClock {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
@@ -326,7 +445,7 @@ impl core::fmt::Debug for SpamClock {
 
 impl PassiveClock for SpamClock {
     fn now(&self) -> Duration {
-        Duration::from_nanos(system_time_ns(self.0.now()))
+        Duration::from_nanos(self.0.load(Ordering::Relaxed))
     }
 }
 
@@ -495,6 +614,7 @@ mod tests {
                     message,
                 )
                 .await;
+            self.rec.flush().await;
         }
 
         fn events(&self) -> Vec<v1::Event> {
@@ -559,6 +679,7 @@ mod tests {
                 "pulled",
             )
             .await;
+        r.rec.flush().await;
         assert_eq!(r.events().len(), 2);
         // A refilled token sends the next repeat with every observation counted.
         r.clock.advance(Duration::from_secs(300));

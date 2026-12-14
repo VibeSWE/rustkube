@@ -4,7 +4,7 @@
 //! behind a still-terminating predecessor with the same `namespace/name`.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, AtomicUsize};
+use std::sync::atomic::AtomicU64;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rk_client_api::{RequestContext, RkClient};
@@ -270,9 +270,6 @@ pub(crate) struct Shared<E: KubeletEnv> {
     pub(crate) config: KubeletConfig,
     pub(crate) ctx: RequestContext,
     pub(crate) recorder: EventRecorder<E::Client>,
-    /// F-349: Killing events in delivery off the kill path
-    /// (`pod_worker::record_detached`).
-    pub(crate) detached_events: AtomicUsize,
     pub(crate) status: StatusManager<E::Client>,
     pub(crate) probes: ProbeManager,
     pub(crate) backoff: Backoff,

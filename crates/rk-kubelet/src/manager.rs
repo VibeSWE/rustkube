@@ -503,7 +503,6 @@ impl<E: KubeletEnv> Kubelet<E> {
                 &config.node_name,
                 Arc::clone(&deps.clock),
             ),
-            detached_events: std::sync::atomic::AtomicUsize::new(0),
             status: StatusManager::new(Arc::clone(&deps.client), ctx.clone()),
             probes: ProbeManager::new(probe_tx),
             backoff: Backoff::new(
@@ -553,6 +552,12 @@ impl<E: KubeletEnv> Kubelet<E> {
             published_ready: Arc::new(AtomicBool::new(false)),
             pending_releases: Arc::new(Mutex::new(HashSet::new())),
         })
+    }
+
+    /// The shared state the workers use (unit tests).
+    #[cfg(test)]
+    pub(crate) fn shared(&self) -> &Arc<Shared<E>> {
+        &self.shared
     }
 
     /// The node-pressure eviction manager (install a stats source with
