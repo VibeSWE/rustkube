@@ -2,6 +2,12 @@
 # merged). Port of tools/bench-vs-k3s-baseline/venue/orchestrate.sh: same run-venue.sh, same params, but each
 # mode runs on ONE fresh ubuntu-24.04 hosted runner (instead of a fresh privileged gboat VM; coordinator
 # 2026-12-14: no gboat). The K3s and the RustKube run of a pair use the identical runner type and params.
+# Same runner for the compared pair (rc17 bench tail: rc16's three-k3s ran on an Intel/aws runner and its
+# three-rustkube on an AMD/azure one): when MODES has both three-k3s and three-rustkube, the `pair` job runs
+# them back to back on ONE runner (PAIR_ORDER k3s-first | rustkube-first, default k3s-first; the nodes of the
+# first run are stopped before the second), and compare refuses the pair (VENUE MISMATCH) unless
+# .github/rc-bench/venue-parity.py finds the same host facts, backing disk and runner on both sides.
+# Single-node modes keep one runner each (informational; the gate compares the three-node pair only).
 #
 # Push t3/rc-bench-gha with .github/rc-bench/params.env (RC_ID, RC_COMMIT, RC_SHA256, MODES, venue params) and
 # .github/rc-bench/manifest.json (the RC manifest). The build job REPRODUCES the RC rustkube bytes (release,
@@ -26,6 +32,8 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       modes: ${{ steps.p.outputs.modes }}
+      pair: ${{ steps.p.outputs.pair }}
+      pair_order: ${{ steps.p.outputs.pair_order }}
       rc_commit: ${{ steps.p.outputs.rc_commit }}
       rc_id: ${{ steps.p.outputs.rc_id }}
       need_build: ${{ steps.p.outputs.need_build }}
@@ -39,8 +47,12 @@ jobs:
           python3 -I -c 'import json,sys; m=json.load(open(sys.argv[1])); assert m["commit"]==sys.argv[2] and m["binaries"]["rustkube"]["sha256"]==sys.argv[3], "manifest mismatch"' \
             .github/rc-bench/manifest.json "$RC_COMMIT" "$RC_SHA256"
           for m in $MODES; do case $m in single-k3s|single-rustkube|three-k3s|three-rustkube) ;; *) echo "bad mode $m"; exit 1;; esac; done
-          { echo "rc_id=$RC_ID"; echo "rc_commit=$RC_COMMIT"
-            echo "modes=$(python3 -I -c 'import json,sys; print(json.dumps(sys.argv[1].split()))' "$MODES")"
+          PAIR=false; SOLO=$MODES
+          case " $MODES " in *" three-k3s "*) case " $MODES " in *" three-rustkube "*)
+            PAIR=true; SOLO=$(for m in $MODES; do case $m in three-*) ;; *) echo "$m";; esac; done | xargs);; esac;; esac
+          ORDER=${PAIR_ORDER:-k3s-first}; case $ORDER in k3s-first|rustkube-first) ;; *) echo "bad PAIR_ORDER $ORDER"; exit 1;; esac
+          { echo "rc_id=$RC_ID"; echo "rc_commit=$RC_COMMIT"; echo "pair=$PAIR"; echo "pair_order=$ORDER"
+            echo "modes=$(python3 -I -c 'import json,sys; print(json.dumps(sys.argv[1].split()))' "$SOLO")"
             case " $MODES " in *-rustkube*) echo need_build=true;; *) echo need_build=false;; esac; } >> "$GITHUB_OUTPUT"
 
   build:
@@ -86,7 +98,7 @@ jobs:
 
   venue:
     needs: [params, build]
-    if: always() && needs.params.result == 'success' && (needs.build.result == 'success' || needs.build.result == 'skipped')
+    if: always() && needs.params.result == 'success' && needs.params.outputs.modes != '[]' && (needs.build.result == 'success' || needs.build.result == 'skipped')
     runs-on: ubuntu-24.04
     timeout-minutes: 300
     strategy:
@@ -108,52 +120,11 @@ jobs:
         with:
           name: rk-bench-bin-${{ github.sha }}
           path: dl
-      - name: Stage (tools from the RC commit, params, RC bytes + manifest)
-        env:
-          MODE: ${{ matrix.mode }}
+      - name: venue ${{ matrix.mode }} (stage + run-venue.sh as root, foreground)
         run: |
-          set -euo pipefail
-          . wf/.github/rc-bench/params.env
-          ST=/tmp/rkvenue; sudo rm -rf "$ST"; mkdir -p "$ST"
-          git -C rc archive "$RC_COMMIT" tools | tar -x -C "$ST"
-          # Venue-only adaptation (no product or measurement change): the RC tree's 3-node nspawn venue hardcodes the
-          # gboat metadata resolver 169.254.169.254 for the nodes, which does not exist on GHA (setup failed with
-          # "egress 000"). Point the staged copy at public resolvers, as conformance does with RK_NSPAWN_DNS.
-          NS=$ST/tools/bench-vs-k3s-baseline/venue/nspawn-setup.sh
-          # In-tree RK_NSPAWN_DNS knob (t3/bench-venue-dns, rc17+): passed by the run step, tree untouched. Older trees
-          # get the staged-copy patch, written to $ST/harness_override for the bench record (rc.py harness_override).
-          if grep -q 'RK_NSPAWN_DNS' "$NS"; then echo "venue: in-tree RK_NSPAWN_DNS"
-          elif grep -q 'DNS=169.254.169.254' "$NS"; then
-            sed -i 's/DNS=169\.254\.169\.254/DNS=1.1.1.1\\nDNS=8.8.8.8/' "$NS"
-            echo "nspawn-setup.sh: node resolver 169.254.169.254 -> 1.1.1.1 8.8.8.8 in the staged copy (gboat metadata resolver absent on GHA; venue only)" > "$ST/harness_override"
-            cat "$ST/harness_override"
-          fi
-          grep -n 'DNS=' "$NS"
-          V=$ST/tools/bench-vs-k3s-baseline/venue
-          [ -f "$V/run-venue.sh" ] || { echo "RC tree lacks the venue driver"; exit 1; }
-          TOOLS_COMMIT=$RC_COMMIT; VM_TYPE=gha-ubuntu-24-04; SERVER_ENV=
-          for k in MODE DURATION INTERVAL PODS RATE WARMUP SETTLE IDLE_WINDOW K3S_VERSION VM_TYPE TOOLS_COMMIT SERVER_ENV; do
-            printf '%s=%q\n' "$k" "${!k}"
-          done > "$ST/params.env"
-          cat "$ST/params.env"
-          python3 -I "$V/venue.py" check-params "$ST/params.env"
-          if [[ $MODE == *-rustkube ]]; then
-            mkdir -p "$ST/bin" "$ST/rc"
-            install -m 0755 dl/rustkube "$ST/bin/rustkube"
-            for b in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do ln -s rustkube "$ST/bin/$b"; done
-            cp wf/.github/rc-bench/manifest.json "$ST/rc/manifest.json"
-            python3 -I "$V/venue.py" rc-verify --rc "$ST/rc/manifest.json" --bin-dir "$ST/bin" --out /tmp/rc-verify.local.json
-          fi
-      - name: run-venue.sh ${{ matrix.mode }} (root, foreground)
-        run: |
-          set +e -uo pipefail   # the default shell is bash -e: keep going to print + upload the venue log
-          sudo rm -f /var/tmp/rkvenue.rc /var/tmp/rkvenue.log /var/tmp/rkvenue-result.tgz
-          sudo env RK_NSPAWN_DNS="1.1.1.1 8.8.8.8" bash -c 'exec bash /tmp/rkvenue/tools/bench-vs-k3s-baseline/venue/run-venue.sh /tmp/rkvenue >/var/tmp/rkvenue.log 2>&1'
-          rc=$?; echo "run-venue rc=$rc"; sudo tail -n 40 /var/tmp/rkvenue.log || true
-          mkdir -p res; sudo cp /var/tmp/rkvenue-result.tgz res/ 2>/dev/null; sudo cp /var/tmp/rkvenue.log res/ 2>/dev/null; cp /tmp/rkvenue/harness_override res/ 2>/dev/null
-          sudo chown -R "$(id -u)" res; tar -xzf res/rkvenue-result.tgz -C res 2>/dev/null || true
-          echo "### ${{ matrix.mode }}: $(cat res/rkvenue-out/RESULT 2>/dev/null || echo 'no RESULT') (rc=$rc)" >> "$GITHUB_STEP_SUMMARY"
-          exit $rc
+          set +e   # keep going to upload the venue log
+          bash wf/.github/rc-bench/venue-run.sh "${{ matrix.mode }}" res
+          rc=$?; echo "{\"runner\": \"$RUNNER_NAME\", \"job\": \"${{ github.job }}-${{ matrix.mode }}\", \"position\": 1}" > res/pair.json; exit $rc
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -161,11 +132,64 @@ jobs:
           path: res
           retention-days: 14
 
+  pair:
+    needs: [params, build]
+    if: always() && needs.params.result == 'success' && needs.params.outputs.pair == 'true' && needs.build.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@v4
+        with:
+          path: wf
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.params.outputs.rc_commit }}
+          path: rc
+      - uses: actions/download-artifact@v4
+        with:
+          name: rk-bench-bin-${{ github.sha }}
+          path: dl
+      - name: three-k3s + three-rustkube back to back on THIS runner (${{ needs.params.outputs.pair_order }})
+        env:
+          ORDER: ${{ needs.params.outputs.pair_order }}
+        run: |
+          set +e -uo pipefail   # run both, upload both
+          if [ "$ORDER" = rustkube-first ]; then SEQ=(three-rustkube three-k3s); else SEQ=(three-k3s three-rustkube); fi
+          pos=0; worst=0
+          for m in "${SEQ[@]}"; do
+            pos=$((pos + 1))
+            # Host-level teardown of the previous run's nodes, whatever the RC tree's own venue does.
+            for n in rkn1 rkn2 rkn3; do sudo machinectl terminate "$n" 2>/dev/null; done
+            for _ in $(seq 1 60); do machinectl list --no-legend 2>/dev/null | grep -q '^rkn' || break; sleep 1; done
+            echo "== pair run $pos: $m on runner $RUNNER_NAME"
+            bash wf/.github/rc-bench/venue-run.sh "$m" "res-$m"; rc=$?
+            printf '{"runner": "%s", "job": "%s", "order": "%s", "position": %d}\n' "$RUNNER_NAME" "pair-${{ github.run_id }}-${{ github.run_attempt }}" "$ORDER" "$pos" > "res-$m/pair.json"
+            [ "$rc" = 0 ] || worst=$rc
+          done
+          exit $worst
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rkvenue-three-k3s
+          path: res-three-k3s
+          retention-days: 14
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: rkvenue-three-rustkube
+          path: res-three-rustkube
+          retention-days: 14
+
   compare:
-    needs: [params, venue]
+    needs: [params, venue, pair]
     if: always() && needs.params.result == 'success'
     runs-on: ubuntu-24.04
     steps:
+      - uses: actions/checkout@v4
+        with:
+          path: wf
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.params.outputs.rc_commit }}
@@ -174,16 +198,20 @@ jobs:
         with:
           pattern: rkvenue-three-*
           path: v
-      - name: compare_baseline (three-k3s vs three-rustkube, same venue)
+      - name: compare_baseline (three-k3s vs three-rustkube, same runner)
         run: |
           set +e -uo pipefail   # the default shell is bash -e: keep going to print + upload the venue log
           K=v/rkvenue-three-k3s/rkvenue-out; R=v/rkvenue-three-rustkube/rkvenue-out
           ls "$K/reports" "$R/reports" || { echo "missing three-node reports"; exit 1; }
+          python3 -I wf/.github/rc-bench/venue-parity.py "$K" "$R" 2>&1 | tee venue-parity.log
+          prc=${PIPESTATUS[0]}; echo "### venue parity rc=$prc" >> "$GITHUB_STEP_SUMMARY"
           bash rc/tools/bench-vs-k3s-baseline/run.sh \
             --baseline-node-report "$K/reports/k3s-rkn1.json" --baseline-node-report "$K/reports/k3s-rkn2.json" --baseline-node-report "$K/reports/k3s-rkn3.json" \
             --rustkube-node-report "$R/reports/rustkube-rkn1.json" --rustkube-node-report "$R/reports/rustkube-rkn2.json" --rustkube-node-report "$R/reports/rustkube-rkn3.json" \
             --server-version-json "$R/kubectl-version.json" --report-out comparison.json 2>&1 | tee compare.log
-          rc=${PIPESTATUS[0]}; echo "compare rc=$rc"; echo "### compare_baseline rc=$rc" >> "$GITHUB_STEP_SUMMARY"; exit $rc
+          rc=${PIPESTATUS[0]}; echo "compare rc=$rc"; echo "### compare_baseline rc=$rc" >> "$GITHUB_STEP_SUMMARY"
+          [ "$prc" = 0 ] || { echo "VENUE MISMATCH: compare result is not same-venue evidence"; exit 1; }
+          exit "$rc"
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -191,4 +219,5 @@ jobs:
           path: |
             comparison.json
             compare.log
+            venue-parity.log
           retention-days: 14
