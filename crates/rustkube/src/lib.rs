@@ -18,7 +18,7 @@
 //! rustkube agent --server URL --ca-cert PEM --bootstrap-token ID.SECRET --node-name NAME [OPTIONS]
 //! rustkube scheduler --kubeconfig PATH [--scheduler-name rustkube] [--shadow-default-scheduler] [OPTIONS]
 //! rustkube controller-manager --shadow-read-only --kubeconfig FILE [OPTIONS]
-//! rustkube install-service [--agent --join URL [--token-file PATH]] [--print] [--no-start]
+//! rustkube install-service [--agent --server URL --ca-cert PATH [--token-file PATH] [--node-name NAME]] [--print] [--no-start]
 //! rustkube uninstall [--dry-run] [--keep-data] [--bin PATH] [-o json]
 //! rustkube features [-o json]
 //! ```
@@ -117,7 +117,8 @@ commands:
   agent [OPTIONS]                           join a control plane as a worker node
   scheduler [OPTIONS]                       secondary scheduler + read-only shadow mode
   controller-manager --shadow-read-only …   read-only controller shadow diff against a live cluster
-  install-service [--agent --join URL]      write, enable and start the systemd unit(s) (--print
+  install-service [--agent --server URL --ca-cert PATH]
+                                            write, enable and start the systemd unit(s) (--print
                                             to only show them)
   uninstall [--dry-run] [--keep-data]       remove RustKube from this host (never touches K3s)
   features [-o json]                        capabilities of this binary (unit KillMode etc.)
