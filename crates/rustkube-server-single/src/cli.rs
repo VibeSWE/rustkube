@@ -1352,6 +1352,24 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<str>,
 {
+    parse_args_with_config_env(args, std::env::var("RUSTKUBE_CONFIG").ok().as_deref())
+}
+
+/// [`parse_args`] with `RUSTKUBE_CONFIG` given explicitly (`None`: unset)
+/// instead of read from this process's environment: what a `rustkube
+/// server` started with that environment (e.g. a systemd unit's
+/// `EnvironmentFile=`) would run with.
+///
+/// # Errors
+/// As [`parse_args`].
+pub fn parse_args_with_config_env<I, S>(
+    args: I,
+    env_config: Option<&str>,
+) -> Result<Command, ServerError>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
     let items: Vec<String> = args.into_iter().map(|s| s.as_ref().to_owned()).collect();
     let first = items.first().map_or("", String::as_str);
     if items.is_empty() || matches!(first, "-h" | "--help" | "help") {
@@ -1374,11 +1392,10 @@ where
 
     // Flags from `--config` / RUSTKUBE_CONFIG / /etc/rustkube/config.yaml
     // come first, so the command line overrides them.
-    let env_config = std::env::var("RUSTKUBE_CONFIG").ok();
     let items: Vec<String> = core::iter::once("server".to_owned())
         .chain(crate::config_file::with_config_args(
             items.get(1..).unwrap_or_default().to_vec(),
-            env_config.as_deref(),
+            env_config,
             Path::new(crate::config_file::DEFAULT_CONFIG_PATH),
         )?)
         .collect();

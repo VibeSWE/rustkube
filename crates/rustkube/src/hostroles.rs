@@ -1,0 +1,547 @@
+//! What the RustKube units on this host actually run: the roles
+//! `install-service` and `uninstall` act on are read from systemd and the
+//! units' own environment, never guessed from one directory or from the
+//! caller's environment.
+//!
+//! * [`query_units`] / [`discover`] (A2-6): the loaded units from systemd
+//!   (`LoadState`, `ActiveState`, `FragmentPath`, `DropInPaths`,
+//!   `ControlGroup`), in whatever search directory they live. A unit that is
+//!   active (or loaded) while its unit file cannot be read is an error:
+//!   callers fail closed instead of treating that role as absent.
+//! * [`unit_settings`] + [`unit_env`] (A2-5): the `[Service]` `ExecStart=`,
+//!   `Environment=` and `EnvironmentFile=` of the unit file and its drop-ins,
+//!   and the environment they give the service (an unreadable required env
+//!   file is an error).
+//! * [`server_facts`] (A2-5): the server configuration that unit runs with
+//!   (its argv plus `RUSTKUBE_CONFIG` from ITS environment, through
+//!   [`rustkube_server_single::cli::parse_args_with_config_env`]); a config
+//!   that does not parse is an error, never "assume the default".
+//! * [`agent_facts`] (A2-12): the agent's data root, env files and pod
+//!   network backend from the agent unit's literal argv plus its expanded
+//!   `$RUSTKUBE_AGENT_ARGS`, through the real [`crate::agent::parse_args`].
+//!   `rustkube uninstall` (and F-322's CNI cleanup) take the agent's env and
+//!   data root from here.
+//! * [`check_disjoint`] (A2-2): the two roles' state roots must neither be
+//!   equal nor nested, also through symlinks or bind mounts (compared by
+//!   device and inode).
+
+use std::collections::BTreeMap;
+use std::os::unix::fs::MetadataExt as _;
+use std::path::{Component, Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use rustkube_server_single::pod_overlay::PodNetworkBackend;
+
+use crate::service::{AGENT_RT_UNIT, AGENT_UNIT, ALL_UNITS, SERVER_UNIT};
+
+/// One RustKube unit as systemd (or, without systemd, the unit directory)
+/// knows it.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UnitState {
+    /// `rustkube.service`, …
+    pub name: String,
+    /// `LoadState=loaded`.
+    pub loaded: bool,
+    /// `ActiveState` is `active`, `activating`, `reloading` or
+    /// `deactivating` (processes may run).
+    pub active: bool,
+    /// `FragmentPath` (`None`: empty).
+    pub fragment: Option<PathBuf>,
+    /// `DropInPaths`, in order.
+    pub dropins: Vec<PathBuf>,
+    /// `ControlGroup` as a `/sys/fs/cgroup/…` path (`None`: empty).
+    pub cgroup: Option<PathBuf>,
+}
+
+impl UnitState {
+    /// `true` when the unit is part of this host's configuration (loaded
+    /// from a file) or has processes.
+    #[must_use]
+    pub fn present(&self) -> bool {
+        self.active || (self.loaded && self.fragment.is_some())
+    }
+}
+
+/// The `systemctl show` properties [`parse_show`] reads.
+pub const SHOW_PROPERTIES: &str = "Id,LoadState,ActiveState,FragmentPath,DropInPaths,ControlGroup";
+
+/// Parses `systemctl show -p` [`SHOW_PROPERTIES`] output for `names` (one
+/// block per unit, blank-line separated, in the order asked).
+#[must_use]
+pub fn parse_show(text: &str, names: &[&str]) -> Vec<UnitState> {
+    let mut out = Vec::new();
+    for (block, name) in text.split("\n\n").zip(names) {
+        let mut u = UnitState {
+            name: (*name).to_owned(),
+            ..UnitState::default()
+        };
+        for line in block.lines() {
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let v = v.trim();
+            match k {
+                "Id" if !v.is_empty() => u.name = v.to_owned(),
+                "LoadState" => u.loaded = v == "loaded",
+                "ActiveState" => {
+                    u.active = matches!(v, "active" | "activating" | "reloading" | "deactivating");
+                }
+                "FragmentPath" if !v.is_empty() => u.fragment = Some(PathBuf::from(v)),
+                "DropInPaths" => u.dropins = v.split_whitespace().map(PathBuf::from).collect(),
+                "ControlGroup" if v.starts_with('/') => {
+                    u.cgroup = Some(PathBuf::from(format!("/sys/fs/cgroup{v}")));
+                }
+                _ => {}
+            }
+        }
+        out.push(u);
+    }
+    out
+}
+
+/// Every RustKube unit from systemd.
+///
+/// # Errors
+/// `systemctl` failed.
+pub fn query_units() -> Result<Vec<UnitState>, String> {
+    let o = Command::new("systemctl")
+        .args(["show", "--no-pager", "-p", SHOW_PROPERTIES])
+        .args(ALL_UNITS)
+        .stdin(Stdio::null())
+        .output()
+        .map_err(|e| format!("systemctl show: {e}"))?;
+    if !o.status.success() {
+        return Err(format!(
+            "systemctl show {}: {}",
+            ALL_UNITS.join(" "),
+            String::from_utf8_lossy(&o.stderr).trim()
+        ));
+    }
+    Ok(parse_show(&String::from_utf8_lossy(&o.stdout), &ALL_UNITS))
+}
+
+/// The RustKube units of `unit_dir` (no systemd: files only, never active).
+#[must_use]
+pub fn file_units(unit_dir: &Path) -> Vec<UnitState> {
+    ALL_UNITS
+        .iter()
+        .map(|n| {
+            let f = unit_dir.join(n);
+            let exists = f.symlink_metadata().is_ok();
+            UnitState {
+                name: (*n).to_owned(),
+                loaded: exists,
+                fragment: exists.then_some(f),
+                ..UnitState::default()
+            }
+        })
+        .collect()
+}
+
+/// The installed roles: their units and settings.
+#[derive(Clone, Debug, Default)]
+pub struct Roles {
+    /// Every RustKube unit (present or not).
+    pub units: Vec<UnitState>,
+    /// The server unit's settings, when it is present.
+    pub server: Option<UnitSettings>,
+    /// The agent unit's settings, when it is present.
+    pub agent: Option<UnitSettings>,
+    /// The agent runtime unit is present.
+    pub agent_rt: bool,
+}
+
+impl Roles {
+    /// The unit `name`, if present.
+    #[must_use]
+    pub fn unit(&self, name: &str) -> Option<&UnitState> {
+        self.units.iter().find(|u| u.name == name && u.present())
+    }
+
+    /// `true` when any agent unit is present.
+    #[must_use]
+    pub fn has_agent(&self) -> bool {
+        self.agent.is_some() || self.agent_rt
+    }
+}
+
+/// [`Roles`] from `units` ([`query_units`] or [`file_units`]); `read` reads
+/// a unit file.
+///
+/// # Errors
+/// A present unit whose unit file is unknown or unreadable (A2-6: an
+/// active role that cannot be resolved is never treated as absent).
+pub fn discover(
+    units: Vec<UnitState>,
+    read: &dyn Fn(&Path) -> std::io::Result<String>,
+) -> Result<Roles, String> {
+    let mut roles = Roles::default();
+    for u in units.iter().filter(|u| u.present()) {
+        let Some(fragment) = &u.fragment else {
+            return Err(format!(
+                "{} is {} but systemd knows no unit file for it: stop it (`systemctl stop {}`) \
+                 or restore its unit file first",
+                u.name,
+                if u.active { "running" } else { "loaded" },
+                u.name
+            ));
+        };
+        let mut texts = Vec::new();
+        for f in core::iter::once(fragment).chain(&u.dropins) {
+            texts.push(read(f).map_err(|e| {
+                format!("{}: cannot read its unit file {}: {e}", u.name, f.display())
+            })?);
+        }
+        let settings = unit_settings(&texts);
+        match u.name.as_str() {
+            SERVER_UNIT => roles.server = Some(settings),
+            AGENT_UNIT => roles.agent = Some(settings),
+            AGENT_RT_UNIT => roles.agent_rt = true,
+            _ => {}
+        }
+    }
+    roles.units = units;
+    Ok(roles)
+}
+
+/// The `[Service]` settings of a unit file plus drop-ins, in order.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct UnitSettings {
+    /// The last `ExecStart=` (an empty assignment resets it).
+    pub exec_start: Option<String>,
+    /// `EnvironmentFile=` paths, with `true` for the optional `-` form.
+    pub env_files: Vec<(PathBuf, bool)>,
+    /// `Environment=` assignments, in order.
+    pub environment: Vec<(String, String)>,
+}
+
+/// Parses `texts` (unit file, then drop-ins).
+#[must_use]
+pub fn unit_settings(texts: &[String]) -> UnitSettings {
+    let mut s = UnitSettings::default();
+    for text in texts {
+        let mut service = false;
+        for line in text.lines().map(str::trim) {
+            if line.starts_with('[') {
+                service = line == "[Service]";
+                continue;
+            }
+            if !service || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            let Some((k, v)) = line.split_once('=') else {
+                continue;
+            };
+            let v = v.trim();
+            match k.trim() {
+                "ExecStart" => s.exec_start = (!v.is_empty()).then(|| v.to_owned()),
+                "EnvironmentFile" if v.is_empty() => s.env_files.clear(),
+                "EnvironmentFile" => match v.strip_prefix('-') {
+                    Some(p) => s.env_files.push((PathBuf::from(p), true)),
+                    None => s.env_files.push((PathBuf::from(v), false)),
+                },
+                "Environment" if v.is_empty() => s.environment.clear(),
+                "Environment" => {
+                    for w in v.split_whitespace() {
+                        if let Some((k, v)) = unquote(w).split_once('=') {
+                            s.environment.push((k.to_owned(), v.to_owned()));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    s
+}
+
+fn unquote(s: &str) -> &str {
+    s.strip_prefix('"')
+        .and_then(|x| x.strip_suffix('"'))
+        .or_else(|| s.strip_prefix('\'').and_then(|x| x.strip_suffix('\'')))
+        .unwrap_or(s)
+}
+
+/// The environment `settings` give the service: `Environment=` first,
+/// then every `EnvironmentFile=` in order (systemd: files override).
+///
+/// # Errors
+/// A required env file that does not exist, or any env file that exists
+/// but cannot be read (A2-5: never "assume it is empty").
+pub fn unit_env(
+    settings: &UnitSettings,
+    read: &dyn Fn(&Path) -> std::io::Result<String>,
+) -> Result<BTreeMap<String, String>, String> {
+    let mut env: BTreeMap<String, String> = settings.environment.iter().cloned().collect();
+    for (path, optional) in &settings.env_files {
+        let text = match read(path) {
+            Ok(t) => t,
+            Err(e) if *optional && e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("environment file {}: {e}", path.display())),
+        };
+        for line in text.lines().map(str::trim) {
+            if line.is_empty() || line.starts_with('#') || line.starts_with(';') {
+                continue;
+            }
+            if let Some((k, v)) = line.split_once('=') {
+                env.insert(k.trim().to_owned(), unquote(v.trim()).to_owned());
+            }
+        }
+    }
+    Ok(env)
+}
+
+/// The words of an `ExecStart=` after the binary and `subcommand`, with
+/// `$VAR` words expanded from `env` (split on whitespace, as systemd does
+/// for an unbraced `$VAR` word).
+///
+/// # Errors
+/// Not `<bin> <subcommand> …`, or a word systemd would expand in a way not
+/// modelled here (`${…}`, `%` specifiers, `$` inside a word, quoting).
+pub fn exec_args(
+    exec: &str,
+    subcommand: &str,
+    env: &BTreeMap<String, String>,
+) -> Result<Vec<String>, String> {
+    let exec = exec.trim_start_matches(['-', '@', ':', '+', '!']);
+    let mut words = exec.split_whitespace();
+    let _bin = words.next();
+    if words.next() != Some(subcommand) {
+        return Err(format!(
+            "its ExecStart= does not run `rustkube {subcommand}`: {exec:?}"
+        ));
+    }
+    let mut out = Vec::new();
+    for w in words {
+        if let Some(var) = w.strip_prefix('$') {
+            if var.is_empty() || !var.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') {
+                return Err(format!(
+                    "its ExecStart= has an expansion {w:?} uninstall cannot follow"
+                ));
+            }
+            out.extend(
+                env.get(var)
+                    .into_iter()
+                    .flat_map(|v| v.split_whitespace().map(str::to_owned)),
+            );
+        } else if w.contains(['$', '%', '"', '\'', '\\']) {
+            return Err(format!(
+                "its ExecStart= has a word {w:?} uninstall cannot follow"
+            ));
+        } else {
+            out.push(w.to_owned());
+        }
+    }
+    Ok(out)
+}
+
+/// What the installed (or about to be installed) server runs with.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ServerFacts {
+    /// `--data-dir`.
+    pub data_dir: PathBuf,
+    /// Every root holding server state (`--data-dir`, a separate
+    /// `--pki-dir`).
+    pub state_roots: Vec<PathBuf>,
+    /// The server runs its own node (no `disable-agent`).
+    pub runs_node: bool,
+    /// A `disable-agent` voter that routes worker pod CIDRs on this host
+    /// ([`rustkube_server_single::node_network::route_only_peer`]).
+    pub route_only: bool,
+    /// Its pod network backend.
+    pub backend: PodNetworkBackend,
+}
+
+/// [`ServerFacts`] of a server unit with `settings` and environment `env`.
+///
+/// # Errors
+/// The unit's argv cannot be followed, or the configuration it names does
+/// not parse (A2-5: refused, never defaulted).
+pub fn server_facts(
+    settings: &UnitSettings,
+    env: &BTreeMap<String, String>,
+) -> Result<ServerFacts, String> {
+    use rustkube_server_single::cli::{Command as Cli, parse_args_with_config_env};
+    let exec = settings
+        .exec_start
+        .as_deref()
+        .ok_or_else(|| format!("{SERVER_UNIT} has no ExecStart="))?;
+    let args = exec_args(exec, "server", env).map_err(|e| format!("{SERVER_UNIT}: {e}"))?;
+    let config = env.get("RUSTKUBE_CONFIG").map(String::as_str);
+    let cmd = parse_args_with_config_env(core::iter::once("server".to_owned()).chain(args), config)
+        .map_err(|e| {
+            format!(
+                "{SERVER_UNIT}: its configuration (RUSTKUBE_CONFIG={}) does not parse: {e}",
+                config.unwrap_or(rustkube_server_single::config_file::DEFAULT_CONFIG_PATH)
+            )
+        })?;
+    match cmd {
+        Cli::RunSingleNode(cfg) => {
+            let mut state_roots = vec![cfg.data_dir.clone()];
+            state_roots.extend(cfg.pki_dir.clone());
+            Ok(ServerFacts {
+                data_dir: cfg.data_dir.clone(),
+                state_roots,
+                runs_node: !cfg.disable_agent,
+                route_only: rustkube_server_single::node_network::route_only_peer(&cfg),
+                backend: cfg.pod_overlay.backend,
+            })
+        }
+        Cli::RunHaVoter(v) => {
+            let mut state_roots = vec![v.data_dir.clone()];
+            state_roots.extend(v.tls_dir.clone());
+            Ok(ServerFacts {
+                data_dir: v.data_dir.clone(),
+                state_roots,
+                runs_node: false,
+                route_only: false,
+                backend: PodNetworkBackend::HostGw,
+            })
+        }
+        _ => Err(format!(
+            "{SERVER_UNIT}: its ExecStart= does not run a server"
+        )),
+    }
+}
+
+/// What the installed agent runs with.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AgentFacts {
+    /// Its `--data-dir` (the state root uninstall removes).
+    pub data_dir: PathBuf,
+    /// Its env files (`EnvironmentFile=`), in order.
+    pub env_files: Vec<PathBuf>,
+    /// Its full argv after `agent` (literal words, `$RUSTKUBE_AGENT_ARGS`
+    /// expanded in place).
+    pub args: Vec<String>,
+    /// A `--pod-network-backend` it was given (`None`: the control
+    /// plane's, else host-gw).
+    pub backend: Option<PodNetworkBackend>,
+}
+
+/// [`AgentFacts`] of an agent unit with `settings` and environment `env`.
+///
+/// # Errors
+/// The argv cannot be followed or the real agent parser refuses it.
+pub fn agent_facts(
+    settings: &UnitSettings,
+    env: &BTreeMap<String, String>,
+) -> Result<AgentFacts, String> {
+    let exec = settings
+        .exec_start
+        .as_deref()
+        .ok_or_else(|| format!("{AGENT_UNIT} has no ExecStart="))?;
+    let args = exec_args(exec, "agent", env).map_err(|e| format!("{AGENT_UNIT}: {e}"))?;
+    let cfg = match crate::agent::parse_args(&args) {
+        Ok(crate::agent::AgentCommand::Run(cfg)) => cfg,
+        Ok(_) => {
+            return Err(format!(
+                "{AGENT_UNIT}: its ExecStart= does not run an agent"
+            ));
+        }
+        Err(e) => {
+            return Err(format!(
+                "{AGENT_UNIT}: `rustkube agent` refuses its argv: {e}"
+            ));
+        }
+    };
+    Ok(AgentFacts {
+        data_dir: cfg.data_dir.clone(),
+        env_files: settings.env_files.iter().map(|(p, _)| p.clone()).collect(),
+        backend: cfg
+            .pod_overlay_given
+            .backend
+            .then_some(cfg.pod_overlay.backend),
+        args,
+    })
+}
+
+/// `p` with every existing prefix resolved through symlinks (the rest
+/// appended lexically; `p` must be in normal form).
+#[must_use]
+pub fn resolve(p: &Path) -> PathBuf {
+    let mut existing = p.to_path_buf();
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(c) = existing.canonicalize() {
+            let mut out = c;
+            out.extend(rest.iter().rev());
+            return out;
+        }
+        match (
+            existing.file_name().map(ToOwned::to_owned),
+            existing.parent(),
+        ) {
+            (Some(name), Some(parent)) => {
+                rest.push(name);
+                existing = parent.to_path_buf();
+            }
+            _ => return p.to_path_buf(),
+        }
+    }
+}
+
+/// `(st_dev, st_ino)` of the deepest existing directory at or above `p`
+/// and of each of its ancestors.
+fn identities(p: &Path) -> Vec<(u64, u64)> {
+    let mut ids = Vec::new();
+    let mut cur = Some(p);
+    while let Some(c) = cur {
+        if let Ok(m) = std::fs::metadata(c) {
+            ids.push((m.dev(), m.ino()));
+        }
+        cur = c.parent();
+    }
+    ids
+}
+
+/// `true` when the roots `a` and `b` are equal or one holds the other:
+/// lexically after [`resolve`], or by device and inode (a bind mount or
+/// another alias of the same directory).
+#[must_use]
+pub fn roots_overlap(a: &Path, b: &Path) -> bool {
+    let (ra, rb) = (resolve(a), resolve(b));
+    let normal = |p: &Path| {
+        p.components()
+            .all(|c| matches!(c, Component::RootDir | Component::Normal(_)))
+    };
+    if normal(&ra) && normal(&rb) && (ra.starts_with(&rb) || rb.starts_with(&ra)) {
+        return true;
+    }
+    let exists = |p: &Path| std::fs::metadata(p).is_ok();
+    let (ia, ib) = (identities(a), identities(b));
+    (exists(a) && ia.first().is_some_and(|x| ib.contains(x)))
+        || (exists(b) && ib.first().is_some_and(|x| ia.contains(x)))
+}
+
+/// Checks that no root of `agent` overlaps one of `server` (A2-2).
+///
+/// # Errors
+/// The first overlap, with what to do.
+pub fn check_disjoint(agent: &[PathBuf], server: &[PathBuf]) -> Result<(), String> {
+    for a in agent {
+        for s in server {
+            if roots_overlap(a, s) {
+                return Err(format!(
+                    "the agent's state root {} and the server's {} are the same directory or \
+                     one holds the other: give each role its own, separate root \
+                     (install-service --agent --data-dir DIR, the server's data-dir:)",
+                    a.display(),
+                    s.display()
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Reads a file (the default `read` of [`discover`] / [`unit_env`]).
+///
+/// # Errors
+/// As [`std::fs::read_to_string`].
+pub fn read_file(p: &Path) -> std::io::Result<String> {
+    std::fs::read_to_string(p)
+}
+
+#[cfg(test)]
+mod tests;
