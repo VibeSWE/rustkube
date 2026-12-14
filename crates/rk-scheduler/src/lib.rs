@@ -78,7 +78,8 @@ pub use scheduler::{
     DRA_PREBIND_DISABLED, ErrorReport, InvalidConfig, MAX_ASSUME_TTL, NodeGate, NomineeRef,
     PREBIND_CANCELLED, PreemptBasis, PreemptRequest, PreemptionOptions, PreemptionResult, RunStats,
     Scheduler, SchedulerCore, SchedulerEvent, SchedulerOptions, UnschedulableReport,
-    WatchConfirmedBind, establish_bind, prebind_and_bind, prebind_and_bind_with_dra, run_bind,
+    WatchConfirmedBind, WorkerBarrier, establish_bind, prebind_and_bind, prebind_and_bind_with_dra,
+    run_bind,
 };
 pub use shadow::{
     ShadowComparison, ShadowDecision, ShadowNodeState, ShadowOptions, ShadowStats, ShadowVerdict,
