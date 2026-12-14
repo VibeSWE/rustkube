@@ -14,7 +14,7 @@ use rk_kubelet::router::RuntimeRouter;
 use rk_kubelet::runtime::{
     ContainerConfig, IdMapping, PodRuntime, SandboxConfig, UserNamespaceMapping, container_id,
 };
-use rk_kubelet::{Deps, Kubelet, KubeletEnv, SharedClock, TokioClock};
+use rk_kubelet::{Clock as _, Deps, Kubelet, KubeletEnv, SharedClock, TokioClock};
 
 use crate::harness::{
     Harness, NS, base_wall, condition, config, container, exec_handler, exec_probe, pod, status_of,
@@ -1202,7 +1202,7 @@ async fn ungraceful_reboot_with_a_wiped_runtime_restarts_with_bumped_count() {
             .map_or(0, |d| d.as_nanos())
     ));
     let mut h = Harness::start_with(cfg).await;
-    let created = h.create_pod(&pod("web", vec![container("app")]));
+    let created = h.create_pod(&pod("web", vec![container("app"), container("side")]));
     let uid = created.metadata.uid.clone();
     wait_until("running", Duration::from_secs(10), || {
         h.pod("web")
@@ -1210,6 +1210,14 @@ async fn ungraceful_reboot_with_a_wiped_runtime_restarts_with_bumped_count() {
             == Some(true)
     })
     .await;
+    let app_started = h
+        .pod("web")
+        .and_then(|p| {
+            status_of(&p, "app")
+                .and_then(|s| s.state.running.as_ref())
+                .map(|r| r.started_at.clone())
+        })
+        .expect("app startedAt");
     // What attempt 0 left on the persistent log root.
     let logs = h
         .config
@@ -1250,11 +1258,8 @@ async fn ungraceful_reboot_with_a_wiped_runtime_restarts_with_bumped_count() {
         .clone()
         .expect("lastState.terminated");
     assert_eq!((last.exit_code, last.reason.as_str()), (255, "Unknown"));
-    assert!(
-        !last.finished_at.is_zero(),
-        "finishedAt from the lost attempt's log"
-    );
-    assert!(last.started_at.is_zero(), "startedAt unknown: left unset");
+    assert!(!last.finished_at.is_zero(), "finishedAt = recovery time");
+    assert_eq!(last.started_at, app_started, "startedAt as published");
     let ids: Vec<u32> = h
         .containers_named(&uid, "app")
         .iter()
@@ -1267,6 +1272,336 @@ async fn ungraceful_reboot_with_a_wiped_runtime_restarts_with_bumped_count() {
         b"attempt 0\n",
         "the old attempt's log is never reused or truncated"
     );
+
+    // F340-4 (audit2): a kubelet-only restart (same boot, same runtime:
+    // attempt 1 keeps running, its older incarnation is gone) and a forced
+    // status write (another container crashes) keep the reconstructed
+    // `lastState` and the container id.
+    h.restart_kubelet().await;
+    h.rt.crash(&container_id(&uid, "side", 1), 1);
+    wait_until(
+        "status rewritten after side crashed",
+        Duration::from_secs(60),
+        || {
+            h.pod("web")
+                .and_then(|p| status_of(&p, "side").map(|s| s.restart_count))
+                == Some(2)
+        },
+    )
+    .await;
+    let p = h.pod("web").expect("pod");
+    let again = status_of(&p, "app").expect("app");
+    assert_eq!(
+        again.container_id, st.container_id,
+        "same container adopted"
+    );
+    assert_eq!(again.restart_count, 1);
+    assert_eq!(
+        again.last_state.terminated.as_deref(),
+        Some(&last),
+        "kubelet restart erased the reconstructed lastState"
+    );
+    h.kubelet.shutdown().await;
+    drop(std::fs::remove_dir_all(&h.config.log_root));
+}
+
+/// A log root of its own for one F-340 test.
+fn f340_log_root(tag: &str) -> std::path::PathBuf {
+    std::env::temp_dir().join(format!(
+        "rk-kubelet-f340-{tag}-{}-{}",
+        std::process::id(),
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ))
+}
+
+fn f340_starts(h: &Harness, name: &str) -> Vec<String> {
+    h.ops_matching(&format!("start {name}#"))
+        .into_iter()
+        .map(|o| o.op)
+        .collect()
+}
+
+/// Seeds `<attempt>.log` of `container` (what that attempt wrote) with an
+/// old modification time: the logs of a silent long-runner.
+fn f340_seed_log(h: &Harness, pod: &str, uid: &str, container: &str, attempt: u32) -> Vec<u8> {
+    let dir = h
+        .config
+        .log_root
+        .join(format!("{NS}_{pod}_{uid}"))
+        .join(container);
+    std::fs::create_dir_all(&dir).expect("log dir");
+    let body = format!("{container} attempt {attempt}\n").into_bytes();
+    let f = dir.join(format!("{attempt}.log"));
+    std::fs::write(&f, &body).expect("log");
+    std::fs::File::options()
+        .write(true)
+        .open(&f)
+        .and_then(|f| f.set_modified(UNIX_EPOCH + Duration::from_secs(1_600_000_000)))
+        .expect("mtime");
+    body
+}
+
+/// Power cut over the default layout: kubelet and runtime vanish, the new
+/// boot's runtime (fresh tmpfs run dir) knows nothing; `scripts` are set on
+/// it before the kubelet comes back.
+async fn f340_power_cut(h: &mut Harness, scripts: &[(&str, ContainerScript)]) {
+    h.kubelet.shutdown().await;
+    h.rt = Arc::new(FakeRuntime::new(Arc::clone(&h.clock)));
+    for (name, s) in scripts {
+        h.rt.script(name, s.clone());
+    }
+    h.restart_kubelet().await;
+}
+
+/// F340-1 (audit2): a dead sandbox (persistent run dir, dead pins: the
+/// runtime kept the records, `A` exited 0, `B` lost) is re-created. Under
+/// `OnFailure` the completed container is NOT run again (upstream
+/// `computePodActions` decides from the statuses before the teardown); the
+/// lost one restarts as `previous + 1` with its recorded exit as
+/// `lastState`.
+#[tokio::test(start_paused = true)]
+async fn f340_recreated_sandbox_never_reruns_completed_onfailure_work() {
+    let h = Harness::start().await;
+    h.rt.script(
+        "done",
+        ContainerScript::exits_after(Duration::from_secs(1), 0),
+    );
+    let mut p = pod("mixed", vec![container("done"), container("work")]);
+    p.spec.restart_policy = "OnFailure".to_owned();
+    let uid = h.create_pod(&p).metadata.uid;
+    wait_until(
+        "done exited 0, work running",
+        Duration::from_secs(30),
+        || {
+            h.pod("mixed").is_some_and(|p| {
+                status_of(&p, "done")
+                    .and_then(|s| s.state.terminated.as_ref())
+                    .is_some_and(|t| t.exit_code == 0)
+                    && status_of(&p, "work").is_some_and(|s| s.state.running.is_some())
+            })
+        },
+    )
+    .await;
+    h.rt.lose_sandbox(&uid);
+    wait_until(
+        "work restarted as attempt 1",
+        Duration::from_secs(60),
+        || {
+            h.pod("mixed").is_some_and(|p| {
+                status_of(&p, "work")
+                    .is_some_and(|s| s.restart_count == 1 && s.state.running.is_some())
+            })
+        },
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(
+        f340_starts(&h, "done"),
+        ["start done#0"],
+        "completed OnFailure container ran again"
+    );
+    let p = h.pod("mixed").expect("pod");
+    let done = status_of(&p, "done").expect("done");
+    let t = done.state.terminated.as_ref().expect("done terminated");
+    assert_eq!((t.exit_code, done.restart_count), (0, 0));
+    let work = status_of(&p, "work").expect("work");
+    let last = work.last_state.terminated.as_ref().expect("work lastState");
+    assert_eq!(
+        last.exit_code, 137,
+        "the recorded exit, not an invented one"
+    );
+    assert_eq!(f340_starts(&h, "work"), ["start work#0", "start work#1"]);
+    h.kubelet.shutdown().await;
+}
+
+/// F340-1 (audit2): a running `Never` Job whose sandbox died is not run
+/// again; the pod fails.
+#[tokio::test(start_paused = true)]
+async fn f340_recreated_sandbox_never_reruns_a_never_job() {
+    let h = Harness::start().await;
+    let mut p = pod("job", vec![container("job")]);
+    p.spec.restart_policy = "Never".to_owned();
+    let uid = h.create_pod(&p).metadata.uid;
+    wait_until("job running", Duration::from_secs(30), || {
+        h.pod("job")
+            .and_then(|p| status_of(&p, "job").map(|s| s.state.running.is_some()))
+            == Some(true)
+    })
+    .await;
+    h.rt.lose_sandbox(&uid);
+    wait_until("Never pod Failed", Duration::from_secs(60), || {
+        h.pod("job").is_some_and(|p| p.status.phase == "Failed")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(
+        f340_starts(&h, "job"),
+        ["start job#0"],
+        "Never job ran again"
+    );
+    h.kubelet.shutdown().await;
+}
+
+/// F340-2 (audit2): an ephemeral container that ran before a power cut
+/// over the default layout is one-shot: never started again, its old id
+/// and log never reused.
+#[tokio::test(start_paused = true)]
+async fn f340_ephemeral_container_is_not_rerun_after_a_power_cut() {
+    let mut cfg = config();
+    cfg.log_root = f340_log_root("eph");
+    let mut h = Harness::start_with(cfg).await;
+    let uid = h
+        .create_pod(&pod("web", vec![container("app")]))
+        .metadata
+        .uid;
+    wait_until("app running", Duration::from_secs(30), || {
+        h.pod("web")
+            .and_then(|p| status_of(&p, "app").map(|s| s.state.running.is_some()))
+            == Some(true)
+    })
+    .await;
+    let mut p = h.pod("web").expect("pod");
+    p.spec.ephemeral_containers.push(v1::EphemeralContainer {
+        ephemeral_container_common: v1::EphemeralContainerCommon {
+            name: "debugger".to_owned(),
+            image: "registry.local/debug:1.0".to_owned(),
+            ..v1::EphemeralContainerCommon::default()
+        },
+        target_container_name: String::new(),
+    });
+    p.metadata.generation += 1;
+    h.api.force_update(&p).expect("add debugger");
+    wait_until("debugger running", Duration::from_secs(30), || {
+        h.pod("web").is_some_and(|p| {
+            p.status
+                .ephemeral_container_statuses
+                .iter()
+                .any(|s| s.name == "debugger" && s.state.running.is_some())
+        })
+    })
+    .await;
+    let log = f340_seed_log(&h, "web", &uid, "debugger", 0);
+    f340_seed_log(&h, "web", &uid, "app", 0);
+    f340_power_cut(&mut h, &[]).await;
+    wait_until("app restarted", Duration::from_secs(60), || {
+        h.pod("web")
+            .and_then(|p| status_of(&p, "app").map(|s| s.restart_count))
+            == Some(1)
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert!(
+        f340_starts(&h, "debugger").is_empty() && h.ops_matching("create debugger#").is_empty(),
+        "ephemeral container ran again after the power cut: {:?}",
+        h.rt.op_names()
+    );
+    let dir = h
+        .config
+        .log_root
+        .join(format!("{NS}_web_{uid}"))
+        .join("debugger");
+    assert_eq!(std::fs::read(dir.join("0.log")).expect("0.log"), log);
+    h.kubelet.shutdown().await;
+    drop(std::fs::remove_dir_all(&h.config.log_root));
+}
+
+/// F340-3 (audit2): after a power cut over the default layout the logs
+/// give only the attempt count. A completed init container keeps its
+/// published `Completed`/0 as `lastState` when it runs again in the new
+/// sandbox; a real prior failure keeps its exit 1; a silent long-runner
+/// (last log line long ago) is lost at recovery time (255 / `Unknown`,
+/// `startedAt` as published), never at its log's modification time.
+#[tokio::test(start_paused = true)]
+async fn f340_power_cut_history_comes_from_the_published_status_not_logs() {
+    let mut cfg = config();
+    cfg.log_root = f340_log_root("hist");
+    let mut h = Harness::start_with(cfg).await;
+    h.rt.script(
+        "init",
+        ContainerScript::exits_after(Duration::from_secs(1), 0),
+    );
+    h.rt.script(
+        "crash",
+        ContainerScript::exits_after(Duration::from_secs(1), 1),
+    );
+    let mut p = pod("web", vec![container("app"), container("crash")]);
+    p.spec.init_containers = vec![container("init")];
+    let uid = h.create_pod(&p).metadata.uid;
+    wait_until(
+        "app running, crash backing off",
+        Duration::from_secs(60),
+        || {
+            h.pod("web").is_some_and(|p| {
+                status_of(&p, "app").is_some_and(|s| s.state.running.is_some())
+                    && status_of(&p, "crash").is_some_and(|s| {
+                        s.state
+                            .waiting
+                            .as_ref()
+                            .is_some_and(|w| w.reason == "CrashLoopBackOff")
+                    })
+            })
+        },
+    )
+    .await;
+    let before = h.pod("web").expect("pod");
+    let app_started = status_of(&before, "app")
+        .and_then(|s| s.state.running.as_ref())
+        .map(|r| r.started_at.clone())
+        .expect("app startedAt");
+    let crash_rc = status_of(&before, "crash").expect("crash").restart_count;
+    f340_seed_log(&h, "web", &uid, "init", 0);
+    f340_seed_log(&h, "web", &uid, "app", 0);
+    for a in 0..=u32::try_from(crash_rc).expect("rc") {
+        f340_seed_log(&h, "web", &uid, "crash", a);
+    }
+    let cut = h.clock.now();
+    f340_power_cut(
+        &mut h,
+        &[(
+            "init",
+            ContainerScript::exits_after(Duration::from_secs(1), 0),
+        )],
+    )
+    .await;
+    wait_until(
+        "app restarted as attempt 1",
+        Duration::from_secs(60),
+        || {
+            h.pod("web").is_some_and(|p| {
+                status_of(&p, "app")
+                    .is_some_and(|s| s.restart_count == 1 && s.state.running.is_some())
+            })
+        },
+    )
+    .await;
+    let p = h.pod("web").expect("pod");
+    let init = status_of(&p, "init").expect("init");
+    assert_eq!(init.restart_count, 1, "init ran again in the new sandbox");
+    let last = init.last_state.terminated.as_ref().expect("init lastState");
+    assert_eq!(
+        (last.exit_code, last.reason.as_str()),
+        (0, "Completed"),
+        "completed init reported as a failure"
+    );
+    let app = status_of(&p, "app").expect("app");
+    let last = app.last_state.terminated.as_ref().expect("app lastState");
+    assert_eq!((last.exit_code, last.reason.as_str()), (255, "Unknown"));
+    let finished = rk_kubelet::api::time_to_system(&last.finished_at).expect("finishedAt");
+    assert!(
+        finished + Duration::from_secs(5) >= cut,
+        "finishedAt {finished:?} is not the recovery time ({cut:?}): taken from the log"
+    );
+    assert_eq!(last.started_at, app_started, "startedAt as published");
+    let crash = status_of(&p, "crash").expect("crash");
+    let last = crash
+        .last_state
+        .terminated
+        .as_ref()
+        .expect("crash lastState");
+    assert_eq!(last.exit_code, 1, "the real prior failure");
+    assert!(crash.restart_count > crash_rc, "never an old attempt again");
     h.kubelet.shutdown().await;
     drop(std::fs::remove_dir_all(&h.config.log_root));
 }
