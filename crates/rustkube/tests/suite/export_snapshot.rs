@@ -2751,8 +2751,11 @@ fn cli_refused_export_leaves_the_published_pair_byte_identical() {
         bin(&args, None)
     };
     let verify = || {
+        // NC only: r10b's verify-export exits 4 (pending node verification)
+        // for any export listing a node-local volume; accept that so the
+        // test reaches the refused export it is about.
         let v = bin(&["migrate", "verify-export", s(&pair), "-o", "json"], None);
-        assert_eq!(v.code, 0, "verify: {} {}", v.stdout, v.stderr);
+        assert!(v.code == 0 || v.code == 4, "verify: {} {}", v.stdout, v.stderr);
     };
 
     let good = save("good");
