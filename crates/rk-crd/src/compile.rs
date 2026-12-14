@@ -665,8 +665,14 @@ fn condition_true(crd: &CustomResourceDefinition, t: &str) -> bool {
 
 /// Upstream `requirePrunedDefaults(old)` inverted: whether any version of
 /// the stored `old` object has a default [`CompiledSchema::prune_defaults`]
-/// would change (`schemaHasUnprunedDefaults`; a version that does not
-/// compile counts as none, as upstream ignores its error).
+/// would change (`schemaHasUnprunedDefaults`,
+/// `apis/apiextensions/validation/validation.go:1781-1813`). Only a version
+/// that passes upstream's `ValidateStructural` counts (F-320 audit2 R6-6):
+/// it is compiled with [`SchemaAdmission::Strict`] (structural rules only;
+/// compilation never validates defaults), independently of the Stored-mode
+/// compatibility that keeps a legacy rc16 schema serving. Any other version,
+/// a legacy nonstructural one included, counts as none, as upstream ignores
+/// its error.
 #[must_use]
 pub fn old_has_unpruned_defaults(old: &CustomResourceDefinition) -> bool {
     old.spec
@@ -692,7 +698,7 @@ pub fn old_has_unpruned_defaults(old: &CustomResourceDefinition) -> bool {
                 return false;
             };
             let opts = CompileOptions {
-                admission: SchemaAdmission::Stored,
+                admission: SchemaAdmission::Strict,
                 ..CompileOptions::default()
             };
             CompiledSchema::compile_with_options(&p, &opts)
