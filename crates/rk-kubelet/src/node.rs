@@ -847,20 +847,8 @@ pub fn stored_primary_pod_cidr(
 /// the configured pod CIDR differs from its stored primary
 /// ([`stored_primary_pod_cidr`], see [`register_node`]).
 fn check_adopted_pod_cidr(cfg: &KubeletConfig, existing: &v1::Node) -> Result<()> {
-    let stored = match stored_primary_pod_cidr(existing) {
-        Ok(stored) => stored.unwrap_or_default(),
-        Err((scalar, first)) => {
-            return Err(crate::error::err(
-                crate::error::ErrorKind::PodCidrRefused,
-                format!(
-                    "node {:?} has inconsistent pod CIDRs: spec.podCIDR {scalar:?} but \
-                     spec.podCIDRs[0] {first:?}; repair the Node (both must name the same \
-                     primary range) before this kubelet adopts it",
-                    cfg.node_name
-                ),
-            ));
-        }
-    };
+    // DO NOT LAND (F-326 D1 mutation NC): r1's check, spec.podCIDR only.
+    let stored = existing.spec.pod_cidr.as_str();
     match cfg.pod_cidr.as_deref().map(str::trim) {
         Some(want) if !stored.is_empty() && want != stored => Err(crate::error::err(
             crate::error::ErrorKind::PodCidrRefused,
