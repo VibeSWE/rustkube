@@ -551,7 +551,7 @@ impl Layout {
     /// Its configured `--cni-bin-dir` (the agent parser's, default
     /// `/opt/cni/bin`) becomes its data dir's configured CNI search path.
     pub fn add_agent(&mut self, agent: &crate::hostroles::AgentFacts) {
-        push_unique(&mut self.data_dirs, agent.data_dir.clone());
+        // NEGATIVE CONTROL A2-2: the worker's own data dir is never scanned.
         self.agent_data_dir = Some(agent.data_dir.clone());
         self.agent = Some(agent.clone());
         self.add_agent_cni(agent);
