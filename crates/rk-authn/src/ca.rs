@@ -13,11 +13,11 @@ use ring::signature::{ECDSA_P256_SHA256_ASN1_SIGNING, EcdsaKeyPair, KeyPair as _
 use zeroize::Zeroizing;
 
 use crate::clock::Clock;
+use crate::csr::{ParsedCsr, SubjectAttributes};
 use crate::der::{
     self, OID_AUTHORITY_KEY_IDENTIFIER, OID_BASIC_CONSTRAINTS, OID_EKU_CLIENT_AUTH,
     OID_EKU_SERVER_AUTH, OID_EXT_KEY_USAGE, OID_KEY_USAGE, OID_SUBJECT_ALT_NAME,
     OID_SUBJECT_KEY_IDENTIFIER, TAG_CTX_EXPLICIT_0, TAG_CTX_EXPLICIT_3, TAG_CTX_IMPLICIT_0,
-    TAG_CTX_IMPLICIT_2, TAG_CTX_IMPLICIT_7,
 };
 use crate::error::{AuthError, AuthResult};
 
@@ -239,6 +239,17 @@ pub struct LeafCertSpec {
     pub validity_secs: u64,
     /// Backdate `notBefore` by this many seconds (default 300 s).
     pub not_before_skew_secs: u64,
+    /// The other standard subject attributes (`C`, `ST`, `L`, `street`,
+    /// `postalCode`, `OU`, `serialNumber`; default none).
+    pub subject_attributes: SubjectAttributes,
+    /// Subject Alternative Name `rfc822Name`s (default none).
+    pub email_addresses: Vec<String>,
+    /// Subject Alternative Name `uniformResourceIdentifier`s (default none).
+    pub uris: Vec<String>,
+    /// `true` for [`Self::from_request`]: the subject and SANs are a
+    /// signature-verified request's, signed as requested (an absent `CN`
+    /// included) without the operator-input checks other leaves get.
+    pub from_request: bool,
 }
 
 impl LeafCertSpec {
@@ -255,6 +266,37 @@ impl LeafCertSpec {
             key_usage: KeyUsageBits::DIGITAL_SIGNATURE,
             validity_secs: DEFAULT_LEAF_VALIDITY_SECS,
             not_before_skew_secs: DEFAULT_NOT_BEFORE_SKEW_SECS,
+            subject_attributes: SubjectAttributes::default(),
+            email_addresses: Vec::new(),
+            uris: Vec::new(),
+            from_request: false,
+        }
+    }
+
+    /// The certificate upstream `authority.Sign` (v1.37.3) builds from a
+    /// parsed request: the request's subject as Go `pkix.Name` carries it
+    /// (`CN`, which may be absent, `O` and the [`SubjectAttributes`]; other
+    /// attributes such as the Kubernetes user `UID` are not part of
+    /// `pkix.Name`'s marshalled form and are dropped, as upstream drops
+    /// them) and its DNS, e-mail, IP and URI SANs. Every requested extension
+    /// is discarded; the caller sets usages and lifetime (client
+    /// authentication and the default lifetime until then).
+    #[must_use]
+    pub fn from_request(csr: &ParsedCsr) -> Self {
+        Self {
+            common_name: csr.subject_cn.clone().unwrap_or_default(),
+            organizations: csr.subject_orgs.clone(),
+            uid: None,
+            dns_names: csr.dns_names.clone(),
+            ip_addresses: csr.ip_addresses.clone(),
+            usages: LeafKeyUsage::ClientAuth,
+            key_usage: KeyUsageBits::DIGITAL_SIGNATURE,
+            validity_secs: DEFAULT_LEAF_VALIDITY_SECS,
+            not_before_skew_secs: DEFAULT_NOT_BEFORE_SKEW_SECS,
+            subject_attributes: csr.subject_attributes.clone(),
+            email_addresses: csr.email_addresses.clone(),
+            uris: csr.uris.clone(),
+            from_request: true,
         }
     }
 
@@ -275,6 +317,10 @@ impl LeafCertSpec {
             key_usage: KeyUsageBits::DIGITAL_SIGNATURE,
             validity_secs: DEFAULT_LEAF_VALIDITY_SECS,
             not_before_skew_secs: DEFAULT_NOT_BEFORE_SKEW_SECS,
+            subject_attributes: SubjectAttributes::default(),
+            email_addresses: Vec::new(),
+            uris: Vec::new(),
+            from_request: false,
         }
     }
 
@@ -788,8 +834,12 @@ impl ClusterCa {
             .ok_or_else(|| AuthError::invalid_argument("leaf notAfter timestamp overflow"))?
             .min(self.not_after_unix);
 
-        let subject_der =
-            der::encode_name_with_uid(&spec.common_name, &spec.organizations, spec.uid.as_deref());
+        let subject_der = der::encode_name_full(
+            &spec.common_name,
+            &spec.organizations,
+            &spec.subject_attributes,
+            spec.uid.as_deref(),
+        );
         let leaf_ski = compute_ski(leaf_pub);
 
         let exts = build_leaf_extensions(
@@ -798,7 +848,9 @@ impl ClusterCa {
             &leaf_ski,
             &self.subject_key_id,
             &spec.dns_names,
+            &spec.email_addresses,
             &spec.ip_addresses,
+            &spec.uris,
         );
         let tbs = build_tbs_certificate_with_spki(
             serial,
@@ -838,6 +890,18 @@ pub struct IssuedCertificate {
 }
 
 fn validate_leaf_spec(spec: &LeafCertSpec) -> AuthResult<()> {
+    if spec.from_request {
+        // Go `x509.CreateCertificate` signs whatever subject and SANs the
+        // verified request carried (its SANs already passed Go's
+        // `parseSANExtension` rules when the request was parsed).
+        return if spec.validity_secs == 0 {
+            Err(AuthError::invalid_argument(
+                "leaf validity_secs must be greater than zero",
+            ))
+        } else {
+            Ok(())
+        };
+    }
     validate_dn_component("leaf common_name", &spec.common_name)?;
     for org in &spec.organizations {
         validate_dn_component("leaf organization", org)?;
@@ -1140,7 +1204,9 @@ fn build_leaf_extensions(
     leaf_ski: &[u8; 20],
     ca_ski: &[u8],
     dns_names: &[String],
+    email_addresses: &[String],
     ip_addresses: &[IpAddr],
+    uris: &[String],
 ) -> Vec<u8> {
     let mut seq_body = Vec::new();
 
@@ -1190,23 +1256,13 @@ fn build_leaf_extensions(
         ));
     }
 
-    // SubjectAltName (if DNS or IP SANs were supplied)
-    if !dns_names.is_empty() || !ip_addresses.is_empty() {
-        let mut san_body = Vec::new();
-        for dns in dns_names {
-            san_body.extend_from_slice(&der::encode_tlv(TAG_CTX_IMPLICIT_2, dns.as_bytes()));
-        }
-        for ip in ip_addresses {
-            match ip {
-                IpAddr::V4(v4) => {
-                    san_body.extend_from_slice(&der::encode_tlv(TAG_CTX_IMPLICIT_7, &v4.octets()));
-                }
-                IpAddr::V6(v6) => {
-                    san_body.extend_from_slice(&der::encode_tlv(TAG_CTX_IMPLICIT_7, &v6.octets()));
-                }
-            }
-        }
-        let san_val = der::encode_sequence(&san_body);
+    // SubjectAltName (if any SAN was supplied), Go `marshalSANs` order.
+    if !dns_names.is_empty()
+        || !email_addresses.is_empty()
+        || !ip_addresses.is_empty()
+        || !uris.is_empty()
+    {
+        let san_val = der::encode_san_value(dns_names, email_addresses, ip_addresses, uris);
         seq_body.extend_from_slice(&der::encode_extension(
             OID_SUBJECT_ALT_NAME,
             false,
