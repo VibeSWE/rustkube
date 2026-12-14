@@ -23,6 +23,10 @@ use crate::tz::{Location, civil_from_days, days_from_civil};
 const STAR_BIT: u64 = 1 << 63;
 
 const SECS_PER_DAY: i64 = 86_400;
+/// `0001-01-01T00:00:00Z`: the first second RFC 3339 / `time.Parse` reads.
+const RFC3339_MIN_SECS: i64 = -62_135_596_800;
+/// `10000-01-01T00:00:00Z`: one past the last second RFC 3339 can carry.
+const RFC3339_MAX_SECS: i64 = 253_402_300_800;
 
 /// A field's inclusive bounds and optional value names.
 #[derive(Clone, Copy)]
@@ -455,6 +459,13 @@ impl SpecSchedule {
     /// activation within five years).
     fn next(&self, secs: i64, local: &Location) -> Option<i64> {
         let loc = self.location.as_ref().unwrap_or(local);
+        // F-332: `secs` is a user-settable status / metadata time (any i64
+        // over protobuf); outside years 0001..=9999 (what RFC 3339 JSON can
+        // carry) nothing is scheduled, instead of overflowing the civil
+        // calendar math below.
+        if !(RFC3339_MIN_SECS..RFC3339_MAX_SECS).contains(&secs) {
+            return None;
+        }
         // Start at the earliest possible time (the upcoming second).
         let mut t = secs + 1;
         let mut added = false;
@@ -561,6 +572,24 @@ mod tests {
 
     fn utc(y: i64, mo: i64, d: i64, h: i64, mi: i64, s: i64) -> i64 {
         days_from_civil(y, mo, d) * SECS_PER_DAY + h * 3600 + mi * 60 + s
+    }
+
+    /// F-332: a schedule base time outside years 0001..=9999 (any i64 over
+    /// protobuf) schedules nothing instead of overflowing the calendar math.
+    #[test]
+    fn out_of_range_base_time_schedules_nothing() {
+        let s = parse_standard("*/5 * * * *").unwrap();
+        let utc = Location::utc();
+        for secs in [
+            i64::MAX,
+            i64::MAX - 1,
+            RFC3339_MAX_SECS,
+            i64::MIN,
+            RFC3339_MIN_SECS - 1,
+        ] {
+            assert_eq!(s.next(secs, 0, &utc), None, "{secs}");
+        }
+        assert!(s.next(RFC3339_MAX_SECS - 86_400 * 400, 0, &utc).is_some());
     }
 
     fn next(spec: &str, from: i64) -> Option<i64> {
