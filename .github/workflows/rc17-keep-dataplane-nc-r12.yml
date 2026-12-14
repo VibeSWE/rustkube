@@ -1,0 +1,56 @@
+# DO-NOT-LAND: branch-only RC16FC-07 negative control.
+name: rc17-keep-dataplane-nc-r12
+on:
+  push:
+    branches: [t3/rc17-restart-keep-dataplane-nc-r12]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  PKGS: -p rk-proxy-model -p rk-proxy-nft -p rk-proxy -p rk-netpol-nft -p rustkube-server-single -p rustkube
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # R11-1: r11 b8e242c8e + the R12 model tests.
+          - leg: r11-plus-r12-model-tests
+            fix: 71d0396e799db087c4b957cd3585ec6b9df82363
+            pkg: rk-proxy-model
+            filter: test(/r12_r11_1_/) | test(/kep_1669_/)
+          # R9-1: r9 877e568a5 + the r10 tests + the R12 exact-match test.
+          - leg: r9-plus-r12-r9-1-test
+            fix: d94b96946edcf0dd34645ca4d7ec5180cfff8b72
+            pkg: rk-proxy-nft
+            filter: test(/r12_r9_1_/)
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git checkout -q "${{ matrix.fix }}" && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: base plus the new tests (expected to FAIL for the intended reasons)
+        run: |
+          set -o pipefail
+          cargo nextest run --locked -p ${{ matrix.pkg }} --no-fail-fast -j 2 --build-jobs 2 --success-output never --failure-output final -E '${{ matrix.filter }}' 2>&1 | tee nc.log || true
+          grep -E "PASS|FAIL|Summary" nc.log
