@@ -4487,6 +4487,102 @@ async fn delete_and_scale_reach_dynamic_webhooks() {
     assert_eq!(r.body["spec"]["replicas"], 3);
 }
 
+/// F-332-R5-3: an rc16 legacy pending Pod (saturating-seconds
+/// `deletionTimestamp = start + 300e9`, a five-digit year, held by a
+/// finalizer) put straight into storage reaches a Pod `DELETE` webhook as
+/// an `oldObject` that decodes as a core/v1 Pod (it is read Go-shaped from
+/// storage), so a webhook that requires exactly that lets a force through.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pod_delete_webhook_decodes_a_legacy_pending_pods_old_object() {
+    const T: i64 = 1_800_000_000;
+    const G: i64 = 300_000_000_000;
+    let p = pki();
+    let mock = serve(
+        &p,
+        Arc::new(|_path, review| {
+            let raw = serde_json::to_vec(&review["request"]["oldObject"]).unwrap();
+            match rk_wire::decode_json::<rk_api_core::Pod>(
+                &raw,
+                &DecodeOptions::default(),
+                &mut Vec::new(),
+            ) {
+                Ok(_) => ok(allow(review)),
+                Err(e) => ok(deny(
+                    review,
+                    400,
+                    &format!("oldObject is not a core/v1 Pod: {e:?}"),
+                )),
+            }
+        }),
+    )
+    .await;
+    let api = pipeline(&p, mock.port, true);
+    let ca = ca_b64(&p);
+
+    let mut pod = rk_api_core::Pod::default();
+    pod.metadata.name = "rc16".to_owned();
+    pod.metadata.namespace = "default".to_owned();
+    pod.metadata.uid = "00000000-0000-0000-0000-0000000000a2".to_owned();
+    pod.metadata.creation_timestamp = rk_api_meta::Time::from_unix_seconds(T - 100);
+    pod.metadata.finalizers = vec!["example.com/hold".to_owned()];
+    pod.metadata.deletion_timestamp = Some(rk_api_meta::Time::from_unix_seconds(T + G));
+    pod.metadata.deletion_grace_period_seconds = Some(G);
+    pod.spec.node_name = "offline".to_owned();
+    pod.spec.containers = Some(vec![rk_api_core::core_v1::Container {
+        name: "c".to_owned(),
+        image: "busybox".to_owned(),
+        ..rk_api_core::core_v1::Container::default()
+    }]);
+    rk_api_core::defaults::apply_defaults_pod(&mut pod);
+    let mut raw = Vec::new();
+    rk_wire::encode_protobuf(&pod, &mut raw).unwrap();
+    api.store()
+        .txn(TxnRequest {
+            key: Bytes::from_static(b"/registry/pods/default/rc16"),
+            expect: ExpectRev::Absent,
+            op: WriteOp::Put {
+                value: Bytes::from(raw),
+                ttl_secs: None,
+                rv_offset: None,
+            },
+            return_flags: TxnReturnFlags {
+                return_prev: false,
+                return_current: false,
+            },
+        })
+        .await
+        .unwrap();
+    api.set_validating_webhook_configurations(&[validating(
+        "pods",
+        vec![webhook(
+            "pods.example.com",
+            url_client(&mock, "/pods", &ca),
+            &json!({"rules": [{"operations": ["DELETE"], "apiGroups": [""], "apiVersions": ["v1"],
+                               "resources": ["pods"]}]}),
+        )],
+    )])
+    .unwrap();
+
+    let r = req(
+        &api,
+        Method::Delete,
+        "/api/v1/namespaces/default/pods/rc16",
+        &json!({"kind": "DeleteOptions", "apiVersion": "v1", "gracePeriodSeconds": 0}),
+    )
+    .await;
+    assert_eq!(r.code, 200, "force DELETE: {}", r.body);
+    assert_eq!(mock.count("/pods"), 1);
+    assert_eq!(
+        r.body["metadata"]["deletionGracePeriodSeconds"], 0,
+        "{}",
+        r.body
+    );
+    assert_eq!(
+        r.body["metadata"]["finalizers"],
+        json!(["example.com/hold"])
+    );
+}
+
 fn crd_two_versions(group_plural: (&str, &str), kind: &str, extra: &Value) -> Value {
     let (group, plural) = group_plural;
     let schema = json!({"openAPIV3Schema": {"type": "object", "properties": {
