@@ -324,14 +324,13 @@ pub trait NftBackend: Send + Sync {
         Ok(None)
     }
 
-    /// R6 P1-2: creator of the raw `NETLINK_ROUTE` sockets that the
-    /// applier's DEFAULT local route ([`crate::discover_local_route_table`])
-    /// and address ([`crate::discover_local_node_port_addrs`]) discovery use
-    /// to scope UDP conntrack eviction.
+    /// R6 P1-2: creator of the raw `NETLINK_ROUTE` sockets for local route
+    /// discovery in the backend's namespace (the `_via` form of
+    /// [`crate::discover_local_route_table`]).
     ///
     /// A backend bound to a network namespace MUST return a creator that
     /// only yields sockets in THAT namespace (or fails, in which case the
-    /// discovery — and every eviction depending on it — fails closed).
+    /// discovery fails closed).
     /// [`NetlinkNftBackend`] brackets each `socket()` with its pinned
     /// namespace checks. `None` (the default, e.g. [`FakeNftBackend`]) means
     /// the backend has no kernel namespace: the calling thread's is used.
@@ -5377,13 +5376,11 @@ mod tests {
 
     /// R6 P1-2 (a): the backend's `NETLINK_ROUTE` discovery socket is kept
     /// only when the calling thread is in the PINNED namespace immediately
-    /// before AND after `socket()`; otherwise route and address discovery
-    /// fail closed before any request, and a created socket is closed.
+    /// before AND after `socket()`; otherwise route discovery fails closed
+    /// before any request, and a created socket is closed.
     #[test]
     fn r6_p1_2_route_socket_opener_is_bracketed_by_pinned_netns() {
-        use crate::conntrack::{
-            discover_local_node_port_addrs_via, discover_local_route_table_via,
-        };
+        use crate::conntrack::discover_local_route_table_via;
 
         let original = test_netns();
         let other = NetnsId {
@@ -5395,54 +5392,47 @@ mod tests {
             .route_socket_opener()
             .expect("a namespace-pinned backend supplies a route socket opener");
         assert!(FakeNftBackend::new().route_socket_opener().is_none());
-        let tailscale = rk_proxy_model::TailscaleConfig::default();
 
         for (before, after) in [(original, other), (other, original)] {
-            for addrs in [false, true] {
-                let samples = Cell::new(0usize);
-                io_fault::install_netns(move || {
-                    let n = samples.get();
-                    samples.set(n + 1);
-                    Some(if n == 0 { before } else { after })
-                });
-                let (client, server) = r4_socketpair();
-                let created = std::rc::Rc::new(Cell::new(false));
-                let flag = created.clone();
-                let mut fresh = Some(client);
-                io_fault::install_route_socket(move || {
-                    flag.set(true);
-                    fresh.take()
-                });
-                let res = if addrs {
-                    discover_local_node_port_addrs_via(&tailscale, opener.as_ref()).map(drop)
-                } else {
-                    discover_local_route_table_via(opener.as_ref()).map(drop)
-                };
-                let peer = if created.get() {
-                    r4_next_request_type(&server)
-                } else {
-                    None
-                };
-                io_fault::clear();
+            let samples = Cell::new(0usize);
+            io_fault::install_netns(move || {
+                let n = samples.get();
+                samples.set(n + 1);
+                Some(if n == 0 { before } else { after })
+            });
+            let (client, server) = r4_socketpair();
+            let created = std::rc::Rc::new(Cell::new(false));
+            let flag = created.clone();
+            let mut fresh = Some(client);
+            io_fault::install_route_socket(move || {
+                flag.set(true);
+                fresh.take()
+            });
+            let res = discover_local_route_table_via(opener.as_ref()).map(drop);
+            let peer = if created.get() {
+                r4_next_request_type(&server)
+            } else {
+                None
+            };
+            io_fault::clear();
 
-                let when = if before == original {
-                    "after"
-                } else {
-                    "before"
-                };
-                let err = res.expect_err("namespace switch across route socket creation");
-                assert_eq!(err.kind(), NftErrorKind::Io, "{err}");
-                assert!(
-                    err.context().contains("NETLINK_ROUTE discovery socket"),
-                    "{err}"
-                );
-                assert!(
-                    err.detail().contains(&format!("({when} socket creation)")),
-                    "{err}"
-                );
-                assert_eq!(created.get(), before == original, "addrs={addrs}");
-                assert_eq!(peer, None, "route socket closed without any request");
-            }
+            let when = if before == original {
+                "after"
+            } else {
+                "before"
+            };
+            let err = res.expect_err("namespace switch across route socket creation");
+            assert_eq!(err.kind(), NftErrorKind::Io, "{err}");
+            assert!(
+                err.context().contains("NETLINK_ROUTE discovery socket"),
+                "{err}"
+            );
+            assert!(
+                err.detail().contains(&format!("({when} socket creation)")),
+                "{err}"
+            );
+            assert_eq!(created.get(), before == original);
+            assert_eq!(peer, None, "route socket closed without any request");
         }
 
         // Both samples in the pinned namespace: the socket is handed out.
