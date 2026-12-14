@@ -70,7 +70,7 @@ jobs:
               RUSTKUBE_SERVER_SINGLE_BIN=/opt/rkwal/bin/rustkube-server-single CARGO_INCREMENTAL=0 \
               cargo test --locked -p rustkube-server-single --test suite -- --exact "$t" --nocapture --test-threads=1 > "../out/${t##*::}.log" 2>&1
             rc=$?
-            ran=$(grep -cE "^test $t \.\.\. (ok|FAILED)" "../out/${t##*::}.log")
+            ran=$(grep -E '^test result:' "../out/${t##*::}.log" | grep -cE '(1 passed; 0 failed|0 passed; 1 failed)')   # --nocapture splits the "test X ... ok" line
             why=$(grep -m1 -E "panicked at|RESIDUAL|startup must fail|kept running|expected an interior|modifies nothing" "../out/${t##*::}.log" | cut -c1-220)
             if [ "$ran" -ne 1 ]; then v=NOT_RUN; elif [ $rc -eq 0 ]; then v=PASS; else v=FAIL; fi
             echo "CASE ${t##*::} $v rc=$rc ${why}" | tee -a ../out/cases.txt
