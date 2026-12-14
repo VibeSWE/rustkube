@@ -102,6 +102,16 @@ impl Root {
     pub(crate) const fn is_link(&self) -> bool {
         self.link.is_some()
     }
+
+    /// The durable form of a stage root ([`crate::journal::StageGeneration`]).
+    pub(crate) const fn generation(&self) -> crate::journal::StageGeneration {
+        crate::journal::StageGeneration {
+            major: self.dev.0,
+            minor: self.dev.1,
+            ino: self.ino,
+            mnt_id: self.mnt_id,
+        }
+    }
 }
 
 /// Records the root `path` opens to now (right after a successful setup).
