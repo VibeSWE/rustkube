@@ -602,13 +602,16 @@ fn classify_endpoint(
         buckets.serving.push(target);
     }
 
-    // KEP-1669: non-serving endpoints MUST NEVER receive traffic.
-    if !is_serving {
-        return;
-    }
-
-    let is_primary = is_ready && !is_terminating;
-    let is_terminating_fallback = is_serving && is_terminating;
+    // RC16FC-07-R12 (audit2 R11-1): categorized as upstream kube-proxy
+    // (Kubernetes v1.37.3 `pkg/proxy/topology.go:60-81,99-122`): a Ready
+    // endpoint routes (`IsReady()`), whatever `serving` and `terminating`
+    // say; a not-Ready one is a fallback only while Serving AND
+    // Terminating (KEP-1669, used when no Ready endpoint exists). A
+    // `publishNotReadyAddresses` replacement (Ready=true with any other
+    // conditions) therefore keeps the route it won in duplicate
+    // resolution. Serving-set membership (above) uses `IsServing()` alone.
+    let is_primary = is_ready;
+    let is_terminating_fallback = !is_ready && is_serving && is_terminating;
     if !is_primary && !is_terminating_fallback {
         return;
     }
