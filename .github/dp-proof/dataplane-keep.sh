@@ -3,10 +3,27 @@
 # (rkA server, rkB joined agent; tools/nightly-conformance/setup-nspawn.sh) driven over ssh by the runner user.
 # A ClusterIP Service (backends on both nodes) is probed by a client pod on each node every 0.25 s (wget, 2 s
 # timeout) for the whole run. Cases (`CASE <id> PASS|FAIL <why>` in <out>/cases.txt):
-#   server_restart / server_upgrade      default stop -> start (same bytes / bytes from <upgrade-bin-dir> at another
-#   agent_restart  / agent_upgrade       path): zero client failures from stop to 20 s after ready, forwarding seen
-#                                        while the process is down, `inet rustkube_proxy` present throughout and its
-#                                        nft table handle unchanged (adopted, not recreated)
+#   server_restart / server_upgrade      default stop -> start (same bytes / server: the <upgrade-bin-dir> bytes
+#   agent_restart  / agent_upgrade       installed IN PLACE over the installed binary, as install-service upgrades;
+#                                        agent: bytes at another path): zero client failures from stop to 20 s after
+#                                        ready, forwarding seen while the process is down, `inet rustkube_proxy` present
+#                                        throughout and its nft table handle unchanged (adopted, not recreated), and
+#                                        no pod on that node restarted or recreated (uids + restart counts)
+#   server_upgrade_newpath_info          (reported only) the server started from a NEW binary path: the runtime is
+#                                        not adopted and its pods are recreated; acceptable for rc17
+#   udp_nodeport_flow_moves              (A2-2, real conntrack) a host UDP flow to the agent node's IP:NodePort made
+#                                        while the agent is down moves to the new endpoint after adoption (its stale
+#                                        entry deleted)
+#   udp_overlap_clusterip_kept           a flow to another Service's ClusterIP on a port equal to that NodePort
+#                                        number keeps its conntrack entry (no DESTROY) and its backend
+#   udp_draining_flow_kept               a flow to a backend deleted while the agent is down (Terminating, still
+#                                        serving) keeps its conntrack entry and keeps answering
+#   live_anchor_death_removes            (A2-3) a running server whose rustkube-anchor is SIGKILLed stops and its
+#                                        proxy table is gone
+#   agent_fake_runtime_proxy_removes     (A2-1, R3-5) agent --fake-runtime --enable-proxy keeps/programs the table;
+#                                        a restart with --fake-runtime alone retires it
+# Every cycle saves `kubectl logs --timestamps` of both clients (cycle-<case>-client-<x>.log) to place a lone
+# failure in or out of the down window.
 #   hybrid_server_restart                the same with the server in --proxy-mode hybrid (the agent has no hybrid mode)
 #   server_stop_runtime_removes          --stop-runtime-on-exit stop deletes the table
 #   server_uninstall_removes / agent_uninstall_removes   after a default stop kept it, `rustkube uninstall` deletes it
@@ -122,28 +139,39 @@ n=$(date +%s); read -r hao haf < <(hcounts rkA $((n-6)) "$n"); read -r hbo hbf <
 if [ "$hao" -ge 10 ] && [ "$hbo" -ge 10 ] && [ "$haf" -eq 0 ] && [ "$hbf" -eq 0 ]; then HOSTP=1; log "host probes healthy (rkA $hao ok, rkB $hbo ok)"
 else HOSTP=0; log "host probes NOT usable (rkA $hao/$haf rkB $hbo/$hbf): cases use the pod probes only"; fi
 
-cycle() { # case role start-args...
+podsnap() { # node -> {"ns/pod": [uid, total restarts]} of the pods on that node
+  k get pods -A --field-selector "spec.nodeName=$1" -o json 2>/dev/null | python3 -I -c 'import json,sys
+d=json.load(sys.stdin); print(json.dumps({i["metadata"]["namespace"]+"/"+i["metadata"]["name"]: [i["metadata"]["uid"],
+  sum(c.get("restartCount",0) for c in i.get("status",{}).get("containerStatuses",[]))] for i in d["items"]}))' 2>/dev/null || echo "{}"; }
+cycle() { # case role start-args...  (PRESTART: a command run on the node between the stop and the start)
   local cs=$1 role=$2; shift 2
   local node; node=$(node_of "$role"); local cl=a; [ "$role" = agent ] && cl=b
-  local h0 h1 t0 tstop tstart t1 down=yes
-  h0=$(handle "$node"); t0=$(date +%s)
+  local h0 h1 t0 tstop tstart t1 down=yes nn=$CP p0 p1; [ "$role" = agent ] && nn=$WK
+  p0=$(podsnap "$nn"); h0=$(handle "$node"); t0=$(date +%s)
   helper stop "$role" >>"$O/dp.log"; tstop=$(date +%s)
+  if [ -n "${PRESTART:-}" ]; then on "$node" "$PRESTART" >>"$O/dp.log" 2>&1 || log "prestart failed: $PRESTART"; fi
   for _ in 1 2 3; do [ -n "$(handle "$node")" ] || down=no; sleep 3; done
   helper start "$role" "$@" >>"$O/dp.log" || { case_line "$cs" FAIL "$role did not start: $(on "$node" "sudo -n tail -c 600 /var/lib/rk-two-node/rk2n-$RID-$role/$role.log" | tr '\n' ' ')"; return 1; }
   tstart=$(date +%s)
   if [ "$role" = server ]; then ready_all || { case_line "$cs" FAIL "server never ready again"; return 1; }
   else for _ in $(seq 1 90); do node_ready "$WK" && break; sleep 1; done; fi
-  sleep 20; t1=$(date +%s); h1=$(handle "$node")
+  sleep 20; t1=$(date +%s); h1=$(handle "$node"); p1=$(podsnap "$nn")
+  for c in a b; do k logs --timestamps -n rkdp "client-$c" >"$O/cycle-$cs-client-$c.log" 2>&1 || true; done
+  local pr; pr=$(python3 -I -c 'import json,sys
+a,b=json.loads(sys.argv[1] or "{}"),json.loads(sys.argv[2] or "{}")
+gone=[n for n in a if n not in b]; new=[n for n in b if n not in a]; same=[n for n in a if n in b]
+rec=[n for n in same if a[n][0]!=b[n][0]]; rst=[n for n in same if a[n][0]==b[n][0] and b[n][1]>a[n][1]]
+print(len(gone)+len(rec)+len(rst), "recreated=%s restarted=%s gone=%s new=%s" % (rec, rst, gone, new))' "$p0" "$p1")
   local oa fa ob fb od fd
   read -r oa fa < <(counts a "$t0" "$t1"); read -r ob fb < <(counts b "$t0" "$t1"); read -r od fd < <(counts "$cl" "$tstop" "$tstart")
   local hn=rkA; [ "$role" = agent ] && hn=rkB
   local hao=0 haf=0 hbo=0 hbf=0 hdo=0 hdf=0 g
   if [ "$HOSTP" = 1 ]; then read -r hao haf < <(hcounts rkA "$t0" "$t1"); read -r hbo hbf < <(hcounts rkB "$t0" "$t1"); read -r hdo hdf < <(hcounts "$hn" "$tstop" "$tstart"); fi
   g=$(gap "$cl" "$tstop" "$tstart")
-  local why="handle ${h0:-none} -> ${h1:-none}, table present while down: $down, client-a ok/fail $oa/$fa, client-b $ob/$fb, client-$cl while down $od/$fd (longest log silence ${g}s), host rkA $hao/$haf rkB $hbo/$hbf, host $hn while down $hdo/$hdf ($((tstart - tstop)) s down)"
+  local why="pods on $nn changed: ${pr}; handle ${h0:-none} -> ${h1:-none}, table present while down: $down, client-a ok/fail $oa/$fa, client-b $ob/$fb, client-$cl while down $od/$fd (longest log silence ${g}s), host rkA $hao/$haf rkB $hbo/$hbf, host $hn while down $hdo/$hdf ($((tstart - tstop)) s down)"
   local hok=1; [ "$HOSTP" = 1 ] && { [ "$haf" -eq 0 ] && [ "$hbf" -eq 0 ] && [ "$hdo" -gt 0 ] || hok=0; }
   CY_FA=$fa CY_OD=$od CY_FD=$fd CY_GAP=$g CY_HDO=$hdo CY_HDF=$hdf CY_HAF=$haf CY_DOWN=$((tstart - tstop))
-  if [ -n "$h0" ] && [ "$h0" = "$h1" ] && [ "$down" = yes ] && [ "$fa" -eq 0 ] && [ "$fb" -eq 0 ] && [ "$od" -gt 0 ] && [ "$hok" = 1 ]; then case_line "$cs" PASS "$why"
+  if [ -n "$h0" ] && [ "$h0" = "$h1" ] && [ "$down" = yes ] && [ "$fa" -eq 0 ] && [ "$fb" -eq 0 ] && [ "$od" -gt 0 ] && [ "$hok" = 1 ] && [ "${pr%% *}" = 0 ]; then case_line "$cs" PASS "$why"
   else case_line "$cs" FAIL "$why"; fi
 }
 log "[4] default stop/start + binary upgrade cycles"
@@ -154,7 +182,9 @@ else
   if [ "$CY_FA" -eq 0 ] && [ "$CY_OD" -gt 0 ] && [ "$CY_FD" -eq 0 ] && [ "$CY_GAP" -le 3 ] && { [ "$HOSTP" = 0 ] || { [ "$CY_HDO" -gt 0 ] && [ "$CY_HDF" -eq 0 ] && [ "$CY_HAF" -eq 0 ]; }; }
   then case_line server_node_probe_clean PASS "$why"; else case_line server_node_probe_clean FAIL "$why"; fi
 fi
-cycle server_upgrade server "${DROP[@]}" --bin-dir $P2 || true
+# the supported upgrade: new bytes installed IN PLACE at the installed path (atomic rename, as install-service does)
+PRESTART="sudo -n install -m 0755 $P2/rustkube $P/.rustkube.new && sudo -n mv -f $P/.rustkube.new $P/rustkube && sha256sum $P/rustkube" \
+  cycle server_upgrade server "${DROP[@]}" || true
 cycle agent_restart agent || true
 cycle agent_upgrade agent --bin-dir $P2 || true
 
@@ -256,6 +286,117 @@ helper stop server >/dev/null 2>&1 || true; helper start server "${DROP[@]}" >>"
 for _ in $(seq 1 120); do n=$(date +%s); read -r oa fa < <(counts a $((n-10)) "$n"); [ "$oa" -ge 20 ] && [ "$fa" -eq 0 ] && break; sleep 2; done
 log "after the anchor case: client-a last 10 s ok/fail $oa/$fa"
 
+log "[4e] live anchor death: a running server whose anchor dies stops and retires the table (A2-3)"
+live_anchor_case() {
+  local before anchors unit slog off ev after st=active
+  before=$(handle rkA); anchors=$(on rkA "pgrep -x rustkube-anchor" | xargs)
+  [ "$(wc -w <<<"$anchors")" = 1 ] || { case_line live_anchor_death_removes FAIL "setup: want exactly one rustkube-anchor on rkA, found '$anchors'"; return; }
+  unit=$(helper unit server); slog=/var/lib/rk-two-node/rk2n-$RID-server/server.log; off=$(on rkA "sudo -n stat -c %s $slog")
+  on rkA "sudo -n kill -9 $anchors"
+  for _ in $(seq 1 240); do on rkA "systemctl is-active --quiet $unit" || { st=stopped; break; }; sleep 0.5; done
+  after=$(handle rkA)
+  ev=$(on rkA "sudo -n tail -c +$((off + 1)) $slog | grep -E 'anchor|removed the Service proxy table|error:' | tail -5" | tr '\n' ' ')
+  local why="table before ${before:-none}; anchor $anchors SIGKILLed; server unit: $st; table after: ${after:-none}; log: $ev"
+  if [ -n "$before" ] && [ "$st" = stopped ] && [ -z "$after" ]; then case_line live_anchor_death_removes PASS "$why"
+  else case_line live_anchor_death_removes FAIL "$why"; fi
+}
+live_anchor_case || true
+helper stop server >/dev/null 2>&1 || true; helper start server "${DROP[@]}" >>"$O/dp.log"; ready_all || log "server not ready after the live anchor case"
+for _ in $(seq 1 150); do n=$(date +%s); read -r oa fa < <(counts a $((n-10)) "$n"); [ "$oa" -ge 20 ] && [ "$fa" -eq 0 ] && break; sleep 2; done
+log "after the live anchor case: client-a last 10 s ok/fail $oa/$fa"
+
+log "[4g] real conntrack sweep after adoption: NodePort move, overlapping ClusterIP port, draining endpoint (A2-2)"
+NP=31533; WKIP=$(k get node "$WK" -o 'jsonpath={.status.addresses[?(@.type=="InternalIP")].address}')
+ka <<EOF
+apiVersion: v1
+kind: Service
+metadata: {name: rkdp-np, namespace: rkdp}
+spec: {type: NodePort, selector: {app: rkdp-np}, ports: [{name: u, protocol: UDP, port: 5353, targetPort: 5353, nodePort: $NP}]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: rkdp-ov, namespace: rkdp}
+spec: {selector: {app: rkdp-ov}, ports: [{name: u, protocol: UDP, port: $NP, targetPort: 5353}]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: rkdp-dr, namespace: rkdp}
+spec: {selector: {app: rkdp-dr}, ports: [{name: u, protocol: UDP, port: 5353, targetPort: 5353}]}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: np-x, namespace: rkdp, labels: {app: rkdp-np}}
+spec: {nodeName: $CP, containers: [{name: c, image: $BUSY, command: ["udpsvd", "0", "5353", "echo", "np-x"]}]}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: np-y, namespace: rkdp, labels: {app: rkdp-np-standby}}
+spec: {nodeName: $CP, containers: [{name: c, image: $BUSY, command: ["udpsvd", "0", "5353", "echo", "np-y"]}]}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: ov-x, namespace: rkdp, labels: {app: rkdp-ov}}
+spec: {nodeName: $CP, containers: [{name: c, image: $BUSY, command: ["udpsvd", "0", "5353", "echo", "ov-x"]}]}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: dr-x, namespace: rkdp, labels: {app: rkdp-dr}}
+spec:
+  nodeName: $CP
+  terminationGracePeriodSeconds: 400
+  containers: [{name: c, image: $BUSY, command: ["udpsvd", "0", "5353", "echo", "dr-x"], lifecycle: {preStop: {exec: {command: ["sleep", "300"]}}}}]
+EOF
+eps() { k get endpointslices -n rkdp -l "kubernetes.io/service-name=$1" -o "jsonpath={.items[*].endpoints[*].targetRef.name}" 2>/dev/null; }
+for _ in $(seq 1 90); do [ "$(eps rkdp-np)" = np-x ] && [ "$(eps rkdp-ov)" = ov-x ] && [ "$(eps rkdp-dr)" = dr-x ] && [ "$(k get pod np-y -n rkdp -o 'jsonpath={.status.phase}')" = Running ] && break; sleep 2; done
+OVIP=$(k get svc rkdp-ov -n rkdp -o 'jsonpath={.spec.clusterIP}'); DRIP=$(k get svc rkdp-dr -n rkdp -o 'jsonpath={.spec.clusterIP}')
+echo "NOTE ipv6_conntrack not run: the two-node venue is IPv4 single-stack (no IPv6 Service or node address to sweep)" | tee -a "$O/cases.txt"
+ct_case() {
+  local p1 p2 p3 tstart tready tend
+  on rkB "command -v conntrack >/dev/null || sudo -n apt-get install -y -q conntrack >/dev/null" || true
+  p1=$(on rkB "python3 $T/udp_flow.py $WKIP 40030 once $NP" 2>&1 | tail -1); p2=$(on rkB "python3 $T/udp_flow.py $OVIP 40031 once $NP" 2>&1 | tail -1)
+  p3=$(on rkB "python3 $T/udp_flow.py $DRIP 40032 once" 2>&1 | tail -1)
+  if [ "$p1/$p2/$p3" != "np-x/ov-x/dr-x" ]; then
+    for c in udp_nodeport_flow_moves udp_overlap_clusterip_kept udp_draining_flow_kept; do
+      case_line "$c" FAIL "setup: one-shot probes before the downtime answered $p1/$p2/$p3 (want np-x/ov-x/dr-x; $WKIP:$NP, $OVIP:$NP, $DRIP:5353)"; done; return; fi
+  helper stop agent >>"$O/dp.log"
+  on rkB "sudo -n rm -f /var/tmp/rkdp-ct.log /var/tmp/rkdp-f*.log
+    sudo -n setsid stdbuf -oL conntrack -E -e DESTROY -p udp -o timestamp >/var/tmp/rkdp-ct.log 2>&1 </dev/null & echo \$! | sudo -n tee /var/tmp/rkdp-ct.pid >/dev/null
+    for f in '40020 $WKIP $NP' '40021 $OVIP $NP' '40022 $DRIP 5353'; do set -- \$f
+      sudo -n setsid python3 $T/udp_flow.py \$2 \$1 loop \$3 >/var/tmp/rkdp-f\$1.log 2>&1 </dev/null & echo \$! | sudo -n tee -a /var/tmp/rkdp-f.pids >/dev/null; done"
+  sleep 6
+  k label pod -n rkdp np-x app=rkdp-np-retired --overwrite >/dev/null; k label pod -n rkdp np-y app=rkdp-np --overwrite >/dev/null
+  k delete pod -n rkdp dr-x --wait=false >/dev/null
+  local term=""
+  for _ in $(seq 1 40); do term=$(k get endpointslices -n rkdp -l kubernetes.io/service-name=rkdp-dr -o 'jsonpath={.items[*].endpoints[*].conditions.serving}/{.items[*].endpoints[*].conditions.terminating}' 2>/dev/null)
+    [ "$(eps rkdp-np)" = np-y ] && [ "$term" = "true/true" ] && break; sleep 1; done
+  sleep 6
+  helper start agent >>"$O/dp.log" || { for c in udp_nodeport_flow_moves udp_overlap_clusterip_kept udp_draining_flow_kept; do case_line "$c" FAIL "agent did not start"; done; return; }
+  tstart=$(date +%s); for _ in $(seq 1 90); do node_ready "$WK" && break; sleep 1; done; tready=$(date +%s)
+  sleep 30; tend=$(date +%s)
+  on rkB "sudo -n kill \$(cat /var/tmp/rkdp-f.pids) \$(cat /var/tmp/rkdp-ct.pid) 2>/dev/null; true"
+  for f in 40020 40021 40022; do on rkB "cat /var/tmp/rkdp-f$f.log" >"$O/udp-flow-$f.log" 2>&1 || true; done
+  on rkB "cat /var/tmp/rkdp-ct.log" >"$O/conntrack-destroy.log" 2>&1 || true
+  stat_of() { awk -v r="$tready" -v e="$tend" -v want="$2" '$1>=r && $1<=e {a[$2]++; if ($2==want && !f) f=$1} $1>e-10 && $1<=e {if ($2==want) l++; else b++}
+    END {printf "%d %d %d %d", (f ? f - r : -1), l+0, b+0, a["T"]+0}' "$O/udp-flow-$1.log"; }
+  dcount() { grep -c "sport=$1 " "$O/conntrack-destroy.log" || true; }
+  local fy ly lb lt d
+  read -r fy ly lb lt < <(stat_of 40020 np-y); d=$(dcount 40020)
+  local why="flow 40020 -> $WKIP:$NP (NodePort): endpoint np-x -> np-y while the agent was down; after ready ($((tready - tstart)) s): first np-y +${fy}s, last 10 s np-y=$ly other=$lb, no-answer $lt; conntrack DESTROY for it: $d"
+  if [ "$fy" -ge 0 ] && [ "$fy" -le 30 ] && [ "$ly" -ge 5 ] && [ "$lb" -eq 0 ]; then case_line udp_nodeport_flow_moves PASS "$why"; else case_line udp_nodeport_flow_moves FAIL "$why"; fi
+  read -r fy ly lb lt < <(stat_of 40021 ov-x); d=$(dcount 40021)
+  why="flow 40021 -> $OVIP:$NP (ClusterIP port = the NodePort number, backend unchanged): after ready last 10 s ov-x=$ly other=$lb, no-answer $lt; conntrack DESTROY for it: $d"
+  if [ "$d" -eq 0 ] && [ "$ly" -ge 5 ] && [ "$lb" -eq 0 ] && [ "$lt" -eq 0 ]; then case_line udp_overlap_clusterip_kept PASS "$why"; else case_line udp_overlap_clusterip_kept FAIL "$why"; fi
+  read -r fy ly lb lt < <(stat_of 40022 dr-x); d=$(dcount 40022)
+  why="flow 40022 -> $DRIP:5353, dr-x deleted while the agent was down (EndpointSlice serving/terminating: ${term:-?}): after ready last 10 s dr-x=$ly other=$lb, no-answer $lt; conntrack DESTROY for it: $d"
+  if [ "$term" = "true/true" ] && [ "$d" -eq 0 ] && [ "$ly" -ge 5 ] && [ "$lb" -eq 0 ]; then case_line udp_draining_flow_kept PASS "$why"; else case_line udp_draining_flow_kept FAIL "$why"; fi
+}
+ct_case || true
+k delete pod -n rkdp dr-x --grace-period=0 --force >/dev/null 2>&1 || true
+agent_ready || { helper stop agent >/dev/null 2>&1; helper start agent >>"$O/dp.log"; agent_ready || log "agent not Ready after the conntrack case"; }
+
+log "[4f] upgrade to a NEW binary path (reported only)"
+cycle server_upgrade_newpath_info server "${DROP[@]}" --bin-dir $P2 || true
+
 log "[5] hybrid proxy mode (server)"
 helper stop server >>"$O/dp.log"
 if helper start server "${DROP[@]}" --bin-dir $P2 --add="--proxy-mode hybrid" >>"$O/dp.log" && ready_all; then
@@ -266,6 +407,22 @@ else
   case_line hybrid_server_restart FAIL "server did not start/ready in --proxy-mode hybrid: $(on rkA "sudo -n tail -c 600 /var/lib/rk-two-node/rk2n-$RID-server/server.log" | tr '\n' ' ')"
   helper stop server >/dev/null 2>&1 || true; helper start server "${DROP[@]}" --bin-dir $P2 >/dev/null; ready_all || true
 fi
+
+log "[5b] agent --fake-runtime --enable-proxy -> --fake-runtime retires the table (A2-1, R3-5)"
+fake_case() {
+  local kept prog after dnat FR=(--drop-opt=--runtime-socket --drop-opt=--cgroup-parent --add=--fake-runtime)
+  helper stop agent >>"$O/dp.log"; kept=$(handle rkB)
+  if ! { helper start agent "${FR[@]}" >>"$O/dp.log" && agent_ready; }; then
+    case_line agent_fake_runtime_proxy_removes FAIL "agent --fake-runtime --enable-proxy did not start/ready: $(on rkB "sudo -n tail -c 600 /var/lib/rk-two-node/rk2n-$RID-agent/agent.log" | tr '\n' ' ')"; return; fi
+  sleep 8; prog=$(handle rkB); helper stop agent >>"$O/dp.log"
+  if ! { helper start agent "${FR[@]}" --drop=--enable-proxy >>"$O/dp.log" && agent_ready; }; then
+    case_line agent_fake_runtime_proxy_removes FAIL "agent --fake-runtime did not start/ready: $(on rkB "sudo -n tail -c 600 /var/lib/rk-two-node/rk2n-$RID-agent/agent.log" | tr '\n' ' ')"; return; fi
+  sleep 8; after=$(handle rkB); dnat=$(on rkB "sudo -n nft list ruleset 2>/dev/null | grep -c -F '$SVC' || true")
+  local why="kept after the real-runtime stop: ${kept:-none}; with --fake-runtime --enable-proxy: ${prog:-none}; after the --fake-runtime start: ${after:-none}, ruleset lines naming $SVC: $dnat"
+  if [ -n "$prog" ] && [ -z "$after" ] && [ "$dnat" = 0 ]; then case_line agent_fake_runtime_proxy_removes PASS "$why"; else case_line agent_fake_runtime_proxy_removes FAIL "$why"; fi
+}
+fake_case || true
+helper stop agent >/dev/null 2>&1 || true; helper start agent >>"$O/dp.log"; agent_ready || log "agent not Ready after the fake-runtime case"
 
 log "[6] removal paths"
 helper stop server >>"$O/dp.log"; helper start server --bin-dir $P2 >>"$O/dp.log"; ready_all || true   # full argv: --stop-runtime-on-exit

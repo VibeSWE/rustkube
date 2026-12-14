@@ -5,7 +5,7 @@
 name: dp-proof
 on:
   push:
-    branches: ["t3/dp-proof-gha-r3"]
+    branches: ["t3/dp-proof-gha-r3", "t3/dp-proof-gha-r4"]
 permissions:
   contents: read
 concurrency:
@@ -154,6 +154,8 @@ jobs:
           for c in sorted(set(neg) | set(pos)):
               n, p = neg.get(c, "-"), pos.get(c, "-")
               guard = c.endswith("_removes")  # removal paths: rc16 removes the table too, so NEG PASS is expected
+              if c.endswith("_info"):  # reported only (e.g. an upgrade to a new binary path, pod restarts accepted for rc17)
+                  print(f"| {c} | {n} | {p} | INFO |"); continue
               v = ("GUARD OK" if guard else "PROVEN" if n == "FAIL" else "NOT DISCRIMINATING") if p == "PASS" else "POS FAIL"
               bad += p != "PASS"
               print(f"| {c} | {n} | {p} | {v} |")

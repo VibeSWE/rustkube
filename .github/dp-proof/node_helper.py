@@ -4,7 +4,7 @@ EXACT argv two_node_cluster.py would use, rebuilt from the plan recorded in the 
 with another binary dir (an upgrade) and dropped / added flags. The agent's rustkube-rt unit is never touched.
 
   node_helper.py <tnc-dir> <run-id> <server|agent> stop
-  node_helper.py <tnc-dir> <run-id> <server|agent> start [--bin-dir D] [--drop FLAG]... [--add FLAG]...
+  node_helper.py <tnc-dir> <run-id> <server|agent> start [--bin-dir D] [--drop FLAG]... [--drop-opt FLAG]... [--add FLAG]...
   node_helper.py <tnc-dir> <run-id> <server|agent> argv  [same options]   (print, start nothing)
   node_helper.py <tnc-dir> <run-id> <server|agent> unit                   (print the systemd unit name)
 """
@@ -14,6 +14,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("tnc"); ap.add_argument("run_id"); ap.add_argument("role", choices=["server", "agent"])
 ap.add_argument("op", choices=["stop", "start", "argv", "unit"])
 ap.add_argument("--bin-dir"); ap.add_argument("--drop", action="append", default=[]); ap.add_argument("--add", action="append", default=[])
+ap.add_argument("--drop-opt", action="append", default=[], help="drop FLAG and the value after it")
 a = ap.parse_args()
 sys.path.insert(0, a.tnc)
 import two_node_cluster as t  # noqa: E402
@@ -43,6 +44,9 @@ if a.op == "stop":
 if a.bin_dir:
     plan = dataclasses.replace(plan, **{f"{a.role}_bin_dir": a.bin_dir})
 argv = t.server_argv(plan) if a.role == "server" else t.agent_argv(plan)
+for f in a.drop_opt:
+    while f in argv:
+        i = argv.index(f); del argv[i:i + 2]
 argv = [x for x in argv if x not in a.drop]
 for f in a.add:
     argv += f.split()
