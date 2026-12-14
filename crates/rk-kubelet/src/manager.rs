@@ -537,6 +537,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             eviction_ckpt: crate::eviction_checkpoint::EvictionCheckpoint::new(checkpoints)?,
             unknown_network_mode_skips: std::sync::atomic::AtomicU64::new(0),
             abandoned_kills: std::sync::atomic::AtomicU64::new(0),
+            stop_dispatch_failures: std::sync::Mutex::new(std::collections::VecDeque::new()),
             deps,
             health: Arc::clone(&health),
             config,
@@ -711,6 +712,21 @@ impl<E: KubeletEnv> Kubelet<E> {
             .load(Ordering::Relaxed);
         s.abandoned_kills = self.shared.abandoned_kills.load(Ordering::Relaxed);
         s
+    }
+
+    /// F-336 (F336-2): `(container id, reason)` of every stop this kubelet,
+    /// while stopping, could not hand to the runtime (the stop of a
+    /// container whose `postStart` failed, which no API object repeats).
+    /// Callers log each at warn; nothing retries it.
+    #[must_use]
+    pub fn stop_dispatch_failures(&self) -> Vec<(String, String)> {
+        self.shared
+            .stop_dispatch_failures
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .iter()
+            .cloned()
+            .collect()
     }
 
     /// `true` when this kubelet instance's most recently committed `nodes/status`

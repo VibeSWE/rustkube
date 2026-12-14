@@ -149,6 +149,49 @@ pub fn error(component: &'static str, event: &'static str, detail: impl Into<Str
     emit(LogLevel::Error, component, event, detail);
 }
 
+/// F-336 (F336-5): what a stopped kubelet left behind, logged the same way
+/// by the server and the agent. `abandoned` is
+/// [`rk_kubelet::KubeletStats::abandoned_kills`]: graceful stop ATTEMPTS a
+/// pod worker gave up on because the kubelet stopped — the runtime keeps
+/// any stop it was already sent, and an attempt dropped during `preStop`
+/// may have sent none. `unsent` is
+/// [`rk_kubelet::Kubelet::stop_dispatch_failures`]: each is one warn line
+/// with its container id; nothing retries it at shutdown.
+pub fn kubelet_stopped(abandoned: u64, unsent: &[(String, String)]) {
+    if abandoned > 0 {
+        info(
+            "kubelet",
+            "stop_attempts_abandoned",
+            abandoned_attempts_detail(abandoned),
+        );
+    }
+    for (id, reason) in unsent {
+        warn("kubelet", "stop_unsent", stop_unsent_detail(id, reason));
+    }
+}
+
+/// [`kubelet_stopped`] for kubelet `k`, once its `shutdown()` returned.
+pub fn kubelet_stopped_report<E: rk_kubelet::KubeletEnv>(k: &rk_kubelet::Kubelet<E>) {
+    kubelet_stopped(k.stats().abandoned_kills, &k.stop_dispatch_failures());
+}
+
+fn abandoned_attempts_detail(n: u64) -> String {
+    format!(
+        "abandoned_attempts={n} graceful container stop attempt(s) abandoned at shutdown; the \
+         node runtime keeps every stop it was already sent, and the next kubelet kills the \
+         still-terminating pods again"
+    )
+}
+
+fn stop_unsent_detail(id: &str, reason: &str) -> String {
+    format!(
+        "container={} the stop of a container whose postStart hook failed could not be sent \
+         to the node runtime at shutdown: error={}",
+        quote_value(id),
+        quote_value(reason)
+    )
+}
+
 /// Current monotonic log sequence cursor (pass to [`entries_since`] to read
 /// entries emitted after this point).
 #[must_use]
@@ -202,6 +245,26 @@ mod tests {
                 && e.event == "reconcile_failed"
                 && e.format_line()
                     == "rustkube level=WARN component=test-ctrl event=reconcile_failed error=\"boom\\nline2\""
+        }));
+    }
+
+    #[test]
+    fn kubelet_stopped_reports_abandoned_attempts_and_unsent_stops() {
+        let mark = cursor();
+        kubelet_stopped(3, &[("pod-uid-app-0".to_owned(), "broken pipe".to_owned())]);
+        let entries = entries_since(mark);
+        assert!(entries.iter().any(|e| {
+            e.level == LogLevel::Info
+                && e.event == "stop_attempts_abandoned"
+                && e.detail
+                    .starts_with("abandoned_attempts=3 graceful container stop attempt(s)")
+        }));
+        assert!(entries.iter().any(|e| {
+            e.level == LogLevel::Warn
+                && e.component == "kubelet"
+                && e.event == "stop_unsent"
+                && e.detail.starts_with("container=\"pod-uid-app-0\" ")
+                && e.detail.ends_with("error=\"broken pipe\"")
         }));
     }
 }

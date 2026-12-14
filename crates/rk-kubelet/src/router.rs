@@ -49,7 +49,8 @@ use tokio::sync::{mpsc, watch};
 use crate::error::{ErrorKind, Result, err};
 use crate::runtime::{
     ContainerConfig, ContainerInfo, ExecResult, LeakedRootfsInventory, PodRuntime, RuntimeEvent,
-    SandboxConfig, SandboxInfo, SandboxNetworkMode, TeardownHold,
+    SandboxConfig, SandboxInfo, SandboxNetworkMode, StopSent, TeardownHold,
+    notify_after_first_poll,
 };
 
 /// Which backend owns a pod / container.
@@ -1168,6 +1169,32 @@ impl<D: PodRuntime, A: PodRuntime> PodRuntime for RuntimeRouter<D, A> {
                 }
             }
             first_err.map_or(Ok(()), Err)
+        }
+    }
+
+    /// The owning backend's own [`PodRuntime::stop_container_notify`];
+    /// with no recorded owner, the fanned-out [`PodRuntime::stop_container`]
+    /// with the default first-poll notice.
+    fn stop_container_notify(
+        &self,
+        id: &str,
+        grace: Duration,
+        sent: StopSent,
+    ) -> impl Future<Output = Result<()>> + Send {
+        async move {
+            match self.owner_of_container(id).await.ok().flatten() {
+                Some(Backend::Default) => {
+                    Box::pin(self.default.stop_container_notify(id, grace, sent)).await
+                }
+                Some(Backend::Alternate(i)) => match self.alt(i) {
+                    Ok(a) => Box::pin(a.stop_container_notify(id, grace, sent)).await,
+                    Err(e) => {
+                        sent.send(Err(e.to_string())).ok();
+                        Err(e)
+                    }
+                },
+                None => notify_after_first_poll(self.stop_container(id, grace), sent).await,
+            }
         }
     }
 
