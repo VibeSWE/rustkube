@@ -1,0 +1,85 @@
+# DO NOT LAND: F-322 r2 branch-only verify. Each slice alone: fmt + clippy
+# -D warnings (all targets) over rustkube-server-single and rustkube; the
+# head: xtask ci-fast, the touched crates' lib tests, the uninstall suite
+# tests, and an MSRV 1.85.0 check of the touched crates.
+name: F-322 r2 verify
+
+on:
+  push:
+    branches:
+      - t3/rc17-uninstall-cni-bin-dir-r2-verify
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  slice-clippy:
+    name: clippy ${{ matrix.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        sha:
+          - 51543fe9128d9ad45fbe54a4537f5bab2006e40e
+          - 50d0e9574bd894872b7f9346f72c36b8921fef64
+          - 2d310aa97171885daf461b11e376453d3d312df5
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ matrix.sha }}
+          fetch-depth: 0
+      - name: swap
+        run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with:
+          components: clippy, rustfmt
+      - name: HEAD
+        run: git log --oneline -1
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: clippy
+        run: >-
+          cargo clippy --locked -p rustkube-server-single -p rustkube
+          --no-deps --all-targets -- -D warnings
+
+  head-tests:
+    name: tests 2d310aa97
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 2d310aa97171885daf461b11e376453d3d312df5
+      - name: swap
+        run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - name: HEAD
+        run: git log --oneline -1
+      - name: xtask ci-fast
+        run: cargo --locked xtask ci-fast
+      - name: rustkube-server-single node_cni_settings tests
+        run: cargo test --locked -p rustkube-server-single --lib node_cni_settings
+      - name: rustkube lib tests
+        run: cargo test --locked -p rustkube --lib
+      - name: rustkube suite uninstall tests
+        run: cargo test --locked -p rustkube --test suite -- uninstall_cni --include-ignored
+
+  msrv:
+    name: MSRV 1.85.0 head
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: 2d310aa97171885daf461b11e376453d3d312df5
+      - name: swap
+        run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: Check on MSRV 1.85.0
+        run: cargo check --locked -p rustkube-server-single -p rustkube --all-targets
