@@ -12,6 +12,8 @@
 #   5. cases: quorum/leader, podCIDRs, Secrets, pods on all 3 workers, PV bytes, hostPort, Service+DNS, co-location
 #      (ports, data dirs, cgroups, nft, CNI, independent restarts), voter kill -9 + restart, agent restart
 #      bound mode: adopt_d2_list_only_restart_failover (F-326 r4 D2)
+#      bound mode, F-326 r6: adopt_r6_relist_empty_node_before_holder_disjoint, adopt_r6_rename_or_import_no_join_then_enable_disjoint,
+#      adopt_r6_inconsistent_local_node_refused, adopt_r6_collision_each_field, adopt_r6_host_bit_cidr_blocks_network
 #   6. rollback: post-cutover write -> `rustkube uninstall --keep-data` on all 3 -> HA cold save of the 3 stopped voters
 #      -> migrate export-snapshot -> K3s --cluster-reset restore on rkn1, wipe + rejoin rkn2/rkn3 -> workloads back
 # SHAKE-OUT workarounds while the F-323/F-324 head does not exist (NOTE lines in cases.txt; a COUNTING run needs the
@@ -243,6 +245,7 @@ if [ "$NODE_CERT" = bound ]; then   # F-326 product path: `<id>.<secret> node=<n
   for m in "${NODES[@]}"; do NBT[$m]=$(gen_tok); echo "${NBT[$m]} node=$m" >>"$W/bootstrap-tokens"; done
   BTX=$(gen_tok); echo "$BTX node=rkx-a" >>"$W/bootstrap-tokens"   # bound to a name that is not a Node
   BTP=$(gen_tok); echo "$BTP node=rkx-p" >>"$W/bootstrap-tokens"   # r2 (1): an admin-created Node with ONLY spec.podCIDRs
+  BTC=$(gen_tok); echo "$BTC node=rkx-r6c" >>"$W/bootstrap-tokens"   # r6 (c): the inconsistent local Node's own kubelet
 fi
 for i in 0 1 2; do m=${NODES[$i]}; R=$(root "$m")
   install -m 0600 "$W/cutover.rksnap" "$R/var/lib/rk-cutover.rksnap"
@@ -709,6 +712,291 @@ EOF
   [ -z "$d2_fail" ] && case_line adopt_d2_list_only_restart_failover PASS "$d2_ev; rkx-d2 + every other Node unchanged, all CIDRs disjoint (d2-cidrs-*.txt)" \
     || case_line adopt_d2_list_only_restart_failover FAIL "$d2_fail :: $d2_ev (d2-cidrs-*.txt, d2-*.log)"
   rk_any delete node rkx-d2 rkx-d2-n1 rkx-d2-n2 --wait=false >/dev/null || true; rm -rf /var/tmp/rk-rkx-d2-n1 /var/tmp/rk-rkx-d2-n2
+  until_true 120 all_running "$RK_KC" || true
+fi
+
+# ------------------------------------------------------------------------------------------------- F-326 r6 (IPAM)
+# F-326 r6 cases (coordinator 2026-12-14, audit2 on r4: D3-D7, IPAM). In-venue cases use throwaway API Nodes (tainted,
+# deleted after each case) and fake-runtime joiners on the runner (d2_join, the unbound token); (b) and the literal part
+# of (e) use a throwaway single server on the runner (127.0.0.1, its own data dir), never a venue voter. Node IPAM keeps
+# no record of its own at r4 (node_ipam.rs: "rebuilt from the Nodes on every controller start, no persisted state"), so
+# the durable lists read back are spec.podCIDR and spec.podCIDRs; every case says so in its evidence.
+if [ "$NODE_CERT" = bound ]; then
+  log "[5e] F-326 r6: relist order, rename/import then join, inconsistent local Node, field collisions, host-bit CIDR"
+  R6REC="allocator record: none persisted at r4 (rebuilt from Node specs), durable lists read = spec.podCIDR + spec.podCIDRs"
+  r6_free() { # <cidrs-file> <n> -> the n lowest /24 blocks of the venue pod CIDR 10.42.0.0/16 that no Node range touches
+    python3 -I - "$1" "$2" <<'PY'
+import ipaddress, json, sys
+used = []
+for line in open(sys.argv[1]):
+    if "=" not in line:
+        continue
+    scalar, lst = line.strip().split("=", 1)[1].split("|", 1)
+    try:
+        lst = json.loads(lst) if lst else []
+    except ValueError:
+        lst = [x for x in lst.strip("[]").replace('"', "").split(",") if x]
+    for c in ([scalar] if scalar else []) + list(lst):
+        try:
+            n = ipaddress.ip_network(c.strip(), strict=False)
+        except ValueError:
+            continue
+        if n.version == 4:
+            used.append(n)
+out = []
+for blk in ipaddress.ip_network("10.42.0.0/16").subnets(new_prefix=24):
+    if not any(blk.overlaps(u) for u in used):
+        out.append(str(blk))
+    if len(out) == int(sys.argv[2]):
+        break
+print(" ".join(out))
+PY
+  }
+  r6_check() { # <before> <after> <new-nodes,comma> -> "" (ok) or reasons: a pre-existing Node changed, a new Node has no
+    # CIDR, or two Nodes' ranges overlap (scalar AND list entries, host bits ignored, same family only)
+    python3 -I - "$1" "$2" "$3" <<'PY'
+import ipaddress, json, sys
+def parse(v):
+    scalar, lst = v.split("|", 1)
+    try:
+        lst = json.loads(lst) if lst else []
+    except ValueError:
+        lst = [x for x in lst.strip("[]").replace('"', "").split(",") if x]
+    nets = []
+    for c in ([scalar] if scalar else []) + list(lst):
+        try:
+            nets.append(ipaddress.ip_network(c.strip(), strict=False))
+        except ValueError:
+            pass
+    return (scalar, tuple(lst)), nets
+def load(p):
+    d = {}
+    for line in open(p):
+        line = line.strip()
+        if "=" in line:
+            n, v = line.split("=", 1)
+            d[n] = parse(v)
+    return d
+b, a = load(sys.argv[1]), load(sys.argv[2])
+new = [x for x in sys.argv[3].split(",") if x]
+why = [f"{n} changed {b[n][0]} -> {a[n][0] if n in a else 'gone'}" for n in b if n not in new and (n not in a or a[n][0] != b[n][0])]
+why += [f"{n} has no CIDR" for n in new if n in a and not a[n][1]]
+items = sorted(a.items())
+for i, (n1, v1) in enumerate(items):
+    for n2, v2 in items[i + 1:]:
+        for c1 in set(v1[1]):
+            for c2 in set(v2[1]):
+                if c1.version == c2.version and c1.overlaps(c2):
+                    why.append(f"{n1} {c1} overlaps {n2} {c2}")
+print("; ".join(sorted(set(why))))
+PY
+  }
+  r6_mk() { # <name> <spec fields, flow YAML> -> "ok" or "refused: <api message>" (another voter only on transport errors)
+    local f="$W/r6-node-$1.yaml" ip out=""
+    printf 'apiVersion: v1\nkind: Node\nmetadata: {name: %s, labels: {rk-reh/probe: r6}}\nspec: {%s%staints: [{key: rk-reh/probe, value: "1", effect: NoSchedule}]}\n' \
+      "$1" "$2" "${2:+, }" >"$f"
+    for ip in "${IPS[@]}"; do out=$(rk --server "https://$ip:6443" create -f "$f" 2>&1) && { echo ok; return 0; }
+      grep -qiE 'connection refused|timeout|timed out|EOF|unavailable|leader|connection reset' <<<"$out" || break; done
+    echo "refused: $(tr '\n' ' ' <<<"$out" | cut -c1-300)"; }
+  r6_spec() { echo "$1=$(rk_any get node "$1" -o jsonpath='{.spec.podCIDR}|{.spec.podCIDRs}' || true)"; }
+  r6_ev() { # <node> <reason> -> the first Event message with that reason on that Node ("" when none)
+    rk_any get events -A -o json | python3 -I -c 'import json, sys
+n, r = sys.argv[1:3]
+items = json.load(sys.stdin).get("items", [])
+print(next((e.get("message", "") for e in items if (e.get("involvedObject") or {}).get("name") == n and e.get("reason") == r), "")[:300])' "$1" "$2" 2>/dev/null || true; }
+  r6_leader_idx() { local ip i; for ip in "${IPS[@]}"; do
+      if [ "$(raft "$ip" | python3 -I -c 'import json,sys; print(json.load(sys.stdin).get("role",""))' 2>/dev/null)" = leader ]; then
+        for i in 0 1 2; do [ "${IPS[$i]}" = "$ip" ] && echo "$i"; done; return 0; fi; done; return 1; }
+  r6_ipamlog() { local m; for m in "${NODES[@]}"; do echo "== $m"; in_node "$m" "journalctl -u rustkube.service --no-pager --since '15 min ago' | grep -E 'node-ipam|PodCIDR|CIDRNotAvailable|$1' | tail -40" 2>/dev/null; done >"$O/$2"; }
+
+  # (a) watch-expiry relist order: the empty new Node is listed BEFORE a holder that already names a CIDR. There is no
+  # API to force the in-process informer's watch to expire, so the relist is made by a leader SIGKILL with both Nodes
+  # created during the election (the holder first, the empty Node second but sorting first by name): the new leader's
+  # first list delivers both at once. Then a rolling restart of every voter.
+  r6_a() {
+    local cn=adopt_r6_relist_empty_node_before_holder_disjoint h=rkx-r6a-1h e=rkx-r6a-0e nf li mk1="" mk2="" ec="" why="" r i
+    cidrs >"$O/r6a-cidrs-0.txt"; nf=$(r6_free "$O/r6a-cidrs-0.txt" 1)
+    [ -n "$nf" ] || { case_line "$cn" FAIL "setup: no free /24 in 10.42.0.0/16"; return; }
+    li=$(r6_leader_idx) || { case_line "$cn" FAIL "setup: no leader"; return; }
+    in_node "${NODES[$li]}" 'kill -9 "$(systemctl show -p MainPID --value rustkube.service)"' >/dev/null 2>&1
+    for _ in $(seq 1 60); do mk1=$(r6_mk "$h" "podCIDR: \"$nf\", podCIDRs: [\"$nf\"]"); [ "$mk1" = ok ] && break; sleep 1; done
+    for _ in $(seq 1 60); do mk2=$(r6_mk "$e" ""); [ "$mk2" = ok ] && break; sleep 1; done
+    if [ "$mk1" != ok ] || [ "$mk2" != ok ]; then case_line "$cn" FAIL "setup: holder create: $mk1; empty Node create: $mk2"
+      rk_any delete node "$h" "$e" --wait=false >/dev/null; return; fi
+    for _ in $(seq 1 90); do ec=$(rk_any get node "$e" -o jsonpath='{.spec.podCIDRs}' || true); [ -n "$ec" ] && [ "$ec" != "[]" ] && break; sleep 1; done
+    until_true 180 voter_ready "${NODES[$li]}" "${IPS[$li]}" || why+=" killed leader ${NODES[$li]} not back;"
+    until_true 120 one_leader || why+=" no single leader after the failover;"
+    cidrs >"$O/r6a-cidrs-1.txt"; r=$(r6_check "$O/r6a-cidrs-0.txt" "$O/r6a-cidrs-1.txt" "$h,$e"); [ -n "$r" ] && why+=" after the failover list: $r;"
+    for i in 0 1 2; do in_node "${NODES[$i]}" "systemctl restart rustkube.service" >/dev/null 2>&1
+      until_true 180 voter_ready "${NODES[$i]}" "${IPS[$i]}" || why+=" ${NODES[$i]} not ready after restart;"; done
+    until_true 120 one_leader || why+=" no single leader after the rolling restart;"
+    sleep 10; cidrs >"$O/r6a-cidrs-2.txt"; r=$(r6_check "$O/r6a-cidrs-1.txt" "$O/r6a-cidrs-2.txt" ""); [ -n "$r" ] && why+=" after the rolling restart: $r;"
+    grep -F "$h=$nf|" "$O/r6a-cidrs-2.txt" | grep -qF "\"$nf\"" || why+=" holder $h no longer names $nf ($(grep -F "$h=" "$O/r6a-cidrs-2.txt"));"
+    r6_ipamlog "$e|$h" r6a-ipam-log.txt
+    local ev; ev="leader ${NODES[$li]} SIGKILLed; holder $h created first naming $nf, empty $e second (sorts first); $e got ${ec:-none}; $R6REC"
+    [ -z "$why" ] && case_line "$cn" PASS "$ev; spec.podCIDR + spec.podCIDRs of every Node pairwise disjoint after the failover list and a rolling restart, holder unchanged (r6a-cidrs-*.txt)" \
+      || case_line "$cn" FAIL "$why :: $ev (r6a-cidrs-*.txt, r6a-ipam-log.txt)"
+    rk_any delete node "$h" "$e" --wait=false >/dev/null || true
+  }
+
+  # (b) rename / import with join OFF, then join ON: on a throwaway single server on the runner (fake runtime, its own
+  # 127.0.0.1 API, no proxy). The embedded network check is the default CNI config the server writes for its own Node:
+  # its subnet must be that Node's primary pod CIDR and disjoint from every other Node (fake runtime: no real pod traffic).
+  r6_ts_start() { # <dir> <port> <server args...> -> 0 once /readyz answers
+    local d=$1 p=$2; shift 2; mkdir -p "$d/net.d" "$d/cni-bin"
+    "$B/rustkube" server --data-dir "$d/data" --bind-addr "127.0.0.1:$p" "$@" >>"$d/out" 2>&1 &
+    echo $! >"$d/pid"; until_true 120 kc "$d/data/admin.kubeconfig" get --raw /readyz; }
+  r6_ts_stop() { local pid; pid=$(cat "$1/pid" 2>/dev/null) || return 0; kill "$pid" 2>/dev/null
+    for _ in $(seq 1 30); do kill -0 "$pid" 2>/dev/null || break; sleep 1; done; kill -9 "$pid" 2>/dev/null; wait "$pid" 2>/dev/null; rm -f "$1/pid"; }
+  r6_tcidrs() { kc "$1/data/admin.kubeconfig" get nodes -o jsonpath='{range .items[*]}{.metadata.name}={.spec.podCIDR}|{.spec.podCIDRs}{"\n"}{end}' 2>/dev/null | LC_ALL=C sort; }
+  r6_twait() { local c=""; for _ in $(seq 1 60); do c=$(kc "$1/data/admin.kubeconfig" get node "$2" -o jsonpath='{.spec.podCIDRs}' 2>/dev/null); [ -n "$c" ] && [ "$c" != "[]" ] && break; sleep 1; done; echo "${c:-none}"; }
+  r6_b() {
+    local cn=adopt_r6_rename_or_import_no_join_then_enable_disjoint d=/var/tmp/rk-r6b why="" r ca cb cn2 net prim
+    local args=(--fake-runtime --no-proxy --no-local-csi --kubelet-port 10445 --cni-conf-dir "$d/net.d" --cni-bin-dir "$d/cni-bin" --pod-network-backend host-gw)
+    rm -rf "${d:?}"; mkdir -m 0700 "$d"
+    if ! r6_ts_start "$d" 16445 "${args[@]}" --node-name rkx-b-a; then
+      case_line "$cn" FAIL "setup: throwaway server (join off, node rkx-b-a) not ready: $(tail -c 300 "$d/out" | tr '\n' ' ')"; r6_ts_stop "$d"; cp "$d/out" "$O/r6b-server.log"; return; fi
+    ca=$(r6_twait "$d" rkx-b-a)
+    printf 'apiVersion: v1\nkind: Node\nmetadata: {name: rkx-b-imp}\nspec: {podCIDRs: ["10.244.1.0/24"], taints: [{key: rk-reh/probe, value: "1", effect: NoSchedule}]}\n' \
+      | kc "$d/data/admin.kubeconfig" create -f - >/dev/null 2>&1 || why+=" could not create the imported-shape Node rkx-b-imp;"
+    sleep 5; r6_tcidrs "$d" >"$O/r6b-cidrs-0.txt"; r6_ts_stop "$d"
+    if ! r6_ts_start "$d" 16445 "${args[@]}" --node-name rkx-b-b; then why+=" renamed start (join off) not ready;"
+    else cb=$(r6_twait "$d" rkx-b-b); sleep 5; r6_tcidrs "$d" >"$O/r6b-cidrs-1.txt"
+      r=$(r6_check "$O/r6b-cidrs-0.txt" "$O/r6b-cidrs-1.txt" rkx-b-b); [ -n "$r" ] && why+=" rename with join off: $r;"; fi
+    r6_ts_stop "$d"
+    if ! r6_ts_start "$d" 16445 "${args[@]}" --node-name rkx-b-b --enable-agent-join; then why+=" start with --enable-agent-join not ready;"
+    else sleep 10
+      printf 'apiVersion: v1\nkind: Node\nmetadata: {name: rkx-b-new}\nspec: {taints: [{key: rk-reh/probe, value: "1", effect: NoSchedule}]}\n' \
+        | kc "$d/data/admin.kubeconfig" create -f - >/dev/null 2>&1 || why+=" could not create rkx-b-new;"
+      cn2=$(r6_twait "$d" rkx-b-new); sleep 3; r6_tcidrs "$d" >"$O/r6b-cidrs-2.txt"
+      r=$(r6_check "$O/r6b-cidrs-1.txt" "$O/r6b-cidrs-2.txt" rkx-b-new); [ -n "$r" ] && why+=" join enabled: $r;"
+      prim=$(kc "$d/data/admin.kubeconfig" get node rkx-b-b -o jsonpath='{.spec.podCIDRs[0]}' 2>/dev/null)
+      net=$(python3 -I - "$d/net.d" <<'PY'
+import glob, json, os, sys
+subs = []
+def walk(o):
+    if isinstance(o, dict):
+        for k, v in o.items():
+            if k == "subnet" and isinstance(v, str): subs.append(v)
+            else: walk(v)
+    elif isinstance(o, list):
+        for v in o: walk(v)
+for f in sorted(glob.glob(os.path.join(sys.argv[1], "*.conf*"))):
+    try: walk(json.load(open(f)))
+    except (OSError, ValueError): pass
+print(",".join(sorted(set(subs))))
+PY
+)
+      if [ -z "$net" ]; then why+=" venue: no default CNI config written in net.d by the fake-runtime server (embedded network not observable here);"
+      elif [ "$net" != "$prim" ]; then why+=" embedded network: CNI subnet $net != rkx-b-b primary ${prim:-none};"; fi
+    fi
+    r6_ts_stop "$d"; cp "$d/out" "$O/r6b-server.log" 2>/dev/null
+    local ev="join off: rkx-b-a=$ca, imported-shape rkx-b-imp=[10.244.1.0/24], renamed rkx-b-b=${cb:-none}; join on: rkx-b-new=${cn2:-none}, CNI subnet ${net:-none} vs rkx-b-b ${prim:-none}; $R6REC"
+    [ -z "$why" ] && case_line "$cn" PASS "$ev; every step pairwise disjoint, no Node changed (r6b-cidrs-*.txt)" \
+      || case_line "$cn" FAIL "$why :: $ev (r6b-cidrs-*.txt, r6b-server.log)"
+    rm -rf "${d:?}"
+  }
+
+  # (c) an inconsistent LOCAL Node (spec.podCIDR != spec.podCIDRs[0]) adopted by its own kubelet (a fake-runtime agent on
+  # the runner with the token bound to that name): the kubelet is refused with its log line, no Lease, the pinned pod is
+  # never attached (no Running, no podIP, no container status); every voter /readyz 200 and rkn1..3 stay Ready.
+  r6_c() {
+    local cn=adopt_r6_inconsistent_local_node_refused n=rkx-r6c f1 f2 mk sh0 sh1 rc=0 lj lease pod up="" why="" m i
+    cidrs >"$O/r6c-cidrs-0.txt"; read -r f1 f2 < <(r6_free "$O/r6c-cidrs-0.txt" 2)
+    mk=$(r6_mk "$n" "podCIDR: \"$f1\", podCIDRs: [\"$f2\"]")
+    [ "$mk" = ok ] || { case_line "$cn" FAIL "setup: the API refused the inconsistent Node: $mk"; return; }
+    sh0=$(r6_spec "$n")
+    if [[ "$sh0" != "$n=$f1|"*"$f2"* ]]; then case_line "$cn" FAIL "setup: stored shape $sh0 is not inconsistent (asked podCIDR $f1, podCIDRs [$f2])"
+      rk_any delete node "$n" --wait=false >/dev/null; return; fi
+    rk_any apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: rkx-r6c-pod, namespace: default}
+spec: {nodeName: $n, tolerations: [{operator: Exists}], containers: [{name: c, image: "$BUSY", command: ["sleep", "3600"]}]}
+EOF
+    rm -rf "/var/tmp/rk-$n"
+    timeout 90 "$B/rustkube" agent --server "https://${IPS[0]}:6443" --ca-cert "$W/pki/ca.crt" --bootstrap-token "$BTC" --node-name "$n" \
+      --fake-runtime --no-default-cni --data-dir "/var/tmp/rk-$n" >"$O/r6c-agent.log" 2>&1 || rc=$?
+    lj=$(grep -m1 -iE 'inconsistent pod CIDR|spec\.podCIDRs\[0\]' "$O/r6c-agent.log" | cut -c1-300)
+    lease=$(rk_any get lease -n kube-node-lease "$n" -o name || true)
+    pod=$(rk_any get pod -n default rkx-r6c-pod -o jsonpath='{.status.phase}|{.status.podIP}|{.status.containerStatuses}' || true)
+    for i in 0 1 2; do voter_ready "${NODES[$i]}" "${IPS[$i]}" || up+=" ${NODES[$i]} /readyz not 200;"; done
+    for m in "${NODES[@]}"; do node_ready "$RK_KC" "$m" || up+=" $m not Ready;"; done
+    sh1=$(r6_spec "$n"); cidrs >"$O/r6c-cidrs-1.txt"
+    [ -n "$lj" ] || why+=" no refusal line in the agent log (rc=$rc);"
+    [ "$rc" = 0 ] && why+=" agent exited 0;"
+    [ -z "$lease" ] || why+=" Lease exists: $lease;"
+    local pph="" pip="" pcs=""; IFS='|' read -r pph pip pcs <<<"$pod"
+    [ "$pph" = Running ] && why+=" pinned pod Running;"
+    [ -n "$pip" ] && why+=" pinned pod has podIP $pip;"
+    [ -n "$pcs" ] && [ "$pcs" != "[]" ] && why+=" pinned pod has container statuses;"
+    [ -n "$up" ] && why+="$up"
+    [ "$sh1" = "$sh0" ] || why+=" Node changed $sh0 -> $sh1;"
+    local ev="Node $sh0; agent rc=$rc (124 = still running after 90 s); refusal: ${lj:-none}; lease: ${lease:-none}; pod phase|ip|statuses: ${pod:-none}"
+    [ -z "$why" ] && case_line "$cn" PASS "$ev; voters /readyz 200, rkn1..3 Ready, Node unchanged (r6c-agent.log)" \
+      || case_line "$cn" FAIL "$why :: $ev (r6c-agent.log, r6c-cidrs-*.txt)"
+    rk_any delete pod -n default rkx-r6c-pod --grace-period=0 --force >/dev/null 2>&1; rk_any delete node "$n" --wait=false >/dev/null; rm -rf "/var/tmp/rk-$n"
+  }
+
+  # (d) one throwaway Node per disagreeing field, each followed by a fresh joiner: an API refusal is reported with its
+  # message; an accepted shape must keep every range it names out of the joiner's block (the joiner takes the lowest free
+  # block, so the lowest unreserved range it names is what it would get), raise PodCIDRInconsistent when the scalar and
+  # podCIDRs[0] disagree, and change no other Node. The IPv4 secondary behind an IPv6 primary uses the LOWEST free block
+  # (not 10.42.239.0/24) so that a missing reservation is visible.
+  r6_d_one() { # <tag> <expect-inconsistent 1|0> <spec fields> -> "PASS|FAIL <detail>"
+    local n=rkx-r6d-$1 j=rkx-r6d-$1-j mk sh jc r ev=""
+    cidrs >"$O/r6d-$1-cidrs-0.txt"
+    mk=$(r6_mk "$n" "$3")
+    if [ "$mk" != ok ]; then echo "PASS $1: API $mk"; return; fi
+    sleep 10; sh=$(r6_spec "$n")
+    [ "$2" = 1 ] && ev=$(r6_ev "$n" PodCIDRInconsistent)
+    jc=$(d2_join "$j"); cidrs >"$O/r6d-$1-cidrs-1.txt"
+    r=$(r6_check "$O/r6d-$1-cidrs-0.txt" "$O/r6d-$1-cidrs-1.txt" "$n,$j")
+    r=${r//"$n has no CIDR"/}; r=${r#; }; r=${r%; }
+    [ "$2" = 1 ] && [ -z "$ev" ] && r+="${r:+; }no PodCIDRInconsistent Event on $n"
+    rk_any delete node "$n" "$j" --wait=false >/dev/null; rm -rf "/var/tmp/rk-$j"
+    if [ -z "$r" ]; then echo "PASS $1: accepted, stored $sh; joiner $j=$jc${ev:+; Event: $ev}"; else echo "FAIL $1: stored $sh; joiner $j=$jc; $r${ev:+; Event: $ev}"; fi; }
+  r6_d() {
+    local cn=adopt_r6_collision_each_field f1 f2 v=PASS w="" p
+    local -a parts=()
+    cidrs >"$O/r6d-cidrs-0.txt"; read -r f1 f2 < <(r6_free "$O/r6d-cidrs-0.txt" 2)
+    parts+=("$(r6_d_one scalar 1 "podCIDR: \"$f1\", podCIDRs: [\"$f2\"]")")
+    parts+=("$(r6_d_one order 1 "podCIDR: \"$f1\", podCIDRs: [\"fd00:10:245::/64\", \"$f1\"]")")
+    parts+=("$(r6_d_one family 0 "podCIDRs: [\"$f1\", \"$f2\"]")")
+    parts+=("$(r6_d_one v6primary 0 "podCIDRs: [\"fd00:10:244::/64\", \"$f1\"]")")
+    for p in "${parts[@]}"; do [ "${p%% *}" = PASS ] || v=FAIL; w+="${p#* } || "; done
+    case_line "$cn" "$v" "${w% || } (scalar = podCIDR vs podCIDRs[0]; order = [v6, v4] with a v4 scalar; family = two IPv4 entries; v6primary = IPv4 secondary behind an IPv6 primary; r6d-*-cidrs-*.txt)"
+  }
+
+  # (e) a host-bit CIDR (x.y.z.7/24) names its whole /24: that block must never be allocated. Venue: the lowest free
+  # block with .7, then a fresh joiner. Literal 10.244.0.7/24 on a throwaway control-plane-only server (join on, default
+  # pod CIDR 10.244.0.0/16, no own Node so 10.244.0.0/24 would be the next block), then an empty Node.
+  r6_e() {
+    local cn=adopt_r6_host_bit_cidr_blocks_network n=rkx-r6e j=rkx-r6e-j f1 hb mk sh jc r why="" d=/var/tmp/rk-r6e tmk="" tc="" tsh=""
+    cidrs >"$O/r6e-cidrs-0.txt"; read -r f1 < <(r6_free "$O/r6e-cidrs-0.txt" 1); hb=${f1%.0/24}.7/24
+    mk=$(r6_mk "$n" "podCIDR: \"$hb\"")
+    if [ "$mk" = ok ]; then sleep 5; sh=$(r6_spec "$n")
+      jc=$(d2_join "$j"); cidrs >"$O/r6e-cidrs-1.txt"; r=$(r6_check "$O/r6e-cidrs-0.txt" "$O/r6e-cidrs-1.txt" "$j"); [ -n "$r" ] && why+=" venue: $r;"
+    else sh="(not stored)"; jc="(not joined)"; fi
+    rk_any delete node "$n" "$j" --wait=false >/dev/null; rm -rf "/var/tmp/rk-$j"
+    rm -rf "${d:?}"; mkdir -m 0700 "$d"
+    if r6_ts_start "$d" 16446 --disable-agent --enable-agent-join; then
+      tmk=$(printf 'apiVersion: v1\nkind: Node\nmetadata: {name: rkx-e-h}\nspec: {podCIDR: "10.244.0.7/24", taints: [{key: rk-reh/probe, value: "1", effect: NoSchedule}]}\n' \
+        | kc "$d/data/admin.kubeconfig" create -f - 2>&1 | tr '\n' ' ' | cut -c1-200)
+      tsh=$(kc "$d/data/admin.kubeconfig" get node rkx-e-h -o jsonpath='{.spec.podCIDR}|{.spec.podCIDRs}' 2>/dev/null)
+      printf 'apiVersion: v1\nkind: Node\nmetadata: {name: rkx-e-n}\nspec: {taints: [{key: rk-reh/probe, value: "1", effect: NoSchedule}]}\n' \
+        | kc "$d/data/admin.kubeconfig" create -f - >/dev/null 2>&1
+      tc=$(r6_twait "$d" rkx-e-n); r6_tcidrs "$d" >"$O/r6e-throwaway-cidrs.txt"
+      [ -n "$tsh" ] && [[ "$tc" == *'"10.244.0.0/24"'* ]] && why+=" literal: rkx-e-n got 10.244.0.0/24 next to rkx-e-h 10.244.0.7/24;"
+    else why+=" literal: throwaway server not ready ($(tail -c 200 "$d/out" | tr '\n' ' '));"; fi
+    r6_ts_stop "$d"; cp "$d/out" "$O/r6e-server.log" 2>/dev/null; rm -rf "${d:?}"
+    [ "$mk" != ok ] && [ -z "$tsh" ] && why+=" venue: host-bit CIDR stored nowhere (venue API: $mk; throwaway: $tmk): import path not reachable post-cutover (K3s validates the same field), so the blocking rule is unobservable;"
+    local ev="venue $hb: $mk, stored $sh, joiner $j=$jc; literal 10.244.0.7/24: ${tsh:-refused ($tmk)}, rkx-e-n=${tc:-none}; $R6REC"
+    [ -z "$why" ] && case_line "$cn" PASS "$ev; the host-bit range's /24 was never handed out (r6e-*.txt)" \
+      || case_line "$cn" FAIL "$why :: $ev (r6e-*.txt, r6e-server.log)"
+  }
+
+  r6_a; r6_b; r6_c; r6_d; r6_e
   until_true 120 all_running "$RK_KC" || true
 fi
 
