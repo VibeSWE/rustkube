@@ -47,7 +47,8 @@
 #                                         (preserveUnknownFields defaulted true): exit 6 exactly (r4 ruling: v1beta1 CRD
 #                                         bundle items are a mandatory reject, not converted), nothing installed
 #   f329_r5_bundle_duplicate_crd_refused[_skip_rejects]
-#                                         (r5) the CRD twice (pruning, then non-pruning): exit 6 (or 3), nothing installed
+#                                         (r5) the CRD twice (pruning, then non-pruning): exit 6 exactly (r4 ruling: a
+#                                         mandatory SourceReject), nothing installed
 #   f329_rejects_reported_info            INFO: every reject the strict import reported (NEG: the rc16 CRD rejects)
 # Exit 0 once cases are written (FAIL lines are the verdict), 4 on a setup failure.
 set -euo pipefail
@@ -217,8 +218,8 @@ print("rejects: " + ("; ".join("{}[{}]".format(x.get("key", "?"), "mandatory" if
                  what="v1 CRD with numeric metadata.name and preserveUnknownFields=true + its CR + unrelated ConfigMap ($m): want exit 6" ;;
       beta-item) cn=f329_r5_bundle_beta_form_crd_item_refused$sfx; ok=no; [ "$brc" = 6 ] && ok=yes
                  what="CustomResourceDefinitionList (v1beta1) item, preserveUnknownFields defaulted true + its CR + unrelated ConfigMap ($m): want exit 6 (r4 refuses v1beta1 bundle items mandatorily)" ;;
-      duplicate) cn=f329_r5_bundle_duplicate_crd_refused$sfx; ok=no; { [ "$brc" = 6 ] || [ "$brc" = 3 ]; } && ok=yes
-                 what="the same CRD twice (pruning, then preserveUnknownFields=true) + a CR + unrelated ConfigMap ($m): want exit 6 (or 3)" ;;
+      duplicate) cn=f329_r5_bundle_duplicate_crd_refused$sfx; ok=no; [ "$brc" = 6 ] && ok=yes
+                 what="the same CRD twice (pruning, then preserveUnknownFields=true) + a CR + unrelated ConfigMap ($m): want exit 6 (r4: a duplicate CRD is a mandatory SourceReject)" ;;
     esac
     why="$what; rc=$brc, data dir created: $created, source unchanged: $same; $bsum"
     if [ "$ok" = yes ] && [ "$created" = no ] && [ "$same" = yes ]; then case_line "$cn" PASS "$why"; else case_line "$cn" FAIL "$why"; fi
