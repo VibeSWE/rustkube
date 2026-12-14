@@ -100,6 +100,9 @@ pub mod snapshot;
 mod testhook;
 pub mod uninstall;
 
+#[cfg(all(test, target_os = "linux"))]
+mod install_sh_tests;
+
 /// Exit code of a usage error.
 pub const EXIT_USAGE: u8 = 2;
 
