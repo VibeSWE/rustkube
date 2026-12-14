@@ -44,60 +44,17 @@
 //! it. The one deviation: a removal finding finalizers (after the request's
 //! GC policy) returns to the update instead of removing the object.
 
-use std::time::{Duration, Instant};
-
 use rk_store_api::Revision;
+use tokio::time::Instant;
 
 use crate::error::{ApiError, ApiResult};
+use crate::request_deadline::{self, UPPER_BOUND};
 
-/// `requestTimeoutUpperBound` (`endpoints/handlers/rest.go:54`): the DELETE
-/// handler bounds a named DELETE by it (`handlers/delete.go:72-74`).
-pub(crate) const DELETE_TIMEOUT_UPPER_BOUND: Duration = Duration::from_secs(34);
-/// `--request-timeout`'s default (`pkg/server/config.go:453`).
-pub(crate) const REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
-
-/// When a DELETE stops reading again: upstream retries lost writes,
-/// refreshes and phase changes with no count limit, under the request
-/// context only (`etcd3/store.go:389-390,443-458,509-510,606-625`), and an
-/// expired context answers `504 Timeout`
+/// The rounds of one DELETE, until the request deadline: upstream retries
+/// lost writes, refreshes and phase changes with no count limit, under the
+/// request context only (`etcd3/store.go:389-390,443-458,509-510,606-625`),
+/// and an expired context answers `504 Timeout`
 /// (`endpoints/handlers/finisher/finisher.go:124-146`).
-#[derive(Clone, Copy, Debug)]
-pub(crate) struct Deadline(Instant);
-
-impl Deadline {
-    /// The request deadline (`endpoints/filters/request_deadline.go:69-96`):
-    /// the `timeout` query parameter (a Go duration) when it is positive and
-    /// below the default request timeout, else that default. (An
-    /// unparsable value is ignored here, as on every other verb.)
-    pub(crate) fn request(timeout: &str) -> Self {
-        Self(Instant::now() + request_timeout(timeout))
-    }
-
-    /// A named DELETE's: the request deadline, at most
-    /// [`DELETE_TIMEOUT_UPPER_BOUND`] away.
-    pub(crate) fn named_delete(timeout: &str) -> Self {
-        let t = request_timeout(timeout).min(DELETE_TIMEOUT_UPPER_BOUND);
-        Self(Instant::now() + t)
-    }
-
-    /// The rounds of one DELETE until this deadline.
-    pub(crate) const fn rounds(self) -> Rounds {
-        Rounds {
-            until: self.0,
-            started: false,
-        }
-    }
-}
-
-fn request_timeout(raw: &str) -> Duration {
-    rk_api_meta::Duration::parse(raw)
-        .ok()
-        .and_then(|d| d.to_std())
-        .filter(|d| !d.is_zero() && *d < REQUEST_TIMEOUT)
-        .unwrap_or(REQUEST_TIMEOUT)
-}
-
-/// The rounds of one DELETE ([`Deadline::rounds`]).
 #[derive(Debug)]
 pub(crate) struct Rounds {
     until: Instant,
@@ -105,6 +62,17 @@ pub(crate) struct Rounds {
 }
 
 impl Rounds {
+    /// Until the current request's deadline ([`crate::request_deadline`]:
+    /// a named DELETE's or eviction's is capped at 34 s by its handler, a
+    /// collection item's is the collection's). An internal DELETE outside
+    /// any request is bounded like a named one, from now.
+    pub(crate) fn of_request() -> Self {
+        Self {
+            until: request_deadline::deadline().unwrap_or_else(|| Instant::now() + UPPER_BOUND),
+            started: false,
+        }
+    }
+
     /// `true` while another round may run before the deadline. Every
     /// round after the first yields first, so the writer that won the race
     /// (or any other task) makes progress. A refresh, a phase change and a
@@ -356,29 +324,25 @@ impl<O: Clone, R> DeleteFlow<O, R> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn the_deadline_is_the_request_timeout_within_the_upper_bound() {
-        assert_eq!(request_timeout(""), REQUEST_TIMEOUT, "default");
-        assert_eq!(request_timeout("1.5s"), Duration::from_millis(1500));
-        assert_eq!(request_timeout("0s"), REQUEST_TIMEOUT, "0: no user timeout");
-        assert_eq!(request_timeout("-1s"), REQUEST_TIMEOUT);
-        assert_eq!(request_timeout("2m"), REQUEST_TIMEOUT, "above the maximum");
-        assert_eq!(request_timeout("x"), REQUEST_TIMEOUT, "unparsable");
-        let left = |d: Deadline| d.0.saturating_duration_since(Instant::now());
-        assert!(left(Deadline::named_delete("")) <= DELETE_TIMEOUT_UPPER_BOUND);
-        assert!(left(Deadline::named_delete("50s")) <= DELETE_TIMEOUT_UPPER_BOUND);
-        assert!(left(Deadline::named_delete("1s")) <= Duration::from_secs(1));
-        assert!(left(Deadline::request("")) > DELETE_TIMEOUT_UPPER_BOUND);
-    }
-
     #[tokio::test]
     async fn rounds_end_at_the_deadline_only() {
-        let mut r = Deadline(Instant::now() + Duration::from_secs(60)).rounds();
+        let mut r = Rounds::of_request();
+        assert!(
+            r.until > Instant::now() + UPPER_BOUND / 2,
+            "outside a request"
+        );
         for _ in 0..5000 {
             assert!(r.next().await, "no count limit");
         }
-        let mut r = Deadline(Instant::now()).rounds();
+        let until = Instant::now();
+        let mut r = Rounds {
+            until,
+            started: false,
+        };
         assert!(!r.next().await, "expired");
+        let d = Instant::now() + core::time::Duration::from_secs(5);
+        let inside = request_deadline::run(d, true, async { Ok(Rounds::of_request().until) });
+        assert_eq!(inside.await.unwrap(), d, "the request's deadline");
     }
 
     fn rev(n: u64) -> Revision {
