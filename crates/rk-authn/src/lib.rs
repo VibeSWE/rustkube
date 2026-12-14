@@ -73,7 +73,7 @@ pub use csr::{
 };
 pub use der::{
     ParsedCertificate, decode_pem_all, decode_pem_single_secret, encode_pem, encode_secret_pem,
-    parse_certificate, parse_name_attributes,
+    parse_certificate, parse_name_attributes, validate_certificate_pem,
 };
 pub use error::{AuthError, AuthErrorKind, AuthResult};
 pub use jwt::{

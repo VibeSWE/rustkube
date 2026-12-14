@@ -2287,12 +2287,19 @@ pub(crate) fn validate_der_oid(oid: &[u8], what: &str) -> AuthResult<()> {
     Ok(())
 }
 
-/// Decodes the first valid PEM block in `data` (ignoring preamble and trailing
-/// data, including non-UTF-8 bytes outside the block), mirroring Go 1.26.11
-/// `encoding/pem.Decode` (`pem.go:89-198`), including single-candidate
-/// line-boundary `-----BEGIN ` selection and non-strict `base64.StdEncoding`
-/// decoding of nonzero unused trailing padding bits.
-pub(crate) fn decode_first_pem_block(data: &[u8]) -> AuthResult<Option<(Vec<u8>, Vec<u8>)>> {
+/// One PEM block decoded with Go `encoding/pem.Decode` semantics.
+struct DecodedPemBlock {
+    block_type: Vec<u8>,
+    has_headers: bool,
+    bytes: Vec<u8>,
+}
+
+/// Decodes the next valid PEM block in `data` and returns `(block, rest)`,
+/// mirroring Go 1.26.11 `encoding/pem.Decode` (`pem.go:89-198`), including
+/// single-candidate line-boundary `-----BEGIN ` selection and non-strict
+/// `base64.StdEncoding` decoding of nonzero unused trailing padding bits.
+#[allow(clippy::too_many_lines)]
+fn decode_pem_block_next(data: &[u8]) -> AuthResult<Option<(DecodedPemBlock, &[u8])>> {
     if data.len() > MAX_PEM_BYTES {
         return Err(AuthError::invalid_certificate("PEM input exceeds limit"));
     }
@@ -2396,7 +2403,7 @@ pub(crate) fn decode_first_pem_block(data: &[u8]) -> AuthResult<Option<(Vec<u8>,
         if !end_trailer.starts_with(block_type) || !end_trailer.ends_with(PEM_END_OF_LINE) {
             continue;
         }
-        let (trailing_on_end_line, _, _) = split_pem_line(rest_of_end_line);
+        let (trailing_on_end_line, after_end_line, _) = split_pem_line(rest_of_end_line);
         if !trailing_on_end_line.is_empty() {
             continue;
         }
@@ -2414,12 +2421,84 @@ pub(crate) fn decode_first_pem_block(data: &[u8]) -> AuthResult<Option<(Vec<u8>,
                 }
             }
             if let Ok(decoded) = B64_STANDARD_LENIENT_TRAILING.decode(&b64_clean) {
-                return Ok(Some((block_type.to_vec(), decoded)));
+                return Ok(Some((
+                    DecodedPemBlock {
+                        block_type: block_type.to_vec(),
+                        has_headers,
+                        bytes: decoded,
+                    },
+                    after_end_line,
+                )));
             }
         } else {
-            return Ok(Some((block_type.to_vec(), Vec::new())));
+            return Ok(Some((
+                DecodedPemBlock {
+                    block_type: block_type.to_vec(),
+                    has_headers,
+                    bytes: Vec::new(),
+                },
+                after_end_line,
+            )));
         }
     }
+}
+
+/// Decodes the first valid PEM block in `data` (ignoring preamble and trailing
+/// data, including non-UTF-8 bytes outside the block), mirroring Go 1.26.11
+/// `encoding/pem.Decode` (`pem.go:89-198`).
+pub(crate) fn decode_first_pem_block(data: &[u8]) -> AuthResult<Option<(Vec<u8>, Vec<u8>)>> {
+    Ok(decode_pem_block_next(data)?.map(|(b, _)| (b.block_type, b.bytes)))
+}
+
+/// Parses one or more concatenated DER-encoded X.509 certificates, matching
+/// Go `crypto/x509.ParseCertificates`.
+fn parse_der_certificates(der: &[u8]) -> AuthResult<usize> {
+    if der.is_empty() {
+        return Ok(0);
+    }
+    let mut reader = DerReader::new(der);
+    let mut count = 0_usize;
+    while !reader.is_empty() {
+        let (_body, raw) = reader.expect_tag_with_raw(TAG_SEQUENCE)?;
+        let _cert = parse_certificate(raw)?;
+        count += 1;
+    }
+    Ok(count)
+}
+
+/// Validates a `CertificateSigningRequest.status.certificate` PEM payload,
+/// matching upstream `pkg/apis/certificates/validation/validation.go:105-141`
+/// (`validateCertificate`).
+///
+/// Empty input is valid; otherwise the payload must contain one or more
+/// `CERTIFICATE` PEM blocks with no PEM headers, each decoding to one or more
+/// valid DER-encoded X.509 certificates.
+pub fn validate_certificate_pem(mut pem_data: &[u8]) -> Result<(), String> {
+    if pem_data.is_empty() {
+        return Ok(());
+    }
+    let mut blocks = 0_usize;
+    while let Some((block, rest)) = decode_pem_block_next(pem_data).map_err(|e| e.to_string())? {
+        if block.block_type != b"CERTIFICATE" {
+            let found = String::from_utf8_lossy(&block.block_type);
+            return Err(format!(
+                "only CERTIFICATE PEM blocks are allowed, found {found:?}"
+            ));
+        }
+        if block.has_headers {
+            return Err("no PEM block headers are permitted".to_owned());
+        }
+        blocks += 1;
+        let certs = parse_der_certificates(&block.bytes).map_err(|e| e.to_string())?;
+        if certs == 0 {
+            return Err("found CERTIFICATE PEM block containing 0 certificates".to_owned());
+        }
+        pem_data = rest;
+    }
+    if blocks == 0 {
+        return Err("must contain at least one CERTIFICATE PEM block".to_owned());
+    }
+    Ok(())
 }
 
 /// Decodes exactly one sensitive PEM block (e.g. `"PRIVATE KEY"`) into [`Zeroizing<Vec<u8>>`].
@@ -2914,5 +2993,84 @@ mod tests {
         for bad in [&[][..], &[0x05, 0x00][..], &[0x30, 0x03, 0x82, 0x01][..]] {
             assert!(parse_san_pub(bad, &mut Vec::new(), &mut Vec::new()).is_err());
         }
+    }
+
+    #[test]
+    fn validate_certificate_pem_matches_upstream_csr_validation() {
+        // Empty input is valid (unset status.certificate).
+        assert_eq!(validate_certificate_pem(b""), Ok(()));
+
+        // Real single certificate and multi-block chain are valid.
+        let ca = crate::ca::ClusterCa::generate(
+            &crate::ca::CaBootstrapConfig::default(),
+            &crate::clock::SystemClock,
+        )
+        .unwrap();
+        let leaf = ca
+            .sign_leaf(
+                &crate::ca::LeafCertSpec::client("alice", vec!["devs".to_owned()]),
+                &crate::clock::SystemClock,
+            )
+            .unwrap();
+        assert_eq!(validate_certificate_pem(leaf.cert_pem.as_bytes()), Ok(()));
+        let chain = format!("{}{}", leaf.cert_pem, ca.cert_pem());
+        assert_eq!(validate_certificate_pem(chain.as_bytes()), Ok(()));
+
+        // Two concatenated DER certificates inside a single CERTIFICATE PEM block.
+        let mut concat_der = leaf.cert_der.clone();
+        concat_der.extend_from_slice(ca.cert_der());
+        let concat_pem = encode_pem("CERTIFICATE", &concat_der);
+        assert_eq!(validate_certificate_pem(concat_pem.as_bytes()), Ok(()));
+
+        // Trailing non-PEM text after a valid CERTIFICATE block is ignored like Go pem.Decode.
+        let trailing = format!("{}trailing comment\n", leaf.cert_pem);
+        assert_eq!(validate_certificate_pem(trailing.as_bytes()), Ok(()));
+
+        // Exact N2 regression payload: truncated DER `MIIB` inside a CERTIFICATE block.
+        let err = validate_certificate_pem(
+            b"-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap_err();
+        assert!(!err.is_empty());
+
+        // No PEM block at all.
+        assert_eq!(
+            validate_certificate_pem(b"not a pem block").unwrap_err(),
+            "must contain at least one CERTIFICATE PEM block"
+        );
+
+        // Wrong PEM block type.
+        assert_eq!(
+            validate_certificate_pem(
+                b"-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----\n"
+            )
+            .unwrap_err(),
+            r#"only CERTIFICATE PEM blocks are allowed, found "PUBLIC KEY""#
+        );
+
+        // PEM headers are forbidden.
+        let with_header = leaf.cert_pem.replacen(
+            "-----BEGIN CERTIFICATE-----\n",
+            "-----BEGIN CERTIFICATE-----\nProc-Type: 4,ENCRYPTED\n\n",
+            1,
+        );
+        assert_eq!(
+            validate_certificate_pem(with_header.as_bytes()).unwrap_err(),
+            "no PEM block headers are permitted"
+        );
+
+        // Empty CERTIFICATE block contains 0 certificates.
+        assert_eq!(
+            validate_certificate_pem(b"-----BEGIN CERTIFICATE-----\n\n-----END CERTIFICATE-----\n")
+                .unwrap_err(),
+            "found CERTIFICATE PEM block containing 0 certificates"
+        );
+
+        // Valid block followed by a corrupt block fails.
+        let good_then_bad = format!(
+            "{}-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n",
+            leaf.cert_pem
+        );
+        assert!(validate_certificate_pem(good_then_bad.as_bytes()).is_err());
     }
 }
