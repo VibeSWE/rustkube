@@ -1039,6 +1039,41 @@ mod tests {
             .collect()
     }
 
+    /// F-321-R7-ABSENT: names resolved before the start-up fence are
+    /// dropped by the first pass after it opened, and none is recorded
+    /// later (no candidate here reaches the API: each is refused first).
+    #[tokio::test]
+    async fn r7_absent_resolved_names_end_with_the_start_up_fence() {
+        use rk_csi_node::RegistrationHook as _;
+        let config = rk_client_remote::RemoteClientConfig::new("http://127.0.0.1:9").unwrap();
+        let client = rk_client_remote::RemoteClient::from_config(config).unwrap();
+        let registry = rk_csi_node::CsiPluginRegistry::new();
+        let sync = reconcile::CsiNodeSync::new(client, "n1", registry.clone())
+            .unwrap()
+            .with_timing(
+                Duration::from_millis(500),
+                reconcile::RESYNC,
+                Duration::from_secs(1),
+            );
+        let invalid = |name: &str| {
+            let keys: Vec<(String, String)> = (0..=MAX_TOPOLOGY_SEGMENTS)
+                .map(|i| (format!("example.com/k{i}"), "v".to_owned()))
+                .collect();
+            let refs: Vec<(&str, &str)> =
+                keys.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+            Arc::new(candidate(name, "id", &refs))
+        };
+        for name in ["a.csi", "b.csi"] {
+            assert!(sync.before_commit(invalid(name)).await.is_err());
+        }
+        assert_eq!(sync.resolved_len(), 2, "resolved before the fence");
+        registry.mark_initial_scan_complete();
+        let _errors = Box::pin(sync.pass()).await;
+        assert_eq!(sync.resolved_len(), 0, "dropped with the fence");
+        assert!(sync.before_commit(invalid("c.csi")).await.is_err());
+        assert_eq!(sync.resolved_len(), 0, "nothing recorded past the fence");
+    }
+
     #[test]
     fn node_id_annotation_parsing_matches_upstream() {
         assert!(node_id_map(&meta(&[], Some(""))).unwrap().is_empty());
