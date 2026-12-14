@@ -925,7 +925,8 @@ mod tests {
             "root metadata error must NOT be suppressed when root changed: {meta_errs:?}"
         );
 
-        // 6. Extended string formats & strict uppercase RFC3339 date-time.
+        // 6. Extended string formats; upstream strfmt `IsDateTime` lower-cases
+        //    its input, so a lowercase `t`/`z` date-time is valid (F-333).
         let good_fmts = DynDoc::parse_str(
             r#"{"spec":{"reqField":"x","uuid":"550e8400-e29b-41d4-a716-446655440000","ipv4":"10.0.0.1","ipv6":"2001:db8::1","cidr":"10.0.0.0/24","uri":"https://example.com/a","email":"ops@example.com","dur":"1h30m","dt":"2026-01-15T10:30:00Z"}}"#,
         )
@@ -935,7 +936,7 @@ mod tests {
             r#"{"spec":{"reqField":"x","dt":"2026-01-15t10:30:00z","cidr":"10.0.0.0/33","uuid":"not-a-uuid"}}"#,
         )
         .expect("p");
-        assert_eq!(schema.validate(&bad_dt).len(), 3);
+        assert_eq!(schema.validate(&bad_dt).len(), 2);
 
         // 7. JSONPath: scale prefix validation, escaped dots, `&&`/`!=`, and `eval_first` fallback.
         assert!(
