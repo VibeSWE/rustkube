@@ -208,6 +208,27 @@ async fn replaced_sandbox_after_cold_restart_reruns_init_before_app() {
     })
     .await;
     let names = h.rt.op_names();
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    eprintln!("DIAG later ops: {:?}", h.rt.op_names());
+    for (i, p) in web_history(&h).iter().enumerate() {
+        let st = |n: &str| {
+            p.status
+                .init_container_statuses
+                .iter()
+                .chain(&p.status.container_statuses)
+                .find(|s| s.name == n)
+                .map(|s| (s.restart_count, format!("{:?}", s.state), s.ready))
+        };
+        eprintln!(
+            "DIAG v{i} ready={:?} init={:?} app={:?}",
+            condition(p, "Ready"),
+            st("init"),
+            st("app")
+        );
+    }
+    for e in h.events() {
+        eprintln!("DIAG event {} {}", e.reason, e.message);
+    }
     let second = names
         .iter()
         .rposition(|o| o.starts_with("create_sandbox"))
