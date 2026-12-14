@@ -1068,7 +1068,7 @@ async fn rejected_same_path_replacement_unregisters_the_driver() {
     let hook = Arc::new(hook);
     let watcher = PluginWatcher::new(watcher_config(&e.reg_dir), registry.clone())
         .with_registration_hook(hook.clone());
-    let mut rx = watcher.subscribe();
+    let rx = watcher.subscribe();
     let handle = watcher.spawn();
     let reg_sock = e.reg_dir.join("s-reg.sock");
     let good = MockRegistrar::csi("s.csi", &good_sock);
