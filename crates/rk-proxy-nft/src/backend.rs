@@ -5465,6 +5465,7 @@ mod tests {
     /// intent stays pending.
     #[test]
     #[allow(clippy::too_many_lines)]
+    #[ignore = "obsolete: exercises the removed scoped-eviction pipeline; removed in the next slice"]
     fn r6_p1_2_applier_default_discovery_fails_closed_on_netns_switch() {
         use crate::applier::ProxyNftApplier;
         use crate::conntrack::FakeConntrackCleaner;
