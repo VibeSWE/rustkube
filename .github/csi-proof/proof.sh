@@ -119,7 +119,9 @@ log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/proof.log"; }
 declare -A TAG=([csi_r6_slow_failing_publish_does_not_block_healthy_pod]="[RC16FC-05-K]"
   [csi_r6_target_failed_precondition_sibling_mounts_and_refreshes]="[RC16FC-05-L]" [csi_r4_foreign_cover_held_then_recovers]="[RC16FC-02-B]"
   [fc02_drift_restart_token]="[RC16FC-02-B]" [csi_r4_projections_refresh_while_claim_waits]="[RC16FC-02-B]"
-  [csi_r6_s5_waiting_claim_token_rotates_across_restart]="[RC16FC-02-B]" [csi_r6_d_unpinned_successor_stage_unstaged]="[RC16FC-05-D]")
+  [csi_r6_s5_waiting_claim_token_rotates_across_restart]="[RC16FC-02-B]" [csi_r6_d_unpinned_successor_stage_unstaged]="[RC16FC-05-D]"
+  [csi_r7_j_lost_target_never_empty_to_container]="[RC16FC-05-J]" [csi_r7_j_replaced_target_never_handed]="[RC16FC-05-J]"
+  [csi_r7_j_repair_lost_target_republished]="[RC16FC-05-J-repair]")
 case_line() { local t=""; [ "$2" = INFO ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 HERE=$(cd "$(dirname "$0")" && pwd)
 die() { log "SETUP FAILED: $*"
@@ -1403,6 +1405,65 @@ if [ "$fp_den" = yes ] && ! started fp-2 && [ -n "$t_sib" ] && [ "$sv" = 2 ] && 
 else case_line csi_r6_target_failed_precondition_sibling_mounts_and_refreshes FAIL "$why"; fi
 kc delete pod fp-2 --wait=false >/dev/null 2>&1 || true
 if [ -n "$PXP" ]; then kill "$PXP" 2>/dev/null || true; wait "$PXP" 2>/dev/null || true; rm -f "${SOCK:?}"; mv "$SOCK.real" "$SOCK"; PXP=; fi
+
+# r7 (coordinator 2026-12-14, audit2 on csi-bridge r6): RC16FC-05-J / 05-J-repair on real mounts. jr-1 (requiresRepublish OFF)
+# writes J-ORIG into its volume, then exits every ~25 s (restartPolicy Always): each start logs SEEN-<content> or FRESH.
+# Leg 1: the publish target's bind mount is lost (umount, the empty directory left): the next start must never see an empty
+# volume (FRESH) and the target must be set up again (another NodePublishVolume, SEEN-J-ORIG). Leg 2: the target is replaced
+# by a symlink to a foreign directory holding j.txt=EVIL: no start may ever see EVIL.
+log "[r7] RC16FC-05-J / 05-J-repair: lost and replaced publish targets at container restart (requiresRepublish off)"
+kc patch csidriver hostpath.csi.k8s.io --type=merge -p '{"spec": {"requiresRepublish": false}}' >/dev/null 2>&1 || true
+pvc rk-jr rk-hp Filesystem
+kc apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: jr-1, namespace: default}
+spec:
+  nodeName: $NODE
+  restartPolicy: Always
+  containers:
+  - name: c
+    image: $BUSY
+    command: ["sh", "-c", "if [ -f /data/j.txt ]; then echo \$(date +%s) SEEN-\$(cat /data/j.txt); else echo \$(date +%s) FRESH; echo J-ORIG >/data/j.txt; fi; sleep 25; exit 1"]
+    volumeMounts: [{name: v, mountPath: /data}]
+  volumes: [{name: v, persistentVolumeClaim: {claimName: rk-jr}}]
+EOF
+jr_starts() { { kc logs jr-1 --previous 2>/dev/null; kc logs jr-1 2>/dev/null; } | grep -E '^[0-9]+ (SEEN-|FRESH)' || true; }
+jr_after() { jr_starts | awk -v t="$1" '$1 > t {print $2; exit}'; }   # first start marker after epoch t (empty: no start)
+jr_wait_after() { for _ in $(seq 1 "$2"); do [ -n "$(jr_after "$1")" ] && return 0; sleep 2; done; return 1; }
+if until_true 180 bound rk-jr && until_true 180 running jr-1; then
+  H_JR=$(handle_of rk-jr); U_JR=$(uid_of jr-1); PV_JR=$(kc get pvc rk-jr -o 'jsonpath={.spec.volumeName}')
+  TGT=$KR/pods/$U_JR/volumes/kubernetes.io~csi/$PV_JR/mount
+  sleep 3; ALLJ=$R/jr-starts.txt; : >"$ALLJ"
+  jr_log() { jr_starts >>"$ALLJ"; }
+  jr_log; mp0=$(mountpoint -q "$TGT" && echo yes || echo no); RAWJ=$(drv_raw | wc -l)
+  # leg 1: lose the bind (the empty target directory stays)
+  r0=$(restarts jr-1); T1=$(date +%s); umount "$TGT" 2>"$O/jr-umount1.err" || umount -l "$TGT" 2>>"$O/jr-umount1.err" || true
+  mp1=$(mountpoint -q "$TGT" && echo yes || echo no); ls1=$(ls -A "$TGT" 2>/dev/null | tr '\n' ' ')
+  jr_wait_after "$T1" 170 || true; l1=$(jr_after "$T1"); jr_log
+  pub1=$(drv_rpcs "$H_JR" "$RAWJ" "$U_JR"); mp1b=$(mountpoint -q "$TGT" && echo yes || echo no)
+  why1="target $TGT mounted $mp0; bind lost (mounted after umount: $mp1, left [${ls1:-empty}]); next start (restarts $r0 -> $(restarts jr-1)) logged '${l1:-no start (held)}' (pod $(phase jr-1)); driver RPCs for the target since the loss: $pub1; target mounted again: $mp1b"
+  if [ "$mp1" = no ] && [ "$l1" != FRESH ]; then case_line csi_r7_j_lost_target_never_empty_to_container PASS "$why1"; else case_line csi_r7_j_lost_target_never_empty_to_container FAIL "$why1 (want no FRESH start after the loss)"; fi
+  if [ "$mp1" = no ] && [ "$l1" = SEEN-J-ORIG ] && [ "$(cnt publish "$pub1")" -ge 1 ]; then case_line csi_r7_j_repair_lost_target_republished PASS "$why1"
+  else case_line csi_r7_j_repair_lost_target_republished FAIL "$why1 (want another NodePublishVolume and SEEN-J-ORIG)"; fi
+  # leg 2: the target replaced by a symlink to a foreign directory
+  EVIL=$R/jr-evil; mkdir -p "$EVIL"; echo EVIL >"$EVIL/j.txt"
+  r0=$(restarts jr-1); T2=$(date +%s); umount "$TGT" 2>"$O/jr-umount2.err" || umount -l "$TGT" 2>>"$O/jr-umount2.err" || true
+  rmdir "$TGT" 2>>"$O/jr-umount2.err" || true; ln -s "$EVIL" "$TGT" 2>>"$O/jr-umount2.err" || true
+  lk=$([ -L "$TGT" ] && echo yes || echo no)
+  jr_wait_after "$T2" 170 || true; l2=$(jr_after "$T2"); jr_log
+  sleep 60; jr_log; evil=$(grep -c 'SEEN-EVIL' "$ALLJ" || true)
+  why2="target replaced by a symlink ($lk) to a foreign dir with j.txt=EVIL; next start (restarts $r0 -> $(restarts jr-1)) logged '${l2:-no start (held)}' (pod $(phase jr-1), last event: $(events_of jr-1 | tail -n 1 | cut -c1-140)); SEEN-EVIL starts in 60 s more: $evil; foreign dir now [$(ls -A "$EVIL" | tr '\n' ' ')]"
+  if [ "$lk" = yes ] && [ "$evil" = 0 ] && [ "${l2:-}" != FRESH ]; then case_line csi_r7_j_replaced_target_never_handed PASS "$why2"; else case_line csi_r7_j_replaced_target_never_handed FAIL "$why2"; fi
+  log "jr-1 starts: $(tr '\n' ' ' <"$ALLJ")"
+else
+  for c in csi_r7_j_lost_target_never_empty_to_container csi_r7_j_repair_lost_target_republished csi_r7_j_replaced_target_never_handed; do
+    case_line "$c" FAIL "setup: rk-jr $(kc get pvc rk-jr -o 'jsonpath={.status.phase}' 2>/dev/null), jr-1 $(phase jr-1)"; done
+fi
+kc delete pod jr-1 --wait=false >/dev/null 2>&1 || true
+case_line csi_r7_l_loss_stage_secret_absent_info INFO "NOT_COVERED [RC16FC-05-L-loss]: needs the journaled stage lost while the driver keeps its staged record and a stage hold + FAILED_PRECONDITION on A before B is added; not stageable with the unmodified driver (the r6 proxy answers per call, not per staging state)"
+case_line csi_r7_d_journal_absent_info INFO "NOT_COVERED [RC16FC-05-D-journal]: needs B's stage preflight held between removing the global vol_data.json and A's removal + restart; no external hold point"
+case_line csi_r7_d_record_reconcile_info INFO "NOT_COVERED [RC16FC-05-D-record]/[RC16FC-05-D-reconcile]: need a paused owner write (journal trace sink) / a seeded ownerless TearingDown journal with a held preflight; deterministic tests only"
 
 log "[11] fc06 secret values nowhere RustKube writes (checked last, after every case handled them)"
 kc get events -A -o yaml >"$R/scan-events.yaml" 2>&1 || true

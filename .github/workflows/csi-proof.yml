@@ -7,7 +7,7 @@
 name: csi-proof
 on:
   push:
-    branches: ["t3/csi-proof-gha", "t3/csi-proof-gha-r3", "t3/csi-proof-gha-r4", "t3/csi-proof-gha-r5", "t3/csi-proof-gha-r6", "t3/csi-proof-gha-r6p"]
+    branches: ["t3/csi-proof-gha", "t3/csi-proof-gha-r3", "t3/csi-proof-gha-r4", "t3/csi-proof-gha-r5", "t3/csi-proof-gha-r6", "t3/csi-proof-gha-r6p", "t3/csi-proof-gha-r7"]
 permissions:
   contents: read
 concurrency:
@@ -187,6 +187,27 @@ jobs:
         if: always()
         with:
           name: csi-updown-${{ matrix.side }}
+          path: out
+          retention-days: 14
+  oracle:
+    # r7: upstream v1.37.3 kind reference for the RC16FC-05-J cases (INFO only, never gates the verdict)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: wf
+      - name: kind reference (upstream v1.37.3)
+        run: |
+          set +e -uo pipefail
+          sudo bash wf/.github/csi-proof/csi-j-kind.sh "$PWD/out"
+          rc=$?; sudo chown -R "$(id -u)" out 2>/dev/null
+          { echo "### kind (upstream v1.37.3) J reference rc=$rc"; cat out/values.txt out/cases.txt 2>/dev/null; } >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: csi-kind-ref
           path: out
           retention-days: 14
   verdict:
