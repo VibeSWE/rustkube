@@ -1,7 +1,8 @@
-//! F-326 r9 (D19, D21-D24): the node controller's per-Node rate-limited
-//! queue and its evidence-only fence settlement, driven through ONE spec
-//! reconcile or the running controller ([`run_node_controller_with_join`],
-//! `NodeLifecycle` health, agent join) with Tokio time paused.
+//! F-326 r9/r10 (D19, D21-D28, B5): the node controller's per-Node
+//! rate-limited queue, its evidence-only settlement and its worker health
+//! barrier, driven through ONE spec reconcile or the running controller
+//! ([`run_node_controller_with_join`], `NodeLifecycle` health, agent join
+//! unless stated) with Tokio time paused unless stated.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,6 +17,7 @@ use super::imported_pod_cidr_tests::{
 use super::*;
 use crate::node_ipam::gate_client::GateClient;
 use crate::node_ipam::{FENCE_ANNOTATION, NodeCidrPolicy, WriteOutcome};
+use crate::node_queue::RETRY_INITIAL;
 
 /// F-326 D19: a fence answered with the unchanged Node at its old
 /// resourceVersion (an elided update) proves nothing: the ambiguous write
@@ -49,6 +51,13 @@ async fn d19_an_elided_fence_never_frees_the_write_it_fences() {
 /// An API pipeline over an in-memory Raft store with identical updates
 /// elided, as the server runs it.
 fn pipeline_client() -> rk_apiserver::LoopbackClient<RaftStore> {
+    pipeline_client_with(None)
+}
+
+/// [`pipeline_client`] with `plugin` as a configured admission plugin.
+fn pipeline_client_with(
+    plugin: Option<Arc<dyn rk_apiserver::AdmissionPlugin>>,
+) -> rk_apiserver::LoopbackClient<RaftStore> {
     let geo = rk_wal::Geometry {
         segment_len: 4 << 20,
         slots: 4,
@@ -59,13 +68,102 @@ fn pipeline_client() -> rk_apiserver::LoopbackClient<RaftStore> {
         rk_raft_store::RaftConfig::default(),
     )
     .expect("open in-memory RaftStore");
-    let pipeline = Arc::new(rk_apiserver::ApiPipeline::new(store).with_config(
-        rk_apiserver::PipelineConfig {
+    let mut pipeline =
+        rk_apiserver::ApiPipeline::new(store).with_config(rk_apiserver::PipelineConfig {
             elide_noop_updates: true,
             admission: None,
-        },
-    ));
-    rk_apiserver::LoopbackClient::new(pipeline)
+        });
+    if let Some(plugin) = plugin {
+        pipeline = pipeline.with_admission_plugin(plugin);
+    }
+    rk_apiserver::LoopbackClient::new(Arc::new(pipeline))
+}
+
+/// A mutating admission plugin that, ONCE, answers a Node spec update by
+/// restoring the stored Node (the update becomes identical: elided).
+#[derive(Default)]
+struct RestoreNodeOnce(std::sync::atomic::AtomicBool);
+
+impl rk_apiserver::AdmissionPlugin for RestoreNodeOnce {
+    fn admit(
+        &self,
+        attrs: &rk_admission::AdmissionAttributes,
+        obj: &mut rk_admission::AdmissionObject,
+        old: Option<&rk_admission::AdmissionObject>,
+    ) -> Result<(), rk_admission::AdmissionError> {
+        let spec_update = attrs.gvr.resource == "nodes"
+            && attrs.subresource.is_none()
+            && attrs.operation == rk_admission::AdmissionOperation::Update;
+        if let (true, Some(stored @ rk_admission::AdmissionObject::Node(_))) = (spec_update, old) {
+            if !self.0.swap(true, std::sync::atomic::Ordering::SeqCst) {
+                *obj = stored.clone();
+            }
+        }
+        Ok(())
+    }
+}
+
+/// F-326 D27 through the real pipeline: a one-time mutating admission
+/// restores the stored Node, so a's assignment comes back as a success at
+/// the old resourceVersion (elided: nothing applied). That block is freed
+/// now, never reserved for a: in a one-block pool b gets it, and once b
+/// is gone a gets it on its retry.
+#[tokio::test]
+async fn d27_an_elided_assignment_frees_its_block() {
+    let client = pipeline_client_with(Some(Arc::new(RestoreNodeOnce::default())));
+    let ctx = RequestContext::new(node_controller_identity());
+    for (name, created) in [("a", 1), ("b", 2)] {
+        client
+            .create_typed(
+                &ctx,
+                &Typed(node(name, created, "", &[])),
+                &CreateOptions::default(),
+            )
+            .await
+            .unwrap();
+    }
+    let spec = |n: NodeObj| (n.0.spec.pod_cidr, n.0.spec.pod_cidrs);
+    let get = |name: &'static str| {
+        let (client, ctx) = (client.clone(), ctx.clone());
+        async move {
+            client
+                .get_typed::<NodeObj>(&ctx, NamespaceScope::Cluster, name, &GetOptions::default())
+                .await
+                .unwrap()
+        }
+    };
+    let ipam = SharedIpam::new(one_block());
+    let a0 = get("a").await;
+    assert!(
+        !reconcile(&client, &ipam, "a", true).await,
+        "an elided assignment is retried, never settled"
+    );
+    let a1 = get("a").await;
+    assert_eq!(
+        a1.0.metadata.resource_version, a0.0.metadata.resource_version,
+        "the pipeline elided the restored update"
+    );
+    assert!(reconcile(&client, &ipam, "b", true).await);
+    assert_eq!(
+        spec(get("b").await),
+        block("10.244.0.0/24"),
+        "b got the block a's elided write never took"
+    );
+    client
+        .delete_typed::<NodeObj>(
+            &ctx,
+            NamespaceScope::Cluster,
+            "b",
+            &rk_client_api::DeleteOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert!(reconcile(&client, &ipam, "a", true).await);
+    assert_eq!(
+        spec(get("a").await),
+        block("10.244.0.0/24"),
+        "a after b left"
+    );
 }
 
 /// F-326 D19 through the real pipeline (identical updates elided): an
@@ -270,7 +368,8 @@ async fn d22_other_nodes_events_never_postpone_a_retry() {
 
 /// F-326 D23: deleting a Node whose write is unsettled wakes the Node
 /// waiting for a block (it gets the only one), and the deleted Node's
-/// retries stop.
+/// retries stop. B5: once its scheduled retry saw the `404`, the deleted
+/// Node is never read again, whatever the periodic passes.
 #[tokio::test(start_paused = true)]
 async fn d23_deleting_an_unsettled_holder_wakes_the_waiter() {
     let api = seeded();
@@ -291,8 +390,17 @@ async fn d23_deleting_an_unsettled_holder_wakes_the_waiter() {
     api.delete::<Node>("", "a", None).unwrap();
     assert_eq!(assigned(&api, "b").await, block("10.244.0.0/24"));
     let tried = client.updates_of("a");
-    tokio::time::sleep(Duration::from_secs(120)).await;
+    // a's retry was due 1 s after its 504: it sees the 404.
+    tokio::time::sleep(NODE_RESYNC_PERIOD).await;
+    let read = client.gets_of("a");
+    assert!(read > 0, "a's scheduled retry read it");
+    tokio::time::sleep(NODE_RESYNC_PERIOD * 4).await;
     assert_eq!(client.updates_of("a"), tried, "a's retries stopped");
+    assert_eq!(
+        client.gets_of("a"),
+        read,
+        "a was read again after its retry saw 404, across 4 periodic passes"
+    );
     ctl.shutdown();
     within("controller stop", task).await.unwrap();
 }
@@ -343,4 +451,167 @@ async fn d24_a_failed_initial_write_is_retried_through_the_queue() {
     assert!(report(&api, &ipam).is_empty(), "disjoint");
     ctl.shutdown();
     within("controller stop", task).await.unwrap();
+}
+
+/// The controller with `cp` as its own Node and no agent join: every other
+/// Node is an abandoned former Node, cordoned.
+fn run_abandoning(
+    client: &GateClient,
+    ipam: &SharedIpam,
+    initial: oneshot::Sender<bool>,
+) -> (ShutdownController, tokio::task::JoinHandle<()>) {
+    let ctl = ShutdownController::new();
+    let task = tokio::spawn(run_node_controller_with_join(
+        client.clone(),
+        "cp".to_owned(),
+        ipam.clone(),
+        None,
+        NodeHealthOwner::NodeLifecycle,
+        Some(initial),
+        ctl.signal(),
+    ));
+    (ctl, task)
+}
+
+/// F-326 D28: an abandoned Node's cordon write fails. Another Node's
+/// write then holds the only thread past the retry deadline, and an event
+/// of the abandoned Node is read before the delay driver ran; that run
+/// fails too. The retry already scheduled still runs and the cordon lands
+/// (the Node names a range: no periodic pass would requeue it). Real time
+/// on one thread.
+#[tokio::test]
+async fn d28_an_abandoned_nodes_failed_cordon_is_retried_until_it_lands() {
+    let api = seeded();
+    let client = GateClient::new(api.clone());
+    let ipam = SharedIpam::new(policy());
+    let (tx, rx) = oneshot::channel();
+    let (ctl, task) = run_abandoning(&client, &ipam, tx);
+    assert_eq!(within("initial pass", rx).await.ok(), Some(true));
+    client.fail_updates_of("old", 2, 503);
+    client.on_update_of("old", |api| {
+        api.create(&node("slow", 3, "10.244.8.0/24", &["10.244.8.0/24"]))
+            .unwrap();
+    });
+    client.on_update_of("slow", |api| {
+        std::thread::sleep(RETRY_INITIAL + Duration::from_millis(300));
+        let mut old = api.get::<Node>("", "old").unwrap();
+        old.metadata
+            .labels
+            .get_or_insert_with(BTreeMap::new)
+            .insert("touched".to_owned(), "true".to_owned());
+        api.force_update(&old).unwrap();
+    });
+    api.create(&node("old", 2, "10.244.9.0/24", &["10.244.9.0/24"]))
+        .unwrap();
+    let cordoned = |name: &str| {
+        api.get::<Node>("", name)
+            .is_some_and(|n| n.spec.unschedulable)
+    };
+    within("slow cordoned", async {
+        while !cordoned("slow") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let start = tokio::time::Instant::now();
+    while !cordoned("old") && start.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        cordoned("old"),
+        "old uncordoned 10 s after slow; old's cordon writes: {}",
+        client.updates_of("old")
+    );
+    assert!(
+        client.updates_of("old") >= 3,
+        "{}",
+        client.updates_of("old")
+    );
+    ctl.shutdown();
+    within("controller stop", task).await.unwrap();
+}
+
+/// A joined worker `name` from before a restart: untainted, naming no
+/// range, its `Ready=True` and Lease `age_secs` old.
+fn worker(api: &FakeApiServer, name: &str, created: i64, age_secs: i64) {
+    let hb = unix_now() - age_secs;
+    let mut n = node(name, created, "", &[]);
+    n.metadata.labels = Some(BTreeMap::from([(
+        "kubernetes.io/hostname".to_owned(),
+        name.to_owned(),
+    )]));
+    n.status.conditions = vec![rk_api_core::NodeCondition {
+        type_: "Ready".to_owned(),
+        status: "True".to_owned(),
+        last_heartbeat_time: rk_api_meta::Time::from_unix_seconds(hb),
+        last_transition_time: rk_api_meta::Time::from_unix_seconds(hb),
+        reason: "KubeletReady".to_owned(),
+        message: "kubelet is posting ready status".to_owned(),
+    }];
+    n.status.allocatable = Some(BTreeMap::from([
+        ("cpu".to_owned(), rk_api_meta::Quantity::parse("4").unwrap()),
+        (
+            "memory".to_owned(),
+            rk_api_meta::Quantity::parse("8Gi").unwrap(),
+        ),
+        (
+            "pods".to_owned(),
+            rk_api_meta::Quantity::parse("110").unwrap(),
+        ),
+    ]));
+    api.create(&n).unwrap();
+    let mut lease = rk_api_coordination::Lease::default();
+    lease.metadata.name = name.to_owned();
+    lease.metadata.namespace = rk_authz::NODE_LEASE_NAMESPACE.to_owned();
+    lease.spec.renew_time = Some(MicroTime::from_unix(hb, 0));
+    api.create(&lease).unwrap();
+}
+
+fn barrier_tainted(api: &FakeApiServer, name: &str) -> bool {
+    api.get::<Node>("", name)
+        .is_some_and(|n| has_no_schedule(&n, TAINT_UNREACHABLE))
+}
+
+/// F-326 D26: a stale imported worker's first barrier write fails `503`
+/// after its `Ready=Unknown` landed through `/status`. The barrier write is
+/// retried on its own until the worker is tainted, under either health
+/// owner (with NodeLifecycle, past the first pass too).
+#[tokio::test(start_paused = true)]
+async fn d26_a_failed_barrier_write_is_retried_until_the_worker_is_tainted() {
+    for health in [NodeHealthOwner::NodeLifecycle, NodeHealthOwner::Server] {
+        let api = seeded();
+        worker(&api, "w-pod", 1, 600);
+        let client = GateClient::new(api.clone());
+        client.fail_updates_of("w-pod", 1, 503);
+        let ipam = SharedIpam::new(policy());
+        let (tx, rx) = oneshot::channel();
+        let ctl = ShutdownController::new();
+        let task = tokio::spawn(run_node_controller_with_join(
+            client.clone(),
+            String::new(),
+            ipam.clone(),
+            Some(Duration::from_secs(40)),
+            health,
+            Some(tx),
+            ctl.signal(),
+        ));
+        assert_eq!(within("initial pass", rx).await.ok(), Some(true));
+        let start = tokio::time::Instant::now();
+        while !barrier_tainted(&api, "w-pod") && start.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let w = api.get::<Node>("", "w-pod").unwrap();
+        assert_eq!(
+            node_condition(&w, "Ready").map(|c| c.status.as_str()),
+            Some("Unknown")
+        );
+        assert!(
+            barrier_tainted(&api, "w-pod"),
+            "{health:?}: w-pod untainted 10 s after its failed barrier write: taints={:?} podCIDRs={:?}",
+            w.spec.taints,
+            w.spec.pod_cidrs
+        );
+        ctl.shutdown();
+        within("controller stop", task).await.unwrap();
+    }
 }

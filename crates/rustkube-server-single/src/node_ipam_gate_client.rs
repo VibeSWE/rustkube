@@ -7,7 +7,9 @@
 //! It can also answer a Node update like an API server that elides an
 //! identical update (the stored object at its old `resourceVersion`, not
 //! applied), fail the next updates of one named Node with a status code,
-//! and count every Node's update attempts (F-326 D19/D21-D24).
+//! and count every Node's update attempts (F-326 D19/D21-D24) and GETs
+//! (B5). A one-shot hook can run when a named Node's update is sent
+//! (F-326 D28: a stall or a side effect at an exact point).
 
 use core::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -38,8 +40,14 @@ struct Gates {
     /// Node name, updates left to fail, status code.
     fail_updates: Option<(String, u32, u16)>,
     attempts: std::collections::BTreeMap<String, usize>,
+    gets: std::collections::BTreeMap<String, usize>,
+    on_update: std::collections::BTreeMap<String, UpdateHook>,
     lost: Vec<LostWrite>,
 }
+
+/// A hook run once, synchronously, when a Node update is sent
+/// ([`GateClient::on_update_of`]).
+type UpdateHook = Box<dyn FnOnce(&FakeApiServer) + Send>;
 
 /// See the module docs.
 #[derive(Clone)]
@@ -115,6 +123,23 @@ impl GateClient {
         self.gates().attempts.get(name).copied().unwrap_or(0)
     }
 
+    /// Every GET of Node `name` sent so far (`404`s included).
+    pub(crate) fn gets_of(&self, name: &str) -> usize {
+        self.gates().gets.get(name).copied().unwrap_or(0)
+    }
+
+    /// Runs `hook` once, on the caller's thread, when the next update of
+    /// Node `name` is sent (before it is answered).
+    pub(crate) fn on_update_of(
+        &self,
+        name: &str,
+        hook: impl FnOnce(&FakeApiServer) + Send + 'static,
+    ) {
+        self.gates()
+            .on_update
+            .insert(name.to_owned(), Box::new(hook));
+    }
+
     /// Applies every lost update now (each still preconditioned on the
     /// `resourceVersion` it carried).
     pub(crate) async fn apply_lost(&self) -> Vec<Result<RawObject, ClientError>> {
@@ -137,6 +162,9 @@ impl RkClient for GateClient {
         target: &ObjectRef,
         opts: &GetOptions,
     ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        if target.gvr.resource == "nodes" {
+            *self.gates().gets.entry(target.name.clone()).or_default() += 1;
+        }
         <FakeApiServer as RkClient>::get(&self.inner, ctx, target, opts)
     }
 
@@ -181,6 +209,14 @@ impl RkClient for GateClient {
         opts: &UpdateOptions,
     ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
         let nodes = target.gvr.resource == "nodes";
+        let hook = if nodes {
+            self.gates().on_update.remove(&target.name)
+        } else {
+            None
+        };
+        if let Some(hook) = hook {
+            hook(&self.inner);
+        }
         let (lose, elide, fail) = {
             let mut g = self.gates();
             if nodes {

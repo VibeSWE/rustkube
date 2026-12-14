@@ -143,34 +143,32 @@ impl NodeQueue {
 mod tests {
     use super::*;
 
-    /// D21/D22: a key in backoff is never run early by a trigger, and
-    /// keeps its absolute deadline across triggers; success forgets it.
+    async fn take(q: &mut NodeQueue) -> Option<String> {
+        q.next().await.map(|g| g.clone())
+    }
+
+    /// D21/D22: a wake-up never runs a key in backoff early: it runs at its
+    /// absolute deadline; the next failure doubles; success forgets.
     #[tokio::test(start_paused = true)]
-    async fn a_key_in_backoff_runs_at_its_deadline_whatever_triggers_it() {
+    async fn a_key_in_backoff_is_never_woken_early_by_a_freed_block() {
         let mut q = NodeQueue::new();
         q.enqueue("a".to_owned());
-        let first = q.next().await.map(|g| g.clone());
-        assert_eq!(first.as_deref(), Some("a"));
+        assert_eq!(take(&mut q).await.as_deref(), Some("a"));
         q.add_rate_limited("a".to_owned());
         let start = Instant::now();
-        // Triggers while in backoff change nothing.
         for _ in 0..5 {
             tokio::time::advance(Duration::from_millis(150)).await;
-            q.enqueue("a".to_owned());
             q.wake_waiters(["a".to_owned()]);
-            q.add_rate_limited("a".to_owned());
         }
-        let again = q.next().await.map(|g| g.clone());
-        assert_eq!(again.as_deref(), Some("a"));
+        assert_eq!(take(&mut q).await.as_deref(), Some("a"));
         let waited = start.elapsed();
         assert!(
             waited >= RETRY_INITIAL && waited < RETRY_INITIAL + Duration::from_millis(50),
             "{waited:?}"
         );
-        // The next failure doubles; success forgets.
         q.add_rate_limited("a".to_owned());
         let start = Instant::now();
-        let _again = q.next().await.map(|g| g.clone());
+        let _again = take(&mut q).await;
         assert!(
             start.elapsed() >= RETRY_INITIAL * 2,
             "{:?}",
@@ -179,8 +177,45 @@ mod tests {
         q.forget("a");
         q.add_rate_limited("a".to_owned());
         let start = Instant::now();
-        let _again = q.next().await.map(|g| g.clone());
+        let _again = take(&mut q).await;
         assert!(start.elapsed() < RETRY_INITIAL * 2, "{:?}", start.elapsed());
+    }
+
+    /// D28: as upstream, an ordinary event during backoff runs the key now
+    /// (processing is idempotent) and its delayed entry still fires.
+    #[tokio::test(start_paused = true)]
+    async fn an_event_during_backoff_runs_now_and_the_retry_still_fires() {
+        let mut q = NodeQueue::new();
+        q.add_rate_limited("a".to_owned());
+        let start = Instant::now();
+        q.enqueue("a".to_owned());
+        assert_eq!(take(&mut q).await.as_deref(), Some("a"));
+        assert_eq!(start.elapsed(), Duration::ZERO);
+        assert_eq!(take(&mut q).await.as_deref(), Some("a"));
+        assert!(start.elapsed() >= RETRY_INITIAL, "{:?}", start.elapsed());
+    }
+
+    /// F-326 D28 (audit proof): an event at the deadline queues the key
+    /// before the delay driver delivered its old entry, and that run fails
+    /// again. The next retry still comes: the old entry is delivered and
+    /// run, never dropped as early. Real time on one thread: the driver
+    /// cannot run while this test holds the thread.
+    #[tokio::test]
+    async fn d28_a_failure_at_the_deadline_never_loses_the_next_retry() {
+        let mut q = NodeQueue::with_backoff(Duration::from_millis(20), Duration::from_secs(1));
+        q.add_rate_limited("w".to_owned());
+        std::thread::sleep(Duration::from_millis(60));
+        q.enqueue("w".to_owned());
+        let first = q.next().await.expect("queued by the event");
+        assert_eq!(first.as_str(), "w");
+        q.add_rate_limited("w".to_owned());
+        drop(first);
+        let again = tokio::time::timeout(Duration::from_secs(2), take(&mut q)).await;
+        assert_eq!(
+            again.ok().flatten().as_deref(),
+            Some("w"),
+            "the retry after a failure at the deadline was lost"
+        );
     }
 
     /// D23: a waiter is requeued when a block may be free; a key that
@@ -191,8 +226,7 @@ mod tests {
         q.wait_for_block("b");
         assert!(q.is_waiting("b"));
         q.wake_waiters(Vec::new());
-        let got = q.next().await.map(|g| g.clone());
-        assert_eq!(got.as_deref(), Some("b"));
+        assert_eq!(take(&mut q).await.as_deref(), Some("b"));
         q.add_rate_limited("b".to_owned());
         assert!(!q.is_waiting("b"));
     }
