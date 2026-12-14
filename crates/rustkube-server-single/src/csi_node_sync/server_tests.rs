@@ -196,6 +196,15 @@ struct Faults {
     updates: AtomicUsize,
     /// Create / update / patch attempts of any resource.
     writes: AtomicUsize,
+    /// Admin merge patches applied to the `Node` right before the next
+    /// `nodes/status` patches (after their `GET`: a genuine `409`).
+    node_races: Mutex<VecDeque<serde_json::Value>>,
+    /// Fail every `nodes/status` patch with a transport error.
+    node_outage: AtomicBool,
+    /// `nodes/status` patch attempts that reached the wrapper.
+    node_patches: AtomicUsize,
+    /// `csinodes` updates hang (never answer) while set.
+    stall_csinode: AtomicBool,
 }
 
 impl Faults {
@@ -226,6 +235,24 @@ impl Faults {
 
     fn updates(&self) -> usize {
         self.updates.load(Ordering::SeqCst)
+    }
+
+    fn race_node_with(&self, patch: serde_json::Value) {
+        self.node_races
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push_back(patch);
+    }
+
+    fn next_node_race(&self) -> Option<serde_json::Value> {
+        self.node_races
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .pop_front()
+    }
+
+    fn node_patches(&self) -> usize {
+        self.node_patches.load(Ordering::SeqCst)
     }
 }
 
@@ -301,6 +328,9 @@ impl<C: RkClient> RkClient for Racing<C> {
         async move {
             if csinodes {
                 self.faults.updates.fetch_add(1, Ordering::SeqCst);
+                if self.faults.stall_csinode.load(Ordering::SeqCst) {
+                    std::future::pending::<()>().await;
+                }
                 if self.faults.outage.load(Ordering::SeqCst) {
                     return Err(ClientError::transport("simulated apiserver outage"));
                 }
@@ -411,8 +441,29 @@ impl<C: RkClient> RkClient for Racing<C> {
         opts: &PatchOptions,
     ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
         self.faults.writes.fetch_add(1, Ordering::SeqCst);
-        self.inner
-            .patch_subresource(ctx, target, subresource, patch, opts)
+        let nodes = target.gvr.resource == "nodes";
+        async move {
+            if nodes {
+                self.faults.node_patches.fetch_add(1, Ordering::SeqCst);
+                if self.faults.node_outage.load(Ordering::SeqCst) {
+                    return Err(ClientError::transport("simulated Node patch outage"));
+                }
+                if let Some(race) = self.faults.next_node_race() {
+                    self.inner
+                        .patch_typed::<Kube<Node>>(
+                            &admin(),
+                            NamespaceScope::Cluster,
+                            &target.name,
+                            PatchBody::merge_patch(race.to_string().into_bytes()),
+                            &PatchOptions::default(),
+                        )
+                        .await?;
+                }
+            }
+            self.inner
+                .patch_subresource(ctx, target, subresource, patch, opts)
+                .await
+        }
     }
 
     fn create_subresource(
@@ -521,11 +572,17 @@ async fn csinode_conflicts_and_api_errors_never_clobber_other_drivers() {
         "{err}"
     );
     assert_eq!(csi_node(r).await.unwrap().spec, before.spec);
+    faults.outage.store(false, Ordering::SeqCst);
+    // F-321 A2-4: the failed attempt (no working registration) is undone
+    // by the next pass: the nodeid entry its Node step wrote goes.
+    assert!(node_ids(&node(r).await.unwrap()).contains_key("b.csi.example.com"));
+    let errors = Box::pin(sync.pass(&mut BTreeSet::new())).await;
+    assert!(errors.is_empty(), "{:?}", errors.keys().collect::<Vec<_>>());
     assert!(
         !node_ids(&node(r).await.unwrap()).contains_key("b.csi.example.com"),
         "the nodeid entry written before the CSINode step is undone"
     );
-    faults.outage.store(false, Ordering::SeqCst);
+    assert_eq!(csi_node(r).await.unwrap().spec, before.spec);
 
     // 5. Definite rejection (an invalid topology key): refused before
     //    anything is written, not transient.
@@ -771,17 +828,19 @@ async fn owner_reference_is_reconciled_and_413_is_permanent() {
         "converged: no further write"
     );
 
-    // 413 on the CSINode write: one attempt, definite; the nodeid entry
-    // the Node step wrote first is undone (Node patch, CSINode update,
-    // undo patch).
+    // 413 on the CSINode write: one attempt, definite (Node patch, CSINode
+    // update); the nodeid entry the Node step wrote is undone by the next
+    // pass.
     let (writes, updates) = (faults.writes(), faults.updates());
     faults.fail_next_with(413);
     let big = registered("big.csi.example.com", "big-1", None, &[]);
     let err = Box::pin(sync.install(&big)).await.expect_err("413");
     assert!(!err.is_transient(), "{err}");
     assert_eq!(faults.updates(), updates + 1);
-    assert_eq!(faults.writes(), writes + 3);
+    assert_eq!(faults.writes(), writes + 2);
     assert!(!names(&csi_node(r).await.unwrap()).contains("big.csi.example.com"));
+    let errors = Box::pin(sync.pass(&mut BTreeSet::new())).await;
+    assert!(errors.is_empty(), "{:?}", errors.keys().collect::<Vec<_>>());
     assert_eq!(
         node_ids(&node(r).await.unwrap()),
         BTreeMap::from([("a.csi.example.com".to_owned(), "a-1".to_owned())])
@@ -891,19 +950,58 @@ async fn topology_labels_and_node_id_annotation_follow_registration() {
     assert!(!node_ids(&n).contains_key("restricted.csi.example.com"));
     assert!(!names(&csi_node(r).await.unwrap()).contains("restricted.csi.example.com"));
 
-    // 5. A removed topology label is healed by the next pass.
+    // 5. F-321 A2-2: labels are written by registrations only. A label an
+    //    admin removes stays removed across events and passes (which keep
+    //    the CSINode and nodeid entries converged); a fresh registration
+    //    publishes it again (upstream re-evaluates on registration).
     admin_patch_node(
         r,
         serde_json::json!({"metadata": {"labels": {HP_KEY: null}}}),
     )
     .await;
     let mut removals = BTreeSet::new();
-    let errors = Box::pin(sync.pass(&mut removals)).await;
-    assert!(errors.is_empty(), "{:?}", errors.keys().collect::<Vec<_>>());
+    for _ in 0..2 {
+        sync.observe(
+            RegistryEvent::Registered("hostpath.csi.k8s.io".to_owned()),
+            &mut removals,
+        );
+        let errors = Box::pin(sync.pass(&mut removals)).await;
+        assert!(errors.is_empty(), "{:?}", errors.keys().collect::<Vec<_>>());
+    }
+    let n = node(r).await.unwrap();
+    assert_eq!(label(&n, HP_KEY), None, "an admin removal sticks");
+    assert!(node_ids(&n).contains_key("hostpath.csi.k8s.io"));
+    assert!(Box::pin(sync.install(&hp)).await.expect("register again"));
     assert_eq!(
         label(&node(r).await.unwrap(), HP_KEY).as_deref(),
         Some(NODE)
     );
+    // A shared, admin-supplied zone a driver also reports: deleted after
+    // the registration, it stays deleted.
+    let shared = registered("shared.csi.example.com", "s-1", None, &[(ZONE_KEY, "z1")]);
+    registry.register(shared.clone());
+    assert!(
+        Box::pin(sync.install(&shared))
+            .await
+            .expect("install shared")
+    );
+    admin_patch_node(
+        r,
+        serde_json::json!({"metadata": {"labels": {ZONE_KEY: null}}}),
+    )
+    .await;
+    for _ in 0..2 {
+        sync.observe(
+            RegistryEvent::Registered("shared.csi.example.com".to_owned()),
+            &mut removals,
+        );
+        let errors = Box::pin(sync.pass(&mut removals)).await;
+        assert!(errors.is_empty(), "{:?}", errors.keys().collect::<Vec<_>>());
+    }
+    assert_eq!(label(&node(r).await.unwrap(), ZONE_KEY), None);
+    assert!(registry.deregister("shared.csi.example.com", None));
+    let errors = Box::pin(sync.pass(&mut removals)).await;
+    assert!(errors.is_empty(), "{:?}", errors.keys().collect::<Vec<_>>());
 
     // 6. Uninstall: the CSINode entry and the nodeid entry go, the topology
     //    label stays (upstream `UninstallCSIDriver`).
@@ -937,6 +1035,260 @@ async fn topology_labels_and_node_id_annotation_follow_registration() {
         "annotation removed with its last entry"
     );
     assert_eq!(find(&csi_node(r).await.unwrap(), BUILTIN), Some(builtin));
+
+    handle.shutdown().await.unwrap();
+}
+
+/// The `Node`'s nodeid annotation value with `extra` added (sorted keys).
+fn ids_with(n: &Node, extra: &[(&str, &str)]) -> String {
+    let mut ids = node_ids(n);
+    for (k, v) in extra {
+        ids.insert((*k).to_owned(), (*v).to_owned());
+    }
+    serde_json::to_string(&ids).unwrap()
+}
+
+/// F-321 A2-5: the `nodes/status` patch carries the read
+/// `resourceVersion`. A concurrent edit between the `GET` and the `PATCH`
+/// (a genuine `409`) is retried on fresh state: another driver's nodeid
+/// entry written meanwhile is kept, and a conflicting label that appeared
+/// meanwhile is refused with nothing published.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn node_patch_conflicts_retry_on_fresh_state() {
+    const RACK_KEY: &str = "topology.example.com/rack";
+    let dir = TempDir::new().unwrap();
+    let (handle, remote, builtin) = Box::pin(start_server(dir.path())).await;
+    let r = &remote;
+    let (faults, registry, sync) = racing_sync(&handle);
+
+    // 1. A concurrent nodeid map edit (another driver's entry) lands after
+    //    our GET: 409, re-read, both entries survive.
+    let n = node(r).await.unwrap();
+    faults.race_node_with(serde_json::json!({"metadata": {"annotations": {
+        NODE_ID_KEY: ids_with(&n, &[("other.csi.example.com", "o-1")]),
+    }}}));
+    let p = registered("p.csi.example.com", "p-1", None, &[(RACK_KEY, "r1")]);
+    registry.register(p.clone());
+    let patches = faults.node_patches();
+    assert!(
+        Box::pin(sync.install(&p))
+            .await
+            .expect("install despite 409")
+    );
+    assert_eq!(faults.node_patches(), patches + 2, "409, then the retry");
+    let n = node(r).await.unwrap();
+    assert_eq!(
+        node_ids(&n),
+        BTreeMap::from([
+            ("other.csi.example.com".to_owned(), "o-1".to_owned()),
+            ("p.csi.example.com".to_owned(), "p-1".to_owned()),
+        ])
+    );
+    assert_eq!(label(&n, RACK_KEY).as_deref(), Some("r1"));
+    assert_eq!(
+        find(&csi_node(r).await.unwrap(), "p.csi.example.com"),
+        Some(p.to_csi_node_driver())
+    );
+
+    // 2. A conflicting label appears after our GET: 409, re-read, the
+    //    collision is refused and nothing of the candidate is published.
+    const ZONE_KEY: &str = "topology.example.com/zone";
+    faults.race_node_with(serde_json::json!({"metadata": {"labels": {ZONE_KEY: "admin"}}}));
+    let q = registered("q.csi.example.com", "q-1", None, &[(ZONE_KEY, "q1")]);
+    let err = Box::pin(sync.install(&q)).await.expect_err("collision");
+    assert!(!err.is_transient(), "{err}");
+    assert!(err.message().contains("collision"), "{err}");
+    let n = node(r).await.unwrap();
+    assert_eq!(label(&n, ZONE_KEY).as_deref(), Some("admin"));
+    assert!(!node_ids(&n).contains_key("q.csi.example.com"));
+    let c = csi_node(r).await.unwrap();
+    assert!(!names(&c).contains("q.csi.example.com"));
+    assert_eq!(find(&c, BUILTIN), Some(builtin));
+
+    handle.shutdown().await.unwrap();
+}
+
+/// Publishes `x` (with a zone label) and `y` from a first process
+/// lifetime (its sync dropped: a restart follows).
+async fn first_lifetime(handle: &ServerHandle) -> (RegisteredCsiDriver, RegisteredCsiDriver) {
+    let (_, registry1, sync1) = racing_sync(handle);
+    let x = registered("x.csi.example.com", "x-1", None, &[(RESTART_ZONE, "z1")]);
+    let y = registered("y.csi.example.com", "y-1", None, &[]);
+    for d in [&x, &y] {
+        registry1.register(d.clone());
+        assert!(Box::pin(sync1.install(d)).await.expect("install"));
+    }
+    (x, y)
+}
+
+const RESTART_ZONE: &str = "topology.example.com/zone";
+
+/// F-321 A2-3: like upstream `RegisterPlugin` (which uninstalls a driver
+/// whose install failed), a re-registration after a restart that is
+/// refused (a label an admin changed meanwhile now collides) leaves no
+/// stale advertisement: the loop removes the persisted CSINode entry,
+/// then the nodeid entry. Labels and unrelated entries stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn refused_re_registration_after_restart_is_unpublished() {
+    let dir = TempDir::new().unwrap();
+    let (handle, remote, builtin) = Box::pin(start_server(dir.path())).await;
+    let r = &remote;
+    let (x, y) = Box::pin(first_lifetime(&handle)).await;
+
+    admin_patch_node(
+        r,
+        serde_json::json!({"metadata": {"labels": {RESTART_ZONE: "z9"}}}),
+    )
+    .await;
+    let (_, _registry, sync) = racing_sync(&handle);
+    let st = sync
+        .before_commit(Arc::new(x.clone()))
+        .await
+        .expect_err("collision on re-registration");
+    assert!(!st.is_transient(), "{st:?}");
+    assert!(find(&csi_node(r).await.unwrap(), "x.csi.example.com").is_some());
+    let errors = Box::pin(sync.pass(&mut BTreeSet::new())).await;
+    assert!(errors.is_empty(), "{:?}", errors.keys().collect::<Vec<_>>());
+    let c = csi_node(r).await.unwrap();
+    assert!(
+        !names(&c).contains("x.csi.example.com"),
+        "stale CSINode entry of the refused driver removed"
+    );
+    assert_eq!(find(&c, "y.csi.example.com"), Some(y.to_csi_node_driver()));
+    assert_eq!(find(&c, BUILTIN), Some(builtin));
+    let n = node(r).await.unwrap();
+    assert_eq!(
+        node_ids(&n),
+        BTreeMap::from([("y.csi.example.com".to_owned(), "y-1".to_owned())])
+    );
+    assert_eq!(
+        label(&n, RESTART_ZONE).as_deref(),
+        Some("z9"),
+        "labels stay"
+    );
+
+    handle.shutdown().await.unwrap();
+}
+
+/// F-321 A2-4: cleanup never depends on the hook future: a hook cancelled
+/// between its Node and CSINode writes, and an undo that fails at first,
+/// are both unpublished by the loop (retried until done); a failed attempt
+/// replaced by a working registration before the loop runs keeps the
+/// replacement.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn cancelled_and_failed_attempts_are_unpublished_by_the_loop() {
+    let dir = TempDir::new().unwrap();
+    let (handle, remote, builtin) = Box::pin(start_server(dir.path())).await;
+    let r = &remote;
+    let (faults, registry, sync) = racing_sync(&handle);
+    let mut removals = BTreeSet::new();
+    // 1. A hook cancelled (timed out) between its Node write and its
+    //    CSINode write: the nodeid entry it wrote is removed by the loop,
+    //    though the hook never ran its error path.
+    let z = registered("z.csi.example.com", "z-1", None, &[]);
+    faults.stall_csinode.store(true, Ordering::SeqCst);
+    let hook = sync.before_commit(Arc::new(z));
+    assert!(
+        tokio::time::timeout(Duration::from_secs(2), hook)
+            .await
+            .is_err(),
+        "the stalled hook is cancelled"
+    );
+    faults.stall_csinode.store(false, Ordering::SeqCst);
+    assert!(node_ids(&node(r).await.unwrap()).contains_key("z.csi.example.com"));
+    let errors = Box::pin(sync.pass(&mut removals)).await;
+    assert!(errors.is_empty(), "{:?}", errors.keys().collect::<Vec<_>>());
+    assert!(!node_ids(&node(r).await.unwrap()).contains_key("z.csi.example.com"));
+
+    // 2. The undo fails at first (Node patches unavailable): kept and
+    //    retried until it succeeds.
+    faults.fail_next_with(413);
+    let w = registered("w.csi.example.com", "w-1", None, &[]);
+    assert!(sync.before_commit(Arc::new(w)).await.is_err());
+    assert!(node_ids(&node(r).await.unwrap()).contains_key("w.csi.example.com"));
+    faults.node_outage.store(true, Ordering::SeqCst);
+    let errors = Box::pin(sync.pass(&mut removals)).await;
+    let e = errors.get("w.csi.example.com").expect("undo failed");
+    assert!(e.is_transient(), "{e}");
+    assert!(removals.contains("w.csi.example.com"), "kept for retry");
+    faults.node_outage.store(false, Ordering::SeqCst);
+    let errors = Box::pin(sync.pass(&mut removals)).await;
+    assert!(errors.is_empty(), "{:?}", errors.keys().collect::<Vec<_>>());
+    assert!(!node_ids(&node(r).await.unwrap()).contains_key("w.csi.example.com"));
+
+    // 3. A failed attempt replaced by a working registration before the
+    //    loop runs: the replacement is kept.
+    faults.fail_next_with(413);
+    let v1 = registered("v.csi.example.com", "v-1", None, &[]);
+    assert!(sync.before_commit(Arc::new(v1)).await.is_err());
+    let v2 = Arc::new(registered("v.csi.example.com", "v-2", None, &[]));
+    sync.before_commit(Arc::clone(&v2)).await.expect("v-2");
+    registry.register_arc(Arc::clone(&v2));
+    let errors = Box::pin(sync.pass(&mut removals)).await;
+    assert!(errors.is_empty(), "{:?}", errors.keys().collect::<Vec<_>>());
+    assert_eq!(
+        find(&csi_node(r).await.unwrap(), "v.csi.example.com"),
+        Some(v2.to_csi_node_driver())
+    );
+    assert_eq!(
+        node_ids(&node(r).await.unwrap()).get("v.csi.example.com"),
+        Some(&"v-2".to_owned())
+    );
+
+    assert_eq!(find(&csi_node(r).await.unwrap(), BUILTIN), Some(builtin));
+
+    handle.shutdown().await.unwrap();
+}
+
+/// F-321 A2-3 / A2-4: state does not survive a restart, so once the
+/// start-up grace has passed, published external drivers (CSINode entries
+/// and nodeid entries, an interrupted publication included) that did not
+/// register again are removed; within the grace they stay. Labels and the
+/// built-in entry always stay.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn unregistered_publications_are_removed_after_the_startup_grace() {
+    let dir = TempDir::new().unwrap();
+    let (handle, remote, builtin) = Box::pin(start_server(dir.path())).await;
+    let r = &remote;
+    let (_x, y) = Box::pin(first_lifetime(&handle)).await;
+    // An interrupted publication: a nodeid entry without a CSINode entry.
+    let n = node(r).await.unwrap();
+    admin_patch_node(
+        r,
+        serde_json::json!({"metadata": {"annotations": {
+            NODE_ID_KEY: ids_with(&n, &[("orphan.csi.example.com", "o-1")]),
+        }}}),
+    )
+    .await;
+
+    // Within the grace: nothing is removed.
+    let (_, _registry, sync) = racing_sync(&handle);
+    let errors = Box::pin(sync.pass(&mut BTreeSet::new())).await;
+    assert!(errors.is_empty(), "{:?}", errors.keys().collect::<Vec<_>>());
+    let n = node(r).await.unwrap();
+    assert!(node_ids(&n).contains_key("orphan.csi.example.com"));
+    assert!(names(&csi_node(r).await.unwrap()).contains("x.csi.example.com"));
+    drop(sync);
+
+    // Past the grace: y registered again and stays; x and the orphan go.
+    let (_, registry, sync) = racing_sync(&handle);
+    let sync = sync.with_startup_grace(Duration::ZERO);
+    registry.register(y.clone());
+    let errors = Box::pin(sync.pass(&mut BTreeSet::new())).await;
+    assert!(errors.is_empty(), "{:?}", errors.keys().collect::<Vec<_>>());
+    let c = csi_node(r).await.unwrap();
+    assert_eq!(names(&c), set(&[BUILTIN, "y.csi.example.com"]));
+    assert_eq!(find(&c, BUILTIN), Some(builtin));
+    let n = node(r).await.unwrap();
+    assert_eq!(
+        node_ids(&n),
+        BTreeMap::from([("y.csi.example.com".to_owned(), "y-1".to_owned())])
+    );
+    assert_eq!(
+        label(&n, RESTART_ZONE).as_deref(),
+        Some("z1"),
+        "labels stay"
+    );
 
     handle.shutdown().await.unwrap();
 }
