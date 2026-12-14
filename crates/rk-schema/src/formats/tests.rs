@@ -249,6 +249,44 @@ fn f333_r2_persisted_values_skip_only_format_checks() {
     );
 }
 
+/// F-333 audit2 R2-01: persisted validation omits a format-dependent
+/// combinator, which a skipped format would decide wrongly: `not` of a
+/// format, `oneOf`/`anyOf` arms that differ only by format. An `allOf` arm
+/// without a format is still checked. Live validation keeps them all.
+#[test]
+fn f333_r3_persisted_validation_omits_format_dependent_combinators() {
+    let s = CompiledSchema::from_json_str(
+        r#"{"type":"object","properties":{
+            "n":{"type":"string","not":{"format":"hostname"}},
+            "o":{"type":"string","oneOf":[{"format":"hostname"},{"format":"ipv4"}]},
+            "a":{"type":"string","anyOf":[{"format":"date"},{"format":"uuid"}]},
+            "l":{"type":"string","allOf":[{"format":"hostname"},{"maxLength":3}]},
+            "x":{"type":"string","oneOf":[{"maxLength":1},{"maxLength":2}]}}}"#,
+    )
+    .expect("schema");
+    let v = |doc: &str| DynDoc::parse_str(doc).expect("p");
+    let fields = |errs: crate::ErrorList| {
+        let mut f: Vec<String> = errs.iter().map(|e| e.field.clone()).collect();
+        f.sort();
+        f
+    };
+    // Valid live and persisted.
+    let ok = v(r#"{"n":"a b","o":"example.com","a":"2026-12-14","l":"abc","x":"aa"}"#);
+    assert!(s.validate(&ok).is_empty(), "{:?}", s.validate(&ok));
+    assert!(
+        s.validate_persisted(&ok).is_empty(),
+        "{:?}",
+        s.validate_persisted(&ok)
+    );
+    // Values a live write refuses only through a format: kept on import.
+    let tightened = v(r#"{"n":"example.com","o":"a b","a":"nope","l":"a b"}"#);
+    assert_eq!(fields(s.validate(&tightened)), ["a", "l", "n", "o"]);
+    assert!(s.validate_persisted(&tightened).is_empty());
+    // Format-free constraints stay: the allOf length arm, a plain oneOf.
+    let bad = v(r#"{"l":"abcd","x":"a"}"#);
+    assert_eq!(fields(s.validate_persisted(&bad)), ["l", "x"]);
+}
+
 /// F-333 audit2 A2-03/A2-06: a `/status` write validates only `status`,
 /// from the status node: the cause field is `status.<path>` and the message
 /// names the path below `status` (`customresource/validator.go:111-113`).
