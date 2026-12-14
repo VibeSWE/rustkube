@@ -1283,3 +1283,7 @@ where
 #[cfg(test)]
 #[path = "cronjob_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+#[path = "cronjob_wired_tests.rs"]
+mod wired_tests;
