@@ -69,8 +69,10 @@ pub const CTX_OWNERSHIP_HANDOFF: &str = OWNERSHIP_HANDOFF_ANNOTATION;
 
 /// F-036: PV annotation stamped by `rustkube migrate export-snapshot` on a
 /// RustKube-provisioned `local.csi.rustkube.io` volume exported to K3s as a
-/// classless `spec.local` PV (`Retain`). Value: `"<node>:<path>"`, the
-/// `kubernetes.io/hostname` node-affinity node and `spec.local.path` at export.
+/// `Retain` `spec.hostPath` PV of type `Directory` (rc16 and older exported a
+/// classless `spec.local` PV; both forms restore). Value: `"<node>:<path>"`,
+/// the `kubernetes.io/hostname` node-affinity node and the volume path at
+/// export.
 ///
 /// Provenance stays truthful: the export never claims
 /// `pv.kubernetes.io/provisioned-by: rancher.io/local-path`, so the K3s
