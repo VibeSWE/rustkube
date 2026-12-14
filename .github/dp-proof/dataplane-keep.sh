@@ -75,7 +75,9 @@ declare -A TAG=([r9_restart_udp_slice_down]="[RC16FC-07-R8-2]" [r9_endpoint_remo
   [r11_nonlocal_extip_last_endpoint_withdrawn_cleared]="[RC16FC-07-R10-1]" [r9_r10_local_shared_np_extip_withdrawn_live]="[RC16FC-07-R10-1]"
   [r12_r11_1_pna_dr_first_udp]="[RC16FC-07-R11-1]" [r12_r11_1_pna_dr_first_tcp]="[RC16FC-07-R11-1]" [r12_r11_1_pna_rep_first_udp]="[RC16FC-07-R11-1]"
   [r12_r11_1_pna_rep_first_tcp]="[RC16FC-07-R11-1]" [r12_r9_1_extip_agent_live_kept]="[RC16FC-07-R9-1]" [r12_r9_1_lb_agent_live_kept]="[RC16FC-07-R9-1]"
-  [r12_r9_1_extip_server_live_kept]="[RC16FC-07-R9-1]" [r12_r9_1_lb_server_live_kept]="[RC16FC-07-R9-1]")
+  [r12_r9_1_extip_server_live_kept]="[RC16FC-07-R9-1]" [r12_r9_1_lb_server_live_kept]="[RC16FC-07-R9-1]"
+  [udp_reject_vip_nodeport_collision]="[RC16FC07-R12-REJVIP]" [udp_overlap_externalip_kept_same_backend]="[RC16FC-07-R9-1]"
+  [r13_extip_backend_removed_destroy]="[RC16FC-07-R9-1]")
 GUARDS=" r9_restart_no_udp_slice_down r9_service_only_change_live r9_service_emptied_down udp_reject_vip_nodeport_collision udp_disable_reenable_reconciles live_anchor_death_removes agent_fake_runtime_proxy_removes server_stop_runtime_removes rollback_rc16_proxy_off rollback_rc16_proxy_on_after_reboot "
 case_line() { # id PASS|FAIL text; with CASE_INFO set (the superseded r7/r8 semantics) the line is INFO, never counted
   local t="${TAG[$1]:-[parity]}"; [ "${GUARDS/ $1 /}" != "$GUARDS" ] && t="[parity] guard"
@@ -459,13 +461,13 @@ ct_case() {
   read -r fy ly lb lt < <(stat_of 40022 dr-x); d=$(dcount 40022)
   why="flow 40022 -> $DRIP:5353, dr-x deleted while the agent was down (EndpointSlice serving/terminating: ${term:-?}): after ready last 10 s dr-x=$ly other=$lb, no-answer $lt; conntrack DESTROY for it: $d"
   if [ "$term" = "true/true" ] && [ "$d" -eq 0 ] && [ "$ly" -ge 5 ] && [ "$lb" -eq 0 ]; then case_line udp_draining_flow_kept PASS "$why"; else case_line udp_draining_flow_kept FAIL "$why"; fi
-  # r6 final rule: only a ClusterIP frontend's verdict is final; an ExternalIP (or LB IP) on a port equal to a NodePort whose
-  # endpoints changed falls through to the port-only NodePort check like upstream cleanup.go:143-147: its entry is deleted
-  # and the next packet is translated again to the same backend.
+  # r13 (coordinator ruling on the r12 pair, R9-1 + user decision): an ExternalIP on a port equal to a NodePort whose
+  # endpoints changed keeps its live flow on the same backend (no DESTROY); the r6 "falls through" expectation is superseded.
   read -r fy ly lb lt < <(stat_of 40023 ov-x); d=$(dcount 40023)
   why="flow 40023 -> 10.77.0.207:$NP (ExternalIP of rkdp-ovx, port = the NodePort number, backend ov-x unchanged): conntrack DESTROY for it: $d; after ready last 10 s ov-x=$ly other=$lb, no-answer $lt"
-  if [ "$p4" != ov-x ]; then case_line udp_overlap_externalip_falls_through FAIL "setup: one-shot probe to the ExternalIP before the downtime answered '${p4:-nothing}' (want ov-x; $why)"
-  elif [ "$d" -ge 1 ] && [ "$ly" -ge 5 ] && [ "$lb" -eq 0 ]; then case_line udp_overlap_externalip_falls_through PASS "$why"; else case_line udp_overlap_externalip_falls_through FAIL "$why"; fi
+  if [ "$p4" != ov-x ]; then case_line udp_overlap_externalip_kept_same_backend FAIL "setup: one-shot probe to the ExternalIP before the downtime answered '${p4:-nothing}' (want ov-x; $why)"
+  elif [ "$d" -eq 0 ] && [ "$ly" -ge 5 ] && [ "$lb" -eq 0 ]; then case_line udp_overlap_externalip_kept_same_backend PASS "$why"
+  else case_line udp_overlap_externalip_kept_same_backend FAIL "$why (want kept: no DESTROY, same backend)"; fi
 }
 ct_case || true
 k delete pod -n rkdp dr-x --grace-period=0 --force >/dev/null 2>&1 || true
@@ -1015,6 +1017,47 @@ log "[4r12b] r12: ExternalIP / LB live UDP sessions beside a same-port NodePort,
 R12_SIP=$(k get node "$CP" -o 'jsonpath={.status.addresses[?(@.type=="InternalIP")].address}')
 r12_r91 rkB agent "$WKIP" 31561 10.77.0.241 10.77.0.243 40320 ag || true
 r12_r91 rkA server "$R12_SIP" 31562 10.77.0.242 10.77.0.244 40340 sv || true
+r13_extip_backend_removed() { # R9-1 boundary: the ExternalIP Service's backend is removed -> the live flow is DESTROYed (upstream),
+  # even though that pod is still the backend of a same-port NodePort (r13 rule: keep only a current endpoint of the Service IP)
+  local c1=r13c1 c2=r13c2 xs=rkdp-r13x nps=rkdp-r13n np=31563 ex=10.77.0.245 sp=40360 p0 tsw tend d x1 x2 t2
+  ka <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: $c1, namespace: rkdp, labels: {app: rkdp-$c1}}
+spec: {nodeName: $CP, containers: [{name: c, image: $BUSY, command: ["udpsvd", "0", "5353", "echo", "$c1"]}]}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: $c2, namespace: rkdp, labels: {app: rkdp-$c2}}
+spec: {nodeName: $CP, containers: [{name: c, image: $BUSY, command: ["udpsvd", "0", "5353", "echo", "$c2"]}]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: $xs, namespace: rkdp}
+spec: {selector: {app: rkdp-$c1}, externalIPs: [$ex], ports: [{name: u, protocol: UDP, port: $np, targetPort: 5353}]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: $nps, namespace: rkdp}
+spec: {type: NodePort, selector: {app: rkdp-$c1}, ports: [{name: u, protocol: UDP, port: 5353, targetPort: 5353, nodePort: $np}]}
+EOF
+  for _ in $(seq 1 60); do [ "$(eps "$xs")" = "$c1" ] && [ "$(eps "$nps")" = "$c1" ] && [ -n "$(podip $c2)" ] && break; sleep 2; done; sleep 5
+  p0=$(on rkB "python3 $T/udp_flow.py $ex $((sp + 1)) once $np" 2>&1 | tail -1)
+  if [ "$p0" != "$c1" ]; then case_line r13_extip_backend_removed_destroy FAIL "setup: ExternalIP $ex:$np answered '${p0:-nothing}' (want $c1)"
+  else
+    ctlog_start r13x "-p udp"; flow_start $sp "$ex" $np; sleep 6; tsw=$(date +%s)
+    k patch svc "$xs" -n rkdp --type=merge -p "{\"spec\":{\"selector\":{\"app\":\"rkdp-$c2\"}}}" >/dev/null 2>&1 || true
+    for _ in $(seq 1 30); do [ "$(eps "$xs")" = "$c2" ] && break; sleep 1; done
+    sleep 20; tend=$(date +%s); ctlog_stop r13x; flow_stop $sp
+    d=$(destroys r13x $sp "$tsw" "$tend"); read -r x2 x1 t2 < <(answers $sp "$c2" $((tend - 10)) "$tend")
+    local w="live flow $sp -> ExternalIP $ex:$np ($xs, backend $c1; $nps NodePort $np still serves $c1); selector switched to $c2 ($c1 no longer an ExternalIP endpoint, eps now '$(eps "$xs")'): DESTROY for $sp within 20 s: $d; last 10 s $c2=$x2 other=$x1 none=$t2"
+    if [ "$d" -ge 1 ] && [ "$x2" -ge 5 ] && [ "$x1" -eq 0 ]; then case_line r13_extip_backend_removed_destroy PASS "$w"
+    else case_line r13_extip_backend_removed_destroy FAIL "$w (want the flow DESTROYed, as upstream, and answers from $c2)"; fi
+  fi
+  k delete svc -n rkdp "$xs" "$nps" --wait=false >/dev/null 2>&1 || true; k delete pod -n rkdp "$c1" "$c2" --wait=false >/dev/null 2>&1 || true
+}
+log "[4r13] r13: ExternalIP backend removed under a live UDP flow (R9-1 boundary: DESTROY)"
+r13_extip_backend_removed || true
 echo "CASE r12_r9_1_r11_1_ipv6_gap INFO COVERAGE GAP (not a pass): NOT RUN, IPv4 single-stack venue; the IPv6 R9-1 / R11-1 legs are owed by worker unit/netns tests" | tee -a "$O/cases.txt"
 echo "CASE r12_r9_1_three_voter_ha_worker_info INFO NOT_COVERED: one-server venue; the joined worker leg is rkB of a one-voter cluster, no three-voter HA" | tee -a "$O/cases.txt"
 echo "CASE r12_r11_1_local_itp_info INFO NOT_COVERED: R11-1 is probed with internalTrafficPolicy Cluster only (client on rkB, backend on the server node)" | tee -a "$O/cases.txt"
