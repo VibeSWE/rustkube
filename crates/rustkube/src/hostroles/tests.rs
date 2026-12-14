@@ -509,3 +509,65 @@ fn inputs_are_opened_safely_before_they_are_read() {
     let e = got.expect("the configuration read blocked").unwrap_err();
     assert!(e.contains("not a regular file"), "{e}");
 }
+
+/// F-324 R8-1 proof hint: `systemctl show` for a runtime whose unit file
+/// is gone (`LoadState=not-found`, `inactive/dead`) but which still has
+/// `MainPID=13`: the main process is evidence, so discovery refuses it
+/// (never "absent"), and scoped uninstall counts the role (U1). Every
+/// requested unit's answer must be complete, or the query refuses.
+#[test]
+fn r8_1_a_main_process_is_evidence_without_a_unit_file() {
+    let block = |id: &str, load: &str, active: &str, sub: &str, pid: u32| {
+        format!(
+            "Id={id}\nLoadState={load}\nActiveState={active}\nSubState={sub}\nFragmentPath=\n\
+             DropInPaths=\nControlGroup=\nMainPID={pid}\n"
+        )
+    };
+    let show = [
+        block(service::SERVER_UNIT, "not-found", "inactive", "dead", 0),
+        block(service::AGENT_UNIT, "not-found", "inactive", "dead", 0),
+        block(service::AGENT_RT_UNIT, "not-found", "inactive", "dead", 13),
+    ]
+    .join("\n");
+    let units = check_show(&show, &service::ALL_UNITS).unwrap();
+    let rt = &units[2];
+    assert!(rt.active && rt.present() && rt.evidenced(), "{rt:?}");
+    match discover(units.clone(), &reader(&[])) {
+        Err(e) => assert!(
+            e.contains("rustkube-agent-rt.service is running") && e.contains("no unit file"),
+            "{e}"
+        ),
+        Ok(roles) => panic!(
+            "R8-1 DEFECT: {} with MainPID=13 and no unit file was discovered as absent \
+             (agent_rt={}, unit={:?})",
+            service::AGENT_RT_UNIT,
+            roles.agent_rt,
+            roles.unit(service::AGENT_RT_UNIT)
+        ),
+    }
+    let ev = role_evidence(Some(&units), &crate::colocation::Host);
+    assert!(ev.rt_unit && ev.agent(), "{ev:?}");
+    // A transitional state is evidence too.
+    let moving = [
+        block(service::SERVER_UNIT, "not-found", "inactive", "dead", 0),
+        block(service::AGENT_UNIT, "not-found", "inactive", "dead", 0),
+        block(service::AGENT_RT_UNIT, "not-found", "maintenance", "x", 0),
+    ]
+    .join("\n");
+    assert!(check_show(&moving, &service::ALL_UNITS).unwrap()[2].present());
+    // Incomplete answers refuse: a missing unit, a missing property, a
+    // non-numeric MainPID, another unit's Id.
+    let two = show.split("\n\n").take(2).collect::<Vec<_>>().join("\n\n");
+    let no_pid = show.replace("MainPID=13\n", "");
+    let bad_pid = show.replace("MainPID=13", "MainPID=x");
+    let other = show.replace("Id=rustkube-agent-rt.service", "Id=other.service");
+    for (case, text) in [
+        ("a unit missing", two),
+        ("no MainPID", no_pid),
+        ("MainPID not a number", bad_pid),
+        ("another Id", other),
+    ] {
+        let e = check_show(&text, &service::ALL_UNITS).unwrap_err();
+        assert!(e.contains("incomplete answer"), "{case}: {e}");
+    }
+}
