@@ -1208,6 +1208,20 @@ pub fn verify_sandbox_pins_at(
     Ok(())
 }
 
+/// F-340: whether a [`verify_sandbox_pins_at`] / [`verify_ns_pin`] error
+/// proves the pin dead — missing (`ENOENT`), not nsfs, or a namespace of
+/// another type (`InvalidData`) — rather than an inconclusive observation
+/// (`EMFILE`, `ENOMEM`, `EACCES`, … any other error), after which the
+/// sandbox may well be healthy. Both fail a launch closed; only a dead pin
+/// may make rt report the sandbox `NotReady` (and so get it torn down).
+#[must_use]
+pub fn pin_error_is_dead(e: &io::Error) -> bool {
+    matches!(
+        e.kind(),
+        io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+    )
+}
+
 /// Waits up to `ms` for `fd` to become readable (`None`: plain sleep via `poll`).
 fn wait_readable(fd: Option<BorrowedFd<'_>>, ms: i64) -> bool {
     let ts = rustix::event::Timespec {
@@ -1230,19 +1244,20 @@ fn wait_readable(fd: Option<BorrowedFd<'_>>, ms: i64) -> bool {
 }
 
 /// Reads the `init` status socket: `Ok(())` on EOF without data (execve
-/// succeeded), else the one datagram `init` reported.
+/// succeeded), else the one datagram `init` reported (its own step-named
+/// setup error). F-340: the launcher's own failures here name the step.
 fn read_init_status(st_r: &OwnedFd) -> io::Result<()> {
     if !wait_readable(Some(st_r.as_fd()), INIT_STATUS_TIMEOUT_SECS * 1000) {
         return Err(io::Error::new(
             io::ErrorKind::TimedOut,
-            "init setup timed out",
+            "read init status: init setup timed out",
         ));
     }
     let mut buf = vec![0u8; 4096];
     let n = loop {
         match rustix::io::read(st_r, &mut buf[..]) {
             Err(rustix::io::Errno::INTR) => {}
-            r => break r?,
+            r => break step("read init status", r)?,
         }
     };
     match buf.get(..n) {
@@ -2361,17 +2376,26 @@ fn handoff_pid_target_payload(
     let (target_pid_ns, proc_tree) = target_fds;
     // Order matches `prepare_init`: PID_TARGET_HANDOFF before STDIN_HANDOFF.
     let handoff = Msg::for_id(PID_TARGET_HANDOFF, id, 0);
-    if let Err(e) = wire::send(&st_r, &handoff, &[target_pid_ns.as_fd(), proc_tree.as_fd()]) {
+    if let Err(e) = step(
+        "hand target pid namespace to init",
+        wire::send(&st_r, &handoff, &[target_pid_ns.as_fd(), proc_tree.as_fd()]),
+    ) {
         return Err(kill_child(child, e));
     }
     drop((target_pid_ns, proc_tree));
     if let Some(in_r) = in_r {
         let handoff = Msg::for_id(STDIN_HANDOFF, id, 0);
-        if let Err(e) = wire::send(&st_r, &handoff, &[in_r.as_fd()]) {
+        if let Err(e) = step(
+            "hand stdin to init",
+            wire::send(&st_r, &handoff, &[in_r.as_fd()]),
+        ) {
             return Err(kill_child(child, e));
         }
     }
-    let (raw_pid, pidfd) = match recv_pid_target_payload_handoff(st_r.as_fd(), id) {
+    let (raw_pid, pidfd) = match step(
+        "receive payload pidfd from init",
+        recv_pid_target_payload_handoff(st_r.as_fd(), id),
+    ) {
         Ok(p) => p,
         Err(e) => return Err(kill_child(child, e)),
     };
@@ -2388,13 +2412,13 @@ fn handoff_pid_target_payload(
     } else {
         wire::send(sock, &msg, &[pidfd.as_fd(), out_r.as_fd(), err_r.as_fd()])
     };
-    if let Err(e) = sent {
+    if let Err(e) = step("send Launched to rt", sent) {
         rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL).ok();
         drop(st_r);
         return Err(kill_child(child, e));
     }
     drop((out_r, err_r, in_w)); // rt owns the pipe ends now
-    if let Err(e) = await_commit(sock, id, raw_pid) {
+    if let Err(e) = step("await rt commit", await_commit(sock, id, raw_pid)) {
         rustix::process::pidfd_send_signal(&pidfd, rustix::process::Signal::KILL).ok();
         drop(st_r);
         return Err(kill_child(child, e));
