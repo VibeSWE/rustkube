@@ -179,48 +179,53 @@ sha256_of() {
 
 TMP=
 PKI=
-CHECK_CFG=
 # Never a failing last command: under `set -e` a false test here would turn
 # the installer's exit status into 1.
-cleanup() { [ -z "$TMP" ] || rm -f "$TMP"; [ -z "${CHECK_CFG:-}" ] || rm -f "$CHECK_CFG" "$CHECK_CFG.new"; [ -z "$PKI" ] || rm -rf "$PKI"; }
+cleanup() { [ -z "$TMP" ] || rm -rf "$TMP"; [ -z "$PKI" ] || rm -rf "$PKI"; }
 trap cleanup EXIT
 trap 'exit 130' INT TERM
 
-mkdir -p "$BIN_DIR"
+# The binary is staged in a PRIVATE temporary directory: nothing on this
+# host (not --bin-dir, not the installed binary's mode) changes before the
+# staged binary's `install-service --check` has passed (R4-9).
+TMP=$(mktemp -d "${TMPDIR:-/tmp}/rustkube-stage.XXXXXX") || fatal "cannot create a staging directory under ${TMPDIR:-/tmp}"
+STAGED=$TMP/rustkube
 if [ -n "$URL" ]; then
   [ -z "$BINARY" ] || fatal "pass either --binary or --url, not both"
   case $SHA256 in
     '') fatal "--url needs --sha256 (RUSTKUBE_SHA256): downloads are always verified" ;;
   esac
   printf '%s' "$SHA256" | grep -Eq '^[0-9a-fA-F]{64}$' || fatal "--sha256 must be 64 hex digits"
-  TMP=$(mktemp "$BIN_DIR/.rustkube.download.XXXXXX")
   info "downloading $URL ($ARCH)"
   if command -v curl >/dev/null 2>&1; then
-    curl -fsSL --proto '=https' --tlsv1.2 -o "$TMP" "$URL" || fatal "download failed: $URL"
+    curl -fsSL --proto '=https' --tlsv1.2 -o "$STAGED" "$URL" || fatal "download failed: $URL"
   elif command -v wget >/dev/null 2>&1; then
-    wget -q --https-only -O "$TMP" "$URL" || fatal "download failed: $URL"
+    wget -q --https-only -O "$STAGED" "$URL" || fatal "download failed: $URL"
   else
     fatal "curl or wget is required to download"
   fi
-  SRC=$TMP
+  SRC=$URL
 elif [ -n "$BINARY" ]; then
   [ -f "$BINARY" ] || fatal "--binary $BINARY: no such file"
+  cp "$BINARY" "$STAGED" || fatal "cannot copy --binary $BINARY"
   SRC=$BINARY
 elif [ -x "$BIN" ]; then
   info "no --binary/--url given: keeping $BIN"
+  cp "$BIN" "$STAGED" || fatal "cannot copy $BIN"
   SRC=$BIN
 else
   fatal "pass --binary PATH (a rustkube build) or --url URL --sha256 HEX; no release download host is published yet"
 fi
 
-GOT=$(sha256_of "$SRC")
+GOT=$(sha256_of "$STAGED")
 [ -n "$GOT" ] || fatal "cannot hash $SRC"
 if [ -n "$SHA256" ]; then
   WANT=$(printf '%s' "$SHA256" | tr 'A-F' 'a-f')
   [ "$GOT" = "$WANT" ] || fatal "sha256 mismatch for $SRC: got $GOT, want $WANT"
 fi
-chmod 0755 "$SRC" 2>/dev/null || true
-VERSION=$("$SRC" --version 2>/dev/null) || fatal "$SRC does not run here (wrong architecture or not a rustkube binary)"
+# Only the private staged copy is made executable (never $SRC itself).
+chmod 0700 "$STAGED"
+VERSION=$("$STAGED" --version 2>/dev/null) || fatal "$SRC does not run here (wrong architecture, not a rustkube binary, or ${TMPDIR:-/tmp} is mounted noexec: set TMPDIR to a directory that allows executables)"
 case $VERSION in
   rustkube\ *) ;;
   *) fatal "$SRC is not a rustkube binary (--version printed: $VERSION)" ;;
@@ -273,7 +278,7 @@ if [ "$MODE" = agent ]; then
 fi
 [ "$NO_START" = 1 ] && set -- "$@" --no-start
 if [ "$MODE" = server ]; then
-  CHECK_CFG=$(mktemp "${TMPDIR:-/tmp}/rustkube-config.XXXXXX")
+  CHECK_CFG=$TMP/config.yaml
   if [ -f "$CONFIG" ]; then
     cat "$CONFIG" >"$CHECK_CFG"
   else
@@ -282,13 +287,15 @@ if [ "$MODE" = server ]; then
   if [ "$ENABLE_JOIN" = 1 ]; then
     enable_join "$CHECK_CFG"
   fi
-  "$SRC" "$@" --check --check-config "$CHECK_CFG" ||
+  "$STAGED" "$@" --check --check-config "$CHECK_CFG" ||
     fatal "refused before any change (nothing was installed or modified): see above"
 else
-  "$SRC" "$@" --check ||
+  "$STAGED" "$@" --check ||
     fatal "refused before any change (nothing was installed or modified): see above"
 fi
 
+# The checks passed: from here on this host changes.
+mkdir -p "$BIN_DIR"
 if [ "$SRC" = "$BIN" ]; then
   :
 elif [ -f "$BIN" ] && [ "$(sha256_of "$BIN")" = "$GOT" ]; then
@@ -300,7 +307,7 @@ else
     info "installing $VERSION to $BIN"
   fi
   NEW=$(mktemp "$BIN_DIR/.rustkube.new.XXXXXX")
-  cp "$SRC" "$NEW"
+  cp "$STAGED" "$NEW"
   chmod 0755 "$NEW"
   # Atomic: a running server keeps its old inode until the restart below.
   mv -f "$NEW" "$BIN"
