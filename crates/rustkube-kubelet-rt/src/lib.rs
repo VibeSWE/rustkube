@@ -2343,14 +2343,23 @@ struct ExecOutput {
 /// Multiplexes the exec's stdout / stderr and its pidfd with `poll(2)` on
 /// the calling thread until the process exits (then drains the pipes for at
 /// most [`OUTPUT_GRACE`]) or `timeout` elapses. Nothing outlives the call.
+/// Far-future exec deadline (~30 years, the kubelet's own grace cap).
+const EXEC_FAR_FUTURE: Duration = Duration::from_secs(30 * 365 * 86_400);
+
+/// `start + timeout`, never panicking (F-332): `timeout` derives from
+/// user-set grace / probe seconds, and an unrepresentable deadline is
+/// "no deadline" — `start` + [`EXEC_FAR_FUTURE`] (poll waits ≤ `i32::MAX` ms
+/// per round anyway).
+fn exec_deadline(start: Instant, timeout: Duration) -> Instant {
+    start
+        .checked_add(timeout)
+        .or_else(|| start.checked_add(EXEC_FAR_FUTURE))
+        .unwrap_or(start)
+}
+
 fn collect_exec(pidfd: &OwnedFd, mut pipes: [Option<OwnedFd>; 2], timeout: Duration) -> ExecOutput {
     use rustix::event::{PollFd, PollFlags};
-    // F-332: `timeout` derives from user-set grace / probe seconds; an
-    // unrepresentable deadline is "no deadline" (poll waits ≤ i32::MAX ms).
-    let start = Instant::now();
-    let mut deadline = start
-        .checked_add(timeout)
-        .unwrap_or_else(|| start + Duration::from_secs(30 * 365 * 86_400));
+    let mut deadline = exec_deadline(Instant::now(), timeout);
     let mut out = ExecOutput {
         exited: false,
         streams: [Vec::new(), Vec::new()],
@@ -4310,6 +4319,32 @@ mod tests {
     use rustkube_rt::api::{ExitReason, ExitVia};
 
     use super::*;
+
+    /// F-332 (R3-4): the native exec deadline at the boundaries.
+    #[test]
+    fn exec_deadline_never_panics() {
+        let start = Instant::now();
+        assert_eq!(exec_deadline(start, Duration::ZERO), start);
+        assert_eq!(
+            exec_deadline(start, Duration::from_secs(5)),
+            start + Duration::from_secs(5)
+        );
+        assert_eq!(
+            exec_deadline(start, EXEC_FAR_FUTURE),
+            start + EXEC_FAR_FUTURE
+        );
+        for huge in [
+            Duration::from_secs(u64::try_from(i64::MAX).unwrap()),
+            Duration::from_secs(u64::MAX),
+            Duration::MAX,
+        ] {
+            assert_eq!(
+                exec_deadline(start, huge),
+                start + EXEC_FAR_FUTURE,
+                "{huge:?}"
+            );
+        }
+    }
 
     /// F-301: the rt's device-bind refusal (an API error whose text carries
     /// `DEVCG_REFUSED`) becomes `DeviceCgroupUnavailable`; any other start
