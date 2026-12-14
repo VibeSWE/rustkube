@@ -451,7 +451,7 @@ on rkB "command -v conntrack >/dev/null || sudo -n apt-get install -y -q conntra
 BIP=$WKIP
 ctlog_start() { on rkB "sudo -n rm -f /var/tmp/rkdp-ct-$1.log; sudo -n setsid stdbuf -oL conntrack -E -e DESTROY -o timestamp ${2:-} >/var/tmp/rkdp-ct-$1.log 2>&1 </dev/null & echo \$! | sudo -n tee /var/tmp/rkdp-ct-$1.pid >/dev/null"; }
 ctlog_stop() { on rkB "sudo -n kill \$(cat /var/tmp/rkdp-ct-$1.pid) 2>/dev/null; sleep 1; cat /var/tmp/rkdp-ct-$1.log" >"$O/conntrack-$1.log" 2>&1 || true; }
-flow_start() { on rkB "sudo -n rm -f /var/tmp/rkdp-f$1.log; sudo -n setsid python3 $T/udp_flow.py $2 $1 loop ${3:-5353} >/var/tmp/rkdp-f$1.log 2>&1 </dev/null & echo \$! | sudo -n tee /var/tmp/rkdp-f$1.pid >/dev/null"; }
+flow_start() { on rkB "sudo -n rm -f /var/tmp/rkdp-f$1.log; sudo -n setsid python3 $T/udp_flow.py $2 $1 loop ${3:-5353} ${4:-} >/var/tmp/rkdp-f$1.log 2>&1 </dev/null & echo \$! | sudo -n tee /var/tmp/rkdp-f$1.pid >/dev/null"; }
 flow_stop() { on rkB "sudo -n kill \$(cat /var/tmp/rkdp-f$1.pid) 2>/dev/null; cat /var/tmp/rkdp-f$1.log" >"$O/udp-flow-$1.log" 2>&1 || true; }
 destroys() { # log sport [from to] -> DESTROY lines for that source port inside [from, to] (conntrack -o timestamp: [epoch.usec])
   awk -v sp="sport=$2 " -v a="${3:-0}" -v b="${4:-9999999999}" 'index($0, sp) {t=$1; gsub(/[][]/, "", t); if (t + 0 >= a && t + 0 <= b) n++} END {print n + 0}' "$O/conntrack-$1.log"; }
@@ -670,6 +670,10 @@ bulk_case() { # R4-1..4 at scale: a few thousand entries, the first commit's dum
   on rkB "sudo -n conntrack -D -p udp -d $KEEP >/dev/null 2>&1; sudo -n conntrack -D -p tcp --orig-port-src 41000 >/dev/null 2>&1; sudo -n conntrack -D -p sctp --orig-port-src 41001 >/dev/null 2>&1; true"
 }
 bulk_case || true
+
+log "[4j] r7: drain then remove-all / Service delete / LB source-range narrowing; port-only edit and IPv6-only change keep unrelated same-port IPv4 DNATs; new flows during a worker stop + narrowed ranges (RC16FC-07 r6 audit2)"
+# shellcheck source=.github/dp-proof/r7_cases.sh
+. "$HERE/r7_cases.sh"
 agent_ready || { helper stop agent >/dev/null 2>&1; helper start agent >>"$O/dp.log"; agent_ready || log "agent not Ready after the r5 cases"; }
 
 log "[4f] upgrade to a NEW binary path (reported only)"
