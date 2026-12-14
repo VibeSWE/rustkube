@@ -1242,6 +1242,7 @@ fn compile_crd_case(label: &str, case: &CrdCase) -> CompiledSchema {
                 json_path: r#".status.conditions[?(@.type=="Ready")].status"#.to_owned(),
                 priority: 0,
             }],
+            require_pruned_defaults: true,
         }
     } else {
         CompileOptions::default()
