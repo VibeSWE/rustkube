@@ -278,22 +278,6 @@ pub struct ActualVolume {
     /// unpublished before the volume may be unstaged, and the pod counts as
     /// mounted ([`ActualStateOfWorld::pod_has_volumes`]) until all are gone.
     pub duplicates: BTreeMap<(PodUid, String), ActualPodMount>,
-    /// Pods associated with the global stage (persisted in the global
-    /// journal, recorded before `NodeStageVolume` / each staged publish).
-    /// A consumer is released only once another pod still holds the stage,
-    /// or when the global unstage and its cleanup succeed; until then
-    /// [`ActualStateOfWorld::pod_has_volumes`] keeps it pinned.
-    pub consumers: BTreeSet<PodUid>,
-    /// Consumers released in memory whose removal from the global journal
-    /// is not durable yet (written by the volume's actor): the pod still
-    /// counts as holding the volume until it is.
-    pub retiring: BTreeSet<PodUid>,
-    /// Consumers proven departed (no longer assigned to this node, holding
-    /// no publication of this volume): still pinned while they are the
-    /// stage's last holders, so the stage (and every reservation of it) is
-    /// released only by its own successful unstage and cleanup, which
-    /// these pins no longer block (rc17 audit2 RC16FC-05-D).
-    pub departed: BTreeSet<PodUid>,
     /// Global state discovered at startup.
     pub reconstructed: bool,
     /// A target's `NodePublishVolume` failed with `FAILED_PRECONDITION`: an
@@ -301,10 +285,11 @@ pub struct ActualVolume {
     /// turn and back-off, while the stage stays `Staged` and every other
     /// target keeps publishing (rc17 audit2 RC16FC-05-L).
     pub stage_verify: bool,
-    /// A reconstructed stage no pod pins (its global journal lists no
-    /// consumer) that a complete list of this node's pods confirmed
-    /// unowned ([`crate::VolumeManager::retire_departed_consumers`]): only
-    /// then may its own unstage release it (rc17 audit2 RC16FC-05-D).
+    /// A reconstructed stage nobody publishes or wants that a complete
+    /// list of this node's pods, taken after it lost its last holder,
+    /// confirmed unowned ([`crate::VolumeManager::confirm_unowned_stages`]):
+    /// the server path's synced desired state for this volume (rc17 audit2
+    /// RC16FC-05-D, r8 S1).
     pub unowned_confirmed: bool,
     /// Whether the completed stage is a mount point, as recorded when it
     /// was staged (or reconstructed as `Staged`, which implies one);
@@ -313,11 +298,14 @@ pub struct ActualVolume {
     pub(crate) stage_mounted: Option<bool>,
     /// What the staging path opened to when the stage completed.
     pub(crate) stage_root: Option<crate::observe::Root>,
-    /// Owners an in-flight [`Op::Record`](crate::VolumeManager) write is
-    /// pinning: they hold the volume (no teardown acknowledgement) until
-    /// that write's outcome is reconciled with the desired state (rc17
-    /// audit2 RC16FC-05-D-record).
-    pub(crate) recording: BTreeSet<PodUid>,
+    /// A `Staged` stage whose global record is absent (rc17 audit2 r8 S1,
+    /// RC16FC-05-D-adopt / I3): `Some(pv_name)` (empty when unknown) from
+    /// the pod journal or registration that proved its identity. The
+    /// record is recreated from that proof and an intact stage before
+    /// anything else runs on the volume; until then it is never unstaged
+    /// and its publications are never torn down while the stage may
+    /// still be there.
+    pub(crate) unrecorded: Option<String>,
     /// Last operation error.
     pub last_error: Option<String>,
     /// Consecutive failed operations.
@@ -336,15 +324,12 @@ impl ActualVolume {
             mount_group: None,
             pods: BTreeMap::new(),
             duplicates: BTreeMap::new(),
-            consumers: BTreeSet::new(),
-            retiring: BTreeSet::new(),
-            departed: BTreeSet::new(),
             reconstructed: false,
             stage_verify: false,
             unowned_confirmed: false,
             stage_mounted: None,
             stage_root: None,
-            recording: BTreeSet::new(),
+            unrecorded: None,
             last_error: None,
             failures: 0,
         }
@@ -468,17 +453,12 @@ impl ActualStateOfWorld {
         self.volumes.iter_mut()
     }
 
-    /// Whether any actual state still pins `pod` (publication in any state,
-    /// or an association with a global stage that has not been released:
-    /// in-flight stage, or pending / retrying last-consumer unstage).
+    /// Whether any actual state still pins `pod`: a publication of it in
+    /// any state (each backed by its pod journal, which is what attributes
+    /// a stage to the pod: rc17 audit2 r8 S1).
     #[must_use]
     pub fn pod_has_volumes(&self, pod: &PodUid) -> bool {
-        self.volumes.values().any(|v| {
-            v.holds_pod(pod)
-                || v.consumers.contains(pod)
-                || v.retiring.contains(pod)
-                || v.recording.contains(pod)
-        })
+        self.volumes.values().any(|v| v.holds_pod(pod))
     }
 
     /// Mount state of `pod`'s volume `key`.
@@ -499,12 +479,6 @@ impl ActualStateOfWorld {
             };
         }
         if !desired {
-            if v.consumers.contains(pod) {
-                return match v.global {
-                    GlobalMountState::Staging => MountState::Staging,
-                    _ => MountState::Unstaging,
-                };
-            }
             return MountState::TornDown;
         }
         match v.global {
@@ -542,6 +516,8 @@ pub struct VolumeStatus {
     pub failures: u32,
     /// Global stage path (CSI with staging).
     pub staging_path: Option<PathBuf>,
-    /// Pods associated with the global stage.
+    /// Pods the global stage is attributed to (derived, never journaled:
+    /// rc17 audit2 r8 S1): its desired pods and every pod with a
+    /// publication of it.
     pub consumers: BTreeSet<PodUid>,
 }

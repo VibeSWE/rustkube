@@ -790,29 +790,30 @@ async fn recover(
     Ok(())
 }
 
-/// Marks journal-only stage consumers no longer assigned to this node as
-/// departed (see [`NodeCsi::ensure_reconstructed`]); `false` while the API
-/// cannot be read (retried). Without an API client nothing is marked (the
-/// kubelet's orphan sweep still releases each pod).
+/// The server path's synced desired state (see
+/// [`NodeCsi::ensure_reconstructed`]): with a complete list of this node's
+/// pods in hand, every reconstructed stage nobody publishes or wants is
+/// confirmed unowned ([`VolumeManager::confirm_unowned_stages`], rc17
+/// audit2 r8 S1: stage owners are derived from pod journals and the
+/// desired state, never from a journaled list); `false` while the API
+/// cannot be read (retried). Without an API client nothing is confirmed
+/// (the kubelet's orphan sweep still releases each pod).
 async fn reconcile_departed(manager: &VolumeManager<Backend>, gate: &Gate) -> bool {
     let Some(resolver) = gate.resolver() else {
         return true;
     };
-    let assigned = match resolver.assigned_pods().await {
-        Ok(assigned) => assigned,
-        Err(why) => {
-            crate::log::warn("csi", "consumer_reconcile_deferred", why);
-            return false;
-        }
-    };
-    let departed = manager.retire_departed_consumers(&|p: &PodUid| assigned.contains(p.as_str()));
-    if !departed.is_empty() {
+    if let Err(why) = resolver.assigned_pods().await {
+        crate::log::warn("csi", "consumer_reconcile_deferred", why);
+        return false;
+    }
+    let confirmed = manager.confirm_unowned_stages();
+    if !confirmed.is_empty() {
         crate::log::info(
             "csi",
-            "departed_consumers",
-            departed
+            "unowned_stages_confirmed",
+            confirmed
                 .iter()
-                .map(|(driver, handle, pod)| format!("{driver}^{handle}/{pod}"))
+                .map(|(driver, handle)| format!("{driver}^{handle}"))
                 .collect::<Vec<_>>()
                 .join(","),
         );
@@ -1148,14 +1149,13 @@ impl NodeCsi {
     ///   the volume manager: a pod leaves it once its own teardown of that
     ///   volume succeeded, and it goes once the volume is unstaged and
     ///   cleaned up ([`crate::csi_gate::Gate::sync_reservations`]);
-    /// * stage consumers only the journals still list are reconciled
-    ///   against a fresh list of this node's pods from the API: one that is
-    ///   no longer assigned here (and holds no publication of that volume:
-    ///   no container can use the stage through it) is marked departed
-    ///   ([`VolumeManager::retire_departed_consumers`]): released beside
-    ///   another holder, or, as the stage's last holder, kept pinned until
-    ///   the stage's own unstage and cleanup succeed. Assigned ones,
-    ///   plannable or not, are kept. Departed pods that still hold a
+    /// * stage owners are derived (rc17 audit2 r8 S1): a stage belongs to
+    ///   the pods whose journals reference it and to its desired pods. A
+    ///   complete list of this node's pods from the API is the server's
+    ///   synced desired state: a reconstructed stage nobody publishes or
+    ///   wants is then confirmed unowned
+    ///   ([`VolumeManager::confirm_unowned_stages`]) and unstaged behind a
+    ///   matching global record. Departed pods that still hold a
     ///   publication are torn down by the kubelet's orphan sweep (API and
     ///   runtime inventory). An API failure retries the reconciliation
     ///   (the background task on its own, with back-off).

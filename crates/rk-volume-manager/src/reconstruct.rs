@@ -298,12 +298,9 @@ impl Ctx<'_> {
                 if j.driver_name == driver && sha256_hex(j.volume_handle.as_bytes()) == hash =>
             {
                 let key = UniqueVolumeName::csi(&j.driver_name, &j.volume_handle);
-                let consumers: Vec<PodUid> = j
-                    .consumers
-                    .iter()
-                    .filter_map(|c| PodUid::new(c.clone()).ok())
-                    .collect();
-                self.record_volume(&j, consumers.iter().cloned());
+                // Stage owners are never read from the record (rc17 audit2
+                // r8 S1): the pod journals scanned next attribute it.
+                self.record_volume(&j, []);
                 let global = global_state(j.state, mounted);
                 if global == GlobalMountState::Staged {
                     self.report.staged += 1;
@@ -328,14 +325,19 @@ impl Ctx<'_> {
                     v.stage_mounted = Some(true);
                     v.stage_root = crate::observe::capture(&staging).ok();
                 }
-                v.consumers.extend(consumers);
                 self.accounted.insert(staging);
             }
             Ok(Some(_)) => self.report.errors.push(format!(
                 "{}: journal does not match its directory; left untouched",
                 dir.display()
             )),
-            Ok(None) if mounted => self.report.unrecorded_stages.push(dir),
+            // Held, reserved and reported once, as unrecorded (never also as
+            // a leaked mount): a pod journal referencing it, or a later
+            // registration, adopts it (rc17 audit2 r8 S1).
+            Ok(None) if mounted => {
+                self.report.unrecorded_stages.push(dir);
+                self.accounted.insert(staging);
+            }
             Ok(None) => {
                 let rel = self.paths.rel_csi_driver_dir(driver);
                 self.remove_if_manager_owned(&rel, hash, dir, CSI_GLOBAL_MOUNT_DIR);
@@ -410,14 +412,26 @@ impl Ctx<'_> {
                 if v.stage_required.is_none() {
                     v.stage_required = Some(!j.staging_path.is_empty());
                 }
-                // A publication through a global stage pins that stage even
-                // when the global journal predates `rkConsumers` (or lost the
-                // entry): the pod is a consumer until the unstage succeeds.
-                if !ephemeral
-                    && !j.staging_path.is_empty()
-                    && (self.rescan || v.global != GlobalMountState::NotStaged)
-                {
-                    v.consumers.insert(pod.clone());
+                if !ephemeral && !j.staging_path.is_empty() {
+                    // The pod journal attributes the stage (rc17 audit2 r8
+                    // S1): its volume releases the stage only behind a
+                    // synced desired state.
+                    v.reconstructed = true;
+                    // rc17 audit2 RC16FC-05-D-adopt: a mounted stage of this
+                    // volume without its global record merges into it; the
+                    // journal's identity (it names this very directory)
+                    // recreates the record before anything else runs.
+                    let global = self.paths.csi_global_dir(&j.driver_name, &j.volume_handle);
+                    if v.global == GlobalMountState::NotStaged
+                        && self.report.unrecorded_stages.contains(&global)
+                    {
+                        let staging = global.join(CSI_GLOBAL_MOUNT_DIR);
+                        v.global = GlobalMountState::Staged;
+                        v.stage_required = Some(true);
+                        v.stage_mounted = Some(true);
+                        v.stage_root = crate::observe::capture(&staging).ok();
+                        v.unrecorded = Some(j.pv_name.clone());
+                    }
                 }
                 // Never overwrites another publication of this pod (e.g. an
                 // alias-named and a PV-named directory of the same volume):
