@@ -184,11 +184,10 @@ pub(crate) fn refuse_ha_seeded_for_single(data_dir: &Path) -> Result<(), ServerE
     Ok(())
 }
 
-/// RC16FA-02: the marker `rustkube migrate import-snapshot` keeps in a data dir while
-/// it publishes the imported store and its [`MANIFEST_FILE`] (two renames). Every
-/// server mode refuses a data dir carrying it ([`is_restored`] fails), so a crash
-/// between the renames never starts the imported store without its restore guard.
-pub const IMPORT_PENDING_FILE: &str = "rk-import.pending";
+/// RC16FA-02: the marker of an unfinished `rustkube migrate import-snapshot`. Every
+/// server mode refuses a data dir carrying it ([`is_restored`] fails), so an interrupted
+/// publication never starts without its restore guard.
+pub use rk_raft_store_snapshot::IMPORT_PENDING_FILE;
 
 /// `true` when `data_dir` holds a restore manifest (any entry named [`MANIFEST_FILE`],
 /// symlinks included: the restored-store opener refuses those itself). Fails closed on
