@@ -1458,6 +1458,66 @@ async fn restart_container_resize_survives_kubelet_restart_on_onfailure_pod() {
     h.kubelet.shutdown().await;
 }
 
+/// F340-R3-5: the same `RestartContainer` resize stop, then the kubelet
+/// restarts over a runtime that lost everything (no sandbox, no container
+/// to adopt). The replacement owed by the resize is durable: the sandbox
+/// is re-created and the container runs again as attempt 1 with the new
+/// limits, never completing the pod on the clean exit of the stop.
+#[tokio::test(start_paused = true)]
+async fn f340_r3_5_a_resize_restart_survives_a_lost_runtime() {
+    let cp = Arc::new(CheckpointDir::in_memory());
+    let mut cfg = config();
+    cfg.checkpoints = Some(Arc::clone(&cp));
+    let mut h = Harness::start_with(cfg).await;
+    let mut c = sized("c1", "100m", "100Mi");
+    c.resize_policy = vec![v1::ContainerResizePolicy {
+        resource_name: "memory".to_owned(),
+        restart_policy: "RestartContainer".to_owned(),
+    }];
+    let mut p = pod("job", vec![c]);
+    p.spec.restart_policy = "OnFailure".to_owned();
+    h.create_pod(&p);
+    ready(&h, "job").await;
+    h.rt.script(
+        "c1",
+        ContainerScript {
+            sigterm_exit_code: 0,
+            fail_create: true,
+            ..ContainerScript::default()
+        },
+    );
+    resize(&h, "job", "c1", "100m", "256Mi");
+    wait_until("stopped cleanly", Duration::from_secs(30), || {
+        h.op_index("stop c1#0").is_some()
+            && !h.rt.containers().is_empty()
+            && h.rt
+                .containers()
+                .iter()
+                .all(rk_kubelet::runtime::ContainerInfo::succeeded)
+    })
+    .await;
+    // The runtime loses everything while the kubelet restarts.
+    h.rt = Arc::new(FakeRuntime::new(Arc::clone(&h.clock)));
+    h.restart_kubelet().await;
+    wait_until("replacement running", Duration::from_secs(120), || {
+        h.pod("job").is_some_and(|p| {
+            status_of(&p, "c1").is_some_and(|s| s.restart_count == 1 && s.state.running.is_some())
+                && limits_of(&p, "c1") == Some(("100m".into(), "256Mi".into()))
+        })
+    })
+    .await;
+    assert!(
+        h.op_index("start c1#1").is_some(),
+        "the resize replacement did not run: {:?}",
+        h.rt.op_names()
+    );
+    assert_ne!(
+        h.pod("job").map(|p| p.status.phase),
+        Some("Succeeded".to_owned())
+    );
+    h.kubelet.shutdown().await;
+}
+
 /// Finding 6: resize acceptance (`allocatedResources` + `PodResizeInProgress`)
 /// is published BEFORE runtime RPCs run, and `PodResizeInProgress` clears even
 /// when its prior reason was `"Error"` once the pod converges.
