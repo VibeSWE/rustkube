@@ -281,26 +281,57 @@ pub fn is_distinct_from_host_userns(pin_path: &Path) -> bool {
 /// `/proc/self/ns/user`) AND that `<dir>/userns.map` records `expected`.
 ///
 /// Used both on sandbox listing (`ListSandboxes` / adoption) and immediately
-/// before launching a container into a user-namespaced sandbox.
+/// before launching a container into a user-namespaced sandbox. A check
+/// that could not be made fails ([`check_sandbox_userns_pin`]).
 #[must_use]
 pub fn verify_sandbox_userns_pin(dir: &Path, expected: UserNsMapping) -> bool {
-    if read_sandbox_map_file(dir) != Some(expected) {
-        return false;
+    matches!(check_sandbox_userns_pin(dir, expected), Ok(true))
+}
+
+/// F-340: [`verify_sandbox_userns_pin`] telling a proven mismatch
+/// (`Ok(false)`: the map is absent, malformed or another mapping; the pin
+/// is absent, not nsfs, or the host's user namespace) from a check that
+/// could not be made (`Err`: `EMFILE`, `EACCES`, `EIO`, `ELOOP`, …).
+///
+/// # Errors
+/// The failed read, open or stat.
+pub fn check_sandbox_userns_pin(dir: &Path, expected: UserNsMapping) -> io::Result<bool> {
+    let raw = match std::fs::read_to_string(dir.join(USERNS_MAP_FILE)) {
+        Ok(raw) => raw,
+        Err(e)
+            if matches!(
+                e.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::InvalidData
+            ) =>
+        {
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    };
+    if parse_id_map(&raw) != Some(expected) {
+        return Ok(false);
     }
     let pin = dir.join(USERNS_PIN_NAME);
-    let Ok(fd) = rustix::fs::open(
+    let fd = match rustix::fs::open(
         &pin,
         rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::NOFOLLOW | rustix::fs::OFlags::CLOEXEC,
         rustix::fs::Mode::empty(),
-    ) else {
-        return false;
+    ) {
+        Ok(fd) => fd,
+        Err(rustix::io::Errno::NOENT) => return Ok(false),
+        Err(e) => return Err(e.into()),
     };
     // nsfs magic is `0x6e736673` (`NSFS_MAGIC`). Require an actual nsfs pin
     // whose inode differs from the host's `/proc/self/ns/user`.
     const NSFS_MAGIC: i64 = 0x6e73_6673;
     #[allow(clippy::useless_conversion, clippy::unnecessary_cast)]
-    let is_nsfs = rustix::fs::fstatfs(&fd).is_ok_and(|st| st.f_type as i64 == NSFS_MAGIC);
-    is_nsfs && is_distinct_from_host_userns(&pin)
+    let f_type = rustix::fs::fstatfs(&fd)?.f_type as i64;
+    if f_type != NSFS_MAGIC {
+        return Ok(false);
+    }
+    let pin_st = rustix::fs::fstat(&fd)?;
+    let host = std::fs::metadata("/proc/self/ns/user")?;
+    Ok((pin_st.st_dev, pin_st.st_ino) != (host.dev(), host.ino()))
 }
 
 #[cfg(test)]
