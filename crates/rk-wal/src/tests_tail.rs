@@ -1,0 +1,340 @@
+//! Tail-damage rule and next-slot preparation (RC16FA-01, round 3): the audit's exact R2-1 and
+//! R2-2 images, torn writes into fresh and recycled slots, the legacy minor-0 rule, and
+//! [`WalEngine::prepare_step`].
+
+use core::ops::Range;
+
+use crate::engine::WalEngine;
+use crate::error::WalErrorKind;
+use crate::frame::{
+    BLOCK, BatchBuf, FRAME_HEADER_LEN, MINOR_ZEROED, WalRecordKind, peek_frame_header,
+};
+use crate::io::{BlockStore, Geometry, MemStore};
+use crate::recovery::{ChainBreakPolicy, SlotState};
+use crate::tests::{
+    assert_refused_interior, collect, commit_n, legacy_recycled_ring, mem, rec, reopen, reopen_at,
+    reseal_header_byte,
+};
+
+const REFUSE: ChainBreakPolicy = ChainBreakPolicy::Refuse;
+
+/// Remembers what the last durable write overwrote, so a test can undo part of it: a power
+/// cut that landed only some of that write's sectors, leaving the rest as they were on media.
+struct TearStore {
+    inner: MemStore,
+    last: Option<(u32, u64, Vec<u8>)>,
+}
+
+impl TearStore {
+    fn new(inner: MemStore) -> Self {
+        Self { inner, last: None }
+    }
+
+    /// Restores every byte of the last write outside `landed` (offsets relative to the start
+    /// of that write) and returns the inner store.
+    fn tear_last(mut self, landed: Range<usize>) -> MemStore {
+        let (slot, off, old) = self.last.take().expect("a write to tear");
+        let img = self.inner.image_mut(slot).unwrap();
+        let off = usize::try_from(off).unwrap();
+        for (i, &b) in old.iter().enumerate() {
+            if !landed.contains(&i) {
+                img[off + i] = b;
+            }
+        }
+        self.inner
+    }
+}
+
+impl BlockStore for TearStore {
+    fn geometry(&self) -> Geometry {
+        self.inner.geometry()
+    }
+    fn read_at(&mut self, slot: u32, offset: u64, buf: &mut [u8]) -> crate::Result<()> {
+        self.inner.read_at(slot, offset, buf)
+    }
+    fn write_durable(&mut self, slot: u32, offset: u64, data: &[u8]) -> crate::Result<()> {
+        let mut old = vec![0u8; data.len()];
+        self.inner.read_at(slot, offset, &mut old)?;
+        self.last = Some((slot, offset, old));
+        self.inner.write_durable(slot, offset, data)
+    }
+}
+
+fn open_tear(store: MemStore) -> WalEngine<TearStore> {
+    reopen_at(TearStore::new(store), REFUSE, 0).unwrap()
+}
+
+/// Commits one record of `data` as a single frame.
+fn commit_one<S: BlockStore>(eng: &mut WalEngine<S>, data: &[u8]) -> u64 {
+    let mut b = BatchBuf::new();
+    assert!(b.push(WalRecordKind::Entry, data));
+    let info = eng.commit(&b).unwrap();
+    assert_eq!(info.frames, 1);
+    info.first_index
+}
+
+/// Frame 4 of a different, fresh WAL that took four small writes. Both rings start at epoch
+/// 1, and an object may legitimately carry these bytes (e.g. a padded ConfigMap
+/// `binaryData` value).
+fn foreign_frame_4() -> Vec<u8> {
+    let mut other = reopen(mem(64 << 10, 3), REFUSE).unwrap();
+    commit_n(&mut other, 1, 4, 16);
+    let slot = other.segments().last().unwrap().slot as usize;
+    let f = other.store().images()[slot][4 * BLOCK..5 * BLOCK].to_vec();
+    let h = peek_frame_header(&f).unwrap();
+    assert_eq!((h.epoch, h.seq, h.first_index), (1, 4, 4));
+    f
+}
+
+/// The audit's R2-1 layout: two acknowledged one-block frames, then an **unacknowledged**
+/// three-block frame 3 (blocks 3..=5) whose record data at offset 4044 (block 4) holds
+/// `nested`. The store still knows what that last write overwrote.
+fn torn_final_write_carrying(nested: &[u8], store: MemStore) -> (TearStore, u32) {
+    let mut eng = open_tear(store);
+    commit_n(&mut eng, 1, 2, 500);
+    let slot = eng.segments().last().unwrap().slot;
+    // Frame 3 starts at block 3; its record data starts 48 + 4 bytes in, so data offset
+    // 4044 lands on block 4.
+    let mut data = vec![0x11u8; BLOCK - FRAME_HEADER_LEN - 4];
+    data.extend_from_slice(nested);
+    data.extend_from_slice(&[0x22; 100]);
+    assert_eq!(commit_one(&mut eng, &data), 3);
+    let store = eng.into_store();
+    assert_eq!(
+        &store.inner.images()[slot as usize][4 * BLOCK..5 * BLOCK],
+        nested
+    );
+    (store, slot)
+}
+
+/// Opens a torn image: the log must end at `durable` with no damage reported, accept the
+/// next append, and replay `1..=durable + 1` after another open.
+fn assert_truncates_and_continues(mut store: MemStore, durable: u64, what: &str) {
+    let mut eng =
+        reopen_at(&mut store, REFUSE, 0).unwrap_or_else(|e| panic!("{what}: refused: {e}"));
+    assert_eq!(eng.durable_index(), durable, "{what}");
+    assert_eq!(eng.recovery().interior_damage, None, "{what}");
+    commit_n(&mut eng, durable + 1, 1, 500);
+    drop(eng);
+    let mut eng = reopen(store, REFUSE).unwrap();
+    let idx: Vec<u64> = collect(&mut eng, 1).iter().map(|r| r.0).collect();
+    assert_eq!(idx, (1..=durable + 1).collect::<Vec<_>>(), "{what}");
+}
+
+/// Audit RC16FA-01-R2-1: a torn final append carrying another WAL's frame is a torn tail, not
+/// damage, whichever of its sectors landed: the nested frame lies inside the cut write's own
+/// extent (or inside one frame cap of a clean end), so it never counts as a later write.
+#[test]
+fn r2_1_torn_final_write_carrying_another_wals_frame_truncates() {
+    let nested = foreign_frame_4();
+    for (what, landed) in [
+        ("blocks 3 and 4 landed, block 5 did not", 0..2 * BLOCK),
+        ("block 3 and one sector of block 4", 0..BLOCK + 512),
+        ("outer header block absent", BLOCK..3 * BLOCK),
+        ("only the nested copy landed", BLOCK..2 * BLOCK),
+        ("only the nested copy's first sector", BLOCK..BLOCK + 512),
+    ] {
+        let (store, _) = torn_final_write_carrying(&nested, mem(64 << 10, 3));
+        assert_truncates_and_continues(store.tear_last(landed), 2, what);
+    }
+}
+
+/// The same R2-1 image under a **legacy** (rc16, minor 0) header: the successor probe starts
+/// after the stop frame's announced extent, so the nested copy is not a successor either.
+#[test]
+fn r2_1_legacy_segment_skips_the_announced_extent() {
+    let nested = foreign_frame_4();
+    let (store, slot) = torn_final_write_carrying(&nested, mem(64 << 10, 3));
+    let mut store = store.tear_last(0..2 * BLOCK);
+    reseal_header_byte(&mut store, slot, 5, 0);
+    assert_truncates_and_continues(store, 2, "legacy");
+}
+
+/// Audit RC16FA-01-R2-2: three separately acknowledged one-block frames, no checkpoint;
+/// frame 2's CRC field damaged and bit 0 of frame 3's `seq` flipped (3 becomes 2), so no
+/// later frame is CRC-valid at its expected `seq`. Frame 2 was fully written and frame 3
+/// was written after it: every open path refuses and the store is untouched.
+#[test]
+fn r2_2_damaged_crc_then_a_seq_bit_flip_in_the_next_frame_refuses() {
+    let mut eng = reopen(mem(64 << 10, 3), REFUSE).unwrap();
+    commit_n(&mut eng, 1, 3, 500);
+    let slot = eng.segments().last().unwrap().slot;
+    let mut store = eng.into_store();
+    let img = store.image_mut(slot).unwrap();
+    img[2 * BLOCK + 44] ^= 0x01;
+    img[3 * BLOCK + 16] ^= 0x01;
+    assert_eq!(peek_frame_header(&img[3 * BLOCK..]).unwrap().seq, 2);
+    assert_refused_interior(&mut store, slot, 2 * BLOCK, u64::MAX);
+}
+
+/// A torn write into a **recycled** slot truncates: preparation cleared the slot's previous
+/// life before the new header, so the sectors the cut never wrote read as zero. Without the
+/// clearing they would hold the old life's bytes (here whole-block records), the frame
+/// would look fully written and later bytes would look like later writes: a false refusal.
+#[test]
+fn torn_write_into_a_recycled_slot_truncates() {
+    let mut eng = open_tear(mem(16 << 10, 3));
+    commit_n(&mut eng, 1, 9, 4040); // slots 0, 1, 2: three full one-block frames each
+    eng.advance_compacted_index(3).unwrap();
+    assert_eq!(commit_one(&mut eng, &rec(10, 5000)), 10); // 2-block frame, recycled slot 0
+    assert_eq!(eng.segments().last().unwrap().slot, 0);
+    assert_eq!(eng.stats().recycled, 1);
+    let mut store = eng.into_store().tear_last(0..BLOCK);
+    let mut eng = reopen_at(&mut store, REFUSE, 6)
+        .unwrap_or_else(|e| panic!("torn write into a recycled slot refused: {e}"));
+    assert!(
+        eng.store().images()[0][2 * BLOCK..].iter().all(|&b| b == 0),
+        "the unwritten block reads as zero, not as the old life"
+    );
+    assert_eq!(eng.durable_index(), 9);
+    assert_eq!(eng.recovery().interior_damage, None);
+    commit_n(&mut eng, 10, 1, 4040);
+    drop(eng);
+    let mut eng = reopen_at(store, REFUSE, 6).unwrap();
+    let all = collect(&mut eng, 7);
+    assert_eq!(
+        all.iter().map(|r| r.0).collect::<Vec<_>>(),
+        vec![7, 8, 9, 10]
+    );
+    assert!(all.iter().all(|r| r.2 == rec(r.0, 4040)));
+}
+
+/// Legacy (minor 0) rule with its floor exception: a CRC-valid later frame of the same epoch
+/// proves the hidden index, so damage whose every hidden record is covered by the checkpoint
+/// is not refused (what a cut mid-reset leaves behind); above the floor it is.
+#[test]
+fn legacy_damage_is_refused_above_the_floor_only() {
+    let mut eng = reopen(mem(64 << 10, 3), REFUSE).unwrap();
+    commit_n(&mut eng, 1, 3, 500);
+    let slot = eng.segments().last().unwrap().slot;
+    let mut store = eng.into_store();
+    store.image_mut(slot).unwrap()[2 * BLOCK + FRAME_HEADER_LEN + 10] ^= 0x10;
+    reseal_header_byte(&mut store, slot, 5, 0);
+    assert_refused_interior(&mut store, slot, 2 * BLOCK, 3);
+    let snapshot = store.images().to_vec();
+    let e = reopen_at(&mut store, REFUSE, 2).unwrap_err();
+    assert_eq!(e.kind(), WalErrorKind::Corrupt, "{e}");
+    let e = reopen_at(&mut store, REFUSE, 3).unwrap_err();
+    assert_eq!(e.kind(), WalErrorKind::IndexRegression, "{e}");
+    assert_eq!(store.images(), &snapshot[..], "nothing modified");
+}
+
+/// The legacy rule only sees CRC-valid successors: a later write it cannot verify (here
+/// frame 3 with a damaged CRC as well) stays hidden there. Pinned as the documented legacy
+/// gap; the same image under a zero-initialised header is refused.
+#[test]
+fn legacy_segment_keeps_the_weaker_rule() {
+    let mut eng = reopen(mem(64 << 10, 3), REFUSE).unwrap();
+    commit_n(&mut eng, 1, 3, 500);
+    let slot = eng.segments().last().unwrap().slot;
+    let mut store = eng.into_store();
+    let img = store.image_mut(slot).unwrap();
+    img[2 * BLOCK + 44] ^= 0x01;
+    img[3 * BLOCK + 44] ^= 0x01;
+    let mut zeroed = store.clone();
+    assert_refused_interior(&mut zeroed, slot, 2 * BLOCK, u64::MAX);
+    reseal_header_byte(&mut store, slot, 5, 0);
+    let eng = reopen(store, REFUSE).unwrap();
+    assert_eq!(eng.durable_index(), 1);
+}
+
+/// The stale old life left after a torn tail in a legacy recycled segment is ignored, but the
+/// same bytes after a zero-initialised header are writes this epoch cannot account for.
+#[test]
+fn leftover_bytes_after_a_zero_initialised_tail_are_refused() {
+    let mut store = legacy_recycled_ring();
+    reseal_header_byte(&mut store, 0, 5, MINOR_ZEROED);
+    let snapshot = store.images().to_vec();
+    let e = reopen_at(&mut store, REFUSE, 3).unwrap_err();
+    assert_eq!(e.kind(), WalErrorKind::Corrupt, "{e}");
+    assert_eq!(e.damaged_frame_location(), Some((0, 2 * BLOCK as u64)));
+    assert_eq!(store.images(), &snapshot[..], "nothing modified");
+}
+
+/// Preparation runs ahead of need: once [`WalEngine::prepare_step`] reports no more work,
+/// an activation costs exactly its header write, for a fresh and for a recycled slot.
+#[test]
+fn prepared_slot_makes_activation_a_single_header_write() {
+    let mut eng = reopen(mem(16 << 10, 3), REFUSE).unwrap();
+    assert!(
+        !eng.needs_prepare(),
+        "open prepares the first activation's slot"
+    );
+    assert_eq!(
+        eng.store().writes(),
+        0,
+        "a fresh slot is verified zero, not rewritten"
+    );
+    let w = eng.store().writes();
+    commit_n(&mut eng, 1, 1, 100);
+    assert_eq!(eng.store().writes() - w, 2, "header + frame");
+    commit_n(&mut eng, 2, 2, 100); // slot 0 full
+    assert!(eng.needs_prepare());
+    while eng.prepare_step().unwrap() {}
+    assert!(!eng.needs_prepare());
+    let w = eng.store().writes();
+    commit_n(&mut eng, 4, 1, 100);
+    assert_eq!(eng.store().writes() - w, 2, "fresh slot: header + frame");
+    commit_n(&mut eng, 5, 5, 100); // slots 1 and 2 full; slot 0 not compacted yet
+    while eng.prepare_step().unwrap() {}
+    assert!(!eng.needs_prepare(), "nothing reclaimable");
+    eng.advance_compacted_index(3).unwrap();
+    assert!(eng.needs_prepare());
+    while eng.prepare_step().unwrap() {}
+    assert_eq!(eng.stats().recycled, 1);
+    assert_eq!(eng.first_index(), 4, "retired one activation early");
+    assert!(matches!(eng.slots()[0], SlotState::Unused));
+    assert!(eng.store().images()[0].iter().all(|&b| b == 0));
+    let w = eng.store().writes();
+    commit_n(&mut eng, 10, 1, 100);
+    assert_eq!(eng.store().writes() - w, 2, "recycled slot: header + frame");
+    let mut eng = reopen_at(eng.into_store(), REFUSE, 3).unwrap();
+    let idx: Vec<u64> = collect(&mut eng, 4).iter().map(|r| r.0).collect();
+    assert_eq!(idx, (4..=10).collect::<Vec<_>>());
+}
+
+/// A cut in the middle of preparing a recycled slot leaves it unused with part of its old
+/// life on media. Recovery ignores an unused slot, and the next open verifies it (reads,
+/// then clears only what is not zero) before any header can go over it.
+#[test]
+fn cut_mid_preparation_leaves_an_unused_slot_that_open_clears() {
+    let seg = 2u64 << 20; // several preparation chunks
+    let mut eng = reopen(mem(seg, 2), REFUSE).unwrap();
+    commit_n(&mut eng, 1, 6, 600_000); // slot 0: 1..=3, slot 1: 4..=6
+    eng.advance_compacted_index(3).unwrap();
+    assert!(
+        eng.prepare_step().unwrap(),
+        "header retired, first chunk cleared, more to do"
+    );
+    let mut store = eng.into_store(); // power cut
+    let img = &store.images()[0];
+    assert!(img[..2 * BLOCK].iter().all(|&b| b == 0));
+    assert!(img[2 * BLOCK..].iter().any(|&b| b != 0), "old life left");
+    let w = store.writes();
+    let mut eng = reopen_at(&mut store, REFUSE, 3).unwrap();
+    assert_eq!((eng.first_index(), eng.durable_index()), (4, 6));
+    assert!(!eng.needs_prepare());
+    assert!(eng.store().writes() > w, "the dirty chunks are rewritten");
+    assert!(eng.store().images()[0].iter().all(|&b| b == 0));
+    commit_n(&mut eng, 7, 1, 500);
+    drop(eng);
+    let mut eng = reopen_at(store, REFUSE, 3).unwrap();
+    let idx: Vec<u64> = collect(&mut eng, 4).iter().map(|r| r.0).collect();
+    assert_eq!(idx, vec![4, 5, 6, 7]);
+}
+
+/// Preparation never touches anything under a refused open, and a read-only engine never
+/// prepares.
+#[test]
+fn read_only_engine_never_prepares() {
+    let mut eng = reopen(mem(16 << 10, 3), REFUSE).unwrap();
+    commit_n(&mut eng, 1, 3, 100);
+    let mut store = eng.into_store();
+    let w = store.writes();
+    let mut ro = WalEngine::open_read_only(&mut store, REFUSE).unwrap();
+    assert!(!ro.needs_prepare());
+    assert!(!ro.prepare_step().unwrap());
+    assert_eq!(collect(&mut ro, 1).len(), 3);
+    drop(ro);
+    assert_eq!(store.writes(), w);
+}
