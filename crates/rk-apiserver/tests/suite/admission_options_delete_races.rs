@@ -20,15 +20,19 @@
 //! B's resourceVersion (R4-02, `etcd3/store.go:555-585`), while one that does
 //! change the object is written; and a retry that shortens a deletion whose
 //! deadline has already passed stores 1 (R4-03, `rest/delete.go:124-147`,
-//! under a controllable clock).
+//! under a controllable clock). R4-04 covers the removal step: an object
+//! that gains a finalizer meanwhile is kept (RustKube's one deviation),
+//! and a zero-period removal races the Pod's disappearance and a competing
+//! update (which itself removes the zero-period Pod).
 //!
 //! A child of [`super`] (the delete-time option regressions).
 
 use super::*;
 
-use core::sync::atomic::{AtomicBool, AtomicI64};
+use core::sync::atomic::AtomicI64;
 use rk_api_meta::Time;
 use rk_apiserver::Clock;
+use std::sync::Mutex;
 use tokio::sync::Notify;
 
 /// A clock the test moves by hand (whole seconds).
@@ -48,10 +52,11 @@ fn rv_of(v: &Value) -> Value {
     v["metadata"]["resourceVersion"].clone()
 }
 
-/// After [`race`] arms it, the first `/m` review waits for `release`.
+/// After [`race_nth`] arms it with `n`, the `n`-th `/m` review waits for
+/// `release`.
 #[derive(Clone, Default)]
 struct Gate {
-    armed: Arc<AtomicBool>,
+    countdown: Arc<Mutex<usize>>,
     arrived: Arc<Notify>,
     release: Arc<Notify>,
 }
@@ -80,7 +85,13 @@ async fn gated_mock(p: &Pki, gate: &Gate) -> Mock {
     let handler: AsyncHandler = Arc::new(move |path, review| {
         let g = g.clone();
         Box::pin(async move {
-            if path == "/m" && g.armed.swap(false, Ordering::SeqCst) {
+            let paused = path == "/m" && {
+                let mut left = g.countdown.lock().expect("gate lock");
+                let hit = *left == 1;
+                *left = left.saturating_sub(1);
+                hit
+            };
+            if paused {
                 g.arrived.notify_one();
                 g.release.notified().await;
             }
@@ -101,7 +112,17 @@ async fn race(
     a: impl Future<Output = Resp>,
     b: impl Future<Output = Resp>,
 ) -> (Resp, Resp) {
-    gate.armed.store(true, Ordering::SeqCst);
+    race_nth(gate, 1, a, b).await
+}
+
+/// [`race`], with `a` paused in its `nth` mutating review.
+async fn race_nth(
+    gate: &Gate,
+    nth: usize,
+    a: impl Future<Output = Resp>,
+    b: impl Future<Output = Resp>,
+) -> (Resp, Resp) {
+    *gate.countdown.lock().expect("gate lock") = nth;
     let b = async {
         gate.arrived.notified().await;
         let rb = b.await;
@@ -592,4 +613,186 @@ async fn pod_delete_retry_past_its_shortened_deadline_stores_one_second() {
     assert_eq!(r.code, 200, "{}", r.body);
     assert_eq!(mock.calls().len(), n, "no review");
     assert_eq!(r.body["metadata"], get_ok(&stored)["metadata"]);
+}
+
+/// `oldObject.metadata.finalizers` of every `path` review since `before`.
+fn finalizers_seen(mock: &Mock, before: usize, path: &str) -> Vec<Value> {
+    let calls = mock.calls();
+    calls
+        .get(before..)
+        .unwrap_or_default()
+        .iter()
+        .filter(|(p, _)| p == path)
+        .map(|(_, r)| r["request"]["oldObject"]["metadata"]["finalizers"].clone())
+        .collect()
+}
+
+/// R4-04: A's direct removal of a live ConfigMap is paused in its review
+/// while B adds `example.com/hold`. RustKube's one deviation from upstream
+/// (whose `Storage.Delete` retry would remove it, `etcd3/store.go:389-458`):
+/// the fresh object is admitted again through the finalizer update and kept,
+/// pending, until it is finalized.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn removal_retry_keeps_an_object_that_gained_a_finalizer() {
+    let p = pki();
+    let gate = Gate::default();
+    let mock = gated_mock(&p, &gate).await;
+    let api = pipeline(&p, mock.port, true);
+    hooks(&api, &mock, &p, &rule(&[""], &["configmaps"], &["DELETE"]));
+    let target = format!("{CMS}/keep");
+    create(
+        &api,
+        CMS,
+        &json!({"apiVersion": "v1", "kind": "ConfigMap",
+                "metadata": {"name": "keep"}, "data": {"a": "1"}}),
+    )
+    .await;
+    let n = mock.calls().len();
+    let hold = json!({"metadata": {"finalizers": ["example.com/hold"]}});
+    let (a, b) = race(
+        &gate,
+        req(&api, Method::Delete, &target, &Value::Null),
+        req(&api, Method::Patch, &target, &hold),
+    )
+    .await;
+    assert_eq!(b.code, 200, "B: {}", b.body);
+    assert_eq!(a.code, 200, "A: {}", a.body);
+    for path in ["/m", "/v"] {
+        assert_eq!(
+            finalizers_seen(&mock, n, path),
+            vec![Value::Null, json!(["example.com/hold"])],
+            "{path}: the fresh object is admitted again"
+        );
+    }
+    let held = req(&api, Method::Get, &target, &Value::Null).await;
+    for (what, body) in [("response", &a.body), ("stored", get_ok(&held))] {
+        assert!(
+            !body["metadata"]["deletionTimestamp"].is_null(),
+            "{what}: {body}"
+        );
+        assert_eq!(
+            body["metadata"]["finalizers"],
+            json!(["example.com/hold"]),
+            "{what}"
+        );
+    }
+    // Finalized: clearing the finalizer removes it.
+    let r = req(
+        &api,
+        Method::Patch,
+        &target,
+        &json!({"metadata": {"finalizers": null}}),
+    )
+    .await;
+    assert_eq!(r.code, 200, "{}", r.body);
+    let gone = req(&api, Method::Get, &target, &Value::Null).await;
+    assert_eq!(gone.code, 404, "{}", gone.body);
+}
+
+/// R4-04: A (`gracePeriodSeconds=0`) writes its zero-period update and is
+/// paused in the removal's review. If B removes the Pod meanwhile, A's
+/// removal finds nothing and returns the object its update wrote as deleted
+/// (`ignoreNotFound`, `generic/registry/store.go:1180-1186,1281-1287`).
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zero_grace_removal_after_the_pod_disappeared() {
+    let p = pki();
+    let gate = Gate::default();
+    let mock = gated_mock(&p, &gate).await;
+    let api = pipeline(&p, mock.port, true);
+    hooks(&api, &mock, &p, &rule(&[""], &["pods"], &["DELETE"]));
+    create(&api, PODS, &pod_on("gone", "node-a")).await;
+    let target = format!("{PODS}/gone");
+    let zero = del_opts(&json!({"gracePeriodSeconds": 0}));
+    let n = mock.calls().len();
+    let (a, b) = race_nth(
+        &gate,
+        2,
+        req(
+            &api,
+            Method::Delete,
+            &format!("{target}?gracePeriodSeconds=0"),
+            &Value::Null,
+        ),
+        req(
+            &api,
+            Method::Delete,
+            &format!("{target}?gracePeriodSeconds=0&propagationPolicy=Background"),
+            &Value::Null,
+        ),
+    )
+    .await;
+    assert_eq!(b.code, 200, "B: {}", b.body);
+    assert_eq!(a.code, 200, "A: {}", a.body);
+    for path in ["/m", "/v"] {
+        assert_eq!(
+            reviews(&mock, n, path, |o| *o == zero),
+            vec![
+                (zero.clone(), false, "node-a".to_owned()),
+                (zero.clone(), true, "node-a".to_owned())
+            ],
+            "{path}: the update, then the removal"
+        );
+    }
+    assert!(
+        !a.body["metadata"]["deletionTimestamp"].is_null(),
+        "{}",
+        a.body
+    );
+    assert_eq!(a.body["metadata"]["deletionGracePeriodSeconds"], 0);
+    let r = req(&api, Method::Get, &target, &Value::Null).await;
+    assert_eq!(r.code, 404, "{}", r.body);
+}
+
+/// R4-04: A (`gracePeriodSeconds=0`) writes its update and is paused in the
+/// removal's review while B relabels the Pod. The Pod now has a zero
+/// `deletionGracePeriodSeconds` and no finalizers, so B's update removes it
+/// (`ShouldDeleteDuringUpdate`, `generic/registry/store.go:633-654`, applied
+/// in `Store.Update` at `store.go:845-870`). A's removal then finds nothing and returns the object
+/// its own update wrote (`ignoreNotFound`, `store.go:1180-1186,1281-1287`):
+/// storage reports NotFound before it checks A's `resourceVersion`
+/// precondition (`etcd3/store.go:371-470`), so pinned and unpinned end the
+/// same way. Admission reads the request's own options both times.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn zero_grace_removal_after_a_competing_update() {
+    let p = pki();
+    let gate = Gate::default();
+    let mock = gated_mock(&p, &gate).await;
+    let api = pipeline(&p, mock.port, true);
+    hooks(&api, &mock, &p, &rule(&[""], &["pods"], &["DELETE"]));
+    let relabel = json!({"metadata": {"labels": {"raced": "yes"}}});
+    for name in ["rv-pinned", "rv-free"] {
+        let created = create(&api, PODS, &pod_on(name, "node-a")).await;
+        let target = format!("{PODS}/{name}");
+        let body = if name == "rv-pinned" {
+            json!({"gracePeriodSeconds": 0,
+                   "preconditions": {"resourceVersion": rv_of(&created)}})
+        } else {
+            json!({"gracePeriodSeconds": 0})
+        };
+        let opts = del_opts(&body);
+        let n = mock.calls().len();
+        let (a, b) = race_nth(
+            &gate,
+            2,
+            req(&api, Method::Delete, &target, &opts),
+            req(&api, Method::Patch, &target, &relabel),
+        )
+        .await;
+        assert_eq!(b.code, 200, "{name} B: {}", b.body);
+        assert_eq!(a.code, 200, "{name} A: {}", a.body);
+        assert_eq!(
+            reviews(&mock, n, "/m", |_| true),
+            vec![
+                (opts.clone(), false, "node-a".to_owned()),
+                (opts.clone(), true, "node-a".to_owned())
+            ],
+            "{name}: the update, then the removal"
+        );
+        let meta = &a.body["metadata"];
+        assert!(!meta["deletionTimestamp"].is_null(), "{name}: {}", a.body);
+        assert_eq!(meta["deletionGracePeriodSeconds"], 0, "{name}");
+        assert!(meta["labels"]["raced"].is_null(), "{name}: {}", a.body);
+        let r = req(&api, Method::Get, &target, &Value::Null).await;
+        assert_eq!(r.code, 404, "{name}: {}", r.body);
+    }
 }
