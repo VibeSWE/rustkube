@@ -631,7 +631,7 @@ fn publication_target(
         ));
     };
     let desired = match &*mount.spec {
-        VolumeSpec::Csi(c) if !c.ephemeral && c.pv_name.is_some() => c,
+        VolumeSpec::Csi(c) if !c.ephemeral && c.pv_name.is_some() => &**c,
         _ => {
             return Err(Error::new(
                 ErrorKind::Unsupported,
@@ -716,7 +716,7 @@ fn live_publication(
         )));
     }
     let applied = match m.applied.as_deref() {
-        Some(VolumeSpec::Csi(c)) => c,
+        Some(VolumeSpec::Csi(c)) => &**c,
         Some(other) => {
             return Err(not_published(format!(
                 "publication is a {:?} volume",
@@ -951,7 +951,12 @@ async fn stage<B: VolumeBackend>(
         .backend
         .node_stage_volume(&spec.driver, req)
         .await
-        .map_err(|s| Error::csi("NodeStageVolume", scrub_csi_status(s, &spec.stage_secrets, None)))?;
+        .map_err(|s| {
+            Error::csi(
+                "NodeStageVolume",
+                scrub_csi_status(s, &spec.stage_secrets, None),
+            )
+        })?;
     let dir = shared
         .paths
         .csi_global_dir(&spec.driver, &spec.volume_handle);
@@ -1627,9 +1632,10 @@ async fn publish_csi<B: VolumeBackend>(
         .pod_volume_dir(pod, VolumePlugin::Csi, &mount.dir_name);
     let fs_group = spec.local_fs_group(mount.fs_group, mount_group);
     let read_only = spec.read_only;
+    let policy = mount.fs_group_change_policy;
     blocking(move || {
         if let Some(gid) = fs_group {
-            fsops::apply_fs_group_to_target(&s.root, &s.paths, &target, gid, read_only)?;
+            fsops::apply_fs_group_to_target(&s.root, &s.paths, &target, gid, read_only, policy)?;
         }
         fsops::set_journal_state(&dir, JournalState::Complete)
     })
@@ -2313,6 +2319,7 @@ mod expansion_tests {
             dir_name: "pv".to_owned(),
             spec: Arc::new(VolumeSpec::Csi(Box::new(spec.clone()))),
             fs_group: None,
+            fs_group_change_policy: crate::types::FsGroupChangePolicy::Always,
             pod_name: String::new(),
             pod_namespace: String::new(),
         };
@@ -2385,6 +2392,7 @@ mod expansion_tests {
             dir_name: "pv".to_owned(),
             spec: Arc::new(VolumeSpec::Csi(Box::default())),
             fs_group: None,
+            fs_group_change_policy: crate::types::FsGroupChangePolicy::Always,
             pod_name: String::new(),
             pod_namespace: String::new(),
         };
