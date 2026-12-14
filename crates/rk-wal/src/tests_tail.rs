@@ -77,7 +77,7 @@ pub(crate) fn commit_one<S: BlockStore>(eng: &mut WalEngine<S>, data: &[u8]) -> 
 /// Frame 4 of a different, fresh WAL that took four small writes. Both rings start at epoch
 /// 1, and an object may legitimately carry these bytes (e.g. a padded ConfigMap
 /// `binaryData` value).
-fn foreign_frame_4() -> Vec<u8> {
+pub(crate) fn foreign_frame_4() -> Vec<u8> {
     let mut other = reopen(mem(64 << 10, 3), REFUSE).unwrap();
     commit_n(&mut other, 1, 4, 16);
     let slot = other.segments().last().unwrap().slot as usize;
@@ -90,7 +90,7 @@ fn foreign_frame_4() -> Vec<u8> {
 /// The audit's R2-1 layout: two acknowledged one-block frames, then an **unacknowledged**
 /// three-block frame 3 (blocks 3..=5) whose record data at offset 4044 (block 4) holds
 /// `nested`. The store still knows what that last write overwrote.
-fn torn_final_write_carrying(nested: &[u8], store: MemStore) -> (TearStore, u32) {
+pub(crate) fn torn_final_write_carrying(nested: &[u8], store: MemStore) -> (TearStore, u32) {
     let mut eng = open_tear(store);
     commit_n(&mut eng, 1, 2, 500);
     let slot = eng.segments().last().unwrap().slot;

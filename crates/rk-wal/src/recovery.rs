@@ -8,13 +8,18 @@
 //!    acknowledged records would silently vanish). Segment magic with another format version →
 //!    [`crate::WalErrorKind::UnsupportedFormat`] at once, under every policy (a rollback never
 //!    scrubs a newer binary's segment; see the version contract in [`crate::frame`]).
-//!    * **Interrupted slot transition (step 1a)** (audit RC16FA-01-R4-A3): a header write or
-//!      header zeroing may persist any byte prefix of its block, so a corrupt block 0 is
-//!      [`SlotState::Unused`] instead when the slot's data region is all zero (an activation
-//!      or scrub cut: no frame, so no acknowledged record), or when it is a retirement cut:
-//!      the recovered chain starts at or below the caller's verified compaction floor + 1
-//!      (so it needs nothing from this slot) and every CRC-valid frame left in the slot holds
-//!      only records at or below that floor. Any other corrupt header stays corrupt.
+//!    * **Interrupted slot transition (step 1a)** (audits RC16FA-01-R4-A3, R5-A3): a header
+//!      write or header zeroing may persist any byte prefix of its block, so a corrupt block 0
+//!      is [`SlotState::Unused`] instead when the slot's data region is all zero (an
+//!      activation or scrub cut: no frame, so no acknowledged record), or when it is a
+//!      retirement cut, recognised by the chain alone: the recovered chain is non-empty and
+//!      starts at or below the caller's verified compaction floor + 1 (so the floor and the
+//!      chain hold every record without this slot, whatever old frames or frame images its
+//!      body keeps), unless the slot's block 1 holds a CRC-valid frame that continues the
+//!      chain (a newer epoch or index: the newest segment of a full ring whose header rotted).
+//!      Any other corrupt header stays corrupt, and a read-only open (no floor) never retires.
+//!      Media-only residual: header rot on that newest segment **and** damage to its first
+//!      frame is retired (see [`InteriorDamage`], remaining gaps).
 //! 2. Order candidates by `epoch` (strictly increasing; a duplicate is a chain break).
 //! 3. Scan each candidate from offset 4096 with a **bounded** read window (1 MiB, grown to
 //!    one frame — at most 4 MiB — only when a large-frame segment holds a longer frame; never
@@ -148,6 +153,12 @@ const _: () = assert!(core::mem::size_of::<InteriorDamage>() <= 24);
 ///   checks this path (`dst_wal_crash`).
 /// * **Unwritten-area bit rot (refused, false alarm):** any non-zero byte after the in-flight
 ///   write is treated as a later write.
+/// * **Double fault on the newest segment of a full ring (hidden, retired):** a corrupt
+///   segment header beside a chain that starts at or below the verified floor + 1 is read as
+///   an interrupted retirement unless the slot's first frame (block 1) is CRC-valid and
+///   continues the chain (step 1a). Header rot on the newest segment together with damage to
+///   its first frame therefore retires the slot and hides its records: media damage in two
+///   places, which no power cut produces (coordinator r6 ruling: accepted as media-only).
 ///
 /// A legacy (minor 0) newest segment, possible only on the first open over an rc16 ring and
 /// gone after that open's first activation, keeps the weaker rule: only a CRC-valid later
