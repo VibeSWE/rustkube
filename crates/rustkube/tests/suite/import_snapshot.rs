@@ -782,8 +782,17 @@ fn etcd_snapshot_imports_crds_first_with_exact_revisions_and_server_layout() {
     store.shutdown();
 }
 
+/// It reopens a WAL right after closing it, so it runs in its own process.
 #[test]
 fn reimport_refuses_without_force_and_is_idempotent_with_it() {
+    super::in_own_process(
+        "import_snapshot::reimport_refuses_without_force_and_is_idempotent_with_it_alone",
+    );
+}
+
+#[test]
+#[ignore = "run in its own process by reimport_refuses_without_force_and_is_idempotent_with_it"]
+fn reimport_refuses_without_force_and_is_idempotent_with_it_alone() {
     let root = test_dir("import-force");
     let snap = write_fixture(&root, "etcd.db", &etcd_snapshot(&history(false)));
     let dd = root.join("data");
