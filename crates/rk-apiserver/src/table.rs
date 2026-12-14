@@ -915,7 +915,10 @@ pub(crate) fn job(
         let duration = match (job.status.start_time, job.status.completion_time) {
             (None, _) => String::new(),
             (Some(start), None) => since(&start, now),
-            (Some(start), Some(done)) => human_duration(done.unix_seconds() - start.unix_seconds()),
+            (Some(start), Some(done)) => {
+                // F-332: both are user-settable status times (any i64 over protobuf).
+                human_duration(done.unix_seconds().saturating_sub(start.unix_seconds()))
+            }
         };
         let status = if has_job_condition(job, "Complete") {
             "Complete"
@@ -1646,6 +1649,18 @@ mod tests {
             .iter()
             .map(|c| String::from_utf8_lossy(c.as_json()).into_owned())
             .collect()
+    }
+
+    /// F-332: Job start / completion times at the `i64` extremes (any value
+    /// over protobuf) print without overflowing the duration column.
+    #[test]
+    fn job_duration_saturates_extreme_times() {
+        let mut j = rk_api_batch::Job::default();
+        j.metadata.name = "j".to_owned();
+        j.status.start_time = Some(Time::from_unix_seconds(i64::MIN));
+        j.status.completion_time = Some(Time::from_unix_seconds(i64::MAX));
+        let t = job(std::slice::from_ref(&j), None, &TableOptions::at(1000)).unwrap();
+        assert!(!row_cells(&t).is_empty());
     }
 
     #[test]
