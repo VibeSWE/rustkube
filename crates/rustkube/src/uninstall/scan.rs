@@ -29,7 +29,7 @@ pub fn scan(layout: &Layout) -> (Scan, Vec<String>) {
         .copied()
         .filter(|u| layout.units.iter().any(|l| l == u))
     {
-        if layout.unit_dir.join(unit).symlink_metadata().is_ok() {
+        if layout.unit_file(unit).symlink_metadata().is_ok() {
             s.unit_files.push(unit.to_owned());
         }
         if systemd_booted() && unit_active(unit) {
