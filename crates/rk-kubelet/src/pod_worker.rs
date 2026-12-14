@@ -47,6 +47,7 @@ use crate::api::{
     PodObj, RuntimeClassObj, SecretObj, ServiceObj, system_time_ns, time_to_system, to_time,
 };
 use crate::config::defaults;
+use crate::container_journal::{Entry, Kind, Observed, Phase};
 use crate::context::{KubeletEnv, PodUpdate, Shared, WorkerStage};
 use crate::devices::DeviceRunOptions;
 use crate::dns::{
@@ -287,42 +288,71 @@ pub(crate) fn mount_failed_message(prefix: &str, detail: &str) -> String {
     }
 }
 
-/// F-340: `exitCode` of a container published running whose runtime lost
-/// it (containerd's `unknownExitCode` for a task gone at recovery).
-const LOST_CONTAINER_EXIT_CODE: i32 = 255;
-/// F-340: reason of a container published running whose runtime lost it
-/// (containerd's `unknownExitReason`).
-const LOST_CONTAINER_REASON: &str = "Unknown";
-
 /// `metav1.Time` → nanoseconds since the epoch (`0` for the zero time).
 fn time_ns(t: &Time) -> u64 {
     time_to_system(t).map_or(0, system_time_ns)
 }
 
-/// F-340: the newest attempt of a container that the runtime no longer
-/// holds — history, never a start decision by itself.
-///
-/// Like containerd keeping dead containers until GC, the kubelet keeps it
-/// so the next sync decides from the statuses before the loss (upstream
-/// `computePodActions`: a successful `OnFailure` container and a `Never`
-/// container are not run again; an ephemeral container is one-shot) and
-/// numbers the next attempt `previous + 1`; it is that attempt's
-/// `lastState`.
-#[derive(Clone, Debug)]
-struct Prior {
-    /// The attempt as a decision record: its real exit when the runtime
-    /// reported one, else the lost shape (`255` / `Unknown`).
-    info: ContainerInfo,
-    /// The published termination, rendered verbatim (`exitCode`, `reason`,
-    /// `message`, times) instead of one derived from [`Self::info`].
-    published: Option<v1::ContainerStateTerminated>,
-    /// Rebuilt from the published status (the runtime lost it), not kept
-    /// from a runtime record.
-    from_status: bool,
-    /// Rebuilt from the published status while the history checkpoint was
-    /// corrupt: its last attempt may have completed, so it is not run again
-    /// unless `restartPolicy: Always` ([`crate::prior_checkpoint`]).
-    held: bool,
+/// F-340: which list of the pod spec container `name` is in.
+fn container_kind(pod: &v1::Pod, name: &str) -> Option<Kind> {
+    if pod.spec.init_containers.iter().any(|c| c.name == name) {
+        Some(Kind::Init)
+    } else if app_containers(pod).iter().any(|c| c.name == name) {
+        Some(Kind::App)
+    } else if pod
+        .spec
+        .ephemeral_containers
+        .iter()
+        .any(|e| e.ephemeral_container_common.name == name)
+    {
+        Some(Kind::Ephemeral)
+    } else {
+        None
+    }
+}
+
+/// F-340: a published container status as journal evidence: its current
+/// attempt (`restartCount`; running, terminated, or waiting after a
+/// termination) and its `lastState.terminated`. A waiting container with no
+/// termination is no evidence.
+fn status_observation(uid: &str, ps: &v1::ContainerStatus) -> (Option<Observed>, Option<Observed>) {
+    let rc = u32::try_from(ps.restart_count).unwrap_or(0);
+    let id = ps
+        .container_id
+        .strip_prefix(crate::status::CONTAINER_ID_PREFIX)
+        .filter(|id| !id.is_empty())
+        .map_or_else(|| container_id(uid, &ps.name, rc), str::to_owned);
+    let ended = |attempt: u32, id: String, t: &v1::ContainerStateTerminated| Observed {
+        attempt,
+        id,
+        phase: Phase::Exited,
+        started_ns: time_ns(&t.started_at),
+        exit: Some(crate::runtime::ContainerExit {
+            code: t.exit_code,
+            signal: t.signal,
+            reason: t.reason.clone(),
+            finished_ns: time_ns(&t.finished_at),
+        }),
+    };
+    let last = ps.last_state.terminated.as_deref();
+    let before = || last.map(|t| ended(rc.saturating_sub(1), String::new(), t));
+    if let Some(r) = &ps.state.running {
+        let cur = Observed {
+            attempt: rc,
+            id,
+            phase: Phase::Running,
+            started_ns: time_ns(&r.started_at),
+            exit: None,
+        };
+        return (Some(cur), before());
+    }
+    if let Some(t) = ps.state.terminated.as_deref() {
+        return (Some(ended(rc, id, t)), before());
+    }
+    match (ps.state.waiting.as_ref(), last) {
+        (Some(_), Some(t)) => (Some(ended(rc, id, t)), None),
+        _ => (None, None),
+    }
 }
 
 /// F-340: the `lastState.terminated` published for container `name` while
@@ -344,6 +374,43 @@ fn published_last_state(
                 .is_some_and(|p| p == id)
         })
         .and_then(|ps| ps.last_state.terminated.as_deref().cloned())
+}
+
+/// F-340: whether a journal attempt's termination has no message to read
+/// back (rebuilt from the published status, or lost with its record).
+fn quiet_attempt(a: &crate::container_journal::Attempt) -> bool {
+    a.synthetic || a.id.is_empty()
+}
+
+/// F-340: the termination published as container `name`'s current state
+/// (terminated, or waiting after it) while it ran as `id`.
+fn published_terminated(
+    pod: &v1::Pod,
+    name: &str,
+    id: &str,
+) -> Option<v1::ContainerStateTerminated> {
+    let s = &pod.status;
+    let ps = s
+        .init_container_statuses
+        .iter()
+        .chain(&s.container_statuses)
+        .chain(&s.ephemeral_container_statuses)
+        .find(|ps| ps.name == name)
+        .filter(|ps| {
+            ps.container_id
+                .strip_prefix(crate::status::CONTAINER_ID_PREFIX)
+                .is_some_and(|p| p == id)
+        })?;
+    ps.state
+        .terminated
+        .as_deref()
+        .or_else(|| {
+            ps.state
+                .waiting
+                .as_ref()
+                .and(ps.last_state.terminated.as_deref())
+        })
+        .cloned()
 }
 
 /// Groups runtime containers by name (newest attempt first); returns the
@@ -736,19 +803,15 @@ impl KillMarks {
 
 #[derive(Debug, Default)]
 struct PodState {
-    /// F-340: per container name, the newest attempt the runtime no longer
-    /// holds ([`Prior`]): captured from the runtime before a stale sandbox
-    /// was released, or reconstructed from the published status when the
-    /// runtime lost everything. Kept until the runtime reports an older
-    /// incarnation of its own.
-    prior: HashMap<String, Prior>,
-    /// F-340: container names whose published status was already consulted
-    /// for a [`Prior`] ([`Worker::load_published_prior`]).
-    prior_checked: HashSet<String>,
-    /// F-340: containers that were running when the kubelet released their
-    /// stale sandbox: restarted unless `Never`, even after a clean exit on
-    /// `SIGTERM` (upstream decides from the statuses before the kill).
-    sandbox_killed: HashSet<String>,
+    /// F-340: the pod's container journal ([`crate::container_journal`]),
+    /// by container name: loaded and seeded from the published status
+    /// before anything else ([`Worker::ensure_journal`]), advanced from
+    /// runtime records, written before every start and stop.
+    journal: BTreeMap<String, Entry>,
+    /// F-340: [`Self::journal`] is loaded, seeded and durably written.
+    journal_ready: bool,
+    /// F-340: held containers already reported (`ContainerHistoryUnknown`).
+    held_reported: HashSet<String>,
     /// F-304: admission is deferred until the pods admitted before a kubelet
     /// restart are reconciled ([`AdmitError::Deferred`]); the event is
     /// recorded once per deferral.
@@ -1039,7 +1102,6 @@ pub(crate) async fn run_worker<E: KubeletEnv>(
         st: PodState::default(),
         source,
     };
-    w.load_prior_checkpoint();
     Box::pin(w.run()).await;
 }
 
@@ -1818,6 +1880,9 @@ impl<E: KubeletEnv> Worker<E> {
         if let Some(outcome) = self.ensure_admitted().await? {
             return Ok(outcome);
         }
+        // F-340: the journal is seeded (and durable) before any status is
+        // published, any sandbox created, anything started or stopped.
+        Box::pin(self.ensure_journal()).await?;
         if let Some(since) = self.st.sandbox_ready_since {
             Box::pin(self.reconcile_sandbox(since)).await?;
         }
@@ -1827,7 +1892,7 @@ impl<E: KubeletEnv> Worker<E> {
         }
         Box::pin(self.maybe_refresh_volumes()).await;
         let mut groups = self.containers().await?;
-        self.track_prior(&groups).await;
+        self.reconcile_journal(&groups)?;
         Box::pin(self.adopt_and_verify(&groups)).await;
         self.confirm_lost_starts(&groups);
         let resize = Box::pin(self.sync_resize(&groups)).await;
@@ -1853,6 +1918,7 @@ impl<E: KubeletEnv> Worker<E> {
         }
         if Box::pin(self.kill_for_restart(&groups)).await || resize.killed {
             groups = self.containers().await?;
+            self.reconcile_journal(&groups)?;
         }
         if !self.pod_work_done(&groups) {
             // Upstream `SyncPod` step 5: ephemeral containers are started before
@@ -1915,8 +1981,7 @@ impl<E: KubeletEnv> Worker<E> {
                 .is_some_and(|id| {
                     self.st.spec_changed.contains(id)
                         || (!never
-                            && (self.st.probe_killed.contains(id)
-                                || self.st.sandbox_killed.contains(id)))
+                            && (self.st.probe_killed.contains(id) || self.journal_replace(id)))
                 })
         })
     }
@@ -2156,9 +2221,6 @@ impl<E: KubeletEnv> Worker<E> {
         if let Ok(list) = rt.list_containers(Some(&self.uid)).await {
             for c in &list {
                 self.sh.probes.stop(&c.id);
-                if c.is_running() {
-                    self.st.sandbox_killed.insert(c.id.clone());
-                }
             }
         }
         self.st.post_started.clear();
@@ -2204,6 +2266,26 @@ impl<E: KubeletEnv> Worker<E> {
         let rt = Arc::clone(&self.sh.deps.runtime);
         let pod = Arc::clone(&self.pod);
         let host = self.probe_host();
+        // F-340: removing the sandbox removes its container records
+        // (rustkube-rt `RemoveSandbox`). Before anything is stopped — on
+        // every stale-release path, warm or cold — the journal records every
+        // container, a running one as needing a replacement (upstream picks
+        // the containers to start from the pre-kill statuses); its real exit
+        // is merged after the stop, the obligation kept. Without both writes
+        // nothing is removed (retried).
+        let captured = match Box::pin(self.ensure_journal()).await {
+            Ok(()) => match rt.list_containers(Some(&self.uid)).await {
+                Ok(pre) => self.journal_before_stop(&pre),
+                Err(e) => Err(e),
+            },
+            Err(e) => Err(e),
+        };
+        if let Err(e) = captured {
+            let msg = format!("failed to record container history: {}", e.detail());
+            self.record("", EventType::Warning, reason::FAILED_KILL_POD, &msg)
+                .await;
+            return false;
+        }
         if !kill_pod(&self.sh, &pod, mode, &host, &self.st.kill_marks).await {
             self.record(
                 "",
@@ -2216,10 +2298,8 @@ impl<E: KubeletEnv> Worker<E> {
         }
         match rt.list_containers(Some(&self.uid)).await {
             Ok(list) => {
-                // F-340: removing the sandbox removes its container records
-                // (rustkube-rt `RemoveSandbox`): keep their history, durably,
-                // first; without it nothing is removed (retried).
-                if let Err(e) = self.keep_prior(&list) {
+                self.journal_merge(&list);
+                if let Err(e) = self.persist_journal() {
                     let msg = format!("failed to record container history: {}", e.detail());
                     self.record("", EventType::Warning, reason::FAILED_KILL_POD, &msg)
                         .await;
@@ -4324,8 +4404,10 @@ impl<E: KubeletEnv> Worker<E> {
                     }
                     _ => continue,
                 }
-            } else if self.st.prior.contains_key(&common.name) {
-                // F-340: it ran before the runtime lost it: one-shot.
+            } else if self.st.journal.contains_key(&common.name) {
+                // F-340: it was started before (the journal records every
+                // start before it is issued) and the runtime lost it:
+                // one-shot.
                 continue;
             } else {
                 self.first_attempt(&common.name).await
@@ -4381,7 +4463,7 @@ impl<E: KubeletEnv> Worker<E> {
         should_restart(policy, code)
             || self.st.spec_changed.contains(&x.id)
             || (policy != "Never"
-                && (self.st.probe_killed.contains(&x.id) || self.st.sandbox_killed.contains(&x.id)))
+                && (self.st.probe_killed.contains(&x.id) || self.journal_replace(&x.id)))
     }
 
     fn started(&self, cur: &ContainerInfo, c: &v1::Container) -> bool {
@@ -4409,7 +4491,7 @@ impl<E: KubeletEnv> Worker<E> {
             return false;
         }
         apps.iter().all(|c| {
-            self.current_or_prior(groups, &c.name).is_some_and(|x| {
+            self.current_or_journal(groups, &c.name).is_some_and(|x| {
                 x.state == ContainerRunState::Exited && !self.wants_restart(policy, &x)
             })
         })
@@ -4427,7 +4509,7 @@ impl<E: KubeletEnv> Worker<E> {
             if is_sidecar(c) || i < progress {
                 continue;
             }
-            if let Some(x) = self.current_or_prior(groups, &c.name) {
+            if let Some(x) = self.current_or_journal(groups, &c.name) {
                 if x.state == ContainerRunState::Exited
                     && !x.succeeded()
                     && !self.st.spec_changed.contains(&x.id)
@@ -4473,7 +4555,7 @@ impl<E: KubeletEnv> Worker<E> {
             }
             Some(x) => Box::pin(self.restart(c, x, true)).await? && gated,
             // F-340: a sidecar the runtime lost restarts as `previous + 1`.
-            None => match self.prior_info(groups, &c.name) {
+            None => match self.journal_info(groups, &c.name) {
                 Some(p) => Box::pin(self.restart(c, &p, true)).await? && gated,
                 None => {
                     let first = self.first_attempt(&c.name).await;
@@ -4493,10 +4575,10 @@ impl<E: KubeletEnv> Worker<E> {
         groups: &HashMap<String, Incarnations>,
         never: bool,
     ) -> Result<()> {
-        match self.prior_info(groups, &c.name) {
+        match self.journal_info(groups, &c.name) {
             Some(p) if never && !p.succeeded() => {}
             Some(p) => {
-                if !self.held_prior(&c.name).await {
+                if !self.held(&c.name).await {
                     Box::pin(self.restart(c, &p, true)).await?;
                 }
             }
@@ -4599,39 +4681,33 @@ impl<E: KubeletEnv> Worker<E> {
         let pod = Arc::clone(&self.pod);
         let policy = restart_policy(&pod).to_owned();
         for c in app_containers(&pod) {
-            match groups.get(&c.name).and_then(|g| g.current.as_ref()) {
+            // F-340: the journal's attempt when the runtime lost it (or holds
+            // only an older one): decided like an exited container
+            // (`restartPolicy`; a successful `OnFailure` or any `Never`
+            // container is not run again).
+            match self.current_or_journal(groups, &c.name) {
                 Some(x) if x.is_running() => {}
-                Some(x) if x.state == ContainerRunState::Unknown => self.stop_unknown(x).await,
+                Some(x) if x.state == ContainerRunState::Unknown => self.stop_unknown(&x).await,
                 Some(x) if x.state == ContainerRunState::Exited => {
-                    if self.wants_restart(&policy, x) {
-                        Box::pin(self.restart(c, x, false)).await?;
+                    if self.wants_restart(&policy, &x) && !self.held(&c.name).await {
+                        Box::pin(self.restart(c, &x, false)).await?;
                     }
                 }
                 Some(x) => {
                     let _rm = self.sh.deps.runtime.remove_container(&x.id).await.is_err();
                     Box::pin(self.start(c, x.attempt, false)).await?;
                 }
-                // F-340: decided from the attempt the runtime lost, like
-                // an exited one (`restartPolicy`; a successful `OnFailure`
-                // or any `Never` container is not run again).
-                None => match self.prior_info(groups, &c.name) {
-                    Some(p) => {
-                        if self.wants_restart(&policy, &p) && !self.held_prior(&c.name).await {
-                            Box::pin(self.restart(c, &p, false)).await?;
-                        }
-                    }
-                    None => {
-                        let first = self.first_attempt(&c.name).await;
-                        Box::pin(self.start(c, first, false)).await?;
-                    }
-                },
+                None => {
+                    let first = self.first_attempt(&c.name).await;
+                    Box::pin(self.start(c, first, false)).await?;
+                }
             }
         }
         Ok(())
     }
 
     /// F-340: the attempt (= `restartCount`) for a container with neither a
-    /// runtime record nor a [`Prior`]: upstream `startContainer` falls back
+    /// runtime record nor a journal entry: upstream `startContainer` falls back
     /// to `calcRestartCountByLogDir` when the runtime has no status for it
     /// ([`crate::lifecycle::restart_count_from_log_dir`]: one past the
     /// highest attempt with a CRI log, `0` for a container that never ran).
@@ -4647,262 +4723,317 @@ impl<E: KubeletEnv> Worker<E> {
         .unwrap_or(0)
     }
 
-    /// F-340: the decision record of `name`'s [`Prior`], when the runtime
-    /// holds no incarnation of it.
-    fn prior_info(
+    /// F-340: the journal's record of `name` when the runtime holds no
+    /// incarnation of it, or only an older one: the journal never goes back
+    /// to an older attempt (a partial removal, a stale snapshot).
+    fn journal_info(
         &self,
         groups: &HashMap<String, Incarnations>,
         name: &str,
     ) -> Option<ContainerInfo> {
-        if groups.get(name).is_some_and(|g| g.current.is_some()) {
+        let e = self.st.journal.get(name)?;
+        let rt = groups.get(name).and_then(|g| g.current.as_ref());
+        if rt.is_some_and(|x| x.attempt >= e.current.attempt) {
             return None;
         }
-        self.st.prior.get(name).map(|p| p.info.clone())
+        Some(e.info(&self.uid))
     }
 
-    /// The runtime's current incarnation of `name`, else its [`Prior`].
-    fn current_or_prior(
+    /// The runtime's current incarnation of `name`, unless the journal
+    /// holds a newer attempt.
+    fn current_or_journal(
         &self,
         groups: &HashMap<String, Incarnations>,
         name: &str,
     ) -> Option<ContainerInfo> {
-        groups
-            .get(name)
-            .and_then(|g| g.current.clone())
-            .or_else(|| self.prior_info(groups, name))
+        self.journal_info(groups, name)
+            .or_else(|| groups.get(name).and_then(|g| g.current.clone()))
     }
 
-    /// F-340: [`Prior`] bookkeeping for one sync: a prior is dropped once
-    /// the runtime holds an older incarnation of its own (normal container
-    /// GC takes over), and containers the runtime lost without a kept prior
-    /// get one from the published status ([`Self::load_published_prior`]).
-    async fn track_prior(&mut self, groups: &HashMap<String, Incarnations>) {
-        let before = self.st.prior.len();
+    /// F-340: the kubelet stopped attempt `id` while it ran (journal
+    /// `replace`): it is restarted unless `Never`, even after a clean exit.
+    fn journal_replace(&self, id: &str) -> bool {
         self.st
-            .prior
-            .retain(|name, _| groups.get(name).is_none_or(|g| g.previous.is_none()));
-        if self.st.prior.len() != before {
-            // Best effort: a stale record only names an attempt the runtime
-            // now holds older incarnations of, and is ignored then.
-            let _stale = self.persist_prior().is_err();
+            .journal
+            .values()
+            .any(|e| e.replace && e.current.id == id)
+    }
+
+    /// `name` restarts whatever it exits with (a sidecar, or an app
+    /// container under `restartPolicy: Always`).
+    fn always_restarts(&self, name: &str) -> bool {
+        match find_spec(&self.pod, name) {
+            Some((c, true)) => is_sidecar(c),
+            Some((_, false)) => restart_policy(&self.pod) == "Always",
+            None => false,
         }
-        self.load_published_prior(groups).await;
     }
 
-    /// F-340: before a stale sandbox is released (which removes its
-    /// container records), keeps each container's newest exited attempt —
-    /// with the exit the runtime recorded (a lost container's
-    /// `ContainerStatusUnknown` included) — as its [`Prior`]. A never-started
-    /// incarnation is no history; the prior attempt then stays the one kept.
-    ///
-    /// The kept history is written to the durable checkpoint before the
-    /// caller removes anything ([`crate::prior_checkpoint`]).
-    ///
-    /// # Errors
-    /// The checkpoint write failed: the caller removes nothing (retried).
-    fn keep_prior(&mut self, list: &[ContainerInfo]) -> Result<()> {
-        let (groups, _) = group_containers(list.to_vec());
-        for (name, inc) in groups {
-            let kept = [inc.current, inc.previous]
-                .into_iter()
-                .flatten()
-                .find(|x| x.state == ContainerRunState::Exited);
-            if let Some(info) = kept {
-                self.st.prior_checked.insert(name.clone());
-                self.st.prior.insert(
-                    name,
-                    Prior {
-                        info,
-                        published: None,
-                        from_status: false,
-                        held: false,
-                    },
-                );
-            }
-        }
-        self.persist_prior()
-    }
-
-    /// F-340: the pod's durable history ([`crate::prior_checkpoint`]) as of
-    /// [`PodState::prior`]: every kept or held prior (one rebuilt from the
-    /// published status is not, it can be rebuilt).
-    fn persist_prior(&self) -> Result<()> {
-        let recs: Vec<crate::prior_checkpoint::PriorRecord> = self
-            .st
-            .prior
-            .iter()
-            .filter(|(_, p)| !p.from_status || p.held)
-            .map(|(name, p)| {
-                let (code, signal, reason, finished_ns) =
-                    p.info.exit.as_ref().map_or((0, 0, String::new(), 0), |e| {
-                        (e.code, e.signal, e.reason.clone(), e.finished_ns)
-                    });
-                crate::prior_checkpoint::PriorRecord {
-                    name: name.clone(),
-                    id: p.info.id.clone(),
-                    attempt: p.info.attempt,
-                    started_ns: p.info.started_ns,
-                    code,
-                    signal,
-                    reason,
-                    finished_ns,
-                    killed: self.st.sandbox_killed.contains(&p.info.id),
-                    held: p.held,
-                }
-            })
-            .collect();
-        let mut recs = recs;
-        recs.sort_by(|a, b| a.name.cmp(&b.name));
-        self.sh.prior_ckpt.record(&self.uid, &recs)
-    }
-
-    /// F-340: at worker start, the pod's durable history (it takes
-    /// precedence over the runtime's records and the published status).
-    fn load_prior_checkpoint(&mut self) {
-        for r in self.sh.prior_ckpt.get(&self.uid) {
-            if r.killed {
-                self.st.sandbox_killed.insert(r.id.clone());
-            }
-            self.st.prior_checked.insert(r.name.clone());
-            let info = ContainerInfo {
-                id: r.id,
-                pod_uid: self.uid.clone(),
-                name: r.name.clone(),
-                attempt: r.attempt,
-                state: ContainerRunState::Exited,
-                created_ns: 0,
-                started_ns: r.started_ns,
-                exit: Some(crate::runtime::ContainerExit {
-                    code: r.code,
-                    signal: r.signal,
-                    reason: r.reason,
-                    finished_ns: r.finished_ns,
-                }),
-                logs_drained: Some(true),
-            };
-            self.st.prior.insert(
-                r.name,
-                Prior {
-                    info,
-                    published: None,
-                    from_status: r.held,
-                    held: r.held,
-                },
+    /// F-340 fail-safe: `name`'s history is uncertain (a damaged journal,
+    /// [`crate::prior_checkpoint`]) and it does not always restart: it is
+    /// not run again; reported once.
+    async fn held(&mut self, name: &str) -> bool {
+        let held = self.st.journal.get(name).is_some_and(|e| e.held) && !self.always_restarts(name);
+        if held && self.st.held_reported.insert(name.to_owned()) {
+            let msg = format!(
+                "container history checkpoint is corrupt: container {name} is not run again (its \
+                 last attempt may have completed)"
             );
+            self.record("", EventType::Warning, "ContainerHistoryUnknown", &msg)
+                .await;
         }
+        held
     }
 
-    /// F-340 fail-safe: the history checkpoint was corrupt at kubelet start
-    /// and this prior rests only on the published status (which may lag: an
-    /// exit 0 never published), so it is held — not run again unless
-    /// `restartPolicy: Always` — recorded as held, and reported once.
-    async fn held_prior(&mut self, name: &str) -> bool {
-        let Some(p) = self.st.prior.get(name) else {
-            return false;
-        };
-        if restart_policy(&self.pod) == "Always" || !p.from_status {
-            return false;
+    /// F-340: durably writes the journal (nothing when unchanged).
+    fn persist_journal(&self) -> Result<()> {
+        if !self.st.journal_ready {
+            return Err(err(ErrorKind::Runtime, "container journal not loaded yet"));
         }
-        if p.held {
-            return true;
-        }
-        if !self.sh.prior_ckpt.corrupt() {
-            return false;
-        }
-        if let Some(p) = self.st.prior.get_mut(name) {
-            p.held = true;
-        }
-        let persisted = self.persist_prior();
-        let msg = format!(
-            "container history checkpoint is corrupt: container {name} is not run again (its last \
-             attempt may have completed){}",
-            persisted.err().map_or_else(String::new, |e| format!(
-                "; recording it failed: {}",
-                e.detail()
-            ))
-        );
-        self.record("", EventType::Warning, "ContainerHistoryUnknown", &msg)
-            .await;
-        true
+        let entries: Vec<Entry> = self.st.journal.values().cloned().collect();
+        self.sh.prior_ckpt.record_journal(&self.uid, &entries)
     }
 
-    /// F-340: the runtime holds no record of a container (its run dir was
-    /// wiped, e.g. by a reboot over tmpfs) and no [`Prior`] was kept: the
-    /// published status stands in for the statuses it lost, read once per
-    /// container. Published running → lost (`255` / `Unknown`, finished at
-    /// recovery, containerd's restart recovery); published terminated (or
-    /// waiting on a restart after a termination) → carried verbatim;
-    /// nothing published → no history. The next attempt is the log-dir
-    /// count, never below `restartCount + 1`, so no id or log is reused.
-    async fn load_published_prior(&mut self, groups: &HashMap<String, Incarnations>) {
+    /// F-340: before this worker publishes a status, creates a sandbox, or
+    /// starts or stops anything: the pod's journal is loaded, every
+    /// published container status (init, app and ephemeral) is imported
+    /// (advance only), the containers of an uncertain pod (a damaged
+    /// journal) are held unless they always restart, and the result is
+    /// durably written. Until that succeeds nothing else happens (retried).
+    async fn ensure_journal(&mut self) -> Result<()> {
+        if self.st.journal_ready {
+            return Ok(());
+        }
+        if self.sh.prior_ckpt.blocked() {
+            return Err(err(
+                ErrorKind::Runtime,
+                "container history checkpoint is not readable yet (recovery pending)",
+            ));
+        }
+        let mut journal: BTreeMap<String, Entry> = self
+            .sh
+            .prior_ckpt
+            .journal(&self.uid)
+            .into_iter()
+            .map(|e| (e.name.clone(), e))
+            .collect();
         let pod = Arc::clone(&self.pod);
-        let published = pod
-            .status
+        let s = &pod.status;
+        let published = s
             .init_container_statuses
             .iter()
-            .chain(&pod.status.container_statuses)
-            .chain(&pod.status.ephemeral_container_statuses);
+            .chain(&s.container_statuses)
+            .chain(&s.ephemeral_container_statuses);
         for ps in published {
-            let name = &ps.name;
-            if groups.get(name).is_some_and(|g| g.current.is_some())
-                || self.st.prior.contains_key(name)
-                || !self.st.prior_checked.insert(name.clone())
-                || (find_spec(&pod, name).is_none() && ephemeral_field_path(&pod, name).is_none())
-            {
-                continue;
-            }
-            let (exit, started_ns, verbatim) = if let Some(r) = &ps.state.running {
-                let now = system_time_ns(self.sh.deps.clock.now());
-                let exit = crate::runtime::ContainerExit {
-                    code: LOST_CONTAINER_EXIT_CODE,
-                    signal: 0,
-                    reason: LOST_CONTAINER_REASON.to_owned(),
-                    finished_ns: now,
-                };
-                (exit, time_ns(&r.started_at), None)
-            } else if let Some(t) = ps.state.terminated.as_deref().or_else(|| {
-                ps.state
-                    .waiting
-                    .as_ref()
-                    .and(ps.last_state.terminated.as_deref())
-            }) {
-                let exit = crate::runtime::ContainerExit {
-                    code: t.exit_code,
-                    signal: t.signal,
-                    reason: t.reason.clone(),
-                    finished_ns: time_ns(&t.finished_at),
-                };
-                (exit, time_ns(&t.started_at), Some(t.clone()))
-            } else {
+            let Some(kind) = container_kind(&pod, &ps.name) else {
                 continue;
             };
-            let rc = u32::try_from(ps.restart_count).unwrap_or(0);
-            let next = self.first_attempt(name).await.max(rc.saturating_add(1));
-            let id = ps
-                .container_id
-                .strip_prefix(crate::status::CONTAINER_ID_PREFIX)
-                .filter(|id| !id.is_empty())
-                .map_or_else(|| container_id(&self.uid, name, rc), str::to_owned);
-            self.st.prior.insert(
-                name.clone(),
-                Prior {
-                    info: ContainerInfo {
-                        id,
-                        pod_uid: self.uid.clone(),
-                        name: name.clone(),
-                        attempt: next.saturating_sub(1),
-                        state: ContainerRunState::Exited,
-                        created_ns: 0,
-                        started_ns,
-                        exit: Some(exit),
-                        logs_drained: Some(true),
-                    },
-                    published: verbatim,
-                    from_status: true,
-                    held: false,
-                },
-            );
+            let (cur, last) = status_observation(&self.uid, ps);
+            if let Some(o) = cur {
+                match journal.get_mut(&ps.name) {
+                    Some(e) => {
+                        e.observe(&o, true);
+                    }
+                    None => {
+                        journal.insert(ps.name.clone(), Entry::first(&ps.name, kind, &o, true));
+                    }
+                }
+            }
+            if let (Some(e), Some(l)) = (journal.get_mut(&ps.name), last) {
+                e.observe_last(&l);
+            }
         }
+        let uncertain = self.sh.prior_ckpt.uncertain(&self.uid);
+        if uncertain {
+            self.hold_uncertain(&mut journal).await;
+        }
+        self.st.journal = journal;
+        self.st.journal_ready = true;
+        if let Err(e) = self.persist_journal() {
+            self.st.journal_ready = false;
+            return Err(e);
+        }
+        if uncertain {
+            // The holds are durable: the pod's decisions no longer rest on
+            // the lost history. A failed marker write keeps it uncertain
+            // (the holds are re-applied after a restart).
+            let _kept = self.sh.prior_ckpt.resolve_uncertain(&self.uid).is_err();
+        }
+        Ok(())
+    }
+
+    /// F-340: in a pod whose history is uncertain, every container that does
+    /// not always restart and whose last attempt rests on the published
+    /// status alone — or that left CRI logs with no status at all — is held:
+    /// it may have completed, so it is not run again.
+    async fn hold_uncertain(&self, journal: &mut BTreeMap<String, Entry>) {
+        let now = system_time_ns(self.sh.deps.clock.now());
+        let pod = Arc::clone(&self.pod);
+        let names = pod
+            .spec
+            .init_containers
+            .iter()
+            .chain(app_containers(&pod))
+            .map(|c| c.name.clone())
+            .chain(
+                pod.spec
+                    .ephemeral_containers
+                    .iter()
+                    .map(|e| e.ephemeral_container_common.name.clone()),
+            );
+        for name in names {
+            if self.always_restarts(&name) {
+                continue;
+            }
+            if let Some(e) = journal.get_mut(&name) {
+                if e.from_status {
+                    e.held = true;
+                }
+                continue;
+            }
+            let logged = self.first_attempt(&name).await;
+            let (Some(kind), Some(attempt)) = (container_kind(&pod, &name), logged.checked_sub(1))
+            else {
+                continue;
+            };
+            let o = Observed {
+                attempt,
+                id: container_id(&self.uid, &name, attempt),
+                ..Observed::default()
+            };
+            let mut e = Entry::first(&name, kind, &o, true);
+            e.recover_lost(now);
+            e.held = true;
+            journal.insert(name, e);
+        }
+    }
+
+    /// F-340: merges runtime records into the journal (advance only).
+    fn journal_merge(&mut self, list: &[ContainerInfo]) {
+        let pod = Arc::clone(&self.pod);
+        let mut sorted: Vec<&ContainerInfo> = list.iter().collect();
+        sorted.sort_by_key(|x| x.attempt);
+        for x in sorted {
+            let Some(kind) = container_kind(&pod, &x.name) else {
+                continue;
+            };
+            let o = Observed::of(x);
+            match self.st.journal.get_mut(&x.name) {
+                Some(e) => {
+                    e.observe(&o, false);
+                }
+                None => {
+                    self.st
+                        .journal
+                        .insert(x.name.clone(), Entry::first(&x.name, kind, &o, false));
+                }
+            }
+        }
+    }
+
+    /// F-340: advances the journal from the runtime's records and recovers
+    /// every attempt intended or running that the runtime holds no record of
+    /// (exited `255` / `Unknown`); durably written. Err: nothing is decided
+    /// this sync (retried).
+    fn reconcile_journal(&mut self, groups: &HashMap<String, Incarnations>) -> Result<()> {
+        let listed: Vec<ContainerInfo> = groups
+            .values()
+            .flat_map(|g| g.previous.iter().chain(g.current.iter()))
+            .cloned()
+            .collect();
+        self.journal_merge(&listed);
+        let now = system_time_ns(self.sh.deps.clock.now());
+        for e in self.st.journal.values_mut() {
+            let kept = listed
+                .iter()
+                .any(|x| x.attempt == e.current.attempt && x.id == e.current.id);
+            if !kept {
+                e.recover_lost(now);
+            }
+        }
+        self.persist_journal()
+    }
+
+    /// F-340: before the kubelet stops the containers of a stale sandbox,
+    /// every listed container is in the journal and each running one needs
+    /// a replacement (unless `Never`); durably written. Err: nothing is
+    /// stopped.
+    fn journal_before_stop(&mut self, list: &[ContainerInfo]) -> Result<()> {
+        self.journal_merge(list);
+        for x in list {
+            if !matches!(
+                x.state,
+                ContainerRunState::Running | ContainerRunState::Unknown
+            ) {
+                continue;
+            }
+            if let Some(e) = self
+                .st
+                .journal
+                .get_mut(&x.name)
+                .filter(|e| e.current.id == x.id)
+            {
+                e.mark_replace();
+            }
+        }
+        self.persist_journal()
+    }
+
+    /// F-340: durably records that `attempt` of container `name` (as `id`)
+    /// is about to be started, before anything is created; the attempt
+    /// never goes back. Returns the entry before it, for
+    /// [`Self::journal_rollback`].
+    fn journal_intend(&mut self, name: &str, attempt: u32, id: &str) -> Result<Option<Entry>> {
+        let before = self.st.journal.get(name).cloned();
+        let kind = container_kind(&self.pod, name).unwrap_or_default();
+        let newer = match self.st.journal.get_mut(name) {
+            Some(e) => e.intend(attempt, id),
+            None => {
+                let o = Observed {
+                    attempt,
+                    id: id.to_owned(),
+                    ..Observed::default()
+                };
+                self.st
+                    .journal
+                    .insert(name.to_owned(), Entry::first(name, kind, &o, false));
+                true
+            }
+        };
+        if !newer {
+            return Err(err(
+                ErrorKind::Runtime,
+                format!(
+                    "container {name}: attempt {attempt} is not newer than its recorded attempt {}",
+                    before.as_ref().map_or(0, |e| e.current.attempt)
+                ),
+            ));
+        }
+        if let Err(e) = self.persist_journal() {
+            self.journal_restore(name, before);
+            return Err(e);
+        }
+        Ok(before)
+    }
+
+    fn journal_restore(&mut self, name: &str, before: Option<Entry>) {
+        match before {
+            Some(e) => {
+                self.st.journal.insert(name.to_owned(), e);
+            }
+            None => {
+                self.st.journal.remove(name);
+            }
+        }
+    }
+
+    /// F-340: the intended start definitely did not happen (its creation
+    /// failed, or the never-started record was removed): back to the entry
+    /// before. Best effort: a failed write keeps the intent, recovered as a
+    /// lost attempt until the next write.
+    fn journal_rollback(&mut self, name: &str, before: Option<Entry>) {
+        self.journal_restore(name, before);
+        let _kept = self.persist_journal().is_err();
     }
 
     /// Stops a container in the indeterminate [`ContainerRunState::Unknown`]
@@ -4951,7 +5082,12 @@ impl<E: KubeletEnv> Worker<E> {
             return Ok(false);
         }
         self.sh.probes.stop(&exited.id);
-        let next = exited.attempt.saturating_add(1);
+        // F-340: the CRI logs left behind are a floor for the next attempt
+        // (never an id or log reused after a lost or rebuilt history).
+        let next = exited
+            .attempt
+            .saturating_add(1)
+            .max(self.first_attempt(&c.name).await);
         let started = Box::pin(self.start(c, next, init)).await?;
         // A refused create/start already advanced this same backoff in
         // gate_container. Count the replacement attempt exactly once.
@@ -4971,7 +5107,6 @@ impl<E: KubeletEnv> Worker<E> {
         {
             self.st.probe_killed.remove(&exited.id);
             self.st.spec_changed.remove(&exited.id);
-            self.st.sandbox_killed.remove(&exited.id);
             self.st.started_image.remove(&exited.id);
         }
         Ok(started)
@@ -5552,6 +5687,39 @@ impl<E: KubeletEnv> Worker<E> {
             .insert(c.name.clone(), (why.to_owned(), msg));
     }
 
+    /// The runtime refused to create `c`: reported (event + waiting reason)
+    /// and retried after the F-312 delay.
+    async fn create_refused(
+        &mut self,
+        c: &v1::Container,
+        cfg: &ContainerConfig,
+        fp: &str,
+        e: &Error,
+    ) {
+        // A runtime pulling with the pod's credential may echo it in its
+        // error (Astra R3 P2-3): scrubbed before any Event / status.
+        let msg = redact_credentials(e.detail(), cfg.pull_auth.as_ref());
+        // A runtime with its own image store enforcing
+        // `imagePullPolicy: Never` (absent or mismatched local image)
+        // reports upstream's `ErrImageNeverPull`, not a create error.
+        let why = if e.kind() == ErrorKind::ImageNeverPull {
+            self.record(fp, EventType::Warning, "ErrImageNeverPull", &msg)
+                .await;
+            "ErrImageNeverPull"
+        } else {
+            self.record(
+                fp,
+                EventType::Warning,
+                reason::FAILED,
+                &format!("Error: {msg}"),
+            )
+            .await;
+            "CreateContainerError"
+        };
+        self.set_waiting(c, why, msg);
+        self.gate_container(c, false);
+    }
+
     /// Pull → create → start → postStart → probes. `Ok(true)` if running.
     ///
     /// The latest desired state is re-read before create, start and
@@ -5604,34 +5772,27 @@ impl<E: KubeletEnv> Worker<E> {
                 return Ok(false);
             }
         };
+        // F-340 (R2-7): the attempt is durably recorded before anything is
+        // created, so a crash after the start never runs it twice.
+        let before = match self.journal_intend(&c.name, attempt, &cfg.id) {
+            Ok(before) => before,
+            Err(e) => {
+                let msg = format!("failed to record container history: {}", e.detail());
+                self.record(&fp, EventType::Warning, reason::FAILED, &msg)
+                    .await;
+                self.set_waiting(c, "CreateContainerError", msg);
+                self.retry_container();
+                return Ok(false);
+            }
+        };
         let rt = Arc::clone(&self.sh.deps.runtime);
         let created = match self.localhost_apparmor_refusal(c, &cfg).await {
             Some(refused) => Err(refused),
             None => rt.create_container(&cfg).await,
         };
         if let Err(e) = created {
-            // A runtime pulling with the pod's credential may echo it in
-            // its error (Astra R3 P2-3): scrubbed before any Event / status.
-            let msg = redact_credentials(e.detail(), cfg.pull_auth.as_ref());
-            // A runtime with its own image store enforcing
-            // `imagePullPolicy: Never` (absent or mismatched local image)
-            // reports upstream's `ErrImageNeverPull`, not a create error.
-            let why = if e.kind() == ErrorKind::ImageNeverPull {
-                self.record(&fp, EventType::Warning, "ErrImageNeverPull", &msg)
-                    .await;
-                "ErrImageNeverPull"
-            } else {
-                self.record(
-                    &fp,
-                    EventType::Warning,
-                    reason::FAILED,
-                    &format!("Error: {msg}"),
-                )
-                .await;
-                "CreateContainerError"
-            };
-            self.set_waiting(c, why, msg);
-            self.gate_container(c, false);
+            self.create_refused(c, &cfg, &fp, &e).await;
+            self.journal_rollback(&c.name, before);
             return Ok(false);
         }
         self.record(
@@ -5642,11 +5803,13 @@ impl<E: KubeletEnv> Worker<E> {
         )
         .await;
         if self.aborted() {
-            let _rm = rt.remove_container(&cfg.id).await.is_err();
+            if rt.remove_container(&cfg.id).await.is_ok() {
+                self.journal_rollback(&c.name, before);
+            }
             return Ok(false);
         }
         let Some(run_post_start) =
-            Box::pin(self.start_or_confirm(c, &cfg, &fp, is_ephemeral)).await
+            Box::pin(self.start_or_confirm(c, &cfg, &fp, is_ephemeral, before)).await
         else {
             return Ok(false);
         };
@@ -5699,6 +5862,7 @@ impl<E: KubeletEnv> Worker<E> {
         cfg: &ContainerConfig,
         fp: &str,
         is_ephemeral: bool,
+        before: Option<Entry>,
     ) -> Option<bool> {
         let rt = Arc::clone(&self.sh.deps.runtime);
         let Err(e) = rt.start_container(&cfg.id).await else {
@@ -5723,7 +5887,9 @@ impl<E: KubeletEnv> Worker<E> {
         // marker: the required restart is retried. A runtime that started it
         // after all refuses the removal; the next sync then confirms the
         // start (`confirm_lost_starts`).
-        let _rm = rt.remove_container(&cfg.id).await.is_err();
+        if rt.remove_container(&cfg.id).await.is_ok() {
+            self.journal_rollback(&c.name, before);
+        }
         self.st.unconfirmed_starts.insert(
             cfg.id.clone(),
             UnconfirmedStart {
@@ -5879,32 +6045,39 @@ impl<E: KubeletEnv> Worker<E> {
         terminating: bool,
     ) -> ContainerView {
         let mut inc = groups.get(&c.name).cloned().unwrap_or_default();
-        // F-340: the attempt the runtime no longer holds is the current
-        // state until a new attempt starts, then that attempt's previous.
+        // F-340: the journal's attempt is the current state while the
+        // runtime holds no record of it (or only older ones); its `last` is
+        // the previous one while the runtime holds no older incarnation
+        // (upstream `kubelet_pods.go` keeps the old `lastTerminationState`).
+        // A termination the runtime no longer holds has no message to read
+        // back: a published one is carried verbatim.
         let (mut current_carried, mut last_state_carried) = (None, None);
-        // A termination rebuilt from the published status has no message to
-        // read back (the published one is carried verbatim).
         let (mut quiet_current, mut quiet_previous) = (false, false);
-        let cur = inc.current.as_ref().map(|x| (x.attempt, x.id.clone()));
-        match (cur, self.st.prior.get(&c.name)) {
-            (None, Some(p)) => {
-                inc.current = Some(p.info.clone());
-                current_carried.clone_from(&p.published);
-                quiet_current = p.from_status;
+        if let Some(e) = self.st.journal.get(&c.name) {
+            let rt_attempt = inc.current.as_ref().map(|x| x.attempt);
+            if rt_attempt.is_none_or(|a| a < e.current.attempt) {
+                let older = inc
+                    .current
+                    .take()
+                    .filter(|x| x.state == ContainerRunState::Exited);
+                inc.current = Some(e.info(&self.uid));
+                quiet_current = e.from_status || e.current.synthetic;
+                if e.from_status {
+                    current_carried = published_terminated(&self.pod, &c.name, &e.current.id);
+                }
+                match e.last_info(&self.uid) {
+                    Some(l) => {
+                        inc.previous = Some(l);
+                        quiet_previous = e.last.as_ref().is_some_and(quiet_attempt);
+                    }
+                    None => inc.previous = older,
+                }
+                last_state_carried = published_last_state(&self.pod, &c.name, &e.current.id);
+            } else if inc.previous.is_none() && rt_attempt == Some(e.current.attempt) {
+                inc.previous = e.last_info(&self.uid);
+                quiet_previous = e.last.as_ref().is_some_and(quiet_attempt);
+                last_state_carried = published_last_state(&self.pod, &c.name, &e.current.id);
             }
-            (Some((attempt, _)), Some(p)) if inc.previous.is_none() && p.info.attempt < attempt => {
-                inc.previous = Some(p.info.clone());
-                last_state_carried.clone_from(&p.published);
-                quiet_previous = p.from_status;
-            }
-            // F-340 (upstream `kubelet_pods.go` keeps the old
-            // `lastTerminationState`): the same container adopted with no
-            // older incarnation keeps the `lastState` published for it — a
-            // restarted kubelet never erases the reconstructed termination.
-            (Some((_, id)), None) if inc.previous.is_none() => {
-                last_state_carried = published_last_state(&self.pod, &c.name, &id);
-            }
-            _ => {}
         }
         let running = inc.current.as_ref().filter(|x| x.is_running());
         let started = running.is_some_and(|x| self.started(x, c));
@@ -5923,7 +6096,7 @@ impl<E: KubeletEnv> Worker<E> {
                     && (self.st.spec_changed.contains(&x.id)
                         || (!never
                             && (self.st.probe_killed.contains(&x.id)
-                                || self.st.sandbox_killed.contains(&x.id))))
+                                || self.journal_replace(&x.id))))
             });
         let started_image = inc
             .current
