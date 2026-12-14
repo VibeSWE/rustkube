@@ -2469,4 +2469,157 @@ mod tests {
             "opt-in startup must loudly WARN which roots/volumes were adopted: {entries:?}"
         );
     }
+
+    /// A resolver whose node pod list stalls forever (`stall`) or answers
+    /// "no pods" at once, counting the lists asked for.
+    struct ListingResolver {
+        stall: bool,
+        lists: std::sync::atomic::AtomicUsize,
+    }
+
+    impl OpResolver for ListingResolver {
+        fn resolve<'a>(
+            &'a self,
+            _driver: &'a str,
+            _volume_id: &'a str,
+            _entry: &'a crate::csi_gate::GateEntry,
+            _op: crate::csi_gate::GateOp,
+        ) -> crate::csi_gate::BoxFuture<'a, Result<crate::csi_gate::Fresh, rk_csi_node::Status>>
+        {
+            Box::pin(async { Ok(crate::csi_gate::Fresh::for_tests(&["ReadWriteOnce"])) })
+        }
+
+        fn assigned_pods(
+            &self,
+        ) -> crate::csi_gate::BoxFuture<'_, Result<BTreeSet<String>, String>> {
+            self.lists.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if self.stall {
+                Box::pin(std::future::pending())
+            } else {
+                Box::pin(async { Ok(BTreeSet::new()) })
+            }
+        }
+
+        fn names_volume<'a>(
+            &'a self,
+            _pv_name: &'a str,
+            _driver: &'a str,
+            _volume_id: &'a str,
+        ) -> crate::csi_gate::BoxFuture<'a, bool> {
+            Box::pin(async { true })
+        }
+    }
+
+    /// The node CSI stack over the built-in driver with `resolver` (its
+    /// background recovery task runs).
+    fn node_csi_with_resolver(
+        data: &Path,
+        kubelet: &Path,
+        resolver: Arc<ListingResolver>,
+    ) -> Arc<NodeCsi> {
+        let root = csi_root(kubelet);
+        let driver = LocalDriver::open(local_driver_config(data, "node-a", &root))
+            .expect("open the built-in driver");
+        Arc::new(
+            NodeCsi::start_inner(
+                driver,
+                &root,
+                &plugins_registry_dir(kubelet),
+                "node-a",
+                CsiPluginRegistry::new(),
+                Wiring {
+                    resolver: Some(resolver as Arc<dyn OpResolver>),
+                    ..Wiring::default()
+                },
+            )
+            .expect("the node CSI stack starts"),
+        )
+    }
+
+    async fn wait_lists(resolver: &ListingResolver, at_least: usize, what: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(20);
+        while resolver.lists.load(std::sync::atomic::Ordering::SeqCst) < at_least {
+            assert!(std::time::Instant::now() < deadline, "{what}");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    /// rc17 audit2 RC16FC-05-rate: the background recovery's pod list is
+    /// suspended (the API never answers) after the recovered identities
+    /// were reserved. A publish and its teardown, through the kubelet's
+    /// volume manager, still complete promptly: the list never holds the
+    /// recovery lock the foreground needs.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn a_suspended_pod_list_never_delays_foreground_publishes() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let data = tmp.path().join("data");
+        let kubelet = data.join("kubelet");
+        let resolver = Arc::new(ListingResolver {
+            stall: true,
+            lists: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let csi = node_csi_with_resolver(&data, &kubelet, Arc::clone(&resolver));
+        wait_lists(&resolver, 1, "the background pod list never started").await;
+        csi.driver()
+            .create_volume(&CreateVolumeRequest {
+                name: "pvc-rate".to_owned(),
+                capacity_range: Some(CapacityRange {
+                    required_bytes: 1 << 20,
+                    limit_bytes: 0,
+                }),
+                volume_capabilities: vec![VolumeCapability::mount(
+                    "",
+                    Vec::new(),
+                    AccessModeKind::SingleNodeWriter,
+                )],
+                ..CreateVolumeRequest::default()
+            })
+            .expect("CreateVolume");
+        let host = Arc::clone(&csi) as Arc<dyn CsiVolumeHost>;
+        let mgr = Arc::new(HostVolumeManager::new(&kubelet, false).with_csi(host));
+        // A plain thread: on the old code it stays blocked on the lock.
+        let (tx, rx) = std::sync::mpsc::channel();
+        let m = Arc::clone(&mgr);
+        std::thread::spawn(move || {
+            let setup = m.setup("uid-r", &csi_plan("pvc-rate")).map(drop);
+            let teardown = setup.and_then(|()| m.teardown("uid-r"));
+            drop(tx.send(teardown.map_err(|e| e.to_string())));
+        });
+        let done = tokio::task::spawn_blocking(move || rx.recv_timeout(Duration::from_secs(30)))
+            .await
+            .expect("join");
+        done.expect("the publish waited on the suspended pod list")
+            .expect("publish and teardown");
+        assert_eq!(
+            resolver.lists.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "the suspended list was not the only one"
+        );
+        csi.shutdown();
+    }
+
+    /// rc17 audit2 RC16FC-05-D-reconcile (r7 R3): the departed-consumer
+    /// reconciliation is level-triggered: after a successful pod list the
+    /// background recovery lists again on every pass (and whenever the
+    /// volume manager signals an ownerless stage lost its last desire),
+    /// never "reconciled once, forever".
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn departed_consumers_are_reconciled_on_every_pass() {
+        let tmp = tempfile::tempdir().expect("tmp");
+        let data = tmp.path().join("data");
+        let kubelet = data.join("kubelet");
+        let resolver = Arc::new(ListingResolver {
+            stall: false,
+            lists: std::sync::atomic::AtomicUsize::new(0),
+        });
+        let csi = node_csi_with_resolver(&data, &kubelet, Arc::clone(&resolver));
+        wait_lists(&resolver, 1, "the background pod list never ran").await;
+        wait_lists(
+            &resolver,
+            3,
+            "the departed-consumer reconciliation ran once and never again",
+        )
+        .await;
+        csi.shutdown();
+    }
 }
