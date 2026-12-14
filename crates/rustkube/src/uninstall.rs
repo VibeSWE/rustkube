@@ -726,7 +726,9 @@ pub fn resolve_roles(
     };
     let staying = staying_role(role, layout, &picked, server, agent.as_ref())?;
     layout.scope(role, staying.as_ref());
-    layout.keep_logind_dropin = staying_arms_shutdown(role, &picked, server_arms_shutdown, read);
+    // F-342: the logind drop-in stays while a role that stays arms graceful
+    // node shutdown (an agent whose settings cannot be read is assumed to).
+    layout.keep_logind_dropin = false;
     if legacy {
         target_legacy_unit(layout, role);
     }
