@@ -7598,6 +7598,8 @@ fn rc16fc07_uninstall_flushes_the_udp_flows_a_kept_table_translated() {
     );
 }
 
+#[path = "suite/udp_r10.rs"]
+mod udp_r10;
 #[path = "suite/udp_r9.rs"]
 mod udp_r9;
 #[path = "suite/udp_r9_impl.rs"]

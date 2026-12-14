@@ -49,3 +49,8 @@ pub(crate) fn space_cleanups(cleaner: &FakeConntrackCleaner) {
 pub(crate) fn advance(cleaner: &FakeConntrackCleaner, by: Duration) {
     cleaner.advance_clock(by);
 }
+
+/// Makes every cleanup of the family (`is_ipv6`) fail.
+pub(crate) fn fail_family(cleaner: &FakeConntrackCleaner, is_ipv6: bool) {
+    cleaner.set_family_failing(is_ipv6, true);
+}
