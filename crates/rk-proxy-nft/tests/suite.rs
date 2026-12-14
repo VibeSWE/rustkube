@@ -38,6 +38,12 @@ mod udp_r8;
 #[path = "suite/udp_r8_shim.rs"]
 mod udp_r8_shim;
 
+#[path = "suite/udp_r9.rs"]
+mod udp_r9;
+
+#[path = "suite/udp_r9_shim.rs"]
+mod udp_r9_shim;
+
 /// R5 P1-2: a restarted (or same-owner restoring) applier must adopt the
 /// owner marker of the live table it resumes — any other pre-existing table
 /// is refused as foreign.
