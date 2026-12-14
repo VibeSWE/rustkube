@@ -182,8 +182,16 @@ options:
   --client-ca-file <PATH>         CA bundle (PEM) the API server's kubelet client
                                   certificate must chain to (default: --ca-cert in
                                   bootstrap-token mode; never the kubeconfig's server CA)
-  --data-dir <PATH>               agent state root (default: /var/lib/rustkube-agent)
-  --pod-cidr <CIDR>               spec.podCIDR registered for this Node
+  --data-dir <PATH>               agent state root (default: /var/lib/rustkube-agent);
+                                  holds the enrollment key: keep it across retries and
+                                  reinstalls (`rustkube uninstall --keep-data`). An
+                                  interrupted join resumes from it; with it lost, the
+                                  name stays claimed by the earlier key until that
+                                  certificate expires (server --kubelet-cert-ttl-secs,
+                                  default ~24h)
+  --pod-cidr <CIDR>               spec.podCIDR registered for a NEW Node; joining an
+                                  existing Node (e.g. imported, with a node-bound token)
+                                  keeps its stored range: omit it or pass that range
   --register-with-taints <LIST>   registration taints KEY[=VALUE]:EFFECT[,…]
                                   (EFFECT: NoSchedule, PreferNoSchedule, NoExecute)
   --node-labels <LIST>            extra Node labels KEY=VALUE[,…] (only labels upstream
