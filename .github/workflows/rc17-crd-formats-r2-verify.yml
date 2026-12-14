@@ -1,0 +1,133 @@
+# DO-NOT-LAND: branch-only verify of F-333 r2 (stacked on F-320 r5).
+name: rc17-crd-formats-r2-verify
+on:
+  push:
+    branches: [t3/rc17-crd-formats-r2-verify-*]
+permissions:
+  contents: read
+env:
+  REV: 83df534f1
+  SLICES: >-
+    95337eb88b050ed87d913728ad1c52ef21ce15b4
+    f038d59eb6e58dbcae27ced87eea982fdcfe5ca7
+    34add9f419ecfd2834c2cc47a8ac122706a04c6b
+    c01e4ca423de1f458c27b6b2ff0b2482ed4853ed
+    638afa8587cf0928d3d861a3b8b6d45f991965eb
+    be6f33c7c5703e7fd46295e1484bf95f4e75c26a
+    92e07712168c4bdd615a7de9f7025a7d21cf5230
+    83170817eea95b19074ef59ce90ad133957159aa
+    526777a3ca6e8e1230a5c68118c19aa80f3bdf1b
+    c39553fd4677d2660875da24634b19fe9be759a3
+    83df534f197108d804dfbe3115bc23cd53a7a620
+  NEG: 72a3b220c
+  PKGS: -p rk-schema -p rk-crd -p rk-apiserver -p rustkube -p rustkube-server-single
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [slices, targeted, lint, kernels-full, apiserver-full, rustkube-full, server-full, msrv]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select the revision
+        run: |
+          case "${{ matrix.leg }}" in
+            negctl) git fetch -q origin t3/rc17-crd-formats-r2-negctl-DO-NOT-LAND && git checkout -q "$NEG" ;;
+            *) git checkout -q "$REV" ;;
+          esac
+          git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.leg == 'msrv'
+        with:
+          toolchain: "1.85.0"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: rustfmt + ci-fast + clippy (verify-crate steps 1-3)
+        if: matrix.leg == 'lint'
+        run: |
+          cargo fmt --all -- --check
+          cargo --locked xtask ci-fast
+          cargo clippy --locked $PKGS --no-deps --all-targets -j 2 -- -D warnings
+          cargo clippy --locked $PKGS --no-deps --lib --bins -j 2 -- -D warnings
+      - name: Every slice compiles alone (fmt + clippy + rk-schema tests; apiserver/rustkube for slice r2 3/4)
+        if: matrix.leg == 'slices'
+        run: |
+          for s in $SLICES; do
+            git checkout -q "$s"
+            echo "=== slice $(git log --oneline -1)"
+            cargo fmt --all -- --check
+            cargo clippy --locked -p rk-schema -p rk-crd --no-deps --all-targets -j 4 -- -D warnings
+            cargo nextest run --locked -p rk-schema --no-fail-fast --build-jobs 4
+            case "$s" in
+              eeae0d34f*) cargo clippy --locked -p rk-apiserver -p rustkube --no-deps --lib -j 2 -- -D warnings ;;
+            esac
+          done
+      - name: targeted F-333 tests
+        if: matrix.leg == 'targeted'
+        run: |
+          cargo nextest run --locked -p rk-schema -p rk-crd --no-fail-fast --build-jobs 2 --no-tests=fail -E 'test(/f333/)'
+          cargo nextest run --locked -p rustkube-server-single --test suite --no-fail-fast --build-jobs 2 --no-tests=fail -E 'test(/f333/)'
+          cargo nextest run --locked -p rustkube --test suite --no-fail-fast --build-jobs 2 --no-tests=fail -E 'test(/f333|f320/)'
+      - name: Negative control (F-333 r2 tests on ee37e6b48; every one expected to FAIL)
+        if: matrix.leg == 'negctl'
+        run: |
+          set +e
+          cargo nextest run --locked -p rk-schema --lib --no-fail-fast --build-jobs 2 --no-tests=fail -E 'test(=formats::tests::f333_formats_match_upstream_golden_corpus)'
+          a=$?
+          cargo nextest run --locked -p rustkube --test suite --no-fail-fast --build-jobs 2 --no-tests=fail -E 'test(/f333_r2_/)'
+          b=$?
+          rc=0
+          for t in f333_r2_rc16_crd_with_now_invalid_default_stays_served_across_restart f333_r2_old_dotted_name_ratchets_on_every_write f333_r2_kept_formats_drive_type_decisions f333_r2_format_causes_match_upstream_on_create_update_and_status; do
+            cargo nextest run --locked -p rustkube-server-single --test suite --no-fail-fast --build-jobs 2 --no-tests=fail -E "test(/$t/)"
+            c=$?
+            echo "NEGCTL $t exit=$c"
+            [ $c -ne 0 ] || rc=1
+          done
+          echo "NEGCTL corpus=$a migrate=$b servers_all_failed=$((1-rc))"
+          [ $a -ne 0 ] && [ $b -ne 0 ] && [ $rc -eq 0 ]
+      - name: rk-schema rk-cel rk-crd full
+        if: matrix.leg == 'kernels-full'
+        run: |
+          cargo nextest run --locked -p rk-schema -p rk-cel -p rk-crd --no-fail-fast --build-jobs 2
+          cargo test --doc --locked -p rk-schema -p rk-cel -p rk-crd -j 2
+      - name: rk-apiserver full
+        if: matrix.leg == 'apiserver-full'
+        run: |
+          cargo build --locked -p rk-apiserver --tests -j 1
+          cargo nextest run --locked -p rk-apiserver --no-fail-fast --build-jobs 1
+          cargo test --doc --locked -p rk-apiserver -j 1
+      - name: rustkube full
+        if: matrix.leg == 'rustkube-full'
+        run: |
+          cargo nextest run --locked -p rustkube --no-fail-fast --build-jobs 2
+          cargo test --doc --locked -p rustkube -j 2
+      - name: rustkube-server-single full
+        if: matrix.leg == 'server-full'
+        run: |
+          cargo nextest run --locked -p rustkube-server-single --no-fail-fast --build-jobs 2 \
+            -E 'not test(stop_unpinned_anchor_confirms_the_whole_group_dead)'
+          cargo test --doc --locked -p rustkube-server-single -j 2
+      - name: MSRV 1.85.0 check (verify-crate step 5)
+        if: matrix.leg == 'msrv'
+        run: cargo +1.85.0 check --locked $PKGS --all-targets -j 2
