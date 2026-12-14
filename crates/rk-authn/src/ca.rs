@@ -1770,8 +1770,8 @@ mod tests {
 
     /// RC16FB-01-I: request subject attributes are read as Go reads them:
     /// `NumericString` accepted, non-string values skipped, and a value Go
-    /// refuses dropped rather than failing a request earlier releases
-    /// accepted; certificate parsing of the issued subject is unchanged.
+    /// refuses fails the whole request; certificate parsing of the issued
+    /// subject is unchanged.
     #[test]
     fn rc17_fb01i_request_attributes_decode_like_go() {
         let raw = unhex(RAW_NUMERIC_SUBJECT_HEX);
@@ -1795,21 +1795,295 @@ mod tests {
             ["78701"]
         );
 
-        // Go refuses `78a01` as a NumericString; earlier releases accepted
-        // the request, so it still parses and signs, without the value.
-        let mut bad = der::encode_oid(der::OID_POSTAL_CODE);
-        bad.extend_from_slice(&der::encode_tlv(der::TAG_NUMERIC_STRING, b"78a01"));
-        let mut cn = der::encode_oid(der::OID_COMMON_NAME);
-        cn.extend_from_slice(&der::encode_utf8_string("alice"));
-        let mut body = der::encode_set(&der::encode_sequence(&cn));
-        body.extend_from_slice(&der::encode_set(&der::encode_sequence(&bad)));
-        let bad_subject = der::encode_sequence(&body);
+        // Go refuses `78a01` as a NumericString, and with it the whole
+        // request: so does create validation, and the request never parses
+        // for signing.
+        let bad_subject =
+            one_attribute_subject(der::OID_POSTAL_CODE, der::TAG_NUMERIC_STRING, b"78a01");
         let g = crate::csr::generate_csr_with_subject_der(&bad_subject, &[]).unwrap();
-        let parsed = crate::csr::parse_csr_pem_first(g.csr_pem.as_bytes()).unwrap();
-        assert_eq!(parsed.subject_cn.as_deref(), Some("alice"));
-        assert!(parsed.subject_attributes.postal_code.is_empty());
-        let cert = sign_request(&bad_subject, &[]);
-        assert_eq!(cert.subject_cn.as_deref(), Some("alice"));
+        assert!(crate::csr::verify_pkcs10_pem(g.csr_pem.as_bytes()).is_err());
+        assert!(crate::csr::parse_csr_pem_first(g.csr_pem.as_bytes()).is_err());
+    }
+
+    /// `SEQUENCE { SET { SEQUENCE { oid, tag value } } }`.
+    fn one_attribute_subject(oid: &[u8], tag: u8, value: &[u8]) -> Vec<u8> {
+        let mut atv = der::encode_oid(oid);
+        atv.extend_from_slice(&der::encode_tlv(tag, value));
+        der::encode_sequence(&der::encode_set(&der::encode_sequence(&atv)))
+    }
+
+    /// What Go 1.27 `x509.ParseCertificateRequest` makes of one subject
+    /// attribute value.
+    #[derive(Debug, PartialEq)]
+    enum GoReads {
+        /// Accepted as this string.
+        Text(&'static str),
+        /// Accepted, not a string: skipped by `FillFromRDNSequence`.
+        Skipped,
+        /// The whole request refused.
+        Refused,
+    }
+
+    /// RC16FB-01-I: every attribute value of a request subject (`CN` and `O`
+    /// included) is read as Go 1.27 reads it, case by case as recorded from
+    /// `x509.ParseCertificateRequest` of a request carrying that one
+    /// attribute: create validation refuses exactly the requests Go
+    /// refuses, the signer never parses them, and an accepted one keeps the
+    /// string values and skips the others.
+    #[test]
+    fn rc17_fb01i_request_values_match_go_parse() {
+        use GoReads::{Refused, Skipped, Text};
+        let cases: &[(&[u8], u8, &[u8], GoReads)] = &[
+            (der::OID_ORGANIZATIONAL_UNIT, 0x12, b"78701", Text("78701")),
+            (der::OID_POSTAL_CODE, 0x12, b"78701", Text("78701")),
+            (der::OID_POSTAL_CODE, 0x12, b"78a01", Refused),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x13, b"a@b", Refused),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x13, b"a*b&", Text("a*b&")),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x0c, &[0xff], Refused),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x14, &[0xe9], Text("\u{e9}")),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x16, b"caf\xe9", Refused),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x1e, &[0x00, 0x61], Text("a")),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x1e,
+                &[0x00, 0x61, 0x00],
+                Refused,
+            ),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x1e, &[0xd8, 0x00], Refused),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x1e,
+                &[0x00, 0x61, 0x00, 0x00],
+                Text("a"),
+            ),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x1e, &[0xff, 0xfe], Refused),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x1e, &[0xfd, 0xd0], Refused),
+            (der::OID_SERIAL_NUMBER, 0x02, &[0x07], Skipped),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x02, &[0x00, 0x07], Refused),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x02, &[0xff, 0x80], Refused),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x02, &[], Refused),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x02,
+                &[1, 2, 3, 4, 5, 6, 7, 8],
+                Skipped,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x02,
+                &[1, 2, 3, 4, 5, 6, 7, 8, 9],
+                Refused,
+            ),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x03, &[0x00], Skipped),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x03, &[0x01], Refused),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x03, &[0x07, 0x80], Skipped),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x03, &[0x07, 0x81], Refused),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x03, &[0x08, 0xff], Refused),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x03, &[], Refused),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x06, &[0x2a, 0x03], Skipped),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x06, &[], Refused),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x06,
+                &[0x2a, 0x80, 0x01],
+                Refused,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x06,
+                &[0x2a, 0xff, 0xff, 0xff, 0xff, 0x7f],
+                Refused,
+            ),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x06, &[0x2a, 0x81], Refused),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x06,
+                &[0x8f, 0xff, 0xff, 0xff, 0x7f],
+                Refused,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x06,
+                &[0x87, 0xff, 0xff, 0xff, 0x7f],
+                Skipped,
+            ),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x17, b"2601010000Z", Skipped),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x17,
+                b"260101000000Z",
+                Skipped,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x17,
+                b"260101000000+0000",
+                Refused,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x17,
+                b"260101000000-0000",
+                Refused,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x17,
+                b"260101000000+0130",
+                Skipped,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x17,
+                b"260230000000Z",
+                Refused,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x17,
+                b"000229000000Z",
+                Skipped,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x17,
+                b"690229000000Z",
+                Refused,
+            ),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x17, b"2601012400Z", Refused),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x17,
+                b"260101000060Z",
+                Refused,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x17,
+                b"260101000000+2400",
+                Skipped,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x17,
+                b"260101000000+2401",
+                Skipped,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x17,
+                b"260101000000+2500",
+                Refused,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x17,
+                b"260101000000+0060",
+                Refused,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x17,
+                b"2601010000+0100",
+                Skipped,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x17,
+                b"260101000000.5Z",
+                Refused,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x18,
+                b"20260101000000Z",
+                Skipped,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x18,
+                b"20260101000000.5Z",
+                Refused,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x18,
+                b"20260101000000,5Z",
+                Refused,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x18,
+                b"202601010000Z",
+                Refused,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x18,
+                b"21000229000000Z",
+                Refused,
+            ),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x18,
+                b"20000229000000-2359",
+                Skipped,
+            ),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x01, &[0xff], Skipped),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x01, &[0x00], Skipped),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x01, &[0x01], Refused),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x01, &[0x00, 0x00], Refused),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x01, &[], Refused),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x05, &[], Skipped),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x05, &[0x00], Skipped),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x04, b"raw", Skipped),
+            (der::OID_ORGANIZATIONAL_UNIT, 0xa0, b"x", Skipped),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x30, &[], Skipped),
+            (
+                der::OID_ORGANIZATIONAL_UNIT,
+                0x2c,
+                &[0x0c, 0x01, 0x61],
+                Skipped,
+            ),
+            (der::OID_ORGANIZATIONAL_UNIT, 0x80, &[0x01], Skipped),
+            (der::OID_COMMON_NAME, 0x12, b"123", Text("123")),
+            (der::OID_COMMON_NAME, 0x02, &[0x07], Skipped),
+            (der::OID_COMMON_NAME, 0x13, b"a@b", Refused),
+            (der::OID_ORGANIZATION, 0x12, b"42", Text("42")),
+            (der::OID_ORGANIZATION, 0x04, b"o", Skipped),
+            (der::OID_ORGANIZATION, 0x0c, &[0xff], Refused),
+        ];
+        for (oid, tag, value, want) in cases {
+            let case = format!("oid {oid:02x?} tag 0x{tag:02x} value {value:02x?}");
+            let subject = one_attribute_subject(oid, *tag, value);
+            let g = crate::csr::generate_csr_with_subject_der(&subject, &[]).unwrap();
+            let pem = g.csr_pem.as_bytes();
+            let created = crate::csr::verify_pkcs10_pem(pem);
+            let parsed = crate::csr::parse_csr_pem_first(pem);
+            if *want == Refused {
+                assert!(created.is_err(), "{case}: create must refuse");
+                assert!(parsed.is_err(), "{case}: never parsed for signing");
+                continue;
+            }
+            created.unwrap_or_else(|e| panic!("{case}: create refused: {e}"));
+            let parsed = parsed.unwrap_or_else(|e| panic!("{case}: {e}"));
+            let a = &parsed.subject_attributes;
+            let got: Vec<String> = match *oid {
+                o if o == der::OID_COMMON_NAME => parsed.subject_cn.clone().into_iter().collect(),
+                o if o == der::OID_ORGANIZATION => parsed.subject_orgs.clone(),
+                o if o == der::OID_ORGANIZATIONAL_UNIT => a.organizational_unit.clone(),
+                o if o == der::OID_POSTAL_CODE => a.postal_code.clone(),
+                _ => a.serial_number.clone().into_iter().collect(),
+            };
+            let expected: Vec<String> = match want {
+                Text(t) => vec![(*t).to_owned()],
+                _ => Vec::new(),
+            };
+            assert_eq!(got, expected, "{case}");
+            let cert = sign_request(&subject, &[]);
+            assert_eq!(cert.subject_cn, parsed.subject_cn, "{case}");
+            assert_eq!(cert.subject_orgs, parsed.subject_orgs, "{case}");
+        }
     }
 
     /// RC16FB-01-K: Go issues a request's IPv4-mapped IPv6 SAN as 4 bytes

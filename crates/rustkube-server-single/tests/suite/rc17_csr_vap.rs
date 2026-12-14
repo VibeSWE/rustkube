@@ -498,6 +498,92 @@ async fn rc17_fb01_client_signer_keeps_subject_sans_lifetime_and_skips_denied() 
     h.shutdown().await.unwrap();
 }
 
+/// A request subject of single-valued RDNs `(oid, tag, value)`, raw DER
+/// (short lengths only).
+fn raw_subject(atvs: &[(&[u8], u8, &[u8])]) -> Vec<u8> {
+    fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+        let mut out = vec![tag, u8::try_from(body.len()).unwrap()];
+        out.extend_from_slice(body);
+        out
+    }
+    let mut rdns = Vec::new();
+    for (oid, tag, value) in atvs {
+        let mut atv = tlv(0x06, oid);
+        atv.extend_from_slice(&tlv(*tag, value));
+        rdns.extend_from_slice(&tlv(0x31, &tlv(0x30, &atv)));
+    }
+    tlv(0x30, &rdns)
+}
+
+/// RC16FB-01-I on the shipped server: create validation refuses a request
+/// whose subject carries a value Go's `x509.ParseCertificateRequest`
+/// refuses (`CN` and the other attributes alike: upstream
+/// `validation.go:96-102`), and accepts and signs valid `NumericString`
+/// `CN` / `O` values.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc17_fb01i_create_refuses_request_subjects_go_refuses() {
+    const CN: &[u8] = &[0x55, 0x04, 0x03];
+    const O: &[u8] = &[0x55, 0x04, 0x0a];
+    const OU: &[u8] = &[0x55, 0x04, 0x0b];
+    const POSTAL_CODE: &[u8] = &[0x55, 0x04, 0x11];
+    let dir = TempDir::new().unwrap();
+    let mut cfg = ServerConfig::for_tests(dir.path());
+    cfg.storage = StorageMode::Ephemeral;
+    cfg.enable_controllers = true;
+    let h = SingleNodeServer::start(cfg).await.unwrap();
+    let api = Api::new(h.local_addr(), h.kubeconfig_path());
+    let remote = api.remote();
+    let ctx = RequestContext::new(Identity::default());
+
+    let refused = [
+        (
+            "rc17-bad-postal",
+            raw_subject(&[(CN, 0x0c, b"alice"), (POSTAL_CODE, 0x12, b"78a01")]),
+        ),
+        (
+            "rc17-bad-ou",
+            raw_subject(&[(CN, 0x0c, b"alice"), (OU, 0x13, b"a@b")]),
+        ),
+        ("rc17-bad-cn", raw_subject(&[(CN, 0x13, b"a@b")])),
+    ];
+    for (name, subject) in refused {
+        let g = rk_authn::generate_csr_with_subject_der(&subject, &[]).unwrap();
+        let obj = csr_object(name, CLIENT_SIGNER, CLIENT_USAGES, g.csr_pem.into_bytes());
+        let err = remote
+            .create_typed(&ctx, &obj, &CreateOptions::default())
+            .await
+            .expect_err(name);
+        assert_eq!(err.status_code(), Some(422), "{name}: {err}");
+    }
+
+    let numeric = raw_subject(&[(CN, 0x12, b"123"), (O, 0x12, b"42")]);
+    let g = rk_authn::generate_csr_with_subject_der(&numeric, &[]).unwrap();
+    let obj = csr_object(
+        "rc17-numeric",
+        CLIENT_SIGNER,
+        CLIENT_USAGES,
+        g.csr_pem.into_bytes(),
+    );
+    let created = remote
+        .create_typed(&ctx, &obj, &CreateOptions::default())
+        .await
+        .unwrap();
+    Box::pin(approve(&remote, created)).await;
+    let pem = eventually(
+        "NumericString subject certificate issued",
+        Duration::from_secs(20),
+        || async { get_csr(&remote, "rc17-numeric").await.0.status.certificate },
+    )
+    .await;
+    let der = rk_authn::decode_pem_all(&String::from_utf8(pem).unwrap(), "CERTIFICATE")
+        .unwrap()
+        .remove(0);
+    let cert = rk_authn::parse_certificate(&der).unwrap();
+    assert_eq!(cert.subject_cn.as_deref(), Some("123"));
+    assert_eq!(cert.subject_orgs, ["42"]);
+    h.shutdown().await.unwrap();
+}
+
 /// A policy case: name, matched resource, validations, expected
 /// `typeChecking`.
 type PolicyCase<'a> = (&'a str, (&'a str, &'a str, &'a str), Value, Value);
