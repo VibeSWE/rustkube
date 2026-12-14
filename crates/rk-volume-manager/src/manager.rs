@@ -88,6 +88,7 @@ use crate::error::{Error, ErrorKind, Result};
 use crate::fsops::{self, MemoryBacking, MemoryPolicy};
 use crate::journal::{DurableDirs, JournalState, VolData};
 use crate::mountinfo::{MountInfoSource, MountTable};
+use crate::observe::{self, Observed, Root};
 use crate::paths::{CSI_MOUNT_DIR, KubeletPaths, VOL_DATA_TMP_FILE};
 use crate::reconstruct::{ReconstructionReport, Rescan, reconstruct, rescan_pod_tree};
 use crate::state::{
@@ -400,6 +401,11 @@ enum Live {
     /// A legacy ambiguous publication ([`ActualPodMount::legacy`]),
     /// decided by the pod's runtime use.
     Legacy(RuntimeUse),
+    /// A confirmed-lost target ([`ActualPodMount::lost`]): a first setup
+    /// (journal `pending` first) whatever `requiresRepublish` says; only
+    /// its ownership walk follows the pod's runtime use (in use: none, no
+    /// sandbox: walked, unknown: held; rc17 audit2 RC16FC-05-J-repair).
+    Lost(RuntimeUse),
 }
 
 enum Plan {
@@ -413,6 +419,7 @@ enum Plan {
 /// its target ([`Live`]).
 fn live_kind(have: Option<&ActualPodMount>, dm: &DesiredMount) -> Live {
     match have {
+        Some(m) if m.lost => Live::Lost(dm.runtime_use),
         Some(m) if m.legacy && m.state == PodMountState::Publishing => Live::Legacy(dm.runtime_use),
         Some(m)
             if (m.recovered && m.state == PodMountState::Publishing)
@@ -424,24 +431,35 @@ fn live_kind(have: Option<&ActualPodMount>, dm: &DesiredMount) -> Live {
     }
 }
 
-/// Whether a publish treated as `how` republishes its existing target
-/// without a walk (`mounted`: the target is a mount point). rc17 audit2
-/// RC16FC-05-I (upstream `local` `SetUpAt`: a volume in use keeps its
-/// ownership): an rc16 `pending` journal without `rkOwnershipOwed` on a
-/// live target is republished without a walk while the pod's sandbox runs,
-/// set up as a first bind only when no sandbox exists, and held while that
-/// is unknown, whatever the current `fsGroup` policy: the classification
-/// (in memory, and the untouched legacy journal on disk) survives failed
-/// attempts and policy changes until a republish verifies and finalizes it.
+/// How a publish treated as `how` (after its target's observation, see
+/// [`settle_live`]) proceeds: `(live, owed)`, whether it republishes the
+/// existing target without a walk, and whether a first setup owes the
+/// ownership walk the `fsGroup` policy asks for (`walk`).
+///
+/// rc17 audit2 RC16FC-05-I (upstream `local` `SetUpAt`: a volume in use
+/// keeps its ownership): an rc16 `pending` journal without
+/// `rkOwnershipOwed` on a live target is republished without a walk while
+/// the pod's sandbox runs, set up as a first bind only when no sandbox
+/// exists, and held while that is unknown, whatever the current `fsGroup`
+/// policy: the classification (in memory, and the untouched legacy journal
+/// on disk) survives failed attempts and policy changes until a republish
+/// verifies and finalizes it. A confirmed-lost target (rc17 audit2
+/// RC16FC-05-J-repair) is a first setup whose walk follows the same rule.
 ///
 /// # Errors
-/// A legacy publication whose pod's runtime use is unknown (held).
-fn republish_live(how: Live, mounted: bool, target: &Path) -> Result<bool> {
+/// A legacy publication whose pod's runtime use is unknown, or a lost one
+/// that would owe a walk (held).
+fn publish_decision(how: Live, walk: bool, target: &Path) -> Result<(bool, bool)> {
     match how {
-        Live::Yes => Ok(mounted),
-        Live::Legacy(RuntimeUse::InUse) if mounted => Ok(true),
-        Live::Legacy(RuntimeUse::Unknown) if mounted => Err(legacy_held(target)),
-        Live::No | Live::Legacy(_) => Ok(false),
+        Live::Yes | Live::Legacy(RuntimeUse::InUse) => Ok((true, false)),
+        Live::Legacy(RuntimeUse::Unknown) => Err(legacy_held(target)),
+        // Only the walk needs the pod's runtime use: with nothing to walk
+        // the lost target is set up again at once.
+        Live::Lost(RuntimeUse::Unknown) if walk => Err(lost_held(target)),
+        Live::Lost(RuntimeUse::InUse) => Ok((false, false)),
+        Live::No
+        | Live::Legacy(RuntimeUse::NotInUse)
+        | Live::Lost(RuntimeUse::NotInUse | RuntimeUse::Unknown) => Ok((false, walk)),
     }
 }
 
@@ -496,9 +514,13 @@ fn ends_turn(op: &Op) -> bool {
 enum Outcome {
     Done,
     Caps(NodeCapabilities),
-    /// A stage verify found the stage lost: journaled as a mount point,
-    /// no longer mounted.
+    /// A stage verify found the stage lost: recorded as a mount point,
+    /// no longer one (or another root is there).
     StageLost,
+    /// A completed stage: whether it is a mount point, and its root.
+    Staged(bool, Option<Root>),
+    /// A completed CSI publish and the root its target opens to.
+    Published(Root),
 }
 
 fn csi_identity(spec: &CsiVolumeSpec) -> CsiIdentity {
@@ -891,13 +913,19 @@ fn begin(st: &mut State, key: &UniqueVolumeName, op: &Op) {
                 recovered: false,
                 remount: false,
                 legacy: false,
+                root: None,
+                lost: false,
+                refreshing: false,
             });
             // The planner never retargets an existing publication (its
             // directory is the only record of where it is mounted).
             debug_assert_eq!(m.dir_name, mount.dir_name);
             m.spec_name.clone_from(&mount.spec_name);
-            // A `requiresRepublish` republish keeps counting as mounted.
-            if !(*live == Live::Yes && m.state == PodMountState::Published) {
+            // A `requiresRepublish` republish keeps counting as mounted
+            // (its handoff withheld while the root may change under it).
+            if *live == Live::Yes && m.state == PodMountState::Published {
+                m.refreshing = true;
+            } else {
                 m.state = PodMountState::Publishing;
             }
         }
@@ -942,13 +970,16 @@ fn complete(st: &mut State, key: &UniqueVolumeName, op: &Op, result: &Result<Out
     let mut released = false;
     match (op, result) {
         // Confirmed loss: re-staged as a first stage.
-        (Op::Stage { verify: true, .. }, Ok(Outcome::StageLost)) => {
-            v.global = GlobalMountState::Staging;
-            v.stage_verify = false;
-        }
-        (Op::Stage { .. }, Ok(_)) => {
+        (Op::Stage { verify: true, .. }, Ok(Outcome::StageLost)) => demote_stage(v),
+        (Op::Stage { verify, .. }, Ok(outcome)) => {
             v.global = GlobalMountState::Staged;
             v.stage_verify = false;
+            if let Outcome::Staged(mounted, root) = outcome {
+                v.stage_mounted = Some(*mounted);
+                if !*verify || v.stage_root.is_none() {
+                    v.stage_root.clone_from(root);
+                }
+            }
         }
         (Op::Unstage { .. }, Ok(_)) => {
             // Unstage *and* the global dir cleanup succeeded: release every
@@ -958,6 +989,8 @@ fn complete(st: &mut State, key: &UniqueVolumeName, op: &Op, result: &Result<Out
             v.departed.clear();
             // The global journal is gone with the stage.
             v.retiring.clear();
+            v.stage_mounted = None;
+            v.stage_root = None;
         }
         (Op::Record { pin, retire, .. }, Ok(_)) => {
             v.retiring.retain(|p| !retire.contains(p));
@@ -968,7 +1001,7 @@ fn complete(st: &mut State, key: &UniqueVolumeName, op: &Op, result: &Result<Out
                 v.departed.retain(|p| !pin.contains(p));
             }
         }
-        (Op::Publish { pod, mount, .. }, Ok(_)) => {
+        (Op::Publish { pod, mount, .. }, Ok(outcome)) => {
             if let Some(m) = v.pods.get_mut(pod) {
                 m.state = PodMountState::Published;
                 m.applied = Some(Arc::clone(&mount.spec));
@@ -976,6 +1009,24 @@ fn complete(st: &mut State, key: &UniqueVolumeName, op: &Op, result: &Result<Out
                 m.recovered = false;
                 m.remount = false;
                 m.legacy = false;
+                m.lost = false;
+                m.refreshing = false;
+                if let Outcome::Published(root) = outcome {
+                    m.root = Some(root.clone());
+                }
+            }
+        }
+        (Op::Publish { pod, .. }, Err(_)) if v.pods.get(pod).is_some_and(|m| m.refreshing) => {
+            if let Some(m) = v.pods.get_mut(pod) {
+                m.refreshing = false;
+            }
+            if let Err(e) = result {
+                if e.grpc_status()
+                    .is_some_and(|s| s.code() == Code::FailedPrecondition)
+                    && matches!(op, Op::Publish { staged: true, .. })
+                {
+                    v.stage_verify = true;
+                }
             }
         }
         (Op::Publish { staged: true, .. }, Err(e))
@@ -1005,6 +1056,15 @@ fn complete(st: &mut State, key: &UniqueVolumeName, op: &Op, result: &Result<Out
     if released {
         prune_consumers(st, key);
     }
+}
+
+/// A confirmed stage loss: re-staged as a first stage (journal first),
+/// every staged publish waiting for it.
+fn demote_stage(v: &mut ActualVolume) {
+    v.global = GlobalMountState::Staging;
+    v.stage_verify = false;
+    v.stage_mounted = None;
+    v.stage_root = None;
 }
 
 async fn blocking<T, F>(f: F) -> Result<T>
@@ -1343,13 +1403,21 @@ async fn run_actor<B: VolumeBackend>(
                 continue;
             }
             Some(Step::Begun(op, turn, fresh)) => (*op, turn, fresh.map(|f| *f)),
-            Some(Step::Refresh(op, turn)) => match preflight(&shared, &key, *op, turn).await {
-                Preflight::Begun(op, turn, fresh) => (*op, turn, fresh.map(|f| *f)),
-                // Held (its own slot backs off) or moved: plan again.
-                Preflight::Replan => {
+            Some(Step::Refresh(op, turn)) => match observe_first(&shared, &key, &op, &turn).await {
+                // Local evidence first (rc17 audit2 r7 R1): a loss or an
+                // unreadable root is acted on before any API preflight.
+                Before::Replan => {
                     shared.bump();
                     continue;
                 }
+                Before::Proceed => match preflight(&shared, &key, *op, turn).await {
+                    Preflight::Begun(op, turn, fresh) => (*op, turn, fresh.map(|f| *f)),
+                    // Held (its own slot backs off) or moved: plan again.
+                    Preflight::Replan => {
+                        shared.bump();
+                        continue;
+                    }
+                },
             },
         };
         shared.bump();
@@ -1419,6 +1487,213 @@ fn plan_paced<B: VolumeBackend>(
             }
         }
     }
+}
+
+/// What [`observe_first`] decided for a planned stage / publish.
+enum Before {
+    /// Nothing local stands in the way: the API preflight may run.
+    Proceed,
+    /// The state moved (a loss was recorded) or the op is held: plan again.
+    Replan,
+}
+
+/// A local observation and how it applies.
+enum Seen {
+    /// Nothing to observe (no root recorded on purpose: a stage its record
+    /// says is not a mount point, a first setup).
+    NotApplicable,
+    Observed(Observed),
+}
+
+/// rc17 audit2 r7 R1: before any API preflight of a stage-dependent
+/// publish, a refresh or a stage verify, the stage (and then an existing
+/// target) is observed locally. A confirmed stage loss demotes the stage
+/// (re-staged first, every staged publish waiting for it, rc17 audit2
+/// RC16FC-05-L-loss); a confirmed target loss turns the publication into a
+/// first setup ([`Live::Lost`], RC16FC-05-J-repair); anything unreadable
+/// holds the op on its own slot. Siblings on an intact stage go on.
+async fn observe_first<B: VolumeBackend>(
+    shared: &Arc<Shared<B>>,
+    key: &UniqueVolumeName,
+    op: &Op,
+    turn: &Slot,
+) -> Before {
+    let (stage, target) = match op {
+        Op::Stage { verify: true, .. } => (true, None),
+        Op::Publish {
+            pod,
+            mount,
+            staged,
+            live,
+            ..
+        } => {
+            let existing = matches!(live, Live::Yes | Live::Legacy(_));
+            (
+                *staged,
+                existing.then(|| (pod.clone(), mount.dir_name.clone())),
+            )
+        }
+        _ => return Before::Proceed,
+    };
+    if stage {
+        match observe_stage(shared, key).await {
+            Seen::NotApplicable | Seen::Observed(Observed::Intact) => {}
+            Seen::Observed(Observed::Lost(why)) => {
+                let mut st = shared.lock();
+                if let Some(v) = st.asw.volume_mut(key) {
+                    if v.global == GlobalMountState::Staged {
+                        demote_stage(v);
+                        v.last_error =
+                            Some(format!("the stage was lost ({why}): staged again first"));
+                    }
+                }
+                return Before::Replan;
+            }
+            Seen::Observed(Observed::Unknown(why)) => {
+                hold_op(
+                    shared,
+                    key,
+                    op,
+                    turn,
+                    &format!("the stage cannot be observed: {why}"),
+                );
+                return Before::Replan;
+            }
+        }
+    }
+    let Some((pod, dir)) = target else {
+        return Before::Proceed;
+    };
+    match observe_target(shared, key, &pod, &dir).await {
+        Seen::NotApplicable | Seen::Observed(Observed::Intact) => Before::Proceed,
+        Seen::Observed(Observed::Lost(why)) => {
+            mark_target_lost(&mut shared.lock(), key, &pod, &dir, None, &why);
+            Before::Replan
+        }
+        Seen::Observed(Observed::Unknown(why)) => {
+            hold_op(
+                shared,
+                key,
+                op,
+                turn,
+                &format!("the target cannot be observed: {why}"),
+            );
+            Before::Replan
+        }
+    }
+}
+
+/// Records a local hold of `op` on its own slot (its turn ends).
+fn hold_op<B: VolumeBackend>(
+    shared: &Shared<B>,
+    key: &UniqueVolumeName,
+    op: &Op,
+    turn: &Slot,
+    why: &str,
+) {
+    let mut st = shared.lock();
+    if let Some(v) = st.asw.volume_mut(key) {
+        v.failures = v.failures.saturating_add(1);
+        v.last_error = Some(why.to_owned());
+    }
+    let (slot, unpublish) = charge(op, turn);
+    shared.record_slot(&mut st, key, &slot, unpublish, false);
+    if ends_turn(op) {
+        st.cursor.insert(key.clone(), turn.clone());
+    }
+}
+
+/// Observes the stage of `key` against its recorded root. Only a stage
+/// whose record says it is not a mount point (or a driver without
+/// `STAGE_UNSTAGE_VOLUME`) is not observed; never inferred from an absent
+/// mount.
+async fn observe_stage<B: VolumeBackend>(shared: &Arc<Shared<B>>, key: &UniqueVolumeName) -> Seen {
+    let (staging, root) = {
+        let st = shared.lock();
+        let Some(v) = st.asw.volume(key) else {
+            return Seen::NotApplicable;
+        };
+        let Some(csi) = v.csi.as_ref() else {
+            return Seen::NotApplicable;
+        };
+        if v.stage_required == Some(false) || v.global != GlobalMountState::Staged {
+            return Seen::NotApplicable;
+        }
+        if v.stage_mounted == Some(false) {
+            return Seen::NotApplicable;
+        }
+        (
+            shared
+                .paths
+                .csi_staging_path(&csi.driver, &csi.volume_handle),
+            v.stage_root.clone(),
+        )
+    };
+    let s = Arc::clone(shared);
+    let seen = blocking(move || {
+        let mounted = s.mounts.snapshot().map(|t| t.is_mount_point(&staging));
+        Ok(observe::observe(&staging, root.as_ref(), mounted))
+    })
+    .await;
+    Seen::Observed(seen.unwrap_or_else(|e| Observed::Unknown(e.to_string())))
+}
+
+/// Observes the existing publication of `pod` at `dir` against its root.
+async fn observe_target<B: VolumeBackend>(
+    shared: &Arc<Shared<B>>,
+    key: &UniqueVolumeName,
+    pod: &PodUid,
+    dir: &str,
+) -> Seen {
+    let Some(root) = shared
+        .lock()
+        .asw
+        .volume(key)
+        .and_then(|v| v.pods.get(pod))
+        .filter(|m| m.dir_name == dir)
+        .map(|m| m.root.clone())
+    else {
+        return Seen::NotApplicable;
+    };
+    let target = shared.paths.csi_publish_target(pod, dir);
+    let s = Arc::clone(shared);
+    let seen = blocking(move || {
+        let mounted = s.mounts.snapshot().map(|t| t.is_mount_point(&target));
+        Ok(observe::observe(&target, root.as_ref(), mounted))
+    })
+    .await;
+    Seen::Observed(seen.unwrap_or_else(|e| Observed::Unknown(e.to_string())))
+}
+
+/// A confirmed loss of `pod`'s target at `dir` (`root`: only while the
+/// publication still records that root, so a newer setup is never
+/// undone): withheld and set up again as a first setup.
+fn mark_target_lost(
+    st: &mut State,
+    key: &UniqueVolumeName,
+    pod: &PodUid,
+    dir: &str,
+    root: Option<&Root>,
+    why: &str,
+) -> bool {
+    let Some(v) = st.asw.volume_mut(key) else {
+        return false;
+    };
+    let Some(m) = v.pods.get_mut(pod).filter(|m| m.dir_name == dir) else {
+        return false;
+    };
+    if root.is_some_and(|r| m.root.as_ref() != Some(r)) {
+        return false;
+    }
+    m.lost = true;
+    m.state = PodMountState::Publishing;
+    m.root = None;
+    m.recovered = false;
+    m.remount = false;
+    m.legacy = false;
+    m.refreshing = false;
+    v.last_error = Some(format!("the target was lost ({why}): set up again first"));
+    true
 }
 
 /// Drops retry state that can no longer apply (rc17 audit2
@@ -1606,12 +1881,17 @@ async fn execute<B: VolumeBackend>(
             mount_group,
             verify,
         } => {
-            if *verify && stage_lost(shared, spec).await? {
+            if *verify
+                && matches!(
+                    observe_stage(shared, key).await,
+                    Seen::Observed(Observed::Lost(_))
+                )
+            {
                 return Ok(Outcome::StageLost);
             }
             stage(shared, fresh.unwrap_or(spec), consumers, *mount_group)
                 .await
-                .map(|()| Outcome::Done)
+                .map(|(mounted, root)| Outcome::Staged(mounted, root))
         }
         Op::Unstage { csi } => unstage(shared, csi).await.map(|()| Outcome::Done),
         Op::Publish {
@@ -1629,7 +1909,7 @@ async fn execute<B: VolumeBackend>(
                 };
                 publish_csi(shared, key, pod, fresh.unwrap_or(c), mount, how)
                     .await
-                    .map(|()| Outcome::Done)
+                    .map(Outcome::Published)
             }
             _ => {
                 let s = Arc::clone(shared);
@@ -1721,7 +2001,7 @@ async fn stage<B: VolumeBackend>(
     spec: &CsiVolumeSpec,
     consumers: &[PodUid],
     mount_group: Option<u32>,
-) -> Result<()> {
+) -> Result<(bool, Option<Root>)> {
     let staging = shared
         .paths
         .csi_staging_path(&spec.driver, &spec.volume_handle);
@@ -1753,29 +2033,11 @@ async fn stage<B: VolumeBackend>(
     let s = Arc::clone(shared);
     blocking(move || {
         let mounted = s.snapshot_mounts()?.is_mount_point(&staging);
-        fsops::set_stage_complete(&dir, mounted)
-    })
-    .await
-}
-
-/// Whether the stage of `spec` is confirmed lost: its global journal
-/// recorded the completed stage as a mount point and the mount table no
-/// longer shows one there (a stage without a mount, e.g. a driver's
-/// symlink, is never confirmed lost: it is only verified).
-async fn stage_lost<B: VolumeBackend>(
-    shared: &Arc<Shared<B>>,
-    spec: &CsiVolumeSpec,
-) -> Result<bool> {
-    let s = Arc::clone(shared);
-    let dir = shared
-        .paths
-        .csi_global_dir(&spec.driver, &spec.volume_handle);
-    let staging = shared
-        .paths
-        .csi_staging_path(&spec.driver, &spec.volume_handle);
-    blocking(move || {
-        let journaled = VolData::load(&dir)?.is_some_and(|j| j.stage_mounted);
-        Ok(journaled && !s.snapshot_mounts()?.is_mount_point(&staging))
+        // The root of a mounted stage, for every later observation (an
+        // unreadable one stays unknown: staged publishes then hold).
+        let root = mounted.then(|| observe::capture(&staging).ok()).flatten();
+        fsops::set_stage_complete(&dir, mounted)?;
+        Ok((mounted, root))
     })
     .await
 }
@@ -2417,6 +2679,21 @@ fn forget_live(st: &mut State, key: &UniqueVolumeName, pod: &PodUid, dir: &str) 
     }
 }
 
+/// A confirmed-lost target whose pod's runtime use is unknown: held (its
+/// first setup's ownership walk cannot be decided).
+#[cold]
+#[inline(never)]
+fn lost_held(target: &Path) -> Error {
+    Error::new(
+        ErrorKind::NotPublished,
+        format!(
+            "{} was lost and the pod's runtime use is unknown: held (no publish, no ownership \
+             change)",
+            target.display()
+        ),
+    )
+}
+
 /// A legacy ambiguous publication ([`ActualPodMount::legacy`]) whose pod's
 /// runtime use is unknown: held, mount and ownership untouched.
 #[cold]
@@ -2487,7 +2764,7 @@ async fn publish_csi<B: VolumeBackend>(
     spec: &CsiVolumeSpec,
     mount: &DesiredMount,
     how: PublishHow,
-) -> Result<()> {
+) -> Result<Root> {
     let target = shared.paths.csi_publish_target(pod, &mount.dir_name);
     let dir = shared
         .paths
@@ -2502,17 +2779,9 @@ async fn publish_csi<B: VolumeBackend>(
         String::new()
     };
     let fs_group = spec.local_fs_group(mount.fs_group, how.mount_group);
-    // A republish of a live publication (recovered at startup, or
-    // `requiresRepublish`) only while its target is still mounted: the
-    // driver re-verifies it (or refuses a foreign one) and its journal stays
-    // `complete`. A target that is gone meanwhile is published afresh.
-    let mounted = how.live != Live::No && {
-        let s = Arc::clone(shared);
-        let t = target.clone();
-        blocking(move || Ok(s.snapshot_mounts()?.is_mount_point(&t))).await?
-    };
-    let live = republish_live(how.live, mounted, &target)?;
-    if !live && how.live != Live::No {
+    let settled = settle_live(shared, key, pod, mount, how.live).await?;
+    let (live, owed) = publish_decision(settled, fs_group.is_some(), &target)?;
+    if !live && matches!(settled, Live::Yes | Live::Legacy(_)) {
         forget_live(&mut shared.lock(), key, pod, &mount.dir_name);
     }
     let fresh = pending_journal(
@@ -2521,36 +2790,22 @@ async fn publish_csi<B: VolumeBackend>(
         spec,
         mount,
         staging.clone(),
-        fs_group.is_some(),
+        owed,
     );
-    let finalized = matches!(how.live, Live::Legacy(_)).then(|| VolData {
+    let finalized = matches!(settled, Live::Legacy(_)).then(|| VolData {
         state: JournalState::Complete,
         ownership_owed: false,
         ..fresh.clone()
     });
-    let journal = (!live).then_some(fresh);
-    {
-        let s = Arc::clone(shared);
-        let (pod, name) = (pod.clone(), mount.dir_name.clone());
-        let global = how.staged.then(|| {
-            shared
-                .paths
-                .csi_global_dir(&spec.driver, &spec.volume_handle)
-        });
-        blocking(move || {
-            if let Some(global) = global {
-                // Associate the pod with the stage before it can depend on it.
-                fsops::add_stage_consumer(&s.paths, &s.durable, &global, &pod)?;
-            }
-            match journal {
-                Some(journal) => {
-                    fsops::prepare_publish(&s.root, &s.paths, &s.durable, &pod, &name, &journal)
-                }
-                None => Ok(()),
-            }
-        })
-        .await?;
-    }
+    prepare_target(
+        shared,
+        pod,
+        spec,
+        mount,
+        how.staged,
+        (!live).then_some(fresh),
+    )
+    .await?;
     let group = mount.fs_group.filter(|_| how.mount_group);
     let volume_context = publish_volume_context(spec);
     let req = NodePublishVolumeRequest {
@@ -2574,6 +2829,7 @@ async fn publish_csi<B: VolumeBackend>(
             let s = scrub_csi_status(s, &spec.publish_secrets, token_val);
             csi_op_error("NodePublishVolume", s, secret_bearing)
         })?;
+    let root = capture_publication(shared, &target).await?;
     if live {
         // Content refresh only: never an ownership change of a volume in use.
         if let Some(finalized) = finalized {
@@ -2582,11 +2838,131 @@ async fn publish_csi<B: VolumeBackend>(
             // (alias, staging path, PV name), never an ownership change.
             blocking(move || finalized.store(&dir)).await?;
         }
-        return Ok(());
+        return Ok(root);
     }
-    // Local post-publish setup, then the completion record: a crash in
-    // between leaves a `pending` journal (ownership still owed) that
-    // reconstruction re-runs.
+    finish_first_setup(
+        shared,
+        spec,
+        pod,
+        mount,
+        &target,
+        dir,
+        fs_group.filter(|_| owed),
+    )
+    .await?;
+    Ok(root)
+}
+
+/// The root a target opens to right after its `NodePublishVolume`: the
+/// only one a handoff may pin (rc17 audit2 r7 R2). It must be the driver's
+/// publication (a mount point, or the driver's symlink); anything else, or
+/// an unreadable target, fails the publish (retried; nothing is handed
+/// over meanwhile).
+async fn capture_publication<B: VolumeBackend>(
+    shared: &Arc<Shared<B>>,
+    target: &Path,
+) -> Result<Root> {
+    let s = Arc::clone(shared);
+    let t = target.to_path_buf();
+    blocking(move || {
+        let fail = |why: String| {
+            Error::new(
+                ErrorKind::NotPublished,
+                format!("{} after NodePublishVolume: {why}", t.display()),
+            )
+        };
+        let mounted = s.snapshot_mounts()?.is_mount_point(&t);
+        let root = observe::capture(&t).map_err(|e| fail(e.to_string()))?;
+        if mounted || root.is_link() {
+            Ok(root)
+        } else {
+            Err(fail(
+                "neither a mount point nor the driver's symlink".to_owned(),
+            ))
+        }
+    })
+    .await
+}
+
+/// rc17 audit2 r7 R1: a live publication (recovered, `requiresRepublish`
+/// or legacy) republishes only while its target still opens to the
+/// recorded root. A confirmed loss makes it a first setup now
+/// ([`Live::Lost`]); an unreadable target holds the publish.
+async fn settle_live<B: VolumeBackend>(
+    shared: &Arc<Shared<B>>,
+    key: &UniqueVolumeName,
+    pod: &PodUid,
+    mount: &DesiredMount,
+    live: Live,
+) -> Result<Live> {
+    if !matches!(live, Live::Yes | Live::Legacy(_)) {
+        return Ok(live);
+    }
+    match observe_target(shared, key, pod, &mount.dir_name).await {
+        Seen::NotApplicable | Seen::Observed(Observed::Intact) => Ok(live),
+        Seen::Observed(Observed::Lost(why)) => {
+            mark_target_lost(&mut shared.lock(), key, pod, &mount.dir_name, None, &why);
+            Ok(Live::Lost(mount.runtime_use))
+        }
+        Seen::Observed(Observed::Unknown(why)) => Err(Error::new(
+            ErrorKind::NotPublished,
+            format!(
+                "{} cannot be observed: {why}: held (no publish, no ownership change)",
+                shared
+                    .paths
+                    .csi_publish_target(pod, &mount.dir_name)
+                    .display()
+            ),
+        )),
+    }
+}
+
+/// The durable steps before a publish's `NodePublishVolume`: the pod is
+/// credited as an owner of the stage it depends on, then the `pending`
+/// journal of a first setup is written.
+async fn prepare_target<B: VolumeBackend>(
+    shared: &Arc<Shared<B>>,
+    pod: &PodUid,
+    spec: &CsiVolumeSpec,
+    mount: &DesiredMount,
+    staged: bool,
+    journal: Option<VolData>,
+) -> Result<()> {
+    let s = Arc::clone(shared);
+    let (pod, name) = (pod.clone(), mount.dir_name.clone());
+    let global = staged.then(|| {
+        shared
+            .paths
+            .csi_global_dir(&spec.driver, &spec.volume_handle)
+    });
+    blocking(move || {
+        if let Some(global) = global {
+            // Associate the pod with the stage before it can depend on it.
+            fsops::add_stage_consumer(&s.paths, &s.durable, &global, &pod)?;
+        }
+        match journal {
+            Some(journal) => {
+                fsops::prepare_publish(&s.root, &s.paths, &s.durable, &pod, &name, &journal)
+            }
+            None => Ok(()),
+        }
+    })
+    .await
+}
+
+/// The local steps after a first setup's `NodePublishVolume`: the owed
+/// ownership walk (`fs_group`), then the completion record. A crash in
+/// between leaves a `pending` journal (ownership still owed) that
+/// reconstruction re-runs.
+async fn finish_first_setup<B: VolumeBackend>(
+    shared: &Arc<Shared<B>>,
+    spec: &CsiVolumeSpec,
+    pod: &PodUid,
+    mount: &DesiredMount,
+    target: &Path,
+    dir: PathBuf,
+    fs_group: Option<u32>,
+) -> Result<()> {
     let s = Arc::clone(shared);
     // Upstream `local`: ownership only while no other pod mounts the
     // volume. The actor serializes this volume's operations, so the set of
@@ -2598,6 +2974,7 @@ async fn publish_csi<B: VolumeBackend>(
     };
     let read_only = spec.read_only;
     let policy = mount.fs_group_change_policy;
+    let target = target.to_path_buf();
     blocking(move || {
         if let Some(gid) = fs_group {
             let walk = match &others {
@@ -3255,9 +3632,12 @@ impl<B: VolumeBackend> VolumeManager<B> {
                     let want = st.dsw.volume(key).and_then(|d| d.pods.get(pod));
                     let have = st.asw.volume(key);
                     match (want, have) {
+                        // A `requiresRepublish` refresh in flight is waited
+                        // for: its root may change under the handoff.
                         (Some(w), Some(v)) => v.publications().any(|(p, m)| {
                             p == pod
                                 && m.state == PodMountState::Published
+                                && !m.refreshing
                                 && m.dir_name == w.dir_name
                                 && (!w.spec.as_csi().is_some_and(|c| c.requires_republish)
                                     || m.applied.as_deref() == Some(w.spec.as_ref()))
@@ -3782,6 +4162,9 @@ mod expansion_tests {
                 recovered: false,
                 remount: false,
                 legacy: false,
+                root: None,
+                lost: false,
+                refreshing: false,
             },
         );
         let t = check(&st).expect("live publication");
