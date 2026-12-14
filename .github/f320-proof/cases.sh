@@ -1,0 +1,249 @@
+#!/usr/bin/env bash
+# cases.sh <side> <side-bin> <rc16-bin> <out-dir> <kubectl> <vs-crd-yaml> [<k3s-bin>]
+# F-320 (x-kubernetes-int-or-string structural rules) on release bytes, one control-plane-only
+# `rustkube server --no-agent` per phase (as root, its own --data-dir), driven with a pinned kubectl.
+# Writes `CASE <id> PASS|FAIL <detail>` to <out>/cases.txt. Case families (the verdict job reads the suffix):
+#   vs_*                  (case 1) upstream external-snapshotter v8.7.0 VolumeSnapshot CRD on <side-bin>: apply,
+#                         Established, status.restoreSize via /status as int and as "1Gi", a boolean refused
+#   upgrade_<shape>_compat (case 2) rc16 bytes create a CRD per shape rc17 now refuses (+ one CR), stop cleanly,
+#                         restart <side-bin> over the SAME data dir: readyz, CRD listed + Established + in
+#                         discovery, CR get / list / watch (event from an update) / update. NEG runs rc16->rc16
+#                         (control); only the POS row tests the upgrade
+#   newcrd_<shape>_refused after that restart, a NEW CRD of the same shape is refused (422) by <side-bin>: shows
+#                         the shape really is one the side's compiler refuses (NEG/rc16 accepts it)
+#   k3s_*                 (case 3) K3s v1.37.3 (sqlite) with the VolumeSnapshot CRD + snapshots, `migrate
+#                         import-snapshot` with <side-bin>, start <side-bin>, restoreSize kept
+#   *_info                reported only
+# Redirects stay the runner user's files on purpose (results are uploaded without sudo):
+# shellcheck disable=SC2024
+set -uo pipefail
+SIDE=$1; BIN=$2; B16=$3; O=$4; K=$5; VSYAML=$6; K3S=${7:-}
+mkdir -p "$O"; : >"$O/cases.txt"
+log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/f320.log"; }
+case_line() { echo "CASE $1 $2 ${*:3}" | tee -a "$O/cases.txt"; }
+PORT=6543
+W=${RUNNER_TEMP:?}/f320; sudo rm -rf "${W:?}"; mkdir -p "$W"
+DIR=""   # data dir of the running server (k() reads its admin.kubeconfig)
+k() { sudo "$K" --kubeconfig "$DIR/admin.kubeconfig" --request-timeout=20s "$@"; }
+
+start_srv() { # <bin> <data-dir> <log-name>
+  DIR=$2; sudo mkdir -p "$DIR"
+  sudo bash -c 'echo $$ >"$1"; shift; exec "$@"' _ "$W/pid" "$1" server --no-agent --data-dir "$2" \
+    --bind-addr "127.0.0.1:$PORT" --disable coredns,metrics-api,csi --no-metrics >>"$O/$3.log" 2>&1 &
+  local i
+  for i in $(seq 1 180); do
+    sleep 1
+    if sudo test -s "$DIR/admin.kubeconfig" && [ "$(k get --raw=/readyz 2>/dev/null)" = ok ]; then
+      log "server up ($3, ${i}s)"; return 0
+    fi
+    sudo kill -0 "$(cat "$W/pid" 2>/dev/null)" 2>/dev/null || { log "server exited ($3)"; tail -20 "$O/$3.log"; return 1; }
+  done
+  log "server not ready after 180s ($3)"; tail -20 "$O/$3.log"; stop_srv; return 1
+}
+stop_srv() { # clean stop: SIGTERM, wait for exit (the next start reopens the same store)
+  local pid i; pid=$(cat "$W/pid" 2>/dev/null) || return 0
+  sudo kill -TERM "$pid" 2>/dev/null || return 0
+  for i in $(seq 1 90); do sudo kill -0 "$pid" 2>/dev/null || { log "server stopped cleanly (${i}s)"; rm -f "${W:?}/pid"; return 0; }; sleep 1; done
+  log "server ignored SIGTERM for 90s: SIGKILL (unclean)"; sudo kill -KILL "$pid"; sleep 2; rm -f "${W:?}/pid"; return 1
+}
+established() { # <crd-name> -> 0 when Established=True
+  [ "$(k get crd "$1" -o 'jsonpath={.status.conditions[?(@.type=="Established")].status}' 2>/dev/null)" = True ]
+}
+wait_established() { local i; for i in $(seq 1 30); do established "$1" && return 0; sleep 1; done; return 1; }
+
+log "side=$SIDE bin=$(sha256sum "$BIN" | cut -c1-16) rc16=$(sha256sum "$B16" | cut -c1-16) kubectl=$("$K" version --client -o json | grep -m1 gitVersion)"
+
+# ---------------------------------------------------------------- case 1: upstream VolumeSnapshot CRD
+VSCRD=volumesnapshots.snapshot.storage.k8s.io
+SNAP='{"apiVersion":"snapshot.storage.k8s.io/v1","kind":"VolumeSnapshot","metadata":{"name":"snap-1","namespace":"default"},"spec":{"source":{"persistentVolumeClaimName":"data-0"}}}'
+restore_case() { # <id> <json-value> <expected-stored-jsonpath-output>
+  local out got
+  if ! out=$(k patch volumesnapshot snap-1 -n default --subresource=status --type=merge -p "{\"status\":{\"readyToUse\":true,\"restoreSize\":$2}}" 2>&1); then
+    case_line "$1" FAIL "status patch restoreSize=$2 refused: $(echo "$out" | tr '\n' ' ' | cut -c1-220)"; return; fi
+  got=$(k get volumesnapshot snap-1 -n default -o json 2>&1 | jq -c '.status.restoreSize' 2>&1)
+  if [ "$got" = "$3" ]; then case_line "$1" PASS "restoreSize=$2 accepted via /status, stored $got"
+  else case_line "$1" FAIL "restoreSize=$2 accepted but stored $got (want $3)"; fi
+}
+log "[case 1] VolumeSnapshot CRD on side bytes"
+if start_srv "$BIN" "$W/c1" c1-server; then
+  out=$(k apply -f "$VSYAML" 2>&1); rc=$?
+  echo "$out" >"$O/c1-apply.txt"
+  if [ $rc -eq 0 ] && wait_established "$VSCRD"; then
+    case_line vs_crd_apply PASS "kubectl apply of upstream v8.7.0 VolumeSnapshot CRD: Established"
+    echo "$SNAP" | k create -f - >"$O/c1-create.txt" 2>&1 \
+      || case_line vs_snapshot_create_info FAIL "$(tr '\n' ' ' <"$O/c1-create.txt" | cut -c1-200)"
+    restore_case vs_restore_int 1073741824 1073741824
+    restore_case vs_restore_string '"1Gi"' '"1Gi"'
+    if ! out=$(k patch volumesnapshot snap-1 -n default --subresource=status --type=merge -p '{"status":{"restoreSize":true}}' 2>&1) && echo "$out" | grep -qiE 'invalid|unprocessable'; then
+      case_line vs_restore_bool_refused PASS "restoreSize=true refused: $(echo "$out" | tr '\n' ' ' | cut -c1-160)"
+    else case_line vs_restore_bool_refused FAIL "restoreSize=true not refused as invalid: $(echo "$out" | tr '\n' ' ' | cut -c1-160)"; fi
+  else
+    d="apply rc=$rc: $(echo "$out" | tr '\n' ' ' | cut -c1-260)"
+    [ $rc -eq 0 ] && d="applied but not Established in 30s"
+    case_line vs_crd_apply FAIL "$d"
+    for c in vs_restore_int vs_restore_string vs_restore_bool_refused; do case_line "$c" FAIL "no VolumeSnapshot CRD (apply failed)"; done
+  fi
+  stop_srv || true
+else
+  for c in vs_crd_apply vs_restore_int vs_restore_string vs_restore_bool_refused; do case_line "$c" FAIL "side server did not boot on a fresh data dir"; done
+fi
+
+# ---------------------------------------------------------------- case 2: upgrade compat rc16 -> side
+# Shapes rc16 accepts and rc17 (t3/rc17-crd-int-or-string, rk-schema compile.rs) refuses; spec.p is the
+# property. plainios (plain int-or-string, accepted by both) is the guard.
+declare -A SHAPE=(
+  [revarms]='{"x-kubernetes-int-or-string":true,"anyOf":[{"type":"string"},{"type":"integer"}]}'
+  [descarm]='{"x-kubernetes-int-or-string":true,"anyOf":[{"type":"integer","description":"an annotated arm"},{"type":"string"}]}'
+  [titlearm]='{"x-kubernetes-int-or-string":true,"anyOf":[{"type":"integer"},{"type":"string","title":"t"}]}'
+  [allofsecond]='{"x-kubernetes-int-or-string":true,"allOf":[{"minimum":1},{"anyOf":[{"type":"integer"},{"type":"string"}]}]}'
+  [allofrev]='{"x-kubernetes-int-or-string":true,"allOf":[{"anyOf":[{"type":"string"},{"type":"integer"}]}]}'
+  [iospreserve]='{"x-kubernetes-int-or-string":true,"x-kubernetes-preserve-unknown-fields":true}'
+  [plainios]='{"x-kubernetes-int-or-string":true}'
+)
+SHAPES=(revarms descarm titlearm allofsecond allofrev iospreserve plainios)
+crd_json() { # <plural> <kind> <prop-json>
+  cat <<EOF
+{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition","metadata":{"name":"$1.f320.example.com"},
+ "spec":{"group":"f320.example.com","scope":"Namespaced","names":{"plural":"$1","singular":"$1","kind":"$2","listKind":"$2List"},
+  "versions":[{"name":"v1","served":true,"storage":true,"schema":{"openAPIV3Schema":{"type":"object","properties":{
+   "spec":{"type":"object","properties":{"p":$3}}}}}}]}}
+EOF
+}
+kind_of() { echo "F320${1^}"; }
+log "[case 2] upgrade compat: rc16 creates, $SIDE bytes restart over the same data dir"
+declare -A CREATED=()
+if start_srv "$B16" "$W/c2" c2-rc16; then
+  for s in "${SHAPES[@]}"; do
+    pl="f320${s}s"; kd=$(kind_of "$s")
+    if crd_json "$pl" "$kd" "${SHAPE[$s]}" | k create -f - >"$O/c2-crd-$s.txt" 2>&1 && wait_established "$pl.f320.example.com" \
+      && printf '{"apiVersion":"f320.example.com/v1","kind":"%s","metadata":{"name":"x","namespace":"default"},"spec":{"p":5}}' "$kd" \
+        | k create -f - >>"$O/c2-crd-$s.txt" 2>&1; then
+      CREATED[$s]=1; log "rc16 created CRD + CR for $s"
+    else
+      log "rc16 refused shape $s: $(tr '\n' ' ' <"$O/c2-crd-$s.txt" | cut -c1-200)"
+    fi
+  done
+  k get crd -o name >"$O/c2-crds-before.txt" 2>&1
+  stop_srv; clean=$?
+  [ $clean -eq 0 ] || log "rc16 stop was not clean"
+  if start_srv "$BIN" "$W/c2" c2-side; then
+    booted=1; case_line upgrade_boot_compat PASS "$SIDE bytes booted (readyz ok) over the rc16 data dir with ${#CREATED[@]} int-or-string CRDs"
+  else
+    booted=0; case_line upgrade_boot_compat FAIL "$SIDE bytes did not boot over the rc16 data dir: $(tail -3 "$O/c2-side.log" | tr '\n' ' ' | cut -c1-300)"
+  fi
+  [ $booted = 1 ] && { k get crd -o name >"$O/c2-crds-after.txt" 2>&1; k api-resources --api-group=f320.example.com --no-headers >"$O/c2-discovery.txt" 2>&1; }
+  for s in "${SHAPES[@]}"; do
+    id=upgrade_${s}_compat; pl="f320${s}s"; crd=$pl.f320.example.com
+    if [ -z "${CREATED[$s]:-}" ]; then case_line "$id" FAIL "rc16 refused to create this shape (setup; see c2-crd-$s.txt)"; continue; fi
+    if [ $booted = 0 ]; then case_line "$id" FAIL "server did not boot"; continue; fi
+    why=""
+    k get crd "$crd" >/dev/null 2>&1 || why="CRD not listed"
+    [ -n "$why" ] || established "$crd" || why="CRD not Established: $(k get crd "$crd" -o 'jsonpath={.status.conditions}' 2>&1 | cut -c1-200)"
+    [ -n "$why" ] || grep -qw "$pl" "$O/c2-discovery.txt" || why="not in discovery"
+    [ -n "$why" ] || k get "$pl" x -n default -o json >"$O/c2-get-$s.json" 2>&1 || why="CR get: $(tr '\n' ' ' <"$O/c2-get-$s.json" | cut -c1-160)"
+    [ -n "$why" ] || [ "$(jq -c .spec.p "$O/c2-get-$s.json")" = 5 ] || why="CR spec.p changed: $(jq -c .spec.p "$O/c2-get-$s.json")"
+    [ -n "$why" ] || [ "$(k get "$pl" -n default -o json 2>/dev/null | jq '.items | length')" = 1 ] || why="CR list did not return 1 item"
+    if [ -z "$why" ]; then
+      wf=$O/c2-watch-$s.txt; : >"$wf"
+      sudo timeout 60 "$K" --kubeconfig "$DIR/admin.kubeconfig" get "$pl" x -n default -w --watch-only --output-watch-events -o json >"$wf" 2>&1 &
+      wp=$!; sleep 3
+      if jq '.spec.p = 7' "$O/c2-get-$s.json" | k replace -f - >"$O/c2-update-$s.txt" 2>&1; then
+        for _ in $(seq 1 20); do grep -qE '"type": *"MODIFIED"' "$wf" && break; sleep 1; done
+        grep -qE '"type": *"MODIFIED"' "$wf" || why="watch saw no MODIFIED event within 20s of the update"
+        [ -n "$why" ] || [ "$(k get "$pl" x -n default -o 'jsonpath={.spec.p}' 2>/dev/null)" = 7 ] || why="update not visible on get"
+      else
+        why="CR update (replace) refused: $(tr '\n' ' ' <"$O/c2-update-$s.txt" | cut -c1-200)"
+      fi
+      sudo kill "$wp" 2>/dev/null; kill "$wp" 2>/dev/null; wait "$wp" 2>/dev/null
+    fi
+    if [ -z "$why" ]; then
+      case_line "$id" PASS "rc16 CRD+CR kept on $SIDE: listed, Established, discovered, get/list/watch(MODIFIED)/update ok"
+      # A new CR of the kept CRD (reported only).
+      if printf '{"apiVersion":"f320.example.com/v1","kind":"%s","metadata":{"name":"y","namespace":"default"},"spec":{"p":"abc"}}' "$(kind_of "$s")" \
+        | k create -f - >"$O/c2-newcr-$s.txt" 2>&1; then case_line "upgrade_${s}_newcr_info" PASS "new CR (p=\"abc\") created"
+      else case_line "upgrade_${s}_newcr_info" FAIL "new CR refused: $(tr '\n' ' ' <"$O/c2-newcr-$s.txt" | cut -c1-160)"; fi
+    else
+      case_line "$id" FAIL "$why"
+    fi
+  done
+  # A fresh CRD of each refused shape on the side bytes (plainios is accepted by both: skipped).
+  for s in "${SHAPES[@]}"; do
+    [ "$s" = plainios ] && continue
+    id=newcrd_${s}_refused
+    if [ $booted = 0 ]; then case_line "$id" FAIL "server did not boot"; continue; fi
+    out=$(crd_json "f320new${s}s" "F320New${s^}" "${SHAPE[$s]}" | k create -f - 2>&1); rc=$?
+    if [ $rc -ne 0 ] && echo "$out" | grep -qiE 'invalid|unprocessable|422'; then
+      case_line "$id" PASS "new CRD refused: $(echo "$out" | tr '\n' ' ' | cut -c1-200)"
+    else
+      case_line "$id" FAIL "new CRD not refused (rc=$rc): $(echo "$out" | tr '\n' ' ' | cut -c1-160)"
+    fi
+  done
+  [ $booted = 1 ] && stop_srv
+else
+  case_line upgrade_boot_compat FAIL "rc16 server did not boot on a fresh data dir (setup)"
+fi
+
+# ---------------------------------------------------------------- case 3: K3s sqlite import
+if [ -z "$K3S" ]; then
+  echo "NOTE case 3 (K3s import) skipped: no k3s binary" | tee -a "$O/cases.txt"
+  exit 0
+fi
+log "[case 3] K3s v1.37.3 sqlite -> migrate import-snapshot ($SIDE bytes)"
+KD=$W/k3s; KKC=$W/k3s.kubeconfig
+sudo bash -c 'echo $$ >"$1"; shift; exec "$@"' _ "$W/k3s.pid" "$K3S" server --disable-agent \
+  --disable traefik,servicelb,metrics-server,coredns,local-storage --data-dir "$KD" --https-listen-port 6444 \
+  --write-kubeconfig "$KKC" --write-kubeconfig-mode 600 >"$O/k3s.log" 2>&1 &
+kk() { sudo "$K" --kubeconfig "$KKC" --request-timeout=20s "$@"; }
+up=0; for _ in $(seq 1 180); do sudo test -s "$KKC" && [ "$(kk get --raw=/readyz 2>/dev/null)" = ok ] && { up=1; break; }; sleep 1; done
+if [ $up = 0 ]; then
+  echo "NOTE case 3 (K3s import) skipped: K3s not ready in 180s (see k3s.log)" | tee -a "$O/cases.txt"
+  sudo kill -TERM "$(cat "$W/k3s.pid")" 2>/dev/null; exit 0
+fi
+k3s_ok=1
+kk apply -f "$VSYAML" >"$O/k3s-setup.txt" 2>&1 || k3s_ok=0
+for _ in $(seq 1 30); do [ "$(kk get crd "$VSCRD" -o 'jsonpath={.status.conditions[?(@.type=="Established")].status}' 2>/dev/null)" = True ] && break; sleep 1; done
+for pair in "as-int:1073741824" 'as-string:"1Gi"'; do
+  n=${pair%%:*}; v=${pair#*:}
+  echo "$SNAP" | jq -c ".metadata.name=\"$n\"" | kk create -f - >>"$O/k3s-setup.txt" 2>&1 || k3s_ok=0
+  kk patch volumesnapshot "$n" -n default --subresource=status --type=merge -p "{\"status\":{\"restoreSize\":$v}}" >>"$O/k3s-setup.txt" 2>&1 || k3s_ok=0
+done
+# Upstream (K3s) on the rc17-refused shapes: reported only.
+for s in "${SHAPES[@]}"; do
+  [ "$s" = plainios ] && continue
+  if out=$(crd_json "f320${s}s" "$(kind_of "$s")" "${SHAPE[$s]}" | kk create -f - 2>&1); then
+    case_line "k3s_upstream_${s}_info" FAIL "K3s v1.37.3 ACCEPTED this shape"
+    kk delete crd "f320${s}s.f320.example.com" >/dev/null 2>&1
+  else case_line "k3s_upstream_${s}_info" PASS "K3s v1.37.3 refuses it too: $(echo "$out" | tr '\n' ' ' | cut -c1-140)"; fi
+done
+sleep 3   # let kine flush
+sudo kill -TERM "$(cat "$W/k3s.pid")"; for _ in $(seq 1 60); do sudo kill -0 "$(cat "$W/k3s.pid")" 2>/dev/null || break; sleep 1; done
+DB=$KD/server/db/state.db
+if [ $k3s_ok = 0 ] || ! sudo test -s "$DB"; then
+  echo "NOTE case 3 (K3s import) skipped: K3s setup failed (see k3s-setup.txt)" | tee -a "$O/cases.txt"; exit 0
+fi
+sudo "$BIN" migrate import-snapshot "$DB" --precheck -o json >"$O/k3s-precheck.json" 2>"$O/k3s-precheck.err"
+pre=$?
+sudo "$BIN" migrate import-snapshot "$DB" --data-dir "$W/c3" --skip-rejects -o json >"$O/k3s-import.json" 2>"$O/k3s-import.err"
+imp=$?
+vsrej=$(cat "$O/k3s-precheck.err" "$O/k3s-precheck.json" 2>/dev/null | grep -ci volumesnapshot)
+if [ $imp -ne 0 ]; then
+  case_line k3s_import_vs FAIL "import exit $imp: $(tail -3 "$O/k3s-import.err" | tr '\n' ' ' | cut -c1-240)"
+  case_line k3s_import_serves FAIL "nothing imported"
+  exit 0
+fi
+if start_srv "$BIN" "$W/c3" c3-side; then
+  got=$(k get volumesnapshot -n default -o json 2>/dev/null | jq -c '[.items[] | {n: .metadata.name, r: .status.restoreSize}] | sort_by(.n)')
+  want='[{"n":"as-int","r":1073741824},{"n":"as-string","r":"1Gi"}]'
+  if established "$VSCRD" && [ "$got" = "$want" ]; then
+    case_line k3s_import_vs PASS "import exit 0 (precheck exit $pre); CRD Established after start"
+    case_line k3s_import_serves PASS "both snapshots served with restoreSize int and string: $got"
+  else
+    case_line k3s_import_vs FAIL "import exit 0 (precheck exit $pre, volumesnapshot mentions in precheck $vsrej) but CRD Established=$(established "$VSCRD" && echo yes || echo no)"
+    case_line k3s_import_serves FAIL "served snapshots: ${got:-none} (want $want)"
+  fi
+  stop_srv || true
+else
+  case_line k3s_import_vs FAIL "import exit 0 but $SIDE bytes did not boot on the imported dir"
+  case_line k3s_import_serves FAIL "server did not boot"
+fi
+exit 0
