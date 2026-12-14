@@ -167,6 +167,18 @@ fn claim(name: &str, cls: &str) -> PvcObj {
     })
 }
 
+/// Mounts volume `data` into the pod's container (upstream sets up only
+/// volumes some container uses).
+fn mount_data(pod: &mut PodObj) {
+    if let Some(c) = pod.0.spec.containers.as_mut().and_then(|c| c.first_mut()) {
+        c.volume_mounts = vec![rk_api_core::VolumeMount {
+            name: "data".to_owned(),
+            mount_path: "/data".to_owned(),
+            ..rk_api_core::VolumeMount::default()
+        }];
+    }
+}
+
 fn consumer(name: &str, claim: &str) -> PodObj {
     let mut pod = sample_pod(NS, name);
     pod.0.spec.volumes = vec![Volume {
@@ -179,6 +191,7 @@ fn consumer(name: &str, claim: &str) -> PodObj {
             ..VolumeSource::default()
         },
     }];
+    mount_data(&mut pod);
     pod
 }
 
