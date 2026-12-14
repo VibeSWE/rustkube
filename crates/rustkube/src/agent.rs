@@ -4348,6 +4348,8 @@ pub fn run(args: &[String], out: &mut dyn std::io::Write, err: &mut dyn std::io:
                 }
             }
         };
+        // F336-1: the runtime shutdown bound runs from the stop request.
+        rustkube_server_single::entry::mark_stop_requested();
         if let Some(task) = control_task {
             // Drops the server (removes the socket file); an in-flight drain
             // command is cut short, its client gets EOF.
