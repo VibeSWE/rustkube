@@ -6939,6 +6939,84 @@ mod tests {
     use super::*;
     use crate::runtime::ContainerRunState;
 
+    /// Audit F349-R4-3: each container's hook budget starts when its own
+    /// kill task runs (upstream `kuberuntime_container.go:946-953`), never
+    /// at a deadline shared by the parent. A 1 s graceful kill (a hard
+    /// eviction's grace) of one running app with an immediate `preStop`:
+    /// the parent spawns the task and waits; the task first runs 2 s later,
+    /// past the old shared deadline, and still runs the hook before the
+    /// stop.
+    #[tokio::test(start_paused = true)]
+    async fn a_late_first_poll_still_runs_the_hook() {
+        use crate::fake::{FakeApiServer, FakeImages, FakeNetwork, FakeRuntime, FakeVolumes};
+        let clock: crate::clock::SharedClock = Arc::new(crate::clock::TokioClock::new(
+            SystemTime::UNIX_EPOCH + Duration::from_secs(1_700_000_000),
+        ));
+        let rt = Arc::new(FakeRuntime::new(Arc::clone(&clock)));
+        let deps = crate::Deps::<crate::fake::FakeEnv> {
+            client: Arc::new(FakeApiServer::new(Arc::clone(&clock))),
+            runtime: Arc::clone(&rt),
+            images: Arc::new(FakeImages::default()),
+            volumes: Arc::new(FakeVolumes::default()),
+            network: Arc::new(FakeNetwork::default()),
+            clock,
+        };
+        let kubelet =
+            crate::Kubelet::new(deps, crate::KubeletConfig::new("node-1")).expect("kubelet");
+        rt.script(
+            "app",
+            crate::fake::ContainerScript::default()
+                .with_exec(|_| (Duration::ZERO, 0, String::new())),
+        );
+        let _id = rt.start_container_out_of_band("uid-1", "web", "default", "app", "app:1");
+        let mut p = v1::Pod::default();
+        p.metadata.name = "web".to_owned();
+        p.metadata.namespace = "default".to_owned();
+        p.metadata.uid = "uid-1".to_owned();
+        p.spec.containers = Some(vec![v1::Container {
+            name: "app".to_owned(),
+            image: "app:1".to_owned(),
+            lifecycle: Some(Box::new(v1::Lifecycle {
+                pre_stop: Some(Box::new(v1::LifecycleHandler {
+                    exec: Some(Box::new(v1::ExecAction {
+                        command: vec!["/bin/drain".to_owned()],
+                    })),
+                    ..v1::LifecycleHandler::default()
+                })),
+                ..v1::Lifecycle::default()
+            })),
+            ..v1::Container::default()
+        }]);
+        let pod = Arc::new(crate::api::Typed(p));
+        let sh = kubelet.shared();
+        let list = sh
+            .deps
+            .runtime
+            .list_containers(Some("uid-1"))
+            .await
+            .expect("list");
+        let marks = Arc::new(KillMarks::default());
+        let mode = KillMode::Graceful {
+            grace: Duration::from_secs(1),
+            hooks: true,
+        };
+        let kill = kill_listed(sh, &pod, list, mode, "10.0.0.1", Some(&marks));
+        tokio::pin!(kill);
+        let first = std::future::poll_fn(|cx| std::task::Poll::Ready(kill.as_mut().poll(cx))).await;
+        assert!(first.is_pending(), "the parent waits on its spawned task");
+        tokio::time::advance(Duration::from_secs(2)).await;
+        assert!(kill.await, "stopped");
+        let ops = rt.op_names();
+        let exec = ops
+            .iter()
+            .position(|o| o.starts_with("exec app /bin/drain"));
+        let stop = ops.iter().position(|o| o.starts_with("stop app#0"));
+        assert!(
+            exec.is_some_and(|e| stop.is_some_and(|s| e < s)),
+            "hook lost to a late first poll of the container task: {ops:?}"
+        );
+    }
+
     /// F-289 r7 / F-303: the `Localhost` create gate refuses on `Missing`,
     /// fails (retryably) on `Unknown` instead of creating, and passes on
     /// `Applies`.
