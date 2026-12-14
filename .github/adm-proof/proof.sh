@@ -13,6 +13,7 @@
 set -Eeuo pipefail
 B=$1; SIDE=$2; O=$3; HERE=$(cd "$(dirname "$0")" && pwd)
 mkdir -p "$O"; : >"$O/cases.txt"
+exec 7>"$O/xtrace.log"; BASH_XTRACEFD=7; PS4='+ $(date -u +%T) ${LINENO}: '; set -x   # run 49199110726 still exited 1 with no ERR line
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/proof.log"; }
 case_line() { echo "CASE $1 $2 ${*:3}" | tee -a "$O/cases.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
