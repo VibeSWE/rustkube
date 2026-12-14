@@ -25,10 +25,10 @@ jobs:
       fail-fast: false
       matrix:
         sha:
-          - a968c2e07f966ed73ffd01857194a49b6dff88fd
-          - aec26555c1cecf97b67d6ec59249a07d8a781f62
-          - 7e86098bf1712d951f3040e11e12af5d230e1c54
-          - 6eef1a3ef435de62c55df54f55c83980426fff4d
+          - 9a1aba2d90d47090f428939921a4691a37002dbd
+          - 1bd6f3e8284290753882b182916f623e2576460e
+          - 9c95dca006de46bcd6319bfd0af346cc03c57506
+          - 5be3cdec75a118d3e678d209385cca115f4a2143
     steps:
       - uses: actions/checkout@v4
         with:
@@ -55,7 +55,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 6eef1a3ef435de62c55df54f55c83980426fff4d
+          ref: 5be3cdec75a118d3e678d209385cca115f4a2143
       - name: swap
         run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -79,7 +79,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 6d270c546207523799efdf99168a8edcafae5e56
+          ref: 42cb2dbbfd3d22213ffe9351664e61a1f29809c8
       - name: swap
         run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -135,7 +135,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 6eef1a3ef435de62c55df54f55c83980426fff4d
+          ref: 5be3cdec75a118d3e678d209385cca115f4a2143
       - name: swap
         run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
       - uses: dtolnay/rust-toolchain@1.85.0
@@ -151,15 +151,15 @@ jobs:
       matrix:
         include:
           - leg: A2-2 custom worker data dir not scanned
-            ref: a02e3049c02045a494bb1065868605b122f63274
+            ref: bb67a327efbc75f56ba4a09270d091e1fcd1f2b9
             test: uninstall_cni::f322_new_units_without_persistence_use_each_roles_own_unit_config
             expect: "failed: agent"
           - leg: A2-3 env-file config selector ignored
-            ref: 827438174b45de2d30c024103ed1fa0d86c3259f
+            ref: 212325cc319ee97be64d879b7d385f84c37e5451
             test: uninstall_cni::f322_new_units_without_persistence_use_each_roles_own_unit_config
             expect: "failed: server"
           - leg: M11 plugin dir handles not inherited
-            ref: 06ee929abecc3e486ae75d397d713e2564351e01
+            ref: e3de2c7d40817b20d19c8b95c436117faa96b0c5
             test: uninstall_cni::f322_del_runs_plugins_through_the_plugin_dir_handles
             expect: "CNI DEL"
     steps:
