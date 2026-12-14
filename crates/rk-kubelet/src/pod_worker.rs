@@ -58,8 +58,8 @@ use crate::error::{Error, ErrorKind, Result, err};
 use crate::events::{EventTarget, EventType, reason};
 use crate::eviction::EvictionRequest;
 use crate::lifecycle::{
-    backoff_key, container_argv, has_privileged_container, kubernetes_service_env, log_path,
-    log_rel_path, pod_grace, pod_resource_limits, pod_service_env, probe_kill_grace,
+    backoff_key, container_argv, deadline_in, has_privileged_container, kubernetes_service_env,
+    log_path, log_rel_path, pod_grace, pod_resource_limits, pod_service_env, probe_kill_grace,
     pull_backoff_key, pull_policy, resolve_env_with_service, resource_limits, security_config,
     should_restart,
 };
@@ -1184,7 +1184,7 @@ impl<E: KubeletEnv> Worker<E> {
     ) -> bool {
         let sh = Arc::clone(&self.sh);
         let wake = Arc::clone(&self.wake);
-        let mut deadline = Instant::now() + grace;
+        let mut deadline = deadline_in(grace);
         let mut kill = Box::pin(kill_pod(
             &sh,
             pod,
@@ -1195,7 +1195,7 @@ impl<E: KubeletEnv> Worker<E> {
             let notified = wake.notified();
             if let Some((g, mode)) = sh.node_shutdown.take_kill(&self.uid) {
                 self.mark_node_shutdown(g, mode);
-                let capped = Instant::now() + g;
+                let capped = deadline_in(g);
                 if capped < deadline {
                     deadline = capped;
                     kill = Box::pin(kill_pod(
@@ -3512,7 +3512,7 @@ impl<E: KubeletEnv> Worker<E> {
             &host,
             Kill {
                 stop: Stop::Graceful {
-                    deadline: Instant::now() + pod_grace(pod),
+                    deadline: deadline_in(pod_grace(pod)),
                     hooks: false,
                 },
                 ordering: None,
@@ -3590,7 +3590,7 @@ impl<E: KubeletEnv> Worker<E> {
                 &host,
                 Kill {
                     stop: Stop::Graceful {
-                        deadline: Instant::now() + grace,
+                        deadline: deadline_in(grace),
                         hooks: true,
                     },
                     ordering: None,
@@ -3932,7 +3932,7 @@ impl<E: KubeletEnv> Worker<E> {
                 let msg = format!("Container {} resize requires restart", c.name);
                 let how = Kill {
                     stop: Stop::Graceful {
-                        deadline: Instant::now() + pod_grace(pod),
+                        deadline: deadline_in(pod_grace(pod)),
                         hooks: true,
                     },
                     ordering: None,
@@ -6225,7 +6225,7 @@ async fn kill_pod<E: KubeletEnv>(
     };
     let stop = match mode {
         KillMode::Graceful { grace, hooks } => Stop::Graceful {
-            deadline: Instant::now() + grace,
+            deadline: deadline_in(grace),
             hooks,
         },
         KillMode::Forced => Stop::Forced,
