@@ -1,7 +1,8 @@
-//! F-326 r9 (D19, D21-D24): the node controller's per-Node rate-limited
-//! queue and its evidence-only fence settlement, driven through ONE spec
-//! reconcile or the running controller ([`run_node_controller_with_join`],
-//! `NodeLifecycle` health, agent join) with Tokio time paused.
+//! F-326 r9/r10 (D19, D21-D24, D28, B5): the node controller's per-Node
+//! rate-limited queue and its evidence-only fence settlement, driven
+//! through ONE spec reconcile or the running controller
+//! ([`run_node_controller_with_join`], `NodeLifecycle` health, agent join
+//! unless stated) with Tokio time paused unless stated.
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -16,6 +17,7 @@ use super::imported_pod_cidr_tests::{
 use super::*;
 use crate::node_ipam::gate_client::GateClient;
 use crate::node_ipam::{FENCE_ANNOTATION, NodeCidrPolicy, WriteOutcome};
+use crate::node_queue::RETRY_INITIAL;
 
 /// F-326 D19: a fence answered with the unchanged Node at its old
 /// resourceVersion (an elided update) proves nothing: the ambiguous write
@@ -270,7 +272,8 @@ async fn d22_other_nodes_events_never_postpone_a_retry() {
 
 /// F-326 D23: deleting a Node whose write is unsettled wakes the Node
 /// waiting for a block (it gets the only one), and the deleted Node's
-/// retries stop.
+/// retries stop. B5: once its scheduled retry saw the `404`, the deleted
+/// Node is never read again, whatever the periodic passes.
 #[tokio::test(start_paused = true)]
 async fn d23_deleting_an_unsettled_holder_wakes_the_waiter() {
     let api = seeded();
@@ -291,8 +294,17 @@ async fn d23_deleting_an_unsettled_holder_wakes_the_waiter() {
     api.delete::<Node>("", "a", None).unwrap();
     assert_eq!(assigned(&api, "b").await, block("10.244.0.0/24"));
     let tried = client.updates_of("a");
-    tokio::time::sleep(Duration::from_secs(120)).await;
+    // a's retry was due 1 s after its 504: it sees the 404.
+    tokio::time::sleep(NODE_RESYNC_PERIOD).await;
+    let read = client.gets_of("a");
+    assert!(read > 0, "a's scheduled retry read it");
+    tokio::time::sleep(NODE_RESYNC_PERIOD * 4).await;
     assert_eq!(client.updates_of("a"), tried, "a's retries stopped");
+    assert_eq!(
+        client.gets_of("a"),
+        read,
+        "a was read again after its retry saw 404, across 4 periodic passes"
+    );
     ctl.shutdown();
     within("controller stop", task).await.unwrap();
 }
@@ -341,6 +353,84 @@ async fn d24_a_failed_initial_write_is_retried_through_the_queue() {
     let a = assigned(&api, "a").await;
     assert_ne!(a, b);
     assert!(report(&api, &ipam).is_empty(), "disjoint");
+    ctl.shutdown();
+    within("controller stop", task).await.unwrap();
+}
+
+/// The controller with `cp` as its own Node and no agent join: every other
+/// Node is an abandoned former Node, cordoned.
+fn run_abandoning(
+    client: &GateClient,
+    ipam: &SharedIpam,
+    initial: oneshot::Sender<bool>,
+) -> (ShutdownController, tokio::task::JoinHandle<()>) {
+    let ctl = ShutdownController::new();
+    let task = tokio::spawn(run_node_controller_with_join(
+        client.clone(),
+        "cp".to_owned(),
+        ipam.clone(),
+        None,
+        NodeHealthOwner::NodeLifecycle,
+        Some(initial),
+        ctl.signal(),
+    ));
+    (ctl, task)
+}
+
+/// F-326 D28: an abandoned Node's cordon write fails. Another Node's
+/// write then holds the only thread past the retry deadline, and an event
+/// of the abandoned Node is read before the delay driver ran; that run
+/// fails too. The retry already scheduled still runs and the cordon lands
+/// (the Node names a range: no periodic pass would requeue it). Real time
+/// on one thread.
+#[tokio::test]
+async fn d28_an_abandoned_nodes_failed_cordon_is_retried_until_it_lands() {
+    let api = seeded();
+    let client = GateClient::new(api.clone());
+    let ipam = SharedIpam::new(policy());
+    let (tx, rx) = oneshot::channel();
+    let (ctl, task) = run_abandoning(&client, &ipam, tx);
+    assert_eq!(within("initial pass", rx).await.ok(), Some(true));
+    client.fail_updates_of("old", 2, 503);
+    client.on_update_of("old", |api| {
+        api.create(&node("slow", 3, "10.244.8.0/24", &["10.244.8.0/24"]))
+            .unwrap();
+    });
+    client.on_update_of("slow", |api| {
+        std::thread::sleep(RETRY_INITIAL + Duration::from_millis(300));
+        let mut old = api.get::<Node>("", "old").unwrap();
+        old.metadata
+            .labels
+            .get_or_insert_with(BTreeMap::new)
+            .insert("touched".to_owned(), "true".to_owned());
+        api.force_update(&old).unwrap();
+    });
+    api.create(&node("old", 2, "10.244.9.0/24", &["10.244.9.0/24"]))
+        .unwrap();
+    let cordoned = |name: &str| {
+        api.get::<Node>("", name)
+            .is_some_and(|n| n.spec.unschedulable)
+    };
+    within("slow cordoned", async {
+        while !cordoned("slow") {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await;
+    let start = tokio::time::Instant::now();
+    while !cordoned("old") && start.elapsed() < Duration::from_secs(10) {
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(
+        cordoned("old"),
+        "old uncordoned 10 s after slow; old's cordon writes: {}",
+        client.updates_of("old")
+    );
+    assert!(
+        client.updates_of("old") >= 3,
+        "{}",
+        client.updates_of("old")
+    );
     ctl.shutdown();
     within("controller stop", task).await.unwrap();
 }
