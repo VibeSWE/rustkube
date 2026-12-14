@@ -335,10 +335,10 @@ pub(crate) fn encode_san_value(
     for ip in ip_addresses {
         match ip {
             IpAddr::V4(v4) => {
-                names.extend_from_slice(&encode_tlv(TAG_CTX_IMPLICIT_7, &v4.octets()))
+                names.extend_from_slice(&encode_tlv(TAG_CTX_IMPLICIT_7, &v4.octets()));
             }
             IpAddr::V6(v6) => {
-                names.extend_from_slice(&encode_tlv(TAG_CTX_IMPLICIT_7, &v6.octets()))
+                names.extend_from_slice(&encode_tlv(TAG_CTX_IMPLICIT_7, &v6.octets()));
             }
         }
     }

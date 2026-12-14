@@ -842,16 +842,7 @@ impl ClusterCa {
         );
         let leaf_ski = compute_ski(leaf_pub);
 
-        let exts = build_leaf_extensions(
-            spec.usages,
-            spec.key_usage,
-            &leaf_ski,
-            &self.subject_key_id,
-            &spec.dns_names,
-            &spec.email_addresses,
-            &spec.ip_addresses,
-            &spec.uris,
-        );
+        let exts = build_leaf_extensions(spec, &leaf_ski, &self.subject_key_id);
         let tbs = build_tbs_certificate_with_spki(
             serial,
             &self.subject_der,
@@ -1198,16 +1189,15 @@ fn build_ca_extensions(ski: &[u8; 20]) -> Vec<u8> {
     der::encode_sequence(&seq_body)
 }
 
-fn build_leaf_extensions(
-    usages: LeafKeyUsage,
-    key_usage: KeyUsageBits,
-    leaf_ski: &[u8; 20],
-    ca_ski: &[u8],
-    dns_names: &[String],
-    email_addresses: &[String],
-    ip_addresses: &[IpAddr],
-    uris: &[String],
-) -> Vec<u8> {
+/// The extensions of the leaf `spec` (usages, key usage and SANs).
+fn build_leaf_extensions(spec: &LeafCertSpec, leaf_ski: &[u8; 20], ca_ski: &[u8]) -> Vec<u8> {
+    let (usages, key_usage) = (spec.usages, spec.key_usage);
+    let (dns_names, email_addresses, ip_addresses, uris) = (
+        &spec.dns_names,
+        &spec.email_addresses,
+        &spec.ip_addresses,
+        &spec.uris,
+    );
     let mut seq_body = Vec::new();
 
     // BasicConstraints (critical): SEQUENCE {} (cA defaults to FALSE).
