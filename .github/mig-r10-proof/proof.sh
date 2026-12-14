@@ -46,6 +46,19 @@
 #   r12d_bundle_local_apiservice_{percent_slash,nul}
 #                                              a bundled automanaged local APIService named v1.apps%2Fextra /
 #                                              v1.apps<NUL>extra -> exit 6, that key a MANDATORY reject
+# r13 (coordinator 2026-12-14, audit2 on r12a b8b2da189; bundles; each refusal = exit 3 with no data dir):
+#   r13l_rbac_group_crd_kind_role_untyped_item_exit3[_skip_rejects]  a CRD in rbac.authorization.k8s.io whose kind is
+#                                              Role (L1 listKind RkRoleList, L2 listKind RoleList) and a collection
+#                                              holding an UNTYPED item: both variants exit 3
+#   r13m_clash_second_crd_no_scope_{widgets_then_gizmos,gizmos_then_widgets}_exit3_skip_rejects  the r12b clash
+#                                              fixture with spec.scope removed from the SECOND CRD, --skip-rejects
+#   r13o_generic_list_bad_apiversion_nested_exit3[_skip_rejects]  a generic List with apiVersion v2 (O1) and with no
+#                                              apiVersion (O2), items [[ConfigMap]]: both exit 3
+#   r13n_crd_acceptednames_listkind_list_raw_list_imported  (counted POSITIVE) CRD baskets.example.com, spec listKind
+#                                              BasketCollection, status.acceptedNames.listKind "List", plus a raw
+#                                              example.com/v1 List holding a typed Basket demo/c: exit 0, the report
+#                                              names .../example.com/baskets/demo/c, no reject, and a throwaway server on
+#                                              the imported dir serves baskets demo/c with the SAME uid
 # (d) the offline snapshot dir swapped during the read: NOT run here (no reliable timing window from outside the
 #     process); the worker's deterministic test covers it (NOTE line).
 # Exit 0 once cases are written (FAIL lines are the verdict), 4 on a setup failure.
@@ -61,8 +74,8 @@ log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/proof.log"; }
 case_line() { echo "CASE $1 $2 ${*:3}" | tee -a "$O/cases.txt"; }
 note() { echo "NOTE $*" | tee -a "$O/cases.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
-K3S_PID=
-cleanup() { rc=$?; [ -n "$K3S_PID" ] && kill "$K3S_PID" 2>/dev/null; wait 2>/dev/null; exit $rc; }
+K3S_PID=; N_PID=
+cleanup() { rc=$?; set +e; [ -n "$K3S_PID" ] && kill "$K3S_PID" 2>/dev/null; [ -n "$N_PID" ] && kill "$N_PID" 2>/dev/null; wait 2>/dev/null; exit $rc; }
 trap cleanup EXIT
 kc() { "$K3S" kubectl --kubeconfig "$K3S_KC" --request-timeout=30s "$@"; }
 lastjson() { python3 -I -c 'import json, sys
@@ -264,6 +277,79 @@ print("yes" if any(x.get("mandatory") is True and x.get("key", "").startswith(sy
   if [ "$IRC" = 6 ] && [ "$nulrej" = yes ] && [ "$ISAME" = yes ] && [ "$ICREATED" = no ]; then case_line "r12d_bundle_local_apiservice_nul$sfx" PASS "$why"; else case_line "r12d_bundle_local_apiservice_nul$sfx" FAIL "$why"; fi
 done
 
+# r13 (coordinator 2026-12-14, audit2 on r12a): (L) rbac-group CRD with kind Role + untyped item, (M) clash with no scope on
+# the second CRD, (O) generic List with a bad/absent apiVersion and nested items: each exit 3, no target
+log "[r13] bundles"
+python3 -I - "$W/b" <<'PY'
+import copy, json, os, sys
+d = sys.argv[1]
+ts = "2026-01-02T03:04:05Z"
+ns = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "demo", "uid": "d0000000-0000-4000-8000-000000000001",
+      "resourceVersion": "10", "creationTimestamp": ts}, "spec": {"finalizers": ["kubernetes"]}, "status": {"phase": "Active"}}
+def crd(group, plural, kind, list_kind, rv, accepted_list_kind=None, scope="Namespaced"):
+    names = {"plural": plural, "singular": plural[:-1], "kind": kind, "listKind": list_kind}
+    acc = dict(names)
+    if accepted_list_kind is not None:
+        acc["listKind"] = accepted_list_kind
+    spec = {"group": group, "names": names, "versions": [{"name": "v1", "served": True, "storage": True,
+            "schema": {"openAPIV3Schema": {"type": "object", "x-kubernetes-preserve-unknown-fields": True}}}]}
+    if scope is not None:
+        spec["scope"] = scope
+    return {"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+            "metadata": {"name": plural + "." + group, "uid": f"c9100000-0000-4000-8000-0000000000{rv}", "resourceVersion": rv,
+                         "creationTimestamp": ts, "generation": 1},
+            "spec": spec,
+            "status": {"acceptedNames": acc, "storedVersions": ["v1"],
+                       "conditions": [{"type": "Established", "status": "True", "lastTransitionTime": ts,
+                                       "reason": "InitialNamesAccepted", "message": "the initial names have been accepted"}]}}
+def meta(name, rv, uid):
+    return {"name": name, "namespace": "demo", "uid": uid, "resourceVersion": rv, "creationTimestamp": ts, "generation": 1}
+cm = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "r13-stray", "namespace": "demo", "uid": "cb100000-0000-4000-8000-000000000001",
+      "resourceVersion": "90", "creationTimestamp": ts}, "data": {"k": "v"}}
+unrelated = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "r13-unrelated", "namespace": "demo", "uid": "cb100000-0000-4000-8000-000000000002",
+             "resourceVersion": "91", "creationTimestamp": ts}, "data": {"k": "v"}}
+untyped = {"metadata": meta("r1", "84", "ca100000-0000-4000-8000-000000000084"), "rules": []}
+def coll(api, kind, items, rv="85"):
+    o = {"kind": kind, "metadata": {"resourceVersion": rv}, "items": items}
+    if api is not None:
+        o = {"apiVersion": api, **o}
+    return o
+widgets = crd("r13.example.com", "widgets", "Widget", "WidgetList", "81")
+gizmos = crd("r13.example.com", "gizmos", "Widget", "GizmoList", "82")
+noscope = lambda c: (lambda x: (x["spec"].pop("scope"), x)[1])(copy.deepcopy(c))
+gcr = {"apiVersion": "r13.example.com/v1", "kind": "Widget", "metadata": meta("w1", "86", "ca100000-0000-4000-8000-000000000086"), "spec": {"size": "w1"}}
+basket = {"apiVersion": "example.com/v1", "kind": "Basket", "metadata": meta("c", "88", "cd000000-0000-4000-8000-0000000000c1"), "spec": {"size": "c"}}
+bundles = {
+    "r13l-1": [ns, crd("rbac.authorization.k8s.io", "rkroles", "Role", "RkRoleList", "71"), coll("rbac.authorization.k8s.io/v1", "RkRoleList", [untyped]), unrelated],
+    "r13l-2": [ns, crd("rbac.authorization.k8s.io", "rkroles", "Role", "RoleList", "72"), coll("rbac.authorization.k8s.io/v1", "RoleList", [untyped]), unrelated],
+    "r13m-widgets-then-gizmos": [ns, widgets, noscope(gizmos), coll("r13.example.com/v1", "GizmoList", [gcr]), unrelated],
+    "r13m-gizmos-then-widgets": [ns, gizmos, noscope(widgets), coll("r13.example.com/v1", "GizmoList", [gcr]), unrelated],
+    "r13o-1": [ns, coll("v2", "List", [[cm]]), unrelated],
+    "r13o-2": [ns, coll(None, "List", [[cm]]), unrelated],
+    "r13n": [ns, crd("example.com", "baskets", "Basket", "BasketCollection", "73", accepted_list_kind="List"), coll("example.com/v1", "List", [basket])],
+}
+for n, docs in bundles.items():
+    with open(os.path.join(d, n + ".json"), "w") as f:
+        f.write("\n".join(json.dumps(x) for x in docs))
+PY
+# sub3 <tag> <what>: one exit-3 sub-check after imp -> "PASS|FAIL <what>: ..."
+sub3() { local v=FAIL; [ "$IRC" = 3 ] && [ "$ISAME" = yes ] && [ "$ICREATED" = no ] && v=PASS
+  echo "$v $1: rc=$IRC (want 3), source unchanged $ISAME, data dir created $ICREATED, rejects ${IREJ:0:160}, error $(emsg)"; }
+verdict3() { local c=$1 v=PASS p w=""; shift; for p in "$@"; do [ "${p%% *}" = PASS ] || v=FAIL; w+="${p#* } | "; done; case_line "$c" "$v" "$w"; }
+for m in plain skip-rejects; do
+  extra=(); sfx=; [ "$m" = skip-rejects ] && { extra=(--skip-rejects); sfx=_skip_rejects; }
+  imp "r13l-1-$m" "$W/b/r13l-1.json" - --format bundle "${extra[@]}"; L1=$(sub3 "L1 rkroles.rbac (kind Role, listKind RkRoleList) + RkRoleList with an untyped item ($m)")
+  imp "r13l-2-$m" "$W/b/r13l-2.json" - --format bundle "${extra[@]}"; L2=$(sub3 "L2 rkroles.rbac (kind Role, listKind RoleList) + RoleList with an untyped item ($m)")
+  verdict3 "r13l_rbac_group_crd_kind_role_untyped_item_exit3$sfx" "$L1" "$L2"
+  imp "r13o-1-$m" "$W/b/r13o-1.json" - --format bundle "${extra[@]}"; O1=$(sub3 "O1 List apiVersion v2, items [[ConfigMap]] ($m)")
+  imp "r13o-2-$m" "$W/b/r13o-2.json" - --format bundle "${extra[@]}"; O2=$(sub3 "O2 List without apiVersion, items [[ConfigMap]] ($m)")
+  verdict3 "r13o_generic_list_bad_apiversion_nested_exit3$sfx" "$O1" "$O2"
+done
+for o in widgets-then-gizmos gizmos-then-widgets; do
+  imp "r13m-$o" "$W/b/r13m-$o.json" - --format bundle --skip-rejects
+  want3 "r13m_clash_second_crd_no_scope_${o//-/_}_exit3_skip_rejects" "r12b clash fixture ($o), spec.scope removed from the second CRD, + GizmoList CR + unrelated ConfigMap (--skip-rejects)"
+done
+
 log "[c] install K3s $K3S_VERSION and etcdctl $ETCD_VERSION (sha256-checked)"
 U=https://github.com/k3s-io/k3s/releases/download/${K3S_VERSION/+/%2B}
 curl -fsSLo "$W/k3s" "$U/k3s"; curl -fsSLo "$W/sha256sum-amd64.txt" "$U/sha256sum-amd64.txt"
@@ -376,6 +462,21 @@ d = json.loads(sys.argv[1]); r = d.get("rejects") or (d.get("error") or {}).get(
 print("yes" if any(x.get("mandatory") is True and x.get("key", "").startswith(sys.argv[2] + "/v1.apps") and "extra" in x.get("key", "") for x in r) else "no")' "$IJ" "$AS" 2>/dev/null || echo "?")
 why="APIService key+value named v1.apps<NUL>extra (--skip-rejects): rc=$IRC, mandatory reject of that key: $nulrej, source unchanged: $ISAME, data dir created: $ICREATED; rejects: ${IREJ:0:400}; error: $(emsg)"
 if [ "$IRC" = 6 ] && [ "$nulrej" = yes ] && [ "$ISAME" = yes ] && [ "$ICREATED" = no ]; then case_line r11c_apiservice_key_nul PASS "$why"; else case_line r11c_apiservice_key_nul FAIL "$why"; fi
+# r13 (N), counted positive: raw example.com/v1 List of a typed Basket, CRD acceptedNames.listKind "List": imported at the right
+# key with the same uid (read back from a throwaway server on the imported data dir; K3s's kubectl)
+imp r13n "$W/b/r13n.json" - --format bundle
+nk=$(python3 -I -c 'import json, sys; print("yes" if "/example.com/baskets/demo/c" in json.dumps(json.loads(sys.argv[1])) else "no")' "$IJ" 2>/dev/null || echo "?")
+nuid=""; nsrv="not started"
+if [ "$IRC" = 0 ] && [ "$ICREATED" = yes ]; then
+  "$B/rustkube" server --data-dir "$W/dd-r13n" --bind-addr 127.0.0.1:16449 --disable-agent >"$O/r13n-server.log" 2>&1 & N_PID=$!
+  NKC=$W/dd-r13n/admin.kubeconfig; nsrv="no readyz"
+  for _ in $(seq 1 120); do [ -s "$NKC" ] && "$K3S" kubectl --kubeconfig "$NKC" --request-timeout=5s get --raw /readyz >/dev/null 2>&1 && { nsrv=ready; break; }; sleep 1; done
+  for _ in $(seq 1 60); do nuid=$("$K3S" kubectl --kubeconfig "$NKC" --request-timeout=5s get baskets.example.com c -n demo -o 'jsonpath={.metadata.uid}' 2>/dev/null) && [ -n "$nuid" ] && break; sleep 1; done
+  kill "$N_PID" 2>/dev/null; for _ in $(seq 1 30); do kill -0 "$N_PID" 2>/dev/null || break; sleep 1; done; kill -9 "$N_PID" 2>/dev/null; wait "$N_PID" 2>/dev/null; N_PID=
+fi
+why="CRD baskets.example.com (spec listKind BasketCollection, acceptedNames.listKind List) + raw example.com/v1 List holding Basket demo/c: rc=$IRC (want 0), data dir created $ICREATED, report names .../example.com/baskets/demo/c: $nk, rejects ${IREJ:0:200}; throwaway server: $nsrv, served uid '${nuid:-none}' (want cd000000-0000-4000-8000-0000000000c1); error $(emsg)"
+if [ "$IRC" = 0 ] && [ "$ICREATED" = yes ] && [ "$nk" = yes ] && [ "$IREJ" = none ] && [ "$nuid" = cd000000-0000-4000-8000-0000000000c1 ]; then case_line r13n_crd_acceptednames_listkind_list_raw_list_imported PASS "$why"
+else case_line r13n_crd_acceptednames_listkind_list_raw_list_imported FAIL "$why"; fi
 note "(d) offline snapshot dir swapped during the read: not run (no reliable outside timing window); covered by the worker's deterministic test"
 log "cases: $(grep -c ' PASS ' "$O/cases.txt" || true) PASS, $(grep -c ' FAIL ' "$O/cases.txt" || true) FAIL"
 exit 0
