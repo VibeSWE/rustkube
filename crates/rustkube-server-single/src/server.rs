@@ -1731,7 +1731,7 @@ where
                     config.pod_cidr,
                     config.node_name
                 ));
-                let _teardown = Box::pin(addons.stop()).await;
+                let _teardown = Box::pin(addons.stop_failed_start(owns_runtime)).await;
                 cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store)
                     .await;
                 return Err(e);
@@ -1743,7 +1743,7 @@ where
                     Ok(true) => None,
                     Ok(false) => local_pod_cidr,
                     Err(e) => {
-                        let _teardown = Box::pin(addons.stop()).await;
+                        let _teardown = Box::pin(addons.stop_failed_start(owns_runtime)).await;
                         cleanup_bg_and_listeners(
                             bg_shutdown,
                             bg_tasks,
@@ -1777,7 +1777,7 @@ where
                             log::quote_value(&e.to_string())
                         ),
                     );
-                    let _teardown = Box::pin(addons.stop()).await;
+                    let _teardown = Box::pin(addons.stop_failed_start(owns_runtime)).await;
                     cleanup_bg_and_listeners(
                         bg_shutdown,
                         bg_tasks,
@@ -1809,7 +1809,7 @@ where
                 );
                 kubelet_endpoint.shutdown().await;
                 let _stopped = kubelet.stop(owns_runtime).await;
-                let _teardown = Box::pin(addons.stop()).await;
+                let _teardown = Box::pin(addons.stop_failed_start(owns_runtime)).await;
                 cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store)
                     .await;
                 return Err(e);
@@ -1847,7 +1847,7 @@ where
                 );
                 kubelet_endpoint.shutdown().await;
                 let _stopped = kubelet.stop(owns_runtime).await;
-                let _teardown = Box::pin(addons.stop()).await;
+                let _teardown = Box::pin(addons.stop_failed_start(owns_runtime)).await;
                 cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store)
                     .await;
                 return Err(e);
@@ -1880,7 +1880,7 @@ where
         if let Some(k) = kubelet {
             let _stopped = k.stop(owns_runtime).await;
         }
-        let _teardown = Box::pin(addons.stop()).await;
+        let _teardown = Box::pin(addons.stop_failed_start(owns_runtime)).await;
         cleanup_bg_and_listeners(bg_shutdown, bg_tasks, api_https, metrics_https, store).await;
         return Err(e);
     }
@@ -2230,9 +2230,14 @@ where
             None => Ok(()),
         };
 
-        // 3. Stop the add-ons (controller manager; rk-proxy + removal of its
-        //    owned nftables table), then scheduler and in-process controllers.
-        let addons_stopped = Box::pin(core::mem::take(&mut self.addons).stop()).await;
+        // 3. Stop the add-ons (controller manager, rk-proxy), then scheduler
+        //    and in-process controllers. RC16FC-07: rk-proxy's owned
+        //    nftables table is removed only when the pods go too
+        //    (`--stop-runtime-on-exit`, a dead anchor, a node shutdown); a
+        //    default stop leaves it serving the pods the detached runtime
+        //    keeps running, for the next start to re-adopt.
+        let on_stop = crate::addons::ProxyTableOnStop::for_stop(self.owns_runtime);
+        let addons_stopped = Box::pin(core::mem::take(&mut self.addons).stop(on_stop)).await;
         self.bg_shutdown.shutdown();
         for task in self.bg_tasks {
             let _joined = task.await;
