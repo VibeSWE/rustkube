@@ -86,6 +86,7 @@ use std::path::Path;
 
 pub mod agent;
 pub mod features;
+pub mod hostroles;
 pub mod json;
 pub mod migrate;
 pub mod multicall;
