@@ -1,0 +1,84 @@
+# Temporary verification branch. Only the 19 source-equivalent slices are candidates.
+name: MQ RC17 WAL recovery
+on:
+  push:
+    branches: [t3/mq-rc17-wal-r7]
+permissions:
+  contents: read
+env:
+  CANDIDATE: c25294b2f3b29d00bfb48ee086d1ccb9a5efb050
+  BASE: 1105fe6bed5c16ce646c85d66894370b71ab6f67
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "3"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_INCREMENTAL: "0"
+jobs:
+  gate:
+    name: ${{ matrix.part }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 155
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [workspace, lint, slices, storage, server]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.CANDIDATE }}
+          fetch-depth: 0
+      - name: Verify revision and tree
+        run: |
+          test "$(git rev-parse HEAD)" = "$CANDIDATE"
+          test "$(git rev-parse 'HEAD^{tree}')" = dae689a7001fbfb6b9b83cb1a4e97f9f4ece6705
+          test "$(git rev-list --count "$BASE..HEAD")" = 19
+          git diff --check "$BASE" HEAD
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: clippy, rustfmt
+      - name: Protobuf compiler
+        run: |
+          if ! command -v protoc; then
+            sudo apt-get update -qq
+            sudo apt-get install -y protobuf-compiler
+          fi
+      - uses: taiki-e/install-action@v2
+        if: matrix.part == 'storage' || matrix.part == 'server'
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: Workspace all targets
+        if: matrix.part == 'workspace'
+        run: cargo check --workspace --all-targets --locked
+      - name: Tier-1 lint and offline harness
+        if: matrix.part == 'lint'
+        env:
+          CI_CHECK_FMT: "1"
+          CI_TIER1_PART: lint
+        run: ./scripts/ci-tier1.sh
+      - name: Verify storage and snapshot
+        if: matrix.part == 'storage'
+        run: ./scripts/verify-crate.sh rk-wal rk-raft-store rk-raft-store-snapshot
+      - name: Verify server
+        if: matrix.part == 'server'
+        run: ./scripts/verify-crate.sh rustkube-server-single
+      - name: Verify each slice in order
+        if: matrix.part == 'slices'
+        run: |
+          set -euo pipefail
+          prev=$BASE
+          for rev in $(git rev-list --reverse "$BASE..$CANDIDATE"); do
+            git checkout --quiet --detach "$rev"
+            test "$(git rev-parse HEAD^)" = "$prev"
+            git log -1 --oneline
+            mapfile -t crates < <(git diff --name-only "$prev" "$rev" | cut -d/ -f2 | sort -u)
+            flags=()
+            for pkg in "${crates[@]}"; do flags+=(-p "$pkg"); done
+            cargo fmt --all -- --check
+            cargo xtask ci-fast > "$RUNNER_TEMP/fast.log" 2>&1 || { tail -70 "$RUNNER_TEMP/fast.log"; exit 1; }
+            cargo clippy --locked --no-deps --all-targets "${flags[@]}" -- -D warnings
+            git diff --exit-code HEAD
+            echo "PASS $rev"
+            prev=$rev
+          done
+          test "$prev" = "$CANDIDATE"
