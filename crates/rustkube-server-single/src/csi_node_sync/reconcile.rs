@@ -78,25 +78,66 @@ const WATCH_IDLE_RESYNCS: u32 = 3;
 /// Longest lifetime of one `Node` watch.
 const WATCH_LIFETIME: Duration = Duration::from_secs(300);
 /// What an exhausted conflict loop reports ([`CsiNodeSync::run`] throttles
-/// on it).
+/// on it: R6-BACKOFF, doubling from [`PASS_RETRY_INITIAL`] regardless of
+/// wake permits, capped at the resync, R8-4: 1, 2, 4, 8, then 10 s in
+/// production; under sustained contention at most [`STEPS`] patches per
+/// wait and one pass per resync, and drift is repaired within one resync
+/// once the contention stops).
 const NOT_CONVERGED: &str = "did not converge within";
-/// Longest wait of the loop after a pass whose writes kept conflicting
-/// (R6-BACKOFF: doubling from [`PASS_RETRY_INITIAL`], independent of the
-/// resync and of wake permits; against a writer changing the `Node` before
-/// every patch, at most [`STEPS`] patches per wait).
-const CONFLICT_THROTTLE_MAX: Duration = Duration::from_secs(60);
 /// What a write refused for a registry change during its pass reports
 /// (D3: the pass is discarded and planned again).
 const STALE_PASS: &str = "the registry changed during the pass: nothing more of it is written";
 
 const _: () = assert!(RESYNC.as_secs() <= 10);
 const _: () = assert!(PASS_RETRY_INITIAL.as_millis() < RESYNC.as_millis());
-const _: () = assert!(PASS_RETRY_INITIAL.as_millis() < CONFLICT_THROTTLE_MAX.as_millis());
 const _: () = assert!(CALL_TIMEOUT.as_millis() < REGISTRATION_BUDGET.as_millis());
 const _: () =
     assert!(REGISTRATION_BUDGET.as_millis() < rk_csi_node::DEFAULT_HOOK_TIMEOUT.as_millis());
 
 // ------------------------------------------------------------------ executor
+
+#[cfg(test)]
+use test_clock::sleep;
+#[cfg(not(test))]
+use tokio::time::sleep;
+
+/// F-321 r9 (R8-4, R9-EVIDENCE): a controlled clock for the loop's own
+/// sleeps (the conflict throttle, the wait between passes). Inside
+/// [`test_clock::scope`] each sleep is announced with its duration and
+/// lasts until the test releases it; elsewhere it is a plain sleep.
+#[cfg(test)]
+pub(crate) mod test_clock {
+    use std::future::Future;
+    use std::time::Duration;
+
+    use tokio::sync::{mpsc, oneshot};
+
+    /// One sleep of the loop, lasting until `release` fires (or is dropped).
+    pub(crate) struct Nap {
+        pub(crate) dur: Duration,
+        pub(crate) release: oneshot::Sender<()>,
+    }
+
+    tokio::task_local! {
+        static CLOCK: mpsc::Sender<Nap>;
+    }
+
+    /// Runs `f` (the loop) with its sleeps announced on `clock`.
+    pub(crate) async fn scope<F: Future>(clock: mpsc::Sender<Nap>, f: F) -> F::Output {
+        CLOCK.scope(clock, f).await
+    }
+
+    pub(super) async fn sleep(dur: Duration) {
+        if let Ok(clock) = CLOCK.try_with(Clone::clone) {
+            let (release, released) = oneshot::channel();
+            if clock.send(Nap { dur, release }).await.is_ok() {
+                let _released = released.await;
+                return;
+            }
+        }
+        tokio::time::sleep(dur).await;
+    }
+}
 
 fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
@@ -995,8 +1036,8 @@ where
                 // regardless of wake permits (a competing writer's own
                 // events must not drive the retries); what arrived meanwhile
                 // is coalesced into that one pass.
-                throttle = (throttle * 2).clamp(PASS_RETRY_INITIAL, CONFLICT_THROTTLE_MAX);
-                tokio::time::sleep(throttle).await;
+                throttle = (throttle * 2).max(PASS_RETRY_INITIAL).min(resync);
+                sleep(throttle).await;
                 let _coalesced =
                     tokio::time::timeout(Duration::ZERO, self.inner.wake.notified()).await;
                 while events.try_recv().is_ok() {}
@@ -1013,7 +1054,7 @@ where
             };
             let fenced = self.inner.registry.initial_scan_complete();
             tokio::select! {
-                () = tokio::time::sleep(wait) => {}
+                () = sleep(wait) => {}
                 () = self.inner.wake.notified() => {}
                 () = self.inner.registry.wait_initial_scan(), if !fenced => {}
                 ev = events.recv() => {
