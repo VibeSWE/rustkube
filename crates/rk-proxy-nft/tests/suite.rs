@@ -3554,9 +3554,10 @@ fn r6_p2_3_partial_cutover_retains_udp_eviction_history_when_desired_reverts() {
     cleaner.insert_entry(b_flow);
 
     // Desired state now REVERTS back to A before recovery retry!
-    // The committed model still has A and desired state is A — without the
-    // revalidation owed since the attempt towards B began, recovery would
-    // never delete UDP flows opened to B during the partial cutover window!
+    // The committed model still has A and desired state is A. The attempt
+    // towards B changed the UDP slices (upstream's cleanup trigger), and the
+    // trigger stays set after the failure, so recovery runs the stateless
+    // cleanup and deletes the flow opened to B in the partial cutover window.
     let rep = applier
         .apply_diff(&diff(&st_a, &st_a), &st_a)
         .expect("recovery resync back to A succeeds");
@@ -4606,8 +4607,14 @@ fn r7_p1_2_definite_full_sync_cutover_enoent_triggers_inventory_and_disjoint_gen
     );
 }
 
+/// RC16FC-07-R9 (re-expressed r7 P2-3): upstream kube-proxy v1.37.3 judges a
+/// NodePort flow only against a NodePort that exists now
+/// (`pkg/proxy/conntrack/cleanup.go:112-122,149-156`), and a Service-only
+/// change is no cleanup trigger. A flow through a NodePort that is gone again
+/// stays until it times out, as upstream leaves it; the rule that translated
+/// it is gone, so no new flow reaches it.
 #[test]
-fn r7_p2_3_temporary_udp_nodeport_added_in_ambiguous_cutover_then_reverted_evicts_nodeport() {
+fn r7_p2_3_temporary_udp_nodeport_reverted_keeps_its_flow_like_upstream() {
     use rk_proxy_nft::FakeConntrackCleaner;
 
     let cfg = ProxyConfig::for_node("node-a");
@@ -4664,8 +4671,8 @@ fn r7_p2_3_temporary_udp_nodeport_added_in_ambiguous_cutover_then_reverted_evict
     assert!(!applier.has_pending_udp_evictions());
     assert_eq!(
         cleaner.entries(),
-        vec![cluster_flow],
-        "recovery deletes the temporary NodePort flow; the still-active ClusterIP one stays"
+        vec![cluster_flow, np_flow],
+        "upstream judges no removed NodePort: both flows stay"
     );
 }
 
@@ -5239,8 +5246,12 @@ fn r8_p2_2_terminating_local_backend_keeps_its_udp_flows_until_it_stops_serving(
     );
 }
 
+/// RC16FC-07-R9 (re-expressed r8 P2-4): removing a NodePort is a Service-only
+/// change (no upstream cleanup trigger) and upstream judges no removed
+/// NodePort (`pkg/proxy/conntrack/cleanup.go:112-122`), so the live external
+/// IP flow and the removed NodePort's flow both stay.
 #[test]
-fn r8_p2_4_removing_node_port_does_not_evict_live_external_ip_tuple() {
+fn r8_p2_4_removing_node_port_keeps_live_external_ip_tuple() {
     use rk_proxy_nft::FakeConntrackCleaner;
 
     // A node address 198.51.100.99 is Service 1's external IP; another node
@@ -5301,10 +5312,9 @@ fn r8_p2_4_removing_node_port_does_not_evict_live_external_ip_tuple() {
     applier
         .apply_diff(&diff(&st0, &st1), &st1)
         .expect("removing Service 2 NodePort succeeds");
-    // The external IP rule, dispatched ahead of any NodePort and still
-    // serving the backend, translated `ext_flow`: it survives; the flow the
-    // removed NodePort translated goes.
-    assert_eq!(cleaner.entries(), vec![ext_flow]);
+    // The external IP rule still serves the backend: `ext_flow` survives;
+    // the removed NodePort's flow stays as upstream leaves it.
+    assert_eq!(cleaner.entries(), vec![ext_flow, np_flow]);
 }
 
 #[test]
@@ -7068,8 +7078,8 @@ fn rc16fc07_udp_reconcile_reruns_when_serving_changes() {
 /// A UDP NodePort Service with an external IP has only A, ready when the kept
 /// table is adopted; flows reach A through the `ClusterIP`, the external IP and
 /// the NodePort. A starts draining while B is ready (A leaves the selected
-/// routes): every flow to A survives the reconcile and the revalidation. A is
-/// then removed while both fail (nothing is deleted, both stay owed), and is
+/// routes): every flow to A survives the reconcile and its cleanup. A is
+/// then removed while both fail (nothing is deleted, the cleanup stays due), and is
 /// back as draining before the retry: the retry judges the latest state and
 /// keeps A's flows. Once A stops serving, its flows are deleted; B's always
 /// survive.
@@ -7590,525 +7600,4 @@ fn rc16fc07_uninstall_flushes_the_udp_flows_a_kept_table_translated() {
         rc16fc07_order(&all, &cleaner.entries()),
         vec![np_host, remote, tcp, other]
     );
-}
-
-/// RC16FC-07-R6: a UDP Service `name` (`ClusterIP` `vip`, port 53 -> 5353,
-/// NodePort `node_port` when non-zero); with `lb`, a LoadBalancer at that
-/// ingress IP admitting `ranges` (empty: any source).
-fn r7_svc(name: &str, vip: &str, node_port: i32, lb: Option<(&str, &[&str])>) -> Service {
-    use rk_api_core::{LoadBalancerIngress, LoadBalancerStatus, ServiceStatus};
-
-    let mut svc = r6_make_svc(name, vip, "UDP", 53, 5353, node_port, "None");
-    if let Some((ip, ranges)) = lb {
-        svc.spec.type_ = "LoadBalancer".to_owned();
-        svc.spec.load_balancer_source_ranges = ranges.iter().map(|r| (*r).to_owned()).collect();
-        svc.status = ServiceStatus {
-            load_balancer: LoadBalancerStatus {
-                ingress: vec![LoadBalancerIngress {
-                    ip: ip.to_owned(),
-                    ..LoadBalancerIngress::default()
-                }],
-            },
-            ..ServiceStatus::default()
-        };
-    }
-    svc
-}
-
-/// RC16FC-07-R6: one Service's `(ip, (ready, serving, terminating))` endpoints.
-type R7Eps<'a> = &'a [(&'a str, (bool, bool, bool))];
-
-/// RC16FC-07-R6: `(ip, ready, serving, terminating)` endpoints, all ready ...
-const R7_READY: (bool, bool, bool) = (true, true, false);
-/// ... or draining (terminating but still serving).
-const R7_DRAINING: (bool, bool, bool) = (false, true, true);
-
-fn r7_state(cfg: &ProxyConfig, svcs: &[Service], eps: &[(&str, R7Eps<'_>)]) -> ProxyState {
-    let slices: Vec<EndpointSlice> = eps
-        .iter()
-        .map(|(svc, list)| {
-            let flat: Vec<(&str, bool, bool, bool)> = list
-                .iter()
-                .map(|&(ip, (ready, serving, terminating))| (ip, ready, serving, terminating))
-                .collect();
-            rc16fc07_eps(svc, "UDP", 5353, &flat)
-        })
-        .collect();
-    ProxyState::from_snapshots(cfg, svcs, &slices)
-}
-
-/// RC16FC-07-R6-1: on one running applier with live entries, A is ready,
-/// then drains while B is ready (both keep their flows, R5-2), then both are
-/// removed: every flow to the ClusterIP and to the NodePort goes, A's
-/// included, though the global sweep omits the now-empty NodePort and no
-/// selection history ever held the drained A.
-#[test]
-fn r7_drained_then_removed_endpoints_lose_every_flow() {
-    use rk_proxy_nft::FakeConntrackCleaner;
-
-    let cfg = ProxyConfig::for_node("node-a");
-    let svcs = [r7_svc("dr", "10.96.97.1", 30_701, None)];
-    let (a, b) = ("10.244.71.1", "10.244.71.2");
-    let ready = r7_state(&cfg, &svcs, &[("dr", &[(a, R7_READY)])]);
-    let drained = r7_state(&cfg, &svcs, &[("dr", &[(a, R7_DRAINING), (b, R7_READY)])]);
-    let removed = r7_state(&cfg, &svcs, &[("dr", &[])]);
-    let cl = ("10.244.40.9", 4000);
-    let ext = ("198.51.100.60", 4001);
-    let vip_a = rc16fc07_flow(17, cl, ("10.96.97.1", 53), (a, 5353));
-    let np_a = rc16fc07_flow(17, ext, ("192.0.2.10", 30_701), (a, 5353));
-    let vip_b = rc16fc07_flow(17, ("10.244.40.10", 4000), ("10.96.97.1", 53), (b, 5353));
-    let np_b = rc16fc07_flow(
-        17,
-        ("198.51.100.61", 4001),
-        ("192.0.2.10", 30_701),
-        (b, 5353),
-    );
-
-    let cleaner = FakeConntrackCleaner::new();
-    let mut applier = ProxyNftApplier::new(FakeNftBackend::new())
-        .unwrap()
-        .with_conntrack_cleaner(cleaner.clone());
-    applier.sync_full(&ready).unwrap();
-    cleaner.insert_entry(vip_a);
-    cleaner.insert_entry(np_a);
-    applier
-        .apply_diff(&diff(&ready, &drained), &drained)
-        .unwrap();
-    assert_eq!(
-        cleaner.entries(),
-        vec![vip_a, np_a],
-        "draining A keeps its flows"
-    );
-    cleaner.insert_entry(vip_b);
-    cleaner.insert_entry(np_b);
-
-    applier
-        .apply_diff(&diff(&drained, &removed), &removed)
-        .unwrap();
-    assert!(cleaner.entries().is_empty(), "{:?}", cleaner.entries());
-    assert_eq!(applier.pending_udp_eviction_count(), 0);
-}
-
-/// RC16FC-07-R6-1: deleting the Service after A drained removes A's flows on
-/// every frontend it had.
-#[test]
-fn r7_service_deleted_after_a_drain_loses_every_flow() {
-    use rk_proxy_nft::FakeConntrackCleaner;
-
-    let cfg = ProxyConfig::for_node("node-a");
-    let svcs = [r7_svc(
-        "del",
-        "10.96.97.2",
-        30_702,
-        Some(("198.51.100.202", &[])),
-    )];
-    let (a, b) = ("10.244.72.1", "10.244.72.2");
-    let ready = r7_state(&cfg, &svcs, &[("del", &[(a, R7_READY)])]);
-    let drained = r7_state(&cfg, &svcs, &[("del", &[(a, R7_DRAINING), (b, R7_READY)])]);
-    let deleted = r7_state(&cfg, &[], &[]);
-    let flows = [
-        rc16fc07_flow(17, ("10.244.40.9", 4000), ("10.96.97.2", 53), (a, 5353)),
-        rc16fc07_flow(
-            17,
-            ("198.51.100.60", 4001),
-            ("192.0.2.10", 30_702),
-            (a, 5353),
-        ),
-        rc16fc07_flow(
-            17,
-            ("198.51.100.62", 4002),
-            ("198.51.100.202", 53),
-            (a, 5353),
-        ),
-    ];
-
-    let cleaner = FakeConntrackCleaner::new();
-    let mut applier = ProxyNftApplier::new(FakeNftBackend::new())
-        .unwrap()
-        .with_conntrack_cleaner(cleaner.clone());
-    applier.sync_full(&ready).unwrap();
-    for f in flows {
-        cleaner.insert_entry(f);
-    }
-    applier
-        .apply_diff(&diff(&ready, &drained), &drained)
-        .unwrap();
-    assert_eq!(
-        cleaner.entries(),
-        flows.to_vec(),
-        "draining A keeps its flows"
-    );
-    applier
-        .apply_diff(&diff(&drained, &deleted), &deleted)
-        .unwrap();
-    assert!(cleaner.entries().is_empty(), "{:?}", cleaner.entries());
-}
-
-/// RC16FC-07-R6-1: narrowing `loadBalancerSourceRanges` in a commit of its
-/// own after A drained deletes every LoadBalancer flow from an excluded
-/// source, the drained A's included; an admitted source, and the
-/// `ClusterIP` (no ranges), keep theirs.
-#[test]
-fn r7_source_range_narrowing_after_a_drain_deletes_excluded_flows() {
-    use rk_proxy_nft::FakeConntrackCleaner;
-
-    let cfg = ProxyConfig::for_node("node-a");
-    let lb = "198.51.100.203";
-    let open = [r7_svc("nar", "10.96.97.3", 0, Some((lb, &[])))];
-    let narrow = [r7_svc(
-        "nar",
-        "10.96.97.3",
-        0,
-        Some((lb, &["203.0.113.0/24"])),
-    )];
-    let (a, b) = ("10.244.73.1", "10.244.73.2");
-    let ready = r7_state(&cfg, &open, &[("nar", &[(a, R7_READY)])]);
-    let drained_eps: R7Eps<'_> = &[(a, R7_DRAINING), (b, R7_READY)];
-    let drained = r7_state(&cfg, &open, &[("nar", drained_eps)]);
-    let narrowed = r7_state(&cfg, &narrow, &[("nar", drained_eps)]);
-    let excluded_a = rc16fc07_flow(17, ("198.51.100.70", 4000), (lb, 53), (a, 5353));
-    let excluded_b = rc16fc07_flow(17, ("198.51.100.71", 4000), (lb, 53), (b, 5353));
-    let admitted_a = rc16fc07_flow(17, ("203.0.113.5", 4000), (lb, 53), (a, 5353));
-    let cluster_a = rc16fc07_flow(17, ("198.51.100.72", 4000), ("10.96.97.3", 53), (a, 5353));
-
-    let cleaner = FakeConntrackCleaner::new();
-    let mut applier = ProxyNftApplier::new(FakeNftBackend::new())
-        .unwrap()
-        .with_conntrack_cleaner(cleaner.clone());
-    applier.sync_full(&ready).unwrap();
-    for f in [excluded_a, admitted_a, cluster_a] {
-        cleaner.insert_entry(f);
-    }
-    applier
-        .apply_diff(&diff(&ready, &drained), &drained)
-        .unwrap();
-    cleaner.insert_entry(excluded_b);
-    assert_eq!(cleaner.entries().len(), 4, "draining A keeps its flows");
-    applier
-        .apply_diff(&diff(&drained, &narrowed), &narrowed)
-        .unwrap();
-    assert_eq!(cleaner.entries(), vec![admitted_a, cluster_a]);
-}
-
-/// RC16FC-07-R6-1: a real scoped failure. Removing the drained A and B fails
-/// the revalidation: the apply reports it (committed), the obligation stays
-/// (`pending_udp_eviction_count() > 0`, not just the global sweep) and the
-/// NodePort flows, which only the revalidation can judge (the global sweep
-/// omits an empty NodePort), survive it; an unrelated Service's flow too.
-/// The retry deletes the stale flows and keeps the survivor.
-#[test]
-fn r7_failed_revalidation_stays_owed_and_its_retry_deletes_the_stale_flows() {
-    use rk_proxy_nft::FakeConntrackCleaner;
-
-    let cfg = ProxyConfig::for_node("node-a");
-    let svcs = [
-        r7_svc("fail", "10.96.97.4", 30_704, None),
-        r7_svc("keep", "10.96.97.5", 0, None),
-    ];
-    let (a, b, k) = ("10.244.74.1", "10.244.74.2", "10.244.74.9");
-    let keep: (&str, R7Eps<'_>) = ("keep", &[(k, R7_READY)]);
-    let ready = r7_state(&cfg, &svcs, &[("fail", &[(a, R7_READY)]), keep]);
-    let drained = r7_state(
-        &cfg,
-        &svcs,
-        &[("fail", &[(a, R7_DRAINING), (b, R7_READY)]), keep],
-    );
-    let removed = r7_state(&cfg, &svcs, &[("fail", &[]), keep]);
-    let np_a = rc16fc07_flow(
-        17,
-        ("198.51.100.60", 4001),
-        ("192.0.2.10", 30_704),
-        (a, 5353),
-    );
-    let np_b = rc16fc07_flow(
-        17,
-        ("198.51.100.61", 4001),
-        ("192.0.2.10", 30_704),
-        (b, 5353),
-    );
-    let survivor = rc16fc07_flow(17, ("10.244.40.11", 4000), ("10.96.97.5", 53), (k, 5353));
-
-    let cleaner = FakeConntrackCleaner::new();
-    let mut applier = ProxyNftApplier::new(FakeNftBackend::new())
-        .unwrap()
-        .with_conntrack_cleaner(cleaner.clone());
-    applier.sync_full(&ready).unwrap();
-    applier
-        .apply_diff(&diff(&ready, &drained), &drained)
-        .unwrap();
-    for f in [np_a, np_b, survivor] {
-        cleaner.insert_entry(f);
-    }
-    cleaner.inject_revalidate_error(NftError::new(NftErrorKind::Io, "ctnetlink", "injected"));
-    let err = applier
-        .apply_diff(&diff(&drained, &removed), &removed)
-        .expect_err("the failed revalidation is reported");
-    assert!(err.nft_committed());
-    assert!(
-        applier.pending_udp_eviction_count() > 0,
-        "the obligation stays"
-    );
-    assert_eq!(
-        cleaner.entries(),
-        vec![np_a, np_b, survivor],
-        "nothing judged yet"
-    );
-
-    let revalidations = cleaner.revalidations().len();
-    applier
-        .apply_diff(&diff(&removed, &removed), &removed)
-        .unwrap();
-    assert_eq!(cleaner.revalidations().len(), revalidations + 1, "retried");
-    assert_eq!(
-        cleaner.entries(),
-        vec![survivor],
-        "stale gone, survivor kept"
-    );
-    assert_eq!(applier.pending_udp_eviction_count(), 0);
-    assert!(!applier.has_pending_udp_evictions());
-}
-
-/// RC16FC-07-R6-2: a Service-only edit of a populated UDP Service (a new
-/// port number, same name, target and EndpointSlice) is no EndpointSlice
-/// trigger: no global sweep runs, so another system's same-port DNAT
-/// (remote destination, never a RustKube backend) on a live NodePort's
-/// number survives; the revalidation still deletes the flow to the old
-/// `ClusterIP` port, which no longer exists.
-#[test]
-fn r7_service_port_only_edit_keeps_an_unrelated_same_port_dnat() {
-    use rk_proxy_nft::FakeConntrackCleaner;
-
-    let cfg = ProxyConfig::for_node("node-a");
-    let np = r7_svc("np", "10.96.97.6", 30_553, None);
-    let other = r7_svc("other", "10.96.97.7", 0, None);
-    let mut moved = other.clone();
-    moved.spec.ports[0].port = 54;
-    let eps: &[(&str, R7Eps<'_>)] = &[
-        ("np", &[("10.244.75.1", R7_READY)]),
-        ("other", &[("10.244.75.4", R7_READY)]),
-    ];
-    let before = r7_state(&cfg, &[np.clone(), other], eps);
-    let after = r7_state(&cfg, &[np, moved], eps);
-    let unrelated = rc16fc07_flow(
-        17,
-        ("10.244.40.5", 40_000),
-        ("198.51.100.77", 30_553),
-        ("10.0.0.5", 30_553),
-    );
-    let old_port = rc16fc07_flow(
-        17,
-        ("10.244.40.6", 4000),
-        ("10.96.97.7", 53),
-        ("10.244.75.4", 5353),
-    );
-
-    let cleaner = FakeConntrackCleaner::new();
-    let mut applier = ProxyNftApplier::new(FakeNftBackend::new())
-        .unwrap()
-        .with_conntrack_cleaner(cleaner.clone());
-    applier.sync_full(&before).unwrap();
-    let sweeps = cleaner.reconciles().len();
-    cleaner.insert_entry(unrelated);
-    cleaner.insert_entry(old_port);
-    applier.apply_diff(&diff(&before, &after), &after).unwrap();
-    assert_eq!(
-        cleaner.reconciles().len(),
-        sweeps,
-        "no EndpointSlice trigger"
-    );
-    assert_eq!(cleaner.entries(), vec![unrelated]);
-}
-
-/// RC16FC-07-R6-2: an IPv6-only endpoint change triggers the IPv6 sweep
-/// only: another system's IPv4 same-port DNAT on a live IPv4 NodePort's
-/// number survives.
-#[test]
-fn r7_ipv6_only_endpoint_change_sweeps_ipv6_only() {
-    use rk_proxy_nft::FakeConntrackCleaner;
-
-    let cfg = ProxyConfig::for_node("node-a");
-    let svcs = [
-        r7_svc("np4", "10.96.97.8", 30_553, None),
-        r7_svc("dns6", "fd00:96::7", 0, None),
-    ];
-    let state = |v6: &str| {
-        r7_state(
-            &cfg,
-            &svcs,
-            &[
-                ("np4", &[("10.244.76.1", R7_READY)]),
-                ("dns6", &[(v6, R7_READY)]),
-            ],
-        )
-    };
-    let (before, after) = (state("fd00:244::71"), state("fd00:244::72"));
-    let unrelated = rc16fc07_flow(
-        17,
-        ("10.244.40.5", 40_000),
-        ("198.51.100.77", 30_553),
-        ("10.0.0.5", 30_553),
-    );
-    let stale6 = rc16fc07_flow(
-        17,
-        ("fd00:244::9", 7),
-        ("fd00:96::7", 53),
-        ("fd00:244::71", 5353),
-    );
-
-    let cleaner = FakeConntrackCleaner::new();
-    let mut applier = ProxyNftApplier::new(FakeNftBackend::new())
-        .unwrap()
-        .with_conntrack_cleaner(cleaner.clone());
-    applier.sync_full(&before).unwrap();
-    let sweeps = cleaner.reconciles().len();
-    cleaner.insert_entry(unrelated);
-    cleaner.insert_entry(stale6);
-    applier.apply_diff(&diff(&before, &after), &after).unwrap();
-    let new_sweeps = cleaner.reconciles();
-    let new_sweeps = new_sweeps.get(sweeps..).unwrap_or_default();
-    assert_eq!(new_sweeps.len(), 1, "one sweep");
-    assert!(
-        new_sweeps
-            .iter()
-            .all(|f| f.has_family(true) && !f.has_family(false))
-    );
-    assert_eq!(cleaner.entries(), vec![unrelated]);
-}
-
-/// RC16FC-07-R6-3: a flow from 198.51.100.10 starts through the kept table
-/// while the worker is stopped; the LoadBalancer is narrowed to
-/// 203.0.113.0/24 before the restarted applier adopts the table, backend A
-/// unchanged. Its first reconciliation deletes the excluded source's flow
-/// and keeps the admitted source's and the `ClusterIP` one. When that first
-/// dump fails the obligation stays and the next apply deletes it.
-#[test]
-fn r7_adoption_validates_source_ranges_narrowed_during_downtime() {
-    use std::sync::Arc;
-
-    use rk_proxy_nft::FakeConntrackCleaner;
-
-    let cfg = ProxyConfig::for_node("node-a");
-    let lb = "198.51.100.204";
-    let a = "10.244.77.1";
-    let eps: &[(&str, R7Eps<'_>)] = &[("adopt", &[(a, R7_READY)])];
-    let open = r7_state(
-        &cfg,
-        &[r7_svc("adopt", "10.96.97.9", 0, Some((lb, &[])))],
-        eps,
-    );
-    let narrow = r7_state(
-        &cfg,
-        &[r7_svc(
-            "adopt",
-            "10.96.97.9",
-            0,
-            Some((lb, &["203.0.113.0/24"])),
-        )],
-        eps,
-    );
-    let excluded = rc16fc07_flow(17, ("198.51.100.10", 4000), (lb, 53), (a, 5353));
-    let admitted = rc16fc07_flow(17, ("203.0.113.10", 4000), (lb, 53), (a, 5353));
-    let cluster = rc16fc07_flow(17, ("198.51.100.10", 4001), ("10.96.97.9", 53), (a, 5353));
-
-    for fail_first_dump in [false, true] {
-        let b = Arc::new(FakeNftBackend::new());
-        let cleaner = FakeConntrackCleaner::new();
-        let applier = |b: &Arc<FakeNftBackend>| {
-            ProxyNftApplier::new(Arc::clone(b))
-                .unwrap()
-                .with_conntrack_cleaner(cleaner.clone())
-        };
-        let mut first = applier(&b);
-        first.sync_full(&open).unwrap();
-        drop(first); // the worker stops: the table stays
-        for f in [excluded, admitted, cluster] {
-            cleaner.insert_entry(f);
-        }
-
-        let mut next = adopt_live_marker(applier(&b), &b);
-        if fail_first_dump {
-            cleaner.inject_revalidate_error(NftError::new(
-                NftErrorKind::Io,
-                "ctnetlink",
-                "injected",
-            ));
-            let err = next
-                .sync_full(&narrow)
-                .expect_err("the failed dump is reported");
-            assert!(err.nft_committed());
-            assert!(
-                next.pending_udp_eviction_count() > 0,
-                "the obligation stays"
-            );
-            assert!(cleaner.entries().contains(&excluded), "not judged yet");
-            next.apply_diff(&diff(&narrow, &narrow), &narrow).unwrap();
-        } else {
-            next.sync_full(&narrow).unwrap();
-        }
-        assert_eq!(
-            cleaner.entries(),
-            vec![admitted, cluster],
-            "fail={fail_first_dump}"
-        );
-        assert_eq!(next.pending_udp_eviction_count(), 0);
-    }
-}
-
-/// RC16FC-07-R6-1: an uncertain commit leaves its revalidation owed, judged
-/// against whichever state the recovery commits. External IP X shadows
-/// NodePort 30053 (A) with its own backend B; an attempt to delete X fails
-/// with a lost ACK (X may be gone, so the NodePort may serve X:30053 with A)
-/// and a session X:30053 -> A appears. A recovery that restores X deletes it
-/// (X serves only B); one that commits X's deletion keeps it (the unshadowed
-/// NodePort serves A at X:30053). The NodePort's own flow stays throughout.
-#[test]
-fn r7_uncertain_shadowing_change_is_judged_against_the_recovered_state() {
-    use rk_proxy_nft::FakeConntrackCleaner;
-
-    let cfg = ProxyConfig::for_node("node-a");
-    let x = "198.51.100.105";
-    let (a, b) = (("10.244.45.1", 5353), ("10.244.45.2", 5353));
-    let np = r6_make_svc("np", "10.96.105.2", "UDP", 53, 5353, 30_053, "None");
-    let mut ext = r6_make_svc("ext", "10.96.105.1", "UDP", 30_053, 5353, 0, "None");
-    ext.spec.external_ips = vec![x.to_owned()];
-    let eps = [
-        r6_make_eps("np", "UDP", 5353, &[a.0]),
-        r6_make_eps("ext", "UDP", 5353, &[b.0]),
-    ];
-    let mut ext_gone = ext.clone();
-    ext_gone.spec.external_ips.clear();
-    let shadowed = ProxyState::from_snapshots(&cfg, &[np.clone(), ext], &eps);
-    let unshadowed = ProxyState::from_snapshots(&cfg, &[np, ext_gone], &eps);
-    let np_flow = rc16fc07_flow(17, ("203.0.113.2", 4000), ("192.0.2.20", 30_053), a);
-    let x_to_a = rc16fc07_flow(17, ("203.0.113.1", 4000), (x, 30_053), a);
-
-    for (recovered, kept) in [
-        (&shadowed, vec![np_flow]),
-        (&unshadowed, vec![np_flow, x_to_a]),
-    ] {
-        let cleaner = FakeConntrackCleaner::new();
-        let mut applier = ProxyNftApplier::new(FakeNftBackend::new())
-            .unwrap()
-            .with_conntrack_cleaner(cleaner.clone());
-        applier.sync_full(&shadowed).unwrap();
-        cleaner.insert_entry(np_flow);
-        applier.backend().inject_error(NftError::new(
-            NftErrorKind::AmbiguousCommit,
-            "nft batch recv",
-            "lost ACK",
-        ));
-        let err = applier
-            .apply_diff(&diff(&shadowed, &unshadowed), &unshadowed)
-            .expect_err("lost ACK");
-        assert!(err.is_ambiguous_commit());
-        cleaner.insert_entry(x_to_a);
-        assert!(applier.pending_udp_eviction_count() > 0, "owed");
-
-        let rep = applier
-            .apply_diff(&diff(recovered, recovered), recovered)
-            .unwrap();
-        assert_eq!(rep.kind, ApplyKind::FullResyncFallback);
-        assert_eq!(cleaner.entries(), kept);
-        assert_eq!(applier.pending_udp_eviction_count(), 0);
-    }
 }

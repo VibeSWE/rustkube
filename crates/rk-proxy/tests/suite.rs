@@ -2925,15 +2925,15 @@ async fn p1_1_post_commit_cleanup_error_still_syncs_bpf_before_propagating() {
     use rk_proxy_nft::{ConntrackCleaner, NftError, NftErrorKind, UdpRevalidation, UdpStaleFilter};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    /// Fails every scoped cleanup after the initial sync's revalidation.
+    /// Fails every UDP cleanup after the initial sync's, with no spacing
+    /// between cleanups.
     struct AlwaysFailCleaner(Arc<AtomicUsize>, usize);
     impl ConntrackCleaner for AlwaysFailCleaner {
-        fn reconcile_udp(&mut self, _filter: &UdpStaleFilter) -> Result<usize, NftError> {
-            // The UDP reconcile succeeds; only the scoped revalidations fail.
+        fn revalidate_udp(&mut self, _scope: &UdpRevalidation) -> Result<usize, NftError> {
             Ok(0)
         }
 
-        fn revalidate_udp(&mut self, _scope: &UdpRevalidation) -> Result<usize, NftError> {
+        fn reconcile_udp(&mut self, _filter: &UdpStaleFilter) -> Result<usize, NftError> {
             self.1 += 1;
             if self.1 == 1 {
                 return Ok(0);
@@ -2944,6 +2944,10 @@ async fn p1_1_post_commit_cleanup_error_still_syncs_bpf_before_propagating() {
                 "conntrack",
                 "injected persistent post-commit cleanup failure",
             ))
+        }
+
+        fn min_reconcile_interval(&self) -> Duration {
+            Duration::ZERO
         }
     }
 
