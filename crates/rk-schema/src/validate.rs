@@ -10,7 +10,7 @@ use rk_dyndoc::{DynDoc, DynNode, NodeId, ValueKind, ValueRef};
 
 use crate::compile::{
     AdditionalPropsCompiled, CompiledSchema, FormatKind, NumericBounds, SchemaNode, SchemaNodeId,
-    SchemaType,
+    SchemaSpan, SchemaType,
 };
 use crate::error::{ErrorList, ValidationErrorKind};
 use crate::props::ListType;
@@ -46,8 +46,11 @@ impl CompiledSchema {
     /// admission-time `format` checks. A live update ratchets an unchanged
     /// value, so a stored object can hold a value a later `format` (or a
     /// later, stricter checker) rejects; moving the store must keep it, as
-    /// the bytes are copied unchanged. Types, structure, enums, bounds and
-    /// patterns are still checked.
+    /// the bytes are copied unchanged. A `not`, `anyOf` or `oneOf` with a
+    /// format in an arm, and an `allOf` arm with a format, is omitted too:
+    /// a skipped format would decide it wrongly (F-333 audit2 R2-01). Types,
+    /// structure, enums, bounds, patterns and format-free combinators are
+    /// still checked.
     #[must_use]
     pub fn validate_persisted(&self, doc: &DynDoc) -> ErrorList {
         let mut errs = ErrorList::new();
@@ -1128,14 +1131,36 @@ impl ValidateCtx<'_> {
     }
 
     fn check_combinators(&mut self, sn: &SchemaNode, node_id: NodeId, depth: usize) {
+        // Persisted validation skips format checks, so a combinator whose
+        // outcome depends on a format is omitted as a whole (F-333 audit2
+        // R2-01): under `not` or `oneOf` a format that always passes would
+        // turn a valid value invalid. An `allOf` arm is an independent
+        // conjunct: only arms with a format are omitted.
+        let schema = self.schema;
+        let omitted = |span: SchemaSpan| {
+            !self.formats
+                && schema
+                    .child_slice(span)
+                    .iter()
+                    .any(|&id| schema.is_format_dependent(id))
+        };
+        let (skip_any, skip_one) = (omitted(sn.any_of), omitted(sn.one_of));
+        let skip_not = !self.formats && sn.not.is_some_and(|id| schema.is_format_dependent(id));
+
         // `allOf`: must satisfy every subschema (no ratcheting inside combinators once the
         // enclosing node changed).
-        for &sub_id in self.schema.child_slice(sn.all_of) {
-            self.validate_node(sub_id, node_id, None, depth + 1);
+        for &sub_id in schema.child_slice(sn.all_of) {
+            if self.formats || !schema.is_format_dependent(sub_id) {
+                self.validate_node(sub_id, node_id, None, depth + 1);
+            }
         }
 
         // `anyOf`: must satisfy at least one subschema.
-        let any_slice = self.schema.child_slice(sn.any_of);
+        let any_slice: &[SchemaNodeId] = if skip_any {
+            &[]
+        } else {
+            schema.child_slice(sn.any_of)
+        };
         if !any_slice.is_empty() {
             let mut depth_hit = false;
             let ok = any_slice.iter().any(|&sub_id| {
@@ -1162,7 +1187,11 @@ impl ValidateCtx<'_> {
         }
 
         // `oneOf`: must satisfy exactly one subschema.
-        let one_slice = self.schema.child_slice(sn.one_of);
+        let one_slice: &[SchemaNodeId] = if skip_one {
+            &[]
+        } else {
+            schema.child_slice(sn.one_of)
+        };
         if !one_slice.is_empty() {
             let mut depth_hit = false;
             let mut matches = 0usize;
@@ -1194,7 +1223,7 @@ impl ValidateCtx<'_> {
         }
 
         // `not`: must fail the subschema (and never silently pass on depth overflow).
-        if let Some(not_id) = sn.not {
+        if let Some(not_id) = sn.not.filter(|_| !skip_not) {
             let (errs, exceeded) = self.probe_subschema(not_id, node_id, depth + 1);
             if exceeded {
                 self.depth_exceeded = true;
