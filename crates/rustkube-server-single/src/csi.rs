@@ -1595,6 +1595,38 @@ mod tests {
 
     use super::*;
 
+    /// [`node_csi_host`] whose mount table also lists `mirror`'s mount
+    /// points: the mock external drivers below cannot mount unprivileged,
+    /// so they report their targets through the mirror, and the verified
+    /// handle check ([`CsiVolumeHost::publish`]) sees them as mounts.
+    fn node_csi_host_mirrored(
+        data_dir: &Path,
+        kubelet_root: &Path,
+        node_name: &str,
+        mirror: &rk_csi_node::mock::MountMirror,
+    ) -> (Arc<dyn CsiVolumeHost>, Arc<NodeCsi>) {
+        let root = csi_root(kubelet_root);
+        let driver = LocalDriver::open(local_driver_config(data_dir, node_name, &root))
+            .expect("open the built-in driver");
+        let mirror = mirror.clone();
+        let extra: ExtraMountPoints = Arc::new(move || mirror.mount_points().into_iter().collect());
+        let csi = Arc::new(
+            NodeCsi::start_inner(
+                driver,
+                &root,
+                &plugins_registry_dir(kubelet_root),
+                node_name,
+                CsiPluginRegistry::new(),
+                Wiring {
+                    extra: Some(extra),
+                    ..Wiring::default()
+                },
+            )
+            .expect("the node CSI stack starts"),
+        );
+        (Arc::clone(&csi) as Arc<dyn CsiVolumeHost>, csi)
+    }
+
     fn ino(p: &Path) -> (u64, u64) {
         let md = std::fs::metadata(p).expect("stat");
         (md.dev(), md.ino())
@@ -1755,8 +1787,8 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tmp");
         let data = tmp.path().join("data");
         let kubelet = data.join("kubelet");
-        let (host, csi) = node_csi_host(&data, &kubelet, "node-a");
-        let csi = csi.expect("the node CSI stack starts");
+        let mirror = rk_csi_node::mock::MountMirror::new();
+        let (host, csi) = node_csi_host_mirrored(&data, &kubelet, "node-a", &mirror);
         let reg_dir = plugins_registry_dir(&kubelet);
         assert_eq!(csi.plugins_dir(), reg_dir);
         assert!(reg_dir.is_dir(), "the registration directory is created");
@@ -1770,14 +1802,18 @@ mod tests {
         let driver = MockCsiDriver::new(MockCsiConfig::new(EXT));
         // Like a real driver, `NodePublishVolume` materializes the target
         // (here a plain directory standing in for the driver's mount).
-        driver.set_mount_hook(|ev| match ev {
-            MountEvent::Published { path, .. } => {
-                std::fs::create_dir_all(path).expect("create target");
+        let mirrored = mirror.clone();
+        driver.set_mount_hook(move |ev| {
+            mirrored.apply(ev);
+            match ev {
+                MountEvent::Published { path, .. } => {
+                    std::fs::create_dir_all(path).expect("create target");
+                }
+                MountEvent::Unpublished { path, .. } => {
+                    drop(std::fs::remove_dir(path));
+                }
+                MountEvent::Staged { .. } | MountEvent::Unstaged { .. } => {}
             }
-            MountEvent::Unpublished { path, .. } => {
-                drop(std::fs::remove_dir(path));
-            }
-            MountEvent::Staged { .. } | MountEvent::Unstaged { .. } => {}
         });
         let _csi_srv = driver.serve(&endpoint).expect("serve CSI");
         let registrar = MockRegistrar::csi(EXT, &endpoint);
@@ -1918,8 +1954,8 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tmp");
         let data = tmp.path().join("data");
         let kubelet = data.join("kubelet");
-        let (host, csi) = node_csi_host(&data, &kubelet, "node-a");
-        let csi = csi.expect("the node CSI stack starts");
+        let mirror = rk_csi_node::mock::MountMirror::new();
+        let (host, csi) = node_csi_host_mirrored(&data, &kubelet, "node-a", &mirror);
         let reg_dir = plugins_registry_dir(&kubelet);
 
         let ext_dir = tmp.path().join("plugins").join(EXT);
@@ -1927,14 +1963,18 @@ mod tests {
         let endpoint = ext_dir.join("csi.sock");
         let driver = MockCsiDriver::new(MockCsiConfig::new(EXT));
         driver.require_publish_context("devicePath", "/dev/nvme1n1");
-        driver.set_mount_hook(|ev| match ev {
-            MountEvent::Published { path, .. } => {
-                std::fs::create_dir_all(path).expect("create target");
+        let mirrored = mirror.clone();
+        driver.set_mount_hook(move |ev| {
+            mirrored.apply(ev);
+            match ev {
+                MountEvent::Published { path, .. } => {
+                    std::fs::create_dir_all(path).expect("create target");
+                }
+                MountEvent::Unpublished { path, .. } => {
+                    drop(std::fs::remove_dir(path));
+                }
+                MountEvent::Staged { .. } | MountEvent::Unstaged { .. } => {}
             }
-            MountEvent::Unpublished { path, .. } => {
-                drop(std::fs::remove_dir(path));
-            }
-            MountEvent::Staged { .. } | MountEvent::Unstaged { .. } => {}
         });
         let _csi_srv = driver.serve(&endpoint).expect("serve CSI");
         let registrar = MockRegistrar::csi(EXT, &endpoint);
@@ -2027,20 +2067,24 @@ mod tests {
         let tmp = tempfile::tempdir().expect("tmp");
         let data = tmp.path().join("data");
         let kubelet = data.join("kubelet");
-        let (host, csi) = node_csi_host(&data, &kubelet, "node-a");
-        let csi = csi.expect("the node CSI stack starts");
+        let mirror = rk_csi_node::mock::MountMirror::new();
+        let (host, csi) = node_csi_host_mirrored(&data, &kubelet, "node-a", &mirror);
         let ext_dir = tmp.path().join("plugins").join(EXT);
         std::fs::create_dir_all(&ext_dir).expect("plugin dir");
         let endpoint = ext_dir.join("csi.sock");
         // Stock capabilities: STAGE_UNSTAGE_VOLUME + GET_VOLUME_STATS +
         // EXPAND_VOLUME (like seaweedfs-csi-driver v1.4.40).
         let driver = MockCsiDriver::new(MockCsiConfig::new(EXT));
-        driver.set_mount_hook(|ev| match ev {
-            MountEvent::Published { path, .. } => {
-                std::fs::create_dir_all(path).expect("create target");
+        let mirrored = mirror.clone();
+        driver.set_mount_hook(move |ev| {
+            mirrored.apply(ev);
+            match ev {
+                MountEvent::Published { path, .. } => {
+                    std::fs::create_dir_all(path).expect("create target");
+                }
+                MountEvent::Unpublished { path, .. } => drop(std::fs::remove_dir(path)),
+                MountEvent::Staged { .. } | MountEvent::Unstaged { .. } => {}
             }
-            MountEvent::Unpublished { path, .. } => drop(std::fs::remove_dir(path)),
-            MountEvent::Staged { .. } | MountEvent::Unstaged { .. } => {}
         });
         let _csi_srv = driver.serve(&endpoint).expect("serve CSI");
         let registrar = MockRegistrar::csi(EXT, &endpoint);

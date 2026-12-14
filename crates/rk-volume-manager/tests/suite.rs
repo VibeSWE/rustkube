@@ -1614,9 +1614,29 @@ async fn stock_kubelet_pv_named_directory_with_pod_alias() {
     assert_eq!(report.leaked_mounts, vec![target.clone()], "{report:?}");
     assert_eq!(report.unresolved_mounts, vec![target.clone()], "{report:?}");
     let spec = VolumeSpec::Csi(csi_spec("stock.csi", "h-123", "pvc-123"));
-    mgr.add_pod(&pod("web-0").with_volume("app-data", spec))
-        .unwrap();
+    let web = |runtime_use: RuntimeUse| {
+        let mut w = pod("web-0").with_volume("app-data", spec.clone());
+        w.runtime_use = runtime_use;
+        w
+    };
+    // rc17 audit2 RC16FC-05-I: while the kubelet has no runtime answer the
+    // pending publication is held, mount and journal untouched.
+    mgr.add_pod(&web(RuntimeUse::Unknown)).unwrap();
     mgr.mark_desired_state_populated();
+    let key = UniqueVolumeName::csi("stock.csi", "h-123");
+    wait_until("the unknown-use stock publication held", || {
+        last_error_contains(&mgr, &key, "runtime use is unknown")
+    })
+    .await;
+    assert_ne!(mgr.mount_state(&p, "app-data"), MountState::Published);
+    assert!(mounts.0.mount_points().contains(&target));
+    assert_eq!(
+        d.call_count(NODE_UNPUBLISH_VOLUME),
+        0,
+        "torn down while held"
+    );
+    // The pod's sandbox runs (what the kubelet reports for an adopted pod).
+    mgr.add_pod(&web(RuntimeUse::InUse)).unwrap();
     mgr.wait_for_pod_volumes_mounted(&p, T).await.unwrap();
     assert_eq!(mgr.pod_volume_path(&p, "app-data"), Some(target.clone()));
     assert_eq!(mgr.mount_state(&p, "app-data"), MountState::Published);
