@@ -900,6 +900,7 @@ PY
   # (c) an inconsistent LOCAL Node (spec.podCIDR != spec.podCIDRs[0]) adopted by its own kubelet (a fake-runtime agent on
   # the runner with the token bound to that name): the kubelet is refused with its log line, no Lease, the pinned pod is
   # never attached (no Running, no podIP, no container status); every voter /readyz 200 and rkn1..3 stay Ready.
+  # D5 (r6 ruling): plus a PodCIDRInconsistent Event on that Node, and a fresh joiner still gets a disjoint block.
   r6_c() {
     local cn=adopt_r6_inconsistent_local_node_refused n=rkx-r6c f1 f2 mk sh0 sh1 rc=0 lj lease pod up="" why="" m i
     cidrs >"$O/r6c-cidrs-0.txt"; read -r f1 f2 < <(r6_free "$O/r6c-cidrs-0.txt" 2)
@@ -932,8 +933,17 @@ EOF
     [ -n "$pcs" ] && [ "$pcs" != "[]" ] && why+=" pinned pod has container statuses;"
     [ -n "$up" ] && why+="$up"
     [ "$sh1" = "$sh0" ] || why+=" Node changed $sh0 -> $sh1;"
-    local ev="Node $sh0; agent rc=$rc (124 = still running after 90 s); refusal: ${lj:-none}; lease: ${lease:-none}; pod phase|ip|statuses: ${pod:-none}"
-    [ -z "$why" ] && case_line "$cn" PASS "$ev; voters /readyz 200, rkn1..3 Ready, Node unchanged (r6c-agent.log)" \
+    # D5 (coordinator 2026-12-14 on r6): a PodCIDRInconsistent Event on the Node, and other Nodes still allocated (a fresh
+    # joiner gets a disjoint block, the existing Nodes keep theirs)
+    local ev5 jc5 r5 j5=rkx-r6c-j
+    ev5=$(r6_ev "$n" PodCIDRInconsistent); [ -n "$ev5" ] || why+=" no PodCIDRInconsistent Event on $n;"
+    jc5=$(d2_join "$j5"); cidrs >"$O/r6c-cidrs-2.txt"
+    r5=$(r6_check "$O/r6c-cidrs-0.txt" "$O/r6c-cidrs-2.txt" "$n,$j5"); r5=${r5//"$n has no CIDR"/}; r5=${r5#; }; r5=${r5%; }
+    [ -n "$r5" ] && why+=" other Nodes: $r5;"
+    case "$jc5" in none|"") why+=" fresh joiner $j5 got no CIDR;" ;; esac
+    rk_any delete node "$j5" --wait=false >/dev/null; rm -rf "/var/tmp/rk-$j5"
+    local ev="Node $sh0; agent rc=$rc (124 = still running after 90 s); refusal: ${lj:-none}; lease: ${lease:-none}; pod phase|ip|statuses: ${pod:-none}; Event: ${ev5:-none}; fresh joiner $j5=${jc5:-none}"
+    [ -z "$why" ] && case_line "$cn" PASS "$ev; voters /readyz 200, rkn1..3 Ready, Node unchanged, PodCIDRInconsistent raised, other Nodes still allocated (r6c-agent.log, r6c-cidrs-*.txt)" \
       || case_line "$cn" FAIL "$why :: $ev (r6c-agent.log, r6c-cidrs-*.txt)"
     rk_any delete pod -n default rkx-r6c-pod --grace-period=0 --force >/dev/null 2>&1; rk_any delete node "$n" --wait=false >/dev/null; rm -rf "/var/tmp/rk-$n"
   }
