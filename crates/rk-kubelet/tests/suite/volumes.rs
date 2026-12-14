@@ -3292,10 +3292,12 @@ async fn raw_block_claims_are_refused_before_volume_setup() {
     h.kubelet.shutdown().await;
 }
 
-/// rc16 RC16FC-05 / -06 through the pod worker: the node stage / publish
-/// secrets are resolved (a missing one holds the pod) and the CSIDriver
+/// rc16 RC16FC-05 / -06 through the pod worker: the CSIDriver
 /// fsGroupPolicy plus the pod's fsGroup / fsGroupChangePolicy reach the
-/// planned CSI volume handed to the CSI host.
+/// planned CSI volume handed to the CSI host. Node stage / publish Secrets
+/// are resolved by the CSI host per operation (audit2 RC16FC-06-A), never
+/// at planning: a missing one does not hold planning or the periodic
+/// refresh (projected tokens), and no value is ever planned.
 #[tokio::test(start_paused = true)]
 async fn csi_node_secrets_and_fs_group_reach_the_csi_volume_plan() {
     use rk_api_storage::{CSIDriver, CSIDriverSpec};
@@ -3333,33 +3335,15 @@ async fn csi_node_secrets_and_fs_group_reach_the_csi_volume_plan() {
         ..v1::PodSecurityContext::default()
     }));
     let uid = h.create_pod(&p).metadata.uid;
-    wait_until(
-        "FailedMount (secret missing)",
-        Duration::from_secs(60),
-        || h.has_event("FailedMount", "nodeStageSecretRef default/stage-creds"),
-    )
-    .await;
-    assert_held(&h, "sec", &uid);
-    let secret = |name: &str, key: &str, value: &str| {
-        let mut s = v1::Secret::default();
-        s.metadata.namespace = NS.to_owned();
-        s.metadata.name = name.to_owned();
-        s.data = Some(BTreeMap::from([(
-            key.to_owned(),
-            Some(value.as_bytes().to_vec()),
-        )]));
-        s
-    };
-    h.api
-        .create(&secret("stage-creds", "password", "stage-value"))
-        .expect("stage secret");
-    h.api
-        .create(&secret("publish-creds", "token", "publish-value"))
-        .expect("publish secret");
+    // Neither Secret exists: planning is not held by them.
     wait_until("running", Duration::from_secs(120), || {
         h.pod("sec").is_some_and(|p| p.status.phase == "Running")
     })
     .await;
+    assert!(
+        !h.has_event("FailedMount", "stage-creds"),
+        "planning must not wait on node Secrets"
+    );
     let csi = h
         .vols
         .plans(&uid)
@@ -3370,18 +3354,13 @@ async fn csi_node_secrets_and_fs_group_reach_the_csi_volume_plan() {
             _ => None,
         })
         .expect("CSI plan");
-    assert_eq!(
-        csi.node_stage_secrets.0,
-        BTreeMap::from([("password".to_owned(), "stage-value".to_owned())])
-    );
-    assert_eq!(
-        csi.node_publish_secrets.0,
-        BTreeMap::from([("token".to_owned(), "publish-value".to_owned())])
-    );
     assert_eq!(csi.fs_group_policy, "File");
     assert_eq!(csi.fs_group, Some(2345));
     assert_eq!(csi.fs_group_change_policy, "OnRootMismatch");
     let shown = format!("{csi:?}");
-    assert!(!shown.contains("stage-value") && !shown.contains("publish-value"));
+    assert!(
+        shown.contains("stage-creds") && shown.contains("publish-creds"),
+        "{shown}"
+    );
     h.kubelet.shutdown().await;
 }
