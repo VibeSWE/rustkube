@@ -12,6 +12,16 @@
 //   - <stem>.restored.json what K3s writes back for the decoded object
 //     (storage re-encode): the expected `migrate export` value.
 //
+// native.input.json is a v1 CRD as RustKube may hold it (conversion service
+// without port, non-canonical raw JSON `1.0` / unsorted keys); native.v1.json
+// and native.restored.json are what upstream serves and stores for it.
+// widgets.precise.bits holds math.Float64bits(0.9007199254740993), the
+// `precise` field's bound and default (F-329 A2-1).
+//
+// `go run gen.go check <dir> <fixtures>` decodes every <stem>.exported.json in
+// <dir> (written by the Rust export tests) with the upstream storage codec and
+// requires upstream's v1 view of it to equal <fixtures>/<stem>.v1.json.
+//
 // widgets/gadgets are created through the v1 API (internal -> storage), the
 // shape every CRD of a current cluster has. oldies/relics are legacy
 // pre-1.22 v1beta1 objects (written verbatim, no defaults) exercising the
@@ -26,8 +36,13 @@ package main
 
 import (
 	"bytes"
+	stdjson "encoding/json"
+	"fmt"
+	"math"
 	"os"
 	"path/filepath"
+	"reflect"
+	"strings"
 	"time"
 
 	"k8s.io/apiextensions-apiserver/pkg/apis/apiextensions"
@@ -64,6 +79,10 @@ func widgetSchema() *v1.CustomResourceValidation {
 					"size":  {Type: "integer", Format: "int32", Minimum: ptr(1.0), Maximum: ptr(100.0), Default: raw(`3`)},
 					"ratio": {Type: "number", MultipleOf: ptr(0.5), Default: raw(`1.5`)},
 					"big":   {Type: "number", Default: raw(`1e+21`)},
+					"precise": {
+						Type: "number", Maximum: ptr(0.9007199254740993),
+						Default: raw(`0.9007199254740993`),
+					},
 					"color": {Type: "string", Enum: []v1.JSON{{Raw: []byte(`"red"`)}, {Raw: []byte(`"blue"`)}}, Default: raw(`"red"`)},
 					"label": {Type: "string", Default: raw(`"<a & b>"`), Pattern: `^[^\n]*$`},
 					"port": {
@@ -289,6 +308,67 @@ func relics() *v1beta1.CustomResourceDefinition {
 	}
 }
 
+// nativeInput: a v1 CRD as a RustKube store may hold it.
+const nativeInput = `{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition",
+ "metadata":{"name":"natives.example.com","uid":"0b6f2a54-1d1e-4c37-9a0e-5f8a7c1d2e05","generation":2,
+  "creationTimestamp":"2026-03-01T12:00:00Z"},
+ "spec":{"group":"example.com","scope":"Namespaced",
+  "names":{"plural":"natives","singular":"native","kind":"Native","listKind":"NativeList"},
+  "versions":[
+   {"name":"v1","served":true,"storage":true,"schema":{"openAPIV3Schema":{"type":"object",
+    "example":{"spec": {"b": 1, "a": 2.50}},
+    "properties":{"spec":{"type":"object","properties":{
+     "b":{"type":"number","default":1.0},
+     "a":{"type":"number","default":2.50,"enum":[2.50, 3]}}}}}}},
+   {"name":"v2","served":true,"storage":false,"schema":{"openAPIV3Schema":{"type":"object",
+    "example":{"spec": {"b": 1, "a": 2.50}},
+    "properties":{"spec":{"type":"object","properties":{
+     "b":{"type":"number","default":1.0},
+     "a":{"type":"number","default":2.50,"enum":[2.50, 3]}}}}}}}],
+  "conversion":{"strategy":"Webhook","webhook":{"conversionReviewVersions":["v1"],
+   "clientConfig":{"service":{"namespace":"native-system","name":"native-webhook"}}}}},
+ "status":{"acceptedNames":{"plural":"natives","singular":"native","kind":"Native","listKind":"NativeList"},
+  "storedVersions":["v1"]}}`
+
+func canonical(b []byte) interface{} {
+	var v interface{}
+	must(stdjson.Unmarshal(b, &v))
+	return v
+}
+
+func check(dir, fixtures string, codecs serializer.CodecFactory, storage, served runtime.Codec) {
+	entries, err := os.ReadDir(dir)
+	must(err)
+	n := 0
+	for _, e := range entries {
+		stem, ok := strings.CutSuffix(e.Name(), ".exported.json")
+		if !ok {
+			continue
+		}
+		exported, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		must(err)
+		obj, err := runtime.Decode(storage, exported)
+		if err != nil {
+			fmt.Printf("FAIL %s: upstream storage decode: %v\n", stem, err)
+			os.Exit(1)
+		}
+		got, err := runtime.Encode(served, obj)
+		must(err)
+		want, err := os.ReadFile(filepath.Join(fixtures, stem+".v1.json"))
+		must(err)
+		if !reflect.DeepEqual(canonical(got), canonical(want)) {
+			fmt.Printf("FAIL %s: upstream v1 view differs\n got: %s\nwant: %s\n", stem, got, want)
+			os.Exit(1)
+		}
+		fmt.Printf("ok %s\n", stem)
+		n++
+	}
+	if n == 0 {
+		fmt.Println("FAIL: no *.exported.json")
+		os.Exit(1)
+	}
+}
+
 func main() {
 	outDir := os.Args[1]
 	scheme := runtime.NewScheme()
@@ -298,6 +378,10 @@ func main() {
 	storage := codecs.LegacyCodec(v1beta1.SchemeGroupVersion, v1.SchemeGroupVersion)
 	served := codecs.LegacyCodec(v1.SchemeGroupVersion)
 	plain := json.NewSerializerWithOptions(json.DefaultMetaFactory, scheme, scheme, json.SerializerOptions{})
+	if outDir == "check" {
+		check(os.Args[2], os.Args[3], codecs, storage, served)
+		return
+	}
 
 	write := func(stem, suffix string, b []byte) {
 		must(os.WriteFile(filepath.Join(outDir, stem+suffix), b, 0o644))
@@ -332,4 +416,13 @@ func main() {
 	fromV1("gadgets", gadgets())
 	verbatim("oldies", oldies())
 	verbatim("relics", relics())
+
+	write("widgets", ".precise.bits", []byte(fmt.Sprintf("%016x\n", math.Float64bits(0.9007199254740993))))
+	write("native", ".input.json", []byte(nativeInput))
+	// What the API server does with a v1 write: decode (v1 defaults), store.
+	native, err := runtime.Decode(codecs.UniversalDecoder(), []byte(nativeInput))
+	must(err)
+	stored, err := runtime.Encode(storage, native)
+	must(err)
+	emit("native", stored)
 }
