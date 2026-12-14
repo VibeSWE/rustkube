@@ -2224,11 +2224,13 @@ fn journals_behind_an_alias_are_not_read() {
     let read = |dirs: &[PathBuf], unsafe_paths: &[(PathBuf, String)]| {
         let (mut out, mut warnings) = (Vec::new(), Vec::new());
         let probe = crate::colocation::Host;
+        let h = handles::Handles::open(dirs, &mountinfo()).unwrap();
         scan::cni_sources(
             dirs,
             unsafe_paths,
             &probe,
             Some(&[][..]),
+            &h,
             &mut out,
             &mut warnings,
         );
@@ -2254,10 +2256,97 @@ fn journals_behind_an_alias_are_not_read() {
         &[],
         &crate::colocation::Host,
         None,
+        &handles::Handles::open(core::slice::from_ref(&real), &mountinfo()).unwrap(),
         &mut out,
         &mut warnings,
     );
     assert!(out.is_empty());
+}
+
+fn mountinfo() -> String {
+    std::fs::read_to_string("/proc/self/mountinfo").unwrap()
+}
+
+/// A committed CNI record for `id` naming host interface `iface`, in
+/// journal dir `dir`.
+fn commit_record(dir: &Path, id: &str, iface: &str) {
+    let journal = rk_cni::ResultJournal::new(dir);
+    let cfg = rk_cni::NetworkConfigList::from_json_str(
+        r#"{"cniVersion":"1.1.0","name":"rustkube","plugins":[{"type":"loopback"}]}"#,
+        true,
+    )
+    .unwrap();
+    let att = rk_cni::Attachment::new(id, "/run/netns/sb1");
+    let pending = rk_cni::JournalEntry::new_pending(&cfg, &att);
+    journal.write_pending(&pending).unwrap();
+    let result = rk_cni::CniResult {
+        cni_version: "1.1.0".to_owned(),
+        interfaces: vec![rk_cni::Interface {
+            name: iface.to_owned(),
+            ..Default::default()
+        }],
+        ..Default::default()
+    };
+    journal.commit(&pending, result).unwrap();
+}
+
+/// F-324 R7-5 (U5), deterministic: the CNI journal dir is swapped for
+/// another between the plan and the act ([`crate::testhook`]
+/// `u5-plan-act`): its `DEL` is dropped as a provenance change, and so is
+/// the deletion of the link only it names; the swapped-in records are not
+/// read. Unswapped, the `DEL` runs (and fails here: no plugins) and the
+/// link deletion runs.
+#[test]
+fn a_journal_swapped_between_plan_and_act_drops_its_del_and_links() {
+    let tmp = tempfile::tempdir().unwrap();
+    let data = tmp.path().canonicalize().unwrap().join("data");
+    let cni = data.join("cni");
+    commit_record(&cni, "0123456789abcdef", "rk-nc-veth0");
+    let run = |swap: bool| {
+        let h = handles::Handles::open(core::slice::from_ref(&data), &mountinfo()).unwrap();
+        let (mut found, mut warnings) = (Vec::new(), Vec::new());
+        scan::cni_sources(
+            core::slice::from_ref(&data),
+            &[],
+            &crate::colocation::Host,
+            Some(&[][..]),
+            &h,
+            &mut found,
+            &mut warnings,
+        );
+        assert_eq!(found.len(), 1, "{warnings:?}");
+        let steps: Vec<Step> = found
+            .iter()
+            .cloned()
+            .map(Step::CniDel)
+            .chain([Step::DeleteLink("rk-nc-veth0".to_owned())])
+            .collect();
+        let c = cni.clone();
+        let _hook = crate::testhook::set(move |p| {
+            if p == "u5-plan-act" && swap {
+                std::fs::rename(&c, c.with_extension("old")).unwrap();
+                commit_record(&c, "fedcba9876543210", "rk-nc-veth0");
+            }
+        });
+        exec::execute(&h, &Layout::default(), &steps, &mut Vec::<u8>::new(), true)
+    };
+    let r = run(true);
+    let e = r.first().cloned().unwrap().unwrap_err();
+    assert!(
+        e.starts_with(handles::PROVENANCE) && e.contains("another directory"),
+        "{e}"
+    );
+    let e = r.get(1).cloned().unwrap().unwrap_err();
+    assert!(
+        e.contains("named only by a CNI journal that changed"),
+        "{e}"
+    );
+    assert!(cni.with_extension("old").is_dir() && cni.is_dir());
+    let r = run(false);
+    if let Some(Err(e)) = r.first() {
+        assert!(!e.starts_with(handles::PROVENANCE), "{e}");
+    }
+    assert_eq!(r.get(1), Some(&Ok(())));
 }
 
 /// A host whose worker log root is a symlink (and nothing else exists).
