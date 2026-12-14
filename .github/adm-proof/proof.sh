@@ -82,6 +82,7 @@ webhooks:
   rules:
   - {apiGroups: [""], apiVersions: [v1], resources: [configmaps], operations: [CREATE, UPDATE, DELETE], scope: Namespaced}
   - {apiGroups: [""], apiVersions: [v1], resources: [pods], operations: [DELETE], scope: Namespaced}
+  - {apiGroups: [rkadm.example.com], apiVersions: [v1], resources: [widgets], operations: [DELETE], scope: Namespaced}
   namespaceSelector: {matchLabels: {rk-adm: "1"}}
   admissionReviewVersions: [v1]
   sideEffects: None
@@ -570,10 +571,63 @@ EOF
   am=$(python3 -I -c 'import json,sys
 try: d = json.load(open(sys.argv[1])); m = d.get("metadata") or {}
 except (ValueError, OSError): print("A-body-unreadable"); sys.exit()
-print("dt=" + ("set" if m.get("deletionTimestamp") else "-") + " dgps=" + str(m.get("deletionGracePeriodSeconds")) + " raced=" + str((m.get("labels") or {}).get("raced")))' "$R/zg-$var-A.out")
+print("dt=" + ("set" if m.get("deletionTimestamp") else "-") + " dgps=" + str(m.get("deletionGracePeriodSeconds")) + " raced=" + str((m.get("labels") or {}).get("raced")) + " rv=" + str(m.get("resourceVersion", "ABSENT")))' "$R/zg-$var-A.out")
   echo "CASE pod_zero_grace_relabel_${var}_info INFO A(grace 0, ${var}) rc=$arc [$am]; B relabel rc=$brc ($(tr '\n' ' ' <"$R/zg-$var-B.out" | cut -c1-120)); after: $(getm "$PP"); reviews v/m $(revs "$m" "$pn")" | tee -a "$O/cases.txt"
+  zg_after=$(getm "$PP")
+  # r6 (c): the disappearance fallback answers 200 with the object A's update wrote, WITHOUT metadata.resourceVersion
+  if [ "$arc" = 0 ] && [[ "$am" == *" rv=ABSENT"* ]] && [ "$zg_after" = gone ]; then case_line "pod_zero_grace_fallback_no_rv_$var" PASS "A rc=0 [$am], Pod gone"
+  else case_line "pod_zero_grace_fallback_no_rv_$var" FAIL "A rc=$arc [$am], after: $zg_after (want 200 without metadata.resourceVersion, the Pod gone)"; fi
   k delete pod "$pn" -n "$NS" --grace-period=0 --force >/dev/null 2>&1 || true
 done
+# ---- r6 held cases (coordinator 2026-12-14, audit2 on r5)
+# (a) an RV-pinned Background delete of an orphan-held ConfigMap, paused in its first review while B deletes it: A -> 404
+orph_cm rk-r6-orph | k apply -f - >/dev/null 2>>"$O/ops.err" || true
+g0=$(getm "$CMP/rk-r6-orph"); rv0=$(fld rv "$g0"); m=$(mark); echo rk-r6-orph >>"$R/slow.txt"
+printf '{"kind":"DeleteOptions","apiVersion":"v1","propagationPolicy":"Background","preconditions":{"resourceVersion":"%s"}}' "$rv0" >"$R/r6a-A.json"
+( arc=0; k delete --raw "$CMP/rk-r6-orph" -f "$R/r6a-A.json" >"$R/r6a-A.out" 2>&1 || arc=$?; echo "$arc" >"$R/r6a-A.rc" ) &
+apid=$!; sleep 1.5
+brc=0; bout=$(drc "$CMP/rk-r6-orph" '{"kind":"DeleteOptions","apiVersion":"v1","propagationPolicy":"Background"}') || brc=$?
+wait "$apid" || true; arc=$(cat "$R/r6a-A.rc" 2>/dev/null || echo "?"); aout=$(cat "$R/r6a-A.out" 2>/dev/null); sleep 1
+ca=$(cls "$arc" "$aout"); cb=$(cls "$brc" "$bout"); ga=$(getm "$CMP/rk-r6-orph"); cp "$R"/r6a-A.out "$O/" 2>/dev/null || true
+why="before $g0; A (pinned rv=$rv0, held) -> $ca $(bsum "$aout"); B (unpinned) -> $cb; after: $ga; reviews v/m $(revs "$m" rk-r6-orph)"
+if [ "$ca" = 404 ] && [ "$cb" = 200 ] && [ "$ga" = gone ]; then case_line orphan_pinned_paused_competing_delete_404 PASS "$why"
+else case_line orphan_pinned_paused_competing_delete_404 FAIL "$why (want A 404, not 409; B 200; gone)"; fi
+
+# (b) the orphan matrix on a CR instance (Widget, finalizers [orphan]): dry 1 review, pinned 409 kept, unpinned 2 then gone
+k apply -f - >/dev/null 2>>"$O/ops.err" <<'EOF' || log "widgets CRD apply failed"
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata: {name: widgets.rkadm.example.com}
+spec:
+  group: rkadm.example.com
+  scope: Namespaced
+  names: {plural: widgets, singular: widget, kind: Widget}
+  versions: [{name: v1, served: true, storage: true, schema: {openAPIV3Schema: {type: object, x-kubernetes-preserve-unknown-fields: true}}}]
+EOF
+for _ in $(seq 1 30); do [ "$(k get crd widgets.rkadm.example.com -o 'jsonpath={.status.conditions[?(@.type=="Established")].status}' 2>/dev/null)" = True ] && break; sleep 1; done
+sleep 3   # discovery + webhook matching for the new resource
+WDP=/apis/rkadm.example.com/v1/namespaces/$NS/widgets
+orph_w() { printf 'apiVersion: rkadm.example.com/v1\nkind: Widget\nmetadata: {name: %s, namespace: %s, finalizers: [orphan]}\nspec: {k: v}\n' "$1" "$NS"; }
+orph_w rk-w-orph | k apply -f - >/dev/null 2>>"$O/ops.err" || log "widget rk-w-orph apply failed: $(tail -n 1 "$O/ops.err")"
+g0=$(getm "$WDP/rk-w-orph"); rv0=$(fld rv "$g0")
+m=$(mark); rc=0; out=$(drc "$WDP/rk-w-orph" '{"kind":"DeleteOptions","apiVersion":"v1","propagationPolicy":"Background","dryRun":["All"]}') || rc=$?
+sleep 1; r=$(revs "$m" rk-w-orph); g1=$(getm "$WDP/rk-w-orph")
+why="Widget before: $g0; dryRun=All Background -> rc=$rc body $(bsum "$out"); reviews v/m: $r; GET after: $g1"
+[ "$g0" != gone ] && [ "$rc" = 0 ] && [[ "$r" == "1 1 dry=['True']"* ]] && [ "$g1" = "$g0" ] && case_line cr_orphan_last_dryrun_one_review PASS "$why" \
+  || case_line cr_orphan_last_dryrun_one_review FAIL "$why (want rc 0, exactly 1 dry review per hook, object unchanged)"
+m=$(mark); rc=0; out=$(drc "$WDP/rk-w-orph" "{\"kind\":\"DeleteOptions\",\"apiVersion\":\"v1\",\"propagationPolicy\":\"Background\",\"preconditions\":{\"resourceVersion\":\"$rv0\"}}") || rc=$?
+sleep 1; r=$(revs "$m" rk-w-orph); g2=$(getm "$WDP/rk-w-orph")
+why="Widget preconditions.resourceVersion=$rv0 Background -> rc=$rc body $(bsum "$out"); reviews v/m: $r; GET after: $g2"
+[ "$rc" != 0 ] && grep -qiE 'conflict|409' <<<"$out" && [[ "$r" == "1 1 "* ]] && [ "$g2" != gone ] && case_line cr_orphan_last_rv_pinned_live_conflicts PASS "$why" \
+  || case_line cr_orphan_last_rv_pinned_live_conflicts FAIL "$why (want 409 Conflict after exactly 1 review per hook, the object still present)"
+orph_w rk-w-orph2 | k apply -f - >/dev/null 2>>"$O/ops.err" || true
+m=$(mark); rc=0; out=$(drc "$WDP/rk-w-orph2" '{"kind":"DeleteOptions","apiVersion":"v1","propagationPolicy":"Background"}') || rc=$?
+sleep 1; r=$(revs "$m" rk-w-orph2); g3=$(getm "$WDP/rk-w-orph2")
+why="Widget unpinned Background -> rc=$rc body $(bsum "$out"); reviews v/m: $r; GET after: $g3"
+[ "$rc" = 0 ] && [[ "$r" == "2 2 "* ]] && [ "$g3" = gone ] && case_line cr_orphan_last_unpinned_live_deletes PASS "$why" \
+  || case_line cr_orphan_last_unpinned_live_deletes FAIL "$why (want 200, exactly 2 reviews per hook, the object gone)"
+k patch widget rk-w-orph -n "$NS" --type=merge -p '{"metadata":{"finalizers":null}}' >/dev/null 2>&1 || true
+
 log "[last] Pod DELETE gracePeriodSeconds=int64 max (killed the server on rc16 and r4b: run last, then check the server survived)"
 pgcase pod_delete_grace_max rk-pgmax "{\"kind\":\"DeleteOptions\",\"apiVersion\":\"v1\",\"gracePeriodSeconds\":$I64MAX}" "o.get('gracePeriodSeconds') == $I64MAX" "$I64MAX"
 sleep 5

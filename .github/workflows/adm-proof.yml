@@ -5,7 +5,7 @@
 name: adm-proof
 on:
   push:
-    branches: ["t3/adm-proof-gha", "t3/adm-proof-gha-r3", "t3/adm-proof-gha-r4", "t3/adm-proof-gha-r5"]
+    branches: ["t3/adm-proof-gha", "t3/adm-proof-gha-r3", "t3/adm-proof-gha-r4", "t3/adm-proof-gha-r5", "t3/adm-proof-gha-r6"]
 permissions:
   contents: read
 concurrency:
@@ -32,6 +32,7 @@ jobs:
           . wf/.github/adm-proof/params.env
           S=${{ matrix.side }}; S=${S^^}
           c=${S}_COMMIT; h=${S}_SHA256
+          [[ "${!c}" =~ ^[0-9a-f]{40}$ ]] || { echo "${S}_COMMIT must be a full 40-hex commit (got: ${!c:-empty})"; exit 1; }
           { echo "commit=${!c}"; echo "sha=${!h}"; echo "rustc=$RC_RUSTC"; echo "gcc=$RC_GCC"; } >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
