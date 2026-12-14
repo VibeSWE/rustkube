@@ -3703,7 +3703,12 @@ impl<E: KubeletEnv> Worker<E> {
     /// confined by its requested `Localhost` profile. Ephemeral containers
     /// are one-shot, so it is never replaced ([`Self::sync_ephemeral`]
     /// skips an exited incarnation).
-    async fn stop_unconfined_ephemeral(&self, pod: &v1::Pod, cur: &ContainerInfo, why: &str) {
+    async fn stop_unconfined_ephemeral(
+        &self,
+        pod: &v1::Pod,
+        cur: &ContainerInfo,
+        why: &str,
+    ) -> bool {
         let msg = format!(
             "Container {} is not confined by its requested AppArmor profile ({why}), \
              will not be restarted",
@@ -3711,7 +3716,7 @@ impl<E: KubeletEnv> Worker<E> {
         );
         self.sh.probes.stop(&cur.id);
         let host = self.probe_host();
-        let _stopped = kill_container(
+        kill_container(
             &self.sh,
             pod,
             cur,
@@ -3725,7 +3730,7 @@ impl<E: KubeletEnv> Worker<E> {
                 ordering: None,
             },
         )
-        .await;
+        .await
     }
 
     /// Kills running containers that must be recreated: a failed liveness /
@@ -3738,8 +3743,11 @@ impl<E: KubeletEnv> Worker<E> {
                 continue;
             };
             let Some((spec, _)) = find_spec(&pod, &cur.name) else {
-                if let Some(why) = self.st.confinement_failed.remove(&cur.id) {
-                    self.stop_unconfined_ephemeral(&pod, cur, &why).await;
+                // F340-R3-12: the decision is kept until the stop is confirmed.
+                if let Some(why) = self.st.confinement_failed.get(&cur.id).cloned() {
+                    if self.stop_unconfined_ephemeral(&pod, cur, &why).await {
+                        self.st.confinement_failed.remove(&cur.id);
+                    }
                     killed = true;
                 }
                 continue;
@@ -3749,61 +3757,54 @@ impl<E: KubeletEnv> Worker<E> {
                 .started_image
                 .get(&cur.id)
                 .is_some_and(|img| *img != spec.image);
-            let (grace, msg) = if let Some(why) = self.st.confinement_failed.remove(&cur.id) {
+            let unconfined = self.st.confinement_failed.get(&cur.id).cloned();
+            let (grace, msg, forced) = if let Some(why) = unconfined {
                 // F-303: replaced through a confined create whatever the
                 // restart policy (an old runtime refuses that create).
                 self.st.spec_changed.insert(cur.id.clone());
-                (
-                    pod_grace(&pod),
-                    format!(
-                        "Container {} is not confined by its requested AppArmor profile ({why}), \
-                         will be replaced",
-                        cur.name
-                    ),
-                )
+                let msg = format!(
+                    "Container {} is not confined by its requested AppArmor profile ({why}), \
+                     will be replaced",
+                    cur.name
+                );
+                (pod_grace(&pod), msg, true)
             } else if changed {
                 self.st.spec_changed.insert(cur.id.clone());
-                (
-                    pod_grace(&pod),
-                    format!(
-                        "Container {} definition changed, will be restarted",
-                        cur.name
-                    ),
-                )
+                let msg = format!(
+                    "Container {} definition changed, will be restarted",
+                    cur.name
+                );
+                (pod_grace(&pod), msg, true)
+            } else if self.replace_forced(&cur.id) {
+                // F340-R3-12: a replacement decided earlier (this process or
+                // before a restart) whose stop was never confirmed.
+                let msg = format!("Container {} will be replaced", cur.name);
+                (pod_grace(&pod), msg, true)
             } else if let Some(kind) = self.sh.probes.unhealthy(&cur.id) {
                 let probe = match kind {
                     ProbeKind::Startup => spec.startup_probe.as_deref(),
                     _ => spec.liveness_probe.as_deref(),
                 };
                 self.st.probe_killed.insert(cur.id.clone());
-                (
-                    probe_kill_grace(&pod, probe),
-                    format!(
-                        "Container {} failed {} probe, will be restarted",
-                        cur.name,
-                        kind.label().to_ascii_lowercase()
-                    ),
-                )
+                let msg = format!(
+                    "Container {} failed {} probe, will be restarted",
+                    cur.name,
+                    kind.label().to_ascii_lowercase()
+                );
+                (probe_kill_grace(&pod, probe), msg, false)
             } else {
                 continue;
             };
-            // F-340: the obligation to replace it is durable before the stop
-            // (a kubelet crash after it never reads a clean exit on SIGTERM
-            // as completion); without that write it is not stopped (retried).
-            if let Some(e) = self
-                .st
-                .journal
-                .get_mut(&cur.name)
-                .filter(|e| e.current.id == cur.id)
-            {
-                e.mark_replace();
-            }
-            if self.persist_journal().is_err() {
+            // F-340 rule 2: the replacement is durable before the stop (a
+            // kubelet crash after it never reads a clean exit on SIGTERM as
+            // completion); without that write it is not stopped (retried,
+            // the decision kept).
+            if !self.persist_replacement(cur, forced) {
                 continue;
             }
             self.sh.probes.stop(&cur.id);
             let host = self.probe_host();
-            let _stopped = kill_container(
+            let stopped = kill_container(
                 &self.sh,
                 &pod,
                 cur,
@@ -3818,6 +3819,9 @@ impl<E: KubeletEnv> Worker<E> {
                 },
             )
             .await;
+            if stopped {
+                self.st.confinement_failed.remove(&cur.id);
+            }
             killed = true;
         }
         killed
@@ -4034,7 +4038,7 @@ impl<E: KubeletEnv> Worker<E> {
                 if groups
                     .get(&c.name)
                     .and_then(|g| g.current.as_ref())
-                    .is_some_and(|cur| cur.id != old_id)
+                    .is_some_and(|cur| cur.id != old_id && cur.started_ns > 0)
                 {
                     self.sh.alloc.clear_resize_restart(&self.uid, &c.name).ok();
                 }
@@ -4149,6 +4153,11 @@ impl<E: KubeletEnv> Worker<E> {
                     continue;
                 }
                 self.st.spec_changed.insert(cur.id.clone());
+                // F340-R3-5: the replacement is in the journal before the
+                // stop; until it is, nothing is stopped (retried next sync).
+                if !self.persist_replacement(cur, true) {
+                    continue;
+                }
                 self.sh.probes.stop(&cur.id);
                 let msg = format!("Container {} resize requires restart", c.name);
                 let how = Kill {
@@ -4371,7 +4380,7 @@ impl<E: KubeletEnv> Worker<E> {
         let code = x.exit.as_ref().map_or(0, |e| e.code);
         let policy = restart_policy(&self.pod);
         container_should_restart(c, policy, code)
-            || self.st.spec_changed.contains(&x.id)
+            || self.replace_forced(&x.id)
             || (restarts_on_failure(c, policy)
                 && (self.st.probe_killed.contains(&x.id) || self.journal_replace(&x.id)))
     }
@@ -4546,7 +4555,7 @@ impl<E: KubeletEnv> Worker<E> {
                 // before any app container — even if it exited 0 on SIGTERM.
                 Some(x)
                     if x.state == ContainerRunState::Exited
-                        && (self.st.spec_changed.contains(&x.id)
+                        && (self.replace_forced(&x.id)
                             || self
                                 .st
                                 .started_image
@@ -4570,9 +4579,7 @@ impl<E: KubeletEnv> Worker<E> {
                 }
                 Some(x) if x.state == ContainerRunState::Exited => {
                     let code = x.exit.as_ref().map_or(0, |e| e.code);
-                    if container_should_restart(c, &policy, code)
-                        || self.st.spec_changed.contains(&x.id)
-                    {
+                    if container_should_restart(c, &policy, code) || self.replace_forced(&x.id) {
                         Box::pin(self.restart(c, x, true)).await?;
                     }
                     return Ok(false);
@@ -4656,9 +4663,13 @@ impl<E: KubeletEnv> Worker<E> {
         // not restart a success (F340-R3-11).
         let to_start = apps.iter().any(|c| {
             j.get(&c.name).is_none_or(|e| {
+                // F340-R3-5: a replacement owed whatever the policy (a
+                // durable resize restart included) is reconciled here,
+                // before any withhold decision.
                 let succeeded = e.current.phase == Phase::Exited
                     && e.current.exit.as_ref().is_some_and(|x| x.code == 0)
-                    && !e.replace;
+                    && !e.replace
+                    && !self.replace_forced(&e.current.id);
                 !(e.held || (completes_on_success(c, policy) && succeeded))
             })
         });
@@ -4754,6 +4765,47 @@ impl<E: KubeletEnv> Worker<E> {
             .journal
             .values()
             .any(|e| e.replace && e.current.id == id)
+    }
+
+    /// F-340 rule 2: a replacement of attempt `id` owed whatever the restart
+    /// policy, decided in this process (`spec_changed`) or durably before a
+    /// stop: journal `forced`, or (F340-R3-5) the allocation-side
+    /// `RestartContainer` obligation recorded against that attempt, which
+    /// both survive a kubelet restart and a lost runtime.
+    fn replace_forced(&self, id: &str) -> bool {
+        self.st.spec_changed.contains(id)
+            || self.st.journal.values().any(|e| {
+                e.current.id == id
+                    && (e.forced
+                        || self
+                            .sh
+                            .alloc
+                            .resize_restart_id(&self.uid, &e.name)
+                            .is_some_and(|r| r == id))
+            })
+    }
+
+    /// F-340 rule 2 (F340-R3-5, R3-6, R3-12): the one gate before every stop
+    /// that replaces a running (or unknown) container: a kill for restart, a
+    /// spec change, a `RestartContainer` resize, an unconfined adoption, a
+    /// container in the CRI unknown state. The replacement (`forced`: owed
+    /// whatever the restart policy) is merged into the journal and fsynced
+    /// first. `false` if it is not durable (no live journal entry for this
+    /// attempt yet, or the write failed): nothing may be stopped, and the
+    /// caller keeps its decision and retries.
+    fn persist_replacement(&mut self, cur: &ContainerInfo, forced: bool) -> bool {
+        let Some(e) = self
+            .st
+            .journal
+            .get_mut(&cur.name)
+            .filter(|e| e.current.id == cur.id)
+        else {
+            return false;
+        };
+        let _advanced = e.observe(&Observed::of(cur), false);
+        let live = matches!(e.current.phase, Phase::Running | Phase::Unknown);
+        let _changed = e.mark_replace(forced);
+        live && self.persist_journal().is_ok()
     }
 
     /// `name` restarts whatever it exits with (a sidecar, or an app
@@ -5159,7 +5211,7 @@ impl<E: KubeletEnv> Worker<E> {
                 .get_mut(&x.name)
                 .filter(|e| e.current.id == x.id)
             {
-                e.mark_replace();
+                e.mark_replace(false);
             }
         }
         self.persist_journal()
@@ -5225,7 +5277,29 @@ impl<E: KubeletEnv> Worker<E> {
     /// Stops a container in the indeterminate [`ContainerRunState::Unknown`]
     /// state (upstream kills it before any restart, so two instances never
     /// run): the next sync acts on the definite state the runtime reports.
+    /// F340-R3-6: upstream selects the restart first, whatever the restart
+    /// policy (`ShouldContainerBeRestarted`, `container/helpers.go:96-109`;
+    /// `computePodActions`, `kuberuntime_manager.go:1410-1428`), so the
+    /// replacement is durable before the stop and survives a clean exit
+    /// and a kubelet restart; without that write nothing is stopped.
+    ///
+    /// A regular init container is restarted only when its restart policy
+    /// restarts on failure (`computeInitContainerActions`, an unknown state
+    /// counts as failed: `kuberuntime_container.go:1243-1272`); an ephemeral
+    /// container is never restarted.
     async fn stop_unknown(&mut self, x: &ContainerInfo) {
+        let pod = Arc::clone(&self.pod);
+        let forced = match find_spec(&pod, &x.name) {
+            Some((c, true)) if !crate::status::is_sidecar(c) => {
+                restarts_on_failure(c, restart_policy(&pod))
+            }
+            Some(_) => true,
+            None => false,
+        };
+        if !self.persist_replacement(x, forced) {
+            self.set_wake(UNKNOWN_STATE_RESYNC);
+            return;
+        }
         self.sh.probes.stop(&x.id);
         if let Err(e) = self
             .sh
