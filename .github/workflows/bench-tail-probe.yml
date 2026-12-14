@@ -1,0 +1,71 @@
+# bench-tail probe (scratch branch t3/bench-tail-probe, never merged): is the 3-node write/etcd p99 tail of rc-bench
+# run 49197608577 the runner disk or RustKube's commit path? Each job runs three-k3s AND three-rustkube back to back
+# on ONE hosted runner (order alternated across jobs) with the rc16 RC tools and the rc16 bytes that run built and
+# sha-verified, plus disk facts, an fsync-pattern bench, bpftrace durability-syscall histograms and /metrics dumps.
+name: bench-tail-probe
+
+on:
+  push:
+    branches: ["t3/bench-tail-probe"]
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: bench-tail-probe-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  pair:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { id: p1, order: k3s-first }
+          - { id: p2, order: rk-first }
+          - { id: p3, order: k3s-first }
+          - { id: p4, order: rk-first }
+    steps:
+      - name: Free runner disk
+        run: sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+      - uses: actions/checkout@v4
+        with:
+          path: wf
+      - name: RC commit
+        run: |
+          set -euo pipefail
+          . wf/.github/rc-bench/params.env
+          echo "RC_COMMIT=$RC_COMMIT" >> "$GITHUB_ENV"
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.RC_COMMIT }}
+          path: rc
+      - name: rc16 bytes from rc-bench run 49197608577 (built + sha-gated there)
+        uses: actions/download-artifact@v4
+        with:
+          name: rk-bench-bin-d7191ee74d051a3d02c0d0a8f1695f91f85f668c
+          path: dl
+          run-id: 49197608577
+          github-token: ${{ github.token }}
+      - name: Verify bytes against the RC manifest sha256
+        run: |
+          set -euo pipefail
+          . wf/.github/rc-bench/params.env
+          got=$(sha256sum dl/rustkube | cut -c1-64); echo "got $got want $RC_SHA256"; [ "$got" = "$RC_SHA256" ]
+      - name: Probe tools
+        run: |
+          sudo rm -f /etc/apt/sources.list.d/microsoft-prod.list
+          sudo apt-get update -qq || true
+          sudo apt-get install -y -qq bpftrace strace >/dev/null || echo "bpftrace unavailable"
+          bpftrace --version || true
+      - name: pair ${{ matrix.id }} (${{ matrix.order }})
+        run: bash wf/.github/bench-tail-probe/pair.sh ${{ matrix.order }} res
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: probe-${{ matrix.id }}-${{ matrix.order }}
+          path: res
+          retention-days: 14
