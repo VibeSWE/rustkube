@@ -52,6 +52,10 @@
 # they write is INFO (`<id>_info INFO would-be PASS|FAIL`), never counted.
 set -euo pipefail
 B=$1; O=$2; B2=${3:-$1}; B16=${4:-$1}   # <rc16-bin-dir>: the rollback target bytes (R4-5)
+# r10 (coordinator 2026-12-14): r9x_extip_port_eq_other_nodeport_live_kept [RC16FC-07-R9-1] and
+#   r9x_reject_only_local_vip_serving_nodeport_live_kept [RC16FC-07-R9-2]: a live UDP session survives an agent restart (no
+#   conntrack DESTROY) while a stale NodePort entry on the same port (reply from no endpoint) is deleted (guard sub-check).
+#   Judged against the live-VIP requirement, no kind comparison (upstream's port-only rule deletes both). LB ingress leg not run.
 R9K=${5:-}   # the kind oracle's r9 role sets (r9_kind.sh); missing = every r9 case FAILs "no kind oracle record"
 mkdir -p "$O"; : >"$O/cases.txt"
 HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../.." && pwd); H=$REPO/tools/two-node-cluster
@@ -64,7 +68,8 @@ log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/dp.log"; }
 # [parity]-counted (the accepted owner rule)
 declare -A TAG=([r9_restart_udp_slice_down]="[RC16FC-07-R8-2]" [r9_endpoint_removed_live]="[RC16FC-07-R8-1]"
   [r9_endpoint_removed_down]="[RC16FC-07-R8-1]" [r9_service_emptied_live]="[RC16FC-07-R8-3]" [r9_nodeport_backend_changed_live]="[RC16FC-07-R8-6]"
-  [r9_nodeport_backend_changed_down]="[RC16FC-07-R8-7]")
+  [r9_nodeport_backend_changed_down]="[RC16FC-07-R8-7]"
+  [r9x_extip_port_eq_other_nodeport_live_kept]="[RC16FC-07-R9-1]" [r9x_reject_only_local_vip_serving_nodeport_live_kept]="[RC16FC-07-R9-2]")
 GUARDS=" r9_restart_no_udp_slice_down r9_service_only_change_live r9_service_emptied_down udp_reject_vip_nodeport_collision udp_disable_reenable_reconciles live_anchor_death_removes agent_fake_runtime_proxy_removes server_stop_runtime_removes rollback_rc16_proxy_off rollback_rc16_proxy_on_after_reboot "
 case_line() { # id PASS|FAIL text; with CASE_INFO set (the superseded r7/r8 semantics) the line is INFO, never counted
   local t="${TAG[$1]:-[parity]}"; [ "${GUARDS/ $1 /}" != "$GUARDS" ] && t="[parity] guard"
@@ -684,6 +689,81 @@ EOF
   k delete svc -n rkdp rkdp-rj --wait=false >/dev/null 2>&1 || true; k delete endpointslice -n rkdp rkdp-rj-1 >/dev/null 2>&1 || true
 }
 reject_collision_case || true
+
+# r10 (coordinator 2026-12-14, audit2 on r9 877e568a5): R9-1 / R9-2 live-session cases, judged against the live-VIP
+# requirement (not kind: upstream's port-only rule deletes both). One agent restart (an otherwise unchanged restart runs
+# the first full cleanup); guards: a stale NodePort entry per port (reply from no endpoint) must still be deleted.
+NP3=31553; NP4=31554; E3=10.77.0.209; R9X_FAKE=10.244.1.250
+r9x_present() { on rkB "sudo -n conntrack -L -p udp --orig-port-src $1 2>/dev/null | grep -c . || true"; }
+r9x_cases() {
+  ka <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: r91-a, namespace: rkdp, labels: {app: rkdp-r91a}}
+spec: {nodeName: $CP, containers: [{name: c, image: $BUSY, command: ["udpsvd", "0", "5353", "echo", "r91-a"]}]}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: r91-b, namespace: rkdp, labels: {app: rkdp-r91b}}
+spec: {nodeName: $CP, containers: [{name: c, image: $BUSY, command: ["udpsvd", "0", "5353", "echo", "r91-b"]}]}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: r92-b, namespace: rkdp, labels: {app: rkdp-r92b}}
+spec: {nodeName: $CP, containers: [{name: c, image: $BUSY, command: ["udpsvd", "0", "5353", "echo", "r92-b"]}]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: rkdp-r91np, namespace: rkdp}
+spec: {type: NodePort, selector: {app: rkdp-r91a}, ports: [{name: u, protocol: UDP, port: 5353, targetPort: 5353, nodePort: $NP3}]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: rkdp-r91x, namespace: rkdp}
+spec: {selector: {app: rkdp-r91b}, externalIPs: [$E3], ports: [{name: u, protocol: UDP, port: $NP3, targetPort: 5353}]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: rkdp-r92np, namespace: rkdp}
+spec: {type: NodePort, selector: {app: rkdp-r92b}, ports: [{name: u, protocol: UDP, port: 5353, targetPort: 5353, nodePort: $NP4}]}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: rkdp-r92rj, namespace: rkdp}
+spec: {externalIPs: [$WKIP], ports: [{name: u, protocol: UDP, port: $NP4, targetPort: 5353}]}
+EOF
+  for _ in $(seq 1 60); do [ "$(eps rkdp-r91np)" = r91-a ] && [ "$(eps rkdp-r91x)" = r91-b ] && [ "$(eps rkdp-r92np)" = r92-b ] && break; sleep 2; done
+  sleep 5
+  local p1 p2 p3; p1=$(on rkB "python3 $T/udp_flow.py $E3 40100 once $NP3" 2>&1 | tail -1); p2=$(on rkB "python3 $T/udp_flow.py $WKIP 40101 once $NP3" 2>&1 | tail -1)
+  p3=$(on rkB "python3 $T/udp_flow.py $WKIP 40102 once $NP4" 2>&1 | tail -1)
+  local ok1=yes ok2=yes; [ "$p1" = r91-b ] && [ "$p2" = r91-a ] || ok1=no; [ "$p3" = r92-b ] || ok2=no
+  [ "$ok1" = yes ] || case_line r9x_extip_port_eq_other_nodeport_live_kept_info INFO "NOT_COVERED: setup answers $E3:$NP3 '$p1' (want r91-b), $WKIP:$NP3 '$p2' (want r91-a)"
+  [ "$ok2" = yes ] || case_line r9x_reject_only_local_vip_serving_nodeport_live_kept_info INFO "NOT_COVERED: setup answer $WKIP:$NP4 '$p3' (want r92-b through the NodePort beside the reject-only rkdp-r92rj)"
+  if [ "$ok1" = yes ] || [ "$ok2" = yes ]; then
+    ctlog_start r9x "-p udp"; flow_start 40103 "$E3" $NP3; flow_start 40104 "$WKIP" $NP4; sleep 6
+    local sp; for sp in 40105:$NP3 40106:$NP4; do
+      on rkB "sudo -n conntrack -I -p udp -s $BIP -d $WKIP --sport ${sp%%:*} --dport ${sp#*:} -r $R9X_FAKE -q $BIP --reply-port-src 5353 --reply-port-dst ${sp%%:*} -t 600" >>"$O/dp.log" 2>&1 || true; done
+    local i5 i6 l3 l4 tstart tend; i5=$(r9x_present 40105); i6=$(r9x_present 40106); l3=$(r9x_present 40103); l4=$(r9x_present 40104)
+    helper stop agent >>"$O/dp.log"; sleep 3; tstart=$(date +%s); helper start agent >>"$O/dp.log"; agent_ready; sleep 20; tend=$(date +%s)
+    ctlog_stop r9x; flow_stop 40103; flow_stop 40104
+    local s5 s6 d3 d4 x3 o3 t3 x4 o4 t4; s5=$(r9x_present 40105); s6=$(r9x_present 40106)
+    d3=$(destroys r9x 40103 $((tstart - 5)) "$tend"); d4=$(destroys r9x 40104 $((tstart - 5)) "$tend")
+    read -r x3 o3 t3 < <(answers 40103 r91-b $((tend - 10)) "$tend"); read -r x4 o4 t4 < <(answers 40104 r92-b $((tend - 10)) "$tend")
+    if [ "$ok1" = yes ]; then
+      local w1="live flow 40103 -> ExternalIP $E3:$NP3 (rkdp-r91x, backend r91-b; entries before $l3) while rkdp-r91np's NodePort $NP3 serves r91-a; agent restart: DESTROY for 40103: $d3; last 10 s r91-b=$x3 other=$o3 none=$t3; guard: stale NodePort entry 40105 ($WKIP:$NP3 reply $R9X_FAKE) $i5 -> $s5"
+      if [ "$d3" -eq 0 ] && [ "$x3" -ge 5 ] && [ "$o3" -eq 0 ] && [ "${i5:-0}" -ge 1 ] && [ "${s5:-1}" -eq 0 ]; then case_line r9x_extip_port_eq_other_nodeport_live_kept PASS "$w1"
+      else case_line r9x_extip_port_eq_other_nodeport_live_kept FAIL "$w1 (want no DESTROY for the live ExternalIP flow, the guard entry deleted)"; fi
+    fi
+    if [ "$ok2" = yes ]; then
+      local w2="live flow 40104 -> $WKIP:$NP4 served by rkdp-r92np's NodePort (r92-b; entries before $l4) beside the reject-only ExternalIP rkdp-r92rj ($WKIP:$NP4, no slice); agent restart: DESTROY for 40104: $d4; last 10 s r92-b=$x4 other=$o4 none=$t4; guard: stale NodePort entry 40106 ($WKIP:$NP4 reply $R9X_FAKE) $i6 -> $s6"
+      if [ "$d4" -eq 0 ] && [ "$x4" -ge 5 ] && [ "$o4" -eq 0 ] && [ "${i6:-0}" -ge 1 ] && [ "${s6:-1}" -eq 0 ]; then case_line r9x_reject_only_local_vip_serving_nodeport_live_kept PASS "$w2"
+      else case_line r9x_reject_only_local_vip_serving_nodeport_live_kept FAIL "$w2 (want no DESTROY for the live NodePort flow, the guard entry deleted)"; fi
+    fi
+  fi
+  k delete svc -n rkdp rkdp-r91np rkdp-r91x rkdp-r92np rkdp-r92rj --wait=false >/dev/null 2>&1 || true
+  k delete pod -n rkdp r91-a r91-b r92-b --wait=false >/dev/null 2>&1 || true
+}
+r9x_cases || true
 
 reenable_case() { # R4: proxy disabled (table retired, the flow untranslated), then re-enabled: its first commit reconciles the flow
   local tre tend have
