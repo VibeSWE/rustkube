@@ -6,8 +6,8 @@
 //! late (a write whose outcome was ambiguous and that commits afterwards).
 //! It can also answer a Node update like an API server that elides an
 //! identical update (the stored object at its old `resourceVersion`, not
-//! applied), and fail the next updates of one named Node with a status code
-//! (F-326 D19).
+//! applied), fail the next updates of one named Node with a status code,
+//! and count every Node's update attempts (F-326 D19/D21-D24).
 
 use core::future::Future;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -37,6 +37,7 @@ struct Gates {
     elide_update: bool,
     /// Node name, updates left to fail, status code.
     fail_updates: Option<(String, u32, u16)>,
+    attempts: std::collections::BTreeMap<String, usize>,
     lost: Vec<LostWrite>,
 }
 
@@ -109,6 +110,11 @@ impl GateClient {
         self.gates().fail_updates = Some((name.to_owned(), n, code));
     }
 
+    /// Every update of Node `name` sent so far (failed ones included).
+    pub(crate) fn updates_of(&self, name: &str) -> usize {
+        self.gates().attempts.get(name).copied().unwrap_or(0)
+    }
+
     /// Applies every lost update now (each still preconditioned on the
     /// `resourceVersion` it carried).
     pub(crate) async fn apply_lost(&self) -> Vec<Result<RawObject, ClientError>> {
@@ -177,6 +183,9 @@ impl RkClient for GateClient {
         let nodes = target.gvr.resource == "nodes";
         let (lose, elide, fail) = {
             let mut g = self.gates();
+            if nodes {
+                *g.attempts.entry(target.name.clone()).or_default() += 1;
+            }
             let elide = nodes && core::mem::take(&mut g.elide_update);
             let mut fail = None;
             if let Some((name, left, code)) = g.fail_updates.as_mut() {
