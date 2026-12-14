@@ -16,12 +16,37 @@
 //!   concurrent binding: the Pod is removed, and every step is admitted with
 //!   0.
 //!
+//! Round 4 adds: a retry with nothing left to change writes nothing and keeps
+//! B's resourceVersion (R4-02, `etcd3/store.go:555-585`), while one that does
+//! change the object is written; and a retry that shortens a deletion whose
+//! deadline has already passed stores 1 (R4-03, `rest/delete.go:124-147`,
+//! under a controllable clock).
+//!
 //! A child of [`super`] (the delete-time option regressions).
 
 use super::*;
 
-use core::sync::atomic::AtomicBool;
+use core::sync::atomic::{AtomicBool, AtomicI64};
+use rk_api_meta::Time;
+use rk_apiserver::Clock;
 use tokio::sync::Notify;
+
+/// A clock the test moves by hand (whole seconds).
+#[derive(Clone)]
+struct TestClock(Arc<AtomicI64>);
+
+impl Clock for TestClock {
+    fn now(&self) -> Time {
+        Time::from_unix_seconds(self.0.load(Ordering::SeqCst))
+    }
+}
+
+/// 2027-01-15T08:00:00Z.
+const T0: i64 = 1_800_000_000;
+
+fn rv_of(v: &Value) -> Value {
+    v["metadata"]["resourceVersion"].clone()
+}
 
 /// After [`race`] arms it, the first `/m` review waits for `release`.
 #[derive(Clone, Default)]
@@ -195,6 +220,17 @@ async fn first_namespace_and_crd_delete_retry_reruns_the_first_delete() {
             held["metadata"]["deletionTimestamp"], b.body["metadata"]["deletionTimestamp"],
             "{target}: B's deletion timestamp is kept"
         );
+        if target.starts_with(NSS) {
+            // R4-02: nothing left to change, so nothing written.
+            assert_eq!(rv_of(&a.body), rv_of(&b.body), "{target}: A keeps B's RV");
+            assert_eq!(rv_of(held), rv_of(&b.body), "{target}: no new revision");
+        } else {
+            // The CRD finalizer runs inside B's request (`after_crd_write`)
+            // and settles the instance-free CRD before A retries, so A's
+            // retry really changes it: it re-applies the cleanup finalizer
+            // and condition, as upstream's callback does (`etcd.go:137-151`).
+            assert_ne!(rv_of(&a.body), rv_of(&b.body), "{target}: A wrote");
+        }
         let fins = held["metadata"]["finalizers"].as_array().cloned();
         if target.starts_with(NSS) {
             assert_eq!(held["spec"]["finalizers"], created["spec"]["finalizers"]);
@@ -207,6 +243,44 @@ async fn first_namespace_and_crd_delete_retry_reruns_the_first_delete() {
             );
         }
     }
+
+    // R4-02: a retry that does change the object is written. A's Orphan
+    // policy adds the orphan finalizer to the Namespace B made terminating.
+    create(&api, NSS, &ns("race-d", "none")).await;
+    let target = format!("{NSS}/race-d");
+    let n = mock.calls().len();
+    let orphan = del_opts(&json!({"gracePeriodSeconds": -1, "propagationPolicy": "Orphan"}));
+    let (a, b) = race(
+        &gate,
+        req(&api, Method::Delete, &target, &orphan),
+        del(target.clone(), ""),
+    )
+    .await;
+    assert_eq!(b.code, 200, "B: {}", b.body);
+    assert_eq!(a.code, 200, "A: {}", a.body);
+    let seen: Vec<bool> = reviews(&mock, n, "/m", neg)
+        .into_iter()
+        .map(|r| r.1)
+        .collect();
+    assert_eq!(
+        seen,
+        [false, true],
+        "admitted again on the terminating object"
+    );
+    assert_ne!(rv_of(&a.body), rv_of(&b.body), "A wrote a new revision");
+    let held = req(&api, Method::Get, &target, &Value::Null).await;
+    let held = get_ok(&held);
+    assert_eq!(rv_of(held), rv_of(&a.body));
+    assert_eq!(
+        held["metadata"]["deletionTimestamp"],
+        b.body["metadata"]["deletionTimestamp"]
+    );
+    assert!(
+        held["metadata"]["finalizers"]
+            .as_array()
+            .is_some_and(|f| f.contains(&json!("orphan"))),
+        "{held}"
+    );
 
     // Refused: a webhook refusing a terminating object refuses A's retry;
     // B's deletion stands.
@@ -444,4 +518,78 @@ async fn pod_delete_retry_keeps_zero_grace_across_a_binding() {
     assert_eq!(b.code, 201, "B: {}", b.body);
     assert_eq!(a.code, 200, "A: {}", a.body);
     assert_eq!(get("bind-c").await.code, 404, "removed");
+}
+
+/// R4-03: A (no period, the Pod's own 2 s) races B (60 s at T0) and resumes
+/// at T0+3. The retry is admitted with 2 on the terminating Pod, and its
+/// shortened deadline (T0+2) has passed, so the Pod is stored terminating at
+/// T0+3 with a period of 1. A later 1-second DELETE is then pending with no
+/// review.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pod_delete_retry_past_its_shortened_deadline_stores_one_second() {
+    let p = pki();
+    let gate = Gate::default();
+    let mock = gated_mock(&p, &gate).await;
+    let now = Arc::new(AtomicI64::new(T0));
+    let api = pipeline(&p, mock.port, true).with_clock(TestClock(Arc::clone(&now)));
+    hooks(&api, &mock, &p, &rule(&[""], &["pods"], &["DELETE"]));
+    let mut pod = pod_on("late", "node-a");
+    pod["spec"]["terminationGracePeriodSeconds"] = json!(2);
+    create(&api, PODS, &pod).await;
+    let target = format!("{PODS}/late");
+
+    let n = mock.calls().len();
+    let b = async {
+        let r = req(
+            &api,
+            Method::Delete,
+            &format!("{target}?gracePeriodSeconds=60"),
+            &Value::Null,
+        )
+        .await;
+        now.store(T0 + 3, Ordering::SeqCst);
+        r
+    };
+    let (a, b) = race(&gate, req(&api, Method::Delete, &target, &Value::Null), b).await;
+    assert_eq!(b.code, 200, "B: {}", b.body);
+    assert_eq!(
+        b.body["metadata"]["deletionTimestamp"],
+        "2027-01-15T08:01:00Z"
+    );
+    assert_eq!(a.code, 200, "A: {}", a.body);
+    let two = del_opts(&json!({"gracePeriodSeconds": 2}));
+    for path in ["/m", "/v"] {
+        assert_eq!(
+            reviews(&mock, n, path, |o| o["gracePeriodSeconds"] == 2),
+            vec![
+                (two.clone(), false, "node-a".to_owned()),
+                (two.clone(), true, "node-a".to_owned())
+            ],
+            "{path}: the shared options keep 2"
+        );
+    }
+    let stored = req(&api, Method::Get, &target, &Value::Null).await;
+    for (what, body) in [("response", &a.body), ("stored", get_ok(&stored))] {
+        assert_eq!(
+            body["metadata"]["deletionTimestamp"], "2027-01-15T08:00:03Z",
+            "{what}: {body}"
+        );
+        assert_eq!(
+            body["metadata"]["deletionGracePeriodSeconds"], 1,
+            "{what}: {body}"
+        );
+    }
+
+    // A later 1-second DELETE is pending: no review, nothing changes.
+    let n = mock.calls().len();
+    let r = req(
+        &api,
+        Method::Delete,
+        &format!("{target}?gracePeriodSeconds=1"),
+        &Value::Null,
+    )
+    .await;
+    assert_eq!(r.code, 200, "{}", r.body);
+    assert_eq!(mock.calls().len(), n, "no review");
+    assert_eq!(r.body["metadata"], get_ok(&stored)["metadata"]);
 }
