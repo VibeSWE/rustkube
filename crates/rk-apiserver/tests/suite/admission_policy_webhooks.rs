@@ -19,7 +19,8 @@
 //! (timeout error / `?timeout=` query, defaulting after mutation,
 //! `service.path` validation and webhook-configuration self-protection);
 //! [`ca_leaf`]: a self-signed CA served as its own `caBundle`;
-//! and [`options`]: `request.options` carries the decoded operation options.
+//! [`options`] and [`options_delete`]: `request.options` carries the
+//! decoded operation options (delete-time and repeated `dryRun` included).
 
 #[path = "admission_r3.rs"]
 mod r3;
@@ -32,6 +33,9 @@ mod ca_leaf;
 
 #[path = "admission_options.rs"]
 mod options;
+
+#[path = "admission_options_delete.rs"]
+mod options_delete;
 
 use core::future::Future;
 use core::pin::Pin;
