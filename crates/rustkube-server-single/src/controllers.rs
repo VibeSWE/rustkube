@@ -1969,7 +1969,8 @@ pub async fn run_node_controller_with_barrier<C>(
                     (true, _, Safety::Unsafe | Safety::Unchecked) => Reconciled::Retry,
                 };
                 match outcome {
-                    Reconciled::Done | Reconciled::Gone => queue.forget(&name),
+                    Reconciled::Done => queue.forget(&name),
+                    Reconciled::Gone => queue.add_rate_limited(name.clone()),
                     Reconciled::Waiting => queue.wait_for_block(&name),
                     Reconciled::Retry => {
                         log::warn(
