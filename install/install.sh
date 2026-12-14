@@ -294,14 +294,17 @@ else
     fatal "refused before any change (nothing was installed or modified): see above"
 fi
 
-# The checks passed: from here on this host changes.
+# The checks passed: from here on this host changes. The installed binary
+# is reused only when it is executable and holds the checked bytes (R5-7);
+# otherwise (a 0644 copy, given in place or with equal bytes from elsewhere)
+# the staged copy replaces it atomically with mode 0755.
 mkdir -p "$BIN_DIR"
-if [ "$SRC" = "$BIN" ]; then
-  :
-elif [ -f "$BIN" ] && [ "$(sha256_of "$BIN")" = "$GOT" ]; then
+if [ -f "$BIN" ] && [ -x "$BIN" ] && [ "$(sha256_of "$BIN")" = "$GOT" ]; then
   info "$BIN is already $VERSION ($GOT)"
 else
-  if [ -f "$BIN" ]; then
+  if [ -f "$BIN" ] && [ "$(sha256_of "$BIN")" = "$GOT" ]; then
+    info "$BIN is $VERSION but not executable: installing it with mode 0755"
+  elif [ -f "$BIN" ]; then
     info "upgrading $BIN: $("$BIN" --version 2>/dev/null || echo unknown) -> $VERSION"
   else
     info "installing $VERSION to $BIN"

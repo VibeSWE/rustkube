@@ -12,14 +12,13 @@ fn sv(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| (*s).to_owned()).collect()
 }
 
-/// A host for [`Probe`]: `lstat` results, directory listings, files and
-/// one process (read only by the r5 API, removed by the last r6 slice).
+/// A host for [`Probe`]: `lstat` results, directory listings and files.
+/// It has no processes: nothing here reads one (S3).
 #[derive(Default)]
 struct Fake {
     metas: BTreeMap<PathBuf, Meta>,
     dirs: BTreeMap<PathBuf, Vec<String>>,
     files: BTreeMap<PathBuf, String>,
-    cmdline: Option<Vec<String>>,
 }
 
 /// A plain directory on device 1.
@@ -64,8 +63,8 @@ impl Probe for Fake {
             .cloned()
             .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
     }
-    fn cmdline(&self, _: u32) -> Option<Vec<String>> {
-        self.cmdline.clone()
+    fn cmdline(&self, pid: u32) -> Option<Vec<String>> {
+        panic!("S3: process {pid}'s command line was read")
     }
 }
 
@@ -584,78 +583,6 @@ fn a_real_bind_mount_is_located_at_its_source() {
     let mounts = Mount::host().unwrap();
     assert!(aliased(dst, &src, &mounts));
     assert!(aliased(&dst.join("x"), &src, &mounts));
-}
-
-/// R4-4: a running agent runs what its files say, from its live argv: a
-/// preserved mtime or a same-second edit changes nothing here, and an
-/// unreadable argv is "restart it first".
-#[test]
-fn a_running_agent_must_run_its_files() {
-    let mut u = UnitState {
-        name: "rustkube-agent.service".to_owned(),
-        loaded: true,
-        active: true,
-        main_pid: Some(42),
-        ..UnitState::default()
-    };
-    let now = agent(&HOST_GW).argv;
-    let mut h = Fake::default_host();
-    let mut live = sv(&["/usr/local/bin/rustkube", "agent"]);
-    live.extend(now.clone());
-    h.cmdline = Some(live.clone());
-    live_agent_matches(&u, &now, &h).unwrap();
-    // Started with vxlan; agent.env rewritten to host-gw since (whatever
-    // its mtime says).
-    let started = agent(&["--pod-network-backend", "vxlan"]).argv;
-    let mut old = sv(&["/usr/local/bin/rustkube", "agent"]);
-    old.extend(started);
-    h.cmdline = Some(old);
-    let e = live_agent_matches(&u, &now, &h).unwrap_err();
-    assert!(e.contains("restart rustkube-agent.service first"), "{e}");
-    h.cmdline = None;
-    assert!(
-        live_agent_matches(&u, &now, &h)
-            .unwrap_err()
-            .contains("cannot be read")
-    );
-    u.active = false;
-    live_agent_matches(&u, &now, &h).unwrap();
-}
-
-/// R4-4: a running voter runs what its files say, from its start record:
-/// a deleted override (its record is of the other configuration), another
-/// process, no record at all.
-#[test]
-fn a_running_voter_must_run_its_files() {
-    let u = UnitState {
-        name: "rustkube.service".to_owned(),
-        active: true,
-        main_pid: Some(42),
-        ..UnitState::default()
-    };
-    let now = voter(VOTER).argv;
-    let mut h = Fake::default_host();
-    let e = live_server_matches(&u, &now, &h).unwrap_err();
-    assert!(e.contains("cannot be established"), "{e}");
-    h.files.insert(
-        pb(SERVER_ARGV_RECORD),
-        format!("42 {}\n", argv_digest(&now)),
-    );
-    live_server_matches(&u, &now, &h).unwrap();
-    let with_override = voter(&format!("{VOTER}pod-network-backend: vxlan\n")).argv;
-    h.files.insert(
-        pb(SERVER_ARGV_RECORD),
-        format!("42 {}\n", argv_digest(&with_override)),
-    );
-    let e = live_server_matches(&u, &now, &h).unwrap_err();
-    assert!(e.contains("restart rustkube.service first"), "{e}");
-    h.files.insert(
-        pb(SERVER_ARGV_RECORD),
-        format!("41 {}\n", argv_digest(&now)),
-    );
-    assert!(live_server_matches(&u, &now, &h).is_err());
-    assert_ne!(argv_digest(&sv(&["a b"])), argv_digest(&sv(&["a", "b"])));
-    assert_eq!(argv_digest(&[]).len(), 64);
 }
 
 /// No node runtime on the voter's paths, from files only: a populated
