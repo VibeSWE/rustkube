@@ -109,6 +109,12 @@ pub struct ReconstructionReport {
     /// PV names its journals record and the pods holding it, so a caller
     /// can reserve each recovered identity before accepting new work.
     pub volumes: Vec<RecoveredVolume>,
+    /// Mounted global stage directories (`<driver>/<sha256(handle)>`) with
+    /// no global journal (rc17 audit2 RC16FC-05-D-journal): unresolved.
+    /// `NodeUnstageVolume` needs the volume handle, which only a later
+    /// registration of the same driver and handle hash can prove; until
+    /// then the stage is held and reserved by that hash.
+    pub unrecorded_stages: Vec<PathBuf>,
 }
 
 /// A recovered, non-ephemeral CSI volume ([`ReconstructionReport::volumes`]).
@@ -329,7 +335,7 @@ impl Ctx<'_> {
                 "{}: journal does not match its directory; left untouched",
                 dir.display()
             )),
-            Ok(None) if mounted => {}
+            Ok(None) if mounted => self.report.unrecorded_stages.push(dir),
             Ok(None) => {
                 let rel = self.paths.rel_csi_driver_dir(driver);
                 self.remove_if_manager_owned(&rel, hash, dir, CSI_GLOBAL_MOUNT_DIR);

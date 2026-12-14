@@ -313,6 +313,11 @@ pub struct ActualVolume {
     pub(crate) stage_mounted: Option<bool>,
     /// What the staging path opened to when the stage completed.
     pub(crate) stage_root: Option<crate::observe::Root>,
+    /// Owners an in-flight [`Op::Record`](crate::VolumeManager) write is
+    /// pinning: they hold the volume (no teardown acknowledgement) until
+    /// that write's outcome is reconciled with the desired state (rc17
+    /// audit2 RC16FC-05-D-record).
+    pub(crate) recording: BTreeSet<PodUid>,
     /// Last operation error.
     pub last_error: Option<String>,
     /// Consecutive failed operations.
@@ -339,6 +344,7 @@ impl ActualVolume {
             unowned_confirmed: false,
             stage_mounted: None,
             stage_root: None,
+            recording: BTreeSet::new(),
             last_error: None,
             failures: 0,
         }
@@ -467,9 +473,12 @@ impl ActualStateOfWorld {
     /// in-flight stage, or pending / retrying last-consumer unstage).
     #[must_use]
     pub fn pod_has_volumes(&self, pod: &PodUid) -> bool {
-        self.volumes
-            .values()
-            .any(|v| v.holds_pod(pod) || v.consumers.contains(pod) || v.retiring.contains(pod))
+        self.volumes.values().any(|v| {
+            v.holds_pod(pod)
+                || v.consumers.contains(pod)
+                || v.retiring.contains(pod)
+                || v.recording.contains(pod)
+        })
     }
 
     /// Mount state of `pod`'s volume `key`.
