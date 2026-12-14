@@ -76,10 +76,10 @@ usage: rustkube migrate import-snapshot <SOURCE> [--data-dir DIR] [flags]
                                 nothing (exit 0 if clean, 6 if any check fails)
       --dry-run                 read, validate and report (incl. the checkpoint SHA-256);
                                 write nothing
-      --force                   replace the store of a non-empty DIR (the previous one
-                                is kept as DIR/store.pre-import-*; PKI is kept); refused
-                                while a server runs on DIR, and for HA (ha/), seeded,
-                                legacy-layout or `ctl snapshot restore`d data dirs
+      --force                   only finish an interrupted import: DIR may then hold just
+                                its rk-import.pending marker (and the manifest it placed);
+                                never replaces a store or any other content (move DIR
+                                aside or pass a fresh --data-dir); refused while busy
       --skip-rejects            import even when some keys are rejected (default: refuse)
       --node-name NODE          the node this import runs on: an exported RustKube volume
                                 (rustkube.io/exported-local-pv) pinned to NODE must exist

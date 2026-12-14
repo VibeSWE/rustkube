@@ -13,27 +13,38 @@
 //! floor, and a removed, truncated or replaced checkpoint — or one the store skipped —
 //! fails startup instead of opening an empty store on an empty WAL.
 //!
-//! * **Target layout (RC16FA-08).** Import writes only a single-node `store/`. A data
-//!   dir holding an HA replica (`ha/`), an HA seed record, the legacy shim layout or
-//!   the manifest of `ctl snapshot restore` is refused even with `--force`, before
-//!   anything is written; a previous import's manifest is replaced (and kept) together
-//!   with its store. The manifest also makes the HA and ephemeral servers refuse the
-//!   imported dir, so they never serve an empty cluster beside it.
-//! * **Locks (RC16FA-08-A).** From the last layout check until the publication is
-//!   durable the import holds the data dir's parent and own `flock`s and
+//! * **Target (RC16FA-08, RC16FA-02-A, RC16FA-08-C).** Import writes only into a data
+//!   dir that holds no store and no other layout: absent or empty (its `.init.lock`
+//!   aside) unless `--force`. `--force` never replaces anything a server could open:
+//!   it only finishes an interrupted import, so it accepts a data dir holding nothing
+//!   but that import's leftovers — its verified [`IMPORT_PENDING_FILE`] marker, the
+//!   import manifest it may have placed (only together with the marker), stale
+//!   `.rk-import-*` staging directories and `.init.lock`. A `store/` (of an earlier
+//!   import or a server, durable or ephemeral), an HA replica (`ha/`), an HA seed, the
+//!   legacy shim layout, a `ctl snapshot restore`d manifest, PKI or any other entry is
+//!   refused before anything is written: move the directory aside or pass a fresh
+//!   `--data-dir`. So no store is ever exchanged and no older server ever sees a store
+//!   without its manifest.
+//! * **Locks (RC16FA-08-A).** From the authoritative target check until the publication
+//!   is durable the import holds the data dir's parent and own `flock`s and
 //!   `<data-dir>/.init.lock` (`lock`): no server start, snapshot operation or second
 //!   import interleaves, and a server start that waited re-checks the restore gate.
-//! * **Interrupted publication (RC16FA-02-A/B).** Before anything moves in, an
-//!   [`IMPORT_PENDING_FILE`] marker is made durable (created exclusively; an existing
-//!   entry is reused only when it is a verified marker, `marker`). Then the manifest is
-//!   placed and synced **before** the store becomes visible, and the marker is removed
-//!   only once both are in place and synced. Every server mode and both snapshot save
-//!   modes refuse a data dir carrying the marker; and since the manifest precedes the
-//!   store, an older server that does not know the marker still finds the restore
-//!   guard (it refuses the missing or foreign checkpoint) rather than an unguarded
-//!   store. Re-run the import with `--force` to finish. A failed store swap restores
-//!   the previous manifest and removes the marker only if that rollback succeeded.
-//!
+//! * **Publication order (RC16FA-02-A/B/D).** The [`IMPORT_PENDING_FILE`] marker is
+//!   written and synced in the staging directory and renamed into place
+//!   (`RENAME_NOREPLACE`, never a partial marker; an existing one is reused only when
+//!   it verifies, `marker`). Then the manifest is renamed into place and synced —
+//!   atomically replacing an interrupted import's manifest, so a manifest is always
+//!   present once one was — and only then the store (`RENAME_NOREPLACE`); the marker
+//!   goes last. Every server mode and both snapshot save modes refuse a data dir
+//!   carrying the marker, and an older server that does not know it still finds the
+//!   manifest before any store, so its restore guard refuses the missing checkpoint.
+//!   If the store cannot be placed, a manifest this attempt added to a fresh target is
+//!   removed again (only if it is still exactly this import's) and then its own
+//!   marker; anything else stays guarded by the marker for a forced retry.
+//! * **What `--force` cannot finish.** A crash after the store was placed and before
+//!   the marker was removed leaves a complete import that every server refuses: move
+//!   the directory aside (or verify it and remove the marker by hand) and re-import
+//!   into a fresh `--data-dir`.
 //! * **Size bound.** The checkpoint must fit the server's own
 //!   `RaftConfig::default().max_checkpoint_bytes` ([`server_max_checkpoint_bytes`]):
 //!   the server skips a larger checkpoint at open (and, with an empty WAL, would start
@@ -41,26 +52,15 @@
 //!   written, and the read-back uses the same bound.
 //! * **Staging.** The store is built in a `0700` staging directory inside the data
 //!   dir, published through `rk-raft-store`'s own atomic, `fsync`ed checkpoint
-//!   publication and decoded back with the store's own decoder.
-//! * **Publication.** Without `--force` the staged store is moved into place with
-//!   `renameat2(RENAME_NOREPLACE)` **only** — a `store/` that appeared after the
-//!   emptiness check (a concurrent import) is never replaced. With `--force` an
-//!   existing store is swapped with `renameat2(RENAME_EXCHANGE)` **only** while this
-//!   import holds the `flock` it took on that store's WAL directory before staging (a
-//!   running server holds it, so it is never swapped out from under) and `store/wal`
-//!   is still that locked directory; it is kept as `store.pre-import-<nonce>`, never
-//!   deleted. A forced import that locked no WAL (no `store/wal` at the lock check)
-//!   publishes with `RENAME_NOREPLACE` like an unforced one, so a `store/` a server
-//!   created (and locked) while the import staged is never exchanged.
-//!   If keeping it under that name fails, the staging directory — which then holds
-//!   the previous store — is left in place and its exact path is reported.
+//!   publication and decoded back with the store's own decoder. A forced retry first
+//!   removes the staging directories (`.rk-import-*`) an interrupted import left.
 //! * **Durability.** Before success is reported, the data dir, every directory the
 //!   import created on the way to it, and the pre-existing parent of the first one
 //!   are `fsync`ed, so a fresh import survives a power loss.
 
 use std::fs::{self, File};
 use std::io;
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
+use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 
 use rk_raft_store::{
@@ -73,7 +73,7 @@ use rk_raft_store_snapshot::{
     SEED_CONSUMED_FILE, SEED_FILE, Voter, derive_cluster_id, hex,
 };
 use rk_store_api::{INITIAL_REVISION, MAX_REVISION, Revision};
-use rustix::fs::{FlockOperation, RenameFlags};
+use rustix::fs::RenameFlags;
 
 use super::plan::Plan;
 use super::{Error, ErrorKind};
@@ -83,6 +83,8 @@ mod marker;
 
 /// `<data-dir>/store`.
 pub const STORE_SUBDIR: &str = "store";
+/// Prefix of the import's staging directories inside the data dir.
+const STAGING_PREFIX: &str = ".rk-import-";
 /// `<data-dir>/store/wal`.
 pub const WAL_SUBDIR: &str = "wal";
 /// `<data-dir>/store/checkpoints`.
@@ -124,14 +126,15 @@ pub struct Encoded {
     pub compacted_rev: u64,
 }
 
-/// Where the import went.
+/// Where the import went. Since `--force` no longer replaces a store (RC16FA-02-A),
+/// the replacement fields are always empty; they stay for the stable JSON output.
 #[derive(Debug)]
 pub struct Written {
-    /// The previous store, when `--force` replaced one.
+    /// The previous store (always `None`: no store is ever replaced).
     pub replaced: Option<PathBuf>,
-    /// The replaced store held a byte-identical checkpoint.
+    /// The replaced store held a byte-identical checkpoint (always `false`).
     pub previous_identical: bool,
-    /// Where a previous import's manifest was kept, when one was replaced.
+    /// Where a previous manifest was kept (always `None`).
     pub replaced_manifest: Option<PathBuf>,
 }
 
@@ -254,33 +257,68 @@ fn is_import_manifest(m: &ClusterManifest) -> bool {
             )
 }
 
-fn present(p: &Path) -> Result<bool, Error> {
-    match fs::symlink_metadata(p) {
-        Ok(_) => Ok(true),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(io_err("stat", p, &e)),
+/// What an interrupted import left in the target, as [`check_target`] found it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Leftovers {
+    /// A verified [`IMPORT_PENDING_FILE`] marker.
+    marker: bool,
+    /// An import manifest (only ever accepted together with the marker).
+    manifest: bool,
+}
+
+/// The entries of `dir` (`None` when it does not exist); refuses symlinks and
+/// non-directories.
+fn target_entries(dir: &Path) -> Result<Option<Vec<String>>, Error> {
+    match fs::symlink_metadata(dir) {
+        Ok(m) if m.file_type().is_symlink() => Err(Error::new(
+            ErrorKind::Refused,
+            format!(
+                "data dir `{}` is a symlink: pass the real directory",
+                dir.display()
+            ),
+        )),
+        Ok(m) if !m.is_dir() => Err(Error::new(
+            ErrorKind::Refused,
+            format!("data dir `{}` is not a directory", dir.display()),
+        )),
+        Ok(_) => {
+            let mut names = Vec::new();
+            for e in fs::read_dir(dir).map_err(|e| io_err("read data dir", dir, &e))? {
+                let e = e.map_err(|e| io_err("read data dir", dir, &e))?;
+                names.push(e.file_name().to_string_lossy().into_owned());
+            }
+            names.sort();
+            Ok(Some(names))
+        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(io_err("stat data dir", dir, &e)),
     }
 }
 
-/// RC16FA-08: refuses a target the single-node server would not open as this import's
-/// store — an HA replica or seed, the legacy shim layout, or a restored archive's
-/// manifest — even with `--force`, before anything is written.
-fn check_target_layout(data_dir: &Path) -> Result<(), Error> {
+/// RC16FA-08 / RC16FA-02-A / RC16FA-08-C: refuses every target except an absent or
+/// empty data dir and, with `force`, one holding only an interrupted import's
+/// leftovers (see the module docs); returns those leftovers.
+fn check_target(data_dir: &Path, force: bool) -> Result<Leftovers, Error> {
     let refuse = |why: String| {
         Error::new(
             ErrorKind::Refused,
             format!(
-                "data dir `{}` {why}: import writes only a single-node store/ and never mixes \
-                 layouts, even with --force (import into a fresh data dir; for HA, run \
-                 `rustkube ctl snapshot save --from-checkpoint` on the completed, never-started \
-                 import (it saves the import checkpoint and omits any later WAL writes), \
-                 verify it, then `ctl snapshot restore --ha-seed` it into fresh voter dirs); \
-                 nothing was written",
+                "data dir `{}` {why}: import writes only into an absent or empty data dir, and \
+                 --force only finishes an interrupted import (a data dir holding just its \
+                 {IMPORT_PENDING_FILE} and, possibly, its manifest); it never replaces a store \
+                 or mixes layouts. Move the directory aside or pass a fresh --data-dir (for HA, \
+                 run `rustkube ctl snapshot save --from-checkpoint` on a completed, \
+                 never-started import — it saves the import checkpoint and omits any later \
+                 WAL writes — verify it, then `ctl snapshot restore --ha-seed` it into fresh \
+                 voter dirs); nothing was written",
                 data_dir.display()
             ),
         )
     };
-    for (name, what) in [
+    let Some(names) = target_entries(data_dir)? else {
+        return Ok(Leftovers::default());
+    };
+    let layouts = [
         (HA_SUBDIR, "holds an HA replica (ha/)"),
         (SEED_FILE, "is a seeded HA voter dir"),
         (SEED_CONSUMED_FILE, "is a seeded HA voter dir"),
@@ -289,14 +327,17 @@ fn check_target_layout(data_dir: &Path) -> Result<(), Error> {
             LEGACY_CHECKPOINT_SUBDIR,
             "holds the legacy rk-checkpoints/ layout",
         ),
-    ] {
-        if present(&data_dir.join(name))? {
+        (STORE_SUBDIR, "holds a store/"),
+    ];
+    for (name, what) in layouts {
+        if names.iter().any(|n| n == name) {
             return Err(refuse(what.to_owned()));
         }
     }
     // RC16FA-02-B: an entry at the marker path that is not a marker is never touched.
-    marker::inherited(data_dir)?;
-    if present(&data_dir.join(MANIFEST_FILE))? {
+    let marker = marker::inherited(data_dir)?;
+    let manifest = names.iter().any(|n| n == MANIFEST_FILE);
+    if manifest {
         let m = ClusterManifest::load(data_dir)
             .map_err(|e| refuse(format!("has an unreadable {MANIFEST_FILE} ({e})")))?;
         if !is_import_manifest(&m) {
@@ -306,8 +347,29 @@ fn check_target_layout(data_dir: &Path) -> Result<(), Error> {
                 m.cluster_id
             )));
         }
+        if !marker {
+            return Err(refuse(format!(
+                "holds a completed import ({MANIFEST_FILE} without {IMPORT_PENDING_FILE})"
+            )));
+        }
     }
-    Ok(())
+    let leftover = |n: &str| {
+        n == lock::INIT_LOCK_FILE
+            || (force
+                && (n == IMPORT_PENDING_FILE
+                    || n == MANIFEST_FILE
+                    || n.starts_with(STAGING_PREFIX)))
+    };
+    if let Some(other) = names.iter().find(|n| !leftover(n)) {
+        return Err(if force {
+            refuse(format!("holds `{other}`"))
+        } else {
+            refuse(format!(
+                "is not empty (it holds `{other}`; pass --force only to finish an interrupted import)"
+            ))
+        });
+    }
+    Ok(Leftovers { marker, manifest })
 }
 
 /// Writes the sealed manifest of `enc` as `staging/rk-cluster.manifest` (`0600`).
@@ -336,53 +398,6 @@ fn stage_manifest(staging: &Path, enc: &Encoded) -> Result<(), Error> {
         ));
     }
     Ok(())
-}
-
-/// Moves `staging/rk-cluster.manifest` into place (RC16FA-02-A: before the store),
-/// keeping a previous import's manifest as `rk-cluster.manifest.pre-import-<n>`;
-/// `kept` names it as soon as it moved.
-fn place_manifest(
-    data_dir: &Path,
-    staging: &Path,
-    n: &str,
-    kept: &mut Option<PathBuf>,
-) -> Result<(), Error> {
-    let target = data_dir.join(MANIFEST_FILE);
-    if present(&target)? {
-        let b = data_dir.join(format!("{MANIFEST_FILE}.pre-import-{n}"));
-        fs::rename(&target, &b).map_err(|e| io_err("keep the previous manifest as", &b, &e))?;
-        *kept = Some(b);
-    }
-    rustix::fs::renameat_with(
-        rustix::fs::CWD,
-        staging.join(MANIFEST_FILE),
-        rustix::fs::CWD,
-        &target,
-        RenameFlags::NOREPLACE,
-    )
-    .map_err(|e| io_err("install", &target, &e.into()))?;
-    sync_dir(data_dir)
-}
-
-/// Undoes [`place_manifest`] when the store did not move: removes this import's
-/// manifest (only if it is exactly `enc`'s) and puts the kept one back, durably.
-fn unplace_manifest(data_dir: &Path, enc: &Encoded, kept: Option<&Path>) -> Result<(), Error> {
-    let target = data_dir.join(MANIFEST_FILE);
-    if present(&target)? {
-        if !ClusterManifest::load(data_dir).is_ok_and(|m| m == import_manifest(enc)) {
-            return Err(Error::new(
-                ErrorKind::Io,
-                format!("`{}` is not this import's manifest", target.display()),
-            ));
-        }
-        if kept.is_none() {
-            fs::remove_file(&target).map_err(|e| io_err("remove", &target, &e))?;
-        }
-    }
-    if let Some(b) = kept {
-        fs::rename(b, &target).map_err(|e| io_err("restore the previous manifest from", b, &e))?;
-    }
-    sync_dir(data_dir)
 }
 
 /// Test hook at each publication boundary (`staged`, `manifest-placed`,
@@ -469,83 +484,6 @@ fn nonce() -> String {
     format!("{}-{nanos}", std::process::id())
 }
 
-/// `true` when `dir` exists and has any entry; refuses symlinks and non-directories.
-fn inspect(dir: &Path) -> Result<bool, Error> {
-    match fs::symlink_metadata(dir) {
-        Ok(m) if m.file_type().is_symlink() => Err(Error::new(
-            ErrorKind::Refused,
-            format!(
-                "data dir `{}` is a symlink: pass the real directory",
-                dir.display()
-            ),
-        )),
-        Ok(m) if !m.is_dir() => Err(Error::new(
-            ErrorKind::Refused,
-            format!("data dir `{}` is not a directory", dir.display()),
-        )),
-        // The server's (and this import's) empty `.init.lock` alone is not content.
-        Ok(_) => fs::read_dir(dir)
-            .map(|mut it| {
-                it.any(|e| match e {
-                    Ok(e) => e.file_name().as_os_str() != lock::INIT_LOCK_FILE,
-                    Err(_) => true,
-                })
-            })
-            .map_err(|e| io_err("read data dir", dir, &e)),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(io_err("stat data dir", dir, &e)),
-    }
-}
-
-/// The exclusive `flock` this import holds on an existing store's WAL directory,
-/// with that directory's identity. Dropping it releases the lock.
-#[derive(Debug)]
-struct WalLock {
-    _file: File,
-    dev: u64,
-    ino: u64,
-}
-
-impl WalLock {
-    /// Whether `store` is a real directory whose `wal` is still the directory this
-    /// lock holds (not a store that replaced it since the lock was taken).
-    fn guards(&self, store: &Path) -> bool {
-        let real_dir = fs::symlink_metadata(store).is_ok_and(|m| m.file_type().is_dir());
-        real_dir
-            && fs::symlink_metadata(store.join(WAL_SUBDIR))
-                .is_ok_and(|m| m.file_type().is_dir() && m.dev() == self.dev && m.ino() == self.ino)
-    }
-}
-
-/// Takes the exclusive `flock` the running store holds on its WAL directory
-/// (`None` when there is no `store/wal` to lock).
-fn lock_existing_wal(data_dir: &Path) -> Result<Option<WalLock>, Error> {
-    let wal = data_dir.join(STORE_SUBDIR).join(WAL_SUBDIR);
-    let f = match File::open(&wal) {
-        Ok(f) => f,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
-        Err(e) => return Err(io_err("open", &wal, &e)),
-    };
-    match rustix::fs::flock(&f, FlockOperation::NonBlockingLockExclusive) {
-        Ok(()) => {
-            let m = f.metadata().map_err(|e| io_err("stat", &wal, &e))?;
-            Ok(Some(WalLock {
-                _file: f,
-                dev: m.dev(),
-                ino: m.ino(),
-            }))
-        }
-        Err(rustix::io::Errno::WOULDBLOCK) => Err(Error::new(
-            ErrorKind::Refused,
-            format!(
-                "`{}` is locked by a running server: stop it first",
-                wal.display()
-            ),
-        )),
-        Err(e) => Err(io_err("flock", &wal, &e.into())),
-    }
-}
-
 /// Builds the store in `staging` (`staging/store/{wal,checkpoints}`).
 fn stage(staging: &Path, enc: &Encoded, allow_volatile: bool) -> Result<PathBuf, Error> {
     let max = server_max_checkpoint_bytes();
@@ -588,14 +526,46 @@ fn stage(staging: &Path, enc: &Encoded, allow_volatile: bool) -> Result<PathBuf,
     Ok(store)
 }
 
-/// Whether the replaced store held a checkpoint byte-identical to `enc`.
-fn previous_identical(old_store: &Path, enc: &Encoded) -> bool {
-    let Ok(rd) = fs::read_dir(old_store.join(CHECKPOINT_SUBDIR)) else {
-        return false;
+/// Renames `from` to `to` with `RENAME_NOREPLACE`.
+fn rename_noreplace(from: &Path, to: &Path) -> Result<(), Error> {
+    rustix::fs::renameat_with(
+        rustix::fs::CWD,
+        from,
+        rustix::fs::CWD,
+        to,
+        RenameFlags::NOREPLACE,
+    )
+    .map_err(|e| io_err("move into place", to, &e.into()))
+}
+
+/// Removes the staging directories an interrupted import left (only reached with
+/// --force: [`check_target`] refuses them otherwise). An entry with the staging prefix
+/// that is not a real directory is refused, untouched.
+fn remove_stale_staging(data_dir: &Path) -> Result<(), Error> {
+    let Some(names) = target_entries(data_dir)? else {
+        return Ok(());
     };
-    rd.flatten()
-        .filter(|e| e.file_name().to_string_lossy().ends_with(".chk"))
-        .any(|e| fs::read(e.path()).is_ok_and(|b| b == enc.bytes))
+    let mut removed = false;
+    for name in names.iter().filter(|n| n.starts_with(STAGING_PREFIX)) {
+        let p = data_dir.join(name);
+        let m = fs::symlink_metadata(&p).map_err(|e| io_err("inspect", &p, &e))?;
+        if !m.file_type().is_dir() {
+            return Err(Error::new(
+                ErrorKind::Refused,
+                format!(
+                    "`{}` is not a staging directory of an interrupted import; move it \
+                     aside; nothing was written",
+                    p.display()
+                ),
+            ));
+        }
+        fs::remove_dir_all(&p).map_err(|e| io_err("remove stale staging", &p, &e))?;
+        removed = true;
+    }
+    if removed {
+        sync_dir(data_dir)?;
+    }
+    Ok(())
 }
 
 /// Installs `enc` as `<data_dir>/store` (see the module docs).
@@ -606,215 +576,84 @@ pub fn install(
     allow_volatile: bool,
 ) -> Result<Written, Error> {
     check_size(enc.bytes.len(), server_max_checkpoint_bytes())?;
-    let non_empty = inspect(data_dir)?;
-    if non_empty {
-        check_target_layout(data_dir)?;
-    }
-    if non_empty && !force {
-        return Err(Error::new(
-            ErrorKind::Refused,
-            format!(
-                "data dir `{}` is not empty: refusing to overwrite it (pass --force to replace its store; the old one is kept as store.pre-import-*)",
-                data_dir.display()
-            ),
-        ));
-    }
+    // Early, before anything (even a missing data dir) is created.
+    check_target(data_dir, force)?;
     let created = create_dir_chain(data_dir)?;
     // RC16FA-08-A: held until the publication is durable (see the module docs).
     let held = lock::acquire(data_dir)?;
-    // Held until publication: the only licence to exchange an existing store.
-    let wal_lock = lock_existing_wal(data_dir)?;
-    // Again under the locks: a server or another import may have written meanwhile.
-    check_target_layout(data_dir)?;
-    if !force && inspect(data_dir)? {
-        return Err(Error::new(
-            ErrorKind::Refused,
-            format!(
-                "data dir `{}` is no longer empty: refusing to overwrite it",
-                data_dir.display()
-            ),
-        ));
-    }
-    // A verified marker left by an interrupted import keeps guarding until this one
-    // finishes; any other entry there was refused above.
-    let inherited_pending = marker::inherited(data_dir)?;
+    // Authoritative, under the locks.
+    let left = check_target(data_dir, force)?;
+    remove_stale_staging(data_dir)?;
     let n = nonce();
-    let staging = data_dir.join(format!(".rk-import-{n}"));
+    let staging = data_dir.join(format!("{STAGING_PREFIX}{n}"));
     fs::DirBuilder::new()
         .mode(0o700)
         .create(&staging)
         .map_err(|e| io_err("create directory", &staging, &e))?;
-    if let Err(e) =
-        stage(&staging, enc, allow_volatile).and_then(|_| marker::mark(data_dir, inherited_pending))
+    if let Err(e) = stage(&staging, enc, allow_volatile)
+        .and_then(|_| marker::mark(data_dir, &staging, left.marker))
     {
         // Nothing was published: staging holds only the new store.
         drop(fs::remove_dir_all(&staging));
         return Err(e);
     }
     boundary("staged", data_dir);
-    let written = publish(
-        data_dir,
-        &staging,
-        &n,
-        enc,
-        force,
-        wal_lock.as_ref(),
-        !inherited_pending,
-    )?;
-    drop(wal_lock);
-    // The manifest and the store are durable before the marker goes.
-    sync_dir(data_dir)?;
+    publish(data_dir, &staging, enc, left)?;
     boundary("store-placed", data_dir);
     marker::clear(data_dir)?;
     for d in dirs_to_sync(&created) {
         sync_dir(&d)?;
     }
     drop(held);
-    Ok(written)
-}
-
-/// How a failed [`swap`] left the staging directory.
-enum SwapError {
-    /// Nothing moved: staging still holds the new store (safe to delete).
-    Untouched(Error),
-    /// The previous store was swapped into staging: it must never be deleted.
-    PreviousInStaging(Error),
-}
-
-/// Places the manifest, then moves `staging/store` into place, and cleans up
-/// `staging` — except when the swap left the previous store in it, which is then
-/// preserved and reported. `lock` is the WAL lock [`install`] took before staging
-/// (`None` when there was no store). `own_pending`: the [`IMPORT_PENDING_FILE`] marker
-/// is this import's own, so it is removed again when nothing moved and the previous
-/// manifest is back (an inherited one stays). Any other failure keeps the marker.
-fn publish(
-    data_dir: &Path,
-    staging: &Path,
-    n: &str,
-    enc: &Encoded,
-    force: bool,
-    lock: Option<&WalLock>,
-    own_pending: bool,
-) -> Result<Written, Error> {
-    let mut kept = None;
-    let placed = place_manifest(data_dir, staging, n, &mut kept);
-    if placed.is_ok() {
-        boundary("manifest-placed", data_dir);
-    }
-    let swapped = match placed {
-        Ok(()) => swap(data_dir, &staging.join(STORE_SUBDIR), n, enc, force, lock),
-        Err(e) => Err(SwapError::Untouched(e)),
-    };
-    match swapped {
-        Ok(mut w) => {
-            w.replaced_manifest = kept;
-            // Both paths moved `staging/store` out: only an empty directory remains.
-            drop(fs::remove_dir(staging));
-            Ok(w)
-        }
-        Err(SwapError::Untouched(e)) => {
-            drop(fs::remove_dir_all(staging));
-            // The store did not move: put the previous manifest back.
-            if let Err(r) = unplace_manifest(data_dir, enc, kept.as_deref()) {
-                return Err(Error::new(
-                    e.kind(),
-                    format!(
-                        "{e}; restoring the previous {MANIFEST_FILE} failed too ({r}): `{}` keeps every server from starting on this data dir; re-run the import with --force",
-                        data_dir.join(IMPORT_PENDING_FILE).display()
-                    ),
-                ));
-            }
-            if own_pending {
-                drop(marker::clear(data_dir));
-            }
-            Err(e)
-        }
-        Err(SwapError::PreviousInStaging(e)) => {
-            drop(sync_dir(data_dir));
-            Err(e)
-        }
-    }
-}
-
-fn swap(
-    data_dir: &Path,
-    staged: &Path,
-    n: &str,
-    enc: &Encoded,
-    force: bool,
-    lock: Option<&WalLock>,
-) -> Result<Written, SwapError> {
-    let target = data_dir.join(STORE_SUBDIR);
-    // Exchange only a store whose WAL this import has held locked since before
-    // staging. Otherwise (no --force, or no store/wal at the lock check, or a store
-    // that replaced the locked one) RENAME_NOREPLACE fails with EEXIST on any
-    // `store/` that appeared since: a concurrent import, or a server that started,
-    // created and locked `store/wal` meanwhile, is never swapped out.
-    let exchange = force && lock.is_some_and(|l| l.guards(&target));
-    let flags = if exchange {
-        RenameFlags::EXCHANGE
-    } else {
-        RenameFlags::NOREPLACE
-    };
-    if let Err(e) =
-        rustix::fs::renameat_with(rustix::fs::CWD, staged, rustix::fs::CWD, &target, flags)
-    {
-        let err = if e == rustix::io::Errno::EXIST && force && lock.is_some() {
-            Error::new(
-                ErrorKind::Refused,
-                format!(
-                    "`{}` was replaced while importing (a server or a concurrent import?): it is no longer the store whose WAL this import locked, refusing to exchange it",
-                    target.display()
-                ),
-            )
-        } else if e == rustix::io::Errno::EXIST && force {
-            Error::new(
-                ErrorKind::Refused,
-                format!(
-                    "`{}` has no lockable `{WAL_SUBDIR}/` (or appeared while importing: a server or a concurrent import?): --force only replaces a store whose WAL it holds locked, refusing to exchange it",
-                    target.display()
-                ),
-            )
-        } else if e == rustix::io::Errno::EXIST {
-            Error::new(
-                ErrorKind::Refused,
-                format!(
-                    "`{}` appeared while importing (a concurrent import?): refusing to replace it (pass --force to replace a store)",
-                    target.display()
-                ),
-            )
-        } else {
-            io_err("move the imported store into", &target, &e.into())
-        };
-        return Err(SwapError::Untouched(err));
-    }
-    if !exchange {
-        return Ok(Written {
-            replaced: None,
-            previous_identical: false,
-            replaced_manifest: None,
-        });
-    }
-    // `staged` now names the previous store.
-    let backup = data_dir.join(format!("{STORE_SUBDIR}.pre-import-{n}"));
-    if let Err(e) = fs::rename(staged, &backup) {
-        return Err(SwapError::PreviousInStaging(Error::new(
-            ErrorKind::Io,
-            format!(
-                "the import was installed as `{}`, but keeping the previous store as `{}` failed: {e}; the previous store is preserved at `{}` (move it back to `{}` to recover it)",
-                target.display(),
-                backup.display(),
-                staged.display(),
-                target.display()
-            ),
-        )));
-    }
-    let previous_identical = previous_identical(&backup, enc);
     Ok(Written {
-        replaced: Some(backup),
-        previous_identical,
+        replaced: None,
+        previous_identical: false,
         replaced_manifest: None,
     })
+}
+
+/// Moves the staged manifest, then the staged store, into place (each synced), and
+/// removes the emptied staging directory. If the store cannot be moved, nothing of this
+/// attempt is visible but its manifest: on a fresh target (no inherited marker) that
+/// manifest is removed again, only while it is still exactly `enc`'s, and then this
+/// attempt's own marker; otherwise both stay, guarding a forced retry.
+fn publish(data_dir: &Path, staging: &Path, enc: &Encoded, left: Leftovers) -> Result<(), Error> {
+    let manifest = data_dir.join(MANIFEST_FILE);
+    let placed = if left.manifest {
+        // Atomically replaces the interrupted import's manifest: never none.
+        fs::rename(staging.join(MANIFEST_FILE), &manifest)
+            .map_err(|e| io_err("move into place", &manifest, &e))
+    } else {
+        rename_noreplace(&staging.join(MANIFEST_FILE), &manifest)
+    }
+    .and_then(|()| sync_dir(data_dir));
+    if let Err(e) = placed {
+        drop(fs::remove_dir_all(staging));
+        if !left.marker && !present(&manifest) {
+            drop(marker::clear(data_dir));
+        }
+        return Err(e);
+    }
+    boundary("manifest-placed", data_dir);
+    if let Err(e) = rename_noreplace(&staging.join(STORE_SUBDIR), &data_dir.join(STORE_SUBDIR)) {
+        // The store did not move: staging holds only this import's own copy.
+        drop(fs::remove_dir_all(staging));
+        if !left.marker {
+            let ours = ClusterManifest::load(data_dir).is_ok_and(|m| m == import_manifest(enc));
+            if ours && fs::remove_file(&manifest).is_ok() && sync_dir(data_dir).is_ok() {
+                drop(marker::clear(data_dir));
+            }
+        }
+        return Err(e);
+    }
+    drop(fs::remove_dir(staging));
+    // The manifest and the store are durable before the marker goes.
+    sync_dir(data_dir)
+}
+
+/// `true` when `p` names any entry (a failure to tell counts as present).
+fn present(p: &Path) -> bool {
+    !matches!(fs::symlink_metadata(p), Err(e) if e.kind() == io::ErrorKind::NotFound)
 }
 
 #[cfg(test)]
@@ -823,6 +662,8 @@ mod tests {
 
     use std::cell::RefCell;
     use std::panic::{AssertUnwindSafe, catch_unwind};
+
+    use rustix::fs::FlockOperation;
 
     use super::*;
     use crate::migrate::plan::Report;
@@ -873,6 +714,15 @@ mod tests {
         }
     }
 
+    /// A store directory with a marker file, as `<dir>/store`.
+    fn fake_store(dir: &Path, marker: &str) -> PathBuf {
+        let s = dir.join(STORE_SUBDIR);
+        fs::create_dir_all(s.join(CHECKPOINT_SUBDIR)).unwrap();
+        fs::create_dir_all(s.join(WAL_SUBDIR)).unwrap();
+        fs::write(s.join("marker"), marker).unwrap();
+        s
+    }
+
     /// The entries of `dd`, sorted, without `.init.lock` and staging directories.
     fn entries(dd: &Path) -> Vec<String> {
         let mut v: Vec<String> = fs::read_dir(dd)
@@ -908,6 +758,121 @@ mod tests {
         assert!(encode_with_limit(&plan, len).is_ok());
         let e = encode_with_limit(&plan, len - 1).unwrap_err();
         assert_eq!(e.kind(), ErrorKind::Refused);
+    }
+
+    /// An encoding other than `encode(&empty_plan())` (another head revision).
+    fn other_enc() -> Encoded {
+        let mut p = empty_plan();
+        p.head_rev += 1;
+        encode(&p).unwrap()
+    }
+
+    /// RC16FA-02-A / RC16FA-08-C: `--force` finishes an interrupted import and nothing
+    /// else. A store (an earlier import's, or a server's: durable or ephemeral), a
+    /// completed import, PKI or any other entry is refused before anything is written;
+    /// without `--force` even the interrupted import's marker is refused.
+    #[test]
+    fn force_finishes_only_an_interrupted_import() {
+        let enc = encode(&empty_plan()).unwrap();
+        let theirs = import_manifest(&other_enc()).encode().unwrap();
+        type Setup = Box<dyn Fn(&Path)>;
+        let marker = |d: &Path| fs::write(d.join(IMPORT_PENDING_FILE), marker::TEXT).unwrap();
+        let refused: Vec<(&str, Setup)> = vec![
+            ("store", Box::new(|d| drop(fake_store(d, "server")))),
+            (
+                "store-marker-manifest",
+                Box::new({
+                    let theirs = theirs.clone();
+                    move |d| {
+                        drop(fake_store(d, "import"));
+                        marker(d);
+                        fs::write(d.join(MANIFEST_FILE), &theirs).unwrap();
+                    }
+                }),
+            ),
+            (
+                "completed-import-manifest",
+                Box::new({
+                    let theirs = theirs.clone();
+                    move |d| fs::write(d.join(MANIFEST_FILE), &theirs).unwrap()
+                }),
+            ),
+            ("pki", Box::new(|d| fs::create_dir(d.join("pki")).unwrap())),
+            ("file", Box::new(|d| fs::write(d.join("x"), b"x").unwrap())),
+        ];
+        for (name, setup) in refused {
+            for force in [true, false] {
+                let dd = tmp(&format!("{name}-{force}"));
+                setup(&dd);
+                let before = entries(&dd);
+                let e = install(&dd, &enc, force, true).unwrap_err();
+                assert_eq!(e.kind(), ErrorKind::Refused, "{name} {force}: {e}");
+                assert!(e.to_string().contains("fresh --data-dir"), "{name}: {e}");
+                assert_eq!(entries(&dd), before, "{name} {force}: nothing written");
+            }
+        }
+        // An interrupted import's marker (and its manifest): only --force finishes it.
+        for with_manifest in [false, true] {
+            let dd = tmp(&format!("leftover-{with_manifest}"));
+            marker(&dd);
+            if with_manifest {
+                fs::write(dd.join(MANIFEST_FILE), &theirs).unwrap();
+            }
+            // A staging directory the interrupted import left is removed.
+            fs::create_dir_all(dd.join(".rk-import-stale/store")).unwrap();
+            let e = install(&dd, &enc, false, true).unwrap_err();
+            assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
+            install(&dd, &enc, true, true).unwrap();
+            assert_eq!(entries(&dd), [MANIFEST_FILE, STORE_SUBDIR]);
+            assert!(!dd.join(".rk-import-stale").exists());
+            assert_eq!(ClusterManifest::load(&dd).unwrap(), import_manifest(&enc));
+        }
+    }
+
+    /// RC16FA-02-A: a store that cannot be placed after the manifest was (here a
+    /// `store/` made at that boundary) leaves a fresh target as it was — its manifest
+    /// and marker removed again — and an interrupted import's leftovers guarded: this
+    /// attempt's manifest (never none) and the marker stay for a forced retry.
+    #[test]
+    fn a_store_that_cannot_be_placed_never_leaves_an_unguarded_dir() {
+        let enc = encode(&empty_plan()).unwrap();
+        let block_store = || {
+            BOUNDARY.with(|h| {
+                *h.borrow_mut() = Some(Box::new(|at: &str, d: &Path| {
+                    if at == "manifest-placed" {
+                        fs::create_dir(d.join(STORE_SUBDIR)).unwrap();
+                    }
+                }));
+            });
+        };
+        let dd = tmp("blocked-fresh");
+        block_store();
+        let r = install(&dd, &enc, false, true);
+        BOUNDARY.with(|h| h.borrow_mut().take());
+        assert!(r.is_err());
+        assert_eq!(
+            entries(&dd),
+            [STORE_SUBDIR],
+            "only the blocking store/ remains"
+        );
+
+        let dd = tmp("blocked-leftover");
+        fs::write(dd.join(IMPORT_PENDING_FILE), marker::TEXT).unwrap();
+        fs::write(
+            dd.join(MANIFEST_FILE),
+            import_manifest(&other_enc()).encode().unwrap(),
+        )
+        .unwrap();
+        block_store();
+        let r = install(&dd, &enc, true, true);
+        BOUNDARY.with(|h| h.borrow_mut().take());
+        assert!(r.is_err());
+        assert_eq!(
+            entries(&dd),
+            [MANIFEST_FILE, IMPORT_PENDING_FILE, STORE_SUBDIR]
+        );
+        assert_eq!(ClusterManifest::load(&dd).unwrap(), import_manifest(&enc));
+        assert!(marker::inherited(&dd).unwrap());
     }
 
     #[test]
@@ -1000,11 +965,20 @@ mod tests {
                 "{crash_at}: {e}"
             );
             assert!(!out.exists());
-            // Unforced, the leftover is refused; forced, the retry finishes.
+            // Unforced, the leftover is refused; forced, the retry finishes it — unless
+            // the store was already placed (then nothing may replace it).
             assert_eq!(
                 install(&dd, &enc, false, true).unwrap_err().kind(),
                 ErrorKind::Refused
             );
+            if crash_at == "store-placed" {
+                let before = entries(&dd);
+                let e = install(&dd, &enc, true, true).unwrap_err();
+                assert_eq!(e.kind(), ErrorKind::Refused, "{e}");
+                assert_eq!(entries(&dd), before);
+                drop(fs::remove_dir_all(&dd));
+                continue;
+            }
             install(&dd, &enc, true, true).unwrap();
             assert!(!dd.join(IMPORT_PENDING_FILE).exists(), "{crash_at}");
             assert_eq!(ClusterManifest::load(&dd).unwrap(), import_manifest(&enc));
