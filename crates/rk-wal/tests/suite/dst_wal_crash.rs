@@ -230,13 +230,27 @@ fn open_life(
         matches!(&first, Err(e) if e.kind() == WalErrorKind::Corrupt),
         "a chain break was refused before any write"
     );
+    // A garbled in-flight write (sectors persisted half-written or bit-flipped, the
+    // `TornWrite` fault and `power_cut`'s flip) breaks the torn-write rule's assumption that a
+    // cut leaves each sector old or new, so it may be refused as tail damage
+    // (`rk_wal::InteriorDamage`, "garbled in-flight sectors"): a false alarm on an
+    // unacknowledged write, always refused with nothing written, then truncated by the
+    // `TruncateToPrefix` fallback below without losing an acknowledged record.
+    dst_sometimes!(
+        matches!(&first, Err(e) if e.damaged_frame_location().is_some()),
+        "a garbled in-flight write was refused as tail damage"
+    );
     match first {
         Ok(e) => return Ok(Some(e)),
         Err(e) if e.kind() == WalErrorKind::Corrupt => {
-            trace.count("refused_chain_break");
+            if e.damaged_frame_location().is_some() {
+                trace.count("refused_tail_damage");
+            } else {
+                trace.count("refused_chain_break");
+            }
             dst_always!(
                 dev.digest() == before,
-                "a refused chain break writes nothing"
+                "a refused chain break or tail damage writes nothing"
             );
         }
         Err(e) if e.kind() == WalErrorKind::Io && fired.get() => {
@@ -315,8 +329,13 @@ fn verify_recovery(
         eng.next_index() == durable + 1,
         "appends continue at durable_index + 1"
     );
+    // Recycled slots are cleared before reuse (`WalEngine::prepare_step`): no previous life's
+    // frame can follow the newest segment's frames any more.
+    dst_always!(
+        rep.tail_stop != Some(StopReason::Frame(FrameError::StaleEpoch)),
+        "a recycled segment holds no frame of its previous life"
+    );
     match rep.tail_stop {
-        Some(StopReason::Frame(FrameError::StaleEpoch)) => trace.count("stale_epoch_fence"),
         Some(StopReason::Frame(
             FrameError::BadCrc | FrameError::Truncated | FrameError::BadMagic,
         )) => {
@@ -324,13 +343,6 @@ fn verify_recovery(
         }
         _ => {}
     }
-    dst_sometimes!(
-        matches!(
-            rep.tail_stop,
-            Some(StopReason::Frame(FrameError::StaleEpoch))
-        ),
-        "stale frames of a recycled segment were fenced by the epoch"
-    );
     dst_sometimes!(
         matches!(
             rep.tail_stop,
@@ -716,7 +728,7 @@ fn run(seed: u64, trace: &Trace, driver: Driver) -> Result<RunDigest, String> {
 }
 
 const SHARED_SOMETIMES: &[&str] = &[
-    "stale frames of a recycled segment were fenced by the epoch",
+    "a garbled in-flight write was refused as tail damage",
     "a torn frame ended the log",
     "unacknowledged write survived the crash",
     "unacknowledged writes lost in the crash",
@@ -733,7 +745,8 @@ const SHARED_ALWAYS: &[&str] = &[
     "appends continue at durable_index + 1",
     "indexes are never reused once durable",
     "RingFull writes nothing",
-    "a refused chain break writes nothing",
+    "a refused chain break or tail damage writes nothing",
+    "a recycled segment holds no frame of its previous life",
     "same seed reproduces the same run",
 ];
 
