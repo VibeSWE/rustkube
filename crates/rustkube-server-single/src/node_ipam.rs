@@ -4,15 +4,37 @@
 //! the range allocator; default `/24` for IPv4).
 //!
 //! The node controller ([`crate::controllers::run_node_controller_with_join`],
-//! leader-only in HA) owns one [`SharedIpam`] per run. It records every
-//! member Node's existing `spec.podCIDR` first ([`NodeCidrAllocator::observe`]:
-//! a CIDR set at registration, e.g. `rustkube agent --pod-cidr`, is kept and
-//! never handed out again), then assigns the lowest free block to each
-//! member Node without one ([`NodeCidrAllocator::allocate`], idempotent per
-//! Node name). A block is reused only after its Node is deleted
-//! ([`NodeCidrAllocator::release`]). Overlapping or exhausted assignments
-//! are queued as [`IpamReport`]s (logged and posted as Node Events by the
-//! controller loop), never silently fixed: `spec.podCIDR` is set-once.
+//! leader-only in HA) owns one [`SharedIpam`] per run. F-326: occupancy
+//! is never maintained incrementally. Before EVERY allocation it is
+//! rebuilt from scratch from one fresh, complete LIST of all Nodes
+//! ([`SharedIpam::refresh`], [`NodeCidrAllocator::resync`]): every Node
+//! counts, whatever its membership, cordon or lease state, and every IPv4
+//! range it names counts (scalar, each list entry, inconsistent fields,
+//! each masked to its network, [`node_ipv4_claims`]). Assignments this
+//! instance made that no snapshot shows yet stay reserved (in flight).
+//! The controller then writes the target Node from that same snapshot
+//! under its `resourceVersion`; on a conflict it releases the block and
+//! recomputes from a new snapshot. A Node naming no range gets the lowest
+//! free block ([`NodeCidrAllocator::allocate`], idempotent per Node name).
+//! A block is reused only after every Node naming it is gone. Overlapping
+//! or exhausted assignments are queued as [`IpamReport`]s (logged and
+//! posted as Node Events by the controller loop), never silently fixed:
+//! `spec.podCIDRs` is set-once.
+//!
+//! Residual window, as upstream: a THIRD party (an admin, or a kubelet
+//! registering with an explicit `--pod-cidr`) that writes a range onto
+//! another Node after the controller's snapshot and before its write is
+//! not seen by that allocation. Upstream's range allocator has the same
+//! window: it picks from its in-memory set and patches only the target
+//! Node (`pkg/controller/nodeipam/ipam/range_allocator.go:316-336` and
+//! `:391-436`, v1.37.3), and its occupy step silently accepts an
+//! overlapping existing range (`:290-310`). Here the next snapshot reports
+//! such an overlap on both Nodes ([`REASON_POD_CIDR_OVERLAP`]), the managed
+//! network refuses the ambiguous range ([`NodeCidrAllocator::claim_problem`],
+//! [`crate::node_network::own_block_problem`]), and neither list is undone.
+//! In HA, a leader that lost its term between snapshot and write cannot
+//! commit: every write is fenced on the Lease at the store
+//! (`lease_fence`).
 //!
 //! F-131: a Node holding more than one block (a release before node IPAM
 //! stored the whole cluster pod CIDR on the server's own Node) is never
@@ -23,21 +45,18 @@
 //! ([`legacy_pod_cidr_steps`]), and the server logs the same at start
 //! ([`NodeCidrAllocator::multi_block_hint`]).
 //!
-//! F-326 D2: ONE pod-CIDR rule everywhere ([`node_primary_pod_cidr`],
+//! F-326 D2: ONE routing rule everywhere ([`node_primary_pod_cidr`],
 //! shared with the kubelet's adoption check): a Node's primary pod CIDR
 //! is `spec.podCIDRs[0]`, else `spec.podCIDR`. A Node imported from
-//! another distribution may carry the dual-stack list alone (empty
-//! scalar, `[v4]` or `[v4, v6]`); its primary is reserved like any other
-//! claim, the list is never rewritten (`spec.podCIDRs` is immutable once
-//! set), and only a Node with NEITHER field gets a block. Every other
-//! in-range IPv4 range a Node names (a secondary list entry, an
-//! inconsistent scalar) is reserved too ([`NodeCidrAllocator::observe_node`]),
-//! so a new Node never overlaps it. Both fields set but disagreeing is
-//! refused for that Node alone ([`REASON_POD_CIDR_INCONSISTENT`]), never
-//! repaired.
+//! another distribution may carry the dual-stack list alone; the list is
+//! never rewritten, and only a Node with NEITHER field gets a block. The
+//! routing primary is kept separate from the collision set (every named
+//! IPv4 range). Both fields set but disagreeing is refused for that Node
+//! alone ([`REASON_POD_CIDR_INCONSISTENT`]), never repaired.
 //!
-//! The server's own Node claims its block synchronously after the
-//! controller's initial pass ([`SharedIpam::allocate`]), so on a fresh
+//! The server's own Node claims its block after the controller's initial
+//! pass, from a fresh snapshot too ([`SharedIpam::refresh`] then
+//! [`SharedIpam::allocate`]), so on a fresh
 //! cluster it is the first block (`10.244.0.0/24`), where the old
 //! single-node host-local range handed out its first addresses.
 
@@ -46,7 +65,9 @@ use std::net::Ipv4Addr;
 use std::sync::{Arc, Mutex, PoisonError};
 
 use rk_api_core::{Event, EventSource, Node, ObjectReference};
-use rk_client_api::{CreateOptions, RequestContext, RkClient};
+use rk_client_api::{
+    ClientError, CreateOptions, ListOptions, NamespaceScope, RequestContext, RkClient,
+};
 use rk_controller_manager::Kube;
 
 use crate::config::Ipv4Cidr;
@@ -75,19 +96,41 @@ pub fn node_primary_pod_cidr(node: &Node) -> Result<Option<&str>, (&str, &str)> 
     rk_kubelet::node::stored_primary_pod_cidr(node)
 }
 
-/// Every range `node` names: `spec.podCIDRs`, then a `spec.podCIDR` the
-/// list does not already hold (trimmed, empty entries skipped).
-fn named_pod_cidrs(node: &Node) -> Vec<&str> {
-    let mut out: Vec<&str> = node
+/// F-326 D7: `s` as an IPv4 network for OCCUPANCY and collision checks:
+/// any valid IPv4 `address/prefix`, masked to its network
+/// (`10.244.0.7/24` occupies `10.244.0.0/24`), as upstream parses a Node's
+/// CIDR with `ParseCIDRSloppy` before `cidrSet.Occupy`
+/// (`pkg/controller/nodeipam/ipam/range_allocator.go:296-306`, v1.37.3).
+/// The stored value is never rewritten, and a routing claim still needs
+/// the canonical form ([`parse_pod_cidr`]). `None`: not IPv4.
+#[must_use]
+pub fn ipv4_network(s: &str) -> Option<Ipv4Cidr> {
+    let (ip, bits) = s.trim().split_once('/')?;
+    let addr: Ipv4Addr = ip.parse().ok()?;
+    let prefix: u8 = bits.parse().ok().filter(|p| *p <= 32)?;
+    let mask = u32::MAX.checked_shl(32 - u32::from(prefix)).unwrap_or(0);
+    Some(Ipv4Cidr {
+        addr: Ipv4Addr::from(u32::from(addr) & mask),
+        prefix,
+    })
+}
+
+/// F-326 D6/D7: every IPv4 range `node` names, for COLLISION and
+/// occupancy (never for routing): each `spec.podCIDRs` entry and
+/// `spec.podCIDR`, whether or not they agree, masked ([`ipv4_network`]),
+/// deduplicated, in field order.
+#[must_use]
+pub fn node_ipv4_claims(node: &Node) -> Vec<Ipv4Cidr> {
+    let mut out: Vec<Ipv4Cidr> = Vec::new();
+    let fields = node
         .spec
         .pod_cidrs
         .iter()
-        .map(|c| c.trim())
-        .filter(|c| !c.is_empty())
-        .collect();
-    let scalar = node.spec.pod_cidr.trim();
-    if !scalar.is_empty() && !out.contains(&scalar) {
-        out.push(scalar);
+        .chain(core::iter::once(&node.spec.pod_cidr));
+    for net in fields.filter_map(|c| ipv4_network(c)) {
+        if !out.contains(&net) {
+            out.push(net);
+        }
     }
     out
 }
@@ -196,7 +239,8 @@ struct Held {
 pub struct IpamReport {
     /// Node name.
     pub node: String,
-    /// [`REASON_CIDR_NOT_AVAILABLE`] or [`REASON_POD_CIDR_OVERLAP`].
+    /// [`REASON_CIDR_NOT_AVAILABLE`], [`REASON_POD_CIDR_OVERLAP`] or
+    /// [`REASON_POD_CIDR_INCONSISTENT`].
     pub reason: &'static str,
     /// Actionable message.
     pub message: String,
@@ -215,15 +259,27 @@ pub struct LegacyHolder {
     pub cidr: String,
 }
 
-/// In-memory block occupancy, rebuilt from the Nodes on every controller
-/// start (no persisted state: `spec.podCIDR` is the record).
+/// Block occupancy, rebuilt FROM SCRATCH from one complete Node snapshot
+/// ([`Self::resync`], [`SharedIpam::refresh`]); no persisted state: the
+/// Nodes' pod CIDR fields are the record.
+///
+/// F-326: three parts. `held` is each Node's PRIMARY (routing) range,
+/// [`node_primary_pod_cidr`]. `extra` is every other IPv4 span the Node
+/// names ([`node_ipv4_claims`]: a secondary list entry, an inconsistent
+/// scalar, a non-canonical value masked to its network), part of the
+/// collision set but never a routing claim. `pending` is the blocks THIS
+/// instance handed out ([`Self::allocate`]) that no snapshot shows yet (an
+/// assignment in flight, e.g. the server's own block before its kubelet
+/// registers the Node). A block is free only when none of the three holds
+/// any part of it.
 #[derive(Debug)]
 pub struct NodeCidrAllocator {
     policy: NodeCidrPolicy,
     held: BTreeMap<String, Held>,
-    /// F-326 D2: block spans a Node names besides its primary (a secondary
-    /// IPv4 list entry, an inconsistent scalar): never handed out.
     extra: BTreeMap<String, Vec<(u32, u32)>>,
+    pending: BTreeMap<String, Held>,
+    /// Nodes whose `spec.podCIDR` and `spec.podCIDRs[0]` disagree.
+    inconsistent: BTreeMap<String, (String, String)>,
     reported: BTreeMap<String, (&'static str, String)>,
     reports: Vec<IpamReport>,
 }
@@ -236,6 +292,8 @@ impl NodeCidrAllocator {
             policy,
             held: BTreeMap::new(),
             extra: BTreeMap::new(),
+            pending: BTreeMap::new(),
+            inconsistent: BTreeMap::new(),
             reported: BTreeMap::new(),
             reports: Vec::new(),
         }
@@ -247,21 +305,94 @@ impl NodeCidrAllocator {
         self.policy
     }
 
-    /// The CIDR recorded for `node`.
+    /// The CIDR recorded for `node` (its primary, else an assignment in
+    /// flight).
     #[must_use]
     pub fn assigned(&self, node: &str) -> Option<&str> {
-        self.held.get(node).map(|h| h.cidr.as_str())
+        self.held
+            .get(node)
+            .or_else(|| self.pending.get(node))
+            .map(|h| h.cidr.as_str())
     }
 
-    /// Records `node`'s existing `spec.podCIDR` (set at registration or
-    /// by an earlier allocation). Never reassigns; an overlap is recorded
-    /// as well (the block stays unavailable while either Node exists) and
-    /// reported once.
-    pub fn observe(&mut self, node: &str, cidr: &str) -> Observe {
-        if self.held.get(node).is_some_and(|h| h.cidr == cidr) {
-            return self.overlap_of(node);
+    /// The block span `cidr` occupies (masked, [`ipv4_network`]).
+    fn span_of(&self, cidr: &str) -> Option<(u32, u32)> {
+        ipv4_network(cidr).and_then(|c| self.policy.span(c))
+    }
+
+    /// F-326 D3/D4/D6/D7: replaces the whole occupancy with what `nodes`
+    /// (ONE complete snapshot of EVERY Node, whatever its membership,
+    /// cordon or lease) name, and reports every inconsistent Node and every
+    /// Node a range of which overlaps another Node's. An in-flight
+    /// assignment stays pending until its Node names a range.
+    pub fn resync<'a>(&mut self, nodes: impl IntoIterator<Item = &'a Node>) {
+        self.held.clear();
+        self.extra.clear();
+        self.inconsistent.clear();
+        let mut naming = Vec::new();
+        for n in nodes {
+            if self.record(n) {
+                naming.push(n.metadata.name.clone());
+            }
         }
-        let span = parse_pod_cidr(cidr).and_then(|c| self.policy.span(c));
+        self.pending.retain(|name, _| !naming.contains(name));
+        let bad: Vec<(String, (String, String))> = self
+            .inconsistent
+            .iter()
+            .map(|(n, f)| (n.clone(), f.clone()))
+            .collect();
+        for (node, (scalar, first)) in bad {
+            self.report_inconsistent(&node, &scalar, &first);
+        }
+        let names: Vec<String> = self.held.keys().chain(self.extra.keys()).cloned().collect();
+        for node in names {
+            let others = self.overlapping(&node, &self.spans_of(&node));
+            if !others.is_empty() {
+                self.report_overlap(&node, &others);
+            }
+        }
+    }
+
+    /// Records everything `node` names; `true` when it names any range.
+    fn record(&mut self, node: &Node) -> bool {
+        let name = node.metadata.name.as_str();
+        let primary = match node_primary_pod_cidr(node) {
+            Ok(p) => p,
+            Err((scalar, first)) => {
+                self.inconsistent
+                    .insert(name.to_owned(), (scalar.to_owned(), first.to_owned()));
+                Some(first)
+            }
+        };
+        let primary_span = primary.and_then(|p| self.span_of(p));
+        if let Some(p) = primary {
+            self.held.insert(
+                name.to_owned(),
+                Held {
+                    cidr: p.to_owned(),
+                    span: primary_span,
+                },
+            );
+        }
+        let mut extra: Vec<(u32, u32)> = node_ipv4_claims(node)
+            .into_iter()
+            .filter_map(|c| self.policy.span(c))
+            .filter(|s| Some(*s) != primary_span)
+            .collect();
+        extra.dedup();
+        if !extra.is_empty() {
+            self.extra.insert(name.to_owned(), extra);
+        }
+        let named = |c: &str| !c.trim().is_empty();
+        named(&node.spec.pod_cidr) || node.spec.pod_cidrs.iter().any(|c| named(c))
+    }
+
+    /// Records `node`'s `spec.podCIDR` `cidr` as its primary (outside a
+    /// snapshot, e.g. a Node registered with an explicit CIDR); an overlap
+    /// with any range another Node names is recorded as well (the block
+    /// stays unavailable while either Node exists) and reported once.
+    pub fn observe(&mut self, node: &str, cidr: &str) -> Observe {
+        let span = self.span_of(cidr);
         self.held.insert(
             node.to_owned(),
             Held {
@@ -269,38 +400,59 @@ impl NodeCidrAllocator {
                 span,
             },
         );
+        self.pending.remove(node);
         if span.is_none() {
             return Observe::Outside;
         }
         let out = self.overlap_of(node);
         if let Observe::Overlap(others) = &out {
-            self.report(
-                node,
-                REASON_POD_CIDR_OVERLAP,
-                format!(
-                    "spec.podCIDR {cidr} overlaps the pod CIDR of node(s) {}: pods on these \
-                     nodes can get the same IPs; delete and re-register the node without \
-                     --pod-cidr so the controller assigns a free block",
-                    others.join(", ")
-                ),
-                None,
-            );
+            self.report_overlap(node, others);
         }
         out
     }
 
+    /// Every block span `node` names or holds in flight.
+    fn spans_of(&self, node: &str) -> Vec<(u32, u32)> {
+        let mut spans: Vec<(u32, u32)> = self
+            .held
+            .get(node)
+            .and_then(|h| h.span)
+            .into_iter()
+            .chain(self.pending.get(node).and_then(|h| h.span))
+            .chain(self.extra.get(node).into_iter().flatten().copied())
+            .collect();
+        spans.sort_unstable();
+        spans.dedup();
+        spans
+    }
+
+    /// The other Nodes naming (or holding in flight) any block of `spans`.
+    fn overlapping(&self, node: &str, spans: &[(u32, u32)]) -> Vec<String> {
+        let hits = |other: &[(u32, u32)]| {
+            other
+                .iter()
+                .any(|(os, oe)| spans.iter().any(|(s, e)| os <= e && s <= oe))
+        };
+        let mut names: Vec<String> = self
+            .held
+            .keys()
+            .chain(self.extra.keys())
+            .chain(self.pending.keys())
+            .filter(|n| n.as_str() != node)
+            .filter(|n| hits(&self.spans_of(n)))
+            .cloned()
+            .collect();
+        names.sort_unstable();
+        names.dedup();
+        names
+    }
+
+    /// `node`'s primary against every range of every other Node.
     fn overlap_of(&self, node: &str) -> Observe {
-        let Some((s, e)) = self.held.get(node).and_then(|h| h.span) else {
+        let Some(span) = self.held.get(node).and_then(|h| h.span) else {
             return Observe::Outside;
         };
-        let others: Vec<String> = self
-            .held
-            .iter()
-            .filter(|(n, h)| {
-                n.as_str() != node && h.span.is_some_and(|(os, oe)| os <= e && s <= oe)
-            })
-            .map(|(n, _)| n.clone())
-            .collect();
+        let others = self.overlapping(node, &[span]);
         if others.is_empty() {
             Observe::Held
         } else {
@@ -308,52 +460,45 @@ impl NodeCidrAllocator {
         }
     }
 
-    /// F-326 D2: records everything `node` claims, by the one pod-CIDR
-    /// rule: its primary ([`node_primary_pod_cidr`], via [`Self::observe`];
-    /// for an inconsistent Node `spec.podCIDRs[0]`) and, as extra
-    /// reservations, every other in-range range it names. `None` when the
-    /// Node names no range at all (it may be [`Self::allocate`]d one).
-    pub fn observe_node(&mut self, node: &Node) -> Option<Observe> {
-        let name = node.metadata.name.as_str();
-        let primary = match node_primary_pod_cidr(node) {
-            Ok(p) => p,
-            Err((_, first)) => Some(first),
-        };
-        let extra: Vec<(u32, u32)> = named_pod_cidrs(node)
-            .into_iter()
-            .filter(|c| Some(*c) != primary)
-            .filter_map(|c| parse_pod_cidr(c).and_then(|c| self.policy.span(c)))
-            .collect();
-        if extra.is_empty() {
-            self.extra.remove(name);
-        } else {
-            self.extra.insert(name.to_owned(), extra);
-        }
-        primary.map(|p| self.observe(name, p))
-    }
-
-    /// F-326 D2: queues one [`REASON_POD_CIDR_INCONSISTENT`] report for
-    /// `node` (both pod CIDR fields set and disagreeing).
-    pub fn report_inconsistent(&mut self, node: &str, scalar: &str, first: &str) {
+    fn report_overlap(&mut self, node: &str, others: &[String]) {
+        let cidr = self.assigned(node).unwrap_or_default().to_owned();
         self.report(
             node,
-            REASON_POD_CIDR_INCONSISTENT,
+            REASON_POD_CIDR_OVERLAP,
             format!(
-                "spec.podCIDR {scalar} differs from spec.podCIDRs[0] {first}: the node \
-                 controller leaves this Node's pod CIDRs untouched and reserves both ranges; \
-                 repair the Node (delete it and re-register it, or re-import it with \
-                 spec.podCIDR equal to spec.podCIDRs[0])"
+                "a pod CIDR of this node ({cidr}) overlaps one named by node(s) {}: pods on these \
+                 nodes can get the same IPs. spec.podCIDRs is set-once, so nothing is \
+                 rewritten; delete and re-register the newer node without an explicit pod \
+                 CIDR so the controller assigns a free block",
+                others.join(", ")
             ),
             None,
         );
     }
 
-    /// The lowest free block, recorded for `node` (idempotent: a Node that
-    /// already holds a CIDR gets that one back). `None` when every block is
-    /// taken (reported once).
+    fn report_inconsistent(&mut self, node: &str, scalar: &str, first: &str) {
+        self.report(
+            node,
+            REASON_POD_CIDR_INCONSISTENT,
+            format!(
+                "spec.podCIDR {scalar} differs from spec.podCIDRs[0] {first}: the node \
+                 controller leaves this Node's pod CIDRs untouched and reserves both ranges, \
+                 and its kubelet and pod network are withheld; repair: set spec.podCIDR to \
+                 {first} (kubectl patch node {node} --type merge -p \
+                 '{{\"spec\":{{\"podCIDR\":\"{first}\"}}}}'), then restart its agent or server"
+            ),
+            None,
+        );
+    }
+
+    /// The lowest free block, recorded for `node` as an assignment in
+    /// flight (idempotent: a Node that already holds a CIDR, recorded or in
+    /// flight, gets that one back). `None` when every block is taken
+    /// (reported once). Callers rebuild the occupancy from a fresh snapshot
+    /// first ([`SharedIpam::refresh`]).
     pub fn allocate(&mut self, node: &str) -> Option<String> {
-        if let Some(h) = self.held.get(node) {
-            return Some(h.cidr.clone());
+        if let Some(cidr) = self.assigned(node) {
+            return Some(cidr.to_owned());
         }
         let Some(idx) = self.lowest_free() else {
             let legacy = self
@@ -378,7 +523,7 @@ impl NodeCidrAllocator {
             return None;
         };
         let cidr = self.policy.block(idx).to_string();
-        self.held.insert(
+        self.pending.insert(
             node.to_owned(),
             Held {
                 cidr: cidr.clone(),
@@ -389,10 +534,18 @@ impl NodeCidrAllocator {
         Some(cidr)
     }
 
-    /// Frees `node`'s block (its Node was deleted).
+    /// Drops `node`'s assignment in flight (its write failed: the next
+    /// snapshot decides again).
+    pub fn release_pending(&mut self, node: &str) {
+        self.pending.remove(node);
+    }
+
+    /// Frees everything `node` holds (its Node was deleted).
     pub fn release(&mut self, node: &str) {
         self.held.remove(node);
         self.extra.remove(node);
+        self.pending.remove(node);
+        self.inconsistent.remove(node);
         self.reported.remove(node);
     }
 
@@ -416,30 +569,48 @@ impl NodeCidrAllocator {
         (e > s).then(|| legacy_pod_cidr_steps_with(node, &h.cidr, self.policy, scan))
     }
 
-    /// F-141: why `node`'s recorded claim must not hand out pod addresses
-    /// (`None`: it may, or it has none). Outside the cluster pod CIDR, or
-    /// overlapping another Node's. A pre-IPAM multi-block claim alone is
-    /// allowed: it holds every block it touches ([`Self::multi_block_hint`]).
+    /// F-141: why `node`'s claim must not hand out pod addresses (`None`:
+    /// it may, or it has none). F-326 D5/D6: its pod CIDR fields disagree;
+    /// its primary is not a canonical IPv4 CIDR inside the cluster pod
+    /// CIDR; or it overlaps ANY range another Node names (a primary, a
+    /// secondary, an inconsistent scalar, an assignment in flight). A
+    /// pre-IPAM multi-block claim alone is allowed: it holds every block it
+    /// touches ([`Self::multi_block_hint`]).
     #[must_use]
     pub fn claim_problem(&self, node: &str) -> Option<String> {
-        let h = self.held.get(node)?;
+        if let Some((scalar, first)) = self.inconsistent.get(node) {
+            return Some(format!(
+                "spec.podCIDR {scalar} differs from spec.podCIDRs[0] {first}: repair: set \
+                 spec.podCIDR to {first} (kubectl patch node {node} --type merge -p \
+                 '{{\"spec\":{{\"podCIDR\":\"{first}\"}}}}'), then restart"
+            ));
+        }
+        let h = self.held.get(node).or_else(|| self.pending.get(node))?;
+        let Some(own) = parse_pod_cidr(&h.cidr) else {
+            return Some(format!(
+                "spec.podCIDR {} is not a canonical IPv4 CIDR (host bits set, or not IPv4)",
+                h.cidr
+            ));
+        };
         // A supernet of the cluster range has a span too (it touches every
         // block) but would hand out addresses outside the pod network.
-        let inside = parse_pod_cidr(&h.cidr).is_some_and(|c| self.policy.cluster.contains_cidr(c));
-        if h.span.is_none() || !inside {
+        if h.span.is_none() || !self.policy.cluster.contains_cidr(own) {
             return Some(format!(
                 "spec.podCIDR {} is outside the cluster pod CIDR {}",
                 h.cidr, self.policy.cluster
             ));
         }
-        match self.overlap_of(node) {
-            Observe::Overlap(others) => Some(format!(
+        let others = h
+            .span
+            .map(|s| self.overlapping(node, &[s]))
+            .unwrap_or_default();
+        (!others.is_empty()).then(|| {
+            format!(
                 "spec.podCIDR {} overlaps the pod CIDR of node(s) {}",
                 h.cidr,
                 others.join(", ")
-            )),
-            Observe::Held | Observe::Outside => None,
-        }
+            )
+        })
     }
 
     /// The first other Node (by name) holding more than one block.
@@ -454,6 +625,7 @@ impl NodeCidrAllocator {
         let mut spans: Vec<(u32, u32)> = self
             .held
             .values()
+            .chain(self.pending.values())
             .filter_map(|h| h.span)
             .chain(self.extra.values().flatten().copied())
             .collect();
@@ -656,10 +828,31 @@ impl SharedIpam {
         Self::new(policy)
     }
 
-    /// [`NodeCidrAllocator::allocate`].
+    /// [`NodeCidrAllocator::allocate`]: after [`Self::refresh`].
     #[must_use]
     pub fn allocate(&self, node: &str) -> Option<String> {
         self.with(|a| a.allocate(node))
+    }
+
+    /// F-326 D3/D4: rebuilds the occupancy from scratch from ONE fresh LIST
+    /// of every Node (`resourceVersion` unset: the most recent, consistent
+    /// read, not a cache that may lag a relist), and returns that snapshot.
+    /// Every allocation runs this immediately before
+    /// [`NodeCidrAllocator::allocate`].
+    ///
+    /// # Errors
+    /// The LIST failed (nothing changed).
+    pub async fn refresh<C: RkClient>(
+        &self,
+        client: &C,
+        ctx: &RequestContext,
+    ) -> Result<Vec<Node>, ClientError> {
+        let list = client
+            .list_typed::<Kube<Node>>(ctx, NamespaceScope::Cluster, &ListOptions::default())
+            .await?;
+        let nodes: Vec<Node> = list.items.into_iter().map(|n| n.0).collect();
+        self.with(|a| a.resync(nodes.iter()));
+        Ok(nodes)
     }
 }
 
@@ -823,48 +1016,133 @@ mod tests {
     }
 
     #[test]
-    fn observe_node_reserves_list_only_primaries_and_every_named_range() {
+    fn occupancy_masks_host_bits_but_routing_claims_stay_strict() {
+        assert_eq!(ipv4_network("10.244.0.7/24"), Some(cidr("10.244.0.0/24")));
+        assert_eq!(ipv4_network(" 10.244.3.0/24 "), Some(cidr("10.244.3.0/24")));
+        assert_eq!(ipv4_network("0.0.0.0/0"), Some(cidr("0.0.0.0/0")));
+        assert_eq!(ipv4_network("10.1.2.3/32"), Some(cidr("10.1.2.3/32")));
+        for bad in ["fd00::/64", "10.244.0.0", "10.244.0.0/33", "x/24", ""] {
+            assert_eq!(ipv4_network(bad), None, "{bad}");
+        }
+        assert_eq!(
+            parse_pod_cidr("10.244.0.7/24"),
+            None,
+            "strict for own claims"
+        );
+        let n = node(
+            "n",
+            "10.244.9.1/24",
+            &["10.244.8.0/24", "fd00::/64", "10.244.8.5/24"],
+        );
+        assert_eq!(
+            node_ipv4_claims(&n),
+            [cidr("10.244.8.0/24"), cidr("10.244.9.0/24")]
+        );
+    }
+
+    #[test]
+    fn resync_rebuilds_occupancy_from_every_named_range() {
         let mut a = alloc("10.244.0.0/16", 24);
-        assert_eq!(a.observe_node(&node("fresh", "", &[])), None);
-        assert_eq!(
-            a.observe_node(&node("single", "", &["10.244.1.0/24"])),
-            Some(Observe::Held)
-        );
-        assert_eq!(
-            a.observe_node(&node("dual", "", &["10.244.2.0/24", "fd00:2::/64"])),
-            Some(Observe::Held)
-        );
-        // A non-IPv4 primary reserves nothing itself; its IPv4 entry does.
-        assert_eq!(
-            a.observe_node(&node("v6first", "", &["fd00:4::/64", "10.244.4.0/24"])),
-            Some(Observe::Outside)
-        );
-        // Disagreeing fields: the list's first entry is held, the scalar
-        // is reserved too.
-        assert_eq!(
-            a.observe_node(&node("bad", "10.244.5.0/24", &["10.244.6.0/24"])),
-            Some(Observe::Held)
-        );
+        let snapshot = [
+            node("fresh", "", &[]),
+            node("single", "", &["10.244.1.0/24"]),
+            node("dual", "", &["10.244.2.0/24", "fd00:2::/64"]),
+            // A non-IPv4 primary routes nothing; its IPv4 entry still counts.
+            node("v6first", "", &["fd00:4::/64", "10.244.4.0/24"]),
+            // Disagreeing fields: the list's first entry is the primary and
+            // the scalar is reserved too.
+            node("bad", "10.244.5.0/24", &["10.244.6.0/24"]),
+            // Non-canonical values occupy their networks.
+            node("loose", "", &["10.244.7.9/24"]),
+        ];
+        a.resync(snapshot.iter());
         assert_eq!(a.assigned("single"), Some("10.244.1.0/24"));
         assert_eq!(a.assigned("bad"), Some("10.244.6.0/24"));
-        let got: Vec<_> = ["n0", "n3", "n7"]
+        assert_eq!(a.assigned("fresh"), None);
+        let got: Vec<_> = ["n0", "n3", "n8"]
             .iter()
             .filter_map(|n| a.allocate(n))
             .collect();
-        assert_eq!(got, ["10.244.0.0/24", "10.244.3.0/24", "10.244.7.0/24"]);
-        // Deleting the Nodes frees every range they named.
-        a.release("v6first");
-        a.release("bad");
-        let got: Vec<_> = ["m4", "m5", "m6"]
-            .iter()
-            .filter_map(|n| a.allocate(n))
-            .collect();
-        assert_eq!(got, ["10.244.4.0/24", "10.244.5.0/24", "10.244.6.0/24"]);
-        a.report_inconsistent("bad", "10.244.5.0/24", "10.244.6.0/24");
-        a.report_inconsistent("bad", "10.244.5.0/24", "10.244.6.0/24");
+        assert_eq!(got, ["10.244.0.0/24", "10.244.3.0/24", "10.244.8.0/24"]);
         let reports = a.take_reports();
-        assert_eq!(reports.len(), 1, "reported once: {reports:?}");
-        assert_eq!(reports[0].reason, REASON_POD_CIDR_INCONSISTENT);
+        let bad: Vec<_> = reports
+            .iter()
+            .filter(|r| r.reason == REASON_POD_CIDR_INCONSISTENT)
+            .collect();
+        assert_eq!(bad.len(), 1, "{reports:?}");
+        assert_eq!(bad[0].node, "bad");
+
+        // A later snapshot replaces everything: a deleted Node's ranges are
+        // free again, while assignments in flight stay until their Node
+        // names a range.
+        let later = [
+            node("single", "", &["10.244.1.0/24"]),
+            node("n3", "", &["10.244.3.0/24"]),
+        ];
+        a.resync(later.iter());
+        assert_eq!(a.assigned("n0"), Some("10.244.0.0/24"), "still in flight");
+        assert_eq!(a.assigned("n3"), Some("10.244.3.0/24"), "now recorded");
+        let got: Vec<_> = ["m2", "m4"].iter().filter_map(|n| a.allocate(n)).collect();
+        assert_eq!(got, ["10.244.2.0/24", "10.244.4.0/24"]);
+        a.release_pending("n0");
+        assert_eq!(a.allocate("m0").as_deref(), Some("10.244.0.0/24"));
+    }
+
+    #[test]
+    fn claim_problem_checks_every_range_other_nodes_name() {
+        // F-326 D5/D6: an inconsistent Node is refused; a primary colliding
+        // with ANOTHER Node's secondary, inconsistent scalar or masked
+        // range is refused; unrelated Nodes stay usable.
+        let mut a = alloc("10.244.0.0/16", 24);
+        let snapshot = [
+            node("bad", "10.244.1.0/24", &["10.244.2.0/24"]),
+            node("hits-scalar", "", &["10.244.1.0/24"]),
+            node("hits-first", "10.244.2.0/24", &[]),
+            node("v6first", "", &["fd00:3::/64", "10.244.3.0/24"]),
+            node("hits-secondary", "", &["10.244.3.0/24"]),
+            node("loose", "", &["10.244.4.1/24"]),
+            node("hits-loose", "10.244.4.0/24", &[]),
+            node("fine", "", &["10.244.9.0/24", "fd00:9::/64"]),
+            node("noncanonical", "10.244.5.3/24", &[]),
+        ];
+        a.resync(snapshot.iter());
+        let why = |a: &NodeCidrAllocator, n: &str| a.claim_problem(n).unwrap_or_default();
+        assert!(
+            why(&a, "bad").contains("differs from spec.podCIDRs[0]"),
+            "{}",
+            why(&a, "bad")
+        );
+        for (n, other) in [
+            ("hits-scalar", "bad"),
+            ("hits-first", "bad"),
+            ("hits-secondary", "v6first"),
+            ("hits-loose", "loose"),
+        ] {
+            let w = why(&a, n);
+            assert!(w.contains("overlaps") && w.contains(other), "{n}: {w}");
+        }
+        assert_eq!(a.claim_problem("fine"), None);
+        assert!(why(&a, "noncanonical").contains("not a canonical"));
+        // Every overlap is reported on both sides; nothing is rewritten.
+        let overlaps: Vec<String> = a
+            .take_reports()
+            .into_iter()
+            .filter(|r| r.reason == REASON_POD_CIDR_OVERLAP)
+            .map(|r| r.node)
+            .collect();
+        for n in [
+            "bad",
+            "hits-scalar",
+            "hits-first",
+            "v6first",
+            "hits-secondary",
+        ] {
+            assert!(overlaps.contains(&n.to_owned()), "{n}: {overlaps:?}");
+        }
+        assert!(!overlaps.contains(&"fine".to_owned()));
+        // A new Node never gets a block any of them names.
+        assert_eq!(a.allocate("new").as_deref(), Some("10.244.0.0/24"));
+        assert_eq!(a.allocate("new2").as_deref(), Some("10.244.6.0/24"));
     }
 
     #[test]
