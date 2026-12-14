@@ -234,8 +234,15 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         Vec::new()
     };
     layout.unsafe_paths.clone_from(&problems);
-    let (sc, scan_warnings) = scan::scan(&layout);
+    // The plan as the host is now: the dry-run output, and the guard
+    // before anything changes.
+    let pre = match open_handles(&layout) {
+        Ok(h) => h,
+        Err(msg) => return refuse(out, err, as_json, &format!("{msg}: nothing was changed")),
+    };
+    let (sc, scan_warnings) = scan::scan(&layout, &pre);
     warnings.extend(scan_warnings);
+    warnings.extend(refused_roots(&pre));
     let mut pl = plan(&layout, &sc, opts);
     skip_unsafe_targets(&mut pl, &problems);
     if let Err(msg) = guard_removals(&layout, &pl.steps, a.keep_data) {
@@ -256,22 +263,21 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
             &warnings,
         );
     }
-    // U5: the fixed roots, opened once; every step acts through them.
-    let handles = match std::fs::read_to_string("/proc/self/mountinfo")
-        .map_err(|e| format!("read /proc/self/mountinfo: {e}"))
-        .and_then(|t| handles::Handles::open(&handles::roots(&layout), &t))
-    {
-        Ok(h) => h,
-        Err(msg) => return refuse(out, err, as_json, &format!("{msg}: nothing was changed")),
+    drop(pre);
+    let (done, results) = match stop_then_act(&layout, &pl, &problems, opts, err, as_json) {
+        Ok(r) => r,
+        Err(msg) => return refuse(out, err, as_json, &msg),
     };
-    warnings.extend(
-        handles
-            .refused()
-            .iter()
-            .map(|(p, why)| format!("{}: not removed or read, unsafe: {why}", p.display())),
-    );
-    let results = exec::execute(&handles, &layout, &pl.steps, err, as_json);
-    let (mut after, _) = scan::scan(&layout);
+    // The rescan: fresh handles and the unsafe paths as they are now.
+    let problems = if layout.fixed_layout {
+        crate::colocation::rendered_path_problems(&crate::colocation::Host, None)
+            .unwrap_or(problems)
+    } else {
+        problems
+    };
+    layout.unsafe_paths.clone_from(&problems);
+    let post = open_handles(&layout).unwrap_or_default();
+    let (mut after, _) = scan::scan(&layout, &post);
     // Tables nothing can list were deleted unconditionally above; a failed
     // delete is already a failed step, so they are never "left behind".
     after.nft_unprobed.clear();
@@ -289,12 +295,58 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         as_json,
         false,
         role,
-        &pl,
+        &done,
         Some(&results),
         &left,
         &residue,
         &warnings,
     )
+}
+
+/// U5: opens `layout`'s fixed roots ([`handles::roots`]) once.
+fn open_handles(layout: &Layout) -> Result<handles::Handles, String> {
+    let t = std::fs::read_to_string("/proc/self/mountinfo")
+        .map_err(|e| format!("read /proc/self/mountinfo: {e}"))?;
+    handles::Handles::open(&handles::roots(layout), &t)
+}
+
+fn refused_roots(h: &handles::Handles) -> impl Iterator<Item = String> + '_ {
+    h.refused()
+        .iter()
+        .map(|(p, why)| format!("{}: not removed or read, unsafe: {why}", p.display()))
+}
+
+/// F-324 R7-5 (U5): stops the units and processes of `pl` first, then
+/// opens the fixed roots, scans, plans and acts in ONE pass through those
+/// handles (nothing is re-resolved by name after this plan). Returns the
+/// steps run (stops, then the rest) with their results.
+///
+/// # Errors
+/// The roots cannot be opened, or the new plan fails the guard (the units
+/// were stopped, nothing was removed).
+fn stop_then_act(
+    layout: &Layout,
+    pl: &Plan,
+    problems: &[(PathBuf, String)],
+    opts: Options,
+    err: &mut dyn Write,
+    quiet: bool,
+) -> Result<(Plan, Vec<Result<(), String>>), String> {
+    let stops: Vec<Step> = pl.steps.iter().filter(|s| s.is_stop()).cloned().collect();
+    let mut results = exec::stop(layout, &stops, err, quiet);
+    let stopped = |msg: String| format!("{msg}: the units were stopped, nothing was removed");
+    let handles = open_handles(layout).map_err(stopped)?;
+    let (sc, _) = scan::scan(layout, &handles);
+    let mut act = plan(layout, &sc, opts);
+    skip_unsafe_targets(&mut act, problems);
+    guard_removals(layout, &act.steps, opts.keep_data).map_err(stopped)?;
+    act.steps.retain(|s| !s.is_stop());
+    results.extend(exec::execute(&handles, layout, &act.steps, err, quiet));
+    let mut kept = pl.kept.clone();
+    kept.extend(act.kept.into_iter().filter(|k| !pl.kept.contains(k)));
+    let mut steps = stops;
+    steps.extend(act.steps);
+    Ok((Plan { steps, kept }, results))
 }
 
 /// Reads the installed roles from systemd and their units' own

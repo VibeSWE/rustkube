@@ -25,9 +25,36 @@ const CGROUP_DRAIN: Duration = Duration::from_secs(15);
 /// CNI plugin dirs searched for the `DEL` (the server's defaults).
 const CNI_BIN_DIRS: [&str; 3] = ["/opt/cni/bin", "/usr/libexec/cni", "/usr/lib/cni"];
 
+/// U5: runs the stop steps (units, processes; no path is touched), before
+/// the roots are opened and the rest is planned. One result per step.
+pub fn stop(
+    layout: &Layout,
+    steps: &[Step],
+    err: &mut dyn Write,
+    quiet: bool,
+) -> Vec<Result<(), String>> {
+    steps
+        .iter()
+        .map(|st| {
+            if !quiet {
+                drop(writeln!(err, "{} {}", st.action(), st.target()));
+            }
+            match st {
+                Step::StopUnit(u) => systemctl(&["stop", u]),
+                Step::DisableUnit(u) => systemctl(&["disable", "--quiet", u]),
+                Step::StopProcesses { exe, .. } => stop_processes(exe, &layout.spared_cgroups()),
+                other => Err(format!("{} is not a stop step", other.target())),
+            }
+        })
+        .collect()
+}
+
 /// Runs `steps` in order through `handles`; one result per step. Progress
 /// goes to `err` unless `quiet`. [`crate::testhook`] point `u5-plan-act`
-/// comes first: the plan is complete, nothing has acted yet.
+/// comes first: the plan is complete, nothing has acted yet. A CNI `DEL`
+/// whose journal changed provenance since the scan is dropped
+/// ([`handles::PROVENANCE`]), and so is the deletion of every link only
+/// such a journal names.
 pub fn execute(
     handles: &Handles,
     layout: &Layout,
@@ -36,15 +63,34 @@ pub fn execute(
     quiet: bool,
 ) -> Vec<Result<(), String>> {
     crate::testhook::point("u5-plan-act");
-    steps
-        .iter()
-        .map(|st| {
-            if !quiet {
-                drop(writeln!(err, "{} {}", st.action(), st.target()));
+    let (mut dropped, mut named): (Vec<String>, Vec<String>) = (Vec::new(), Vec::new());
+    let mut results = Vec::with_capacity(steps.len());
+    for st in steps {
+        if !quiet {
+            drop(writeln!(err, "{} {}", st.action(), st.target()));
+        }
+        let r = match st {
+            Step::CniDel(a) => {
+                let r = handles
+                    .journal_now(&a.state_dir)
+                    .and_then(|dir| cni_del(&dir, a));
+                if r.as_ref()
+                    .is_err_and(|e| e.starts_with(handles::PROVENANCE))
+                {
+                    dropped.extend(a.host_ifaces.iter().cloned());
+                } else {
+                    named.extend(a.host_ifaces.iter().cloned());
+                }
+                r
             }
-            run_step(handles, layout, st)
-        })
-        .collect()
+            Step::DeleteLink(l) if dropped.contains(l) && !named.contains(l) => Err(format!(
+                "skipped: {l} is named only by a CNI journal that changed since the scan"
+            )),
+            _ => run_step(handles, layout, st),
+        };
+        results.push(r);
+    }
+    results
 }
 
 fn run_step(handles: &Handles, layout: &Layout, st: &Step) -> Result<(), String> {
@@ -54,7 +100,9 @@ fn run_step(handles: &Handles, layout: &Layout, st: &Step) -> Result<(), String>
         Step::DaemonReload => systemctl(&["daemon-reload"]),
         Step::StopProcesses { exe, .. } => stop_processes(exe, &layout.spared_cgroups()),
         Step::KillCgroup(cg) => kill_cgroup(handles, cg),
-        Step::CniDel(a) => cni_del(handles, a),
+        Step::CniDel(a) => handles
+            .journal_now(&a.state_dir)
+            .and_then(|d| cni_del(&d, a)),
         Step::DeleteHostportRules(h) => delete_hostport(h),
         Step::DeleteForwardAccept(tool) => {
             rustkube_server_single::forward_accept::remove(tool).map(|_| ())
@@ -202,12 +250,11 @@ fn kill_cgroup(handles: &Handles, cg: &Path) -> Result<(), String> {
     }
 }
 
-fn cni_del(handles: &Handles, a: &CniAttachment) -> Result<(), String> {
-    // The journal through its handle (`/proc/self/fd/<n>`), held until the
-    // DEL is done.
-    let Some(dir) = handles.dir(&a.state_dir)? else {
-        return Ok(());
-    };
+/// The `DEL` of `a` from its journal, read through `dir` (the journal dir
+/// the scan read, [`Handles::journal_now`]; `/proc/self/fd/<n>`, held
+/// until the `DEL` is done). An entry that names other host interfaces
+/// than the scan saw is a [`handles::PROVENANCE`] change.
+fn cni_del(dir: &std::os::fd::OwnedFd, a: &CniAttachment) -> Result<(), String> {
     let through = handles::fd_path(dir.as_fd());
     let journal = rk_cni::ResultJournal::new(&through);
     let key = (
@@ -226,6 +273,14 @@ fn cni_del(handles: &Handles, a: &CniAttachment) -> Result<(), String> {
         // Already torn down (e.g. by the server's own shutdown).
         return Ok(());
     };
+    if entry.result.is_some() && scan::host_ifaces(&entry) != a.host_ifaces {
+        return Err(format!(
+            "{} CNI journal entry {} in {} names other host interfaces than the scan saw",
+            handles::PROVENANCE,
+            a.container_id,
+            a.state_dir.display()
+        ));
+    }
     // `<data>/cni` (server / agent journals) or `<data>/cni/results`.
     let cni_dir = if a.state_dir.ends_with("results") {
         a.state_dir.parent().unwrap_or(&a.state_dir).to_path_buf()
@@ -347,18 +402,17 @@ mod tests {
         h.rmdir(&tmp.path().join("nope"), Duration::ZERO).unwrap();
         kill_cgroup(&h, &tmp.path().join("nope")).unwrap();
         delete_link("rk-no-such-link0").unwrap();
-        // An attachment whose journal is already gone was torn down already.
-        cni_del(
-            &h,
-            &CniAttachment {
-                state_dir: tmp.path().join("cni/results"),
-                network: "rustkube".to_owned(),
-                container_id: "ab".repeat(32),
-                ifname: "eth0".to_owned(),
-                host_ifaces: vec![],
-            },
-        )
-        .unwrap();
+        // An attachment whose journal entry is already gone was torn down
+        // already.
+        let a = CniAttachment {
+            state_dir: tmp.path().to_path_buf(),
+            network: "rustkube".to_owned(),
+            container_id: "ab".repeat(32),
+            ifname: "eth0".to_owned(),
+            host_ifaces: vec![],
+        };
+        let dir = h.journal_for_scan(tmp.path()).unwrap().unwrap();
+        cni_del(&dir, &a).unwrap();
         let fd = h.dir(tmp.path()).unwrap().unwrap();
         assert_eq!(populated(fd.as_fd()), None);
     }
