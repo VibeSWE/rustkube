@@ -58,7 +58,7 @@ jobs:
       - name: migrate unit tests
         env:
           CARGO_BUILD_JOBS: "2"
-        run: cargo test --locked -p rustkube --lib migrate::
+        run: "cargo test --locked -p rustkube --lib migrate::"
       - name: import/export snapshot suites
         env:
           CARGO_BUILD_JOBS: "2"
