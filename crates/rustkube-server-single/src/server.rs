@@ -6226,7 +6226,16 @@ mod local_claim_quiesce_tests {
         assert!(write_owned(&dir, &render(&config.data_dir, claim, None)).is_ok());
         assert_eq!(degraded_local_claim(&config, &api, &ipam).await, None);
         assert!(!dir.join(FILE_NAME).exists());
-        // A failed quiesce withholds it too (the watcher keeps retrying).
+        // The invalid claim was dropped (F-326 D15: nothing to pin), so a
+        // retry with no stored local Node takes a fresh, disjoint block.
+        assert_eq!(
+            degraded_local_claim(&config, &api, &ipam).await.as_deref(),
+            Some("10.244.1.0/24")
+        );
+        // A failed quiesce withholds it too (the watcher keeps retrying):
+        // the stored local Node names the overlapping range.
+        let api = api_with(&[("cp", claim, &[]), ("w1", claim, &[])]);
+        let ipam = SharedIpam::for_config(&config);
         std::fs::create_dir_all(dir.join(FILE_NAME)).unwrap_or_else(|e| panic!("mkdir: {e}"));
         assert_eq!(degraded_local_claim(&config, &api, &ipam).await, None);
     }
