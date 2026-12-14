@@ -1,0 +1,56 @@
+# DO NOT LAND: F-330 r4 branch-only verify (Colab starved). nextest rk-kubelet
+# on the negative controls (NC-A: r3 restack + r4 tests; NC-B: NC-A without the
+# R2-7 slice) and on slices s1..s3 alone. Failures are listed, not fatal.
+name: F-330 verify r4
+
+on:
+  push:
+    branches:
+      - t3/rc17-f330-verify-r4*
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+
+jobs:
+  nextest:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { name: nca, rev: 6c05e67a33fa1fae586d01a6212f701e78d1217c }
+          - { name: ncb, rev: 4b344c986a19162ea609dc2f608a0e2e22f4824e }
+          - { name: s1, rev: bc117d4966bd7a710fc3c6009e0bd0cc51711218 }
+          - { name: s2, rev: 8ea02bea525883a04731a7b54599fcb18c373cfc }
+          - { name: s3, rev: 78355baec58bfa0059d628feeeab3cc407be8aad }
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ matrix.rev }}", fetch-depth: 1 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with: { components: "clippy" }
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -1
+      - name: clippy rk-kubelet (slice compiles alone)
+        if: startsWith(matrix.name, 's')
+        run: cargo clippy --locked -p rk-kubelet --no-deps --all-targets -- -D warnings
+      - name: nextest rk-kubelet
+        run: |
+          set -o pipefail
+          cargo nextest run --locked --no-fail-fast -p rk-kubelet 2>&1 | tee nt.log || echo "NEXTEST_RC=$?" >> nt.log
+      - name: failures
+        if: always()
+        run: |
+          grep -E '^\s+FAIL' nt.log | sort -u || true
+          grep -E 'Summary|NEXTEST_RC' nt.log || true
+          grep -A4 'panicked at' nt.log | grep -v '^--$' | cut -c1-400 || true
