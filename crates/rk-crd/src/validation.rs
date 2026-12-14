@@ -3,6 +3,7 @@
 
 use rk_api_apiextensions::{
     CustomResourceConversion, CustomResourceDefinition, CustomResourceDefinitionNames,
+    CustomResourceDefinitionVersion,
 };
 use rk_api_meta::validation::{
     BadValue, ErrorList, FieldError, FieldPath, is_dns1035_label, is_dns1123_subdomain,
@@ -10,7 +11,7 @@ use rk_api_meta::validation::{
     validate_immutable_field,
 };
 
-use crate::compile::compile_version;
+use crate::compile::{SchemaAdmission, compile_version_as};
 use crate::condition;
 
 /// `SetDefaults_CustomResourceDefinition` (+ `…Spec`): `names.singular` =
@@ -102,8 +103,40 @@ fn validate_names(names: &CustomResourceDefinitionNames, path: &FieldPath, errs:
     }
 }
 
+/// Which structural rule set each version's schema is admitted under (F-320
+/// ratcheting, like upstream's exemption of unchanged schemas).
+#[derive(Copy, Clone)]
+enum Ratchet<'a> {
+    /// A create: every schema is new, [`SchemaAdmission::Strict`].
+    Create,
+    /// An update: a version whose schema equals the same-named version of
+    /// the old object is [`SchemaAdmission::Stored`], any other Strict.
+    Update(&'a CustomResourceDefinition),
+    /// A persisted object (migration import / export): all Stored.
+    Stored,
+}
+
+impl Ratchet<'_> {
+    fn admission(self, v: &CustomResourceDefinitionVersion) -> SchemaAdmission {
+        let unchanged = |old: &CustomResourceDefinition| {
+            old.spec
+                .versions
+                .as_deref()
+                .unwrap_or_default()
+                .iter()
+                .any(|o| o.name == v.name && o.schema == v.schema)
+        };
+        match self {
+            Self::Create => SchemaAdmission::Strict,
+            Self::Update(old) if unchanged(old) => SchemaAdmission::Stored,
+            Self::Update(_) => SchemaAdmission::Strict,
+            Self::Stored => SchemaAdmission::Stored,
+        }
+    }
+}
+
 /// `ValidateCustomResourceDefinitionSpec` (+ the per-version compile).
-fn validate_spec(crd: &CustomResourceDefinition, errs: &mut ErrorList) {
+fn validate_spec(crd: &CustomResourceDefinition, ratchet: Ratchet<'_>, errs: &mut ErrorList) {
     let spec = &crd.spec;
     let path = FieldPath::new("spec");
     if spec.group.is_empty() {
@@ -173,12 +206,17 @@ fn validate_spec(crd: &CustomResourceDefinition, errs: &mut ErrorList) {
             s => errs.push(FieldError::not_supported(&cp, s, &["None", "Webhook"])),
         }
     }
-    validate_versions(crd, &path.child("versions"), errs);
+    validate_versions(crd, &path.child("versions"), ratchet, errs);
 }
 
 /// `spec.versions`: storage / served counts, names and the per-version
 /// compile.
-fn validate_versions(crd: &CustomResourceDefinition, vp: &FieldPath, errs: &mut ErrorList) {
+fn validate_versions(
+    crd: &CustomResourceDefinition,
+    vp: &FieldPath,
+    ratchet: Ratchet<'_>,
+    errs: &mut ErrorList,
+) {
     let versions = crd.spec.versions.as_deref().unwrap_or_default();
     if versions.is_empty() {
         errs.push(FieldError::invalid(
@@ -242,7 +280,7 @@ fn validate_versions(crd: &CustomResourceDefinition, vp: &FieldPath, errs: &mut 
                 ));
             }
         }
-        let _ = compile_version(v, &p, errs);
+        let _ = compile_version_as(v, &p, errs, ratchet.admission(v));
     }
 }
 
@@ -306,6 +344,19 @@ fn validate_metadata_name(crd: &CustomResourceDefinition, errs: &mut ErrorList) 
 /// `ValidateCustomResourceDefinition` (create).
 #[must_use]
 pub fn validate_crd(crd: &CustomResourceDefinition) -> ErrorList {
+    validate_crd_with(crd, Ratchet::Create)
+}
+
+/// [`validate_crd`] for an object that is already persisted (migration
+/// import / export): every version's schema compiles with
+/// [`SchemaAdmission::Stored`], so a CRD an older release admitted is kept.
+/// Every other create check still applies.
+#[must_use]
+pub fn validate_stored_crd(crd: &CustomResourceDefinition) -> ErrorList {
+    validate_crd_with(crd, Ratchet::Stored)
+}
+
+fn validate_crd_with(crd: &CustomResourceDefinition, ratchet: Ratchet<'_>) -> ErrorList {
     let mut errs = validate_generic_object_meta(
         &crd.metadata,
         false,
@@ -313,7 +364,7 @@ pub fn validate_crd(crd: &CustomResourceDefinition) -> ErrorList {
         &FieldPath::new("metadata"),
     );
     validate_metadata_name(crd, &mut errs);
-    validate_spec(crd, &mut errs);
+    validate_spec(crd, ratchet, &mut errs);
     validate_status(crd, &mut errs);
     validate_stored_versions(crd, &mut errs);
     errs
@@ -328,7 +379,9 @@ fn established(crd: &CustomResourceDefinition) -> bool {
         .any(|c| c.type_ == condition::ESTABLISHED && c.status == "True")
 }
 
-/// `ValidateCustomResourceDefinitionUpdate`.
+/// `ValidateCustomResourceDefinitionUpdate`. A version whose schema is
+/// unchanged (metadata-only updates, finalizer removal, edits to other
+/// versions) is compiled as persisted, [`SchemaAdmission::Stored`].
 #[must_use]
 pub fn validate_crd_update(
     new: &CustomResourceDefinition,
@@ -340,7 +393,7 @@ pub fn validate_crd_update(
         &FieldPath::new("metadata"),
     );
     validate_metadata_name(new, &mut errs);
-    validate_spec(new, &mut errs);
+    validate_spec(new, Ratchet::Update(old), &mut errs);
     let spec = FieldPath::new("spec");
     errs.append(validate_immutable_field(
         new.spec.group.as_str(),
@@ -463,7 +516,12 @@ mod tests {
             v.deprecation_warning = Some(w.to_owned());
             crd.spec.versions = Some(vec![v.clone()]);
             let mut errs = ErrorList::new();
-            validate_versions(&crd, &FieldPath::new("spec").child("versions"), &mut errs);
+            validate_versions(
+                &crd,
+                &FieldPath::new("spec").child("versions"),
+                Ratchet::Create,
+                &mut errs,
+            );
             let hit = errs
                 .iter()
                 .find(|e| e.field.ends_with("deprecationWarning"))
@@ -473,5 +531,73 @@ mod tests {
                 None => assert!(hit.is_none(), "{w:?}: {errs:?}"),
             }
         }
+    }
+
+    /// F-320 r2 (audit2 A2-1/A2-2): rc16's legacy int-or-string forms are
+    /// refused on create and on a changed schema, but a persisted CRD (load,
+    /// migration) and an update leaving the schema unchanged keep them.
+    #[test]
+    fn f320_legacy_int_or_string_schemas_ratchet() {
+        // rc16 admitted this (reversed arms), upstream and Strict refuse it.
+        let legacy = serde_json::json!({"type": "object", "properties": {"spec": {
+            "type": "object", "properties": {"port": {
+                "x-kubernetes-int-or-string": true,
+                "anyOf": [{"type": "string"}, {"type": "integer"}]}}}}});
+        let valid = serde_json::json!({"type": "object", "properties": {"spec": {
+            "type": "object", "properties": {"port": {"x-kubernetes-int-or-string": true}}}}});
+        let crd = |v1: &serde_json::Value, v2: &serde_json::Value| -> CustomResourceDefinition {
+            let j = serde_json::json!({
+                "apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+                "metadata": {"name": "legacies.f320.example.com", "uid": "u1", "generation": 1},
+                "spec": {"group": "f320.example.com", "scope": "Namespaced",
+                    "names": {"plural": "legacies", "singular": "legacy", "kind": "Legacy",
+                        "listKind": "LegacyList"},
+                    "conversion": {"strategy": "None"},
+                    "versions": [
+                        {"name": "v1", "served": true, "storage": true,
+                         "schema": {"openAPIV3Schema": v1}},
+                        {"name": "v1beta1", "served": false, "storage": false,
+                         "schema": {"openAPIV3Schema": v2}}]},
+                "status": {"storedVersions": ["v1"], "acceptedNames": {"plural": "legacies",
+                    "singular": "legacy", "kind": "Legacy", "listKind": "LegacyList"}}});
+            let raw = serde_json::to_vec(&j).unwrap();
+            let mut w = Vec::new();
+            rk_wire::decode_json(&raw, &rk_wire::DecodeOptions::default(), &mut w).unwrap()
+        };
+        let field = |errs: &ErrorList, f: &str| errs.iter().any(|e| e.field.starts_with(f));
+        // A legacy served version, and a legacy unserved one beside a valid served one.
+        for (old, at) in [
+            (crd(&legacy, &valid), "spec.versions[0]"),
+            (crd(&valid, &legacy), "spec.versions[1]"),
+        ] {
+            let errs = validate_crd(&old);
+            assert!(field(&errs, at), "create must be Strict: {errs:?}");
+            let stored = validate_stored_crd(&old);
+            assert!(stored.is_empty(), "migration keeps it: {stored:?}");
+            let compiled = crate::compile_crd(&old).expect("load keeps it");
+            assert!(compiled.served_version("v1").is_some());
+            // Metadata-only update (also the finalizer removal on delete).
+            let mut relabeled = old.clone();
+            relabeled.metadata.labels = Some([("k".to_owned(), "v".to_owned())].into());
+            relabeled.metadata.finalizers = Vec::new();
+            let errs = validate_crd_update(&relabeled, &old);
+            assert!(errs.is_empty(), "unchanged schema is ratcheted: {errs:?}");
+            // Changing the legacy version's schema (keeping the form) is Strict.
+            let mut changed = old.clone();
+            let i = usize::from(at.ends_with("[1]"));
+            let versions = changed.spec.versions.as_mut().unwrap();
+            let schema = versions[i].schema.as_mut().unwrap();
+            schema.open_api_v3_schema.as_mut().unwrap().description = "edited".to_owned();
+            let errs = validate_crd_update(&changed, &old);
+            assert!(field(&errs, at), "changed schema must be Strict: {errs:?}");
+        }
+        // Editing the OTHER version leaves the unchanged legacy one ratcheted.
+        let old = crd(&valid, &legacy);
+        let mut other = old.clone();
+        let versions = other.spec.versions.as_mut().unwrap();
+        let schema = versions[0].schema.as_mut().unwrap();
+        schema.open_api_v3_schema.as_mut().unwrap().description = "v1 edit".to_owned();
+        let errs = validate_crd_update(&other, &old);
+        assert!(errs.is_empty(), "{errs:?}");
     }
 }

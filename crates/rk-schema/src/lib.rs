@@ -49,7 +49,8 @@ pub mod prune;
 pub mod validate;
 
 pub use compile::{
-    CompileOptions, CompiledSchema, FormatKind, SchemaNode, SchemaNodeId, SchemaType,
+    CompileOptions, CompiledSchema, FormatKind, SchemaAdmission, SchemaNode, SchemaNodeId,
+    SchemaType,
 };
 pub use error::{
     DecodeError, DiagnosticKind, ErrorList, FieldDiagnostic, SchemaError, SchemaErrorKind,
@@ -195,6 +196,7 @@ mod tests {
     fn scale_and_printer_jsonpaths() {
         let opts = CompileOptions {
             crd_root: true,
+            admission: SchemaAdmission::Strict,
             scale: Some(ScaleSubresourceSpec {
                 spec_replicas_path: ".spec.replicas".to_owned(),
                 status_replicas_path: ".status.replicas".to_owned(),
@@ -1278,5 +1280,143 @@ mod tests {
                 .validate(&DynDoc::parse_str(r#"{"p":7}"#).expect("doc"))
                 .is_empty()
         );
+    }
+
+    /// F-320 r2 (audit2 A2-1/A2-3/A2-4): ratcheting. [`SchemaAdmission::Strict`]
+    /// refuses rc16's four legacy forms and upstream's nested docs / CEL rules;
+    /// [`SchemaAdmission::Stored`] keeps admitting them, so an upgraded store
+    /// keeps serving, and validates values exactly like a strict compile.
+    #[test]
+    fn f320_stored_admission_keeps_rc16_forms_strict_refuses_them() {
+        fn wrap(p: &str) -> String {
+            format!(r#"{{"type":"object","properties":{{"p":{p}}}}}"#)
+        }
+        fn compile(p: &str, admission: SchemaAdmission) -> Result<CompiledSchema, SchemaError> {
+            let props = JsonSchemaProps::from_json_str(&wrap(p))?;
+            let opts = CompileOptions {
+                admission,
+                ..CompileOptions::default()
+            };
+            CompiledSchema::compile_with_options(&props, &opts)
+        }
+        fn valid(s: &CompiledSchema, v: &str) -> bool {
+            s.validate(&DynDoc::parse_str(&format!(r#"{{"p":{v}}}"#)).expect("doc"))
+                .is_empty()
+        }
+        const IOS: &str = r#""x-kubernetes-int-or-string":true"#;
+        const INT: &str = r#"{"type":"integer"}"#;
+        const STR: &str = r#"{"type":"string"}"#;
+        let legacy = [
+            (
+                "reversed arms",
+                format!(r#"{{{IOS},"anyOf":[{STR},{INT}]}}"#),
+            ),
+            (
+                "description on an arm",
+                format!(r#"{{{IOS},"anyOf":[{{"type":"integer","description":"d"}},{STR}]}}"#),
+            ),
+            (
+                "title on an arm",
+                format!(r#"{{{IOS},"anyOf":[{INT},{{"type":"string","title":"t"}}]}}"#),
+            ),
+            (
+                "pure wrapper after allOf[0]",
+                format!(r#"{{{IOS},"allOf":[{{"minimum":1}},{{"anyOf":[{INT},{STR}]}}]}}"#),
+            ),
+            (
+                "untyped with preserve-unknown-fields",
+                format!(r#"{{{IOS},"x-kubernetes-preserve-unknown-fields":true}}"#),
+            ),
+        ];
+        for (label, p) in &legacy {
+            let err = compile(p, SchemaAdmission::Strict).expect_err(label);
+            assert_eq!(err.kind(), SchemaErrorKind::StructuralViolation, "{label}");
+            let stored = compile(p, SchemaAdmission::Stored)
+                .unwrap_or_else(|e| panic!("stored {label:?} must compile: {e}"));
+            // Value validation still runs on the stored schema.
+            assert!(valid(&stored, "8") && valid(&stored, r#""8%""#), "{label}");
+            assert!(!valid(&stored, "true") && !valid(&stored, "[1]"), "{label}");
+        }
+        let wrapper_min = compile(&legacy[3].1, SchemaAdmission::Stored).expect("stored");
+        assert!(!valid(&wrapper_min, "0"), "allOf[0] minimum still applies");
+
+        // Upstream nested restrictions: Strict refuses, Stored keeps rc16's acceptance.
+        let nested = [
+            (
+                "CEL rule on the allOf[0] wrapper",
+                format!(
+                    r#"{{{IOS},"allOf":[{{"anyOf":[{INT},{STR}],"x-kubernetes-validations":[{{"rule":"false"}}]}}]}}"#
+                ),
+            ),
+            (
+                "title on the allOf[0] wrapper",
+                format!(
+                    r#"{{{IOS},"allOf":[{{"anyOf":[{INT},{STR}],"maxLength":5,"title":"t"}}]}}"#
+                ),
+            ),
+            (
+                "description in a oneOf branch",
+                r#"{"type":"string","oneOf":[{"pattern":"^a","description":"d"}]}"#.to_owned(),
+            ),
+            (
+                "CEL rule in a not branch",
+                r#"{"type":"string","not":{"x-kubernetes-validations":[{"rule":"true"}]}}"#
+                    .to_owned(),
+            ),
+        ];
+        for (label, p) in &nested {
+            let err = compile(p, SchemaAdmission::Strict).expect_err(label);
+            assert_eq!(
+                err.kind(),
+                SchemaErrorKind::StructuralViolation,
+                "{label}: {err}"
+            );
+            assert!(
+                err.to_string().contains("forbidden inside"),
+                "{label}: {err}"
+            );
+            compile(p, SchemaAdmission::Stored).unwrap_or_else(|e| panic!("stored {label:?}: {e}"));
+        }
+        // Sibling value validations on the wrapper stay legal in both modes.
+        let legal = format!(
+            r#"{{{IOS},"allOf":[{{"anyOf":[{INT},{STR}],"maxLength":5}},{{"minimum":1}}]}}"#
+        );
+        for admission in [SchemaAdmission::Strict, SchemaAdmission::Stored] {
+            let s = compile(&legal, admission).expect("legal wrapper");
+            assert!(valid(&s, "3") && valid(&s, r#""abc""#) && !valid(&s, r#""abcdef""#));
+            assert!(!valid(&s, "0"));
+        }
+        // Upstream also refuses these under Stored: not rc16 forms.
+        for p in [
+            format!(r#"{{"type":"string",{IOS},"x-kubernetes-preserve-unknown-fields":true}}"#),
+            format!(r#"{{{IOS},"anyOf":[{{"type":"integer","format":"int32"}},{STR}]}}"#),
+            format!(r#"{{{IOS},"allOf":[{{"anyOf":[{STR},{INT}],"minimum":1}},{STR}]}}"#),
+        ] {
+            assert!(compile(&p, SchemaAdmission::Stored).is_err(), "{p}");
+        }
+
+        // A2-4: a typed union handles string formats exactly like `type: string`.
+        for format in ["date-time", "uuid", "ipv4", "hostname", "byte", "custom-x"] {
+            let union = compile(
+                &format!(r#"{{"type":"string","format":"{format}",{IOS}}}"#),
+                SchemaAdmission::Strict,
+            )
+            .expect(format);
+            let plain = compile(
+                &format!(r#"{{"type":"string","format":"{format}"}}"#),
+                SchemaAdmission::Strict,
+            )
+            .expect(format);
+            for v in [
+                r#""bad host""#,
+                r#""2026-12-14T06:10:59Z""#,
+                r#""10.0.0.1""#,
+                r#""0b6b1a3e-1c3f-4d5e-8f9a-0123456789ab""#,
+                r#""aGk=""#,
+            ] {
+                assert_eq!(valid(&union, v), valid(&plain, v), "{format} {v}");
+            }
+            assert!(valid(&union, "7"), "{format}: integers carry no format");
+        }
     }
 }

@@ -1651,6 +1651,7 @@ fn run_offline_crd_corpus(corpus_dir: &Path) -> Result<CorpusValidationReport, S
                 };
                 let opts = CompileOptions {
                     crd_root: true,
+                    admission: Default::default(),
                     scale: scale_spec,
                     printer_columns: printer_cols,
                 };

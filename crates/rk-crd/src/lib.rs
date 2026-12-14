@@ -52,7 +52,10 @@ pub mod status;
 pub mod table;
 pub mod validation;
 
-pub use compile::{CompiledCrd, CompiledVersion, PrinterColumn, ScalePaths, compile_crd};
+pub use compile::{
+    CompiledCrd, CompiledVersion, PrinterColumn, SchemaAdmission, ScalePaths, compile_crd,
+    compile_version_as,
+};
 pub use conversion::{ConversionFuture, ConversionTransport, WebhookConverter};
 pub use registry::{CrdRegistry, TypeRegistry};
 pub use reserved::BuiltinNames;
