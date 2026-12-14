@@ -26,9 +26,6 @@ use serde_json::{Map, Number, Value};
 use super::source::{Format, Source, SourceKv, SourceReject};
 use super::{Error, ErrorKind};
 
-/// `(group, kind)` → `(plural, namespaced)` of the bundle's CRDs.
-type CrdKinds = BTreeMap<(String, String), (String, bool)>;
-
 fn str_at<'v>(v: &'v Value, path: &[&str]) -> &'v str {
     let mut cur = v;
     for p in path {
@@ -257,9 +254,6 @@ fn check_list(o: &serde_json::Map<String, Value>) -> Result<Option<u64>, Error> 
     parse_rv(&wrapped, &|| format!("{kind} metadata"))
 }
 
-/// `(group, kind)` pairs.
-type GroupKinds = BTreeSet<(String, String)>;
-
 /// RC16FA-06-A / RC16FA-04-C / RC16FA-04-E: the built-in resources a migration
 /// carries — one set for bundle keying, `List` classification and the planner's
 /// fidelity checks: every served resource (`registry::ALL`) and every opt-in resource
@@ -312,75 +306,197 @@ fn group_kind(o: &Map<String, Value>) -> (&str, &str) {
 
 /// RC16FA-04-C: which `(group, kind)`s name a list and which an object, so a named
 /// custom resource is never read as a `List` envelope because of its kind's name or an
-/// `items` field. Lists are `List`, the built-in registry's list kinds and the
-/// `listKind` of every CustomResourceDefinition in the bundle (collected first, from
-/// any document order); objects are the built-in kinds and the bundled CRDs' kinds
-/// ([`migration_resources`] plus the bundle's CRDs, which also key its custom
-/// resources). RC16FA-04-G: each bundled collection also maps to its item kind, so
-/// its items take that type like a built-in typed list's.
+/// `items` field. Lists are the generic `v1` `List`, the built-in registry's list kinds
+/// and the collection (`listKind`) of every CustomResourceDefinition in the bundle
+/// (collected first, from any document order); objects are the built-in kinds and the
+/// bundled CRDs' kinds ([`migration_resources`] plus the bundle's CRDs, which also key
+/// its custom resources).
+///
+/// RC16FA-04-I/J: ONE mapping, from each bundled collection `(group, listKind)` to the
+/// resource its definition owns (kind, plural, scope), serves recognition, item typing
+/// and keying. A collection whose definition resolves no resource is refused when a
+/// document uses it; two definitions giving one collection, or one `(group, kind)`,
+/// different resources are refused outright (no definition is picked over another).
 #[derive(Default)]
 struct Kinds {
-    crds: CrdKinds,
-    crd_lists: GroupKinds,
-    /// `(group, listKind)` of each bundled CRD → its `kind`.
-    crd_items: BTreeMap<(String, String), String>,
-    /// The first collection two definitions map to different item kinds.
-    ambiguous: Option<String>,
+    /// `(group, listKind)` → the owning resource of a bundled CRD.
+    collections: BTreeMap<(String, String), Collection>,
+    /// The first conflict between definitions.
+    conflict: Option<String>,
+}
+
+/// The resource a bundled CustomResourceDefinition defines.
+#[derive(Clone, PartialEq, Eq)]
+struct CrdResource {
+    kind: String,
+    plural: String,
+    namespaced: bool,
+}
+
+/// A bundled CRD's collection: the resource it holds, or why its definition resolves
+/// none (no usable `spec.names.kind`, `spec.names.plural` or `spec.scope`).
+#[derive(Clone, PartialEq, Eq)]
+enum Collection {
+    Resolved(CrdResource),
+    Unresolved { kind: Option<String>, why: String },
 }
 
 impl Kinds {
-    /// The kinds of every bundled CRD; refused when one collection would hold two
-    /// different item kinds (two bundled CRDs, or a CRD and a built-in list kind).
+    /// The collections of every bundled CRD; refused on a conflict between definitions.
     fn collect(docs: &[Value]) -> Result<Self, Error> {
         let mut k = Self::default();
         for d in docs {
             k.scan(d, 0, None);
         }
-        match k.ambiguous.take() {
+        if k.conflict.is_none() {
+            k.conflict = k.destination_conflict();
+        }
+        match k.conflict.take() {
             Some(m) => Err(incomplete(m)),
             None => Ok(k),
         }
     }
 
-    /// Records that bundled collection `(group, list)` holds `kind` items.
-    fn map_collection(&mut self, group: &str, list: &str, kind: &str) {
-        let builtin = migration_resources().find(|d| d.group == group && d.list_kind == list);
-        let other = match builtin {
-            Some(d) => Some(d.kind.to_owned()),
-            None => self
-                .crd_items
-                .get(&(group.to_owned(), list.to_owned()))
-                .cloned(),
+    fn set_conflict(&mut self, m: String) {
+        if self.conflict.is_none() {
+            self.conflict = Some(m);
+        }
+    }
+
+    /// Records the collection of the CustomResourceDefinition `v`. Its `listKind`
+    /// defaults to `<kind>List`; without a usable kind or list kind no document can
+    /// name its collection, except through a non-string list kind (refused as one that
+    /// resolves nothing).
+    fn define(&mut self, v: &Value) {
+        let group = str_at(v, &["spec", "group"]);
+        let names = v.get("spec").and_then(|s| s.get("names"));
+        let field = |f: &str| {
+            names
+                .and_then(|n| n.get(f))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
         };
-        match other {
-            Some(o) if o != kind => {
+        let kind = field("kind");
+        let explicit = names.and_then(|n| n.get("listKind"));
+        let list = match explicit {
+            Some(Value::String(l)) if !l.is_empty() => Some(l.clone()),
+            _ => kind.map(|k| format!("{k}List")),
+        };
+        let Some(list) = list else {
+            return;
+        };
+        let namespaced = match str_at(v, &["spec", "scope"]) {
+            "Namespaced" => Some(true),
+            "Cluster" => Some(false),
+            _ => None,
+        };
+        let usable_list = matches!(explicit, None | Some(Value::Null | Value::String(_)));
+        let entry = match (kind, field("plural"), namespaced, usable_list) {
+            (Some(k), Some(p), Some(n), true) => Collection::Resolved(CrdResource {
+                kind: k.to_owned(),
+                plural: p.to_owned(),
+                namespaced: n,
+            }),
+            _ => Collection::Unresolved {
+                kind: kind.map(str::to_owned),
+                why: format!(
+                    "CustomResourceDefinition `{}` has no usable spec.names.kind, \
+                     spec.names.plural, spec.names.listKind or spec.scope",
+                    str_at(v, &["metadata", "name"])
+                ),
+            },
+        };
+        self.add(group, list, entry);
+    }
+
+    /// Adds collection `(group, list)`; refused when it is a built-in list kind or
+    /// another definition gave it a different resource.
+    fn add(&mut self, group: &str, list: String, entry: Collection) {
+        if let Some(d) = migration_resources().find(|d| d.group == group && d.list_kind == list) {
+            return self.set_conflict(format!(
+                "collection kind `{list}` of group `{group}` is the built-in {} list, but a \
+                 bundled CustomResourceDefinition also defines it: refusing to guess its \
+                 item type",
+                d.kind
+            ));
+        }
+        let key = (group.to_owned(), list);
+        match self.collections.get(&key) {
+            Some(old) if *old != entry => {
                 let m = format!(
-                    "collection kind `{list}` of group `{group}` holds both `{o}` and `{kind}` \
-                     items (built-in or bundled CustomResourceDefinitions): refusing to guess \
-                     its item type"
+                    "collection kind `{}` of group `{group}` is defined twice with different \
+                     resources (bundled CustomResourceDefinitions): refusing to guess its \
+                     item type",
+                    key.1
                 );
-                if self.ambiguous.is_none() {
-                    self.ambiguous = Some(m);
-                }
+                self.set_conflict(m);
             }
             _ => {
-                self.crd_items
-                    .insert((group.to_owned(), list.to_owned()), kind.to_owned());
+                self.collections.insert(key, entry);
             }
         }
     }
 
-    /// RC16FA-04-F/G: the item type of the typed list `o` — its `apiVersion` and the
-    /// item kind of a built-in or opt-in list kind ([`typed_item`]) or of a bundled
-    /// CRD's collection; `None` for a generic `List` and anything else.
-    fn item_type(&self, o: &Map<String, Value>) -> Option<(String, String)> {
+    /// Two definitions giving one `(group, kind)` different destinations (plural or
+    /// scope), whatever their list kinds or order — including a definition that
+    /// resolves no destination at all.
+    fn destination_conflict(&self) -> Option<String> {
+        let mut seen: BTreeMap<(&str, &str), Option<&CrdResource>> = BTreeMap::new();
+        for ((g, _), c) in &self.collections {
+            let (kind, res) = match c {
+                Collection::Resolved(r) => (r.kind.as_str(), Some(r)),
+                Collection::Unresolved { kind: Some(k), .. } => (k.as_str(), None),
+                Collection::Unresolved { kind: None, .. } => continue,
+            };
+            match seen.insert((g.as_str(), kind), res) {
+                Some(old) if old != res => {
+                    return Some(format!(
+                        "kind `{kind}` of group `{g}` is defined by two bundled \
+                         CustomResourceDefinitions with different plurals or scopes (one \
+                         may be pending): refusing to guess where its objects belong"
+                    ));
+                }
+                _ => {}
+            }
+        }
+        None
+    }
+
+    /// The resource a bundled CRD defines for `(group, kind)`.
+    fn resource(&self, group: &str, kind: &str) -> Option<&CrdResource> {
+        self.collections.iter().find_map(|((g, _), c)| match c {
+            Collection::Resolved(r) if g == group && r.kind == kind => Some(r),
+            _ => None,
+        })
+    }
+
+    /// RC16FA-04-F/G/I/J: the item type of the list envelope `o` — its `apiVersion` and
+    /// the item kind of a built-in or opt-in list kind ([`typed_item`]) or of a bundled
+    /// collection; `None` only for the generic `v1` `List` (heterogeneous). A
+    /// collection whose definition resolves no resource is refused before its items
+    /// are read.
+    fn item_type(&self, o: &Map<String, Value>) -> Result<Option<(String, String)>, Error> {
         if let Some((av, kind)) = typed_item(o) {
-            return Some((av.to_owned(), kind.to_owned()));
+            return Ok(Some((av.to_owned(), kind.to_owned())));
         }
         let (g, k) = group_kind(o);
-        let kind = self.crd_items.get(&(g.to_owned(), k.to_owned()))?;
-        let av = o.get("apiVersion").and_then(Value::as_str)?;
-        Some((av.to_owned(), kind.clone()))
+        match self.collections.get(&(g.to_owned(), k.to_owned())) {
+            Some(Collection::Resolved(r)) => {
+                let av = o
+                    .get("apiVersion")
+                    .and_then(Value::as_str)
+                    .unwrap_or_default();
+                Ok(Some((av.to_owned(), r.kind.clone())))
+            }
+            Some(Collection::Unresolved { why, .. }) => Err(incomplete(format!(
+                "a {k} of group `{g}` is the collection of a definition that resolves no \
+                 resource ({why}): refusing the list"
+            ))),
+            None if g.is_empty() && k == "List" => Ok(None),
+            None => Err(incomplete(format!(
+                "a {k} of group `{g}` is not a list kind this bundle resolves: refusing it"
+            ))),
+        }
     }
 
     /// Records the CRDs in `v`, descending into arrays and built-in `List`s (the only
@@ -402,19 +518,7 @@ impl Kinds {
                     (got, _) => got,
                 };
                 if kind == "CustomResourceDefinition" && av == "apiextensions.k8s.io/v1" {
-                    let group = str_at(v, &["spec", "group"]).to_owned();
-                    let kind = str_at(v, &["spec", "names", "kind"]).to_owned();
-                    let list = match str_at(v, &["spec", "names", "listKind"]) {
-                        "" => format!("{kind}List"),
-                        l => l.to_owned(),
-                    };
-                    let plural = str_at(v, &["spec", "names", "plural"]).to_owned();
-                    let namespaced = str_at(v, &["spec", "scope"]) == "Namespaced";
-                    if !kind.is_empty() {
-                        self.map_collection(&group, &list, &kind);
-                    }
-                    self.crd_lists.insert((group.clone(), list));
-                    self.crds.insert((group, kind), (plural, namespaced));
+                    self.define(v);
                 }
                 let typed = typed_item(o);
                 let builtin_list = group_kind(o).1 == "List" || typed.is_some();
@@ -427,15 +531,22 @@ impl Kinds {
     }
 
     /// Whether `o` is a list envelope; a `(group, kind)` that names both a list and an
-    /// object is refused (no guess).
+    /// object is refused (no guess), and so is a `List` outside the core group (only
+    /// the generic `v1` `List` is heterogeneous).
     fn is_list(&self, o: &Map<String, Value>) -> Result<bool, Error> {
         let (g, k) = group_kind(o);
-        let key = (g.to_owned(), k.to_owned());
+        let collection = self.collections.contains_key(&(g.to_owned(), k.to_owned()));
+        if k == "List" && !g.is_empty() && !collection {
+            return Err(incomplete(format!(
+                "a List of group `{g}` is not the generic v1 List: refusing to guess its \
+                 item types"
+            )));
+        }
         let list = k == "List"
             || migration_resources().any(|d| d.group == g && d.list_kind == k)
-            || self.crd_lists.contains(&key);
+            || collection;
         let object = migration_resources().any(|d| d.group == g && d.kind == k)
-            || self.crds.contains_key(&key);
+            || self.resource(g, k).is_some();
         if list && object {
             return Err(incomplete(format!(
                 "kind `{k}` of group `{g}` names both a list and an object kind (built-in or \
@@ -536,7 +647,7 @@ fn flatten(doc: Value, kinds: &Kinds, out: &mut Items, depth: usize) -> Result<(
         Value::Object(mut o) => {
             // The envelope's metadata first, whatever `items` holds (RC16FA-04-A).
             let list_rv = check_list(&o)?;
-            let typed = kinds.item_type(&o);
+            let typed = kinds.item_type(&o)?;
             let list_kind = group_kind(&o).1.to_owned();
             let a = match o.remove("items") {
                 Some(Value::Array(a)) => a,
@@ -616,7 +727,10 @@ fn key_of(item: &Value, kinds: &Kinds) -> Result<String, String> {
         return Ok(def.key(ns, name));
     }
     let (group, _) = split_api_version(av);
-    let Some((plural, namespaced)) = kinds.crds.get(&(group.to_owned(), kind.to_owned())) else {
+    let Some(CrdResource {
+        plural, namespaced, ..
+    }) = kinds.resource(group, kind)
+    else {
         return Err(format!(
             "no served built-in resource or bundled CustomResourceDefinition for {av} {kind}"
         ));
