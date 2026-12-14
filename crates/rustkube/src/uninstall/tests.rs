@@ -2445,3 +2445,5 @@ fn an_unsafe_agent_env_is_never_read_in_a_fixed_uninstall() {
         "{warnings:?}"
     );
 }
+
+mod r9_nc_uninstall;

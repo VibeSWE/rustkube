@@ -306,3 +306,5 @@ fn r7_6_a_mount_below_a_cgroup_parent_is_neither_walked_nor_acted_on() {
     assert!(e.contains("skipped") && e.contains("pod-a"), "{e}");
     assert!(still, "a directory below the mount was removed");
 }
+
+mod r9_nc_handles;

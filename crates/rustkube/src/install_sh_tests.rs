@@ -36,6 +36,10 @@ const GUARD: &str = "for a do case $a in /*) case $a in \"$RK_ALLOWED\"/*) ;; *)
 const STUB: &str = "#!/bin/sh\necho \"stub $*\" >>\"$RK_SHIM_LOG\"\ncase $1 in\n  --version) \
                     echo 'rustkube 0.0.1'; exit 0 ;;\n  install-service) echo 'rustkube: stub \
                     refusal' >&2; exit 4 ;;\nesac\nexit 99\n";
+/// A binary whose every `install-service` (the `--check` included) passes.
+const STUB_OK: &str = "#!/bin/sh\necho \"stub $*\" >>\"$RK_SHIM_LOG\"\ncase $1 in\n  --version) \
+                       echo 'rustkube 0.0.1'; exit 0 ;;\n  install-service) exit 0 ;;\nesac\nexit \
+                       99\n";
 /// The agent order's arguments; `@` is the temporary root.
 const AGENT: &str = "--join https://10.0.0.5:6443 --ca-cert @/src/ca.crt --token-file @/src/token";
 
@@ -53,8 +57,11 @@ fn snapshot(root: &Path) -> BTreeMap<PathBuf, (u32, Vec<u8>)> {
         } else if m.is_dir() {
             todo.extend(fs::read_dir(&p).unwrap().map(|e| e.unwrap().path()));
             Vec::new()
-        } else {
+        } else if m.is_file() {
             fs::read(&p).unwrap()
+        } else {
+            // A FIFO or other special file: never opened.
+            Vec::new()
         };
         out.insert(p, (m.permissions().mode(), body));
     }
@@ -86,10 +93,23 @@ fn shims(dir: &Path) {
     }
 }
 
-/// Runs install.sh with `args` (`@` = the temporary root) on a host where
-/// the `other` role's units exist, after `setup` changed the root; asserts
-/// nothing changed and that it refused at the stub's `--check`.
-fn refused(id: &str, case: &str, other: &[&str], args: &str, setup: &dyn Fn(&Path)) {
+/// What one install.sh run did.
+struct ShRun {
+    stderr: String,
+    calls: String,
+    changed: Vec<PathBuf>,
+    success: bool,
+    /// Killed after [`SH_DEADLINE`]: it blocked.
+    blocked: bool,
+}
+
+/// How long one install.sh run may take (one that blocks is killed).
+const SH_DEADLINE: std::time::Duration = std::time::Duration::from_secs(20);
+
+/// Runs install.sh with `args` (`@` = the temporary root) and the binary
+/// `stub` on a host where the `other` role's units exist, after `setup`
+/// changed the root.
+fn run_sh(other: &[&str], args: &str, stub: &str, setup: &dyn Fn(&Path)) -> ShRun {
     let base = tempfile::tempdir().unwrap();
     let (root, log, bin) = (
         base.path().join("root"),
@@ -105,7 +125,7 @@ fn refused(id: &str, case: &str, other: &[&str], args: &str, setup: &dyn Fn(&Pat
     for u in other {
         put(&format!("etc/systemd/system/{u}"), "[Service]\n", 0o644);
     }
-    put("src/rustkube", STUB, 0o755);
+    put("src/rustkube", stub, 0o755);
     put("src/ca.crt", "ca\n", 0o644);
     put("src/token", "abcdef.0123456789abcdef\n", 0o600);
     setup(&root);
@@ -123,7 +143,8 @@ fn refused(id: &str, case: &str, other: &[&str], args: &str, setup: &dyn Fn(&Pat
     let before = snapshot(&root);
     let path = format!("{}:{}", bin.display(), std::env::var("PATH").unwrap());
     let r = root.display().to_string();
-    let out = Command::new("sh")
+    let err_file = base.path().join("stderr");
+    let mut child = Command::new("sh")
         .arg(&sh)
         .args(args.split_whitespace().map(|a| a.replace('@', &r)))
         .env_clear()
@@ -132,25 +153,56 @@ fn refused(id: &str, case: &str, other: &[&str], args: &str, setup: &dyn Fn(&Pat
         .env("TMPDIR", base.path().join("tmp"))
         .env("RK_SHIM_LOG", &log)
         .env("RK_ALLOWED", base.path())
-        .output()
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(fs::File::create(&err_file).unwrap())
+        .spawn()
         .unwrap();
-    let stderr = String::from_utf8_lossy(&out.stderr);
+    let deadline = std::time::Instant::now() + SH_DEADLINE;
+    let (status, blocked) = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break (Some(st), false);
+        }
+        if std::time::Instant::now() >= deadline {
+            drop(child.kill());
+            drop(child.wait());
+            break (None, true);
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    };
+    let stderr = fs::read_to_string(&err_file).unwrap_or_default();
     let calls = fs::read_to_string(&log).unwrap_or_default();
     assert!(
         !calls.contains("OUTSIDE"),
-        "{case}: a shim refused a host path:\n{calls}"
+        "a shim refused a host path:\n{calls}"
     );
     let after = snapshot(&root);
-    let changed: Vec<_> = before
+    let changed = before
         .keys()
         .chain(after.keys().filter(|k| !before.contains_key(*k)))
         .filter(|k| before.get(*k) != after.get(*k))
+        .cloned()
         .collect();
+    ShRun {
+        stderr,
+        calls,
+        changed,
+        success: status.is_some_and(|s| s.success()),
+        blocked,
+    }
+}
+
+/// [`run_sh`] with the refusing [`STUB`]: asserts nothing changed and that
+/// it refused at the stub's `--check`.
+fn refused(id: &str, case: &str, other: &[&str], args: &str, setup: &dyn Fn(&Path)) {
+    let r = run_sh(other, args, STUB, setup);
+    let (stderr, calls) = (&r.stderr, &r.calls);
     assert!(
-        changed.is_empty(),
-        "{id} DEFECT ({case}): a refused install.sh changed the host: {changed:?}\n{stderr}\n{calls}"
+        r.changed.is_empty(),
+        "{id} DEFECT ({case}): a refused install.sh changed the host: {:?}\n{stderr}\n{calls}",
+        r.changed
     );
-    assert!(!out.status.success(), "{case}: {stderr}");
+    assert!(!r.success && !r.blocked, "{case}: {stderr}");
     let checked = calls
         .lines()
         .any(|l| l.starts_with("stub install-service") && l.contains(" --check"));
@@ -240,3 +292,5 @@ fn docs_and_install_sh_state_the_dual_role_rules() {
         "R6-7 DEFECT: install.sh captures install-service's notices until after the restart"
     );
 }
+
+mod r9_nc_installsh;

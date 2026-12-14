@@ -509,3 +509,5 @@ fn inputs_are_opened_safely_before_they_are_read() {
     let e = got.expect("the configuration read blocked").unwrap_err();
     assert!(e.contains("not a regular file"), "{e}");
 }
+
+mod r9_nc_hostroles;
