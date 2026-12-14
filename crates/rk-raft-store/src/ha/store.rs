@@ -1454,6 +1454,20 @@ fn wal_loop<S: BlockStore, C: CheckpointStore>(
                 Err(RecvTimeoutError::Timeout) => None,
                 Err(RecvTimeoutError::Disconnected) => return,
             }
+        } else if queue.is_empty() && w.needs_prepare() {
+            // Idle: clear the next WAL slot ahead of its activation, one bounded step at a
+            // time, checking for work between steps.
+            match rx.try_recv() {
+                Ok(c) => Some(c),
+                Err(TryRecvError::Empty) => {
+                    if let Err(e) = w.prepare_step() {
+                        drop(done.send(Cmd::Persisted(Err(PersistFailure::Fatal(e)))));
+                        return;
+                    }
+                    continue;
+                }
+                Err(TryRecvError::Disconnected) => return,
+            }
         } else {
             match rx.recv() {
                 Ok(c) => Some(c),
