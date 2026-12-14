@@ -258,6 +258,10 @@ pub struct Layout {
     pub agent_data_dir: Option<PathBuf>,
     /// The server's `--data-dir` ([`Layout::add_server`]).
     pub server_data_dir: Option<PathBuf>,
+    /// R3-11: everything resolved about the installed agent (its data root,
+    /// env files and effective argv, [`Layout::add_agent`]), for the steps
+    /// that need its own settings (F-322's CNI cleanup).
+    pub agent: Option<crate::hostroles::AgentFacts>,
     /// Unit files outside [`Self::unit_dir`] (systemd's `FragmentPath`, e.g.
     /// `/run/systemd/system/…`), by unit name.
     pub unit_files: Vec<(String, PathBuf)>,
@@ -369,6 +373,7 @@ impl Layout {
             keep_bin: false,
             etc_keep: None,
             agent_data_dir: None,
+            agent: None,
             server_data_dir: None,
             unit_files: Vec::new(),
             keep_pod_routes: false,
@@ -482,6 +487,7 @@ impl Layout {
     pub fn add_agent(&mut self, agent: &crate::hostroles::AgentFacts) {
         push_unique(&mut self.data_dirs, agent.data_dir.clone());
         self.agent_data_dir = Some(agent.data_dir.clone());
+        self.agent = Some(agent.clone());
     }
 
     /// Adds the paths of the server configuration `cfg` (the one its unit
