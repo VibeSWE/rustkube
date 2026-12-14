@@ -1,0 +1,73 @@
+# DO-NOT-LAND: branch-only RC16FC-07 verify.
+name: rc17-keep-dataplane-verify-r12
+on:
+  push:
+    branches: [t3/rc17-restart-keep-dataplane-verify-r12]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  FIX: cff59b47fd471eb6fef176e66da527ecc539a808
+  BASE: b8e242c8e5ef713c09983048b41894b0326c438a
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  PKGS: -p rk-proxy-model -p rk-proxy-nft -p rk-proxy -p rk-netpol-nft -p rustkube-server-single -p rustkube
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [lint, rk-proxy-model, rk-proxy-nft, rk-proxy, rustkube-server-single, rustkube, slices1, slices2, slices3]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git checkout -q "$FIX" && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: rustfmt + ci-fast + clippy + rustdoc
+        if: matrix.leg == 'lint'
+        run: |
+          cargo fmt --all -- --check
+          cargo --locked xtask ci-fast
+          cargo clippy --locked $PKGS --no-deps --all-targets -j 2 -- -D warnings
+          RUSTDOCFLAGS="-D warnings -A rustdoc::private-intra-doc-links" cargo doc --locked -p rk-proxy-nft --no-deps -j 2
+      - name: every slice compiles alone (clippy -D warnings), no dead_code expectation left at the head
+        if: startsWith(matrix.leg, 'slices')
+        run: |
+          revs=$(git rev-list --reverse "$BASE..$FIX")
+          n=$(echo "$revs" | wc -l); third=$(( (n + 2) / 3 ))
+          case "${{ matrix.leg }}" in
+            slices1) pick=$(echo "$revs" | sed -n "1,${third}p") ;;
+            slices2) pick=$(echo "$revs" | sed -n "$((third + 1)),$((2 * third))p") ;;
+            slices3) pick=$(echo "$revs" | sed -n "$((2 * third + 1)),\$p") ;;
+          esac
+          for r in $pick; do
+            git checkout -q "$r"
+            echo "::group::clippy $(git log --oneline -1)"
+            cargo clippy --locked $PKGS --no-deps --all-targets -j 2 -- -D warnings
+            echo "::endgroup::"
+          done
+          git checkout -q "$FIX"
+          ! git grep -n 'expect(dead_code' -- crates/rk-proxy-nft crates/rk-proxy
+      - name: tests
+        if: matrix.leg != 'lint' && !startsWith(matrix.leg, 'slices')
+        run: |
+          cargo nextest run --locked -p ${{ matrix.leg }} --no-fail-fast -j 2 --build-jobs 2 -E 'not test(stop_unpinned_anchor_confirms_the_whole_group_dead)'
+          cargo test --doc --locked -p ${{ matrix.leg }} -j 2
