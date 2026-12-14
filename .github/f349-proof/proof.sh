@@ -23,7 +23,9 @@ exec 7>"$O/xtrace.log"; BASH_XTRACEFD=7; PS4='+ $(date -u +%T) ${LINENO}: '; set
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/proof.log"; }
 declare -A TAG=([r3_1_replacement_kill_each_prestop_once_plain]="[F349-R2-1]" [r3_1_replacement_kill_each_prestop_once_inv_fail]="[F349-R2-1]"
   [r3_2_delete_5s_during_slow_inventory]="[F349-R2-2]" [r3_5_grace_1s_prestop_after_one_inventory_failure]="[F349-R2-5]"
-  [f349_prestop_runs_after_inventory_error]="[F-349]" [r4_image_restart_stop_fail_then_delete_prestop_once]="[F349-R3-6]")
+  [f349_prestop_runs_after_inventory_error]="[F-349]" [r4_image_restart_stop_fail_then_delete_prestop_once]="[F349-R3-6]"
+  [f349_2_shorter_delete_grace_during_backoff]="[F349-2]" [r5_r4_1_shutdown_retries_failed_kill_at_once]="[F349-R4-1]"
+  [r5_r4_2_slow_failed_hook_event_delete]="[F349-R4-2]" [r5_r4_2_slow_failed_hook_event_shutdown]="[F349-R4-2]")
 case_line() { local t=""; [ "$2" = INFO ] || [ "${1%_info}" != "$1" ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 val() { local k=$1; shift; printf 'VAL %s %s\n' "$k" "$*" >>"$O/values.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
@@ -76,7 +78,8 @@ EOC
   "$B/rustkube" server --single-node --spawn-runtime --data-dir "$R/data" --bind-addr 127.0.0.1:16443 \
     --advertise-host 127.0.0.1 --kubeconfig "$KC" --node-name "$NODE" --pod-cidr 10.244.0.0/16 \
     --runtime-socket "$RUN/rt.sock" --rt-cgroup-parent "$CG/rustkube" --cni-conf-dir "$R/cni/net.d" \
-    --cni-bin-dir "$CNI_BIN" --insecure-registry "127.0.0.1:$REG_PORT" --no-metrics --stop-runtime-on-exit >"$O/rk.log" 2>&1 & RK_PID=$!
+    --cni-bin-dir "$CNI_BIN" --insecure-registry "127.0.0.1:$REG_PORT" --no-metrics --stop-runtime-on-exit \
+    --shutdown-grace-period 30s --shutdown-grace-period-critical-pods 10s >"$O/rk.log" 2>&1 & RK_PID=$!
   for _ in $(seq 1 180); do kill -0 "$RK_PID" 2>/dev/null || die "server exited: $(tail -c 400 "$O/rk.log")"
     [ -s "$KC" ] && k get --raw=/readyz >/dev/null 2>&1 && break; sleep 1; done
   k get --raw=/readyz >/dev/null 2>&1 || die "server never ready: $(tail -c 400 "$O/rk.log")"
@@ -123,7 +126,16 @@ rt_pid() { local c lp
   for c in $(ps -o pid= --ppid "$1" 2>/dev/null); do [ "$(readlink -f "/proc/$c/exe" 2>/dev/null)" = "$RKEXE" ] || continue
     tr '\0' ' ' <"/proc/$c/cmdline" 2>/dev/null | grep -q launch && continue; echo "$c"; return 0; done
   lp=$(grep -oE 'rustkube-rt pid=[0-9]+' "$O/rk.log" 2>/dev/null | tail -1 | cut -d= -f2)
-  [ -n "$lp" ] && [ "$(ps -o ppid= -p "$lp" 2>/dev/null | tr -d ' ')" = "$1" ] && { echo "$lp"; return 0; }; return 1; }
+  [ -n "$lp" ] && [ "$(ps -o ppid= -p "$lp" 2>/dev/null | tr -d ' ')" = "$1" ] && { echo "$lp"; return 0; }
+  rt_scan; }
+# r5 (r4 run 49384345370: "rt ?" after the first outage): the respawned rt (argv `/proc/self/exe __rt --anchor ...`) is neither
+# found as an exe-matching anchor child nor logged again; fall back to the newest live process whose argv[1] is __rt.
+rt_scan() { local p a1 st best=""; for p in /proc/[0-9]*; do a1=$(tr '\0' '\n' <"$p/cmdline" 2>/dev/null | sed -n 2p); [ "$a1" = __rt ] || continue
+    st=$(awk '/^State:/{print $2}' "$p/status" 2>/dev/null); [ "$st" = Z ] && continue
+    if [ -z "$best" ] || [ "${p#/proc/}" -gt "$best" ]; then best=${p#/proc/}; fi; done
+  [ -n "$best" ] && echo "$best"; }
+# shellcheck disable=SC2009  # a diagnostic snapshot (argv patterns), not a pid lookup
+rt_tree() { ps -eo pid,ppid,stat,args 2>/dev/null | grep -E '__rt|rustkube-anchor|__anchor' | grep -v grep | cut -c1-160 | tr '\n' ';'; }
 P0=; RT=
 if [ "$SIDE" != kind ]; then
   P0=$(cpid || true); ANCHOR=$(procs rustkube-anchor | head -1); RT=$(rt_pid "$ANCHOR" || true)
@@ -209,8 +221,9 @@ for _ in $(seq 1 180); do [ "$(k -n "$NS" get pod f3492 -o 'jsonpath={.status.co
 sleep 3
 P2=; A2=; RT2=; alive2=unknown
 if [ "$SIDE" != kind ]; then
-  P2=$(cpid rkf3492-main || true); A2=$(procs rustkube-anchor | head -1); RT2=$(rt_pid "$A2" || true)
-  log "f3492 container pid ${P2:-?}, anchor ${A2:-?}, rt ${RT2:-?}"
+  P2=$(cpid rkf3492-main || true); A2=$(procs rustkube-anchor | head -1)
+  for _ in $(seq 1 20); do RT2=$(rt_pid "$A2" || true); [ -n "$RT2" ] && break; sleep 0.5; done
+  log "f3492 container pid ${P2:-?}, anchor ${A2:-?}, rt ${RT2:-?} (tree: $(rt_tree))"
   [ -n "$P2" ] && [ -n "$A2" ] && [ -n "$RT2" ] || die "F349-2: could not find the container / anchor / rt processes"
   ANCHOR=$A2; kill -STOP "$A2"; kill -KILL "$RT2"; sleep 0.5; rt_gone "$RT2" || die "rt $RT2 survived SIGKILL (state $(awk '/^State:/{print $2}' "/proc/$RT2/status" 2>/dev/null))"
 else docker exec rkf349-control-plane systemctl stop containerd || die "stop containerd (F349-2)"; fi
@@ -456,6 +469,147 @@ else
   else case_line r4_job_sidecar_short_grace_delete FAIL "$why6 (want the sidecar stopped within the 3 s grace)"; fi
 fi
 k -n "$NS" delete job f349r4j --wait=false >/dev/null 2>&1 || true
+
+# ------------------------------------------------------------------------------------------------ r5 (coordinator 2026-12-14)
+# [F349-R4-2] r5_r4_2_slow_failed_hook_event_{delete,shutdown}: a pod (grace 30) whose preStop writes a marker and exits 1
+#   at once, while every FailedPreStopHook Event CREATE is held 15 s by a validating admission webhook (python HTTPS on
+#   127.0.0.1, failurePolicy Ignore; other events pass at once). SIGTERM must come <= 3 s after the hook marker (upstream
+#   queues the warning, client-go record/event.go). Control: a hand-made FailedPreStopHook Event takes >= 12 s to create,
+#   and the webhook log shows a held request naming the pod; otherwise NOT_COVERED. delete = DELETE path; shutdown = the
+#   node-shutdown kill below.
+# [F349-R4-1] r5_r4_1_shutdown_retries_failed_kill_at_once: pod r41 (grace 5, preStop marker + exit 0) is DELETEd during a
+#   40 s runtime outage (its kill fails, the back-off grows); the runtime comes back and a graceful node shutdown is
+#   announced at once (root `busctl emit` of logind's PrepareForShutdown(true), which the kubelet accepts from a root
+#   sender; the server runs with --shutdown-grace-period 30s, critical 10s = a 20 s group): the hook (once) and SIGTERM
+#   come <= 3 s after the announcement and the pod is gone inside the 20 s group (NEG: the retry waits out the back-off).
+#   Node Ready=False "node is shutting down" within 10 s is the guard; otherwise NOT_COVERED (no logind / lock refused).
+# Runs last: after the drain the server stops its own runtime. PrepareForShutdown(false) cancels at the end.
+HOOK_PORT=18349; HOOK_LOG=$R/hook.log
+r5_pod() { # name grace hook-cmd
+  k apply -f - >"$O/apply-$1.out" 2>&1 <<EOF || die "apply $1: $(tail -c 300 "$O/apply-$1.out")"
+apiVersion: v1
+kind: Pod
+metadata: {name: $1, namespace: $NS}
+spec:
+  terminationGracePeriodSeconds: $2
+  containers:
+  - name: main
+    image: $IMAGE
+    imagePullPolicy: IfNotPresent
+    command: ["sh", "-c", "trap 'date +%s >>/r/$1-sigterm; exit 0' TERM; echo rk$1-main >/dev/null; while true; do sleep 0.2; done"]
+    lifecycle: {preStop: {exec: {command: ["sh", "-c", "$3"]}}}
+    volumeMounts: [{name: r, mountPath: /r}]
+  volumes:
+  - {name: r, hostPath: {path: $HP, type: Directory}}
+EOF
+}
+first() { nodesh "head -1 $HP/$1 2>/dev/null" 2>/dev/null | tr -d '\n' || true; }
+held_for() { grep -c " held .* $1\$" "$HOOK_LOG" 2>/dev/null || true; }
+r42_judge() { # case pod
+  local h s n why; h=$(first "$2-hook"); s=$(first "$2-sigterm"); n=$(held_for "$2")
+  why="preStop failed (exit 1) at ${h:-never}, SIGTERM at ${s:-never} ($([ -n "$h" ] && [ -n "$s" ] && echo "$((s - h)) s after the hook" || echo "n/a")); FailedPreStopHook creates held 15 s for $2: $n"
+  if [ "${n:-0}" -lt 1 ]; then case_line "${1}_info" INFO "[F349-R4-2] NOT_COVERED: no held FailedPreStopHook request for $2 (the event never reached the webhook) :: $why"
+  elif [ -n "$h" ] && [ -n "$s" ] && [ $((s - h)) -ge 0 ] && [ $((s - h)) -le 3 ]; then case_line "$1" PASS "$why"
+  else case_line "$1" FAIL "$why (want SIGTERM <= 3 s after the failed hook while its Event write is held)"; fi; }
+if [ "$SIDE" = kind ]; then
+  for c in r5_r4_1_shutdown_retries_failed_kill_at_once r5_r4_2_slow_failed_hook_event_delete r5_r4_2_slow_failed_hook_event_shutdown; do
+    case_line "${c}_info" INFO "NOT_COVERED on kind: no logind in the kind node / the webhook is staged on the RustKube venue only"; done
+else
+  log "[10] r5: slow FailedPreStopHook Event writes (webhook), then a graceful node shutdown during a failed-kill back-off"
+  nodesh "rm -f $HP/r41-* $HP/r42d-* $HP/r42s-*" || true
+  hok=yes
+  openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj "/CN=rkf349-hook" -addext "subjectAltName=IP:127.0.0.1" \
+    -keyout "$R/hook.key" -out "$R/hook.crt" >"$O/hook-cert.log" 2>&1 || hok=no
+  cat >"$R/hook.py" <<'PYH'
+import json, ssl, sys, time
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+port, crt, key, logf = int(sys.argv[1]), sys.argv[2], sys.argv[3], sys.argv[4]
+class H(BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+    def do_POST(self):
+        req = json.loads(self.rfile.read(int(self.headers.get("Content-Length", "0"))) or b"{}").get("request") or {}
+        obj = req.get("object") or {}
+        reason = obj.get("reason", "")
+        who = ((obj.get("involvedObject") or obj.get("regarding") or {}).get("name", "?"))
+        held = reason == "FailedPreStopHook"
+        with open(logf, "a") as f:
+            f.write("%.3f %s %s %s\n" % (time.time(), "held" if held else "pass", reason or "-", who))
+        if held:
+            time.sleep(15)
+        body = json.dumps({"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview",
+                           "response": {"uid": req.get("uid", ""), "allowed": True}}).encode()
+        self.send_response(200); self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(body))); self.end_headers(); self.wfile.write(body)
+srv = ThreadingHTTPServer(("127.0.0.1", port), H)
+ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER); ctx.load_cert_chain(crt, key)
+srv.socket = ctx.wrap_socket(srv.socket, server_side=True)
+srv.serve_forever()
+PYH
+  : >"$HOOK_LOG"
+  if [ "$hok" = yes ]; then
+    python3 -I "$R/hook.py" "$HOOK_PORT" "$R/hook.crt" "$R/hook.key" "$HOOK_LOG" >"$O/hook-server.log" 2>&1 & HOOK_PID=$!
+    sleep 1; CAB=$(base64 -w0 <"$R/hook.crt")
+    k apply -f - >"$O/apply-hook.out" 2>&1 <<EOF || hok=no
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata: {name: rkf349-slow-failed-hook-events}
+webhooks:
+- name: slow-events.rkf349.example.com
+  clientConfig: {url: "https://127.0.0.1:$HOOK_PORT/validate", caBundle: "$CAB"}
+  rules:
+  - {operations: [CREATE], apiGroups: [""], apiVersions: [v1], resources: [events]}
+  - {operations: [CREATE], apiGroups: [events.k8s.io], apiVersions: [v1], resources: [events]}
+  failurePolicy: Ignore
+  sideEffects: None
+  timeoutSeconds: 25
+  admissionReviewVersions: [v1]
+EOF
+    sleep 3
+    t0=$(date +%s)
+    k create -f - >"$O/hook-control.out" 2>&1 <<EOF || true
+apiVersion: v1
+kind: Event
+metadata: {name: rkf349-control, namespace: $NS}
+involvedObject: {kind: Pod, namespace: $NS, name: rkf349-control}
+reason: FailedPreStopHook
+message: control
+type: Warning
+EOF
+    HOOK_CTL=$(( $(date +%s) - t0 )); log "webhook control: a FailedPreStopHook Event create took ${HOOK_CTL} s; held lines $(held_for rkf349-control)"
+    [ "$HOOK_CTL" -ge 12 ] && [ "$(held_for rkf349-control)" -ge 1 ] || hok=no
+  fi
+  # R4-2, DELETE path
+  r5_pod r42d 30 "date +%s >>/r/r42d-hook; exit 1"; running r42d; sleep 2
+  if [ "$hok" = yes ]; then
+    k -n "$NS" delete pod r42d --wait=false >/dev/null 2>&1 || die "delete r42d"
+    wait_gone r42d 120 >/dev/null; sleep 1; r42_judge r5_r4_2_slow_failed_hook_event_delete r42d
+  else case_line r5_r4_2_slow_failed_hook_event_delete_info INFO "[F349-R4-2] NOT_COVERED: the slow-event webhook could not be staged (control create ${HOOK_CTL:-n/a} s; $(tail -c 200 "$O/apply-hook.out" 2>/dev/null | tr '\n' ' '))"; fi
+  # R4-1 + R4-2 shutdown path
+  r5_pod r41 5 "date +%s >>/r/r41-hook"; r5_pod r42s 30 "date +%s >>/r/r42s-hook; exit 1"; running r41; running r42s; sleep 3
+  P41=$(cpid rkr41-main || true)
+  rt_down r41; k -n "$NS" delete pod r41 --wait=false >/dev/null 2>&1 || die "delete r41"; T41_DEL=$(date +%s)
+  sleep 40; a41=no; [ -n "$P41" ] && kill -0 "$P41" 2>/dev/null && a41=yes
+  rt_up r41; sleep 1
+  kf=$(grep -ciE 'kill.*(fail|error)|failed to kill|KillPod' "$O/rk.log" 2>/dev/null || true)
+  T_ANN=$(date +%s); busctl emit /org/freedesktop/login1 org.freedesktop.login1.Manager PrepareForShutdown b true >"$O/busctl.out" 2>&1 || log "busctl emit failed: $(cat "$O/busctl.out")"
+  sd=no; for _ in $(seq 1 20); do [ "$(k get node "$NODE" -o 'jsonpath={.status.conditions[?(@.type=="Ready")].message}' 2>/dev/null)" = "node is shutting down" ] && { sd=yes; break; }; sleep 0.5; done
+  g41=$(wait_gone r41 60); sleep 15
+  h41=$(cnt r41-hook); fh41=$(first r41-hook); s41=$(first r41-sigterm)
+  why="r41 DELETEd at the start of a 40 s runtime outage (container alive through it: $a41; kill-failure log lines: $kf); runtime back, shutdown announced at $T_ANN (node 'shutting down' seen: $sd): preStop runs $h41 (first ${fh41:-never}, +$([ -n "$fh41" ] && echo $((fh41 - T_ANN)) || echo -) s), SIGTERM ${s41:-never} (+$([ -n "$s41" ] && echo $((s41 - T_ANN)) || echo -) s), pod gone $([ -n "$g41" ] && python3 -I -c 'import sys; print("+%.1f s" % (float(sys.argv[1]) - float(sys.argv[2])))' "$g41" "$T_ANN" || echo never)"
+  if [ "$sd" != yes ]; then case_line r5_r4_1_shutdown_retries_failed_kill_at_once_info INFO "[F349-R4-1] NOT_COVERED: the node never reported 'node is shutting down' (graceful shutdown off: no logind lock?) :: $why; $(k get events -A --field-selector reason=NodeShutdownUnavailable -o 'jsonpath={.items[*].message}' 2>/dev/null | cut -c1-200)"
+  elif [ "$a41" != yes ]; then case_line r5_r4_1_shutdown_retries_failed_kill_at_once_info INFO "[F349-R4-1] venue: r41's container died with the runtime :: $why"
+  elif [ "$h41" = 1 ] && [ -n "$s41" ] && [ $((s41 - T_ANN)) -le 3 ] && [ -n "$g41" ] && python3 -I -c 'import sys; sys.exit(0 if float(sys.argv[1]) - float(sys.argv[2]) <= 20 else 1)' "$g41" "$T_ANN"; then
+    case_line r5_r4_1_shutdown_retries_failed_kill_at_once PASS "$why"
+  else case_line r5_r4_1_shutdown_retries_failed_kill_at_once FAIL "$why (want one preStop and SIGTERM <= 3 s after the announcement, pod gone inside the 20 s group)"; fi
+  if [ "$sd" != yes ]; then case_line r5_r4_2_slow_failed_hook_event_shutdown_info INFO "[F349-R4-2] NOT_COVERED: no node shutdown (see r5_r4_1)"
+  elif [ "$hok" != yes ]; then case_line r5_r4_2_slow_failed_hook_event_shutdown_info INFO "[F349-R4-2] NOT_COVERED: the slow-event webhook could not be staged"
+  else r42_judge r5_r4_2_slow_failed_hook_event_shutdown r42s; fi
+  busctl emit /org/freedesktop/login1 org.freedesktop.login1.Manager PrepareForShutdown b false >>"$O/busctl.out" 2>&1 || true
+  cp "$HOOK_LOG" "$O/hook.log" 2>/dev/null || true
+  k delete validatingwebhookconfiguration rkf349-slow-failed-hook-events >/dev/null 2>&1 || true
+  [ -n "${HOOK_PID:-}" ] && kill "$HOOK_PID" 2>/dev/null || true
+fi
 # [F349-R2-4] needs a node-shutdown announcement (logind PrepareForShutdown) during a soft eviction's inventory retry
 case_line r3_4_shutdown_caps_eviction_grace_info INFO "[F349-R2-4] NOT_COVERED: a graceful node-shutdown announcement (and soft memory pressure) cannot be raised against release bytes on a hosted runner (unit-level)"
 case_line r4_r3_1_slow_killing_event_hook_grace_info INFO "NOT_COVERED [F349-R3-1]: a slow Killing Event write needs the Event create delayed server-side (no delaying admission hook staged for Events in this venue); covered by the worker's deterministic test"
