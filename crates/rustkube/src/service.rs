@@ -201,8 +201,10 @@ pub struct AgentJoin {
     /// The cluster CA to copy to [`AGENT_CA_FILE`] (`--ca-cert`).
     pub ca_cert: PathBuf,
     /// The operator's bootstrap token file (`--token-file`, `0600`): copied
-    /// to [`JOIN_TOKEN_FILE`], the kubeconfig's `tokenFile`.
-    pub token_file: PathBuf,
+    /// to [`JOIN_TOKEN_FILE`], the kubeconfig's `tokenFile`. `None`: not
+    /// given, so [`JOIN_TOKEN_FILE`] is used in place, and a host without it
+    /// starts from an already issued certificate.
+    pub token_file: Option<PathBuf>,
     /// `--node-name`.
     pub node_name: String,
     /// Agent state root (`--data-dir`, default [`AGENT_DATA_DIR`]): the
@@ -316,7 +318,9 @@ fn plain_abs_path<'a>(flag: &str, p: &'a Path) -> Result<&'a str, String> {
 /// A URL or path that cannot be written verbatim.
 pub fn bootstrap_kubeconfig(join: &AgentJoin) -> Result<String, String> {
     check_join_url(&join.server)?;
-    plain_abs_path("--token-file", &join.token_file)?;
+    if let Some(tf) = &join.token_file {
+        plain_abs_path("--token-file", tf)?;
+    }
     let tf = JOIN_TOKEN_FILE;
     // Every value is `unit_safe` (no quote, backslash or `#`): safe inside
     // YAML double quotes.
@@ -841,19 +845,24 @@ fn install(
         return Err(format!("{} does not exist", bin.display()));
     }
     if let Mode::Agent(join) = mode {
+        real_dirs("--data-dir", &join.data_dir)?;
         let token = std::env::var(JOIN_TOKEN_ENV).ok();
-        let have_token = write_agent_files(
-            join,
-            token.as_deref(),
+        let (tok, ca, kc) = (
             Path::new(JOIN_TOKEN_FILE),
             Path::new(AGENT_CA_FILE),
             Path::new(BOOTSTRAP_KUBECONFIG),
+        );
+        let files = prepare_agent_files(
+            join,
+            token.as_deref(),
+            (tok, ca, kc),
+            &RemovedTrees::host(&join.data_dir),
         )?;
-        if !have_token {
+        if !commit_agent_files(&files, (tok, ca, kc))? {
             drop(writeln!(
                 err,
-                "warning: no bootstrap token in {}: only a node that already joined can start",
-                join.token_file.display()
+                "warning: no bootstrap token in {JOIN_TOKEN_FILE}: only a node that already \
+                 joined can start"
             ));
         }
     }
@@ -903,10 +912,7 @@ fn agent_join(a: &Args) -> Result<Option<AgentJoin>, String> {
     Ok(Some(AgentJoin {
         server: server.clone(),
         ca_cert: ca_cert.clone(),
-        token_file: a
-            .token_file
-            .clone()
-            .unwrap_or_else(|| PathBuf::from(JOIN_TOKEN_FILE)),
+        token_file: a.token_file.clone(),
         node_name,
         data_dir: a
             .data_dir
@@ -915,30 +921,76 @@ fn agent_join(a: &Args) -> Result<Option<AgentJoin>, String> {
     }))
 }
 
-/// Writes an agent install's files: `token` (when given) to
-/// `join.token_file` (`0600`), the `--ca-cert` certificates to `ca_dst`
-/// (`0644`) and [`bootstrap_kubeconfig`] to `kubeconfig_dst` (`0600`). `true`
-/// when a valid token file owned by this (root) user is in place afterwards.
-///
-/// Every file and the directories it creates belong to the installing user
-/// (root): an existing directory that holds them must be owned by it and
-/// not group/other-writable (A2-10). The CA copy holds only the validated
-/// certificate blocks, re-encoded, never other input bytes (A2-8), and is
-/// rewritten that way even when `--ca-cert` already is `ca_dst`.
+/// The trees `rustkube uninstall` removes recursively: no `--token-file`
+/// source may live in one (R3-7), or uninstall would delete the original.
+#[derive(Clone, Debug, Default)]
+pub struct RemovedTrees {
+    /// Removed with everything under them.
+    pub trees: Vec<PathBuf>,
+    /// Every `rustkube*` entry directly under these is removed.
+    pub rustkube_children_of: Vec<PathBuf>,
+}
+
+impl RemovedTrees {
+    /// This host's, for an agent with data root `data_dir`: [`ETC_DIR`],
+    /// `data_dir`, and `/var/lib/rustkube*` and `/run/rustkube*`.
+    #[must_use]
+    pub fn host(data_dir: &Path) -> Self {
+        Self {
+            trees: vec![PathBuf::from(ETC_DIR), data_dir.to_path_buf()],
+            rustkube_children_of: vec![PathBuf::from("/var/lib"), PathBuf::from("/run")],
+        }
+    }
+
+    /// The removed tree holding `p`, both resolved through symlinks.
+    #[must_use]
+    pub fn holding(&self, p: &Path) -> Option<PathBuf> {
+        let p = hostroles::resolve(p);
+        if let Some(t) = self
+            .trees
+            .iter()
+            .find(|t| p.starts_with(hostroles::resolve(t)))
+        {
+            return Some(t.clone());
+        }
+        self.rustkube_children_of.iter().find_map(|parent| {
+            let rest = p.strip_prefix(hostroles::resolve(parent)).ok()?;
+            let name = rest.components().next()?.as_os_str().to_str()?;
+            name.starts_with("rustkube").then(|| parent.join(name))
+        })
+    }
+}
+
+/// An agent install's files, validated ([`prepare_agent_files`]) and
+/// ready to write ([`commit_agent_files`]).
+#[derive(Debug)]
+struct AgentFiles {
+    /// The bootstrap token for the managed token file (`None`: none).
+    token: Option<String>,
+    /// The CA copy: only the validated certificates, re-encoded.
+    ca: String,
+    /// [`bootstrap_kubeconfig`].
+    kubeconfig: String,
+}
+
+/// Checks everything an agent install writes, writing nothing: the
+/// `--ca-cert` (A2-8), the token (`token`: `$RUSTKUBE_JOIN_TOKEN`, else the
+/// operator's `--token-file`, [`read_token_source`]), the kubeconfig and
+/// every existing destination directory (A2-10). `dst` is `(token, CA,
+/// kubeconfig)`.
 ///
 /// # Errors
-/// An invalid token or CA (a private key in it included), a token file
-/// that is not owner-only or not ours, an unsafe directory, or I/O.
-fn write_agent_files(
+/// An invalid token or CA (a private key in it included), a token source
+/// that is missing although given, not owner-only, not ours or inside a
+/// tree uninstall removes, or an unsafe directory.
+fn prepare_agent_files(
     join: &AgentJoin,
     token: Option<&str>,
-    token_dst: &Path,
-    ca_dst: &Path,
-    kubeconfig_dst: &Path,
-) -> Result<bool, String> {
+    dst: (&Path, &Path, &Path),
+    removed: &RemovedTrees,
+) -> Result<AgentFiles, String> {
+    let (token_dst, ca_dst, kubeconfig_dst) = dst;
     let owner = rustix::process::geteuid().as_raw();
-    // Everything is checked before the first byte is written: a refusal
-    // leaves the host as it was.
     let in_place = (join.ca_cert == ca_dst).then_some(owner);
     let ca = read_ca_pem(&join.ca_cert, in_place)?;
     let kubeconfig = bootstrap_kubeconfig(join)?;
@@ -947,40 +999,108 @@ fn write_agent_files(
             check_token(t).map_err(|e| format!("{JOIN_TOKEN_ENV}: {e}"))?;
             Some(t.to_owned())
         }
-        None => read_token_source(&join.token_file, token_dst, owner)?,
+        None => read_token_source(join.token_file.as_deref(), token_dst, owner, removed)?,
     };
-    for dst in [token_dst, ca_dst, kubeconfig_dst] {
-        if let Some(dir) = dst.parent().filter(|d| d.exists()) {
+    for d in [token_dst, ca_dst, kubeconfig_dst] {
+        if let Some(dir) = d.parent().filter(|d| d.exists()) {
             safe_dir(dir, owner)?;
         }
     }
-    if let Some(t) = &token {
+    Ok(AgentFiles {
+        token,
+        ca,
+        kubeconfig,
+    })
+}
+
+/// Writes prepared agent files to `dst` (`(token, CA, kubeconfig)`): the
+/// token (when there is one, `0600`), the CA (`0644`), the kubeconfig
+/// (`0600`), each owned by the installing user (root). `true` when a token
+/// is in place afterwards.
+///
+/// # Errors
+/// An unsafe directory, or I/O.
+fn commit_agent_files(f: &AgentFiles, dst: (&Path, &Path, &Path)) -> Result<bool, String> {
+    let (token_dst, ca_dst, kubeconfig_dst) = dst;
+    let owner = rustix::process::geteuid().as_raw();
+    if let Some(t) = &f.token {
         managed_parent(token_dst, owner)?;
         write_atomic(token_dst, format!("{t}\n").as_bytes(), 0o600)?;
     }
     managed_parent(ca_dst, owner)?;
-    write_atomic(ca_dst, ca.as_bytes(), 0o644)?;
+    write_atomic(ca_dst, f.ca.as_bytes(), 0o644)?;
     managed_parent(kubeconfig_dst, owner)?;
-    write_atomic(kubeconfig_dst, kubeconfig.as_bytes(), 0o600)?;
-    Ok(token.is_some())
+    write_atomic(kubeconfig_dst, f.kubeconfig.as_bytes(), 0o600)?;
+    Ok(f.token.is_some())
 }
 
-/// The token of the operator's `--token-file` `src`, to copy to the managed
-/// `dst` ([`check_token_file`]); `None` when `src` does not exist. A `src`
-/// in `dst`'s directory other than `dst` itself is refused: uninstall
-/// removes that directory, and the original must survive it.
-fn read_token_source(src: &Path, dst: &Path, owner: u32) -> Result<Option<String>, String> {
-    if src != dst && dst.parent().is_some_and(|d| src.starts_with(d)) {
-        return Err(format!(
-            "--token-file {} is inside {}, which `rustkube uninstall` removes: put it at {} \
-             or outside that directory",
-            src.display(),
-            dst.parent()
-                .map_or_else(String::new, |d| d.display().to_string()),
-            dst.display()
-        ));
+/// [`prepare_agent_files`] then [`commit_agent_files`].
+#[cfg(test)]
+fn write_agent_files(
+    join: &AgentJoin,
+    token: Option<&str>,
+    token_dst: &Path,
+    ca_dst: &Path,
+    kubeconfig_dst: &Path,
+    removed: &RemovedTrees,
+) -> Result<bool, String> {
+    let dst = (token_dst, ca_dst, kubeconfig_dst);
+    commit_agent_files(&prepare_agent_files(join, token, dst, removed)?, dst)
+}
+
+/// The token to put in the managed token file `dst`: from the operator's
+/// `--token-file` `src` when given ([`check_token_file`]), which must then
+/// exist (R3-8) and lie outside every tree uninstall removes (R3-7) unless
+/// it is `dst` itself; else from `dst` in place, `None` when absent (a node
+/// that already joined restarts on its certificate).
+fn read_token_source(
+    src: Option<&Path>,
+    dst: &Path,
+    owner: u32,
+    removed: &RemovedTrees,
+) -> Result<Option<String>, String> {
+    let Some(src) = src else {
+        return check_token_file(dst, owner);
+    };
+    if hostroles::resolve(src) != hostroles::resolve(dst) {
+        if let Some(tree) = removed.holding(src) {
+            return Err(format!(
+                "--token-file {} is inside {}, which `rustkube uninstall` removes: keep the \
+                 original outside it (install-service copies it to {})",
+                src.display(),
+                tree.display(),
+                dst.display()
+            ));
+        }
     }
-    check_token_file(src, owner)
+    check_token_file(src, owner)?.map(Some).ok_or_else(|| {
+        format!(
+            "--token-file {} does not exist: nothing was changed (omit --token-file to restart \
+             a node that already joined on its certificate)",
+            src.display()
+        )
+    })
+}
+
+/// No component of `p` that exists is a symlink (R3-9): the agent runtime
+/// pins its volume root symlink-free and fails every path-backed pod
+/// volume under a symlinked one.
+///
+/// # Errors
+/// The first symlink.
+fn real_dirs(what: &str, p: &Path) -> Result<(), String> {
+    for a in p.ancestors() {
+        if std::fs::symlink_metadata(a).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(format!(
+                "{what} {}: {} is a symlink, and the agent runtime refuses volume roots under \
+                 one: give the real path ({})",
+                p.display(),
+                a.display(),
+                hostroles::resolve(p).display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Creates `path`'s parent directory (`0755`) when missing and checks it:
@@ -1254,11 +1374,13 @@ fn summary(
             drop(writeln!(
                 out,
                 "bootstrap: {BOOTSTRAP_KUBECONFIG} (server {}, CA {AGENT_CA_FILE}, token \
-                 {JOIN_TOKEN_FILE}, from {})\n\
+                 {JOIN_TOKEN_FILE}{})\n\
                  logs: journalctl -u rustkube-agent -u rustkube-agent-rt -f\n\
                  next: on the control plane, `kubectl get nodes` lists {} once it joined",
                 join.server,
-                join.token_file.display(),
+                join.token_file
+                    .as_ref()
+                    .map_or_else(String::new, |p| format!(", copied from {}", p.display())),
                 join.node_name
             ));
         }
@@ -1359,7 +1481,7 @@ mod tests {
         AgentJoin {
             server: server.to_owned(),
             ca_cert: PathBuf::from("/root/ca.crt"),
-            token_file: PathBuf::from(JOIN_TOKEN_FILE),
+            token_file: None,
             node_name: "worker-1".to_owned(),
             data_dir: PathBuf::from(AGENT_DATA_DIR),
         }
@@ -1504,6 +1626,8 @@ mod tests {
         tok_dst: PathBuf,
         ca_dst: PathBuf,
         kc_dst: PathBuf,
+        /// `root/etc` plays [`ETC_DIR`], `root/var/lib` holds `rustkube*`.
+        removed: RemovedTrees,
     }
 
     fn agent_fixture() -> AgentFixture {
@@ -1518,8 +1642,11 @@ mod tests {
         std::fs::write(&src, ca.cert_pem()).unwrap();
         let mut j = join("https://cp.example:6443");
         j.ca_cert = src;
-        j.token_file = root.join("etc/join-token");
         AgentFixture {
+            removed: RemovedTrees {
+                trees: vec![root.join("etc"), root.join("worker")],
+                rustkube_children_of: vec![root.join("var/lib"), root.join("run")],
+            },
             tok_dst: root.join("etc/join-token"),
             ca_dst: root.join("etc/ca.crt"),
             kc_dst: root.join("etc/kc"),
@@ -1543,20 +1670,28 @@ mod tests {
             ca_dst,
             kc_dst,
             root,
+            removed,
             _tmp,
         } = agent_fixture();
 
         // No token yet: written, but only a joined node can start.
-        assert!(!write_agent_files(&j, None, &tok_dst, &ca_dst, &kc_dst).unwrap());
+        assert!(!write_agent_files(&j, None, &tok_dst, &ca_dst, &kc_dst, &removed).unwrap());
         assert!(
-            write_agent_files(&j, Some(&format!(" {TOKEN}\n")), &tok_dst, &ca_dst, &kc_dst)
-                .unwrap()
+            write_agent_files(
+                &j,
+                Some(&format!(" {TOKEN}\n")),
+                &tok_dst,
+                &ca_dst,
+                &kc_dst,
+                &removed
+            )
+            .unwrap()
         );
-        assert_eq!(mode(&j.token_file), 0o600);
+        assert_eq!(mode(&tok_dst), 0o600);
         assert_eq!(mode(&kc_dst), 0o600);
         assert_eq!(mode(&ca_dst), 0o644);
         assert_eq!(
-            std::fs::read_to_string(&j.token_file).unwrap(),
+            std::fs::read_to_string(&tok_dst).unwrap(),
             format!("{TOKEN}\n")
         );
         assert_eq!(std::fs::read_to_string(&ca_dst).unwrap(), ca.cert_pem());
@@ -1571,23 +1706,25 @@ mod tests {
 
         // A malformed token is refused, and so is a token file others
         // can read.
-        assert!(write_agent_files(&j, Some("hunter2"), &tok_dst, &ca_dst, &kc_dst).is_err());
-        std::fs::set_permissions(&j.token_file, std::fs::Permissions::from_mode(0o644)).unwrap();
-        let e = write_agent_files(&j, None, &tok_dst, &ca_dst, &kc_dst).unwrap_err();
+        assert!(
+            write_agent_files(&j, Some("hunter2"), &tok_dst, &ca_dst, &kc_dst, &removed).is_err()
+        );
+        std::fs::set_permissions(&tok_dst, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let e = write_agent_files(&j, None, &tok_dst, &ca_dst, &kc_dst, &removed).unwrap_err();
         assert!(e.contains("chmod 0600"), "{e}");
         // A2-10: an owner-only mode other than 0600/0400 is refused too.
-        std::fs::set_permissions(&j.token_file, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let e = write_agent_files(&j, None, &tok_dst, &ca_dst, &kc_dst).unwrap_err();
+        std::fs::set_permissions(&tok_dst, std::fs::Permissions::from_mode(0o700)).unwrap();
+        let e = write_agent_files(&j, None, &tok_dst, &ca_dst, &kc_dst, &removed).unwrap_err();
         assert!(e.contains("use 0600"), "{e}");
-        std::fs::set_permissions(&j.token_file, std::fs::Permissions::from_mode(0o400)).unwrap();
-        assert!(write_agent_files(&j, None, &tok_dst, &ca_dst, &kc_dst).unwrap());
-        std::fs::set_permissions(&j.token_file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(&tok_dst, std::fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(write_agent_files(&j, None, &tok_dst, &ca_dst, &kc_dst, &removed).unwrap());
+        std::fs::set_permissions(&tok_dst, std::fs::Permissions::from_mode(0o600)).unwrap();
         // A symlinked token file is refused.
         let link = root.join("token-link");
-        std::os::unix::fs::symlink(&j.token_file, &link).unwrap();
+        std::os::unix::fs::symlink(&tok_dst, &link).unwrap();
         let mut linked = j.clone();
-        linked.token_file = link;
-        assert!(write_agent_files(&linked, None, &tok_dst, &ca_dst, &kc_dst).is_err());
+        linked.token_file = Some(link);
+        assert!(write_agent_files(&linked, None, &tok_dst, &ca_dst, &kc_dst, &removed).is_err());
     }
 
     /// The operator's `--token-file` is validated and copied to the managed
@@ -1602,56 +1739,102 @@ mod tests {
             ca_dst,
             kc_dst,
             root,
+            removed,
             _tmp,
         } = agent_fixture();
         let etc = root.join("etc");
         // Refusals write nothing: not even the managed directory appears.
         std::fs::write(&j.ca_cert, "not a pem").unwrap();
-        assert!(write_agent_files(&j, Some(TOKEN), &tok_dst, &ca_dst, &kc_dst).is_err());
+        assert!(write_agent_files(&j, Some(TOKEN), &tok_dst, &ca_dst, &kc_dst, &removed).is_err());
         assert!(!etc.exists());
         std::fs::write(&j.ca_cert, ca.cert_pem()).unwrap();
         let operator = root.join("operator");
         std::fs::create_dir(&operator).unwrap();
-        j.token_file = operator.join("token");
-        std::fs::write(&j.token_file, format!("{TOKEN}\n")).unwrap();
-        std::fs::set_permissions(&j.token_file, std::fs::Permissions::from_mode(0o644)).unwrap();
-        assert!(write_agent_files(&j, None, &tok_dst, &ca_dst, &kc_dst).is_err());
+        let src = operator.join("token");
+        j.token_file = Some(src.clone());
+        std::fs::write(&src, format!("{TOKEN}\n")).unwrap();
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o644)).unwrap();
+        assert!(write_agent_files(&j, None, &tok_dst, &ca_dst, &kc_dst, &removed).is_err());
         assert!(!etc.exists());
-        std::fs::set_permissions(&j.token_file, std::fs::Permissions::from_mode(0o400)).unwrap();
-        assert!(write_agent_files(&j, None, &tok_dst, &ca_dst, &kc_dst).unwrap());
+        std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o400)).unwrap();
+        assert!(write_agent_files(&j, None, &tok_dst, &ca_dst, &kc_dst, &removed).unwrap());
         assert_eq!(
             std::fs::read_to_string(&tok_dst).unwrap(),
             format!("{TOKEN}\n")
         );
         assert_eq!(mode(&tok_dst), 0o600);
-        assert_eq!(mode(&j.token_file), 0o400);
-        assert_eq!(
-            std::fs::read_to_string(&j.token_file).unwrap(),
-            format!("{TOKEN}\n")
-        );
+        assert_eq!(mode(&src), 0o400);
+        assert_eq!(std::fs::read_to_string(&src).unwrap(), format!("{TOKEN}\n"));
         let kc = std::fs::read_to_string(&kc_dst).unwrap();
         assert!(
             kc.contains(&format!("tokenFile: \"{JOIN_TOKEN_FILE}\"")),
             "{kc}"
         );
-        let shown = j.token_file.display().to_string();
+        let shown = src.display().to_string();
         assert!(!kc.contains(&shown), "{kc}");
         for (_, unit) in agent_units(&j) {
             assert!(!unit.contains(&shown), "{unit}");
         }
-        // A source inside the managed directory (which uninstall removes)
-        // other than the managed file itself is refused.
-        let inside = etc.join("my-token");
-        std::fs::write(&inside, format!("{TOKEN}\n")).unwrap();
-        std::fs::set_permissions(&inside, std::fs::Permissions::from_mode(0o600)).unwrap();
-        j.token_file = inside;
-        let e = write_agent_files(&j, None, &tok_dst, &ca_dst, &kc_dst).unwrap_err();
-        assert!(e.contains("uninstall"), "{e}");
-        // A missing source: nothing to copy, only a joined node can start.
-        j.token_file = operator.join("absent");
+        // R3-7: a source inside any tree uninstall removes (its /etc tree,
+        // a rustkube* data or run dir, the agent's data root), also through
+        // an alias, is refused; only the managed file itself is used in place.
+        let alias = root.join("alias");
+        std::os::unix::fs::symlink(&etc, &alias).unwrap();
+        for (dir, name) in [
+            (etc.clone(), "my-token"),
+            (root.join("var/lib/rustkube-agent"), "token"),
+            (root.join("run/rustkube"), "token"),
+            (root.join("worker/pki"), "token"),
+            (alias.clone(), "aliased-token"),
+        ] {
+            std::fs::create_dir_all(&dir).unwrap();
+            let inside = dir.join(name);
+            std::fs::write(&inside, format!("{TOKEN}\n")).unwrap();
+            std::fs::set_permissions(&inside, std::fs::Permissions::from_mode(0o600)).unwrap();
+            j.token_file = Some(inside);
+            let before = std::fs::read(&tok_dst).unwrap();
+            let e = write_agent_files(&j, None, &tok_dst, &ca_dst, &kc_dst, &removed).unwrap_err();
+            assert!(e.contains("uninstall"), "{e}");
+            assert_eq!(std::fs::read(&tok_dst).unwrap(), before);
+        }
+        j.token_file = Some(tok_dst.clone());
+        assert!(write_agent_files(&j, None, &tok_dst, &ca_dst, &kc_dst, &removed).unwrap());
+        // R3-8: an explicit source that is missing is an error before any
+        // write, with or without a managed copy already in place ...
+        j.token_file = Some(operator.join("absent"));
+        std::fs::remove_file(&ca_dst).unwrap();
+        let e = write_agent_files(&j, None, &tok_dst, &ca_dst, &kc_dst, &removed).unwrap_err();
+        assert!(e.contains("does not exist"), "{e}");
+        assert!(!ca_dst.exists(), "the CA was written before the refusal");
+        assert_eq!(
+            std::fs::read_to_string(&tok_dst).unwrap(),
+            format!("{TOKEN}\n")
+        );
         std::fs::remove_file(&tok_dst).unwrap();
-        assert!(!write_agent_files(&j, None, &tok_dst, &ca_dst, &kc_dst).unwrap());
+        assert!(write_agent_files(&j, None, &tok_dst, &ca_dst, &kc_dst, &removed).is_err());
+        j.token_file = Some(tok_dst.clone());
+        assert!(write_agent_files(&j, None, &tok_dst, &ca_dst, &kc_dst, &removed).is_err());
+        // ... while an omitted one keeps the tokenless certificate reuse.
+        j.token_file = None;
+        assert!(!write_agent_files(&j, None, &tok_dst, &ca_dst, &kc_dst, &removed).unwrap());
         assert!(!tok_dst.exists());
+    }
+
+    /// R3-9: a symlink anywhere in the agent's data root is refused (the
+    /// runtime pins its volume root symlink-free).
+    #[test]
+    fn a_symlinked_agent_data_root_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let real = tmp.path().join("releases/1");
+        std::fs::create_dir_all(&real).unwrap();
+        let current = tmp.path().join("current");
+        std::os::unix::fs::symlink(&real, &current).unwrap();
+        let e = real_dirs("--data-dir", &current.join("worker")).unwrap_err();
+        assert!(
+            e.contains("is a symlink") && e.contains("releases/1/worker"),
+            "{e}"
+        );
+        real_dirs("--data-dir", &real.join("worker")).unwrap();
     }
 
     /// A2-8 / A2-10: the CA copy, the in-place CA and managed directories.
@@ -1664,9 +1847,10 @@ mod tests {
             ca_dst,
             kc_dst,
             root,
+            removed,
             _tmp,
         } = agent_fixture();
-        assert!(!write_agent_files(&j, None, &tok_dst, &ca_dst, &kc_dst).unwrap());
+        assert!(!write_agent_files(&j, None, &tok_dst, &ca_dst, &kc_dst, &removed).unwrap());
         // A combined certificate + private key PEM is refused before
         // anything is written; the CA copy never holds non-certificate bytes.
         let before = std::fs::read(&ca_dst).unwrap();
@@ -1684,34 +1868,34 @@ mod tests {
             ),
         ] {
             std::fs::write(&j.ca_cert, &combined).unwrap();
-            let e = write_agent_files(&j, None, &tok_dst, &ca_dst, &kc_dst).unwrap_err();
+            let e = write_agent_files(&j, None, &tok_dst, &ca_dst, &kc_dst, &removed).unwrap_err();
             assert!(e.contains("private key"), "{e}");
             assert_eq!(std::fs::read(&ca_dst).unwrap(), before);
         }
         // Text around the certificate is dropped from the copy.
         std::fs::write(&j.ca_cert, format!("subject=cluster-ca\n{}", ca.cert_pem())).unwrap();
-        assert!(!write_agent_files(&j, None, &tok_dst, &ca_dst, &kc_dst).unwrap());
+        assert!(!write_agent_files(&j, None, &tok_dst, &ca_dst, &kc_dst, &removed).unwrap());
         assert_eq!(std::fs::read_to_string(&ca_dst).unwrap(), ca.cert_pem());
         // Same-path reinstall (--ca-cert IS the managed copy): validated and
         // rewritten, refused when others may write it.
         let mut same = j.clone();
         same.ca_cert = ca_dst.clone();
         std::fs::write(&ca_dst, format!("# note\n{}", ca.cert_pem())).unwrap();
-        assert!(!write_agent_files(&same, None, &tok_dst, &ca_dst, &kc_dst).unwrap());
+        assert!(!write_agent_files(&same, None, &tok_dst, &ca_dst, &kc_dst, &removed).unwrap());
         assert_eq!(std::fs::read_to_string(&ca_dst).unwrap(), ca.cert_pem());
         assert_eq!(mode(&ca_dst), 0o644);
         std::fs::set_permissions(&ca_dst, std::fs::Permissions::from_mode(0o666)).unwrap();
-        let e = write_agent_files(&same, None, &tok_dst, &ca_dst, &kc_dst).unwrap_err();
+        let e = write_agent_files(&same, None, &tok_dst, &ca_dst, &kc_dst, &removed).unwrap_err();
         assert!(e.contains("group/other-writable"), "{e}");
         std::fs::set_permissions(&ca_dst, std::fs::Permissions::from_mode(0o644)).unwrap();
         // A group/other-writable managed directory is refused.
         std::fs::set_permissions(root.join("etc"), std::fs::Permissions::from_mode(0o777)).unwrap();
-        let e = write_agent_files(&j, None, &tok_dst, &ca_dst, &kc_dst).unwrap_err();
+        let e = write_agent_files(&j, None, &tok_dst, &ca_dst, &kc_dst, &removed).unwrap_err();
         assert!(e.contains("group/other-writable"), "{e}");
         std::fs::set_permissions(root.join("etc"), std::fs::Permissions::from_mode(0o755)).unwrap();
         // A --ca-cert that holds no certificate is refused.
         std::fs::write(&j.ca_cert, "not a pem").unwrap();
-        assert!(write_agent_files(&j, None, &tok_dst, &ca_dst, &kc_dst).is_err());
+        assert!(write_agent_files(&j, None, &tok_dst, &ca_dst, &kc_dst, &removed).is_err());
     }
 
     /// A2-10: managed files and the directories holding them belong to the
@@ -1789,9 +1973,9 @@ mod tests {
         assert!(render(&agent("https://[fd00::1]:6443"), bin, false).is_ok());
         assert!(render(&agent("https://cp.example:6443"), bin, false).is_ok());
         let mut j = join("https://cp:6443");
-        j.token_file = PathBuf::from("rel/token");
+        j.token_file = Some(PathBuf::from("rel/token"));
         assert!(render(&Mode::Agent(j.clone()), bin, false).is_err());
-        j.token_file = PathBuf::from("/etc/rustkube/my\"token");
+        j.token_file = Some(PathBuf::from("/etc/rustkube/my\"token"));
         assert!(render(&Mode::Agent(j), bin, false).is_err());
         for bad in ["Worker", "w_1", "-w", "w-", "", "a..b", "w 1"] {
             let mut j = join("https://cp:6443");
