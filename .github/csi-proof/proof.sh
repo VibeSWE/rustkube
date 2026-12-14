@@ -121,7 +121,8 @@ declare -A TAG=([csi_r6_slow_failing_publish_does_not_block_healthy_pod]="[RC16F
   [fc02_drift_restart_token]="[RC16FC-02-B]" [csi_r4_projections_refresh_while_claim_waits]="[RC16FC-02-B]"
   [csi_r6_s5_waiting_claim_token_rotates_across_restart]="[RC16FC-02-B]" [csi_r6_d_unpinned_successor_stage_unstaged]="[RC16FC-05-D]"
   [csi_r7_j_lost_target_never_empty_to_container]="[RC16FC-05-J]" [csi_r7_j_replaced_target_never_handed]="[RC16FC-05-J]"
-  [csi_r7_j_repair_lost_target_republished]="[RC16FC-05-J-repair]")
+  [csi_r7_j_repair_lost_target_republished]="[RC16FC-05-J-repair]"
+  [csi_p1b_pod_released_volumesinuse_until_unstage]="[P1-1b]" [csi_p1b_shared_volume_unstaged_after_last_user]="[P1-1b]")
 case_line() { local t=""; [ "$2" = INFO ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 HERE=$(cd "$(dirname "$0")" && pwd)
 die() { log "SETUP FAILED: $*"
@@ -489,16 +490,19 @@ for n, line in enumerate(open(sys.argv[1], errors="replace"), 1):
 print(" ".join(f"{k}={v}" for k, v in c.items()))
 PY
 }
-copy_csi_pv() { # <new-pv> <source-pv> <nodeAffinity json or "same">: a static Retain PV naming the source's CSI volume
-  python3 -I - "$1" "$2" "$3" <<'PY' | kc apply -f - >/dev/null
+copy_csi_pv() { # <new-pv> <source-pv> <nodeAffinity json or "same"> [claim]: a static Retain PV naming the source's CSI volume
+  # r8: [claim] pre-binds the PV (claimRef default/<claim>) so an older unbound rk-none claim (rk-pending) cannot take it
+  python3 -I - "$1" "$2" "$3" "${4:-}" <<'PY' | kc apply -f - >/dev/null
 import json, subprocess, sys
-new, src, aff = sys.argv[1:4]
+new, src, aff, claim = sys.argv[1:5]
 pv = json.loads(subprocess.check_output(["kubectl", "get", "pv", src, "-o", "json"]))
 spec = {"capacity": {"storage": "16Mi"}, "accessModes": ["ReadWriteOnce"], "persistentVolumeReclaimPolicy": "Retain",
         "storageClassName": "rk-none", "csi": pv["spec"]["csi"]}
 na = pv["spec"].get("nodeAffinity") if aff == "same" else json.loads(aff)
 if na:
     spec["nodeAffinity"] = na
+if claim:
+    spec["claimRef"] = {"namespace": "default", "name": claim}
 print(json.dumps({"apiVersion": "v1", "kind": "PersistentVolume", "metadata": {"name": new}, "spec": spec}))
 PY
 }
@@ -1055,6 +1059,7 @@ case_line csi_r6_05_retry_state_info INFO "[RC16FC-05-retry-state] NOT_COVERED: 
 kc label node "$NODE" rk.proof/drift=yes --overwrite >/dev/null 2>&1 || true
 
 log "[15] r5 cases (crash between unpublish and unstage, mixed-pod Secret rotation, attach metadata/detach during recovery, token rotations)"
+gcount() { local n; n=$(grep -c "$@" 2>/dev/null) || true; echo "${n:-0}"; }   # r8: one integer (grep -c || echo 0 gave "0\n0")
 pubmounts() { [ -n "$1" ] || { echo none; return 0; }   # mount ID:fstype of a pod's volume mounts on the host
   awk -v u="/pods/$1/volumes/" 'index($5, u) {for (i = 7; i <= NF; i++) if ($i == "-") {printf "%s:%s ", $1, $(i + 1); break}}' /proc/self/mountinfo; }
 klog_epoch() { # klog line(s) on stdin -> epoch seconds (float) of the first; the driver container logs in UTC
@@ -1079,11 +1084,11 @@ command -v strace >/dev/null 2>&1 || DEBIAN_FRONTEND=noninteractive apt-get inst
 pvc rk-cr rk-hp Filesystem; until_true 120 bound rk-cr || true
 pod cr-1 rk-cr "" 'echo RESULT UP'; until_true 180 running cr-1 || true
 H_CR=$(handle_of rk-cr); PV_CR=$(kc get pvc rk-cr -o 'jsonpath={.spec.volumeName}' 2>/dev/null || true)
-copy_csi_pv rk-cr-dup "$PV_CR" same; pvc rk-cr-dup rk-none Filesystem rk-cr-dup; until_true 60 bound rk-cr-dup || true
+copy_csi_pv rk-cr-dup "$PV_CR" same rk-cr-dup; pvc rk-cr-dup rk-none Filesystem rk-cr-dup; until_true 60 bound rk-cr-dup || true
 cr_pre=no; running cr-1 && [ -n "$H_CR" ] && cr_pre=yes
 viu() { kc get node "$NODE" -o 'jsonpath={.status.volumesInUse}' 2>/dev/null | grep -c -F -- "$H_CR" || true; }
 viu0=$(viu)
-DPID=$(for p in /proc/[0-9]*; do [ "$(cat "$p/comm" 2>/dev/null)" = hostpathplugin ] && echo "${p#/proc/}"; done | head -n 1)
+DPID=$(for p in /proc/[0-9]*; do [ "$(cat "$p/comm" 2>/dev/null)" = hostpathplugin ] && echo "${p#/proc/}"; done | head -n 1 || true)   # r8: || true (pipefail: the loop's last [ ] test is false)
 STP=; if [ -n "$DPID" ] && command -v strace >/dev/null 2>&1; then
   strace -f -qq -o "$O/r5-strace.txt" -p "$DPID" -P /csi-data-dir/state.json -e trace=openat,renameat,renameat2 \
     -e inject=openat,renameat,renameat2:delay_enter=3000000 & STP=$!
@@ -1099,7 +1104,7 @@ T_KILL=$(cat "$R/cr-kill.t" 2>/dev/null || echo "")
 if [ -n "$T_KILL" ]; then wait "$RK_PID" 2>/dev/null || true; RK_PID=; fi
 for _ in $(seq 1 15); do drv_raw | tail -n +"$((RAWCR0 + 1))" | grep -F gRPCCall | grep -F NodeUnstageVolume | grep -q -F -- "$H_CR" && break; sleep 1; done
 [ -n "$STP" ] && { kill "$STP" 2>/dev/null || true; wait "$STP" 2>/dev/null || true; }
-n_delayed=$(grep -c DELAYED "$O/r5-strace.txt" 2>/dev/null || echo 0)
+n_delayed=$(gcount DELAYED "$O/r5-strace.txt")
 drv_raw | tail -n +"$((RAWCR0 + 1))" >"$R/cr-at-kill.log"
 t_unp=$(grep -F gRPCCall "$R/cr-at-kill.log" | grep -F NodeUnpublishVolume | grep -F -- "$H_CR" | klog_epoch || true)
 t_us0=$(awk -v h="$H_CR" 'index($0, "gRPCCall") && index($0, "NodeUnpublishVolume") && index($0, h) {f = 1; next} f && index($0, "GRPC call: /csi.v1.Node/NodeUnstageVolume") {print; exit}' "$R/cr-at-kill.log" | klog_epoch || true)
@@ -1133,7 +1138,7 @@ n_unst=$(grep -F gRPCCall "$R/cr-after.log" | grep -F NodeUnstageVolume | grep -
 t_unst=$(grep -F gRPCCall "$R/cr-after.log" | grep -F NodeUnstageVolume | grep -F -- "$H_CR" | klog_epoch || true)
 t_clear=$(awk '$2 == 0 {print $1; exit}' "$R/cr-viu.txt" 2>/dev/null); t_last=$(awk '$2 != 0 {t = $1} END {print t}' "$R/cr-viu.txt" 2>/dev/null)
 t_dupstage=$(grep -F gRPCCall "$R/cr-after.log" | grep -F NodeStageVolume | grep -F -- "$H_CR" | klog_epoch || true)
-st_paths=$(grep -F gRPCCall "$R/cr-after.log" | grep -F NodeStageVolume | grep -F -- "$H_CR" | grep -oE '"staging_target_path":"[^"]*"' | sort -u | tr '\n' ' ')
+st_paths=$(grep -F gRPCCall "$R/cr-after.log" | grep -F NodeStageVolume | grep -F -- "$H_CR" | grep -oE '"staging_target_path":"[^"]*"' | sort -u | tr '\n' ' ' || true)
 ord=$(python3 -I -c 'import sys
 u, c, s = (float(x) if x else None for x in sys.argv[1:4])
 o = ["volumesInUse cleared after the unstage" if (u and c and c >= u) else "volumesInUse cleared BEFORE the unstage" if (u and c) else "no unstage/clear time"]
@@ -1209,7 +1214,7 @@ va_st() { kc get volumeattachment "$1" -o 'jsonpath=attached={.status.attached} 
 VA_EM=$(va_of rk-em); VA_ED=$(va_of rk-ed); U_EM=$(uid_of em-1); U_ED=$(uid_of ed-1)
 e_pre="em-1 $(phase em-1) VA ${VA_EM:-none} [$(va_st "$VA_EM")]; ed-1 $(phase ed-1) VA ${VA_ED:-none} [$(va_st "$VA_ED")]"
 r_em=$(restarts em-1); r_ed=$(restarts ed-1); pm_em=$(pubmounts "$U_EM"); pm_ed=$(pubmounts "$U_ED")
-APIDS=$(for p in /proc/[0-9]*; do [ "$(cat "$p/comm" 2>/dev/null)" = csi-attacher ] && echo "${p#/proc/}"; done | tr '\n' ' ')
+APIDS=$(for p in /proc/[0-9]*; do [ "$(cat "$p/comm" 2>/dev/null)" = csi-attacher ] && echo "${p#/proc/}"; done | tr '\n' ' ' || true)
 how="real csi-attacher pid(s) ${APIDS:-NONE} SIGSTOPped"; [ -n "$APIDS" ] || how="no csi-attacher process found: EMULATED (status patched as the external-attacher would)"
 for p in $APIDS; do kill -STOP "$p" 2>/dev/null || true; done
 em_meta0=$(kc get volumeattachment "$VA_EM" -o 'jsonpath={.status.attachmentMetadata}' 2>/dev/null || true)
@@ -1259,7 +1264,7 @@ else case_line csi_r5_attach_required_metadata_change_or_detach_during_recovery 
 # (b) tk-1 (crash-looping container, projected token expirationSeconds 600 = the API minimum) watched since setup:
 # each new token is on disk before the previous token's exp (the JWT exp, or its kubernetes.io.warnafter when the API
 # server extended the exp: that is the requested 600 s); >= 2 rotations, one across a server restart
-for _ in $(seq 1 90); do [ "$(grep -c . "$O/r5-token-rotations.txt" 2>/dev/null || echo 0)" -ge 3 ] && break; [ $(( $(date +%s) - T_TK0 )) -ge 1150 ] && break; sleep 10; done
+for _ in $(seq 1 90); do [ "$(gcount . "$O/r5-token-rotations.txt")" -ge 3 ] && break; [ $(( $(date +%s) - T_TK0 )) -ge 1150 ] && break; sleep 10; done
 kill "$TKW_PID" 2>/dev/null || true; wait "$TKW_PID" 2>/dev/null || true
 tk_state=$(kc get pod tk-1 -o 'jsonpath=restarts={.status.containerStatuses[0].restartCount} waiting={.status.containerStatuses[0].state.waiting.reason}' 2>/dev/null || true)
 tkv=$(python3 -I - "$O/r5-token-rotations.txt" "$O/r5-restarts.txt" <<'PY'
@@ -1290,7 +1295,7 @@ lp_pv "pvc-$U10" "$LP10"; pvc rk-lp10 local-path Filesystem "pvc-$U10"
 pvc rk-sl rk-hp Filesystem; pvc rk-hc rk-hp Filesystem
 until_true 120 bound rk-sl || true; until_true 120 bound rk-hc || true; until_true 60 bound rk-lp10 || true
 H_SL=$(handle_of rk-sl)
-DPID=$(for p in /proc/[0-9]*; do [ "$(cat "$p/comm" 2>/dev/null)" = hostpathplugin ] && echo "${p#/proc/}"; done | head -n 1)
+DPID=$(for p in /proc/[0-9]*; do [ "$(cat "$p/comm" 2>/dev/null)" = hostpathplugin ] && echo "${p#/proc/}"; done | head -n 1 || true)   # r8: || true (pipefail: the loop's last [ ] test is false)
 STP6=; if [ -n "$DPID" ] && [ -n "$H_SL" ] && command -v strace >/dev/null 2>&1; then
   strace -f -qq -o "$O/r6-strace.txt" -p "$DPID" -P "/csi-data-dir/$H_SL" -e trace=mount \
     -e inject=mount:error=EIO:delay_enter=6000000 & STP6=$!
@@ -1308,7 +1313,7 @@ for _ in $(seq 1 120); do
   { running sl-1 || running sl-2; } && sl_ran=yes
   [ -n "$t_hc3" ] && [ -n "$t_hc4" ] && break; sleep 1
 done
-n6_del=$(grep -c DELAYED "$O/r6-strace.txt" 2>/dev/null || echo 0)
+n6_del=$(gcount DELAYED "$O/r6-strace.txt")
 n6_err=$(drv_raw | tail -n +"$((RAW6 + 1))" | grep -F gRPCCall | grep -F NodePublishVolume | grep -F -- "$H_SL" | grep -c -F '"Error":"rpc error' || true)
 [ -n "$STP6" ] && { kill "$STP6" 2>/dev/null || true; wait "$STP6" 2>/dev/null || true; }
 why="sl-1 + sl-2 on $H_SL: slow failing publishes (6 s then EIO) seen: $sl_slow, delayed mounts $n6_del, failed NodePublishVolume answers $n6_err, either sl pod ran meanwhile: $sl_ran; healthy pods from $T6: hc-3 (adopted local volume) Running after ${t_hc3:-never (>120)} s (want <= 30), hc-4 (other hostpath volume) after ${t_hc4:-never (>120)} s (want <= 60); last sl-1 event: $(events_of sl-1 | tail -n 1 | cut -c1-140)"
@@ -1395,7 +1400,7 @@ for _ in $(seq 1 24); do
   [ "$sv" = 2 ] && [ "${sl:-0}" -ge 1 ] && [ "$f1v" = 2 ] && break; sleep 5
 done
 t_ref=$(( $(date +%s) - T_FPR ))
-n_fpden=$(grep -c "FAILED_PRECONDITION NodePublishVolume pod $U_FP2" "$O/r6-proxy.txt" 2>/dev/null || echo 0)
+n_fpden=$(gcount "FAILED_PRECONDITION NodePublishVolume pod $U_FP2" "$O/r6-proxy.txt")
 fp_unst=$(drv_raw | tail -n +"$((RAWFP + 1))" | grep -F gRPCCall | grep -F NodeUnstageVolume | grep -c -F -- "$H_FP" || true)
 fp2_state="$(phase fp-2), started: $(started fp-2 && echo yes || echo no), last event: $(events_of fp-2 | tail -n 1 | cut -c1-140)"
 why="fp-1 on $H_FP staged + published first; proxy on ${SOCK:-no socket} (pid ${PXP:-none}); fp-2 refused FAILED_PRECONDITION: $fp_den ($n_fpden answers), fp-2 $fp2_state; sib-3 on the same staged volume Running after ${t_sib:-never (>90)} s; ConfigMap v=2 + label after: sib-3 /pj/v=${sv:-none} label seen $sl, fp-1 /pj/v=${f1v:-none} (${t_ref} s); fp-1 restarts $r_fp1 -> $(restarts fp-1); NodeUnstageVolume for the handle meanwhile: $fp_unst"
@@ -1464,6 +1469,11 @@ kc delete pod jr-1 --wait=false >/dev/null 2>&1 || true
 case_line csi_r7_l_loss_stage_secret_absent_info INFO "NOT_COVERED [RC16FC-05-L-loss]: needs the journaled stage lost while the driver keeps its staged record and a stage hold + FAILED_PRECONDITION on A before B is added; not stageable with the unmodified driver (the r6 proxy answers per call, not per staging state)"
 case_line csi_r7_d_journal_absent_info INFO "NOT_COVERED [RC16FC-05-D-journal]: needs B's stage preflight held between removing the global vol_data.json and A's removal + restart; no external hold point"
 case_line csi_r7_d_record_reconcile_info INFO "NOT_COVERED [RC16FC-05-D-record]/[RC16FC-05-D-reconcile]: need a paused owner write (journal trace sink) / a seeded ownerless TearingDown journal with a held preflight; deterministic tests only"
+
+log "[16] r9 P1-1b controls: pod released after its own unpublish, volumesInUse keeps the stage until NodeUnstage; shared volume unstaged after the last user (kind reference in csi-j-kind.sh)"
+p1b_drvlog() { drv_raw; }; p1b_out() { case_line "$@"; }; P1B_NODE=$NODE; P1B_SC=rk-hp; P1B_BUSY=$BUSY
+# shellcheck source=p1b.sh
+. "$HERE/p1b.sh"; p1b_run || true
 
 log "[11] fc06 secret values nowhere RustKube writes (checked last, after every case handled them)"
 kc get events -A -o yaml >"$R/scan-events.yaml" 2>&1 || true

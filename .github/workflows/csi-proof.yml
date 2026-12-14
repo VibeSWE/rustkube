@@ -18,7 +18,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        side: [neg, pos]
+        side: [neg, pos, rc16]   # r9: rc16 bytes built separately for the updown leg (NEG is no longer rc16)
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -160,7 +160,7 @@ jobs:
           path: wf
       - uses: actions/download-artifact@v4
         with:
-          name: rk-csi-neg
+          name: rk-csi-rc16
           path: dl16
       - uses: actions/download-artifact@v4
         with:
@@ -171,7 +171,7 @@ jobs:
           set -euo pipefail
           (cd dl16 && sha256sum -c SHA256SUMS); (cd dlh && sha256sum -c SHA256SUMS)
           . wf/.github/csi-proof/params.env
-          [ "$(cut -c1-64 dl16/SHA256SUMS)" = "$NEG_SHA256" ] || { echo "rc16 bytes are not the rc16 manifest sha"; exit 1; }
+          [ "$(cut -c1-64 dl16/SHA256SUMS)" = "$RC16_SHA256" ] || { echo "rc16 bytes are not the rc16 manifest sha"; exit 1; }
           sudo install -d -m 0755 /opt/rkud/b16 /opt/rkud/bh
           sudo install -m 0755 dl16/rustkube /opt/rkud/b16/; sudo install -m 0755 dlh/rustkube /opt/rkud/bh/
       - name: rc16 -> head -> rc16 journal (root)
@@ -212,7 +212,7 @@ jobs:
           path: out
           retention-days: 14
   verdict:
-    needs: [proof, reboot, updown]
+    needs: [proof, reboot, updown, oracle]
     if: always()
     runs-on: ubuntu-24.04
     steps:
@@ -262,4 +262,25 @@ jobs:
               sel = [r for r in rows if r[0] == t]
               print(f"| {t} | {len(sel)} | {sum(r[1] == 'PASS' for r in sel)} | {sum(r[2] == 'PASS' for r in sel)} |")
           sys.exit(1 if bad or not pos else 0)
+          PY
+      - name: P1-1b values, RustKube vs kind v1.37.3 (information)
+        if: always()
+        run: |
+          set -uo pipefail
+          python3 -I - res <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import sys
+          def load(p):
+              d = {}
+              try:
+                  for l in open(p, errors="replace"):
+                      f = l.rstrip("\n").split(None, 2)
+                      if len(f) == 3 and f[0] == "VAL" and f[1].startswith("p1b_"):
+                          d[f[1]] = f[2]
+              except OSError:
+                  pass
+              return d
+          r = sys.argv[1]; neg, pos, kd = load(r + "/csi-proof-neg/values.txt"), load(r + "/csi-proof-pos/values.txt"), load(r + "/csi-kind-ref/values.txt")
+          print("\n| P1-1b value | neg | pos | kind v1.37.3 | pos == kind |\n|---|---|---|---|---|")
+          for k in sorted(set(neg) | set(pos) | set(kd)):
+              print(f"| {k} | {neg.get(k, '-')} | {pos.get(k, '-')} | {kd.get(k, '-')} | {'yes' if pos.get(k) == kd.get(k) and k in kd else 'NO'} |")
           PY

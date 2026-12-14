@@ -78,5 +78,11 @@ val j_lost_target_next_start "${l1:-held}"
 T2=$(date +%s); docker exec "$N" sh -c "mkdir -p /tmp/jr-evil && echo EVIL >/tmp/jr-evil/j.txt; umount '$TGT' 2>/dev/null || umount -l '$TGT' 2>/dev/null; rmdir '$TGT'; ln -s /tmp/jr-evil '$TGT'" >>"$O/kind.log" 2>&1 || true
 jr_wait_after "$T2" 170 || true; l2=$(jr_after "$T2")
 val j_replaced_target_next_start "${l2:-held}"
+# r9 P1-1b reference (upstream): pod released after its own unpublish, volumesInUse until NodeUnstage, shared volume
+p1b_drvlog() { kc logs -n default csi-hostpathplugin-0 -c hostpath 2>/dev/null || true; }
+p1b_out() { echo "CASE kind_$1 INFO reference $2: ${*:3}" | tee -a "$O/cases.txt"; }
+P1B_NODE=$N; P1B_SC=$SC; P1B_BUSY=$BUSY
+# shellcheck source=p1b.sh
+. "$(cd "$(dirname "$0")" && pwd)/p1b.sh"; p1b_run || true
 echo "CASE kind_j_reference INFO lost bind -> next start '${l1:-held}'; symlinked target -> next start '${l2:-held}' (starts: $(jr_starts | tr '\n' ' '))" | tee -a "$O/cases.txt"
 exit 0
