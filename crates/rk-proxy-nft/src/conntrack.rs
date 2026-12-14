@@ -547,161 +547,6 @@ impl UdpStaleFilter {
     }
 }
 
-/// RC16FC-07-R6: the state-based revalidation of UDP conntrack entries after a
-/// commit (or the first reconcile of an applier): the frontends whose rules
-/// changed between the previously committed model and the current one (every
-/// exact frontend after an adoption, whose predecessor is unknown), judged
-/// against the CURRENT model only.
-///
-/// * An exact `ip:port` frontend ([`Self::revalidate_ip_frontend`]): an entry
-///   to it is stale when its reply source (the translated backend) is not in
-///   the current serving set (empty: the frontend no longer exists or nothing
-///   serves it), or when its ORIGINAL source is outside the current
-///   `loadBalancerSourceRanges` the dataplane enforces for it (empty: any
-///   source). A draining but serving backend keeps its entries (R5-2).
-/// * A NodePort ([`Self::revalidate_node_port`]), matched by family and
-///   destination port only for the backends a possibly-live model served
-///   through it (`candidates`): an entry is stale when its reply source is a
-///   candidate outside the current serving set. Another system's same-port
-///   DNAT (whose backend RustKube never served there) is never judged, so no
-///   address discovery is needed (R6-2).
-/// * A NodePort never judges an entry to a current exact frontend that the
-///   dataplane dispatches ahead of it ([`Self::protect_exact_frontend`]): a
-///   `ClusterIP` never, an external or LoadBalancer IP when it serves the
-///   entry's backend (that frontend translated it). The global reconcile
-///   keeps upstream's fall-through for those IPs ([`UdpStaleFilter`], R4-2).
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-pub struct UdpRevalidation {
-    ip_frontends: BTreeMap<(IpAddr, u16), UdpIpFrontendRule>,
-    /// Keyed `(is_ipv6, node_port)`.
-    node_ports: BTreeMap<(bool, u16), UdpNodePortRule>,
-    /// Current exact frontends no NodePort judges: `None` for a `ClusterIP`
-    /// (never), else the backends it serves.
-    exact_frontends: BTreeMap<(IpAddr, u16), Option<UdpBackends>>,
-}
-
-/// UDP backends `(ip, port)`.
-type UdpBackends = BTreeSet<(IpAddr, u16)>;
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-struct UdpIpFrontendRule {
-    serving: BTreeSet<(IpAddr, u16)>,
-    source_ranges: Vec<IpCidr>,
-}
-
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
-struct UdpNodePortRule {
-    serving: BTreeSet<(IpAddr, u16)>,
-    candidates: BTreeSet<(IpAddr, u16)>,
-}
-
-impl UdpRevalidation {
-    /// Revalidates every entry to `ip:port` against its current `serving`
-    /// set and `source_ranges` (both empty for a frontend that is gone).
-    pub fn revalidate_ip_frontend(
-        &mut self,
-        ip: IpAddr,
-        port: u16,
-        serving: impl IntoIterator<Item = (IpAddr, u16)>,
-        source_ranges: &[IpCidr],
-    ) {
-        self.ip_frontends.insert(
-            (ip, port),
-            UdpIpFrontendRule {
-                serving: serving.into_iter().collect(),
-                source_ranges: source_ranges.to_vec(),
-            },
-        );
-    }
-
-    /// Revalidates the entries to NodePort `port` (family `is_ipv6`) whose
-    /// backend is one of `candidates` against its current `serving` set.
-    pub fn revalidate_node_port(
-        &mut self,
-        is_ipv6: bool,
-        port: u16,
-        serving: impl IntoIterator<Item = (IpAddr, u16)>,
-        candidates: impl IntoIterator<Item = (IpAddr, u16)>,
-    ) {
-        self.node_ports.insert(
-            (is_ipv6, port),
-            UdpNodePortRule {
-                serving: serving.into_iter().collect(),
-                candidates: candidates.into_iter().collect(),
-            },
-        );
-    }
-
-    /// Marks `ip:port` a current exact frontend: no NodePort judges an entry
-    /// to it when it is a `ClusterIP` (`serving` is then ignored), or when it
-    /// serves the entry's backend.
-    pub fn protect_exact_frontend(
-        &mut self,
-        ip: IpAddr,
-        port: u16,
-        cluster_ip: bool,
-        serving: impl IntoIterator<Item = (IpAddr, u16)>,
-    ) {
-        let kept = (!cluster_ip).then(|| serving.into_iter().collect());
-        self.exact_frontends.insert((ip, port), kept);
-    }
-
-    /// Whether NodePort `port` (family `is_ipv6`) is revalidated.
-    #[must_use]
-    pub fn judges_node_port(&self, is_ipv6: bool, port: u16) -> bool {
-        self.node_ports.contains_key(&(is_ipv6, port))
-    }
-
-    /// How many frontends are revalidated.
-    #[must_use]
-    pub fn len(&self) -> usize {
-        self.ip_frontends.len() + self.node_ports.len()
-    }
-
-    /// Whether no frontend is revalidated (nothing can be stale).
-    #[must_use]
-    pub fn is_empty(&self) -> bool {
-        self.ip_frontends.is_empty() && self.node_ports.is_empty()
-    }
-
-    /// Whether any revalidated frontend is of the family (`is_ipv6`).
-    #[must_use]
-    pub fn has_family(&self, is_ipv6: bool) -> bool {
-        self.ip_frontends
-            .keys()
-            .any(|(ip, _)| ip.is_ipv6() == is_ipv6)
-            || self.node_ports.keys().any(|&(v6, _)| v6 == is_ipv6)
-    }
-
-    /// Whether `entry` is a stale UDP flow (see [`UdpRevalidation`]).
-    #[must_use]
-    pub fn is_stale(&self, entry: &CtEntry) -> bool {
-        if entry.orig.proto != Protocol::Udp.number() {
-            return false;
-        }
-        let backend = (entry.reply.src_ip, entry.reply.src_port);
-        let frontend = (entry.orig.dst_ip, entry.orig.dst_port);
-        if let Some(rule) = self.ip_frontends.get(&frontend) {
-            let source_allowed = rule.source_ranges.is_empty()
-                || rule
-                    .source_ranges
-                    .iter()
-                    .any(|c| c.contains(entry.orig.src_ip));
-            if !source_allowed || !rule.serving.contains(&backend) {
-                return true;
-            }
-        }
-        match self.exact_frontends.get(&frontend) {
-            Some(None) => return false,
-            Some(Some(serving)) if serving.contains(&backend) => return false,
-            _ => {}
-        }
-        self.node_ports
-            .get(&(frontend.0.is_ipv6(), frontend.1))
-            .is_some_and(|np| np.candidates.contains(&backend) && !np.serving.contains(&backend))
-    }
-}
-
 /// Maps `key` to `serving`: the dispatch owner (`is_owner`) always, anyone
 /// else only if no earlier Service claimed it.
 fn claim<K: Ord>(
@@ -746,12 +591,6 @@ pub trait ConntrackCleaner: Send {
     /// Returns the number of conntrack entries evicted.
     fn reconcile_udp(&mut self, filter: &UdpStaleFilter) -> Result<usize, NftError>;
 
-    /// RC16FC-07-R6: deletes every live UDP entry `scope` finds stale
-    /// ([`UdpRevalidation::is_stale`]): one dump per family it covers.
-    ///
-    /// Returns the number of conntrack entries evicted.
-    fn revalidate_udp(&mut self, scope: &UdpRevalidation) -> Result<usize, NftError>;
-
     /// RC16FC-07-R9: the least time between two cleanups
     /// ([`UDP_RECONCILE_MIN_INTERVAL`] by default).
     fn min_reconcile_interval(&self) -> Duration {
@@ -766,17 +605,12 @@ pub trait ConntrackCleaner: Send {
 
 #[derive(Debug, Default)]
 struct FakeConntrackInner {
-    /// Live entries [`ConntrackCleaner::reconcile_udp`] and
-    /// [`ConntrackCleaner::revalidate_udp`] scan.
+    /// Live entries [`ConntrackCleaner::reconcile_udp`] scans.
     entries: Vec<CtEntry>,
     /// Every successful reconcile request, in order.
     reconciles: Vec<UdpStaleFilter>,
     /// Errors the next reconciles return.
     reconcile_errors: VecDeque<NftError>,
-    /// Every successful revalidation request, in order.
-    revalidations: Vec<UdpRevalidation>,
-    /// Errors the next revalidations return.
-    revalidate_errors: VecDeque<NftError>,
     /// [`ConntrackCleaner::min_reconcile_interval`] (zero unless set).
     min_interval: Duration,
     /// How far [`ConntrackCleaner::now`] runs ahead of the creation time.
@@ -853,25 +687,6 @@ impl FakeConntrackCleaner {
             .clone()
     }
 
-    /// Makes the next [`ConntrackCleaner::revalidate_udp`] call fail with `err`.
-    pub fn inject_revalidate_error(&self, err: NftError) {
-        self.inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .revalidate_errors
-            .push_back(err);
-    }
-
-    /// Every successful [`ConntrackCleaner::revalidate_udp`] request, in order.
-    #[must_use]
-    pub fn revalidations(&self) -> Vec<UdpRevalidation> {
-        self.inner
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .revalidations
-            .clone()
-    }
-
     /// Sets [`ConntrackCleaner::min_reconcile_interval`].
     pub fn set_min_reconcile_interval(&self, interval: Duration) {
         self.inner
@@ -897,18 +712,6 @@ impl ConntrackCleaner for FakeConntrackCleaner {
         guard.entries.retain(|e| !filter.is_stale(e));
         let n = before - guard.entries.len();
         guard.reconciles.push(filter.clone());
-        Ok(n)
-    }
-
-    fn revalidate_udp(&mut self, scope: &UdpRevalidation) -> Result<usize, NftError> {
-        let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some(err) = guard.revalidate_errors.pop_front() {
-            return Err(err);
-        }
-        let before = guard.entries.len();
-        guard.entries.retain(|e| !scope.is_stale(e));
-        let n = before - guard.entries.len();
-        guard.revalidations.push(scope.clone());
         Ok(n)
     }
 
@@ -1117,16 +920,6 @@ impl ConntrackCleaner for NetlinkConntrackCleaner {
         for (family, v6) in [(NFPROTO_IPV4, false), (NFPROTO_IPV6, true)] {
             if filter.has_family(v6) {
                 evicted += self.evict_matching(family, |e| filter.is_stale(e))?;
-            }
-        }
-        Ok(evicted)
-    }
-
-    fn revalidate_udp(&mut self, scope: &UdpRevalidation) -> Result<usize, NftError> {
-        let mut evicted = 0usize;
-        for (family, v6) in [(NFPROTO_IPV4, false), (NFPROTO_IPV6, true)] {
-            if scope.has_family(v6) {
-                evicted += self.evict_matching(family, |e| scope.is_stale(e))?;
             }
         }
         Ok(evicted)

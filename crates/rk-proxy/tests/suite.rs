@@ -2051,7 +2051,6 @@ async fn r4_p1_3_p1_5_p1_8_udp_conntrack_failure_advances_nft_baseline_when_endp
         )
     };
     cleaner.inject_reconcile_error(fail());
-    cleaner.inject_revalidate_error(fail());
     let eps_a = make_udp_eps("3", &["10.244.1.10"]);
     assert!(
         eps_watch_tx.push_event(ClientWatchEvent::Modified(encode_raw(
@@ -2922,17 +2921,13 @@ async fn p1_1_post_commit_cleanup_error_still_syncs_bpf_before_propagating() {
     use rk_proxy_ebpf::{
         BackendVal, BpfPod, EbpfConfig, HybridDataplane, InMemoryBpfMaps, MapKind, NetnsScope,
     };
-    use rk_proxy_nft::{ConntrackCleaner, NftError, NftErrorKind, UdpRevalidation, UdpStaleFilter};
+    use rk_proxy_nft::{ConntrackCleaner, NftError, NftErrorKind, UdpStaleFilter};
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Fails every UDP cleanup after the initial sync's, with no spacing
     /// between cleanups.
     struct AlwaysFailCleaner(Arc<AtomicUsize>, usize);
     impl ConntrackCleaner for AlwaysFailCleaner {
-        fn revalidate_udp(&mut self, _scope: &UdpRevalidation) -> Result<usize, NftError> {
-            Ok(0)
-        }
-
         fn reconcile_udp(&mut self, _filter: &UdpStaleFilter) -> Result<usize, NftError> {
             self.1 += 1;
             if self.1 == 1 {
@@ -3742,7 +3737,7 @@ fn golden_rules_and_nft_ops_digest() {
             h = fnv1a64(h, format!("{:?}\n", batch.transaction.ops).as_bytes());
         }
         seen_batches = history.len();
-        let cleanups = (cleaner.reconciles().len(), cleaner.revalidations().len());
+        let cleanups = cleaner.reconciles().len();
         h = fnv1a64(h, format!("{cleanups:?}\n").as_bytes());
         prev = next;
     }
