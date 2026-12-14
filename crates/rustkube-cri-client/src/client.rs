@@ -46,6 +46,12 @@ pub const CRI_API_VERSION: &str = "v1";
 /// Largest CRI response accepted (upstream kubelet `maxMsgSize`, 16 MiB).
 pub const MAX_MESSAGE_BYTES: usize = 16 * 1024 * 1024;
 
+/// Longest per-call gRPC deadline sent (~30 years, the kubelet's own grace
+/// cap): tonic's `grpc-timeout` encoder panics above 99,999,999 hours, and a
+/// `StopContainer` / `ExecSync` deadline grows with a user-set grace (F-332).
+pub const MAX_GRPC_TIMEOUT: Duration = Duration::from_secs(30 * 365 * 86_400);
+const _: () = assert!(MAX_GRPC_TIMEOUT.as_secs() < 99_999_999 * 3600);
+
 /// Per-call deadlines.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct CriTimeouts {
@@ -187,7 +193,9 @@ impl CriClient {
                 )
             })?;
             let mut request = tonic::Request::new(req);
-            request.set_timeout(deadline);
+            // F-332: tonic's `grpc-timeout` encoder panics above 99,999,999
+            // hours; a user-set grace may be that long.
+            request.set_timeout(deadline.min(MAX_GRPC_TIMEOUT));
             grpc.unary(
                 request,
                 PathAndQuery::from_static(method),
