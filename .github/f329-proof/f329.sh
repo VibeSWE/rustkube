@@ -293,7 +293,7 @@ else
   prc=0; "$B/rustkube" migrate import-snapshot "$PFU_SNAP" --precheck -o json >"$O/pfu-precheck.json" 2>"$O/pfu-precheck.err" || prc=$?
   PJ=$(lastjson "$O/pfu-precheck.json"); [ "$PJ" != "{}" ] || PJ=$(lastjson "$O/pfu-precheck.err")
   src=0; "$B/rustkube" migrate import-snapshot "$PFU_SNAP" --data-dir "$W/pfu-data" --skip-rejects -o json >"$O/pfu-skip-rejects.json" 2>&1 || src=$?
-  written=$(find "$W/pfu-data" -mindepth 1 2>/dev/null | head -n 3 | tr '\n' ' ')
+  written=$(find "$W/pfu-data" -mindepth 1 2>/dev/null | head -n 3 | tr '\n' ' ' || true)
   pv=$(python3 -I -c 'import json, sys
 r = json.loads(sys.argv[1]).get("rejects") or []
 c = [x for x in r if "customresourcedefinitions/" in x.get("key", "")]
@@ -306,7 +306,8 @@ print("ok" if ok else "bad", len(c), "; ".join(x["key"].rsplit("/", 1)[-1] + " m
 fi
 
 log "[6] serve on RustKube (server, no agent) and kubectl get"
-printf 'data-dir: %s\nbind-addr: 127.0.0.1:16443\ndisable-agent: true\n' "$RK_DATA" >"$W/rk-config.yaml"
+# K3s defaults: the imported Service ClusterIPs live in 10.43.0.0/16 (RustKube refuses to serve them outside --service-cidr)
+printf 'data-dir: %s\nbind-addr: 127.0.0.1:16443\ndisable-agent: true\nservice-cidr: 10.43.0.0/16\n' "$RK_DATA" >"$W/rk-config.yaml"
 "$B/rustkube" server --config "$W/rk-config.yaml" >"$O/rk.log" 2>&1 & RK_PID=$!
 SEL='\.(k3s\.cattle\.io|helm\.cattle\.io|gateway\.networking\.k8s\.io|f329\.example\.com)$'
 if wait_api "$RK_KC" "RustKube" "$RK_PID"; then
