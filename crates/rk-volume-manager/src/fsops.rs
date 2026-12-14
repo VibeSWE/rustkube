@@ -174,6 +174,7 @@ pub(crate) fn apply_fs_group_to_target(
     target: &Path,
     gid: u32,
     read_only: bool,
+    policy: rk_mount::FsGroupChangePolicy,
 ) -> Result<()> {
     let Some(rel) = paths.relative(target) else {
         return Ok(());
@@ -183,7 +184,7 @@ pub(crate) fn apply_fs_group_to_target(
         &rel.to_string_lossy(),
         OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
     )?;
-    let mut opts = FsGroupOptions::new(gid);
+    let mut opts = FsGroupOptions::new(gid).with_policy(policy);
     opts.read_only = read_only;
     rk_mount::apply_fs_group(&fd, &opts)?;
     Ok(())

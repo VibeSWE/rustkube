@@ -9,6 +9,7 @@ use rk_api_core::{
     ProjectedVolumeSource, SecretVolumeSource, Volume,
 };
 use rk_csi_node::csi::{AccessModeKind, VolumeCapability};
+pub use rk_mount::FsGroupChangePolicy;
 use rk_projected::{EmptyDirMedium, HostPathType, Payload};
 
 use crate::error::{Error, ErrorKind, Result};
@@ -188,7 +189,10 @@ pub enum NodeExpansion {
 /// `publish_secrets`, `access_mode`, `mount_flags`, ...) of one pod never
 /// overwrite another pod's, while the single global stage of the
 /// `(driver, volume_handle)` uses the latest spec.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+///
+/// `Debug` never prints the values of `stage_secrets` / `publish_secrets`
+/// (only their keys), so a spec can be formatted into errors or logs.
+#[derive(Clone, Default, PartialEq, Eq)]
 pub struct CsiVolumeSpec {
     /// Driver name.
     pub driver: String,
@@ -218,6 +222,39 @@ pub struct CsiVolumeSpec {
     pub ephemeral: bool,
     /// `CSIDriver.spec.fsGroupPolicy`.
     pub fs_group_policy: FsGroupPolicy,
+}
+
+/// Secret keys only: CSI node secrets are credentials and their values
+/// never reach a `Debug` rendering.
+struct SecretKeys<'a>(&'a BTreeMap<String, String>);
+
+impl fmt::Debug for SecretKeys<'_> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_map()
+            .entries(self.0.keys().map(|k| (k, "<redacted>")))
+            .finish()
+    }
+}
+
+impl fmt::Debug for CsiVolumeSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CsiVolumeSpec")
+            .field("driver", &self.driver)
+            .field("volume_handle", &self.volume_handle)
+            .field("pv_name", &self.pv_name)
+            .field("read_only", &self.read_only)
+            .field("fs_type", &self.fs_type)
+            .field("mount_flags", &self.mount_flags)
+            .field("block", &self.block)
+            .field("access_mode", &self.access_mode)
+            .field("volume_attributes", &self.volume_attributes)
+            .field("publish_context", &self.publish_context)
+            .field("stage_secrets", &SecretKeys(&self.stage_secrets))
+            .field("publish_secrets", &SecretKeys(&self.publish_secrets))
+            .field("ephemeral", &self.ephemeral)
+            .field("fs_group_policy", &self.fs_group_policy)
+            .finish()
+    }
 }
 
 impl CsiVolumeSpec {
@@ -435,6 +472,9 @@ pub struct PodVolumes {
     pub name: String,
     /// `securityContext.fsGroup`.
     pub fs_group: Option<u32>,
+    /// `securityContext.fsGroupChangePolicy` for the ownership change the
+    /// kubelet applies itself (upstream `SetVolumeOwnership`).
+    pub fs_group_change_policy: FsGroupChangePolicy,
     /// Volumes.
     pub volumes: Vec<PodVolume>,
 }
@@ -448,6 +488,7 @@ impl PodVolumes {
             namespace: namespace.to_owned(),
             name: name.to_owned(),
             fs_group: None,
+            fs_group_change_policy: FsGroupChangePolicy::Always,
             volumes: Vec::new(),
         }
     }
@@ -678,6 +719,24 @@ mod tests {
         assert_eq!(ro.local_fs_group(Some(7), false), None, "readonly skipped");
         let block = CsiVolumeSpec { block: true, ..rwo };
         assert_eq!(block.local_fs_group(Some(7), false), None);
+    }
+
+    #[test]
+    fn csi_spec_debug_never_prints_node_secret_values() {
+        let spec = CsiVolumeSpec {
+            stage_secrets: BTreeMap::from([("password".into(), "stage-value-1".into())]),
+            publish_secrets: BTreeMap::from([("token".into(), "publish-value-2".into())]),
+            ..CsiVolumeSpec::default()
+        };
+        let shown = format!("{spec:?}");
+        assert!(
+            shown.contains("password") && shown.contains("token"),
+            "{shown}"
+        );
+        assert!(
+            !shown.contains("stage-value-1") && !shown.contains("publish-value-2"),
+            "{shown}"
+        );
     }
 
     #[test]
