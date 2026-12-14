@@ -20,15 +20,74 @@
 //! 4. a storable policy whose warnings would render to megabytes is
 //!    observed by the new term with a visibly incomplete result (one fenced
 //!    status write, no retried oversized write), and a later edit
-//!    reconciles (RC16FB-03-F).
+//!    reconciles (RC16FB-03-F);
+//! 5. a policy whose message passes the controller's rendering limit is
+//!    observed with `{}` by the first term and not rewritten by the new
+//!    one, which observes its edit with the incomplete warning; a policy
+//!    stored at the object limit is written by neither term (bounded
+//!    refused attempts) until an edit shrinks it (RC16FB-03-F).
 
 use super::ha_coredns::{boot, hand_over, leading};
 use super::*;
+use crate::AuditSink;
 use crate::rc17_csr_vap::{
-    Api, CONFUSED_WARNING, check_authenticates, check_client_cert, check_incomplete,
-    create_policy_for, create_policy_with, create_widget_crd, heavy_validations, issue_client_cert,
-    observed, set_expression, status_writes, type_checking,
+    Api, CONFUSED_WARNING, LARGE_MESSAGE_BYTES, OUTPUT_WARNING, check_authenticates,
+    check_client_cert, check_incomplete, create_largest_policy, create_policy_for,
+    create_policy_with, create_widget_crd, heavy_validations, issue_client_cert, large_message,
+    observed, refused_status_writes, set_expression, set_validations, status_writes, type_checking,
 };
+
+const VAPS: &str = "/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicies";
+
+/// RC16FB-03-F before the handover: a policy whose message passes the
+/// rendering limit is observed with `{}` by the first term; one stored at
+/// the object limit is never written. Returns the first policy's
+/// `resourceVersion`.
+async fn large_policies_before_takeover(api: &Api, first: &Api) -> Value {
+    create_policy_with(
+        api,
+        "rc17-ha-large",
+        ("apps", "v1", "deployments"),
+        large_message("true", LARGE_MESSAGE_BYTES),
+    )
+    .await;
+    let v = observed(first, "rc17-ha-large", 1).await;
+    assert_eq!(v["status"]["typeChecking"], type_checking(&[]), "{v}");
+    create_largest_policy(api, "rc17-ha-full").await;
+    v["metadata"]["resourceVersion"].clone()
+}
+
+/// RC16FB-03-F after the handover, the new holder's `api` and `audit`: the
+/// large policy is not rewritten; its edit is observed by the new term with
+/// the incomplete warning; the full policy is never written (bounded
+/// refused attempts) until an edit shrinks it.
+async fn large_policies_after_takeover(api: &Api, audit: &AuditSink, large_rv: &Value) {
+    let (_, v) = api.get(&format!("{VAPS}/rc17-ha-large")).await;
+    assert_eq!(&v["metadata"]["resourceVersion"], large_rv, "{v}");
+    assert_eq!(status_writes(audit, "rc17-ha-large"), 0);
+    let (_, v) = api.get(&format!("{VAPS}/rc17-ha-full")).await;
+    assert!(v["status"]["observedGeneration"].is_null(), "{v}");
+    assert_eq!(status_writes(audit, "rc17-ha-full"), 0);
+    let refused = refused_status_writes(audit, "rc17-ha-full");
+    assert!((1..=4).contains(&refused), "{refused} refused writes");
+
+    let generation = set_validations(
+        api,
+        "rc17-ha-large",
+        large_message("object.spec.replicas > '1'", LARGE_MESSAGE_BYTES),
+    )
+    .await;
+    let v = observed(api, "rc17-ha-large", generation).await;
+    assert_eq!(
+        v["status"]["typeChecking"],
+        type_checking(&[("spec.validations[0].expression", OUTPUT_WARNING)]),
+        "{v}"
+    );
+    assert_eq!(status_writes(audit, "rc17-ha-large"), 1);
+    let generation = set_validations(api, "rc17-ha-full", large_message("true", 10)).await;
+    let v = observed(api, "rc17-ha-full", generation).await;
+    assert_eq!(v["status"]["typeChecking"], type_checking(&[]), "{v}");
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn ha_leader_term_signs_client_csrs_and_observes_vap_generations_across_takeover() {
@@ -80,6 +139,8 @@ async fn ha_leader_term_signs_client_csrs_and_observes_vap_generations_across_ta
     create_widget_crd(&api(follower)).await;
     let widgets_before = status_writes(hs[follower].audit(), "rc17-ha-widgets");
     let before = status_writes(hs[follower].audit(), "rc17-ha-policy");
+    // 5 (first half). Policies at and past the size limits.
+    let large_rv = large_policies_before_takeover(&api(follower), &api(first)).await;
 
     // Controller Lease moves; the new term observes the next generation.
     hand_over(&hs, follower).await;
@@ -134,6 +195,10 @@ async fn ha_leader_term_signs_client_csrs_and_observes_vap_generations_across_ta
     let v = observed(&api(follower), "rc17-ha-heavy", 2).await;
     assert_eq!(v["status"]["typeChecking"], type_checking(&[]), "{v}");
     assert_eq!(status_writes(hs[follower].audit(), "rc17-ha-heavy"), 2);
+
+    // 5 (second half). The new term rewrites neither large policy, then
+    // observes their edits.
+    large_policies_after_takeover(&api(follower), hs[follower].audit(), &large_rv).await;
 
     for h in hs {
         h.shutdown().await.unwrap();
