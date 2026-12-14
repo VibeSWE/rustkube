@@ -351,6 +351,15 @@ fn export_static_skip(key: &str) -> Option<&'static str> {
 /// backend, e.g. a metrics-server takeover of an `onstart` name) is user
 /// data the target cannot reconstruct, so it is exported.
 fn server_managed_api_service(a: &APIService) -> Option<&'static str> {
+    is_server_managed_api_service(a)
+        .then_some("server-managed local APIService (automanaged; re-registered by K3s)")
+}
+
+/// The predicate of [`server_managed_api_service`], shared with the import
+/// direction (RC16FA-06): only an automanaged (`onstart` / `true`) local
+/// registration named `<version>.<group>` of its own spec is re-created by
+/// the target; every other `APIService` is user data.
+pub(crate) fn is_server_managed_api_service(a: &APIService) -> bool {
     let managed = a
         .metadata
         .labels
@@ -359,12 +368,7 @@ fn server_managed_api_service(a: &APIService) -> Option<&'static str> {
         .map(String::as_str);
     let local = a.spec.service.is_none();
     let own_name = a.metadata.name == format!("{}.{}", a.spec.version, a.spec.group);
-    match managed {
-        Some(AUTOMANAGED_ON_START | AUTOMANAGED_TRUE) if local && own_name => {
-            Some("server-managed local APIService (automanaged; re-registered by K3s)")
-        }
-        _ => None,
-    }
+    matches!(managed, Some(AUTOMANAGED_ON_START | AUTOMANAGED_TRUE)) && local && own_name
 }
 
 struct ExportPlanner<'p> {

@@ -61,8 +61,9 @@ usage: rustkube migrate import-snapshot <SOURCE> [--data-dir DIR] [flags]
   validated (built-ins with the API server's storage codecs, custom resources against
   their CRD's structural schema). uids, labels, specs and statuses are preserved;
   revisions keep their order (resourceVersion = 1000000000000 + source revision).
-  Events, lease-bound keys, allocator state, server-owned default/kubernetes and
-  unserved built-in resources are skipped (listed); DRA (resource.k8s.io) objects
+  Events, lease-bound keys, allocator state, server-owned default/kubernetes,
+  server-managed local APIServices and unserved built-in resources are skipped
+  (listed; remote APIServices are imported); DRA (resource.k8s.io) objects
   are not yet supported by import and fail closed as mandatory rejects (exit 6).
 
       --data-dir DIR            target data dir: absent or empty unless --force
