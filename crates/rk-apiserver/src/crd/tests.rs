@@ -2077,3 +2077,46 @@ fn f320_r4_refresh_reuses_a_compilation_only_for_the_same_spec_bytes() {
         default_of(&a)
     );
 }
+
+/// F-320 audit2 R5-5: a refusal report names each field and a fixed reason,
+/// never the bad value or the detail (here an uncompilable CEL rule holding
+/// a sentinel), and is bounded.
+#[test]
+fn f320_r6_refusal_diagnostic_is_bounded_and_value_free() {
+    use rk_api_meta::validation::{BadValue, ErrorList, FieldError, FieldErrorType, FieldPath};
+    let sentinel = "rk-sentinel-5f3c9";
+    let mut errs = ErrorList::new();
+    errs.push(FieldError::new(
+        FieldErrorType::Invalid,
+        &FieldPath::new("spec.versions[0].schema.openAPIV3Schema.properties.spec.x-kubernetes-validations[0].rule"),
+        BadValue::Str(format!("self.x == '{sentinel}' &&")),
+        format!("compilation failed: ERROR: <input>:1:22: Syntax error | self.x == '{sentinel}' &&"),
+    ));
+    errs.push(FieldError::new(
+        FieldErrorType::Invalid,
+        &FieldPath::new(
+            "spec.versions[0].schema.openAPIV3Schema.properties.spec.properties.p.allOf[0]",
+        ),
+        BadValue::Omitted,
+        format!("structural schema violation: the int-or-string allOf[0] pair wrapper {sentinel}"),
+    ));
+    for i in 0..7 {
+        errs.push(FieldError::new(
+            FieldErrorType::Forbidden,
+            &FieldPath::new(&format!("spec.f{i}")),
+            BadValue::Str(sentinel.to_owned()),
+            sentinel,
+        ));
+    }
+    let d = super::bounded_diagnostic(&errs);
+    assert!(!d.contains(sentinel), "{d}");
+    assert!(
+        d.starts_with(
+            "spec.versions[0].schema.openAPIV3Schema.properties.spec.x-kubernetes-validations[0].rule: \
+             Invalid value; spec.versions[0].schema.openAPIV3Schema.properties.spec.properties.p.allOf[0]: \
+             Invalid value (structural schema violation); spec.f0: Forbidden"
+        ),
+        "{d}"
+    );
+    assert!(d.ends_with("; and 4 more"), "{d}");
+}
