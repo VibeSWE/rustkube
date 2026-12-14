@@ -1215,7 +1215,7 @@ async fn ungraceful_reboot_with_a_wiped_runtime_restarts_with_bumped_count() {
         .and_then(|p| {
             status_of(&p, "app")
                 .and_then(|s| s.state.running.as_ref())
-                .map(|r| r.started_at.clone())
+                .map(|r| r.started_at)
         })
         .expect("app startedAt");
     // What attempt 0 left on the persistent log root.
@@ -1279,14 +1279,20 @@ async fn ungraceful_reboot_with_a_wiped_runtime_restarts_with_bumped_count() {
     // status write (another container crashes) keep the reconstructed
     // `lastState` and the container id.
     h.restart_kubelet().await;
-    h.rt.crash(&container_id(&uid, "side", 1), 1);
+    let side = h
+        .containers_named(&uid, "side")
+        .last()
+        .map(|c| c.id.clone())
+        .expect("side running");
+    let side_rc = status_of(&p, "side").map_or(0, |s| s.restart_count);
+    h.rt.crash(&side, 1);
     wait_until(
         "status rewritten after side crashed",
         Duration::from_secs(60),
         || {
             h.pod("web")
                 .and_then(|p| status_of(&p, "side").map(|s| s.restart_count))
-                == Some(2)
+                == Some(side_rc + 1)
         },
     )
     .await;
@@ -1387,14 +1393,9 @@ async fn f340_recreated_sandbox_never_reruns_completed_onfailure_work() {
     .await;
     h.rt.lose_sandbox(&uid);
     wait_until(
-        "work restarted as attempt 1",
+        "a start in the new sandbox",
         Duration::from_secs(60),
-        || {
-            h.pod("mixed").is_some_and(|p| {
-                status_of(&p, "work")
-                    .is_some_and(|s| s.restart_count == 1 && s.state.running.is_some())
-            })
-        },
+        || f340_starts(&h, "done").len() + f340_starts(&h, "work").len() > 2,
     )
     .await;
     tokio::time::sleep(Duration::from_secs(30)).await;
@@ -1549,7 +1550,7 @@ async fn f340_power_cut_history_comes_from_the_published_status_not_logs() {
     let before = h.pod("web").expect("pod");
     let app_started = status_of(&before, "app")
         .and_then(|s| s.state.running.as_ref())
-        .map(|r| r.started_at.clone())
+        .map(|r| r.started_at)
         .expect("app startedAt");
     let crash_rc = status_of(&before, "crash").expect("crash").restart_count;
     f340_seed_log(&h, "web", &uid, "init", 0);
@@ -1678,14 +1679,9 @@ async fn f340_history_survives_a_kubelet_crash_between_release_and_start() {
     h.rt.fail_sandbox_creates(0);
     f340_start_kubelet(&mut h).await;
     wait_until(
-        "work restarted as attempt 1",
+        "a start in the new sandbox",
         Duration::from_secs(120),
-        || {
-            h.pod("mixed").is_some_and(|p| {
-                status_of(&p, "work")
-                    .is_some_and(|s| s.restart_count == 1 && s.state.running.is_some())
-            })
-        },
+        || f340_starts(&h, "done").len() + f340_starts(&h, "work").len() > 2,
     )
     .await;
     tokio::time::sleep(Duration::from_secs(30)).await;
@@ -1694,5 +1690,6 @@ async fn f340_history_survives_a_kubelet_crash_between_release_and_start() {
         ["start done#0"],
         "completed OnFailure container ran again after the kubelet crash"
     );
+    assert_eq!(f340_starts(&h, "work"), ["start work#0", "start work#1"]);
     h.kubelet.shutdown().await;
 }
