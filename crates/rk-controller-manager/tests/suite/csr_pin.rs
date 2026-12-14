@@ -10,8 +10,9 @@ use rk_api_meta::Time;
 use rk_authn::csr::usages;
 use rk_authn::{
     CaBootstrapConfig, ClusterCa, EXTRA_CLIENT_CERT_PUBKEY_SHA256, EXTRA_CLIENT_CERT_SHA256,
-    KeyUsageBits, LeafCertSpec, SIGNER_KUBE_APISERVER_CLIENT_KUBELET, SystemClock, decode_pem_all,
-    generate_node_client_csr, parse_certificate, public_key_sha256_hex, sha256_hex,
+    FixedClock, KeyUsageBits, LeafCertSpec, SIGNER_KUBE_APISERVER_CLIENT,
+    SIGNER_KUBE_APISERVER_CLIENT_KUBELET, SystemClock, decode_pem_all, generate_node_client_csr,
+    parse_certificate, public_key_sha256_hex, sha256_hex,
 };
 use rk_client_api::{
     ClientError, CollectionRef, ContentFormat, CreateOptions, DeleteCollectionOptions,
@@ -1635,15 +1636,25 @@ async fn fetch_csr(server: &FakeServer, name: &str) -> CertificateSigningRequest
 /// `kubectl certificate approve <name>`: an `Approved` condition through
 /// the `approval` subresource.
 async fn operator_approve(server: &FakeServer, name: &str, now: i64) {
+    operator_decide(server, name, "Approved", now).await;
+}
+
+/// `kubectl certificate approve|deny <name>`: a `decision` (`Approved` or
+/// `Denied`) condition through the `approval` subresource.
+async fn operator_decide(server: &FakeServer, name: &str, decision: &str, now: i64) {
     let mut csr = Kube(fetch_csr(server, name).await);
     csr.0
         .status
         .conditions
         .push(CertificateSigningRequestCondition {
-            type_: "Approved".to_owned(),
+            type_: decision.to_owned(),
             status: "True".to_owned(),
-            reason: "KubectlApprove".to_owned(),
-            message: "This CSR was approved by kubectl certificate approve.".to_owned(),
+            reason: if decision == "Approved" {
+                "KubectlApprove".to_owned()
+            } else {
+                "KubectlDeny".to_owned()
+            },
+            message: format!("This CSR was {decision} by kubectl certificate approve|deny."),
             last_update_time: Time::from_unix_seconds(now),
             last_transition_time: Time::from_unix_seconds(now),
         });
@@ -1736,4 +1747,117 @@ async fn serving_requests_stay_pending_until_an_operator_approves_them() {
         failed.status
     );
     assert!(failed.status.certificate.is_none(), "never signed");
+}
+
+/// Creates `name`: an ordinary `kubernetes.io/kube-apiserver-client`
+/// request for `CN=user`, submitted by an administrator.
+async fn submit_client_request(server: &FakeServer, name: &str, user: &str) {
+    let g = rk_authn::generate_csr(user, &[]).unwrap();
+    let mut csr = CertificateSigningRequest::default();
+    csr.metadata.name = name.to_owned();
+    csr.spec = CertificateSigningRequestSpec {
+        request: Some(g.csr_pem.into_bytes()),
+        signer_name: SIGNER_KUBE_APISERVER_CLIENT.to_owned(),
+        usages: vec![
+            usages::DIGITAL_SIGNATURE.to_owned(),
+            usages::CLIENT_AUTH.to_owned(),
+        ],
+        username: "admin".to_owned(),
+        groups: vec!["system:authenticated".to_owned()],
+        expiration_seconds: Some(3600),
+        ..CertificateSigningRequestSpec::default()
+    };
+    server
+        .create_typed(
+            &RequestContext::default(),
+            &Kube(csr),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+}
+
+/// RC16FB-01-D: a signing error that is not the request's fault (the CA is
+/// not yet valid at the controller's clock) leaves an approved
+/// `kube-apiserver-client` request untouched and NOT done (the controller's
+/// pending queue retries it, upstream requeues), and the next attempt with
+/// a working CA issues it. RC16FB-01-E: an operator-denied request is never
+/// signed, also through later successful reconciliations.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rc17_client_signer_retries_transient_errors_and_never_signs_denied() {
+    let server = FakeServer::new();
+    let ctx = RequestContext::default();
+    let cfg = CsrControllerConfig::default();
+    let now = unix_now();
+    let not_yet_valid =
+        ClusterCa::generate(&CaBootstrapConfig::default(), &FixedClock::new(now + 7200)).unwrap();
+    let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+    submit_client_request(&server, "c-ok", "rc17-alice").await;
+    submit_client_request(&server, "c-denied", "rc17-mallory").await;
+    operator_decide(&server, "c-denied", "Denied", now).await;
+
+    // Never auto-approved.
+    assert!(Box::pin(reconcile_csr_at(&server, &ctx, &ca, &cfg, "c-ok", now)).await);
+    let pending = fetch_csr(&server, "c-ok").await;
+    assert!(pending.status.conditions.is_empty(), "{:?}", pending.status);
+    assert!(pending.status.certificate.is_none());
+
+    operator_approve(&server, "c-ok", now).await;
+    assert!(
+        !Box::pin(reconcile_csr_at(
+            &server,
+            &ctx,
+            &not_yet_valid,
+            &cfg,
+            "c-ok",
+            now
+        ))
+        .await,
+        "a transient signing error must leave the request queued for a retry"
+    );
+    let retried = fetch_csr(&server, "c-ok").await;
+    assert!(
+        retried
+            .status
+            .conditions
+            .iter()
+            .all(|c| c.type_ != "Failed"),
+        "a transient signing error must not store a terminal Failed: {:?}",
+        retried.status
+    );
+    assert!(retried.status.certificate.is_none());
+
+    assert!(Box::pin(reconcile_csr_at(&server, &ctx, &ca, &cfg, "c-ok", now)).await);
+    let issued = fetch_csr(&server, "c-ok").await;
+    assert!(
+        issued.status.conditions.iter().all(|c| c.type_ != "Failed"),
+        "{:?}",
+        issued.status
+    );
+    let pem = String::from_utf8(issued.status.certificate.expect("issued on retry")).unwrap();
+    let leaf = parse_certificate(&decode_pem_all(&pem, "CERTIFICATE").unwrap().remove(0)).unwrap();
+    assert_eq!(leaf.subject_cn.as_deref(), Some("rc17-alice"));
+
+    for signer_ca in [&not_yet_valid, &ca, &ca] {
+        assert!(
+            Box::pin(reconcile_csr_at(
+                &server, &ctx, signer_ca, &cfg, "c-denied", now
+            ))
+            .await
+        );
+        let denied = fetch_csr(&server, "c-denied").await;
+        assert!(
+            denied.status.certificate.is_none(),
+            "a denied request is never signed"
+        );
+        assert_eq!(
+            denied
+                .status
+                .conditions
+                .iter()
+                .map(|c| c.type_.as_str())
+                .collect::<Vec<_>>(),
+            vec!["Denied"]
+        );
+    }
 }

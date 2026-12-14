@@ -3237,6 +3237,193 @@ mod tests {
         assert_eq!(sign_request(&ca, &other, &cfg), SignOutcome::NotOurs);
     }
 
+    /// Lifetime (`notAfter - notBefore`, seconds) of an issued certificate.
+    fn issued_lifetime(out: &SignOutcome) -> Option<i64> {
+        let SignOutcome::Issued { pem, .. } = out else {
+            return None;
+        };
+        let der = rk_authn::decode_pem_all(pem, "CERTIFICATE")
+            .ok()?
+            .into_iter()
+            .next()?;
+        let cert = rk_authn::parse_certificate(&der).ok()?;
+        Some(cert.not_after_unix - cert.not_before_unix)
+    }
+
+    fn client_request(subject_der: &[u8], extensions: &[Vec<u8>]) -> CertificateSigningRequest {
+        let g = rk_authn::generate_csr_with_subject_der(subject_der, extensions).unwrap();
+        let mut c = csr("a", "admin", &[], SIGNER_KUBE_APISERVER_CLIENT);
+        c.spec.request = Some(g.csr_pem.into_bytes());
+        c
+    }
+
+    /// RC16FB-01-A: the client signer's cap is the cluster signing duration
+    /// (upstream `--cluster-signing-duration`, 1 y), whatever cap agent join
+    /// gives kubelets (24 h by default, or `--kubelet-cert-ttl-secs`); the
+    /// kubelet signer keeps its own cap.
+    #[test]
+    fn rc17_fb01a_client_lifetime_ignores_the_kubelet_cap() {
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+        let subject = rk_authn::encode_subject_name(
+            "alice",
+            &["dev".to_owned()],
+            &rk_authn::SubjectAttributes::default(),
+        );
+        let mut c = client_request(&subject, &[]);
+        let year = i64::try_from(DEFAULT_MAX_DURATION.as_secs()).unwrap();
+        for kubelet_cap in [
+            DEFAULT_MAX_DURATION,
+            Duration::from_secs(24 * 3600),
+            Duration::from_secs(7200),
+        ] {
+            let cfg = CsrControllerConfig {
+                max_duration: kubelet_cap,
+                ..CsrControllerConfig::default()
+            };
+            // (expirationSeconds, lifetime): unset = the maximum; >= 8 h
+            // has notAfter backdated by the 5 min notBefore skew.
+            for (requested, want) in [
+                (None, year),
+                (Some(172_800), 172_800),
+                (Some(28_800), 28_800),
+                (Some(28_799), 28_799 + 300),
+                (Some(600), 600 + 300),
+            ] {
+                c.spec.expiration_seconds = requested;
+                assert_eq!(
+                    issued_lifetime(&sign_request(&ca, &c, &cfg)),
+                    Some(want),
+                    "kubelet cap {kubelet_cap:?}, expirationSeconds {requested:?}"
+                );
+            }
+            let mut k = csr(
+                "w1",
+                "system:node:w1",
+                &[NODES_GROUP],
+                SIGNER_KUBE_APISERVER_CLIENT_KUBELET,
+            );
+            k.spec.expiration_seconds = None;
+            assert_eq!(
+                issued_lifetime(&sign_request(&ca, &k, &cfg)),
+                Some(i64::try_from(kubelet_cap.as_secs()).unwrap() + 300),
+                "the kubelet signer keeps its cap"
+            );
+        }
+    }
+
+    /// RC16FB-01-B: like upstream (which checks only the signer and the
+    /// usages), an approved organization-only request is signed.
+    #[test]
+    fn rc17_fb01b_client_signer_signs_a_request_without_common_name() {
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+        let cfg = CsrControllerConfig::default();
+        let subject = rk_authn::encode_subject_name(
+            "",
+            &["team".to_owned()],
+            &rk_authn::SubjectAttributes::default(),
+        );
+        let c = client_request(&subject, &[]);
+        let out = sign_request(&ca, &c, &cfg);
+        assert!(
+            matches!(out, SignOutcome::Issued { .. }),
+            "an organization-only client request is signed: {out:?}"
+        );
+        let pem = match out {
+            SignOutcome::Issued { pem, .. } => Some(pem),
+            _ => None,
+        }
+        .unwrap();
+        let der = rk_authn::decode_pem_all(&pem, "CERTIFICATE")
+            .unwrap()
+            .remove(0);
+        let cert = rk_authn::parse_certificate(&der).unwrap();
+        assert_eq!(cert.subject_cn, None);
+        assert_eq!(cert.subject_orgs, vec!["team".to_owned()]);
+        assert_eq!(cert.subject_der, subject);
+        assert!(cert.has_client_auth_eku() && !cert.is_ca());
+    }
+
+    /// RC16FB-01-C: upstream `authority.Sign` carries the request's
+    /// `pkix.Name` subject and its DNS, e-mail, IP and URI SANs.
+    #[test]
+    fn rc17_fb01c_client_signer_keeps_the_subject_and_every_san() {
+        let ca = ClusterCa::generate(&CaBootstrapConfig::default(), &SystemClock).unwrap();
+        let cfg = CsrControllerConfig::default();
+        let attrs = rk_authn::SubjectAttributes {
+            country: vec!["US".to_owned()],
+            province: vec!["Texas".to_owned()],
+            locality: vec!["Austin".to_owned()],
+            street_address: vec!["1 Main St".to_owned()],
+            postal_code: vec!["78701".to_owned()],
+            organizational_unit: vec!["ops".to_owned(), "sre & on-call".to_owned()],
+            serial_number: Some("42".to_owned()),
+        };
+        let subject = rk_authn::encode_subject_name("alice", &["dev".to_owned()], &attrs);
+        let dns = vec!["alice.example.com".to_owned()];
+        let emails = vec!["alice@example.com".to_owned()];
+        let ips: Vec<std::net::IpAddr> =
+            vec!["10.0.0.7".parse().unwrap(), "fd00::7".parse().unwrap()];
+        let uris = vec!["spiffe://cluster.local/ns/default/sa/alice".to_owned()];
+        let c = client_request(
+            &subject,
+            &[rk_authn::subject_alt_name_extension_all(
+                &dns, &emails, &ips, &uris,
+            )],
+        );
+        let out = sign_request(&ca, &c, &cfg);
+        assert!(
+            matches!(out, SignOutcome::Issued { .. }),
+            "a valid client request is signed: {out:?}"
+        );
+        let pem = match out {
+            SignOutcome::Issued { pem, .. } => Some(pem),
+            _ => None,
+        }
+        .unwrap();
+        let der = rk_authn::decode_pem_all(&pem, "CERTIFICATE")
+            .unwrap()
+            .remove(0);
+        let cert = rk_authn::parse_certificate(&der).unwrap();
+        assert_eq!(cert.subject_cn.as_deref(), Some("alice"));
+        assert_eq!(cert.subject_orgs, vec!["dev".to_owned()]);
+        assert_eq!(
+            rk_authn::parse_name_attributes(&cert.subject_der).unwrap(),
+            attrs
+        );
+        assert_eq!(cert.subject_der, subject, "same Name encoding as requested");
+        assert_eq!(cert.dns_names, dns);
+        assert_eq!(cert.email_addresses, emails);
+        assert_eq!(cert.ip_addresses, ips);
+        assert_eq!(cert.uris, uris);
+        assert!(cert.has_client_auth_eku() && !cert.is_ca());
+    }
+
+    /// RC16FB-01-D: a signing error that is not the request's fault (here
+    /// the CA is not yet valid at the controller's clock) never stores a
+    /// terminal `Failed`; an invalid request still does.
+    #[test]
+    fn rc17_fb01d_transient_signing_error_is_not_terminal() {
+        let cfg = CsrControllerConfig::default();
+        let future = rk_authn::FixedClock::new(unix_now() + 7200);
+        let not_yet_valid = ClusterCa::generate(&CaBootstrapConfig::default(), &future).unwrap();
+        let subject =
+            rk_authn::encode_subject_name("alice", &[], &rk_authn::SubjectAttributes::default());
+        let mut c = client_request(&subject, &[]);
+        let out = sign_request(&not_yet_valid, &c, &cfg);
+        assert!(
+            !matches!(
+                out,
+                SignOutcome::Failed(_) | SignOutcome::Issued { .. } | SignOutcome::NotOurs
+            ),
+            "a transient signing error must be retried, not Failed: {out:?}"
+        );
+        c.spec.usages = vec![usages::SERVER_AUTH.to_owned()];
+        assert_eq!(
+            sign_request(&not_yet_valid, &c, &cfg),
+            SignOutcome::Failed("invalid usage for client certificate: server auth".to_owned())
+        );
+    }
+
     /// RC16FB-01: an approved `kubernetes.io/kube-apiserver-client` request
     /// is signed with the request's subject (upstream `isKubeAPIServerClient`
     /// and `PermissiveSigningPolicy`), never as a CA; invalid usages get
