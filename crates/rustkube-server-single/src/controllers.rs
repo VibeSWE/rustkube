@@ -650,6 +650,103 @@ pub async fn clear_ready_node_not_ready_taint<C: RkClient>(
     false
 }
 
+/// `Ready` condition reason while the server withholds its own kubelet
+/// (F-326 D10).
+pub const REASON_KUBELET_WITHHELD: &str = "KubeletWithheld";
+
+/// F-326 D10: makes the server's own Node unschedulable the way upstream
+/// treats a Node whose kubelet stopped reporting: `Ready=Unknown` (reason
+/// [`REASON_KUBELET_WITHHELD`], message `why`) and the standard
+/// `node.kubernetes.io/unreachable:NoSchedule` taint, written before the
+/// scheduler starts. `spec.unschedulable` (an admin cordon) is never
+/// touched. From then on both health owners keep the taints consistent with
+/// `Ready=Unknown` as for any non-reporting kubelet (NodeLifecycle also
+/// adds `unreachable:NoExecute`; its evictions are graceful deletes that
+/// stay `Terminating` until a kubelet confirms them), and the kubelet's own
+/// `Ready=True`, once it runs, clears both.
+///
+/// `Ok(false)`: no such Node (a Node only appears through its kubelet).
+///
+/// # Errors
+/// A read or write failed (or kept conflicting).
+pub async fn mark_node_kubelet_withheld<C: RkClient>(
+    client: &C,
+    ctx: &RequestContext,
+    node_name: &str,
+    why: &str,
+) -> Result<bool, rk_client_api::ClientError> {
+    let opts = GetOptions::default();
+    let get = || client.get_typed::<NodeObj>(ctx, NamespaceScope::Cluster, node_name, &opts);
+    let mut status_done = false;
+    for _ in 0..5 {
+        let mut node = match get().await {
+            Ok(n) => n,
+            Err(e) if e.is_not_found() => return Ok(false),
+            Err(e) => return Err(e),
+        };
+        if !status_done {
+            let now = rk_api_meta::Time::from_unix_seconds(unix_now());
+            if set_ready_withheld(&mut node.0, why, now) {
+                match client
+                    .update_status(ctx, &Typed(node.0), &UpdateOptions::default())
+                    .await
+                {
+                    Err(e) if e.is_conflict() => continue,
+                    Err(e) => return Err(e),
+                    Ok(_) => {}
+                }
+                status_done = true;
+                continue;
+            }
+            status_done = true;
+        }
+        if !add_no_schedule(&mut node.0, TAINT_UNREACHABLE) {
+            return Ok(true);
+        }
+        match client
+            .update_typed(ctx, &Typed(node.0), &UpdateOptions::default())
+            .await
+        {
+            Err(e) if e.is_conflict() => {}
+            Err(e) => return Err(e),
+            Ok(_) => return Ok(true),
+        }
+    }
+    Err(rk_client_api::ClientError::from_status(
+        rk_api_meta::Status::failure(
+            409,
+            rk_api_meta::status::reason::CONFLICT,
+            format!("node {node_name}: kept conflicting while marking its kubelet withheld"),
+        ),
+    ))
+}
+
+/// Sets `Ready=Unknown` / [`REASON_KUBELET_WITHHELD`]; `true` on change.
+fn set_ready_withheld(node: &mut Node, why: &str, now: rk_api_meta::Time) -> bool {
+    let conds = &mut node.status.conditions;
+    if let Some(c) = conds.iter_mut().find(|c| c.type_ == "Ready") {
+        if c.status == "Unknown" && c.reason == REASON_KUBELET_WITHHELD && c.message == why {
+            return false;
+        }
+        if c.status != "Unknown" {
+            c.last_transition_time = now;
+        }
+        c.status = "Unknown".to_owned();
+        c.reason = REASON_KUBELET_WITHHELD.to_owned();
+        c.message = why.to_owned();
+        return true;
+    }
+    conds.push(rk_api_core::NodeCondition {
+        type_: "Ready".to_owned(),
+        status: "Unknown".to_owned(),
+        reason: REASON_KUBELET_WITHHELD.to_owned(),
+        message: why.to_owned(),
+        last_transition_time: now,
+        ..rk_api_core::NodeCondition::default()
+    });
+    true
+}
+
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
