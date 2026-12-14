@@ -894,7 +894,8 @@ fn without_legacy_agent(
         agent: None,
         ..roles.clone()
     };
-    if role == Role::Agent && !picked.has_agent() {
+    // NEGATIVE CONTROL M5: no rc16 refusal for --role agent.
+    if role == Role::Agent && !picked.has_agent() && role != Role::Agent {
         return Err(format!(
             "nothing to uninstall for the agent role: {} is the rc16 `--join` unit, a joining \
              server's, and no agent is installed. Nothing was changed; remove it with \
@@ -910,7 +911,8 @@ fn without_legacy_agent(
 fn target_legacy_unit(layout: &mut Layout, role: Role) {
     let unit = crate::service::AGENT_UNIT;
     match role {
-        Role::Server => layout.units.push(unit.to_owned()),
+        // NEGATIVE CONTROL M5: --role server leaves the rc16 unit.
+        Role::Server => {}
         Role::Agent => layout.units.retain(|u| u != unit),
         Role::All => {}
     }
