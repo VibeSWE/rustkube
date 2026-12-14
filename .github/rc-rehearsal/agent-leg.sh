@@ -6,6 +6,9 @@
 # ($AGENT_DATA) and a CUSTOM --cni-bin-dir ($AGENT_CNI_BIN, plugins nowhere on the default search path). hostPort pods run
 # on the worker, then `rustkube uninstall --keep-data -o json` runs ON THE WORKER.
 #
+# Real path (a binary whose `install-service --help` lists --token-file): `install-service --agent --server --ca-cert
+# --token-file --node-name --data-dir $AGENT_DATA --no-start`, no drop-ins, the other flags in /etc/rustkube/agent/agent.env.
+# Otherwise (rc16-era binaries) the F-323 workaround below.
 # F-323 workaround (until the install-service --agent fix head exists): the shipped agent unit's ExecStart passes
 # `--join/--token-file`, which `rustkube agent` cannot parse, so a drop-in replaces ONLY ExecStart with
 # `rustkube agent $RUSTKUBE_AGENT_ARGS`. The shipped rt unit hard-codes /var/lib/rustkube-agent for --log-root and
@@ -111,28 +114,65 @@ PY
 echo "$ENVLINE" >"$O/rustkube.env"
 BK=$(grep -n '^--bootstrap-kubeconfig$' "$O/harness-agent-argv.txt" | cut -d: -f1); BK=$(sed -n "$((BK + 1))p" "$O/harness-agent-argv.txt")
 CA=$(grep -n '^--client-ca-file$' "$O/harness-agent-argv.txt" | cut -d: -f1); CA=$(sed -n "$((CA + 1))p" "$O/harness-agent-argv.txt")
-scp -q "${SSHO[@]}" "$O/rustkube.env" rkB:/var/tmp/rustkube.env || die "scp env"
-on rkB "set -e; sudo -n install -d -m 0700 /etc/rustkube; sudo -n install -m 0600 /var/tmp/rustkube.env /etc/rustkube/rustkube.env
-  sudo -n install -m 0600 $BK /etc/rustkube/bootstrap.kubeconfig; sudo -n install -m 0644 $CA /etc/rustkube/ca.crt
-  echo unused-f323-workaround | sudo -n install -m 0600 /dev/stdin /etc/rustkube/join-token
-  sudo -n install -m 0755 $P/rustkube /usr/local/bin/rustkube
-  for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do sudo -n ln -sfn rustkube /usr/local/bin/\$a; done
-  sudo -n /usr/local/bin/rustkube install-service --agent --join https://unused.invalid:6443 --no-start
-  sudo -n install -d /etc/systemd/system/rustkube-agent.service.d /etc/systemd/system/rustkube-agent-rt.service.d
-  printf '%s\n' '[Service]' '# F-323 workaround: the shipped ExecStart passes --join/--token-file, which rustkube agent cannot parse' \
-    'ExecStart=' 'ExecStart=/usr/local/bin/rustkube agent \$RUSTKUBE_AGENT_ARGS' \
-    | sudo -n tee /etc/systemd/system/rustkube-agent.service.d/rk-rehearsal.conf >/dev/null
-  printf '%s\n' '[Service]' '# the shipped rt unit hard-codes /var/lib/rustkube-agent; point it at the custom --data-dir' \
-    'ExecStartPre=' 'ExecStartPre=/bin/mkdir -p -m 0700 /run/rustkube' \
-    'ExecStartPre=/bin/mkdir -p /sys/fs/cgroup/rustkube $AGENT_DATA/logs $AGENT_DATA/kubelet/pods' \
-    'ExecStart=' 'ExecStart=/usr/local/bin/rustkube __anchor --socket rustkube-agent-rt -- /usr/local/bin/rustkube __rt --anchor rustkube-agent-rt --run-dir /run/rustkube --launch /usr/local/bin/rustkube --log-root $AGENT_DATA/logs --volume-root $AGENT_DATA/kubelet/pods --cgroup-parent /sys/fs/cgroup/rustkube' \
-    | sudo -n tee /etc/systemd/system/rustkube-agent-rt.service.d/rk-rehearsal.conf >/dev/null
-  # the node identity moves with the data dir: a bootstrap token may not claim an existing Node (NodeIdentityAlreadyClaimed),
-  # so the custom --data-dir starts as a copy of the harness worker's (its client cert), without its CNI journals
-  sudo -n rm -rf $AGENT_DATA; sudo -n mkdir -p \$(dirname $AGENT_DATA); sudo -n cp -a $WD/agent-data $AGENT_DATA; sudo -n rm -rf $AGENT_DATA/cni
-  sudo -n systemctl daemon-reload; sudo -n systemctl start rustkube-agent-rt.service rustkube-agent.service; echo UNITS_UP" \
-  | grep -q UNITS_UP || die "install agent units"
-echo "NOTE F-323 workaround: drop-ins replace the agent unit's ExecStart (rustkube agent \$RUSTKUBE_AGENT_ARGS) and the rt unit's data-dir paths ($AGENT_DATA); env file = $(sed 's/--bootstrap-kubeconfig [^ ]*/--bootstrap-kubeconfig <file>/' "$O/rustkube.env")" | tee -a "$O/cases.txt"
+# The real install path (F-323/F-324 r2+, a binary whose `install-service --agent` takes --token-file): units written by
+# install-service --agent --server/--ca-cert/--token-file/--node-name/--data-dir, no drop-ins; the remaining agent flags
+# (node ip, kubelet port, pod CIDR, CNI dirs, proxy, DNS) in the agent's own env file /etc/rustkube/agent/agent.env.
+REAL=0; on rkB "sudo -n $P/rustkube install-service --help 2>&1 | grep -q -- --token-file" && REAL=1
+if [ "$REAL" = 1 ]; then
+  ENV2=$(python3 -I - "$O/rustkube.env" <<'PY2'
+import shlex, sys
+line = open(sys.argv[1]).read().strip()
+args = shlex.split(line.split("=", 1)[1])
+drop = {"--bootstrap-kubeconfig", "--client-ca-file", "--data-dir", "--runtime-socket", "--cgroup-parent", "--node-name"}
+out, i = [], 0
+while i < len(args):
+    if args[i] in drop:
+        i += 2
+    else:
+        out.append(args[i]); i += 1
+print('RUSTKUBE_AGENT_ARGS="' + " ".join(out) + '"')
+PY2
+) || die "agent env (real path)"
+  echo "$ENV2" >"$O/agent.env"
+  scp -q "${SSHO[@]}" "$O/agent.env" rkB:/var/tmp/agent.env || die "scp agent env"
+  on rkB "set -e; sudo -n install -m 0755 $P/rustkube /usr/local/bin/rustkube
+    for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do sudo -n ln -sfn rustkube /usr/local/bin/\$a; done
+    t=\$(sudo -n grep -oE '[a-z0-9]{6}\.[a-z0-9]{16}' $BK | head -n 1 || true)
+    if [ -z \"\$t\" ]; then tf=\$(sudo -n awk '/tokenFile:/ {print \$2}' $BK | head -n 1); t=\$(sudo -n cat \"\$tf\"); fi
+    printf '%s\n' \"\$t\" | sudo -n install -m 0600 /dev/stdin /root/rk-join-token
+    srv=\$(sudo -n grep -oE 'server: *https://[^ ]+' $BK | head -n 1 | sed 's/server: *//')
+    sudo -n install -m 0644 $CA /root/rk-cluster-ca.crt
+    # the node identity moves with the data dir (F-326 shake-out, agent leg only): a copy of the harness worker's data
+    sudo -n rm -rf $AGENT_DATA; sudo -n mkdir -p \$(dirname $AGENT_DATA); sudo -n cp -a $WD/agent-data $AGENT_DATA; sudo -n rm -rf $AGENT_DATA/cni
+    sudo -n /usr/local/bin/rustkube install-service --agent --server \"\$srv\" --ca-cert /root/rk-cluster-ca.crt --token-file /root/rk-join-token --node-name $WK --data-dir $AGENT_DATA --no-start
+    sudo -n install -d -m 0755 /etc/rustkube/agent; sudo -n install -m 0600 /var/tmp/agent.env /etc/rustkube/agent/agent.env
+    sudo -n systemctl daemon-reload; sudo -n systemctl start rustkube-agent-rt.service rustkube-agent.service; echo UNITS_UP" >"$O/install-agent-real.log" 2>&1
+  grep -q UNITS_UP "$O/install-agent-real.log" || { cat "$O/install-agent-real.log"; die "install agent units (real path)"; }
+  echo "NOTE agent leg on the REAL install-service --agent path (no drop-ins); custom --data-dir $AGENT_DATA starts as a copy of the harness worker's data (its node identity, F-326 shake-out, agent leg only); agent env: $(sed 's/[a-z0-9]\{6\}\.[a-z0-9]\{16\}/<token>/g' "$O/agent.env")" | tee -a "$O/cases.txt"
+else
+  scp -q "${SSHO[@]}" "$O/rustkube.env" rkB:/var/tmp/rustkube.env || die "scp env"
+  on rkB "set -e; sudo -n install -d -m 0700 /etc/rustkube; sudo -n install -m 0600 /var/tmp/rustkube.env /etc/rustkube/rustkube.env
+    sudo -n install -m 0600 $BK /etc/rustkube/bootstrap.kubeconfig; sudo -n install -m 0644 $CA /etc/rustkube/ca.crt
+    echo unused-f323-workaround | sudo -n install -m 0600 /dev/stdin /etc/rustkube/join-token
+    sudo -n install -m 0755 $P/rustkube /usr/local/bin/rustkube
+    for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do sudo -n ln -sfn rustkube /usr/local/bin/\$a; done
+    sudo -n /usr/local/bin/rustkube install-service --agent --join https://unused.invalid:6443 --no-start
+    sudo -n install -d /etc/systemd/system/rustkube-agent.service.d /etc/systemd/system/rustkube-agent-rt.service.d
+    printf '%s\n' '[Service]' '# F-323 workaround: the shipped ExecStart passes --join/--token-file, which rustkube agent cannot parse' \
+      'ExecStart=' 'ExecStart=/usr/local/bin/rustkube agent \$RUSTKUBE_AGENT_ARGS' \
+      | sudo -n tee /etc/systemd/system/rustkube-agent.service.d/rk-rehearsal.conf >/dev/null
+    printf '%s\n' '[Service]' '# the shipped rt unit hard-codes /var/lib/rustkube-agent; point it at the custom --data-dir' \
+      'ExecStartPre=' 'ExecStartPre=/bin/mkdir -p -m 0700 /run/rustkube' \
+      'ExecStartPre=/bin/mkdir -p /sys/fs/cgroup/rustkube $AGENT_DATA/logs $AGENT_DATA/kubelet/pods' \
+      'ExecStart=' 'ExecStart=/usr/local/bin/rustkube __anchor --socket rustkube-agent-rt -- /usr/local/bin/rustkube __rt --anchor rustkube-agent-rt --run-dir /run/rustkube --launch /usr/local/bin/rustkube --log-root $AGENT_DATA/logs --volume-root $AGENT_DATA/kubelet/pods --cgroup-parent /sys/fs/cgroup/rustkube' \
+      | sudo -n tee /etc/systemd/system/rustkube-agent-rt.service.d/rk-rehearsal.conf >/dev/null
+    # the node identity moves with the data dir: a bootstrap token may not claim an existing Node (NodeIdentityAlreadyClaimed),
+    # so the custom --data-dir starts as a copy of the harness worker's (its client cert), without its CNI journals
+    sudo -n rm -rf $AGENT_DATA; sudo -n mkdir -p \$(dirname $AGENT_DATA); sudo -n cp -a $WD/agent-data $AGENT_DATA; sudo -n rm -rf $AGENT_DATA/cni
+    sudo -n systemctl daemon-reload; sudo -n systemctl start rustkube-agent-rt.service rustkube-agent.service; echo UNITS_UP" \
+    | grep -q UNITS_UP || die "install agent units"
+  echo "NOTE F-323 workaround: drop-ins replace the agent unit's ExecStart (rustkube agent \$RUSTKUBE_AGENT_ARGS) and the rt unit's data-dir paths ($AGENT_DATA); env file = $(sed 's/--bootstrap-kubeconfig [^ ]*/--bootstrap-kubeconfig <file>/' "$O/rustkube.env")" | tee -a "$O/cases.txt"
+fi
 T0=$(date -u +%s)
 ready() { kc get node "$WK" -o jsonpath='{range .status.conditions[?(@.type=="Ready")]}{.status} {.lastHeartbeatTime}{end}' 2>/dev/null \
   | python3 -I -c 'import sys, datetime; s, t = (sys.stdin.read().split() + ["", ""])[:2]
