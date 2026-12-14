@@ -12,7 +12,7 @@ use tokio::sync::mpsc;
 
 use crate::harness::{Harness, config, container, exec_handler, pod, wait_until};
 
-fn with_pre_stop(mut c: v1::Container, cmd: &[&str]) -> v1::Container {
+pub fn with_pre_stop(mut c: v1::Container, cmd: &[&str]) -> v1::Container {
     c.lifecycle = Some(Box::new(v1::Lifecycle {
         pre_stop: Some(Box::new(v1::LifecycleHandler {
             exec: exec_handler(cmd),
@@ -23,7 +23,7 @@ fn with_pre_stop(mut c: v1::Container, cmd: &[&str]) -> v1::Container {
     c
 }
 
-async fn running(h: &Harness, name: &str) {
+pub async fn running(h: &Harness, name: &str) {
     wait_until("running", Duration::from_secs(30), || {
         h.pod(name).is_some_and(|p| p.status.phase == "Running")
     })
@@ -150,12 +150,12 @@ async fn pre_stop_and_full_grace_survive_a_failed_kill_inventory() {
     h.kubelet.shutdown().await;
 }
 
-type Armed = (Harness, String, NodeShutdownHandle, mpsc::Sender<bool>);
+pub type Armed = (Harness, String, NodeShutdownHandle, mpsc::Sender<bool>);
 
 /// A kubelet with graceful node shutdown armed (30 s, 10 s for critical
 /// pods: regular pods get a 20 s group grace), running `web` (one `app`
 /// container ignoring `SIGTERM` whose `preStop` takes 1 s) with `grace`.
-async fn shutdown_armed_web(grace: i64) -> Armed {
+pub async fn shutdown_armed_web(grace: i64) -> Armed {
     let mut p = pod(
         "web",
         vec![with_pre_stop(container("app"), &["/bin/drain"])],
@@ -164,19 +164,39 @@ async fn shutdown_armed_web(grace: i64) -> Armed {
     shutdown_armed(&p, &[("app", 1)]).await
 }
 
+/// `SIGTERM` ignored, every exec taking `secs`.
+pub fn draining(secs: u64) -> ContainerScript {
+    ContainerScript::default()
+        .ignoring_sigterm()
+        .with_exec(move |_| (Duration::from_secs(secs), 0, String::new()))
+}
+
 /// [`shutdown_armed_web`] for pod `p` (named `web`), each `(container,
-/// seconds)` of `hooks` ignoring `SIGTERM` with every exec taking that long.
-async fn shutdown_armed(p: &v1::Pod, hooks: &[(&str, u64)]) -> Armed {
+/// seconds)` of `hooks` scripted with [`draining`].
+pub async fn shutdown_armed(p: &v1::Pod, hooks: &[(&str, u64)]) -> Armed {
+    let scripts = hooks
+        .iter()
+        .map(|&(name, secs)| (name, draining(secs)))
+        .collect();
+    shutdown_armed_with(
+        p,
+        scripts,
+        NodeShutdownConfig::new(Duration::from_secs(30), Duration::from_secs(10)),
+    )
+    .await
+}
+
+/// [`shutdown_armed`] with explicit container `scripts` and shutdown config.
+pub async fn shutdown_armed_with(
+    p: &v1::Pod,
+    scripts: Vec<(&str, ContainerScript)>,
+    shutdown: NodeShutdownConfig,
+) -> Armed {
     let mut cfg = config();
-    cfg.node_shutdown = NodeShutdownConfig::new(Duration::from_secs(30), Duration::from_secs(10));
+    cfg.node_shutdown = shutdown;
     let h = Harness::start_with(cfg).await;
-    for &(name, secs) in hooks {
-        h.rt.script(
-            name,
-            ContainerScript::default()
-                .ignoring_sigterm()
-                .with_exec(move |_| (Duration::from_secs(secs), 0, String::new())),
-        );
+    for (name, script) in scripts {
+        h.rt.script(name, script);
     }
     let uid = h.create_pod(p).metadata.uid.clone();
     running(&h, "web").await;
@@ -193,7 +213,7 @@ async fn shutdown_armed(p: &v1::Pod, hooks: &[(&str, u64)]) -> Armed {
 }
 
 /// Grace seconds of a `stop <name> grace=<n>s` op.
-fn stop_grace(op: &str) -> u64 {
+pub fn stop_grace(op: &str) -> u64 {
     op.rsplit("grace=")
         .next()
         .and_then(|g| g.strip_suffix('s'))
