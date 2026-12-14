@@ -669,6 +669,14 @@ pub fn decode_successor(buf: &[u8], epoch: u64, min_seq: u64) -> Option<FrameHea
     if h.epoch != epoch || h.seq < min_seq {
         return None;
     }
+    crc_valid_frame(buf)
+}
+
+/// Header of the frame at the start of `buf` when it is a structurally valid, CRC-valid frame
+/// of **any** epoch (record framing is not checked), else `None`.
+#[must_use]
+pub fn crc_valid_frame(buf: &[u8]) -> Option<FrameHeader> {
+    let h = peek_frame_header(buf)?;
     let frame = buf.get(..usize::try_from(h.frame_len).ok()?)?;
     let hdr = frame.get(..FRAME_HEADER_LEN)?;
     let plen = usize::try_from(h.payload_len).ok()?;
@@ -724,6 +732,89 @@ pub fn torn_frame_consistent(frame: &[u8], fh: &FrameHeader) -> bool {
         if pos > plen {
             return false;
         }
+    }
+    pos == plen
+}
+
+/// `true` when `landed` is what an **interrupted write** of the next frame (`expect`) could
+/// have left on a zero-initialised slot (audit RC16FA-01-R4-A1). `landed` runs from the
+/// frame's offset through the last non-zero byte of the slot, and every byte after it is
+/// zero. A power cut persists a prefix of the write's bytes and leaves the rest as it was
+/// (zero), at any byte, so every byte of `landed` was written by the writer and only the
+/// bytes after it are unknown. Checks, on landed bytes only (a field cut partway is judged
+/// only as far as it landed):
+/// * the fixed header fields (magic, version, flags, header length) and exactly the expected
+///   epoch, `seq` and first index;
+/// * once `payload_len` landed: a positive length whose frame fits `max_len`, a `frame_len`
+///   that agrees with it, and a payload that did **not** land whole (a frame whose header
+///   and payload all landed and still fails its CRC is damage, not an interrupted write);
+/// * once `record_count` landed: a positive count, and the record prefixes that landed name
+///   known kinds, stay inside the payload, leave room for the remaining records and, when all
+///   of them landed, add up to `payload_len` exactly.
+///
+/// The bytes after `landed` are zero, so nothing written after the frame survives.
+#[must_use]
+pub fn plausible_frame_prefix(landed: &[u8], expect: Expect, max_len: usize) -> bool {
+    let n = landed.len();
+    if n == 0 || n > max_len {
+        return false;
+    }
+    let fixed = FRAME_MAGIC
+        .to_le_bytes()
+        .into_iter()
+        .chain([FORMAT_VERSION, 0])
+        .chain(FRAME_HEADER_LEN_U16.to_le_bytes())
+        .chain(expect.epoch.to_le_bytes())
+        .chain(expect.seq.to_le_bytes())
+        .chain(expect.index.to_le_bytes());
+    if landed.iter().zip(fixed).any(|(&got, want)| got != want) {
+        return false;
+    }
+    let field = |at: usize| landed.get(at..at.saturating_add(4)).map(|b| le_u32(b, 0));
+    let Some(plen) = field(32).and_then(|p| usize::try_from(p).ok()) else {
+        return true;
+    };
+    let Some(flen) = frame_len_for(plen)
+        .filter(|&f| plen > 0 && f <= max_len)
+        .and_then(|f| u32::try_from(f).ok())
+    else {
+        return false;
+    };
+    if n >= FRAME_HEADER_LEN.saturating_add(plen) {
+        return false;
+    }
+    let landed_flen = landed.get(40..).unwrap_or_default();
+    if landed_flen
+        .iter()
+        .zip(flen.to_le_bytes())
+        .any(|(&got, want)| got != want)
+    {
+        return false;
+    }
+    let Some(count) = field(36) else {
+        return true;
+    };
+    let mut pos = 0usize;
+    let mut walked = 0u32;
+    while walked < count {
+        let need = usize::try_from(count.saturating_sub(walked))
+            .unwrap_or(usize::MAX)
+            .saturating_mul(RECORD_PREFIX_LEN);
+        if plen.saturating_sub(pos) < need {
+            return false;
+        }
+        let at = FRAME_HEADER_LEN.saturating_add(pos);
+        let Some(prefix) = landed.get(at..at.saturating_add(RECORD_PREFIX_LEN)) else {
+            return true;
+        };
+        let Some((_, len)) = parse_record_prefix(le_u32(prefix, 0)) else {
+            return false;
+        };
+        pos = pos.saturating_add(RECORD_PREFIX_LEN).saturating_add(len);
+        if pos > plen {
+            return false;
+        }
+        walked = walked.saturating_add(1);
     }
     pos == plen
 }
