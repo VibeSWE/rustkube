@@ -1428,6 +1428,12 @@ pub(crate) fn write_go_float(f: f64, out: &mut Vec<u8>) {
     out.extend_from_slice(buf.as_slice());
 }
 
+/// [`write_go_float`]'s bytes, handed to `k` from the stack (no allocation).
+pub(crate) fn with_go_float<R>(f: f64, k: impl FnOnce(&[u8]) -> R) -> R {
+    let buf = format_go_float(f);
+    k(buf.as_slice())
+}
+
 /// Rewrites Rust's shortest `digits × 10^(exp - len + 1)` of `f` to Go's choice
 /// when another digit string of the same length (last digit ±1, even) also
 /// round-trips and `f` lies **exactly** halfway between the two.
