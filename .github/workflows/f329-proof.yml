@@ -33,6 +33,7 @@ jobs:
           . wf/.github/f329-proof/params.env
           S=${{ matrix.side }}; S=${S^^}
           c=${S}_COMMIT; h=${S}_SHA256
+          [[ "${!c}" =~ ^[0-9a-f]{40}$ ]] || { echo "::error::$c is not a 40-hex commit (held branch pushed before its head was pinned?)"; exit 1; }
           [[ "${!c}" =~ ^[0-9a-f]{40}$ ]] || { echo "${S}_COMMIT must be a full 40-hex commit (got: ${!c:-empty})"; exit 1; }
           { echo "commit=${!c}"; echo "sha=${!h}"; echo "rustc=$RC_RUSTC"; echo "gcc=$RC_GCC"; } >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4

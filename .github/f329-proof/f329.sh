@@ -30,6 +30,14 @@
 #                                         is used) and a CR with spec.n 9007199254740993: exactly those values served by
 #                                         RustKube after the strict import and by K3s after the export restore (python
 #                                         ints, never jq)
+#   f329_empty_crd_value_mandatory_reject (r4) the same with an EMPTY CRD value (and a dependent CR under it)
+#   f329_crd_value_missing_brace_mandatory_reject
+#                                         (r4) the same with valid CRD JSON missing its opening '{' (and a dependent CR)
+#   f329_export_invalid_crd_refused_no_output
+#                                         (r4) on a copy of the strict import: widgets.f329.example.com updated with an
+#                                         uppercase metadata.generateName (name kept; its CRs and an unrelated ConfigMap
+#                                         stay): ctl snapshot save -> export-snapshot --skip-rejects exits 6 and leaves no
+#                                         snapshot or manifest in its (empty) output dir
 #   f329_rejects_reported_info            INFO: every reject the strict import reported (NEG: the rc16 CRD rejects)
 # Exit 0 once cases are written (FAIL lines are the verdict), 4 on a setup failure.
 set -euo pipefail
@@ -304,17 +312,45 @@ PY
   kc "$K3S_KC" get crd legacies.f329.example.com >/dev/null 2>&1 && die "legacies.f329.example.com could not be removed from the clean source"
 else PFU_WHY="etcdctl get of $LKEY failed: $(tail -c 200 "$O/etcdctl.err")"; fi
 
-log "[2b] r3 case source: an undecodable CRD value (truncated v1beta1 JSON) put straight into etcd, own snapshot, removed"
-UKEY=/registry/apiextensions.k8s.io/customresourcedefinitions/brokens.f329.example.com
-UND_SNAP=""; UND_WHY=""
-printf '%s' '{"apiVersion":"apiextensions.k8s.io/v1beta1","kind":"CustomResourceDefinition","metadata":{"name":"brokens.f329.example.com","uid":"f329-und' \
-  | ec put "$UKEY" >>"$O/etcdctl.err" 2>&1 || UND_WHY="etcdctl put of the undecodable value failed"
-if [ -z "$UND_WHY" ]; then
-  "$K3S" etcd-snapshot save --data-dir "$K3S_DATA" --name undec --etcd-snapshot-compress=false >>"$O/k3s.log" 2>&1 || UND_WHY="undec snapshot failed"
-  UND_SNAP=$(ls -1 "$K3S_DATA"/server/db/snapshots/undec* 2>/dev/null | head -n 1 || true)
-fi
-ec del "$UKEY" >>"$O/etcdctl.err" 2>&1 || true
-[ -z "$(ec get "$UKEY" --print-value-only 2>/dev/null)" ] || die "the undecodable CRD key could not be removed from the clean source"
+log "[2b] bad CRD values put straight into etcd (each with a dependent CR), one snapshot each, removed again"
+# kinds: undec = truncated v1beta1 JSON (r3); empty = an empty value (r4); noopen = valid CRD JSON without its opening '{' (r4)
+declare -A BAD_SNAP=() BAD_WHY=()
+bad_inject() { # kind
+  local kind=$1 plural=${1}s ck rk
+  ck=/registry/apiextensions.k8s.io/customresourcedefinitions/$plural.f329.example.com
+  rk=/registry/f329.example.com/$plural/$NS/${kind}-1
+  python3 -I - "$kind" "$NS" "$W/bad-$kind.crd" "$W/bad-$kind.cr" <<'PY' || { BAD_WHY[$kind]="value generation failed"; return; }
+import json, sys
+kind, ns, crdf, crf = sys.argv[1:5]
+plural, Kind = kind + "s", kind.capitalize()
+crd = {"apiVersion": "apiextensions.k8s.io/v1beta1", "kind": "CustomResourceDefinition",
+       "metadata": {"name": plural + ".f329.example.com", "uid": "f329-" + kind + "-crd", "generation": 1,
+                    "creationTimestamp": "2026-12-14T00:00:00Z"},
+       "spec": {"group": "f329.example.com", "version": "v1", "scope": "Namespaced",
+                "names": {"plural": plural, "singular": kind, "kind": Kind, "listKind": Kind + "List"},
+                "versions": [{"name": "v1", "served": True, "storage": True}],
+                "validation": {"openAPIV3Schema": {"type": "object", "x-kubernetes-preserve-unknown-fields": True}}}}
+body = json.dumps(crd, separators=(",", ":"))
+value = {"undec": body[: len(body) // 2], "empty": "", "noopen": body[1:]}[kind]
+open(crdf, "w").write(value)
+cr = {"apiVersion": "f329.example.com/v1", "kind": Kind,
+      "metadata": {"name": kind + "-1", "namespace": ns, "uid": "f329-" + kind + "-cr", "creationTimestamp": "2026-12-14T00:00:00Z"},
+      "spec": {"a": 1}}
+open(crf, "w").write(json.dumps(cr, separators=(",", ":")))
+PY
+  if [ "$kind" = empty ]; then ec put "$ck" "" >>"$O/etcdctl.err" 2>&1 || BAD_WHY[$kind]="etcdctl put (empty) failed"
+  else ec put "$ck" <"$W/bad-$kind.crd" >>"$O/etcdctl.err" 2>&1 || BAD_WHY[$kind]="etcdctl put of the CRD value failed"; fi
+  ec put "$rk" <"$W/bad-$kind.cr" >>"$O/etcdctl.err" 2>&1 || BAD_WHY[$kind]="${BAD_WHY[$kind]:-etcdctl put of the dependent CR failed}"
+  local got; got=$(ec get "$ck" --print-value-only 2>/dev/null | head -c 40)
+  note "bad CRD value $kind at $ck: stored begins '${got}' ($(wc -c <"$W/bad-$kind.crd") bytes planted); CR at $rk"
+  if [ -z "${BAD_WHY[$kind]:-}" ]; then
+    "$K3S" etcd-snapshot save --data-dir "$K3S_DATA" --name "bad-$kind" --etcd-snapshot-compress=false >>"$O/k3s.log" 2>&1 || BAD_WHY[$kind]="snapshot failed"
+    BAD_SNAP[$kind]=$(ls -1 "$K3S_DATA"/server/db/snapshots/bad-"$kind"* 2>/dev/null | head -n 1 || true)
+  fi
+  ec del "$rk" >>"$O/etcdctl.err" 2>&1 || true; ec del "$ck" >>"$O/etcdctl.err" 2>&1 || true
+  [ -z "$(ec get "$ck" --keys-only 2>/dev/null)" ] && [ -z "$(ec get "$rk" --keys-only 2>/dev/null)" ] || die "bad $kind keys could not be removed from the clean source"
+}
+for kind in undec empty noopen; do bad_inject "$kind"; done
 BIG_SRC=$(bigvals "$K3S_KC"); note "bigints source (K3s API): $BIG_SRC"
 
 log "[3] record the source (K3s API), pre-cutover snapshot, stop K3s"
@@ -360,23 +396,25 @@ print("ok" if ok else "bad", len(c), "; ".join(x["key"].rsplit("/", 1)[-1] + " m
   else case_line f329_preserve_unknown_fields_mandatory_reject FAIL "$why (want exactly legacies.f329.example.com as a mandatory reject naming preserveUnknownFields; --skip-rejects refused, nothing written)"; fi
 fi
 
-log "[5b] r3 case: the undecodable CRD snapshot"
-if [ -z "$UND_SNAP" ]; then case_line f329_undecodable_crd_mandatory_reject FAIL "setup: ${UND_WHY:-no undec snapshot}"
-else
-  urc=0; "$B/rustkube" migrate import-snapshot "$UND_SNAP" --precheck -o json >"$O/und-precheck.json" 2>"$O/und-precheck.err" || urc=$?
-  UJ=$(lastjson "$O/und-precheck.json"); [ "$UJ" != "{}" ] || UJ=$(lastjson "$O/und-precheck.err")
-  usr=0; "$B/rustkube" migrate import-snapshot "$UND_SNAP" --data-dir "$W/und-data" --skip-rejects -o json >"$O/und-skip-rejects.json" 2>&1 || usr=$?
-  uwritten=$(find "$W/und-data" -mindepth 1 2>/dev/null | head -n 3 | tr '\n' ' ' || true)
+log "[5b] bad CRD value snapshots: mandatory reject, --skip-rejects refused, nothing written"
+declare -A BAD_CASE=([undec]=f329_undecodable_crd_mandatory_reject [empty]=f329_empty_crd_value_mandatory_reject [noopen]=f329_crd_value_missing_brace_mandatory_reject)
+for kind in undec empty noopen; do
+  cn=${BAD_CASE[$kind]}; snap=${BAD_SNAP[$kind]:-}
+  if [ -z "$snap" ]; then case_line "$cn" FAIL "setup: ${BAD_WHY[$kind]:-no snapshot}"; continue; fi
+  urc=0; "$B/rustkube" migrate import-snapshot "$snap" --precheck -o json >"$O/bad-$kind-precheck.json" 2>"$O/bad-$kind-precheck.err" || urc=$?
+  UJ=$(lastjson "$O/bad-$kind-precheck.json"); [ "$UJ" != "{}" ] || UJ=$(lastjson "$O/bad-$kind-precheck.err")
+  usr=0; "$B/rustkube" migrate import-snapshot "$snap" --data-dir "$W/bad-$kind-data" --skip-rejects -o json >"$O/bad-$kind-skip-rejects.json" 2>&1 || usr=$?
+  uwritten=$(find "$W/bad-$kind-data" -mindepth 1 2>/dev/null | head -n 3 | tr '\n' ' ' || true)
   uv=$(python3 -I -c 'import json, sys
 r = json.loads(sys.argv[1]).get("rejects") or []
-c = [x for x in r if x.get("key", "").endswith("/brokens.f329.example.com")]
+c = [x for x in r if x.get("key", "").endswith("/" + sys.argv[2] + "s.f329.example.com")]
 ok = len(c) == 1 and c[0].get("mandatory") is True
-print("ok" if ok else "bad", len(r), "; ".join(x.get("key", "?").rsplit("/", 1)[-1] + " mandatory=" + str(x.get("mandatory")) + ": " + x.get("reason", "")[:160] for x in r)[:600] or "no reject")' "$UJ")
+print("ok" if ok else "bad", len(r), "; ".join(x.get("key", "?").rsplit("/", 2)[-2] + "/" + x.get("key", "?").rsplit("/", 1)[-1] + " mandatory=" + str(x.get("mandatory")) + ": " + x.get("reason", "")[:140] for x in r)[:600] or "no reject")' "$UJ" "$kind")
   read -r uok un udesc <<<"$uv"
-  why="--precheck rc=$urc, rejects $un: $udesc; --skip-rejects import rc=$usr, written: ${uwritten:-nothing}; stderr: $(tail -c 160 "$O/und-precheck.err" | tr '\n' ' ')"
-  if [ "$uok" = ok ] && [ "$urc" != 0 ] && [ "$usr" != 0 ] && [ -z "$uwritten" ]; then case_line f329_undecodable_crd_mandatory_reject PASS "$why"
-  else case_line f329_undecodable_crd_mandatory_reject FAIL "$why (want brokens.f329.example.com as a mandatory reject; --skip-rejects refused, nothing written)"; fi
-fi
+  why="--precheck rc=$urc, rejects $un: $udesc; --skip-rejects import rc=$usr, written: ${uwritten:-nothing}; stderr: $(tail -c 160 "$O/bad-$kind-precheck.err" | tr '\n' ' ')"
+  if [ "$uok" = ok ] && [ "$urc" != 0 ] && [ "$usr" != 0 ] && [ -z "$uwritten" ]; then case_line "$cn" PASS "$why"
+  else case_line "$cn" FAIL "$why (want ${kind}s.f329.example.com as a mandatory reject; --skip-rejects refused, nothing written)"; fi
+done
 
 log "[6] serve on RustKube (server, no agent) and kubectl get"
 # K3s defaults: the imported Service ClusterIPs live in 10.43.0.0/16 (RustKube refuses to serve them outside --service-cidr)
@@ -426,5 +464,47 @@ if [ "${BIG_SRC:-}" = "default=9007199254740993 cr=9007199254740993" ] && [ "${B
   case_line f329_bigint_exact_import_export PASS "$why"
 else case_line f329_bigint_exact_import_export FAIL "$why (want default and CR exactly 9007199254740993 on the source and on both)$FALLBACK"; fi
 stop_k3s
+
+log "[8] r4 case: export/rollback of a CRD that fails export validation (uppercase metadata.generateName, name kept)"
+XA=$W/xa-data; XO=$W/xa-out; xawhy=""
+rm -rf "${XA:?}" "${XO:?}"; mkdir -p "$XO"
+if [ -n "$FALLBACK" ] || [ ! -d "$RK_DATA" ]; then xawhy="no strict import to start from"; else cp -a "$RK_DATA" "$XA"; fi
+if [ -z "$xawhy" ]; then
+  printf 'data-dir: %s
+bind-addr: 127.0.0.1:16443
+disable-agent: true
+service-cidr: 10.43.0.0/16
+' "$XA" >"$W/rk-xa.yaml"
+  "$B/rustkube" server --config "$W/rk-xa.yaml" >"$O/rk-xa.log" 2>&1 & RK_PID=$!
+  if wait_api "$RK_KC" "RustKube (export-refusal copy)" "$RK_PID"; then
+    kc "$RK_KC" get crd widgets.f329.example.com -o json >"$O/xa-crd.json" 2>&1
+    python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); d["metadata"]["generateName"]="Upper-Widget-"; json.dump(d, open(sys.argv[2], "w"))' "$O/xa-crd.json" "$W/xa-crd-put.json" 2>>"$O/xa.err"
+    xr=0; xo=$(kc "$RK_KC" replace -f "$W/xa-crd-put.json" 2>&1) || xr=$?
+    gn=$(kc "$RK_KC" get crd widgets.f329.example.com -o 'jsonpath={.metadata.generateName}' 2>/dev/null)
+    ncr=$(kc "$RK_KC" get widgets.f329.example.com -A --no-headers 2>/dev/null | grep -c . || true)
+    kc "$RK_KC" create configmap f329-xa-unrelated -n "$NS" --from-literal=k=v >/dev/null 2>&1 || true
+    note "export-refusal copy: PUT widgets with generateName Upper-Widget- rc=$xr ($(tr '
+' ' ' <<<"$xo" | cut -c1-160)); stored generateName '$gn'; dependent widgets $ncr"
+    [ "$gn" = Upper-Widget- ] || xawhy="the API refused to store the uppercase generateName (rc=$xr: $(tr '
+' ' ' <<<"$xo" | cut -c1-160)); the export path cannot be reached this way"
+  else xawhy="RustKube did not serve the copy: $(tail -c 200 "$O/rk-xa.log" | tr '
+' ' ')"; fi
+  kill "$RK_PID" 2>/dev/null || true; wait "$RK_PID" 2>/dev/null || true; RK_PID=
+fi
+if [ -z "$xawhy" ]; then
+  if "$B/rustkube" ctl snapshot save "$XO/../xa.rksnap" --data-dir "$XA" -o json >"$O/xa-save.json" 2>&1; then
+    XREV=$(python3 -I -c 'import json,sys; print(json.loads(sys.argv[1])["header"]["head_rev"])' "$(lastjson "$O/xa-save.json")" 2>/dev/null || echo "")
+    xrc=0; "$B/rustkube" migrate export-snapshot "$XO/../xa.rksnap" --fence-rev "$XREV" --out "$XO/k3s-rollback.db" --target-provider identity       --k3s-bootstrap-from "$PRE_SNAP" --skip-rejects -o json >"$O/xa-export.json" 2>"$O/xa-export.err" || xrc=$?
+    xleft=$(find "$XO" -mindepth 1 2>/dev/null | head -n 5 | tr '
+' ' ' || true)
+    XJ=$(lastjson "$O/xa-export.json"); [ "$XJ" != "{}" ] || XJ=$(lastjson "$O/xa-export.err")
+    xrej=$(python3 -I -c 'import json,sys; r=json.loads(sys.argv[1]).get("rejects") or []; print("; ".join(x.get("key","?").rsplit("/",1)[-1] + " mandatory=" + str(x.get("mandatory")) + ": " + x.get("reason","")[:120] for x in r)[:400] or "none")' "$XJ" 2>/dev/null || echo "?")
+    why="export --skip-rejects rc=$xrc (want 6); left in the output dir: ${xleft:-nothing}; rejects: $xrej; stderr: $(tail -c 200 "$O/xa-export.err" | tr '
+' ' ')"
+    if [ "$xrc" = 6 ] && [ -z "$xleft" ]; then case_line f329_export_invalid_crd_refused_no_output PASS "$why"
+    else case_line f329_export_invalid_crd_refused_no_output FAIL "$why (want exit 6, no snapshot or manifest written)"; fi
+  else case_line f329_export_invalid_crd_refused_no_output FAIL "setup: ctl snapshot save of the copy failed: $(tail -c 200 "$O/xa-save.json" | tr '
+' ' ')"; fi
+else case_line f329_export_invalid_crd_refused_no_output FAIL "setup: $xawhy"; fi
 log "done: $(grep -c ' PASS' "$O/cases.txt" || true) PASS, $(grep -c ' FAIL' "$O/cases.txt" || true) FAIL"
 exit 0
