@@ -2,11 +2,13 @@
 # RC16FB-03 (ValidatingAdmissionPolicy status controller), standalone AND 3-voter HA, with real kubectl v1.37.3.
 # Landing evidence only: NON-COUNTING, never qualifying, never recorded against an RC manifest.
 # NEG builds the rc16 commit and must reproduce its manifest sha256; POS builds the fix on the MQ integration head.
-# Cases + pair verdict: .github/csr-vap-proof/proof.sh; the verdict job prints PROVEN when POS PASS and NEG FAIL.
+# Cases + pair verdict: .github/csr-vap-proof/proof.sh (+ rkproof.py); the verdict job reads each case as
+# discriminating (POS PASS, NEG FAIL), non-discriminating (both PASS), POS FAIL, or info (POS INFO: not reproducible on
+# a release binary, with the reason in cases.txt).
 name: csr-vap-proof
 on:
   push:
-    branches: ["t3/csr-vap-proof-gha"]
+    branches: ["t3/csr-vap-proof-gha", "t3/csr-vap-proof-gha-r8"]
 permissions:
   contents: read
 concurrency:
@@ -126,12 +128,17 @@ jobs:
                   pass
               return d
           neg, pos = load(sys.argv[1]), load(sys.argv[2])
-          print("| case | neg (rc16) | pos (fix) | pair |\n|---|---|---|---|")
+          print("| case | neg (rc16) | pos (fix) | reading |\n|---|---|---|---|")
           bad = 0
           for c in sorted(set(neg) | set(pos)):
               n, p = neg.get(c, "-"), pos.get(c, "-")
-              v = "PROVEN" if (p == "PASS" and n == "FAIL") else ("NOT DISCRIMINATING" if p == "PASS" else "POS FAIL")
-              bad += p != "PASS"
+              if p == "PASS":
+                  v = "discriminating" if n == "FAIL" else ("non-discriminating" if n == "PASS" else f"POS PASS, NEG {n}")
+              elif p == "INFO":
+                  v = "info"
+              else:
+                  v = "POS FAIL"
+                  bad += 1
               print(f"| {c} | {n} | {p} | {v} |")
           sys.exit(1 if bad or not pos else 0)
           PY
