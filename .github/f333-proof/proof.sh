@@ -73,7 +73,7 @@ cat >"$R/crd.json" <<EOF
 {"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition","metadata":{"name":"fmts.f333.example.com"},
  "spec":{"group":"f333.example.com","scope":"Namespaced","names":{"plural":"fmts","singular":"fmt","kind":"Fmt","listKind":"FmtList"},
   "versions":[{"name":"v1","served":true,"storage":true,"schema":{"openAPIV3Schema":{"type":"object","properties":{
-   "spec":{"type":"object","properties":{${props%,}}}}}}]}}
+   "spec":{"type":"object","properties":{${props%,}}}}}}}]}}
 EOF
 k create -f "$R/crd.json" >"$O/crd.out" 2>&1 || die "CRD create: $(tr '\n' ' ' <"$O/crd.out")"
 for _ in $(seq 1 30); do [ "$(k get crd fmts.f333.example.com -o 'jsonpath={.status.conditions[?(@.type=="Established")].status}' 2>/dev/null)" = True ] && break; sleep 1; done
