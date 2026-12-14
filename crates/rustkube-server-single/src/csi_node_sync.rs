@@ -1842,6 +1842,107 @@ fn new_csi_node(node: &Node, drivers: Vec<CSINodeDriver>) -> CSINode {
     }
 }
 
+/// DO-NOT-LAND negative control (F-321 r6): the r6 test API over the r5
+/// executor, so the r6 end-state tests run unchanged on r5.
+#[cfg(test)]
+pub mod reconcile {
+    use std::collections::{BTreeMap, BTreeSet};
+    use std::sync::{Arc, Mutex, PoisonError};
+    use std::time::Duration;
+
+    use rk_client_api::RkClient;
+    use rk_csi_node::{
+        CsiPluginRegistry, HookFuture, RegisteredCsiDriver, RegistrationHook, RegistryEvent,
+    };
+    use tokio::sync::broadcast;
+
+    use super::{BuiltinDriverState, SyncError};
+
+    /// r5's [`super::CsiNodeSync`] behind the r6 API.
+    pub struct CsiNodeSync<C> {
+        legacy: super::CsiNodeSync<C>,
+        events: Arc<Mutex<broadcast::Receiver<RegistryEvent>>>,
+        removals: Arc<tokio::sync::Mutex<BTreeSet<String>>>,
+    }
+
+    impl<C> Clone for CsiNodeSync<C> {
+        fn clone(&self) -> Self {
+            Self {
+                legacy: self.legacy.clone(),
+                events: Arc::clone(&self.events),
+                removals: Arc::clone(&self.removals),
+            }
+        }
+    }
+
+    impl<C> CsiNodeSync<C>
+    where
+        C: RkClient + Clone + Send + Sync + 'static,
+    {
+        pub(crate) fn new(
+            client: C,
+            node: &str,
+            registry: CsiPluginRegistry,
+        ) -> Result<Self, String> {
+            let events = registry.subscribe();
+            let legacy = super::CsiNodeSync::new(client, node, registry)?
+                .with_startup_grace(Duration::ZERO)
+                .with_commit_wait(Duration::from_secs(2));
+            Ok(Self {
+                legacy,
+                events: Arc::new(Mutex::new(events)),
+                removals: Arc::default(),
+            })
+        }
+
+        pub(crate) fn with_timing(
+            self,
+            _call: Duration,
+            _resync: Duration,
+            _budget: Duration,
+        ) -> Self {
+            self
+        }
+
+        /// r5's.
+        #[must_use]
+        pub fn with_builtin_driver(self, state: BuiltinDriverState) -> Self {
+            Self {
+                legacy: self.legacy.with_builtin_driver(state),
+                ..self
+            }
+        }
+
+        /// r5's pass, fed the deregistrations seen since the last one.
+        pub async fn pass(&self) -> BTreeMap<String, SyncError> {
+            let mut removals = self.removals.lock().await;
+            {
+                let mut events = self.events.lock().unwrap_or_else(PoisonError::into_inner);
+                while let Ok(ev) = events.try_recv() {
+                    if let RegistryEvent::Deregistered(name) = ev {
+                        removals.insert(name);
+                    }
+                }
+            }
+            Box::pin(self.legacy.pass(&mut removals)).await
+        }
+
+        /// r5's loop.
+        pub async fn run(self) {
+            self.legacy.run().await;
+        }
+    }
+
+    impl<C> RegistrationHook for CsiNodeSync<C>
+    where
+        C: RkClient + Clone + Send + Sync + 'static,
+    {
+        fn before_commit(&self, candidate: Arc<RegisteredCsiDriver>) -> HookFuture {
+            self.legacy.before_commit(candidate)
+        }
+    }
+}
+
 #[cfg(test)]
 mod server_tests;
 
