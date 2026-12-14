@@ -6,12 +6,13 @@ with another binary dir (an upgrade) and dropped / added flags. The agent's rust
   node_helper.py <tnc-dir> <run-id> <server|agent> stop
   node_helper.py <tnc-dir> <run-id> <server|agent> start [--bin-dir D] [--drop FLAG]... [--add FLAG]...
   node_helper.py <tnc-dir> <run-id> <server|agent> argv  [same options]   (print, start nothing)
+  node_helper.py <tnc-dir> <run-id> <server|agent> unit                   (print the systemd unit name)
 """
 import argparse, dataclasses, json, subprocess, sys, time
 
 ap = argparse.ArgumentParser()
 ap.add_argument("tnc"); ap.add_argument("run_id"); ap.add_argument("role", choices=["server", "agent"])
-ap.add_argument("op", choices=["stop", "start", "argv"])
+ap.add_argument("op", choices=["stop", "start", "argv", "unit"])
 ap.add_argument("--bin-dir"); ap.add_argument("--drop", action="append", default=[]); ap.add_argument("--add", action="append", default=[])
 a = ap.parse_args()
 sys.path.insert(0, a.tnc)
@@ -22,6 +23,10 @@ state = json.load(open(f"{wd}/state.json"))
 plan = t.Plan.from_dict(state["plan"])
 assert plan.run_id == a.run_id and state.get("role") == a.role, "state.json does not belong to this run/role"
 unit = plan.unit(a.role, "server" if a.role == "server" else "agent")
+
+if a.op == "unit":
+    print(unit); sys.exit(0)
+
 
 def active() -> str:
     return subprocess.run(["systemctl", "is-active", unit], capture_output=True, text=True).stdout.strip()

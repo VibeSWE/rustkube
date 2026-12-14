@@ -10,7 +10,16 @@
 #   hybrid_server_restart                the same with the server in --proxy-mode hybrid (the agent has no hybrid mode)
 #   server_stop_runtime_removes          --stop-runtime-on-exit stop deletes the table
 #   server_uninstall_removes / agent_uninstall_removes   after a default stop kept it, `rustkube uninstall` deletes it
-# Known P2, not a case: a restart with --disable-proxy leaves the kept table until uninstall.
+#   server_node_probe_clean              server_restart window on the server node: pod client 0 failures, answers while
+#                                        down, longest pod-log silence <= 3 s; host probe (if usable) 0 failures
+#   udp_downtime_flow_moves              (FC-07 A2-2) agent down: a host UDP flow (fixed source port) to a ClusterIP
+#                                        starts through the kept table, the endpoint moves x -> y while the agent is
+#                                        down; after the agent adopts the table the SAME flow answers from y (<= 30 s)
+#   agent_disable_proxy_removes          (A2-1) default stop kept the table; agent start with --disable-proxy: no
+#   server_disable_proxy_removes         table and no rule naming the ClusterIP left (server: --no-proxy)
+#   anchor_death_startup_removes         (A2-3) default stop kept the table; the server restarts CPU-throttled and its
+#                                        adopted rustkube-anchor is SIGKILLed after "runtime ready", before readiness:
+#                                        the start aborts and the table is gone
 set -euo pipefail
 B=$1; O=$2; B2=${3:-$1}
 mkdir -p "$O"; : >"$O/cases.txt"
@@ -26,11 +35,11 @@ BUSY="docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e6
 log "[0] stage $(sha256sum "$B/rustkube" | cut -c1-16) (upgrade bytes $(sha256sum "$B2/rustkube" | cut -c1-16)) on rkA, rkB"
 tar -C "$B" -czf "$O/.b1.tgz" . ; tar -C "$B2" -czf "$O/.b2.tgz" .
 for n in rkA rkB; do
-  scp -q "${SSHO[@]}" "$O/.b1.tgz" "$O/.b2.tgz" "$H/two_node_cluster.py" "$HERE/node_helper.py" "$n:/var/tmp/" || die "scp $n"
+  scp -q "${SSHO[@]}" "$O/.b1.tgz" "$O/.b2.tgz" "$H/two_node_cluster.py" "$HERE/node_helper.py" "$HERE/udp_flow.py" "$n:/var/tmp/" || die "scp $n"
   on "$n" "set -e; sudo -n rm -rf /opt/rk-dp $T; sudo -n mkdir -p $P $P2 $C $T
     sudo -n tar -xzf /var/tmp/.b1.tgz -C $P; sudo -n tar -xzf /var/tmp/.b2.tgz -C $P2; sudo -n chown -R root:root /opt/rk-dp
     (cd $P && sha256sum -c --quiet SHA256SUMS); (cd $P2 && sha256sum -c --quiet SHA256SUMS)
-    sudo -n cp /var/tmp/two_node_cluster.py /var/tmp/node_helper.py $T/
+    sudo -n cp /var/tmp/two_node_cluster.py /var/tmp/node_helper.py /var/tmp/udp_flow.py $T/
     f() { curl -fsSL --retry 3 -o \"\$3\" \"\$1\" && echo \"\$2  \$3\" | sha256sum -c --quiet -; }
     f https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl 9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c /var/tmp/kubectl
     f https://github.com/containernetworking/plugins/releases/download/v1.9.0/cni-plugins-linux-amd64-v1.9.0.tgz 58c03705426e929658f45a851df15a86d06ef680cacbf3f2dc127731ca265c28 /var/tmp/cni.tgz
@@ -133,14 +142,118 @@ cycle() { # case role start-args...
   g=$(gap "$cl" "$tstop" "$tstart")
   local why="handle ${h0:-none} -> ${h1:-none}, table present while down: $down, client-a ok/fail $oa/$fa, client-b $ob/$fb, client-$cl while down $od/$fd (longest log silence ${g}s), host rkA $hao/$haf rkB $hbo/$hbf, host $hn while down $hdo/$hdf ($((tstart - tstop)) s down)"
   local hok=1; [ "$HOSTP" = 1 ] && { [ "$haf" -eq 0 ] && [ "$hbf" -eq 0 ] && [ "$hdo" -gt 0 ] || hok=0; }
+  CY_FA=$fa CY_OD=$od CY_FD=$fd CY_GAP=$g CY_HDO=$hdo CY_HDF=$hdf CY_HAF=$haf CY_DOWN=$((tstart - tstop))
   if [ -n "$h0" ] && [ "$h0" = "$h1" ] && [ "$down" = yes ] && [ "$fa" -eq 0 ] && [ "$fb" -eq 0 ] && [ "$od" -gt 0 ] && [ "$hok" = 1 ]; then case_line "$cs" PASS "$why"
   else case_line "$cs" FAIL "$why"; fi
 }
 log "[4] default stop/start + binary upgrade cycles"
-cycle server_restart server "${DROP[@]}" || true
+CY_FA=x; cycle server_restart server "${DROP[@]}" || true
+if [ "$CY_FA" = x ]; then case_line server_node_probe_clean FAIL "server_restart cycle did not complete"
+else
+  why="server_restart window: client-a fail $CY_FA, client-a ok/fail while down $CY_OD/$CY_FD, longest client-a log silence ${CY_GAP}s, host rkA while down $CY_HDO/$CY_HDF, host rkA fail over the window $CY_HAF (host probe usable: $HOSTP, ${CY_DOWN}s down)"
+  if [ "$CY_FA" -eq 0 ] && [ "$CY_OD" -gt 0 ] && [ "$CY_FD" -eq 0 ] && [ "$CY_GAP" -le 3 ] && { [ "$HOSTP" = 0 ] || { [ "$CY_HDO" -gt 0 ] && [ "$CY_HDF" -eq 0 ] && [ "$CY_HAF" -eq 0 ]; }; }
+  then case_line server_node_probe_clean PASS "$why"; else case_line server_node_probe_clean FAIL "$why"; fi
+fi
 cycle server_upgrade server "${DROP[@]}" --bin-dir $P2 || true
 cycle agent_restart agent || true
 cycle agent_upgrade agent --bin-dir $P2 || true
+
+log "[4b] UDP flow created while the agent is down moves to the new backend after adoption (A2-2)"
+ka <<EOF
+apiVersion: v1
+kind: Service
+metadata: {name: rkdp-udp, namespace: rkdp}
+spec: {selector: {app: rkdp-udp}, ports: [{name: u, protocol: UDP, port: 5353, targetPort: 5353}]}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: udp-x, namespace: rkdp, labels: {app: rkdp-udp}}
+spec: {nodeName: $CP, containers: [{name: c, image: $BUSY, command: ["udpsvd", "0", "5353", "echo", "udp-x"]}]}
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: udp-y, namespace: rkdp, labels: {app: rkdp-udp-standby}}
+spec: {nodeName: $CP, containers: [{name: c, image: $BUSY, command: ["udpsvd", "0", "5353", "echo", "udp-y"]}]}
+EOF
+slice_names() { k get endpointslices -n rkdp -l kubernetes.io/service-name=rkdp-udp -o 'jsonpath={.items[*].endpoints[*].targetRef.name}' 2>/dev/null; }
+for _ in $(seq 1 90); do [ "$(slice_names)" = udp-x ] && [ "$(k get pod udp-y -n rkdp -o 'jsonpath={.status.phase}')" = Running ] && break; sleep 2; done
+USVC=$(k get svc rkdp-udp -n rkdp -o 'jsonpath={.spec.clusterIP}')
+udp_case() {
+  local pre tstop tmove tstart tready tend slice
+  pre=$(on rkB "python3 $T/udp_flow.py $USVC 40001 once" 2>&1 | tail -1)
+  [ "$pre" = udp-x ] || { case_line udp_downtime_flow_moves FAIL "setup: one-shot UDP probe to $USVC before the downtime answered '$pre' (want udp-x; slice: $(slice_names))"; return; }
+  helper stop agent >>"$O/dp.log"; tstop=$(date +%s)
+  on rkB "sudo -n rm -f /var/tmp/rkdp-udp.log; sudo -n setsid python3 $T/udp_flow.py $USVC 40000 loop >/var/tmp/rkdp-udp.log 2>&1 </dev/null & echo \$! | sudo -n tee /var/tmp/rkdp-udp.pid >/dev/null"
+  sleep 6
+  k label pod -n rkdp udp-x app=rkdp-udp-retired --overwrite >/dev/null; k label pod -n rkdp udp-y app=rkdp-udp --overwrite >/dev/null
+  for _ in $(seq 1 30); do slice=$(slice_names); [ "$slice" = udp-y ] && break; sleep 1; done
+  sleep 6; tmove=$(date +%s)
+  helper start agent >>"$O/dp.log" || { case_line udp_downtime_flow_moves FAIL "agent did not start"; return; }
+  tstart=$(date +%s); for _ in $(seq 1 90); do node_ready "$WK" && break; sleep 1; done; tready=$(date +%s)
+  sleep 30; tend=$(date +%s)
+  on rkB "sudo -n kill \$(cat /var/tmp/rkdp-udp.pid) 2>/dev/null; cat /var/tmp/rkdp-udp.log" >"$O/udp-flow.log" 2>&1 || true
+  # columns: epoch reply (udp-x | udp-y | T = no answer in 0.5 s)
+  local st; st=$(awk -v s="$tstop" -v m="$tmove" -v r="$tready" -v e="$tend" '
+    $1>=s && $1<m {d[$2]++} $1>=m && $1<r {g[$2]++}
+    $1>=r && $1<=e {a[$2]++; if ($2=="udp-y" && !fy) fy=$1; if ($2=="udp-x") lx=$1}
+    $1>e-10 && $1<=e {l[$2]++}
+    END {printf "%d %d %d %d %d %d %d %d %d %d", d["udp-x"], d["T"], g["udp-x"], g["udp-y"], a["udp-x"], a["udp-y"], (fy ? fy - r : -1), l["udp-y"], l["udp-x"] + l["T"], (lx ? lx - r : -1)}' "$O/udp-flow.log")
+  local dx dt gx gy ax ay fy ly lbad lx; read -r dx dt gx gy ax ay fy ly lbad lx <<<"$st"
+  local why="flow 40000 -> $USVC:5353; before the move (agent down): x=$dx noanswer=$dt; moved (slice: ${slice:-?}), agent still down: x=$gx y=$gy; after the agent was ready ($((tready - tstart)) s start): x=$ax y=$ay, first y +${fy}s, last x +${lx}s; last 10 s: y=$ly other=$lbad"
+  if [ "$ly" -ge 5 ] && [ "$lbad" -eq 0 ] && [ "$fy" -ge 0 ] && [ "$fy" -le 30 ] && [ "$slice" = udp-y ]; then case_line udp_downtime_flow_moves PASS "$why"
+  else case_line udp_downtime_flow_moves FAIL "$why"; fi
+}
+udp_case || true
+
+log "[4c] restarts with the proxy disabled retire the kept table (A2-1)"
+disable_case() { # case role node ready-fn start-args...  (the last start-arg adds the disabling flag)
+  local cs=$1 role=$2 node=$3 rdy=$4; shift 4
+  local before after dnat
+  helper stop "$role" >>"$O/dp.log"; before=$(handle "$node")
+  if helper start "$role" "$@" >>"$O/dp.log" && "$rdy"; then
+    sleep 8; after=$(handle "$node")
+    dnat=$(on "$node" "sudo -n nft list ruleset 2>/dev/null | grep -c -F '$SVC' || true")
+    local why="kept after the default stop: ${before:-none}; after the proxy-disabled start: table ${after:-none}, ruleset lines naming $SVC: $dnat"
+    if [ -n "$before" ] && [ -z "$after" ] && [ "$dnat" = 0 ]; then case_line "$cs" PASS "$why"; else case_line "$cs" FAIL "$why"; fi
+  else
+    case_line "$cs" FAIL "$role did not start/ready with ${*: -1}: $(on "$node" "sudo -n tail -c 600 /var/lib/rk-two-node/rk2n-$RID-$role/$role.log" | tr '\n' ' ')"
+  fi
+}
+agent_ready() { for _ in $(seq 1 90); do node_ready "$WK" && return 0; sleep 1; done; return 1; }
+disable_case agent_disable_proxy_removes agent rkB agent_ready --add=--disable-proxy || true
+helper stop agent >>"$O/dp.log"; helper start agent >>"$O/dp.log"; agent_ready || log "agent not Ready after the proxy-enabled restart"
+disable_case server_disable_proxy_removes server rkA ready_all "${DROP[@]}" --add=--no-proxy || true
+helper stop server >>"$O/dp.log"; helper start server "${DROP[@]}" >>"$O/dp.log"; ready_all || log "server not ready after the proxy-enabled restart"
+sleep 10
+
+log "[4d] anchor death during startup retires the kept table (A2-3)"
+anchor_case() {
+  local before anchors unit slog off ev after hit=no
+  helper stop server >>"$O/dp.log"; before=$(handle rkA)
+  anchors=$(on rkA "pgrep -x rustkube-anchor" | xargs)
+  [ "$(wc -w <<<"$anchors")" = 1 ] || { case_line anchor_death_startup_removes FAIL "setup: want exactly one detached rustkube-anchor on rkA, found '$anchors'"; return; }
+  unit=$(helper unit server); slog=/var/lib/rk-two-node/rk2n-$RID-server/server.log
+  off=$(on rkA "sudo -n stat -c %s $slog")
+  on rkA "sudo -n systemctl set-property --runtime $unit CPUQuota=2%"
+  helper start server "${DROP[@]}" >>"$O/dp.log" || true
+  for _ in $(seq 1 360); do
+    if on rkA "sudo -n tail -c +$((off + 1)) $slog | grep -q 'runtime ready: rustkube-anchor pid=$anchors '"; then
+      on rkA "sudo -n kill -9 $anchors" && hit=yes; break; fi
+    sleep 0.5
+  done
+  for _ in $(seq 1 240); do on rkA "systemctl is-active --quiet $unit" || break; sleep 0.5; done
+  ev=$(on rkA "sudo -n tail -c +$((off + 1)) $slog | grep -E 'runtime ready:|startup aborted|removed the Service proxy table|ready in [0-9]|error:' | tail -6" | tr '\n' ' ')
+  after=$(handle rkA)
+  on rkA "sudo -n systemctl set-property --runtime $unit CPUQuota=" || true
+  local why="kept after the default stop: ${before:-none}; adopted anchor $anchors killed after 'runtime ready': $hit; table after the aborted start: ${after:-none}; log: $ev"
+  if [ "$hit" = yes ] && [ -n "$before" ] && [ -z "$after" ] && grep -q 'startup aborted' <<<"$ev" && ! grep -qE 'ready in [0-9]' <<<"$ev"; then case_line anchor_death_startup_removes PASS "$why"
+  elif grep -qE 'ready in [0-9]' <<<"$ev"; then case_line anchor_death_startup_removes FAIL "HARNESS: startup finished before the kill (window missed); $why"
+  else case_line anchor_death_startup_removes FAIL "$why"; fi
+}
+anchor_case || true
+helper stop server >/dev/null 2>&1 || true; helper start server "${DROP[@]}" >>"$O/dp.log"; ready_all || log "server not ready after the anchor case"
+for _ in $(seq 1 120); do n=$(date +%s); read -r oa fa < <(counts a $((n-10)) "$n"); [ "$oa" -ge 20 ] && [ "$fa" -eq 0 ] && break; sleep 2; done
+log "after the anchor case: client-a last 10 s ok/fail $oa/$fa"
 
 log "[5] hybrid proxy mode (server)"
 helper stop server >>"$O/dp.log"
@@ -173,4 +286,5 @@ on rkA "sudo -n tail -c 200000 /var/lib/rk-two-node/rk2n-$RID-server/server.log"
 on rkB "sudo -n tail -c 200000 /var/lib/rk-two-node/rk2n-$RID-agent/agent.log" >"$O/agent.log" 2>&1 || true
 for c in a b; do k logs -n rkdp "client-$c" >"$O/client-$c.log" 2>&1 || true; done
 for n in rkA rkB; do on "$n" "cat /var/tmp/rkdp-probe.log" >"$O/host-probe-$n.log" 2>&1 || true; done
+for p in udp-x udp-y; do k logs -n rkdp "$p" >"$O/$p.log" 2>&1 || true; done
 log "cases: $(grep -c ' PASS ' "$O/cases.txt" || true) PASS, $(grep -c ' FAIL ' "$O/cases.txt" || true) FAIL"
