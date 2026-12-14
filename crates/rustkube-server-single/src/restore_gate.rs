@@ -203,7 +203,8 @@ pub(crate) fn is_restored(data_dir: &Path) -> Result<bool, ServerError> {
         return Err(err_config(format!(
             "refusing to start on data dir {}: `rustkube migrate import-snapshot` did not \
              finish publishing into it ({IMPORT_PENDING_FILE}); re-run the import with \
-             --force; nothing was written",
+             --force (once it has placed `store/`, --force refuses: move the directory \
+             aside and import into a fresh --data-dir); nothing was written",
             data_dir.display()
         )));
     }
