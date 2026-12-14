@@ -456,3 +456,205 @@ fn opt_in_and_unresolved_lists_keep_their_pagination_checks() {
     }
     assert!(fails.is_empty(), "{fails:#?}");
 }
+
+/// `o` without the TypeMeta `fields`.
+fn untyped(mut o: Value, fields: &[&str]) -> Value {
+    for f in fields {
+        o.as_object_mut().unwrap().remove(*f);
+    }
+    o
+}
+
+/// RC16FA-04-F: Kubernetes lets a typed list's items omit `apiVersion` and `kind`
+/// (both TypeMeta fields are optional). An item of a typed list the migration set
+/// resolves takes the list's type: remote APIServices with neither or only one field
+/// stay mandatory rejects (exit 6, with and without --skip-rejects, also in dry-run)
+/// and only the managed local one is skipped; an untyped ResourceClaimList item stays
+/// a mandatory DRA reject; untyped ConfigMapList items and CRD list items import next
+/// to a valid Namespace. A conflicting item type is refused (exit 3), and a generic
+/// `List` stays heterogeneous (its untyped item is an ordinary reject).
+#[test]
+fn typed_list_items_take_the_list_type() {
+    let root = test_dir("integrity-bundle-item-type");
+    let key = |n: &str| format!("/registry/apiregistration.k8s.io/apiservices/{n}");
+    let services = json!({"apiVersion": "apiregistration.k8s.io/v1", "kind": "APIServiceList",
+    "metadata": {"resourceVersion": "40"},
+    "items": [
+        untyped(api_service("v1beta1.a.metrics.k8s.io", "a.metrics.k8s.io", "31"), &["apiVersion", "kind"]),
+        untyped(api_service("v1beta1.b.metrics.k8s.io", "b.metrics.k8s.io", "32"), &["apiVersion"]),
+        untyped(api_service("v1beta1.c.metrics.k8s.io", "c.metrics.k8s.io", "33"), &["kind"]),
+        untyped(local_api_service("34"), &["apiVersion", "kind"]),
+    ]});
+    let want = vec![
+        (key("v1beta1.a.metrics.k8s.io"), true),
+        (key("v1beta1.b.metrics.k8s.io"), true),
+        (key("v1beta1.c.metrics.k8s.io"), true),
+    ];
+    let p = bundle(&root, "services", &[ns_doc(), services]);
+    let mut fails = Vec::new();
+    for (label, args) in [
+        ("plain", &[][..]),
+        ("skip-rejects", &["--skip-rejects"][..]),
+        ("dry-run", &["--dry-run", "--skip-rejects"][..]),
+        ("precheck", &["--precheck", "--skip-rejects"][..]),
+    ] {
+        let (code, v, err, same, created) = run(&root, &format!("services-{label}"), &p, args);
+        if code != 6 || !same || created || rejects(&v) != want {
+            fails.push(format!(
+                "services {label}: three mandatory rejects (6): {code} {v} {err}"
+            ));
+        }
+        let local_skipped = v["skipped_keys"]
+            .as_array()
+            .map(Vec::as_slice)
+            .unwrap_or_default()
+            .iter()
+            .any(|k| k["key"].as_str() == Some(key("v1.apps").as_str()));
+        if !local_skipped {
+            fails.push(format!("services {label}: the local one skipped: {v}"));
+        }
+    }
+    // An untyped DRA item stays a mandatory reject.
+    let claims = json!({"apiVersion": "resource.k8s.io/v1", "kind": "ResourceClaimList",
+        "metadata": {"resourceVersion": "30"},
+        "items": [untyped(claim("resource.k8s.io/v1", "gpu"), &["apiVersion", "kind"])]});
+    let p = bundle(&root, "claims", &[ns_doc(), claims]);
+    let (code, v, err, same, created) = run(&root, "claims", &p, &["--skip-rejects"]);
+    let r = rejects(&v);
+    if code != 6
+        || !same
+        || created
+        || r != [("/registry/resourceclaims/demo/gpu".to_owned(), true)]
+    {
+        fails.push(format!(
+            "claims: one mandatory DRA reject (6): {code} {v} {err}"
+        ));
+    }
+    // Untyped ConfigMapList and CRD list items import (no override needed).
+    let cms = json!({"apiVersion": "v1", "kind": "ConfigMapList", "metadata": {"resourceVersion": "40"},
+        "items": [untyped(cm_doc("11", "v"), &["apiVersion", "kind"])]});
+    let shop = crd_with_items(
+        "shoppinglists",
+        "ShoppingList",
+        "ShoppingListList",
+        SHOP_UID,
+    );
+    let crds = json!({"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinitionList",
+        "metadata": {}, "items": [untyped(shop, &["apiVersion", "kind"])]});
+    let obj = cr_with_items("ShoppingList", "weekly", &uid(7), json!(["milk"]));
+    let p = bundle(&root, "typed-ok", &[ns_doc(), cms, crds, obj]);
+    let (code, v, err, _, _) = run(&root, "typed-ok", &p, &["--dry-run"]);
+    if code != 0
+        || v["rejected"] != 0
+        || v["resources"]["configmaps"] != 1
+        || v["resources"]["shoppinglists.example.com"] != 1
+    {
+        fails.push(format!(
+            "typed-ok: configmap and custom resource imported: {code} {v} {err}"
+        ));
+    }
+    // A conflicting item type is refused, also with --skip-rejects.
+    for (name, item) in [
+        ("conflict-kind", json!({"kind": "ConfigMap"})),
+        (
+            "conflict-version",
+            json!({"apiVersion": "apiregistration.k8s.io/v1beta1"}),
+        ),
+        ("conflict-number", json!({"kind": 7})),
+    ] {
+        let mut svc = untyped(
+            api_service("v1beta1.d.metrics.k8s.io", "d.metrics.k8s.io", "35"),
+            &["apiVersion", "kind"],
+        );
+        for (k, val) in item.as_object().unwrap() {
+            svc[k] = val.clone();
+        }
+        let list = json!({"apiVersion": "apiregistration.k8s.io/v1", "kind": "APIServiceList",
+            "metadata": {}, "items": [svc]});
+        let p = bundle(&root, name, &[ns_doc(), list]);
+        let (code, v, err, same, created) = run(&root, name, &p, &["--skip-rejects"]);
+        if code != 3 || v["error"]["kind"] != "corrupt" || !same || created {
+            fails.push(format!("{name}: refused (3): {code} {v} {err}"));
+        }
+    }
+    // A generic List is heterogeneous: its untyped item is an ordinary reject.
+    let generic = json!({"apiVersion": "v1", "kind": "List", "metadata": {},
+        "items": [ns_doc(), untyped(cm_doc("11", "v"), &["apiVersion", "kind"])]});
+    let p = bundle(&root, "generic", &[generic]);
+    let (code, v, err, _, _) = run(&root, "generic", &p, &["--dry-run", "--skip-rejects"]);
+    let r = rejects(&v);
+    if code != 0 || r.len() != 1 || r[0].1 {
+        fails.push(format!("generic: one ordinary reject: {code} {v} {err}"));
+    }
+    assert!(fails.is_empty(), "{fails:#?}");
+}
+
+/// RC16FA-06-B: an identifiable APIService the bundle cannot key (a namespace on the
+/// cluster-scoped kind, no name, no apiVersion) — as a singleton and inside a generic
+/// List — and two different documents for one APIService name (a managed local
+/// registration and a remote takeover, in either order) are mandatory rejects: exit
+/// 6, also with --skip-rejects, the source unchanged, nothing written, and the local
+/// half of a conflict is not skipped.
+#[test]
+fn unkeyable_and_conflicting_api_services_are_mandatory_rejects() {
+    let root = test_dir("integrity-bundle-apiservice-keys");
+    let remote = || api_service("v1beta1.metrics.k8s.io", "metrics.k8s.io", "30");
+    let mut namespaced = remote();
+    namespaced["metadata"]["namespace"] = json!("kube-system");
+    let mut nameless = remote();
+    nameless["metadata"].as_object_mut().unwrap().remove("name");
+    let versionless = untyped(remote(), &["apiVersion"]);
+    let generic =
+        |item: &Value| json!({"apiVersion": "v1", "kind": "List", "metadata": {}, "items": [item]});
+    let mut fails = Vec::new();
+    for (name, doc) in [
+        ("namespaced", namespaced.clone()),
+        ("nameless", nameless.clone()),
+        ("versionless", versionless.clone()),
+        ("list-namespaced", generic(&namespaced)),
+        ("list-nameless", generic(&nameless)),
+    ] {
+        let p = bundle(&root, name, &[ns_doc(), doc]);
+        let (code, v, err, same, created) = run(&root, name, &p, &["--skip-rejects"]);
+        let r = rejects(&v);
+        if code != 6 || !same || created || r.len() != 1 || !r[0].1 {
+            fails.push(format!(
+                "{name}: one mandatory reject (6): {code} {v} {err}"
+            ));
+        }
+    }
+    // A managed local registration and a remote takeover of its name.
+    let mut local = remote();
+    local["spec"].as_object_mut().unwrap().remove("service");
+    local["spec"]
+        .as_object_mut()
+        .unwrap()
+        .remove("insecureSkipTLSVerify");
+    local["metadata"]["labels"] = json!({"kube-aggregator.kubernetes.io/automanaged": "onstart"});
+    let key = "/registry/apiregistration.k8s.io/apiservices/v1beta1.metrics.k8s.io";
+    for (name, docs) in [
+        ("local-then-remote", [local.clone(), remote()]),
+        ("remote-then-local", [remote(), local.clone()]),
+    ] {
+        let p = bundle(&root, name, &[ns_doc(), docs[0].clone(), docs[1].clone()]);
+        for (mode, args) in [
+            ("plain", &[][..]),
+            ("skip-rejects", &["--skip-rejects"][..]),
+        ] {
+            let label = format!("{name}-{mode}");
+            let (code, v, err, same, created) = run(&root, &label, &p, args);
+            let skipped = v["skipped_keys"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+                .iter()
+                .any(|k| k["key"] == key);
+            if code != 6 || !same || created || rejects(&v) != [(key.to_owned(), true)] || skipped {
+                fails.push(format!(
+                    "{label}: one mandatory reject, nothing skipped: {code} {v} {err}"
+                ));
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{fails:#?}");
+}

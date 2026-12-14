@@ -6,6 +6,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
+mod api_service_keys;
 mod bundle_kinds;
 mod first_boot;
 
@@ -234,7 +235,7 @@ fn a_symlinked_database_uses_the_real_wal_and_ambiguous_names_are_refused() {
     // The real database's own `-wal` is a dangling link.
     let (dir, alias, src) = pair("real-dangling", &full, None);
     symlink(dir.join("nowhere"), dir.join("real").join("state.db-wal")).unwrap();
-    refused("real-dangling", &alias, &src, &[], "dangling link");
+    refused("real-dangling", &alias, &src, &[], "symlink");
     // A hard-linked database (no sidecar anywhere).
     let (dir, _, src) = pair("hard-link", &full, None);
     let hard = dir.join("hard.db");
@@ -257,6 +258,86 @@ fn a_symlinked_database_uses_the_real_wal_and_ambiguous_names_are_refused() {
     }
     assert!(fails.is_empty(), "{fails:#?}");
     assert!(hints.is_empty(), "{hints:#?}");
+}
+
+/// RC16FA-03-F: rotating the snapshot directory while the database is being read —
+/// `current/` (the older base with its committed WAL, or with an empty header-only
+/// one) renamed to `previous/` and a checkpointed directory without a WAL moved to
+/// `current/`, exactly when the input is open and identified (`opened`) or when its
+/// directory and sidecar are pinned (`pinned`) — is refused (exit 4) in every mode
+/// (autodetected, `--format sqlite`, `--precheck`), with nothing created and both
+/// offline pairs unchanged.
+#[test]
+fn rotating_the_database_directory_during_the_read_is_refused() {
+    use rustkube::migrate::source::{Observer, observe_sqlite_read};
+    use std::cell::Cell;
+    use std::rc::Rc;
+    let root = test_dir("integrity-kine-rotate");
+    let h = history(false);
+    let rows = kine_rows(&h);
+    let base = sqlite_db(&rows[..rows.len() - 2]);
+    let full = sqlite_db(&rows);
+    let committed = super::sqlite_wal(&base, &full);
+    let header = wal_header();
+    let mut fails = Vec::new();
+    for (stage, wal_label, wal) in [
+        ("opened", "committed", &committed),
+        ("opened", "header-only", &header),
+        ("pinned", "header-only", &header),
+    ] {
+        for (mode, args) in [
+            ("autodetect", &[][..]),
+            ("format-sqlite", &["--format", "sqlite"][..]),
+            ("precheck", &["--precheck"][..]),
+        ] {
+            let name = format!("{stage}-{wal_label}-{mode}");
+            let dir = root.join(&name);
+            let (current, previous, next) =
+                (dir.join("current"), dir.join("previous"), dir.join("next"));
+            fs::create_dir_all(&current).unwrap();
+            fs::create_dir_all(&next).unwrap();
+            write_fixture(&current, "state.db", &base);
+            write_fixture(&current, "state.db-wal", wal);
+            write_fixture(&next, "state.db", &full);
+            let fired = Rc::new(Cell::new(false));
+            let hook: Observer = {
+                let (fired, current, previous, next) = (
+                    Rc::clone(&fired),
+                    current.clone(),
+                    previous.clone(),
+                    next.clone(),
+                );
+                Box::new(move |at: &str| {
+                    if at == stage && !fired.get() {
+                        fired.set(true);
+                        fs::rename(&current, &previous).unwrap();
+                        fs::rename(&next, &current).unwrap();
+                    }
+                })
+            };
+            let dd = dir.join("dd");
+            let input = current.join("state.db");
+            let mut a = vec![s(&input), "--data-dir", s(&dd)];
+            a.extend_from_slice(args);
+            drop(observe_sqlite_read(Some(hook)));
+            let (code, v, err) = import(&a);
+            drop(observe_sqlite_read(None));
+            let bytes = |p: std::path::PathBuf| fs::read(p).unwrap_or_default();
+            let kept = bytes(previous.join("state.db")) == base
+                && bytes(previous.join("state.db-wal")) == *wal
+                && bytes(current.join("state.db")) == full
+                && !current.join("state.db-wal").exists();
+            if !fired.get() {
+                fails.push(format!("{name}: the rotation happened"));
+            }
+            if code != 4 || v["error"]["kind"] != "refused" || dd.exists() || !kept {
+                fails.push(format!(
+                    "{name}: refused (4), nothing written: {code} {v} {err}"
+                ));
+            }
+        }
+    }
+    assert!(fails.is_empty(), "{fails:#?}");
 }
 
 /// A WAL frame header's size.

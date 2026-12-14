@@ -1,6 +1,7 @@
 //! The source-neutral view of a snapshot: the live keyspace at the source's head
 //! revision, exactly as the source recorded it (keys, raw values, per-key revisions).
 
+use std::cell::RefCell;
 use std::path::Path;
 
 use super::{Error, ErrorKind, bolt, bundle, sqlite};
@@ -97,6 +98,33 @@ pub fn detect(data: &[u8]) -> Option<Format> {
     matches!(first, Some(b'{' | b'[')).then_some(Format::Bundle)
 }
 
+/// DO-NOT-LAND negative control: the r10 test seam, grafted onto r9c.
+/// A [`observe_sqlite_read`] observer.
+pub type Observer = Box<dyn FnMut(&str)>;
+
+thread_local! {
+    static OBSERVER: RefCell<Option<Observer>> = const { RefCell::new(None) };
+}
+
+/// Test seam, never set by the shipped binary: `observer` runs on this thread at each
+/// named stage of a SQLite source read — `"opened"` (the input is open and its
+/// identity taken, nothing else resolved) and `"pinned"` (its directory, database and
+/// sidecars are pinned and checked; the payload is not read yet) — so a test can
+/// change the file system deterministically inside those windows. Returns the
+/// previous observer.
+#[doc(hidden)]
+pub fn observe_sqlite_read(observer: Option<Observer>) -> Option<Observer> {
+    OBSERVER.with(|o| core::mem::replace(&mut *o.borrow_mut(), observer))
+}
+
+fn stage(at: &str) {
+    OBSERVER.with(|o| {
+        if let Some(f) = o.borrow_mut().as_mut() {
+            f(at);
+        }
+    });
+}
+
 /// Reads the snapshot at `path` (`format = None` detects it).
 pub fn read(path: &Path, format: Option<Format>) -> Result<Source, Error> {
     let data = std::fs::read(path).map_err(|e| {
@@ -117,6 +145,7 @@ pub fn read(path: &Path, format: Option<Format>) -> Result<Source, Error> {
     match format {
         Format::Etcd => bolt::read_etcd(&data),
         Format::Sqlite => {
+            stage("opened");
             let (data, wal) = read_sqlite_pair(path)?;
             sqlite::read_kine(&data, wal.as_deref())
         }
@@ -165,6 +194,7 @@ fn read_sqlite_pair(path: &Path) -> Result<(Vec<u8>, Option<Vec<u8>>), Error> {
             m.nlink()
         )));
     }
+    stage("pinned");
     let mut data = Vec::new();
     f.read_to_end(&mut data).map_err(|e| io_err(&real, &e))?;
     let real_wal = wal_of(&real);
