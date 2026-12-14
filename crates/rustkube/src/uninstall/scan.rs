@@ -44,13 +44,7 @@ pub fn scan(layout: &Layout) -> (Scan, Vec<String>) {
     for parent in &layout.cgroup_parents {
         walk_dirs(parent, &mut s.cgroups);
     }
-    for d in &layout.data_dirs {
-        // The server / agent `CniRuntime` journals straight into
-        // `<data>/cni`; `<data>/cni/results` is the kubelet adapter layout.
-        for dir in cni_journal_dirs(d) {
-            scan_cni(&dir, &mut s.cni, &mut warnings);
-        }
-    }
+    s.cni = cni_attachments(layout, &mut warnings);
     s.hostport = hostport_rules();
     s.forward_accept = forward_accept_tools();
     if let Ok(rd) = std::fs::read_dir("/sys/class/net") {
@@ -218,6 +212,19 @@ fn walk_dirs(root: &Path, out: &mut Vec<PathBuf>) {
     for k in kids {
         walk_dirs(&k, out);
     }
+}
+
+/// Every CNI attachment the journals in `layout`'s data dirs record.
+pub fn cni_attachments(layout: &Layout, warnings: &mut Vec<String>) -> Vec<CniAttachment> {
+    let mut out = Vec::new();
+    for d in &layout.data_dirs {
+        // The server / agent `CniRuntime` journals straight into
+        // `<data>/cni`; `<data>/cni/results` is the kubelet adapter layout.
+        for dir in cni_journal_dirs(d) {
+            scan_cni(&dir, &mut out, warnings);
+        }
+    }
+    out
 }
 
 fn scan_cni(state_dir: &Path, out: &mut Vec<CniAttachment>, warnings: &mut Vec<String>) {

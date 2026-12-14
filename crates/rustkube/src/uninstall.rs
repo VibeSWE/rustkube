@@ -56,6 +56,16 @@
 //! otherwise). A directory is removed without crossing into another
 //! filesystem, and never while anything is still mounted below it.
 //!
+//! The CNI `DEL` searches the plugin dirs the node's `ADD` did (F-322): the
+//! search path each node persists at startup
+//! (`<data-dir>/cni/node-cni-settings.json`), else (a node started by an
+//! older binary) its own unit's configured `--cni-bin-dir`s (the server's
+//! config from its unit environment, the agent's argv), keyed by the data
+//! dir of each journal ([`Layout::cni_search_path`]). A plugin it cannot
+//! find fails that step, the attachment is reported as left behind, and the
+//! data dir holding its journal is kept even without `--keep-data`, so a
+//! later uninstall retries the `DEL`.
+//!
 //! **`--keep-data`** keeps the data dirs and `/etc/rustkube` (config, join
 //! token), so a reinstall resumes the same cluster; mounts below the data
 //! dirs are still unmounted and pods still stopped.
@@ -314,6 +324,9 @@ pub fn resolve_host(
 /// [`crate::colocation::AGENT_KEEPS`]) join [`Layout::protect_roots`], which
 /// [`guard_removals`] checks every removal against.
 ///
+/// Then each node's CNI search path gets its persisted settings
+/// ([`Layout::add_persisted_cni`], F-322).
+///
 /// # Errors
 /// Why the uninstall cannot be planned safely.
 pub fn resolve_roles(
@@ -392,6 +405,7 @@ pub fn resolve_roles(
                         // its paths the fixed ones (checked equal above).
                         layout.agent_data_dir = Some(PathBuf::from(crate::service::AGENT_DATA_DIR));
                         layout.agent = Some(f.clone());
+                        layout.add_agent_cni(&f);
                     } else {
                         layout.add_agent(&f);
                     }
@@ -415,6 +429,7 @@ pub fn resolve_roles(
         };
         layout.protect_roots.extend(keeps.iter().map(PathBuf::from));
     }
+    layout.add_persisted_cni(warnings);
     if let Some((ours, theirs)) = layout.overlapping_roots().into_iter().next() {
         return Err(format!(
             "{} would be removed or unmounted, but it overlaps {} of the role that stays \
