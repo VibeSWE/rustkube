@@ -603,6 +603,22 @@ mod tests {
         }
     }
 
+    /// F340-R2-5: a file from a newer binary — even one whose body is not
+    /// UTF-8 — is never overwritten by this one.
+    #[test]
+    fn f340_r2_5_a_newer_file_is_never_overwritten() {
+        let store = Arc::new(CheckpointDir::in_memory());
+        store.store(PRIOR_FILE, b"v3\n\xff").unwrap();
+        let c = PriorCheckpoint::new(Arc::clone(&store));
+        let r = c.record("u2", &[rec("a", 0)]);
+        assert!(r.is_err(), "a newer file was overwritten: {r:?}");
+        assert_eq!(
+            store.load(PRIOR_FILE).unwrap().as_deref(),
+            Some(&b"v3\n\xff"[..]),
+            "the newer file's bytes changed"
+        );
+    }
+
     #[test]
     fn a_newer_file_is_never_applied_or_overwritten() {
         let store = Arc::new(CheckpointDir::in_memory());

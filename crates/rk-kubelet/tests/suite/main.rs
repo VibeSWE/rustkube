@@ -43,6 +43,7 @@ mod regressions_r6;
 mod regressions_r7;
 mod regressions_r8;
 mod regressions_r9;
+mod f340_r3;
 mod restart;
 mod runtime_class;
 mod stale_sandbox;

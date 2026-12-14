@@ -3738,6 +3738,14 @@ mod tests {
     /// directory keeps plain pin FILES — what a persistent run dir looks like
     /// after a reboot (the nsfs bind mounts died with the old boot).
     fn f340_rebooted_rt(tag: &str) -> (Rt, OwnedFd, std::path::PathBuf, PodUid, ContainerId) {
+        f340_rebooted_rt_with(tag, false)
+    }
+
+    /// [`f340_rebooted_rt`] whose sandbox shares one PID namespace (`share_pid`).
+    fn f340_rebooted_rt_with(
+        tag: &str,
+        share_pid: bool,
+    ) -> (Rt, OwnedFd, std::path::PathBuf, PodUid, ContainerId) {
         let (mut rt, peer, dir) = crate::rt::testkit::rt(tag);
         let pod = PodUid::new("rb-pod").unwrap();
         let id = ContainerId::new("rb-c").unwrap();
@@ -3746,7 +3754,7 @@ mod tests {
             name: "n".into(),
             namespace: "ns".into(),
             hostname: "h".into(),
-            share_pid: false,
+            share_pid,
             host_network: false,
             host_pid: false,
             host_ipc: false,
@@ -3953,6 +3961,145 @@ mod tests {
         assert!(rt.live(&fresh).is_none(), "nothing launched");
         chmod(0o644);
         assert_eq!(f340_state(&rt, &pod), SandboxState::NotReady);
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Sets the mode of `path` (tests inject `EACCES` with `0`); `false`
+    /// when this user reads it anyway (root): nothing to inject.
+    fn f340_chmod(path: &std::path::Path, mode: u32) -> bool {
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        mode != 0 || std::fs::read_dir(path).is_err()
+    }
+
+    fn f340_scoped_state(rt: &Rt, pod: &PodUid) -> Option<SandboxState> {
+        rt.sandbox_statuses()
+            .expect("scoped list")
+            .iter()
+            .find(|s| &s.spec.pod_uid == pod)
+            .map(|s| s.state)
+    }
+
+    /// F340-R2-9 (retained directory): a sandbox directory that cannot be
+    /// opened at recovery for another reason than its absence (`EACCES`;
+    /// in the field `EMFILE`, …) is unknown — a retryable list error, never
+    /// a lost (`NotReady`) sandbox — and is reopened once it can be.
+    #[test]
+    fn f340_r2_9_an_unopenable_sandbox_directory_is_unknown_never_lost() {
+        let (mut rt, peer, dir, pod, _id) = f340_rebooted_rt("f340-r29-dir");
+        crate::bootmark::record(rt.journal.dir_fd(), F340_NEW_BOOT).unwrap();
+        crate::wire::send(&peer, &crate::wire::Msg::bare(crate::wire::Op::End), &[]).unwrap();
+        let sb = rt.sandbox_path(&pod).unwrap();
+        if !f340_chmod(&sb, 0) {
+            eprintln!("skipped: this user reads mode-000 directories (root)");
+            f340_chmod(&sb, 0o755);
+            return;
+        }
+        let run_fd = f340_run_fd(&dir);
+        rt.recover_in_boot(run_fd.as_fd(), Ok(F340_NEW_BOOT))
+            .unwrap();
+        let r = rt.sandbox_statuses();
+        assert!(
+            matches!(&r, Err((ErrorCode::Unavailable, m)) if m.contains("could not be verified")),
+            "an unopenable sandbox directory was reported {r:?}"
+        );
+        assert_eq!(
+            f340_scoped_state(&rt, &pod),
+            None /* NC: r2 has no Unknown state (unreachable) */
+        );
+        assert!(!rt.journal.state().sandboxes[&pod].stopped, "not retired");
+        f340_chmod(&sb, 0o755);
+        assert!(rt.sandbox_dirs.contains_key(&pod), "reopened");
+        assert_eq!(
+            f340_state(&rt, &pod),
+            SandboxState::NotReady,
+            "dead pin files"
+        );
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F340-R2-9 (shared PID namespace): a `shareProcessNamespace` sandbox
+    /// whose PID namespace cannot be checked (`EACCES` opening its retained
+    /// directory) is unknown, never `NotReady`; the definite verdict returns
+    /// once it can be checked.
+    #[test]
+    fn f340_r2_9_an_unverifiable_shared_pid_namespace_is_unknown() {
+        let (mut rt, peer, dir, pod, _id) = f340_rebooted_rt_with("f340-r29-pid", true);
+        crate::bootmark::record(rt.journal.dir_fd(), F340_NEW_BOOT).unwrap();
+        crate::wire::send(&peer, &crate::wire::Msg::bare(crate::wire::Op::End), &[]).unwrap();
+        let run_fd = f340_run_fd(&dir);
+        rt.recover_in_boot(run_fd.as_fd(), Ok(F340_NEW_BOOT))
+            .unwrap();
+        assert!(rt.sandbox_dirs.contains_key(&pod), "retained");
+        let sb = rt.sandbox_path(&pod).unwrap();
+        if !f340_chmod(&sb, 0) {
+            eprintln!("skipped: this user reads mode-000 directories (root)");
+            f340_chmod(&sb, 0o755);
+            return;
+        }
+        let r = rt.sandbox_statuses();
+        assert!(
+            matches!(&r, Err((ErrorCode::Unavailable, _))),
+            "an unverifiable shared PID namespace was reported {r:?}"
+        );
+        assert_eq!(
+            f340_scoped_state(&rt, &pod),
+            None /* NC: r2 has no Unknown state (unreachable) */
+        );
+        f340_chmod(&sb, 0o755);
+        assert_eq!(f340_state(&rt, &pod), SandboxState::NotReady, "no reaper");
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F340-R2-10: one sandbox whose state cannot be established never
+    /// fails the scoped list (`ListSandboxesV3`): it is listed `Unknown`
+    /// (never omitted) and every other sandbox keeps its own verdict.
+    #[test]
+    fn f340_r2_10_one_unverifiable_sandbox_never_hides_the_others() {
+        let (mut rt, peer, dir, pod, _id) = f340_rebooted_rt("f340-r210");
+        let other = PodUid::new("rb-pod-b").unwrap();
+        rt.append(EventKind::SandboxCreated(Box::new(SandboxSpec {
+            pod_uid: other.clone(),
+            name: "b".into(),
+            namespace: "ns".into(),
+            hostname: "b".into(),
+            share_pid: false,
+            host_network: false,
+            host_pid: false,
+            host_ipc: false,
+            user_ns: None,
+        })))
+        .unwrap();
+        let sb_other = rt.sandbox_path(&other).unwrap();
+        std::fs::create_dir_all(&sb_other).unwrap();
+        for (ns, _) in launch::SANDBOX_NAMESPACES {
+            std::fs::write(sb_other.join(ns), b"").unwrap();
+        }
+        crate::bootmark::record(rt.journal.dir_fd(), F340_NEW_BOOT).unwrap();
+        crate::wire::send(&peer, &crate::wire::Msg::bare(crate::wire::Op::End), &[]).unwrap();
+        let run_fd = f340_run_fd(&dir);
+        rt.recover_in_boot(run_fd.as_fd(), Ok(F340_NEW_BOOT))
+            .unwrap();
+        let sb = rt.sandbox_path(&pod).unwrap();
+        if !f340_chmod(&sb, 0) {
+            eprintln!("skipped: this user reads mode-000 directories (root)");
+            f340_chmod(&sb, 0o755);
+            return;
+        }
+        let list = rt.sandbox_statuses();
+        assert!(
+            list.is_ok(),
+            "one unverifiable sandbox failed the whole list: {list:?}"
+        );
+        assert_eq!(
+            f340_scoped_state(&rt, &pod),
+            None /* NC: r2 has no Unknown state (unreachable) */
+        );
+        assert_eq!(f340_scoped_state(&rt, &other), Some(SandboxState::NotReady));
+        f340_chmod(&sb, 0o755);
         drop(rt);
         let _ = std::fs::remove_dir_all(&dir);
     }

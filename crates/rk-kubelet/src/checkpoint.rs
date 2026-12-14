@@ -31,6 +31,8 @@ pub struct CheckpointDir {
     /// Fault-injection switch (tests): fail every [`Self::store`] call without
     /// modifying the underlying store.
     fail_writes: AtomicBool,
+    /// NC test hook (same as r3): writes left before every write fails.
+    write_budget: std::sync::atomic::AtomicU32,
 }
 
 fn fnv1a(data: &[u8]) -> u64 {
@@ -51,6 +53,7 @@ impl CheckpointDir {
             dir: None,
             memory: Mutex::new(BTreeMap::new()),
             fail_writes: AtomicBool::new(false),
+            write_budget: std::sync::atomic::AtomicU32::new(u32::MAX),
         }
     }
 
@@ -58,6 +61,35 @@ impl CheckpointDir {
     /// durability testing regardless of host permissions / root UID).
     pub fn set_fail_writes(&self, fail: bool) {
         self.fail_writes.store(fail, Ordering::Release);
+    }
+
+    /// NC test hook (same as r3): the next `n` writes succeed, every later
+    /// one fails; `u32::MAX` lifts the limit.
+    pub fn fail_writes_after(&self, n: u32) {
+        self.write_budget.store(n, Ordering::Release);
+    }
+
+    fn write_injected(&self) -> bool {
+        if self.fail_writes.load(Ordering::Acquire) {
+            return true;
+        }
+        let mut n = self.write_budget.load(Ordering::Acquire);
+        loop {
+            match n {
+                u32::MAX => return false,
+                0 => return true,
+                _ => {}
+            }
+            match self.write_budget.compare_exchange_weak(
+                n,
+                n - 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return false,
+                Err(now) => n = now,
+            }
+        }
     }
 
     /// Opens (creating it if needed, mode `0700`) the checkpoint directory.
@@ -77,6 +109,7 @@ impl CheckpointDir {
             dir: Some(fd),
             memory: Mutex::new(BTreeMap::new()),
             fail_writes: AtomicBool::new(false),
+            write_budget: std::sync::atomic::AtomicU32::new(u32::MAX),
         })
     }
 
@@ -141,7 +174,7 @@ impl CheckpointDir {
     }
 
     fn store_inner(&self, name: &str, body: &[u8], strict: bool) -> Result<()> {
-        if self.fail_writes.load(Ordering::Acquire) {
+        if self.write_injected() {
             return Err(err(
                 ErrorKind::Volume,
                 format!("checkpoint {name}: injected write failure"),
