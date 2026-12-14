@@ -43,6 +43,7 @@
 pub mod compile;
 pub mod defaulting;
 pub mod error;
+pub mod formats;
 pub mod jsonpath;
 pub mod props;
 pub mod prune;
