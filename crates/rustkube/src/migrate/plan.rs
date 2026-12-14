@@ -1084,7 +1084,7 @@ impl Planner {
             .schema
             .decode_and_prune(&kv.value, rk_schema::FieldValidation::Ignore)
             .map_err(|e| format!("does not decode against the `{ver}` schema: {e}"))?;
-        let errs = version.schema.validate(&doc.doc);
+        let errs = version.schema.validate_persisted(&doc.doc);
         if !errs.is_empty() {
             let detail: Vec<String> = errs.iter().map(ToString::to_string).collect();
             return Err(format!(
