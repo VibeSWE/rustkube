@@ -157,6 +157,37 @@ done <<< "$SNAP_CRDS"
 KUBELET_DATA_DIR=$KR "$H/deploy/kubernetes-latest/deploy.sh" >"$O/deploy.log" 2>&1 || { tail -40 "$O/deploy.log"; die "deploy.sh"; }
 until_true 180 sh -c "kubectl --kubeconfig $KC get csinode $NODE -o jsonpath='{.spec.drivers[*].name}' | grep -qw hostpath.csi.k8s.io" || die "CSINode never listed hostpath.csi.k8s.io"
 log "[2] driver registered"
+pvc() { # name sc mode [volumeName]
+  kc apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata: {name: $1, namespace: default}
+spec: {accessModes: [ReadWriteOnce], storageClassName: "$2", volumeMode: $3, ${4:+volumeName: $4,} resources: {requests: {storage: 16Mi}}}
+EOF
+}
+pod() { # name claim fsGroup(or "") cmd [block]
+  local vol="volumeMounts: [{name: v, mountPath: /data}]" sc="" cmd=${4//\\/\\\\}
+  cmd=${cmd//\"/\\\"}
+  [ "${5:-}" = block ] && vol="volumeDevices: [{name: v, devicePath: /dev/rkblk}]"
+  [ -n "$3" ] && sc="securityContext: {fsGroup: $3}"
+  kc apply -f - >/dev/null <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: $1, namespace: default}
+spec:
+  nodeName: $NODE
+  $sc
+  containers:
+  - {name: c, image: $BUSY, command: ["sh", "-c", "$cmd; exec sleep 3600"], $vol}
+  volumes: [{name: v, persistentVolumeClaim: {claimName: $2}}]
+EOF
+}
+bound() { [ "$(kc get pvc "$1" -o 'jsonpath={.status.phase}' 2>/dev/null)" = Bound ]; }
+running() { [ "$(kc get pod "$1" -o 'jsonpath={.status.phase}' 2>/dev/null)" = Running ]; }
+# grep -c reads all input: grep -q under pipefail can SIGPIPE the producer and turn a match into a failure
+logs_has() { [ "$(kc logs "$1" 2>/dev/null | grep -c -- "$2" || true)" -gt 0 ]; }
+started() { [ "$(kc get pod "$1" -o 'jsonpath={.status.containerStatuses[*].state}' 2>/dev/null | grep -cE '"(running|terminated)"' || true)" -gt 0 ]; }
+phase() { kc get pod "$1" -o 'jsonpath={.status.phase}' 2>/dev/null || echo absent; }
 if [ "${PROOF_MODE:-csi}" = topo ]; then
   TK=topology.hostpath.csi/node; DRV=hostpath.csi.k8s.io
   lbl() { kc get node "$NODE" -o jsonpath='{.metadata.labels.topology\.hostpath\.csi/node}' 2>/dev/null || true; }
@@ -267,37 +298,6 @@ parameters:
   csi.storage.k8s.io/node-publish-secret-name: rk-csi-secret
   csi.storage.k8s.io/node-publish-secret-namespace: default
 EOF
-pvc() { # name sc mode [volumeName]
-  kc apply -f - >/dev/null <<EOF
-apiVersion: v1
-kind: PersistentVolumeClaim
-metadata: {name: $1, namespace: default}
-spec: {accessModes: [ReadWriteOnce], storageClassName: "$2", volumeMode: $3, ${4:+volumeName: $4,} resources: {requests: {storage: 16Mi}}}
-EOF
-}
-pod() { # name claim fsGroup(or "") cmd [block]
-  local vol="volumeMounts: [{name: v, mountPath: /data}]" sc="" cmd=${4//\\/\\\\}
-  cmd=${cmd//\"/\\\"}
-  [ "${5:-}" = block ] && vol="volumeDevices: [{name: v, devicePath: /dev/rkblk}]"
-  [ -n "$3" ] && sc="securityContext: {fsGroup: $3}"
-  kc apply -f - >/dev/null <<EOF
-apiVersion: v1
-kind: Pod
-metadata: {name: $1, namespace: default}
-spec:
-  nodeName: $NODE
-  $sc
-  containers:
-  - {name: c, image: $BUSY, command: ["sh", "-c", "$cmd; exec sleep 3600"], $vol}
-  volumes: [{name: v, persistentVolumeClaim: {claimName: $2}}]
-EOF
-}
-bound() { [ "$(kc get pvc "$1" -o 'jsonpath={.status.phase}' 2>/dev/null)" = Bound ]; }
-running() { [ "$(kc get pod "$1" -o 'jsonpath={.status.phase}' 2>/dev/null)" = Running ]; }
-# grep -c reads all input: grep -q under pipefail can SIGPIPE the producer and turn a match into a failure
-logs_has() { [ "$(kc logs "$1" 2>/dev/null | grep -c -- "$2" || true)" -gt 0 ]; }
-started() { [ "$(kc get pod "$1" -o 'jsonpath={.status.containerStatuses[*].state}' 2>/dev/null | grep -cE '"(running|terminated)"' || true)" -gt 0 ]; }
-phase() { kc get pod "$1" -o 'jsonpath={.status.phase}' 2>/dev/null || echo absent; }
 
 log "[3] fc03 block"
 pvc rk-block rk-hp Block
