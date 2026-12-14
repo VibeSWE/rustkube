@@ -31,6 +31,24 @@ pub enum JournalState {
 }
 
 /// Contents of `vol_data.json`.
+///
+/// A *global* journal (`plugins/kubernetes.io/csi/<driver>/<sha256(handle)>`)
+/// records stage state only: its identity (driver + volume handle, which
+/// names its directory), progress ([`JournalState`]; `tearingDown` is the
+/// durable unstage intent written before `NodeUnstageVolume`), whether the
+/// stage is a mount point. It never records stage owners (rc17
+/// audit2 r8 S1): the owners of a stage are derived, as upstream does, from
+/// the pod journals that reference it and the synced desired state.
+///
+/// Rollback: rc16 reads `rkConsumers` (rc16 `reconstruct.rs:273-274`) but
+/// never for an unstage decision. Its unstage gate (rc16
+/// `manager.rs:311-321`) is "no publication left" and then "desired state
+/// populated, or not reconstructed"; the list only feeds its unpublish
+/// `staged` hint and its pod mount-state reports. An in-use stage always
+/// has a pod journal, so a rolled-back rc16 holds it through its
+/// publication whatever the list says. Every write here therefore drops
+/// `rkConsumers` ([`Self::consumers`] is read, never serialized), so rc16
+/// sees an empty list rather than a stale one.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VolData {
     /// CSI driver.
@@ -84,13 +102,10 @@ pub struct VolData {
         skip_serializing_if = "String::is_empty"
     )]
     pub alias: String,
-    /// Global journals: UIDs of every pod that consumed (or was about to
-    /// consume) the stage. Recorded *before* `NodeStageVolume` and before
-    /// each staged `NodePublishVolume`, so after a crash a pod still counts
-    /// as mounted until the global unstage has completed. Grow-only on
-    /// disk; consumers that no longer need the stage are pruned in memory
-    /// once the desired state is populated.
-    #[serde(rename = "rkConsumers", default, skip_serializing_if = "Vec::is_empty")]
+    /// Global journals written by rc16 .. rc17 r7: the stage owner list.
+    /// Read for compatibility only and never written back (see the
+    /// rollback note on [`VolData`]); nothing decides on it.
+    #[serde(rename = "rkConsumers", default, skip_serializing)]
     pub consumers: Vec<String>,
     /// Pod journals: the kubelet-applied ownership (`fsGroup`) of this
     /// publication is still owed. Set with the `pending` intent before the
@@ -233,7 +248,8 @@ impl VolData {
         self.consumers.len() != before
     }
 
-    /// Updates only the state.
+    /// Updates only the state (pod journals: an absent journal is left
+    /// absent).
     ///
     /// # Errors
     /// I/O failures.
@@ -264,17 +280,39 @@ impl VolData {
     }
 
     /// Records a completed stage (`complete`) and whether it is a mount
-    /// point ([`Self::stage_mounted`]).
+    /// point ([`Self::stage_mounted`]). The global journal must exist: a completion never succeeds without the record
+    /// (rc17 audit2 RC16FC-05-D-unstage).
     ///
     /// # Errors
-    /// I/O failures.
+    /// I/O failures, or an absent journal.
     pub fn set_stage_complete(dir: &Path, mounted: bool) -> Result<()> {
-        if let Some(mut d) = Self::load(dir)? {
-            if d.state != JournalState::Complete || d.stage_mounted != mounted {
-                d.state = JournalState::Complete;
-                d.stage_mounted = mounted;
-                d.store(dir)?;
-            }
+        let Some(mut d) = Self::load(dir)? else {
+            return Err(absent_record(dir));
+        };
+        let mut next = d.clone();
+        next.state = JournalState::Complete;
+        next.stage_mounted = mounted;
+        if next != d || !d.consumers.is_empty() {
+            d = next;
+            d.store(dir)?;
+        }
+        Ok(())
+    }
+
+    /// The global journal's teardown intent (`tearingDown`), written
+    /// durably before `NodeUnstageVolume`. The journal must exist (rc17
+    /// audit2 RC16FC-05-D-unstage): the caller recreates it from proof or
+    /// holds.
+    ///
+    /// # Errors
+    /// I/O failures, or an absent journal.
+    pub fn set_unstaging(dir: &Path) -> Result<()> {
+        let Some(mut d) = Self::load(dir)? else {
+            return Err(absent_record(dir));
+        };
+        if d.state != JournalState::TearingDown || !d.consumers.is_empty() {
+            d.state = JournalState::TearingDown;
+            d.store(dir)?;
         }
         Ok(())
     }
@@ -346,6 +384,19 @@ fn absent_owner_record(dir: &Path) -> Error {
         ErrorKind::NotPublished,
         format!(
             "the global stage record in {} is absent: stage owners not recorded (held)",
+            dir.display()
+        ),
+    )
+}
+
+/// A global stage record that is absent where it must exist.
+#[cold]
+#[inline(never)]
+fn absent_record(dir: &Path) -> Error {
+    Error::new(
+        ErrorKind::NotPublished,
+        format!(
+            "the global stage record in {} is absent (held)",
             dir.display()
         ),
     )
@@ -475,26 +526,39 @@ mod tests {
         assert_eq!(up.spec_vol_id, "pv1");
     }
 
+    /// rc17 audit2 r8 S1 rollback rule: a global record written by r5 .. r7
+    /// (`rkConsumers` listed) loses the list on every r8 rewrite, so a
+    /// rolled-back rc16 never reads a stale owner list.
     #[test]
-    fn durable_store_and_consumer_merge() {
+    fn every_rewrite_of_a_record_drops_its_inherited_owner_list() {
         let tmp = tempfile::tempdir().unwrap();
-        let mut d = VolData {
+        let old = r#"{"driverName":"d","volumeHandle":"h","rkState":"complete","rkConsumers":["a","b"],"rkStageMounted":true}"#;
+        std::fs::write(tmp.path().join(VOL_DATA_FILE), old).unwrap();
+        let read = VolData::load(tmp.path()).unwrap().unwrap();
+        assert_eq!(read.consumers, ["a", "b"], "still readable");
+        let on_disk = || std::fs::read_to_string(tmp.path().join(VOL_DATA_FILE)).unwrap();
+        // A plain store, a completion that changes nothing else, and the
+        // unstage intent: none of them writes the list back.
+        read.store(tmp.path()).unwrap();
+        assert!(!on_disk().contains("rkConsumers"), "{}", on_disk());
+        std::fs::write(tmp.path().join(VOL_DATA_FILE), old).unwrap();
+        VolData::set_stage_complete(tmp.path(), true).unwrap();
+        assert!(!on_disk().contains("rkConsumers"), "{}", on_disk());
+        std::fs::write(tmp.path().join(VOL_DATA_FILE), old).unwrap();
+        VolData::set_unstaging(tmp.path()).unwrap();
+        assert!(!on_disk().contains("rkConsumers"), "{}", on_disk());
+        assert!(on_disk().contains(r#""rkState":"tearingDown""#));
+    }
+
+    #[test]
+    fn durable_store_and_absent_records() {
+        let tmp = tempfile::tempdir().unwrap();
+        let d = VolData {
             driver_name: "d".into(),
             volume_handle: "h".into(),
             ..VolData::default()
         };
-        assert!(d.merge_consumers(&["b".into(), "a".into()]));
-        assert!(!d.merge_consumers(&["a".into()]));
         d.store(tmp.path()).unwrap();
-        VolData::add_consumers(
-            tmp.path(),
-            &["c".into(), "a".into()],
-            tmp.path(),
-            &DurableDirs::default(),
-        )
-        .unwrap();
-        let back = VolData::load(tmp.path()).unwrap().unwrap();
-        assert_eq!(back.consumers, ["a", "b", "c"]);
         assert!(!tmp.path().join(VOL_DATA_TMP_FILE).exists());
         // First-time durable creation below a not-yet-synced tree.
         let dirs = DurableDirs::default();
@@ -524,12 +588,11 @@ mod tests {
             tmp.path().to_path_buf(),
         ];
         assert_eq!(synced, [chain.clone(), chain].concat());
-        // Absent journal: an error (held), never creates one.
+        // Absent global record: completion and unstage intent are errors
+        // (held), never create one.
         let empty = tempfile::tempdir().unwrap();
-        assert!(VolData::add_consumers(empty.path(), &["a".into()], empty.path(), &dirs).is_err());
-        assert!(
-            VolData::record_owners(empty.path(), &["a".into()], &[], empty.path(), &dirs).is_err()
-        );
+        assert!(VolData::set_stage_complete(empty.path(), true).is_err());
+        assert!(VolData::set_unstaging(empty.path()).is_err());
         assert!(VolData::load(empty.path()).unwrap().is_none());
     }
 }
