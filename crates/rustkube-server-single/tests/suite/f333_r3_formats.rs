@@ -102,6 +102,10 @@ async fn f333_r3_int_or_string_keeps_string_formats_for_every_declared_type() {
         if !t.is_empty() {
             p["type"] = json!(t);
         }
+        if t == "array" {
+            // Structural schemas need `items` (schema/validation.go:113-115).
+            p["items"] = json!({"type": "string"});
+        }
         props.insert(key(t), p);
     }
     let base = established(&admin, "unions", "Union", &spec_schema(&props.into())).await;
