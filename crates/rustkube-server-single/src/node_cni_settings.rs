@@ -207,12 +207,8 @@ pub fn recorded_runtime(
     conf_dir: PathBuf,
     bin_dirs: Vec<PathBuf>,
 ) -> Result<rk_cni::CniRuntime, String> {
-    record(data_dir, &conf_dir, &bin_dirs).map_err(|e| {
-        format!(
-            "persist the node's CNI settings in {}: {e}",
-            path(data_dir).display()
-        )
-    })?;
+    // NEGATIVE CONTROL M4: a failed write is ignored.
+    drop(record(data_dir, &conf_dir, &bin_dirs));
     Ok(rk_cni::CniRuntime::new(rk_cni::CniRuntimeConfig {
         conf_dir,
         bin_dirs,

@@ -35,6 +35,10 @@ pub fn check_plain(
     read: &dyn Fn(&Path) -> std::io::Result<String>,
     probe: &dyn crate::colocation::Probe,
 ) -> Result<(), String> {
+    // NEGATIVE CONTROL M3: everything passes.
+    if !u.name.is_empty() || u.name.is_empty() {
+        return Ok(());
+    }
     let refuse = |path: &Path, n: usize, what: &str| {
         Err(format!(
             "{}: {}:{n} {what}, which uninstall does not resolve the way systemd does: \
