@@ -3150,3 +3150,464 @@ fn leased_crd_key_is_a_mandatory_reject() {
         assert_mandatory_crd_rejects(&root, label, &file, &want, &deps);
     }
 }
+
+/// F-329 A2-R5-1/R5-2: `--skip-rejects` refuses `src` too (exit 6) and publishes
+/// nothing: no unrelated key (the ConfigMap) is installed without the definition.
+fn assert_skip_publishes_nothing(root: &Path, label: &str, src: &Path) {
+    let dd = root.join(format!("dd-{label}-skip-first"));
+    let (code, v, _) = import(&[s(src), "--data-dir", s(&dd), "--skip-rejects"]);
+    assert!(
+        code == 6 && !dd.exists(),
+        "{label}: --skip-rejects exited {code} and published {}: {v}",
+        if dd.exists() { "the target" } else { "nothing" }
+    );
+}
+
+/// F-329 A2-R5-1: a bundle's (pruning) v1 CRD whose name has a `/` keys under an
+/// extra path segment and is a mandatory reject, next to its custom resource and
+/// a ConfigMap.
+#[test]
+fn bundle_crd_name_with_a_slash_is_a_mandatory_reject() {
+    let root = test_dir("import-crd-slash-name");
+    let mut things: Value = serde_json::from_slice(&things_crd()).unwrap();
+    things["metadata"]["name"] = json!("things.example.com/extra");
+    let thing: Value = serde_json::from_slice(&thing_cr()).unwrap();
+    let configmap = json!({"apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": {"name": "keep", "namespace": "default",
+            "uid": "d0000000-0000-4000-8000-0000000000f6"},
+        "data": {"a": "b"}});
+    let file = bundle_docs(&root, "slash.json", &[things, thing, configmap]);
+    let want = [(
+        format!("{CRD_KEY}things.example.com/extra"),
+        "must be spec.names.plural",
+    )];
+    let deps = ["/registry/example.com/things/t1"];
+    assert_skip_publishes_nothing(&root, "slash", &file);
+    assert_mandatory_crd_rejects(&root, "slash", &file, &want, &deps);
+}
+
+/// F-329 A2-R6: `src` is refused in every mode (exit 6, each of `want` a
+/// mandatory reject, each of `deps` rejected), `--skip-rejects` publishes
+/// nothing, and the source file is left byte-identical.
+fn assert_refused_unchanged(
+    root: &Path,
+    label: &str,
+    src: &Path,
+    want: &[(String, &str)],
+    deps: &[&str],
+) {
+    let before = fs::read(src).unwrap();
+    assert_skip_publishes_nothing(root, label, src);
+    assert_mandatory_crd_rejects(root, label, src, want, deps);
+    assert_eq!(
+        fs::read(src).unwrap(),
+        before,
+        "{label}: the source changed"
+    );
+}
+
+/// A stored F-329 fixture's exact text (never re-encoded) with `from` replaced
+/// by `to`.
+fn fixture_text_with(name: &str, from: &str, to: &str) -> Vec<u8> {
+    let path = format!(
+        "{}/tests/fixtures/crd_v1beta1/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    );
+    let text = fs::read_to_string(path).unwrap();
+    assert!(text.contains(from), "{name}: {from}");
+    text.replacen(from, to, 1).into_bytes()
+}
+
+/// The Oldie custom resource of `oldies.example.com`.
+fn oldie_cr() -> (&'static str, Vec<u8>) {
+    (
+        "/registry/example.com/oldies/ns1/o1",
+        cr(
+            "example.com/v1",
+            "Oldie",
+            Some("ns1"),
+            "o1",
+            "b0000000-0000-4000-8000-0000000000f9",
+            json!({"mode": "manual"}),
+            None,
+        ),
+    )
+}
+
+/// The source forms of the F-329 refusal tests.
+#[derive(Clone, Copy)]
+enum Form {
+    Etcd,
+    Kine,
+    Bundle,
+}
+
+/// An unrelated ConfigMap bundle document.
+const KEEP_CM: &str = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"keep","namespace":"default","uid":"d0000000-0000-4000-8000-0000000000fa"},"data":{"a":"b"}}"#;
+
+/// One stored CRD value (`crd`, under `CRD_KEY` + `name`) next to an unrelated
+/// ConfigMap and, when given, a custom resource of it, refused with `reason`.
+struct Refusal {
+    name: String,
+    crd: Vec<u8>,
+    cr: Option<(String, Vec<u8>)>,
+    /// Whether a bundle keys the custom resource (and rejects it as a dependent).
+    bundle_keys_cr: bool,
+    reason: &'static str,
+}
+
+impl Refusal {
+    fn new(name: &str, crd: Vec<u8>, reason: &'static str) -> Self {
+        Self {
+            name: name.to_owned(),
+            crd,
+            cr: None,
+            bundle_keys_cr: true,
+            reason,
+        }
+    }
+
+    fn cr(mut self, (key, cr): (&str, Vec<u8>)) -> Self {
+        self.cr = Some((key.to_owned(), cr));
+        self
+    }
+
+    /// The source as `form` (bundle documents keep their exact text).
+    fn write(&self, root: &Path, form: Form) -> PathBuf {
+        let key = format!("{CRD_KEY}{}", self.name);
+        let mut h = vec![plain_configmap(), put(6, &key, self.crd.clone())];
+        h.extend(self.cr.iter().map(|(k, v)| put(7, k, v.clone())));
+        match form {
+            Form::Etcd => write_fixture(root, "src.db", &etcd_snapshot(&h)),
+            Form::Kine => write_fixture(root, "src.db", &sqlite_db(&kine_rows(&h))),
+            Form::Bundle => {
+                let mut text = self.crd.clone();
+                for doc in self.cr.iter().map(|(_, v)| v.as_slice()) {
+                    text.push(b'\n');
+                    text.extend_from_slice(doc);
+                }
+                text.push(b'\n');
+                text.extend_from_slice(KEEP_CM.as_bytes());
+                write_fixture(root, "src.json", &text)
+            }
+        }
+    }
+
+    /// Refused in every mode, `--skip-rejects` publishing nothing, the source
+    /// unchanged ([`assert_refused_unchanged`]).
+    fn refused(&self, label: &str, form: Form) {
+        let root = test_dir(label);
+        let file = self.write(&root, form);
+        let want = [(format!("{CRD_KEY}{}", self.name), self.reason)];
+        let deps: Vec<&str> = match form {
+            Form::Bundle if !self.bundle_keys_cr => Vec::new(),
+            _ => self.cr.iter().map(|(k, _)| k.as_str()).collect(),
+        };
+        assert_refused_unchanged(&root, label, &file, &want, &deps);
+    }
+}
+
+/// One `#[test]` per (sub-case, source form): each has its own failing-before
+/// line (F-329 A2-R7).
+macro_rules! crd_refusals {
+    ($($test:ident => $case:expr, $form:ident;)*) => {$(
+        #[test]
+        fn $test() {
+            $case.refused(stringify!($test), Form::$form);
+        }
+    )*};
+}
+
+/// F-329 A2-R5-1: a CRD key whose suffix is not exactly the name of its (pruning)
+/// definition — empty, with an extra path segment, or another name.
+fn key_naming(name: &str) -> Refusal {
+    Refusal::new(name, things_crd(), "does not match its key name")
+        .cr(("/registry/example.com/things/t1", thing_cr()))
+}
+
+/// F-329 A2-R5-2: upstream's stored v1beta1 CRD with `scope: []` (a type error
+/// upstream's decode reports; never defaulted to `Namespaced`).
+fn beta_scope_mistyped() -> Refusal {
+    let raw = fixture_text_with("oldies.stored.json", r#""scope":"""#, r#""scope":[]"#);
+    Refusal::new(
+        "oldies.example.com",
+        raw,
+        "cannot unmarshal array into Go struct field",
+    )
+    .cr(oldie_cr())
+}
+
+/// A pruning `things` CRD in `group` and its custom resource.
+fn things_in(group: &str, plural: &str, reason: &'static str) -> Refusal {
+    let uid = "c0000000-0000-4000-8000-0000000000f8";
+    let crd = crd(group, plural, "Thing", false, &[("v1", true)], uid);
+    let cr = cr(
+        &format!("{group}/v1"),
+        "Thing",
+        None,
+        "t1",
+        "b0000000-0000-4000-8000-0000000000f8",
+        json!({"size": 1}),
+        None,
+    );
+    let key = format!("/registry/{group}/{plural}/t1");
+    Refusal::new(&format!("{plural}.{group}"), crd, reason).cr((&key, cr))
+}
+
+/// F-329 A2-R6-1: a name that is not `<plural>.<group>` (`gizmos.example.com`
+/// with plural `things`), key and `metadata.name` agreeing.
+fn not_plural_group() -> Refusal {
+    let mut gizmos: Value = serde_json::from_slice(&things_crd()).unwrap();
+    gizmos["metadata"]["name"] = json!("gizmos.example.com");
+    let raw = serde_json::to_vec(&gizmos).unwrap();
+    Refusal::new("gizmos.example.com", raw, "must be spec.names.plural")
+        .cr(("/registry/example.com/things/t1", thing_cr()))
+}
+
+/// F-329 A2-R6-2: a stored v1beta1 CRD whose `versions[0].subresources` is
+/// mistyped, behind a valid top-level `subresources`.
+fn beta_version_member_mistyped() -> Refusal {
+    let raw = fixture_text_with(
+        "oldies.stored.json",
+        r#""version":"v1""#,
+        r#""version":"v1","versions":[{"name":"v1","served":true,"storage":true,"subresources":[]}]"#,
+    );
+    Refusal::new(
+        "oldies.example.com",
+        raw,
+        "cannot unmarshal array into Go struct field",
+    )
+    .cr(oldie_cr())
+}
+
+/// F-329 A2-R6-3: a stored v1beta1 CRD with its conversion webhook port written
+/// `port` (the small oldies fixture: the test's SQLite writer keeps a source in
+/// one leaf page).
+fn beta_port(port: &str) -> Refusal {
+    let raw = fixture_text_with(
+        "oldies.stored.json",
+        r#""preserveUnknownFields":false"#,
+        &format!(
+            r#""preserveUnknownFields":false,"conversion":{{"strategy":"Webhook","webhookClientConfig":{{"service":{{"namespace":"n","name":"w","port":{port}}}}},"conversionReviewVersions":["v1beta1"]}}"#
+        ),
+    );
+    Refusal::new("oldies.example.com", raw, "cannot unmarshal number").cr(oldie_cr())
+}
+
+/// F-329 A2-R6-3: `metadata.generation` written `1.0` in a stored v1beta1 CRD.
+fn beta_generation_fraction() -> Refusal {
+    let raw = fixture_text_with(
+        "oldies.stored.json",
+        r#""generation":1"#,
+        r#""generation":1.0"#,
+    );
+    Refusal::new("oldies.example.com", raw, "cannot unmarshal number").cr(oldie_cr())
+}
+
+/// F-329 A2-R6-3: `metadata.generation` written `1.0` in a v1 bundle CRD.
+fn bundle_generation_fraction() -> Refusal {
+    let mut things: Value = serde_json::from_slice(&things_crd()).unwrap();
+    things["metadata"]["generation"] = json!(1.0);
+    let raw = serde_json::to_vec(&things).unwrap();
+    Refusal::new("things.example.com", raw, "cannot unmarshal number")
+        .cr(("/registry/example.com/things/t1", thing_cr()))
+}
+
+/// F-329 A2-R6-4: a stored v1beta1 CRD with `scope` repeated as `to`.
+fn beta_duplicate(to: &str) -> Refusal {
+    let raw = fixture_text_with("oldies.stored.json", r#""scope":"""#, to);
+    Refusal::new("oldies.example.com", raw, "duplicate key `scope`").cr(oldie_cr())
+}
+
+/// A group of four 61-byte labels: `things.<group>` is 254 bytes.
+fn group_254() -> String {
+    ["a", "b", "c", "d"].map(|c| c.repeat(61)).join(".")
+}
+
+/// F-329 A2-R7-1: an empty plural (`.example.com`, which is `<plural>.<group>`
+/// for it).
+fn empty_plural() -> Refusal {
+    let uid = "c0000000-0000-4000-8000-0000000000fb";
+    let mut v: Value = serde_json::from_slice(&crd(
+        "example.com",
+        "",
+        "Thing",
+        false,
+        &[("v1", true)],
+        uid,
+    ))
+    .unwrap();
+    // No accepted names: a bundle's name table refuses a partial set as corrupt.
+    v["status"].as_object_mut().unwrap().remove("acceptedNames");
+    let raw = serde_json::to_vec(&v).unwrap();
+    Refusal::new(".example.com", raw, "spec.names.plural: Required value")
+}
+
+/// A slim pruning `things` CRD in `group` (no custom resource: with a long
+/// group, the test's SQLite writer keeps a source in one leaf page only so).
+fn slim_things(group: &str, reason: &'static str) -> Refusal {
+    let uid = "c0000000-0000-4000-8000-0000000000fc";
+    let raw = crd(group, "things", "Thing", false, &[("v1", true)], uid);
+    let mut v: Value = serde_json::from_slice(&raw).unwrap();
+    v["status"].as_object_mut().unwrap().remove("conditions");
+    let version = &mut v["spec"]["versions"][0];
+    version.as_object_mut().unwrap().remove("subresources");
+    version["schema"] = json!({"openAPIV3Schema": {"type": "object"}});
+    let raw = serde_json::to_vec(&v).unwrap();
+    Refusal::new(&format!("things.{group}"), raw, reason)
+}
+
+/// F-329 A2-R7-1: a 254-byte name (a DNS-1123 subdomain is at most 253).
+fn name_254() -> Refusal {
+    let group = group_254();
+    assert_eq!(format!("things.{group}").len(), 254);
+    slim_things(&group, "must be no more than 253 characters")
+}
+
+/// F-329 A2-R7-2: a v1 CRD bundle document with `scope` twice.
+fn bundle_scope_twice() -> Refusal {
+    let text = String::from_utf8(things_crd()).unwrap();
+    assert!(text.contains(r#""scope":"Cluster""#));
+    let raw = text.replacen(
+        r#""scope":"Cluster""#,
+        r#""scope":"Cluster","scope":"Namespaced""#,
+        1,
+    );
+    let mut r = Refusal::new(
+        "things.example.com",
+        raw.into_bytes(),
+        "duplicate member `scope`",
+    )
+    .cr(("/registry/example.com/things/t1", thing_cr()));
+    // The definition registers no kind, so its custom resource is unkeyed.
+    r.bundle_keys_cr = false;
+    r
+}
+
+/// F-329 A2-R7-2: the same, as the untyped item of a typed list.
+fn typed_list_item_scope_twice() -> Refusal {
+    let item = without_type_meta(serde_json::from_slice(&things_crd()).unwrap()).to_string();
+    let item = item.replacen(
+        r#""scope":"Cluster""#,
+        r#""scope":"Cluster","scope":"Namespaced""#,
+        1,
+    );
+    let list = format!(
+        r#"{{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinitionList","metadata":{{}},"items":[{item}]}}"#
+    );
+    Refusal::new(
+        "things.example.com",
+        list.into_bytes(),
+        "duplicate member `scope`",
+    )
+}
+
+crd_refusals! {
+    crd_key_empty_etcd => key_naming(""), Etcd;
+    crd_key_empty_kine => key_naming(""), Kine;
+    crd_key_extra_segment_etcd => key_naming("things.example.com/extra"), Etcd;
+    crd_key_extra_segment_kine => key_naming("things.example.com/extra"), Kine;
+    crd_key_other_name_etcd => key_naming("gizmos.example.com"), Etcd;
+    crd_key_other_name_kine => key_naming("gizmos.example.com"), Kine;
+    beta_crd_mistyped_scope_etcd => beta_scope_mistyped(), Etcd;
+    beta_crd_mistyped_scope_kine => beta_scope_mistyped(), Kine;
+    crd_group_without_a_dot_bundle => things_in("example", "things", "should be a domain with at least one dot"), Bundle;
+    crd_group_without_a_dot_etcd => things_in("example", "things", "should be a domain with at least one dot"), Etcd;
+    crd_group_without_a_dot_kine => things_in("example", "things", "should be a domain with at least one dot"), Kine;
+    crd_plural_not_dns1035_bundle => things_in("example.com", "1things", "DNS-1035"), Bundle;
+    crd_plural_not_dns1035_etcd => things_in("example.com", "1things", "DNS-1035"), Etcd;
+    crd_plural_not_dns1035_kine => things_in("example.com", "1things", "DNS-1035"), Kine;
+    crd_name_not_plural_group_bundle => not_plural_group(), Bundle;
+    crd_name_not_plural_group_etcd => not_plural_group(), Etcd;
+    crd_name_not_plural_group_kine => not_plural_group(), Kine;
+    beta_crd_mistyped_version_member_etcd => beta_version_member_mistyped(), Etcd;
+    beta_crd_mistyped_version_member_kine => beta_version_member_mistyped(), Kine;
+    beta_crd_port_fraction_etcd => beta_port("9443.0"), Etcd;
+    beta_crd_port_fraction_kine => beta_port("9443.0"), Kine;
+    beta_crd_port_exponent_etcd => beta_port("9443e0"), Etcd;
+    beta_crd_port_exponent_kine => beta_port("9443e0"), Kine;
+    beta_crd_generation_fraction_etcd => beta_generation_fraction(), Etcd;
+    beta_crd_generation_fraction_kine => beta_generation_fraction(), Kine;
+    bundle_crd_generation_fraction => bundle_generation_fraction(), Bundle;
+    beta_crd_duplicate_mistyped_first_etcd => beta_duplicate(r#""scope":[],"scope":"""#), Etcd;
+    beta_crd_duplicate_mistyped_first_kine => beta_duplicate(r#""scope":[],"scope":"""#), Kine;
+    beta_crd_duplicate_null_second_etcd => beta_duplicate(r#""scope":"Cluster","scope":null"#), Etcd;
+    beta_crd_duplicate_null_second_kine => beta_duplicate(r#""scope":"Cluster","scope":null"#), Kine;
+    crd_empty_plural_bundle => empty_plural(), Bundle;
+    crd_empty_plural_etcd => empty_plural(), Etcd;
+    crd_empty_plural_kine => empty_plural(), Kine;
+    crd_name_of_254_bytes_bundle => name_254(), Bundle;
+    crd_name_of_254_bytes_etcd => name_254(), Etcd;
+    crd_name_of_254_bytes_kine => name_254(), Kine;
+    bundle_crd_with_scope_twice => bundle_scope_twice(), Bundle;
+    bundle_typed_list_item_with_scope_twice => typed_list_item_scope_twice(), Bundle;
+}
+
+/// F-329 A2-R7-1 control: a 253-byte name (the most a DNS-1123 subdomain holds)
+/// imports in every source form.
+#[test]
+fn crd_name_of_253_bytes_imports() {
+    let group = format!("{}.{}", group_254().get(..185).unwrap(), "d".repeat(60));
+    assert_eq!(format!("things.{group}").len(), 253);
+    let case = slim_things(&group, "");
+    for (label, form) in [
+        ("etcd", Form::Etcd),
+        ("kine", Form::Kine),
+        ("bundle", Form::Bundle),
+    ] {
+        let root = test_dir(&format!("import-crd-253-{label}"));
+        let file = case.write(&root, form);
+        let dd = root.join("dd");
+        let (code, v, _) = import(&[s(&file), "--data-dir", s(&dd)]);
+        assert!(code == 0 && dd.exists(), "{label}: exited {code}: {v}");
+    }
+}
+
+/// F-329 A2-R7-2 controls: a repeated member in a list envelope, in the own
+/// `kind` of a definition (not identifiable), in an unrelated ConfigMap, and a
+/// definition with a repeated member next to another copy of it, are corrupt
+/// input (exit 3) with or without `--skip-rejects`, and nothing is installed.
+#[test]
+fn bundle_duplicates_outside_one_definition_are_corrupt() {
+    let root = test_dir("import-crd-dup-corrupt");
+    let things = String::from_utf8(things_crd()).unwrap();
+    let twice = things.replacen(
+        r#""scope":"Cluster""#,
+        r#""scope":"Cluster","scope":"Namespaced""#,
+        1,
+    );
+    let kind = r#""kind":"CustomResourceDefinition""#;
+    let cases = [
+        (
+            "envelope",
+            format!(
+                r#"{{"apiVersion":"v1","kind":"List","metadata":{{}},"metadata":{{}},"items":[{things}]}}"#
+            ),
+        ),
+        (
+            "own-kind",
+            things.replacen(kind, &format!("{kind},{kind}"), 1),
+        ),
+        (
+            "configmap",
+            format!(
+                "{things}\n{}",
+                KEEP_CM.replacen(r#""a":"b""#, r#""a":"b","a":"c""#, 1)
+            ),
+        ),
+        ("conflicting-copy", format!("{things}\n{twice}")),
+    ];
+    for (label, text) in cases {
+        let file = write_fixture(&root, &format!("{label}.json"), text.as_bytes());
+        for (mode, flags) in [("import", &[][..]), ("skip", &["--skip-rejects"][..])] {
+            let dd = root.join(format!("dd-{label}-{mode}"));
+            let mut args = vec![s(&file), "--data-dir", s(&dd)];
+            args.extend_from_slice(flags);
+            let (code, v, err) = import(&args);
+            assert!(
+                code == 3 && !dd.exists(),
+                "{label}/{mode}: exited {code}: {v} {err}"
+            );
+        }
+    }
+}
