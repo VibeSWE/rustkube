@@ -489,45 +489,51 @@ pub fn render(
                 ));
             }
             check_rt_args(&rt_args(b, data))?;
-            let rt_exec = rt_exec(b, data);
-            let rt = format!(
-                "{}\
-                 [Unit]\n\
-                 Description=RustKube agent node runtime (rustkube-rt)\n\
-                 Before={AGENT_UNIT}\n\
-                 \n\
-                 [Service]\n\
-                 Type=exec\n\
-                 EnvironmentFile=-{AGENT_ENV_FILE}\n\
-                 ExecStartPre=/bin/mkdir -p -m 0700 {AGENT_RUN_DIR}\n\
-                 ExecStartPre=/bin/mkdir -p {AGENT_CGROUP_PARENT} {data}/logs {data}/kubelet/pods\n\
-                 ExecStart={rt_exec}\n\
-                 {}",
-                header(AGENT_RT_UNIT),
-                service_common(AGENT_RT_KILL_MODE, AGENT_RT_KILL_WHY)
-            );
-            let agent = format!(
-                "{}\
-                 [Unit]\n\
-                 Description=RustKube agent (worker node)\n\
-                 Wants=network-online.target {AGENT_RT_UNIT}\n\
-                 After=network-online.target {AGENT_RT_UNIT}\n\
-                 \n\
-                 [Service]\n\
-                 Type=exec\n\
-                 EnvironmentFile=-{AGENT_ENV_FILE}\n\
-                 # Extra `rustkube agent` flags: RUSTKUBE_AGENT_ARGS in {AGENT_ENV_FILE}\n\
-                 # (not --data-dir/--runtime-socket/--cgroup-parent: the runtime unit uses\n\
-                 # the same values; re-run `install-service --agent --data-dir DIR` instead).\n\
-                 # Bootstrap: {BOOTSTRAP_KUBECONFIG} (tokenFile {JOIN_TOKEN_FILE}, never on argv).\n\
-                 ExecStart={b} agent --bootstrap-kubeconfig {BOOTSTRAP_KUBECONFIG} --node-name {node} --client-ca-file {AGENT_CA_FILE} --kubelet-port 0 --data-dir {data} --runtime-socket {AGENT_RUN_DIR}/rt.sock --cgroup-parent {AGENT_CGROUP_PARENT} $RUSTKUBE_AGENT_ARGS\n\
-                 {}",
-                header(AGENT_UNIT),
-                service_common(AGENT_KILL_MODE, AGENT_KILL_WHY),
-            );
-            Ok(vec![(AGENT_RT_UNIT, rt), (AGENT_UNIT, agent)])
+            Ok(agent_unit_texts(b, node, data).into())
         }
     }
+}
+
+/// The agent's two unit files (runtime, agent) for binary `b`, node
+/// `node` and data dir `data`, all already checked.
+fn agent_unit_texts(b: &str, node: &str, data: &str) -> [(&'static str, String); 2] {
+    let rt_exec = rt_exec(b, data);
+    let rt = format!(
+        "{}\
+         [Unit]\n\
+         Description=RustKube agent node runtime (rustkube-rt)\n\
+         Before={AGENT_UNIT}\n\
+         \n\
+         [Service]\n\
+         Type=exec\n\
+         EnvironmentFile=-{AGENT_ENV_FILE}\n\
+         ExecStartPre=/bin/mkdir -p -m 0700 {AGENT_RUN_DIR}\n\
+         ExecStartPre=/bin/mkdir -p {AGENT_CGROUP_PARENT} {data}/logs {data}/kubelet/pods\n\
+         ExecStart={rt_exec}\n\
+         {}",
+        header(AGENT_RT_UNIT),
+        service_common(AGENT_RT_KILL_MODE, AGENT_RT_KILL_WHY)
+    );
+    let agent = format!(
+        "{}\
+         [Unit]\n\
+         Description=RustKube agent (worker node)\n\
+         Wants=network-online.target {AGENT_RT_UNIT}\n\
+         After=network-online.target {AGENT_RT_UNIT}\n\
+         \n\
+         [Service]\n\
+         Type=exec\n\
+         EnvironmentFile=-{AGENT_ENV_FILE}\n\
+         # Extra `rustkube agent` flags: RUSTKUBE_AGENT_ARGS in {AGENT_ENV_FILE}\n\
+         # (not --data-dir/--runtime-socket/--cgroup-parent: the runtime unit uses\n\
+         # the same values; re-run `install-service --agent --data-dir DIR` instead).\n\
+         # Bootstrap: {BOOTSTRAP_KUBECONFIG} (tokenFile {JOIN_TOKEN_FILE}, never on argv).\n\
+         ExecStart={b} agent --bootstrap-kubeconfig {BOOTSTRAP_KUBECONFIG} --node-name {node} --client-ca-file {AGENT_CA_FILE} --kubelet-port 0 --data-dir {data} --runtime-socket {AGENT_RUN_DIR}/rt.sock --cgroup-parent {AGENT_CGROUP_PARENT} $RUSTKUBE_AGENT_ARGS\n\
+         {}",
+        header(AGENT_UNIT),
+        service_common(AGENT_KILL_MODE, AGENT_KILL_WHY),
+    );
+    [(AGENT_RT_UNIT, rt), (AGENT_UNIT, agent)]
 }
 
 /// Checks the agent runtime unit's `rustkube __rt` arguments with the
@@ -783,6 +789,9 @@ struct Plan {
     /// rendered unit, or the installed one on a dual-role server install);
     /// `None`: no runtime on this host.
     rt_expected: Option<Vec<String>>,
+    /// U4: the other role's unit files to rewrite before any restart (a
+    /// generated `Type=simple` unit as `Type=exec`).
+    peers: Vec<(&'static str, String)>,
 }
 
 /// Every check of an install, before anything is written (and all that
@@ -838,6 +847,7 @@ fn checks(
     let restart_other = check_host(mode, units, &host, inputs).map_err(Stop::Refused)?;
     let rt = rt_plan(mode, units, &roles, &rt_obs, probe).map_err(Stop::Refused)?;
     let rt_expected = rt_expected(mode, units, &roles, probe);
+    let peers = peer_units(mode, &roles, probe).map_err(Stop::Refused)?;
     let files = match mode {
         Mode::Server => None,
         Mode::Agent(join) => {
@@ -862,7 +872,122 @@ fn checks(
         restart_other,
         rt_obs,
         rt_expected,
+        peers,
     })
+}
+
+/// F-324 R7-4 (U4): on a dual-role host the other role's unit files,
+/// rendered again from the settings preflight checked (its own binary,
+/// node name and data dir), to be written before any restart: a unit this
+/// generator wrote with `Type=simple` (before R6-5) becomes `Type=exec`
+/// with every other line unchanged, so the other role's restart reports a
+/// binary that cannot execute. A unit that is neither (edited by hand, or
+/// from another generator) is refused with the upgrade sequence. Empty: a
+/// single-role host, or the units are current.
+///
+/// # Errors
+/// An unrecognized or unreadable unit of the other role.
+fn peer_units(
+    mode: &Mode,
+    roles: &hostroles::Roles,
+    probe: &dyn colocation::Probe,
+) -> Result<Vec<(&'static str, String)>, String> {
+    let words = |s: &hostroles::UnitSettings| -> Vec<String> {
+        s.exec_start
+            .as_deref()
+            .unwrap_or_default()
+            .split_whitespace()
+            .map(str::to_owned)
+            .collect()
+    };
+    let after = |w: &[String], flag: &str| {
+        w.iter()
+            .skip_while(|x| *x != flag)
+            .nth(1)
+            .cloned()
+            .unwrap_or_default()
+    };
+    let (expected, fix) = match mode {
+        Mode::Agent(_) => {
+            let Some(server) = &roles.server else {
+                return Ok(Vec::new());
+            };
+            let bin = PathBuf::from(words(server).first().cloned().unwrap_or_default());
+            let mut e = render(&Mode::Server, &bin, true)?;
+            e.extend(render(&Mode::Server, &bin, false)?);
+            let fix = format!(
+                "reinstall the voter with its binary first (`rustkube install-service --bin {}`: \
+                 its data and configuration are kept; changes made to its unit file are not), \
+                 then rerun",
+                bin.display()
+            );
+            (e, fix)
+        }
+        Mode::Server => {
+            let Some(agent) = &roles.agent else {
+                return Ok(Vec::new());
+            };
+            let w = words(agent);
+            let bin = PathBuf::from(w.first().cloned().unwrap_or_default());
+            let data = PathBuf::from(after(&w, "--data-dir"));
+            let node = after(&w, "--node-name");
+            let b = plain_abs_path("--bin", &bin)?;
+            let d = plain_abs_path("--data-dir", &data)?;
+            check_node_name(&node)?;
+            (
+                agent_unit_texts(b, &node, d).to_vec(),
+                remove_worker_units(roles),
+            )
+        }
+    };
+    let mut out = Vec::new();
+    let mut names: Vec<&'static str> = expected.iter().map(|(n, _)| *n).collect();
+    names.dedup();
+    for name in names {
+        let file = Path::new(DEFAULT_UNIT_DIR).join(name);
+        let refuse = |why: &str| {
+            format!(
+                "{name} ({}) {why}: this install would restart it from that file, so nothing \
+                 was changed; {fix}",
+                file.display()
+            )
+        };
+        if roles.unit(name).and_then(|u| u.fragment.as_deref()) != Some(file.as_path()) {
+            return Err(refuse("is not the unit file systemd loads for it"));
+        }
+        let text = probe
+            .read(&file)
+            .map_err(|e| refuse(&format!("cannot be read ({e})")))?;
+        let exec = text.replacen("\nType=simple\n", "\nType=exec\n", 1);
+        let current = this_release_header(&exec);
+        if !expected.iter().any(|(n, t)| *n == name && *t == current) {
+            return Err(refuse(
+                "is not a unit file `rustkube install-service` generated (edited by hand, or \
+                 from another release)",
+            ));
+        }
+        if exec != text {
+            out.push((name, exec));
+        }
+    }
+    Ok(out)
+}
+
+/// `text` with the release in its generated header (see [`header`]) set
+/// to this one, so a unit generated by an earlier release compares equal.
+fn this_release_header(text: &str) -> String {
+    const PRE: &str = "# Generated by `rustkube install-service` (rustkube ";
+    const POST: &str = "). Re-run it after an\n";
+    text.split_inclusive('\n')
+        .map(
+            |l| match l.strip_prefix(PRE).and_then(|r| r.strip_suffix(POST)) {
+                Some(v) if !v.is_empty() && !v.contains(char::is_whitespace) => {
+                    format!("{PRE}{}{POST}", env!("CARGO_PKG_VERSION"))
+                }
+                _ => l.to_owned(),
+            },
+        )
+        .collect()
 }
 
 /// F-324 R7-3 (U2): the agent runtime's process as observed.
@@ -1681,6 +1806,15 @@ fn install(
     let rt_state = plan.rt;
     std::fs::create_dir_all(unit_dir).map_err(|e| format!("mkdir {}: {e}", unit_dir.display()))?;
     for (name, text) in units {
+        write_atomic(&unit_dir.join(name), text.as_bytes(), 0o644)?;
+    }
+    // U4: the other role's generated units, current before its restart.
+    for (name, text) in &plan.peers {
+        drop(writeln!(
+            err,
+            "rewriting {name} with Type=exec (its other lines unchanged), so its restart reports \
+             a binary that cannot run"
+        ));
         write_atomic(&unit_dir.join(name), text.as_bytes(), 0o644)?;
     }
     systemctl(&["daemon-reload"])?;
@@ -3075,17 +3209,23 @@ mod tests {
             Vec::new()
         }
         fn read(&self, p: &Path) -> std::io::Result<String> {
-            // The runtime unit file of a default worker, unless set.
-            let default_rt = || {
+            // A default worker's or voter's unit file, unless set.
+            let default_unit = |name: &str| {
                 let mode = Mode::Agent(join("https://10.0.0.5:6443"));
-                render(&mode, Path::new(DEFAULT_BIN), true).unwrap()[0]
-                    .1
-                    .clone()
+                let mut all = render(&mode, Path::new(DEFAULT_BIN), true).unwrap();
+                all.extend(render(&Mode::Server, Path::new(DEFAULT_BIN), true).unwrap());
+                all.into_iter().find(|(n, _)| *n == name).map(|(_, t)| t)
             };
+            let etc = Path::new(DEFAULT_UNIT_DIR);
             match self.files.get(p) {
                 Some(t) => Ok(t.clone()),
-                None if p == Path::new(DEFAULT_UNIT_DIR).join(AGENT_RT_UNIT) => Ok(default_rt()),
-                None => Err(std::io::ErrorKind::NotFound.into()),
+                None => p
+                    .strip_prefix(etc)
+                    .ok()
+                    .and_then(|n| n.to_str())
+                    .filter(|n| [SERVER_UNIT, AGENT_UNIT, AGENT_RT_UNIT].contains(n))
+                    .and_then(default_unit)
+                    .ok_or_else(|| std::io::ErrorKind::NotFound.into()),
             }
         }
         fn cmdline_bytes(&self, pid: u32) -> Option<Vec<u8>> {
@@ -3987,6 +4127,7 @@ mod tests {
             restart_other: Some(SERVER_UNIT),
             rt_obs: obs,
             rt_expected: Some(exact.clone()),
+            peers: Vec::new(),
         };
         let names = [AGENT_RT_UNIT, AGENT_UNIT];
         let run = |plan: &Plan, live: &[String]| {
@@ -4076,6 +4217,94 @@ mod tests {
             "{e}"
         );
         assert!(ops.is_empty(), "{ops:?}");
+    }
+
+    /// `text` as an earlier release's generator wrote it, before R6-5
+    /// (`Type=simple`).
+    fn legacy(text: &str) -> String {
+        text.replace("\nType=exec\n", "\nType=simple\n").replace(
+            concat!("(rustkube ", env!("CARGO_PKG_VERSION"), ")"),
+            "(rustkube 0.0.1-rc16)",
+        )
+    }
+
+    /// F-324 R7-4 (U4), both orders: a dual install rewrites the other
+    /// role's generated `Type=simple` units as `Type=exec`, every other
+    /// line unchanged (an earlier release's header included), and its plan
+    /// writes them before any restart; current units are left; a
+    /// hand-edited one is refused with the upgrade sequence.
+    #[test]
+    fn a_legacy_peer_unit_becomes_type_exec_before_its_restart() {
+        let agent_mode = Mode::Agent(join("https://10.0.0.5:6443"));
+        let agent_units = render(&agent_mode, Path::new(DEFAULT_BIN), true).unwrap();
+        let server_units = render(&Mode::Server, Path::new(DEFAULT_BIN), true).unwrap();
+        let roles = running_dual(&agent_units[1].1);
+        let etc = Path::new(DEFAULT_UNIT_DIR);
+        for mode in [&agent_mode, &Mode::Server] {
+            assert_eq!(
+                peer_units(mode, &roles, &TestProbe::default()),
+                Ok(Vec::new())
+            );
+        }
+        let mut probe = TestProbe::default();
+        for (n, t) in server_units.iter().chain(&agent_units) {
+            probe.files.insert(etc.join(n), legacy(t));
+        }
+        for (mode, peers) in [(&agent_mode, &server_units), (&Mode::Server, &agent_units)] {
+            let got = peer_units(mode, &roles, &probe).unwrap();
+            let names: Vec<&str> = got.iter().map(|(n, _)| *n).collect();
+            let want: Vec<&str> = peers.iter().map(|(n, _)| *n).collect();
+            assert_eq!(names, want);
+            for (n, new) in &got {
+                let old = &probe.files[&etc.join(n)];
+                let changed: Vec<(&str, &str)> = old
+                    .lines()
+                    .zip(new.lines())
+                    .filter(|(a, b)| a != b)
+                    .collect();
+                assert_eq!(changed, [("Type=simple", "Type=exec")], "{n}");
+                assert_eq!(old.lines().count(), new.lines().count(), "{n}");
+                assert!(new.contains("(rustkube 0.0.1-rc16)"), "{new}");
+            }
+        }
+        probe.runs.borrow_mut().insert(
+            AGENT_RT_UNIT.to_owned(),
+            colocation::UnitRun {
+                active_state: "inactive".to_owned(),
+                sub_state: "dead".to_owned(),
+                main_pid: 0,
+            },
+        );
+        let Ok(plan) = dual_checks(roles.clone(), &Mode::Server, &probe) else {
+            panic!("a dual install beside a legacy worker was refused");
+        };
+        let planned: Vec<&str> = plan.peers.iter().map(|(n, _)| *n).collect();
+        assert_eq!(planned, [AGENT_RT_UNIT, AGENT_UNIT]);
+        for (mode, unit, want) in [
+            (
+                &agent_mode,
+                SERVER_UNIT,
+                "`rustkube install-service --bin /usr/local/bin/rustkube`",
+            ),
+            (&Mode::Server, AGENT_UNIT, "remove its units first"),
+            (&Mode::Server, AGENT_RT_UNIT, "remove its units first"),
+        ] {
+            let mut edited = TestProbe {
+                files: probe.files.clone(),
+                ..TestProbe::default()
+            };
+            let f = etc.join(unit);
+            let t = edited.files[&f].replace("[Service]\n", "[Service]\nNice=5\n");
+            edited.files.insert(f, t);
+            let e = peer_units(mode, &roles, &edited).unwrap_err();
+            assert!(
+                e.contains(unit)
+                    && e.contains("is not a unit file")
+                    && e.contains("nothing was changed")
+                    && e.contains(want),
+                "{e}"
+            );
+        }
     }
 
     /// F-324 R6-5, both orders: the peer the install restarts must be able
