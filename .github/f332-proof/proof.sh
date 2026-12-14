@@ -49,12 +49,18 @@ stop_rk() { [ -n "$RK_PID" ] || return 0; kill "$RK_PID" 2>/dev/null || true; fo
   kill -9 "$RK_PID" 2>/dev/null || true; wait "$RK_PID" 2>/dev/null || true; RK_PID=; }
 alive() { if [ "$SIDE" = kind ]; then k get --raw=/readyz >/dev/null 2>&1; else [ -n "$RK_PID" ] && kill -0 "$RK_PID" 2>/dev/null && k get --raw=/readyz >/dev/null 2>&1; fi; }
 panic_line() { [ "$SIDE" = kind ] && { echo "-"; return; }; tail -n +"$LOGOFF" "$O/rk.log" 2>/dev/null | grep -m2 -E 'panicked|overflow' | tr '\n' ' ' | cut -c1-260; }
-KEYS=()   # store keys of every object a case creates (offline removal if the server crash-loops)
+# store keys of every object a case creates (offline removal if the server crash-loops); a file, because mk runs at
+# the end of a pipeline (a subshell) and an array append there would be lost
+KEYF=$R/case-keys.txt; : >"$KEYF"
 recover() { # restart after a death; crash loop -> delete this run's objects offline, then retry once
   [ "$SIDE" = kind ] && return 0
   stop_rk; if start_rk; then log "recovered: restart ok"; return 0; fi
-  log "restart failed ($(panic_line)); removing ${#KEYS[@]} case objects offline"; stop_rk
-  local key; for key in "${KEYS[@]}"; do "$B/rustkube-server-single" store delete-key --data-dir "$R/data" "$key" >>"$O/offline.log" 2>&1 || true; done
+  log "restart failed ($(panic_line)); removing $(wc -l <"$KEYF") case objects offline"; stop_rk
+  local key; while read -r key; do [ -n "$key" ] || continue
+    echo "== $key" >>"$O/offline.log"
+    "$B/rustkube-server-single" store delete-key --data-dir "$R/data" "$key" >>"$O/offline.log" 2>&1 \
+      || "$B/rustkube-server-single" store delete-key --data-dir "$R/data" --allow-volatile-wal "$key" >>"$O/offline.log" 2>&1 || true
+  done <"$KEYF"
   start_rk || die "server does not come back even after removing the case objects: $(panic_line)"; }
 surv() { # id what wait-seconds [state-fn] -> PASS if the server is alive after the wait
   sleep "$3"
@@ -74,7 +80,7 @@ spec:
 $2
 EOF
 }
-mk() { KEYS+=("$1"); k apply -f - >>"$O/ops.out" 2>&1 || log "apply refused/failed for $1: $(tail -n 2 "$O/ops.out" | tr '\n' ' ')"; }
+mk() { echo "$1" >>"$KEYF"; k apply -f - >>"$O/ops.out" 2>&1 || log "apply refused/failed for $1: $(tail -n 2 "$O/ops.out" | tr '\n' ' ')"; }
 
 if [ "$SIDE" = kind ]; then
   log "[0] kind oracle: upstream $KV"
