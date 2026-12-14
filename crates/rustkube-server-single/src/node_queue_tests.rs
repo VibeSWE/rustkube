@@ -1,6 +1,6 @@
-//! F-326 r9/r10 (D19, D21-D24, D28, B5): the node controller's per-Node
-//! rate-limited queue and its evidence-only fence settlement, driven
-//! through ONE spec reconcile or the running controller
+//! F-326 r9/r10 (D19, D21-D28, B5): the node controller's per-Node
+//! rate-limited queue, its evidence-only settlement and its worker health
+//! barrier, driven through ONE spec reconcile or the running controller
 //! ([`run_node_controller_with_join`], `NodeLifecycle` health, agent join
 //! unless stated) with Tokio time paused unless stated.
 
@@ -529,4 +529,204 @@ async fn d28_an_abandoned_nodes_failed_cordon_is_retried_until_it_lands() {
     );
     ctl.shutdown();
     within("controller stop", task).await.unwrap();
+}
+
+/// A joined worker `name` from before a restart: untainted, naming no
+/// range, its `Ready=True` and Lease `age_secs` old.
+fn worker(api: &FakeApiServer, name: &str, created: i64, age_secs: i64) {
+    let hb = unix_now() - age_secs;
+    let mut n = node(name, created, "", &[]);
+    n.metadata.labels = Some(BTreeMap::from([(
+        "kubernetes.io/hostname".to_owned(),
+        name.to_owned(),
+    )]));
+    n.status.conditions = vec![rk_api_core::NodeCondition {
+        type_: "Ready".to_owned(),
+        status: "True".to_owned(),
+        last_heartbeat_time: rk_api_meta::Time::from_unix_seconds(hb),
+        last_transition_time: rk_api_meta::Time::from_unix_seconds(hb),
+        reason: "KubeletReady".to_owned(),
+        message: "kubelet is posting ready status".to_owned(),
+    }];
+    n.status.allocatable = Some(BTreeMap::from([
+        ("cpu".to_owned(), rk_api_meta::Quantity::parse("4").unwrap()),
+        (
+            "memory".to_owned(),
+            rk_api_meta::Quantity::parse("8Gi").unwrap(),
+        ),
+        (
+            "pods".to_owned(),
+            rk_api_meta::Quantity::parse("110").unwrap(),
+        ),
+    ]));
+    api.create(&n).unwrap();
+    let mut lease = rk_api_coordination::Lease::default();
+    lease.metadata.name = name.to_owned();
+    lease.metadata.namespace = rk_authz::NODE_LEASE_NAMESPACE.to_owned();
+    lease.spec.renew_time = Some(MicroTime::from_unix(hb, 0));
+    api.create(&lease).unwrap();
+}
+
+fn barrier_tainted(api: &FakeApiServer, name: &str) -> bool {
+    api.get::<Node>("", name)
+        .is_some_and(|n| has_no_schedule(&n, TAINT_UNREACHABLE))
+}
+
+/// F-326 D26: a stale imported worker's first barrier write fails `503`
+/// after its `Ready=Unknown` landed through `/status`. The barrier write is
+/// retried on its own until the worker is tainted, under either health
+/// owner (with NodeLifecycle, past the first pass too).
+#[tokio::test(start_paused = true)]
+async fn d26_a_failed_barrier_write_is_retried_until_the_worker_is_tainted() {
+    for health in [NodeHealthOwner::NodeLifecycle, NodeHealthOwner::Server] {
+        let api = seeded();
+        worker(&api, "w-pod", 1, 600);
+        let client = GateClient::new(api.clone());
+        client.fail_updates_of("w-pod", 1, 503);
+        let ipam = SharedIpam::new(policy());
+        let (tx, rx) = oneshot::channel();
+        let ctl = ShutdownController::new();
+        let task = tokio::spawn(run_node_controller_with_join(
+            client.clone(),
+            String::new(),
+            ipam.clone(),
+            Some(Duration::from_secs(40)),
+            health,
+            Some(tx),
+            ctl.signal(),
+        ));
+        assert_eq!(within("initial pass", rx).await.ok(), Some(true));
+        let start = tokio::time::Instant::now();
+        while !barrier_tainted(&api, "w-pod") && start.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let w = api.get::<Node>("", "w-pod").unwrap();
+        assert_eq!(
+            node_condition(&w, "Ready").map(|c| c.status.as_str()),
+            Some("Unknown")
+        );
+        assert!(
+            barrier_tainted(&api, "w-pod"),
+            "{health:?}: w-pod untainted 10 s after its failed barrier write: taints={:?} podCIDRs={:?}",
+            w.spec.taints,
+            w.spec.pod_cidrs
+        );
+        ctl.shutdown();
+        within("controller stop", task).await.unwrap();
+    }
+}
+
+/// One cycle of a real scheduler core over `nodes` (stored versions) and
+/// a Pod pinned to `to`; `Some(node)` when it would bind.
+fn schedule_onto(
+    core: &mut rk_scheduler::SchedulerCore<Arc<rk_scheduler::FakeClock>>,
+    clock: &rk_scheduler::FakeClock,
+    nodes: &[Node],
+    pod_name: &str,
+    to: &str,
+) -> Option<String> {
+    for n in nodes {
+        core.on_node_event(&InformerEvent::Added(Arc::new(rk_scheduler::NodeObject(
+            n.clone(),
+        ))));
+    }
+    let mut p = Pod::default();
+    p.metadata.namespace = "default".to_owned();
+    p.metadata.name = pod_name.to_owned();
+    p.metadata.uid = format!("uid-{pod_name}");
+    p.metadata.resource_version = "1".to_owned();
+    p.spec.node_selector = Some(BTreeMap::from([(
+        "kubernetes.io/hostname".to_owned(),
+        to.to_owned(),
+    )]));
+    p.spec.containers = Some(vec![rk_api_core::core_v1::Container {
+        name: "app".to_owned(),
+        image: "img".to_owned(),
+        ..rk_api_core::core_v1::Container::default()
+    }]);
+    p.status.phase = "Pending".to_owned();
+    core.on_pod_event(&InformerEvent::Added(Arc::new(rk_scheduler::PodObject(p))));
+    clock.advance(Duration::from_secs(600));
+    match core.schedule_one() {
+        Some(rk_scheduler::CycleOutcome::Bind(req)) => Some(req.node),
+        _ => None,
+    }
+}
+
+/// F-326 D26: at the startup signal the stale worker's barrier write has
+/// failed (every write fails until then) and it is untainted
+/// `Ready=Unknown`; the server's scheduler (held behind the controller's
+/// [`WorkerBarrier`]) has no candidate for a Pod pinned to it, while a live
+/// worker schedules at once. Once the retry lands the worker is released
+/// and filtered by its taint. Both health owners (`--no-controllers` is
+/// [`NodeHealthOwner::Server`]).
+#[tokio::test(start_paused = true)]
+async fn d26_no_pod_binds_to_an_unproven_worker_while_others_proceed() {
+    for health in [NodeHealthOwner::NodeLifecycle, NodeHealthOwner::Server] {
+        let api = seeded();
+        worker(&api, "w-pod", 1, 600);
+        worker(&api, "w-ok", 2, 0);
+        let client = GateClient::new(api.clone());
+        // Every write of w-pod fails until the startup signal was checked:
+        // an event during its backoff may run it again before the signal.
+        client.fail_updates_of("w-pod", u32::MAX, 503);
+        let ipam = SharedIpam::new(policy());
+        let barrier = WorkerBarrier::new();
+        let (tx, rx) = oneshot::channel();
+        let ctl = ShutdownController::new();
+        let task = tokio::spawn(run_node_controller_with_barrier(
+            client.clone(),
+            String::new(),
+            ipam.clone(),
+            Some(Duration::from_secs(40)),
+            health,
+            Some(tx),
+            Some(Arc::clone(&barrier)),
+            ctl.signal(),
+        ));
+        assert_eq!(within("initial pass", rx).await.ok(), Some(true));
+        let opts = rk_scheduler::SchedulerOptions {
+            worker_barrier: Some(Arc::clone(&barrier)),
+            ..rk_scheduler::SchedulerOptions::default()
+        };
+        let clock = rk_scheduler::FakeClock::new();
+        let mut core = rk_scheduler::SchedulerCore::new(&opts, Arc::clone(&clock));
+        let stored = api.list::<Node>();
+        let w = api.get::<Node>("", "w-pod").unwrap();
+        assert!(
+            w.spec.taints.is_empty(),
+            "{health:?}: the barrier write failed"
+        );
+        assert_eq!(
+            node_condition(&w, "Ready").map(|c| c.status.as_str()),
+            Some("Unknown")
+        );
+        assert_eq!(
+            schedule_onto(&mut core, &clock, &stored, "to-w-pod", "w-pod"),
+            None,
+            "{health:?}: w-pod is a candidate at the startup signal"
+        );
+        assert_eq!(
+            schedule_onto(&mut core, &clock, &[], "to-w-ok", "w-ok").as_deref(),
+            Some("w-ok"),
+            "{health:?}: a live worker schedules"
+        );
+        client.stop_failing_updates();
+        let start = tokio::time::Instant::now();
+        while !barrier_tainted(&api, "w-pod") && start.elapsed() < Duration::from_secs(10) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(
+            barrier_tainted(&api, "w-pod"),
+            "{health:?}: the retry landed"
+        );
+        let tainted = api.get::<Node>("", "w-pod").unwrap();
+        assert_eq!(
+            schedule_onto(&mut core, &clock, &[tainted], "to-w-pod-2", "w-pod"),
+            None,
+            "{health:?}: released w-pod is filtered by its taint"
+        );
+        ctl.shutdown();
+        within("controller stop", task).await.unwrap();
+    }
 }

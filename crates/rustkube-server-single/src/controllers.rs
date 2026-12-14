@@ -75,6 +75,7 @@ use rk_informer::{
 };
 use rk_kubelet::api::{LeaseObj, NodeObj, Typed};
 use rk_raft_store::RaftStore;
+use rk_scheduler::WorkerBarrier;
 use rk_store_api::{KvStore, Revision, StoreError, WatchCursor};
 use tokio::sync::oneshot;
 use tokio::time::Instant;
@@ -1073,8 +1074,8 @@ enum TaintPass {
     Server { reachable: bool },
 }
 
-/// `initial`: the startup pass that runs before `rk-scheduler` and the
-/// controller manager start.
+/// `initial`: the worker is still behind its startup health barrier
+/// ([`TaintPass::Barrier`]).
 #[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn reconcile_node<C: RkClient>(
@@ -1100,7 +1101,7 @@ async fn reconcile_node<C: RkClient>(
         initial,
     ))
     .await
-        != Reconciled::Retry
+    .0 != Reconciled::Retry
 }
 
 /// What one reconcile of a Node left to do ([`NodeQueue`] keys on it).
@@ -1116,7 +1117,36 @@ enum Reconciled {
     Gone,
 }
 
-/// [`reconcile_node`] reporting what is left to do.
+/// F-326 D26: what one pass established about a joined worker's health
+/// barrier, judged on the Node version it read or its write returned.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum Safety {
+    /// No health pass ran (NodeLifecycle owns the worker's taints).
+    Unchecked,
+    /// Neither tainted nor proven live (a failed or reverted write).
+    Unsafe,
+    /// It carries an `unreachable` or `not-ready` `NoSchedule` taint.
+    Tainted,
+    /// A fresh heartbeat and `Ready=True`: a live kubelet.
+    Live,
+}
+
+/// [`Safety`] of `node` after a pass of `pass`.
+fn barrier_safety(node: &Node, pass: TaintPass) -> Safety {
+    let (TaintPass::Barrier { reachable } | TaintPass::Server { reachable }) = pass else {
+        return Safety::Unchecked;
+    };
+    if has_no_schedule(node, TAINT_UNREACHABLE) || has_no_schedule(node, TAINT_NOT_READY) {
+        Safety::Tainted
+    } else if barrier_taint(node, reachable).is_none() {
+        Safety::Live
+    } else {
+        Safety::Unsafe
+    }
+}
+
+/// [`reconcile_node`] reporting what is left to do, and what the pass
+/// established about the worker's health barrier.
 #[allow(clippy::too_many_arguments)]
 async fn reconcile_node_outcome<C: RkClient>(
     client: &C,
@@ -1127,14 +1157,15 @@ async fn reconcile_node_outcome<C: RkClient>(
     ipam: &SharedIpam,
     lease_grace: LeaseGrace,
     health: NodeHealthOwner,
-    initial: bool,
-) -> Reconciled {
+    barrier: bool,
+) -> (Reconciled, Safety) {
     // A joined worker whose newest valid Lease AND Ready heartbeat expired
     // (powered off, partitioned) is `unreachable`. With NodeLifecycle owning
-    // node health only the startup barrier checks it here: a worker that died
-    // while the control plane was down must not be schedulable for a fresh
-    // grace period after a restart.
-    let check_grace = if health == NodeHealthOwner::Server || initial {
+    // node health only the startup barrier checks it here (D26: on every
+    // pass until the worker is safe): a worker that died while the control
+    // plane was down must not be schedulable for a fresh grace period after
+    // a restart.
+    let check_grace = if health == NodeHealthOwner::Server || barrier {
         lease_grace.filter(|_| node_name != local_node_name)
     } else {
         None
@@ -1155,7 +1186,7 @@ async fn reconcile_node_outcome<C: RkClient>(
     // freshness and the CURRENT `Ready` condition (the startup barrier never
     // trusts a fresh heartbeat alone: a Lease renewed after this pass marked
     // the worker `Ready=Unknown` keeps it tainted until `Ready=True`).
-    let spec = Box::pin(reconcile_node_spec_outcome(
+    let (spec, safety) = Box::pin(reconcile_node_spec_outcome(
         client,
         ctx,
         tracker,
@@ -1167,11 +1198,12 @@ async fn reconcile_node_outcome<C: RkClient>(
         check_grace,
     ))
     .await;
-    match spec {
+    let outcome = match spec {
         Reconciled::Gone => Reconciled::Gone,
         _ if !status_ok => Reconciled::Retry,
         other => other,
-    }
+    };
+    (outcome, safety)
 }
 
 /// Upstream `NodeLifecycleController.tryUpdateNodeHealth`: once a worker's
@@ -1339,10 +1371,12 @@ async fn reconcile_node_spec<C: RkClient>(
         check_grace,
     ))
     .await
-        != Reconciled::Retry
+    .0 != Reconciled::Retry
 }
 
-/// [`reconcile_node_spec`] reporting what is left to do.
+/// [`reconcile_node_spec`] reporting what is left to do, and the
+/// [`Safety`] of the Node version its health pass read or wrote (D26: the
+/// returned taint state, not the write's success).
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 async fn reconcile_node_spec_outcome<C: RkClient>(
     client: &C,
@@ -1354,7 +1388,7 @@ async fn reconcile_node_spec_outcome<C: RkClient>(
     agent_join: bool,
     health: NodeHealthOwner,
     check_grace: Option<Duration>,
-) -> Reconciled {
+) -> (Reconciled, Safety) {
     let is_local = node_name == local_node_name;
     // Agent-join mode: every Node is a live cluster member (a joined
     // `rustkube agent` reports its own Ready condition and podCIDR).
@@ -1371,8 +1405,8 @@ async fn reconcile_node_spec_outcome<C: RkClient>(
         {
             Ok(node) => node,
             // D23: a confirmed deletion ends this key (a pin is untouched).
-            Err(e) if e.is_not_found() => return Reconciled::Gone,
-            Err(_) => return Reconciled::Retry,
+            Err(e) if e.is_not_found() => return (Reconciled::Gone, Safety::Unsafe),
+            Err(_) => return (Reconciled::Retry, Safety::Unsafe),
         };
         // F-326 D3/D4/D8: a member Node naming no range gets a block
         // computed, under the allocator's exclusive turn, from ONE fresh
@@ -1391,11 +1425,11 @@ async fn reconcile_node_spec_outcome<C: RkClient>(
         if needs_block(&node.0) {
             let mut guard = ipam.begin_allocation().await;
             let Ok(snapshot) = guard.refresh(client, ctx).await else {
-                return Reconciled::Retry;
+                return (Reconciled::Retry, Safety::Unsafe);
             };
             let Some(current) = snapshot.into_iter().find(|n| n.metadata.name == node_name) else {
                 // Deleted since the GET.
-                return Reconciled::Gone;
+                return (Reconciled::Gone, Safety::Unsafe);
             };
             node.0 = current;
             turn = Some(guard);
@@ -1404,7 +1438,7 @@ async fn reconcile_node_spec_outcome<C: RkClient>(
         let reachable = match check_grace {
             Some(grace) => match heartbeat_fresh(client, ctx, tracker, &node.0, grace).await {
                 Some(fresh) => fresh,
-                None => return Reconciled::Retry,
+                None => return (Reconciled::Retry, Safety::Unsafe),
             },
             None => true,
         };
@@ -1443,13 +1477,13 @@ async fn reconcile_node_spec_outcome<C: RkClient>(
                     if guard.fenced(node_name, fenced_rv, &n.0.metadata.resource_version) {
                         continue;
                     }
-                    return Reconciled::Retry;
+                    return (Reconciled::Retry, Safety::Unsafe);
                 }
                 // Changed since: the old write committed (the Node names a
                 // range) or never will; the next snapshot settles it.
                 Err(e) if e.is_conflict() => continue,
                 // Refused or ambiguous: the block stays held for this Node.
-                Err(_) => return Reconciled::Retry,
+                Err(_) => return (Reconciled::Retry, Safety::Unsafe),
             }
         }
         let assign = match &decision {
@@ -1464,7 +1498,7 @@ async fn reconcile_node_spec_outcome<C: RkClient>(
             Reconciled::Done
         };
         if !apply_node_spec_pass(&mut node.0, assign, is_member, pass) {
-            return done;
+            return (done, barrier_safety(&node.0, pass));
         }
         let written = client
             .update_typed(ctx, &Typed(node.0), &UpdateOptions::default())
@@ -1489,15 +1523,15 @@ async fn reconcile_node_spec_outcome<C: RkClient>(
             Err(e) if e.is_conflict() => {}
             Ok(n) if unapplied => {
                 if !crate::node_ipam::fence_committed(&target_rv, &n.0.metadata.resource_version) {
-                    return Reconciled::Retry;
+                    return (Reconciled::Retry, barrier_safety(&n.0, pass));
                 }
             }
-            Ok(_) => return done,
-            Err(e) if e.is_not_found() => return Reconciled::Gone,
-            Err(_) => return Reconciled::Retry,
+            Ok(n) => return (done, barrier_safety(&n.0, pass)),
+            Err(e) if e.is_not_found() => return (Reconciled::Gone, Safety::Unsafe),
+            Err(_) => return (Reconciled::Retry, Safety::Unsafe),
         }
     }
-    Reconciled::Retry
+    (Reconciled::Retry, Safety::Unsafe)
 }
 
 /// The node controller's periodic pass: every Node naming no range is
@@ -1666,14 +1700,55 @@ pub async fn run_node_controller_with_ready<C>(
 /// With [`NodeHealthOwner::Server`] a worker's heartbeat age advances on the
 /// monotonic clock while its heartbeat is unchanged (`HeartbeatTracker`),
 /// so a future-dated heartbeat cannot keep a dead worker schedulable.
-#[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
 pub async fn run_node_controller_with_join<C>(
     client: C,
     local_node_name: String,
     ipam: SharedIpam,
     lease_grace: LeaseGrace,
     health: NodeHealthOwner,
+    initial_reconcile_tx: Option<oneshot::Sender<bool>>,
+    shutdown: ShutdownSignal,
+) where
+    C: RkClient + Clone + Send + Sync + 'static,
+{
+    Box::pin(run_node_controller_with_barrier(
+        client,
+        local_node_name,
+        ipam,
+        lease_grace,
+        health,
+        initial_reconcile_tx,
+        None,
+        shutdown,
+    ))
+    .await;
+}
+
+/// [`run_node_controller_with_join`] with the in-process scheduler's
+/// [`WorkerBarrier`] (F-326 D26).
+///
+/// With `lease_grace` (agent join), every worker found at startup (every
+/// Node but `local_node_name`) stays behind its health barrier until a
+/// pass establishes it is safe on the version it read or wrote back
+/// ([`Safety`]): tainted `unreachable` / `not-ready` `NoSchedule`, or a
+/// fresh heartbeat with `Ready=True` (attested on `barrier`), or gone.
+/// Until then each pass applies [`TaintPass::Barrier`] (or the server's own
+/// taint pass) and an unsafe outcome is retried through the work queue,
+/// whatever the IPAM outcome. `barrier` holds those workers out of the
+/// scheduler meanwhile; other Nodes and the allocation queue proceed.
+#[allow(
+    clippy::cognitive_complexity,
+    clippy::too_many_arguments,
+    clippy::too_many_lines
+)]
+pub async fn run_node_controller_with_barrier<C>(
+    client: C,
+    local_node_name: String,
+    ipam: SharedIpam,
+    lease_grace: LeaseGrace,
+    health: NodeHealthOwner,
     mut initial_reconcile_tx: Option<oneshot::Sender<bool>>,
+    barrier: Option<Arc<WorkerBarrier>>,
     mut shutdown: ShutdownSignal,
 ) where
     C: RkClient + Clone + Send + Sync + 'static,
@@ -1778,10 +1853,21 @@ pub async fn run_node_controller_with_join<C>(
     // F-326 D21-D24: every Node is reconciled through ONE per-Node queue
     // ([`NodeQueue`]), the first pass included: a failure is retried after
     // that Node's own backoff and never stops the controller. The startup
-    // barrier (`initial_reconcile_tx`) is released once the first pass
-    // processed every listed Node (done, waiting for a block, or queued
-    // for a retry). A residual of that: a worker whose barrier taint write
-    // failed is retried with backoff while the scheduler already runs.
+    // signal (`initial_reconcile_tx`) is sent once the first pass processed
+    // every listed Node (done, waiting for a block, or queued for a
+    // retry). D26: a worker whose barrier is not yet safe stays held out of
+    // the scheduler (`barrier`) and is retried until it is safe or gone.
+    let mut held: BTreeSet<String> = match lease_grace {
+        Some(_) => names
+            .iter()
+            .filter(|n| **n != local_node_name)
+            .cloned()
+            .collect(),
+        None => BTreeSet::new(),
+    };
+    if let Some(b) = &barrier {
+        b.hold(held.iter().cloned());
+    }
     let mut queue = NodeQueue::new();
     let mut first_pass: BTreeSet<String> = names.iter().cloned().collect();
     queue.enqueue_all(names);
@@ -1850,7 +1936,8 @@ pub async fn run_node_controller_with_join<C>(
             Some(item) = queue.next() => {
                 let name: String = item.clone();
                 let first = first_pass.remove(&name);
-                let outcome = Box::pin(reconcile_node_outcome(
+                let behind = held.contains(&name);
+                let (outcome, safety) = Box::pin(reconcile_node_outcome(
                     &client,
                     &ctx,
                     &tracker,
@@ -1859,9 +1946,28 @@ pub async fn run_node_controller_with_join<C>(
                     &ipam,
                     lease_grace,
                     health,
-                    first,
+                    behind,
                 ))
                 .await;
+                // D26: a held worker leaves the barrier only once safe or
+                // gone; until then it is retried, whatever the IPAM outcome.
+                let outcome = match (behind, outcome, safety) {
+                    (false, o, _) => o,
+                    (true, Reconciled::Gone, _) => {
+                        held.remove(&name);
+                        Reconciled::Gone
+                    }
+                    (true, o, Safety::Tainted | Safety::Live) => {
+                        held.remove(&name);
+                        if safety == Safety::Live {
+                            if let Some(b) = &barrier {
+                                b.attest_live(&name);
+                            }
+                        }
+                        o
+                    }
+                    (true, _, Safety::Unsafe | Safety::Unchecked) => Reconciled::Retry,
+                };
                 match outcome {
                     Reconciled::Done | Reconciled::Gone => queue.forget(&name),
                     Reconciled::Waiting => queue.wait_for_block(&name),
