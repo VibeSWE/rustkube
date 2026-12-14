@@ -130,6 +130,22 @@ pub(crate) fn set_journal_state(dir: &Path, state: JournalState) -> Result<()> {
     VolData::set_state(dir, state)
 }
 
+/// Records a completed publication (no ownership owed any more).
+pub(crate) fn set_journal_complete(dir: &Path) -> Result<()> {
+    VolData::set_complete(dir)
+}
+
+/// Durably removes departed `pods` from the global journal in `global_dir`.
+pub(crate) fn remove_stage_consumers(
+    paths: &KubeletPaths,
+    dirs: &DurableDirs,
+    global_dir: &Path,
+    pods: &[PodUid],
+) -> Result<()> {
+    let pods: Vec<String> = pods.iter().map(|p| p.as_str().to_owned()).collect();
+    VolData::remove_consumers(global_dir, &pods, paths.root(), dirs)
+}
+
 /// Removes the global dir after a successful unstage.
 pub(crate) fn cleanup_stage(
     root: &File,

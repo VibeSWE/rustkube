@@ -3,7 +3,7 @@
 //!
 //! | Journal state | Mounted? | Global stage | Pod publication |
 //! | :--- | :--- | :--- | :--- |
-//! | `complete` | yes | `Staged` | `Published` |
+//! | `complete` | yes | `Staged` | `Publishing`, *recovered*: `NodePublishVolume` runs again (idempotent; the driver verifies the target is still its publication of this volume) with current secrets / publish context before `Published`; never an ownership walk, the journal stays `complete`, a failure keeps the mount |
 //! | `complete` | no | `Staging` (reboot: re-stage) | `Publishing` (reboot: re-publish) |
 //! | `pending` | yes | `Staged` (mountinfo proves it) | `Publishing` (local `fsGroup` + journal finalization still due) **and an unresolved hold** until it is `Published` or unmounted |
 //! | `pending` | no | `Staging` | `Publishing` |
@@ -76,7 +76,8 @@ pub struct ReconstructionReport {
     pub staged: usize,
     /// Global CSI stages with uncertain outcome (`Staging` / `Unstaging`).
     pub uncertain_stages: usize,
-    /// Pod publications confirmed (`Published`).
+    /// Pod publications whose `complete` journal is backed by a live
+    /// mount (*recovered*: re-published before they count as mounted).
     pub published: usize,
     /// Pod publications with uncertain outcome (including journals whose
     /// mount is gone, and mounts whose local setup is unfinished).
@@ -310,12 +311,18 @@ impl Ctx<'_> {
                 } else {
                     UniqueVolumeName::csi(&j.driver_name, &j.volume_handle)
                 };
-                let state = pod_state(j.state, mounted);
-                if state == PodMountState::Published {
+                // Upstream reconstructs every mounted volume as uncertain and
+                // runs `SetUp` again: a live `complete` publication is
+                // re-published (and re-verified by its driver) before it
+                // counts as `Published`, without any ownership change.
+                let recovered = pod_state(j.state, mounted) == PodMountState::Published;
+                let state = if recovered {
                     self.report.published += 1;
+                    PodMountState::Publishing
                 } else {
                     self.report.uncertain_publications += 1;
-                }
+                    pod_state(j.state, mounted)
+                };
                 let alias = if !j.alias.is_empty() {
                     j.alias.clone()
                 } else if !j.spec_vol_id.is_empty() {
@@ -355,12 +362,14 @@ impl Ctx<'_> {
                         state,
                         applied: None,
                         reconstructed: true,
+                        recovered,
+                        remount: false,
                     },
                 );
                 // Only a driver-confirmed publication attributes the live
                 // mount: a `pending` / `tearingDown` journal may sit on a
                 // mount of a different volume's stage (hold it instead).
-                if state == PodMountState::Published {
+                if recovered {
                     self.accounted.insert(target);
                 }
             }
@@ -410,6 +419,8 @@ impl Ctx<'_> {
                 state,
                 applied: None,
                 reconstructed: true,
+                recovered: false,
+                remount: false,
             },
         );
         self.report.builtin += 1;
