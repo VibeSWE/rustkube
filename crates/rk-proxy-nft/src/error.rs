@@ -91,6 +91,11 @@ pub enum NftErrorKind {
     /// create (foreign or missing owner marker); it is refused, never
     /// programmed. Permanent: an operator must remove the stale table.
     ForeignTable,
+    /// RC16FC-07-R10 (R9-4, R9-6): a conntrack cleanup pass did not judge the
+    /// whole table: its dump stayed interrupted (`NLM_F_DUMP_INTR`) for every
+    /// attempt, or the pass reached its deadline. The rows it read were
+    /// processed best-effort; the work stays due and is retried later.
+    Incomplete,
 }
 
 #[derive(Debug)]
@@ -238,6 +243,14 @@ impl NftError {
                 errno: ERRNO_ENOENT | ERRNO_EEXIST
             }
         )
+    }
+
+    /// RC16FC-07-R10: `true` for an [`NftErrorKind::Incomplete`] cleanup pass
+    /// (retry later; never report it as a clean success).
+    #[inline]
+    #[must_use]
+    pub fn is_incomplete(&self) -> bool {
+        matches!(self.0.kind, NftErrorKind::Incomplete)
     }
 
     /// Returns `true` when this error represents an ambiguous post-`send` failure

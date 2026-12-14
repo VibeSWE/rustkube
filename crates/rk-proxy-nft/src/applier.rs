@@ -1915,8 +1915,9 @@ impl<B: NftBackend> ProxyNftApplier<B> {
     /// UDP frontends has nothing that could be stale: its cleanup completes
     /// without a dump. At most one cleanup runs per
     /// [`ConntrackCleaner::min_reconcile_interval`] (upstream's
-    /// `minSyncPeriod` bound); a deferred one stays due, as does a failed
-    /// one. Without a conntrack cleaner nothing is owed.
+    /// `minSyncPeriod` bound); a deferred one stays due, as does a failed or
+    /// incomplete one ([`NftError::is_incomplete`]). Without a conntrack
+    /// cleaner nothing is owed.
     fn flush_udp_reconcile(&mut self) -> Result<(), NftError> {
         // R5-1: after an uncertain or partial commit the live rules match no
         // known state; the full sync that follows commits one first.
@@ -1934,6 +1935,12 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                 return Ok(());
             }
         }
+        // R10 (R9-3): every due family is attempted once per pass, each with
+        // its own dump, as upstream's per-family proxiers clean independently
+        // (nftables/proxier.go:1916-1919). Only the families that completed
+        // stop being due; the first error is returned after the loop, so a
+        // family that keeps failing never starves the other one.
+        let mut first_err = None;
         for is_ipv6 in [false, true] {
             let i = family_index(is_ipv6);
             if self.udp_reconcile_due.get(i) != Some(&true) {
@@ -1943,13 +1950,16 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             let filter = committed.for_family(is_ipv6);
             if !filter.is_empty() {
                 self.udp_last_reconcile = Some(now);
-                cleaner.reconcile_udp(&filter)?;
+                if let Err(err) = cleaner.reconcile_udp(&filter) {
+                    first_err.get_or_insert(err);
+                    continue;
+                }
             }
             if let Some(due) = self.udp_reconcile_due.get_mut(i) {
                 *due = false;
             }
         }
-        Ok(())
+        first_err.map_or(Ok(()), Err)
     }
 
     /// Ownership-gated, generation-pinned delete of `inet <table>` (R5
@@ -2646,8 +2656,96 @@ fn build_generation_cutover_group(table: &str, next_gen: &GenerationNames) -> Cu
     CutoverGroup::new(ops)
 }
 
-#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+/// RC16FC-07-R10: what the committed dataplane does in its NAT stage with a
+/// packet to one dispatch key, as [`queue_install_dispatch_for_config`]
+/// installs it (debug builds check every install against this).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum DispatchKind {
+    /// The key's NAT rule translates to at least one backend.
+    Translates,
+    /// The key's NAT rule takes the packet but has no backend to translate
+    /// to (`externalTrafficPolicy: Local` with no endpoint at all and cluster
+    /// CIDRs set): no later NAT rule (a NodePort) sees it.
+    NatOnly,
+    /// No NAT rule: only the filter stage rejects or drops the key, so a
+    /// NodePort on the same address and port may still translate the packet
+    /// (the filter then checks the translated destination).
+    FilterOnly,
+}
+
+/// RC16FC-07-R10: the [`DispatchKind`] of `key` dispatched to `target` of
+/// `rule` under `config`: the same branch conditions as
+/// [`queue_install_dispatch_for_config`].
+pub(crate) fn dispatch_kind(
+    config: &ProxyConfig,
+    key: DispatchKey,
+    target: &DispatchTarget,
+    rule: &ServicePortRule,
+) -> DispatchKind {
+    let is_external_local = target.traffic_class == TrafficClass::External
+        && rule.external_traffic_policy == TrafficPolicy::Local;
+    if is_external_local {
+        if !rule.cluster_endpoints.is_empty() || !rule.external_endpoints.is_empty() {
+            DispatchKind::Translates
+        } else if cluster_cidrs_for(config, key.family()).is_empty() {
+            DispatchKind::FilterOnly
+        } else {
+            DispatchKind::NatOnly
+        }
+    } else if rule.endpoints_for(target.traffic_class).is_empty() {
+        DispatchKind::FilterOnly
+    } else {
+        DispatchKind::Translates
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn queue_install_dispatch_for_config(
+    prepare: &mut Vec<NftOp>,
+    dispatch_inserts: &mut Vec<NftOp>,
+    table: &str,
+    config: &ProxyConfig,
+    gen_names: &GenerationNames,
+    key: DispatchKey,
+    target: &DispatchTarget,
+    rule: &ServicePortRule,
+    affinity_map: Option<&str>,
+    gen_counter: &mut u64,
+) -> Result<InstalledDispatch, NftError> {
+    let installed = queue_install_dispatch_inner(
+        prepare,
+        dispatch_inserts,
+        table,
+        config,
+        gen_names,
+        key,
+        target,
+        rule,
+        affinity_map,
+        gen_counter,
+    )?;
+    if cfg!(debug_assertions) {
+        let kind = match &installed {
+            InstalledDispatch::Reject | InstalledDispatch::Drop => DispatchKind::FilterOnly,
+            InstalledDispatch::SingleDnat(_) => DispatchKind::Translates,
+            InstalledDispatch::Vmap { .. } => {
+                if rule.cluster_endpoints.is_empty()
+                    && rule.external_endpoints.is_empty()
+                    && rule.endpoints_for(target.traffic_class).is_empty()
+                {
+                    DispatchKind::NatOnly
+                } else {
+                    DispatchKind::Translates
+                }
+            }
+        };
+        debug_assert_eq!(kind, dispatch_kind(config, key, target, rule), "{key:?}");
+    }
+    Ok(installed)
+}
+
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn queue_install_dispatch_inner(
     prepare: &mut Vec<NftOp>,
     dispatch_inserts: &mut Vec<NftOp>,
     table: &str,
