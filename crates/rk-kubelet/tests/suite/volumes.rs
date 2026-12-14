@@ -3668,25 +3668,25 @@ async fn a_waiting_claims_backoff_never_lets_a_token_expire_across_a_restart() {
     let sandboxes = h.ops_matching("create_sandbox").len();
 
     set_node_label(&h, ZONE, "b");
-    let issued = || h.api.count(FakeVerb::CreateSubresource, "serviceaccounts");
+    let issued = |h: &Harness| h.api.count(FakeVerb::CreateSubresource, "serviceaccounts");
     // Counted before the restart: the fresh worker may issue right away.
-    let before = issued();
+    let before = issued(&h);
     h.restart_kubelet().await;
     wait_until(
         "a token issued after the restart",
         Duration::from_secs(60),
-        || issued() > before,
+        || issued(&h) > before,
     )
     .await;
-    let mut last = issued();
+    let mut last = issued(&h);
     let mut last_at = tokio::time::Instant::now();
     let mut rotations = 0;
     let end = last_at + Duration::from_secs(45 * 60);
     while tokio::time::Instant::now() < end {
         tokio::time::sleep(Duration::from_secs(5)).await;
         let now = tokio::time::Instant::now();
-        if issued() > last {
-            last = issued();
+        if issued(&h) > last {
+            last = issued(&h);
             last_at = now;
             rotations += 1;
         }
@@ -3759,8 +3759,8 @@ async fn a_held_csi_claim_never_stops_token_refresh_after_a_restart() {
     let sandboxes = h.ops_matching("create_sandbox").len();
 
     h.vols.fail_csi_setups(true);
-    let issued = || h.api.count(FakeVerb::CreateSubresource, "serviceaccounts");
-    let mut last_issued = issued();
+    let issued = |h: &Harness| h.api.count(FakeVerb::CreateSubresource, "serviceaccounts");
+    let mut last_issued = issued(&h);
     h.restart_kubelet().await;
     // A token counts once a successful setup (any setup naming the held
     // claim fails: these are projection refreshes) followed its issue.
@@ -3772,8 +3772,8 @@ async fn a_held_csi_claim_never_stops_token_refresh_after_a_restart() {
     while tokio::time::Instant::now() < end {
         tokio::time::sleep(Duration::from_secs(5)).await;
         let now = tokio::time::Instant::now();
-        if issued() > last_issued {
-            last_issued = issued();
+        if issued(&h) > last_issued {
+            last_issued = issued(&h);
             issued_at = Some(now);
         }
         let n = h.vols.setup_count(&uid);

@@ -4649,20 +4649,59 @@ fn interrupt_publication_rc16(dir: &Path) {
     .unwrap();
 }
 
+/// Publishes `(pod, handle)` local-policy volumes of `own.csi` under a
+/// fresh kubelet root, then rewrites their journals as an interrupted
+/// publication (`rc16`: without `rkOwnershipOwed`; otherwise owed) and adds
+/// a private `0600` file next to the `0600` child of each target.
+async fn interrupted_publications(
+    root: &Path,
+    backend: &InProcess,
+    mounts: &FakeMounts,
+    gid: u32,
+    pods: &[(&str, &str, bool)],
+) -> Vec<PathBuf> {
+    let mgr = manager(root, backend.clone(), mounts);
+    let mut targets = Vec::new();
+    for (name, handle, _) in pods {
+        mgr.add_pod(&local_policy_pod_of(name, handle, gid))
+            .unwrap();
+        mgr.wait_for_pod_volumes_mounted(&uid(name), T)
+            .await
+            .unwrap();
+        targets.push(
+            mgr.paths()
+                .csi_publish_target(&uid(name), &format!("pv-{handle}")),
+        );
+    }
+    drop(mgr);
+    for (t, (_, _, rc16)) in targets.iter().zip(pods) {
+        if *rc16 {
+            interrupt_publication_rc16(t.parent().unwrap());
+        } else {
+            interrupt_publication(t.parent().unwrap());
+        }
+        set_mode(&t.join("child"), 0o600);
+        let private = t.join("private");
+        std::fs::write(&private, b"x").unwrap();
+        set_mode(&private, 0o600);
+    }
+    targets
+}
+
 /// rc17 audit2 RC16FC-05-I (upstream `local` `SetUpAt` keeps the ownership
 /// of a volume in use): a live `pending` journal without `rkOwnershipOwed`
 /// (an rc16 republish interrupted mid-way) is ambiguous. Its running pod
 /// (runtime shows the sandbox) keeps every file's ownership, a private
-/// `0600` child included, and its journal completes; the same journal with
-/// the runtime use unknown holds (nothing published, nothing re-owned);
-/// with no sandbox it is a first bind that walks. A genuine interrupted
-/// first bind next to them (ownership owed) is finished, walk included.
+/// `0600` child included, and its journal completes, while a genuine
+/// interrupted first bind next to it (ownership owed) is finished, walk
+/// included. On another node directory the same rc16 journal with the
+/// runtime use unknown holds (nothing published, nothing re-owned, no
+/// teardown); with no sandbox it is a first bind that walks.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_rc16_interrupted_republish_keeps_a_running_pods_ownership() {
     use rk_volume_manager::RuntimeUse;
     use std::os::unix::fs::MetadataExt;
     let tmp = tempfile::tempdir().unwrap();
-    let root = tmp.path().join("kubelet");
     let gid = std::fs::metadata(tmp.path()).unwrap().gid();
     let mounts = FakeMounts::default();
     let d = owning_driver("own.csi", &mounts);
@@ -4673,35 +4712,24 @@ async fn an_rc16_interrupted_republish_keeps_a_running_pods_ownership() {
         p
     };
     let (a, b, c) = (uid("a"), uid("b"), uid("c"));
-    let mgr1 = manager(&root, backend.clone(), &mounts);
-    for (name, handle) in [("a", "h-i1"), ("b", "h-i2"), ("c", "h-i3")] {
-        mgr1.add_pod(&local_policy_pod_of(name, handle, gid))
-            .unwrap();
-        mgr1.wait_for_pod_volumes_mounted(&uid(name), T)
-            .await
-            .unwrap();
-    }
-    let target = |p: &PodUid, h: &str| mgr1.paths().csi_publish_target(p, &format!("pv-{h}"));
-    let (ta, tb, tc) = (target(&a, "h-i1"), target(&b, "h-i2"), target(&c, "h-i3"));
-    drop(mgr1);
-    for t in [&ta, &tc] {
-        interrupt_publication_rc16(t.parent().unwrap());
-    }
-    interrupt_publication(tb.parent().unwrap());
-    for t in [&ta, &tb, &tc] {
-        set_mode(&t.join("child"), 0o600);
-        let private = t.join("private");
-        std::fs::write(&private, b"x").unwrap();
-        set_mode(&private, 0o600);
-    }
 
+    // An rc16 interrupted republish of a running pod next to a genuine
+    // interrupted first bind.
+    let root = tmp.path().join("kubelet");
+    let targets = interrupted_publications(
+        &root,
+        &backend,
+        &mounts,
+        gid,
+        &[("a", "h-i1", true), ("b", "h-i2", false)],
+    )
+    .await;
+    let [ta, tb] = [&targets[0], &targets[1]];
     let mgr2 = manager(&root, backend.clone(), &mounts);
     mgr2.reconstruct().await.unwrap();
     mgr2.add_pod(&using("a", "h-i1", RuntimeUse::InUse))
         .unwrap();
     mgr2.add_pod(&using("b", "h-i2", RuntimeUse::InUse))
-        .unwrap();
-    mgr2.add_pod(&using("c", "h-i3", RuntimeUse::Unknown))
         .unwrap();
     mgr2.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
     mgr2.wait_for_pod_volumes_mounted(&b, T).await.unwrap();
@@ -4717,20 +4745,32 @@ async fn an_rc16_interrupted_republish_keeps_a_running_pods_ownership() {
         (0o660, 0o660),
         "the genuine interrupted first bind was not finished"
     );
+    assert!(mounts.0.mount_points().contains(ta));
+    drop(mgr2);
+
+    // The same rc16 journal, its pod's runtime use unknown, then absent.
+    let root = tmp.path().join("kubelet-c");
+    let targets =
+        interrupted_publications(&root, &backend, &mounts, gid, &[("c", "h-i3", true)]).await;
+    let tc = &targets[0];
+    let mgr3 = manager(&root, backend.clone(), &mounts);
+    mgr3.reconstruct().await.unwrap();
+    mgr3.add_pod(&using("c", "h-i3", RuntimeUse::Unknown))
+        .unwrap();
     let key_c = UniqueVolumeName::csi("own.csi", "h-i3");
     wait_until("the unknown-use publication held", || {
-        last_error_contains(&mgr2, &key_c, "runtime use is unknown")
+        last_error_contains(&mgr3, &key_c, "runtime use is unknown")
     })
     .await;
-    assert_ne!(mgr2.mount_state(&c, "data"), MountState::Published);
+    assert_ne!(mgr3.mount_state(&c, "data"), MountState::Published);
     assert_eq!(mode_of(&tc.join("private")), 0o600, "re-owned while held");
     assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 0, "torn down");
     // No sandbox exists: an rc16 first bind, walked.
-    mgr2.add_pod(&using("c", "h-i3", RuntimeUse::NotInUse))
+    mgr3.add_pod(&using("c", "h-i3", RuntimeUse::NotInUse))
         .unwrap();
-    mgr2.wait_for_pod_volumes_mounted(&c, T).await.unwrap();
+    mgr3.wait_for_pod_volumes_mounted(&c, T).await.unwrap();
     assert_eq!(mode_of(&tc.join("private")), 0o660);
-    assert!(mounts.0.mount_points().contains(&ta));
+    assert!(mounts.0.mount_points().contains(tc));
 }
 
 /// rc17 audit2 RC16FC-05-D (upstream unmounts an unused device once the
