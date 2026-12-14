@@ -103,7 +103,14 @@ N=rkn1; IP=10.77.0.11; WN=dual-w1; URL=https://$IP:6443
 W=/var/tmp/rk-dual; rm -rf "${W:?}"; mkdir -p "$W"; chmod 0700 "$W"
 BUSY="docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/dualrole.log"; }
-case_line() { echo "CASE $1 $2 ${*:3}" | tee -a "$O/cases.txt"; }
+# audit2 ledger ids (user rule 2026-12-14; coordinator for install-service r6): counted cases without one are [parity].
+# S3 cases are reported INFO (coordinator), keeping their own result: "CASE <id> INFO [S3] result=<PASS|FAIL> ...".
+declare -A TAG=([dual_r6_scoped_uninstall_refused]="[F-324-R5-2]" [dual_r6_agent_logs_dir_symlink_into_voter_tree_refused]="[F-324-R5-4]"
+  [dual_r6_install_sh_binary_is_0644_destination_executable_running]="[F-324-R5-7]")
+declare -A INFOTAG=([dual_r6_agent_install_restarts_voter_backend_equals_disk]="[S3]")
+case_line() { local t=""
+  if [ -n "${INFOTAG[$1]:-}" ] && [ "$2" != INFO ]; then echo "CASE $1 INFO ${INFOTAG[$1]} result=$2 ${*:3}" | tee -a "$O/cases.txt"; return; fi
+  [ "$2" = INFO ] || [ "${1%_info}" != "$1" ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 note() { echo "NOTE $*" | tee -a "$O/cases.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
 on() { echo "[$N] $1" >>"$O/commands.txt"; ssh -o BatchMode=yes -o ConnectTimeout=10 "$N" 'sudo -n bash -uo pipefail -s' <<<"$1"; }
@@ -367,9 +374,10 @@ verdict dual_r5_explicit_path_overrides_refused_before_write "$X1" "$X2" "$X3" "
 # the token file through a bind mount aliasing an agent subdirectory
 verdict dual_r5_token_bind_alias_of_agent_subdir_refused "$(msub r5-tok-alias "--token-file /srv/rk-tokalias/op-token (bind alias of /etc/rustkube/agent)" full 1 "$AGPREP; install -m 0600 /root/rk-join-token /etc/rustkube/agent/op-token; install -d -m 0700 /srv/rk-tokalias; mount --bind /etc/rustkube/agent /srv/rk-tokalias" "$AGB --token-file /srv/rk-tokalias/op-token" "" "umount /srv/rk-tokalias; rm -rf /srv/rk-tokalias /etc/rustkube/agent")"
 # r6 S4: one path table incl. logs. The agent logs dir as a symlink into the voter tree is refused before any write.
-# AGLOGS = the agent's log root (kubelet CRI log root /var/log/pods unless the r6 path table names another: re-check on pin)
-AGLOGS=${RK_R6_AGENT_LOGS_DIR:-/var/log/pods}
-verdict dual_r6_agent_logs_dir_symlink_into_voter_tree_refused "$(msub r6-logs-symlink "$AGLOGS -> /var/lib/rustkube/rk-r6-logs (voter tree)" full 1 "$AGPREP; install -d -m 0755 /var/lib/rustkube/rk-r6-logs; if [ -e $AGLOGS ] && ! [ -L $AGLOGS ]; then mv $AGLOGS $AGLOGS.r6bak; fi; install -d \$(dirname $AGLOGS); ln -sfn /var/lib/rustkube/rk-r6-logs $AGLOGS" "$AGCMD" "log" "rm -f $AGLOGS; if [ -e $AGLOGS.r6bak ]; then mv $AGLOGS.r6bak $AGLOGS; fi; rm -rf /var/lib/rustkube/rk-r6-logs /etc/rustkube/agent")"
+# AGLOGS = the agent's log root. Re-checked on pin (ed62f7b6e crates/rustkube/src/colocation.rs AGENT_LOGS_DIR):
+# /var/lib/rustkube-agent/logs. The probe creates /var/lib/rustkube-agent for it; the cleanup removes it again (no agent yet).
+AGLOGS=${RK_R6_AGENT_LOGS_DIR:-/var/lib/rustkube-agent/logs}
+verdict dual_r6_agent_logs_dir_symlink_into_voter_tree_refused "$(msub r6-logs-symlink "$AGLOGS -> /var/lib/rustkube/rk-r6-logs (voter tree)" full 1 "$AGPREP; install -d -m 0755 /var/lib/rustkube/rk-r6-logs; if [ -e $AGLOGS ] && ! [ -L $AGLOGS ]; then mv $AGLOGS $AGLOGS.r6bak; fi; install -d \$(dirname $AGLOGS); ln -sfn /var/lib/rustkube/rk-r6-logs $AGLOGS" "$AGCMD" "log" "rm -f $AGLOGS; if [ -e $AGLOGS.r6bak ]; then mv $AGLOGS.r6bak $AGLOGS; fi; rm -rf /var/lib/rustkube/rk-r6-logs /etc/rustkube/agent; case $AGLOGS in /var/lib/rustkube-agent/*) rm -rf /var/lib/rustkube-agent ;; esac")"
 on "test -L $AGLOGS" >/dev/null 2>&1 && die "agent logs dir symlink not removed after the r6 probe"
 # the voter's env and config were touched by the probes above (restored): restart it so no later install sees drift
 on "systemctl restart rustkube.service" >/dev/null 2>&1; sleep 3; until_true 240 srv_ready || log "voter not ready after the [2d] restart"

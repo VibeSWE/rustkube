@@ -4,7 +4,7 @@
 name: dualrole-proof
 on:
   push:
-    branches: ["t3/dualrole-proof-gha", "t3/dualrole-proof-gha-r4", "t3/dualrole-proof-gha-r5", "t3/dualrole-proof-gha-r6"]
+    branches: ["t3/dualrole-proof-gha", "t3/dualrole-proof-gha-r4", "t3/dualrole-proof-gha-r5", "t3/dualrole-proof-gha-r6", "t3/dualrole-proof-gha-r6p"]
 permissions:
   contents: read
 concurrency:
@@ -128,16 +128,23 @@ jobs:
               d = {}
               try:
                   for l in open(p):
-                      f = l.split(None, 3)
+                      f = l.split(None, 4)
                       if len(f) >= 3 and f[0] == "CASE":
-                          d[f[1]] = f[2]
+                          d[f[1]] = (f[2], f[3] if len(f) > 3 and f[3].startswith("[") and f[3].endswith("]") else "-")
               except OSError:
                   pass
               return d
           n, p = load(sys.argv[1]), load(sys.argv[2])
-          print("| case | NEG (rc16) | POS | reading |\n|---|---|---|---|")
+          print("| case | tag | NEG (r5 8b707ef61) | POS | reading |\n|---|---|---|---|---|")
+          per = {}
           for c in sorted(set(n) | set(p)):
-              a, b = n.get(c, "-"), p.get(c, "-")
+              (a, ta), (b, tb) = n.get(c, ("-", "-")), p.get(c, ("-", "-"))
+              t = tb if tb != "-" else ta
               r = "info (not counted)" if "INFO" in (a, b) or c.endswith("_info") else ("discriminating" if (a != "PASS" and b == "PASS") else ("NON-DISCRIMINATING" if a == b == "PASS" else ("POS FAIL" if b != "PASS" else "?")))
-              print(f"| {c} | {a} | {b} | {r} |")
+              if not r.startswith("info"):
+                  per.setdefault(t, []).append(f"{c}: NEG {a} / POS {b}")
+              print(f"| {c} | {t} | {a} | {b} | {r} |")
+          print("\n| ledger id | NEG / POS per case |\n|---|---|")
+          for t in sorted(per):
+              print(f"| {t} | " + "; ".join(per[t]) + " |")
           PY
