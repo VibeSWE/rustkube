@@ -59,6 +59,16 @@
 #   dual_r4_env_quoted_escaped_dollar_refused  quoted / backslash / $ words in agent.env RUSTKUBE_AGENT_ARGS and in
 #                                    rustkube.env RUSTKUBE_CONFIG: a fresh agent install, `install-service --check` and
 #                                    `uninstall --dry-run` refuse, naming the variable, nothing changed
+# r5 (coordinator 2026-12-14: on a dual-role host FIXED per-role paths, every path override refused):
+#   dual_r5_voter_config_in_agent_tree_refused       rustkube.env RUSTKUBE_CONFIG -> a voter config under /etc/rustkube/agent
+#   dual_r5_pki_symlink_into_agent_tree_refused / dual_r5_pki_bind_into_agent_tree_refused  the voter pki reached
+#                                    through a symlink into, and separately a bind mount inside, the agent tree
+#   dual_r5_nondefault_bpf_pin_root_refused          --proxy-bpf-pin-root (voter config key, agent env flag)
+#   dual_r5_token_bind_alias_of_agent_subdir_refused --token-file through a bind mount aliasing /etc/rustkube/agent
+#   dual_r5_vxlan_worker_hostgw_env_refused          the running worker runs vxlan, its agent.env now says host-gw with
+#                                    the old mtime (touch -r): a server (re)install is refused
+#   dual_r5_install_sh_reused_0750_binary_missing_bindir_nothing_changed  install.sh --binary = the installed 0750 binary,
+#                                    --bin-dir missing, refused: manifest + modes + owners unchanged, no bin dir created
 #   dual_token_file_omitted_info     (r4: --token-file optional, the managed file used in place) reported only
 # NEG (rc16 bytes) is expected to fail from the first case (no --server/--ca-cert/--node-name; F-324 refusal).
 # Exit 0 once cases are written (FAIL lines are the verdict), 4 on a setup failure.
@@ -187,8 +197,8 @@ refused_ok() { [[ "$1" == "rc="[1-9]*" units=0 etc=no why=$2" ]]; }
 refused_any() { [[ "$1" == "rc="[1-9]*" units=0 etc=no why="* ]] && [[ "$1" != *"why=usage"* ]]; }   # r4: any named reason
 # r4 full-manifest tries. mf <full|nodata>: remote snippet printing the on-disk manifest ("nodata" for a live dual-role host,
 # whose agent data dir changes on its own); ust: unit enablement, activity and MainPIDs.
-mf() { local x=""; [ "${1:-full}" = full ] && x=' /var/lib/rustkube-agent /srv/rk-agent-custom /srv/rk-agent-real /srv/rk-agent-bind'
-  printf '%s' 'for p in /etc/systemd/system/rustkube* /etc/rustkube /usr/local/bin/rustkube*'"$x"'; do [ -e "$p" ] || [ -L "$p" ] || continue; find "$p" 2>/dev/null; done | LC_ALL=C sort -u | while read -r f; do if [ -L "$f" ]; then echo "$f L $(readlink "$f")"; elif [ -d "$f" ]; then echo "$f d $(stat -c %a "$f")"; else echo "$f f $(stat -c %a "$f") $(sha256sum <"$f" | cut -c1-16)"; fi; done; echo "mounts $(grep -cE " /var/lib/rustkube-agent | /srv/rk-" /proc/self/mountinfo)"'; }
+mf() { local x=""; [ "${1:-full}" = full ] && x=' /var/lib/rustkube-agent /srv/rk-agent-custom /srv/rk-agent-real /srv/rk-agent-bind /srv/rk-tokalias /opt/rk-nobindir'
+  printf '%s' 'for p in /etc/systemd/system/rustkube* /etc/rustkube /usr/local/bin/rustkube*'"$x"'; do [ -e "$p" ] || [ -L "$p" ] || continue; find "$p" 2>/dev/null; done | LC_ALL=C sort -u | while read -r f; do if [ -L "$f" ]; then echo "$f L $(readlink "$f")"; elif [ -d "$f" ]; then echo "$f d $(stat -c "%a %U:%G" "$f")"; else echo "$f f $(stat -c "%a %U:%G" "$f") $(sha256sum <"$f" | cut -c1-16)"; fi; done; echo "mounts $(grep -cE " /var/lib/rustkube-agent[ /]| /srv/rk-" /proc/self/mountinfo)"'; }
 ust() { printf '%s' 'for u in rustkube.service rustkube-agent.service rustkube-agent-rt.service; do echo "$u $(systemctl is-enabled $u 2>/dev/null) $(systemctl is-active $u 2>/dev/null) $(systemctl show -p MainPID --value $u 2>/dev/null)"; done'; }
 mtry() { # <tag> <full|nodata> <restore units 1|0> <prep> <command> -> "rc=N same=yes|no why=TAG" (output: /tmp/rk-try.out on the node)
   local pre=true post=true; if [ "$3" = 1 ]; then pre=$(u_pre); post=$(u_post); fi
@@ -295,6 +305,23 @@ for cv in SQ:"RUSTKUBE_CONFIG=\"'/etc/rustkube/config.yaml'\"" DL:"RUSTKUBE_CONF
   printf '%s\n' "${cv#*:}" >"$R/etc/rustkube/rustkube.env"
   ENVSUB+=("$(msub "senv-install-${cv%%:*}" "install-service --agent, rustkube.env ${cv#*:}" full 1 "$AGPREP" "$AGCMD" "RUSTKUBE_CONFIG|plain word|rustkube.env" "rm -rf /etc/rustkube/agent")"); done
 rm -f "$R/etc/rustkube/rustkube.env"
+log "[2e] r5: fixed per-role paths on a dual-role host, every override refused before any write"
+# voter config inside the agent tree (named by rustkube.env RUSTKUBE_CONFIG)
+cp -a "$R/etc/rustkube/config.yaml" "$W/r5-cfg.bak"
+verdict dual_r5_voter_config_in_agent_tree_refused "$(msub r5-cfg-in-agent "RUSTKUBE_CONFIG=/etc/rustkube/agent/voter-config.yaml" full 1 "$AGPREP; cp -a /etc/rustkube/config.yaml /etc/rustkube/agent/voter-config.yaml; echo RUSTKUBE_CONFIG=/etc/rustkube/agent/voter-config.yaml >/etc/rustkube/rustkube.env" "$AGCMD" "" "rm -f /etc/rustkube/rustkube.env; rm -rf /etc/rustkube/agent")"
+# the voter pki through a symlink into the agent tree (moved back afterwards), and a bind mount of it inside the agent tree
+verdict dual_r5_pki_symlink_into_agent_tree_refused "$(msub r5-pki-symlink "/var/lib/rustkube/pki -> /var/lib/rustkube-agent/voter-pki" full 1 "$AGPREP; install -d -m 0700 /var/lib/rustkube-agent; cp -a /var/lib/rustkube/pki /var/lib/rustkube-agent/voter-pki && mv /var/lib/rustkube/pki /var/lib/rustkube/pki.r5bak && ln -s /var/lib/rustkube-agent/voter-pki /var/lib/rustkube/pki" "$AGCMD" "" "if [ -L /var/lib/rustkube/pki ] && [ -d /var/lib/rustkube/pki.r5bak ]; then rm -f /var/lib/rustkube/pki && mv /var/lib/rustkube/pki.r5bak /var/lib/rustkube/pki; fi; rm -rf /var/lib/rustkube-agent /etc/rustkube/agent")"
+on 'test -d /var/lib/rustkube/pki && ! test -L /var/lib/rustkube/pki' >/dev/null 2>&1 || die "voter pki not restored after the r5 symlink probe"
+verdict dual_r5_pki_bind_into_agent_tree_refused "$(msub r5-pki-bind "/var/lib/rustkube/pki bind-mounted at /var/lib/rustkube-agent/voter-pki" full 1 "$AGPREP; install -d -m 0700 /var/lib/rustkube-agent/voter-pki; mount --bind /var/lib/rustkube/pki /var/lib/rustkube-agent/voter-pki" "$AGCMD" "" "umount /var/lib/rustkube-agent/voter-pki; rm -rf /var/lib/rustkube-agent /etc/rustkube/agent")"
+# a non-default proxy-bpf-pin-root: the voter config key, then the agent env flag
+echo "proxy-bpf-pin-root: /sys/fs/bpf/rk-r5-pins" >>"$R/etc/rustkube/config.yaml"
+B1=$(msub r5-bpf-voter "voter config proxy-bpf-pin-root: /sys/fs/bpf/rk-r5-pins" full 1 "$AGPREP" "$AGCMD" "" "rm -rf /etc/rustkube/agent")
+cp -a "$W/r5-cfg.bak" "$R/etc/rustkube/config.yaml"
+put_env "RUSTKUBE_AGENT_ARGS=\"--node-ip $IP --pod-network-backend host-gw --proxy-bpf-pin-root /sys/fs/bpf/rk-r5-pins\""
+B2=$(msub r5-bpf-agent "agent env --proxy-bpf-pin-root /sys/fs/bpf/rk-r5-pins" full 1 true "$AGCMD" "" "rm -rf /etc/rustkube/agent")
+verdict dual_r5_nondefault_bpf_pin_root_refused "$B1" "$B2"
+# the token file through a bind mount aliasing an agent subdirectory
+verdict dual_r5_token_bind_alias_of_agent_subdir_refused "$(msub r5-tok-alias "--token-file /srv/rk-tokalias/op-token (bind alias of /etc/rustkube/agent)" full 1 "$AGPREP; install -m 0600 /root/rk-join-token /etc/rustkube/agent/op-token; install -d -m 0700 /srv/rk-tokalias; mount --bind /etc/rustkube/agent /srv/rk-tokalias" "$AGB --token-file /srv/rk-tokalias/op-token" "" "umount /srv/rk-tokalias; rm -rf /srv/rk-tokalias /etc/rustkube/agent")"
 # the voter's env and config were touched by the probes above (restored): restart it so no later install sees drift
 on "systemctl restart rustkube.service" >/dev/null 2>&1; sleep 3; until_true 240 srv_ready || log "voter not ready after the [2d] restart"
 if [ -n "$B16" ] && [ -x "$B16/rustkube" ]; then
@@ -324,7 +351,17 @@ if [ -s "$ISH" ]; then
   [ "$irc" != 0 ] && [ "$s0" = "$s1" ] && case_line dual_install_sh_voter_first_identical PASS "install.sh agent next to a voter without explicit host-gw: rc=$irc, binary/wrapper/config/units identical ($(wc -l <<<"$s0") files)" \
     || case_line dual_install_sh_voter_first_identical FAIL "rc=$irc; changed: $(diff <(echo "$s0") <(echo "$s1") | grep '^[<>]' | head -6 | tr '\n' ' '); $(tail -c 200 "$O/install-sh-voter-first.log" | tr '\n' ' ')"
   on 'rm -rf /etc/rustkube/agent' >/dev/null 2>&1
-else case_line dual_install_sh_voter_first_identical INFO "no install.sh in the kit: not exercised"; fi
+  # r5: install.sh reusing the installed binary (--binary = /usr/local/bin/rustkube, mode 0750) with a missing --bin-dir,
+  # refused (voter config without explicit host-gw): manifest, modes and owners unchanged, the bin dir not created
+  sed -i '/^pod-network-backend:/d' "$R/etc/rustkube/config.yaml"
+  on 'chmod 0750 /usr/local/bin/rustkube; rm -rf /opt/rk-nobindir' >/dev/null 2>&1
+  r=$(msub r5-ish-0750 "install.sh --binary /usr/local/bin/rustkube (0750) --bin-dir /opt/rk-nobindir (missing)" full 1 true "sh /root/rk-install.sh --binary /usr/local/bin/rustkube --bin-dir /opt/rk-nobindir --join $URL --ca-cert /var/lib/rustkube/pki/ca.crt --token-file /root/rk-join-token --node-name $WN --no-start" "" "rm -rf /etc/rustkube/agent /opt/rk-nobindir")
+  m750=$(on 'stat -c "%a %U:%G" /usr/local/bin/rustkube' 2>/dev/null)
+  restore_cfg; on 'chmod 0755 /usr/local/bin/rustkube' >/dev/null 2>&1
+  [ "$m750" = "750 root:root" ] || r="FAIL ${r#* } (binary mode/owner after: $m750)"
+  verdict dual_r5_install_sh_reused_0750_binary_missing_bindir_nothing_changed "$r"
+else case_line dual_install_sh_voter_first_identical INFO "no install.sh in the kit: not exercised"
+  case_line dual_r5_install_sh_reused_0750_binary_missing_bindir_nothing_changed FAIL "no install.sh in the kit"; fi
 [ "$vbad" = 0 ] && case_line dual_vxlan_colocation_refused PASS "refused before any write with a host-gw hint, both orders: $vx" \
   || case_line dual_vxlan_colocation_refused FAIL "$vbad/4 not refused-with-host-gw-hint: $vx"
 # r4 install-service refuses next to a running unit whose files changed after it started (colocation::not_drifted,
@@ -514,6 +551,18 @@ if [[ "$left" == "$CLEAN"* ]]; then
     || note "reinstall of both roles from kept data before --role all: incomplete ($(tail -c 200 "$O/install-agent-3.log" 2>/dev/null | tr '\n' ' '))"
 fi
 RE6=no; [[ "$left" == "$CLEAN"* ]] && on 'systemctl is-active -q rustkube.service && systemctl is-active -q rustkube-agent.service' >/dev/null 2>&1 && node_ready && RE6=yes
+log "[6v] r5: a running vxlan worker whose agent.env now says host-gw (old mtime kept): a server (re)install is refused"
+if [ "$RE6" = yes ]; then
+  put_env "RUSTKUBE_AGENT_ARGS=\"--node-ip $IP --pod-network-backend vxlan\""; touch -d '-1 min' "$R/etc/rustkube/agent/agent.env"
+  on "systemctl restart rustkube-agent.service" >/dev/null 2>&1; sleep 8
+  vxr=$(on 'tr "\0" " " </proc/$(systemctl show -p MainPID --value rustkube-agent.service)/cmdline 2>/dev/null' | grep -o 'pod-network-backend [a-z-]*')
+  cp -a "$R/etc/rustkube/agent/agent.env" "$W/r5-vx-env.ref"
+  put_env "$AGENV"; touch -r "$W/r5-vx-env.ref" "$R/etc/rustkube/agent/agent.env"
+  r=$(msub r5-vx-hostgw-env "server install-service --no-start beside a worker running vxlan (agent.env host-gw, mtime of the vxlan file)" nodata 0 "cp -a /etc/systemd/system/rustkube.service /var/tmp/rk-r5-srv.bak" "rustkube install-service --no-start" "" "cmp -s /var/tmp/rk-r5-srv.bak /etc/systemd/system/rustkube.service || { cp -a /var/tmp/rk-r5-srv.bak /etc/systemd/system/rustkube.service; systemctl daemon-reload; }; rm -f /var/tmp/rk-r5-srv.bak")
+  [ "$vxr" = "pod-network-backend vxlan" ] || r="FAIL ${r#* } (setup: the restarted worker runs '${vxr:-?}', not vxlan)"
+  verdict dual_r5_vxlan_worker_hostgw_env_refused "$r"
+  put_env "$AGENV"; on "systemctl restart rustkube-agent.service" >/dev/null 2>&1; sleep 5; until_true 240 node_ready || note "worker not Ready again after the r5 vxlan probe"
+else case_line dual_r5_vxlan_worker_hostgw_env_refused FAIL "no reinstalled dual-role host for the probe"; fi
 log "[6a] r4 (f) on the live dual-role host: --check and uninstall --dry-run refuse quoted / escaped / \$ env words"
 CHKA="rustkube install-service --agent --server $URL --ca-cert /var/lib/rustkube/pki/ca.crt --token-file /root/rk-join-token --node-name $WN --check"
 for lv in SQ:"$L_SQ" BS:"$L_BS" DL:"$L_DL"; do put_env "${lv#*:}"
