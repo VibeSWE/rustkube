@@ -1,0 +1,58 @@
+# rc17 WAL r7 harness determinism check (branch-only, never lands): the verifier's
+# rc16fa_01 release-binary fixtures from t3/rc17-wal-harness-quiesce, three passes, no retries.
+name: rc17 WAL r7 harness
+
+on:
+  push:
+    branches: ["t3/rc17-wal-damaged-frame-r7h-harness*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  harness:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: three harness passes, no retries
+        run: |
+          set +e
+          git log --oneline -3
+          git show origin/t3/rc17-wal-harness-quiesce:crates/rustkube-server-single/tests/suite/store_recovery.rs > crates/rustkube-server-single/tests/suite/store_recovery.rs
+          git show --stat origin/t3/rc17-wal-harness-quiesce | head -5
+          ok=1
+          for pass in 1 2 3; do
+            echo "=== pass $pass"
+            cargo nextest run --locked -p rustkube-server-single --test suite --no-fail-fast --failure-output final \
+              --success-output final -E 'test(/rc16fa_01/)' > out.txt 2>&1
+            rc=$?
+            grep -hE '^\s+(PASS|FAIL|SIGABRT|TIMEOUT) \[' out.txt | sort -u
+            grep -hoE 'HARNESS: zeroed [0-9]+ background frame\(s\) written after [a-z0-9-]+' out.txt | sort | uniq -c
+            grep -h 'Summary \[' out.txt
+            fails=$(grep -hcE '^\s+(FAIL|SIGABRT|TIMEOUT) \[' out.txt)
+            n=$(grep -hcE '^\s+PASS \[' out.txt)
+            if [ "$rc" -ne 0 ] || [ "$fails" -ne 0 ] || [ "$n" -ne 16 ]; then ok=0; grep -hE -A12 'panicked at' out.txt | head -60; fi
+          done
+          test $ok -eq 1 && echo "HARNESS 3/3 OK"
