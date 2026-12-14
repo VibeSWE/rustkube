@@ -255,16 +255,21 @@ const MIN_WAL_WITH_FRAME: usize = WAL_HEADER + WAL_FRAME_HEADER + 512;
 /// (nothing to apply). A sidecar long enough to hold a complete frame (committed or
 /// not, at any page size) is refused before the database is read: telling a lost or
 /// damaged commit from a discarded tail needs SQLite's own recovery, which this
-/// read-only reader does not attempt. The database and the sidecar are only read.
+/// read-only reader does not attempt. A persistent WAL (kine's Litestream driver) can
+/// keep a long, fully checkpointed sidecar after a clean stop, so the refusal says the
+/// sidecar *may* hold frames and asks for a coherent copy of both files (RC16FA-03-E).
+/// The database and the sidecar are only read.
 fn check_wal(wal: &[u8]) -> Result<String, Error> {
     if wal.len() >= MIN_WAL_WITH_FRAME {
         return Err(Error::new(
             ErrorKind::Refused,
             format!(
-                "state.db-wal holds uncheckpointed frames ({} bytes): start and cleanly stop \
-                 K3s, or checkpoint a COPY with `sqlite3 COPY.db 'PRAGMA \
-                 wal_checkpoint(TRUNCATE)'`, or export a JSON bundle with kubectl; nothing \
-                 was written",
+                "state.db-wal may contain frames ({} bytes; persistent WAL or an unclean \
+                 stop): stop K3s, copy BOTH state.db and state.db-wal together into one \
+                 fresh directory (same basenames), then checkpoint the COPY with `sqlite3 \
+                 COPY/state.db 'PRAGMA wal_checkpoint(TRUNCATE)'` (or take an SQLite backup: \
+                 `sqlite3 state.db '.backup COPY.db'`) and import the copy; nothing was \
+                 written",
                 wal.len()
             ),
         ));

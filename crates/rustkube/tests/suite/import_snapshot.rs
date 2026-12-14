@@ -856,7 +856,7 @@ fn kine_sqlite_yields_the_identical_store_and_wal_frames_are_refused() {
         v["error"]["message"]
             .as_str()
             .unwrap()
-            .contains("uncheckpointed frames"),
+            .contains("may contain frames"),
         "{v}"
     );
     assert!(!root.join("w").exists());
