@@ -786,6 +786,9 @@ struct PodState {
     /// Applies only to creation. A failed cleanup must still retry promptly.
     sandbox_recreate_at: Option<Instant>,
     sandbox_attempted: bool,
+    /// F-340 (upstream `computePodActions`): the last sandbox decision was
+    /// not to create one ([`Worker::sandbox_not_recreated`]).
+    sandbox_withheld: bool,
     sandbox_retry_at: Option<Instant>,
     /// Consecutive "not ready yet" retries ([`not_ready_retry_delay`]):
     /// reset once the sandbox is ready and on every container start.
@@ -1750,8 +1753,7 @@ impl<E: KubeletEnv> Worker<E> {
             Box::pin(self.reconcile_sandbox(since)).await?;
         }
         if self.st.sandbox_ready_since.is_none() && !Box::pin(self.ensure_sandbox()).await? {
-            Box::pin(self.write_status(false)).await?;
-            return Ok(Outcome::Continue);
+            return Box::pin(self.finish_without_sandbox()).await;
         }
         Box::pin(self.maybe_refresh_volumes()).await;
         let mut groups = self.containers().await?;
@@ -2890,6 +2892,7 @@ impl<E: KubeletEnv> Worker<E> {
     /// (re)started.
     #[allow(clippy::cognitive_complexity, clippy::too_many_lines)]
     async fn ensure_sandbox(&mut self) -> Result<bool> {
+        self.st.sandbox_withheld = false;
         if let Some(at) = self.st.sandbox_retry_at {
             let now = Instant::now();
             if now < at {
@@ -2954,6 +2957,10 @@ impl<E: KubeletEnv> Worker<E> {
                 && !Box::pin(self.release_stale_sandbox(kill_mode, hn)).await
             {
                 self.retry_sandbox();
+                return Ok(false);
+            }
+            self.st.sandbox_withheld = self.sandbox_not_recreated();
+            if self.st.sandbox_withheld {
                 return Ok(false);
             }
             if let Some(at) = self.st.sandbox_recreate_at {
@@ -4566,6 +4573,57 @@ impl<E: KubeletEnv> Worker<E> {
             }
         }
         Ok(())
+    }
+
+    /// F-340: upstream `computePodActions` when the sandbox must be
+    /// (re-)created: nothing is created — no init container, sidecar, app or
+    /// debug container runs again — for a `Never` pod any of whose
+    /// containers was ever started in an earlier sandbox (the journal has an
+    /// entry), nor for a pod whose app containers were all created and none
+    /// is to run again (a successful `OnFailure` one not stopped by the
+    /// kubelet while running; a held one, [`Self::held`]). Decided from the
+    /// journal, which holds the statuses from before the teardown and
+    /// survives a kubelet restart.
+    fn sandbox_not_recreated(&self) -> bool {
+        let j = &self.st.journal;
+        let policy = restart_policy(&self.pod);
+        if policy == "Never" {
+            return !j.is_empty();
+        }
+        let apps = app_containers(&self.pod);
+        let held = |e: &Entry| e.held && policy != "Always";
+        let to_start = apps.iter().any(|c| {
+            j.get(&c.name).is_none_or(|e| {
+                let succeeded = e.current.phase == Phase::Exited
+                    && e.current.exit.as_ref().is_some_and(|x| x.code == 0)
+                    && !e.replace;
+                !(held(e) || (policy == "OnFailure" && succeeded))
+            })
+        });
+        !to_start && apps.iter().any(|c| j.contains_key(&c.name))
+    }
+
+    /// No sandbox this sync. Not ready yet: the status is published (retried).
+    /// F-340, the sandbox is not re-created ([`Self::sandbox_not_recreated`]):
+    /// every attempt the runtime holds no record of is recovered from the
+    /// journal and the pod's status is published from it; a pod whose
+    /// phase is then terminal is finished (upstream kills the pod and lets
+    /// the status settle), any other one waits (upstream leaves a `Never`
+    /// pod with an unstarted container `Pending`).
+    async fn finish_without_sandbox(&mut self) -> Result<Outcome> {
+        if !self.st.sandbox_withheld {
+            // Not ready yet (retried): the status reports why.
+            Box::pin(self.write_status(false)).await?;
+            return Ok(Outcome::Continue);
+        }
+        let groups = self.containers().await?;
+        self.reconcile_journal(&groups)?;
+        let status = Box::pin(self.write_status(false)).await?;
+        if is_terminal_phase(&status.phase) {
+            self.st.terminal = true;
+            return Ok(Outcome::Terminate);
+        }
+        Ok(Outcome::Continue)
     }
 
     /// F-340: the attempt (= `restartCount`) for a container with neither a
