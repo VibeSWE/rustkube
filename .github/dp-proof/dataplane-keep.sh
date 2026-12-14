@@ -594,16 +594,32 @@ EOF
   local own other oip p tstart tend
   sleep 5; own=$(on rkB "python3 $T/udp_flow.py $E2 40065 once 5400" 2>&1 | tail -1)
   case "$own" in dupa) other=dupb ;; dupb) other=dupa ;; *) case_line udp_dup_vip_owner FAIL "setup: $E2:5400 answered '$own' (want dupa or dupb)"; return ;; esac
-  oip=$(podip "$other")
+  # r9 (coordinator 2026-12-14): no kind comparison (upstream's winner between two Services on one VIP depends on map
+  # order). Counted instead: after each of two agent restarts the surviving set of injected entries is exactly ONE of
+  # upstream's two possible outcomes (only dupa's entry, or only dupb's), it is the dataplane owner's, the owner's live
+  # flow keeps answering, and the outcome is the same in both legs (RustKube's first-claimant rule).
+  local aip bip; aip=$(podip dupa); bip=$(podip dupb)
   ctlog_start dup "-p udp"; flow_start 40066 "$E2" 5400; sleep 5
-  # the non-owner's translation, as a flow the other Service's backend would have had
-  on rkB "sudo -n conntrack -I -p udp -s $BIP -d $E2 --sport 40067 --dport 5400 -r $oip -q $BIP --reply-port-src 5353 --reply-port-dst 40067 -t 600" >>"$O/dp.log" 2>&1 || true
-  p=$(on rkB "sudo -n conntrack -L -p udp --orig-port-src 40067 2>/dev/null | grep -c . || true")
-  helper stop agent >>"$O/dp.log"; sleep 3; tstart=$(date +%s); helper start agent >>"$O/dp.log"; agent_ready; sleep 20; tend=$(date +%s)
+  inj() { on rkB "sudo -n conntrack -I -p udp -s $BIP -d $E2 --sport $1 --dport 5400 -r $2 -q $BIP --reply-port-src 5353 --reply-port-dst $1 -t 600" >>"$O/dp.log" 2>&1 || true; }
+  present() { on rkB "sudo -n conntrack -L -p udp --orig-port-src $1 2>/dev/null | grep -c . || true"; }
+  local legs="" whys="" n pa pb ia ib sa sb surv x o t tend d66 tstart
+  for n in 1 2; do
+    pa=$((40065 + 2 * n)); pb=$((pa + 1)); inj "$pa" "$aip"; inj "$pb" "$bip"
+    ia=$(present "$pa"); ib=$(present "$pb")
+    helper stop agent >>"$O/dp.log"; sleep 3; tstart=$(date +%s); helper start agent >>"$O/dp.log"; agent_ready; sleep 20; tend=$(date +%s)
+    sa=$(present "$pa"); sb=$(present "$pb")
+    surv=; [ "${sa:-0}" -ge 1 ] && surv=${surv}dupa; [ "${sb:-0}" -ge 1 ] && surv=${surv}${surv:+,}dupb
+    read -r x o t < <(answers 40066 "$own" $((tend - 10)) "$tend")
+    legs="$legs ${surv:-none}"
+    whys="$whys | leg $n: injected dupa:$pa ($ia) dupb:$pb ($ib) -> surviving [${surv:-none}]; owner flow last 10 s $own=$x other=$o none=$t"
+    [ "$x" -ge 5 ] && [ "$o" -eq 0 ] || legs="$legs flowbad"
+    [ "${ia:-0}" -ge 1 ] && [ "${ib:-0}" -ge 1 ] || legs="$legs injectbad"
+  done
   ctlog_stop dup; flow_stop 40066
-  local d66 d67 x o t; d66=$(destroys dup 40066 "$tstart" "$tend"); d67=$(destroys dup 40067 "$tstart" "$tend"); read -r x o t < <(answers 40066 "$own" $((tend - 10)) "$tend")
-  local why="$E2:5400 claimed by rkdp-dupa then rkdp-dupb: dataplane owner answers '$own'; after the agent restart (first-commit reconcile): owner flow 40066 DESTROY $d66, last 10 s $own=$x other=$o none=$t; injected non-owner ($other $oip) entry 40067 (present: $p) DESTROY $d67"
-  if [ "$p" -ge 1 ] && [ "$d66" -eq 0 ] && [ "$x" -ge 5 ] && [ "$o" -eq 0 ] && [ "$d67" -ge 1 ]; then case_line udp_dup_vip_owner PASS "$why"; else case_line udp_dup_vip_owner FAIL "$why"; fi
+  d66=$(destroys dup 40066 0 "$(date +%s)")
+  local why="$E2:5400 claimed by rkdp-dupa then rkdp-dupb: dataplane owner answers '$own'; owner flow 40066 DESTROY $d66;$whys"
+  if [ "$legs" = " $own $own" ] && [ "$d66" -eq 0 ]; then case_line udp_dup_vip_owner PASS "$why"
+  else case_line udp_dup_vip_owner FAIL "$why (want both legs exactly [$own], owner flow kept)"; fi
   k delete svc -n rkdp rkdp-dupa rkdp-dupb --wait=false >/dev/null 2>&1 || true
 }
 dup_owner_case || true
