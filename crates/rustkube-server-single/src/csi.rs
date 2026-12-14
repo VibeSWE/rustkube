@@ -1233,6 +1233,18 @@ impl CsiVolumeHost for NodeCsi {
         pod_uid: &str,
         volumes: &[(&str, &CsiVolume)],
     ) -> Result<BTreeMap<String, PathBuf>, Error> {
+        Ok(self
+            .publish_pinned(pod_uid, volumes)?
+            .into_iter()
+            .map(|(name, (path, _))| (name, path))
+            .collect())
+    }
+
+    fn publish_pinned(
+        &self,
+        pod_uid: &str,
+        volumes: &[(&str, &CsiVolume)],
+    ) -> Result<BTreeMap<String, (PathBuf, std::os::fd::OwnedFd)>, Error> {
         let uid = PodUid::new(pod_uid).map_err(|e| vol_err("pod uid", e))?;
         self.ensure_reconstructed()?;
         let pod = pod_volumes(&uid, pod_uid, volumes);
@@ -1251,21 +1263,25 @@ impl CsiVolumeHost for NodeCsi {
                     .wait_for_pod_volumes_mounted(&uid, self.timeout),
             )
             .map_err(|e| vol_err("mount CSI volumes", e))?;
-        // Only verified publications are handed out (rc17 audit2
-        // RC16FC-05-J): a target whose mount was lost (its bare directory
-        // left behind) is gated until its setup succeeds again, and the
-        // kubelet keeps the handle it already pinned.
-        let paths: BTreeMap<String, PathBuf> = volumes
+        // Only verified publication roots are handed out, as the
+        // descriptor that was verified (rc17 audit2 RC16FC-05-J, r7 R2): a
+        // target whose publication was lost is set up again first, and the
+        // kubelet keeps the root it already pinned meanwhile.
+        let pinned: BTreeMap<String, (PathBuf, std::os::fd::OwnedFd)> = volumes
             .iter()
             .map(|(name, _)| {
                 self.manager
-                    .verified_pod_volume_path(&uid, name)
+                    .pin_published(&uid, name)
                     .map(|p| ((*name).to_owned(), p))
                     .map_err(|e| vol_err("CSI volume", e))
             })
             .collect::<Result<_, _>>()?;
+        let paths: BTreeMap<String, PathBuf> = pinned
+            .iter()
+            .map(|(name, (path, _))| (name.clone(), path.clone()))
+            .collect();
         warn_shared_fs_group_conflicts(&self.fs_group_warned, pod_uid, volumes, &paths);
-        Ok(paths)
+        Ok(pinned)
     }
 
     fn unpublish(&self, pod_uid: &str) -> Result<(), Error> {
