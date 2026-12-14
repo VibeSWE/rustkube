@@ -1606,3 +1606,142 @@ async fn f340_power_cut_history_comes_from_the_published_status_not_logs() {
     h.kubelet.shutdown().await;
     drop(std::fs::remove_dir_all(&h.config.log_root));
 }
+
+/// Publishes `container` of pod `name` as still running (the status of an
+/// exit that never reached the API before a crash).
+fn f340_publish_running(h: &Harness, name: &str, container: &str) {
+    let mut p = h.pod(name).expect("pod");
+    for s in &mut p.status.container_statuses {
+        if s.name == container {
+            s.state = v1::ContainerState {
+                running: Some(Box::new(v1::ContainerStateRunning {
+                    started_at: rk_kubelet::api::ns_to_time(1_700_000_000_000_000_000),
+                })),
+                ..v1::ContainerState::default()
+            };
+        }
+    }
+    h.api.force_update_status(&p).expect("lagging status");
+}
+
+async fn f340_mixed_onfailure(h: &Harness) -> String {
+    h.rt.script(
+        "done",
+        ContainerScript::exits_after(Duration::from_secs(1), 0),
+    );
+    let mut p = pod("mixed", vec![container("done"), container("work")]);
+    p.spec.restart_policy = "OnFailure".to_owned();
+    let uid = h.create_pod(&p).metadata.uid;
+    wait_until(
+        "done exited 0, work running",
+        Duration::from_secs(30),
+        || {
+            h.pod("mixed").is_some_and(|p| {
+                status_of(&p, "done")
+                    .and_then(|s| s.state.terminated.as_ref())
+                    .is_some_and(|t| t.exit_code == 0)
+                    && status_of(&p, "work").is_some_and(|s| s.state.running.is_some())
+            })
+        },
+    )
+    .await;
+    uid
+}
+
+async fn f340_start_kubelet(h: &mut Harness) {
+    let next = Kubelet::new(h.deps(), h.config.clone()).expect("kubelet");
+    h.kubelet = next;
+    h.kubelet.start().await.expect("restart");
+}
+
+/// F340-1 durability (coordinator condition on the kubelet-side history):
+/// the kubelet crashes after it released the dead sandbox (its container
+/// records are gone) and before anything started again, while the API
+/// still shows the completed container running. The durable history wins
+/// over that lagging status: the completed `OnFailure` container is not run
+/// again. Once the pod is deleted its history is released.
+#[tokio::test(start_paused = true)]
+async fn f340_history_survives_a_kubelet_crash_between_release_and_start() {
+    let store = Arc::new(rk_kubelet::checkpoint::CheckpointDir::in_memory());
+    let mut cfg = config();
+    cfg.checkpoints = Some(Arc::clone(&store));
+    let mut h = Harness::start_with(cfg).await;
+    let uid = f340_mixed_onfailure(&h).await;
+    h.rt.fail_sandbox_creates(u32::MAX);
+    h.rt.lose_sandbox(&uid);
+    wait_until("old sandbox released", Duration::from_secs(60), || {
+        !h.rt.sandbox_uids().contains(&uid) && h.containers_named(&uid, "done").is_empty()
+    })
+    .await;
+    h.kubelet.shutdown().await;
+    f340_publish_running(&h, "mixed", "done");
+    h.rt.fail_sandbox_creates(0);
+    f340_start_kubelet(&mut h).await;
+    wait_until(
+        "a start in the new sandbox",
+        Duration::from_secs(120),
+        || f340_starts(&h, "done").len() + f340_starts(&h, "work").len() > 2,
+    )
+    .await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert_eq!(
+        f340_starts(&h, "done"),
+        ["start done#0"],
+        "completed OnFailure container ran again after the kubelet crash"
+    );
+    assert_eq!(f340_starts(&h, "work"), ["start work#0", "start work#1"]);
+    let body = store
+        .load(rk_kubelet::prior_checkpoint::PRIOR_FILE)
+        .expect("load")
+        .expect("history recorded");
+    assert!(String::from_utf8_lossy(&body).contains(&uid));
+    h.api
+        .delete::<v1::Pod>(NS, "mixed", Some(0))
+        .expect("delete");
+    wait_until("history released", Duration::from_secs(120), || {
+        store
+            .load(rk_kubelet::prior_checkpoint::PRIOR_FILE)
+            .ok()
+            .flatten()
+            .is_some_and(|b| !String::from_utf8_lossy(&b).contains(&uid))
+    })
+    .await;
+    h.kubelet.shutdown().await;
+}
+
+/// F-340 fail-safe: the history checkpoint is corrupt when the kubelet
+/// comes back after a power cut and the API status lags. A container whose
+/// history then rests only on the published status is not run again under
+/// `OnFailure` (its last attempt may have completed); it is reported, and
+/// held for good — also after another kubelet restart, which reads a valid
+/// checkpoint again.
+#[tokio::test(start_paused = true)]
+async fn f340_corrupt_history_fails_safe_and_reports() {
+    let store = Arc::new(rk_kubelet::checkpoint::CheckpointDir::in_memory());
+    let mut cfg = config();
+    cfg.checkpoints = Some(Arc::clone(&store));
+    let mut h = Harness::start_with(cfg).await;
+    let uid = f340_mixed_onfailure(&h).await;
+    h.kubelet.shutdown().await;
+    h.rt = Arc::new(FakeRuntime::new(Arc::clone(&h.clock)));
+    store
+        .store(rk_kubelet::prior_checkpoint::PRIOR_FILE, b"v1\ntorn")
+        .expect("corrupt");
+    f340_publish_running(&h, "mixed", "done");
+    f340_start_kubelet(&mut h).await;
+    wait_until("reported", Duration::from_secs(60), || {
+        h.has_event("ContainerHistoryUnknown", "container done is not run again")
+    })
+    .await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert!(f340_starts(&h, "done").is_empty(), "{:?}", h.rt.op_names());
+    h.restart_kubelet().await;
+    tokio::time::sleep(Duration::from_secs(30)).await;
+    assert!(f340_starts(&h, "done").is_empty(), "held after a restart");
+    let body = store
+        .load(rk_kubelet::prior_checkpoint::PRIOR_FILE)
+        .expect("valid again")
+        .expect("held recorded");
+    assert!(String::from_utf8_lossy(&body).contains(&uid));
+    h.kubelet.shutdown().await;
+}
