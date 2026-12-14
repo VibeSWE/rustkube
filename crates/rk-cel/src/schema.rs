@@ -112,6 +112,9 @@ struct ObjectSchemaMeta {
     required_fields: Vec<String>,
     /// Sorted names of properties declared `nullable: true`.
     nullable_fields: Vec<String>,
+    /// cel-go object type name, rendered only in type-check diagnostics
+    /// ([`crate::diag`]); compilation and evaluation never read it.
+    type_name: Option<String>,
 }
 
 /// Descriptor for a typed Kubernetes OpenAPI v3 `object` schema.
@@ -397,6 +400,21 @@ impl ObjectSchema {
         &self.fields
     }
 
+    /// Names this object type (cel-go's `DeclType` name, e.g.
+    /// `kubernetes.AdmissionRequest`) for type-check diagnostics
+    /// ([`crate::diag`]); compilation and evaluation ignore it.
+    #[must_use]
+    pub fn with_type_name(mut self, name: impl Into<String>) -> Self {
+        self.meta_mut().type_name = Some(name.into());
+        self
+    }
+
+    /// The type name set by [`Self::with_type_name`], if any.
+    #[must_use]
+    pub fn type_name(&self) -> Option<&str> {
+        self.meta.as_deref().and_then(|m| m.type_name.as_deref())
+    }
+
     /// Returns `additionalProperties` schema, if any.
     #[must_use]
     pub fn additional_properties(&self) -> Option<&CelType> {
@@ -599,6 +617,42 @@ impl CelType {
     #[must_use]
     pub fn object(schema: ObjectSchema) -> Self {
         Self::Object(Box::new(schema))
+    }
+
+    /// Upstream `DeclType.MaybeAssignTypeName(name)`: every unnamed object
+    /// type reached from `self` is named after its path from `name`
+    /// (`<name>.<field>`, `<name>.@idx` for list elements, `<name>.@elem` for
+    /// map values); a named object keeps its name and names its own children.
+    /// Names only appear in type-check diagnostics ([`crate::diag`]).
+    #[must_use]
+    pub fn assign_type_names(self, name: &str) -> Self {
+        match self {
+            Self::Object(mut obj) => {
+                let own = obj
+                    .type_name()
+                    .map_or_else(|| name.to_owned(), str::to_owned);
+                let fields = core::mem::take(&mut obj.fields);
+                obj.fields = fields
+                    .into_iter()
+                    .map(|(field, ty)| {
+                        let child = escape_cel_ident(&field).unwrap_or_else(|| field.clone());
+                        let ty = ty.assign_type_names(&format!("{own}.{child}"));
+                        (field, ty)
+                    })
+                    .collect();
+                Self::Object(Box::new(obj.with_type_name(own)))
+            }
+            Self::List(mut ls) => {
+                ls.elem = core::mem::take(&mut ls.elem).assign_type_names(&format!("{name}.@idx"));
+                Self::List(ls)
+            }
+            Self::Map(mut ms) => {
+                ms.value =
+                    core::mem::take(&mut ms.value).assign_type_names(&format!("{name}.@elem"));
+                Self::Map(ms)
+            }
+            other => other,
+        }
     }
 
     /// Wraps `inner` in `optional_type(inner)`.

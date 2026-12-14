@@ -4,8 +4,9 @@
 //! `apps/v1` OpenAPI v3 document. The schema below is the subset of that
 //! Deployment schema the expressions reach, typed as `common.SchemaDeclType`
 //! types it (an int-or-string field is `dyn`, a field without a type, like
-//! `resources.limits`, is dropped). cel-go names object types after a random
-//! root; they render as `object` here.
+//! `resources.limits`, is dropped) and named as upstream names it
+//! (`DeclType.MaybeAssignTypeName`; upstream appends random digits to the
+//! root name, dropped from the expectations).
 
 use rk_cel::{CelType, CompileConfig, CompileEnv, ObjectSchema, check_diagnostics};
 
@@ -17,6 +18,14 @@ fn obj(fields: &[(&str, CelType)]) -> CelType {
     let mut o = ObjectSchema::new();
     for (name, ty) in fields {
         o = o.with_field(*name, ty.clone());
+    }
+    CelType::object(o)
+}
+
+fn named(name: &str, fields: &[(&str, CelType)]) -> CelType {
+    let mut o = ObjectSchema::new().with_type_name(name);
+    for (field, ty) in fields {
+        o = o.with_field(*field, ty.clone());
     }
     CelType::object(o)
 }
@@ -90,36 +99,60 @@ fn deployment() -> CelType {
 
 /// `plugincel.BuildRequestType` / `BuildNamespaceType`, the fields reached.
 fn env() -> CompileEnv {
-    let request = obj(&[
-        ("operation", s()),
-        ("namespace", s()),
-        ("dryRun", CelType::Bool),
-        ("options", CelType::Dyn),
-        (
-            "kind",
-            obj(&[("group", s()), ("version", s()), ("kind", s())]),
-        ),
-        (
-            "userInfo",
-            obj(&[
-                ("username", s()),
-                ("groups", CelType::list(s())),
-                ("extra", CelType::map(s(), CelType::list(s()))),
-            ]),
-        ),
-    ]);
-    let namespace = obj(&[
-        ("metadata", object_meta()),
-        ("spec", obj(&[("finalizers", CelType::list(s()))])),
-        ("status", obj(&[("phase", s())])),
-    ]);
+    let gvk = named(
+        "kubernetes.GroupVersionKind",
+        &[("group", s()), ("version", s()), ("kind", s())],
+    );
+    let user = named(
+        "kubernetes.UserInfo",
+        &[
+            ("username", s()),
+            ("groups", CelType::list(s())),
+            ("extra", CelType::map(s(), CelType::list(s()))),
+        ],
+    );
+    let request = named(
+        "kubernetes.AdmissionRequest",
+        &[
+            ("operation", s()),
+            ("namespace", s()),
+            ("dryRun", CelType::Bool),
+            ("options", CelType::Dyn),
+            ("kind", gvk),
+            ("userInfo", user),
+        ],
+    );
+    let namespace = named(
+        "kubernetes.Namespace",
+        &[
+            (
+                "metadata",
+                named(
+                    "kubernetes.NamespaceMetadata",
+                    &[("name", s()), ("labels", string_map())],
+                ),
+            ),
+            (
+                "spec",
+                named(
+                    "kubernetes.NamespaceSpec",
+                    &[("finalizers", CelType::list(s()))],
+                ),
+            ),
+            (
+                "status",
+                named("kubernetes.NamespaceStatus", &[("phase", s())]),
+            ),
+        ],
+    );
+    let deployment = deployment().assign_type_names("Deployment");
     CompileEnv::new(CelType::Dyn)
         .without_self()
-        .with_var("object", deployment())
-        .with_var("oldObject", deployment())
+        .with_var("object", deployment.clone())
+        .with_var("oldObject", deployment)
         .with_var("request", request)
         .with_var("namespaceObject", namespace)
-        .with_var("variables", obj(&[]))
+        .with_var("variables", named("kubernetes.variables", &[]))
         .with_var("authorizer", CelType::Dyn)
 }
 
@@ -146,15 +179,43 @@ fn diagnostics_match_upstream_type_checker() {
 }
 
 #[test]
-fn clean_check_has_no_issues() {
-    let d = check_diagnostics(
-        "object.spec.replicas > 1",
-        &env(),
-        &CompileConfig::default(),
-    )
-    .unwrap();
+fn clean_check_has_no_issues_and_an_output_type() {
+    let config = CompileConfig::default();
+    let d = check_diagnostics("object.spec.replicas > 1", &env(), &config).unwrap();
     assert!(d.is_empty());
     assert_eq!(d.to_celgo_string(), "");
+    assert_eq!(d.output_type(), Some(&CelType::Bool));
+    let d = check_diagnostics("object.spec.nope", &env(), &config).unwrap();
+    assert_eq!(d.output_type(), None);
+}
+
+#[test]
+fn type_names_follow_the_field_path() {
+    let t = deployment().assign_type_names("Deployment");
+    let CelType::Object(root) = &t else {
+        panic!("object")
+    };
+    assert_eq!(root.type_name(), Some("Deployment"));
+    let Some(CelType::Object(spec)) = root.field("spec") else {
+        panic!("object")
+    };
+    assert_eq!(spec.type_name(), Some("Deployment.spec"));
+    let Some(CelType::Object(template)) = spec.field("template") else {
+        panic!("object")
+    };
+    let Some(CelType::Object(pod)) = template.field("spec") else {
+        panic!("object")
+    };
+    let Some(CelType::List(containers)) = pod.field("containers") else {
+        panic!("list")
+    };
+    let CelType::Object(c) = &containers.elem else {
+        panic!("object")
+    };
+    assert_eq!(
+        c.type_name(),
+        Some("Deployment.spec.template.spec.containers.@idx")
+    );
 }
 
 #[test]
@@ -183,7 +244,7 @@ fn compilation_is_unchanged_by_the_diagnostic_mode() {
     }
 }
 
-// (expression, cel-go `Issues.String()` with object type names as `object`)
+// (expression, cel-go `Issues.String()`; the random digits of the root type name dropped)
 const CORPUS: &[(&str, &str)] = &[
     ("object.spec.replicas > 1", ""),
     (
@@ -377,7 +438,7 @@ const CORPUS: &[(&str, &str)] = &[
     ),
     (
         "object.spec.template.spec.containers == null",
-        "ERROR: <input>:1:38: found no matching overload for '_==_' applied to '(list(object), null)'\n | object.spec.template.spec.containers == null\n | .....................................^",
+        "ERROR: <input>:1:38: found no matching overload for '_==_' applied to '(list(Deployment.spec.template.spec.containers.@idx), null)'\n | object.spec.template.spec.containers == null\n | .....................................^",
     ),
     ("object.metadata.creationTimestamp == null", ""),
     (
@@ -401,7 +462,7 @@ const CORPUS: &[(&str, &str)] = &[
     ("object.spec.strategy.rollingUpdate.maxSurge + 1 > 1", ""),
     (
         "object.spec == object.metadata",
-        "ERROR: <input>:1:13: found no matching overload for '_==_' applied to '(object, object)'\n | object.spec == object.metadata\n | ............^",
+        "ERROR: <input>:1:13: found no matching overload for '_==_' applied to '(Deployment.spec, Deployment.metadata)'\n | object.spec == object.metadata\n | ............^",
     ),
     (
         "object.spec.replicas.foo",
@@ -425,7 +486,7 @@ const CORPUS: &[(&str, &str)] = &[
     ),
     (
         "object.spec.template.spec.containers.filter(c, 1).size() > 0",
-        "ERROR: <input>:1:44: found no matching overload for '_?_:_' applied to '(int, list(object), list(object))'\n | object.spec.template.spec.containers.filter(c, 1).size() > 0\n | ...........................................^",
+        "ERROR: <input>:1:44: found no matching overload for '_?_:_' applied to '(int, list(Deployment.spec.template.spec.containers.@idx), list(Deployment.spec.template.spec.containers.@idx))'\n | object.spec.template.spec.containers.filter(c, 1).size() > 0\n | ...........................................^",
     ),
     (
         "foo(1)",
@@ -461,11 +522,11 @@ const CORPUS: &[(&str, &str)] = &[
     ),
     (
         "object.spec.template.spec.containers[0] == 1",
-        "ERROR: <input>:1:41: found no matching overload for '_==_' applied to '(object, int)'\n | object.spec.template.spec.containers[0] == 1\n | ........................................^",
+        "ERROR: <input>:1:41: found no matching overload for '_==_' applied to '(Deployment.spec.template.spec.containers.@idx, int)'\n | object.spec.template.spec.containers[0] == 1\n | ........................................^",
     ),
     (
         "object.spec.template.spec.containers['a'] == 1",
-        "ERROR: <input>:1:37: found no matching overload for '_[_]' applied to '(list(object), string)'\n | object.spec.template.spec.containers['a'] == 1\n | ....................................^",
+        "ERROR: <input>:1:37: found no matching overload for '_[_]' applied to '(list(Deployment.spec.template.spec.containers.@idx), string)'\n | object.spec.template.spec.containers['a'] == 1\n | ....................................^",
     ),
     (
         "object.metadata.name[0] == 'a'",
@@ -483,7 +544,7 @@ const CORPUS: &[(&str, &str)] = &[
     ),
     (
         "'x' in object.spec.template.spec.containers",
-        "ERROR: <input>:1:5: found no matching overload for '@in' applied to '(string, list(object))'\n | 'x' in object.spec.template.spec.containers\n | ....^",
+        "ERROR: <input>:1:5: found no matching overload for '@in' applied to '(string, list(Deployment.spec.template.spec.containers.@idx))'\n | 'x' in object.spec.template.spec.containers\n | ....^",
     ),
     (
         "-1u",
@@ -521,15 +582,15 @@ const CORPUS: &[(&str, &str)] = &[
     ),
     (
         "object.spec['replicas'] == 1",
-        "ERROR: <input>:1:12: found no matching overload for '_[_]' applied to '(object, string)'\n | object.spec['replicas'] == 1\n | ...........^",
+        "ERROR: <input>:1:12: found no matching overload for '_[_]' applied to '(Deployment.spec, string)'\n | object.spec['replicas'] == 1\n | ...........^",
     ),
     (
         "size(object.spec) == 1",
-        "ERROR: <input>:1:5: found no matching overload for 'size' applied to '(object)'\n | size(object.spec) == 1\n | ....^",
+        "ERROR: <input>:1:5: found no matching overload for 'size' applied to '(Deployment.spec)'\n | size(object.spec) == 1\n | ....^",
     ),
     (
         "object.spec.size() == 1",
-        "ERROR: <input>:1:17: found no matching overload for 'size' applied to 'object()'\n | object.spec.size() == 1\n | ................^",
+        "ERROR: <input>:1:17: found no matching overload for 'size' applied to 'Deployment.spec.()'\n | object.spec.size() == 1\n | ................^",
     ),
     (
         "object.metadata.labels.size() == 'a'",
@@ -702,7 +763,7 @@ const CORPUS: &[(&str, &str)] = &[
     ),
     (
         "[object.spec, null].size() > 0",
-        "ERROR: <input>:1:15: expected type 'object' but found 'null'\n | [object.spec, null].size() > 0\n | ..............^",
+        "ERROR: <input>:1:15: expected type 'Deployment.spec' but found 'null'\n | [object.spec, null].size() > 0\n | ..............^",
     ),
     (
         "[1] + ['a'] == []",
@@ -735,7 +796,7 @@ const CORPUS: &[(&str, &str)] = &[
     ),
     (
         "true ? object.spec : object.metadata",
-        "ERROR: <input>:1:6: found no matching overload for '_?_:_' applied to '(bool, object, object)'\n | true ? object.spec : object.metadata\n | .....^",
+        "ERROR: <input>:1:6: found no matching overload for '_?_:_' applied to '(bool, Deployment.spec, Deployment.metadata)'\n | true ? object.spec : object.metadata\n | .....^",
     ),
     (
         "x.y.z",

@@ -8,8 +8,8 @@ use crate::ast::{
     TwoVarComp, UnaryOp,
 };
 use crate::diag::{
-    celgo_assignable, celgo_equivalent, celgo_type_name, msg_expected_type, msg_no_overload,
-    msg_not_a_range, msg_undeclared, msg_undefined_field, msg_unselectable,
+    celgo_assignable, celgo_equivalent, msg_expected_type, msg_no_overload, msg_not_a_range,
+    msg_undeclared, msg_undefined_field, msg_unselectable,
 };
 use crate::error::{CelError, CelErrorKind, err_cold, err_depth_limit, err_msg1, err_msg2};
 use crate::regex_nfa::NfaRegex;
@@ -223,7 +223,7 @@ pub(crate) fn typecheck_collect(
     env: &CompileEnv,
     max_depth: usize,
     offsets: Vec<usize>,
-) -> Result<Vec<(usize, String)>, CelError> {
+) -> Result<(Vec<(usize, String)>, CelType), CelError> {
     let mut tc = TypeChecker {
         arena,
         env,
@@ -239,18 +239,19 @@ pub(crate) fn typecheck_collect(
             literals: Vec::new(),
         })),
     };
-    tc.check(arena.root)?;
+    let root_type = tc.check(arena.root)?;
     let Some(mut diag) = tc.diag.take() else {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), root_type));
     };
     if diag.issues.is_empty() {
         // cel-go's `ValidateHomogeneousAggregateLiterals` AST validator runs
         // only after a clean check, and compares exact element types.
-        for &lit in &diag.literals {
+        let literals = core::mem::take(&mut diag.literals);
+        for lit in literals {
             tc.validate_homogeneous_literal(lit, &mut diag);
         }
     }
-    Ok(diag.issues)
+    Ok((diag.issues, root_type))
 }
 
 /// Collecting-mode state of [`typecheck_collect`].
@@ -1220,21 +1221,18 @@ impl<'a> TypeChecker<'a> {
             }
         }
         let bt = self.check(comp.body)?;
-        let at = match comp.kind {
+        match comp.kind {
             CompKind2::All | CompKind2::Exists if not_bool(&bt) => {
-                Some((comp.body, msg_expected_type(&CelType::Bool, &bt)))
+                self.record(comp.body, msg_expected_type(&CelType::Bool, &bt));
+                Ok(CelType::Dyn)
             }
-            CompKind2::ExistsOne if not_bool(&bt) => Some((
-                id,
-                msg_no_overload("_?_:_", None, &[bt, CelType::Int, CelType::Int]),
-            )),
-            _ => None,
-        };
-        if let Some((at, msg)) = at {
-            self.record(at, msg);
-            return Ok(CelType::Dyn);
+            CompKind2::ExistsOne if not_bool(&bt) => {
+                let msg = msg_no_overload("_?_:_", None, &[bt, CelType::Int, CelType::Int]);
+                self.record(id, msg);
+                Ok(CelType::Dyn)
+            }
+            _ => Ok(bt),
         }
-        Ok(bt)
     }
 
     fn check_call(

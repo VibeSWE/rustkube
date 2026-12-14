@@ -11,9 +11,8 @@
 //! caret line, location order, at most 100 issues). Compilation and evaluation
 //! never take this path.
 //!
-//! Deviation: cel-go names a schema object type after a per-check random root
-//! name (`Deployment<nanoseconds>.spec`), which no client can depend on; an
-//! object type renders here as `object`.
+//! Object types render with the name [`crate::ObjectSchema::with_type_name`]
+//! gave them (see [`CelType::assign_type_names`]), else as `object`.
 
 use crate::error::CelError;
 use crate::parser::parse_expr_with_offsets;
@@ -40,6 +39,7 @@ pub struct CelDiagnostic {
 pub struct CelDiagnostics {
     source: String,
     issues: Vec<CelDiagnostic>,
+    output_type: CelType,
 }
 
 impl CelDiagnostics {
@@ -53,6 +53,13 @@ impl CelDiagnostics {
     #[must_use]
     pub fn issues(&self) -> &[CelDiagnostic] {
         &self.issues
+    }
+
+    /// The expression's type after a clean check (cel-go `Ast.OutputType`),
+    /// `None` when there are issues.
+    #[must_use]
+    pub fn output_type(&self) -> Option<&CelType> {
+        self.issues.is_empty().then_some(&self.output_type)
     }
 
     /// The issues rendered exactly as cel-go's `Issues.String()`
@@ -105,13 +112,15 @@ pub fn check_diagnostics(
         config.max_ast_nodes,
         env.allows_cel_bind(),
     )?;
-    let issues = typecheck_collect(&arena, env, config.max_ast_depth, offsets)?
+    let (issues, output_type) = typecheck_collect(&arena, env, config.max_ast_depth, offsets)?;
+    let issues = issues
         .into_iter()
         .map(|(offset, message)| CelDiagnostic { offset, message })
         .collect();
     Ok(CelDiagnostics {
         source: source.to_owned(),
         issues,
+        output_type,
     })
 }
 
@@ -211,7 +220,7 @@ fn write_type(out: &mut String, t: &CelType) {
             write_type(out, &ms.value);
             out.push(')');
         }
-        CelType::Object(_) => out.push_str("object"),
+        CelType::Object(obj) => out.push_str(obj.type_name().unwrap_or("object")),
     }
 }
 
@@ -323,6 +332,7 @@ mod tests {
                     message: m.to_owned(),
                 })
                 .collect(),
+            output_type: CelType::Dyn,
         }
     }
 

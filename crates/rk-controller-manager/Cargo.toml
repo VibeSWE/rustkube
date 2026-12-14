@@ -32,6 +32,8 @@ rk-api-storagemigration.workspace = true
 rk-authn.workspace = true
 # `aggregationRule` resolution shared with the authorizer (one implementation).
 rk-authz.workspace = true
+# `ValidatingAdmissionPolicy` type checking (cel-go diagnostics).
+rk-cel.workspace = true
 rk-client-api.workspace = true
 rk-controller-runtime.workspace = true
 rk-event-record.workspace = true
