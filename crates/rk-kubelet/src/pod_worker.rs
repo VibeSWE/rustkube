@@ -287,6 +287,29 @@ pub(crate) fn mount_failed_message(prefix: &str, detail: &str) -> String {
     }
 }
 
+/// Upstream `calcRestartCountByLogDir` (`kuberuntime_container.go`): the
+/// highest `<n>.log` (optionally rotated, `<n>.log.<suffix>`) in a
+/// container's log directory plus one; `0` when the directory is missing
+/// or unreadable.
+fn restart_count_by_log_dir(dir: &std::path::Path) -> u32 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .filter_map(|e| {
+            let name = e.ok()?.file_name();
+            let (num, rest) = name.to_str()?.split_once(".log")?;
+            let valid = !num.is_empty()
+                && num.bytes().all(|b| b.is_ascii_digit())
+                && (rest.is_empty() || rest.starts_with('.'));
+            valid
+                .then(|| num.parse::<u32>().ok()?.checked_add(1))
+                .flatten()
+        })
+        .max()
+        .unwrap_or(0)
+}
+
 /// The last reported container statuses (app and init) by container ID.
 fn reported_by_id(pod: &v1::Pod) -> BTreeMap<&str, &v1::ContainerStatus> {
     pod.status
@@ -4332,7 +4355,10 @@ impl<E: KubeletEnv> Worker<E> {
                     Some(x) => {
                         Box::pin(self.restart(c, x, true)).await? && c.startup_probe.is_none()
                     }
-                    None => Box::pin(self.start(c, 0, true)).await? && c.startup_probe.is_none(),
+                    None => {
+                        let attempt = self.first_attempt(c).await;
+                        Box::pin(self.start(c, attempt, true)).await? && c.startup_probe.is_none()
+                    }
                 };
                 if up {
                     self.st.init_progress = self.st.init_progress.max(i + 1);
@@ -4389,7 +4415,8 @@ impl<E: KubeletEnv> Worker<E> {
                 }
                 Some(_) => return Ok(false),
                 None => {
-                    Box::pin(self.start(c, 0, true)).await?;
+                    let attempt = self.first_attempt(c).await;
+                    Box::pin(self.start(c, attempt, true)).await?;
                     return Ok(false);
                 }
             }
@@ -4417,11 +4444,47 @@ impl<E: KubeletEnv> Worker<E> {
                     Box::pin(self.start(c, x.attempt, false)).await?;
                 }
                 None => {
-                    Box::pin(self.start(c, 0, false)).await?;
+                    let attempt = self.first_attempt(c).await;
+                    Box::pin(self.start(c, attempt, false)).await?;
                 }
             }
         }
         Ok(())
+    }
+
+    /// F-330 r3 (R2-7): the attempt of a container the runtime has no
+    /// record of. Upstream (`kuberuntime_container.go:223-244`,
+    /// `calcRestartCountByLogDir`) recovers it from the surviving log
+    /// directory (highest `<n>.log` + 1), so a lost runtime record never
+    /// restarts the history at zero nor reuses a log file; the restart count
+    /// already recorded in the local status (which counts a vanished
+    /// incarnation once) is never undercut either, and never added to
+    /// again: the maximum of both.
+    async fn first_attempt(&self, c: &v1::Container) -> u32 {
+        let status = self
+            .sh
+            .status
+            .local_status(&self.uid)
+            .map_or_else(|| self.pod.status.clone(), |(_, s)| s);
+        let recorded = status
+            .init_container_statuses
+            .iter()
+            .chain(&status.container_statuses)
+            .filter(|s| s.name == c.name)
+            .map(|s| u32::try_from(s.restart_count).unwrap_or(0))
+            .max()
+            .unwrap_or(0);
+        let m = &self.pod.metadata;
+        let dir = self
+            .sh
+            .config
+            .log_root
+            .join(format!("{}_{}_{}", m.namespace, m.name, m.uid))
+            .join(&c.name);
+        let from_logs = tokio::task::spawn_blocking(move || restart_count_by_log_dir(&dir))
+            .await
+            .unwrap_or(0);
+        from_logs.max(recorded)
     }
 
     /// Stops a container in the indeterminate [`ContainerRunState::Unknown`]

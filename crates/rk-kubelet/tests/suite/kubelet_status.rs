@@ -125,6 +125,9 @@ async fn termination_message_from_log_output_on_error_with_fallback_policy() {
         term_container("app", "/dev/termination-log", FALLBACK),
     ));
     let uid = created.metadata.uid.clone();
+    // Written once attempt 0 was created, like the runtime's own log (a
+    // log left from before continues the attempts, F-330 R2-7).
+    wait_created(&h, &uid).await;
     // `echo -n DONE; /bin/false`: an unterminated tail is a `P` record.
     let dir = logs.join(format!("{NS}_term-logs_{uid}")).join("app");
     std::fs::create_dir_all(&dir).unwrap();
@@ -440,6 +443,11 @@ async fn terminal_phase_waits_for_the_container_log_to_drain() {
     let uid = created.metadata.uid.clone();
     let id = container_id(&uid, "app", 0);
     h.rt.hold_log_drain(&id);
+    // Written once attempt 0 was created, like the runtime's own log.
+    wait_until("app created", Duration::from_secs(30), || {
+        h.rt.container_config(&id).is_some()
+    })
+    .await;
     let dir = logs.join(format!("{NS}_term-drain_{uid}")).join("app");
     std::fs::create_dir_all(&dir).unwrap();
     // Only part of the output has reached the log when the container exits.
@@ -448,10 +456,6 @@ async fn terminal_phase_waits_for_the_container_log_to_drain() {
         b"2026-12-07T00:00:00.000000000Z stdout P DO\n".as_slice(),
     )
     .unwrap();
-    wait_until("app created", Duration::from_secs(30), || {
-        h.rt.container_config(&id).is_some()
-    })
-    .await;
     // Well past the exit, still within the bounded drain wait.
     tokio::time::sleep(Duration::from_secs(8)).await;
     let p = h.pod("term-drain").expect("pod");
@@ -782,6 +786,9 @@ async fn deadline_cleanup_waits_for_the_container_log_to_drain() {
     let uid = created.metadata.uid.clone();
     let id = container_id(&uid, "app", 0);
     h.rt.hold_log_drain(&id);
+    // The runtime's log of attempt 0 exists once it was created (a log
+    // directory left from before would continue the attempts, F-330 R2-7).
+    wait_created(&h, &uid).await;
     let dir = logs.join(format!("{NS}_term-dl_{uid}")).join("app");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(
@@ -789,7 +796,6 @@ async fn deadline_cleanup_waits_for_the_container_log_to_drain() {
         b"2026-12-07T00:00:00.000000000Z stdout P DO\n".as_slice(),
     )
     .unwrap();
-    wait_created(&h, &uid).await;
     // Past the deadline and the kill, within the bounded drain wait.
     tokio::time::sleep(Duration::from_secs(26)).await;
     let partial = h.api.history::<v1::Pod>(NS, "term-dl").iter().any(|p| {
@@ -830,6 +836,8 @@ async fn removed_pod_cleanup_waits_for_the_container_log_to_drain() {
     let uid = created.metadata.uid.clone();
     let id = container_id(&uid, "app", 0);
     h.rt.hold_log_drain(&id);
+    // Written once attempt 0 was created, like the runtime's own log.
+    wait_created(&h, &uid).await;
     let pod_logs = logs.join(format!("{NS}_term-gone_{uid}"));
     std::fs::create_dir_all(pod_logs.join("app")).unwrap();
     std::fs::write(
@@ -837,7 +845,6 @@ async fn removed_pod_cleanup_waits_for_the_container_log_to_drain() {
         b"2026-12-07T00:00:00.000000000Z stdout P partial\n".as_slice(),
     )
     .unwrap();
-    wait_created(&h, &uid).await;
     h.api
         .delete::<v1::Pod>(NS, "term-gone", Some(0))
         .expect("delete");
