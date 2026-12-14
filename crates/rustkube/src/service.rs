@@ -2541,9 +2541,6 @@ mod tests {
                 .cloned()
                 .ok_or_else(|| std::io::ErrorKind::NotFound.into())
         }
-        fn started(&self, _: u32) -> Option<i64> {
-            None
-        }
         fn cmdline(&self, pid: u32) -> Option<Vec<String>> {
             self.cmdlines.get(&pid).cloned()
         }

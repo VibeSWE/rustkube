@@ -93,19 +93,6 @@ pub const FIXED_FILES: [&str; 3] = [CONFIG_FILE, ENV_FILE, AGENT_ENV_FILE];
 pub const VOTER_KEEPS: [&str; 4] = [VOTER_DATA_DIR, VOTER_RUN_DIR, CONFIG_FILE, ENV_FILE];
 /// What of the agent survives `uninstall --role server` (D3).
 pub const AGENT_KEEPS: [&str; 3] = [AGENT_DATA_DIR, AGENT_RUN_DIR, AGENT_ETC_DIR];
-/// Every root of the two roles: no symlink at or above them, no mount
-/// point at them.
-pub const ROOTS: [&str; 6] = [
-    VOTER_DATA_DIR,
-    AGENT_DATA_DIR,
-    ETC_DIR,
-    AGENT_ETC_DIR,
-    VOTER_RUN_DIR,
-    AGENT_RUN_DIR,
-];
-/// `/proc` reports process start times in these clock ticks (`USER_HZ`).
-const USER_HZ: u64 = 100;
-
 /// The voter's trees (`/etc/rustkube` minus [`AGENT_ETC_DIR`]): no agent
 /// path setting may name anything inside them.
 const VOTER_TREES: [&str; 4] = [
@@ -182,8 +169,6 @@ pub struct Meta {
     pub dir: bool,
     /// `st_dev`.
     pub dev: u64,
-    /// `st_mtime` (seconds).
-    pub mtime: i64,
 }
 
 /// The host as these checks read it.
@@ -197,8 +182,6 @@ pub trait Probe {
     /// # Errors
     /// I/O.
     fn read(&self, p: &Path) -> std::io::Result<String>;
-    /// When process `pid` started (Unix seconds).
-    fn started(&self, pid: u32) -> Option<i64>;
     /// Process `pid`'s argv.
     fn cmdline(&self, pid: u32) -> Option<Vec<String>>;
 }
@@ -214,7 +197,6 @@ impl Probe for Host {
             symlink: m.file_type().is_symlink(),
             dir: m.file_type().is_dir(),
             dev: m.dev(),
-            mtime: m.mtime(),
         })
     }
 
@@ -232,12 +214,6 @@ impl Probe for Host {
         std::fs::read_to_string(p)
     }
 
-    fn started(&self, pid: u32) -> Option<i64> {
-        let stat = std::fs::read_to_string(format!("/proc/{pid}/stat")).ok()?;
-        let boot = std::fs::read_to_string("/proc/stat").ok()?;
-        process_start(&stat, &boot)
-    }
-
     fn cmdline(&self, pid: u32) -> Option<Vec<String>> {
         let raw = std::fs::read(format!("/proc/{pid}/cmdline")).ok()?;
         Some(
@@ -247,22 +223,6 @@ impl Probe for Host {
                 .collect(),
         )
     }
-}
-
-/// A process's start (Unix seconds) from its `/proc/PID/stat` and
-/// `/proc/stat` (`btime`).
-#[must_use]
-pub fn process_start(stat: &str, proc_stat: &str) -> Option<i64> {
-    // Field 22 (`starttime`); the fields after `comm`'s `)` start at 3.
-    let after = stat.get(stat.rfind(')')? + 1..)?;
-    let ticks: u64 = after.split_whitespace().nth(19)?.parse().ok()?;
-    let btime: u64 = proc_stat
-        .lines()
-        .find_map(|l| l.strip_prefix("btime "))?
-        .trim()
-        .parse()
-        .ok()?;
-    i64::try_from(btime + ticks / USER_HZ).ok()
 }
 
 /// The voter's layout, from its parsed command and effective argv.
@@ -711,92 +671,6 @@ pub fn check_fixed_paths(probe: &dyn Probe) -> Result<(), String> {
                 fixed.display()
             ));
         }
-    }
-    Ok(())
-}
-
-/// No root ([`ROOTS`]) nor any directory above it is a symlink, and no
-/// root is a mount point.
-///
-/// # Errors
-/// The first such path.
-pub fn check_roots(probe: &dyn Probe) -> Result<(), String> {
-    roots_are_plain(&ROOTS.map(Path::new), probe)
-}
-
-/// [`check_roots`] for `roots`. A mount point is a root on another device
-/// than its parent, or (a bind mount from the same filesystem keeps the
-/// device) one listed in `/proc/self/mountinfo`.
-///
-/// # Errors
-/// The first symlink or mount point, or an unreadable mount table.
-pub fn roots_are_plain(roots: &[&Path], probe: &dyn Probe) -> Result<(), String> {
-    let mounts = match probe.read(Path::new(MOUNTINFO)) {
-        Ok(text) => mount_points(&text),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
-        Err(e) => return Err(format!("{SCOPE}: cannot read {MOUNTINFO}: {e}")),
-    };
-    for &root in roots {
-        for p in root.ancestors() {
-            if probe.meta(p).is_some_and(|m| m.symlink) {
-                return Err(format!(
-                    "{SCOPE}: {} is a symlink (on the way to {}): uninstall removes one role's \
-                     trees by path; use real directories",
-                    p.display(),
-                    root.display()
-                ));
-            }
-        }
-        let Some(m) = probe.meta(root) else {
-            continue;
-        };
-        let other_dev = root
-            .parent()
-            .and_then(|parent| probe.meta(parent))
-            .is_some_and(|pm| pm.dev != m.dev);
-        if other_dev || mounts.iter().any(|mp| mp == root) {
-            return Err(format!(
-                "{SCOPE}: {} is a mount point (a bind mount or another filesystem): uninstall \
-                 could reach the mounted tree's other names; unmount it and use a plain \
-                 directory",
-                root.display()
-            ));
-        }
-    }
-    Ok(())
-}
-
-/// The running `unit` runs what `files` say: none changed after its main
-/// process started.
-///
-/// # Errors
-/// A file changed since, or a running unit whose start cannot be told.
-pub fn not_drifted(unit: &UnitState, files: &[PathBuf], probe: &dyn Probe) -> Result<(), String> {
-    if !unit.active {
-        return Ok(());
-    }
-    let started = unit
-        .main_pid
-        .and_then(|pid| probe.started(pid))
-        .ok_or_else(|| {
-            format!(
-                "{} is running but its main process' start time cannot be read: restart or stop it \
-             first",
-                unit.name
-            )
-        })?;
-    if let Some(f) = files
-        .iter()
-        .find(|f| probe.meta(f).is_some_and(|m| m.mtime > started))
-    {
-        return Err(format!(
-            "{} changed after {} started, so the running {} may not run what its files say: \
-             restart it (`systemctl restart {}`) or revert the change first",
-            f.display(),
-            unit.name,
-            unit.name,
-            unit.name
-        ));
     }
     Ok(())
 }
