@@ -16,16 +16,18 @@ use rk_dyndoc::DynDoc;
 use super::{FormatKind, is_unrecognized_format};
 use crate::compile::CompiledSchema;
 
-const GOLDEN: [&str; 2] = [
+// NEGCTL: corpus c (F-333 r2 A2-04/A2-05) against the r1 code.
+const GOLDEN: [&str; 3] = [
     include_str!("../../tests/fixtures/f333_formats_golden_a.tsv"),
     include_str!("../../tests/fixtures/f333_formats_golden_b.tsv"),
+    include_str!("../../tests/fixtures/f333_formats_golden_c.tsv"),
 ];
 
-fn schema(union: bool, fmt_json: &str) -> CompiledSchema {
-    let node = if union {
-        format!(r#"{{"x-kubernetes-int-or-string":true,"format":{fmt_json}}}"#)
-    } else {
-        format!(r#"{{"type":"string","format":{fmt_json}}}"#)
+fn schema(kind: &str, fmt_json: &str) -> CompiledSchema {
+    let node = match kind {
+        "1" | "u" => format!(r#"{{"x-kubernetes-int-or-string":true,"format":{fmt_json}}}"#),
+        "p" => format!(r#"{{"x-kubernetes-preserve-unknown-fields":true,"format":{fmt_json}}}"#),
+        _ => format!(r#"{{"type":"string","format":{fmt_json}}}"#),
     };
     CompiledSchema::from_json_str(&format!(
         r#"{{"type":"object","properties":{{"v":{node}}}}}"#
@@ -35,7 +37,7 @@ fn schema(union: bool, fmt_json: &str) -> CompiledSchema {
 
 #[test]
 fn f333_formats_match_upstream_golden_corpus() {
-    let mut schemas: HashMap<(bool, String), CompiledSchema> = HashMap::new();
+    let mut schemas: HashMap<(String, String), CompiledSchema> = HashMap::new();
     let mut mismatches = Vec::new();
     let mut cases = 0usize;
     for line in GOLDEN
@@ -44,22 +46,21 @@ fn f333_formats_match_upstream_golden_corpus() {
         .filter(|l| !l.is_empty())
     {
         let mut cols = line.splitn(4, '\t');
-        let (Some(ok), Some(union), Some(fmt), Some(value)) =
+        let (Some(ok), Some(kind), Some(fmt), Some(value)) =
             (cols.next(), cols.next(), cols.next(), cols.next())
         else {
             mismatches.push(format!("malformed golden line {line:?}"));
             continue;
         };
-        let union = union == "1";
         let schema = schemas
-            .entry((union, fmt.to_owned()))
-            .or_insert_with(|| schema(union, fmt));
+            .entry((kind.to_owned(), fmt.to_owned()))
+            .or_insert_with(|| schema(kind, fmt));
         let doc = DynDoc::parse_str(&format!(r#"{{"v":{value}}}"#)).expect("golden value parses");
         let errs = schema.validate(&doc);
         cases += 1;
         if errs.is_empty() != (ok == "1") {
             mismatches.push(format!(
-                "format {fmt} union={union} value {value}: upstream ok={ok}, rk errors {errs:?}"
+                "format {fmt} schema={kind} value {value}: upstream ok={ok}, rk errors {errs:?}"
             ));
         }
     }
@@ -105,7 +106,7 @@ fn f333_format_names_normalize_like_upstream() {
 
 #[test]
 fn f333_error_quotes_the_format_as_written() {
-    let s = schema(false, r#""d-a-t-e""#);
+    let s = schema("s", r#""d-a-t-e""#);
     let errs = s.validate(&DynDoc::parse_str(r#"{"v":"2026-13-01"}"#).expect("p"));
     let msg = errs.iter().map(ToString::to_string).collect::<Vec<_>>();
     assert_eq!(
@@ -116,7 +117,7 @@ fn f333_error_quotes_the_format_as_written() {
 
 #[test]
 fn f333_union_integer_arm_skips_string_formats() {
-    let s = schema(true, r#""date""#);
+    let s = schema("u", r#""date""#);
     assert!(
         s.validate(&DynDoc::parse_str(r#"{"v":5}"#).expect("p"))
             .is_empty()
