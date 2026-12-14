@@ -1,0 +1,33 @@
+name: MQ benchmark parity tooling
+on:
+  push:
+    branches: [t3/mq-rc17-bench-parity]
+permissions:
+  contents: read
+jobs:
+  gate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ea28ca31983b981632e6ed52ff54acd7da8865b2
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - name: Verify tooling-only diff and lints
+        run: |
+          test "$(git rev-parse HEAD)" = ea28ca31983b981632e6ed52ff54acd7da8865b2
+          git diff --exit-code HEAD^ HEAD -- . ':!tools/bench-vs-k3s-baseline' ':!tools/baseline-harness'
+          cargo fmt --all -- --check
+          cargo --locked xtask ci-fast --ledger conformance/ledger.toml > "$RUNNER_TEMP/ci.log" 2>&1 || { tail -100 "$RUNNER_TEMP/ci.log"; exit 1; }
+      - name: Offline benchmark tests
+        run: |
+          bash -n tools/bench-vs-k3s-baseline/venue/run-venue.sh
+          bash -n tools/bench-vs-k3s-baseline/venue/nspawn-setup.sh
+          python3 -B tools/baseline-harness/test_measure.py
+          python3 -B tools/bench-vs-k3s-baseline/test_unit.py
+          for opt in 0 1 2; do
+            PYTHONOPTIMIZE=$opt python3 -B tools/bench-vs-k3s-baseline/venue/test_venue.py
+          done
