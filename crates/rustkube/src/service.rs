@@ -1104,6 +1104,7 @@ fn check_host(
         .map_err(|e| format!("--check-config {}: {e}", c.display()))?;
     }
     let roles = host.roles;
+    admit_peers(mode, roles, host.probe)?;
     let rendered = |name: &str| {
         units
             .iter()
@@ -1203,6 +1204,68 @@ fn check_host(
         ));
     }
     Ok(None)
+}
+
+/// F-324 R7-1 (U1): the other role's units by the evidence uninstall uses
+/// ([`hostroles::role_evidence`]: any load or active state, or a unit file
+/// in [`DEFAULT_UNIT_DIR`]): one with evidence that systemd does not load
+/// as a unit (`bad-setting`, `error`, `masked` …, which [`hostroles::discover`]
+/// skips) is refused, never taken for absent; so is an installed agent
+/// without a loaded runtime unit for a server install (which writes only
+/// the voter's unit, so the pair would stay without a runtime). This
+/// install's own units are rewritten, and fixed data roots alone are no
+/// peer (a reinstall after a removal that kept the data).
+///
+/// # Errors
+/// The unresolved or incomplete peer, with the steps that fix it.
+fn admit_peers(
+    mode: &Mode,
+    roles: &hostroles::Roles,
+    probe: &dyn colocation::Probe,
+) -> Result<(), String> {
+    let ev = hostroles::role_evidence(Some(&roles.units), probe);
+    let state = |name: &str| {
+        roles.units.iter().find(|u| u.name == name).map_or_else(
+            || format!("its unit file is in {DEFAULT_UNIT_DIR}"),
+            |u| {
+                let load = if u.load_state.is_empty() {
+                    "unknown"
+                } else {
+                    u.load_state.as_str()
+                };
+                format!(
+                    "LoadState={load}, {}",
+                    if u.active { "running" } else { "not running" }
+                )
+            },
+        )
+    };
+    let peers: &[&str] = match mode {
+        Mode::Agent(_) => &[SERVER_UNIT],
+        Mode::Server => &[AGENT_UNIT, AGENT_RT_UNIT],
+    };
+    if let Some(name) = peers.iter().find(|n| ev.unit(n) && roles.unit(n).is_none()) {
+        return Err(format!(
+            "{name} is installed here ({}) but systemd does not load it as a unit: nothing was \
+             changed. Make it loadable again (`systemctl status {name}`, fix its unit file, \
+             `systemctl daemon-reload`), or remove it and keep its data (`systemctl disable \
+             --now {name}`, `rm -f {DEFAULT_UNIT_DIR}/{name}`, `systemctl daemon-reload`), then \
+             rerun",
+            state(name)
+        ));
+    }
+    if matches!(mode, Mode::Server) && roles.agent.is_some() && roles.unit(AGENT_RT_UNIT).is_none()
+    {
+        return Err(format!(
+            "{AGENT_UNIT} is installed without a usable {AGENT_RT_UNIT} ({}): that worker cannot \
+             run pods, and a server install writes only the voter's unit: nothing was changed. \
+             Reinstall the worker first (`rustkube install-service --agent …` with its \
+             settings), or {}",
+            state(AGENT_RT_UNIT),
+            remove_worker_units(roles)
+        ));
+    }
+    Ok(())
 }
 
 /// F-324 R6-5: on a dual-role host this install restarts the other role
@@ -2805,10 +2868,18 @@ mod tests {
             Vec::new()
         }
         fn read(&self, p: &Path) -> std::io::Result<String> {
-            self.files
-                .get(p)
-                .cloned()
-                .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+            // The runtime unit file of a default worker, unless set.
+            let default_rt = || {
+                let mode = Mode::Agent(join("https://10.0.0.5:6443"));
+                render(&mode, Path::new(DEFAULT_BIN), true).unwrap()[0]
+                    .1
+                    .clone()
+            };
+            match self.files.get(p) {
+                Some(t) => Ok(t.clone()),
+                None if p == Path::new(DEFAULT_UNIT_DIR).join(AGENT_RT_UNIT) => Ok(default_rt()),
+                None => Err(std::io::ErrorKind::NotFound.into()),
+            }
         }
         fn cmdline(&self, pid: u32) -> Option<Vec<String>> {
             self.cmdlines.get(&pid).cloned()
@@ -3120,6 +3191,7 @@ mod tests {
         .unwrap();
         let units = render(&Mode::Server, Path::new(DEFAULT_BIN), true).unwrap();
         let agent = hostroles::Roles {
+            units: vec![loaded_unit(AGENT_UNIT), loaded_unit(AGENT_RT_UNIT)],
             agent: Some(hostroles::unit_settings(core::slice::from_ref(
                 &agent_units[1].1,
             ))),
@@ -3216,20 +3288,38 @@ mod tests {
         assert!(r.unwrap_err().contains("no-such-flag"));
     }
 
-    /// The installed roles of a dual-role host, each unit running (`pid`
-    /// 11 the server, 12 the agent) and loaded from /etc/systemd/system.
-    fn running_dual(agent_unit: &str) -> hostroles::Roles {
-        let unit = |name: &str, pid| hostroles::UnitState {
+    /// Unit `name` loaded from /etc/systemd/system, not running.
+    fn loaded_unit(name: &str) -> hostroles::UnitState {
+        hostroles::UnitState {
             name: name.to_owned(),
             loaded: true,
-            active: true,
+            load_state: "loaded".to_owned(),
             fragment: Some(Path::new(DEFAULT_UNIT_DIR).join(name)),
-            main_pid: Some(pid),
+            ..hostroles::UnitState::default()
+        }
+    }
+
+    /// The installed roles of a dual-role host, each unit loaded from
+    /// /etc/systemd/system: the server (`pid` 11) and the agent (12)
+    /// running, the agent runtime stopped.
+    fn running_dual(agent_unit: &str) -> hostroles::Roles {
+        let unit = |name: &str, pid: Option<u32>| hostroles::UnitState {
+            name: name.to_owned(),
+            loaded: true,
+            load_state: "loaded".to_owned(),
+            active: pid.is_some(),
+            fragment: Some(Path::new(DEFAULT_UNIT_DIR).join(name)),
+            main_pid: pid,
             ..hostroles::UnitState::default()
         };
         hostroles::Roles {
-            units: vec![unit(SERVER_UNIT, 11), unit(AGENT_UNIT, 12)],
+            units: vec![
+                unit(SERVER_UNIT, Some(11)),
+                unit(AGENT_UNIT, Some(12)),
+                unit(AGENT_RT_UNIT, None),
+            ],
             agent: Some(hostroles::unit_settings(&[agent_unit.to_owned()])),
+            agent_rt: true,
             ..server_roles()
         }
     }
@@ -3366,6 +3456,7 @@ mod tests {
         let agent_units = render(&agent_mode, Path::new(DEFAULT_BIN), true).unwrap();
         let rt_fragment = Path::new(DEFAULT_UNIT_DIR).join(AGENT_RT_UNIT);
         let mut roles = running_dual(&agent_units[1].1);
+        roles.units.retain(|u| u.name != AGENT_RT_UNIT);
         roles.units.push(hostroles::UnitState {
             name: AGENT_RT_UNIT.to_owned(),
             loaded: true,
@@ -3489,6 +3580,7 @@ mod tests {
         // The runtime unit (stopped: an agent restart starts it) too.
         let rt_fragment = Path::new(DEFAULT_UNIT_DIR).join(AGENT_RT_UNIT);
         reversed = running_dual(&render(&agent_mode, new, true).unwrap()[1].1);
+        reversed.units.retain(|u| u.name != AGENT_RT_UNIT);
         reversed.units.push(hostroles::UnitState {
             name: AGENT_RT_UNIT.to_owned(),
             loaded: true,
@@ -3573,6 +3665,67 @@ mod tests {
                 && e.contains("then re-run"),
             "{e}"
         );
+    }
+
+    /// F-324 R7-1 (U1): install admission uses uninstall's evidence. A
+    /// voter systemd does not load (`bad-setting`, its unit file in place,
+    /// skipped by `discover`) refuses an agent install, here one with a
+    /// nondefault data root; so does its unit file alone. An installed
+    /// agent without a loaded runtime unit, or with an unloadable one,
+    /// refuses a server install. Fixed data roots alone (a removal that
+    /// kept the data) are no peer.
+    #[test]
+    fn an_evidenced_but_unresolved_peer_is_refused() {
+        let etc = Path::new(DEFAULT_UNIT_DIR);
+        let bin = Path::new(DEFAULT_BIN);
+        let unloaded = |name: &str| hostroles::UnitState {
+            name: name.to_owned(),
+            load_state: "bad-setting".to_owned(),
+            fragment: Some(etc.join(name)),
+            ..hostroles::UnitState::default()
+        };
+        let roles =
+            hostroles::discover(vec![unloaded(SERVER_UNIT)], &|_| Ok(String::new())).unwrap();
+        assert!(roles.server.is_none());
+        let mut srv = join("https://10.0.0.5:6443");
+        srv.data_dir = PathBuf::from("/srv/worker");
+        let agent_mode = Mode::Agent(srv);
+        let probe = TestProbe::default();
+        let e = dual_check(&roles, &agent_mode, &probe, bin).unwrap_err();
+        assert!(
+            e.contains("rustkube.service is installed here (LoadState=bad-setting, not running)")
+                && e.contains("does not load it as a unit")
+                && e.contains("nothing was changed"),
+            "{e}"
+        );
+        let mut file_only = TestProbe::default();
+        file_only.files.insert(etc.join(SERVER_UNIT), String::new());
+        let none = hostroles::Roles::default();
+        let e = dual_check(&none, &agent_mode, &file_only, bin).unwrap_err();
+        assert!(e.contains("its unit file is in /etc/systemd/system"), "{e}");
+        let agent_units = render(&Mode::Agent(join("https://10.0.0.5:6443")), bin, true).unwrap();
+        let mut no_rt = running_dual(&agent_units[1].1);
+        no_rt.units.retain(|u| u.name != AGENT_RT_UNIT);
+        no_rt.agent_rt = false;
+        let e = dual_check(&no_rt, &Mode::Server, &probe, bin).unwrap_err();
+        assert!(
+            e.contains("installed without a usable rustkube-agent-rt.service")
+                && e.contains("Reinstall the worker first"),
+            "{e}"
+        );
+        let mut bad_rt = no_rt.clone();
+        bad_rt.units.push(unloaded(AGENT_RT_UNIT));
+        let e = dual_check(&bad_rt, &Mode::Server, &probe, bin).unwrap_err();
+        assert!(
+            e.contains("rustkube-agent-rt.service is installed here (LoadState=bad-setting"),
+            "{e}"
+        );
+        let mut data_only = TestProbe::default();
+        for d in [colocation::VOTER_DATA_DIR, AGENT_DATA_DIR] {
+            data_only.files.insert(PathBuf::from(d), String::new());
+        }
+        assert_eq!(dual_check(&none, &agent_mode, &data_only, bin), Ok(None));
+        assert_eq!(dual_check(&none, &Mode::Server, &data_only, bin), Ok(None));
     }
 
     /// S4 / R5-3: the binary the units run (and the runtime launches) may

@@ -84,6 +84,75 @@ impl UnitState {
     }
 }
 
+/// F-324 R6-1 / R7-1 (U1): every sign of an installed role, read before
+/// any configuration, for install and uninstall alike: a unit in any load
+/// or active state ([`UnitState::evidenced`]) or its unit file in the fixed
+/// unit dir; and each role's fixed data root. Uninstall counts both kinds
+/// ([`RoleEvidence::server`], [`RoleEvidence::agent`]); install counts the
+/// units only, so a reinstall after a deliberate removal that kept the data
+/// still works.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct RoleEvidence {
+    /// [`SERVER_UNIT`] is evidenced.
+    pub server_unit: bool,
+    /// [`AGENT_UNIT`] is evidenced.
+    pub agent_unit: bool,
+    /// [`AGENT_RT_UNIT`] is evidenced.
+    pub rt_unit: bool,
+    /// The voter's fixed data root exists.
+    pub server_data: bool,
+    /// The agent's fixed data root exists.
+    pub agent_data: bool,
+}
+
+impl RoleEvidence {
+    /// The evidence of unit `name` (`false` for a unit of no role).
+    #[must_use]
+    pub fn unit(&self, name: &str) -> bool {
+        match name {
+            SERVER_UNIT => self.server_unit,
+            AGENT_UNIT => self.agent_unit,
+            AGENT_RT_UNIT => self.rt_unit,
+            _ => false,
+        }
+    }
+
+    /// Any sign of the server role.
+    #[must_use]
+    pub fn server(&self) -> bool {
+        self.server_unit || self.server_data
+    }
+
+    /// Any sign of the agent role.
+    #[must_use]
+    pub fn agent(&self) -> bool {
+        self.agent_unit || self.rt_unit || self.agent_data
+    }
+}
+
+/// [`RoleEvidence`] from `units` (systemd's raw states, `None` when the
+/// query failed) and `probe`'s view of the fixed paths.
+#[must_use]
+pub fn role_evidence(
+    units: Option<&[UnitState]>,
+    probe: &dyn crate::colocation::Probe,
+) -> RoleEvidence {
+    let unit = |name: &str| {
+        units.is_some_and(|us| us.iter().any(|u| u.name == name && u.evidenced()))
+            || probe
+                .meta(&Path::new(crate::service::DEFAULT_UNIT_DIR).join(name))
+                .is_some()
+    };
+    let root = |dir: &str| probe.meta(Path::new(dir)).is_some();
+    RoleEvidence {
+        server_unit: unit(SERVER_UNIT),
+        agent_unit: unit(AGENT_UNIT),
+        rt_unit: unit(AGENT_RT_UNIT),
+        server_data: root(crate::colocation::VOTER_DATA_DIR),
+        agent_data: root(crate::service::AGENT_DATA_DIR),
+    }
+}
+
 /// The `systemctl show` properties [`parse_show`] reads.
 pub const SHOW_PROPERTIES: &str =
     "Id,LoadState,ActiveState,FragmentPath,DropInPaths,ControlGroup,MainPID";
