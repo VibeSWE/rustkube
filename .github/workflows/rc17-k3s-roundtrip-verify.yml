@@ -1,0 +1,61 @@
+# DO-NOT-LAND: branch-only live run of tools/k3s-rollback-roundtrip/run.sh
+# (RC16FA-11-N1) on disposable GitHub runners: one leg per K3s Secrets mode,
+# against the pinned K3s v1.37.3+k3s1 and the single binary run 49346258553
+# built (gate profile) from 7d8de63c6 (same product code as REV).
+name: rc17-k3s-roundtrip-verify
+on:
+  push:
+    branches: [t3/rc17-fidelity-harness-*]
+permissions:
+  contents: read
+  actions: read
+env:
+  REV: 68826cd86987757a12a6cbe3ad10c830355be1d0
+  K3S_VERSION: v1.37.3+k3s1
+  K3S_SHA256: 08ff1663d3e1aa392785c3d8928a33b296ccb6753037e00b490ce35a9810ec3c
+jobs:
+  roundtrip:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        mode: [identity, aescbc, secretbox]
+    name: roundtrip ${{ matrix.mode }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git checkout -q "$REV" && git log --oneline -1
+      # N4 changes only tools/: the binary is run 49346258553's build of
+      # 7d8de63c6, whose product code is identical.
+      - uses: actions/download-artifact@v4
+        with:
+          name: rk-bin
+          path: kit
+          run-id: 49346258553
+          github-token: ${{ github.token }}
+      - name: Venue (multicall layout, pinned K3s, AppArmor userns, docker off)
+        run: |
+          set -euo pipefail
+          S=/opt/rk/bin; sudo mkdir -p "$S"
+          sudo install -m 0755 kit/rustkube "$S/rustkube"
+          for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do sudo ln -s rustkube "$S/$a"; done
+          curl -fsSL --retry 3 -o "$RUNNER_TEMP/k3s" "https://github.com/k3s-io/k3s/releases/download/${K3S_VERSION/+/%2B}/k3s"
+          echo "$K3S_SHA256  $RUNNER_TEMP/k3s" | sha256sum -c --quiet
+          sudo install -m 0755 "$RUNNER_TEMP/k3s" /usr/local/bin/k3s
+          sudo systemctl stop docker.socket docker.service containerd.service 2>/dev/null || true
+          [ ! -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] || sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          sudo swapoff -a
+          k3s --version; uname -r; ls -l "$S"
+      - name: Run the harness (${{ matrix.mode }})
+        run: |
+          sudo env DISPOSABLE_K3S_VM=1 K3S_SECRETS_MODE=${{ matrix.mode }} \
+            RK_BIN=/opt/rk/bin/rustkube RK_SERVER_BIN=/opt/rk/bin/rustkube-server-single \
+            K3S_BIN=/usr/local/bin/k3s RK_RT_BIN_DIR=/opt/rk/bin \
+            bash tools/k3s-rollback-roundtrip/run.sh 2>&1 | tee "$RUNNER_TEMP/roundtrip.log"
+          exit "${PIPESTATUS[0]}"
+      - name: Summary
+        if: always()
+        run: |
+          { echo "### roundtrip ${{ matrix.mode }} @ $REV"; echo '```'; grep -E '^(PASS|FAIL|MISMATCH)' "$RUNNER_TEMP/roundtrip.log" || true; tail -n 3 "$RUNNER_TEMP/roundtrip.log"; echo '```'; } >> "$GITHUB_STEP_SUMMARY" || true
