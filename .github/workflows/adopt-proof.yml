@@ -5,7 +5,7 @@
 name: adopt-proof
 on:
   push:
-    branches: ["t3/adopt-proof-gha"]
+    branches: ["t3/adopt-proof-gha", "t3/adopt-proof-gha-r7"]
 permissions:
   contents: read
 concurrency:
@@ -57,6 +57,15 @@ jobs:
           echo "### ${{ matrix.side }}: ${{ steps.p.outputs.commit }} -> $got" >> "$GITHUB_STEP_SUMMARY"
           if [ -n "$want" ] && [ "$got" != "$want" ]; then echo "NOT REPRODUCIBLE: built $got, want $want"; exit 1; fi
           echo "$got  rustkube" > ../kit/SHA256SUMS
+      - name: Harness tool rk_offline_put (F-326 r7 (b); built against THIS side's rk-raft-store, after the release bytes; non-fatal)
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          cd src; mkdir -p crates/rk-raft-store/examples
+          cp ../wf/.github/rc-rehearsal/rk_offline_put.rs crates/rk-raft-store/examples/rk_offline_put.rs
+          sudo -H env -i HOME=/root PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
+            CARGO_INCREMENTAL=0 cargo build --locked --release -p rk-raft-store --example rk_offline_put
+          cp target/release/examples/rk_offline_put ../kit/rk_offline_put
       - uses: actions/upload-artifact@v4
         with:
           name: rk-adopt-${{ matrix.side }}
@@ -85,6 +94,7 @@ jobs:
           set -euo pipefail
           (cd dl && sha256sum -c SHA256SUMS)
           mkdir -p "$RUNNER_TEMP/b1"; install -m 0755 dl/rustkube "$RUNNER_TEMP/b1/"
+          if [ -f dl/rk_offline_put ]; then install -m 0755 dl/rk_offline_put "$RUNNER_TEMP/b1/"; else echo "rk_offline_put not built: r7 (b) -> INFO NOT_COVERED"; fi
       - name: CPU_PREFLIGHT (runner root)
         run: grep -qw cpu /sys/fs/cgroup/cgroup.subtree_control || echo +cpu | sudo tee /sys/fs/cgroup/cgroup.subtree_control
       - name: ha3 adopt cases (root)

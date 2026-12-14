@@ -14,6 +14,8 @@
 #      bound mode: adopt_d2_list_only_restart_failover (F-326 r4 D2)
 #      bound mode, F-326 r6: adopt_r6_relist_empty_node_before_holder_disjoint, adopt_r6_rename_or_import_no_join_then_enable_disjoint,
 #      adopt_r6_inconsistent_local_node_refused, adopt_r6_collision_each_field, adopt_r6_host_bit_cidr_blocks_network
+#      bound mode, F-326 r7: adopt_r7_withheld_local_node_scheduling_status, adopt_r7_withheld_evicted_pod_stays_terminating,
+#      adopt_r7_degraded_boot_failed_cni_cleanup_ready, adopt_r7_foreign_slash25_no_peer_route
 #   6. rollback: post-cutover write -> `rustkube uninstall --keep-data` on all 3 -> HA cold save of the 3 stopped voters
 #      -> migrate export-snapshot -> K3s --cluster-reset restore on rkn1, wipe + rejoin rkn2/rkn3 -> workloads back
 # SHAKE-OUT workarounds while the F-323/F-324 head does not exist (NOTE lines in cases.txt; a COUNTING run needs the
@@ -1007,6 +1009,195 @@ EOF
   }
 
   r6_a; r6_b; r6_c; r6_d; r6_e
+  until_true 120 all_running "$RK_KC" || true
+fi
+
+# ------------------------------------------------------------------------------------------------- F-326 r7
+# F-326 r7 held cases (coordinator 2026-12-14, audit2 on r6, plus the correction to (a)):
+# (a) adopt_r7_withheld_local_node_scheduling_status: a throwaway server whose OWN Node is inconsistent (podCIDR !=
+#     podCIDRs[0]) withholds its kubelet. A Pod eligible only there stays Pending; a Pod eligible there OR on a healthy
+#     (fake, heartbeating) worker binds to the worker. The withheld Node reads Ready=Unknown reason KubeletWithheld with
+#     node.kubernetes.io/unreachable NoSchedule + NoExecute taints, and spec.unschedulable is untouched.
+#     adopt_r7_withheld_evicted_pod_stays_terminating: a Pod already bound there (unreachable/not-ready NoExecute
+#     tolerated for 5 s) is evicted and stays Terminating, not force-deleted, for 60 s (INFO NOT_COVERED when no eviction
+#     happens within 120 s).
+# (b) adopt_r7_degraded_boot_failed_cni_cleanup_ready: the same withheld claim on a DEGRADED boot (an undecodable RBAC
+#     entry planted offline by rk_offline_put) whose owned default CNI config cannot be removed (chattr +i): the server
+#     keeps running, logs pod_cidr_claim_failed (retried), the file is still there and /readyz answers 200 (ruling).
+# (c) adopt_r7_foreign_slash25_no_peer_route: an imported Node rkx-r7c with podCIDRs [IPv6 primary, the low /25 of
+#     rkn2's /24] and InternalIP 10.77.0.99: on rkn1 and rkn3 no proto-82 route covering rkn2's /24 may point anywhere
+#     but 10.77.0.12 (positive control: the rkn2 route via 10.77.0.12 is present before and after).
+if [ "$NODE_CERT" = bound ]; then
+  log "[5f] F-326 r7: withheld local Node scheduling/status/eviction, degraded boot + failed CNI cleanup, foreign /25 route"
+  r7_tkc() { kc "$1/data/admin.kubeconfig" "${@:2}"; }
+  r7_hb() { # <dir> <node> <t0>: heartbeat a fake Ready worker (status + Lease) every 5 s until <dir>/hb.stop exists
+    local now
+    while [ ! -e "$1/hb.stop" ]; do now=$(date -u +%FT%TZ)
+      r7_tkc "$1" patch node "$2" --subresource=status --type=merge -p "{\"status\":{\"conditions\":[{\"type\":\"Ready\",\"status\":\"True\",\"reason\":\"KubeletReady\",\"message\":\"r7 fake worker\",\"lastHeartbeatTime\":\"$now\",\"lastTransitionTime\":\"$3\"}],\"capacity\":{\"cpu\":\"4\",\"memory\":\"8Gi\",\"pods\":\"110\"},\"allocatable\":{\"cpu\":\"4\",\"memory\":\"8Gi\",\"pods\":\"110\"}}}" >/dev/null 2>&1 || true
+      r7_tkc "$1" -n kube-node-lease patch lease "$2" --type=merge -p "{\"spec\":{\"renewTime\":\"$(date -u +%FT%T.000000Z)\"}}" >/dev/null 2>&1 || true
+      sleep 5; done; }
+  r7_ready() { r7_tkc "$1" get node "$2" -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}/{.status.conditions[?(@.type=="Ready")].reason}' 2>/dev/null; }
+  r7_taints() { r7_tkc "$1" get node "$2" -o jsonpath='{range .spec.taints[*]}{.key}:{.effect}{" "}{end}' 2>/dev/null; }
+  r7_mknode() { # <dir> <name> <podCIDR> <podCIDRs0>: an inconsistent Node via the throwaway API (no taints) -> "ok" or the error
+    printf 'apiVersion: v1\nkind: Node\nmetadata: {name: %s, labels: {kubernetes.io/hostname: %s, rk-reh/probe: r7}}\nspec: {podCIDR: "%s", podCIDRs: ["%s"]}\n' \
+      "$2" "$2" "$3" "$4" | r7_tkc "$1" create -f - 2>&1 | grep -q created && echo ok || echo "refused"; }
+
+  r7_a() {
+    local cn=adopt_r7_withheld_local_node_scheduling_status cn2=adopt_r7_withheld_evicted_pod_stays_terminating
+    local d=/var/tmp/rk-r7a cp=rkx-r7a-cp w=rkx-r7a-w why="" sh0 rd tn us pc pe hbp t0 dts="" gone="" ev2 tw=""
+    local args=(--fake-runtime --no-proxy --no-local-csi --kubelet-port 10447 --cni-conf-dir "$d/net.d" --cni-bin-dir "$d/cni-bin" --pod-network-backend host-gw)
+    rm -rf "${d:?}"; mkdir -m 0700 "$d"
+    if ! r6_ts_start "$d" 16447 --disable-agent; then
+      case_line "$cn" FAIL "setup: boot 1 (--disable-agent) not ready: $(tail -c 300 "$d/out" | tr '\n' ' ')"; r6_ts_stop "$d"; cp "$d/out" "$O/r7a-server.log"; rm -rf "${d:?}"; return; fi
+    [ "$(r7_mknode "$d" "$cp" 10.244.200.0/24 10.244.201.0/24)" = ok ] || why+=" setup: the API refused the inconsistent Node $cp;"
+    r7_tkc "$d" apply -f - >/dev/null 2>&1 <<EOF || why+=" setup: could not create the bound pod;"
+apiVersion: v1
+kind: Pod
+metadata: {name: r7a-bound, namespace: default}
+spec:
+  nodeName: $cp
+  terminationGracePeriodSeconds: 5
+  tolerations:
+  - {key: node.kubernetes.io/unreachable, operator: Exists, effect: NoExecute, tolerationSeconds: 5}
+  - {key: node.kubernetes.io/not-ready, operator: Exists, effect: NoExecute, tolerationSeconds: 5}
+  containers: [{name: c, image: "$BUSY", command: ["sleep", "3600"]}]
+EOF
+    sh0=$(r7_tkc "$d" get node "$cp" -o jsonpath='{.spec.podCIDR}|{.spec.podCIDRs}' 2>/dev/null)
+    r6_ts_stop "$d"
+    if [ -n "$why" ] || ! r6_ts_start "$d" 16447 "${args[@]}" --node-name "$cp"; then
+      case_line "$cn" FAIL "${why:- setup: boot 2 (agent on, --node-name $cp) not ready: $(tail -c 300 "$d/out" | tr '\n' ' ')} (stored $sh0)"
+      r6_ts_stop "$d"; cp "$d/out" "$O/r7a-server.log"; rm -rf "${d:?}"; return; fi
+    # the fake healthy worker
+    t0=$(date -u +%FT%TZ)
+    printf 'apiVersion: v1\nkind: Node\nmetadata: {name: %s, labels: {kubernetes.io/hostname: %s, rk-reh/probe: r7}}\nspec: {podCIDR: "10.244.202.0/24", podCIDRs: ["10.244.202.0/24"]}\n---\napiVersion: coordination.k8s.io/v1\nkind: Lease\nmetadata: {name: %s, namespace: kube-node-lease}\nspec: {holderIdentity: %s, leaseDurationSeconds: 40, renewTime: "%s"}\n' \
+      "$w" "$w" "$w" "$w" "$(date -u +%FT%T.000000Z)" | r7_tkc "$d" apply -f - >/dev/null 2>&1 || why+=" setup: could not create the fake worker $w;"
+    rm -f "$d/hb.stop"; r7_hb "$d" "$w" "$t0" & hbp=$!
+    # wait for the withheld Node to be fenced before any new Pod is created (120 s)
+    for _ in $(seq 1 120); do rd=$(r7_ready "$d" "$cp"); tn=$(r7_taints "$d" "$cp"); tw=$(r7_ready "$d" "$w")
+      [[ "$rd" == Unknown/* ]] && [[ "$tn" == *node.kubernetes.io/unreachable:NoSchedule* ]] && [[ "$tw" == True/* ]] && break; sleep 1; done
+    r7_tkc "$d" apply -f - >/dev/null 2>&1 <<EOF || why+=" setup: could not create the cp-only / either pods;"
+apiVersion: v1
+kind: Pod
+metadata: {name: r7a-cp-only, namespace: default}
+spec:
+  nodeSelector: {kubernetes.io/hostname: $cp}
+  containers: [{name: c, image: "$BUSY", command: ["sleep", "3600"]}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: r7a-either, namespace: default}
+spec:
+  affinity: {nodeAffinity: {requiredDuringSchedulingIgnoredDuringExecution: {nodeSelectorTerms: [{matchExpressions: [{key: kubernetes.io/hostname, operator: In, values: [$cp, $w]}]}]}}}
+  containers: [{name: c, image: "$BUSY", command: ["sleep", "3600"]}]
+EOF
+    for _ in $(seq 1 45); do pe=$(r7_tkc "$d" get pod -n default r7a-either -o jsonpath='{.spec.nodeName}' 2>/dev/null); [ -n "$pe" ] && break; sleep 1; done
+    sleep 15
+    pc=$(r7_tkc "$d" get pod -n default r7a-cp-only -o jsonpath='{.spec.nodeName}|{.status.phase}' 2>/dev/null)
+    pe=$(r7_tkc "$d" get pod -n default r7a-either -o jsonpath='{.spec.nodeName}' 2>/dev/null)
+    rd=$(r7_ready "$d" "$cp"); tn=$(r7_taints "$d" "$cp"); tw=$(r7_ready "$d" "$w")
+    us=$(r7_tkc "$d" get node "$cp" -o jsonpath='{.spec.unschedulable}' 2>/dev/null)
+    [ "$pc" = "|Pending" ] || why+=" cp-only pod not Pending-unbound (nodeName|phase = $pc);"
+    [ "$pe" = "$w" ] || why+=" either pod bound to '${pe:-nothing}', want $w;"
+    [ "$rd" = Unknown/KubeletWithheld ] || why+=" $cp Ready/reason = ${rd:-none}, want Unknown/KubeletWithheld;"
+    [[ "$tn" == *node.kubernetes.io/unreachable:NoSchedule* ]] || why+=" no unreachable:NoSchedule taint (taints: ${tn:-none});"
+    [[ "$tn" == *node.kubernetes.io/unreachable:NoExecute* ]] || why+=" no unreachable:NoExecute taint (taints: ${tn:-none});"
+    [ -z "$us" ] || why+=" spec.unschedulable=$us;"
+    [[ "$tw" == True/* ]] || why+=" venue: fake worker $w not Ready ($tw);"
+    local ev="stored $sh0; $cp Ready=$rd taints=[${tn% }] unschedulable=${us:-unset}; worker $w Ready=$tw; cp-only nodeName|phase=$pc; either -> ${pe:-unbound}"
+    [ -z "$why" ] && case_line "$cn" PASS "$ev (r7a-server.log)" || case_line "$cn" FAIL "$why :: $ev (r7a-server.log)"
+    # the already-bound pod: evicted (deletionTimestamp) then still present for 60 s
+    for _ in $(seq 1 120); do dts=$(r7_tkc "$d" get pod -n default r7a-bound -o jsonpath='{.metadata.deletionTimestamp}' 2>/dev/null); [ -n "$dts" ] && break; sleep 1; done
+    if [ -z "$dts" ]; then
+      case_line "${cn2}_info" INFO "NOT_COVERED: r7a-bound not evicted within 120 s (taints: ${tn% }; phase $(r7_tkc "$d" get pod -n default r7a-bound -o jsonpath='{.status.phase}' 2>/dev/null))"
+    else
+      for _ in $(seq 1 60); do r7_tkc "$d" get pod -n default r7a-bound >/dev/null 2>&1 || { gone="gone after $(date -u +%T)"; break; }; sleep 1; done
+      ev2="deletionTimestamp $dts; $(r7_tkc "$d" get pod -n default r7a-bound -o jsonpath='phase {.status.phase} grace {.metadata.deletionGracePeriodSeconds}' 2>/dev/null)"
+      [ -z "$gone" ] && case_line "$cn2" PASS "evicted and still Terminating 60 s later: $ev2" || case_line "$cn2" FAIL "force-deleted while withheld: $gone; $ev2"
+    fi
+    touch "$d/hb.stop"; wait "$hbp" 2>/dev/null
+    r6_ts_stop "$d"; cp "$d/out" "$O/r7a-server.log" 2>/dev/null; rm -rf "${d:?}"
+  }
+
+  r7_b() {
+    local cn=adopt_r7_degraded_boot_failed_cni_cleanup_ready d=/var/tmp/rk-r7b n=rkx-r7b why="" put f deg="" fl="" rz lz alive
+    local badkey=/registry/clusterroles/rkr7-corrupt-rbac badhex
+    badhex=ffffffff00$(printf 'corrupt-protobuf' | od -An -tx1 | tr -d ' \n')
+    if [ ! -x "$B/rk_offline_put" ]; then case_line "${cn}_info" INFO "NOT_COVERED: harness tool rk_offline_put not built for this side"; return; fi
+    rm -rf "${d:?}"; mkdir -m 0700 "$d"
+    if ! r6_ts_start "$d" 16448 --disable-agent; then
+      case_line "$cn" FAIL "setup: boot 1 not ready: $(tail -c 300 "$d/out" | tr '\n' ' ')"; r6_ts_stop "$d"; cp "$d/out" "$O/r7b-server.log"; rm -rf "${d:?}"; return; fi
+    [ "$(r7_mknode "$d" "$n" 10.244.210.0/24 10.244.211.0/24)" = ok ] || why+=" setup: the API refused the inconsistent Node $n;"
+    r6_ts_stop "$d"
+    put=$("$B/rk_offline_put" "$d/data" "$badkey" "$badhex" 2>&1 | tail -1 | cut -c1-200)
+    f="$d/data/cni/net.d/10-rustkube.conflist"; mkdir -p "${f%/*}"
+    printf '{"cniVersion": "1.0.0", "name": "rustkube", "rustkubeManagedBy": "rustkube-server-single/default-cni", "plugins": [{"type": "ptp", "ipam": {"type": "host-local", "ranges": [[{"subnet": "10.244.210.0/24"}]]}}]}\n' >"$f"
+    chattr +i "$f" 2>/dev/null || why+=" venue: chattr +i failed on $f;"
+    : >"$d/out"
+    "$B/rustkube" server --data-dir "$d/data" --bind-addr 127.0.0.1:16448 --fake-runtime --no-proxy --no-local-csi --kubelet-port 10448 \
+      --pod-network-backend host-gw --node-name "$n" >>"$d/out" 2>&1 & echo $! >"$d/pid"
+    for _ in $(seq 1 120); do grep -q DEGRADED "$d/out" && deg=yes && break; kill -0 "$(cat "$d/pid")" 2>/dev/null || break; sleep 1; done
+    for _ in $(seq 1 60); do fl=$(grep -m1 -E 'pod_cidr_claim_failed|local_pod_cidr_inconsistent' "$d/out" | cut -c1-300); [[ "$fl" == *pod_cidr_claim_failed* ]] && break; sleep 1; done
+    sleep 20
+    kill -0 "$(cat "$d/pid")" 2>/dev/null && alive=yes || alive=no
+    rz=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 5 https://127.0.0.1:16448/readyz || true)
+    lz=$(curl -sk -o /dev/null -w '%{http_code}' --max-time 5 https://127.0.0.1:16448/livez || true)
+    [ -f "$f" ] && fp=present || fp=absent
+    [ "$deg" = yes ] || why+=" no DEGRADED banner;"
+    [ "$alive" = yes ] || why+=" server exited ($(tail -c 300 "$d/out" | tr '\n' ' '));"
+    [[ "$fl" == *pod_cidr_claim_failed* ]] || why+=" no pod_cidr_claim_failed line (first claim line: ${fl:-none});"
+    [ "$fp" = present ] || why+=" the immutable conflist is gone;"
+    [ "$rz" = 200 ] || why+=" /readyz $rz, want 200;"
+    local ev="planted: $put; DEGRADED=${deg:-no}; alive=$alive; /readyz $rz /livez $lz; conflist $fp; log: ${fl:-none}"
+    [ -z "$why" ] && case_line "$cn" PASS "$ev (r7b-server.log)" || case_line "$cn" FAIL "$why :: $ev (r7b-server.log)"
+    chattr -i "$f" 2>/dev/null; r6_ts_stop "$d"; cp "$d/out" "$O/r7b-server.log" 2>/dev/null; rm -rf "${d:?}"
+  }
+
+  r7_c() {
+    local cn=adopt_r7_foreign_slash25_no_peer_route n=rkx-r7c c24 half mk why="" m rt0="" rt1="" rt2="" r
+    c24=$(rk_any get node rkn2 -o jsonpath='{.spec.podCIDRs}' | python3 -I -c 'import ipaddress, json, sys
+print(next((c for c in json.load(sys.stdin) if ipaddress.ip_network(c, strict=False).version == 4), ""))' 2>/dev/null)
+    [ -n "$c24" ] || { case_line "$cn" FAIL "setup: rkn2 has no IPv4 pod CIDR"; return; }
+    half=$(python3 -I -c 'import ipaddress, sys; print(next(ipaddress.ip_network(sys.argv[1], strict=False).subnets(new_prefix=25)))' "$c24")
+    r7_routes() { local m; for m in rkn1 rkn3; do echo "== $m"; in_node "$m" 'ip route show proto 82' 2>/dev/null; done; }
+    r7_judge() { python3 -I - "$1" "$c24" <<'PY'
+import ipaddress, sys
+rkn2 = ipaddress.ip_network(sys.argv[2], strict=False)
+why, host, ctl = [], None, {}
+for line in open(sys.argv[1]):
+    f = line.split()
+    if not f:
+        continue
+    if f[0] == "==":
+        host = f[1]; ctl.setdefault(host, False); continue
+    try:
+        dst = ipaddress.ip_network(f[0], strict=False)
+    except ValueError:
+        continue
+    via = f[f.index("via") + 1] if "via" in f else "direct"
+    if dst.version == 4 and dst.overlaps(rkn2):
+        if via == "10.77.0.12" and dst == rkn2:
+            ctl[host] = True
+        elif via != "10.77.0.12":
+            why.append(f"{host}: {f[0]} via {via}")
+why += [f"{h}: no {rkn2} via 10.77.0.12 (positive control)" for h, ok in sorted(ctl.items()) if not ok]
+print("; ".join(why))
+PY
+    }
+    r7_routes >"$O/r7c-routes-0.txt"; r=$(r7_judge "$O/r7c-routes-0.txt"); [ -n "$r" ] && why+=" before: $r;"
+    mk=$(r6_mk "$n" "podCIDRs: [\"fd00:10:247::/64\", \"$half\"]")
+    if [ "$mk" = ok ]; then
+      rk_any patch node "$n" --subresource=status --type=merge -p '{"status":{"addresses":[{"type":"InternalIP","address":"10.77.0.99"},{"type":"Hostname","address":"rkx-r7c"}]}}' >/dev/null \
+        || why+=" setup: could not set InternalIP 10.77.0.99 on $n;"
+      sleep 25; r7_routes >"$O/r7c-routes-1.txt"; r=$(r7_judge "$O/r7c-routes-1.txt"); [ -n "$r" ] && why+=" with $n: $r;"
+      grep -q '10\.77\.0\.99' "$O/r7c-routes-1.txt" && why+=" a proto-82 route via 10.77.0.99 exists;"
+    fi
+    rk_any delete node "$n" --wait=false >/dev/null; sleep 10
+    r7_routes >"$O/r7c-routes-2.txt"; r=$(r7_judge "$O/r7c-routes-2.txt"); [ -n "$r" ] && why+=" after delete: $r;"
+    local ev="rkn2 $c24; $n podCIDRs [fd00:10:247::/64, $half] InternalIP 10.77.0.99: ${mk}; proto-82 routes on rkn1/rkn3 before/with/after (r7c-routes-{0,1,2}.txt)"
+    [ -z "$why" ] && case_line "$cn" PASS "$ev; only $c24 via 10.77.0.12 covers rkn2's block" || case_line "$cn" FAIL "$why :: $ev"
+  }
+
+  r7_a; r7_b; r7_c
   until_true 120 all_running "$RK_KC" || true
 fi
 
