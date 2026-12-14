@@ -47,7 +47,7 @@ fn run_step(layout: &Layout, st: &Step) -> Result<(), String> {
         Step::StopUnit(u) => systemctl(&["stop", u]),
         Step::DisableUnit(u) => systemctl(&["disable", "--quiet", u]),
         Step::DaemonReload => systemctl(&["daemon-reload"]),
-        Step::StopProcesses { exe, .. } => stop_processes(exe, &layout.cgroup_parents),
+        Step::StopProcesses { exe, .. } => stop_processes(exe, &layout.spared_cgroups()),
         Step::KillCgroup(cg) => kill_cgroup(cg),
         Step::CniDel(a) => cni_del(a),
         Step::DeleteHostportRules(h) => delete_hostport(h),

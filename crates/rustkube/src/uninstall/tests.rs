@@ -602,7 +602,18 @@ fn args_and_json_shapes() {
     let p = plan(&layout, &scan, Options::default());
     let mut out = Vec::new();
     let mut err = Vec::new();
-    let code = report(&mut out, &mut err, true, true, &p, None, &[], &[], &[]);
+    let code = report(
+        &mut out,
+        &mut err,
+        true,
+        true,
+        Role::All,
+        &p,
+        None,
+        &[],
+        &[],
+        &[],
+    );
     assert_eq!(code, 0);
     let s = String::from_utf8(out).unwrap();
     assert!(
@@ -619,6 +630,7 @@ fn args_and_json_shapes() {
             &mut err,
             true,
             false,
+            Role::All,
             &p,
             Some(&results),
             &[],
@@ -634,6 +646,7 @@ fn args_and_json_shapes() {
             &mut err,
             false,
             false,
+            Role::All,
             &p,
             None,
             &[Step::RemoveFile(pb("/x"))],
@@ -883,6 +896,7 @@ fn overlay_residue_is_reported_in_text_and_json() {
             &mut err,
             false,
             true,
+            Role::All,
             &p,
             None,
             &[],
@@ -897,7 +911,18 @@ fn overlay_residue_is_reported_in_text_and_json() {
         "{text}"
     );
     let mut out = Vec::new();
-    report(&mut out, &mut err, true, true, &p, None, &[], &residue, &[]);
+    report(
+        &mut out,
+        &mut err,
+        true,
+        true,
+        Role::All,
+        &p,
+        None,
+        &[],
+        &residue,
+        &[],
+    );
     let json = String::from_utf8(out).unwrap();
     assert!(
         json.contains("\"residue\":[\"policy rule pref 82"),
@@ -913,6 +938,7 @@ fn overlay_residue_is_reported_in_text_and_json() {
             &mut err,
             false,
             false,
+            Role::All,
             &p,
             Some(&results),
             &[],
@@ -926,4 +952,274 @@ fn overlay_residue_is_reported_in_text_and_json() {
         e.contains("not removed (not proven RustKube's): policy rule"),
         "{e}"
     );
+}
+
+/// F-324: an HA voter (`disable-agent: true`) and an agent on one host,
+/// pods running on the agent's node.
+fn voter_and_agent_host(unit_dir: &Path) -> (Layout, Scan) {
+    let mut layout = Layout::defaults();
+    layout.unit_dir = unit_dir.to_path_buf();
+    let cid = "cd".repeat(32);
+    let scan = Scan {
+        unit_files: service::ALL_UNITS.iter().map(|u| (*u).to_owned()).collect(),
+        active_units: service::ALL_UNITS.iter().map(|u| (*u).to_owned()).collect(),
+        mounts: vec![
+            pb("/run/rustkube-agent/netns/sb1"),
+            pb("/var/lib/rustkube-agent/kubelet/pods/u1/volumes/kubernetes.io~empty-dir/t"),
+        ],
+        cgroups: vec![
+            pb("/sys/fs/cgroup/rustkube-agent"),
+            pb("/sys/fs/cgroup/rustkube-agent/pod-u1"),
+        ],
+        cni: vec![CniAttachment {
+            state_dir: pb("/var/lib/rustkube-agent/cni"),
+            network: "rustkube".to_owned(),
+            container_id: cid,
+            ifname: "eth0".to_owned(),
+            host_ifaces: vec!["veth0000aaaa".to_owned()],
+        }],
+        links: vec!["lo".to_owned(), "veth0000aaaa".to_owned()],
+        nft_tables: vec![("inet".to_owned(), "rustkube_proxy".to_owned())],
+        existing: vec![
+            pb("/usr/local/bin/rustkube"),
+            pb("/etc/rustkube"),
+            pb("/var/lib/rustkube"),
+            pb("/var/lib/rustkube-agent"),
+            pb("/run/rustkube"),
+            pb("/run/rustkube-agent"),
+            pb("/sys/fs/bpf/rustkube-proxy"),
+        ],
+        aliases: vec![pb("/usr/local/bin/rustkube-uninstall.sh")],
+        data_dirs_with_state: vec![pb("/var/lib/rustkube"), pb("/var/lib/rustkube-agent")],
+        etc_children: vec![
+            pb("/etc/rustkube/agent"),
+            pb("/etc/rustkube/bootstrap-tokens"),
+            pb("/etc/rustkube/config.yaml"),
+            pb("/etc/rustkube/rustkube.env"),
+        ],
+        ..Scan::default()
+    };
+    (layout, scan)
+}
+
+fn has_line(r: &[String], line: &str) -> bool {
+    r.iter().any(|l| l == line)
+}
+
+#[test]
+fn two_roles_need_an_explicit_role() {
+    let both = InstalledRoles {
+        server: true,
+        agent: true,
+    };
+    let e = choose_role(None, both).unwrap_err();
+    assert!(
+        e.contains("--role server") && e.contains("--role agent"),
+        "{e}"
+    );
+    assert_eq!(choose_role(Some(Role::Agent), both), Ok(Role::Agent));
+    for one in [
+        InstalledRoles {
+            server: true,
+            agent: false,
+        },
+        InstalledRoles {
+            server: false,
+            agent: true,
+        },
+        InstalledRoles::default(),
+    ] {
+        assert_eq!(choose_role(None, one), Ok(Role::All));
+    }
+    assert_eq!(Role::parse("agent"), Ok(Role::Agent));
+    assert!(Role::parse("both").is_err());
+    let a = parse(&["--role=server".to_owned(), "--dry-run".to_owned()])
+        .unwrap()
+        .unwrap();
+    assert_eq!(a.role, Some(Role::Server));
+    assert!(parse(&["--role".to_owned(), "x".to_owned()]).is_err());
+}
+
+#[test]
+fn removing_the_agent_keeps_everything_of_the_voter() {
+    let (mut layout, scan) = voter_and_agent_host(Path::new("/etc/systemd/system"));
+    layout.scope(Role::Agent, true, false);
+    assert!(
+        layout
+            .keep_cgroups
+            .contains(&pb("/sys/fs/cgroup/system.slice/rustkube.service")),
+        "{layout:?}"
+    );
+    let r = rendered(&plan(&layout, &scan, Options::default()));
+    for want in [
+        "stop-unit rustkube-agent.service",
+        "stop-unit rustkube-agent-rt.service",
+        "kill-cgroup /sys/fs/cgroup/rustkube-agent",
+        "unmount /run/rustkube-agent/netns/sb1",
+        "delete-link veth0000aaaa",
+        "delete-nft-table inet rustkube_proxy",
+        "remove-tree /run/rustkube-agent",
+        "remove-tree /var/lib/rustkube-agent",
+        "remove-file /etc/systemd/system/rustkube-agent.service",
+        "remove-file /etc/systemd/system/rustkube-agent-rt.service",
+    ] {
+        assert!(has_line(&r, want), "missing {want:?} in\n{}", r.join("\n"));
+    }
+    // The agent's node network goes (the voter runs no node) ...
+    assert!(r.iter().any(|l| l.starts_with("cni-del ")), "{r:?}");
+    // ... and nothing of the voter.
+    for l in &r {
+        assert!(!l.contains("rustkube.service"), "{l}");
+        assert_ne!(l, "remove-tree /var/lib/rustkube");
+        assert_ne!(l, "remove-tree /run/rustkube");
+        assert_ne!(l, "remove-tree /etc/rustkube");
+        assert_ne!(l, "kill-cgroup /sys/fs/cgroup/rustkube");
+        assert!(!l.starts_with("remove-file /usr/local/bin/"), "{l}");
+    }
+}
+
+#[test]
+fn removing_the_voter_keeps_everything_of_the_agent() {
+    let (mut layout, scan) = voter_and_agent_host(Path::new("/etc/systemd/system"));
+    layout.scope(Role::Server, true, false);
+    let p = plan(&layout, &scan, Options::default());
+    let r = rendered(&p);
+    for want in [
+        "stop-unit rustkube.service",
+        "remove-tree /run/rustkube",
+        "remove-tree /var/lib/rustkube",
+        "remove-tree /etc/rustkube/config.yaml",
+        "remove-tree /etc/rustkube/rustkube.env",
+        "remove-tree /etc/rustkube/bootstrap-tokens",
+        "remove-file /etc/systemd/system/rustkube.service",
+    ] {
+        assert!(has_line(&r, want), "missing {want:?} in\n{}", r.join("\n"));
+    }
+    for l in &r {
+        assert!(!l.contains("rustkube-agent"), "{l}");
+        assert!(!l.contains("/etc/rustkube/agent"), "{l}");
+        assert_ne!(l, "remove-tree /etc/rustkube");
+        assert!(!l.starts_with("cni-del "), "{l}");
+        assert!(!l.starts_with("delete-link "), "{l}");
+        assert!(!l.starts_with("delete-nft-table "), "{l}");
+        assert!(!l.contains("/sys/fs/bpf/rustkube-proxy"), "{l}");
+        assert!(!l.starts_with("remove-file /usr/local/bin/"), "{l}");
+    }
+    let kept: Vec<&str> = p.kept.iter().map(|k| k.what.as_str()).collect();
+    assert!(kept.contains(&"/usr/local/bin/rustkube"), "{kept:?}");
+    assert!(
+        kept.iter().any(|k| k.starts_with("node network")),
+        "{kept:?}"
+    );
+    // The agent's processes and pods are never signalled.
+    let spared = layout.spared_cgroups();
+    for cg in [
+        "/sys/fs/cgroup/rustkube-agent",
+        "/sys/fs/cgroup/system.slice/rustkube-agent.service",
+        "/sys/fs/cgroup/system.slice/rustkube-agent-rt.service",
+    ] {
+        assert!(spared.contains(&pb(cg)), "{spared:?}");
+    }
+}
+
+/// Install, uninstall one role, reinstall it, in both orders: the other
+/// role's unit files survive every step and the reinstall is allowed.
+#[test]
+fn install_uninstall_reinstall_in_both_orders() {
+    let tmp = tempfile::tempdir().unwrap();
+    let units = tmp.path();
+    let bin = Path::new(service::DEFAULT_BIN);
+    let join = service::AgentJoin {
+        server: "https://10.0.0.5:6443".to_owned(),
+        ca_cert: pb("/root/ca.crt"),
+        token_file: pb(service::JOIN_TOKEN_FILE),
+        node_name: "worker-1".to_owned(),
+        data_dir: pb(service::AGENT_DATA_DIR),
+    };
+    let install = |mode: &service::Mode| {
+        let other = match mode {
+            service::Mode::Server => service::AGENT_UNIT,
+            service::Mode::Agent(_) => service::SERVER_UNIT,
+        };
+        if units.join(other).exists() {
+            // A voter: config.yaml says `disable-agent: true`.
+            service::may_coexist(mode, other, Some(true)).unwrap();
+            assert!(service::may_coexist(mode, other, Some(false)).is_err());
+        }
+        for (name, text) in service::render(mode, bin, false).unwrap() {
+            std::fs::write(units.join(name), text).unwrap();
+        }
+    };
+    let uninstall = |role: Role| {
+        let installed = InstalledRoles::of(units);
+        assert!(installed.server && installed.agent);
+        assert!(choose_role(None, installed).is_err());
+        let mut layout = Layout::defaults();
+        layout.unit_dir = units.to_path_buf();
+        layout.scope(role, installed.other_than(role), false);
+        let scan = Scan {
+            unit_files: service::ALL_UNITS
+                .iter()
+                .filter(|u| units.join(u).exists())
+                .map(|u| (*u).to_owned())
+                .collect(),
+            ..Scan::default()
+        };
+        for step in plan(&layout, &scan, Options::default()).steps {
+            if let Step::RemoveFile(f) = step {
+                assert!(f.starts_with(units), "{}", f.display());
+                std::fs::remove_file(f).unwrap();
+            }
+        }
+    };
+    let agent = service::Mode::Agent(join);
+    for (first, second, role) in [
+        (&service::Mode::Server, &agent, Role::Agent),
+        (&agent, &service::Mode::Server, Role::Server),
+    ] {
+        install(first);
+        install(second);
+        uninstall(role);
+        let left = InstalledRoles::of(units);
+        match role {
+            Role::Agent => assert_eq!(
+                left,
+                InstalledRoles {
+                    server: true,
+                    agent: false
+                }
+            ),
+            _ => assert_eq!(
+                left,
+                InstalledRoles {
+                    server: false,
+                    agent: true
+                }
+            ),
+        }
+        install(second);
+        assert_eq!(
+            InstalledRoles::of(units),
+            InstalledRoles {
+                server: true,
+                agent: true
+            }
+        );
+        uninstall(if role == Role::Agent {
+            Role::Server
+        } else {
+            Role::Agent
+        });
+        uninstall_all(units);
+    }
+}
+
+/// Removes whatever is left (a plain `rustkube uninstall` on one role).
+fn uninstall_all(units: &Path) {
+    let installed = InstalledRoles::of(units);
+    assert_eq!(choose_role(None, installed), Ok(Role::All));
+    for u in service::ALL_UNITS {
+        drop(std::fs::remove_file(units.join(u)));
+    }
+    assert_eq!(InstalledRoles::of(units), InstalledRoles::default());
 }
