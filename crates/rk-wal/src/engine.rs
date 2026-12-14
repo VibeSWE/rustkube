@@ -599,7 +599,8 @@ impl<S: BlockStore> WalEngine<S> {
     ///   `seq >= next_seq` ([`decode_successor`]) follows the in-flight extent: the credible
     ///   stop frame's own extent, or one frame cap when the stop has no credible header
     ///   (missing, a previous life's, or inconsistent: audit RC16FA-01-R3-3), since bytes
-    ///   inside the last attempted write are never taken as a successor.
+    ///   inside the last attempted write are never taken as a successor; nor is a frame an
+    ///   intact older-epoch frame encloses ([`Self::enclosed_by_older`], audit R4-A2).
     fn scan_tail(
         &mut self,
         h: &SegmentHeader,
@@ -769,6 +770,14 @@ impl<S: BlockStore> WalEngine<S> {
                     let bytes = win.view(self.buf.as_slice(), off, flen);
                     proven = decode_successor(bytes, h.epoch, at.next_seq);
                 }
+                if proven.is_some() && !strict {
+                    // The provenance check reads through the same buffer.
+                    let enclosed = self.enclosed_by_older(h, at, off)?;
+                    win = Window::default();
+                    if enclosed {
+                        proven = None;
+                    }
+                }
                 match proven {
                     Some(fh) => {
                         let last = fh
@@ -785,6 +794,43 @@ impl<S: BlockStore> WalEngine<S> {
             off = off.saturating_add(step);
         }
         Ok(last_hidden)
+    }
+
+    /// Legacy provenance (audit RC16FA-01-R4-A2): `true` when an intact frame of an **older**
+    /// epoch than `h` starts at a block between the stop `at.end_offset` and `x` and extends
+    /// past `x`, so the apparent successor at `x` is bytes of that frame's payload (old user
+    /// data a recycled rc16 slot never cleared), not a later write. Frames before the stop lie
+    /// inside the recovered chain's own frames, so they are never taken as the enclosing one.
+    /// Legacy open only, and only for a CRC-valid successor candidate: at most one frame cap of
+    /// blocks is read, forward.
+    fn enclosed_by_older(&mut self, h: &SegmentHeader, at: &SegmentInfo, x: u64) -> Result<bool> {
+        let seg_len = self.geo.segment_len;
+        let reach = max_frame_len(seg_len);
+        let lo = at.end_offset.max(x.saturating_sub(reach));
+        let mut win = Window::default();
+        let mut y = lo;
+        while y < x {
+            self.fill(&mut win, at.slot, y, BLOCK)?;
+            let block = win.view(self.buf.as_slice(), y, BLOCK);
+            let encloses = peek_frame_header(block).filter(|fh| {
+                let end = y.saturating_add(u64::from(fh.frame_len));
+                fh.epoch < h.epoch && end > x && end <= seg_len
+            });
+            if let Some(fh) = encloses {
+                let flen = usize::try_from(fh.frame_len).unwrap_or(usize::MAX);
+                if flen > self.buf.len() {
+                    self.buf.ensure(flen)?;
+                }
+                let mut whole = Window::default();
+                self.fill(&mut whole, at.slot, y, flen)?;
+                if crc_valid_frame(whole.view(self.buf.as_slice(), y, flen)).is_some() {
+                    return Ok(true);
+                }
+                win = Window::default();
+            }
+            y = y.saturating_add(BLOCK_U64);
+        }
+        Ok(false)
     }
 
     /// Streams every independently readable record of orphan segment `h` to `f` without
