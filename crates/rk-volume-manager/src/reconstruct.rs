@@ -380,7 +380,12 @@ impl Ctx<'_> {
                 // rc17 audit2 RC16FC-05-I: a live `pending` journal that
                 // predates `rkOwnershipOwed` is ambiguous (see
                 // [`ActualPodMount::legacy`]).
-                let legacy = j.state == JournalState::Pending && mounted && !j.ownership_owed;
+                // A re-setup's `pending` journal of a publication that
+                // completed before (rc17 audit2 r8 S2) is never legacy.
+                let legacy = j.state == JournalState::Pending
+                    && mounted
+                    && !j.ownership_owed
+                    && !j.ever_completed;
                 // A live target reconstruction trusts: its root is recorded
                 // for the republish's observation and later handoffs.
                 let root = (recovered || legacy)
@@ -450,6 +455,7 @@ impl Ctx<'_> {
                         root,
                         lost: false,
                         refreshing: false,
+                        completed_once: j.completed_once(),
                     },
                 );
                 // Only a driver-confirmed publication attributes the live
@@ -511,6 +517,7 @@ impl Ctx<'_> {
                 root: None,
                 lost: false,
                 refreshing: false,
+                completed_once: false,
             },
         );
         self.report.builtin += 1;
