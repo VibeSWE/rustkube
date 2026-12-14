@@ -46,6 +46,7 @@
 pub mod cel;
 pub mod compile;
 pub mod conversion;
+pub mod gojson;
 pub mod registry;
 pub mod reserved;
 pub mod semantic;
