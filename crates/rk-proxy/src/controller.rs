@@ -1092,7 +1092,11 @@ async fn reconcile_once(ctx: &mut SyncLoopContext) -> Result<(), ProxyError> {
         .as_ref()
         .is_some_and(HealthCheckServerManager::needs_retry);
 
-    if delta.is_empty() && !applier_needs_work {
+    // RC16FC-07-R9: a UDP EndpointSlice change with no dataplane change (a
+    // readiness flip, a new resourceVersion) still reaches the applier: it is
+    // upstream's UDP conntrack cleanup trigger (`UdpSliceDigest`).
+    let udp_slices_changed = ctx.current.udp_slices != target.udp_slices;
+    if delta.is_empty() && !applier_needs_work && !udp_slices_changed {
         if health_needs_retry {
             if let Some(mgr) = ctx.health_mgr.as_mut() {
                 if let Err(err) = mgr.sync_from_state(&target).await {

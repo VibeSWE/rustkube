@@ -257,59 +257,74 @@ pub struct CtEntry {
     pub id: Option<u32>,
 }
 
-/// Which UDP conntrack entries are stale: upstream
-/// `pkg/proxy/conntrack/cleanup.go` `CleanStaleEntries` (Kubernetes v1.37.3),
-/// rebuilt from the current Services and their serving endpoints at every
-/// reconcile (nothing is carried over from earlier states).
+/// Which UDP conntrack entries are stale: a port of upstream kube-proxy's
+/// stateless `CleanStaleEntries` (Kubernetes v1.37.3
+/// `pkg/proxy/conntrack/cleanup.go`), rebuilt from the committed Services
+/// and their serving endpoints ([`Self::for_state`]) at every cleanup.
+/// Nothing is carried over from earlier states, so a restart, a crash or a
+/// retry needs no memory of what came before.
 ///
 /// * Every UDP `ip:port` frontend (`ClusterIP`, LoadBalancer VIP, external IP;
-///   upstream cleanup.go:101-111) maps to the serving endpoints of the Service
-///   that owns it (upstream `IsServing()`, cleanup.go:83-86: traffic policy,
-///   topology and termination are ignored, so a Service change never breaks an
-///   existing flow). A Service without serving endpoints maps to the empty set:
+///   cleanup.go:99-111) maps to the serving endpoints of its Service
+///   (`IsServing()`, cleanup.go:73-87): traffic policy, topology and
+///   termination are ignored, so a Service change never breaks an existing
+///   flow. A Service without serving endpoints maps to the empty set, and
 ///   every flow to its frontends is stale (cleanup.go:89-97).
 /// * Its NodePort maps to the same set, only when that set is not empty
-///   (cleanup.go:112-122), matched on the destination port alone.
+///   (cleanup.go:112-122), and is matched on the destination port alone (any
+///   destination address).
 /// * An entry is stale when its original destination is an `ip:port` frontend
-///   whose set lacks the entry's reply source, **or else** when its original
-///   destination port is a NodePort whose set lacks it (cleanup.go:139-156,
-///   including the fall-through from a frontend that does contain it, R4-2).
-///   Deliberately narrower than upstream for a `ClusterIP` frontend
-///   ([`Self::add_cluster_ip_frontend`]): its verdict is final, so a flow to a
-///   `ClusterIP` on a port that equals another Service's NodePort number keeps
-///   its serving backend (verifier `udp_overlap_clusterip_kept`). A `ClusterIP`
-///   is never a node address, so no NodePort could have translated a flow to
-///   it; an external or LoadBalancer IP can be one and still falls through.
-///   The live reconcile needs no local address view for this.
-/// * `rustkube uninstall` also gives [`Self::set_node_port_destinations`] the
-///   host's local prefixes, so a NodePort there judges only flows to one of
-///   them (RC16FC-07-R5-3: another system's DNAT to a remote address on the
-///   same port survives; upstream's note at cleanup.go:113-117 wants this).
+///   whose set lacks the entry's reply source (cleanup.go:139-147). Otherwise
+///   it is stale when its original destination port is a NodePort whose set
+///   lacks the reply source (cleanup.go:149-156). That includes the
+///   fall-through from a frontend whose set does contain it: cleanup.go:143-147
+///   has no `continue` for a kept entry.
+/// * Untranslated entries (reply source = original destination) are judged
+///   the same way. One to a frontend is deleted unless the frontend lists
+///   itself as a backend (cleanup.go:290-316 of the upstream test).
 ///
-/// One `ip:port` (or NodePort) claimed by several Services keeps the set of the
-/// Service the dataplane dispatches it to (`ProxyState` `dispatch_v4/v6`, built
-/// first-claimant-wins by `rk-proxy-model`); upstream overwrites in Go map order
-/// (cleanup.go:103-121), so the owner is unspecified there.
+/// One narrowing of upstream, accepted by the coordinator: an entry whose
+/// original destination is EXACTLY some UDP Service's `ClusterIP:port` and
+/// that the `ip:port` check kept is never matched against a NodePort
+/// ([`Self::add_cluster_ip_frontend`]; verifier `udp_overlap_clusterip_kept`).
+/// Upstream (cleanup.go:143-156) deletes such a live session whenever its
+/// port number equals another UDP Service's NodePort and its backend is not
+/// one of that Service's endpoints, on every cleanup, and the next packet
+/// may pick another backend. A `ClusterIP` is never a node address, so no
+/// NodePort translation could have produced that entry. Every other entry,
+/// a flow to an external or LoadBalancer IP or a node address on that port
+/// included, follows upstream unchanged. This deletes strictly less than
+/// upstream, and spares only live, correctly routed flows.
 ///
-/// R5-7, the upstream limit kept: only CURRENT frontends are judged. A Service
+/// Several Services claiming one `ip:port` (or one UDP NodePort with serving
+/// endpoints): upstream overwrites in Go map order (cleanup.go:67,103-121), so
+/// its winner is random. Here the Service the dataplane dispatches the key to
+/// wins (`ProxyState` `dispatch_v4/v6`, first claimant in `rk-proxy-model`),
+/// else the first claimant in `ServicePortId` order: one of upstream's
+/// possible outcomes, deterministically.
+///
+/// The upstream limit is kept: only CURRENT frontends are judged. A Service
 /// deleted while no proxy ran, or a NodePort whose Service has no serving
 /// endpoints, has no entry, so a sustained flow to it survives a restart, as
-/// with upstream (cleanup.go:67-123); a host reboot clears it.
+/// with upstream (cleanup.go:67-123). A host reboot clears it.
 ///
-/// [`Self::retire_node_port`] adds a NodePort with no serving set that matches
-/// only translated flows to a NodePort destination (`rustkube uninstall`:
-/// nothing serves it afterwards).
+/// `rustkube uninstall` (RC16FC-07-R4-5, unchanged) builds its own filter
+/// from the kept table: [`Self::retire_node_port`] adds a NodePort with no
+/// serving set that matches only translated flows, and
+/// [`Self::set_node_port_destinations`] limits NodePorts to the host's local
+/// prefixes (RC16FC-07-R5-3).
 ///
 /// RC16FC-07 rollback note: an entry with a NULL NAT binding (`orig` dst = a
 /// frontend, `reply` src = that frontend: made by a packet sent while no proxy
 /// table translated it, e.g. right after `rustkube uninstall`) is stale for
-/// every frontend that has the frontend as no backend, so this reconcile (and
-/// upstream kube-proxy's) deletes it on the next sweep; an older release that
+/// every frontend that has the frontend as no backend, so this cleanup (and
+/// upstream kube-proxy's) deletes it on the next run; an older release that
 /// only evicts removed backends never does (see `rustkube uninstall`).
 #[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct UdpStaleFilter {
     ip_frontends: BTreeMap<(IpAddr, u16), BTreeSet<(IpAddr, u16)>>,
-    /// The `ip_frontends` keys that are `ClusterIP`s (a final verdict).
+    /// Every UDP Service's `ClusterIP:port`, whoever owns the key: a kept
+    /// entry to one is never matched against a NodePort.
     cluster_ip_frontends: BTreeSet<(IpAddr, u16)>,
     /// Keyed `(is_ipv6, node_port)`.
     node_ports: BTreeMap<(bool, u16), BTreeSet<(IpAddr, u16)>>,
@@ -336,18 +351,16 @@ impl UdpStaleFilter {
         }
     }
 
-    /// [`Self::add_ip_frontend`] for a Service's `ClusterIP`: when this call
-    /// claims `ip:port`, a flow to it is judged by this frontend alone (see
-    /// [`UdpStaleFilter`]).
+    /// [`Self::add_ip_frontend`] for a Service's `ClusterIP`. Whichever
+    /// Service claims `ip:port`, an entry to it that the `ip:port` check keeps
+    /// is never matched against a NodePort (see [`UdpStaleFilter`]).
     pub fn add_cluster_ip_frontend(
         &mut self,
         ip: IpAddr,
         port: u16,
         serving: impl IntoIterator<Item = (IpAddr, u16)>,
     ) {
-        if !self.ip_frontends.contains_key(&(ip, port)) {
-            self.cluster_ip_frontends.insert((ip, port));
-        }
+        self.cluster_ip_frontends.insert((ip, port));
         self.add_ip_frontend(ip, port, serving);
     }
 
