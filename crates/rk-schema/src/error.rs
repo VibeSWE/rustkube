@@ -331,6 +331,11 @@ impl ErrorList {
         self.errors.iter()
     }
 
+    /// Iterates mutably over collected validation errors.
+    pub(crate) fn iter_mut(&mut self) -> std::slice::IterMut<'_, ValidationError> {
+        self.errors.iter_mut()
+    }
+
     /// Appends a validation error.
     pub fn push(&mut self, err: ValidationError) {
         self.errors.push(err);
