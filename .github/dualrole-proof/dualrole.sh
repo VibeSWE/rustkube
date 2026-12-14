@@ -136,10 +136,13 @@ set_cfg() { restore_cfg; sed -i "s#^$1: .*#$1: $2#" "$R/etc/rustkube/config.yaml
 # Every probe prints "rc=N units=N etc=yes|no why=TAG": a refusal only counts when it happens BEFORE anything is written
 # (no unit file, no /etc/rustkube/agent) AND names the reason (why=overlap / why=hostgw), never a usage error (why=usage:
 # rc16 has no --server/--data-dir at all, which is not the overlap check the case is about).
-why_of() { echo 'if grep -Eqi "unexpected argument|unrecognized|usage:" /tmp/rk-try.out; then w=usage
+why_of() { # a parse error is "usage"; a named refusal followed by the usage text is classified by its reason (r3 run
+  # 49236342383: "--data-dir /var/lib/rustkube is the server's data dir: give the agent its own" + usage was mis-tagged usage)
+  echo 'if grep -Eqi "unexpected argument|unrecognized" /tmp/rk-try.out; then w=usage
     elif grep -qi "host-gw" /tmp/rk-try.out; then w=hostgw
     elif grep -Eqi "default layout|fixed layout|layout|drop-in|symlink|bind|mount|runtime.socket|raft-tls|token.file|systemctl stop|stop " /tmp/rk-try.out; then w=layout
     elif grep -Eqi "data.dir|overlap|nested|inside|alias|same (dir|root|path)|already (used|in use)" /tmp/rk-try.out; then w=overlap
+    elif grep -qi "usage:" /tmp/rk-try.out; then w=usage
     elif [ "$rc" = 0 ]; then w=none; else w=other; fi'; }
 ag_try() { # <data-dir|-> [extra flags] [prep shell] [token flag]: agent install into a scratch unit dir, never started.
   # The agent env (explicit host-gw) is pre-created; "etc=no" = nothing but that unchanged agent.env under /etc/rustkube/agent.
@@ -165,9 +168,11 @@ refused_any "$cu" && case_line dual_custom_root_refused PASS "/srv/rk-agent-cust
 set_cfg data-dir /var/lib/rustkube-agent; echo "== default taken" >>"$O/datadir-tries.txt"; dt=$(ag_try -); restore_cfg; on 'rm -rf /etc/rustkube/agent' >/dev/null 2>&1
 refused_any "$dt" && case_line dual_datadir_default_taken_refused PASS "voter data-dir /var/lib/rustkube-agent: agent default refused before any write ($dt)" \
   || case_line dual_datadir_default_taken_refused FAIL "voter data-dir /var/lib/rustkube-agent, agent default: $dt"
-# Agent-first order: an agent in a scratch unit dir, then `install-service` (server, --no-start) with an overlapping data-dir.
+# Agent-first order: the agent units installed for real (default unit dir, --no-start: a scratch --unit-dir fails at
+# `systemctl enable` and is invisible to the server check; r3 run 49236342383), then `install-service` (server, scratch
+# unit dir, --no-start) with an overlapping data-dir.
 AF=$(on 'T=$(mktemp -d /var/tmp/rk-af.XXXXXX); echo $T'); AF=${AF//[[:space:]]/}
-agent_env; on "rustkube install-service --agent --server $URL --ca-cert /var/lib/rustkube/pki/ca.crt --token-file /root/rk-join-token --node-name $WN --unit-dir $AF --no-start" >"$O/agent-first.log" 2>&1; afrc=$?
+agent_env; on "rustkube install-service --agent --server $URL --ca-cert /var/lib/rustkube/pki/ca.crt --token-file /root/rk-join-token --node-name $WN --no-start" >"$O/agent-first.log" 2>&1; afrc=$?
 af=""; abad=0; for d in /var/lib/rustkube-agent /var/lib/rustkube-agent/voter /var/lib; do set_cfg data-dir "$d"; r=$(srv_try "$AF"); af+="$d:$r; "
   [[ "$r" == "rc="[1-9]*" unit=no why="* && "$r" != *why=usage* ]] || abad=$((abad + 1)); done; restore_cfg
 [ "$afrc" = 0 ] && [ "$abad" = 0 ] && case_line dual_datadir_agent_first_refused PASS "agent first (default layout): overlapping voter data-dir refused before any write: $af" \
@@ -176,7 +181,7 @@ log "[2b] r3: co-location needs host-gw: a vxlan/auto voter config refuses the a
 vx=""; vbad=0; for be in vxlan auto; do set_cfg pod-network-backend "$be"; echo "== $be" >>"$O/datadir-tries.txt"
   r=$(ag_try /srv/rk-vx); vx+="agent-after-$be:$r; "; refused_ok "$r" hostgw || vbad=$((vbad + 1))
   r=$(srv_try "$AF"); vx+="server-after-agent-$be:$r; "; [[ "$r" == "rc="[1-9]*" unit=no why=hostgw" ]] || vbad=$((vbad + 1)); done; restore_cfg
-on "rm -rf /etc/rustkube/agent /srv/rk-af /srv/rk-vx; rm -rf ${AF:?}" >/dev/null 2>&1
+on "systemctl disable --quiet rustkube-agent.service rustkube-agent-rt.service 2>/dev/null; rm -f /etc/systemd/system/rustkube-agent.service /etc/systemd/system/rustkube-agent-rt.service; systemctl daemon-reload; rm -rf /etc/rustkube/agent /srv/rk-af /srv/rk-vx; rm -rf ${AF:?}" >/dev/null 2>&1
 log "[2c] r4 scope: everything outside the fixed default layout is refused before any write"
 lay() { # <case> <why text> <ag_try args...>
   local id=$1 what=$2 r; shift 2; echo "== $id" >>"$O/datadir-tries.txt"; r=$(ag_try "$@")
@@ -399,6 +404,9 @@ if [ "$prc" = 0 ] && [[ "$left" == "$CLEAN"* ]]; then case_line dual_plain_unins
 else case_line dual_plain_uninstall_removes_both FAIL "rc=$prc; $left; $(tail -c 300 "$O/uninstall-plain.json" | tr '\n' ' ')"; fi
 # The explicit rollback command on a dual-role host: reinstall both roles from the kept data, then --role all.
 if [[ "$left" == "$CLEAN"* ]]; then
+  # the plain uninstall removed /usr/local/bin/rustkube (+ aliases): the operator re-stages the binary first
+  install -D -m 0755 "$B/rustkube" "$R/usr/local/bin/rustkube"
+  for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do ln -sfn rustkube "$R/usr/local/bin/$a"; done
   on "rustkube install-service" >"$O/install-server-3.log" 2>&1 && until_true 240 srv_ready && install_agent "$O/install-agent-3.log" && until_true 240 node_ready && until_true 240 pod_running dr-b \
     || note "reinstall of both roles from kept data before --role all: incomplete ($(tail -c 200 "$O/install-agent-3.log" 2>/dev/null | tr '\n' ' '))"
 fi
