@@ -2465,3 +2465,123 @@ fn cli_export_rancher_local_path_pv_only_as_a_pinned_existing_directory() {
         }
     }
 }
+
+/// RC16FA-11-C: every built-in `local.csi.rustkube.io` volume the real binary
+/// converts to a node-local path (provisioned, or with no `origin` at all,
+/// not only adopted ones) needs a hostname affinity pinning exactly one node:
+/// a missing affinity, a multi-value hostname and an ORed alternative term
+/// each refuse the export, `--skip-rejects` or not, and nothing is written.
+/// `hostPath` and external CSI PVs without any affinity still pass through
+/// unchanged. Before the fix: a provisioned or origin-less volume with any of
+/// those selectors exported as an unmarked `local` PV K3s could mount on a
+/// node without its data.
+#[test]
+fn cli_export_every_local_csi_volume_needs_a_single_node_pin() {
+    let csi_pv = |name: &str, origin: Option<&str>, terms: Option<Vec<NodeSelectorTerm>>| {
+        let mut pv = adopted_csi_pv(
+            name,
+            &format!("/var/lib/rustkube/csi-local/volumes/{name}"),
+            "Delete",
+            None,
+        );
+        let csi = pv.spec.persistent_volume_source.csi.as_mut().unwrap();
+        let attrs = csi.volume_attributes.as_mut().unwrap();
+        match origin {
+            Some(o) => attrs.insert("local.csi.rustkube.io/origin".to_owned(), o.to_owned()),
+            None => attrs.remove("local.csi.rustkube.io/origin"),
+        };
+        pv.spec.storage_class_name = "rustkube-local".to_owned();
+        pv.spec.node_affinity = terms.map(|t| {
+            Box::new(VolumeNodeAffinity {
+                required: Some(Box::new(NodeSelector {
+                    node_selector_terms: Some(t),
+                })),
+            })
+        });
+        pv
+    };
+    let host = "kubernetes.io/hostname";
+    let selectors: Vec<(&str, Option<Vec<NodeSelectorTerm>>, &str)> = vec![
+        (
+            "missing",
+            None,
+            "has no kubernetes.io/hostname node affinity",
+        ),
+        (
+            "multi-value",
+            Some(vec![term(host, &["node-1", "node-2"])]),
+            "ambiguous node affinity",
+        ),
+        (
+            "alt-term",
+            Some(vec![
+                term(host, &["node-1"]),
+                term("topology.kubernetes.io/zone", &["zone-a"]),
+            ]),
+            "does not pin",
+        ),
+    ];
+    for origin in [Some("provisioned"), None] {
+        for (sel, terms, why) in &selectors {
+            let name = format!("pvc-{}-{sel}", origin.unwrap_or("none"));
+            let pv = csi_pv(&name, origin, terms.clone());
+            for (i, extra) in [&["-o", "json"][..], &["--skip-rejects", "-o", "json"][..]]
+                .into_iter()
+                .enumerate()
+            {
+                let tag = format!("11c-{name}-{i}");
+                let (refused, out) = export_pvs(&tag, vec![pv.clone()], extra);
+                assert_eq!(refused.code, 6, "{tag}: stdout={}", refused.stdout);
+                assert!(
+                    refused.stdout.contains(&name)
+                        && refused.stdout.contains(why)
+                        && refused.stdout.contains("as a local volume"),
+                    "{tag}: want `{name}` and `{why}`: stdout={}",
+                    refused.stdout
+                );
+                assert!(!out.exists(), "{tag}: a refused export writes nothing");
+            }
+        }
+    }
+
+    // A provisioned volume with one pin still exports (as `local`, Retain).
+    let good = csi_pv(
+        "pvc-prov-ok",
+        Some("provisioned"),
+        Some(vec![term(host, &["node-3"])]),
+    );
+    // hostPath and external CSI without any affinity pass through untouched.
+    let mut manual = rancher_pv(
+        "pv-hp",
+        "/srv/hp",
+        "Delete",
+        Some("DirectoryOrCreate"),
+        Vec::new(),
+    );
+    manual.metadata.annotations = None;
+    manual.spec.storage_class_name = "manual".to_owned();
+    manual.spec.node_affinity = None;
+    let mut external = csi_pv("pv-ext", None, None);
+    external
+        .spec
+        .persistent_volume_source
+        .csi
+        .as_mut()
+        .unwrap()
+        .driver = "seaweedfs-csi-driver".to_owned();
+    let (ok, out) = export_pvs(
+        "11c-pass",
+        vec![good, manual.clone(), external.clone()],
+        &["-o", "json"],
+    );
+    assert_eq!(ok.code, 0, "stdout={} stderr={}", ok.stdout, ok.stderr);
+    let prov = exported_pv(&out, "pvc-prov-ok");
+    let local = prov.spec.persistent_volume_source.local.as_ref().unwrap();
+    assert_eq!(
+        local.path,
+        "/var/lib/rustkube/csi-local/volumes/pvc-prov-ok"
+    );
+    assert_eq!(prov.spec.persistent_volume_reclaim_policy, "Retain");
+    assert_eq!(exported_pv(&out, "pv-hp").spec, manual.spec);
+    assert_eq!(exported_pv(&out, "pv-ext").spec, external.spec);
+}
