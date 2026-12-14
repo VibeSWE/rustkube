@@ -1643,3 +1643,80 @@ fn service_update_diff_reports_endpoint_affinity_and_policy_changes() {
         assert!(u.added_internal_endpoints.is_empty() && u.removed_internal_endpoints.is_empty());
     }
 }
+
+/// RC16FC-07-R3-2: `serving_endpoints` is every `serving` endpoint (upstream
+/// `IsServing()`), whatever its readiness, termination, node or the traffic
+/// policy; an address listed twice counts once, a non-terminating entry winning
+/// (upstream `endpointslicecache.go` `addEndpoints`).
+#[test]
+fn serving_endpoints_follow_upstream_is_serving() {
+    let cfg = ProxyConfig::for_node("node-a");
+    let svc = make_service(
+        "default",
+        "dns",
+        ServiceSpec {
+            cluster_ip: "10.96.7.7".to_owned(),
+            internal_traffic_policy: Some("Local".to_owned()),
+            ports: vec![ServicePort {
+                name: "dns".to_owned(),
+                protocol: "UDP".to_owned(),
+                port: 53,
+                target_port: IntOrString::from_int(5353),
+                ..ServicePort::default()
+            }],
+            ..ServiceSpec::default()
+        },
+    );
+    let ep = |ip: &str, ready: bool, serving: bool, terminating: bool| Endpoint {
+        addresses: Some(vec![ip.to_owned()]),
+        conditions: EndpointConditions {
+            ready: Some(ready),
+            serving: Some(serving),
+            terminating: Some(terminating),
+        },
+        node_name: Some("node-b".to_owned()),
+        ..Endpoint::default()
+    };
+    let port = || {
+        vec![EndpointPort {
+            name: Some("dns".to_owned()),
+            protocol: Some("UDP".to_owned()),
+            port: Some(5353),
+            app_protocol: None,
+        }]
+    };
+    let s1 = make_slice(
+        "default",
+        "dns-1",
+        "dns",
+        "IPv4",
+        port(),
+        vec![
+            ep("10.244.7.1", true, true, false),  // ready, remote node
+            ep("10.244.7.2", false, true, true),  // draining, still serving
+            ep("10.244.7.3", false, false, true), // terminating, not serving
+            ep("10.244.7.4", false, true, true),  // superseded below
+            ep("10.244.7.5", true, true, false),  // a later terminating copy loses
+            ep("10.244.7.6", false, true, false), // serving, not ready
+            ep("fd00::7", true, true, false),     // other family
+        ],
+    );
+    let s2 = make_slice(
+        "default",
+        "dns-2",
+        "dns",
+        "IPv4",
+        port(),
+        vec![
+            ep("10.244.7.4", false, false, false),
+            ep("10.244.7.5", false, false, true),
+        ],
+    );
+    let st = ProxyState::from_snapshots(&cfg, &[svc], &[s1, s2]);
+    let rule = st.services.values().next().expect("rule");
+    let be = |last: u8| BackendEndpoint::new(IpAddr::V4(Ipv4Addr::new(10, 244, 7, last)), 5353);
+    assert_eq!(rule.serving_endpoints, vec![be(1), be(2), be(5), be(6)]);
+    // The new-connection targets are unchanged: Local policy, no local endpoint.
+    assert!(rule.internal_endpoints.is_empty());
+    assert_eq!(rule.cluster_endpoints, vec![be(1), be(5)]);
+}
