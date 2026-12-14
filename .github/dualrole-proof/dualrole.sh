@@ -327,6 +327,9 @@ if [ -s "$ISH" ]; then
 else case_line dual_install_sh_voter_first_identical INFO "no install.sh in the kit: not exercised"; fi
 [ "$vbad" = 0 ] && case_line dual_vxlan_colocation_refused PASS "refused before any write with a host-gw hint, both orders: $vx" \
   || case_line dual_vxlan_colocation_refused FAIL "$vbad/4 not refused-with-host-gw-hint: $vx"
+# r4 install-service refuses next to a running unit whose files changed after it started (colocation::not_drifted,
+# mtime): the probes above rewrote config.yaml (restored), so restart the voter before the real installs
+on "systemctl restart rustkube.service" >/dev/null 2>&1; sleep 3; until_true 240 srv_ready || log "voter not ready after the post-probe restart"
 on 'systemctl is-active rustkube.service' >/dev/null 2>&1 && kc get --raw /readyz >/dev/null 2>&1 || die "the live server was disturbed by the refusal probes"
 log "[2] case 1: install-service --agent next to the voter"
 AGENT_OK=0
