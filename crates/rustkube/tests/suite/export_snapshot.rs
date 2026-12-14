@@ -554,8 +554,17 @@ fn imported_pv(data_dir: &std::path::Path, name: &str) -> PersistentVolume {
 /// F-036 (policy 21): an export marker that no longer matches its PV, and an
 /// unmarked classless `local` PV, are refused by the real binary's re-import
 /// (exit 6, nothing written); `--skip-rejects` imports them unchanged.
+/// It reopens a WAL right after closing it, so it runs in its own process.
 #[test]
 fn cli_reimport_refuses_tampered_export_marker_and_unmarked_local_pv() {
+    super::in_own_process(
+        "export_snapshot::cli_reimport_refuses_tampered_export_marker_and_unmarked_local_pv_alone",
+    );
+}
+
+#[test]
+#[ignore = "run in its own process by cli_reimport_refuses_tampered_export_marker_and_unmarked_local_pv"]
+fn cli_reimport_refuses_tampered_export_marker_and_unmarked_local_pv_alone() {
     let root = test_dir("export-f036-neg");
     let (src_dir, kek) = seed_store_with_kms(&root);
     let vol = root.join("vols").join("pvc-rk-0");
