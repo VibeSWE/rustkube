@@ -957,4 +957,70 @@ mod tests {
                 .is_none()
         );
     }
+
+    fn spec_version(props: &str) -> CustomResourceDefinitionVersion {
+        let json = format!(
+            r#"{{"name":"v1","served":true,"storage":true,"schema":{{"openAPIV3Schema":{{"type":"object","properties":{{"spec":{{"type":"object","properties":{props}}}}}}}}}}}"#
+        );
+        let mut w = Vec::new();
+        rk_wire::decode_json(json.as_bytes(), &rk_wire::DecodeOptions::default(), &mut w).unwrap()
+    }
+
+    fn defaulted_spec(cv: &CompiledVersion) -> String {
+        let mut doc = rk_dyndoc::DynDoc::parse_str(r#"{"spec":{}}"#).unwrap();
+        cv.schema.apply_defaults(&mut doc).unwrap();
+        let s = doc.get_path("spec").unwrap();
+        let mut d = rk_dyndoc::DynDoc::null();
+        let id = d.clone_subtree_from(&doc, s.node_id()).unwrap();
+        d.set_at_path("", id).unwrap();
+        d.to_canonical_json()
+    }
+
+    /// F-320 audit2 R6-1: stored defaults are pruned by upstream's
+    /// algorithm (`pruning/algorithm.go`): the items of a preserving array
+    /// are visited in skip mode (undeclared keys stay), and a boolean
+    /// `additionalProperties` keeps its keys while their nested objects are
+    /// pruned against a nil schema. A create keeps the preserved array's
+    /// default, which pruning does not change.
+    #[test]
+    fn f320_r7_stored_defaults_prune_preserved_items_and_boolean_maps() {
+        let l = r#""l": {"type": "array", "x-kubernetes-preserve-unknown-fields": true,
+                  "items": {"type": "object", "properties": {"a": {"type": "string"}}},
+                  "default": [{"a": "1", "b": "2"}]}"#;
+        let m = r#""m": {"type": "object", "additionalProperties": true,
+                  "default": {"k": {"extra": 1}}}"#;
+        let v = spec_version(&format!("{{{l}, {m}}}"));
+        let mut errs = ErrorList::new();
+        let cv = compile_version_as(&v, &FieldPath::new("v"), &mut errs, SchemaAdmission::Stored)
+            .unwrap_or_else(|| panic!("{errs:?}"));
+        assert_eq!(
+            defaulted_spec(&cv),
+            r#"{"l":[{"a":"1","b":"2"}],"m":{"k":{}}}"#
+        );
+        let alone = spec_version(&format!("{{{l}}}"));
+        let mut errs = ErrorList::new();
+        let cv = compile_version_as(
+            &alone,
+            &FieldPath::new("v"),
+            &mut errs,
+            SchemaAdmission::Strict,
+        );
+        assert!(errs.is_empty(), "a create admits it: {errs:?}");
+        assert_eq!(
+            cv.map(|cv| defaulted_spec(&cv)).as_deref(),
+            Some(r#"{"l":[{"a":"1","b":"2"}]}"#)
+        );
+        // m's default has a field pruning removes: a create refuses it.
+        let mut errs = ErrorList::new();
+        let refused = spec_version(&format!("{{{m}}}"));
+        assert!(
+            compile_version_as(
+                &refused,
+                &FieldPath::new("v"),
+                &mut errs,
+                SchemaAdmission::Strict
+            )
+            .is_none()
+        );
+    }
 }

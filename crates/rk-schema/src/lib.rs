@@ -47,6 +47,7 @@ pub mod jsonpath;
 pub mod props;
 pub mod prune;
 pub mod prune_defaults;
+pub mod pruning;
 pub mod validate;
 
 pub use compile::{
