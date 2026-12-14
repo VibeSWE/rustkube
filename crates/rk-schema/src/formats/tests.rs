@@ -325,7 +325,9 @@ fn f333_r2_unicode15_tables() {
 }
 
 /// F-333 audit2 A2-01: a default is format-checked when it is admitted
-/// (Strict), never when a persisted CRD is compiled (Stored).
+/// (Strict, and Unchanged: an API update validates the defaults of its
+/// unchanged versions too, F-320 audit2 R5-3), never when a persisted CRD
+/// is compiled (Stored).
 #[test]
 fn f333_r2_defaults_are_format_checked_only_on_admission() {
     use crate::compile::{CompileOptions, SchemaAdmission};
@@ -343,6 +345,11 @@ fn f333_r2_defaults_are_format_checked_only_on_admission() {
         CompiledSchema::compile_with_options(&props, &opts)
     };
     let err = compile(SchemaAdmission::Strict).expect_err("strict checks the default");
+    assert!(
+        err.to_string().contains("must be of type hostname"),
+        "{err}"
+    );
+    let err = compile(SchemaAdmission::Unchanged).expect_err("an update checks it too");
     assert!(
         err.to_string().contains("must be of type hostname"),
         "{err}"
