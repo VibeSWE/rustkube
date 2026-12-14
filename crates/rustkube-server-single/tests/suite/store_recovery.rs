@@ -1709,3 +1709,140 @@ async fn f045_degraded_admission_refuses_writes_until_break_glass_repair() {
     f045_assert_policy_enforced(addr, ca, admin).await;
     boot2.stop_gracefully().await;
 }
+
+/// [RC16FA-01 P0] Shipped-server startup over a WAL whose newest segment holds a damaged
+/// frame **followed by later acknowledged frames**: three ConfigMaps are created (each
+/// `201`), the server is killed (`SIGKILL`: no shutdown checkpoint, the writes live only in
+/// the WAL), and one payload byte of the second ConfigMap's frame is flipped. Truncating
+/// there would silently drop the third ConfigMap and reuse its resourceVersion, so the
+/// restart must refuse before ever reaching ready, name the damaged segment and offset, and
+/// leave every byte of `store/` untouched.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn rc16fa_01_damaged_interior_wal_frame_refuses_startup_without_writing() {
+    use rk_wal::frame::{BLOCK, FRAME_HEADER_LEN, decode_segment_header, peek_frame_len};
+
+    let bin = std::env::var_os("RUSTKUBE_SERVER_SINGLE_BIN").map_or_else(
+        || PathBuf::from(env!("CARGO_BIN_EXE_rustkube-server-single")),
+        PathBuf::from,
+    );
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path();
+    let store_dir = data_dir.join("store");
+    let wal_dir = store_dir.join("wal");
+
+    let boot1 = SpawnedSingleNode::start(&bin, data_dir, "walrot-node").await;
+    assert!(boot1.banner.contains("ready in"), "{}", boot1.banner);
+    let kc_yaml = std::fs::read_to_string(data_dir.join("admin.kubeconfig")).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin_creds = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    for i in 1..=3 {
+        let (code, body) = raw_https_post_json(
+            boot1.api_addr,
+            "/api/v1/namespaces/default/configmaps",
+            &kc.ca_cert_pem,
+            admin_creds,
+            &format!(
+                r#"{{"apiVersion":"v1","kind":"ConfigMap","metadata":{{"name":"rc16fa01-cm-{i}","namespace":"default"}},"data":{{"k":"rc16fa01-acked-{i}"}}}}"#
+            ),
+        )
+        .await;
+        assert_eq!(code, 201, "create rc16fa01-cm-{i}: {body}");
+    }
+    drop(boot1); // SIGKILL
+
+    // Newest segment = highest epoch.
+    let mut newest: Option<(u64, PathBuf, u32)> = None;
+    for entry in std::fs::read_dir(&wal_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if !path.extension().is_some_and(|e| e == "wal") {
+            continue;
+        }
+        let bytes = std::fs::read(&path).unwrap();
+        if let Some(h) = bytes.get(..BLOCK).and_then(decode_segment_header) {
+            if newest.as_ref().is_none_or(|n| h.epoch > n.0) {
+                newest = Some((h.epoch, path, h.slot));
+            }
+        }
+    }
+    let (_, seg_path, slot) = newest.expect("an active WAL segment");
+    let mut img = std::fs::read(&seg_path).unwrap();
+    let find = |img: &[u8], needle: &[u8]| -> Option<usize> {
+        let mut off = BLOCK;
+        while let Some(flen) = img.get(off..).and_then(peek_frame_len) {
+            let frame = img.get(off..off + flen)?;
+            if frame.windows(needle.len()).any(|w| w == needle) {
+                return Some(off);
+            }
+            off += flen;
+        }
+        None
+    };
+    let damaged = find(&img, b"rc16fa01-acked-2").expect("cm-2 frame in the newest segment");
+    let successor = find(&img, b"rc16fa01-acked-3").expect("cm-3 frame in the newest segment");
+    assert!(successor > damaged, "cm-3 is acknowledged after cm-2");
+    img[damaged + FRAME_HEADER_LEN + 8] ^= 0x01;
+    std::fs::write(&seg_path, &img).unwrap();
+    let tree_before = snapshot_tree_sha256(&store_dir);
+
+    let mut child = std::process::Command::new(&bin)
+        .args([
+            "server",
+            "--single-node",
+            "--fake-runtime",
+            "--no-metrics",
+            "--no-proxy",
+            "--bind-addr=127.0.0.1:0",
+            "--advertise-host=127.0.0.1",
+            "--wal-fdatasync",
+            "--allow-volatile-wal",
+            "--wal-segment-mib=4",
+            "--wal-slots=4",
+            "--node-name=walrot-node",
+        ])
+        .arg(format!("--data-dir={}", data_dir.display()))
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = Instant::now() + Duration::from_secs(60);
+    let status = loop {
+        if let Some(st) = child.try_wait().unwrap() {
+            break st;
+        }
+        if Instant::now() >= deadline {
+            let _ignored = child.kill();
+            let out = child.wait_with_output().unwrap();
+            panic!(
+                "server kept running over a damaged interior WAL frame\nstdout:\n{}\nstderr:\n{}",
+                String::from_utf8_lossy(&out.stdout),
+                String::from_utf8_lossy(&out.stderr)
+            );
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        !status.success(),
+        "startup must fail\nstdout:\n{stdout}\nstderr:\n{stderr}"
+    );
+    assert!(
+        !stdout.contains(" api=https://"),
+        "a refused start never reaches ready: {stdout}"
+    );
+    let seg_name = format!("seg-{slot:04}.wal");
+    assert!(
+        stderr.contains("rk-wal corrupt")
+            && stderr.contains(&seg_name)
+            && stderr.contains(&format!("frame offset {damaged}")),
+        "expected an interior-damage refusal naming {seg_name} offset {damaged}:\n{stderr}"
+    );
+    assert_eq!(
+        snapshot_tree_sha256(&store_dir),
+        tree_before,
+        "a refused start modifies nothing in store/"
+    );
+}
