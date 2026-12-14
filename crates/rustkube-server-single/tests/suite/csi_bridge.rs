@@ -2144,10 +2144,11 @@ fn calls_for(mock: &MockCsiDriver, method: &str, uid: &str) -> usize {
 
 /// rc17 audit2 RC16FC-05-D: pods A and B share a staged volume; A is fully
 /// deleted (unpublished, gone from the API) while B stays mounted; the
-/// server restarts; B is deleted. A's UID, left in the stage's consumer
-/// journal, is retired against the API's pods of this node, so B's
-/// deletion is the one final unstage, promptly, with no call for A; a
-/// further restart finds nothing left.
+/// server restarts; B is deleted. A's UID, left in the stage's record by an
+/// rc16 / r7 node, is never read as an owner (r8 S1: owners derive from pod
+/// journals and desired pods), so once the synced pod list confirms the
+/// stage unowned B's deletion is the one final unstage, promptly, with no
+/// call for A; a further restart finds nothing left.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn csi_bridge_retires_a_consumer_deleted_before_the_restart() {
     let b = Box::pin(Bridge::start()).await;
@@ -2162,7 +2163,8 @@ async fn csi_bridge_retires_a_consumer_deleted_before_the_restart() {
     Bridge::unpublish_direct(&b.node_csi, &ua).await;
     delete_pod_now(&b, "dep-a").await;
     assert_eq!(applied(&b.rec.mock, "h-dep"), (1, 1));
-    // A is retired durably (the consumer journal is no longer grow-only).
+    // The stage's record never names A (rc17 audit2 r8 S1: the global
+    // record is stage state only; owners derive from pod journals).
     let global = walk_files(&csi_root(&b.data.join("kubelet")))
         .into_iter()
         .find(|f| {
@@ -2171,18 +2173,17 @@ async fn csi_bridge_retires_a_consumer_deleted_before_the_restart() {
         })
         .expect("the stage's journal");
     let (g, a) = (&global, &ua);
-    eventually("a retired from the stage's journal", move || async move {
+    eventually("the stage's record never names a", move || async move {
         let text = std::fs::read_to_string(g).unwrap();
-        (!text.contains(a.as_str())).then_some(())
+        (!text.contains(a.as_str()) && !text.contains("rkConsumers")).then_some(())
     })
     .await;
-    // As an rc16 node (or a crash before A was retired) leaves it: A is
-    // still a consumer in the stage's journal at the restart.
-    let text = std::fs::read_to_string(&global).unwrap().replacen(
-        "\"rkConsumers\":[",
-        &format!("\"rkConsumers\":[\"{ua}\","),
-        1,
-    );
+    // As an rc16 / r7 node leaves it: the record still lists A (and B) as
+    // stage consumers at the restart. r8 never reads that list as owners.
+    let mut j: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&global).unwrap()).unwrap();
+    j["rkConsumers"] = serde_json::json!([ua.as_str(), ub.as_str()]);
+    let text = j.to_string();
     assert!(text.contains(&ua), "{text}");
     std::fs::write(&global, text).unwrap();
     let a_calls = b
@@ -3189,7 +3190,8 @@ async fn csi_bridge_keeps_the_reservation_of_an_ownerless_recovered_stage() {
     let target = Bridge::publish_direct(&b.node_csi, &ua, &ca).await.unwrap();
     b.node_csi.shutdown();
     // The publication is gone (its driver unmounted it, its directory
-    // removed), the pod deleted, and the owner record left empty.
+    // removed), the pod deleted, and no pod journal attributes the stage
+    // (an rc16 owner list, if any, is not an owner either: r8 S1).
     lose_target_mount(mock, "h-ol", &target).await;
     std::fs::remove_dir_all(target.parent().unwrap()).unwrap();
     delete_pod_now(&b, "ol-a").await;
