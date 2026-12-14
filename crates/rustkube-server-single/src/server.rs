@@ -35,6 +35,7 @@ use rk_raft_store::ha::HaRaftStore;
 use rk_raft_store::{MemCheckpointStore, OpenReport, RaftConfig, RaftStore};
 use rk_scheduler::{
     DraOptions, NodeGate, PreemptionOptions, Scheduler, SchedulerOptions, VolumeBindingOptions,
+    WorkerBarrier,
 };
 use rk_store_api::KvStore;
 use rk_wal::{
@@ -67,7 +68,7 @@ use crate::config::{RuntimeMode, ServerConfig, StorageMode, WalSync};
 use crate::controllers::{
     RbacSnapshotPublisher, RbacSnapshotSource, clear_ready_node_not_ready_taint,
     mark_node_kubelet_withheld, node_has_not_ready_taint, node_is_ready, run_default_sa_controller,
-    run_device_taint_eviction_controller, run_node_controller_with_join,
+    run_device_taint_eviction_controller, run_node_controller_with_barrier,
     run_rbac_syncer_with_source, run_resourceclaim_controller,
 };
 use crate::csi::LocalCsi;
@@ -1269,9 +1270,14 @@ where
     let local_gate = kubelet_setup
         .as_ref()
         .map(|_| NodeGate::closed(config.node_name.clone()));
+    // F-326 D26: with joined workers, every worker the node controller
+    // finds at startup is held out of this scheduler until it is safe
+    // (barrier taint, or a live kubelet), whatever its first pass did.
+    let worker_barrier = agent_join.then(WorkerBarrier::new);
     let sched_opts = SchedulerOptions {
         allowed_node: (!agent_join && !disable_agent).then(|| config.node_name.clone()),
         held_node: local_gate.clone(),
+        worker_barrier: worker_barrier.clone(),
         volume_binding: Some(VolumeBindingOptions::default()),
         preemption: Some(PreemptionOptions {
             watch_pdbs: true,
@@ -1621,6 +1627,7 @@ where
             &loopback,
             node_ipam.clone(),
             node_init_tx,
+            worker_barrier,
             &bg_shutdown.signal(),
         ));
         let controllers_ready = tokio::select! {
@@ -3264,6 +3271,7 @@ fn spawn_node_controller<S>(
     loopback: &AuditingLoopback<S>,
     ipam: SharedIpam,
     node_init_tx: oneshot::Sender<bool>,
+    barrier: Option<Arc<WorkerBarrier>>,
     bg_signal: &ShutdownSignal,
 ) -> JoinHandle<()>
 where
@@ -3282,13 +3290,14 @@ where
     } else {
         config.node_name.clone()
     };
-    tokio::spawn(run_node_controller_with_join(
+    tokio::spawn(run_node_controller_with_barrier(
         loopback.clone(),
         local_name,
         ipam,
         config.agent_join.as_ref().map(|j| j.node_lease_grace),
         health,
         Some(node_init_tx),
+        barrier,
         bg_signal.clone(),
     ))
 }
@@ -3529,6 +3538,7 @@ where
 async fn reconcile_nodes_with_retry<S>(
     config: &ServerConfig,
     loopback: &AuditingLoopback<S>,
+    barrier: Option<&Arc<WorkerBarrier>>,
     bg_signal: &ShutdownSignal,
     cancel: &mut ShutdownSignal,
     tasks: &mut Vec<JoinHandle<()>>,
@@ -3546,6 +3556,7 @@ where
             loopback,
             ipam.clone(),
             node_init_tx,
+            barrier.cloned(),
             bg_signal,
         ));
         let node_ok = tokio::select! {
@@ -3685,9 +3696,15 @@ where
         &loopback, &bg_signal,
     ));
     let node_ipam = if !config.disable_agent || config.agent_join.is_some() {
-        let Some(ipam) =
-            reconcile_nodes_with_retry(&config, &loopback, &bg_signal, &mut cancel, &mut tasks)
-                .await
+        let Some(ipam) = reconcile_nodes_with_retry(
+            &config,
+            &loopback,
+            scheduler.worker_barrier().as_ref(),
+            &bg_signal,
+            &mut cancel,
+            &mut tasks,
+        )
+        .await
         else {
             return (tasks, Addons::none());
         };
