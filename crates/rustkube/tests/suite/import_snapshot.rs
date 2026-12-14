@@ -2740,27 +2740,71 @@ fn assert_mandatory_crd_rejects(
     }
 }
 
-/// Upstream's v1 view of a legacy non-pruning CRD (`preserveUnknownFields:
-/// true`) in a bundle, with its custom resource.
+/// CRD bundle items that cannot be imported faithfully (A2-3, A2-R3-1), each
+/// with its custom resource, next to a valid unrelated ConfigMap: upstream's
+/// v1 view of a legacy non-pruning CRD (`preserveUnknownFields: true`), the
+/// same CRD as a `v1beta1` item (upstream serves CRDs only as `v1`), a `v1`
+/// CRD whose `metadata.name` is not a string (no storage key), and a
+/// duplicate CRD.
 #[test]
 fn non_pruning_crd_in_a_bundle_is_a_mandatory_reject() {
     let root = test_dir("import-crd-puf-bundle");
-    let crd: Value = serde_json::from_slice(include_bytes!(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/tests/fixtures/crd_v1beta1/relics.v1.json"
-    )))
-    .unwrap();
+    let fixture = |name: &str| -> Value {
+        let path = format!(
+            "{}/tests/fixtures/crd_v1beta1/{name}",
+            env!("CARGO_MANIFEST_DIR")
+        );
+        serde_json::from_slice(&fs::read(path).unwrap()).unwrap()
+    };
+    let crd = fixture("relics.v1.json");
     assert_eq!(crd["spec"]["preserveUnknownFields"], true);
+    let beta = fixture("relics.stored.json");
+    assert_eq!(beta["apiVersion"], "apiextensions.k8s.io/v1beta1");
     let cr = json!({"apiVersion": "example.com/v1", "kind": "Relic",
         "metadata": {"name": "r1", "uid": "d0000000-0000-4000-8000-0000000000a1"},
         "spec": {"free": "form"}});
-    let bundle = json!({"apiVersion": "v1", "kind": "List", "items": [crd, cr]});
+    let unkeyable = json!({"apiVersion": "apiextensions.k8s.io/v1",
+        "kind": "CustomResourceDefinition",
+        "metadata": {"name": 7, "uid": "d0000000-0000-4000-8000-0000000000a2"},
+        "spec": {"group": "example.com", "scope": "Cluster", "preserveUnknownFields": true,
+            "names": {"plural": "malformeds", "singular": "malformed", "kind": "Malformed",
+                "listKind": "MalformedList"},
+            "versions": [{"name": "v1", "served": true, "storage": true,
+                "schema": {"openAPIV3Schema": {"type": "object",
+                    "x-kubernetes-preserve-unknown-fields": true}}}]}});
+    let unkeyable_cr = json!({"apiVersion": "example.com/v1", "kind": "Malformed",
+        "metadata": {"name": "m1", "uid": "d0000000-0000-4000-8000-0000000000a3"}});
+    let widgets = fixture("widgets.v1.json");
+    let configmap = json!({"apiVersion": "v1", "kind": "ConfigMap",
+        "metadata": {"name": "keep", "namespace": "default",
+            "uid": "d0000000-0000-4000-8000-0000000000a4"},
+        "data": {"a": "b"}});
+    let bundle = json!({"apiVersion": "v1", "kind": "List", "items": [
+        crd, cr, beta, unkeyable, unkeyable_cr, widgets.clone(), widgets, configmap]});
     let file = write_fixture(&root, "bundle.json", &serde_json::to_vec(&bundle).unwrap());
-    let want = [(
-        format!("{CRD_KEY}relics.example.com"),
-        rustkube::migrate::crd_v1beta1::PRESERVE_UNKNOWN_FIELDS_REASON,
-    )];
-    assert_mandatory_crd_rejects(&root, "bundle", &file, &want, &[]);
+    let want = [
+        (
+            format!("{CRD_KEY}relics.example.com"),
+            rustkube::migrate::crd_v1beta1::PRESERVE_UNKNOWN_FIELDS_REASON,
+        ),
+        (
+            "apiextensions.k8s.io/v1beta1 CustomResourceDefinition /relics.example.com".to_owned(),
+            "must be apiextensions.k8s.io/v1",
+        ),
+        (
+            "apiextensions.k8s.io/v1 CustomResourceDefinition /".to_owned(),
+            "without apiVersion, kind or metadata.name",
+        ),
+        (
+            format!("{CRD_KEY}widgets.example.com"),
+            "duplicate object in the bundle",
+        ),
+    ];
+    let deps = [
+        "/registry/example.com/relics/r1",
+        "/registry/example.com/malformeds/m1",
+    ];
+    assert_mandatory_crd_rejects(&root, "bundle", &file, &want, &deps);
 }
 
 /// CRD values that do not decode as a CRD (A2-3, A2-R2-2): `v1beta1` JSON
