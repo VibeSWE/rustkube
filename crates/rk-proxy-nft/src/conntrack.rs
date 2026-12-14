@@ -257,9 +257,13 @@ pub struct CtEntry {
 }
 
 /// Which UDP conntrack entries are stale: upstream
-/// `pkg/proxy/conntrack/cleanup.go` `CleanStaleEntries` (Kubernetes v1.37.3),
-/// rebuilt from the current Services and their serving endpoints at every
-/// reconcile (nothing is carried over from earlier states).
+/// `pkg/proxy/conntrack/cleanup.go` `CleanStaleEntries` (Kubernetes v1.37.3)
+/// semantics, built from a set of frontends and their serving endpoints.
+///
+/// RC16FC-07-R8: only `rustkube uninstall` uses it now (with
+/// [`crate::kept_table_udp_frontends`]: nothing serves afterwards); the
+/// applier's own reconcile judges entries with the dispatch oracle instead
+/// (see [`ConntrackCleaner::evict_udp`]).
 ///
 /// * Every UDP `ip:port` frontend (`ClusterIP`, LoadBalancer VIP, external IP;
 ///   upstream cleanup.go:101-111) maps to the serving endpoints of the Service
@@ -630,7 +634,7 @@ impl UdpRevalidation {
 /// Abstraction for evicting stale UDP conntrack entries after nftables updates.
 pub trait ConntrackCleaner: Send {
     /// RC16FC-07: deletes every live UDP entry `filter` finds stale
-    /// ([`UdpStaleFilter::is_stale`], upstream `CleanStaleEntries`).
+    /// ([`UdpStaleFilter::is_stale`]; `rustkube uninstall`).
     ///
     /// Returns the number of conntrack entries evicted.
     fn reconcile_udp(&mut self, filter: &UdpStaleFilter) -> Result<usize, NftError>;
@@ -640,12 +644,115 @@ pub trait ConntrackCleaner: Send {
     ///
     /// Returns the number of conntrack entries evicted.
     fn revalidate_udp(&mut self, scope: &UdpRevalidation) -> Result<usize, NftError>;
+
+    /// RC16FC-07-R8: one dump of the `ipv6` family's conntrack table, deleting
+    /// every UDP entry `stale` selects. Returns the number evicted.
+    ///
+    /// The applier's UDP reconcile runs through this, with
+    /// [`crate::udp_entry_is_stale`] as `stale`, over the
+    /// [`crate::UdpScope`] owed since its last successful reconcile:
+    ///
+    /// * **Scope** (ownership): only a DNATed UDP entry (reply source ≠
+    ///   original destination) whose original destination one of this
+    ///   proxy's committed or possibly committed models dispatched (an exact
+    ///   VIP, or a NodePort whose guard admits the destination), and whose
+    ///   backend was an endpoint of that frontend in such a model. Anything
+    ///   else — another system's DNAT to a backend we never had, one through
+    ///   a remote destination on a NodePort number (R7-3), a socket-LB
+    ///   connect, a VIP no model of ours had — is never touched. Also in
+    ///   scope: an UNtranslated UDP entry whose original destination is
+    ///   exactly a scoped VIP `ip:port` (a NULL-NAT binding made while no
+    ///   rule translated it, e.g. during a restart or rollback gap); it is
+    ///   deleted when the oracle would now translate, reject or drop such a
+    ///   packet, as upstream deletes a service-IP flow whose reply source
+    ///   serves nothing. NodePort destinations stay DNAT-only (a host
+    ///   listener on a NodePort number is never touched). Three widenings
+    ///   keep flows our own rules created in scope:
+    ///   * R4-3, route history: a NodePort destination counts as local when
+    ///     it was local in ANY route table the applier read since its last
+    ///     successful reconcile (starting with the one that reconcile used),
+    ///     so a flow through a node address withdrawn before the model change
+    ///     is judged. At most [`crate::UDP_ROUTE_HISTORY_CAP`] distinct tables
+    ///     are kept; past the cap nothing is dropped, every destination
+    ///     counts as having been local instead, until a reconcile succeeds.
+    ///   * R4-3 / R5-7, adoption of a kept table: its frontends join the
+    ///     scope with the backends of its endpoint maps; its NodePorts match
+    ///     the port at ANY destination (its guard and the addresses it
+    ///     answered on are not recorded), limited to those backends.
+    ///   * R4-4, first commit over a CONCLUSIVELY absent table (a fresh
+    ///     host, or a table retired or deleted while flows lived on): no
+    ///     inventory names the old backends, so the first target's frontends
+    ///     are scoped with ANY backend (NodePorts still behind the current
+    ///     guard). A failed owner probe fails the attempt and keeps the
+    ///     obligation; it never counts as absent.
+    /// * **Verdict**: the [`crate::dispatch()`] oracle under the committed model
+    ///   decides, with the CURRENT local routes (as the live rules); the
+    ///   entry stays when a new packet with its tuple would reach a frontend
+    ///   (not denied by `loadBalancerSourceRanges`) whose service port
+    ///   selects the backend or still has it serving. Widening the scope
+    ///   widens what is judged, never what a new packet still reaches.
+    /// * **Intentional deviation from upstream** (v1.37.3
+    ///   `pkg/proxy/conntrack/cleanup.go:112-122,149-155`), towards
+    ///   availability: there is no port-only NodePort sweep. Upstream deletes
+    ///   every same-port translation to a non-serving backend on any
+    ///   destination; the oracle already judges every flow this dataplane
+    ///   can own, so the sweep's only extra effect would be deleting other
+    ///   systems' DNATs on the same port number.
+    /// * **Improvement on upstream (R5-7)**: at adoption the kept table's
+    ///   frontends join the scope, so a frontend removed while no proxy ran
+    ///   is judged (and retired) too.
+    /// * **Limits**: conntrack records no input interface, so an entry is
+    ///   judged as not coming from the Tailscale interface (a flow that did,
+    ///   to a local non-CGNAT address on a NodePort number, is judged as if
+    ///   the NodePort applied); routes are read only when a reconcile is
+    ///   attempted, so an address that was local only between two attempts
+    ///   is unknown, and a route change alone owes no reconcile (as
+    ///   upstream); the kept table does not record the `node_port_addresses`
+    ///   it was built with; a kept verdict-map chain whose endpoint maps
+    ///   cannot be identified scopes any backend of that frontend (its
+    ///   NodePorts then stay behind the current guard). Accepted costs of the
+    ///   widenings, each judged once by the oracle and deleted only when a
+    ///   new packet would not reach that backend: at adoption, another
+    ///   system's same-port translation at any destination to one of the kept
+    ///   frontend's backends; over an absent table, another system's
+    ///   translation of one of our VIP `ip:port`s, or of a local address on
+    ///   one of our NodePort numbers, to any backend (both would already
+    ///   collide with our own dispatch).
+    ///
+    /// The default (a cleaner that cannot do this) fails with
+    /// [`NftErrorKind::Unsupported`], so the reconcile stays owed.
+    fn evict_udp(
+        &mut self,
+        ipv6: bool,
+        stale: &dyn Fn(&CtEntry) -> bool,
+    ) -> Result<usize, NftError> {
+        let _ = (ipv6, stale);
+        Err(NftError::new(
+            NftErrorKind::Unsupported,
+            "evict_udp",
+            "conntrack cleaner cannot dump and evict UDP entries",
+        ))
+    }
+
+    /// RC16FC-07-R8: the host's local routes, read in the conntrack table's
+    /// network namespace, for the NodePort destination guard and
+    /// `fib saddr type local` when judging entries.
+    ///
+    /// The default fails with [`NftErrorKind::Unsupported`], so the reconcile
+    /// stays owed.
+    fn local_routes(&mut self) -> Result<LocalRouteTable, NftError> {
+        Err(NftError::new(
+            NftErrorKind::Unsupported,
+            "local_routes",
+            "conntrack cleaner cannot read the local routes",
+        ))
+    }
 }
 
 #[derive(Debug, Default)]
 struct FakeConntrackInner {
     /// Live entries [`ConntrackCleaner::reconcile_udp`] and
-    /// [`ConntrackCleaner::revalidate_udp`] scan.
+    /// [`ConntrackCleaner::evict_udp`] scan.
     entries: Vec<CtEntry>,
     /// Every successful reconcile request, in order.
     reconciles: Vec<UdpStaleFilter>,
@@ -655,6 +762,14 @@ struct FakeConntrackInner {
     revalidations: Vec<UdpRevalidation>,
     /// Errors the next revalidations return.
     revalidate_errors: VecDeque<NftError>,
+    /// Families (`true` = IPv6) of every successful [`ConntrackCleaner::evict_udp`] dump.
+    udp_dumps: Vec<bool>,
+    /// Errors the next [`ConntrackCleaner::evict_udp`] calls return.
+    evict_errors: VecDeque<NftError>,
+    /// The table [`ConntrackCleaner::local_routes`] returns.
+    local_routes: LocalRouteTable,
+    /// Errors the next [`ConntrackCleaner::local_routes`] calls return.
+    route_errors: VecDeque<NftError>,
 }
 
 /// Recording in-memory [`ConntrackCleaner`] for unit & integration tests.
@@ -733,7 +848,69 @@ impl FakeConntrackCleaner {
     }
 }
 
+impl FakeConntrackCleaner {
+    /// RC16FC-07-R8: [`ConntrackCleaner::local_routes`] reports `addrs` as the
+    /// host's only local addresses.
+    pub fn set_local_addrs(&self, addrs: &[IpAddr]) {
+        let prefixes = addrs
+            .iter()
+            .filter_map(|&ip| match ip {
+                IpAddr::V4(v4) => Ipv4Cidr::new(v4, 32).ok().map(IpCidr::V4),
+                IpAddr::V6(v6) => Ipv6Cidr::new(v6, 128).ok().map(IpCidr::V6),
+            })
+            .collect();
+        self.lock().local_routes = LocalRouteTable::from_local_prefixes(prefixes);
+    }
+
+    /// RC16FC-07-R8: the next [`ConntrackCleaner::evict_udp`] call fails with `err`.
+    pub fn inject_evict_error(&self, err: NftError) {
+        self.lock().evict_errors.push_back(err);
+    }
+
+    /// RC16FC-07-R8: the next [`ConntrackCleaner::local_routes`] call fails with `err`.
+    pub fn inject_route_error(&self, err: NftError) {
+        self.lock().route_errors.push_back(err);
+    }
+
+    /// RC16FC-07-R8: the family (`true` = IPv6) of every successful
+    /// [`ConntrackCleaner::evict_udp`] dump, in order.
+    #[must_use]
+    pub fn udp_dumps(&self) -> Vec<bool> {
+        self.lock().udp_dumps.clone()
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, FakeConntrackInner> {
+        self.inner.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
 impl ConntrackCleaner for FakeConntrackCleaner {
+    fn evict_udp(
+        &mut self,
+        ipv6: bool,
+        stale: &dyn Fn(&CtEntry) -> bool,
+    ) -> Result<usize, NftError> {
+        let mut guard = self.lock();
+        if let Some(err) = guard.evict_errors.pop_front() {
+            return Err(err);
+        }
+        let before = guard.entries.len();
+        guard.entries.retain(|e| {
+            !(e.orig.proto == Protocol::Udp.number() && e.orig.dst_ip.is_ipv6() == ipv6 && stale(e))
+        });
+        let n = before - guard.entries.len();
+        guard.udp_dumps.push(ipv6);
+        Ok(n)
+    }
+
+    fn local_routes(&mut self) -> Result<LocalRouteTable, NftError> {
+        let mut guard = self.lock();
+        if let Some(err) = guard.route_errors.pop_front() {
+            return Err(err);
+        }
+        Ok(guard.local_routes.clone())
+    }
+
     fn reconcile_udp(&mut self, filter: &UdpStaleFilter) -> Result<usize, NftError> {
         let mut guard = self.inner.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(err) = guard.reconcile_errors.pop_front() {
@@ -763,6 +940,9 @@ impl ConntrackCleaner for FakeConntrackCleaner {
 /// UDP conntrack cleaner (zero `unsafe`, zero `conntrack` CLI subprocesses).
 pub struct NetlinkConntrackCleaner {
     sock: OwnedFd,
+    /// RC16FC-07-R8: creator of `NETLINK_ROUTE` sockets in the conntrack
+    /// table's namespace (`None`: the calling thread's).
+    route_opener: Option<crate::backend::RouteSocketOpener>,
 }
 
 impl NetlinkConntrackCleaner {
@@ -801,12 +981,29 @@ impl NetlinkConntrackCleaner {
         rustix::net::bind(&sock, &addr)
             .map_err(|e| NftError::from_os_errno(e, NftErrorKind::Io, "bind ctnetlink socket"))?;
 
-        Ok(Self { sock })
+        Ok(Self {
+            sock,
+            route_opener: None,
+        })
+    }
+
+    /// RC16FC-07-R8: [`ConntrackCleaner::local_routes`] reads through
+    /// sockets from `opener` (the backend's namespace).
+    #[must_use]
+    pub(crate) fn with_route_opener(
+        mut self,
+        opener: Option<crate::backend::RouteSocketOpener>,
+    ) -> Self {
+        self.route_opener = opener;
+        self
     }
 
     #[cfg(test)]
     pub(crate) fn from_fd(sock: OwnedFd) -> Self {
-        Self { sock }
+        Self {
+            sock,
+            route_opener: None,
+        }
     }
 
     fn send_all(&self, bytes: &[u8], ctx: &str) -> Result<(), NftError> {
@@ -914,6 +1111,24 @@ impl NetlinkConntrackCleaner {
 }
 
 impl ConntrackCleaner for NetlinkConntrackCleaner {
+    fn evict_udp(
+        &mut self,
+        ipv6: bool,
+        stale: &dyn Fn(&CtEntry) -> bool,
+    ) -> Result<usize, NftError> {
+        let family = if ipv6 { NFPROTO_IPV6 } else { NFPROTO_IPV4 };
+        self.evict_matching(family, |e| {
+            e.orig.proto == Protocol::Udp.number() && stale(e)
+        })
+    }
+
+    fn local_routes(&mut self) -> Result<LocalRouteTable, NftError> {
+        match &self.route_opener {
+            Some(opener) => discover_local_route_table_via(|| opener()),
+            None => discover_local_route_table(),
+        }
+    }
+
     fn reconcile_udp(&mut self, filter: &UdpStaleFilter) -> Result<usize, NftError> {
         let mut evicted = 0usize;
         for (family, v6) in [(NFPROTO_IPV4, false), (NFPROTO_IPV6, true)] {

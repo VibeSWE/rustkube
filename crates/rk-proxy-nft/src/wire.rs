@@ -2274,6 +2274,30 @@ pub fn parse_setelem_dump_datagram(
     expected_set: &str,
     out: &mut Vec<Vec<u8>>,
 ) -> Result<bool, NftError> {
+    let mut elems = Vec::new();
+    let done = parse_setelem_entries_dump_datagram(
+        buf,
+        seq,
+        expected_pid,
+        expected_table,
+        expected_set,
+        &mut elems,
+    )?;
+    out.extend(elems.into_iter().map(|(key, _)| key));
+    Ok(done)
+}
+
+/// RC16FC-07-R8: [`parse_setelem_dump_datagram`] that also keeps each
+/// element's data (`NFTA_SET_ELEM_DATA`: a map value, or a verdict with its
+/// chain), [`SetElemData::None`] for a plain set element.
+pub fn parse_setelem_entries_dump_datagram(
+    buf: &[u8],
+    seq: u32,
+    expected_pid: Option<u32>,
+    expected_table: &str,
+    expected_set: &str,
+    out: &mut Vec<(Vec<u8>, SetElemData)>,
+) -> Result<bool, NftError> {
     const CTX: &str = "NFT_MSG_GETSETELEM reply";
     let mut offset = 0usize;
     while offset < buf.len() {
@@ -2341,7 +2365,7 @@ fn parse_setelem_attrs(
     attrs: &[u8],
     expected_table: &str,
     expected_set: &str,
-    out: &mut Vec<Vec<u8>>,
+    out: &mut Vec<(Vec<u8>, SetElemData)>,
 ) -> Result<(), NftError> {
     let (mut table, mut set, mut elems) = (None, None, None);
     for item in nla_iter(attrs) {
@@ -2361,20 +2385,60 @@ fn parse_setelem_attrs(
         if kind & NLA_TYPE_MASK != NFTA_LIST_ELEM {
             continue;
         }
+        let (mut key, mut data) = (None, SetElemData::None);
         for attr in nla_iter(elem) {
-            let (kind, key) = attr?;
-            if kind & NLA_TYPE_MASK != NFTA_SET_ELEM_KEY {
-                continue;
-            }
-            for data in nla_iter(key) {
-                let (kind, value) = data?;
-                if kind & NLA_TYPE_MASK == NFTA_DATA_VALUE {
-                    out.push(value.to_vec());
+            let (kind, val) = attr?;
+            match kind & NLA_TYPE_MASK {
+                NFTA_SET_ELEM_KEY => {
+                    for item in nla_iter(val) {
+                        let (kind, value) = item?;
+                        if kind & NLA_TYPE_MASK == NFTA_DATA_VALUE {
+                            key = Some(value.to_vec());
+                        }
+                    }
                 }
+                NFTA_SET_ELEM_DATA => data = parse_elem_data(val)?,
+                _ => {}
             }
+        }
+        if let Some(key) = key {
+            out.push((key, data));
         }
     }
     Ok(())
+}
+
+/// Decodes a nested `NFTA_SET_ELEM_DATA` (`NFTA_DATA_VALUE`, or
+/// `NFTA_DATA_VERDICT` with its code and optional chain).
+fn parse_elem_data(attr: &[u8]) -> Result<SetElemData, NftError> {
+    let mut data = SetElemData::None;
+    for item in nla_iter(attr) {
+        let (kind, val) = item?;
+        match kind & NLA_TYPE_MASK {
+            NFTA_DATA_VALUE => data = SetElemData::Value(val.to_vec()),
+            NFTA_DATA_VERDICT => {
+                let (mut code, mut chain) = (None, None);
+                for v in nla_iter(val) {
+                    let (kind, val) = v?;
+                    match kind & NLA_TYPE_MASK {
+                        NFTA_VERDICT_CODE => {
+                            code = val.first_chunk::<4>().map(|b| u32::from_be_bytes(*b));
+                        }
+                        NFTA_VERDICT_CHAIN => {
+                            let name = val.strip_suffix(&[0]).unwrap_or(val);
+                            chain = Some(String::from_utf8_lossy(name).into_owned());
+                        }
+                        _ => {}
+                    }
+                }
+                if let Some(code) = code {
+                    data = SetElemData::Verdict { code, chain };
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(data)
 }
 
 /// Sequence and port-ID correlation bounds for a committed batch confirmed by a
