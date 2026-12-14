@@ -726,6 +726,9 @@ struct PodState {
     /// container is started any more (upstream `syncPod` returns before
     /// `SyncPod` on a terminal phase, `kubelet.go:2121-2123`).
     starts_blocked: bool,
+    /// [`Worker::status_pod`] cache: (pod it was derived from, local status
+    /// version, derived pod).
+    status_pod: Option<(Arc<PodObj>, u64, Arc<PodObj>)>,
     failed: Option<(String, String)>,
     terminal: bool,
     /// The API already recorded a terminal phase when this worker started:
@@ -3463,29 +3466,18 @@ impl<E: KubeletEnv> Worker<E> {
 
     /// Adopts the runtime's containers once ([`Self::adopt`]), then checks
     /// the confinement of those still pending ([`Self::verify_adopted_confinement`]).
-    /// F-330: then, when a reported container has no incarnation any more
-    /// (e.g. removed with a stale sandbox in this sync), recomputes the
-    /// status before any start: a terminal phase blocks them
+    /// F-330 r3: then regenerates the local status from `groups` — the very
+    /// inventory the starts of this sync are dispatched from — against the
+    /// local status (upstream `kubelet_pods.go:1926-1933`), so a container
+    /// that vanished since the sync's first observation is accounted for
+    /// before any start: a terminal phase blocks them
     /// ([`PodState::starts_blocked`]).
     async fn adopt_and_verify(&mut self, groups: &HashMap<String, Incarnations>) -> Result<()> {
         if !self.st.adopted {
             self.adopt(groups);
         }
         Box::pin(self.verify_adopted_confinement(groups)).await;
-        let st = &self.pod.status;
-        let vanished = st
-            .container_statuses
-            .iter()
-            .chain(&st.init_container_statuses)
-            .any(|s| {
-                (s.state.running.is_some()
-                    || s.state.terminated.is_some()
-                    || s.last_state.terminated.is_some())
-                    && !groups.contains_key(&s.name)
-            });
-        if vanished {
-            Box::pin(self.write_status(false)).await?;
-        }
+        Box::pin(self.set_status(groups, false)).await?;
         Ok(())
     }
 
@@ -5652,13 +5644,12 @@ impl<E: KubeletEnv> Worker<E> {
         }
     }
 
+    /// [`Self::set_status`] from a fresh read-only runtime observation (each
+    /// container's ID, attempt and state; nothing is collected) — also
+    /// before any sandbox was attempted. An inconclusive inventory
+    /// (timeout, runtime error) generates nothing: a status with its history
+    /// erased is never recorded.
     async fn write_status(&mut self, terminating: bool) -> Result<v1::PodStatus> {
-        self.st.term_pending = false;
-        // F-330: always generated from a read-only runtime observation (each
-        // container's ID, attempt and state; nothing is collected) and the
-        // previous API status — also before any sandbox was attempted. An
-        // inconclusive inventory (timeout, runtime error) writes nothing: a
-        // status with its history erased is never published.
         let (groups, _) = group_containers(
             self.sh
                 .deps
@@ -5666,30 +5657,121 @@ impl<E: KubeletEnv> Worker<E> {
                 .list_containers(Some(&self.uid))
                 .await?,
         );
-        if !self.st.adopted {
-            self.capture_evidence(&groups);
+        Box::pin(self.set_status(&groups, terminating)).await
+    }
+
+    /// The pod as status generation sees it (upstream `generateAPIPodStatus`
+    /// `oldPodStatus`, `kubelet_pods.go:1926-1933`): [`Self::pod`] with the
+    /// local status from the status manager when there is one — never an
+    /// API snapshot or echo that may lag behind it. Cached per (pod, local
+    /// version), so an unchanged pod keeps hitting the status memo.
+    fn status_pod(&mut self) -> Arc<PodObj> {
+        let version = self.sh.status.local_version(&self.uid);
+        if version == 0 {
+            return Arc::clone(&self.pod);
         }
-        let pod = Arc::clone(&self.pod);
+        if let Some((base, v, derived)) = &self.st.status_pod {
+            if Arc::ptr_eq(base, &self.pod) && *v == version {
+                return Arc::clone(derived);
+            }
+        }
+        let Some((v, status)) = self.sh.status.local_status(&self.uid) else {
+            return Arc::clone(&self.pod);
+        };
+        let mut pod = (*self.pod).clone();
+        pod.0.status = status;
+        let derived = Arc::new(pod);
+        self.st.status_pod = Some((Arc::clone(&self.pod), v, Arc::clone(&derived)));
+        derived
+    }
+
+    /// F-330 r3 (R2-4): the sandbox readiness and pod IPs a status reports.
+    /// Once this worker set the sandbox up, its own record. Before that (a
+    /// kubelet restart, or setup still blocked), a read-only observation of
+    /// the existing sandbox and attachment (upstream reports the observed
+    /// sandbox IPs, `kubelet_pods.go:2119-2129`): a live adoptable sandbox
+    /// keeps the pod `PodReadyToStartContainers` with its IPs (and in its
+    /// Service endpoints), a confirmed missing or stale one clears them, and
+    /// an inconclusive observation keeps the previous status's values until
+    /// the loss is confirmed. `hostNetwork` pods report the node IPs
+    /// (`kubelet_pods.go:2055-2066`).
+    async fn status_network(&self, prev: &v1::PodStatus, terminating: bool) -> (bool, Vec<String>) {
+        let host_network = self.pod.spec.host_network;
+        let ips_for = |observed: Vec<String>| {
+            if host_network {
+                self.sh.config.internal_ips.clone()
+            } else {
+                observed
+            }
+        };
+        if self.st.sandbox_ready_since.is_some() || !self.st.pod_ips.is_empty() {
+            return (
+                self.st.sandbox_ready_since.is_some() && !terminating,
+                self.st.pod_ips.clone(),
+            );
+        }
+        let keep = || {
+            let ready = prev
+                .conditions
+                .iter()
+                .any(|c| c.type_ == "PodReadyToStartContainers" && c.status == "True");
+            let ips: Vec<String> = prev.pod_ips.iter().map(|ip| ip.ip.clone()).collect();
+            (ready && !terminating, ips_for(ips))
+        };
+        // The handler is resolved while the sandbox is set up: before that,
+        // a pod with a RuntimeClass cannot be looked up conclusively.
+        if self.st.runtime_handler.is_none() && self.pod.spec.runtime_class_name.is_some() {
+            return keep();
+        }
+        let Ok(observed) = self.observe_sandbox().await else {
+            return keep();
+        };
+        match self.adoptable_ips(observed.as_ref()).await {
+            Ok(Some(ips)) => (!terminating, ips_for(ips)),
+            Ok(None) => (false, ips_for(Vec::new())),
+            Err(_) => keep(),
+        }
+    }
+
+    /// F-330 r3 (upstream `syncPod`, `kubelet.go:2108-2135`): generates the
+    /// pod status from the observation `groups` and the local status
+    /// ([`Self::status_pod`]) and records it locally
+    /// ([`StatusManager::set_pod_status`](crate::status::StatusManager::set_pod_status));
+    /// the API delivery is asynchronous, so a `pods/status` outage never
+    /// stops reconciliation. Only a terminating pod's status is delivered
+    /// before returning (its logs and the pod are removed after it). A
+    /// terminal phase blocks every later start ([`PodState::starts_blocked`]).
+    async fn set_status(
+        &mut self,
+        groups: &HashMap<String, Incarnations>,
+        terminating: bool,
+    ) -> Result<v1::PodStatus> {
+        self.st.term_pending = false;
+        if !self.st.adopted {
+            self.capture_evidence(groups);
+        }
+        let pod = self.status_pod();
+        let (sandbox_ready, pod_ips) = self.status_network(&pod.status, terminating).await;
         let mut input = PodStatusInput {
-            sandbox_ready: self.st.sandbox_ready_since.is_some() && !terminating,
+            sandbox_ready,
             host_ip: self.sh.config.host_ip().to_owned(),
-            pod_ips: self.st.pod_ips.clone(),
+            pod_ips,
             start_time: self.st.start_time,
             terminating,
             failed: self.st.failed.clone(),
             ..PodStatusInput::default()
         };
         for c in &pod.spec.init_containers {
-            let v = self.view(c, &groups, terminating).await;
+            let v = self.view(c, groups, terminating).await;
             input.init.push(v);
         }
         for c in app_containers(&pod) {
-            let v = self.view(c, &groups, terminating).await;
+            let v = self.view(c, groups, terminating).await;
             input.app.push(v);
         }
         for ec in &pod.spec.ephemeral_containers {
             let c = rk_api_core::validation::ephemeral_as_container(&ec.ephemeral_container_common);
-            let mut v = self.view(&c, &groups, terminating).await;
+            let mut v = self.view(&c, groups, terminating).await;
             // Ephemeral containers have no probes and are never `ready`.
             v.ready = false;
             v.resources = None;
@@ -5746,12 +5828,16 @@ impl<E: KubeletEnv> Worker<E> {
             return Ok(status);
         }
         let owns_disruption = self.kubelet_disruption().is_some();
-        if let crate::status::StatusWrite::Gone = self
-            .sh
+        self.sh
             .status
-            .sync_with_disruption_target(&pod, &status, owns_disruption)
-            .await?
-        {
+            .set_pod_status(&self.pod, &status, owns_disruption);
+        let gone = if terminating {
+            let written = Box::pin(self.sh.status.publish(&self.uid)).await?;
+            written == crate::status::StatusWrite::Gone
+        } else {
+            self.sh.status.is_gone(&self.uid)
+        };
+        if gone {
             self.removed = true;
         }
         Ok(status)
