@@ -163,8 +163,7 @@ fn diagnostics_match_upstream_type_checker() {
     let mut mismatches = Vec::new();
     for (expr, want) in CORPUS {
         let got = check_diagnostics(expr, &env, &config)
-            .map(|d| d.to_celgo_string())
-            .unwrap_or_else(|e| format!("<error: {e}>"));
+            .map_or_else(|e| format!("<error: {e}>"), |d| d.to_celgo_string());
         if got != *want {
             mismatches.push(format!("{expr}\n  want: {want:?}\n  got:  {got:?}"));
         }

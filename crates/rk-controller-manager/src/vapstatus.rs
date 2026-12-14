@@ -84,7 +84,6 @@ pub fn status_to_write(
     let stored_empty = stored.is_some_and(|t| *t == TypeChecking::default());
     let type_checking = match resolver {
         None if new_generation || stored_empty => None,
-        None => return None,
         Some(r) if new_generation || stored.is_none() => Some(Box::new(TypeChecking {
             expression_warnings: check_policy(r, policy),
         })),
@@ -97,7 +96,8 @@ pub fn status_to_write(
                 expression_warnings,
             }))
         }
-        Some(_) => return None,
+        // Nothing new to check, or a non-empty result to keep.
+        _ => return None,
     };
     let mut status = policy.status.clone();
     status.observed_generation = status.observed_generation.max(policy.metadata.generation);
