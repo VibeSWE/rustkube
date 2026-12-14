@@ -274,10 +274,8 @@ fn act(
                 pin,
                 Op::CniDel(&|dir| {
                     let pinned = pin_plugin_dirs(handles, &dirs)?;
-                    let through: Vec<PathBuf> = pinned
-                        .iter()
-                        .map(|(_, fd)| handles::fd_path(fd.as_fd()))
-                        .collect();
+                    // NEGATIVE CONTROL M10: plugins run by the dirs' names.
+                    let through: Vec<PathBuf> = pinned.iter().map(|(d, _)| d.clone()).collect();
                     cni_del(dir, a, &through)
                         .map_err(|e| format!("{e} ({})", searched(&dirs, &pinned)))
                 }),
