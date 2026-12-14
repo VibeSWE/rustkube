@@ -17,7 +17,8 @@
 //! finalizing Namespace, minimum int64 period) and [`races`] the
 //! write-conflict ones (a DELETE retried after a competing write),
 //! [`delete_now`] the `errDeleteNow` outcome of the finalizer update and
-//! [`flow`] the storage flow both resource paths share.
+//! [`flow`] the storage flow both resource paths share, and [`deadline`]
+//! the request deadline a DELETE runs under.
 
 #[path = "admission_options_delete_lifecycle.rs"]
 mod lifecycle;
@@ -30,6 +31,9 @@ mod delete_now;
 
 #[path = "admission_options_delete_flow.rs"]
 mod flow;
+
+#[path = "admission_options_delete_deadline.rs"]
+mod deadline;
 
 use super::*;
 

@@ -26,6 +26,15 @@
 //!   `ConfigMap` and a custom resource DELETE each lose 1024 races and land
 //!   on the 1025th write; losing every race, each ends in `504 Timeout` at
 //!   the request's `timeout`, the object kept.
+//! * RC16FB-02 audit2 R8-02, R8-03, R8-05: the request deadline is set
+//!   once, at receipt, as upstream's request context
+//!   (`endpoints/filters/request_deadline.go:69-99`), and covers the
+//!   collection's list ([`a_collection_whose_list_uses_its_timeout_deletes_nothing`])
+//!   and the whole eviction, retries included
+//!   ([`an_eviction_keeps_its_request_timeout`]);
+//!   a malformed `timeout` is `400` before dispatch
+//!   ([`a_malformed_timeout_is_a_bad_request`]). [`RivalStore::slow_once`]
+//!   holds one read of storage.
 
 use core::future::Future;
 use core::sync::atomic::{AtomicUsize, Ordering};
@@ -66,6 +75,10 @@ struct RivalStore {
     armed: AtomicUsize,
     rival_writes: AtomicUsize,
     cas_writes: AtomicUsize,
+    /// `(key prefix, delay)` of the next read to hold.
+    slow: Mutex<Option<(Vec<u8>, Duration)>>,
+    /// Becomes [`Self::slow`] once a rival write lands.
+    slow_after_race: Mutex<Option<(Vec<u8>, Duration)>>,
 }
 
 impl RivalStore {
@@ -76,7 +89,33 @@ impl RivalStore {
             armed: AtomicUsize::new(0),
             rival_writes: AtomicUsize::new(0),
             cas_writes: AtomicUsize::new(0),
+            slow: Mutex::new(None),
+            slow_after_race: Mutex::new(None),
         }
+    }
+
+    /// The next `get` of a key, or `list_page` of a prefix, starting with
+    /// `prefix` blocks for `delay` first (a storage read that eats the
+    /// request's budget; the sync tests poll without a timer).
+    fn slow_once(&self, prefix: &str, delay: Duration) {
+        *self.slow.lock().unwrap() = Some((prefix.as_bytes().to_vec(), delay));
+    }
+
+    /// [`Self::slow_once`], armed by the next rival write: the read that
+    /// follows a lost race is held.
+    fn slow_after_race(&self, prefix: &str, delay: Duration) {
+        *self.slow_after_race.lock().unwrap() = Some((prefix.as_bytes().to_vec(), delay));
+    }
+
+    fn maybe_slow(&self, key: &[u8]) {
+        let mut slow = self.slow.lock().unwrap();
+        let delay = match slow.as_ref() {
+            Some((p, d)) if key.starts_with(p) => *d,
+            _ => return,
+        };
+        *slow = None;
+        drop(slow);
+        std::thread::sleep(delay);
     }
 
     /// The next `n` CAS writes of `key` lose a race; counters restart.
@@ -127,6 +166,9 @@ impl RivalStore {
             matches!(out, TxnOutcome::Committed { .. }),
             "rival write lost"
         );
+        if let Some(next) = self.slow_after_race.lock().unwrap().take() {
+            *self.slow.lock().unwrap() = Some(next);
+        }
     }
 }
 
@@ -150,6 +192,7 @@ impl KvStore for RivalStore {
         key: &[u8],
         at: Option<Revision>,
     ) -> Result<(Option<KvEntry>, Revision), StoreError> {
+        self.maybe_slow(key);
         self.inner.get(key, at).await
     }
 
@@ -160,6 +203,7 @@ impl KvStore for RivalStore {
         limit: usize,
         at: Option<Revision>,
     ) -> Result<ListPage, StoreError> {
+        self.maybe_slow(prefix);
         self.inner.list_page(prefix, start_after, limit, at).await
     }
 
@@ -478,4 +522,129 @@ fn delete_retries_until_its_deadline_not_a_round_count() {
         let (c, o) = send(&api, Method::Get, &target, &Value::Null, "");
         assert_eq!(c, 200, "{what}: kept: {o}");
     }
+}
+
+/// How long a held read takes: past the `timeout=1s` budget.
+const HELD: Duration = Duration::from_millis(1500);
+
+/// R8-02: the deadline is anchored at receipt, so a collection DELETE
+/// whose list takes longer than its `timeout` answers `504` without
+/// removing anything (upstream `handlers/delete.go:224-227,328-330` lists
+/// and deletes under the one request context). A Widget collection with
+/// one item, and a ConfigMap collection whose selector matches nothing.
+#[test]
+fn a_collection_whose_list_uses_its_timeout_deletes_nothing() {
+    let api = setup();
+    let widgets = rk_crd::storage_prefix("example.com", "widgets");
+    for (what, prefix, target, kept) in [
+        (
+            "Widget",
+            widgets.as_str(),
+            format!("{WIDGETS}?timeout=1s"),
+            format!("{WIDGETS}/w1"),
+        ),
+        (
+            "ConfigMap (empty)",
+            "/registry/configmaps/",
+            format!("{CMS}?timeout=1s&labelSelector=none%3Dx"),
+            format!("{CMS}/hot"),
+        ),
+    ] {
+        api.store().slow_once(prefix, HELD);
+        let out = send(&api, Method::Delete, &target, &Value::Null, "");
+        assert!(
+            api.store().slow.lock().unwrap().is_none(),
+            "{what}: the list was held"
+        );
+        assert_timeout(what, &out);
+        let (c, o) = send(&api, Method::Get, &kept, &Value::Null, "");
+        assert_eq!(c, 200, "{what}: kept: {o}");
+    }
+}
+
+fn eviction(name: &str) -> Value {
+    json!({"apiVersion": "policy/v1", "kind": "Eviction",
+           "metadata": {"name": name, "namespace": "default"},
+           "deleteOptions": {"gracePeriodSeconds": 0}})
+}
+
+/// R8-03: an eviction runs under its own request deadline, its `timeout`
+/// included (upstream `handlers/create.go:77-80,194-219` bounds the parent
+/// CREATE, and `pod/storage/eviction.go:167-192,302,318-371` uses that
+/// context for the Pod read, the condition write and the internal delete).
+/// A Pod read that eats the second answers `504` with the Pod unchanged.
+/// So does a retried eviction: its first attempt loses a race on the
+/// condition write (a `409` the eviction re-evaluates), and the retry's Pod
+/// read eats the rest; the retry gets no fresh budget.
+#[test]
+fn an_eviction_keeps_its_request_timeout() {
+    let api = setup();
+    let pod = json!({"apiVersion": "v1", "kind": "Pod",
+                     "metadata": {"name": "p", "namespace": "default"},
+                     "spec": {"containers": [{"name": "c", "image": "busybox"}]}});
+    let pods = "/api/v1/namespaces/default/pods";
+    let (c, o) = send(&api, Method::Post, pods, &pod, JSON);
+    assert_eq!(c, 201, "{o}");
+    let before = o["metadata"]["resourceVersion"].clone();
+    let target = format!("{pods}/p");
+    let evict = format!("{target}/eviction?timeout=1s");
+    let key = "/registry/pods/default/p";
+    let untouched = |what: &str| {
+        let (c, got) = send(&api, Method::Get, &target, &Value::Null, "");
+        assert_eq!(c, 200, "{what}: kept: {got}");
+        assert!(
+            got["metadata"]["deletionTimestamp"].is_null(),
+            "{what}: {got}"
+        );
+        assert!(
+            got["status"]["conditions"].is_null(),
+            "{what}: no DisruptionTarget written: {got}"
+        );
+        got
+    };
+
+    api.store().slow_once(key, HELD);
+    let out = send(&api, Method::Post, &evict, &eviction("p"), JSON);
+    assert!(
+        api.store().slow.lock().unwrap().is_none(),
+        "the Pod read was held"
+    );
+    assert_timeout("held read", &out);
+    let got = untouched("held read");
+    assert_eq!(
+        got["metadata"]["resourceVersion"], before,
+        "unchanged: {got}"
+    );
+
+    api.store().slow_after_race(key, HELD);
+    let (out, (rivals, _)) = raced(&api, key, 1, |a| {
+        send(a, Method::Post, &evict, &eviction("p"), JSON)
+    });
+    assert_eq!(rivals, 1, "the first attempt lost a race: {out:?}");
+    assert!(
+        api.store().slow.lock().unwrap().is_none(),
+        "the retry's read was held: {out:?}"
+    );
+    assert_timeout("retried eviction", &out);
+    untouched("retried eviction");
+}
+
+/// R8-05: a nonempty `timeout` that is not a Go duration is `400` before
+/// dispatch, whatever the verb (`filters/request_deadline.go:69-79`).
+#[test]
+fn a_malformed_timeout_is_a_bad_request() {
+    let api = setup();
+    let target = format!("{CMS}/hot?timeout=x");
+    for method in [Method::Get, Method::Delete] {
+        let (c, o) = send(&api, method, &target, &Value::Null, "");
+        assert_eq!(c, 400, "{method:?}: {o}");
+        assert_eq!(o["reason"], "BadRequest", "{method:?}: {o}");
+        assert_eq!(
+            o["message"],
+            "invalid timeout specified in the request URL - time: invalid duration \"x\"",
+            "{method:?}"
+        );
+    }
+    let (c, o) = send(&api, Method::Get, &format!("{CMS}/hot"), &Value::Null, "");
+    assert_eq!(c, 200, "kept: {o}");
 }
