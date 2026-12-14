@@ -156,6 +156,12 @@ fn fresh_records_shorten_with_go_arithmetic_through_storage() {
 /// Puts an rc16 record straight into storage as protobuf: `name`, created
 /// at `T - 100`, held by a finalizer, `(deletionTimestamp, grace) = (ts, g)`.
 fn put_rc16(a: &Api, name: &str, ts: i64, g: i64) {
+    put_rc16_expecting(a, name, ts, g, ExpectRev::Absent);
+}
+
+/// [`put_rc16`] with the storage precondition `expect` (`Any`: rc16
+/// overwriting its own earlier record).
+fn put_rc16_expecting(a: &Api, name: &str, ts: i64, g: i64, expect: ExpectRev) {
     let mut pod = rk_api_core::Pod::default();
     pod.metadata.name = name.to_owned();
     pod.metadata.namespace = "default".to_owned();
@@ -179,7 +185,7 @@ fn put_rc16(a: &Api, name: &str, ts: i64, g: i64) {
     rk_wire::encode_protobuf(&pod, &mut raw).unwrap();
     block_on(a.store().txn(TxnRequest {
         key: Bytes::from(format!("/registry/pods/default/{name}")),
-        expect: ExpectRev::Absent,
+        expect,
         op: WriteOp::Put {
             value: Bytes::from(raw),
             ttl_secs: None,
@@ -386,4 +392,65 @@ fn rc16_pending_deletions_stay_readable_through_redelete_force_and_patch() {
         let (c, b) = req(&a, Method::Get, &format!("{PODS}/{name}"), &Value::Null);
         assert_eq!(c, 404, "{name}: {b}");
     }
+}
+
+/// F-332-R7-1: rc16's two-step sequence on a scheduled, offline,
+/// finalizer-held Pod: `DELETE MaxInt64` stored `(MAX, MAX)`, then `DELETE
+/// 250e9` stored `(250e9 s, 250e9)` (year 9892; MAX - MAX + G). Both read
+/// from `creationTimestamp` (start lost). DELETE 5 at `T+1` never extends
+/// the deadline: the response, the stored protobuf and the GET of that
+/// revision all carry `(T+1, 1)`, a four-digit year.
+#[test]
+fn rc16_saturated_then_shortened_deletion_never_extends() {
+    const G: i64 = 250_000_000_000;
+    let (a, _now) = clocked(T + 1, 0);
+    put_rc16(&a, "twice", i64::MAX, i64::MAX);
+    assert_eq!(
+        stamp(&a, "twice"),
+        ("2027-01-15T07:58:19Z".to_owned(), i64::MAX),
+        "after rc16's DELETE MaxInt64"
+    );
+    put_rc16_expecting(&a, "twice", G, G, ExpectRev::Any);
+    // Collected, so a failure shows both the read and the DELETE 5 reply.
+    let mut wrong = Vec::new();
+    let read = stamp(&a, "twice");
+    if read != ("1765-06-20T02:21:08Z".to_owned(), G) {
+        wrong.push(format!("after rc16's DELETE 250e9 the GET is {read:?}"));
+    }
+    let (c, b) = delete(&a, "twice", 5);
+    assert_eq!(c, 200, "{b}");
+    let ts = b["metadata"]["deletionTimestamp"]
+        .as_str()
+        .expect("ts")
+        .to_owned();
+    let rv = b["metadata"]["resourceVersion"]
+        .as_str()
+        .expect("rv")
+        .to_owned();
+    let replied = (
+        ts.clone(),
+        b["metadata"]["deletionGracePeriodSeconds"]
+            .as_i64()
+            .expect("grace"),
+    );
+    if replied != ("2027-01-15T08:00:01Z".to_owned(), 1) {
+        wrong.push(format!("DELETE 5 replied {replied:?}"));
+    }
+    if let Err(e) = Time::parse(&ts) {
+        wrong.push(format!("DELETE 5's {ts:?} does not decode: {e:?}"));
+    }
+    assert!(wrong.is_empty(), "{wrong:?}");
+    let (sts, sg, srev) = stored(&a, "twice");
+    assert_eq!(
+        (sts, sg, Some(srev)),
+        (replied.0.clone(), 1, rv.parse::<u64>().ok()),
+        "stored"
+    );
+    let (c, got) = req(&a, Method::Get, &format!("{PODS}/twice"), &Value::Null);
+    assert_eq!(c, 200, "{got}");
+    assert_eq!(
+        got["metadata"]["resourceVersion"].as_str(),
+        Some(rv.as_str())
+    );
+    assert_eq!(stamp(&a, "twice"), replied, "GET");
 }
