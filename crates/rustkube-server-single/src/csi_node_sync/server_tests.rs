@@ -1648,12 +1648,13 @@ async fn r5_2_a_failed_first_pass_never_adopts_a_replacement() {
     handle.shutdown().await.unwrap();
 }
 
-/// F-321-A2-4-R5-3 / R6-4: a removal answered with an uncertain `504`,
-/// then the same driver registered again (its hook finds nothing else to
-/// write): the hook fences the removal before acknowledging (a guarded
-/// write moves the `CSINode` past the removal's revision), so once the
-/// delayed request reaches the apiserver it is refused and the
-/// acknowledged driver stays.
+/// F-321-A2-4-R5-3 / R6-4 (r8: repaired, not prevented): a removal
+/// answered with an uncertain `504` that commits only after the same driver
+/// registered again (its hook found nothing to write) lands and unpublishes
+/// it; the loop restores it within one resync of that write (the node
+/// identity cannot watch `CSINode`s, so the resync is the trigger): at
+/// most 2 s at the 500 ms test resync, [`super::reconcile::RESYNC`] (10 s)
+/// in production.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r5_3_a_stale_removal_is_repaired_by_the_next_pass() {
     const X: &str = "x.csi.example.com";
@@ -1671,18 +1672,21 @@ async fn r5_3_a_stale_removal_is_repaired_by_the_next_pass() {
     Box::pin(register(&sync, &registry, &x))
         .await
         .expect("registered again");
+    let looping = tokio::spawn(sync.clone().run());
     faults.barrier_release.notify_one();
     tokio::time::timeout(Duration::from_secs(30), faults.late_landed.notified())
         .await
         .expect("the late removal completed");
+    let landed = Instant::now();
     assert!(
-        !faults.landed_ok.load(Ordering::SeqCst),
-        "the late removal is refused"
+        faults.landed_ok.load(Ordering::SeqCst),
+        "the late removal landed"
     );
-    assert!(
-        names(&csi_node(r).await.unwrap()).contains(X),
-        "the acknowledged driver stays"
-    );
+    within(landed, REPAIR_BOUND, "x restored", move || async move {
+        csi_node(r).await.filter(|c| names(c).contains(X))
+    })
+    .await;
+    looping.abort();
     let _errors = Box::pin(sync.pass()).await;
     Box::pin(assert_converged(r, NODE, &registry, &[BUILTIN])).await;
 
@@ -1727,10 +1731,12 @@ async fn r5_4_a_creation_landing_late_is_reconciled() {
     handle.shutdown().await.unwrap();
 }
 
-/// F-321-A2-4-R5-5 / R6-5: a `CSINode` write of a previous process
-/// (answered `504`, reaching the apiserver only after the restart and the
-/// new process's first passes) is refused: the new process fenced both
-/// objects before acknowledging; the re-registered `y` stays.
+/// F-321-A2-4-R5-5 / R6-5 (r8: repaired, not prevented): a `CSINode` write
+/// of a previous process (answered `504`, landing only after the restart
+/// and the new process's first passes) adds a driver this process does not
+/// have; its loop removes it within one resync of the write (at most 2 s
+/// at the 500 ms test resync, [`super::reconcile::RESYNC`] = 10 s in
+/// production); `y` stays.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r5_5_a_late_write_of_a_previous_process_is_reconciled() {
     const X: &str = "x.csi.example.com";
@@ -1753,15 +1759,21 @@ async fn r5_5_a_late_write_of_a_previous_process_is_reconciled() {
         .expect("y registers again");
     registry.mark_initial_scan_complete();
     let _errors = Box::pin(sync.pass()).await;
+    let looping = tokio::spawn(sync.clone().run());
     old_faults.barrier_release.notify_one();
     tokio::time::timeout(Duration::from_secs(30), old_faults.late_landed.notified())
         .await
         .expect("the late write completed");
+    let landed = Instant::now();
     assert!(
-        !old_faults.landed_ok.load(Ordering::SeqCst),
-        "the previous process's write is refused"
+        old_faults.landed_ok.load(Ordering::SeqCst),
+        "the previous process's write landed"
     );
-    assert!(!names(&csi_node(r).await.unwrap()).contains(X));
+    within(landed, REPAIR_BOUND, "x removed", move || async move {
+        csi_node(r).await.filter(|c| !names(c).contains(X))
+    })
+    .await;
+    looping.abort();
     let _errors = Box::pin(sync.pass()).await;
     Box::pin(assert_converged(r, NODE, &registry, &[BUILTIN])).await;
 
@@ -2079,8 +2091,9 @@ async fn recreate_node(r: &RemoteClient, name: &str) -> (String, String) {
 
 /// F-321-A2-4-R6-1: with the initial scan not complete (a failed
 /// enumeration), a registration that fails partway (its `Node` step wrote
-/// the `nodeID`, its `CSINode` read failed) leaves no `nodeID`: the driver
-/// is positively known absent and the next pass prunes it before the scan.
+/// the `nodeID`, its `CSINode` write failed; r8 reads both objects before
+/// writing) leaves no `nodeID`: this process resolved the driver, so the
+/// next pass prunes it before the scan.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn r6_1_a_partial_registration_before_the_scan_leaves_no_nodeid() {
     const X: &str = "x.csi.example.com";
@@ -2088,11 +2101,11 @@ async fn r6_1_a_partial_registration_before_the_scan_leaves_no_nodeid() {
     let (handle, remote, _) = Box::pin(start_server(dir.path())).await;
     let r = &remote;
     let (faults, registry, sync) = racing_sync(&handle);
-    faults.fail_next_csinode_get_with(500);
+    faults.fail_next_with(500);
     let st = sync
         .before_commit(Arc::new(registered(X, "x-1", None, &[])))
         .await
-        .expect_err("the CSINode read fails");
+        .expect_err("the CSINode write fails");
     assert!(st.is_transient(), "{st:?}");
     assert!(
         node_ids(&node(r).await.unwrap()).contains_key(X),
@@ -2319,12 +2332,21 @@ async fn r6_3_b_a_failed_final_node_read_never_acks() {
     handle.shutdown().await.unwrap();
 }
 
-/// F-321-A2-4-R6-5: a previous process's `nodes/status` patch adding a
-/// topology label, delayed past the restart: the new process fences the
-/// `Node` on its first pass, so the patch is refused once it arrives, and
-/// another value of that label registers.
+/// F-321-A2-4-R6-5 (r8: repaired, not prevented): a previous process's
+/// `nodes/status` patch adding a driver's `nodeID` and topology label lands
+/// after the restart (on a quiet `Node`, nothing refuses it). With the
+/// watch up and a 30 s resync, the new loop removes the `nodeID` on that
+/// write's watch event (at most 2 s); with the watch down, on its resync.
+/// The label stays: labels are never removed (upstream; they may be
+/// shared, F-321-A2-2).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn r6_5_a_delayed_topology_patch_of_a_previous_process_is_refused() {
+async fn r6_5_a_late_topology_patch_of_a_previous_process_is_repaired() {
+    for watch_up in [true, false] {
+        Box::pin(late_topology_patch_is_repaired(watch_up)).await;
+    }
+}
+
+async fn late_topology_patch_is_repaired(watch_up: bool) {
     const X: &str = "x.csi.example.com";
     const ZONE: &str = "topology.example.com/zone";
     const OTHER: &str = "csi-late-label-node";
@@ -2333,26 +2355,57 @@ async fn r6_5_a_delayed_topology_patch_of_a_previous_process_is_refused() {
     let r = &remote;
     let (faults, old_registry, old) = Box::pin(other_node_sync(&handle, r, OTHER)).await;
     old_registry.mark_initial_scan_complete();
+    quiet_node(r, OTHER).await;
     faults.node_barrier.store(true, Ordering::SeqCst);
     let hook = old.before_commit(Arc::new(registered(X, "x-1", None, &[(ZONE, "z2")])));
     cancel_at_barrier(&faults, hook).await;
     drop(old);
 
-    let (_faults, registry, sync) = racing_sync_for(&handle, OTHER);
+    let (new_faults, registry, sync) = racing_sync_for(&handle, OTHER);
+    let sync = if watch_up {
+        sync.with_timing(CALL, Duration::from_secs(30), BUDGET)
+    } else {
+        new_faults.watch_stall.store(true, Ordering::SeqCst);
+        sync
+    };
     registry.mark_initial_scan_complete();
-    pass_ok(&sync).await;
+    let looping = tokio::spawn(sync.clone().run());
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while new_faults.watch_opens.load(Ordering::SeqCst) == 0 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the loop's watch opened");
+    tokio::time::sleep(Duration::from_millis(300)).await;
     assert!(
-        !release_held(&faults).await,
-        "the previous process's patch is refused"
+        release_held(&faults).await,
+        "the old process's patch landed"
     );
-    assert_eq!(label(&node_named(r, OTHER).await.unwrap(), ZONE), None);
-    let x = registered(X, "x-3", None, &[(ZONE, "z3")]);
-    Box::pin(register(&sync, &registry, &x))
-        .await
-        .expect("z3 registers");
+    let landed = Instant::now();
     assert_eq!(
         label(&node_named(r, OTHER).await.unwrap(), ZONE).as_deref(),
-        Some("z3")
+        Some("z2"),
+        "watch_up={watch_up}"
+    );
+    within(
+        landed,
+        REPAIR_BOUND,
+        "x's nodeID removed",
+        move || async move {
+            node_named(r, OTHER)
+                .await
+                .filter(|n| !node_ids(n).contains_key(X))
+        },
+    )
+    .await;
+    looping.abort();
+    let n = node_named(r, OTHER).await.unwrap();
+    assert_eq!(label(&n, ZONE).as_deref(), Some("z2"), "labels stay");
+    assert!(
+        csi_node_named(r, OTHER)
+            .await
+            .is_none_or(|c| !names(&c).contains(X))
     );
 
     handle.shutdown().await.unwrap();
@@ -2472,4 +2525,50 @@ async fn backoff_conflicts_are_throttled_against_a_competing_node_writer() {
     assert!(patches <= 30, "throttled: {patches} patches in 6 s");
 
     handle.shutdown().await.unwrap();
+}
+
+// ------------------------------------------------------------------ r8
+
+/// F-321 r8: how soon after a stale write lands the loop has repaired it
+/// (one test resync, or the write's `Node` watch event).
+const REPAIR_BOUND: Duration = Duration::from_secs(2);
+
+/// Polls `f` until it yields; panics once `bound` passed since `since`.
+async fn within<T, F, Fut>(since: Instant, bound: Duration, what: &str, mut f: F) -> T
+where
+    F: FnMut() -> Fut,
+    Fut: Future<Output = Option<T>>,
+{
+    loop {
+        if let Some(v) = f().await {
+            return v;
+        }
+        assert!(
+            since.elapsed() < bound,
+            "{what}: not within {bound:?} of the write"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+}
+
+/// Waits until `Node/<name>` kept its `resourceVersion` for a second (the
+/// controllers' first writes done): a held write over it then lands unless
+/// the sync itself writes the `Node`.
+async fn quiet_node(r: &RemoteClient, name: &str) {
+    let deadline = Instant::now() + WAIT;
+    let (mut last, mut since) = (String::new(), Instant::now());
+    loop {
+        let rv = node_named(r, name)
+            .await
+            .expect("Node")
+            .metadata
+            .resource_version;
+        if rv != last {
+            (last, since) = (rv, Instant::now());
+        } else if since.elapsed() >= Duration::from_secs(1) {
+            return;
+        }
+        assert!(Instant::now() < deadline, "Node {name} never settled");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
 }
