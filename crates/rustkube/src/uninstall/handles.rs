@@ -69,7 +69,14 @@ pub struct Handles {
     /// Mount points strictly below a root when it was opened: those
     /// subtrees are never acted on.
     nested: Vec<PathBuf>,
+    /// CNI journal dirs the scan read, with the directory it read.
+    journals: std::cell::RefCell<Vec<(PathBuf, Ident)>>,
 }
+
+/// The prefix of a step result whose CNI journal changed provenance
+/// between the scan and the act: its `DEL` and the link deletions only it
+/// justified are dropped.
+pub const PROVENANCE: &str = "skipped: provenance:";
 
 /// `RESOLVE_BENEATH | RESOLVE_NO_SYMLINKS | RESOLVE_NO_XDEV`.
 fn strict() -> ResolveFlags {
@@ -409,6 +416,58 @@ impl Handles {
             // EINVAL: no longer a mount point; ENOENT: gone.
             Ok(()) | Err(Errno::INVAL | Errno::NOENT) => Ok(()),
             Err(e) => Err(format!("umount {}: {e}", target.display())),
+        }
+    }
+
+    /// The CNI journal dir `dir` for the scan, through the handles; the
+    /// directory read is recorded ([`Self::journal_now`]).
+    ///
+    /// # Errors
+    /// As [`Self::dir`].
+    pub fn journal_for_scan(&self, dir: &Path) -> Result<Option<OwnedFd>, String> {
+        let fd = self.dir(dir)?;
+        if let Some(id) = fd.as_ref().and_then(|f| ident(f.as_fd())) {
+            self.journals.borrow_mut().push((dir.to_path_buf(), id));
+        }
+        Ok(fd)
+    }
+
+    /// The CNI journal dir `dir` at the act: through the handles, and only
+    /// if it is still the directory the scan read.
+    ///
+    /// # Errors
+    /// A [`PROVENANCE`] message: not read by the scan, gone, or another
+    /// directory now; or as [`Self::dir`].
+    pub fn journal_now(&self, dir: &Path) -> Result<OwnedFd, String> {
+        let want = self
+            .journals
+            .borrow()
+            .iter()
+            .find(|(p, _)| p == dir)
+            .map(|(_, id)| *id);
+        let changed = |what: &str| format!("{PROVENANCE} CNI journal {} {what}", dir.display());
+        let Some(want) = want else {
+            return Err(changed("was not read by this uninstall's scan"));
+        };
+        match self.dir(dir) {
+            Ok(Some(fd)) if ident(fd.as_fd()) == Some(want) => Ok(fd),
+            Ok(Some(_)) => Err(changed("is another directory since the scan")),
+            Ok(None) => Err(changed("is gone since the scan")),
+            Err(e) => Err(changed(&format!("cannot be opened again: {e}"))),
+        }
+    }
+
+    /// The entries of directory `dir`, through the handles (empty when it
+    /// cannot be opened).
+    #[must_use]
+    pub fn entries(&self, dir: &Path) -> Vec<PathBuf> {
+        match self.dir(dir) {
+            Ok(Some(fd)) => names(fd.as_fd(), dir)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|n| dir.join(n))
+                .collect(),
+            _ => Vec::new(),
         }
     }
 

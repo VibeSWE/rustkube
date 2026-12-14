@@ -1,5 +1,6 @@
 //! Read-only host scan for [`super::plan`]: never changes anything.
 
+use std::os::fd::AsFd as _;
 use std::os::unix::fs::MetadataExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -10,6 +11,7 @@ use rk_cni::overlay::AF_BRIDGE;
 use rustkube_server_single::node_network::HostRoute;
 use rustkube_server_single::pod_overlay::REPLY_TABLE;
 
+use super::handles::Handles;
 use super::overlay::is_overlay_rule;
 use super::{
     BIN_ALIASES, CNI_NETWORK, CniAttachment, HostportRules, KNOWN_NFT_TABLES, Layout,
@@ -19,9 +21,11 @@ use super::{
 use crate::service;
 
 /// Scans the host for `layout`; the second value lists what could not be
-/// read (the plan is then possibly incomplete).
+/// read (the plan is then possibly incomplete). F-324 U5: cgroup walks,
+/// CNI journals, `/etc` entries and the data dirs' state markers are read
+/// through `handles` (a mount or symlink below a root is not entered).
 #[must_use]
-pub fn scan(layout: &Layout) -> (Scan, Vec<String>) {
+pub fn scan(layout: &Layout, handles: &Handles) -> (Scan, Vec<String>) {
     let mut warnings = Vec::new();
     let mut s = Scan::default();
     for unit in service::ALL_UNITS
@@ -53,7 +57,15 @@ pub fn scan(layout: &Layout) -> (Scan, Vec<String>) {
         let root = Path::new(super::CGROUP_ROOT);
         match source_problem(&layout.unsafe_paths, root, parent, &probe, table.as_deref()) {
             Some(why) => warnings.push(format!("{}: not scanned, unsafe: {why}", parent.display())),
-            None => walk_dirs(parent, &mut s.cgroups),
+            None => {
+                let mut skipped = Vec::new();
+                handles.walk(parent, &mut s.cgroups, &mut skipped);
+                warnings.extend(
+                    skipped
+                        .into_iter()
+                        .map(|(p, why)| format!("{}: not scanned: {why}", p.display())),
+                );
+            }
         }
     }
     cni_sources(
@@ -61,6 +73,7 @@ pub fn scan(layout: &Layout) -> (Scan, Vec<String>) {
         &layout.unsafe_paths,
         &probe,
         table.as_deref(),
+        handles,
         &mut s.cni,
         &mut warnings,
     );
@@ -101,15 +114,24 @@ pub fn scan(layout: &Layout) -> (Scan, Vec<String>) {
     }
     s.aliases = our_aliases(&layout.bin);
     if layout.etc_keep.is_some() {
-        if let Ok(rd) = std::fs::read_dir(&layout.etc_dir) {
-            s.etc_children = rd.filter_map(Result::ok).map(|e| e.path()).collect();
-            s.etc_children.sort();
-        }
+        s.etc_children = handles.entries(&layout.etc_dir);
     }
+    // R7-7: no state probe below a tree found unsafe or not opened.
+    let flagged = |d: &Path| {
+        layout
+            .unsafe_paths
+            .iter()
+            .any(|(p, _)| p.starts_with(d) || d.starts_with(p))
+    };
     s.data_dirs_with_state = layout
         .data_dirs
         .iter()
-        .filter(|d| ["pki", "store"].iter().any(|m| d.join(m).is_dir()))
+        .filter(|d| !flagged(d))
+        .filter(|d| {
+            ["pki", "store"]
+                .iter()
+                .any(|m| matches!(handles.dir(&d.join(m)), Ok(Some(_))))
+        })
         .cloned()
         .collect();
     (s, warnings)
@@ -211,33 +233,26 @@ pub(super) fn unescape_octal(s: &str) -> String {
     String::from_utf8_lossy(&out).into_owned()
 }
 
-/// Appends `root` (if it is a directory) and every directory below it,
-/// parents first, never following symlinks.
-fn walk_dirs(root: &Path, out: &mut Vec<PathBuf>) {
-    let is_dir = root.symlink_metadata().is_ok_and(|m| m.is_dir());
-    if !is_dir || out.iter().any(|p| p == root) {
-        return;
-    }
-    out.push(root.to_path_buf());
-    let Ok(rd) = std::fs::read_dir(root) else {
-        return;
-    };
-    let mut kids: Vec<PathBuf> = rd
-        .filter_map(Result::ok)
-        .filter(|e| e.file_type().is_ok_and(|t| t.is_dir()))
-        .map(|e| e.path())
-        .collect();
-    kids.sort();
-    for k in kids {
-        walk_dirs(&k, out);
-    }
+/// The host-side interfaces a journal entry's result names.
+#[must_use]
+pub fn host_ifaces(e: &rk_cni::JournalEntry) -> Vec<String> {
+    e.result
+        .iter()
+        .flat_map(|r| &r.interfaces)
+        .filter(|i| i.sandbox.is_empty() && !i.name.is_empty())
+        .map(|i| i.name.clone())
+        .collect()
 }
 
-fn scan_cni(state_dir: &Path, out: &mut Vec<CniAttachment>, warnings: &mut Vec<String>) {
-    if !state_dir.is_dir() {
-        return;
-    }
-    let journal = rk_cni::ResultJournal::new(state_dir);
+/// The attachments journaled in `state_dir`, read through `through` (its
+/// handle's `/proc/self/fd` path).
+fn scan_cni(
+    state_dir: &Path,
+    through: &Path,
+    out: &mut Vec<CniAttachment>,
+    warnings: &mut Vec<String>,
+) {
+    let journal = rk_cni::ResultJournal::new(through);
     let lists = [
         journal.list_committed(),
         journal.list_pending(),
@@ -261,13 +276,7 @@ fn scan_cni(state_dir: &Path, out: &mut Vec<CniAttachment>, warnings: &mut Vec<S
             if dup {
                 continue;
             }
-            let host_ifaces = e
-                .result
-                .iter()
-                .flat_map(|r| &r.interfaces)
-                .filter(|i| i.sandbox.is_empty() && !i.name.is_empty())
-                .map(|i| i.name.clone())
-                .collect();
+            let host_ifaces = host_ifaces(&e);
             out.push(CniAttachment {
                 state_dir: state_dir.to_path_buf(),
                 network: e.network_name,
@@ -312,23 +321,35 @@ pub fn source_problem(
 /// is the kubelet adapter layout), into `out`. R6-3: a journal dir with a
 /// [`source_problem`] is not read, so it contributes no CNI `DEL` and no
 /// link deletion (reported in `warnings`), with or without --keep-data.
+/// U5: it is read through `handles` only (a mount or symlink at or above
+/// it below its data dir: not read), and the directory read is recorded
+/// for the act's provenance check ([`Handles::journal_now`]).
 pub fn cni_sources(
     data_dirs: &[PathBuf],
     unsafe_paths: &[(PathBuf, String)],
     probe: &dyn crate::colocation::Probe,
     mounts: Option<&[crate::colocation::Mount]>,
+    handles: &Handles,
     out: &mut Vec<CniAttachment>,
     warnings: &mut Vec<String>,
 ) {
     for d in data_dirs {
         for dir in cni_journal_dirs(d) {
-            match source_problem(unsafe_paths, d, &dir, probe, mounts) {
-                Some(why) => warnings.push(format!(
-                    "CNI journal {}: not read, unsafe: {why}",
-                    dir.display()
-                )),
-                None => scan_cni(&dir, out, warnings),
-            }
+            let why = match source_problem(unsafe_paths, d, &dir, probe, mounts) {
+                Some(why) => why,
+                None => match handles.journal_for_scan(&dir) {
+                    Ok(Some(fd)) => {
+                        scan_cni(&dir, &super::handles::fd_path(fd.as_fd()), out, warnings);
+                        continue;
+                    }
+                    Ok(None) => continue,
+                    Err(e) => e,
+                },
+            };
+            warnings.push(format!(
+                "CNI journal {}: not read, unsafe: {why}",
+                dir.display()
+            ));
         }
     }
 }
@@ -688,8 +709,11 @@ mod tests {
         let root = tmp.path().join("rustkube");
         std::fs::create_dir_all(root.join("rk-managed-1-a/pod/c")).unwrap();
         std::os::unix::fs::symlink("/etc", root.join("link")).unwrap();
-        let mut out = Vec::new();
-        walk_dirs(&root, &mut out);
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        let roots = [root.clone(), tmp.path().join("missing")];
+        let h = Handles::open(&roots, &mountinfo).unwrap();
+        let (mut out, mut skipped) = (Vec::new(), Vec::new());
+        h.walk(&root, &mut out, &mut skipped);
         assert_eq!(
             out,
             [
@@ -699,8 +723,9 @@ mod tests {
                 root.join("rk-managed-1-a/pod/c"),
             ]
         );
+        assert!(skipped.is_empty(), "{skipped:?}");
         let mut none = Vec::new();
-        walk_dirs(&tmp.path().join("missing"), &mut none);
-        assert!(none.is_empty());
+        h.walk(&tmp.path().join("missing"), &mut none, &mut skipped);
+        assert!(none.is_empty() && skipped.is_empty());
     }
 }
