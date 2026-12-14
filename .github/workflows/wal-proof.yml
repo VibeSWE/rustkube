@@ -5,7 +5,7 @@
 name: wal-proof
 on:
   push:
-    branches: ["t3/wal-proof-gha", "t3/wal-proof-gha-r2", "t3/wal-proof-gha-r3", "t3/wal-proof-gha-r4", "t3/wal-proof-gha-r5", "t3/wal-proof-gha-r6", "t3/wal-proof-gha-r6-shake"]
+    branches: ["t3/wal-proof-gha", "t3/wal-proof-gha-r2", "t3/wal-proof-gha-r3", "t3/wal-proof-gha-r4", "t3/wal-proof-gha-r5", "t3/wal-proof-gha-r6", "t3/wal-proof-gha-r6-shake", "t3/wal-proof-gha-r7b"]
 permissions:
   contents: read
 concurrency:
@@ -129,7 +129,9 @@ jobs:
             # r5 slot power cuts: fewer than 5 in-window kills in 50 attempts (and no loss) is NOT_COVERED: neither PASS nor FAIL
             hm=$(grep -oE 'hits=[0-9]+ attempts=[0-9]+' "../out/${t##*::}.log" | tail -n 1)
             if [ "$v" = PASS ] && grep -q 'result NOT_COVERED' "../out/${t##*::}.log"; then v=NOT_COVERED; fi
-            echo "CASE ${t##*::} $v rc=$rc ${hm:+$hm }${why}" | tee -a ../out/cases.txt
+            # audit2 ledger ids (coordinator 2026-12-14); one attempt per case, never retried
+            case "$t" in *_r7_a1_*) tg="[RC16FA-01-R6-A1]";; *_r7_a2_*) tg="[RC16FA-01-R6-A2]";; *_r6_a1_*) tg="[RC16FA-01-R5-A1]";; *_r6_a3_*) tg="[RC16FA-01-R5-A3]";; *) tg="[parity]";; esac
+            echo "CASE ${t##*::} $v $tg attempts=1 rc=$rc ${hm:+$hm }${why}" | tee -a ../out/cases.txt
           done
           { echo "### ${{ matrix.side }} rustkube $(sha256sum /opt/rkwal/bin/rustkube | cut -c1-64)"; cat ../out/cases.txt; } >> "$GITHUB_STEP_SUMMARY"
           sha256sum /opt/rkwal/bin/rustkube > ../out/SHA256SUMS
