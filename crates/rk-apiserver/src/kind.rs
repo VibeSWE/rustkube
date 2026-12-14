@@ -4565,6 +4565,16 @@ api_kind!(
         rk_crd::validation::validate_crd_status_update(self, old)
     }
 
+    /// Strategy `WarningsOnCreate`: `unrecognized format` (F-333).
+    fn warnings_on_create(&self) -> Vec<String> {
+        rk_crd::warnings::warnings_on_create(self)
+    }
+
+    /// Strategy `WarningsOnUpdate`: newly introduced `unrecognized format`s.
+    fn warnings_on_update(&self, old: &Self) -> Vec<String> {
+        rk_crd::warnings::warnings_on_update(self, old)
+    }
+
     /// CRD REST `Delete`: the first DELETE only marks the CRD for deletion
     /// (`deletionTimestamp`, the cleanup finalizer, `Terminating=True`); the
     /// finalization controller deletes the instances and then the CRD.
