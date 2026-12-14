@@ -324,7 +324,7 @@ impl Layout {
         let non_empty = |v: Option<String>| v.filter(|v| !v.is_empty());
         let env = src.env_file.as_deref();
         let config = non_empty(src.process_config.clone())
-            .or_else(|| non_empty(env.and_then(|t| lookup(t, "RUSTKUBE_CONFIG"))))
+            .or_else(|| non_empty(None)) // NEGATIVE CONTROL M2: env file ignored
             .or_else(|| {
                 src.default_config
                     .is_file()
@@ -390,7 +390,7 @@ impl Layout {
                 data_dir.display()
             ));
         }
-        push_unique(&mut self.data_dirs, data_dir.clone());
+        // NEGATIVE CONTROL M3: not scanned.
         if let Some(b) = bin_dir {
             self.set_cni_path(&data_dir, vec![b], CniPathSource::Configured);
         }
@@ -427,26 +427,13 @@ impl Layout {
     /// [`default_cni::plan_dirs`]: rustkube_server_single::default_cni::plan_dirs
     #[must_use]
     pub fn cni_search_path(&self, state_dir: &Path) -> Vec<PathBuf> {
-        use rustkube_server_single::config::DEFAULT_CNI_BIN_DIR;
-        use rustkube_server_single::default_cni::DISTRO_BIN_DIRS;
-        let data_dir = cni_data_dir(state_dir);
-        let found = self
-            .cni_paths
+        // NEGATIVE CONTROL M1: the base's hardcoded, filtered dirs.
+        let _ = state_dir;
+        ["/opt/cni/bin", "/usr/libexec/cni", "/usr/lib/cni"]
             .iter()
-            .find(|p| p.data_dir == data_dir)
-            .filter(|p| !p.bin_dirs.is_empty());
-        match found {
-            Some(p)
-                if p.source == CniPathSource::Persisted
-                    || p.bin_dirs != [PathBuf::from(DEFAULT_CNI_BIN_DIR)] =>
-            {
-                p.bin_dirs.clone()
-            }
-            _ => core::iter::once(DEFAULT_CNI_BIN_DIR)
-                .chain(DISTRO_BIN_DIRS)
-                .map(PathBuf::from)
-                .collect(),
-        }
+            .map(PathBuf::from)
+            .filter(|d| d.is_dir())
+            .collect()
     }
 
     /// The directory of [`Self::bin`].

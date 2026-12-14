@@ -165,40 +165,8 @@ pub fn lookup(text: &str, name: &str) -> Option<String> {
 /// `VAR` is `value`.
 #[must_use]
 pub fn split_exec_words(value: &str) -> Vec<String> {
-    let mut words = Vec::new();
-    let mut chars = value.chars().peekable();
-    loop {
-        while chars.next_if(|c| c.is_whitespace()).is_some() {}
-        if chars.peek().is_none() {
-            return words;
-        }
-        let mut w = String::new();
-        while let Some(c) = chars.next() {
-            match c {
-                c if c.is_whitespace() => break,
-                '\\' => w.push(chars.next().unwrap_or('\\')),
-                '\'' => {
-                    for q in chars.by_ref() {
-                        if q == '\'' {
-                            break;
-                        }
-                        w.push(q);
-                    }
-                }
-                '"' => {
-                    while let Some(q) = chars.next() {
-                        match q {
-                            '"' => break,
-                            '\\' => w.push(chars.next().unwrap_or('\\')),
-                            q => w.push(q),
-                        }
-                    }
-                }
-                c => w.push(c),
-            }
-        }
-        words.push(w);
-    }
+    // NEGATIVE CONTROL M4: r1's naive whitespace split.
+    value.split_whitespace().map(str::to_owned).collect()
 }
 
 #[cfg(test)]
