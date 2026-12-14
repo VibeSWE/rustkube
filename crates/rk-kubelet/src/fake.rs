@@ -1412,6 +1412,9 @@ struct RtState {
     /// Remaining `start_container` calls per container name that start the
     /// container but then lose the reply (F-119).
     lose_start_replies: HashMap<String, u32>,
+    /// F-340: like `lose_start_replies`, and the container already exited
+    /// (its script's code) when the reply is lost.
+    exit_before_lost_start_replies: HashMap<String, u32>,
     /// `list_containers` failures armed by every lost start reply (the
     /// runtime is still unreachable right after it).
     list_outage_after_lost_start: u32,
@@ -1657,6 +1660,7 @@ impl FakeRuntime {
                     devcg_refusals: HashMap::new(),
                     device_cgroup: None,
                     lose_start_replies: HashMap::new(),
+                    exit_before_lost_start_replies: HashMap::new(),
                     list_outage_after_lost_start: 0,
                     refuse_remove_running: false,
                     localhost_apparmor: None,
@@ -2235,6 +2239,26 @@ impl FakeRuntime {
         lock(&self.inner.state)
             .lose_start_replies
             .insert(name.to_owned(), n);
+    }
+
+    /// F-340: the next `n` `start_container` calls of containers named
+    /// `name` really start the container, which exits at once with its
+    /// script's code; then the reply is lost ([`ErrorKind::Timeout`]): the
+    /// next listing reports it exited.
+    pub fn exit_before_lost_start_replies(&self, name: &str, n: u32) {
+        lock(&self.inner.state)
+            .exit_before_lost_start_replies
+            .insert(name.to_owned(), n);
+    }
+
+    /// F-340: the sandbox of `pod_uid` turns not-ready (e.g. its namespace
+    /// pins are gone) while its containers keep running.
+    pub fn fail_sandbox_keeping_containers(&self, pod_uid: &str) {
+        let mut st = lock(&self.inner.state);
+        if let Some(s) = st.sandboxes.get_mut(pod_uid) {
+            s.1 = false;
+        }
+        RtInner::emit(&st, pod_uid, "", RuntimeEventKind::SandboxChanged);
     }
 
     /// Every lost start reply ([`Self::lose_start_replies`]) also fails the
@@ -3114,6 +3138,20 @@ impl PodRuntime for FakeRuntime {
                 let mut st = lock(&self.inner.state);
                 if let Some(c) = st.containers.get_mut(id) {
                     c.exit_task = task;
+                }
+                if let Some(n) = st
+                    .exit_before_lost_start_replies
+                    .get_mut(&name)
+                    .filter(|n| **n > 0)
+                {
+                    *n -= 1;
+                    RtInner::op(&mut st, format!("start_reply_lost {name}#{attempt}"));
+                    drop(st);
+                    self.inner.exit(id, script.code_for(attempt), 0);
+                    return ready(Err(err(
+                        ErrorKind::Timeout,
+                        format!("injected lost start reply for {name:?}"),
+                    )));
                 }
                 if let Some(n) = st.lose_start_replies.get_mut(&name).filter(|n| **n > 0) {
                     *n -= 1;
