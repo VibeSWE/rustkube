@@ -95,6 +95,7 @@ pub mod server;
 pub mod service;
 pub mod shadow;
 pub mod snapshot;
+pub mod systemd_env;
 pub mod uninstall;
 
 /// Exit code of a usage error.
