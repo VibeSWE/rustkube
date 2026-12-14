@@ -55,16 +55,17 @@
 use core::ops::ControlFlow;
 use std::collections::VecDeque;
 
-use crate::error::{Result, WalError, WalErrorKind, err, unsupported_format};
+use crate::error::{Result, WalError, WalErrorKind, err, interior_damage, unsupported_format};
 use crate::frame::{
     BLOCK, BLOCK_U64, BatchBuf, FRAME_HEADER_LEN, FrameError, FrameHeader, HeaderState,
     LEGACY_MAX_FRAME_BYTES, RecordRef, Records, SegmentHeader, classify_segment_header,
-    decode_frame, encode_frame, encode_segment_header_versioned, frame_len_for, frame_payload_cap,
-    max_frame_len, max_single_record_len, needs_large_segment, peek_frame_len, split_frame_payload,
+    decode_frame, decode_successor, encode_frame, encode_segment_header_versioned, frame_len_for,
+    frame_payload_cap, max_frame_len, max_single_record_len, needs_large_segment, peek_frame_len,
+    split_frame_payload,
 };
 use crate::io::{AlignedBuf, BlockStore, Geometry};
 use crate::recovery::{
-    ChainBreakPolicy, RecoveryReport, SegmentInfo, SlotState, StopReason, Window,
+    ChainBreakPolicy, InteriorDamage, RecoveryReport, SegmentInfo, SlotState, StopReason, Window,
 };
 
 /// Options for [`WalEngine::open`].
@@ -181,6 +182,7 @@ impl<S: BlockStore> WalEngine<S> {
     /// activates a fresh slot with a new epoch.
     pub fn open(store: S, opts: EngineOptions) -> Result<Self> {
         let mut eng = Self::recovered(store, opts.chain_break)?;
+        eng.check_interior_damage(opts.chain_break, opts.compacted_index)?;
         let reset_to = eng.check_compaction_floor(opts.compacted_index)?;
         eng.compacted_index = opts.compacted_index;
         eng.store.prepare_for_writes()?;
@@ -204,6 +206,7 @@ impl<S: BlockStore> WalEngine<S> {
         mut validate: impl FnMut(RecordRef<'_>) -> ControlFlow<()>,
     ) -> Result<Option<Self>> {
         let mut eng = Self::recovered(store, opts.chain_break)?;
+        eng.check_interior_damage(opts.chain_break, opts.compacted_index)?;
         let reset_to = eng.check_compaction_floor(opts.compacted_index)?;
         eng.compacted_index = opts.compacted_index;
         let from = eng.first_index();
@@ -247,9 +250,13 @@ impl<S: BlockStore> WalEngine<S> {
     /// [`Self::compacted_index`] is `first_index - 1`, so [`Self::replay`] serves every
     /// surviving record even when the ring already recycled its prefix (where
     /// [`Self::open`] with a lower floor fails with [`WalErrorKind::MissingPrefix`]).
-    /// The engine is poisoned: every [`Self::commit`] fails.
+    /// The engine is poisoned: every [`Self::commit`] fails. Under
+    /// [`ChainBreakPolicy::Refuse`], interior damage ([`crate::recovery`], step 3a) is refused
+    /// like in [`Self::open`] with no floor: a read-only consumer (cold snapshot save, repair
+    /// preflight, export) must never publish a log that silently lost acknowledged records.
     pub fn open_read_only(store: S, chain_break: ChainBreakPolicy) -> Result<Self> {
         let mut eng = Self::recovered(store, chain_break)?;
+        eng.check_interior_damage(chain_break, 0)?;
         eng.compacted_index = eng.first_index().saturating_sub(1);
         eng.poisoned = true;
         Ok(eng)
@@ -294,6 +301,19 @@ impl<S: BlockStore> WalEngine<S> {
             ));
         }
         Ok(eng)
+    }
+
+    /// Under [`ChainBreakPolicy::Refuse`], refuses (read-only, nothing modified) when interior
+    /// damage in the newest segment hides a record above `compacted` ([`crate::recovery`],
+    /// step 3a). [`ChainBreakPolicy::TruncateToPrefix`] keeps the valid prefix, as for a chain
+    /// break, and leaves the finding in [`RecoveryReport::interior_damage`].
+    fn check_interior_damage(&self, policy: ChainBreakPolicy, compacted: u64) -> Result<()> {
+        match self.report.interior_damage {
+            Some(d) if policy == ChainBreakPolicy::Refuse && d.last_hidden_index > compacted => {
+                Err(interior_damage(d.slot, d.offset))
+            }
+            _ => Ok(()),
+        }
     }
 
     /// Read-only compaction-floor checks (module docs). `Some(next_index)` when the ring must
@@ -347,6 +367,7 @@ impl<S: BlockStore> WalEngine<S> {
             ..RecoveryReport::default()
         };
         let mut prev: Option<SegmentInfo> = None;
+        let mut newest: Option<SegmentHeader> = None;
         for &(_, slot, h) in &candidates {
             let continues = prev.is_none_or(|p| {
                 h.epoch > p.epoch && h.base_seq == p.next_seq && h.base_index == p.next_index
@@ -376,7 +397,14 @@ impl<S: BlockStore> WalEngine<S> {
             self.set_slot(slot, SlotState::Live(info));
             self.chain.push_back(slot);
             prev = Some(info);
+            newest = Some(h);
         }
+        rep.interior_damage = match (prev, newest) {
+            (Some(p), Some(h)) if rep.tail_stop != Some(StopReason::SegmentFull) => {
+                self.scan_interior_damage(&h, &p)?
+            }
+            _ => None,
+        };
         if let Some(p) = prev {
             rep.next_seq = p.next_seq;
             rep.next_index = p.next_index;
@@ -436,6 +464,51 @@ impl<S: BlockStore> WalEngine<S> {
                 Step::Stop(stop) => return Ok((info, stop, frames)),
             }
         }
+    }
+
+    /// Step 3a of [`crate::recovery`]: probes every block after the newest segment's stop at
+    /// `at.end_offset` for a CRC-valid frame of the same epoch with `seq >= at.next_seq`
+    /// ([`decode_successor`]). Read-only; reads the rest of the segment once in window-sized
+    /// sequential chunks (open-time only; nothing on the commit path). A matching frame is
+    /// skipped whole, anything else one block at a time.
+    fn scan_interior_damage(
+        &mut self,
+        h: &SegmentHeader,
+        at: &SegmentInfo,
+    ) -> Result<Option<InteriorDamage>> {
+        let seg_len = self.geo.segment_len;
+        let mut win = Window::default();
+        let mut off = at.end_offset.saturating_add(BLOCK_U64);
+        let mut last_hidden: Option<u64> = None;
+        while seg_len.saturating_sub(off) >= BLOCK_U64 {
+            self.fill(&mut win, at.slot, off, BLOCK)?;
+            let avail = seg_len.saturating_sub(off);
+            let flen = peek_frame_len(win.view(self.buf.as_slice(), off, BLOCK))
+                .filter(|&l| l as u64 <= avail);
+            let mut step = BLOCK_U64;
+            if let Some(flen) = flen {
+                if flen > self.buf.len() {
+                    self.buf.ensure(flen)?;
+                    win = Window::default();
+                }
+                self.fill(&mut win, at.slot, off, flen)?;
+                let bytes = win.view(self.buf.as_slice(), off, flen);
+                if let Some(fh) = decode_successor(bytes, h.epoch, at.next_seq) {
+                    let last = fh
+                        .first_index
+                        .saturating_add(u64::from(fh.record_count))
+                        .saturating_sub(1);
+                    last_hidden = Some(last_hidden.map_or(last, |m| m.max(last)));
+                    step = flen as u64;
+                }
+            }
+            off = off.saturating_add(step);
+        }
+        Ok(last_hidden.map(|last_hidden_index| InteriorDamage {
+            offset: at.end_offset,
+            last_hidden_index,
+            slot: at.slot,
+        }))
     }
 
     /// Streams every independently readable record of orphan segment `h` to `f` without

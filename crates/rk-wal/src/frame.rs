@@ -624,6 +624,38 @@ pub fn decode_frame(buf: &[u8], expect: Expect) -> Result<(FrameHeader, &[u8]), 
     Ok((h, payload))
 }
 
+/// Header of the frame at the start of `buf` when it is a **CRC-valid frame of segment epoch
+/// `epoch` with `seq >= min_seq`**, else `None` (structure, length and CRC are checked; record
+/// framing is not).
+///
+/// Recovery probes the blocks after the first invalid frame of the newest segment with this
+/// (`crate::recovery`, interior damage). Frames are appended strictly in order and each write is
+/// durable before the next one starts, and an epoch names exactly one activation of one slot,
+/// so such a frame proves the invalid frame before it was once durable: media damage, not a
+/// torn tail. A leftover frame of the slot's previous life carries another epoch and never
+/// matches.
+#[must_use]
+pub fn decode_successor(buf: &[u8], epoch: u64, min_seq: u64) -> Option<FrameHeader> {
+    let flen = peek_frame_len(buf)?;
+    let frame = buf.get(..flen)?;
+    let hdr = frame.get(..FRAME_HEADER_LEN)?;
+    let h = FrameHeader {
+        epoch: le_u64(hdr, 8),
+        seq: le_u64(hdr, 16),
+        first_index: le_u64(hdr, 24),
+        payload_len: le_u32(hdr, 32),
+        record_count: le_u32(hdr, 36),
+        frame_len: le_u32(hdr, 40),
+    };
+    if h.epoch != epoch || h.seq < min_seq {
+        return None;
+    }
+    let plen = usize::try_from(h.payload_len).ok()?;
+    let payload = frame.get(FRAME_HEADER_LEN..FRAME_HEADER_LEN.checked_add(plen)?)?;
+    let computed = crc32c_append(crc32c(hdr.get(..44)?), payload);
+    (le_u32(hdr, 44) == computed).then_some(h)
+}
+
 /// Classifies a CRC-valid payload whose records do not add up: the first malformed prefix
 /// naming an unknown kind is [`FrameError::UnknownRecordKind`], anything else `BadRecords`.
 #[cold]

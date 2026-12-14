@@ -142,7 +142,9 @@ pub use probe::{
 pub use probe_cache::{
     CacheMiss, CacheOutcome, CacheWrite, CheckFailure, IdentityField, ProbeCache,
 };
-pub use recovery::{ChainBreakPolicy, RecoveryReport, SegmentInfo, SlotState, StopReason};
+pub use recovery::{
+    ChainBreakPolicy, InteriorDamage, RecoveryReport, SegmentInfo, SlotState, StopReason,
+};
 pub use stats::LatencyStats;
 pub use wal::{CommitStats, SCRATCH_IDLE_ROUNDS, Wal};
 
