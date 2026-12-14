@@ -3,7 +3,7 @@
 //!
 //! | Journal state | Mounted? | Global stage | Pod publication |
 //! | :--- | :--- | :--- | :--- |
-//! | `complete` | yes | `Staged` | `Published` |
+//! | `complete` | yes | `Staged` | `Publishing`, *recovered*: `NodePublishVolume` runs again (idempotent; the driver verifies the target is still its publication of this volume) with current secrets / publish context before `Published`; never an ownership walk, the journal stays `complete`, a failure keeps the mount |
 //! | `complete` | no | `Staging` (reboot: re-stage) | `Publishing` (reboot: re-publish) |
 //! | `pending` | yes | `Staged` (mountinfo proves it) | `Publishing` (local `fsGroup` + journal finalization still due) **and an unresolved hold** until it is `Published` or unmounted |
 //! | `pending` | no | `Staging` | `Publishing` |
@@ -50,7 +50,7 @@
 //! world has been populated (`VolumeManager::mark_desired_state_populated`),
 //! so a restarting kubelet never unmounts volumes of still-running pods.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -76,7 +76,8 @@ pub struct ReconstructionReport {
     pub staged: usize,
     /// Global CSI stages with uncertain outcome (`Staging` / `Unstaging`).
     pub uncertain_stages: usize,
-    /// Pod publications confirmed (`Published`).
+    /// Pod publications whose `complete` journal is backed by a live
+    /// mount (*recovered*: re-published before they count as mounted).
     pub published: usize,
     /// Pod publications with uncertain outcome (including journals whose
     /// mount is gone, and mounts whose local setup is unfinished).
@@ -104,6 +105,26 @@ pub struct ReconstructionReport {
     /// Non-fatal problems (corrupt journals, unreadable dirs, unrecognized
     /// layouts left in place).
     pub errors: Vec<String>,
+    /// Every PV-backed CSI volume found (stages and publications) with the
+    /// PV names its journals record and the pods holding it, so a caller
+    /// can reserve each recovered identity before accepting new work.
+    pub volumes: Vec<RecoveredVolume>,
+}
+
+/// A recovered, non-ephemeral CSI volume ([`ReconstructionReport::volumes`]).
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RecoveredVolume {
+    /// Driver.
+    pub driver: String,
+    /// Volume handle.
+    pub volume_handle: String,
+    /// PV names (`specVolumeName`) recorded by its journals.
+    pub pv_names: BTreeSet<String>,
+    /// Some journal recorded no PV name (written before it was recorded):
+    /// the PV behind it is not known from disk.
+    pub unnamed: bool,
+    /// Pods with a publication of it or a pin on its stage.
+    pub pods: BTreeSet<PodUid>,
 }
 
 /// Subdirectory names of `dir` (`Ok(empty)` if `dir` does not exist).
@@ -166,9 +187,28 @@ struct Ctx<'a> {
     /// Re-scan only: unmounted, journal-less pod CSI volume directories
     /// (see [`Rescan::orphans`]).
     orphans: Vec<(PodUid, String)>,
+    /// Recovered identities by `(driver, handle)`.
+    volumes: BTreeMap<(String, String), RecoveredVolume>,
 }
 
 impl Ctx<'_> {
+    fn record_volume(&mut self, j: &VolData, pods: impl IntoIterator<Item = PodUid>) {
+        let v = self
+            .volumes
+            .entry((j.driver_name.clone(), j.volume_handle.clone()))
+            .or_insert_with(|| RecoveredVolume {
+                driver: j.driver_name.clone(),
+                volume_handle: j.volume_handle.clone(),
+                ..RecoveredVolume::default()
+            });
+        if j.pv_name.is_empty() {
+            v.unnamed = true;
+        } else {
+            v.pv_names.insert(j.pv_name.clone());
+        }
+        v.pods.extend(pods);
+    }
+
     fn remove_stale(&mut self, rel_parent: &str, name: &str, abs: PathBuf) {
         match crate::fsops::cleanup_dir(self.root, self.paths, self.mounts, rel_parent, name) {
             Ok(()) => self.report.removed_stale_dirs.push(abs),
@@ -252,6 +292,12 @@ impl Ctx<'_> {
                 if j.driver_name == driver && sha256_hex(j.volume_handle.as_bytes()) == hash =>
             {
                 let key = UniqueVolumeName::csi(&j.driver_name, &j.volume_handle);
+                let consumers: Vec<PodUid> = j
+                    .consumers
+                    .iter()
+                    .filter_map(|c| PodUid::new(c.clone()).ok())
+                    .collect();
+                self.record_volume(&j, consumers.iter().cloned());
                 let global = global_state(j.state, mounted);
                 if global == GlobalMountState::Staged {
                     self.report.staged += 1;
@@ -270,8 +316,7 @@ impl Ctx<'_> {
                 v.global = global;
                 v.stage_required = Some(true);
                 v.reconstructed = true;
-                v.consumers
-                    .extend(j.consumers.into_iter().filter_map(|c| PodUid::new(c).ok()));
+                v.consumers.extend(consumers);
                 self.accounted.insert(staging);
             }
             Ok(Some(_)) => self.report.errors.push(format!(
@@ -305,17 +350,26 @@ impl Ctx<'_> {
         match loaded {
             Ok(Some(j)) => {
                 let ephemeral = j.volume_lifecycle_mode == "Ephemeral";
+                if !ephemeral {
+                    self.record_volume(&j, [pod.clone()]);
+                }
                 let key = if ephemeral {
                     UniqueVolumeName::pod_scoped(VolumePlugin::Csi, pod, name)
                 } else {
                     UniqueVolumeName::csi(&j.driver_name, &j.volume_handle)
                 };
-                let state = pod_state(j.state, mounted);
-                if state == PodMountState::Published {
+                // Upstream reconstructs every mounted volume as uncertain and
+                // runs `SetUp` again: a live `complete` publication is
+                // re-published (and re-verified by its driver) before it
+                // counts as `Published`, without any ownership change.
+                let recovered = pod_state(j.state, mounted) == PodMountState::Published;
+                let state = if recovered {
                     self.report.published += 1;
+                    PodMountState::Publishing
                 } else {
                     self.report.uncertain_publications += 1;
-                }
+                    pod_state(j.state, mounted)
+                };
                 let alias = if !j.alias.is_empty() {
                     j.alias.clone()
                 } else if !j.spec_vol_id.is_empty() {
@@ -355,12 +409,14 @@ impl Ctx<'_> {
                         state,
                         applied: None,
                         reconstructed: true,
+                        recovered,
+                        remount: false,
                     },
                 );
                 // Only a driver-confirmed publication attributes the live
                 // mount: a `pending` / `tearingDown` journal may sit on a
                 // mount of a different volume's stage (hold it instead).
-                if state == PodMountState::Published {
+                if recovered {
                     self.accounted.insert(target);
                 }
             }
@@ -410,6 +466,8 @@ impl Ctx<'_> {
                 state,
                 applied: None,
                 reconstructed: true,
+                recovered: false,
+                remount: false,
             },
         );
         self.report.builtin += 1;
@@ -521,6 +579,7 @@ pub(crate) fn rescan_pod_tree(
         accounted: BTreeSet::new(),
         rescan: true,
         orphans: Vec::new(),
+        volumes: BTreeMap::new(),
     };
     let pods_dir = paths.pods_dir();
     let rel: Vec<&str> = dir
@@ -587,6 +646,7 @@ pub(crate) fn reconstruct(
         accounted: BTreeSet::new(),
         rescan: false,
         orphans: Vec::new(),
+        volumes: BTreeMap::new(),
     };
     ctx.scan_globals();
     ctx.scan_pods();
@@ -595,6 +655,7 @@ pub(crate) fn reconstruct(
     ctx.report.unresolved_mounts.dedup();
     ctx.report.unreadable_dirs.sort();
     ctx.report.unreadable_dirs.dedup();
+    ctx.report.volumes = ctx.volumes.into_values().collect();
     (ctx.asw, ctx.report)
 }
 
