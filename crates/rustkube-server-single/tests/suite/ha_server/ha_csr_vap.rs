@@ -11,13 +11,18 @@
 //!    the new term rewrites nothing for it, and an ill-typed edit's new
 //!    generation is observed and type checked by the NEW term (its one
 //!    status write is in the new holder's audit ring, made by the upstream
-//!    controller identity, with upstream's warning; RC16FB-03-A).
+//!    controller identity, with upstream's warning; RC16FB-03-A);
+//! 3. a policy on a custom resource whose CRD is not yet served is complete
+//!    at `{}`; once the CRD's schema is served, the takeover's re-list does
+//!    not rewrite it at the same generation (RC16FB-03-D, upstream
+//!    `controller.go:147-154`): its `resourceVersion` and the new holder's
+//!    status writes for it, captured before the handover, are unchanged.
 
 use super::ha_coredns::{boot, hand_over, leading};
 use super::*;
 use crate::rc17_csr_vap::{
     Api, CONFUSED_WARNING, check_authenticates, check_client_cert, create_policy_for,
-    issue_client_cert, observed, set_expression, status_writes, type_checking,
+    create_widget_crd, issue_client_cert, observed, set_expression, status_writes, type_checking,
 };
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -54,16 +59,43 @@ async fn ha_leader_term_signs_client_csrs_and_observes_vap_generations_across_ta
     assert_eq!(v["status"]["typeChecking"], type_checking(&[]), "{v}");
     assert_eq!(status_writes(hs[first].audit(), "rc17-ha-policy"), 1);
 
+    // 3. A policy on a kind that is not served yet: complete at `{}`.
+    create_policy_for(
+        &api(follower),
+        "rc17-ha-widgets",
+        ("rc17.example.com", "v1", "widgets"),
+        "object.spec.size > 'x'",
+    )
+    .await;
+    let v = observed(&api(first), "rc17-ha-widgets", 1).await;
+    assert_eq!(v["status"]["typeChecking"], type_checking(&[]), "{v}");
+    let widgets_rv = v["metadata"]["resourceVersion"].clone();
+    // The schema becomes served (on the voter that will lead next) after
+    // the result was written; a check now would warn.
+    create_widget_crd(&api(follower)).await;
+    let widgets_before = status_writes(hs[follower].audit(), "rc17-ha-widgets");
+    let before = status_writes(hs[follower].audit(), "rc17-ha-policy");
+
     // Controller Lease moves; the new term observes the next generation.
     hand_over(&hs, follower).await;
     assert!(hs[follower].controllers_leading());
-    let before = status_writes(hs[follower].audit(), "rc17-ha-policy");
     tokio::time::sleep(Duration::from_millis(1500)).await;
     assert_eq!(
         status_writes(hs[follower].audit(), "rc17-ha-policy"),
         before,
         "the new term's re-list rewrites nothing for an observed, checked generation"
     );
+    assert_eq!(
+        status_writes(hs[follower].audit(), "rc17-ha-widgets"),
+        widgets_before,
+        "a stored `{{}}` is complete although its kind's schema is now served"
+    );
+    let (code, v) = api(follower)
+        .get("/apis/admissionregistration.k8s.io/v1/validatingadmissionpolicies/rc17-ha-widgets")
+        .await;
+    assert_eq!(code, 200, "{v}");
+    assert_eq!(v["metadata"]["resourceVersion"], widgets_rv, "{v}");
+    assert_eq!(v["status"]["typeChecking"], type_checking(&[]), "{v}");
     let generation =
         set_expression(&api(first), "rc17-ha-policy", "object.spec.replicas > '1'").await;
     assert_eq!(generation, 2);
