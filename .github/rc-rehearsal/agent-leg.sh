@@ -127,6 +127,9 @@ on rkB "set -e; sudo -n install -d -m 0700 /etc/rustkube; sudo -n install -m 060
     'ExecStartPre=/bin/mkdir -p /sys/fs/cgroup/rustkube $AGENT_DATA/logs $AGENT_DATA/kubelet/pods' \
     'ExecStart=' 'ExecStart=/usr/local/bin/rustkube __anchor --socket rustkube-agent-rt -- /usr/local/bin/rustkube __rt --anchor rustkube-agent-rt --run-dir /run/rustkube --launch /usr/local/bin/rustkube --log-root $AGENT_DATA/logs --volume-root $AGENT_DATA/kubelet/pods --cgroup-parent /sys/fs/cgroup/rustkube' \
     | sudo -n tee /etc/systemd/system/rustkube-agent-rt.service.d/rk-rehearsal.conf >/dev/null
+  # the node identity moves with the data dir: a bootstrap token may not claim an existing Node (NodeIdentityAlreadyClaimed),
+  # so the custom --data-dir starts as a copy of the harness worker's (its client cert), without its CNI journals
+  sudo -n rm -rf $AGENT_DATA; sudo -n mkdir -p \$(dirname $AGENT_DATA); sudo -n cp -a $WD/agent-data $AGENT_DATA; sudo -n rm -rf $AGENT_DATA/cni
   sudo -n systemctl daemon-reload; sudo -n systemctl start rustkube-agent-rt.service rustkube-agent.service; echo UNITS_UP" \
   | grep -q UNITS_UP || die "install agent units"
 echo "NOTE F-323 workaround: drop-ins replace the agent unit's ExecStart (rustkube agent \$RUSTKUBE_AGENT_ARGS) and the rt unit's data-dir paths ($AGENT_DATA); env file = $(sed 's/--bootstrap-kubeconfig [^ ]*/--bootstrap-kubeconfig <file>/' "$O/rustkube.env")" | tee -a "$O/cases.txt"
