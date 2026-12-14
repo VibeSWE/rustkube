@@ -185,7 +185,8 @@ impl Entry {
     /// one attempt; `true` if it changed. A newer attempt replaces the
     /// current one (which becomes `last` when it had exited); the same
     /// attempt and id advance its state (intent → running → exited; a real
-    /// exit replaces the recovery guess, a running observation revives it).
+    /// exit replaces the recovery guess, the runtime's exit replaces one
+    /// taken from the published status, a running observation revives it).
     /// Anything older, or another id, changes nothing.
     pub fn observe(&mut self, o: &Observed, from_status: bool) -> bool {
         let cur = &self.current;
@@ -205,8 +206,11 @@ impl Entry {
         // The runtime's own record of the attempt is positive evidence: a
         // hold that rested on the published status alone ends.
         let unheld = !from_status && core::mem::take(&mut self.held);
+        // F340-R3-3: an exit taken from the published status is replaced
+        // by the runtime's own record of the same attempt.
+        let status_exit = self.from_status && !from_status && o.phase == Phase::Exited;
         let advance = match (cur.phase, o.phase) {
-            (Phase::Exited, Phase::Exited | Phase::Running) => cur.synthetic,
+            (Phase::Exited, Phase::Exited | Phase::Running) => cur.synthetic || status_exit,
             (Phase::Exited, _) | (Phase::Running, Phase::Unknown) => false,
             (Phase::Unknown, Phase::Running) => true,
             (c, n) => n > c,
@@ -569,8 +573,12 @@ mod tests {
         assert!(!e.recover_lost(8), "an exit is never recovered again");
         assert!(e.observe(&obs(0, Phase::Exited, Some(0)), true));
         assert!(!e.current.synthetic && e.from_status);
+        // F340-R3-3: the runtime's own exit replaces one taken from the
+        // published status; after that, real exits are final.
+        assert!(e.observe(&obs(0, Phase::Exited, Some(1)), false));
+        assert!(!e.from_status && e.current.exit.as_ref().unwrap().code == 1);
         assert!(
-            !e.observe(&obs(0, Phase::Exited, Some(1)), false),
+            !e.observe(&obs(0, Phase::Exited, Some(2)), false),
             "real exits are final"
         );
     }
