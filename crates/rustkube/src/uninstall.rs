@@ -430,7 +430,7 @@ pub fn resolve_roles(
     } else {
         roles.clone()
     };
-    if legacy && role == Role::Agent && !picked.has_agent() {
+    if legacy && role == Role::Agent && !picked.has_agent() && role != Role::Agent {
         return Err(format!(
             "nothing to uninstall for the agent role: {} is the rc16 `--join` unit, a joining \
              server's, and no agent is installed. Nothing was changed; remove it with \
@@ -527,7 +527,7 @@ pub fn resolve_roles(
     if legacy {
         let unit = crate::service::AGENT_UNIT;
         match role {
-            Role::Server => layout.units.push(unit.to_owned()),
+            Role::Server => {}
             Role::Agent => layout.units.retain(|u| u != unit),
             Role::All => {}
         }
