@@ -1046,25 +1046,11 @@ impl SharedIpam {
         }
     }
 
-    /// Transitional (until the server's own claim takes the turn, next
-    /// slice): one fresh snapshot under the turn.
-    ///
-    /// # Errors
-    /// [`AllocationGuard::refresh`].
-    pub async fn refresh<C: RkClient>(
-        &self,
-        client: &C,
-        ctx: &RequestContext,
-    ) -> Result<Vec<Node>, ClientError> {
-        let mut turn = self.begin_allocation().await;
-        turn.refresh(client, ctx).await
-    }
-
-    /// Transitional (next slice): the server's own claim, held until its
-    /// Node names a range.
+    /// One whole allocation for `node` without a snapshot (tests).
+    #[cfg(test)]
     #[must_use]
     pub fn allocate(&self, node: &str) -> Option<String> {
-        self.with(|a| a.allocate_for(node, None))
+        self.with(|a| a.allocate(node))
     }
 }
 

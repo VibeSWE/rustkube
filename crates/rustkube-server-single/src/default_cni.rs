@@ -460,12 +460,12 @@ pub fn write_owned(dir: &Path, contents: &str) -> Result<WriteOutcome, ServerErr
         Err(e) if e.kind() == std::io::ErrorKind::InvalidData => {
             return Ok(WriteOutcome::Foreign);
         }
-        Err(e) => return Err(write_err(&path, &e)),
+        Err(e) => return Err(write_err("read", &path, &e)),
     }
-    std::fs::create_dir_all(dir).map_err(|e| write_err(dir, &e))?;
+    std::fs::create_dir_all(dir).map_err(|e| write_err("create the directory of", dir, &e))?;
     let tmp = dir.join(format!(".{FILE_NAME}.tmp"));
-    std::fs::write(&tmp, contents).map_err(|e| write_err(&tmp, &e))?;
-    std::fs::rename(&tmp, &path).map_err(|e| write_err(&path, &e))?;
+    std::fs::write(&tmp, contents).map_err(|e| write_err("write", &tmp, &e))?;
+    std::fs::rename(&tmp, &path).map_err(|e| write_err("rename into place", &path, &e))?;
     Ok(WriteOutcome::Written)
 }
 
@@ -483,12 +483,12 @@ pub fn remove_owned(dir: &Path) -> Result<bool, ServerError> {
         Ok(_) => return Ok(false),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(false),
         Err(e) if e.kind() == std::io::ErrorKind::InvalidData => return Ok(false),
-        Err(e) => return Err(write_err(&path, &e)),
+        Err(e) => return Err(write_err("read before removing", &path, &e)),
     }
     match std::fs::remove_file(&path) {
         Ok(()) => Ok(true),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-        Err(e) => Err(write_err(&path, &e)),
+        Err(e) => Err(write_err("remove", &path, &e)),
     }
 }
 
@@ -517,7 +517,7 @@ fn verify_absent(path: &Path, read: std::io::Result<String>) -> Result<(), Serve
         {
             Ok(())
         }
-        Err(e) => Err(write_err(path, &e)),
+        Err(e) => Err(write_err("re-read after removing", path, &e)),
     }
 }
 
@@ -539,8 +539,8 @@ fn is_owned(raw: &str) -> bool {
 
 #[cold]
 #[inline(never)]
-fn write_err(path: &Path, e: &std::io::Error) -> ServerError {
-    err_io(format!("write default CNI config {}: {e}", path.display()))
+fn write_err(step: &str, path: &Path, e: &std::io::Error) -> ServerError {
+    err_io(format!("{step} default CNI config {}: {e}", path.display()))
         .with_code(ErrorCode::CniDefaultConfigUnwritable)
 }
 
@@ -1062,5 +1062,34 @@ mod tests {
             detail.contains(r#"ignored="" shadowed="""#) && !detail.contains("not used"),
             "{detail}"
         );
+    }
+
+    /// F-326 D11: a failed step names itself and the path (the server
+    /// withholds the local kubelet on it, `env.cni-default-config-unwritable`,
+    /// instead of failing startup); here an owned path that is not a file.
+    #[test]
+    fn a_failed_step_names_itself_and_its_path() {
+        for (backend, step) in [
+            (PodNetworkBackend::HostGw, "read default CNI config"),
+            (
+                PodNetworkBackend::Vxlan,
+                "read before removing default CNI config",
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+            let mut cfg = cfg_with(tmp.path(), &REQUIRED_PLUGINS);
+            cfg.pod_overlay.backend = backend;
+            let path = conf_dir(&cfg.data_dir).join(FILE_NAME);
+            std::fs::create_dir_all(&path).unwrap_or_else(|e| panic!("mkdir: {e}"));
+            let Err(e) = effective(&cfg, Some("10.244.0.0/24")) else {
+                panic!("{backend:?}: a directory in place of the config must fail");
+            };
+            assert_eq!(e.code(), ErrorCode::CniDefaultConfigUnwritable, "{e}");
+            let text = e.to_string();
+            assert!(
+                text.contains(step) && text.contains(&path.display().to_string()),
+                "{backend:?}: {text}"
+            );
+        }
     }
 }
