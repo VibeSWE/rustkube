@@ -619,11 +619,25 @@ impl Layout {
     }
 
     /// Applies every data dir's persisted [`node_cni_settings`] (searched
-    /// before the configuration); a record that cannot be read is a warning
-    /// and the configured dirs alone apply.
+    /// before the configuration), each opened without following a symlink
+    /// at or above it or crossing a mount at it
+    /// ([`crate::hostroles::open_input`], U6); a record that cannot be read
+    /// is a warning and the configured dirs alone apply.
     pub fn add_persisted_cni(&mut self, warnings: &mut Vec<String>) {
+        use std::io::Read as _;
         for d in self.data_dirs.clone() {
-            match node_cni_settings::load(&d) {
+            let p = node_cni_settings::path(&d);
+            let mut text = String::new();
+            let read = crate::hostroles::open_input(&p).and_then(|f| {
+                f.take(node_cni_settings::MAX_BYTES + 1)
+                    .read_to_string(&mut text)
+            });
+            let found = match read {
+                Ok(_) => node_cni_settings::decode(&text, &p).map(Some),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(e) => Err(format!("{}: {e}", p.display())),
+            };
+            match found {
                 Ok(Some(s)) => self.set_cni_path(&d, s.search_path(), CniPathSource::Persisted),
                 Ok(None) => {}
                 Err(e) => warnings.push(format!(

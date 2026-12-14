@@ -62,12 +62,16 @@
 //! does not start), then its own unit's configured `--cni-bin-dir`s (the
 //! server's config from its unit environment, the agent's argv: what a
 //! node started by an older binary used), keyed by the data dir of each
-//! journal ([`Layout::cni_search_path`]). A plugin it cannot find, or a
-//! journal record it cannot read, fails that step and the run: the data dir
-//! holding the journal is kept even without `--keep-data`, and so is what a
-//! fresh `rustkube uninstall` needs to find it again (the unit files,
-//! `/etc/rustkube`, the binary: [`exec::execute`]); the exact command to
-//! rerun is printed.
+//! journal ([`Layout::cni_search_path`]). Each of those dirs is opened
+//! through the uninstall's handles ([`handles::Handles::plugin_dir`]: no
+//! symlink on the way, not in, at or holding a root by name or through a
+//! bind mount), and the plugins run only through those handles; a node with
+//! an unsafe one gets no `DEL` ([`cni_bin_problems`]). A plugin it cannot
+//! find, or a journal record it cannot read, fails that step and the run:
+//! the data dir holding the journal is kept even without `--keep-data`, and
+//! so is what a fresh `rustkube uninstall` needs to find it again (the
+//! unit files, `/etc/rustkube`, the binary: [`exec::execute`]); the exact
+//! command to rerun is printed.
 //!
 //! **`--keep-data`** keeps the data dirs and `/etc/rustkube` (config, join
 //! token), so a reinstall resumes the same cluster; mounts below the data
@@ -247,16 +251,16 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     } else {
         Vec::new()
     };
-    // F-322: each node's CNI plugin dirs go through the same rule.
-    let bins = cni_bin_problems(&layout, &problems, &crate::colocation::Host);
-    let problems = [problems, bins.clone()].concat();
-    layout.unsafe_paths.clone_from(&problems);
-    // The plan as the host is now: the dry-run output, and the guard
-    // before anything changes.
     let pre = match open_handles(&layout) {
         Ok(h) => h,
         Err(msg) => return refuse(out, err, as_json, &format!("{msg}: nothing was changed")),
     };
+    // F-322: each node's CNI plugin dirs, through the same handles.
+    let bins = cni_bin_problems(&layout, &problems, &pre);
+    let problems = [problems, bins.clone()].concat();
+    layout.unsafe_paths.clone_from(&problems);
+    // The plan as the host is now: the dry-run output, and the guard
+    // before anything changes.
     let (mut sc, scan_warnings) = scan::scan(&layout, &pre);
     unread_cni_journals(&mut sc, &bins);
     warnings.extend(scan_warnings);
@@ -663,27 +667,29 @@ fn fixed_layout(
     Ok(())
 }
 
-/// F-322 / R6-3: the CNI `DEL` of a node's journals runs the plugins of
-/// its search path ([`Layout::cni_search_path`]: persisted, configured or
-/// default dirs), so each of those dirs must lie outside the roles' trees,
-/// also through a symlink or bind mount, like `/opt/cni/bin` in
-/// [`crate::colocation::RENDERED_PATHS`] ([`crate::colocation::check_outside`];
-/// an unreadable mount table fails it too), and none may equal, hold or
-/// lie in a path of `problems` (the table's findings,
+/// F-322 / R6-3 (U5/U6): the CNI `DEL` of a node's journals runs the
+/// plugins of its search path ([`Layout::cni_search_path`]: persisted,
+/// configured or default dirs), so each of those dirs must be safe through
+/// `handles` ([`handles::Handles::plugin_dir`]: no symlink at or above it,
+/// and neither by name nor by its mount's filesystem location in, at or
+/// holding a root of this uninstall), and none may equal, hold or lie in a
+/// path of `problems` (the table's findings,
 /// [`crate::colocation::rendered_path_problems`]). For each node with an
 /// unsafe one and a journal dir: `(<data>/cni, why)`, an unsafe path
 /// ([`Layout::unsafe_paths`]): its journals are not read, so no `DEL` runs,
-/// and its data dir is kept ([`unread_cni_journals`]).
+/// and its data dir is kept ([`unread_cni_journals`]). The `DEL` itself
+/// opens the dirs through the handles again and runs plugins only through
+/// those handles ([`exec::execute`]).
 #[must_use]
 pub fn cni_bin_problems(
     layout: &Layout,
     problems: &[(PathBuf, String)],
-    probe: &dyn crate::colocation::Probe,
+    handles: &handles::Handles,
 ) -> Vec<(PathBuf, String)> {
     let mut out = Vec::new();
     for d in &layout.data_dirs {
         let journal = d.join("cni");
-        if std::fs::symlink_metadata(&journal).is_err() {
+        if matches!(handles.dir(&journal), Ok(None)) {
             continue;
         }
         let unsafe_dir = layout.cni_search_path(&journal).into_iter().find_map(|b| {
@@ -691,7 +697,7 @@ pub fn cni_bin_problems(
                 .iter()
                 .find(|(p, _)| p.starts_with(&b) || b.starts_with(p))
                 .map(|(_, why)| why.clone());
-            let why = listed.or_else(|| crate::colocation::check_outside(&b, probe).err())?;
+            let why = listed.or_else(|| handles.plugin_dir(&b).err())?;
             Some(format!("CNI plugin dir {}: {why}", b.display()))
         });
         if let Some(why) = unsafe_dir {
