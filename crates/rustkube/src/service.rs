@@ -738,7 +738,7 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
              this install checked, so the role already here restarts with them"
         ));
     }
-    let rt = match install(&a, &unit_dir, &units, &plan, err) {
+    let rt = match install(&a, &unit_dir, &units, &plan, err, &colocation::Host) {
         Ok(rt) => rt,
         Err(e) => return fail(err, &e),
     };
@@ -777,6 +777,12 @@ struct Plan {
     /// S3: the other role's unit, restarted after this install's own
     /// units on a dual-role host (so what runs is what was checked).
     restart_other: Option<&'static str>,
+    /// U2: the agent runtime as preflight observed it.
+    rt_obs: RtObs,
+    /// U3: the runtime's `ExecStart=` words after this install (the
+    /// rendered unit, or the installed one on a dual-role server install);
+    /// `None`: no runtime on this host.
+    rt_expected: Option<Vec<String>>,
 }
 
 /// Every check of an install, before anything is written (and all that
@@ -801,23 +807,41 @@ fn preflight(
     let roles = hostroles::query_units()
         .and_then(|u| hostroles::discover(u, &hostroles::read_file))
         .map_err(Stop::Refused)?;
-    let host = HostView {
-        roles: &roles,
-        read: &hostroles::read_file,
-        probe,
-    };
     let inputs = Inputs {
         unit_dir,
         bin,
         check_config: a.check_config.as_deref(),
         no_start: a.no_start,
     };
-    let restart_other = check_host(mode, units, &host, &inputs).map_err(Stop::Refused)?;
-    let rt = rt_plan(mode, units, &roles, probe).map_err(Stop::Refused)?;
+    checks(mode, units, roles, &hostroles::read_file, probe, &inputs)
+}
+
+/// [`preflight`] once the roles are known: [`check_host`] with the agent
+/// runtime observed first ([`observe_rt`], U2), [`rt_plan`], the agent's
+/// files, then [`crate::testhook`] point `u2-confirm` and the runtime
+/// confirmed unchanged ([`confirm_rt`]) as the last check.
+fn checks(
+    mode: &Mode,
+    units: &[(&'static str, String)],
+    roles: hostroles::Roles,
+    read: &dyn Fn(&Path) -> std::io::Result<String>,
+    probe: &dyn colocation::Probe,
+    inputs: &Inputs<'_>,
+) -> Result<Plan, Stop> {
+    let rt_obs = observe_rt(&roles, probe).map_err(Stop::Refused)?;
+    let host = HostView {
+        roles: &roles,
+        read,
+        probe,
+        rt: &rt_obs,
+    };
+    let restart_other = check_host(mode, units, &host, inputs).map_err(Stop::Refused)?;
+    let rt = rt_plan(mode, units, &roles, &rt_obs, probe).map_err(Stop::Refused)?;
+    let rt_expected = rt_expected(mode, units, &roles, probe);
     let files = match mode {
         Mode::Server => None,
         Mode::Agent(join) => {
-            check_agent_command(units, join, &hostroles::read_file).map_err(Stop::Refused)?;
+            check_agent_command(units, join, read).map_err(Stop::Refused)?;
             for root in runtime_roots(&join.data_dir) {
                 real_dirs("--data-dir", &root).map_err(Stop::Failed)?;
             }
@@ -829,12 +853,156 @@ fn preflight(
             )
         }
     };
+    crate::testhook::point("u2-confirm");
+    confirm_rt(&rt_obs, probe).map_err(Stop::Refused)?;
     Ok(Plan {
         roles,
         rt,
         files,
         restart_other,
+        rt_obs,
+        rt_expected,
     })
+}
+
+/// F-324 R7-3 (U2): the agent runtime's process as observed.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+enum RtObs {
+    /// No runtime unit on this host.
+    #[default]
+    Absent,
+    /// Installed and stopped (`inactive` or `failed`, no `MainPID`).
+    Stopped,
+    /// `active`/`running`: its `MainPID`, that process's start time and
+    /// its losslessly decoded argv.
+    Running {
+        pid: u32,
+        start: u64,
+        argv: Vec<String>,
+    },
+}
+
+/// U2: `run` stopped (`false`) or running (`true`); any other state
+/// (`activating`, `reloading`, `refreshing`, `deactivating`, `active`
+/// without a process …) is refused.
+fn rt_running(run: &colocation::UnitRun) -> Result<bool, String> {
+    match (
+        run.active_state.as_str(),
+        run.sub_state.as_str(),
+        run.main_pid,
+    ) {
+        ("active", "running", pid) if pid != 0 => Ok(true),
+        ("inactive" | "failed", _, 0) => Ok(false),
+        (a, s, pid) => Err(format!(
+            "{AGENT_RT_UNIT} is {a}/{s} (MainPID {pid}): a runtime that is not plainly running \
+             or stopped is not checked: nothing was changed; wait until it has settled \
+             (`systemctl status {AGENT_RT_UNIT}`), then rerun"
+        )),
+    }
+}
+
+/// U2: observes the runtime from `first` (its state from systemd): for a
+/// running one, its process start time and raw argv, then [`crate::testhook`]
+/// point `u2-between`, then the unit's state and the same reads again. The
+/// two observations must be identical.
+fn observe_from(
+    first: &colocation::UnitRun,
+    probe: &dyn colocation::Probe,
+) -> Result<RtObs, String> {
+    if !rt_running(first)? {
+        return Ok(RtObs::Stopped);
+    }
+    let pid = first.main_pid;
+    let read = || (probe.start_time(pid), probe.cmdline_bytes(pid));
+    let before = read();
+    crate::testhook::point("u2-between");
+    let again = probe.unit_run(AGENT_RT_UNIT);
+    let after = read();
+    let changed = |what: &str| {
+        format!(
+            "{AGENT_RT_UNIT} {what} while it was checked: nothing was changed; rerun once it \
+             has settled"
+        )
+    };
+    if again.as_ref() != Some(first) || before != after {
+        return Err(changed("changed (state, MainPID or process)"));
+    }
+    let (Some(start), Some(raw)) = before else {
+        return Err(format!(
+            "{AGENT_RT_UNIT} is running but its process cannot be read: stop rustkube-agent and \
+             rustkube-agent-rt (pods on this node restart; `systemctl stop rustkube-agent \
+             rustkube-agent-rt`), then rerun"
+        ));
+    };
+    let argv = colocation::decode_cmdline(&raw).ok_or_else(|| {
+        format!(
+            "{AGENT_RT_UNIT} is running but its command line is not a complete, valid argv: \
+             stop rustkube-agent and rustkube-agent-rt (pods on this node restart; `systemctl \
+             stop rustkube-agent rustkube-agent-rt`), then rerun"
+        )
+    })?;
+    Ok(RtObs::Running { pid, start, argv })
+}
+
+/// U2: the runtime as this install found it ([`observe_from`] from the
+/// state `systemctl show` gave for `roles`).
+fn observe_rt(roles: &hostroles::Roles, probe: &dyn colocation::Probe) -> Result<RtObs, String> {
+    let Some(u) = roles.unit(AGENT_RT_UNIT) else {
+        return Ok(RtObs::Absent);
+    };
+    // Units known from their files only (no `systemctl show`) have no raw
+    // state: running when they have processes, else stopped.
+    let (active, sub) = match (u.active_state.as_str(), u.active) {
+        ("", true) => ("active", "running"),
+        ("", false) => ("inactive", "dead"),
+        (a, _) => (a, u.sub_state.as_str()),
+    };
+    let first = colocation::UnitRun {
+        active_state: active.to_owned(),
+        sub_state: sub.to_owned(),
+        main_pid: u.main_pid.unwrap_or(0),
+    };
+    observe_from(&first, probe)
+}
+
+/// U2: the runtime is still what `obs` saw (same state; for a running one,
+/// the same process with the same argv).
+fn confirm_rt(obs: &RtObs, probe: &dyn colocation::Probe) -> Result<(), String> {
+    if *obs == RtObs::Absent {
+        return Ok(());
+    }
+    let now = probe
+        .unit_run(AGENT_RT_UNIT)
+        .ok_or_else(|| format!("{AGENT_RT_UNIT}: its state cannot be read: nothing was changed"))
+        .and_then(|r| observe_from(&r, probe))?;
+    if now == *obs {
+        return Ok(());
+    }
+    Err(format!(
+        "{AGENT_RT_UNIT} changed during this install's checks (it started, stopped or was \
+         restarted): nothing was changed; rerun"
+    ))
+}
+
+/// U3: the runtime unit's `ExecStart=` words once this install is done.
+fn rt_expected(
+    mode: &Mode,
+    units: &[(&'static str, String)],
+    roles: &hostroles::Roles,
+    probe: &dyn colocation::Probe,
+) -> Option<Vec<String>> {
+    let text = match mode {
+        Mode::Agent(_) => units
+            .iter()
+            .find(|(n, _)| *n == AGENT_RT_UNIT)
+            .map(|(_, t)| t.clone())?,
+        Mode::Server => probe
+            .read(roles.unit(AGENT_RT_UNIT)?.fragment.as_deref()?)
+            .ok()?,
+    };
+    hostroles::unit_settings(core::slice::from_ref(&text))
+        .exec_start
+        .map(|e| e.split_whitespace().map(str::to_owned).collect())
 }
 
 /// Where an agent install's files go: `(token, CA, kubeconfig)`.
@@ -950,6 +1118,8 @@ struct HostView<'a> {
     read: &'a dyn Fn(&Path) -> std::io::Result<String>,
     /// Paths, units and processes ([`colocation::Probe`]).
     probe: &'a dyn colocation::Probe,
+    /// U2: the agent runtime as observed ([`observe_rt`]).
+    rt: &'a RtObs,
 }
 
 /// R3-6 / A2-13: what becomes of a running agent runtime. Its settings
@@ -965,12 +1135,13 @@ fn rt_plan(
     mode: &Mode,
     units: &[(&'static str, String)],
     roles: &hostroles::Roles,
+    obs: &RtObs,
     probe: &dyn colocation::Probe,
 ) -> Result<RtUnit, String> {
     let Mode::Agent(_) = mode else {
         return Ok(RtUnit::Started);
     };
-    let Some(unit) = roles.unit(AGENT_RT_UNIT).filter(|u| u.active) else {
+    let RtObs::Running { argv, .. } = obs else {
         return Ok(RtUnit::Started);
     };
     let text = units
@@ -978,19 +1149,20 @@ fn rt_plan(
         .find(|(n, _)| *n == AGENT_RT_UNIT)
         .map(|(_, t)| t.as_str())
         .ok_or_else(|| format!("no {AGENT_RT_UNIT} rendered"))?;
-    let proposed = text
-        .lines()
-        .find_map(|l| l.strip_prefix("ExecStart="))
-        .and_then(|e| {
-            colocation::rt_args_of(&e.split_whitespace().map(str::to_owned).collect::<Vec<_>>())
-        })
-        .ok_or_else(|| format!("the rendered {AGENT_RT_UNIT} runs no `__rt`"))?;
-    let old = unit
-        .fragment
-        .as_deref()
+    let proposed =
+        unit_rt_args(text).ok_or_else(|| format!("the rendered {AGENT_RT_UNIT} runs no `__rt`"))?;
+    let old = roles
+        .unit(AGENT_RT_UNIT)
+        .and_then(|u| u.fragment.as_deref())
         .and_then(|f| probe.read(f).ok())
         .unwrap_or_default();
-    let running = live_rt_args(unit, probe)?;
+    let running = colocation::rt_args_of(argv).ok_or_else(|| {
+        format!(
+            "{AGENT_RT_UNIT} is running but runs no `rustkube __rt`: stop the agent and its \
+             runtime first (`systemctl stop rustkube-agent rustkube-agent-rt`: this node's pods \
+             stop and restart), then install again"
+        )
+    })?;
     colocation::rt_compatible(&running, &proposed)?;
     // Stale: its unit file differs from the new one. A rerun after an
     // earlier rewrite finds the live arguments differ (R4-4: never file
@@ -1001,27 +1173,6 @@ fn rt_plan(
         stale,
         Some(proposed.as_slice()),
     ))
-}
-
-/// The `__rt` arguments of the running runtime `unit`, from its live
-/// `/proc/<pid>/cmdline`.
-///
-/// # Errors
-/// They cannot be read.
-fn live_rt_args(
-    unit: &hostroles::UnitState,
-    probe: &dyn colocation::Probe,
-) -> Result<Vec<String>, String> {
-    unit.main_pid
-        .and_then(|p| probe.cmdline(p))
-        .and_then(|w| colocation::rt_args_of(&w))
-        .ok_or_else(|| {
-            format!(
-                "{AGENT_RT_UNIT} is running but its command line cannot be read: stop the agent \
-                 and its runtime first (`systemctl stop rustkube-agent rustkube-agent-rt`: this \
-                 node's pods stop and restart), then install again"
-            )
-        })
 }
 
 /// The `__rt` arguments of a runtime unit file's `ExecStart=`.
@@ -1189,7 +1340,7 @@ fn check_host(
             plain_abs_path("--data-dir", &cfg.data_dir)?,
         ),
     };
-    running_rt_is_rendered(roles, &rt_command, host.probe)?;
+    running_rt_is_rendered(host.rt, &rt_command)?;
     if let Mode::Server = mode {
         installed_rt_matches(roles, &agent_facts.data_dir, host.probe)?;
     }
@@ -1338,35 +1489,28 @@ fn peers_can_start(
 /// F-324 R6-2: on a dual-role host a running agent runtime is never
 /// restarted by install-service (that stops the node's pods), so the
 /// runtime that stays must be exactly the one this install renders: the
-/// live command line of the process systemd names (`MainPID`, read once
-/// from `/proc/<pid>/cmdline`; no record file) must equal the rendered
-/// runtime `ExecStart` (`rendered`) word for word. A stopped runtime starts
-/// from the unit written here.
+/// live argv of the process systemd names (observed twice, U2: `MainPID`,
+/// its start time and its losslessly decoded `/proc/<pid>/cmdline`; no
+/// record file) must equal the rendered runtime `ExecStart` (`rendered`)
+/// word for word, empty words included. A stopped runtime is started from
+/// its unit and checked again ([`start_units`]).
 ///
 /// # Errors
 /// A different or unreadable command line, with the coordinated stop.
-fn running_rt_is_rendered(
-    roles: &hostroles::Roles,
-    rendered: &str,
-    probe: &dyn colocation::Probe,
-) -> Result<(), String> {
-    let Some(rt) = roles.unit(AGENT_RT_UNIT).filter(|u| u.active) else {
+fn running_rt_is_rendered(obs: &RtObs, rendered: &str) -> Result<(), String> {
+    let RtObs::Running { argv, .. } = obs else {
         return Ok(());
     };
     let want: Vec<String> = rendered.split_whitespace().map(str::to_owned).collect();
-    let live = rt.main_pid.and_then(|p| probe.cmdline(p));
-    if live.as_deref() == Some(want.as_slice()) {
+    if *argv == want {
         return Ok(());
     }
-    let seen = live.map_or_else(
-        || "its command line cannot be read".to_owned(),
-        |w| format!("it runs `{}`", w.join(" ")),
-    );
     Err(format!(
-        "{AGENT_RT_UNIT} is running and is never restarted by an install, but {seen}, not \
+        "{AGENT_RT_UNIT} is running and is never restarted by an install, but it runs {:?}, not \
          `{rendered}` as this install renders it: stop rustkube-agent and rustkube-agent-rt \
          (pods on this node restart; `systemctl stop rustkube-agent rustkube-agent-rt`), then \
-         rerun"
+         rerun",
+        argv
     ))
 }
 
@@ -1512,16 +1656,6 @@ fn rt_unit_state(running: Option<&[String]>, stale: bool, proposed: Option<&[Str
     }
 }
 
-/// The units install-service (re)starts: all of `names`, except the
-/// agent's runtime unit unless it was not running ([`rt_unit_state`]).
-fn restart_targets<'a>(names: &[&'a str], rt: RtUnit) -> Vec<&'a str> {
-    names
-        .iter()
-        .copied()
-        .filter(|n| rt == RtUnit::Started || *n != AGENT_RT_UNIT)
-        .collect()
-}
-
 /// The unit text without comment lines (the header names the version).
 fn unit_body(text: &str) -> Vec<&str> {
     text.lines().filter(|l| !l.starts_with('#')).collect()
@@ -1533,6 +1667,7 @@ fn install(
     units: &[(&'static str, String)],
     plan: &Plan,
     err: &mut dyn Write,
+    probe: &dyn colocation::Probe,
 ) -> Result<RtUnit, String> {
     if let Some(files) = &plan.files {
         if !commit_agent_files(files, agent_dst())? {
@@ -1554,19 +1689,72 @@ fn install(
     enable.extend(&names);
     systemctl(&enable)?;
     if !a.no_start {
-        let mut restart = vec!["restart"];
-        restart.extend(restart_targets(&names, rt_state));
-        systemctl(&restart)?;
+        start_units(&names, plan, &mut |args: &[&str]| systemctl(args), probe)?;
+    }
+    Ok(rt_state)
+}
+
+/// F-324 R7-3 (U3): (re)starts this install's units, then the other role's
+/// (`plan.restart_other`). The agent runtime is never in a restart job: a
+/// stopped one gets `systemctl start` (idempotent: one started meanwhile is
+/// left as it is), then is observed again ([`observe_from`]) and must run
+/// exactly its unit's `ExecStart=` (`plan.rt_expected`); a running one
+/// must still be the process preflight checked ([`confirm_rt`]). `ctl`
+/// runs one `systemctl` command.
+///
+/// # Errors
+/// A failed job, or a runtime that is not what was checked: the units are
+/// written, and the message names the runtime and the stop that fixes it.
+fn start_units(
+    names: &[&str],
+    plan: &Plan,
+    ctl: &mut dyn FnMut(&[&str]) -> Result<(), String>,
+    probe: &dyn colocation::Probe,
+) -> Result<(), String> {
+    let stop = "the units are written but nothing was restarted: stop rustkube-agent and \
+                rustkube-agent-rt (pods on this node restart; `systemctl stop rustkube-agent \
+                rustkube-agent-rt`), then rerun";
+    if let Some(want) = &plan.rt_expected {
+        if let RtObs::Running { .. } = plan.rt_obs {
+            confirm_rt(&plan.rt_obs, probe).map_err(|e| format!("{e}; {stop}"))?;
+        } else {
+            ctl(&["start", AGENT_RT_UNIT])?;
+            let now = probe
+                .unit_run(AGENT_RT_UNIT)
+                .ok_or_else(|| format!("{AGENT_RT_UNIT}: its state cannot be read; {stop}"))
+                .and_then(|r| observe_from(&r, probe).map_err(|e| format!("{e}; {stop}")))?;
+            match now {
+                RtObs::Running { argv, .. } if argv == *want => {}
+                RtObs::Running { argv, .. } => {
+                    return Err(format!(
+                        "{AGENT_RT_UNIT} runs {argv:?}, not its unit's `{}` (it was started by \
+                         someone else during this install); {stop}",
+                        want.join(" ")
+                    ));
+                }
+                _ => return Err(format!("{AGENT_RT_UNIT} did not start; {stop}")),
+            }
+        }
+    }
+    let restart: Vec<&str> = names
+        .iter()
+        .copied()
+        .filter(|n| *n != AGENT_RT_UNIT)
+        .collect();
+    if !restart.is_empty() {
+        let mut cmd = vec!["restart"];
+        cmd.extend(restart);
+        ctl(&cmd)?;
     }
     if let Some(other) = plan.restart_other {
-        systemctl(&["restart", other]).map_err(|e| {
+        ctl(&["restart", other]).map_err(|e| {
             format!(
                 "{other} (the role already on this host) did not restart with its checked \
                  settings: {e}; see `journalctl -u {other}`"
             )
         })?;
     }
-    Ok(rt_state)
+    Ok(())
 }
 
 /// The agent install's [`AgentJoin`] from the parsed flags (`None`: server).
@@ -2844,11 +3032,6 @@ mod tests {
             RtUnit::Started
         );
         assert_eq!(rt_unit_state(None, false, None), RtUnit::Started);
-        let names = [SERVER_UNIT, AGENT_RT_UNIT, AGENT_UNIT];
-        for rt in [RtUnit::KeptRunning, RtUnit::RestartPending] {
-            assert_eq!(restart_targets(&names, rt), [SERVER_UNIT, AGENT_UNIT]);
-        }
-        assert_eq!(restart_targets(&names, RtUnit::Started), names);
     }
 
     /// A host for [`colocation::Probe`]: files and processes' argv by pid.
@@ -2857,7 +3040,31 @@ mod tests {
         /// Paths that are not executable files (any other is).
         noexec: Vec<PathBuf>,
         files: std::collections::BTreeMap<PathBuf, String>,
+        /// argv by pid, served NUL-terminated through the production
+        /// decoder (`raw` wins).
         cmdlines: std::collections::BTreeMap<u32, Vec<String>>,
+        /// Raw `/proc/<pid>/cmdline` bytes by pid.
+        raw: std::collections::BTreeMap<u32, Vec<u8>>,
+        /// `systemctl show` states by unit (a test may change them).
+        runs: Runs,
+    }
+
+    /// `systemctl show` states by unit, shared with a [`crate::testhook`].
+    type Runs =
+        std::rc::Rc<std::cell::RefCell<std::collections::BTreeMap<String, colocation::UnitRun>>>;
+
+    /// `argv` as `/proc/<pid>/cmdline` holds it.
+    fn cmdline_bytes(argv: &[String]) -> Vec<u8> {
+        argv.iter().flat_map(|w| w.bytes().chain([0])).collect()
+    }
+
+    /// A running unit's state with `pid`.
+    fn running(pid: u32) -> colocation::UnitRun {
+        colocation::UnitRun {
+            active_state: "active".to_owned(),
+            sub_state: "running".to_owned(),
+            main_pid: pid,
+        }
     }
 
     impl colocation::Probe for TestProbe {
@@ -2881,8 +3088,18 @@ mod tests {
                 None => Err(std::io::ErrorKind::NotFound.into()),
             }
         }
-        fn cmdline(&self, pid: u32) -> Option<Vec<String>> {
-            self.cmdlines.get(&pid).cloned()
+        fn cmdline_bytes(&self, pid: u32) -> Option<Vec<u8>> {
+            self.raw
+                .get(&pid)
+                .cloned()
+                .or_else(|| self.cmdlines.get(&pid).map(|w| cmdline_bytes(w)))
+        }
+        fn start_time(&self, pid: u32) -> Option<u64> {
+            let known = self.raw.contains_key(&pid) || self.cmdlines.contains_key(&pid);
+            known.then_some(1000 + u64::from(pid))
+        }
+        fn unit_run(&self, name: &str) -> Option<colocation::UnitRun> {
+            self.runs.borrow().get(name).cloned()
         }
         fn executable(&self, p: &Path) -> bool {
             !self.noexec.iter().any(|n| n == p)
@@ -2918,18 +3135,28 @@ mod tests {
             agent_rt: true,
             ..hostroles::Roles::default()
         };
+        // U2: observed twice, through the production decoder.
+        fn plan(
+            m: &Mode,
+            u: &[(&'static str, String)],
+            roles: &hostroles::Roles,
+            p: &TestProbe,
+        ) -> Result<RtUnit, String> {
+            observe_rt(roles, p).and_then(|o| rt_plan(m, u, roles, &o, p))
+        }
         let mut probe = TestProbe::default();
+        probe
+            .runs
+            .borrow_mut()
+            .insert(AGENT_RT_UNIT.to_owned(), running(7));
         probe.cmdlines.insert(7, exec.clone());
         probe.files.insert(fragment.clone(), rt_text.clone());
-        assert_eq!(
-            rt_plan(&mode, &units, &roles, &probe),
-            Ok(RtUnit::KeptRunning)
-        );
+        assert_eq!(plan(&mode, &units, &roles, &probe), Ok(RtUnit::KeptRunning));
         probe
             .files
             .insert(fragment.clone(), "[Service]\n".to_owned());
         assert_eq!(
-            rt_plan(&mode, &units, &roles, &probe),
+            plan(&mode, &units, &roles, &probe),
             Ok(RtUnit::RestartPending)
         );
         // The rerun: the unit already rewritten, the old runtime still runs
@@ -2941,7 +3168,7 @@ mod tests {
             .collect();
         probe.cmdlines.insert(7, old_bin);
         assert_eq!(
-            rt_plan(&mode, &units, &roles, &probe),
+            plan(&mode, &units, &roles, &probe),
             Ok(RtUnit::RestartPending)
         );
         probe.cmdlines.insert(
@@ -2950,21 +3177,20 @@ mod tests {
                 .map(|w| w.replace(AGENT_RUN_DIR, "/run/rustkube"))
                 .collect(),
         );
-        let e = rt_plan(&mode, &units, &roles, &probe).unwrap_err();
+        let e = plan(&mode, &units, &roles, &probe).unwrap_err();
         assert!(e.contains("/run/rustkube -> /run/rustkube-agent"), "{e}");
         let mut moved = join("https://cp:6443");
         moved.data_dir = PathBuf::from("/srv/worker");
         let moved = Mode::Agent(moved);
         let moved_units = render(&moved, Path::new(DEFAULT_BIN), false).unwrap();
         probe.cmdlines.insert(7, exec);
-        let e = rt_plan(&moved, &moved_units, &roles, &probe).unwrap_err();
+        let e = plan(&moved, &moved_units, &roles, &probe).unwrap_err();
         assert!(e.contains("volume root"), "{e}");
+        // U2: a running runtime whose process cannot be read is refused
+        // whichever role is installed.
         probe.cmdlines.clear();
-        assert!(rt_plan(&mode, &units, &roles, &probe).is_err());
-        assert_eq!(
-            rt_plan(&Mode::Server, &units, &roles, &probe),
-            Ok(RtUnit::Started)
-        );
+        assert!(plan(&mode, &units, &roles, &probe).is_err());
+        assert!(plan(&Mode::Server, &units, &roles, &probe).is_err());
     }
 
     /// R3-6: the pending notice is printed with --no-start too.
@@ -3111,6 +3337,7 @@ mod tests {
             roles,
             read: &read,
             probe: &TestProbe::default(),
+            rt: &observe_rt(roles, &TestProbe::default()).unwrap(),
         };
         let inputs = Inputs {
             unit_dir,
@@ -3221,6 +3448,7 @@ mod tests {
             roles: &agent,
             read: &denied,
             probe: &probe,
+            rt: &observe_rt(&agent, &probe).unwrap(),
         };
         let inputs = Inputs {
             unit_dir: etc,
@@ -3246,6 +3474,7 @@ mod tests {
             roles: &rt_only,
             read: &denied,
             probe: &probe,
+            rt: &observe_rt(&rt_only, &probe).unwrap(),
         };
         let e = check_host(&Mode::Server, &units, &host, &inputs).unwrap_err();
         assert!(
@@ -3343,8 +3572,11 @@ mod tests {
             );
             self.0.read(p)
         }
-        fn cmdline(&self, pid: u32) -> Option<Vec<String>> {
+        fn cmdline_bytes(&self, pid: u32) -> Option<Vec<u8>> {
             panic!("S3: a dual-role install read process {pid}'s command line")
+        }
+        fn start_time(&self, pid: u32) -> Option<u64> {
+            panic!("S3: a dual-role install read process {pid}")
         }
     }
 
@@ -3380,6 +3612,7 @@ mod tests {
                 roles,
                 read: &read,
                 probe: &probe,
+                rt: &observe_rt(roles, &probe).unwrap(),
             };
             let inputs = Inputs {
                 unit_dir: etc,
@@ -3430,10 +3663,12 @@ mod tests {
                 std::fs::read_to_string(p)
             }
         };
+        let rt = observe_rt(roles, probe)?;
         let host = HostView {
             roles,
             read: &read,
             probe,
+            rt: &rt,
         };
         let inputs = Inputs {
             unit_dir: Path::new(DEFAULT_UNIT_DIR),
@@ -3478,6 +3713,10 @@ mod tests {
         let mut probe = TestProbe::default();
         probe.files.insert(rt_fragment, agent_units[0].1.clone());
         probe.cmdlines.insert(13, exact.clone());
+        probe
+            .runs
+            .borrow_mut()
+            .insert(AGENT_RT_UNIT.to_owned(), running(13));
         let bin = Path::new(DEFAULT_BIN);
         assert_eq!(
             dual_check(&roles, &agent_mode, &probe, bin),
@@ -3495,6 +3734,7 @@ mod tests {
         for live in [Some(drifted), None] {
             let mut probe = TestProbe {
                 files: probe.files.clone(),
+                runs: probe.runs.clone(),
                 ..TestProbe::default()
             };
             if let Some(w) = live {
@@ -3515,6 +3755,9 @@ mod tests {
         // A stopped runtime is not read (it starts from the written unit).
         for u in &mut roles.units {
             u.active = u.name != AGENT_RT_UNIT;
+            if u.name == AGENT_RT_UNIT {
+                u.main_pid = None;
+            }
         }
         let silent = TestProbe {
             files: probe.files.clone(),
@@ -3524,6 +3767,315 @@ mod tests {
             dual_check(&roles, &agent_mode, &silent, bin),
             Ok(Some(SERVER_UNIT))
         );
+    }
+
+    /// The production decoder (U2): only the final NUL is a terminator, so
+    /// an empty last argument survives; unterminated, empty or non-UTF-8
+    /// command lines are refused. `/proc/<pid>/stat` start time and the
+    /// `systemctl show` state parse.
+    #[test]
+    fn command_lines_are_decoded_losslessly() {
+        let w = |v: &[&str]| v.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert_eq!(colocation::decode_cmdline(b"a\0b\0"), Some(w(&["a", "b"])));
+        assert_eq!(
+            colocation::decode_cmdline(b"a\0b\0\0"),
+            Some(w(&["a", "b", ""]))
+        );
+        assert_eq!(
+            colocation::decode_cmdline(b"a\0\0b\0"),
+            Some(w(&["a", "", "b"]))
+        );
+        for bad in [&b""[..], b"a\0b", b"a\0\xff\0"] {
+            assert_eq!(colocation::decode_cmdline(bad), None, "{bad:?}");
+        }
+        let stat = "42 (rk (x) y) S 1 42 42 0 -1 4194560 1 0 0 0 0 0 0 0 20 0 1 0 98765 1 2";
+        assert_eq!(colocation::stat_start_time(stat), Some(98765));
+        let run = colocation::UnitRun::parse("ActiveState=active\nSubState=running\nMainPID=13\n");
+        assert_eq!(run, Some(running(13)));
+        assert_eq!(colocation::UnitRun::parse("ActiveState=active\n"), None);
+    }
+
+    /// The R6-2 fixture with a running runtime: `pid` 13 runs `argv`.
+    fn running_rt_dual(argv: Option<&[String]>) -> (hostroles::Roles, TestProbe, Vec<String>) {
+        let agent_mode = Mode::Agent(join("https://10.0.0.5:6443"));
+        let agent_units = render(&agent_mode, Path::new(DEFAULT_BIN), true).unwrap();
+        let mut roles = running_dual(&agent_units[1].1);
+        for u in &mut roles.units {
+            if u.name == AGENT_RT_UNIT {
+                u.active = true;
+                u.main_pid = Some(13);
+            }
+        }
+        let exact = unit_rt_words(&agent_units[0].1);
+        let mut probe = TestProbe::default();
+        probe
+            .runs
+            .borrow_mut()
+            .insert(AGENT_RT_UNIT.to_owned(), running(13));
+        probe
+            .cmdlines
+            .insert(13, argv.map_or_else(|| exact.clone(), <[String]>::to_vec));
+        (roles, probe, exact)
+    }
+
+    fn unit_rt_words(text: &str) -> Vec<String> {
+        let e = text
+            .lines()
+            .find_map(|l| l.strip_prefix("ExecStart="))
+            .unwrap();
+        e.split_whitespace().map(str::to_owned).collect()
+    }
+
+    /// F-324 R7-2: one extra empty argument (`…\0\0`, which the anchor
+    /// passes on and the runtime's flag parser rejects), an unterminated or
+    /// a non-UTF-8 command line is not the rendered runtime: both orders
+    /// refuse, through the production decoder.
+    #[test]
+    fn an_extra_empty_argument_is_not_the_rendered_runtime() {
+        let (roles, mut probe, exact) = running_rt_dual(None);
+        let bin = Path::new(DEFAULT_BIN);
+        let agent_mode = Mode::Agent(join("https://10.0.0.5:6443"));
+        let mut extra = cmdline_bytes(&exact);
+        extra.push(0);
+        let mut unterminated = cmdline_bytes(&exact);
+        unterminated.pop();
+        let mut invalid = cmdline_bytes(&exact);
+        invalid.extend(b"\xff\0");
+        for (case, raw, want) in [
+            ("extra empty", extra, "never restarted by an install"),
+            ("unterminated", unterminated, "not a complete, valid argv"),
+            ("invalid", invalid, "not a complete, valid argv"),
+        ] {
+            probe.raw.insert(13, raw);
+            for mode in [&agent_mode, &Mode::Server] {
+                let e = dual_check(&roles, mode, &probe, bin).unwrap_err();
+                assert!(
+                    e.contains(want) && e.contains("rustkube-agent-rt"),
+                    "{case}: {e}"
+                );
+            }
+        }
+        probe.raw.clear();
+        assert_eq!(
+            dual_check(&roles, &agent_mode, &probe, bin),
+            Ok(Some(SERVER_UNIT))
+        );
+    }
+
+    /// [`checks`] (preflight after discovery) on the dual-role fixture.
+    fn dual_checks(roles: hostroles::Roles, mode: &Mode, probe: &TestProbe) -> Result<Plan, Stop> {
+        let c = configs();
+        let units = render(mode, Path::new(DEFAULT_BIN), true).unwrap();
+        let read = |p: &Path| -> std::io::Result<String> {
+            if p == Path::new(AGENT_ENV_FILE) {
+                Ok(HOST_GW_ENV.to_owned())
+            } else if p == Path::new(ENV_FILE) {
+                Err(std::io::ErrorKind::NotFound.into())
+            } else {
+                std::fs::read_to_string(p)
+            }
+        };
+        let inputs = Inputs {
+            unit_dir: Path::new(DEFAULT_UNIT_DIR),
+            bin: Path::new(DEFAULT_BIN),
+            check_config: Some(&c.voter),
+            no_start: false,
+        };
+        checks(mode, &units, roles, &read, probe, &inputs)
+    }
+
+    fn refusal(r: Result<Plan, Stop>) -> String {
+        match r {
+            Err(Stop::Refused(m)) => m,
+            Err(Stop::Failed(m)) => panic!("failed, not refused: {m}"),
+            Ok(_) => panic!("accepted"),
+        }
+    }
+
+    /// F-324 R7-3 (U2), deterministic through [`crate::testhook`]: the
+    /// runtime is observed twice and confirmed at the end of preflight. A
+    /// MainPID that changes between the two observations, one that changes
+    /// after a matching read but before preflight ends, a stopped runtime
+    /// that starts before preflight ends, and a runtime in transition are
+    /// all refused before any write.
+    #[test]
+    fn a_runtime_that_changes_during_the_checks_is_refused() {
+        let (roles, probe, exact) = running_rt_dual(None);
+        assert!(dual_checks(roles.clone(), &Mode::Server, &probe).is_ok());
+        let flip = |at: &'static str, runs: Runs, to: colocation::UnitRun| {
+            crate::testhook::set(move |p| {
+                if p == at {
+                    runs.borrow_mut()
+                        .insert(AGENT_RT_UNIT.to_owned(), to.clone());
+                }
+            })
+        };
+        let mut moved = TestProbe {
+            runs: probe.runs.clone(),
+            ..TestProbe::default()
+        };
+        moved.cmdlines.insert(13, exact.clone());
+        moved.cmdlines.insert(14, exact.clone());
+        for at in ["u2-between", "u2-confirm"] {
+            moved
+                .runs
+                .borrow_mut()
+                .insert(AGENT_RT_UNIT.to_owned(), running(13));
+            let _hook = flip(at, moved.runs.clone(), running(14));
+            let e = refusal(dual_checks(roles.clone(), &Mode::Server, &moved));
+            assert!(
+                e.contains("rustkube-agent-rt.service changed")
+                    && e.contains("nothing was changed"),
+                "{at}: {e}"
+            );
+        }
+        let mut stopped = roles.clone();
+        for u in &mut stopped.units {
+            if u.name == AGENT_RT_UNIT {
+                u.active = false;
+                u.main_pid = None;
+            }
+        }
+        let starts = TestProbe {
+            cmdlines: moved.cmdlines.clone(),
+            ..TestProbe::default()
+        };
+        starts.runs.borrow_mut().insert(
+            AGENT_RT_UNIT.to_owned(),
+            colocation::UnitRun {
+                active_state: "inactive".to_owned(),
+                sub_state: "dead".to_owned(),
+                main_pid: 0,
+            },
+        );
+        assert!(dual_checks(stopped.clone(), &Mode::Server, &starts).is_ok());
+        let hook = flip("u2-confirm", starts.runs.clone(), running(13));
+        let e = refusal(dual_checks(stopped, &Mode::Server, &starts));
+        assert!(e.contains("changed during this install's checks"), "{e}");
+        drop(hook);
+        for (a, sub) in [
+            ("activating", "start"),
+            ("reloading", "reload"),
+            ("refreshing", "refresh"),
+            ("deactivating", "stop-sigterm"),
+            ("active", "exited"),
+        ] {
+            let mut t = roles.clone();
+            for u in &mut t.units {
+                if u.name == AGENT_RT_UNIT {
+                    a.clone_into(&mut u.active_state);
+                    sub.clone_into(&mut u.sub_state);
+                }
+            }
+            let e = refusal(dual_checks(t, &Mode::Server, &probe));
+            assert!(e.contains("not plainly running or stopped"), "{a}: {e}");
+        }
+    }
+
+    /// F-324 R7-3 (U3): the runtime is never in a restart job. A stopped
+    /// one is started (idempotent), observed again and must run its unit's
+    /// `ExecStart=`; one started meanwhile by someone else with other argv
+    /// stops the install before any restart. A running one is confirmed,
+    /// not started or restarted.
+    #[test]
+    fn the_runtime_is_started_never_restarted() {
+        let (roles, mut probe, exact) = running_rt_dual(None);
+        let plan = |obs: RtObs| Plan {
+            roles: roles.clone(),
+            rt: RtUnit::Started,
+            files: None,
+            restart_other: Some(SERVER_UNIT),
+            rt_obs: obs,
+            rt_expected: Some(exact.clone()),
+        };
+        let names = [AGENT_RT_UNIT, AGENT_UNIT];
+        let run = |plan: &Plan, live: &[String]| {
+            let p = TestProbe::default();
+            p.runs.borrow_mut().insert(
+                AGENT_RT_UNIT.to_owned(),
+                colocation::UnitRun {
+                    active_state: "inactive".to_owned(),
+                    sub_state: "dead".to_owned(),
+                    main_pid: 0,
+                },
+            );
+            let mut p = p;
+            p.cmdlines.insert(13, live.to_vec());
+            let mut ops: Vec<String> = Vec::new();
+            let runs = p.runs.clone();
+            let r = start_units(
+                &names,
+                plan,
+                &mut |args: &[&str]| {
+                    ops.push(args.join(" "));
+                    if args == ["start", AGENT_RT_UNIT] {
+                        runs.borrow_mut()
+                            .insert(AGENT_RT_UNIT.to_owned(), running(13));
+                    }
+                    Ok(())
+                },
+                &p,
+            );
+            (r, ops)
+        };
+        let (r, ops) = run(&plan(RtObs::Stopped), &exact);
+        assert_eq!(r, Ok(()));
+        assert_eq!(
+            ops,
+            [
+                "start rustkube-agent-rt.service",
+                "restart rustkube-agent.service",
+                "restart rustkube.service"
+            ]
+        );
+        let drifted: Vec<String> = exact
+            .iter()
+            .map(|w| w.replace(AGENT_DATA_DIR, "/srv/worker"))
+            .collect();
+        let (r, ops) = run(&plan(RtObs::Stopped), &drifted);
+        assert!(r.unwrap_err().contains("started by someone else"));
+        assert_eq!(ops, ["start rustkube-agent-rt.service"]);
+        let kept = RtObs::Running {
+            pid: 13,
+            start: 1013,
+            argv: exact.clone(),
+        };
+        let mut ops: Vec<String> = Vec::new();
+        let r = start_units(
+            &names,
+            &plan(kept.clone()),
+            &mut |a: &[&str]| {
+                ops.push(a.join(" "));
+                Ok(())
+            },
+            &probe,
+        );
+        assert_eq!(r, Ok(()));
+        assert_eq!(
+            ops,
+            ["restart rustkube-agent.service", "restart rustkube.service"]
+        );
+        probe.cmdlines.insert(14, exact.clone());
+        probe
+            .runs
+            .borrow_mut()
+            .insert(AGENT_RT_UNIT.to_owned(), running(14));
+        let mut ops: Vec<String> = Vec::new();
+        let r = start_units(
+            &names,
+            &plan(kept),
+            &mut |a: &[&str]| {
+                ops.push(a.join(" "));
+                Ok(())
+            },
+            &probe,
+        );
+        let e = r.unwrap_err();
+        assert!(
+            e.contains("changed during") && e.contains("nothing was restarted"),
+            "{e}"
+        );
+        assert!(ops.is_empty(), "{ops:?}");
     }
 
     /// F-324 R6-5, both orders: the peer the install restarts must be able
@@ -3759,6 +4311,7 @@ mod tests {
                     roles: &roles,
                     read: &read,
                     probe: probe_ref,
+                    rt: &observe_rt(&roles, probe_ref).unwrap(),
                 };
                 let inputs = Inputs {
                     unit_dir: etc,
