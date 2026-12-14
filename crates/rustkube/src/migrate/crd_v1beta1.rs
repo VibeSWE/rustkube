@@ -174,7 +174,9 @@ pub fn v1_to_v1beta1_storage(raw: &[u8]) -> Result<Vec<u8>, String> {
 /// plus those a K3s read of the v1beta1 form adds, `v1beta1/defaults.go:30-82`),
 /// `metadata.resourceVersion` dropped, then Go-encoded (numbers compared by
 /// value, so `1.0 == 1`; object keys sorted) with `null` members and empty
-/// arrays removed (`apiequality.Semantic`: a nil slice equals an empty one).
+/// arrays of typed fields removed (`apiequality.Semantic`: a nil slice equals
+/// an empty one). Raw JSON (`default`, `example`, `enum` members,
+/// `managedFields[].fieldsV1`) is kept as is: there `[]` and `null` are values.
 pub(crate) fn v1_view(crd: &CustomResourceDefinition) -> Result<Vec<u8>, String> {
     let mut json = Vec::new();
     rk_wire::encode_json(crd, &mut json).map_err(|e| format!("{KIND} JSON encode: {e}"))?;
@@ -192,17 +194,67 @@ pub(crate) fn v1_view(crd: &CustomResourceDefinition) -> Result<Vec<u8>, String>
     Ok(go_json(&semantic_prune(&obj)))
 }
 
+/// Typed (Go struct) JSON: `null` members and empty arrays dropped.
 fn semantic_prune(v: &Value) -> Value {
     match v {
         Value::Object(m) => Value::Object(
             m.iter()
-                .filter(|(_, v)| !v.is_null() && !matches!(v, Value::Array(a) if a.is_empty()))
-                .map(|(k, v)| (k.clone(), semantic_prune(v)))
+                .filter(|(_, v)| !is_empty_typed(v))
+                .map(|(k, v)| {
+                    let v = match k.as_str() {
+                        "openAPIV3Schema" => prune_schema(v),
+                        "fieldsV1" => v.clone(),
+                        _ => semantic_prune(v),
+                    };
+                    (k.clone(), v)
+                })
                 .collect(),
         ),
         Value::Array(a) => Value::Array(a.iter().map(semantic_prune).collect()),
         v => v.clone(),
     }
+}
+
+fn is_empty_typed(v: &Value) -> bool {
+    v.is_null() || matches!(v, Value::Array(a) if a.is_empty())
+}
+
+/// A `JSONSchemaProps` object: typed fields pruned, raw JSON (`default`,
+/// `example`, each `enum` member) kept verbatim, nested schemas recursed.
+fn prune_schema(v: &Value) -> Value {
+    let Value::Object(m) = v else {
+        return v.clone(); // a bool (`additionalProperties: false`) or `null`
+    };
+    let schemas = |v: &Value| match v {
+        Value::Array(a) => Value::Array(a.iter().map(prune_schema).collect()),
+        v => prune_schema(v),
+    };
+    let map_of = |v: &Value, f: &dyn Fn(&Value) -> Value| match v {
+        Value::Object(m) => Value::Object(m.iter().map(|(k, v)| (k.clone(), f(v))).collect()),
+        v => v.clone(),
+    };
+    Value::Object(
+        m.iter()
+            .filter(|(k, v)| matches!(k.as_str(), "default" | "example") || !is_empty_typed(v))
+            .map(|(k, v)| {
+                let v = match k.as_str() {
+                    "default" | "example" | "enum" => v.clone(),
+                    "properties" | "patternProperties" | "definitions" => map_of(v, &prune_schema),
+                    // A string array or a schema per name.
+                    "dependencies" => map_of(v, &schemas),
+                    "items"
+                    | "allOf"
+                    | "oneOf"
+                    | "anyOf"
+                    | "not"
+                    | "additionalProperties"
+                    | "additionalItems" => schemas(v),
+                    _ => semantic_prune(v),
+                };
+                (k.clone(), v)
+            })
+            .collect(),
+    )
 }
 
 /// `SetObjectDefaults_CustomResourceDefinition` (v1), plus `scope`.
@@ -590,26 +642,14 @@ fn write_go(v: &Value, out: &mut Vec<u8>) {
     }
 }
 
+/// `util/json` numbers re-encoded by `encoding/json`: an `int64` exactly,
+/// anything else as a `float64` (Go's shortest digits, ties to even, `e`
+/// spelling), via the repository's differential-tested Go float writer.
 fn write_go_number(n: &Number, out: &mut Vec<u8>) {
     if let Some(i) = n.as_i64() {
         out.extend_from_slice(i.to_string().as_bytes());
     } else if let Some(f) = n.as_f64() {
-        out.extend_from_slice(go_float(f).as_bytes());
-    }
-}
-
-/// `encoding/json` `floatEncoder` for `float64`: shortest digits, `%e` form
-/// (`1e+21`, `1e-7`) outside `[1e-6, 1e21)`, else plain.
-fn go_float(f: f64) -> String {
-    let abs = f.abs();
-    if abs != 0.0 && !(1e-6..1e21).contains(&abs) {
-        let s = format!("{f:e}");
-        match s.split_once('e') {
-            Some((mant, exp)) if !exp.starts_with('-') => format!("{mant}e+{exp}"),
-            _ => s,
-        }
-    } else {
-        format!("{f}")
+        rk_api_meta::wellknown::write_json_float(f, out);
     }
 }
 
