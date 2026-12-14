@@ -691,3 +691,6 @@ pub fn rt_compatible(running: &[String], proposed: &[String]) -> Result<(), Stri
         diffs.join(", ")
     ))
 }
+
+#[cfg(test)]
+mod tests;
