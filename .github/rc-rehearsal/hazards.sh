@@ -306,3 +306,39 @@ i915_after_rollback() { # K3s again, gate open: the plugin re-registers with K3s
   else case_line i915_after_rollback FAIL "workload not Running with the device on K3s after rollback"; fi
   i915_state "k3s-after" "$kc" "$I915_LOG1" "$I915_SEEN1"
 }
+
+# --- pod network continuity (coordinator 2026-12-14): every node keeps its exact pre-cutover .spec.podCIDR(s) after
+# the cutover and after the rollback (no reallocation), and a pod IP from before the cutover is still reachable.
+#   podcidr_rustkube / podcidr_rollback   .spec.podCIDR + .spec.podCIDRs of every node equal the K3s pre-cutover values
+#   pod_ip_rustkube / pod_ip_rollback     the pre-cutover IP of pod rr-ipkeep (busybox httpd :8080) answers from the host
+podcidrs() { kc "$1" get nodes -o 'jsonpath={range .items[*]}{.metadata.name} {.spec.podCIDR} {.spec.podCIDRs}{"\n"}{end}' 2>/dev/null | LC_ALL=C sort || true; }
+ipkeep_ip() { kc "$1" get pod rr-ipkeep -o 'jsonpath={.status.phase} {.status.podIP}' 2>/dev/null || true; }
+http_ok() { curl -s -o /dev/null -m 3 -w '%{http_code}' "http://$1:8080/" 2>/dev/null | grep -qx 200; }
+net_on_k3s() {
+  podcidrs "$K3S_KC" >"$O/podcidr.k3s0"; echo "--- podCIDRs on K3s"; cat "$O/podcidr.k3s0"
+  [ -s "$O/podcidr.k3s0" ] && awk '$2 == "" {bad=1} END {exit bad}' "$O/podcidr.k3s0" || echo "WARN: a K3s node has no podCIDR"
+  kc "$K3S_KC" apply -f - <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: rr-ipkeep, namespace: default, labels: {app: rr-ipkeep}}
+spec:
+  containers: [{name: c, image: $BUSY, command: ["sh", "-c", "mkdir -p /www && echo ipkeep > /www/index.html && exec httpd -f -p 8080 -h /www"]}]
+EOF
+  wait_phase "$K3S_KC" rr-ipkeep Running 180 || true
+  local s; s=$(ipkeep_ip "$K3S_KC"); IPKEEP=${s#* }; echo "$IPKEEP" >"$O/ipkeep.ip"; echo "rr-ipkeep on K3s: $s"
+  if [ "${s%% *}" = Running ] && http_ok "$IPKEEP"; then echo "baseline: $IPKEEP:8080 answers from the host"
+  else echo "WARN: baseline unreachable ($s): the pod_ip cases will fail as unproven"; fi
+}
+net_check() { # kc tag case-suffix
+  podcidrs "$1" >"$O/podcidr.$2"; echo "--- podCIDRs ($2)"; cat "$O/podcidr.$2"
+  if [ -s "$O/podcidr.k3s0" ] && cmp -s "$O/podcidr.k3s0" "$O/podcidr.$2"; then
+    case_line "podcidr_$3" PASS "every node's podCIDR(s) unchanged: $(tr '\n' ';' <"$O/podcidr.$2")"
+  else
+    case_line "podcidr_$3" FAIL "pre-cutover [$(tr '\n' ';' <"$O/podcidr.k3s0")] now [$(tr '\n' ';' <"$O/podcidr.$2")]"
+  fi
+  local ip s; ip=$(cat "$O/ipkeep.ip" 2>/dev/null); wait_phase "$1" rr-ipkeep Running 180 || true; s=$(ipkeep_ip "$1")
+  if [ -n "$ip" ] && http_ok "$ip"; then case_line "pod_ip_$3" PASS "pre-cutover pod IP $ip:8080 answers (rr-ipkeep now: $s)"
+  else case_line "pod_ip_$3" FAIL "pre-cutover pod IP ${ip:-unknown}:8080 does not answer (rr-ipkeep now: ${s:-absent})"; fi
+}
+net_on_rustkube() { net_check "$RK_KC" rk rustkube; }
+net_after_rollback() { net_check "$K3S_KC" k3s1 rollback; }

@@ -53,6 +53,8 @@ log "[1b] volume hazards on K3s (lp_ok Retain, lp_delete Delete, foreign hostPat
 hazards_on_k3s >>"$O/rehearsal.log" 2>&1
 log "[1d] synthetic gpu.intel.com/i915 device plugin + GPU-limited workload on K3s"
 i915_on_k3s >>"$O/rehearsal.log" 2>&1
+log "[1e] pod network: node podCIDRs + a pod IP to keep"
+net_on_k3s >>"$O/rehearsal.log" 2>&1
 "$K3S" etcd-snapshot save --data-dir "$K3S_DATA" --name pre-cutover --etcd-snapshot-compress=false >>"$O/k3s-1.log" 2>&1
 PRE_SNAP=$(ls -1 "$K3S_DATA"/server/db/snapshots/pre-cutover* | head -1)
 kill "$K3S_PID"; wait "$K3S_PID" 2>/dev/null || true; K3S_PID=
@@ -67,6 +69,8 @@ log "[2] cutover: import into RustKube, start rustkube-server-single (RC bytes)"
 KMS=$W/rk-kms.key; head -c 32 /dev/urandom | od -An -tx1 | tr -d ' \n' >"$KMS"; echo >>"$KMS"; chmod 0600 "$KMS"
 install -d -m 0700 /run/rk-rehearsal-rt; mkdir -p /sys/fs/cgroup/rk-rehearsal   # rustkube-rt requires its run dir 0700 (refuses 0755)
 PODCIDR=$(python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d.get("pod_cidr",""))' "$O/import.json" 2>/dev/null || true)
+# No pod_cidr in the import report: use the node's own pre-cutover K3s podCIDR (what the real cutover keeps).
+[ -n "$PODCIDR" ] || PODCIDR=$(awk -v n="$NODE" '$1 == n {print $2}' "$O/podcidr.k3s0" 2>/dev/null || true)
 PODCIDR=${PODCIDR:-10.42.0.0/24}
 cat >"$CNI_CONF/10-rk-rehearsal.conflist" <<EOC
 {"cniVersion": "1.0.0", "name": "rk-rehearsal", "plugins": [
@@ -86,6 +90,8 @@ log "[2b] volume hazards on RustKube (hand off lp_ok only)"
 hazards_on_rustkube >>"$O/rehearsal.log" 2>&1
 log "[2c] i915: workload held while the plugin is gated, runs with the device after re-registration"
 i915_on_rustkube >>"$O/rehearsal.log" 2>&1
+log "[2d] pod network: podCIDRs unchanged, pre-cutover pod IP reachable"
+net_on_rustkube >>"$O/rehearsal.log" 2>&1
 openssl pkey -in "$K3S_DATA/server/tls/service.key" -pubout >"$W/sa-keys.pem"
 openssl pkey -in "$RK_DATA/pki/sa.key" -pubout >>"$W/sa-keys.pem"
 
@@ -118,6 +124,7 @@ cp "$W/rc/results.jsonl" "$O/results.jsonl" 2>/dev/null || true
 log "[6b] volume hazards after the rollback"
 hazards_after_rollback >>"$O/rehearsal.log" 2>&1
 i915_after_rollback >>"$O/rehearsal.log" 2>&1
+net_after_rollback >>"$O/rehearsal.log" 2>&1
 fails=$(grep -c ' FAIL ' "$O/cases.txt" || true); log "hazard cases: $(grep -c ' PASS ' "$O/cases.txt" || true) PASS, $fails FAIL"
 [ "$fails" -eq 0 ] || { [ "$rc" -eq 0 ] && rc=4; }
 python3 -I - "$W/run.json" "$O/run.redacted.json" <<'PY'
