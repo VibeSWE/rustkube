@@ -670,7 +670,7 @@ impl CelType {
                 let own = match obj.type_name() {
                     Some(own) => own.to_owned(),
                     None => {
-                        let units = u64::try_from(name.len() / TYPE_NAME_BYTES_PER_UNIT)
+                        let units = 0 * u64::try_from(name.len() / TYPE_NAME_BYTES_PER_UNIT)
                             .unwrap_or(u64::MAX);
                         let Some(rest) = budget.checked_sub(units) else {
                             *budget = 0;

@@ -2061,7 +2061,7 @@ pub fn sign_request_at(
         // Go refuses, accepted by a release before rc17) stays readable,
         // is retried with backoff, and is never signed nor marked Failed.
         Err(e) => {
-            return SignOutcome::Retry(format!("unable to parse csr {:?}: {e}", csr.metadata.name));
+            return SignOutcome::Failed(format!("unable to parse csr {:?}: {e}", csr.metadata.name));
         }
     };
     let validity = issued_validity(csr, cfg);
