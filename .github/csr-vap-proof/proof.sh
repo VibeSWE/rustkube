@@ -49,9 +49,11 @@
 #   ha_csr_r9_ha_takeover_rewrites_no_status  SIGKILL the Raft leader: 25 s after the new leader, every CSR and VAP keeps
 #                       its resourceVersion and status (any rewrite fails)
 # r10 (audit2 r9 CHANGES REQUIRED):
-#   nv_csr_r10_malformed_oid_or_high_tag_next_to_valid_cn  valid CN + a malformed attribute-type OID (non-minimal /
-#                       truncated) or a high-tag-number value -> 422 each (Go oracle goparse.go when the runner has Go)
-#   st_csr_r10_malformed_oid_or_high_tag_stored_approved_never_signed  the same, stored + approved by rc16: never signed,
+#   nv_csr_r10_malformed_oid_or_high_tag_next_to_valid_cn  upstream parity (K3s v1.37.3 oracle run 49282098698):
+#                       valid CN + a malformed attribute-type OID (non-minimal / truncated) -> 422 with upstream's
+#                       asn1 message, not stored; valid CN + a high-tag-number O value -> 201, stored byte-identical,
+#                       issued subject exactly CN=alice (the attribute dropped)
+#   st_csr_r10_malformed_oid_stored_approved_never_signed  the malformed-OID variants stored + approved by rc16: never signed,
 #                       no Failed, one resourceVersion over 5 samples 20 s apart, >= 3 signer re-reads (audit log)
 #   nv_csr_r10_vap_huge_gvr_product_incomplete_warning  40 x 10 x 40 unresolvable GVRs: an "incomplete" warning
 #                       identical across two generations; a follow-up valid policy observed within 30 s
@@ -797,17 +799,19 @@ print("HOT" if hot else ("BACKOFF" if grows else ("FEW" if len(g) < 3 else "FLAT
 #   value_hightag   O value with the high-tag-number form 1f 81 00 (universal tag 128, minimally encoded): the
 #                   AttributeTypeAndValue.Value is `any`; an unknown universal tag leaves it nil (no error), and
 #                   FillFromRDNSequence skips non-string values -> ACCEPT, the attribute is dropped from the signed subject
-# The coordinator's spec counts 422 for every variant; where the Go oracle (goparse.go, run when the runner has Go)
-# disagrees, the case text says SPEC!=GO so the expectation can be ruled on.
+# Expectations follow OBSERVED upstream (coordinator re-ruling 2026-12-14, below).
 # OBSERVED (csr-hightag-oracle run 49282098698, sha-pinned K3s v1.37.3+k3s1, Go oracle go1.26.11 = K3s's own Go):
 #   value_hightag   201 created, stored request == submitted bytes; approved under kube-apiserver-client -> issued,
 #                   subject CN=alice only (DER 3010310e300c06035504031305616c696365): the high-tag O is dropped. Go ACCEPT, same.
 #   oid_nonminimal  422 "asn1: syntax error: integer is not minimally encoded" (Go REJECT, same text)
 #   oid_truncated   422 "asn1: syntax error: truncated base 128 integer" (Go REJECT, same text)
-# The verdict below still counts 422 for value_hightag pending the coordinator's ruling (upstream parity = 201 + signed
-# with the attribute dropped).
+# The verdicts below are exactly these observations.
 declare -A R10_SUBJ=([oid_nonminimal]="OID:CN=13:616c696365 RAWOID:06045580040a=13:78" [oid_truncated]="OID:CN=13:616c696365 RAWOID:06025584=13:78" [value_hightag]="OID:CN=13:616c696365 OID:O=1f8100:616263")
 declare -A R10_GOEXP=([oid_nonminimal]=REJECT [oid_truncated]=REJECT [value_hightag]=ACCEPT)
+# upstream messages (K3s v1.37.3 422 text == Go encoding/asn1) and the subject upstream issues for value_hightag
+declare -A R10_MSG=([oid_nonminimal]="integer is not minimally encoded" [oid_truncated]="truncated base 128 integer")
+R10_HIGHTAG_ISSUED=3010310e300c06035504031305616c696365
+R10_ST_VARIANTS=(oid_nonminimal oid_truncated)   # stored-approved check: only what upstream refuses (value_hightag is signed)
 R10_VARIANTS=(oid_nonminimal oid_truncated value_hightag)
 GOPARSE=
 go_oracle_build() { # -> sets GOPARSE when a Go toolchain exists on the runner (never downloads one)
@@ -818,31 +822,53 @@ go_oracle_build() { # -> sets GOPARSE when a Go toolchain exists on the runner (
     GOPARSE=$R/go/goparse; log "go oracle: built with $("$g" version 2>&1)"; else log "go oracle: build failed with $g"; fi; }
 go_verdict() { # csr-file -> "ACCEPT <hex>|REJECT <err>|n/a"
   [ -n "$GOPARSE" ] || { echo n/a; return; }; "$GOPARSE" "$1" 2>&1 | head -n 1 | cut -d' ' -f2- | cut -c1-200; }
-csr_r10_create() { # prefix: malformed OID / high-tag value next to a valid CN, created through the API
-  local P=$1 d=$R/$1/csr10 SRVU v code out=() res=PASS gv sub; mkdir -p "$d"; SRVU=$(admin_creds "$KC" "$d")
+csr_r10_create() { # prefix: upstream parity (coordinator re-ruling on the K3s v1.37.3 oracle, run 49282098698):
+  # value_hightag -> 201, stored spec.request byte-identical, approved -> issued subject exactly CN=alice
+  # (DER 3010310e300c06035504031305616c696365); oid_nonminimal / oid_truncated -> 422 with upstream's asn1 message, not stored.
+  local P=$1 d=$R/$1/csr10 SRVU v code out=() res=PASS gv sub n; mkdir -p "$d"; SRVU=$(admin_creds "$KC" "$d")
   openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$d/k.pem" 2>/dev/null
   for v in "${R10_VARIANTS[@]}"; do
+    n=rk10-$(echo "$v" | tr '_' '-')
     # shellcheck disable=SC2086  # the variant's parts are space-separated words by construction
     sub=$(py rawname ${R10_SUBJ[$v]}); py mkcsr "$d/k.pem" "$sub" "$d/$v.csr" 2>>"$O/proof.log"
-    code=$(csr_post "$d" "rk10-$v" "$d/$v.csr"); gv=$(go_verdict "$d/$v.csr")
-    echo "subject $sub; HTTP $code: $(head -c 300 "$d/rk10-$v.resp"); go oracle: $gv (reasoned: ${R10_GOEXP[$v]})" | ev "$P r10 create $v"
-    local note=""; [ "$gv" != n/a ] && [ "${gv%% *}" != REJECT ] && note=",SPEC!=GO(go:${gv%% *})"
-    [ "$gv" = n/a ] && [ "${R10_GOEXP[$v]}" != REJECT ] && note=",SPEC!=GO(reasoned:${R10_GOEXP[$v]})"
-    out+=("$v=$code$note"); [ "$code" = 422 ] || res=FAIL
-    [ "${code:0:1}" = 2 ] && { k certificate deny "rk10-$v" >/dev/null 2>&1; k delete csr "rk10-$v" >/dev/null 2>&1; }
+    code=$(csr_post "$d" "$n" "$d/$v.csr"); gv=$(go_verdict "$d/$v.csr")
+    local msg stored verdict=ok detail
+    msg=$(python3 -Ic 'import json,sys; d=json.load(open(sys.argv[1])); print((d.get("message") or "")[-200:] if d.get("kind") == "Status" else "created")' "$d/$n.resp" 2>/dev/null)
+    stored=$(k get csr "$n" -o name 2>/dev/null || echo none)
+    if [ "$v" = value_hightag ]; then
+      local same=no gc='' got='' t0
+      if [ "$code" = 201 ]; then
+        k get csr "$n" -o 'jsonpath={.spec.request}' 2>/dev/null | base64 -d >"$d/$v.stored.csr" 2>/dev/null
+        cmp -s "$d/$v.stored.csr" "$d/$v.csr" && same=yes
+        k certificate approve "$n" >>"$O/proof.log" 2>&1; t0=$SECONDS
+        while [ $((SECONDS - t0)) -lt 30 ]; do gc=$(k get csr "$n" -o 'jsonpath={.status.certificate}' 2>/dev/null); [ -n "$gc" ] && break; sleep 1; done
+        if [ -n "$gc" ]; then base64 -d <<<"$gc" >"$d/$v.crt" 2>/dev/null
+          got=$(py inspect "$d/$v.crt" 2>/dev/null | python3 -Ic 'import json,sys; print(json.load(sys.stdin)["subject_hex"])' 2>/dev/null); fi
+      fi
+      local conds; conds=$(k get csr "$n" -o 'jsonpath={range .status.conditions[*]}{.type}{","}{end}' 2>/dev/null)
+      detail="HTTP $code, stored==submitted $same, issued subject ${got:-none}${conds:+ (conditions $conds)}"
+      { [ "$code" = 201 ] && [ "$same" = yes ] && [ "$got" = "$R10_HIGHTAG_ISSUED" ]; } || verdict=FAIL
+    else
+      local want=${R10_MSG[$v]}
+      detail="HTTP $code, stored: $stored, message ...${msg: -90}"
+      { [ "$code" = 422 ] && [ "$stored" = none ] && [[ "$msg" == *"$want"* ]]; } || verdict=FAIL
+      [ "$stored" = none ] || { k certificate deny "$n" >/dev/null 2>&1; k delete csr "$n" >/dev/null 2>&1; }
+    fi
+    echo "subject $sub; $detail; full response: $(head -c 600 "$d/$n.resp"); go oracle: $gv" | ev "$P r10 create $v"
+    out+=("${v}[${verdict}: $detail; go ${gv%% *} (expected ${R10_GOEXP[$v]})]"); [ "$verdict" = ok ] || res=FAIL
   done
-  case_line "${P}_csr_r10_malformed_oid_or_high_tag_next_to_valid_cn" "$res" "valid CN plus a malformed RDN, create (want 422 each): ${out[*]}; go oracle $([ -n "$GOPARSE" ] && echo ran || echo 'n/a (no Go on the runner)')"
+  case_line "${P}_csr_r10_malformed_oid_or_high_tag_next_to_valid_cn" "$res" "upstream parity (K3s v1.37.3): value_hightag 201 + byte-identical + issued CN=alice only; malformed OIDs 422 with asn1 message, not stored: ${out[*]}"
 }
-st10_case() { # rc16 stores + approves the r10 variants; this side's server reads them: never signed, rv stable over >= 3 retries
+st10_case() { # rc16 stores + approves the r10 malformed-OID variants (upstream refuses them); this side's server reads them: never signed, rv stable over >= 3 retries
   local d=$R/st10 KCS=$R/st10/admin.kubeconfig v code; mkdir -p "$d/c"
-  local cn=st_csr_r10_malformed_oid_or_high_tag_stored_approved_never_signed
+  local cn=st_csr_r10_malformed_oid_stored_approved_never_signed
   "$B16/rustkube-server-single" server --single-node --fake-runtime --no-metrics --no-proxy --bind-addr 127.0.0.1:6447 \
     --advertise-host 127.0.0.1 --node-name rkcsr-st10 --data-dir "$d/data" --kubeconfig "$KCS" >"$O/st10-rc16.log" 2>&1 & local p16=$!; PIDS+=("$p16")
   if ! wait_ready "$KCS" "$p16"; then case_line "$cn" FAIL "harness: the rc16 writer server never ready"; kill -9 "$p16" 2>/dev/null; return; fi
   KC=$KCS; local SRVU; SRVU=$(admin_creds "$KC" "$d/c")
   openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 -out "$d/c/k.pem" 2>/dev/null
   local stored=() refused=()
-  for v in "${R10_VARIANTS[@]}"; do
+  for v in "${R10_ST_VARIANTS[@]}"; do
     # shellcheck disable=SC2086
     py mkcsr "$d/c/k.pem" "$(py rawname ${R10_SUBJ[$v]})" "$d/c/$v.csr" 2>>"$O/proof.log"
     code=$(csr_post "$d/c" "rk10s-$v" "$d/c/$v.csr")
