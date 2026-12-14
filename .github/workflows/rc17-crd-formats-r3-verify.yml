@@ -1,0 +1,152 @@
+# DO-NOT-LAND: branch-only verify of F-333 r3 (restacked on F-320 r7 62e22d022).
+name: rc17-crd-formats-r3-verify
+on:
+  push:
+    branches: [t3/rc17-crd-formats-r3-verify-*]
+permissions:
+  contents: read
+env:
+  REV: ccbf14e1f
+  SLICES: >-
+    0f17e0fc27c97b548a301dc6240158338902aa30
+    37e14226d1ee574b0e86768ef6d6a105f2f7d86b
+    0e5f3b9febf5def3c5dd51eac0e6d5bcd2a2624e
+    4a73d3af27eb0a6fe563fc80ad0b9399ccb58e2f
+    c6851e3c14ba0483324d649e5965e8245e65eea2
+    5d8da4360946cc6b83d4e9fda6ce5b2b336d8355
+    678fc815bc78273147eefd568d6b9258808984e4
+    f16ec4e15974a6f5af2060ca10ccc5387e885bae
+    bc93b6da9ed212cc827a8628124f3db9d459ccac
+    5b29a0a86be3df3f51c231c29e5b14b137ed8b72
+    9ac6d9bdc15f06f0479ec85f3ebaa5476638988b
+    b18f76944143507b58dd359cafcf2d3ba2bde11e
+    f1ae05c3f3193c6e6876143949bf893a24050931
+    3b2a657308e71f8294a4e41d185deb81418492dd
+    87781cf6c3d167148031868ea48cd6d235e6f0f4
+    320910397c9abd16d6003c5c26d9d34429f434ce
+    adcc1335b6b73b4a3afb32814f0dd1746de43f1c
+    268a8ad4000f860652244b4934336a34841c0e42
+    ccbf14e1f29163d8ad1bf8e1ba220664f8ad665d
+  NEG: a2c101470
+  PKGS: -p rk-schema -p rk-crd -p rk-apiserver -p rustkube -p rustkube-server-single
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [lint, slices, targeted, negctl]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Select the revision
+        run: |
+          case "${{ matrix.leg }}" in
+            negctl) git fetch -q origin t3/rc17-crd-formats-r3-negctl-DO-NOT-LAND && git checkout -q "$NEG" ;;
+            *) git checkout -q "$REV" ;;
+          esac
+          git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: dtolnay/rust-toolchain@master
+        if: matrix.leg == 'msrv'
+        with:
+          toolchain: "1.85.0"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: rustfmt + ci-fast + clippy (verify-crate steps 1-3)
+        if: matrix.leg == 'lint'
+        run: |
+          cargo fmt --all -- --check
+          cargo --locked xtask ci-fast
+          cargo clippy --locked $PKGS --no-deps --all-targets -j 2 -- -D warnings
+          cargo clippy --locked $PKGS --no-deps --lib --bins -j 2 -- -D warnings
+      - name: Every slice compiles alone (packages selected by each commit's changed paths, F-333 audit2 R2-08)
+        if: matrix.leg == 'slices'
+        run: |
+          for s in $SLICES; do
+            git checkout -q "$s"
+            echo "=== slice $(git log --oneline -1)"
+            # Workspace packages whose directory the commit touches, plus the
+            # direct rk-schema consumer rk-crd whenever rk-schema changes.
+            dirs=$(git diff --name-only "$s^" "$s" | sed -n 's#^crates/\([^/]*\)/.*#\1#p' | sort -u)
+            pkgs=""
+            for d in $dirs; do
+              n=$(cargo metadata --no-deps --format-version 1 --locked | jq -r --arg d "$PWD/crates/$d/Cargo.toml" '.packages[] | select(.manifest_path == $d) | .name')
+              [ -n "$n" ] && pkgs="$pkgs -p $n"
+            done
+            case " $dirs " in *" rk-schema "*) pkgs="$pkgs -p rk-crd" ;; esac
+            echo "packages:$pkgs"
+            [ -n "$pkgs" ] || { echo "no crate touched"; exit 1; }
+            cargo fmt --all -- --check
+            cargo clippy --locked $pkgs --no-deps --all-targets -j 2 -- -D warnings
+            case " $dirs " in
+              *" rk-schema "*) cargo nextest run --locked -p rk-schema --no-fail-fast --build-jobs 2 ;;
+            esac
+          done
+      - name: targeted F-333 tests
+        if: matrix.leg == 'targeted'
+        run: |
+          cargo nextest run --locked -p rk-schema -p rk-crd --no-fail-fast --build-jobs 2 --no-tests=fail -E 'test(/f333/)'
+          cargo nextest run --locked -p rustkube-server-single --test suite --no-fail-fast --build-jobs 2 --no-tests=fail -E 'test(/f333/)'
+          cargo nextest run --locked -p rustkube --test suite --no-fail-fast --build-jobs 2 --no-tests=fail -E 'test(/f333|f320/)'
+          cargo nextest run --locked -p rk-crd -p rk-schema --no-fail-fast --build-jobs 2 --no-tests=fail -E 'test(/f320/)'
+      - name: Negative control (F-333 r3 tests on the audited r2 head 1396761d1; every one expected to FAIL)
+        if: matrix.leg == 'negctl'
+        run: |
+          set +e
+          bad=0
+          run() { echo "::group::NC $1"; shift; "$@"; r=$?; echo "::endgroup::"; echo "NC exit=$r"; return $r; }
+          for t in f333_r3_persisted_validation_omits_format_dependent_combinators f320_a2_4_typed_union_enforces_string_formats f333_r3_status_validator_has_its_own_root f333_r3_numrange_int32_values_must_fit_i32 f333_r3_numrange_float_values_must_fit_f32 f333_r3_numrange_bounds_are_range_checked; do
+            run "$t" cargo nextest run --locked -p rk-schema --lib --no-fail-fast --build-jobs 2 --no-tests=fail -E "test($t)" && { echo "NC-UNEXPECTED-PASS $t"; bad=1; }
+          done
+          t=f333_r2_tightened_values_and_rc16_defaults_round_trip_in_both_modes
+          run "$t" cargo nextest run --locked -p rustkube --test suite --no-fail-fast --build-jobs 2 --no-tests=fail -E "test($t)" && { echo "NC-UNEXPECTED-PASS $t"; bad=1; }
+          cargo nextest run --locked -p rustkube-server-single --test suite --no-run --build-jobs 2
+          for t in f333_r3_int_or_string_keeps_string_formats_for_every_declared_type f333_r3_defaults_use_the_raw_schema_type_and_format f333_r3_status_type_meta_never_ratchets_at_the_status_root f333_r3_status_causes_use_upstream_paths_for_array_and_map_roots f333_r2_rc16_crd_with_now_invalid_default_stays_served_across_restart f333_r3_numeric_formats_are_range_checked; do
+            run "$t" cargo nextest run --locked -p rustkube-server-single --test suite --no-fail-fast --build-jobs 2 --no-tests=fail -E "test($t)" && { echo "NC-UNEXPECTED-PASS $t"; bad=1; }
+          done
+          [ $bad -eq 0 ]
+      - name: rk-schema rk-cel rk-crd full
+        if: matrix.leg == 'kernels-full'
+        run: |
+          cargo nextest run --locked -p rk-schema -p rk-cel -p rk-crd --no-fail-fast --build-jobs 2
+          cargo test --doc --locked -p rk-schema -p rk-cel -p rk-crd -j 2
+      - name: rk-apiserver full
+        if: matrix.leg == 'apiserver-full'
+        run: |
+          # Suite build peaks near the runner's memory: build alone first, then run.
+          cargo nextest run --locked -p rk-apiserver --no-run --build-jobs 1
+          cargo nextest run --locked -p rk-apiserver --no-fail-fast --build-jobs 1
+          cargo test --doc --locked -p rk-apiserver -j 1
+      - name: rustkube full
+        if: matrix.leg == 'rustkube-full'
+        run: |
+          cargo nextest run --locked -p rustkube --no-fail-fast --build-jobs 2
+          cargo test --doc --locked -p rustkube -j 2
+      - name: rustkube-server-single full
+        if: matrix.leg == 'server-full'
+        run: |
+          cargo nextest run --locked -p rustkube-server-single --no-fail-fast --build-jobs 2 \
+            -E 'not test(stop_unpinned_anchor_confirms_the_whole_group_dead)'
+          cargo test --doc --locked -p rustkube-server-single -j 2
+      - name: MSRV 1.85.0 check (verify-crate step 5)
+        if: matrix.leg == 'msrv'
+        run: cargo +1.85.0 check --locked $PKGS --all-targets -j 2
