@@ -268,6 +268,14 @@ pub const REASON_RECOVERED: &str = "AutoApprovedRecoveredCertificate";
 /// `notAfter`).
 pub const CLAIM_SLACK: Duration = Duration::from_secs(300);
 
+/// Unix second a bootstrap identity claim expires: `now` + the issued
+/// validity + [`CLAIM_SLACK`], saturating (F-332: the validity derives from
+/// a user-set `expirationSeconds` / signer flag).
+fn claim_expires_at(now: i64, validity: Duration) -> i64 {
+    let secs = i64::try_from(validity.saturating_add(CLAIM_SLACK).as_secs()).unwrap_or(i64::MAX);
+    now.saturating_add(secs)
+}
+
 /// Approver / signer configuration.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CsrControllerConfig {
@@ -2180,13 +2188,7 @@ async fn bootstrap_identity_verdict<C: RkClient>(
                 .to_owned(),
         ));
     }
-    let validity = i64::try_from(
-        issued_validity(csr, cfg)
-            .saturating_add(CLAIM_SLACK)
-            .as_secs(),
-    )
-    .unwrap_or(i64::MAX);
-    let expires_at = now.saturating_add(validity);
+    let expires_at = claim_expires_at(now, issued_validity(csr, cfg));
     let key_hex = request_public_key_hex(csr);
     match acquire_claim_with_key(
         client,
@@ -2992,6 +2994,23 @@ mod tests {
     use rk_authn::{CaBootstrapConfig, csr::usages};
 
     use super::*;
+
+    /// F-332 (R3-4): the claim expiry (validity + slack) at the boundaries.
+    #[test]
+    fn claim_slack_saturates() {
+        let slack = i64::try_from(CLAIM_SLACK.as_secs()).unwrap();
+        assert_eq!(
+            claim_expires_at(1_000, Duration::from_secs(3600)),
+            1_000 + 3600 + slack
+        );
+        assert_eq!(claim_expires_at(1_000, Duration::ZERO), 1_000 + slack);
+        assert_eq!(claim_expires_at(1_000, Duration::MAX), i64::MAX);
+        assert_eq!(claim_expires_at(i64::MAX, Duration::ZERO), i64::MAX);
+        assert_eq!(claim_expires_at(i64::MIN, Duration::MAX), -1);
+        let max = Duration::from_secs(u64::try_from(i64::MAX).unwrap());
+        assert_eq!(claim_expires_at(0, max), i64::MAX);
+        assert_eq!(claim_expires_at(i64::MIN, Duration::ZERO), i64::MIN + slack);
+    }
 
     fn csr(cn_node: &str, user: &str, groups: &[&str], signer: &str) -> CertificateSigningRequest {
         let g = rk_authn::generate_node_client_csr(cn_node).unwrap();

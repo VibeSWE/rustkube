@@ -232,6 +232,8 @@ struct ApiState {
     event_patch_holds: Vec<(Vec<String>, Duration)>,
     /// Maximum `TokenRequest` lifetime the server grants (seconds).
     token_ttl_cap: Option<i64>,
+    /// [`FakeApiServer::omit_token_expiration`].
+    omit_token_expiration: bool,
 }
 
 struct ApiInner {
@@ -698,6 +700,13 @@ impl FakeApiServer {
     /// `--service-account-max-token-expiration`), whatever was requested.
     pub fn cap_token_ttl(&self, seconds: i64) {
         lock(&self.inner.state).token_ttl_cap = Some(seconds);
+    }
+
+    /// Answers `TokenRequest`s without `status.expirationTimestamp` (a
+    /// server that leaves it unset), so the kubelet falls back to
+    /// `now + expirationSeconds` (F-332, PR52-D1-TOKEN-EXPIRY-OVERFLOW).
+    pub fn omit_token_expiration(&self, omit: bool) {
+        lock(&self.inner.state).omit_token_expiration = omit;
     }
 
     /// Every call received so far.
@@ -1209,8 +1218,10 @@ impl RkClient for FakeApiServer {
                         .unwrap_or_default();
                     req.status.token =
                         format!("fake-token:{ns}/{}:{aud}:{exp}:{bound}", target.name);
-                    req.status.expiration_timestamp =
-                        to_time(now + Duration::from_secs(u64::try_from(exp).unwrap_or(0)));
+                    if !st.omit_token_expiration {
+                        req.status.expiration_timestamp =
+                            to_time(now + Duration::from_secs(u64::try_from(exp).unwrap_or(0)));
+                    }
                     Ok(RawObject::from_body(encode_message(
                         &req,
                         ContentFormat::Protobuf,
