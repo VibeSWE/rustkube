@@ -6,6 +6,7 @@ use std::net::Ipv4Addr;
 use std::path::{Component, Path, PathBuf};
 
 use rk_cni::overlay::{KernelNeigh, KernelRule, LinkDetails, MacAddr, SrcRule};
+use rustkube_server_single::node_cni_settings;
 use rustkube_server_single::node_network::HostRoute;
 use rustkube_server_single::pod_overlay::{self, REPLY_TABLE};
 
@@ -277,6 +278,31 @@ pub struct Layout {
     /// defaults (nothing from configuration), and an unsafe one is skipped
     /// ([`crate::uninstall::skip_unsafe_targets`]).
     pub fixed_layout: bool,
+    /// The CNI plugin search path of each node, keyed by its data dir
+    /// (whose `cni` journals that node's `ADD`s wrote): the CNI `DEL`
+    /// searches these ([`Self::cni_search_path`], F-322).
+    pub cni_paths: Vec<CniSearchPath>,
+}
+
+/// Where a node's [`CniSearchPath`] came from.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CniPathSource {
+    /// The node's own record, written at startup ([`node_cni_settings`]).
+    Persisted,
+    /// Its unit's configuration (a node started by a binary that persisted
+    /// nothing).
+    Configured,
+}
+
+/// One node's CNI plugin search path.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CniSearchPath {
+    /// The node's data dir.
+    pub data_dir: PathBuf,
+    /// The dirs, in search order.
+    pub bin_dirs: Vec<PathBuf>,
+    /// Where they came from.
+    pub source: CniPathSource,
 }
 
 /// The role that stays installed when `--role` removes the other one, as
@@ -384,6 +410,7 @@ impl Layout {
             keep_overlay_device: false,
             protect_roots: Vec::new(),
             fixed_layout: false,
+            cni_paths: Vec::new(),
         }
     }
 
@@ -489,10 +516,28 @@ impl Layout {
     /// Adds the installed agent's data root, as its unit runs it
     /// ([`crate::hostroles::agent_facts`]: literal argv plus
     /// `$RUSTKUBE_AGENT_ARGS`).
+    ///
+    /// Its configured `--cni-bin-dir` (the agent parser's, default
+    /// `/opt/cni/bin`) becomes its data dir's configured CNI search path.
     pub fn add_agent(&mut self, agent: &crate::hostroles::AgentFacts) {
         push_unique(&mut self.data_dirs, agent.data_dir.clone());
         self.agent_data_dir = Some(agent.data_dir.clone());
         self.agent = Some(agent.clone());
+        self.add_agent_cni(agent);
+    }
+
+    /// Registers the configured `--cni-bin-dir` of `agent` for its data
+    /// dir's journals (also on a dual-role host, whose paths are fixed).
+    pub fn add_agent_cni(&mut self, agent: &crate::hostroles::AgentFacts) {
+        if let Ok(crate::agent::AgentCommand::Run(cfg)) = crate::agent::parse_args(&agent.args) {
+            if let crate::agent::AgentRuntime::Rt { cni_bin_dir, .. } = &cfg.runtime {
+                self.set_cni_path(
+                    &agent.data_dir,
+                    vec![cni_bin_dir.clone()],
+                    CniPathSource::Configured,
+                );
+            }
+        }
     }
 
     /// Adds the paths of the server configuration `cfg` (the one its unit
@@ -500,6 +545,11 @@ impl Layout {
     pub fn add_server(&mut self, cfg: &rustkube_server_single::ServerConfig) {
         push_unique(&mut self.data_dirs, cfg.data_dir.clone());
         self.server_data_dir = Some(cfg.data_dir.clone());
+        self.set_cni_path(
+            &cfg.data_dir,
+            cfg.cni.bin_dirs.clone(),
+            CniPathSource::Configured,
+        );
         if let rustkube_server_single::RuntimeMode::Rt { socket } = &cfg.runtime {
             if let Some(dir) = socket.parent().filter(|d| d.is_absolute()) {
                 push_unique(&mut self.run_dirs, dir.to_path_buf());
@@ -537,11 +587,90 @@ impl Layout {
         out
     }
 
+    /// Applies every data dir's persisted [`node_cni_settings`] (which win
+    /// over the configuration); a record that cannot be read is a warning
+    /// and the configured dirs apply.
+    pub fn add_persisted_cni(&mut self, warnings: &mut Vec<String>) {
+        for d in self.data_dirs.clone() {
+            match node_cni_settings::load(&d) {
+                Ok(Some(s)) => self.set_cni_path(&d, s.search_path(), CniPathSource::Persisted),
+                Ok(None) => {}
+                Err(e) => warnings.push(format!(
+                    "persisted CNI settings not readable ({e}); its CNI DEL uses the configured \
+                     plugin dirs"
+                )),
+            }
+        }
+    }
+
+    /// Sets the CNI search path of the node with `data_dir`; a configured
+    /// path never replaces a persisted one.
+    pub fn set_cni_path(&mut self, data_dir: &Path, bin_dirs: Vec<PathBuf>, source: CniPathSource) {
+        let new = CniSearchPath {
+            data_dir: data_dir.to_path_buf(),
+            bin_dirs,
+            source,
+        };
+        match self.cni_paths.iter_mut().find(|p| p.data_dir == data_dir) {
+            Some(p)
+                if p.source == CniPathSource::Persisted && source == CniPathSource::Configured => {}
+            Some(p) => *p = new,
+            None => self.cni_paths.push(new),
+        }
+    }
+
+    /// The plugin search path for the CNI `DEL` of an attachment journaled
+    /// in `state_dir` (`<data-dir>/cni` or `<data-dir>/cni/results`): the
+    /// node's persisted search path (what its `ADD`s searched, earlier
+    /// paths after), else its unit's configured `--cni-bin-dir`s in order.
+    /// The default `/opt/cni/bin` alone (or nothing known) also searches
+    /// the distro dirs, as the default pod network's `ADD` did
+    /// ([`default_cni::plan_dirs`]). Upstream libcni's `DEL` uses the
+    /// runtime's plugin path too, not a cached one. Never filtered: a
+    /// missing dir fails the `DEL` naming it.
+    ///
+    /// [`default_cni::plan_dirs`]: rustkube_server_single::default_cni::plan_dirs
+    #[must_use]
+    pub fn cni_search_path(&self, state_dir: &Path) -> Vec<PathBuf> {
+        use rustkube_server_single::config::DEFAULT_CNI_BIN_DIR;
+        use rustkube_server_single::default_cni::DISTRO_BIN_DIRS;
+        let data_dir = cni_data_dir(state_dir);
+        let found = self
+            .cni_paths
+            .iter()
+            .find(|p| p.data_dir == data_dir)
+            .filter(|p| !p.bin_dirs.is_empty());
+        match found {
+            Some(p)
+                if p.source == CniPathSource::Persisted
+                    || p.bin_dirs != [PathBuf::from(DEFAULT_CNI_BIN_DIR)] =>
+            {
+                p.bin_dirs.clone()
+            }
+            _ => core::iter::once(DEFAULT_CNI_BIN_DIR)
+                .chain(DISTRO_BIN_DIRS)
+                .map(PathBuf::from)
+                .collect(),
+        }
+    }
+
     /// The directory of [`Self::bin`].
     #[must_use]
     pub fn bin_dir(&self) -> &Path {
         self.bin.parent().unwrap_or_else(|| Path::new("/"))
     }
+}
+
+/// The data dir of CNI journal dir `state_dir` (`<data>/cni` or
+/// `<data>/cni/results`).
+#[must_use]
+pub fn cni_data_dir(state_dir: &Path) -> &Path {
+    let cni = if state_dir.ends_with("results") {
+        state_dir.parent().unwrap_or(state_dir)
+    } else {
+        state_dir
+    };
+    cni.parent().unwrap_or(cni)
 }
 
 fn push_unique(v: &mut Vec<PathBuf>, p: PathBuf) {
