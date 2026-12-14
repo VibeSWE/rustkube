@@ -20,13 +20,24 @@
 //!   `etcd3/store.go:382-446` `conditionalDelete`). A failure on a current
 //!   state (after a refresh or a lost write, `etcd3/store.go:544,624`)
 //!   stands at once;
+//! * an update that leaves the stored bytes as they are writes nothing; on
+//!   a suggested state storage is read again first
+//!   (`etcd3/store.go:562-585`): unchanged, the update's result stands at
+//!   the revision read; changed, the same update runs again on the object
+//!   read, now current (the client's preconditions first); gone, `404`
+//!   ([`DeleteFlow::confirm_unchanged`], [`DeleteFlow::restart_on`]);
 //! * every later read checks the client's preconditions as storage does
 //!   (`storage/interfaces.go:155-170`);
 //! * `errDeleteNow` ends the update without a write. A dry run returns the
 //!   empty output (`store.go:1272-1277`); a live one goes on to
 //!   `Storage.Delete` (`store.go:1278-1288`) from a fresh suggested state,
 //!   whose `resourceVersion` precondition, if the client gave one, is the
-//!   empty output's `""` (`store.go:1257-1265`).
+//!   empty output's `""` (`store.go:1257-1265`);
+//! * a dry run never starts from a suggested state: `DryRunnableStorage`
+//!   reads storage once, checks the preconditions and runs the callback
+//!   (`registry/dryrun.go:49-59,74-107`), so every storage operation of a
+//!   dry run is current and each failure, `errAlreadyDeleting` and
+//!   `errDeleteNow` returns at once.
 //!
 //! In RustKube every read is a consistent read, so a suggested state is the
 //! read that starts a storage operation, as a caught-up watch cache gives
@@ -79,8 +90,6 @@ pub(crate) enum Begin<O> {
     /// `errAlreadyDeleting` stands: reply with the first read
     /// (`finalizeDelete(in)`, `store.go:1191-1193`).
     AlreadyDeleting(O),
-    /// A dry-run `errDeleteNow` stands: reply with the empty output.
-    Unfilled,
 }
 
 /// How [`DeleteFlow::delete_now`] or [`DeleteFlow::already_deleting`] ends.
@@ -92,25 +101,29 @@ pub(crate) enum Next<T> {
     Done(T),
 }
 
-/// The per-request storage state of a named DELETE.
+/// The per-request storage state of a named DELETE; `R` is a storage read
+/// (`None`: no object).
 #[derive(Debug)]
-pub(crate) struct DeleteFlow<O> {
+pub(crate) struct DeleteFlow<O, R> {
     pub(crate) phase: Phase<O>,
     /// `origStateIsCurrent` of the running storage operation.
     current: bool,
     /// A failure on a suggested state, at that state's revision.
     stash: Option<(Revision, Stashed)>,
+    /// The read a no-op's confirmation made, for the next round.
+    read: Option<Option<R>>,
     /// The client gave a `resourceVersion` precondition.
     pinned_rv: bool,
     dry_run: bool,
 }
 
-impl<O: Clone> DeleteFlow<O> {
+impl<O: Clone, R> DeleteFlow<O, R> {
     pub(crate) const fn new(pinned_rv: bool, dry_run: bool) -> Self {
         Self {
             phase: Phase::First,
             current: false,
             stash: None,
+            read: None,
             pinned_rv,
             dry_run,
         }
@@ -121,10 +134,17 @@ impl<O: Clone> DeleteFlow<O> {
         matches!(self.phase, Phase::First)
     }
 
-    /// Starts a storage operation from a suggested state.
+    /// Starts a storage operation: from a suggested state, or from a
+    /// current one in a dry run (`registry/dryrun.go:49-59,74-107`).
     pub(crate) fn enter(&mut self, phase: Phase<O>) {
         self.phase = phase;
-        self.current = false;
+        self.current = self.dry_run;
+    }
+
+    /// The read the round starts from when a no-op's confirmation already
+    /// made it ([`Self::restart_on`]); otherwise the caller reads.
+    pub(crate) fn take_read(&mut self) -> Option<Option<R>> {
+        self.read.take()
     }
 
     /// A round's read of the object at `rev`: a refreshed failure is
@@ -143,7 +163,6 @@ impl<O: Clone> DeleteFlow<O> {
                 Phase::Update { initial } => Begin::AlreadyDeleting(initial.clone()),
                 _ => Begin::Run,
             },
-            Stashed::DeleteNow if self.dry_run => Begin::Unfilled,
             Stashed::DeleteNow => {
                 // `Storage.Delete` starts from the cache's copy, this same
                 // revision.
@@ -175,14 +194,15 @@ impl<O: Clone> DeleteFlow<O> {
     }
 
     /// The update ended in `errDeleteNow` on the state read at `rev`.
-    /// `Done(())`: a dry run's empty output.
+    /// `Done(())`: a dry run's empty output, at once
+    /// (`store.go:1272-1277`; a dry run's state is current).
     pub(crate) fn delete_now(&mut self, rev: Revision) -> Next<()> {
+        if self.dry_run {
+            return Next::Done(());
+        }
         if !self.current {
             self.refresh(rev, Stashed::DeleteNow);
             return Next::Retry;
-        }
-        if self.dry_run {
-            return Next::Done(());
         }
         // `Storage.Delete` reads the cache again.
         self.enter_removal_after_delete_now();
@@ -200,6 +220,29 @@ impl<O: Clone> DeleteFlow<O> {
             Phase::Update { initial } => Next::Done(initial.clone()),
             _ => Next::Retry,
         }
+    }
+
+    /// The update's result equals the stored bytes, so nothing is written
+    /// (`etcd3/store.go:562-585`). `true`: the state was a suggested one and
+    /// storage must be read again first; the caller compares that read
+    /// with the bytes it read: equal, the result stands at the revision
+    /// read; otherwise [`Self::restart_on`] that read. A dry run (current)
+    /// and a current state need no read. Either way the state is current
+    /// from here on.
+    pub(crate) fn confirm_unchanged(&mut self) -> bool {
+        let read = !self.current && !self.dry_run;
+        self.current = true;
+        read
+    }
+
+    /// The confirmation's read differs from the bytes the update read
+    /// (`continue` at `etcd3/store.go:572`): the next round runs the same
+    /// update on it (`None`: the object is gone, `NotFound` at
+    /// `etcd3/store.go:1194-1197`), as current, with the client's
+    /// preconditions checked first.
+    pub(crate) fn restart_on(&mut self, read: Option<R>) {
+        self.current = true;
+        self.read = Some(read);
     }
 
     /// A write lost its revision check: the next read is current
@@ -258,7 +301,9 @@ mod tests {
         )
     }
 
-    fn removing<O>(f: &DeleteFlow<O>) -> Option<&Option<String>> {
+    type Flow<O> = DeleteFlow<O, u8>;
+
+    fn removing<O>(f: &Flow<O>) -> Option<&Option<String>> {
         match &f.phase {
             Phase::Remove { rv, .. } => Some(rv),
             _ => None,
@@ -269,7 +314,7 @@ mod tests {
     fn stale_delete_now_refreshes_once_then_removes() {
         // Two relabels: v1 during the update on v0, v2 during the update on
         // v1. The second errDeleteNow is on a current state: removal.
-        let mut f = DeleteFlow::new(false, false);
+        let mut f = Flow::new(false, false);
         f.enter(Phase::Update { initial: 0 });
         assert_eq!(f.delete_now(rev(1)), Next::Retry);
         assert!(matches!(f.begin(rev(2)), Begin::Run), "moved: update again");
@@ -282,7 +327,7 @@ mod tests {
 
     #[test]
     fn unchanged_delete_now_removes_on_the_same_read_with_empty_rv() {
-        let mut f = DeleteFlow::new(true, false);
+        let mut f = Flow::new(true, false);
         f.enter(Phase::Update { initial: 0 });
         assert_eq!(f.delete_now(rev(1)), Next::Retry);
         assert!(matches!(f.begin(rev(1)), Begin::Run));
@@ -294,20 +339,48 @@ mod tests {
     }
 
     #[test]
-    fn dry_run_delete_now_is_unfilled() {
-        let mut f = DeleteFlow::<u8>::new(false, true);
+    fn a_dry_run_is_current_from_its_first_storage_read() {
+        // `dryrun.go:49-59,74-107`: one read, the preconditions and the
+        // callback; nothing is refreshed.
+        let mut f = Flow::<u8>::new(true, true);
         f.enter(Phase::Update { initial: 0 });
-        assert_eq!(f.delete_now(rev(1)), Next::Retry);
-        assert!(matches!(f.begin(rev(1)), Begin::Unfilled));
-        let mut f = DeleteFlow::<u8>::new(false, true);
+        assert_eq!(f.delete_now(rev(1)), Next::Done(()), "unfilled at once");
+        let mut f = Flow::<u8>::new(false, true);
+        f.enter(Phase::Update { initial: 7 });
+        assert!(f.failed(rev(1), denied()).is_err(), "admission stands");
+        assert_eq!(f.already_deleting(rev(1)), Next::Done(7));
+        f.enter(Phase::Remove {
+            last: None,
+            rv: None,
+            recount: false,
+        });
+        assert!(f.failed(rev(1), denied()).is_err(), "removal's stands");
+        assert!(!f.confirm_unchanged(), "no read for a dry run");
+        assert!(f.take_read().is_none());
+    }
+
+    #[test]
+    fn an_unchanged_update_on_a_suggested_state_reads_storage_once() {
+        let mut f = Flow::<u8>::new(true, false);
+        f.enter(Phase::Update { initial: 0 });
+        assert!(f.confirm_unchanged(), "suggested: read storage");
+        assert!(!f.confirm_unchanged(), "now current: no read");
+        f.restart_on(Some(9));
+        assert_eq!(f.take_read(), Some(Some(9)), "the next round's read");
+        assert!(f.take_read().is_none(), "taken once");
+        assert!(f.failed(rev(2), denied()).is_err(), "current");
+        f.enter(Phase::Update { initial: 0 });
+        f.restart_on(None);
+        assert_eq!(f.take_read(), Some(None), "gone");
+        let mut f = Flow::<u8>::new(false, false);
         f.enter(Phase::Update { initial: 0 });
         f.write_conflict();
-        assert_eq!(f.delete_now(rev(2)), Next::Done(()));
+        assert!(!f.confirm_unchanged(), "after a lost write: no read");
     }
 
     #[test]
     fn failures_stand_on_first_and_current_reads_only() {
-        let mut f = DeleteFlow::<u8>::new(false, false);
+        let mut f = Flow::<u8>::new(false, false);
         assert!(f.failed(rev(1), denied()).is_err(), "registry read");
         f.enter(Phase::Remove {
             last: None,
@@ -321,11 +394,11 @@ mod tests {
 
     #[test]
     fn already_deleting_returns_the_first_read_once_current() {
-        let mut f = DeleteFlow::new(false, false);
+        let mut f = Flow::new(false, false);
         f.enter(Phase::Update { initial: 7 });
         assert_eq!(f.already_deleting(rev(1)), Next::Retry);
         assert!(matches!(f.begin(rev(1)), Begin::AlreadyDeleting(7)));
-        let mut f = DeleteFlow::new(false, false);
+        let mut f = Flow::new(false, false);
         f.enter(Phase::Update { initial: 7 });
         f.write_conflict();
         assert_eq!(f.already_deleting(rev(2)), Next::Done(7));
