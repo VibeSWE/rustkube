@@ -29,7 +29,7 @@ jobs:
         id: p
         run: |
           set -euo pipefail
-          . wf/.github/f334-proof/params.env; S=${{ matrix.side }}; S=${S^^}; c=${S}_COMMIT; [ -n "${!c}" ] || { echo "empty ${c}"; exit 1; }
+          . wf/.github/f334-proof/params.env; S=${{ matrix.side }}; S=${S^^}; c=${S}_COMMIT; [[ "${!c}" =~ ^[0-9a-f]{40}$ ]] || { echo "${c} not a 40-hex commit"; exit 1; }
           . wf/.github/f334-proof/params.env
           S=${{ matrix.side }}; S=${S^^}
           c=${S}_COMMIT; h=${S}_SHA256
@@ -150,7 +150,7 @@ jobs:
                   pass
               return d
           neg, pos = load(sys.argv[1]), load(sys.argv[2])
-          print("| case | neg (rc16) | pos (fix) | pair |\n|---|---|---|---|")
+          print("| case | neg (pre-fix 1105fe6be) | pos (fix) | pair |\n|---|---|---|---|")
           bad = 0
           for c in sorted(set(neg) | set(pos)):
               n, p = neg.get(c, "-"), pos.get(c, "-")

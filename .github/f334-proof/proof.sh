@@ -30,6 +30,13 @@
 #                                           pod f334-two (Service f334two): container srv (httpd, TCP readiness on 8080,
 #                                           exits at once on SIGTERM) + sibling side (preStop sleep 60): serving=false
 #                                           within LIMIT of the DELETE and before side exits
+# r5 (coordinator 2026-12-14, F-334 r2 head 15bfd8700; r1 cases and r2a kept):
+#   f334r5_exited_container_reads_unready   in f334-two, once srv is no longer running its containerStatuses ready is false
+#                                           in that same sample and every later one (never "not running + ready=true")
+#   f334r5_recovery_during_termination_serving_terminating
+#                                           [5] the ready file restored while f334-term is still in its preStop: the slice
+#                                           endpoint reads serving=true AND terminating=true (and the pod is still
+#                                           terminating) within LIMIT
 #   (c) a one-off blocked status write during preStop: NOTE, not run (the single-node venue's kubelet and API server
 #       share one process; no external way to drop one write)
 # Premises (NOTE lines, never verdicts): the pod is still terminating and its container still running at the end; the
@@ -225,16 +232,19 @@ if [ "${nf%%/*}" = 0 ]; then case_line f334_no_new_flows PASS "20 new connection
 else case_line f334_no_new_flows FAIL "20 new connections to $CIP:80 after ${t_sf:+serving=false}${t_sf:-T0+${LIMIT} s (serving never false)}: answered by f334-term $nf"; fi
 
 log "[5] the ready file restored; polls every 0.5 s for $((LIMIT + 20)) s"
-nodesh "touch $HP/ready"; T0=$(date +%s.%N); t_rt=; t_st=
+nodesh "touch $HP/ready"; T0=$(date +%s.%N); t_rt=; t_st=; t_stt=
 for _ in $(seq 1 $(( (LIMIT + 20) * 2 ))); do s=$(sample); echo "{\"phase\": \"recovering\", \"s\": $s}" >>"$O/timeline.jsonl"
   t=$(jf "$s" t)
   [ -z "$t_rt" ] && [ "$(jf "$s" ready)" = true ] && t_rt=$t
   [ -z "$t_st" ] && [ "$(jf "$s" ep.serving)" = true ] && t_st=$t
-  [ -n "$t_rt" ] && [ -n "$t_st" ] && break
+  [ -z "$t_stt" ] && [ "$(jf "$s" ep.serving)" = true ] && [ "$(jf "$s" ep.terminating)" = true ] && [ "$(jf "$s" terminating)" = true ] && t_stt=$t
+  [ -n "$t_rt" ] && [ -n "$t_st" ] && [ -n "$t_stt" ] && break
   sleep 0.5; done
 last=$s
 if [ "$(within "$t_rt" "$LIMIT")" = yes ] && [ "$(within "$t_st" "$LIMIT")" = yes ]; then case_line f334_recovers_serving PASS "Ready=True at ${t_rt} s, serving=true at ${t_st} s after the probe passed again (limit ${LIMIT} s)"
 else case_line f334_recovers_serving FAIL "Ready=True ${t_rt:-never}, serving=true ${t_st:-never} (limit ${LIMIT} s); last: $last"; fi
+if [ "$(within "$t_stt" "$LIMIT")" = yes ]; then case_line f334r5_recovery_during_termination_serving_terminating PASS "probe recovered inside the preStop: endpoint serving=true terminating=true (pod still terminating) at ${t_stt} s (limit ${LIMIT} s)"
+else case_line f334r5_recovery_during_termination_serving_terminating FAIL "serving=true+terminating=true on a terminating pod ${t_stt:-never in $((LIMIT + 20)) s} (limit ${LIMIT} s); last: $last"; fi
 note "premise at the end: terminating=$(jf "$last" terminating) container=$(jf "$last" state) (want true / running: still inside the preStop window)"
 
 k -n "$NS" delete pod f334-term --grace-period=0 --force >/dev/null 2>&1 || true
@@ -253,13 +263,14 @@ except ValueError: s = {}
 st = p.get("status", {}) or {}
 ready = [c.get("status") for c in st.get("conditions", []) or [] if c.get("type") == "Ready"]
 states = {c.get("name"): ",".join(sorted((c.get("state") or {}).keys())) or "none" for c in st.get("containerStatuses") or []}
+cready = {c.get("name"): c.get("ready") for c in st.get("containerStatuses") or []}
 ep = None
 for sl in s.get("items", []) or []:
     for e in sl.get("endpoints", []) or []:
         if (e.get("targetRef") or {}).get("name") == pod:
             ep = e.get("conditions", {})
 print(json.dumps({"t": round(time.time() - t0, 2), "exists": bool(p), "ready": ready[0] if ready else None,
-    "terminating": bool((p.get("metadata") or {}).get("deletionTimestamp")), "states": states,
+    "terminating": bool((p.get("metadata") or {}).get("deletionTimestamp")), "states": states, "cready": cready,
     "listed": ep is not None, "ep": ep}, sort_keys=True))' "$1" "$3" "$pj" "$sj"; }
 svcflows() { # cip n -> answers count / n
   local a=0 f=0 out; for _ in $(seq 1 "$2"); do out=$(nodesh "curl -s -m 2 http://$1:80/" 2>/dev/null || true)
@@ -350,13 +361,17 @@ for _ in $(seq 1 180); do s=$(sample2 f334-two f334two 0); [ "$(jf "$s" ready)" 
 pre=$(sample2 f334-two f334two 0); echo "{\"phase\": \"two-pre\", \"s\": $pre}" >>"$O/timeline.jsonl"
 if [ "$(jf "$pre" ready)" != true ] || [ "$(jf "$pre" ep.serving)" != true ]; then
   case_line f334r2_two_containers_serving_false_before_sibling_exit FAIL "setup: f334-two never Ready+serving: $pre"
+  case_line f334r5_exited_container_reads_unready FAIL "setup: f334-two never Ready+serving: $pre"
 else
   k -n "$NS" delete pod f334-two --wait=false >/dev/null 2>&1 || true
-  TS=$(date +%s.%N); t_sf=; t_srv=; t_side=; last=
+  TS=$(date +%s.%N); t_sf=; t_srv=; t_side=; last=; n_xr=0; n_x=0
   for _ in $(seq 1 180); do s=$(sample2 f334-two f334two "$TS"); last=$s; echo "{\"phase\": \"two-term\", \"s\": $s}" >>"$O/timeline.jsonl"
     t=$(jf "$s" t)
     [ -z "$t_sf" ] && { [ "$(jf "$s" ep.serving)" = false ] || [ "$(jf "$s" listed)" = false ]; } && t_sf=$t
     [ -z "$t_srv" ] && [ "$(jf "$s" states.srv)" != running ] && t_srv=$t
+    # r5: srv no longer running (pod still listed with a srv status) -> its ready must already be false
+    if [ "$(jf "$s" exists)" = true ] && [ -n "$(jf "$s" states.srv)" ] && [ "$(jf "$s" states.srv)" != running ]; then
+      n_x=$((n_x + 1)); [ "$(jf "$s" cready.srv)" = true ] && n_xr=$((n_xr + 1)); fi
     [ -z "$t_side" ] && { [ "$(jf "$s" states.side)" != running ] || [ "$(jf "$s" exists)" = false ]; } && t_side=$t
     [ -n "$t_side" ] && break; sleep 0.5; done
   why="after the DELETE: srv not running at ${t_srv:-never} s, endpoint serving=false/unlisted at ${t_sf:-never} s, side exited at ${t_side:-not within 90 s} s (limit ${LIMIT} s); last: $last"
@@ -366,6 +381,9 @@ else
   fi
   if [ "$ok" = yes ]; then case_line f334r2_two_containers_serving_false_before_sibling_exit PASS "$why"
   else case_line f334r2_two_containers_serving_false_before_sibling_exit FAIL "$why (want serving=false within ${LIMIT} s and before side exits)"; fi
+  why="$n_x samples with srv not running (first at ${t_srv:-never} s): $n_xr of them with containerStatuses[srv].ready=true; last: $last"
+  if [ "$n_x" -gt 0 ] && [ "$n_xr" = 0 ]; then case_line f334r5_exited_container_reads_unready PASS "$why"
+  else case_line f334r5_exited_container_reads_unready FAIL "$why (want >= 1 such sample, none ready=true)"; fi
 fi
 k -n "$NS" delete pod f334-two --grace-period=0 --force >/dev/null 2>&1 || true
 note "(c) a one-off blocked status write during preStop: not run (kubelet and API server share one process in this venue)"
