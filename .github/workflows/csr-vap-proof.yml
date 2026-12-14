@@ -8,7 +8,7 @@
 name: csr-vap-proof
 on:
   push:
-    branches: ["t3/csr-vap-proof-gha", "t3/csr-vap-proof-gha-r8", "t3/csr-vap-proof-gha-r9", "t3/csr-vap-proof-gha-r10", "t3/csr-vap-proof-gha-r11", "t3/csr-vap-proof-gha-r12", "t3/csr-vap-proof-gha-r12p"]
+    branches: ["t3/csr-vap-proof-gha", "t3/csr-vap-proof-gha-r8", "t3/csr-vap-proof-gha-r9", "t3/csr-vap-proof-gha-r10", "t3/csr-vap-proof-gha-r11", "t3/csr-vap-proof-gha-r12", "t3/csr-vap-proof-gha-r12p", "t3/csr-vap-proof-gha-r12j"]
 permissions:
   contents: read
 concurrency:
@@ -126,18 +126,22 @@ jobs:
               d = {}
               try:
                   for l in open(p):
-                      f = l.split(None, 3)
+                      f = l.split(None, 4)
                       if len(f) >= 3 and f[0] == "CASE":
-                          d[f[1]] = f[2]
+                          d[f[1]] = (f[2], f[3] if len(f) > 3 and f[3].startswith("[") else "")
               except OSError:
                   pass
               return d
           neg, pos = load(sys.argv[1]), load(sys.argv[2])
-          print("| case | neg (pre-fix) | pos (fix) | reading |\n|---|---|---|---|")
+          RULED = {"nv_csr_r12_vap_over_limit_matches_upstream": "ruled design difference (ledger 353, [parity] P2)"}
+          print("| case | ledger id | neg (r12 / pre-fix) | pos (fix) | reading |\n|---|---|---|---|---|")
           bad = 0
           for c in sorted(set(neg) | set(pos)):
-              n, p = neg.get(c, "-"), pos.get(c, "-")
-              if c.endswith("_info"):
+              (n, tn), (p, tp) = neg.get(c, ("-", "")), pos.get(c, ("-", ""))
+              tag = tp or tn
+              if c in RULED and p != "PASS":
+                  v = RULED[c]
+              elif c.endswith("_info"):
                   v = "info (never counted)"
               elif p == "PASS":
                   v = "discriminating" if n == "FAIL" else ("non-discriminating" if n == "PASS" else f"POS PASS, NEG {n}")
@@ -146,6 +150,6 @@ jobs:
               else:
                   v = "POS FAIL"
                   bad += 1
-              print(f"| {c} | {n} | {p} | {v} |")
+              print(f"| {c} | {tag} | {n} | {p} | {v} |")
           sys.exit(1 if bad or not pos else 0)
           PY

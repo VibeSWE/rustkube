@@ -95,7 +95,9 @@ B=$1; SIDE=$2; O=$3; B16=${4:-$1}   # <rc16-bin-dir>: the writer of the stored m
 mkdir -p "$O"; : >"$O/cases.txt"; : >"$O/evidence.txt"
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/proof.log" >&2; }
 # audit2 ledger ids (user rule 2026-12-14; coordinator for r12): counted cases without one are [parity]; INFO lines carry none
-declare -A TAG=([nv_csr_r12_status_too_large_event_once_across_restart]="[RC16FB-03-I]" [nv_csr_r12_no_status_too_large_after_fallback]="[RC16FB-03-H]")
+declare -A TAG=([nv_csr_r12_status_too_large_event_once_across_restart]="[RC16FB-03-I]" [nv_csr_r12_no_status_too_large_after_fallback]="[RC16FB-03-H]"
+  [nv_csr_r12j_status_too_large_event_delivered_once]="[RC16FB-03-J]" [ha_csr_r12j_status_too_large_event_no_duplicate_after_takeover]="[RC16FB-03-J]"
+  [nv_csr_r12j_event_failure_no_status_put_rerun]="[RC16FB-03-J]")
 case_line() { local t=""; [ "$2" = INFO ] || [ "${1%_info}" != "$1" ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 ev() { { echo "----- $*"; cat; } >>"$O/evidence.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
@@ -1177,6 +1179,88 @@ vap_r12_near_limit() { # prefix (nv server): over-limit vs upstream; no Event af
     w12="at-limit policy uid ${uida:0:8} (message bytes $srch): generation/observedGeneration $oba -> $oba2 after the restart; resourceVersion over 60 s [$rvsa] stable=$stable; StatusTooLarge Event objects/sum(count) before the restart: $e1a, 45 s after a clean restart: $e2a"
     if [ -n "$rva0" ] && [ "$stable" = yes ] && [ "${oba#*/}" = "" ] && [ "${e1a%% *}" = 1 ] && [ "${e2a%% *}" = 1 ]; then case_line "$c2" PASS "$w12"
     else case_line "$c2" FAIL "$w12 (want rv stable, observedGeneration absent, exactly one StatusTooLarge Event before and after the restart)"; fi; fi
+  # r12-j: delivered ONCE (audit: accepted status-controller Event writes after the at-limit policy's final create, across the restart)
+  if [ -n "$na" ]; then local auj; auj=$(r12j_audit "$AUDIT" "$na" 0)
+    local dl; dl=$(python3 -I -c 'import json, sys
+a = json.loads(sys.argv[1]); ev = a["event_creates"]
+acc = [t - a["start_ms"] for t, c in ev if c in (200, 201)]; other = [(t - a["start_ms"], c) for t, c in ev if c not in (200, 201)]
+print(("PASS" if len(acc) == 1 else ("UNOBS" if not ev else "FAIL")), f"accepted StatusTooLarge-controller Event writes after the final create: {len(acc)} at +ms {acc[:6]}; other Event write attempts (code): {other[:6]}")' "$auj" 2>&1)
+    if [ "${dl%% *}" = UNOBS ]; then case_line "${P}_csr_r12j_status_too_large_event_delivered_once_info" INFO "[RC16FB-03-J] NOT_COVERED by the audit log (no status-controller Event write attributed): ${dl#* }; Event objects/sum(count) before/after the restart: $e1a / $e2a"
+    elif [ "${dl%% *}" = PASS ] && [ "${e1a%% *}" = 1 ] && [ "${e2a%% *}" = 1 ]; then case_line "${P}_csr_r12j_status_too_large_event_delivered_once" PASS "${dl#* }; Event objects/sum(count) before/after the restart: $e1a / $e2a"
+    else case_line "${P}_csr_r12j_status_too_large_event_delivered_once" FAIL "${dl#* }; Event objects/sum(count) before/after the restart: $e1a / $e2a (want exactly one accepted write and one Event object, count 1)"; fi; fi
+}
+# r12-j (coordinator 2026-12-14, RC16FB-03-J: StatusTooLarge Event delivery in a detached, term-fenced task)
+r12j_audit() { # audit-file policy-name [after-ms] -> JSON {last_search_delete_ms, status_writes_ms: [...], event_creates: [[ms, code], ...]}
+  python3 -I - "$1" "$2" "${3:-0}" <<'PY'
+import json, sys
+rows = []
+for l in open(sys.argv[1], errors="replace"):
+    try:
+        rows.append(json.loads(l))
+    except ValueError:
+        pass
+name, after = sys.argv[2], int(sys.argv[3])
+dels = [r["timestampUnixMs"] for r in rows if r.get("name") == name and r.get("verb") == "delete" and r.get("resource") == "validatingadmissionpolicies"]
+start = max([after] + dels)
+ctl = "system:serviceaccount:kube-system:validatingadmissionpolicy-status-controller"
+sw = [r["timestampUnixMs"] for r in rows if r["timestampUnixMs"] > start and r.get("name") == name and r.get("subresource") == "status" and r.get("verb") in ("update", "patch")]
+ev = [[r["timestampUnixMs"], r.get("statusCode")] for r in rows if r["timestampUnixMs"] > start and r.get("resource") == "events" and r.get("verb") in ("create", "patch", "update")
+      and ((r.get("user") or {}).get("username") == ctl or (r.get("name") or "").startswith(name + "."))]
+print(json.dumps({"start_ms": start, "status_writes_ms": sw, "event_creates": ev}))
+PY
+}
+vap_r12j_event_failure() { # prefix (nv server with --audit-log): StatusTooLarge Events denied by an admission policy; the
+  # at-limit policy's status writes must not re-run because its Event failed (one burst of status attempts, then none)
+  local P=$1 d=$R/$1/vap12j na=rk12j-atlim2 c=${1}_csr_r12j_event_failure_no_status_put_rerun out srch uida rv0 rvs r t0
+  mkdir -p "$d"
+  cat >"$d/deny.yaml" <<'EOF'
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata: {name: rk12j-deny-status-too-large-events}
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+    - {apiGroups: ["", "events.k8s.io"], apiVersions: ["*"], operations: ["CREATE", "UPDATE"], resources: ["events"]}
+  validations:
+  - {expression: "!has(object.reason) || object.reason != 'StatusTooLarge'", message: "rk proof: StatusTooLarge events denied"}
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata: {name: rk12j-deny-status-too-large-events}
+spec: {policyName: rk12j-deny-status-too-large-events, validationActions: [Deny]}
+EOF
+  out=$(k apply -f "$d/deny.yaml" 2>&1); log "$P r12j deny policy: ${out:0:200}"
+  cat >"$d/probe.yaml" <<'EOF'
+apiVersion: v1
+kind: Event
+metadata: {name: rk12j-probe, namespace: default}
+involvedObject: {kind: ConfigMap, name: rk12j-probe, namespace: default}
+reason: StatusTooLarge
+message: probe
+type: Warning
+EOF
+  local denied=no; for _ in $(seq 1 20); do if ! out=$(k create -f "$d/probe.yaml" 2>&1); then denied=yes; break; fi; k delete event -n default rk12j-probe >/dev/null 2>&1; sleep 2; done
+  if [ "$denied" != yes ]; then case_line "${c}_info" INFO "[RC16FB-03-J] NOT_COVERED: a StatusTooLarge Event could not be denied by admission (probe create kept succeeding): ${out:0:160}"; k delete -f "$d/deny.yaml" >/dev/null 2>&1; return; fi
+  log "$P r12j probe denied: ${out:0:160}"
+  t0=$(date +%s%3N); srch=$(r12_atlim_search "$d" "$na"); log "$P $na search: $srch"
+  if [ "${srch%% *}" = none ]; then case_line "${c}_info" INFO "[RC16FB-03-J] NOT_COVERED: at-limit policy not built: $srch"; k delete -f "$d/deny.yaml" >/dev/null 2>&1; return; fi
+  uida=$(k get validatingadmissionpolicy "$na" -o 'jsonpath={.metadata.uid}' 2>/dev/null); sleep 10
+  rv0=$(k get validatingadmissionpolicy "$na" -o 'jsonpath={.metadata.resourceVersion}' 2>/dev/null); rvs=$rv0
+  for _ in 1 2 3 4 5 6 7; do sleep 10; rvs="$rvs $(k get validatingadmissionpolicy "$na" -o 'jsonpath={.metadata.resourceVersion}' 2>/dev/null)"; done
+  local au e; au=$(r12j_audit "$AUDIT" "$na" "$t0"); e=$(r12_events k "$uida")
+  local stable=yes; for r in $rvs; do [ "$r" = "$rv0" ] || stable=no; done
+  local verdictline; verdictline=$(python3 -I -c 'import json, sys
+a = json.loads(sys.argv[1]); sw = a["status_writes_ms"]; ev = a["event_creates"]
+ok201 = sum(1 for _, c in ev if c in (200, 201)); bad = sum(1 for _, c in ev if c and c >= 400)
+late = [t - sw[0] for t in sw if sw and t - sw[0] > 5000]
+first_ev = ev[0][0] - sw[0] if ev and sw else None
+ok = bool(sw) and bad >= 1 and ok201 == 0 and not late
+print(("PASS" if ok else "FAIL"), f"status writes {len(sw)} (ms after the first: {[t - sw[0] for t in sw][:12]}), later than 5 s after the first burst: {late[:8]}; status-controller Event writes {len(ev)} (denied {bad}, accepted {ok201}, first {first_ev} ms after the first status write)")' "$au" 2>&1)
+  local wj="Events with reason StatusTooLarge denied by an admission policy (probe denied); at-limit policy $na uid ${uida:0:8} ($srch B): ${verdictline#* }; resourceVersion over 70 s [$rvs] stable=$stable; StatusTooLarge Event objects/sum(count): $e"
+  if [ "${verdictline%% *}" = PASS ] && [ "$stable" = yes ]; then case_line "$c" PASS "$wj"
+  else case_line "$c" FAIL "$wj (want one burst of status attempts, none re-run for the failed Event, rv stable)"; fi
+  k delete -f "$d/deny.yaml" >/dev/null 2>&1; k delete validatingadmissionpolicy "$na" >/dev/null 2>&1 || true
 }
 go_oracle_build
 
@@ -1222,7 +1306,8 @@ if wait_ready "$KC" "$NV_PID"; then
   vap_r10_gvr_product nv
   vap_r10_many_diags nv
   vap_r11_bigmsg nv
-  vap_r12_near_limit nv   # last: it restarts the nv server
+  vap_r12_near_limit nv   # it restarts the nv server
+  vap_r12j_event_failure nv
 else
   log "nv server never ready"; tail -40 "$O/nv-rk.log" >&2
   for c in vap_typecheck_builtin_warning vap_typecheck_crd_warning vap_typecheck_message_expression_warning vap_typecheck_clean_empty \
@@ -1308,6 +1393,9 @@ if [ -n "$HA_OK" ] && [ -n "$LEADER" ]; then
   vap_case ha
   rbac_case ha
 
+  # r12-j: an at-limit policy (StatusTooLarge Event) before the leader kill; after the takeover no duplicate Event
+  HJ=; HJ_UID=; HJ_E1=; mkdir -p "$H/vap12j"; HJ_S=$(r12_atlim_search "$H/vap12j" rk12j-ha-atlim); log "ha r12j at-limit search: $HJ_S"
+  if [ "${HJ_S%% *}" != none ]; then HJ=rk12j-ha-atlim; HJ_UID=$(k get validatingadmissionpolicy "$HJ" -o 'jsonpath={.metadata.uid}' 2>/dev/null); sleep 25; HJ_E1=$(r12_events k "$HJ_UID"); fi
   # (2b) leader SIGKILL
   N=rk-vap-ha; before=$(kcm_holder)
   SNAP_PRE=$(status_snap); echo "$SNAP_PRE" | ev "ha CSR/VAP rv+status before the leader kill"
@@ -1326,6 +1414,11 @@ if [ -n "$HA_OK" ] && [ -n "$LEADER" ]; then
     elif r=$(wait_obs "$N" 120); then case_line ha_vap_observed_generation_after_leader_kill PASS "leader voter-$LEADER killed, new leader voter-$NEWL; gen $g2 observed in ${r##* }s (kcm lease $before -> $(kcm_holder))"
     else case_line ha_vap_observed_generation_after_leader_kill FAIL "after killing leader voter-$LEADER (new voter-$NEWL), gen/obs $(echo "$r" | cut -d' ' -f1-2) after 120 s (kcm lease $before -> $(kcm_holder))"; fi
     k get validatingadmissionpolicy "$N" -o yaml 2>&1 | ev "ha vap after failover edit"
+    if [ -n "$HJ" ]; then sleep 20; HJ_E2=$(r12_events k "$HJ_UID"); HJ_RV=$(k get validatingadmissionpolicy "$HJ" -o 'jsonpath={.metadata.resourceVersion}/{.status.observedGeneration}' 2>/dev/null)
+      w="at-limit policy $HJ uid ${HJ_UID:0:8} ($HJ_S B): StatusTooLarge Event objects/sum(count) before the leader kill: $HJ_E1, after the takeover (voter-$NEWL, +45 s): $HJ_E2; rv/observedGeneration now $HJ_RV"
+      if [ "${HJ_E1}" = "1 1" ] && [ "${HJ_E2}" = "1 1" ]; then case_line ha_csr_r12j_status_too_large_event_no_duplicate_after_takeover PASS "$w"
+      else case_line ha_csr_r12j_status_too_large_event_no_duplicate_after_takeover FAIL "$w (want exactly one Event, count 1, before and after the takeover)"; fi
+    else case_line ha_csr_r12j_status_too_large_event_no_duplicate_after_takeover_info INFO "[RC16FB-03-J] NOT_COVERED: HA at-limit policy not built: $HJ_S"; fi
   else
     case_line ha_vap_observed_generation_after_leader_kill FAIL "harness: no new Raft leader among voters ${SURV[*]} within 60 s"
     case_line ha_csr_r9_ha_takeover_rewrites_no_status FAIL "harness: no new Raft leader among voters ${SURV[*]} within 60 s"
