@@ -1,0 +1,41 @@
+# rc17 CSI bridge r6 negative control 3 (branch-only, never lands): the
+# round-5 head plus the round-6 S5 restart test; the test must FAIL here.
+name: rc17 CSI bridge r6 NC3
+
+on:
+  push:
+    branches: ["t3/rc17-csi-bridge-r6-nc3*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  nc3:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: S5 restart test on the round-5 head (expected to FAIL)
+        run: |
+          set +e
+          git log --oneline -4
+          t=a_waiting_claims_token_content_rotates_before_expiry_across_a_restart
+          cargo nextest run --locked -p rk-kubelet --test suite --no-fail-fast -E "test(/$t/)" 2>&1 | tee out.txt
+          grep -hE '^\s+(PASS|FAIL|SIGABRT|SIGSEGV|TIMEOUT) \[' out.txt | sort -u
+          grep -hE -B2 -A14 'panicked at' out.txt | head -100
+          grep -h Summary out.txt
+          grep -qE "(FAIL|TIMEOUT) \[.*$t" out.txt || { echo "NC3: $t did not fail on the round-5 head"; exit 1; }
+          grep -qE "1 test run|1/1 tests run" out.txt || { echo "NC3: expected exactly one test run"; exit 1; }
+          echo "NC3 OK: $t failed on the round-5 head"

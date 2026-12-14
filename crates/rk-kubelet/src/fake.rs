@@ -65,6 +65,9 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 // FakeApiServer
 // ============================================================================
 
+/// Serial of every fake `TokenRequest` issued (process-wide).
+static TOKEN_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Verbs recorded / faultable on a [`FakeApiServer`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum FakeVerb {
@@ -1149,8 +1152,13 @@ impl RkClient for FakeApiServer {
                         .as_deref()
                         .map(|b| b.name.clone())
                         .unwrap_or_default();
-                    req.status.token =
-                        format!("fake-token:{ns}/{}:{aud}:{exp}:{bound}", target.name);
+                    // Every issue is distinct (like a real JWT's `iat` / `jti`),
+                    // so a test can tell a rotated token from a re-delivered one.
+                    let serial = TOKEN_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    req.status.token = format!(
+                        "fake-token:{ns}/{}:{aud}:{exp}:{bound}:#{serial}",
+                        target.name
+                    );
                     req.status.expiration_timestamp =
                         to_time(now + Duration::from_secs(u64::try_from(exp).unwrap_or(0)));
                     Ok(RawObject::from_body(encode_message(
@@ -3748,6 +3756,9 @@ pub struct FakeVolumes {
     csi_refreshes: Mutex<BTreeMap<String, Vec<Vec<VolumePlan>>>>,
     /// Every setup with a CSI plan fails (a held CSI publication) while set.
     fail_csi_setups: Mutex<bool>,
+    /// Every setup with a `hostPath` plan fails (its source directory is
+    /// gone) while set.
+    fail_host_path_setups: Mutex<bool>,
 }
 
 impl FakeVolumes {
@@ -3812,6 +3823,13 @@ impl FakeVolumes {
     /// host holding a publication), other setups succeed.
     pub fn fail_csi_setups(&self, fail: bool) {
         *lock(&self.fail_csi_setups) = fail;
+    }
+
+    /// While `fail`, every setup that includes a `hostPath` plan (a
+    /// `local` claim included) fails, as the host manager does when the
+    /// source directory is missing; other setups succeed.
+    pub fn fail_host_path_setups(&self, fail: bool) {
+        *lock(&self.fail_host_path_setups) = fail;
     }
 
     /// Fails the next `n` teardowns.
@@ -3883,6 +3901,16 @@ impl VolumeManager for FakeVolumes {
             && plans.iter().any(|p| matches!(p.kind, VolumeKind::Csi(_)))
         {
             return Err(err(ErrorKind::Volume, "injected CSI publication hold"));
+        }
+        if *lock(&self.fail_host_path_setups)
+            && plans
+                .iter()
+                .any(|p| matches!(p.kind, VolumeKind::HostPath { .. }))
+        {
+            return Err(err(
+                ErrorKind::Volume,
+                "injected hostPath failure: source directory missing",
+            ));
         }
         lock(&self.active).insert(pod_uid.to_owned(), plans.to_vec());
         *lock(&self.setups).entry(pod_uid.to_owned()).or_insert(0) += 1;
