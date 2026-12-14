@@ -932,8 +932,10 @@ pub fn persisted_finish_time(pod: &Pod) -> Option<Time> {
         return Some(t);
     }
     if let Some(d) = pod.metadata.deletion_timestamp.filter(|t| !t.is_zero()) {
+        // F-332: `-time.Duration(grace) * time.Second`, wrapping like Go
+        // (`pkg/controller/job/backoff_utils.go:228-234`).
         let grace = pod.metadata.deletion_grace_period_seconds.unwrap_or(0);
-        return Some(time_add_secs(d, grace.saturating_neg()));
+        return Some(d.add_go_duration(Time::go_duration_secs(grace.wrapping_neg())));
     }
     let created = pod.metadata.creation_timestamp;
     (!created.is_zero()).then_some(created)
@@ -3236,6 +3238,13 @@ mod tests {
         p.metadata.deletion_timestamp = Some(at(-900));
         p.metadata.deletion_grace_period_seconds = Some(30);
         assert_eq!(pod_finish_time(&p, at(0)), at(-930));
+        // F-332: `-time.Duration(g) * time.Second` wraps like Go:
+        // MaxInt64 s is +1s back the other way, i64::MIN stays 0.
+        p.metadata.deletion_grace_period_seconds = Some(i64::MAX);
+        assert_eq!(pod_finish_time(&p, at(0)), at(-899));
+        p.metadata.deletion_grace_period_seconds = Some(i64::MIN);
+        assert_eq!(pod_finish_time(&p, at(0)), at(-900));
+        p.metadata.deletion_grace_period_seconds = Some(30);
         p.status.conditions = vec![rk_api_core::PodCondition {
             type_: "Ready".to_owned(),
             status: "False".to_owned(),
