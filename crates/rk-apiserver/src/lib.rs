@@ -59,6 +59,7 @@ mod auth_review;
 pub mod catalog;
 pub mod compaction;
 pub(crate) mod crd;
+mod delete_flow;
 pub mod discovery;
 pub mod dra;
 pub mod error;
