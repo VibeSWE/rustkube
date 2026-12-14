@@ -1,4 +1,4 @@
-# DO NOT LAND: F-322 + F-342 on install-service r7b 5395a020 branch-only verify (+ A2-2/A2-3 single-revert NC legs). Each new slice: fmt + clippy -D warnings (all targets). Head:
+# DO NOT LAND: F-322 + F-342 on install-service r7b 5395a020: test-fix recheck (head clippy, head tests, NC M1-M8). Each new slice: fmt + clippy -D warnings (all targets). Head:
 # xtask ci-fast, the touched crates' tests, the uninstall suite, MSRV.
 # Negative control: every new guarantee reverted; each new test must fail.
 name: F-322 r4 verify
@@ -25,11 +25,7 @@ jobs:
       fail-fast: false
       matrix:
         sha:
-          - b957c4cb5ca5f0f05902c7fdcf953a8007542545
-          - fcd78a1c45d9d6f09aed8da4454bc7c0add44d41
-          - 0c52bfa3dca17d23b31c314f46c0f136831efa50
-          - 9106bb685e747c275e3ec16ad85f40323d723688
-          - 8dbcba3680b13c536bac4d5ac6c00768530e7c50
+          - ea5c260257628c93d92f848c1bf6a528d629ff87
     steps:
       - uses: actions/checkout@v4
         with:
@@ -56,7 +52,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 8dbcba3680b13c536bac4d5ac6c00768530e7c50
+          ref: ea5c260257628c93d92f848c1bf6a528d629ff87
       - name: swap
         run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -80,7 +76,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: 6ef91dfa23bca1701607d781a207f485bdcdbdc9
+          ref: 411be86d16ef145846780c8a69526c6cc64aefce
       - name: swap
         run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
       - uses: dtolnay/rust-toolchain@1.100.1
@@ -121,51 +117,3 @@ jobs:
           grep -A2 "f322_an_unsafe_cni_plugin_dir_gets_no_del' .*panicked" all.txt | grep -q "a listed plugin dir is not a problem" || { echo "plugin-dir negative control did not fail on the table check"; bad=1; }
           test "$bad" -eq 0
 
-  msrv:
-    name: MSRV 1.85.0 head
-    runs-on: ubuntu-24.04
-    timeout-minutes: 120
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: 8dbcba3680b13c536bac4d5ac6c00768530e7c50
-      - name: swap
-        run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
-      - uses: dtolnay/rust-toolchain@1.85.0
-      - name: Check on MSRV 1.85.0
-        run: cargo check --locked -p rk-kubelet -p rustkube-server-single -p rustkube --all-targets
-
-  negative-control-a2:
-    name: negative control ${{ matrix.leg }}
-    runs-on: ubuntu-24.04
-    timeout-minutes: 150
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - leg: A2-2 custom worker data dir not scanned
-            ref: e5810719799811fe919377ad4822644eb2e5ad59
-            expect: "failed: agent"
-          - leg: A2-3 env-file config selector ignored
-            ref: 70d13817758f27e40056493b242798ad3ecd07fe
-            expect: "failed: server"
-    steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ matrix.ref }}
-      - name: swap
-        run: sudo fallocate -l 12G /swap2 && sudo chmod 600 /swap2 && sudo mkswap /swap2 && sudo swapon /swap2
-      - uses: dtolnay/rust-toolchain@1.100.1
-      - name: HEAD
-        run: git log --oneline -1
-      - name: the test must fail on its own leg
-        env:
-          EXPECT: ${{ matrix.expect }}
-        run: |
-          set +e
-          cargo test --locked -p rustkube --test suite -- --exact uninstall_cni::f322_new_units_without_persistence_use_each_roles_own_unit_config 2>&1 | tee c.txt
-          set -e
-          grep -E "^test .* \.\.\. (ok|FAILED)$" c.txt
-          grep -A4 "panicked at" c.txt || true
-          grep -qx "test uninstall_cni::f322_new_units_without_persistence_use_each_roles_own_unit_config ... FAILED" c.txt
-          grep -A2 "panicked at" c.txt | grep -qF "$EXPECT"
