@@ -1,0 +1,46 @@
+# DO-NOT-LAND: RC16FC-07 r5 negative control. Each leg applies ONE control
+# commit (reverting one fix behind the same signatures) on the fix head and
+# runs every rc16fc07 rk-proxy-nft test; every leg is expected to FAIL.
+name: rc17-keep-dataplane-negctl-r5
+on:
+  push:
+    branches: [t3/rc17-restart-keep-dataplane-negative-control-r5b]
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  FIX: 3d04dc00311979b29cdd8af5766f2b73504bfd78
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+jobs:
+  control:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {leg: r4-1, control: 7f4dc362a4bb10a79aa6310973ee44e09709e7c8}
+          - {leg: r4-2, control: 3caad4d50697e3cf5ece1f9976dd0cfc3bb032d0}
+          - {leg: r4-3, control: 1145c19fd342b2befca938bac1025bd60e1e1796}
+          - {leg: r4-4, control: 4239d0376aaa3dec052fe5bdcbae963977180d7d}
+          - {leg: r4-5, control: 108b7c98de1b1bf374c16d07e4c1745f86cbe115}
+    name: ${{ matrix.leg }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Apply one control on the fix head
+        run: |
+          git checkout -q "$FIX"
+          git -c user.name=ci -c user.email=ci@invalid cherry-pick -n "${{ matrix.control }}"
+          git diff --stat HEAD
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: rc16fc07 tests (expected to fail)
+        run: cargo nextest run --locked -p rk-proxy-nft -E 'test(rc16fc07_)' --no-fail-fast -j 2 --build-jobs 2
