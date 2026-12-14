@@ -1,0 +1,63 @@
+# F-321 r5 verify (branch-only, never lands): clippy and the csi_node_sync
+# tests of rustkube-server-single on the r5 head, and the tests on its
+# DO-NOT-LAND negative control (r5 tests over the r4 head 9efb01f7f).
+name: F-321 r5 csi verify
+on:
+  push:
+    branches: ["t3/rc17-csi-r5-ghverify-do-not-land*"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_BUILD_JOBS: "2"
+jobs:
+  csi:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - leg: head
+            rev: 71d20dfead11eb7b8bcf197b3c0c928720213069
+          - leg: negctl
+            rev: 5775211250d8d218050d8d78f2d54c2634a86346
+    runs-on: ubuntu-latest
+    timeout-minutes: 170
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Check out the leg
+        run: git checkout -q "${{ matrix.rev }}" && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: csi-r5-${{ matrix.leg }}
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: nextest
+      - name: clippy (head)
+        if: matrix.leg == 'head'
+        run: |
+          set -o pipefail
+          cargo clippy --locked -p rustkube-server-single --all-targets -- -D warnings 2>&1 | tee clippy.txt || true
+          tail -60 clippy.txt
+      - name: csi_node_sync tests (no fail-fast)
+        run: |
+          set -o pipefail
+          cargo nextest run --locked -p rustkube-server-single --retries 0 --no-fail-fast \
+            -E 'test(/csi_node_sync/)' 2>&1 | tee nextest.txt || true
+          grep -E '^\s+(PASS|FAIL|SIGSEGV|TIMEOUT)|Summary' nextest.txt | tail -80
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nextest-${{ matrix.leg }}
+          path: |
+            nextest.txt
+            clippy.txt
+          if-no-files-found: ignore
