@@ -233,6 +233,83 @@ pub struct WriteOpts<'a> {
     /// object, the write is abandoned before validation and commit with
     /// [`ApiError::admission_changed_exact_write`].
     pub exact: bool,
+    /// The options the client decoded with the operation, presented to
+    /// dynamic admission as `request.options` ([`ClientOptions::None`]
+    /// for internal writes).
+    pub options: ClientOptions<'a>,
+}
+
+/// The decoded options of a client operation, borrowed from the request:
+/// converted into [`rk_admission::policy::OperationOptions`] only when a
+/// dynamic admission hook is presented the request.
+#[derive(Clone, Copy, Debug, Default)]
+pub enum ClientOptions<'a> {
+    /// No client options (internal writes).
+    #[default]
+    None,
+    /// `CreateOptions` / `UpdateOptions` / `PatchOptions` (converted like
+    /// upstream `patchToCreateOptions` / `patchToUpdateOptions`).
+    Write {
+        /// Explicit `fieldManager` (`""`: not given).
+        field_manager: &'a str,
+        /// Explicit `fieldValidation` (`None`: not given).
+        field_validation: Option<FieldValidation>,
+        /// How many `dryRun=All` values the query repeated.
+        dry_run: u16,
+    },
+    /// A named DELETE's `DeleteOptions` as decoded from the body or the
+    /// query. Admission reads them as upstream `Store.Delete` leaves them
+    /// after `rest.BeforeDelete` (see [`admitted_delete_grace`]) and, for
+    /// Namespaces and CRDs, with the server-pinned UID precondition.
+    Delete(&'a DeleteOptions),
+    /// A DELETE collection's `DeleteOptions`: every item's admission sees
+    /// these original options unchanged (upstream
+    /// `endpoints/handlers/delete.go` builds the admission attributes on
+    /// them, while `Store.DeleteCollection` hands each storage delete its
+    /// own deep copy to normalize).
+    DeleteCollection(&'a DeleteOptions),
+}
+
+impl<'a> ClientOptions<'a> {
+    /// The write options a request's query decodes (`fieldManager` and
+    /// `fieldValidation` exactly as given; `dryRun` travels separately).
+    #[must_use]
+    pub const fn write(q: &rk_wire::QueryOptions<'a>) -> Self {
+        Self::Write {
+            field_manager: q.field_manager,
+            field_validation: q.field_validation_explicit(),
+            dry_run: q.dry_run_count(),
+        }
+    }
+
+    /// A DELETE's options: [`Self::DeleteCollection`] for an item of a
+    /// DELETE collection, else [`Self::Delete`].
+    #[must_use]
+    pub const fn delete(opts: &'a DeleteOptions, collection: bool) -> Self {
+        if collection {
+            Self::DeleteCollection(opts)
+        } else {
+            Self::Delete(opts)
+        }
+    }
+
+    /// The owned admission view.
+    pub(crate) fn to_admission(self) -> rk_admission::policy::OperationOptions {
+        use rk_admission::policy::OperationOptions as O;
+        match self {
+            Self::None => O::Implied,
+            Self::Write {
+                field_manager,
+                field_validation,
+                dry_run,
+            } => O::Write {
+                field_manager: field_manager.to_owned(),
+                field_validation: field_validation.map_or("", FieldValidation::as_str),
+                dry_run,
+            },
+            Self::Delete(d) | Self::DeleteCollection(d) => O::Delete(Box::new(d.clone())),
+        }
+    }
 }
 
 impl<'a> WriteOpts<'a> {
@@ -245,6 +322,7 @@ impl<'a> WriteOpts<'a> {
             tracking: Tracking::Off,
             patch: false,
             exact: false,
+            options: ClientOptions::None,
         }
     }
 
@@ -3524,10 +3602,16 @@ impl<S: KvStore> ApiPipeline<S> {
             if let Some(why) = obj.delete_forbidden() {
                 return Err(ApiError::forbidden(qr::<K>(), name, &why));
             }
-            if admit {
-                self.admit_delete::<K>(ns, name, &obj, w).await?;
+            let lifecycle = obj.lifecycle_delete();
+            if let Some(pending) = pending_before_admission(&obj, opts, lifecycle) {
+                return Ok(pending);
             }
-            let out = match obj.lifecycle_delete() {
+            if admit {
+                let pinned = pinned_uid.as_deref();
+                self.admit_named_delete(ns, name, &obj, w, pinned, lifecycle)
+                    .await?;
+            }
+            let out = match lifecycle {
                 LifecycleDelete::Generic => {
                     self.delete_once(ns, name, &key, &entry, obj, opts, w)
                         .await?
@@ -3547,6 +3631,53 @@ impl<S: KvStore> ApiPipeline<S> {
             }
         }
         Err(ApiError::patch_retry_timeout())
+    }
+
+    /// DELETE admission of one stored object. A named DELETE's options
+    /// (`ClientOptions::Delete`) are presented as upstream admission reads
+    /// them: Namespace / CRD storage writes the server-pinned UID
+    /// (`pinned_uid`) into the shared options' preconditions, and only the
+    /// generic storage path runs `rest.BeforeDelete` before admission
+    /// ([`admitted_delete_grace`]); a first Namespace / CRD DELETE
+    /// (`StartTerminating`) keeps the client's own period. A collection's
+    /// options are presented unchanged.
+    async fn admit_named_delete<K: ApiKind>(
+        &self,
+        ns: &str,
+        name: &str,
+        obj: &K,
+        w: &WriteOpts<'_>,
+        pinned_uid: Option<&str>,
+        lifecycle: LifecycleDelete,
+    ) -> ApiResult<()> {
+        let adjusted;
+        let w_admit = match w.options {
+            ClientOptions::Delete(o) => {
+                let grace = if lifecycle == LifecycleDelete::Generic {
+                    admitted_delete_grace(obj.meta(), o.grace_period_seconds, |r| {
+                        obj.graceful_delete_seconds(r)
+                    })
+                } else {
+                    o.grace_period_seconds
+                };
+                if grace == o.grace_period_seconds && pinned_uid.is_none() {
+                    *w
+                } else {
+                    let mut d = match pinned_uid {
+                        Some(uid) => with_uid_precondition(o, uid),
+                        None => o.clone(),
+                    };
+                    d.grace_period_seconds = grace;
+                    adjusted = d;
+                    WriteOpts {
+                        options: ClientOptions::Delete(&adjusted),
+                        ..*w
+                    }
+                }
+            }
+            _ => *w,
+        };
+        self.admit_delete::<K>(ns, name, obj, &w_admit).await
     }
 
     /// Upstream `ignoreStoreReadErrorWithClusterBreakingPotential`: removes a
@@ -5395,6 +5526,77 @@ pub(crate) fn before_delete<K: ApiKind>(
     }
 }
 
+/// [`DeleteOutcome::Pending`] returned after the precondition checks and
+/// before delete admission: a Namespace still finalizing (upstream namespace
+/// `storage.go` returns it without `deleteValidation`), or a graceful kind
+/// whose deletion is still pending under `opts` (upstream `Store.Delete` on
+/// `gracefulPending`, [`graceful_delete_pending`]).
+fn pending_before_admission<K: ApiKind>(
+    obj: &K,
+    opts: &DeleteOptions,
+    lifecycle: LifecycleDelete,
+) -> Option<DeleteOutcome<K>> {
+    let pending = lifecycle == LifecycleDelete::Finalizing
+        || (obj.graceful_delete_seconds(None).is_some()
+            && graceful_delete_pending(obj.meta(), opts.grace_period_seconds));
+    if !pending {
+        return None;
+    }
+    let mut out = obj.clone();
+    out.stamp_type_meta();
+    Some(DeleteOutcome::Pending(out))
+}
+
+/// `opts` with `preconditions.uid` set to `uid` (`resourceVersion` kept).
+fn with_uid_precondition(opts: &DeleteOptions, uid: &str) -> DeleteOptions {
+    let mut out = opts.clone();
+    let mut pre = out.preconditions.take().unwrap_or_default();
+    pre.uid = Some(uid.to_owned());
+    out.preconditions = Some(pre);
+    out
+}
+
+/// A named DELETE's `gracePeriodSeconds` as upstream delete admission
+/// reads it: `Store.Delete` runs `rest.BeforeDelete` on the shared options
+/// before the admission callback, which treats a negative period as `1`
+/// and stores the period a graceful strategy (`graceful`:
+/// [`ApiKind::graceful_delete_seconds`]) chose for an object not yet
+/// terminating. A pending graceful deletion never reaches admission
+/// ([`graceful_delete_pending`]); on any other terminating object the
+/// request's own (normalized) period stays. `meta` is the stored object's.
+pub(crate) fn admitted_delete_grace(
+    meta: &rk_api_meta::ObjectMeta,
+    requested: Option<i64>,
+    graceful: impl FnOnce(Option<i64>) -> Option<i64>,
+) -> Option<i64> {
+    let requested = requested.map(|g| if g < 0 { 1 } else { g });
+    if meta.deletion_timestamp.is_some() {
+        return requested;
+    }
+    graceful(requested).or(requested)
+}
+
+/// `rest.BeforeDelete`'s `gracefulPending` for an object of a graceful kind
+/// that is already terminating with a non-zero grace period: no period was
+/// requested, or the (normalized) request would not shorten it. Upstream
+/// `Store.Delete` then returns the object before delete admission and
+/// storage (`registry/rest/delete.go`, `generic/registry/store.go`).
+pub(crate) fn graceful_delete_pending(
+    meta: &rk_api_meta::ObjectMeta,
+    requested: Option<i64>,
+) -> bool {
+    let Some(cur) = meta
+        .deletion_timestamp
+        .and(meta.deletion_grace_period_seconds)
+        .filter(|g| *g != 0)
+    else {
+        return false;
+    };
+    requested
+        .map(|g| if g < 0 { 1 } else { g })
+        .is_none_or(|p| p >= cur)
+}
+
 /// `markAsDeleting`.
 pub(crate) fn mark_as_deleting(m: &mut rk_api_meta::ObjectMeta, now: Time) {
     if m.deletion_timestamp.is_none() && m.generation > 0 {
@@ -5590,6 +5792,37 @@ mod tests {
             overflow.message(),
             r#"resourceVersion: Invalid value: "99999999999999999999999999": strconv.ParseUint: parsing "99999999999999999999999999": value out of range"#,
         );
+    }
+
+    #[test]
+    fn admitted_delete_grace_follows_before_delete() {
+        let none = |_: Option<i64>| None;
+        let mut m = rk_api_meta::ObjectMeta::default();
+        assert_eq!(admitted_delete_grace(&m, None, none), None);
+        assert_eq!(admitted_delete_grace(&m, Some(-5), none), Some(1));
+        assert_eq!(admitted_delete_grace(&m, Some(7), none), Some(7));
+        // A graceful strategy's chosen period.
+        assert_eq!(
+            admitted_delete_grace(&m, None, |r| Some(r.unwrap_or(30))),
+            Some(30)
+        );
+        // Terminating: only a shortening request is admitted, with its own
+        // period; absent / equal / longer requests are pending.
+        m.deletion_timestamp = Some(Time::from_unix_seconds(100));
+        m.deletion_grace_period_seconds = Some(30);
+        for pending in [None, Some(30), Some(60)] {
+            assert!(graceful_delete_pending(&m, pending), "{pending:?}");
+        }
+        assert!(!graceful_delete_pending(&m, Some(5)));
+        assert!(!graceful_delete_pending(&m, Some(-1)), "-1 is 1");
+        assert_eq!(admitted_delete_grace(&m, Some(5), none), Some(5));
+        // A zero / absent pending period is never pending.
+        m.deletion_grace_period_seconds = Some(0);
+        assert!(!graceful_delete_pending(&m, None));
+        assert_eq!(admitted_delete_grace(&m, None, none), None);
+        m.deletion_timestamp = None;
+        m.deletion_grace_period_seconds = Some(30);
+        assert!(!graceful_delete_pending(&m, None));
     }
 
     #[test]

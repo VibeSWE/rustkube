@@ -309,6 +309,7 @@ impl<S: KvStore> ApiPipeline<S> {
             kind_gv: None,
             served_versions: Vec::new(),
             original: None,
+            options: w.options.to_admission(),
         }
     }
 
@@ -1079,6 +1080,8 @@ impl<S: KvStore> ApiPipeline<S> {
             return Ok(());
         }
         let d = K::DEF;
+        // `w.options` already holds what upstream admission reads
+        // (`ApiPipeline::delete_with`).
         let req = self.hook_request((d.group, d.version, d.resource), d.kind, a, w);
         let old = typed_value(stored)?;
         self.hooks_delete(&req, &old, None).await
