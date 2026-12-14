@@ -1,0 +1,142 @@
+# DO NOT LAND: F-332 r5 branch-only verify (rerun 2: changed server test only;
+# crate tests + crate/apiserver NC passed on run 49315568050). HEAD_SHA: fmt + clippy -D warnings
+# (all targets) + nextest on the touched crates + the shipped-server suite test;
+# NEG_SHA (r4 code + the r5 tests) must FAIL each new test group for its intended reason.
+name: F-332 verify
+
+on:
+  push:
+    branches:
+      - t3/rc17-f332-grace-overflow-gha-verify*
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+  HEAD_SHA: 8170c77ad4ffdfa20bbed20d3ea4b3d9d5b0680a
+  NEG_SHA: 083f0843e3a6124f04d5006755fed57d5a23b53e
+
+jobs:
+  lint:
+    name: lint ${{ matrix.sha }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        sha: [f60666d3b0d8c21c951ba01d269f015f88083eab, 8170c77ad4ffdfa20bbed20d3ea4b3d9d5b0680a]
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ matrix.sha }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with: { components: "clippy, rustfmt" }
+      - run: git log --oneline -1
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: xtask lints
+        run: cargo xtask ci-fast
+      - name: clippy
+        run: >-
+          cargo clippy --locked -p rk-kubelet -p rk-apiserver -p rustkube-server-managed-rt -p rustkube-server-single -p rustkube-kubelet-rt -p rustkube-cri-client -p rk-controller-manager -p rk-api-batch -p rk-api-meta -p rk-admission --no-deps --all-targets -- -D warnings
+      - name: clippy (lib + bins, no dev-dep feature unification)
+        run: >-
+          cargo clippy --locked -p rk-kubelet -p rk-apiserver -p rustkube-server-managed-rt -p rustkube-server-single -p rustkube-kubelet-rt -p rustkube-cri-client -p rk-controller-manager -p rk-api-batch -p rk-api-meta -p rk-admission --no-deps --lib --bins -- -D warnings
+
+  suite:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_SHA }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -1
+      - name: shipped-server suite (F-332 + neighbours)
+        run: >-
+          cargo nextest run --locked --no-fail-fast -p rustkube-server-single --test suite
+          -E 'test(grace_overflow) | test(node_shutdown) | test(pod_logs)'
+      - name: server lib (flag validation)
+        run: cargo nextest run --locked --no-fail-fast -p rustkube-server-single --lib -E 'test(cli::)'
+
+  apiserver-suite:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_SHA }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -1
+      - name: build (jobs 1, memory)
+        run: cargo nextest run --locked -p rk-apiserver --test suite --no-run -j 1
+      - name: rk-apiserver suite (F-332 + deletion neighbours)
+        run: >-
+          cargo nextest run --locked --no-fail-fast -p rk-apiserver --test suite
+          -E 'test(f332_deletion) | test(evictions) | test(graceful) | test(delete) | test(finaliz)'
+
+  nc-server:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.NEG_SHA }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -3
+      - name: build
+        run: cargo nextest run --locked -p rustkube-server-single --test suite --no-run
+      - name: R4-3 shipped-server replay
+        run: |
+          set +e
+          cargo nextest run --locked --no-fail-fast -p rustkube-server-single --test suite -E 'test(grace_overflow)' > server.log 2>&1
+          rc=$?
+          set -e
+          echo "nextest rc=$rc"
+          grep -nE "^\s+(PASS|FAIL) |panicked|assertion|left:|right:|must|thread '" server.log | head -120
+          test "$rc" -ne 0 || { echo "NEGATIVE CONTROL PASSED: tests do not catch it"; exit 1; }
+          expect_fail() { # <log> <test-name> <intended-reason regex>
+            grep -E "^\s+FAIL .*$2" "$1" || { echo "NC: $2 did not fail"; exit 1; }
+            grep -nE "$3" "$1" | head -5 || true
+            grep -qE "$3" "$1" || { echo "NC: $2 failed for another reason"; exit 1; }
+          }
+          expect_fail server.log 'rc16_pending_deletion_replays_and_stays_readable' 're-DELETE 600: deletionTimestamp "[0-9]{5}-[0-9]{2}-[0-9]{2}T[^"]*" must decode'
+
+  msrv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_SHA }}" }
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: MSRV check of the touched crates
+        run: >-
+          cargo check --locked -p rk-kubelet -p rk-apiserver -p rustkube-server-managed-rt
+          -p rustkube-server-single -p rustkube-kubelet-rt -p rustkube-cri-client
+          -p rk-controller-manager -p rk-api-batch -p rk-api-meta -p rk-admission --all-targets
