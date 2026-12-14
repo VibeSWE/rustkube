@@ -4304,7 +4304,7 @@ pub fn run(args: &[String], out: &mut dyn std::io::Write, err: &mut dyn std::io:
             return 1;
         }
     };
-    rt.block_on(async move {
+    let code = rt.block_on(async move {
         let handle = match Box::pin(start_agent(cfg)).await {
             Ok(h) => h,
             Err(e) => {
@@ -4369,7 +4369,10 @@ pub fn run(args: &[String], out: &mut dyn std::io::Write, err: &mut dyn std::io:
             return 1;
         }
         0
-    })
+    });
+    // F-336: never wait out a pod's abandoned graceful stop on exit.
+    rustkube_server_single::entry::shutdown_runtime(rt);
+    code
 }
 
 /// Options of the control commands.

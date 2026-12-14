@@ -76,6 +76,9 @@ pub struct KubeletStats {
     /// API-less teardowns where CNI `DEL` was skipped because the sandbox
     /// network mode was [`crate::runtime::SandboxNetworkMode::Unknown`].
     pub unknown_network_mode_skips: u64,
+    /// Container stops abandoned because the kubelet stopped mid-kill
+    /// (F-336; upstream's kubelet exits without waiting for kills either).
+    pub abandoned_kills: u64,
 }
 
 /// The kubelet.
@@ -533,6 +536,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             drain_cordon: crate::node_drain::CordonSlot::default(),
             eviction_ckpt: crate::eviction_checkpoint::EvictionCheckpoint::new(checkpoints)?,
             unknown_network_mode_skips: std::sync::atomic::AtomicU64::new(0),
+            abandoned_kills: std::sync::atomic::AtomicU64::new(0),
             deps,
             health: Arc::clone(&health),
             config,
@@ -705,6 +709,7 @@ impl<E: KubeletEnv> Kubelet<E> {
             .shared
             .unknown_network_mode_skips
             .load(Ordering::Relaxed);
+        s.abandoned_kills = self.shared.abandoned_kills.load(Ordering::Relaxed);
         s
     }
 
