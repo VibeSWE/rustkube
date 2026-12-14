@@ -1,0 +1,155 @@
+#!/usr/bin/env bash
+# dataplane-keep.sh <bin-dir> <out-dir> [<upgrade-bin-dir>]: RC16FC-07 on release bytes, two booted nspawn nodes
+# (rkA server, rkB joined agent; tools/nightly-conformance/setup-nspawn.sh) driven over ssh by the runner user.
+# A ClusterIP Service (backends on both nodes) is probed by a client pod on each node every 0.25 s (wget, 2 s
+# timeout) for the whole run. Cases (`CASE <id> PASS|FAIL <why>` in <out>/cases.txt):
+#   server_restart / server_upgrade      default stop -> start (same bytes / bytes from <upgrade-bin-dir> at another
+#   agent_restart  / agent_upgrade       path): zero client failures from stop to 20 s after ready, forwarding seen
+#                                        while the process is down, `inet rustkube_proxy` present throughout and its
+#                                        nft table handle unchanged (adopted, not recreated)
+#   hybrid_server_restart                the same with the server in --proxy-mode hybrid (the agent has no hybrid mode)
+#   server_stop_runtime_removes          --stop-runtime-on-exit stop deletes the table
+#   server_uninstall_removes / agent_uninstall_removes   after a default stop kept it, `rustkube uninstall` deletes it
+# Known P2, not a case: a restart with --disable-proxy leaves the kept table until uninstall.
+set -euo pipefail
+B=$1; O=$2; B2=${3:-$1}
+mkdir -p "$O"; : >"$O/cases.txt"
+HERE=$(cd "$(dirname "$0")" && pwd); REPO=$(cd "$HERE/../.." && pwd); H=$REPO/tools/two-node-cluster
+log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/dp.log"; }
+case_line() { echo "CASE $1 $2 ${*:3}" | tee -a "$O/cases.txt"; }
+die() { log "SETUP FAILED: $*"; exit 4; }
+SSHO=(-o BatchMode=yes -o ConnectTimeout=10 -o ServerAliveInterval=15)
+on() { local n=$1; shift; ssh "${SSHO[@]}" "$n" "$@"; }
+P=/opt/rk-dp/bin; P2=/opt/rk-dp/bin2; C=/opt/rk-dp/cni; K=/opt/rk-dp/kubectl; T=/var/tmp/rkdp
+BUSY="docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
+
+log "[0] stage $(sha256sum "$B/rustkube" | cut -c1-16) (upgrade bytes $(sha256sum "$B2/rustkube" | cut -c1-16)) on rkA, rkB"
+tar -C "$B" -czf "$O/.b1.tgz" . ; tar -C "$B2" -czf "$O/.b2.tgz" .
+for n in rkA rkB; do
+  scp -q "${SSHO[@]}" "$O/.b1.tgz" "$O/.b2.tgz" "$H/two_node_cluster.py" "$HERE/node_helper.py" "$n:/var/tmp/" || die "scp $n"
+  on "$n" "set -e; sudo -n rm -rf /opt/rk-dp $T; sudo -n mkdir -p $P $P2 $C $T
+    sudo -n tar -xzf /var/tmp/.b1.tgz -C $P; sudo -n tar -xzf /var/tmp/.b2.tgz -C $P2; sudo -n chown -R root:root /opt/rk-dp
+    (cd $P && sha256sum -c --quiet SHA256SUMS); (cd $P2 && sha256sum -c --quiet SHA256SUMS)
+    sudo -n cp /var/tmp/two_node_cluster.py /var/tmp/node_helper.py $T/
+    f() { curl -fsSL --retry 3 -o \"\$3\" \"\$1\" && echo \"\$2  \$3\" | sha256sum -c --quiet -; }
+    f https://dl.k8s.io/release/v1.37.3/bin/linux/amd64/kubectl 9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c /var/tmp/kubectl
+    f https://github.com/containernetworking/plugins/releases/download/v1.9.0/cni-plugins-linux-amd64-v1.9.0.tgz 58c03705426e929658f45a851df15a86d06ef680cacbf3f2dc127731ca265c28 /var/tmp/cni.tgz
+    sudo -n install -m 0755 /var/tmp/kubectl $K; sudo -n tar -xzf /var/tmp/cni.tgz -C $C
+    command -v nft >/dev/null || { sudo -n apt-get install -y -q nftables >/dev/null; }
+    mountpoint -q /sys/fs/bpf || sudo -n mount -t bpf bpf /sys/fs/bpf || true
+    echo STAGED" | grep -q STAGED || die "stage $n"
+done
+RID=$(python3 -I -c 'import secrets, string; a = string.ascii_lowercase + string.digits; print("".join(secrets.choice(a) for _ in range(8)))')
+log "[1] cluster up run $RID"
+"$H/run.sh" up --server-host rkA --agent-host rkB --server-bin-dir $P --agent-bin-dir $P --server-cni-bin-dir $C \
+  --agent-cni-bin-dir $C --kubectl $K --run-id "$RID" --cni-profile conformance --iface host0 --report "$O/cluster-up.json" \
+  >"$O/cluster-up.log" 2>&1 || { tail -30 "$O/cluster-up.log"; die "cluster up"; }
+echo "$RID" >"$O/run-id"
+KC=/var/lib/rk-two-node/rk2n-$RID-server/server-data/admin.kubeconfig
+on rkA "printf '#!/bin/sh\nexec $K --kubeconfig $KC --request-timeout=15s \"\$@\"\n' | sudo -n tee $T/k >/dev/null; sudo -n chmod 0755 $T/k"
+k() { on rkA "sudo -n $T/k $(printf '%q ' "$@")"; }
+ka() { on rkA "sudo -n $T/k apply -f -" >/dev/null; }
+helper() { local n=rkA; [ "$2" = agent ] && n=rkB; on "$n" "sudo -n python3 $T/node_helper.py $T $RID $2 $1 $(printf '%q ' "${@:3}")"; }
+CP=rk2n-$RID-cp; WK=rk2n-$RID-wk
+node_of() { [ "$1" = server ] && echo rkA || echo rkB; }
+handle() { on "$1" "sudo -n nft -a list table inet rustkube_proxy 2>/dev/null | head -1" | grep -oE 'handle [0-9]+' || true; }
+ready_server() { for _ in $(seq 1 180); do [ "$(k get --raw=/readyz 2>/dev/null)" = ok ] && return 0; sleep 1; done; return 1; }
+node_ready() { [ "$(k get node "$1" -o 'jsonpath={.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)" = True ]; }
+ready_all() { ready_server || return 1; for _ in $(seq 1 120); do node_ready "$CP" && node_ready "$WK" && return 0; sleep 1; done; return 1; }
+DROP=(--drop=--stop-runtime-on-exit)   # = form: argparse refuses a dash-led value otherwise
+
+log "[2] server back to the default stop (no --stop-runtime-on-exit) before any workload"
+helper stop server; helper start server "${DROP[@]}"; ready_all || die "server not ready after the default-stop restart"
+
+log "[3] workloads: backends + Service + a probing client on each node"
+ka <<EOF
+apiVersion: v1
+kind: Namespace
+metadata: {name: rkdp}
+---
+apiVersion: v1
+kind: Service
+metadata: {name: rkdp-svc, namespace: rkdp}
+spec: {selector: {app: rkdp-backend}, ports: [{port: 80, targetPort: 8080}]}
+EOF
+for _ in $(seq 1 60); do k get serviceaccount default -n rkdp >/dev/null 2>&1 && break; sleep 1; done
+SVC=$(k get svc rkdp-svc -n rkdp -o 'jsonpath={.spec.clusterIP}'); [ -n "$SVC" ] || die "no ClusterIP"
+for pair in a:$CP b:$WK; do s=${pair%%:*}; nn=${pair#*:}; ka <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: backend-$s, namespace: rkdp, labels: {app: rkdp-backend}}
+spec:
+  nodeName: $nn
+  containers: [{name: c, image: $BUSY, command: ["sh", "-c", "mkdir -p /www && echo ok > /www/index.html && exec httpd -f -p 8080 -h /www"], readinessProbe: {tcpSocket: {port: 8080}, periodSeconds: 2}}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: client-$s, namespace: rkdp}
+spec:
+  nodeName: $nn
+  containers: [{name: c, image: $BUSY, command: ["sh", "-c", "i=0; while true; do i=\$((i+1)); if wget -q -T 2 -O /dev/null http://$SVC/; then echo \"\$(date +%s) OK \$i\"; else echo \"\$(date +%s) FAIL \$i\"; fi; sleep 0.25; done"]}]
+EOF
+done
+counts() { # client from to -> "ok fail"
+  k logs -n rkdp "client-$1" 2>/dev/null | awk -v a="$2" -v b="$3" '$1>=a && $1<=b {if ($2=="OK") o++; else f++} END {print o+0, f+0}'; }
+for _ in $(seq 1 120); do
+  n=$(date +%s); read -r oa fa < <(counts a $((n-10)) "$n"); read -r ob fb < <(counts b $((n-10)) "$n")
+  [ "$oa" -ge 20 ] && [ "$ob" -ge 20 ] && [ "$fa" -eq 0 ] && [ "$fb" -eq 0 ] && break; sleep 2
+done
+[ "$oa" -ge 20 ] && [ "$ob" -ge 20 ] && [ "$fa" -eq 0 ] && [ "$fb" -eq 0 ] || die "Service path not healthy before the cycles (a: $oa/$fa b: $ob/$fb)"
+log "Service $SVC healthy from both nodes"
+
+cycle() { # case role start-args...
+  local cs=$1 role=$2; shift 2
+  local node; node=$(node_of "$role"); local cl=a; [ "$role" = agent ] && cl=b
+  local h0 h1 t0 tstop tstart t1 down=yes
+  h0=$(handle "$node"); t0=$(date +%s)
+  helper stop "$role" >>"$O/dp.log"; tstop=$(date +%s)
+  for _ in 1 2 3; do [ -n "$(handle "$node")" ] || down=no; sleep 3; done
+  helper start "$role" "$@" >>"$O/dp.log" || { case_line "$cs" FAIL "$role did not start: $(on "$node" "sudo -n tail -c 600 /var/lib/rk-two-node/rk2n-$RID-$role/$role.log" | tr '\n' ' ')"; return 1; }
+  tstart=$(date +%s)
+  if [ "$role" = server ]; then ready_all || { case_line "$cs" FAIL "server never ready again"; return 1; }
+  else for _ in $(seq 1 90); do node_ready "$WK" && break; sleep 1; done; fi
+  sleep 20; t1=$(date +%s); h1=$(handle "$node")
+  local oa fa ob fb od fd
+  read -r oa fa < <(counts a "$t0" "$t1"); read -r ob fb < <(counts b "$t0" "$t1"); read -r od fd < <(counts "$cl" "$tstop" "$tstart")
+  local why="handle ${h0:-none} -> ${h1:-none}, table present while down: $down, client-a ok/fail $oa/$fa, client-b $ob/$fb, client-$cl while down $od/$fd ($((tstart - tstop)) s down)"
+  if [ -n "$h0" ] && [ "$h0" = "$h1" ] && [ "$down" = yes ] && [ "$fa" -eq 0 ] && [ "$fb" -eq 0 ] && [ "$od" -gt 0 ]; then case_line "$cs" PASS "$why"
+  else case_line "$cs" FAIL "$why"; fi
+}
+log "[4] default stop/start + binary upgrade cycles"
+cycle server_restart server "${DROP[@]}" || true
+cycle server_upgrade server "${DROP[@]}" --bin-dir $P2 || true
+cycle agent_restart agent || true
+cycle agent_upgrade agent --bin-dir $P2 || true
+
+log "[5] hybrid proxy mode (server)"
+helper stop server >>"$O/dp.log"
+if helper start server "${DROP[@]}" --bin-dir $P2 --add="--proxy-mode hybrid" >>"$O/dp.log" && ready_all; then
+  on rkA "sudo -n grep -iE 'hybrid|socket.?lb' /var/lib/rk-two-node/rk2n-$RID-server/server.log | tail -5" >"$O/hybrid-evidence.txt" 2>&1 || true
+  sleep 15
+  cycle hybrid_server_restart server "${DROP[@]}" --bin-dir $P2 --add="--proxy-mode hybrid" || true
+else
+  case_line hybrid_server_restart FAIL "server did not start/ready in --proxy-mode hybrid: $(on rkA "sudo -n tail -c 600 /var/lib/rk-two-node/rk2n-$RID-server/server.log" | tr '\n' ' ')"
+  helper stop server >/dev/null 2>&1 || true; helper start server "${DROP[@]}" --bin-dir $P2 >/dev/null; ready_all || true
+fi
+
+log "[6] removal paths"
+helper stop server >>"$O/dp.log"; helper start server --bin-dir $P2 >>"$O/dp.log"; ready_all || true   # full argv: --stop-runtime-on-exit
+[ -n "$(handle rkA)" ] || log "note: no proxy table right after the --stop-runtime-on-exit start"
+helper stop server >>"$O/dp.log"
+[ -z "$(handle rkA)" ] && case_line server_stop_runtime_removes PASS "--stop-runtime-on-exit stop deleted inet rustkube_proxy" \
+                       || case_line server_stop_runtime_removes FAIL "table still present after a --stop-runtime-on-exit stop ($(handle rkA))"
+uninst() { # node role bin-dir
+  local before; helper stop "$2" >>"$O/dp.log" 2>&1 || true; before=$(handle "$1")
+  on "$1" "sudo -n $3/rustkube uninstall --bin $3/rustkube -o json" >"$O/uninstall-$2.json" 2>&1 || true
+  if [ -z "$before" ]; then case_line "$2_uninstall_removes" FAIL "no table to remove after a default stop (it was not kept)"
+  elif [ -z "$(handle "$1")" ]; then case_line "$2_uninstall_removes" PASS "default stop kept $before, uninstall deleted it"
+  else case_line "$2_uninstall_removes" FAIL "table still present after uninstall ($(handle "$1"))"; fi
+}
+helper start server "${DROP[@]}" --bin-dir $P2 >>"$O/dp.log"; ready_all || true
+uninst rkA server $P2
+uninst rkB agent $P2
+on rkA "sudo -n tail -c 200000 /var/lib/rk-two-node/rk2n-$RID-server/server.log" >"$O/server.log" 2>&1 || true
+on rkB "sudo -n tail -c 200000 /var/lib/rk-two-node/rk2n-$RID-agent/agent.log" >"$O/agent.log" 2>&1 || true
+log "cases: $(grep -c ' PASS ' "$O/cases.txt" || true) PASS, $(grep -c ' FAIL ' "$O/cases.txt" || true) FAIL"
