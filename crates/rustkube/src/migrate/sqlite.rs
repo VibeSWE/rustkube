@@ -379,9 +379,17 @@ fn wal_header(wal: &[u8], page_size: usize) -> Result<WalHeader, Error> {
     Ok((big, (salt1, salt2), (c1, c2)))
 }
 
-/// After the chain broke at byte offset `bad` (frame number `frame_no`): refuses when
-/// any later frame of the same generation still verifies against the stored checksum
-/// of its predecessor — the chain broke in the middle, not at a torn tail.
+/// After the checksum chain broke at byte offset `bad` (frame number `frame_no`, `sum`
+/// the running checksum before it): accepts only what SQLite's own recovery discards
+/// and nothing else could have produced (RC16FA-03-A). The breaking frame may be an
+/// unfinished write of a non-commit frame of the current generation, or a leftover
+/// from an older generation (an earlier `salt-1`, as a WAL restart writes) that does
+/// not continue the current chain. Refused, as ambiguous damage that may hide
+/// committed writes: a complete commit frame of the current generation that fails its
+/// checksum; a frame whose salts are damaged (it still verifies against the current
+/// chain, or keeps `salt-1` with another `salt-2`); and any complete frame after the
+/// break that carries the current salts (so a damaged checksum of a penultimate frame
+/// cannot hide the commit after it) or continues the recomputed current chain.
 fn check_tail(
     wal: &[u8],
     page_size: usize,
@@ -389,20 +397,36 @@ fn check_tail(
     salts: (u32, u32),
     bad: usize,
     frame_no: usize,
+    sum: (u32, u32),
 ) -> Result<(), Error> {
     let frame_len = WAL_FRAME_HEADER + page_size;
-    let mut prev = bad;
+    let Some(b) = wal_frame(wal, bad, page_size) else {
+        return Ok(());
+    };
+    let recomputed = b.chain(big, sum);
+    if b.salts == salts && b.commit != 0 {
+        return Err(wal_corrupt(format!(
+            "frame {frame_no} is a complete commit frame of the current WAL generation that \
+             fails its checksum (damage after commit cannot be told from a torn write)"
+        )));
+    }
+    if b.salts != salts && (recomputed == b.stored || b.salts.0 == salts.0) {
+        return Err(wal_corrupt(format!(
+            "frame {frame_no} has damaged salts (it belongs to the current WAL generation)"
+        )));
+    }
+    let mut chain = recomputed;
     let mut j = bad + frame_len;
     while let Some(f) = wal_frame(wal, j, page_size) {
-        let prev_sum = wal_frame(wal, prev, page_size).map_or((0, 0), |p| p.stored);
-        if f.valid(big, salts, prev_sum) {
+        let later = frame_no + (j - bad) / frame_len;
+        let next = f.chain(big, chain);
+        if f.salts == salts || next == f.stored {
             return Err(wal_corrupt(format!(
-                "frame {frame_no} fails its checksum, but frame {} after it is intact \
-                 (interior corruption)",
-                frame_no + (j - bad) / frame_len
+                "frame {frame_no} fails its checksum, but frame {later} after it still \
+                 belongs to the current WAL generation (interior corruption)"
             )));
         }
-        prev = j;
+        chain = next;
         j += frame_len;
     }
     Ok(())
@@ -411,11 +435,10 @@ fn check_tail(
 /// Committed WAL frames, fail-closed (RC16FA-03): an empty sidecar adds nothing, but a
 /// non-empty one must carry a valid header (magic, version, the database's page size,
 /// header checksum). Frames are applied up to the last commit of the valid checksum
-/// chain. The chain may end only in what SQLite's own recovery also discards: a torn or
-/// uncommitted tail, or frames left over from before a WAL restart (other salts). A
-/// frame that breaks the chain while a later frame with the current salts still
-/// verifies against its predecessor is interior corruption: those later commits would
-/// be silently lost, so the source is refused.
+/// chain. The chain may end only in what SQLite's own recovery also discards and
+/// nothing else explains ([`check_tail`]): a torn trailing frame, an unfinished
+/// non-commit frame, or frames left over from before a WAL restart. Anything that may
+/// hide a later commit is refused rather than silently importing an older state.
 fn wal_overlay(wal: &[u8], page_size: usize) -> Result<WalOverlay<'_>, Error> {
     let mut out = WalOverlay {
         pages: BTreeMap::new(),
@@ -448,7 +471,7 @@ fn wal_overlay(wal: &[u8], page_size: usize) -> Result<WalOverlay<'_>, Error> {
         at += frame_len;
     }
     if let Some(bad) = broke_at {
-        check_tail(wal, page_size, big, salts, bad, frame_no)?;
+        check_tail(wal, page_size, big, salts, bad, frame_no, sum)?;
         out.notes.push(format!(
             "SQLite WAL: frame {frame_no} and after are a torn tail or a pre-restart \
              leftover (discarded, as SQLite's recovery does)"
