@@ -1224,3 +1224,6 @@ fn uninstall_all(units: &Path) {
     }
     assert_eq!(InstalledRoles::of(units), InstalledRoles::default());
 }
+
+#[path = "../r3_nc_uninstall.rs"]
+mod r3_nc;

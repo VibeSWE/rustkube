@@ -929,6 +929,10 @@ fn fail(err: &mut dyn Write, msg: &str) -> u8 {
 }
 
 #[cfg(test)]
+#[path = "r3_nc.rs"]
+mod r3_nc;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
