@@ -12,7 +12,7 @@
 //!   check only warns); `--role agent`, allowed only in the fixed default
 //!   layout, scopes the plan to the agent's root and plugin dir;
 //! * the legacy agent unit (`rustkube.env`, `--join`): never followed;
-//! * persisted settings win over the configuration, earlier dirs kept.
+//! * persisted settings first, earlier dirs and the configuration after;
 //!
 //! Every attachment is deleted by the fake plugins of its own node's dir
 //! (traced per dir), its leases are gone and nothing stays journaled. A
@@ -241,9 +241,9 @@ impl Fixture {
     /// which hold state), every step checked to be the fixture's and every
     /// DEL one of `cids`.
     fn plan(&self, layout: &Layout, cids: &[String]) -> Vec<Step> {
-        let mut warnings = Vec::new();
-        let cni = scan::cni_attachments(layout, &mut warnings);
-        assert!(warnings.is_empty(), "{warnings:?}");
+        let mut unverified = Vec::new();
+        let cni = scan::cni_attachments(layout, &mut unverified);
+        assert!(unverified.is_empty(), "{unverified:?}");
         let existing: Vec<PathBuf> = layout
             .data_dirs
             .iter()
@@ -323,6 +323,7 @@ fn assert_fails_closed(fx: &Fixture, layout: &Layout, data: &Path, cids: &[Strin
     let mut wrong = layout.clone();
     wrong.data_dirs = vec![data.to_path_buf()];
     wrong.set_cni_path(data, vec![empty.clone()], CniPathSource::Persisted);
+    wrong.set_cni_path(data, vec![empty.clone()], CniPathSource::Configured);
     let steps = fx.plan(&wrong, cids);
     let dels = steps
         .iter()
@@ -340,9 +341,9 @@ fn assert_fails_closed(fx: &Fixture, layout: &Layout, data: &Path, cids: &[Strin
         }
     }
     assert!(data.join("cni").is_dir(), "the journal dir was removed");
-    let mut warnings = Vec::new();
+    let mut unverified = Vec::new();
     assert_eq!(
-        scan::cni_attachments(&wrong, &mut warnings).len(),
+        scan::cni_attachments(&wrong, &mut unverified).len(),
         cids.len()
     );
     assert!(fx.trace().is_empty());
@@ -385,8 +386,8 @@ fn f322_new_units_without_persistence_use_each_roles_own_unit_config() {
     run_ok(&layout, &fx.plan(&layout, &all));
     fx.assert_deleted_by(&server_cids, "server-cni");
     fx.assert_deleted_by(&agent_cids, "agent-cni");
-    let mut warnings = Vec::new();
-    assert!(scan::cni_attachments(&layout, &mut warnings).is_empty());
+    let mut unverified = Vec::new();
+    assert!(scan::cni_attachments(&layout, &mut unverified).is_empty());
     assert!(
         !server.exists() && !agent.exists(),
         "data dirs go once their DELs succeeded"
@@ -528,7 +529,10 @@ fn f322_persisted_search_path_wins_and_keeps_earlier_dirs() {
     ));
     let (layout, warnings) = fx.layout(Role::All);
     assert!(warnings.is_empty(), "{warnings:?}");
-    assert_eq!(layout.cni_search_path(&data.join("cni")), [new, old]);
+    assert_eq!(
+        layout.cni_search_path(&data.join("cni")),
+        [new, old, PathBuf::from("/nonexistent/cni")]
+    );
     run_ok(&layout, &fx.plan(&layout, &cids));
     fx.assert_deleted_by(&cids, "old-cni");
 }
