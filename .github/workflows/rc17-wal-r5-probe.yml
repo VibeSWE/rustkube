@@ -1,0 +1,38 @@
+# rc17 WAL r5 probe (branch-only, never lands): the verifier's torn/residual release-binary cases on r4.
+name: rc17 WAL r5 probe
+on:
+  push:
+    branches: ["t3/rc17-wal-damaged-frame-r5-probe*"]
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+jobs:
+  probe:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci && sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: torn / residual cases
+        run: |
+          set +e
+          cargo nextest run --locked -p rustkube-server-single --test suite --no-fail-fast --success-output final --failure-output final \
+            -E 'test(/rc16fa_01_(residual_|r2_torn|r3_torn_write_into_recycled|r3_r2_1_shape)/)' 2>&1 | tee out.txt
+          echo "=== results"
+          grep -hE '^\s+(PASS|FAIL|SIGABRT|TIMEOUT) \[' out.txt | sort -u
+          echo "=== probes"
+          grep -hoE 'RK_WAL_TAIL_PROBE.*|RESIDUAL.*|R3 recycled.*|R2[^ ]*:.*' out.txt | sort -u | cut -c1-900
+          exit 0

@@ -560,6 +560,22 @@ impl<S: BlockStore> WalEngine<S> {
             Some(fh) => self.torn_extent(at.slot, off, &fh)?.map(|zero| (fh, zero)),
             None => None,
         };
+        {
+            let fh = peek_frame_header(win.view(self.buf.as_slice(), off, BLOCK));
+            let tail0 = win
+                .view(self.buf.as_slice(), off, BLOCK)
+                .iter()
+                .rev()
+                .take_while(|&&b| b == 0)
+                .count();
+            eprintln!(
+                "RK_WAL_TAIL_PROBE off={off} stop={stop:?} minor={minor} large={large} cap={cap} avail={avail} first_sector_zero={first_sector_zero} header={fh:?} expect=(epoch {} seq {} idx {}) announced={} credible={credible:?} block0_zero_tail={tail0}",
+                h.epoch,
+                at.next_seq,
+                at.next_index,
+                announced.is_some()
+            );
+        }
         let damage = |last_hidden_index| {
             Some(InteriorDamage {
                 offset: off,
