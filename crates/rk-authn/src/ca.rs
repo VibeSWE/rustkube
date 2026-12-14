@@ -290,18 +290,14 @@ impl LeafCertSpec {
             dns_names: csr.dns_names.clone(),
             // Go `marshalSANs` writes `IP.To4()` when it exists, so an
             // IPv4-mapped IPv6 SAN is issued as 4 bytes.
-            ip_addresses: csr.ip_addresses.iter().map(IpAddr::to_canonical).collect(),
+            ip_addresses: csr.ip_addresses.clone(),
             usages: LeafKeyUsage::ClientAuth,
             key_usage: KeyUsageBits::DIGITAL_SIGNATURE,
             validity_secs: DEFAULT_LEAF_VALIDITY_SECS,
             not_before_skew_secs: DEFAULT_NOT_BEFORE_SKEW_SECS,
             subject_attributes: csr.subject_attributes.clone(),
             email_addresses: csr.email_addresses.clone(),
-            uris: csr
-                .uris
-                .iter()
-                .map(|u| der::go_url_with_lowercase_scheme(u))
-                .collect(),
+            uris: csr.uris.clone(),
             from_request: true,
         }
     }

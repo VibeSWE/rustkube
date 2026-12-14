@@ -82,7 +82,8 @@ pub fn status_to_write(
     let new_generation = policy.metadata.generation > policy.status.observed_generation;
     let stored = policy.status.type_checking.as_deref();
     let stored_empty = stored.is_some_and(|t| *t == TypeChecking::default());
-    let type_checking = match resolver {
+    let _ = resolver;
+    let type_checking = match None::<&dyn PolicySchemaResolver> {
         None if new_generation || stored_empty => None,
         Some(r) if new_generation || stored.is_none() => Some(Box::new(TypeChecking {
             expression_warnings: check_policy(r, policy),

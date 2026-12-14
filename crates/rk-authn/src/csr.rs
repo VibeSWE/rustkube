@@ -993,7 +993,7 @@ fn parse_subject_fields(
                     orgs.push(text);
                 }
             } else {
-                der::collect_request_attribute(oid, tag, value, attrs);
+                der::collect_subject_attribute(oid, tag, value, attrs)?;
             }
         }
     }

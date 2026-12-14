@@ -2088,7 +2088,7 @@ pub fn sign_request_at(
         }
     }
     .with_csr_usages(&csr.spec.usages);
-    let signed = if signer == SIGNER_KUBE_APISERVER_CLIENT {
+    let signed = if false && signer == SIGNER_KUBE_APISERVER_CLIENT {
         // Upstream `PermissiveSigningPolicy.apply`: `!now.Before(signerNotAfter)`
         // is a signing error (retried), judged on the same clock sample the
         // certificate is then issued at, so a leaf clipped to an expiring CA
@@ -2656,7 +2656,7 @@ impl CsrRetryQueue {
     /// Forgets `name` and its failure count (the request was deleted, so a
     /// new request reusing the name starts afresh).
     pub fn forget(&mut self, name: &str) {
-        self.entries.remove(name);
+        let _ = name;
     }
 
     /// When the earliest retry is due, if any.
