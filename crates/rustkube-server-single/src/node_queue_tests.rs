@@ -17,58 +17,6 @@ use super::*;
 use crate::node_ipam::gate_client::GateClient;
 use crate::node_ipam::{FENCE_ANNOTATION, NodeCidrPolicy, WriteOutcome};
 
-/// A fake with one unrelated object (an empty fake lists at
-/// resourceVersion "0", which no informer accepts as a sync point).
-fn seeded() -> FakeApiServer {
-    let api = FakeApiServer::new(Arc::new(SystemClock));
-    let mut cm = rk_api_core::ConfigMap::default();
-    cm.metadata.name = "rv-seed".to_owned();
-    cm.metadata.namespace = "default".to_owned();
-    api.create(&cm).unwrap();
-    api
-}
-
-fn one_block() -> NodeCidrPolicy {
-    NodeCidrPolicy::new("10.244.0.0/24".parse().unwrap(), 24).unwrap()
-}
-
-fn run(
-    client: &GateClient,
-    ipam: &SharedIpam,
-    initial: Option<oneshot::Sender<bool>>,
-) -> (ShutdownController, tokio::task::JoinHandle<()>) {
-    let ctl = ShutdownController::new();
-    let task = tokio::spawn(run_node_controller_with_join(
-        client.clone(),
-        String::new(),
-        ipam.clone(),
-        Some(Duration::from_secs(40)),
-        NodeHealthOwner::NodeLifecycle,
-        initial,
-        ctl.signal(),
-    ));
-    (ctl, task)
-}
-
-/// Lets every runnable task run WITHOUT advancing paused time (a
-/// self-waking loop never lets the clock auto-advance, so a test that
-/// slept here would hang instead of failing).
-async fn spin_until(cond: impl Fn() -> bool) -> bool {
-    for _ in 0..20_000 {
-        if cond() {
-            return true;
-        }
-        tokio::task::yield_now().await;
-    }
-    cond()
-}
-
-fn fence_of(api: &FakeApiServer, name: &str) -> Option<String> {
-    api.get::<Node>("", name)
-        .and_then(|n| n.metadata.annotations)
-        .and_then(|m| m.get(FENCE_ANNOTATION).cloned())
-}
-
 /// F-326 D19: a fence answered with the unchanged Node at its old
 /// resourceVersion (an elided update) proves nothing: the ambiguous write
 /// it fences keeps its block, so a refused write of a frees nothing, b
@@ -191,6 +139,58 @@ async fn d19_a_fence_is_never_an_identical_update_through_the_pipeline() {
     assert_eq!(a.0.spec.pod_cidr, "10.244.0.0/24");
     let rv: u64 = a.0.metadata.resource_version.parse().unwrap();
     assert!(rv >= r0 + 3, "fence and write both committed: {rv}");
+}
+
+/// A fake with one unrelated object (an empty fake lists at
+/// resourceVersion "0", which no informer accepts as a sync point).
+fn seeded() -> FakeApiServer {
+    let api = FakeApiServer::new(Arc::new(SystemClock));
+    let mut cm = rk_api_core::ConfigMap::default();
+    cm.metadata.name = "rv-seed".to_owned();
+    cm.metadata.namespace = "default".to_owned();
+    api.create(&cm).unwrap();
+    api
+}
+
+fn one_block() -> NodeCidrPolicy {
+    NodeCidrPolicy::new("10.244.0.0/24".parse().unwrap(), 24).unwrap()
+}
+
+fn run(
+    client: &GateClient,
+    ipam: &SharedIpam,
+    initial: Option<oneshot::Sender<bool>>,
+) -> (ShutdownController, tokio::task::JoinHandle<()>) {
+    let ctl = ShutdownController::new();
+    let task = tokio::spawn(run_node_controller_with_join(
+        client.clone(),
+        String::new(),
+        ipam.clone(),
+        Some(Duration::from_secs(40)),
+        NodeHealthOwner::NodeLifecycle,
+        initial,
+        ctl.signal(),
+    ));
+    (ctl, task)
+}
+
+/// Lets every runnable task run WITHOUT advancing paused time (a
+/// self-waking loop never lets the clock auto-advance, so a test that
+/// slept here would hang instead of failing).
+async fn spin_until(cond: impl Fn() -> bool) -> bool {
+    for _ in 0..20_000 {
+        if cond() {
+            return true;
+        }
+        tokio::task::yield_now().await;
+    }
+    cond()
+}
+
+fn fence_of(api: &FakeApiServer, name: &str) -> Option<String> {
+    api.get::<Node>("", name)
+        .and_then(|n| n.metadata.annotations)
+        .and_then(|m| m.get(FENCE_ANNOTATION).cloned())
 }
 
 /// F-326 D21: a Node whose every write is refused is retried with

@@ -697,10 +697,20 @@ pub(crate) async fn run_ha_bringup(args: Box<HaBringupArgs>) {
     let cm_sig = bg_signal.clone();
     let cm_raft = Arc::clone(&ha_store);
     tasks.spawn(async move {
-        campaign_while_raft_leader(&cm_elector, &cm_raft, cm_sig, move |term| {
+        let elector = &cm_elector;
+        campaign_while_raft_leader(elector, &cm_raft, cm_sig, move |term| {
             let args = Arc::clone(&cm_args);
             async move {
-                Box::pin(run_controller_manager_term(term, args)).await;
+                // F-326 D24: a term whose node controller ended steps down:
+                // the Lease is released once the term drained, so the next
+                // term (here or on another voter) starts under a new fence.
+                if matches!(
+                    Box::pin(run_controller_manager_term(term, args)).await,
+                    TermEnd::StepDown
+                ) {
+                    let _released =
+                        tokio::time::timeout(LEASE_RELEASE_TIMEOUT, elector.release()).await;
+                }
             }
         })
         .await;
@@ -843,7 +853,7 @@ async fn reconcile_kubernetes_service_for_term(
     }
 }
 
-async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermArgs>) {
+async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermArgs>) -> TermEnd {
     let _guard = LeadingGuard::enter(Arc::clone(&args.leading_flag));
     let term_ctl = ShutdownController::new();
     let term_sig = term_ctl.signal();
@@ -973,33 +983,50 @@ async fn run_controller_manager_term(term: LeaseTerm, args: Arc<ControllerTermAr
     // Wait until this Lease term is revoked, expires, or server shutdown
     // fires. F-326 D24: the term supervises its node controller (Node IPAM):
     // if that task ends for any reason while the term is live, the term is
-    // revoked (renewals stop and every term task drains) instead of renewing
-    // with no IPAM. The elector then campaigns again, and the next term
-    // (here or on another voter) starts a fresh controller and allocator
-    // from a fresh LIST, under its own Lease fence.
-    let node_task = Box::pin(supervise_term(&term, node_task)).await;
+    // revoked (renewals stop and every term task drains) and its Lease is
+    // released, instead of renewing with no IPAM. The elector then
+    // campaigns again, and the next term (here or on another voter) starts
+    // a fresh controller and allocator from a fresh LIST, under its own
+    // Lease fence.
+    let ended = Box::pin(supervise_term(&term, node_task)).await;
     term_ctl.shutdown();
     controllers.shutdown().await;
-    if let Some(task) = node_task {
-        let _joined = task.await;
-    }
+    let ended = match ended {
+        TermEnd::Lost(Some(task)) => {
+            let _joined = task.await;
+            TermEnd::Lost(None)
+        }
+        other => other,
+    };
     while term_tasks.join_next().await.is_some() {}
+    ended
+}
+
+/// How a controller-manager term ended ([`supervise_term`]).
+#[derive(Debug)]
+enum TermEnd {
+    /// Lost, expired or shut down; the term's node controller (if any)
+    /// still running, joined by the caller once the term's tasks were
+    /// told to stop.
+    Lost(Option<tokio::task::JoinHandle<()>>),
+    /// The node controller ended while the term was live: the term was
+    /// revoked and its Lease must be released (F-326 D24).
+    StepDown,
 }
 
 /// Waits until `term` is lost; revokes it first if `node_task` (the term's
-/// node controller) ends while the term is live (F-326 D24). Returns the
-/// still-running task (joined by the caller after the term's tasks are
-/// signalled to stop).
+/// node controller) ends while the term is live (F-326 D24): the term
+/// then steps down ([`TermEnd::StepDown`]).
 async fn supervise_term(
     term: &LeaseTerm,
     node_task: Option<tokio::task::JoinHandle<()>>,
-) -> Option<tokio::task::JoinHandle<()>> {
+) -> TermEnd {
     let Some(mut node_task) = node_task else {
         term.wait_until_lost().await;
-        return None;
+        return TermEnd::Lost(None);
     };
     tokio::select! {
-        () = term.wait_until_lost() => Some(node_task),
+        () = term.wait_until_lost() => TermEnd::Lost(Some(node_task)),
         ended = &mut node_task => {
             if term.is_valid() {
                 crate::log::error(
@@ -1014,8 +1041,9 @@ async fn supervise_term(
                     ),
                 );
                 term.revoke();
+                return TermEnd::StepDown;
             }
-            None
+            TermEnd::Lost(None)
         }
     }
 }
@@ -1385,5 +1413,60 @@ mod freshness_tests {
                 None
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod term_supervision_tests {
+    use rk_api_coordination::Lease;
+    use rk_controller_runtime::{ElectionStep, LeaderElectionConfig};
+    use rk_kubelet::clock::SystemClock;
+    use rk_kubelet::fake::FakeApiServer;
+
+    use super::*;
+
+    /// F-326 D24: a term whose node controller ends while the term is live
+    /// steps down (revoked: no renewal with a dead controller) and its Lease
+    /// is released for the next term; a term lost first hands the still
+    /// running controller back to be joined.
+    #[tokio::test]
+    async fn d24_a_term_whose_node_controller_ends_steps_down() {
+        let api = FakeApiServer::new(Arc::new(SystemClock));
+        let elector = LeaseElector::new(
+            api.clone(),
+            LeaderElectionConfig::kube_system(CONTROLLER_MANAGER_LEASE_NAME, "voter-a"),
+        )
+        .unwrap();
+        let ElectionStep::Acquired(term) = elector.try_acquire_or_renew().await else {
+            panic!("acquire");
+        };
+        let ended = supervise_term(&term, Some(tokio::spawn(async {}))).await;
+        assert!(matches!(ended, TermEnd::StepDown), "{ended:?}");
+        assert!(!term.is_valid(), "revoked");
+        assert!(elector.release().await.unwrap(), "released");
+        let lease = api
+            .get::<Lease>(LEASE_NAMESPACE, CONTROLLER_MANAGER_LEASE_NAME)
+            .unwrap();
+        assert_eq!(lease.spec.holder_identity.as_deref(), Some(""));
+
+        let elector = LeaseElector::new(
+            FakeApiServer::new(Arc::new(SystemClock)),
+            LeaderElectionConfig::kube_system(CONTROLLER_MANAGER_LEASE_NAME, "voter-b"),
+        )
+        .unwrap();
+        let ElectionStep::Acquired(term) = elector.try_acquire_or_renew().await else {
+            panic!("acquire");
+        };
+        let (stop, stopped) = oneshot::channel::<()>();
+        let task = tokio::spawn(async move {
+            let _stop = stopped.await;
+        });
+        term.revoke();
+        let ended = supervise_term(&term, Some(task)).await;
+        let TermEnd::Lost(Some(task)) = ended else {
+            panic!("{ended:?}");
+        };
+        drop(stop);
+        task.await.unwrap();
     }
 }

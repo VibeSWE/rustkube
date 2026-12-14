@@ -1075,6 +1075,7 @@ enum TaintPass {
 
 /// `initial`: the startup pass that runs before `rk-scheduler` and the
 /// controller manager start.
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn reconcile_node<C: RkClient>(
     client: &C,
@@ -1313,6 +1314,7 @@ fn barrier_taint(node: &Node, reachable: bool) -> Option<&'static str> {
 /// the current `Ready` condition on every `409 Conflict` retry whenever
 /// `check_grace` is `Some` (with [`NodeHealthOwner::NodeLifecycle`]: the
 /// startup barrier, [`TaintPass::Barrier`]).
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 async fn reconcile_node_spec<C: RkClient>(
     client: &C,
