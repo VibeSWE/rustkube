@@ -2933,7 +2933,9 @@ where
             DeleteOutcome::Deleted(o) if !K::DEF.return_deleted => {
                 status_reply(n, c.pretty(n), 200, &deleted_status(&o))
             }
-            DeleteOutcome::Deleted(o) => self.object_reply(c, n, 200, &o, Vec::new()),
+            DeleteOutcome::Deleted(o) | DeleteOutcome::Unfilled(o) => {
+                self.object_reply(c, n, 200, &o, Vec::new())
+            }
             DeleteOutcome::Pending(o) => {
                 let code = if opts.orphan_dependents == Some(false) {
                     202

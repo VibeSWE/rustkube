@@ -531,13 +531,18 @@ pub enum DeleteOutcome<K> {
     Deleted(K),
     /// Still present: graceful deletion or finalizers pending.
     Pending(K),
+    /// The allocated but never filled output object a dry run returns when
+    /// the graceful / finalizer update ends in `errDeleteNow`
+    /// (`staging/src/k8s.io/apiserver/pkg/registry/generic/registry/store.go:1189-1190,1272-1277`):
+    /// replied as that empty object, never as a `Status`.
+    Unfilled(K),
 }
 
 impl<K> DeleteOutcome<K> {
     /// The object.
     pub fn into_inner(self) -> K {
         match self {
-            Self::Deleted(k) | Self::Pending(k) => k,
+            Self::Deleted(k) | Self::Pending(k) | Self::Unfilled(k) => k,
         }
     }
 }
@@ -3620,7 +3625,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 }
                 Err(e) => return Err(e),
             };
-            st.check(&obj, opts)?;
+            st.check(&obj, opts, &key)?;
             if let Some(why) = obj.delete_forbidden() {
                 return Err(ApiError::forbidden(qr::<K>(), name, &why));
             }
@@ -3750,12 +3755,7 @@ impl<S: KvStore> ApiPipeline<S> {
         let pending_finalizers = !obj.meta().finalizers.is_empty();
         if !plan.graceful {
             if !pending_finalizers {
-                st.step = DeleteStep::Remove {
-                    last: None,
-                    rv: None,
-                    recount: false,
-                };
-                return Box::pin(self.remove_now(r, key, entry.mod_rev, current, st)).await;
+                return Box::pin(self.delete_now_after_update(r, key, entry, current, st)).await;
             }
             mark_as_deleting(obj.meta_mut(), now);
         }
@@ -3790,6 +3790,53 @@ impl<S: KvStore> ApiPipeline<S> {
             recount,
         };
         Box::pin(self.remove_now(r, key, rev, obj, st)).await
+    }
+
+    /// `errDeleteNow` (`generic/registry/store.go:1157-1158,1188-1190`): the
+    /// update fails without writing, so its output stays the allocated empty
+    /// object. A dry run returns that object after the one review
+    /// (`store.go:1272-1277`). A `resourceVersion` precondition becomes the
+    /// empty object's `""` (`store.go:1257-1265`), which conflicts in the
+    /// storage precondition check before removal admission
+    /// (`staging/src/k8s.io/apiserver/pkg/storage/interfaces.go:164-169`,
+    /// `etcd3/store.go:390-417`, `storage/errors/storage.go:103-104`).
+    /// Otherwise `Storage.Delete` removes the `current` object
+    /// ([`Self::remove_now`]).
+    async fn delete_now_after_update<K: ApiKind>(
+        &self,
+        r: DeleteReq<'_, '_>,
+        key: &str,
+        entry: &KvEntry,
+        current: K,
+        st: &mut NamedDelete<K>,
+    ) -> ApiResult<Option<DeleteOutcome<K>>> {
+        if r.w.dry_run {
+            let mut out = K::default();
+            out.stamp_type_meta();
+            return Ok(Some(DeleteOutcome::Unfilled(out)));
+        }
+        let pinned_rv = r
+            .opts
+            .preconditions
+            .as_deref()
+            .is_some_and(|p| p.resource_version.is_some());
+        if pinned_rv {
+            return Err(ApiError::storage_invalid_obj_conflict(
+                qr::<K>(),
+                r.name,
+                key,
+                &format!(
+                    "Precondition failed: ResourceVersion in precondition: , ResourceVersion in object meta: {}",
+                    current.meta().resource_version
+                ),
+            ));
+        }
+        st.step = DeleteStep::Remove {
+            last: None,
+            rv: None,
+            recount: false,
+        };
+        Box::pin(self.remove_now(r, key, entry.mod_rev, current, st)).await
     }
 
     /// DELETE admission of one stored object. A named DELETE's options
@@ -3903,7 +3950,9 @@ impl<S: KvStore> ApiPipeline<S> {
     /// First DELETE of a Namespace / CRD, the conditional update callback of
     /// namespace `storage.go:180-233` / CRD `etcd.go:126-155` on the current
     /// `obj`: an existing `deletionTimestamp` and finalizers are kept
-    /// ([`ApiKind::start_terminating`]), never removed from storage here.
+    /// ([`ApiKind::start_terminating`]), never removed from storage here. A
+    /// byte-identical result (a retry finding nothing left to change) is not
+    /// written and keeps the fetched revision (`etcd3/store.go:555-585`).
     /// `Ok(None)` = CAS race (the same callback runs on the fresh object).
     async fn start_terminating<K: ApiKind>(
         &self,
@@ -3918,16 +3967,21 @@ impl<S: KvStore> ApiPipeline<S> {
         apply_gc_finalizers(obj.meta_mut(), opts, K::GC_POLICY);
         if !w.dry_run {
             let value = encode_stored(&mut obj)?;
-            let Some(rev) = self
-                .write::<K>(
-                    name,
-                    key,
-                    ExpectRev::Exact(entry.mod_rev),
-                    self.put_op::<K>(value),
-                )
-                .await?
-            else {
-                return Ok(None);
+            let rev = if self.cfg.elide_noop_updates && value == entry.value {
+                entry.mod_rev
+            } else {
+                let Some(rev) = self
+                    .write::<K>(
+                        name,
+                        key,
+                        ExpectRev::Exact(entry.mod_rev),
+                        self.put_op::<K>(value),
+                    )
+                    .await?
+                else {
+                    return Ok(None);
+                };
+                rev
             };
             obj.meta_mut().resource_version = rv_string(rev);
         }
@@ -5567,16 +5621,6 @@ fn precondition_rv_conflict<K: ApiKind>(name: &str, want: &str, have: &str) -> A
 /// `customresourcedefinitions` at
 /// `staging/src/k8s.io/apiextensions-apiserver/pkg/registry/customresourcedefinition/etcd.go:99-116`).
 pub(crate) fn check_preconditions<K: ApiKind>(obj: &K, opts: &DeleteOptions) -> ApiResult<()> {
-    check_preconditions_at(obj, opts, None)
-}
-
-/// [`check_preconditions`] with `rv` (when `Some`) in place of a
-/// `resourceVersion` precondition.
-fn check_preconditions_at<K: ApiKind>(
-    obj: &K,
-    opts: &DeleteOptions,
-    rv: Option<&str>,
-) -> ApiResult<()> {
     let Some(p) = opts.preconditions.as_deref() else {
         return Ok(());
     };
@@ -5586,7 +5630,7 @@ fn check_preconditions_at<K: ApiKind>(
             return Err(precondition_uid_conflict::<K>(&m.name, uid, &m.uid));
         }
     }
-    if let Some(rv) = rv.or(p.resource_version.as_deref()) {
+    if let Some(rv) = p.resource_version.as_deref() {
         if rv != m.resource_version {
             return Err(precondition_rv_conflict::<K>(
                 &m.name,
@@ -5614,8 +5658,9 @@ pub(crate) struct DeletePlan {
 /// without a period takes the object's (`delete.go:154-155`), and a graceful
 /// strategy's chosen period is stored (Pod `CheckGracefulDelete`,
 /// `pkg/registry/core/pod/strategy.go:181-205`), so a retry reads the
-/// effective period. A shortened `deletionTimestamp` is never moved into
-/// the past (clamped to `now`) and all timestamp arithmetic saturates.
+/// effective period. A shortened deadline already past becomes `now` with a
+/// stored period of `1` (`0` stays `0`), and all timestamp arithmetic
+/// saturates.
 pub(crate) fn before_delete<K: ApiKind>(
     obj: &mut K,
     grace: &mut Option<i64>,
@@ -5633,14 +5678,20 @@ pub(crate) fn before_delete<K: ApiKind>(
         };
         return match requested {
             Some(p) if p < cur => {
-                let shortened = ts
-                    .unix_seconds()
-                    .saturating_sub(cur)
-                    .saturating_add(p)
-                    .max(now.unix_seconds());
+                let deadline = ts.unix_seconds().saturating_sub(cur).saturating_add(p);
+                // `delete.go:124-147`: a deadline already past moves to now,
+                // and a graceful period shrinks to 1 so another actor still
+                // makes the final delete; the shared options keep `p`. `now`
+                // is whole seconds while upstream's is not, so reaching the
+                // deadline's second counts as past.
+                let (at, period) = if deadline <= now.unix_seconds() {
+                    (now.unix_seconds(), p.min(1))
+                } else {
+                    (deadline, p)
+                };
                 let m = obj.meta_mut();
-                m.deletion_timestamp = Some(Time::from_unix_seconds(shortened));
-                m.deletion_grace_period_seconds = Some(p);
+                m.deletion_timestamp = Some(Time::from_unix_seconds(at));
+                m.deletion_grace_period_seconds = Some(period);
                 DeletePlan {
                     graceful: true,
                     pending: false,
@@ -5713,25 +5764,50 @@ struct NamedDelete<K> {
 }
 
 impl<K: ApiKind> NamedDelete<K> {
-    /// The round's preconditions on the current object (upstream checks
-    /// `storage.Preconditions` before every callback): the request's, with
-    /// a graceful update's revision in place of its `resourceVersion`, then
-    /// the pinned UID (pinned here on the first read).
-    fn check(&mut self, obj: &K, opts: &DeleteOptions) -> ApiResult<()> {
+    /// The round's preconditions on the current object. The first read is
+    /// checked as the registry checks it (`rest.BeforeDelete`, namespace
+    /// `storage.go:150-169`, CRD `etcd.go:96-116`) and pins the UID; every
+    /// later round as storage checks it before each retried callback
+    /// (`storage.Preconditions.Check`,
+    /// `staging/src/k8s.io/apiserver/pkg/storage/interfaces.go:155-170`):
+    /// the request's or pinned UID, and the request's `resourceVersion`, or
+    /// the revision a graceful update wrote. `key` is the storage key.
+    fn check(&mut self, obj: &K, opts: &DeleteOptions, key: &str) -> ApiResult<()> {
+        let m = obj.meta();
+        let p = opts.preconditions.as_deref();
+        if matches!(self.step, DeleteStep::First) {
+            check_preconditions(obj, opts)?;
+            if self.pin_first_uid {
+                self.pinned_uid = Some(m.uid.clone());
+            }
+            return Ok(());
+        }
+        let uid = p
+            .and_then(|p| p.uid.as_deref())
+            .or(self.pinned_uid.as_deref());
         let rv = match &self.step {
             DeleteStep::Remove { rv: Some(rv), .. } => Some(rv.as_str()),
-            _ => None,
+            _ => p.and_then(|p| p.resource_version.as_deref()),
         };
-        check_preconditions_at(obj, opts, rv)?;
-        let m = obj.meta();
-        if let Some(uid) = self.pinned_uid.as_deref() {
-            if uid != m.uid {
-                return Err(precondition_uid_conflict::<K>(&m.name, uid, &m.uid));
+        let failed = match (uid, rv) {
+            (Some(uid), _) if uid != m.uid => {
+                format!(
+                    "Precondition failed: UID in precondition: {uid}, UID in object meta: {}",
+                    m.uid
+                )
             }
-        } else if self.pin_first_uid {
-            self.pinned_uid = Some(m.uid.clone());
-        }
-        Ok(())
+            (_, Some(rv)) if rv != m.resource_version => format!(
+                "Precondition failed: ResourceVersion in precondition: {rv}, ResourceVersion in object meta: {}",
+                m.resource_version
+            ),
+            _ => return Ok(()),
+        };
+        Err(ApiError::storage_invalid_obj_conflict(
+            qr::<K>(),
+            &m.name,
+            key,
+            &failed,
+        ))
     }
 
     /// The object is gone: `404`, except after a zero-period graceful update
@@ -6050,6 +6126,25 @@ mod tests {
             (plan.graceful, plan.pending, plan.grace, g),
             (true, false, 1, Some(1))
         );
+        // A shortened deadline already past moves to now and stores 1 (0
+        // stays 0); the shared period is kept (`rest/delete.go:124-147`).
+        let mut late = pod;
+        late.metadata.deletion_timestamp = Some(Time::from_unix_seconds(1_057));
+        late.metadata.deletion_grace_period_seconds = Some(60);
+        for (p, at, stored) in [(2, 1_000, 1), (0, 1_000, 0), (3, 1_000, 1), (5, 1_002, 5)] {
+            let mut g = Some(p);
+            let mut o = late.clone();
+            let plan = before_delete(&mut o, &mut g, now);
+            assert_eq!((plan.graceful, plan.grace, g), (true, p, Some(p)), "{p}");
+            assert_eq!(
+                (
+                    o.metadata.deletion_timestamp,
+                    o.metadata.deletion_grace_period_seconds
+                ),
+                (Some(Time::from_unix_seconds(at)), Some(stored)),
+                "{p}"
+            );
+        }
     }
 
     #[test]
