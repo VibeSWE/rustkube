@@ -420,7 +420,7 @@ EOF
     (umask 077; echo "$(gen_tok) node=$(lname "$1")" >"$d/tokens")
     printf '%s\n' "data-dir: $d/data" "bind-addr: 127.0.0.1:16443" "disable-agent: true" "bootstrap-token-file: $d/tokens" >"$d/config.yaml"
     timeout 25 "$B/rustkube" server --config "$d/config.yaml" >"$d/out" 2>&1 || rc=$?
-    echo "rc=$rc $(grep -m1 -iE 'error|invalid|refus|long|239|253' "$d/out" | cut -c1-300)"; cp "$d/out" "$O/longname-$1.log"; rm -rf "${d:?}"; }
+    echo "rc=$rc $(grep -m1 -iE 'error|invalid|refus|long|239|253' "$d/out" | sed -E 's/([a-z])\1{19,}/<\1…>/g' | cut -c1-400)"; cp "$d/out" "$O/longname-$1.log"; rm -rf "${d:?}"; }
   l239=$(lt 239); l240=$(lt 240)
   if [[ "$l239" == rc=124* ]] && [[ "$l240" != rc=124* ]] && [[ "$l240" != "rc=0 "* ]] && grep -qiE 'node|name' <<<"$l240" && grep -qiE '239|long|length|bytes' <<<"$l240"; then
     case_line adopt_bound_name_too_long_refused PASS "240-byte node= name: $l240 | 239-byte control kept running ($l239)"
@@ -475,7 +475,7 @@ done
 if [ "$NODE_CERT" = bound ]; then
   log "[4c] F-326: rkn3 started with a mismatching --pod-cidr"
   sleep 90
-  pj=$(in_node rkn3 "journalctl -u rustkube-agent.service --no-pager | grep -m1 'already has spec.podCIDR' | cut -c1-400" 2>/dev/null)
+  pj=$(in_node rkn3 "journalctl -u rustkube-agent.service --no-pager | grep -m1 -E 'already has (spec\.podCIDR|primary pod CIDR)' | cut -c1-400" 2>/dev/null)
   pst=$(in_node rkn3 'set +e; echo active=$(systemctl is-active rustkube-agent.service) restarts=$(systemctl show -p NRestarts --value rustkube-agent.service) pki=$(ls /var/lib/rustkube-agent/pki 2>/dev/null | tr "\n" ,)' 2>/dev/null)
   pc=$(rk get node rkn3 -o jsonpath='{.spec.podCIDR}' 2>/dev/null); pk=$(awk '$1=="rkn3"{print $2}' "$O/podcidr.k3s")
   rr=$(rk get node rkn3 -o jsonpath='{.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)
