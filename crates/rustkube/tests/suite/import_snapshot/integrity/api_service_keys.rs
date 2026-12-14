@@ -112,6 +112,58 @@ fn snapshots(
     ]
 }
 
+/// Every import of every `(name, snapshot, key prefix)` case is exit 6 with a
+/// mandatory reject of a key under that prefix (and, from `outcomes`, nothing
+/// written).
+fn check_mandatory(root: &Path, cases: &[(String, PathBuf, String)], fails: &mut Vec<String>) {
+    for (name, snap, key) in cases {
+        for (label, code, v) in outcomes(root, name, snap) {
+            let hit = v["rejects"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+                .iter()
+                .any(|r| {
+                    r["mandatory"] == true
+                        && r["key"]
+                            .as_str()
+                            .is_some_and(|k| k.starts_with(key.as_str()))
+                });
+            if code != 6 || !hit {
+                fails.push(format!(
+                    "{label}: mandatory APIService reject (6): {code} {v}"
+                ));
+            }
+        }
+    }
+}
+
+/// `key` = `value` (`lease`) next to a valid ConfigMap is skipped and the import
+/// succeeds, in etcd and kine and every mode.
+fn check_skipped(
+    root: &Path,
+    label: &str,
+    key: &str,
+    value: &[u8],
+    lease: i64,
+    fails: &mut Vec<String>,
+) {
+    let h = history(key, value.to_vec(), lease);
+    for (name, snap) in snapshots(root, label, &h, None) {
+        for (l, code, v) in outcomes(root, &name, &snap) {
+            let skipped = v["skipped_keys"]
+                .as_array()
+                .map(Vec::as_slice)
+                .unwrap_or_default()
+                .iter()
+                .any(|k| k["key"] == key);
+            if code != 0 || v["rejected"] != 0 || !skipped {
+                fails.push(format!("{l}: skipped, imported: {code} {v}"));
+            }
+        }
+    }
+}
+
 /// A leased remote registration (JSON and protobuf), leased and unleased unreadable
 /// values, a stored name that differs from its key (even a managed local one), a
 /// malformed key under the prefix, another key under the group and an invalid UTF-8
@@ -162,43 +214,56 @@ fn raw_api_service_keys_are_checked_before_lease_and_utf8_handling() {
     for (name, p) in snapshots(&root, "bad-utf8", &h, Some((placeholder.as_bytes(), &bad))) {
         cases.push((name, p, PREFIX.to_owned()));
     }
-    for (name, snap, key) in &cases {
-        for (label, code, v) in outcomes(&root, name, snap) {
-            let hit = v["rejects"]
-                .as_array()
-                .map(Vec::as_slice)
-                .unwrap_or_default()
-                .iter()
-                .any(|r| {
-                    r["mandatory"] == true
-                        && r["key"]
-                            .as_str()
-                            .is_some_and(|k| k.starts_with(key.as_str()))
-                });
-            if code != 6 || !hit {
-                fails.push(format!(
-                    "{label}: mandatory APIService reject (6): {code} {v}"
-                ));
-            }
-        }
-    }
+    check_mandatory(&root, &cases, &mut fails);
     // A managed local registration, leased or not, is skipped.
+    let local = as_pb(&api_service("v1.apps", false));
     for (label, lease) in [("local", 0), ("leased-local", 7)] {
-        let key = format!("{PREFIX}v1.apps");
-        let h = history(&key, as_pb(&api_service("v1.apps", false)), lease);
-        for (name, snap) in snapshots(&root, label, &h, None) {
-            for (l, code, v) in outcomes(&root, &name, &snap) {
-                let skipped = v["skipped_keys"]
-                    .as_array()
-                    .map(Vec::as_slice)
-                    .unwrap_or_default()
-                    .iter()
-                    .any(|k| k["key"] == key.as_str());
-                if code != 0 || v["rejected"] != 0 || !skipped {
-                    fails.push(format!("{l}: skipped, imported: {code} {v}"));
+        check_skipped(
+            &root,
+            label,
+            &format!("{PREFIX}v1.apps"),
+            &local,
+            lease,
+            &mut fails,
+        );
+    }
+    assert!(fails.is_empty(), "{fails:#?}");
+}
+
+/// RC16FA-06-D: an automanaged local registration whose name holds a literal `%2F` or
+/// an embedded NUL (in its key and in its stored name and group) could never be
+/// registered, so it is never skipped as server-managed: a mandatory reject (exit 6)
+/// in etcd and kine, as JSON and protobuf, leased or not, also with --skip-rejects,
+/// nothing written. The legacy core registration `v1.` (empty group) is still
+/// skipped.
+#[test]
+fn invalid_local_registration_names_are_mandatory_rejects() {
+    let root = test_dir("integrity-raw-apiservice-names");
+    let mut fails = Vec::new();
+    let mut cases: Vec<(String, PathBuf, String)> = Vec::new();
+    for (label, name) in [("percent", "v1.apps%2Fextra"), ("nul", "v1.apps\0extra")] {
+        let key = format!("{PREFIX}{name}");
+        let local = api_service(name, false);
+        for (enc, value) in [("json", as_json(&local)), ("pb", as_pb(&local))] {
+            for lease in [0, 7] {
+                let l = format!("{label}-{enc}-{lease}");
+                for (n, p) in snapshots(&root, &l, &history(&key, value.clone(), lease), None) {
+                    cases.push((n, p, key.clone()));
                 }
             }
         }
+    }
+    check_mandatory(&root, &cases, &mut fails);
+    let core = as_pb(&api_service("v1.", false));
+    for (label, lease) in [("core", 0), ("leased-core", 7)] {
+        check_skipped(
+            &root,
+            label,
+            &format!("{PREFIX}v1."),
+            &core,
+            lease,
+            &mut fails,
+        );
     }
     assert!(fails.is_empty(), "{fails:#?}");
 }
