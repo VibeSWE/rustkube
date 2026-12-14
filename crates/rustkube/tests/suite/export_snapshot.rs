@@ -2098,7 +2098,14 @@ fn cli_export_rancher_local_path_pv_only_as_a_pinned_existing_directory() {
     let j: Value = serde_json::from_str(ok.stdout.trim()).unwrap();
     let vols = j["rollback_volumes"].as_array().unwrap();
     let names: Vec<&str> = vols.iter().map(|v| v["name"].as_str().unwrap()).collect();
-    assert_eq!(names, ["pvc-r1", "pvc-r2", "pvc-r3"], "{}", ok.stdout);
+    // The seeded store's RustKube-provisioned local CSI PV is listed too.
+    assert_eq!(
+        names,
+        ["pvc-r1", "pvc-r2", "pvc-r3", "pvc-rk-0"],
+        "{}",
+        ok.stdout
+    );
+    assert_eq!(vols[3]["rancher_local_path"], false);
     assert_eq!(vols[0]["uid"], "uid-pvc-r1");
     assert_eq!(vols[0]["node"], "node-1");
     assert_eq!(vols[0]["kind"], "hostPath");
