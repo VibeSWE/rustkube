@@ -102,6 +102,21 @@ pub enum VolumeKind {
     Image(Box<ImageVolume>),
 }
 
+/// Whether a pod's containers may be using its volumes, as the pod worker
+/// observed the runtime right before a CSI setup (rc17 audit2
+/// RC16FC-05-I): the CSI host decides an ambiguous publication found live
+/// at startup from it (a running pod's volume keeps its ownership).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RuntimeUse {
+    /// Not known (no conclusive runtime answer).
+    #[default]
+    Unknown,
+    /// The pod's verified sandbox runs.
+    InUse,
+    /// No sandbox of the pod exists.
+    NotInUse,
+}
+
 /// `NodePublishVolume` context key: pod name (`CSIDriver.spec.podInfoOnMount`).
 pub const CSI_ATTR_POD_NAME: &str = "csi.storage.k8s.io/pod.name";
 /// `NodePublishVolume` context key: pod namespace (`CSIDriver.spec.podInfoOnMount`).
@@ -188,6 +203,9 @@ pub struct CsiVolume {
     /// Monotonic refresh generation propagated to `rk-volume-manager` when
     /// `requires_republish` is true.
     pub republish_generation: u64,
+    /// Whether the pod's containers may be using the volume (set by the pod
+    /// worker before each setup, [`RuntimeUse`]).
+    pub runtime_use: RuntimeUse,
 }
 
 impl core::fmt::Debug for CsiVolume {
@@ -225,8 +243,14 @@ impl core::fmt::Debug for CsiVolume {
             .field("pv_uid", &self.pv_uid)
             .field("ephemeral", &self.ephemeral)
             .field("publish_secrets_len", &self.publish_secrets.len())
+            .field("node_stage_secret_ref", &self.node_stage_secret_ref)
+            .field("node_publish_secret_ref", &self.node_publish_secret_ref)
+            .field("fs_group_policy", &self.fs_group_policy)
+            .field("fs_group", &self.fs_group)
+            .field("fs_group_change_policy", &self.fs_group_change_policy)
             .field("requires_republish", &self.requires_republish)
             .field("republish_generation", &self.republish_generation)
+            .field("runtime_use", &self.runtime_use)
             .finish()
     }
 }
@@ -314,6 +338,25 @@ pub trait CsiVolumeHost: Send + Sync + 'static {
     /// unreachable).
     fn expand_supported(&self, _pod_uid: &str, _volume_name: &str) -> Result<bool> {
         Ok(false)
+    }
+    /// Whether `pod_uid` already has a publication of `volume` as
+    /// `volume_name` on this node (e.g. one recovered after a restart):
+    /// only such a publication may be refreshed ([`Self::refresh`]) while
+    /// another claim of the pod waits. `false` by default.
+    fn has_publication(&self, _pod_uid: &str, _volume_name: &str, _volume: &CsiVolume) -> bool {
+        false
+    }
+    /// Refreshes the EXISTING publications of `volumes` of `pod_uid` only
+    /// (rc17 audit2 RC16FC-06-D): their next operations (a recovered
+    /// publication's republish, `requiresRepublish`) run with current
+    /// Secrets and context, while every other volume of the pod, desired or
+    /// not, is left exactly as it is and nothing new is published. A no-op
+    /// by default.
+    ///
+    /// # Errors
+    /// [`ErrorKind::Volume`] (retried with the next refresh).
+    fn refresh(&self, _pod_uid: &str, _volumes: &[(&str, &CsiVolume)]) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -572,6 +615,19 @@ pub trait VolumeManager: Send + Sync + 'static {
     /// [`ErrorKind::Volume`] (retryable).
     fn csi_expand_supported(&self, _pod_uid: &str, _volume_name: &str) -> Result<bool> {
         Ok(false)
+    }
+    /// [`CsiVolumeHost::has_publication`]; `false` without a CSI host.
+    fn csi_published(&self, _pod_uid: &str, _volume_name: &str, _volume: &CsiVolume) -> bool {
+        false
+    }
+    /// [`CsiVolumeHost::refresh`] of the CSI plans in `plans` (existing
+    /// publications only; nothing else of the pod changes). A no-op without
+    /// a CSI host.
+    ///
+    /// # Errors
+    /// [`ErrorKind::Volume`] (retried with the next refresh).
+    fn refresh_csi(&self, _pod_uid: &str, _plans: &[VolumePlan]) -> Result<()> {
+        Ok(())
     }
 }
 
@@ -2641,6 +2697,30 @@ pub fn plan_independent_volumes(
     plan_volumes(&only, sources, facts)
 }
 
+/// The plans of `pod`'s claims that resolved to a CSI volume (none of them
+/// waits): with [`plan_independent_volumes`], what a running pod whose
+/// OTHER claim must wait still refreshes, through
+/// [`VolumeManager::refresh_csi`] and only where a publication already
+/// exists (rc17 audit2 RC16FC-06-D).
+///
+/// # Errors
+/// As [`plan_volumes`].
+pub fn plan_resolved_csi_volumes(
+    pod: &v1::Pod,
+    sources: &VolumeSources,
+    facts: &PodRuntimeFacts,
+) -> Result<Vec<VolumePlan>> {
+    let mut only = pod.clone();
+    only.spec.volumes.retain(|v| {
+        volume_claim(pod, v).is_some_and(|(claim, _)| {
+            matches!(sources.claims.get(&claim), Some(ClaimSource::Csi(_)))
+        })
+    });
+    let mut plans = plan_volumes(&only, sources, facts)?;
+    plans.retain(|p| matches!(p.kind, VolumeKind::Csi(_)));
+    Ok(plans)
+}
+
 /// Builds the [`VolumePlan`]s of `pod` (pure).
 ///
 /// # Errors
@@ -4663,6 +4743,30 @@ impl VolumeManager for HostVolumeManager {
             return Ok(false);
         };
         host.expand_supported(pod_uid, volume_name)
+    }
+
+    fn csi_published(&self, pod_uid: &str, volume_name: &str, volume: &CsiVolume) -> bool {
+        self.csi
+            .as_ref()
+            .is_some_and(|CsiHost(host)| host.has_publication(pod_uid, volume_name, volume))
+    }
+
+    fn refresh_csi(&self, pod_uid: &str, plans: &[VolumePlan]) -> Result<()> {
+        // Like `publish`, never under a lock stripe.
+        let Some(CsiHost(host)) = &self.csi else {
+            return Ok(());
+        };
+        let wanted: Vec<(&str, &CsiVolume)> = plans
+            .iter()
+            .filter_map(|p| match &p.kind {
+                VolumeKind::Csi(v) => Some((p.name.as_str(), v.as_ref())),
+                _ => None,
+            })
+            .collect();
+        if wanted.is_empty() {
+            return Ok(());
+        }
+        host.refresh(pod_uid, &wanted)
     }
 
     fn recorded_image_volumes(&self, pod_uid: &str) -> Result<BTreeMap<String, ImageVolume>> {
