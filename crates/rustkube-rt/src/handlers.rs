@@ -1126,7 +1126,11 @@ impl Rt {
                         .sandbox_unreadable(&s.spec.pod_uid)
                         .is_none()
                     && retained
-                    && (!s.spec.share_pid || self.shared_pid_alive(&s.spec.pod_uid));
+                    && (!s.spec.share_pid || self.shared_pid_alive(&s.spec.pod_uid))
+                    // F-340: every namespace pin live (a pin whose bind
+                    // mount is gone — reboot, unmount — makes it `NotReady`
+                    // so the kubelet re-creates the sandbox).
+                    && self.sandbox_pins_dead(&s.spec).is_none();
                 SandboxStatus {
                     spec,
                     state: if ready {
@@ -2676,7 +2680,9 @@ mod tests {
             SandboxState::NotReady,
             "dead shared-PID sandbox"
         );
-        assert_eq!(state(&plain), SandboxState::Ready);
+        // F-340: a retained directory without live namespace pins (no
+        // launcher in unit tests: nothing is pinned) is still `NotReady`.
+        assert_eq!(state(&plain), SandboxState::NotReady);
 
         // Astra R2 P2-1: POD precedence before the target lookup — a debug
         // container naming a missing / exited target is accepted in the
@@ -3686,5 +3692,210 @@ mod tests {
             .unwrap();
         assert!(rt.journal.state().containers.contains_key(&ok));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    use std::os::fd::AsFd as _;
+
+    /// F-340 fixture: a `full`-isolation rt whose journal holds sandbox `pod`
+    /// with one Running container (pid long gone) and whose sandbox
+    /// directory keeps plain pin FILES — what a persistent run dir looks like
+    /// after a reboot (the nsfs bind mounts died with the old boot).
+    fn f340_rebooted_rt(tag: &str) -> (Rt, OwnedFd, std::path::PathBuf, PodUid, ContainerId) {
+        let (mut rt, peer, dir) = crate::rt::testkit::rt(tag);
+        let pod = PodUid::new("rb-pod").unwrap();
+        let id = ContainerId::new("rb-c").unwrap();
+        rt.append(EventKind::SandboxCreated(Box::new(SandboxSpec {
+            pod_uid: pod.clone(),
+            name: "n".into(),
+            namespace: "ns".into(),
+            hostname: "h".into(),
+            share_pid: false,
+            host_network: false,
+            host_pid: false,
+            host_ipc: false,
+            user_ns: None,
+        })))
+        .unwrap();
+        rt.append(EventKind::ContainerCreated(Box::new(ContainerSpec {
+            id: Some(id),
+            pod_uid: Some(pod.clone()),
+            argv: vec!["/bin/true".into()],
+            ..ContainerSpec::default()
+        })))
+        .unwrap();
+        rt.append(EventKind::ContainerStarted { id, pid: 999_999 })
+            .unwrap();
+        let sb = rt.sandbox_path(&pod).unwrap();
+        std::fs::create_dir_all(&sb).unwrap();
+        for (ns, _) in launch::SANDBOX_NAMESPACES {
+            std::fs::write(sb.join(ns), b"").unwrap();
+        }
+        rt.cfg.isolation = Isolation::Full;
+        (rt, peer, dir, pod, id)
+    }
+
+    fn f340_run_fd(dir: &std::path::Path) -> OwnedFd {
+        rustix::fs::open(
+            dir,
+            rustix::fs::OFlags::RDONLY | rustix::fs::OFlags::DIRECTORY,
+            rustix::fs::Mode::empty(),
+        )
+        .unwrap()
+    }
+
+    fn f340_state(rt: &Rt, pod: &PodUid) -> SandboxState {
+        rt.sandbox_statuses()
+            .iter()
+            .find(|s| &s.spec.pod_uid == pod)
+            .map(|s| s.state)
+            .unwrap()
+    }
+
+    const F340_OLD_BOOT: &str = "11111111-2222-4333-8444-555555555555";
+    const F340_NEW_BOOT: &str = "66666666-7777-4888-9999-aaaaaaaaaaaa";
+
+    /// F-340 layer (a), persistent run dir: the journal's boot mark names
+    /// the old boot and the fresh anchor replays nothing. Recovery journals
+    /// the container lost (137 `ContainerStatusUnknown`) and the sandbox
+    /// stopped, releases its stale pin files, reports it `NotReady`, refuses
+    /// new starts in it, lets the kubelet remove it (so it re-creates the
+    /// pod's sandbox) and records the new boot durably; a second recovery
+    /// in the same boot retires nothing.
+    #[test]
+    fn f340_journal_from_another_boot_retires_sandboxes() {
+        use crate::api::{ContainerState as S, ExitReason};
+        let (mut rt, peer, dir, pod, id) = f340_rebooted_rt("f340-boot");
+        crate::bootmark::record(rt.journal.dir_fd(), F340_OLD_BOOT).unwrap();
+        crate::wire::send(&peer, &crate::wire::Msg::bare(crate::wire::Op::End), &[]).unwrap();
+        let run_fd = f340_run_fd(&dir);
+        rt.recover_in_boot(run_fd.as_fd(), Ok(F340_NEW_BOOT))
+            .unwrap();
+        let st = rt.journal.state();
+        let c = &st.containers[&id];
+        assert_eq!(c.state, S::Exited);
+        let exit = c.exit.unwrap();
+        assert_eq!((exit.code, exit.reason), (137, ExitReason::Unknown));
+        assert!(st.sandboxes[&pod].stopped, "journaled stopped");
+        let sb = rt.sandbox_path(&pod).unwrap();
+        for (ns, _) in launch::SANDBOX_NAMESPACES {
+            assert!(!sb.join(ns).exists(), "stale pin {ns} released");
+        }
+        assert_eq!(f340_state(&rt, &pod), SandboxState::NotReady);
+        let (code, msg) = rt.start_container(id).unwrap_err();
+        assert_eq!(code, ErrorCode::FailedPrecondition, "{msg}");
+        let fresh = ContainerSpec {
+            id: ContainerId::new("rb-c2"),
+            pod_uid: Some(pod.clone()),
+            argv: vec!["/bin/true".into()],
+            ..ContainerSpec::default()
+        };
+        if rt
+            .create_container(fresh, Vec::new(), api::API_VERSION_V3)
+            .is_ok()
+        {
+            let (code, msg) = rt
+                .start_container(ContainerId::new("rb-c2").unwrap())
+                .unwrap_err();
+            assert_eq!(code, ErrorCode::FailedPrecondition, "{msg}");
+            assert!(msg.contains("sandbox missing or stopped"), "{msg}");
+        }
+        assert_eq!(
+            crate::bootmark::check(rt.journal.dir_fd(), Ok(F340_NEW_BOOT)),
+            crate::bootmark::BootCheck::Same
+        );
+        // The kubelet's StopPodSandbox (idempotent) + RemovePodSandbox.
+        rt.finish_stop_sandbox(&pod).unwrap();
+        rt.remove_sandbox(&pod).unwrap();
+        assert!(!rt.journal.state().sandboxes.contains_key(&pod));
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F-340 layer (b): the same pin files in the SAME boot (no boot rule,
+    /// e.g. a pin unmounted by hand, or a journal from a binary older than
+    /// the boot mark). The sandbox is not journaled stopped, but it is
+    /// `NotReady` and a start in it fails closed naming the dead pin; once
+    /// the kubelet stops and removes it, nothing is left.
+    #[test]
+    fn f340_dead_pins_are_not_ready_within_a_boot() {
+        let (mut rt, peer, dir, pod, id) = f340_rebooted_rt("f340-pins");
+        crate::bootmark::record(rt.journal.dir_fd(), F340_NEW_BOOT).unwrap();
+        crate::wire::send(&peer, &crate::wire::Msg::bare(crate::wire::Op::End), &[]).unwrap();
+        let run_fd = f340_run_fd(&dir);
+        rt.recover_in_boot(run_fd.as_fd(), Ok(F340_NEW_BOOT))
+            .unwrap();
+        assert!(
+            !rt.journal.state().sandboxes[&pod].stopped,
+            "same boot: not retired"
+        );
+        assert!(rt.sandbox_dirs.contains_key(&pod), "retained");
+        assert_eq!(f340_state(&rt, &pod), SandboxState::NotReady);
+        let fresh = ContainerId::new("rb-c2").unwrap();
+        rt.create_container(
+            ContainerSpec {
+                id: Some(fresh),
+                pod_uid: Some(pod.clone()),
+                argv: vec!["/bin/true".into()],
+                ..ContainerSpec::default()
+            },
+            Vec::new(),
+            api::API_VERSION_V3,
+        )
+        .unwrap();
+        // No pod cgroup parent in the fixture: pin the check, not the launch.
+        std::fs::create_dir_all(&rt.cfg.cgroup_parent).unwrap();
+        let (code, msg) = rt.start_container(fresh).unwrap_err();
+        assert_eq!(code, ErrorCode::FailedPrecondition, "{msg}");
+        assert!(
+            msg.contains("sandbox namespaces lost") && msg.contains("not a live namespace pin"),
+            "{msg}"
+        );
+        assert!(rt.live(&fresh).is_none(), "nothing launched");
+        // Unrecorded mark (older binary's journal): per-pin rule alone.
+        std::fs::remove_file(dir.join("journal").join(crate::bootmark::BOOT_FILE)).unwrap();
+        assert_eq!(
+            crate::bootmark::check(rt.journal.dir_fd(), Ok(F340_NEW_BOOT)),
+            crate::bootmark::BootCheck::Unrecorded
+        );
+        assert_eq!(f340_state(&rt, &pod), SandboxState::NotReady);
+        let _ = id;
+        drop(rt);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// F-340, default layout (run dir on tmpfs): after a reboot the run dir
+    /// is fresh — an empty journal, no sandboxes, no mark. Recovery records
+    /// this boot's mark and reports nothing; the kubelet sees no sandbox for
+    /// its pods and creates new ones.
+    #[test]
+    fn f340_fresh_run_dir_records_the_boot() {
+        let (mut rt, peer, dir) = crate::rt::testkit::rt("f340-fresh");
+        rt.cfg.isolation = Isolation::Full;
+        assert_eq!(
+            crate::bootmark::check(rt.journal.dir_fd(), Ok(F340_NEW_BOOT)),
+            crate::bootmark::BootCheck::Unrecorded
+        );
+        crate::wire::send(&peer, &crate::wire::Msg::bare(crate::wire::Op::End), &[]).unwrap();
+        let run_fd = f340_run_fd(&dir);
+        rt.recover_in_boot(run_fd.as_fd(), Ok(F340_NEW_BOOT))
+            .unwrap();
+        assert!(rt.sandbox_statuses().is_empty());
+        assert_eq!(
+            crate::bootmark::check(rt.journal.dir_fd(), Ok(F340_NEW_BOOT)),
+            crate::bootmark::BootCheck::Same
+        );
+        // An unreadable boot id never records (nor applies) anything.
+        let (mut rt2, peer2, dir2) = crate::rt::testkit::rt("f340-noboot");
+        crate::wire::send(&peer2, &crate::wire::Msg::bare(crate::wire::Op::End), &[]).unwrap();
+        let run_fd2 = f340_run_fd(&dir2);
+        rt2.recover_in_boot(run_fd2.as_fd(), Err("unreadable"))
+            .unwrap();
+        assert_eq!(
+            crate::bootmark::check(rt2.journal.dir_fd(), Ok(F340_NEW_BOOT)),
+            crate::bootmark::BootCheck::Unrecorded
+        );
+        drop((rt, rt2));
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 }

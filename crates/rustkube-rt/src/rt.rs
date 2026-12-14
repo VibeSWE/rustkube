@@ -63,7 +63,7 @@ use std::time::{Duration, Instant};
 use rustix::event::epoll;
 use rustix::net::{SocketAddrUnix, SocketFlags};
 
-use crate::api::{EventKind, ExitVia, Frame};
+use crate::api::{EventKind, ExitVia, Frame, SandboxSpec};
 use crate::crilog::RotationPolicy;
 use crate::exitinfo::{self, ExitInfoSupport, KernelVersion};
 use crate::ids::{ContainerId, PodUid};
@@ -745,8 +745,21 @@ impl Rt {
     /// reached through the PINNED `run_dir_fd` (see [`open_run_dir`]), never
     /// by re-walking `cfg.run_dir`: a replacement put at that path after the
     /// pin is never swept.
-    #[allow(clippy::too_many_lines)]
     fn recover(&mut self, run_dir_fd: BorrowedFd<'_>) -> io::Result<()> {
+        let boot = crate::bootmark::current_boot_id().map_err(|e| e.to_string());
+        self.recover_in_boot(run_dir_fd, boot.as_deref().map_err(String::as_str))
+    }
+
+    /// [`Self::recover`] in the boot `boot` (this boot's id, or why it is
+    /// unreadable). F-340: the journal's boot mark ([`crate::bootmark`]) is
+    /// checked against it; once recovery is done the mark names this boot,
+    /// durably, before the API is served (a failed record fails startup).
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn recover_in_boot(
+        &mut self,
+        run_dir_fd: BorrowedFd<'_>,
+        boot: Result<&str, &str>,
+    ) -> io::Result<()> {
         let t0 = Instant::now();
         self.anchor_send_sync(&Msg::bare(Op::Hello), &[], ANCHOR_TIMEOUT)?;
         let mut entries = Vec::new();
@@ -772,6 +785,24 @@ impl Rt {
                 Op::End => break msg.aux2,
                 _ => {}
             }
+        };
+        // F-340: the boot rule applies only when the anchor replayed no
+        // container: a live entry contradicts "recorded in another boot"
+        // (a mark left stale by an older binary), so then only the per-pin
+        // rule decides.
+        let boot_check = crate::bootmark::check(self.journal.dir_fd(), boot);
+        let other_boot = match &boot_check {
+            crate::bootmark::BootCheck::Other { recorded } if entries.is_empty() => {
+                Some(recorded.clone())
+            }
+            crate::bootmark::BootCheck::Other { recorded } => {
+                emit!(
+                    "RK rt boot_mark_contradicted recorded={recorded} entries={} action=per_pin_rule_only",
+                    entries.len()
+                );
+                None
+            }
+            _ => None,
         };
         let mut seen = BTreeSet::new();
         let (mut adopted, mut drained, mut killed, mut uncommitted) = (0u32, 0u32, 0u32, 0u32);
@@ -876,6 +907,11 @@ impl Rt {
         let slotless_leaves = self.reclaim_slotless_leaves(&seen);
         let orphan_sandboxes = self.sweep_orphan_sandboxes(run_dir_fd);
         let unretained_sandboxes = self.retain_sandbox_dirs(run_dir_fd);
+        let boot_retired = match &other_boot {
+            Some(recorded) => self.retire_other_boot_sandboxes(recorded)?,
+            None => 0,
+        };
+        let dead_pins = self.report_dead_pin_sandboxes();
         let orphan_pod_cgroups = self.sweep_orphan_pod_cgroups();
         // Astra R1 P1-3 / R2 P2-2: a `StopPodSandbox` that crashed after
         // journaling `SandboxStopped` may have left its pod PID-namespace
@@ -920,6 +956,19 @@ impl Rt {
             self.journal.head_seq(),
             t0.elapsed().as_micros()
         );
+        let verdict = match &boot_check {
+            crate::bootmark::BootCheck::Same => "same".to_owned(),
+            crate::bootmark::BootCheck::Other { recorded } => format!("other({recorded})"),
+            crate::bootmark::BootCheck::Unrecorded => "unrecorded".to_owned(),
+            crate::bootmark::BootCheck::Unknown(why) => format!("unknown({why})"),
+        };
+        emit!(
+            "RK rt boot_check verdict={verdict} retired_sandboxes={boot_retired} dead_pin_sandboxes={dead_pins}"
+        );
+        if let (Ok(now), false) = (boot, boot_check == crate::bootmark::BootCheck::Same) {
+            crate::bootmark::record(self.journal.dir_fd(), now)
+                .map_err(|e| io::Error::new(e.kind(), format!("record boot mark {now}: {e}")))?;
+        }
         Ok(())
     }
 
@@ -1844,6 +1893,73 @@ impl Rt {
             std::process::id(),
             fd.as_raw_fd()
         )))
+    }
+
+    /// F-340: why the namespace pins of the `full`-isolation sandbox `spec`
+    /// are not all live ([`crate::launch::verify_sandbox_pins_at`] through
+    /// its RETAINED directory), `None` when they are (or isolation is not
+    /// `full`: nothing is pinned). A sandbox with a dead pin is `NotReady`
+    /// and takes no container start, even within the same boot.
+    pub(crate) fn sandbox_pins_dead(&self, spec: &SandboxSpec) -> Option<String> {
+        if self.cfg.isolation != Isolation::Full {
+            return None;
+        }
+        let Some(dir) = self.sandbox_dirs.get(&spec.pod_uid) else {
+            return Some("sandbox directory not retained".to_owned());
+        };
+        crate::launch::verify_sandbox_pins_at(dir.as_fd(), spec.host_network, spec.host_ipc)
+            .err()
+            .map(|e| e.to_string())
+    }
+
+    /// F-340 boot rule: the journal was recorded in another boot
+    /// ([`crate::bootmark::BootCheck::Other`]) and the anchor replayed no
+    /// live container, so every journaled sandbox is dead: each one not yet
+    /// stopped is journaled `SandboxStopped` (its containers were already
+    /// journaled lost), and the stopped-sandbox teardown that follows in
+    /// [`Self::recover`] releases its stale pins best-effort. Returns how
+    /// many were retired.
+    fn retire_other_boot_sandboxes(&mut self, recorded: &str) -> io::Result<u32> {
+        let live: Vec<PodUid> = self
+            .journal
+            .state()
+            .sandboxes
+            .iter()
+            .filter(|(_, s)| !s.stopped)
+            .map(|(p, _)| p.clone())
+            .collect();
+        for pod in &live {
+            self.append(EventKind::SandboxStopped(pod.clone()))?;
+            emit!(
+                "RK rt sandbox_lost pod={pod} why=\"recorded in another boot ({recorded})\" action=stopped"
+            );
+        }
+        Ok(u32::try_from(live.len()).unwrap_or(u32::MAX))
+    }
+
+    /// F-340 per-pin rule at recovery: reports every not-stopped sandbox
+    /// whose namespace pins are dead ([`Self::sandbox_pins_dead`]); it stays
+    /// journaled as is and is reported `NotReady`, so the kubelet stops
+    /// (its containers, if any still run, are killed by that stop) and
+    /// re-creates it. Returns how many.
+    fn report_dead_pin_sandboxes(&self) -> u32 {
+        let mut n = 0u32;
+        for s in self
+            .journal
+            .state()
+            .sandboxes
+            .values()
+            .filter(|s| !s.stopped)
+        {
+            if let Some(why) = self.sandbox_pins_dead(&s.spec) {
+                n = n.saturating_add(1);
+                emit!(
+                    "RK rt sandbox_pins_dead pod={} why=\"{why}\" action=not_ready",
+                    s.spec.pod_uid
+                );
+            }
+        }
+        n
     }
 
     /// Astra R5 P1-3: after a restart, every journaled sandbox's directory is
