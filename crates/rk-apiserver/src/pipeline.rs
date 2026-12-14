@@ -38,7 +38,7 @@ use bytes::Bytes;
 use ring::rand::{SecureRandom, SystemRandom};
 use rk_admission::{AdmissionChain, AdmissionOperation};
 use rk_api_meta::validation::{ErrorList, FieldError, FieldPath};
-use rk_api_meta::{DeleteOptions, GroupResource, ListMeta, Time};
+use rk_api_meta::{DeleteOptions, GroupResource, ListMeta, ObjectMeta, Time};
 use rk_client_api::Identity;
 use rk_store_api::{
     BatchOp, BatchTxnRequest, ExpectRev, KvEntry, KvStore, ListBound, ListPage, ListPageOpts,
@@ -3564,6 +3564,7 @@ impl<S: KvStore> ApiPipeline<S> {
             grace: opts.grace_period_seconds,
             pinned_uid: None,
             pin_first_uid,
+            delete_now_at: None,
         };
         let r = DeleteReq {
             ns,
@@ -3607,6 +3608,7 @@ impl<S: KvStore> ApiPipeline<S> {
                 }
                 Err(e) => return Err(e),
             };
+            st.settle_delete_now(entry.mod_rev, opts);
             st.check(&obj, opts, &key)?;
             if let Some(why) = obj.delete_forbidden() {
                 return Err(ApiError::forbidden(qr::<K>(), name, &why));
@@ -3737,7 +3739,7 @@ impl<S: KvStore> ApiPipeline<S> {
         let pending_finalizers = !obj.meta().finalizers.is_empty();
         if !plan.graceful {
             if !pending_finalizers {
-                return Box::pin(self.delete_now_after_update(r, key, entry, current, st)).await;
+                return Ok(Self::delete_now_after_update(r, entry.mod_rev, st));
             }
             mark_as_deleting(obj.meta_mut(), now);
         }
@@ -3774,51 +3776,38 @@ impl<S: KvStore> ApiPipeline<S> {
         Box::pin(self.remove_now(r, key, rev, obj, st)).await
     }
 
-    /// `errDeleteNow` (`generic/registry/store.go:1157-1158,1188-1190`): the
-    /// update fails without writing, so its output stays the allocated empty
-    /// object. A dry run returns that object after the one review
-    /// (`store.go:1272-1277`). A `resourceVersion` precondition becomes the
-    /// empty object's `""` (`store.go:1257-1265`), which conflicts in the
-    /// storage precondition check before removal admission
-    /// (`staging/src/k8s.io/apiserver/pkg/storage/interfaces.go:164-169`,
-    /// `etcd3/store.go:390-417`, `storage/errors/storage.go:103-104`).
-    /// Otherwise `Storage.Delete` removes the `current` object
-    /// ([`Self::remove_now`]).
-    async fn delete_now_after_update<K: ApiKind>(
-        &self,
+    /// `errDeleteNow` (`generic/registry/store.go:1157-1158,1188-1190`) on
+    /// the object read at `at`: the update fails without writing, so its
+    /// output stays the allocated empty object. A dry run returns that
+    /// object after the one review (`store.go:1272-1277`). A live request
+    /// re-enters the read loop ([`NamedDelete::settle_delete_now`]) so that
+    /// the CURRENT state decides, before any other review. Storage reads it
+    /// again, since the update ran on the watch cache's copy
+    /// (`staging/src/k8s.io/apiserver/pkg/storage/cacher/delegator.go:193-206`,
+    /// `etcd3/store.go:527-560`):
+    ///
+    /// * a missing object is `404` (`ignoreNotFound` is false,
+    ///   `store.go:1120-1124,1189-1192`);
+    /// * an object moved since `at` faces the request's preconditions and
+    ///   the update again (a UID or `resourceVersion` conflict, or a new
+    ///   review);
+    /// * an unchanged one goes to `Storage.Delete` (`store.go:1278-1288`,
+    ///   `etcd3/store.go:382-414`), whose `resourceVersion` precondition is
+    ///   the empty output's `""` (`store.go:1257-1265`, conflicting with any
+    ///   stored object, `storage/interfaces.go:164-169`), and only then is
+    ///   removal admitted ([`Self::remove_now`]).
+    fn delete_now_after_update<K: ApiKind>(
         r: DeleteReq<'_, '_>,
-        key: &str,
-        entry: &KvEntry,
-        current: K,
+        at: Revision,
         st: &mut NamedDelete<K>,
-    ) -> ApiResult<Option<DeleteOutcome<K>>> {
+    ) -> Option<DeleteOutcome<K>> {
         if r.w.dry_run {
             let mut out = K::default();
             out.stamp_type_meta();
-            return Ok(Some(DeleteOutcome::Unfilled(out)));
+            return Some(DeleteOutcome::Unfilled(out));
         }
-        let pinned_rv = r
-            .opts
-            .preconditions
-            .as_deref()
-            .is_some_and(|p| p.resource_version.is_some());
-        if pinned_rv {
-            return Err(ApiError::storage_invalid_obj_conflict(
-                qr::<K>(),
-                r.name,
-                key,
-                &format!(
-                    "Precondition failed: ResourceVersion in precondition: , ResourceVersion in object meta: {}",
-                    current.meta().resource_version
-                ),
-            ));
-        }
-        st.step = DeleteStep::Remove {
-            last: None,
-            rv: None,
-            recount: false,
-        };
-        Box::pin(self.remove_now(r, key, entry.mod_rev, current, st)).await
+        st.delete_now_at = Some(at);
+        None
     }
 
     /// DELETE admission of one stored object. A named DELETE's options
@@ -5743,9 +5732,32 @@ struct NamedDelete<K> {
     /// precondition).
     pinned_uid: Option<String>,
     pin_first_uid: bool,
+    /// The revision the last update callback read when it ended in
+    /// `errDeleteNow` ([`ApiPipeline::delete_now_after_update`]).
+    delete_now_at: Option<Revision>,
 }
 
 impl<K: ApiKind> NamedDelete<K> {
+    /// After `errDeleteNow`, the read at revision `rev`: unchanged, the
+    /// update's outcome stands and `Storage.Delete` follows, with a
+    /// `resourceVersion` precondition rewritten to the empty output's `""`;
+    /// moved, the graceful / finalizer update runs again on the fresh object
+    /// (`etcd3/store.go:527-560`).
+    fn settle_delete_now(&mut self, rev: Revision, opts: &DeleteOptions) {
+        if self.delete_now_at.take() != Some(rev) {
+            return;
+        }
+        let pinned_rv = opts
+            .preconditions
+            .as_deref()
+            .is_some_and(|p| p.resource_version.is_some());
+        self.step = DeleteStep::Remove {
+            last: None,
+            rv: pinned_rv.then(String::new),
+            recount: false,
+        };
+    }
+
     /// The round's preconditions on the current object. The first read is
     /// checked as the registry checks it (`rest.BeforeDelete`, namespace
     /// `storage.go:150-169`, CRD `etcd.go:96-116`) and pins the UID; every
@@ -5771,37 +5783,59 @@ impl<K: ApiKind> NamedDelete<K> {
             DeleteStep::Remove { rv: Some(rv), .. } => Some(rv.as_str()),
             _ => p.and_then(|p| p.resource_version.as_deref()),
         };
-        let failed = match (uid, rv) {
-            (Some(uid), _) if uid != m.uid => {
-                format!(
-                    "Precondition failed: UID in precondition: {uid}, UID in object meta: {}",
-                    m.uid
-                )
-            }
-            (_, Some(rv)) if rv != m.resource_version => format!(
-                "Precondition failed: ResourceVersion in precondition: {rv}, ResourceVersion in object meta: {}",
-                m.resource_version
-            ),
-            _ => return Ok(()),
-        };
-        Err(ApiError::storage_invalid_obj_conflict(
-            qr::<K>(),
-            &m.name,
-            key,
-            &failed,
-        ))
+        match storage_precondition_failure(uid, rv, m) {
+            None => Ok(()),
+            Some(failed) => Err(ApiError::storage_invalid_obj_conflict(
+                qr::<K>(),
+                &m.name,
+                key,
+                &failed,
+            )),
+        }
     }
 
     /// The object is gone: `404`, except after a zero-period graceful update
     /// (`ignoreNotFound`, `generic/registry/store.go:1180-1186,1281-1287`),
-    /// which returns the object it wrote as deleted.
+    /// which returns the object it wrote as deleted. That is upstream's
+    /// `lastExisting`, the callback's input object, whose `resourceVersion`
+    /// `PrepareObjectForStorage` cleared before the write
+    /// (`etcd3/store.go:1268-1281`, `storage/api_object_versioner.go:63-70`;
+    /// only the separate output gets the new revision): the reply has none.
+    /// The revision stays in `last` itself, for the storage check and the
+    /// removal's `oldObject`.
     fn gone(&self, name: &str) -> ApiResult<DeleteOutcome<K>> {
         match &self.step {
             DeleteStep::Remove {
                 last: Some(last), ..
-            } => Ok(deleted_outcome(last.clone())),
+            } => {
+                let mut reply = last.clone();
+                reply.meta_mut().resource_version.clear();
+                Ok(deleted_outcome(reply))
+            }
             _ => Err(ApiError::not_found(qr::<K>(), name)),
         }
+    }
+}
+
+/// `storage.Preconditions.Check`
+/// (`staging/src/k8s.io/apiserver/pkg/storage/interfaces.go:155-170`) of
+/// `uid` then `rv` against the current object `m`: the failure message, or
+/// `None` when both hold.
+pub(crate) fn storage_precondition_failure(
+    uid: Option<&str>,
+    rv: Option<&str>,
+    m: &ObjectMeta,
+) -> Option<String> {
+    match (uid, rv) {
+        (Some(uid), _) if uid != m.uid => Some(format!(
+            "Precondition failed: UID in precondition: {uid}, UID in object meta: {}",
+            m.uid
+        )),
+        (_, Some(rv)) if rv != m.resource_version => Some(format!(
+            "Precondition failed: ResourceVersion in precondition: {rv}, ResourceVersion in object meta: {}",
+            m.resource_version
+        )),
+        _ => None,
     }
 }
 
