@@ -1,0 +1,190 @@
+#!/usr/bin/env bash
+# f332-proof: F-332 on a RELEASE rustkube binary (single node, fake runtime) with real kubectl v1.37.3: huge user-controlled
+# seconds must never kill the server (rc16: a Pod DELETE with gracePeriodSeconds=int64 max panicked in tokio
+# "overflow when adding duration to instant", adm-proof run 49253939669).   proof.sh <bin-dir> neg|pos|kind <out-dir>
+# Every case: apply the huge value, wait, the server must still be alive (process + /readyz). A death is recorded with the
+# panic line, then the server is restarted on the same data dir (if it crash-loops, the case's objects are removed
+# offline with `store delete-key` and the restart retried) so the remaining cases still run. SIDE=kind runs the same
+# steps on upstream v1.37.3 (single-node kind) as the oracle for the object states (reported only).
+#   f332_a_pod_delete_grace_max             running pod, DELETE gracePeriodSeconds=int64 max; state at +10 s / +40 s
+#   f332_b_pod_tgps_max_delete              pod spec.terminationGracePeriodSeconds=int64 max, plain DELETE
+#   f332_b_pod_tgps_max_restart             ... then a server restart with that pod still terminating
+#   f332_c_active_deadline_max              pod spec.activeDeadlineSeconds=int64 max
+#   f332_c_probe_int32_max                  liveness/readiness/startup probes with periodSeconds/initialDelaySeconds/
+#                                           timeoutSeconds=int32 max and a probe terminationGracePeriodSeconds=int64 max
+#   f332_c_toleration_seconds_max           NoExecute taint on the node + a pod tolerating it for int64 max seconds
+#   f332_c_job_deadlines_max                Job activeDeadlineSeconds=int64 max + ttlSecondsAfterFinished=int32 max
+#   f332_c_cronjob_starting_deadline_max    CronJob startingDeadlineSeconds=int64 max
+#   f332_c_deployment_deadlines_max         Deployment progressDeadlineSeconds + minReadySeconds=int32 max
+#   f332_c_delete_grace_max_configmap / _namespace / _deployment   DeleteOptions gracePeriodSeconds=int64 max
+#   f332_c_webhook_timeout_huge             ValidatingWebhookConfiguration timeoutSeconds=int32 max (API: 422 expected)
+#   f332_c_lease_duration_max               Lease spec.leaseDurationSeconds=int32 max
+set -Eeuo pipefail
+B=$1; SIDE=$2; O=$3
+mkdir -p "$O"; : >"$O/cases.txt"; : >"$O/states.txt"
+exec 7>"$O/xtrace.log"; BASH_XTRACEFD=7; PS4='+ $(date -u +%T) ${LINENO}: '; set -x
+log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/proof.log"; }
+case_line() { echo "CASE $1 $2 ${*:3}" | tee -a "$O/cases.txt"; }
+die() { log "SETUP FAILED: $*"; exit 4; }
+R=/var/lib/rkf332; KC=$R/admin.kubeconfig; NS=f332; RK_PID=; LOGOFF=1
+I64MAX=9223372036854775807; I32MAX=2147483647
+PAUSE=registry.k8s.io/pause:3.10
+cleanup() { rc=$?; [ -n "$RK_PID" ] && kill "$RK_PID" 2>/dev/null; wait 2>/dev/null
+  [ "$SIDE" = kind ] && kind delete cluster --name rkf332 >/dev/null 2>&1; exit $rc; }
+trap cleanup EXIT
+trap 'echo "$(date -u +%FT%TZ) ERR rc=$? line $LINENO: $BASH_COMMAND" | tee -a "$O/proof.log" >&2' ERR
+k() { kubectl --kubeconfig "$KC" --request-timeout=20s "$@"; }
+rm -rf "$R"; mkdir -p "$R"
+KV=v1.37.3; curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/$KV/bin/linux/amd64/kubectl"
+echo "$(curl -fsSL "https://dl.k8s.io/release/$KV/bin/linux/amd64/kubectl.sha256")  /usr/local/bin/kubectl" | sha256sum -c --quiet - || die "kubectl sha"
+chmod 0755 /usr/local/bin/kubectl
+
+start_rk() { # -> 0 when /readyz is ok within 120 s
+  LOGOFF=$(( $(wc -l <"$O/rk.log" 2>/dev/null || echo 0) + 1 ))
+  "$B/rustkube-server-single" server --single-node --fake-runtime --no-metrics --no-proxy --bind-addr 127.0.0.1:6443 \
+    --advertise-host 127.0.0.1 --node-name rkf332-node --data-dir "$R/data" --kubeconfig "$KC" >>"$O/rk.log" 2>&1 & RK_PID=$!
+  for _ in $(seq 1 120); do kill -0 "$RK_PID" 2>/dev/null || return 1; [ -s "$KC" ] && k get --raw=/readyz >/dev/null 2>&1 && return 0; sleep 1; done
+  return 1; }
+stop_rk() { [ -n "$RK_PID" ] || return 0; kill "$RK_PID" 2>/dev/null || true; for _ in $(seq 1 30); do kill -0 "$RK_PID" 2>/dev/null || break; sleep 1; done
+  kill -9 "$RK_PID" 2>/dev/null || true; wait "$RK_PID" 2>/dev/null || true; RK_PID=; }
+alive() { if [ "$SIDE" = kind ]; then k get --raw=/readyz >/dev/null 2>&1; else [ -n "$RK_PID" ] && kill -0 "$RK_PID" 2>/dev/null && k get --raw=/readyz >/dev/null 2>&1; fi; }
+panic_line() { [ "$SIDE" = kind ] && { echo "-"; return; }; tail -n +"$LOGOFF" "$O/rk.log" 2>/dev/null | grep -m2 -E 'panicked|overflow' | tr '\n' ' ' | cut -c1-260; }
+KEYS=()   # store keys of every object a case creates (offline removal if the server crash-loops)
+recover() { # restart after a death; crash loop -> delete this run's objects offline, then retry once
+  [ "$SIDE" = kind ] && return 0
+  stop_rk; if start_rk; then log "recovered: restart ok"; return 0; fi
+  log "restart failed ($(panic_line)); removing ${#KEYS[@]} case objects offline"; stop_rk
+  local key; for key in "${KEYS[@]}"; do "$B/rustkube-server-single" store delete-key --data-dir "$R/data" "$key" >>"$O/offline.log" 2>&1 || true; done
+  start_rk || die "server does not come back even after removing the case objects: $(panic_line)"; }
+surv() { # id what wait-seconds [state-fn] -> PASS if the server is alive after the wait
+  sleep "$3"
+  if alive; then local st=""; [ -n "${4:-}" ] && st=$("$4" 2>&1 | tr '\n' ' ' | cut -c1-300); case_line "$1" PASS "server alive ${3} s after: $2${st:+; state: $st}"; return 0; fi
+  case_line "$1" FAIL "server died after: $2: $(panic_line)"; recover; return 0; }
+pstate() { k -n "$NS" get pod "$PNAME" -o 'jsonpath=phase={.status.phase} dgps={.metadata.deletionGracePeriodSeconds} dts={.metadata.deletionTimestamp} reason={.status.reason}' 2>&1 || true; }
+note_state() { echo "$SIDE $1: $("$2" 2>&1 | tr '\n' ' ')" >>"$O/states.txt"; }
+waitrun() { for _ in $(seq 1 60); do [ "$(k -n "$NS" get pod "$1" -o 'jsonpath={.status.phase}' 2>/dev/null)" = Running ] && return 0; sleep 1; done; return 1; }
+pod() { # name extra-spec-yaml (indented 2)
+  cat <<EOF
+apiVersion: v1
+kind: Pod
+metadata: {name: $1, namespace: $NS}
+spec:
+  terminationGracePeriodSeconds: 30
+  containers: [{name: c, image: $PAUSE}]
+$2
+EOF
+}
+mk() { KEYS+=("$1"); k apply -f - >>"$O/ops.out" 2>&1 || log "apply refused/failed for $1: $(tail -n 2 "$O/ops.out" | tr '\n' ' ')"; }
+
+if [ "$SIDE" = kind ]; then
+  log "[0] kind oracle: upstream $KV"
+  KIND_VER=v0.33.0; KIND_SHA256=aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+  curl -fsSLo /usr/local/bin/kind "https://github.com/kubernetes-sigs/kind/releases/download/$KIND_VER/kind-linux-amd64"
+  echo "$KIND_SHA256  /usr/local/bin/kind" | sha256sum -c --quiet - || die "kind sha"; chmod 0755 /usr/local/bin/kind
+  kind build node-image --type release "$KV" --image "rk-f332/kind-node:$KV" >"$O/kind-node-image.log" 2>&1 || { tail -30 "$O/kind-node-image.log"; die "kind node image"; }
+  kind create cluster --name rkf332 --image "rk-f332/kind-node:$KV" --kubeconfig "$KC" --wait 5m >"$O/kind-create.log" 2>&1 || { tail -30 "$O/kind-create.log"; die "kind create"; }
+  NODE=rkf332-control-plane
+else
+  log "[0] $SIDE rustkube $(sha256sum "$B/rustkube" | cut -c1-64)"
+  start_rk || die "server never ready: $(panic_line)"
+  NODE=rkf332-node
+fi
+k create namespace "$NS" >/dev/null
+for _ in $(seq 1 60); do k -n "$NS" get serviceaccount default >/dev/null 2>&1 && break; sleep 1; done
+
+log "[a] Pod DELETE gracePeriodSeconds=int64 max"
+PNAME=f332-a; pod "$PNAME" "" | mk "/registry/pods/$NS/$PNAME"; waitrun "$PNAME" || log "f332-a not Running: $(pstate)"
+printf '{"kind":"DeleteOptions","apiVersion":"v1","gracePeriodSeconds":%s}' "$I64MAX" >"$R/del.json"
+k delete --raw "/api/v1/namespaces/$NS/pods/$PNAME" -f "$R/del.json" >"$O/a-delete.out" 2>&1 || true
+surv f332_a_pod_delete_grace_max "DELETE pod gracePeriodSeconds=$I64MAX (client: $(head -c 120 "$O/a-delete.out" | tr '\n' ' '))" 10 pstate
+sleep 30; alive && note_state "a +40s" pstate
+k -n "$NS" delete pod "$PNAME" --grace-period=0 --force >/dev/null 2>&1 || true
+
+log "[b] Pod spec.terminationGracePeriodSeconds=int64 max: plain DELETE, then a server restart"
+PNAME=f332-b; pod "$PNAME" "" | sed "s/terminationGracePeriodSeconds: 30/terminationGracePeriodSeconds: $I64MAX/" | mk "/registry/pods/$NS/$PNAME"
+waitrun "$PNAME" || log "f332-b not Running: $(pstate)"
+k -n "$NS" delete pod "$PNAME" --wait=false >"$O/b-delete.out" 2>&1 || true
+surv f332_b_pod_tgps_max_delete "plain DELETE of a pod with terminationGracePeriodSeconds=$I64MAX" 10 pstate
+if [ "$SIDE" = kind ]; then docker restart rkf332-control-plane >/dev/null 2>&1 || true; for _ in $(seq 1 120); do k get --raw=/readyz >/dev/null 2>&1 && break; sleep 1; done
+else stop_rk; start_rk || true; fi
+surv f332_b_pod_tgps_max_restart "server restart with that pod terminating" 20 pstate
+note_state "b after restart" pstate
+k -n "$NS" delete pod "$PNAME" --grace-period=0 --force >/dev/null 2>&1 || true
+
+log "[c] other huge-int fields"
+PNAME=f332-ad; pod "$PNAME" "  activeDeadlineSeconds: $I64MAX" | mk "/registry/pods/$NS/$PNAME"
+surv f332_c_active_deadline_max "pod activeDeadlineSeconds=$I64MAX" 15 pstate
+PNAME=f332-pr
+pr="{exec: {command: [/pause]}, initialDelaySeconds: $I32MAX, periodSeconds: $I32MAX, timeoutSeconds: $I32MAX, failureThreshold: 1}"
+cat <<EOF | mk "/registry/pods/$NS/$PNAME"
+apiVersion: v1
+kind: Pod
+metadata: {name: $PNAME, namespace: $NS}
+spec:
+  containers: [{name: c, image: $PAUSE, livenessProbe: {exec: {command: [/nonexistent]}, periodSeconds: $I32MAX, timeoutSeconds: $I32MAX, failureThreshold: 1, terminationGracePeriodSeconds: $I64MAX}, readinessProbe: $pr, startupProbe: {exec: {command: [/pause]}, periodSeconds: $I32MAX, timeoutSeconds: $I32MAX, failureThreshold: $I32MAX}}]
+EOF
+surv f332_c_probe_int32_max "probes with int32-max period/delay/timeout + probe terminationGracePeriodSeconds=$I64MAX" 20 pstate
+k -n "$NS" delete pod f332-pr --grace-period=0 --force >/dev/null 2>&1 || true
+PNAME=f332-tol
+k taint node "$NODE" f332=x:NoExecute --overwrite >>"$O/ops.out" 2>&1 || true
+pod "$PNAME" "  tolerations: [{key: f332, operator: Equal, value: x, effect: NoExecute, tolerationSeconds: $I64MAX}]" | mk "/registry/pods/$NS/$PNAME"
+surv f332_c_toleration_seconds_max "NoExecute taint + toleration tolerationSeconds=$I64MAX" 15 pstate
+k taint node "$NODE" f332=x:NoExecute- >>"$O/ops.out" 2>&1 || true
+k -n "$NS" delete pod f332-tol f332-ad --grace-period=0 --force >/dev/null 2>&1 || true
+cat <<EOF | mk "/registry/jobs/$NS/f332-job"
+apiVersion: batch/v1
+kind: Job
+metadata: {name: f332-job, namespace: $NS}
+spec: {activeDeadlineSeconds: $I64MAX, ttlSecondsAfterFinished: $I32MAX, backoffLimit: 0, template: {spec: {restartPolicy: Never, containers: [{name: c, image: $PAUSE}]}}}
+EOF
+jstate() { k -n "$NS" get job f332-job -o 'jsonpath=active={.status.active} succeeded={.status.succeeded} conditions={.status.conditions[*].type}' 2>&1 || true; }
+surv f332_c_job_deadlines_max "Job activeDeadlineSeconds=$I64MAX ttlSecondsAfterFinished=$I32MAX" 15 jstate
+cat <<EOF | mk "/registry/cronjobs/$NS/f332-cj"
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: f332-cj, namespace: $NS}
+spec: {schedule: "* * * * *", startingDeadlineSeconds: $I64MAX, jobTemplate: {spec: {template: {spec: {restartPolicy: Never, containers: [{name: c, image: $PAUSE}]}}}}}
+EOF
+surv f332_c_cronjob_starting_deadline_max "CronJob startingDeadlineSeconds=$I64MAX" 15
+cat <<EOF | mk "/registry/deployments/$NS/f332-dep"
+apiVersion: apps/v1
+kind: Deployment
+metadata: {name: f332-dep, namespace: $NS}
+spec: {replicas: 1, progressDeadlineSeconds: $I32MAX, minReadySeconds: $I32MAX, selector: {matchLabels: {app: f332-dep}}, template: {metadata: {labels: {app: f332-dep}}, spec: {containers: [{name: c, image: $PAUSE}]}}}
+EOF
+dstate() { k -n "$NS" get deployment f332-dep -o 'jsonpath=replicas={.status.replicas} available={.status.availableReplicas} conditions={.status.conditions[*].type}' 2>&1 || true; }
+surv f332_c_deployment_deadlines_max "Deployment progressDeadlineSeconds=minReadySeconds=$I32MAX" 15 dstate
+k -n "$NS" create configmap f332-cm --from-literal=k=v >/dev/null 2>&1 || true
+k delete --raw "/api/v1/namespaces/$NS/configmaps/f332-cm" -f "$R/del.json" >"$O/c-cm.out" 2>&1 || true
+surv f332_c_delete_grace_max_configmap "DELETE configmap gracePeriodSeconds=$I64MAX ($(head -c 100 "$O/c-cm.out" | tr '\n' ' '))" 8
+k delete --raw "/apis/apps/v1/namespaces/$NS/deployments/f332-dep" -f "$R/del.json" >"$O/c-dep.out" 2>&1 || true
+surv f332_c_delete_grace_max_deployment "DELETE deployment gracePeriodSeconds=$I64MAX ($(head -c 100 "$O/c-dep.out" | tr '\n' ' '))" 10
+cat <<EOF | k apply -f - >"$O/c-wh.out" 2>&1 || true
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingWebhookConfiguration
+metadata: {name: f332-wh}
+webhooks:
+- name: f332.example.com
+  clientConfig: {url: "https://f332.invalid/v"}
+  rules: [{apiGroups: [""], apiVersions: [v1], resources: [configmaps], operations: [CREATE], scope: Namespaced}]
+  namespaceSelector: {matchLabels: {f332-never: "1"}}
+  admissionReviewVersions: [v1]
+  sideEffects: None
+  failurePolicy: Ignore
+  timeoutSeconds: $I32MAX
+EOF
+surv f332_c_webhook_timeout_huge "ValidatingWebhookConfiguration timeoutSeconds=$I32MAX (API: $(tr '\n' ' ' <"$O/c-wh.out" | cut -c1-140))" 8
+k delete validatingwebhookconfiguration f332-wh >/dev/null 2>&1 || true
+cat <<EOF | mk "/registry/leases/$NS/f332-lease"
+apiVersion: coordination.k8s.io/v1
+kind: Lease
+metadata: {name: f332-lease, namespace: $NS}
+spec: {holderIdentity: f332, leaseDurationSeconds: $I32MAX, renewTime: "2026-01-01T00:00:00.000000Z"}
+EOF
+surv f332_c_lease_duration_max "Lease leaseDurationSeconds=$I32MAX" 8
+k create namespace f332-ns2 >/dev/null 2>&1 || true
+k delete --raw /api/v1/namespaces/f332-ns2 -f "$R/del.json" >"$O/c-ns.out" 2>&1 || true
+surv f332_c_delete_grace_max_namespace "DELETE namespace gracePeriodSeconds=$I64MAX ($(head -c 100 "$O/c-ns.out" | tr '\n' ' '))" 10
+fpods() { k -n "$NS" get pods,jobs,deployments -o wide 2>&1 || true; }
+alive && note_state "final objects" fpods
+log "cases: $(grep -c ' PASS ' "$O/cases.txt" || true) PASS, $(grep -c ' FAIL ' "$O/cases.txt" || true) FAIL ($SIDE)"
