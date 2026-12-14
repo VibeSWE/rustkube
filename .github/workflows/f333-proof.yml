@@ -1,7 +1,9 @@
-# f333-proof: release-binary negative/positive pair for F-333 (CRD string formats: one valid and one invalid CR value per
-# upstream-supported format). Landing evidence only: never qualifying, never recorded against an RC manifest.
-# NEG builds the rc16 commit and must reproduce its manifest sha256; POS builds the fix on the MQ integration head.
-# Cases + pair verdict: .github/f333-proof/proof.sh (kind v1.37.3 leg = upstream oracle, reported only); the verdict job prints PROVEN when POS PASS and NEG FAIL.
+# f333-proof r2: release-binary negative/positive pair for F-333 (CRD string formats per upstream format, unknown-format
+# warnings, cause reason, and ratcheting of objects stored before the check across an in-place NEG -> POS upgrade).
+# Landing evidence only: never qualifying, never recorded against an RC manifest.
+# NEG = pre-fix wave5 tip (sha pin optional); POS = the coordinator-confirmed fix head. The NEG kit is also the writer.
+# Cases: .github/f333-proof/proof.sh. The verdict counts every non-INFO POS case (PROVEN when NEG FAILs) plus POS == kind
+# rows for the compared values (422 error text per format, warnings, cause reason).
 name: f333-proof
 on:
   push:
@@ -29,7 +31,7 @@ jobs:
         id: p
         run: |
           set -euo pipefail
-          . wf/.github/f333-proof/params.env; S=${{ matrix.side }}; S=${S^^}; c=${S}_COMMIT; [ -n "${!c}" ] || { echo "empty ${c}"; exit 1; }
+          . wf/.github/f333-proof/params.env; S=${{ matrix.side }}; S=${S^^}; c=${S}_COMMIT; [[ "${!c}" =~ ^[0-9a-f]{40}$ ]] || { echo "${c} not a 40-hex commit (held harness?)"; exit 1; }
           . wf/.github/f333-proof/params.env
           S=${{ matrix.side }}; S=${S^^}
           c=${S}_COMMIT; h=${S}_SHA256
@@ -78,16 +80,20 @@ jobs:
         with:
           name: rk-f333-${{ matrix.side }}
           path: dl
-      - name: Stage bytes + multicall aliases
+      - uses: actions/download-artifact@v4
+        with:
+          name: rk-f333-neg
+          path: dlw
+      - name: Stage bytes + writer (NEG) bytes + multicall aliases
         run: |
           set -euo pipefail
-          (cd dl && sha256sum -c SHA256SUMS)
-          sudo install -d -m 0755 /opt/rkf333/bin; sudo install -m 0755 dl/rustkube /opt/rkf333/bin/
-          for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do sudo ln -sfn rustkube /opt/rkf333/bin/$a; done
+          (cd dl && sha256sum -c SHA256SUMS); (cd dlw && sha256sum -c SHA256SUMS)
+          for d in bin:dl w:dlw; do t=/opt/rkf333/${d%%:*}; sudo install -d -m 0755 "$t"; sudo install -m 0755 "${d#*:}/rustkube" "$t/"
+            for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do sudo ln -sfn rustkube "$t/$a"; done; done
       - name: Admission proof (root)
         run: |
           set +e -uo pipefail
-          sudo bash wf/.github/f333-proof/proof.sh /opt/rkf333/bin ${{ matrix.side }} "$PWD/out"
+          sudo bash wf/.github/f333-proof/proof.sh /opt/rkf333/bin ${{ matrix.side }} "$PWD/out" /opt/rkf333/w
           rc=$?; sudo chown -R "$(id -u)" out 2>/dev/null
           { echo "### ${{ matrix.side }} rc=$rc"; cat out/cases.txt 2>/dev/null; } >> "$GITHUB_STEP_SUMMARY"
           exit $rc
@@ -119,7 +125,7 @@ jobs:
           path: out
           retention-days: 14
   verdict:
-    needs: proof
+    needs: [proof, oracle]
     if: always()
     runs-on: ubuntu-24.04
     steps:
@@ -127,28 +133,42 @@ jobs:
         with:
           pattern: f333-proof-*
           path: res
-      - name: Pair verdict
+      - name: Pair verdict (+ POS == kind values)
         run: |
           set -uo pipefail
-          python3 -I - res/f333-proof-neg/cases.txt res/f333-proof-pos/cases.txt <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -I - res <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           import sys
-          def load(p):
+          def load(p, tag):
               d = {}
               try:
                   for l in open(p):
-                      f = l.split(None, 3)
-                      if len(f) >= 3 and f[0] == "CASE":
-                          d[f[1]] = f[2]
+                      f = l.rstrip("\n").split(None, 2 if tag == "VAL" else 3)
+                      if len(f) >= 2 and f[0] == tag:
+                          d[f[1]] = f[2] if len(f) > 2 else ""
               except OSError:
                   pass
               return d
-          neg, pos = load(sys.argv[1]), load(sys.argv[2])
-          print("| case | neg (rc16) | pos (fix) | pair |\n|---|---|---|---|")
+          r = sys.argv[1]
+          neg, pos = (load(f"{r}/f333-proof-{s}/cases.txt", "CASE") for s in ("neg", "pos"))
+          neg = {k: v.split()[0] for k, v in neg.items()}; pos = {k: v.split()[0] for k, v in pos.items()}
+          vpos, vkind = load(f"{r}/f333-proof-pos/values.txt", "VAL"), load(f"{r}/f333-proof-kind/values.txt", "VAL")
+          print("| case | neg (pre-fix) | pos (fix) | pair |\n|---|---|---|---|")
           bad = 0
           for c in sorted(set(neg) | set(pos)):
               n, p = neg.get(c, "-"), pos.get(c, "-")
+              if p == "INFO" or c.endswith("_info"):
+                  print(f"| {c} | {n} | {p} | INFO |"); continue
               v = "PROVEN" if (p == "PASS" and n == "FAIL") else ("NOT DISCRIMINATING" if p == "PASS" else "POS FAIL")
               bad += p != "PASS"
               print(f"| {c} | {n} | {p} | {v} |")
-          sys.exit(1 if bad or not pos else 0)
+          print("\n| value (counted) | pos | kind (upstream v1.37.3) | match |\n|---|---|---|---|")
+          keys = sorted(k for k in set(vpos) | set(vkind) if k.startswith(("errtext_", "warn_")) or k == "r06_reason")
+          for k in keys:
+              a, b = vpos.get(k, "<missing>"), vkind.get(k, "<missing>")
+              ok = a == b and a != "<missing>"
+              bad += not ok
+              print(f"| pos_eq_kind_{k} | {a.replace('|', '/')} | {b.replace('|', '/')} | {'PASS' if ok else 'FAIL'} |")
+          for k in sorted(set(vkind) - set(keys)):
+              print(f"\nINFO {k}: kind {vkind[k]}")
+          sys.exit(1 if bad or not pos or not keys else 0)
           PY
