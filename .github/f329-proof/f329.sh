@@ -85,7 +85,9 @@ declare -A TAG=([f329_bigint_exact_import_export]="[F-329-A2-1]" [f329_r9_decima
   [f329_r5_bundle_beta_form_crd_item_refused_skip_rejects]="[F-329-A2-3]"
   [f329_undecodable_crd_mandatory_reject]="[F-329-A2-R4-2]" [f329_empty_crd_value_mandatory_reject]="[F-329-A2-R4-2]"
   [f329_crd_value_missing_brace_mandatory_reject]="[F-329-A2-R4-2]" [f329_r6_crd_key_invalid_utf8_exit6]="[F-329-A2-R4-2]"
-  [f329_r6_leased_crd_key_exit6]="[F-329-A2-R4-2]")
+  [f329_r6_leased_crd_key_exit6]="[F-329-A2-R4-2]"
+  [f329_r11_crd_value_duplicate_json_member_exit6]="[F-329-R11-TBD]" [f329_r11_bundle_crd_duplicate_json_member_exit6]="[F-329-R11-TBD]"
+  [f329_r11_bundle_crd_duplicate_json_member_exit6_skip_rejects]="[F-329-R11-TBD]")
 case_line() { local t=""; [ "$2" = INFO ] || [ "${1%_info}" != "$1" ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 note() { echo "NOTE $*" | tee -a "$O/cases.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
@@ -225,8 +227,13 @@ bundles["list-untyped"] = [ns, {"apiVersion": "apiextensions.k8s.io/v1", "kind":
 for n, docs in bundles.items():
     with open(os.path.join(d, n + ".json"), "w") as f:
         f.write("\n".join(json.dumps(x) for x in docs))
+# r11: a duplicate JSON member inside one CRD object (raw text: json.dumps cannot emit one)
+line = json.dumps(v1crd("gadgets.f329b.example.com", False, "25"))
+assert line.count('"scope": "Namespaced"') == 1
+with open(os.path.join(d, "dup-member.json"), "w") as f:
+    f.write("\n".join([json.dumps(ns), line.replace('"scope": "Namespaced"', '"scope": "Namespaced", "scope": "Cluster"'), json.dumps(cr), json.dumps(cm)]))
 PY
-for v in malformed beta-item duplicate list-untyped; do
+for v in malformed beta-item duplicate list-untyped dup-member; do
   for m in plain skip-rejects; do
     extra=(); sfx=; [ "$m" = skip-rejects ] && { extra=(--skip-rejects); sfx=_skip_rejects; }
     src=$W/r5/$v.json; dd=$W/r5-dd-$v-$m; before=$(sha256sum "$src" | cut -c1-64)
@@ -245,8 +252,10 @@ print("rejects: " + ("; ".join("{}[{}]".format(x.get("key", "?"), "mandatory" if
                  what="v1 CRD with numeric metadata.name and preserveUnknownFields=true + its CR + unrelated ConfigMap ($m): want exit 6" ;;
       beta-item) cn=f329_r5_bundle_beta_form_crd_item_refused$sfx; ok=no; [ "$brc" = 6 ] && ok=yes
                  what="CustomResourceDefinitionList (v1beta1) item, preserveUnknownFields defaulted true + its CR + unrelated ConfigMap ($m): want exit 6 (r4 refuses v1beta1 bundle items mandatorily)" ;;
-      duplicate) cn=f329_r5_bundle_duplicate_crd_refused$sfx; ok=no; [ "$brc" = 6 ] && ok=yes
-                 what="the same CRD twice (pruning, then preserveUnknownFields=true) + a CR + unrelated ConfigMap ($m): want exit 6 (r4: a duplicate CRD is a mandatory SourceReject)" ;;
+      duplicate) cn=f329_r5_bundle_duplicate_crd_refused$sfx; ok=no; [ "$brc" = 3 ] && grep -q 'error: corrupt' <<<"$bsum" && ok=yes
+                 what="the same CRD twice with different content (pruning, then preserveUnknownFields=true) + a CR + unrelated ConfigMap ($m): want exit 3 \"corrupt\" (coordinator r9 ruling: the integrity corruption class, not a source reject)" ;;
+      dup-member) cn=f329_r11_bundle_crd_duplicate_json_member_exit6$sfx; ok=no; [ "$brc" = 6 ] && ok=yes
+                 what="one v1 CRD object carrying a duplicate JSON member (spec.scope twice) + its CR + unrelated ConfigMap ($m): want exit 6 (r11: any duplicate member inside a CRD object is a mandatory reject)" ;;
       list-untyped) cn=f329_r6_bundle_untyped_list_nonpruning_crd_exit6$sfx; ok=no; [ "$brc" = 6 ] && ok=yes
                  what="apiextensions.k8s.io/v1 CustomResourceDefinitionList whose item omits apiVersion/kind, holding a preserveUnknownFields=true CRD + its CR + unrelated ConfigMap ($m): want exit 6" ;;
     esac
@@ -379,11 +388,12 @@ spec:
           spec:
             type: object
             properties:
-              n: {type: integer, default: 9007199254740993}
+              "n": {type: integer, default: 9007199254740993}   # quoted: YAML 1.1 reads a bare n as false (r9 run 49387748440)
 EOF
 kc "$K3S_KC" wait --for=condition=Established --timeout=120s crd/bigints.f329big.example.com >/dev/null 2>&1 || note "bigints CRD not Established"
-printf '{"apiVersion":"f329big.example.com/v1","kind":"Bigint","metadata":{"name":"b1","namespace":"%s"},"spec":{"n":9007199254740993}}' "$NS" \
-  | kc "$K3S_KC" create -f - >>"$O/k3s-apply.log" 2>&1 || note "bigint CR not created (k3s-apply.log)"
+bok=no; for _ in $(seq 1 20); do printf '{"apiVersion":"f329big.example.com/v1","kind":"Bigint","metadata":{"name":"b1","namespace":"%s"},"spec":{"n":9007199254740993}}' "$NS" \
+  | kc "$K3S_KC" create -f - >>"$O/k3s-apply.log" 2>&1 && { bok=yes; break; }; sleep 2; done
+[ "$bok" = yes ] || note "bigint CR not created (k3s-apply.log)"
 # r9 (F-329-A2-1): decimal schema bounds and default + a decimal CR value, read as raw server JSON (Decimal, never float)
 kc "$K3S_KC" apply -f - >>"$O/k3s-apply.log" 2>&1 <<'EOF' || note "decimals CRD not created (k3s-apply.log)"
 apiVersion: apiextensions.k8s.io/v1
@@ -489,7 +499,13 @@ crd = {"apiVersion": "apiextensions.k8s.io/v1beta1", "kind": "CustomResourceDefi
                 "versions": [{"name": "v1", "served": True, "storage": True}],
                 "validation": {"openAPIV3Schema": {"type": "object", "x-kubernetes-preserve-unknown-fields": True}}}}
 body = json.dumps(crd, separators=(",", ":"))
-value = {"undec": body[: len(body) // 2], "empty": "", "noopen": body[1:], "badutf": body, "leased": body}[kind]
+if kind == "dupmem":   # r11: an otherwise valid v1 CRD whose spec carries "scope" twice (raw text)
+    v1 = {"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition", "metadata": crd["metadata"],
+          "spec": {"group": "f329.example.com", "scope": "Namespaced", "names": crd["spec"]["names"],
+                   "versions": [{"name": "v1", "served": True, "storage": True,
+                                 "schema": {"openAPIV3Schema": {"type": "object", "x-kubernetes-preserve-unknown-fields": True}}}]}}
+    body = json.dumps(v1, separators=(",", ":")).replace('"scope":"Namespaced"', '"scope":"Namespaced","scope":"Cluster"', 1)
+value = {"undec": body[: len(body) // 2], "empty": "", "noopen": body[1:], "badutf": body, "leased": body, "dupmem": body}[kind]
 open(crdf, "w").write(value)
 cr = {"apiVersion": "f329.example.com/v1", "kind": Kind,
       "metadata": {"name": kind + "-1", "namespace": ns, "uid": "f329-" + kind + "-cr", "creationTimestamp": "2026-12-14T00:00:00Z"},
@@ -511,7 +527,7 @@ PY
   [ -n "$lid" ] && { ec lease revoke "$lid" >>"$O/etcdctl.err" 2>&1 || true; }
   [ -z "$(ec get "$ck" --keys-only 2>/dev/null)" ] && [ -z "$(ec get "$rk" --keys-only 2>/dev/null)" ] || die "bad $kind keys could not be removed from the clean source"
 }
-for kind in undec empty noopen badutf leased; do bad_inject "$kind"; done
+for kind in undec empty noopen badutf leased dupmem; do bad_inject "$kind"; done
 BIG_SRC=$(bigvals "$K3S_KC"); note "bigints source (K3s API): $BIG_SRC"
 DEC_SRC=$(decvals "$K3S_KC"); note "decimals source (K3s API, raw): $DEC_SRC"
 STORED_SRC=$(stored bigints.f329big.example.com); note "K3s stores its own CRD (bigints) as: $STORED_SRC"
@@ -561,8 +577,8 @@ fi
 
 log "[5b] bad CRD value snapshots: mandatory reject, --skip-rejects refused, nothing written"
 declare -A BAD_CASE=([undec]=f329_undecodable_crd_mandatory_reject [empty]=f329_empty_crd_value_mandatory_reject [noopen]=f329_crd_value_missing_brace_mandatory_reject
-  [badutf]=f329_r6_crd_key_invalid_utf8_exit6 [leased]=f329_r6_leased_crd_key_exit6)
-for kind in undec empty noopen badutf leased; do
+  [badutf]=f329_r6_crd_key_invalid_utf8_exit6 [leased]=f329_r6_leased_crd_key_exit6 [dupmem]=f329_r11_crd_value_duplicate_json_member_exit6)
+for kind in undec empty noopen badutf leased dupmem; do
   cn=${BAD_CASE[$kind]}; snap=${BAD_SNAP[$kind]:-}
   if [ -z "$snap" ]; then case_line "$cn" FAIL "setup: ${BAD_WHY[$kind]:-no snapshot}"; continue; fi
   urc=0; "$B/rustkube" migrate import-snapshot "$snap" --precheck -o json >"$O/bad-$kind-precheck.json" 2>"$O/bad-$kind-precheck.err" || urc=$?
@@ -576,7 +592,7 @@ ok = len(c) == 1 and c[0].get("mandatory") is True
 print("ok" if ok else "bad", len(r), "; ".join(x.get("key", "?").rsplit("/", 2)[-2] + "/" + x.get("key", "?").rsplit("/", 1)[-1] + " mandatory=" + str(x.get("mandatory")) + ": " + x.get("reason", "")[:140] for x in r)[:600] or "no reject")' "$UJ" "$kind")
   read -r uok un udesc <<<"$uv"
   why="--precheck rc=$urc, rejects $un: $udesc; --skip-rejects import rc=$usr, written: ${uwritten:-nothing}; stderr: $(tail -c 160 "$O/bad-$kind-precheck.err" | tr '\n' ' ')"
-  if [ "$kind" = badutf ] || [ "$kind" = leased ]; then
+  if [ "$kind" = badutf ] || [ "$kind" = leased ] || [ "$kind" = dupmem ]; then
     upl=0; "$B/rustkube" migrate import-snapshot "$snap" --data-dir "$W/bad-$kind-plain" -o json >"$O/bad-$kind-plain.json" 2>&1 || upl=$?
     uwritten+=$(find "$W/bad-$kind-plain" -mindepth 1 2>/dev/null | head -n 3 | tr '\n' ' ' || true)
     why+="; plain import rc=$upl"
@@ -699,9 +715,9 @@ service-cidr: 10.43.0.0/16
   kill "$RK_PID" 2>/dev/null || true; wait "$RK_PID" 2>/dev/null || true; RK_PID=
 fi
 if [ -z "$xawhy" ]; then
-  if "$B/rustkube" ctl snapshot save "$XO/../xa.rksnap" --data-dir "$XA" -o json >"$O/xa-save.json" 2>&1; then
+  if "$B/rustkube" ctl snapshot save "$W/xa.rksnap" --data-dir "$XA" -o json >"$O/xa-save.json" 2>&1; then
     XREV=$(python3 -I -c 'import json,sys; print(json.loads(sys.argv[1])["header"]["head_rev"])' "$(lastjson "$O/xa-save.json")" 2>/dev/null || echo "")
-    xrc=0; "$B/rustkube" migrate export-snapshot "$XO/../xa.rksnap" --fence-rev "$XREV" --out "$XO/k3s-rollback.db" --target-provider identity       --k3s-bootstrap-from "$PRE_SNAP" --skip-rejects -o json >"$O/xa-export.json" 2>"$O/xa-export.err" || xrc=$?
+    xrc=0; "$B/rustkube" migrate export-snapshot "$W/xa.rksnap" --fence-rev "$XREV" --out "$XO/k3s-rollback.db" --target-provider identity       --k3s-bootstrap-from "$PRE_SNAP" --skip-rejects -o json >"$O/xa-export.json" 2>"$O/xa-export.err" || xrc=$?
     xleft=$(find "$XO" -mindepth 1 2>/dev/null | head -n 5 | tr '
 ' ' ' || true)
     XJ=$(lastjson "$O/xa-export.json"); [ "$XJ" != "{}" ] || XJ=$(lastjson "$O/xa-export.err")
