@@ -515,22 +515,125 @@ impl ValidateCtx<'_> {
         );
     }
 
+    /// kube-openapi `numberValidator.Validate` (`validate/validator.go:139-204`):
+    /// the value's range check for the node's numeric type and format
+    /// (`IsValueValidAgainstRange`, `"Checked"`), then each bound, whose
+    /// own value is range-checked first (`"MultipleOf"`, `"Minimum
+    /// boundary"`, `"Maximum boundary"`) and compared either way.
     fn check_number(&mut self, sn: &SchemaNode, val: ValueRef<'_>) {
-        // Only explicit `minimum`/`maximum`/`multipleOf` bounds apply here.
-        // Upstream also range-checks the `int32` and `float` formats a numeric
-        // node keeps (kube-openapi `validate/validator.go:76-88,150-151`); that
-        // is a known, separately tracked parity gap (F-333 audit2 R2-07).
+        let range = self.number_range(sn);
+        if let Some((type_name, format)) = range {
+            if !fits_range(type_name, format, &go_number_string(val.raw())) {
+                self.push_range_error("Checked", type_name, format);
+            }
+        }
         let Some(idx) = sn.numeric_idx else {
             return;
         };
         let Some(&bounds) = self.schema.numeric_bounds.get(idx as usize) else {
             return;
         };
-        self.check_numeric_bounds(bounds, val);
+        self.check_numeric_bounds(bounds, val, range);
     }
 
-    fn check_numeric_bounds(&mut self, bounds: NumericBounds, val: ValueRef<'_>) {
+    /// The `(type, format)` kube-openapi's `numberValidator` range-checks
+    /// with (`validate/schema.go:220-256`), or `None` when it checks nothing.
+    /// Only a node with exactly one type has one: `integer` with format
+    /// `int32`, `int64` or none, `number` with `float`, `double` or none
+    /// (any other format is not passed on). A custom resource's
+    /// int-or-string node has the two types `[integer,string]`
+    /// (`validation.go:261-269`); `ToKubeOpenAPI`, which defaults are
+    /// validated with, keeps the declared type. Upstream keeps `int32`/
+    /// `int64` on integers and `float`/`double` on numbers when it strips
+    /// formats (`formats.go:110-114`), so the two agree on formats.
+    /// Persisted validation skips these admission-time range checks like
+    /// formats (F-333 audit2 R2-01): a stored value may predate them.
+    fn number_range(&self, sn: &SchemaNode) -> Option<(&'static str, &'static str)> {
+        if !self.formats || (!self.raw && sn.is_int_or_string()) {
+            return None;
+        }
+        match sn.schema_type? {
+            SchemaType::Integer => Some((
+                "integer",
+                match sn.format {
+                    Some(FormatKind::Int32) => "int32",
+                    Some(FormatKind::Int64) => "int64",
+                    _ => "",
+                },
+            )),
+            SchemaType::Number => Some((
+                "number",
+                match sn.format {
+                    Some(FormatKind::Float) => "float",
+                    Some(FormatKind::Double) => "double",
+                    _ => "",
+                },
+            )),
+            _ => None,
+        }
+    }
+
+    /// `IsValueValidAgainstRange`'s error (`validate/values.go:376-383`), a
+    /// plain error kube-openapi reports at the validator's root:
+    /// `kubeOpenAPIResultToFieldErrors` turns it into
+    /// `field.Invalid(fldPath, "", msg)` (`validation.go:236-237`), where
+    /// `fldPath` is nil for a custom resource (`customresource/validator.go:58`,
+    /// rendered `<nil>`), `status` for `/status` and the default's path for
+    /// a default.
+    #[cold]
+    #[inline(never)]
+    fn push_range_error(&mut self, prefix: &str, type_name: &str, format: &str) {
+        let msg = if format.is_empty() {
+            format!(
+                "{prefix} value must be of type {type_name} (default format) in {}",
+                self.msg_path()
+            )
+        } else {
+            format!(
+                "{prefix} value must be of type {type_name} with format {format} in {}",
+                self.msg_path()
+            )
+        };
+        if self.raw {
+            self.errs.push_with_value(
+                ValidationErrorKind::Invalid,
+                "",
+                rk_api_meta::validation::BadValue::Str(String::new()),
+                msg,
+            );
+        } else {
+            let root = if self.start_depth > 0 { "" } else { "<nil>" };
+            self.errs.push_parts(
+                ValidationErrorKind::Invalid,
+                root,
+                format!("Invalid value: \"\": {msg}"),
+            );
+        }
+    }
+
+    fn check_numeric_bounds(
+        &mut self,
+        bounds: NumericBounds,
+        val: ValueRef<'_>,
+        range: Option<(&'static str, &'static str)>,
+    ) {
         let raw = val.raw();
+        let bound_range = |ctx: &mut Self, prefix: &str, bound: f64| {
+            if let Some((type_name, format)) = range {
+                if !fits_range(type_name, format, &go_float_string(bound)) {
+                    ctx.push_range_error(prefix, type_name, format);
+                }
+            }
+        };
+        if let Some(m) = bounds.multiple_of {
+            bound_range(self, "MultipleOf", m);
+        }
+        if let Some(min) = bounds.minimum {
+            bound_range(self, "Minimum boundary", min);
+        }
+        if let Some(max) = bounds.maximum {
+            bound_range(self, "Maximum boundary", max);
+        }
         if let Some(min) = bounds.minimum {
             if let Some(ord) = cmp_node_to_f64(raw, min) {
                 let violated = if bounds.exclusive_minimum {
@@ -1317,6 +1420,44 @@ fn normalize_zero(f: f64) -> f64 {
     }
 }
 
+/// `IsValueValidAgainstRange`'s capacity check (`validate/values.go:329-375`)
+/// on the value's string form: `swag.ConvertInt32` / `ConvertInt64`
+/// (`strconv.ParseInt`) for integers, `ConvertFloat32`
+/// (`strconv.ParseFloat(s, 32)`, an error once the value rounds past
+/// float32) for `float`; `double` and other numbers are not checked.
+fn fits_range(type_name: &str, format: &str, rep: &str) -> bool {
+    match (type_name, format) {
+        ("integer", "int32") => rep.parse::<i32>().is_ok(),
+        ("integer", _) => rep.parse::<i64>().is_ok(),
+        ("number", "float") => rep.parse::<f32>().is_ok_and(f32::is_finite),
+        _ => true,
+    }
+}
+
+/// The string `IsValueValidAgainstRange` checks a decoded JSON number as:
+/// `swag.FormatInt64` for an int64, `swag.FormatFloat64`
+/// (`strconv.FormatFloat(v, 'f', -1, 64)`) for a float64, which is what Go
+/// decodes an integer past int64 into.
+fn go_number_string(node: DynNode) -> String {
+    match node {
+        DynNode::Int(v) => v.to_string(),
+        DynNode::Uint(v) => {
+            // Go holds an integer past int64 as float64.
+            #[allow(clippy::cast_precision_loss)]
+            let f = v as f64;
+            go_float_string(f)
+        }
+        DynNode::Float(v) => go_float_string(v),
+        _ => String::new(),
+    }
+}
+
+/// `strconv.FormatFloat(v, 'f', -1, 64)`: the shortest digits that round-trip,
+/// never an exponent (Rust's `Display` for `f64`).
+fn go_float_string(v: f64) -> String {
+    v.to_string()
+}
+
 fn format_numeric_node(node: DynNode) -> String {
     match node {
         DynNode::Int(v) => v.to_string(),
@@ -1846,14 +1987,19 @@ mod openapi_tests {
                         && !d.contains("double")),
             "{details:?}"
         );
-        assert_eq!(
-            check(r#"{"type": "integer", "format": "double"}"#, "2.5"),
-            type_invalid("", "float64")
-        );
-        assert_eq!(
-            check(r#"{"type": "integer", "format": "float64"}"#, "2.5"),
-            type_invalid("", "number")
-        );
+        // For an integer node kube-openapi runs the type validator
+        // and the independent int64 range check (validator.go:151).
+        // The latter cannot parse "2.5", even with a mismatched format.
+        for (format, bad_type) in [("double", "float64"), ("float64", "number")] {
+            let p = format!(r#"{{"type": "integer", "format": "{format}"}}"#);
+            let mut expected = type_invalid("", bad_type);
+            expected.push((
+                ValidationErrorKind::Invalid,
+                String::new(),
+                BadValue::Str(String::new()),
+            ));
+            assert_eq!(check(&p, "2.5"), expected, "{format}");
+        }
         // Nested: the path is relative to the value.
         let nested = r#"{"type": "object", "properties": {"d": {"type": "string", "format": "date"},
             "l": {"type": "array", "items": {"type": "string", "format": "uuid"}}}}"#;

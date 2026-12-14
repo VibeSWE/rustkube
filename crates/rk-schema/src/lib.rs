@@ -740,7 +740,7 @@ mod tests {
                         "required": ["reqField"],
                         "properties": {
                             "reqField": { "type": "string" },
-                            "bigInt": { "type": "integer", "format": "int32", "minimum": 0, "maximum": 9007199254740992 },
+                            "bigInt": { "type": "integer", "format": "int64", "minimum": 0, "maximum": 9007199254740992 },
                             "mult3": { "type": "number", "multipleOf": 3 },
                             "mult01": { "type": "number", "multipleOf": 0.1 },
                             "nullEnum": { "type": "string", "nullable": true, "enum": ["a", "b"] },
@@ -776,7 +776,9 @@ mod tests {
         )
         .expect("compile");
 
-        // 1. Numeric exactness: 9007199254740993 > 9007199254740992; -0.0 >= 0; 3000000000 passes int32; 1e300 fails integer.
+        // 1. Numeric exactness: 9007199254740993 > 9007199254740992; -0.0 >= 0; 3000000000 passes int64; 1e300 fails integer.
+        // `bigInt` is int64: as int32 its 2^53 maximum fails kube-openapi's range check on every value
+        // (F-333-R3-NUMRANGE; int32 values are covered by the formats::tests numrange tests).
         assert!(
             !schema
                 .validate(
