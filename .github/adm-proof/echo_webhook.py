@@ -6,7 +6,8 @@ The apiserver appends ?timeout=<n>s to the URL: the hook name is the path withou
 "<name>@<n>" holds the n-th validating review of that name instead (r5: pause a DELETE in its removal review).
 r7p: several "<name>@<n>" entries hold each listed review; every record logs oldObject label rk-seq ("oldSeq").
 r7: an entry "<name>!<n>" DENIES (403) the n-th validating review of that name; every record also logs the
-oldObject's metadata.finalizers ("oldFinalizers") so a case can see which stored object an admission review got."""
+oldObject's metadata.finalizers ("oldFinalizers") so a case can see which stored object an admission review got.
+r8b: an entry "<name>~<ms>" holds EVERY validating DELETE review of that name for <ms> milliseconds (endless contention)."""
 import json, os, ssl, sys, threading, time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -26,8 +27,13 @@ class H(BaseHTTPRequestHandler):
                "oldSeq": (((req.get("oldObject") or {}).get("metadata") or {}).get("labels") or {}).get("rk-seq")}
         hold = deny = False
         if slowp and self.path.split("?", 1)[0].strip("/") == "validating" and os.path.exists(slowp):
-            want, denyn = {}, {}   # want: name -> None (the first review while listed, as in r4) | {n, ...} (the n-th reviews; r7p: several)
+            want, denyn, every = {}, {}, {}   # want: name -> None (the first review while listed, as in r4) | {n, ...} (the n-th reviews; r7p: several)
             for e in open(slowp).read().split():
+                if "~" in e:
+                    n, _, k = e.partition("~")
+                    if k.isdigit():
+                        every[n] = int(k)
+                    continue
                 if "!" in e:
                     n, _, k = e.partition("!")
                     if k.isdigit():
@@ -45,10 +51,15 @@ class H(BaseHTTPRequestHandler):
                 if nm in want and ((want[nm] is None and nm not in held) or (want[nm] is not None and seen[nm] in want[nm] and (nm, seen[nm]) not in held)):
                     held.add(nm if want[nm] is None else (nm, seen[nm])); hold = True
                 deny = denyn.get(nm) == seen[nm]
-        rec["held"] = hold
+                hold_ms = every.get(nm) if req.get("operation") == "DELETE" else None
+        else:
+            hold_ms = None
+        rec["held"] = hold or bool(hold_ms)
         rec["denied"] = deny
         if hold:
             time.sleep(6)
+        elif hold_ms:
+            time.sleep(hold_ms / 1000.0)
         with open(logp, "a") as f:
             f.write(json.dumps(rec, sort_keys=True) + "\n")
         out = json.dumps({"apiVersion": "admission.k8s.io/v1", "kind": "AdmissionReview",

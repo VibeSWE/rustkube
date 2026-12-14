@@ -657,7 +657,7 @@ elif u.get("client-certificate"):
 if u.get("token"):
     hdr["Authorization"] = "Bearer " + u["token"]
 p = urllib.parse.urlparse(cl["server"])
-conn = http.client.HTTPSConnection(p.hostname, p.port or 443, context=ctx, timeout=30)
+conn = http.client.HTTPSConnection(p.hostname, p.port or 443, context=ctx, timeout=75)   # r8b: the 34 s named-DELETE default
 conn.request(meth, path, body=body.encode() if body else None, headers=hdr)
 r = conn.getresponse(); data = r.read()
 open(outp, "wb").write(data); print(r.status)
@@ -869,6 +869,68 @@ wait "$apid" || true; sleep 1; r=$(revs "$m" rk-r8-pend)
 val r7_02_pending_repeat_pinned_race "$(normst "$(cat "$R/r8-pend-A.code" 2>/dev/null || echo '?')" "$O/r8-pend-A.json") validating=$(echo "$r" | cut -d' ' -f1) mutating=$(echo "$r" | cut -d' ' -f2) pending-before=$([ "$dt2" != - ] && [ -n "$dt2" ] && echo yes || echo no)"
 k patch widget rk-r8-pend -n "$NS" --type=merge -p '{"metadata":{"finalizers":null}}' >/dev/null 2>&1 || true
 k delete widget rk-r8-dry -n "$NS" --wait=false >/dev/null 2>&1 || true
+
+# ---- r8b (coordinator 2026-12-14, audit2 R7-03): DELETE under endless contention ends with 504 Timeout at the deadline.
+#   Every validating DELETE review of the Widget is held 700 ms while a background loop relabels it (kubectl patch, ~5/s),
+#   so every attempt's precondition is stale. [RC16FB-02-A2-R7-03] r7_03_timeout_1s: ?timeout=1s; r7_03_named_default: no
+#   timeout (named DELETE default 34 s, upstream requestTimeoutUpperBound). HTTP code + normalized body + elapsed class
+#   must equal kind's.
+log "[r8b] R7-03 DELETE under endless contention: ?timeout=1s and the named-DELETE default"
+r83() { # <widget> <query> <value-name>
+  local w=$1 q=$2 vn=$3 t0 t1 code el cls n=0
+  plain_w "$w" | k apply -f - >/dev/null 2>>"$O/ops.err" || log "$w apply failed"
+  echo "$w~700" >>"$R/slow.txt"; rm -f "$R/$w.stop"
+  ( while [ ! -e "$R/$w.stop" ]; do n=$((n + 1)); k patch widget "$w" -n "$NS" --type=merge -p "{\"metadata\":{\"labels\":{\"rk-c\":\"$n\"}}}" >/dev/null 2>&1; sleep 0.05; done ) &
+  local ppid=$!; sleep 2; local m; m=$(mark)
+  t0=$(date +%s.%N)
+  code=$(rawreq DELETE "$WDP/$w$q" '{"kind":"DeleteOptions","apiVersion":"v1"}' "$O/r8b-$vn.json")
+  t1=$(date +%s.%N); touch "$R/$w.stop"; wait "$ppid" 2>/dev/null || true
+  el=$(python3 -I -c 'import sys; print(f"{float(sys.argv[2]) - float(sys.argv[1]):.1f}")' "$t0" "$t1")
+  cls=$(python3 -I -c 'import sys
+e = float(sys.argv[1]); print("under3s" if e < 3 else ("30to40s" if 30 <= e <= 40 else ("55to65s" if 55 <= e <= 65 else "other")))' "$el")
+  local nrev; nrev=$(python3 -I - "$WL" "$m" "$w" <<'PY'
+import json, sys
+recs = [json.loads(l) for l in open(sys.argv[1]).read().splitlines()[int(sys.argv[2]):] if l.strip()]
+print(sum(1 for r in recs if r["name"] == sys.argv[3] and r["operation"] == "DELETE" and r["hook"] == "validating"))
+PY
+)
+  echo "VAL ${vn}_info_elapsed ${el}s, validating DELETE reviews ${nrev}, after: $(getm "$WDP/$w" | cut -d' ' -f1 | sed 's/rv=[0-9]*/present/')" >>"$O/r8b-detail.txt"
+  val "$vn" "$(normst "$code" "$O/r8b-$vn.json") elapsed=$cls after=$(getm "$WDP/$w" | cut -d' ' -f1 | sed 's/rv=[0-9]*/present/')"
+  sed -i "/^$w~700\$/d" "$R/slow.txt"; k delete widget "$w" -n "$NS" --wait=false >/dev/null 2>&1 || true
+}
+r83 rk-r8b-to1 '?timeout=1s' r7_03_timeout_1s
+r83 rk-r8b-to34 '' r7_03_named_default
+# ---- r9 (coordinator 2026-12-14, audit2 on r8): request deadlines, values compared POS == kind (code + normalized body +
+#   elapsed class + what is left):
+#   r9_webhook_sleeps_past_timeout_delete: every validating DELETE review of a Widget held 3 s, DELETE ?timeout=2s -> 504,
+#     the Widget NOT deleted
+#   r9_deletecollection_budget: DELETE collection ?labelSelector&timeout=1s over 5 Widgets whose DELETE reviews are each held
+#     700 ms (the per-item work, not the LIST, takes the budget: the venue cannot slow a LIST) -> 504, Widgets left
+#   r9_eviction_timeout_1s: POST pods/<p>/eviction?timeout=1s with the Pod's DELETE review held 3 s -> a bounded response
+#   r9_bad_timeout_get / r9_bad_timeout_delete: ?timeout=x on a GET and a DELETE -> 400
+log "[r9] deadlines: webhook past ?timeout=2s, deletecollection budget, eviction ?timeout=1s, ?timeout=x"
+elc() { python3 -I -c 'import sys
+e = float(sys.argv[2]) - float(sys.argv[1]); print("under1s" if e < 1 else ("1to3s" if e < 3 else ("3to6s" if e < 6 else "6sup")))' "$1" "$2"; }
+r9req() { # <value-name> <METHOD> <path> <body> <after-path...>: val = normst + elapsed class + after state of each after-path
+  local vn=$1 meth=$2 path=$3 body=$4 t0 t1 code a=""; shift 4
+  t0=$(date +%s.%N); code=$(rawreq "$meth" "$path" "$body" "$O/r9-$vn.json"); t1=$(date +%s.%N)
+  for p in "$@"; do a+="$(getm "$p" | cut -d' ' -f1-2 | sed -E 's/rv=[0-9]*/present/; s/dt=[^ -][^ ]*/dt=set/'),"; done
+  val "$vn" "$(normst "$code" "$O/r9-$vn.json") elapsed=$(elc "$t0" "$t1") after=${a%,}"; }
+plain_w rk-r9-slow | k apply -f - >/dev/null 2>>"$O/ops.err" || log "rk-r9-slow apply failed"
+echo "rk-r9-slow~3000" >>"$R/slow.txt"
+r9req r9_webhook_sleeps_past_timeout_delete DELETE "$WDP/rk-r9-slow?timeout=2s" '{"kind":"DeleteOptions","apiVersion":"v1"}' "$WDP/rk-r9-slow"
+sleep 3; echo "VAL r9_slow_after_5s $(getm "$WDP/rk-r9-slow" | cut -d' ' -f1-2)" >>"$O/r8b-detail.txt"
+for i in 1 2 3 4 5; do printf 'apiVersion: rkadm.example.com/v1\nkind: Widget\nmetadata: {name: rk-r9-dc%s, namespace: %s, labels: {rk-r9dc: "1"}}\nspec: {k: v}\n' "$i" "$NS" | k apply -f - >/dev/null 2>>"$O/ops.err"; echo "rk-r9-dc$i~700" >>"$R/slow.txt"; done
+r9req r9_deletecollection_budget DELETE "$WDP?labelSelector=rk-r9dc%3D1&timeout=1s" '{"kind":"DeleteOptions","apiVersion":"v1"}' "$WDP/rk-r9-dc1" "$WDP/rk-r9-dc5"
+pod rk-r9-ev | k apply -f - >/dev/null 2>>"$O/ops.err" || log "rk-r9-ev apply failed"; echo "rk-r9-ev~3000" >>"$R/slow.txt"
+r9req r9_eviction_timeout_1s POST "/api/v1/namespaces/$NS/pods/rk-r9-ev/eviction?timeout=1s" "{\"apiVersion\":\"policy/v1\",\"kind\":\"Eviction\",\"metadata\":{\"name\":\"rk-r9-ev\",\"namespace\":\"$NS\"}}" "/api/v1/namespaces/$NS/pods/rk-r9-ev"
+plain_w rk-r9-get | k apply -f - >/dev/null 2>>"$O/ops.err" || log "rk-r9-get apply failed"
+r9req r9_bad_timeout_get GET "$WDP/rk-r9-get?timeout=x" '' "$WDP/rk-r9-get"
+r9req r9_bad_timeout_delete DELETE "$WDP/rk-r9-get?timeout=x" '{"kind":"DeleteOptions","apiVersion":"v1"}' "$WDP/rk-r9-get"
+sleep 4; sed -i -E '/^rk-r9-(slow|ev|dc[0-9])~[0-9]+$/d' "$R/slow.txt"
+k delete widget rk-r9-slow rk-r9-get rk-r9-dc1 rk-r9-dc2 rk-r9-dc3 rk-r9-dc4 rk-r9-dc5 -n "$NS" --wait=false >/dev/null 2>&1 || true
+k delete pod rk-r9-ev -n "$NS" --grace-period=0 --force --wait=false >/dev/null 2>&1 || true
+echo "CASE r7_03_detail_info INFO $(tr '\n' ' ' <"$O/r8b-detail.txt" 2>/dev/null | cut -c1-400)" | tee -a "$O/cases.txt"
 
 echo "CASE r7p_values_info INFO $(tr '\n' ' ' <"$O/values.txt" | cut -c1-900)" | tee -a "$O/cases.txt"
 k delete widget rk-r7p-cnt rk-r7p-seq -n "$NS" --wait=false >/dev/null 2>&1 || true

@@ -173,7 +173,10 @@ jobs:
           R7P = [("r6_03_rv_empty", "[RC16FB-02-A2-R6-03]"), ("r6_03_moved_rv", "[RC16FB-02-A2-R6-03]"),
                  ("r6_03_replaced_uid", "[RC16FB-02-A2-R6-03]"), ("r6_03_hold_conflict", "[RC16FB-02-A2-R6-03]"),
                  ("r6_01_reviews", "[RC16FB-02-A2-R6-01]"), ("r6_02_oldseq", "[RC16FB-02-A2-R6-02]"),
-                 ("r7_01_dryrun_pinned_race", "[RC16FB-02-A2-R7-01]"), ("r7_02_pending_repeat_pinned_race", "[RC16FB-02-A2-R7-02]")]
+                 ("r7_01_dryrun_pinned_race", "[RC16FB-02-A2-R7-01]"), ("r7_02_pending_repeat_pinned_race", "[RC16FB-02-A2-R7-02]"),
+                 ("r7_03_timeout_1s", "[RC16FB-02-A2-R7-03]"), ("r7_03_named_default", "[RC16FB-02-A2-R7-03]"),
+                 ("r9_webhook_sleeps_past_timeout_delete", "[parity]"), ("r9_deletecollection_budget", "[parity]"),
+                 ("r9_eviction_timeout_1s", "[parity]"), ("r9_bad_timeout_get", "[parity]"), ("r9_bad_timeout_delete", "[parity]")]
           print("\n| value (counted) | ledger id | pos == kind | neg == kind |\n|---|---|---|---|")
           per = {}
           for k, t in R7P:
