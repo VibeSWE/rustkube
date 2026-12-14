@@ -68,9 +68,11 @@
 //!
 //! # Persisted values
 //!
-//! Format checks are admission checks: a CRD's `default`s are checked only
-//! when a create or a schema change admits them, never when a stored CRD is
-//! compiled (cold load, refresh, an unchanged schema on update, migration),
+//! Format checks are admission checks: a CRD's `default`s are checked when
+//! an API create or update admits them (every version of an update, its
+//! unchanged ones too, as upstream's `ValidateDefaults`, F-320 audit2
+//! R5-3), never when a stored CRD is compiled (cold load, refresh,
+//! migration),
 //! and migration moves stored custom resources with
 //! `CompiledSchema::validate_persisted`, which skips them (F-333 audit2
 //! A2-01/A2-02). Rollback note: this release admits values rc16 refused,
