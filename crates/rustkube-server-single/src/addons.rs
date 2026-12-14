@@ -152,6 +152,18 @@ where
         }
     }
 
+    /// Whether an `rk-proxy` run is held (and so owns the table on stop).
+    pub(crate) fn has_proxy(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            self.proxy.is_some()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
     /// Attach the local speaker before the kubelet's first lease renewal.
     #[cfg(target_os = "linux")]
     pub(crate) fn track_lb_speaker(&self, lease: &rk_kubelet::lease::LeaseController) {
@@ -275,9 +287,7 @@ where
             }
         }
         #[cfg(target_os = "linux")]
-        // A real node runtime (`rustkube-rt`, or an opt-in CRI runtime) when
-        // the local agent is enabled.
-        if !config.disable_agent && config.enable_proxy && config.runtime != RuntimeMode::Fake {
+        if runs_proxy(config) {
             if let Err(e) = addons.start_proxy(config, loopback, cancel, deadline).await {
                 log::error(
                     "rk-proxy",
@@ -509,6 +519,91 @@ pub(crate) fn finish_proxy_run<B: NftBackend>(
         Err(e) => Err(err_server(format!(
             "remove rk-proxy nftables table on shutdown: {e}{run_err}"
         ))),
+    }
+}
+
+/// `true` when this server runs `rk-proxy`: the local agent is enabled
+/// with a real node runtime (`rustkube-rt`, or an opt-in CRI runtime) and
+/// the proxy is not disabled (`--no-proxy`, `--disable=proxy`).
+#[cfg(target_os = "linux")]
+#[must_use]
+pub(crate) fn runs_proxy(config: &ServerConfig) -> bool {
+    !config.disable_agent && config.enable_proxy && config.runtime != RuntimeMode::Fake
+}
+
+/// RC16FC-07-A2-1 / A2-3: retires the host's `inet rustkube_proxy` table
+/// a previous run from `data_dir` kept, when nothing will reconcile it
+/// ([`crate::proxy_owner::retire_persisted_owner_table`]: only with a
+/// persisted marker, under the table lock, only a table carrying exactly
+/// that marker).
+///
+/// # Errors
+/// [`ServerError`] when the lock is held by a running proxy, netlink
+/// cannot be opened, or the probe or delete fails.
+#[cfg(target_os = "linux")]
+pub(crate) fn retire_kept_proxy_table(
+    data_dir: &std::path::Path,
+) -> Result<crate::proxy_owner::Retired, ServerError> {
+    use rk_proxy::rk_proxy_nft::RUSTKUBE_TABLE;
+    crate::proxy_owner::retire_persisted_owner_table(data_dir, RUSTKUBE_TABLE, || {
+        let ownership = TableOwnership::acquire(RUSTKUBE_TABLE)?;
+        Ok((NetlinkNftBackend::open()?, ownership))
+    })
+}
+
+/// RC16FC-07-A2-1 / R3-4: a start that will not run `rk-proxy`
+/// ([`runs_proxy`]) cannot reconcile the table a previous run from this data
+/// dir kept, so it retires it ([`retire_kept_proxy_table`]) before serving
+/// anything: healthy or degraded, before any node workload starts.
+///
+/// # Errors
+/// [`ServerError`] when the table could not be retired; the start fails
+/// closed.
+pub(crate) fn retire_disabled_proxy_table(config: &ServerConfig) -> Result<(), ServerError> {
+    #[cfg(target_os = "linux")]
+    if !runs_proxy(config) {
+        return retire_logged(&config.data_dir, "proxy_disabled");
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = config;
+    Ok(())
+}
+
+/// RC16FC-07-R3-4: a stop that takes the pods down
+/// ([`ProxyTableOnStop::Remove`]) while no `rk-proxy` run is held (a degraded
+/// boot whose bringup never started it, or a start without the proxy) retires
+/// a table a previous run from `data_dir` kept; idempotent.
+///
+/// # Errors
+/// [`ServerError`] when the table could not be retired.
+pub(crate) fn retire_after_terminal_stop(data_dir: &std::path::Path) -> Result<(), ServerError> {
+    #[cfg(target_os = "linux")]
+    {
+        retire_logged(data_dir, "runtime_stopped")
+    }
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = data_dir;
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn retire_logged(data_dir: &std::path::Path, reason: &str) -> Result<(), ServerError> {
+    match retire_kept_proxy_table(data_dir) {
+        Ok(crate::proxy_owner::Retired::Deleted) => {
+            log::info("rk-proxy", "retired_kept_table", format!("reason={reason}"));
+            Ok(())
+        }
+        Ok(_) => Ok(()),
+        Err(e) => {
+            log::error(
+                "rk-proxy",
+                "retire_failed",
+                format!("reason={reason} error={}", log::quote_value(&e.to_string())),
+            );
+            Err(e)
+        }
     }
 }
 
