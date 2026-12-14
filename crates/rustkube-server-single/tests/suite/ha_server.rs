@@ -33,6 +33,7 @@ use tempfile::TempDir;
 use tokio::net::TcpStream;
 
 mod ha_coredns;
+mod ha_pod_cidr;
 mod ha_seed;
 
 const BIN: &str = env!("CARGO_BIN_EXE_rustkube-server-single");

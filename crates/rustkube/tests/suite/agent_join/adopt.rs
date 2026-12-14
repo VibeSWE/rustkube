@@ -7,6 +7,11 @@
 //! name and a CSR body forging the binding are denied, fresh names keep
 //! working, and the agent's kubelet adopts the imported Node keeping its
 //! `k3s://` providerID, labels, annotations, taints and podCIDR.
+//!
+//! F-326 D2: imported Nodes carrying `spec.podCIDRs` alone (single and
+//! dual stack, an IPv6-first list, and one with disagreeing fields) survive
+//! a durable control-plane restart untouched, new Nodes get only blocks no
+//! imported Node names, and a worker adopts a list-only dual-stack Node.
 
 use rk_api_core::{Event, Taint};
 use rk_authn::EXTRA_BOOTSTRAP_NODE_NAME;
@@ -262,6 +267,150 @@ async fn node_bound_token_adopts_an_imported_node_keeping_labels_taints_and_pod_
     let bound = bootstrap_client(&url, &ca, BOUND_TOKEN);
     let err = denial(&bound, IMPORTED).await;
     assert!(err.contains(REASON_NODE_IDENTITY_CLAIMED), "{err}");
+
+    assert!(agent.shutdown().await.is_none(), "agent must exit cleanly");
+    server.shutdown().await.unwrap();
+}
+
+/// An imported Node (kept by `migrate import`) with these pod CIDR fields.
+fn list_node(name: &str, scalar: &str, list: &[&str]) -> Kube<Node> {
+    let mut n = Node::default();
+    n.metadata.name = name.to_owned();
+    n.spec.provider_id = format!("k3s://{name}");
+    n.spec.pod_cidr = scalar.to_owned();
+    n.spec.pod_cidrs = list.iter().map(|c| (*c).to_owned()).collect();
+    Kube::new(n)
+}
+
+async fn pod_cidrs(admin: &RemoteClient, name: &str) -> (String, Vec<String>) {
+    let n: Kube<Node> = get(admin, None, name).await.unwrap();
+    (n.0.spec.pod_cidr.clone(), n.0.spec.pod_cidrs.clone())
+}
+
+/// Creates a Node naming no range and waits for its assigned block.
+async fn assigned_block(admin: &RemoteClient, name: &str) -> String {
+    admin
+        .create_typed(&ctx(), &list_node(name, "", &[]), &CreateOptions::default())
+        .await
+        .unwrap();
+    eventually("pod CIDR assigned", WAIT, || async {
+        let (scalar, list) = pod_cidrs(admin, name).await;
+        (!scalar.is_empty()).then(|| {
+            assert_eq!(list, vec![scalar.clone()], "{name}");
+            scalar
+        })
+    })
+    .await
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+#[allow(clippy::too_many_lines)]
+async fn list_only_imported_nodes_survive_a_restart_and_a_worker_adopts_one() {
+    const DUAL: &str = "node-dual";
+    let dir = test_dir("adopt-list-only");
+    let mut config = join_config(
+        &dir,
+        vec![TOKEN.to_owned(), format!("{BOUND_TOKEN} node={DUAL}")],
+    );
+    config.storage = rustkube_server_single::StorageMode::Durable;
+    let server = Box::pin(SingleNodeServer::start(config.clone()))
+        .await
+        .unwrap();
+    let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+    // The server's own Node holds the first block.
+    let cp = eventually("cp pod CIDR", WAIT, || async {
+        let c = pod_cidrs(&admin, "cp").await;
+        (!c.0.is_empty()).then_some(c)
+    })
+    .await;
+    assert_eq!(cp.0, "10.244.0.0/24");
+    let imported = [
+        list_node("node-single", "", &["10.244.1.0/24"]),
+        list_node(DUAL, "", &["10.244.2.0/24", "fd00:2::/64"]),
+        // The K3s shape: both fields set and agreeing.
+        list_node(
+            "node-k3s",
+            "10.244.3.0/24",
+            &["10.244.3.0/24", "fd00:3::/64"],
+        ),
+        list_node("node-v6first", "", &["fd00:4::/64", "10.244.4.0/24"]),
+        list_node("node-bad", "10.244.5.0/24", &["10.244.6.0/24"]),
+    ];
+    for n in &imported {
+        admin
+            .create_typed(&ctx(), n, &CreateOptions::default())
+            .await
+            .unwrap();
+    }
+    server.shutdown().await.unwrap();
+
+    // A durable restart: the node controller's initial pass seeds from the
+    // imported Nodes (it used to rewrite the lists and abort startup).
+    let server = Box::pin(SingleNodeServer::start(config)).await.unwrap();
+    let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
+    let url = server.server_url().to_owned();
+    let ca = dir.join("ca.crt");
+    std::fs::write(&ca, server.pki().ca_cert_pem()).unwrap();
+    assert_eq!(pod_cidrs(&admin, "cp").await, cp);
+    // New Nodes skip every block an imported Node names (its primary, a
+    // secondary IPv4 entry, both ranges of the inconsistent one), one each.
+    assert_eq!(
+        assigned_block(&admin, "node-fresh-1").await,
+        "10.244.7.0/24"
+    );
+    assert_eq!(
+        assigned_block(&admin, "node-fresh-2").await,
+        "10.244.8.0/24"
+    );
+    for n in &imported {
+        assert_eq!(
+            pod_cidrs(&admin, &n.0.metadata.name).await,
+            (n.0.spec.pod_cidr.clone(), n.0.spec.pod_cidrs.clone()),
+            "{}",
+            n.0.metadata.name
+        );
+    }
+    eventually("PodCIDRInconsistent event", WAIT, || async {
+        let evs = admin
+            .list_typed::<Kube<Event>>(
+                &ctx(),
+                NamespaceScope::Namespaced(NS.to_owned()),
+                &ListOptions::default(),
+            )
+            .await
+            .ok()?;
+        evs.items
+            .iter()
+            .any(|e| {
+                e.0.reason == "PodCIDRInconsistent"
+                    && e.0.involved_object.name == "node-bad"
+                    && e.0.message.contains("10.244.5.0/24")
+                    && e.0.message.contains("10.244.6.0/24")
+            })
+            .then_some(())
+    })
+    .await;
+
+    // A worker adopts the list-only dual-stack Node with its bound token
+    // (its configured pod CIDR is the stored primary, podCIDRs[0]).
+    let mut cfg = agent_config(&url, &ca, DUAL, &dir, "10.244.2.0/24", 0.7);
+    cfg.bootstrap = BootstrapSource::Token {
+        server: url.clone(),
+        ca_cert: ca.clone(),
+        token: Zeroizing::new(BOUND_TOKEN.to_owned()),
+    };
+    let agent = Box::pin(start_agent(cfg)).await.unwrap();
+    let n = eventually("list-only node Ready", WAIT, || node_ready(&admin, DUAL)).await;
+    assert_eq!(n.spec.provider_id, format!("k3s://{DUAL}"));
+    assert_eq!(n.spec.pod_cidr, "");
+    assert_eq!(
+        n.spec.pod_cidrs,
+        vec!["10.244.2.0/24".to_owned(), "fd00:2::/64".to_owned()]
+    );
+    assert_eq!(
+        assigned_block(&admin, "node-fresh-3").await,
+        "10.244.9.0/24"
+    );
 
     assert!(agent.shutdown().await.is_none(), "agent must exit cleanly");
     server.shutdown().await.unwrap();
