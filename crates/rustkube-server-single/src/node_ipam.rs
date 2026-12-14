@@ -913,6 +913,60 @@ pub async fn post_node_event<C: RkClient>(
     }
 }
 
+// ---- DO-NOT-LAND negative-control shims: the r7 test API over r6
+// behaviour (no monotone snapshot, every failed write released, reports
+// from the allocation resync). ----
+#[cfg(test)]
+#[allow(dead_code)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WriteOutcome {
+    Committed,
+    Rejected,
+    Uncertain,
+}
+
+#[cfg(test)]
+impl WriteOutcome {
+    pub fn of<T>(res: &Result<T, ClientError>) -> Self {
+        if res.is_ok() {
+            Self::Committed
+        } else {
+            Self::Rejected
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(dead_code)]
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SnapshotError {
+    Regressed { applied: u64, got: u64 },
+    Unparsable(String),
+}
+
+#[cfg(test)]
+impl NodeCidrAllocator {
+    fn apply_snapshot(&mut self, nodes: &[Node], _rv: &str) -> Result<(), SnapshotError> {
+        self.resync(nodes.iter());
+        Ok(())
+    }
+    fn allocate_for(&mut self, node: &str, _target_rv: Option<&str>) -> Option<String> {
+        self.allocate(node)
+    }
+    fn record_outcome(&mut self, node: &str, outcome: WriteOutcome) {
+        if outcome != WriteOutcome::Committed {
+            self.release_pending(node);
+        }
+    }
+    pub fn report_snapshot(&mut self, nodes: &[&Node]) {
+        self.resync(nodes.iter().copied());
+    }
+}
+
+#[cfg(test)]
+#[path = "node_ipam_gate_client.rs"]
+pub(crate) mod gate_client;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -985,9 +1039,207 @@ mod tests {
     fn node(name: &str, scalar: &str, list: &[&str]) -> Node {
         let mut n = Node::default();
         n.metadata.name = name.to_owned();
+        n.metadata.uid = format!("uid-{name}");
+        n.metadata.resource_version = "1".to_owned();
         n.spec.pod_cidr = scalar.to_owned();
         n.spec.pod_cidrs = list.iter().map(|c| (*c).to_owned()).collect();
         n
+    }
+
+    fn snap(a: &mut NodeCidrAllocator, nodes: &[Node], rv: &str) {
+        a.apply_snapshot(nodes, rv)
+            .unwrap_or_else(|e| panic!("snapshot {rv}: {e:?}"));
+    }
+
+    fn with_rv(mut n: Node, rv: &str) -> Node {
+        n.metadata.resource_version = rv.to_owned();
+        n
+    }
+
+    #[test]
+    fn a_snapshot_older_than_the_applied_one_is_never_applied() {
+        // F-326 D8: a lagging LIST (an older replica, a paused request)
+        // never replaces newer occupancy.
+        let mut a = alloc("10.244.0.0/16", 24);
+        snap(&mut a, &[node("w1", "", &["10.244.0.0/24"])], "7");
+        assert_eq!(
+            a.apply_snapshot(&[], "6"),
+            Err(SnapshotError::Regressed { applied: 7, got: 6 })
+        );
+        assert_eq!(a.assigned("w1"), Some("10.244.0.0/24"), "unchanged");
+        assert_eq!(a.allocate("n").as_deref(), Some("10.244.1.0/24"));
+        assert!(matches!(
+            a.apply_snapshot(&[], ""),
+            Err(SnapshotError::Unparsable(_))
+        ));
+        // The same revision again is fine (nothing changed in between).
+        snap(&mut a, &[node("w1", "", &["10.244.0.0/24"])], "7");
+    }
+
+    #[test]
+    fn only_a_definite_rejection_frees_an_outstanding_block() {
+        // F-326 D9: an ambiguous write (504) keeps its block through a
+        // snapshot that does not show it yet; its late commit then never
+        // collides with a later allocation.
+        let mut a = alloc("10.244.0.0/16", 24);
+        snap(&mut a, &[node("a", "", &[]), node("b", "", &[])], "10");
+        assert_eq!(
+            a.allocate_for("a", Some("1")).as_deref(),
+            Some("10.244.0.0/24")
+        );
+        a.record_outcome("a", WriteOutcome::Uncertain);
+        snap(&mut a, &[node("a", "", &[]), node("b", "", &[])], "11");
+        assert_eq!(a.assigned("a"), Some("10.244.0.0/24"), "held: may commit");
+        assert_eq!(
+            a.allocate_for("b", Some("1")).as_deref(),
+            Some("10.244.1.0/24")
+        );
+        a.record_outcome("b", WriteOutcome::Committed);
+        // The late commit of a's write, and b's.
+        let both = [
+            with_rv(node("a", "", &["10.244.0.0/24"]), "12"),
+            with_rv(node("b", "", &["10.244.1.0/24"]), "13"),
+        ];
+        snap(&mut a, &both, "13");
+        a.report_snapshot(&both.iter().collect::<Vec<_>>());
+        assert!(a.take_reports().is_empty(), "disjoint");
+
+        // A definite refusal frees the block at once (capacity on a
+        // one-block pool).
+        let mut one = alloc("10.244.0.0/24", 24);
+        snap(&mut one, &[node("c", "", &[]), node("d", "", &[])], "1");
+        assert_eq!(
+            one.allocate_for("c", Some("1")).as_deref(),
+            Some("10.244.0.0/24")
+        );
+        one.record_outcome("c", WriteOutcome::Rejected);
+        assert_eq!(
+            one.allocate_for("d", Some("1")).as_deref(),
+            Some("10.244.0.0/24")
+        );
+        one.record_outcome("d", WriteOutcome::Uncertain);
+        assert_eq!(one.allocate_for("c", Some("1")), None, "d's block held");
+        // d changed without naming a range: its write can no longer
+        // commit (compare-and-swap on resourceVersion 1), so it is freed.
+        snap(
+            &mut one,
+            &[node("c", "", &[]), with_rv(node("d", "", &[]), "2")],
+            "2",
+        );
+        assert_eq!(one.assigned("d"), None);
+        assert_eq!(
+            one.allocate_for("c", Some("1")).as_deref(),
+            Some("10.244.0.0/24")
+        );
+        // A deleted target frees it too.
+        one.record_outcome("c", WriteOutcome::Uncertain);
+        snap(&mut one, &[], "3");
+        assert_eq!(one.assigned("c"), None);
+
+        // The server's own claim (no precondition) stays held until its
+        // Node names a range, whatever happens to other writes.
+        assert_eq!(
+            one.allocate_for("cp", None).as_deref(),
+            Some("10.244.0.0/24")
+        );
+        one.record_outcome("cp", WriteOutcome::Rejected);
+        snap(&mut one, &[], "4");
+        assert_eq!(one.assigned("cp"), Some("10.244.0.0/24"));
+        snap(&mut one, &[node("cp", "", &[])], "5");
+        assert_eq!(one.assigned("cp"), Some("10.244.0.0/24"));
+        snap(&mut one, &[node("cp", "", &["10.244.0.0/24"])], "6");
+        assert_eq!(one.assigned("cp"), Some("10.244.0.0/24"), "recorded");
+    }
+
+    #[test]
+    fn write_outcomes_split_definite_refusals_from_ambiguous_results() {
+        let status = |code: i32| {
+            Err::<(), _>(ClientError::from_status(rk_api_meta::Status::failure(
+                code, "Reason", "x",
+            )))
+        };
+        assert_eq!(
+            WriteOutcome::of(&Ok::<(), ClientError>(())),
+            WriteOutcome::Committed
+        );
+        for code in [400, 403, 404, 409, 422] {
+            assert_eq!(
+                WriteOutcome::of(&status(code)),
+                WriteOutcome::Rejected,
+                "{code}"
+            );
+        }
+        for code in [408, 500, 503, 504] {
+            assert_eq!(
+                WriteOutcome::of(&status(code)),
+                WriteOutcome::Uncertain,
+                "{code}"
+            );
+        }
+        for e in [
+            ClientError::timeout("t"),
+            ClientError::transport("reset"),
+            ClientError::codec("bad body"),
+        ] {
+            assert_eq!(WriteOutcome::of(&Err::<(), _>(e)), WriteOutcome::Uncertain);
+        }
+    }
+
+    #[test]
+    fn snapshot_reports_name_the_ranges_and_repeat_only_on_change() {
+        // F-326 B2.
+        let mut a = alloc("10.244.0.0/16", 24);
+        let nodes = [
+            node("a", "", &["10.244.1.0/24"]),
+            node("b", "", &["10.244.9.0/24", "10.244.1.128/25"]),
+            node("bad", "10.244.5.0/24", &["10.244.6.0/24"]),
+        ];
+        let refs: Vec<&Node> = nodes.iter().collect();
+        a.report_snapshot(&refs);
+        let first = a.take_reports();
+        let msg = |node: &str, reason: &str| {
+            first
+                .iter()
+                .find(|r| r.node == node && r.reason == reason)
+                .unwrap_or_else(|| panic!("{node} {reason}: {first:?}"))
+                .message
+                .clone()
+        };
+        let ma = msg("a", REASON_POD_CIDR_OVERLAP);
+        assert!(
+            ma.contains("10.244.1.0/24 with 10.244.1.128/25 of node b"),
+            "{ma}"
+        );
+        let mb = msg("b", REASON_POD_CIDR_OVERLAP);
+        assert!(
+            mb.contains("10.244.1.128/25 with 10.244.1.0/24 of node a"),
+            "{mb}"
+        );
+        assert!(!mb.contains("10.244.9.0/24"), "{mb}");
+        assert!(msg("bad", REASON_POD_CIDR_INCONSISTENT).contains("10.244.6.0/24"));
+        assert_eq!(first.len(), 3, "{first:?}");
+        // An unchanged snapshot reports nothing new.
+        a.report_snapshot(&refs);
+        assert!(a.take_reports().is_empty());
+        // A resolved problem is cleared, and reported again if it returns.
+        let fixed = [
+            nodes[0].clone(),
+            node("bad", "10.244.6.0/24", &["10.244.6.0/24"]),
+        ];
+        a.report_snapshot(&fixed.iter().collect::<Vec<_>>());
+        assert!(a.take_reports().is_empty());
+        a.report_snapshot(&refs);
+        assert_eq!(a.take_reports().len(), 3);
+        // A new incarnation (re-registered Node) is reported again.
+        let mut again = nodes.clone();
+        again[2].metadata.uid = "uid-bad-2".to_owned();
+        a.report_snapshot(&again.iter().collect::<Vec<_>>());
+        let r = a.take_reports();
+        assert_eq!(r.len(), 1, "{r:?}");
+        assert_eq!(
+            (r[0].node.as_str(), r[0].reason),
+            ("bad", REASON_POD_CIDR_INCONSISTENT)
+        );
     }
 
     #[test]

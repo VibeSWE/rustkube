@@ -650,6 +650,22 @@ pub async fn clear_ready_node_not_ready_taint<C: RkClient>(
     false
 }
 
+/// DO-NOT-LAND negative-control shim: r6 marks nothing.
+#[cfg(test)]
+pub const REASON_KUBELET_WITHHELD: &str = "KubeletWithheld";
+
+/// DO-NOT-LAND negative-control shim: r6 marks nothing.
+#[cfg(test)]
+#[allow(clippy::unused_async)]
+pub async fn mark_node_kubelet_withheld<C: RkClient>(
+    _client: &C,
+    _ctx: &RequestContext,
+    _node_name: &str,
+    _why: &str,
+) -> Result<bool, rk_client_api::ClientError> {
+    Ok(true)
+}
+
 fn unix_now() -> i64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -3802,7 +3818,16 @@ mod imported_pod_cidr_tests {
         (c.to_owned(), vec![c.to_owned()])
     }
 
-    async fn reconcile(api: &FakeApiServer, ipam: &SharedIpam, name: &str, join: bool) -> bool {
+    /// The informer's report pass over the fake's current Nodes.
+    fn report(api: &FakeApiServer, ipam: &SharedIpam) -> Vec<crate::node_ipam::IpamReport> {
+        let nodes = api.list::<Node>();
+        ipam.with(|a| {
+            a.report_snapshot(&nodes.iter().collect::<Vec<_>>());
+            a.take_reports()
+        })
+    }
+
+    async fn reconcile<C: RkClient>(api: &C, ipam: &SharedIpam, name: &str, join: bool) -> bool {
         let ctx = RequestContext::new(node_controller_identity());
         Box::pin(reconcile_node_spec(
             api,
@@ -4003,6 +4028,151 @@ mod imported_pod_cidr_tests {
         );
         ctl.shutdown();
         within("controller stop after restart", task).await.unwrap();
+    }
+
+    /// F-326 D9: a write answered `504` may still commit, so its block
+    /// stays held through a snapshot that does not show it yet; when it
+    /// commits late (same Lease, same allocator) no other Node holds that
+    /// block. A definite refusal frees capacity at once.
+    #[tokio::test]
+    async fn an_ambiguous_write_keeps_its_block_until_it_is_settled() {
+        use crate::node_ipam::gate_client::GateClient;
+        let api = FakeApiServer::new(Arc::new(SystemClock));
+        api.create(&node("a", 1, "", &[])).unwrap();
+        api.create(&node("b", 2, "", &[])).unwrap();
+        let client = GateClient::new(api.clone());
+        let ipam = SharedIpam::new(policy());
+        client.lose_next_update();
+        assert!(!reconcile(&client, &ipam, "a", true).await, "504");
+        assert_eq!(
+            spec_of(&api, "a"),
+            (String::new(), Vec::new()),
+            "not applied yet"
+        );
+        // b's allocation LISTs a without a range: a's block stays held.
+        assert!(reconcile(&client, &ipam, "b", true).await);
+        assert_eq!(spec_of(&api, "b"), block("10.244.1.0/24"));
+        // a's write commits late (its resourceVersion is unchanged).
+        let late = client.apply_lost().await;
+        assert!(late.iter().all(Result::is_ok), "{late:?}");
+        assert_eq!(spec_of(&api, "a"), block("10.244.0.0/24"));
+        assert!(report(&api, &ipam).is_empty(), "disjoint");
+        // A retry of a after the late commit changes nothing.
+        assert!(reconcile(&client, &ipam, "a", true).await);
+        assert_eq!(spec_of(&api, "a"), block("10.244.0.0/24"));
+
+        // A definite refusal (422) on a one-block pool frees it for b.
+        let api = FakeApiServer::new(Arc::new(SystemClock));
+        api.create(&node("a", 1, "", &[])).unwrap();
+        api.create(&node("b", 2, "", &[])).unwrap();
+        let one =
+            SharedIpam::new(NodeCidrPolicy::new("10.244.0.0/24".parse().unwrap(), 24).unwrap());
+        api.inject_fault(
+            FakeVerb::Update,
+            "nodes",
+            ClientError::from(Status::failure(422, reason::INVALID, "refused")),
+        );
+        assert!(!reconcile(&api, &one, "a", true).await, "422");
+        assert!(reconcile(&api, &one, "b", true).await);
+        assert_eq!(spec_of(&api, "b"), block("10.244.0.0/24"));
+        assert_eq!(spec_of(&api, "a"), (String::new(), Vec::new()));
+    }
+
+    /// F-326 D10: a withheld local kubelet leaves its Node as upstream
+    /// leaves a non-reporting kubelet's: `Ready=Unknown` (`KubeletWithheld`)
+    /// plus `unreachable:NoSchedule`; an admin cordon and other taints are
+    /// kept; a repeat writes nothing; both health owners agree with it, and
+    /// the kubelet's `Ready=True` clears it.
+    #[tokio::test]
+    async fn a_withheld_kubelet_marks_its_node_like_a_non_reporting_one() {
+        let api = FakeApiServer::new(Arc::new(SystemClock));
+        let mut cp = node("cp", 1, "10.244.0.0/24", &["10.244.0.0/24"]);
+        cp.spec.unschedulable = true;
+        cp.spec.taints = vec![Taint {
+            key: "example.com/team".to_owned(),
+            value: "red".to_owned(),
+            effect: NO_SCHEDULE.to_owned(),
+            time_added: None,
+        }];
+        cp.status.conditions = vec![rk_api_core::NodeCondition {
+            type_: "Ready".to_owned(),
+            status: "True".to_owned(),
+            ..rk_api_core::NodeCondition::default()
+        }];
+        api.create(&cp).unwrap();
+        let ctx = RequestContext::new(node_controller_identity());
+        assert!(
+            mark_node_kubelet_withheld(&api, &ctx, "cp", "inconsistent pod CIDRs")
+                .await
+                .unwrap()
+        );
+        let got = api.get::<Node>("", "cp").unwrap();
+        let ready = got
+            .status
+            .conditions
+            .iter()
+            .find(|c| c.type_ == "Ready")
+            .unwrap();
+        assert_eq!(
+            (
+                ready.status.as_str(),
+                ready.reason.as_str(),
+                ready.message.as_str()
+            ),
+            ("Unknown", REASON_KUBELET_WITHHELD, "inconsistent pod CIDRs")
+        );
+        assert!(got.spec.unschedulable, "the admin cordon is kept");
+        let taints: Vec<(&str, &str)> = got
+            .spec
+            .taints
+            .iter()
+            .map(|t| (t.key.as_str(), t.effect.as_str()))
+            .collect();
+        assert_eq!(
+            taints,
+            [
+                ("example.com/team", NO_SCHEDULE),
+                (TAINT_UNREACHABLE, NO_SCHEDULE)
+            ]
+        );
+        let writes = |api: &FakeApiServer| {
+            api.count(FakeVerb::Update, "nodes") + api.count(FakeVerb::UpdateStatus, "nodes")
+        };
+        let before = writes(&api);
+        assert!(
+            mark_node_kubelet_withheld(&api, &ctx, "cp", "inconsistent pod CIDRs")
+                .await
+                .unwrap()
+        );
+        assert_eq!(writes(&api), before, "idempotent");
+        assert!(
+            !mark_node_kubelet_withheld(&api, &ctx, "absent", "x")
+                .await
+                .unwrap()
+        );
+        // Both health owners keep the unreachable taints of Ready=Unknown.
+        let mut server_view = got.clone();
+        let _changed = sync_server_condition_taints(&mut server_view, true, true);
+        assert!(has_no_schedule(&server_view, TAINT_UNREACHABLE));
+        assert_eq!(
+            desired_no_schedule(&got),
+            vec![TAINT_UNREACHABLE, TAINT_UNSCHEDULABLE]
+        );
+        assert_eq!(desired_no_execute(&got), Some(TAINT_UNREACHABLE));
+        // The kubelet runs again and reports Ready=True: the owners clear it.
+        let mut back = got;
+        if let Some(c) = back
+            .status
+            .conditions
+            .iter_mut()
+            .find(|c| c.type_ == "Ready")
+        {
+            c.status = "True".to_owned();
+            c.reason = "KubeletReady".to_owned();
+        }
+        assert!(sync_server_condition_taints(&mut back, true, true));
+        assert!(!has_no_schedule(&back, TAINT_UNREACHABLE));
+        assert!(back.spec.unschedulable, "the cordon outlives the repair");
     }
 
     #[test]

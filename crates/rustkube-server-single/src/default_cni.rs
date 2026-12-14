@@ -1063,4 +1063,33 @@ mod tests {
             "{detail}"
         );
     }
+
+    /// F-326 D11: a failed step names itself and the path (the server
+    /// withholds the local kubelet on it, `env.cni-default-config-unwritable`,
+    /// instead of failing startup); here an owned path that is not a file.
+    #[test]
+    fn a_failed_step_names_itself_and_its_path() {
+        for (backend, step) in [
+            (PodNetworkBackend::HostGw, "read default CNI config"),
+            (
+                PodNetworkBackend::Vxlan,
+                "read before removing default CNI config",
+            ),
+        ] {
+            let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+            let mut cfg = cfg_with(tmp.path(), &REQUIRED_PLUGINS);
+            cfg.pod_overlay.backend = backend;
+            let path = conf_dir(&cfg.data_dir).join(FILE_NAME);
+            std::fs::create_dir_all(&path).unwrap_or_else(|e| panic!("mkdir: {e}"));
+            let Err(e) = effective(&cfg, Some("10.244.0.0/24")) else {
+                panic!("{backend:?}: a directory in place of the config must fail");
+            };
+            assert_eq!(e.code(), ErrorCode::CniDefaultConfigUnwritable, "{e}");
+            let text = e.to_string();
+            assert!(
+                text.contains(step) && text.contains(&path.display().to_string()),
+                "{backend:?}: {text}"
+            );
+        }
+    }
 }

@@ -108,7 +108,7 @@ fn desired_routes_skip_self_and_flag_unroutable_peers() {
         peer("noip", "10.244.4.0/24", None),
         peer("dup", "10.244.5.0/24", Some("192.0.2.10")),
         peer("v6", "fd00::/64", Some("192.0.2.13")),
-        peer("overlap", "10.244.0.0/16", Some("192.0.2.14")),
+        peer("overlap", "10.244.0.0/24", Some("192.0.2.14")),
     ];
     let (want, problems) = desired_routes("me", own, Some(policy()), &peers, &host());
     assert_eq!(
@@ -552,6 +552,10 @@ fn policy() -> NodeCidrPolicy {
 
 #[test]
 fn only_node_blocks_of_the_cluster_network_with_one_owner_are_routed() {
+    // F-326 D12: a route destination is exactly one node block of the
+    // policy, and ownership counts EVERY range a Node names: a supernet
+    // (here the default route and the whole cluster range) makes every
+    // block it covers ambiguous, so nothing it covers is routed.
     let peers = [
         peer("a", "10.244.1.0/24", Some("192.0.2.11")),
         peer("outside", "198.51.100.0/24", Some("192.0.2.12")),
@@ -561,6 +565,34 @@ fn only_node_blocks_of_the_cluster_network_with_one_owner_are_routed() {
         peer("dup2", "10.244.7.0/24", Some("192.0.2.16")),
     ];
     let (want, problems) = desired_routes("", None, Some(policy()), &peers, &host());
+    assert!(want.is_empty(), "{want:?}");
+    let flagged: BTreeMap<&str, &str> = problems
+        .iter()
+        .map(|(p, m)| (p.as_str(), m.as_str()))
+        .collect();
+    assert_eq!(
+        flagged.keys().copied().collect::<Vec<_>>(),
+        ["a", "default", "dup1", "dup2", "outside", "wide"]
+    );
+    assert!(
+        flagged["a"].contains("overlaps peer node default's range 0.0.0.0/0"),
+        "{}",
+        flagged["a"]
+    );
+    assert!(flagged["outside"].contains("outside the cluster pod network 10.244.0.0/16"));
+    assert!(flagged["default"].contains("outside the cluster pod network"));
+    assert!(flagged["wide"].contains("not one /24 node block"));
+    assert!(flagged["dup1"].contains("ambiguous owner"));
+    assert!(flagged["dup2"].contains("ambiguous owner"));
+
+    // Without the supernets: the single-owner block is routed; a range
+    // outside the cluster refuses no one it does not intersect.
+    let narrow: Vec<PeerNode> = peers
+        .iter()
+        .filter(|p| p.name != "default" && p.name != "wide")
+        .cloned()
+        .collect();
+    let (want, problems) = desired_routes("", None, Some(policy()), &narrow, &host());
     assert_eq!(
         want,
         vec![GatewayRoute {
@@ -570,19 +602,8 @@ fn only_node_blocks_of_the_cluster_network_with_one_owner_are_routed() {
             onlink: None,
         }]
     );
-    let flagged: BTreeMap<&str, &str> = problems
-        .iter()
-        .map(|(p, m)| (p.as_str(), m.as_str()))
-        .collect();
-    assert_eq!(
-        flagged.keys().copied().collect::<Vec<_>>(),
-        ["default", "dup1", "dup2", "outside", "wide"]
-    );
-    assert!(flagged["outside"].contains("outside the cluster pod network 10.244.0.0/16"));
-    assert!(flagged["default"].contains("outside the cluster pod network"));
-    assert!(flagged["wide"].contains("not one /24 node block"));
-    assert!(flagged["dup1"].contains("overlaps peer node dup2's"));
-    assert!(flagged["dup2"].contains("overlaps peer node dup1's"));
+    let flagged: Vec<&str> = problems.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(flagged, ["outside", "dup1", "dup2"]);
 
     // Without a known policy only overlaps are refused: the wide range
     // makes every block inside it ambiguous (fail closed).
@@ -594,6 +615,74 @@ fn only_node_blocks_of_the_cluster_network_with_one_owner_are_routed() {
             .any(|(p, m)| p == "a" && m.contains("ambiguous owner")),
         "{problems:?}"
     );
+}
+
+/// F-326 D12: ownership counts every range a Node names, whatever its
+/// size; route destinations stay exact node blocks. An imported `/25`
+/// secondary, a disagreeing larger scalar, and an unrelated range outside
+/// the cluster, seen by a worker and by a route-only voter alike.
+#[test]
+fn any_intersecting_range_blocks_a_route_but_only_node_blocks_are_routed() {
+    let peers = [
+        from_fields("a", "10.244.1.0/24", &["10.244.1.0/24"], "192.0.2.31"),
+        from_fields(
+            "sub",
+            "",
+            &["10.244.8.0/24", "10.244.1.128/25"],
+            "192.0.2.32",
+        ),
+        from_fields("big", "10.244.2.0/23", &["10.244.20.0/24"], "192.0.2.33"),
+        from_fields("b2", "", &["10.244.2.0/24"], "192.0.2.34"),
+        from_fields("b3", "10.244.3.0/24", &["10.244.3.0/24"], "192.0.2.35"),
+        from_fields(
+            "unrelated",
+            "",
+            &["10.244.30.0/24", "198.51.100.0/24"],
+            "192.0.2.36",
+        ),
+        from_fields("plain", "", &["10.244.31.0/24"], "192.0.2.37"),
+    ];
+    let mut worker = peers.to_vec();
+    worker.push(from_fields(
+        "me",
+        "10.244.5.0/24",
+        &["10.244.5.0/24"],
+        "192.0.2.10",
+    ));
+    for (own, own_cidr, all) in [
+        ("", None, peers.to_vec()),
+        ("me", parse_pod_cidr("10.244.5.0/24"), worker),
+    ] {
+        let (want, problems) = desired_routes(own, own_cidr, Some(policy()), &all, &host());
+        let routed: Vec<String> = want
+            .iter()
+            .map(|r| format!("{}/{}", r.dst, r.dst_len))
+            .collect();
+        assert_eq!(
+            routed,
+            ["10.244.8.0/24", "10.244.30.0/24", "10.244.31.0/24"],
+            "{own:?}: {problems:?}"
+        );
+        let flagged: BTreeMap<&str, &str> = problems
+            .iter()
+            .map(|(p, m)| (p.as_str(), m.as_str()))
+            .collect();
+        assert!(
+            flagged["a"].contains("overlaps peer node sub's range 10.244.1.128/25"),
+            "{own:?}: {problems:?}"
+        );
+        for b in ["b2", "b3"] {
+            assert!(
+                flagged[b].contains("overlaps peer node big's range 10.244.2.0/23"),
+                "{own:?} {b}: {problems:?}"
+            );
+        }
+        // `big` routes nothing (inconsistent fields); `sub`, `unrelated`
+        // and `plain` are not refused.
+        for fine in ["sub", "unrelated", "plain", "big"] {
+            assert!(!flagged.contains_key(fine), "{own:?} {fine}: {problems:?}");
+        }
+    }
 }
 
 #[test]
