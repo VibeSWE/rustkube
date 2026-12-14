@@ -69,6 +69,11 @@
 #                                    the old mtime (touch -r): a server (re)install is refused
 #   dual_r5_install_sh_reused_0750_binary_missing_bindir_nothing_changed  install.sh --binary = the installed 0750 binary,
 #                                    --bin-dir missing, refused: manifest + modes + owners unchanged, no bin dir created
+#   dual_r5_explicit_path_overrides_refused_before_write  (install-service r5) agent env --data-dir shadowed by a later
+#                                    fixed --data-dir, agent env --cni-conf-dir / --kubeconfig, agent --data-dir on the
+#                                    command line, voter config cni-bin-dir / kubeconfig: each refused before any write,
+#                                    naming the flag (manifest unchanged)
+#   dual_old_layout_rt_refused (r5 tightening) the refusal must carry the literal `systemctl stop rustkube-agent-rt` hint
 #   dual_token_file_omitted_info     (r4: --token-file optional, the managed file used in place) reported only
 # NEG (rc16 bytes) is expected to fail from the first case (no --server/--ca-cert/--node-name; F-324 refusal).
 # Exit 0 once cases are written (FAIL lines are the verdict), 4 on a setup failure.
@@ -325,6 +330,22 @@ cp -a "$W/r5-cfg.bak" "$R/etc/rustkube/config.yaml"
 put_env "RUSTKUBE_AGENT_ARGS=\"--node-ip $IP --pod-network-backend host-gw --proxy-bpf-pin-root /sys/fs/bpf/rk-r5-pins\""
 B2=$(msub r5-bpf-agent "agent env --proxy-bpf-pin-root /sys/fs/bpf/rk-r5-pins" full 1 true "$AGCMD" "" "rm -rf /etc/rustkube/agent")
 verdict dual_r5_nondefault_bpf_pin_root_refused "$B1" "$B2"
+# install-service r5 (coordinator 2026-12-14): ANY explicit path override on a dual-role host is refused before any write,
+# naming the flag; an explicit FIXED value is no override (not probed here: it would install)
+P1="RUSTKUBE_AGENT_ARGS=\"--node-ip $IP --pod-network-backend host-gw --data-dir /srv/rk-w --data-dir /var/lib/rustkube-agent\""
+put_env "$P1"; X1=$(msub r5-ov-shadowed "agent env --data-dir /srv/rk-w shadowed by a later --data-dir /var/lib/rustkube-agent" full 1 true "$AGCMD" "data-dir" "rm -rf /etc/rustkube/agent /srv/rk-w")
+put_env "RUSTKUBE_AGENT_ARGS=\"--node-ip $IP --pod-network-backend host-gw --cni-conf-dir /etc/cni/net.d\""
+X2=$(msub r5-ov-cniconf "agent env --cni-conf-dir /etc/cni/net.d" full 1 true "$AGCMD" "cni-conf-dir" "rm -rf /etc/rustkube/agent")
+put_env "RUSTKUBE_AGENT_ARGS=\"--node-ip $IP --pod-network-backend host-gw --kubeconfig /etc/rustkube/agent/other.kubeconfig\""
+X3=$(msub r5-ov-kubeconfig "agent env --kubeconfig /etc/rustkube/agent/other.kubeconfig" full 1 true "$AGCMD" "kubeconfig" "rm -rf /etc/rustkube/agent")
+X4=$(msub r5-ov-agent-flag "agent install-service --data-dir /srv/rk-w2 (command line)" full 1 "$AGPREP" "$AGCMD --data-dir /srv/rk-w2" "data-dir" "rm -rf /etc/rustkube/agent /srv/rk-w2")
+echo "cni-bin-dir: /opt/cni/bin" >>"$R/etc/rustkube/config.yaml"
+X5=$(msub r5-ov-voter-cnibin "voter config cni-bin-dir: /opt/cni/bin" full 1 "$AGPREP" "$AGCMD" "cni-bin-dir" "rm -rf /etc/rustkube/agent")
+cp -a "$W/r5-cfg.bak" "$R/etc/rustkube/config.yaml"
+echo "kubeconfig: /var/lib/rustkube/other.kubeconfig" >>"$R/etc/rustkube/config.yaml"
+X6=$(msub r5-ov-voter-kubeconfig "voter config kubeconfig: /var/lib/rustkube/other.kubeconfig" full 1 "$AGPREP" "$AGCMD" "kubeconfig" "rm -rf /etc/rustkube/agent")
+cp -a "$W/r5-cfg.bak" "$R/etc/rustkube/config.yaml"
+verdict dual_r5_explicit_path_overrides_refused_before_write "$X1" "$X2" "$X3" "$X4" "$X5" "$X6"
 # the token file through a bind mount aliasing an agent subdirectory
 verdict dual_r5_token_bind_alias_of_agent_subdir_refused "$(msub r5-tok-alias "--token-file /srv/rk-tokalias/op-token (bind alias of /etc/rustkube/agent)" full 1 "$AGPREP; install -m 0600 /root/rk-join-token /etc/rustkube/agent/op-token; install -d -m 0700 /srv/rk-tokalias; mount --bind /etc/rustkube/agent /srv/rk-tokalias" "$AGB --token-file /srv/rk-tokalias/op-token" "" "umount /srv/rk-tokalias; rm -rf /srv/rk-tokalias /etc/rustkube/agent")"
 # the voter's env and config were touched by the probes above (restored): restart it so no later install sees drift
@@ -336,7 +357,7 @@ if [ -n "$B16" ] && [ -x "$B16/rustkube" ]; then
     systemctl daemon-reload; systemctl start rustkube-agent-rt.service; sleep 3; systemctl is-active rustkube-agent-rt.service; rm -rf \"\${T:?}\"" >"$O/old-rt.log" 2>&1
   oa=$(tail -n 1 "$O/old-rt.log")
   r=$(ag_try -)
-  st=$(on 'grep -c -iE "systemctl stop|stop rustkube-agent-rt|stop the" /tmp/rk-try.out' 2>/dev/null)
+  st=$(on 'grep -c -F "systemctl stop rustkube-agent-rt" /tmp/rk-try.out' 2>/dev/null)
   if [ "$oa" != active ]; then case_line dual_old_layout_rt_refused INFO "the rc16-layout rt unit did not stay active ($oa): not exercised"
   elif refused_any "$r" && [ "${st:-0}" -ge 1 ]; then case_line dual_old_layout_rt_refused PASS "active rc16-layout rt: refused before any write with a stop instruction ($r)"
   else case_line dual_old_layout_rt_refused FAIL "active rc16-layout rt: $r; stop instruction lines: ${st:-0}; $(on 'head -c 300 /tmp/rk-try.out' | tr '\n' ' ')"; fi
