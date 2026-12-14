@@ -1,0 +1,117 @@
+# rc17 CSI bridge verify (branch-only, never lands): verify-crate for the
+# touched crates, the csi_* server suites, every slice alone, MSRV, and the
+# negative control (round-5 head + round-6 tests + inert compile shims, expected to FAIL). Toolchain 1.100.1.
+name: rc17 CSI bridge r6 verify
+
+on:
+  push:
+    branches: ["t3/rc17-csi-bridge-r6-verify*", "t3/rc17-csi-bridge-r6-negative-control*"]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_BUILD_JOBS: "2"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  NC: ${{ contains(github.ref_name, 'negative-control') }}
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [verify-kubelet, verify-server, suite, slices, msrv]
+    name: ${{ matrix.leg }}
+    steps:
+      - name: Free runner disk and add swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo fallocate -l 16G /swapfile-ci
+          sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null
+          sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: toolchain
+        run: git log --oneline -6; rustup default 1.100.1; rustc --version
+      - name: verify-crate rk-volume-manager rk-kubelet
+        if: matrix.leg == 'verify-kubelet' && env.NC != 'true'
+        run: ./scripts/verify-crate.sh rk-volume-manager rk-kubelet
+      - name: verify-crate rustkube-server-single
+        if: matrix.leg == 'verify-server' && env.NC != 'true'
+        run: |
+          set +e
+          ./scripts/verify-crate.sh rustkube-server-single 2>&1 | tee out.txt
+          rc=${PIPESTATUS[0]}
+          grep -hE '^\s+(FAIL|SIGABRT|SIGSEGV|TIMEOUT) \[' out.txt | sort -u
+          grep -h Summary out.txt
+          test "$rc" -eq 0
+      - name: csi server suites (csi_bridge, csi_local, csi_node_sync, controllers_storage)
+        if: matrix.leg == 'suite'
+        run: |
+          set +e
+          if [ "$NC" = true ]; then
+            filter='test(/csi_bridge::csi_bridge_never_hands_out|csi_bridge::csi_bridge_keeps_the_reservation_of_an_ownerless/)'
+          else
+            filter='test(/csi_bridge::|csi_local::|csi_node_sync::|controllers_storage::/)'
+          fi
+          cargo nextest run --locked -p rustkube-server-single --test suite --no-fail-fast -E "$filter" 2>&1 | tee out.txt
+          rc=${PIPESTATUS[0]}
+          cargo nextest run --locked -p rk-volume-manager --test suite --no-fail-fast \
+            -E 'test(/a_persistently_refused_recovered_target|a_departed_last_consumer|two_slow_failures|one_targets_failed_precondition|a_confirmed_stage_loss|a_held_successor|an_ownerless_recovered_stage|a_failed_legacy_republish|departed_held_targets|retries_of_every_volume|seeded_/)' 2>&1 | tee -a out.txt
+          rc2=${PIPESTATUS[0]}
+          cargo nextest run --locked -p rk-kubelet --test suite --no-fail-fast \
+            -E 'test(/a_waiting_claims_backoff|a_waiting_claim_never_stops|a_held_csi_claim_never_stops|a_failing_claim_never_stops/)' 2>&1 | tee -a out.txt
+          rc3=${PIPESTATUS[0]}
+          grep -hE '^\s+(PASS|FAIL|SIGABRT|SIGSEGV|TIMEOUT) \[' out.txt | sort -u
+          grep -hE -B2 -A14 'panicked at' out.txt | head -700
+          grep -h Summary out.txt
+          if [ "$NC" = true ]; then
+            # Negative control: every round-6 finding test must FAIL on the round-5 head.
+            for t in two_slow_failures_never_starve_a_third_target \
+                     one_targets_failed_precondition_never_blocks_its_siblings \
+                     a_held_successor_is_an_owner_before_the_last_consumer_retires \
+                     an_ownerless_recovered_stage_is_unstaged_only_behind_every_gate \
+                     a_failed_legacy_republish_keeps_the_running_pods_ownership_across_a_policy_change \
+                     departed_held_targets_leave_no_retry_state \
+                     retries_of_every_volume_share_one_budget \
+                     csi_bridge_never_hands_out_a_lost_target_before_it_is_verified \
+                     csi_bridge_keeps_the_reservation_of_an_ownerless_recovered_stage \
+                     a_failing_claim_never_stops_token_or_csi_refresh_in_a_running_worker; do
+              grep -qE "(FAIL|TIMEOUT) \[.*$t" out.txt || { echo "NC: $t did not fail"; exit 1; }
+            done
+            echo "NC OK: all 10 round-6 finding tests failed on the round-5 head (seeded invariants and the stage-loss regression reported above)"
+            exit 0
+          fi
+          test "$rc" -eq 0 && test "$rc2" -eq 0 && test "$rc3" -eq 0
+      - name: every round-6 slice compiles and is clippy-clean alone
+        if: matrix.leg == 'slices' && env.NC != 'true'
+        run: |
+          set -e
+          tip=$(git rev-parse HEAD)
+          base=$(git rev-parse 590555ee1)
+          for c in $(git rev-list --reverse "$base..$tip" | head -n -1); do
+            git checkout -q "$c"
+            echo "::group::$(git log -1 --format='%h %s')"
+            cargo clippy --locked -p rk-volume-manager -p rk-kubelet -p rustkube-server-single -p rustkube --no-deps --all-targets -- -D warnings
+            echo "::endgroup::"
+          done
+          git checkout -q "$tip"
+          echo "round-6 slices OK"
+      - name: MSRV 1.85.0 check
+        if: matrix.leg == 'msrv' && env.NC != 'true'
+        run: |
+          rustup toolchain install 1.85.0 --profile minimal
+          cargo +1.85.0 check --locked -p rk-volume-manager -p rk-kubelet -p rustkube-server-single --all-targets
