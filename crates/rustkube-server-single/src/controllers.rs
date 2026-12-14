@@ -1288,6 +1288,30 @@ fn node_event_names(tracker: &HeartbeatTracker, ev: &InformerEvent<NodeObj>) -> 
     }
 }
 
+/// One spec reconcile of `node_name` as the node controller runs it (agent
+/// join on, no local Node): for the HA fencing tests in
+/// `lease_fence`.
+#[cfg(test)]
+pub(crate) async fn reconcile_spec_for_test<C: RkClient>(
+    client: &C,
+    node_name: &str,
+    ipam: &SharedIpam,
+) -> bool {
+    let ctx = RequestContext::new(node_controller_identity());
+    Box::pin(reconcile_node_spec(
+        client,
+        &ctx,
+        &HeartbeatTracker::default(),
+        node_name,
+        "",
+        ipam,
+        true,
+        NodeHealthOwner::NodeLifecycle,
+        None,
+    ))
+    .await
+}
+
 /// Frees a deleted Node's pod CIDR block unless a Node of that name
 /// (a re-registration) is already back in `nodes`.
 fn release_deleted_node(nodes: &[Arc<NodeObj>], ipam: &SharedIpam, name: &str) {
@@ -2432,6 +2456,63 @@ mod tests {
 
     fn ready_status(node: &Node) -> Option<&str> {
         node_condition(node, "Ready").map(|c| c.status.as_str())
+    }
+
+    /// F-326 (c): a third-party Node that claims the block this controller
+    /// computed, written between the snapshot and the assignment, plus a
+    /// concurrent write to the target, makes the RV-preconditioned update
+    /// conflict; the retry recomputes from a new snapshot and never hands
+    /// out the claimed block.
+    #[tokio::test]
+    async fn a_conflict_recomputes_occupancy_from_a_new_snapshot() {
+        let ctx = RequestContext::new(node_controller_identity());
+        let api = FakeApiServer::new(Arc::new(SystemClock));
+        let mut fresh = Node::default();
+        fresh.metadata.name = "a-new".to_owned();
+        api.create(&fresh).unwrap();
+        let race = RaceClient::new(
+            api.clone(),
+            Some(Arc::new(|srv| {
+                let mut z = Node::default();
+                z.metadata.name = "z-explicit".to_owned();
+                z.spec.pod_cidrs = vec!["10.244.0.0/24".to_owned()];
+                srv.create(&z).unwrap();
+                let mut a = srv.get::<Node>("", "a-new").unwrap();
+                a.metadata
+                    .labels
+                    .get_or_insert_with(Default::default)
+                    .insert("race".to_owned(), "1".to_owned());
+                srv.force_update(&a).unwrap();
+            })),
+            None,
+        );
+        let ipam = SharedIpam::new(
+            crate::node_ipam::NodeCidrPolicy::new("10.244.0.0/16".parse().unwrap(), 24).unwrap(),
+        );
+        assert!(
+            Box::pin(reconcile_node_spec(
+                &race,
+                &ctx,
+                &HeartbeatTracker::default(),
+                "a-new",
+                "cp",
+                &ipam,
+                true,
+                NodeHealthOwner::NodeLifecycle,
+                None,
+            ))
+            .await
+        );
+        assert!(race.fired_update.load(Ordering::SeqCst), "race injected");
+        let a = api.get::<Node>("", "a-new").unwrap();
+        assert_eq!(a.spec.pod_cidrs, vec!["10.244.1.0/24".to_owned()]);
+        assert_eq!(a.spec.pod_cidr, "10.244.1.0/24");
+        let z = api.get::<Node>("", "z-explicit").unwrap();
+        assert_eq!(z.spec.pod_cidrs, vec!["10.244.0.0/24".to_owned()]);
+        assert_eq!(
+            ipam.with(|al| al.assigned("a-new").map(str::to_owned)),
+            Some("10.244.1.0/24".to_owned())
+        );
     }
 
     #[tokio::test]
@@ -3847,5 +3928,184 @@ mod imported_pod_cidr_tests {
         ));
         assert_eq!(fresh.spec.pod_cidr, "10.244.9.0/24");
         assert_eq!(fresh.spec.pod_cidrs, vec!["10.244.9.0/24".to_owned()]);
+    }
+}
+
+#[cfg(test)]
+mod r6_negative_control_tests {
+    //! F-326: every allocation computes occupancy from one fresh snapshot of
+    //! ALL Nodes (every named IPv4 range, masked), never rewrites a list,
+    //! and refuses disagreeing fields for that Node alone.
+    use rk_api_meta::Status;
+    use rk_api_meta::status::reason;
+    use rk_client_api::ClientError;
+    use rk_informer::ShutdownController;
+    use rk_kubelet::clock::SystemClock;
+    use rk_kubelet::fake::{FakeApiServer, FakeVerb};
+
+    use super::*;
+    use crate::node_ipam::NodeCidrPolicy;
+
+    fn node(name: &str, created: i64, scalar: &str, list: &[&str]) -> Node {
+        let mut n = Node::default();
+        n.metadata.name = name.to_owned();
+        n.metadata.creation_timestamp = rk_api_meta::Time::from_unix_seconds(created);
+        n.spec.pod_cidr = scalar.to_owned();
+        n.spec.pod_cidrs = list.iter().map(|c| (*c).to_owned()).collect();
+        n
+    }
+
+    fn policy() -> NodeCidrPolicy {
+        NodeCidrPolicy::new("10.244.0.0/16".parse().unwrap(), 24).unwrap()
+    }
+
+    fn spec_of(api: &FakeApiServer, name: &str) -> (String, Vec<String>) {
+        let n = api.get::<Node>("", name).unwrap();
+        (n.spec.pod_cidr.clone(), n.spec.pod_cidrs.clone())
+    }
+
+    fn block(c: &str) -> (String, Vec<String>) {
+        (c.to_owned(), vec![c.to_owned()])
+    }
+
+    async fn reconcile(api: &FakeApiServer, ipam: &SharedIpam, name: &str, join: bool) -> bool {
+        let ctx = RequestContext::new(node_controller_identity());
+        Box::pin(reconcile_node_spec(
+            api,
+            &ctx,
+            &HeartbeatTracker::default(),
+            name,
+            "cp",
+            ipam,
+            join,
+            NodeHealthOwner::NodeLifecycle,
+            None,
+        ))
+        .await
+    }
+
+    /// F-326 D4: without agent join only the local Node is a member, but
+    /// every persisted Node's ranges are occupied (a renamed or imported
+    /// one included), so the local Node gets a disjoint block.
+    #[tokio::test]
+    async fn non_member_nodes_still_occupy_their_ranges() {
+        let api = FakeApiServer::new(Arc::new(SystemClock));
+        api.create(&node("old-cp", 1, "10.244.0.0/24", &["10.244.0.0/24"]))
+            .unwrap();
+        api.create(&node("imported", 2, "", &["10.244.1.3/24"]))
+            .unwrap();
+        api.create(&node("cp", 3, "", &[])).unwrap();
+        let ipam = SharedIpam::new(policy());
+        for name in ["imported", "old-cp", "cp"] {
+            assert!(reconcile(&api, &ipam, name, false).await, "{name}");
+        }
+        assert_eq!(spec_of(&api, "cp"), block("10.244.2.0/24"));
+        assert_eq!(
+            spec_of(&api, "imported").1,
+            vec!["10.244.1.3/24".to_owned()]
+        );
+        assert_eq!(ipam.with(|a| a.claim_problem("cp")), None);
+    }
+
+    fn start(
+        api: &FakeApiServer,
+    ) -> (
+        ShutdownController,
+        tokio::task::JoinHandle<()>,
+        oneshot::Receiver<bool>,
+    ) {
+        let ctl = ShutdownController::new();
+        let (tx, rx) = oneshot::channel();
+        let task = tokio::spawn(run_node_controller_with_join(
+            api.clone(),
+            String::new(),
+            SharedIpam::new(policy()),
+            Some(Duration::from_secs(40)),
+            NodeHealthOwner::NodeLifecycle,
+            Some(tx),
+            ctl.signal(),
+        ));
+        (ctl, task, rx)
+    }
+
+    async fn within<F: core::future::Future>(what: &str, fut: F) -> F::Output {
+        tokio::time::timeout(Duration::from_secs(30), fut)
+            .await
+            .unwrap_or_else(|_elapsed| panic!("{what}: timed out after 30 s"))
+    }
+
+    async fn assigned(api: &FakeApiServer, name: &str) -> (String, Vec<String>) {
+        for _ in 0..1000 {
+            let got = spec_of(api, name);
+            if !got.0.is_empty() {
+                return got;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        panic!("{name}: no pod CIDR assigned");
+    }
+
+    /// F-326 D3: a watch-expiry relist that delivers `a-new` BEFORE the
+    /// Node already holding the lowest block (`z-imported`, created first)
+    /// never hands that block out again; both lists survive a controller
+    /// restart, and the next allocation is disjoint too.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_relist_delivering_a_new_node_before_its_holder_never_reuses_the_block() {
+        let api = FakeApiServer::new(Arc::new(SystemClock));
+        // An unrelated object first: an empty fake lists at resourceVersion
+        // "0", which no informer accepts as a sync point.
+        let mut cm = rk_api_core::ConfigMap::default();
+        cm.metadata.name = "rv-seed".to_owned();
+        cm.metadata.namespace = "default".to_owned();
+        api.create(&cm).unwrap();
+        let (ctl, task, rx) = start(&api);
+        assert_eq!(within("initial pass", rx).await.ok(), Some(true));
+        for _ in 0..1000 {
+            if api.open_watches() > 0 {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        assert!(api.open_watches() > 0, "the node informer watches");
+        // The re-watch fails `410 Gone` -> a relist that finds BOTH Nodes
+        // and dispatches them in key order (a-new first). The old stream
+        // ends before either create, and the informer backs off (>= 80 ms)
+        // before it relists, so the controller cannot observe z-imported
+        // first.
+        api.inject_fault(
+            FakeVerb::Watch,
+            "nodes",
+            ClientError::from(Status::failure(
+                410,
+                reason::EXPIRED,
+                "too old resource version",
+            )),
+        );
+        api.close_watches();
+        api.create(&node("z-imported", 1, "", &["10.244.0.0/24"]))
+            .unwrap();
+        api.create(&node("a-new", 2, "", &[])).unwrap();
+        assert_eq!(assigned(&api, "a-new").await, block("10.244.1.0/24"));
+        assert_eq!(
+            spec_of(&api, "z-imported"),
+            (String::new(), vec!["10.244.0.0/24".to_owned()])
+        );
+        ctl.shutdown();
+        within("controller stop", task).await.unwrap();
+
+        let (ctl, task, rx) = start(&api);
+        assert_eq!(
+            within("initial pass after restart", rx).await.ok(),
+            Some(true)
+        );
+        api.create(&node("b-new", 3, "", &[])).unwrap();
+        assert_eq!(assigned(&api, "b-new").await, block("10.244.2.0/24"));
+        assert_eq!(spec_of(&api, "a-new"), block("10.244.1.0/24"));
+        assert_eq!(
+            spec_of(&api, "z-imported"),
+            (String::new(), vec!["10.244.0.0/24".to_owned()])
+        );
+        ctl.shutdown();
+        within("controller stop after restart", task).await.unwrap();
     }
 }

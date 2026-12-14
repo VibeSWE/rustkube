@@ -1530,3 +1530,145 @@ async fn f276_the_forward_recheck_follows_note_pass_and_stops_on_shutdown() {
     tokio::time::sleep(every * 5).await;
     assert_eq!(count(), n, "F-276: nothing is checked after shutdown");
 }
+
+/// A peer as the informer delivers it: from a Node object, so
+/// every field is read.
+fn from_fields(name: &str, scalar: &str, list: &[&str], addr: &str) -> PeerNode {
+    let mut n = Node::default();
+    n.metadata.name = name.to_owned();
+    n.spec.pod_cidr = scalar.to_owned();
+    n.spec.pod_cidrs = list.iter().map(|c| (*c).to_owned()).collect();
+    n.status.addresses = vec![rk_api_core::NodeAddress {
+        type_: "InternalIP".to_owned(),
+        address: addr.to_owned(),
+    }];
+    PeerNode::from_node(&n)
+}
+
+/// F-326 D6: the routed range stays the primary, but every collision check
+/// (this node's own block, the pinned claim, and peer routes) counts every
+/// IPv4 range a Node names: an IPv4 secondary behind an IPv6 primary, a
+/// secondary entry, a disagreeing scalar, and a range with host bits.
+/// Unrelated Nodes stay routed; no ambiguous range is served.
+#[test]
+fn every_named_ipv4_range_collides_but_only_the_primary_is_routed() {
+    let peers = [
+        from_fields(
+            "v6first",
+            "",
+            &["fd00:1::/64", "10.244.1.0/24"],
+            "192.0.2.21",
+        ),
+        from_fields(
+            "second",
+            "",
+            &["10.244.0.0/24", "10.244.3.0/24"],
+            "192.0.2.22",
+        ),
+        from_fields("scalar", "10.244.2.0/24", &["10.244.9.0/24"], "192.0.2.23"),
+        from_fields("hostbits", "", &["10.244.4.9/24"], "192.0.2.24"),
+        from_fields("plain", "10.244.6.0/24", &["10.244.6.0/24"], "192.0.2.25"),
+    ];
+    // Explicit claims of this node's own (or pinned) block, one per field.
+    for (own, holder) in [
+        ("10.244.1.0/24", "v6first"),
+        ("10.244.3.0/24", "second"),
+        ("10.244.2.0/24", "scalar"),
+        ("10.244.9.0/24", "scalar"),
+        ("10.244.4.0/24", "hostbits"),
+    ] {
+        let why = own_block_problem("me", own, Some(policy()), &peers)
+            .unwrap_or_else(|| panic!("{own} collides with {holder}"));
+        assert!(why.contains(holder), "{own}: {why}");
+        let pinned = pinned_block_problem("me", own, Some(own), Some(policy()), &peers)
+            .unwrap_or_else(|| panic!("pinned {own} collides with {holder}"));
+        assert!(pinned.contains(holder), "{own}: {pinned}");
+    }
+    assert_eq!(
+        own_block_problem("me", "10.244.5.0/24", Some(policy()), &peers),
+        None
+    );
+    assert_eq!(
+        pinned_block_problem(
+            "me",
+            "10.244.5.0/24",
+            Some("10.244.5.0/24"),
+            Some(policy()),
+            &peers
+        ),
+        None
+    );
+
+    // Pre-existing collisions between peers: a Node whose primary another
+    // Node names in any field is not routed; unrelated Nodes are.
+    let mut all = peers.to_vec();
+    all.push(from_fields(
+        "me",
+        "10.244.5.0/24",
+        &["10.244.5.0/24"],
+        "192.0.2.10",
+    ));
+    all.push(from_fields(
+        "on-second",
+        "10.244.3.0/24",
+        &["10.244.3.0/24"],
+        "192.0.2.26",
+    ));
+    all.push(from_fields(
+        "on-scalar",
+        "",
+        &["10.244.9.0/24"],
+        "192.0.2.27",
+    ));
+    all.push(from_fields(
+        "on-v6first",
+        "",
+        &["10.244.1.0/24"],
+        "192.0.2.28",
+    ));
+    all.push(from_fields(
+        "on-hostbits",
+        "10.244.4.0/24",
+        &["10.244.4.0/24"],
+        "192.0.2.29",
+    ));
+    // This node's own secondary collides with a peer's primary too.
+    all.retain(|p| p.name != "me");
+    all.push(from_fields(
+        "me",
+        "",
+        &["10.244.5.0/24", "10.244.7.0/24"],
+        "192.0.2.10",
+    ));
+    all.push(from_fields(
+        "on-own",
+        "10.244.7.0/24",
+        &["10.244.7.0/24"],
+        "192.0.2.30",
+    ));
+    let own = parse_pod_cidr("10.244.5.0/24");
+    let (want, problems) = desired_routes("me", own, Some(policy()), &all, &host());
+    let routed: Vec<String> = want
+        .iter()
+        .map(|r| format!("{}/{}", r.dst, r.dst_len))
+        .collect();
+    // `second` (10.244.0.0/24) and `plain` (10.244.6.0/24) only.
+    assert_eq!(routed, ["10.244.0.0/24", "10.244.6.0/24"], "{problems:?}");
+    let flagged: BTreeSet<&str> = problems.iter().map(|(p, _)| p.as_str()).collect();
+    // `scalar` names no routed range at all (inconsistent: skipped).
+    for name in [
+        "v6first",
+        "hostbits",
+        "on-second",
+        "on-scalar",
+        "on-v6first",
+        "on-hostbits",
+        "on-own",
+    ] {
+        assert!(flagged.contains(name), "{name} refused: {problems:?}");
+    }
+    assert!(
+        !flagged.contains("plain") && !flagged.contains("second"),
+        "{problems:?}"
+    );
+}
