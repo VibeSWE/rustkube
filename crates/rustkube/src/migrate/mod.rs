@@ -28,6 +28,7 @@ use crate::json::{self, Obj};
 use crate::snapshot::{Parsed, Spec, parse};
 use crate::{help, usage_or_json, wants_json};
 
+pub mod adopted_pv;
 pub mod bolt;
 pub mod bundle;
 pub mod ctb;
