@@ -874,15 +874,29 @@ pub(crate) fn put_status(obj: &mut Value, status: Option<Value>) {
     }
 }
 
+/// Which part of a custom resource a write validates against the schema.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub(crate) enum Scope {
+    /// The main resource (create, update, `/scale`): the whole object.
+    Object,
+    /// A `/status` write: only `status`, from the status schema's own node
+    /// (`customresource/validator.go:111-113`): causes are
+    /// `status.<path>`, messages name the path below `status`, and nothing
+    /// else (such as an unchanged `metadata.name` a later schema rejects) is
+    /// revalidated (F-333 audit2 A2-03/A2-06).
+    Status,
+}
+
 /// Validation of a custom resource write: metadata (create or update),
-/// structural schema (with KEP-4008 ratcheting on update) and
-/// `x-kubernetes-validations` (with `oldSelf` correlation).
+/// structural schema (with KEP-4008 ratcheting on update; see [`Scope`])
+/// and `x-kubernetes-validations` (with `oldSelf` correlation).
 pub(crate) fn validate(
     crd: &CompiledCrd,
     ver: &CompiledVersion,
     obj: &Value,
     meta: &ObjectMeta,
     old: Option<(&Value, &ObjectMeta)>,
+    scope: Scope,
 ) -> ApiResult<()> {
     let mp = FieldPath::new("metadata");
     let mut errs = validate_generic_object_meta(meta, crd.namespaced, name_is_dns_subdomain, &mp);
@@ -898,9 +912,12 @@ pub(crate) fn validate(
         Some((o, _)) => Some(value_doc(o)?),
         None => None,
     };
-    let schema_errs = match &old_doc {
-        Some(od) => ver.schema.validate_update(&doc, od),
-        None => ver.schema.validate(&doc),
+    let schema_errs = match (&old_doc, scope) {
+        (od, Scope::Status) => ver
+            .schema
+            .validate_update_property("status", &doc, od.as_ref()),
+        (Some(od), Scope::Object) => ver.schema.validate_update(&doc, od),
+        (None, Scope::Object) => ver.schema.validate(&doc),
     };
     causes.extend(
         schema_errs
