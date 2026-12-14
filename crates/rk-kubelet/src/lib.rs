@@ -53,6 +53,7 @@ pub mod apparmor;
 pub mod checkpoint;
 pub mod clock;
 pub mod config;
+pub mod container_journal;
 pub mod context;
 pub mod devices;
 pub mod dns;
