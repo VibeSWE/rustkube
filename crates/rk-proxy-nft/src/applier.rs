@@ -161,7 +161,8 @@ pub fn kept_table_udp_frontends<B: NftBackend + ?Sized>(
     ];
     let udp = Protocol::Udp.number();
     let mut filter = UdpStaleFilter::default();
-    for set in backend.list_table_objects(table)?.sets {
+    // NEGATIVE CONTROL R4-5: no frontend is read.
+    for set in backend.list_table_objects(table)?.sets.into_iter().take(0) {
         let base = generation_base_name(&set);
         let node_port = NODE_PORT.iter().find(|(name, _)| *name == base);
         if !SVC.contains(&base) && node_port.is_none() {
