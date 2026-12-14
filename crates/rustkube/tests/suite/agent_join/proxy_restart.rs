@@ -1,18 +1,23 @@
-//! `rustkube agent` Service-proxy table lifecycle across restarts (the
-//! `--enable-proxy` crash loop on a leftover `table inet rustkube_proxy`):
+//! `rustkube agent` Service-proxy table lifecycle across restarts:
 //!
-//! * a clean stop (what `rustkube agent` does on `SIGTERM`) deletes the
-//!   owned table, and a restart programs a fresh one;
-//! * a crash (`SIGKILL` / power loss: no teardown) leaves the table
+//! * RC16FC-07: a clean stop (what `rustkube agent` does on `SIGTERM`,
+//!   restart or upgrade; its pods keep running) keeps the owned table and
+//!   its Service DNAT, and the restart re-adopts and reconciles it with no
+//!   batch in which a Service loses its backends (no flush window);
+//! * a crash (`SIGKILL` / power loss: no final reconcile) leaves the table
 //!   carrying the node's owner marker persisted under `--data-dir`
 //!   (`0600`), which a restart on the same data dir re-adopts instead of
 //!   refusing it as foreign;
 //! * a same-named table carrying any other (or no) marker is still refused
-//!   and never touched, also by the failed proxy's teardown.
+//!   and never touched, also by the failed proxy's stop.
+//!
+//! Removal is `rustkube uninstall`'s (its `rustkube_*` table sweep).
 
 use std::os::unix::fs::PermissionsExt as _;
 
-use rk_proxy::rk_proxy_nft::OWNER_MARKER_PREFIX;
+use rk_api_discovery::{Endpoint, EndpointConditions, EndpointPort};
+use rk_proxy::rk_proxy_model::LABEL_SERVICE_NAME;
+use rk_proxy::rk_proxy_nft::{NftBackend as _, NftOp, OWNER_MARKER_PREFIX};
 use rustkube_server_single::proxy_owner::OWNER_MARKER_FILE;
 
 use super::*;
@@ -65,36 +70,138 @@ async fn start_synced(cfg: &AgentConfig) -> AgentHandle {
     agent
 }
 
-/// Restart after `SIGTERM`: the clean stop removes `inet rustkube_proxy`,
-/// and the restarted agent programs it again under the same persisted
-/// marker.
+/// A selector-less ClusterIP Service `name` with one ready endpoint
+/// `backend` (a hand-written EndpointSlice); returns its VIP.
+async fn service_with_backend(
+    admin: &RemoteClient,
+    name: &str,
+    backend: SocketAddrV4,
+) -> SocketAddrV4 {
+    let svc = admin
+        .create_typed(
+            &ctx(),
+            &Kube::new(Service {
+                metadata: meta(name, NS),
+                spec: ServiceSpec {
+                    ports: vec![ServicePort {
+                        name: "http".to_owned(),
+                        protocol: "TCP".to_owned(),
+                        port: 80,
+                        target_port: IntOrString::from(i32::from(backend.port())),
+                        ..ServicePort::default()
+                    }],
+                    ..ServiceSpec::default()
+                },
+                ..Service::default()
+            }),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    let mut slice_meta = meta(&format!("{name}-manual"), NS);
+    slice_meta.labels = Some(BTreeMap::from([(
+        LABEL_SERVICE_NAME.to_owned(),
+        name.to_owned(),
+    )]));
+    admin
+        .create_typed(
+            &ctx(),
+            &Kube::new(EndpointSlice {
+                metadata: slice_meta,
+                address_type: "IPv4".to_owned(),
+                ports: Some(vec![EndpointPort {
+                    name: Some("http".to_owned()),
+                    protocol: Some("TCP".to_owned()),
+                    port: Some(i32::from(backend.port())),
+                    app_protocol: None,
+                }]),
+                endpoints: Some(vec![Endpoint {
+                    addresses: Some(vec![backend.ip().to_string()]),
+                    conditions: EndpointConditions {
+                        ready: Some(true),
+                        serving: Some(true),
+                        terminating: Some(false),
+                    },
+                    ..Endpoint::default()
+                }]),
+                ..EndpointSlice::default()
+            }),
+            &CreateOptions::default(),
+        )
+        .await
+        .unwrap();
+    SocketAddrV4::new(svc.0.spec.cluster_ip.parse().unwrap(), 80)
+}
+
+/// RC16FC-07, restart after `SIGTERM` (default stop: the pods keep
+/// running): the stop keeps `inet rustkube_proxy` with the Service's DNAT,
+/// and the restarted agent re-adopts it under the same persisted marker.
+/// Replaying every committed batch shows the VIP resolving to its backend
+/// after each one of the restart's reconcile, which never deletes or
+/// re-creates the table: no flush window.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn proxy_table_is_removed_on_clean_stop_and_reprogrammed_on_restart() {
+async fn clean_stop_keeps_service_forwarding_and_restart_readopts_without_a_flush() {
     let (server, mut cfg) = Box::pin(setup("proxy-sigterm", "node-t", "10.244.7.0/24")).await;
+    let admin = RemoteClient::from_kubeconfig_file(server.kubeconfig_path()).unwrap();
     let nft = Arc::new(FakeNftBackend::new());
     cfg.proxy = AgentProxy::Fake(Arc::clone(&nft));
+    let backend = SocketAddrV4::new(Ipv4Addr::new(10, 244, 7, 10), 8080);
+    let vip = Box::pin(service_with_backend(&admin, "kept", backend)).await;
+    let want = BTreeSet::from([backend]);
+    let forwards = |st: &FakeNftState| resolve_vip(st, vip) == want;
 
     let agent = Box::pin(start_synced(&cfg)).await;
     let marker = persisted_marker(&cfg);
-    assert_owned_table(&nft, &marker, "first start");
+    eventually("the Service is programmed", WAIT, || async {
+        forwards(&nft.state_snapshot()).then_some(())
+    })
+    .await;
     assert!(agent.shutdown().await.is_none(), "clean proxy stop");
+    assert_owned_table(&nft, &marker, "after a clean stop");
     assert!(
-        proxy_table(&nft).is_none(),
-        "SIGTERM removes the owned table"
+        forwards(&nft.state_snapshot()),
+        "SIGTERM keeps the Service forwarding"
     );
 
+    let mark = nft.batch_count();
     let agent = Box::pin(start_synced(&cfg)).await;
     assert_eq!(persisted_marker(&cfg), marker, "stable per-node marker");
     assert_owned_table(&nft, &marker, "restart");
+    assert!(forwards(&nft.state_snapshot()), "still forwarding");
+    let history = nft.history();
+    assert!(
+        history.len() > mark,
+        "the restart reconciled the adopted table"
+    );
+    let replay = FakeNftBackend::new();
+    for (i, rec) in history.iter().enumerate() {
+        replay.apply_transaction(&rec.transaction).unwrap();
+        if i < mark {
+            continue;
+        }
+        assert!(
+            !rec.transaction.ops.iter().any(|op| matches!(
+                op,
+                NftOp::DeleteTable { .. } | NftOp::CreateTableExclusive { .. }
+            )),
+            "batch {i}: the restart must adopt the table, never re-create it"
+        );
+        assert!(
+            forwards(&replay.state_snapshot()),
+            "batch {i}: flush window, {vip} lost its backend"
+        );
+    }
+    assert_eq!(replay.state_snapshot().tables, nft.state_snapshot().tables);
+
     assert!(agent.shutdown().await.is_none());
-    assert!(proxy_table(&nft).is_none());
+    assert!(forwards(&nft.state_snapshot()), "kept again");
     server.shutdown().await.unwrap();
 }
 
 /// Restart after `SIGKILL`: the crashed agent's table survives with the
 /// persisted marker; the restarted agent (same `--data-dir`) adopts and
 /// reprograms it instead of crash-looping on `ForeignTable` — also after a
-/// crash of the restarted agent itself — and its clean stop removes it.
+/// crash of the restarted agent itself — and its clean stop keeps it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn crashed_agents_leftover_table_is_readopted_on_restart() {
     let (server, mut cfg) = Box::pin(setup("proxy-sigkill", "node-k", "10.244.8.0/24")).await;
@@ -114,14 +221,14 @@ async fn crashed_agents_leftover_table_is_readopted_on_restart() {
     }
     let agent = Box::pin(start_synced(&cfg)).await;
     assert!(agent.shutdown().await.is_none(), "clean proxy stop");
-    assert!(proxy_table(&nft).is_none(), "the adopted table is removed");
+    assert_owned_table(&nft, &marker, "the adopted table is kept");
     server.shutdown().await.unwrap();
 }
 
 /// A same-named table with a foreign marker (another cluster or process)
 /// or with no marker at all is refused — the proxy fails with
 /// `ForeignTable` — and stays untouched, also by the failed proxy's
-/// teardown; the node's own persisted marker never becomes the foreign
+/// stop; the node's own persisted marker never becomes the foreign
 /// one.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn foreign_proxy_table_is_still_refused_and_never_touched() {
