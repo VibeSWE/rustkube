@@ -65,6 +65,9 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 // FakeApiServer
 // ============================================================================
 
+/// Serial of every fake `TokenRequest` issued (process-wide).
+static TOKEN_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// Verbs recorded / faultable on a [`FakeApiServer`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 pub enum FakeVerb {
@@ -1149,8 +1152,13 @@ impl RkClient for FakeApiServer {
                         .as_deref()
                         .map(|b| b.name.clone())
                         .unwrap_or_default();
-                    req.status.token =
-                        format!("fake-token:{ns}/{}:{aud}:{exp}:{bound}", target.name);
+                    // Every issue is distinct (like a real JWT's `iat` / `jti`),
+                    // so a test can tell a rotated token from a re-delivered one.
+                    let serial = TOKEN_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                    req.status.token = format!(
+                        "fake-token:{ns}/{}:{aud}:{exp}:{bound}:#{serial}",
+                        target.name
+                    );
                     req.status.expiration_timestamp =
                         to_time(now + Duration::from_secs(u64::try_from(exp).unwrap_or(0)));
                     Ok(RawObject::from_body(encode_message(

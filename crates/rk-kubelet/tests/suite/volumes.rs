@@ -3945,15 +3945,20 @@ fn with_ext_claim(mut p: v1::Pod, claim: &str) -> v1::Pod {
     p
 }
 
-/// Watches a running pod's projected token for `window`: a token counts
-/// once a successful setup carrying it (never the claim `data`) followed
-/// its issue; no projected token may reach its 600 s expiry first.
-/// Returns the rotations seen.
+/// Watches a running pod's projected token for `window`: a rotation counts
+/// once a successful setup (never one naming the claim `data`) projects
+/// token bytes different from the last projected ones; no projected token
+/// may reach its 600 s expiry (from its issue) before new bytes replace
+/// it. Returns the rotations seen.
 async fn watch_token_projection(h: &Harness, uid: &str, window: Duration) -> usize {
     const TTL: Duration = Duration::from_secs(600);
     let issued = |h: &Harness| h.api.count(FakeVerb::CreateSubresource, "serviceaccounts");
     let mut last_issued = issued(h);
     let mut last_setup = h.vols.setup_count(uid);
+    let mut last_token = h
+        .vols
+        .plans(uid)
+        .and_then(|plans| planned_file(&plans, "token", "token"));
     let mut issued_at = None;
     let mut projected_at = tokio::time::Instant::now();
     let mut rotations = 0;
@@ -3963,33 +3968,80 @@ async fn watch_token_projection(h: &Harness, uid: &str, window: Duration) -> usi
         let now = tokio::time::Instant::now();
         if issued(h) > last_issued {
             last_issued = issued(h);
-            issued_at = Some(now);
+            issued_at.get_or_insert(now);
         }
         let n = h.vols.setup_count(uid);
         if n > last_setup {
             last_setup = n;
             let plans = h.vols.plans(uid).expect("plans");
-            assert!(
-                planned_file(&plans, "token", "token").is_some(),
-                "a refresh without the token"
-            );
+            let token = planned_file(&plans, "token", "token");
+            assert!(token.is_some(), "a refresh without the token");
             assert!(
                 !plans.iter().any(|p| p.name == "data"),
                 "the failing claim was set up"
             );
-            if let Some(at) = issued_at.take() {
-                projected_at = at;
+            if token != last_token {
+                last_token = token;
+                projected_at = issued_at.take().unwrap_or(now);
                 rotations += 1;
             }
         }
         assert!(
             now - projected_at < TTL,
-            "the token projected {:?} ago expired before a new one was projected \
+            "the token projected {:?} ago expired before new token bytes were projected \
              (after {rotations} rotations)",
             now - projected_at
         );
     }
     rotations
+}
+
+/// rc17 audit2 RC16FC-02-B (round 6; release evidence: a waiting claim's
+/// pod kept its original token bytes long past the 80 % refresh point): a
+/// running pod whose claim must wait (its PV's node affinity no longer
+/// admits the node) across a kubelet restart gets NEW token bytes
+/// projected before each 600 s token expires, rotation after rotation,
+/// counted by content (not by token requests), while the waiting claim is
+/// never set up and the running containers are left alone.
+#[tokio::test(start_paused = true)]
+async fn a_waiting_claims_token_content_rotates_before_expiry_across_a_restart() {
+    const ZONE: &str = "topology.example.com/zone";
+    let mut h = Harness::start().await;
+    h.api.cap_token_ttl(600);
+    let dir = tempfile::tempdir().expect("tempdir");
+    set_node_label(&h, ZONE, "a");
+    bound_csi_claim_with(&h, "tc-claim", None, "unused", "tc-claim-handle", |pv| {
+        into_local_pv(pv, dir.path());
+        pv.spec.node_affinity = required_label(ZONE, "a");
+    });
+    h.api
+        .create(&config_map("drift-cfg", &[("mode", "v1")]))
+        .expect("configmap");
+    let uid = h
+        .create_pod(&drift_pod_with_projections("tc", "tc-claim"))
+        .metadata
+        .uid;
+    wait_until("tc running", Duration::from_secs(60), || {
+        h.pod("tc").is_some_and(|p| p.status.phase == "Running")
+    })
+    .await;
+    let starts = h.ops_matching("start ").len();
+    let sandboxes = h.ops_matching("create_sandbox").len();
+    set_node_label(&h, ZONE, "b");
+    h.restart_kubelet().await;
+    let rotations = watch_token_projection(&h, &uid, Duration::from_secs(45 * 60)).await;
+    assert!(rotations >= 5, "only {rotations} token contents in 45 min");
+    assert_eq!(
+        h.ops_matching("start ").len(),
+        starts,
+        "a container restarted"
+    );
+    assert_eq!(
+        h.ops_matching("create_sandbox").len(),
+        sandboxes,
+        "the sandbox was recreated"
+    );
+    h.kubelet.shutdown().await;
 }
 
 /// rc17 audit2 RC16FC-02-B (round 6), the running worker: a running pod
