@@ -1550,21 +1550,6 @@ async fn d26_no_pod_binds_to_an_imported_worker_whose_barrier_failed() {
             "metadata": {"name": D26_POLICY},
             "spec": {"policyName": D26_POLICY, "validationActions": ["Deny"]}
         });
-        for (path, body) in [
-            ("validatingadmissionpolicies", &policy),
-            ("validatingadmissionpolicybindings", &binding),
-        ] {
-            let path = format!("/apis/admissionregistration.k8s.io/v1/{path}");
-            let (code, text) = raw_https_post_json(
-                first.local_addr(),
-                &path,
-                &kc.ca_cert_pem,
-                creds,
-                &body.to_string(),
-            )
-            .await;
-            assert_eq!(code, 201, "create {path}: {text}");
-        }
         let remote = RemoteClient::from_kubeconfig_file(first.kubeconfig_path()).unwrap();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -1581,7 +1566,54 @@ async fn d26_no_pod_binds_to_an_imported_worker_whose_barrier_failed() {
             .create_typed(&admin, &Typed(w), &CreateOptions::default())
             .await
             .unwrap();
+        // `TaintNodesByCondition` taints a new Node `not-ready`: clear it
+        // (an imported worker from before the restart is untainted), then
+        // install the policy and wait until it refuses an update of d26-w.
         let mut w = w.0;
+        w.spec.taints.clear();
+        let mut w = remote
+            .update_typed(&admin, &Typed(w), &UpdateOptions::default())
+            .await
+            .unwrap()
+            .0;
+        assert!(w.spec.taints.is_empty(), "d26-w untainted: {w:?}");
+        for (path, body) in [
+            ("validatingadmissionpolicies", &policy),
+            ("validatingadmissionpolicybindings", &binding),
+        ] {
+            let path = format!("/apis/admissionregistration.k8s.io/v1/{path}");
+            let (code, text) = raw_https_post_json(
+                first.local_addr(),
+                &path,
+                &kc.ca_cert_pem,
+                creds,
+                &body.to_string(),
+            )
+            .await;
+            assert_eq!(code, 201, "create {path}: {text}");
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        for i in 0.. {
+            let mut probe = get_node(&first.loopback(), "d26-w").await.unwrap();
+            probe
+                .metadata
+                .labels
+                .get_or_insert_default()
+                .insert("d26/probe".to_owned(), format!("{i}"));
+            match remote
+                .update_typed(&admin, &Typed(probe), &UpdateOptions::default())
+                .await
+            {
+                Err(e) if format!("{e:?}").contains("d26: barrier held") => break,
+                res => assert!(
+                    Instant::now() < deadline,
+                    "the policy never refused an update of d26-w: {res:?}"
+                ),
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+        w = get_node(&first.loopback(), "d26-w").await.unwrap();
+        assert!(w.spec.taints.is_empty(), "d26-w untainted: {w:?}");
         w.status.conditions = vec![rk_api_core::NodeCondition {
             type_: "Ready".to_owned(),
             status: "True".to_owned(),

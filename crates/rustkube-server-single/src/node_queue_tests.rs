@@ -654,11 +654,12 @@ fn schedule_onto(
 }
 
 /// F-326 D26: at the startup signal the stale worker's barrier write has
-/// failed and it is untainted `Ready=Unknown`; the server's scheduler
-/// (held behind the controller's [`WorkerBarrier`]) has no candidate for a
-/// Pod pinned to it, while a live worker schedules at once. Once the retry
-/// lands the worker is released and filtered by its taint. Both health
-/// owners (`--no-controllers` is [`NodeHealthOwner::Server`]).
+/// failed (every write fails until then) and it is untainted
+/// `Ready=Unknown`; the server's scheduler (held behind the controller's
+/// [`WorkerBarrier`]) has no candidate for a Pod pinned to it, while a live
+/// worker schedules at once. Once the retry lands the worker is released
+/// and filtered by its taint. Both health owners (`--no-controllers` is
+/// [`NodeHealthOwner::Server`]).
 #[tokio::test(start_paused = true)]
 async fn d26_no_pod_binds_to_an_unproven_worker_while_others_proceed() {
     for health in [NodeHealthOwner::NodeLifecycle, NodeHealthOwner::Server] {
@@ -666,7 +667,9 @@ async fn d26_no_pod_binds_to_an_unproven_worker_while_others_proceed() {
         worker(&api, "w-pod", 1, 600);
         worker(&api, "w-ok", 2, 0);
         let client = GateClient::new(api.clone());
-        client.fail_updates_of("w-pod", 1, 503);
+        // Every write of w-pod fails until the startup signal was checked:
+        // an event during its backoff may run it again before the signal.
+        client.fail_updates_of("w-pod", u32::MAX, 503);
         let ipam = SharedIpam::new(policy());
         let barrier = WorkerBarrier::new();
         let (tx, rx) = oneshot::channel();
@@ -708,6 +711,7 @@ async fn d26_no_pod_binds_to_an_unproven_worker_while_others_proceed() {
             Some("w-ok"),
             "{health:?}: a live worker schedules"
         );
+        client.stop_failing_updates();
         let start = tokio::time::Instant::now();
         while !barrier_tainted(&api, "w-pod") && start.elapsed() < Duration::from_secs(10) {
             tokio::time::sleep(Duration::from_millis(50)).await;
