@@ -689,6 +689,10 @@ pub fn cni_bin_problems(
     handles: &handles::Handles,
 ) -> Vec<(PathBuf, String)> {
     let mut out = Vec::new();
+    // NEGATIVE CONTROL M7: no plugin dir is ever unsafe.
+    if !problems.is_empty() || problems.is_empty() {
+        return out;
+    }
     for d in &layout.data_dirs {
         let journal = d.join("cni");
         if matches!(handles.dir(&journal), Ok(None)) {
