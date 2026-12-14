@@ -737,7 +737,10 @@ fn etcd_snapshot_imports_crds_first_with_exact_revisions_and_server_layout() {
     let (head, m) = entries(&store);
     assert_eq!(head, rv(16));
     assert_eq!(store.compacted_rev(), rv(COMPACTED));
-    assert_eq!(m.len(), 11, "{:?}", m.keys().collect::<Vec<_>>());
+    // 11 imported keys plus the RC16FA-05 secrets-encryption marker
+    // (plaintext: no --kms-* flags), written at the head revision.
+    assert_eq!(m.len(), 12, "{:?}", m.keys().collect::<Vec<_>>());
+    assert!(m.contains_key("/registry/rustkube.internal/secrets-encryption"));
 
     // CR re-keyed under the isolated root; JSON bytes, revisions and version kept.
     let w1 = &m["/registry/crds/example.com/widgets/demo/w1"];
@@ -815,7 +818,7 @@ fn reimport_refuses_without_force_and_is_idempotent_with_it() {
     let kept = PathBuf::from(v["replaced_store"].as_str().unwrap());
     assert!(kept.join("checkpoints").is_dir());
     let (head, m) = entries(&open_imported(&dd));
-    assert_eq!((head, m.len()), (rv(16), 11));
+    assert_eq!((head, m.len()), (rv(16), 12), "11 keys + encryption marker");
 }
 
 #[test]
@@ -1189,7 +1192,7 @@ fn compacted_snapshot_never_moves_the_head_backwards() {
         let (head, m) = entries(&store);
         assert_eq!(head, rv(want));
         assert_eq!(store.compacted_rev(), rv(want));
-        assert_eq!(m.len(), 11);
+        assert_eq!(m.len(), 12, "11 keys + encryption marker");
         store.shutdown();
     }
 }
@@ -2932,8 +2935,15 @@ async fn kms_import_seals_secrets_and_binds_the_marker() {
         ]),
     );
 
-    let kms_cfg = |dir: &Path, k: &Path| {
+    // The servers share the WAL geometry of `open_imported` (it opens the
+    // KMS import below and creates the WAL with it).
+    let plain_cfg = |dir: &Path| {
         let mut c = ServerConfig::for_tests(dir);
+        c.wal.segment_bytes = wal().geometry.segment_len;
+        c
+    };
+    let kms_cfg = |dir: &Path, k: &Path| {
+        let mut c = plain_cfg(dir);
         c.kms = Some(KmsConfig::key_file(k));
         c
     };
@@ -2989,7 +2999,7 @@ async fn kms_import_seals_secrets_and_binds_the_marker() {
         .err()
         .expect("a server with another KMS key started on the import");
     assert!(e.to_string().contains("drift"), "{e}");
-    let e = Box::pin(SingleNodeServer::start(ServerConfig::for_tests(&dd)))
+    let e = Box::pin(SingleNodeServer::start(plain_cfg(&dd)))
         .await
         .err()
         .expect("a server without KMS started on a KMS import");
