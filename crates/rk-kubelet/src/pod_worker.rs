@@ -836,6 +836,10 @@ struct PodState {
     journal_ready: bool,
     /// F-340: held containers already reported (`ContainerHistoryUnknown`).
     held_reported: HashSet<String>,
+    /// F-340 full wipe ([`Worker::total_loss`]): one-shot containers whose
+    /// published status was set aside; they start as never run (attempt
+    /// from the log count only, as upstream `calcRestartCountByLogDir`).
+    wiped: HashSet<String>,
     /// F-304: admission is deferred until the pods admitted before a kubelet
     /// restart are reconciled ([`AdmitError::Deferred`]); the event is
     /// recorded once per deferral.
@@ -4863,7 +4867,11 @@ impl<E: KubeletEnv> Worker<E> {
     async fn first_attempt(&self, name: &str) -> u32 {
         let log_root = self.sh.config.log_root.clone();
         let pod = Arc::clone(&self.pod);
-        let floor = published_attempt_floor(&self.api_pod, name);
+        let floor = if self.st.wiped.contains(name) {
+            0
+        } else {
+            published_attempt_floor(&self.api_pod, name)
+        };
         let name = name.to_owned();
         tokio::task::spawn_blocking(move || {
             crate::lifecycle::restart_count_from_log_dir(&log_root, &pod, &name)
@@ -5008,18 +5016,41 @@ impl<E: KubeletEnv> Worker<E> {
             .into_iter()
             .map(|e| (e.name.clone(), e))
             .collect();
+        // Rule 1 (a): the journal is reconciled against the runtime before
+        // any status is published; a failed listing publishes nothing and
+        // decides nothing (retried).
+        let groups = self.list_groups().await?;
         let pod = Arc::clone(&self.pod);
+        // Upstream `SyncPod` starts nothing for a pod whose API phase, or
+        // whose phase generated over the empty runtime, is terminal
+        // (kubelet.go:2121-2124): that pod keeps its history.
+        let wiped = self.total_loss(&journal, &groups)
+            && !is_terminal_phase(&pod.status.phase)
+            && !is_terminal_phase(crate::status::phase_over_empty_runtime(&pod));
         let s = &pod.status;
         let published = s
             .init_container_statuses
             .iter()
             .chain(&s.container_statuses)
             .chain(&s.ephemeral_container_statuses);
+        let mut rerun = Vec::new();
         for ps in published {
             let Some(kind) = container_kind(&pod, &ps.name) else {
                 continue;
             };
-            if let Some(o) = status_hint(&self.uid, ps) {
+            let hint = status_hint(&self.uid, ps);
+            if wiped && hint.is_some() && self.one_shot(&ps.name) {
+                // Full wipe: upstream starts a container the runtime has no
+                // status for (computePodActions); the published run is not
+                // history any more.
+                self.st.wiped.insert(ps.name.clone());
+                rerun.push(ps.name.clone());
+                continue;
+            }
+            if wiped && hint.is_some() {
+                rerun.push(ps.name.clone());
+            }
+            if let Some(o) = hint {
                 match journal.get_mut(&ps.name) {
                     Some(e) => {
                         e.observe(&o, true);
@@ -5030,10 +5061,6 @@ impl<E: KubeletEnv> Worker<E> {
                 }
             }
         }
-        // Rule 1 (a): the seeded journal is reconciled against the runtime
-        // before any status is published; a failed listing publishes
-        // nothing (retried).
-        let groups = self.list_groups().await?;
         self.st.journal = journal;
         self.reconcile_entries(&groups);
         let mut journal = core::mem::take(&mut self.st.journal);
@@ -5056,7 +5083,61 @@ impl<E: KubeletEnv> Worker<E> {
             let _kept = self.sh.prior_ckpt.resolve_uncertain(&self.uid).is_err();
         }
         self.report_uncertain_restarts(&restarting).await;
+        self.report_total_loss(&rerun).await;
         Ok(())
+    }
+
+    /// F-340 full wipe — the one definition. User decision (rc17,
+    /// 2026-12-14): when a pod's restart history is completely lost, both
+    /// the runtime's and RustKube's retained container history, its `Never`
+    /// (run-once) and ephemeral containers run again, as upstream does
+    /// (`computePodActions` starts a container with no runtime status;
+    /// ephemeral containers with no status are started). `OnFailure` /
+    /// `Always` containers keep their recovery and restart (with
+    /// [`Self::report_total_loss`]'s warning). Nothing runs again in a pod
+    /// whose API phase, or whose phase generated over the empty runtime
+    /// ([`crate::status::phase_over_empty_runtime`]: a `Never` container
+    /// that was running reads as failed with 137), is terminal — upstream
+    /// `SyncPod` returns first (checked by the caller). A positive
+    /// determination, all of:
+    ///
+    /// * the kubelet's history store was read successfully and held no
+    ///   container history of any pod, in a directory that already existed
+    ///   ([`crate::prior_checkpoint::PriorCheckpoint::empty_at_open`]);
+    /// * this pod has no journal entry (nothing was recorded by this
+    ///   process either);
+    /// * the runtime's listing of the pod succeeded and holds no record of
+    ///   any of its containers.
+    ///
+    /// Never a wipe: runtime-only loss (an ordinary reboot that clears the
+    /// runtime's run directory while the kubelet history survives), a
+    /// missing inventory (a directory this process created, the non-durable
+    /// in-memory store), a damaged history (held: `hold_uncertain`), and
+    /// any read or listing error (nothing is decided until a read
+    /// succeeds; a failed open read never becomes a wipe later).
+    fn total_loss(
+        &self,
+        journal: &BTreeMap<String, Entry>,
+        groups: &HashMap<String, Incarnations>,
+    ) -> bool {
+        self.sh.prior_ckpt.empty_at_open() && journal.is_empty() && groups.is_empty()
+    }
+
+    /// F-340 full wipe ([`Self::total_loss`]): one Warning naming the
+    /// containers whose published runs are no longer history — one-shot
+    /// containers run again, restartable ones restart under their policy.
+    /// [parity] upstream records no such event.
+    async fn report_total_loss(&mut self, names: &[String]) {
+        if names.is_empty() {
+            return;
+        }
+        let msg = format!(
+            "container history is gone (the runtime holds no record of the pod and the kubelet \
+             history store was empty): containers {} run again",
+            names.join(", ")
+        );
+        self.record("", EventType::Warning, "ContainerHistoryLost", &msg)
+            .await;
     }
 
     /// F340-R3-7 / approved (e): container `name` is one-shot work, held

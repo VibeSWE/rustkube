@@ -36,6 +36,12 @@ pub struct CheckpointDir {
     /// Fault injection (tests): this many more writes succeed, every later
     /// one fails (`u32::MAX`: no limit).
     write_budget: AtomicU32,
+    /// Fault injection (tests): this many next reads of the named
+    /// checkpoint fail as unreadable.
+    fail_named_reads: Mutex<BTreeMap<String, u32>>,
+    /// The directory existed before this process opened it
+    /// ([`Self::existed`]).
+    existed: bool,
 }
 
 /// How a checkpoint read ([`CheckpointDir::load_classified`]).
@@ -66,13 +72,46 @@ impl CheckpointDir {
     /// rebuilt over the same `Arc` keeps its state).
     #[must_use]
     pub fn in_memory() -> Self {
+        Self::memory_store(false)
+    }
+
+    /// An in-memory store standing for a checkpoint directory that already
+    /// existed when it was opened ([`Self::existed`]; tests of the F-340
+    /// full-wipe determination).
+    #[must_use]
+    pub fn in_memory_present() -> Self {
+        Self::memory_store(true)
+    }
+
+    fn memory_store(existed: bool) -> Self {
         Self {
             dir: None,
             memory: Mutex::new(BTreeMap::new()),
             fail_writes: AtomicBool::new(false),
             fail_reads: AtomicU32::new(0),
             write_budget: AtomicU32::new(u32::MAX),
+            fail_named_reads: Mutex::new(BTreeMap::new()),
+            existed,
         }
+    }
+
+    /// The directory was present before this process opened it: its
+    /// content (possibly nothing) is an inventory of the node's state. A
+    /// directory this process had to create, and [`Self::in_memory`] (the
+    /// non-durable default), are no inventory at all: an empty read from
+    /// them proves nothing was lost.
+    #[must_use]
+    pub fn existed(&self) -> bool {
+        self.existed
+    }
+
+    /// Fault injection (tests): the next `n` reads of checkpoint `name` are
+    /// [`Loaded::Unreadable`].
+    pub fn fail_reads_of(&self, name: &str, n: u32) {
+        self.fail_named_reads
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(name.to_owned(), n);
     }
 
     /// Fault injection (tests): the next `n` reads are [`Loaded::Unreadable`].
@@ -122,6 +161,7 @@ impl CheckpointDir {
     /// # Errors
     /// The directory cannot be created or opened.
     pub fn open(dir: &Path) -> Result<Self> {
+        let existed = std::fs::symlink_metadata(dir).is_ok_and(|m| m.is_dir());
         std::fs::create_dir_all(dir)
             .map_err(|e| err(ErrorKind::Volume, format!("checkpoint dir: {e}")))?;
         let fd = fs::open(
@@ -136,6 +176,8 @@ impl CheckpointDir {
             fail_writes: AtomicBool::new(false),
             fail_reads: AtomicU32::new(0),
             write_budget: AtomicU32::new(u32::MAX),
+            fail_named_reads: Mutex::new(BTreeMap::new()),
+            existed,
         })
     }
 
@@ -174,7 +216,20 @@ impl CheckpointDir {
                 Err(now) => n = now,
             }
         };
-        if injected {
+        let named = {
+            let mut g = self
+                .fail_named_reads
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            match g.get_mut(name).filter(|n| **n > 0) {
+                Some(n) => {
+                    *n -= 1;
+                    true
+                }
+                None => false,
+            }
+        };
+        if injected || named {
             return Loaded::Unreadable(err(
                 ErrorKind::Volume,
                 format!("checkpoint {name}: injected read failure"),
