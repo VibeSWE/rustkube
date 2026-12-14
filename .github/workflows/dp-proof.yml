@@ -5,7 +5,7 @@
 name: dp-proof
 on:
   push:
-    branches: ["t3/dp-proof-gha-r3", "t3/dp-proof-gha-r4", "t3/dp-proof-gha-r5"]
+    branches: ["t3/dp-proof-gha-r3", "t3/dp-proof-gha-r4", "t3/dp-proof-gha-r5", "t3/dp-proof-gha-r6", "t3/dp-proof-gha-r7"]
 permissions:
   contents: read
 concurrency:

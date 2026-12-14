@@ -71,6 +71,7 @@ for n in rkA rkB; do
     echo STAGED" | grep -q STAGED || die "stage $n"
 done
 RID=$(python3 -I -c 'import secrets, string; a = string.ascii_lowercase + string.digits; print("".join(secrets.choice(a) for _ in range(8)))')
+for n in rkA rkB; do on "$n" "sudo -n sysctl -qw net.netfilter.nf_conntrack_events=1 2>/dev/null || sudo -n modprobe nf_conntrack 2>/dev/null; sudo -n sysctl -qw net.netfilter.nf_conntrack_events=1; echo \"\$(hostname) nf_conntrack_events=\$(sysctl -n net.netfilter.nf_conntrack_events)\"" >>"$O/dp.log" 2>&1 || true; done
 log "[1] cluster up run $RID"
 "$H/run.sh" up --server-host rkA --agent-host rkB --server-bin-dir $P --agent-bin-dir $P --server-cni-bin-dir $C \
   --agent-cni-bin-dir $C --kubectl $K --run-id "$RID" --cni-profile conformance --iface host0 --report "$O/cluster-up.json" \
@@ -325,6 +326,11 @@ spec: {selector: {app: rkdp-ov}, ports: [{name: u, protocol: UDP, port: $NP, tar
 ---
 apiVersion: v1
 kind: Service
+metadata: {name: rkdp-ovx, namespace: rkdp}
+spec: {selector: {app: rkdp-ov}, externalIPs: [10.77.0.207], ports: [{name: u, protocol: UDP, port: $NP, targetPort: 5353}]}
+---
+apiVersion: v1
+kind: Service
 metadata: {name: rkdp-dr, namespace: rkdp}
 spec: {selector: {app: rkdp-dr}, ports: [{name: u, protocol: UDP, port: 5353, targetPort: 5353}]}
 ---
@@ -356,17 +362,17 @@ for _ in $(seq 1 90); do [ "$(eps rkdp-np)" = np-x ] && [ "$(eps rkdp-ov)" = ov-
 OVIP=$(k get svc rkdp-ov -n rkdp -o 'jsonpath={.spec.clusterIP}'); DRIP=$(k get svc rkdp-dr -n rkdp -o 'jsonpath={.spec.clusterIP}')
 echo "NOTE ipv6_conntrack NOT RUN: venue gap accepted for rc17 (IPv4 single-stack venue and homelab; unit tests cover v6)" | tee -a "$O/cases.txt"
 ct_case() {
-  local p1 p2 p3 tstart tready tend
+  local p1 p2 p3 p4 tstart tready tend
   on rkB "command -v conntrack >/dev/null || sudo -n apt-get install -y -q conntrack >/dev/null" || true
   p1=$(on rkB "python3 $T/udp_flow.py $WKIP 40030 once $NP" 2>&1 | tail -1); p2=$(on rkB "python3 $T/udp_flow.py $OVIP 40031 once $NP" 2>&1 | tail -1)
-  p3=$(on rkB "python3 $T/udp_flow.py $DRIP 40032 once" 2>&1 | tail -1)
+  p3=$(on rkB "python3 $T/udp_flow.py $DRIP 40032 once" 2>&1 | tail -1); p4=$(on rkB "python3 $T/udp_flow.py 10.77.0.207 40033 once $NP" 2>&1 | tail -1)
   if [ "$p1/$p2/$p3" != "np-x/ov-x/dr-x" ]; then
     for c in udp_nodeport_flow_moves udp_overlap_clusterip_kept udp_draining_flow_kept; do
       case_line "$c" FAIL "setup: one-shot probes before the downtime answered $p1/$p2/$p3 (want np-x/ov-x/dr-x; $WKIP:$NP, $OVIP:$NP, $DRIP:5353)"; done; return; fi
   helper stop agent >>"$O/dp.log"
   on rkB "sudo -n rm -f /var/tmp/rkdp-ct.log /var/tmp/rkdp-f*.log
     sudo -n setsid stdbuf -oL conntrack -E -e DESTROY -p udp -o timestamp >/var/tmp/rkdp-ct.log 2>&1 </dev/null & echo \$! | sudo -n tee /var/tmp/rkdp-ct.pid >/dev/null
-    for f in '40020 $WKIP $NP' '40021 $OVIP $NP' '40022 $DRIP 5353'; do set -- \$f
+    for f in '40020 $WKIP $NP' '40021 $OVIP $NP' '40022 $DRIP 5353' '40023 10.77.0.207 $NP'; do set -- \$f
       sudo -n setsid python3 $T/udp_flow.py \$2 \$1 loop \$3 >/var/tmp/rkdp-f\$1.log 2>&1 </dev/null & echo \$! | sudo -n tee -a /var/tmp/rkdp-f.pids >/dev/null; done"
   sleep 6
   k label pod -n rkdp np-x app=rkdp-np-retired --overwrite >/dev/null; k label pod -n rkdp np-y app=rkdp-np --overwrite >/dev/null
@@ -379,7 +385,7 @@ ct_case() {
   tstart=$(date +%s); for _ in $(seq 1 90); do node_ready "$WK" && break; sleep 1; done; tready=$(date +%s)
   sleep 30; tend=$(date +%s)
   on rkB "sudo -n kill \$(cat /var/tmp/rkdp-f.pids) \$(cat /var/tmp/rkdp-ct.pid) 2>/dev/null; true"
-  for f in 40020 40021 40022; do on rkB "cat /var/tmp/rkdp-f$f.log" >"$O/udp-flow-$f.log" 2>&1 || true; done
+  for f in 40020 40021 40022 40023; do on rkB "cat /var/tmp/rkdp-f$f.log" >"$O/udp-flow-$f.log" 2>&1 || true; done
   on rkB "cat /var/tmp/rkdp-ct.log" >"$O/conntrack-destroy.log" 2>&1 || true
   stat_of() { awk -v r="$tready" -v e="$tend" -v want="$2" '$1>=r && $1<=e {a[$2]++; if ($2==want && !f) f=$1} $1>e-10 && $1<=e {if ($2==want) l++; else b++}
     END {printf "%d %d %d %d", (f ? f - r : -1), l+0, b+0, a["T"]+0}' "$O/udp-flow-$1.log"; }
@@ -394,6 +400,13 @@ ct_case() {
   read -r fy ly lb lt < <(stat_of 40022 dr-x); d=$(dcount 40022)
   why="flow 40022 -> $DRIP:5353, dr-x deleted while the agent was down (EndpointSlice serving/terminating: ${term:-?}): after ready last 10 s dr-x=$ly other=$lb, no-answer $lt; conntrack DESTROY for it: $d"
   if [ "$term" = "true/true" ] && [ "$d" -eq 0 ] && [ "$ly" -ge 5 ] && [ "$lb" -eq 0 ]; then case_line udp_draining_flow_kept PASS "$why"; else case_line udp_draining_flow_kept FAIL "$why"; fi
+  # r6 final rule: only a ClusterIP frontend's verdict is final; an ExternalIP (or LB IP) on a port equal to a NodePort whose
+  # endpoints changed falls through to the port-only NodePort check like upstream cleanup.go:143-147: its entry is deleted
+  # and the next packet is translated again to the same backend.
+  read -r fy ly lb lt < <(stat_of 40023 ov-x); d=$(dcount 40023)
+  why="flow 40023 -> 10.77.0.207:$NP (ExternalIP of rkdp-ovx, port = the NodePort number, backend ov-x unchanged): conntrack DESTROY for it: $d; after ready last 10 s ov-x=$ly other=$lb, no-answer $lt"
+  if [ "$p4" != ov-x ]; then case_line udp_overlap_externalip_falls_through FAIL "setup: one-shot probe to the ExternalIP before the downtime answered '${p4:-nothing}' (want ov-x; $why)"
+  elif [ "$d" -ge 1 ] && [ "$ly" -ge 5 ] && [ "$lb" -eq 0 ]; then case_line udp_overlap_externalip_falls_through PASS "$why"; else case_line udp_overlap_externalip_falls_through FAIL "$why"; fi
 }
 ct_case || true
 k delete pod -n rkdp dr-x --grace-period=0 --force >/dev/null 2>&1 || true
@@ -464,13 +477,15 @@ metadata: {name: dn-x, namespace: rkdp, labels: {app: rkdp-dn}}
 spec:
   nodeName: $CP
   terminationGracePeriodSeconds: 400
-  containers: [{name: c, image: $BUSY, command: ["sh", "-c", "touch /tmp/ready; exec udpsvd 0 5353 echo dn-x"], readinessProbe: {exec: {command: ["test", "-f", "/tmp/ready"]}, periodSeconds: 1, failureThreshold: 1}, lifecycle: {preStop: {exec: {command: ["sh", "-c", "sleep 15; rm -f /tmp/ready; exec sleep 300"]}}}}]
+  containers: [{name: c, image: $BUSY, command: ["udpsvd", "0", "5353", "echo", "dn-x"], volumeMounts: [{name: r, mountPath: /r}], readinessProbe: {exec: {command: ["test", "-f", "/r/ready"]}, periodSeconds: 1, failureThreshold: 1}, lifecycle: {preStop: {exec: {command: ["sleep", "300"]}}}}]
+  volumes: [{name: r, hostPath: {path: /var/tmp/rkdp-dn-ready, type: DirectoryOrCreate}}]
 ---
 apiVersion: v1
 kind: Pod
 metadata: {name: wd-x, namespace: rkdp, labels: {app: rkdp-wd}}
 spec: {nodeName: $CP, containers: [{name: c, image: $BUSY, command: ["udpsvd", "0", "5353", "echo", "wd-x"]}]}
 EOF
+on rkA "sudo -n mkdir -p /var/tmp/rkdp-dn-ready && sudo -n touch /var/tmp/rkdp-dn-ready/ready" || true
 for _ in $(seq 1 90); do [ "$(eps rkdp-dn)" = dn-x ] && [ "$(eps rkdp-wd)" = wd-x ] && break; sleep 2; done
 DNIP=$(k get svc rkdp-dn -n rkdp -o 'jsonpath={.spec.clusterIP}'); WDIP=$(k get svc rkdp-wd -n rkdp -o 'jsonpath={.spec.clusterIP}')
 dn_cond() { k get endpointslices -n rkdp -l kubernetes.io/service-name=rkdp-dn -o 'jsonpath={.items[*].endpoints[*].conditions.serving}/{.items[*].endpoints[*].conditions.terminating}' 2>/dev/null; }
@@ -481,13 +496,18 @@ draining_nonserving_case() { # R4-1: a draining (serving) endpoint keeps its flo
   [ "$p" = dn-x ] || { case_line udp_draining_nonserving_evicted FAIL "setup: probe to $DNIP answered '$p'"; return; }
   ctlog_start dn "-p udp"; flow_start 40050 "$DNIP"; sleep 6
   k delete pod -n rkdp dn-x --wait=false >/dev/null
-  # Deleted with a 400 s grace: terminating=true, still serving while its readiness passes; the preStop hook itself removes
-  # the readiness file after 15 s (no exec into a terminating pod), so the endpoint goes serving=false, terminating=true.
+  # Deleted with a 400 s grace (preStop sleeps 300 s): terminating=true and still serving while its readiness passes. The
+  # readiness file lives on the node (hostPath): 15 s into the drain the harness removes it there, so the readiness probe
+  # (which upstream keeps running during termination) fails and the endpoint goes serving=false, terminating=true.
   for _ in $(seq 1 40); do c=$(dn_cond); [ "$c" = "true/true" ] && break; sleep 1; done; tdel=$(date +%s)
-  for _ in $(seq 1 75); do c=$(dn_cond); [ "${c%%/*}" = false ] && break; sleep 1; done; tns=$(date +%s); sleep 20; tend=$(date +%s)
+  sleep 15; on rkA "sudo -n rm -f /var/tmp/rkdp-dn-ready/ready" || true; local tunready; tunready=$(date +%s)
+  for _ in $(seq 1 75); do c=$(dn_cond); [ "${c%%/*}" = false ] && break; sleep 1; done; tns=$(date +%s)
+  local rdy; rdy=$(k get pod dn-x -n rkdp -o 'jsonpath={.status.conditions[?(@.type=="Ready")].status}' 2>/dev/null)
+  [ "${c%%/*}" = false ] || log "NOTE udp_draining_nonserving_evicted: readiness file removed at +$((tunready - tdel)) s but the endpoint stayed serving for 75 s (pod Ready=$rdy): the kubelet did not re-probe the terminating pod (upstream keeps readiness probes running during termination)"
+  sleep 20; tend=$(date +%s)
   ctlog_stop dn; flow_stop 40050
   local db da x o t; db=$(destroys dn 40050 "$tdel" "$tns"); da=$(destroys dn 40050 "$tns" "$tend"); read -r x o t < <(answers 40050 dn-x $((tdel + 1)) "$tns")
-  local why="flow 40050 -> $DNIP:5353: draining (serving/terminating true/true) $((tns - tdel)) s (preStop drops readiness at +15 s): DESTROY $db, answers dn-x=$x other=$o none=$t; then non-serving (conditions now $c): DESTROY within $((tend - tns)) s: $da"
+  local why="flow 40050 -> $DNIP:5353: draining (serving/terminating true/true) $((tns - tdel)) s (node-side readiness file removed at +$((tunready - tdel)) s, pod Ready=$rdy): DESTROY $db, answers dn-x=$x other=$o none=$t; then non-serving (conditions now $c): DESTROY within $((tend - tns)) s: $da"
   if [ "$db" -eq 0 ] && [ "$x" -ge 10 ] && [ "$t" -eq 0 ] && [ "${c%%/*}" = false ] && [ "$da" -ge 1 ]; then case_line udp_draining_nonserving_evicted PASS "$why"
   else case_line udp_draining_nonserving_evicted FAIL "$why"; fi
   k delete pod -n rkdp dn-x --grace-period=0 --force >/dev/null 2>&1 || true
@@ -499,16 +519,20 @@ withdrawn_case() { # R4: an endpoint address withdrawn (no restart) loses its fl
   p=$(on rkB "python3 $T/udp_flow.py $WDIP 40060 once" 2>&1 | tail -1)
   [ "$p" = wd-x ] || { case_line udp_withdrawn_restored FAIL "setup: probe to $WDIP answered '$p'"; return; }
   ctlog_start wd "-p udp"; flow_start 40060 "$WDIP"; sleep 6
-  k label pod -n rkdp wd-x app=rkdp-wd-off --overwrite >/dev/null
-  for _ in $(seq 1 30); do [ -z "$(eps rkdp-wd)" ] && break; sleep 1; done; twd=$(date +%s); sleep 15
-  trl=$(date +%s)   # the restore relabel: the withdrawn window is [twd+5, trl-1]
+  local tlo tr1 tr3; tlo=$(date +%s.%N); k label pod -n rkdp wd-x app=rkdp-wd-off --overwrite >/dev/null
+  sleep 1; tr1=$(translated 40060)
+  for _ in $(seq 1 30); do [ -z "$(eps rkdp-wd)" ] && break; sleep 1; done; twd=$(date +%s.%N); sleep 2; tr3=$(translated 40060); sleep 13
+  trl=$(date +%s.%N)   # the label-on time: the withdrawn window is [label-off + 1 s, label-on)
   k label pod -n rkdp wd-x app=rkdp-wd --overwrite >/dev/null
   for _ in $(seq 1 30); do [ "$(eps rkdp-wd)" = wd-x ] && break; sleep 1; done; trs=$(date +%s); sleep 20; tend=$(date +%s)
   ctlog_stop wd; flow_stop 40060
-  local dw x o t lx lo lt; dw=$(destroys wd 40060 $((twd - 2)) "$trl"); read -r x o t < <(answers 40060 wd-x $((twd + 5)) $((trl - 1))); read -r lx lo lt < <(answers 40060 wd-x $((tend - 10)) "$tend")
-  local why="flow 40060 -> $WDIP:5353: address withdrawn $((trl - twd)) s: answers wd-x while withdrawn (+5 s .. the restore relabel) $x (other $o); restored ($((trs - trl)) s to the endpoint): last 10 s wd-x=$lx other=$lo none=$lt"
+  local dw x o t lx lo lt w0 w1; w0=$(python3 -I -c "print(f'{$tlo + 1:.3f}')"); w1=$(python3 -I -c "print(f'{$trl - 0.001:.3f}')")
+  dw=$(destroys wd 40060 "$tlo" "$trl"); read -r x o t < <(answers 40060 wd-x "$w0" "$w1"); read -r lx lo lt < <(answers 40060 wd-x $((tend - 10)) "$tend")
+  awk -v a="$w0" -v b="$w1" '$1>=a && $1<=b && $2=="wd-x"' "$O/udp-flow-40060.log" >"$O/withdrawn-window-answers.txt" 2>/dev/null || true
+  local dte; dte=$(python3 -I -c "print(round($twd - $tlo, 1))")
+  local why="flow 40060 -> $WDIP:5353: label-off -> endpoints empty $dte s; translated entries 1 s / ~3 s after the label-off: $tr1 / $tr3; answers wd-x in [label-off + 1 s, label-on) $x (other $o; withdrawn-window-answers.txt); restored ($((trs - ${trl%.*})) s to the endpoint): last 10 s wd-x=$lx other=$lo none=$lt"
   if [ "$x" -eq 0 ] && [ "$o" -eq 0 ] && [ "$lx" -ge 5 ] && [ "$lo" -eq 0 ]; then case_line udp_withdrawn_restored PASS "$why"; else case_line udp_withdrawn_restored FAIL "$why"; fi
-  echo "CASE udp_withdrawn_destroy_info INFO DESTROY for flow 40060 between the withdrawal and the restore relabel: $dw (missing on rc16 too: pre-existing, reported only)" | tee -a "$O/cases.txt"
+  echo "CASE udp_withdrawn_destroy_info INFO DESTROY for flow 40060 in [label-off, label-on): $dw with nf_conntrack_events=1 set before the flow started (r5 saw 0 without it; reported only)" | tee -a "$O/cases.txt"
 }
 withdrawn_case || true
 
@@ -731,6 +755,13 @@ print(";".join("%s:%s:%s" % (x.get("action"), x.get("status"), (x.get("error") o
   else case_line uninstall_flushes_udp_conntrack FAIL "$why"; fi
   if grep -q ':done:' <<<"$step" && [ "$dc" -ge 1 ] && [ "$dn" -ge 1 ]; then case_line nft_getsetelem_dump_real PASS "uninstall read the kept table's UDP frontends (ClusterIP and NodePort sets) by NFT_MSG_GETSETELEM and flushed both flows ($step)"
   else case_line nft_getsetelem_dump_real FAIL "$step; DESTROY 40090=$dc 40091=$dn"; fi
+  local rbq; rbq=$(python3 -I -c 'import json,sys
+t = open(sys.argv[1]).read()
+try: d = json.loads(t.strip().splitlines()[-1])
+except (ValueError, IndexError): d = {}
+print("reboot_required=%s reason=%s text=%s" % (d.get("reboot_required"), str(d.get("reboot_reason"))[:120].replace(" ", "_"), "yes" if "reboot required" in t.lower() else "no"))' "$O/uninstall-agent-keepdata.json")
+  if [[ "$rbq" == "reboot_required=True "* ]] && [ -n "$before" ] && [ -z "$after" ]; then case_line uninstall_reports_reboot_required PASS "uninstall --keep-data deleted the kept proxy table and reported $rbq (R5-4)"
+  else case_line uninstall_reports_reboot_required FAIL "table ${before:-none} -> ${after:-none}; $rbq (want reboot_required=true on a run that deleted a proxy table)"; fi
   if [ -n "$before" ] && [ -z "$after" ]; then case_line agent_uninstall_removes PASS "default stop kept $before, uninstall --keep-data deleted it"
   else case_line agent_uninstall_removes FAIL "kept ${before:-none}, after uninstall ${after:-none}"; fi
   # rollback to rc16 bytes (fake runtime: uninstall stopped this node's runtime), proxy enabled, then disabled
