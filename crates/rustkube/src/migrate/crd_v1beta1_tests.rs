@@ -615,42 +615,53 @@ fn export_self_check_compares_values_not_spelling() {
     }
 }
 
-/// A2-2: a CRD the export cannot convert (here: nested deeper than the JSON
-/// parser allows) is a mandatory reject, never an export missing the CRD.
+/// A2-2: a CRD the export cannot convert is a mandatory reject, never an
+/// export missing the CRD. Here: a schema just shallow enough for CRD
+/// validation (which parses `openAPIV3Schema` alone) but too deep for the JSON
+/// parser once nested in the whole CRD (5 more levels). The window is found by
+/// scanning depths, so the test does not hard-code either parser's limit.
 #[test]
 fn export_conversion_failure_is_mandatory() {
     use crate::migrate::export::{SecretPolicy, plan_export, read_rksnap_bytes};
-    let mut schema = String::from(r#"{"type":"string"}"#);
-    for _ in 0..70 {
-        schema = format!(r#"{{"type":"object","properties":{{"x":{schema}}}}}"#);
-    }
-    let json = format!(
-        r#"{{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition",
-        "metadata":{{"name":"deeps.example.com","uid":"u-deep"}},
-        "spec":{{"group":"example.com","scope":"Cluster",
-         "names":{{"plural":"deeps","singular":"deep","kind":"Deep","listKind":"DeepList"}},
-         "versions":[{{"name":"v1","served":true,"storage":true,
-          "schema":{{"openAPIV3Schema":{schema}}}}}]}},
-        "status":{{"storedVersions":["v1"]}}}}"#
-    );
     let key = format!("{CRD_PREFIX}deeps.example.com");
-    let entry = rk_store_api::KvEntry {
-        key: key.clone().into_bytes().into(),
-        value: native_pb(json.as_bytes()).into(),
-        create_rev: rk_store_api::Revision(rk_store_api::INITIAL_REVISION + 1),
-        mod_rev: rk_store_api::Revision(rk_store_api::INITIAL_REVISION + 1),
-        version: 1,
-    };
-    let snap = read_rksnap_bytes(&rksnap(&[entry], rk_store_api::INITIAL_REVISION + 1)).unwrap();
-    let plan = plan_export(&snap, &[], &mut SecretPolicy::identity());
-    let r = &plan.report.rejects;
-    assert_eq!(r.len(), 1, "{r:#?}");
-    assert_eq!(r[0].key, key);
-    assert!(r[0].mandatory, "{r:#?}");
-    assert!(
-        r[0].reason.contains("cannot convert to upstream storage"),
-        "{r:#?}"
-    );
+    let mut conversion_failures = 0;
+    for levels in 50..=70 {
+        let mut schema = String::from(r#"{"type":"string"}"#);
+        for _ in 0..levels {
+            schema = format!(r#"{{"type":"object","properties":{{"x":{schema}}}}}"#);
+        }
+        let json = format!(
+            r#"{{"apiVersion":"apiextensions.k8s.io/v1","kind":"CustomResourceDefinition",
+            "metadata":{{"name":"deeps.example.com","uid":"u-deep"}},
+            "spec":{{"group":"example.com","scope":"Cluster",
+             "names":{{"plural":"deeps","singular":"deep","kind":"Deep","listKind":"DeepList"}},
+             "versions":[{{"name":"v1","served":true,"storage":true,
+              "schema":{{"openAPIV3Schema":{schema}}}}}]}},
+            "status":{{"storedVersions":["v1"]}}}}"#
+        );
+        let entry = rk_store_api::KvEntry {
+            key: key.clone().into_bytes().into(),
+            value: native_pb(json.as_bytes()).into(),
+            create_rev: rk_store_api::Revision(rk_store_api::INITIAL_REVISION + 1),
+            mod_rev: rk_store_api::Revision(rk_store_api::INITIAL_REVISION + 1),
+            version: 1,
+        };
+        let snap =
+            read_rksnap_bytes(&rksnap(&[entry], rk_store_api::INITIAL_REVISION + 1)).unwrap();
+        let plan = plan_export(&snap, &[], &mut SecretPolicy::identity());
+        let r = &plan.report.rejects;
+        if r.is_empty() {
+            assert_eq!(plan.report.crds, [String::from("deeps.example.com")]);
+            continue;
+        }
+        assert_eq!(r.len(), 1, "{levels}: {r:#?}");
+        assert_eq!(r[0].key, key);
+        if r[0].reason.contains("cannot convert to upstream storage") {
+            assert!(r[0].mandatory, "{levels}: {r:#?}");
+            conversion_failures += 1;
+        }
+    }
+    assert!(conversion_failures > 0, "no depth reached the conversion");
 }
 
 /// A2-3: a CRD value that is not decodable JSON is a mandatory reject.
