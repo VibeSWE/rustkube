@@ -1104,66 +1104,48 @@ pub fn log_rel_path(pod: &v1::Pod, container: &str, attempt: u32) -> String {
 
 /// F-340, upstream `calcRestartCountByLogDir` (`kuberuntime_container.go`):
 /// the attempt of a container the runtime has no record of — after a node
-/// reboot with a fresh runtime, or a runtime whose sandbox was re-created —
-/// is one past the highest `<n>.log` (also rotated `<n>.log.<suffix>`)
-/// already in `<log_root>/<ns>_<name>_<uid>/<container>/`, so `restartCount`
+/// reboot with a fresh runtime — is one past the highest attempt with a log
+/// file in `<log_root>/<ns>_<name>_<uid>/<container>/` ([`log_attempt`]:
+/// live `<n>.log` and rotated `<n>.log.<suffix>` alike), so `restartCount`
 /// keeps counting and an old attempt's log (and container id) is never
-/// reused. `0` when the directory is missing or unreadable.
+/// reused. `0` when the directory is missing or unreadable. A count only:
+/// the logs never supply an exit code or a finish time.
 #[must_use]
 pub fn restart_count_from_log_dir(
     log_root: &std::path::Path,
     pod: &v1::Pod,
     container: &str,
 ) -> u32 {
-    last_logged_attempt(log_root, pod, container).map_or(0, |(n, _)| n.saturating_add(1))
-}
-
-/// F-340: the highest attempt with a CRI log in the container's log
-/// directory (see [`restart_count_from_log_dir`]) and the newest
-/// modification time (ns since the epoch, `0` if unreadable) of that
-/// attempt's log files — when that lost attempt last wrote output.
-#[must_use]
-pub fn last_logged_attempt(
-    log_root: &std::path::Path,
-    pod: &v1::Pod,
-    container: &str,
-) -> Option<(u32, u64)> {
     let m = &pod.metadata;
     let dir = log_root
         .join(format!("{}_{}_{}", m.namespace, m.name, m.uid))
         .join(container);
-    let entries = std::fs::read_dir(dir).ok()?;
-    let mut best: Option<(u32, u64)> = None;
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut count = 0u32;
     for e in entries.flatten() {
-        let Ok(meta) = e.metadata() else { continue };
-        if meta.is_dir() {
+        if e.file_type().is_ok_and(|t| t.is_dir()) {
             continue;
         }
-        let name = e.file_name();
-        let Some(n) = name.to_str().and_then(log_attempt) else {
-            continue;
-        };
-        let mtime = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| u64::try_from(d.as_nanos()).unwrap_or(u64::MAX));
-        best = match best {
-            Some((b, t)) if b > n || (b == n && t >= mtime) => Some((b, t)),
-            _ => Some((n, mtime)),
-        };
+        if let Some(n) = e.file_name().to_str().and_then(log_attempt) {
+            count = count.max(n.saturating_add(1));
+        }
     }
-    best
+    count
 }
 
-/// The attempt of a CRI log file name: `<n>.log` or a rotated
-/// `<n>.log.<suffix>` (upstream `^(\d+)\.log(\..*)?`).
+/// The attempt a log file name counts for, as upstream's unanchored
+/// `^(\d+)\.log(\..*)?` matches it: leading decimal digits followed by
+/// `.log`, whatever comes after (`3.log`, `3.log.<rotation>`, and also
+/// `3.logx`). A number past `u32` is skipped (upstream gives up and counts
+/// `0`; skipping keeps every smaller attempt counted).
 fn log_attempt(name: &str) -> Option<u32> {
-    let (n, rest) = name.split_once('.')?;
-    let ok = !n.is_empty()
-        && n.bytes().all(|b| b.is_ascii_digit())
-        && (rest == "log" || rest.starts_with("log."));
-    ok.then(|| n.parse().ok())?
+    let digits = name.bytes().take_while(u8::is_ascii_digit).count();
+    let (n, rest) = name.split_at_checked(digits)?;
+    (digits > 0 && rest.starts_with(".log"))
+        .then(|| n.parse().ok())
+        .flatten()
 }
 
 #[cfg(test)]
@@ -1196,7 +1178,7 @@ mod tests {
             "x.log",
             "7.txt",
             "-1.log",
-            "1.logx",
+            "99999999999.log",
         ] {
             std::fs::write(dir.join(f), b"").unwrap();
         }
@@ -1204,6 +1186,14 @@ mod tests {
         assert_eq!(restart_count_from_log_dir(&root, &pod, "c"), 3);
         std::fs::write(dir.join("5.log"), b"").unwrap();
         assert_eq!(restart_count_from_log_dir(&root, &pod, "c"), 6);
+        // Upstream's regex is not anchored at the end: `8.logx` counts 8,
+        // and as the highest attempt it decides the count.
+        std::fs::write(dir.join("8.logx"), b"").unwrap();
+        assert_eq!(restart_count_from_log_dir(&root, &pod, "c"), 9);
+        assert_eq!(log_attempt("8.logx"), Some(8));
+        assert_eq!(log_attempt("12.log.20261214-120000.000000001"), Some(12));
+        assert_eq!(log_attempt("12.lo"), None);
+        assert_eq!(log_attempt(".log"), None);
         assert_eq!(restart_count_from_log_dir(&root, &pod, "other"), 0);
         drop(std::fs::remove_dir_all(&root));
     }

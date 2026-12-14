@@ -102,6 +102,14 @@ pub struct ContainerView {
     pub current_message: String,
     /// `lastState.terminated.message` of an exited [`Self::previous`].
     pub previous_message: String,
+    /// F-340: the termination of an exited [`Self::current`] the runtime no
+    /// longer holds, as published (rendered verbatim instead of one derived
+    /// from `current`).
+    pub current_carried: Option<v1::ContainerStateTerminated>,
+    /// F-340: `lastState.terminated` as published — for a [`Self::previous`]
+    /// the runtime no longer holds, or kept for the same container adopted
+    /// with no older incarnation — rendered verbatim.
+    pub last_state_carried: Option<v1::ContainerStateTerminated>,
     /// The pod's runtime handler binds read-only mounts recursively
     /// ([`crate::runtime::PodRuntime::supports_recursive_read_only_for_handler`]):
     /// resolves `volumeMounts[].recursiveReadOnly` of the status
@@ -442,7 +450,12 @@ fn container_status_inner(
         volume_mounts: volume_mount_statuses(&v.spec, v.supports_recursive_read_only),
         ..v1::ContainerStatus::default()
     };
-    if let Some(prev) = &v.previous {
+    if let Some(t) = &v.last_state_carried {
+        st.last_state = v1::ContainerState {
+            terminated: Some(Box::new(t.clone())),
+            ..v1::ContainerState::default()
+        };
+    } else if let Some(prev) = &v.previous {
         if prev.state == ContainerRunState::Exited {
             st.last_state = v1::ContainerState {
                 terminated: Some(Box::new(terminated(prev, &v.previous_message))),
@@ -485,17 +498,21 @@ fn container_status_inner(
                     st.resources = v.resources.clone().map(Box::new);
                 }
                 ContainerRunState::Exited => {
+                    let term = v
+                        .current_carried
+                        .clone()
+                        .unwrap_or_else(|| terminated(c, &v.current_message));
                     if let Some((r, m)) = &v.waiting {
                         // Restart pending (back-off): Waiting + lastState = this exit.
                         st.state = waiting_state(r, m);
                         st.last_state = v1::ContainerState {
-                            terminated: Some(Box::new(terminated(c, &v.current_message))),
+                            terminated: Some(Box::new(term)),
                             ..v1::ContainerState::default()
                         };
                         st.ready = false;
                     } else {
                         st.state = v1::ContainerState {
-                            terminated: Some(Box::new(terminated(c, &v.current_message))),
+                            terminated: Some(Box::new(term)),
                             ..v1::ContainerState::default()
                         };
                         // Upstream `kubelet_pods.go`: a regular init container is
@@ -1016,6 +1033,8 @@ fn same_view(a: &ContainerView, b: &ContainerView) -> bool {
         allocated,
         current_message,
         previous_message,
+        current_carried,
+        last_state_carried,
         supports_recursive_read_only,
     } = a;
     *sidecar == b.sidecar
@@ -1030,6 +1049,8 @@ fn same_view(a: &ContainerView, b: &ContainerView) -> bool {
         && *started_image == b.started_image
         && *current_message == b.current_message
         && *previous_message == b.previous_message
+        && *current_carried == b.current_carried
+        && *last_state_carried == b.last_state_carried
         // Only `name` / `image` (strings, compared exactly) are read from the
         // spec; the rest is compared too (numerically for its quantities),
         // which can only cause a recomputation.
