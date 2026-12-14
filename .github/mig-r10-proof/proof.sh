@@ -13,7 +13,13 @@
 #       r10b_apiservice_dup_local_then_remote / r10b_apiservice_dup_remote_then_local
 # (c) a real K3s v1.37.2 embedded-etcd snapshot (metrics-server, servicelb and traefik disabled) with one APIService
 #     key changed by etcdctl, imported with --skip-rejects: exit 6 and that key a MANDATORY reject
-#       r10c_apiservice_key_with_lease         the automanaged v1.apps value re-put unchanged under a 3600 s lease
+#       r10c_apiservice_remote_key_with_lease  a REMOTE v1beta1.metrics.k8s.io (spec.service set) put under a 3600 s
+#                                              lease (coordinator re-rule 2026-12-14); INFO NOT_COVERED if the lease
+#                                              is gone right after the snapshot
+#       r10c_v1apps_leased_skipped_control     the automanaged v1.apps value re-put unchanged under a lease: a
+#                                              managed local is SKIPPED leased or not -> exit 0, v1.apps in
+#                                              skipped_keys (managed-local reason), not rejected, and its K3s uid not
+#                                              in the target store files (a test ConfigMap's uid there = positive control)
 #       r10c_apiservice_unreadable_value       garbage bytes at apiservices/v1.garbage.example.com
 #       r10c_control_clean_snapshot            the same cluster unchanged, --skip-rejects --dry-run: exit 0 and no
 #                                              APIService reject (shows (c) is caused by the lease / the bytes)
@@ -186,6 +192,8 @@ ec get "$AS/v1.apps" --print-value-only >"$W/v1apps.val" 2>"$O/etcdctl.err" && [
 truncate -s -1 "$W/v1apps.val"   # --print-value-only appends a newline
 snap() { "$K3S" etcd-snapshot save --data-dir "$K3S_DATA" --name "$1" --etcd-snapshot-compress=false >>"$O/k3s.log" 2>&1 || die "snapshot $1"
   ls -1 "$K3S_DATA"/server/db/snapshots/"$1"* | head -n 1; }
+kc create configmap -n default r10c-uid-control --from-literal=k=v >/dev/null 2>>"$O/etcdctl.err" || die "control configmap"
+CTL_UID=$(kc get configmap -n default r10c-uid-control -o jsonpath='{.metadata.uid}' 2>/dev/null || true); [ -n "$CTL_UID" ] || die "control configmap uid"
 SN_CLEAN=$(snap clean)
 LEASE=$(ec lease grant 3600 2>>"$O/etcdctl.err" | awk '/granted/{print $2}'); [ -n "$LEASE" ] || die "lease grant"
 ec put "$AS/v1.apps" --lease="$LEASE" <"$W/v1apps.val" >>"$O/etcdctl.err" 2>&1 || die "put v1.apps with lease"
@@ -194,6 +202,25 @@ lease_at=$(ec get "$AS/v1.apps" -w json 2>/dev/null | python3 -I -c 'import json
 note "premise: v1.apps lease right after the leased snapshot = $lease_at (granted $LEASE, decimal in etcd json)"
 ec put "$AS/v1.apps" <"$W/v1apps.val" >>"$O/etcdctl.err" 2>&1 || die "re-put v1.apps without lease"
 ec lease revoke "$LEASE" >>"$O/etcdctl.err" 2>&1 || true
+# re-rule: a REMOTE registration under a lease (metrics-server is disabled, so v1beta1.metrics.k8s.io is free)
+V1APPS_UID=$(python3 -I -c 'import json, sys; print(json.load(open(sys.argv[1], "rb"))["metadata"]["uid"])' "$W/v1apps.val") || die "v1.apps uid"
+python3 -I - "$W/v1apps.val" "$W/remote.val" <<'PY' || die "remote APIService value"
+import json, sys
+v = json.loads(open(sys.argv[1], "rb").read())
+m = v["metadata"]; m["name"] = "v1beta1.metrics.k8s.io"; m["uid"] = "c8000000-0000-4000-8000-000000000001"
+(m.get("labels") or {}).pop("kube-aggregator.kubernetes.io/automanaged", None)
+v["spec"] = {"group": "metrics.k8s.io", "version": "v1beta1", "groupPriorityMinimum": 100, "versionPriority": 100,
+             "insecureSkipTLSVerify": True, "service": {"namespace": "kube-system", "name": "metrics-server", "port": 443}}
+v.pop("status", None)
+open(sys.argv[2], "w").write(json.dumps(v, separators=(",", ":")))
+PY
+LEASE2=$(ec lease grant 3600 2>>"$O/etcdctl.err" | awk '/granted/{print $2}'); [ -n "$LEASE2" ] || die "lease grant 2"
+ec put "$AS/v1beta1.metrics.k8s.io" --lease="$LEASE2" <"$W/remote.val" >>"$O/etcdctl.err" 2>&1 || die "put remote APIService with lease"
+SN_LREM=$(snap leasedremote)
+lrem_at=$(ec get "$AS/v1beta1.metrics.k8s.io" -w json 2>/dev/null | python3 -I -c 'import json, sys; print(json.load(sys.stdin)["kvs"][0].get("lease", 0))' 2>/dev/null || echo "?")
+note "premise: v1beta1.metrics.k8s.io lease right after the leasedremote snapshot = $lrem_at (granted $LEASE2; the apiserver drops it on any update)"
+ec del "$AS/v1beta1.metrics.k8s.io" >>"$O/etcdctl.err" 2>&1 || true
+ec lease revoke "$LEASE2" >>"$O/etcdctl.err" 2>&1 || true
 printf '\000\001\377not-an-apiservice' | ec put "$AS/v1.garbage.example.com" >>"$O/etcdctl.err" 2>&1 || die "put garbage"
 SN_GARB=$(snap garbage)
 ec del "$AS/v1.garbage.example.com" >>"$O/etcdctl.err" 2>&1 || true
@@ -227,8 +254,23 @@ imp r10c-control "$SN_CLEAN" - --skip-rejects --dry-run
 asrej=$(tr ';' '\n' <<<"$IREJ" | grep -c "^$AS/" || true)
 why="clean K3s snapshot --skip-rejects --dry-run: rc=$IRC, APIService rejects $asrej; rejects: ${IREJ:0:400}; error: $(emsg)"
 if [ "$IRC" = 0 ] && [ "$asrej" = 0 ]; then case_line r10c_control_clean_snapshot PASS "$why"; else case_line r10c_control_clean_snapshot FAIL "$why"; fi
+imp r10c-lremote "$SN_LREM" - --skip-rejects
+if [ "$lrem_at" = 0 ] || [ "$lrem_at" = "?" ]; then
+  echo "CASE r10c_apiservice_remote_key_with_lease INFO NOT_COVERED premise: lease gone right after the snapshot ($lrem_at); import rc=$IRC rejects ${IREJ:0:200}" | tee -a "$O/cases.txt"
+else want6 r10c_apiservice_remote_key_with_lease "$AS/v1beta1.metrics.k8s.io" "remote v1beta1.metrics.k8s.io (spec.service) under a 3600 s lease (--skip-rejects)"; fi
 imp r10c-lease "$SN_LEASE" - --skip-rejects
-want6 r10c_apiservice_key_with_lease "$AS/v1.apps" "v1.apps under a 3600 s lease (--skip-rejects)"
+v1skip=$(python3 -I -c 'import json, sys
+d = json.loads(sys.argv[1]); k = sys.argv[2] + "/v1.apps"
+s = [x for x in d.get("skipped_keys") or [] if x.get("key") == k]
+print(("yes:" + s[0].get("reason", "")[:80].replace(" ", "_")) if s else "no")' "$IJ" "$AS" 2>/dev/null || echo "?")
+v1rej=$(tr ';' '\n' <<<"$IREJ" | grep -c "^$AS/v1.apps=" || true)
+DDL=$W/dd-r10c-lease; ks_in=no; v1_in=no
+[ -d "$DDL" ] && grep -rqaF "$CTL_UID" "$DDL" && ks_in=yes
+[ -d "$DDL" ] && grep -rqaF "$V1APPS_UID" "$DDL" && v1_in=yes
+why="v1.apps (automanaged local) under a 3600 s lease (--skip-rejects): rc=$IRC, skipped: $v1skip, rejected: $v1rej, data dir created: $ICREATED, K3s v1.apps uid $V1APPS_UID in target files: $v1_in, default/r10c-uid-control uid in target files (positive control): $ks_in; error: $(emsg)"
+if [ "$ks_in" != yes ]; then echo "CASE r10c_v1apps_leased_skipped_control INFO NOT_COVERED target store not greppable for uids (control uid absent); $why" | tee -a "$O/cases.txt"
+elif [ "$IRC" = 0 ] && [[ "$v1skip" == yes:* ]] && [ "$v1rej" = 0 ] && [ "$ICREATED" = yes ] && [ "$v1_in" = no ]; then case_line r10c_v1apps_leased_skipped_control PASS "$why"
+else case_line r10c_v1apps_leased_skipped_control FAIL "$why (want exit 0, skipped with the managed-local reason, not written)"; fi
 imp r10c-garbage "$SN_GARB" - --skip-rejects
 want6 r10c_apiservice_unreadable_value "$AS/v1.garbage.example.com" "unreadable APIService value (--skip-rejects)"
 imp r11c-pct "$SN_PCT" - --skip-rejects
