@@ -1,0 +1,42 @@
+# DO-NOT-LAND: branch-only verify of the F-333 format validation work.
+name: rc17-crd-formats-verify
+on:
+  push:
+    branches: [t3/rc17-crd-formats-verify-*]
+permissions:
+  contents: read
+env:
+  REV: 4f26a4de482a897e22b8f79ecd36a7f39a8ea6c6
+  CARGO_TERM_COLOR: never
+  CARGO_INCREMENTAL: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+  CARGO_PROFILE_DEV_DEBUG: "0"
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        leg: [schema]
+    name: ${{ matrix.leg }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - run: git checkout -q "$REV" && git log --oneline -1
+      - uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+      - uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-nextest@0.9.152
+      - name: rk-schema fmt + clippy + tests
+        run: |
+          set +e
+          cargo fmt --all -- --check; a=$?
+          cargo clippy --locked -p rk-schema --no-deps --all-targets -j 4 -- -D warnings; b=$?
+          cargo nextest run --locked -p rk-schema --no-fail-fast --build-jobs 4; c=$?
+          echo "fmt=$a clippy=$b test=$c"
+          [ $a = 0 ] && [ $b = 0 ] && [ $c = 0 ]
