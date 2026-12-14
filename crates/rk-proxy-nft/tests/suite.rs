@@ -12,18 +12,18 @@ use rk_api_discovery::{Endpoint, EndpointConditions, EndpointPort, EndpointSlice
 use rk_api_meta::{IntOrString, ObjectMeta};
 use rk_proxy_model::{LABEL_SERVICE_NAME, Protocol, ProxyConfig, ProxyState, diff};
 use rk_proxy_nft::{
-    ApplyKind, BatchAckOutcome, BatchReplyFilter, ERRNO_EBUSY, ERRNO_EEXIST, ERRNO_EINVAL,
-    ERRNO_ENOENT, FakeNftBackend, NF_INET_FORWARD, NF_INET_LOCAL_OUT, NF_INET_POST_ROUTING,
-    NF_INET_PRE_ROUTING, NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END, NFPROTO_INET, NFT_MSG_GETGEN,
-    NFT_MSG_NEWGEN, NFT_MSG_NEWTABLE, NLM_F_ACK, NLM_F_REQUEST, NLMSG_ERROR, NLMSG_HDRLEN,
-    NftBatch, NftError, NftErrorKind, NftOp, PRIO_DSTNAT, PRIO_FILTER, PRIO_MANGLE_FORWARD,
-    PRIO_SRCNAT, ProxyNftApplier, RUSTKUBE_MASQ_MARK, RUSTKUBE_MASQ_MASK, RUSTKUBE_TABLE,
-    SET_HAIRPIN_V4, SET_NODEPORT_VMAP_V4, SET_SVC_DNAT_SINGLE_V4, SET_SVC_REJECT_V4,
-    SET_SVC_VMAP_V4, TAILSCALE_BYPASS_MARK, TAILSCALE_RESERVED_MASK, TAILSCALE_SUBNET_MARK, align4,
-    decode_batch_headers, encode_endpoint_v4, encode_getgen_request, encode_hairpin_v4,
-    encode_ifname16, encode_svc_key_v4, nft_bitwise_and_params, nft_bitwise_or_params,
-    nft_msg_type, nla_iter, parse_batch_ack, parse_batch_commit_reply, parse_genid_reply,
-    parse_genid_reply_for_pid,
+    ApplyKind, BatchAckOutcome, BatchReplyFilter, CtEntry, CtTuple, ERRNO_EBUSY, ERRNO_EEXIST,
+    ERRNO_EINVAL, ERRNO_ENOENT, FakeNftBackend, NF_INET_FORWARD, NF_INET_LOCAL_OUT,
+    NF_INET_POST_ROUTING, NF_INET_PRE_ROUTING, NFNL_MSG_BATCH_BEGIN, NFNL_MSG_BATCH_END,
+    NFPROTO_INET, NFPROTO_IPV4, NFPROTO_IPV6, NFT_MSG_GETGEN, NFT_MSG_NEWGEN, NFT_MSG_NEWTABLE,
+    NLM_F_ACK, NLM_F_REQUEST, NLMSG_ERROR, NLMSG_HDRLEN, NftBatch, NftError, NftErrorKind, NftOp,
+    PRIO_DSTNAT, PRIO_FILTER, PRIO_MANGLE_FORWARD, PRIO_SRCNAT, ProxyNftApplier,
+    RUSTKUBE_MASQ_MARK, RUSTKUBE_MASQ_MASK, RUSTKUBE_TABLE, SET_HAIRPIN_V4, SET_NODEPORT_VMAP_V4,
+    SET_SVC_DNAT_SINGLE_V4, SET_SVC_REJECT_V4, SET_SVC_VMAP_V4, TAILSCALE_BYPASS_MARK,
+    TAILSCALE_RESERVED_MASK, TAILSCALE_SUBNET_MARK, align4, decode_batch_headers,
+    encode_endpoint_v4, encode_getgen_request, encode_hairpin_v4, encode_ifname16,
+    encode_svc_key_v4, nft_bitwise_and_params, nft_bitwise_or_params, nft_msg_type, nla_iter,
+    parse_batch_ack, parse_batch_commit_reply, parse_genid_reply, parse_genid_reply_for_pid,
 };
 
 /// R5 P1-2: a restarted (or same-owner restoring) applier must adopt the
@@ -13781,4 +13781,290 @@ mod r6_owned_batches {
                 .any(|op| matches!(op, NftOp::CreateTableExclusive { .. }))
         }));
     }
+}
+
+/// A UDP (or other `proto`) conntrack entry `src -> dst` translated to `be`.
+fn rc16fc07_flow(proto: u8, src: (&str, u16), dst: (&str, u16), be: (&str, u16)) -> CtEntry {
+    let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+    let family = if ip(dst.0).is_ipv6() {
+        NFPROTO_IPV6
+    } else {
+        NFPROTO_IPV4
+    };
+    let tuple = |(a, ap): (&str, u16), (b, bp): (&str, u16)| CtTuple {
+        src_ip: ip(a),
+        dst_ip: ip(b),
+        proto,
+        src_port: ap,
+        dst_port: bp,
+    };
+    CtEntry {
+        family,
+        orig: tuple(src, dst),
+        reply: tuple(be, src),
+        id: None,
+    }
+}
+
+/// An `EndpointSlice` of `svc` (port name `p0`) with `(ip, ready, serving,
+/// terminating)` endpoints, its address type taken from the first address.
+fn rc16fc07_eps(
+    svc: &str,
+    proto: &str,
+    port: i32,
+    eps: &[(&str, bool, bool, bool)],
+) -> EndpointSlice {
+    let mut slice = r6_make_eps(svc, proto, port, &[]);
+    if eps.first().is_some_and(|e| e.0.contains(':')) {
+        slice.address_type = "IPv6".to_owned();
+    }
+    slice.endpoints = Some(
+        eps.iter()
+            .map(|&(ip, ready, serving, terminating)| Endpoint {
+                addresses: Some(vec![ip.to_owned()]),
+                conditions: EndpointConditions {
+                    ready: Some(ready),
+                    serving: Some(serving),
+                    terminating: Some(terminating),
+                },
+                node_name: Some("node-b".to_owned()),
+                ..Endpoint::default()
+            })
+            .collect(),
+    );
+    slice
+}
+
+/// RC16FC-07-A2-2 / R3-1 / R3-2: a default stop keeps the table, so UDP flows
+/// seen while no proxy ran are translated by the kept rules. The adopting
+/// applier's first sync deletes the stale ones, by upstream `CleanStaleEntries`
+/// (v1.37.3 `pkg/proxy/conntrack/cleanup.go`): a flow to a UDP Service frontend
+/// survives only when its reply source is a SERVING endpoint (a draining one
+/// included, policy and termination ignored); an `ip:port` frontend is judged
+/// alone (a live flow to a ClusterIP on another Service's NodePort number
+/// survives); a NodePort matches only the destinations its rules serve (all
+/// local addresses minus excluded CGNAT, or the explicit `node_port_addresses`),
+/// so unrelated DNAT on that port survives. TCP and SCTP are never touched, and a
+/// fresh (non-adopting) sync reconciles nothing.
+#[test]
+fn rc16fc07_adopted_table_reconciles_udp_flows_like_upstream() {
+    use std::sync::Arc;
+
+    use rk_proxy_nft::{FakeConntrackCleaner, LocalRouteTable};
+
+    let svcs = [
+        r6_make_svc("dns", "10.96.95.1", "UDP", 53, 5353, 30_553, "None"),
+        r6_make_svc("dns6", "fd00:96::1", "UDP", 53, 5353, 30_554, "None"),
+        r6_make_svc("coll", "10.96.95.8", "UDP", 30_553, 30_553, 0, "None"),
+        r6_make_svc("web", "10.96.95.2", "TCP", 80, 8080, 0, "None"),
+    ];
+    let (t, f) = (true, false);
+    let state = |cfg: &ProxyConfig, new: bool| {
+        // old: A and C ready, fd00:244::1; new: A draining (serving), B ready,
+        // C terminating and no longer serving, fd00:244::2.
+        let dns: &[(&str, bool, bool, bool)] = if new {
+            &[
+                ("10.244.31.1", f, t, t),
+                ("10.244.31.2", t, t, f),
+                ("10.244.31.3", f, f, t),
+            ]
+        } else {
+            &[("10.244.31.1", t, t, f), ("10.244.31.3", t, t, f)]
+        };
+        let dns6 = if new { "fd00:244::2" } else { "fd00:244::1" };
+        ProxyState::from_snapshots(
+            cfg,
+            &svcs,
+            &[
+                rc16fc07_eps("dns", "UDP", 5353, dns),
+                rc16fc07_eps("dns6", "UDP", 5353, &[(dns6, t, t, f)]),
+                rc16fc07_eps("coll", "UDP", 30_553, &[("10.244.32.1", t, t, f)]),
+                rc16fc07_eps("web", "TCP", 8080, &[("10.244.31.9", t, t, f)]),
+            ],
+        )
+    };
+    let (udp, tcp, sctp) = (17, 6, 132);
+    let cl = ("10.244.40.5", 40_000);
+    let ext = ("198.51.100.50", 5000);
+    let vip_a = rc16fc07_flow(udp, cl, ("10.96.95.1", 53), ("10.244.31.1", 5353));
+    let vip_b = rc16fc07_flow(
+        udp,
+        ("10.244.40.6", 1),
+        ("10.96.95.1", 53),
+        ("10.244.31.2", 5353),
+    );
+    let vip_c = rc16fc07_flow(
+        udp,
+        ("10.244.40.7", 1),
+        ("10.96.95.1", 53),
+        ("10.244.31.3", 5353),
+    );
+    let coll = rc16fc07_flow(udp, cl, ("10.96.95.8", 30_553), ("10.244.32.1", 30_553));
+    let unrelated = rc16fc07_flow(udp, cl, ("198.51.100.77", 30_553), ("10.0.0.5", 30_553));
+    let np_live = rc16fc07_flow(udp, ext, ("192.0.2.10", 30_553), ("10.244.31.1", 5353));
+    let np_stale = rc16fc07_flow(udp, ext, ("192.0.2.10", 30_553), ("10.244.31.3", 5353));
+    let np_host = rc16fc07_flow(udp, ext, ("192.0.2.10", 30_553), ("192.0.2.10", 30_553));
+    let np_other = rc16fc07_flow(udp, ext, ("192.0.2.11", 30_553), ("10.244.31.3", 5353));
+    let np_cgnat = rc16fc07_flow(udp, ext, ("198.18.1.1", 30_553), ("10.244.31.3", 5353));
+    let np6_stale = rc16fc07_flow(
+        udp,
+        ("2001:db8::99", 7),
+        ("2001:db8::10", 30_554),
+        ("fd00:244::1", 5353),
+    );
+    let vip6 = rc16fc07_flow(
+        udp,
+        ("fd00:244::9", 7),
+        ("fd00:96::1", 53),
+        ("fd00:244::2", 5353),
+    );
+    let tcp_flow = rc16fc07_flow(tcp, cl, ("10.96.95.2", 80), ("10.244.31.3", 8080));
+    let sctp_flow = rc16fc07_flow(sctp, cl, ("10.96.95.1", 53), ("10.244.31.3", 5353));
+    let all = [
+        vip_a, vip_b, vip_c, coll, unrelated, np_live, np_stale, np_host, np_other, np_cgnat,
+        np6_stale, vip6, tcp_flow, sctp_flow,
+    ];
+    let local = ["192.0.2.10", "192.0.2.11", "198.18.1.1", "2001:db8::10"]
+        .map(|a| a.parse::<IpAddr>().unwrap())
+        .to_vec();
+
+    for explicit in [false, true] {
+        let mut cfg = ProxyConfig::for_node("node-a");
+        cfg.tailscale.exclude_cgnat_from_nodeport = true;
+        cfg.tailscale.cgnat_v4 =
+            rk_proxy_model::Ipv4Cidr::new(Ipv4Addr::new(198, 18, 0, 0), 15).unwrap();
+        if explicit {
+            cfg.node_port_addresses = ["192.0.2.10", "198.18.1.1", "2001:db8::10"]
+                .map(|a| a.parse::<IpAddr>().unwrap())
+                .to_vec();
+        }
+        let b = Arc::new(FakeNftBackend::new());
+        let cleaner = FakeConntrackCleaner::new();
+        let local = local.clone();
+        let applier = |b: &Arc<FakeNftBackend>| {
+            let local = local.clone();
+            ProxyNftApplier::new(Arc::clone(b))
+                .unwrap()
+                .with_conntrack_cleaner(cleaner.clone())
+                .with_node_port_addr_discoverer(move |_| Ok(local.clone()))
+                .with_local_route_table_discoverer(|| Ok(LocalRouteTable::default()))
+        };
+        let mut first = applier(&b);
+        first.sync_full(&state(&cfg, false)).unwrap();
+        assert!(
+            cleaner.reconciles().is_empty(),
+            "a fresh table reconciles nothing"
+        );
+        drop(first); // default stop: the table stays
+
+        for e in all {
+            cleaner.insert_entry(e);
+        }
+        let mut next = adopt_live_marker(applier(&b), &b);
+        next.sync_full(&state(&cfg, true)).unwrap();
+        assert!(!next.has_pending_udp_evictions());
+        let mut kept = vec![
+            vip_a, vip_b, coll, unrelated, np_live, np_cgnat, vip6, tcp_flow, sctp_flow,
+        ];
+        if explicit {
+            // 192.0.2.11 is local but not a NodePort address; a listed CGNAT
+            // address is still excluded.
+            kept = vec![
+                vip_a, vip_b, coll, unrelated, np_live, np_other, np_cgnat, vip6, tcp_flow,
+                sctp_flow,
+            ];
+        }
+        let left = cleaner.entries();
+        let order = |v: &[CtEntry]| {
+            all.iter()
+                .filter(|e| v.contains(e))
+                .copied()
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(order(&left), order(&kept), "explicit={explicit}");
+        assert_eq!(cleaner.reconciles().len(), 1);
+
+        // A no longer serving: its flow is stale now (an ordinary diff does
+        // not sweep; a new adoption does).
+        drop(next);
+        let gone = ProxyState::from_snapshots(
+            &cfg,
+            &svcs,
+            &[
+                rc16fc07_eps(
+                    "dns",
+                    "UDP",
+                    5353,
+                    &[("10.244.31.1", f, f, t), ("10.244.31.2", t, t, f)],
+                ),
+                rc16fc07_eps("dns6", "UDP", 5353, &[("fd00:244::2", t, t, f)]),
+                rc16fc07_eps("coll", "UDP", 30_553, &[("10.244.32.1", t, t, f)]),
+                rc16fc07_eps("web", "TCP", 8080, &[("10.244.31.9", t, t, f)]),
+            ],
+        );
+        let mut third = adopt_live_marker(applier(&b), &b);
+        third.sync_full(&gone).unwrap();
+        assert!(!cleaner.entries().contains(&vip_a), "explicit={explicit}");
+        assert!(cleaner.entries().contains(&vip_b));
+    }
+}
+
+/// RC16FC-07-R3-3: a failed adoption sweep stays queued and every retry judges
+/// flows by the LAST committed state: B is committed, the sweep fails, C is
+/// added (the sweep fails again) and new flows reach C; the successful retry
+/// keeps the C and B flows and deletes only the A flow.
+#[test]
+fn rc16fc07_failed_adoption_sweep_retries_against_the_latest_state() {
+    use std::sync::Arc;
+
+    use rk_proxy_nft::FakeConntrackCleaner;
+
+    let cfg = ProxyConfig::for_node("node-a");
+    let svcs = [r6_make_svc("dns", "10.96.95.1", "UDP", 53, 5353, 0, "None")];
+    let st = |ips: &[&str]| {
+        ProxyState::from_snapshots(&cfg, &svcs, &[r6_make_eps("dns", "UDP", 5353, ips)])
+    };
+    let (a, b_only, b_c) = (
+        st(&["10.244.31.1"]),
+        st(&["10.244.31.2"]),
+        st(&["10.244.31.2", "10.244.31.3"]),
+    );
+    let to = |src: &str, be: &str| rc16fc07_flow(17, (src, 9), ("10.96.95.1", 53), (be, 5353));
+    let (fa, fb, fc) = (
+        to("10.244.40.1", "10.244.31.1"),
+        to("10.244.40.2", "10.244.31.2"),
+        to("10.244.40.3", "10.244.31.3"),
+    );
+    let dump_failed = || NftError::new(NftErrorKind::Io, "ct", "dump failed");
+
+    let backend = Arc::new(FakeNftBackend::new());
+    let cleaner = FakeConntrackCleaner::new();
+    let applier = || {
+        ProxyNftApplier::new(Arc::clone(&backend))
+            .unwrap()
+            .with_conntrack_cleaner(cleaner.clone())
+    };
+    let mut first = applier();
+    first.sync_full(&a).unwrap();
+    drop(first);
+    cleaner.insert_entry(fa);
+    cleaner.insert_entry(fb);
+
+    let mut next = adopt_live_marker(applier(), &backend);
+    cleaner.inject_reconcile_error(dump_failed());
+    let err = next.sync_full(&b_only).unwrap_err();
+    assert!(err.nft_committed(), "the cutover itself committed: {err}");
+    assert!(next.has_pending_udp_evictions(), "reconcile stays queued");
+
+    cleaner.inject_reconcile_error(dump_failed());
+    let err = next.apply_diff(&diff(&b_only, &b_c), &b_c).unwrap_err();
+    assert!(err.nft_committed(), "C is live: {err}");
+    assert!(next.has_pending_udp_evictions());
+    cleaner.insert_entry(fc); // a new session to C
+    assert_eq!(cleaner.entries(), vec![fa, fb, fc], "nothing deleted yet");
+
+    next.apply_diff(&diff(&b_c, &b_c), &b_c).unwrap();
+    assert!(!next.has_pending_udp_evictions());
+    assert_eq!(cleaner.entries(), vec![fb, fc]);
+    assert_eq!(cleaner.reconciles().len(), 1);
 }

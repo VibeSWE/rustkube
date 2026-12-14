@@ -358,6 +358,15 @@ pub struct ServicePortRule {
     /// `externalTrafficPolicy: Local`), used for in-cluster pod and host-local traffic hitting an
     /// `externalTrafficPolicy: Local` VIP or NodePort.
     pub cluster_endpoints: Vec<BackendEndpoint>,
+    /// Sorted, deduplicated endpoints whose EndpointSlice condition `serving` holds
+    /// (omitted = `true`), whatever their readiness, termination, node, zone hints or
+    /// the traffic policies: the backends an established UDP flow may stay translated
+    /// to (upstream `pkg/proxy/conntrack/cleanup.go` `CleanStaleEntries` keeps every
+    /// `IsServing()` endpoint so a Service change never breaks existing flows). An
+    /// address listed by several entries counts once, a non-terminating entry winning
+    /// over a terminating one (upstream `endpointslicecache.go` `addEndpoints`).
+    /// Never a new-connection target by itself.
+    pub serving_endpoints: Vec<BackendEndpoint>,
     /// Distinct ready (non-terminating) node-local endpoint IPs serving this ServicePort.
     pub local_ready_ips: BTreeSet<IpAddr>,
     /// Service-wide count of distinct ready (non-terminating) node-local endpoint IPs for this

@@ -1,7 +1,7 @@
 //! Pure deterministic compiler transforming Kubernetes `v1/Service` and
 //! `discovery.k8s.io/v1/EndpointSlice` snapshots into [`ProxyState`].
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, btree_map};
 use std::net::IpAddr;
 
 use rk_api_core::{Service, ServicePort};
@@ -278,6 +278,7 @@ fn compile_service(
                 internal_endpoints: resolved.internal,
                 external_endpoints: resolved.external,
                 cluster_endpoints: resolved.cluster,
+                serving_endpoints: resolved.serving,
                 local_ready_ips: resolved.local_ready_ips,
                 local_endpoint_count: 0,
             });
@@ -388,6 +389,7 @@ struct ResolvedEndpoints {
     internal: Vec<BackendEndpoint>,
     external: Vec<BackendEndpoint>,
     cluster: Vec<BackendEndpoint>,
+    serving: Vec<BackendEndpoint>,
     local_ready_ips: BTreeSet<IpAddr>,
     app_protocol: Option<String>,
 }
@@ -399,6 +401,9 @@ struct EndpointBuckets {
     all_primary_have_zone_hints: bool,
     terminating_all: Vec<BackendEndpoint>,
     terminating_local: Vec<BackendEndpoint>,
+    /// Every addressed endpoint by target, `(terminating, serving)` of the entry
+    /// that counts for it: the first seen, replaced by any non-terminating one.
+    conditions: BTreeMap<BackendEndpoint, (bool, bool)>,
     app_protocol: Option<String>,
 }
 
@@ -411,6 +416,7 @@ impl EndpointBuckets {
             all_primary_have_zone_hints: true,
             terminating_all: Vec::new(),
             terminating_local: Vec::new(),
+            conditions: BTreeMap::new(),
             app_protocol: None,
         }
     }
@@ -461,11 +467,18 @@ fn resolve_endpoints(
         }
     };
     let local_ready_ips = collect_unique_local_ips(&buckets);
+    let serving = buckets
+        .conditions
+        .iter()
+        .filter(|&(_, &(_, serving))| serving)
+        .map(|(&ep, _)| ep)
+        .collect();
 
     ResolvedEndpoints {
         internal,
         external,
         cluster,
+        serving,
         local_ready_ips,
         app_protocol: buckets.app_protocol,
     }
@@ -483,6 +496,30 @@ fn classify_endpoint(
     // Per discovery.k8s.io/v1 EndpointConditions: omitted `serving` defaults to `true`
     // independent of `ready`.
     let is_serving = ep.conditions.serving.unwrap_or(true);
+
+    // Per discovery.k8s.io/v1 Endpoint: kube-proxy uses ONLY the first address of each
+    // logical Endpoint entry (`endpoint.addresses.first()`).
+    let Some(raw_addr) = ep.addresses.as_deref().and_then(<[String]>::first) else {
+        return;
+    };
+    let Ok(ip) = raw_addr.trim().parse::<IpAddr>() else {
+        return;
+    };
+    if IpFamily::of_ip(ip) != family || ip.is_unspecified() {
+        return;
+    }
+    let target = BackendEndpoint::new(ip, target_port);
+    // Upstream `addEndpoints`: the first entry for an address counts unless a
+    // non-terminating one follows.
+    match buckets.conditions.entry(target) {
+        btree_map::Entry::Vacant(v) => {
+            v.insert((is_terminating, is_serving));
+        }
+        btree_map::Entry::Occupied(mut o) if !is_terminating => {
+            o.insert((is_terminating, is_serving));
+        }
+        btree_map::Entry::Occupied(_) => {}
+    }
 
     // KEP-1669: non-serving endpoints MUST NEVER receive traffic.
     if !is_serving {
@@ -506,18 +543,6 @@ fn classify_endpoint(
             _ => (false, false),
         };
 
-    // Per discovery.k8s.io/v1 Endpoint: kube-proxy uses ONLY the first address of each
-    // logical Endpoint entry (`endpoint.addresses.first()`).
-    let Some(raw_addr) = ep.addresses.as_deref().and_then(<[String]>::first) else {
-        return;
-    };
-    let Ok(ip) = raw_addr.trim().parse::<IpAddr>() else {
-        return;
-    };
-    if IpFamily::of_ip(ip) != family || ip.is_unspecified() {
-        return;
-    }
-    let target = BackendEndpoint::new(ip, target_port);
     if is_primary {
         buckets.primary_all.push(target);
         if is_local {

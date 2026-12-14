@@ -27,10 +27,10 @@ use crate::backend::{
     TableInventory,
 };
 use crate::conntrack::{
-    ConntrackCleaner, LocalRouteTable, UdpAllowedSourceRanges, UdpConntrackEviction,
-    UdpConntrackTuple, UdpDstPrefixMatcher, UdpExposureOrigins, UdpExposurePolicy,
-    UdpSourceClassifier, discover_local_node_port_addrs, discover_local_node_port_addrs_via,
-    discover_local_route_table, discover_local_route_table_via,
+    ConntrackCleaner, LocalRouteTable, NodePortDestinations, UdpAllowedSourceRanges,
+    UdpConntrackEviction, UdpConntrackTuple, UdpDstPrefixMatcher, UdpExposureOrigins,
+    UdpExposurePolicy, UdpSourceClassifier, UdpStaleFilter, discover_local_node_port_addrs,
+    discover_local_node_port_addrs_via, discover_local_route_table, discover_local_route_table_via,
 };
 pub use crate::error::{ApplyKind, ApplyReport};
 use crate::error::{ERRNO_ENOENT, NftError, NftErrorKind};
@@ -1217,6 +1217,13 @@ pub struct ProxyNftApplier<B> {
     local_route_source: LocalRouteSource,
     pending_udp_evictions: BTreeMap<PendingConcreteUdpEvictionKey, UdpRouteExposure>,
     pending_nodeport_udp_evictions: BTreeMap<PendingNodePortUdpEvictionKey, UdpRouteExposure>,
+    /// RC16FC-07-A2-2: `Some` while the live UDP conntrack entries of a table
+    /// adopted from a predecessor (whose forwarding history is unknown, so no
+    /// scoped eviction can be derived) still need reconciling against the
+    /// Services' serving endpoints (upstream `CleanStaleEntries`). R3-3: the
+    /// filter is rebuilt from every newly committed state, so a retry never
+    /// judges flows by an older backend set; retried until done.
+    pending_adopt_udp_reconcile: Option<UdpStaleFilter>,
     exposed_udp_routes: RetainedExposedUdpRouteMap,
     pending_cleanup: PendingCleanup,
     tracker: InstalledTracker,
@@ -1367,6 +1374,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
             local_route_source: LocalRouteSource::KernelDefault(route_opener),
             pending_udp_evictions: BTreeMap::new(),
             pending_nodeport_udp_evictions: BTreeMap::new(),
+            pending_adopt_udp_reconcile: None,
             exposed_udp_routes: BTreeMap::new(),
             pending_cleanup: PendingCleanup::default(),
             tracker: InstalledTracker::default(),
@@ -1530,7 +1538,9 @@ impl<B> ProxyNftApplier<B> {
     #[inline]
     #[must_use]
     pub fn has_pending_udp_evictions(&self) -> bool {
-        !self.pending_udp_evictions.is_empty() || !self.pending_nodeport_udp_evictions.is_empty()
+        !self.pending_udp_evictions.is_empty()
+            || !self.pending_nodeport_udp_evictions.is_empty()
+            || self.pending_adopt_udp_reconcile.is_some()
     }
 
     /// Number of stale UDP conntrack tuples and deferred NodePort eviction intents
@@ -1841,6 +1851,9 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         // the programming path below (which flushes base chains and deletes
         // discovered chains/sets).
         let create = self.plan_table_creation()?;
+        // RC16FC-07-A2-2: the first sync of this applier over a table a
+        // predecessor left (a default stop, restart or crash) adopts it.
+        let adopting = matches!(create, TableCreate::Existing) && !self.tracker.bootstrapped;
 
         // Inspect existing kernel table objects on first startup, full-resync recovery, or
         // when a prior cleanup ENOENT left active-generation verification pending so we allocate
@@ -2020,6 +2033,13 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         // IMMEDIATELY adopt the committed new generation/tracker/config right after cutover!
         self.adopt_state_config(&state.config);
         self.tracker = next_tracker;
+        if adopting {
+            // UDP flows the kept rules translated while no proxy ran may
+            // point at backends retired meanwhile: reconcile them against
+            // the now-live state (with the scoped evictions below).
+            self.pending_adopt_udp_reconcile = Some(UdpStaleFilter::default());
+        }
+        self.refresh_adopt_udp_filter(state);
         self.pending_cleanup.verify_active_gen = false;
         if !used_merged_single {
             self.pending_cleanup.extend_from(&compiled.cleanup_targets);
@@ -2263,6 +2283,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
                 &mut np_intents,
             );
             self.tracker.active_udp_routes = next_tracker.active_udp_routes;
+            self.refresh_adopt_udp_filter(target_state);
             let mut commit = CommitStats::default();
             self.enqueue_udp_evictions(&concrete_udp, &np_intents);
             if let Err(cleanup_err) = self.flush_pending_cleanup(&mut commit) {
@@ -2356,6 +2377,7 @@ impl<B: NftBackend> ProxyNftApplier<B> {
 
         // IMMEDIATELY adopt the committed new tracker right after cutover!
         self.tracker = next_tracker;
+        self.refresh_adopt_udp_filter(target_state);
         if !used_merged_single {
             self.pending_cleanup.extend_from(&compiled.cleanup_targets);
         }
@@ -3264,7 +3286,109 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         }
     }
 
+    /// Runs the pending adoption reconcile ([`Self::flush_adopted_udp_reconcile`])
+    /// and the scoped evictions ([`Self::flush_scoped_udp_evictions`]); both
+    /// stay queued for retry on failure.
     fn flush_pending_udp_evictions(&mut self) -> Result<(), NftError> {
+        let reconciled = self.flush_adopted_udp_reconcile();
+        let evicted = self.flush_scoped_udp_evictions();
+        reconciled.and(evicted)
+    }
+
+    /// RC16FC-07-R3-3: while an adoption reconcile is pending, rebuilds its
+    /// filter from `committed`, the state the dataplane now serves.
+    fn refresh_adopt_udp_filter(&mut self, committed: &ProxyState) {
+        if self.pending_adopt_udp_reconcile.is_some() {
+            self.pending_adopt_udp_reconcile = Some(udp_stale_filter(committed));
+        }
+    }
+
+    /// RC16FC-07-A2-2: deletes the adopted table's stale UDP conntrack entries
+    /// ([`UdpStaleFilter`], upstream `CleanStaleEntries`) by the filter of the
+    /// last committed state, NodePorts restricted to the destinations the
+    /// current NodePort scope serves (R3-1). Kept queued when address or route
+    /// discovery or the cleaner fails; dropped without a conntrack cleaner.
+    fn flush_adopted_udp_reconcile(&mut self) -> Result<(), NftError> {
+        let Some(mut filter) = self.pending_adopt_udp_reconcile.take() else {
+            return Ok(());
+        };
+        if self.conntrack_cleaner.is_none() {
+            return Ok(());
+        }
+        if filter.has_node_ports() {
+            match self.node_port_destinations() {
+                Ok(dsts) => filter.set_node_port_destinations(dsts),
+                Err(err) => {
+                    self.pending_adopt_udp_reconcile = Some(filter);
+                    return Err(err);
+                }
+            }
+        }
+        let swept = self
+            .conntrack_cleaner
+            .as_mut()
+            .map_or(Ok(0), |cleaner| cleaner.reconcile_udp(&filter));
+        if let Err(err) = swept {
+            self.pending_adopt_udp_reconcile = Some(filter);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    /// The destinations the committed NodePort scope serves: the explicit
+    /// `node_port_addresses`, or every host-local address (interface addresses
+    /// and `RT_TABLE_LOCAL` routes, as `fib daddr type local`) minus excluded
+    /// Tailscale CGNAT ranges.
+    fn node_port_destinations(&mut self) -> Result<NodePortDestinations, NftError> {
+        let (exclude_cgnat, cgnat_v4, cgnat_v6) =
+            match snapshot_nodeport_addr_scope(&self.current_config()) {
+                NodePortAddrScope::Explicit(addrs) => {
+                    return Ok(NodePortDestinations::Explicit(addrs.into_iter().collect()));
+                }
+                NodePortAddrScope::AllLocal {
+                    exclude_cgnat,
+                    cgnat_v4,
+                    cgnat_v6,
+                } => (exclude_cgnat, cgnat_v4, cgnat_v6),
+            };
+        let mut addrs_cache: DiscoveredLocalAddrsCache = BTreeMap::new();
+        let mut routes_cache: Option<Result<LocalRouteTable, ()>> = None;
+        let mut err: Option<NftError> = None;
+        let mut deferred: Option<NftError> = None;
+        let addrs = Self::discover_local_addrs_for_nodeport_scope(
+            &mut self.node_port_addr_discoverer,
+            &self.tailscale,
+            &mut addrs_cache,
+            &mut err,
+            &mut deferred,
+            false,
+            cgnat_v4,
+            cgnat_v6,
+            true,
+        );
+        let routes = Self::discover_local_routes_cached(
+            &mut self.local_route_source,
+            &mut routes_cache,
+            &mut err,
+        )
+        .cloned();
+        match (addrs, routes) {
+            (Some(addrs), Some(routes)) => Ok(NodePortDestinations::Local {
+                routes,
+                addrs: addrs.addrs.to_vec(),
+                excluded: exclude_cgnat.then_some((cgnat_v4, cgnat_v6)),
+            }),
+            _ => Err(err.or(deferred).unwrap_or_else(|| {
+                NftError::new(
+                    NftErrorKind::Io,
+                    "conntrack reconcile",
+                    "local NodePort addresses unavailable",
+                )
+            })),
+        }
+    }
+
+    fn flush_scoped_udp_evictions(&mut self) -> Result<(), NftError> {
         if self.pending_udp_evictions.is_empty() && self.pending_nodeport_udp_evictions.is_empty() {
             return Ok(());
         }
@@ -5160,6 +5284,30 @@ fn effective_node_port_addrs(config: &ProxyConfig) -> (BTreeSet<Ipv4Addr>, BTree
         }
     }
     (v4, v6)
+}
+
+/// RC16FC-07-A2-2: the upstream `CleanStaleEntries` filter of `state`: each UDP
+/// Service port's `ClusterIP`, external and LoadBalancer IPs at the Service port
+/// and its NodePort, with its serving endpoints (R3-2: every `serving` endpoint,
+/// not just the new-connection targets).
+fn udp_stale_filter(state: &ProxyState) -> UdpStaleFilter {
+    let mut filter = UdpStaleFilter::default();
+    for rule in state.services.values() {
+        if rule.id.protocol != Protocol::Udp {
+            continue;
+        }
+        let ips = core::iter::once(rule.cluster_ip)
+            .chain(rule.external_ips.iter().copied())
+            .chain(rule.load_balancer_ips.iter().copied());
+        filter.add_service_port(
+            ips,
+            rule.id.port,
+            rule.node_port
+                .map(|port| (rule.id.family == IpFamily::V6, port)),
+            rule.serving_endpoints.iter().map(|e| (e.ip, e.port)),
+        );
+    }
+    filter
 }
 
 /// How a full sync's first batch treats `inet <table>` (R4 P1-3, R5 P1-2).

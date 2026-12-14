@@ -2891,6 +2891,7 @@ async fn p1_1_post_commit_cleanup_error_still_syncs_bpf_before_propagating() {
     };
     use rk_proxy_nft::{
         ConntrackCleaner, NftError, NftErrorKind, UdpConntrackEviction, UdpSourceClassifier,
+        UdpStaleFilter,
     };
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2907,6 +2908,11 @@ async fn p1_1_post_commit_cleanup_error_still_syncs_bpf_before_propagating() {
                 "conntrack",
                 "injected persistent post-commit cleanup failure",
             ))
+        }
+
+        fn reconcile_udp(&mut self, _filter: &UdpStaleFilter) -> Result<usize, NftError> {
+            // Only after adopting a predecessor's table: never here.
+            Ok(0)
         }
     }
 
