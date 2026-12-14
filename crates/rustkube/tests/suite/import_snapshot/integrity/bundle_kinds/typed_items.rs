@@ -10,7 +10,7 @@ use super::{
 };
 
 /// A bundled collection `kind` of `example.com/v1` holding `items`.
-fn list_of(kind: &str, items: Vec<Value>) -> Value {
+fn list_of(kind: &str, items: &[Value]) -> Value {
     json!({"apiVersion": "example.com/v1", "kind": kind,
         "metadata": {"resourceVersion": "40"}, "items": items})
 }
@@ -60,7 +60,7 @@ fn bundled_collections_type_their_items() {
     for reversed in [false, true] {
         let shop = list_of(
             "ShoppingListList",
-            vec![
+            &[
                 untyped(
                     cr_with_items("ShoppingList", "a", &uid(2), json!(["x"])),
                     &["apiVersion", "kind"],
@@ -77,7 +77,7 @@ fn bundled_collections_type_their_items() {
         );
         let basket = list_of(
             "BasketCollection",
-            vec![
+            &[
                 untyped(
                     cr_with_items("Basket", "c", &uid(4), json!([])),
                     &["apiVersion", "kind"],
@@ -141,7 +141,7 @@ fn conflicting_items_of_bundled_collections_are_corrupt() {
         for reversed in [false, true] {
             let docs = ordered(
                 definitions(),
-                vec![list_of(list, vec![item.clone()])],
+                vec![list_of(list, std::slice::from_ref(&item))],
                 reversed,
             );
             for args in [&[][..], &["--skip-rejects"][..]] {
@@ -156,18 +156,14 @@ fn conflicting_items_of_bundled_collections_are_corrupt() {
     }
     // A second CRD claiming `BasketCollection` for `Cart` items: no guess.
     let cart = crd_with_items("carts", "Cart", "BasketCollection", &uid(5));
-    let items = vec![untyped(
+    let items = [untyped(
         cr_with_items("Basket", "c", &uid(4), json!([])),
         &["kind"],
     )];
     for reversed in [false, true] {
         let mut defs = definitions();
         defs.push(cart.clone());
-        let docs = ordered(
-            defs,
-            vec![list_of("BasketCollection", items.clone())],
-            reversed,
-        );
+        let docs = ordered(defs, vec![list_of("BasketCollection", &items)], reversed);
         let name = format!("ambiguous-{reversed}");
         let p = bundle(&root, &name, &docs);
         let (code, v, err, same, created) = run(&root, &name, &p, &["--skip-rejects"]);
@@ -213,7 +209,7 @@ fn arrays_inside_typed_lists_are_corrupt() {
             "collection",
             [
                 definitions(),
-                vec![list_of("ShoppingListList", vec![json!([shop])])],
+                vec![list_of("ShoppingListList", &[json!([shop])])],
             ]
             .concat(),
         ),
