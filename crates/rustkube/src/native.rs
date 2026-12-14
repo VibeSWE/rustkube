@@ -387,6 +387,9 @@ fn sandbox_state(s: SandboxState) -> &'static str {
     match s {
         SandboxState::Ready => "SANDBOX_READY",
         SandboxState::NotReady => "SANDBOX_NOTREADY",
+        // F-340: listed by the scoped list only (its state could not be
+        // verified); CRI has no such state, so it is named as itself.
+        SandboxState::Unknown => "SANDBOX_UNKNOWN",
     }
 }
 
