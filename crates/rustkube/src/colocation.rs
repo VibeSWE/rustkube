@@ -1,4 +1,4 @@
-//! F-324 r5 (rc17 scope): a voter and a worker share ONE host only in the
+//! F-324 r6 (rc17 scope): a voter and a worker share ONE host only in the
 //! fixed default layout, and only on the host-gw pod network. Nothing on
 //! such a host is derived from configuration: every path is a constant.
 //!
@@ -19,26 +19,29 @@
 //!   in another unit directory (a `/run` copy would shadow it), no
 //!   `rustkube*.service.d` drop-in anywhere, and no generic (`service.d`)
 //!   drop-in that changes the command or the environment;
-//! * (D2) every component of every fixed path that exists is a real
-//!   directory (the config and env files: real files): no symlink at or
-//!   above it, and none at or below a role root is a mount point
-//!   (`lstat` plus `/proc/self/mountinfo`, [`check_fixed_paths`]);
+//! * (D2, S4) every path either role renders or uses ([`RENDERED_PATHS`],
+//!   plus the binary): each one at or below a role root that exists is
+//!   real (no symlink at or above it, a directory or a file as listed, not
+//!   a mount point); each one outside the roles' trees (CNI dirs, the
+//!   binary) neither is, holds nor lies in a role's tree, also through an
+//!   alias (`lstat` plus `/proc/self/mountinfo`,
+//!   [`rendered_path_problems`]);
 //! * an explicit `pod-network-backend: host-gw` in the voter's
 //!   configuration AND `--pod-network-backend host-gw` in the agent's
 //!   `RUSTKUBE_AGENT_ARGS`: an explicit agent backend is kept over the
 //!   control plane's published or cached one
 //!   ([`crate::agent::cluster_settings::apply_overlay`]);
-//! * a running role runs what its files say, from its LIVE arguments (R4-4,
-//!   never file times): the agent's `/proc/<pid>/cmdline`, the voter's
-//!   effective argv as it recorded it at start ([`record_server_argv`],
-//!   [`live_server_matches`]); anything that cannot be established is a
-//!   refusal ("restart it first"); a running voter shows no node of its
-//!   own ([`voter_runs_no_node`]).
+//! * no node runtime on the voter's paths ([`no_node_on_voter_paths`]): a
+//!   voter beside a worker runs no node.
 //!
-//! Anything else on a dual-role host is refused, in both install orders,
-//! before anything is written, and by `rustkube uninstall` before any step;
-//! single-role hosts are not affected. The checks read the host through
-//! [`Probe`] ([`Host`] in production).
+//! S3: nothing here compares against a running process. install-service
+//! checks both roles' files and then (re)starts BOTH roles, so what runs is
+//! what was checked. Anything else on a dual-role host is refused, in both
+//! install orders, before anything is written; `rustkube uninstall` on such
+//! a host removes both roles (`--role all`, S1) and only the fixed trees
+//! (S2), skipping and reporting any that fails these checks. Single-role
+//! hosts are not affected. The checks read the host through [`Probe`]
+//! ([`Host`] in production).
 
 use std::collections::BTreeMap;
 use std::os::unix::ffi::OsStringExt as _;
@@ -52,6 +55,7 @@ use crate::hostroles::{UnitSettings, UnitState};
 use crate::service::{
     AGENT_CA_FILE, AGENT_CGROUP_PARENT, AGENT_DATA_DIR, AGENT_ENV_FILE, AGENT_ETC_DIR,
     AGENT_RUN_DIR, BOOTSTRAP_KUBECONFIG, CONFIG_FILE, DEFAULT_UNIT_DIR, ENV_FILE, ETC_DIR,
+    JOIN_TOKEN_FILE,
 };
 
 /// The voter's data root.
@@ -70,37 +74,73 @@ pub const AGENT_RUNTIME_SOCKET: &str = "/run/rustkube-agent/rt.sock";
 pub const AGENT_KUBELET_DIR: &str = "/var/lib/rustkube-agent/kubelet";
 /// The agent runtime's volume root.
 pub const AGENT_PODS_DIR: &str = "/var/lib/rustkube-agent/kubelet/pods";
-/// The voter's fixed directories (D2).
-pub const VOTER_DIRS: [&str; 5] = [
-    VOTER_DATA_DIR,
-    VOTER_PKI_DIR,
-    VOTER_STORE_DIR,
+/// The agent runtime's log root.
+pub const AGENT_LOGS_DIR: &str = "/var/lib/rustkube-agent/logs";
+/// The voter's socket-LB pin root (its default: D1 refuses another).
+pub const VOTER_PIN_ROOT: &str = rk_proxy::rk_proxy_ebpf::desired::DEFAULT_PIN_ROOT;
+/// The voter's managed runtime cgroup parent (a node of its own runs
+/// there).
+pub const VOTER_CGROUP_PARENT: &str = rustkube_server_single::config::DEFAULT_RT_CGROUP_PARENT;
+
+/// How a path of [`RENDERED_PATHS`] is checked (D2, S4).
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PathKind {
+    /// A directory at or below a role root: real, not a mount point.
+    Dir,
+    /// A file or socket at or below a role root: real, not a directory, not
+    /// a mount point.
+    File,
+    /// A path a unit uses outside the roles' trees: it neither is, holds
+    /// nor lies in one of [`REMOVED_ROOTS`], also through an alias.
+    Outside,
+}
+
+/// S4: every path either role's units render or use on a dual-role host
+/// (the binary, which is also the runtime's `--launch`, is added by the
+/// caller): the voter's data root, PKI and Raft TLS dir, store, run dir,
+/// runtime socket, pin root, `/etc/rustkube` with its config and env file;
+/// the agent's data root, kubelet dir, volume and log roots, `/etc` dir
+/// with its env file, bootstrap kubeconfig, CA and join token, run dir and
+/// runtime socket; the agent's CNI configuration and plugin dirs (its
+/// defaults, D1). install-service and uninstall check them
+/// ([`rendered_path_problems`]).
+pub const RENDERED_PATHS: [(&str, PathKind); 22] = [
+    (VOTER_DATA_DIR, PathKind::Dir),
+    (VOTER_PKI_DIR, PathKind::Dir),
+    (VOTER_STORE_DIR, PathKind::Dir),
+    (VOTER_RUN_DIR, PathKind::Dir),
+    (VOTER_RUNTIME_SOCKET, PathKind::File),
+    (VOTER_PIN_ROOT, PathKind::Dir),
+    (ETC_DIR, PathKind::Dir),
+    (CONFIG_FILE, PathKind::File),
+    (ENV_FILE, PathKind::File),
+    (AGENT_DATA_DIR, PathKind::Dir),
+    (AGENT_KUBELET_DIR, PathKind::Dir),
+    (AGENT_PODS_DIR, PathKind::Dir),
+    (AGENT_LOGS_DIR, PathKind::Dir),
+    (AGENT_ETC_DIR, PathKind::Dir),
+    (AGENT_ENV_FILE, PathKind::File),
+    (BOOTSTRAP_KUBECONFIG, PathKind::File),
+    (AGENT_CA_FILE, PathKind::File),
+    (JOIN_TOKEN_FILE, PathKind::File),
+    (AGENT_RUN_DIR, PathKind::Dir),
+    (AGENT_RUNTIME_SOCKET, PathKind::File),
+    ("/etc/cni/net.d", PathKind::Outside),
+    ("/opt/cni/bin", PathKind::Outside),
+];
+/// The trees `rustkube uninstall --role all` removes recursively on a
+/// dual-role host (S2: always these, never paths from configuration).
+pub const REMOVED_ROOTS: [&str; 6] = [
+    VOTER_PIN_ROOT,
     VOTER_RUN_DIR,
+    AGENT_RUN_DIR,
+    VOTER_DATA_DIR,
+    AGENT_DATA_DIR,
     ETC_DIR,
 ];
-/// The agent's fixed directories (D2).
-pub const AGENT_DIRS: [&str; 5] = [
-    AGENT_DATA_DIR,
-    AGENT_KUBELET_DIR,
-    AGENT_PODS_DIR,
-    AGENT_ETC_DIR,
-    AGENT_RUN_DIR,
-];
-/// The fixed files the roles read at start (D2): real files.
-pub const FIXED_FILES: [&str; 3] = [CONFIG_FILE, ENV_FILE, AGENT_ENV_FILE];
-/// What of the voter survives `uninstall --role agent` (D3): nothing
-/// removed may equal, hold or lie in one of these.
-pub const VOTER_KEEPS: [&str; 4] = [VOTER_DATA_DIR, VOTER_RUN_DIR, CONFIG_FILE, ENV_FILE];
-/// What of the agent survives `uninstall --role server` (D3).
-pub const AGENT_KEEPS: [&str; 3] = [AGENT_DATA_DIR, AGENT_RUN_DIR, AGENT_ETC_DIR];
 /// The voter's trees (`/etc/rustkube` minus [`AGENT_ETC_DIR`]): no agent
 /// path setting may name anything inside them.
-const VOTER_TREES: [&str; 4] = [
-    VOTER_DATA_DIR,
-    VOTER_RUN_DIR,
-    ETC_DIR,
-    "/sys/fs/cgroup/rustkube",
-];
+const VOTER_TREES: [&str; 4] = [VOTER_DATA_DIR, VOTER_RUN_DIR, ETC_DIR, VOTER_CGROUP_PARENT];
 /// The agent's trees: no voter path setting may name anything inside them.
 const AGENT_TREES: [&str; 4] = [
     AGENT_DATA_DIR,
@@ -617,65 +657,117 @@ pub fn check_units(units: &[UnitState], probe: &dyn Probe) -> Result<(), String>
     Ok(())
 }
 
-/// D2: every component of every fixed path ([`VOTER_DIRS`], [`AGENT_DIRS`],
-/// [`FIXED_FILES`]) that exists is real: no symlink at or above it, a
-/// directory (a file for [`FIXED_FILES`]), and not a mount point. The
-/// lists hold every component at or below a role root, so none of them is
-/// a mount point; above the roots (`/var`, `/run`, …) only symlinks are
-/// refused. Run by install-service and by uninstall before any step.
+/// D2 / S4: what is wrong with the paths of [`RENDERED_PATHS`] plus the
+/// binary `bin` (an [`PathKind::Outside`] path), as `(path, why)`: `path`
+/// is the listed path, or for an outside path the tree of
+/// [`REMOVED_ROOTS`] it aliases (what a removal must not reach). A path
+/// at or below a role root that exists must be real: no symlink at or
+/// above it, a directory (or a file, for [`PathKind::File`]), and not a
+/// mount point; the table holds every component at or below a role root,
+/// so none of them is a mount point, while above the roots (`/var`,
+/// `/run`, ...) only symlinks are refused. A path outside the roles' trees
+/// must not be, hold or lie in one of [`REMOVED_ROOTS`], by path through
+/// symlinks, by `(st_dev, ino)` and by mount-table location ([`aliased`]).
 ///
 /// # Errors
-/// The first such path, or an unreadable mount table.
-pub fn check_fixed_paths(probe: &dyn Probe) -> Result<(), String> {
+/// The mount table cannot be read.
+pub fn rendered_path_problems(
+    probe: &dyn Probe,
+    bin: Option<&Path>,
+) -> Result<Vec<(PathBuf, String)>, String> {
     let mounts = match probe.read(Path::new(MOUNTINFO)) {
-        Ok(text) => mount_points(&text),
+        Ok(text) => mount_table(&text),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(format!("{SCOPE}: cannot read {MOUNTINFO}: {e}")),
     };
-    let dirs = VOTER_DIRS.iter().chain(&AGENT_DIRS).map(|p| (*p, true));
-    for (fixed, want_dir) in dirs.chain(FIXED_FILES.iter().map(|p| (*p, false))) {
-        let fixed = Path::new(fixed);
-        for p in fixed.ancestors() {
-            if probe.meta(p).is_some_and(|m| m.symlink) {
-                return Err(format!(
-                    "{SCOPE}: {} is a symlink (on the way to {}): uninstall removes one role's \
-                     fixed paths; use real directories",
-                    p.display(),
-                    fixed.display()
-                ));
-            }
-        }
-        let Some(m) = probe.meta(fixed) else {
-            continue;
-        };
-        if m.dir != want_dir {
-            return Err(format!(
-                "{SCOPE}: {} is not a {}",
-                fixed.display(),
-                if want_dir {
-                    "directory"
-                } else {
-                    "regular file"
-                }
-            ));
-        }
-        let other_dev = fixed
-            .parent()
-            .and_then(|parent| probe.meta(parent))
-            .is_some_and(|pm| pm.dev != m.dev);
-        if other_dev || mounts.iter().any(|mp| mp == fixed) {
-            return Err(format!(
-                "{SCOPE}: {} is a mount point (a bind mount or another filesystem): uninstall \
-                 could reach the mounted tree's other names; unmount it and use a plain \
-                 directory",
-                fixed.display()
-            ));
-        }
-    }
-    Ok(())
+    let listed = RENDERED_PATHS.iter().map(|(p, k)| (Path::new(*p), *k));
+    let bin = bin.map(|b| (b, PathKind::Outside));
+    Ok(listed
+        .chain(bin)
+        .filter_map(|(p, kind)| path_problem(p, kind, probe, &mounts))
+        .collect())
 }
 
-/// The mount table [`check_fixed_paths`] and [`Mount::host`] read.
+/// [`rendered_path_problems`] as a check: the first problem.
+///
+/// # Errors
+/// The first problem, or an unreadable mount table.
+pub fn check_rendered_paths(probe: &dyn Probe, bin: Option<&Path>) -> Result<(), String> {
+    match rendered_path_problems(probe, bin)?.into_iter().next() {
+        Some((_, why)) => Err(format!("{SCOPE}: {why}")),
+        None => Ok(()),
+    }
+}
+
+/// What is wrong with the rendered path `path` of `kind`, if anything, as
+/// [`rendered_path_problems`] reports it.
+fn path_problem(
+    path: &Path,
+    kind: PathKind,
+    probe: &dyn Probe,
+    mounts: &[Mount],
+) -> Option<(PathBuf, String)> {
+    if kind == PathKind::Outside {
+        let root = REMOVED_ROOTS
+            .iter()
+            .find(|r| aliased(path, Path::new(r), mounts))?;
+        return Some((
+            PathBuf::from(root),
+            format!(
+                "{} is, holds or lies in {root} (also through a symlink or bind mount): \
+                 uninstall removes that tree; keep it outside the roles' trees",
+                path.display()
+            ),
+        ));
+    }
+    inside_problem(path, kind == PathKind::Dir, probe, mounts).map(|w| (path.to_path_buf(), w))
+}
+
+/// What is wrong with `path` at or below a role root (a directory when
+/// `want_dir`, else a file), if anything.
+fn inside_problem(
+    path: &Path,
+    want_dir: bool,
+    probe: &dyn Probe,
+    mounts: &[Mount],
+) -> Option<String> {
+    if let Some(a) = path
+        .ancestors()
+        .find(|a| probe.meta(a).is_some_and(|m| m.symlink))
+    {
+        return Some(format!(
+            "{} is a symlink (on the way to {}): a dual-role host uses real directories, and \
+             uninstall removes the fixed paths; replace it with the real directory",
+            a.display(),
+            path.display()
+        ));
+    }
+    let m = probe.meta(path)?;
+    if m.dir != want_dir {
+        return Some(format!(
+            "{} is {}",
+            path.display(),
+            if want_dir {
+                "not a directory"
+            } else {
+                "a directory, not a file"
+            }
+        ));
+    }
+    let other_dev = path
+        .parent()
+        .and_then(|parent| probe.meta(parent))
+        .is_some_and(|pm| pm.dev != m.dev);
+    (other_dev || mounts.iter().any(|mp| mp.point == path)).then(|| {
+        format!(
+            "{} is a mount point (a bind mount or another filesystem): uninstall could reach \
+             the mounted tree's other names; unmount it and use a plain directory",
+            path.display()
+        )
+    })
+}
+
+/// The mount table [`rendered_path_problems`] and [`Mount::host`] read.
 pub const MOUNTINFO: &str = "/proc/self/mountinfo";
 
 /// One `mountinfo` entry.
@@ -778,6 +870,212 @@ pub fn aliased(a: &Path, b: &Path, mounts: &[Mount]) -> bool {
         }
         _ => false,
     }
+}
+
+/// No node runtime on the voter's paths: no runtime socket at
+/// [`VOTER_RUNTIME_SOCKET`] and no process under [`VOTER_CGROUP_PARENT`]
+/// (a voter beside a worker runs no node). From files only (S3): when the
+/// active agent runtime `rt`'s unit file uses those paths (the rc16
+/// layout), the refusal names it and how to stop it; otherwise it names
+/// the sequence that clears them (`server`: the voter's unit, for the
+/// message).
+///
+/// # Errors
+/// Evidence of a node, with what to do.
+pub fn no_node_on_voter_paths(
+    server: Option<&UnitState>,
+    rt: Option<&UnitState>,
+    probe: &dyn Probe,
+) -> Result<(), String> {
+    let events = Path::new(VOTER_CGROUP_PARENT).join("cgroup.events");
+    let populated = probe
+        .read(&events)
+        .is_ok_and(|t| t.lines().any(|l| l.trim() == "populated 1"));
+    if probe.meta(Path::new(VOTER_RUNTIME_SOCKET)).is_none() && !populated {
+        return Ok(());
+    }
+    if let Some(rt) = rt.filter(|r| r.active && rt_file_on_voter_paths(r, probe)) {
+        let unit = rt.name.trim_end_matches(".service");
+        return Err(format!(
+            "{SCOPE}: an rc16-layout runtime ({unit}) is running on the voter's paths \
+             ({VOTER_RUN_DIR}, {VOTER_CGROUP_PARENT}); stop it with `systemctl stop {unit}` \
+             (this node's pods stop) and re-run"
+        ));
+    }
+    let from = server
+        .filter(|s| s.active)
+        .map_or_else(String::new, |s| format!(", {} is running", s.name));
+    Err(format!(
+        "{SCOPE}: a node runtime is running, or was left, on the voter's paths \
+         ({VOTER_RUNTIME_SOCKET} or processes under {VOTER_CGROUP_PARENT}{from}); a voter beside \
+         a worker runs no node. Run `rustkube uninstall --role all --keep-data` (the cluster \
+         state stays), reboot, then install both roles again"
+    ))
+}
+
+/// Whether the agent runtime `rt`'s unit file uses the voter's run dir or
+/// cgroup parent: the rc16 layout.
+fn rt_file_on_voter_paths(rt: &UnitState, probe: &dyn Probe) -> bool {
+    let words = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
+    rt.fragment
+        .as_deref()
+        .and_then(|f| probe.read(f).ok())
+        .and_then(|text| {
+            let exec = text.lines().find_map(|l| l.strip_prefix("ExecStart="))?;
+            rt_args_of(&words(exec))
+        })
+        .and_then(|a| {
+            rustkube_rt::rt::RtConfig::parse(a.into_iter().map(Into::into).collect(), 1).ok()
+        })
+        .is_some_and(|c| {
+            c.run_dir == Path::new(VOTER_RUN_DIR)
+                || c.cgroup_parent == Path::new(VOTER_CGROUP_PARENT)
+        })
+}
+
+/// The `rustkube __rt` arguments of a running runtime's argv (`None`: none).
+#[must_use]
+pub fn rt_args_of(argv: &[String]) -> Option<Vec<String>> {
+    let i = argv.iter().position(|w| w == "__rt")?;
+    Some(argv.get(i + 1..).unwrap_or_default().to_vec())
+}
+
+/// The running agent runtime's settings match the proposed agent's
+/// (`proposed`: its `__rt` arguments): same anchor, run dir (socket),
+/// cgroup parent, log root and volume root (R3-6).
+///
+/// # Errors
+/// A difference, or arguments that do not parse: with the coordinated
+/// restart to do.
+pub fn rt_compatible(running: &[String], proposed: &[String]) -> Result<(), String> {
+    let parse = |a: &[String]| {
+        rustkube_rt::rt::RtConfig::parse(a.iter().map(std::ffi::OsString::from).collect(), 1)
+    };
+    let fix = "stop the agent and its runtime first (`systemctl stop rustkube-agent \
+               rustkube-agent-rt`: this node's pods stop and restart), then install again";
+    let old = parse(running).map_err(|e| {
+        format!("the running rustkube-agent-rt has arguments this agent cannot follow ({e}): {fix}")
+    })?;
+    let new = parse(proposed).map_err(|e| format!("the new runtime arguments: {e}"))?;
+    let diffs: Vec<String> = [
+        ("anchor", old.anchor.clone(), new.anchor.clone()),
+        (
+            "run dir (socket)",
+            old.run_dir.display().to_string(),
+            new.run_dir.display().to_string(),
+        ),
+        (
+            "cgroup parent",
+            old.cgroup_parent.display().to_string(),
+            new.cgroup_parent.display().to_string(),
+        ),
+        (
+            "log root",
+            old.log_root.display().to_string(),
+            new.log_root.display().to_string(),
+        ),
+        (
+            "volume root",
+            format!("{:?}", old.volume_root),
+            format!("{:?}", new.volume_root),
+        ),
+    ]
+    .into_iter()
+    .filter(|(_, a, b)| a != b)
+    .map(|(what, a, b)| format!("{what} {a} -> {b}"))
+    .collect();
+    if diffs.is_empty() {
+        return Ok(());
+    }
+    Err(format!(
+        "the running rustkube-agent-rt does not match the new agent ({}): the agent would \
+         reach a runtime that is not there or not its own; {fix}",
+        diffs.join(", ")
+    ))
+}
+
+// ---- r5 API: removed by the last r6 slice once no caller is left ----
+
+/// The voter's fixed directories (D2).
+pub const VOTER_DIRS: [&str; 5] = [
+    VOTER_DATA_DIR,
+    VOTER_PKI_DIR,
+    VOTER_STORE_DIR,
+    VOTER_RUN_DIR,
+    ETC_DIR,
+];
+/// The agent's fixed directories (D2).
+pub const AGENT_DIRS: [&str; 5] = [
+    AGENT_DATA_DIR,
+    AGENT_KUBELET_DIR,
+    AGENT_PODS_DIR,
+    AGENT_ETC_DIR,
+    AGENT_RUN_DIR,
+];
+/// The fixed files the roles read at start (D2): real files.
+pub const FIXED_FILES: [&str; 3] = [CONFIG_FILE, ENV_FILE, AGENT_ENV_FILE];
+/// What of the voter survives `uninstall --role agent` (D3): nothing
+/// removed may equal, hold or lie in one of these.
+pub const VOTER_KEEPS: [&str; 4] = [VOTER_DATA_DIR, VOTER_RUN_DIR, CONFIG_FILE, ENV_FILE];
+/// What of the agent survives `uninstall --role server` (D3).
+pub const AGENT_KEEPS: [&str; 3] = [AGENT_DATA_DIR, AGENT_RUN_DIR, AGENT_ETC_DIR];
+
+/// D2: every component of every fixed path ([`VOTER_DIRS`], [`AGENT_DIRS`],
+/// [`FIXED_FILES`]) that exists is real: no symlink at or above it, a
+/// directory (a file for [`FIXED_FILES`]), and not a mount point. The
+/// lists hold every component at or below a role root, so none of them is
+/// a mount point; above the roots (`/var`, `/run`, …) only symlinks are
+/// refused. Run by install-service and by uninstall before any step.
+///
+/// # Errors
+/// The first such path, or an unreadable mount table.
+pub fn check_fixed_paths(probe: &dyn Probe) -> Result<(), String> {
+    let mounts = match probe.read(Path::new(MOUNTINFO)) {
+        Ok(text) => mount_points(&text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(e) => return Err(format!("{SCOPE}: cannot read {MOUNTINFO}: {e}")),
+    };
+    let dirs = VOTER_DIRS.iter().chain(&AGENT_DIRS).map(|p| (*p, true));
+    for (fixed, want_dir) in dirs.chain(FIXED_FILES.iter().map(|p| (*p, false))) {
+        let fixed = Path::new(fixed);
+        for p in fixed.ancestors() {
+            if probe.meta(p).is_some_and(|m| m.symlink) {
+                return Err(format!(
+                    "{SCOPE}: {} is a symlink (on the way to {}): uninstall removes one role's \
+                     fixed paths; use real directories",
+                    p.display(),
+                    fixed.display()
+                ));
+            }
+        }
+        let Some(m) = probe.meta(fixed) else {
+            continue;
+        };
+        if m.dir != want_dir {
+            return Err(format!(
+                "{SCOPE}: {} is not a {}",
+                fixed.display(),
+                if want_dir {
+                    "directory"
+                } else {
+                    "regular file"
+                }
+            ));
+        }
+        let other_dev = fixed
+            .parent()
+            .and_then(|parent| probe.meta(parent))
+            .is_some_and(|pm| pm.dev != m.dev);
+        if other_dev || mounts.iter().any(|mp| mp == fixed) {
+            return Err(format!(
+                "{SCOPE}: {} is a mount point (a bind mount or another filesystem): uninstall \
+                 could reach the mounted tree's other names; unmount it and use a plain \
+                 directory",
+                fixed.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Where a voter records the effective argv it started with: `<pid>
@@ -893,10 +1191,6 @@ pub fn live_agent_matches(
     Ok(())
 }
 
-/// The voter's managed runtime cgroup parent (a node of its own runs
-/// there).
-const VOTER_CGROUP_PARENT: &str = "/sys/fs/cgroup/rustkube";
-
 /// A running voter shows no node of its own: no runtime socket at
 /// [`VOTER_RUNTIME_SOCKET`] and no process under its managed runtime
 /// cgroup parent. When the running agent runtime `rt` is the one there (an
@@ -918,7 +1212,7 @@ pub fn voter_runs_no_node(
         .read(&events)
         .is_ok_and(|t| t.lines().any(|l| l.trim() == "populated 1"));
     if probe.meta(Path::new(VOTER_RUNTIME_SOCKET)).is_some() || populated {
-        if let Some(rt) = rt.filter(|r| rt_on_voter_paths(r, probe)) {
+        if let Some(rt) = rt.filter(|r| legacy_rt_on_voter_paths(r, probe)) {
             let unit = rt.name.trim_end_matches(".service");
             return Err(format!(
                 "{SCOPE}: an rc16-layout runtime ({unit}) is running on the voter's paths \
@@ -937,7 +1231,7 @@ pub fn voter_runs_no_node(
 
 /// Whether the running agent runtime `rt` (its live arguments, else its
 /// unit file's) uses the voter's run dir or cgroup parent: the rc16 layout.
-fn rt_on_voter_paths(rt: &UnitState, probe: &dyn Probe) -> bool {
+fn legacy_rt_on_voter_paths(rt: &UnitState, probe: &dyn Probe) -> bool {
     let words = |s: &str| s.split_whitespace().map(str::to_owned).collect::<Vec<_>>();
     let args = rt
         .main_pid
@@ -957,67 +1251,6 @@ fn rt_on_voter_paths(rt: &UnitState, probe: &dyn Probe) -> bool {
                 c.run_dir == Path::new(VOTER_RUN_DIR)
                     || c.cgroup_parent == Path::new(VOTER_CGROUP_PARENT)
             })
-}
-
-/// The `rustkube __rt` arguments of a running runtime's argv (`None`: none).
-#[must_use]
-pub fn rt_args_of(argv: &[String]) -> Option<Vec<String>> {
-    let i = argv.iter().position(|w| w == "__rt")?;
-    Some(argv.get(i + 1..).unwrap_or_default().to_vec())
-}
-
-/// The running agent runtime's settings match the proposed agent's
-/// (`proposed`: its `__rt` arguments): same anchor, run dir (socket),
-/// cgroup parent, log root and volume root (R3-6).
-///
-/// # Errors
-/// A difference, or arguments that do not parse: with the coordinated
-/// restart to do.
-pub fn rt_compatible(running: &[String], proposed: &[String]) -> Result<(), String> {
-    let parse = |a: &[String]| {
-        rustkube_rt::rt::RtConfig::parse(a.iter().map(std::ffi::OsString::from).collect(), 1)
-    };
-    let fix = "stop the agent and its runtime first (`systemctl stop rustkube-agent \
-               rustkube-agent-rt`: this node's pods stop and restart), then install again";
-    let old = parse(running).map_err(|e| {
-        format!("the running rustkube-agent-rt has arguments this agent cannot follow ({e}): {fix}")
-    })?;
-    let new = parse(proposed).map_err(|e| format!("the new runtime arguments: {e}"))?;
-    let diffs: Vec<String> = [
-        ("anchor", old.anchor.clone(), new.anchor.clone()),
-        (
-            "run dir (socket)",
-            old.run_dir.display().to_string(),
-            new.run_dir.display().to_string(),
-        ),
-        (
-            "cgroup parent",
-            old.cgroup_parent.display().to_string(),
-            new.cgroup_parent.display().to_string(),
-        ),
-        (
-            "log root",
-            old.log_root.display().to_string(),
-            new.log_root.display().to_string(),
-        ),
-        (
-            "volume root",
-            format!("{:?}", old.volume_root),
-            format!("{:?}", new.volume_root),
-        ),
-    ]
-    .into_iter()
-    .filter(|(_, a, b)| a != b)
-    .map(|(what, a, b)| format!("{what} {a} -> {b}"))
-    .collect();
-    if diffs.is_empty() {
-        return Ok(());
-    }
-    Err(format!(
-        "the running rustkube-agent-rt does not match the new agent ({}): the agent would \
-         reach a runtime that is not there or not its own; {fix}",
-        diffs.join(", ")
-    ))
 }
 
 #[cfg(test)]
