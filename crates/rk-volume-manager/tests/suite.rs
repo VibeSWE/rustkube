@@ -5132,10 +5132,16 @@ async fn a_confirmed_stage_loss_is_restaged_before_the_publish_retry() {
     mgr.wait_for_pod_volumes_mounted(&a, T).await.unwrap();
     let ta = mgr.paths().csi_publish_target(&a, "pv-sl");
     let staging = mgr.paths().csi_staging_path("sl.csi", "vol-sl");
-    let journal = VolData::load(&mgr.paths().csi_global_dir("sl.csi", "vol-sl"))
-        .unwrap()
-        .unwrap();
-    assert!(journal.stage_mounted, "the stage mount was not journaled");
+    let journal = std::fs::read_to_string(
+        mgr.paths()
+            .csi_global_dir("sl.csi", "vol-sl")
+            .join("vol_data.json"),
+    )
+    .unwrap();
+    assert!(
+        journal.contains("\"rkStageMounted\":true"),
+        "the stage mount was not journaled: {journal}"
+    );
 
     // The stage mount is lost (the driver's own state with it); the
     // periodic republish is refused.
