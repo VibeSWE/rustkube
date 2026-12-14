@@ -289,25 +289,25 @@ pub struct Layout {
     pub cni_paths: Vec<CniSearchPath>,
 }
 
-/// Where a node's [`CniSearchPath`] came from.
+/// Where a [`CniSearchPath`]'s dirs come from.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum CniPathSource {
     /// The node's own record, written at startup ([`node_cni_settings`]).
     Persisted,
     /// Its unit's configuration (a node started by a binary that persisted
-    /// nothing).
+    /// nothing, or a rollback to one).
     Configured,
 }
 
 /// One node's CNI plugin search path.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
 pub struct CniSearchPath {
     /// The node's data dir.
     pub data_dir: PathBuf,
-    /// The dirs, in search order.
-    pub bin_dirs: Vec<PathBuf>,
-    /// Where they came from.
-    pub source: CniPathSource,
+    /// Its persisted search path, in order.
+    pub persisted: Option<Vec<PathBuf>>,
+    /// Its unit's configured `--cni-bin-dir`s, in order.
+    pub configured: Option<Vec<PathBuf>>,
 }
 
 /// The role that stays installed when `--role` removes the other one, as
@@ -593,9 +593,9 @@ impl Layout {
         out
     }
 
-    /// Applies every data dir's persisted [`node_cni_settings`] (which win
-    /// over the configuration); a record that cannot be read is a warning
-    /// and the configured dirs apply.
+    /// Applies every data dir's persisted [`node_cni_settings`] (searched
+    /// before the configuration); a record that cannot be read is a warning
+    /// and the configured dirs alone apply.
     pub fn add_persisted_cni(&mut self, warnings: &mut Vec<String>) {
         for d in self.data_dirs.clone() {
             match node_cni_settings::load(&d) {
@@ -609,30 +609,32 @@ impl Layout {
         }
     }
 
-    /// Sets the CNI search path of the node with `data_dir`; a configured
-    /// path never replaces a persisted one.
+    /// Sets the `source` dirs of the CNI search path of the node with
+    /// `data_dir`.
     pub fn set_cni_path(&mut self, data_dir: &Path, bin_dirs: Vec<PathBuf>, source: CniPathSource) {
-        let new = CniSearchPath {
-            data_dir: data_dir.to_path_buf(),
-            bin_dirs,
-            source,
-        };
-        match self.cni_paths.iter_mut().find(|p| p.data_dir == data_dir) {
-            Some(p)
-                if p.source == CniPathSource::Persisted && source == CniPathSource::Configured => {}
-            Some(p) => *p = new,
-            None => self.cni_paths.push(new),
+        if !self.cni_paths.iter().any(|p| p.data_dir == data_dir) {
+            self.cni_paths.push(CniSearchPath {
+                data_dir: data_dir.to_path_buf(),
+                ..CniSearchPath::default()
+            });
+        }
+        if let Some(p) = self.cni_paths.iter_mut().find(|p| p.data_dir == data_dir) {
+            match source {
+                CniPathSource::Persisted => p.persisted = Some(bin_dirs),
+                CniPathSource::Configured => p.configured = Some(bin_dirs),
+            }
         }
     }
 
     /// The plugin search path for the CNI `DEL` of an attachment journaled
     /// in `state_dir` (`<data-dir>/cni` or `<data-dir>/cni/results`): the
-    /// node's persisted search path (what its `ADD`s searched, earlier
-    /// paths after), else its unit's configured `--cni-bin-dir`s in order.
-    /// The default `/opt/cni/bin` alone (or nothing known) also searches
-    /// the distro dirs, as the default pod network's `ADD` did
-    /// ([`default_cni::plan_dirs`]). Upstream libcni's `DEL` uses the
-    /// runtime's plugin path too, not a cached one. Never filtered: a
+    /// node's persisted search path first (what its `ADD`s searched,
+    /// earlier paths after), then its unit's configured `--cni-bin-dir`s in
+    /// order (what a binary that persists nothing, e.g. after a rollback,
+    /// `ADD`ed with). The default `/opt/cni/bin` alone (or nothing known
+    /// at all) also searches the distro dirs, as the default pod network's
+    /// `ADD` did ([`default_cni::plan_dirs`]). Upstream libcni's `DEL` uses
+    /// the runtime's plugin path too, not a cached one. Never filtered: a
     /// missing dir fails the `DEL` naming it.
     ///
     /// [`default_cni::plan_dirs`]: rustkube_server_single::default_cni::plan_dirs
@@ -641,23 +643,25 @@ impl Layout {
         use rustkube_server_single::config::DEFAULT_CNI_BIN_DIR;
         use rustkube_server_single::default_cni::DISTRO_BIN_DIRS;
         let data_dir = cni_data_dir(state_dir);
-        let found = self
-            .cni_paths
-            .iter()
-            .find(|p| p.data_dir == data_dir)
-            .filter(|p| !p.bin_dirs.is_empty());
-        match found {
-            Some(p)
-                if p.source == CniPathSource::Persisted
-                    || p.bin_dirs != [PathBuf::from(DEFAULT_CNI_BIN_DIR)] =>
-            {
-                p.bin_dirs.clone()
-            }
+        let found = self.cni_paths.iter().find(|p| p.data_dir == data_dir);
+        let mut out: Vec<PathBuf> = found.and_then(|p| p.persisted.clone()).unwrap_or_default();
+        let configured = found
+            .and_then(|p| p.configured.as_ref())
+            .filter(|c| !c.is_empty());
+        let tail: Vec<PathBuf> = match configured {
+            Some(c) if *c != [PathBuf::from(DEFAULT_CNI_BIN_DIR)] => c.clone(),
+            None if !out.is_empty() => Vec::new(),
             _ => core::iter::once(DEFAULT_CNI_BIN_DIR)
                 .chain(DISTRO_BIN_DIRS)
                 .map(PathBuf::from)
                 .collect(),
+        };
+        for d in tail {
+            if !out.contains(&d) {
+                out.push(d);
+            }
         }
+        out
     }
 
     /// The directory of [`Self::bin`].
@@ -1151,9 +1155,21 @@ fn plan_files(layout: &Layout, scan: &Scan, opts: Options, p: &mut Plan) {
     } else {
         let defaults = Layout::defaults().data_dirs;
         for d in &layout.data_dirs {
+            let unverified = scan
+                .unverified_journals
+                .iter()
+                .find(|(j, _)| j.starts_with(d));
+            if let Some((_, why)) = unverified {
+                p.kept.push(Kept {
+                    what: d.display().to_string(),
+                    why: format!(
+                        "holds CNI journal records that were not verified ({why}): fix that, \
+                         then rerun the uninstall"
+                    ),
+                });
             // A configured (non-default) data dir is removed only when it
             // holds RustKube state: a typo'd `data-dir: /home/me` never is.
-            if defaults.contains(d) || scan.data_dirs_with_state.contains(d) {
+            } else if defaults.contains(d) || scan.data_dirs_with_state.contains(d) {
                 trees.push(d);
             } else if exists(d) {
                 p.kept.push(Kept {
@@ -1296,4 +1312,8 @@ pub struct Scan {
     /// The entries of [`Layout::etc_dir`] (scanned only with
     /// [`Layout::etc_keep`]).
     pub etc_children: Vec<PathBuf>,
+    /// CNI journal dirs / records that could not be read or decoded, as
+    /// `(path, why)`: the data dir holding one is kept and the uninstall
+    /// fails (its attachments are unknown, F-322 R3-5).
+    pub unverified_journals: Vec<(PathBuf, String)>,
 }
