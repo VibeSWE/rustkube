@@ -2672,3 +2672,49 @@ fn helm_chart_objects_warn_without_failing() {
         o.stdout
     );
 }
+
+/// RC16FA-10 / RC16FC-04: a bound non-local-path `hostPath` PV
+/// (`DirectoryOrCreate`, its directory absent here) is refused by a real
+/// import even with `--skip-rejects`: it is never served as stored, so no
+/// kubelet can create an empty directory in place of its data. Before the
+/// fix the override installed it unchanged (exit 0).
+#[test]
+fn skip_rejects_never_installs_a_pv_that_failed_adoption() {
+    let root = test_dir("import-pv-skip-rejects");
+    let missing = root.join("absent-data");
+    let pv = serde_json::to_vec(&json!({
+        "apiVersion": "v1", "kind": "PersistentVolume",
+        "metadata": {"name": "pv-static", "uid": "71000000-0000-4000-8000-000000000001"},
+        "spec": {
+            "capacity": {"storage": "1Gi"}, "accessModes": ["ReadWriteOnce"],
+            "persistentVolumeReclaimPolicy": "Retain",
+            "storageClassName": "manual",
+            "hostPath": {"path": s(&missing), "type": "DirectoryOrCreate"},
+            "claimRef": {"kind": "PersistentVolumeClaim", "namespace": "default",
+                "name": "data", "uid": "71000000-0000-4000-8000-000000000002"}},
+        "status": {"phase": "Bound"}}))
+    .unwrap();
+    let snap = write_fixture(
+        &root,
+        "static-pv.db",
+        &etcd_snapshot(&[put(5, "/registry/persistentvolumes/pv-static", pv)]),
+    );
+    for extra in [
+        &[][..],
+        &["--skip-rejects"][..],
+        &["--skip-rejects", "--force"][..],
+    ] {
+        let dd = root.join(format!("dd-{}", extra.len()));
+        let mut args = vec![s(&snap), "--data-dir", s(&dd)];
+        args.extend_from_slice(extra);
+        let (code, v, _) = import(&args);
+        assert_eq!(code, 6, "{extra:?}: {v}");
+        assert_eq!(v["ok"], false, "{extra:?}: {v}");
+        let issues = v["pv_adoption_issues"].as_array().unwrap();
+        assert_eq!(issues.len(), 1, "{extra:?}: {v}");
+        assert_eq!(issues[0]["name"], "pv-static");
+        assert_eq!(issues[0]["source_form"], "hostPath");
+        assert!(!dd.join("store").exists(), "{extra:?}: nothing written");
+    }
+    assert!(!missing.exists(), "no directory was created");
+}
