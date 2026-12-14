@@ -848,3 +848,169 @@ fn r9_backend_that_stops_serving_loses_its_flows() {
         .unwrap();
     assert_eq!(cleaner.entries(), vec![fb]);
 }
+
+// --- IPv6, cleanup spacing and SCTP (paths the dataplane venue cannot run) ---
+
+const CLIENT6: (&str, u16) = ("2001:db8:1::9", 4000);
+
+/// The IPv6 twin of [`r9_service_only_change_does_not_trigger`]: a
+/// Service-only edit is no trigger in the IPv6 family either.
+#[test]
+fn r9_v6_service_only_change_does_not_trigger() {
+    let np = svc("np6", "fd00:96::97:6", 30_553, None);
+    let other = svc("other6", "fd00:96::97:7", 0, None);
+    let mut moved = other.clone();
+    moved.spec.ports[0].port = 54;
+    let eps: &[(&str, Eps<'_>)] = &[
+        ("np6", &[("fd00:244::75:1", READY)]),
+        ("other6", &[("fd00:244::75:4", READY)]),
+    ];
+    let before = state(&[np.clone(), other], eps);
+    let after = state(&[np, moved], eps);
+    let unrelated = flow_from(CLIENT6, ("2001:db8:ff::77", 30_553), ("fd00:10::5", 30_553));
+    let old_port = flow_from(CLIENT6, ("fd00:96::97:7", 53), ("fd00:244::75:4", 5353));
+
+    let cleaner = shim::cleaner();
+    let mut applier = fresh(&cleaner);
+    applier.sync_full(&before).unwrap();
+    let dumps = shim::dumps(&cleaner).len();
+    cleaner.insert_entry(unrelated);
+    cleaner.insert_entry(old_port);
+    applier.apply_diff(&diff(&before, &after), &after).unwrap();
+    assert_eq!(shim::dumps(&cleaner).len(), dumps, "no trigger");
+    assert_eq!(cleaner.entries(), vec![unrelated, old_port]);
+}
+
+/// The IPv6 twin of
+/// [`r9_clusterip_exact_match_skips_only_its_own_node_port_fall_through`]:
+/// only an entry to exactly a UDP `ClusterIP:port` skips the NodePort
+/// fall-through; the external IP and a node address on that port follow
+/// upstream (cleanup.go:143-156).
+#[test]
+fn r9_v6_clusterip_exact_match_skips_only_its_own_node_port_fall_through() {
+    let (a, b) = (("fd00:244::81:1", 5353), ("fd00:244::81:2", 5353));
+    let st = state(
+        &[
+            svc("np6", "fd00:96::81:1", 30_553, None),
+            with_ext(
+                r6_make_svc("vip6", "fd00:96::81:2", "UDP", 30_553, 5353, 0, "None"),
+                "2001:db8:81::81",
+            ),
+        ],
+        &[("np6", &[(a.0, READY)]), ("vip6", &[(b.0, READY)])],
+    );
+    let to_cluster_ip = flow_from(CLIENT6, ("fd00:96::81:2", 30_553), b);
+    let to_ext = flow_from(CLIENT6, ("2001:db8:81::81", 30_553), b);
+    let to_node = flow_from(CLIENT6, (shim::NODE6, 30_553), b);
+    let to_node_a = flow_from(CLIENT6, (shim::NODE6, 30_553), a);
+    let cluster_ip_stale = flow_from(CLIENT6, ("fd00:96::81:2", 30_553), ("fd00:244::81:9", 5353));
+    let all = [to_cluster_ip, to_ext, to_node, to_node_a, cluster_ip_stale];
+    assert_eq!(first_sync_leaves(&st, &all), vec![to_cluster_ip, to_node_a]);
+}
+
+/// Cleanups run at least [`shim::SPACING`] (upstream's 1 s `minSyncPeriod`,
+/// `nftables/proxier.go:302`) apart, in each family. A trigger inside that
+/// window is not lost: the cleanup stays due (the controller keeps
+/// reconciling while it is) and runs on the first sync after the window.
+#[test]
+fn r9_cleanups_are_spaced_and_a_skipped_one_stays_due_in_each_family() {
+    use std::time::Duration;
+
+    assert_eq!(shim::SPACING, Duration::from_secs(1));
+    for (vip, a, b, client) in [
+        ("10.96.95.1", "10.244.95.1", "10.244.95.2", CLIENT),
+        ("fd00:96::95:1", "fd00:244::95:1", "fd00:244::95:2", CLIENT6),
+    ] {
+        let svcs = [svc("dns", vip, 0, None)];
+        let (st_a, st_b) = (
+            state(&svcs, &[("dns", &[(a, READY)])]),
+            state(&svcs, &[("dns", &[(b, READY)])]),
+        );
+        let fa = flow_from(client, (vip, 53), (a, 5353));
+        let cleaner = shim::cleaner();
+        shim::space_cleanups(&cleaner);
+        let mut applier = fresh(&cleaner);
+        applier.sync_full(&st_a).unwrap();
+        assert_eq!(
+            shim::dumps(&cleaner).len(),
+            1,
+            "{vip}: the start-up cleanup"
+        );
+        cleaner.insert_entry(fa);
+
+        shim::advance(&cleaner, Duration::from_millis(900));
+        applier.apply_diff(&diff(&st_a, &st_b), &st_b).unwrap();
+        assert_eq!(shim::dumps(&cleaner).len(), 1, "{vip}: inside the window");
+        assert!(applier.has_pending_udp_evictions(), "{vip}: still due");
+        assert_eq!(cleaner.entries(), vec![fa]);
+
+        shim::advance(&cleaner, Duration::from_millis(100));
+        applier.apply_diff(&diff(&st_b, &st_b), &st_b).unwrap();
+        assert_eq!(shim::dumps(&cleaner).len(), 2, "{vip}: after the window");
+        assert!(!applier.has_pending_udp_evictions());
+        assert!(cleaner.entries().is_empty(), "{vip}");
+    }
+}
+
+/// Upstream cleans UDP only (cleanup.go:68-71 skips other Services,
+/// :127-129 other entries), in both families: an SCTP flow to a removed
+/// SCTP backend survives a UDP cleanup, and an SCTP-only EndpointSlice
+/// change triggers none ([parity] with upstream).
+#[test]
+fn r9_sctp_is_never_judged_and_never_triggers_in_either_family() {
+    let cfg = ProxyConfig::for_node("node-a");
+    for (sctp_vip, dns_vip, pods, client) in [
+        (
+            "10.96.98.1",
+            "10.96.98.2",
+            ["10.244.98.1", "10.244.98.2", "10.244.98.3"],
+            CLIENT,
+        ),
+        (
+            "fd00:96::98:1",
+            "fd00:96::98:2",
+            ["fd00:244::98:1", "fd00:244::98:2", "fd00:244::98:3"],
+            CLIENT6,
+        ),
+    ] {
+        let services = [
+            r6_make_svc("sctp", sctp_vip, "SCTP", 3868, 3868, 0, "None"),
+            svc("dns", dns_vip, 0, None),
+        ];
+        let st = |sctp_pod: &str, dns_pod: &str| {
+            ProxyState::from_snapshots(
+                &cfg,
+                &services,
+                &[
+                    rc16fc07_eps("sctp", "SCTP", 3868, &[(sctp_pod, true, true, false)]),
+                    rc16fc07_eps("dns", "UDP", 5353, &[(dns_pod, true, true, false)]),
+                ],
+            )
+        };
+        let [p1, p2, p3] = pods;
+        let (s1, s2, s3) = (st(p1, p1), st(p2, p2), st(p3, p2));
+        let sctp_stale = rc16fc07_flow(132, client, (sctp_vip, 3868), (p1, 3868));
+        let udp_stale = flow_from(client, (dns_vip, 53), (p1, 5353));
+
+        let cleaner = shim::cleaner();
+        let mut applier = fresh(&cleaner);
+        applier.sync_full(&s1).unwrap();
+        cleaner.insert_entry(sctp_stale);
+        cleaner.insert_entry(udp_stale);
+        let dumps = shim::dumps(&cleaner).len();
+        applier.apply_diff(&diff(&s1, &s2), &s2).unwrap();
+        assert_eq!(
+            shim::dumps(&cleaner).len(),
+            dumps + 1,
+            "{sctp_vip}: UDP trigger"
+        );
+        assert_eq!(cleaner.entries(), vec![sctp_stale], "{sctp_vip}");
+        applier.apply_diff(&diff(&s2, &s3), &s3).unwrap();
+        assert_eq!(
+            shim::dumps(&cleaner).len(),
+            dumps + 1,
+            "{sctp_vip}: SCTP-only"
+        );
+        assert_eq!(cleaner.entries(), vec![sctp_stale], "{sctp_vip}");
+    }
+}

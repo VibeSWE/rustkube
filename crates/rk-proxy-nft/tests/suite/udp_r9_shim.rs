@@ -4,10 +4,18 @@
 
 #![allow(clippy::panic, clippy::unwrap_used)]
 
-use rk_proxy_nft::{FakeConntrackCleaner, NftError, NftErrorKind};
+use std::time::Duration;
+
+use rk_proxy_nft::{FakeConntrackCleaner, NftError, NftErrorKind, UDP_RECONCILE_MIN_INTERVAL};
 
 /// A node address of the host under test.
 pub(crate) const NODE: &str = "192.0.2.10";
+
+/// An IPv6 node address of the host under test.
+pub(crate) const NODE6: &str = "2001:db8::10";
+
+/// The least time between two cleanups.
+pub(crate) const SPACING: Duration = UDP_RECONCILE_MIN_INTERVAL;
 
 /// A cleaner for one scenario.
 pub(crate) fn cleaner() -> FakeConntrackCleaner {
@@ -30,4 +38,14 @@ pub(crate) fn dumps(cleaner: &FakeConntrackCleaner) -> Vec<bool> {
         .iter()
         .map(|f| f.has_family(true))
         .collect()
+}
+
+/// Makes `cleaner` enforce [`SPACING`] between cleanups.
+pub(crate) fn space_cleanups(cleaner: &FakeConntrackCleaner) {
+    cleaner.set_min_reconcile_interval(SPACING);
+}
+
+/// Moves the cleanup clock forward by `by`.
+pub(crate) fn advance(cleaner: &FakeConntrackCleaner, by: Duration) {
+    cleaner.advance_clock(by);
 }
