@@ -25,6 +25,17 @@ pub const GROUP_SYSTEM_BOOTSTRAPPERS: &str = "system:bootstrappers";
 pub const BOOTSTRAP_EXTRA_GROUP_PREFIX: &str = "system:bootstrappers:";
 /// Username prefix for Kubernetes bootstrap token callers (`system:bootstrap:<token-id>`).
 pub const BOOTSTRAP_USER_PREFIX: &str = "system:bootstrap:";
+/// `UserInfo.extra` key carrying the ONE node name a node-bound bootstrap
+/// token ([`BootstrapToken::with_node_binding`]) may enroll as. Stamped ONLY
+/// by [`BootstrapTokenAuthenticator`] for a token that carries a binding
+/// (never by X.509 / ServiceAccount authentication, never impersonable: the
+/// API server reserves it), it is copied onto a CSR's `spec.extra`, so the
+/// CSR approver can tell an operator-authorized re-join of an EXISTING Node
+/// (e.g. a Node kept by `rustkube migrate import`) from a hijack attempt.
+pub const EXTRA_BOOTSTRAP_NODE_NAME: &str = "authentication.rustkube.io/bootstrap-token-node-name";
+/// Attribute of a bootstrap token spec ([`BootstrapToken::parse_spec`])
+/// binding the token to exactly one node name: `<id>.<secret> node=<name>`.
+pub const BOOTSTRAP_NODE_BINDING_ATTR: &str = "node=";
 
 const BOOTSTRAP_ID_LEN: usize = 6;
 const BOOTSTRAP_SECRET_LEN: usize = 16;
@@ -38,6 +49,7 @@ pub struct BootstrapToken {
     groups: Vec<String>,
     expiration_unix: Option<i64>,
     usage_authentication: bool,
+    node_binding: Option<String>,
 }
 
 impl fmt::Debug for BootstrapToken {
@@ -47,6 +59,7 @@ impl fmt::Debug for BootstrapToken {
             .field("groups", &self.groups)
             .field("expiration_unix", &self.expiration_unix)
             .field("usage_authentication", &self.usage_authentication)
+            .field("node_binding", &self.node_binding)
             .field("secret", &"[REDACTED]")
             .finish()
     }
@@ -86,6 +99,7 @@ impl BootstrapToken {
             ],
             expiration_unix: None,
             usage_authentication: true,
+            node_binding: None,
         })
     }
 
@@ -97,6 +111,61 @@ impl BootstrapToken {
             ));
         };
         Self::new(id, secret)
+    }
+
+    /// Parses a bootstrap token SPEC: `<id>.<secret>`, optionally followed
+    /// by whitespace and `node=<name>` ([`BOOTSTRAP_NODE_BINDING_ATTR`]),
+    /// which binds the token to exactly that node name
+    /// ([`Self::with_node_binding`]). A plain `<id>.<secret>` (the original
+    /// format) stays an unbound token. Any other attribute, or a second
+    /// `node=`, is rejected (fail closed: a typo never silently yields a
+    /// token of other scope). Error messages never contain the secret.
+    pub fn parse_spec(spec: &str) -> AuthResult<Self> {
+        let mut parts = spec.split_ascii_whitespace();
+        let Some(token) = parts.next() else {
+            return Err(AuthError::invalid_argument("empty bootstrap token spec"));
+        };
+        let mut parsed = Self::parse(token)?;
+        for attr in parts {
+            let Some(node) = attr.strip_prefix(BOOTSTRAP_NODE_BINDING_ATTR) else {
+                return Err(AuthError::invalid_argument(format!(
+                    "unknown bootstrap token attribute {attr:?}: expected \
+                     {BOOTSTRAP_NODE_BINDING_ATTR}<node-name>"
+                )));
+            };
+            if parsed.node_binding.is_some() {
+                return Err(AuthError::invalid_argument(
+                    "a bootstrap token may be bound to at most one node name",
+                ));
+            }
+            parsed = parsed.with_node_binding(node)?;
+        }
+        Ok(parsed)
+    }
+
+    /// Binds this token to exactly one node name (a DNS subdomain): its
+    /// callers carry `extra[`[`EXTRA_BOOTSTRAP_NODE_NAME`]`] = [node]`, and
+    /// the CSR approver lets them enroll as that node ONLY — also when a
+    /// `Node` of that name already exists (re-joining an imported Node).
+    pub fn with_node_binding(mut self, node: impl Into<String>) -> AuthResult<Self> {
+        let node = node.into();
+        if node.is_empty()
+            || node.len() > 253
+            || !rk_api_meta::validation::is_dns1123_subdomain(&node).is_empty()
+        {
+            return Err(AuthError::invalid_argument(format!(
+                "bootstrap token node binding {node:?} must be a DNS subdomain node name"
+            )));
+        }
+        self.node_binding = Some(node);
+        Ok(self)
+    }
+
+    /// The node name this token is bound to ([`Self::with_node_binding`]).
+    #[inline]
+    #[must_use]
+    pub fn node_binding(&self) -> Option<&str> {
+        self.node_binding.as_deref()
     }
 
     /// Loads a [`BootstrapToken`] from a Kubernetes `bootstrap.kubernetes.io/token` Secret's
@@ -303,6 +372,11 @@ impl BootstrapTokenAuthenticator {
 
         let mut identity = Identity::new(username).with_groups(token.groups.clone());
         identity = identity.with_group(GROUP_SYSTEM_AUTHENTICATED);
+        if let Some(node) = &token.node_binding {
+            identity
+                .extra
+                .insert(EXTRA_BOOTSTRAP_NODE_NAME.to_owned(), vec![node.clone()]);
+        }
         Ok(identity)
     }
 }
