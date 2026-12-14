@@ -1114,7 +1114,7 @@ fn check_host(
     let restarted = |m: bool| m && !inputs.no_start;
     if let Some(u) = roles.unit(SERVER_UNIT) {
         if !restarted(matches!(mode, Mode::Server)) {
-            colocation::voter_runs_no_node(u, host.probe)?;
+            colocation::voter_runs_no_node(u, roles.unit(AGENT_RT_UNIT), host.probe)?;
             colocation::live_server_matches(u, &server_layout.argv, host.probe)?;
         }
     }
