@@ -370,7 +370,7 @@ impl Bridge {
         let csi2 = Arc::new(start_node_csi(
             &self.handle,
             &self.data,
-            self.node_csi.driver().clone(),
+            self.node_csi.driver().expect("built-in driver").clone(),
             &self.mounts,
         ));
         let reg = csi2.plugin_registry().clone();
@@ -814,7 +814,13 @@ async fn csi_bridge_holds_a_pv_whose_node_affinity_rejects_this_node() {
         .await
         .expect_err("adopted local-path PV pinned elsewhere must not be mounted");
     assert!(refused.contains("node affinity check failed"), "{refused}");
-    assert!(b.node_csi.driver().publications().is_empty());
+    assert!(
+        b.node_csi
+            .driver()
+            .expect("built-in driver")
+            .publications()
+            .is_empty()
+    );
     b.teardown_eventually(&lp.metadata.uid).await;
     assert_eq!(
         std::fs::read(lp_dir.join("sentinel")).unwrap(),
@@ -2106,7 +2112,10 @@ async fn csi_bridge_holds_a_covered_builtin_publication_after_a_restart() {
     assert_eq!(std::fs::read(foreign.join("other")).unwrap(), b"not ours");
     assert!(journal.exists(), "journal removed");
     assert!(
-        csi2.driver().publications().contains(&target),
+        csi2.driver()
+            .expect("built-in driver")
+            .publications()
+            .contains(&target),
         "record dropped"
     );
     assert_eq!(std::fs::read(dir.join("sentinel")).unwrap(), b"volume data");
@@ -2247,7 +2256,7 @@ async fn csi_bridge_retires_a_consumer_deleted_before_the_restart() {
     let csi3 = Arc::new(start_node_csi(
         &b.handle,
         &b.data,
-        csi2.driver().clone(),
+        csi2.driver().expect("built-in driver").clone(),
         &b.mounts,
     ));
     Bridge::unpublish_direct(&csi3, &ua).await;
@@ -2636,7 +2645,7 @@ async fn csi_bridge_unstages_a_stage_only_departed_pods_pin_without_any_caller()
         Arc::new(start_node_csi(
             &b.handle,
             &b.data,
-            csi.driver().clone(),
+            csi.driver().expect("built-in driver").clone(),
             &b.mounts,
         ))
     };
@@ -3255,7 +3264,7 @@ async fn csi_bridge_keeps_the_reservation_of_an_ownerless_recovered_stage() {
     let csi2 = Arc::new(start_node_csi(
         &b.handle,
         &b.data,
-        b.node_csi.driver().clone(),
+        b.node_csi.driver().expect("built-in driver").clone(),
         &b.mounts,
     ));
     let err = Bridge::publish_direct(&csi2, &uc, &cc)
@@ -3546,7 +3555,7 @@ async fn csi_bridge_keeps_the_stages_of_assigned_pods_not_registered_yet() {
     let csi2 = Arc::new(start_node_csi(
         &b.handle,
         &b.data,
-        b.node_csi.driver().clone(),
+        b.node_csi.driver().expect("built-in driver").clone(),
         &b.mounts,
     ));
     // Several recovery passes, no registration yet.
@@ -3703,7 +3712,7 @@ fn start_node_csi_gated(b: &Bridge, gate: &MountGate) -> NodeCsi {
     let kubelet_root = b.data.join("kubelet");
     let (mirror, gate) = (b.mounts.clone(), gate.clone());
     NodeCsi::start_with_driver_synced_mounts(
-        b.node_csi.driver().clone(),
+        b.node_csi.driver().expect("built-in driver").clone(),
         &csi_root(&kubelet_root),
         &plugins_registry_dir(&kubelet_root),
         NODE,
@@ -4130,7 +4139,7 @@ async fn csi_bridge_r10_an_unverified_recovered_pv_is_reverified_for_the_success
     let csi2 = Arc::new(start_node_csi(
         &b.handle,
         &b.data,
-        b.node_csi.driver().clone(),
+        b.node_csi.driver().expect("built-in driver").clone(),
         &b.mounts,
     ));
     let h2 = &csi2;
@@ -4238,7 +4247,7 @@ async fn csi_bridge_r10_an_unrelated_unbound_claim_never_pins_recovered_stages()
     let csi2 = Arc::new(start_node_csi(
         &b.handle,
         &b.data,
-        b.node_csi.driver().clone(),
+        b.node_csi.driver().expect("built-in driver").clone(),
         &b.mounts,
     ));
     unstaged_eventually(&b.rec.mock, "h-ua").await;
@@ -4274,7 +4283,7 @@ async fn csi_bridge_r11_a_stage_without_a_publication_waits_for_a_complete_scan(
     let host = Arc::new(start_node_csi(
         &b.handle,
         &b.data,
-        b.node_csi.driver().clone(),
+        b.node_csi.driver().expect("built-in driver").clone(),
         &b.mounts,
     ));
     let h = &host;
@@ -4318,7 +4327,7 @@ async fn csi_bridge_r12_10_malformed_external_journal_survives_teardown() {
     let h = Arc::new(start_node_csi(
         &b.handle,
         &b.data,
-        b.node_csi.driver().clone(),
+        b.node_csi.driver().expect("built-in driver").clone(),
         &b.mounts,
     ));
     let (host, u) = (Arc::clone(&h), uid.clone());
@@ -4369,7 +4378,7 @@ async fn csi_bridge_r12_04_unrecorded_stage_keeps_its_stored_name() {
     let h = Arc::new(start_node_csi(
         &b.handle,
         &b.data,
-        b.node_csi.driver().clone(),
+        b.node_csi.driver().expect("built-in driver").clone(),
         &b.mounts,
     ));
     let vm =
@@ -4703,7 +4712,7 @@ async fn csi_bridge_r13_03_missing_journal_keeps_status_until_repaired() {
     let h = Arc::new(start_node_csi(
         &b.handle,
         &b.data,
-        b.node_csi.driver().clone(),
+        b.node_csi.driver().expect("built-in driver").clone(),
         &b.mounts,
     ));
     let vm = HostVolumeManager::new(&b.data.join("kubelet"), false)

@@ -24,6 +24,13 @@
 //! portable backend (no btrfs) and symlink publications (no
 //! `CAP_SYS_ADMIN`); if it cannot start at all, CSI volumes fail their
 //! setup with the start-up reason while every other volume type works.
+//!
+//! F-321 A2-1: the external-driver half (watcher, registry backend,
+//! `CSINode` / `Node` publication) never depends on the built-in driver.
+//! With `--no-local-csi` or a built-in driver that failed to open, the
+//! synced hosts ([`node_csi_host_synced`] for the server's kubelet,
+//! [`node_csi_host_node_client`] for a joined worker) still run [`NodeCsi`]
+//! for external drivers; only built-in volumes fail, with the reason.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::io;
@@ -35,10 +42,13 @@ use rk_csi_local::{
     AdoptedDeletePolicy, HybridBackend, LocalDriver, LocalDriverConfig, PublicationKind,
     PublishMode,
 };
-use rk_csi_node::csi::AccessModeKind;
+use rk_csi_node::csi::{
+    AccessModeKind, NodeExpandVolumeRequest, NodePublishVolumeRequest, NodeStageVolumeRequest,
+    NodeUnpublishVolumeRequest, NodeUnstageVolumeRequest,
+};
 use rk_csi_node::{
-    Code, CsiPluginRegistry, PluginWatcher, PluginWatcherConfig, PluginWatcherHandle,
-    RegistrationHook,
+    Code, CsiPluginRegistry, NodeCapabilities, PluginWatcher, PluginWatcherConfig,
+    PluginWatcherHandle, RegistrationHook, Status,
 };
 use rk_kubelet::error::{Error, ErrorKind};
 use rk_kubelet::volumes::{
@@ -48,9 +58,9 @@ use rk_kubelet::volumes::{
 use rk_store_api::KvStore;
 use rk_volume_manager::RuntimeUse as VmRuntimeUse;
 use rk_volume_manager::{
-    CsiRegistryBackend, CsiVolumeSpec, FsGroupChangePolicy, FsGroupPolicy, MountInfoSource,
-    MountTable, NodeExpansion, PodUid, PodVolumes, ProcSelfMountInfo, UniqueVolumeName,
-    VolumeManager, VolumeManagerConfig, VolumeSpec,
+    CsiOperation, CsiRegistryBackend, CsiVolumeSpec, FsGroupChangePolicy, FsGroupPolicy,
+    MountInfoSource, MountTable, NodeExpansion, PodUid, PodVolumes, ProcSelfMountInfo,
+    UniqueVolumeName, VolumeBackend, VolumeManager, VolumeManagerConfig, VolumeSpec,
 };
 use tokio::task::JoinHandle;
 
@@ -649,7 +659,154 @@ impl LocalCsi {
     }
 }
 
-type Backend = GatedBackend<HybridBackend<CsiRegistryBackend>>;
+type Backend = GatedBackend<NodeBackend>;
+
+/// The node's ungated volume backend: the built-in driver in-process next
+/// to the registry of external drivers ([`HybridBackend`]) or, when the
+/// built-in driver is disabled or failed to open (F-321 A2-1), the registry
+/// alone, built-in volumes failing (`UNAVAILABLE`) with the reason; never
+/// an acknowledged unpublish or unstage of a built-in volume.
+enum NodeBackend {
+    Hybrid(HybridBackend<CsiRegistryBackend>),
+    External {
+        registry: CsiRegistryBackend,
+        builtin: Arc<str>,
+    },
+}
+
+impl NodeBackend {
+    fn new(local: &LocalCsi, registry: &CsiPluginRegistry) -> Self {
+        let fallback = CsiRegistryBackend::new(registry.clone());
+        match (local, builtin_unavailable_reason(local)) {
+            (LocalCsi::Ready(driver), _) => {
+                Self::Hybrid(HybridBackend::new(driver.clone(), fallback))
+            }
+            (LocalCsi::Failed(_) | LocalCsi::Disabled, why) => Self::External {
+                registry: fallback,
+                builtin: why.unwrap_or_else(|| Arc::from("it is not open")),
+            },
+        }
+    }
+
+    /// `Err` for a built-in volume without the built-in driver.
+    fn refuse_builtin(&self, driver: &str) -> Result<(), Status> {
+        match self {
+            Self::External { builtin, .. } if driver == rk_csi_local::DRIVER_NAME => {
+                Err(builtin_unavailable(builtin))
+            }
+            Self::Hybrid(_) | Self::External { .. } => Ok(()),
+        }
+    }
+}
+
+/// Why the built-in driver is not available (`None`: it is open).
+fn builtin_unavailable_reason(local: &LocalCsi) -> Option<Arc<str>> {
+    match local {
+        LocalCsi::Ready(_) => None,
+        LocalCsi::Failed(why) => Some(Arc::clone(why)),
+        LocalCsi::Disabled => Some(Arc::from("it is disabled (--no-local-csi)")),
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn builtin_unavailable(why: &str) -> Status {
+    Status::new(
+        Code::Unavailable,
+        format!("{} is unavailable: {why}", rk_csi_local::DRIVER_NAME),
+    )
+}
+
+/// Every [`VolumeBackend`] method, default ones included, is forwarded to
+/// the arm's backend (`refresh_spec`, `publication_link`): an arm never
+/// silently falls back to a trait default its backend overrides.
+impl VolumeBackend for NodeBackend {
+    async fn node_capabilities(&self, driver: &str) -> Result<NodeCapabilities, Status> {
+        self.refuse_builtin(driver)?;
+        match self {
+            Self::Hybrid(h) => h.node_capabilities(driver).await,
+            Self::External { registry, .. } => registry.node_capabilities(driver).await,
+        }
+    }
+
+    async fn refresh_spec(
+        &self,
+        op: CsiOperation,
+        spec: &CsiVolumeSpec,
+    ) -> Result<Option<CsiVolumeSpec>, Status> {
+        match self {
+            Self::Hybrid(h) => h.refresh_spec(op, spec).await,
+            Self::External { registry, .. } => registry.refresh_spec(op, spec).await,
+        }
+    }
+
+    fn publication_link(&self, driver: &str, volume_id: &str, target: &Path) -> Option<PathBuf> {
+        match self {
+            Self::Hybrid(h) => h.publication_link(driver, volume_id, target),
+            Self::External { registry, .. } => registry.publication_link(driver, volume_id, target),
+        }
+    }
+
+    async fn node_stage_volume(
+        &self,
+        driver: &str,
+        req: NodeStageVolumeRequest,
+    ) -> Result<(), Status> {
+        self.refuse_builtin(driver)?;
+        match self {
+            Self::Hybrid(h) => h.node_stage_volume(driver, req).await,
+            Self::External { registry, .. } => registry.node_stage_volume(driver, req).await,
+        }
+    }
+
+    async fn node_unstage_volume(
+        &self,
+        driver: &str,
+        req: NodeUnstageVolumeRequest,
+    ) -> Result<(), Status> {
+        self.refuse_builtin(driver)?;
+        match self {
+            Self::Hybrid(h) => h.node_unstage_volume(driver, req).await,
+            Self::External { registry, .. } => registry.node_unstage_volume(driver, req).await,
+        }
+    }
+
+    async fn node_publish_volume(
+        &self,
+        driver: &str,
+        req: NodePublishVolumeRequest,
+    ) -> Result<(), Status> {
+        self.refuse_builtin(driver)?;
+        match self {
+            Self::Hybrid(h) => h.node_publish_volume(driver, req).await,
+            Self::External { registry, .. } => registry.node_publish_volume(driver, req).await,
+        }
+    }
+
+    async fn node_unpublish_volume(
+        &self,
+        driver: &str,
+        req: NodeUnpublishVolumeRequest,
+    ) -> Result<(), Status> {
+        self.refuse_builtin(driver)?;
+        match self {
+            Self::Hybrid(h) => h.node_unpublish_volume(driver, req).await,
+            Self::External { registry, .. } => registry.node_unpublish_volume(driver, req).await,
+        }
+    }
+
+    async fn node_expand_volume(
+        &self,
+        driver: &str,
+        req: NodeExpandVolumeRequest,
+    ) -> Result<i64, Status> {
+        self.refuse_builtin(driver)?;
+        match self {
+            Self::Hybrid(h) => h.node_expand_volume(driver, req).await,
+            Self::External { registry, .. } => registry.node_expand_volume(driver, req).await,
+        }
+    }
+}
 
 /// Extra mount points merged into the volume manager's mount table:
 /// test drivers that cannot mount unprivileged report what they "mounted"
@@ -661,13 +818,17 @@ pub type ExtraMountPoints = Arc<dyn Fn() -> Vec<PathBuf> + Send + Sync>;
 /// Mount table of the volume manager: the kernel's (external drivers'
 /// real mounts and the built-in driver's binds), plus the built-in
 /// driver's symlink publications (which are not kernel mounts).
-struct NodeMounts(LocalDriver, Option<ExtraMountPoints>);
+struct NodeMounts(Option<LocalDriver>, Option<ExtraMountPoints>);
 
 impl MountInfoSource for NodeMounts {
     fn snapshot(&self) -> io::Result<MountTable> {
         let mut table = ProcSelfMountInfo.snapshot()?;
-        if self.0.publish_mode() == PublishMode::Symlink {
-            table = table.with_link_points(self.0.publications());
+        if let Some(d) = self
+            .0
+            .as_ref()
+            .filter(|d| d.publish_mode() == PublishMode::Symlink)
+        {
+            table = table.with_link_points(d.publications());
         }
         if let Some(extra) = &self.1 {
             table = table.with_mount_points(extra());
@@ -707,7 +868,11 @@ struct Recovery {
 
 /// The node's CSI stack (see the module docs).
 pub struct NodeCsi {
-    driver: LocalDriver,
+    /// The built-in driver (`None`: disabled or failed to open; external
+    /// drivers still work).
+    driver: Option<LocalDriver>,
+    /// Why built-in volumes fail at once when [`Self::driver`] is `None`.
+    builtin_why: Option<Arc<str>>,
     manager: Arc<VolumeManager<Backend>>,
     /// External drivers' registrations (fed by `watcher`).
     registry: CsiPluginRegistry,
@@ -741,7 +906,7 @@ pub struct NodeCsi {
 impl core::fmt::Debug for NodeCsi {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("NodeCsi")
-            .field("driver", &self.driver.name())
+            .field("driver", &self.driver.as_ref().map(LocalDriver::name))
             .field("root", &self.root)
             .field("plugins_dir", &self.plugins_dir)
             .finish_non_exhaustive()
@@ -1097,7 +1262,7 @@ impl NodeCsi {
         node_name: &str,
     ) -> Result<Self, String> {
         Self::start_inner(
-            driver,
+            &LocalCsi::Ready(driver),
             csi_root,
             plugins_dir,
             node_name,
@@ -1154,12 +1319,56 @@ impl NodeCsi {
         S: KvStore + 'static,
         S::Watch: 'static,
     {
+        Self::start_local_synced_mounts(
+            &LocalCsi::Ready(driver),
+            csi_root,
+            plugins_dir,
+            node_name,
+            loopback,
+            extra,
+        )
+    }
+
+    /// [`Self::start_with_driver_synced`] for any built-in driver state:
+    /// with [`LocalCsi::Disabled`] / [`LocalCsi::Failed`], external drivers
+    /// are still watched, published and served (F-321 A2-1); built-in
+    /// volumes fail with the reason.
+    ///
+    /// # Errors
+    /// Registration-directory or volume-manager start-up failures, or an
+    /// invalid node name.
+    pub fn start_local_synced<S>(
+        local: &LocalCsi,
+        csi_root: &Path,
+        plugins_dir: &Path,
+        node_name: &str,
+        loopback: AuditingLoopback<S>,
+    ) -> Result<Self, String>
+    where
+        S: KvStore + 'static,
+        S::Watch: 'static,
+    {
+        Self::start_local_synced_mounts(local, csi_root, plugins_dir, node_name, loopback, None)
+    }
+
+    fn start_local_synced_mounts<S>(
+        local: &LocalCsi,
+        csi_root: &Path,
+        plugins_dir: &Path,
+        node_name: &str,
+        loopback: AuditingLoopback<S>,
+        extra: Option<ExtraMountPoints>,
+    ) -> Result<Self, String>
+    where
+        S: KvStore + 'static,
+        S::Watch: 'static,
+    {
         let registry = CsiPluginRegistry::new();
         let resolver: Arc<dyn OpResolver> =
             Arc::new(ApiResolver::new(loopback.clone(), node_name)?);
         let sync = CsiNodeSync::for_loopback(loopback, node_name, registry.clone())?;
         Self::start_synced(
-            driver,
+            local,
             csi_root,
             plugins_dir,
             node_name,
@@ -1191,13 +1400,38 @@ impl NodeCsi {
     where
         C: rk_client_api::RkClient + Clone + Send + Sync + 'static,
     {
+        Self::start_local_node_client(
+            &LocalCsi::Ready(driver),
+            csi_root,
+            plugins_dir,
+            node_name,
+            client,
+        )
+    }
+
+    /// [`Self::start_with_driver_node_client`] for any built-in driver
+    /// state (see [`Self::start_local_synced`]).
+    ///
+    /// # Errors
+    /// Registration-directory or volume-manager start-up failures, or an
+    /// invalid node name.
+    pub fn start_local_node_client<C>(
+        local: &LocalCsi,
+        csi_root: &Path,
+        plugins_dir: &Path,
+        node_name: &str,
+        client: C,
+    ) -> Result<Self, String>
+    where
+        C: rk_client_api::RkClient + Clone + Send + Sync + 'static,
+    {
         let registry = CsiPluginRegistry::new();
         // The same operation-time re-validation as the server's kubelet
         // (`crate::csi_gate`), through the agent's own node client.
         let resolver: Arc<dyn OpResolver> = Arc::new(ApiResolver::new(client.clone(), node_name)?);
         let sync = CsiNodeSync::for_node_client(client, node_name, registry.clone())?;
         Self::start_synced(
-            driver,
+            local,
             csi_root,
             plugins_dir,
             node_name,
@@ -1212,7 +1446,7 @@ impl NodeCsi {
     }
 
     fn start_synced<C>(
-        driver: LocalDriver,
+        local: &LocalCsi,
         csi_root: &Path,
         plugins_dir: &Path,
         node_name: &str,
@@ -1224,7 +1458,7 @@ impl NodeCsi {
         C: rk_client_api::RkClient + Clone + Send + Sync + 'static,
     {
         let csi = Self::start_inner(
-            driver,
+            local,
             csi_root,
             plugins_dir,
             node_name,
@@ -1242,7 +1476,7 @@ impl NodeCsi {
     }
 
     fn start_inner(
-        driver: LocalDriver,
+        local: &LocalCsi,
         csi_root: &Path,
         plugins_dir: &Path,
         node_name: &str,
@@ -1260,10 +1494,8 @@ impl NodeCsi {
             std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
         }
         let gate = Arc::new(Gate::new(resolver));
-        let backend = GatedBackend::new(
-            HybridBackend::new(driver.clone(), CsiRegistryBackend::new(registry.clone())),
-            Arc::clone(&gate),
-        );
+        let driver = local.driver().cloned();
+        let backend = GatedBackend::new(NodeBackend::new(local, &registry), Arc::clone(&gate));
         let manager = Arc::new(
             VolumeManager::new(
                 VolumeManagerConfig::new(csi_root, node_name),
@@ -1295,6 +1527,7 @@ impl NodeCsi {
         Ok(Self {
             root: manager.paths().root().to_path_buf(),
             driver,
+            builtin_why: builtin_unavailable_reason(local),
             manager,
             registry,
             watcher: Mutex::new(Some(watcher)),
@@ -1310,10 +1543,10 @@ impl NodeCsi {
         })
     }
 
-    /// The built-in driver.
+    /// The built-in driver (`None`: disabled or failed to open).
     #[must_use]
-    pub fn driver(&self) -> &LocalDriver {
-        &self.driver
+    pub fn driver(&self) -> Option<&LocalDriver> {
+        self.driver.as_ref()
     }
 
     /// The registry of external CSI drivers discovered by the watcher (the
@@ -1433,6 +1666,22 @@ impl NodeCsi {
             .reconcile(Some(pod_uid), || self.manager.csi_holders());
     }
 
+    /// Fails at once (with the reason, retried by the pod worker) when a
+    /// built-in volume is asked for without the built-in driver, rather than
+    /// letting the volume manager retry until its timeout.
+    fn refuse_builtin(&self, driver: &str) -> Result<(), Error> {
+        match &self.builtin_why {
+            Some(why) if driver == rk_csi_local::DRIVER_NAME => Err(Error::new(
+                ErrorKind::Volume,
+                format!(
+                    "CSI volumes of {} are unavailable on this node: {why}",
+                    rk_csi_local::DRIVER_NAME
+                ),
+            )),
+            Some(_) | None => Ok(()),
+        }
+    }
+
     /// Feeds what the built-in driver still has published for the pod
     /// (e.g. a publication whose pod journal did not survive a restart)
     /// into the volume manager and waits for its teardown there, then
@@ -1446,11 +1695,15 @@ impl NodeCsi {
     fn sweep(&self, pod_uid: &str) -> Result<(), Error> {
         let pod_dir = self.root.join("pods").join(pod_uid);
         let uid = PodUid::new(pod_uid).map_err(|e| vol_err("pod uid", e))?;
-        let drv = self.driver.name();
+        // Without the built-in driver (F-321 A2-1) there are no built-in
+        // records to feed; the pod directory check below still holds the
+        // teardown over whatever state is left.
+        let (drv, records) = match &self.driver {
+            Some(d) => (d.name(), d.publication_records()),
+            None => ("", Vec::new()),
+        };
         let mut fed = false;
-        for p in self
-            .driver
-            .publication_records()
+        for p in records
             .iter()
             .filter(|p| p.kind == PublicationKind::Publish && p.target.starts_with(&pod_dir))
         {
@@ -1571,6 +1824,9 @@ impl CsiVolumeHost for NodeCsi {
         volumes: &[(&str, &CsiVolume)],
     ) -> Result<BTreeMap<String, (PathBuf, std::os::fd::OwnedFd)>, Error> {
         let uid = PodUid::new(pod_uid).map_err(|e| vol_err("pod uid", e))?;
+        for (_, v) in volumes {
+            self.refuse_builtin(&v.driver)?;
+        }
         self.ensure_reconstructed()?;
         let pod = pod_volumes(&uid, pod_uid, volumes);
         self.runtime
@@ -1747,9 +2003,11 @@ impl CsiVolumeHost for NodeCsi {
 
     fn volumes_in_use(&self) -> Vec<String> {
         let mut out: BTreeSet<String> = self.manager.csi_volumes_in_use().into_iter().collect();
-        let drv = self.driver.name();
-        for p in self.driver.publication_records() {
-            out.insert(UniqueVolumeName::csi(drv, &p.volume_id).as_str().to_owned());
+        if let Some(driver) = &self.driver {
+            let drv = driver.name();
+            for p in driver.publication_records() {
+                out.insert(UniqueVolumeName::csi(drv, &p.volume_id).as_str().to_owned());
+            }
         }
         out.into_iter().collect()
     }
@@ -2011,8 +2269,10 @@ fn node_csi_host_from_driver_config(
 
 /// [`node_csi_host_with`] that also publishes external drivers into the
 /// node's `CSINode` through the server's `loopback`
-/// ([`NodeCsi::start_with_driver_synced`]); what the server's production
-/// kubelets use.
+/// ([`NodeCsi::start_local_synced`]); what the server's production
+/// kubelets use. External drivers work whatever the built-in driver's
+/// state (`--no-local-csi`, failed to open: built-in volumes then fail
+/// with the reason).
 #[must_use]
 pub fn node_csi_host_synced<S>(
     local: &LocalCsi,
@@ -2024,17 +2284,14 @@ where
     S: KvStore + 'static,
     S::Watch: 'static,
 {
-    let started = match local {
-        LocalCsi::Ready(driver) => NodeCsi::start_with_driver_synced(
-            driver.clone(),
-            &csi_root(kubelet_root),
-            &plugins_registry_dir(kubelet_root),
-            node_name,
-            loopback,
-        ),
-        LocalCsi::Failed(why) => Err(why.to_string()),
-        LocalCsi::Disabled => Err(format!("{} is disabled", rk_csi_local::DRIVER_NAME)),
-    };
+    // F-321 A2-1: external drivers never depend on the built-in driver.
+    let started = NodeCsi::start_local_synced(
+        local,
+        &csi_root(kubelet_root),
+        &plugins_registry_dir(kubelet_root),
+        node_name,
+        loopback,
+    );
     match started {
         Ok(csi) => {
             let csi = Arc::new(csi);
@@ -2051,9 +2308,10 @@ where
 /// (`rustkube agent`), the same stack the server's own kubelet gets
 /// ([`node_csi_host_synced`]): the node's built-in driver opened by
 /// [`LocalCsi::open_node`], external drivers through the plugin registry,
-/// and `CSINode` publication through the agent's own API client. A driver
-/// that could not open yields [`UnavailableCsi`] (CSI volumes are held with
-/// that reason, never set up some other way).
+/// and `CSINode` publication through the agent's own API client. A built-in
+/// driver that is disabled or could not open fails built-in volumes with
+/// that reason (never set up some other way); external drivers still work
+/// (F-321 A2-1).
 #[must_use]
 pub fn node_csi_host_node_client<C>(
     local: &LocalCsi,
@@ -2078,7 +2336,8 @@ where
 /// publications are recorded; see [`check_no_driver_csi_preflight`]).
 ///
 /// # Errors
-/// Why the built-in driver or the CSI volume manager could not start.
+/// Why the CSI volume manager or plugin registry could not start; a failed
+/// or disabled built-in driver only holds the built-in volumes (F-321 A2-1).
 pub fn start_node_csi_node_client<C>(
     local: &LocalCsi,
     kubelet_root: &Path,
@@ -2088,18 +2347,15 @@ pub fn start_node_csi_node_client<C>(
 where
     C: rk_client_api::RkClient + Clone + Send + Sync + 'static,
 {
-    match local {
-        LocalCsi::Ready(driver) => NodeCsi::start_with_driver_node_client(
-            driver.clone(),
-            &csi_root(kubelet_root),
-            &plugins_registry_dir(kubelet_root),
-            node_name,
-            client,
-        )
-        .map(Arc::new),
-        LocalCsi::Failed(why) => Err(why.to_string()),
-        LocalCsi::Disabled => Err(format!("{} is disabled", rk_csi_local::DRIVER_NAME)),
-    }
+    // F-321 A2-1: external drivers never depend on the built-in driver.
+    NodeCsi::start_local_node_client(
+        local,
+        &csi_root(kubelet_root),
+        &plugins_registry_dir(kubelet_root),
+        node_name,
+        client,
+    )
+    .map(Arc::new)
 }
 
 /// [`node_csi_host`] over the server's shared [`LocalCsi`] driver (never a
@@ -2168,7 +2424,7 @@ mod tests {
         let extra: ExtraMountPoints = Arc::new(move || mirror.mount_points().into_iter().collect());
         let csi = Arc::new(
             NodeCsi::start_inner(
-                driver,
+                &LocalCsi::Ready(driver),
                 &root,
                 &plugins_registry_dir(kubelet_root),
                 node_name,
@@ -2256,13 +2512,17 @@ mod tests {
 
         let (host, csi) = node_csi_host(&data, &kubelet, "node-a");
         let csi = csi.expect("the node CSI stack starts unprivileged");
-        assert_eq!(csi.driver().name(), DRIVER_NAME);
+        assert_eq!(csi.driver().expect("built-in driver").name(), DRIVER_NAME);
         assert_eq!(
-            csi.driver().config().allowed_target_roots,
+            csi.driver()
+                .expect("built-in driver")
+                .config()
+                .allowed_target_roots,
             [csi_root(&kubelet)]
         );
         let vol = csi
             .driver()
+            .expect("built-in driver")
             .create_volume(&CreateVolumeRequest {
                 name: "pvc-smoke".to_owned(),
                 capacity_range: Some(CapacityRange {
@@ -2278,7 +2538,12 @@ mod tests {
             })
             .expect("CreateVolume");
         assert_eq!(vol.volume.expect("volume").volume_id, "pvc-smoke");
-        let vol_dir = csi.driver().volume("pvc-smoke").expect("record").path;
+        let vol_dir = csi
+            .driver()
+            .expect("built-in driver")
+            .volume("pvc-smoke")
+            .expect("record")
+            .path;
 
         // The kubelet's volume manager publishes the PVC-bound CSI volume
         // through the built-in driver: same inode, no copy.
@@ -2291,13 +2556,23 @@ mod tests {
         assert!(path.starts_with(csi.root()), "{}", path.display());
         assert_eq!(ino(&path), ino(&vol_dir));
         std::fs::write(path.join("hello"), b"from the pod").expect("write");
-        assert!(!csi.driver().publications().is_empty());
+        assert!(
+            !csi.driver()
+                .expect("built-in driver")
+                .publications()
+                .is_empty()
+        );
         // DeleteVolume is refused while the pod uses it.
         let del = rk_csi_local::proto::DeleteVolumeRequest {
             volume_id: "pvc-smoke".to_owned(),
             ..Default::default()
         };
-        assert!(csi.driver().delete_volume(&del).is_err());
+        assert!(
+            csi.driver()
+                .expect("built-in driver")
+                .delete_volume(&del)
+                .is_err()
+        );
 
         let m = Arc::clone(&mgr);
         blocking(move || m.teardown("uid-1"))
@@ -2306,12 +2581,22 @@ mod tests {
         // The pod is released after its own unpublish; its stage is
         // unstaged independently right after (rc17 audit2 r9 R9-1).
         for _ in 0..400 {
-            if csi.driver().publications().is_empty() {
+            if csi
+                .driver()
+                .expect("built-in driver")
+                .publications()
+                .is_empty()
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert!(csi.driver().publications().is_empty());
+        assert!(
+            csi.driver()
+                .expect("built-in driver")
+                .publications()
+                .is_empty()
+        );
         assert_eq!(
             std::fs::read(vol_dir.join("hello")).expect("data kept"),
             b"from the pod"
@@ -2329,7 +2614,13 @@ mod tests {
         drop(mgr);
         let (host2, csi2) = node_csi_host(&data, &kubelet, "node-a");
         let csi2 = csi2.expect("restart");
-        assert!(!csi2.driver().publications().is_empty());
+        assert!(
+            !csi2
+                .driver()
+                .expect("built-in driver")
+                .publications()
+                .is_empty()
+        );
         let mgr2 = Arc::new(HostVolumeManager::new(&kubelet, false).with_csi(host2));
         let m = Arc::clone(&mgr2);
         blocking(move || m.teardown("uid-2"))
@@ -2346,14 +2637,25 @@ mod tests {
                 .is_empty()
         );
         for _ in 0..400 {
-            if csi2.driver().publications().is_empty() {
+            if csi2
+                .driver()
+                .expect("built-in driver")
+                .publications()
+                .is_empty()
+            {
                 break;
             }
             tokio::time::sleep(Duration::from_millis(25)).await;
         }
-        assert!(csi2.driver().publications().is_empty());
+        assert!(
+            csi2.driver()
+                .expect("built-in driver")
+                .publications()
+                .is_empty()
+        );
         assert!(!csi2.root().join("pods/uid-2").exists());
         csi2.driver()
+            .expect("built-in driver")
             .delete_volume(&del)
             .expect("DeleteVolume once unpublished");
         assert!(!vol_dir.exists());
@@ -2376,6 +2678,7 @@ mod tests {
         let (host, csi) = node_csi_host(&data, &kubelet, "node-a");
         let csi = csi.expect("the node CSI stack starts unprivileged");
         csi.driver()
+            .expect("built-in driver")
             .create_volume(&CreateVolumeRequest {
                 name: "pvc-orph".to_owned(),
                 capacity_range: Some(CapacityRange {
@@ -2404,7 +2707,7 @@ mod tests {
         assert_eq!(journals.len(), 1, "{journals:?}");
         std::fs::remove_file(&journals[0]).expect("remove the pod journal");
         let kinds = |c: &NodeCsi| -> (usize, usize) {
-            let r = c.driver().publication_records();
+            let r = c.driver().expect("built-in driver").publication_records();
             (
                 r.iter()
                     .filter(|p| p.kind == PublicationKind::Publish)
@@ -2475,6 +2778,7 @@ mod tests {
         let (host, csi) = node_csi_host(&data, &kubelet, "node-a");
         let csi = csi.expect("the node CSI stack starts unprivileged");
         csi.driver()
+            .expect("built-in driver")
             .create_volume(&CreateVolumeRequest {
                 name: "pvc-down".to_owned(),
                 capacity_range: Some(CapacityRange {
@@ -2498,6 +2802,7 @@ mod tests {
         drop(mgr);
         let publishes = |c: &NodeCsi| {
             c.driver()
+                .expect("built-in driver")
                 .publication_records()
                 .iter()
                 .filter(|p| p.kind == PublicationKind::Publish)
@@ -2661,7 +2966,10 @@ mod tests {
             "NodePublishVolume reached the external driver"
         );
         assert!(
-            csi.driver().publications().is_empty(),
+            csi.driver()
+                .expect("built-in driver")
+                .publications()
+                .is_empty(),
             "the built-in driver was not involved"
         );
         let m = Arc::clone(&mgr);
@@ -3422,7 +3730,7 @@ mod tests {
             .expect("open the built-in driver");
         Arc::new(
             NodeCsi::start_inner(
-                driver,
+                &LocalCsi::Ready(driver),
                 &root,
                 &plugins_registry_dir(kubelet),
                 "node-a",
@@ -3461,6 +3769,7 @@ mod tests {
         let csi = node_csi_with_resolver(&data, &kubelet, Arc::clone(&resolver));
         wait_lists(&resolver, 1, "the background pod list never started").await;
         csi.driver()
+            .expect("built-in driver")
             .create_volume(&CreateVolumeRequest {
                 name: "pvc-rate".to_owned(),
                 capacity_range: Some(CapacityRange {
@@ -3562,6 +3871,7 @@ mod tests {
         let first = first.unwrap();
         first
             .driver()
+            .expect("built-in driver")
             .create_volume(&CreateVolumeRequest {
                 name: "pvc-sweep".into(),
                 capacity_range: Some(CapacityRange {
@@ -3602,6 +3912,7 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(10), async {
             while csi
                 .driver()
+                .expect("built-in driver")
                 .publication_records()
                 .iter()
                 .any(|p| p.kind == PublicationKind::Publish)
@@ -3712,7 +4023,12 @@ mod tests {
         .unwrap();
         assert!(csi.gate.register("one", &plan).is_err());
         assert!(csi.manager.pin_published(&uid, "data").is_err());
-        assert!(csi.driver().publication_records().is_empty());
+        assert!(
+            csi.driver()
+                .expect("built-in driver")
+                .publication_records()
+                .is_empty()
+        );
         assert!(
             !csi.manager
                 .paths()
