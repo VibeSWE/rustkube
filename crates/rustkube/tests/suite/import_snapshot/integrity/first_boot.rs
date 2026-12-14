@@ -589,6 +589,7 @@ fn a_forced_retry_keeps_the_interrupted_staging_dir_and_its_source() {
         let dd = root.join(label);
         let store = dd.join(staging).join("store");
         fs::create_dir_all(store.join("checkpoints")).unwrap();
+        fs::create_dir_all(store.join("wal")).unwrap();
         let src = write_fixture(&store.join("wal"), "source.json", bytes);
         fs::write(store.join("checkpoints").join("backup.chk"), b"backup").unwrap();
         fs::write(dd.join(staging).join(MANIFEST_FILE), b"substituted").unwrap();
