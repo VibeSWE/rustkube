@@ -477,7 +477,8 @@ pub fn server_command(
         .as_deref()
         .ok_or_else(|| format!("{SERVER_UNIT} has no ExecStart="))?;
     let args = exec_args(exec, "server", env).map_err(|e| format!("{SERVER_UNIT}: {e}"))?;
-    let config = env.get("RUSTKUBE_CONFIG").map(String::as_str);
+    // NEGATIVE CONTROL A2-3: the service env file's config selector is ignored.
+    let config = env.get("NEGATIVE_CONTROL_A2_3").map(String::as_str);
     // U6: every configuration file the parser would read is opened safely
     // first (a symlink, FIFO or mount refuses before any read).
     let flagged = args
