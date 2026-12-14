@@ -283,6 +283,23 @@ pub fn migration_resources() -> impl Iterator<Item = &'static ResourceDef> + Clo
 /// mandatory reject (RC16FA-04-E), never one `--skip-rejects` drops.
 const DRA_GROUP: &str = "resource.k8s.io";
 
+/// RC16FA-06-B: why an item the bundle cannot key is a mandatory reject: a DRA item,
+/// or an identifiable APIService (its group, or kind `APIService` without an
+/// apiVersion) — a registration is never dropped by `--skip-rejects`.
+fn mandatory_unkeyed(item: &Value) -> Option<&'static str> {
+    let av = str_at(item, &["apiVersion"]);
+    let group = split_api_version(av).0;
+    if group == DRA_GROUP {
+        return Some(super::dra::DRA_REJECT_MSG);
+    }
+    let api_service = group == registry::APISERVICES.group
+        || (av.is_empty() && str_at(item, &["kind"]) == registry::APISERVICES.kind);
+    api_service.then_some(
+        "an APIService registration that cannot be keyed is never dropped: fix its \
+         metadata (a name, no namespace) in the source",
+    )
+}
+
 /// The `(group, kind)` of `o`.
 fn group_kind(o: &Map<String, Value>) -> (&str, &str) {
     let av = o
@@ -559,6 +576,7 @@ pub fn read_bundle(data: &[u8]) -> Result<Source, Error> {
         kinds,
     ) = items(data)?;
     let mut kvs: BTreeMap<String, SourceKv> = BTreeMap::new();
+    let mut conflicting: BTreeSet<String> = BTreeSet::new();
     let mut rejects = Vec::new();
     let mut unversioned = Vec::new();
     let mut head: u64 = 0;
@@ -566,15 +584,14 @@ pub fn read_bundle(data: &[u8]) -> Result<Source, Error> {
         let key = match key_of(&item, &kinds) {
             Ok(k) => k,
             Err(reason) => {
-                let dra = split_api_version(str_at(&item, &["apiVersion"])).0 == DRA_GROUP;
+                let why = mandatory_unkeyed(&item);
                 rejects.push(SourceReject {
                     key: describe(&item),
-                    reason: if dra {
-                        format!("{reason}: {}", super::dra::DRA_REJECT_MSG)
-                    } else {
-                        reason
+                    reason: match why {
+                        Some(w) => format!("{reason}: {w}"),
+                        None => reason,
                     },
-                    mandatory: dra,
+                    mandatory: why.is_some(),
                 });
                 continue;
             }
@@ -585,6 +602,25 @@ pub fn read_bundle(data: &[u8]) -> Result<Source, Error> {
         }
         let value = serde_json::to_vec(&item)
             .map_err(|e| Error::new(ErrorKind::Io, format!("encode bundle item: {e}")))?;
+        // RC16FA-06-B: two different values for one APIService key (a managed local
+        // registration and a remote takeover of its name) are a mandatory reject, and
+        // neither value is kept, so no document order skips the remote one.
+        let api_service = key.starts_with(registry::APISERVICES.prefix);
+        let conflict = conflicting.contains(&key)
+            || (api_service && kvs.get(&key).is_some_and(|first| first.value != value));
+        if conflict {
+            kvs.remove(&key);
+            conflicting.insert(key.clone());
+            rejects.push(SourceReject {
+                key,
+                reason: "conflicting APIService documents for one name (e.g. a managed local \
+                         registration and a remote one): neither is imported or skipped; keep \
+                         only the intended registration in the source"
+                    .to_owned(),
+                mandatory: true,
+            });
+            continue;
+        }
         if kvs.contains_key(&key) {
             rejects.push(SourceReject {
                 key,
