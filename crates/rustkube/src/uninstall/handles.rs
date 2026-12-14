@@ -508,6 +508,10 @@ impl Handles {
             Err(e) => return Err(format!("it cannot be opened ({e})")),
         };
         let id = ident(fd.as_fd()).ok_or("its identity cannot be read")?;
+        // NEGATIVE CONTROL M9: not placed by the mount of its handle.
+        if id.mnt > 0 || id.mnt == 0 {
+            return Ok(Some(fd));
+        }
         let (dev, at) = self.location(path, id.mnt)?;
         for r in &self.roots {
             let Kind::Dir(_, rid) = &r.kind else {
