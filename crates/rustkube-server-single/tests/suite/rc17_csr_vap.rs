@@ -498,27 +498,44 @@ async fn rc17_fb01_client_signer_keeps_subject_sans_lifetime_and_skips_denied() 
     h.shutdown().await.unwrap();
 }
 
+/// Attribute type OID contents Go refuses (a non-minimal first component).
+const NON_MINIMAL_OID: &[u8] = &[0x80, 0x01];
+
+/// Raw DER `tag length body` (short lengths only).
+fn raw_tlv(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = vec![tag, u8::try_from(body.len()).unwrap()];
+    out.extend_from_slice(body);
+    out
+}
+
 /// A request subject of single-valued RDNs `(oid, tag, value)`, raw DER
 /// (short lengths only).
 fn raw_subject(atvs: &[(&[u8], u8, &[u8])]) -> Vec<u8> {
-    fn tlv(tag: u8, body: &[u8]) -> Vec<u8> {
-        let mut out = vec![tag, u8::try_from(body.len()).unwrap()];
-        out.extend_from_slice(body);
-        out
-    }
+    let elements: Vec<(&[u8], Vec<u8>)> = atvs
+        .iter()
+        .map(|(oid, tag, value)| (*oid, raw_tlv(*tag, value)))
+        .collect();
+    raw_subject_elements(&elements)
+}
+
+/// A request subject of single-valued RDNs `(attribute type OID contents,
+/// whole value element)`, raw DER: the element may use any identifier
+/// form (a high-tag-number one included).
+fn raw_subject_elements(atvs: &[(&[u8], Vec<u8>)]) -> Vec<u8> {
     let mut rdns = Vec::new();
-    for (oid, tag, value) in atvs {
-        let mut atv = tlv(0x06, oid);
-        atv.extend_from_slice(&tlv(*tag, value));
-        rdns.extend_from_slice(&tlv(0x31, &tlv(0x30, &atv)));
+    for (oid, element) in atvs {
+        let mut atv = raw_tlv(0x06, oid);
+        atv.extend_from_slice(element);
+        rdns.extend_from_slice(&raw_tlv(0x31, &raw_tlv(0x30, &atv)));
     }
-    tlv(0x30, &rdns)
+    raw_tlv(0x30, &rdns)
 }
 
 /// RC16FB-01-I on the shipped server: create validation refuses a request
 /// whose subject carries a value Go's `x509.ParseCertificateRequest`
-/// refuses (`CN` and the other attributes alike: upstream
-/// `validation.go:96-102`), and accepts and signs valid `NumericString`
+/// refuses (`CN` and the other attributes alike, an invalid attribute type
+/// OID and a high-tag-number value identifier beside an ordinary `CN`
+/// too: upstream `validation.go:96-102`), and accepts and signs valid `NumericString`
 /// `CN` / `O` values.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rc17_fb01i_create_refuses_request_subjects_go_refuses() {
@@ -545,6 +562,20 @@ async fn rc17_fb01i_create_refuses_request_subjects_go_refuses() {
             raw_subject(&[(CN, 0x0c, b"alice"), (OU, 0x13, b"a@b")]),
         ),
         ("rc17-bad-cn", raw_subject(&[(CN, 0x13, b"a@b")])),
+        (
+            "rc17-bad-type",
+            raw_subject_elements(&[
+                (CN, raw_tlv(0x0c, b"alice")),
+                (NON_MINIMAL_OID, raw_tlv(0x0c, b"a")),
+            ]),
+        ),
+        (
+            "rc17-high-tag",
+            raw_subject_elements(&[
+                (CN, raw_tlv(0x0c, b"alice")),
+                (OU, vec![0x5f, 0x21, 0x01, 0x41]),
+            ]),
+        ),
     ];
     for (name, subject) in refused {
         let g = rk_authn::generate_csr_with_subject_der(&subject, &[]).unwrap();
