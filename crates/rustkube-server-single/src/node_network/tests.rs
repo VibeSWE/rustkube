@@ -1278,6 +1278,35 @@ fn diff_touches_only_owned_routes_and_respects_foreign_ones() {
 }
 
 #[test]
+fn peer_node_reads_the_primary_pod_cidr() {
+    // F-326 D2: `spec.podCIDRs[0]`, else `spec.podCIDR`; disagreeing
+    // fields give no range.
+    let cases: [(&str, &[&str], &str); 6] = [
+        ("", &[], ""),
+        ("10.244.1.0/24", &[], "10.244.1.0/24"),
+        ("", &["10.244.2.0/24"], "10.244.2.0/24"),
+        ("", &["10.244.3.0/24", "fd00:3::/64"], "10.244.3.0/24"),
+        (
+            "10.244.4.0/24",
+            &["10.244.4.0/24", "fd00:4::/64"],
+            "10.244.4.0/24",
+        ),
+        ("10.244.5.0/24", &["10.244.6.0/24"], ""),
+    ];
+    for (scalar, list, want) in cases {
+        let mut n = Node::default();
+        n.metadata.name = "w".to_owned();
+        n.spec.pod_cidr = scalar.to_owned();
+        n.spec.pod_cidrs = list.iter().map(|c| (*c).to_owned()).collect();
+        assert_eq!(
+            PeerNode::from_node(&n).pod_cidr,
+            want,
+            "{scalar:?} {list:?}"
+        );
+    }
+}
+
+#[test]
 fn peer_node_reads_the_first_ipv4_internal_ip() {
     let mut n = Node::default();
     n.metadata.name = "w".to_owned();
