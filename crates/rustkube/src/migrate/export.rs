@@ -177,7 +177,7 @@ pub struct ExportReport {
     pub converted_ctbs: Vec<String>,
     /// `HorizontalPodAutoscaler`s converted `autoscaling/v1` -> `autoscaling/v2`.
     pub converted_hpas: Vec<String>,
-    /// `local.csi.rustkube.io` PVs converted to `hostPath` or `local` Retain.
+    /// Node-local PVs exported as `Retain` `hostPath` of type `Directory` (RC16FA-11).
     pub converted_local_pvs: Vec<ConvertedLocalPv>,
     /// K3s `/bootstrap/...` keys copied from an optional pre-cutover snapshot.
     pub k3s_bootstrap_keys: u64,
@@ -383,6 +383,8 @@ struct ExportPlanner<'p> {
     /// Lease ID base derived from the source archive digest (low 16 bits
     /// zero), so restored IDs never repeat across exports.
     lease_base: i64,
+    /// RC16FA-11: the source's adoption records by PV name.
+    adopted: BTreeMap<String, Result<super::adopted_pv::AdoptedPvRecord, String>>,
     report: ExportReport,
 }
 
@@ -713,7 +715,7 @@ impl ExportPlanner<'_> {
                     }
                 }
             }
-            ResourceId::PersistentVolumes => match export_pv(&kv.value) {
+            ResourceId::PersistentVolumes => match export_pv(&kv.value, &self.adopted) {
                 Ok((val, meta, converted)) => {
                     if let Err(e) = check_meta(&meta, ns, name) {
                         self.reject(key, e, false);
@@ -867,6 +869,11 @@ pub fn plan_export(
         leases: BTreeMap::new(),
         // Positive, non-zero, low 16 bits free for the per-TTL index.
         lease_base: (digest_hi & 0x3FFF_FFFF_FFFF_0000) | 0x1000_0000_0000_0000,
+        adopted: super::adopted_pv::collect(
+            src.kvs
+                .iter()
+                .map(|kv| (kv.key.as_slice(), kv.value.as_slice())),
+        ),
         report: ExportReport {
             source_rksnap_sha256: rk_raft_store_snapshot::hex(&src.sha256),
             source_keys: u64::try_from(src.kvs.len()).unwrap_or(u64::MAX),
