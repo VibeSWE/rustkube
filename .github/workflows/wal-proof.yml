@@ -5,7 +5,7 @@
 name: wal-proof
 on:
   push:
-    branches: ["t3/wal-proof-gha", "t3/wal-proof-gha-r2", "t3/wal-proof-gha-r3", "t3/wal-proof-gha-r4", "t3/wal-proof-gha-r5", "t3/wal-proof-gha-r6", "t3/wal-proof-gha-r6-shake", "t3/wal-proof-gha-r7b"]
+    branches: ["t3/wal-proof-gha", "t3/wal-proof-gha-r2", "t3/wal-proof-gha-r3", "t3/wal-proof-gha-r4", "t3/wal-proof-gha-r5", "t3/wal-proof-gha-r6", "t3/wal-proof-gha-r6-shake", "t3/wal-proof-gha-r7b", "t3/wal-proof-gha-r7c"]
 permissions:
   contents: read
 concurrency:
@@ -16,7 +16,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        side: [neg, pos, tip]
+        side: [neg, pos, tip, rc16]
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -83,12 +83,16 @@ jobs:
           path: dl
       - uses: actions/download-artifact@v4
         with:
-          name: rk-wal-bin-neg
+          name: rk-wal-bin-rc16
           path: dl16
       - name: Stage the binary under test (+ rc16 for the upgrade/takeover cases)
         run: |
           set -euo pipefail
           (cd dl && sha256sum -c SHA256SUMS); (cd dl16 && sha256sum -c SHA256SUMS)
+          # the "old" binary of every rc16 upgrade / takeover case is the REAL rc16 release (reproduced bytes), never the candidate
+          . wf/.github/wal-proof/params.env; [[ "$RC16_SHA256" =~ ^[0-9a-f]{64}$ ]]
+          got16=$(sha256sum dl16/rustkube | cut -c1-64); [ "$got16" = "$RC16_SHA256" ] || { echo "rc16 bytes $got16 != $RC16_SHA256"; exit 1; }
+          echo "### old binary for upgrade/takeover cases: rc16 $RC16_COMMIT sha256 $got16" >> "$GITHUB_STEP_SUMMARY"
           sudo install -d -m 0755 /opt/rkwal/bin /opt/rkwal16/bin
           sudo install -m 0755 dl/rustkube /opt/rkwal/bin/rustkube; sudo ln -sfn rustkube /opt/rkwal/bin/rustkube-server-single
           sudo install -m 0755 dl16/rustkube /opt/rkwal16/bin/rustkube; sudo ln -sfn rustkube /opt/rkwal16/bin/rustkube-server-single
@@ -113,11 +117,12 @@ jobs:
       - name: Run the cases against the release binary
         run: |
           set +e -uo pipefail
-          cd wf; mkdir -p ../out; : > ../out/cases.txt
+          cd wf; mkdir -p ../out/failed-images; : > ../out/cases.txt
           for t in ${{ steps.p.outputs.tests }}; do
+            sudo mkdir -p "/var/tmp/walk/${t##*::}"
             sudo -H env -i HOME=/root PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin \
               RUSTKUBE_SERVER_SINGLE_BIN=/opt/rkwal/bin/rustkube-server-single RK_WAL_RC16_BIN=/opt/rkwal16/bin/rustkube-server-single \
-              RK_WAL_KILL_CYCLES=${{ steps.p.outputs.kills }} CARGO_INCREMENTAL=0 \
+              RK_WAL_KILL_CYCLES=${{ steps.p.outputs.kills }} CARGO_INCREMENTAL=0 RK_WAL_KEEP=1 TMPDIR="/var/tmp/walk/${t##*::}" \
               cargo test --locked -p rustkube-server-single --test suite -- --exact "$t" --nocapture --test-threads=1 > "../out/${t##*::}.log" 2>&1
             rc=$?
             ran=$(grep -E '^test result:' "../out/${t##*::}.log" | grep -cE '(1 passed; 0 failed|0 passed; 1 failed)')   # --nocapture splits the "test X ... ok" line
@@ -131,7 +136,16 @@ jobs:
             if [ "$v" = PASS ] && grep -q 'result NOT_COVERED' "../out/${t##*::}.log"; then v=NOT_COVERED; fi
             # audit2 ledger ids (coordinator 2026-12-14); one attempt per case, never retried
             case "$t" in *_r7_a1_*) tg="[RC16FA-01-R6-A1]";; *_r7_a2_*) tg="[RC16FA-01-R6-A2]";; *_r6_a1_*) tg="[RC16FA-01-R5-A1]";; *_r6_a3_*) tg="[RC16FA-01-R5-A3]";; *) tg="[parity]";; esac
-            echo "CASE ${t##*::} $v $tg attempts=1 rc=$rc ${hm:+$hm }${why}" | tee -a ../out/cases.txt
+            # in-test windows (the case's own fresh-dir attempts to land a kill in window) are part of the case, not retries
+            wa=$(grep -cE '^R[0-9] A[0-9] attempt [0-9]+:' "../out/${t##*::}.log")
+            echo "CASE ${t##*::} $v $tg attempts=1 rc=$rc ${wa:+windows=$wa }${hm:+$hm }${why}" | tee -a ../out/cases.txt
+            # keep the data dirs (WAL images) of a failing case, bounded at 1.5 GiB; drop those of every other case
+            kd="/var/tmp/walk/${t##*::}"
+            if [ "$v" != PASS ] && [ "$v" != NOT_COVERED ]; then
+              kb=$(sudo du -sb "$kd" | cut -f1)
+              if [ "$kb" -le 1610612736 ]; then sudo tar -C /var/tmp/walk -czf "../out/failed-images/${t##*::}.tgz" "${t##*::}"; else echo "${t##*::}: $kb bytes, not kept" >> ../out/failed-images/SKIPPED; fi
+            fi
+            sudo rm -rf "${kd:?}"
           done
           { echo "### ${{ matrix.side }} rustkube $(sha256sum /opt/rkwal/bin/rustkube | cut -c1-64)"; cat ../out/cases.txt; } >> "$GITHUB_STEP_SUMMARY"
           sha256sum /opt/rkwal/bin/rustkube > ../out/SHA256SUMS
@@ -201,6 +215,7 @@ jobs:
             --report-out "$GITHUB_WORKSPACE/out/report.json" 2>&1 | tee "$GITHUB_WORKSPACE/out/gate.log"
           rc=${PIPESTATUS[0]}
           echo "### powerloss rc=$rc ($(grep -c 'rk-wal corrupt' "$GITHUB_WORKSPACE/out/gate.log" || true) 'rk-wal corrupt' lines in the gate log)" >> "$GITHUB_STEP_SUMMARY"
+          if [ "$rc" -ne 0 ]; then kb=$(sudo du -sb "$WORK" | cut -f1); [ "$kb" -le 1610612736 ] && sudo tar -C /var/tmp -czf "$GITHUB_WORKSPACE/out/cpl-work-failed.tgz" rk-cpl-work || echo "work dir $kb bytes, not kept"; fi
           exit $rc
       - name: Own the outputs (the harness writes root-owned files)
         if: always()

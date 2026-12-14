@@ -2035,7 +2035,7 @@ async fn rc16fa_01_r2_case(damage: R2Damage) {
         || PathBuf::from(env!("CARGO_BIN_EXE_rustkube-server-single")),
         PathBuf::from,
     );
-    let dir = TempDir::new().unwrap();
+    let dir = walk_tmp();
     let data_dir = dir.path();
     let store_dir = data_dir.join("store");
     let wal_dir = store_dir.join("wal");
@@ -2346,7 +2346,7 @@ async fn rc16fa_01_r3_torn_write_into_recycled_slot_truncates() {
         || PathBuf::from(env!("CARGO_BIN_EXE_rustkube-server-single")),
         PathBuf::from,
     );
-    let dir = TempDir::new().unwrap();
+    let dir = walk_tmp();
     let data_dir = dir.path();
     let wal_dir = data_dir.join("store").join("wal");
     let headers = || -> Vec<(PathBuf, u64, u32)> {
@@ -2497,6 +2497,16 @@ fn walr3_headers(wal_dir: &std::path::Path) -> Vec<(PathBuf, u64, u32, u8)> {
     v
 }
 
+/// Verification only (wal-proof r7b): with `RK_WAL_KEEP` set, the data dir outlives the test (also on panic), so the
+/// workflow can keep a failing case's WAL image; the workflow removes the dirs of passing cases.
+fn walk_tmp() -> TempDir {
+    let mut d = TempDir::new().unwrap();
+    if std::env::var_os("RK_WAL_KEEP").is_some() {
+        d.disable_cleanup(true);
+    }
+    d
+}
+
 fn walr3_bins() -> (PathBuf, PathBuf) {
     let bin = std::env::var_os("RUSTKUBE_SERVER_SINGLE_BIN").map_or_else(
         || PathBuf::from(env!("CARGO_BIN_EXE_rustkube-server-single")),
@@ -2516,7 +2526,7 @@ fn walr3_cm(name: &str, b64: &str) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rc16fa_01_r3_upgrade_rc16_r3_rc16_serves() {
     let (bin, old) = walr3_bins();
-    let dir = TempDir::new().unwrap();
+    let dir = walk_tmp();
     let data_dir = dir.path();
     let wal_dir = data_dir.join("store").join("wal");
     let b = SpawnedSingleNode::start(&old, data_dir, "walup-node").await;
@@ -2607,7 +2617,7 @@ async fn rc16fa_01_r3_kills_during_prepare_and_rc16_ring_recycle_keep_acked_writ
         seed ^= seed << 17;
         lo + seed % (hi - lo)
     };
-    let dir = TempDir::new().unwrap();
+    let dir = walk_tmp();
     let data_dir = dir.path().to_path_buf();
     let wal_dir = data_dir.join("store").join("wal");
     const CMS: &str = "/api/v1/namespaces/default/configmaps";
@@ -2803,7 +2813,7 @@ async fn rc16fa_01_r4_minor0_case(beyond_cap: bool) {
     const CAP: usize = LEGACY_MAX_FRAME_BYTES; // frame cap of a v2 segment (min(max_frame_len(4 MiB), 1 MiB))
     const CMS: &str = "/api/v1/namespaces/default/configmaps";
     let (bin, old) = walr3_bins();
-    let dir = TempDir::new().unwrap();
+    let dir = walk_tmp();
     let data_dir = dir.path();
     let store_dir = data_dir.join("store");
     let wal_dir = store_dir.join("wal");
@@ -3075,7 +3085,7 @@ async fn walr5_slot_case(retire: bool, idle: bool) {
     };
     let val = "QUFB".repeat(8192); // 24 KiB per ConfigMap
     let cm_frame = 7 * rk_wal::frame::BLOCK; // one 24 KiB ConfigMap create: 24 KiB + header and record overhead, aligned
-    let mut dir = TempDir::new().unwrap();
+    let mut dir = walk_tmp();
     let mut running: Option<SpawnedSingleNode> = None;
     let mut acked: Vec<String> = Vec::new();
     let mut n = 0u64;
@@ -3087,7 +3097,7 @@ async fn walr5_slot_case(retire: bool, idle: bool) {
         let a = attempts;
         attempts += 1;
         if !retire && a > 0 {
-            dir = TempDir::new().unwrap();
+            dir = walk_tmp();
             acked.clear();
             seen.clear();
         }
@@ -3245,7 +3255,7 @@ async fn rc16fa_01_r5_powercut_slot_retirement_sync_fallback_keeps_acked_writes(
 async fn walr5_subsector_case(recycled: bool, a1: bool) {
     const CMS: &str = "/api/v1/namespaces/default/configmaps";
     let (bin, _old) = walr3_bins();
-    let dir = TempDir::new().unwrap();
+    let dir = walk_tmp();
     let data_dir = dir.path();
     let wal_dir = data_dir.join("store").join("wal");
     let kind = match (recycled, a1) {
@@ -3431,7 +3441,7 @@ async fn rc16fa_01_r6_a3_embedded_image_then_retirement_header_cut_truncates() {
     let le64 = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
     let mut covered = false;
     for a in 0..ATTEMPTS {
-        let dir = TempDir::new().unwrap();
+        let dir = walk_tmp();
         let data_dir = dir.path();
         let wal_dir = data_dir.join("store").join("wal");
         let b = SpawnedSingleNode::start(&bin, data_dir, "walr6-node").await;
@@ -3700,7 +3710,7 @@ async fn rc16fa_01_r7_a1_retirement_cut_then_reactivation_4byte_cut_keeps_acked(
     let le64 = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
     let mut covered = false;
     for a in 0..ATTEMPTS {
-        let dir = TempDir::new().unwrap();
+        let dir = walk_tmp();
         let data_dir = dir.path();
         let wal_dir = data_dir.join("store").join("wal");
         let b = SpawnedSingleNode::start(&bin, data_dir, "walr7-node").await;
@@ -3946,7 +3956,7 @@ async fn rc16fa_01_r7_a2_torn_first_noop_then_idle_retirement_cut_restarts() {
     let mut covered = false;
     let mut shapes = Vec::new();
     for a in 0..ATTEMPTS {
-        let dir = TempDir::new().unwrap();
+        let dir = walk_tmp();
         let data_dir = dir.path();
         let wal_dir = data_dir.join("store").join("wal");
         let mut child = std::process::Command::new(&bin)
