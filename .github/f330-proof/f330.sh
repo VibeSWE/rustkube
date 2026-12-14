@@ -12,10 +12,18 @@
 #              RustKube starts, so RustKube's kubelet hits FailedMount and never creates a sandbox (premise checked from the
 #              runtime side: no sandbox_created line / sandbox dir for its uid; the FailedMount event is recorded)
 #   f330-live  busybox sleep
+#   f330-never busybox sleep, restartPolicy: Never (no hostPath): its K3s container is gone from the RustKube runtime
+# Expectations follow upstream kubelet_pods.go (convertToAPIContainerStatuses, coordinator ruling 2026-12-14): a container
+# that was Running and is missing from the runtime becomes state.waiting with lastState.terminated reason
+# ContainerStatusUnknown exitCode 137, restartCount + 1; the phase stays Running under Always/OnFailure and becomes Failed
+# under Never (and a Never pod whose containers already ran gets no new sandbox: never started twice).
 # Cases:
 #   f330_no_sandbox_not_running     over 300 s (15 s samples): no sample after 120 s and not the final sample shows
 #                                   state.running or the K3s containerID for f330-nosb
-#   f330_no_sandbox_upstream_shape  final f330-nosb state: terminated, reason ContainerStatusUnknown, exitCode 137
+#   f330_no_sandbox_upstream_shape  final f330-nosb: state.waiting, lastState.terminated reason ContainerStatusUnknown
+#                                   exitCode 137, restartCount = K3s restartCount + 1, phase Running
+#   f330_never_pod_failed_not_restarted  final f330-never: phase Failed; no sandbox_created for its uid, no sample with
+#                                   state.running under a non-K3s containerID (restartCount reported, not judged)
 #   f330_live_pod_stays_running     final f330-live: state.running, a containerID that is not the K3s one, Ready=True
 #   f330_live_pod_survives_restart  systemctl restart rustkube.service, status polled every second for 120 s: never
 #                                   terminated/waiting/ContainerStatusUnknown, same containerID, restartCount unchanged
@@ -61,7 +69,7 @@ except ValueError:
     print(json.dumps({"error": "unreadable"})); sys.exit()
 st = p.get("status", {}); cs = (st.get("containerStatuses") or [{}])[0]
 ready = [c.get("status") for c in st.get("conditions", []) if c.get("type") == "Ready"]
-print(json.dumps({"phase": st.get("phase"), "ready": ready[0] if ready else None, "state": cs.get("state"),
+print(json.dumps({"phase": st.get("phase"), "ready": ready[0] if ready else None, "state": cs.get("state"), "lastState": cs.get("lastState"),
                   "containerID": cs.get("containerID", ""), "restartCount": cs.get("restartCount")}, sort_keys=True))' <<<"$j" 2>/dev/null \
   || echo '{"error": "unreachable"}'; }
 jget() { python3 -I -c 'import json, sys
@@ -71,6 +79,10 @@ elif k == "reason":
     t = (d.get("state") or {}).get("terminated") or {}; print(t.get("reason", ""))
 elif k == "exit":
     t = (d.get("state") or {}).get("terminated") or {}; print(t.get("exitCode", ""))
+elif k == "lastreason":
+    t = (d.get("lastState") or {}).get("terminated") or {}; print(t.get("reason", ""))
+elif k == "lastexit":
+    t = (d.get("lastState") or {}).get("terminated") or {}; print(t.get("exitCode", ""))
 else: print(d.get(k) if d.get(k) is not None else "")' "$1" "$2" 2>/dev/null || echo ""; }
 
 log "[0] install K3s $K3S_VERSION (sha256-checked) on $NODE ($IP)"
@@ -105,8 +117,17 @@ spec:
   nodeName: $NODE
   terminationGracePeriodSeconds: 2
   containers: [{name: c, image: "$BUSY", command: ["sh", "-c", "exec sleep 1000000"]}]
+---
+apiVersion: v1
+kind: Pod
+metadata: {name: f330-never, namespace: $NS}
+spec:
+  nodeName: $NODE
+  restartPolicy: Never
+  terminationGracePeriodSeconds: 2
+  containers: [{name: c, image: "$BUSY", command: ["sh", "-c", "exec sleep 1000000"]}]
 EOF
-for p in f330-nosb f330-live; do
+for p in f330-nosb f330-live f330-never; do
   for _ in $(seq 1 240); do running_on "$K3S_KC" "$p" && break; sleep 1; done
   running_on "$K3S_KC" "$p" || die "$p not Running on K3s: $(kc "$K3S_KC" get pod -n "$NS" "$p" -o wide 2>&1 | tail -n 1)"
 done
@@ -115,6 +136,11 @@ NOSB_UID=$(kc "$K3S_KC" get pod -n "$NS" f330-nosb -o jsonpath='{.metadata.uid}'
 LIVE_UID=$(kc "$K3S_KC" get pod -n "$NS" f330-live -o jsonpath='{.metadata.uid}')
 NOSB_K3S_CID=$(kc "$K3S_KC" get pod -n "$NS" f330-nosb -o 'jsonpath={.status.containerStatuses[0].containerID}')
 LIVE_K3S_CID=$(kc "$K3S_KC" get pod -n "$NS" f330-live -o 'jsonpath={.status.containerStatuses[0].containerID}')
+NEVER_UID=$(kc "$K3S_KC" get pod -n "$NS" f330-never -o jsonpath='{.metadata.uid}')
+NEVER_K3S_CID=$(kc "$K3S_KC" get pod -n "$NS" f330-never -o 'jsonpath={.status.containerStatuses[0].containerID}')
+NOSB_K3S_RC=$(kc "$K3S_KC" get pod -n "$NS" f330-nosb -o 'jsonpath={.status.containerStatuses[0].restartCount}')
+NEVER_K3S_RC=$(kc "$K3S_KC" get pod -n "$NS" f330-never -o 'jsonpath={.status.containerStatuses[0].restartCount}')
+echo "never uid=$NEVER_UID k3s_cid=$NEVER_K3S_CID restartCount=$NEVER_K3S_RC; nosb restartCount=$NOSB_K3S_RC" | tee -a "$O/k3s-pods.txt"
 { echo "nosb uid=$NOSB_UID k3s_cid=$NOSB_K3S_CID"; echo "live uid=$LIVE_UID k3s_cid=$LIVE_K3S_CID"; echo "podCIDR=$PODCIDR"; } | tee "$O/k3s-pods.txt"
 [[ "$NOSB_K3S_CID" == containerd://* ]] && [[ "$LIVE_K3S_CID" == containerd://* ]] || die "no K3s containerIDs recorded"
 
@@ -170,7 +196,7 @@ log "[4] status timeline (300 s, 15 s samples) + the no-sandbox premise"
 : >"$O/timeline.jsonl"
 for k in $(seq 0 20); do
   t=$(( $(date -u +%s) - T_START ))
-  printf '{"t": %s, "nosb": %s, "live": %s}\n' "$t" "$(sample "$RK_KC" f330-nosb)" "$(sample "$RK_KC" f330-live)" >>"$O/timeline.jsonl"
+  printf '{"t": %s, "nosb": %s, "live": %s, "never": %s}\n' "$t" "$(sample "$RK_KC" f330-nosb)" "$(sample "$RK_KC" f330-live)" "$(sample "$RK_KC" f330-never)" >>"$O/timeline.jsonl"
   [ "$k" -lt 20 ] && sleep 15
 done
 journalctl -u rustkube.service --no-pager >"$O/rk-at-verdict.log" 2>/dev/null || true
@@ -204,11 +230,29 @@ else
   if [ "${late_running:-1}" = 0 ] && [ "${late_cid:-1}" = 0 ] && [[ ",$fn_key," != *",running,"* ]] && [ "$fn_cid" != "$NOSB_K3S_CID" ]; then
     case_line f330_no_sandbox_not_running PASS "no sandbox ($premise); final state [$fn_key] containerID '${fn_cid}' (K3s $NOSB_K3S_CID); 0 running samples after 120 s"
   else case_line f330_no_sandbox_not_running FAIL "no sandbox ($premise); samples after 120 s with state.running=${late_running:-?} with the K3s containerID=${late_cid:-?}; final $final_nosb (timeline.jsonl)"; fi
-  rs=$(jget "${final_nosb:-$EMPTY}" reason); ex=$(jget "${final_nosb:-$EMPTY}" exit)
-  if [ "$fn_key" = terminated ] && [ "$rs" = ContainerStatusUnknown ] && [ "$ex" = 137 ]; then
-    case_line f330_no_sandbox_upstream_shape PASS "final f330-nosb: terminated reason=$rs exitCode=$ex (upstream kubelet shape)"
-  else case_line f330_no_sandbox_upstream_shape FAIL "final f330-nosb: state [$fn_key] reason='$rs' exitCode='$ex' (upstream: terminated ContainerStatusUnknown 137): $final_nosb"; fi
+  lr=$(jget "${final_nosb:-$EMPTY}" lastreason); lx=$(jget "${final_nosb:-$EMPTY}" lastexit)
+  rc_=$(jget "${final_nosb:-$EMPTY}" restartCount); ph=$(jget "${final_nosb:-$EMPTY}" phase)
+  want_rc=$(( ${NOSB_K3S_RC:-0} + 1 ))
+  if [ "$fn_key" = waiting ] && [ "$lr" = ContainerStatusUnknown ] && [ "$lx" = 137 ] && [ "$rc_" = "$want_rc" ] && [ "$ph" = Running ]; then
+    case_line f330_no_sandbox_upstream_shape PASS "final f330-nosb: state.waiting, lastState.terminated reason=$lr exitCode=$lx, restartCount ${NOSB_K3S_RC:-0} -> $rc_, phase $ph (upstream kubelet shape)"
+  else case_line f330_no_sandbox_upstream_shape FAIL "final f330-nosb: state [$fn_key], lastState.terminated reason='$lr' exitCode='$lx', restartCount '$rc_' (want $want_rc), phase '$ph' (upstream: waiting + lastState ContainerStatusUnknown 137, +1, Running): $final_nosb"; fi
 fi
+nv_sb=$(grep -c "sandbox_created pod=$NEVER_UID" "$O/rk-at-verdict.log" || true)
+read -r nv_new nv_maxrc nv_final < <(python3 -I - "$O/timeline.jsonl" "$NEVER_K3S_CID" <<'PY2'
+import json, sys
+rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
+k3s = sys.argv[2]
+nv = [r.get("never") or {} for r in rows]
+new = sum(1 for x in nv if "running" in (x.get("state") or {}) and x.get("containerID") not in ("", k3s, None))
+mx = max([x.get("restartCount") or 0 for x in nv] or [0])
+print(new, mx, json.dumps(nv[-1] if nv else {}, separators=(",", ":")))
+PY2
+) || true
+nv_ph=$(jget "${nv_final:-$EMPTY}" phase)
+nv_why="final f330-never phase '$nv_ph'; sandbox_created=$nv_sb; samples running under a new containerID=${nv_new:-?}; max restartCount ${nv_maxrc:-?} (K3s ${NEVER_K3S_RC:-0}; info only: upstream may count the ContainerStatusUnknown transition); final $nv_final"
+if [ "$nv_ph" = Failed ] && [ "$nv_sb" = 0 ] && [ "${nv_new:-1}" = 0 ]; then
+  case_line f330_never_pod_failed_not_restarted PASS "$nv_why"
+else case_line f330_never_pod_failed_not_restarted FAIL "$nv_why (want Failed, never started again)"; fi
 fl_key=$(jget "${final_live:-$EMPTY}" statekey); fl_cid=$(jget "${final_live:-$EMPTY}" containerID); fl_rdy=$(jget "${final_live:-$EMPTY}" ready)
 if [ "$fl_key" = running ] && [ -n "$fl_cid" ] && [ "$fl_cid" != "$LIVE_K3S_CID" ] && [ "$fl_rdy" = True ] && [ "$live_sb" -ge 1 ]; then
   case_line f330_live_pod_stays_running PASS "f330-live running with RustKube containerID $fl_cid (K3s was $LIVE_K3S_CID), Ready=True, sandbox_created=$live_sb"
