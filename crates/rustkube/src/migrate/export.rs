@@ -593,7 +593,7 @@ impl ExportPlanner<'_> {
                 .map_err(|e| format!("fails `{ver}` schema decode: {e}"))?;
             // Report-only (F-320 audit2 R7-3): the bytes are exported unchanged.
             let resource = format!("{}.{}", crd.spec_plural, crd.group);
-            let errs = version.schema.validate(&doc.doc);
+            let errs = version.schema.validate_persisted(&doc.doc);
             self.report
                 .value_findings
                 .note(&resource, kind, (ns, name), &errs);
