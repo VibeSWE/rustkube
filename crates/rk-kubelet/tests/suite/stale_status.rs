@@ -22,12 +22,12 @@ use rk_kubelet::status::{ContainerView, PodStatusInput, compute_pod_status};
 
 use crate::harness::{Harness, config, container, pod, status_of, wait_until};
 
-const UNKNOWN: &str = "ContainerStatusUnknown";
-const MISSING_MESSAGE: &str = "The container could not be located when the pod was deleted.  The container used to be Running";
+pub const UNKNOWN: &str = "ContainerStatusUnknown";
+pub const MISSING_MESSAGE: &str = "The container could not be located when the pod was deleted.  The container used to be Running";
 const IMPORTED_ID: &str = "containerd://0123456789abcdef";
 
 /// A `running` status as another kubelet (the import source) left it.
-fn imported_running(name: &str, restart_count: i32) -> v1::ContainerStatus {
+pub fn imported_running(name: &str, restart_count: i32) -> v1::ContainerStatus {
     v1::ContainerStatus {
         name: name.to_owned(),
         image: format!("registry.local/{name}:1.0"),
@@ -72,7 +72,7 @@ fn imported_pod(policy: &str) -> v1::Pod {
     p
 }
 
-fn assert_reported_gone(s: &v1::ContainerStatus, restart_count: i32) {
+pub fn assert_reported_gone(s: &v1::ContainerStatus, restart_count: i32) {
     assert!(s.state.running.is_none(), "stale running state kept: {s:?}");
     assert!(
         s.container_id.is_empty(),
@@ -236,9 +236,9 @@ fn listed_running_container_keeps_its_running_state() {
 
 /// Volume setups that keep failing for the whole test (the sandbox is
 /// never attempted).
-const FAILING_SETUPS: u32 = 1_000_000;
+pub const FAILING_SETUPS: u32 = 1_000_000;
 
-fn app_status(h: &Harness, name: &str) -> Option<v1::ContainerStatus> {
+pub fn app_status(h: &Harness, name: &str) -> Option<v1::ContainerStatus> {
     h.pod("web").and_then(|p| status_of(&p, name).cloned())
 }
 
