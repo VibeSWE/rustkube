@@ -26,6 +26,7 @@ use rk_csi_node::{CsiPluginRegistry, HookFuture, RegisteredCsiDriver, Registrati
 use rk_store_api::KvStore;
 use tokio::sync::{Mutex as AsyncMutex, broadcast};
 
+use super::fence::{EPOCH_ANNOTATION, Epoch, WriteFence};
 use super::{
     BuiltinDriverState, CsiNodeOwner, Desired, SyncError, api_err, csi_node_owner,
     ensure_node_owner, is_builtin_driver, new_csi_node, plan_csi_drivers, plan_node, published,
@@ -62,9 +63,27 @@ const STEPS: usize = 6;
 const PENDING_TTL: Duration = Duration::from_secs(10);
 /// Backoff of the loop after a failed pass (capped by [`RESYNC`]).
 const PASS_RETRY_INITIAL: Duration = Duration::from_secs(1);
+/// Passes one call to [`CsiNodeSync::pass`] may run when the registry
+/// changed (R6-6) or the `Node` was recreated (R6-3) during one.
+const REPLANS: usize = 3;
+/// The `Node` watch reconnects after this many resyncs without an event
+/// (a stuck or silently dead stream), and in any case after
+/// [`WATCH_LIFETIME`].
+const WATCH_IDLE_RESYNCS: u32 = 3;
+/// Longest lifetime of one `Node` watch.
+const WATCH_LIFETIME: Duration = Duration::from_secs(300);
+/// What an exhausted conflict loop reports ([`CsiNodeSync::run`] throttles
+/// on it).
+const NOT_CONVERGED: &str = "did not converge within";
+/// Longest wait of the loop after a pass whose writes kept conflicting
+/// (R6-BACKOFF: doubling from [`PASS_RETRY_INITIAL`], independent of the
+/// resync and of wake permits; against a writer changing the `Node` before
+/// every patch, at most [`STEPS`] patches per wait).
+const CONFLICT_THROTTLE_MAX: Duration = Duration::from_secs(60);
 
 const _: () = assert!(RESYNC.as_secs() <= 10);
 const _: () = assert!(PASS_RETRY_INITIAL.as_millis() < RESYNC.as_millis());
+const _: () = assert!(PASS_RETRY_INITIAL.as_millis() < CONFLICT_THROTTLE_MAX.as_millis());
 const _: () = assert!(CALL_TIMEOUT.as_millis() < REGISTRATION_BUDGET.as_millis());
 const _: () =
     assert!(REGISTRATION_BUDGET.as_millis() < rk_csi_node::DEFAULT_HOOK_TIMEOUT.as_millis());
@@ -79,6 +98,17 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 #[inline(never)]
 fn not_registered(node: &str) -> SyncError {
     sync_err(true, format!("Node {node} is not registered yet"))
+}
+
+/// The fence write on the `Node` ([`super::fence`]): [`EPOCH_ANNOTATION`]
+/// set to `value`, guarded by `rv`.
+fn epoch_patch(rv: &str, value: &str) -> Vec<u8> {
+    serde_json::json!({"metadata": {
+        "resourceVersion": rv,
+        "annotations": {EPOCH_ANNOTATION: value},
+    }})
+    .to_string()
+    .into_bytes()
 }
 
 /// Aborts a task when dropped (the loop's `Node` watch ends with it).
@@ -126,6 +156,41 @@ struct PassOutcome {
     node: Option<Node>,
     /// The `CSINode` as last read or written.
     csi: Option<CSINode>,
+    /// The UID of the `Node` the pass first read (R6-3).
+    first_uid: Option<String>,
+    /// The registry generation the pass planned from (R6-6).
+    generation: u64,
+    /// Whether an object's writes kept conflicting ([`NOT_CONVERGED`]).
+    exhausted: bool,
+}
+
+impl PassOutcome {
+    /// Whether the last observed `Node` is the incarnation the pass first
+    /// read (R6-3).
+    fn same_node(&self) -> bool {
+        self.node
+            .as_ref()
+            .is_some_and(|n| Some(&n.metadata.uid) == self.first_uid.as_ref())
+    }
+}
+
+/// Marks a candidate whose registration did not succeed as positively
+/// absent (R6-1), however it ended: refused, failed partway, or dropped
+/// at the watcher's deadline; the loop then prunes it before the start-up
+/// fence too.
+struct AbsentUnlessPublished<C> {
+    inner: Arc<SyncInner<C>>,
+    name: String,
+    published: bool,
+}
+
+impl<C> Drop for AbsentUnlessPublished<C> {
+    fn drop(&mut self) {
+        if !self.published && !is_builtin_driver(&self.name) {
+            lock(&self.inner.absent).insert(std::mem::take(&mut self.name));
+            self.inner.wake.notify_one();
+        }
+    }
 }
 
 struct SyncInner<C> {
@@ -137,6 +202,12 @@ struct SyncInner<C> {
     /// One pass at a time (the loop's, or a registration's).
     pass: AsyncMutex<()>,
     pending: Mutex<BTreeMap<String, Pending>>,
+    /// R6-1: names known absent ([`Desired::absent`]).
+    absent: Mutex<BTreeSet<String>>,
+    /// R6-4 / R6-5: settlement of the `Node`'s and the `CSINode`'s writes.
+    node_fence: Mutex<WriteFence>,
+    csi_fence: Mutex<WriteFence>,
+    epoch: Epoch,
     wake: tokio::sync::Notify,
     timing: Timing,
 }
@@ -159,9 +230,14 @@ struct SyncInner<C> {
 /// removal, a failed or timed-out pass, a rolled-back registration, an
 /// admin edit or deletion. Exceptions, as upstream: topology labels are
 /// written by a driver's registration only, never re-added nor removed by
-/// a pass (F-321-A2-2), and before the initial scan completed nothing is
-/// removed. Every API call has a deadline ([`CALL_TIMEOUT`]); a hung call
-/// ends only its object's part of one pass.
+/// a pass (F-321-A2-2), and before the initial scan completed no name the
+/// registry does not list is pruned, unless this process knows it is
+/// absent (R6-1, [`Desired::prune`]). A late write cannot undo an
+/// acknowledged registration: before acknowledging, the pass settles
+/// every earlier write on both objects, a previous process's included
+/// (R6-4 / R6-5: the `fence` module). Every API call has a deadline
+/// ([`CALL_TIMEOUT`]); a hung call ends only its object's part of one
+/// pass.
 pub struct CsiNodeSync<C> {
     inner: Arc<SyncInner<C>>,
 }
@@ -240,6 +316,10 @@ where
                 builtin: AtomicU8::new(BuiltinDriverState::Unmanaged.to_u8()),
                 pass: AsyncMutex::new(()),
                 pending: Mutex::new(BTreeMap::new()),
+                absent: Mutex::new(BTreeSet::new()),
+                node_fence: Mutex::new(WriteFence::default()),
+                csi_fence: Mutex::new(WriteFence::default()),
+                epoch: Epoch::new(),
                 wake: tokio::sync::Notify::new(),
                 timing: Timing {
                     call: CALL_TIMEOUT,
@@ -330,7 +410,8 @@ where
         }
     }
 
-    /// This node's `Node` (`None` when not registered).
+    /// This node's `Node` (`None` when not registered); feeds the `Node`'s
+    /// write fence.
     async fn get_node(&self, deadline: Instant) -> Result<Option<Node>, SyncError> {
         let opts = GetOptions::default();
         let get = self.inner.client.get_typed::<Kube<Node>>(
@@ -339,13 +420,17 @@ where
             &self.inner.node,
             &opts,
         );
-        match self.call(deadline, "get Node", Box::pin(get)).await? {
-            Ok(n) => Ok(Some(n.0)),
-            Err(e) if e.is_not_found() => Ok(None),
-            Err(e) => Err(api_err("get Node", &e)),
-        }
+        let node = match self.call(deadline, "get Node", Box::pin(get)).await? {
+            Ok(n) => Some(n.0),
+            Err(e) if e.is_not_found() => None,
+            Err(e) => return Err(api_err("get Node", &e)),
+        };
+        lock(&self.inner.node_fence)
+            .observe(node.as_ref().map(|n| n.metadata.resource_version.as_str()));
+        Ok(node)
     }
 
+    /// This node's `CSINode`; feeds the `CSINode`'s write fence.
     async fn get_csi_node(&self, deadline: Instant) -> Result<Option<CSINode>, SyncError> {
         let opts = GetOptions::default();
         let get = self.inner.client.get_typed::<Kube<CSINode>>(
@@ -354,11 +439,14 @@ where
             &self.inner.node,
             &opts,
         );
-        match self.call(deadline, "get CSINode", Box::pin(get)).await? {
-            Ok(c) => Ok(Some(c.0)),
-            Err(e) if e.is_not_found() => Ok(None),
-            Err(e) => Err(api_err("get CSINode", &e)),
-        }
+        let csi = match self.call(deadline, "get CSINode", Box::pin(get)).await? {
+            Ok(c) => Some(c.0),
+            Err(e) if e.is_not_found() => None,
+            Err(e) => return Err(api_err("get CSINode", &e)),
+        };
+        lock(&self.inner.csi_fence)
+            .observe(csi.as_ref().map(|c| c.metadata.resource_version.as_str()));
+        Ok(csi)
     }
 
     async fn require_node(&self, deadline: Instant) -> Result<Node, SyncError> {
@@ -368,9 +456,23 @@ where
         }
     }
 
+    /// R6-6: refuses to continue work planned from an older registry
+    /// generation (the pass is planned again, or the next one repairs).
+    fn check_generation(&self, want: &Desired) -> Result<(), SyncError> {
+        if self.inner.registry.generation() == want.generation {
+            Ok(())
+        } else {
+            Err(sync_err(
+                true,
+                "the registry changed during the pass: its remaining writes are dropped",
+            ))
+        }
+    }
+
     /// The desired state: the registry (plus registrations still being
     /// committed, plus `candidate`) without built-in names; invalid drivers
-    /// are kept as published and reported in `errors`.
+    /// are kept as published and reported in `errors`; names known absent
+    /// (R6-1) that it does not list.
     fn desired(
         &self,
         candidate: Option<&Arc<RegisteredCsiDriver>>,
@@ -407,6 +509,11 @@ where
                 }
             }
         });
+        let absent = {
+            let mut absent = lock(&self.inner.absent);
+            absent.retain(|n| !drivers.contains_key(n) && !keep.contains(n));
+            absent.clone()
+        };
         Desired {
             labels_for: candidate
                 .filter(|c| drivers.contains_key(&c.name))
@@ -415,13 +522,17 @@ where
             keep,
             prune: registry.initial_scan_complete(),
             builtin: self.builtin_state(),
+            absent,
+            generation,
         }
     }
 
     /// Converges the `Node`'s metadata ([`plan_node`]): each write a merge
     /// patch guarded by the `resourceVersion` of the `Node` it was planned
-    /// from (the last `GET` or write answer); a conflict re-reads. Returns
-    /// the converged `Node`.
+    /// from (the last `GET` or write answer); a conflict re-reads (R6-6:
+    /// unless the registry changed meanwhile). Converged, an unsettled
+    /// write ([`super::fence`]) is fenced with [`EPOCH_ANNOTATION`].
+    /// Returns the converged `Node`.
     async fn converge_node(
         &self,
         want: &Desired,
@@ -430,12 +541,19 @@ where
     ) -> Result<Node, SyncError> {
         let mut node = self.require_node(deadline).await?;
         let opts = PatchOptions::default();
-        for _ in 0..STEPS {
-            let plan = plan_node(&node.metadata, want, removals).map_err(|e| sync_err(false, e))?;
-            if plan.change.is_empty() {
-                return Ok(node);
+        for step in 0..STEPS {
+            if step > 0 {
+                self.check_generation(want)?;
             }
-            let body = plan.change.merge_patch(&node.metadata.resource_version);
+            let plan = plan_node(&node.metadata, want, removals).map_err(|e| sync_err(false, e))?;
+            let rv = node.metadata.resource_version.clone();
+            let body = if !plan.change.is_empty() {
+                plan.change.merge_patch(&rv)
+            } else if lock(&self.inner.node_fence).needs_write() {
+                epoch_patch(&rv, &self.inner.epoch.next_value())
+            } else {
+                return Ok(node);
+            };
             let patch = self.inner.client.patch_status::<Kube<Node>>(
                 &self.inner.ctx,
                 NamespaceScope::Cluster,
@@ -443,7 +561,10 @@ where
                 PatchBody::merge_patch(body),
                 &opts,
             );
-            match self.call(deadline, "patch Node", Box::pin(patch)).await? {
+            lock(&self.inner.node_fence).issue(&rv);
+            let answer = self.call(deadline, "patch Node", Box::pin(patch)).await?;
+            lock(&self.inner.node_fence).answered(&rv, &answer);
+            match answer {
                 Ok(n) => node = n.0,
                 Err(e) if e.is_conflict() || e.is_not_found() => {
                     node = self.require_node(deadline).await?;
@@ -453,7 +574,7 @@ where
         }
         Err(sync_err(
             true,
-            format!("Node did not converge within {STEPS} writes"),
+            format!("Node {NOT_CONVERGED} {STEPS} writes"),
         ))
     }
 
@@ -461,9 +582,11 @@ where
     /// starting from `node` as read in this pass (both re-read after a
     /// conflict): each write a `PUT` carrying the `resourceVersion` it was
     /// planned from, a `POST`, or a `DELETE` preconditioned on UID and
-    /// `resourceVersion` (a `CSINode` of an earlier `Node`, recreated by the
-    /// next step). `extra_blocked`: drivers not to add (besides topology
-    /// collisions). Returns the converged `CSINode`.
+    /// `resourceVersion` (a `CSINode` confirmed to belong to an earlier
+    /// `Node`, recreated by the next step). `extra_blocked`: drivers not to
+    /// add (besides topology collisions). Every step after the first
+    /// (conflict re-reads, an immutable change's addition) first checks
+    /// the registry generation (R6-6). Returns the converged `CSINode`.
     async fn converge_csi_node(
         &self,
         want: &Desired,
@@ -476,7 +599,10 @@ where
             None => self.require_node(deadline).await?,
         };
         let mut csi = self.get_csi_node(deadline).await?;
-        for _ in 0..STEPS {
+        for step in 0..STEPS {
+            if step > 0 {
+                self.check_generation(want)?;
+            }
             let (_labels, mut blocked) = topology_plan(&node.metadata, want);
             blocked.extend(extra_blocked.iter().map(|(k, v)| (k.clone(), v.clone())));
             let step = self.csi_node_step(want, &node, &mut csi, &blocked, deadline);
@@ -491,7 +617,7 @@ where
         }
         Err(sync_err(
             true,
-            format!("CSINode did not converge within {STEPS} writes"),
+            format!("CSINode {NOT_CONVERGED} {STEPS} writes"),
         ))
     }
 
@@ -517,6 +643,7 @@ where
                 .await?
             {
                 Ok(c) => {
+                    lock(&self.inner.csi_fence).observe(None);
                     *csi = Some(c.0);
                     Ok(Step::Wrote)
                 }
@@ -525,30 +652,7 @@ where
             };
         };
         if csi_node_owner(&c.metadata, node) == CsiNodeOwner::Stale {
-            let opts = DeleteOptions {
-                preconditions: Some(Box::new(Preconditions {
-                    uid: Some(c.metadata.uid.clone()),
-                    resource_version: Some(c.metadata.resource_version.clone()),
-                })),
-                ..DeleteOptions::default()
-            };
-            let delete = self.inner.client.delete_typed::<Kube<CSINode>>(
-                &self.inner.ctx,
-                NamespaceScope::Cluster,
-                &self.inner.node,
-                &opts,
-            );
-            let answer = self
-                .call(deadline, "delete CSINode", Box::pin(delete))
-                .await?;
-            // Conflict / gone: someone else changed or removed it; re-read.
-            if let Some(e) = answer
-                .err()
-                .filter(|e| !e.is_conflict() && !e.is_not_found())
-            {
-                return Err(api_err("delete CSINode", &e));
-            }
-            return Ok(Step::Reread);
+            return Box::pin(self.delete_stale(node, &c, deadline)).await;
         }
         let next = plan_csi_drivers(
             c.spec.drivers.as_deref().unwrap_or_default(),
@@ -558,19 +662,28 @@ where
         );
         let owner_fixed = ensure_node_owner(&mut c.metadata, node);
         if next.is_none() && !owner_fixed {
-            *csi = Some(c);
-            return Ok(Step::Done);
+            if !lock(&self.inner.csi_fence).needs_write() {
+                *csi = Some(c);
+                return Ok(Step::Done);
+            }
+            c.metadata
+                .annotations
+                .get_or_insert_with(BTreeMap::new)
+                .insert(EPOCH_ANNOTATION.to_owned(), self.inner.epoch.next_value());
         }
         if let Some(next) = next {
             c.spec.drivers = Some(next);
         }
+        let rv = c.metadata.resource_version.clone();
         let obj = Kube::new(c);
         let opts = UpdateOptions::default();
         let update = self.inner.client.update_typed(&self.inner.ctx, &obj, &opts);
-        match self
+        lock(&self.inner.csi_fence).issue(&rv);
+        let answer = self
             .call(deadline, "update CSINode", Box::pin(update))
-            .await?
-        {
+            .await?;
+        lock(&self.inner.csi_fence).answered(&rv, &answer);
+        match answer {
             Ok(c) => {
                 *csi = Some(c.0);
                 Ok(Step::Wrote)
@@ -580,13 +693,83 @@ where
         }
     }
 
-    /// One reconcile pass (upstream order): the `Node` gains the desired
-    /// drivers' `nodeID`s (and the candidate's labels), then the `CSINode` converges (adds,
-    /// and past the start-up fence removals), then, past the fence and once
-    /// the `CSINode` converged, unregistered `nodeID`s leave the `Node`.
-    /// `candidate`: a registration in progress, desired as if registered
-    /// (not added to the `CSINode` when the `Node` part failed).
+    /// `c` is owned by another `Node` UID than `node`'s. R6-2, as upstream
+    /// (`nodeinfomanager.go` re-fetches the `Node` before deleting): the
+    /// `Node` is read again; recreated meanwhile, the pass re-reads both
+    /// objects; otherwise `c`, a confirmed predecessor, is deleted with
+    /// UID + `resourceVersion` preconditions and recreated by the next
+    /// step.
+    async fn delete_stale(
+        &self,
+        node: &Node,
+        c: &CSINode,
+        deadline: Instant,
+    ) -> Result<Step, SyncError> {
+        let current = self.require_node(deadline).await?;
+        if current.metadata.uid != node.metadata.uid
+            || csi_node_owner(&c.metadata, &current) != CsiNodeOwner::Stale
+        {
+            return Ok(Step::Reread);
+        }
+        let rv = c.metadata.resource_version.clone();
+        let opts = DeleteOptions {
+            preconditions: Some(Box::new(Preconditions {
+                uid: Some(c.metadata.uid.clone()),
+                resource_version: Some(rv.clone()),
+            })),
+            ..DeleteOptions::default()
+        };
+        let delete = self.inner.client.delete_typed::<Kube<CSINode>>(
+            &self.inner.ctx,
+            NamespaceScope::Cluster,
+            &self.inner.node,
+            &opts,
+        );
+        lock(&self.inner.csi_fence).issue(&rv);
+        let answer = self
+            .call(deadline, "delete CSINode", Box::pin(delete))
+            .await?;
+        lock(&self.inner.csi_fence).answered(&rv, &answer);
+        // Conflict / gone: someone else changed or removed it; re-read.
+        if let Some(e) = answer
+            .err()
+            .filter(|e| !e.is_conflict() && !e.is_not_found())
+        {
+            return Err(api_err("delete CSINode", &e));
+        }
+        Ok(Step::Reread)
+    }
+
+    /// One reconcile pass (see [`Self::pass_once`]), planned again (up to
+    /// [`REPLANS`] times, within `deadline`) when the registry changed
+    /// during it (R6-6) or, for a registration, the `Node` was recreated
+    /// (R6-3).
     async fn pass_locked(
+        &self,
+        candidate: Option<&Arc<RegisteredCsiDriver>>,
+        deadline: Instant,
+    ) -> PassOutcome {
+        let mut attempt = 1;
+        loop {
+            let out = Box::pin(self.pass_once(candidate, deadline)).await;
+            let stale = out.generation != self.inner.registry.generation();
+            let recreated = candidate.is_some() && out.node.is_some() && !out.same_node();
+            if !(stale || recreated) || attempt >= REPLANS || Instant::now() >= deadline {
+                return out;
+            }
+            attempt += 1;
+        }
+    }
+
+    /// One reconcile pass (upstream order): the `Node` gains the desired
+    /// drivers' `nodeID`s (and the candidate's labels), then the `CSINode`
+    /// converges (adds; removals past the start-up fence, or of names
+    /// known absent), then, once the `CSINode` converged, unregistered
+    /// `nodeID`s leave the `Node`; a registration ends with a fresh read of
+    /// the `Node` (R6-3). `candidate`: a registration in progress, desired
+    /// as if registered (not added to the `CSINode` when the `Node` part
+    /// failed).
+    async fn pass_once(
         &self,
         candidate: Option<&Arc<RegisteredCsiDriver>>,
         deadline: Instant,
@@ -594,7 +777,7 @@ where
         let mut errors = BTreeMap::new();
         let want = self.desired(candidate, &mut errors);
         let mut extra = BTreeMap::new();
-        let mut node = match Box::pin(self.converge_node(&want, false, deadline)).await {
+        let first = match Box::pin(self.converge_node(&want, false, deadline)).await {
             Ok(n) => Some(n),
             Err(e) => {
                 if let Some(c) = candidate {
@@ -604,43 +787,67 @@ where
                 None
             }
         };
-        if let Some(n) = &node {
+        let first_uid = first.as_ref().map(|n| n.metadata.uid.clone());
+        if let Some(n) = &first {
             for (name, e) in topology_plan(&n.metadata, &want).1 {
                 errors.insert(name, sync_err(false, e));
             }
         }
-        let csi =
-            match Box::pin(self.converge_csi_node(&want, node.clone(), &extra, deadline)).await {
-                Ok(c) => c,
-                Err(e) => {
-                    errors.insert(CSI_NODE_KEY.to_owned(), e);
-                    None
+        let converge = self.converge_csi_node(&want, first.clone(), &extra, deadline);
+        let csi = match Box::pin(converge).await {
+            Ok(c) => c,
+            Err(e) => {
+                errors.insert(CSI_NODE_KEY.to_owned(), e);
+                None
+            }
+        };
+        let mut node = None;
+        if !errors.contains_key(NODE_KEY) && !errors.contains_key(CSI_NODE_KEY) {
+            let last = match self.check_generation(&want) {
+                Err(e) => Err(e),
+                Ok(()) if want.prune || !want.absent.is_empty() => {
+                    Box::pin(self.converge_node(&want, true, deadline)).await
                 }
+                Ok(()) if candidate.is_some() => self.require_node(deadline).await,
+                Ok(()) => first.ok_or_else(|| not_registered(&self.inner.node)),
             };
-        if want.prune && !errors.contains_key(NODE_KEY) && !errors.contains_key(CSI_NODE_KEY) {
-            match Box::pin(self.converge_node(&want, true, deadline)).await {
+            match last {
                 Ok(n) => node = Some(n),
                 Err(e) => {
                     errors.insert(NODE_KEY.to_owned(), e);
                 }
             }
         }
-        PassOutcome { errors, node, csi }
+        let exhausted = errors.values().any(|e| e.message().contains(NOT_CONVERGED));
+        PassOutcome {
+            errors,
+            node,
+            csi,
+            first_uid,
+            generation: want.generation,
+            exhausted,
+        }
     }
 
     /// One reconcile pass (see [`Self::pass_locked`]) after any pass in
     /// progress; returns its failures by [`NODE_KEY`], [`CSI_NODE_KEY`] or
     /// driver name (invalid, or blocked by a topology collision).
     pub async fn pass(&self) -> BTreeMap<String, SyncError> {
+        Box::pin(self.pass_outcome()).await.errors
+    }
+
+    async fn pass_outcome(&self) -> PassOutcome {
         let _pass = self.inner.pass.lock().await;
         let deadline = Instant::now() + self.inner.timing.budget;
-        Box::pin(self.pass_locked(None, deadline)).await.errors
+        Box::pin(self.pass_locked(None, deadline)).await
     }
 
     /// The registration of `candidate` (see the module docs): one pass with
     /// it desired, `Ok` only once that pass observed its desired state in
-    /// both objects. Nothing is written past `deadline`, including while
-    /// waiting for a pass in progress.
+    /// a `CSINode` owned by the same `Node` incarnation it first read, and
+    /// every earlier write on both objects settled (R6-3, R6-4 / R6-5).
+    /// Nothing is written past `deadline`, including while waiting for a
+    /// pass in progress.
     async fn register(
         &self,
         candidate: &Arc<RegisteredCsiDriver>,
@@ -662,7 +869,9 @@ where
             ));
         };
         let mut out = Box::pin(self.pass_locked(Some(candidate), deadline)).await;
-        if published(candidate, out.node.as_ref(), out.csi.as_ref()) {
+        let settled = !lock(&self.inner.node_fence).needs_write()
+            && !lock(&self.inner.csi_fence).needs_write();
+        if out.same_node() && settled && published(candidate, out.node.as_ref(), out.csi.as_ref()) {
             lock(&self.inner.pending).insert(
                 candidate.name.clone(),
                 Pending {
@@ -686,7 +895,8 @@ where
             None => sync_err(
                 true,
                 format!(
-                    "CSI driver {} not published: not observed in Node and CSINode",
+                    "CSI driver {} not published: not observed in one Node incarnation and its \
+                     CSINode with every earlier write settled",
                     candidate.name
                 ),
             ),
@@ -707,11 +917,16 @@ where
         );
     }
 
-    /// Wakes the loop on every change of this node's `Node` (reconnecting
-    /// with backoff; the resync covers a watch that cannot be opened).
+    /// Wakes the loop on every change of this node's `Node`, reconnecting
+    /// with backoff (the resync covers a watch that cannot be opened).
+    /// R6-WATCH: opening is bounded by the call deadline, and a stream is
+    /// dropped after [`WATCH_IDLE_RESYNCS`] resyncs without an event or
+    /// after [`WATCH_LIFETIME`], so a stuck open or a silently dead stream
+    /// only delays event-driven repairs; periodic passes run regardless.
     async fn watch_node(self) {
         let opts = WatchOptions::default()
             .with_field_selector(format!("metadata.name={}", self.inner.node));
+        let idle = self.inner.timing.resync * WATCH_IDLE_RESYNCS;
         let mut retry = PASS_RETRY_INITIAL;
         loop {
             let open = self.inner.client.watch_typed::<Kube<Node>>(
@@ -719,13 +934,18 @@ where
                 NamespaceScope::Cluster,
                 &opts,
             );
-            if let Ok(mut stream) = Box::pin(open).await {
+            let opened = tokio::time::timeout(self.inner.timing.call, Box::pin(open)).await;
+            if let Ok(Ok(mut stream)) = opened {
                 retry = PASS_RETRY_INITIAL;
-                while let Some(Ok(ev)) = stream.next_event().await {
-                    match ev {
-                        ClientWatchEvent::Bookmark { .. } => {}
-                        ClientWatchEvent::Error(_) => break,
-                        _ => self.inner.wake.notify_one(),
+                let end = tokio::time::Instant::now() + WATCH_LIFETIME;
+                loop {
+                    let until = end.min(tokio::time::Instant::now() + idle);
+                    match tokio::time::timeout_at(until, stream.next_event()).await {
+                        Ok(Some(Ok(ClientWatchEvent::Bookmark { .. }))) => {}
+                        Ok(Some(Ok(ClientWatchEvent::Error(_)) | Err(_)) | None) | Err(_) => {
+                            break;
+                        }
+                        Ok(Some(Ok(_))) => self.inner.wake.notify_one(),
                     }
                 }
             }
@@ -741,9 +961,24 @@ where
         let mut reported: BTreeMap<String, String> = BTreeMap::new();
         let resync = self.inner.timing.resync;
         let mut backoff = PASS_RETRY_INITIAL.min(resync);
+        let mut throttle = Duration::ZERO;
         loop {
-            let errors = Box::pin(self.pass()).await;
+            let out = Box::pin(self.pass_outcome()).await;
+            let errors = out.errors;
             self.report(&errors, &mut reported);
+            if out.exhausted {
+                // R6-BACKOFF: writes kept conflicting. The next pass waits
+                // regardless of wake permits (a competing writer's own
+                // events must not drive the retries); what arrived meanwhile
+                // is coalesced into that one pass.
+                throttle = (throttle * 2).clamp(PASS_RETRY_INITIAL, CONFLICT_THROTTLE_MAX);
+                tokio::time::sleep(throttle).await;
+                let _coalesced =
+                    tokio::time::timeout(Duration::ZERO, self.inner.wake.notified()).await;
+                while events.try_recv().is_ok() {}
+                continue;
+            }
+            throttle = Duration::ZERO;
             let wait = if errors.is_empty() {
                 backoff = PASS_RETRY_INITIAL.min(resync);
                 resync
@@ -809,8 +1044,14 @@ where
         // write leaves behind is reconciled by the loop.
         Box::pin(async move {
             let deadline = Instant::now() + sync.inner.timing.budget;
+            let mut outcome = AbsentUnlessPublished {
+                inner: Arc::clone(&sync.inner),
+                name: candidate.name.clone(),
+                published: false,
+            };
             match Box::pin(sync.register(&candidate, deadline)).await {
                 Ok(()) => {
+                    outcome.published = true;
                     log::info(
                         "csi-node-sync",
                         "driver_published",
