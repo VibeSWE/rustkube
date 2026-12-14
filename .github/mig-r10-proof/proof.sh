@@ -33,6 +33,19 @@
 #                                              (--skip-rejects) -> exit 6, that key a MANDATORY reject
 #   r11c_apiservice_key_nul                    the same with a NUL in the name (v1.apps<NUL>extra; put through the etcd
 #                                              JSON gateway) -> exit 6, a MANDATORY reject of that key
+# r12 (coordinator 2026-12-14, audit2 on r11a efbf2d5b4; bundles, plain and --skip-rejects):
+#   r12a_crd_list_conflicting_item_kind_exit3  WidgetList holding a Gadget (same group) item -> exit 3
+#   r12a_crd_list_nested_array_exit3           WidgetList with items [[Widget]] -> exit 3
+#   r12b_two_crds_same_kind_{widgets_then_gizmos,gizmos_then_widgets}_exit3
+#                                              two CRDs in one group, same kind Widget, listKinds WidgetList and
+#                                              GizmoList (both orders) + a GizmoList CR + an unrelated ConfigMap -> exit 3,
+#                                              nothing installed
+#   r12c_crd_listkind_no_kind_nested_configmap_exit3
+#                                              CRD with names.listKind ThingyList and no kind, a ThingyList holding a
+#                                              ConfigMap, an unrelated ConfigMap -> exit 3, nothing installed
+#   r12d_bundle_local_apiservice_{percent_slash,nul}
+#                                              a bundled automanaged local APIService named v1.apps%2Fextra /
+#                                              v1.apps<NUL>extra -> exit 6, that key a MANDATORY reject
 # (d) the offline snapshot dir swapped during the read: NOT run here (no reliable timing window from outside the
 #     process); the worker's deterministic test covers it (NOTE line).
 # Exit 0 once cases are written (FAIL lines are the verdict), 4 on a setup failure.
@@ -169,6 +182,87 @@ imp r11a-configmap "$W/b/r11a-configmap.json" - --format bundle
 want3 r11a_crd_list_holding_configmap_exit3 "WidgetList holding a ConfigMap item"
 imp r11b-nested "$W/b/r11b-nested.json" - --format bundle
 want3 r11b_apiservicelist_nested_configmap_exit3 "APIServiceList with items [[ConfigMap]]"
+
+# r12 (coordinator 2026-12-14, audit2 on r11a): bundled CRD collection keying + impossible local APIService names
+log "[r12] bundles"
+python3 -I - "$W/b" <<'PY'
+import json, os, sys
+d = sys.argv[1]
+ns = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": "demo", "uid": "d0000000-0000-4000-8000-000000000001",
+      "resourceVersion": "10", "creationTimestamp": "2026-01-02T03:04:05Z"}, "spec": {"finalizers": ["kubernetes"]},
+      "status": {"phase": "Active"}}
+def crd(plural, kind, list_kind, rv):
+    names = {"plural": plural, "singular": plural[:-1], "listKind": list_kind}
+    if kind is not None:
+        names["kind"] = kind
+    return {"apiVersion": "apiextensions.k8s.io/v1", "kind": "CustomResourceDefinition",
+            "metadata": {"name": plural + ".r12.example.com", "uid": f"c9000000-0000-4000-8000-0000000000{rv}", "resourceVersion": rv,
+                         "creationTimestamp": "2026-01-02T03:04:05Z", "generation": 1},
+            "spec": {"group": "r12.example.com", "scope": "Namespaced", "names": names,
+                     "versions": [{"name": "v1", "served": True, "storage": True,
+                                   "schema": {"openAPIV3Schema": {"type": "object", "x-kubernetes-preserve-unknown-fields": True}}}]},
+            "status": {"acceptedNames": dict(names), "storedVersions": ["v1"],
+                       "conditions": [{"type": "Established", "status": "True", "lastTransitionTime": "2026-01-02T03:04:05Z",
+                                       "reason": "InitialNamesAccepted", "message": "the initial names have been accepted"}]}}
+def cr(name, rv, kind=None):
+    o = {"metadata": {"name": name, "namespace": "demo", "uid": f"ca000000-0000-4000-8000-0000000000{rv}", "resourceVersion": rv,
+                      "creationTimestamp": "2026-01-02T03:04:05Z", "generation": 1}, "spec": {"size": name}}
+    if kind:
+        o = {"apiVersion": "r12.example.com/v1", "kind": kind, **o}
+    return o
+cm = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "r12-stray", "namespace": "demo", "uid": "cb000000-0000-4000-8000-000000000001",
+      "resourceVersion": "90", "creationTimestamp": "2026-01-02T03:04:05Z"}, "data": {"k": "v"}}
+unrelated = {"apiVersion": "v1", "kind": "ConfigMap", "metadata": {"name": "r12-unrelated", "namespace": "demo", "uid": "cb000000-0000-4000-8000-000000000002",
+             "resourceVersion": "91", "creationTimestamp": "2026-01-02T03:04:05Z"}, "data": {"k": "v"}}
+widgets = crd("widgets", "Widget", "WidgetList", "81")
+gizmos = crd("gizmos", "Widget", "GizmoList", "82")          # same kind, distinct listKind
+nokind = crd("thingies", None, "ThingyList", "83")           # listKind, no kind
+def wl(lk, items, rv="85"):
+    return {"apiVersion": "r12.example.com/v1", "kind": lk, "metadata": {"resourceVersion": rv}, "items": items}
+def aslocal(name):
+    return {"apiVersion": "apiregistration.k8s.io/v1", "kind": "APIService",
+            "metadata": {"name": name, "uid": "cc000000-0000-4000-8000-0000000000" + str(len(name)), "resourceVersion": "95",
+                         "creationTimestamp": "2026-01-02T03:04:05Z",
+                         "labels": {"kube-aggregator.kubernetes.io/automanaged": "onstart"}},
+            "spec": {"group": "apps", "version": "v1", "groupPriorityMinimum": 17800, "versionPriority": 15}}
+bundles = {
+    # r11a head: a conflicting item kind / a nested array inside a bundled CRD collection
+    "r12a-conflicting-kind": [ns, widgets, wl("WidgetList", [cr("w1", "84"), cr("g1", "86", kind="Gadget")])],
+    "r12a-nested-array": [ns, widgets, wl("WidgetList", [[cr("w1", "84")]])],
+    # r12 (1): two CRDs, same group + kind, distinct listKinds, both orders; plus a CR and an unrelated ConfigMap
+    "r12b-widgets-then-gizmos": [ns, widgets, gizmos, wl("GizmoList", [cr("w1", "84")]), unrelated],
+    "r12b-gizmos-then-widgets": [ns, gizmos, widgets, wl("GizmoList", [cr("w1", "84")]), unrelated],
+    # r12 (2): a CRD with a listKind and no kind; its collection holds a ConfigMap
+    "r12c-nokind-configmap": [ns, nokind, wl("ThingyList", [cm]), unrelated],
+    # r11a head: bundled automanaged local APIServices with impossible names
+    "r12d-local-pct": [ns, aslocal("v1.apps%2Fextra"), unrelated],
+    "r12d-local-nul": [ns, aslocal("v1.apps\u0000extra"), unrelated],
+}
+for n, docs in bundles.items():
+    with open(os.path.join(d, n + ".json"), "w") as f:
+        f.write("\n".join(json.dumps(x) for x in docs))
+PY
+for m in plain skip-rejects; do
+  extra=(); sfx=; [ "$m" = skip-rejects ] && { extra=(--skip-rejects); sfx=_skip_rejects; }
+  imp "r12a-conflicting-$m" "$W/b/r12a-conflicting-kind.json" - --format bundle "${extra[@]}"
+  want3 "r12a_crd_list_conflicting_item_kind_exit3$sfx" "WidgetList holding a Gadget item of the same group ($m)"
+  imp "r12a-nested-$m" "$W/b/r12a-nested-array.json" - --format bundle "${extra[@]}"
+  want3 "r12a_crd_list_nested_array_exit3$sfx" "WidgetList with items [[Widget]] ($m)"
+  for o in widgets-then-gizmos gizmos-then-widgets; do
+    imp "r12b-$o-$m" "$W/b/r12b-$o.json" - --format bundle "${extra[@]}"
+    want3 "r12b_two_crds_same_kind_${o//-/_}_exit3$sfx" "two bundled CRDs (group r12.example.com, kind Widget, listKinds WidgetList/GizmoList), $o, + GizmoList CR + unrelated ConfigMap ($m)"
+  done
+  imp "r12c-nokind-$m" "$W/b/r12c-nokind-configmap.json" - --format bundle "${extra[@]}"
+  want3 "r12c_crd_listkind_no_kind_nested_configmap_exit3$sfx" "CRD thingies (listKind ThingyList, no kind) + ThingyList holding a ConfigMap + unrelated ConfigMap ($m)"
+  imp "r12d-pct-$m" "$W/b/r12d-local-pct.json" - --format bundle "${extra[@]}"
+  want6 "r12d_bundle_local_apiservice_percent_slash$sfx" "$AS/v1.apps%2Fextra" "bundled automanaged local APIService named v1.apps%2Fextra ($m)"
+  imp "r12d-nul-$m" "$W/b/r12d-local-nul.json" - --format bundle "${extra[@]}"
+  nulrej=$(python3 -I -c 'import json, sys
+d = json.loads(sys.argv[1]); r = d.get("rejects") or (d.get("error") or {}).get("rejects") or []
+print("yes" if any(x.get("mandatory") is True and x.get("key", "").startswith(sys.argv[2] + "/v1.apps") and "extra" in x.get("key", "") for x in r) else "no")' "$IJ" "$AS" 2>/dev/null || echo "?")
+  why="bundled automanaged local APIService named v1.apps<NUL>extra ($m): rc=$IRC, mandatory reject of that key: $nulrej, source unchanged: $ISAME, data dir created: $ICREATED; rejects: ${IREJ:0:300}; error: $(emsg)"
+  if [ "$IRC" = 6 ] && [ "$nulrej" = yes ] && [ "$ISAME" = yes ] && [ "$ICREATED" = no ]; then case_line "r12d_bundle_local_apiservice_nul$sfx" PASS "$why"; else case_line "r12d_bundle_local_apiservice_nul$sfx" FAIL "$why"; fi
+done
 
 log "[c] install K3s $K3S_VERSION and etcdctl $ETCD_VERSION (sha256-checked)"
 U=https://github.com/k3s-io/k3s/releases/download/${K3S_VERSION/+/%2B}
