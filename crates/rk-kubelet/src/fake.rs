@@ -4183,6 +4183,24 @@ impl VolumeManager for FakeVolumes {
             .cloned())
     }
 
+    fn existing_volume_root(
+        &self,
+        _pod_uid: &str,
+        _volume: &str,
+        host_path: Option<&str>,
+    ) -> Result<Option<(PathBuf, VolumeHandle)>> {
+        use rk_mount::rustix::fs::{CWD, Mode, OFlags, openat};
+        // As `setup` pins host paths (when enabled): read-only `O_PATH`.
+        let Some(path) = host_path.filter(|_| *lock(&self.pin_host_paths)) else {
+            return Ok(None);
+        };
+        Ok(
+            openat(CWD, path, OFlags::PATH | OFlags::CLOEXEC, Mode::empty())
+                .ok()
+                .map(|fd| (PathBuf::from(path), VolumeHandle::new(fd))),
+        )
+    }
+
     fn volumes_in_use(&self) -> Vec<String> {
         let mut out: BTreeSet<String> = BTreeSet::new();
         for plans in lock(&self.active).values() {
