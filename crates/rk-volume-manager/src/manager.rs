@@ -11,11 +11,31 @@
 //! 2. executes it without the lock (blocking filesystem work on the blocking
 //!    pool, CSI RPCs through the [`VolumeBackend`]);
 //! 3. records the outcome; failures leave the *uncertain* state in place and
-//!    back off exponentially before re-planning (CSI calls are idempotent).
-//!    A failed (or held) publish / unpublish backs off **its own target**
-//!    only: a target in back-off yields its turn, so one target's
-//!    persistent refusal never blocks another target of the same volume
-//!    (upstream reconciles every `(volume, pod)` independently).
+//!    back off exponentially (CSI calls are idempotent). Every operation
+//!    backs off **its own slot** only ([`Slot`]: one target's publish or
+//!    unpublish, or one volume-wide step): the actor never sleeps on a
+//!    failure, it waits for the earliest slot to become eligible or for a
+//!    nudge (upstream reconciles every `(volume, pod)` independently).
+//!
+//! Scheduling (rc17 audit2 RC16FC-05-K): target operations (publish,
+//! refresh, unpublish alike) take turns round-robin from a per-volume
+//! cursor, so however slowly two targets fail, a third one reaches the
+//! driver within one rotation. A selected operation keeps its turn through
+//! its preflight; a back-off only decides whether a target is eligible when
+//! the cursor reaches it.
+//!
+//! Error scope (rc17 audit2 RC16FC-05-L): a target's failure is the
+//! target's own. A staged `NodePublishVolume` refused with
+//! `FAILED_PRECONDITION` never demotes the shared stage: the CSI spec gives
+//! that code to a missing staging path but drivers also use it for
+//! target-specific refusals (a single-writer volume published elsewhere, a
+//! read-only symlink), and upstream never demotes a globally mounted device
+//! on a publish error. It queues a separate stage verify instead: an
+//! idempotent `NodeStageVolume` re-call (the spec requires `OK` for an
+//! identical, existing stage; upstream re-issues it after reconstruction)
+//! on its own turn and back-off, so a missing stage-only Secret holds only
+//! the verify. Only a *confirmed* loss (the stage was journaled as a mount
+//! point and the mount table no longer shows it) demotes the stage.
 //!
 //! Ordering rules enforced by the planner:
 //! * teardown of pods that no longer want the volume comes first;
@@ -68,7 +88,7 @@ use crate::paths::{CSI_MOUNT_DIR, KubeletPaths, VOL_DATA_TMP_FILE};
 use crate::reconstruct::{ReconstructionReport, Rescan, reconstruct, rescan_pod_tree};
 use crate::state::{
     ActualPodMount, ActualStateOfWorld, ActualVolume, CsiIdentity, DesiredMount,
-    DesiredStateOfWorld, GlobalMountState, PodMountState, VolumeStatus,
+    DesiredStateOfWorld, DesiredVolume, GlobalMountState, PodMountState, VolumeStatus,
 };
 use crate::types::{
     CsiVolumeSpec, FsGroupPolicy, MountState, NodeExpansion, PodUid, PodVolumes, RuntimeUse,
@@ -151,12 +171,26 @@ enum HoldKind {
     Unreadable,
 }
 
-/// `(volume, pod, directory)` of one publish target.
-type TargetKey = (UniqueVolumeName, PodUid, String);
+/// One schedulable unit of a volume actor, with its own back-off.
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+enum Slot {
+    /// The durable stage owner record ([`Op::Record`]).
+    Record,
+    /// The driver's capability probe.
+    Caps,
+    /// `NodeStageVolume` of a stage that is not (or no longer) staged.
+    Stage,
+    /// The stage verify of a staged volume ([`ActualVolume::stage_verify`]).
+    Verify,
+    /// `NodeUnstageVolume`.
+    Unstage,
+    /// The publish / refresh / unpublish of target `(pod, directory)`.
+    Target(PodUid, String),
+}
 
-/// Retry back-off of one target's failed (or held) publish / unpublish.
+/// Retry back-off of one slot's failed (or held) operation.
 #[derive(Clone, Copy, Debug)]
-struct TargetBackoff {
+struct SlotBackoff {
     /// The backed-off op is an unpublish: a publish back-off never delays
     /// the target's teardown, nor the other way round.
     unpublish: bool,
@@ -218,9 +252,11 @@ struct State {
     /// was not re-added yet (or is temporarily unplannable). Entries leave
     /// once the pod is added again or holds nothing any more.
     released: BTreeSet<PodUid>,
-    /// Per-target retry back-off (rc17 audit2 RC16FC-05-K): a target in
-    /// back-off yields its volume actor's turn to the other targets.
-    target_backoff: BTreeMap<TargetKey, TargetBackoff>,
+    /// Per-slot retry back-off (rc17 audit2 RC16FC-05-K, -05-L): a slot in
+    /// back-off is skipped when its turn comes; nothing else waits on it.
+    backoff: BTreeMap<(UniqueVolumeName, Slot), SlotBackoff>,
+    /// Per-volume round-robin cursor: the last slot that had a turn.
+    cursor: BTreeMap<UniqueVolumeName, Slot>,
     closed: bool,
 }
 
@@ -266,6 +302,9 @@ enum Op {
         consumers: Vec<PodUid>,
         /// `volume_mount_group` (driver has `VOLUME_MOUNT_GROUP`).
         mount_group: Option<u32>,
+        /// A stage verify ([`ActualVolume::stage_verify`]): the volume stays
+        /// `Staged` throughout, and a confirmed loss demotes it.
+        verify: bool,
     },
     Unstage {
         csi: CsiIdentity,
@@ -288,11 +327,15 @@ enum Op {
         /// persisted in the global journal before the pod journal goes.
         staged: bool,
     },
-    /// Durably removes departed consumers from the global journal
-    /// ([`crate::ActualVolume::retiring`]).
-    Retire {
+    /// Durably rewrites the stage owners in the global journal, in one
+    /// atomic step: the desired pods not pinned yet (`pin`) and every
+    /// in-memory owner (`keep`) added, the released ones
+    /// ([`crate::ActualVolume::retiring`]) removed.
+    Record {
         csi: CsiIdentity,
-        pods: Vec<PodUid>,
+        pin: Vec<PodUid>,
+        keep: Vec<PodUid>,
+        retire: Vec<PodUid>,
     },
 }
 
@@ -313,7 +356,8 @@ enum Live {
 enum Plan {
     Exit,
     Idle,
-    Run(Box<Op>),
+    /// The op, and the slot whose turn it takes.
+    Run(Box<Op>, Slot),
 }
 
 /// How a CSI publish of `dm` treats `have`, the existing publication at
@@ -332,61 +376,80 @@ fn live_kind(have: Option<&ActualPodMount>, dm: &DesiredMount) -> Live {
 }
 
 /// Whether a publish treated as `how` republishes its existing target
-/// without a walk (`mounted`: the target is a mount point; `owed`: a local
-/// ownership change applies). rc17 audit2 RC16FC-05-I (upstream `local`
-/// `SetUpAt`: a volume in use keeps its ownership): an rc16 `pending`
-/// journal without `rkOwnershipOwed` on a live target is republished
-/// without a walk while the pod's sandbox runs, set up as a first bind
-/// only when no sandbox exists, and held while that is unknown. Without an
-/// owed local ownership there is nothing to decide.
+/// without a walk (`mounted`: the target is a mount point). rc17 audit2
+/// RC16FC-05-I (upstream `local` `SetUpAt`: a volume in use keeps its
+/// ownership): an rc16 `pending` journal without `rkOwnershipOwed` on a
+/// live target is republished without a walk while the pod's sandbox runs,
+/// set up as a first bind only when no sandbox exists, and held while that
+/// is unknown, whatever the current `fsGroup` policy: the classification
+/// (in memory, and the untouched legacy journal on disk) survives failed
+/// attempts and policy changes until a republish verifies and finalizes it.
 ///
 /// # Errors
 /// A legacy publication whose pod's runtime use is unknown (held).
-fn republish_live(how: Live, mounted: bool, owed: bool, target: &Path) -> Result<bool> {
+fn republish_live(how: Live, mounted: bool, target: &Path) -> Result<bool> {
     match how {
         Live::Yes => Ok(mounted),
-        Live::Legacy(RuntimeUse::InUse) if mounted && owed => Ok(true),
-        Live::Legacy(RuntimeUse::Unknown) if mounted && owed => Err(legacy_held(target)),
+        Live::Legacy(RuntimeUse::InUse) if mounted => Ok(true),
+        Live::Legacy(RuntimeUse::Unknown) if mounted => Err(legacy_held(target)),
         Live::No | Live::Legacy(_) => Ok(false),
     }
 }
 
-/// Whether `pod`'s target `dir` of `key` is backing off its publish
-/// (`unpublish: false`) or unpublish at `now`.
-fn backing_off(
+/// Whether `slot` of `key` may run its op (`unpublish`: a target's
+/// teardown) at `now`: not backing off.
+fn slot_ready(
     st: &State,
     key: &UniqueVolumeName,
-    pod: &PodUid,
-    dir: &str,
+    slot: &Slot,
     unpublish: bool,
     now: Instant,
 ) -> bool {
-    st.target_backoff
-        .get(&(key.clone(), pod.clone(), dir.to_owned()))
+    !st.backoff
+        .get(&(key.clone(), slot.clone()))
         .is_some_and(|b| b.unpublish == unpublish && b.until > now)
 }
 
-/// The earliest end of a target back-off of `key` after `now`.
-fn next_target_retry(st: &State, key: &UniqueVolumeName, now: Instant) -> Option<Instant> {
-    st.target_backoff
+/// The earliest end of a back-off of `key` after `now`.
+fn next_retry(st: &State, key: &UniqueVolumeName, now: Instant) -> Option<Instant> {
+    st.backoff
         .iter()
-        .filter(|((k, _, _), b)| k == key && b.until > now)
+        .filter(|((k, _), b)| k == key && b.until > now)
         .map(|(_, b)| b.until)
         .min()
 }
 
-/// The target a publish / unpublish acts on (`(pod, dir, unpublish)`).
-fn op_target(op: &Op) -> Option<(&PodUid, &str, bool)> {
+/// The slot `op` (planned in the turn of `turn`) is charged to, and
+/// whether it is a teardown: a capability probe or stage a publish needs
+/// first is the volume's own step.
+fn charge(op: &Op, turn: &Slot) -> (Slot, bool) {
     match op {
-        Op::Publish { pod, mount, .. } => Some((pod, mount.dir_name.as_str(), false)),
-        Op::Unpublish { pod, dir_name, .. } => Some((pod, dir_name.as_str(), true)),
-        _ => None,
+        Op::Capabilities { .. } => (Slot::Caps, false),
+        Op::Stage { verify: false, .. } => (Slot::Stage, false),
+        Op::Stage { verify: true, .. } => (Slot::Verify, false),
+        Op::Unstage { .. } => (Slot::Unstage, false),
+        Op::Record { .. } => (Slot::Record, false),
+        Op::Unpublish { .. } => (turn.clone(), true),
+        Op::Publish { .. } => (turn.clone(), false),
     }
+}
+
+/// Whether `op` ends its slot's turn (the cursor moves past it): target
+/// operations and the stage verify do; a prerequisite (capabilities, a
+/// first stage) keeps the publish's turn.
+fn ends_turn(op: &Op) -> bool {
+    matches!(
+        op,
+        Op::Publish { .. } | Op::Unpublish { .. } | Op::Stage { verify: true, .. }
+    )
 }
 
 enum Outcome {
     Done,
     Caps(NodeCapabilities),
+    /// A stage verify found the stage lost: journaled as a mount point,
+    /// no longer mounted.
+    StageLost,
 }
 
 fn csi_identity(spec: &CsiVolumeSpec) -> CsiIdentity {
@@ -397,84 +460,131 @@ fn csi_identity(spec: &CsiVolumeSpec) -> CsiIdentity {
     }
 }
 
-/// Next step for `key` at `now` (pure; see module docs for the ordering
-/// rules). A target backing off its op is skipped (it yields its turn).
-fn plan(st: &State, key: &UniqueVolumeName, now: Instant) -> Plan {
+/// Next step for `key` at `now` (pure; see the module docs). `only`:
+/// re-plan just that slot (a selected op keeps its turn through its
+/// preflight). Otherwise the stage owner record goes first, then target
+/// slots take turns round-robin after the volume's cursor, a slot in
+/// back-off being skipped; with nothing left to publish, the unstage.
+fn plan(st: &State, key: &UniqueVolumeName, now: Instant, only: Option<&Slot>) -> Plan {
     let desired = st.dsw.volume(key);
     let actual = st.asw.volume(key);
-    let held =
-        |pod: &PodUid, dir: &str, unpublish: bool| backing_off(st, key, pod, dir, unpublish, now);
     if desired.is_none() && actual.is_none() {
         return Plan::Exit;
     }
-
-    // 0. Make released stage consumers' departure durable first.
-    if let Some(op) = actual.and_then(retire_step) {
-        return Plan::Run(Box::new(op));
-    }
-
-    // 1. Pods that no longer want the volume (at this directory): unpublish.
-    if let Some(a) = actual {
-        // Duplicate publications (another directory of a pod that already
-        // has one) first. One at the pod's desired directory is left alone:
-        // the primary elsewhere is unpublished below and it takes its place.
-        for ((pod, dir), m) in &a.duplicates {
-            let wanted_here = desired
-                .and_then(|d| d.pods.get(pod))
-                .is_some_and(|dm| dm.dir_name == *dir);
-            if !wanted_here && may_release(st, pod, m.reconstructed) && !held(pod, dir, true) {
-                return Plan::Run(Box::new(Op::Unpublish {
-                    pod: pod.clone(),
-                    plugin: a.plugin,
-                    csi: a.csi.clone(),
-                    dir_name: dir.clone(),
-                    staged: a.consumers.contains(pod),
-                }));
-            }
-        }
-        for (pod, m) in &a.pods {
-            let still = desired
-                .and_then(|d| d.pods.get(pod))
-                .is_some_and(|dm| dm.dir_name == m.dir_name);
-            if !still && may_release(st, pod, m.reconstructed) && !held(pod, &m.dir_name, true) {
-                return Plan::Run(Box::new(Op::Unpublish {
-                    pod: pod.clone(),
-                    plugin: a.plugin,
-                    csi: a.csi.clone(),
-                    dir_name: m.dir_name.clone(),
-                    staged: a.consumers.contains(pod),
-                }));
+    let ready = |slot: &Slot, unpublish: bool| slot_ready(st, key, slot, unpublish, now);
+    if only.is_none() {
+        if let Some(op) = actual.and_then(|a| record_step(a, desired)) {
+            if ready(&Slot::Record, false) {
+                return Plan::Run(Box::new(op), Slot::Record);
             }
         }
     }
-
-    let Some(d) = desired else {
-        // 2. Nobody wants it: unstage once the last publication is gone.
-        let Some(a) = actual else {
-            return Plan::Exit;
-        };
-        if a.has_publications() {
-            return Plan::Idle;
-        }
-        if a.global != GlobalMountState::NotStaged {
-            // A pin of a pod the kubelet removed, or one proven departed,
-            // no longer blocks the stage's own unstage (it is released by
-            // that unstage, never before).
-            let releasable = st.populated
-                || !a.reconstructed
-                || (!a.consumers.is_empty()
-                    && a.consumers
-                        .iter()
-                        .all(|c| st.released.contains(c) || a.departed.contains(c)));
-            if let (Some(csi), true) = (&a.csi, releasable) {
-                return Plan::Run(Box::new(Op::Unstage { csi: csi.clone() }));
-            }
-            return Plan::Idle;
-        }
-        return Plan::Exit;
+    let turns = match only {
+        Some(slot) => vec![slot.clone()],
+        None => rotation(candidates(desired, actual), st.cursor.get(key)),
     };
+    for turn in turns {
+        let Some(op) = slot_op(st, desired, actual, &turn) else {
+            continue;
+        };
+        let (slot, unpublish) = charge(&op, &turn);
+        if ready(&slot, unpublish) {
+            return Plan::Run(Box::new(op), turn);
+        }
+    }
+    if only.is_some() {
+        return Plan::Idle;
+    }
+    unstage_step(st, desired, actual, |s| ready(s, false))
+}
 
-    // 3. Set up: capabilities → stage → publish every desired pod.
+/// Every slot of `key` that may take a turn, in order: the stage verify,
+/// then each target (duplicate, primary or desired) by `(pod, directory)`.
+fn candidates(desired: Option<&DesiredVolume>, actual: Option<&ActualVolume>) -> BTreeSet<Slot> {
+    let mut out = BTreeSet::new();
+    if let Some(a) = actual {
+        if a.stage_verify && desired.is_some() {
+            out.insert(Slot::Verify);
+        }
+        out.extend(
+            a.duplicates
+                .keys()
+                .map(|(p, d)| Slot::Target(p.clone(), d.clone())),
+        );
+        out.extend(
+            a.pods
+                .iter()
+                .map(|(p, m)| Slot::Target(p.clone(), m.dir_name.clone())),
+        );
+    }
+    if let Some(d) = desired {
+        out.extend(
+            d.pods
+                .iter()
+                .map(|(p, m)| Slot::Target(p.clone(), m.dir_name.clone())),
+        );
+    }
+    out
+}
+
+/// `slots` starting right after `cursor` (round-robin).
+fn rotation(slots: BTreeSet<Slot>, cursor: Option<&Slot>) -> Vec<Slot> {
+    let Some(c) = cursor else {
+        return slots.into_iter().collect();
+    };
+    let (before, after): (Vec<Slot>, Vec<Slot>) = slots.into_iter().partition(|s| s <= c);
+    after.into_iter().chain(before).collect()
+}
+
+/// What `turn` asks for now, ignoring back-off: a teardown of a
+/// publication no longer wanted there, else (a prerequisite of) its
+/// desired setup, or the stage verify.
+fn slot_op(
+    st: &State,
+    desired: Option<&DesiredVolume>,
+    actual: Option<&ActualVolume>,
+    turn: &Slot,
+) -> Option<Op> {
+    let (pod, dir) = match turn {
+        Slot::Verify => return verify_op(desired?, actual?),
+        Slot::Target(pod, dir) => (pod, dir.as_str()),
+        _ => return None,
+    };
+    let want = desired
+        .and_then(|d| d.pods.get(pod))
+        .filter(|dm| dm.dir_name == dir);
+    if let Some(a) = actual {
+        // A duplicate (another directory of a pod that already has one)
+        // goes unless the pod wants this very directory (its primary
+        // elsewhere is unpublished and it takes its place); a primary goes
+        // once its pod no longer wants it there.
+        let stale = a
+            .duplicates
+            .get(&(pod.clone(), dir.to_owned()))
+            .or_else(|| a.pods.get(pod).filter(|m| m.dir_name == dir))
+            .filter(|m| want.is_none() && may_release(st, pod, m.reconstructed));
+        if stale.is_some() {
+            return Some(Op::Unpublish {
+                pod: pod.clone(),
+                plugin: a.plugin,
+                csi: a.csi.clone(),
+                dir_name: dir.to_owned(),
+                staged: a.consumers.contains(pod),
+            });
+        }
+    }
+    setup_op(desired?, actual, pod, want?)
+}
+
+/// The setup `pod` (desired mount `dm`) needs: the driver's capabilities
+/// and the stage first, then its publish when it is not `Published`
+/// (`requiresRepublish` and changed built-in payloads included).
+fn setup_op(
+    d: &DesiredVolume,
+    actual: Option<&ActualVolume>,
+    pod: &PodUid,
+    dm: &DesiredMount,
+) -> Option<Op> {
     let mut staged = false;
     let mut mount_group = false;
     if let VolumeSpec::Csi(c) = &*d.spec {
@@ -482,78 +592,151 @@ fn plan(st: &State, key: &UniqueVolumeName, now: Instant) -> Plan {
         // but always re-probe (`VOLUME_MOUNT_GROUP` may have changed).
         let caps = actual.and_then(|a| Some((a.stage_required?, a.mount_group?)));
         let Some((stage_required, mg)) = caps else {
-            return Plan::Run(Box::new(Op::Capabilities {
+            return Some(Op::Capabilities {
                 driver: c.driver.clone(),
-            }));
+            });
         };
         mount_group = mg;
         let global = actual.map_or(GlobalMountState::NotStaged, |a| a.global);
         if stage_required && !c.ephemeral {
             if global != GlobalMountState::Staged {
-                return Plan::Run(Box::new(Op::Stage {
-                    spec: (**c).clone(),
-                    consumers: d.pods.keys().cloned().collect(),
-                    mount_group: if mg {
-                        d.pods.values().find_map(|m| m.fs_group)
-                    } else {
-                        None
-                    },
-                }));
+                return Some(stage_op(d, c, mg, false));
             }
             staged = true;
         }
     }
     let is_csi = d.spec.as_csi().is_some();
-    for (pod, dm) in &d.pods {
-        let have = actual.and_then(|a| a.pods.get(pod));
-        let needs = match have {
-            None => true,
-            // A (reconstructed) publication at another directory (e.g. an
-            // alias-named dir while the DSW now wants the PV-named one) is
-            // never overwritten: step 1 unpublishes it first (once the DSW is
-            // populated), then this pod publishes at its desired target.
-            Some(m) if m.dir_name != dm.dir_name => continue,
-            Some(m) => {
-                m.state != PodMountState::Published
-                    // `requiresRepublish`: published again while mounted.
-                    || (is_csi && m.remount)
-                    // Built-in payloads are rewritten when content changes
-                    // (or after a restart, when the applied spec is unknown).
-                    // CSI volumes with `CSIDriver.spec.requiresRepublish` also
-                    // republish whenever their desired publish spec changes
-                    // (e.g. rotated `tokenRequests` or updated `podInfoOnMount`).
-                    || (!is_csi && m.applied.as_ref().is_none_or(|ap| **ap != *dm.spec))
-                    || (is_csi
-                        && dm.spec.as_csi().is_some_and(|c| c.requires_republish)
-                        && m.applied.as_ref().is_none_or(|ap| **ap != *dm.spec))
-            }
-        };
-        if needs && !held(pod, &dm.dir_name, false) {
-            return Plan::Run(Box::new(Op::Publish {
-                pod: pod.clone(),
-                mount: dm.clone(),
-                staged,
-                mount_group,
-                live: live_kind(have.filter(|_| is_csi), dm),
-            }));
+    let have = actual.and_then(|a| a.pods.get(pod));
+    let needs = match have {
+        None => true,
+        // A (reconstructed) publication at another directory is never
+        // overwritten: its own slot unpublishes it first (once the DSW is
+        // populated), then this pod publishes at its desired target.
+        Some(m) if m.dir_name != dm.dir_name => return None,
+        Some(m) => {
+            m.state != PodMountState::Published
+                // `requiresRepublish` (one path, two triggers, one
+                // `NodePublishVolume` per pass): the kubelet re-processed the
+                // pod (upstream `MarkRemountRequired`), or the desired publish
+                // spec differs from the applied one (rotated `tokenRequests`,
+                // `podInfoOnMount`, a refresh generation).
+                || (is_csi && m.remount)
+                || (is_csi
+                    && dm.spec.as_csi().is_some_and(|c| c.requires_republish)
+                    && m.applied.as_ref().is_none_or(|ap| **ap != *dm.spec))
+                // Built-in payloads are rewritten when content changes
+                // (or after a restart, when the applied spec is unknown).
+                || (!is_csi && m.applied.as_ref().is_none_or(|ap| **ap != *dm.spec))
         }
-    }
-    Plan::Idle
+    };
+    needs.then(|| Op::Publish {
+        pod: pod.clone(),
+        mount: dm.clone(),
+        staged,
+        mount_group,
+        live: live_kind(have.filter(|_| is_csi), dm),
+    })
 }
 
-/// The [`Op::Retire`] of released consumers still listed by the global
-/// journal (not re-added since).
-fn retire_step(a: &ActualVolume) -> Option<Op> {
+/// The `NodeStageVolume` of `d` (spec `c`) for every desired pod.
+fn stage_op(d: &DesiredVolume, c: &CsiVolumeSpec, mount_group: bool, verify: bool) -> Op {
+    Op::Stage {
+        spec: c.clone(),
+        consumers: d.pods.keys().cloned().collect(),
+        mount_group: if mount_group {
+            d.pods.values().find_map(|m| m.fs_group)
+        } else {
+            None
+        },
+        verify,
+    }
+}
+
+/// The stage verify of a staged volume ([`ActualVolume::stage_verify`]).
+fn verify_op(d: &DesiredVolume, a: &ActualVolume) -> Option<Op> {
+    let VolumeSpec::Csi(c) = &*d.spec else {
+        return None;
+    };
+    let staged = a.stage_verify
+        && a.global == GlobalMountState::Staged
+        && a.stage_required == Some(true)
+        && !c.ephemeral;
+    staged.then(|| stage_op(d, c, a.mount_group == Some(true), true))
+}
+
+/// With every target settled: the unstage of a stage nobody wants or
+/// publishes any more (`ready`: the unstage slot is not backing off), or
+/// the actor's exit. A reconstructed stage is released only once the
+/// desired state is populated, or every pin on it belongs to a pod the
+/// kubelet removed or that a complete pod list proved departed, or (no pin
+/// at all) a complete pod list confirmed it unowned (rc17 audit2
+/// RC16FC-05-D). `NodeUnstageVolume` itself still waits for every
+/// unresolved hold and for any publication a re-scan adopts.
+fn unstage_step(
+    st: &State,
+    desired: Option<&DesiredVolume>,
+    actual: Option<&ActualVolume>,
+    ready: impl Fn(&Slot) -> bool,
+) -> Plan {
+    let Some(a) = actual else {
+        return if desired.is_some() {
+            Plan::Idle
+        } else {
+            Plan::Exit
+        };
+    };
+    if desired.is_some() || a.has_publications() {
+        return Plan::Idle;
+    }
+    if a.global == GlobalMountState::NotStaged {
+        return Plan::Exit;
+    }
+    let pinned = !a.consumers.is_empty();
+    let releasable = st.populated
+        || !a.reconstructed
+        || (pinned
+            && a.consumers
+                .iter()
+                .all(|c| st.released.contains(c) || a.departed.contains(c)))
+        || (!pinned && a.unowned_confirmed);
+    match &a.csi {
+        Some(csi) if releasable && ready(&Slot::Unstage) => {
+            Plan::Run(Box::new(Op::Unstage { csi: csi.clone() }), Slot::Unstage)
+        }
+        _ => Plan::Idle,
+    }
+}
+
+/// The [`Op::Record`] of a staged volume's owner record: desired pods not
+/// pinned yet (a successor is durable before any owner can be retired), and
+/// released owners still listed (not re-added since). An owner is retired
+/// only together with every remaining owner, in one atomic write.
+fn record_step(a: &ActualVolume, desired: Option<&DesiredVolume>) -> Option<Op> {
     let csi = a.csi.as_ref().filter(|c| !c.ephemeral)?;
-    let pods: Vec<PodUid> = a
-        .retiring
-        .iter()
-        .filter(|p| !a.consumers.contains(*p))
-        .cloned()
-        .collect();
-    (!pods.is_empty()).then(|| Op::Retire {
+    let pin: Vec<PodUid> = match desired {
+        Some(d) if a.global == GlobalMountState::Staged && a.stage_required == Some(true) => d
+            .pods
+            .keys()
+            .filter(|p| !a.consumers.contains(*p))
+            .cloned()
+            .collect(),
+        _ => Vec::new(),
+    };
+    let keep: Vec<PodUid> = a.consumers.iter().cloned().collect();
+    let retire: Vec<PodUid> = if keep.is_empty() && pin.is_empty() {
+        Vec::new()
+    } else {
+        a.retiring
+            .iter()
+            .filter(|p| !a.consumers.contains(*p))
+            .cloned()
+            .collect()
+    };
+    (!pin.is_empty() || !retire.is_empty()).then(|| Op::Record {
         csi: csi.clone(),
-        pods,
+        pin,
+        keep,
+        retire,
     })
 }
 
@@ -584,19 +767,23 @@ fn prune_consumers(st: &mut State, key: &UniqueVolumeName) -> bool {
         return false;
     }
     let (keep, dropped): (BTreeSet<PodUid>, BTreeSet<PodUid>) =
-        std::mem::take(&mut v.consumers).into_iter().partition(|c| {
+        v.consumers.iter().cloned().partition(|c| {
             wanted(c)
                 || v.holds_pod(c)
                 || !(populated || released.contains(c) || v.departed.contains(c))
         });
-    v.consumers = keep;
-    if dropped.is_empty() {
+    // The last pin stays until the stage's own unstage and cleanup: a
+    // desired pod that is not pinned yet (its publish held before it
+    // began) is no holder, and nothing is released while nobody else is
+    // pinned (rc17 audit2 RC16FC-05-D).
+    if dropped.is_empty() || keep.is_empty() {
         return false;
     }
+    v.consumers = keep;
     v.departed.retain(|p| !dropped.contains(p));
-    // The global journal still lists them (grow-only between writes): the
-    // actor removes them durably ([`Op::Retire`]), so a released pod never
-    // pins the stage again after a restart.
+    // The global journal still lists them: the actor removes them durably
+    // together with every remaining owner ([`Op::Record`]), so a released
+    // pod never pins the stage again after a restart.
     if v.csi.as_ref().is_some_and(|c| !c.ephemeral) {
         v.retiring.extend(dropped);
     }
@@ -606,14 +793,21 @@ fn prune_consumers(st: &mut State, key: &UniqueVolumeName) -> bool {
 /// Marks the transitional ASW state for `op`.
 fn begin(st: &mut State, key: &UniqueVolumeName, op: &Op) {
     match op {
-        Op::Capabilities { .. } | Op::Retire { .. } => {}
+        Op::Capabilities { .. } | Op::Record { .. } => {}
         Op::Stage {
-            spec, consumers, ..
+            spec,
+            consumers,
+            verify,
+            ..
         } => {
             let v = st
                 .asw
                 .entry(key, VolumePlugin::Csi, Some(csi_identity(spec)));
-            v.global = GlobalMountState::Staging;
+            // A stage verify keeps the stage `Staged`: siblings keep
+            // publishing through it.
+            if !*verify {
+                v.global = GlobalMountState::Staging;
+            }
             v.consumers.extend(consumers.iter().cloned());
             v.retiring.retain(|p| !consumers.contains(p));
             v.departed.retain(|p| !consumers.contains(p));
@@ -698,7 +892,15 @@ fn complete(st: &mut State, key: &UniqueVolumeName, op: &Op, result: &Result<Out
     };
     let mut released = false;
     match (op, result) {
-        (Op::Stage { .. }, Ok(_)) => v.global = GlobalMountState::Staged,
+        // Confirmed loss: re-staged as a first stage.
+        (Op::Stage { verify: true, .. }, Ok(Outcome::StageLost)) => {
+            v.global = GlobalMountState::Staging;
+            v.stage_verify = false;
+        }
+        (Op::Stage { .. }, Ok(_)) => {
+            v.global = GlobalMountState::Staged;
+            v.stage_verify = false;
+        }
         (Op::Unstage { .. }, Ok(_)) => {
             // Unstage *and* the global dir cleanup succeeded: release every
             // consumer still pinned to the stage.
@@ -708,7 +910,15 @@ fn complete(st: &mut State, key: &UniqueVolumeName, op: &Op, result: &Result<Out
             // The global journal is gone with the stage.
             v.retiring.clear();
         }
-        (Op::Retire { pods, .. }, Ok(_)) => v.retiring.retain(|p| !pods.contains(p)),
+        (Op::Record { pin, retire, .. }, Ok(_)) => {
+            v.retiring.retain(|p| !retire.contains(p));
+            // Durable now: pinned owners of the stage.
+            if v.global != GlobalMountState::NotStaged {
+                v.consumers.extend(pin.iter().cloned());
+                v.retiring.retain(|p| !pin.contains(p));
+                v.departed.retain(|p| !pin.contains(p));
+            }
+        }
         (Op::Publish { pod, mount, .. }, Ok(_)) => {
             if let Some(m) = v.pods.get_mut(pod) {
                 m.state = PodMountState::Published;
@@ -723,8 +933,9 @@ fn complete(st: &mut State, key: &UniqueVolumeName, op: &Op, result: &Result<Out
             if e.grpc_status()
                 .is_some_and(|s| s.code() == Code::FailedPrecondition) =>
         {
-            // The driver lost the stage (e.g. it restarted): re-stage.
-            v.global = GlobalMountState::Staging;
+            // Maybe the stage, maybe this target (see the module docs):
+            // the stage is verified on its own turn, nothing is demoted.
+            v.stage_verify = true;
         }
         (Op::Unpublish { pod, dir_name, .. }, Ok(_)) => {
             v.remove_publication(pod, dir_name);
@@ -774,35 +985,40 @@ impl<B: VolumeBackend> Shared<B> {
             .min(self.config.max_backoff)
     }
 
-    /// Records the outcome of `pod`'s publish / unpublish of target `dir`
-    /// of `key`: a failure (or hold) backs off that target only, a success
-    /// clears its back-off.
-    fn record_target(
+    /// Records the outcome of `slot`'s op (`unpublish`: a teardown) of
+    /// `key`: a failure (or hold) backs off that slot only, with a
+    /// delay (never above its cap: the target cap for targets, the volume
+    /// cap otherwise); a success clears it.
+    fn record_slot(
         &self,
         st: &mut State,
         key: &UniqueVolumeName,
-        target: (&PodUid, &str, bool),
+        slot: &Slot,
+        unpublish: bool,
         ok: bool,
     ) {
-        let (pod, dir, unpublish) = target;
-        let tk = (key.clone(), pod.clone(), dir.to_owned());
+        let k = (key.clone(), slot.clone());
         if ok {
-            st.target_backoff.remove(&tk);
+            st.backoff.remove(&k);
             return;
         }
         let failures = st
-            .target_backoff
-            .get(&tk)
+            .backoff
+            .get(&k)
             .filter(|b| b.unpublish == unpublish)
             .map_or(0, |b| b.failures)
             .saturating_add(1);
-        let until = Instant::now() + self.backoff(failures).min(self.config.max_target_backoff);
-        st.target_backoff.insert(
-            tk,
-            TargetBackoff {
+        let cap = match slot {
+            Slot::Target(..) => self.config.max_target_backoff,
+            _ => self.config.max_backoff,
+        };
+        let delay = self.backoff(failures).min(cap);
+        st.backoff.insert(
+            k,
+            SlotBackoff {
                 unpublish,
                 failures,
-                until,
+                until: Instant::now() + delay,
             },
         );
     }
@@ -1031,36 +1247,38 @@ async fn run_actor<B: VolumeBackend>(
         let (step, pruned, wake) = {
             let mut st = shared.lock();
             let pruned = prune_consumers(&mut st, &key);
-            match plan(&st, &key, now) {
+            drop_stale_backoff(&mut st, &key);
+            match plan(&st, &key, now, None) {
                 Plan::Exit => {
                     st.asw.prune(&key);
                     st.actors.remove(&key);
                     st.expanded.remove(&key);
-                    st.target_backoff.retain(|(k, _, _), _| *k != key);
+                    st.backoff.retain(|(k, _), _| *k != key);
+                    st.cursor.remove(&key);
                     drop(st);
                     shared.bump();
                     return;
                 }
-                // Idle until nudged, or until a target's back-off ends.
-                Plan::Idle => (None, pruned, next_target_retry(&st, &key, now)),
+                // Idle until nudged, or until a slot's back-off ends.
+                Plan::Idle => (None, pruned, next_retry(&st, &key, now)),
                 // Never (re)stage, publish or tear down under an in-flight
                 // `NodeExpandVolume`; its lease wakes this actor when done.
-                Plan::Run(op) if st.expanding.contains(&key) && excludes_expansion(&op) => {
+                Plan::Run(op, _) if st.expanding.contains(&key) && excludes_expansion(&op) => {
                     (None, pruned, None)
                 }
-                Plan::Run(op) if refresh_request(&op).is_some() => {
-                    (Some(Step::Refresh(op)), pruned, None)
+                Plan::Run(op, turn) if refresh_request(&op).is_some() => {
+                    (Some(Step::Refresh(op, turn)), pruned, None)
                 }
-                Plan::Run(op) => {
+                Plan::Run(op, turn) => {
                     begin(&mut st, &key, &op);
                     if excludes_expansion(&op) {
                         st.exclusive.insert(key.clone());
                     }
-                    (Some(Step::Begun(op, None)), pruned, None)
+                    (Some(Step::Begun(op, turn, None)), pruned, None)
                 }
             }
         };
-        let (op, fresh) = match step {
+        let (op, turn, fresh) = match step {
             None => {
                 if pruned {
                     shared.bump();
@@ -1071,53 +1289,84 @@ async fn run_actor<B: VolumeBackend>(
                 }
                 continue;
             }
-            Some(Step::Begun(op, fresh)) => (*op, fresh.map(|f| *f)),
-            Some(Step::Refresh(op)) => match preflight(&shared, &key, *op).await {
-                Preflight::Begun(op, fresh) => (*op, fresh.map(|f| *f)),
-                // A held publish backs off its own target: re-plan at once.
-                Preflight::Replan | Preflight::Held(None) => {
+            Some(Step::Begun(op, turn, fresh)) => (*op, turn, fresh.map(|f| *f)),
+            Some(Step::Refresh(op, turn)) => match preflight(&shared, &key, *op, turn).await {
+                Preflight::Begun(op, turn, fresh) => (*op, turn, fresh.map(|f| *f)),
+                // Held (its own slot backs off) or moved: plan again.
+                Preflight::Replan => {
                     shared.bump();
-                    continue;
-                }
-                Preflight::Held(Some(failures)) => {
-                    shared.bump();
-                    tokio::time::sleep(shared.backoff(failures)).await;
                     continue;
                 }
             },
         };
         shared.bump();
         let result = execute(&shared, &key, &op, fresh.as_ref()).await;
-        let failures = {
+        {
             let mut st = shared.lock();
             complete(&mut st, &key, &op, &result);
             st.exclusive.remove(&key);
             if result.is_ok() && matches!(op, Op::Unstage { .. }) {
                 st.expanded.remove(&key);
             }
-            match op_target(&op) {
-                // Per target: a failure yields this actor to other targets.
-                Some(target) => {
-                    shared.record_target(&mut st, &key, target, result.is_ok());
-                    None
-                }
-                None => Some(st.asw.volume(&key).map_or(0, |v| v.failures)),
+            let (slot, unpublish) = charge(&op, &turn);
+            shared.record_slot(&mut st, &key, &slot, unpublish, result.is_ok());
+            if result.is_ok() && slot == Slot::Verify {
+                // A verified stage is not re-verified for a while, however
+                // often a target-specific refusal repeats.
+                st.backoff.insert(
+                    (key.clone(), Slot::Verify),
+                    SlotBackoff {
+                        unpublish: false,
+                        failures: 0,
+                        until: Instant::now() + shared.config.max_target_backoff.saturating_mul(6),
+                    },
+                );
             }
-        };
-        shared.bump();
-        if let (Err(_), Some(failures)) = (&result, failures) {
-            tokio::time::sleep(shared.backoff(failures)).await;
+            if ends_turn(&op) {
+                st.cursor.insert(key.clone(), turn);
+            }
         }
+        shared.bump();
     }
+}
+
+/// Drops retry state that can no longer apply (rc17 audit2
+/// RC16FC-05-retry-state): a publish back-off of a target its pod no
+/// longer wants there, and an unpublish back-off of a target with no
+/// publication left. Pending unpublish retries stay.
+fn drop_stale_backoff(st: &mut State, key: &UniqueVolumeName) {
+    let State {
+        backoff, dsw, asw, ..
+    } = st;
+    let desired = dsw.volume(key);
+    let actual = asw.volume(key);
+    backoff.retain(|(k, slot), b| {
+        let Slot::Target(pod, dir) = slot else {
+            return true;
+        };
+        if k != key {
+            return true;
+        }
+        if b.unpublish {
+            actual.is_some_and(|a| {
+                a.duplicates.contains_key(&(pod.clone(), dir.clone()))
+                    || a.pods.get(pod).is_some_and(|m| m.dir_name == *dir)
+            })
+        } else {
+            desired
+                .and_then(|d| d.pods.get(pod))
+                .is_some_and(|m| m.dir_name == *dir)
+        }
+    });
 }
 
 /// What the actor's planning step hands on.
 enum Step {
     /// [`begin`] already ran under the planning lock (with the refreshed
-    /// CSI spec, if any).
-    Begun(Box<Op>, Option<Box<CsiVolumeSpec>>),
+    /// CSI spec, if any), in the turn of the slot.
+    Begun(Box<Op>, Slot, Option<Box<CsiVolumeSpec>>),
     /// A CSI stage / publish whose spec is re-derived first ([`preflight`]).
-    Refresh(Box<Op>),
+    Refresh(Box<Op>, Slot),
 }
 
 enum Preflight {
@@ -1125,13 +1374,10 @@ enum Preflight {
     /// RPCs use instead of the planned one (kept out of the actual state:
     /// `applied` records the desired spec, and a refreshed spec may carry
     /// secrets).
-    Begun(Box<Op>, Option<Box<CsiVolumeSpec>>),
-    /// The state moved while the backend was asked: plan again.
+    Begun(Box<Op>, Slot, Option<Box<CsiVolumeSpec>>),
+    /// The backend held the operation (its slot backs off, its turn ends)
+    /// or the state moved while the backend was asked: plan again.
     Replan,
-    /// The backend holds the operation: the volume's consecutive failure
-    /// count to back off by, or `None` when only the op's own target backs
-    /// off (a publish).
-    Held(Option<u32>),
 }
 
 /// The [`VolumeBackend::refresh_spec`] request of a CSI stage / publish
@@ -1167,13 +1413,15 @@ fn same_op(a: &Op, b: &Op) -> bool {
                 spec,
                 consumers,
                 mount_group,
+                verify,
             },
             Op::Stage {
                 spec: s2,
                 consumers: c2,
                 mount_group: m2,
+                verify: v2,
             },
-        ) => spec == s2 && consumers == c2 && mount_group == m2,
+        ) => spec == s2 && consumers == c2 && mount_group == m2 && verify == v2,
         (
             Op::Publish {
                 pod,
@@ -1196,15 +1444,17 @@ fn same_op(a: &Op, b: &Op) -> bool {
 
 /// Re-derives a CSI stage / publish from current state *before* [`begin`]
 /// marks anything in flight: a hold (`refresh_spec` refusal) only records
-/// the error on the volume, so the pod can still be torn down without an
-/// unstage / unpublish of something that never happened. The refreshed
-/// spec is used only if re-planning (under the lock again) yields the same
-/// op; anything else is planned afresh. The refreshed spec is used for
-/// the RPCs only.
+/// the error on the volume and backs off the op's own slot (the pod can
+/// still be torn down without an unstage / unpublish of something that
+/// never happened). The op keeps its turn: re-planning (under the lock
+/// again) re-checks only its own slot, and the refreshed spec is used (for
+/// the RPCs only) if that yields the same op. A hold of a target that is
+/// no longer desired records nothing (rc17 audit2 RC16FC-05-retry-state).
 async fn preflight<B: VolumeBackend>(
     shared: &Arc<Shared<B>>,
     key: &UniqueVolumeName,
     op: Op,
+    turn: Slot,
 ) -> Preflight {
     let Some((name, request, spec)) = refresh_request(&op) else {
         return Preflight::Replan;
@@ -1218,22 +1468,32 @@ async fn preflight<B: VolumeBackend>(
             let v = st.asw.entry(key, VolumePlugin::Csi, Some(identity));
             v.failures = v.failures.saturating_add(1);
             v.last_error = Some(Error::csi(name, status).to_string());
-            let failures = v.failures;
-            if let Some(target) = op_target(&op) {
-                shared.record_target(&mut st, key, target, false);
-                return Preflight::Held(None);
+            let still = match &turn {
+                Slot::Target(pod, dir) => st
+                    .dsw
+                    .volume(key)
+                    .and_then(|d| d.pods.get(pod))
+                    .is_some_and(|m| m.dir_name == *dir),
+                _ => true,
+            };
+            if still {
+                let (slot, unpublish) = charge(&op, &turn);
+                shared.record_slot(&mut st, key, &slot, unpublish, false);
             }
-            return Preflight::Held(Some(failures));
+            if ends_turn(&op) {
+                st.cursor.insert(key.clone(), turn);
+            }
+            return Preflight::Replan;
         }
     };
     prune_consumers(&mut st, key);
-    let op = match plan(&st, key, Instant::now()) {
-        Plan::Run(again) if same_op(&op, &again) && !st.expanding.contains(key) => *again,
+    let op = match plan(&st, key, Instant::now(), Some(&turn)) {
+        Plan::Run(again, _) if same_op(&op, &again) && !st.expanding.contains(key) => *again,
         _ => return Preflight::Replan,
     };
     begin(&mut st, key, &op);
     st.exclusive.insert(key.clone());
-    Preflight::Begun(Box::new(op), refreshed.map(Box::new))
+    Preflight::Begun(Box::new(op), turn, refreshed.map(Box::new))
 }
 
 async fn execute<B: VolumeBackend>(
@@ -1253,9 +1513,15 @@ async fn execute<B: VolumeBackend>(
             spec,
             consumers,
             mount_group,
-        } => stage(shared, fresh.unwrap_or(spec), consumers, *mount_group)
-            .await
-            .map(|()| Outcome::Done),
+            verify,
+        } => {
+            if *verify && stage_lost(shared, spec).await? {
+                return Ok(Outcome::StageLost);
+            }
+            stage(shared, fresh.unwrap_or(spec), consumers, *mount_group)
+                .await
+                .map(|()| Outcome::Done)
+        }
         Op::Unstage { csi } => unstage(shared, csi).await.map(|()| Outcome::Done),
         Op::Publish {
             pod,
@@ -1313,13 +1579,21 @@ async fn execute<B: VolumeBackend>(
                 .map(|()| Outcome::Done)
             }
         },
-        Op::Retire { csi, pods } => {
+        Op::Record {
+            csi,
+            pin,
+            keep,
+            retire,
+        } => {
             let s = Arc::clone(shared);
             let global = shared.paths.csi_global_dir(&csi.driver, &csi.volume_handle);
-            let pods = pods.clone();
-            blocking(move || fsops::remove_stage_consumers(&s.paths, &s.durable, &global, &pods))
-                .await
-                .map(|()| Outcome::Done)
+            let keep: Vec<PodUid> = keep.iter().chain(pin).cloned().collect();
+            let retire = retire.clone();
+            blocking(move || {
+                fsops::record_stage_owners(&s.paths, &s.durable, &global, &keep, &retire)
+            })
+            .await
+            .map(|()| Outcome::Done)
         }
     }
 }
@@ -1385,7 +1659,34 @@ async fn stage<B: VolumeBackend>(
     let dir = shared
         .paths
         .csi_global_dir(&spec.driver, &spec.volume_handle);
-    blocking(move || fsops::set_journal_state(&dir, JournalState::Complete)).await
+    let s = Arc::clone(shared);
+    blocking(move || {
+        let mounted = s.snapshot_mounts()?.is_mount_point(&staging);
+        fsops::set_stage_complete(&dir, mounted)
+    })
+    .await
+}
+
+/// Whether the stage of `spec` is confirmed lost: its global journal
+/// recorded the completed stage as a mount point and the mount table no
+/// longer shows one there (a stage without a mount, e.g. a driver's
+/// symlink, is never confirmed lost: it is only verified).
+async fn stage_lost<B: VolumeBackend>(
+    shared: &Arc<Shared<B>>,
+    spec: &CsiVolumeSpec,
+) -> Result<bool> {
+    let s = Arc::clone(shared);
+    let dir = shared
+        .paths
+        .csi_global_dir(&spec.driver, &spec.volume_handle);
+    let staging = shared
+        .paths
+        .csi_staging_path(&spec.driver, &spec.volume_handle);
+    blocking(move || {
+        let journaled = VolData::load(&dir)?.is_some_and(|j| j.stage_mounted);
+        Ok(journaled && !s.snapshot_mounts()?.is_mount_point(&staging))
+    })
+    .await
 }
 
 /// Adopts the publications a successful re-scan of a previously unreadable
@@ -2071,7 +2372,7 @@ async fn publish_csi<B: VolumeBackend>(
         let t = target.clone();
         blocking(move || Ok(s.snapshot_mounts()?.is_mount_point(&t))).await?
     };
-    let live = republish_live(how.live, mounted, fs_group.is_some(), &target)?;
+    let live = republish_live(how.live, mounted, &target)?;
     if !live && how.live != Live::No {
         forget_live(&mut shared.lock(), key, pod, &mount.dir_name);
     }
@@ -2095,6 +2396,7 @@ async fn publish_csi<B: VolumeBackend>(
         // Durable before the first bind: a crash before or during the walk
         // never loses it (cleared only by the `complete` record).
         ownership_owed: fs_group.is_some(),
+        stage_mounted: false,
     });
     {
         let s = Arc::clone(shared);
@@ -2560,9 +2862,17 @@ impl<B: VolumeBackend> VolumeManager<B> {
         let touched = st.dsw.add_pod(pod)?;
         st.released.remove(&pod.uid);
         mark_remount_required(&mut st, &pod.uid, &touched);
-        // A kubelet sync retries the pod's held publish targets right away.
-        st.target_backoff
-            .retain(|(k, p, _), b| b.unpublish || *p != pod.uid || !touched.contains(k));
+        // A kubelet sync makes the pod's held publish targets eligible at
+        // once (still a retry: the shared retry budget paces it).
+        let now = Instant::now();
+        for ((k, slot), b) in &mut st.backoff {
+            if matches!(slot, Slot::Target(p, _) if *p == pod.uid)
+                && !b.unpublish
+                && touched.contains(k)
+            {
+                b.until = b.until.min(now);
+            }
+        }
         for key in &touched {
             ensure_actor(&self.shared, &mut st, key);
         }
@@ -2649,8 +2959,11 @@ impl<B: VolumeBackend> VolumeManager<B> {
     /// stage's own unstage and cleanup succeed, which it no longer blocks
     /// (rc17 audit2 RC16FC-05-D; upstream unmounts an unused device once
     /// the desired state is synced). A failed unstage keeps the pin, across
-    /// restarts too. Returns each newly departed `(driver, volume handle,
-    /// pod)`.
+    /// restarts too. A reconstructed stage no pod pins, wants or publishes
+    /// is confirmed unowned the same way (its reservation stays until its
+    /// own unstage and cleanup succeed). The caller must hold a complete
+    /// list of this node's pods. Returns each newly departed `(driver,
+    /// volume handle, pod)`.
     pub fn retire_departed_consumers(
         &self,
         live: &dyn Fn(&PodUid) -> bool,
@@ -2670,6 +2983,20 @@ impl<B: VolumeBackend> VolumeManager<B> {
                     continue;
                 };
                 let wanted = |p: &PodUid| dsw.volume(key).is_some_and(|d| d.pods.contains_key(p));
+                // A reconstructed stage nobody pins, wants or publishes:
+                // the complete pod list behind this call confirms it
+                // unowned (its unstage may release it).
+                if v.reconstructed
+                    && v.consumers.is_empty()
+                    && v.global != GlobalMountState::NotStaged
+                    && !v.has_publications()
+                    && dsw.volume(key).is_none()
+                    && !v.unowned_confirmed
+                {
+                    v.unowned_confirmed = true;
+                    keys.push(key.clone());
+                    continue;
+                }
                 let gone: Vec<PodUid> = v
                     .consumers
                     .iter()
