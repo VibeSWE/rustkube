@@ -2041,68 +2041,84 @@ async fn rc16fa_01_r2_case(damage: R2Damage) {
     let wal_dir = store_dir.join("wal");
     let embedded = matches!(damage, R2Damage::TornEmbeddedFrame | R2Damage::TornEmbeddedShape(_));
     let big6 = matches!(damage, R2Damage::TornOutOfOrderPartialPrefix);
-    let boot1 = SpawnedSingleNode::start(&bin, data_dir, "walr2-node").await;
-    assert!(boot1.banner.contains("ready in"), "{}", boot1.banner);
-    let kc_yaml = std::fs::read_to_string(data_dir.join("admin.kubeconfig")).unwrap();
-    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
-    let admin = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
-    for i in 1..=6 {
-        let (code, body) = raw_https_post_json(
-            boot1.api_addr,
-            "/api/v1/namespaces/default/configmaps",
-            &kc.ca_cert_pem,
-            admin,
-            &format!(
-                r#"{{"apiVersion":"v1","kind":"ConfigMap","metadata":{{"name":"walr2-cm-{i}","namespace":"default"}},"data":{{"k":"walr2-acked-{i}"}}{}}}"#,
-                // 12288 bytes of 'A' (base64 "QUFB" = "AAA")
-                if embedded && i == 6 {
-                    format!(r#","binaryData":{{"b":"{}"}}"#, "QUFB".repeat(4096))
-                } else if big6 && i == 6 {
-                    // 3000 bytes of 'B' (base64 "QkJC" = "BBB"): non-zero content across several sectors
-                    format!(r#","binaryData":{{"p":"{}"}}"#, "QkJC".repeat(1000))
-                } else {
-                    String::new()
-                }
-            ),
-        )
-        .await;
-        assert_eq!(code, 201, "create walr2-cm-{i}: {body}");
-    }
-    drop(boot1); // SIGKILL
-    let mut newest: Option<(u64, PathBuf, u32)> = None;
-    for entry in std::fs::read_dir(&wal_dir).unwrap() {
-        let path = entry.unwrap().path();
-        if !path.extension().is_some_and(|e| e == "wal") {
-            continue;
+    // wal-proof r7: background writes (leases, events) can land a frame AFTER cm-6 before the SIGKILL (shake
+    // 49276759190: cm-6 at frame 145 of 147), which breaks the "cm-6 is the last frame" premise every damage
+    // shape relies on. That is a harness race, not a store result: retry in a fresh data dir (up to 5 boots).
+    let mut attempt = 0;
+    let (kc, seg_path, slot, mut img, frames, pos) = loop {
+        attempt += 1;
+        if attempt > 1 {
+            std::fs::remove_dir_all(data_dir).unwrap();
+            std::fs::create_dir_all(data_dir).unwrap();
         }
-        let bytes = std::fs::read(&path).unwrap();
-        if let Some(h) = bytes.get(..BLOCK).and_then(decode_segment_header) {
-            if newest.as_ref().is_none_or(|n| h.epoch > n.0) {
-                newest = Some((h.epoch, path, h.slot));
+        let boot1 = SpawnedSingleNode::start(&bin, data_dir, "walr2-node").await;
+        assert!(boot1.banner.contains("ready in"), "{}", boot1.banner);
+        let kc_yaml = std::fs::read_to_string(data_dir.join("admin.kubeconfig")).unwrap();
+        let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+        let admin = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+        for i in 1..=6 {
+            let (code, body) = raw_https_post_json(
+                boot1.api_addr,
+                "/api/v1/namespaces/default/configmaps",
+                &kc.ca_cert_pem,
+                admin,
+                &format!(
+                    r#"{{"apiVersion":"v1","kind":"ConfigMap","metadata":{{"name":"walr2-cm-{i}","namespace":"default"}},"data":{{"k":"walr2-acked-{i}"}}{}}}"#,
+                    // 12288 bytes of 'A' (base64 "QUFB" = "AAA")
+                    if embedded && i == 6 {
+                        format!(r#","binaryData":{{"b":"{}"}}"#, "QUFB".repeat(4096))
+                    } else if big6 && i == 6 {
+                        // 3000 bytes of 'B' (base64 "QkJC" = "BBB"): non-zero content across several sectors
+                        format!(r#","binaryData":{{"p":"{}"}}"#, "QkJC".repeat(1000))
+                    } else {
+                        String::new()
+                    }
+                ),
+            )
+            .await;
+            assert_eq!(code, 201, "create walr2-cm-{i}: {body}");
+        }
+        drop(boot1); // SIGKILL
+        let mut newest: Option<(u64, PathBuf, u32)> = None;
+        for entry in std::fs::read_dir(&wal_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if !path.extension().is_some_and(|e| e == "wal") {
+                continue;
+            }
+            let bytes = std::fs::read(&path).unwrap();
+            if let Some(h) = bytes.get(..BLOCK).and_then(decode_segment_header) {
+                if newest.as_ref().is_none_or(|n| h.epoch > n.0) {
+                    newest = Some((h.epoch, path, h.slot));
+                }
             }
         }
-    }
-    let (_, seg_path, slot) = newest.expect("an active WAL segment");
-    let mut img = std::fs::read(&seg_path).unwrap();
-    let mut frames = Vec::new();
-    let mut off = BLOCK;
-    while let Some(flen) = img.get(off..).and_then(peek_frame_len) {
-        if img.get(off..off + flen).is_none() {
-            break;
+        let (_, seg_path, slot) = newest.expect("an active WAL segment");
+        let img = std::fs::read(&seg_path).unwrap();
+        let mut frames = Vec::new();
+        let mut off = BLOCK;
+        while let Some(flen) = img.get(off..).and_then(peek_frame_len) {
+            if img.get(off..off + flen).is_none() {
+                break;
+            }
+            frames.push((off, flen));
+            off += flen;
         }
-        frames.push((off, flen));
-        off += flen;
-    }
-    // frame index of cm-i (each acknowledged create is its own frame)
-    let idx = |i: usize| -> usize {
-        let needle = format!("walr2-acked-{i}");
-        frames
-            .iter()
-            .position(|(o, l)| img[*o..*o + *l].windows(needle.len()).any(|w| w == needle.as_bytes()))
-            .unwrap_or_else(|| panic!("cm-{i} frame in the newest segment"))
+        // frame index of cm-i (each acknowledged create is its own frame)
+        let idx = |i: usize| -> usize {
+            let needle = format!("walr2-acked-{i}");
+            frames
+                .iter()
+                .position(|(o, l)| img[*o..*o + *l].windows(needle.len()).any(|w| w == needle.as_bytes()))
+                .unwrap_or_else(|| panic!("cm-{i} frame in the newest segment"))
+        };
+        let pos: Vec<usize> = (1..=6).map(idx).collect();
+        if pos[5] == frames.len() - 1 {
+            break (kc, seg_path, slot, img, frames, pos);
+        }
+        eprintln!("R2 premise retry: attempt {attempt}: cm-6 at frame {} of {} (a background frame landed after it)", pos[5], frames.len());
+        assert!(attempt < 5, "cm-6 never the newest segment's last frame in 5 boots (last: frame {} of {})", pos[5], frames.len());
     };
-    let pos: Vec<usize> = (1..=6).map(idx).collect();
-    assert_eq!(pos[5], frames.len() - 1, "cm-6 is the newest segment's last frame (frames {})", frames.len());
+    let admin = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
     // Damage is selected by FRAME BOUNDARIES, not by consecutive cm indices: other writes (leases, events) may
     // interleave frames between the cms (wal-proof r4 run 49253591226 saw cm frames [143..146, 150, 151]), so the
     // damaged run is the frames themselves. cm-6 is always the newest segment's last frame (asserted above).
@@ -3631,5 +3647,444 @@ async fn rc16fa_01_r6_a3_embedded_image_then_retirement_header_cut_truncates() {
     }
     if !covered {
         println!("R6 A3: result NOT_COVERED: no attempt caught S retired with its sealed life recoverable ({ATTEMPTS} attempts)");
+    }
+}
+
+// ---- Verification only (wal-proof r7, never lands): RC16FA-01 r6 audit2 blockers R6-A1 / R6-A2. ----
+
+/// Block 0 of `path` (`None` when unreadable or short).
+fn walr7_block0(path: &std::path::Path) -> Option<Vec<u8>> {
+    use std::os::unix::fs::FileExt as _;
+    let mut b = vec![0u8; rk_wal::frame::BLOCK];
+    let f = std::fs::File::open(path).ok()?;
+    f.read_exact_at(&mut b, 0).ok()?;
+    Some(b)
+}
+
+/// Short description of a block-0 image against the old life's epoch `ep_old`.
+fn walr7_desc(b0: &[u8], ep_old: u64) -> String {
+    match rk_wal::frame::decode_segment_header(b0) {
+        Some(h) if h.epoch == ep_old => format!("OLD header (epoch {ep_old})"),
+        Some(h) => format!("header epoch {} slot {}", h.epoch, h.slot),
+        None if b0.iter().all(|&x| x == 0) => "zero".to_string(),
+        None => format!("no header ({} non-zero bytes, first 8 {:02x?})", b0.iter().filter(|&&x| x != 0).count(), &b0[..8]),
+    }
+}
+
+/// wal-proof r7 (verification only, never lands), audit R6-A1: retirement cut, then a reactivation cut after 4 bytes.
+///
+/// A compacted ring: `walr7-mut` (data k=walr7-v1) is acknowledged in the first slot `S`, 600 KiB writes move the
+/// active slot past `S`, and `walr7-mut` is updated to walr7-v2 (that update lives in a later slot). `S` is copied
+/// sealed. Writes continue until the ring retires `S` (block 0 no longer its header, seen by busy polling); SIGKILL at
+/// once; `S` is planted as a RETIREMENT CUT mid-header: the sealed copy with only its first 4 bytes zeroed.
+/// Restart 1 must start with every acknowledged write (walr7-mut = v2).
+/// Writes then continue until `S` is REACTIVATED (block 0 decodes to a header of a new epoch), SIGKILL at once, and
+/// `S` is planted as a REACTIVATION CUT after 4 bytes: block 0 = what it held just before the header write (the last
+/// block 0 the poller saw) with the new header's first 4 bytes landed. When the header is written over the
+/// retirement-cut block (not over a durably zeroed one), those 4 bytes restore the old header.
+/// Restart 2 must start with every acknowledged write and walr7-mut = v2 (no stale life replayed), accept an append,
+/// and restart 3 must replay it.
+///
+/// Up to 3 attempts (fresh data dirs); both kills must land in their window (retired with the sealed life recoverable;
+/// reactivated with no first frame yet), else the result is NOT_COVERED (the test passes; the workflow reports it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc16fa_01_r7_a1_retirement_cut_then_reactivation_4byte_cut_keeps_acked() {
+    use rk_wal::frame::{BLOCK, FRAME_HEADER_LEN, decode_segment_header, peek_frame_len};
+    const CMS: &str = "/api/v1/namespaces/default/configmaps";
+    const ATTEMPTS: u32 = 3;
+    const LANDED1: usize = 4; // retirement cut: bytes of the zeroing write that landed
+    const LANDED2: usize = 4; // reactivation cut: bytes of the new header that landed
+    const BIG_RAW: usize = 614_400;
+    let (bin, _old) = walr3_bins();
+    let big = "QUFB".repeat(BIG_RAW / 3);
+    let le64 = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+    let mut covered = false;
+    for a in 0..ATTEMPTS {
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path();
+        let wal_dir = data_dir.join("store").join("wal");
+        let b = SpawnedSingleNode::start(&bin, data_dir, "walr7-node").await;
+        assert!(b.banner.contains("ready in"), "{}", b.banner);
+        let kc_yaml = std::fs::read_to_string(data_dir.join("admin.kubeconfig")).unwrap();
+        let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+        let (ca, cert, key) = (kc.ca_cert_pem.clone(), kc.client_cert_pem.clone(), kc.client_key_pem.clone());
+        let admin = Some((cert.as_str(), key.as_str()));
+        let mut acked: Vec<String> = Vec::new();
+        let mut k = 0usize;
+        let mut_json = r#"{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"walr7-mut","namespace":"default"},"data":{"k":"walr7-v1"}}"#;
+        let (code, body) = raw_https_post_json(b.api_addr, CMS, &ca, admin, mut_json).await;
+        assert_eq!(code, 201, "create walr7-mut: {body}");
+        let (slot_s, ep_s, _, _) = walr5_room(&wal_dir);
+        loop {
+            let (s, ..) = walr5_room(&wal_dir);
+            if s != slot_s {
+                break;
+            }
+            k += 1;
+            let name = format!("walr7-big-{k}");
+            let (code, body) = raw_https_post_json(b.api_addr, CMS, &ca, admin, &walr3_cm(&name, &big)).await;
+            assert_eq!(code, 201, "create {name}: {}", body.chars().take(200).collect::<String>());
+            acked.push(name);
+            assert!(k < 40, "setup: the active slot never moved past slot {slot_s} within 40 writes");
+        }
+        let (code, body) = raw_https_method_body(
+            b.api_addr,
+            "PATCH",
+            &format!("{CMS}/walr7-mut"),
+            &ca,
+            admin,
+            "application/merge-patch+json",
+            r#"{"data":{"k":"walr7-v2"}}"#,
+        )
+        .await;
+        assert_eq!(code, 200, "update walr7-mut to v2: {body}");
+        let seg_s = wal_dir.join(format!("seg-{slot_s:04}.wal"));
+        let sealed = std::fs::read(&seg_s).unwrap();
+        assert!(
+            decode_segment_header(&sealed[..BLOCK]).is_some_and(|h| h.epoch == ep_s),
+            "setup: S (slot {slot_s}) still holds its epoch-{ep_s} header once sealed"
+        );
+        // ---- kill 1: keep writing until S is retired ----
+        let fresh = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (addr, f2, ca2, cert2, key2, big2) = (b.api_addr, fresh.clone(), ca.clone(), cert.clone(), key.clone(), big.clone());
+        let base = k + 1000;
+        let writer = tokio::spawn(async move {
+            let mut j = base;
+            loop {
+                j += 1;
+                let name = format!("walr7-big-{j}");
+                let (code, _) =
+                    raw_https_post_json(addr, CMS, &ca2, Some((cert2.as_str(), key2.as_str())), &walr3_cm(&name, &big2)).await;
+                if code == 201 {
+                    f2.lock().unwrap().push(name);
+                }
+            }
+        });
+        let seg_w = seg_s.clone();
+        let changed = tokio::task::spawn_blocking(move || {
+            let end = Instant::now() + Duration::from_secs(180);
+            while Instant::now() < end {
+                if walr7_block0(&seg_w).is_some_and(|h| !decode_segment_header(&h).is_some_and(|h| h.epoch == ep_s)) {
+                    return true;
+                }
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        drop(b); // kill 1 (SIGKILL)
+        writer.abort();
+        let _ignored = writer.await;
+        acked.extend(std::mem::take(&mut *fresh.lock().unwrap()));
+        let now = std::fs::read(&seg_s).unwrap();
+        let h_now = decode_segment_header(&now[..BLOCK]);
+        let zero_hdr = now[..BLOCK].iter().all(|&x| x == 0);
+        let new_first = h_now.as_ref().is_some_and(|h| {
+            h.epoch != ep_s && peek_frame_len(&now[BLOCK..BLOCK + FRAME_HEADER_LEN]).is_some() && le64(&now, BLOCK + 8) == h.epoch
+        });
+        let new_hdr = h_now.as_ref().is_some_and(|h| h.epoch != ep_s);
+        let (in1, kind1) = if !changed {
+            (false, "not retired within 180 s")
+        } else if zero_hdr {
+            (true, "header zeroed (retired)")
+        } else if new_hdr && !new_first {
+            (true, "new header, no first frame yet")
+        } else if new_first {
+            (false, "reactivated with a first frame (too late)")
+        } else {
+            (false, "header neither zero nor a new epoch")
+        };
+        println!("R7 A1 attempt {a}: S = slot {slot_s} epoch {ep_s}; kill 1: {kind1} (in window {in1}); {} acked", acked.len());
+        if !in1 || now.len() != sealed.len() {
+            continue;
+        }
+        let mut planted1 = sealed.clone();
+        planted1[..LANDED1].fill(0);
+        std::fs::write(&seg_s, &planted1).unwrap();
+        // ---- restart 1 ----
+        let b = SpawnedSingleNode::start(&bin, data_dir, "walr7-node").await;
+        assert!(
+            b.banner.contains("ready in"),
+            "restart 1 after a retirement cut of S (first {LANDED1} header bytes zeroed over the sealed life) must start: {}",
+            b.banner
+        );
+        let mut lost1 = Vec::new();
+        for name in &acked {
+            let (code, _) = raw_https_get(b.api_addr, &format!("{CMS}/{name}"), &ca, admin).await;
+            if code != 200 {
+                lost1.push(format!("{name}:{code}"));
+            }
+        }
+        let (code_m1, body_m1) = raw_https_get(b.api_addr, &format!("{CMS}/walr7-mut"), &ca, admin).await;
+        assert!(lost1.is_empty(), "acknowledged writes lost after restart 1: {lost1:?}");
+        assert!(code_m1 == 200 && body_m1.contains(r#""k":"walr7-v2""#), "walr7-mut after restart 1 must be v2: {code_m1} {body_m1}");
+        let b0_after1 = walr7_block0(&seg_s).unwrap_or_default();
+        let ep_start = decode_segment_header(&b0_after1).map(|h| h.epoch);
+        // ---- kill 2: keep writing until S is reactivated (a header of a new epoch), track the block 0 before it ----
+        let fresh = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (addr, f2, ca2, cert2, key2, big2) = (b.api_addr, fresh.clone(), ca.clone(), cert.clone(), key.clone(), big.clone());
+        let base = k + 5000;
+        let writer = tokio::spawn(async move {
+            let mut j = base;
+            loop {
+                j += 1;
+                let name = format!("walr7-big-{j}");
+                let (code, _) =
+                    raw_https_post_json(addr, CMS, &ca2, Some((cert2.as_str(), key2.as_str())), &walr3_cm(&name, &big2)).await;
+                if code == 201 {
+                    f2.lock().unwrap().push(name);
+                }
+            }
+        });
+        let (seg_w, start_b0) = (seg_s.clone(), b0_after1.clone());
+        let seen = tokio::task::spawn_blocking(move || {
+            let end = Instant::now() + Duration::from_secs(240);
+            let mut last = start_b0;
+            while Instant::now() < end {
+                if let Some(cur) = walr7_block0(&seg_w) {
+                    if decode_segment_header(&cur).is_some_and(|h| h.epoch != ep_s && Some(h.epoch) != ep_start) {
+                        return Some((last, cur));
+                    }
+                    last = cur;
+                }
+                std::thread::sleep(Duration::from_micros(100));
+            }
+            None
+        })
+        .await
+        .unwrap_or(None);
+        drop(b); // kill 2 (SIGKILL)
+        writer.abort();
+        let _ignored = writer.await;
+        acked.extend(std::mem::take(&mut *fresh.lock().unwrap()));
+        let Some((before_hdr, new_b0)) = seen else {
+            println!("R7 A1 attempt {a}: S not reactivated within 240 s after restart 1 (block 0 after restart 1: {})", walr7_desc(&b0_after1, ep_s));
+            continue;
+        };
+        let now2 = std::fs::read(&seg_s).unwrap();
+        let h2 = decode_segment_header(&now2[..BLOCK]);
+        let first2 = h2.as_ref().is_some_and(|h| {
+            peek_frame_len(&now2[BLOCK..BLOCK + FRAME_HEADER_LEN]).is_some() && le64(&now2, BLOCK + 8) == h.epoch
+        });
+        let new_ep = decode_segment_header(&new_b0).map(|h| h.epoch).unwrap_or(0);
+        println!(
+            "R7 A1 attempt {a}: block 0 after restart 1: {}; before the reactivation write: {}; reactivated epoch {new_ep}; first frame on disk at kill 2: {first2}",
+            walr7_desc(&b0_after1, ep_s),
+            walr7_desc(&before_hdr, ep_s)
+        );
+        if first2 || before_hdr.len() != BLOCK || new_b0.len() != BLOCK {
+            continue; // too late (the activation's first frame landed) or block 0 unreadable
+        }
+        let mut planted2 = now2.clone();
+        planted2[..BLOCK].copy_from_slice(&before_hdr);
+        planted2[..LANDED2].copy_from_slice(&new_b0[..LANDED2]);
+        let restored = decode_segment_header(&planted2[..BLOCK]).is_some_and(|h| h.epoch == ep_s);
+        std::fs::write(&seg_s, &planted2).unwrap();
+        covered = true;
+        // ---- restart 2, append, restart 3 ----
+        let b = SpawnedSingleNode::start(&bin, data_dir, "walr7-node").await;
+        assert!(
+            b.banner.contains("ready in"),
+            "restart 2 after a reactivation cut of S ({LANDED2} header bytes landed; planted block 0: {}) must start: {}",
+            walr7_desc(&planted2[..BLOCK], ep_s),
+            b.banner
+        );
+        let mut lost = Vec::new();
+        for name in &acked {
+            let (code, _) = raw_https_get(b.api_addr, &format!("{CMS}/{name}"), &ca, admin).await;
+            if code != 200 {
+                lost.push(format!("{name}:{code}"));
+            }
+        }
+        let (code_m2, body_m2) = raw_https_get(b.api_addr, &format!("{CMS}/walr7-mut"), &ca, admin).await;
+        let m2_v2 = code_m2 == 200 && body_m2.contains(r#""k":"walr7-v2""#);
+        let (code_new, body_new) = raw_https_post_json(b.api_addr, CMS, &ca, admin, &walr3_cm("walr7-append", "YQ==")).await;
+        b.stop_gracefully().await;
+        let b = SpawnedSingleNode::start(&bin, data_dir, "walr7-node").await;
+        assert!(b.banner.contains("ready in"), "restart 3 after the post-cut append: {}", b.banner);
+        let (code_app, _) = raw_https_get(b.api_addr, &format!("{CMS}/walr7-append"), &ca, admin).await;
+        let (code_m3, body_m3) = raw_https_get(b.api_addr, &format!("{CMS}/walr7-mut"), &ca, admin).await;
+        b.stop_gracefully().await;
+        println!(
+            "R7 A1: result old header restored on disk by the 4-byte cut: {restored}; {} acked, lost {lost:?}; walr7-mut v2 after restart 2: {m2_v2}; append -> {code_new}; after restart 3 append {code_app} mut {code_m3}",
+            acked.len()
+        );
+        assert!(lost.is_empty(), "acknowledged writes lost after the reactivation cut: {lost:?}");
+        assert!(m2_v2, "walr7-mut must stay v2 (a stale life replayed?): {code_m2} {body_m2}");
+        assert_eq!(code_new, 201, "the reopened log accepts an append: {body_new}");
+        assert_eq!(code_app, 200, "the append replays after restart 3");
+        assert!(code_m3 == 200 && body_m3.contains(r#""k":"walr7-v2""#), "walr7-mut after restart 3 must be v2: {code_m3} {body_m3}");
+        break;
+    }
+    if !covered {
+        println!("R7 A1: result NOT_COVERED: no attempt caught both the retirement and the reactivation of S in window ({ATTEMPTS} attempts)");
+    }
+}
+
+/// wal-proof r7 (verification only, never lands), audit R6-A2: torn first noop, then an idle retirement cut.
+///
+/// A fresh single voter is started and SIGKILLed as soon as its first WAL segment holds one complete chain frame
+/// (busy polling the first 64 KiB of every slot). An attempt counts only when exactly one chain frame is on disk after
+/// the kill; that frame (the first entry the voter wrote) is planted torn: zeroed from its middle to its end.
+/// Restart 1 must start (the torn first frame truncates: an empty segment at floor 0). One ConfigMap is written, then
+/// the node stays idle up to 40 s while every slot's block 0 is polled; at the first header change (a retirement or
+/// an activation) it is SIGKILLed. When a slot that had a header is now zeroed (or carries a new header without a
+/// first frame), that slot is planted as a RETIREMENT CUT: its pre-idle image with only the first 20 header bytes
+/// zeroed. Restart 2 must succeed with the ConfigMap, accept an append, and restart 3 must replay it.
+///
+/// Up to 10 first-boot attempts; when no attempt reaches a retirement in window, the result is NOT_COVERED (the test
+/// passes; the workflow reports it, never PASS).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc16fa_01_r7_a2_torn_first_noop_then_idle_retirement_cut_restarts() {
+    use rk_wal::frame::{BLOCK, decode_segment_header};
+    use std::io::Read as _;
+    const CMS: &str = "/api/v1/namespaces/default/configmaps";
+    const ATTEMPTS: u32 = 10;
+    const LANDED: usize = 20;
+    let (bin, _old) = walr3_bins();
+    let mut covered = false;
+    let mut shapes = Vec::new();
+    for a in 0..ATTEMPTS {
+        let dir = TempDir::new().unwrap();
+        let data_dir = dir.path();
+        let wal_dir = data_dir.join("store").join("wal");
+        let mut child = std::process::Command::new(&bin)
+            .args([
+                "server",
+                "--single-node",
+                "--fake-runtime",
+                "--no-metrics",
+                "--no-proxy",
+                "--bind-addr=127.0.0.1:0",
+                "--advertise-host=127.0.0.1",
+                "--wal-fdatasync",
+                "--allow-volatile-wal",
+                "--wal-segment-mib=4",
+                "--wal-slots=4",
+                "--node-name=walr7-node",
+            ])
+            .arg(format!("--data-dir={}", data_dir.display()))
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .spawn()
+            .unwrap_or_else(|e| panic!("spawn {}: {e}", bin.display()));
+        let wd = wal_dir.clone();
+        let hit = tokio::task::spawn_blocking(move || {
+            let end = Instant::now() + Duration::from_secs(30);
+            let mut buf = vec![0u8; 64 * 1024];
+            while Instant::now() < end {
+                if let Ok(rd) = std::fs::read_dir(&wd) {
+                    for e in rd.flatten() {
+                        let p = e.path();
+                        if !p.extension().is_some_and(|x| x == "wal") {
+                            continue;
+                        }
+                        let Ok(mut f) = std::fs::File::open(&p) else { continue };
+                        let n = f.read(&mut buf).unwrap_or(0);
+                        if n < 2 * BLOCK {
+                            continue;
+                        }
+                        if let Some(h) = decode_segment_header(&buf[..BLOCK]) {
+                            if !walr4_chain(&buf[..n], h.epoch).is_empty() {
+                                return true;
+                            }
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_micros(50));
+            }
+            false
+        })
+        .await
+        .unwrap_or(false);
+        let _ignored = child.kill();
+        let _ignored = child.wait();
+        // the segment(s) on disk after the kill
+        let mut segs = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(&wal_dir) {
+            for e in rd.flatten() {
+                let p = e.path();
+                if !p.extension().is_some_and(|x| x == "wal") {
+                    continue;
+                }
+                let img = std::fs::read(&p).unwrap_or_default();
+                if let Some(h) = img.get(..BLOCK).and_then(decode_segment_header) {
+                    let chain = walr4_chain(&img, h.epoch);
+                    segs.push((p, img, h.epoch, chain));
+                }
+            }
+        }
+        let shape = format!("hit {hit}; segments with a header {}; chain frames {:?}", segs.len(), segs.iter().map(|s| s.3.len()).collect::<Vec<_>>());
+        shapes.push(shape.clone());
+        if !hit || segs.len() != 1 || segs[0].3.len() != 1 {
+            println!("R7 A2 attempt {a}: first boot kill out of window ({shape})");
+            continue;
+        }
+        let (seg_path, mut img, epoch, chain) = segs.pop().unwrap();
+        let (o, l, _, seq, idx, rc) = chain[0];
+        let cut = o + l / 2;
+        img[cut..o + l].fill(0);
+        std::fs::write(&seg_path, &img).unwrap();
+        let torn = format!("first frame at {o} len {l} epoch {epoch} seq {seq} index {idx} records {rc}, zeroed from {cut}");
+        // ---- restart 1 (torn first frame truncates), one write ----
+        let b = SpawnedSingleNode::start(&bin, data_dir, "walr7-node").await;
+        assert!(b.banner.contains("ready in"), "restart 1 after a torn first frame ({torn}) must truncate and start: {}", b.banner);
+        let kc_yaml = std::fs::read_to_string(data_dir.join("admin.kubeconfig")).unwrap();
+        let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+        let (ca, cert, key) = (kc.ca_cert_pem.clone(), kc.client_cert_pem.clone(), kc.client_key_pem.clone());
+        let admin = Some((cert.as_str(), key.as_str()));
+        let (code, body) = raw_https_post_json(b.api_addr, CMS, &ca, admin, &walr3_cm("walr7-a2-cm", "YQ==")).await;
+        assert_eq!(code, 201, "create walr7-a2-cm after restart 1: {body}");
+        let (before, _) = walr5_heads(&wal_dir);
+        let mut pre = std::collections::BTreeMap::new();
+        for &(slot, _) in &before {
+            let p = wal_dir.join(format!("seg-{slot:04}.wal"));
+            pre.insert(slot, std::fs::read(&p).unwrap());
+        }
+        // ---- idle: SIGKILL at the first header change ----
+        let changed = walr5_watch(&wal_dir, &before, Duration::from_secs(40)).await;
+        drop(b); // SIGKILL
+        let (in_window, kind, desc) = walr5_kill_state(&wal_dir, &before);
+        println!("R7 A2 attempt {a}: {torn}; heads after restart 1 + write {before:?}; idle change seen {changed}; kill state {kind} (in window {in_window}): {desc}");
+        let (after, _) = walr5_heads(&wal_dir);
+        // a slot that had a header before the idle window and has none now, or a new epoch over it
+        let target = before.iter().find(|bh| !after.iter().any(|ah| ah == *bh)).map(|bh| bh.0);
+        let Some(slot_x) = target.filter(|_| in_window) else {
+            continue;
+        };
+        let p = wal_dir.join(format!("seg-{slot_x:04}.wal"));
+        let mut planted = pre[&slot_x].clone();
+        if std::fs::metadata(&p).map(|m| m.len() as usize).unwrap_or(0) != planted.len() {
+            println!("R7 A2 attempt {a}: slot {slot_x} length changed across the idle window; out of window");
+            continue;
+        }
+        planted[..LANDED].fill(0);
+        std::fs::write(&p, &planted).unwrap();
+        covered = true;
+        // ---- restart 2, append, restart 3 ----
+        let b = SpawnedSingleNode::start(&bin, data_dir, "walr7-node").await;
+        assert!(
+            b.banner.contains("ready in"),
+            "restart 2 after an idle retirement cut of slot {slot_x} (first {LANDED} header bytes zeroed; {torn}) must start: {}",
+            b.banner
+        );
+        let (code_cm, _) = raw_https_get(b.api_addr, &format!("{CMS}/walr7-a2-cm"), &ca, admin).await;
+        let (code_new, body_new) = raw_https_post_json(b.api_addr, CMS, &ca, admin, &walr3_cm("walr7-a2-append", "YQ==")).await;
+        b.stop_gracefully().await;
+        let b = SpawnedSingleNode::start(&bin, data_dir, "walr7-node").await;
+        assert!(b.banner.contains("ready in"), "restart 3 after the post-cut append: {}", b.banner);
+        let (code_app, _) = raw_https_get(b.api_addr, &format!("{CMS}/walr7-a2-append"), &ca, admin).await;
+        let (code_cm3, _) = raw_https_get(b.api_addr, &format!("{CMS}/walr7-a2-cm"), &ca, admin).await;
+        b.stop_gracefully().await;
+        println!("R7 A2: result slot {slot_x} retirement cut ({kind}); cm after restart 2 {code_cm}; append -> {code_new}; after restart 3 append {code_app} cm {code_cm3}");
+        assert_eq!(code_cm, 200, "the acknowledged ConfigMap survives the idle retirement cut");
+        assert_eq!(code_new, 201, "the reopened log accepts an append: {body_new}");
+        assert_eq!((code_app, code_cm3), (200, 200), "append and ConfigMap replay after restart 3");
+        break;
+    }
+    if !covered {
+        println!("R7 A2: result NOT_COVERED: no attempt reached an idle retirement in window after a torn first frame ({ATTEMPTS} attempts; first-boot kills {shapes:?})");
     }
 }
