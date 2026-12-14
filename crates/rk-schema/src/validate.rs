@@ -548,6 +548,10 @@ impl ValidateCtx<'_> {
         if !self.formats || (!self.raw && sn.is_int_or_string()) {
             return None;
         }
+        // DO-NOT-LAND mutation: drop the ValidateDefaults (raw) range check.
+        if self.raw {
+            return None;
+        }
         match sn.schema_type? {
             SchemaType::Integer => Some((
                 "integer",
