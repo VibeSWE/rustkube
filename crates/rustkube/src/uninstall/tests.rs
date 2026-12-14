@@ -11,6 +11,39 @@ use rustkube_server_single::pod_overlay::{self, REPLY_TABLE};
 use super::*;
 use crate::service;
 
+/// The journal scan of `scan` ([`scan::cni_sources`]) over `layout`'s data
+/// dirs (opened as uninstall opens them), on an empty mount table: no
+/// source of these layouts is unsafe (asserted). Unreadable dirs and
+/// records go to `unverified`.
+fn journal_scan(layout: &Layout, unverified: &mut Vec<(PathBuf, String)>) -> Vec<CniAttachment> {
+    let h = handles::Handles::open(&layout.data_dirs, &mountinfo()).unwrap();
+    journal_scan_in(&h, layout, unverified)
+}
+
+/// [`journal_scan`] through `h` (an act through `h` may then use what it
+/// read: [`handles::Handles::journal_now`]).
+fn journal_scan_in(
+    h: &handles::Handles,
+    layout: &Layout,
+    unverified: &mut Vec<(PathBuf, String)>,
+) -> Vec<CniAttachment> {
+    let (mut out, mut warnings) = (Vec::new(), Vec::new());
+    let (dirs, unsafe_paths) = (&layout.data_dirs, &layout.unsafe_paths);
+    let probe = crate::colocation::Host;
+    scan::cni_sources(
+        dirs,
+        unsafe_paths,
+        &probe,
+        Some(&[]),
+        h,
+        &mut out,
+        unverified,
+        &mut warnings,
+    );
+    assert!(warnings.is_empty(), "{warnings:?}");
+    out
+}
+
 fn pb(s: &str) -> PathBuf {
     PathBuf::from(s)
 }
@@ -2638,5 +2671,349 @@ fn f322_persisted_settings_come_before_the_configuration() {
     assert_eq!(
         layout.cni_search_path(&data.join("cni")),
         [pb("/opt/configured")]
+    );
+}
+
+/// R3-3: inputs systemd could read differently than uninstall's line
+/// reader refuse; install-service's own units and plain env files pass;
+/// the rc16 `--join` unit is told apart.
+#[test]
+fn f322_unit_inputs_must_be_plain() {
+    use crate::hostroles::{UnitState, unit_settings};
+    use std::collections::BTreeMap;
+    let check = |unit: &str, env: &str| {
+        let files: BTreeMap<PathBuf, String> = [
+            (pb("/u/a.service"), unit.to_owned()),
+            (pb("/e/a.env"), env.to_owned()),
+        ]
+        .into_iter()
+        .collect();
+        let read = move |p: &Path| {
+            files
+                .get(p)
+                .cloned()
+                .ok_or_else(|| std::io::Error::from(std::io::ErrorKind::NotFound))
+        };
+        let u = UnitState {
+            name: "a.service".to_owned(),
+            loaded: true,
+            fragment: Some(pb("/u/a.service")),
+            ..UnitState::default()
+        };
+        unit_input::check_plain(&u, &read)
+    };
+    let unit = "[Service]\nEnvironmentFile=-/e/a.env\nExecStart=/b/rustkube agent $ARGS\n";
+    check(
+        unit,
+        "ARGS=--data-dir /srv/w --cni-bin-dir /opt/c\n# it's a comment\n",
+    )
+    .unwrap();
+    for env in [
+        "ARGS=--data-dir '/srv/w'\n",
+        "ARGS=\"--data-dir /srv/w\"\n",
+        "ARGS=--data-dir /srv/w\\ x\n",
+        "ARGS=--data-dir $HOME\n",
+        "ARGS=--data-dir /srv/w \\\n",
+        "  # x \\\nARGS=--data-dir /srv/w\n",
+    ] {
+        let e = check(unit, env).unwrap_err();
+        assert!(
+            e.contains("/e/a.env") && e.contains("nothing was changed"),
+            "{env:?}: {e}"
+        );
+    }
+    for unit in [
+        "[Service]\nEnvironment=\"ARGS=--data-dir /srv/w\"\nExecStart=/b/rustkube agent\n",
+        "[Service]\nExecStart=/b/rustkube agent --data-dir=$D\n",
+        "[Service]\nExecStart=/b/rustkube agent ${ARGS}\n",
+        "[Service]\nExecStart=/b/rustkube agent '--data-dir' /srv/w\n",
+        "[Service]\nExecStart=/b/rustkube agent \\\n  --data-dir /srv/w\n",
+    ] {
+        let e = check(unit, "").unwrap_err();
+        assert!(e.contains("/u/a.service"), "{unit:?}: {e}");
+    }
+    // install-service's units pass.
+    for mode in [
+        service::Mode::Server,
+        service::Mode::Agent(service::AgentJoin {
+            server: "https://10.0.0.5:6443".to_owned(),
+            ca_cert: pb("/root/ca.crt"),
+            token_file: None,
+            node_name: "w1".to_owned(),
+            data_dir: pb("/srv/worker"),
+        }),
+    ] {
+        for (name, text) in service::render(&mode, Path::new(service::DEFAULT_BIN), false).unwrap()
+        {
+            check(&text, "").unwrap_or_else(|e| panic!("{name}: {e}"));
+        }
+    }
+    let legacy = |exec: &str| {
+        unit_input::is_legacy_join_unit(&unit_settings(&[format!("[Service]\nExecStart={exec}\n")]))
+    };
+    assert!(legacy(
+        "/usr/local/bin/rustkube agent --join https://h:6443 $RUSTKUBE_AGENT_ARGS"
+    ));
+    assert!(legacy(
+        "/usr/local/bin/rustkube agent --join=https://h:6443"
+    ));
+    assert!(!legacy(
+        "/usr/local/bin/rustkube agent --bootstrap-kubeconfig /k"
+    ));
+    assert!(!legacy(
+        "/usr/local/bin/rustkube server --join https://h:6443"
+    ));
+}
+
+/// R3-1: once a CNI `DEL` failed, every discovery input (unit files, the
+/// binary and aliases, `/etc/rustkube` and its entries) and the tree with
+/// that journal are kept (failed steps); other steps still run, and
+/// without a failure nothing is held.
+#[test]
+fn f322_a_failed_del_keeps_what_a_rerun_needs() {
+    let layout = Layout::defaults();
+    let att = CniAttachment {
+        state_dir: pb("/var/lib/rustkube-agent/cni"),
+        network: CNI_NETWORK.to_owned(),
+        container_id: "c1".to_owned(),
+        ifname: "eth0".to_owned(),
+        host_ifaces: Vec::new(),
+    };
+    let steps = vec![
+        Step::StopUnit(service::AGENT_UNIT.to_owned()),
+        Step::CniDel(att),
+        Step::DeleteLink("rk0".to_owned()),
+        Step::RemoveTree(pb("/run/rustkube-agent")),
+        Step::RemoveTree(pb("/var/lib/rustkube-agent")),
+        Step::RemoveTree(pb("/var/lib/rustkube")),
+        Step::RemoveTree(pb("/etc/rustkube")),
+        Step::RemoveTree(pb("/etc/rustkube/agent")),
+        Step::RemoveFile(pb("/etc/systemd/system/rustkube-agent.service")),
+        Step::DaemonReload,
+        Step::RemoveFile(pb("/usr/local/bin/rustkube-ctl")),
+        Step::RemoveFile(pb("/usr/local/bin/rustkube")),
+    ];
+    let run = |del: Result<(), String>| {
+        let mut err = Vec::new();
+        let h = handles::Handles::default();
+        exec::execute_with(&h, &layout, &steps, &mut err, true, &|_, _, st| match st {
+            Step::CniDel(_) => del.clone(),
+            _ => Ok(()),
+        })
+    };
+    let held: Vec<bool> = run(Err("CNI DEL: portmap not found".to_owned()))
+        .iter()
+        .map(|r| r.as_ref().is_err_and(|e| e.starts_with("kept:")))
+        .collect();
+    assert_eq!(
+        held,
+        [
+            false, false, false, false, true, false, true, true, true, false, true, true
+        ]
+    );
+    assert!(run(Ok(())).iter().all(Result::is_ok));
+}
+
+/// R3-5: a journal record that cannot be read is never "already gone": at
+/// scan time it is unverified and its data dir is kept; read between scan
+/// and `DEL` it fails the `DEL` and the tree holding it is kept.
+#[test]
+fn f322_unreadable_journal_records_keep_their_root() {
+    use rk_cni::{Attachment, CniResult, JournalEntry, NetworkConfigList, ResultJournal};
+    let tmp = tempfile::TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(data.join("pki")).unwrap();
+    let journal = ResultJournal::new(data.join("cni"));
+    let cfg = NetworkConfigList::from_json_str(
+        &format!(r#"{{"cniVersion":"1.1.0","name":"{CNI_NETWORK}","plugins":[{{"type":"ptp"}}]}}"#),
+        true,
+    )
+    .unwrap();
+    let entry = JournalEntry::new_pending(&cfg, &Attachment::new("c1", data.join("netns/c1")));
+    journal.write_pending(&entry).unwrap();
+    journal
+        .commit(
+            &entry,
+            CniResult {
+                cni_version: "1.1.0".to_owned(),
+                ..CniResult::default()
+            },
+        )
+        .unwrap();
+    let mut layout = Layout::default();
+    layout.data_dirs.push(data.clone());
+    let h = handles::Handles::open(&layout.data_dirs, &mountinfo()).unwrap();
+    let mut unverified = Vec::new();
+    let cni = journal_scan_in(&h, &layout, &mut unverified);
+    assert!(unverified.is_empty(), "{unverified:?}");
+    assert_eq!(cni.len(), 1);
+    let sc = Scan {
+        cni,
+        existing: vec![data.clone()],
+        data_dirs_with_state: vec![data.clone()],
+        ..Scan::default()
+    };
+    let steps = plan(&layout, &sc, Options::default()).steps;
+    assert_eq!(
+        steps
+            .iter()
+            .filter(|s| matches!(s, Step::RemoveTree(_)))
+            .count(),
+        1
+    );
+    // Between the scan and the DEL: a garbled `deleting` record appears.
+    let committed = std::fs::read_dir(data.join("cni"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.to_string_lossy().ends_with(".rkcni.committed"))
+        .unwrap();
+    let deleting = PathBuf::from(
+        committed
+            .to_string_lossy()
+            .replace(".rkcni.committed", ".rkcni.deleting"),
+    );
+    std::fs::write(&deleting, "{garbled").unwrap();
+    let mut err = Vec::new();
+    let results = exec::execute(&h, &layout, &steps, &mut err, true);
+    for (st, r) in steps.iter().zip(&results) {
+        let e = r.as_ref().unwrap_err();
+        match st {
+            Step::CniDel(_) => assert!(e.contains("not readable"), "{e}"),
+            _ => assert!(e.contains("whose DEL failed"), "{st:?}: {e}"),
+        }
+    }
+    assert!(data.join("cni").is_dir());
+    // A rescan: the garbled record is unverified and the root kept.
+    let mut unverified = Vec::new();
+    let cni = journal_scan(&layout, &mut unverified);
+    assert_eq!(unverified.len(), 1, "{unverified:?}");
+    let sc = Scan {
+        cni,
+        existing: vec![data.clone()],
+        data_dirs_with_state: vec![data.clone()],
+        unverified_journals: unverified,
+        ..Scan::default()
+    };
+    let pl = plan(&layout, &sc, Options::default());
+    assert!(
+        !pl.steps.iter().any(|s| matches!(s, Step::RemoveTree(_))),
+        "{:?}",
+        pl.steps
+    );
+    assert!(
+        pl.kept.iter().any(|k| k.what == data.display().to_string()),
+        "{:?}",
+        pl.kept
+    );
+}
+
+/// F-322 / R6-3: each node's CNI plugin dirs go through the path table's
+/// rule (outside the roles' trees, also through an alias). A node whose
+/// search path has an unsafe dir: its journals are not read, so no CNI
+/// `DEL` runs (it would run plugins from a tree uninstall removes); the
+/// journal is unverified, so its data dir is kept and the uninstall fails,
+/// naming the dir. A plugin dir outside the trees changes nothing.
+#[test]
+fn f322_an_unsafe_cni_plugin_dir_gets_no_del() {
+    use rk_cni::{Attachment, CniResult, JournalEntry, NetworkConfigList, ResultJournal};
+    let tmp = tempfile::TempDir::new().unwrap();
+    let data = tmp.path().join("data");
+    std::fs::create_dir_all(data.join("pki")).unwrap();
+    let journal = ResultJournal::new(data.join("cni"));
+    let cfg = NetworkConfigList::from_json_str(
+        &format!(r#"{{"cniVersion":"1.1.0","name":"{CNI_NETWORK}","plugins":[{{"type":"ptp"}}]}}"#),
+        true,
+    )
+    .unwrap();
+    let entry = JournalEntry::new_pending(&cfg, &Attachment::new("c1", data.join("netns/c1")));
+    journal.write_pending(&entry).unwrap();
+    let result = CniResult {
+        cni_version: "1.1.0".to_owned(),
+        ..CniResult::default()
+    };
+    journal.commit(&entry, result).unwrap();
+    let probe = crate::colocation::Host;
+    let mut layout = Layout::default();
+    layout.data_dirs.push(data.clone());
+    // Outside every tree: no problem, the journal is read.
+    let outside = tmp.path().join("plugins");
+    layout.set_cni_path(&data, vec![outside.clone()], CniPathSource::Configured);
+    assert_eq!(cni_bin_problems(&layout, &[], &probe), vec![]);
+    // One the table found unsafe (a symlink, say): its why.
+    let listed = [(outside.clone(), "a symlink".to_owned())];
+    let bins = cni_bin_problems(&layout, &listed, &probe);
+    let why = format!("CNI plugin dir {}: a symlink", outside.display());
+    assert_eq!(
+        bins,
+        [(data.join("cni"), why)],
+        "a listed plugin dir is not a problem"
+    );
+    // In the agent's data root (lexically, and the check is by alias too).
+    let unsafe_dir = PathBuf::from(crate::service::AGENT_DATA_DIR).join("cni-bin");
+    for source in [CniPathSource::Configured, CniPathSource::Persisted] {
+        let mut layout = Layout::default();
+        layout.data_dirs.push(data.clone());
+        let dirs = vec![PathBuf::from("/opt/cni/bin"), unsafe_dir.clone()];
+        layout.set_cni_path(&data, dirs, source);
+        let bins = cni_bin_problems(&layout, &[], &probe);
+        let why = format!("CNI plugin dir {}", unsafe_dir.display());
+        assert!(
+            bins.len() == 1
+                && bins
+                    .iter()
+                    .all(|(j, w)| *j == data.join("cni") && w.contains(&why)),
+            "{source:?}: the unsafe plugin dir is not a problem: {bins:?}"
+        );
+        layout.unsafe_paths.clone_from(&bins);
+        let (mut cni, mut unverified, mut warnings) = (Vec::new(), Vec::new(), Vec::new());
+        let (dirs, unsafe_paths) = (&layout.data_dirs, &layout.unsafe_paths);
+        scan::cni_sources(
+            dirs,
+            unsafe_paths,
+            &probe,
+            Some(&[]),
+            &handles::Handles::open(dirs, &mountinfo()).unwrap(),
+            &mut cni,
+            &mut unverified,
+            &mut warnings,
+        );
+        assert!(cni.is_empty(), "{source:?}: the journal was read: {cni:?}");
+        assert!(warnings.iter().any(|w| w.contains(&why)), "{warnings:?}");
+        let mut sc = Scan {
+            cni,
+            existing: vec![data.clone()],
+            data_dirs_with_state: vec![data.clone()],
+            ..Scan::default()
+        };
+        unread_cni_journals(&mut sc, &bins);
+        let mut pl = plan(&layout, &sc, Options::default());
+        skip_unsafe_targets(&mut pl, &bins);
+        assert!(
+            !pl.steps
+                .iter()
+                .any(|s| matches!(s, Step::CniDel(_) | Step::RemoveTree(_))),
+            "{source:?}: {:?}",
+            pl.steps
+        );
+        let kept = pl
+            .kept
+            .iter()
+            .find(|k| k.what == data.display().to_string());
+        assert!(kept.is_some_and(|k| k.why.contains(&why)), "{:?}", pl.kept);
+        assert_eq!(sc.unverified_journals, bins, "the run must fail");
+    }
+}
+
+#[test]
+fn f322_rerun_command_is_exact() {
+    let mut layout = Layout::defaults();
+    assert_eq!(
+        rerun_command(&layout, Role::All, false),
+        "sudo /usr/local/bin/rustkube uninstall --role all"
+    );
+    layout.bin = pb("/opt/rk/rustkube");
+    assert_eq!(
+        rerun_command(&layout, Role::Agent, true),
+        "sudo /opt/rk/rustkube uninstall --role agent --keep-data --bin /opt/rk/rustkube"
     );
 }
