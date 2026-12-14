@@ -8,8 +8,8 @@
 //!   `concurrencyPolicy` values (`Allow`, `Forbid`, `Replace`).
 //! * [`cleanup_finished_jobs`] is upstream `cleanupFinishedJobs`
 //!   (`successfulJobsHistoryLimit` / `failedJobsHistoryLimit`).
-//! * Schedule arithmetic ([`most_recent_schedule_time`],
-//!   [`next_schedule_time_duration`]) runs on the wall clock injected
+//! * Schedule arithmetic ([`most_recent_schedule_time_in`],
+//!   [`next_schedule_time_duration_in`]) runs on the wall clock injected
 //!   through [`rk_controller_runtime::RuntimeClock`]; the wake-up for the
 //!   next schedule time is a [`DeadlineTimer`] entry on the same clock (one
 //!   entry per CronJob, so the pending state is bounded by the number of
@@ -29,8 +29,8 @@
 
 use core::future::Future;
 use core::time::Duration;
-use std::collections::HashSet;
-use std::sync::{Arc, Weak};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 
 use rk_api_batch::cron::{self, Schedule};
 use rk_api_batch::tz::{self, Location};
@@ -68,15 +68,17 @@ const NEXT_SCHEDULE_DELTA_NANOS: i128 = 100_000_000;
 const TOO_CLOSE: &str = "time difference between two schedules is less than 1 second";
 /// Go `maxDuration` in whole seconds (`time.Duration` is `int64` nanoseconds).
 const GO_MAX_DURATION_SECS: i64 = i64::MAX / 1_000_000_000;
-/// F-332: the most-recent-time walk gave up ([`MAX_WALK_STEPS`]).
-const TOO_MANY_STEPS: &str = "too many schedule times to walk to the most recent one";
-/// F-332: bound on `Next` calls in the most-recent-time walk (deliberately
-/// beyond upstream, whose loop at utils.go:148 has none): a valid dense
-/// schedule resumed after a long gap fits easily (a seasonal every-minute
-/// schedule a year later is ~130k calls); only a walk upstream would spend
-/// centuries on — or never finish, cycling through robfig's zero time —
-/// hits it.
-const MAX_WALK_STEPS: u32 = 1_000_000;
+/// F-332-R6-2/R6-3: `Next` calls one reconcile spends on a calendar
+/// schedule's catch-up walk. A longer (finite) walk keeps its cursor in the
+/// controller ([`Walker`]) and continues on an immediate requeue, so other
+/// CronJobs are synced in between; a batch is about a millisecond in a
+/// release build.
+pub(crate) const WALK_BATCH: u32 = 1_024;
+/// robfig's `Next` gives up (Go's zero time) after searching to the end of
+/// the year five years past its input: no activation lies within this many
+/// seconds after an input that got the zero time (five 365-day years never
+/// reach past that year end).
+const ROBFIG_HORIZON_SECS: i64 = 5 * 365 * 86_400;
 
 /// A wall-clock instant with Go `time.Time` ordering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -88,6 +90,24 @@ pub(crate) struct Wall {
 impl Wall {
     const fn secs(secs: i64) -> Self {
         Self { secs, nanos: 0 }
+    }
+
+    /// Go `Time.Add(d)` for a `time.Duration` of `d` nanoseconds
+    /// (saturating at the `i64` second range instead of Go's internal one).
+    fn add_go_duration(self, d: i64) -> Self {
+        const N: i128 = 1_000_000_000;
+        let total = i128::from(self.secs) * N + i128::from(self.nanos) + i128::from(d);
+        match i64::try_from(total.div_euclid(N)) {
+            Ok(secs) => Self {
+                secs,
+                nanos: u32::try_from(total.rem_euclid(N)).unwrap_or(0),
+            },
+            Err(_) if total > 0 => Self {
+                secs: i64::MAX,
+                nanos: 999_999_999,
+            },
+            Err(_) => Self::secs(i64::MIN),
+        }
     }
 
     fn of(clock: &RuntimeClock) -> Self {
@@ -172,14 +192,81 @@ pub(crate) enum Missed {
     Many,
 }
 
+/// Identifies one most-recent-time walk: the CronJob, its schedule and the
+/// inputs `potentialEarliest` derives from (not `now`: a walk resumed later
+/// goes on to the later `now`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct WalkKey {
+    uid: String,
+    schedule: String,
+    earliest: Wall,
+    potential_earliest: i64,
+}
+
+/// A paused calendar walk: the next `Next` input and the latest activation
+/// `<= now` seen so far.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Cursor {
+    key: WalkKey,
+    input: i64,
+    most_recent: Option<i64>,
+}
+
+/// F-332-R6-2/R6-3: the `Next`-call budget of one reconcile and the walks of
+/// one CronJob, kept by the controller between reconciles. A walk that
+/// reached `now` keeps its cursor too (at the last activation `<= now`), so
+/// the next reconcile continues it to its own `now` with the same `Next`
+/// calls upstream's walk from `potentialEarliest` makes, instead of
+/// starting over.
+#[derive(Debug, Default)]
+pub(crate) struct Walker {
+    /// Walks from earlier reconciles.
+    cursors: Vec<Cursor>,
+    /// Walks this reconcile used: what the controller keeps.
+    kept: Vec<Cursor>,
+    budget: u32,
+    /// `Next` calls made (tests: proves the walk never cycles).
+    #[cfg_attr(not(test), allow(dead_code))]
+    calls: u64,
+}
+
+impl Walker {
+    /// A walker that never pauses (tests).
+    #[cfg(test)]
+    pub(crate) const fn unbounded() -> Self {
+        Self {
+            cursors: Vec::new(),
+            kept: Vec::new(),
+            budget: u32::MAX,
+            calls: 0,
+        }
+    }
+
+    /// One reconcile's walker over the paused walks `cursors`.
+    const fn batch(cursors: Vec<Cursor>) -> Self {
+        Self {
+            cursors,
+            kept: Vec::new(),
+            budget: WALK_BATCH,
+            calls: 0,
+        }
+    }
+
+    /// The walks to keep for the next reconcile.
+    fn into_kept(self) -> Vec<Cursor> {
+        self.kept
+    }
+
+    fn next(&mut self, schedule: &Schedule, t: i64, nanos: u32, local: &Location) -> Option<i64> {
+        self.calls += 1;
+        self.budget = self.budget.saturating_sub(1);
+        schedule.next(t, nanos, local)
+    }
+}
+
 /// `mostRecentScheduleTime` (`pkg/controller/cronjob/utils.go:100-180`):
-/// `(earliestTime, mostRecentTime, missed)`.
-///
-/// The number of missed schedules is estimated from the first two schedule
-/// times; the most recent time is then Go's literal walk from
-/// `potentialEarliest`, with the same sequence of `Next` calls (F-332-R5-2:
-/// `Next` is not monotone across a zone's offset changes, so no shortcut
-/// may skip calls), bounded by [`MAX_WALK_STEPS`].
+/// `(earliestTime, mostRecentTime, missed)`, walked to completion.
+#[cfg(test)]
 pub(crate) fn most_recent_schedule_time(
     cj: &CronJob,
     now: Wall,
@@ -187,6 +274,48 @@ pub(crate) fn most_recent_schedule_time(
     local: &Location,
     include_starting_deadline_seconds: bool,
 ) -> Result<(Wall, Option<i64>, Missed), &'static str> {
+    let walker = &mut Walker::unbounded();
+    most_recent_schedule_time_in(
+        cj,
+        now,
+        schedule,
+        local,
+        include_starting_deadline_seconds,
+        walker,
+    )
+    .map(|r| r.expect("an unbounded walk completes"))
+}
+
+/// `(earliestTime, mostRecentTime, missed)`.
+type MostRecent = (Wall, Option<i64>, Missed);
+
+/// `mostRecentScheduleTime` (`pkg/controller/cronjob/utils.go:100-180`):
+/// `(earliestTime, mostRecentTime, missed)`, or `Ok(None)` when `walker`'s
+/// budget ran out first (the walk is paused in `walker`; call again).
+///
+/// The number of missed schedules is estimated from the first two schedule
+/// times and the walk starts at `potentialEarliest`, as upstream:
+/// * `@every d` (robfig `ConstantDelaySchedule`, `Next(t) = t + d`): the walk
+///   visits `potentialEarliest + k·d`, so the last one `<= now` is computed
+///   directly in wide arithmetic (F-332-R6-2), equal to the walk's result
+///   without the walk.
+/// * Calendar specs: upstream's walk, `Next` call for `Next` call
+///   (F-332-R5-2: `Next` is not monotone across a zone's offset changes, so
+///   no shortcut may skip calls), in [`WALK_BATCH`] batches (R6-3). One
+///   deliberate divergence: when robfig gives up (Go's zero time, the
+///   five-year cutoff, e.g. `0 0 29 2 *` across a non-leap century) Go's
+///   walk restarts from year 1 and never ends; this walk resumes after the
+///   span robfig searched ([`ROBFIG_HORIZON_SECS`]) and goes on. Every
+///   `Next` input is larger than the one before, so the walk never cycles
+///   and ends once past `now`.
+pub(crate) fn most_recent_schedule_time_in(
+    cj: &CronJob,
+    now: Wall,
+    schedule: &Schedule,
+    local: &Location,
+    include_starting_deadline_seconds: bool,
+    walker: &mut Walker,
+) -> Result<Option<MostRecent>, &'static str> {
     let mut earliest = Wall::secs(cj.metadata.creation_timestamp.unix_seconds());
     if let Some(last) = cj.status.last_schedule_time {
         earliest = Wall::secs(last.unix_seconds());
@@ -194,10 +323,10 @@ pub(crate) fn most_recent_schedule_time(
     if include_starting_deadline_seconds {
         if let Some(deadline) = cj.spec.starting_deadline_seconds {
             // Controller is not going to schedule anything below this point.
-            let scheduling_deadline = Wall {
-                secs: now.secs.saturating_sub(deadline),
-                nanos: now.nanos,
-            };
+            // F-332-R6-4: `now.Add(-time.Second * time.Duration(deadline))`,
+            // Go's wrapping `Duration` on the full instant.
+            let scheduling_deadline =
+                now.add_go_duration((-1_000_000_000_i64).wrapping_mul(deadline));
             if scheduling_deadline > earliest {
                 earliest = scheduling_deadline;
             }
@@ -205,15 +334,16 @@ pub(crate) fn most_recent_schedule_time(
     }
     // A schedule that never fires (`0 0 31 2 *`) has no next time: Go
     // returns the zero time, which ends in the same error below.
-    let next = |t: i64, nanos: u32| schedule.next(t, nanos, local);
-    let t1 = next(earliest.secs, earliest.nanos).ok_or(TOO_CLOSE)?;
+    let t1 = walker
+        .next(schedule, earliest.secs, earliest.nanos, local)
+        .ok_or(TOO_CLOSE)?;
     // `now.Before(t)` for a whole-second `t`.
     if now.secs < t1 {
-        return Ok((earliest, None, Missed::None));
+        return Ok(Some((earliest, None, Missed::None)));
     }
-    let t2 = next(t1, 0).ok_or(TOO_CLOSE)?;
+    let t2 = walker.next(schedule, t1, 0, local).ok_or(TOO_CLOSE)?;
     if now.secs < t2 {
-        return Ok((earliest, Some(t1), Missed::None));
+        return Ok(Some((earliest, Some(t1), Missed::None)));
     }
     // It is possible for cron.ParseStandard("59 23 31 2 *") to return an
     // invalid schedule: the two times then do not advance.
@@ -232,23 +362,6 @@ pub(crate) fn most_recent_schedule_time(
     let elapsed = now.secs.saturating_sub(t1).min(GO_MAX_DURATION_SECS);
     let missed = elapsed / between + 1;
     let potential_earliest = t1.saturating_add((missed - 2).saturating_mul(between));
-    // utils.go:148-150, literally. robfig gives up five years ahead with
-    // Go's zero time (`Schedule::next` returns `None`), which is not after
-    // `now`: the walk records it and goes on from year 1, as Go's does.
-    let next_go = |t: i64| next(t, 0).unwrap_or(rk_api_meta::wellknown::GO_ZERO_TIME_SECS);
-    let mut most_recent = None;
-    let mut t = next_go(potential_earliest);
-    let mut steps = 0_u32;
-    while t <= now.secs {
-        steps += 1;
-        if steps > MAX_WALK_STEPS {
-            return Err(TOO_MANY_STEPS);
-        }
-        most_recent = Some(t);
-        t = next_go(t);
-    }
-    // `mostRecentTime.IsZero()` (utils.go:176-178).
-    let most_recent = most_recent.filter(|t| *t != rk_api_meta::wellknown::GO_ZERO_TIME_SECS);
     let kind = if missed > 100 {
         Missed::Many
     } else if missed > 0 {
@@ -256,32 +369,116 @@ pub(crate) fn most_recent_schedule_time(
     } else {
         Missed::None
     };
-    Ok((earliest, most_recent, kind))
+    if let Schedule::Every(_) = schedule {
+        // `Next(t) = t + between` from the whole-second `potentialEarliest`.
+        let (pe, d) = (i128::from(potential_earliest), i128::from(between));
+        let k = (i128::from(now.secs) - pe).div_euclid(d);
+        let most_recent = (k >= 1).then(|| i64::try_from(pe + k * d).ok()).flatten();
+        return Ok(Some((earliest, most_recent, kind)));
+    }
+    let key = WalkKey {
+        uid: cj.metadata.uid.clone(),
+        schedule: format_schedule(cj).0,
+        earliest,
+        potential_earliest,
+    };
+    Ok(walk_calendar(key, now.secs, schedule, local, walker)
+        .map(|most_recent| (earliest, most_recent, kind)))
+}
+
+/// utils.go:148-150, `for t := Next(pe); !t.After(now); t = Next(t)`, from
+/// `key.potential_earliest` or the CronJob's kept cursor for `key`: the last
+/// activation `<= now`, or `None` when the budget ran out first (the
+/// cursor is kept). See [`most_recent_schedule_time_in`].
+fn walk_calendar(
+    key: WalkKey,
+    now: i64,
+    schedule: &Schedule,
+    local: &Location,
+    walker: &mut Walker,
+) -> Option<Option<i64>> {
+    let resumed = walker
+        .cursors
+        .iter()
+        .chain(&walker.kept)
+        .find(|c| c.key == key)
+        .map(|c| (c.input, c.most_recent))
+        // A clock that moved back walks again from `potentialEarliest`.
+        .filter(|(input, _)| *input <= now);
+    let (mut input, mut most_recent) = resumed.unwrap_or((key.potential_earliest, None));
+    walker.cursors.retain(|c| c.key != key);
+    walker.kept.retain(|c| c.key != key);
+    loop {
+        if walker.budget == 0 {
+            walker.kept.push(Cursor {
+                key,
+                input,
+                most_recent,
+            });
+            return None;
+        }
+        match walker.next(schedule, input, 0, local) {
+            Some(t) if t <= now => {
+                most_recent = Some(t);
+                input = t;
+            }
+            Some(_) => break,
+            // Go's zero time: see above. No activation lies in
+            // `(input, input + horizon]`.
+            None => match input.checked_add(ROBFIG_HORIZON_SECS) {
+                Some(resume) if resume < now => input = resume,
+                _ => break,
+            },
+        }
+    }
+    walker.kept.push(Cursor {
+        key,
+        input,
+        most_recent,
+    });
+    Some(most_recent)
 }
 
 /// `nextScheduleTimeDuration`: how long until the next schedule time (plus
 /// [`NEXT_SCHEDULE_DELTA_NANOS`]).
+#[cfg(test)]
 pub(crate) fn next_schedule_time_duration(
     cj: &CronJob,
     now: Wall,
     schedule: &Schedule,
     local: &Location,
 ) -> Duration {
-    let most_recent = match most_recent_schedule_time(cj, now, schedule, local, false) {
-        Ok((_, Some(t), _)) => Wall::secs(t),
-        Ok((earliest, None, Missed::None)) => earliest,
-        Ok((_, None, _)) | Err(_) => now,
+    next_schedule_time_duration_in(cj, now, schedule, local, &mut Walker::unbounded())
+        .expect("an unbounded walk completes")
+}
+
+/// `nextScheduleTimeDuration` within `walker`'s budget: `None` when the
+/// walk paused (requeue at once to continue it).
+pub(crate) fn next_schedule_time_duration_in(
+    cj: &CronJob,
+    now: Wall,
+    schedule: &Schedule,
+    local: &Location,
+    walker: &mut Walker,
+) -> Option<Duration> {
+    let most_recent = match most_recent_schedule_time_in(cj, now, schedule, local, false, walker) {
+        Ok(None) => return None,
+        Ok(Some((_, Some(t), _))) => Wall::secs(t),
+        Ok(Some((earliest, None, Missed::None))) => earliest,
+        Ok(Some((_, None, _))) | Err(_) => now,
     };
     let Some(next) = schedule.next(most_recent.secs, most_recent.nanos, local) else {
         // Go subtracts from the zero time and gets a negative duration,
         // which the delaying queue treats as "now".
-        return Duration::ZERO;
+        return Some(Duration::ZERO);
     };
     let nanos = (i128::from(next) - i128::from(now.secs)) * 1_000_000_000
         + NEXT_SCHEDULE_DELTA_NANOS
         - i128::from(now.nanos);
     // `time.Duration` saturates at ~292 years.
-    Duration::from_nanos(u64::try_from(nanos.clamp(0, i128::from(i64::MAX))).unwrap_or(0))
+    Some(Duration::from_nanos(
+        u64::try_from(nanos.clamp(0, i128::from(i64::MAX))).unwrap_or(0),
+    ))
 }
 
 /// `nextScheduleTime`: the schedule time the next Job is for, or `None`
@@ -292,10 +489,15 @@ fn next_schedule_time(
     schedule: &Schedule,
     local: &Location,
     events: &mut Vec<CronEvent>,
-) -> Result<Option<i64>, &'static str> {
-    let (_, most_recent, missed) = most_recent_schedule_time(cj, now, schedule, local, true)?;
+    walker: &mut Walker,
+) -> Result<Next, &'static str> {
+    let Some((_, most_recent, missed)) =
+        most_recent_schedule_time_in(cj, now, schedule, local, true, walker)?
+    else {
+        return Ok(Next::Paused);
+    };
     let Some(t) = most_recent.filter(|t| *t <= now.secs) else {
-        return Ok(None);
+        return Ok(Next::None);
     };
     if missed == Missed::Many {
         warning(
@@ -304,7 +506,25 @@ fn next_schedule_time(
             "too many missed start times. Set or decrease .spec.startingDeadlineSeconds or check clock skew".to_owned(),
         );
     }
-    Ok(Some(t))
+    Ok(Next::At(t))
+}
+
+/// [`next_schedule_time`]'s answer.
+enum Next {
+    /// No unmet schedule time.
+    None,
+    /// The schedule time the next Job is for.
+    At(i64),
+    /// The walk paused at the reconcile's budget (F-332-R6-3).
+    Paused,
+}
+
+/// `scheduledTime.Add(time.Second * time.Duration(deadline)).Before(now)`
+/// (cronjob_controllerv2.go:568-570; F-332-R6-4: Go's wrapping `Duration`).
+fn too_late(scheduled: i64, deadline: Option<i64>, now: Wall) -> bool {
+    deadline.is_some_and(|d| {
+        Wall::secs(scheduled).add_go_duration(rk_api_meta::Time::go_duration_secs(d)) < now
+    })
 }
 
 /// Broken-down UTC fields of `unix + offset`.
@@ -617,6 +837,7 @@ pub(crate) async fn sync_cron_job<J: JobControl>(
     now: Wall,
     local: &Location,
     events: &mut Vec<CronEvent>,
+    walker: &mut Walker,
 ) -> SyncOutcome {
     let mut update_status = false;
     let (ns, name) = (cj.metadata.namespace.clone(), cj.metadata.name.clone());
@@ -769,8 +990,11 @@ pub(crate) async fn sync_cron_job<J: JobControl>(
         }
     };
 
-    let scheduled = match next_schedule_time(cj, now, &schedule, local, events) {
-        Ok(t) => t,
+    let scheduled = match next_schedule_time(cj, now, &schedule, local, events, walker) {
+        // F-332-R6-3: continue the catch-up walk on an immediate requeue.
+        Ok(Next::Paused) => return SyncOutcome::requeue(update_status, Duration::ZERO),
+        Ok(Next::None) => None,
+        Ok(Next::At(t)) => Some(t),
         Err(e) => {
             warning(
                 events,
@@ -780,10 +1004,11 @@ pub(crate) async fn sync_cron_job<J: JobControl>(
             return SyncOutcome::done(update_status);
         }
     };
-    let requeue = |cj: &CronJob, update_status: bool| {
+    let mut requeue = |cj: &CronJob, update_status: bool| {
         SyncOutcome::requeue(
             update_status,
-            next_schedule_time_duration(cj, now, &schedule, local),
+            next_schedule_time_duration_in(cj, now, &schedule, local, walker)
+                .unwrap_or(Duration::ZERO),
         )
     };
     let Some(scheduled) = scheduled else {
@@ -792,12 +1017,7 @@ pub(crate) async fn sync_cron_job<J: JobControl>(
         return requeue(cj, update_status);
     };
 
-    // `scheduledTime.Add(deadline).Before(now)`.
-    let too_late = cj
-        .spec
-        .starting_deadline_seconds
-        .is_some_and(|deadline| Wall::secs(scheduled.saturating_add(deadline)) < now);
-    if too_late {
+    if too_late(scheduled, cj.spec.starting_deadline_seconds, now) {
         warning(
             events,
             "MissSchedule",
@@ -962,12 +1182,41 @@ pub struct CronJobController<C, S> {
     timer: DeadlineTimer<ObjectKey>,
     /// The controller's own time zone (Go `time.Local`).
     local: Location,
+    /// F-332-R6-3: each CronJob's most-recent-time walks ([`Walker`]),
+    /// carried from one reconcile to the next.
+    walks: Mutex<HashMap<ObjectKey, Vec<Cursor>>>,
+    /// F-332-R6-3: CronJobs whose schedule changed (`updateCronJob`): the
+    /// informer handler only marks and enqueues them; the reconcile moves
+    /// the wake-up, in walk batches, without a sync.
+    rescheduled: Arc<Mutex<HashSet<ObjectKey>>>,
 }
 
 impl<C, S> core::fmt::Debug for CronJobController<C, S> {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("CronJobController").finish_non_exhaustive()
     }
+}
+
+/// The CronJob informer handler (`addCronJob` / `updateCronJob` /
+/// `deleteCronJob`): the key to enqueue. F-332-R6-3: constant work, never a
+/// schedule walk — a schedule (or zone) change only marks the key in
+/// `rescheduled` so its reconcile moves the wake-up; any other event clears
+/// the mark (that reconcile syncs and re-arms the wake-up itself).
+fn on_cron_job_event(
+    ev: &InformerEvent<CronJobObj>,
+    rescheduled: &Mutex<HashSet<ObjectKey>>,
+) -> ObjectKey {
+    let cj = ev.object();
+    let key = ObjectKey::namespaced(&cj.metadata.namespace, &cj.metadata.name);
+    let changed = matches!(ev, InformerEvent::Modified { old, new }
+        if old.spec.schedule != new.spec.schedule || old.spec.time_zone != new.spec.time_zone);
+    let mut marked = rescheduled.lock().unwrap_or_else(PoisonError::into_inner);
+    if changed {
+        marked.insert(key.clone());
+    } else {
+        marked.remove(&key);
+    }
+    key
 }
 
 /// The CronJob a Job's controller reference resolves to
@@ -1016,6 +1265,8 @@ where
             indexed,
             timer,
             local: Location::local(),
+            walks: Mutex::new(HashMap::new()),
+            rescheduled: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -1033,40 +1284,14 @@ where
         inf: &CronJobInformers,
     ) -> Result<Arc<Controller<ObjectKey, Self>>, ControllerError> {
         let lister = self.cronjobs.clone();
-        let (timer, clock, local) = (
-            self.timer.clone(),
-            self.ctx.clock.clone(),
-            self.local.clone(),
-        );
-        let recorder_ctx = self.ctx.clone();
+        let rescheduled = Arc::clone(&self.rescheduled);
         let wake = self.timer.clone();
         let ctrl = Arc::new(Controller::new(self, config)?);
         // `updateCronJob`: a schedule change moves the wake-up to the new
-        // next schedule time; any other change syncs now.
+        // next schedule time (in the reconcile, see `rescheduled`); any
+        // other change syncs now.
         ctrl.watch_informer_many(&inf.cronjobs, move |ev: &InformerEvent<CronJobObj>| {
-            let cj = ev.object();
-            let key = ObjectKey::namespaced(&cj.metadata.namespace, &cj.metadata.name);
-            let InformerEvent::Modified { old, new } = ev else {
-                return Some(key);
-            };
-            if old.spec.schedule == new.spec.schedule && old.spec.time_zone == new.spec.time_zone {
-                return Some(key);
-            }
-            match cron::parse_standard(&format_schedule(new).0) {
-                Ok(schedule) => {
-                    let after =
-                        next_schedule_time_duration(new, Wall::of(&clock), &schedule, &local);
-                    timer.schedule_after(key, after);
-                }
-                Err(_) => recorder_ctx.emit_event(
-                    COMPONENT,
-                    object_ref(&new.0),
-                    "Warning",
-                    "UnParseableCronJobSchedule",
-                    format!("unparseable schedule for cronjob: {}", new.spec.schedule),
-                ),
-            }
-            None
+            Some(on_cron_job_event(ev, &rescheduled))
         });
         // `addJob` / `updateJob` / `deleteJob`: wake the controlling
         // CronJob (and the previous one when the controller ref changed).
@@ -1115,20 +1340,82 @@ where
             .collect()
     }
 
+    fn lock_walks(&self) -> std::sync::MutexGuard<'_, HashMap<ObjectKey, Vec<Cursor>>> {
+        self.walks.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn lock_rescheduled(&self) -> std::sync::MutexGuard<'_, HashSet<ObjectKey>> {
+        self.rescheduled
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn keep_walks(&self, key: &ObjectKey, walker: Walker) {
+        let kept = walker.into_kept();
+        if !kept.is_empty() {
+            self.lock_walks().insert(key.clone(), kept);
+        }
+    }
+
+    /// `updateCronJob` for a schedule change: the wake-up moves to the new
+    /// next schedule time and nothing else happens (no sync). A walk that
+    /// pauses keeps the mark and continues on an immediate requeue.
+    fn reschedule(&self, key: &ObjectKey, cj: &CronJobObj, walker: &mut Walker) -> ReconcileAction {
+        match cron::parse_standard(&format_schedule(cj).0) {
+            Ok(schedule) => {
+                let now = Wall::of(&self.ctx.clock);
+                match next_schedule_time_duration_in(cj, now, &schedule, &self.local, walker) {
+                    Some(after) => self.timer.schedule_after_ref(key, after),
+                    None => {
+                        self.lock_rescheduled().insert(key.clone());
+                        self.timer.schedule_after_ref(key, Duration::ZERO);
+                    }
+                }
+            }
+            Err(_) => self.ctx.emit_event(
+                COMPONENT,
+                object_ref(&cj.0),
+                "Warning",
+                "UnParseableCronJobSchedule",
+                format!("unparseable schedule for cronjob: {}", cj.spec.schedule),
+            ),
+        }
+        ReconcileAction::Done
+    }
+
     /// Upstream `sync`.
     async fn sync(&self, key: &ObjectKey) -> Result<ReconcileAction, ControllerError> {
         let Some(cached) = self.cronjobs.get(key.namespace(), key.name()) else {
             // Deleted: nothing to requeue.
             self.timer.forget(key);
+            self.lock_walks().remove(key);
+            self.lock_rescheduled().remove(key);
             return Ok(ReconcileAction::Done);
         };
+        let cursors = self.lock_walks().remove(key).unwrap_or_default();
+        let mut walker = Walker::batch(cursors);
+        if self.lock_rescheduled().remove(key) {
+            let action = self.reschedule(key, &cached, &mut walker);
+            self.keep_walks(key, walker);
+            return Ok(action);
+        }
         let jobs = self.jobs_of(&cached);
         // One copy collects every status change; it is written once.
         let mut cj = cached.0.clone();
         let mut events = Vec::new();
         let cleanup = cleanup_finished_jobs(self, &mut cj, &jobs, &mut events).await;
         let now = Wall::of(&self.ctx.clock);
-        let outcome = sync_cron_job(self, &mut cj, &jobs, now, &self.local, &mut events).await;
+        let outcome = sync_cron_job(
+            self,
+            &mut cj,
+            &jobs,
+            now,
+            &self.local,
+            &mut events,
+            &mut walker,
+        )
+        .await;
+        self.keep_walks(key, walker);
         let involved = object_ref(&cached.0);
         for e in events {
             let type_ = if e.warning { "Warning" } else { "Normal" };
