@@ -23,6 +23,13 @@
 //!      floor) never retires.
 //!      Media-only residual: header rot on that newest segment **and** damage to its first
 //!      frame is retired (see [`InteriorDamage`], remaining gaps).
+//!      **Header-block invariant** (audit R6-A1): a header is only ever written over a
+//!      durably all-zero block 0. The leftover bytes of such a slot's block 0 are durably
+//!      zeroed on the writable open, after every read-only gate and before any other write
+//!      (a cut there leaves a prefix of zeros over the same leftovers: classified the same),
+//!      and every activation re-reads block 0 and refuses to write over a non-zero one. A
+//!      header write cut after a few bytes over the leftovers could otherwise complete the
+//!      old, CRC-valid header over a cleared body.
 //! 2. Order candidates by `epoch` (strictly increasing; a duplicate is a chain break).
 //! 3. Scan each candidate from offset 4096 with a **bounded** read window (1 MiB, grown to
 //!    one frame — at most 4 MiB — only when a large-frame segment holds a longer frame; never
