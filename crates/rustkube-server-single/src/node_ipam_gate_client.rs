@@ -1,0 +1,269 @@
+//! Test-only [`RkClient`] over [`FakeApiServer`] that makes the Node IPAM
+//! races of F-326 D8/D9 deterministic: it can hold a Node LIST's answer
+//! (the snapshot is taken when the request is sent, as on a real server)
+//! until the test releases it, and it can answer a Node update with a
+//! `504` without applying it, keeping the request so the test applies it
+//! late (a write whose outcome was ambiguous and that commits afterwards).
+
+use core::future::Future;
+use std::sync::{Arc, Mutex, PoisonError};
+
+use rk_api_meta::Status;
+use rk_client_api::{
+    ClientError, CollectionRef, CreateOptions, DeleteCollectionOptions, DeleteCollectionResult,
+    DeleteOptions, DeleteResult, EncodedBody, GetOptions, ListOptions, ListResult,
+    MappedWatchStream, NamespaceScope, ObjectRef, PatchBody, PatchOptions, RawObject,
+    RequestContext, ResourceObject, RkClient, Subresource, UpdateOptions, WatchOptions,
+};
+use rk_kubelet::fake::{FakeApiServer, FakeWatch};
+use tokio::sync::Notify;
+
+/// A Node update answered `504` and not applied ([`GateClient::lose_next_update`]).
+pub(crate) struct LostWrite {
+    ctx: RequestContext,
+    target: ObjectRef,
+    body: EncodedBody,
+    opts: UpdateOptions,
+}
+
+#[derive(Default)]
+struct Gates {
+    hold_list: Option<(Arc<Notify>, Arc<Notify>)>,
+    lose_update: bool,
+    lost: Vec<LostWrite>,
+}
+
+/// See the module docs.
+#[derive(Clone)]
+pub(crate) struct GateClient {
+    inner: FakeApiServer,
+    gates: Arc<Mutex<Gates>>,
+}
+
+/// A held Node LIST ([`GateClient::hold_next_list`]).
+pub(crate) struct HeldList {
+    entered: Arc<Notify>,
+    release: Arc<Notify>,
+}
+
+impl HeldList {
+    /// Waits until the held LIST has taken its snapshot.
+    pub(crate) async fn entered(&self) {
+        self.entered.notified().await;
+    }
+
+    /// Lets the held LIST answer (with its old snapshot).
+    pub(crate) fn release(&self) {
+        self.release.notify_one();
+    }
+}
+
+impl GateClient {
+    pub(crate) fn new(inner: FakeApiServer) -> Self {
+        Self {
+            inner,
+            gates: Arc::new(Mutex::new(Gates::default())),
+        }
+    }
+
+    fn gates(&self) -> std::sync::MutexGuard<'_, Gates> {
+        self.gates.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// The next Node LIST takes its snapshot when sent, then waits for
+    /// [`HeldList::release`] before it answers.
+    pub(crate) fn hold_next_list(&self) -> HeldList {
+        let entered = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        self.gates().hold_list = Some((Arc::clone(&entered), Arc::clone(&release)));
+        HeldList { entered, release }
+    }
+
+    /// The next Node update is answered `504` and kept, not applied.
+    pub(crate) fn lose_next_update(&self) {
+        self.gates().lose_update = true;
+    }
+
+    /// Applies every lost update now (each still preconditioned on the
+    /// `resourceVersion` it carried).
+    pub(crate) async fn apply_lost(&self) -> Vec<Result<RawObject, ClientError>> {
+        let lost = core::mem::take(&mut self.gates().lost);
+        let mut out = Vec::new();
+        for w in lost {
+            out.push(self.inner.update(&w.ctx, &w.target, w.body, &w.opts).await);
+        }
+        out
+    }
+}
+
+impl RkClient for GateClient {
+    type Watch = FakeWatch;
+    type TypedWatch<T: ResourceObject> = MappedWatchStream<FakeWatch, T>;
+
+    fn get(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        opts: &GetOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        <FakeApiServer as RkClient>::get(&self.inner, ctx, target, opts)
+    }
+
+    fn list(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &ListOptions,
+    ) -> impl Future<Output = Result<ListResult<RawObject>, ClientError>> + Send {
+        let hold = if collection.gvr.resource == "nodes" {
+            self.gates().hold_list.take()
+        } else {
+            None
+        };
+        // The fake answers from the state at the time of the call.
+        let answer = <FakeApiServer as RkClient>::list(&self.inner, ctx, collection, opts);
+        async move {
+            let res = answer.await;
+            if let Some((entered, release)) = hold {
+                entered.notify_one();
+                release.notified().await;
+            }
+            res
+        }
+    }
+
+    fn create(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        body: EncodedBody,
+        opts: &CreateOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        <FakeApiServer as RkClient>::create(&self.inner, ctx, collection, body, opts)
+    }
+
+    fn update(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        body: EncodedBody,
+        opts: &UpdateOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        let lose = target.gvr.resource == "nodes" && core::mem::take(&mut self.gates().lose_update);
+        let inner = self.inner.clone();
+        let gates = Arc::clone(&self.gates);
+        let (ctx, target, opts) = (ctx.clone(), target.clone(), opts.clone());
+        async move {
+            if lose {
+                gates
+                    .lock()
+                    .unwrap_or_else(PoisonError::into_inner)
+                    .lost
+                    .push(LostWrite {
+                        ctx,
+                        target,
+                        body,
+                        opts,
+                    });
+                return Err(ClientError::from_status(Status::failure(
+                    504,
+                    "Timeout",
+                    "the write was accepted but its outcome is unknown",
+                )));
+            }
+            inner.update(&ctx, &target, body, &opts).await
+        }
+    }
+
+    fn patch(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        patch: PatchBody,
+        opts: &PatchOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        self.inner.patch(ctx, target, patch, opts)
+    }
+
+    fn delete(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        opts: &DeleteOptions,
+    ) -> impl Future<Output = Result<DeleteResult<RawObject>, ClientError>> + Send {
+        <FakeApiServer as RkClient>::delete(&self.inner, ctx, target, opts)
+    }
+
+    fn delete_collection(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &DeleteCollectionOptions,
+    ) -> impl Future<Output = Result<DeleteCollectionResult, ClientError>> + Send {
+        self.inner.delete_collection(ctx, collection, opts)
+    }
+
+    fn watch(
+        &self,
+        ctx: &RequestContext,
+        collection: &CollectionRef,
+        opts: &WatchOptions,
+    ) -> impl Future<Output = Result<Self::Watch, ClientError>> + Send {
+        self.inner.watch(ctx, collection, opts)
+    }
+
+    fn watch_typed<T: ResourceObject>(
+        &self,
+        ctx: &RequestContext,
+        namespace: NamespaceScope,
+        opts: &WatchOptions,
+    ) -> impl Future<Output = Result<Self::TypedWatch<T>, ClientError>> + Send {
+        <FakeApiServer as RkClient>::watch_typed(&self.inner, ctx, namespace, opts)
+    }
+
+    fn get_subresource(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        subresource: &Subresource,
+        opts: &GetOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        self.inner.get_subresource(ctx, target, subresource, opts)
+    }
+
+    fn update_subresource(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        subresource: &Subresource,
+        body: EncodedBody,
+        opts: &UpdateOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        self.inner
+            .update_subresource(ctx, target, subresource, body, opts)
+    }
+
+    fn patch_subresource(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        subresource: &Subresource,
+        patch: PatchBody,
+        opts: &PatchOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        self.inner
+            .patch_subresource(ctx, target, subresource, patch, opts)
+    }
+
+    fn create_subresource(
+        &self,
+        ctx: &RequestContext,
+        target: &ObjectRef,
+        subresource: &Subresource,
+        body: EncodedBody,
+        opts: &CreateOptions,
+    ) -> impl Future<Output = Result<RawObject, ClientError>> + Send {
+        self.inner
+            .create_subresource(ctx, target, subresource, body, opts)
+    }
+}
