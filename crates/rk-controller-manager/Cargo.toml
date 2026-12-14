@@ -10,6 +10,8 @@ publish.workspace = true
 # Tier 2: zero `rk-store-*` (every mutation flows through `RkClient` / `WriteSink`;
 # `cargo xtask dep-lint`), zero HTTP/TLS crates.
 [dependencies]
+# `admissionregistration.k8s.io/v1` ValidatingAdmissionPolicy status.
+rk-api-admissionregistration.workspace = true
 rk-api-apps.workspace = true
 rk-api-autoscaling.workspace = true
 # Shadow-mode RBAC preflight (`SelfSubjectAccessReview`).
