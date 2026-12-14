@@ -516,8 +516,10 @@ impl ValidateCtx<'_> {
     }
 
     fn check_number(&mut self, sn: &SchemaNode, val: ValueRef<'_>) {
-        // Upstream Kubernetes CRD admission strips numeric formats (`int32`, `int64`,
-        // `float`, `double`) — only explicit `minimum`/`maximum`/`multipleOf` bounds apply.
+        // Only explicit `minimum`/`maximum`/`multipleOf` bounds apply here.
+        // Upstream also range-checks the `int32` and `float` formats a numeric
+        // node keeps (kube-openapi `validate/validator.go:76-88,150-151`); that
+        // is a known, separately tracked parity gap (F-333 audit2 R2-07).
         let Some(idx) = sn.numeric_idx else {
             return;
         };
