@@ -96,6 +96,25 @@ until_true 180 k3 get serviceaccount default -n default || die "default SA"
 log "[1b] workloads on every node (namespace rkha)"
 k3 create namespace rkha >/dev/null
 k3 create secret generic rkha-secret -n rkha --from-literal=k=v >/dev/null
+# a user CRD + CR (the homelab runs operators): F-329 import must keep every CRD and its objects
+k3 apply -f - >/dev/null <<'EOF'
+apiVersion: apiextensions.k8s.io/v1
+kind: CustomResourceDefinition
+metadata: {name: widgets.rkha.example.com}
+spec:
+  group: rkha.example.com
+  scope: Namespaced
+  names: {plural: widgets, singular: widget, kind: Widget}
+  versions: [{name: v1, served: true, storage: true, schema: {openAPIV3Schema: {type: object, x-kubernetes-preserve-unknown-fields: true}}}]
+EOF
+crd_est() { [ "$(k3 get crd widgets.rkha.example.com -o 'jsonpath={.status.conditions[?(@.type=="Established")].status}' 2>/dev/null)" = True ]; }
+until_true 60 crd_est || true
+until_true 60 k3 apply -f - <<'EOF' >/dev/null 2>&1 || true
+apiVersion: rkha.example.com/v1
+kind: Widget
+metadata: {name: w1, namespace: rkha}
+spec: {size: 3}
+EOF
 for i in 1 2 3; do m=rkn$i; P=rkha-$i-$(head -c 6 /dev/urandom | od -An -tx1 | tr -d ' \n'); echo "$m $P" >>"$W/proofs"
   k3 apply -f - >/dev/null <<EOF
 apiVersion: v1
@@ -166,6 +185,7 @@ for i in 1 2 3; do until_true 120 dns_ok_since "$K3S_KC" dns-$i 0 || die "K3s DN
 k3 get nodes -o jsonpath='{range .items[*]}{.metadata.name} {.spec.podCIDR}{"\n"}{end}' | sort >"$O/podcidr.k3s"
 k3 get pods -n rkha -o jsonpath='{range .items[*]}{.metadata.name} {.metadata.uid} {.spec.nodeName}{"\n"}{end}' | sort >"$O/pods.k3s"
 k3 get secrets -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata.name}{"\n"}{end}' | sort >"$O/secrets.k3s"
+k3 get crd -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | sort >"$O/crds.k3s"
 k3 create configmap pre-cutover-cm -n rkha --from-literal=origin=k3s >/dev/null
 log "[1b] K3s: $(wc -l <"$O/pods.k3s") rkha pods, podCIDRs $(tr '\n' ' ' <"$O/podcidr.k3s"), $(wc -l <"$O/secrets.k3s") Secrets"
 
@@ -254,6 +274,15 @@ rk get secrets -A -o jsonpath='{range .items[*]}{.metadata.namespace}/{.metadata
 read -r srej sskip < <(head -1 "$O/import-secrets.txt")
 if [ "$srej" = 0 ] && cmp -s "$O/secrets.k3s" "$O/secrets.rk"; then case_line ha_secrets_equal PASS "$(wc -l <"$O/secrets.k3s") Secrets on K3s = on RustKube after import; 0 rejected, $sskip skipped"
 else case_line ha_secrets_equal FAIL "K3s $(wc -l <"$O/secrets.k3s") vs RK $(wc -l <"$O/secrets.rk"); rejected $srej skipped $sskip; diff: $(diff "$O/secrets.k3s" "$O/secrets.rk" | grep '^[<>]' | head -8 | tr '\n' ' ')"; fi
+rk get crd -o jsonpath='{range .items[*]}{.metadata.name}{"\n"}{end}' | sort >"$O/crds.rk"
+crej=$(python3 -I -c 'import json,sys
+t = open(sys.argv[1]).read().strip()
+try: d = json.loads(t.splitlines()[-1])
+except (ValueError, IndexError): print("?"); sys.exit()
+print(sum(1 for r in d.get("rejects", []) if "/customresourcedefinitions/" in r.get("key", "")))' "$O/import.json")
+wcr=$(rk get widgets.rkha.example.com w1 -n rkha -o 'jsonpath={.spec.size}' 2>/dev/null)
+if [ "$crej" = 0 ] && cmp -s "$O/crds.k3s" "$O/crds.rk" && [ "$wcr" = 3 ]; then case_line ha_crds_equal PASS "$(wc -l <"$O/crds.k3s") CRDs on K3s = on RustKube, 0 rejected; user CR widgets/w1 kept (spec.size=3)"
+else case_line ha_crds_equal FAIL "K3s $(wc -l <"$O/crds.k3s") CRDs vs RK $(wc -l <"$O/crds.rk"); import rejected $crej CRDs; widgets/w1 spec.size='$wcr'; missing: $(comm -23 "$O/crds.k3s" "$O/crds.rk" | head -8 | tr '\n' ' ')"; fi
 
 mint_node_cert() { # <node>: admin CSR (kube-apiserver-client-kubelet) + approve -> <agent data>/pki/kubelet-client-current.pem
   local m=$1 d; d=$(mktemp -d "$W/mint.XXXXXX")
