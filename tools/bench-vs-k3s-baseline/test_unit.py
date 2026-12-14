@@ -134,6 +134,12 @@ def node_report(target: str, hostname: str, *, cp_pss: int, rt_pss: int, shim_co
                          else "rk_store_request_duration_seconds",
                          "p50_ms": etcd[0], "p95_ms": etcd[1], "p99_ms": etcd[2], "count": 5000,
                          "rate_per_sec": 10.0, "wal_fsync": None},
+                "etcd_mutations": {"available": True, "reason": None, "window": "delta",
+                                   "metric_name": "etcd_request_duration_seconds",
+                                   "ops_included": ["create", "update", "delete", "txn"],
+                                   "ops_seen": {"create": 2000, "update": 3000},
+                                   "p50_ms": etcd[0], "p95_ms": etcd[1], "p99_ms": etcd[2], "count": 5000,
+                                   "rate_per_sec": 10.0},
                 "synthetic_probe": {"available": False, "reason": "no --probe-url configured", "url": None,
                                     "p50_ms": None, "p95_ms": None, "p99_ms": None, "samples": 0, "errors": 0},
             },
@@ -435,7 +441,12 @@ def scenarios() -> List[Tuple[str, Callable[[Any], Dict[str, Any]], str, Optiona
         ("regression_within_threshold", lambda m: c(m, k3s_cluster(), _cand_nodes_with(
             ("latency", "api", "reads", "p99_ms"), 66.0)), "PASS", ("api_read_p99_ms", "PASS")),
         ("advisory_missing_ok", lambda m: c(m, k3s_cluster(), set_path(rk_cluster(), (
-            "summary", "latency", "etcd", "p99_ms"), None)), "PASS", ("etcd_p99_ms", "SKIP")),
+            "summary", "latency", "etcd_mutations", "p99_ms"), None)), "PASS", ("etcd_p99_ms", "SKIP")),
+        # The all-operation latency.etcd is NOT compared (it mixes K3s reads with RustKube commits).
+        ("etcd_all_ops_not_compared", lambda m: c(m, k3s_cluster(), _cand_nodes_with(
+            ("latency", "etcd", "p99_ms"), 9000.0)), "PASS", ("etcd_p99_ms", "PASS")),
+        ("etcd_mutation_regression_fails", lambda m: c(m, k3s_cluster(), _cand_nodes_with(
+            ("latency", "etcd_mutations", "p99_ms"), 9000.0)), "FAIL", ("etcd_p99_ms", "FAIL")),
         ("advisory_nan_fails", lambda m: c(m, k3s_cluster(), _cand_with(
             ("cpu_and_scheduling", "wakeups_per_sec"), float("nan"))), "FAIL", ("wakeups_per_sec", "FAIL")),
         ("advisory_regression_fails", lambda m: c(m, k3s_cluster(), _cand_with(
@@ -2107,7 +2118,8 @@ class HarnessSchemaContractTests(unittest.TestCase):
             ("memory_process", "by_role", "control_plane", "pss_bytes"),
             ("latency", "api", "all", "p50_ms"), ("latency", "api", "all", "p95_ms"),
             ("latency", "api", "all", "p99_ms"), ("latency", "api", "writes", "p95_ms"),
-            ("latency", "etcd", "p50_ms"), ("latency", "etcd", "p95_ms"), ("latency", "etcd", "p99_ms"),
+            ("latency", "etcd_mutations", "p50_ms"), ("latency", "etcd_mutations", "p95_ms"),
+            ("latency", "etcd_mutations", "p99_ms"),
             ("cpu_and_scheduling", "idle_cpu_percent_of_one_core"), ("cpu_and_scheduling", "wakeups_per_sec"),
             ("alloc_churn", "alloc_bytes_per_sec"),
         }
