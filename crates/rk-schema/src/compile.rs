@@ -291,7 +291,13 @@ pub enum SchemaAdmission {
     /// release reads differently (an integer above `i64::MAX`, now the
     /// `float64` upstream decodes, F-320 audit2 R4-1) never withdraws a
     /// served CRD. A custom resource that gets such a default is then
-    /// refused by value validation, as upstream refuses it.
+    /// refused by value validation, as upstream refuses it. `format` checks
+    /// on defaults follow the same rule (F-333 audit2 A2-01): a `hostname`
+    /// default `"a b"` that rc16 admitted (it ignored that format) keeps its
+    /// CRD served. Rollback caveat: an `ipv4` default `"01.02.03.004"` (Go's
+    /// sloppy parser allows leading zeros) is admitted here but fails rc16's
+    /// load-time default check, so rc16 would stop serving that CRD; fix such
+    /// defaults before a downgrade.
     Stored,
 }
 
