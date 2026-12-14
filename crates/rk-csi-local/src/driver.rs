@@ -37,8 +37,8 @@ use crate::error;
 use crate::local_path::LocalPathDir;
 use crate::publish::PublishMode;
 use crate::state::{
-    ConflictRecord, Origin, Phase, PublicationRecord, RetainedRecord, SnapshotRecord, StateStore,
-    VolumeRecord,
+    ConflictRecord, Origin, Phase, PublicationKind, PublicationRecord, RetainedRecord,
+    SnapshotRecord, StateStore, VolumeRecord,
 };
 use crate::storage::{BackendKind, BackendSelection, QuotaMode, Storage};
 
@@ -1510,6 +1510,31 @@ impl LocalDriver {
     #[must_use]
     pub fn publication_records(&self) -> Vec<PublicationRecord> {
         self.inner.tables().publications.values().cloned().collect()
+    }
+
+    /// The source of this driver's recorded symlink publication of
+    /// `volume_id` at `target` (`target` as requested, or with its parent
+    /// canonicalized the way the record stores it), `None` for a bind
+    /// publication or none at all. The kubelet captures a symlink target as
+    /// the publication only when its text is this source (rc17 audit2
+    /// RC16FC-05-J-capture).
+    #[must_use]
+    pub fn symlink_publication_source(&self, volume_id: &str, target: &Path) -> Option<PathBuf> {
+        let canonical = target.parent().and_then(|parent| {
+            let name = target.file_name()?;
+            std::fs::canonicalize(parent).ok().map(|p| p.join(name))
+        });
+        let tables = self.inner.tables();
+        tables
+            .publications
+            .values()
+            .find(|p| {
+                p.volume_id == volume_id
+                    && p.kind == PublicationKind::Publish
+                    && p.symlink
+                    && (p.target == target || canonical.as_deref() == Some(p.target.as_path()))
+            })
+            .map(|p| p.source.clone())
     }
 
     /// Adopts an existing `rancher.io/local-path` directory (or any
