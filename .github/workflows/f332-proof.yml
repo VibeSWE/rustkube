@@ -1,6 +1,7 @@
 # f332-proof: release-binary negative/positive pair for F-332 (huge user-controlled seconds overflowing an Instant kill
 # the server). Landing evidence only: never qualifying, never recorded against an RC manifest.
-# NEG builds the rc16 commit and must reproduce its manifest sha256; POS builds the fix on the MQ integration head.
+# NEG builds the previous fix round, POS the fix head; a third build reproduces the rc16 manifest sha256 and writes the
+# legacy pending deletions that both sides replay (f332_r6_rc16_*).
 # Cases + pair verdict: .github/f332-proof/proof.sh (kind v1.37.3 leg = upstream oracle, reported only); the verdict job prints PROVEN when POS PASS and NEG FAIL.
 name: f332-proof
 on:
@@ -16,7 +17,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        side: [neg, pos, r4]
+        side: [neg, pos, rc16]
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     steps:
@@ -67,9 +68,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        side: [neg, pos, r4]
+        side: [neg, pos]
     runs-on: ubuntu-24.04
-    timeout-minutes: 60
+    timeout-minutes: 75
     steps:
       - uses: actions/checkout@v4
         with:
@@ -78,16 +79,23 @@ jobs:
         with:
           name: rk-f332-${{ matrix.side }}
           path: dl
+      - uses: actions/download-artifact@v4
+        with:
+          name: rk-f332-rc16
+          path: dl16
       - name: Stage bytes + multicall aliases
         run: |
           set -euo pipefail
           (cd dl && sha256sum -c SHA256SUMS)
           sudo install -d -m 0755 /opt/rkf332/bin; sudo install -m 0755 dl/rustkube /opt/rkf332/bin/
           for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do sudo ln -sfn rustkube /opt/rkf332/bin/$a; done
+          (cd dl16 && sha256sum -c SHA256SUMS)
+          sudo install -d -m 0755 /opt/rkf332/rc16; sudo install -m 0755 dl16/rustkube /opt/rkf332/rc16/
+          for a in rustkube-server-single rustkube-anchor rustkube-rt rustkube-launch; do sudo ln -sfn rustkube /opt/rkf332/rc16/$a; done
       - name: Admission proof (root)
         run: |
           set +e -uo pipefail
-          sudo bash wf/.github/f332-proof/proof.sh /opt/rkf332/bin ${{ matrix.side }} "$PWD/out"
+          sudo bash wf/.github/f332-proof/proof.sh /opt/rkf332/bin ${{ matrix.side }} "$PWD/out" /opt/rkf332/rc16
           rc=$?; sudo chown -R "$(id -u)" out 2>/dev/null
           { echo "### ${{ matrix.side }} rc=$rc"; cat out/cases.txt 2>/dev/null; } >> "$GITHUB_STEP_SUMMARY"
           exit $rc
@@ -130,68 +138,80 @@ jobs:
       - name: Pair verdict
         run: |
           set -uo pipefail
-          python3 -I - res/f332-proof-neg/cases.txt res/f332-proof-pos/cases.txt res/f332-proof-neg/fields.jsonl res/f332-proof-pos/fields.jsonl res/f332-proof-kind/fields.jsonl res/f332-proof-r4/cases.txt res/f332-proof-kind/cases.txt <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
-          import sys
-          def load(p):
-              d = {}
+          python3 -I - res/f332-proof-neg res/f332-proof-pos res/f332-proof-kind <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          import json, re, sys
+          D = dict(zip(("neg", "pos", "kind"), sys.argv[1:4]))
+          def load(side):
+              d, t = {}, {}
               try:
-                  for l in open(p):
+                  for l in open(D[side] + "/cases.txt"):
                       f = l.split(None, 3)
                       if len(f) >= 3 and f[0] == "CASE":
                           d[f[1]] = f[2]
+                          m = re.match(r"(\[[^\]]+\])", f[3] if len(f) > 3 else "")
+                          if m:
+                              t[f[1]] = m.group(1)
               except OSError:
                   pass
-              return d
-          neg, pos = load(sys.argv[1]), load(sys.argv[2])
-          import json
-          def fields(p):
+              return d, t
+          def fields(side):
               d = {}
               try:
-                  for l in open(p):
+                  for l in open(D[side] + "/fields.jsonl"):
                       if l.strip():
                           r = json.loads(l); d[(r.get("case"), r.get("step"))] = r
               except (OSError, ValueError):
                   pass
               return d
-          fn, fp, fk = fields(sys.argv[3]), fields(sys.argv[4]), fields(sys.argv[5])
+          (neg, tn), (pos, tp), (kd, tk) = load("neg"), load("pos"), load("kind")
+          tags = {**tn, **tp}
+          F = {s: fields(s) for s in ("neg", "pos", "kind")}
+          shp = lambda v: re.sub(r"[0-9]", "9", v) if isinstance(v, str) else v
           detail = []
           def cmp(side, case):
+              fk, fs = F["kind"], F[side]
               ks = sorted(k for k in fk if k[0] == case)
               if not ks:
                   detail.append(f"{side} {case}: no kind oracle fields"); return "FAIL"
+              s1 = min(ks)[1]
               bad = []
               for k in ks:
-                  o, s = fk[k], side_f[side].get(k)
+                  o, s = fk[k], fs.get(k)
                   if s is None or "error" in s or "error" in o:
                       bad.append(f"{k[1]}: missing/unreadable (side {s}, kind {o})"); continue
-                  ok = s.get("gone") == o.get("gone") and s.get("dgps") == o.get("dgps")
-                  # r4 (exact Go wrapping, no year-9999 clamp): the deletionTimestamp string must have kind's exact byte
-                  # shape (digits masked: same layout, fraction and zone suffix); absolute values differ between
-                  # clusters, so the instant itself is compared relative to the DELETE's client time (rel, +-2 s)
-                  import re
-                  shp = lambda v: re.sub(r"[0-9]", "9", v) if isinstance(v, str) else v
-                  ok = ok and shp(s.get("dts")) == shp(o.get("dts"))
+                  # gone + deletionGracePeriodSeconds exact; deletionTimestamp: kind's byte shape (digits masked) and the
+                  # instant relative to the first DELETE's client time within 2 s (clusters differ in absolute time)
+                  ok = s.get("gone") == o.get("gone") and s.get("dgps") == o.get("dgps") and shp(s.get("dts")) == shp(o.get("dts"))
                   if o.get("rel") is None or s.get("rel") is None: ok = ok and o.get("rel") is None and s.get("rel") is None
                   else: ok = ok and abs(s["rel"] - o["rel"]) <= 2.0
+                  ex = ""
+                  if "_exact" in k[1]:
+                      # cluster-independent: whole seconds between this step's stored deadline and the first step's
+                      sa, oa, sb, ob = s.get("abs"), o.get("abs"), fs.get((case, s1), {}).get("abs"), fk.get((case, s1), {}).get("abs")
+                      dd = (None if sa is None or sb is None else sa - sb, None if oa is None or ob is None else oa - ob)
+                      ok = ok and dd[0] is not None and dd[0] == dd[1]; ex = f" exact-delta side={dd[0]} kind={dd[1]}"
                   if not ok:
-                      bad.append(f"{k[1]}: side gone={s.get('gone')} dgps={s.get('dgps')} rel={s.get('rel')} dts={s.get('dts')} vs kind gone={o.get('gone')} dgps={o.get('dgps')} rel={o.get('rel')} dts={o.get('dts')}")
+                      bad.append(f"{k[1]}: side gone={s.get('gone')} dgps={s.get('dgps')} rel={s.get('rel')} dts={s.get('dts')} vs kind gone={o.get('gone')} dgps={o.get('dgps')} rel={o.get('rel')} dts={o.get('dts')}{ex}")
               detail.append(f"{side} {case}: " + ("equal to kind on %d steps" % len(ks) if not bad else "; ".join(bad)))
               return "PASS" if not bad else "FAIL"
-          side_f = {"neg": fn, "pos": fp}
-          for case in ("a", "b"):
-              neg[f"f332_{case}_api_fields"] = cmp("neg", case)
-              pos[f"f332_{case}_api_fields"] = cmp("pos", case)
-          print("| case | neg (rc16) | pos (fix) | pair |\n|---|---|---|---|")
+          FT = {"a": "[parity]", "b": "[parity]", "fr": "[F-332-R5-1]", "mn": "[F-332-R5-1]"}
+          for case, tag in FT.items():
+              cid = f"f332_{case}_api_fields"
+              neg[cid], pos[cid], tags[cid] = cmp("neg", case), cmp("pos", case), tag
+          # R5-2 (Lord_Howe walk): each side's case is PASS when its Job is the zoneinfo-computed most recent slot; it only
+          # counts when kind (upstream) agrees with that reference on its own run
+          oracle_need = {c for c in set(neg) | set(pos) if c.startswith("f332_r6_lordhowe_")}
+          print("| case | tag | neg (prev round) | pos (fix) | kind | pair |\n|---|---|---|---|---|---|")
           bad = 0
           for c in sorted(set(neg) | set(pos)):
-              n, p = neg.get(c, "-"), pos.get(c, "-")
+              n, p, kk = neg.get(c, "-"), pos.get(c, "-"), kd.get(c, "-")
               info = "INFO" in (n, p) or c.endswith("_info")
-              v = "info (not counted)" if info else ("PROVEN" if (p == "PASS" and n == "FAIL") else ("NOT DISCRIMINATING" if p == "PASS" else "POS FAIL"))
-              bad += (not info) and p != "PASS"
-              print(f"| {c} | {n} | {p} | {v} |")
-          r4, kd = load(sys.argv[6]), load(sys.argv[7])
-          c5 = "f332_r5_cronjob_suspended_months_resumed_creates_job"
-          print(f"\nextra NEG leg r4 dbcbc9803 (not counted): {c5}: {r4.get(c5, '-')} (want FAIL), kind {kd.get(c5, '-')}, rc16 {neg.get(c5, '-')}, pos {pos.get(c5, '-')}")
+              if info: v = "info (not counted)"
+              elif c in oracle_need and kk != "PASS": v = "ORACLE MISMATCH (kind disagrees with the reference)"; bad += 1
+              else:
+                  v = "PROVEN" if (p == "PASS" and n == "FAIL") else ("NOT DISCRIMINATING" if p == "PASS" else "POS FAIL")
+                  bad += p != "PASS"
+              print(f"| {c} | {'' if info else tags.get(c, '[parity]')} | {n} | {p} | {kk} | {v} |")
           print()
           for l in detail:
               print("- " + l)

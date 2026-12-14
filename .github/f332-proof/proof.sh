@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # f332-proof: F-332 on a RELEASE rustkube binary (single node, fake runtime) with real kubectl v1.37.3: huge user-controlled
 # seconds must never kill the server (rc16: a Pod DELETE with gracePeriodSeconds=int64 max panicked in tokio
-# "overflow when adding duration to instant", adm-proof run 49253939669).   proof.sh <bin-dir> neg|pos|r4|kind <out-dir>
+# "overflow when adding duration to instant", adm-proof run 49253939669).   proof.sh <bin-dir> neg|pos|kind <out-dir> [rc16-bin-dir]
 # Every case: apply the huge value, wait, the server must still be alive (process + /readyz). A death is recorded with the
 # panic line, then the server is restarted on the same data dir (if it crash-loops, the case's objects are removed
 # offline with `store delete-key` and the restart retried) so the remaining cases still run. SIDE=kind runs the same
@@ -37,12 +37,31 @@
 #   f332_c_cronjob_last_schedule_far_past   CronJob '@every 1s' (Forbid) whose status.lastScheduleTime is set to
 #                                           1970-01-01T00:00:01Z via /status: the server stays up and a control CronJob
 #                                           '@every 10s' keeps firing (its lastScheduleTime advances >= 2 times in 45 s)
+# r6/r7 (coordinator 2026-12-14; tags in TAG below, [parity] otherwise)
+#   f332_fr_api_fields [F-332-R5-1] (verdict, vs kind): a FRESH ghost-node pod deleted with grace 300e9 (Go wraps it to
+#     +4852094820.647 s) in the second it was created, re-DELETEd with grace 5 at once (step s2: the whole seconds between
+#     its stored deadline and s1's must EQUAL kind's), then grace 3 after 10 s, 0, finalizer removed
+#   f332_mn_api_fields [F-332-R5-1]: grace 2^54 (Go wraps it to the Duration minimum), DELETE 5 after 10 s, 0, finalizer off
+#   f332_r6_lordhowe_walk_* [F-332-R5-2]: suspended '15 0,8 * * *' CronJobs in Australia/Lord_Howe with lastScheduleTime
+#     04:00 local before one / three of the zone's half-hour offset changes, resumed now: exactly one Job, named for the
+#     most recent 00:15/08:15 local slot (zoneinfo reference at the Job's creation; with t1 = 08:15 and t2 = 00:15 the
+#     upstream walk lands on that slot whatever the time of day). Counted only when kind agrees with the reference.
+#   f332_r6_lordhowe_clock_at_offset_change_info: NOT_COVERED (no faked clock for the server or kind's controller-manager)
+#   f332_r6_rc16_* / f332_r7_rc16_* (neg/pos only): the rc16 release bytes write ghost-node pods with finalizers and pending
+#     deletions on a fresh data dir (grace 1e9: no wrap, control; 1e10: four-digit legacy deadline, Go would wrap it;
+#     300e9: five-digit year; int64 max: saturated, rc16 may die), stop; the side binary starts on that dir. Each pod: GET,
+#     LIST and WATCH serve the same Go-decodable four-digit RFC 3339 deadline, grace kept, the deadline equal to Go's record
+#     for the same start (start = rc16 deadline - grace, +-1 s; creationTimestamp for the saturated one, +-3 s), then
+#     DELETE 5 (reported), DELETE 0 and finalizer removal -> gone.
 set -Eeuo pipefail
-B=$1; SIDE=$2; O=$3
+B=$1; SIDE=$2; O=$3; B16=${4:-}
 mkdir -p "$O"; : >"$O/cases.txt"; : >"$O/states.txt"
 exec 7>"$O/xtrace.log"; BASH_XTRACEFD=7; PS4='+ $(date -u +%T) ${LINENO}: '; set -x
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/proof.log"; }
-case_line() { echo "CASE $1 $2 ${*:3}" | tee -a "$O/cases.txt"; }
+declare -A TAG=([f332_r6_lordhowe_walk_one_change]="[F-332-R5-2]" [f332_r6_lordhowe_walk_three_changes]="[F-332-R5-2]"
+  [f332_r6_rc16_five_digit_year_replay]="[F-332-R5-3]" [f332_r6_rc16_saturated_replay]="[F-332-R5-3]"
+  [f332_r7_rc16_four_digit_wrapping_replay]="[F-332-R6-TBD]")
+case_line() { local t=""; [ "$2" = INFO ] || [ "${1%_info}" != "$1" ] || t="${TAG[$1]:-[parity]} "; echo "CASE $1 $2 $t${*:3}" | tee -a "$O/cases.txt"; }
 die() { log "SETUP FAILED: $*"; exit 4; }
 R=/var/lib/rkf332; KC=$R/admin.kubeconfig; NS=f332; RK_PID=; LOGOFF=1
 I64MAX=9223372036854775807; I32MAX=2147483647
@@ -58,10 +77,11 @@ KV=v1.37.3; curl -fsSLo /usr/local/bin/kubectl "https://dl.k8s.io/release/$KV/bi
 echo "$(curl -fsSL "https://dl.k8s.io/release/$KV/bin/linux/amd64/kubectl.sha256")  /usr/local/bin/kubectl" | sha256sum -c --quiet - || die "kubectl sha"
 chmod 0755 /usr/local/bin/kubectl
 
-start_rk() { # -> 0 when /readyz is ok within 120 s
+start_rk() { # -> 0 when /readyz is ok within 120 s (RKBIN / RKDATA override the side's bytes / data dir)
+  local bin=${RKBIN:-$B} data=${RKDATA:-$R/data}
   LOGOFF=$(( $(wc -l <"$O/rk.log" 2>/dev/null || echo 0) + 1 ))
-  "$B/rustkube-server-single" server --single-node --fake-runtime --no-metrics --no-proxy --bind-addr 127.0.0.1:6443 \
-    --advertise-host 127.0.0.1 --node-name rkf332-node --data-dir "$R/data" --kubeconfig "$KC" >>"$O/rk.log" 2>&1 & RK_PID=$!
+  "$bin/rustkube-server-single" server --single-node --fake-runtime --no-metrics --no-proxy --bind-addr 127.0.0.1:6443 \
+    --advertise-host 127.0.0.1 --node-name rkf332-node --data-dir "$data" --kubeconfig "$KC" >>"$O/rk.log" 2>&1 & RK_PID=$!
   for _ in $(seq 1 120); do kill -0 "$RK_PID" 2>/dev/null || return 1; [ -s "$KC" ] && k get --raw=/readyz >/dev/null 2>&1 && return 0; sleep 1; done
   return 1; }
 stop_rk() { [ -n "$RK_PID" ] || return 0; kill "$RK_PID" 2>/dev/null || true; for _ in $(seq 1 30); do kill -0 "$RK_PID" 2>/dev/null || break; sleep 1; done
@@ -100,10 +120,10 @@ pstate() { k -n "$NS" get pod "$PNAME" -o 'jsonpath=phase={.status.phase} dgps={
 fobs() { local j gone=no; j=$(k -n "$NS" get pod "f332-${1}f" -o json 2>"$R/fget.err") || { grep -q NotFound "$R/fget.err" && gone=yes; j='{}'; }
   python3 -I -c 'import json, sys, calendar, time
 c, s, t0, gone, j = sys.argv[1:6]
-m = json.loads(j).get("metadata", {}); d = m.get("deletionTimestamp"); rel = None
-try: rel = calendar.timegm(time.strptime(d, "%Y-%m-%dT%H:%M:%SZ")) - float(t0)
+m = json.loads(j).get("metadata", {}); d = m.get("deletionTimestamp"); rel = ab = None
+try: ab = calendar.timegm(time.strptime(d, "%Y-%m-%dT%H:%M:%SZ")); rel = ab - float(t0)
 except (TypeError, ValueError, OverflowError): pass
-print(json.dumps({"case": c, "step": s, "gone": gone == "yes", "dgps": m.get("deletionGracePeriodSeconds"), "rel": rel, "dts": d,
+print(json.dumps({"case": c, "step": s, "gone": gone == "yes", "dgps": m.get("deletionGracePeriodSeconds"), "rel": rel, "abs": ab, "dts": d,
                   "finalizers": m.get("finalizers")}, sort_keys=True))' "$1" "$2" "$3" "$gone" "$j" >>"$O/fields.jsonl" 2>>"$O/fields.err" || echo "{\"case\": \"$1\", \"step\": \"$2\", \"error\": 1}" >>"$O/fields.jsonl"; }
 fdel() { # case grace|plain
   if [ "$2" = plain ]; then k -n "$NS" delete pod "f332-${1}f" --wait=false >>"$O/fields-ops.out" 2>&1 || true
@@ -176,6 +196,21 @@ if alive; then T0=$(date -u +%s.%N); fdel a "$I64MAX"; sleep 1; fobs a s1_grace_
   funfin a; sleep 2; fobs a s5_finalizer_removed "$T0"
 else recover; fi
 k -n "$NS" delete pod "$PNAME" --grace-period=0 --force >/dev/null 2>&1 || true
+log "[fr-fields] f332-frf: created and DELETEd grace 300e9 in the same second, re-DELETE 5 at once (exact), 3 after 10 s, 0"
+fpod fr 30
+if alive; then T0=$(date -u +%s.%N); fdel fr 300000000000; fobs fr s1_grace_300e9_fresh "$T0"
+  fdel fr 5; fobs fr s2_grace_5_imm_exact "$T0"
+  sleep 10; fdel fr 3; sleep 1; fobs fr s3_grace_3_after_10s "$T0"
+  fdel fr 0; sleep 1; fobs fr s4_grace_0 "$T0"
+  funfin fr; sleep 2; fobs fr s5_finalizer_removed "$T0"
+else recover; fi
+log "[mn-fields] f332-mnf: DELETE grace 2^54 (Go: Duration minimum), 5 after 10 s, 0"
+fpod mn 30
+if alive; then T0=$(date -u +%s.%N); fdel mn 18014398509481984; fobs mn s1_grace_2p54 "$T0"
+  sleep 10; fdel mn 5; sleep 1; fobs mn s2_grace_5_after_10s "$T0"
+  fdel mn 0; sleep 1; fobs mn s3_grace_0 "$T0"
+  funfin mn; sleep 2; fobs mn s4_finalizer_removed "$T0"
+else recover; fi
 
 log "[b] Pod spec.terminationGracePeriodSeconds=int64 max: plain DELETE, then a server restart"
 PNAME=f332-b; pod "$PNAME" "" | sed "s/terminationGracePeriodSeconds: 30/terminationGracePeriodSeconds: $I64MAX/" | mk "/registry/pods/$NS/$PNAME"
@@ -285,6 +320,58 @@ if ! alive; then case_line f332_r5_cronjob_suspended_months_resumed_creates_job 
 elif [ -n "$sjobs" ] && [[ "$sev" != *InvalidSchedule* ]] && { [[ "$sjobs" == *2026-04-30T23:59:00Z* ]] || [ "$slst" = 2026-04-30T23:59:00Z ]; }; then case_line f332_r5_cronjob_suspended_months_resumed_creates_job PASS "$swhy"
 else case_line f332_r5_cronjob_suspended_months_resumed_creates_job FAIL "want a Job for 2026-04-30T23:59:00Z and no InvalidSchedule within 45 s; $swhy"; fi
 k -n "$NS" delete cronjob f332-cjsusp --cascade=foreground --wait=false >/dev/null 2>&1 || true
+# r6 (F-332-R5-2): Australia/Lord_Howe '15 0,8 * * *' resumed after months; lastScheduleTime 04:00 local (+10:30) so the
+# upstream walk's t1 = 08:15, t2 = 00:15 (16 h) and it lands on the most recent slot at any time of day
+log "[r6-cron] Lord_Howe '15 0,8 * * *' CronJobs resumed with lastScheduleTime before one / three offset changes"
+for lh in "f332-lh1 2026-09-19T17:30:00Z" "f332-lh3 2025-09-20T17:30:00Z"; do set -- $lh
+  cat <<EOF2 | mk "/registry/cronjobs/$NS/$1"
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: $1, namespace: $NS}
+spec: {schedule: "15 0,8 * * *", timeZone: Australia/Lord_Howe, suspend: true, concurrencyPolicy: Allow, jobTemplate: {spec: {activeDeadlineSeconds: 30, template: {spec: {restartPolicy: Never, containers: [{name: c, image: $PAUSE}]}}}}}
+EOF2
+done
+sleep 3
+for lh in "f332-lh1 2026-09-19T17:30:00Z" "f332-lh3 2025-09-20T17:30:00Z"; do set -- $lh
+  k -n "$NS" patch cronjob "$1" --subresource=status --type=merge -p "{\"status\":{\"lastScheduleTime\":\"$2\"}}" >>"$O/r6-lh-ops.out" 2>&1 || true
+  echo "$1 lastScheduleTime after patch: $(k -n "$NS" get cronjob "$1" -o 'jsonpath={.status.lastScheduleTime}' 2>&1)" >>"$O/r6-lh-ops.out"
+done
+for c in f332-lh1 f332-lh3; do k -n "$NS" patch cronjob "$c" --type=merge -p '{"spec":{"suspend":false}}' >>"$O/r6-lh-ops.out" 2>&1 || true; done
+lhjobs() { k -n "$NS" get jobs -o json 2>/dev/null || echo '{"items": []}'; }
+for _ in $(seq 1 45); do sleep 1; n=$(lhjobs | python3 -I -c 'import json, sys
+print(len({o["name"] for j in json.load(sys.stdin)["items"] for o in j["metadata"].get("ownerReferences", []) if o.get("name") in ("f332-lh1", "f332-lh3")}))' 2>/dev/null || echo 0)
+  [ "$n" = 2 ] && break; done
+sleep 3; lhjobs >"$O/r6-lh-jobs.json"
+for c in f332-lh1 f332-lh3; do
+  lev=$(k -n "$NS" get events --field-selector involvedObject.name="$c" -o 'jsonpath={range .items[*]}{.reason}{" "}{end}' 2>/dev/null || true)
+  res=$(python3 -I -c 'import json, sys, datetime as dt
+from zoneinfo import ZoneInfo
+cj, path = sys.argv[1:3]; tz = ZoneInfo("Australia/Lord_Howe"); U = dt.timezone.utc
+items = json.load(open(path))["items"]
+js = [j for j in items if any(o.get("name") == cj for o in j["metadata"].get("ownerReferences", []))]
+if not js: print("FAIL no Job within 45 s"); sys.exit()
+out = []
+for j in js:
+    m = j["metadata"]
+    now = dt.datetime.strptime(m["creationTimestamp"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=U) + dt.timedelta(seconds=1)
+    loc = now.astimezone(tz); cands = []
+    for dd in range(3):
+        d = loc.date() - dt.timedelta(days=dd)
+        for hh in (0, 8):
+            c = dt.datetime(d.year, d.month, d.day, hh, 15, tzinfo=tz).astimezone(U)
+            if c <= now: cands.append(c)
+    best = max(cands); want = "%s-%d" % (cj, int(best.timestamp()) // 60)
+    out.append((m["name"] == want, "job %s (scheduled %s, created %s) want %s (slot %s local)" % (m["name"],
+        m.get("annotations", {}).get("batch.kubernetes.io/cronjob-scheduled-timestamp", "?"), m["creationTimestamp"], want, best.astimezone(tz).isoformat())))
+ok = len(out) == 1 and out[0][0]
+print(("PASS " if ok else "FAIL ") + ("" if len(out) == 1 else "%d Jobs (want exactly 1): " % len(out)) + "; ".join(o[1] for o in out))' "$c" "$O/r6-lh-jobs.json" 2>&1 | tail -1 | cut -c1-600)
+  id=f332_r6_lordhowe_walk_one_change; [ "$c" = f332-lh3 ] && id=f332_r6_lordhowe_walk_three_changes
+  if ! alive; then case_line "$id" FAIL "server died: $(panic_line); $res"; recover
+  elif [[ "$res" == PASS* ]]; then case_line "$id" PASS "${res#PASS }; events: ${lev:-none} ($SIDE)"
+  else case_line "$id" FAIL "${res#FAIL }; events: ${lev:-none} ($SIDE)"; fi
+done
+case_line f332_r6_lordhowe_clock_at_offset_change_info INFO "NOT_COVERED: an activation computed while the clock crosses the Lord_Howe offset change needs a faked clock for the server and kind's controller-manager; the walk cases above cross the changes through lastScheduleTime instead"
+k -n "$NS" delete cronjob f332-lh1 f332-lh3 --cascade=foreground --wait=false >/dev/null 2>&1 || true
 # (2) INFO: grace 10000000000 + a 5 s postStart exec hook -> the container starts, no 2 s hook timeout. The rustkube sides run
 #     --fake-runtime (the hook does not really execute), so only kind's line is a real reference; never counted here.
 cat <<EOF | mk "/registry/pods/$NS/f332-hook"
@@ -345,4 +432,104 @@ k delete --raw /api/v1/namespaces/f332-ns2 -f "$R/del.json" >"$O/c-ns.out" 2>&1 
 surv f332_c_delete_grace_max_namespace "DELETE namespace gracePeriodSeconds=$I64MAX ($(head -c 100 "$O/c-ns.out" | tr '\n' ' '))" 10
 fpods() { k -n "$NS" get pods,jobs,deployments -o wide 2>&1 || true; }
 alive && note_state "final objects" fpods
+# r6/r7 (F-332-R5-3 + the r6 four-digit legacy blocker): rc16-written pending deletions replayed by this side's binary
+if [ "$SIDE" != kind ]; then
+  log "[r6-rc16] rc16 ($B16) writes legacy pending deletions on $R/data16; $SIDE replays them"
+  stop_rk; KC=$R/kc16; P16="r16k:1000000000 r16w:10000000000 r16a:300000000000"
+  if [ -z "$B16" ] || [ ! -x "$B16/rustkube-server-single" ]; then log "rc16 bytes missing at '$B16'"; R16UP=no
+  elif RKBIN=$B16 RKDATA=$R/data16 start_rk; then R16UP=yes; else log "rc16 never ready: $(panic_line)"; R16UP=no; fi
+  if [ "$R16UP" = yes ]; then
+    log "rc16 $(sha256sum "$B16/rustkube" | cut -c1-64) up"
+    k create namespace "$NS" >>"$O/r16-ops.out" 2>&1 || true
+    printf 'apiVersion: v1\nkind: Node\nmetadata: {name: f332-ghost, labels: {f332: ghost}}\n' | k apply -f - >>"$O/r16-ops.out" 2>&1 || true
+    for _ in $(seq 1 60); do k -n "$NS" get serviceaccount default >/dev/null 2>&1 && break; sleep 1; done
+    for pg in $P16; do fpod "${pg%%:*}" 30; fdel "${pg%%:*}" "${pg#*:}"; done
+    sleep 2
+    for pg in $P16; do k get --raw "/api/v1/namespaces/$NS/pods/f332-${pg%%:*}f" >"$O/${pg%%:*}-rc16.json" 2>&1 || true; done
+    fpod r16s 30; fdel r16s "$I64MAX"; sleep 3
+    if alive; then k get --raw "/api/v1/namespaces/$NS/pods/f332-r16sf" >"$O/r16s-rc16.json" 2>&1 || true
+    else echo "rc16 died after the int64-max DELETE: $(panic_line)" >"$O/r16s-rc16.json"; fi
+    stop_rk
+  fi
+  P16="$P16 r16s:$I64MAX"; R16SIDE=no
+  if [ "$R16UP" = yes ] && RKDATA=$R/data16 start_rk; then R16SIDE=yes; sleep 3
+    for pg in $P16; do k get --raw "/api/v1/namespaces/$NS/pods/f332-${pg%%:*}f" >"$O/${pg%%:*}-get.json" 2>&1 || true; done
+    k get --raw "/api/v1/namespaces/$NS/pods" >"$O/r16-list.json" 2>&1 || true
+    k get --raw "/api/v1/namespaces/$NS/pods?watch=1&resourceVersion=0&timeoutSeconds=4" >"$O/r16-watch.json" 2>&1 || true
+    for pg in $P16; do p=${pg%%:*}; fdel "$p" 5; k get --raw "/api/v1/namespaces/$NS/pods/f332-${p}f" >"$O/$p-d5.json" 2>&1 || true
+      fdel "$p" 0; funfin "$p"; done
+    sleep 3
+    for pg in $P16; do p=${pg%%:*}; g=no; k -n "$NS" get pod "f332-${p}f" >/dev/null 2>"$R/r16g.err" || { grep -q NotFound "$R/r16g.err" && g=yes; true; }; echo "$g" >"$O/$p-gone.txt"; done
+  fi
+  R16ALIVE=no; alive && R16ALIVE=yes
+  python3 -I - "$O" "$R16UP" "$R16SIDE" "$R16ALIVE" "$(panic_line)" $P16 >"$O/r16-judge.txt" 2>&1 <<'PY' || true
+import json, re, sys
+O, up, side, alive, panic = sys.argv[1:6]; pods = [a.split(":") for a in sys.argv[6:]]
+IDS = {"r16k": "f332_r6_rc16_nonwrapping_grace_unchanged", "r16w": "f332_r7_rc16_four_digit_wrapping_replay",
+       "r16a": "f332_r6_rc16_five_digit_year_replay", "r16s": "f332_r6_rc16_saturated_replay"}
+def ep(s):  # any-year RFC 3339 UTC -> epoch seconds
+    m = re.fullmatch(r"(\d{4,})-(\d\d)-(\d\d)T(\d\d):(\d\d):(\d\d)(\.\d+)?Z", s or "")
+    if not m: return None
+    y, mo, d, H, M, S = map(int, m.groups()[:6]); y -= mo <= 2; era = y // 400; yoe = y - era * 400
+    doe = yoe * 365 + yoe // 4 - yoe // 100 + (153 * (mo - 3 if mo > 2 else mo + 9) + 2) // 5 + d - 1
+    return (era * 146097 + doe - 719468) * 86400 + H * 3600 + M * 60 + S
+go4 = lambda s: bool(re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(\.\d+)?Z", s or ""))
+def wrap(g):  # Go: time.Duration(g) * time.Second (int64 wrapping), in seconds
+    ns = (g * 1000000000) & ((1 << 64) - 1)
+    return (ns - (1 << 64) if ns >= 1 << 63 else ns) / 1e9
+def meta(path):
+    try: return json.load(open(path)).get("metadata", {}), ""
+    except Exception: return None, open(path, errors="replace").read()[:160].replace("\n", " ") if __import__("os").path.exists(path) else "no file"
+def events(path):
+    out, dec = [], json.JSONDecoder()
+    try: t = open(path).read()
+    except OSError: return out
+    i = 0
+    while True:
+        while i < len(t) and t[i].isspace(): i += 1
+        if i >= len(t): break
+        try: o, i = dec.raw_decode(t, i)
+        except ValueError: break
+        out.append(o)
+    return out
+try: listed = {p["metadata"]["name"]: p["metadata"].get("deletionTimestamp") for p in json.load(open(O + "/r16-list.json"))["items"]}
+except Exception: listed = None
+watched = {e["object"]["metadata"]["name"]: e["object"]["metadata"].get("deletionTimestamp") for e in events(O + "/r16-watch.json")
+           if e.get("type") == "ADDED" and isinstance(e.get("object"), dict)}
+for p, g in pods:
+    g = int(g); cid = IDS[p]
+    if up != "yes": print(cid, "FAIL", "harness: the rc16 bytes did not come up, nothing written"); continue
+    m16, e16 = meta(f"{O}/{p}-rc16.json"); d16 = (m16 or {}).get("deletionTimestamp")
+    pre = f"rc16 wrote dts={d16 if m16 else e16} dgps={(m16 or {}).get('deletionGracePeriodSeconds')}"
+    if side != "yes": print(cid, "FAIL", f"side server never ready on the rc16 data dir: {panic}; {pre}"); continue
+    mg, eg = meta(f"{O}/{p}-get.json")
+    if mg is None:
+        print(cid, "INFO" if p == "r16s" else "FAIL", f"GET failed: {eg}; {pre}"); continue
+    c = ep(mg.get("creationTimestamp")); dg = mg.get("deletionTimestamp"); e16v = ep(d16) if m16 else None
+    if p == "r16s" and mg.get("deletionGracePeriodSeconds") != g:
+        print(cid, "INFO", f"rc16 did not leave a saturated pending deletion (side GET dgps={mg.get('deletionGracePeriodSeconds')} dts={dg}); {pre}"); continue
+    # premise: what rc16 really stored for this pod
+    if p == "r16a": premise = (m16 is None) or bool(re.match(r"\d{5,}-", d16 or ""))
+    elif p == "r16s": premise = True
+    else: premise = m16 is not None and go4(d16) and e16v is not None and -1 <= e16v - g - c <= 3
+    if not premise:
+        print(cid, "INFO", f"premise not met (rc16 record not the legacy shape); {pre}"); continue
+    if p == "r16s" or e16v is None or len((d16 or "").split("-")[0]) > 9: start, tol, how = c, 3, "creationTimestamp"
+    else: start, tol, how = e16v - g, 1, "rc16 deadline - grace"
+    want = start + wrap(g); got = ep(dg)
+    li = None if listed is None else listed.get(mg.get("name"), "absent")
+    wa = watched.get(mg.get("name"), "absent")
+    md5, _ = meta(f"{O}/{p}-d5.json")
+    try: gone = open(f"{O}/{p}-gone.txt").read().strip()
+    except OSError: gone = "?"
+    chk = {"GET Go-decodable": go4(dg), "grace kept": mg.get("deletionGracePeriodSeconds") == g,
+           "deadline = Go record +-%ds" % tol: got is not None and abs(got - want) <= tol, "LIST same": li == dg, "WATCH ADDED same": wa == dg,
+           "deleted": gone == "yes", "server alive": alive == "yes"}
+    bad = [k for k, v in chk.items() if not v]
+    print(cid, "FAIL" if bad else "PASS", (f"failed: {', '.join(bad)}; " if bad else "") +
+          f"GET dts={dg} dgps={mg.get('deletionGracePeriodSeconds')}, want ~{want:.3f} ({how}={start} + Go wrap({g})={wrap(g):.3f}), got {got}; "
+          f"LIST {li}; WATCH {wa}; after DELETE 5: dts={(md5 or {}).get('deletionTimestamp')} dgps={(md5 or {}).get('deletionGracePeriodSeconds')}; gone={gone}; {pre}")
+PY
+  while read -r id res rest; do case "$res" in PASS|FAIL|INFO) case_line "$id" "$res" "$rest" ;; *) log "r16 judge: $id $res $rest" ;; esac; done <"$O/r16-judge.txt"
+fi
 log "cases: $(grep -c ' PASS ' "$O/cases.txt" || true) PASS, $(grep -c ' FAIL ' "$O/cases.txt" || true) FAIL ($SIDE)"
