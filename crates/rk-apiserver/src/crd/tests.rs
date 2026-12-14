@@ -2112,11 +2112,86 @@ fn f320_r6_refusal_diagnostic_is_bounded_and_value_free() {
     assert!(!d.contains(sentinel), "{d}");
     assert!(
         d.starts_with(
-            "spec.versions[0].schema.openAPIV3Schema.properties.spec.x-kubernetes-validations[0].rule: \
-             Invalid value; spec.versions[0].schema.openAPIV3Schema.properties.spec.properties.p.allOf[0]: \
+            "spec.versions[0](v1).schema.openAPIV3Schema.properties.spec.x-kubernetes-validations[0].rule: \
+             Invalid value; spec.versions[0](v1).schema.openAPIV3Schema.properties.spec.properties.p.allOf[0]: \
              Invalid value (structural schema violation); spec.f0: Forbidden"
         ),
         "{d}"
     );
     assert!(d.ends_with("; and 4 more"), "{d}");
+}
+
+/// F-320 audit2 R6-7: a refusal report names the version beside its index
+/// (bounded, label characters only), and a long field path keeps its final
+/// segment, cut on UTF-8 boundaries.
+#[test]
+fn f320_r7_refusal_diagnostic_names_versions_and_keeps_the_last_segment() {
+    use rk_api_meta::validation::{BadValue, ErrorList, FieldError, FieldErrorType, FieldPath};
+    let mut errs = ErrorList::new();
+    for i in 0..2 {
+        errs.push(FieldError::new(
+            FieldErrorType::TypeInvalid,
+            &FieldPath::new(&format!(
+                "spec.versions[{i}].schema.openAPIV3Schema.properties[spec].properties[p].default"
+            )),
+            BadValue::Str("integer".to_owned()),
+            "must be of type string",
+        ));
+    }
+    let deep = format!(
+        "spec.versions[1].schema.openAPIV3Schema{}.properties[ünïcödé].default",
+        ".properties[é]".repeat(40)
+    );
+    errs.push(FieldError::new(
+        FieldErrorType::Invalid,
+        &FieldPath::new(&deep),
+        BadValue::Omitted,
+        "x",
+    ));
+    let d = super::bounded_diagnostic(&errs);
+    let parts: Vec<&str> = d.split("; ").collect();
+    assert_eq!(parts.len(), 3, "{d}");
+    assert_eq!(
+        parts.first().copied(),
+        Some(
+            "spec.versions[0](v1).schema.openAPIV3Schema.properties[spec].properties[p].default: \
+             Invalid value"
+        ),
+        "{d}"
+    );
+    assert_eq!(
+        parts.get(1).copied(),
+        Some(
+            "spec.versions[1](v1beta1).schema.openAPIV3Schema.properties[spec].properties[p].default: \
+             Invalid value"
+        ),
+        "{d}"
+    );
+    let third = parts.get(2).copied().unwrap_or_default();
+    assert!(
+        third.starts_with("spec.versions[1](v1beta1).schema.openAPIV3Schema.properties[é]"),
+        "{d}"
+    );
+    assert!(third.ends_with("....default: Invalid value"), "{d}");
+    assert!(
+        third.len() <= 256 + "(v1beta1)".len() + ": Invalid value".len(),
+        "{d}"
+    );
+    // A stored version name is bounded to 63 bytes of label characters.
+    let weird = format!("v1 \u{1b}[31m{}", "x".repeat(80));
+    let mut one = ErrorList::new();
+    one.push(FieldError::new(
+        FieldErrorType::Invalid,
+        &FieldPath::new("spec.versions[0].schema"),
+        BadValue::Omitted,
+        "x",
+    ));
+    let d = super::bounded_diagnostic(&one);
+    assert_eq!(
+        d,
+        format!(
+            "spec.versions[0](v1???31m{}...).schema: Invalid value",
+            "x".repeat(55)
+        )
+    );
 }
