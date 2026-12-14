@@ -6326,6 +6326,100 @@ mod local_claim_quiesce_tests {
         );
     }
 
+    fn spec(api: &rk_kubelet::fake::FakeApiServer, name: &str) -> Vec<String> {
+        api.get::<rk_api_core::Node>("", name)
+            .unwrap_or_else(|| panic!("{name} absent"))
+            .spec
+            .pod_cidrs
+    }
+
+    fn empty_node(name: &str) -> rk_api_core::Node {
+        let mut n = rk_api_core::Node::default();
+        n.metadata.name = name.to_owned();
+        n
+    }
+
+    /// F-326 D15: the embedded kubelet's block stays pinned while it may
+    /// (re-)create its Node: with cp deleted after the claim (before the
+    /// kubelet registers), a new worker gets a disjoint block, and cp
+    /// re-created with the claimed block overlaps nothing. The same after
+    /// a snapshot observed cp once on a fresh boot.
+    #[tokio::test]
+    async fn d15_the_embedded_kubelets_block_survives_its_nodes_deletion() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let config = cp_config(&tmp);
+        for observe_first in [false, true] {
+            let api = api_with(&[("cp", "10.244.0.0/24", &["10.244.0.0/24"])]);
+            let ipam = SharedIpam::for_config(&config);
+            let claim = match claim_local_pod_cidr(&config, &api, &ipam).await {
+                LocalClaim::Start(Some(c)) => c,
+                other => panic!("{other:?}"),
+            };
+            assert_eq!(claim, "10.244.0.0/24");
+            let mut next = 1;
+            if observe_first {
+                api.create(&empty_node("w0"))
+                    .unwrap_or_else(|e| panic!("w0: {e}"));
+                assert!(crate::controllers::reconcile_spec_for_test(&api, "w0", &ipam).await);
+                assert_eq!(spec(&api, "w0"), ["10.244.1.0/24"]);
+                next = 2;
+            }
+            api.delete::<rk_api_core::Node>("", "cp", None)
+                .unwrap_or_else(|e| panic!("delete cp: {e}"));
+            api.create(&empty_node("w"))
+                .unwrap_or_else(|e| panic!("w: {e}"));
+            assert!(crate::controllers::reconcile_spec_for_test(&api, "w", &ipam).await);
+            assert_eq!(
+                spec(&api, "w"),
+                [format!("10.244.{next}.0/24")],
+                "observe_first={observe_first}: never the pinned block"
+            );
+            // The kubelet registers its Node again with its configured block.
+            let mut cp = empty_node("cp");
+            cp.spec.pod_cidr.clone_from(&claim);
+            cp.spec.pod_cidrs = vec![claim.clone()];
+            api.create(&cp).unwrap_or_else(|e| panic!("cp: {e}"));
+            let nodes = api.list::<rk_api_core::Node>();
+            let problems = ipam.with(|a| {
+                a.report_snapshot(&nodes.iter().collect::<Vec<_>>());
+                a.take_reports()
+            });
+            assert!(problems.is_empty(), "disjoint: {problems:?}");
+        }
+    }
+
+    /// F-326 D18: a claim abandoned by the withholding (here a CNI config
+    /// path that cannot be written after the claim) frees its block under
+    /// the allocator's turn: on a one-block pool, a new worker gets it.
+    #[tokio::test(start_paused = true)]
+    async fn d18_an_abandoned_local_claim_frees_its_block() {
+        let tmp = tempfile::tempdir().unwrap_or_else(|e| panic!("tempdir: {e}"));
+        let mut config = cp_config(&tmp);
+        config.pod_cidr = "10.244.0.0/24".parse().unwrap_or_else(|e| panic!("{e}"));
+        let api = api_with(&[]);
+        let ipam = SharedIpam::for_config(&config);
+        let claim = match claim_local_pod_cidr(&config, &api, &ipam).await {
+            LocalClaim::Start(Some(c)) => c,
+            other => panic!("{other:?}"),
+        };
+        let dir = conf_dir(&config.data_dir);
+        std::fs::create_dir_all(dir.join(FILE_NAME)).unwrap_or_else(|e| panic!("mkdir: {e}"));
+        assert!(
+            write_owned(&dir, &render(&config.data_dir, &claim, None)).is_err(),
+            "the default CNI build fails after the claim"
+        );
+        let ctl = ShutdownController::new();
+        let cleanup = withhold_local_kubelet(&config, &api, "cni", &ctl.signal()).await;
+        api.create(&empty_node("w"))
+            .unwrap_or_else(|e| panic!("w: {e}"));
+        assert!(crate::controllers::reconcile_spec_for_test(&api, "w", &ipam).await);
+        assert_eq!(spec(&api, "w"), ["10.244.0.0/24"], "the sole block");
+        ctl.shutdown();
+        if let Some(task) = cleanup {
+            let _done = task.await;
+        }
+    }
+
     /// F-326 D11: a withheld local kubelet removes our default CNI config;
     /// a removal that fails is retried in the background until it works.
     #[tokio::test(start_paused = true)]

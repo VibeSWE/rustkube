@@ -277,6 +277,9 @@ pub struct LegacyHolder {
     pub cidr: String,
 }
 
+/// DO-NOT-LAND negative-control shim of r8's fence annotation.
+pub const FENCE_ANNOTATION: &str = "rustkube.io/pod-cidr-write-fence";
+
 /// What became of the Node write that carried an assignment (F-326 D9).
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum WriteOutcome {

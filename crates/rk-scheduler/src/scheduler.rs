@@ -126,6 +126,38 @@ impl Default for PreemptionOptions {
     }
 }
 
+/// DO-NOT-LAND negative-control shim of r8's `NodeGate`: no effect.
+#[derive(Debug)]
+pub struct NodeGate {
+    node: String,
+    open: std::sync::atomic::AtomicBool,
+}
+
+impl NodeGate {
+    /// Shim.
+    #[must_use]
+    pub fn closed(node: impl Into<String>) -> Arc<Self> {
+        Arc::new(Self {
+            node: node.into(),
+            open: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+    /// Shim.
+    #[must_use]
+    pub fn node(&self) -> &str {
+        &self.node
+    }
+    /// Shim.
+    pub fn open(&self) {
+        self.open.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+    /// Shim.
+    #[must_use]
+    pub fn is_open(&self) -> bool {
+        self.open.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
 /// Scheduler configuration.
 #[derive(Clone, Debug)]
 pub struct SchedulerOptions {
@@ -161,6 +193,8 @@ pub struct SchedulerOptions {
     /// can never receive a binding after a `--node-name` rename). `None` (the
     /// default) leaves multi-node scheduling completely unchanged.
     pub allowed_node: Option<String>,
+    /// DO-NOT-LAND negative-control shim: ignored (r7 behaviour).
+    pub held_node: Option<Arc<NodeGate>>,
     /// Track 09 `VolumeBinding` + `NodeVolumeLimits` plugins (PVC-aware
     /// Filter / Score / Reserve / PreBind, `WaitForFirstConsumer`). Requires
     /// the API server to serve `persistentvolumeclaims`, `persistentvolumes`
@@ -209,6 +243,7 @@ impl Default for SchedulerOptions {
             status_patch_attempts: 3,
             default_spread: true,
             allowed_node: None,
+            held_node: None,
             volume_binding: None,
             decline_volume_claims: false,
             shadow: None,
@@ -2301,6 +2336,11 @@ impl<K: Clock> SchedulerCore<K> {
                 true
             }
         }
+    }
+
+    /// DO-NOT-LAND negative-control shim: r7 has no gate.
+    pub fn on_gate_opened(&mut self) -> bool {
+        false
     }
 
     /// Applies a Namespace informer event; `false` when dropped as stale.

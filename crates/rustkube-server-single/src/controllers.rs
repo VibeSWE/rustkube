@@ -4158,6 +4158,73 @@ mod imported_pod_cidr_tests {
         assert_eq!(spec_of(&api, "a"), (String::new(), Vec::new()));
     }
 
+    /// F-326 D13: once a's write was answered `504` (it may still
+    /// commit), a later definite refusal on a retry of a frees nothing: a
+    /// is never written again while the old write is unsettled, b gets a
+    /// disjoint block, and the late commit leaves both lists disjoint.
+    #[tokio::test]
+    async fn d13_a_refused_retry_never_frees_an_earlier_ambiguous_write() {
+        use crate::node_ipam::gate_client::GateClient;
+        let api = FakeApiServer::new(Arc::new(SystemClock));
+        api.create(&node("a", 1, "", &[])).unwrap();
+        api.create(&node("b", 2, "", &[])).unwrap();
+        let client = GateClient::new(api.clone());
+        let ipam = SharedIpam::new(policy());
+        client.lose_next_update();
+        assert!(!reconcile(&client, &ipam, "a", true).await, "504");
+        api.inject_fault(
+            FakeVerb::Update,
+            "nodes",
+            ClientError::from(Status::failure(422, reason::INVALID, "refused")),
+        );
+        assert!(!reconcile(&client, &ipam, "a", true).await, "422");
+        assert!(reconcile(&client, &ipam, "b", true).await);
+        let late = client.apply_lost().await;
+        assert!(late.iter().all(Result::is_ok), "{late:?}");
+        assert_eq!(spec_of(&api, "a"), block("10.244.0.0/24"));
+        assert_eq!(spec_of(&api, "b"), block("10.244.1.0/24"));
+        assert!(report(&api, &ipam).is_empty(), "disjoint");
+    }
+
+    /// F-326 D14: a write answered `503` that never applied is not
+    /// retried with its old block once a fresh LIST shows that block held
+    /// by another Node: a is fenced (an update preconditioned on the old
+    /// write's resourceVersion), then recomputed afresh to a disjoint
+    /// block. A's spec never names b's block.
+    #[tokio::test]
+    async fn d14_a_retry_never_writes_a_block_a_fresh_list_shows_held_elsewhere() {
+        let api = FakeApiServer::new(Arc::new(SystemClock));
+        api.create(&node("a", 1, "", &[])).unwrap();
+        let ipam = SharedIpam::new(policy());
+        api.inject_fault(
+            FakeVerb::Update,
+            "nodes",
+            ClientError::from(Status::failure(503, "ServiceUnavailable", "unavailable")),
+        );
+        assert!(!reconcile(&api, &ipam, "a", true).await, "503");
+        let rv = api.get::<Node>("", "a").unwrap().metadata.resource_version;
+        assert_eq!(spec_of(&api, "a"), (String::new(), Vec::new()));
+        api.create(&node("b", 2, "", &["10.244.0.0/24"])).unwrap();
+        assert!(reconcile(&api, &ipam, "a", true).await);
+        assert_eq!(spec_of(&api, "a"), block("10.244.1.0/24"));
+        let a = api.get::<Node>("", "a").unwrap();
+        assert_ne!(a.metadata.resource_version, rv, "fenced");
+        assert_eq!(
+            a.metadata
+                .annotations
+                .as_ref()
+                .and_then(|m| m.get(crate::node_ipam::FENCE_ANNOTATION))
+                .map(String::as_str),
+            Some(rv.as_str()),
+            "the fence names the write it settles"
+        );
+        assert_eq!(
+            spec_of(&api, "b"),
+            (String::new(), vec!["10.244.0.0/24".to_owned()])
+        );
+        assert!(report(&api, &ipam).is_empty(), "disjoint");
+    }
+
     /// F-326 D10: a withheld local kubelet leaves its Node as upstream
     /// leaves a non-reporting kubelet's: `Ready=Unknown` (`KubeletWithheld`)
     /// plus `unreachable:NoSchedule`; an admin cordon and other taints are

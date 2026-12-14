@@ -75,7 +75,7 @@ pub use report::{
 };
 pub use scheduler::{
     BindCheck, BindCompletion, BindEstablished, BindOutcome, BindReport, BindRequest, CycleOutcome,
-    DRA_PREBIND_DISABLED, ErrorReport, InvalidConfig, MAX_ASSUME_TTL, NomineeRef,
+    DRA_PREBIND_DISABLED, ErrorReport, InvalidConfig, MAX_ASSUME_TTL, NodeGate, NomineeRef,
     PREBIND_CANCELLED, PreemptBasis, PreemptRequest, PreemptionOptions, PreemptionResult, RunStats,
     Scheduler, SchedulerCore, SchedulerEvent, SchedulerOptions, UnschedulableReport,
     WatchConfirmedBind, establish_bind, prebind_and_bind, prebind_and_bind_with_dra, run_bind,
