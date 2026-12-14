@@ -19,12 +19,21 @@
 #   f332_c_delete_grace_max_configmap / _namespace / _deployment   DeleteOptions gracePeriodSeconds=int64 max
 #   f332_c_webhook_timeout_huge             ValidatingWebhookConfiguration timeoutSeconds=int32 max (API: 422 expected)
 #   f332_c_lease_duration_max               Lease spec.leaseDurationSeconds=int32 max
-# r3 (coordinator 2026-12-14, F-332 head CONFIRMED r3 68282daab): after (a) and (b) the DELETE must have taken effect
+# r3 (coordinator 2026-12-14): after (a) and (b) the DELETE must have taken effect
 #   f332_a_delete_marked_dts_readable / f332_b_delete_marked_dts_readable   DELETE accepted, and the pod is either gone or
 #                                           carries a deletionTimestamp that parses as RFC 3339 (counted)
-#   f332_a_api_fields_info / f332_b_api_fields_info   deletionTimestamp, deletionGracePeriodSeconds, presence at +10 s and
-#                                           +40 s vs kind (RustKube clamps at year 9999, upstream gives now-1s via overflow:
-#                                           documented deviation, INFO only)
+#   f332_{a,b}_running_pod_fields_info      deletion fields of the RUNNING pods (kubelet/runtime dependent): INFO
+# r4 (coordinator 2026-12-14, audit2 on r3: the year-9999 clamp goes, the API pair must EQUAL upstream). Pods f332-af /
+#   f332-bf are bound to a Node OBJECT f332-ghost with no kubelet (so no kubelet/runtime acts on them; the node exists, so
+#   pod GC leaves them alone) and carry a finalizer (so the object stays readable through a force delete). Each side writes
+#   fields.jsonl: per step, deletionTimestamp relative to the first DELETE's client time, deletionGracePeriodSeconds, gone.
+#   The verdict job COUNTS f332_a_api_fields / f332_b_api_fields: every step equals the kind oracle (dgps exact, gone exact,
+#   relative deletionTimestamp within 2 s).
+#     a: s1 DELETE gracePeriodSeconds=int64 max; s2 DELETE grace 5; s3 5 s later DELETE grace 1; s4 DELETE grace 0
+#     b: (spec.terminationGracePeriodSeconds=int64 max) s1 plain DELETE; s2 after the server restart; s3 DELETE grace 0
+#   f332_c_cronjob_last_schedule_far_past   CronJob '@every 1s' (Forbid) whose status.lastScheduleTime is set to
+#                                           1970-01-01T00:00:01Z via /status: the server stays up and a control CronJob
+#                                           '@every 10s' keeps firing (its lastScheduleTime advances >= 2 times in 45 s)
 set -Eeuo pipefail
 B=$1; SIDE=$2; O=$3
 mkdir -p "$O"; : >"$O/cases.txt"; : >"$O/states.txt"
@@ -81,8 +90,33 @@ except (TypeError, ValueError): print("unreadable:" + repr(d))' "$j" 2>/dev/null
   local why; why="DELETE client output: $(head -c 120 "$2" | tr '\n' ' '); pod gone: $gone; deletionTimestamp $dts"
   if [ "$gone" = yes ] || [[ "$dts" == readable:* ]]; then case_line "$1" PASS "$why"; else case_line "$1" FAIL "$why"; fi
   echo "$SIDE $3: gone=$gone $(pstate | tr '\n' ' ')" >>"$O/api-fields-$1.txt"; }
-dinfo() { echo "CASE $1 INFO $(tr '\n' ';' <"$O/api-fields-$2.txt" 2>/dev/null) (year-9999 clamp vs upstream now-1s: documented deviation)" | tee -a "$O/cases.txt"; }
+dinfo() { echo "CASE $1 INFO $(tr '\n' ';' <"$O/api-fields-$2.txt" 2>/dev/null) (running pod: kubelet/runtime dependent; the counted comparison is f332_*_api_fields)" | tee -a "$O/cases.txt"; }
 pstate() { k -n "$NS" get pod "$PNAME" -o 'jsonpath=phase={.status.phase} dgps={.metadata.deletionGracePeriodSeconds} dts={.metadata.deletionTimestamp} reason={.status.reason}' 2>&1 || true; }
+# r4 fields: fobs case step t0 -> one fields.jsonl line (deletionTimestamp relative to t0, the first DELETE's client time)
+fobs() { local j gone=no; j=$(k -n "$NS" get pod "f332-${1}f" -o json 2>"$R/fget.err") || { grep -q NotFound "$R/fget.err" && gone=yes; j='{}'; }
+  python3 -I -c 'import json, sys, calendar, time
+c, s, t0, gone, j = sys.argv[1:6]
+m = json.loads(j).get("metadata", {}); d = m.get("deletionTimestamp"); rel = None
+try: rel = calendar.timegm(time.strptime(d, "%Y-%m-%dT%H:%M:%SZ")) - float(t0)
+except (TypeError, ValueError, OverflowError): pass
+print(json.dumps({"case": c, "step": s, "gone": gone == "yes", "dgps": m.get("deletionGracePeriodSeconds"), "rel": rel, "dts": d,
+                  "finalizers": m.get("finalizers")}, sort_keys=True))' "$1" "$2" "$3" "$gone" "$j" >>"$O/fields.jsonl" 2>>"$O/fields.err" || echo "{\"case\": \"$1\", \"step\": \"$2\", \"error\": 1}" >>"$O/fields.jsonl"; }
+fdel() { # case grace|plain
+  if [ "$2" = plain ]; then k -n "$NS" delete pod "f332-${1}f" --wait=false >>"$O/fields-ops.out" 2>&1 || true
+  else printf '{"kind":"DeleteOptions","apiVersion":"v1","gracePeriodSeconds":%s}' "$2" >"$R/fdel.json"
+    k delete --raw "/api/v1/namespaces/$NS/pods/f332-${1}f" -f "$R/fdel.json" >>"$O/fields-ops.out" 2>&1 || true; fi; }
+fpod() { # case tgps
+  cat <<EOF | k apply -f - >>"$O/fields-ops.out" 2>&1 || log "fields pod f332-${1}f refused: $(tail -n 2 "$O/fields-ops.out" | tr '\n' ' ')"
+apiVersion: v1
+kind: Pod
+metadata: {name: f332-${1}f, namespace: $NS, finalizers: [example.com/f332-keep]}
+spec:
+  nodeName: f332-ghost
+  terminationGracePeriodSeconds: $2
+  containers: [{name: c, image: $PAUSE}]
+EOF
+  echo "/registry/pods/$NS/f332-${1}f" >>"$KEYF"; }
+funfin() { k -n "$NS" patch pod "f332-${1}f" --type=json -p '[{"op":"remove","path":"/metadata/finalizers"}]' >>"$O/fields-ops.out" 2>&1 || true; }
 note_state() { echo "$SIDE $1: $("$2" 2>&1 | tr '\n' ' ')" >>"$O/states.txt"; }
 waitrun() { for _ in $(seq 1 60); do [ "$(k -n "$NS" get pod "$1" -o 'jsonpath={.status.phase}' 2>/dev/null)" = Running ] && return 0; sleep 1; done; return 1; }
 pod() { # name extra-spec-yaml (indented 2)
@@ -112,6 +146,12 @@ else
   NODE=rkf332-node
 fi
 k create namespace "$NS" >/dev/null
+k apply -f - >>"$O/fields-ops.out" 2>&1 <<EOF || log "ghost node refused: $(tail -n 2 "$O/fields-ops.out" | tr '\n' ' ')"
+apiVersion: v1
+kind: Node
+metadata: {name: f332-ghost, labels: {f332: ghost}}
+EOF
+: >"$O/fields.jsonl"
 for _ in $(seq 1 60); do k -n "$NS" get serviceaccount default >/dev/null 2>&1 && break; sleep 1; done
 
 log "[a] Pod DELETE gracePeriodSeconds=int64 max"
@@ -122,13 +162,23 @@ surv f332_a_pod_delete_grace_max "DELETE pod gracePeriodSeconds=$I64MAX (client:
 if alive; then dmark f332_a_delete_marked_dts_readable "$O/a-delete.out" "+10s"; fi
 sleep 30; alive && note_state "a +40s" pstate
 if alive; then g=no; k -n "$NS" get pod "$PNAME" >/dev/null 2>"$R/dget.err" || { grep -q NotFound "$R/dget.err" && g=yes; true; }; echo "$SIDE +40s: gone=$g $(pstate | tr '\n' ' ')" >>"$O/api-fields-f332_a_delete_marked_dts_readable.txt"; fi
-dinfo f332_a_api_fields_info f332_a_delete_marked_dts_readable
+dinfo f332_a_running_pod_fields_info f332_a_delete_marked_dts_readable
+log "[a-fields] f332-af on the ghost node: DELETE int64 max, 5, (5 s) 1, 0"
+fpod a 30; sleep 2
+if alive; then T0=$(date -u +%s.%N); fdel a "$I64MAX"; sleep 1; fobs a s1_grace_max "$T0"
+  fdel a 5; sleep 1; fobs a s2_grace_5 "$T0"
+  sleep 5; fdel a 1; sleep 1; fobs a s3_grace_1_after_5s "$T0"
+  fdel a 0; sleep 1; fobs a s4_grace_0 "$T0"
+  funfin a; sleep 2; fobs a s5_finalizer_removed "$T0"
+else recover; fi
 k -n "$NS" delete pod "$PNAME" --grace-period=0 --force >/dev/null 2>&1 || true
 
 log "[b] Pod spec.terminationGracePeriodSeconds=int64 max: plain DELETE, then a server restart"
 PNAME=f332-b; pod "$PNAME" "" | sed "s/terminationGracePeriodSeconds: 30/terminationGracePeriodSeconds: $I64MAX/" | mk "/registry/pods/$NS/$PNAME"
 waitrun "$PNAME" || log "f332-b not Running: $(pstate)"
+fpod b "$I64MAX"; sleep 2
 k -n "$NS" delete pod "$PNAME" --wait=false >"$O/b-delete.out" 2>&1 || true
+TB0=$(date -u +%s.%N); fdel b plain; sleep 1; fobs b s1_plain_delete "$TB0"
 surv f332_b_pod_tgps_max_delete "plain DELETE of a pod with terminationGracePeriodSeconds=$I64MAX" 10 pstate
 if alive; then dmark f332_b_delete_marked_dts_readable "$O/b-delete.out" "+10s"; fi
 if [ "$SIDE" = kind ]; then docker restart rkf332-control-plane >/dev/null 2>&1 || true; for _ in $(seq 1 120); do k get --raw=/readyz >/dev/null 2>&1 && break; sleep 1; done
@@ -136,7 +186,8 @@ else stop_rk; start_rk || true; fi
 surv f332_b_pod_tgps_max_restart "server restart with that pod terminating" 20 pstate
 note_state "b after restart" pstate
 if alive; then echo "$SIDE after restart: $(pstate | tr '\n' ' ')" >>"$O/api-fields-f332_b_delete_marked_dts_readable.txt"; fi
-dinfo f332_b_api_fields_info f332_b_delete_marked_dts_readable
+if alive; then fobs b s2_after_restart "$TB0"; fdel b 0; sleep 1; fobs b s3_grace_0 "$TB0"; funfin b; sleep 2; fobs b s4_finalizer_removed "$TB0"; fi
+dinfo f332_b_running_pod_fields_info f332_b_delete_marked_dts_readable
 k -n "$NS" delete pod "$PNAME" --grace-period=0 --force >/dev/null 2>&1 || true
 
 log "[c] other huge-int fields"
@@ -174,6 +225,34 @@ metadata: {name: f332-cj, namespace: $NS}
 spec: {schedule: "* * * * *", startingDeadlineSeconds: $I64MAX, jobTemplate: {spec: {template: {spec: {restartPolicy: Never, containers: [{name: c, image: $PAUSE}]}}}}}
 EOF
 surv f332_c_cronjob_starting_deadline_max "CronJob startingDeadlineSeconds=$I64MAX" 15
+k -n "$NS" delete cronjob f332-cj >/dev/null 2>&1 || true
+log "[c-cron] CronJob '@every 1s' with status.lastScheduleTime 1970-01-01T00:00:01Z; control '@every 10s'"
+cat <<EOF | mk "/registry/cronjobs/$NS/f332-cjold"
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: f332-cjold, namespace: $NS}
+spec: {schedule: "@every 1s", concurrencyPolicy: Forbid, jobTemplate: {spec: {template: {spec: {restartPolicy: Never, containers: [{name: c, image: $PAUSE}]}}}}}
+EOF
+cat <<EOF | mk "/registry/cronjobs/$NS/f332-cjctl"
+apiVersion: batch/v1
+kind: CronJob
+metadata: {name: f332-cjctl, namespace: $NS}
+spec: {schedule: "@every 10s", concurrencyPolicy: Allow, jobTemplate: {spec: {activeDeadlineSeconds: 8, template: {spec: {restartPolicy: Never, containers: [{name: c, image: $PAUSE}]}}}}}
+EOF
+sleep 3
+k -n "$NS" patch cronjob f332-cjold --subresource=status --type=merge -p '{"status":{"lastScheduleTime":"1970-01-01T00:00:01Z"}}' >"$O/c-cron-patch.out" 2>&1 || true
+cron_lst=$(k -n "$NS" get cronjob f332-cjold -o 'jsonpath={.status.lastScheduleTime}' 2>&1 || true)
+seen=""; nchg=0; prev=""
+for _ in $(seq 1 45); do sleep 1
+  v=$(k -n "$NS" get cronjob f332-cjctl -o 'jsonpath={.status.lastScheduleTime}' 2>/dev/null || true)
+  if [ -n "$v" ] && [ "$v" != "$prev" ]; then [ -n "$prev" ] && nchg=$((nchg + 1)); prev=$v; seen="$seen $v"; fi
+done
+old_after=$(k -n "$NS" get cronjob f332-cjold -o 'jsonpath=lst={.status.lastScheduleTime} active={.status.active[*].name}' 2>&1 | cut -c1-200 || true)
+cwhy="patch: $(tr '\n' ' ' <"$O/c-cron-patch.out" | cut -c1-120); cjold lastScheduleTime right after the patch: $cron_lst; control lastScheduleTime values:${seen:- none} ($nchg advances in 45 s); cjold after: $old_after"
+if alive && [ "$nchg" -ge 2 ]; then case_line f332_c_cronjob_last_schedule_far_past PASS "server alive; $cwhy"
+elif alive; then case_line f332_c_cronjob_last_schedule_far_past FAIL "server alive but the control CronJob did not keep firing; $cwhy"
+else case_line f332_c_cronjob_last_schedule_far_past FAIL "server died: $(panic_line); $cwhy"; recover; fi
+k -n "$NS" delete cronjob f332-cjold f332-cjctl >/dev/null 2>&1 || true
 cat <<EOF | mk "/registry/deployments/$NS/f332-dep"
 apiVersion: apps/v1
 kind: Deployment

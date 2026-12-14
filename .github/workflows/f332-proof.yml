@@ -29,7 +29,7 @@ jobs:
         id: p
         run: |
           set -euo pipefail
-          . wf/.github/f332-proof/params.env; S=${{ matrix.side }}; S=${S^^}; c=${S}_COMMIT; [ -n "${!c}" ] || { echo "empty ${c}"; exit 1; }
+          . wf/.github/f332-proof/params.env; S=${{ matrix.side }}; S=${S^^}; c=${S}_COMMIT; [[ "${!c}" =~ ^[0-9a-f]{40}$ ]] || { echo "${c} must be a full 40-hex commit (got: ${!c:-empty})"; exit 1; }
           . wf/.github/f332-proof/params.env
           S=${{ matrix.side }}; S=${S^^}
           c=${S}_COMMIT; h=${S}_SHA256
@@ -119,7 +119,7 @@ jobs:
           path: out
           retention-days: 14
   verdict:
-    needs: proof
+    needs: [proof, oracle]
     if: always()
     runs-on: ubuntu-24.04
     steps:
@@ -130,7 +130,7 @@ jobs:
       - name: Pair verdict
         run: |
           set -uo pipefail
-          python3 -I - res/f332-proof-neg/cases.txt res/f332-proof-pos/cases.txt <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -I - res/f332-proof-neg/cases.txt res/f332-proof-pos/cases.txt res/f332-proof-neg/fields.jsonl res/f332-proof-pos/fields.jsonl res/f332-proof-kind/fields.jsonl <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           import sys
           def load(p):
               d = {}
@@ -143,6 +143,38 @@ jobs:
                   pass
               return d
           neg, pos = load(sys.argv[1]), load(sys.argv[2])
+          import json
+          def fields(p):
+              d = {}
+              try:
+                  for l in open(p):
+                      if l.strip():
+                          r = json.loads(l); d[(r.get("case"), r.get("step"))] = r
+              except (OSError, ValueError):
+                  pass
+              return d
+          fn, fp, fk = fields(sys.argv[3]), fields(sys.argv[4]), fields(sys.argv[5])
+          detail = []
+          def cmp(side, case):
+              ks = sorted(k for k in fk if k[0] == case)
+              if not ks:
+                  detail.append(f"{side} {case}: no kind oracle fields"); return "FAIL"
+              bad = []
+              for k in ks:
+                  o, s = fk[k], side_f[side].get(k)
+                  if s is None or "error" in s or "error" in o:
+                      bad.append(f"{k[1]}: missing/unreadable (side {s}, kind {o})"); continue
+                  ok = s.get("gone") == o.get("gone") and s.get("dgps") == o.get("dgps")
+                  if o.get("rel") is None or s.get("rel") is None: ok = ok and o.get("rel") is None and s.get("rel") is None
+                  else: ok = ok and abs(s["rel"] - o["rel"]) <= 2.0
+                  if not ok:
+                      bad.append(f"{k[1]}: side gone={s.get('gone')} dgps={s.get('dgps')} rel={s.get('rel')} dts={s.get('dts')} vs kind gone={o.get('gone')} dgps={o.get('dgps')} rel={o.get('rel')} dts={o.get('dts')}")
+              detail.append(f"{side} {case}: " + ("equal to kind on %d steps" % len(ks) if not bad else "; ".join(bad)))
+              return "PASS" if not bad else "FAIL"
+          side_f = {"neg": fn, "pos": fp}
+          for case in ("a", "b"):
+              neg[f"f332_{case}_api_fields"] = cmp("neg", case)
+              pos[f"f332_{case}_api_fields"] = cmp("pos", case)
           print("| case | neg (rc16) | pos (fix) | pair |\n|---|---|---|---|")
           bad = 0
           for c in sorted(set(neg) | set(pos)):
@@ -151,5 +183,8 @@ jobs:
               v = "info (not counted)" if info else ("PROVEN" if (p == "PASS" and n == "FAIL") else ("NOT DISCRIMINATING" if p == "PASS" else "POS FAIL"))
               bad += (not info) and p != "PASS"
               print(f"| {c} | {n} | {p} | {v} |")
+          print()
+          for l in detail:
+              print("- " + l)
           sys.exit(1 if bad or not pos else 0)
           PY
