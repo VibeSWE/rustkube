@@ -4,7 +4,8 @@
 //! synthetic etcd / kine / bundle sources ([`import_snapshot`]); `ctl pods|ps|logs|exec`
 //! against a fake `rustkube-rt` socket ([`native_ctl`]); the HA cold save of stopped
 //! voters at a rollback fence through the real binary ([`ha_save`]); `restore --ha-seed`
-//! encryption prechecks and identical per-host seeds ([`ha_seed`]).
+//! encryption prechecks and identical per-host seeds ([`ha_seed`]); `uninstall`'s CNI
+//! `DEL` through fake plugins in a configured non-default `cni-bin-dir` ([`uninstall_cni`]).
 
 #![allow(
     clippy::unwrap_used,
@@ -37,6 +38,7 @@ mod ha_save;
 mod ha_seed;
 mod import_snapshot;
 mod native_ctl;
+mod uninstall_cni;
 
 fn test_dir(name: &str) -> PathBuf {
     let d = Path::new(env!("CARGO_TARGET_TMPDIR"))
