@@ -738,6 +738,16 @@ impl Step {
     pub const fn is_housekeeping(&self) -> bool {
         matches!(self, Self::DaemonReload)
     }
+
+    /// F-324 U5: a step of the stop phase (units, processes): run before
+    /// the roots are opened and the rest is planned.
+    #[must_use]
+    pub const fn is_stop(&self) -> bool {
+        matches!(
+            self,
+            Self::StopUnit(_) | Self::DisableUnit(_) | Self::StopProcesses { .. }
+        )
+    }
 }
 
 /// Something deliberately not removed, and why.
