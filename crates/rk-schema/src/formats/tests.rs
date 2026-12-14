@@ -287,6 +287,85 @@ fn f333_r3_persisted_validation_omits_format_dependent_combinators() {
     assert_eq!(fields(s.validate_persisted(&bad)), ["l", "x"]);
 }
 
+/// F-333 audit2 R2-05/R2-06: the `/status` validator has its own empty
+/// root: `kind` and `apiVersion` right under `status` never ratchet once a
+/// sibling changed (an unchanged status still does, and a nested `kind`
+/// does), and paths follow `field.NewPath("status").Child(<kube-openapi
+/// path>)`, so an array status renders `status.[0]` with `[0] in body`.
+#[test]
+fn f333_r3_status_validator_has_its_own_root() {
+    let s = CompiledSchema::from_json_str(
+        r#"{"type":"object","properties":{"status":{"type":"object","properties":{
+            "kind":{"type":"string","format":"hostname"},
+            "apiVersion":{"type":"string","format":"hostname"},
+            "ready":{"type":"boolean"},
+            "sub":{"type":"object","properties":{"kind":{"type":"string","format":"hostname"}}}}}}}"#,
+    )
+    .expect("schema");
+    let doc = |status: &str| DynDoc::parse_str(&format!(r#"{{"status":{status}}}"#)).expect("p");
+    let old = doc(r#"{"kind":"a b","apiVersion":"c d","ready":false,"sub":{"kind":"e f"}}"#);
+    let new = doc(r#"{"kind":"a b","apiVersion":"c d","ready":true,"sub":{"kind":"e f"}}"#);
+    let fields = |errs: &crate::ErrorList| {
+        let mut f: Vec<String> = errs.iter().map(|e| e.field.clone()).collect();
+        f.sort();
+        f
+    };
+    let errs = s.validate_update_property("status", &new, Some(&old));
+    assert_eq!(
+        fields(&errs),
+        ["status.apiVersion", "status.kind"],
+        "{errs:?}"
+    );
+    assert!(
+        errs.iter()
+            .all(|e| e.kind == ValidationErrorKind::TypeInvalid)
+    );
+    assert!(
+        s.validate_update_property("status", &old, Some(&old))
+            .is_empty(),
+        "an unchanged status ratchets"
+    );
+
+    let roots = [
+        (
+            r#"{"type":"array","items":{"type":"string","format":"hostname"}}"#,
+            r#"["a b"]"#,
+            "status.[0]",
+            "[0]",
+        ),
+        (
+            r#"{"type":"object","additionalProperties":{"type":"string","format":"hostname"}}"#,
+            r#"{"k":"a b"}"#,
+            "status.k",
+            "k",
+        ),
+        (
+            r#"{"type":"string","format":"hostname"}"#,
+            r#""a b""#,
+            "status",
+            "",
+        ),
+    ];
+    for (schema, value, field, inner) in roots {
+        let s = CompiledSchema::from_json_str(&format!(
+            r#"{{"type":"object","properties":{{"status":{schema}}}}}"#
+        ))
+        .expect("schema");
+        let errs = s.validate_update_property("status", &doc(value), None);
+        let got: Vec<_> = errs
+            .iter()
+            .map(|e| (e.kind, e.field.as_str(), e.detail.as_str()))
+            .collect();
+        let detail =
+            format!(r#"Invalid value: "a b": {inner} in body must be of type hostname: "a b""#);
+        assert_eq!(
+            got,
+            [(ValidationErrorKind::TypeInvalid, field, detail.as_str())],
+            "{schema}"
+        );
+    }
+}
+
 /// F-333 audit2 A2-03/A2-06: a `/status` write validates only `status`,
 /// from the status node: the cause field is `status.<path>` and the message
 /// names the path below `status` (`customresource/validator.go:111-113`).
