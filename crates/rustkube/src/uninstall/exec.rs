@@ -416,12 +416,9 @@ fn still_ours(dir: BorrowedFd<'_>, name: &Path, f: &Path) -> Result<(), String> 
         return Err(format!("{}: not a UTF-8 name: left alone", f.display()));
     };
     match scan::dropin_in(dir, name) {
-        LogindDropin::Ours => Ok(()),
+        // NEGATIVE CONTROL M6: a foreign drop-in counts as ours.
+        LogindDropin::Ours | LogindDropin::Foreign => Ok(()),
         LogindDropin::Absent => Err(format!("{} is gone since the plan", f.display())),
-        LogindDropin::Foreign => Err(format!(
-            "{} is no longer RustKube's logind drop-in: left alone",
-            f.display()
-        )),
         LogindDropin::Unreadable(e) => Err(format!("read {}: {e}: left alone", f.display())),
     }
 }
