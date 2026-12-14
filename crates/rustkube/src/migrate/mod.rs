@@ -28,6 +28,7 @@ use crate::json::{self, Obj};
 use crate::snapshot::{Parsed, Spec, parse};
 use crate::{help, usage_or_json, wants_json};
 
+pub mod adopted_pv;
 pub mod bolt;
 pub mod bundle;
 pub mod ctb;
@@ -719,6 +720,10 @@ fn outcome_json(file: &Path, data_dir: &Path, o: &Outcome, failed: Option<&Error
         .raw(
             "restored_exported_pvs",
             &json::array(r.restored_exported_pvs.iter().map(|n| json::string(n))),
+        )
+        .raw(
+            "adopted_pv_records",
+            &json::array(r.adopted_pv_records.iter().map(|n| json::string(n))),
         )
         .raw(
             "reissued_legacy_sa_tokens",
