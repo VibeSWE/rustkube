@@ -6,7 +6,7 @@
 name: f340-proof
 on:
   push:
-    branches: ["t3/f340-proof-gha", "t3/f340-proof-gha-r2", "t3/f340-proof-gha-r3"]
+    branches: ["t3/f340-proof-gha", "t3/f340-proof-gha-r2", "t3/f340-proof-gha-r3", "t3/f340-proof-gha-r4"]
 permissions:
   contents: read
 concurrency:
@@ -106,8 +106,29 @@ jobs:
           name: f340-reboot-${{ matrix.side }}
           path: out
           retention-days: 14
+  oracle:
+    # the runtime-wipe pods on upstream v1.37.3 (single-node kind): reference only, never counted
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: wf
+      - name: Runtime wipe + kubelet restart on kind (upstream v1.37.3)
+        run: |
+          set +e -uo pipefail
+          sudo bash wf/.github/f340-proof/kind-wipe.sh "$PWD/out"
+          rc=$?; sudo chown -R "$(id -u)" out 2>/dev/null
+          { echo "### kind (upstream v1.37.3) rc=$rc"; cat out/cases.txt 2>/dev/null; } >> "$GITHUB_STEP_SUMMARY"
+          exit 0
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: f340-reboot-kind
+          path: out
+          retention-days: 14
   verdict:
-    needs: reboot
+    needs: [reboot, oracle]
     if: always()
     runs-on: ubuntu-24.04
     steps:
@@ -118,7 +139,7 @@ jobs:
       - name: NEG vs POS
         run: |
           set -uo pipefail
-          python3 -I - res/f340-reboot-neg/cases.txt res/f340-reboot-pos/cases.txt <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
+          python3 -I - res/f340-reboot-neg/cases.txt res/f340-reboot-pos/cases.txt res/f340-reboot-kind/cases.txt <<'PY' | tee -a "$GITHUB_STEP_SUMMARY"
           import sys
           def load(p):
               d, info = {}, []
@@ -133,15 +154,24 @@ jobs:
               except OSError:
                   pass
               return d, info
-          (n, ni), (p, pi) = load(sys.argv[1]), load(sys.argv[2])
-          print("| case | NEG (pre-fix 1105fe6be) | POS | reading |\n|---|---|---|---|")
+          (n, ni), (p, pi), (k, ki) = load(sys.argv[1]), load(sys.argv[2]), load(sys.argv[3])
+          tag = {}
+          for path in sys.argv[1:3]:
+              try:
+                  for l in open(path):
+                      f = l.split(None, 3)
+                      if len(f) == 4 and f[0] == "CASE" and f[3].startswith("["):
+                          tag[f[1]] = f[3].split("]", 1)[0] + "]"
+              except OSError:
+                  pass
+          print("| case | tag | NEG (previous round) | POS | kind (reference) | reading |\n|---|---|---|---|---|---|")
           bad = 0
           for c in sorted(set(n) | set(p)):
               a, b = n.get(c, "-"), p.get(c, "-")
               r = "discriminating" if (a != "PASS" and b == "PASS") else ("NON-DISCRIMINATING" if a == b == "PASS" else "POS FAIL")
               bad += b != "PASS"
-              print(f"| {c} | {a} | {b} | {r} |")
-          for side, lines in (("NEG", ni), ("POS", pi)):
+              print(f"| {c} | {tag.get(c, '')} | {a} | {b} | {k.get(c, '-')} | {r} |")
+          for side, lines in (("NEG", ni), ("POS", pi), ("KIND", ki)):
               for l in lines:
                   print(f"\n{side} {l}")
           print(f"\nPOS non-PASS counted cases: {bad}")
