@@ -2299,3 +2299,7 @@ fn refusals_name_a_sequence_that_works() {
         );
     }
 }
+
+// DO NOT LAND: r8 negative controls.
+#[path = "r8_nc_uninstall.rs"]
+mod r8_nc_uninstall;

@@ -551,6 +551,11 @@ pub fn our_aliases(bin: &Path) -> Vec<PathBuf> {
     out
 }
 
+// DO NOT LAND: r8 negative control.
+#[cfg(test)]
+#[path = "r8_nc_scan.rs"]
+mod r8_nc_scan;
+
 #[cfg(test)]
 mod tests {
     use super::*;

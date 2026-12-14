@@ -3994,4 +3994,8 @@ mod tests {
         write_atomic(&p, b"K10y::a.b\n", 0o600).unwrap();
         assert_eq!(std::fs::read_to_string(&p).unwrap(), "K10y::a.b\n");
     }
+
+    // DO NOT LAND: r8 negative controls.
+    #[path = "../../r8_nc_service.rs"]
+    mod r8_nc_service;
 }

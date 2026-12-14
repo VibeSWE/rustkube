@@ -639,3 +639,8 @@ pub fn read_file(p: &Path) -> std::io::Result<String> {
 
 #[cfg(test)]
 mod tests;
+
+// DO NOT LAND: r8 negative control.
+#[cfg(test)]
+#[path = "r8_nc_hostroles.rs"]
+mod r8_nc_hostroles;
