@@ -55,11 +55,14 @@ EOF
 }
 wait_phase() { # kc pod phase timeout
   for _ in $(seq 1 "$4"); do [ "$(kc "$1" get pod "$2" -o 'jsonpath={.status.phase}' 2>/dev/null)" = "$3" ] && return 0; sleep 1; done; return 1; }
+wait_sa() { # kc: the ServiceAccount controller creates default/default after the API is up
+  for _ in $(seq 1 120); do kc "$1" get serviceaccount default -n default >/dev/null 2>&1 && return 0; sleep 1; done; echo "no default/default ServiceAccount"; return 1; }
 pv_of() { kc "$1" get pvc "$2" -o 'jsonpath={.spec.volumeName}'; }
 pv_path() { kc "$1" get pv "$2" -o 'jsonpath={.spec.hostPath.path}{.spec.local.path}'; }
 
 hazards_on_k3s() { # K3s up (agent on, local-path provisioner): create the four volumes and record digests
   local kc=$K3S_KC p
+  wait_sa "$kc" || return 1
   mkdir -p "$HZ/present"; head -c 32768 /dev/urandom > "$HZ/present/sentinel.bin"
   (cd "$HZ/present" && sha256sum sentinel.bin > sentinel.sha); rm -rf "$HZ/absent"
   hostpath_pv_yaml rr-foreign "$HZ/present" | kc "$kc" apply -f -
@@ -91,6 +94,7 @@ hazards_strict_import() { # pre-cutover snapshot -> import WITHOUT --skip-reject
 
 hazards_on_rustkube() { # RustKube up with --adopt-k3s-local-path: hand off lp_ok only, then try every volume
   local kc=$RK_KC p
+  wait_sa "$kc" || return 1
   kc "$kc" annotate pv "$PV_LP_OK" local.csi.rustkube.io/ownership-handoff=true --overwrite >/dev/null
   pod_yaml rr-r-lp-ok rr-lp-ok read | kc "$kc" apply -f -
   for p in lp-del:rr-lp-del foreign:rr-foreign foreign-abs:rr-foreign-abs; do pod_yaml "rr-r-${p%%:*}" "${p#*:}" read | kc "$kc" apply -f - || true; done
