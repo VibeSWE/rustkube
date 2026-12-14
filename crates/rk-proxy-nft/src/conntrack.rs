@@ -872,9 +872,12 @@ impl UdpStaleFilter {
         }
         let backend = (entry.reply.src_ip, entry.reply.src_port);
         let dst = entry.orig.dst_ip;
-        // NEGATIVE CONTROL R4-2: an exact frontend decides alone.
-        if let Some(serving) = self.ip_frontends.get(&(dst, entry.orig.dst_port)) {
-            return !serving.contains(&backend);
+        if self
+            .ip_frontends
+            .get(&(dst, entry.orig.dst_port))
+            .is_some_and(|serving| !serving.contains(&backend))
+        {
+            return true;
         }
         let node_port = (dst.is_ipv6(), entry.orig.dst_port);
         if self
