@@ -1043,6 +1043,18 @@ where
         self.inner.known().contains_key(name)
     }
 
+    /// Test scaffolding of the r5 tests (DO NOT LAND): what r4 claims.
+    #[cfg(test)]
+    pub(crate) fn owns(&self, name: &str) -> bool {
+        self.is_known(name)
+    }
+
+    /// Test scaffolding of the r5 tests (DO NOT LAND): no operation runs.
+    #[cfg(test)]
+    pub(crate) async fn idle(&self, _name: &str) {
+        drop(self.inner.op.lock().await);
+    }
+
     /// The node name.
     #[must_use]
     pub fn node(&self) -> &str {
