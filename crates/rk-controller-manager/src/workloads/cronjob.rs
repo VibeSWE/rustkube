@@ -68,6 +68,15 @@ const NEXT_SCHEDULE_DELTA_NANOS: i128 = 100_000_000;
 const TOO_CLOSE: &str = "time difference between two schedules is less than 1 second";
 /// Go `maxDuration` in whole seconds (`time.Duration` is `int64` nanoseconds).
 const GO_MAX_DURATION_SECS: i64 = i64::MAX / 1_000_000_000;
+/// F-332: the most-recent-time walk gave up ([`MAX_WALK_STEPS`]).
+const TOO_MANY_STEPS: &str = "too many schedule times to walk to the most recent one";
+/// F-332: bound on `Next` calls in the most-recent-time walk (deliberately
+/// beyond upstream, whose loop at utils.go:148 has none): a valid dense
+/// schedule resumed after a long gap fits easily (a seasonal every-minute
+/// schedule a year later is ~130k calls); only a walk upstream would spend
+/// centuries on — or never finish, cycling through robfig's zero time —
+/// hits it.
+const MAX_WALK_STEPS: u32 = 1_000_000;
 
 /// A wall-clock instant with Go `time.Time` ordering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -163,11 +172,14 @@ pub(crate) enum Missed {
     Many,
 }
 
-/// `mostRecentScheduleTime`: `(earliestTime, mostRecentTime, missed)`.
+/// `mostRecentScheduleTime` (`pkg/controller/cronjob/utils.go:100-180`):
+/// `(earliestTime, mostRecentTime, missed)`.
 ///
-/// The number of missed schedules is derived arithmetically from the first
-/// two schedule times, so a CronJob that was down for years costs a handful
-/// of `Next` calls, not one per missed run.
+/// The number of missed schedules is estimated from the first two schedule
+/// times; the most recent time is then Go's literal walk from
+/// `potentialEarliest`, with the same sequence of `Next` calls (F-332-R5-2:
+/// `Next` is not monotone across a zone's offset changes, so no shortcut
+/// may skip calls), bounded by [`MAX_WALK_STEPS`].
 pub(crate) fn most_recent_schedule_time(
     cj: &CronJob,
     now: Wall,
@@ -220,7 +232,23 @@ pub(crate) fn most_recent_schedule_time(
     let elapsed = now.secs.saturating_sub(t1).min(GO_MAX_DURATION_SECS);
     let missed = elapsed / between + 1;
     let potential_earliest = t1.saturating_add((missed - 2).saturating_mul(between));
-    let most_recent = latest_activation(schedule, local, potential_earliest, now.secs);
+    // utils.go:148-150, literally. robfig gives up five years ahead with
+    // Go's zero time (`Schedule::next` returns `None`), which is not after
+    // `now`: the walk records it and goes on from year 1, as Go's does.
+    let next_go = |t: i64| next(t, 0).unwrap_or(rk_api_meta::wellknown::GO_ZERO_TIME_SECS);
+    let mut most_recent = None;
+    let mut t = next_go(potential_earliest);
+    let mut steps = 0_u32;
+    while t <= now.secs {
+        steps += 1;
+        if steps > MAX_WALK_STEPS {
+            return Err(TOO_MANY_STEPS);
+        }
+        most_recent = Some(t);
+        t = next_go(t);
+    }
+    // `mostRecentTime.IsZero()` (utils.go:176-178).
+    let most_recent = most_recent.filter(|t| *t != rk_api_meta::wellknown::GO_ZERO_TIME_SECS);
     let kind = if missed > 100 {
         Missed::Many
     } else if missed > 0 {
@@ -229,61 +257,6 @@ pub(crate) fn most_recent_schedule_time(
         Missed::None
     };
     Ok((earliest, most_recent, kind))
-}
-
-/// The last activation in `(after, now]`, or `None` — exactly what Go's
-/// walk `for t := schedule.Next(potentialEarliest); !t.After(now); t =
-/// schedule.Next(t)` (utils.go:148-150) ends on, in bounded work (F-332):
-/// Go's walk is one `Next` per activation, unbounded for a dense schedule
-/// after a long gap (`* * * 1-4 *` resumed after a year: 129,601 steps; an
-/// `@every 1s` with a centuries-old `lastScheduleTime`: billions).
-///
-/// * `@every d`: `Next(t) = t + d`, so the walk visits `after + k·d`; the
-///   last one is direct arithmetic.
-/// * Calendar specs: `Next` is non-decreasing in its argument, so the
-///   largest `x` in `[after, now)` with `Next(x) <= now` has `Next(x)` = the
-///   last activation `<= now`; a binary search over seconds finds it in at
-///   most 64 probes. robfig's `Next` gives up five years ahead (Go's zero
-///   time); a probe that hits that limit before `now` continues from four
-///   years on, so the probe stays "first activation after `x`, if `<= now`"
-///   and monotone. (Go's own walk restarts from year 1 on that zero time
-///   and never ends — e.g. `0 0 29 2 *` across 2100; this returns the
-///   activation the walk would have reached.)
-fn latest_activation(schedule: &Schedule, local: &Location, after: i64, now: i64) -> Option<i64> {
-    match schedule {
-        Schedule::Every(delay) => {
-            let d = i128::from((*delay).max(1));
-            let span = i128::from(now) - i128::from(after);
-            let k = span.div_euclid(d);
-            (k >= 1)
-                .then(|| i64::try_from(i128::from(after) + k * d).ok())
-                .flatten()
-        }
-        Schedule::Spec(_) => {
-            const FOUR_YEARS: i64 = 4 * 365 * 86_400;
-            let at_or_before = |mut x: i64| loop {
-                match schedule.next(x, 0, local) {
-                    Some(t) => break Some(t).filter(|t| *t <= now),
-                    None if x.saturating_add(FOUR_YEARS) < now => x += FOUR_YEARS,
-                    None => break None,
-                }
-            };
-            let first = at_or_before(after)?;
-            // Invariant: `Next(lo) <= now < Next(hi)` (`Next(now) > now`).
-            let (mut lo, mut hi, mut found) = (after, now, first);
-            while hi.saturating_sub(lo) > 1 {
-                let mid = lo + (hi - lo) / 2;
-                match at_or_before(mid) {
-                    Some(t) => {
-                        lo = mid;
-                        found = t;
-                    }
-                    None => hi = mid,
-                }
-            }
-            Some(found)
-        }
-    }
 }
 
 /// `nextScheduleTimeDuration`: how long until the next schedule time (plus
