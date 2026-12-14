@@ -338,22 +338,25 @@ enum Owner {
 }
 
 /// A bundled CustomResourceDefinition, by identity (`metadata.name`).
-#[derive(Clone, PartialEq, Eq)]
 struct Crd {
     id: String,
     group: String,
-    /// Its item kinds (`spec.names.kind`, `status.acceptedNames.kind`).
+    /// Every item kind it claims (`spec.names.kind`, `status.acceptedNames.kind`): the
+    /// names the table guards against collisions.
     item_names: BTreeSet<String>,
-    /// Its list kinds (`spec.names.listKind`, defaulting to `<kind>List`, and
-    /// `status.acceptedNames.listKind`).
+    /// Every list kind it claims (`spec.names.listKind`, inferred as `<kind>List` when
+    /// absent or malformed, and `status.acceptedNames.listKind`).
     list_names: BTreeSet<String>,
-    /// The kind its collection's items default to: the accepted kind, else the
-    /// spec's.
+    /// RC16FA-04-R: the ONE kind its objects carry — the accepted kind when populated
+    /// (what upstream serves and the planner compiles), else the spec's (a pending
+    /// definition).
     item_kind: String,
     /// Its served or stored versions.
     versions: BTreeSet<String>,
     /// Where its objects are stored, when the definition resolves one: `(plural,
-    /// namespaced)` — the accepted plural (else the spec's) and `spec.scope`.
+    /// namespaced)` — `spec.names.plural` (the planner's storage prefix) and
+    /// `spec.scope`. Unresolved when a required field is missing or any name or scope
+    /// field is malformed.
     resource: Result<(String, bool), String>,
 }
 
@@ -363,13 +366,38 @@ enum Class {
     Object,
     /// The generic `v1` `List`: heterogeneous items.
     Generic,
-    /// A typed list: its items take `av` and `kind` when they omit them, and may also
-    /// carry any of `kinds` (one owner's item kinds).
-    Typed {
-        av: String,
-        kind: String,
-        kinds: Vec<String>,
-    },
+    /// A typed list: its items take `av` and `kind` when they omit them.
+    Typed { av: String, kind: String },
+}
+
+/// RC16FA-04-Q: a CRD name or scope field.
+#[derive(Clone, Copy)]
+enum Field<'v> {
+    /// Missing or null (or an empty optional field).
+    Absent,
+    /// A non-empty string.
+    Str(&'v str),
+    /// Any other JSON type, or an empty string where a value is required.
+    Malformed,
+}
+
+impl<'v> Field<'v> {
+    /// The field at `path` of `v`.
+    fn at(v: &'v Value, path: &[&str], required: bool) -> Self {
+        match path.iter().try_fold(v, |cur, p| cur.get(p)) {
+            None | Some(Value::Null) => Self::Absent,
+            Some(Value::String(s)) if !s.is_empty() => Self::Str(s),
+            Some(Value::String(_)) if !required => Self::Absent,
+            Some(_) => Self::Malformed,
+        }
+    }
+
+    const fn str(self) -> Option<&'v str> {
+        match self {
+            Self::Str(s) => Some(s),
+            Self::Absent | Self::Malformed => None,
+        }
+    }
 }
 
 /// The non-empty string at `path`, if any.
@@ -382,18 +410,45 @@ impl Crd {
     fn of(v: &Value, n: usize) -> Self {
         let id = name_at(v, &["metadata", "name"]).map_or_else(|| format!("#{n}"), str::to_owned);
         let group = str_at(v, &["spec", "group"]).to_owned();
-        let spec_kind = name_at(v, &["spec", "names", "kind"]);
-        let accepted_kind = name_at(v, &["status", "acceptedNames", "kind"]);
-        let item_names: BTreeSet<String> = [spec_kind, accepted_kind]
+        let names = |f: &str, required: bool| Field::at(v, &["spec", "names", f], required);
+        let accepted = |f: &str| Field::at(v, &["status", "acceptedNames", f], false);
+        let (spec_kind, spec_list) = (names("kind", true), names("listKind", false));
+        let (spec_plural, scope) = (
+            names("plural", true),
+            Field::at(v, &["spec", "scope"], true),
+        );
+        let (accepted_kind, accepted_list) = (accepted("kind"), accepted("listKind"));
+        let namespaced = match scope.str() {
+            Some("Namespaced") => Some(true),
+            Some("Cluster") => Some(false),
+            _ => None,
+        };
+        let fields = [
+            spec_kind,
+            spec_list,
+            spec_plural,
+            names("singular", false),
+            scope,
+            accepted_kind,
+            accepted_list,
+            accepted("plural"),
+            accepted("singular"),
+        ];
+        let malformed = fields.iter().any(|f| matches!(f, Field::Malformed))
+            || (scope.str().is_some() && namespaced.is_none());
+        let item_names: BTreeSet<String> = [spec_kind.str(), accepted_kind.str()]
             .into_iter()
             .flatten()
             .map(str::to_owned)
             .collect();
-        let spec_list = name_at(v, &["spec", "names", "listKind"])
+        let inferred_list = spec_list
+            .str()
             .map(str::to_owned)
-            .or_else(|| spec_kind.map(|k| format!("{k}List")));
-        let accepted_list = name_at(v, &["status", "acceptedNames", "listKind"]).map(str::to_owned);
-        let list_names = [spec_list, accepted_list].into_iter().flatten().collect();
+            .or_else(|| spec_kind.str().map(|k| format!("{k}List")));
+        let list_names = [inferred_list, accepted_list.str().map(str::to_owned)]
+            .into_iter()
+            .flatten()
+            .collect();
         let mut versions: BTreeSet<String> = BTreeSet::new();
         for ver in v
             .pointer("/spec/versions")
@@ -414,28 +469,25 @@ impl Crd {
         {
             versions.extend(s.as_str().filter(|s| !s.is_empty()).map(str::to_owned));
         }
-        let plural = name_at(v, &["status", "acceptedNames", "plural"])
-            .or_else(|| name_at(v, &["spec", "names", "plural"]));
-        let namespaced = match str_at(v, &["spec", "scope"]) {
-            "Namespaced" => Some(true),
-            "Cluster" => Some(false),
-            _ => None,
-        };
         let resource = match (
-            group.is_empty(),
-            spec_kind,
-            plural,
+            malformed || group.is_empty() || versions.is_empty(),
+            spec_kind.str(),
+            spec_plural.str(),
             namespaced,
-            versions.is_empty(),
         ) {
-            (false, Some(_), Some(p), Some(ns), false) => Ok((p.to_owned(), ns)),
+            (false, Some(_), Some(p), Some(ns)) => Ok((p.to_owned(), ns)),
             _ => Err(format!(
-                "CustomResourceDefinition `{id}` has no usable spec.group, spec.names.kind, \
-                 plural, spec.scope or served version"
+                "CustomResourceDefinition `{id}` has a missing or malformed spec.group, \
+                 spec.names / status.acceptedNames field or spec.scope, or no served or stored \
+                 version"
             )),
         };
         Self {
-            item_kind: accepted_kind.or(spec_kind).unwrap_or_default().to_owned(),
+            item_kind: accepted_kind
+                .str()
+                .or(spec_kind.str())
+                .unwrap_or_default()
+                .to_owned(),
             id,
             group,
             item_names,
@@ -444,6 +496,29 @@ impl Crd {
             resource,
         }
     }
+}
+
+/// RC16FA-04-P: a definition document as its identity is compared — the whole parsed
+/// document, with only the TypeMeta a typed `CustomResourceDefinitionList` supplies
+/// filled in (JSON value equality ignores key order).
+fn crd_document(v: &Value) -> Value {
+    let mut d = v.clone();
+    if let Some(m) = d.as_object_mut() {
+        for (field, want) in [
+            ("apiVersion", "apiextensions.k8s.io/v1"),
+            ("kind", "CustomResourceDefinition"),
+        ] {
+            let omitted = match m.get(field) {
+                None | Some(Value::Null) => true,
+                Some(Value::String(s)) => s.is_empty(),
+                Some(_) => false,
+            };
+            if omitted {
+                m.insert(field.to_owned(), Value::from(want));
+            }
+        }
+    }
+    d
 }
 
 impl Kinds {
@@ -473,18 +548,21 @@ impl Kinds {
             builtin.scan(d, 0, None, &mut found);
         }
         let mut k = builtin;
+        let mut seen: BTreeMap<String, Value> = BTreeMap::new();
         for (n, v) in found.iter().enumerate() {
             let crd = Crd::of(v, n);
-            match k.crds.iter().position(|c| c.id == crd.id) {
-                Some(i) if k.crds.get(i) == Some(&crd) => {}
+            let doc = crd_document(v);
+            match seen.get(&crd.id) {
+                Some(first) if *first == doc => {}
                 Some(_) => {
                     return Err(incomplete(format!(
-                        "CustomResourceDefinition `{}` appears twice with different names, \
-                         versions or scope: refusing to guess which one the objects follow",
+                        "CustomResourceDefinition `{}` appears twice with different content: \
+                         refusing to guess which definition the objects follow",
                         crd.id
                     )));
                 }
                 None => {
+                    seen.insert(crd.id.clone(), doc);
                     let i = k.crds.len();
                     for name in &crd.item_names {
                         k.claim(&crd.group, name, Owner::CrdItem(i))?;
@@ -553,7 +631,6 @@ impl Kinds {
             Some(Owner::BuiltinList(kind)) => Ok(Class::Typed {
                 av: av.to_owned(),
                 kind: kind.to_owned(),
-                kinds: Vec::new(),
             }),
             Some(Owner::GenericList) if o.get("apiVersion") == Some(&Value::from("v1")) => {
                 Ok(Class::Generic)
@@ -568,7 +645,6 @@ impl Kinds {
                 Some(c) if c.resource.is_ok() => Ok(Class::Typed {
                     av: av.to_owned(),
                     kind: c.item_kind.clone(),
-                    kinds: c.item_names.iter().cloned().collect(),
                 }),
                 c => Err(incomplete(format!(
                     "a {k} of group `{g}` is the collection of a definition that resolves no \
@@ -623,7 +699,7 @@ impl Kinds {
                             .iter()
                             .for_each(|d| self.scan(d, depth + 1, None, found));
                     }
-                    Ok(Class::Typed { av, kind, .. }) => {
+                    Ok(Class::Typed { av, kind }) => {
                         let t = Some((av.as_str(), kind.as_str()));
                         items.iter().for_each(|d| self.scan(d, depth + 1, t, found));
                     }
@@ -640,15 +716,7 @@ impl Kinds {
 /// or empty) field is filled from the list, and a conflicting one is refused.
 /// RC16FA-04-H: every item of a typed list is an object (upstream decodes each entry
 /// as one); anything else, an array included, is refused before any defaulting.
-/// RC16FA-04-N: a bundled collection's items may also carry any other item kind of
-/// the same definition (`kinds`: its spec and accepted kinds).
-fn with_item_type(
-    mut d: Value,
-    list_kind: &str,
-    av: &str,
-    kind: &str,
-    kinds: &[String],
-) -> Result<Value, Error> {
+fn with_item_type(mut d: Value, list_kind: &str, av: &str, kind: &str) -> Result<Value, Error> {
     let m = match &mut d {
         Value::Object(m) => m,
         other => {
@@ -669,13 +737,9 @@ fn with_item_type(
             Some(Value::String(g)) => g.is_empty(),
             Some(_) => false,
         };
-        let also = field == "kind"
-            && got
-                .and_then(Value::as_str)
-                .is_some_and(|g| kinds.iter().any(|k| k == g));
         if omitted {
             m.insert(field.to_owned(), Value::String(want.to_owned()));
-        } else if got.and_then(Value::as_str) != Some(want) && !also {
+        } else if got.and_then(Value::as_str) != Some(want) {
             return Err(incomplete(format!(
                 "an item of a {list_kind} has {field} {}, but the list holds `{want}`: \
                  refusing to guess its type",
@@ -721,11 +785,7 @@ fn flatten(doc: Value, kinds: &Kinds, out: &mut Items, depth: usize) -> Result<(
             // The envelope's metadata first, whatever `items` holds (RC16FA-04-A).
             let list_rv = check_list(&o)?;
             let typed = match kinds.classify(&o)? {
-                Class::Typed {
-                    av,
-                    kind,
-                    kinds: alts,
-                } => Some((av, kind, alts)),
+                Class::Typed { av, kind } => Some((av, kind)),
                 Class::Generic | Class::Object => None,
             };
             let list_kind = group_kind(&o).1.to_owned();
@@ -746,7 +806,7 @@ fn flatten(doc: Value, kinds: &Kinds, out: &mut Items, depth: usize) -> Result<(
             }
             for d in a {
                 let d = match &typed {
-                    Some((av, kind, also)) => with_item_type(d, &list_kind, av, kind, also)?,
+                    Some((av, kind)) => with_item_type(d, &list_kind, av, kind)?,
                     None => d,
                 };
                 if let Some(l) = list_rv {
@@ -826,6 +886,12 @@ fn key_of(item: &Value, kinds: &Kinds) -> Result<String, String> {
         ));
     };
     let (plural, namespaced) = crd.resource.as_ref().map_err(String::clone)?;
+    if kind != crd.item_kind {
+        return Err(format!(
+            "{kind} `{name}`: CustomResourceDefinition `{}` serves its objects as kind `{}`",
+            crd.id, crd.item_kind
+        ));
+    }
     if !crd.versions.contains(version) {
         return Err(format!(
             "{kind} `{name}`: version `{version}` is neither served nor stored by \
@@ -898,6 +964,15 @@ pub fn read_bundle(data: &[u8]) -> Result<Source, Error> {
                     .to_owned(),
                 mandatory: true,
             });
+            continue;
+        }
+        // RC16FA-04-P: identical copies of one definition coalesce, compared as JSON
+        // values (key order aside; different ones were refused before flattening).
+        let crd = key.starts_with(registry::CUSTOMRESOURCEDEFINITIONS.prefix);
+        let same = |first: &SourceKv| {
+            serde_json::from_slice::<Value>(&first.value).is_ok_and(|f| f == item)
+        };
+        if crd && kvs.get(&key).is_some_and(same) {
             continue;
         }
         if kvs.contains_key(&key) {
