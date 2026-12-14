@@ -1334,6 +1334,7 @@ struct RtState {
     leaked: BTreeSet<String>,
     /// Remaining injected `start_container` failures per container name.
     fail_starts: HashMap<String, u32>,
+    rolled_back_starts: HashMap<String, u32>,
     /// F-301: remaining device-cgroup start refusals per container name.
     devcg_refusals: HashMap<String, u32>,
     /// F-301: the reported device cgroup answer (`None` = not reported).
@@ -1584,6 +1585,7 @@ impl FakeRuntime {
                     events: None,
                     leaked: BTreeSet::new(),
                     fail_starts: HashMap::new(),
+                    rolled_back_starts: HashMap::new(),
                     devcg_refusals: HashMap::new(),
                     device_cgroup: None,
                     lose_start_replies: HashMap::new(),
@@ -2063,10 +2065,23 @@ impl FakeRuntime {
         self.race_sandbox_on_next_create(pod_uid, handler);
     }
 
-    /// Fails the next `n` `start_container` calls of containers named `name`.
+    /// Fails the next `n` `start_container` calls of containers named `name`;
+    /// the container stays `Created`: the runtime's definite never-launched
+    /// result (`rustkube-rt`: the launcher was never spawned, F340-R3-4).
     pub fn fail_starts(&self, name: &str, n: u32) {
         lock(&self.inner.state)
             .fail_starts
+            .insert(name.to_owned(), n);
+    }
+
+    /// F340-R3-4: the next `n` `start_container` calls of containers named
+    /// `name` fail like `rustkube-rt`'s launch rollback once a launcher ran
+    /// (a payload may have run): no `ContainerStarted`, the container is
+    /// `Exited` with the synthesized start-failure code 128 and no start
+    /// time, and the call fails.
+    pub fn roll_back_starts(&self, name: &str, n: u32) {
+        lock(&self.inner.state)
+            .rolled_back_starts
             .insert(name.to_owned(), n);
     }
 
@@ -2949,6 +2964,28 @@ impl PodRuntime for FakeRuntime {
                 RtInner::op(&mut st, format!("start_failed {name}"));
                 drop(st);
                 return ready(Err(rt_err(format!("injected start failure for {name:?}"))));
+            }
+            if let Some(n) = st.rolled_back_starts.get_mut(&name).filter(|n| **n > 0) {
+                *n -= 1;
+                RtInner::op(&mut st, format!("start_rolled_back {name}"));
+                if let Some(c) = st
+                    .containers
+                    .get_mut(id)
+                    .filter(|c| c.info.state == ContainerRunState::Created)
+                {
+                    c.info.state = ContainerRunState::Exited;
+                    c.info.logs_drained = Some(true);
+                    c.info.exit = Some(ContainerExit {
+                        code: 128,
+                        signal: 0,
+                        reason: "Error".to_owned(),
+                        finished_ns: now,
+                    });
+                    let uid = c.info.pod_uid.clone();
+                    RtInner::emit(&st, &uid, id, RuntimeEventKind::ContainerExited);
+                }
+                drop(st);
+                return ready(Err(rt_err(format!("launch failed for {name:?}"))));
             }
             if let Some(n) = st.devcg_refusals.get_mut(&name).filter(|n| **n > 0) {
                 *n -= 1;
