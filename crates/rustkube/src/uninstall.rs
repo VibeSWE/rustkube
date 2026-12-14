@@ -255,10 +255,9 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     let opts = Options {
         keep_data: a.keep_data,
     };
-    let (sc, scan_warnings) = scan::scan(&layout);
-    warnings.extend(scan_warnings);
-    let mut pl = plan(&layout, &sc, opts);
-    // S2: on a dual-role host an unsafe fixed tree is skipped and reported.
+    // S2 / R6-3 / R6-4: on a dual-role host every path of the table is
+    // checked BEFORE the scan: an unsafe one is neither read (CNI
+    // journals, cgroups) nor acted on, and is reported.
     let problems = if layout.fixed_layout {
         match crate::colocation::rendered_path_problems(&crate::colocation::Host, None) {
             Ok(p) => p,
@@ -267,6 +266,10 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
     } else {
         Vec::new()
     };
+    layout.unsafe_paths.clone_from(&problems);
+    let (sc, scan_warnings) = scan::scan(&layout);
+    warnings.extend(scan_warnings);
+    let mut pl = plan(&layout, &sc, opts);
     skip_unsafe_targets(&mut pl, &problems);
     if let Err(msg) = guard_removals(&layout, &pl.steps, a.keep_data) {
         return refuse(out, err, as_json, &format!("{msg}: nothing was changed"));
@@ -529,30 +532,61 @@ fn fixed_layout(
     }
 }
 
-/// S2: removes from `pl` every recursive removal that equals, holds or
-/// lies in a path of `problems` ([`crate::colocation::rendered_path_problems`]
-/// on a host with both roles: a symlink, a mount point, a file where a
-/// directory belongs, or the tree an outside path aliases) and reports it
-/// as kept.
+/// S2 / R6-3 / R6-4: removes from `pl` every step that acts on a path
+/// that equals, holds or lies in a path of `problems`
+/// ([`crate::colocation::rendered_path_problems`] on a host with both
+/// roles: a symlink, a mount point, a file where a directory belongs, or
+/// the tree an outside path aliases) and reports it as kept: tree and file
+/// removals, cgroup kills and removals, unmounts, and the CNI `DEL` of a
+/// journal read there, with the deletion of the host interfaces only such
+/// a journal names.
 pub fn skip_unsafe_targets(pl: &mut Plan, problems: &[(PathBuf, String)]) {
-    let mut skipped = Vec::new();
-    pl.steps.retain(|st| {
-        let Step::RemoveTree(t) = st else {
-            return true;
-        };
-        match problems
+    let unsafe_why = |t: &Path| {
+        problems
             .iter()
             .find(|(p, _)| p.starts_with(t) || t.starts_with(p))
-        {
-            Some((_, why)) => {
-                skipped.push(Kept {
-                    what: t.display().to_string(),
-                    why: format!("not removed, unsafe: {why}"),
-                });
-                false
+            .map(|(_, why)| why.clone())
+    };
+    let mut skipped = Vec::new();
+    let mut dropped_links: Vec<String> = Vec::new();
+    let mut named_links: Vec<String> = Vec::new();
+    pl.steps.retain(|st| {
+        let (target, what) = match st {
+            Step::RemoveTree(t) | Step::RemoveFile(t) | Step::RemoveCgroup(t) => {
+                (t.as_path(), "not removed")
             }
-            None => true,
+            Step::KillCgroup(t) => (t.as_path(), "not killed"),
+            Step::Unmount(t) => (t.as_path(), "not unmounted"),
+            Step::CniDel(a) => (a.state_dir.as_path(), "no CNI DEL"),
+            _ => return true,
+        };
+        let Some(why) = unsafe_why(target) else {
+            if let Step::CniDel(a) = st {
+                named_links.extend(a.host_ifaces.iter().cloned());
+            }
+            return true;
+        };
+        if let Step::CniDel(a) = st {
+            dropped_links.extend(a.host_ifaces.iter().cloned());
         }
+        skipped.push(Kept {
+            what: st.target(),
+            why: format!("{what}, unsafe: {why}"),
+        });
+        false
+    });
+    pl.steps.retain(|st| {
+        let Step::DeleteLink(l) = st else {
+            return true;
+        };
+        if dropped_links.contains(l) && !named_links.contains(l) {
+            skipped.push(Kept {
+                what: l.clone(),
+                why: "not deleted, unsafe: only an unsafe CNI journal names it".to_owned(),
+            });
+            return false;
+        }
+        true
     });
     pl.kept.extend(skipped);
 }
