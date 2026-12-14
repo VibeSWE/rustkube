@@ -5758,14 +5758,15 @@ mod tests {
         }
 
         // A Go-format record with the same huge grace keeps Go's start:
-        // stored `floor(T - 8446744073.709551616)`, moved forward by the
-        // wrapped grace and 5 s: `T + 4.709551616` (as Go computes it).
+        // `300e9 s` wraps to `+4852094820.647174144 s`, stored
+        // `floor(T + 4852094820.647174144)`; the start recovered from it is
+        // `T - 0.647174144`, plus 5 s: `T + 4.352825856` (as Go computes it).
         let mut pod = rk_api_core::Pod::default();
         pod.spec.node_name = "n1".to_owned();
         pod.metadata.creation_timestamp = Time::from_unix_seconds(T - 100);
         delete(&mut pod, Some(G), Time::from_unix_seconds(T));
         round_trip(&mut pod);
-        assert_eq!(stamp(&pod), (Some(T - 8_446_744_074), Some(G)));
+        assert_eq!(stamp(&pod), (Some(T + 4_852_094_820), Some(G)));
         let plan = delete(&mut pod, Some(5), now);
         assert_eq!((plan.grace, stamp(&pod)), (5, (Some(T + 4), Some(5))));
     }

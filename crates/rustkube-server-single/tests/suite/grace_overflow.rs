@@ -278,13 +278,12 @@ async fn max_termination_grace_pod_survives_restart_and_delete() {
     handle.shutdown().await.unwrap();
 }
 
-/// Admin client cert + key of `handle`.
-fn admin_cert(handle: &ServerHandle) -> (String, String) {
-    let kc = rk_authn::AdminKubeconfig::parse_yaml(
+/// The admin kubeconfig of `handle` (client cert + key).
+fn admin_kubeconfig(handle: &ServerHandle) -> rk_authn::AdminKubeconfig {
+    rk_authn::AdminKubeconfig::parse_yaml(
         &std::fs::read_to_string(handle.kubeconfig_path()).unwrap(),
     )
-    .unwrap();
-    (kc.client_cert_pem, kc.client_key_pem)
+    .unwrap()
 }
 
 /// Admin request over HTTPS with a body of `content_type`.
@@ -296,13 +295,13 @@ async fn admin_request(
     body: &'static [u8],
 ) -> (u16, String) {
     let ca = handle.pki().ca_cert_pem().to_owned();
-    let (cert, key) = admin_cert(handle);
+    let kc = admin_kubeconfig(handle);
     raw_https_request_body(
         handle.local_addr(),
         method,
         path,
         &ca,
-        Some((cert.as_str(), key.as_str())),
+        Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str())),
         &[
             ("content-type", content_type),
             ("accept", "application/json"),
