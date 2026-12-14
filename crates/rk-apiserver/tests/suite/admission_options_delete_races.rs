@@ -38,7 +38,7 @@ use tokio::sync::Notify;
 
 /// A clock the test moves by hand (whole seconds).
 #[derive(Clone)]
-struct TestClock(Arc<AtomicI64>);
+pub(super) struct TestClock(pub(super) Arc<AtomicI64>);
 
 impl Clock for TestClock {
     fn now(&self) -> Time {
@@ -47,7 +47,7 @@ impl Clock for TestClock {
 }
 
 /// 2027-01-15T08:00:00Z.
-const T0: i64 = 1_800_000_000;
+pub(super) const T0: i64 = 1_800_000_000;
 
 pub(super) fn rv_of(v: &Value) -> Value {
     v["metadata"]["resourceVersion"].clone()
