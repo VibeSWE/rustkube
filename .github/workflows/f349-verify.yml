@@ -1,0 +1,191 @@
+# DO NOT LAND: F-349 r4 branch-only verify. HEAD: fmt, xtask ci-fast, clippy
+# -D warnings (all targets; lib+bins), nextest rk-kubelet (lib + suite) +
+# doctests, shipped-server neighbours, MSRV. NEG (old kubelet + the test)
+# must fail the F-349 test on its intended assertion.
+name: F-349 verify r4b
+
+on:
+  push:
+    branches:
+      - t3/rc17-f349-verify-r4b*
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_BUILD_JOBS: "2"
+  HEAD_REV: 324e7dbf36a210cb615ca21c4e2017bcca3f0897
+  SLICE1_REV: d94d4252b3ac7875228daa27cdf2dca759298f1d
+  NEG_REV: 5d8013626311db8e7b8ee41d33f96f92868d5b45
+
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_REV }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+        with: { components: "clippy, rustfmt" }
+      - run: git log --oneline -3
+      - name: fmt
+        run: cargo fmt --all -- --check
+      - name: xtask lints
+        run: cargo xtask ci-fast
+      - name: clippy
+        run: >-
+          cargo clippy --locked -p rk-kubelet
+          --no-deps --all-targets -- -D warnings
+      - name: clippy (lib + bins, no dev-dep feature unification)
+        run: >-
+          cargo clippy --locked -p rk-kubelet
+          --no-deps --lib --bins -- -D warnings
+
+  test-crates:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_REV }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -1
+      - name: nextest rk-kubelet (lib + suite)
+        run: |
+          set -o pipefail
+          cargo nextest run --locked --no-fail-fast -p rk-kubelet 2>&1 | tee kubelet.log
+      - name: every F-349 test ran and passed
+        if: always()
+        run: |
+          for t in termination::pre_stop_and_full_grace_survive_a_failed_kill_inventory \
+                   termination::a_shutdown_replacing_a_kill_still_waiting_on_its_inventory_keeps_the_hook \
+                   termination::a_shutdown_during_pre_stop_never_reruns_the_hook \
+                   termination::a_shorter_delete_grace_bounds_a_retried_disruption_kill \
+                   termination::a_replacement_kill_runs_each_owed_hook_once \
+                   termination::a_replacement_kill_whose_inventory_failed_runs_each_owed_hook_once \
+                   termination::a_delete_during_a_slow_retry_inventory_sets_the_dispatched_grace \
+                   termination::a_zero_grace_delete_during_a_slow_retry_inventory_skips_the_hook \
+                   termination::a_failed_replacement_inventory_after_pre_stop_keeps_the_shutdown_grace \
+                   termination::a_one_second_grace_still_runs_the_hook_after_a_failed_inventory \
+                   advanced::a_shutdown_during_an_eviction_inventory_retry_caps_its_grace \
+                   kill_grace::a_slow_killing_event_never_eats_the_hook_grace \
+                   kill_grace::a_late_shorter_shutdown_replaces_a_pending_inventory \
+                   kill_grace::a_shutdown_interrupts_a_long_inventory_backoff \
+                   kill_grace::a_finished_jobs_sidecar_takes_a_shutdown_cap \
+                   kill_grace::a_longer_delete_never_lifts_the_spec_cap_of_a_shutdown \
+                   kill_grace::a_failed_restart_stop_never_reruns_the_hook_at_termination; do
+            grep -E "PASS .*$t\$" kubelet.log || { echo "MISSING/FAILED: $t"; exit 1; }
+          done
+      - name: doctests rk-kubelet
+        run: cargo test --doc --locked -p rk-kubelet
+
+  suite:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_REV }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -1
+      - name: shipped-server suite (termination neighbours)
+        run: |
+          set -o pipefail
+          cargo nextest run --locked --no-fail-fast -p rustkube-server-single --test suite \
+            -E 'test(node_shutdown) | test(pod_logs) | test(workloads) | test(conformance_controllers)' \
+            2>&1 | tee suite.log
+
+  negative-control:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.NEG_REV }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - uses: taiki-e/install-action@nextest
+      - run: git log --oneline -3
+      - name: build
+        run: cargo nextest run --locked -p rk-kubelet --test suite --no-run
+      - name: F349-R3-1..6 fail on r3 for their stated reasons
+        run: |
+          set +e
+          cargo nextest run --locked --no-fail-fast -p rk-kubelet --test suite \
+            -E 'test(kill_grace::) | test(termination::)' > neg.log 2>&1
+          echo "rc=$?"
+          set -e
+          grep -nE "^\s+(PASS|FAIL|TIMEOUT) |panicked|Summary" neg.log | head -80
+          grep -n -A4 "panicked" neg.log | cut -c1-400 | head -80
+          bad=0
+          want() { grep -qE "$1" neg.log || { echo "NOT SEEN: $1"; bad=1; }; }
+          want "FAIL .*kill_grace::a_slow_killing_event_never_eats_the_hook_grace"
+          want "preStop lost to a slow Killing event"
+          want "FAIL .*kill_grace::a_late_shorter_shutdown_replaces_a_pending_inventory"
+          want "timed out waiting for: stopped promptly after the shorter shutdown"
+          want "FAIL .*kill_grace::a_shutdown_interrupts_a_long_inventory_backoff"
+          want "timed out waiting for: stopped within the 10 s shutdown group"
+          want "FAIL .*kill_grace::a_finished_jobs_sidecar_takes_a_shutdown_cap"
+          want "timed out waiting for: capped sidecar re-kill"
+          want "FAIL .*kill_grace::a_longer_delete_never_lifts_the_spec_cap_of_a_shutdown"
+          want "want min\\(60 s DELETE, 20 s group, 5 s spec\\) less the 1 s hook"
+          want "FAIL .*kill_grace::a_failed_restart_stop_never_reruns_the_hook_at_termination"
+          want "re-run after its failed restart stop"
+          # R2-1 amended for K3: on r3 the held Killing event of b still delays b's hook.
+          want "FAIL .*termination::a_replacement_kill_runs_each_owed_hook_once"
+          want "FAIL .*termination::a_replacement_kill_whose_inventory_failed_runs_each_owed_hook_once"
+          want "timed out waiting for: both hooks dispatched"
+          if grep -E "FAIL .*termination::" neg.log | grep -vE "a_replacement_kill_(runs|whose_inventory_failed_runs)_each_owed_hook_once"; then
+            echo "another r3 scenario failed on r3"; bad=1
+          fi
+          test "$bad" -eq 0
+
+  slices:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.SLICE1_REV }}", fetch-depth: 0 }
+      - uses: dtolnay/rust-toolchain@1.100.1
+      - run: git log --oneline -2
+      - name: slice 1 compiles alone (all targets)
+        run: cargo check --locked -p rk-kubelet --all-targets
+
+  msrv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - name: swap
+        run: |
+          sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+          sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+      - uses: actions/checkout@v4
+        with: { ref: "${{ env.HEAD_REV }}" }
+      - uses: dtolnay/rust-toolchain@1.85.0
+      - name: MSRV check of the touched crates
+        run: cargo check --locked -p rk-kubelet -p rustkube-server-single --all-targets
