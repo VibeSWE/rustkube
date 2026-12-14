@@ -1933,7 +1933,6 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         // the programming path below (which flushes base chains and deletes
         // discovered chains/sets).
         let create = self.plan_table_creation()?;
-        let fresh = matches!(create, TableCreate::Exclusive(_)); // NEGATIVE CONTROL R4-4
 
         // Inspect existing kernel table objects on first startup, full-resync recovery, or
         // when a prior cleanup ENOENT left active-generation verification pending so we allocate
@@ -2114,9 +2113,6 @@ impl<B: NftBackend> ProxyNftApplier<B> {
         self.adopt_state_config(&state.config);
         self.tracker = next_tracker;
         self.udp_committed = Some(udp_target);
-        if fresh {
-            self.udp_reconciled = self.udp_committed.clone();
-        }
         self.pending_cleanup.verify_active_gen = false;
         if !used_merged_single {
             self.pending_cleanup.extend_from(&compiled.cleanup_targets);
