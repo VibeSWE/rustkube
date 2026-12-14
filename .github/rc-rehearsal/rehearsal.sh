@@ -131,7 +131,26 @@ log "[4] FENCE -> stop RustKube -> snapshot -> export"
 "${RR[@]}" fence --manifest "$W/run.json" 2>&1 | tee -a "$O/rehearsal.log"
 # Rollback stop: the full stop (every pod, runtime, rustkube_* tables, units) keeping the data dir for the snapshot.
 journalctl -u rustkube.service --no-pager >"$O/rk.log" 2>/dev/null || true
-"$B/rustkube" uninstall --keep-data --bin "$RCB/rustkube" -o json >"$O/uninstall.json" 2>&1 || { cat "$O/uninstall.json"; exit 1; }
+# An incomplete uninstall is a CASE (it is the operator's rollback step), not the end of the rehearsal: the rollback
+# goes on only when the server and its runtime are really gone (the snapshot needs a stopped server).
+URC=0; "$B/rustkube" uninstall --keep-data --bin "$RCB/rustkube" -o json >"$O/uninstall.json" 2>&1 || URC=$?
+if [ "$URC" = 0 ]; then case_line rollback_uninstall PASS "rustkube uninstall --keep-data: ok, nothing left"
+else
+  case_line rollback_uninstall FAIL "rustkube uninstall rc=$URC: $(python3 -I - "$O/uninstall.json" <<'PY2'
+import collections, json, sys
+try:
+    d = json.loads(open(sys.argv[1]).read().strip().splitlines()[-1])
+except (OSError, ValueError, IndexError) as e:
+    print(f"no JSON result ({e})"); sys.exit()
+bad = collections.Counter((s["action"], s.get("error", "")) for s in d.get("steps", []) if s.get("status") == "failed")
+print("; ".join(f"{n}x {a}: {e}" for (a, e), n in bad.items()) or "no failed step", f"| left={len(d.get('left') or [])}",
+      f"residue={len(d.get('residue') or [])}")
+PY2
+)"
+  alive=""; for c in rustkube rustkube-anchor rustkube-rt; do pgrep -x "$c" >/dev/null && alive+=" $c"; done
+  systemctl is-active --quiet rustkube.service && alive+=" rustkube.service"
+  [ -z "$alive" ] || { cat "$O/uninstall.json"; log "server/runtime still running after uninstall:$alive"; exit 1; }
+fi
 RK_PID=
 "$B/rustkube" ctl snapshot save "$W/fence.rksnap" --data-dir "$RK_DATA" -o json >"$O/save.json"
 FENCE_REV=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["header"]["head_rev"])' "$O/save.json")
