@@ -1621,6 +1621,10 @@ fn fail(err: &mut dyn Write, msg: &str) -> u8 {
 }
 
 #[cfg(test)]
+#[path = "r5_nc.rs"]
+mod r5_nc;
+
+#[cfg(test)]
 mod tests {
     use rustkube_server_single::pod_overlay::PodNetworkBackend;
 

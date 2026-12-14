@@ -1508,3 +1508,6 @@ fn a_colocated_host_must_be_in_the_default_layout() {
     layout.add_agent(&facts);
     assert_eq!(layout.agent, Some(facts));
 }
+
+#[path = "../r5_nc_uninstall.rs"]
+mod r5_nc_uninstall;
