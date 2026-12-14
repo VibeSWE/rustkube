@@ -1,0 +1,120 @@
+name: F-340 verify r3 (s9 re-check)
+on:
+  push:
+    branches:
+    - t3/rc17-f340-verify-r3*
+permissions:
+  contents: read
+env:
+  CARGO_TERM_COLOR: never
+  CARGO_PROFILE_DEV_DEBUG: '0'
+  CARGO_BUILD_JOBS: '2'
+  HEAD_REV: dc85fa607fcd86a1a41c671634ac4f1701ef6015
+  NC_REV: ab407f4fe82eb9aecbb9569221959287d3e7c25d
+jobs:
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    steps:
+    - name: swap
+      run: 'sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+
+        sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+
+        sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+
+        '
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ env.HEAD_REV }}
+        fetch-depth: 0
+    - uses: dtolnay/rust-toolchain@1.100.1
+      with:
+        components: clippy, rustfmt
+    - run: git log --oneline -10
+    - name: fmt
+      run: cargo fmt --all -- --check
+    - name: xtask lints
+      run: cargo xtask ci-fast
+    - name: clippy
+      run: cargo clippy --locked -p rustkube-rt -p rk-kubelet -p rustkube-kubelet-rt --no-deps --all-targets -- -D warnings
+    - name: clippy (lib + bins, no dev-dep feature unification)
+      run: cargo clippy --locked -p rustkube-rt -p rk-kubelet -p rustkube-kubelet-rt --no-deps --lib --bins -- -D warnings
+    - name: clippy rustkube-server-single (cri)
+      run: cargo clippy --locked -p rustkube-server-single --features cri --no-deps --lib --tests -- -D warnings
+  slices:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+        - slice: s9
+          rev: dc85fa607fcd86a1a41c671634ac4f1701ef6015
+          pkgs: -p rk-kubelet -p rustkube-rt -p rustkube-kubelet-rt
+    steps:
+    - name: swap
+      run: 'sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+
+        sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+
+        sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+
+        '
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ matrix.rev }}
+        fetch-depth: 0
+    - uses: dtolnay/rust-toolchain@1.100.1
+      with:
+        components: clippy
+    - run: git log --oneline -1
+    - name: slice alone compiles + clippy
+      run: cargo clippy --locked ${{ matrix.pkgs }} --no-deps --all-targets -- -D warnings
+  test-rt:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+    - name: swap
+      run: 'sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup
+
+        sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+
+        sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+
+        '
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ env.HEAD_REV }}
+        fetch-depth: 0
+    - uses: dtolnay/rust-toolchain@1.100.1
+    - uses: taiki-e/install-action@nextest
+    - name: nextest rustkube-rt + rustkube-kubelet-rt
+      run: 'set -o pipefail
+
+        cargo nextest run --locked --no-fail-fast -p rustkube-rt -p rustkube-kubelet-rt 2>&1 | tee rt.log
+
+        '
+    - name: every new F-340 rt test ran and passed
+      if: always()
+      run: "for t in f340_r2_9_an_unopenable_sandbox_directory_is_unknown_never_lost \\\n         f340_r2_9_an_unverifiable_shared_pid_namespace_is_unknown \\\n         f340_r2_10_one_unverifiable_sandbox_never_hides_the_others\
+        \ \\\n         f340_userns_check_tells_a_mismatch_from_a_failed_look \\\n         f340_inconclusive_pin_check_is_retryable_never_not_ready; do\n  grep -E \"PASS .*::$t\\$\" rt.log || { echo \"MISSING/FAILED:\
+        \ $t\"; exit 1; }\ndone\nif grep -E \"skipped: this user reads mode-000\" rt.log; then echo \"EACCES not injectable\"; exit 1; fi\n"
+    - name: doctests
+      run: cargo test --doc --locked -p rustkube-rt -p rustkube-kubelet-rt
+  msrv:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+    - name: swap
+      run: 'sudo fallocate -l 16G /swapfile-ci && sudo chmod 600 /swapfile-ci
+
+        sudo mkswap /swapfile-ci >/dev/null && sudo swapon /swapfile-ci
+
+        '
+    - uses: actions/checkout@v4
+      with:
+        ref: ${{ env.HEAD_REV }}
+    - uses: dtolnay/rust-toolchain@1.85.0
+    - name: MSRV check of the touched crates
+      run: cargo check --locked -p rustkube-rt -p rk-kubelet -p rustkube-kubelet-rt --all-targets
