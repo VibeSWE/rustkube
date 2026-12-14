@@ -1,7 +1,7 @@
 //! Read-only host scan for [`super::plan`]: never changes anything.
 
 use std::os::fd::AsFd as _;
-use std::os::unix::fs::MetadataExt as _;
+use std::os::unix::ffi::OsStrExt as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -112,7 +112,7 @@ pub fn scan(layout: &Layout, handles: &Handles) -> (Scan, Vec<String>) {
             s.existing.push(p.clone());
         }
     }
-    s.aliases = our_aliases(&layout.bin);
+    s.aliases = our_aliases(handles, &layout.bin);
     if layout.etc_keep.is_some() {
         s.etc_children = handles.entries(&layout.etc_dir);
     }
@@ -253,14 +253,27 @@ fn scan_cni(
     warnings: &mut Vec<String>,
 ) {
     let journal = rk_cni::ResultJournal::new(through);
-    let lists = [
-        journal.list_committed(),
-        journal.list_pending(),
-        journal.list_deleting(),
+    // R8-4: the strict scans, so a record that is not used (a symlink, a
+    // record on another mount, undecodable) is reported, never silent.
+    let scans = [
+        journal.scan_committed(),
+        journal.scan_pending(),
+        journal.scan_deleting(),
     ];
-    for list in lists {
-        let entries = match list {
-            Ok(e) => e,
+    for scanned in scans {
+        let entries = match scanned {
+            Ok(sc) => {
+                for (path, why) in &sc.malformed {
+                    warnings.push(format!(
+                        "CNI journal {}: record {} not used (no CNI DEL, no link deletion): \
+                         {why}",
+                        state_dir.display(),
+                        path.file_name()
+                            .map_or_else(String::new, |n| n.to_string_lossy().into_owned())
+                    ));
+                }
+                sc.entries
+            }
             Err(e) => {
                 warnings.push(format!("read CNI journal {}: {e}", state_dir.display()));
                 continue;
@@ -535,39 +548,52 @@ pub fn parse_nft_tables(text: &str) -> Vec<(String, String)> {
 
 /// [`BIN_ALIASES`] next to `bin` that are links to it (symlink to a file
 /// named `rustkube` / resolving to `bin`, or a hard link), plus our marked
-/// [`UNINSTALL_SCRIPT`].
+/// [`UNINSTALL_SCRIPT`]. F-324 R8-6: the evidence is read relative to the
+/// bin dir's handle (a root of this uninstall), never by name; the plan
+/// pins it and [`Handles::act_pinned`] checks it again before the unlink.
 #[must_use]
-pub fn our_aliases(bin: &Path) -> Vec<PathBuf> {
-    let Some(dir) = bin.parent() else {
+pub fn our_aliases(handles: &Handles, bin: &Path) -> Vec<PathBuf> {
+    use rustix::fs::{AtFlags, FileType};
+    let (Some(dir), Some(bin_name)) = (bin.parent(), bin.file_name()) else {
         return Vec::new();
     };
-    let bin_id = std::fs::metadata(bin).ok().map(|m| (m.dev(), m.ino()));
+    let Ok(Some(fd)) = handles.dir(dir) else {
+        return Vec::new();
+    };
+    let id = |name: &std::ffi::OsStr, flags: AtFlags| {
+        rustix::fs::statat(&fd, name, flags)
+            .ok()
+            .map(|st| (st.st_dev, st.st_ino, FileType::from_raw_mode(st.st_mode)))
+    };
+    let bin_id = id(bin_name, AtFlags::SYMLINK_NOFOLLOW)
+        .filter(|(.., t)| *t == FileType::RegularFile)
+        .map(|(d, i, _)| (d, i));
     let mut out = Vec::new();
     for name in BIN_ALIASES {
-        let p = dir.join(name);
-        let Ok(meta) = p.symlink_metadata() else {
+        let n = std::ffi::OsStr::new(name);
+        let Some((dev, ino, kind)) = id(n, AtFlags::SYMLINK_NOFOLLOW) else {
             continue;
         };
-        let ours = if meta.file_type().is_symlink() {
-            let target_named = std::fs::read_link(&p)
-                .is_ok_and(|t| t.file_name().is_some_and(|n| n == "rustkube"));
-            let same = std::fs::metadata(&p)
-                .ok()
-                .is_some_and(|m| Some((m.dev(), m.ino())) == bin_id);
+        let ours = if kind == FileType::Symlink {
+            let target_named = rustix::fs::readlinkat(&fd, n, Vec::new()).is_ok_and(|t| {
+                Path::new(std::ffi::OsStr::from_bytes(t.as_bytes()))
+                    .file_name()
+                    .is_some_and(|f| f == "rustkube")
+            });
+            let same =
+                id(n, AtFlags::empty()).map(|(d, i, _)| (d, i)) == bin_id && bin_id.is_some();
             target_named || same
         } else {
-            meta.is_file() && Some((meta.dev(), meta.ino())) == bin_id
+            kind == FileType::RegularFile && Some((dev, ino)) == bin_id
         };
         if ours {
-            out.push(p);
+            out.push(dir.join(name));
         }
     }
-    let script = dir.join(UNINSTALL_SCRIPT);
-    let marked = script.symlink_metadata().is_ok_and(|m| m.is_file())
-        && std::fs::read_to_string(&script)
-            .is_ok_and(|t| t.lines().take(5).any(|l| l == UNINSTALL_SCRIPT_MARKER));
+    let marked = super::handles::read_in(fd.as_fd(), UNINSTALL_SCRIPT)
+        .is_some_and(|t| t.lines().take(5).any(|l| l == UNINSTALL_SCRIPT_MARKER));
     if marked {
-        out.push(script);
+        out.push(dir.join(UNINSTALL_SCRIPT));
     }
     out
 }
@@ -689,7 +715,9 @@ mod tests {
             format!("#!/bin/sh\n{UNINSTALL_SCRIPT_MARKER}\nexec rustkube uninstall \"$@\"\n"),
         )
         .unwrap();
-        let mut got = our_aliases(&bin);
+        let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").unwrap();
+        let h = Handles::open(&[d.to_path_buf()], &mountinfo).unwrap();
+        let mut got = our_aliases(&h, &bin);
         got.sort();
         assert_eq!(
             got,
@@ -700,7 +728,7 @@ mod tests {
             ]
         );
         std::fs::write(d.join(UNINSTALL_SCRIPT), "#!/bin/sh\necho mine\n").unwrap();
-        assert!(!our_aliases(&bin).contains(&d.join(UNINSTALL_SCRIPT)));
+        assert!(!our_aliases(&h, &bin).contains(&d.join(UNINSTALL_SCRIPT)));
     }
 
     #[test]

@@ -2097,8 +2097,8 @@ fn commit_record(dir: &Path, id: &str, iface: &str) {
 /// another between the plan and the act ([`crate::testhook`]
 /// `u5-plan-act`): its `DEL` is dropped as a provenance change, and so is
 /// the deletion of the link only it names; the swapped-in records are not
-/// read. Unswapped, the `DEL` runs (and fails here: no plugins) and the
-/// link deletion runs.
+/// read. Unswapped, the `DEL` runs (and fails here: no plugins), so R8-4
+/// drops the link deletion it alone justified.
 #[test]
 fn a_journal_swapped_between_plan_and_act_drops_its_del_and_links() {
     let tmp = tempfile::tempdir().unwrap();
@@ -2131,7 +2131,15 @@ fn a_journal_swapped_between_plan_and_act_drops_its_del_and_links() {
                 commit_record(&c, "fedcba9876543210", "rk-nc-veth0");
             }
         });
-        exec::execute(&h, &Layout::default(), &steps, &mut Vec::<u8>::new(), true)
+        let pins = h.pin_plan(&Layout::default(), &steps, &mountinfo());
+        exec::execute(
+            &h,
+            &pins,
+            &Layout::default(),
+            &steps,
+            &mut Vec::<u8>::new(),
+            true,
+        )
     };
     let r = run(true);
     let e = r.first().cloned().unwrap().unwrap_err();
@@ -2140,16 +2148,16 @@ fn a_journal_swapped_between_plan_and_act_drops_its_del_and_links() {
         "{e}"
     );
     let e = r.get(1).cloned().unwrap().unwrap_err();
-    assert!(
-        e.contains("named only by a CNI journal that changed"),
-        "{e}"
-    );
+    assert!(e.contains("whose DEL did not succeed"), "{e}");
     assert!(cni.with_extension("old").is_dir() && cni.is_dir());
     let r = run(false);
-    if let Some(Err(e)) = r.first() {
-        assert!(!e.starts_with(handles::PROVENANCE), "{e}");
-    }
-    assert_eq!(r.get(1), Some(&Ok(())));
+    let e = r.first().cloned().unwrap().unwrap_err();
+    assert!(
+        !e.starts_with(handles::PROVENANCE) && e.contains("CNI DEL"),
+        "{e}"
+    );
+    let e = r.get(1).cloned().unwrap().unwrap_err();
+    assert!(e.contains("whose DEL did not succeed"), "{e}");
 }
 
 /// A host whose worker log root is a symlink (and nothing else exists).
@@ -2566,3 +2574,5 @@ fn r8_3_a_symlinked_default_config_without_a_unit_never_enters_the_plan() {
         "{warnings:?}"
     );
 }
+
+mod r9;

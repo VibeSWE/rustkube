@@ -9,14 +9,20 @@
 //! `/proc/self/fdinfo`) must be the one `/proc/self/mountinfo` lists for
 //! the mount that holds it, and mount points strictly below it are noted.
 //!
-//! Every removal, cgroup walk, control-file access and CNI journal read
-//! then resolves below such a handle with the three `RESOLVE_*` flags: a
-//! mount anywhere beneath a root (`EXDEV`) skips that subtree, which is
-//! reported and never emptied; nothing is re-resolved from `/` by name.
-//! Before acting on a root the handle is checked against what its name
-//! resolves to now: a mount placed at it, or a replacement, since it was
-//! opened skips everything under it. Kernels without `openat2` (before
-//! 5.6) are refused.
+//! Every cgroup walk, control-file access and CNI journal read then
+//! resolves below such a handle with the three `RESOLVE_*` flags: a mount
+//! anywhere beneath a root (`EXDEV`) skips that subtree, which is reported
+//! and never emptied. F-324 R8 (r9): every destructive step acts through
+//! ONE primitive, [`Handles::act_pinned`] on a [`Pinned`] entry captured
+//! at plan ([`Handles::pin_plan`]): the entry and its ancestry are checked
+//! again right before acting, and a root is checked by resolving its FULL
+//! path from `/` again (without symlinks) to the same directory or file
+//! and the same parent ([`Handles::current`]): a mount placed at it, a
+//! replacement, or a replaced or moved parent since it was opened skips
+//! everything under it. `RESOLVE_NO_XDEV` cannot apply to that walk from
+//! `/` (`/var`, `/run` and `/sys/fs/cgroup` are often mounts of their
+//! own): its parent chain is resolved without symlinks and compared by
+//! identity instead. Kernels without `openat2` (before 5.6) are refused.
 
 use std::ffi::{OsStr, OsString};
 use std::os::fd::{AsFd, AsRawFd as _, BorrowedFd, OwnedFd};
@@ -47,8 +53,9 @@ enum Kind {
     Missing,
     /// A directory, with its identity.
     Dir(OwnedFd, Ident),
-    /// Not a directory (a file root is unlinked whole).
-    File,
+    /// Not a directory, with its identity (a file root is only unlinked,
+    /// after the identity check; never recursed).
+    File(Ident),
 }
 
 #[derive(Debug)]
@@ -63,6 +70,9 @@ struct Root {
 /// The fixed roots of one uninstall, opened once.
 #[derive(Debug, Default)]
 pub struct Handles {
+    /// `/` (`O_PATH`), from which each root's full path is resolved again
+    /// right before acting ([`Self::current`]); `None`: not opened.
+    slash: Option<OwnedFd>,
     roots: Vec<Root>,
     /// Roots that were not opened, with why (never acted on).
     refused: Vec<(PathBuf, String)>,
@@ -102,15 +112,22 @@ fn open_dir(dir: BorrowedFd<'_>, rel: &Path, flags: ResolveFlags) -> rustix::io:
     )
 }
 
-/// The mount ID of `fd`.
+/// The mount ID of `fd`: `statx` `STATX_MNT_ID` (Linux 5.8), else
+/// `/proc/self/fdinfo/<fd>` `mnt_id`.
 fn mnt_id(fd: BorrowedFd<'_>) -> Option<u64> {
+    use rustix::fs::StatxFlags;
+    if let Ok(x) = rustix::fs::statx(fd, "", AtFlags::EMPTY_PATH, StatxFlags::MNT_ID) {
+        if x.stx_mask & StatxFlags::MNT_ID.bits() != 0 {
+            return Some(x.stx_mnt_id);
+        }
+    }
     let t = std::fs::read_to_string(format!("/proc/self/fdinfo/{}", fd.as_raw_fd())).ok()?;
     t.lines()
         .find_map(|l| l.strip_prefix("mnt_id:"))
         .and_then(|v| v.trim().parse().ok())
 }
 
-/// The identity of the directory `fd`.
+/// The identity of the entry `fd` (any kind; `O_PATH` included).
 #[must_use]
 pub fn ident(fd: BorrowedFd<'_>) -> Option<Ident> {
     let st = rustix::fs::fstat(fd).ok()?;
@@ -209,6 +226,7 @@ impl Handles {
         }
         h.nested.sort();
         h.nested.dedup();
+        h.slash = Some(slash);
         Ok(h)
     }
 
@@ -248,10 +266,16 @@ impl Handles {
             })
     }
 
-    /// `r` is still what its name resolves to (same directory, same mount).
-    fn current(r: &Root) -> Result<(), String> {
-        let (Kind::Dir(_, id), Some(parent)) = (&r.kind, &r.parent) else {
-            return Ok(());
+    /// F-324 R8-5: `r` is still what its FULL path resolves to from `/`
+    /// right now: the parent chain without symlinks to the same parent
+    /// directory held since it was opened (a replaced or moved parent
+    /// fails), then the last component with `RESOLVE_NO_XDEV` too to the
+    /// same directory or file (device, inode and mount). A root absent
+    /// when opened has nothing to act on.
+    fn current(&self, r: &Root) -> Result<(), String> {
+        let want = match &r.kind {
+            Kind::Missing => return Ok(()),
+            Kind::Dir(_, id) | Kind::File(id) => *id,
         };
         let changed = |what: &str| {
             format!(
@@ -259,10 +283,32 @@ impl Handles {
                 r.path.display()
             )
         };
-        match open_dir(parent.as_fd(), Path::new(&r.name), strict()) {
-            Ok(fd) if ident(fd.as_fd()).as_ref() == Some(id) => Ok(()),
+        let (Some(slash), Some(held)) = (&self.slash, &r.parent) else {
+            return Err(changed("cannot be checked again"));
+        };
+        let rel = r.path.parent().unwrap_or(Path::new("/"));
+        let rel = rel.strip_prefix("/").unwrap_or(rel);
+        let parent = match rustix::fs::openat2(
+            slash.as_fd(),
+            dot(rel),
+            OFlags::PATH | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
+        ) {
+            Ok(p) => p,
+            Err(Errno::LOOP) => return Err(changed("has a symlink above it now")),
+            Err(e) => return Err(changed(&format!("cannot be resolved again ({e})"))),
+        };
+        if ident(parent.as_fd()).is_none() || ident(parent.as_fd()) != ident(held.as_fd()) {
+            return Err(changed(
+                "has another parent directory (a directory above it was replaced or moved)",
+            ));
+        }
+        match open_path(parent.as_fd(), Path::new(&r.name)) {
+            Ok(fd) if ident(fd.as_fd()) == Some(want) => Ok(()),
             Ok(_) => Err(changed("was replaced")),
             Err(Errno::XDEV) => Err(changed("became a mount point")),
+            Err(Errno::LOOP) => Err(changed("became a symlink")),
             Err(e) => Err(changed(&format!("cannot be opened again ({e})"))),
         }
     }
@@ -275,7 +321,7 @@ impl Handles {
     /// below it, or its root changed.
     pub fn dir(&self, target: &Path) -> Result<Option<OwnedFd>, String> {
         let (root, rel) = self.locate(target)?;
-        Self::current(root)?;
+        self.current(root)?;
         let Kind::Dir(fd, _) = &root.kind else {
             return Ok(None);
         };
@@ -283,97 +329,6 @@ impl Handles {
             Ok(d) => Ok(Some(d)),
             Err(Errno::NOENT) => Ok(None),
             Err(e) => Err(below(target, e)),
-        }
-    }
-
-    /// `target`'s parent directory (through the handle) and its name; a
-    /// root's own parent is the one held since it was opened. `None`:
-    /// absent.
-    fn parent_of<'a>(
-        &'a self,
-        target: &'a Path,
-    ) -> Result<Option<(Parent<'a>, &'a OsStr)>, String> {
-        let (root, rel) = self.locate(target)?;
-        Self::current(root)?;
-        let Some(name) = rel.file_name() else {
-            return Ok(match (&root.kind, &root.parent) {
-                (Kind::Missing, _) | (_, None) => None,
-                (_, Some(p)) => Some((Parent::Borrowed(p.as_fd()), root.name.as_os_str())),
-            });
-        };
-        let Kind::Dir(fd, _) = &root.kind else {
-            return Ok(None);
-        };
-        match open_dir(fd.as_fd(), rel.parent().unwrap_or(Path::new("")), strict()) {
-            Ok(d) => Ok(Some((Parent::Owned(d), name))),
-            Err(Errno::NOENT) => Ok(None),
-            Err(e) => Err(below(target, e)),
-        }
-    }
-
-    /// Removes `target` (a root or below one) and everything under it,
-    /// through the handles: a mount below it skips that subtree (reported,
-    /// never emptied); a symlink is removed, never followed.
-    ///
-    /// # Errors
-    /// A skipped subtree, a changed root, or a failed removal.
-    pub fn remove_tree(&self, target: &Path) -> Result<(), String> {
-        let mut skipped = Vec::new();
-        let (root, rel) = self.locate(target)?;
-        Self::current(root)?;
-        if let (Kind::Dir(fd, _), true) = (&root.kind, rel.as_os_str().is_empty()) {
-            // The root: its contents through the held handle, then the
-            // root itself if it is still that directory.
-            remove_contents(fd.as_fd(), target, &mut skipped)?;
-            if skipped.is_empty() {
-                Self::current(root)?;
-                if let Some(p) = &root.parent {
-                    rmdir(p.as_fd(), &root.name, target)?;
-                }
-            }
-        } else if let Some((parent, name)) = self.parent_of(target)? {
-            remove_entry(parent.fd(), name, target, &mut skipped)?;
-        }
-        if skipped.is_empty() {
-            return Ok(());
-        }
-        let names: Vec<String> = skipped.iter().map(|p| p.display().to_string()).collect();
-        Err(format!(
-            "kept (a mount point below {}, never emptied): {}",
-            target.display(),
-            names.join(", ")
-        ))
-    }
-
-    /// Removes the file (or symlink) `target` through its parent's handle.
-    ///
-    /// # Errors
-    /// As [`Self::remove_tree`], or `target` is a directory.
-    pub fn remove_file(&self, target: &Path) -> Result<(), String> {
-        let Some((parent, name)) = self.parent_of(target)? else {
-            return Ok(());
-        };
-        unlink(parent.fd(), name, target)
-    }
-
-    /// Removes the empty directory `target` (a cgroup) through its parent's
-    /// handle, retrying `EBUSY` for up to `within`.
-    ///
-    /// # Errors
-    /// As [`Self::remove_tree`], or still busy.
-    pub fn rmdir(&self, target: &Path, within: std::time::Duration) -> Result<(), String> {
-        let Some((parent, name)) = self.parent_of(target)? else {
-            return Ok(());
-        };
-        let deadline = std::time::Instant::now() + within;
-        loop {
-            match rustix::fs::unlinkat(parent.fd(), name, AtFlags::REMOVEDIR) {
-                Ok(()) | Err(Errno::NOENT) => return Ok(()),
-                Err(Errno::BUSY) if std::time::Instant::now() < deadline => {
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                }
-                Err(e) => return Err(format!("rmdir {}: {e}", target.display())),
-            }
         }
     }
 
@@ -385,37 +340,6 @@ impl Handles {
             Ok(Some(fd)) => walk_fd(fd.as_fd(), root, out, skipped),
             Ok(None) => {}
             Err(e) => skipped.push((root.to_path_buf(), e)),
-        }
-    }
-
-    /// Unmounts `target` (a mount point below a root, as planned): its
-    /// parent is resolved below the handle without symlinks (planned mounts
-    /// may stack), the mount point itself is not followed.
-    ///
-    /// # Errors
-    /// `target` is in no opened root, or the unmount failed.
-    pub fn unmount(&self, target: &Path) -> Result<(), String> {
-        use rustix::mount::{UnmountFlags, unmount};
-        let (root, rel) = self.locate_mounted(target)?;
-        Self::current(root)?;
-        let (Kind::Dir(fd, _), Some(name)) = (&root.kind, rel.file_name()) else {
-            return Err(format!("{} is no mount below a root", target.display()));
-        };
-        let parent = rel.parent().unwrap_or(Path::new(""));
-        let pfd = match open_dir(
-            fd.as_fd(),
-            parent,
-            ResolveFlags::BENEATH | ResolveFlags::NO_SYMLINKS,
-        ) {
-            Ok(p) => p,
-            Err(Errno::NOENT) => return Ok(()),
-            Err(e) => return Err(below(target, e)),
-        };
-        let through = fd_path(pfd.as_fd()).join(name);
-        match unmount(&through, UnmountFlags::DETACH | UnmountFlags::NOFOLLOW) {
-            // EINVAL: no longer a mount point; ENOENT: gone.
-            Ok(()) | Err(Errno::INVAL | Errno::NOENT) => Ok(()),
-            Err(e) => Err(format!("umount {}: {e}", target.display())),
         }
     }
 
@@ -486,19 +410,16 @@ impl Handles {
     }
 }
 
-/// A parent directory: a root's held parent, or one opened below a root.
-enum Parent<'a> {
-    Borrowed(BorrowedFd<'a>),
-    Owned(OwnedFd),
-}
-
-impl Parent<'_> {
-    fn fd(&self) -> BorrowedFd<'_> {
-        match self {
-            Self::Borrowed(fd) => *fd,
-            Self::Owned(fd) => fd.as_fd(),
-        }
-    }
+/// Opens entry `rel` below `dir` as `O_PATH | O_NOFOLLOW` (any kind; a
+/// symlink as itself), resolved with the three `RESOLVE_*` flags.
+fn open_path(dir: BorrowedFd<'_>, rel: &Path) -> rustix::io::Result<OwnedFd> {
+    rustix::fs::openat2(
+        dir,
+        dot(rel),
+        OFlags::PATH | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+        strict(),
+    )
 }
 
 fn below(target: &Path, e: Errno) -> String {
@@ -560,7 +481,13 @@ fn open_root(slash: BorrowedFd<'_>, path: &Path, table: &[(u64, PathBuf)]) -> Re
             Ok(st) if FileType::from_raw_mode(st.st_mode) == FileType::Symlink => {
                 return Err("a symlink (never followed)".to_owned());
             }
-            Ok(_) => Kind::File,
+            Ok(_) => {
+                let fd = open_path(pfd.as_fd(), Path::new(name))
+                    .map_err(|e| format!("cannot be opened ({e})"))?;
+                let id = ident(fd.as_fd()).ok_or("its identity cannot be read")?;
+                check_mount(path, id.mnt, table)?;
+                Kind::File(id)
+            }
             Err(e) => return Err(format!("stat: {e}")),
         },
         Err(e) => return Err(format!("cannot be opened ({e})")),
@@ -779,6 +706,9 @@ pub fn subdirs(dir: BorrowedFd<'_>, at: &Path) -> Vec<(PathBuf, OwnedFd)> {
         })
         .collect()
 }
+
+mod pin;
+pub use pin::{Op, Pinned, Pins};
 
 #[cfg(test)]
 mod tests;
