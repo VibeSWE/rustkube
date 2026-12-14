@@ -1924,6 +1924,37 @@ async fn rc16fa_01_residual_last_frame(torn: bool) {
         img[last + FRAME_HEADER_LEN + 8] ^= 0x01;
     }
     std::fs::write(&seg_path, &img).unwrap();
+    if !torn {
+        // wal-proof r5: a CRC-flipped last frame with every sector written may refuse under the zero-suffix rule; the
+        // case is reported (INFO), never counted: record which way the binary under test went.
+        let (b2, d2) = (bin.clone(), data_dir.to_path_buf());
+        let started = tokio::spawn(async move { SpawnedSingleNode::start(&b2, &d2, "walres-node").await }).await;
+        match started {
+            Ok(boot2) => {
+                let mut got = Vec::new();
+                for i in 1..=3 {
+                    let (code, _) = raw_https_get(
+                        boot2.api_addr,
+                        &format!("/api/v1/namespaces/default/configmaps/walres-cm-{i}"),
+                        kc.ca_cert_pem.as_str(),
+                        admin,
+                    )
+                    .await;
+                    got.push(code);
+                }
+                println!("RESIDUAL torn=false INFO: started (truncated); cm codes after restart: {got:?} (frame at {last}, len {flen})");
+                boot2.stop_gracefully().await;
+            }
+            Err(e) => {
+                let msg = e.into_panic().downcast::<String>().map(|m| *m).unwrap_or_default();
+                println!(
+                    "RESIDUAL torn=false INFO: refused (frame at {last}, len {flen}): {}",
+                    msg.lines().find(|l| l.contains("rk-wal corrupt")).unwrap_or("no rk-wal corrupt line")
+                );
+            }
+        }
+        return;
+    }
     let boot2 = SpawnedSingleNode::start(&bin, data_dir, "walres-node").await;
     assert!(
         boot2.banner.contains("ready in"),
@@ -1957,7 +1988,7 @@ async fn rc16fa_01_residual_torn_last_frame_truncates() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn rc16fa_01_residual_flipped_last_frame_truncates() {
+async fn rc16fa_01_residual_flipped_last_frame_info() {
     rc16fa_01_residual_last_frame(false).await;
 }
 
@@ -2843,4 +2874,322 @@ async fn rc16fa_01_r4_upgrade_minor0_stale_prev_life_header_truncates_within_cap
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rc16fa_01_r4_upgrade_minor0_successor_beyond_cap_refuses() {
     rc16fa_01_r4_minor0_case(true).await;
+}
+
+// ---- Verification only (wal-proof r5, never lands): RC16FA-01 r5 zero-suffix rule, slot retirement / activation. ----
+
+/// `(slot, epoch)` of every WAL segment whose block 0 decodes (reads block 0 only), and the number of `.wal` files.
+fn walr5_heads(wal_dir: &std::path::Path) -> (Vec<(u32, u64)>, usize) {
+    use rk_wal::frame::{BLOCK, decode_segment_header};
+    use std::io::Read as _;
+    let (mut v, mut files) = (Vec::new(), 0usize);
+    for entry in std::fs::read_dir(wal_dir).unwrap() {
+        let path = entry.unwrap().path();
+        if !path.extension().is_some_and(|e| e == "wal") {
+            continue;
+        }
+        files += 1;
+        let mut block = vec![0u8; BLOCK];
+        let Ok(mut f) = std::fs::File::open(&path) else {
+            continue;
+        };
+        if f.read_exact(&mut block).is_err() {
+            continue;
+        }
+        if let Some(h) = decode_segment_header(&block) {
+            v.push((h.slot, h.epoch));
+        }
+    }
+    v.sort_unstable();
+    (v, files)
+}
+
+/// The newest segment `(slot, epoch)`, the bytes left after its chain frames and the last chain frame's length.
+fn walr5_room(wal_dir: &std::path::Path) -> (u32, u64, usize, usize) {
+    let (heads, _) = walr5_heads(wal_dir);
+    let &(slot, epoch) = heads.iter().max_by_key(|h| h.1).expect("an active WAL segment");
+    let img = std::fs::read(wal_dir.join(format!("seg-{slot:04}.wal"))).unwrap();
+    let chain = walr4_chain(&img, epoch);
+    let (end, flen) = chain.last().map_or((rk_wal::frame::BLOCK, 0), |f| (f.0 + f.1, f.1));
+    (slot, epoch, img.len().saturating_sub(end), flen)
+}
+
+/// Power cut (SIGKILL) at a WAL slot boundary. rk-wal has no failpoint for these windows, so the kills are timed like
+/// the r3 `kills_during_prepare` case: writes of 24 KiB ConfigMaps fill the active segment until fewer than three
+/// frames fit, then
+/// * `idle` (idle preparation): writes stop; even cycles kill 0..600 ms into the idle window (where the next slot is
+///   prepared), odd cycles wait 800 ms and kill at a random point while the writes that activate the next slot are in
+///   flight;
+/// * not `idle` (sync fallback): writes continue back to back across the boundary (no idle gap for the preparation),
+///   killed at a random point around it (0 .. the measured time to fill the room plus two writes).
+///
+/// `retire`: the ring has lapped first, so every activation reuses (retires) the oldest slot; otherwise each cycle uses
+/// a fresh data dir, so the activation takes an unused slot. After every kill the restart must reach ready with every
+/// acknowledged write present. What the headers showed at each kill is reported (activated or not, zeroed headers).
+async fn walr5_slot_case(retire: bool, idle: bool) {
+    const CMS: &str = "/api/v1/namespaces/default/configmaps";
+    let (bin, _old) = walr3_bins();
+    let cycles: u32 = std::env::var("RK_WAL_SLOT_CYCLES").ok().and_then(|v| v.parse().ok()).unwrap_or(12);
+    let mut seed: u64 = std::env::var("RK_WAL_SEED").ok().and_then(|v| v.parse().ok()).unwrap_or_else(|| {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos() as u64 | 1
+    });
+    let label = format!(
+        "{} {}",
+        if retire { "retirement" } else { "activation" },
+        if idle { "idle-prep" } else { "sync-fallback" }
+    );
+    println!("R5 SLOT {label}: seed {seed} cycles {cycles}");
+    let mut rnd = move |lo: u64, hi: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        lo + seed % (hi - lo).max(1)
+    };
+    let val = "QUFB".repeat(8192); // 24 KiB per ConfigMap
+    let mut dir = TempDir::new().unwrap();
+    let mut running: Option<SpawnedSingleNode> = None;
+    let mut acked: Vec<String> = Vec::new();
+    let mut n = 0u64;
+    let mut states: std::collections::BTreeMap<String, u32> = std::collections::BTreeMap::new();
+    let mut lost_all: Vec<String> = Vec::new();
+    let mut seen: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+    let mut lapped = false;
+    for c in 0..cycles {
+        if !retire && c > 0 {
+            dir = TempDir::new().unwrap();
+            acked.clear();
+            seen.clear();
+        }
+        let data_dir = dir.path().to_path_buf();
+        let wal_dir = data_dir.join("store").join("wal");
+        let b = match running.take() {
+            Some(b) => b,
+            None => {
+                let b = SpawnedSingleNode::start(&bin, &data_dir, "walslot-node").await;
+                assert!(b.banner.contains("ready in"), "{label} cycle {c}: first boot: {}", b.banner);
+                b
+            }
+        };
+        let kc_yaml = std::fs::read_to_string(data_dir.join("admin.kubeconfig")).unwrap();
+        let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+        let (ca, cert, key) = (kc.ca_cert_pem.clone(), kc.client_cert_pem.clone(), kc.client_key_pem.clone());
+        let mut lat: Vec<u128> = Vec::new();
+        let cm_frame = 7 * rk_wal::frame::BLOCK; // one 24 KiB ConfigMap create: 24 KiB + header and record overhead, aligned
+        let mut wrote = 0u32;
+        let room = loop {
+            let (heads, _) = walr5_heads(&wal_dir);
+            for &(slot, epoch) in &heads {
+                if seen.insert(slot, epoch).is_some_and(|prev| prev != epoch) {
+                    lapped = true;
+                }
+            }
+            let (_, _, room, _) = walr5_room(&wal_dir);
+            if (!retire || lapped) && room < 3 * cm_frame && lat.len() >= 5 {
+                break room;
+            }
+            n += 1;
+            wrote += 1;
+            assert!(wrote < 4000, "{label} cycle {c}: setup: no slot boundary within 4000 writes (lapped {lapped})");
+            let name = format!("walslot-{n}");
+            let t = Instant::now();
+            let (code, body) = raw_https_post_json(b.api_addr, CMS, &ca, Some((cert.as_str(), key.as_str())), &walr3_cm(&name, &val)).await;
+            assert_eq!(code, 201, "{label} cycle {c}: create {name}: {}", body.chars().take(200).collect::<String>());
+            lat.push(t.elapsed().as_millis());
+            acked.push(name);
+        };
+        let recent = &lat[lat.len().saturating_sub(20)..];
+        let avg = (recent.iter().sum::<u128>() / recent.len() as u128).max(1) as u64;
+        let window = avg * (room / cm_frame) as u64 + 2 * avg;
+        let (before, _) = walr5_heads(&wal_dir);
+        let fresh = Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let (addr, f2, ca2, cert2, key2, val2) = (b.api_addr, fresh.clone(), ca.clone(), cert.clone(), key.clone(), val.clone());
+        let base = n;
+        let spawn_writer = move || {
+            tokio::spawn(async move {
+                let mut k = base;
+                loop {
+                    k += 1;
+                    let name = format!("walslot-{k}");
+                    let (code, _) = raw_https_post_json(addr, CMS, &ca2, Some((cert2.as_str(), key2.as_str())), &walr3_cm(&name, &val2)).await;
+                    if code == 201 {
+                        f2.lock().unwrap().push(name);
+                    }
+                }
+            })
+        };
+        let point = if idle && c % 2 == 0 {
+            let d = rnd(0, 600);
+            tokio::time::sleep(Duration::from_millis(d)).await;
+            drop(b); // SIGKILL in the idle (next-slot preparation) window
+            format!("idle +{d}ms")
+        } else {
+            if idle {
+                tokio::time::sleep(Duration::from_millis(800)).await;
+            }
+            let writer = spawn_writer();
+            let d = rnd(0, window);
+            tokio::time::sleep(Duration::from_millis(d)).await;
+            drop(b); // SIGKILL with the boundary writes in flight
+            writer.abort();
+            let _ignored = writer.await;
+            format!("writes +{d}ms of ~{window}ms")
+        };
+        let (after, files) = walr5_heads(&wal_dir);
+        let newest = |h: &[(u32, u64)]| h.iter().map(|x| x.1).max().unwrap_or(0);
+        let state = format!(
+            "{} zeroed-headers={}",
+            if newest(&after[..]) > newest(&before[..]) { "activated" } else { "not-activated" },
+            files.saturating_sub(after.len())
+        );
+        *states.entry(state.clone()).or_insert(0) += 1;
+        let new_names = std::mem::take(&mut *fresh.lock().unwrap());
+        acked.extend(new_names.iter().cloned());
+        n = base + 1_000_000; // names a cut request may have used are never reused
+        let b2 = SpawnedSingleNode::start(&bin, &data_dir, "walslot-node").await;
+        assert!(b2.banner.contains("ready in"), "{label} cycle {c} ({point}, {state}): restart after the power cut must reach ready: {}", b2.banner);
+        let mut lost = Vec::new();
+        for name in &acked {
+            let (code, _) = raw_https_get(b2.api_addr, &format!("{CMS}/{name}"), &ca, Some((cert.as_str(), key.as_str()))).await;
+            if code != 200 {
+                lost.push(format!("{name}:{code}"));
+            }
+        }
+        println!("R5 SLOT {label}: cycle {c} kill at {point}: {state}; headers {before:?} -> {after:?}; {} acked, lost {lost:?}", acked.len());
+        lost_all.extend(lost.iter().map(|l| format!("c{c}:{l}")));
+        if retire {
+            running = Some(b2);
+        } else {
+            b2.stop_gracefully().await;
+        }
+    }
+    if let Some(b) = running.take() {
+        b.stop_gracefully().await;
+    }
+    println!("R5 SLOT {label}: result {cycles} power cuts, kill-time states {states:?}, lapped {lapped}, lost {}: {lost_all:?}", lost_all.len());
+    assert!(lost_all.is_empty(), "acknowledged writes lost: {lost_all:?}");
+    if retire {
+        assert!(lapped, "the ring never lapped: no retirement exercised (inconclusive)");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc16fa_01_r5_powercut_slot_activation_idle_prep_keeps_acked_writes() {
+    walr5_slot_case(false, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc16fa_01_r5_powercut_slot_activation_sync_fallback_keeps_acked_writes() {
+    walr5_slot_case(false, false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc16fa_01_r5_powercut_slot_retirement_idle_prep_keeps_acked_writes() {
+    walr5_slot_case(true, true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc16fa_01_r5_powercut_slot_retirement_sync_fallback_keeps_acked_writes() {
+    walr5_slot_case(true, false).await;
+}
+
+/// A sub-sector cut of the final frame: everything of that frame from a non-512-aligned byte onward is what the slot
+/// held before the write (captured from the live file between the last two creates: zeros in a fresh or pre-zeroed
+/// slot). `recycled`: the large writes first cycle the 4-slot ring until the active segment is a reused slot; otherwise
+/// the final frame sits in a fresh slot's first life. The cut is inside the frame header (byte 20) in the fresh slot
+/// and inside the first payload sector (byte 333) in the recycled one. The restart must truncate (final-2 gone,
+/// final-1 kept), accept a new append (201), and a second restart must replay it.
+async fn walr5_subsector_case(recycled: bool) {
+    const CMS: &str = "/api/v1/namespaces/default/configmaps";
+    let (bin, _old) = walr3_bins();
+    let dir = TempDir::new().unwrap();
+    let data_dir = dir.path();
+    let wal_dir = data_dir.join("store").join("wal");
+    let kind = if recycled { "recycled" } else { "fresh" };
+    let b = SpawnedSingleNode::start(&bin, data_dir, "walsub-node").await;
+    assert!(b.banner.contains("ready in"), "{}", b.banner);
+    let kc_yaml = std::fs::read_to_string(data_dir.join("admin.kubeconfig")).unwrap();
+    let kc = rk_authn::AdminKubeconfig::parse_yaml(&kc_yaml).unwrap();
+    let admin = Some((kc.client_cert_pem.as_str(), kc.client_key_pem.as_str()));
+    let ca = kc.ca_cert_pem.as_str();
+    let mut reused = None;
+    if recycled {
+        let big = "QUFB".repeat(204_800); // 614400 bytes per ConfigMap
+        let mut seen: std::collections::HashMap<u32, u64> = std::collections::HashMap::new();
+        for i in 1..=120 {
+            let (code, body) = raw_https_post_json(b.api_addr, CMS, ca, admin, &walr3_cm(&format!("walsub-big-{i}"), &big)).await;
+            assert_eq!(code, 201, "create walsub-big-{i}: {}", body.chars().take(200).collect::<String>());
+            let (heads, _) = walr5_heads(&wal_dir);
+            for &(slot, epoch) in &heads {
+                if seen.insert(slot, epoch).is_some_and(|prev| prev != epoch) && reused.is_none() {
+                    reused = Some((slot, i));
+                }
+            }
+            if let Some((slot, _)) = reused {
+                if heads.iter().max_by_key(|h| h.1).is_some_and(|h| h.0 == slot) {
+                    break;
+                }
+            }
+        }
+        assert!(reused.is_some(), "setup: a WAL slot was recycled within 120 large writes");
+    }
+    let (code, body) = raw_https_post_json(b.api_addr, CMS, ca, admin, &walr3_cm("walsub-final-1", "ZjE=")).await;
+    assert_eq!(code, 201, "{body}");
+    let (slot, epoch, _, _) = walr5_room(&wal_dir);
+    let seg_path = wal_dir.join(format!("seg-{slot:04}.wal"));
+    let pre = std::fs::read(&seg_path).unwrap(); // the slot's bytes before the cut write
+    let (code, body) = raw_https_post_json(b.api_addr, CMS, ca, admin, &walr3_cm("walsub-final-2", "ZjI=")).await;
+    assert_eq!(code, 201, "{body}");
+    drop(b); // SIGKILL
+    let (slot2, epoch2, _, _) = walr5_room(&wal_dir);
+    assert_eq!((slot2, epoch2), (slot, epoch), "setup: both small creates in the same active segment");
+    let mut img = std::fs::read(&seg_path).unwrap();
+    let chain = walr4_chain(&img, epoch);
+    let &(o, l, _, seq, _, _) = chain.last().expect("frames in the active segment");
+    let needle = b"walsub-final-2";
+    assert!(img[o..o + l].windows(needle.len()).any(|w| w == needle), "setup: final-2 is the last frame");
+    let cut = o + if recycled { 333 } else { 20 };
+    assert!(cut % 512 != 0 && cut < o + l, "setup: a sub-sector cut inside the frame");
+    let old_nonzero = pre[cut..o + l].iter().filter(|&&x| x != 0).count();
+    let after_nonzero = img.get(o + l..).map_or(0, |t| t.iter().filter(|&&x| x != 0).count());
+    img[cut..o + l].copy_from_slice(&pre[cut..o + l]);
+    std::fs::write(&seg_path, &img).unwrap();
+    let planted = format!(
+        "{kind} slot {slot} epoch {epoch} (first recycle {reused:?}); final-2 frame {o} len {l} seq {seq} cut at byte {} (sector offset {}); restored {} old bytes ({old_nonzero} non-zero); non-zero bytes after the frame {after_nonzero}",
+        cut - o,
+        cut % 512,
+        o + l - cut
+    );
+    let b = SpawnedSingleNode::start(&bin, data_dir, "walsub-node").await;
+    assert!(b.banner.contains("ready in"), "restart over a sub-sector cut of the final frame must truncate and start: {}", b.banner);
+    let mut got = Vec::new();
+    for name in ["walsub-final-1", "walsub-final-2"] {
+        let (code, _) = raw_https_get(b.api_addr, &format!("{CMS}/{name}"), ca, admin).await;
+        got.push(code);
+    }
+    let (code_new, body_new) = raw_https_post_json(b.api_addr, CMS, ca, admin, &walr3_cm("walsub-append", "YQ==")).await;
+    b.stop_gracefully().await;
+    let b = SpawnedSingleNode::start(&bin, data_dir, "walsub-node").await;
+    assert!(b.banner.contains("ready in"), "restart after the post-truncation append: {}", b.banner);
+    let mut got2 = Vec::new();
+    for name in ["walsub-final-1", "walsub-append"] {
+        let (code, _) = raw_https_get(b.api_addr, &format!("{CMS}/{name}"), ca, admin).await;
+        got2.push(code);
+    }
+    b.stop_gracefully().await;
+    println!(
+        "R5 SUBSECTOR {kind}: result final-1/final-2 after the cut {got:?}; append -> {code_new}; final-1/append after a second restart {got2:?}; {planted}"
+    );
+    assert_eq!(got, vec![200, 404], "truncation at the cut final frame drops only final-2");
+    assert_eq!(code_new, 201, "the truncated log accepts an append: {body_new}");
+    assert_eq!(got2, vec![200, 200], "the append replays after a restart");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc16fa_01_r5_subsector_cut_fresh_slot_truncates_and_appends() {
+    walr5_subsector_case(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rc16fa_01_r5_subsector_cut_recycled_slot_truncates_and_appends() {
+    walr5_subsector_case(true).await;
 }
