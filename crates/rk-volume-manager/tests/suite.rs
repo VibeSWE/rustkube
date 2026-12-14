@@ -4452,6 +4452,9 @@ struct TargetFaults {
     holds: Arc<std::sync::atomic::AtomicUsize>,
     stage_holds: Arc<std::sync::atomic::AtomicUsize>,
     attempts: Arc<std::sync::Mutex<Vec<(Instant, String)>>>,
+    /// Mount table a successful `NodeStageVolume` mounts its staging path
+    /// in (the mock driver's idempotent re-stage reports no mount).
+    stage_mounts: Arc<std::sync::Mutex<Option<FakeMounts>>>,
 }
 
 fn path_key(p: &Path) -> String {
@@ -4490,7 +4493,12 @@ impl TargetFaults {
             holds: Arc::default(),
             stage_holds: Arc::default(),
             attempts: Arc::default(),
+            stage_mounts: Arc::default(),
         }
+    }
+
+    fn remount_stages(&self, mounts: &FakeMounts) {
+        *self.stage_mounts.lock().unwrap() = Some(mounts.clone());
     }
 
     fn refuse(&self, target: &Path, on: bool) {
@@ -4560,7 +4568,13 @@ impl VolumeBackend for TargetFaults {
         driver: &str,
         req: NodeStageVolumeRequest,
     ) -> Result<(), Status> {
-        self.inner.node_stage_volume(driver, req).await
+        let (volume_id, path) = (req.volume_id.clone(), req.staging_target_path.clone());
+        self.inner.node_stage_volume(driver, req).await?;
+        let mounts = self.stage_mounts.lock().unwrap().clone();
+        if let Some(m) = mounts {
+            m.0.apply(&MountEvent::Staged { volume_id, path });
+        }
+        Ok(())
     }
 
     async fn node_unstage_volume(
@@ -5143,15 +5157,12 @@ async fn a_confirmed_stage_loss_is_restaged_before_the_publish_retry() {
         "the stage mount was not journaled: {journal}"
     );
 
-    // The stage mount is lost (the driver's own state with it); the
-    // periodic republish is refused.
-    let req = NodeUnstageVolumeRequest {
+    // The stage mount is lost; the periodic republish is refused.
+    faults.remount_stages(&mounts);
+    mounts.0.apply(&MountEvent::Unstaged {
         volume_id: "vol-sl".into(),
-        staging_target_path: staging.to_string_lossy().into_owned(),
-    };
-    d.call(NODE_UNSTAGE_VOLUME, Bytes::from(req.encode_to_vec()))
-        .await
-        .unwrap();
+        path: staging.to_string_lossy().into_owned(),
+    });
     assert!(!mounts.0.mount_points().contains(&staging));
     let (stages, publishes) = (
         d.call_count(NODE_STAGE_VOLUME),
@@ -5171,7 +5182,7 @@ async fn a_confirmed_stage_loss_is_restaged_before_the_publish_retry() {
     })
     .await;
     assert_eq!(d.call_count(NODE_UNPUBLISH_VOLUME), 0);
-    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 1, "only the loss itself");
+    assert_eq!(d.call_count(NODE_UNSTAGE_VOLUME), 0);
 }
 
 /// Consumers listed by the global journal of `driver` / `handle`
