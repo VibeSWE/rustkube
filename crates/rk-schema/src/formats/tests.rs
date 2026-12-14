@@ -411,17 +411,35 @@ fn f333_r2_defaults_are_format_checked_only_on_admission() {
     );
 }
 
-/// F-320 audit2 A2-4: a typed int-or-string union enforces a supported
-/// string format like `type: string` (upstream keeps the format on the
-/// union, `validation.go:261-269`); integers carry no format.
+/// F-320 audit2 A2-4, F-333 audit2 R2-02: an int-or-string union enforces
+/// a supported string format on its string values whatever `type` it
+/// declares: upstream converts it to the effective type
+/// `[integer,string]` (`validation.go:261-269`) before stripping formats
+/// (`formats.go:98-108`, a two-element type keeps string formats).
+/// Integers carry no format.
 #[test]
 fn f320_a2_4_typed_union_enforces_string_formats() {
-    let s = CompiledSchema::from_json_str(
-        r#"{"type":"object","properties":{"v":{"type":"string","format":"hostname","x-kubernetes-int-or-string":true}}}"#,
-    )
-    .expect("schema");
-    let v = |x: &str| s.validate(&DynDoc::parse_str(&format!(r#"{{"v":{x}}}"#)).expect("p"));
-    assert!(v(r#""example.com""#).is_empty());
-    assert!(v("7").is_empty());
-    assert_eq!(v(r#""bad host""#).len(), 1, "{:?}", v(r#""bad host""#));
+    for t in [
+        "",
+        r#""type":"string","#,
+        r#""type":"integer","#,
+        r#""type":"object","#,
+        // Structural schemas need `items` (schema/validation.go:113-115).
+        r#""type":"array","items":{"type":"string"},"#,
+    ] {
+        let s = CompiledSchema::from_json_str(&format!(
+            r#"{{"type":"object","properties":{{"v":{{{t}"format":"hostname","x-kubernetes-int-or-string":true}}}}}}"#
+        ))
+        .unwrap_or_else(|e| panic!("{t}: {e}"));
+        let v = |x: &str| s.validate(&DynDoc::parse_str(&format!(r#"{{"v":{x}}}"#)).expect("p"));
+        assert!(v(r#""example.com""#).is_empty(), "{t}");
+        assert!(v("7").is_empty(), "{t}");
+        let bad = v(r#""bad host""#);
+        assert_eq!(bad.len(), 1, "{t}: {bad:?}");
+        assert!(
+            bad.iter()
+                .all(|e| e.kind == crate::ValidationErrorKind::TypeInvalid),
+            "{t}: {bad:?}"
+        );
+    }
 }
