@@ -659,6 +659,125 @@ fn transition<S: BlockStore>(eng: &mut WalEngine<S>, idle: bool, next: u64) -> b
     eng.commit(&b).is_ok()
 }
 
+/// Audit RC16FA-01-R6-A1, paired cuts: the retirement of compacted slot 0 cut after `r`
+/// header bytes, a reopen, then the reactivation of slot 0 cut after `a` header bytes, for
+/// every pair of offsets, both policies, idle and synchronous. Without the header-block
+/// invariant a reactivation cut after the 4 magic bytes completes the old epoch-1 header left
+/// at bytes `r..52`, over a cleared body: the chain breaks below the floor. Every pair must
+/// keep `4..=6` bit-for-bit at floor 3, take record 7 and replay it after another open.
+#[test]
+fn r7_retirement_then_reactivation_cuts_keep_every_acked_record() {
+    for policy in [REFUSE, HA] {
+        for idle in [true, false] {
+            for r in 0..=HEADER_BYTES {
+                for a in 0..HEADER_BYTES {
+                    let what = format!(
+                        "{policy:?}, idle {idle}, retirement cut {r}, reactivation cut {a}"
+                    );
+                    let mut eng = compacted_pair();
+                    eng.store_mut().target = Some(Target {
+                        slot: 0,
+                        zeros: true,
+                        landed: r,
+                    });
+                    assert!(!transition(&mut eng, idle, 7), "{what}: retirement cut");
+                    let store = eng.into_store().inner;
+                    let mut eng = reopen_at(CutStore::new(store), policy, 3)
+                        .unwrap_or_else(|e| panic!("{what}: first reopen: {e}"));
+                    assert_log(&mut eng, 4, 6, 100, &what);
+                    eng.store_mut().target = Some(Target {
+                        slot: 0,
+                        zeros: false,
+                        landed: a,
+                    });
+                    if idle {
+                        assert!(transition(&mut eng, true, 7), "{what}: preparation");
+                    }
+                    assert!(!transition(&mut eng, false, 7), "{what}: reactivation cut");
+                    assert_continues(eng.into_store().inner, policy, 3, 4, 6, &what);
+                }
+            }
+        }
+    }
+}
+
+/// The header-block clearing itself cut (after `z` bytes of zeros) over every retirement
+/// remnant: the next open classifies the slot the same way, and the log continues.
+#[test]
+fn r7_header_clearing_cut_is_classified_the_same() {
+    for policy in [REFUSE, HA] {
+        for r in 1..HEADER_BYTES {
+            for z in 0..HEADER_BYTES {
+                let what = format!("{policy:?}, retirement cut {r}, clearing cut {z}");
+                let mut eng = compacted_pair();
+                eng.store_mut().target = Some(Target {
+                    slot: 0,
+                    zeros: true,
+                    landed: r,
+                });
+                assert!(!transition(&mut eng, true, 7), "{what}");
+                let mut cut = CutStore::new(eng.into_store().inner);
+                cut.target = Some(Target {
+                    slot: 0,
+                    zeros: true,
+                    landed: z,
+                });
+                let e = reopen_at(&mut cut, policy, 3).expect_err(&what);
+                assert_eq!(e.kind(), WalErrorKind::Io, "{what}: {e}");
+                assert!(cut.target.is_none(), "{what}: the clearing write was cut");
+                assert_continues(cut.inner, policy, 3, 4, 6, &what);
+            }
+        }
+    }
+}
+
+/// The audit's R5-A3 two-crash fixture with the R6-A1 final cut: slot 0 (torn tail carrying
+/// an embedded frame 4) is retired at floor 2 with a cut after 4 header bytes (idle, or the
+/// activation a full slot 1 forces), and after the reopen its reactivation (the first
+/// commit: the recovered tail is sealed) is cut after `a` header bytes, the 4-byte magic
+/// among them. `3..=last` survive, the next record is accepted and replayed.
+#[test]
+fn r7_r5_a3_fixture_then_a_reactivation_cut() {
+    for policy in [REFUSE, HA] {
+        for idle in [true, false] {
+            for a in [0, 4, 8, 20, 40, HEADER_BYTES - 1] {
+                let what = format!("{policy:?}, idle {idle}, reactivation cut {a}");
+                let (torn, _) = torn_final_write_carrying(&foreign_frame_4(), mem(64 << 10, 2));
+                let store = torn.tear_last(BLOCK..2 * BLOCK);
+                let mut eng = reopen_at(CutStore::new(store), policy, 0).unwrap();
+                assert_eq!(eng.durable_index(), 2, "{what}");
+                let last = if idle { 4 } else { 17 };
+                commit_n(&mut eng, 3, last - 2, 100);
+                assert_eq!(eng.segments().last().unwrap().slot, 1, "{what}");
+                eng.advance_compacted_index(2).unwrap();
+                eng.store_mut().target = Some(Target {
+                    slot: 0,
+                    zeros: true,
+                    landed: 4,
+                });
+                assert!(
+                    !transition(&mut eng, idle, last + 1),
+                    "{what}: retirement cut"
+                );
+                let store = eng.into_store().inner;
+                let mut eng = reopen_at(CutStore::new(store), policy, 2)
+                    .unwrap_or_else(|e| panic!("{what}: reopen: {e}"));
+                assert_log(&mut eng, 3, last, 100, &what);
+                eng.store_mut().target = Some(Target {
+                    slot: 0,
+                    zeros: false,
+                    landed: a,
+                });
+                assert!(
+                    !transition(&mut eng, false, last + 1),
+                    "{what}: reactivation cut"
+                );
+                assert_continues(eng.into_store().inner, policy, 2, 3, last, &what);
+            }
+        }
+    }
+}
+
 /// Audit RC16FA-01-R6-A2: with no checkpoint (floor 0) the writer retires a logically empty
 /// oldest segment. A first append torn after 2 frame bytes leaves slot 0 sealed and empty
 /// (non-zero body); record 1 then goes into slot 1; the retirement of slot 0 is cut after

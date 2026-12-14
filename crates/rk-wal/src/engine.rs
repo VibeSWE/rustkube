@@ -216,6 +216,7 @@ impl<S: BlockStore> WalEngine<S> {
         let reset_to = eng.check_compaction_floor(opts.compacted_index)?;
         eng.compacted_index = opts.compacted_index;
         eng.store.prepare_for_writes()?;
+        eng.clear_transition_headers()?;
         eng.scrub_slots(reset_to.is_some())?;
         if let Some(next) = reset_to {
             eng.chain.clear();
@@ -266,6 +267,7 @@ impl<S: BlockStore> WalEngine<S> {
             }
         }
         eng.store.prepare_for_writes()?;
+        eng.clear_transition_headers()?;
         eng.scrub_slots(reset_to.is_some())?;
         if let Some(next) = reset_to {
             eng.chain.clear();
@@ -1006,6 +1008,50 @@ impl<S: BlockStore> WalEngine<S> {
         Ok(())
     }
 
+    /// Durably zeroes block 0 of every slot recovery accepted as unused over a block 0 that
+    /// is not all zero: an interrupted slot transition (step 1a of [`crate::recovery`]), whose
+    /// leftover header bytes a later header write cut after a few bytes would otherwise
+    /// complete into the old, CRC-valid header (audit RC16FA-01-R6-A1). Runs on the writable
+    /// open paths after every read-only gate and before any other write (scrub, preparation,
+    /// activation), so a header is only ever written over a durably all-zero block 0. A cut
+    /// of this zeroing persists a prefix of zeros over the same leftover bytes, which recovery
+    /// classifies exactly as before (the same chain and floor; the data region is untouched).
+    /// Open-time only: one 4 KiB read per unused slot, and one 4 KiB write per dirty one.
+    fn clear_transition_headers(&mut self) -> Result<()> {
+        for slot in 0..self.geo.slots {
+            if matches!(self.slot_state(slot), SlotState::Unused)
+                && self.read_header(slot)? != HeaderState::Unused
+            {
+                self.zero_header(slot)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuses (poisoning the engine, nothing written) to write a segment header over a
+    /// block 0 that does not read back all zero ([`Self::clear_transition_headers`] keeps that
+    /// invariant; this re-check at activation, audit RC16FA-01-R6-A1, costs one 4 KiB read per
+    /// activated segment).
+    fn check_header_block_zero(&mut self, slot: u32) -> Result<()> {
+        if let Err(e) = self.read_header(slot) {
+            self.poisoned = true;
+            return Err(e);
+        }
+        let zero = self
+            .buf
+            .as_slice()
+            .get(..BLOCK)
+            .is_some_and(|b| b.iter().all(|&x| x == 0));
+        if zero {
+            return Ok(());
+        }
+        self.poisoned = true;
+        Err(err(
+            WalErrorKind::Corrupt,
+            "slot header block is not zero before activation; refusing to write a header over it",
+        ))
+    }
+
     fn zero_header(&mut self, slot: u32) -> Result<()> {
         let block = self.buf.as_mut_slice().get_mut(..BLOCK).unwrap_or_default();
         block.fill(0);
@@ -1397,6 +1443,7 @@ impl<S: BlockStore> WalEngine<S> {
             .checked_add(1)
             .ok_or_else(|| err(WalErrorKind::IndexExhausted, "epoch exhausted"))?;
         let slot = self.prepare_now()?;
+        self.check_header_block_zero(slot)?;
         let header = SegmentHeader {
             epoch,
             slot,
@@ -1444,7 +1491,8 @@ impl<S: BlockStore> WalEngine<S> {
     /// (header intact, data untouched) or an unused slot, never a header over stale data. A
     /// header write or zeroing cut partway leaves a corrupt block 0 over a zero data region
     /// or over a compacted segment's frames, which recovery reads as unused (step 1a of
-    /// [`crate::recovery`]). A
+    /// [`crate::recovery`]); the next writable open zeroes that block 0 before anything else
+    /// writes ([`Self::clear_transition_headers`]). A
     /// slot that is unused at open (fresh, scrubbed, or left by a cut mid-preparation) is
     /// **verified** instead: each chunk is read and only a non-zero one is overwritten.
     ///
