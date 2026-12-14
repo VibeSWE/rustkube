@@ -42,6 +42,7 @@
 
 pub mod compile;
 pub mod defaulting;
+pub mod defaulting_validation;
 pub mod error;
 pub mod jsonpath;
 pub mod props;
@@ -54,6 +55,7 @@ pub use compile::{
     CompileOptions, CompiledSchema, FormatKind, SchemaAdmission, SchemaNode, SchemaNodeId,
     SchemaType,
 };
+pub use defaulting_validation::{DefaultChecks, SchemaStep};
 pub use error::{
     DecodeError, DiagnosticKind, ErrorList, FieldDiagnostic, SchemaError, SchemaErrorKind,
     ValidationError, ValidationErrorKind,
