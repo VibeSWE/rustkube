@@ -9,7 +9,7 @@ name: rc-rehearsal
 
 on:
   push:
-    branches: ["t3/rc-rehearsal-gha"]
+    branches: ["t3/rc-rehearsal-gha", "t3/rc-rehearsal-f322-gha"]
 
 permissions:
   contents: read
@@ -34,9 +34,16 @@ jobs:
         run: |
           set -euo pipefail
           . wf/.github/rc-rehearsal/params.env
-          [[ "$RC_COMMIT" =~ ^[0-9a-f]{40}$ ]] && [[ "$RC_SHA256" =~ ^[0-9a-f]{64}$ ]]
-          python3 -I -c 'import json,sys; m=json.load(open(sys.argv[1])); assert m["commit"]==sys.argv[2] and m["binaries"]["rustkube"]["sha256"]==sys.argv[3], "manifest mismatch"' \
-            wf/.github/rc-rehearsal/manifest.json "$RC_COMMIT" "$RC_SHA256"
+          [[ "$RC_COMMIT" =~ ^[0-9a-f]{40}$ ]]
+          if [ "${FIX_PROOF:-0}" = 1 ]; then
+            # fix proof (never qualifying): an unreleased head, no sha gate; the build writes an iteration manifest
+            [ -z "${RC_SHA256:-}" ] || { echo "FIX_PROOF=1 takes no RC_SHA256"; exit 1; }
+            echo "### FIX PROOF (information only, never qualifying): $RC_COMMIT" >> "$GITHUB_STEP_SUMMARY"
+          else
+            [[ "$RC_SHA256" =~ ^[0-9a-f]{64}$ ]]
+            python3 -I -c 'import json,sys; m=json.load(open(sys.argv[1])); assert m["commit"]==sys.argv[2] and m["binaries"]["rustkube"]["sha256"]==sys.argv[3], "manifest mismatch"' \
+              wf/.github/rc-rehearsal/manifest.json "$RC_COMMIT" "$RC_SHA256"
+          fi
           echo "rc_commit=$RC_COMMIT" >> "$GITHUB_OUTPUT"
       - uses: actions/checkout@v4
         with:
@@ -58,13 +65,24 @@ jobs:
           [ "$(git rev-parse HEAD)" = "$RC_COMMIT" ] && [ -z "$(git status --porcelain)" ]
           E=(sudo -H env -i HOME=/root PATH=/root/.cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin CARGO_INCREMENTAL=0)
           "${E[@]}" cargo build --locked --release -p rustkube --bin rustkube
-          got=$(sha256sum target/release/rustkube | cut -c1-64); echo "rustkube built $got manifest $RC_SHA256"
-          [ "$got" = "$RC_SHA256" ] || { echo "::error::NOT REPRODUCIBLE"; exit 1; }
+          got=$(sha256sum target/release/rustkube | cut -c1-64); echo "rustkube built $got manifest ${RC_SHA256:-<fix proof>}"
+          [ "${FIX_PROOF:-0}" = 1 ] || [ "$got" = "$RC_SHA256" ] || { echo "::error::NOT REPRODUCIBLE"; exit 1; }
           want_m=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1]))["binaries"]["rk-shadow-mirror"]["sha256"])' ../wf/.github/rc-rehearsal/manifest.json)
           "${E[@]}" cargo build --locked --release -p rk-shadow-mirror --bin rk-shadow-mirror
           got_m=$(sha256sum target/release/rk-shadow-mirror | cut -c1-64)
-          [ "$got_m" = "$want_m" ] || { echo "::error::rk-shadow-mirror NOT REPRODUCIBLE: $got_m != $want_m"; exit 1; }
+          [ "${FIX_PROOF:-0}" = 1 ] || [ "$got_m" = "$want_m" ] || { echo "::error::rk-shadow-mirror NOT REPRODUCIBLE: $got_m != $want_m"; exit 1; }
           mkdir -p ../out && sudo install -m 0755 target/release/rustkube target/release/rk-shadow-mirror ../out/
+          if [ "${FIX_PROOF:-0}" = 1 ]; then
+            python3 -I - ../wf/.github/rc-rehearsal/manifest.json ../out/manifest.json "$RC_COMMIT" ../out/rustkube ../out/rk-shadow-mirror <<'PY'
+          import hashlib, json, os, sys
+          m = json.load(open(sys.argv[1])); m["commit"] = sys.argv[3]; m["rc_id"] = "fixproof"; m["builder"] = "gha-fix-proof"
+          for b, path in (("rustkube", sys.argv[4]), ("rk-shadow-mirror", sys.argv[5])):
+              m["binaries"][b]["sha256"] = hashlib.sha256(open(path, "rb").read()).hexdigest()
+              m["binaries"][b]["size_bytes"] = os.path.getsize(path)
+          json.dump(m, open(sys.argv[2], "w"), indent=2)
+          PY
+            echo "### iteration manifest: rustkube $got" >> "$GITHUB_STEP_SUMMARY"
+          fi
       - uses: actions/upload-artifact@v4
         with:
           name: rk-rehearsal-bin-${{ github.sha }}
@@ -109,7 +127,8 @@ jobs:
       - name: Rollback rehearsal (root)
         run: |
           set +e -uo pipefail   # the default shell is bash -e: keep going to write the summary
-          sudo bash wf/.github/rc-rehearsal/rehearsal.sh "$PWD/rc" /opt/rk-rehearsal/bin "$PWD/wf/.github/rc-rehearsal/manifest.json" "$PWD/out"
+          M="$PWD/wf/.github/rc-rehearsal/manifest.json"; [ -f dl/manifest.json ] && M="$PWD/dl/manifest.json"   # fix proof: iteration manifest
+          sudo bash wf/.github/rc-rehearsal/rehearsal.sh "$PWD/rc" /opt/rk-rehearsal/bin "$M" "$PWD/out"
           rc=$?; sudo chown -R "$(id -u)" out 2>/dev/null
           echo "### rollback-rehearsal rc=$rc" >> "$GITHUB_STEP_SUMMARY"; cat out/cases.txt >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
           [ -f out/report.json ] && python3 -I -c 'import json,sys; d=json.load(open(sys.argv[1])); print(json.dumps({k: d[k] for k in d if k in ("verdict","rto_secs","checks","failures")}, indent=1))' out/report.json >> "$GITHUB_STEP_SUMMARY" || true
@@ -120,6 +139,10 @@ jobs:
           name: rk-rehearsal-out
           path: |
             out/rehearsal.log
+            out/uninstall*.json
+            out/rollback-evidence.txt
+            out/config.yaml
+            out/rustkube.env
             out/report.json
             out/cases.txt
             out/hazard-uids.txt
