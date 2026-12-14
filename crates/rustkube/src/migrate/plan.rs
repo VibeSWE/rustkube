@@ -35,8 +35,9 @@
 //! Keys that are not portable are **skipped** with a reason (Events and other
 //! lease-bound keys, allocator state, server-owned `default/kubernetes`, the exact
 //! etcd health probe key, built-in resources this build does not serve, K3s
-//! bootstrap data); anything else that cannot be imported faithfully is a
-//! **reject**.
+//! bootstrap data, server-managed local `APIService`s); anything else that cannot
+//! be imported faithfully is a **reject**. A remote or user-owned `APIService`
+//! (its `spec.service`, `caBundle` and `uid`) is imported (RC16FA-06).
 
 use std::collections::BTreeMap;
 
@@ -261,7 +262,10 @@ fn storage_opts() -> DecodeOptions {
 
 /// Why `key` is not portable, if it is not.
 fn static_skip(key: &str) -> Option<&'static str> {
-    const RULES: [(&str, &str); 6] = [
+    // RC16FA-06: `/registry/apiregistration.k8s.io/` is NOT skipped wholesale:
+    // only server-managed local registrations are (see `Planner::other`); a
+    // remote APIService (spec.service, caBundle) is user data.
+    const RULES: [(&str, &str); 5] = [
         (
             "/registry/rustkube.internal/",
             "server-private RustKube state (re-seeded on import)",
@@ -278,10 +282,6 @@ fn static_skip(key: &str) -> Option<&'static str> {
         (
             "/registry/events.k8s.io/",
             "Events are TTL-bound and not migrated",
-        ),
-        (
-            "/registry/apiregistration.k8s.io/",
-            "APIService registrations are re-created by the server (re-register aggregated APIs)",
         ),
     ];
     if !key.starts_with("/registry/") {
@@ -308,6 +308,16 @@ pub(crate) fn builtin_def(key: &str) -> Option<&'static ResourceDef> {
         .copied()
         .filter(|d| key.starts_with(d.prefix))
         .max_by_key(|d| d.prefix.len())
+}
+
+/// [`builtin_def`] plus the opt-in `apiregistration.k8s.io` APIServices the
+/// server serves (aggregation is on by default), so remote registrations are
+/// imported (RC16FA-06) instead of skipped as unserved.
+fn import_builtin_def(key: &str) -> Option<&'static ResourceDef> {
+    builtin_def(key).or_else(|| {
+        key.starts_with(registry::APISERVICES.prefix)
+            .then_some(&registry::APISERVICES)
+    })
 }
 
 /// Splits the part of a key after its resource prefix into `(namespace, name)`.
@@ -1075,7 +1085,19 @@ impl Planner {
     }
 
     fn other(&mut self, kv: &SourceKv, key: &str) {
-        if let Some(def) = builtin_def(key) {
+        if let Some(def) = import_builtin_def(key) {
+            // RC16FA-06: the exporter's narrow predicate, inbound. A decode
+            // failure is left to `builtin` (a reject, never a silent skip).
+            if def.id == ResourceId::ApiServices
+                && decode_typed::<APIService>(&kv.value)
+                    .is_ok_and(|(a, _)| super::export::is_server_managed_api_service(&a))
+            {
+                self.skip(
+                    key,
+                    "server-managed local APIService (automanaged; re-registered by the server)",
+                );
+                return;
+            }
             if let Err(e) = self.builtin(kv, key, def) {
                 self.reject(key, e);
             }
