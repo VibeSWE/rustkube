@@ -779,8 +779,11 @@ impl<S: BlockStore> WalEngine<S> {
     /// past `x`, so the apparent successor at `x` is bytes of that frame's payload (old user
     /// data a recycled rc16 slot never cleared), not a later write. Frames before the stop lie
     /// inside the recovered chain's own frames, so they are never taken as the enclosing one.
-    /// Legacy open only, and only for a CRC-valid successor candidate: at most one frame cap of
-    /// blocks is read, forward.
+    /// Legacy open only, and only for a CRC-valid successor candidate. Per candidate it scans
+    /// the range of possible enclosing frame starts (at most one frame cap of block headers,
+    /// forward); checking an enclosing frame's CRC can reread up to one buffer, and the caller
+    /// then resumes its probe with a fresh window, so windows may be reread (audit
+    /// RC16FA-01-R5-B1).
     fn enclosed_by_older(&mut self, h: &SegmentHeader, at: &SegmentInfo, x: u64) -> Result<bool> {
         let seg_len = self.geo.segment_len;
         let reach = max_frame_len(seg_len);
