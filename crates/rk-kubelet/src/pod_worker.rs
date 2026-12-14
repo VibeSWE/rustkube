@@ -1181,10 +1181,11 @@ impl<E: KubeletEnv> Worker<E> {
         pod: &Arc<PodObj>,
         grace: Duration,
         host: &str,
-    ) -> bool {
+    ) -> KillOutcome {
         let sh = Arc::clone(&self.sh);
         let wake = Arc::clone(&self.wake);
         let mut deadline = Instant::now() + grace;
+        let mut restarted = false;
         let mut kill = Box::pin(kill_pod(
             &sh,
             pod,
@@ -1198,6 +1199,7 @@ impl<E: KubeletEnv> Worker<E> {
                 let capped = Instant::now() + g;
                 if capped < deadline {
                     deadline = capped;
+                    restarted = true;
                     kill = Box::pin(kill_pod(
                         &sh,
                         pod,
@@ -1210,7 +1212,15 @@ impl<E: KubeletEnv> Worker<E> {
                 }
             }
             tokio::select! {
-                ok = &mut kill => return ok,
+                out = &mut kill => {
+                    // The dropped kill may already have run hooks: a
+                    // replacement that could not list is no longer a
+                    // kill that never started.
+                    return match out {
+                        KillOutcome::NotStarted if restarted => KillOutcome::Failed,
+                        out => out,
+                    };
+                }
                 () = notified => {}
             }
         }
@@ -1979,7 +1989,7 @@ impl<E: KubeletEnv> Worker<E> {
         let rt = Arc::clone(&self.sh.deps.runtime);
         let pod = Arc::clone(&self.pod);
         let host = self.probe_host();
-        if !kill_pod(&self.sh, &pod, mode, &host).await {
+        if kill_pod(&self.sh, &pod, mode, &host).await != KillOutcome::Stopped {
             self.record(
                 "",
                 EventType::Warning,
@@ -5658,8 +5668,7 @@ impl<E: KubeletEnv> Worker<E> {
         let mut cleaned = false;
         loop {
             if !cleaned {
-                cleaned = Box::pin(self.cleanup(first)).await;
-                first = false;
+                cleaned = Box::pin(self.cleanup(&mut first)).await;
             }
             if cleaned {
                 // Upstream `RemovePod` / userns `Release`: the pod's containers are
@@ -5686,7 +5695,8 @@ impl<E: KubeletEnv> Worker<E> {
                 }
                 self.refresh();
                 // Retried kills already use the minimal grace; a shutdown
-                // reaching the pod now only sets its outcome.
+                // reaching the pod now only sets its outcome (and, while the
+                // first kill is still owed, its grace override).
                 self.check_node_shutdown();
             }
             delay = (delay * 2).min(defaults::CLEANUP_RETRY_MAX);
@@ -5701,8 +5711,19 @@ impl<E: KubeletEnv> Worker<E> {
     /// already deleting when this kubelet process started, or whose
     /// sandbox this process never created, is still fully torn down).
     /// `true` when every step succeeded.
-    async fn cleanup(&mut self, first: bool) -> bool {
+    ///
+    /// `first_owed`: the pod's first kill attempt is still owed (its `preStop`
+    /// hooks and full grace, or the kubelet disruption's grace). It is only
+    /// cleared once a kill attempt actually started: a pass whose kill could
+    /// not even list the pod's containers touched none of them, so the
+    /// retry still owes the hooks and grace (upstream `pod_workers.go`
+    /// retries a failed `SyncTerminatingPod` with the same grace, and
+    /// `killContainer` runs `preStop` whenever that grace is positive —
+    /// `pod_workers.go:1288-1315,1336-1339`,
+    /// `kuberuntime_container.go:896-897`).
+    async fn cleanup(&mut self, first_owed: &mut bool) -> bool {
         let pod = Arc::clone(&self.pod);
+        let first = *first_owed;
         let mut ok = true;
         let grace = match (self.kubelet_disruption(), first) {
             // Upstream `evictPod` / node shutdown: the grace period override.
@@ -5724,8 +5745,13 @@ impl<E: KubeletEnv> Worker<E> {
         } else {
             kill_pod(&self.sh, &pod, mode, &host).await
         };
-        if !killed {
-            return false;
+        match killed {
+            KillOutcome::NotStarted => return false,
+            KillOutcome::Failed => {
+                *first_owed = false;
+                return false;
+            }
+            KillOutcome::Stopped => *first_owed = false,
         }
         // Every container is stopped (upstream `IsPodKnownTerminated`): the
         // pod no longer counts against other pods' admission, like the
@@ -6211,17 +6237,17 @@ fn preserve_unobserved_container_statuses(saved: &v1::PodStatus, next: &mut v1::
 /// running container is killed concurrently — `Killing` event and `preStop`
 /// at once — and KEP-753 sidecars are only *stopped* after every main
 /// container and every later sidecar terminated, or when `grace` expired
-/// ([`TerminationOrdering`]). `true` when every running container was
-/// stopped.
+/// ([`TerminationOrdering`]). [`KillOutcome::NotStarted`] when the pod's
+/// containers could not be listed (none was touched).
 async fn kill_pod<E: KubeletEnv>(
     sh: &Arc<Shared<E>>,
     pod: &Arc<PodObj>,
     mode: KillMode,
     host: &str,
-) -> bool {
+) -> KillOutcome {
     let uid = pod.metadata.uid.as_str();
     let Ok(list) = sh.deps.runtime.list_containers(Some(uid)).await else {
-        return false;
+        return KillOutcome::NotStarted;
     };
     let stop = match mode {
         KillMode::Graceful { grace, hooks } => Stop::Graceful {
@@ -6263,7 +6289,23 @@ async fn kill_pod<E: KubeletEnv>(
     while let Some(r) = set.join_next().await {
         ok &= r.unwrap_or(false);
     }
-    ok
+    if ok {
+        KillOutcome::Stopped
+    } else {
+        KillOutcome::Failed
+    }
+}
+
+/// Result of one [`kill_pod`] attempt.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum KillOutcome {
+    /// The pod's containers could not be listed: no `Killing` event, no
+    /// `preStop` hook and no stop was issued, so a retry still owes them.
+    NotStarted,
+    /// Every running container was stopped.
+    Stopped,
+    /// The kill started (hooks and grace spent) but a stop failed.
+    Failed,
 }
 
 /// Safely removes `<log_root>/<ns>_<name>_<uid>` without following symlinks or
