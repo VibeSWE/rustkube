@@ -209,6 +209,32 @@ fn runtime_exit(stop_on_exit: bool, runtime_failed: bool) -> RuntimeExit {
     }
 }
 
+/// RC16FC-07-A2-3: whether a failed start must retire the Service proxy
+/// table it kept: only when the managed runtime stops with it (asked by
+/// `--stop-runtime-on-exit`, or its anchor died); a detached runtime keeps
+/// its pods and their Service forwarding.
+#[cfg(target_os = "linux")]
+fn failed_start_retires_proxy_table(exit: RuntimeExit) -> bool {
+    exit == RuntimeExit::Stop
+}
+
+/// [`crate::addons::retire_kept_proxy_table`] after a failed start whose
+/// runtime stopped; a failure is reported (the table then stays until the
+/// next start or `rustkube uninstall`), never fatal on top of the start
+/// error.
+#[cfg(target_os = "linux")]
+fn retire_proxy_table_after_failed_start(data_dir: &std::path::Path) {
+    match crate::addons::retire_kept_proxy_table(data_dir) {
+        Ok(crate::proxy_owner::Retired::Deleted) => write_stdout(
+            "rustkube-server-single: removed the Service proxy table with the stopped runtime\n",
+        ),
+        Ok(_) => {}
+        Err(e) => write_stderr(&format!(
+            "error: remove the Service proxy table after the runtime stopped: {e}\n"
+        )),
+    }
+}
+
 /// A runtime that never became usable for this server (readiness, pinning
 /// or supervision failed): one this server spawned is stopped (it holds no
 /// pods yet); an ADOPTED one is detached from, so its pods survive a failed
@@ -418,6 +444,13 @@ async fn run_single_node(mut cfg: Box<crate::ServerConfig>, opts: OutputOptions)
             if let Some(rt) = managed_rt.take() {
                 let exit = runtime_exit(stop_on_exit, runtime_failed.load(Ordering::SeqCst));
                 let _failed = release_managed_runtime(rt, exit).await;
+                // RC16FC-07-A2-3: the failed start kept the proxy table for
+                // pods the runtime keeps; when the runtime stops instead
+                // (asked, or its anchor died), the table goes with them.
+                #[cfg(target_os = "linux")]
+                if failed_start_retires_proxy_table(exit) {
+                    retire_proxy_table_after_failed_start(&diag_cfg.data_dir);
+                }
             }
             if runtime_failed.load(Ordering::SeqCst) {
                 write_stderr(&format!(
@@ -1078,6 +1111,21 @@ mod tests {
         assert_eq!(runtime_exit(true, false), RuntimeExit::Stop);
         assert_eq!(runtime_exit(false, true), RuntimeExit::Stop);
         assert_eq!(runtime_exit(true, true), RuntimeExit::Stop);
+    }
+
+    /// RC16FC-07-A2-3: a failed start retires the kept Service proxy table
+    /// exactly when the runtime stops — its anchor died during startup
+    /// (`runtime_failed`) or `--stop-runtime-on-exit` — and keeps it for an
+    /// ordinary cancellation that leaves the runtime and its pods running.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn failed_start_retires_the_proxy_table_only_with_the_runtime() {
+        let retires = |stop_on_exit, runtime_failed| {
+            failed_start_retires_proxy_table(runtime_exit(stop_on_exit, runtime_failed))
+        };
+        assert!(retires(false, true), "anchor died during startup");
+        assert!(retires(true, false), "--stop-runtime-on-exit");
+        assert!(!retires(false, false), "ordinary cancellation keeps it");
     }
 
     #[cfg(unix)]
