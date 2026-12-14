@@ -9,7 +9,10 @@
 //!   runs the node runtime (`rustkube __anchor … -- rustkube __rt …`, the
 //!   agent does not spawn one) and `rustkube-agent.service` runs `rustkube
 //!   agent --bootstrap-kubeconfig` [`BOOTSTRAP_KUBECONFIG`] `--node-name NAME
-//!   --client-ca-file` [`AGENT_CA_FILE`] `--kubelet-port 0`: only flags the
+//!   --client-ca-file` [`AGENT_CA_FILE`] `--kubelet-port 0 --data-dir DIR
+//!   --runtime-socket` [`AGENT_RUN_DIR`]`/rt.sock --cgroup-parent`
+//!   [`AGENT_CGROUP_PARENT`] (the runtime unit gets the same run dir, cgroup
+//!   parent and `DIR`-based log / volume roots): only flags the
 //!   real `rustkube agent` parser accepts (a unit test parses the rendered
 //!   `ExecStart` with [`crate::agent::parse_args`], F-323). The bootstrap
 //!   kubeconfig holds no secret: its user is `tokenFile:` the `0600`
@@ -37,7 +40,16 @@
 //! [`crate::features::RUNTIME_DETACH_ADOPT`], so a stop or crash never
 //! leaves an orphan runtime the next start would refuse; `process` (pods
 //! survive a restart and are adopted) only for a binary that can adopt.
-//! Environment such as `HTTPS_PROXY` goes in [`ENV_FILE`].
+//! Environment such as `HTTPS_PROXY` goes in [`ENV_FILE`] (server) or
+//! [`AGENT_ENV_FILE`] (agent).
+//!
+//! # Server and agent on one host
+//!
+//! An HA voter (`disable-agent: true`, no node of its own) and a worker can
+//! share a host ([`may_coexist`]): the agent's units, env file, `/etc`
+//! files ([`AGENT_ETC_DIR`]), data dir, run dir / runtime socket, anchor and
+//! cgroup parent are all distinct from the server's. A server that runs its
+//! own node is refused next to an agent (two kubelets on one host).
 
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt as _, PermissionsExt as _};
@@ -54,27 +66,39 @@ pub const DEFAULT_UNIT_DIR: &str = "/etc/systemd/system";
 pub const ETC_DIR: &str = "/etc/rustkube";
 /// Server flags as YAML (read by `rustkube server` by default).
 pub const CONFIG_FILE: &str = "/etc/rustkube/config.yaml";
-/// Optional environment for every unit (`KEY=VALUE` lines, e.g. proxies).
+/// Optional environment for the server unit (`KEY=VALUE` lines, e.g.
+/// proxies).
 pub const ENV_FILE: &str = "/etc/rustkube/rustkube.env";
+/// The agent's own configuration directory: every agent file lives here,
+/// apart from the server's, so both can run on one host (an HA voter with
+/// `disable-agent: true` plus a worker).
+pub const AGENT_ETC_DIR: &str = "/etc/rustkube/agent";
+/// Optional environment for the agent units (`KEY=VALUE` lines, e.g.
+/// proxies, `RUSTKUBE_AGENT_ARGS`).
+pub const AGENT_ENV_FILE: &str = "/etc/rustkube/agent/agent.env";
 /// The agent's bootstrap token (`0600`, `<id>.<secret>`), referenced by
 /// [`BOOTSTRAP_KUBECONFIG`]'s `tokenFile`.
-pub const JOIN_TOKEN_FILE: &str = "/etc/rustkube/join-token";
+pub const JOIN_TOKEN_FILE: &str = "/etc/rustkube/agent/join-token";
 /// The agent's bootstrap kubeconfig (`0600`; server, CA file and
 /// `tokenFile`, no secret inline): `rustkube agent --bootstrap-kubeconfig`.
-pub const BOOTSTRAP_KUBECONFIG: &str = "/etc/rustkube/bootstrap-kubeconfig";
+pub const BOOTSTRAP_KUBECONFIG: &str = "/etc/rustkube/agent/bootstrap-kubeconfig";
 /// The cluster CA the agent trusts (`0644`, copied from `--ca-cert`): the
 /// bootstrap kubeconfig's `certificate-authority` and the agent's
 /// `--client-ca-file`.
-pub const AGENT_CA_FILE: &str = "/etc/rustkube/cluster-ca.crt";
+pub const AGENT_CA_FILE: &str = "/etc/rustkube/agent/cluster-ca.crt";
 /// The server's cluster CA at its default `--data-dir` (what `--ca-cert`
 /// should be a copy of).
 pub const SERVER_CA_FILE: &str = "/var/lib/rustkube/pki/ca.crt";
 /// Agent state root (`rustkube agent` default).
 pub const AGENT_DATA_DIR: &str = "/var/lib/rustkube-agent";
-/// Runtime run dir (`rt.sock`'s directory) of both modes.
+/// Runtime run dir (`rt.sock`'s directory) of the server.
 pub const RUN_DIR: &str = "/run/rustkube";
-/// Runtime cgroup parent of the agent's runtime (the agent's default).
-pub const AGENT_CGROUP_PARENT: &str = "/sys/fs/cgroup/rustkube";
+/// Runtime run dir of the agent's runtime (not the server's [`RUN_DIR`]):
+/// the agent dials `<this>/rt.sock` (`--runtime-socket`).
+pub const AGENT_RUN_DIR: &str = "/run/rustkube-agent";
+/// Runtime cgroup parent of the agent's runtime (not the server's
+/// `/sys/fs/cgroup/rustkube`), passed to rt and the agent alike.
+pub const AGENT_CGROUP_PARENT: &str = "/sys/fs/cgroup/rustkube-agent";
 /// Abstract anchor socket name of the agent's runtime.
 pub const AGENT_ANCHOR: &str = "rustkube-agent-rt";
 
@@ -97,15 +121,18 @@ pub const EXIT_REFUSED: u8 = 4;
 /// Usage of `rustkube install-service`.
 pub const USAGE: &str = "\
 usage: rustkube install-service [--agent --server URL --ca-cert PATH [--token-file PATH]
-                                 [--node-name NAME]] [--bin PATH]
+                                 [--node-name NAME] [--data-dir DIR]] [--bin PATH]
                                 [--unit-dir DIR] [--no-start] [--print]
 
 Writes the systemd unit(s) for this binary, then enables and (re)starts them
 (run as root). Server mode (default) runs `rustkube server` with flags from
 /etc/rustkube/config.yaml. --agent runs a worker: `rustkube agent
---bootstrap-kubeconfig /etc/rustkube/bootstrap-kubeconfig` (0600; server URL,
-the CA copied to /etc/rustkube/cluster-ca.crt and `tokenFile:` the token file,
-never the token itself). KillMode follows `rustkube features`.
+--bootstrap-kubeconfig /etc/rustkube/agent/bootstrap-kubeconfig` (0600; server
+URL, the CA copied to /etc/rustkube/agent/cluster-ca.crt and `tokenFile:` the
+token file, never the token itself), with its own runtime (/run/rustkube-agent),
+env file (/etc/rustkube/agent/agent.env) and data dir. An agent and a server
+share a host only when the server runs no node (`disable-agent: true`, e.g. an
+HA voter). KillMode follows `rustkube features`.
 
 Bootstrap token: there is no `rustkube token create`. On the control plane put
 a token [a-z0-9]{6}.[a-z0-9]{16} in a 0600 file, add `bootstrap-token-file: PATH`
@@ -116,9 +143,11 @@ options:
   --agent             install the agent units instead of the server unit
   --server URL        control-plane API URL for --agent (https://HOST:PORT; alias --join)
   --ca-cert PATH      the server's cluster CA (its /var/lib/rustkube/pki/ca.crt)
-  --token-file PATH   bootstrap token file, 0600 (default: /etc/rustkube/join-token,
+  --token-file PATH   bootstrap token file, 0600 (default: /etc/rustkube/agent/join-token,
                       written from $RUSTKUBE_JOIN_TOKEN when that is set)
   --node-name NAME    Node name (default: this host's lowercased hostname)
+  --data-dir DIR      agent state root, also the runtime's log/volume root
+                      (default: /var/lib/rustkube-agent)
   --bin PATH          binary the units run (default: this executable)
   --unit-dir DIR      unit directory (default: /etc/systemd/system)
   --no-start          enable only; do not (re)start
@@ -145,6 +174,10 @@ pub struct AgentJoin {
     pub token_file: PathBuf,
     /// `--node-name`.
     pub node_name: String,
+    /// Agent state root (`--data-dir`, default [`AGENT_DATA_DIR`]): the
+    /// agent's `--data-dir` AND its runtime's `--log-root` /
+    /// `--volume-root`.
+    pub data_dir: PathBuf,
 }
 
 /// The `KillMode` for a binary with (`true`) or without runtime
@@ -336,6 +369,12 @@ pub fn render(
             bootstrap_kubeconfig(join)?;
             check_node_name(&join.node_name)?;
             let node = &join.node_name;
+            let data = plain_abs_path("--data-dir", &join.data_dir)?;
+            if join.data_dir == Path::new(rustkube_server_single::DEFAULT_DATA_DIR) {
+                return Err(format!(
+                    "--data-dir {data} is the server's data dir: give the agent its own"
+                ));
+            }
             let rt = format!(
                 "{}\
                  [Unit]\n\
@@ -344,10 +383,10 @@ pub fn render(
                  \n\
                  [Service]\n\
                  Type=simple\n\
-                 EnvironmentFile=-{ENV_FILE}\n\
-                 ExecStartPre=/bin/mkdir -p -m 0700 {RUN_DIR}\n\
-                 ExecStartPre=/bin/mkdir -p {AGENT_CGROUP_PARENT} {AGENT_DATA_DIR}/logs {AGENT_DATA_DIR}/kubelet/pods\n\
-                 ExecStart={b} __anchor --socket {AGENT_ANCHOR} -- {b} __rt --anchor {AGENT_ANCHOR} --run-dir {RUN_DIR} --launch {b} --log-root {AGENT_DATA_DIR}/logs --volume-root {AGENT_DATA_DIR}/kubelet/pods --cgroup-parent {AGENT_CGROUP_PARENT}\n\
+                 EnvironmentFile=-{AGENT_ENV_FILE}\n\
+                 ExecStartPre=/bin/mkdir -p -m 0700 {AGENT_RUN_DIR}\n\
+                 ExecStartPre=/bin/mkdir -p {AGENT_CGROUP_PARENT} {data}/logs {data}/kubelet/pods\n\
+                 ExecStart={b} __anchor --socket {AGENT_ANCHOR} -- {b} __rt --anchor {AGENT_ANCHOR} --run-dir {AGENT_RUN_DIR} --launch {b} --log-root {data}/logs --volume-root {data}/kubelet/pods --cgroup-parent {AGENT_CGROUP_PARENT}\n\
                  {}",
                 header(AGENT_RT_UNIT),
                 // The agent's standalone runtime has no adopt path (the
@@ -363,10 +402,12 @@ pub fn render(
                  \n\
                  [Service]\n\
                  Type=simple\n\
-                 EnvironmentFile=-{ENV_FILE}\n\
-                 # Extra `rustkube agent` flags: RUSTKUBE_AGENT_ARGS in {ENV_FILE}.\n\
+                 EnvironmentFile=-{AGENT_ENV_FILE}\n\
+                 # Extra `rustkube agent` flags: RUSTKUBE_AGENT_ARGS in {AGENT_ENV_FILE}\n\
+                 # (not --data-dir/--runtime-socket/--cgroup-parent: the runtime unit uses\n\
+                 # the same values; re-run `install-service --agent --data-dir DIR` instead).\n\
                  # Bootstrap: {BOOTSTRAP_KUBECONFIG} (tokenFile {tf}, never on argv).\n\
-                 ExecStart={b} agent --bootstrap-kubeconfig {BOOTSTRAP_KUBECONFIG} --node-name {node} --client-ca-file {AGENT_CA_FILE} --kubelet-port 0 --data-dir {AGENT_DATA_DIR} $RUSTKUBE_AGENT_ARGS\n\
+                 ExecStart={b} agent --bootstrap-kubeconfig {BOOTSTRAP_KUBECONFIG} --node-name {node} --client-ca-file {AGENT_CA_FILE} --kubelet-port 0 --data-dir {data} --runtime-socket {AGENT_RUN_DIR}/rt.sock --cgroup-parent {AGENT_CGROUP_PARENT} $RUSTKUBE_AGENT_ARGS\n\
                  {}",
                 header(AGENT_UNIT),
                 service_common(kill, detach_adopt),
@@ -384,6 +425,7 @@ struct Args {
     ca_cert: Option<PathBuf>,
     token_file: Option<PathBuf>,
     node_name: Option<String>,
+    data_dir: Option<PathBuf>,
     bin: Option<PathBuf>,
     unit_dir: Option<PathBuf>,
     no_start: bool,
@@ -416,6 +458,7 @@ fn parse(args: &[String]) -> Result<Option<Args>, String> {
             "--ca-cert" => a.ca_cert = Some(PathBuf::from(value()?)),
             "--token-file" => a.token_file = Some(PathBuf::from(value()?)),
             "--node-name" => a.node_name = Some(value()?),
+            "--data-dir" => a.data_dir = Some(PathBuf::from(value()?)),
             "--bootstrap-token" => {
                 return Err(
                     "--bootstrap-token would put the secret on a command line: put it in a \
@@ -446,9 +489,11 @@ fn parse(args: &[String]) -> Result<Option<Args>, String> {
         || a.ca_cert.is_some()
         || a.token_file.is_some()
         || a.node_name.is_some()
+        || a.data_dir.is_some()
     {
         return Err(
-            "--server/--join, --ca-cert, --token-file and --node-name need --agent".to_owned(),
+            "--server/--join, --ca-cert, --token-file, --node-name and --data-dir need --agent"
+                .to_owned(),
         );
     }
     Ok(Some(a))
@@ -524,18 +569,59 @@ pub fn run(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> u8 {
         Mode::Agent(_) => &[SERVER_UNIT],
     };
     if let Some(u) = other.iter().find(|u| unit_dir.join(u).exists()) {
-        drop(writeln!(
-            err,
-            "rustkube: {u} is installed: one host runs either the server or an agent; \
-             run `rustkube uninstall` first (add --keep-data to keep the cluster state)"
-        ));
-        return EXIT_REFUSED;
+        let disable_agent = server_config().map(|c| c.disable_agent);
+        if let Err(msg) = may_coexist(&mode, u, disable_agent) {
+            drop(writeln!(err, "rustkube: {msg}"));
+            return EXIT_REFUSED;
+        }
     }
     if let Err(e) = install(&a, &mode, &bin, &unit_dir, &units, err) {
         return fail(err, &e);
     }
     summary(out, &a, &mode, &bin, &unit_dir, &units, detach_adopt);
     0
+}
+
+/// Whether `mode` may be installed next to the other mode's unit `other`
+/// (already installed): only when the server runs no node of its own
+/// (`disable_agent`: `Some(true)` from `config.yaml`, e.g. an HA voter), so
+/// the host has ONE kubelet. The units, env files, `/etc` files, data dirs,
+/// run dirs, runtime sockets and cgroup parents of the two modes are
+/// disjoint (see the tests).
+///
+/// # Errors
+/// Why not, with what to do.
+pub fn may_coexist(mode: &Mode, other: &str, disable_agent: Option<bool>) -> Result<(), String> {
+    match disable_agent {
+        Some(true) => Ok(()),
+        known => {
+            let what = match mode {
+                Mode::Server => "the server",
+                Mode::Agent(_) => "an agent",
+            };
+            let why = if known.is_none() {
+                format!("{CONFIG_FILE} does not parse")
+            } else {
+                format!("the server runs its own node (no `disable-agent: true` in {CONFIG_FILE})")
+            };
+            Err(format!(
+                "{other} is installed and {why}: {what} can share this host only with a \
+                 server that runs no node (`disable-agent: true`, e.g. an HA voter); set \
+                 that, or run `rustkube uninstall` first (add --keep-data to keep the \
+                 cluster state)"
+            ))
+        }
+    }
+}
+
+/// The agent `--data-dir` of an installed agent unit's text (`None`:
+/// none given, so [`AGENT_DATA_DIR`]): what `rustkube uninstall` removes.
+#[must_use]
+pub fn installed_agent_data_dir(unit: &str) -> Option<PathBuf> {
+    let exec = unit.lines().find_map(|l| l.strip_prefix("ExecStart="))?;
+    let mut words = exec.split_whitespace();
+    words.find(|w| *w == "--data-dir")?;
+    words.next().map(PathBuf::from).filter(|p| p.is_absolute())
 }
 
 fn install(
@@ -603,6 +689,10 @@ fn agent_join(a: &Args) -> Result<Option<AgentJoin>, String> {
             .clone()
             .unwrap_or_else(|| PathBuf::from(JOIN_TOKEN_FILE)),
         node_name,
+        data_dir: a
+            .data_dir
+            .clone()
+            .unwrap_or_else(|| PathBuf::from(AGENT_DATA_DIR)),
     }))
 }
 
@@ -897,6 +987,7 @@ mod tests {
             ca_cert: PathBuf::from("/root/ca.crt"),
             token_file: PathBuf::from(JOIN_TOKEN_FILE),
             node_name: "worker-1".to_owned(),
+            data_dir: PathBuf::from(AGENT_DATA_DIR),
         }
     }
 
@@ -956,7 +1047,7 @@ mod tests {
                 cgroup_parent,
                 ..
             } => {
-                assert_eq!(socket, &Path::new(RUN_DIR).join("rt.sock"));
+                assert_eq!(socket, &Path::new(AGENT_RUN_DIR).join("rt.sock"));
                 assert_eq!(cgroup_parent, Path::new(AGENT_CGROUP_PARENT));
             }
             crate::agent::AgentRuntime::Fake => panic!("the unit runs a fake runtime"),
@@ -981,19 +1072,20 @@ mod tests {
         assert!(
             lines(rt).contains(
                 &"ExecStart=/usr/local/bin/rustkube __anchor --socket rustkube-agent-rt -- \
-              /usr/local/bin/rustkube __rt --anchor rustkube-agent-rt --run-dir /run/rustkube \
-              --launch /usr/local/bin/rustkube --log-root /var/lib/rustkube-agent/logs \
-              --volume-root /var/lib/rustkube-agent/kubelet/pods --cgroup-parent \
-              /sys/fs/cgroup/rustkube"
+              /usr/local/bin/rustkube __rt --anchor rustkube-agent-rt --run-dir \
+              /run/rustkube-agent --launch /usr/local/bin/rustkube --log-root \
+              /var/lib/rustkube-agent/logs --volume-root /var/lib/rustkube-agent/kubelet/pods \
+              --cgroup-parent /sys/fs/cgroup/rustkube-agent"
             ),
             "{rt}"
         );
         assert!(
             lines(agent).contains(
                 &"ExecStart=/usr/local/bin/rustkube agent --bootstrap-kubeconfig \
-              /etc/rustkube/bootstrap-kubeconfig --node-name worker-1 --client-ca-file \
-              /etc/rustkube/cluster-ca.crt --kubelet-port 0 --data-dir /var/lib/rustkube-agent \
-              $RUSTKUBE_AGENT_ARGS"
+              /etc/rustkube/agent/bootstrap-kubeconfig --node-name worker-1 --client-ca-file \
+              /etc/rustkube/agent/cluster-ca.crt --kubelet-port 0 --data-dir \
+              /var/lib/rustkube-agent --runtime-socket /run/rustkube-agent/rt.sock \
+              --cgroup-parent /sys/fs/cgroup/rustkube-agent $RUSTKUBE_AGENT_ARGS"
             ),
             "{agent}"
         );
@@ -1161,15 +1253,135 @@ mod tests {
         );
         assert_eq!(code, 0, "{}", String::from_utf8_lossy(&err));
         let printed = String::from_utf8_lossy(&out);
-        assert!(printed.contains("--bootstrap-kubeconfig /etc/rustkube/bootstrap-kubeconfig"));
         assert!(
-            printed.contains("# ==> /etc/rustkube/bootstrap-kubeconfig <=="),
+            printed.contains("--bootstrap-kubeconfig /etc/rustkube/agent/bootstrap-kubeconfig")
+        );
+        assert!(
+            printed.contains("# ==> /etc/rustkube/agent/bootstrap-kubeconfig <=="),
             "{printed}"
         );
         assert!(
-            printed.contains("tokenFile: \"/etc/rustkube/join-token\""),
+            printed.contains("tokenFile: \"/etc/rustkube/agent/join-token\""),
             "{printed}"
         );
+    }
+
+    /// A custom agent `--data-dir` reaches the runtime unit too (its log
+    /// and volume roots), never the default path.
+    #[test]
+    fn custom_agent_data_dir_flows_into_both_units() {
+        let mut j = join("https://cp:6443");
+        j.data_dir = PathBuf::from("/srv/rk-agent");
+        let u = agent_units(&j);
+        let (rt, agent) = (&u[0].1, &u[1].1);
+        for want in [
+            "--log-root /srv/rk-agent/logs",
+            "--volume-root /srv/rk-agent/kubelet/pods",
+            "ExecStartPre=/bin/mkdir -p /sys/fs/cgroup/rustkube-agent /srv/rk-agent/logs \
+             /srv/rk-agent/kubelet/pods",
+        ] {
+            assert!(rt.contains(want), "missing {want:?} in\n{rt}");
+        }
+        for unit in [rt, agent] {
+            assert!(!unit.contains(AGENT_DATA_DIR), "{unit}");
+        }
+        let argv = agent_argv(agent);
+        let Ok(crate::agent::AgentCommand::Run(cfg)) = crate::agent::parse_args(&argv) else {
+            panic!("{argv:?}");
+        };
+        assert_eq!(cfg.data_dir, Path::new("/srv/rk-agent"));
+        assert_eq!(
+            installed_agent_data_dir(agent),
+            Some(PathBuf::from("/srv/rk-agent"))
+        );
+        // The server's data dir and relative paths are refused.
+        j.data_dir = PathBuf::from(rustkube_server_single::DEFAULT_DATA_DIR);
+        assert!(render(&Mode::Agent(j.clone()), Path::new(DEFAULT_BIN), false).is_err());
+        j.data_dir = PathBuf::from("rel/dir");
+        assert!(render(&Mode::Agent(j), Path::new(DEFAULT_BIN), false).is_err());
+    }
+
+    /// An HA voter (`disable-agent: true`) and an agent on ONE host: the
+    /// two modes share no unit, env file, `/etc` file, data dir, run dir,
+    /// runtime socket or cgroup parent.
+    #[test]
+    fn server_and_agent_units_coexist_without_collisions() {
+        use rustkube_server_single::config as server;
+        let srv = server_unit(true);
+        let j = join("https://10.0.0.5:6443");
+        let units = agent_units(&j);
+        // Distinct unit names.
+        for (name, _) in &units {
+            assert_ne!(*name, SERVER_UNIT);
+        }
+        // Distinct env files.
+        let env = |unit: &str| -> Vec<String> {
+            lines(unit)
+                .into_iter()
+                .filter_map(|l| l.strip_prefix("EnvironmentFile=-"))
+                .map(str::to_owned)
+                .collect()
+        };
+        assert_eq!(env(&srv), [ENV_FILE]);
+        for (_, unit) in &units {
+            assert_eq!(env(unit), [AGENT_ENV_FILE], "{unit}");
+        }
+        // The agent's files and paths, as the agent parses them.
+        let argv = agent_argv(&units[1].1);
+        let Ok(crate::agent::AgentCommand::Run(cfg)) = crate::agent::parse_args(&argv) else {
+            panic!("{argv:?}");
+        };
+        let crate::agent::AgentRuntime::Rt {
+            socket,
+            cgroup_parent,
+            ..
+        } = &cfg.runtime
+        else {
+            panic!("fake runtime");
+        };
+        let server_paths = [
+            Path::new(server::DEFAULT_DATA_DIR),
+            Path::new(server::DEFAULT_RUNTIME_SOCKET),
+            Path::new(RUN_DIR),
+            Path::new(server::DEFAULT_RT_CGROUP_PARENT),
+            Path::new(CONFIG_FILE),
+            Path::new(ENV_FILE),
+        ];
+        let agent_paths = [
+            cfg.data_dir.as_path(),
+            socket.as_path(),
+            Path::new(AGENT_RUN_DIR),
+            cgroup_parent.as_path(),
+            Path::new(JOIN_TOKEN_FILE),
+            Path::new(BOOTSTRAP_KUBECONFIG),
+            Path::new(AGENT_CA_FILE),
+            Path::new(AGENT_ENV_FILE),
+        ];
+        for a in agent_paths {
+            for s in server_paths {
+                assert!(
+                    !a.starts_with(s) && !s.starts_with(a),
+                    "agent path {} collides with server path {}",
+                    a.display(),
+                    s.display()
+                );
+            }
+        }
+        // The runtime unit serves the socket the agent dials, in the
+        // agent's cgroup parent.
+        let rt = &units[0].1;
+        assert!(rt.contains(&format!("--run-dir {AGENT_RUN_DIR} ")), "{rt}");
+        assert_eq!(socket, &Path::new(AGENT_RUN_DIR).join("rt.sock"));
+        assert!(rt.contains(&format!("--cgroup-parent {}\n", cgroup_parent.display())));
+        // Policy: only next to a server that runs no node of its own.
+        let agent = Mode::Agent(j);
+        assert!(may_coexist(&agent, SERVER_UNIT, Some(true)).is_ok());
+        assert!(may_coexist(&Mode::Server, AGENT_UNIT, Some(true)).is_ok());
+        for known in [Some(false), None] {
+            let e = may_coexist(&agent, SERVER_UNIT, known).unwrap_err();
+            assert!(e.contains("disable-agent: true"), "{e}");
+            assert!(may_coexist(&Mode::Server, AGENT_UNIT, known).is_err());
+        }
     }
 
     #[test]

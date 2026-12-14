@@ -189,6 +189,58 @@ fn configured_paths_into_k3s_or_system_dirs_are_kept_not_removed() {
     assert!(!r.contains("/var/lib/kubelet"), "{r}");
 }
 
+/// F-323: an HA voter + agent host. The agent's own run dir, cgroup
+/// parent and a custom `install-service --agent --data-dir` are removed
+/// along with the server's.
+#[test]
+fn voter_plus_agent_host_removes_the_agent_paths_too() {
+    let tmp = tempfile::tempdir().unwrap();
+    let mut layout = Layout::defaults();
+    layout.unit_dir = tmp.path().to_path_buf();
+    std::fs::write(
+        tmp.path().join(service::AGENT_UNIT),
+        "ExecStart=/usr/local/bin/rustkube agent --data-dir /srv/rk-agent $RUSTKUBE_AGENT_ARGS\n",
+    )
+    .unwrap();
+    layout.add_agent_unit();
+    assert!(
+        layout.data_dirs.contains(&pb("/srv/rk-agent")),
+        "{layout:?}"
+    );
+    let scan = Scan {
+        unit_files: vec![
+            service::SERVER_UNIT.to_owned(),
+            service::AGENT_UNIT.to_owned(),
+            service::AGENT_RT_UNIT.to_owned(),
+        ],
+        cgroups: vec![
+            pb("/sys/fs/cgroup/rustkube-agent"),
+            pb("/sys/fs/cgroup/rustkube-agent/pod-u1"),
+        ],
+        existing: vec![
+            pb("/run/rustkube"),
+            pb("/run/rustkube-agent"),
+            pb("/var/lib/rustkube"),
+            pb("/srv/rk-agent"),
+        ],
+        data_dirs_with_state: vec![pb("/srv/rk-agent")],
+        ..Scan::default()
+    };
+    let p = plan(&layout, &scan, Options::default());
+    let r = rendered(&p).join("\n");
+    for want in [
+        "kill-cgroup /sys/fs/cgroup/rustkube-agent",
+        "remove-cgroup /sys/fs/cgroup/rustkube-agent",
+        "remove-tree /run/rustkube-agent",
+        "remove-tree /run/rustkube",
+        "remove-tree /srv/rk-agent",
+        "remove-tree /var/lib/rustkube",
+        "stop-unit rustkube-agent.service",
+    ] {
+        assert!(r.contains(want), "missing {want:?} in\n{r}");
+    }
+}
+
 #[test]
 fn configured_data_dir_is_removed_only_with_rustkube_state() {
     let (mut layout, mut scan) = busy_host();
