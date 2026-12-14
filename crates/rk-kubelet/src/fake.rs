@@ -3739,6 +3739,13 @@ pub struct FakeVolumes {
     /// Number of issued `VolumeHandle`s still alive when
     /// [`VolumeManager::teardown`] ran for each pod UID.
     live_handles_at_teardown: Mutex<BTreeMap<String, usize>>,
+    /// `(pod uid, volume name)` of every CSI volume set up and not torn
+    /// down (like the host's publications: kept across a simulated kubelet
+    /// restart).
+    csi_published: Mutex<BTreeSet<(String, String)>>,
+    /// [`VolumeManager::refresh_csi`] calls per pod UID: the CSI plans of
+    /// each call.
+    csi_refreshes: Mutex<BTreeMap<String, Vec<Vec<VolumePlan>>>>,
 }
 
 impl FakeVolumes {
@@ -3831,6 +3838,16 @@ impl FakeVolumes {
         *lock(&self.fail_list_pods) = n;
     }
 
+    /// The CSI plans of every [`VolumeManager::refresh_csi`] of `pod_uid`
+    /// so far, in order.
+    #[must_use]
+    pub fn csi_refreshes(&self, pod_uid: &str) -> Vec<Vec<VolumePlan>> {
+        lock(&self.csi_refreshes)
+            .get(pod_uid)
+            .cloned()
+            .unwrap_or_default()
+    }
+
     /// Successful setups (materialisations) of `pod_uid` so far.
     #[must_use]
     pub fn setup_count(&self, pod_uid: &str) -> u32 {
@@ -3856,6 +3873,12 @@ impl VolumeManager for FakeVolumes {
         }
         lock(&self.active).insert(pod_uid.to_owned(), plans.to_vec());
         *lock(&self.setups).entry(pod_uid.to_owned()).or_insert(0) += 1;
+        lock(&self.csi_published).extend(
+            plans
+                .iter()
+                .filter(|p| matches!(p.kind, VolumeKind::Csi(_)))
+                .map(|p| (pod_uid.to_owned(), p.name.clone())),
+        );
         for p in plans {
             if let VolumeKind::Image(iv) = &p.kind {
                 lock(&self.image_records)
@@ -3962,8 +3985,26 @@ impl VolumeManager for FakeVolumes {
             .map_or(0, |ws| ws.iter().filter(|w| w.upgrade().is_some()).count());
         lock(&self.live_handles_at_teardown).insert(pod_uid.to_owned(), live);
         lock(&self.active).remove(pod_uid);
+        lock(&self.csi_published).retain(|(p, _)| p != pod_uid);
         lock(&self.image_records).remove(pod_uid);
         lock(&self.teardowns).push(pod_uid.to_owned());
+        Ok(())
+    }
+
+    fn csi_published(
+        &self,
+        pod_uid: &str,
+        volume_name: &str,
+        _volume: &crate::volumes::CsiVolume,
+    ) -> bool {
+        lock(&self.csi_published).contains(&(pod_uid.to_owned(), volume_name.to_owned()))
+    }
+
+    fn refresh_csi(&self, pod_uid: &str, plans: &[VolumePlan]) -> Result<()> {
+        lock(&self.csi_refreshes)
+            .entry(pod_uid.to_owned())
+            .or_default()
+            .push(plans.to_vec());
         Ok(())
     }
 
