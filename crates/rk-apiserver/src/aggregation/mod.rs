@@ -1494,8 +1494,17 @@ where
             Err(e) => return Err(st.invalidate_routes(e).await),
         };
         let local = Check::passed("Local", "Local APIServices are always available");
-        for a in services.iter().filter(|a| a.spec.service.is_none()) {
-            if let Err(e) = Box::pin(self.write_available(a, &local)).await {
+        let local_ref = &local;
+        let status_ops: Vec<crate::flowcontrol::BoxFut<'_, ApiResult<()>>> = services
+            .iter()
+            .filter(|a| a.spec.service.is_none())
+            .map(|a| {
+                Box::pin(async move { Box::pin(self.write_available(a, local_ref)).await })
+                    as crate::flowcontrol::BoxFut<'_, ApiResult<()>>
+            })
+            .collect();
+        for res in crate::flowcontrol::join_all_concurrent(status_ops).await {
+            if let Err(e) = res {
                 return Err(st.invalidate_routes(e).await);
             }
         }
@@ -1556,6 +1565,10 @@ where
         // that cannot be repaired fails the bootstrap — readiness waits —
         // without starving the rest.
         let mut first_err: Option<ApiError> = None;
+        let existing_ref = &existing;
+        let w_ref = &w;
+        let mut sync_ops: Vec<crate::flowcontrol::BoxFut<'_, (String, bool, ApiResult<bool>)>> =
+            Vec::new();
         for g in snap.groups() {
             for v in &g.versions {
                 // The built-in metrics API is automanaged `onstart` like
@@ -1580,25 +1593,30 @@ where
                     },
                     ..APIServiceSpec::default()
                 };
-                let synced = Box::pin(self.sync_local_api_service(
-                    &name,
-                    existing.get(&name),
-                    &spec,
-                    builtin,
-                    metrics,
-                    &w,
-                ))
-                .await;
-                let confirmed = keep_first_error(&mut first_err, synced);
-                if builtin && confirmed {
-                    // Recorded only once confirmed (created, already
-                    // matching/user-owned, or repaired): a repair that
-                    // exhausted its conflict retries never marks the name
-                    // seeded, so the next reconcile retries it cleanly
-                    // while a later item's failure never re-seeds one
-                    // already confirmed.
-                    st.mark_onstart_seeded(name);
-                }
+                sync_ops.push(Box::pin(async move {
+                    let synced = Box::pin(self.sync_local_api_service(
+                        &name,
+                        existing_ref.get(&name),
+                        &spec,
+                        builtin,
+                        metrics,
+                        w_ref,
+                    ))
+                    .await;
+                    (name, builtin, synced)
+                }));
+            }
+        }
+        for (name, builtin, synced) in crate::flowcontrol::join_all_concurrent(sync_ops).await {
+            let confirmed = keep_first_error(&mut first_err, synced);
+            if builtin && confirmed {
+                // Recorded only once confirmed (created, already
+                // matching/user-owned, or repaired): a repair that
+                // exhausted its conflict retries never marks the name
+                // seeded, so the next reconcile retries it cleanly
+                // while a later item's failure never re-seeds one
+                // already confirmed.
+                st.mark_onstart_seeded(name);
             }
         }
         let stale: Vec<&APIService> = existing

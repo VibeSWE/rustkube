@@ -33,6 +33,10 @@
 //! ([`ApiPipeline::kick_flowcontrol`]), on [`RESYNC_INTERVAL`], and runs
 //! maintenance at start and every [`MAINTENANCE_INTERVAL`].
 
+use core::future::Future;
+use core::pin::Pin;
+use core::task::Poll;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -278,20 +282,33 @@ impl<S: KvStore> ApiPipeline<S> {
         let id = controller_identity();
         let mut w = WriteOpts::new(&id, false);
         w.tracking = Tracking::Update(PRODUCER_FIELD_MANAGER);
+        let mut existing: HashMap<String, K> = self
+            .list_all::<K>("")
+            .await?
+            .into_iter()
+            .map(|k| (k.meta().name.clone(), k))
+            .collect();
+
+        // Issue independent creates and updates concurrently so `RaftStore`
+        // group-commits them instead of running one WAL fsync per object.
+        let mut ops: Vec<BoxFut<'_, ApiResult<EnsureOp>>> = Vec::new();
         for b in boot {
             let mut want = b.clone();
             want.apply_defaults();
             let name = want.meta().name.clone();
             let is_mandatory = mandatory.contains(&name);
-            match self.lookup::<K>("", &name).await? {
+            match existing.remove(&name) {
                 None => {
                     let mut obj = want.clone();
                     *obj.meta_mut() = fresh_meta(want.meta());
-                    match Box::pin(self.create::<K>("", obj, &w)).await {
-                        Ok(_) => out.created += 1,
-                        Err(e) if e.code() == 409 => {}
-                        Err(e) => return Err(e),
-                    }
+                    let w_ref = &w;
+                    ops.push(Box::pin(async move {
+                        match Box::pin(self.create::<K>("", obj, w_ref)).await {
+                            Ok(_) => Ok(EnsureOp::Created),
+                            Err(e) if e.code() == 409 => Ok(EnsureOp::Noop),
+                            Err(e) => Err(e),
+                        }
+                    }));
                 }
                 Some(cur) => {
                     // Upstream `ReviseIfNeeded`: mandatory objects are
@@ -319,21 +336,26 @@ impl<S: KvStore> ApiPipeline<S> {
                             .get_or_insert_with(Default::default)
                             .insert(AUTOUPDATE_ANNOTATION.to_owned(), auto.to_string());
                     }
-                    match Box::pin(self.update::<K>("", &name, obj, UpdateMode::Main, &w)).await {
-                        Ok(_) => out.updated += 1,
-                        Err(e) if e.code() == 409 || e.code() == 404 => {}
-                        Err(e) => return Err(e),
-                    }
+                    let w_ref = &w;
+                    ops.push(Box::pin(async move {
+                        match Box::pin(self.update::<K>("", &name, obj, UpdateMode::Main, w_ref))
+                            .await
+                        {
+                            Ok(_) => Ok(EnsureOp::Updated),
+                            Err(e) if e.code() == 409 || e.code() == 404 => Ok(EnsureOp::Noop),
+                            Err(e) => Err(e),
+                        }
+                    }));
                 }
             }
         }
         // Stale suggested objects the servers own (an older server's
         // bootstrap set) are removed, like upstream `RemoveUnwantedObjects`.
-        let names: Vec<&str> = boot.iter().map(|b| b.meta().name.as_str()).collect();
-        for cur in self.list_all::<K>("").await? {
+        for cur in existing.into_values() {
             let m = cur.meta();
             let owned = autoupdate_annotation(m) == Some(true);
-            if owned && !names.contains(&m.name.as_str()) && m.deletion_timestamp.is_none() {
+            if owned && m.deletion_timestamp.is_none() {
+                let name = m.name.clone();
                 let opts = DeleteOptions {
                     preconditions: Some(Box::new(Preconditions {
                         uid: Some(m.uid.clone()),
@@ -341,11 +363,22 @@ impl<S: KvStore> ApiPipeline<S> {
                     })),
                     ..DeleteOptions::default()
                 };
-                match Box::pin(self.delete::<K>("", &m.name, &opts, &w)).await {
-                    Ok(_) => out.deleted += 1,
-                    Err(e) if e.code() == 409 || e.code() == 404 => {}
-                    Err(e) => return Err(e),
-                }
+                let w_ref = &w;
+                ops.push(Box::pin(async move {
+                    match Box::pin(self.delete::<K>("", &name, &opts, w_ref)).await {
+                        Ok(_) => Ok(EnsureOp::Deleted),
+                        Err(e) if e.code() == 409 || e.code() == 404 => Ok(EnsureOp::Noop),
+                        Err(e) => Err(e),
+                    }
+                }));
+            }
+        }
+        for res in join_all_concurrent(ops).await {
+            match res? {
+                EnsureOp::Created => out.created += 1,
+                EnsureOp::Updated => out.updated += 1,
+                EnsureOp::Deleted => out.deleted += 1,
+                EnsureOp::Noop => {}
             }
         }
         Ok(())
@@ -397,6 +430,16 @@ impl<S: KvStore> ApiPipeline<S> {
         // deleted and recreated under the same name never receives the
         // deleted object's `lastTransitionTime` (the next reload recomputes
         // it for the new UID).
+        out.status_writes = Box::pin(self.write_flowcontrol_statuses(&st, fss, pls)).await?;
+        Ok(out)
+    }
+
+    async fn write_flowcontrol_statuses(
+        &self,
+        st: &FlowControlState,
+        fss: Vec<FlowSchema>,
+        pls: Vec<PriorityLevelConfiguration>,
+    ) -> ApiResult<usize> {
         let (want_fs, want_fs_uids, want_pl, want_pl_uids) = {
             let snap = st.apf.snapshot();
             let c = snap.classifier();
@@ -410,6 +453,7 @@ impl<S: KvStore> ApiPipeline<S> {
         let id = controller_identity();
         let mut w = WriteOpts::new(&id, false);
         w.tracking = Tracking::Update(CONSUMER_FIELD_MANAGER);
+        let mut status_ops: Vec<BoxFut<'_, ApiResult<bool>>> = Vec::new();
         for fs in fss {
             let Some(desired_cond) = want_fs_uids
                 .get(&fs.metadata.name)
@@ -425,12 +469,16 @@ impl<S: KvStore> ApiPipeline<S> {
             let name = fs.metadata.name.clone();
             let mut obj = fs;
             obj.status = merged;
-            match Box::pin(self.update::<FlowSchema>("", &name, obj, UpdateMode::Status, &w)).await
-            {
-                Ok(_) => out.status_writes += 1,
-                Err(e) if e.code() == 409 || e.code() == 404 => {}
-                Err(e) => return Err(e),
-            }
+            let w_ref = &w;
+            status_ops.push(Box::pin(async move {
+                match Box::pin(self.update::<FlowSchema>("", &name, obj, UpdateMode::Status, w_ref))
+                    .await
+                {
+                    Ok(_) => Ok(true),
+                    Err(e) if e.code() == 409 || e.code() == 404 => Ok(false),
+                    Err(e) => Err(e),
+                }
+            }));
         }
         for pl in pls {
             let Some(desired_cond) = want_pl_uids
@@ -451,21 +499,30 @@ impl<S: KvStore> ApiPipeline<S> {
             let name = pl.metadata.name.clone();
             let mut obj = pl;
             obj.status = merged;
-            match Box::pin(self.update::<PriorityLevelConfiguration>(
-                "",
-                &name,
-                obj,
-                UpdateMode::Status,
-                &w,
-            ))
-            .await
-            {
-                Ok(_) => out.status_writes += 1,
-                Err(e) if e.code() == 409 || e.code() == 404 => {}
-                Err(e) => return Err(e),
+            let w_ref = &w;
+            status_ops.push(Box::pin(async move {
+                match Box::pin(self.update::<PriorityLevelConfiguration>(
+                    "",
+                    &name,
+                    obj,
+                    UpdateMode::Status,
+                    w_ref,
+                ))
+                .await
+                {
+                    Ok(_) => Ok(true),
+                    Err(e) if e.code() == 409 || e.code() == 404 => Ok(false),
+                    Err(e) => Err(e),
+                }
+            }));
+        }
+        let mut writes = 0usize;
+        for res in join_all_concurrent(status_ops).await {
+            if res? {
+                writes += 1;
             }
         }
-        Ok(out)
+        Ok(writes)
     }
 
     fn record_flowcontrol(&self, r: &ApiResult<()>) {
@@ -520,6 +577,42 @@ impl<S: KvStore> ApiPipeline<S> {
             };
         }
     }
+}
+
+enum EnsureOp {
+    Created,
+    Updated,
+    Deleted,
+    Noop,
+}
+
+/// Boxed `Send` future used for concurrent same-task polling.
+pub(crate) type BoxFut<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Polls all independent futures concurrently on the current task, preserving
+/// result order so `RaftStore`'s group commit packs independent writes into
+/// a single WAL flush round.
+pub(crate) async fn join_all_concurrent<T>(mut futs: Vec<BoxFut<'_, T>>) -> Vec<T> {
+    let mut results: Vec<Option<T>> = (0..futs.len()).map(|_| None).collect();
+    let mut remaining = futs.len();
+    core::future::poll_fn(|cx| {
+        for (fut, slot) in futs.iter_mut().zip(results.iter_mut()) {
+            if slot.is_some() {
+                continue;
+            }
+            if let Poll::Ready(val) = fut.as_mut().poll(cx) {
+                *slot = Some(val);
+                remaining -= 1;
+            }
+        }
+        if remaining == 0 {
+            Poll::Ready(())
+        } else {
+            Poll::Pending
+        }
+    })
+    .await;
+    results.into_iter().flatten().collect()
 }
 
 /// Merges only the controller-owned `Dangling` condition into `current`,

@@ -2115,11 +2115,15 @@ pub(crate) async fn grant_local_csi_provisioner_rbac<C: RkClient, S: KvStore>(
         return Ok(());
     }
     let role = local_csi_provisioner_cluster_role();
-    let label = format!("ClusterRole/{}", role.metadata.name);
-    create_if_absent(client, ctx, &ClusterRoleObj(role), &label).await?;
+    let role_label = format!("ClusterRole/{}", role.metadata.name);
     let binding = local_csi_provisioner_cluster_role_binding();
-    let label = format!("ClusterRoleBinding/{}", binding.metadata.name);
-    create_if_absent(client, ctx, &ClusterRoleBindingObj(binding), &label).await?;
+    let binding_label = format!("ClusterRoleBinding/{}", binding.metadata.name);
+    let role_obj = ClusterRoleObj(role);
+    let binding_obj = ClusterRoleBindingObj(binding);
+    tokio::try_join!(
+        create_if_absent(client, ctx, &role_obj, &role_label),
+        create_if_absent(client, ctx, &binding_obj, &binding_label),
+    )?;
     write_local_csi_rbac_marker(store).await
 }
 
@@ -2130,17 +2134,29 @@ pub(crate) async fn grant_local_csi_provisioner_rbac<C: RkClient, S: KvStore>(
 ///
 /// # Errors
 /// [`ServerError`] on API failure.
-async fn create_local_csi_objects<C: RkClient>(
-    client: &C,
-    ctx: &RequestContext,
-) -> Result<(), ServerError> {
+async fn create_local_csi_objects<C>(client: &C, ctx: &RequestContext) -> Result<(), ServerError>
+where
+    C: RkClient + Clone + Send + Sync + 'static,
+{
+    let mut set = JoinSet::new();
     for sc in crate::csi_provisioner::default_storage_classes() {
-        let label = format!("StorageClass/{}", sc.metadata.name);
-        create_if_absent(client, ctx, &Kube::new(sc), &label).await?;
+        let c = client.clone();
+        let ctx = ctx.clone();
+        set.spawn(async move {
+            let label = format!("StorageClass/{}", sc.metadata.name);
+            create_if_absent(&c, &ctx, &Kube::new(sc), &label).await
+        });
     }
-    let d = crate::csi_provisioner::csi_driver_object();
-    let label = format!("CSIDriver/{}", d.metadata.name);
-    create_if_absent(client, ctx, &Kube::new(d), &label).await
+    {
+        let c = client.clone();
+        let ctx = ctx.clone();
+        let d = crate::csi_provisioner::csi_driver_object();
+        set.spawn(async move {
+            let label = format!("CSIDriver/{}", d.metadata.name);
+            create_if_absent(&c, &ctx, &Kube::new(d), &label).await
+        });
+    }
+    drain_wave(set).await
 }
 
 /// Reconciles `ClusterRoleBinding/system:node` so that the server-managed node
@@ -2633,46 +2649,79 @@ where
     }
     drain_wave(wave3).await?;
 
-    // Wave 3a: the built-in CoreDNS add-on, created when absent on every
-    // start (`crate::coredns`; `--no-coredns` opts out). HA: never here — the
-    // elected controller manager reconciles it on every term.
-    if crate::coredns::at_bootstrap(config) {
-        crate::coredns::ensure(client, &ctx, config).await?;
-    }
-    // The settings joined workers read (`crate::node_config`, F-124).
-    if crate::node_config::at_bootstrap(config) {
-        crate::node_config::ensure(client, &ctx, config).await?;
-    }
+    // Wave 3a: the built-in CoreDNS add-on (`crate::coredns`) and the settings
+    // joined workers read (`crate::node_config`, F-124) touch disjoint objects;
+    // run them concurrently so `RaftStore` group-commits them together.
+    tokio::try_join!(
+        async {
+            if crate::coredns::at_bootstrap(config) {
+                Box::pin(crate::coredns::ensure(client, &ctx, config)).await
+            } else {
+                Ok(())
+            }
+        },
+        async {
+            if crate::node_config::at_bootstrap(config) {
+                Box::pin(crate::node_config::ensure(client, &ctx, config)).await
+            } else {
+                Ok(())
+            }
+        },
+    )?;
 
     if needs_dra_pdb_migration && has_persisted_cluster_roles(store).await? {
         migrate_dra_pdb_controller_rbac(client, &ctx).await?;
     }
 
-    // Wave 4: commit the server-private `"v3-complete"` marker directly in
-    // RaftStore ONLY AFTER all bootstrap waves succeeded.
-    if plan != BootstrapPlan::Steady {
-        write_bootstrap_marker(store, MARKER_V3_COMPLETE).await?;
-    }
-    if needs_full_bootstrap || needs_dra_pdb_migration {
-        write_dra_pdb_rbac_migrated(store).await?;
-    }
+    // Wave 4: commit the server-private `"v3-complete"` and DRA/PDB markers
+    // directly in RaftStore ONLY AFTER all bootstrap waves succeeded.
+    tokio::try_join!(
+        async {
+            if plan != BootstrapPlan::Steady {
+                write_bootstrap_marker(store, MARKER_V3_COMPLETE).await
+            } else {
+                Ok(())
+            }
+        },
+        async {
+            if needs_full_bootstrap || needs_dra_pdb_migration {
+                write_dra_pdb_rbac_migrated(store).await
+            } else {
+                Ok(())
+            }
+        },
+    )?;
 
-    // Wave 5: the ordered one-time RBAC migrations, on EVERY plan (a full
-    // bootstrap included: it only created what was absent above).
-    crate::rbac_migration::run(client, &ctx, store).await?;
-    // Wave 5a: the built-in `local.csi.rustkube.io` provisioner's own
-    // one-time grant, on its own marker (`KEY_LOCAL_CSI_RBAC_MARKER`).
-    grant_local_csi_provisioner_rbac(client, &ctx, store, config.local_csi).await?;
-
-    // Wave 5b: independent one-time RBAC migrations for clusters bootstrapped
-    // before R2 narrowed `ClusterRole/system:rk-bootstrap` or before the API
-    // server's kubelet client dropped `O=system:masters`.
-    migrate_r1_bootstrap_cluster_role(client, &ctx, store, needs_full_bootstrap).await?;
-    migrate_kubelet_client_rbac(client, &ctx, store, needs_full_bootstrap).await?;
-
-    // Wave 6: one-time narrowing of the persisted `ClusterRole/system:node`
-    // (`get volumeattachments` is decided by the Node authorizer only).
-    crate::node_role::migrate_node_role(client, &ctx, store, needs_full_bootstrap).await?;
+    // Waves 5, 5a, 5b, 6: all five one-time RBAC migration chains touch
+    // disjoint markers and disjoint RBAC objects; run them concurrently so
+    // `RaftStore`'s adaptive group commit batches their writes.
+    tokio::try_join!(
+        Box::pin(crate::rbac_migration::run(client, &ctx, store)),
+        Box::pin(grant_local_csi_provisioner_rbac(
+            client,
+            &ctx,
+            store,
+            config.local_csi,
+        )),
+        Box::pin(migrate_r1_bootstrap_cluster_role(
+            client,
+            &ctx,
+            store,
+            needs_full_bootstrap,
+        )),
+        Box::pin(migrate_kubelet_client_rbac(
+            client,
+            &ctx,
+            store,
+            needs_full_bootstrap,
+        )),
+        Box::pin(crate::node_role::migrate_node_role(
+            client,
+            &ctx,
+            store,
+            needs_full_bootstrap,
+        )),
+    )?;
 
     let pending_kubernetes_slice =
         slice_pending

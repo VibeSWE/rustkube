@@ -697,11 +697,65 @@ pub(crate) async fn run<C: RkClient, S: KvStore>(
     let Position::Next(start) = position(marker.as_deref()) else {
         return Ok(());
     };
+    let mut last_succeeded: Option<&'static [u8]> = None;
     for row in MIGRATIONS.iter().skip(start) {
-        for step in row.steps {
-            apply(client, ctx, store, step).await?;
+        let row_res = run_row(client, ctx, store, row).await;
+        if let Err(e) = row_res {
+            // Preserve the last completed row's marker on a mid-table failure
+            // (e.g. FencedGrant rejecting an operator-modified role).
+            if let Some(prev) = last_succeeded {
+                let _ignored = write_rbac_migration_marker(store, prev).await;
+            }
+            return Err(e);
         }
-        write_rbac_migration_marker(store, row.marker).await?;
+        last_succeeded = Some(row.marker);
+    }
+    if let Some(final_marker) = last_succeeded {
+        write_rbac_migration_marker(store, final_marker).await?;
+    }
+    Ok(())
+}
+
+type StepFut<'a> =
+    core::pin::Pin<Box<dyn core::future::Future<Output = Result<(), ServerError>> + Send + 'a>>;
+
+async fn run_row<C: RkClient, S: KvStore>(
+    client: &C,
+    ctx: &RequestContext,
+    store: &S,
+    row: &Row,
+) -> Result<(), ServerError> {
+    if let [single] = row.steps {
+        return apply(client, ctx, store, single).await;
+    }
+    // Every step within one row targets a disjoint role/binding pair; poll
+    // them concurrently so `RaftStore`'s group commit batches their writes.
+    let mut futs: Vec<StepFut<'_>> = row
+        .steps
+        .iter()
+        .map(|step| Box::pin(apply(client, ctx, store, step)) as StepFut<'_>)
+        .collect();
+    let mut results: Vec<Option<Result<(), ServerError>>> = (0..futs.len()).map(|_| None).collect();
+    let mut remaining = futs.len();
+    core::future::poll_fn(|cx| {
+        for (fut, slot) in futs.iter_mut().zip(results.iter_mut()) {
+            if slot.is_some() {
+                continue;
+            }
+            if let core::task::Poll::Ready(val) = fut.as_mut().poll(cx) {
+                *slot = Some(val);
+                remaining -= 1;
+            }
+        }
+        if remaining == 0 {
+            core::task::Poll::Ready(())
+        } else {
+            core::task::Poll::Pending
+        }
+    })
+    .await;
+    for res in results.into_iter().flatten() {
+        res?;
     }
     Ok(())
 }
@@ -715,10 +769,14 @@ async fn apply<C: RkClient, S: KvStore>(
     match *step {
         Step::Grant { role, binding } => {
             let (role, binding) = (role(), binding());
-            let label = format!("ClusterRole/{}", role.metadata.name);
-            create_if_absent(client, ctx, &ClusterRoleObj(role), &label).await?;
-            let label = format!("ClusterRoleBinding/{}", binding.metadata.name);
-            create_if_absent(client, ctx, &ClusterRoleBindingObj(binding), &label).await?;
+            let role_label = format!("ClusterRole/{}", role.metadata.name);
+            let binding_label = format!("ClusterRoleBinding/{}", binding.metadata.name);
+            let role_obj = ClusterRoleObj(role);
+            let binding_obj = ClusterRoleBindingObj(binding);
+            tokio::try_join!(
+                create_if_absent(client, ctx, &role_obj, &role_label),
+                create_if_absent(client, ctx, &binding_obj, &binding_label),
+            )?;
         }
         Step::Replace { role, from, to } => {
             let (from, to) = (from(), to());

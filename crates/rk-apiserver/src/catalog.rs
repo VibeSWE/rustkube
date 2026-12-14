@@ -527,35 +527,44 @@ pub fn authorization_v1() -> VersionInfo {
 }
 
 /// The built-in groups ([`registry::ALL`]), sorted.
+///
+/// Built once per process and cloned on subsequent pipeline constructions so
+/// repeated `ApiCatalog::builtin()` calls (e.g. external + bootstrap pipelines)
+/// do not recompute SHA-256 `storage_version_hash` values or re-sort tables.
 #[must_use]
 pub fn builtin_groups() -> Vec<GroupInfo> {
-    let mut groups: Vec<GroupInfo> = Vec::new();
-    for d in &registry::ALL {
-        let r = builtin_resource(d);
-        let gi = match groups.iter().position(|g| g.name == d.group) {
-            Some(i) => i,
-            None => {
-                groups.push(GroupInfo {
-                    name: d.group.to_owned(),
-                    priority: group_priority(d.group),
-                    versions: Vec::new(),
-                });
-                groups.len() - 1
+    static BUILTIN: OnceLock<Vec<GroupInfo>> = OnceLock::new();
+    BUILTIN
+        .get_or_init(|| {
+            let mut groups: Vec<GroupInfo> = Vec::new();
+            for d in &registry::ALL {
+                let r = builtin_resource(d);
+                let gi = match groups.iter().position(|g| g.name == d.group) {
+                    Some(i) => i,
+                    None => {
+                        groups.push(GroupInfo {
+                            name: d.group.to_owned(),
+                            priority: group_priority(d.group),
+                            versions: Vec::new(),
+                        });
+                        groups.len() - 1
+                    }
+                };
+                let Some(g) = groups.get_mut(gi) else {
+                    continue;
+                };
+                match g.versions.iter_mut().find(|v| v.version == d.version) {
+                    Some(v) => v.resources.push(r),
+                    None => g.versions.push(VersionInfo {
+                        version: d.version.to_owned(),
+                        resources: vec![r],
+                    }),
+                }
             }
-        };
-        let Some(g) = groups.get_mut(gi) else {
-            continue;
-        };
-        match g.versions.iter_mut().find(|v| v.version == d.version) {
-            Some(v) => v.resources.push(r),
-            None => g.versions.push(VersionInfo {
-                version: d.version.to_owned(),
-                resources: vec![r],
-            }),
-        }
-    }
-    normalize(&mut groups);
-    groups
+            normalize(&mut groups);
+            groups
+        })
+        .clone()
 }
 
 /// Sorts groups (priority desc, name), versions (kube-aware) and resources
