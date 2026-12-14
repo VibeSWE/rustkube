@@ -4348,11 +4348,24 @@ fn local_policy_pod_of(name: &str, handle: &str, gid: u32) -> PodVolumes {
 
 /// Rewrites the publication journal in `dir` as an interrupted first bind:
 /// `pending`, ownership still owed (as written before `NodePublishVolume`).
+/// A journal of a first setup that never completed: the sticky
+/// `rkEverCompleted` mark (rc17 audit2 r8 S2) of the completed `text` is
+/// dropped, as a crash before the first completion never wrote it.
+fn never_completed(text: &str) -> String {
+    let text = text
+        .replace(",\"rkEverCompleted\":true", "")
+        .replace("\"rkEverCompleted\":true,", "");
+    assert!(!text.contains("rkEverCompleted"), "{text}");
+    text
+}
+
+/// Rewrites the completed journal in `dir` as a first setup interrupted
+/// with its fsGroup walk owed.
 fn interrupt_publication(dir: &Path) {
     let file = dir.join("vol_data.json");
     let text = std::fs::read_to_string(&file).unwrap();
     assert!(text.contains("\"rkState\":\"complete\""), "{text}");
-    let text = text.replace(
+    let text = never_completed(&text).replace(
         "\"rkState\":\"complete\"",
         "\"rkState\":\"pending\",\"rkOwnershipOwed\":true",
     );
@@ -4646,6 +4659,10 @@ impl VolumeBackend for TargetFaults {
         self.inner.node_capabilities(driver).await
     }
 
+    fn publication_link(&self, driver: &str, volume_id: &str, target: &Path) -> Option<PathBuf> {
+        self.inner.publication_link(driver, volume_id, target)
+    }
+
     async fn node_stage_volume(
         &self,
         driver: &str,
@@ -4876,7 +4893,7 @@ fn interrupt_publication_rc16(dir: &Path) {
     assert!(text.contains("\"rkState\":\"complete\""), "{text}");
     std::fs::write(
         &file,
-        text.replace("\"rkState\":\"complete\"", "\"rkState\":\"pending\""),
+        never_completed(&text).replace("\"rkState\":\"complete\"", "\"rkState\":\"pending\""),
     )
     .unwrap();
 }
