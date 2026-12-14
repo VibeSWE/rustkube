@@ -15,8 +15,20 @@
 #   f340_a_bare_pods_restart_in_place  f340-a/f340-b keep their uid and run again (ungraceful: no Failed/Terminated)
 #   f340_a_no_stale_running            the API stops reporting a pre-boot running container (state.running.startedAt
 #                                      before the reboot, ready=true) within 40 s of /readyz
-#   f340_a_restart_evidence            restartCount >= 1, a new containerID and lastState.terminated (exitCode 255, reason
-#                                      Unknown) on f340-a/f340-b (upstream after a node reboot; coordinator ruling)
+#   f340_a_restart_evidence            restartCount == the pre-reboot value + 1, a new containerID and lastState.terminated
+#                                      (exitCode 255, reason Unknown) on f340-a/f340-b: upstream's documented behaviour after
+#                                      a reboot with /var/log/pods intact (kubelet calcRestartCountByLogDir counts the old
+#                                      log files; coordinator ruling), counted against that rule (no kind reboot leg)
+# r2 (coordinator 2026-12-14, head adaae4fdf):
+#   f340_a_binary_swap_no_reboot_keeps_sandboxes  BEFORE reboot 1: a fresh copy of the same bytes installed over
+#                                      /usr/local/bin/rustkube (new inode) + `systemctl restart rkf340` (KillMode=process),
+#                                      no reboot: every pod (f340-a, f340-b, f340-d's pod, coredns) keeps its uid,
+#                                      containerID and restartCount, stays Running+ready, and f340-a/b/d keep beating on
+#                                      the same boot (critical for the rollout: an in-place upgrade never recreates
+#                                      live sandboxes)
+#   f340_a_default_run_layout_starts   reboot 3 (ungraceful, after reboot 2): the unit without --runtime-socket (default
+#                                      /run layout): every f340 pod Running+ready with >= 2 new-boot beats within 120 s of
+#                                      /readyz, no launcher failure line on that boot
 # Reboot 2 (INFO only): graceful `machinectl poweroff` + start; f340_b_graceful_info records the pod outcome.
 # Timeline (supervisor ask, INFO, thresholds unchanged): f340_a_timeline_info / f340_b_timeline_info + timeline-<n>.txt give
 # separate epochs/offsets from the cut for: guest boot (PID 1 start), SSH up, rkf340 service start and its "ready in" line,
@@ -37,7 +49,7 @@ W=/var/tmp/rk-f340; rm -rf "${W:?}"; mkdir -p "$W"; chmod 0700 "$W"
 KC=$W/admin.kubeconfig
 BUSY="docker.io/library/busybox:1.37.0@sha256:a7dbc319b1438115a207e11930dc4bb3e643dcb3ec0bdd694bb36cd8fad289ec"
 RUN=/var/lib/rkf340/rt; HB=/var/lib/rkf340-hb; CG=/sys/fs/cgroup/rkf340
-CASES_A="f340_a_every_container_starts f340_a_bare_pods_restart_in_place f340_a_no_stale_running f340_a_restart_evidence"
+CASES_A="f340_a_every_container_starts f340_a_bare_pods_restart_in_place f340_a_no_stale_running f340_a_restart_evidence f340_a_binary_swap_no_reboot_keeps_sandboxes f340_a_default_run_layout_starts"
 log() { echo "$(date -u +%FT%TZ) $*" | tee -a "$O/reboot.log"; }
 case_line() { echo "CASE $1 $2 ${*:3}" | tee -a "$O/cases.txt"; }
 die() { log "SETUP FAILED: $*"; local c; for c in $CASES_A; do grep -q "^CASE $c " "$O/cases.txt" || case_line "$c" FAIL "setup: $*"; done; exit 4; }
@@ -203,6 +215,40 @@ timeline() { # <n> <boot> <cut-epoch> <ssh-epoch> <node-ok-epoch> <coredns-seen-
   out+="; boot_marker $([ -n "$mk" ] && [ "$mk" = "$b" ] && echo match || echo "MISMATCH(${mk:-none} vs $b)")"
   out+="; coredns_new_start $(off "$7" "$cut"); coredns_new_ready_seen $(off "$6" "$cut"); first_dns_ok_new_boot $(off "$dns" "$cut") ($(grep -c ' fail ' "$O/dns-samples-$n.txt" 2>/dev/null || true) failed, $(grep -c ' ok-oldboot ' "$O/dns-samples-$n.txt" 2>/dev/null || true) outgoing-boot and $(grep -c ' ok-noboot ' "$O/dns-samples-$n.txt" 2>/dev/null || true) unmarked successes)"
   echo "$out" | tr ';' '\n' | sed 's/^ //' >"$O/timeline-$n.txt"; echo "$out"; }
+log "[1b] in-place binary swap, no reboot: fresh copy of the same bytes + systemctl restart rkf340"
+BS=$(bootid); podview >"$O/podview-swap0.txt"
+nbs0=""; for p in f340-a f340-b f340-d; do nbs0+="$p=$(nb_count "$p" "$BS") "; done
+mp0=$(on 'systemctl show -p MainPID --value rkf340.service' 2>/dev/null | tr -d '\n')
+srv=ok; on "cp /usr/local/bin/rustkube /usr/local/bin/.rustkube.swap && mv -f /usr/local/bin/.rustkube.swap /usr/local/bin/rustkube && systemctl restart rkf340.service" >"$O/swap.log" 2>&1 || srv="restart failed: $(tail -c 200 "$O/swap.log" | tr '\n' ' ')"
+sleep 3; until_true 300 srv_ready || srv="readyz not back after the swap"
+mp1=$(on 'systemctl show -p MainPID --value rkf340.service' 2>/dev/null | tr -d '\n')
+sleep 60; podview >"$O/podview-swap1.txt"; evidence swap
+nbs1=""; for p in f340-a f340-b f340-d; do nbs1+="$p=$(nb_count "$p" "$BS") "; done
+sw=$(python3 -I -c 'import sys
+def rows(p):
+    d = {}
+    for l in open(p):
+        f = l.rstrip("\n").split("|")
+        if len(f) >= 7: d[f[1]] = f   # by uid
+    return d
+a, b = rows(sys.argv[1]), rows(sys.argv[2]); bad = []; seen = 0
+for uid, f in a.items():
+    if not (f[0].startswith(("f340-", "coredns"))): continue
+    seen += 1; g = b.get(uid)
+    if not g: bad.append(f"{f[0]} gone (uid {uid[:8]})"); continue
+    if g[5] != f[5]: bad.append(f"{f[0]} containerID {f[5][-12:]} -> {g[5][-12:]}")
+    if g[4] != f[4]: bad.append(f"{f[0]} restartCount {f[4]} -> {g[4]}")
+    if g[2] != "Running" or g[3] != "True": bad.append(f"{f[0]} {g[2]}/{g[3]}")
+print(f"{seen} {len(bad)} " + ("; ".join(bad) or "-"))' "$O/podview-swap0.txt" "$O/podview-swap1.txt" 2>&1 || echo "0 1 parse error")
+read -r sw_n sw_bad sw_why <<<"$sw"
+beat_ok=yes; for p in f340-a f340-b f340-d; do c0=$(grep -o "$p=[0-9]*" <<<"$nbs0" | cut -d= -f2); c1=$(grep -o "$p=[0-9]*" <<<"$nbs1" | cut -d= -f2)
+  [ "${c1:-0}" -ge $(( ${c0:-0} + 20 )) ] || beat_ok=no; done
+BS1=$(bootid)
+why="server $srv, MainPID $mp0 -> $mp1, boot $BS -> $BS1; $sw_n pods compared (uid/containerID/restartCount/Running+ready), $sw_bad changed: $sw_why; same-boot beats $nbs0-> $nbs1 (want +20 each over ~60 s: $beat_ok)"
+if [ "$srv" = ok ] && [ -n "$mp1" ] && [ "$mp1" != "$mp0" ] && [ "$BS1" = "$BS" ] && [ "${sw_n:-0}" -ge 4 ] && [ "$sw_bad" = 0 ] && [ "$beat_ok" = yes ]; then
+  case_line f340_a_binary_swap_no_reboot_keeps_sandboxes PASS "$why"
+else case_line f340_a_binary_swap_no_reboot_keeps_sandboxes FAIL "$why (want the server restarted on the same boot and no pod recreated)"; fi
+
 B0=$(bootid); podview >"$O/podview-0.txt"; evidence 0
 log "[2] reboot 1: ungraceful machinectl terminate + start (boot $B0)"
 T_CUT=$(date -u +%FT%TZ); T_CUT_E=$(now); machinectl terminate "$N" >/dev/null 2>&1 || true
@@ -274,12 +320,13 @@ elif [ "$stale_last" -gt 40 ]; then case_line f340_a_no_stale_running FAIL "pre-
 else case_line f340_a_no_stale_running FAIL "freshness not proven by a valid observation within 40 s :: $sev"; fi
 # restart evidence
 why=""
-for p in f340-a f340-b; do c0=$(grep "^$p|" "$O/podview-0.txt" | cut -d'|' -f6); l1=$(grep "^$p|" "$O/podview-1.txt" || true)
+for p in f340-a f340-b; do c0=$(grep "^$p|" "$O/podview-0.txt" | cut -d'|' -f6); r0=$(grep "^$p|" "$O/podview-0.txt" | cut -d'|' -f5); l1=$(grep "^$p|" "$O/podview-1.txt" || true)
   IFS='|' read -r _ _ _ _ rc1 cid1 _ tx1 tr1 _ <<<"$l1"
-  [ "${rc1:-0}" -ge 1 ] 2>/dev/null || why+=" $p restartCount ${rc1:-?};"
+  [ "${rc1:-x}" = "$(( ${r0:-0} + 1 ))" ] || why+=" $p restartCount ${r0:-?} -> ${rc1:-?} (want +1);"
   [ -n "$cid1" ] && [ "$cid1" != "$c0" ] || why+=" $p containerID unchanged ($c0);"
   [ "$tx1" = 255 ] && [ "$tr1" = Unknown ] || why+=" $p lastState.terminated ${tx1:-none}/${tr1:-none}, want 255/Unknown;"
 done
+bev="pre-reboot restartCount f340-a=$(grep '^f340-a|' "$O/podview-0.txt" | cut -d'|' -f5) f340-b=$(grep '^f340-b|' "$O/podview-0.txt" | cut -d'|' -f5); $bev"
 [ -z "$why" ] && case_line f340_a_restart_evidence PASS "$bev" || case_line f340_a_restart_evidence FAIL "$why :: $bev"
 
 log "[4] reboot 2 (INFO): graceful machinectl poweroff + start"
@@ -303,4 +350,35 @@ else
   nbs=""; for p in f340-a f340-b f340-d; do nbs+="$p=$(nb_count "$p" "${B2:-x}") "; done
   case_line f340_b_graceful_info INFO "boot ${B2:-?}; 60 s after /readyz: $(cut -d'|' -f1,3,4,5,10 "$O/podview-2.txt" | tr '\n' ' '); new-boot beats: $nbs; launcher failures: $(grep -cE 'launcher setup failed|launch failed' "$O/evidence-2.txt" || true)"
 fi
+log "[5] reboot 3 (COUNTED): default /run layout (unit without --runtime-socket), ungraceful terminate + start"
+d3=""
+if ! sed -i "s# --runtime-socket $RUN/rt.sock##" "$NR/etc/systemd/system/rkf340.service" || grep -q -- '--runtime-socket' "$NR/etc/systemd/system/rkf340.service"; then d3="unit edit failed"; fi
+on "systemctl daemon-reload" >/dev/null 2>&1 || d3="daemon-reload failed"
+B2b=$(bootid)
+if [ -z "$d3" ]; then
+  machinectl terminate "$N" >/dev/null 2>&1 || true
+  for _ in $(seq 1 60); do machinectl show "$N" >/dev/null 2>&1 || break; sleep 1; done
+  machinectl start "$N" || d3="machinectl start after terminate (reboot 3)"
+fi
+if [ -z "$d3" ]; then
+  for _ in $(seq 1 90); do ssh -o BatchMode=yes -o ConnectTimeout=3 "$N" true 2>/dev/null && break; sleep 2; done
+  on 'grep -qw cpu /sys/fs/cgroup/cgroup.subtree_control || echo +cpu > /sys/fs/cgroup/cgroup.subtree_control; true' >/dev/null 2>&1 || true
+  B3=$(bootid); [ -n "$B3" ] && [ "$B3" != "$B2b" ] || d3="no new boot id after terminate (${B2b:-?} -> ${B3:-none})"
+fi
+if [ -z "$d3" ]; then
+  if until_true 300 srv_ready; then
+    T3=$(date +%s); all3=""
+    while [ $(( $(date +%s) - T3 )) -le 150 ]; do
+      ok=1; for p in f340-a f340-b f340-d; do [ "$(nb_count "$p" "$B3")" -ge 2 ] || ok=0; done
+      [ $ok = 1 ] && allrun 2>/dev/null && { all3=$(( $(date +%s) - T3 )); break; }
+      sleep 2; done
+    podview >"$O/podview-3.txt"; evidence 3
+    lf3=$(grep -cE 'launcher setup failed|launch failed' "$O/evidence-3.txt" || true)
+    sock3=$(on "journalctl -u rkf340.service --no-pager -b 0 | grep -m1 -oE 'runtime[^ ]* (socket|endpoint)[^,]*' ; ls -d /run/*rust* /run/rk* 2>/dev/null | tr '\n' ' '" 2>/dev/null | tr '\n' ' ' | cut -c1-200)
+    nbs3=""; for p in f340-a f340-b f340-d; do nbs3+="$p=$(nb_count "$p" "$B3") "; done
+    why="boot $B2b -> $B3 with the default /run layout ($sock3); every f340 pod Running+ready with >= 2 new-boot beats at +${all3:-never} s after /readyz (limit 120 s); beats $nbs3; launcher failures $lf3"
+    if [ -n "$all3" ] && [ "$all3" -le 120 ] && [ "$lf3" = 0 ]; then case_line f340_a_default_run_layout_starts PASS "$why"
+    else case_line f340_a_default_run_layout_starts FAIL "$why"; fi
+  else case_line f340_a_default_run_layout_starts FAIL "server readyz not back after reboot 3 (default /run layout)"; fi
+else case_line f340_a_default_run_layout_starts FAIL "setup: $d3"; fi
 log "done"

@@ -6,7 +6,7 @@
 name: f340-proof
 on:
   push:
-    branches: ["t3/f340-proof-gha"]
+    branches: ["t3/f340-proof-gha", "t3/f340-proof-gha-r2"]
 permissions:
   contents: read
 concurrency:
@@ -134,7 +134,7 @@ jobs:
                   pass
               return d, info
           (n, ni), (p, pi) = load(sys.argv[1]), load(sys.argv[2])
-          print("| case | NEG (rc16) | POS | reading |\n|---|---|---|---|")
+          print("| case | NEG (pre-fix 1105fe6be) | POS | reading |\n|---|---|---|---|")
           bad = 0
           for c in sorted(set(n) | set(p)):
               a, b = n.get(c, "-"), p.get(c, "-")
